@@ -319,6 +319,7 @@ func xaAirPwfSafeInstP(ins any) any {
 
 // Count every `var` use in an operand worklist `stk` into map `m` (nested block-reference arguments, switch arms
 // and any other list form included, so a count is never low).
+// local
 func xaAirPwfUseStk(stk any, m any) any {
 	if (stk == nil) {
 		return m
@@ -335,6 +336,7 @@ func xaAirPwfUseStk(stk any, m any) any {
 }
 
 // Use counts of the instructions `i..n-1` of one block into map `m`.
+// local
 func xaAirPwfUseInsts(insts any, i any, n any, m any) any {
 	if (i >= n) {
 		return m
@@ -387,6 +389,7 @@ func xaAirPwfDefs(blocks any, b any, nb any, insts any, i any, m any) any {
 }
 
 // Defining instruction of the SSA name in operand `op` when its opcode is `want`, else nil.
+// local
 func xaAirPwfDefOf(op any, want any, defs any) any {
 	n := xaAirPwfVar(op)
 	d := func() any { if (n == nil) { return nil }; return alGet(defs, n) }()
@@ -420,6 +423,7 @@ func xaAirPwfIrrStk(stk any, blkidx any, m any) any {
 }
 
 // Regular `jump`/`br` edges of block `b` as `(target-index arm args)` (arm 0 = jump, 1/2 = br true/false), or nil.
+// local
 func xaAirPwfEdges(term any, b any, blkidx any) any {
 	top := func() any { if (term == nil) { return "" }; return alStr(xaAirTermOp(term)) }()
 	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
@@ -442,6 +446,7 @@ func xaAirPwfEdges(term any, b any, blkidx any) any {
 }
 
 // Add the regular in-edges of block `b` (`edges`) to predecessor map `pm` (target -> list of `(pred arm args)`).
+// local
 func xaAirPwfAddPreds(edges any, b any, pm any) any {
 	if (edges == nil) {
 		return pm
@@ -460,6 +465,7 @@ func xaAirPwfAddPreds(edges any, b any, pm any) any {
 // Edges of a `switch` terminator `term` as `(target-index arm args)`, one per `sw-arm` and one for the default in
 // operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
 // scrutinee is not a `sw-arm` or `blk-ref` of a known block.
+// local
 func xaAirPwfSwEdges(term any, blkidx any) any {
 	if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "switch") && pairp(xaAirTermArgs(term))) {
 		return xaAirPwfSwOps(alTail(xaAirTermArgs(term)), 3, blkidx, nil)
@@ -469,6 +475,7 @@ func xaAirPwfSwEdges(term any, blkidx any) any {
 }
 
 // Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges).
+// local
 func xaAirPwfSwOps(ops any, k any, blkidx any, acc any) any {
 	if (ops == nil) {
 		return reverse(acc)
@@ -499,6 +506,7 @@ func xaAirPwfSwOps(ops any, k any, blkidx any, acc any) any {
 }
 
 // True when some in-edge of `es` is a switch edge (arm 3 or more).
+// local
 func xaAirPwfSwInP(es any) any {
 	if (es == nil) {
 		return nil
@@ -510,6 +518,7 @@ func xaAirPwfSwInP(es any) any {
 }
 
 // True when every in-edge of `es` is a switch edge from block `s`.
+// local
 func xaAirPwfOneSwP(es any, s any) any {
 	if (es == nil) {
 		return true
@@ -523,6 +532,7 @@ func xaAirPwfOneSwP(es any, s any) any {
 // Irregular set `irr` with each block of `ks` (predecessor map `pm`) that a switch edge enters added, unless all its
 // in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
 // every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
+// local
 func xaAirPwfSwIrr(ks any, pm any, blocks any, irr any) any {
 	if (ks == nil) {
 		return irr
@@ -571,6 +581,7 @@ func xaAirPwfCfg(blocks any, b any, nb any, blkidx any, pm any, irr any) any {
 }
 
 // Irregular targets named by the instruction operands `i..n-1` of one block.
+// local
 func xaAirPwfIrrInsts(insts any, i any, n any, blkidx any, irr any) any {
 	if (i >= n) {
 		return irr
@@ -597,6 +608,7 @@ func xaAirPwfSolePred(preds any, b any) any {
 
 // Condition SSA name of block `blk`'s `br` when its true arm and its false arm (to block `fname`) carry no
 // arguments, else nil.
+// local
 func xaAirPwfBrCond(blk any, fname any) any {
 	term := xaAirBlkTerm(blk)
 	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
@@ -615,6 +627,7 @@ func xaAirPwfBrCond(blk any, fname any) any {
 }
 
 // True when block `blk` ends in the update's `sandbox != 2` check: `br (l.ne (l.tc.load sandbox) 2) _ FAIL`.
+// local
 func xaAirPwfSbCheckP(blk any, fname any, defs any) any {
 	c := xaAirPwfBrCond(blk, fname)
 	ne := func() any { if (c == nil) { return nil }; return xaAirPwfDefOf([]any{alSym("var"), c}, "l.ne", defs) }()
@@ -630,6 +643,7 @@ func xaAirPwfSbCheckP(blk any, fname any, defs any) any {
 
 // True when block `blk` is one of the two subtag guards on `v` of `xa-air-h2l-emit-subtag-guard`, branching to FAIL
 // otherwise: `which` 'tag is `((l.val.bits v) & 7) == 5`, 'sub is `((l.load i64 v -5) & 248) == want`.
+// local
 func xaAirPwfGuardP(blk any, fname any, v any, which any, want any, defs any) any {
 	c := xaAirPwfBrCond(blk, fname)
 	eqIns := func() any { if (c == nil) { return nil }; return xaAirPwfDefOf([]any{alSym("var"), c}, "l.eq", defs) }()
@@ -672,6 +686,7 @@ func xaAirPwfGuardP(blk any, fname any, v any, which any, want any, defs any) an
 }
 
 // Container kind of the update whose cold block `blk` calls an inline FBIP routine on `v`, else nil.
+// local
 func xaAirPwfFailKind(insts any, i any, n any, v any) any {
 	if (i >= n) {
 		return nil
@@ -688,6 +703,7 @@ func xaAirPwfFailKind(insts any, i any, n any, v any) any {
 }
 
 // Pure guard computations the rewrite may skip (it never skips a store, call or trapping op).
+// local
 func xaAirPwfSkipOpP(ins any) any {
 	op := xaAirPwfOp(ins)
 	return (alEqual(op, "l.val.bits") ||
@@ -702,6 +718,7 @@ func xaAirPwfSkipOpP(ins any) any {
 
 // True when every instruction `i..n-1` of a skipped block is a pure guard computation whose value is used only
 // inside the skipped blocks (`uses` counts the whole function, `lu` the skipped blocks).
+// local
 func xaAirPwfSkipInstsOkP(insts any, i any, n any, uses any, lu any) any {
 	if (i >= n) {
 		return true
@@ -740,6 +757,7 @@ func xaAirPwfLocalUses(blocks any, bs any, m any) any {
 }
 
 // True when every block of `bs` passes `xa-air-pwf-skip-insts-ok-p`.
+// local
 func xaAirPwfSkipOkP(blocks any, bs any, uses any, lu any) any {
 	if (bs == nil) {
 		return true
@@ -756,6 +774,7 @@ func xaAirPwfSkipOkP(blocks any, bs any, uses any, lu any) any {
 // Walk back from the probe block W through its subtag guards on `v` (when present) to the block H whose `br` checks
 // `sandbox != 2`: every hop is a sole in-edge on a guard's true arm and every false arm reaches FAIL. Returns the
 // site `(h w p f v kind guards)` when the skipped blocks are clean, else nil.
+// local
 func xaAirPwfSiteH(blocks any, w any, p any, f any, v any, kind any, preds any, defs any, uses any) any {
 	fname := xaAirBlkName(alVecRef(blocks, f))
 	e1 := xaAirPwfSolePred(preds, w)
@@ -938,6 +957,7 @@ func xaAirPwfAnyProbeP(blocks any, b any, nb any) any {
 // True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
 // call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
 // arena depth, GC state, or any object header/address).
+// local
 func xaAirPwfSafeInstRoP(ins any, roFns any) any {
 	op := xaAirPwfOp(ins)
 	if (alEqual(op, "call") && (!(roFns == nil))) {
@@ -958,6 +978,7 @@ func xaAirPwfRoFns(fns any, acc any) any {
 
 // Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 // ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
+// local
 func xaAirPwfXfer(insts any, i any, n any, st any, roFns any) any {
 	if (i >= n) {
 		return st
@@ -985,6 +1006,7 @@ func xaAirPwfKill(st any, k any) any {
 
 // Proofs on the in-edge `(pred arm args)`: the predecessor's exit proofs, plus the site container proven of its kind
 // on the in-place (true) arm of a site's probe block.
+// local
 func xaAirPwfEdgeSt(e any, exits any, wsite any) any {
 	p := nth(0, e)
 	st := alGet(exits, p)
@@ -999,6 +1021,7 @@ func xaAirPwfEdgeSt(e any, exits any, wsite any) any {
 }
 
 // Edge states of the in-edges `es`, in order.
+// local
 func xaAirPwfEdgeSts(es any, exits any, wsite any, acc any) any {
 	if (es == nil) {
 		return reverse(acc)
@@ -1008,6 +1031,7 @@ func xaAirPwfEdgeSts(es any, exits any, wsite any, acc any) any {
 }
 
 // True when every edge state of `sts` maps key `k` to proof `pv`.
+// local
 func xaAirPwfAllSameP(sts any, k any, pv any) any {
 	if (sts == nil) {
 		return true
@@ -1019,6 +1043,7 @@ func xaAirPwfAllSameP(sts any, k any, pv any) any {
 }
 
 // Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`.
+// local
 func xaAirPwfMeetKeys(ks any, st0 any, sts any, acc any) any {
 	if (ks == nil) {
 		return acc
@@ -1035,6 +1060,7 @@ func xaAirPwfMeetKeys(ks any, st0 any, sts any, acc any) any {
 
 // Proof on in-edge `e` (edge state `st`) of the join value `j`: argument `j` of the edge for a parameter index (only
 // `var` arguments carry one), the value itself for an SSA name that flows into the join unchanged.
+// local
 func xaAirPwfArgProof(e any, j any, st any) any {
 	if stringp(j) {
 		return alGet(st, j)
@@ -1050,6 +1076,7 @@ func xaAirPwfArgProof(e any, j any, st any) any {
 
 // Mode of a join value (`xa-air-pwf-arg-proof`) from its per-edge proofs: `(yes kind)` when proven of one kind on every edge,
 // `(flag kind)` when proven or flagged of one kind on some edges, else nil.
+// local
 func xaAirPwfParamMode(es any, sts any, j any, kind any, allYes any, any_2 any) any {
 	if (es == nil) {
 		if (alTruthy(any_2) && alTruthy(allYes)) {
@@ -1080,6 +1107,7 @@ func xaAirPwfParamMode(es any, sts any, j any, kind any, allYes any, any_2 any) 
 
 // Edge arguments `((edge-key . operand) ...)` of a new flag for join value `j` of kind `kind`: 1 when the edge proves
 // the container, the incoming flag when it flags it, else 0.
+// local
 func xaAirPwfFlagArgs(es any, sts any, j any, kind any, acc any) any {
 	if (es == nil) {
 		return acc
@@ -1106,6 +1134,7 @@ func xaAirPwfFlagArgs(es any, sts any, j any, kind any, acc any) any {
 }
 
 // Edge key of arm `arm` (0 jump, 1/2 br true/false) of block `p`.
+// local
 func xaAirPwfEkey(p any, arm any) any {
 	return alCat(alStr(p), alCat(":", alStr(arm)))
 }
@@ -1124,6 +1153,7 @@ func xaAirPwfFresh(pfx any, fl any) any {
 
 // Mode `mode` of a join value at a cycle header (`hdr`), where every proof becomes a flag: `(yes kind)` turns into
 // `(flag kind)`, so xa-air-pwf-uncarry-fn can always revoke it.
+// local
 func xaAirPwfHdrMode(mode any, hdr any) any {
 	if (alTruthy(hdr) && pairp(mode) && alEq(alHead(mode), alSym("yes"))) {
 		return []any{alSym("flag"), nth(1, mode)}
@@ -1134,6 +1164,7 @@ func xaAirPwfHdrMode(mode any, hdr any) any {
 
 // Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
 // A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
+// local
 func xaAirPwfJoinParams(b any, params any, j any, es any, sts any, st any, fl any, hdr any) any {
 	if (params == nil) {
 		return alCons(st, fl)
@@ -1180,6 +1211,7 @@ func xaAirPwfJoinParams(b any, params any, j any, es any, sts any, st any, fl an
 
 // New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. The name is
 // memoized by block and join value, so both walks name the flag of one join alike.
+// local
 func xaAirPwfNewFlag(b any, j any, mode any, es any, sts any, fl any) any {
 	key := alCat(alStr(b), func() any { if stringp(j) { return alCat(" v", j) }; return alCat(" p", alStr(j)) }())
 	old := alGet(nth(4, fl), key)
@@ -1198,6 +1230,7 @@ func xaAirPwfNewFlag(b any, j any, mode any, es any, sts any, fl any) any {
 // Proofs of the values `ks` that reach join `b` unchanged but with differing proofs on its edges (any proof at a
 // cycle header `hdr`), added to `st`: a value proven or flagged with one kind on some edges gets a fresh flag.
 // Returns `(st . fl)`.
+// local
 func xaAirPwfJoinVals(b any, ks any, es any, sts any, st any, fl any, hdr any) any {
 	if (ks == nil) {
 		return alCons(st, fl)
@@ -1221,6 +1254,7 @@ func xaAirPwfJoinVals(b any, ks any, es any, sts any, st any, fl any, hdr any) a
 }
 
 // Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges).
+// local
 func xaAirPwfCandKeys(sts any, base any, acc any) any {
 	if (sts == nil) {
 		return acc
@@ -1235,6 +1269,7 @@ func xaAirPwfCandKeys(sts any, base any, acc any) any {
 // data) every proof is a flag, since a back edge's state is the first walk's exit state of its source block, and only
 // a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
 // a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
+// local
 func xaAirPwfJoin(b any, params any, es any, exits any, wsite any, fl any, hdr any) any {
 	sts := xaAirPwfEdgeSts(es, exits, wsite, nil)
 	st0 := alHead(sts)
@@ -1254,6 +1289,7 @@ func xaAirPwfJoin(b any, params any, es any, exits any, wsite any, fl any, hdr a
 
 // The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
 // `acc`.
+// local
 func xaAirPwfOuterKeys(ks any, b any, dom any, acc any) any {
 	if (ks == nil) {
 		return acc
@@ -1273,6 +1309,7 @@ func xaAirPwfOuterKeys(ks any, b any, dom any, acc any) any {
 }
 
 // Map from every SSA name of the blocks `b..nb-1` (block parameters and instruction destinations) to its block.
+// local
 func xaAirPwfDefBlks(blocks any, b any, nb any, m any) any {
 	if (b >= nb) {
 		return m
@@ -1288,6 +1325,7 @@ func xaAirPwfDefBlks(blocks any, b any, nb any, m any) any {
 }
 
 // Map `m` with the destination of each instruction of `insts` (from index `i`) mapped to block `b`.
+// local
 func xaAirPwfDefInsts(insts any, i any, b any, m any) any {
 	if (i >= xaAirVNinsts(insts)) {
 		return m
@@ -1303,6 +1341,7 @@ func xaAirPwfDefInsts(insts any, i any, b any, m any) any {
 }
 
 // Map from block index to the list of its predecessor blocks, from the in-edge map `preds` over the blocks `ks`.
+// local
 func xaAirPwfPredBlks(ks any, preds any, m any) any {
 	if (ks == nil) {
 		return m
@@ -1316,6 +1355,7 @@ func xaAirPwfPredBlks(ks any, preds any, m any) any {
 }
 
 // Dominance data of the second walk: `(def-blocks . idom)` over the reverse post-order `rr` (`(rpo . ranks)`).
+// local
 func xaAirPwfDomInfo(rr any, blocks any, nb any, preds any) any {
 	return alCons(xaAirPwfDefBlks(blocks, 0, nb, map[any]any{}), xaAirVComputeIdomLoop(
 		alHead(rr),
@@ -1327,6 +1367,7 @@ func xaAirPwfDomInfo(rr any, blocks any, nb any, preds any) any {
 
 // True when some in-edge of `es` comes from a block that is unreachable or not strictly earlier in reverse
 // post-order than the block of rank `rb` (a retreating edge into a cycle header).
+// local
 func xaAirPwfRetreatP(es any, rb any, rn any) any {
 	if (es == nil) {
 		return nil
@@ -1341,6 +1382,7 @@ func xaAirPwfRetreatP(es any, rb any, rn any) any {
 }
 
 // True when some in-edge of `es` comes from a block with no reverse post-order rank (unreachable from the entry).
+// local
 func xaAirPwfUnreachP(es any, rn any) any {
 	if (es == nil) {
 		return nil
@@ -1353,6 +1395,7 @@ func xaAirPwfUnreachP(es any, rn any) any {
 
 // Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and blocks
 // with an unreachable predecessor (cycle headers only in the first walk, see xa-air-pwf-walk).
+// local
 func xaAirPwfBarrierP(b any, blk any, es any, irr any, rn any) any {
 	return alOr(
 		(b == 0),
@@ -1410,6 +1453,7 @@ func xaAirPwfHasPvecP(ps any) any {
 // outside writable-versioned pairs up to 9 GPR params (up to 12 GPR params for packed-vector loops), or a header of
 // `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
 // while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
+// local
 func xaAirPwfCarryOkP(blk any, b any, es any, blocks any, ev any) any {
 	ps := xaAirBlkParams(blk)
 	np := xaListLen(ps)
@@ -1431,6 +1475,7 @@ func xaAirPwfCarryOkP(blk any, b any, es any, blocks any, ev any) any {
 }
 
 // Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
+// local
 func xaAirPwfLatches(es any, rb any, rn any, acc any) any {
 	if (es == nil) {
 		return acc
@@ -1446,6 +1491,7 @@ func xaAirPwfLatches(es any, rb any, rn any, acc any) any {
 }
 
 // Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`.
+// local
 func xaAirPwfSuccMap(ks any, preds any, m any) any {
 	if (ks == nil) {
 		return m
@@ -1455,6 +1501,7 @@ func xaAirPwfSuccMap(ks any, preds any, m any) any {
 }
 
 // Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`.
+// local
 func xaAirPwfSuccAdd(es any, tg any, m any) any {
 	if (es == nil) {
 		return m
@@ -1470,6 +1517,7 @@ func xaAirPwfSuccAdd(es any, tg any, m any) any {
 
 // True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
 // block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
+// local
 func xaAirPwfAvoidP(wl any, b any, hs any, ls any, succ any, seen any) any {
 	if (wl == nil) {
 		return nil
@@ -1488,6 +1536,7 @@ func xaAirPwfAvoidP(wl any, b any, hs any, ls any, succ any, seen any) any {
 }
 
 // True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`).
+// local
 func xaAirPwfDispInP(es any, blocks any) any {
 	if (es == nil) {
 		return nil
@@ -1501,6 +1550,7 @@ func xaAirPwfDispInP(es any, blocks any) any {
 // True when cycle header `blk` (in-edges `es`) heads a loop of a writable-versioned pair (xa-air-opt-loop-bce-apply):
 // the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
 // checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
+// local
 func xaAirPwfVersionedP(blk any, es any, blocks any) any {
 	return alOr(
 		xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-wfh"),
@@ -1513,6 +1563,7 @@ func xaAirPwfVersionedP(blk any, es any, blocks any) any {
 // Set of the cycle headers of `rpo` with more than six parameters, outside writable-versioned pairs, whose every trip
 // runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
 // added to `acc`.
+// local
 func xaAirPwfEveryHdrs(rpo any, blocks any, preds any, rn any, hs any, succ any, acc any) any {
 	if (rpo == nil) {
 		return acc
@@ -1557,6 +1608,7 @@ func xaAirPwfEveryHdrs(rpo any, blocks any, preds any, rn any, hs any, succ any,
 // xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
 // exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 // a seeded state).
+// local
 func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, exits any, fl any, pass2 any, hdrs any, ev any, roFns any) any {
 	if (rpo == nil) {
 		return []any{exits, fl, hdrs}
@@ -1603,6 +1655,7 @@ func xaAirPwfWalk(rpo any, blocks any, preds any, irr any, rn any, wsite any, ex
 
 // Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
 // check block H: proof t (H's checks are redundant) or the flag that proves it.
+// local
 func xaAirPwfDecide(sites any, exits any, acc any) any {
 	if (sites == nil) {
 		return acc
@@ -1619,6 +1672,7 @@ func xaAirPwfDecide(sites any, exits any, acc any) any {
 }
 
 // Map from probe block index to its site.
+// local
 func xaAirPwfWsite(sites any, m any) any {
 	if (sites == nil) {
 		return m
@@ -1628,6 +1682,7 @@ func xaAirPwfWsite(sites any, m any) any {
 }
 
 // Flag names the decisions test, consed onto `acc`.
+// local
 func xaAirPwfDecFlags(decs any, acc any) any {
 	if (decs == nil) {
 		return acc
@@ -1639,6 +1694,7 @@ func xaAirPwfDecFlags(decs any, acc any) any {
 }
 
 // Incoming flags forwarded by the edge arguments `args`, consed onto `acc`.
+// local
 func xaAirPwfArgFlags(args any, acc any) any {
 	if (args == nil) {
 		return acc
@@ -1652,6 +1708,7 @@ func xaAirPwfArgFlags(args any, acc any) any {
 }
 
 // Close the flags of `work` over the incoming flags their edge arguments forward: map name -> t.
+// local
 func xaAirPwfNeed(work any, fm any, need any) any {
 	if (work == nil) {
 		return need
@@ -1667,6 +1724,7 @@ func xaAirPwfNeed(work any, fm any, need any) any {
 }
 
 // Needed flag records grouped by their join block: map block -> records (one fixed order for params and arguments).
+// local
 func xaAirPwfBflags(recs any, need any, m any) any {
 	if (recs == nil) {
 		return m
@@ -1684,6 +1742,7 @@ func xaAirPwfBflags(recs any, need any, m any) any {
 }
 
 // Flag arguments of the records `recs` on the edge `key` (0 when the edge was not recorded).
+// local
 func xaAirPwfRecArgs(recs any, key any, acc any) any {
 	if (recs == nil) {
 		return reverse(acc)
@@ -1698,6 +1757,7 @@ func xaAirPwfRecArgs(recs any, key any, acc any) any {
 }
 
 // Block reference `ref` (arm `arm` of block `p`) with the flag arguments of its target appended.
+// local
 func xaAirPwfRefArgs(ref any, p any, arm any, blkidx any, bflags any) any {
 	tg := alGet(blkidx, xaAirVOpArg1(ref))
 	recs := func() any { if (tg == nil) { return nil }; return alGet(bflags, tg) }()
@@ -1715,6 +1775,7 @@ func xaAirPwfRefArgs(ref any, p any, arm any, blkidx any, bflags any) any {
 // Block `p` with flag arguments on its `jump`/`br` edges and flag parameters for its own needed flags. A cycle
 // header of the second walk (`hdrs`) also names each of its flags in a `pwfc-<flag>` attribute for
 // xa-air-pwf-uncarry-fn.
+// local
 func xaAirPwfRwBlock(blk any, p any, blkidx any, bflags any, hdrs any) any {
 	term := xaAirBlkTerm(blk)
 	targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
@@ -1750,6 +1811,7 @@ func xaAirPwfRwBlock(blk any, p any, blkidx any, bflags any, hdrs any) any {
 }
 
 // Block attributes `attrs` with a `pwfc-<flag>` entry for each flag record of `recs`.
+// local
 func xaAirPwfCarryAttrs(recs any, attrs any) any {
 	if (recs == nil) {
 		return attrs
@@ -1759,6 +1821,7 @@ func xaAirPwfCarryAttrs(recs any, attrs any) any {
 }
 
 // i64 flag parameters of the records `recs`.
+// local
 func xaAirPwfFlagParams(recs any, acc any) any {
 	if (recs == nil) {
 		return reverse(acc)
@@ -1768,6 +1831,7 @@ func xaAirPwfFlagParams(recs any, acc any) any {
 }
 
 // Rewrite the blocks `b..nb-1` (`xa-air-pwf-rw-block`) into a list.
+// local
 func xaAirPwfRwBlocks(blocks any, b any, nb any, blkidx any, bflags any, hdrs any, acc any) any {
 	if (b >= nb) {
 		return reverse(acc)
@@ -1815,6 +1879,7 @@ func xaAirPwfSbTail(insts any, c any, uses any) any {
 
 // Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
 // AIR-L `"cold"` queries in `loop_slp` untouched).
+// local
 func xaAirPwfMarkCold(blk any) any {
 	at := xaAirBlkAttrs(blk)
 	if alTruthy(xaAirVHasAttrP(at, "pwf-cold")) {
@@ -1850,6 +1915,7 @@ func xaAirPwfColdIds(bs any, bv any, hmap any) any {
 // `br (flag == 0) H2 P` (P on the false arm, so the proven path is the fall-through) with the new block H2 (block
 // index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
 // check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
+// local
 func xaAirPwfRwSite(dec any, bv any, uses any, fl any, nid any) any {
 	s := alHead(dec)
 	h := nth(0, s)
@@ -1954,6 +2020,7 @@ func xaAirPwfAssemble(bv any, i any, nb any, hmap any, extra any, acc any) any {
 // walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
 // paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
 // instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
+// local
 func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, sites any, roFns any) any {
 	ev := xaAirPwfEveryHdrs(
 		alHead(rr),
@@ -2021,6 +2088,7 @@ func xaAirPwfWalks(rr any, blocks any, preds any, irr any, wsite any, fl0 any, s
 
 // Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 // first-walk flag that the second walk did not recreate; a 0 always runs the checks).
+// local
 func xaAirPwfSanitize(recs any, names any, acc any) any {
 	if (recs == nil) {
 		return reverse(acc)
@@ -2035,6 +2103,7 @@ func xaAirPwfSanitize(recs any, names any, acc any) any {
 }
 
 // Edge arguments `args` of one flag record with undefined incoming flags replaced by 0.
+// local
 func xaAirPwfSanitizeArgs(args any, names any, acc any) any {
 	if (args == nil) {
 		return reverse(acc)
@@ -2123,6 +2192,7 @@ func xaAirPwfRun(fn any, blocks any, nb any, roFns any) any {
 }
 
 // True when some decision is a proof t (a site whose checks the rewrite bypasses entirely).
+// local
 func xaAirPwfAnyElimP(decs any) any {
 	if (decs == nil) {
 		return nil
@@ -2170,6 +2240,7 @@ func xaAirOptPwfFn(fn any) any {
 }
 
 // True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
+// local
 func xaAirPwfEntryLoopP(blocks any, b any, nb any, ename any) any {
 	if (b >= nb) {
 		return nil
@@ -2206,6 +2277,7 @@ func xaAirPwfNamesBlkP(ops any, bname any) any {
 
 // `(cm . dead)` over the blocks `b..nb-1`: `cm` maps each block name with `pwfc-` flags to the set of their parameter
 // indices, `dead` is the set of those flag names.
+// local
 func xaAirPwfCarryMap(blocks any, b any, nb any, cm any, dead any) any {
 	if (b >= nb) {
 		return alCons(cm, dead)
@@ -2227,6 +2299,7 @@ func xaAirPwfCarryMap(blocks any, b any, nb any, cm any, dead any) any {
 }
 
 // Set of the flag names that the `pwfc-` attributes of `attrs` name.
+// local
 func xaAirPwfCarryNames(attrs any, acc any) any {
 	if (attrs == nil) {
 		return acc
@@ -2241,6 +2314,7 @@ func xaAirPwfCarryNames(attrs any, acc any) any {
 }
 
 // Set of the indices (from `j`) of the parameters of `params` named in `names`.
+// local
 func xaAirPwfCarryIdx(params any, j any, names any, acc any) any {
 	if (params == nil) {
 		return acc
@@ -2255,6 +2329,7 @@ func xaAirPwfCarryIdx(params any, j any, names any, acc any) any {
 }
 
 // The elements of `xs` (from index `j`) whose indices are not in the set `ix`.
+// local
 func xaAirPwfDropIdx(xs any, j any, ix any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -2269,6 +2344,7 @@ func xaAirPwfDropIdx(xs any, j any, ix any, acc any) any {
 }
 
 // Terminator operands `targs` with the flag arguments of every edge into a flagged header (`cm`) dropped.
+// local
 func xaAirPwfUncarryTargs(targs any, cm any, acc any) any {
 	if (targs == nil) {
 		return reverse(acc)
@@ -2285,6 +2361,7 @@ func xaAirPwfUncarryTargs(targs any, cm any, acc any) any {
 
 // Instructions of a block whose terminator `br c T F` tests `c = (l.eq 0 0)`, a revoked flag's site test: the
 // test's definition dropped when it is `c`'s only use, else unchanged (`(insts . jump-p)`).
+// local
 func xaAirPwfUncarryTest(insts any, term any, uses any) any {
 	n := xaAirVNinsts(insts)
 	last := func() any { if (n > 0) { return xaAirVInstAt(insts, alWrap((n - 1))) }; return nil }()
@@ -2307,6 +2384,7 @@ func xaAirPwfUncarryTest(insts any, term any, uses any) any {
 // The blocks `b..nb-1` of `bv` (flag substitution already applied) without the flag parameters of the headers in
 // `cm`, without their in-edge flag arguments, and with each site test on a revoked flag folded to a jump to its
 // check block, as a list.
+// local
 func xaAirPwfUncarryBlocks(bv any, b any, nb any, cm any, uses any, acc any) any {
 	if (b >= nb) {
 		return reverse(acc)
@@ -2348,6 +2426,7 @@ func xaAirPwfUncarryBlocks(bv any, b any, nb any, cm any, uses any, acc any) any
 }
 
 // Substitution map that replaces each flag name of `ns` by the immediate 0.
+// local
 func xaAirPwfZeroSubst(ns any, m any) any {
 	if (ns == nil) {
 		return m
@@ -2380,6 +2459,7 @@ func xaAirPwfUncarryFn(fn any) any {
 }
 
 // True when AIR-H instruction `ins` is a freeze site (a call of `rt_fbip_strbuf_to_str` on one variable).
+// local
 func xaAirSbfSiteP(ins any) any {
 	args := xaAirInstArgs(ins)
 	return (alEqual(xaAirPwfOp(ins), "call.rt") &&
@@ -2389,6 +2469,7 @@ func xaAirSbfSiteP(ins any) any {
 }
 
 // True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site.
+// local
 func xaAirSbfAnyP(blocks any, b any, nb any, i any) any {
 	if (b >= nb) {
 		return nil
@@ -2404,6 +2485,7 @@ func xaAirSbfAnyP(blocks any, b any, nb any, i any) any {
 // Operands whose value instruction `ins` may return: the operand of a check, a refinement or a copy, both arms of a
 // select, and the builder of a builder routine (an append or clear returns its builder when it reuses it in place;
 // `strbuf-new` takes a capacity, not a builder, and always returns a fresh one).
+// local
 func xaAirSbfAliasOps(ins any) any {
 	op := xaAirPwfOp(ins)
 	args := xaAirInstArgs(ins)
@@ -2420,22 +2502,26 @@ func xaAirSbfAliasOps(ins any) any {
 }
 
 // True when the SSA name `m` is a variable operand of `ops` (at any depth).
+// local
 func xaAirSbfNamesP(m any, ops any) any {
 	return xaAirH2lBceMemP(m, xaAirSbfVars(ops, nil))
 }
 
 // Key of parameter `j` of block `b` in the incoming-argument map.
+// local
 func xaAirSbfPkey(b any, j any) any {
 	return alCat(alStr(b), alCat(" ", alStr(j)))
 }
 
 // Map `m` with use record `u` added to the list of SSA name `n`.
+// local
 func xaAirSbfAdd(m any, n any, u any) any {
 	old := alGet(m, n)
 	return alPut(m, n, alCons(u, func() any { if (old == nil) { return nil }; return old }()))
 }
 
 // True when operand worklist `stk` contains a block reference at any depth.
+// local
 func xaAirSbfBlkrefP(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -2449,6 +2535,7 @@ func xaAirSbfBlkrefP(stk any) any {
 }
 
 // Use records `(b pos kind x)` of every `var` (at any depth) of operand worklist `stk` into map `m`.
+// local
 func xaAirSbfUseStk(stk any, b any, pos any, kind any, x any, m any) any {
 	if (stk == nil) {
 		return m
@@ -2465,6 +2552,7 @@ func xaAirSbfUseStk(stk any, b any, pos any, kind any, x any, m any) any {
 }
 
 // Variable names (at any depth) of operand worklist `stk`, consed onto `acc`.
+// local
 func xaAirSbfVars(stk any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -2482,6 +2570,7 @@ func xaAirSbfVars(stk any, acc any) any {
 
 // Scan state `(defs uses pin)` with the arguments `args` (from index `j`) of an edge into block index `tg`: each
 // variable gets an 'arg use `(tg . j)` and joins the incoming list of that parameter.
+// local
 func xaAirSbfArgUses(args any, j any, tg any, b any, pos any, sc any) any {
 	if (args == nil) {
 		return sc
@@ -2510,6 +2599,7 @@ func xaAirSbfArgUses(args any, j any, tg any, b any, pos any, sc any) any {
 
 // Scan state with the terminator operands `targs` of block `b`: jump and br targets bind arguments, and any other
 // operand is an opaque use.
+// local
 func xaAirSbfTermUses(targs any, b any, pos any, blkidx any, sc any) any {
 	if (targs == nil) {
 		return sc
@@ -2537,6 +2627,7 @@ func xaAirSbfTermUses(targs any, b any, pos any, blkidx any, sc any) any {
 }
 
 // Definition records `(b -1 nil j)` of the parameters `ps` (from index `j`) of block `b` into map `m`.
+// local
 func xaAirSbfParamDefs(ps any, j any, b any, m any) any {
 	if (ps == nil) {
 		return m
@@ -2552,6 +2643,7 @@ func xaAirSbfParamDefs(ps any, j any, b any, m any) any {
 
 // Scan state with the instructions `i..n-1` of block `b`: definitions `(b i ins)` and their operand uses ('inst,
 // or 'opaque for an instruction that names a block).
+// local
 func xaAirSbfScanInsts(insts any, i any, n any, b any, sc any) any {
 	if (i >= n) {
 		return sc
@@ -2581,6 +2673,7 @@ func xaAirSbfScanInsts(insts any, i any, n any, b any, sc any) any {
 }
 
 // Scan state `(defs uses pin)` of the blocks `b..nb-1`; terminator uses sit at position `ninsts`.
+// local
 func xaAirSbfScan(blocks any, b any, nb any, blkidx any, sc any) any {
 	if (b >= nb) {
 		return sc
@@ -2608,6 +2701,7 @@ func xaAirSbfScan(blocks any, b any, nb any, blkidx any, sc any) any {
 
 // Names the definition record `d` aliases: the alias operands of its instruction (xa-air-sbf-alias-ops), or every
 // argument passed to a block parameter.
+// local
 func xaAirSbfDefLinks(d any, pin any) any {
 	if (d == nil) {
 		return nil
@@ -2620,6 +2714,7 @@ func xaAirSbfDefLinks(d any, pin any) any {
 
 // Names the use records `us` of the SSA name `m` alias (the destination of an instruction that may return `m`, the
 // parameter a block argument binds), consed onto `acc`.
+// local
 func xaAirSbfUseLinks(m any, us any, blocks any, acc any) any {
 	if (us == nil) {
 		return acc
@@ -2650,6 +2745,7 @@ func xaAirSbfUseLinks(m any, us any, blocks any, acc any) any {
 }
 
 // Class `cls` (name -> t) closed over the worklist `wl` (see xa-air-sbf-def-links and xa-air-sbf-use-links).
+// local
 func xaAirSbfClass(wl any, cls any, defs any, uses any, pin any, blocks any) any {
 	if (wl == nil) {
 		return cls
@@ -2673,6 +2769,7 @@ func xaAirSbfClass(wl any, cls any, defs any, uses any, pin any, blocks any) any
 
 // True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
 // direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
+// local
 func xaAirSbfBorrowArgsOkP(m any, xs any, j any, bm any) any {
 	if (xs == nil) {
 		return true
@@ -2704,6 +2801,7 @@ func xaAirSbfBorrowArgsOkP(m any, xs any, j any, bm any) any {
 
 // True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
 // operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
+// local
 func xaAirSbfBorrowCallP(m any, ins any) any {
 	if (!(alEqual(xaAirPwfOp(ins), "call"))) {
 		return nil
@@ -2742,6 +2840,7 @@ func xaAirSbfBorrowCallP(m any, ins any) any {
 // True when the use record `u` of the class member `m` neither extends the class (a block argument, an alias
 // operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
 // verified `&` borrow slot of a direct `call`).
+// local
 func xaAirSbfEscapeP(m any, u any) any {
 	k := nth(2, u)
 	if alEq(k, alSym("arg")) {
@@ -2765,6 +2864,7 @@ func xaAirSbfEscapeP(m any, u any) any {
 }
 
 // True when some use record of `us` (the uses of class member `m`) escapes.
+// local
 func xaAirSbfAnyEscapeP(m any, us any) any {
 	if (us == nil) {
 		return nil
@@ -2776,6 +2876,7 @@ func xaAirSbfAnyEscapeP(m any, us any) any {
 }
 
 // True when some use record of `us` lies in block `x` after position `pos` (-2: anywhere in the block).
+// local
 func xaAirSbfUseInP(us any, x any, pos any) any {
 	if (us == nil) {
 		return nil
@@ -2787,6 +2888,7 @@ func xaAirSbfUseInP(us any, x any, pos any) any {
 }
 
 // Block indices of `xs` not in the set `seen`, consed onto `acc`.
+// local
 func xaAirSbfUnseen(xs any, seen any, acc any) any {
 	if (xs == nil) {
 		return acc
@@ -2799,6 +2901,7 @@ func xaAirSbfUnseen(xs any, seen any, acc any) any {
 
 // True when a use of `us` is reachable along the blocks of worklist `wl` before the path enters block `db` (the
 // value's definition block, nil when unknown); `seen` holds the blocks already queued.
+// local
 func xaAirSbfReachP(wl any, db any, us any, succ any, seen any) any {
 	if (wl == nil) {
 		return nil
@@ -2817,6 +2920,7 @@ func xaAirSbfReachP(wl any, db any, us any, succ any, seen any) any {
 
 // True when class member `m` may be used after the freeze site at instruction `si` of block `sb`: a later use in
 // that block (unless `m` is only defined there after the site), or a use reachable from the block's successors.
+// local
 func xaAirSbfLiveAfterP(m any, sb any, si any, defs any, uses any, succ any) any {
 	d := alGet(defs, m)
 	db := func() any { if (d == nil) { return nil }; return nth(0, d) }()
@@ -2832,6 +2936,7 @@ func xaAirSbfLiveAfterP(m any, sb any, si any, defs any, uses any, succ any) any
 }
 
 // True when no member of `ms` escapes or is live after the freeze site at instruction `i` of block `b`.
+// local
 func xaAirSbfMembersOkP(ms any, b any, i any, defs any, uses any, succ any) any {
 	if (ms == nil) {
 		return true
@@ -2846,6 +2951,7 @@ func xaAirSbfMembersOkP(ms any, b any, i any, defs any, uses any, succ any) any 
 
 // Successor map (block index -> list) of the blocks `b..nb-1`: every block an instruction or the terminator names,
 // plus each handler block of `hl` (an exception may reach a handler from anywhere).
+// local
 func xaAirSbfSucc(blocks any, b any, nb any, blkidx any, hl any, m any) any {
 	if (b >= nb) {
 		return m
@@ -2867,6 +2973,7 @@ func xaAirSbfSucc(blocks any, b any, nb any, blkidx any, hl any, m any) any {
 }
 
 // Indices of the handler blocks of `b..nb-1`, consed onto `acc`.
+// local
 func xaAirSbfHandlers(blocks any, b any, nb any, acc any) any {
 	if (b >= nb) {
 		return acc
@@ -2879,6 +2986,7 @@ func xaAirSbfHandlers(blocks any, b any, nb any, acc any) any {
 
 // Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
 // instruction `i`) that fail xa-air-sbf-members-ok-p.
+// local
 func xaAirSbfDemote(blocks any, b any, nb any, i any, sc any, succ any, dem any) any {
 	if (b >= nb) {
 		return dem
@@ -2923,6 +3031,7 @@ func xaAirSbfDemote(blocks any, b any, nb any, i any, sc any, succ any, dem any)
 
 // The instructions `i..n-1` of block `b` (list `acc` reversed in front) with every demoted site calling the copying
 // `rt_b_strbuf_to_str`, as a vector.
+// local
 func xaAirSbfRwInsts(insts any, i any, n any, b any, dem any, acc any) any {
 	if (i >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -2953,6 +3062,7 @@ func xaAirSbfRwInsts(insts any, i any, n any, b any, dem any, acc any) any {
 }
 
 // The blocks `b..nb-1` with their demoted sites rewritten (xa-air-sbf-rw-insts), as a list.
+// local
 func xaAirSbfRwBlocks(blocks any, b any, nb any, dem any, acc any) any {
 	if (b >= nb) {
 		return reverse(acc)
@@ -2998,6 +3108,7 @@ func xaAirSbfFn(fn any) any {
 
 // Occurrences of the names of want among the edge arguments args of block b into block tgt (from position k),
 // prepended to acc as `(name b (tgt . position))`.
+// local
 func xaAirPwfMemoOccArgs(args any, b int64, tgt any, k int64, want any, acc any) any {
 	if (args == nil) {
 		return acc
@@ -3020,6 +3131,7 @@ func xaAirPwfMemoOccArgs(args any, b int64, tgt any, k int64, want any, acc any)
 // Occurrences of the names of want among operands ops of block b, prepended to acc as `(name b where)`: where is
 // the instruction index, `(target . position)` for an edge argument, -1 for another terminator operand and -2 for a
 // parameter fact.
+// local
 func xaAirPwfMemoOccOps(ops any, b int64, where any, want any, acc any) any {
 	if (ops == nil) {
 		return acc
@@ -3052,6 +3164,7 @@ func xaAirPwfMemoOccOps(ops any, b int64, where any, want any, acc any) any {
 }
 
 // xa-air-pwf-memo-occ-ops over the operands and `len-of` facts of insts[i..n) of block b.
+// local
 func xaAirPwfMemoOccInsts(insts []any, i int64, n int64, b int64, want any, acc any) any {
 	if (i >= n) {
 		return acc
@@ -3075,6 +3188,7 @@ func xaAirPwfMemoOccInsts(insts []any, i int64, n int64, b int64, want any, acc 
 }
 
 // Every occurrence (xa-air-pwf-memo-occ-ops) of the names of want in blocks[b..nb), as a name -> list map.
+// local
 func xaAirPwfMemoOcc(blocks []any, b int64, nb int64, want any, acc any) any {
 	if (b >= nb) {
 		return xaAirPwfMemoGroup(acc, map[any]any{})
@@ -3095,6 +3209,7 @@ func xaAirPwfMemoOcc(blocks []any, b int64, nb int64, want any, acc any) any {
 }
 
 // Groups occurrence records by name.
+// local
 func xaAirPwfMemoGroup(os any, acc any) any {
 	if (os == nil) {
 		return acc
@@ -3107,6 +3222,7 @@ func xaAirPwfMemoGroup(os any, acc any) any {
 }
 
 // Position of the parameter named v in the parameter list ps (from k), or -1.
+// local
 func xaAirPwfMemoPpos(ps any, v any, k int64) int64 {
 	if (ps == nil) {
 		return -1
@@ -3118,6 +3234,7 @@ func xaAirPwfMemoPpos(ps any, v any, k int64) int64 {
 }
 
 // True when instruction ins is `(l.val.bits m)`, with m its only operand.
+// local
 func xaAirPwfMemoBitsOfP(ins any, m any) any {
 	args := xaAirInstArgs(ins)
 	return alAnd(
@@ -3136,6 +3253,7 @@ func xaAirPwfMemoBitsOfP(ins any, m any) any {
 // Classifies the occurrences os of memo parameter m (position k of the block named hn): `(x w keeps)` with x the block
 // of its single nil test `(= (W i64) (l.val.bits m))` (w = its index) and keeps the occurrences outside the test and
 // the self edges (into hn at k); nil when m has a second test or a parameter-fact read.
+// local
 func xaAirPwfMemoClassify(os any, m any, hn any, k int64, blocks []any, st any) any {
 	if (os == nil) {
 		return st
@@ -3168,6 +3286,7 @@ func xaAirPwfMemoClassify(os any, m any, hn any, k int64, blocks []any, st any) 
 // The memo m is pure when it has no parameter fact (nil must fit it), it is read only by one nil test (see
 // xa-air-pwf-memo-test-pos) and by the not-nil arm of that test, and every edge passing it back into h passes the raw
 // parameter unchanged too (xa-air-pwf-memo-pairs-ok-p).
+// local
 func xaAirPwfMemoRawPos(h int64, k int64, blocks []any, blkidx any, unsafe any) int64 {
 	hb := alVecRef(blocks, h)
 	ps := xaAirBlkParams(hb)
@@ -3207,6 +3326,7 @@ func xaAirPwfMemoRawPos(h int64, k int64, blocks []any, blkidx any, unsafe any) 
 // True when every edge into the block named hn that passes the memo m at position k also passes the raw parameter
 // rn at position pr, checked over the terminators of blocks[b..nb): the memo then always boxes the current raw value,
 // or is nil.
+// local
 func xaAirPwfMemoPairsOkP(blocks []any, b int64, nb int64, hn any, k int64, pr int64, m any, rn any) any {
 	if (b >= nb) {
 		return true
@@ -3222,6 +3342,7 @@ func xaAirPwfMemoPairsOkP(blocks []any, b int64, nb int64, hn any, k int64, pr i
 }
 
 // xa-air-pwf-memo-pairs-ok-p over the terminator operands ops (`blk-ref` targets, alone or in a `sw-arm`).
+// local
 func xaAirPwfMemoPairsOpsP(ops any, hn any, k int64, pr int64, m any, rn any) any {
 	if (ops == nil) {
 		return true
@@ -3260,6 +3381,7 @@ func xaAirPwfMemoPairsOpsP(ops any, hn any, k int64, pr int64, m any, rn any) an
 // is `(= (W i64) (l.val.bits m))`, `(= (C b1) (l.eq W (i 7)))` and the terminator `br C T F` of x (W and C read
 // nowhere else), x lies off every cycle (it runs at most once per call), and the arms qualify
 // (xa-air-pwf-memo-arms); else -1.
+// local
 func xaAirPwfMemoTestPos(x int64, w int64, kp any, m any, ps any, blocks []any, blkidx any, unsafe any) int64 {
 	xb := alVecRef(blocks, x)
 	insts := xaAirBlkInsts(xb)
@@ -3282,6 +3404,7 @@ func xaAirPwfMemoTestPos(x int64, w int64, kp any, m any, ps any, blocks []any, 
 }
 
 // True when the only read of wn (occurrences os) is `(= (C b1) (l.eq wn (i 7)))` in block x, C named cn.
+// local
 func xaAirPwfMemoEq7P(os any, wn any, cn any, insts []any, x int64) any {
 	o := func() any { if (xaListLen(os) == 1) { return alHead(os) }; return nil }()
 	i := func() any { if ((!(o == nil)) && (nth(1, o) == x) && numberp(nth(2, o))) { return nth(2, o) }; return -1 }()
@@ -3320,6 +3443,7 @@ func xaAirPwfMemoEq7P(os any, wn any, cn any, insts []any, x int64) any {
 // holds exactly the box triple of a raw `f64` parameter of the header (ps; its position is the result), runs its
 // allocation where no raw pointer bits are live (it is not in the set unsafe) and joins the not-nil arm fr like m's
 // other read kp does (xa-air-pwf-memo-join-p); else -1.
+// local
 func xaAirPwfMemoArms(tr any, fr any, kp any, m any, ps any, x int64, blocks []any, blkidx any, unsafe any) int64 {
 	t0 := func() any { if (alEq(xaAirVOpTag(tr), alSym("blk-ref")) && (nth(2, tr) == nil)) { return alGet(blkidx, nth(1, tr)) }; return nil }()
 	ti := func() any { if ((t0 == nil) || alHas(unsafe, t0)) { return nil }; return t0 }()
@@ -3342,6 +3466,7 @@ func xaAirPwfMemoArms(tr any, fr any, kp any, m any, ps any, x int64, blocks []a
 // True when the nil arm's terminator tterm joins the not-nil arm fr (block fi) as m's other read kp does: either kp
 // is m passed at position q of x's edge into fr and tterm jumps to fr with the same arguments but the box r at q, or
 // kp is `ret m`, the whole of fr (entered from x without arguments), and tterm returns r.
+// local
 func xaAirPwfMemoJoinP(tterm any, r any, fr any, fi int64, kp any, m any, x int64, blocks []any) any {
 	where := nth(2, kp)
 	top := func() any { if (tterm == nil) { return "" }; return alStr(xaAirTermOp(tterm)) }()
@@ -3381,6 +3506,7 @@ func xaAirPwfMemoJoinP(tterm any, r any, fr any, fi int64, kp any, m any, x int6
 
 // True when the edge argument lists xs (of the test block) and ys (of the nil arm) agree everywhere but at position
 // q (counting from k), where xs passes m and ys passes r.
+// local
 func xaAirPwfMemoSameArgs(xs any, ys any, q int64, k int64, m any, r any) any {
 	if ((xs == nil) && (ys == nil)) {
 		return true
@@ -3409,6 +3535,7 @@ func xaAirPwfMemoSameArgs(xs any, ys any, q int64, k int64, m any, r any) any {
 }
 
 // True when every occurrence among os that lies in block b or s is an edge argument into block hn at position k.
+// local
 func xaAirPwfMemoOnlyP(os any, b int64, s int64, hn any, k int64) any {
 	if (os == nil) {
 		return true
@@ -3425,6 +3552,7 @@ func xaAirPwfMemoOnlyP(os any, b int64, s int64, hn any, k int64) any {
 }
 
 // Set of the blocks of the occurrence records os.
+// local
 func xaAirPwfMemoBlks(os any, acc any) any {
 	if (os == nil) {
 		return acc
@@ -3436,6 +3564,7 @@ func xaAirPwfMemoBlks(os any, acc any) any {
 // True when a walk over successors from the blocks wl reaches a block of the set us without entering block b: the box
 // defined in b (read in us) is then still live where the walk starts (the header), so a nil memo there could give
 // one value two boxes. A path through b meets a fresh definition of the box instead.
+// local
 func xaAirPwfMemoLiveP(wl any, b int64, us any, seen any, blocks []any, blkidx any) any {
 	if (wl == nil) {
 		return nil
@@ -3456,6 +3585,7 @@ func xaAirPwfMemoLiveP(wl any, b int64, us any, seen any, blocks []any, blkidx a
 }
 
 // True when block b is the only predecessor in the list ps.
+// local
 func xaAirPwfMemoSolePredP(ps any, b int64) any {
 	if (ps == nil) {
 		return true
@@ -3470,6 +3600,7 @@ func xaAirPwfMemoSolePredP(ps any, b int64) any {
 // argument r of block s at position k into block hn whose parameter there is a pure memo pairing the raw position pr
 // (cache mc: "h:k" -> pr), when s is r's block or its single successor, r has no other read in either, and r is dead
 // at hn (xa-air-pwf-memo-live-p). Prepended to acc; returns `(acc . mc)`.
+// local
 func xaAirPwfMemoCand(c any, os any, oc any, blocks []any, blkidx any, preds any, mc any, unsafe any, acc any) any {
 	if (os == nil) {
 		return alCons(acc, mc)
@@ -3545,6 +3676,7 @@ func xaAirPwfMemoCand(c any, os any, oc any, blocks []any, blkidx any, preds any
 }
 
 // Memo-nil plan over the candidates: block -> list of its edges `(s hn k r xr pr)` (xa-air-pwf-memo-cand).
+// local
 func xaAirPwfMemoPlan(cands any, oc any, blocks []any, blkidx any, preds any, mc any, unsafe any, acc any) any {
 	if (cands == nil) {
 		return acc
@@ -3586,6 +3718,7 @@ func xaAirPwfMemoSetNth(args any, k int64, v any, i int64, acc any) any {
 
 // Edge arguments args into block hn with each memo-nil edge of es that matches (its box at k, its raw value at pr)
 // passing the nil constant nv at k.
+// local
 func xaAirPwfMemoRwArgs(hn any, args any, es any, nv any) any {
 	if (es == nil) {
 		return args
@@ -3616,6 +3749,7 @@ func xaAirPwfMemoRwArgs(hn any, args any, es any, nv any) any {
 
 // Terminator operand op with the memo-nil edges es applied: a `blk-ref` (alone or as a `sw-arm` target) gets its
 // arguments rewritten (xa-air-pwf-memo-rw-args); any other operand is returned as is.
+// local
 func xaAirPwfMemoRwOp(op any, es any, nv any) any {
 	if alEq(xaAirVOpTag(op), alSym("blk-ref")) {
 		return []any{alSym("blk-ref"), nth(1, op), xaAirPwfMemoRwArgs(nth(1, op), nth(2, op), es, nv)}
@@ -3632,6 +3766,7 @@ func xaAirPwfMemoRwOp(op any, es any, nv any) any {
 }
 
 // Terminator operands ops with the memo-nil edges es applied (xa-air-pwf-memo-rw-op).
+// local
 func xaAirPwfMemoRwOps(ops any, es any, nv any, acc any) any {
 	if (ops == nil) {
 		return reverse(acc)
@@ -3642,6 +3777,7 @@ func xaAirPwfMemoRwOps(ops any, es any, nv any, acc any) any {
 
 // Applies the memo-nil plan to blocks[b..nb): each planned block ends with a fresh `(h.const nil)` that its edges pass
 // (names from id, kept clear of valtbl). Returns the new block vector.
+// local
 func xaAirPwfMemoApply(blocks []any, b int64, nb int64, plan any, valtbl any, id int64, acc any) any {
 	if (b >= nb) {
 		return xaAirListToVec(reverse(acc))
@@ -3712,12 +3848,14 @@ func xaAirPwfMemoRun(blocks []any, nb int64, cands any, blkidx any, valtbl any, 
 
 // True when a value of type ty is raw bits that a moving GC does not update: anything but `val` (rooted), `b1` and
 // `ptr` (which never crosses a block, rule P1).
+// local
 func xaAirPwfGcRawTyP(ty any) any {
 	s := alStr(ty)
 	return (!(alEqual(s, "val") || alEqual(s, "b1") || alEqual(s, "ptr")))
 }
 
 // True when an operand is an immediate within the low 3 tag bits (0..7).
+// local
 func xaAirPwfGcLowImmP(op any) any {
 	return (alEq(xaAirVOpTag(op), alSym("imm-i")) &&
 		numberp(xaAirVOpArg1(op)) &&
@@ -3729,6 +3867,7 @@ func xaAirPwfGcLowImmP(op any) any {
 // its facts in valtbl or a definition in the set np), `l.ptr.to.i64`, the heap pointer or limit, or any other non-load
 // instruction with a tainted operand (set tm), except `(l.and w m)` with 0 <= m <= 7: an object moves to another
 // 8-aligned address, so its tag bits stay.
+// local
 func xaAirPwfGcTaintsP(ins any, opstr any, tm any, np any, valtbl any) any {
 	args := xaAirInstArgs(ins)
 	if alEqual(opstr, "l.val.bits") {
@@ -3751,6 +3890,7 @@ func xaAirPwfGcTaintsP(ins any, opstr any, tm any, np any, valtbl any) any {
 }
 
 // tm with every raw-typed destination of ds added.
+// local
 func xaAirPwfGcTaintDsts(ds any, tm any) any {
 	if (ds == nil) {
 		return tm
@@ -3762,6 +3902,7 @@ func xaAirPwfGcTaintDsts(ds any, tm any) any {
 }
 
 // Taint of the instructions insts[i..n) (see xa-air-pwf-gc-taints-p), added to tm.
+// local
 func xaAirPwfGcTaintInsts(insts []any, i int64, n int64, tm any, np any, valtbl any) any {
 	if (i >= n) {
 		return tm
@@ -3787,6 +3928,7 @@ func xaAirPwfGcTaintInsts(insts []any, i int64, n int64, tm any, np any, valtbl 
 }
 
 // tm with each raw-typed parameter of ps added whose edge argument (args, in order) is tainted.
+// local
 func xaAirPwfGcTaintParams(ps any, args any, tm any) any {
 	if ((ps == nil) || (args == nil)) {
 		return tm
@@ -3799,6 +3941,7 @@ func xaAirPwfGcTaintParams(ps any, args any, tm any) any {
 }
 
 // Taint of the block parameters fed by the edges among terminator operands ops (`blk-ref` and `sw-arm` targets).
+// local
 func xaAirPwfGcTaintEdges(ops any, tm any, blocks []any, blkidx any) any {
 	if (ops == nil) {
 		return tm
@@ -3821,6 +3964,7 @@ func xaAirPwfGcTaintEdges(ops any, tm any, blocks []any, blkidx any) any {
 }
 
 // Set of the `val`s that non-pointer instructions (xa-air-opt-licm-nonptr-def-p) define in insts[i..n), added to acc.
+// local
 func xaAirPwfGcNpInsts(insts []any, i int64, n int64, acc any) any {
 	if (i >= n) {
 		return acc
@@ -3854,6 +3998,7 @@ func xaAirPwfGcNpBlks(blocks []any, b int64, nb int64, acc any) any {
 }
 
 // One taint round over blocks[b..nb): instructions in order, then the edges into block parameters.
+// local
 func xaAirPwfGcTaintBlks(blocks []any, b int64, nb int64, tm any, np any, valtbl any, blkidx any) any {
 	if (b >= nb) {
 		return tm
@@ -3886,6 +4031,7 @@ func xaAirPwfGcTaint(blocks []any, nb int64, np any, valtbl any, blkidx any, tm 
 }
 
 // Tainted operands among ops (edge arguments included) that the set def does not hold, added to the set acc.
+// local
 func xaAirPwfGcExposedOps(ops any, tm any, def any, acc any) any {
 	if (ops == nil) {
 		return acc
@@ -3921,6 +4067,7 @@ func xaAirPwfGcDefDsts(ds any, acc any) any {
 
 // `(ub . db)` of a block from insts[i..n) and its terminator term: ub the tainted values it reads before any
 // definition in the block (its parameters count as read), db the names its instructions define.
+// local
 func xaAirPwfGcUbdb(insts []any, i int64, n int64, term any, tm any, ub any, db any) any {
 	if (i >= n) {
 		return alCons(func() any { if (term == nil) { return ub }; return xaAirPwfGcExposedOps(xaAirTermArgs(term), tm, db, ub) }(), db)
@@ -3966,6 +4113,7 @@ func xaAirPwfGcOut(ss any, lin any, acc any) any {
 
 // Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
 // not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
+// local
 func xaAirPwfGcTop(b int64, blocks []any, blkidx any, ubdm any, lin any) any {
 	ud := alGet(ubdm, b)
 	out := xaAirPwfGcOut(xaAirOptBlkSuccsOpt(alVecRef(blocks, b), blkidx, nil), lin, map[any]any{})
@@ -3999,6 +4147,7 @@ func xaAirPwfGcDelParams(ps any, m any) any {
 
 // One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
 // set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
+// local
 func xaAirPwfGcLiveRound(ord any, blocks []any, blkidx any, ubdm any, lin any, changed any) any {
 	if (ord == nil) {
 		return alCons(lin, changed)
@@ -4016,6 +4165,7 @@ func xaAirPwfGcLiveRound(ord any, blocks []any, blkidx any, ubdm any, lin any, c
 }
 
 // Fixpoint of xa-air-pwf-gc-live-round.
+// local
 func xaAirPwfGcLiveFix(ord any, blocks []any, blkidx any, ubdm any, lin any) any {
 	r := xaAirPwfGcLiveRound(ord, blocks, blkidx, ubdm, lin, nil)
 	if alTruthy(alTail(r)) {
@@ -4026,6 +4176,7 @@ func xaAirPwfGcLiveFix(ord any, blocks []any, blkidx any, ubdm any, lin any) any
 }
 
 // Block -> `(ub . db)` map (xa-air-pwf-gc-ubdb) of the blocks of the list ord.
+// local
 func xaAirPwfGcUbdm(ord any, blocks []any, tm any, acc any) any {
 	if (ord == nil) {
 		return acc
@@ -4042,6 +4193,7 @@ func xaAirPwfGcUbdm(ord any, blocks []any, tm any, acc any) any {
 }
 
 // Set of the blocks of ord whose top (xa-air-pwf-gc-top) holds a live tainted value, added to acc.
+// local
 func xaAirPwfGcUnsafeSet(ord any, blocks []any, blkidx any, ubdm any, lin any, acc any) any {
 	if (ord == nil) {
 		return acc
@@ -5125,6 +5277,7 @@ func xaAirOptKdEvalCargs(args any, cm any, acc any) any {
 }
 
 // Join two equal-length interval lists elementwise.
+// local
 func xaAirOptKdJoinTuples(a any, b any, acc any) any {
 	if ((a == nil) || (b == nil)) {
 		return reverse(acc)
@@ -5137,6 +5290,7 @@ func xaAirOptKdJoinTuples(a any, b any, acc any) any {
 }
 
 // Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
+// local
 func xaAirOptKdAddOne(tgt any, tup any, seedM any) any {
 	if (!(alHas(seedM, tgt))) {
 		return alPut(seedM, tgt, tup)
@@ -5203,6 +5357,7 @@ func xaAirOptKdScanCallInsts(insts []any, i int64, n int64, self any, cm any, es
 }
 
 // Scan blocks `b..nb-1` of caller `self` for escapes and direct calls/tailcalls into `mod-local` callees.
+// local
 func xaAirOptKdScanCallBlks(blocks []any, b int64, nb int64, self any, cm any, escM any, seedM any) any {
 	if (b >= nb) {
 		return alCons(escM, seedM)
@@ -5829,6 +5984,7 @@ func xaAirKdHop2AnyP(fns any, escM any, seed0 any) any {
 }
 
 // Re-scan module functions with invariant round-1 caller seeds to capture 2-hop constants (e.g. `cap`).
+// local
 func xaAirKdScanFnsHop2(fns any, escM any, seed0 any) any {
 	if alTruthy(xaAirKdHop2AnyP(fns, escM, seed0)) {
 		return xaAirKdHop2Loop(fns, escM, seed0, map[any]any{})
@@ -5838,6 +5994,7 @@ func xaAirKdScanFnsHop2(fns any, escM any, seed0 any) any {
 }
 
 // True when `tup` carries at least one tight interval (upper bound below max tagged fixnum or lower bound > 0).
+// local
 func xaAirKdHasTightSeedP(tup any) any {
 	if (tup == nil) {
 		return nil

@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 246 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_pat_slots/4, xa_ref_fv_push_pat_code/4, xa_ref_fv_push_rec_items/2, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_alias_parts_decl/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_pat_slots/4, xa_ref_hy_push_pat_code/4, xa_ref_hy_push_cls/4, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_promote_fields/4, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_rw_some_bnds/7, xa_ref_rw_some_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
+-export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_conj/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_spec_kind/3, xa_ref_collect_tnames/2, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_code/1, xa_ref_fv_add_names/2, xa_ref_fv_scan/6, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_rec_items/2, xa_ref_pat_var_p/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_collect_refs/5, xa_ref_resolve_all/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_hy_walk/3, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_lam/4, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_sig/4, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_specs/4, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_values_slots/8, xa_ref_lam_form_p/1, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_spec_maybe_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_needs_top_p/1, xa_ref_needs_p/1, xa_ref_names_alias_loop/3, xa_ref_chk_no_self/3, xa_ref_rec_alias_set/2, xa_ref_chk_rec_cycles/4, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_sig/4, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_rec_reach/7, xa_ref_desugar_if/2, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_vecset_or_seal/3, xa_ta_sub_eff/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
 
 %% Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
 xa_ref_low(X) ->
@@ -45,6 +45,7 @@ xa_ref_binder_sym_p(X) ->
 %% inside the predicate. That is capture-avoiding in both directions: a binding inside the predicate that
 %% shadows the binder keeps its own meaning, and a predicate that mentions the target name reads the target it
 %% always meant, so no rename can turn a predicate into a tautology.
+% local
 xa_ref_bind_pred(Pred, Bsym, To) ->
     case (Pred =:= nil orelse Pred =:= []) of
         true -> nil;
@@ -63,6 +64,7 @@ xa_ref_conj(A, B) ->
 
 %% True when `hd` heads a type expression rather than a predicate call, so `(map k (vec k))` is never read as a
 %% refinement of `map` and `(> p 0)` always is.
+% local
 xa_ref_type_head_p(Hd, Tnames) ->
     case is_atom(Hd) of
         true ->
@@ -136,6 +138,7 @@ xa_ref_param_head_p(S) ->
 
 %% True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
 %% or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
+% local
 xa_ref_base_ok_p(Hd, Tnames) ->
     case is_atom(Hd) of
         true ->
@@ -169,6 +172,7 @@ xa_ref_base_ok_p(Hd, Tnames) ->
 %% type, or a type this unit declares with arity 0. Such a base can never head a type application, so a
 %% binder that merely shares a declared type's name (`(type Port (i64 p ...))`, whose own folded name is the
 %% binder, or a binder named after a sibling struct) is still a binder, not a type argument.
+% local
 xa_ref_base_atomic_p(Hd, Tnames) ->
     case is_atom(Hd) of
         true ->
@@ -228,6 +232,7 @@ xa_ref_spec_kind(Texpr, Tnames, Tpset) ->
 
 %% Rejects a refinement spec whose binder is not a plain variable symbol, keeping a malformed alias or field
 %% from silently compiling as an unconstrained type.
+% local
 xa_ref_chk_spec(Kind, Texpr, Ctx) ->
     case (Kind =:= 1) of
         true -> error(("Type error: refinement binder must be a variable symbol in " ++ (Ctx ++ (": " ++ format_sexp(Texpr)))));
@@ -254,6 +259,7 @@ xa_ref_collect_tnames(Forms, Acc) ->
 
 %% Type parameters of a `(type (Name a) ...)` header as a lookup set, so a generic alias body never reads its own
 %% parameter as a refinement binder.
+% local
 xa_ref_hdr_tpset(Hdr) ->
     xa_str_list_to_avl(al_nth(2, xa_parse_type_hdr(Hdr, "Type error")), nil).
 
@@ -288,6 +294,7 @@ xa_ref_fv_binder_head_p(S) ->
 %% a binding form the scan does not model included, has all of its arguments scanned as expressions, so an unmodelled
 %% binder fails closed as a free name instead of hiding a real free variable (a skipped `case` or `match` arm let
 %% `(case p ((0) t) (t (= p y)))` read the use site's `y`).
+% local
 xa_ref_fv_opaque_head_p(S) ->
     xa_str_in(S, "quote", "__xa_vec_lit").
 
@@ -299,6 +306,7 @@ xa_ref_qq_form_p(X) ->
         al_null(al_cdr(al_cdr(X)))).
 
 %% True for a well-formed `,` or `,@` hole, `(unquote E)` or `(unquote-splicing E)`, of a quasiquote template.
+% local
 xa_ref_qq_hole_p(X) ->
     case (is_list(X) andalso X =/= []) of
         true ->
@@ -320,6 +328,7 @@ xa_ref_qq_code(X) ->
     end.
 
 %% Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token.
+% local
 xa_ref_fv_literal_sym_p(X) ->
     case (X =:= nil orelse X =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -338,6 +347,7 @@ xa_ref_fv_literal_sym_p(X) ->
     end.
 
 %% Name bound by one `let` binding or `lambda` parameter entry (`x`, `(x e)`, `((x T) e)`, `(x T pred)`).
+% local
 xa_ref_fv_bnd_name(B) ->
     case is_atom(B) of
         true -> B;
@@ -369,6 +379,7 @@ xa_ref_fv_add_names(Bs, Sc) ->
     end.
 
 %% Pushes every initializer expression of a `let` binding list onto the scan worklist under scope `sc`.
+% local
 xa_ref_fv_push_inits(Bs, Sc, Stk) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> Stk;
@@ -388,6 +399,7 @@ xa_ref_fv_push_inits(Bs, Sc, Stk) ->
 %% earlier bindings introduce and no later one. Extending the scope with all of them upfront would let a
 %% later binding back-shadow a free name in an earlier initializer, so `(let* ((a y) (y 1)) (= p a))` read
 %% the use site's `y` while the scan called it bound.
+% local
 xa_ref_fv_push_inits_seq(Bs, Sc, Stk) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> Stk;
@@ -410,6 +422,7 @@ xa_ref_fv_push_inits_seq(Bs, Sc, Stk) ->
 
 %% Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
 %% tokens are types rather than expressions.
+% local
 xa_ref_fv_lam_body(E) ->
     Rest = al_cdr(al_cdr(E)),
     case ((is_list(Rest) andalso Rest =/= []) andalso
@@ -481,6 +494,7 @@ xa_ref_fv_scan(Stk, Bsym, Ctx, Hs, Tn, N) ->
 
 %% Records call head `h` in the head set unless it names the binder, a name bound inside the predicate or a core
 %% special form, which no local binding can shadow (`(let ((or f)) (or a b))` still means the special form).
+% local
 xa_ref_fv_add_head(H, Bsym, Sc, Hs) ->
     S = xa_ref_low(H),
     case ((S =:= xa_ref_low(Bsym)) orelse
@@ -494,6 +508,7 @@ xa_ref_fv_add_head(H, Bsym, Sc, Hs) ->
 %% inline refinement spec of a typed `let` / `let*` / `par-let` binder or `bind` / `mv-let` variable included: the
 %% lambda pass checks each where its binder is bound, so a free `y` in `(let (((a (i64 q (= q y))) p)) a)` read the use
 %% site's `y` (`xa-ref-fv-push-bnd-specs`).
+% local
 xa_ref_fv_push_binder(E, Sc, Tn, Rem) ->
     Hs = xa_ref_low(al_car(E)),
     Bs = xa_nth_safe(1, E),
@@ -666,6 +681,7 @@ xa_ref_ctr_elems(U, Tn) ->
     end.
 
 %% `xa-ref-fv-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+% local
 xa_ref_fv_push_leaves(Ts, Sc, Tn, Stk) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> Stk;
@@ -728,6 +744,7 @@ xa_ref_fv_push_var_specs(Vs, Sc, Tn, Stk) ->
 
 %% Pushes the inline refinements of every `lambda` parameter: the third slot of `(x T pred)` and the predicates of an
 %% inline spec in the type slot.
+% local
 xa_ref_fv_push_param_refs(Ps, Sc, Tn, Stk) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> Stk;
@@ -748,6 +765,7 @@ xa_ref_fv_push_param_refs(Ps, Sc, Tn, Stk) ->
     end.
 
 %% Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+% local
 xa_ref_fv_push_pat_slots(Slots, Sc, Tn, Stk) ->
     case (Slots =:= nil orelse Slots =:= []) of
         true -> Stk;
@@ -768,6 +786,7 @@ xa_ref_fv_push_pat_slots(Slots, Sc, Tn, Stk) ->
     end.
 
 %% Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+% local
 xa_ref_fv_push_pat_code(Pat, Sc, Tn, Stk) ->
     case al_null(xa_mpat_pslots_p(Pat)) of
         true -> Stk;
@@ -802,6 +821,7 @@ xa_ref_fv_push_rec_items(Its, Stk) ->
 %% Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
 %% `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
 %% the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
+% local
 xa_ref_fv_push_clauses(Cls, Sc, Mode, Tn, Stk) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -855,6 +875,7 @@ xa_ref_fv_push_clauses(Cls, Sc, Mode, Tn, Stk) ->
     end.
 
 %% True for the `(:after ms)` head of a `recv-match` timeout clause, which matches no message and binds nothing.
+% local
 xa_ref_recv_after_p(C0) ->
     ((is_list(C0) andalso C0 =/= []) andalso
         is_atom(al_car(C0)) andalso
@@ -862,6 +883,7 @@ xa_ref_recv_after_p(C0) ->
 
 %% Scope a `match` / `recv-match` clause guard and body see: `sc` plus the variables the clause pattern binds, and
 %% nothing more for the bare catch-all `else` (`xa-mac-norm-top-else`).
+% local
 xa_ref_clause_binds(Pat, Tn, Sc) ->
     case (is_atom(Pat) andalso (xa_ref_low2(Pat) =:= "else")) of
         true -> Sc;
@@ -872,6 +894,7 @@ xa_ref_clause_binds(Pat, Tn, Sc) ->
 %% vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
 %% `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
 %% unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
+% local
 xa_ref_fv_pat_names(Stk, Tn, Sc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Sc;
@@ -962,6 +985,7 @@ xa_ref_collect_vars(Forms, Acc) ->
     end.
 
 %% Records each variant name of one `data` declaration, bare (`Non`) or with fields (`(Som v)`).
+% local
 xa_ref_put_vars(Vs, Acc) ->
     case al_null((is_list(Vs) andalso Vs =/= [])) of
         true -> Acc;
@@ -1036,6 +1060,7 @@ xa_ref_collect_refs(Forms, Tnames, Tab, Plains, Order) ->
 %% Walks an alias chain from `nm`, collecting each level as `(binder . predicates)` from the innermost base
 %% outward; a plain alias is followed through, a chain ending at a foreign refined alias (the `" ?foreign"` table of
 %% `tab`) takes its serialized levels first, and a repeated name is a cycle and fails closed.
+% local
 xa_ref_chain_loop(Nm, Tab, Plains, Seen, Acc) ->
     case (not al_null(xa_sb_has_p(Nm, Seen))) of
         true -> error(("Type error: cyclic refined type alias " ++ Nm));
@@ -1058,6 +1083,7 @@ xa_ref_chain_loop(Nm, Tab, Plains, Seen, Acc) ->
 
 %% Resolves one alias to its base-first list of `(binder . predicates)` levels, so a chained alias such as
 %% `(type PrivPort (Port p (<= p 1023)))` carries `Port`'s range ahead of its own bound.
+% local
 xa_ref_resolve_one(Nm, Tab, Plains) ->
     xa_ref_chain_loop(Nm, Tab, Plains, nil, nil).
 
@@ -1076,10 +1102,12 @@ xa_ref_resolve_all(Names, Tab, Plains, Acc) ->
     end.
 
 %% Conjoins the predicates of one chain level under a `let` binding its own binder to `to`.
+% local
 xa_ref_level_pred(Lv, To) ->
     xa_ref_bind_pred(xa_vecn_conj_list(al_cdr(Lv)), al_car(Lv), To).
 
 %% Folds every chain level of a resolved alias into one predicate over `to`.
+% local
 xa_ref_levels_pred(Lvs, To, Acc) ->
     case (Lvs =:= nil orelse Lvs =:= []) of
         true -> Acc;
@@ -1087,6 +1115,7 @@ xa_ref_levels_pred(Lvs, To, Acc) ->
     end.
 
 %% Predicate of refined alias `nm` over the value `to`, or nil when `nm` carries no refinement.
+% local
 xa_ref_alias_pred(Nm, To, Rtab) ->
     Lvs = xa_sb_get_val(Nm, Rtab),
     case (Lvs =:= nil orelse Lvs =:= []) of
@@ -1097,6 +1126,7 @@ xa_ref_alias_pred(Nm, To, Rtab) ->
 %% `xa-ref-alias-pred` for a type name read where the generic type parameters `tpset` are in scope: a parameter that
 %% shares a refined alias's spelling (`(def (id E) ((x E)) -> E x)` beside `(type E (i64 p (even-p p)))`) names the
 %% parameter, never the alias, so it contributes no predicate.
+% local
 xa_ref_alias_pred_tp(Nm, To, Rtab, Tpset) ->
     case (not al_null(xa_sb_has_p(Nm, Tpset))) of
         true -> nil;
@@ -1163,6 +1193,7 @@ xa_ref_alias_part(Rawt, To, Rtab, Tn, Tpset, Ret) ->
 %% Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
 %% declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
 %% records and container key and element types (bounded worklist).
+% local
 xa_ref_alias_parts_decl(Ts, To, Rtab, Tn, Acc, N) ->
     case ((Ts =:= nil orelse Ts =:= []) orelse (N > 512)) of
         true -> Acc;
@@ -1236,6 +1267,7 @@ xa_ref_ctr_alias_part(Rawt, To, Rtab, Tn, Tpset) ->
 
 %% Conjoined `xa-ref-alias-part` of the field types of an inline record (`xa-ref-rec-leaves`) or of a container's key and
 %% element types (a nil key type contributes nothing).
+% local
 xa_ref_alias_parts(Ts, To, Rtab, Tn, Tpset, Acc) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> Acc;
@@ -1253,6 +1285,7 @@ xa_ref_alias_parts(Ts, To, Rtab, Tn, Tpset, Acc) ->
 %% Rejects an expansion site where a local binding shares the name of a function the alias predicate calls: the
 %% synthesized contract or always-on `lambda` guard would call that local instead (a `len` parameter or enclosing
 %% `let` turned `(> (len s) 0)` into a call of an integer, and a local `even-p` lambda waived the check outright).
+% local
 xa_ref_hy_chk(Pred, Locals, Ctx, Tn) ->
     case ((Pred =:= nil orelse Pred =:= []) orelse (Locals =:= nil orelse Locals =:= [])) of
         true -> true;
@@ -1265,6 +1298,7 @@ xa_ref_hy_chk(Pred, Locals, Ctx, Tn) ->
     end.
 
 %% Hygiene of every refined-alias binder of a parameter or field list against the local set.
+% local
 xa_ref_hy_chk_binders(Ps, Locals, Rtab, Tn, Tpset, Ctx) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> true;
@@ -1289,6 +1323,7 @@ xa_ref_hy_chk_binders(Ps, Locals, Rtab, Tn, Tpset, Ctx) ->
 %% Hygiene of a definition's refinements: parameter predicates against the parameter names its synthesized
 %% `requires` sees, the return predicate against those plus `result`, which its `ensures` binds (a helper named
 %% `result` was captured by the return value, waiving the check or trapping "Not callable" on valid data).
+% local
 xa_ref_hy_chk_def(Ps, Sig, Rtab, Tn, Tpset, Ctx) ->
     Locals = xa_ref_fv_add_names(Ps, nil),
     case al_truthy(xa_ref_hy_chk_binders(Ps, Locals, Rtab, Tn, Tpset, Ctx)) of
@@ -1303,6 +1338,7 @@ xa_ref_hy_chk_def(Ps, Sig, Rtab, Tn, Tpset, Ctx) ->
 
 %% Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
 %% multi-value `(values T0 T1 ...)` return (`xa-ref-rw-values-slots` checks slot `k` over `result` / `__xa_cr<k>`).
+% local
 xa_ref_hy_chk_ret(Rawret, Locals, Rtab, Tn, Tpset, Ctx) ->
     case al_truthy(xa_ref_values_ret_p(Rawret)) of
         true -> xa_ref_hy_chk_binders(xa_ref_slot_specs(al_cdr(Rawret), 0, nil), Locals, Rtab, Tn, Tpset, Ctx);
@@ -1310,6 +1346,7 @@ xa_ref_hy_chk_ret(Rawret, Locals, Rtab, Tn, Tpset, Ctx) ->
     end.
 
 %% The slots of a `(values T0 T1 ...)` return as `(name T)` specs over the names their `ensures` binds.
+% local
 xa_ref_slot_specs(Slots, Idx, Acc) ->
     case al_null((is_list(Slots) andalso Slots =/= [])) of
         true -> lists:reverse(Acc);
@@ -1329,6 +1366,7 @@ xa_ref_slot_specs(Slots, Idx, Acc) ->
 
 %% Hygiene of a `struct` or ADT variant's refined-alias fields: the generated constructor's `requires` sees every
 %% field name, and the generated accessor's `ensures` binds `result`.
+% local
 xa_ref_hy_chk_fields(Fs, Rtab, Tn, Tpset, Ctx) ->
     xa_ref_hy_chk_binders(
         Fs,
@@ -1341,6 +1379,7 @@ xa_ref_hy_chk_fields(Fs, Rtab, Tn, Tpset, Ctx) ->
 
 %% Hygiene of every refined `lambda` of one top-level form, each checked against the binders that actually enclose
 %% it plus its own parameters: the locals its always-on guards run under. The form is in declaration position.
+% local
 xa_ref_hy_chk_form(F, Rtab, Tn) ->
     xa_ref_hy_walk(xa_ref_hy_push_decl(F, [nil], Tn, nil), Rtab, Tn).
 
@@ -1374,6 +1413,7 @@ xa_ref_hy_walk(Stk, Rtab, Tn) ->
 %% contract assertion of each refined typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder under the binders in
 %% scope where `xa-ref-lam-fix` places it. A function parameter named `even-p` was called by an `Even` binder's check.
 %% Under generic type parameters each such binder's and `lambda`'s types take `xa-ref-tp-chk-node` first.
+% local
 xa_ref_hy_chk_node(X, Hs, Env, Rtab, Tn) ->
     _Tp = case al_null(al_cdr(Env)) of
         true -> true;
@@ -1412,6 +1452,7 @@ xa_ref_hy_chk_node(X, Hs, Env, Rtab, Tn) ->
 %% parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
 %% / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
 %% (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
+% local
 xa_ref_tp_chk_node(X, Hs, Tps, Rtab, Tn) ->
     case ((Hs =:= "lambda") andalso al_truthy(xa_ref_lam_form_p(X))) of
         true -> Sig = xa_split_defun_sig(al_cdr(al_cdr(X))),
@@ -1442,6 +1483,7 @@ xa_ref_tp_chk_node(X, Hs, Tps, Rtab, Tn) ->
 
 %% The type a `lambda` return refines: the head of a two-element `(T pred)` return with a predicate-shaped `pred`, else
 %% the return itself.
+% local
 xa_ref_tp_ret_head(Rawret, Tn, Tps) ->
     case ((is_list(Rawret) andalso Rawret =/= []) andalso
         al_truthy(xa_asm_proper_list_p(Rawret)) andalso
@@ -1452,6 +1494,7 @@ xa_ref_tp_ret_head(Rawret, Tn, Tps) ->
     end.
 
 %% `xa-ref-tp-chk-type` over the type of every `(name T ...)` entry of a parameter or variable list.
+% local
 xa_ref_tp_chk_specs(Ps, Tps, Rtab, Tn) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> true;
@@ -1466,6 +1509,7 @@ xa_ref_tp_chk_specs(Ps, Tps, Rtab, Tn) ->
     end.
 
 %% `xa-ref-tp-chk-type` over the type of every typed binding `((name T) init)` of a `let` binding list.
+% local
 xa_ref_tp_chk_bnds(Bs, Tps, Rtab, Tn) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> true;
@@ -1482,6 +1526,7 @@ xa_ref_tp_chk_bnds(Bs, Tps, Rtab, Tn) ->
 %% Rejects a type annotation, read through `(? ...)` and the field types of an inline record, that spells a refinement
 %% spec `(Base b pred ...)` over a non-parameter base whose binder `b` is in `tps`: "Type error: Type [alias] <base>
 %% expects 0 type arguments, got <n>", as the type checks reject it in a generic definition.
+% local
 xa_ref_tp_chk_type(Texpr, Tps, Rtab, Tn) ->
     U = al_car(xa_ref_unwrap_opt(Texpr, 0)),
     case al_truthy(xa_rec_type_p(U)) of
@@ -1510,6 +1555,7 @@ end ++ (B ++ (" expects 0 type arguments, got " ++ al_str((xa_list_len(U) - 1)))
     end.
 
 %% `xa-ref-tp-chk-type` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+% local
 xa_ref_tp_chk_leaves(Ts, Tps, Rtab, Tn) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> true;
@@ -1522,6 +1568,7 @@ xa_ref_tp_chk_leaves(Ts, Tps, Rtab, Tn) ->
     end.
 
 %% True for a typed binding `((name T) init)`, the shape whose refinement `xa-ref-rw-let-bnds` checks.
+% local
 xa_ref_typed_bnd_p(B) ->
     case (is_list(B) andalso B =/= []) of
         true ->
@@ -1534,6 +1581,7 @@ xa_ref_typed_bnd_p(B) ->
     end.
 
 %% True for a typed binder `(name T)` of a `let` binding or a `bind` / `mv-let` variable list.
+% local
 xa_ref_typed_var_p(V) ->
     case (is_list(V) andalso V =/= []) of
         true ->
@@ -1546,6 +1594,7 @@ xa_ref_typed_var_p(V) ->
     end.
 
 %% Hygiene of one typed binder `(name T)` of form `hs`: its alias-contributed predicate against `locals`.
+% local
 xa_ref_hy_chk_bnd(V, Hs, Locals, Rtab, Tn, Tps) ->
     xa_ref_hy_chk(
         xa_ref_alias_part(al_nth(1, V), al_car(V), Rtab, Tn, Tps, nil),
@@ -1556,6 +1605,7 @@ xa_ref_hy_chk_bnd(V, Hs, Locals, Rtab, Tn, Tps) ->
 
 %% Hygiene of a parallel `let` / `par-let`: each refined binding is checked inside its own initializer
 %% (`xa-ref-rw-let-bnds`), where the outer scope `locals` and the binder itself are bound and no sibling is.
+% local
 xa_ref_hy_chk_let_bnds(Bs, Hs, Locals, Rtab, Tn, Tps) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> true;
@@ -1578,6 +1628,7 @@ xa_ref_hy_chk_let_bnds(Bs, Hs, Locals, Rtab, Tn, Tps) ->
 
 %% Hygiene of a `let*`: each refined binding is checked right after it binds (`xa-ref-fold-letstar`), under the outer
 %% scope, every earlier binder and itself.
+% local
 xa_ref_hy_chk_seq_bnds(Bs, Locals, Rtab, Tn, Tps) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> true;
@@ -1593,6 +1644,7 @@ xa_ref_hy_chk_seq_bnds(Bs, Locals, Rtab, Tn, Tps) ->
 
 %% Hygiene of a `bind` / `mv-let` variable list: every refined variable is checked at the head of the body
 %% (`xa-ref-rw-bind-vars`), where all of the variables are bound.
+% local
 xa_ref_hy_chk_vars(Vs, Hs, Locals, Rtab, Tn, Tps) ->
     case al_null((is_list(Vs) andalso Vs =/= [])) of
         true -> true;
@@ -1607,6 +1659,7 @@ xa_ref_hy_chk_vars(Vs, Hs, Locals, Rtab, Tn, Tps) ->
     end.
 
 %% Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under.
+% local
 xa_ref_hy_chk_lam(X, Locs, Rtab, Tn, Tps) ->
     Sig = xa_split_defun_sig(al_cdr(al_cdr(X))),
     case al_truthy(xa_ref_hy_chk_binders(xa_nth_safe(1, X), Locs, Rtab, Tn, Tps, "lambda")) of
@@ -1661,10 +1714,12 @@ xa_ref_tp_names(Ps, Tps) ->
     end.
 
 %% The walker scope `env` with the names a binder or parameter list introduces added to its value binders.
+% local
 xa_ref_hy_env_add(Bs, Env) ->
     al_cons(xa_ref_fv_add_names(Bs, al_car(Env)), al_cdr(Env)).
 
 %% The walker scope `env` with the one lowercase name `s` added to its value binders.
+% local
 xa_ref_hy_env_put(S, Env) ->
     al_cons(xa_avl_put(S, true, al_car(Env)), al_cdr(Env)).
 
@@ -1809,6 +1864,7 @@ xa_ref_hy_push_decl(F, Env, Tn, Stk) ->
     end.
 
 %% `xa-ref-hy-push-decl` over every element of an `impl` body after its head; an atom tail holds no form.
+% local
 xa_ref_hy_push_decls(Ms, Env, Tn, Stk) ->
     case (is_list(Ms) andalso Ms =/= []) of
         true -> xa_ref_hy_push_decls(al_cdr(Ms), Env, Tn, xa_ref_hy_push_decl(al_car(Ms), Env, Tn, Stk));
@@ -1820,6 +1876,7 @@ xa_ref_hy_push_decls(Ms, Env, Tn, Stk) ->
 %% `xa-ref-fold-letstar`): the outer scope and the binder itself, plus every earlier binder of a `let*`. Left out, a
 %% nested `(let (((w Even) q)) w)` in such a spec escaped the hygiene check, and its `even-p` call reached a local
 %% `even-p`.
+% local
 xa_ref_hy_push_bnd_specs(Bs, Env, Seq, Tn, Stk) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> Stk;
@@ -1842,6 +1899,7 @@ xa_ref_hy_push_bnd_specs(Bs, Env, Seq, Tn, Stk) ->
 
 %% Pushes the inline spec predicates of each typed `(name T)` variable of a `bind` / `mv-let` under `env`, which binds
 %% every variable, as the checks at the head of the body see them (`xa-ref-rw-bind-vars`).
+% local
 xa_ref_hy_push_var_specs(Vs, Env, Tn, Stk) ->
     case al_null((is_list(Vs) andalso Vs =/= [])) of
         true -> Stk;
@@ -1873,6 +1931,7 @@ xa_ref_hy_push_lam(X, Env, Tn, Stk) ->
 %% Pushes a definition's code under the scopes its contract lowering gives it: inline parameter refinements, `requires`
 %% and `decreases` clauses and the body under the parameters, its `->` return refinement and every leading `ensures`
 %% clause under the parameters plus `result`, the return value both are checked against.
+% local
 xa_ref_hy_push_def(X, Env, Tn, Stk) ->
     Penv = xa_ref_hy_env_add(xa_nth_safe(2, X), Env),
     Sig = xa_split_defun_sig(xa_ref_tail(3, X)),
@@ -1885,6 +1944,7 @@ xa_ref_hy_push_def(X, Env, Tn, Stk) ->
 
 %% Pushes a definition body: each leading contract clause (never the last form, as `xa-split-defun-contracts` peels
 %% them) under `env`, an `ensures` one under `env` plus `result`, then the remaining forms under `env`.
+% local
 xa_ref_hy_push_body(Body, Env, Stk) ->
     case ((is_list(Body) andalso Body =/= []) andalso
         al_pairp(al_cdr(Body)) andalso
@@ -1935,6 +1995,7 @@ xa_ref_sig_parts(M) ->
 %% (`xa-ref-hy-push-sig`). Walking a required method as plain code left its parameters and `result` out of scope, so a
 %% `(requires ...)` whose refined lambda's guard calls `len` passed a trait parameter `len` by, which the impl's carried
 %% copy then called.
+% local
 xa_ref_hy_push_trait(Ms, Env, Tn, Stk) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> Stk;
@@ -1959,6 +2020,7 @@ xa_ref_hy_push_sig(M, Env, Tn, Stk) ->
 
 %% Pushes the contract clauses of a required trait method: an `ensures` clause's predicates under `env` plus `result`, a
 %% `requires` or `decreases` clause's under `env`, and any other form as one node under `env`.
+% local
 xa_ref_hy_push_ctrs(Cs, Env, Stk) ->
     case al_null((is_list(Cs) andalso Cs =/= [])) of
         true -> Stk;
@@ -2138,6 +2200,7 @@ xa_ref_hy_push_recal(Todo, Seen, Env, Tn, Stk, N) ->
     end.
 
 %% `xa-ref-hy-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+% local
 xa_ref_hy_push_leaves(Ts, Env, Tn, Stk) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> Stk;
@@ -2166,10 +2229,12 @@ xa_ref_hy_push_specs(Ps, Env, Tn, Stk) ->
 
 %% Pushes a `struct` or ADT variant's field specs under the scope its generated helpers check them in: every field
 %% name (the constructor's parameters) and `result` (the accessor's `ensures`), on top of `env`.
+% local
 xa_ref_hy_push_fields(Fs, Env, Tn, Stk) ->
     xa_ref_hy_push_specs(Fs, xa_ref_hy_env_put("result", xa_ref_hy_env_add(Fs, Env)), Tn, Stk).
 
 %% Pushes the field specs of every `data` variant, each variant under its own field names (`xa-ref-hy-push-fields`).
+% local
 xa_ref_hy_push_vars(Vs, Env, Tn, Stk) ->
     case al_null((is_list(Vs) andalso Vs =/= [])) of
         true -> Stk;
@@ -2180,6 +2245,7 @@ xa_ref_hy_push_vars(Vs, Env, Tn, Stk) ->
     end.
 
 %% The list after the first `k` elements of `x`, or nil when `x` is shorter or dotted before that point.
+% local
 xa_ref_tail(K, X) ->
     case (K =:= 0) of
         true -> X;
@@ -2190,6 +2256,7 @@ xa_ref_tail(K, X) ->
     end.
 
 %% Pushes the initializers of a `let` / `par-let` binding list under the outer scope.
+% local
 xa_ref_hy_push_inits(Bs, Env, Stk) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> Stk;
@@ -2200,6 +2267,7 @@ xa_ref_hy_push_inits(Bs, Env, Stk) ->
     end.
 
 %% Pushes each `let*` initializer under the binders before it, then the body under all of them.
+% local
 xa_ref_hy_push_seq(Bs, Env, Body, Stk) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> xa_air_l_cw_tself_seq_all(Body, Env, Stk);
@@ -2216,6 +2284,7 @@ xa_ref_hy_push_seq(Bs, Env, Body, Stk) ->
     end.
 
 %% Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+% local
 xa_ref_hy_push_pat_slots(Slots, Env, Tn, Stk) ->
     case (Slots =:= nil orelse Slots =:= []) of
         true -> Stk;
@@ -2236,6 +2305,7 @@ xa_ref_hy_push_pat_slots(Slots, Env, Tn, Stk) ->
     end.
 
 %% Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+% local
 xa_ref_hy_push_pat_code(Pat, Env, Tn, Stk) ->
     case al_null(xa_mpat_pslots_p(Pat)) of
         true -> Stk;
@@ -2244,6 +2314,7 @@ xa_ref_hy_push_pat_code(Pat, Env, Tn, Stk) ->
 
 %% Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
 %% the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
+% local
 xa_ref_hy_push_cls(Cls, Env, Tn, Stk) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -2293,6 +2364,7 @@ xa_ref_rewrap_opt(Base, Depth) ->
 %% container alias whose element types are refined (`xa-ref-ctr-type-pred`, `xa-ref-ctr-alias-pred`); nil when
 %% unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 %% alias of the same spelling.
+% local
 xa_ref_type_pred_base(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
     case (not al_null(xa_ref_recal_tgt(Rawt, xa_sb_get_val(" ?recalias", Rtab), Tpset))) of
         true -> xa_rec_refine_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx, xa_sb_get_val(" ?recalias", Rtab));
@@ -2339,6 +2411,7 @@ xa_ref_type_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
 
 %% Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
 %% refinement slot; every other shape is kept verbatim for the existing parameter validation.
+% local
 xa_ref_rw_binder(P, Rtab, Tnames, Tpset, Ctx) ->
     case (al_null((is_list(P) andalso P =/= [])) orelse
         al_null(xa_asm_proper_list_p(P)) orelse
@@ -2376,6 +2449,7 @@ xa_ref_rw_binder(P, Rtab, Tnames, Tpset, Ctx) ->
     end.
 
 %% Rewrites every parameter or field spec of a list, keeping an improper tail or `&rest` marker verbatim.
+% local
 xa_ref_rw_binders(Ps, Rtab, Tnames, Tpset, Ctx, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -2446,6 +2520,7 @@ xa_ref_ret_pred_form_p(P0, Tnames, Tpset) ->
             (not (xa_sb_get_val("result", Tnames) =:= 0)))).
 
 %% Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
+% local
 xa_ref_rw_ret_spec(Rawret, Rtab, Tnames, Tpset, Ctx) ->
     R = xa_ref_type_pred(Rawret, result, Rtab, Tnames, Tpset, Ctx),
     case (R =:= nil orelse R =:= []) of
@@ -2491,6 +2566,7 @@ xa_ref_rw_values_slots(Slots, Idx, Rtab, Tnames, Tpset, Ctx, Bacc, Eacc) ->
     end.
 
 %% True when `rawret` is a multi-value `(values T0 ...)` return annotation.
+% local
 xa_ref_values_ret_p(Rawret) ->
     case (is_list(Rawret) andalso Rawret =/= []) of
         true ->
@@ -2508,6 +2584,7 @@ xa_ref_values_ret_p(Rawret) ->
 %% (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities intact, and wraps the body's
 %% writes into refined containers with their element checks (`xa-ref-wr-body`). Its generic type parameters are never
 %% aliases.
+% local
 xa_ref_rw_def(F, Rtab, Tnames) ->
     Hdr = al_nth(1, F),
     Tps = case (is_list(Hdr) andalso Hdr =/= []) of
@@ -2553,6 +2630,7 @@ xa_ref_rw_def(F, Rtab, Tnames) ->
 
 %% Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
 %% nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
+% local
 xa_ref_promote_fields(Fs, Tnames, Tpset, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> lists:reverse(Acc);
@@ -2591,6 +2669,7 @@ xa_ref_promote_fields(Fs, Tnames, Tpset, Acc) ->
 %% predicate the generated constructor, updater and accessor read. The old grouped field list
 %% `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
 %% its refined fields are neither skipped nor left unchecked for hygiene.
+% local
 xa_ref_rw_struct(F, Rtab, Tnames) ->
     Hdr = al_nth(1, F),
     Tpset = xa_ref_hdr_tpset(Hdr),
@@ -2605,6 +2684,7 @@ xa_ref_rw_struct(F, Rtab, Tnames) ->
 
 %% True for the grouped field-list syntax, decided exactly as `xa-mac-struct-fields-in-with` unwraps it, with the
 %% unit's declared type names standing in for the struct table: one field element that is not itself a field spec.
+% local
 xa_ref_struct_grouped_p(F, Tnames, Tpset) ->
     R2 = al_cdr(al_cdr(F)),
     case (is_list(R2) andalso R2 =/= []) of
@@ -2638,6 +2718,7 @@ end)
 
 %% `xa-mac-field-texpr-p-in` over the unit's declared type names: a type expression, a symbol-headed list, a
 %% qualified name or a declared type name.
+% local
 xa_ref_field_texpr_p(Texpr, Tnames, Tpset) ->
     case al_truthy(xa_is_type_expr_loop([[Texpr]], nil, nil, Tpset, nil, true)) of
         true -> true;
@@ -2654,6 +2735,7 @@ xa_ref_field_texpr_p(Texpr, Tnames, Tpset) ->
     end.
 
 %% Rewrites one ADT variant's field specs; a bare variant symbol and an improper variant tail pass through.
+% local
 xa_ref_rw_variant(V, Rtab, Tnames, Tpset, Ctx) ->
     case al_null((is_list(V) andalso V =/= [])) of
         true -> V;
@@ -2664,6 +2746,7 @@ xa_ref_rw_variant(V, Rtab, Tnames, Tpset, Ctx) ->
     end.
 
 %% Rewrites every variant of a `data` declaration.
+% local
 xa_ref_rw_vars(Vs, Rtab, Tnames, Tpset, Ctx, Acc) ->
     case (Vs =:= nil orelse Vs =:= []) of
         true -> lists:reverse(Acc);
@@ -2681,6 +2764,7 @@ xa_ref_rw_vars(Vs, Rtab, Tnames, Tpset, Ctx, Acc) ->
     end.
 
 %% Rewrites a `data` declaration's variant field specs so ADT constructors inherit their field invariants.
+% local
 xa_ref_rw_data(F, Rtab, Tnames) ->
     Hdr = al_nth(1, F),
     Tpset = xa_ref_hdr_tpset(Hdr),
@@ -2690,6 +2774,7 @@ xa_ref_rw_data(F, Rtab, Tnames) ->
 %% Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
 %% existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
 %% keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
+% local
 xa_ref_rw_type_form(F, Tnames) ->
     case (al_null(xa_asm_proper_list_p(F)) orelse (not (xa_list_len(F) =:= 3))) of
         true -> F;
@@ -2709,6 +2794,7 @@ xa_ref_rw_type_form(F, Tnames) ->
 
 %% Builds the always-on parameter check a refined `lambda` binder lowers to. A lambda already validates its
 %% declared parameter types at run time, so its refinement is checked the same way rather than being skipped.
+% local
 xa_ref_lam_guard(Nm, Pred) ->
     [
         'if',
@@ -2720,6 +2806,7 @@ xa_ref_lam_guard(Nm, Pred) ->
 %% Collects the guard statements of a refined lambda parameter list and the de-refined parameter list itself,
 %% returning `(params . guards)`. `tps` are the generic type parameters enclosing the lambda. The reserved element
 %% binder of a generated element-check lambda is kept as is: its predicate is the lambda's whole body already.
+% local
 xa_ref_lam_params(Ps, Rtab, Tnames, Tps, Pacc, Gacc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(lists:reverse(Pacc), lists:reverse(Gacc));
@@ -2749,6 +2836,7 @@ xa_ref_lam_params(Ps, Rtab, Tnames, Tps, Pacc, Gacc) ->
 
 %% True for a plausible `lambda` parameter list: every entry is a bare symbol or a `(name T [pred])` spec. It
 %% keeps a `case` clause keyed on the bare symbol `lambda` from being rewritten as a lambda form.
+% local
 xa_ref_lam_plist_p(Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
@@ -2797,6 +2885,7 @@ xa_ref_lam_form_p(X) ->
 
 %% Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
 %% declared return type at run time.
+% local
 xa_ref_lam_ret_guard(Body, Pred) ->
     [
         'let',
@@ -2874,6 +2963,7 @@ xa_ref_rw_lam(X, Rtab, Tnames, Tps) ->
 
 %% Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
 %% check under `--check-contracts` and erased to `nil` otherwise.
+% local
 xa_ref_mk_assert(Pred, Who, Nm) ->
     [
         '__xa_contract_assert',
@@ -2954,6 +3044,7 @@ xa_ref_fold_letstar(Rbnds, Body, Rtab, Tnames, Tps) ->
     end.
 
 %% Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+% local
 xa_ref_rw_let_form(Node, Hn, Rtab, Tnames, Tps) ->
     case (al_null(xa_asm_proper_list_p(Node)) orelse
         (xa_list_len(Node) < 3) orelse
@@ -2972,6 +3063,7 @@ xa_ref_rw_let_form(Node, Hn, Rtab, Tnames, Tps) ->
     end.
 
 %% Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`.
+% local
 xa_ref_rw_bind_vars(Vars, Who, Rtab, Tnames, Tps, Vacc, Gacc) ->
     case al_null((is_list(Vars) andalso Vars =/= [])) of
         true -> al_cons(lists:reverse(Vacc), lists:reverse(Gacc));
@@ -3003,6 +3095,7 @@ xa_ref_rw_bind_vars(Vars, Who, Rtab, Tnames, Tps, Vacc, Gacc) ->
     end.
 
 %% Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+% local
 xa_ref_rw_bind_form(Node, Hn, Rtab, Tnames, Tps) ->
     case (al_null(xa_asm_proper_list_p(Node)) orelse
         (xa_list_len(Node) < 4) orelse
@@ -3019,6 +3112,7 @@ xa_ref_rw_bind_form(Node, Hn, Rtab, Tnames, Tps) ->
 
 %% Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
 %% still short-circuits to `else` and later initializers never see an unvalidated value.
+% local
 xa_ref_rw_some_bnds(Bnds, Who, Rtab, Tnames, Tps, Bacc, Chg) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> al_cons(lists:reverse(Bacc), Chg);
@@ -3063,6 +3157,7 @@ xa_ref_rw_some_bnds(Bnds, Who, Rtab, Tnames, Tps, Bacc, Chg) ->
     end.
 
 %% Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+% local
 xa_ref_rw_some_form(Node, Hn, Rtab, Tnames, Tps) ->
     case (al_null(xa_asm_proper_list_p(Node)) orelse
         (xa_list_len(Node) < 3) orelse
@@ -3081,6 +3176,7 @@ xa_ref_rw_some_form(Node, Hn, Rtab, Tnames, Tps) ->
 %% Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
 %% after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 %% parameters in scope, which a binder's type names as the parameter, never as a refined alias.
+% local
 xa_ref_lam_fix(Node, Rtab, Tnames, Tps) ->
     case al_truthy(xa_ref_lam_form_p(Node)) of
         true -> xa_ref_rw_lam(Node, Rtab, Tnames, Tps);
@@ -3108,6 +3204,7 @@ xa_ref_lam_fix(Node, Rtab, Tnames, Tps) ->
 %% had its tail rewritten as a lambda. `tps` are the generic type parameters in scope, opened by the declarations around
 %% the tree (`xa-ref-lam-decl`), so `(lambda ((y E)) ...)` in `(def (id E) ...)` reads `E` as the parameter: reading it
 %% as a refined alias `E` guarded a type variable with `even-p` in every build. No node of the tree opens any.
+% local
 xa_ref_lam_eval(X, Rtab, Tnames, Tps, Elem, Kstk) ->
     case al_null((is_list(X) andalso X =/= [])) of
         true -> xa_ref_lam_cont(X, Rtab, Tnames, Kstk);
@@ -3126,6 +3223,7 @@ xa_ref_lam_eval(X, Rtab, Tnames, Tps, Elem, Kstk) ->
 %% Rewrites one form in declaration position, a top-level form or a member of a top-level `impl` / `trait` body: a
 %% generic definition, `trait`, parameterized `impl` or generic `struct` / `data` opens its type parameters for
 %% everything inside it (`xa-ref-scope-tps`), and the members of an `impl` / `trait` body are declarations in turn.
+% local
 xa_ref_lam_decl(F, Rtab, Tnames, Tps) ->
     case al_null((is_list(F) andalso F =/= [])) of
         true -> F;
@@ -3138,6 +3236,7 @@ xa_ref_lam_decl(F, Rtab, Tnames, Tps) ->
     end.
 
 %% `xa-ref-lam-decl` over every member of an `impl` / `trait` body, an improper tail kept verbatim.
+% local
 xa_ref_lam_decls(Ms, Rtab, Tnames, Tps, Acc) ->
     case (is_list(Ms) andalso Ms =/= []) of
         true ->
@@ -3156,6 +3255,7 @@ xa_ref_lam_decls(Ms, Rtab, Tnames, Tps, Acc) ->
 %% `,` / `,@` hole. The depth follows `xa-qq-eval`: a nested backquote deepens the template and a hole at a positive
 %% depth only shallows it. `vl` marks the rest of a vector literal's element list, whose elements are each a template
 %% but whose tail is never itself a hole or a nested form.
+% local
 xa_ref_qq_eval(X, Qd, Vl, Rtab, Tnames, Tps, Kstk) ->
     case al_null((is_list(X) andalso X =/= [])) of
         true -> xa_ref_lam_cont(X, Rtab, Tnames, Kstk);
@@ -3178,6 +3278,7 @@ xa_ref_qq_eval(X, Qd, Vl, Rtab, Tnames, Tps, Kstk) ->
 %% cell's tail and frame 1 joins it and, for an element cell, rewrites a completed lambda or typed `let` / `bind`, each
 %% carrying the type parameters in scope at its cell and whether it is an element; frame 2 walks a template cell's tail
 %% and frame 3 joins a template cell untouched; frame 4 rewraps a hole or a nested backquote around its rebuilt operand.
+% local
 xa_ref_lam_cont(Val, Rtab, Tnames, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -3224,6 +3325,7 @@ xa_ref_lam_cont(Val, Rtab, Tnames, Kstk) ->
     end.
 
 %% Rewrites refined `lambda` binders across every top-level form of the unit, each in declaration position.
+% local
 xa_ref_rw_lams(Forms, Rtab, Tnames, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
@@ -3238,6 +3340,7 @@ xa_ref_rw_lams(Forms, Rtab, Tnames, Acc) ->
     end.
 
 %% True for the definition heads whose signature carries refinable parameters and return types.
+% local
 xa_ref_def_head_p(Hn) ->
     xa_str_in(Hn, "def", "def-", "defun", "defun-local").
 
@@ -3276,6 +3379,7 @@ xa_ref_spec_maybe_p(Ty) ->
 %% Explicit-stack check: true when any type on `stk` may hold an inline refinement spec (directly, inside `values`,
 %% `?`, `or`, a record field or a container element, or as the compound type heading a two-element `(T pred)` return,
 %% `-> ((i64 q (> q 0)) (> result 0))`). Conservatively returns `t` if the node budget is exceeded.
+% local
 xa_ref_ty_refined_loop(Stk, N) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3303,6 +3407,7 @@ xa_ref_ty_refined_loop(Stk, N) ->
     end.
 
 %% True when raw type `ty` may hold an inline refinement spec at any depth.
+% local
 xa_ref_ty_refined_p(Ty) ->
     case (is_list(Ty) andalso Ty =/= []) of
         true ->
@@ -3312,6 +3417,7 @@ xa_ref_ty_refined_p(Ty) ->
 
 %% True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
 %% without refined aliases still need the pass.
+% local
 xa_ref_binders_refined_p(Ps) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> nil;
@@ -3347,6 +3453,7 @@ xa_ref_lam_strip_preds(Ps) ->
     xa_ref_lam_strip_loop(Ps, nil).
 
 %% Worker of `xa-ref-lam-strip-preds`.
+% local
 xa_ref_lam_strip_loop(Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -3363,6 +3470,7 @@ xa_ref_lam_strip_loop(Ps, Acc) ->
     end.
 
 %% True when any variant of a `data` form nests an inline refined field spec.
+% local
 xa_ref_vars_refined_p(Vs) ->
     case al_null((is_list(Vs) andalso Vs =/= [])) of
         true -> nil;
@@ -3373,6 +3481,7 @@ xa_ref_vars_refined_p(Vs) ->
     end.
 
 %% True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
+% local
 xa_ref_ret_refined_p(Rest) ->
     Sig = xa_split_defun_sig(Rest),
     case al_truthy(al_nth(0, Sig)) of true -> xa_ref_ty_refined_p(al_nth(1, Sig)); false -> nil end.
@@ -3416,6 +3525,7 @@ xa_ref_needs_top_p(Forms) ->
     end.
 
 %% True when a definition form carries an inline refinement on a parameter or on its `->` return.
+% local
 xa_ref_def_refined_p(F) ->
     case al_pairp(al_cdr(F)) of
         true ->
@@ -3435,6 +3545,7 @@ xa_ref_def_refined_p(F) ->
 %% refinement. Only the desugaring turns it into the contract and base type the trait lowering compares, so an `impl`
 %% whose unit had no other refinement syntax failed "must return i64" on `-> (i64 r (> r 0))` in every compiled build
 %% while alien-eval ran it.
+% local
 xa_ref_members_refined_p(Ms) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> nil;
@@ -3453,6 +3564,7 @@ xa_ref_members_refined_p(Ms) ->
     end.
 
 %% True when string `s` contains an ASCII uppercase letter from index `i` onward.
+% local
 xa_ref_has_upper_p(S, I, N) ->
     case (I >= N) of
         true -> nil;
@@ -3467,6 +3579,7 @@ xa_ref_has_upper_p(S, I, N) ->
 
 %% Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
 %% 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
+% local
 xa_ref_lam_head_kind(C) ->
     case ((C =:= nil orelse C =:= []) orelse (not is_atom(C))) of
         true -> 0;
@@ -3512,6 +3625,7 @@ xa_ref_lam_head_kind(C) ->
 
 %% Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
 %% as form heads.
+% local
 xa_ref_lam_push_spine(Xs, Rem) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Rem;
@@ -3531,6 +3645,7 @@ xa_ref_lam_push_spine(Xs, Rem) ->
 %% element of a node is pushed on its own, never a list tail, which `(list quasiquote (lambda ...))` made read as a
 %% quasiquote. Quoted data and vector literals are skipped and a `quasiquote` contributes only its holes' code
 %% (`xa-ref-qq-code`); heads are classified without allocating (`xa-ref-lam-head-kind`).
+% local
 xa_ref_lam_refined_p(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3561,6 +3676,7 @@ xa_ref_lam_refined_p(Stk) ->
 %% True when one code node, its head classified by `xa-ref-lam-head-kind` as `hk`, carries an inline refinement the
 %% desugaring reads: a `lambda` parameter or `->` return (over a parameter list `xa-ref-lam-form-p` accepts), or a
 %% typed binder of a `let` / `let*` / `par-let` binding list or of a `bind` / `mv-let` variable list.
+% local
 xa_ref_node_refined_p(X, Hk) ->
     case al_null(al_pairp(al_cdr(X))) of
         true -> nil;
@@ -3616,6 +3732,7 @@ xa_ref_node_refined_p(X, Hk) ->
     end.
 
 %% True when a `let` binding list holds a typed binding `((name T) init)` whose `T` may spell a refinement.
+% local
 xa_ref_bnds_refined_p(Bs) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> nil;
@@ -3635,6 +3752,7 @@ xa_ref_needs_p(Forms) ->
     end.
 
 %% Rewrites all top-level declarations of the unit under the resolved refinement table.
+% local
 xa_ref_rw_top(Forms, Rtab, Tnames, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
@@ -3707,6 +3825,7 @@ xa_ref_names_alias_loop(Stk, Rtab, Skip) ->
 
 %% Scans one resolved alias level by level, so each level's predicates are checked with that level's own
 %% binder exempted; returns the offending alias name or nil.
+% local
 xa_ref_self_hit_lvs(Lvs, Fset) ->
     case (Lvs =:= nil orelse Lvs =:= []) of
         true -> nil;
@@ -3737,6 +3856,7 @@ xa_ref_chk_no_self(Names, Rtab, Fset) ->
     end.
 
 %% True for a record alias declaration `(type Name (record ...))`, generic `(type (Name a) ...)` included.
+% local
 xa_ref_rec_alias_form_p(F) ->
     case (is_list(F) andalso F =/= []) of
         true ->
@@ -3757,6 +3877,7 @@ xa_ref_rec_alias_form_p(F) ->
     end.
 
 %% Lowercased name a `type` header declares, plain `Name` or generic `(Name a ...)`, or "" for any other shape.
+% local
 xa_ref_type_form_name(Hdr) ->
     case (is_atom(Hdr) andalso (not (Hdr =:= nil orelse Hdr =:= []))) of
         true -> xa_ref_low(Hdr);
@@ -3779,6 +3900,7 @@ xa_ref_rec_alias_set(Forms, Extra) ->
     end.
 
 %% The names of the record alias declarations among `forms` added to `acc`.
+% local
 xa_ref_rec_alias_seed(Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Acc;
@@ -3792,6 +3914,7 @@ xa_ref_rec_alias_seed(Forms, Acc) ->
     end.
 
 %% Adds every alias whose symbol target is in `set` until a pass adds none (at most 64 passes, one per chain link).
+% local
 xa_ref_rec_alias_fix(Forms, Set, N) ->
     R = xa_ref_rec_alias_step(Forms, Set, 0),
     case ((al_cdr(R) =:= 0) orelse (N > 64)) of
@@ -3800,6 +3923,7 @@ xa_ref_rec_alias_fix(Forms, Set, N) ->
     end.
 
 %% One pass of `xa-ref-rec-alias-fix` as `(set . added-count)`.
+% local
 xa_ref_rec_alias_step(Forms, Set, Added) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> al_cons(Set, Added);
@@ -3848,6 +3972,7 @@ xa_ref_chk_rec_cycles(Forms, Ratab, Ctab, Tnames) ->
 %% record (`xa-ref-rec-leaves`), the key and element types of a container (`xa-ref-ctr-elems`), the target of a record,
 %% container or parameterized record alias, each alias followed once (`seen`, at most 4096 steps). Predicates are code,
 %% never followed (`xa-ref-chk-rec-self` bans a record alias there).
+% local
 xa_ref_rec_cyc_walk(Todo, Start, Seen, Ratab, Ctab, Tnames, N) ->
     case ((Todo =:= nil orelse Todo =:= []) orelse (N > 4096)) of
         true -> nil;
@@ -3918,6 +4043,7 @@ xa_ref_rec_cyc_walk(Todo, Start, Seen, Ratab, Ctab, Tnames, N) ->
     end.
 
 %% True when the plain alias chain from `nm` (`(type L2 L)`, at most 16 hops) passes through the alias `start`.
+% local
 xa_ref_rec_chain_hit_p(Nm, Start, Ratab, N) ->
     E = xa_sb_get_val(Nm, Ratab),
     case ((N > 16) orelse (E =:= nil orelse E =:= []) orelse al_null(is_atom(E))) of
@@ -3977,6 +4103,7 @@ xa_ref_rec_self_hit(Ts, Rset, Tn, Tps) ->
 %% exactly as the same definition does at top level. `ctps` holds the type parameters of the enclosing
 %% parameterized impl, which a member's `(x a)` names as surely as its own generic header. Writes into refined
 %% containers in the body get their element checks (`xa-ref-wr-body`).
+% local
 xa_ref_rw_member_def(F, Rtab, Tnames, Ctps) ->
     Hdr = al_nth(1, F),
     Tps = case (is_list(Hdr) andalso Hdr =/= []) of
@@ -4078,6 +4205,7 @@ xa_ref_rw_trait(F, Rtab, Tnames, Ctps) ->
     [al_car(F) | al_cons(al_nth(1, F), xa_ref_rw_trait_ms(xa_ref_tail(2, F), Rtab, Tnames, Ctps, nil))].
 
 %% Rewrites each member of a trait body (`xa-ref-rw-trait`); a `:super <spec>` clause and any other entry stay verbatim.
+% local
 xa_ref_rw_trait_ms(Ms, Rtab, Tnames, Ctps, Acc) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> xa_rev_prepend(Acc, Ms);
@@ -4117,6 +4245,7 @@ xa_ref_rw_trait_ms(Ms, Rtab, Tnames, Ctps, Acc) ->
 
 %% One default `(def m ((x T) ...) -> R [!cap] body ...)` of a trait with its refinements lowered into leading contract
 %% clauses, which the trait parser reads as the method's own contracts (`xa-ref-rw-trait`).
+% local
 xa_ref_rw_trait_def(F, Rtab, Tnames, Ctps) ->
     Hdr = al_nth(1, F),
     Tps = case (is_list(Hdr) andalso Hdr =/= []) of
@@ -4168,6 +4297,7 @@ end, Tail)]]].
 
 %% The parameters of a trait method with every refined two-element `(x T)` entry at its base type, consed onto one
 %% `(requires pred)` clause per refined entry in order; any other entry stays verbatim for the trait parser.
+% local
 xa_ref_trait_params(Ps, Rtab, Tnames, Tpset, Ctx, Pacc, Racc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> al_cons(xa_rev_prepend(Pacc, Ps), lists:reverse(Racc));
@@ -4227,6 +4357,7 @@ xa_ref_refined_names(Forms) ->
     xa_ref_refined_names_loop(Forms, xa_ref_collect_tnames(Forms, nil), nil).
 
 %% Worker of `xa-ref-refined-names` with the unit's declared type names resolved once.
+% local
 xa_ref_refined_names_loop(Forms, Tnames, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
@@ -4270,6 +4401,7 @@ xa_ref_lower_lams(Names, Src, Tnames, Acc) ->
     end.
 
 %% `xa-ref-lower-lams` over the `(binder . predicates)` levels of one resolved alias.
+% local
 xa_ref_lower_lvs(Lvs, Tnames, Acc) ->
     case (Lvs =:= nil orelse Lvs =:= []) of
         true -> lists:reverse(Acc);
@@ -4327,6 +4459,7 @@ xa_ref_lower_rec(Typ, Rtab, Tnames, Tps) ->
 %% `xa-ref-lower-rec` of a type with its `(? ...)` wrappers already peeled: a record's field types and a container's
 %% type arguments are lowered in turn, so a spec inside `(:v (vec (i64 p (let (((z Even) p)) t))))` is lowered too
 %% (left as written, a `let` or `lambda` binder typed with such a record alias waived `Even`).
+% local
 xa_ref_lower_rec_core(Typ, Rtab, Tnames, Tps) ->
     case al_truthy(xa_rec_type_p(Typ)) of
         true -> al_cons(al_car(Typ), xa_ref_lower_rec_items(al_cdr(Typ), Rtab, Tnames, Tps, nil));
@@ -4340,6 +4473,7 @@ xa_ref_lower_rec_core(Typ, Rtab, Tnames, Tps) ->
     end.
 
 %% `xa-ref-lower-rec` over each type argument of a container annotation (a length index is kept as it is).
+% local
 xa_ref_lower_rec_list(Xs, Rtab, Tnames, Tps, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> xa_rev_prepend(Acc, Xs);
@@ -4354,6 +4488,7 @@ xa_ref_lower_rec_list(Xs, Rtab, Tnames, Tps, Acc) ->
     end.
 
 %% Lowers the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
+% local
 xa_ref_lower_rec_items(Items, Rtab, Tnames, Tps, Acc) ->
     case al_null((is_list(Items) andalso Items =/= [])) of
         true -> xa_rev_prepend(Acc, Items);
@@ -4430,6 +4565,7 @@ xa_ref_chk_exported(Forms, Names, Rtab, Tn) ->
     end.
 
 %% Worker of `xa-ref-chk-exported` over the unit's alias names; a top-level or private alias is exempt.
+% local
 xa_ref_chk_exported_loop(Names, Rtab, Pm) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> true;
@@ -4447,6 +4583,7 @@ xa_ref_chk_exported_loop(Names, Rtab, Pm) ->
     end.
 
 %% Raises the diagnostic for exported alias `nm` reaching the private `(name . module)` symbol `hit`.
+% local
 xa_ref_exported_err(Nm, Hit) ->
     Pn = al_car(Hit),
     Psl = xa_mod_last_slash(Pn, 0, -1),
@@ -4461,6 +4598,7 @@ xa_ref_exported_err(Nm, Hit) ->
 %% them, so `(type Cfg (record (:port (i64 p (pos-p p)))))` over a `def-` helper `pos-p` failed "symbol pos-p is not
 %% exported" in every single-unit build while `--xao-cache` and alien-eval called the private helper from outside the
 %% module, and an exported `(type Evens (vec PrivEven))` or `(:v (vec PrivEven))` field went unaudited.
+% local
 xa_ref_chk_exported_recs(Forms, Rtab, Tn, Pm) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> true;
@@ -4485,6 +4623,7 @@ xa_ref_chk_exported_recs(Forms, Rtab, Tn, Pm) ->
     end.
 
 %% True for a `(type Name T)` declaration of a container alias the table of `rtab` keeps (`xa-ref-collect-ctr-aliases`).
+% local
 xa_ref_ctr_alias_form_p(F, Rtab) ->
     case (is_list(F) andalso F =/= []) of
         true ->
@@ -4587,6 +4726,7 @@ xa_ref_rec_reach(Todo, Seen, Rtab, Tn, Tps, Acc, N) ->
     end.
 
 %% First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil.
+% local
 xa_ref_priv_hit(Stk, Pm) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -4670,6 +4810,7 @@ xa_ref_vecset_seal(Hn, Name) ->
     error(("Type error: " ++ (Hn ++ (" cannot mutate or forge struct/ADT value of type " ++ (Name ++ ("; use constructor or " ++ (Name ++ "-with-<field>"))))))).
 
 %% Declared struct or ADT name of one closed-union member, or nil when the member names no declared type.
+% local
 xa_ref_union_mem_nm(M, St0) ->
     Nm = case (is_list(M) andalso al_truthy(xa_ref_prefix_p(M, "struct:"))) of
         true -> al_sub(M, 7, al_len(M));
@@ -4684,12 +4825,14 @@ xa_ref_union_mem_nm(M, St0) ->
     end.
 
 %% Node budget of the write-seal type walk, so a pathological type code can never make the seal loop.
+% local
 xa_ref_seal_lim() ->
     4096.
 
 %% Direct children of a union-shaped type code: the member list of a closed union `("or" (m ...))`, both
 %% sides of the two-sided join `("u" t1 t2)` that `pfold` and friends build, and the inner type of a
 %% nullable `("?" t)`. Nil for every other type code, which the struct and ADT paths own.
+% local
 xa_ref_union_parts(T0) ->
     case al_null((is_list(T0) andalso T0 =/= [])) of
         true -> nil;
@@ -4708,6 +4851,7 @@ xa_ref_union_parts(T0) ->
 %% Seals the first declared struct or ADT reachable through the union wrappers of a written type, opening
 %% `("or" ...)`, `("u" t1 t2)` and `("?" ...)` as it goes. A worklist rather than recursion, so a union
 %% nested inside a union (a `pfold` accumulator joined with an optional, say) is opened to the same depth.
+% local
 xa_ref_vecset_seal_stk(Stk, Hn, St0, N) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -4728,6 +4872,7 @@ xa_ref_vecset_or_seal(Hn, T0, St0) ->
 
 %% Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
 %% instantiation bound to it, or the token unchanged when the alias does not parameterize it.
+% local
 xa_ta_sub_eff_tok(X, Submap) ->
     case al_null(is_atom(X)) of
         true -> X;
@@ -4741,6 +4886,7 @@ xa_ta_sub_eff_tok(X, Submap) ->
 
 %% Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
 %% argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
+% local
 xa_ta_sub_eff_list(Xs, Submap, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> lists:reverse(Acc);
@@ -4786,6 +4932,7 @@ xa_ta_sub_eff(Eff, Submap) ->
 %% Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` or `__xa_contract_check`
 %% marker. The worklist holds element forms only, so a list tail such as the `(quasiquote ...)` of
 %% `(list quasiquote (let ...))` is never read as a form and skipped with the marker inside it.
+% local
 xa_ref_has_assert_p(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -4819,6 +4966,7 @@ xa_ref_has_assert_p(Stk) ->
 %% `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise, and
 %% every `__xa_contract_check` write-check marker through `xa-ref-lower-check`. `elem` marks an element form: only one
 %% is a quoted datum or a marker, never a list tail.
+% local
 xa_ref_lower_assert_ev(X, CheckP, Elem, Kstk) ->
     case al_null((is_list(X) andalso X =/= [])) of
         true -> xa_ref_lower_assert_cont(X, CheckP, Kstk);
@@ -4832,6 +4980,7 @@ xa_ref_lower_assert_ev(X, CheckP, Elem, Kstk) ->
 
 %% Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` and
 %% `__xa_contract_check` element nodes.
+% local
 xa_ref_lower_assert_cont(Val, CheckP, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -4866,6 +5015,7 @@ xa_ref_lower_assert_cont(Val, CheckP, Kstk) ->
 
 %% Lowers one `(__xa_contract_check expr var pred msg)` write-check marker: under `--check-contracts` the value is
 %% bound once to `var` and returned only when `pred` holds, otherwise the marker erases to `expr` itself.
+% local
 xa_ref_lower_check(Node, CheckP) ->
     case al_truthy(CheckP) of
         true ->

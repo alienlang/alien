@@ -2,17 +2,17 @@
 // [Alien pure view (kotlin) | 170 fns, 0 structs | 0 effectful]
 
 // Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
-fun xaModAlphaP(c: Any?): Any? {
+private fun xaModAlphaP(c: Any?): Any? {
     return ((c >= 65L && c <= 90L) || (c >= 97L && c <= 122L) || c == 95L)
 }
 
 // Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`).
-fun xaModRestP(c: Any?): Any? {
+private fun xaModRestP(c: Any?): Any? {
     return (xaModAlphaP(c) != null || (c >= 48L && c <= 57L) || c == 45L)
 }
 
 // Tail-recursive character check over positions `1..n-1` of a single module name or alias segment.
-fun xaModValidSegLoop(s: Any?, i: Any?, n: Any?): Any? {
+private fun xaModValidSegLoop(s: Any?, i: Any?, n: Any?): Any? {
     when {
         i >= n -> {
             return true
@@ -27,7 +27,7 @@ fun xaModValidSegLoop(s: Any?, i: Any?, n: Any?): Any? {
 }
 
 // Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`).
-fun xaModValidSegP(s: Any?): Any? {
+private fun xaModValidSegP(s: Any?): Any? {
     return (stringp(s) &&
         s.size >= 1L &&
         s.size <= 64L &&
@@ -36,7 +36,7 @@ fun xaModValidSegP(s: Any?): Any? {
 }
 
 // Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`.
-fun xaModValidNameLoop(s: Any?, i: Any?, n: Any?, dotstart: Any?, segCnt: Any?): Any? {
+private fun xaModValidNameLoop(s: Any?, i: Any?, n: Any?, dotstart: Any?, segCnt: Any?): Any? {
     if (i >= n) {
         return (i > dotstart && segCnt <= 8L)
     } else {
@@ -117,7 +117,7 @@ fun xaModCheckNoSlashSym(sym: Any?, what: Any?): Any? {
 }
 
 // Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`.
-fun xaModTraitDeclName(f: Any?, mname: Any?): Any? {
+private fun xaModTraitDeclName(f: Any?, mname: Any?): Any? {
     val hdr = if (pairp(f.second)) nth(1L, f) else null
     if (pairp(hdr) && symbolp(hdr.first)) {
         return xaModCheckNoSlashSym(hdr.first, "trait in module " + mname)
@@ -144,7 +144,7 @@ fun xaModTraitDefEntryP(m: Any?): Any? {
 // default method contributes its own name (`le`), never the `def` head that introduces it, so a defaulted
 // method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
 // operand name no method and are skipped; a malformed method is left for the trait validator to report.
-fun xaModTraitMethodNames(ms: Any?, mname: Any?, acc: Any?): Any? {
+private fun xaModTraitMethodNames(ms: Any?, mname: Any?, acc: Any?): Any? {
     when {
         pairp(ms) == null -> {
             return reverse(acc)
@@ -181,7 +181,7 @@ fun xaModTraitMethodNames(ms: Any?, mname: Any?, acc: Any?): Any? {
 }
 
 // Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it.
-fun xaModTraitExpMap(body: Any?, mname: Any?, acc: Any?): Any? {
+private fun xaModTraitExpMap(body: Any?, mname: Any?, acc: Any?): Any? {
     if (body == null) {
         return acc
     } else {
@@ -203,7 +203,7 @@ fun xaModTraitExpMap(body: Any?, mname: Any?, acc: Any?): Any? {
 
 // Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
 // declares, while an unexported trait and its methods stay private to the module.
-fun xaModAddTraitExports(exps: Any?, tmap: Any?, acc: Any?): Any? {
+private fun xaModAddTraitExports(exps: Any?, tmap: Any?, acc: Any?): Any? {
     if (exps == null) {
         return reverse(acc)
     } else {
@@ -230,7 +230,7 @@ fun xaModAddStructDefs(nstr: Any?, fields: Any?, defmap: Any?): Any? {
 
 // Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
 // tail so the post-expansion variant validator reports the malformed spec.
-fun xaModAddDataVarDefs(vname: Any?, fspecs: Any?, defmap: Any?): Any? {
+private fun xaModAddDataVarDefs(vname: Any?, fspecs: Any?, defmap: Any?): Any? {
     if (!pairp(fspecs)) {
         return defmap
     } else {
@@ -241,7 +241,7 @@ fun xaModAddDataVarDefs(vname: Any?, fspecs: Any?, defmap: Any?): Any? {
 
 // Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
 // rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
-fun xaModAddDataVars(tname: Any?, vars: Any?, defmap: Any?, adtset: Any?, mname: Any?): Any? {
+private fun xaModAddDataVars(tname: Any?, vars: Any?, defmap: Any?, adtset: Any?, mname: Any?): Any? {
     if (!pairp(vars)) {
         return Pair(defmap, adtset)
     } else {
@@ -270,7 +270,7 @@ fun xaModAddDataVars(tname: Any?, vars: Any?, defmap: Any?, adtset: Any?, mname:
 }
 
 // Collects and validates bare symbol names from an `(export ...)` declaration inside a module.
-fun xaModAddExportsLoop(syms: Any?, mname: Any?, exps: Any?): Any? {
+private fun xaModAddExportsLoop(syms: Any?, mname: Any?, exps: Any?): Any? {
     if (syms == null) {
         return exps
     } else {
@@ -305,7 +305,7 @@ fun xaModPrescanTypes(body: Any?, acc: Any?): Any? {
 
 // Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
 // (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
-fun xaModChkTypeName(tname: Any?, mname: Any?): Any? {
+private fun xaModChkTypeName(tname: Any?, mname: Any?): Any? {
     if (tname.size == 0L || tname[0] == 33L || xaBuiltinTypeNameP(tname) != null) {
         error("Module error: cannot define builtin type name " + tname + " in module " + mname)
     } else {
@@ -314,7 +314,7 @@ fun xaModChkTypeName(tname: Any?, mname: Any?): Any? {
 }
 
 // Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
-fun xaModSymListLen(xs: Any?, acc: Any?): Any? {
+private fun xaModSymListLen(xs: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return acc
@@ -329,7 +329,7 @@ fun xaModSymListLen(xs: Any?, acc: Any?): Any? {
 }
 
 // Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
-fun xaModTryTypeHdr(hdr: Any?): Any? {
+private fun xaModTryTypeHdr(hdr: Any?): Any? {
     when {
         (symbolp(hdr) && hdr != null && !(hdr == true)) -> {
             return Pair(stringDowncase(hdr.toString()), 0L)
@@ -349,7 +349,7 @@ fun xaModTryTypeHdr(hdr: Any?): Any? {
 }
 
 // Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
-fun xaModPrescanTypesSafe(body: Any?, acc: Any?): Any? {
+private fun xaModPrescanTypesSafe(body: Any?, acc: Any?): Any? {
     if (body == null) {
         return acc
     } else {
@@ -373,7 +373,7 @@ fun xaModPrescanTypesSafe(body: Any?, acc: Any?): Any? {
 }
 
 // Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
-fun xaModPrescanExpSyms(syms: Any?, acc: Any?): Any? {
+private fun xaModPrescanExpSyms(syms: Any?, acc: Any?): Any? {
     when {
         syms == null -> {
             return acc
@@ -391,7 +391,7 @@ fun xaModPrescanExpSyms(syms: Any?, acc: Any?): Any? {
 }
 
 // Walks a module body collecting all declared export names into an AVL set.
-fun xaModPrescanModExports(body: Any?, acc: Any?): Any? {
+private fun xaModPrescanModExports(body: Any?, acc: Any?): Any? {
     if (body == null) {
         return acc
     } else {
@@ -447,7 +447,7 @@ fun xaModPrescanModExptyps(forms: Any?, acc: Any?): Any? {
 }
 
 // Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
-fun xaModScanImpOpts(opts: Any?, hasas: Any?, hasonly: Any?, onlyset: Any?): Any? {
+private fun xaModScanImpOpts(opts: Any?, hasas: Any?, hasonly: Any?, onlyset: Any?): Any? {
     if (pairp(opts) == null) {
         return listOf(hasas, hasonly, onlyset)
     } else {
@@ -480,7 +480,7 @@ fun xaModScanImpOpts(opts: Any?, hasas: Any?, hasonly: Any?, onlyset: Any?): Any
 }
 
 // Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
-fun xaModPutImpTdecls(ks: Any?, typmap: Any?, hasonly: Any?, onlyset: Any?, stbl: Any?): Any? {
+private fun xaModPutImpTdecls(ks: Any?, typmap: Any?, hasonly: Any?, onlyset: Any?, stbl: Any?): Any? {
     if (ks == null) {
         return stbl
     } else {
@@ -501,7 +501,7 @@ fun xaModPutImpTdecls(ks: Any?, typmap: Any?, hasonly: Any?, onlyset: Any?, stbl
 }
 
 // Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
-fun xaModScanImpDecls(impform: Any?, modExptyps: Any?, decls: Any?): Any? {
+private fun xaModScanImpDecls(impform: Any?, modExptyps: Any?, decls: Any?): Any? {
     if (xaAsmProperListP(impform) != null && pairp(impform.second) && symbolp(nth(1L, impform))) {
         val tname = stringDowncase((nth(1L, impform)).toString())
         val mhit = xaAvlGet(tname, modExptyps)
@@ -709,7 +709,7 @@ fun xaModVerifyExports(exps: Any?, defmap: Any?, mname: Any?, acc: Any?): Any? {
 }
 
 // Collects the set of `defmacro` names defined inside a module body for import-clash and hygiene checks.
-fun xaModMacroNames(body: Any?, acc: Any?): Any? {
+private fun xaModMacroNames(body: Any?, acc: Any?): Any? {
     if (body == null) {
         return acc
     } else {
@@ -859,7 +859,7 @@ fun xaModCollectLoop(forms: Any?, modmap: Any?, topdefs: Any?, toptypes: Any?, t
 }
 
 // Validates an `:only (...)` import list against the target module's export table.
-fun xaModParseOnlyList(syms: Any?, tname: Any?, expmap: Any?, onlyset: Any?): Any? {
+private fun xaModParseOnlyList(syms: Any?, tname: Any?, expmap: Any?, onlyset: Any?): Any? {
     if (syms == null) {
         return onlyset
     } else {
@@ -921,7 +921,7 @@ fun xaModParseImpOpts(opts: Any?, tname: Any?, expmap: Any?, alias: Any?, onlyse
 // Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
 // isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 // other imports.
-fun xaModBindUnqualKeys(keys: Any?, tname: Any?, curmod: Any?, localdefs: Any?, unqual: Any?, macset: Any?, partial: Any?): Any? {
+private fun xaModBindUnqualKeys(keys: Any?, tname: Any?, curmod: Any?, localdefs: Any?, unqual: Any?, macset: Any?, partial: Any?): Any? {
     if (keys == null) {
         return unqual
     } else {
@@ -1067,7 +1067,7 @@ fun xaModProcessImport(impform: Any?, curmod: Any?, localdefs: Any?, unqual: Any
 }
 
 // Tests whether a module exports a declared `struct` or `data` type of the given name.
-fun xaModIsExportedTypeP(tmod: Any?, nm: Any?, modmap: Any?): Any? {
+private fun xaModIsExportedTypeP(tmod: Any?, nm: Any?, modmap: Any?): Any? {
     val mhit = xaAvlGet(tmod, modmap)
     if (mhit == null) {
         return null
@@ -1105,7 +1105,7 @@ fun xaModIsNullaryAdtP(nm: Any?, adtset: Any?): Any? {
 
 // Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
 // pattern variable).
-fun xaModIsAdtCtorP(nm: Any?, unqual: Any?, env: Any?): Any? {
+private fun xaModIsAdtCtorP(nm: Any?, unqual: Any?, env: Any?): Any? {
     val curmod = nth(0L, env)
     val adtset = nth(3L, env)
     val modmap = nth(6L, env)
@@ -1223,7 +1223,7 @@ fun xaModRwSym(s: Any?, lex: Any?, istype: Any?, env: Any?): Any? {
 }
 
 // Explicit-stack helper qualifying all sub-expressions inside a compound type annotation during module rewriting.
-fun xaModRwTypeList(xs: Any?, tpset: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwTypeList(xs: Any?, tpset: Any?, env: Any?, kstk: Any?): Any? {
     if (xs == null) {
         return xaModRwTypeCont(null, tpset, env, kstk)
     } else {
@@ -1233,7 +1233,7 @@ fun xaModRwTypeList(xs: Any?, tpset: Any?, env: Any?, kstk: Any?): Any? {
 
 // Qualifies user-defined type names inside a type expression while preserving `!T` unique annotations and
 // type parameters.
-fun xaModRwTypeEval(texpr: Any?, tpset: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwTypeEval(texpr: Any?, tpset: Any?, env: Any?, kstk: Any?): Any? {
     when {
         symbolp(texpr) -> {
             val s = texpr.toString()
@@ -1266,7 +1266,7 @@ fun xaModRwTypeEval(texpr: Any?, tpset: Any?, env: Any?, kstk: Any?): Any? {
 
 // Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
 // types (effect arguments stay as written) through the type scope.
-fun xaModRwDynSpec(spec: Any?, tpset: Any?, env: Any?): Any? {
+private fun xaModRwDynSpec(spec: Any?, tpset: Any?, env: Any?): Any? {
     when {
         symbolp(spec) -> {
             return xaModRwSym(spec, null, null, env)
@@ -1281,7 +1281,7 @@ fun xaModRwDynSpec(spec: Any?, tpset: Any?, env: Any?): Any? {
 }
 
 // Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists.
-fun xaModRwTypeCont(`val`: Any?, tpset: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwTypeCont(`val`: Any?, tpset: Any?, env: Any?, kstk: Any?): Any? {
     if (kstk == null) {
         return `val`
     } else {
@@ -1346,7 +1346,7 @@ fun xaModCtrSpecP(texpr: Any?, tpset: Any?, env: Any?): Any? {
 }
 
 // Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it).
-fun xaModSpecLeafP(stk: Any?, tpset: Any?, env: Any?, n: Any?): Any? {
+private fun xaModSpecLeafP(stk: Any?, tpset: Any?, env: Any?, n: Any?): Any? {
     if (pairp(stk) == null || n > 4096L) {
         return null
     } else {
@@ -1371,7 +1371,7 @@ fun xaModSpecLeafP(stk: Any?, tpset: Any?, env: Any?, n: Any?): Any? {
 // Qualifies the items of a record type under lexical scope `lex`: the type of a `(:k T)` / `(:k :opt T)` field through
 // `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
 // plain type, as before; an improper tail stays verbatim for the record validator.
-fun xaModRwRecItems(items: Any?, tpset: Any?, env: Any?, lex: Any?, acc: Any?): Any? {
+private fun xaModRwRecItems(items: Any?, tpset: Any?, env: Any?, lex: Any?, acc: Any?): Any? {
     if (pairp(items) == null) {
         return xaRevPrepend(acc, items)
     } else {
@@ -1405,7 +1405,7 @@ fun xaModRwRecItems(items: Any?, tpset: Any?, env: Any?, lex: Any?, acc: Any?): 
 
 // Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
 // call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
-fun xaModRspecShapeP(texpr: Any?): Any? {
+private fun xaModRspecShapeP(texpr: Any?): Any? {
     return (pairp(texpr) &&
         symbolp(texpr.first) &&
         pairp(texpr.second) &&
@@ -1446,7 +1446,7 @@ fun xaModRspecKind(texpr: Any?, tpset: Any?, env: Any?): Any? {
 }
 
 // Adds each type arity of `src` that the module map `acc` does not already carry.
-fun xaModMergeArities(ks: Any?, src: Any?, acc: Any?): Any? {
+private fun xaModMergeArities(ks: Any?, src: Any?, acc: Any?): Any? {
     when {
         ks == null -> {
             return acc
@@ -1574,7 +1574,7 @@ fun xaMtpRecItems(items: Any?, tpset: Any?, mlex: Any?, env: Any?, sc: Any?, acc
 
 // True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
 // refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
-fun xaModWrapTypeP(texpr: Any?): Any? {
+private fun xaModWrapTypeP(texpr: Any?): Any? {
     return (pairp(texpr) &&
         xaAsmProperListP(texpr) != null &&
         pairp(texpr.second) &&
@@ -1585,7 +1585,7 @@ fun xaModWrapTypeP(texpr: Any?): Any? {
 }
 
 // `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope.
-fun xaModRwWrapTypes(ts: Any?, tpset: Any?, env: Any?, lex: Any?, acc: Any?): Any? {
+private fun xaModRwWrapTypes(ts: Any?, tpset: Any?, env: Any?, lex: Any?, acc: Any?): Any? {
     if (pairp(ts) == null) {
         return reverse(acc)
     } else {
@@ -1600,7 +1600,7 @@ fun xaModRwWrapTypes(ts: Any?, tpset: Any?, env: Any?, lex: Any?, acc: Any?): An
 }
 
 // `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope.
-fun xaMtpWrapTypes(ts: Any?, tpset: Any?, mlex: Any?, env: Any?, sc: Any?, acc: Any?): Any? {
+private fun xaMtpWrapTypes(ts: Any?, tpset: Any?, mlex: Any?, env: Any?, sc: Any?, acc: Any?): Any? {
     if (pairp(ts) == null) {
         return reverse(acc)
     } else {
@@ -1617,7 +1617,7 @@ fun xaMtpWrapTypes(ts: Any?, tpset: Any?, mlex: Any?, env: Any?, sc: Any?, acc: 
 
 // True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
 // `xa-mtp-type` rewrites as one hole.
-fun xaMtpNoHoleTailP(xs: Any?): Any? {
+private fun xaMtpNoHoleTailP(xs: Any?): Any? {
     when {
         pairp(xs) == null -> {
             return true
@@ -1633,7 +1633,7 @@ fun xaMtpNoHoleTailP(xs: Any?): Any? {
 
 // Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 // pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
-fun xaModPatEval(pat: Any?, headp: Any?, env: Any?, pvars: Any?, kstk: Any?): Any? {
+private fun xaModPatEval(pat: Any?, headp: Any?, env: Any?, pvars: Any?, kstk: Any?): Any? {
     when {
         (headp == null && pairp(pat) && xaMpatRichP(pat) != null) -> {
             return xaModPatRich(pat, env, pvars, kstk)
@@ -1691,13 +1691,13 @@ fun xaModPatEval(pat: Any?, headp: Any?, env: Any?, pvars: Any?, kstk: Any?): An
 
 // Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
 // as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
-fun xaModPatRich(pat: Any?, env: Any?, pvars: Any?, kstk: Any?): Any? {
+private fun xaModPatRich(pat: Any?, env: Any?, pvars: Any?, kstk: Any?): Any? {
     val r = xaModPatRichSlots(xaMpatPslotsFull(pat), env, pvars, pvars, null)
     return xaModPatCont(xaMpatPfillFull(pat, r.first), r.second, env, kstk)
 }
 
 // Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
-fun xaModPatRichSlots(slots: Any?, env: Any?, lex: Any?, pvars: Any?, acc: Any?): Any? {
+private fun xaModPatRichSlots(slots: Any?, env: Any?, lex: Any?, pvars: Any?, acc: Any?): Any? {
     if (slots == null) {
         return Pair(reverse(acc), pvars)
     } else {
@@ -1739,7 +1739,7 @@ fun xaModPatRichSlots(slots: Any?, env: Any?, lex: Any?, pvars: Any?, acc: Any?)
 
 // Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
 // initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
-fun xaModRwBform(hd: Any?, hn: Any?, args: Any?, lex: Any?, env: Any?): Any? {
+private fun xaModRwBform(hd: Any?, hn: Any?, args: Any?, lex: Any?, env: Any?): Any? {
     when {
         (xaStrIn(hn, "if-match", "when-match")) != null -> {
             if (pairp(args) && pairp(args.second)) {
@@ -1769,7 +1769,7 @@ fun xaModRwBform(hd: Any?, hn: Any?, args: Any?, lex: Any?, env: Any?): Any? {
 }
 
 // First `n` elements of a list.
-fun xaListHeadN(xs: Any?, n: Any?): Any? {
+private fun xaListHeadN(xs: Any?, n: Any?): Any? {
     return xaListHeadNAcc(xs, n, null)
 }
 
@@ -1783,7 +1783,7 @@ fun xaListHeadNAcc(xs: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
-fun xaModRwSomeSpec(spec: Any?, lex: Any?, env: Any?): Any? {
+private fun xaModRwSomeSpec(spec: Any?, lex: Any?, env: Any?): Any? {
     if (pairp(spec) && symbolp(spec.first) && spec.first != null) {
         return Pair(Pair(spec.first, xaModRwExprs(spec.second, lex, env)), xaAvlPut(stringDowncase(spec.first.toString()), true, lex))
     } else {
@@ -1792,7 +1792,7 @@ fun xaModRwSomeSpec(spec: Any?, lex: Any?, env: Any?): Any? {
 }
 
 // Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
-fun xaModRwSomeEnts(bs: Any?, lex: Any?, env: Any?, acc: Any?): Any? {
+private fun xaModRwSomeEnts(bs: Any?, lex: Any?, env: Any?, acc: Any?): Any? {
     if (pairp(bs) == null) {
         return Pair(reverse(acc), lex)
     } else {
@@ -1811,7 +1811,7 @@ fun xaModRwSomeEnts(bs: Any?, lex: Any?, env: Any?, acc: Any?): Any? {
 }
 
 // Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion.
-fun xaModPatList(xs: Any?, env: Any?, pvars: Any?, kstk: Any?): Any? {
+private fun xaModPatList(xs: Any?, env: Any?, pvars: Any?, kstk: Any?): Any? {
     if (xs == null) {
         return xaModPatCont(null, pvars, env, kstk)
     } else {
@@ -1820,7 +1820,7 @@ fun xaModPatList(xs: Any?, env: Any?, pvars: Any?, kstk: Any?): Any? {
 }
 
 // Continuation step of `xa-mod-pat-eval` reconstructing rewritten patterns and threading collected pattern variables.
-fun xaModPatCont(`val`: Any?, pvars: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModPatCont(`val`: Any?, pvars: Any?, env: Any?, kstk: Any?): Any? {
     if (kstk == null) {
         return Pair(`val`, pvars)
     } else {
@@ -1860,7 +1860,7 @@ fun xaModRwBndPair(b: Any?, lex: Any?, tpset: Any?, env: Any?): Any? {
 }
 
 // Explicit-stack helper rewriting a list of module expressions under the same lexical scope.
-fun xaModRwExprList(xs: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwExprList(xs: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     if (xs == null) {
         return xaModRwExprCont(null, lex, env, kstk)
     } else {
@@ -1869,7 +1869,7 @@ fun xaModRwExprList(xs: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
 }
 
 // Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list.
-fun xaModLexAddBnds(bnds: Any?, set: Any?): Any? {
+private fun xaModLexAddBnds(bnds: Any?, set: Any?): Any? {
     if (bnds == null) {
         return set
     } else {
@@ -1900,7 +1900,7 @@ fun xaModBndsPairListP(xs: Any?): Any? {
 }
 
 // Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
-fun xaModProperListP(xs: Any?): Any? {
+private fun xaModProperListP(xs: Any?): Any? {
     when {
         xs == null -> {
             return true
@@ -1915,7 +1915,7 @@ fun xaModProperListP(xs: Any?): Any? {
 }
 
 // Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
-fun xaModAllProperPairsP(xs: Any?): Any? {
+private fun xaModAllProperPairsP(xs: Any?): Any? {
     when {
         xs == null -> {
             return true
@@ -1942,7 +1942,7 @@ fun xaModAllProperPairsP(xs: Any?): Any? {
 // set of those names from the previous pass, makes let-bound variables and helper results flow: fixpoint).
 // Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
 // macro-template flow.
-fun xaMflConsumeP(hn: Any?): Any? {
+private fun xaMflConsumeP(hn: Any?): Any? {
     return (hn == "equal" ||
         hn == "eq" ||
         hn == "null" ||
@@ -1980,7 +1980,7 @@ fun xaMflConsumeP(hn: Any?): Any? {
 }
 
 // results are (parts of) their arguments: the arguments flow when the call's value does
-fun xaMflDeriveP(hn: Any?): Any? {
+private fun xaMflDeriveP(hn: Any?): Any? {
     return (hn == "car" ||
         hn == "cdr" ||
         hn == "cadr" ||
@@ -1995,12 +1995,12 @@ fun xaMflDeriveP(hn: Any?): Any? {
 }
 
 // Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output.
-fun xaMflLookupP(hn: Any?): Any? {
+private fun xaMflLookupP(hn: Any?): Any? {
     return (hn == "assoc" || hn == "member" || hn == "map-get" || hn == "get")
 }
 
 // Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis.
-fun xaMflMemq(x: Any?, xs: Any?): Any? {
+private fun xaMflMemq(x: Any?, xs: Any?): Any? {
     when {
         xs == null -> {
             return null
@@ -2015,12 +2015,12 @@ fun xaMflMemq(x: Any?, xs: Any?): Any? {
 }
 
 // Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration.
-fun xaMflNameInP(v: Any?, fv: Any?): Any? {
+private fun xaMflNameInP(v: Any?, fv: Any?): Any? {
     return (symbolp(v) && v != null && (xaSbHasP(stringDowncase(v.toString()), fv)) != null)
 }
 
 // Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`.
-fun xaMflNamesInP(vs: Any?, fv: Any?): Any? {
+private fun xaMflNamesInP(vs: Any?, fv: Any?): Any? {
     when {
         pairp(vs) == null -> {
             return null
@@ -2035,7 +2035,7 @@ fun xaMflNamesInP(vs: Any?, fv: Any?): Any? {
 }
 
 // Recognizes `(quote ...)` forms during macro-hygiene flow analysis.
-fun xaMflQuoteFormP(x: Any?): Any? {
+private fun xaMflQuoteFormP(x: Any?): Any? {
     return (pairp(x) &&
         symbolp(x.first) &&
         stringDowncase(x.first.toString()) == "quote" &&
@@ -2043,7 +2043,7 @@ fun xaMflQuoteFormP(x: Any?): Any? {
 }
 
 // Recognizes quoted definition heads (`'def`, `'defun`, `'def-`, `'defun-local`, `'defmacro`) in `(list ...)` builders.
-fun xaMflDefinerQuoteP(x: Any?): Any? {
+private fun xaMflDefinerQuoteP(x: Any?): Any? {
     return (xaMflQuoteFormP(x) != null &&
         symbolp(nth(1L, x)) &&
         run {
@@ -2053,12 +2053,12 @@ fun xaMflDefinerQuoteP(x: Any?): Any? {
 }
 
 // Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis.
-fun xaMflSub(e: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflSub(e: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
     return xaMflExpr(e, fl, fv, acc)
 }
 
 // Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`.
-fun xaMflList(xs: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflList(xs: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
     if (pairp(xs)) {
         return xaMflList(xs.second, fl, fv, xaMflSub(xs.first, fl, fv, acc))
     } else {
@@ -2070,12 +2070,12 @@ fun xaMflList(xs: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
 // a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
 // plain probe, so it is not a template and the helpers building it keep their run-time values
 // Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
-fun xaMflCallFormP(x: Any?): Any? {
+private fun xaMflCallFormP(x: Any?): Any? {
     return (pairp(x) && symbolp(x.first) && !(xaMflQuoteFormP(x) != null))
 }
 
 // Checks whether any argument to a lookup call is a quoted probe literal.
-fun xaMflAnyQuoteP(xs: Any?): Any? {
+private fun xaMflAnyQuoteP(xs: Any?): Any? {
     when {
         !pairp(xs) -> {
             return null
@@ -2091,7 +2091,7 @@ fun xaMflAnyQuoteP(xs: Any?): Any? {
 
 // Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
 // probed by quotes.
-fun xaMflLookupArgsIn(xs: Any?, fl: Any?, qp: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflLookupArgsIn(xs: Any?, fl: Any?, qp: Any?, fv: Any?, acc: Any?): Any? {
     if (pairp(xs)) {
         return xaMflLookupArgsIn(
             xs.second,
@@ -2113,12 +2113,12 @@ fun xaMflLookupArgsIn(xs: Any?, fl: Any?, qp: Any?, fv: Any?, acc: Any?): Any? {
 }
 
 // Entry point propagating macro-hygiene flow across `assoc`/`member`/`map-get`/`get` call arguments.
-fun xaMflLookupArgs(xs: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflLookupArgs(xs: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
     return xaMflLookupArgsIn(xs, fl, xaMflAnyQuoteP(xs), fv, acc)
 }
 
 // (list 'def 'name ...) builds a definition: the quoted name belongs to the use site
-fun xaMflListArgs(xs: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflListArgs(xs: Any?, fv: Any?, acc: Any?): Any? {
     if (pairp(xs) && xaMflDefinerQuoteP(xs.first) != null && pairp(xs.second)) {
         return xaMflList(
             xs.second.second,
@@ -2133,7 +2133,7 @@ fun xaMflListArgs(xs: Any?, fv: Any?, acc: Any?): Any? {
 
 // Explicit-stack walk over a `quasiquote` body propagating macro-hygiene flow to depth-0 unquotes (except
 // quoted `',x` data).
-fun xaMflQqLoop(stk: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflQqLoop(stk: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
     if (stk == null) {
         return acc
     } else {
@@ -2181,7 +2181,7 @@ fun xaMflQqLoop(stk: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
 }
 
 // Propagates macro-hygiene flow across `cond` clauses, treating tests as non-flowing data and bodies as flowing.
-fun xaMflClauses(cls: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflClauses(cls: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
     if (pairp(cls) == null) {
         return acc
     } else {
@@ -2208,7 +2208,7 @@ fun xaMflClauses(cls: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
 }
 
 // Propagates macro-hygiene flow across `case`/`match`/`recv-match` clause bodies while skipping keys/patterns.
-fun xaMflBodyClauses(cls: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflBodyClauses(cls: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
     if (pairp(cls) == null) {
         return acc
     } else {
@@ -2218,7 +2218,7 @@ fun xaMflBodyClauses(cls: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
 }
 
 // Propagates macro-hygiene flow into `let`/`let*` initializers only when their bound variable name is in `fv`.
-fun xaMflLetBnds(bnds: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflLetBnds(bnds: Any?, fv: Any?, acc: Any?): Any? {
     if (pairp(bnds) == null) {
         return acc
     } else {
@@ -2233,7 +2233,7 @@ fun xaMflLetBnds(bnds: Any?, fv: Any?, acc: Any?): Any? {
 
 // Records flowing call nodes/callees and dispatches argument flow rules for consumer, derive, lookup,
 // `list`, and general calls.
-fun xaMflCall(e: Any?, hd: Any?, hn: Any?, tl: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflCall(e: Any?, hd: Any?, hn: Any?, tl: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
     val acc1 = if (fl != null && hd != null) Pair(e, Pair(hn, acc)) else acc
     when {
         xaMflConsumeP(hn) != null -> {
@@ -2264,7 +2264,7 @@ fun xaMflCall(e: Any?, hd: Any?, hn: Any?, tl: Any?, fl: Any?, fv: Any?, acc: An
 
 // Core macro-hygiene flow walker collecting template quasiquotes, flowing quoted symbols, and flowing
 // variable/helper names.
-fun xaMflExpr(e: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflExpr(e: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
     when {
         symbolp(e) -> {
             if (fl != null && e != null) {
@@ -2370,7 +2370,7 @@ fun xaMflExpr(e: Any?, fl: Any?, fv: Any?, acc: Any?): Any? {
 }
 
 // Walks a function/macro body sequence so only the final tail expression inherits return flow `t`.
-fun xaMflBodyLoop(xs: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflBodyLoop(xs: Any?, fv: Any?, acc: Any?): Any? {
     when {
         pairp(xs) == null -> {
             return acc
@@ -2386,7 +2386,7 @@ fun xaMflBodyLoop(xs: Any?, fv: Any?, acc: Any?): Any? {
 
 // the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
 // helper functions only when some flowing position names them (name in fv)
-fun xaMflSpecs(forms: Any?, acc: Any?): Any? {
+private fun xaMflSpecs(forms: Any?, acc: Any?): Any? {
     if (pairp(forms) == null) {
         return reverse(acc)
     } else {
@@ -2421,7 +2421,7 @@ fun xaMflSpecs(forms: Any?, acc: Any?): Any? {
 }
 
 // Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis.
-fun xaMflHasMacroP(specs: Any?): Any? {
+private fun xaMflHasMacroP(specs: Any?): Any? {
     when {
         specs == null -> {
             return null
@@ -2436,7 +2436,7 @@ fun xaMflHasMacroP(specs: Any?): Any? {
 }
 
 // Runs one flow-analysis sweep over all module macros plus any helper functions currently in `fv`.
-fun xaMflPass(specs: Any?, fv: Any?, acc: Any?): Any? {
+private fun xaMflPass(specs: Any?, fv: Any?, acc: Any?): Any? {
     if (specs == null) {
         return acc
     } else {
@@ -2450,7 +2450,7 @@ fun xaMflPass(specs: Any?, fv: Any?, acc: Any?): Any? {
 }
 
 // Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set.
-fun xaMflGrow(acc: Any?, fv: Any?): Any? {
+private fun xaMflGrow(acc: Any?, fv: Any?): Any? {
     when {
         acc == null -> {
             return fv
@@ -2465,7 +2465,7 @@ fun xaMflGrow(acc: Any?, fv: Any?): Any? {
 }
 
 // Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions.
-fun xaMflNodes(acc: Any?, out: Any?): Any? {
+private fun xaMflNodes(acc: Any?, out: Any?): Any? {
     when {
         acc == null -> {
             return out
@@ -2480,7 +2480,7 @@ fun xaMflNodes(acc: Any?, out: Any?): Any? {
 }
 
 // Iterates `xa-mfl-pass` to a fixpoint over `fv`, returning `(flowing-names . template-nodes)` for the module.
-fun xaMflFix(specs: Any?, fv: Any?): Any? {
+private fun xaMflFix(specs: Any?, fv: Any?): Any? {
     val acc = xaMflPass(specs, fv, null)
     val nf = xaMflGrow(acc, fv)
     if (nf == fv) {
@@ -2514,18 +2514,18 @@ fun xaMtpHoleP(x: Any?): Any? {
 }
 
 // Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment.
-fun xaMtpHole(x: Any?, mlex: Any?, env: Any?): Any? {
+private fun xaMtpHole(x: Any?, mlex: Any?, env: Any?): Any? {
     return listOf(x.first, xaModRwExpr(nth(1L, x), mlex, env))
 }
 
 // template data / unsupported shapes: nothing is renamed, only unquote holes are processed
-fun xaMtpOpaque(f: Any?, mlex: Any?, env: Any?): Any? {
+private fun xaMtpOpaque(f: Any?, mlex: Any?, env: Any?): Any? {
     return xaModRwQqEval(f, 0L, mlex, env, null)
 }
 
 // Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
 // symbols untouched.
-fun xaMtpSym(s: Any?, sc: Any?, env: Any?): Any? {
+private fun xaMtpSym(s: Any?, sc: Any?, env: Any?): Any? {
     val nm = stringDowncase(s.toString())
     val sl = xaModLastSlash(nm, 0L, -1L)
     if (sl >= 0L && (sl <= 0L || (xaSbHasP(sub(nm, 0L, sl), nth(5L, env))) == null)) {
@@ -2536,7 +2536,7 @@ fun xaMtpSym(s: Any?, sc: Any?, env: Any?): Any? {
 }
 
 // Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set.
-fun xaMtpBind(x: Any?, sc: Any?): Any? {
+private fun xaMtpBind(x: Any?, sc: Any?): Any? {
     val s = if (pairp(x) && xaMtpHoleP(x) == null) x.first else x
     if (symbolp(s) && s != null && !(stringDowncase(s.toString()) == "&rest")) {
         return xaAvlPut(stringDowncase(s.toString()), true, sc)
@@ -2546,12 +2546,12 @@ fun xaMtpBind(x: Any?, sc: Any?): Any? {
 }
 
 // Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set.
-fun xaMtpSub(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpSub(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     return xaMtpExprTp(f, sc, mlex, env, tpset)
 }
 
 // Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
-fun xaMtpListLoop(xs: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
+private fun xaMtpListLoop(xs: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return reverse(acc)
@@ -2576,13 +2576,13 @@ fun xaMtpListLoop(xs: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: A
 }
 
 // Entry point rewriting all elements of a code list inside a macro quasiquote template.
-fun xaMtpList(xs: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpList(xs: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     return xaMtpListLoop(xs, sc, mlex, env, tpset, null)
 }
 
 // names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
 // typed pairs (name type [default]) and unquote holes
-fun xaMtpParamsOk(ps: Any?): Any? {
+private fun xaMtpParamsOk(ps: Any?): Any? {
     when {
         ps == null -> {
             return true
@@ -2612,7 +2612,7 @@ fun xaMtpParamsOk(ps: Any?): Any? {
 
 // Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
 // parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
-fun xaMtpTypeSym(s: Any?, tpset: Any?, env: Any?): Any? {
+private fun xaMtpTypeSym(s: Any?, tpset: Any?, env: Any?): Any? {
     val raw = s.toString()
     if (raw.length > 0L && raw[0] == 33L) {
         return s
@@ -2629,7 +2629,7 @@ fun xaMtpTypeSym(s: Any?, tpset: Any?, env: Any?): Any? {
 
 // Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
 // through `xa-mtp-hole` in the macro's lexical environment.
-fun xaMtpTypeEval(texpr: Any?, tpset: Any?, mlex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaMtpTypeEval(texpr: Any?, tpset: Any?, mlex: Any?, env: Any?, kstk: Any?): Any? {
     when {
         xaMtpHoleP(texpr) != null -> {
             return xaMtpTypeCont(xaMtpHole(texpr, mlex, env), tpset, mlex, env, kstk)
@@ -2647,7 +2647,7 @@ fun xaMtpTypeEval(texpr: Any?, tpset: Any?, mlex: Any?, env: Any?, kstk: Any?): 
 }
 
 // Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails.
-fun xaMtpTypeCont(`val`: Any?, tpset: Any?, mlex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaMtpTypeCont(`val`: Any?, tpset: Any?, mlex: Any?, env: Any?, kstk: Any?): Any? {
     if (kstk == null) {
         return `val`
     } else {
@@ -2674,12 +2674,12 @@ fun xaMtpTypeCont(`val`: Any?, tpset: Any?, mlex: Any?, env: Any?, kstk: Any?): 
 
 // Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
 // environment while non-hole type names are module-qualified with `tpset` left unprefixed.
-fun xaMtpType(texpr: Any?, tpset: Any?, mlex: Any?, env: Any?): Any? {
+private fun xaMtpType(texpr: Any?, tpset: Any?, mlex: Any?, env: Any?): Any? {
     return xaMtpTypeEval(texpr, tpset, mlex, env, null)
 }
 
 // Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
-fun xaMtpParamsScope(ps: Any?, sc: Any?): Any? {
+private fun xaMtpParamsScope(ps: Any?, sc: Any?): Any? {
     if (pairp(ps) == null || xaMtpHoleP(ps) != null) {
         return sc
     } else {
@@ -2735,14 +2735,14 @@ fun xaMtpParamsLoop(ps: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc:
 }
 
 // Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
-fun xaMtpParams(ps: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpParams(ps: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     val psc = xaMtpParamsScope(ps, sc)
     return Pair(xaMtpParamsLoop(ps, psc, mlex, env, tpset, null), psc)
 }
 
 // Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
 // opaque on exotic shapes.
-fun xaMtpLambda(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpLambda(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     if (pairp(f.second) && (xaMtpParamsOk(nth(1L, f))) != null) {
         val pr = xaMtpParams(nth(1L, f), sc, mlex, env, tpset)
         val rest = f.second.second
@@ -2758,7 +2758,7 @@ fun xaMtpLambda(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
 
 // Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
 // and whose type parameters are plain symbols.
-fun xaMtpDefHdrOk(hdr: Any?): Any? {
+private fun xaMtpDefHdrOk(hdr: Any?): Any? {
     when {
         symbolp(hdr) -> {
             return hdr != null
@@ -2795,7 +2795,7 @@ fun xaMtpSymsP(xs: Any?): Any? {
 
 // Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
 // quoted data and unquote holes.
-fun xaMtpMentionsResultP(stk: Any?): Any? {
+private fun xaMtpMentionsResultP(stk: Any?): Any? {
     if (stk == null) {
         return null
     } else {
@@ -2935,7 +2935,7 @@ fun xaMtpRet(rawret: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
 
 // Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
 // only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
-fun xaMtpContractsBody(xs: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
+private fun xaMtpContractsBody(xs: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return reverse(acc)
@@ -2991,7 +2991,7 @@ fun xaMtpContractsBody(xs: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, a
 // (def name params [-> ret] [caps] body...) emitted by a template, with a plain, hole, or generic `(name tp...)`
 // header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
 // body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
-fun xaMtpDef(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpDef(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     val hdr = if (pairp(f.second)) nth(1L, f) else null
     val shapeOk = (pairp(f.second) &&
         pairp(f.second.second) &&
@@ -3043,7 +3043,7 @@ fun xaMtpDef(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
 
 // Validates that a template `let`/`let*`/`par-let` binding list has recognizable binder shapes before
 // scope-aware rewriting.
-fun xaMtpBndsOk(bnds: Any?): Any? {
+private fun xaMtpBndsOk(bnds: Any?): Any? {
     when {
         bnds == null -> {
             return true
@@ -3075,7 +3075,7 @@ fun xaMtpBndsOk(bnds: Any?): Any? {
 
 // rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
 // sees the binder itself as well (`xa-mod-rw-bnd-pair`).
-fun xaMtpBndsLoop(bnds: Any?, sc: Any?, isstar: Any?, nsc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
+private fun xaMtpBndsLoop(bnds: Any?, sc: Any?, isstar: Any?, nsc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
     when {
         pairp(bnds) == null -> {
             return Pair(reverse(acc), nsc)
@@ -3135,7 +3135,7 @@ fun xaMtpBndsLoop(bnds: Any?, sc: Any?, isstar: Any?, nsc: Any?, mlex: Any?, env
 
 // Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
 // opaque on exotic shapes.
-fun xaMtpLet(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpLet(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     val bnds = nth(1L, f)
     when {
         pairp(f.second) == null -> {
@@ -3156,7 +3156,7 @@ fun xaMtpLet(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
 }
 
 // Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope.
-fun xaMtpBindForm(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpBindForm(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     if (pairp(f.second) && pairp(f.second.second) && (xaMtpParamsOk(nth(1L, f))) != null) {
         val pr = xaMtpParams(nth(1L, f), sc, mlex, env, tpset)
         return Pair(f.first, Pair(pr.first, Pair(xaMtpSub(nth(2L, f), sc, mlex, env, tpset), xaMtpList(f.second.second.second, pr.second, mlex, env, tpset))))
@@ -3166,7 +3166,7 @@ fun xaMtpBindForm(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
 }
 
 // Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails.
-fun xaMtpCondCls(cls: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
+private fun xaMtpCondCls(cls: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
     when {
         cls == null -> {
             return reverse(acc)
@@ -3192,7 +3192,7 @@ fun xaMtpCondCls(cls: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: A
 }
 
 // Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes).
-fun xaMtpCaseCls(cls: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
+private fun xaMtpCaseCls(cls: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
     when {
         cls == null -> {
             return reverse(acc)
@@ -3230,7 +3230,7 @@ fun xaMtpCaseCls(cls: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: A
 }
 
 // Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes.
-fun xaMtpPatHasHole(stk: Any?): Any? {
+private fun xaMtpPatHasHole(stk: Any?): Any? {
     when {
         stk == null -> {
             return null
@@ -3249,7 +3249,7 @@ fun xaMtpPatHasHole(stk: Any?): Any? {
 
 // Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)` and
 // `(: pat T)` / `(:k :opt pat [dflt])`) except list heads, quoted data, `_`, `t`, and `nil`.
-fun xaMtpPatSyms(stk: Any?, sc: Any?): Any? {
+private fun xaMtpPatSyms(stk: Any?, sc: Any?): Any? {
     when {
         stk == null -> {
             return sc
@@ -3310,7 +3310,7 @@ fun xaMtpPatSyms(stk: Any?, sc: Any?): Any? {
 }
 
 // Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings.
-fun xaMtpMatchCls(cls: Any?, isrecv: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
+private fun xaMtpMatchCls(cls: Any?, isrecv: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
     when {
         cls == null -> {
             return reverse(acc)
@@ -3360,7 +3360,7 @@ fun xaMtpMatchCls(cls: Any?, isrecv: Any?, sc: Any?, mlex: Any?, env: Any?, tpse
 }
 
 // Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases.
-fun xaMtpCallHead(s: Any?, sc: Any?, env: Any?): Any? {
+private fun xaMtpCallHead(s: Any?, sc: Any?, env: Any?): Any? {
     val r = xaMtpSym(s, sc, env)
     if (symbolp(r) && r == s && s != null) {
         val nm = stringDowncase(s.toString())
@@ -3375,7 +3375,7 @@ fun xaMtpCallHead(s: Any?, sc: Any?, env: Any?): Any? {
 }
 
 // Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
-fun xaMtpSomeForm(f: Any?, isIf: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpSomeForm(f: Any?, isIf: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     if (pairp(f.second) == null) {
         return xaMtpOpaque(f, mlex, env)
     } else {
@@ -3415,7 +3415,7 @@ fun xaMtpSomeForm(f: Any?, isIf: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: A
 }
 
 // Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`).
-fun xaMtpIfmatchForm(f: Any?, isIf: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpIfmatchForm(f: Any?, isIf: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     if (pairp(f.second) == null || pairp(f.second.second) == null) {
         return xaMtpOpaque(f, mlex, env)
     } else {
@@ -3435,7 +3435,7 @@ fun xaMtpIfmatchForm(f: Any?, isIf: Any?, sc: Any?, mlex: Any?, env: Any?, tpset
 
 // Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
 // type annotations and leaving binders, quotes, and decls intact.
-fun xaMtpExprTp(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
+private fun xaMtpExprTp(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
     when {
         pairp(f) == null -> {
             if (symbolp(f) && f != null) {
@@ -3530,12 +3530,12 @@ fun xaMtpExprTp(f: Any?, sc: Any?, mlex: Any?, env: Any?, tpset: Any?): Any? {
 }
 
 // Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set.
-fun xaMtpExpr(f: Any?, sc: Any?, mlex: Any?, env: Any?): Any? {
+private fun xaMtpExpr(f: Any?, sc: Any?, mlex: Any?, env: Any?): Any? {
     return xaMtpExprTp(f, sc, mlex, env, null)
 }
 
 // names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
-fun xaMtpDefNames(stk: Any?, sc: Any?): Any? {
+private fun xaMtpDefNames(stk: Any?, sc: Any?): Any? {
     when {
         stk == null -> {
             return sc
@@ -3563,13 +3563,13 @@ fun xaMtpDefNames(stk: Any?, sc: Any?): Any? {
 
 // Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
 // stay use-site local.
-fun xaModTplRoot(form: Any?, mlex: Any?, env: Any?): Any? {
+private fun xaModTplRoot(form: Any?, mlex: Any?, env: Any?): Any? {
     return xaMtpExpr(form, xaMtpDefNames(listOf(form), null), mlex, env)
 }
 
 // Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
 // inside vectors never hijack the tail spine.
-fun xaModRwQqVec(xs: Any?, depth: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwQqVec(xs: Any?, depth: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     if (pairp(xs) == null) {
         return xaModRwQqCont(xs, lex, env, kstk)
     } else {
@@ -3579,7 +3579,7 @@ fun xaModRwQqVec(xs: Any?, depth: Any?, lex: Any?, env: Any?, kstk: Any?): Any? 
 
 // Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
 // qualifies depth-0 unquotes.
-fun xaModRwQqEval(form: Any?, depth: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwQqEval(form: Any?, depth: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     if (pairp(form) == null) {
         return xaModRwQqCont(form, lex, env, kstk)
     } else {
@@ -3611,7 +3611,7 @@ fun xaModRwQqEval(form: Any?, depth: Any?, lex: Any?, env: Any?, kstk: Any?): An
 }
 
 // Continuation step of `xa-mod-rw-qq-eval` rebuilding rewritten quasiquote cons trees and nested unquote wrappers.
-fun xaModRwQqCont(`val`: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwQqCont(`val`: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     if (kstk == null) {
         return `val`
     } else {
@@ -3637,7 +3637,7 @@ fun xaModRwQqCont(`val`: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
 
 // macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
 // macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
-fun xaModRwCsym(s: Any?, lex: Any?, env: Any?, callp: Any?): Any? {
+private fun xaModRwCsym(s: Any?, lex: Any?, env: Any?, callp: Any?): Any? {
     val r = xaModRwSym(s, lex, null, env)
     if (callp != null &&
         (nth(7L, env)) != null &&
@@ -3660,7 +3660,7 @@ fun xaModRwCsym(s: Any?, lex: Any?, env: Any?, callp: Any?): Any? {
 
 // Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
 // macro-time templates.
-fun xaModRwExprEval(expr: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwExprEval(expr: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     when {
         pairp(expr) == null -> {
             if (symbolp(expr)) {
@@ -3815,7 +3815,7 @@ fun xaModRwExprEval(expr: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
 }
 
 // Explicit-stack helper rewriting every test and body expression of a `cond` form during module qualification.
-fun xaModRwExprCond(cls: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwExprCond(cls: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     if (cls == null) {
         return xaModRwExprCont(listOf("cond"), lex, env, kstk)
     } else {
@@ -3829,7 +3829,7 @@ fun xaModRwExprCond(cls: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
 }
 
 // Explicit-stack helper rewriting `case` clause bodies during module qualification while keeping key datums literal.
-fun xaModRwExprCasecls(cls: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwExprCasecls(cls: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     if (cls == null) {
         return xaModRwExprCont(null, lex, env, kstk)
     } else {
@@ -3839,7 +3839,7 @@ fun xaModRwExprCasecls(cls: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
 }
 
 // Explicit-stack helper qualifying `match`/`recv-match` patterns, `:after` timeouts, and arm bodies with pattern scope.
-fun xaModRwExprMatchcls(cls: Any?, isrecv: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwExprMatchcls(cls: Any?, isrecv: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     if (cls == null) {
         return xaModRwExprCont(null, lex, env, kstk)
     } else {
@@ -3871,7 +3871,7 @@ fun xaModRwExprMatchcls(cls: Any?, isrecv: Any?, lex: Any?, env: Any?, kstk: Any
 
 // Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
 // and `match` forms.
-fun xaModRwExprCont(`val`: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
+private fun xaModRwExprCont(`val`: Any?, lex: Any?, env: Any?, kstk: Any?): Any? {
     if (kstk == null) {
         return `val`
     } else {
@@ -4052,7 +4052,7 @@ fun xaModRwExprsLoop(xs: Any?, lex: Any?, env: Any?, acc: Any?): Any? {
 
 // Adds all parameter names of a `defun`/`lambda` to the lexical scope AVL set before rewriting predicates and bodies
 // (stopping at a bare-symbol or dotted parameter tail, which the post-expansion shape check rejects).
-fun xaModParamLexLoop(ps: Any?, lex: Any?): Any? {
+private fun xaModParamLexLoop(ps: Any?, lex: Any?): Any? {
     if (!pairp(ps)) {
         return lex
     } else {
@@ -4064,7 +4064,7 @@ fun xaModParamLexLoop(ps: Any?, lex: Any?): Any? {
 
 // Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
 // a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
-fun xaModRwParamsLoop(ps: Any?, lex: Any?, env: Any?, acc: Any?): Any? {
+private fun xaModRwParamsLoop(ps: Any?, lex: Any?, env: Any?, acc: Any?): Any? {
     when {
         ps == null -> {
             return listOf(reverse(acc), lex)

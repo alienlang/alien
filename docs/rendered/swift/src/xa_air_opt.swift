@@ -867,7 +867,7 @@ private func xaAirOptRebuildU(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ fullP:
         )
     } else if i < ni {
         let ins = insts[Int(i)]
-        let ds = xaAirInstDsts(ins)
+        let ds = (vecp(ins) ? ins[1] : nth(1, ins))
         if ds == nil {
             return xaAirOptRebuildU(
                 blocks,
@@ -889,8 +889,8 @@ private func xaAirOptRebuildU(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ fullP:
                 blkidx
             )
         } else {
-            let op = xaAirInstOp(ins)
-            let facts = xaAirInstFacts(ins)
+            let op = (vecp(ins) ? ins[2] : nth(2, ins))
+            let facts = (vecp(ins) ? ins[4] : nth(4, ins))
             let d0 = ds.0
             if ds.1 == nil {
                 return xaAirOptRebuildU(
@@ -942,14 +942,28 @@ private func xaAirOptRebuildU(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ fullP:
         }
     } else {
         let blk0 = blocks[Int(b)]
-        let bid = xaAirBlkId(blk0)
+        let bv = vecp(blk0)
+        let bid = (bv != nil ? blk0[1] : nth(1, blk0))
         if (!(fullP != nil) && !(bid == b)) {
             return nil
         } else {
-            let bname = xaAirBlkName(blk0)
-            let bps = xaAirBlkParams(blk0)
-            let `is` = xaAirBlkInsts(blk0)
-            let nblk = ((!(fullP != nil) || bid == b) ? blk0 : xaAirMkBlk(b, bname, bps, `is`, xaAirBlkTerm(blk0), xaAirBlkAttrs(blk0)))
+            let bname = (bv != nil ? blk0[2] : nth(2, blk0))
+            let bps = (bv != nil ? blk0[3] : nth(3, blk0))
+            let `is` = (bv != nil ? blk0[4] : nth(4, blk0))
+            let nblk = ({
+                if (!(fullP != nil) || bid == b) {
+                    return blk0
+                } else {
+                    return xaAirMkBlk(
+                        b,
+                        bname,
+                        bps,
+                        `is`,
+                        (bv != nil ? blk0[5] : nth(5, blk0)),
+                        (bv != nil ? blk0[6] : nth(6, blk0))
+                    )
+                }
+            }())
             return xaAirOptRebuildU(
                 blocks,
                 b + 1,

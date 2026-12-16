@@ -953,7 +953,10 @@ xa_air_opt_rebuild_u(Blocks, B, Nb, FullP, BlkAcc, Bparams, CurB, Insts, I, Ni, 
             );
             false -> case (I < Ni) of
                 true -> Ins = al_at(Insts, I),
-                Ds = xa_air_inst_dsts(Ins),
+                Ds = case (is_tuple(Ins) andalso element(1, Ins) =:= al_vec) of
+                    true -> al_at(Ins, 1);
+                    false -> al_nth(1, Ins)
+                end,
                 case (Ds =:= nil orelse Ds =:= []) of
                     true ->
                         xa_air_opt_rebuild_u(
@@ -976,8 +979,14 @@ xa_air_opt_rebuild_u(Blocks, B, Nb, FullP, BlkAcc, Bparams, CurB, Insts, I, Ni, 
                             Blkidx
                         );
                     false ->
-                        Op = xa_air_inst_op(Ins),
-                        Facts = xa_air_inst_facts(Ins),
+                        Op = case (is_tuple(Ins) andalso element(1, Ins) =:= al_vec) of
+                            true -> al_at(Ins, 2);
+                            false -> al_nth(2, Ins)
+                        end,
+                        Facts = case (is_tuple(Ins) andalso element(1, Ins) =:= al_vec) of
+                            true -> al_at(Ins, 4);
+                            false -> al_nth(4, Ins)
+                        end,
                         D0 = al_car(Ds),
                         case al_null(al_cdr(Ds)) of
                             true ->
@@ -1028,16 +1037,43 @@ xa_air_opt_rebuild_u(Blocks, B, Nb, FullP, BlkAcc, Bparams, CurB, Insts, I, Ni, 
                         false -> [Valtbl, lists:reverse(ValordRev)]
                     end;
                     false -> Blk0 = al_at(Blocks, B),
-                    Bid = xa_air_blk_id(Blk0),
+                    Bv = (is_tuple(Blk0) andalso element(1, Blk0) =:= al_vec),
+                    Bid = case al_truthy(Bv) of
+                        true -> al_at(Blk0, 1);
+                        false -> al_nth(1, Blk0)
+                    end,
                     case ((not al_truthy(FullP)) andalso (not (Bid =:= B))) of
                         true -> nil;
                         false ->
-                            Bname = xa_air_blk_name(Blk0),
-                            Bps = xa_air_blk_params(Blk0),
-                            Is = xa_air_blk_insts(Blk0),
+                            Bname = case al_truthy(Bv) of
+                                true -> al_at(Blk0, 2);
+                                false -> al_nth(2, Blk0)
+                            end,
+                            Bps = case al_truthy(Bv) of
+                                true -> al_at(Blk0, 3);
+                                false -> al_nth(3, Blk0)
+                            end,
+                            Is = case al_truthy(Bv) of
+                                true -> al_at(Blk0, 4);
+                                false -> al_nth(4, Blk0)
+                            end,
                             Nblk = case ((not al_truthy(FullP)) orelse (Bid =:= B)) of
                                 true -> Blk0;
-                                false -> xa_air_mk_blk(B, Bname, Bps, Is, xa_air_blk_term(Blk0), xa_air_blk_attrs(Blk0))
+                                false ->
+                                    xa_air_mk_blk(
+                                        B,
+                                        Bname,
+                                        Bps,
+                                        Is,
+                                        case al_truthy(Bv) of
+                                            true -> al_at(Blk0, 5);
+                                            false -> al_nth(5, Blk0)
+                                        end,
+                                        case al_truthy(Bv) of
+                                            true -> al_at(Blk0, 6);
+                                            false -> al_nth(6, Blk0)
+                                        end
+                                    )
                             end,
                             xa_air_opt_rebuild_u(
                                 Blocks,

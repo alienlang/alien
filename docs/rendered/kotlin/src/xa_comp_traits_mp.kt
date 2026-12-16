@@ -32,7 +32,7 @@ fun xaTrmpTrecSmaps(trec: Any?): Any? {
 }
 
 // Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait.
-fun xaTrmpIdentSmaps(ss: Any?, acc: Any?): Any? {
+private fun xaTrmpIdentSmaps(ss: Any?, acc: Any?): Any? {
     if (pairp(ss) == null) {
         return reverse(acc)
     } else {
@@ -66,7 +66,7 @@ fun xaTrmpKwP(x: Any?): Any? {
 }
 
 // Tests whether a datum is the `:type` keyword that heads an associated type entry.
-fun xaTrmpTypeKwP(x: Any?): Any? {
+private fun xaTrmpTypeKwP(x: Any?): Any? {
     return (symbolp(x) && x != null && stringDowncase(x.toString()) == ":type")
 }
 
@@ -76,7 +76,7 @@ fun xaTrmpAssocEntryP(e: Any?): Any? {
 }
 
 // Position of a string in a list, or -1.
-fun xaTrmpIndexOf(s: Any?, xs: Any?, i: Any?): Any? {
+private fun xaTrmpIndexOf(s: Any?, xs: Any?, i: Any?): Any? {
     when {
         pairp(xs) == null -> {
             return -1L
@@ -91,7 +91,7 @@ fun xaTrmpIndexOf(s: Any?, xs: Any?, i: Any?): Any? {
 }
 
 // Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index).
-fun xaTrmpPick(xs: Any?, `is`: Any?, acc: Any?): Any? {
+private fun xaTrmpPick(xs: Any?, `is`: Any?, acc: Any?): Any? {
     if (pairp(`is`) == null) {
         return reverse(acc)
     } else {
@@ -226,7 +226,7 @@ fun xaTrmpHasAssocP(xs: Any?): Any? {
 }
 
 // Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`.
-fun xaTrmpNonidentSuperP(xs: Any?, tp: Any?): Any? {
+private fun xaTrmpNonidentSuperP(xs: Any?, tp: Any?): Any? {
     if ((pairp(xs) && xaTrSuperKwP(xs.first) != null && pairp(xs.second) && pairp(nth(1L, xs))) == null) {
         return null
     } else {
@@ -237,7 +237,7 @@ fun xaTrmpNonidentSuperP(xs: Any?, tp: Any?): Any? {
 
 // Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
 // with its own diagnostics, when the declaring trait has one parameter).
-fun xaTrmpNonidentLoop(es: Any?, tp: Any?): Any? {
+private fun xaTrmpNonidentLoop(es: Any?, tp: Any?): Any? {
     when {
         pairp(es) == null -> {
             return null
@@ -309,7 +309,7 @@ fun xaTrmpSuperNamesClose(work: Any?, ctx: Any?): Any? {
 }
 
 // Breadth-first walk of `xa-trmp-super-names-close`.
-fun xaTrmpSncLoop(work: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any? {
+private fun xaTrmpSncLoop(work: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any? {
     when {
         (pairp(work) == null || n > xaTrSuperCap()) -> {
             return reverse(acc)
@@ -331,7 +331,7 @@ fun xaTrmpSncLoop(work: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any? {
 }
 
 // Validates every supertrait entry of a Wave-T15 trait, dropping an exact repeat.
-fun xaTrmpSuperEntries(es: Any?, disp: Any?, low: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpSuperEntries(es: Any?, disp: Any?, low: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(es) == null) {
         return reverse(acc)
     } else {
@@ -348,7 +348,7 @@ fun xaTrmpSuperEntries(es: Any?, disp: Any?, low: Any?, tps: Any?, ctx: Any?, ac
 }
 
 // Tests whether an index-mapped supertrait entry is already in a list.
-fun xaTrmpEntryMemberP(e: Any?, es: Any?): Any? {
+private fun xaTrmpEntryMemberP(e: Any?, es: Any?): Any? {
     when {
         pairp(es) == null -> {
             return null
@@ -363,7 +363,7 @@ fun xaTrmpEntryMemberP(e: Any?, es: Any?): Any? {
 }
 
 // Wave-T11 identity supertrait names of a single-parameter trait: entries applying a unary super to index 0.
-fun xaTrmpIdentNames(sm: Any?, n: Any?, acc: Any?): Any? {
+private fun xaTrmpIdentNames(sm: Any?, n: Any?, acc: Any?): Any? {
     when {
         (pairp(sm) == null || n > 1L) -> {
             return reverse(acc)
@@ -481,7 +481,7 @@ fun xaTrmpMethodDets(recs: Any?, tps: Any?, disp: Any?, ctx: Any?, acc: Any?): A
 
 // Determinacy entries of one method: the first parameter whose type mentions each trait parameter, nil when only
 // the return type mentions it, and the Section 2.9 diagnostic when neither does.
-fun xaTrmpDetsOf(tps: Any?, ps: Any?, ret: Any?, mdisp: Any?, disp: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpDetsOf(tps: Any?, ps: Any?, ret: Any?, mdisp: Any?, disp: Any?, ctx: Any?, acc: Any?): Any? {
     if (tps == null) {
         return reverse(acc)
     } else {
@@ -501,7 +501,7 @@ fun xaTrmpDetsOf(tps: Any?, ps: Any?, ret: Any?, mdisp: Any?, disp: Any?, ctx: A
 }
 
 // Index of the first `(name . type)` parameter whose type mentions `tp` outside projections, or -1.
-fun xaTrmpParamMention(ps: Any?, tp: Any?, i: Any?, ctx: Any?): Any? {
+private fun xaTrmpParamMention(ps: Any?, tp: Any?, i: Any?, ctx: Any?): Any? {
     when {
         pairp(ps) == null -> {
             return -1L
@@ -516,12 +516,12 @@ fun xaTrmpParamMention(ps: Any?, tp: Any?, i: Any?, ctx: Any?): Any? {
 }
 
 // Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection.
-fun xaTrmpMentionsP(ty: Any?, tp: Any?, ctx: Any?): Any? {
+private fun xaTrmpMentionsP(ty: Any?, tp: Any?, ctx: Any?): Any? {
     return xaTrmpMentionsLoop(listOf(ty), tp, ctx)
 }
 
 // Explicit-stack walk of `xa-trmp-mentions-p`.
-fun xaTrmpMentionsLoop(stk: Any?, tp: Any?, ctx: Any?): Any? {
+private fun xaTrmpMentionsLoop(stk: Any?, tp: Any?, ctx: Any?): Any? {
     if (stk == null) {
         return null
     } else {
@@ -625,7 +625,7 @@ fun xaTrmpChkRecTargets(f: Any?, ctx: Any?): Any? {
 }
 
 // Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test.
-fun xaTrmpChkRecTargetsLoop(tys: Any?, ivs: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkRecTargetsLoop(tys: Any?, ivs: Any?, ctx: Any?): Any? {
     when {
         pairp(tys) == null -> {
             return true
@@ -644,7 +644,7 @@ fun xaTrmpChkRecTargetsLoop(tys: Any?, ivs: Any?, ctx: Any?): Any? {
 
 // Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
 // here and reported by the impl's own validation.
-fun xaTrmpRecIvars(xs: Any?, acc: Any?): Any? {
+private fun xaTrmpRecIvars(xs: Any?, acc: Any?): Any? {
     when {
         pairp(xs) == null -> {
             return reverse(acc)
@@ -714,7 +714,7 @@ fun xaTrmpAllInP(xs: Any?, ys: Any?): Any? {
 }
 
 // Parses every target position of an impl into patterns.
-fun xaTrmpParsePatterns(tys: Any?, ivs: Any?, tdisp: Any?, tydisp: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpParsePatterns(tys: Any?, ivs: Any?, tdisp: Any?, tydisp: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(tys) == null) {
         return reverse(acc)
     } else {
@@ -730,7 +730,7 @@ fun xaTrmpParsePatterns(tys: Any?, ivs: Any?, tdisp: Any?, tydisp: Any?, ctx: An
 }
 
 // Impl variables a list of patterns mentions, in order and with repeats.
-fun xaTrmpPatternVars(pats: Any?, acc: Any?): Any? {
+private fun xaTrmpPatternVars(pats: Any?, acc: Any?): Any? {
     when {
         pats == null -> {
             return reverse(acc)
@@ -763,7 +763,7 @@ fun xaTrmpChkLinear(vs: Any?, seen: Any?, tdisp: Any?): Any? {
 }
 
 // Every declared impl variable must occur in the target, which is what binds it at an instance.
-fun xaTrmpChkUsed(ivs: Any?, vs: Any?, tdisp: Any?): Any? {
+private fun xaTrmpChkUsed(ivs: Any?, vs: Any?, tdisp: Any?): Any? {
     when {
         ivs == null -> {
             return true
@@ -793,7 +793,7 @@ fun xaTrmpChkAnchor(pats: Any?, tdisp: Any?): Any? {
 }
 
 // Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`.
-fun xaTrmpPatternComp(p: Any?): Any? {
+private fun xaTrmpPatternComp(p: Any?): Any? {
     when {
         p.first == "c" -> {
             return xaTrTyComp(nth(1L, p))
@@ -821,7 +821,7 @@ fun xaTrmpPatternsComp(pats: Any?, acc: Any?): Any? {
 
 // Tests whether two target patterns unify: a variable unifies with anything, two concrete types iff equal, two
 // constructor patterns iff their heads (and arities) agree; a concrete named type never unifies with one.
-fun xaTrmpPatOverlapP(p: Any?, q: Any?): Any? {
+private fun xaTrmpPatOverlapP(p: Any?, q: Any?): Any? {
     when {
         (p.first == "v" || q.first == "v") -> {
             return true
@@ -886,7 +886,7 @@ fun xaTrmpNoteIp(tlow: Any?, pats: Any?, tydisp: Any?, ctx: Any?): Any? {
 // Substitution an impl of a Wave-T15 trait instantiates the trait's signatures with: every trait parameter
 // bound to its target type, plus the `" ?norm"` entry through which `xa-trmp-subst-mode` normalizes the
 // projections the substitution exposes (this impl's own bindings first, then every registered impl).
-fun xaTrmpImplEnv(tps: Any?, targets: Any?, tlow: Any?, pats: Any?, binds: Any?, ctx: Any?): Any? {
+private fun xaTrmpImplEnv(tps: Any?, targets: Any?, tlow: Any?, pats: Any?, binds: Any?, ctx: Any?): Any? {
     return xaAvlPut(" ?norm", listOf(ctx, tlow, pats, binds), xaTrBindTyArgs(tps, targets, null))
 }
 
@@ -972,7 +972,7 @@ fun xaTrmpLowerImpl(f: Any?, ctx: Any?): Any? {
 // Registers one lowered Wave-T15 impl: its target for the overlap check, its concrete tuple (`i:`, `im:`,
 // `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
 // and a note for the supertrait check that runs once the whole top level is lowered.
-fun xaTrmpRegImpl(info: Any?, trec: Any?, ctx: Any?): Any? {
+private fun xaTrmpRegImpl(info: Any?, trec: Any?, ctx: Any?): Any? {
     val tlow = nth(0L, info)
     val pats = nth(2L, info)
     val targets = nth(3L, info)
@@ -1028,7 +1028,7 @@ fun xaTrmpNotes(ctx: Any?): Any? {
 
 // Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
 // resolves its still-undetermined trait calls against.
-fun xaTrmpNoteDc(ds: Any?, cl: Any?, ctx: Any?): Any? {
+private fun xaTrmpNoteDc(ds: Any?, cl: Any?, ctx: Any?): Any? {
     if (ds == null) {
         return ctx
     } else {
@@ -1039,12 +1039,12 @@ fun xaTrmpNoteDc(ds: Any?, cl: Any?, ctx: Any?): Any? {
 
 // Closed constraint set of an impl: its own trait application, the unary bounds of its variables, and the
 // supertrait closure of both, as `((trait-low . args) ...)`.
-fun xaTrmpConsOf(self: Any?, ivars: Any?, ctx: Any?): Any? {
+private fun xaTrmpConsOf(self: Any?, ivars: Any?, ctx: Any?): Any? {
     return xaTrmpCloseCons(Pair(self, xaTrmpUnaryCons(ivars, null)), ctx)
 }
 
 // Constraints `(trait-low var)` of `((var Trait ...) ...)` bound declarations.
-fun xaTrmpUnaryCons(cps: Any?, acc: Any?): Any? {
+private fun xaTrmpUnaryCons(cps: Any?, acc: Any?): Any? {
     if (cps == null) {
         return reverse(acc)
     } else {
@@ -1053,7 +1053,7 @@ fun xaTrmpUnaryCons(cps: Any?, acc: Any?): Any? {
 }
 
 // Pushes `(trait-low var)` for each trait of one variable's bound list.
-fun xaTrmpUnaryCons1(v: Any?, ts: Any?, acc: Any?): Any? {
+private fun xaTrmpUnaryCons1(v: Any?, ts: Any?, acc: Any?): Any? {
     if (ts == null) {
         return acc
     } else {
@@ -1063,12 +1063,12 @@ fun xaTrmpUnaryCons1(v: Any?, ts: Any?, acc: Any?): Any? {
 
 // Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
 // bounded by `xa-tr-super-cap`.
-fun xaTrmpCloseCons(cs: Any?, ctx: Any?): Any? {
+private fun xaTrmpCloseCons(cs: Any?, ctx: Any?): Any? {
     return xaTrmpCloseLoop(cs, ctx, null, null, 0L)
 }
 
 // Work-list walk of `xa-trmp-close-cons`.
-fun xaTrmpCloseLoop(work: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any? {
+private fun xaTrmpCloseLoop(work: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any? {
     when {
         (work == null || n > xaTrSuperCap()) -> {
             return reverse(acc)
@@ -1092,12 +1092,12 @@ fun xaTrmpCloseLoop(work: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any?
 }
 
 // Key of one constraint: its trait and the structural keys of its arguments.
-fun xaTrmpConKey(c: Any?): Any? {
+private fun xaTrmpConKey(c: Any?): Any? {
     return xaTrK2(c.first, formatSexp(xaTrmpKeys(c.second, null)))
 }
 
 // The supertrait constraints one constraint's arguments induce through a trait's index maps.
-fun xaTrmpSuperInsts(sm: Any?, args: Any?, acc: Any?): Any? {
+private fun xaTrmpSuperInsts(sm: Any?, args: Any?, acc: Any?): Any? {
     if (sm == null) {
         return reverse(acc)
     } else {
@@ -1124,7 +1124,7 @@ fun xaTrmpChkSupers(notes: Any?, ctx: Any?): Any? {
 
 // Section 3.3 item 5: the type an impl binds each associated type to implements every bound the trait declares
 // on it (a bare impl variable through the impl's own constraints), checked once every impl is registered.
-fun xaTrmpChkAssocBounds(assocs: Any?, info: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkAssocBounds(assocs: Any?, info: Any?, ctx: Any?): Any? {
     if (pairp(assocs) == null) {
         return true
     } else {
@@ -1140,7 +1140,7 @@ fun xaTrmpChkAssocBounds(assocs: Any?, info: Any?, ctx: Any?): Any? {
 }
 
 // The first trait of `trs` the type `ty` is not known to implement under the impl constraints `cps`, or nil.
-fun xaTrmpFirstUnmet(trs: Any?, ty: Any?, cps: Any?, ctx: Any?): Any? {
+private fun xaTrmpFirstUnmet(trs: Any?, ty: Any?, cps: Any?, ctx: Any?): Any? {
     when {
         pairp(trs) == null -> {
             return null
@@ -1157,7 +1157,7 @@ fun xaTrmpFirstUnmet(trs: Any?, ty: Any?, cps: Any?, ctx: Any?): Any? {
 // Supertrait obligation of one Wave-T15 impl: a concrete impl needs a real impl of the required tuple (element
 // constraints of a matching parameterized impl included); a parameterized impl needs an impl whose own element
 // constraints its bounds entail (Section 2.4, mirroring `xa-tr-psuper-ok-p`).
-fun xaTrmpSuperOkP(slow: Any?, req: Any?, info: Any?, ctx: Any?): Any? {
+private fun xaTrmpSuperOkP(slow: Any?, req: Any?, info: Any?, ctx: Any?): Any? {
     when {
         (nth(5L, info)) == null -> {
             return xaTrmpHasImplP(slow, req, ctx, 0L)
@@ -1175,7 +1175,7 @@ fun xaTrmpSuperOkP(slow: Any?, req: Any?, info: Any?, ctx: Any?): Any? {
 
 // Tests that every element constraint `(var trait ...)` of a matched parameterized impl holds for the type its
 // variable is bound to, under the requiring impl's own constraints `cps`.
-fun xaTrmpEntailPcps(scps: Any?, env: Any?, cps: Any?, ctx: Any?): Any? {
+private fun xaTrmpEntailPcps(scps: Any?, env: Any?, cps: Any?, ctx: Any?): Any? {
     when {
         pairp(scps) == null -> {
             return true
@@ -1191,7 +1191,7 @@ fun xaTrmpEntailPcps(scps: Any?, env: Any?, cps: Any?, ctx: Any?): Any? {
 
 // Tests that a type implements every trait of `need`: an impl variable through the bounds `cps` declares for it
 // (supertrait closure included), a closed type through a real impl; any other open type entails nothing.
-fun xaTrmpEntailTy(need: Any?, ty: Any?, cps: Any?, ctx: Any?): Any? {
+private fun xaTrmpEntailTy(need: Any?, ty: Any?, cps: Any?, ctx: Any?): Any? {
     val nm = if (symbolp(ty) && ty != null) stringDowncase(ty.toString()) else null
     when {
         ty == null -> {
@@ -1210,7 +1210,7 @@ fun xaTrmpEntailTy(need: Any?, ty: Any?, cps: Any?, ctx: Any?): Any? {
 }
 
 // Tests whether a type mentions a variable some constraint entry of `cps` declares.
-fun xaTrmpMentionsCpsP(ty: Any?, cps: Any?): Any? {
+private fun xaTrmpMentionsCpsP(ty: Any?, cps: Any?): Any? {
     when {
         pairp(cps) == null -> {
             return null
@@ -1247,7 +1247,7 @@ fun xaTrmpTyMentionsP(stk: Any?, nm: Any?): Any? {
 }
 
 // Fails closed when one Wave-T15 impl's target tuple lacks an impl of one of its trait's direct supertraits.
-fun xaTrmpChkSuperList(sm: Any?, info: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkSuperList(sm: Any?, info: Any?, ctx: Any?): Any? {
     if (sm == null) {
         return true
     } else {
@@ -1365,7 +1365,7 @@ fun xaTrmpMatchPimpl(tys: Any?, pps: Any?): Any? {
 }
 
 // Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene).
-fun xaTrmpWild(): Any? {
+private fun xaTrmpWild(): Any? {
     return "__xat_w"
 }
 
@@ -1395,7 +1395,7 @@ fun xaTrmpWantClear(tps: Any?): Any? {
 
 // Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
 // variable can never be captured by a callee parameter of the same name.
-fun xaTrmpWantHyg(ty: Any?, tpset: Any?): Any? {
+private fun xaTrmpWantHyg(ty: Any?, tpset: Any?): Any? {
     when {
         ty == null -> {
             return ty
@@ -1417,13 +1417,13 @@ fun xaTrmpWantHyg(ty: Any?, tpset: Any?): Any? {
 }
 
 // Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion.
-fun xaTrmpWantHyg1(ty: Any?, tpset: Any?): Any? {
+private fun xaTrmpWantHyg1(ty: Any?, tpset: Any?): Any? {
     return xaTrmpWantHyg(ty, tpset)
 }
 
 // Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
 // bare container name.
-fun xaTrmpWildP(ty: Any?): Any? {
+private fun xaTrmpWildP(ty: Any?): Any? {
     return (ty == null ||
         ty == 0L ||
         (symbolp(ty) &&
@@ -1431,7 +1431,7 @@ fun xaTrmpWildP(ty: Any?): Any? {
 }
 
 // Declared parameter types of a `((x T) ...)` / `(x ...)` binder list, nil for an untyped one.
-fun xaTrmpPtys(ps: Any?, acc: Any?): Any? {
+private fun xaTrmpPtys(ps: Any?, acc: Any?): Any? {
     if (pairp(ps) == null) {
         return reverse(acc)
     } else {
@@ -1507,7 +1507,7 @@ fun xaTrmpWantCtor(hn0: Any?, n: Any?, w0: Any?, ctx: Any?): Any? {
 }
 
 // Expected types of a `(map k v ...)` literal's arguments: nothing for each key, `v` for each value.
-fun xaTrmpMapWants(v: Any?, n: Any?, i: Any?, acc: Any?): Any? {
+private fun xaTrmpMapWants(v: Any?, n: Any?, i: Any?, acc: Any?): Any? {
     if (i >= n) {
         return reverse(acc)
     } else {
@@ -1517,7 +1517,7 @@ fun xaTrmpMapWants(v: Any?, n: Any?, i: Any?, acc: Any?): Any? {
 
 // Expected types of the arguments of a struct constructor `make-T` or ADT variant: the declared field types,
 // with the owner's type parameters bound from the expected type and any other left as the wildcard.
-fun xaTrmpWantFields(hn: Any?, w: Any?, ctx: Any?): Any? {
+private fun xaTrmpWantFields(hn: Any?, w: Any?, ctx: Any?): Any? {
     val h = ((xaAvlGet("mkf:" + hn, ctx)) != null || (xaAvlGet("vf:" + hn, ctx)) != null)
     if (h == null || (xaTrmpWantOwnerP(h.second.first, w)) == null) {
         return null
@@ -1530,7 +1530,7 @@ fun xaTrmpWantFields(hn: Any?, w: Any?, ctx: Any?): Any? {
 
 // Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
 // expected type (a union, another struct) never lends the constructor its arguments.
-fun xaTrmpWantOwnerP(owner: Any?, w: Any?): Any? {
+private fun xaTrmpWantOwnerP(owner: Any?, w: Any?): Any? {
     val wh = run {
         when {
             (symbolp(w) && w != null) -> {
@@ -1557,7 +1557,7 @@ fun xaTrmpUnopt(w: Any?): Any? {
 }
 
 // Instantiates and sanitizes each declared field type of `xa-trmp-want-fields`.
-fun xaTrmpWantHygList(tys: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
+private fun xaTrmpWantHygList(tys: Any?, env: Any?, tpset: Any?, acc: Any?): Any? {
     if (pairp(tys) == null) {
         return reverse(acc)
     } else {
@@ -1581,7 +1581,7 @@ fun xaTrmpNoteFields(key: Any?, owner: Any?, tvs: Any?, fields: Any?, ctx: Any?)
 
 // Declared types of `(f T)` field entries, after alias expansion; nil for an untyped field. An ADT variant (`adt`)
 // may also list positional types.
-fun xaTrmpFieldTys(fs: Any?, tvs: Any?, adt: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpFieldTys(fs: Any?, tvs: Any?, adt: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(fs) == null) {
         return reverse(acc)
     } else {
@@ -1618,7 +1618,7 @@ fun xaTrmpFieldTys(fs: Any?, tvs: Any?, adt: Any?, ctx: Any?, acc: Any?): Any? {
 
 // Tests whether the head of a field entry names a type constructor, so `(list i64)` is a positional ADT field type
 // rather than a field named `list`.
-fun xaTrmpFieldTyHeadP(h: Any?, ctx: Any?): Any? {
+private fun xaTrmpFieldTyHeadP(h: Any?, ctx: Any?): Any? {
     return (symbolp(h) &&
         h != null &&
         (xaBuiltinTypeCtorP(stringDowncase(h.toString())) != null ||
@@ -1653,7 +1653,7 @@ fun xaTrmpRwArgsW(xs: Any?, dts: Any?, tpset: Any?, ienv: Any?, env: Any?, tps: 
 
 // Replaces each callee type variable of `tpset` that `ienv` does not bind yet by the wildcard, before the
 // bound ones are substituted, so a caller variable sharing a callee parameter's name is never wildcarded.
-fun xaTrmpWantHygUnbound(ty: Any?, tpset: Any?, ienv: Any?): Any? {
+private fun xaTrmpWantHygUnbound(ty: Any?, tpset: Any?, ienv: Any?): Any? {
     when {
         ty == null -> {
             return ty
@@ -1676,7 +1676,7 @@ fun xaTrmpWantHygUnbound(ty: Any?, tpset: Any?, ienv: Any?): Any? {
 }
 
 // Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion.
-fun xaTrmpWantHygUnbound1(ty: Any?, tpset: Any?, ienv: Any?): Any? {
+private fun xaTrmpWantHygUnbound1(ty: Any?, tpset: Any?, ienv: Any?): Any? {
     return xaTrmpWantHygUnbound(ty, tpset, ienv)
 }
 
@@ -1786,7 +1786,7 @@ fun xaTrmpMatch(pat: Any?, ty: Any?, tpset: Any?, env: Any?, ctx: Any?): Any? {
 }
 
 // Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs.
-fun xaTrmpMatchLoop(stk: Any?, tpset: Any?, env: Any?, ctx: Any?): Any? {
+private fun xaTrmpMatchLoop(stk: Any?, tpset: Any?, env: Any?, ctx: Any?): Any? {
     if (stk == null) {
         return env
     } else {
@@ -1836,7 +1836,7 @@ fun xaTrmpMatchLoop(stk: Any?, tpset: Any?, env: Any?, ctx: Any?): Any? {
 }
 
 // One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name.
-fun xaTrmpMatchSym(pat: Any?, ty: Any?, rem: Any?, tpset: Any?, env: Any?, ctx: Any?): Any? {
+private fun xaTrmpMatchSym(pat: Any?, ty: Any?, rem: Any?, tpset: Any?, env: Any?, ctx: Any?): Any? {
     val s = stringDowncase(pat.toString())
     val h = if ((xaSbHasP(s, tpset)) != null) xaAvlGet(s, env) else null
     when {
@@ -1891,7 +1891,7 @@ fun xaTrmpRecPairs(pat: Any?, ty: Any?, strict: Any?): Any? {
 }
 
 // Walk of `xa-trmp-rec-pairs` over the pattern's fields, returning `(matched-count . pairs)` or `('fail . nil)`.
-fun xaTrmpRecPairsLoop(pfs: Any?, tfs: Any?, strict: Any?, n: Any?, acc: Any?): Any? {
+private fun xaTrmpRecPairsLoop(pfs: Any?, tfs: Any?, strict: Any?, n: Any?, acc: Any?): Any? {
     if (pfs == null) {
         return Pair(n, reverse(acc))
     } else {
@@ -1918,7 +1918,7 @@ fun xaTrmpRecPairsLoop(pfs: Any?, tfs: Any?, strict: Any?, n: Any?, acc: Any?): 
 
 // Matches every argument of a call against its declared parameter type, failing at the first contradiction with
 // the Section 2.9 argument diagnostic; projection-typed parameters are checked afterwards.
-fun xaTrmpMatchArgs(ps: Any?, tys: Any?, tpset: Any?, env: Any?, mdisp: Any?, i: Any?, ctx: Any?): Any? {
+private fun xaTrmpMatchArgs(ps: Any?, tys: Any?, tpset: Any?, env: Any?, mdisp: Any?, i: Any?, ctx: Any?): Any? {
     if (pairp(ps) == null || pairp(tys) == null) {
         return env
     } else {
@@ -1933,7 +1933,7 @@ fun xaTrmpMatchArgs(ps: Any?, tys: Any?, tpset: Any?, env: Any?, mdisp: Any?, i:
 
 // Step 2: binds still-unbound parameters from the expected type against the declared return type; a mismatch
 // binds nothing (the typechecker reports it).
-fun xaTrmpMatchWant(ret: Any?, want: Any?, tpset: Any?, env: Any?, ctx: Any?): Any? {
+private fun xaTrmpMatchWant(ret: Any?, want: Any?, tpset: Any?, env: Any?, ctx: Any?): Any? {
     if (want == null || ret == null) {
         return env
     } else {
@@ -1948,12 +1948,12 @@ fun xaTrmpMatchWant(ret: Any?, want: Any?, tpset: Any?, env: Any?, ctx: Any?): A
 }
 
 // Tests whether a type is a `(? T)` nullable type: its value position expects `T` (Section 2.6 table).
-fun xaTrmpOptTyP(ty: Any?): Any? {
+private fun xaTrmpOptTyP(ty: Any?): Any? {
     return (pairp(ty) && symbolp(ty.first) && ty.first.toString() == "?" && pairp(ty.second))
 }
 
 // Names of the parameters of `tps` that `env` leaves unbound or bound only to a wildcard, in order.
-fun xaTrmpUnbound(tps: Any?, env: Any?, acc: Any?): Any? {
+private fun xaTrmpUnbound(tps: Any?, env: Any?, acc: Any?): Any? {
     when {
         tps == null -> {
             return reverse(acc)
@@ -1987,7 +1987,7 @@ fun xaTrmpScopeResolve(tlow: Any?, ttps: Any?, env: Any?, tps: Any?): Any? {
 }
 
 // Constraints of trait `tlow` whose arguments agree with every bound parameter (distinct by key).
-fun xaTrmpScopeHits(tlow: Any?, ttps: Any?, env: Any?, cs: Any?, acc: Any?): Any? {
+private fun xaTrmpScopeHits(tlow: Any?, ttps: Any?, env: Any?, cs: Any?, acc: Any?): Any? {
     when {
         cs == null -> {
             return acc
@@ -2004,7 +2004,7 @@ fun xaTrmpScopeHits(tlow: Any?, ttps: Any?, env: Any?, cs: Any?, acc: Any?): Any
 }
 
 // Tests whether a constraint (by key) is in a list.
-fun xaTrmpConInP(c: Any?, cs: Any?): Any? {
+private fun xaTrmpConInP(c: Any?, cs: Any?): Any? {
     when {
         cs == null -> {
             return null
@@ -2019,7 +2019,7 @@ fun xaTrmpConInP(c: Any?, cs: Any?): Any? {
 }
 
 // Tests whether every parameter `env` binds agrees with the constraint argument in its position.
-fun xaTrmpAgreeP(ttps: Any?, args: Any?, env: Any?): Any? {
+private fun xaTrmpAgreeP(ttps: Any?, args: Any?, env: Any?): Any? {
     when {
         ttps == null -> {
             return true
@@ -2040,7 +2040,7 @@ fun xaTrmpAgreeP(ttps: Any?, args: Any?, env: Any?): Any? {
 }
 
 // Step 4: the bound tuple of the trait's parameters, or the determinacy diagnostic for the first unbound one.
-fun xaTrmpTupleOf(ttps: Any?, env: Any?, tdisp: Any?, mdisp: Any?): Any? {
+private fun xaTrmpTupleOf(ttps: Any?, env: Any?, tdisp: Any?, mdisp: Any?): Any? {
     val ub = xaTrmpUnbound(ttps, env, null)
     if (pairp(ub)) {
         error("Type error: cannot determine type parameter " + ub.first + " of trait " + tdisp + " at call to " + mdisp + "; annotate the expected result type")
@@ -2069,7 +2069,7 @@ fun xaTrmpCurFn(tps: Any?): Any? {
 }
 
 // Tests whether a type tuple mentions a type variable of the definition being rewritten.
-fun xaTrmpTupleOpenP(tys: Any?, tps: Any?): Any? {
+private fun xaTrmpTupleOpenP(tys: Any?, tps: Any?): Any? {
     when {
         tys == null -> {
             return null
@@ -2084,7 +2084,7 @@ fun xaTrmpTupleOpenP(tys: Any?, tps: Any?): Any? {
 }
 
 // Display of a constraint `(Trait T ...)`.
-fun xaTrmpConShow(tdisp: Any?, tys: Any?): Any? {
+private fun xaTrmpConShow(tdisp: Any?, tys: Any?): Any? {
     return formatSexp(Pair(sym(tdisp), tys))
 }
 
@@ -2124,7 +2124,7 @@ fun xaTrmpEntailedP(tlow: Any?, tys: Any?, tps: Any?, ctx: Any?, d: Any?): Any? 
 }
 
 // Each element constraint `(var trait ...)` of a matched parameterized impl, entailed at its bound type.
-fun xaTrmpEntailTcps(cps: Any?, env: Any?, tps: Any?, ctx: Any?, d: Any?): Any? {
+private fun xaTrmpEntailTcps(cps: Any?, env: Any?, tps: Any?, ctx: Any?, d: Any?): Any? {
     when {
         pairp(cps) == null -> {
             return true
@@ -2139,7 +2139,7 @@ fun xaTrmpEntailTcps(cps: Any?, env: Any?, tps: Any?, ctx: Any?, d: Any?): Any? 
 }
 
 // Each trait of a list entailed for one type inside a template.
-fun xaTrmpEntailTraits(trs: Any?, ty: Any?, tps: Any?, ctx: Any?, d: Any?): Any? {
+private fun xaTrmpEntailTraits(trs: Any?, ty: Any?, tps: Any?, ctx: Any?, d: Any?): Any? {
     when {
         pairp(trs) == null -> {
             return true
@@ -2154,14 +2154,14 @@ fun xaTrmpEntailTraits(trs: Any?, ty: Any?, tps: Any?, ctx: Any?, d: Any?): Any?
 }
 
 // Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion.
-fun xaTrmpEntailedP1(tlow: Any?, tys: Any?, tps: Any?, ctx: Any?, d: Any?): Any? {
+private fun xaTrmpEntailedP1(tlow: Any?, tys: Any?, tps: Any?, ctx: Any?, d: Any?): Any? {
     return xaTrmpEntailedP(tlow, tys, tps, ctx, d)
 }
 
 // Entailment of an open single-parameter (Wave-T11) constraint the scope does not list: the parameterized impl of
 // the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
 // constraints is entailed in turn at the type arguments it binds.
-fun xaTrmpEntailUnary(tlow: Any?, ty: Any?, tps: Any?, ctx: Any?, d: Any?): Any? {
+private fun xaTrmpEntailUnary(tlow: Any?, ty: Any?, tps: Any?, ctx: Any?, d: Any?): Any? {
     val head = if (pairp(ty) && xaAsmProperListP(ty) != null) xaTrTyHead(ty) else null
     val pr = if (head == null) null else xaAvlGet("p:" + xaTrK2(tlow, head), ctx)
     val pm = if (pr == null) xaTrmpMatchPimpl(listOf(ty), xaTrmpPpOf(tlow, ctx)) else null
@@ -2186,7 +2186,7 @@ fun xaTrmpEntailUnary(tlow: Any?, ty: Any?, tps: Any?, ctx: Any?, d: Any?): Any?
 }
 
 // Checks the projection-typed parameters of a resolved call once every trait parameter is bound.
-fun xaTrmpChkProjArgs(ps: Any?, tys: Any?, env: Any?, tps: Any?, ctx: Any?, mdisp: Any?, i: Any?): Any? {
+private fun xaTrmpChkProjArgs(ps: Any?, tys: Any?, env: Any?, tps: Any?, ctx: Any?, mdisp: Any?, i: Any?): Any? {
     if (pairp(ps) == null || pairp(tys) == null) {
         return true
     } else {
@@ -2205,7 +2205,7 @@ fun xaTrmpChkProjArgs(ps: Any?, tys: Any?, env: Any?, tps: Any?, ctx: Any?, mdis
 }
 
 // Instantiates every declared parameter type of a method at the trait parameter binding `env`, projections fixed.
-fun xaTrmpInstPtys(ps: Any?, env: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpInstPtys(ps: Any?, env: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(ps) == null) {
         return reverse(acc)
     } else {
@@ -2267,7 +2267,7 @@ fun xaTrmpRwMethod(hn: Any?, args: Any?, tys: Any?, tps: Any?, ctx: Any?, st: An
 // a free parameter) is compiled once for every instantiation, so it must never become a runtime stub: it resolves
 // to the unique parameterized impl that covers every instantiation (instantiated with each impl variable bound to
 // an open type erased to `any`), or is rejected at compile time.
-fun xaTrmpRwOpenLive(hn: Any?, args: Any?, tlow: Any?, tdisp: Any?, trec: Any?, tuple: Any?, rty: Any?, tps: Any?, ctx: Any?, st: Any?, mdisp: Any?): Any? {
+private fun xaTrmpRwOpenLive(hn: Any?, args: Any?, tlow: Any?, tdisp: Any?, trec: Any?, tuple: Any?, rty: Any?, tps: Any?, ctx: Any?, st: Any?, mdisp: Any?): Any? {
     val pm = xaTrmpMatchPimpl(tuple, xaTrmpPpOf(tlow, ctx))
     val env = if (pm == null) "fail" else xaTrmpEraseEnv(pm.first.first, nth(1L, pm.first), tuple, pm.second, tps)
     if (env == "fail") {
@@ -2290,7 +2290,7 @@ fun xaTrmpRwOpenLive(hn: Any?, args: Any?, tlow: Any?, tdisp: Any?, trec: Any?, 
 // Checks that a parameterized impl matched against an open tuple holds for every instantiation of the open
 // variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
 // its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
-fun xaTrmpEraseEnv(pats: Any?, ivars: Any?, tys: Any?, env: Any?, tps: Any?): Any? {
+private fun xaTrmpEraseEnv(pats: Any?, ivars: Any?, tys: Any?, env: Any?, tps: Any?): Any? {
     when {
         (xaTrmpOpenCP(pats, tys, tps)) != null -> {
             return "fail"
@@ -2302,7 +2302,7 @@ fun xaTrmpEraseEnv(pats: Any?, ivars: Any?, tys: Any?, env: Any?, tps: Any?): An
 }
 
 // Tests whether some concrete pattern position of a match meets an open type.
-fun xaTrmpOpenCP(pats: Any?, tys: Any?, tps: Any?): Any? {
+private fun xaTrmpOpenCP(pats: Any?, tys: Any?, tps: Any?): Any? {
     when {
         (pats == null || pairp(tys) == null) -> {
             return null
@@ -2317,7 +2317,7 @@ fun xaTrmpOpenCP(pats: Any?, tys: Any?, tps: Any?): Any? {
 }
 
 // Erases each impl variable bound to an open type to `any`, failing when that variable carries element constraints.
-fun xaTrmpEraseLoop(ivars: Any?, env: Any?, tps: Any?): Any? {
+private fun xaTrmpEraseLoop(ivars: Any?, env: Any?, tps: Any?): Any? {
     when {
         ivars == null -> {
             return env
@@ -2341,7 +2341,7 @@ fun xaTrmpEraseLoop(ivars: Any?, env: Any?, tps: Any?): Any? {
 }
 
 // Concrete tuple a pattern tuple denotes at an impl-variable binding (constructor heads as lowercase symbols).
-fun xaTrmpPatsInst(pats: Any?, env: Any?, acc: Any?): Any? {
+private fun xaTrmpPatsInst(pats: Any?, env: Any?, acc: Any?): Any? {
     if (pats == null) {
         return reverse(acc)
     } else {
@@ -2391,7 +2391,7 @@ fun xaTrmpStubCall(mrec: Any?, ptys: Any?, rty: Any?, args: Any?): Any? {
 
 // Concrete resolution of a fully bound tuple: the concrete impl helper, else an instance of the unique matching
 // parameterized impl (element constraints and supertrait obligations checked per instance).
-fun xaTrmpRwConc(hn: Any?, args: Any?, tlow: Any?, tdisp: Any?, trec: Any?, tuple: Any?, rty: Any?, ctx: Any?, st: Any?): Any? {
+private fun xaTrmpRwConc(hn: Any?, args: Any?, tlow: Any?, tdisp: Any?, trec: Any?, tuple: Any?, rty: Any?, ctx: Any?, st: Any?): Any? {
     val ident = xaTrmpTupleIdent(tuple)
     val im = if (ident == null) null else xaAvlGet("im:" + xaTrK3(tlow, ident, hn), ctx)
     val pm = if (im != null) null else xaTrmpMatchPimpl(tuple, xaTrmpPpOf(tlow, ctx))
@@ -2463,7 +2463,7 @@ fun xaTrmpHasImplP(tlow: Any?, tys: Any?, ctx: Any?, d: Any?): Any? {
 }
 
 // Re-checks the supertrait obligations of a trait at the concrete tuple one parameterized impl is instantiated at.
-fun xaTrmpChkConcSupers(sm: Any?, tuple: Any?, tdisp: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkConcSupers(sm: Any?, tuple: Any?, tdisp: Any?, ctx: Any?): Any? {
     if (sm == null) {
         return true
     } else {
@@ -2500,7 +2500,7 @@ fun xaTrmpEqConP(c: Any?): Any? {
 // `(unary multi eqs)` where `unary` lists `(var trait-disp)` for a single-parameter constraint on a bare header
 // variable (the shorthand's meaning), `multi` every other trait constraint as `(trait-low . args)` and `eqs` the
 // equality constraints as `(projection . type)`.
-fun xaTrmpWhereCons(cs: Any?, fname: Any?, alltp: Any?, ctx: Any?, un: Any?, mu: Any?, eqs: Any?): Any? {
+private fun xaTrmpWhereCons(cs: Any?, fname: Any?, alltp: Any?, ctx: Any?, un: Any?, mu: Any?, eqs: Any?): Any? {
     if (pairp(cs) == null) {
         return listOf(reverse(un), reverse(mu), reverse(eqs))
     } else {
@@ -2551,7 +2551,7 @@ fun xaTrmpWhereCons(cs: Any?, fname: Any?, alltp: Any?, ctx: Any?, un: Any?, mu:
 }
 
 // Header type variables a constraint list mentions (anywhere in its arguments).
-fun xaTrmpConsVars(cs: Any?, alltp: Any?, acc: Any?): Any? {
+private fun xaTrmpConsVars(cs: Any?, alltp: Any?, acc: Any?): Any? {
     if (cs == null) {
         return acc
     } else {
@@ -2560,7 +2560,7 @@ fun xaTrmpConsVars(cs: Any?, alltp: Any?, acc: Any?): Any? {
 }
 
 // Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates).
-fun xaTrmpVarsIn(stk: Any?, alltp: Any?, acc: Any?): Any? {
+private fun xaTrmpVarsIn(stk: Any?, alltp: Any?, acc: Any?): Any? {
     when {
         stk == null -> {
             return acc
@@ -2585,7 +2585,7 @@ fun xaTrmpVarsIn(stk: Any?, alltp: Any?, acc: Any?): Any? {
 // Merges the shorthand constraints, the unary `:where` constraints and the variables the other constraints
 // mention into one `((var trait-disp ...) ...)` list in header declaration order: the constrained parameters a
 // specialization is keyed by.
-fun xaTrmpMergeCps(alltp: Any?, cps0: Any?, un: Any?, mvars: Any?, acc: Any?): Any? {
+private fun xaTrmpMergeCps(alltp: Any?, cps0: Any?, un: Any?, mvars: Any?, acc: Any?): Any? {
     if (alltp == null) {
         return reverse(acc)
     } else {
@@ -2603,7 +2603,7 @@ fun xaTrmpMergeCps(alltp: Any?, cps0: Any?, un: Any?, mvars: Any?, acc: Any?): A
 }
 
 // Trait names the unary `:where` constraints give one variable.
-fun xaTrmpUnTraits(v: Any?, un: Any?, acc: Any?): Any? {
+private fun xaTrmpUnTraits(v: Any?, un: Any?, acc: Any?): Any? {
     when {
         un == null -> {
             return reverse(acc)
@@ -2636,7 +2636,7 @@ fun xaTrmpChkHdrDetermined(alltp: Any?, ptys: Any?, ret: Any?, fname: Any?, ctx:
 
 // Projection entailment of a signature: every projection over header variables needs a constraint (with its
 // supertrait closure) of the trait owning the associated type at the same arguments.
-fun xaTrmpChkProjEntail(stk: Any?, cl: Any?, alltp: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkProjEntail(stk: Any?, cl: Any?, alltp: Any?, ctx: Any?): Any? {
     when {
         stk == null -> {
             return true
@@ -2661,7 +2661,7 @@ fun xaTrmpChkProjEntail(stk: Any?, cl: Any?, alltp: Any?, ctx: Any?): Any? {
 }
 
 // Rejects a projection in a signature outside a trait-constrained scope (a plain definition).
-fun xaTrmpChkNoProj(ptys: Any?, ret: Any?, fname: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkNoProj(ptys: Any?, ret: Any?, fname: Any?, ctx: Any?): Any? {
     val p = xaTrmpFirstProj(listOf(ptys, ret), ctx)
     if (p == null) {
         return true
@@ -2671,7 +2671,7 @@ fun xaTrmpChkNoProj(ptys: Any?, ret: Any?, fname: Any?, ctx: Any?): Any? {
 }
 
 // First projection inside a list of type expressions, or nil.
-fun xaTrmpFirstProj(stk: Any?, ctx: Any?): Any? {
+private fun xaTrmpFirstProj(stk: Any?, ctx: Any?): Any? {
     when {
         stk == null -> {
             return null
@@ -2704,7 +2704,7 @@ fun xaTrmpGenericCons(hdr: Any?, fname: Any?, alltp: Any?, cps0: Any?, ps: Any?,
 }
 
 // Full path of `xa-trmp-generic-cons` for a header with `:where` constraints or a program with associated types.
-fun xaTrmpGenericCons1(hdr: Any?, fname: Any?, alltp: Any?, cps0: Any?, ps: Any?, ret: Any?, ctx: Any?): Any? {
+private fun xaTrmpGenericCons1(hdr: Any?, fname: Any?, alltp: Any?, cps0: Any?, ps: Any?, ret: Any?, ctx: Any?): Any? {
     val wc = xaTrmpWhereCons(
         if (pairp(hdr)) xaTrmpSplitWhere(hdr.second) else null,
         fname,
@@ -2731,7 +2731,7 @@ fun xaTrmpGenericCons1(hdr: Any?, fname: Any?, alltp: Any?, cps0: Any?, ps: Any?
 }
 
 // Both sides of every equality constraint, as one list of types.
-fun xaTrmpEqTypes(eqs: Any?, acc: Any?): Any? {
+private fun xaTrmpEqTypes(eqs: Any?, acc: Any?): Any? {
     if (eqs == null) {
         return acc
     } else {
@@ -2761,7 +2761,7 @@ fun xaTrmpValuesWant(bnds: Any?): Any? {
 }
 
 // Marks each element of a type list `"nil"` when absent, for the all-typed test.
-fun xaTrmpNilMarks(ts: Any?, acc: Any?): Any? {
+private fun xaTrmpNilMarks(ts: Any?, acc: Any?): Any? {
     if (ts == null) {
         return acc
     } else {
@@ -2770,7 +2770,7 @@ fun xaTrmpNilMarks(ts: Any?, acc: Any?): Any? {
 }
 
 // Rewrites each expression of a list under the same mode map (expected type kept): the branches of an `if`.
-fun xaTrmpRwKeep(xs: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?, tacc: Any?): Any? {
+private fun xaTrmpRwKeep(xs: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?, tacc: Any?): Any? {
     if (pairp(xs) == null) {
         return listOf(reverse(acc), reverse(tacc), st)
     } else {
@@ -2789,7 +2789,7 @@ fun xaTrmpRwKeep(xs: Any?, env: Any?, tps: Any?, ctx: Any?, st: Any?, acc: Any?,
 
 // Checked matching of a constrained generic's arguments (used when it carries `:where` multi-parameter or
 // equality constraints), failing at the first contradiction.
-fun xaTrmpMatchGargs(ps: Any?, tys: Any?, tpset: Any?, env: Any?, fname: Any?, i: Any?, ctx: Any?): Any? {
+private fun xaTrmpMatchGargs(ps: Any?, tys: Any?, tpset: Any?, env: Any?, fname: Any?, i: Any?, ctx: Any?): Any? {
     if (pairp(ps) == null || pairp(tys) == null) {
         return env
     } else {
@@ -2806,13 +2806,13 @@ fun xaTrmpMatchGargs(ps: Any?, tys: Any?, tpset: Any?, env: Any?, fname: Any?, i
 // Checks the multi-parameter and equality constraints of one constrained generic call at the binding `benv`:
 // inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
 // constraint must hold after projection normalization.
-fun xaTrmpChkGcons(mu: Any?, eqs: Any?, benv: Any?, tps: Any?, ctx: Any?, fname: Any?): Any? {
+private fun xaTrmpChkGcons(mu: Any?, eqs: Any?, benv: Any?, tps: Any?, ctx: Any?, fname: Any?): Any? {
     val _m = xaTrmpChkGconsMu(mu, benv, tps, ctx)
     return xaTrmpChkGconsEq(eqs, benv, tps, ctx, fname)
 }
 
 // Multi-parameter constraint loop of `xa-trmp-chk-gcons`.
-fun xaTrmpChkGconsMu(mu: Any?, benv: Any?, tps: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkGconsMu(mu: Any?, benv: Any?, tps: Any?, ctx: Any?): Any? {
     if (mu == null) {
         return true
     } else {
@@ -2837,7 +2837,7 @@ fun xaTrmpChkGconsMu(mu: Any?, benv: Any?, tps: Any?, ctx: Any?): Any? {
 }
 
 // Instantiates each type of a list at `benv` and fixes its projections.
-fun xaTrmpFixList(tys: Any?, benv: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpFixList(tys: Any?, benv: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(tys) == null) {
         return reverse(acc)
     } else {
@@ -2852,7 +2852,7 @@ fun xaTrmpFixList(tys: Any?, benv: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? 
 }
 
 // Equality constraint loop of `xa-trmp-chk-gcons`.
-fun xaTrmpChkGconsEq(eqs: Any?, benv: Any?, tps: Any?, ctx: Any?, fname: Any?): Any? {
+private fun xaTrmpChkGconsEq(eqs: Any?, benv: Any?, tps: Any?, ctx: Any?, fname: Any?): Any? {
     if (eqs == null) {
         return true
     } else {
@@ -2868,7 +2868,7 @@ fun xaTrmpChkGconsEq(eqs: Any?, benv: Any?, tps: Any?, ctx: Any?, fname: Any?): 
 }
 
 // True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
-fun xaTrmpSkolemsBoundP(stk: Any?, tps: Any?): Any? {
+private fun xaTrmpSkolemsBoundP(stk: Any?, tps: Any?): Any? {
     if (stk == null) {
         return true
     } else {
@@ -2953,7 +2953,7 @@ fun xaTrmpRwGeneric(hn: Any?, args: Any?, tys: Any?, tps: Any?, ctx: Any?, st: A
 
 // Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
 // fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
-fun xaTrmpRetOnlySet(alltp: Any?, ptys: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpRetOnlySet(alltp: Any?, ptys: Any?, ctx: Any?, acc: Any?): Any? {
     when {
         alltp == null -> {
             return acc
@@ -2969,7 +2969,7 @@ fun xaTrmpRetOnlySet(alltp: Any?, ptys: Any?, ctx: Any?, acc: Any?): Any? {
 
 // Closed in-scope constraints of a template or default copy: its unary bounds, its multi-parameter constraints
 // and the `dc:` constraints Pass A recorded for an inherited default method, under the supertrait closure.
-fun xaTrmpScopeCons(fnlow: Any?, g: Any?, ctx: Any?): Any? {
+private fun xaTrmpScopeCons(fnlow: Any?, g: Any?, ctx: Any?): Any? {
     val dc = xaAvlGet("dc:" + fnlow, ctx)
     return xaTrmpCloseCons(
         xaAppendFast(
@@ -2981,7 +2981,7 @@ fun xaTrmpScopeCons(fnlow: Any?, g: Any?, ctx: Any?): Any? {
 }
 
 // Puts one entry into a mode map only when its value is non-nil.
-fun xaTrmpPutSome(k: Any?, v: Any?, tps: Any?): Any? {
+private fun xaTrmpPutSome(k: Any?, v: Any?, tps: Any?): Any? {
     if (v == null) {
         return tps
     } else {
@@ -2997,7 +2997,7 @@ fun xaTrmpDefTps(fnlow: Any?, tps: Any?, ctx: Any?): Any? {
 }
 
 // Equality constraints as `((normalized-projection-key . type) ...)`, the shape `xa-trat-skolemize` reads.
-fun xaTrmpEqKeys(eqs: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpEqKeys(eqs: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
     if (eqs == null) {
         return reverse(acc)
     } else {
@@ -3040,7 +3040,7 @@ fun xaTrmpChkTps(fnlow: Any?, g: Any?, tps0: Any?, ctx: Any?): Any? {
 // Every projection `(Assoc T ...)` an in-scope constraint induces (one per associated type of its trait), so a
 // check copy declares a synthetic parameter for a projection a called method returns without the template ever
 // writing it.
-fun xaTrmpConsProjs(cs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpConsProjs(cs: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(cs) == null) {
         return acc
     } else {
@@ -3054,7 +3054,7 @@ fun xaTrmpConsProjs(cs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // `(assoc . args)` for each associated type declaration of a list.
-fun xaTrmpAssocApps(`as`: Any?, args: Any?, acc: Any?): Any? {
+private fun xaTrmpAssocApps(`as`: Any?, args: Any?, acc: Any?): Any? {
     if (pairp(`as`) == null) {
         return acc
     } else {
@@ -3063,7 +3063,7 @@ fun xaTrmpAssocApps(`as`: Any?, args: Any?, acc: Any?): Any? {
 }
 
 // Right-hand sides of equality constraints `((projection . T) ...)`.
-fun xaTrmpEqRhs(eqs: Any?, acc: Any?): Any? {
+private fun xaTrmpEqRhs(eqs: Any?, acc: Any?): Any? {
     if (pairp(eqs) == null) {
         return acc
     } else {
@@ -3072,7 +3072,7 @@ fun xaTrmpEqRhs(eqs: Any?, acc: Any?): Any? {
 }
 
 // Normalizes each type of a list, the type parameters of `tps` protected (`xa-trmp-norm-prot`).
-fun xaTrmpNormList(tys: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrmpNormList(tys: Any?, tps: Any?, ctx: Any?, acc: Any?): Any? {
     if (tys == null) {
         return reverse(acc)
     } else {
@@ -3092,13 +3092,13 @@ fun xaTrmpNormProt(ty: Any?, tps: Any?, ctx: Any?): Any? {
 }
 
 // Reserved placeholder prefix of a protected type parameter (`__xat_` names are reserved to the compiler).
-fun xaTrmpTvPfx(): Any? {
+private fun xaTrmpTvPfx(): Any? {
     return "__xat_tv_"
 }
 
 // Replaces each type parameter of `tps` inside a type by its placeholder; a `(struct X)` reference names a
 // declared type and is kept.
-fun xaTrmpTvHide(ty: Any?, tps: Any?): Any? {
+private fun xaTrmpTvHide(ty: Any?, tps: Any?): Any? {
     when {
         ty == null -> {
             return ty
@@ -3124,12 +3124,12 @@ fun xaTrmpTvHide(ty: Any?, tps: Any?): Any? {
 }
 
 // Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion.
-fun xaTrmpTvHide1(ty: Any?, tps: Any?): Any? {
+private fun xaTrmpTvHide1(ty: Any?, tps: Any?): Any? {
     return xaTrmpTvHide(ty, tps)
 }
 
 // Restores every placeholder of `xa-trmp-tv-hide` to its type parameter.
-fun xaTrmpTvUnhide(ty: Any?): Any? {
+private fun xaTrmpTvUnhide(ty: Any?): Any? {
     when {
         ty == null -> {
             return ty
@@ -3153,7 +3153,7 @@ fun xaTrmpTvUnhide(ty: Any?): Any? {
 }
 
 // Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion.
-fun xaTrmpTvUnhide1(ty: Any?): Any? {
+private fun xaTrmpTvUnhide1(ty: Any?): Any? {
     return xaTrmpTvUnhide(ty)
 }
 
@@ -3192,7 +3192,7 @@ fun xaTrmpSpecTps(fnlow: Any?, g: Any?, tyenv: Any?, tps0: Any?, ctx: Any?): Any
 }
 
 // Instantiates the arguments of each constraint of a list at a substitution.
-fun xaTrmpSubstCons(cs: Any?, env: Any?, acc: Any?): Any? {
+private fun xaTrmpSubstCons(cs: Any?, env: Any?, acc: Any?): Any? {
     if (cs == null) {
         return reverse(acc)
     } else {
@@ -3205,7 +3205,7 @@ fun xaTrmpSubstCons(cs: Any?, env: Any?, acc: Any?): Any? {
 }
 
 // Substitutes every type of a list.
-fun xaTrmpSubstAll(tys: Any?, env: Any?, acc: Any?): Any? {
+private fun xaTrmpSubstAll(tys: Any?, env: Any?, acc: Any?): Any? {
     if (pairp(tys) == null) {
         return reverse(acc)
     } else {
@@ -3231,7 +3231,7 @@ fun xaTrmpMeta2Trait(tlow: Any?, trec: Any?): Any? {
 }
 
 // Method tuples of a meta2 trait record (the contract slot always present).
-fun xaTrmpMeta2Methods(recs: Any?, acc: Any?): Any? {
+private fun xaTrmpMeta2Methods(recs: Any?, acc: Any?): Any? {
     if (recs == null) {
         return reverse(acc)
     } else {
@@ -3244,7 +3244,7 @@ fun xaTrmpMeta2Methods(recs: Any?, acc: Any?): Any? {
 }
 
 // Associated type tuples `("<assoc>" ("<bound>" ...))` of a meta2 trait record.
-fun xaTrmpMeta2Assocs(`as`: Any?, acc: Any?): Any? {
+private fun xaTrmpMeta2Assocs(`as`: Any?, acc: Any?): Any? {
     if (`as` == null) {
         return reverse(acc)
     } else {
@@ -3253,7 +3253,7 @@ fun xaTrmpMeta2Assocs(`as`: Any?, acc: Any?): Any? {
 }
 
 // Names of the methods of a trait that carry a default body.
-fun xaTrmpDefaulted(recs: Any?, acc: Any?): Any? {
+private fun xaTrmpDefaulted(recs: Any?, acc: Any?): Any? {
     when {
         recs == null -> {
             return reverse(acc)
@@ -3321,7 +3321,7 @@ fun xaTrmpMeta2Impl(f: Any?, ctx: Any?): Any? {
 
 // A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
 // helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
-fun xaTrmpIfaceInhMethods(ms: Any?, tlow: Any?, comp: Any?, pimpl: Any?, ctx: Any?): Any? {
+private fun xaTrmpIfaceInhMethods(ms: Any?, tlow: Any?, comp: Any?, pimpl: Any?, ctx: Any?): Any? {
     val r = if (pimpl != null) null else xaTrmpTrec(tlow, ctx)
     if (r == null) {
         return ms
@@ -3452,7 +3452,7 @@ fun xaTrmpInhStubs(f: Any?, h: Any?, tf: Any?): Any? {
 }
 
 // Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name.
-fun xaTrmpBindEnv(bs: Any?, env: Any?): Any? {
+private fun xaTrmpBindEnv(bs: Any?, env: Any?): Any? {
     if (bs == null) {
         return env
     } else {
@@ -3468,7 +3468,7 @@ fun xaTrmpBindEnv(bs: Any?, env: Any?): Any? {
 }
 
 // One `def` per default member of a trait body the impl does not define.
-fun xaTrmpInhStubLoop(ms: Any?, have: Any?, tlow: Any?, comp: Any?, env: Any?, sg: Any?, acc: Any?): Any? {
+private fun xaTrmpInhStubLoop(ms: Any?, have: Any?, tlow: Any?, comp: Any?, env: Any?, sg: Any?, acc: Any?): Any? {
     if (pairp(ms) == null) {
         return reverse(acc)
     } else {
@@ -3543,7 +3543,7 @@ fun xaTrmpIfacePats(tys: Any?, ivs: Any?, acc: Any?): Any? {
 }
 
 // Mangled component of published patterns, the parameterized-impl naming contract.
-fun xaTrmpIfacePcomp(pats: Any?, acc: Any?): Any? {
+private fun xaTrmpIfacePcomp(pats: Any?, acc: Any?): Any? {
     if (pats == null) {
         return acc
     } else {
@@ -3672,7 +3672,7 @@ fun xaTrmpSeedTrait2(f: Any?, ctx: Any?): Any? {
 }
 
 // Method records of a seeded meta2 trait.
-fun xaTrmpSeedMethods2(ms: Any?, tps: Any?, acc: Any?): Any? {
+private fun xaTrmpSeedMethods2(ms: Any?, tps: Any?, acc: Any?): Any? {
     if (ms == null) {
         return reverse(acc)
     } else {
@@ -3697,7 +3697,7 @@ fun xaTrmpSeedMethods2(ms: Any?, tps: Any?, acc: Any?): Any? {
 }
 
 // Associated type declarations of a seeded meta2 trait.
-fun xaTrmpSeedAssocs(`as`: Any?, acc: Any?): Any? {
+private fun xaTrmpSeedAssocs(`as`: Any?, acc: Any?): Any? {
     if (`as` == null) {
         return reverse(acc)
     } else {
@@ -3709,7 +3709,7 @@ fun xaTrmpSeedAssocs(`as`: Any?, acc: Any?): Any? {
 }
 
 // Internal pattern of one published pattern.
-fun xaTrmpUnpubPat(p: Any?): Any? {
+private fun xaTrmpUnpubPat(p: Any?): Any? {
     when {
         stringp(p) -> {
             return listOf("c", sym(p))
@@ -3724,7 +3724,7 @@ fun xaTrmpUnpubPat(p: Any?): Any? {
 }
 
 // Internal patterns of a published pattern list.
-fun xaTrmpUnpubPats(ps: Any?, acc: Any?): Any? {
+private fun xaTrmpUnpubPats(ps: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -3733,7 +3733,7 @@ fun xaTrmpUnpubPats(ps: Any?, acc: Any?): Any? {
 }
 
 // Target type expression one published pattern stands for (display and component computation).
-fun xaTrmpPatType(p: Any?): Any? {
+private fun xaTrmpPatType(p: Any?): Any? {
     when {
         stringp(p) -> {
             return sym(p)
@@ -3748,7 +3748,7 @@ fun xaTrmpPatType(p: Any?): Any? {
 }
 
 // Display tuple of published patterns.
-fun xaTrmpPatTypes(ps: Any?, acc: Any?): Any? {
+private fun xaTrmpPatTypes(ps: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -3814,7 +3814,7 @@ fun xaTrmpSuperSpecNames(sp: Any?, acc: Any?): Any? {
 }
 
 // Names of each applied header of a supertrait list.
-fun xaTrmpSuperSpecList(es: Any?, acc: Any?): Any? {
+private fun xaTrmpSuperSpecList(es: Any?, acc: Any?): Any? {
     when {
         pairp(es) == null -> {
             return acc
@@ -3839,7 +3839,7 @@ fun xaTrmpSeedNoteOld(f: Any?, trec: Any?, ctx: Any?): Any? {
 }
 
 // `((var trait-disp ...) ...)` declarations of a seeded parameterized impl.
-fun xaTrmpSeedIvars(es: Any?, acc: Any?): Any? {
+private fun xaTrmpSeedIvars(es: Any?, acc: Any?): Any? {
     if (es == null) {
         return reverse(acc)
     } else {
@@ -3848,7 +3848,7 @@ fun xaTrmpSeedIvars(es: Any?, acc: Any?): Any? {
 }
 
 // `((assoc . type) ...)` bindings of a seeded impl.
-fun xaTrmpSeedBinds(es: Any?, acc: Any?): Any? {
+private fun xaTrmpSeedBinds(es: Any?, acc: Any?): Any? {
     if (es == null) {
         return reverse(acc)
     } else {
@@ -3858,7 +3858,7 @@ fun xaTrmpSeedBinds(es: Any?, acc: Any?): Any? {
 
 // Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
 // (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
-fun xaTrmpChkNotSeeded(rec: Any?, tdisp: Any?, tlow: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkNotSeeded(rec: Any?, tdisp: Any?, tlow: Any?, ctx: Any?): Any? {
     if ((nth(4L, rec)) == null) {
         val why = xaTrxuPimplRefusal(tlow, xaTrmpPatternsComp(nth(0L, rec), null), ctx)
         if (why != null) {
@@ -3873,7 +3873,7 @@ fun xaTrmpChkNotSeeded(rec: Any?, tdisp: Any?, tlow: Any?, ctx: Any?): Any? {
 
 // Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
 // published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
-fun xaTrmpChkSeededDefaults(dl: Any?, seen: Any?, tdisp: Any?, tlow: Any?, ctx: Any?): Any? {
+private fun xaTrmpChkSeededDefaults(dl: Any?, seen: Any?, tdisp: Any?, tlow: Any?, ctx: Any?): Any? {
     when {
         pairp(dl) == null -> {
             return true

@@ -552,6 +552,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Push the SLEB128 encoding of an integer onto a reversed byte list.
+// local
 [[nodiscard]] AlVal xa_dw_sleb_rev(auto v, auto acc) {
   const auto lo = (v & int64_t{127});
   const auto hi = al_shr(v, int64_t{7});
@@ -598,6 +599,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Grow a zero string geometrically until it covers `n` bytes.
+// local
 [[nodiscard]] AlVal xa_dw_zeros_loop(auto n, auto z) {
   if (al_len(z) >= n) {
     return al_sub(z, int64_t{0}, n);
@@ -622,6 +624,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Accumulate decimal digits of `s[i..n)` into `acc`.
+// local
 [[nodiscard]] AlVal xa_dw_digits_loop(auto s, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -651,6 +654,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Index just past the terminator `term` of a string or bar symbol whose body starts at `i` (escapes skip a byte).
+// local
 [[nodiscard]] AlVal xa_dw_skip_delim(auto s, auto i, auto n, auto term) {
   if (i >= n) {
     return n;
@@ -710,6 +714,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
+// local
 [[nodiscard]] AlVal xa_dw_unbar(auto s, auto i, auto n, auto acc) {
   if (i >= n) {
     return xa_dw_join(al_reverse(acc));
@@ -731,6 +736,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// The symbol token at or after `i` as `(downcased-text . end)`, or nil when the next datum is not a symbol.
+// local
 [[nodiscard]] AlVal xa_dw_read_sym(auto s, auto i, auto n) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if (j >= n) {
@@ -747,6 +753,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// The name of a definition whose header follows `i`: a plain symbol, or the first symbol of a generic header list.
+// local
 [[nodiscard]] AlVal xa_dw_read_def_name(auto s, auto i, auto n) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j < n) && (al_at(s, j) == int64_t{40})) {
@@ -775,6 +782,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// True for a head that declares rather than runs code (it does not start the top-level init code).
+// local
 [[nodiscard]] AlVal xa_dw_decl_head_p(auto hd) {
   return al_or(
     xa_dw_def_head_p(hd),
@@ -798,6 +806,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Generated function names of a struct with fields `fields`: constructor, predicate, accessors and updaters.
+// local
 [[nodiscard]] AlVal xa_dw_struct_names(auto nm, auto fields, auto acc) {
   if (al_is_null(fields)) {
     return al_cons(al_cat("make-", nm), al_cons(al_cat(nm, "-p"), acc));
@@ -812,6 +821,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Field names of the struct field specs from `i` up to the form's closing parenthesis (unwrapping grouped `((f T) ...)`).
+// local
 [[nodiscard]] AlVal xa_dw_struct_fields(auto s, auto i, auto n, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -846,6 +856,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Record `(name . off)` for every name in `names`, each qualified by `pfx`.
+// local
 [[nodiscard]] AlVal xa_dw_add_names(auto names, auto pfx, auto off, auto acc) {
   if (al_is_null(names)) {
     return acc;
@@ -861,6 +872,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Entries of one list form starting at `j` whose head symbol `hd` ends at `he`: a definition's name, a struct's
 /// generated names, or nothing.
+// local
 [[nodiscard]] AlVal xa_dw_form_entries(auto s, auto n, auto j, auto hd, auto he, auto pfx, auto acc) {
   if (al_truthy(xa_dw_def_head_p(hd))) {
     const auto nm = xa_dw_read_def_name(s, he, n);
@@ -905,6 +917,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Generated function names of the variants of a `data` form from `i` to its closing parenthesis: each variant's
 /// constructor and `-p` predicate, and a `<variant>-<field>` accessor per field.
+// local
 [[nodiscard]] AlVal xa_dw_data_names(auto s, auto i, auto n, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -939,6 +952,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Accessor names `<variant>-<field>` of a variant's fields.
+// local
 [[nodiscard]] AlVal xa_dw_variant_names(auto v, auto fields, auto acc) {
   if (al_is_null(fields)) {
     return acc;
@@ -954,6 +968,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Entries of an `(impl (Trait type) (def method ...) ...)` form whose header follows `he`: each method's
 /// `__xat_impl_<trait>_<type>_<method>` helper (named by the compiler's own `xa-tr-impl-name`) at its `def`. A
 /// structured target type, or any other shape, adds nothing (the unnamed-function fallback lines those helpers).
+// local
 [[nodiscard]] AlVal xa_dw_impl_entries(auto s, auto n, auto he, auto acc) {
   const auto k = xa_dw_skip_ws(s, he, n);
   if (!((k < n) && (al_at(s, k) == int64_t{40}))) {
@@ -977,6 +992,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Method entries of an impl body from `i` to its closing parenthesis.
+// local
 [[nodiscard]] AlVal xa_dw_impl_methods(auto s, auto i, auto n, auto tr, auto ty, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -998,6 +1014,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Scan the body forms of `(module m ...)` from `i` to its closing parenthesis, qualifying names with `pfx`.
+// local
 [[nodiscard]] AlVal xa_dw_scan_module(auto s, auto i, auto n, auto pfx, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -1019,6 +1036,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Scan the top-level data from `i`: returns `#(entries first-init-offset forms)`, entries being reversed
 /// `(name . offset)` pairs, first-init-offset the first top-level datum that is not a declaration (or -1), and
 /// forms every top-level datum as reversed `(offset . declaration-p)` pairs.
+// local
 [[nodiscard]] AlVal xa_dw_scan_top(auto s, auto i, auto n, auto acc, auto init, auto forms) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if (j >= n) {
@@ -1056,6 +1074,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// One-based line of each ascending byte offset in `offs` (a single forward pass over the newlines of `s`).
+// local
 [[nodiscard]] AlVal xa_dw_offs_lines(auto s, auto offs, auto pos, auto line, auto acc) {
   if (al_is_null(offs)) {
     return al_reverse(acc);
@@ -1071,6 +1090,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Add each name of `names` with the matching line of `lines` to the name -> `(file . line)` map `m`. The last
 /// definition of a name wins, as in the compiler, which keeps the later of two same-named definitions.
+// local
 [[nodiscard]] AlVal xa_dw_lines_map(auto names, auto lines, auto file, auto m) {
   if (al_is_null(names)) {
     return m;
@@ -1087,6 +1107,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Scan source text `s` of file index `file` into the name -> `(file . line)` map `m`; returns
 /// `#(m init-line forms)` where init-line is the line of the first top-level code form (or -1) and forms lists every
 /// top-level form as ascending `(line . declaration-p)` pairs.
+// local
 [[nodiscard]] AlVal xa_dw_scan_source(auto s, auto file, auto m) {
   const auto n = al_len(s);
   const auto start = al_if(((n >= int64_t{2}) && al_string_eq_at(s, int64_t{0}, "#!")), [&]() { return xa_std_tok_comment(s, int64_t{2}, n); }, [&]() { return int64_t{0}; });
@@ -1113,6 +1134,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// `(line . declaration-p)` of each `(offset . declaration-p)` form, in order.
+// local
 [[nodiscard]] AlVal xa_dw_forms_lines(auto fofs, auto lm, auto acc) {
   if (al_is_null(fofs)) {
     return al_reverse(acc);
@@ -1126,6 +1148,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Lines of scanner entries, in order, through an offset -> line map.
+// local
 [[nodiscard]] AlVal xa_dw_ents_lines(auto ents, auto lm, auto acc) {
   if (al_is_null(ents)) {
     return al_reverse(acc);
@@ -1135,6 +1158,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Map each offset to its line.
+// local
 [[nodiscard]] AlVal xa_dw_off_line_map(auto offs, auto lines, auto m) {
   if (al_is_null(offs)) {
     return m;
@@ -1168,6 +1192,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
+// local
 [[nodiscard]] AlVal xa_dw_code_labels(auto lbls, auto tbl, auto lo, auto hi, auto m) {
   if (al_is_null(lbls)) {
     return m;
@@ -1183,6 +1208,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// fid -> name map inverting the module function table `funs` (name -> (fid arity ...)).
+// local
 [[nodiscard]] AlVal xa_dw_fid_names(auto names, auto funs, auto m) {
   if (al_is_null(names)) {
     return m;
@@ -1198,6 +1224,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
 /// definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
+// local
 [[nodiscard]] AlVal xa_dw_chunk_split(auto l) {
   if (al_truthy(xa_dw_prefix_p(l, "_c")) && (al_len(l) > int64_t{3})) {
     const auto us = al_string_find(l, "_", int64_t{2});
@@ -1241,12 +1268,14 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
+// local
 [[nodiscard]] AlVal xa_dw_lam_key(auto pfx, auto idx) {
   return al_cat(pfx, al_str(idx));
 }
 
 /// Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
 /// for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
+// local
 [[nodiscard]] AlVal xa_dw_user_name(auto lbl, auto fidn, auto lamo) {
   if (al_equal(lbl, "xfn___air_top_init")) {
     return "__air_top_init";
@@ -1284,6 +1313,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
 /// `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
+// local
 [[nodiscard]] AlVal xa_dw_strip_lam(auto name, auto i, auto best) {
   const auto d = al_string_find(name, ".lambda", i);
   if (d < int64_t{0}) {
@@ -1329,6 +1359,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
 /// entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
 /// frame, else 0.
+// local
 [[nodiscard]] AlVal xa_dw_seed_kind(auto lbls) {
   if (al_is_null(lbls)) {
     return int64_t{0};
@@ -1344,6 +1375,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Preferred display label among aliases: a user-code label first, else the shortest (then alphabetically first).
+// local
 [[nodiscard]] AlVal xa_dw_primary_label(auto lbls, auto best) {
   if (al_is_null(lbls)) {
     return best;
@@ -1366,6 +1398,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Byte-wise lexicographic order of two strings of equal length from index `i`.
+// local
 [[nodiscard]] AlVal xa_dw_str_less_p(auto a, auto b, auto i) {
   if (i >= al_len(a)) {
     return nullptr;
@@ -1379,6 +1412,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// First `(file . line)` of the runtime map `m` for any of the labels `lbls`, else `(pseudo . 1)`.
+// local
 [[nodiscard]] AlVal xa_dw_rt_line(auto lbls, auto m, auto pseudo) {
   if (al_is_null(lbls)) {
     return al_cons(pseudo, int64_t{1});
@@ -1434,6 +1468,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
 /// `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
 /// The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
+// local
 [[nodiscard]] AlVal xa_dw_user_fl(auto uname, auto ctx) {
   const auto key = xa_dw_line_key(uname);
   const auto ufl = xa_dw_get2(al_at_c<3>(ctx), uname, key);
@@ -1456,6 +1491,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Function id of a record's `xfn_<fid>` label, or -1.
+// local
 [[nodiscard]] AlVal xa_dw_rec_fid(auto lbls) {
   if (al_is_null(lbls)) {
     return int64_t{-1};
@@ -1468,6 +1504,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// fid -> `(file . line)` of the user records with a line.
+// local
 [[nodiscard]] AlVal xa_dw_known_fids(auto fs, auto m) {
   if (al_is_null(fs)) {
     return m;
@@ -1482,6 +1519,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Largest key of ascending `ks` below `u` (-1 when none).
+// local
 [[nodiscard]] AlVal xa_dw_below(auto ks, auto u, auto best) {
   if (al_is_null(ks) || (al_head(ks) >= u)) {
     return best;
@@ -1491,6 +1529,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Smallest key of ascending `ks` above `u` (-1 when none).
+// local
 [[nodiscard]] AlVal xa_dw_above(auto ks, auto u) {
   if (al_is_null(ks)) {
     return int64_t{-1};
@@ -1502,6 +1541,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Line of the first non-declaration form strictly between lines `lo` and `hi`, or 0.
+// local
 [[nodiscard]] AlVal xa_dw_form_between(auto forms, auto lo, auto hi) {
   if (al_is_null(forms)) {
     return int64_t{0};
@@ -1516,6 +1556,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
 /// and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
+// local
 [[nodiscard]] AlVal xa_dw_fallback_line(auto u, auto km, auto ks, auto fm) {
   const auto lo = xa_dw_below(ks, u, int64_t{-1});
   const auto hi = xa_dw_above(ks, u);
@@ -1552,6 +1593,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Copy of record `f` with file and line.
+// local
 [[nodiscard]] AlVal xa_dw_with_line(auto f, auto fl) {
   return std::vector<AlVal>{
     al_at_c<0>(f),
@@ -1567,6 +1609,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Fill the lines of unnamed user records with an id (first pass) or a lambda owner (second pass, `nm` maps
 /// names to `(file . line)`).
+// local
 [[nodiscard]] AlVal xa_dw_fill_pass(auto fs, auto km, auto ks, auto fm, auto nm, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -1608,6 +1651,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// name -> `(file . line)` of the lined user records.
+// local
 [[nodiscard]] AlVal xa_dw_name_lines(auto fs, auto m) {
   if (al_is_null(fs)) {
     return m;
@@ -1645,6 +1689,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Scan `paths` with file indices from `file` into the map `m` and the file -> forms map `fm`; `init` is the init
 /// line found for file 1. Returns `#(map init-line forms)`.
+// local
 // effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_dw_scan_files(auto paths, auto file, auto m, auto init, auto fm) {
   if (al_is_null(paths)) {
@@ -1666,6 +1711,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Earliest of two `string-find` results (-1 = absent).
+// local
 [[nodiscard]] AlVal xa_dw_min_pos(auto a, auto b) {
   if (a < int64_t{0}) {
     return b;
@@ -1682,6 +1728,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
 /// (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
 /// definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+// local
 [[nodiscard]] AlVal xa_dw_rt_entries(auto s, auto i, auto n, auto a64, auto acc) {
   const auto r = al_string_find(s, "routine \"", i);
   const auto l = (al_truthy(a64) ? int64_t{-1} : al_string_find(s, "(label \"", i));
@@ -1734,6 +1781,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 /// (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
+// local
 [[nodiscard]] AlVal xa_dw_scan_rt_source(auto s, auto file, auto m, auto a64) {
   const auto ents = xa_dw_rt_entries(s, int64_t{0}, al_len(s), a64, nullptr);
   const auto offs = xa_air_opt_par_strip_idx(ents, nullptr);
@@ -1771,6 +1819,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
 /// removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
+// local
 [[nodiscard]] AlVal xa_dw_norm_path(auto p) {
   if (!(al_is_str(p) && (al_len(p) > int64_t{0}) && (al_at_c<0>(p) == int64_t{47}))) {
     return p;
@@ -1785,6 +1834,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules.
+// local
 [[nodiscard]] AlVal xa_dw_norm_segs(auto p, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -1814,6 +1864,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// `("/" a "/" b ...)` from the segments `(a b ...)`.
+// local
 [[nodiscard]] AlVal xa_dw_norm_join(auto segs, auto acc) {
   if (al_is_null(segs)) {
     return al_reverse(acc);
@@ -1823,6 +1874,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// `xa-dw-norm-path` over a list of paths.
+// local
 [[nodiscard]] AlVal xa_dw_norm_all(auto ps, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -1832,6 +1884,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized.
+// local
 [[nodiscard]] AlVal xa_dw_resolve_maps(auto maps, auto cdir, auto acc) {
   if (al_is_null(maps)) {
     return al_reverse(acc);
@@ -1847,6 +1900,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil.
+// local
 [[nodiscard]] AlVal xa_dw_map_find(auto maps, auto p) {
   if (al_is_null(maps)) {
     return nullptr;
@@ -1858,6 +1912,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// True when the non-empty `old` equals `p` or is a prefix of it ending at a `/` boundary.
+// local
 [[nodiscard]] AlVal xa_dw_dir_prefix_p(auto p, auto old) {
   const auto n = al_len(old);
   return al_and(
@@ -1877,6 +1932,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one `/` between
 /// the new prefix and the rest of the path (the old prefix may be the root, the new one may end in `/`).
+// local
 [[nodiscard]] AlVal xa_dw_map_path(auto maps, auto p) {
   const auto m = xa_dw_map_find(maps, p);
   if (al_is_null(m)) {
@@ -1900,6 +1956,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// `xa-dw-map-path` over a list of paths.
+// local
 [[nodiscard]] AlVal xa_dw_map_all(auto maps, auto ps, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -1909,6 +1966,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Paths relative to `root` (each `root/...` loses that prefix; others stay as they are).
+// local
 [[nodiscard]] AlVal xa_dw_rel_all(auto root, auto ps, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -1985,6 +2043,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
+// local
 [[nodiscard]] AlVal xa_dw_mod_pfx(auto s, auto i, auto last) {
   if (i >= al_len(s)) {
     if (last < int64_t{0}) {
@@ -2002,6 +2061,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
+// local
 [[nodiscard]] AlVal xa_dw_resolve_alias(auto nm, auto aliases, auto pfx, auto depth) {
   if ((depth <= int64_t{0}) || al_is_null(aliases)) {
     return nm;
@@ -2019,6 +2079,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
+// local
 [[nodiscard]] AlVal xa_dw_field_ty(auto tname, auto aliases, auto pfx) {
   const auto s = xa_dw_resolve_alias(al_string_downcase(tname), aliases, pfx, int64_t{16});
   if (al_equal(s, "i64") || al_equal(s, "fixnum")) {
@@ -2031,6 +2092,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
+// local
 [[nodiscard]] AlVal xa_dw_builtin_ty_p(auto s) {
   if ((al_len(s) > int64_t{1}) && (al_at_c<0>(s) == int64_t{33})) {
     return xa_type_fbip_base_p(al_sub(s, int64_t{1}, al_len(s)));
@@ -2056,6 +2118,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
 /// Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
+// local
 [[nodiscard]] AlVal xa_dw_texpr_sym_p(auto s, auto tnames, auto tpset, auto pfx) {
   return al_or(
     xa_dw_builtin_ty_p(s),
@@ -2069,6 +2132,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// True when every `(fname . fty)` pair in `fs` has field type `want`.
+// local
 [[nodiscard]] AlVal xa_dw_all_field_ty_p(auto fs, auto want) {
   if (al_is_null(fs)) {
     return true;
@@ -2080,6 +2144,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
+// local
 [[nodiscard]] AlVal xa_dw_list_items(auto s, auto i, auto n, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -2108,6 +2173,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// field only when `a` is a symbol, its tail is empty or a refinement list, and `b` is a list or recognized type name;
 /// otherwise it is a grouped field list (`((x f64) (y f64))`, `(x y)`, `((x i64) y)`) unwrapped once into `'group` mode.
 /// ADT variants (`'data` mode) never unwrap grouped lists and keep every field boxed (`"val"`).
+// local
 [[nodiscard]] AlVal xa_dw_struct_field_specs(auto s, auto i, auto n, auto mode, auto tnames, auto aliases, auto tpset, auto pfx, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -2204,6 +2270,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
 /// When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
+// local
 [[nodiscard]] AlVal xa_dw_make_field_recs(auto fs, auto off, auto force_val, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -2219,6 +2286,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
+// local
 [[nodiscard]] AlVal xa_dw_data_struct_specs(auto s, auto i, auto n, auto pfx, auto tnames, auto aliases, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -2269,6 +2337,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
 /// Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)`/`(newtype ...)` aliases)
 /// use unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
+// local
 [[nodiscard]] AlVal xa_dw_form_structs(auto s, auto n, auto hd, auto he, auto pfx, auto tnames, auto aliases, auto acc) {
   if (al_equal(hd, "struct") || al_equal(hd, "defstruct")) {
     const auto k = xa_dw_skip_ws(s, he, n);
@@ -2349,6 +2418,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)` /
 /// `(newtype Name Base)` aliases from one list form into `(tnames . aliases)`.
+// local
 [[nodiscard]] AlVal xa_dw_tdecl_form(auto s, auto n, auto hd, auto he, auto pfx, auto st) {
   if (al_equal(hd, "struct") || al_equal(hd, "defstruct") || al_equal(hd, "data")) {
     const auto nm = xa_dw_read_def_name(s, he, n);
@@ -2376,6 +2446,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
+// local
 [[nodiscard]] AlVal xa_dw_tdecl_mod(auto s, auto i, auto n, auto pfx, auto st) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -2395,6 +2466,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
+// local
 [[nodiscard]] AlVal xa_dw_tdecl_top(auto s, auto i, auto n, auto st) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if (j >= n) {
@@ -2420,6 +2492,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
+// local
 [[nodiscard]] AlVal xa_dw_scan_structs_mod(auto s, auto i, auto n, auto pfx, auto tnames, auto aliases, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if ((j >= n) || (al_at(s, j) == int64_t{41})) {
@@ -2449,6 +2522,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
+// local
 [[nodiscard]] AlVal xa_dw_scan_structs_top(auto s, auto i, auto n, auto tnames, auto aliases, auto acc) {
   const auto j = xa_dw_skip_ws(s, i, n);
   if (j >= n) {
@@ -2483,6 +2557,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Read readable source files from `paths` into a forward list of texts.
+// local
 // effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_dw_read_texts(auto paths, auto acc) {
   if (al_is_null(paths)) {
@@ -2500,6 +2575,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
+// local
 [[nodiscard]] AlVal xa_dw_tdecl_texts(auto txts, auto st) {
   if (al_is_null(txts)) {
     return st;
@@ -2512,6 +2588,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
+// local
 [[nodiscard]] AlVal xa_dw_scan_structs_texts(auto txts, auto tnames, auto aliases, auto acc) {
   if (al_is_null(txts)) {
     return acc;
@@ -2529,6 +2606,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
+// local
 [[nodiscard]] AlVal xa_dw_dedup_structs(auto rev, auto seen, auto acc) {
   if (al_is_null(rev)) {
     return acc;
@@ -2776,6 +2854,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
+// local
 [[nodiscard]] AlVal xa_dw_one_base_type(auto name, auto enc, auto sz, auto pos, auto st, auto elf_rel, auto rels) {
   const auto sr = xa_dw_strtab_add(name, st);
   const auto b = xa_dw_join(al_list(xa_dw_u8(int64_t{7}), xa_dw_u32(al_head(sr)), xa_dw_u8(enc), xa_dw_u8(sz)));
@@ -2830,6 +2909,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
+// local
 [[nodiscard]] AlVal xa_dw_struct_members(auto fs, auto ty_map, auto pos, auto st, auto elf_rel, auto rels, auto parts) {
   if (al_is_null(fs)) {
     return std::vector<AlVal>{xa_dw_join(al_reverse(parts)), st, rels};
@@ -2900,6 +2980,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Collect all distinct callee names from an inline node list (using mutual helper for nested children).
+// local
 [[nodiscard]] AlVal xa_dw_collect_inl_callees_kids(auto kids, auto seen, auto acc) {
   if (al_is_null(kids)) {
     return al_cons(seen, acc);
@@ -2909,6 +2990,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Collect all distinct callee names referenced by inline span nodes `nodes`.
+// local
 [[nodiscard]] AlVal xa_dw_collect_inl_callees(auto nodes, auto seen, auto acc) {
   if (al_is_null(nodes)) {
     return al_cons(seen, acc);
@@ -2989,6 +3071,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+// local
 [[nodiscard]] AlVal xa_dw_param_dies(auto ps, auto ty_map, auto st, auto acc) {
   if (al_is_null(ps)) {
     return al_cons(xa_dw_join(al_reverse(acc)), st);
@@ -3008,6 +3091,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
 /// threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+// local
 [[nodiscard]] AlVal xa_dw_var_dies(auto vs, auto ty_map, auto st, auto acc) {
   if (al_is_null(vs)) {
     return al_cons(xa_dw_join(al_reverse(acc)), st);
@@ -3065,11 +3149,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Mutual helper for nested `DW_TAG_inlined_subroutine` children.
+// local
 [[nodiscard]] AlVal xa_dw_inl_dies_kids(auto kids, auto abs_map) {
   return xa_dw_inl_dies(kids, abs_map, nullptr);
 }
 
 /// DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
+// local
 [[nodiscard]] AlVal xa_dw_inl_dies(auto nodes, auto abs_map, auto acc) {
   if (al_is_null(nodes)) {
     return xa_dw_join(al_reverse(acc));
@@ -3158,6 +3244,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
+// local
 [[nodiscard]] AlVal xa_dw_range_overlaps_p(auto s, auto e, auto rs) {
   if (al_is_null(rs)) {
     return nullptr;
@@ -3204,6 +3291,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
+// local
 [[nodiscard]] AlVal xa_dw_subprogram_die_kids(auto f, auto ps, auto vs, auto inls, auto ty_map, auto abs_map, auto st) {
   const auto vs1 = al_if(al_is_null(vs), [&]() { return nullptr; }, [&]() { return xa_dw_filter_var_blocks(vs, xa_dw_inl_ranges(inls, nullptr), nullptr); });
   const auto sr = xa_dw_strtab_add(al_at_c<2>(f), st);
@@ -3228,6 +3316,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
+// local
 [[nodiscard]] AlVal xa_dw_subprogram_dies(auto fs, auto pm, auto vm, auto inlm, auto ty_map, auto abs_map, auto st, auto acc) {
   if (al_is_null(fs)) {
     return al_cons(al_reverse(acc), st);
@@ -3253,6 +3342,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
 /// `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
+// local
 [[nodiscard]] AlVal xa_dw_cu_info(auto fs, auto name, auto comp_dir, auto ranges_off, auto line_off, auto extra, auto st) {
   const auto sp0 = xa_dw_strtab_add(xa_dw_producer(), st);
   const auto sp1 = xa_dw_strtab_add(name, al_tail(sp0));
@@ -3387,6 +3477,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// `(address, length)` tuple bytes of the runs.
+// local
 [[nodiscard]] AlVal xa_dw_aranges_tuples(auto runs, auto acc) {
   if (al_is_null(runs)) {
     return xa_dw_join(al_reverse(acc));
@@ -3412,6 +3503,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
+// local
 [[nodiscard]] AlVal xa_dw_line_row_at(auto addr, auto file, auto line, auto st) {
   const auto file0 = al_if(al_is_null(st), [&]() { return int64_t{1}; }, [&]() { return al_nth(int64_t{1}, st); });
   const auto line0 = al_if(al_is_null(st), [&]() { return int64_t{1}; }, [&]() { return al_nth(int64_t{2}, st); });
@@ -3556,6 +3648,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 /// or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
 /// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
+// local
 [[nodiscard]] AlVal xa_dw_debug_sections(auto ufs, auto uss, auto uext, auto usrcs, auto rfs, auto rsrcs, auto comp_dir, auto rt_comp_dir) {
   const auto l1 = xa_dw_line(ufs, usrcs, uss);
   const auto l2 = xa_dw_line(rfs, rsrcs, nullptr);
@@ -3613,6 +3706,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// One 64-byte section header.
+// local
 [[nodiscard]] AlVal xa_dw_shdr(auto sec, auto name_off) {
   return xa_dw_join(
     al_list(
@@ -3679,6 +3773,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// `.symtab` and `.strtab` for local function symbols `(name addr size)` in section `shndx`: `(symtab . strtab)`.
+// local
 [[nodiscard]] AlVal xa_dw_symtab(auto syms, auto shndx, auto pos, auto sparts, auto nparts) {
   if (al_is_null(syms)) {
     return al_cons(xa_dw_join(al_reverse(sparts)), xa_dw_join(al_reverse(nparts)));
@@ -3706,6 +3801,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Function symbols of the records: one per label (aliases share an address), user functions named by source name.
+// local
 [[nodiscard]] AlVal xa_dw_fn_syms(auto fs, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -3730,6 +3826,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Patch the section-table fields of the ELF header of `img` (e_shoff, e_shentsize 64, e_shnum, e_shstrndx).
+// local
 [[nodiscard]] AlVal xa_dw_patch_ehdr(auto img, auto shoff, auto shnum, auto shstrndx) {
   return xa_dw_join(
     al_list(
@@ -3746,6 +3843,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Append the sections to the image: lay out the appended data after the last image byte, the section header table
 /// after it (8-aligned), and patch the ELF header to point at the table. The last section must be `.shstrtab`.
+// local
 [[nodiscard]] AlVal xa_dw_assemble(auto img, auto secs0) {
   const auto names = xa_dw_shstrtab(secs0, int64_t{0}, nullptr, nullptr);
   const auto secs1 = al_append(xa_dw_butlast(secs0, nullptr), al_list(xa_dw_set_data(xa_word_ziv_last(secs0), al_head(names))));
@@ -3765,6 +3863,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// All but the last element of a list.
+// local
 [[nodiscard]] AlVal xa_dw_butlast(auto xs, auto acc) {
   if (al_is_null(xs) || al_is_null(al_tail(xs))) {
     return al_reverse(acc);
@@ -3791,6 +3890,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Bytes of one packed scalar chunk: a raw string, a negative zero run, or a word whose top byte holds its length.
+// local
 [[nodiscard]] AlVal xa_dw_word_str(auto ch) {
   if (al_is_str(ch)) {
     return ch;
@@ -3803,6 +3903,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Bytes of a parallel-chunk vector: its packed words with the patched relocation words spliced in index order.
+// local
 [[nodiscard]] AlVal xa_dw_pvec_str(auto pv, auto plen, auto rv, auto rlen, auto pi, auto ri, auto acc) {
   if (pi >= plen) {
     return xa_dw_join(al_reverse(acc));
@@ -3822,6 +3923,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Bytes of any chunk form of the packed ELF writer.
+// local
 [[nodiscard]] AlVal xa_dw_chunk_str(auto ch) {
   if (al_is_vec(ch)) {
     return xa_dw_pvec_str(
@@ -3839,6 +3941,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Flatten a forward chunk list in blocks of 1024 chunks, so no list ever holds one string per image byte.
+// local
 [[nodiscard]] AlVal xa_dw_flatten(auto chunks, auto blk, auto nblk, auto done) {
   if (al_is_null(chunks)) {
     return xa_dw_join(al_reverse(al_if(al_is_null(blk), [&]() { return done; }, [&]() { return al_cons(xa_dw_join(al_reverse(blk)), done); })));
@@ -3910,6 +4013,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_pro_p(auto s, auto off, auto fnlen, auto p) {
   return ((al_fx_add(p, int64_t{10}) <= fnlen) &&
     (al_at(s, al_fx_add(off, p)) == int64_t{83}) &&
@@ -3925,6 +4029,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_find_pro(auto s, auto off, auto fnlen, auto evs) {
   if (al_is_null(evs)) {
     return int64_t{-1};
@@ -3944,6 +4049,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_bit(auto r) {
   if (r == int64_t{3}) {
     return int64_t{1};
@@ -3961,6 +4067,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_merge(auto old, auto new_) {
   if (al_is_null(old)) {
     return new_;
@@ -3980,6 +4087,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_body(auto in, auto body) {
   const auto c = al_head(in);
   if (xa_dwc_st_fp(c) < int64_t{0}) {
@@ -3996,6 +4104,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_emit_cm(auto prev_cm, auto cur_cm, auto specs, auto ops) {
   if (al_is_null(specs)) {
     return ops;
@@ -4021,6 +4130,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_emit_rule(auto prev_r, auto prev_cm, auto cur_r, auto cur_cm, auto ops) {
   const auto specs = sexp(
     sexp(int64_t{1}, int64_t{3}, int64_t{2}),
@@ -4035,6 +4145,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_edge(auto pending, auto ev, auto fnlen, auto p, auto out) {
   const auto tg = xa_dwc_ev_target(ev, fnlen, nullptr);
   if (tg < int64_t{0}) {
@@ -4051,6 +4162,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_sweep(auto pts, auto evs, auto all, auto pending, auto fnlen, auto pro, auto cur, auto prev_r, auto prev_cm, auto loc, auto body, auto changed, auto ops) {
   if (al_is_null(pts)) {
     return std::vector<AlVal>{ops, pending, changed};
@@ -4156,6 +4268,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_fix(auto pts, auto evs, auto pending, auto fnlen, auto pro, auto seed, auto left) {
   const auto r = xa_dw_x64_ffi_sweep(
     pts,
@@ -4194,6 +4307,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+// local
 [[nodiscard]] AlVal xa_dw_x64_ffi_fn_ops(auto s, auto off, auto fnlen) {
   const auto dec = xa_dwc_fn_decode(s, off, al_fx_add(off, fnlen), off, nullptr, nullptr);
   const auto evs = al_if(al_truthy(al_head(dec)), [&]() { return al_reverse(al_tail(dec)); }, [&]() { return nullptr; });
@@ -4314,6 +4428,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
+// local
 [[nodiscard]] AlVal xa_dw_eh_cie(auto a64) {
   const auto body = al_reverse([&]() -> AlVal {
     if (al_truthy(a64)) {
@@ -4367,6 +4482,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
+// local
 [[nodiscard]] AlVal xa_dw_eh_fde(auto cie_ptr, auto flen, auto ops) {
   const auto n = al_fx_add(int64_t{17}, al_len(ops));
   const auto pad = (al_fx_sub(int64_t{8}, (n & int64_t{7})) & int64_t{7});
@@ -4455,6 +4571,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 /// (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 /// `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
+// local
 [[nodiscard]] AlVal xa_dw_elf_sections(auto lay, auto dw, auto fs, auto frames) {
   const auto codeoff = al_at_c<0>(lay);
   const auto dataoff = al_at_c<2>(lay);

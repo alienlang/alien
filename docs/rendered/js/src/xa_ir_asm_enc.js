@@ -69,6 +69,7 @@ function xaChkI32Lbl(n, lbl) {
 }
 
 /** Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail. */
+// local
 /** @param {bigint} base @param {bigint} disp @returns {bigint} */
 function xaMemTailLen(base, disp) {
   const bl = (base & 7n);
@@ -94,6 +95,7 @@ function xaIdxDisp(ins) {
 }
 
 /** Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0). */
+// local
 /** @param {bigint} base @param {bigint} disp @returns {bigint} */
 function xaIdxDispTailLen(base, disp) {
   const bl = (base & 7n);
@@ -131,6 +133,7 @@ function xaAlign64Pad(n) {
 }
 
 /** Padding of an `align32` (191) or `align64` (267): explicit byte count `(op n)` from a relaxer, else pad of pos. */
+// local
 /** @param {bigint} pos @param {bigint} mask @returns {bigint} */
 function xaAlignOpPad(ins, pos, mask) {
   if (pairp(tail(ins))) {
@@ -733,6 +736,7 @@ function xaMovriSize(dst, imm) {
 }
 
 /** Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32. */
+// local
 function xaTestriSize(dst, imm) {
   if (((imm >= 0n) && (imm <= 127n))) {
     return xaTestri8Size(dst);
@@ -742,6 +746,7 @@ function xaTestriSize(dst, imm) {
 }
 
 /** Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX). */
+// local
 function xaTestri8Size(dst) {
   if ((dst === 0n)) {
     return 2n;
@@ -753,6 +758,7 @@ function xaTestri8Size(dst) {
 }
 
 /** Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32. */
+// local
 function xaImm8Or32Size(imm) {
   if (al_truthy(xaI8Fits(imm))) {
     return 4n;
@@ -773,6 +779,7 @@ function xaAluriSize(dst, imm) {
 }
 
 /** x86 has an implicit-one immediate shift encoding that omits the count byte. */
+// local
 function xaShiftriSize(cnt) {
   if ((cnt === 1n)) {
     return 3n;
@@ -782,6 +789,7 @@ function xaShiftriSize(cnt) {
 }
 
 /** Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte. */
+// local
 function xaAluRrOpcode(op) {
   switch (op) {
     case 23n:
@@ -828,6 +836,7 @@ function xaAluRrOpcode(op) {
 }
 
 /** Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7). */
+// local
 function xaAluRiExt(op) {
   switch (op) {
     case 11n:
@@ -858,6 +867,7 @@ function xaAluRiExt(op) {
 }
 
 /** Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7). */
+// local
 function xaUnaryExt(op) {
   switch (op) {
     case 62n:
@@ -888,6 +898,7 @@ function xaUnaryExt(op) {
 }
 
 /** Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7). */
+// local
 function xaShiftExt(op) {
   switch (op) {
     case 34n:
@@ -906,6 +917,7 @@ function xaShiftExt(op) {
 }
 
 /** Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation. */
+// local
 function xaAlistGetVal(k, xs) {
   if ((xs === null)) {
     return null;
@@ -959,12 +971,14 @@ function xaPushAsciiRaw(s, acc) {
 }
 
 /** Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately. */
+// local
 /** @param {bigint} opc @param {bigint} dst @param {bigint} src @returns {bigint} */
 function xaEncRrWord(opc, dst, src) {
   return (216172782126366792n | (((src >= 8n) ? 4n : 0n) | (((dst >= 8n) ? 1n : 0n) | (al_wrap((opc << 8n)) | (al_wrap(((src & 7n) << 19n)) | al_wrap(((dst & 7n) << 16n)))))));
 }
 
 /** Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk. */
+// local
 function xaEncMovrrRaw(dst, src, acc) {
   return cons(xaEncRrWord(137n, dst, src), acc);
 }
@@ -2063,6 +2077,7 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
  * Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
  * Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
  */
+// local
 function xaEncFenceRaw(k, acc) {
   if ((k === 0n)) {
     return cons(xaPk3(15n, 174n, 232n), acc);
@@ -2517,11 +2532,13 @@ function xaGasAvx2Int(op, ins) {
 }
 
 /** Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r. */
+// local
 function xaEncGsbaseRaw(ext, r, acc) {
   return cons(xaPk5(243n, xaRexB(xaRegHi(r)), 15n, 174n, xaModrm(3n, ext, xaRegLo(r))), acc);
 }
 
 /** Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8. */
+// local
 function xaEncJmpsRawTo(lbl, vaddr, lbls, acc) {
   const dst = xaLookupLabel(lbl, lbls);
   const nxt = al_wrap((vaddr + 2n));
@@ -2534,6 +2551,7 @@ function xaEncJmpsRawTo(lbl, vaddr, lbls, acc) {
 }
 
 /** Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8. */
+// local
 function xaEncJccsRaw(cc, lbl, vaddr, lbls, acc) {
   const ccnum = xaCcCode(cc);
   const dst = xaLookupLabel(lbl, lbls);
@@ -2548,6 +2566,7 @@ function xaEncJccsRaw(cc, lbl, vaddr, lbls, acc) {
 }
 
 /** Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address. */
+// local
 function xaEncRel5Dst(opc, lbl, dst, vaddr, acc) {
   const nxt = al_wrap((vaddr + 5n));
   const rel = xaChkI32Lbl(al_wrap((dst - nxt)), lbl);
@@ -2560,6 +2579,7 @@ function xaEncRel5Raw(opc, lbl, vaddr, lbls, acc) {
 }
 
 /** Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address. */
+// local
 function xaEncJccDst(cc, lbl, dst, vaddr, acc) {
   const ccnum = xaCcCode(cc);
   const nxt = al_wrap((vaddr + 6n));
@@ -2576,6 +2596,7 @@ function xaEncJccRaw(cc, lbl, vaddr, lbls, acc) {
 }
 
 /** Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8). */
+// local
 function xaEncMovrr32Raw(dst, src, acc) {
   const r = xaRegHi(src);
   const b = xaRegHi(dst);
@@ -2588,6 +2609,7 @@ function xaEncMovrr32Raw(dst, src, acc) {
 }
 
 /** Emit a 32-bit XOR with only the REX bits needed to address extended registers. */
+// local
 function xaEncXorrr32Raw(dst, src, acc) {
   const r = xaRegHi(src);
   const b = xaRegHi(dst);
@@ -2612,6 +2634,7 @@ function xaChkReg16(r, what) {
  * 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
  * Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
  */
+// local
 function xaEncRor32Raw(dst, cnt, acc) {
   const d = xaChkReg16(dst, "ror-ri32");
   const mrm = xaModrm(3n, 1n, xaRegLo(d));
@@ -2635,6 +2658,7 @@ function xaEncRor64Raw(dst, cnt, acc) {
 }
 
 /** Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions. */
+// local
 function xaEncBswap32Raw(dst, acc) {
   const d = xaChkReg16(dst, "bswap32");
   if ((xaRegHi(d) === 1n)) {
@@ -2645,12 +2669,14 @@ function xaEncBswap32Raw(dst, acc) {
 }
 
 /** Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions. */
+// local
 function xaEncBswap64Raw(dst, acc) {
   const d = xaChkReg16(dst, "bswap64");
   return cons(xaPk3(al_wrap((72n + xaRegHi(d))), 15n, al_wrap((200n + xaRegLo(d)))), acc);
 }
 
 /** mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15 */
+// local
 function xaEncMemop32Raw(opc, r, base, disp, acc) {
   const rr = xaChkReg16(r, "mov r32,[m]");
   const bb = xaChkReg16(base, "mov r32,[m]");
@@ -2662,6 +2688,7 @@ function xaEncMemop32Raw(opc, r, base, disp, acc) {
 }
 
 /** Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi. */
+// local
 function xaEncMemop32Nr(opc, r, base, disp, acc) {
   const rl = xaRegLo(r);
   const bl = xaRegLo(base);
@@ -2689,6 +2716,7 @@ function xaEncMemop32Nr(opc, r, base, disp, acc) {
 }
 
 /** Validate that a 32-bit rotate immediate lies in 0..31 before encoding. */
+// local
 function xaChkShift(n) {
   if (((n >= 0n) && (n <= 31n))) {
     return n;
@@ -2698,6 +2726,7 @@ function xaChkShift(n) {
 }
 
 /** Encode 64-bit variable shift by cl (REX.W 0xD3 /ext). */
+// local
 function xaEncShiftclRaw(ext, dst, acc) {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, ext, xaRegLo(dst));
@@ -2705,6 +2734,7 @@ function xaEncShiftclRaw(ext, dst, acc) {
 }
 
 /** Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15. */
+// local
 function xaEncPushpopRaw(baseop, r, acc) {
   const opb = al_wrap((baseop + xaRegLo(r)));
   if ((xaRegHi(r) === 1n)) {
@@ -2724,6 +2754,7 @@ function xaEncPushiRaw(imm, acc) {
 }
 
 /** Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15. */
+// local
 function xaEncRegffRaw(ext, r, acc) {
   const mrm = xaModrm(3n, ext, xaRegLo(r));
   if ((xaRegHi(r) === 1n)) {
@@ -2734,6 +2765,7 @@ function xaEncRegffRaw(ext, r, acc) {
 }
 
 /** Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM). */
+// local
 function xaEncCmovccRaw(cc, dst, src, acc) {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const opc2 = (64n + xaCcCode(cc));
@@ -2753,6 +2785,7 @@ function xaEncImulrriRaw(dst, src, imm, acc) {
 }
 
 /** Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts. */
+// local
 function xaEncBsfRaw(dst, src, acc) {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
@@ -2763,6 +2796,7 @@ function xaEncBsfRaw(dst, src, acc) {
  * Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
  * so the backend only selects it for an `l.ctz` operand proven nonzero.
  */
+// local
 function xaEncTzcntRaw(dst, src, acc) {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
@@ -2770,6 +2804,7 @@ function xaEncTzcntRaw(dst, src, acc) {
 }
 
 /** Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ. */
+// local
 function xaEncBsrRaw(dst, src, acc) {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
@@ -2777,6 +2812,7 @@ function xaEncBsrRaw(dst, src, acc) {
 }
 
 /** Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd). */
+// local
 function xaEncPfxRexwXrRaw(pfx, opc2, xmm, gpr, acc) {
   const rex = xaRex(1n, xaRegHi(xmm), 0n, xaRegHi(gpr));
   const mrm = xaModrm(3n, xaRegLo(xmm), xaRegLo(gpr));
@@ -2800,11 +2836,13 @@ function xaEncPfxXmemRaw(pfx, opc2, xmm, base, disp, acc) {
 }
 
 /** Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]). */
+// local
 function xaEncMovdquxmRaw(xmm, base, disp, acc) {
   return xaEncPfxXmemRaw(243n, 111n, xmm, base, disp, acc);
 }
 
 /** Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX. */
+// local
 function xaEncXxRaw(pfx, opc2, xdst, xsrc, acc) {
   const d = xaChkReg16(xdst, "xx");
   const s = xaChkReg16(xsrc, "xx");
@@ -2819,6 +2857,7 @@ function xaEncXxRaw(pfx, opc2, xdst, xsrc, acc) {
 }
 
 /** Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions. */
+// local
 function xaChkU8(n, what) {
   if ((numberp(n) && (!f64p(n)) && (n >= 0n) && (n <= 255n))) {
     return n;
@@ -2828,6 +2867,7 @@ function xaChkU8(n, what) {
 }
 
 /** Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8). */
+// local
 function xaEncXxiRaw(pfx, opc2, xdst, xsrc, imm8, acc) {
   const d = xaChkReg16(xdst, "xxi");
   const s = xaChkReg16(xsrc, "xxi");
@@ -2843,6 +2883,7 @@ function xaEncXxiRaw(pfx, opc2, xdst, xsrc, imm8, acc) {
 }
 
 /** Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM). */
+// local
 function xaEncPfx0f38XxRaw(pfx, opc3, xdst, xsrc, acc) {
   const d = xaChkReg16(xdst, "pfx-0f38");
   const s = xaChkReg16(xsrc, "pfx-0f38");
@@ -2857,6 +2898,7 @@ function xaEncPfx0f38XxRaw(pfx, opc3, xdst, xsrc, acc) {
 }
 
 /** Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8). */
+// local
 function xaEncPfx0f3aXxiRaw(pfx, opc3, xdst, xsrc, imm8, acc) {
   const d = xaChkReg16(xdst, "pfx-0f3a");
   const s = xaChkReg16(xsrc, "pfx-0f3a");
@@ -2872,6 +2914,7 @@ function xaEncPfx0f3aXxiRaw(pfx, opc3, xdst, xsrc, imm8, acc) {
 }
 
 /** Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2). */
+// local
 function xaEnc0f38XxRaw(opc3, xdst, xsrc, acc) {
   const d = xaChkReg16(xdst, "0f38-xx");
   const s = xaChkReg16(xsrc, "0f38-xx");
@@ -2886,6 +2929,7 @@ function xaEnc0f38XxRaw(opc3, xdst, xsrc, acc) {
 }
 
 /** Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4). */
+// local
 function xaEnc0f3aXxiRaw(opc3, xdst, xsrc, imm8, acc) {
   const d = xaChkReg16(xdst, "0f3a-xxi");
   const s = xaChkReg16(xsrc, "0f3a-xxi");
@@ -2901,6 +2945,7 @@ function xaEnc0f3aXxiRaw(opc3, xdst, xsrc, imm8, acc) {
 }
 
 /** Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps). */
+// local
 function xaEnc0fXxRaw(opc2, xdst, xsrc, acc) {
   const d = xaChkReg16(xdst, "0f-xx");
   const s = xaChkReg16(xsrc, "0f-xx");
@@ -2915,6 +2960,7 @@ function xaEnc0fXxRaw(opc2, xdst, xsrc, acc) {
 }
 
 /** Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits. */
+// local
 function xaEncPmovmskbRaw(gpr, xsrc, acc) {
   const ghi = xaRegHi(gpr);
   const xhi = xaRegHi(xsrc);
@@ -2927,6 +2973,7 @@ function xaEncPmovmskbRaw(gpr, xsrc, acc) {
 }
 
 /** Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM). */
+// local
 function xaEncCvttsd2siRaw(gpr, xmm, acc) {
   const rex = xaRex(1n, xaRegHi(gpr), 0n, xaRegHi(xmm));
   const mrm = xaModrm(3n, xaRegLo(gpr), xaRegLo(xmm));
@@ -2934,21 +2981,25 @@ function xaEncCvttsd2siRaw(gpr, xmm, acc) {
 }
 
 /** Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension. */
+// local
 function xaVexB1(r, b, m5) {
   return ((al_wrap((al_wrap((1n - r)) << 7n)) | 64n) | (al_wrap((al_wrap((1n - b)) << 5n)) | m5));
 }
 
 /** Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA. */
+// local
 function xaVexB2Pp(w, vreg, l, pp) {
   return (al_wrap((w << 7n)) | (al_wrap((al_wrap((15n - (vreg & 15n))) << 3n)) | (al_wrap((l << 2n)) | pp)));
 }
 
 /** Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops. */
+// local
 function xaVexB2(w, vreg) {
   return xaVexB2Pp(w, vreg, 1n, 1n);
 }
 
 /** Encode a 3-operand VEX register instruction with the selected vector length. */
+// local
 function xaEncVexRrrPpRaw(m5, pp, w, l, opc, dst, src1, src2, acc) {
   const b1 = xaVexB1(xaRegHi(dst), xaRegHi(src2), m5);
   const b2 = xaVexB2Pp(w, src1, l, pp);
@@ -2957,16 +3008,19 @@ function xaEncVexRrrPpRaw(m5, pp, w, l, opc, dst, src1, src2, acc) {
 }
 
 /** Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM). */
+// local
 function xaEncVexYyyPpRaw(m5, pp, w, opc, ydst, ysrc1, ysrc2, acc) {
   return xaEncVexRrrPpRaw(m5, pp, w, 1n, opc, ydst, ysrc1, ysrc2, acc);
 }
 
 /** Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1). */
+// local
 function xaEncVexYyyRaw(m5, w, opc, ydst, ysrc1, ysrc2, acc) {
   return xaEncVexYyyPpRaw(m5, 1n, w, opc, ydst, ysrc1, ysrc2, acc);
 }
 
 /** Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail. */
+// local
 function xaEncVexYmemPpRaw(m5, pp, opc, yreg, base, disp, acc) {
   const b1 = xaVexB1(xaRegHi(yreg), xaRegHi(base), m5);
   const b2 = xaVexB2Pp(0n, 0n, 1n, pp);
@@ -2975,11 +3029,13 @@ function xaEncVexYmemPpRaw(m5, pp, opc, yreg, base, disp, acc) {
 }
 
 /** Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1). */
+// local
 function xaEncVexYmemRaw(m5, opc, yreg, base, disp, acc) {
   return xaEncVexYmemPpRaw(m5, 1n, opc, yreg, base, disp, acc);
 }
 
 /** Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0. */
+// local
 function xaEncVexYyPpRaw(m5, pp, opc, dst, src, acc) {
   const b1 = xaVexB1(xaRegHi(dst), xaRegHi(src), m5);
   const b2 = xaVexB2Pp(0n, 0n, 1n, pp);
@@ -2988,6 +3044,7 @@ function xaEncVexYyPpRaw(m5, pp, opc, dst, src, acc) {
 }
 
 /** Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands. */
+// local
 function xaEncFpxRaw(op, ins, acc) {
   const d = xaChkReg16(nth(1n, ins), "fpx");
   const s = nth(2n, ins);
@@ -3071,6 +3128,7 @@ function xaEncFpxRaw(op, ins, acc) {
 }
 
 /** Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19). */
+// local
 function xaEncVextractf128Raw(xdst, ysrc, imm8, acc) {
   const b1 = xaVexB1(xaRegHi(ysrc), xaRegHi(xdst), 3n);
   const b2 = xaVexB2(0n, 0n);
@@ -3079,12 +3137,14 @@ function xaEncVextractf128Raw(xdst, ysrc, imm8, acc) {
 }
 
 /** Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields. */
+// local
 function xaEncAlurrRaw(ins, op, acc) {
   const operands = tail(ins);
   return cons(xaEncRrWord(xaAluRrOpcode(op), head(operands), head(tail(operands))), acc);
 }
 
 /** Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address. */
+// local
 function xaEncRipopDst(opc, r, lbl, dst, vaddr, acc) {
   const rex = xaRexW1(xaRegHi(r), 0n);
   const mrm = xaModrm(0n, xaRegLo(r), 5n);
@@ -3102,6 +3162,7 @@ function xaEncRipopRaw(opc, r, lbl, vaddr, lbls, acc) {
 }
 
 /** Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target. */
+// local
 function xaEncMovdquXripDst(xmm, lbl, dst, vaddr, acc) {
   const x = xaChkReg16(xmm, "movdqu-xrip");
   const hi = xaRegHi(x);
@@ -3145,6 +3206,7 @@ function xaEncMovriRaw(dst, imm, acc) {
 }
 
 /** Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR. */
+// local
 function xaEncMovriU32(hi, dlo, imm, acc) {
   const opb = (184n + dlo);
   if (al_equal(hi, 1n)) {
@@ -3155,6 +3217,7 @@ function xaEncMovriU32(hi, dlo, imm, acc) {
 }
 
 /** Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling. */
+// local
 function xaEncMemopRaw(w, opc, r, base, disp, acc) {
   const rex = xaRex(w, xaRegHi(r), 0n, xaRegHi(base));
   const rl = xaRegLo(r);
@@ -3170,6 +3233,7 @@ function xaEncMemopRaw(w, opc, r, base, disp, acc) {
 }
 
 /** Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12. */
+// local
 function xaEncMem0Raw(rex, opc, mrm, hassib, acc) {
   if (al_truthy(hassib)) {
     return cons(xaPk4(rex, opc, mrm, 36n), acc);
@@ -3179,6 +3243,7 @@ function xaEncMem0Raw(rex, opc, mrm, hassib, acc) {
 }
 
 /** Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte. */
+// local
 function xaEncMem8Raw(rex, opc, mrm, hassib, disp, acc) {
   if (al_truthy(hassib)) {
     return cons(xaPk5(rex, opc, mrm, 36n, disp), acc);
@@ -3188,6 +3253,7 @@ function xaEncMem8Raw(rex, opc, mrm, hassib, disp, acc) {
 }
 
 /** Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte. */
+// local
 function xaEncMem32Raw(rex, opc, mrm, hassib, disp, acc) {
   const d32 = xaChkI32(disp, "mem32");
   if (al_truthy(hassib)) {
@@ -3198,6 +3264,7 @@ function xaEncMem32Raw(rex, opc, mrm, hassib, disp, acc) {
 }
 
 /** Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM). */
+// local
 function xaEncPopcntRaw(dst, src, acc) {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
@@ -3205,6 +3272,7 @@ function xaEncPopcntRaw(dst, src, acc) {
 }
 
 /** Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32). */
+// local
 function xaEncGsopRaw(opc, r, off, acc) {
   const rex = xaRex(1n, xaRegHi(r), 0n, 0n);
   const mrm = xaModrm(0n, xaRegLo(r), 4n);
@@ -3213,6 +3281,7 @@ function xaEncGsopRaw(opc, r, off, acc) {
 }
 
 /** Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode. */
+// local
 function xaEncMemTail0Raw(rl, bl, hassib, acc) {
   const mrm = xaModrm(0n, rl, bl);
   if (al_truthy(hassib)) {
@@ -3223,6 +3292,7 @@ function xaEncMemTail0Raw(rl, bl, hassib, acc) {
 }
 
 /** Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode. */
+// local
 function xaEncMemTail8Raw(rl, bl, hassib, disp, acc) {
   const mrm = xaModrm(1n, rl, bl);
   if (al_truthy(hassib)) {
@@ -3233,6 +3303,7 @@ function xaEncMemTail8Raw(rl, bl, hassib, disp, acc) {
 }
 
 /** Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode. */
+// local
 function xaEncMemTail32Raw(rl, bl, hassib, disp, acc) {
   const d32 = xaChkI32(disp, "mem-tail32");
   const mrm = xaModrm(2n, rl, bl);
@@ -3244,6 +3315,7 @@ function xaEncMemTail32Raw(rl, bl, hassib, disp, acc) {
 }
 
 /** Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops. */
+// local
 function xaEncMemTailRaw(rl, bl, disp, acc) {
   const hassib = al_equal(bl, 4n);
   if ((al_equal(disp, 0n) && (!(al_equal(bl, 5n))))) {
@@ -3256,6 +3328,7 @@ function xaEncMemTailRaw(rl, bl, disp, acc) {
 }
 
 /** Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1). */
+// local
 function xaEncLock0fRaw(opc2, r, base, disp, acc) {
   const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(base));
   const rl = xaRegLo(r);
@@ -3265,6 +3338,7 @@ function xaEncLock0fRaw(opc2, r, base, disp, acc) {
 }
 
 /** Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail). */
+// local
 function xaEncLockxchgRaw(r, base, disp, acc) {
   const rex = xaRex(1n, xaRegHi(r), 0n, xaRegHi(base));
   const rl = xaRegLo(r);
@@ -3274,6 +3348,7 @@ function xaEncLockxchgRaw(r, base, disp, acc) {
 }
 
 /** Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq. */
+// local
 function xaEncMovxRmRaw(opc2, rd, base, disp, acc) {
   const r = xaChkReg16(rd, "movx-rm");
   const b = xaChkReg16(base, "movx-rm");
@@ -3283,6 +3358,7 @@ function xaEncMovxRmRaw(opc2, rd, base, disp, acc) {
 }
 
 /** Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index. */
+// local
 function xaEncMovzxIdxDispRaw(opc2, r, base, idx, disp, acc) {
   if (al_equal(idx, 4n)) {
     throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
@@ -3304,6 +3380,7 @@ function xaEncMovzxIdxDispRaw(opc2, r, base, idx, disp, acc) {
 }
 
 /** Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3. */
+// local
 function xaEncIdxopDispRaw(w, opc, r, base, idx, sc, disp, acc) {
   if (al_equal(idx, 4n)) {
     throw new Error("x86-64 SIB index cannot be rsp (reg 4)");
@@ -3334,6 +3411,7 @@ function xaEncIdxopDispRaw(w, opc, r, base, idx, sc, disp, acc) {
  * store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
  * a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
  */
+// local
 function xaXidxSize(ins) {
   return al_wrap(((
     (((head(ins) >= 210n) && (nth(6n, ins) >= 2n)) ||
@@ -3350,6 +3428,7 @@ function xaXidxSize(ins) {
  * 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
  * rsp index is rejected and r12 is a legal index.
  */
+// local
 function xaEncPfxXidxRaw(pfx, opc2, xmm, base, idx, sc, disp, acc) {
   const x = xaChkReg16(xmm, "pfx-xidx");
   const b = xaChkReg16(base, "pfx-xidx");
@@ -3359,6 +3438,7 @@ function xaEncPfxXidxRaw(pfx, opc2, xmm, base, idx, sc, disp, acc) {
 }
 
 /** Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3. */
+// local
 function xaChkSibIdx(idx, sc) {
   const i = xaChkReg16(idx, "sib-index");
   if ((i === 4n)) {
@@ -3374,6 +3454,7 @@ function xaChkSibIdx(idx, sc) {
  * Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
  * rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
  */
+// local
 function xaEncSibTailRaw(rl, b, i, sc, disp, acc) {
   const bl = xaRegLo(b);
   const sib = al_wrap((al_wrap((al_wrap((sc * 64n)) + al_wrap((xaRegLo(i) * 8n)))) + xaRegLo(b)));
@@ -3419,6 +3500,7 @@ function xaEncVsibRaw(ins, acc) {
 }
 
 /** Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b. */
+// local
 function xaEncSetccRaw(cc, dst, acc) {
   const d = xaChkReg16(dst, "setcc");
   const opc2 = al_wrap((144n + xaCcCode(cc)));
@@ -3433,6 +3515,7 @@ function xaEncSetccRaw(cc, dst, acc) {
 }
 
 /** Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15. */
+// local
 function xaEncMovzxRbRaw(dst, acc) {
   const d = xaChkReg16(dst, "movzx-rb");
   const dl = xaRegLo(d);
@@ -3447,6 +3530,7 @@ function xaEncMovzxRbRaw(dst, acc) {
 }
 
 /** Encode sign-extended 32-bit immediate store to 64-bit memory (REX.W 0xC7 /0 [base+disp], imm32). */
+// local
 function xaEncMovMi64Raw(base, disp, imm, acc) {
   const b = xaChkReg16(base, "mov-mi64");
   const i32 = xaChkI32(imm, "mov-mi64");
@@ -3458,6 +3542,7 @@ function xaEncMovMi64Raw(base, disp, imm, acc) {
 }
 
 /** Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16). */
+// local
 function xaEncMovMr16Raw(base, disp, rs, acc) {
   const b = xaChkReg16(base, "mov-mr16");
   const r = xaChkReg16(rs, "mov-mr16");
@@ -3472,6 +3557,7 @@ function xaEncMovMr16Raw(base, disp, rs, acc) {
 }
 
 /** Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63). */
+// local
 function xaEncMovsxRrRaw(wty, rd, rs, acc) {
   const r = xaChkReg16(rd, "movsx-rr");
   const s = xaChkReg16(rs, "movsx-rr");
@@ -3498,6 +3584,7 @@ function xaEncMovsxRrRaw(wty, rd, rs, acc) {
 }
 
 /** Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32). */
+// local
 function xaEncMovGsi64Raw(off, imm, acc) {
   const o32 = xaChkI32(off, "mov-gsi64-off");
   const i32 = xaChkI32(imm, "mov-gsi64-imm");
@@ -3508,6 +3595,7 @@ function xaEncMovGsi64Raw(off, imm, acc) {
 }
 
 /** Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM). */
+// local
 function xaEncImulrrRaw(dst, src, acc) {
   const rex = xaRex(1n, xaRegHi(dst), 0n, xaRegHi(src));
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
@@ -3515,6 +3603,7 @@ function xaEncImulrrRaw(dst, src, acc) {
 }
 
 /** Encode 64-bit immediate shift, using 0xD1 with an implicit count of one. */
+// local
 function xaEncShiftrRaw(op, dst, cnt, acc) {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, xaShiftExt(op), xaRegLo(dst));
@@ -3526,6 +3615,7 @@ function xaEncShiftrRaw(op, dst, cnt, acc) {
 }
 
 /** Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv). */
+// local
 function xaEncUnaryRaw(op, dst, acc) {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const mrm = xaModrm(3n, xaUnaryExt(op), xaRegLo(dst));
@@ -3533,6 +3623,7 @@ function xaEncUnaryRaw(op, dst, acc) {
 }
 
 /** Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX. */
+// local
 function xaEncDiv32Raw(dst, acc) {
   const mrm = xaModrm(3n, 6n, xaRegLo(dst));
   if ((dst >= 8n)) {
@@ -3543,6 +3634,7 @@ function xaEncDiv32Raw(dst, acc) {
 }
 
 /** Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise. */
+// local
 function xaEncTestriRaw(dst, imm, acc) {
   if (((imm >= 0n) && (imm <= 127n))) {
     return xaEncTestri8Raw(dst, imm, acc);
@@ -3567,6 +3659,7 @@ function xaEncTestri8Raw(dst, imm, acc) {
 }
 
 /** Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available. */
+// local
 function xaEncAluriRaw(op, dst, imm, acc) {
   const rex = xaRex(1n, 0n, 0n, xaRegHi(dst));
   const ext = xaAluRiExt(op);
@@ -3641,6 +3734,7 @@ function xaPass1Data(insts, pos, vbase, tbl) {
 }
 
 /** Use one chunk for common data words. The generic encoder handles arbitrary-precision integers. */
+// local
 function xaPushDataU64Raw(n, acc) {
   if (al_eq(n, 0n)) {
     return cons(-8n, acc);
@@ -3700,6 +3794,7 @@ function xaPass2RawLoop(insts, pos, vbase, lbls, acc) {
 }
 
 /** Round a byte offset up to the next 4096-byte Linux ELF page boundary. */
+// local
 function xaPageAlign(n) {
   const rem = al_mod(n, 4096n);
   if (al_equal(rem, 0n)) {
@@ -3711,6 +3806,7 @@ function xaPageAlign(n) {
 }
 
 /** Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64. */
+// local
 function xaPushElfEhdrPhnumRaw(entry, phnum, acc) {
   const __th_1 = acc;
   const __th_2 = cons(xaPk4(127n, 69n, 76n, 70n), __th_1);
@@ -3727,6 +3823,7 @@ function xaPushElfEhdrPhnumRaw(entry, phnum, acc) {
 }
 
 /** Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs). */
+// local
 function xaPushElfEhdrRaw(entry, acc) {
   return xaPushElfEhdrPhnumRaw(entry, 2n, acc);
 }
@@ -3797,6 +3894,7 @@ function xaPushElfPhdrRaw(flags, off, vaddr, filesz, memsz, acc) {
 }
 
 /** Return the non-negative magnitude of an integer for branch-relaxation distance bounds. */
+// local
 function xaAbsVal(n) {
   if ((n < 0n)) {
     return (0n - n);
@@ -3806,6 +3904,7 @@ function xaAbsVal(n) {
 }
 
 /** Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count. */
+// local
 function xaPass1AlignLoop(insts, pos, vbase, acnt, tbl) {
   if ((insts === null)) {
     return cons(pos, tbl);
@@ -3853,6 +3952,7 @@ function xaCanShortBrP(lbl, va, acnt, tbl, nearSize) {
 }
 
 /** Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs. */
+// local
 function xaRelaxPass1Loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc) {
   if ((insts === null)) {
     return [newp, tbl1, reverse(acc)];
@@ -3885,6 +3985,7 @@ function xaRelaxPass1Loop(insts, oldp, newp, vbase, acnt, tbla, tbl1, acc) {
 }
 
 /** Track old vs relaxed 16-byte alignment padding deltas during branch relaxation. */
+// local
 function xaRelaxP1Align16(ins, rem, oldp, newp, vbase, acnt, tbla, tbl1, acc) {
   const osz = xaAlign16Pad(oldp);
   const nsz = xaAlign16Pad(newp);
@@ -3892,6 +3993,7 @@ function xaRelaxP1Align16(ins, rem, oldp, newp, vbase, acnt, tbla, tbl1, acc) {
 }
 
 /** Track old vs relaxed 8-byte alignment padding deltas during branch relaxation. */
+// local
 function xaRelaxP1Align8(ins, rem, oldp, newp, vbase, acnt, tbla, tbl1, acc) {
   const osz = xaAlign8Pad(oldp);
   const nsz = xaAlign8Pad(newp);
@@ -4000,6 +4102,7 @@ function xaStreamNew(startpos, seedtbl) {
 }
 
 /** Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder. */
+// local
 function xaStreamPushRel5(opc, lbl, vaddr, acc) {
   const pfx = xaPk1(opc);
   const a1 = cons(pfx, acc);
@@ -4009,6 +4112,7 @@ function xaStreamPushRel5(opc, lbl, vaddr, acc) {
 }
 
 /** Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref. */
+// local
 function xaStreamEncRel5(opc, lbl, vaddr, lbls, acc) {
   const dst = xaLblGetVal(lbl, lbls);
   if ((dst === null)) {
@@ -4019,6 +4123,7 @@ function xaStreamEncRel5(opc, lbl, vaddr, lbls, acc) {
 }
 
 /** Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder. */
+// local
 function xaStreamPushJcc(cc, lbl, vaddr, acc) {
   const ccnum = xaCcCode(cc);
   const opc2 = al_wrap((128n + ccnum));
@@ -4030,6 +4135,7 @@ function xaStreamPushJcc(cc, lbl, vaddr, acc) {
 }
 
 /** Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref. */
+// local
 function xaStreamEncJcc(cc, lbl, vaddr, lbls, acc) {
   const dst = xaLblGetVal(lbl, lbls);
   if ((dst === null)) {
@@ -4040,6 +4146,7 @@ function xaStreamEncJcc(cc, lbl, vaddr, lbls, acc) {
 }
 
 /** Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder. */
+// local
 function xaStreamPushRipop(opc, r, lbl, vaddr, acc) {
   const rex = xaRexW1(xaRegHi(r), 0n);
   const mrm = xaModrm(0n, xaRegLo(r), 5n);
@@ -4051,6 +4158,7 @@ function xaStreamPushRipop(opc, r, lbl, vaddr, acc) {
 }
 
 /** Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref. */
+// local
 function xaStreamEncRipop(opc, r, lbl, vaddr, lbls, acc) {
   const dst = xaLblGetVal(lbl, lbls);
   if ((dst === null)) {
@@ -4061,6 +4169,7 @@ function xaStreamEncRipop(opc, r, lbl, vaddr, lbls, acc) {
 }
 
 /** Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref. */
+// local
 function xaStreamEncMovdquXrip(xmm, lbl, vaddr, lbls, acc) {
   const dst = xaLblGetVal(lbl, lbls);
   if ((dst === null)) {
@@ -4079,6 +4188,7 @@ function xaStreamEncMovdquXrip(xmm, lbl, vaddr, lbls, acc) {
  * Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
  * cons pair) for allocation-free short-branch checks.
  */
+// local
 function xaPackPosAcnt(pos, acnt) {
   if (((pos >= 0n) && (pos < 1099511627776n) && (acnt >= 0n) && (acnt < 1048576n))) {
     return (al_wrap((pos << 20n)) | acnt);
@@ -4088,6 +4198,7 @@ function xaPackPosAcnt(pos, acnt) {
 }
 
 /** Apply the same rel8 bound to the compact streaming label table. */
+// local
 function xaCanShortBrPosP(lbl, pos, acnt, tbl, nearSize) {
   const info = xaLblGetVal(lbl, tbl);
   if ((info === null)) {
@@ -4382,6 +4493,7 @@ function xaRelaxFnEvents(evts, newp, vbase, tbla, usemap, gtbl, ltbl, brflags) {
 }
 
 /** Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl. */
+// local
 function xaStreamFnEncInst(ins, vaddr, gtbl, ltbl, acc) {
   const op = head(ins);
   switch (op) {
@@ -4801,6 +4913,7 @@ function xaAlignReqMask(insts, m) {
 }
 
 /** Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback. */
+// local
 function xaStreamFnPass2(insts, pos, vbase, gtbl, ltbl, brflags, acc) {
   if ((((vbase & 63n) === 0n) || ((vbase & xaAlignReqMask(insts, 15n)) === 0n))) {
     return xaStreamFnPass2Loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc);
@@ -4857,6 +4970,7 @@ function xaStreamAddFnIr(insts, vbase, sst) {
  * Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
  * `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
  */
+// local
 function xaStreamResolveRelsRev(rrels, last, cvbase, tbl, acc) {
   if ((rrels === null)) {
     return [...acc];
@@ -4882,6 +4996,7 @@ function xaStreamResolveRelsRev(rrels, last, cvbase, tbl, acc) {
 }
 
 /** Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches. */
+// local
 function xaStreamResolveRels(rels, last, cvbase, tbl, acc) {
   if ((rels === null)) {
     return [...null];
@@ -4893,6 +5008,7 @@ function xaStreamResolveRels(rels, last, cvbase, tbl, acc) {
 }
 
 /** Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map. */
+// local
 function xaStreamResolveChunk(el, tbl) {
   const pvec = al_at(el, 0n);
   const plen = al_at(el, 1n);
@@ -4903,6 +5019,7 @@ function xaStreamResolveChunk(el, tbl) {
 }
 
 /** Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk. */
+// local
 function xaStreamResolveRef(el, rem, tbl, out) {
   const lbl = head(el);
   const dst = xaLookupLabel(lbl, tbl);
@@ -4916,12 +5033,14 @@ function xaStreamResolveRef(el, rem, tbl, out) {
  * Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
  * `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
  */
+// local
 function xaStreamResolveChunkTask(task) {
   const el = head(task);
   return xaStreamResolveRels(al_at(el, 2n), al_wrap((al_at(el, 1n) - 1n)), al_at(el, 3n), tail(task), null);
 }
 
 /** Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution. */
+// local
 function xaStreamCollectVecTasks(revacc, tbl, cnt, acc) {
   if ((revacc === null)) {
     return cons(cnt, acc);
@@ -4936,6 +5055,7 @@ function xaStreamCollectVecTasks(revacc, tbl, cnt, acc) {
 }
 
 /** Convert a list of tasks into a vector for `pmap-vec`. */
+// local
 function xaStreamTasksToVec(xs) {
   if ((xs === null)) {
     return [];
@@ -4948,6 +5068,7 @@ function xaStreamTasksToVec(xs) {
  * Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
  * patching scalar rel32 refs.
  */
+// local
 function xaStreamResolveParLoop(revacc, tbl, resVec, vidx, out) {
   if ((revacc === null)) {
     return out;
@@ -4969,6 +5090,7 @@ function xaStreamResolveParLoop(revacc, tbl, resVec, vidx, out) {
 }
 
 /** Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist. */
+// local
 function xaStreamResolveAll(revacc, tbl, out) {
   const vc = xaStreamCollectVecTasks(revacc, tbl, 0n, null);
   const cnt = head(vc);
@@ -5188,6 +5310,7 @@ function xaStreamFinishJit(sst, udata, jitvbase) {
 }
 
 /** Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text. */
+// local
 /** @param {bigint} val @param {bigint} cnt @param {XaIrStrList} acc @returns {string} */
 function xaPkHexLoop(val, cnt, acc) {
   if ((cnt <= 0n)) {
@@ -5200,6 +5323,7 @@ function xaPkHexLoop(val, cnt, acc) {
 }
 
 /** Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order. */
+// local
 /** @param {bigint[]} pvec @param {bigint} plen @param {bigint[]} rvec @param {bigint} rlen @param {bigint} pi @param {bigint} ri @param {XaIrStrList} acc @returns {string} */
 function xaPvecChunkHexLoop(pvec, plen, rvec, rlen, pi, ri, acc) {
   if ((pi >= plen)) {
@@ -5214,6 +5338,7 @@ function xaPvecChunkHexLoop(pvec, plen, rvec, rlen, pi, ri, acc) {
 }
 
 /** Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex. */
+// local
 /** @returns {string} */
 function xaChunkToHex(ch) {
   if (stringp(ch)) {
@@ -5244,6 +5369,7 @@ function xaChunksToHexLoop(xs, acc) {
  * Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
  * within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
  */
+// local
 /** @param {readonly unknown[]} xs @param {bigint} tot @param {XaIrStrList} acc */
 function xaChunksToHexSafeLoop(xs, tot, acc) {
   if ((xs === null)) {
@@ -5388,6 +5514,7 @@ function xaObjX64Pass1(insts, pos, lmap, revOrd) {
 }
 
 /** Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none. */
+// local
 function xaObjX64NextNondotOff(ord, secEnd) {
   if ((ord === null)) {
     return secEnd;
@@ -5671,6 +5798,7 @@ function xaObjX64OptGet(opts, key, defval) {
 }
 
 /** Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling. */
+// local
 function xaObjX64ApplySymNames(syms, nameM, acc) {
   if ((syms === null)) {
     return reverse(acc);
@@ -5773,6 +5901,7 @@ function xaEmitX64ObjBundle(codeInsts, dataInsts, bssSize, globalDefs, extSyms, 
 }
 
 /** Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32). */
+// local
 function xaEncR15opRaw(opc, r, off, acc) {
   const rex = xaRex(1n, xaRegHi(r), 0n, 1n);
   const mrm = xaModrm(2n, xaRegLo(r), 7n);
@@ -5781,6 +5910,7 @@ function xaEncR15opRaw(opc, r, off, acc) {
 }
 
 /** Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32). */
+// local
 function xaEncMovR15i64Raw(off, imm, acc) {
   const o32 = xaChkI32(off, "tc-r15-imm-off");
   const i32 = xaChkI32(imm, "tc-r15-imm-val");
@@ -5850,6 +5980,7 @@ function xaObjX64Pass1Opts(insts, pos, lmap, revOrd, tcR15P) {
  * Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
  * are resolved in place).
  */
+// local
 function xaObjX64Pass2CodeOpts(insts, pos, textM, dataM, bssM, extM, bytesAcc, relsAcc, tcR15P, win64P) {
   if ((insts === null)) {
     return cons(bytesAcc, reverse(relsAcc));
@@ -5953,6 +6084,7 @@ function xaObjX64Pass2CodeOpts(insts, pos, textM, dataM, bssM, extM, bytesAcc, r
 }
 
 /** Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15). */
+// local
 function xaObjX64Win64NonvolP(r) {
   return (
     al_bool((r === 3n)) ||
@@ -5976,6 +6108,7 @@ function xaObjX64Win64NonvolP(r) {
  * Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
  * ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
  */
+// local
 function xaObjX64UnwPreOkP(ins) {
   const op = head(ins);
   switch (op) {
@@ -6091,6 +6224,7 @@ function xaObjX64UnwFpClose(fn, ops, pro, nk) {
  * Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
  * (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
  */
+// local
 function xaObjX64UnwDropAllocs(fn, ops, k) {
   if ((k <= 0n)) {
     return ops;
@@ -6106,6 +6240,7 @@ function xaObjX64UnwDropAllocs(fn, ops, k) {
  * left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
  * prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
  */
+// local
 function xaObjX64UnwChkCutoff(fn, mode, insts) {
   if (al_eq(mode, sym("fppush"))) {
     return xaObjX64UnwChkTailPushes(fn, insts);
@@ -6117,6 +6252,7 @@ function xaObjX64UnwChkCutoff(fn, mode, insts) {
 }
 
 /** Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register. */
+// local
 function xaObjX64UnwChkTailPushes(fn, insts) {
   if ((insts === null)) {
     return true;
@@ -6132,6 +6268,7 @@ function xaObjX64UnwChkTailPushes(fn, insts) {
 }
 
 /** True for a nofp prologue insn or Win64 stack probe before sub rsp (push, probe 182, sub rsp 8k, mov/lea rbp, xmm save). */
+// local
 function xaObjX64UnwPrologOpP(ins) {
   const op = head(ins);
   return (
@@ -6165,6 +6302,7 @@ function xaObjX64UnwPrologOpP(ins) {
 }
 
 /** Finish the reversed op list of the current collection mode (only an open rbp frame needs closing). */
+// local
 function xaObjX64UnwFinal(fn, mode, ops, pro, nk) {
   if (al_eq(mode, sym("fppush"))) {
     return xaObjX64UnwFpClose(fn, ops, pro, nk);
@@ -6183,6 +6321,7 @@ function xaObjX64UnwEmit(fn, start, pos, pro, ops, acc) {
 }
 
 /** Rewrite a reversed op list so every op applies at offset 0 (continuation label reusing preceding frame, e.g. rt_try_catch). */
+// local
 function xaObjX64UnwZeroOffs(ops, acc) {
   if ((ops === null)) {
     return reverse(acc);
@@ -6292,6 +6431,7 @@ function xaObjX64CollectUnwind(insts, pos, tcR15P, fn, start, mode, pro, ops, nk
 }
 
 /** Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n. */
+// local
 function xaObjX64Win64Probes(k, n, acc) {
   if ((k > n)) {
     if (((n & 4095n) === 0n)) {

@@ -44,7 +44,8 @@ pub fn xa_cap_one_mask(c: Val) -> Val {
 }
 
 /// Folds a list of capability names into a combined capability bitmask.
-pub fn xa_caps_to_mask_loop(caps: Val, acc: Val) -> Val {
+// local
+fn xa_caps_to_mask_loop(caps: Val, acc: Val) -> Val {
     if caps.is_none() {
         acc
     } else {
@@ -76,7 +77,8 @@ pub fn xa_mask_to_caps(mask: Val) -> Val {
 }
 
 /// Inserts a non-nil string into a small deduplicated capability/callee list.
-pub fn xa_fncap_add_cap(c: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_add_cap(c: Val, acc: Val) -> Val {
     if c.is_none() {
         acc
     } else if stringp(c) {
@@ -102,7 +104,8 @@ pub fn xa_fncap_union_caps(cs: Val, acc: Val) -> Val {
 }
 
 /// Separates `"dyn"` from concrete capability names in a function's declared capability list.
-pub fn xa_fncap_split_dyn(cs: Val, hasdyn: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_split_dyn(cs: Val, hasdyn: Val, acc: Val) -> Val {
     if cs.is_none() {
         cons(hasdyn, reverse(acc))
     } else if (head(cs) == "dyn") {
@@ -177,12 +180,14 @@ pub fn xa_fncap_push_letstar(bnds: Val, bnd: Val, stk: Val) -> Val {
 
 /// Scan state: (caps_mask calset callist ind effesc escfns esclams pmapfns pmaplams escbis hasu targs evars)
 /// Allocates an empty 13-slot capability scan state seeded with initial capability mask `caps0`.
-pub fn xa_fncap_st_new(caps0: Val) -> Val {
+// local
+fn xa_fncap_st_new(caps0: Val) -> Val {
     vec![caps0, None, None, None, None, None, None, None, None, None, 0, None, None]
 }
 
 /// Sets a required capability's bit in slot 0 of the capability scan state.
-pub fn xa_fncap_st_cap(st: Val, rc: Val) -> Val {
+// local
+fn xa_fncap_st_cap(st: Val, rc: Val) -> Val {
     if rc.is_none() {
         st
     } else {
@@ -211,7 +216,8 @@ pub fn xa_fncap_st_cap(st: Val, rc: Val) -> Val {
 }
 
 /// Bitwise-ORs a capability bitmask directly into slot 0 of the capability scan state.
-pub fn xa_fncap_st_mask(st: Val, mask: Val) -> Val {
+// local
+fn xa_fncap_st_mask(st: Val, mask: Val) -> Val {
     let oldm = nth(0, st);
     if ((oldm & mask) == mask) {
         st
@@ -235,7 +241,8 @@ pub fn xa_fncap_st_mask(st: Val, mask: Val) -> Val {
 }
 
 /// Unions invoked polymorphic effect variable names `evs` into slot 12 (`evars`) of the capability scan state.
-pub fn xa_fncap_st_evars(st: Val, evs: Val) -> Val {
+// local
+fn xa_fncap_st_evars(st: Val, evs: Val) -> Val {
     if evs.is_none() {
         st
     } else {
@@ -258,7 +265,8 @@ pub fn xa_fncap_st_evars(st: Val, evs: Val) -> Val {
 }
 
 /// Records a typed-effect call-site argument entry in slot 11 (`targs`) of the capability scan state.
-pub fn xa_fncap_st_targ(st: Val, item: Val) -> Val {
+// local
+fn xa_fncap_st_targ(st: Val, item: Val) -> Val {
     vec![
         nth(0, st),
         nth(1, st),
@@ -277,7 +285,8 @@ pub fn xa_fncap_st_targ(st: Val, item: Val) -> Val {
 }
 
 /// Records a direct user-function call dependency in slots 1–2 of the capability scan state.
-pub fn xa_fncap_st_callee(st: Val, hn: Val) -> Val {
+// local
+fn xa_fncap_st_callee(st: Val, hn: Val) -> Val {
     if (!((xa_sb_has_p(hn, nth(1, st))).is_none())) {
         st
     } else {
@@ -301,7 +310,8 @@ pub fn xa_fncap_st_callee(st: Val, hn: Val) -> Val {
 
 /// Marks slot 3 (`ind`) when a function performs an indirect/dynamic closure call whose target carries no
 /// tracked effect; `t` always wins over an earlier effect-tracked `'tracked` marker.
-pub fn xa_fncap_st_ind(st: Val) -> Val {
+// local
+fn xa_fncap_st_ind(st: Val) -> Val {
     if al_eq(nth(3, st), true) {
         st
     } else {
@@ -326,7 +336,8 @@ pub fn xa_fncap_st_ind(st: Val) -> Val {
 /// Marks slot 3 (`ind`) as an EFFECT-TRACKED dynamic closure call: the target's effect is published by a
 /// type the effect checker already charges the caller for (a callback read out of an `(Router !e)` field,
 /// say), so `!dyn` isolation does not have to cover it even when the module has escaping effectful closures.
-pub fn xa_fncap_st_ind_tracked(st: Val) -> Val {
+// local
+fn xa_fncap_st_ind_tracked(st: Val) -> Val {
     if (nth(3, st)).is_none() {
         vec![
             nth(0, st),
@@ -350,7 +361,8 @@ pub fn xa_fncap_st_ind_tracked(st: Val) -> Val {
 
 /// Joins two indirection markers: an untracked call (`t`) wins over an effect-tracked one (`'tracked`),
 /// which wins over no indirection at all.
-pub fn xa_fncap_ind_join(a: Val, b: Val) -> Val {
+// local
+fn xa_fncap_ind_join(a: Val, b: Val) -> Val {
     if (al_eq(a, true) || al_eq(b, true)) {
         true
     } else if (a.is_none() && b.is_none()) {
@@ -363,7 +375,8 @@ pub fn xa_fncap_ind_join(a: Val, b: Val) -> Val {
 }
 
 /// Records an effectful builtin escaping as a first-class value (setting `effesc`, `caps_mask`, and `escbis`).
-pub fn xa_fncap_st_escbi(st: Val, nm: Val, rc: Val) -> Val {
+// local
+fn xa_fncap_st_escbi(st: Val, nm: Val, rc: Val) -> Val {
     let nc = (nth(0, st) | xa_cap_one_mask(rc));
     let nb = xa_fncap_add_cap(nm, nth(9, st));
     vec![
@@ -385,12 +398,14 @@ pub fn xa_fncap_st_escbi(st: Val, nm: Val, rc: Val) -> Val {
 
 /// Records an effect-carrying parameter or binding escaping as a first-class value: same bookkeeping as
 /// `xa-fncap-st-escbi`, but tagged so the `!dyn` diagnostic does not call it an effectful builtin.
-pub fn xa_fncap_st_escpv(st: Val, nm: Val, rc: Val) -> Val {
+// local
+fn xa_fncap_st_escpv(st: Val, nm: Val, rc: Val) -> Val {
     xa_fncap_st_escbi(st, concat(" ?pv ", nm), rc)
 }
 
 /// Records a user function escaping as a first-class value in `escfns` (slot 5) for post-fixpoint effect checks.
-pub fn xa_fncap_st_escfn(st: Val, nm: Val) -> Val {
+// local
+fn xa_fncap_st_escfn(st: Val, nm: Val) -> Val {
     let nf = xa_fncap_add_cap(nm, nth(5, st));
     vec![
         nth(0, st),
@@ -410,7 +425,8 @@ pub fn xa_fncap_st_escfn(st: Val, nm: Val) -> Val {
 }
 
 /// Records an escaping `lambda` `(bnd body)` in `esclams` (slot 6) for deferred nested effect analysis.
-pub fn xa_fncap_st_esclam(st: Val, nbnd: Val, lbody: Val) -> Val {
+// local
+fn xa_fncap_st_esclam(st: Val, nbnd: Val, lbody: Val) -> Val {
     vec![
         nth(0, st),
         nth(1, st),
@@ -430,7 +446,8 @@ pub fn xa_fncap_st_esclam(st: Val, nbnd: Val, lbody: Val) -> Val {
 
 /// Records a user function passed as a parallel worker (`pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) for
 /// purity verification.
-pub fn xa_fncap_st_pmapfn(st: Val, nm: Val) -> Val {
+// local
+fn xa_fncap_st_pmapfn(st: Val, nm: Val) -> Val {
     let np = xa_fncap_add_cap(nm, nth(7, st));
     vec![
         nth(0, st),
@@ -450,7 +467,8 @@ pub fn xa_fncap_st_pmapfn(st: Val, nm: Val) -> Val {
 }
 
 /// Records an inline lambda passed as a parallel worker in `pmaplams` (slot 8) for worker-purity verification.
-pub fn xa_fncap_st_pmaplam(st: Val, nbnd: Val, lbody: Val) -> Val {
+// local
+fn xa_fncap_st_pmaplam(st: Val, nbnd: Val, lbody: Val) -> Val {
     vec![
         nth(0, st),
         nth(1, st),
@@ -470,7 +488,8 @@ pub fn xa_fncap_st_pmaplam(st: Val, nbnd: Val, lbody: Val) -> Val {
 
 /// Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
 /// `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
-pub fn xa_fncap_st_uniq_bit(st: Val, bit: Val) -> Val {
+// local
+fn xa_fncap_st_uniq_bit(st: Val, bit: Val) -> Val {
     let old = nth(10, st);
     if ((old & bit) == bit) {
         st
@@ -495,7 +514,8 @@ pub fn xa_fncap_st_uniq_bit(st: Val, bit: Val) -> Val {
 
 /// Sets bit 1 of `hasu` (slot 10) when `__xa_uniq`, `with-arena`, or a `!T` lambda param is encountered to
 /// trigger uniqueness checking.
-pub fn xa_fncap_st_uniq(st: Val) -> Val {
+// local
+fn xa_fncap_st_uniq(st: Val) -> Val {
     xa_fncap_st_uniq_bit(st, 1)
 }
 
@@ -525,7 +545,8 @@ pub fn xa_fncap_rawt_fn_eff(rawt: Val) -> Val {
 
 /// True when a raw union member without an explicit `(fn ... eff)` annotation may still hold an unannotated callable
 /// (`any`, bare `fn`/`function`, effect-less `(fn ...)`/`(function ...)`, or a nullable wrapper around one).
-pub fn xa_fncap_rawt_may_be_fn_p(rawt: Val) -> Val {
+// local
+fn xa_fncap_rawt_may_be_fn_p(rawt: Val) -> Val {
     if rawt.is_none() {
         None
     } else if symbolp(rawt) {
@@ -546,7 +567,8 @@ pub fn xa_fncap_rawt_may_be_fn_p(rawt: Val) -> Val {
 
 /// Worker of `xa-fncap-rawt-or-fn-eff` joining the effects of every effect-annotated callable member in a union,
 /// returning `nil` (opaque callable) if any member may hold an unannotated callable or if no member carries an effect.
-pub fn xa_fncap_rawt_or_fn_eff_loop(ms: Val, found: Val, mask: Val, evs: Val) -> Val {
+// local
+fn xa_fncap_rawt_or_fn_eff_loop(ms: Val, found: Val, mask: Val, evs: Val) -> Val {
     if pairp(ms).is_none() {
         if al_truthy(&(found)) {
             vec!["eff", mask, evs]
@@ -568,7 +590,8 @@ pub fn xa_fncap_rawt_or_fn_eff_loop(ms: Val, found: Val, mask: Val, evs: Val) ->
 
 /// Returns the joined effect spec of all effect-annotated `(fn ...)` members of a union annotation, or `nil` when any
 /// member is an unannotated callable (`any`/`fn`/effect-less `(fn ...)`) so impure union arms cannot masquerade as pure.
-pub fn xa_fncap_rawt_or_fn_eff(ms: Val) -> Val {
+// local
+fn xa_fncap_rawt_or_fn_eff(ms: Val) -> Val {
     xa_fncap_rawt_or_fn_eff_loop(ms, None, 0, None)
 }
 
@@ -577,7 +600,8 @@ pub fn xa_fncap_rawt_or_fn_eff(ms: Val) -> Val {
 /// entry is read only by the effect-tracking test (`xa-fncap-eff-tracked-p`): every escape rule keeps
 /// ignoring it, because merely projecting a callback out of such a parameter is not an escape.
 /// Binds `nm` to `val` in `bnd`, recording `" ?has_eff_bnd"` whenever `val` carries an effect or tracked status.
-pub fn xa_fncap_put_bnd(nm: Val, val: Val, bnd: Val) -> Val {
+// local
+fn xa_fncap_put_bnd(nm: Val, val: Val, bnd: Val) -> Val {
     if al_eq(val, true) {
         xa_avl_put(nm, true, bnd)
     } else {
@@ -586,7 +610,8 @@ pub fn xa_fncap_put_bnd(nm: Val, val: Val, bnd: Val) -> Val {
 }
 
 /// Seeds the capability scanner's lexical binding map `bnd` from function parameters with effect-annotated entries marked.
-pub fn xa_fncap_init_bnd(params: Val, rawps: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_init_bnd(params: Val, rawps: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
@@ -602,7 +627,8 @@ pub fn xa_fncap_init_bnd(params: Val, rawps: Val, acc: Val) -> Val {
 /// Effect spec of a parameter whose effect-polymorphic callbacks sit inside a container type
 /// (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none or when any
 /// other slot of it could hold an unannotated callable (`xa-fncap-rawt-calls-eff-p`), which a projection could read.
-pub fn xa_fncap_rawt_cont_eff(rawt: Val) -> Val {
+// local
+fn xa_fncap_rawt_cont_eff(rawt: Val) -> Val {
     let pe = xa_fncap_rawt_arg_eff(rawt);
     if (pairp(pe) &&
         (!((nth(2, pe)).is_none())) &&
@@ -615,7 +641,8 @@ pub fn xa_fncap_rawt_cont_eff(rawt: Val) -> Val {
 
 /// Extends `bnd` with lambda parameters from `rawps` as plain opaque bindings, never trusting a `(fn ... eff)`
 /// annotation on them: nothing verifies what a caller passes to a lambda, so calling one must stay an `ind`/`!dyn` call.
-pub fn xa_fncap_bind_lam_params(rawps: Val, bnd: Val) -> Val {
+// local
+fn xa_fncap_bind_lam_params(rawps: Val, bnd: Val) -> Val {
     if rawps.is_none() {
         bnd
     } else {
@@ -632,7 +659,8 @@ pub fn xa_fncap_bind_lam_params(rawps: Val, bnd: Val) -> Val {
 
 /// True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
 /// `error` parameter shadowing the builtin `error`.
-pub fn xa_fncap_stub_params_ok_p(ps: Val) -> Val {
+// local
+fn xa_fncap_stub_params_ok_p(ps: Val) -> Val {
     if ps.is_none() {
         true
     } else if pairp(ps).is_none() {
@@ -655,7 +683,8 @@ pub fn xa_fncap_stub_params_ok_p(ps: Val) -> Val {
 /// True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
 /// contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
 /// declared effect annotation stays sound even under `--no-typecheck`.
-pub fn xa_fncap_pure_err_lam_p(val: Val, bnd: Val, funs: Val) -> Val {
+// local
+fn xa_fncap_pure_err_lam_p(val: Val, bnd: Val, funs: Val) -> Val {
     if pairp(val) {
         if al_truthy(&(xa_asm_proper_list_p(val))) {
             if (xa_list_len(val) == 5) {
@@ -716,7 +745,8 @@ pub fn xa_fncap_pure_err_lam_p(val: Val, bnd: Val, funs: Val) -> Val {
 /// Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
 /// RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
 /// `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
-pub fn xa_fncap_let_bnd_peff(b: Val, notc: Val, bnd: Val, funs: Val) -> Val {
+// local
+fn xa_fncap_let_bnd_peff(b: Val, notc: Val, bnd: Val, funs: Val) -> Val {
     if (pairp(b).is_none() || pairp(tail(b)).is_none()) {
         None
     } else {
@@ -753,7 +783,8 @@ pub fn xa_fncap_let_bnd_peff(b: Val, notc: Val, bnd: Val, funs: Val) -> Val {
 /// site instantiates. Only the argument-checking path uses this wider search; a parameter's own binding
 /// keeps the narrow `xa-fncap-rawt-fn-eff` reading, and a nominal effect argument such as `(Router !e)` is
 /// left to the precise generic checker.
-pub fn xa_fncap_rawt_arg_eff(rawt: Val) -> Val {
+// local
+fn xa_fncap_rawt_arg_eff(rawt: Val) -> Val {
     let direct = xa_fncap_rawt_fn_eff(rawt);
     if (!direct.is_none()) {
         direct
@@ -773,7 +804,8 @@ pub fn xa_fncap_rawt_arg_eff(rawt: Val) -> Val {
 /// there is none, or `'multi` when two different ones appear (which no single positional effect can
 /// describe). Only an effect variable widens the escape rule: a container of concretely effectful callbacks
 /// keeps the historical "cannot escape as first-class value without !dyn" treatment.
-pub fn xa_fncap_rawt_arg_eff_list(xs: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_rawt_arg_eff_list(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         acc
     } else {
@@ -796,7 +828,8 @@ pub fn xa_fncap_rawt_arg_eff_list(xs: Val, acc: Val) -> Val {
 /// Effect an argument at this parameter must satisfy. A direct `(fn ... eff)` annotation always counts; a
 /// container's element effect counts only when the callee itself declares every effect variable it names,
 /// because only then can the callee propagate that effect to its own caller.
-pub fn xa_fncap_param_eff(rawt: Val, decl: Val) -> Val {
+// local
+fn xa_fncap_param_eff(rawt: Val, decl: Val) -> Val {
     let direct = xa_fncap_rawt_fn_eff(rawt);
     if (!direct.is_none()) {
         direct
@@ -811,7 +844,8 @@ pub fn xa_fncap_param_eff(rawt: Val, decl: Val) -> Val {
 }
 
 /// Tests whether every effect variable name in `evs` is declared in `target`.
-pub fn xa_fncap_evars_all_in_p(evs: Val, target: Val) -> Val {
+// local
+fn xa_fncap_evars_all_in_p(evs: Val, target: Val) -> Val {
     if evs.is_none() {
         true
     } else if (stringp(head(evs)) && al_truthy(&(xa_str_in_list_p(head(evs), target)))) {
@@ -822,7 +856,8 @@ pub fn xa_fncap_evars_all_in_p(evs: Val, target: Val) -> Val {
 }
 
 /// Collect declared effect-parameter indices for a generic function signature.
-pub fn xa_fncap_eff_params_loop(rawps: Val, idx: Val, decl: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_eff_params_loop(rawps: Val, idx: Val, decl: Val, acc: Val) -> Val {
     if rawps.is_none() {
         reverse(acc)
     } else {
@@ -848,7 +883,8 @@ pub fn xa_fncap_callee_eff_params(callee: Val, stypes: Val) -> Val {
 /// Checks whether `bnd` binds `nm` to an unshadowed effect-annotated parameter `("eff" mask evars)`, returning it or `nil`.
 /// A `"cont"` container binding is deliberately NOT returned here: projecting a callback out of a container
 /// is not a call of it and not an escape of it, so every caller of this lookup keeps its previous behavior.
-pub fn xa_fncap_bnd_peff(nm: Val, bnd: Val) -> Val {
+// local
+fn xa_fncap_bnd_peff(nm: Val, bnd: Val) -> Val {
     let pe = xa_fncap_bnd_peff_any(nm, bnd);
     if ((!pe.is_none()) && (xa_nth_safe(3, pe)).is_none()) {
         pe
@@ -859,7 +895,8 @@ pub fn xa_fncap_bnd_peff(nm: Val, bnd: Val) -> Val {
 
 /// Same lookup as `xa-fncap-bnd-peff`, but container (`"cont"`) bindings count too: used only to decide
 /// whether a dynamic call target is effect-tracked.
-pub fn xa_fncap_bnd_peff_any(nm: Val, bnd: Val) -> Val {
+// local
+fn xa_fncap_bnd_peff_any(nm: Val, bnd: Val) -> Val {
     let bh = xa_avl_get(nm, bnd);
     if ((!bh.is_none()) && pairp(tail(bh)) && (head(tail(bh)) == "eff")) {
         tail(bh)
@@ -870,7 +907,8 @@ pub fn xa_fncap_bnd_peff_any(nm: Val, bnd: Val) -> Val {
 
 /// Builtins that read a callback back out of a container: the effect an effect-tracked container publishes
 /// travels with the element, so calling that element is still an accounted dynamic call.
-pub fn xa_fncap_proj_bi_p(bn: Val) -> Val {
+// local
+fn xa_fncap_proj_bi_p(bn: Val) -> Val {
     xa_str_in(
         bn,
         "car",
@@ -900,7 +938,8 @@ pub fn xa_fncap_proj_bi_p(bn: Val) -> Val {
 /// no parameter mentions is bound by nothing at a call site (`(def (get-h !e) ((r any)) -> (fn (map) map !e) ...)`),
 /// and an `any` or effect-less slot (`(pair (fn (i64) i64 !e) any)`) charges no effect, so neither makes a dynamic
 /// call through the result effect-tracked.
-pub fn xa_fncap_fn_ret_evars_p(fn_: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_fn_ret_evars_p(fn_: Val, stypes: Val) -> Val {
     let ghit = (if stypes.is_none() { None } else { xa_sb_get_val(concat(" ?gfn:", fn_), stypes) });
     if ghit.is_none() {
         None
@@ -957,7 +996,8 @@ pub fn xa_fncap_rawt_calls_eff_p(stk: Val) -> Val {
 }
 
 /// Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
-pub fn xa_fncap_rawt_scalar_p(s: Val) -> Val {
+// local
+fn xa_fncap_rawt_scalar_p(s: Val) -> Val {
     al_or(
         xa_str_in(
             s,
@@ -1010,7 +1050,8 @@ pub fn xa_fncap_rawt_nom_evars(stk: Val, acc: Val) -> Val {
 /// effect argument (`(r (Router !e))`). Only a DIRECT call lets the type checker instantiate that variable from
 /// the argument and charge the caller for it, so a `funcall`/`apply`/`spawn` naming `fn` is an unaccounted
 /// dynamic call (`(funcall dispatch io-router req)` would otherwise run the `!io` handler uncharged).
-pub fn xa_fncap_fn_nom_evars_p(fn_: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_fn_nom_evars_p(fn_: Val, stypes: Val) -> Val {
     let ghit = (if stypes.is_none() { None } else { xa_sb_get_val(concat(" ?gfn:", fn_), stypes) });
     (
         (!ghit.is_none()) &&
@@ -1071,7 +1112,8 @@ pub fn xa_fncap_eff_tracked_p(e: Val, bnd: Val, stypes: Val, depth: Val) -> Val 
 /// Marks `bnd` as being OUTSIDE the enclosing function's return position, so an effect-polymorphic value
 /// escaping here is not covered by the declared return type's effect variables. Only a function whose return
 /// type publishes an effect variable pays for the marker, so the common path allocates nothing.
-pub fn xa_fncap_noret(bnd: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_noret(bnd: Val, effctx: Val) -> Val {
     if ((xa_nth_safe(4, effctx)).is_none() || (!((xa_sb_has_p(" ?noret", bnd)).is_none()))) {
         bnd
     } else {
@@ -1084,7 +1126,8 @@ pub fn xa_fncap_noret(bnd: Val, effctx: Val) -> Val {
 /// callback reaching the return value through one of them is still published by the declared return type.
 /// `values` is excluded on purpose: nothing here says WHICH component a callback lands in, and C2's
 /// `(values (NoBox 0) (vec-set slot 0 f))` hides `f` in the component that publishes no effect.
-pub fn xa_fncap_ret_ctor_p(hn: Val, bnd: Val) -> Val {
+// local
+fn xa_fncap_ret_ctor_p(hn: Val, bnd: Val) -> Val {
     if (xa_sb_has_p(hn, bnd)).is_none() {
         xa_str_in(
             xa_bi_name(hn),
@@ -1107,7 +1150,8 @@ pub fn xa_fncap_ret_ctor_p(hn: Val, bnd: Val) -> Val {
 
 /// Fast-guarded wrapper around `xa-fncap-eff-tracked-p` skipping the walk when neither `bnd` has effect-tracked
 /// bindings nor the module declares any return-effect-polymorphic functions.
-pub fn xa_fncap_eff_tracked_ctx_p(rhs: Val, bnd: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_eff_tracked_ctx_p(rhs: Val, bnd: Val, effctx: Val) -> Val {
     let idx = xa_nth_safe(6, effctx);
     if ((!idx.is_none()) && (al_at(idx, 3)).is_none() && (xa_sb_has_p(" ?has_eff_bnd", bnd)).is_none()) {
         xa_trdyn_dynm_callee_p(rhs)
@@ -1119,7 +1163,8 @@ pub fn xa_fncap_eff_tracked_ctx_p(rhs: Val, bnd: Val, effctx: Val) -> Val {
 /// Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 /// annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 /// calling the name later stays an accounted dynamic call), else an opaque `t`.
-pub fn xa_fncap_let_bnd_val(b: Val, rhs: Val, bnd: Val, funs: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_let_bnd_val(b: Val, rhs: Val, bnd: Val, funs: Val, effctx: Val) -> Val {
     let pe = xa_fncap_let_bnd_peff(b, xa_nth_safe(3, effctx), bnd, funs);
     if (!pe.is_none()) {
         pe
@@ -1131,7 +1176,8 @@ pub fn xa_fncap_let_bnd_val(b: Val, rhs: Val, bnd: Val, funs: Val, effctx: Val) 
 }
 
 /// Verifies every effect variable in `evars` is declared in `effdecl-set` on `curfn`, raising a capability error if missing.
-pub fn xa_fncap_chk_evars_decl(evars: Val, effdecl_set: Val, curfn: Val, what: Val) -> Val {
+// local
+fn xa_fncap_chk_evars_decl(evars: Val, effdecl_set: Val, curfn: Val, what: Val) -> Val {
     if evars.is_none() {
         true
     } else if ((!effdecl_set.is_none()) && al_truthy(&(xa_sb_has_p(head(evars), effdecl_set)))) {
@@ -1142,7 +1188,8 @@ pub fn xa_fncap_chk_evars_decl(evars: Val, effdecl_set: Val, curfn: Val, what: V
 }
 
 /// Formats a capability bitmask as `()`, `!cap`, or `(!c1 !c2 ...)` for effect error diagnostics.
-pub fn xa_fncap_fmt_mask_loop(cs: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_fmt_mask_loop(cs: Val, acc: Val) -> Val {
     if cs.is_none() {
         concat(acc, ")")
     } else {
@@ -1152,7 +1199,8 @@ pub fn xa_fncap_fmt_mask_loop(cs: Val, acc: Val) -> Val {
 }
 
 /// Formats a capability bitmask into readable surface syntax (`()`, `!io`, `(!io !fs)`).
-pub fn xa_fncap_fmt_mask(mask: Val) -> Val {
+// local
+fn xa_fncap_fmt_mask(mask: Val) -> Val {
     if (mask == 0) {
         "()"
     } else {
@@ -1264,13 +1312,15 @@ pub fn xa_fncap_is_inline_lam_p(x: Val) -> Val {
 
 /// Identifies parallel worker forms (`pmap`, `pmap-vec`, `pfold`, `__xa_future`, `__xa_par_run`) whose
 /// worker must be pure.
-pub fn xa_fncap_pure_worker_kind_p(kind: Val) -> Val {
+// local
+fn xa_fncap_pure_worker_kind_p(kind: Val) -> Val {
     ((kind == 2) || ((kind == 4) || ((kind == 5) || ((kind == 6) || (kind == 7)))))
 }
 
 /// Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
 /// functions (`stypes`) and recording user fns/lambdas for purity checks.
-pub fn xa_fncap_scan_pure_arg(targ: Val, kind: Val, bnd: Val, funs: Val, stypes: Val, st: Val, sr: Val) -> Val {
+// local
+fn xa_fncap_scan_pure_arg(targ: Val, kind: Val, bnd: Val, funs: Val, stypes: Val, st: Val, sr: Val) -> Val {
     if (symbolp(targ) && (xa_sb_has_p(targ.to_string(), bnd)).is_none()) {
         let tn = targ.to_string();
         if al_truthy(&(xa_sb_has_p(tn, funs))) {
@@ -1324,7 +1374,8 @@ pub fn xa_fncap_scan_pure_arg(targ: Val, kind: Val, bnd: Val, funs: Val, stypes:
 }
 
 /// Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity.
-pub fn xa_fncap_scan_par_vec(elems: Val, kind: Val, bnd: Val, funs: Val, stypes: Val, st: Val, sr: Val) -> Val {
+// local
+fn xa_fncap_scan_par_vec(elems: Val, kind: Val, bnd: Val, funs: Val, stypes: Val, st: Val, sr: Val) -> Val {
     if elems.is_none() {
         cons(st, sr)
     } else {
@@ -1335,7 +1386,8 @@ pub fn xa_fncap_scan_par_vec(elems: Val, kind: Val, bnd: Val, funs: Val, stypes:
 
 /// Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
 /// for caps, indirection, and worker purity.
-pub fn xa_fncap_scan_ho(kind: Val, args: Val, bnd: Val, rem: Val, funs: Val, st: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_scan_ho(kind: Val, args: Val, bnd: Val, rem: Val, funs: Val, st: Val, effctx: Val) -> Val {
     let st0 = xa_fncap_st_cap(st, xa_fncap_ho_req(kind));
     let nbd = xa_fncap_noret(bnd, effctx);
     if pairp(args).is_none() {
@@ -1431,7 +1483,8 @@ pub fn xa_fncap_scan_ho(kind: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
 
 /// Checks direct call arguments against a callee's effect-annotated parameters, expanding an inline
 /// container constructor in an effect-checked position first so its elements are checked one by one.
-pub fn xa_fncap_scan_eff_args(callee: Val, args: Val, idx: Val, eps: Val, bnd: Val, funs: Val, stypes: Val, notc: Val, st: Val, sr: Val) -> Val {
+// local
+fn xa_fncap_scan_eff_args(callee: Val, args: Val, idx: Val, eps: Val, bnd: Val, funs: Val, stypes: Val, notc: Val, st: Val, sr: Val) -> Val {
     let ex = xa_fncap_expand_eff_args(args, idx, eps, bnd, None, None, idx);
     xa_fncap_scan_eff_args_loop(callee, head(ex), idx, tail(ex), bnd, funs, stypes, notc, st, sr)
 }
@@ -1441,7 +1494,8 @@ pub fn xa_fncap_scan_eff_args(callee: Val, args: Val, idx: Val, eps: Val, bnd: V
 /// tail-recursive scan. The non-element parts of the constructor (a `put` receiver and key) follow the
 /// elements with no effect entry, so they are still scanned as ordinary arguments. Everything else is
 /// passed through unchanged.
-pub fn xa_fncap_expand_eff_args(args: Val, idx: Val, eps: Val, bnd: Val, aacc: Val, eacc: Val, nidx: Val) -> Val {
+// local
+fn xa_fncap_expand_eff_args(args: Val, idx: Val, eps: Val, bnd: Val, aacc: Val, eacc: Val, nidx: Val) -> Val {
     if args.is_none() {
         cons(reverse(aacc), eacc)
     } else {
@@ -1460,7 +1514,8 @@ pub fn xa_fncap_expand_eff_args(args: Val, idx: Val, eps: Val, bnd: Val, aacc: V
 }
 
 /// Worker of `xa-fncap-scan-eff-args` partitioning already-expanded call arguments into `targs` vs normal
-pub fn xa_fncap_scan_eff_args_loop(callee: Val, args: Val, idx: Val, eps: Val, bnd: Val, funs: Val, stypes: Val, notc: Val, st: Val, sr: Val) -> Val {
+// local
+fn xa_fncap_scan_eff_args_loop(callee: Val, args: Val, idx: Val, eps: Val, bnd: Val, funs: Val, stypes: Val, notc: Val, st: Val, sr: Val) -> Val {
     if args.is_none() {
         cons(st, sr)
     } else {
@@ -1522,7 +1577,8 @@ pub fn xa_fncap_scan_eff_args_loop(callee: Val, args: Val, idx: Val, eps: Val, b
 /// Classifies an inline container constructor argument whose elements land in a parameter whose element
 /// type carries the callee's effect: `1` for a `list`/`vec` literal (every argument is an element), `2` for
 /// a `put`/`map-put` insertion (only the value is), `0` for anything else.
-pub fn xa_fncap_cont_kind(a: Val, bnd: Val) -> Val {
+// local
+fn xa_fncap_cont_kind(a: Val, bnd: Val) -> Val {
     if (pairp(a).is_none() ||
         symbolp(head(a)).is_none() ||
         xa_asm_proper_list_p(a).is_none() ||
@@ -1544,12 +1600,14 @@ pub fn xa_fncap_cont_kind(a: Val, bnd: Val) -> Val {
 /// Recognizes an inline container constructor argument (`(list ...)`, `(vec ...)`, `#(...)`,
 /// `(put m k v)`) whose elements land in a parameter whose element type carries the callee's effect, so
 /// each element is checked against that effect instead of counting as an unconstrained escape.
-pub fn xa_fncap_container_ctor_p(a: Val, bnd: Val) -> Val {
+// local
+fn xa_fncap_container_ctor_p(a: Val, bnd: Val) -> Val {
     (xa_fncap_cont_kind(a, bnd) > 0)
 }
 
 /// Tags each argument of a `list`/`vec` literal as an element candidate for `xa-fncap-cont-split-loop`.
-pub fn xa_fncap_cont_items(xs: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_cont_items(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         reverse(acc)
     } else {
@@ -1561,7 +1619,8 @@ pub fn xa_fncap_cont_items(xs: Val, acc: Val) -> Val {
 /// candidate becomes an element unless it is itself a container, in which case its own parts are queued.
 /// `n` bounds the work so a pathological literal cannot blow up the scan; exceeding it gives up (`nil`),
 /// which leaves the argument opaque exactly as before this expansion existed.
-pub fn xa_fncap_cont_split_loop(stk: Val, bnd: Val, elems: Val, others: Val, n: Val) -> Val {
+// local
+fn xa_fncap_cont_split_loop(stk: Val, bnd: Val, elems: Val, others: Val, n: Val) -> Val {
     if stk.is_none() {
         cons(reverse(elems), reverse(others))
     } else if (n > 512) {
@@ -1588,7 +1647,8 @@ pub fn xa_fncap_cont_split_loop(stk: Val, bnd: Val, elems: Val, others: Val, n: 
 /// element effect and the remaining sub-expressions that stay ordinary arguments, flattening nested
 /// containers so `(list (list io-fn))` and `(put (make-map) "k" io-fn)` are checked element by element.
 /// Returns `(elems . others)`, or `nil` when the argument is not a container constructor.
-pub fn xa_fncap_cont_split(a: Val, bnd: Val) -> Val {
+// local
+fn xa_fncap_cont_split(a: Val, bnd: Val) -> Val {
     if (xa_fncap_container_ctor_p(a, bnd)).is_none() {
         None
     } else {
@@ -1599,7 +1659,8 @@ pub fn xa_fncap_cont_split(a: Val, bnd: Val) -> Val {
 /// Prepends onto `acc` a positional effect entry for EVERY element of a container constructor, each
 /// carrying the element effect `pe` of the parameter the container flows into, tagged `"cont"` so the
 /// module-wide laundering check can tell a closure built into a container from one passed directly.
-pub fn xa_fncap_all_eff_eps(xs: Val, idx: Val, pe: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_all_eff_eps(xs: Val, idx: Val, pe: Val, acc: Val) -> Val {
     if xs.is_none() {
         acc
     } else {
@@ -1609,7 +1670,8 @@ pub fn xa_fncap_all_eff_eps(xs: Val, idx: Val, pe: Val, acc: Val) -> Val {
 
 /// Returns `(name . eps)` when the target of a `funcall`/`apply`/`spawn` is an unshadowed user function with
 /// effect-typed callback parameters (whose arguments must be checked like a direct call's), else `nil`.
-pub fn xa_fncap_cb_target(args: Val, bnd: Val, funs: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_cb_target(args: Val, bnd: Val, funs: Val, stypes: Val) -> Val {
     if (pairp(args) &&
         symbolp(head(args)) &&
         (!head(args).is_none()) &&
@@ -1632,7 +1694,8 @@ pub fn xa_fncap_cb_target(args: Val, bnd: Val, funs: Val, stypes: Val) -> Val {
 
 /// Records an unchecked dynamic (`'dyn`, plus `ind`) argument for every effect-typed parameter at index >= `from`
 /// (the ones an `apply`/`spawn` feeds from a runtime list).
-pub fn xa_fncap_dyn_eff_params(callee: Val, eps: Val, from: Val, st: Val) -> Val {
+// local
+fn xa_fncap_dyn_eff_params(callee: Val, eps: Val, from: Val, st: Val) -> Val {
     if eps.is_none() {
         st
     } else if (head(head(eps)) >= from) {
@@ -1645,7 +1708,8 @@ pub fn xa_fncap_dyn_eff_params(callee: Val, eps: Val, from: Val, st: Val) -> Val
 
 /// Scans `(funcall F a ...)`, `(apply F a ... xs)` or `(spawn F xs)` for a user function F with effect-typed
 /// callback parameters: positional arguments get the direct-call typed-effect checks, list-fed ones count as `'dyn`.
-pub fn xa_fncap_scan_ho_cb(bn: Val, cbt: Val, args: Val, bnd: Val, rem: Val, funs: Val, st: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_scan_ho_cb(bn: Val, cbt: Val, args: Val, bnd: Val, rem: Val, funs: Val, st: Val, effctx: Val) -> Val {
     let tn = head(cbt);
     let eps = tail(cbt);
     let rest = tail(args);
@@ -1665,7 +1729,8 @@ pub fn xa_fncap_scan_ho_cb(bn: Val, cbt: Val, args: Val, bnd: Val, rem: Val, fun
 
 /// Pushes only compound expressions and symbols from `xs` paired with `bnd` onto the capability scan stack,
 /// skipping inert literals (numbers, strings, `nil`, `t`, floats).
-pub fn xa_fncap_push_exprs(bnd: Val, acc: Val, xs: Val) -> Val {
+// local
+fn xa_fncap_push_exprs(bnd: Val, acc: Val, xs: Val) -> Val {
     if xs.is_none() {
         acc
     } else {
@@ -1675,7 +1740,8 @@ pub fn xa_fncap_push_exprs(bnd: Val, acc: Val, xs: Val) -> Val {
 }
 
 /// Sets `hasu` bit 16 on capability scan state `st` when `nm` names a function with `!unique` parameters in `fidx`.
-pub fn xa_fncap_mark_uq_name(st: Val, nm: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_mark_uq_name(st: Val, nm: Val, effctx: Val) -> Val {
     let idx = xa_nth_safe(6, effctx);
     if (idx.is_none() || (idx.len() < 5)) {
         st
@@ -1695,7 +1761,8 @@ pub fn xa_fncap_mark_uq_name(st: Val, nm: Val, effctx: Val) -> Val {
 }
 
 /// True when any name in list `nms` matches an entry in string-keyed uniqueness table `up` `(exact-map . low-map)`.
-pub fn xa_fncap_names_in_up_p(nms: Val, up: Val) -> Val {
+// local
+fn xa_fncap_names_in_up_p(nms: Val, up: Val) -> Val {
     if nms.is_none() {
         None
     } else {
@@ -1711,7 +1778,8 @@ pub fn xa_fncap_names_in_up_p(nms: Val, up: Val) -> Val {
 }
 
 /// True when any typed-effect argument in `targs` (recursing into `'lamrec`) references a `!unique`-param function in `up`.
-pub fn xa_fncap_targs_in_up_p(stk: Val, up: Val) -> Val {
+// local
+fn xa_fncap_targs_in_up_p(stk: Val, up: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -1736,7 +1804,8 @@ pub fn xa_fncap_targs_in_up_p(stk: Val, up: Val) -> Val {
 }
 
 /// Builds a string-keyed `(exact-map . low-map)` of `!unique`-parameter function names from `utbl` for fused scanning.
-pub fn xa_fncap_build_upstr_loop(ks: Val, utbl: Val, em: Val, lm: Val) -> Val {
+// local
+fn xa_fncap_build_upstr_loop(ks: Val, utbl: Val, em: Val, lm: Val) -> Val {
     if ks.is_none() {
         if (em.len() == 0) {
             None
@@ -1770,7 +1839,8 @@ pub fn xa_fncap_build_upstr(utbl: Val) -> Val {
 
 /// True when capability summary `rec1` needs uniqueness checking (uses `with-arena`/`__xa_uniq`/unique lambda or
 /// references any `!unique`-parameter function via calls, escapes, parallel workers, or typed-effect args).
-pub fn xa_fncap_rec_needs_uq_p(rec1: Val, fidx: Val) -> Val {
+// local
+fn xa_fncap_rec_needs_uq_p(rec1: Val, fidx: Val) -> Val {
     let h = nth(9, rec1);
     if (!((h & 17) == 0)) {
         true
@@ -1790,7 +1860,8 @@ pub fn xa_fncap_rec_needs_uq_p(rec1: Val, fidx: Val) -> Val {
 
 /// Scans a non-special call form `(hn args...)`, validating `xa-try` thunk arity, higher-order calls,
 /// `extern-c` calls, local effect variables, and callee typed-effect arguments.
-pub fn xa_fncap_scan_call(hn: Val, args: Val, bnd: Val, rem: Val, funs: Val, st: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_scan_call(hn: Val, args: Val, bnd: Val, rem: Val, funs: Val, st: Val, effctx: Val) -> Val {
     let abnd = if ((xa_nth_safe(4, effctx)).is_none() || al_truthy(&(xa_fncap_ret_ctor_p(hn, bnd)))) {
         bnd
     } else {
@@ -1890,7 +1961,8 @@ pub fn xa_fncap_scan_call(hn: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
 }
 
 /// Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
-pub fn xa_fncap_sym_in_list_p(nm: Val, syms: Val) -> Val {
+// local
+fn xa_fncap_sym_in_list_p(nm: Val, syms: Val) -> Val {
     if syms.is_none() {
         None
     } else if (symbolp(head(syms)) && (head(syms).to_string() == nm)) {
@@ -1901,7 +1973,8 @@ pub fn xa_fncap_sym_in_list_p(nm: Val, syms: Val) -> Val {
 }
 
 /// Counts bindings in `bnds` whose bound variable name equals `nm` to detect duplicate parallel `let` binders.
-pub fn xa_fncap_dup_bnd_p(nm: Val, bnds: Val, cnt: Val) -> Val {
+// local
+fn xa_fncap_dup_bnd_p(nm: Val, bnds: Val, cnt: Val) -> Val {
     if pairp(bnds).is_none() {
         (cnt > 1)
     } else if (pairp(head(bnds)) &&
@@ -1914,7 +1987,8 @@ pub fn xa_fncap_dup_bnd_p(nm: Val, bnds: Val, cnt: Val) -> Val {
 }
 
 /// Tests whether any parameter spec in a lambda's `rawps` carries an explicit `(fn ... eff)` effect annotation.
-pub fn xa_fncap_lam_has_eff_param_p(rawps: Val) -> Val {
+// local
+fn xa_fncap_lam_has_eff_param_p(rawps: Val) -> Val {
     if pairp(rawps).is_none() {
         None
     } else if (pairp(head(rawps)) &&
@@ -1927,7 +2001,8 @@ pub fn xa_fncap_lam_has_eff_param_p(rawps: Val) -> Val {
 }
 
 /// Pushes every RHS of a `let` binding list onto the direct-call escape-check stack, returning `'bad` on malformed entries.
-pub fn xa_fncap_direct_push_let_rhss(bnds: Val, in_lam: Val, stk: Val) -> Val {
+// local
+fn xa_fncap_direct_push_let_rhss(bnds: Val, in_lam: Val, stk: Val) -> Val {
     if bnds.is_none() {
         stk
     } else if pairp(bnds).is_none() {
@@ -1943,7 +2018,8 @@ pub fn xa_fncap_direct_push_let_rhss(bnds: Val, in_lam: Val, stk: Val) -> Val {
 }
 
 /// Checks whether any binding in a `let` binding list shadows `nm`, returning `'bad` on malformed binding lists.
-pub fn xa_fncap_direct_let_shadows_p(bnds: Val, nm: Val) -> Val {
+// local
+fn xa_fncap_direct_let_shadows_p(bnds: Val, nm: Val) -> Val {
     if bnds.is_none() {
         None
     } else if pairp(bnds).is_none() {
@@ -1958,7 +2034,8 @@ pub fn xa_fncap_direct_let_shadows_p(bnds: Val, nm: Val) -> Val {
 }
 
 /// Sequentially pushes `let*` RHSs (and `body` if `nm` is never shadowed) onto the direct-call escape-check stack.
-pub fn xa_fncap_direct_push_letstar(bnds: Val, body: Val, nm: Val, in_lam: Val, stk: Val) -> Val {
+// local
+fn xa_fncap_direct_push_letstar(bnds: Val, body: Val, nm: Val, in_lam: Val, stk: Val) -> Val {
     if bnds.is_none() {
         xa_push_exprs_with(in_lam, stk, body)
     } else if pairp(bnds).is_none() {
@@ -1979,7 +2056,8 @@ pub fn xa_fncap_direct_push_letstar(bnds: Val, body: Val, nm: Val, in_lam: Val, 
 }
 
 /// Pushes all `cond` clause expressions onto the direct-call escape-check stack, returning `'bad` on malformed clauses.
-pub fn xa_fncap_direct_push_cond(cls: Val, in_lam: Val, stk: Val) -> Val {
+// local
+fn xa_fncap_direct_push_cond(cls: Val, in_lam: Val, stk: Val) -> Val {
     if cls.is_none() {
         stk
     } else if (pairp(cls).is_none() ||
@@ -1992,7 +2070,8 @@ pub fn xa_fncap_direct_push_cond(cls: Val, in_lam: Val, stk: Val) -> Val {
 }
 
 /// Pushes all `case` clause bodies (skipping key datums) onto the direct-call escape-check stack, returning `'bad` on malformed clauses.
-pub fn xa_fncap_direct_push_case(cls: Val, in_lam: Val, stk: Val) -> Val {
+// local
+fn xa_fncap_direct_push_case(cls: Val, in_lam: Val, stk: Val) -> Val {
     if cls.is_none() {
         stk
     } else if (pairp(cls).is_none() ||
@@ -2006,7 +2085,8 @@ pub fn xa_fncap_direct_push_case(cls: Val, in_lam: Val, stk: Val) -> Val {
 
 /// Explicit-stack escape verifier proving local binding `nm` is never mutated, never captured by any nested `lambda`,
 /// and never referenced outside direct same-level call head position `(nm arg ...)`.
-pub fn xa_fncap_var_direct_loop(stk: Val, nm: Val) -> Val {
+// local
+fn xa_fncap_var_direct_loop(stk: Val, nm: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -2139,7 +2219,8 @@ pub fn xa_fncap_var_direct_loop(stk: Val, nm: Val) -> Val {
 /// Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 /// the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 /// scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
-pub fn xa_fncap_scan_let_bnds(bnds: Val, allb: Val, body: Val, obnd: Val, nbnd: Val, funs: Val, st: Val, stk: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_scan_let_bnds(bnds: Val, allb: Val, body: Val, obnd: Val, nbnd: Val, funs: Val, st: Val, stk: Val, effctx: Val) -> Val {
     if pairp(bnds).is_none() {
         vec![nbnd, st, stk]
     } else {
@@ -2182,7 +2263,8 @@ pub fn xa_fncap_scan_let_bnds(bnds: Val, allb: Val, body: Val, obnd: Val, nbnd: 
 
 /// Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 /// into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
-pub fn xa_fncap_scan_letstar_bnds(bnds: Val, body: Val, cbnd: Val, funs: Val, st: Val, stk: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_scan_letstar_bnds(bnds: Val, body: Val, cbnd: Val, funs: Val, st: Val, stk: Val, effctx: Val) -> Val {
     if pairp(bnds).is_none() {
         vec![cbnd, st, stk]
     } else {
@@ -2227,7 +2309,8 @@ pub fn xa_fncap_scan_letstar_bnds(bnds: Val, body: Val, cbnd: Val, funs: Val, st
 }
 
 /// Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
-pub fn xa_fncap_push_seq(bnd: Val, stk: Val, exprs: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_push_seq(bnd: Val, stk: Val, exprs: Val, effctx: Val) -> Val {
     if ((xa_nth_safe(4, effctx)).is_none() || al_truthy(&(xa_sb_has_p(" ?noret", bnd)))) {
         xa_push_exprs_with(bnd, stk, exprs)
     } else {
@@ -2237,7 +2320,8 @@ pub fn xa_fncap_push_seq(bnd: Val, stk: Val, exprs: Val, effctx: Val) -> Val {
 
 /// Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
 /// non-final body expressions are marked outside return position (`?noret`).
-pub fn xa_fncap_push_cond_ret(cls: Val, bnd: Val, stk: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_push_cond_ret(cls: Val, bnd: Val, stk: Val, effctx: Val) -> Val {
     if pairp(cls).is_none() {
         stk
     } else {
@@ -2256,7 +2340,8 @@ pub fn xa_fncap_push_cond_ret(cls: Val, bnd: Val, stk: Val, effctx: Val) -> Val 
 }
 
 /// Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
-pub fn xa_fncap_push_case_ret(cls: Val, bnd: Val, stk: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_push_case_ret(cls: Val, bnd: Val, stk: Val, effctx: Val) -> Val {
     if pairp(cls).is_none() {
         stk
     } else {
@@ -2267,7 +2352,8 @@ pub fn xa_fncap_push_case_ret(cls: Val, bnd: Val, stk: Val, effctx: Val) -> Val 
 }
 
 /// Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
-pub fn xa_fncap_push_if_ret(args: Val, bnd: Val, stk: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_push_if_ret(args: Val, bnd: Val, stk: Val, effctx: Val) -> Val {
     if pairp(args).is_none() {
         stk
     } else {
@@ -2289,7 +2375,8 @@ pub fn xa_fncap_push_if_ret(args: Val, bnd: Val, stk: Val, effctx: Val) -> Val {
 }
 
 /// Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
-pub fn xa_fncap_values_comps(rawret: Val) -> Val {
+// local
+fn xa_fncap_values_comps(rawret: Val) -> Val {
     if (pairp(rawret) &&
         al_truthy(&(xa_asm_proper_list_p(rawret))) &&
         symbolp(head(rawret)) &&
@@ -2303,7 +2390,8 @@ pub fn xa_fncap_values_comps(rawret: Val) -> Val {
 /// Pushes the operands of a `(values ...)`, keeping return-position status only on the components whose
 /// declared return-type slot publishes an effect variable. C2 hid an effectful callback in the `(vec any)`
 /// component of a `(values (Box !e) (vec any))` return, which publishes none and must not be covered.
-pub fn xa_fncap_push_values_loop(args: Val, idx: Val, comps: Val, bnd: Val, nbnd: Val, stk: Val) -> Val {
+// local
+fn xa_fncap_push_values_loop(args: Val, idx: Val, comps: Val, bnd: Val, nbnd: Val, stk: Val) -> Val {
     if pairp(args).is_none() {
         stk
     } else {
@@ -2318,7 +2406,8 @@ pub fn xa_fncap_push_values_loop(args: Val, idx: Val, comps: Val, bnd: Val, nbnd
 }
 
 /// Entry point of `xa-fncap-push-values-loop`, skipped when the function publishes no effect variable at all.
-pub fn xa_fncap_push_values(args: Val, bnd: Val, rem: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_push_values(args: Val, bnd: Val, rem: Val, effctx: Val) -> Val {
     if (xa_nth_safe(4, effctx)).is_none() {
         xa_push_exprs_with(bnd, rem, args)
     } else {
@@ -2504,7 +2593,8 @@ pub fn xa_fncap_scan_loop(stk: Val, funs: Val, st: Val, effctx: Val) -> Val {
 }
 
 /// Extracts `'lam` payload `(nbnd lbody)` entries from `targs` onto `acc` for transitive worklist scanning.
-pub fn xa_fncap_targs_lams(targs: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_targs_lams(targs: Val, acc: Val) -> Val {
     if targs.is_none() {
         acc
     } else {
@@ -2515,7 +2605,8 @@ pub fn xa_fncap_targs_lams(targs: Val, acc: Val) -> Val {
 
 /// Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
 /// a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
-pub fn xa_fncap_escbis_mask(escbis: Val, stypes: Val, mask: Val) -> Val {
+// local
+fn xa_fncap_escbis_mask(escbis: Val, stypes: Val, mask: Val) -> Val {
     if escbis.is_none() {
         mask
     } else {
@@ -2547,7 +2638,8 @@ pub fn xa_fncap_analyze_lam_work(work: Val, funs: Val, caps: Val, ind: Val, effe
 /// Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records that keep slot 5, the
 /// container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
 /// and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
-pub fn xa_fncap_analyze_targs_loop(todo: Val, funs: Val, effctx: Val, ind: Val, effesc: Val, escfns: Val, pmapfns: Val, pmaplams: Val, escbis: Val, hasu: Val, esclams: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_analyze_targs_loop(todo: Val, funs: Val, effctx: Val, ind: Val, effesc: Val, escfns: Val, pmapfns: Val, pmaplams: Val, escbis: Val, hasu: Val, esclams: Val, acc: Val) -> Val {
     if todo.is_none() {
         vec![ind, pmapfns, pmaplams, hasu, reverse(acc), effesc, escfns, escbis, esclams]
     } else {
@@ -2566,7 +2658,8 @@ pub fn xa_fncap_analyze_targs_loop(todo: Val, funs: Val, effctx: Val, ind: Val, 
 
 /// Analyzes a list of captured lambdas individually (including nested typed-effect call args) and aggregates
 /// their combined capabilities, dependencies, uniqueness flags, and analyzed typed-effect arguments.
-pub fn xa_fncap_analyze_lams(lams: Val, funs: Val, caps: Val, ind: Val, callist: Val, escfns: Val, pmapfns: Val, pmaplams: Val, hasu: Val, targs: Val, effctx: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_analyze_lams(lams: Val, funs: Val, caps: Val, ind: Val, callist: Val, escfns: Val, pmapfns: Val, pmaplams: Val, hasu: Val, targs: Val, effctx: Val, acc: Val) -> Val {
     if lams.is_none() {
         vec![caps, ind, callist, escfns, pmapfns, pmaplams, hasu, reverse(acc), targs]
     } else {
@@ -2612,7 +2705,8 @@ pub fn xa_fncap_has_unknown_ext_p(deps: Val, funs: Val, globs: Val) -> Val {
 
 /// Transitively analyzes nested parallel-worker lambdas discovered inside outer parallel workers,
 /// preserving all nested typed-effect arguments for capability propagation and checking.
-pub fn xa_fncap_collect_plams_loop(todo: Val, funs: Val, ind: Val, pmapfns: Val, pelams: Val, hasu: Val, ptargs: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_collect_plams_loop(todo: Val, funs: Val, ind: Val, pmapfns: Val, pelams: Val, hasu: Val, ptargs: Val, effctx: Val) -> Val {
     if todo.is_none() {
         vec![ind, pmapfns, pelams, hasu, ptargs]
     } else {
@@ -2624,7 +2718,8 @@ pub fn xa_fncap_collect_plams_loop(todo: Val, funs: Val, ind: Val, pmapfns: Val,
 /// Pushes a function body onto the scan stack, marking every form but the last as outside return position:
 /// only the value the function actually returns is published by its declared return type, so a callback
 /// escaping into an earlier statement is not covered by the return type's effect variables.
-pub fn xa_fncap_push_body_loop(bnd: Val, nbnd: Val, exprs: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_push_body_loop(bnd: Val, nbnd: Val, exprs: Val, acc: Val) -> Val {
     if pairp(exprs).is_none() {
         acc
     } else if pairp(tail(exprs)).is_none() {
@@ -2636,7 +2731,8 @@ pub fn xa_fncap_push_body_loop(bnd: Val, nbnd: Val, exprs: Val, acc: Val) -> Val
 
 /// Entry point of `xa-fncap-push-body-loop`, skipped entirely when the function publishes no effect
 /// variable in its return type (then no escape is ever covered and the marker would only cost work).
-pub fn xa_fncap_push_body(bnd: Val, exprs: Val, effctx: Val) -> Val {
+// local
+fn xa_fncap_push_body(bnd: Val, exprs: Val, effctx: Val) -> Val {
     if (xa_nth_safe(4, effctx)).is_none() {
         xa_push_exprs_with(bnd, None, exprs)
     } else {
@@ -2714,7 +2810,8 @@ pub fn xa_fncap_rawt_evars(stk: Val, acc: Val) -> Val {
 }
 
 /// Early-out predicate testing whether a raw type expression tree contains any `!e` effect variable token.
-pub fn xa_fncap_rawt_has_evar_p(stk: Val) -> Val {
+// local
+fn xa_fncap_rawt_has_evar_p(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -2735,7 +2832,8 @@ pub fn xa_fncap_rawt_has_evar_p(stk: Val) -> Val {
 }
 
 /// True when any element of a raw parameter type list is a compound list (only compound types can carry `(fn ... eff)`).
-pub fn xa_fncap_rawps_has_pair_p(ps: Val) -> Val {
+// local
+fn xa_fncap_rawps_has_pair_p(ps: Val) -> Val {
     if ps.is_none() {
         None
     } else if pairp(head(ps)) {
@@ -2746,7 +2844,8 @@ pub fn xa_fncap_rawps_has_pair_p(ps: Val) -> Val {
 }
 
 /// Single pass over `stypes` keys indexing `" ?gfn:"` and `" ?fneffdecl:"` entries and detecting return-effect polymorphism.
-pub fn xa_fncap_index_stypes(ks: Val, stypes: Val, gfn: Val, fneff: Val, retp: Val) -> Val {
+// local
+fn xa_fncap_index_stypes(ks: Val, stypes: Val, gfn: Val, fneff: Val, retp: Val) -> Val {
     if ks.is_none() {
         vec![gfn, fneff, retp]
     } else {
@@ -2770,7 +2869,8 @@ pub fn xa_fncap_index_stypes(ks: Val, stypes: Val, gfn: Val, fneff: Val, retp: V
 }
 
 /// Precomputes effect-annotated parameter lists for every function in `gfn` that declares compound parameter types.
-pub fn xa_fncap_build_epm(ks: Val, gfn: Val, fneff: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_build_epm(ks: Val, gfn: Val, fneff: Val, acc: Val) -> Val {
     if ks.is_none() {
         acc
     } else {
@@ -2809,7 +2909,8 @@ pub fn xa_fncap_build_idx(stypes: Val, upstr: Val) -> Val {
 }
 
 /// Scans one function into `(rec1 . has5-p)`, or `nil` for extern/bodyless declarations, using precomputed `fidx`.
-pub fn xa_fncap_init_one(fn_: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val) -> Val {
+// local
+fn xa_fncap_init_one(fn_: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val) -> Val {
     let frec = xa_sb_get_val(fn_, funs);
     if (frec.is_none() || (nth(3, frec)).is_none()) {
         None
@@ -2858,7 +2959,8 @@ pub fn xa_fncap_init_one(fn_: Val, fncaps: Val, funs: Val, globs: Val, stypes: V
 }
 
 /// True when a scanned function summary may need post-typecheck let/lambda annotation stripping.
-pub fn xa_fncap_rec_needs_la_p(rec1: Val, has5: Val) -> Val {
+// local
+fn xa_fncap_rec_needs_la_p(rec1: Val, has5: Val) -> Val {
     if al_truthy(&(has5)) {
         has5
     } else {
@@ -2873,7 +2975,8 @@ pub fn xa_fncap_rec_needs_la_p(rec1: Val, has5: Val) -> Val {
 }
 
 /// Sequential capability-summary scanner over `names`, collecting `tbl`, `depnames`, `hasu`, and per-feature function sets.
-pub fn xa_fncap_init_info_seq(names: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val, tbl: Val, depnames: Val, hasu: Val, uqfns: Val, lafns: Val, sqfns: Val) -> Val {
+// local
+fn xa_fncap_init_info_seq(names: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val, tbl: Val, depnames: Val, hasu: Val, uqfns: Val, lafns: Val, sqfns: Val) -> Val {
     if names.is_none() {
         vec![tbl, reverse(depnames), hasu, uqfns, reverse(lafns), reverse(sqfns)]
     } else {
@@ -2903,7 +3006,8 @@ pub fn xa_fncap_init_info_seq(names: Val, fncaps: Val, funs: Val, globs: Val, st
 }
 
 /// Worker loop scanning one slice of function names into IPC-safe `(fn rec1 has5)` or `('deep . fn)` entries.
-pub fn xa_fncap_init_chunk_loop(names: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_init_chunk_loop(names: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val, acc: Val) -> Val {
     if names.is_none() {
         reverse(acc)
     } else {
@@ -2927,12 +3031,14 @@ pub fn xa_fncap_init_chunk_loop(names: Val, fncaps: Val, funs: Val, globs: Val, 
 }
 
 /// `pmap-vec` worker entry scanning one slice of functions for `xa-fncap-init-info-par`.
-pub fn xa_fncap_init_chunk_worker(task: Val) -> Val {
+// local
+fn xa_fncap_init_chunk_worker(task: Val) -> Val {
     xa_fncap_init_chunk_loop(al_at(task, 0), al_at(task, 1), al_at(task, 2), al_at(task, 3), al_at(task, 4), al_at(task, 5), al_at(task, 6), None)
 }
 
 /// Builds the vector of chunk tasks for parallel `xa-fncap-init-info-par`.
-pub fn xa_fncap_mk_init_tasks(chunks: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_mk_init_tasks(chunks: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val, acc: Val) -> Val {
     if chunks.is_none() {
         xa_air_list_to_vec(reverse(acc))
     } else {
@@ -2941,7 +3047,8 @@ pub fn xa_fncap_mk_init_tasks(chunks: Val, fncaps: Val, funs: Val, globs: Val, s
 }
 
 /// Merges one chunk's `(fn rec1 has5)` / `('deep . fn)` records into the capability summary tables in exact order.
-pub fn xa_fncap_merge_init_items(items: Val, tbl: Val, depnames: Val, hasu: Val, uqfns: Val, lafns: Val, sqfns: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val) -> Val {
+// local
+fn xa_fncap_merge_init_items(items: Val, tbl: Val, depnames: Val, hasu: Val, uqfns: Val, lafns: Val, sqfns: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val) -> Val {
     if items.is_none() {
         vec![tbl, depnames, hasu, uqfns, lafns, sqfns]
     } else {
@@ -2988,7 +3095,8 @@ pub fn xa_fncap_merge_init_items(items: Val, tbl: Val, depnames: Val, hasu: Val,
 }
 
 /// Merges all parallel chunk vectors from `xa-fncap-init-info-par` in exact chunk order.
-pub fn xa_fncap_merge_init_vec(res_vec: Val, idx: Val, n: Val, tbl: Val, depnames: Val, hasu: Val, uqfns: Val, lafns: Val, sqfns: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val) -> Val {
+// local
+fn xa_fncap_merge_init_vec(res_vec: Val, idx: Val, n: Val, tbl: Val, depnames: Val, hasu: Val, uqfns: Val, lafns: Val, sqfns: Val, fncaps: Val, funs: Val, globs: Val, stypes: Val, notc: Val, fidx: Val) -> Val {
     if (idx >= n) {
         vec![tbl, reverse(depnames), hasu, uqfns, reverse(lafns), reverse(sqfns)]
     } else {
@@ -3033,7 +3141,8 @@ pub fn xa_fncap_merge_deps(deps: Val, info: Val, globs: Val, mask: Val) -> Val {
 }
 
 /// Explicit-worklist helper computing the transitive capability bitmask of analyzed typed-effect arguments.
-pub fn xa_fncap_targ_mask_work(stk: Val, info: Val, globs: Val, stypes: Val, acc: Val) -> Val {
+// local
+fn xa_fncap_targ_mask_work(stk: Val, info: Val, globs: Val, stypes: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -3077,7 +3186,8 @@ pub fn xa_fncap_targs_has_dyn_p(stk: Val) -> Val {
 }
 
 /// Explicit-worklist predicate testing whether any typed-effect arg invokes a polymorphic effect var, effect-poly fn, or dynamic call (`ind`).
-pub fn xa_fncap_targs_has_poly_or_ind_p(stk: Val, funs: Val, info: Val, globs: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_targs_has_poly_or_ind_p(stk: Val, funs: Val, info: Val, globs: Val, stypes: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -3218,7 +3328,8 @@ pub fn xa_fncap_targs_cont_ee_p(targs: Val, encl: Val, funs: Val, info: Val, glo
 /// `(acr-child-spec id start)` does passing `start` on to `make-ChildSpec`. The callable then leaves `encl` only
 /// with a value whose type names those variables, so every caller instantiating them with an effectful callable
 /// is itself marked by `xa-fncap-targs-cont-ee-p`, the same rule that lets `encl` return such a value at all.
-pub fn xa_fncap_targ_repub_p(ta: Val, encl: Val, funs: Val, info: Val, globs: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_targ_repub_p(ta: Val, encl: Val, funs: Val, info: Val, globs: Val, stypes: Val) -> Val {
     let kind = nth(3, ta);
     let aval = nth(4, ta);
     let evs = (if al_eq(kind, sym("peff")) { nth(2, aval) } else { (if (al_eq(kind, sym("lamrec")) &&
@@ -3239,7 +3350,8 @@ pub fn xa_fncap_targ_repub_p(ta: Val, encl: Val, funs: Val, info: Val, globs: Va
 
 /// True when `callee`'s declared return type mentions one of the effect variables `evs` that a typed-effect
 /// parameter of it carries, so a callable passed at that parameter may be returned or built into the result.
-pub fn xa_fncap_ret_pubs_evars_p(callee: Val, evs: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_ret_pubs_evars_p(callee: Val, evs: Val, stypes: Val) -> Val {
     if (evs.is_none() || stypes.is_none()) {
         None
     } else {
@@ -3268,7 +3380,8 @@ pub fn xa_fncap_any_cont_ee_p(names: Val, funs: Val, info: Val, globs: Val, styp
 }
 
 /// Runs one inter-procedural capability propagation sweep across functions with dependencies or polymorphic effect calls.
-pub fn xa_fncap_fp_step(names: Val, fncaps: Val, info: Val, globs: Val, stypes: Val, changed: Val) -> Val {
+// local
+fn xa_fncap_fp_step(names: Val, fncaps: Val, info: Val, globs: Val, stypes: Val, changed: Val) -> Val {
     if names.is_none() {
         cons(changed, info)
     } else {
@@ -3317,7 +3430,8 @@ pub fn xa_fncap_fp_loop(names: Val, fncaps: Val, info: Val, globs: Val, stypes: 
 }
 
 /// Verifies every capability declared on a function (other than `!dyn`) is permitted by the module's `--caps` allowlist.
-pub fn xa_fncap_chk_decl_allowed(fn_: Val, dcaps: Val, allowed: Val) -> Val {
+// local
+fn xa_fncap_chk_decl_allowed(fn_: Val, dcaps: Val, allowed: Val) -> Val {
     if dcaps.is_none() {
         true
     } else {
@@ -3331,7 +3445,8 @@ pub fn xa_fncap_chk_decl_allowed(fn_: Val, dcaps: Val, allowed: Val) -> Val {
 }
 
 /// Verifies every transitively required capability is declared on the function (enforcing pure-by-default semantics).
-pub fn xa_fncap_chk_inf_caps(fn_: Val, icaps: Val, deffcaps: Val, hasdecl: Val, rawstr: Val) -> Val {
+// local
+fn xa_fncap_chk_inf_caps(fn_: Val, icaps: Val, deffcaps: Val, hasdecl: Val, rawstr: Val) -> Val {
     if icaps.is_none() {
         true
     } else {
@@ -3419,7 +3534,8 @@ pub fn xa_fncap_check_pmapfns(fn_: Val, pmapfns: Val, funs: Val, info: Val, glob
 }
 
 /// Tests whether any dependency of a lambda is effectful, unknown-extern, or (when `chk-dyn`) carries `!dyn`.
-pub fn xa_fncap_any_dep_eff_p(deps: Val, funs: Val, info: Val, globs: Val, chk_dyn: Val, fncaps: Val) -> Val {
+// local
+fn xa_fncap_any_dep_eff_p(deps: Val, funs: Val, info: Val, globs: Val, chk_dyn: Val, fncaps: Val) -> Val {
     if deps.is_none() {
         None
     } else {
@@ -3437,7 +3553,8 @@ pub fn xa_fncap_any_dep_eff_p(deps: Val, funs: Val, info: Val, globs: Val, chk_d
 /// Explicit-worklist predicate testing whether any typed-effect arg inside an escaping or worker lambda
 /// invokes a polymorphic effect var or passes an unknown external function (excluding plain `'dyn` indirection,
 /// which already sets `ind` and is enforced by pass 2 and `xa-fncap-check-pmap-ind`).
-pub fn xa_fncap_targs_has_poly_or_unk_p(stk: Val, funs: Val, info: Val, globs: Val) -> Val {
+// local
+fn xa_fncap_targs_has_poly_or_unk_p(stk: Val, funs: Val, info: Val, globs: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -3511,7 +3628,8 @@ pub fn xa_fncap_check_pelams(fn_: Val, pelams: Val, funs: Val, info: Val, globs:
 /// Describes an escaping first-class value in the `!dyn` diagnostic: an effect-carrying parameter or
 /// binding recorded by `xa-fncap-st-escpv` reads as one (a struct field carrying both `!e` and a concrete
 /// effect is not a builtin), every other entry is an effectful builtin.
-pub fn xa_fncap_esc_what(nm: Val) -> Val {
+// local
+fn xa_fncap_esc_what(nm: Val) -> Val {
     if ((nm.len() > 5) &&
         ((&nm[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == " ?pv ")) {
         concat("effect-carrying value ", (&nm[5..nm.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
@@ -3652,7 +3770,8 @@ pub fn xa_fncap_pass1_loop(names: Val, fncaps: Val, funs: Val, info: Val, globs:
 
 /// Checks whether any parallel-worker lambda performs an indirect/dynamic closure call, directly or through a callee
 /// it calls (`xa-fncap-deps-poly-or-ind-p`).
-pub fn xa_fncap_pelams_ind_p(pelams: Val, info: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_pelams_ind_p(pelams: Val, info: Val, stypes: Val) -> Val {
     if pelams.is_none() {
         None
     } else if al_truthy(&(nth(1, head(pelams)))) {
@@ -3669,7 +3788,8 @@ pub fn xa_fncap_pelams_ind_p(pelams: Val, info: Val, stypes: Val) -> Val {
 /// effect-tracked dynamic call of its own (`ind` = `'tracked`), whose callback the type checker charges only to that
 /// callee's caller. Once effectful closures escape, either can run one inside the worker, which must stay pure. A
 /// callee with an untracked dynamic call is left to pass 2, which requires `!dyn` of it (and so purity checks reject it).
-pub fn xa_fncap_deps_poly_or_ind_p(deps: Val, info: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_deps_poly_or_ind_p(deps: Val, info: Val, stypes: Val) -> Val {
     if deps.is_none() {
         None
     } else if al_truthy(&(xa_fncap_dep_poly_or_ind_p(head(deps), info, stypes))) {
@@ -3680,7 +3800,8 @@ pub fn xa_fncap_deps_poly_or_ind_p(deps: Val, info: Val, stypes: Val) -> Val {
 }
 
 /// One callee of `xa-fncap-deps-poly-or-ind-p`.
-pub fn xa_fncap_dep_poly_or_ind_p(d: Val, info: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_dep_poly_or_ind_p(d: Val, info: Val, stypes: Val) -> Val {
     let irec = xa_sb_get_val(d, info);
     (
         ((!irec.is_none()) && al_eq(nth(1, irec), sym("tracked"))) ||
@@ -3691,7 +3812,8 @@ pub fn xa_fncap_dep_poly_or_ind_p(d: Val, info: Val, stypes: Val) -> Val {
 /// Checks whether any parallel-worker target function performs an indirect/dynamic or effect-polymorphic call, itself
 /// or through a direct callee (`xa-fncap-deps-poly-or-ind-p`); a worker with effect-typed callback parameters counts
 /// too, since its arguments (list elements, fold accumulators) are unchecked.
-pub fn xa_fncap_pmapfns_ind_p(pmapfns: Val, info: Val, stypes: Val) -> Val {
+// local
+fn xa_fncap_pmapfns_ind_p(pmapfns: Val, info: Val, stypes: Val) -> Val {
     if pmapfns.is_none() {
         None
     } else {

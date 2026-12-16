@@ -569,6 +569,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// inside the predicate. That is capture-avoiding in both directions: a binding inside the predicate that
 /// shadows the binder keeps its own meaning, and a predicate that mentions the target name reads the target it
 /// always meant, so no rename can turn a predicate into a tautology.
+// local
 [[nodiscard]] AlVal xa_ref_bind_pred(auto pred, auto bsym, auto to) {
   if (al_is_null(pred)) {
     return nullptr;
@@ -590,6 +591,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when `hd` heads a type expression rather than a predicate call, so `(map k (vec k))` is never read as a
 /// refinement of `map` and `(> p 0)` always is.
+// local
 [[nodiscard]] AlVal xa_ref_type_head_p(auto hd, auto tnames) {
   return al_and(
     al_is_sym(hd),
@@ -669,6 +671,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when `hd` can be the base of a refinement spec: a symbol naming an atomic type, a 0-arity declared type
 /// or another refinement alias, per the locked Wave-T12 refinement grammar (never a compound type expression).
+// local
 [[nodiscard]] AlVal xa_ref_base_ok_p(auto hd, auto tnames) {
   return al_and(
     al_is_sym(hd),
@@ -708,6 +711,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// type, or a type this unit declares with arity 0. Such a base can never head a type application, so a
 /// binder that merely shares a declared type's name (`(type Port (i64 p ...))`, whose own folded name is the
 /// binder, or a binder named after a sibling struct) is still a binder, not a type argument.
+// local
 [[nodiscard]] AlVal xa_ref_base_atomic_p(auto hd, auto tnames) {
   return al_and(
     al_is_sym(hd),
@@ -764,6 +768,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rejects a refinement spec whose binder is not a plain variable symbol, keeping a malformed alias or field
 /// from silently compiling as an unconstrained type.
+// local
 [[nodiscard]] AlVal xa_ref_chk_spec(auto kind, auto texpr, auto ctx) {
   if (al_equal(kind, int64_t{1})) {
     throw std::runtime_error(al_str(al_cat("Type error: refinement binder must be a variable symbol in ", al_cat(ctx, al_cat(": ", al_format_sexp(texpr))))));
@@ -796,6 +801,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Type parameters of a `(type (Name a) ...)` header as a lookup set, so a generic alias body never reads its own
 /// parameter as a refinement binder.
+// local
 [[nodiscard]] AlVal xa_ref_hdr_tpset(auto hdr) {
   return xa_str_list_to_avl(al_nth(int64_t{2}, xa_parse_type_hdr(hdr, "Type error")), nullptr);
 }
@@ -833,6 +839,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// a binding form the scan does not model included, has all of its arguments scanned as expressions, so an unmodelled
 /// binder fails closed as a free name instead of hiding a real free variable (a skipped `case` or `match` arm let
 /// `(case p ((0) t) (t (= p y)))` read the use site's `y`).
+// local
 [[nodiscard]] AlVal xa_ref_fv_opaque_head_p(auto s) {
   return xa_str_in(s, "quote", "__xa_vec_lit");
 }
@@ -846,6 +853,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a well-formed `,` or `,@` hole, `(unquote E)` or `(unquote-splicing E)`, of a quasiquote template.
+// local
 [[nodiscard]] AlVal xa_ref_qq_hole_p(auto x) {
   return al_and(
     al_is_pair(x),
@@ -872,6 +880,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Names that are values in their own right rather than references: `t`, `nil`, a keyword, an effect token.
+// local
 [[nodiscard]] AlVal xa_ref_fv_literal_sym_p(auto x) {
   return al_or(
     al_is_null(x),
@@ -894,6 +903,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Name bound by one `let` binding or `lambda` parameter entry (`x`, `(x e)`, `((x T) e)`, `(x T pred)`).
+// local
 [[nodiscard]] AlVal xa_ref_fv_bnd_name(auto b) {
   if (al_is_sym(b)) {
     return b;
@@ -922,6 +932,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes every initializer expression of a `let` binding list onto the scan worklist under scope `sc`.
+// local
 [[nodiscard]] AlVal xa_ref_fv_push_inits(auto bs, auto sc, auto stk) {
   if (al_is_null(al_is_pair(bs))) {
     return stk;
@@ -939,6 +950,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// earlier bindings introduce and no later one. Extending the scope with all of them upfront would let a
 /// later binding back-shadow a free name in an earlier initializer, so `(let* ((a y) (y 1)) (= p a))` read
 /// the use site's `y` while the scan called it bound.
+// local
 [[nodiscard]] AlVal xa_ref_fv_push_inits_seq(auto bs, auto sc, auto stk) {
   if (al_is_null(al_is_pair(bs))) {
     return stk;
@@ -956,6 +968,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Body forms of a `lambda`, skipping the parameter list and an optional `-> RetType` annotation, whose two
 /// tokens are types rather than expressions.
+// local
 [[nodiscard]] AlVal xa_ref_fv_lam_body(auto e) {
   const auto rest = al_tail(al_tail(e));
   if (al_is_pair(rest) && al_is_sym(al_head(rest)) && al_equal(xa_ref_low(al_head(rest)), "->")) {
@@ -1041,6 +1054,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Records call head `h` in the head set unless it names the binder, a name bound inside the predicate or a core
 /// special form, which no local binding can shadow (`(let ((or f)) (or a b))` still means the special form).
+// local
 [[nodiscard]] AlVal xa_ref_fv_add_head(auto h, auto bsym, auto sc, auto hs) {
   const auto s = xa_ref_low(h);
   if (al_equal(s, xa_ref_low(bsym)) ||
@@ -1056,6 +1070,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// inline refinement spec of a typed `let` / `let*` / `par-let` binder or `bind` / `mv-let` variable included: the
 /// lambda pass checks each where its binder is bound, so a free `y` in `(let (((a (i64 q (= q y))) p)) a)` read the use
 /// site's `y` (`xa-ref-fv-push-bnd-specs`).
+// local
 [[nodiscard]] AlVal xa_ref_fv_push_binder(auto e, auto sc, auto tn, auto rem) {
   const auto hs = xa_ref_low(al_head(e));
   const auto bs = xa_nth_safe(int64_t{1}, e);
@@ -1228,6 +1243,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-fv-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+// local
 [[nodiscard]] AlVal xa_ref_fv_push_leaves(auto ts, auto sc, auto tn, auto stk) {
   if (al_is_null(ts)) {
     return stk;
@@ -1295,6 +1311,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pushes the inline refinements of every `lambda` parameter: the third slot of `(x T pred)` and the predicates of an
 /// inline spec in the type slot.
+// local
 [[nodiscard]] AlVal xa_ref_fv_push_param_refs(auto ps, auto sc, auto tn, auto stk) {
   if (al_is_null(al_is_pair(ps))) {
     return stk;
@@ -1313,6 +1330,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer scope `sc`.
+// local
 [[nodiscard]] AlVal xa_ref_fv_push_pat_slots(auto slots, auto sc, auto tn, auto stk) {
   if (al_is_null(slots)) {
     return stk;
@@ -1336,6 +1354,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes record default expressions and inline type-pattern specs of `pat` under outer scope `sc`.
+// local
 [[nodiscard]] AlVal xa_ref_fv_push_pat_code(auto pat, auto sc, auto tn, auto stk) {
   if (al_is_null(xa_mpat_pslots_p(pat))) {
     return stk;
@@ -1375,6 +1394,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Pushes the expression positions of `cond` (mode 0: test and body), `case` (1: body only, the keys are datums) and
 /// `match` / `recv-match` (2: pattern default/spec code under `sc`, plus guard and body under the scope extended with
 /// the variables the clause pattern binds; an `(:after ms)` clause binds nothing) clauses.
+// local
 [[nodiscard]] AlVal xa_ref_fv_push_clauses(auto cls, auto sc, auto mode, auto tn, auto stk) {
   if (al_is_null(al_is_pair(cls))) {
     return stk;
@@ -1439,12 +1459,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for the `(:after ms)` head of a `recv-match` timeout clause, which matches no message and binds nothing.
+// local
 [[nodiscard]] AlVal xa_ref_recv_after_p(auto c0) {
   return (al_is_pair(c0) && al_is_sym(al_head(c0)) && al_equal(xa_ref_low2(al_head(c0)), ":after"));
 }
 
 /// Scope a `match` / `recv-match` clause guard and body see: `sc` plus the variables the clause pattern binds, and
 /// nothing more for the bare catch-all `else` (`xa-mac-norm-top-else`).
+// local
 [[nodiscard]] AlVal xa_ref_clause_binds(auto pat, auto tn, auto sc) {
   if (al_is_sym(pat) && al_equal(xa_ref_low2(pat), "else")) {
     return sc;
@@ -1457,6 +1479,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// vector-literal datum binds nothing, `record` binds only its field sub-patterns and puns (never keys or defaults),
 /// `(: pat T)` binds only `pat` (never `T`), other list patterns bind in their arguments, and a bare symbol binds
 /// unless it is `_`, `t`, `nil`, a keyword, a qualified name or an ADT variant.
+// local
 [[nodiscard]] AlVal xa_ref_fv_pat_names(auto stk, auto tn, auto sc) {
   if (al_is_null(stk)) {
     return sc;
@@ -1567,6 +1590,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Records each variant name of one `data` declaration, bare (`Non`) or with fields (`(Som v)`).
+// local
 [[nodiscard]] AlVal xa_ref_put_vars(auto vs, auto acc) {
   if (al_is_null(al_is_pair(vs))) {
     return acc;
@@ -1665,6 +1689,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Walks an alias chain from `nm`, collecting each level as `(binder . predicates)` from the innermost base
 /// outward; a plain alias is followed through, a chain ending at a foreign refined alias (the `" ?foreign"` table of
 /// `tab`) takes its serialized levels first, and a repeated name is a cycle and fails closed.
+// local
 [[nodiscard]] AlVal xa_ref_chain_loop(auto nm, auto tab, auto plains, auto seen, auto acc) {
   if (!(al_is_null(xa_sb_has_p(nm, seen)))) {
     throw std::runtime_error(al_str(al_cat("Type error: cyclic refined type alias ", nm)));
@@ -1689,6 +1714,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Resolves one alias to its base-first list of `(binder . predicates)` levels, so a chained alias such as
 /// `(type PrivPort (Port p (<= p 1023)))` carries `Port`'s range ahead of its own bound.
+// local
 [[nodiscard]] AlVal xa_ref_resolve_one(auto nm, auto tab, auto plains) {
   return xa_ref_chain_loop(nm, tab, plains, nullptr, nullptr);
 }
@@ -1709,11 +1735,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Conjoins the predicates of one chain level under a `let` binding its own binder to `to`.
+// local
 [[nodiscard]] AlVal xa_ref_level_pred(auto lv, auto to) {
   return xa_ref_bind_pred(xa_vecn_conj_list(al_tail(lv)), al_head(lv), to);
 }
 
 /// Folds every chain level of a resolved alias into one predicate over `to`.
+// local
 [[nodiscard]] AlVal xa_ref_levels_pred(auto lvs, auto to, auto acc) {
   if (al_is_null(lvs)) {
     return acc;
@@ -1727,6 +1755,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Predicate of refined alias `nm` over the value `to`, or nil when `nm` carries no refinement.
+// local
 [[nodiscard]] AlVal xa_ref_alias_pred(auto nm, auto to, auto rtab) {
   const auto lvs = xa_sb_get_val(nm, rtab);
   if (al_is_null(lvs)) {
@@ -1739,6 +1768,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `xa-ref-alias-pred` for a type name read where the generic type parameters `tpset` are in scope: a parameter that
 /// shares a refined alias's spelling (`(def (id E) ((x E)) -> E x)` beside `(type E (i64 p (even-p p)))`) names the
 /// parameter, never the alias, so it contributes no predicate.
+// local
 [[nodiscard]] AlVal xa_ref_alias_pred_tp(auto nm, auto to, auto rtab, auto tpset) {
   if (!(al_is_null(xa_sb_has_p(nm, tpset)))) {
     return nullptr;
@@ -1833,6 +1863,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
 /// declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
 /// records and container key and element types (bounded worklist).
+// local
 [[nodiscard]] AlVal xa_ref_alias_parts_decl(auto ts, auto to, auto rtab, auto tn, auto acc, auto n) {
   if (al_is_null(ts) || (n > int64_t{512})) {
     return acc;
@@ -1916,6 +1947,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Conjoined `xa-ref-alias-part` of the field types of an inline record (`xa-ref-rec-leaves`) or of a container's key and
 /// element types (a nil key type contributes nothing).
+// local
 [[nodiscard]] AlVal xa_ref_alias_parts(auto ts, auto to, auto rtab, auto tn, auto tpset, auto acc) {
   if (al_is_null(ts)) {
     return acc;
@@ -1934,6 +1966,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Rejects an expansion site where a local binding shares the name of a function the alias predicate calls: the
 /// synthesized contract or always-on `lambda` guard would call that local instead (a `len` parameter or enclosing
 /// `let` turned `(> (len s) 0)` into a call of an integer, and a local `even-p` lambda waived the check outright).
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk(auto pred, auto locals, auto ctx, auto tn) {
   if (al_is_null(pred) || al_is_null(locals)) {
     return true;
@@ -1951,6 +1984,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Hygiene of every refined-alias binder of a parameter or field list against the local set.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_binders(auto ps, auto locals, auto rtab, auto tn, auto tpset, auto ctx) {
   if (al_is_null(al_is_pair(ps))) {
     return true;
@@ -1984,6 +2018,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Hygiene of a definition's refinements: parameter predicates against the parameter names its synthesized
 /// `requires` sees, the return predicate against those plus `result`, which its `ensures` binds (a helper named
 /// `result` was captured by the return value, waiving the check or trapping "Not callable" on valid data).
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_def(auto ps, auto sig, auto rtab, auto tn, auto tpset, auto ctx) {
   const auto locals = xa_ref_fv_add_names(ps, nullptr);
   return al_and(
@@ -2008,6 +2043,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Hygiene of a `->` return refinement under `locals`, the names its `ensures` sees: one return type, or every slot of a
 /// multi-value `(values T0 T1 ...)` return (`xa-ref-rw-values-slots` checks slot `k` over `result` / `__xa_cr<k>`).
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_ret(auto rawret, auto locals, auto rtab, auto tn, auto tpset, auto ctx) {
   if (al_truthy(xa_ref_values_ret_p(rawret))) {
     return xa_ref_hy_chk_binders(
@@ -2029,6 +2065,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The slots of a `(values T0 T1 ...)` return as `(name T)` specs over the names their `ensures` binds.
+// local
 [[nodiscard]] AlVal xa_ref_slot_specs(auto slots, auto idx, auto acc) {
   if (al_is_null(al_is_pair(slots))) {
     return al_reverse(acc);
@@ -2046,6 +2083,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Hygiene of a `struct` or ADT variant's refined-alias fields: the generated constructor's `requires` sees every
 /// field name, and the generated accessor's `ensures` binds `result`.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_fields(auto fs, auto rtab, auto tn, auto tpset, auto ctx) {
   return xa_ref_hy_chk_binders(
     fs,
@@ -2059,6 +2097,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Hygiene of every refined `lambda` of one top-level form, each checked against the binders that actually enclose
 /// it plus its own parameters: the locals its always-on guards run under. The form is in declaration position.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_form(auto f, auto rtab, auto tn) {
   return xa_ref_hy_walk(xa_ref_hy_push_decl(f, al_cons(nullptr, nullptr), tn, nullptr), rtab, tn);
 }
@@ -2098,6 +2137,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// contract assertion of each refined typed `let` / `let*` / `par-let` / `bind` / `mv-let` binder under the binders in
 /// scope where `xa-ref-lam-fix` places it. A function parameter named `even-p` was called by an `Even` binder's check.
 /// Under generic type parameters each such binder's and `lambda`'s types take `xa-ref-tp-chk-node` first.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_node(auto x, auto hs, auto env, auto rtab, auto tn) {
   [[maybe_unused]] const auto _tp = al_if(al_is_null(al_tail(env)), [&]() { return true; }, [&]() { return xa_ref_tp_chk_node(x, hs, al_tail(env), rtab, tn); });
   if (al_equal(hs, "lambda") && al_truthy(xa_ref_lam_form_p(x))) {
@@ -2145,6 +2185,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// parameter and return types (the head of a two-element `(T pred)` return) and each typed `let` / `let*` / `par-let`
 /// / `if-some` / `when-some` binder and `bind` / `mv-let` variable. alien-eval's declaration walk makes the same check
 /// (`xae-t12-sc-chk-node`), and inside a generic record alias's field spec nothing else did until a use expanded it.
+// local
 [[nodiscard]] AlVal xa_ref_tp_chk_node(auto x, auto hs, auto tps, auto rtab, auto tn) {
   if (al_equal(hs, "lambda") && al_truthy(xa_ref_lam_form_p(x))) {
     const auto sig = xa_split_defun_sig(al_tail(al_tail(x)));
@@ -2177,6 +2218,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// The type a `lambda` return refines: the head of a two-element `(T pred)` return with a predicate-shaped `pred`, else
 /// the return itself.
+// local
 [[nodiscard]] AlVal xa_ref_tp_ret_head(auto rawret, auto tn, auto tps) {
   if (al_is_pair(rawret) &&
     al_truthy(xa_asm_proper_list_p(rawret)) &&
@@ -2189,6 +2231,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-tp-chk-type` over the type of every `(name T ...)` entry of a parameter or variable list.
+// local
 [[nodiscard]] AlVal xa_ref_tp_chk_specs(auto ps, auto tps, auto rtab, auto tn) {
   if (al_is_null(al_is_pair(ps))) {
     return true;
@@ -2205,6 +2248,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-tp-chk-type` over the type of every typed binding `((name T) init)` of a `let` binding list.
+// local
 [[nodiscard]] AlVal xa_ref_tp_chk_bnds(auto bs, auto tps, auto rtab, auto tn) {
   if (al_is_null(al_is_pair(bs))) {
     return true;
@@ -2223,6 +2267,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Rejects a type annotation, read through `(? ...)` and the field types of an inline record, that spells a refinement
 /// spec `(Base b pred ...)` over a non-parameter base whose binder `b` is in `tps`: "Type error: Type [alias] <base>
 /// expects 0 type arguments, got <n>", as the type checks reject it in a generic definition.
+// local
 [[nodiscard]] AlVal xa_ref_tp_chk_type(auto texpr, auto tps, auto rtab, auto tn) {
   const auto u = al_head(xa_ref_unwrap_opt(texpr, int64_t{0}));
   if (al_truthy(xa_rec_type_p(u))) {
@@ -2254,6 +2299,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-tp-chk-type` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+// local
 [[nodiscard]] AlVal xa_ref_tp_chk_leaves(auto ts, auto tps, auto rtab, auto tn) {
   if (al_is_null(ts)) {
     return true;
@@ -2268,6 +2314,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a typed binding `((name T) init)`, the shape whose refinement `xa-ref-rw-let-bnds` checks.
+// local
 [[nodiscard]] AlVal xa_ref_typed_bnd_p(auto b) {
   return al_and(
     al_is_pair(b),
@@ -2288,6 +2335,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a typed binder `(name T)` of a `let` binding or a `bind` / `mv-let` variable list.
+// local
 [[nodiscard]] AlVal xa_ref_typed_var_p(auto v) {
   return al_and(
     al_is_pair(v),
@@ -2303,6 +2351,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Hygiene of one typed binder `(name T)` of form `hs`: its alias-contributed predicate against `locals`.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_bnd(auto v, auto hs, auto locals, auto rtab, auto tn, auto tps) {
   return xa_ref_hy_chk(
     xa_ref_alias_part(al_nth(int64_t{1}, v), al_head(v), rtab, tn, tps, nullptr),
@@ -2314,6 +2363,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Hygiene of a parallel `let` / `par-let`: each refined binding is checked inside its own initializer
 /// (`xa-ref-rw-let-bnds`), where the outer scope `locals` and the binder itself are bound and no sibling is.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_let_bnds(auto bs, auto hs, auto locals, auto rtab, auto tn, auto tps) {
   if (al_is_null(al_is_pair(bs))) {
     return true;
@@ -2338,6 +2388,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Hygiene of a `let*`: each refined binding is checked right after it binds (`xa-ref-fold-letstar`), under the outer
 /// scope, every earlier binder and itself.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_seq_bnds(auto bs, auto locals, auto rtab, auto tn, auto tps) {
   if (al_is_null(al_is_pair(bs))) {
     return true;
@@ -2359,6 +2410,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Hygiene of a `bind` / `mv-let` variable list: every refined variable is checked at the head of the body
 /// (`xa-ref-rw-bind-vars`), where all of the variables are bound.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_vars(auto vs, auto hs, auto locals, auto rtab, auto tn, auto tps) {
   if (al_is_null(al_is_pair(vs))) {
     return true;
@@ -2375,6 +2427,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks one `lambda`'s refined-alias parameters and return against the binder set its guards run under.
+// local
 [[nodiscard]] AlVal xa_ref_hy_chk_lam(auto x, auto locs, auto rtab, auto tn, auto tps) {
   const auto sig = xa_split_defun_sig(al_tail(al_tail(x)));
   return al_and(
@@ -2433,11 +2486,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The walker scope `env` with the names a binder or parameter list introduces added to its value binders.
+// local
 [[nodiscard]] AlVal xa_ref_hy_env_add(auto bs, auto env) {
   return al_cons(xa_ref_fv_add_names(bs, al_head(env)), al_tail(env));
 }
 
 /// The walker scope `env` with the one lowercase name `s` added to its value binders.
+// local
 [[nodiscard]] AlVal xa_ref_hy_env_put(auto s, auto env) {
   return al_cons(xa_avl_put(s, true, al_head(env)), al_tail(env));
 }
@@ -2578,6 +2633,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-hy-push-decl` over every element of an `impl` body after its head; an atom tail holds no form.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_decls(auto ms, auto env, auto tn, auto stk) {
   if (al_is_pair(ms)) {
     return xa_ref_hy_push_decls(
@@ -2596,6 +2652,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `xa-ref-fold-letstar`): the outer scope and the binder itself, plus every earlier binder of a `let*`. Left out, a
 /// nested `(let (((w Even) q)) w)` in such a spec escaped the hygiene check, and its `even-p` call reached a local
 /// `even-p`.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_bnd_specs(auto bs, auto env, auto seq, auto tn, auto stk) {
   if (al_is_null(al_is_pair(bs))) {
     return stk;
@@ -2613,6 +2670,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pushes the inline spec predicates of each typed `(name T)` variable of a `bind` / `mv-let` under `env`, which binds
 /// every variable, as the checks at the head of the body see them (`xa-ref-rw-bind-vars`).
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_var_specs(auto vs, auto env, auto tn, auto stk) {
   if (al_is_null(al_is_pair(vs))) {
     return stk;
@@ -2655,6 +2713,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Pushes a definition's code under the scopes its contract lowering gives it: inline parameter refinements, `requires`
 /// and `decreases` clauses and the body under the parameters, its `->` return refinement and every leading `ensures`
 /// clause under the parameters plus `result`, the return value both are checked against.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_def(auto x, auto env, auto tn, auto stk) {
   const auto penv = xa_ref_hy_env_add(xa_nth_safe(int64_t{2}, x), env);
   const auto sig = xa_split_defun_sig(xa_ref_tail(int64_t{3}, x));
@@ -2665,6 +2724,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pushes a definition body: each leading contract clause (never the last form, as `xa-split-defun-contracts` peels
 /// them) under `env`, an `ensures` one under `env` plus `result`, then the remaining forms under `env`.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_body(auto body, auto env, auto stk) {
   if (al_is_pair(body) &&
     al_is_pair(al_tail(body)) &&
@@ -2716,6 +2776,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// (`xa-ref-hy-push-sig`). Walking a required method as plain code left its parameters and `result` out of scope, so a
 /// `(requires ...)` whose refined lambda's guard calls `len` passed a trait parameter `len` by, which the impl's carried
 /// copy then called.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_trait(auto ms, auto env, auto tn, auto stk) {
   if (al_is_null(al_is_pair(ms))) {
     return stk;
@@ -2755,6 +2816,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pushes the contract clauses of a required trait method: an `ensures` clause's predicates under `env` plus `result`, a
 /// `requires` or `decreases` clause's under `env`, and any other form as one node under `env`.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_ctrs(auto cs, auto env, auto stk) {
   if (al_is_null(al_is_pair(cs))) {
     return stk;
@@ -2944,6 +3006,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-hy-push-spec` over the field types of a record (`xa-ref-rec-leaves`), none of them a record.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_leaves(auto ts, auto env, auto tn, auto stk) {
   if (al_is_null(ts)) {
     return stk;
@@ -2980,6 +3043,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pushes a `struct` or ADT variant's field specs under the scope its generated helpers check them in: every field
 /// name (the constructor's parameters) and `result` (the accessor's `ensures`), on top of `env`.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_fields(auto fs, auto env, auto tn, auto stk) {
   return xa_ref_hy_push_specs(
     fs,
@@ -2990,6 +3054,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes the field specs of every `data` variant, each variant under its own field names (`xa-ref-hy-push-fields`).
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_vars(auto vs, auto env, auto tn, auto stk) {
   if (al_is_null(al_is_pair(vs))) {
     return stk;
@@ -3006,6 +3071,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The list after the first `k` elements of `x`, or nil when `x` is shorter or dotted before that point.
+// local
 [[nodiscard]] AlVal xa_ref_tail(auto k, auto x) {
   if (al_equal(k, int64_t{0})) {
     return x;
@@ -3017,6 +3083,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes the initializers of a `let` / `par-let` binding list under the outer scope.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_inits(auto bs, auto env, auto stk) {
   if (al_is_null(al_is_pair(bs))) {
     return stk;
@@ -3032,6 +3099,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes each `let*` initializer under the binders before it, then the body under all of them.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_seq(auto bs, auto env, auto body, auto stk) {
   if (al_is_null(al_is_pair(bs))) {
     return xa_air_l_cw_tself_seq_all(body, env, stk);
@@ -3046,6 +3114,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes code inside pattern slots (`("D" expr)` defaults and `("T" texpr)` type specs) under outer hygiene scope `env`.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_pat_slots(auto slots, auto env, auto tn, auto stk) {
   if (al_is_null(slots)) {
     return stk;
@@ -3069,6 +3138,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pushes record default expressions and inline type-pattern specs of `pat` under outer hygiene scope `env`.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_pat_code(auto pat, auto env, auto tn, auto stk) {
   if (al_is_null(xa_mpat_pslots_p(pat))) {
     return stk;
@@ -3079,6 +3149,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pushes `match` / `recv-match` clauses: pattern default/spec code under `env`, guard and body under the variables
 /// the pattern binds, and an `(:after ms)` timeout clause under the outer scope.
+// local
 [[nodiscard]] AlVal xa_ref_hy_push_cls(auto cls, auto env, auto tn, auto stk) {
   if (al_is_null(al_is_pair(cls))) {
     return stk;
@@ -3137,6 +3208,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// container alias whose element types are refined (`xa-ref-ctr-type-pred`, `xa-ref-ctr-alias-pred`); nil when
 /// unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 /// alias of the same spelling.
+// local
 [[nodiscard]] AlVal xa_ref_type_pred_base(auto rawt, auto to, auto rtab, auto tnames, auto tpset, auto ctx) {
   if (!(al_is_null(xa_ref_recal_tgt(rawt, xa_sb_get_val(" ?recalias", rtab), tpset)))) {
     return xa_rec_refine_pred(
@@ -3193,6 +3265,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rewrites one `(x T)` / `(x T pred)` binder spec so a refined type contributes its predicate to the inline
 /// refinement slot; every other shape is kept verbatim for the existing parameter validation.
+// local
 [[nodiscard]] AlVal xa_ref_rw_binder(auto p, auto rtab, auto tnames, auto tpset, auto ctx) {
   if (al_is_null(al_is_pair(p)) ||
     al_is_null(xa_asm_proper_list_p(p)) ||
@@ -3225,6 +3298,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites every parameter or field spec of a list, keeping an improper tail or `&rest` marker verbatim.
+// local
 [[nodiscard]] AlVal xa_ref_rw_binders(auto ps, auto rtab, auto tnames, auto tpset, auto ctx, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -3306,6 +3380,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Return-position half of `xa-ref-type-pred`: rewrites an inline refinement spec in a `->` annotation.
+// local
 [[nodiscard]] AlVal xa_ref_rw_ret_spec(auto rawret, auto rtab, auto tnames, auto tpset, auto ctx) {
   const auto r = xa_ref_type_pred(rawret, al_sym("result"), rtab, tnames, tpset, ctx);
   if (al_is_null(r)) {
@@ -3350,6 +3425,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when `rawret` is a multi-value `(values T0 ...)` return annotation.
+// local
 [[nodiscard]] AlVal xa_ref_values_ret_p(auto rawret) {
   return al_and(
     al_is_pair(rawret),
@@ -3370,6 +3446,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// (including `(? Port)` and multi-value `(values Port ...)` slots), leaving capabilities intact, and wraps the body's
 /// writes into refined containers with their element checks (`xa-ref-wr-body`). Its generic type parameters are never
 /// aliases.
+// local
 [[nodiscard]] AlVal xa_ref_rw_def(auto f, auto rtab, auto tnames) {
   const auto hdr = al_nth(int64_t{1}, f);
   const auto tps = al_if(al_is_pair(hdr), [&]() { return al_nth(int64_t{2}, xa_parse_fn_hdr(hdr, "Function error")); }, [&]() { return nullptr; });
@@ -3415,6 +3492,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Auto-promotes bare-symbol field specs naming a 0-arity declared type, in-scope value type parameter, or
 /// nullary builtin value type before refinement hygiene and binder rewriting, preserving improper tails verbatim.
+// local
 [[nodiscard]] AlVal xa_ref_promote_fields(auto fs, auto tnames, auto tpset, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
@@ -3453,6 +3531,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// predicate the generated constructor, updater and accessor read. The old grouped field list
 /// `(defstruct Rec ((len i64) (name Str)))` is spliced into one spec per field first, as module expansion does, so
 /// its refined fields are neither skipped nor left unchecked for hygiene.
+// local
 [[nodiscard]] AlVal xa_ref_rw_struct(auto f, auto rtab, auto tnames) {
   const auto hdr = al_nth(int64_t{1}, f);
   const auto tpset = xa_ref_hdr_tpset(hdr);
@@ -3465,6 +3544,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True for the grouped field-list syntax, decided exactly as `xa-mac-struct-fields-in-with` unwraps it, with the
 /// unit's declared type names standing in for the struct table: one field element that is not itself a field spec.
+// local
 [[nodiscard]] AlVal xa_ref_struct_grouped_p(auto f, auto tnames, auto tpset) {
   const auto r2 = al_tail(al_tail(f));
   return al_and(
@@ -3505,6 +3585,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// `xa-mac-field-texpr-p-in` over the unit's declared type names: a type expression, a symbol-headed list, a
 /// qualified name or a declared type name.
+// local
 [[nodiscard]] AlVal xa_ref_field_texpr_p(auto texpr, auto tnames, auto tpset) {
   if (al_truthy(xa_is_type_expr_loop(
     al_list(al_cons(texpr, nullptr)),
@@ -3527,6 +3608,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites one ADT variant's field specs; a bare variant symbol and an improper variant tail pass through.
+// local
 [[nodiscard]] AlVal xa_ref_rw_variant(auto v, auto rtab, auto tnames, auto tpset, auto ctx) {
   if (al_is_null(al_is_pair(v))) {
     return v;
@@ -3538,6 +3620,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites every variant of a `data` declaration.
+// local
 [[nodiscard]] AlVal xa_ref_rw_vars(auto vs, auto rtab, auto tnames, auto tpset, auto ctx, auto acc) {
   if (al_is_null(vs)) {
     return al_reverse(acc);
@@ -3556,6 +3639,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites a `data` declaration's variant field specs so ADT constructors inherit their field invariants.
+// local
 [[nodiscard]] AlVal xa_ref_rw_data(auto f, auto rtab, auto tnames) {
   const auto hdr = al_nth(int64_t{1}, f);
   const auto tpset = xa_ref_hdr_tpset(hdr);
@@ -3566,6 +3650,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Replaces a refined `(type Name (Base b pred ...))` declaration with the plain `(type Name Base)` alias the
 /// existing expander validates and expands; the predicate lives on in the refinement table. A record-valued alias
 /// keeps its record with inline field refinements stripped (`xa-rec-strip-ref`); the record alias table holds them.
+// local
 [[nodiscard]] AlVal xa_ref_rw_type_form(auto f, auto tnames) {
   if (al_is_null(xa_asm_proper_list_p(f)) || (!(al_equal(xa_list_len(f), int64_t{3})))) {
     return f;
@@ -3586,6 +3671,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Builds the always-on parameter check a refined `lambda` binder lowers to. A lambda already validates its
 /// declared parameter types at run time, so its refinement is checked the same way rather than being skipped.
+// local
 [[nodiscard]] AlVal xa_ref_lam_guard(auto nm, auto pred) {
   return al_list(
     al_sym("if"),
@@ -3601,6 +3687,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Collects the guard statements of a refined lambda parameter list and the de-refined parameter list itself,
 /// returning `(params . guards)`. `tps` are the generic type parameters enclosing the lambda. The reserved element
 /// binder of a generated element-check lambda is kept as is: its predicate is the lambda's whole body already.
+// local
 [[nodiscard]] AlVal xa_ref_lam_params(auto ps, auto rtab, auto tnames, auto tps, auto pacc, auto gacc) {
   if (al_is_null(ps)) {
     return al_cons(al_reverse(pacc), al_reverse(gacc));
@@ -3630,6 +3717,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True for a plausible `lambda` parameter list: every entry is a bare symbol or a `(name T [pred])` spec. It
 /// keeps a `case` clause keyed on the bare symbol `lambda` from being rewritten as a lambda form.
+// local
 [[nodiscard]] AlVal xa_ref_lam_plist_p(auto ps) {
   if (al_is_null(ps)) {
     return true;
@@ -3688,6 +3776,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Wraps a refined `lambda` return in its always-on check, mirroring how a lambda already validates its
 /// declared return type at run time.
+// local
 [[nodiscard]] AlVal xa_ref_lam_ret_guard(auto body, auto pred) {
   return al_list(
     al_sym("let"),
@@ -3766,6 +3855,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Builds one contract-assertion marker for a refined `let`/`let*`/`bind` binder, lowered to an `if`/`__xa_contract_fail`
 /// check under `--check-contracts` and erased to `nil` otherwise.
+// local
 [[nodiscard]] AlVal xa_ref_mk_assert(auto pred, auto who, auto nm) {
   return al_list(
     al_sym("__xa_contract_assert"),
@@ -3851,6 +3941,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites a `let`, `let*`, or `par-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+// local
 [[nodiscard]] AlVal xa_ref_rw_let_form(auto node, auto hn, auto rtab, auto tnames, auto tps) {
   if (al_is_null(xa_asm_proper_list_p(node)) ||
     (xa_list_len(node) < int64_t{3}) ||
@@ -3876,6 +3967,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites a `bind`/`mv-let` binder list, returning `(rewritten-vars . guards)`.
+// local
 [[nodiscard]] AlVal xa_ref_rw_bind_vars(auto vars, auto who, auto rtab, auto tnames, auto tps, auto vacc, auto gacc) {
   if (al_is_null(al_is_pair(vars))) {
     return al_cons(al_reverse(vacc), al_reverse(gacc));
@@ -3908,6 +4000,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites a `bind` or `mv-let` form whose typed binders carry refinements, leaving unrefined forms verbatim.
+// local
 [[nodiscard]] AlVal xa_ref_rw_bind_form(auto node, auto hn, auto rtab, auto tnames, auto tps) {
   if (al_is_null(xa_asm_proper_list_p(node)) ||
     (xa_list_len(node) < int64_t{4}) ||
@@ -3926,6 +4019,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rewrites refined `if-some`/`when-some` bindings, guarding each non-nil value immediately before binding so `nil`
 /// still short-circuits to `else` and later initializers never see an unvalidated value.
+// local
 [[nodiscard]] AlVal xa_ref_rw_some_bnds(auto bnds, auto who, auto rtab, auto tnames, auto tps, auto bacc, auto chg) {
   if (al_is_null(al_is_pair(bnds))) {
     return al_cons(al_reverse(bacc), chg);
@@ -3976,6 +4070,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites an `if-some` or `when-some` form whose multi-binding list carries refined typed binders, leaving others verbatim.
+// local
 [[nodiscard]] AlVal xa_ref_rw_some_form(auto node, auto hn, auto rtab, auto tnames, auto tps) {
   if (al_is_null(xa_asm_proper_list_p(node)) ||
     (xa_list_len(node) < int64_t{3}) ||
@@ -3996,6 +4091,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Rewrites a rebuilt node when it is a `lambda` or a refined `let`/`let*`/`par-let`/`if-some`/`when-some`/`bind`/`mv-let`,
 /// after its own children are done, so guards this pass synthesizes are never walked again. `tps` are the generic type
 /// parameters in scope, which a binder's type names as the parameter, never as a refined alias.
+// local
 [[nodiscard]] AlVal xa_ref_lam_fix(auto node, auto rtab, auto tnames, auto tps) {
   if (al_truthy(xa_ref_lam_form_p(node))) {
     return xa_ref_rw_lam(node, rtab, tnames, tps);
@@ -4023,6 +4119,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// had its tail rewritten as a lambda. `tps` are the generic type parameters in scope, opened by the declarations around
 /// the tree (`xa-ref-lam-decl`), so `(lambda ((y E)) ...)` in `(def (id E) ...)` reads `E` as the parameter: reading it
 /// as a refined alias `E` guarded a type variable with `even-p` in every build. No node of the tree opens any.
+// local
 [[nodiscard]] AlVal xa_ref_lam_eval(auto x, auto rtab, auto tnames, auto tps, auto elem, auto kstk) {
   if (al_is_null(al_is_pair(x))) {
     return xa_ref_lam_cont(x, rtab, tnames, kstk);
@@ -4055,6 +4152,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Rewrites one form in declaration position, a top-level form or a member of a top-level `impl` / `trait` body: a
 /// generic definition, `trait`, parameterized `impl` or generic `struct` / `data` opens its type parameters for
 /// everything inside it (`xa-ref-scope-tps`), and the members of an `impl` / `trait` body are declarations in turn.
+// local
 [[nodiscard]] AlVal xa_ref_lam_decl(auto f, auto rtab, auto tnames, auto tps) {
   if (al_is_null(al_is_pair(f))) {
     return f;
@@ -4069,6 +4167,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-lam-decl` over every member of an `impl` / `trait` body, an improper tail kept verbatim.
+// local
 [[nodiscard]] AlVal xa_ref_lam_decls(auto ms, auto rtab, auto tnames, auto tps, auto acc) {
   if (al_is_pair(ms)) {
     return xa_ref_lam_decls(
@@ -4088,6 +4187,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `,` / `,@` hole. The depth follows `xa-qq-eval`: a nested backquote deepens the template and a hole at a positive
 /// depth only shallows it. `vl` marks the rest of a vector literal's element list, whose elements are each a template
 /// but whose tail is never itself a hole or a nested form.
+// local
 [[nodiscard]] AlVal xa_ref_qq_eval(auto x, auto qd, auto vl, auto rtab, auto tnames, auto tps, auto kstk) {
   if (al_is_null(al_is_pair(x))) {
     return xa_ref_lam_cont(x, rtab, tnames, kstk);
@@ -4149,6 +4249,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// cell's tail and frame 1 joins it and, for an element cell, rewrites a completed lambda or typed `let` / `bind`, each
 /// carrying the type parameters in scope at its cell and whether it is an element; frame 2 walks a template cell's tail
 /// and frame 3 joins a template cell untouched; frame 4 rewraps a hole or a nested backquote around its rebuilt operand.
+// local
 [[nodiscard]] AlVal xa_ref_lam_cont(auto val, auto rtab, auto tnames, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -4202,6 +4303,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites refined `lambda` binders across every top-level form of the unit, each in declaration position.
+// local
 [[nodiscard]] AlVal xa_ref_rw_lams(auto forms, auto rtab, auto tnames, auto acc) {
   if (al_is_null(forms)) {
     return al_reverse(acc);
@@ -4217,6 +4319,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for the definition heads whose signature carries refinable parameters and return types.
+// local
 [[nodiscard]] AlVal xa_ref_def_head_p(auto hn) {
   return xa_str_in(hn, "def", "def-", "defun", "defun-local");
 }
@@ -4265,6 +4368,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Explicit-stack check: true when any type on `stk` may hold an inline refinement spec (directly, inside `values`,
 /// `?`, `or`, a record field or a container element, or as the compound type heading a two-element `(T pred)` return,
 /// `-> ((i64 q (> q 0)) (> result 0))`). Conservatively returns `t` if the node budget is exceeded.
+// local
 [[nodiscard]] AlVal xa_ref_ty_refined_loop(auto stk, auto n) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -4291,6 +4395,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when raw type `ty` may hold an inline refinement spec at any depth.
+// local
 [[nodiscard]] AlVal xa_ref_ty_refined_p(auto ty) {
   return al_and(
     al_is_pair(ty),
@@ -4302,6 +4407,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
 /// without refined aliases still need the pass.
+// local
 [[nodiscard]] AlVal xa_ref_binders_refined_p(auto ps) {
   if (al_is_null(al_is_pair(ps))) {
     return nullptr;
@@ -4339,6 +4445,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worker of `xa-ref-lam-strip-preds`.
+// local
 [[nodiscard]] AlVal xa_ref_lam_strip_loop(auto ps, auto acc) {
   if (al_is_null(ps)) {
     return al_reverse(acc);
@@ -4358,6 +4465,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when any variant of a `data` form nests an inline refined field spec.
+// local
 [[nodiscard]] AlVal xa_ref_vars_refined_p(auto vs) {
   if (al_is_null(al_is_pair(vs))) {
     return nullptr;
@@ -4369,6 +4477,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
+// local
 [[nodiscard]] AlVal xa_ref_ret_refined_p(auto rest) {
   const auto sig = xa_split_defun_sig(rest);
   return al_and(
@@ -4417,6 +4526,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a definition form carries an inline refinement on a parameter or on its `->` return.
+// local
 [[nodiscard]] AlVal xa_ref_def_refined_p(auto f) {
   return al_and(
     al_is_pair(al_tail(f)),
@@ -4440,6 +4550,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// refinement. Only the desugaring turns it into the contract and base type the trait lowering compares, so an `impl`
 /// whose unit had no other refinement syntax failed "must return i64" on `-> (i64 r (> r 0))` in every compiled build
 /// while alien-eval ran it.
+// local
 [[nodiscard]] AlVal xa_ref_members_refined_p(auto ms) {
   if (al_is_null(al_is_pair(ms))) {
     return nullptr;
@@ -4458,6 +4569,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when string `s` contains an ASCII uppercase letter from index `i` onward.
+// local
 [[nodiscard]] AlVal xa_ref_has_upper_p(auto s, auto i, auto n) {
   if (i >= n) {
     return nullptr;
@@ -4473,6 +4585,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
 /// 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 5 if-some/when-some, 0 other.
+// local
 [[nodiscard]] AlVal xa_ref_lam_head_kind(auto c) {
   if (al_is_null(c) || (!al_is_sym(c))) {
     return int64_t{0};
@@ -4512,6 +4625,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
 /// as form heads.
+// local
 [[nodiscard]] AlVal xa_ref_lam_push_spine(auto xs, auto rem) {
   if (al_is_null(xs)) {
     return rem;
@@ -4531,6 +4645,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// element of a node is pushed on its own, never a list tail, which `(list quasiquote (lambda ...))` made read as a
 /// quasiquote. Quoted data and vector literals are skipped and a `quasiquote` contributes only its holes' code
 /// (`xa-ref-qq-code`); heads are classified without allocating (`xa-ref-lam-head-kind`).
+// local
 [[nodiscard]] AlVal xa_ref_lam_refined_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -4556,6 +4671,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when one code node, its head classified by `xa-ref-lam-head-kind` as `hk`, carries an inline refinement the
 /// desugaring reads: a `lambda` parameter or `->` return (over a parameter list `xa-ref-lam-form-p` accepts), or a
 /// typed binder of a `let` / `let*` / `par-let` binding list or of a `bind` / `mv-let` variable list.
+// local
 [[nodiscard]] AlVal xa_ref_node_refined_p(auto x, auto hk) {
   if (al_is_null(al_is_pair(al_tail(x)))) {
     return nullptr;
@@ -4618,6 +4734,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a `let` binding list holds a typed binding `((name T) init)` whose `T` may spell a refinement.
+// local
 [[nodiscard]] AlVal xa_ref_bnds_refined_p(auto bs) {
   if (al_is_null(al_is_pair(bs))) {
     return nullptr;
@@ -4640,6 +4757,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites all top-level declarations of the unit under the resolved refinement table.
+// local
 [[nodiscard]] AlVal xa_ref_rw_top(auto forms, auto rtab, auto tnames, auto acc) {
   if (al_is_null(forms)) {
     return al_reverse(acc);
@@ -4729,6 +4847,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scans one resolved alias level by level, so each level's predicates are checked with that level's own
 /// binder exempted; returns the offending alias name or nil.
+// local
 [[nodiscard]] AlVal xa_ref_self_hit_lvs(auto lvs, auto fset) {
   if (al_is_null(lvs)) {
     return nullptr;
@@ -4763,6 +4882,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a record alias declaration `(type Name (record ...))`, generic `(type (Name a) ...)` included.
+// local
 [[nodiscard]] AlVal xa_ref_rec_alias_form_p(auto f) {
   return al_and(
     al_is_pair(f),
@@ -4793,6 +4913,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Lowercased name a `type` header declares, plain `Name` or generic `(Name a ...)`, or "" for any other shape.
+// local
 [[nodiscard]] AlVal xa_ref_type_form_name(auto hdr) {
   if (al_is_sym(hdr) && (!al_is_null(hdr))) {
     return xa_ref_low(hdr);
@@ -4816,6 +4937,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The names of the record alias declarations among `forms` added to `acc`.
+// local
 [[nodiscard]] AlVal xa_ref_rec_alias_seed(auto forms, auto acc) {
   if (al_is_null(forms)) {
     return acc;
@@ -4830,6 +4952,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds every alias whose symbol target is in `set` until a pass adds none (at most 64 passes, one per chain link).
+// local
 [[nodiscard]] AlVal xa_ref_rec_alias_fix(auto forms, auto set, auto n) {
   const auto r = xa_ref_rec_alias_step(forms, set, int64_t{0});
   if (al_equal(al_tail(r), int64_t{0}) || (n > int64_t{64})) {
@@ -4840,6 +4963,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// One pass of `xa-ref-rec-alias-fix` as `(set . added-count)`.
+// local
 [[nodiscard]] AlVal xa_ref_rec_alias_step(auto forms, auto set, auto added) {
   if (al_is_null(forms)) {
     return al_cons(set, added);
@@ -4894,6 +5018,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// record (`xa-ref-rec-leaves`), the key and element types of a container (`xa-ref-ctr-elems`), the target of a record,
 /// container or parameterized record alias, each alias followed once (`seen`, at most 4096 steps). Predicates are code,
 /// never followed (`xa-ref-chk-rec-self` bans a record alias there).
+// local
 [[nodiscard]] AlVal xa_ref_rec_cyc_walk(auto todo, auto start, auto seen, auto ratab, auto ctab, auto tnames, auto n) {
   if (al_is_null(todo) || (n > int64_t{4096})) {
     return nullptr;
@@ -4964,6 +5089,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the plain alias chain from `nm` (`(type L2 L)`, at most 16 hops) passes through the alias `start`.
+// local
 [[nodiscard]] AlVal xa_ref_rec_chain_hit_p(auto nm, auto start, auto ratab, auto n) {
   const auto e = xa_sb_get_val(nm, ratab);
   if ((n > int64_t{16}) || al_is_null(e) || al_is_null(al_is_sym(e))) {
@@ -5032,6 +5158,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// exactly as the same definition does at top level. `ctps` holds the type parameters of the enclosing
 /// parameterized impl, which a member's `(x a)` names as surely as its own generic header. Writes into refined
 /// containers in the body get their element checks (`xa-ref-wr-body`).
+// local
 [[nodiscard]] AlVal xa_ref_rw_member_def(auto f, auto rtab, auto tnames, auto ctps) {
   const auto hdr = al_nth(int64_t{1}, f);
   const auto tps = al_if(al_is_pair(hdr), [&]() { return al_nth(int64_t{2}, xa_parse_fn_hdr(hdr, "Function error")); }, [&]() { return nullptr; });
@@ -5149,6 +5276,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites each member of a trait body (`xa-ref-rw-trait`); a `:super <spec>` clause and any other entry stay verbatim.
+// local
 [[nodiscard]] AlVal xa_ref_rw_trait_ms(auto ms, auto rtab, auto tnames, auto ctps, auto acc) {
   if (al_is_null(al_is_pair(ms))) {
     return xa_rev_prepend(acc, ms);
@@ -5187,6 +5315,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// One default `(def m ((x T) ...) -> R [!cap] body ...)` of a trait with its refinements lowered into leading contract
 /// clauses, which the trait parser reads as the method's own contracts (`xa-ref-rw-trait`).
+// local
 [[nodiscard]] AlVal xa_ref_rw_trait_def(auto f, auto rtab, auto tnames, auto ctps) {
   const auto hdr = al_nth(int64_t{1}, f);
   const auto tps = al_if(al_is_pair(hdr), [&]() { return al_nth(int64_t{2}, xa_parse_fn_hdr(hdr, "Function error")); }, [&]() { return nullptr; });
@@ -5225,6 +5354,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// The parameters of a trait method with every refined two-element `(x T)` entry at its base type, consed onto one
 /// `(requires pred)` clause per refined entry in order; any other entry stays verbatim for the trait parser.
+// local
 [[nodiscard]] AlVal xa_ref_trait_params(auto ps, auto rtab, auto tnames, auto tpset, auto ctx, auto pacc, auto racc) {
   if (al_is_null(al_is_pair(ps))) {
     return al_cons(xa_rev_prepend(pacc, ps), al_reverse(racc));
@@ -5300,6 +5430,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worker of `xa-ref-refined-names` with the unit's declared type names resolved once.
+// local
 [[nodiscard]] AlVal xa_ref_refined_names_loop(auto forms, auto tnames, auto acc) {
   if (al_is_null(forms)) {
     return al_reverse(acc);
@@ -5350,6 +5481,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-lower-lams` over the `(binder . predicates)` levels of one resolved alias.
+// local
 [[nodiscard]] AlVal xa_ref_lower_lvs(auto lvs, auto tnames, auto acc) {
   if (al_is_null(lvs)) {
     return al_reverse(acc);
@@ -5417,6 +5549,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `xa-ref-lower-rec` of a type with its `(? ...)` wrappers already peeled: a record's field types and a container's
 /// type arguments are lowered in turn, so a spec inside `(:v (vec (i64 p (let (((z Even) p)) t))))` is lowered too
 /// (left as written, a `let` or `lambda` binder typed with such a record alias waived `Even`).
+// local
 [[nodiscard]] AlVal xa_ref_lower_rec_core(auto typ, auto rtab, auto tnames, auto tps) {
   if (al_truthy(xa_rec_type_p(typ))) {
     return al_cons(al_head(typ), xa_ref_lower_rec_items(al_tail(typ), rtab, tnames, tps, nullptr));
@@ -5430,6 +5563,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// `xa-ref-lower-rec` over each type argument of a container annotation (a length index is kept as it is).
+// local
 [[nodiscard]] AlVal xa_ref_lower_rec_list(auto xs, auto rtab, auto tnames, auto tps, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return xa_rev_prepend(acc, xs);
@@ -5445,6 +5579,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Lowers the field types of a record form's items (`(:k T)`, `(:k :opt T)`), keeping `&open` and its row.
+// local
 [[nodiscard]] AlVal xa_ref_lower_rec_items(auto items, auto rtab, auto tnames, auto tps, auto acc) {
   if (al_is_null(al_is_pair(items))) {
     return xa_rev_prepend(acc, items);
@@ -5526,6 +5661,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Worker of `xa-ref-chk-exported` over the unit's alias names; a top-level or private alias is exempt.
+// local
 [[nodiscard]] AlVal xa_ref_chk_exported_loop(auto names, auto rtab, auto pm) {
   if (al_is_null(names)) {
     return true;
@@ -5542,6 +5678,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Raises the diagnostic for exported alias `nm` reaching the private `(name . module)` symbol `hit`.
+// local
 [[nodiscard]] AlVal xa_ref_exported_err(auto nm, auto hit) {
   const auto pn = al_head(hit);
   const auto psl = xa_mod_last_slash(pn, int64_t{0}, int64_t{-1});
@@ -5554,6 +5691,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// them, so `(type Cfg (record (:port (i64 p (pos-p p)))))` over a `def-` helper `pos-p` failed "symbol pos-p is not
 /// exported" in every single-unit build while `--xao-cache` and alien-eval called the private helper from outside the
 /// module, and an exported `(type Evens (vec PrivEven))` or `(:v (vec PrivEven))` field went unaudited.
+// local
 [[nodiscard]] AlVal xa_ref_chk_exported_recs(auto forms, auto rtab, auto tn, auto pm) {
   if (al_is_null(forms)) {
     return true;
@@ -5591,6 +5729,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True for a `(type Name T)` declaration of a container alias the table of `rtab` keeps (`xa-ref-collect-ctr-aliases`).
+// local
 [[nodiscard]] AlVal xa_ref_ctr_alias_form_p(auto f, auto rtab) {
   return al_and(
     al_is_pair(f),
@@ -5689,6 +5828,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// First symbol of a tree that the module privacy map marks private, as its `(name . module)` hit, or nil.
+// local
 [[nodiscard]] AlVal xa_ref_priv_hit(auto stk, auto pm) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -5780,6 +5920,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Declared struct or ADT name of one closed-union member, or nil when the member names no declared type.
+// local
 [[nodiscard]] AlVal xa_ref_union_mem_nm(auto m, auto st0) {
   const auto nm = [&]() -> AlVal {
     if (al_is_str(m) && al_truthy(xa_ref_prefix_p(m, "struct:"))) {
@@ -5798,6 +5939,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Node budget of the write-seal type walk, so a pathological type code can never make the seal loop.
+// local
 [[nodiscard]] AlVal xa_ref_seal_lim() {
   return int64_t{4096};
 }
@@ -5805,6 +5947,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Direct children of a union-shaped type code: the member list of a closed union `("or" (m ...))`, both
 /// sides of the two-sided join `("u" t1 t2)` that `pfold` and friends build, and the inner type of a
 /// nullable `("?" t)`. Nil for every other type code, which the struct and ADT paths own.
+// local
 [[nodiscard]] AlVal xa_ref_union_parts(auto t0) {
   if (al_is_null(al_is_pair(t0))) {
     return nullptr;
@@ -5824,6 +5967,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Seals the first declared struct or ADT reachable through the union wrappers of a written type, opening
 /// `("or" ...)`, `("u" t1 t2)` and `("?" ...)` as it goes. A worklist rather than recursion, so a union
 /// nested inside a union (a `pfold` accumulator joined with an optional, say) is opened to the same depth.
+// local
 [[nodiscard]] AlVal xa_ref_vecset_seal_stk(auto stk, auto hn, auto st0, auto n) {
   if (al_is_null(stk)) {
     return true;
@@ -5852,6 +5996,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
 /// instantiation bound to it, or the token unchanged when the alias does not parameterize it.
+// local
 [[nodiscard]] AlVal xa_ta_sub_eff_tok(auto x, auto submap) {
   if (al_is_null(al_is_sym(x))) {
     return x;
@@ -5867,6 +6012,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
 /// argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
+// local
 [[nodiscard]] AlVal xa_ta_sub_eff_list(auto xs, auto submap, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return al_reverse(acc);
@@ -5917,6 +6063,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Fast pre-scan checking whether an expression tree contains any `__xa_contract_assert` or `__xa_contract_check`
 /// marker. The worklist holds element forms only, so a list tail such as the `(quasiquote ...)` of
 /// `(list quasiquote (let ...))` is never read as a form and skipped with the marker inside it.
+// local
 [[nodiscard]] AlVal xa_ref_has_assert_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -5943,6 +6090,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// `(if pred nil (__xa_contract_fail msg))` check when `check-p` is non-nil, or erasing it to `nil` otherwise, and
 /// every `__xa_contract_check` write-check marker through `xa-ref-lower-check`. `elem` marks an element form: only one
 /// is a quoted datum or a marker, never a list tail.
+// local
 [[nodiscard]] AlVal xa_ref_lower_assert_ev(auto x, auto check_p, auto elem, auto kstk) {
   if (al_is_null(al_is_pair(x))) {
     return xa_ref_lower_assert_cont(x, check_p, kstk);
@@ -5962,6 +6110,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Continuation machine of `xa-ref-lower-assert-ev`, rewriting completed `__xa_contract_assert` and
 /// `__xa_contract_check` element nodes.
+// local
 [[nodiscard]] AlVal xa_ref_lower_assert_cont(auto val, auto check_p, auto kstk) {
   if (al_is_null(kstk)) {
     return val;
@@ -6010,6 +6159,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Lowers one `(__xa_contract_check expr var pred msg)` write-check marker: under `--check-contracts` the value is
 /// bound once to `var` and returned only when `pred` holds, otherwise the marker erases to `expr` itself.
+// local
 [[nodiscard]] AlVal xa_ref_lower_check(auto node, auto check_p) {
   if (al_truthy(check_p)) {
     return al_list(

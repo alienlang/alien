@@ -4,7 +4,7 @@
 
 // Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
 // when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
-fun xaXaoOptHooksAirX64(localSet: Any?, force: Any?): Any? {
+private fun xaXaoOptHooksAirX64(localSet: Any?, force: Any?): Any? {
     if (!(force != null || (xaSbGet("xa-std-parse-lisp", localSet)) != null)) {
         return null
     } else {
@@ -27,7 +27,7 @@ fun xaXaoOptHooksAirX64(localSet: Any?, force: Any?): Any? {
 }
 
 // Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
-fun xaCliO2Loop(av: Any?): Any? {
+private fun xaCliO2Loop(av: Any?): Any? {
     when {
         av == null -> {
             return null
@@ -53,7 +53,7 @@ fun xaCliO2P(): Any? {
 }
 
 // Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
-fun xaCliAcrLoop(av: Any?, mode: Any?): Any? {
+private fun xaCliAcrLoop(av: Any?, mode: Any?): Any? {
     when {
         av == null -> {
             return mode
@@ -72,7 +72,7 @@ fun xaCliAcrLoop(av: Any?, mode: Any?): Any? {
 
 // Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
 // !caps: (!io !try)
-fun xaCliAcrMode(): Any? {
+private fun xaCliAcrMode(): Any? {
     val r = xaTry({ sysArgv() })
     if (r[0] == "ok" && pairp(r[1])) {
         return xaCliAcrLoop(xaObjCliAfterDd(r[1].second), null)
@@ -82,7 +82,7 @@ fun xaCliAcrMode(): Any? {
 }
 
 // Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
-fun xaXaoAcrStubParams(i: Any?, n: Any?, ps: Any?, vt: Any?, vo: Any?): Any? {
+private fun xaXaoAcrStubParams(i: Any?, n: Any?, ps: Any?, vt: Any?, vo: Any?): Any? {
     if (i >= n) {
         return listOf(reverse(ps), vt, reverse(vo))
     } else {
@@ -98,7 +98,7 @@ fun xaXaoAcrStubParams(i: Any?, n: Any?, ps: Any?, vt: Any?, vo: Any?): Any? {
 }
 
 // Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub.
-fun xaXaoAcrStubRets(n: Any?, tys: Any?, ops: Any?): Any? {
+private fun xaXaoAcrStubRets(n: Any?, tys: Any?, ops: Any?): Any? {
     if (n <= 0L) {
         return Pair(tys, ops)
     } else {
@@ -108,7 +108,7 @@ fun xaXaoAcrStubRets(n: Any?, tys: Any?, ops: Any?): Any? {
 
 // Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
 // `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
-fun xaXaoAcrStubFn(nm: Any?, sig: Any?): Any? {
+private fun xaXaoAcrStubFn(nm: Any?, sig: Any?): Any? {
     val ar = nth(0L, sig)
     val rc = nth(1L, sig)
     val cmask = nth(2L, sig)
@@ -151,7 +151,7 @@ fun xaXaoAcrStubFn(nm: Any?, sig: Any?): Any? {
 }
 
 // Convert every entry of `ext-sigs` into a temporary trailing stub `air-fn` for ACR auditing/verification.
-fun xaXaoAcrExtStubs(ks: Any?, extSigs: Any?, acc: Any?): Any? {
+private fun xaXaoAcrExtStubs(ks: Any?, extSigs: Any?, acc: Any?): Any? {
     if (ks == null) {
         return reverse(acc)
     } else {
@@ -172,7 +172,7 @@ fun xaXaoTakeN(xs: Any?, n: Any?, acc: Any?): Any? {
 // Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
 // module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
 // call effects afterwards.
-fun xaXaoAcrRewriteLmod(lmod: Any?, cmod0b: Any?, extSigs: Any?, preemptP: Any?): Any? {
+private fun xaXaoAcrRewriteLmod(lmod: Any?, cmod0b: Any?, extSigs: Any?, preemptP: Any?): Any? {
     if (xaAirRtModUsesJitP(lmod) != null) {
         error("acr-compile: JIT-host compilation is not supported by the ACR runtime")
     } else {
@@ -205,7 +205,7 @@ fun xaXaoAcrRewriteLmod(lmod: Any?, cmod0b: Any?, extSigs: Any?, preemptP: Any?)
 }
 
 // Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`).
-fun xaXaoAcrFrameBytes(irList: Any?, acc: Any?): Any? {
+private fun xaXaoAcrFrameBytes(irList: Any?, acc: Any?): Any? {
     if (irList == null) {
         return acc
     } else {
@@ -257,7 +257,7 @@ fun xaXaoAcrFrameBytes(irList: Any?, acc: Any?): Any? {
 }
 
 // Prefix `.Lacr_p_` / `.Lacr_pr_` inline poll labels with `objid` so they stay unit-local and never collide on COMDAT.
-fun xaXaoAcrLocLbl(s: Any?, objid: Any?): Any? {
+private fun xaXaoAcrLocLbl(s: Any?, objid: Any?): Any? {
     when {
         !stringp(s) -> {
             return s
@@ -275,7 +275,7 @@ fun xaXaoAcrLocLbl(s: Any?, objid: Any?): Any? {
 }
 
 // Rewrite `.Lacr_p_*` / `.Lacr_pr_*` labels inside one compiled x86-64 function IR list to unit-local `objid`-prefixed names.
-fun xaXaoAcrLocIr(xs: Any?, objid: Any?, acc: Any?): Any? {
+private fun xaXaoAcrLocIr(xs: Any?, objid: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -300,7 +300,7 @@ fun xaXaoAcrLocIr(xs: Any?, objid: Any?, acc: Any?): Any? {
 
 // Peephole, optionally inline ACR preemption polls + verify post-RA CFG + localize poll labels, and track max frame bytes.
 // Returns `(cons flat-rev-acc max-frame)`.
-fun xaAirXaoX64FlattenIrsAcr(irs: Any?, fns: Any?, mod: Any?, objid: Any?, preemptP: Any?, jtblMap: Any?, acc: Any?, mf: Any?): Any? {
+private fun xaAirXaoX64FlattenIrsAcr(irs: Any?, fns: Any?, mod: Any?, objid: Any?, preemptP: Any?, jtblMap: Any?, acc: Any?, mf: Any?): Any? {
     if (irs == null) {
         return Pair(acc, mf)
     } else {
@@ -336,7 +336,7 @@ fun xaAirXaoX64FlattenIrsAcr(irs: Any?, fns: Any?, mod: Any?, objid: Any?, preem
 }
 
 // Emit a startup `acr_max_frame = max(acr_max_frame, unit-mf)` guard when an ACR unit claims more than 4096 bytes.
-fun xaXaoAcrBumpMfIr(objid: Any?, unitMf: Any?, buf: Any?): Any? {
+private fun xaXaoAcrBumpMfIr(objid: Any?, unitMf: Any?, buf: Any?): Any? {
     if (unitMf <= 4096L) {
         return buf
     } else {
@@ -354,7 +354,7 @@ fun xaXaoAcrBumpMfIr(objid: Any?, unitMf: Any?, buf: Any?): Any? {
 }
 
 // Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator.
-fun xaAirXaoX64FlattenIrs(irs: Any?, mod: Any?, acc: Any?): Any? {
+private fun xaAirXaoX64FlattenIrs(irs: Any?, mod: Any?, acc: Any?): Any? {
     if (irs == null) {
         return acc
     } else {
@@ -365,7 +365,7 @@ fun xaAirXaoX64FlattenIrs(irs: Any?, mod: Any?, acc: Any?): Any? {
 
 // Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
 // accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
-fun xaAirXaoX64QuotesBuf(wquos: Any?, qenv: Any?, acc: Any?): Any? {
+private fun xaAirXaoX64QuotesBuf(wquos: Any?, qenv: Any?, acc: Any?): Any? {
     if (wquos == null) {
         return acc
     } else {
@@ -378,7 +378,7 @@ fun xaAirXaoX64QuotesBuf(wquos: Any?, qenv: Any?, acc: Any?): Any? {
 
 // Build an XAO unit's `initlbl` routine (symbol/bignum interning, optional ACR `acr_max_frame` bump, and quoted data)
 // and, when top-level forms exist, a separate `xa_top_<objpfx>` routine calling the synthetic top-level function.
-fun xaAirXaoX64InitIrAcr(initlbl: Any?, allowskip: Any?, cmod: Any?, topFn: Any?, fnLblMap: Any?, acrMf: Any?): Any? {
+private fun xaAirXaoX64InitIrAcr(initlbl: Any?, allowskip: Any?, cmod: Any?, topFn: Any?, fnLblMap: Any?, acrMf: Any?): Any? {
     val qmod0 = xaCmodUpd(cmod, _code, null, _cold, null)
     val pi = xaInitPreinternQuotes(reverse(xaCmodXcmquos(qmod0)), 0L, 0L, 0L, null, qmod0)
     val smod2 = nth(3L, pi)
@@ -421,13 +421,13 @@ fun xaAirXaoX64InitIrAcr(initlbl: Any?, allowskip: Any?, cmod: Any?, topFn: Any?
 }
 
 // Standard non-ACR wrapper for `xa-air-xao-x64-init-ir-acr`.
-fun xaAirXaoX64InitIrAs(initlbl: Any?, allowskip: Any?, cmod: Any?, topFn: Any?, fnLblMap: Any?): Any? {
+private fun xaAirXaoX64InitIrAs(initlbl: Any?, allowskip: Any?, cmod: Any?, topFn: Any?, fnLblMap: Any?): Any? {
     return xaAirXaoX64InitIrAcr(initlbl, allowskip, cmod, topFn, fnLblMap, 0L)
 }
 
 // Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
 // the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
-fun xaAirXaoX64ParChunk(task: Any?): Any? {
+private fun xaAirXaoX64ParChunk(task: Any?): Any? {
     val baseId = nth(0L, task)
     val chunkFuncs = nth(1L, task)
     val cmod = nth(2L, task)
@@ -442,7 +442,7 @@ fun xaAirXaoX64ParChunk(task: Any?): Any? {
 
 // Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
 // symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
-fun xaAirXaoX64ParMerge(resVec: Any?, idx: Any?, nchunks: Any?, cmod: Any?, newId: Any?, irsRev: Any?, syms: Any?, symord: Any?, strs: Any?, strord: Any?, bigs: Any?, bigord: Any?, quos: Any?, data: Any?): Any? {
+private fun xaAirXaoX64ParMerge(resVec: Any?, idx: Any?, nchunks: Any?, cmod: Any?, newId: Any?, irsRev: Any?, syms: Any?, symord: Any?, strs: Any?, strord: Any?, bigs: Any?, bigord: Any?, quos: Any?, data: Any?): Any? {
     if (idx >= nchunks) {
         return xaAirOk(
             listOf(
@@ -486,7 +486,7 @@ fun xaAirXaoX64ParMerge(resVec: Any?, idx: Any?, nchunks: Any?, cmod: Any?, newI
 }
 
 // Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers.
-fun xaAirXaoX64CompilePar(funcs: Any?, modData: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?, checkP: Any?): Any? {
+private fun xaAirXaoX64CompilePar(funcs: Any?, modData: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?, checkP: Any?): Any? {
     val nfuncs = xaListLen(funcs)
     if (checkP != null || nfuncs < 32L) {
         return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, null, checkP, null)
@@ -641,19 +641,19 @@ fun xaCompileXaoAirX64CoreFmt(forms0: Any?, objid: Any?, extalist: Any?, forceho
 
 // Compile one x86-64 AIR module into text-format `XAO1`.
 // !caps: (!jit !io !try)
-fun xaCompileXaoAirX64Core(forms0: Any?, objid: Any?, extalist: Any?, forcehooks: Any?, ifitems: Any?): Any? {
+private fun xaCompileXaoAirX64Core(forms0: Any?, objid: Any?, extalist: Any?, forcehooks: Any?, ifitems: Any?): Any? {
     return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, null, null)
 }
 
 // Compile one x86-64 AIR module into binary `XAO7`.
 // !caps: (!jit !io !try)
-fun xaCompileXao7AirX64Core(forms0: Any?, objid: Any?, extalist: Any?, forcehooks: Any?, ifitems: Any?): Any? {
+private fun xaCompileXao7AirX64Core(forms0: Any?, objid: Any?, extalist: Any?, forcehooks: Any?, ifitems: Any?): Any? {
     return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true, null)
 }
 
 // Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
 // a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
-fun xaCompileRtXaoAirX64Fmt(xao7P: Any?): Any? {
+private fun xaCompileRtXaoAirX64Fmt(xao7P: Any?): Any? {
     val rtPr = xaAirRtFullModAndLblMap("x86-64")
     val rtMod = rtPr.first
     val rtFnLblMap = rtPr.second
@@ -745,7 +745,7 @@ fun xaCompileRtXao7AirX64(): Any? {
 }
 
 // Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
-fun xaXaoAcrRtManifest(): Any? {
+private fun xaXaoAcrRtManifest(): Any? {
     val allForms = xaAppendFast(
         xaAcrRtForms(),
         xaAppendFast(xaAcrDioForms(), xaAppendFast(xaAcrReactorForms(), xaAcrParForms()))
@@ -790,7 +790,7 @@ fun xaXaoAcrRtManifest(): Any? {
 }
 
 // Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing).
-fun xaXaoAcrGcGate(ir: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaXaoAcrGcGate(ir: Any?, seen: Any?, acc: Any?): Any? {
     when {
         ir == null -> {
             if (seen != null) {
@@ -809,7 +809,7 @@ fun xaXaoAcrGcGate(ir: Any?, seen: Any?, acc: Any?): Any? {
 }
 
 // Patch the quad after `(label "acr_max_frame")` in normalized ACR `.data` to `mf` (fails closed if absent).
-fun xaXaoAcrPatchMaxFrame(xs: Any?, mf: Any?, acc: Any?): Any? {
+private fun xaXaoAcrPatchMaxFrame(xs: Any?, mf: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             error("acr-xao: acr_max_frame missing from ACR runtime .data")
@@ -828,7 +828,7 @@ fun xaXaoAcrPatchMaxFrame(xs: Any?, mf: Any?, acc: Any?): Any? {
 }
 
 // Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation.
-fun xaXaoAcrLowerRt(): Any? {
+private fun xaXaoAcrLowerRt(): Any? {
     val man = xaXaoAcrRtManifest()
     val manifest = xaAcrPrepareManifest(man)
     val stockRaw = manifest.second
@@ -860,7 +860,7 @@ fun xaXaoAcrLowerRt(): Any? {
 
 // Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
 // handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
-fun xaCompileRtAcrXaoAirX64Fmt(xao7P: Any?): Any? {
+private fun xaCompileRtAcrXaoAirX64Fmt(xao7P: Any?): Any? {
     val rtPr = xaAirRtFullModAndLblMap("x86-64")
     val rtMod = rtPr.first
     val rtFnLblMap = rtPr.second
@@ -994,7 +994,7 @@ fun xaCompileXao7AirX64(forms: Any?, objid: Any?, extforms: Any?): Any? {
 
 // Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
 // `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
-fun xaTrmHdrTp(p: Any?): Any? {
+private fun xaTrmHdrTp(p: Any?): Any? {
     if (pairp(p) && symbolp(p.first) && p.first != null) {
         return p.first
     } else {
@@ -1003,7 +1003,7 @@ fun xaTrmHdrTp(p: Any?): Any? {
 }
 
 // Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
-fun xaTrmHdrBareTail(ps: Any?, acc: Any?): Any? {
+private fun xaTrmHdrBareTail(ps: Any?, acc: Any?): Any? {
     if (pairp(ps) == null || xaTrmpKwP(ps.first) != null) {
         return reverse(acc)
     } else {
@@ -1027,7 +1027,7 @@ fun xaTrmDefHeadP(hn: Any?): Any? {
 }
 
 // Test whether a top-level form is a `(trait ...)` declaration.
-fun xaTrmTraitFormP(f: Any?): Any? {
+private fun xaTrmTraitFormP(f: Any?): Any? {
     return (pairp(f) && symbolp(f.first) && stringDowncase(f.first.toString()) == "trait")
 }
 
@@ -1124,7 +1124,7 @@ fun xaTrmTraitSuperNames(ms: Any?, acc: Any?): Any? {
 // through its definition header, never through the `def` keyword itself. A trait body may not use the private
 // `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
 // here either: the trait validator rejects the whole declaration.
-fun xaTrmTraitMemberName(m: Any?): Any? {
+private fun xaTrmTraitMemberName(m: Any?): Any? {
     when {
         pairp(m) == null -> {
             return null
@@ -1201,7 +1201,7 @@ fun xaTrmImplHead(f: Any?): Any? {
 // Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
 // (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
 // body; a malformed method yields nil so the unit's own compile diagnoses it.
-fun xaTrmLowerMethod(m: Any?, trait: Any?, type: Any?): Any? {
+private fun xaTrmLowerMethod(m: Any?, trait: Any?, type: Any?): Any? {
     if (pairp(m) &&
         symbolp(m.first) &&
         xaAsmProperListP(m) != null &&
@@ -1223,7 +1223,7 @@ fun xaTrmLowerMethod(m: Any?, trait: Any?, type: Any?): Any? {
 }
 
 // Lower every method of one `(impl ...)` block.
-fun xaTrmLowerImplMethods(ms: Any?, trait: Any?, type: Any?, acc: Any?): Any? {
+private fun xaTrmLowerImplMethods(ms: Any?, trait: Any?, type: Any?, acc: Any?): Any? {
     if (pairp(ms) == null) {
         return reverse(acc)
     } else {
@@ -1264,13 +1264,13 @@ fun xaTrmLowerImpls(forms: Any?, acc: Any?): Any? {
 
 // Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
 // `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
-fun xaTrmTraitMethodNames(ms: Any?, acc: Any?): Any? {
+private fun xaTrmTraitMethodNames(ms: Any?, acc: Any?): Any? {
     val mems = xaTrmTraitMembers(ms, null)
     return xaTrmTraitMethodNamesLoop(mems, acc)
 }
 
 // Fold the method names of already `:super`-filtered trait body entries onto `acc`.
-fun xaTrmTraitMethodNamesLoop(ms: Any?, acc: Any?): Any? {
+private fun xaTrmTraitMethodNamesLoop(ms: Any?, acc: Any?): Any? {
     if (pairp(ms) == null) {
         return acc
     } else {
@@ -1356,7 +1356,7 @@ fun xaTrmKeepImpls(mod: Any?): Any? {
 }
 
 // Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
-fun xaXifHeadInP(f: Any?, names: Any?): Any? {
+private fun xaXifHeadInP(f: Any?, names: Any?): Any? {
     if (pairp(f) && symbolp(f.first)) {
         val hn = stringDowncase(f.first.toString())
         return xaAirDualStrMemP(hn, names)
@@ -1414,7 +1414,7 @@ fun xaXifParamCount(ps: Any?, n: Any?): Any? {
 }
 
 // Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
-fun xaXifParamsTypedP(ps: Any?): Any? {
+private fun xaXifParamsTypedP(ps: Any?): Any? {
     when {
         pairp(ps) == null -> {
             return null
@@ -1523,7 +1523,7 @@ fun xaXifStripRetRef(rawret: Any?, fntpset: Any?): Any? {
 
 // True when the second item of a 2-element return spec is a closed union type argument rather than a
 // refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
-fun xaXifUnionTypeArgP(p0: Any?, mentRes: Any?): Any? {
+private fun xaXifUnionTypeArgP(p0: Any?, mentRes: Any?): Any? {
     return (mentRes == null &&
         pairp(p0) &&
         symbolp(p0.first) &&
@@ -1562,7 +1562,7 @@ fun xaXifHdrHasEffvarP(ps: Any?): Any? {
 }
 
 // Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
-fun xaXifRawHasFnEffP(stk: Any?): Any? {
+private fun xaXifRawHasFnEffP(stk: Any?): Any? {
     if (stk == null) {
         return null
     } else {
@@ -1592,7 +1592,7 @@ fun xaXifRawHasFnEffP(stk: Any?): Any? {
 }
 
 // Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
-fun xaXifEscLineRep(c: Any?): Any? {
+private fun xaXifEscLineRep(c: Any?): Any? {
     when {
         c == 92L -> {
             return "\\\\"
@@ -1610,7 +1610,7 @@ fun xaXifEscLineRep(c: Any?): Any? {
 }
 
 // Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload.
-fun xaXifEscLineLoop(s: Any?, i: Any?, n: Any?, start: Any?, acc: Any?): Any? {
+private fun xaXifEscLineLoop(s: Any?, i: Any?, n: Any?, start: Any?, acc: Any?): Any? {
     if (i >= n) {
         return xaJoinRev(Pair(sub(s, start, n), acc))
     } else {
@@ -1624,12 +1624,12 @@ fun xaXifEscLineLoop(s: Any?, i: Any?, n: Any?, start: Any?, acc: Any?): Any? {
 }
 
 // Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing.
-fun xaXifEscLine(s: Any?): Any? {
+private fun xaXifEscLine(s: Any?): Any? {
     return xaXifEscLineLoop(s, 0L, s.size, 0L, null)
 }
 
 // Return the last element of a non-empty list, or `nil` if empty.
-fun xaXifLastForm(xs: Any?): Any? {
+private fun xaXifLastForm(xs: Any?): Any? {
     when {
         pairp(xs) == null -> {
             return null
@@ -1644,7 +1644,7 @@ fun xaXifLastForm(xs: Any?): Any? {
 }
 
 // Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub.
-fun xaXifMkAnys(n: Any?, acc: Any?): Any? {
+private fun xaXifMkAnys(n: Any?, acc: Any?): Any? {
     if (n <= 0L) {
         return acc
     } else {
@@ -1653,7 +1653,7 @@ fun xaXifMkAnys(n: Any?, acc: Any?): Any? {
 }
 
 // Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1.
-fun xaXifBodyMvCountStk(stk: Any?): Any? {
+private fun xaXifBodyMvCountStk(stk: Any?): Any? {
     if (stk == null) {
         return 1L
     } else {
@@ -1699,7 +1699,7 @@ fun xaXifBodyMvCountStk(stk: Any?): Any? {
 }
 
 // Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown.
-fun xaXifBodyMvCount(body: Any?): Any? {
+private fun xaXifBodyMvCount(body: Any?): Any? {
     val e = xaXifLastForm(body)
     if (e == null) {
         return 1L
@@ -1709,7 +1709,7 @@ fun xaXifBodyMvCount(body: Any?): Any? {
 }
 
 // Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
-fun xaXifCanonVlinSlot(expr: Any?): Any? {
+private fun xaXifCanonVlinSlot(expr: Any?): Any? {
     val slot = xaVlinParse(expr)
     val txt = xaVlinFmtUser(slot)
     val fs = xaStdParseLisp(txt)
@@ -1721,7 +1721,7 @@ fun xaXifCanonVlinSlot(expr: Any?): Any? {
 }
 
 // Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
-fun xaXifCanonVlinList(xs: Any?, acc: Any?): Any? {
+private fun xaXifCanonVlinList(xs: Any?, acc: Any?): Any? {
     if (pairp(xs) == null) {
         return reverse(acc)
     } else {
@@ -1730,7 +1730,7 @@ fun xaXifCanonVlinList(xs: Any?, acc: Any?): Any? {
 }
 
 // Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
-fun xaXifCanonVlinRec(items: Any?, acc: Any?): Any? {
+private fun xaXifCanonVlinRec(items: Any?, acc: Any?): Any? {
     when {
         pairp(items) == null -> {
             return reverse(acc)
@@ -1773,7 +1773,7 @@ fun xaXifCanonVlinRec(items: Any?, acc: Any?): Any? {
 }
 
 // Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
-fun xaXifCanonVlinDyn(items: Any?, acc: Any?): Any? {
+private fun xaXifCanonVlinDyn(items: Any?, acc: Any?): Any? {
     when {
         pairp(items) == null -> {
             return reverse(acc)
@@ -1795,7 +1795,7 @@ fun xaXifCanonVlinDyn(items: Any?, acc: Any?): Any? {
 }
 
 // Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
-fun xaXifCanonVlinRaw(ty: Any?): Any? {
+private fun xaXifCanonVlinRaw(ty: Any?): Any? {
     if ((pairp(ty) && xaAsmProperListP(ty) != null && symbolp(ty.first) && ty.first != null) == null) {
         return ty
     } else {
@@ -1832,12 +1832,12 @@ fun xaXifCanonVlinRaw(ty: Any?): Any? {
 }
 
 // Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
-fun xaXifCanonVlinRaw1(ty: Any?): Any? {
+private fun xaXifCanonVlinRaw1(ty: Any?): Any? {
     return xaXifCanonVlinRaw(ty)
 }
 
 // Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
-fun xaXifCanonVlinParams(ps: Any?, acc: Any?): Any? {
+private fun xaXifCanonVlinParams(ps: Any?, acc: Any?): Any? {
     when {
         pairp(ps) == null -> {
             return reverse(acc)
@@ -1855,7 +1855,7 @@ fun xaXifCanonVlinParams(ps: Any?, acc: Any?): Any? {
 }
 
 // Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
-fun xaXifCanonVlinRawvars(rvs: Any?, acc: Any?): Any? {
+private fun xaXifCanonVlinRawvars(rvs: Any?, acc: Any?): Any? {
     if (pairp(rvs) == null) {
         return reverse(acc)
     } else {
@@ -1868,7 +1868,7 @@ fun xaXifCanonVlinRawvars(rvs: Any?, acc: Any?): Any? {
 }
 
 // Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
-fun xaXifCanonVlinMetas(ms: Any?, acc: Any?): Any? {
+private fun xaXifCanonVlinMetas(ms: Any?, acc: Any?): Any? {
     if (pairp(ms) == null) {
         return reverse(acc)
     } else {
@@ -1939,7 +1939,7 @@ fun xaXifCanonVlinMetas(ms: Any?, acc: Any?): Any? {
 }
 
 // Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
-fun xaXifMetasNeedT21P(ms: Any?): Any? {
+private fun xaXifMetasNeedT21P(ms: Any?): Any? {
     when {
         pairp(ms) == null -> {
             return null
@@ -1955,7 +1955,7 @@ fun xaXifMetasNeedT21P(ms: Any?): Any? {
 
 // Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 // without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
-fun xaXifSigLinePair(f0: Any?, stypes: Any?, isgen: Any?): Any? {
+private fun xaXifSigLinePair(f0: Any?, stypes: Any?, isgen: Any?): Any? {
     val f = xaNteUserSpell(f0)
     val hdr = nth(1L, f)
     val isgenfn = pairp(hdr)
@@ -2033,7 +2033,7 @@ fun xaXifSigLinePair(f0: Any?, stypes: Any?, isgen: Any?): Any? {
 // Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
 // `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
 // instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
-fun xaXifNullBody(isgen: Any?, params: Any?, body: Any?): Any? {
+private fun xaXifNullBody(isgen: Any?, params: Any?, body: Any?): Any? {
     if (isgen != null &&
         params == null &&
         pairp(body) &&
@@ -2046,7 +2046,7 @@ fun xaXifNullBody(isgen: Any?, params: Any?, body: Any?): Any? {
 }
 
 // True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
-fun xaXifNullLitP(b: Any?): Any? {
+private fun xaXifNullLitP(b: Any?): Any? {
     return (pairp(b) &&
         symbolp(b.first) &&
         b.first.toString() == "__xa_vec_lit" &&
@@ -2067,7 +2067,7 @@ fun xaXifSigLine(f: Any?, stypes: Any?, isgen: Any?): Any? {
 }
 
 // Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
-fun xaXifSigLinesT21(defs: Any?, stypes: Any?, isgen: Any?, seen: Any?, acc: Any?, t21p: Any?): Any? {
+private fun xaXifSigLinesT21(defs: Any?, stypes: Any?, isgen: Any?, seen: Any?, acc: Any?, t21p: Any?): Any? {
     when {
         defs == null -> {
             return listOf(acc, seen, t21p)
@@ -2102,7 +2102,7 @@ fun xaXifSigLinesT21(defs: Any?, stypes: Any?, isgen: Any?, seen: Any?, acc: Any
 
 // Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 // tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
-fun xaXifDefShapeOkP(f: Any?): Any? {
+private fun xaXifDefShapeOkP(f: Any?): Any? {
     return (xaAsmProperListP(f) != null &&
         pairp(f.second) &&
         pairp(f.second.second) &&
@@ -2110,7 +2110,7 @@ fun xaXifDefShapeOkP(f: Any?): Any? {
 }
 
 // Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
-fun xaXifVariantNames(vmeta: Any?, acc: Any?): Any? {
+private fun xaXifVariantNames(vmeta: Any?, acc: Any?): Any? {
     if (vmeta == null) {
         return acc
     } else {
@@ -2119,7 +2119,7 @@ fun xaXifVariantNames(vmeta: Any?, acc: Any?): Any? {
 }
 
 // Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines.
-fun xaXifMetaTriggers(metas: Any?, acc: Any?): Any? {
+private fun xaXifMetaTriggers(metas: Any?, acc: Any?): Any? {
     if (metas == null) {
         return acc
     } else {
@@ -2142,7 +2142,7 @@ fun xaXifMetaTriggers(metas: Any?, acc: Any?): Any? {
 }
 
 // Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names.
-fun xaXifDefTriggers(defs: Any?, acc: Any?): Any? {
+private fun xaXifDefTriggers(defs: Any?, acc: Any?): Any? {
     if (defs == null) {
         return acc
     } else {
@@ -2179,7 +2179,7 @@ fun xaXifModTriggers(forms: Any?, seen: Any?, acc: Any?): Any? {
 }
 
 // Derive `mod:<prefix>` triggers from slash-qualified symbol names when definitions were pre-flattened.
-fun xaXifSlashModTriggers(names: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaXifSlashModTriggers(names: Any?, seen: Any?, acc: Any?): Any? {
     if (names == null) {
         return acc
     } else {
@@ -2195,7 +2195,7 @@ fun xaXifSlashModTriggers(names: Any?, seen: Any?, acc: Any?): Any? {
 }
 
 // Format expanded struct/data metadata forms as `M <meta>` XIF1 lines.
-fun xaXifMetaLines(metas: Any?, acc: Any?): Any? {
+private fun xaXifMetaLines(metas: Any?, acc: Any?): Any? {
     if (metas == null) {
         return acc
     } else {
@@ -2207,7 +2207,7 @@ fun xaXifMetaLines(metas: Any?, acc: Any?): Any? {
 }
 
 // Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
-fun xaXifJoinNames(ns: XaCompStrList, acc: XaCompStrList): XaCompStrList {
+private fun xaXifJoinNames(ns: XaCompStrList, acc: XaCompStrList): XaCompStrList {
     if (ns == null) {
         return acc
     } else {
@@ -2217,7 +2217,7 @@ fun xaXifJoinNames(ns: XaCompStrList, acc: XaCompStrList): XaCompStrList {
 
 // Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
 // a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
-fun xaXifStripForms(forms: Any?, acc: Any?): Any? {
+private fun xaXifStripForms(forms: Any?, acc: Any?): Any? {
     when {
         forms == null -> {
             return reverse(acc)
@@ -2232,7 +2232,7 @@ fun xaXifStripForms(forms: Any?, acc: Any?): Any? {
 }
 
 // Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
-fun xaXifStripDef(f: Any?): Any? {
+private fun xaXifStripDef(f: Any?): Any? {
     if (pairp(f) && symbolp(f.first)) {
         val hn = stringDowncase(f.first.toString())
         when {
@@ -2296,13 +2296,13 @@ fun xaXaoIfaceWith(forms0: Any?, extforms: Any?): Any? {
 // Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
 // (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
 // diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
-fun xaXifExpandModForms(forms0: Any?, ifm: Any?, partial: Any?): Any? {
+private fun xaXifExpandModForms(forms0: Any?, ifm: Any?, partial: Any?): Any? {
     val _fe = xaFeScanFormsOpts(forms0, null)
     return xaExpandModulesIfOpt(xaXifStripForms(forms0, null), ifm, partial)
 }
 
 // Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
-fun xaXifCollectTypeSyms(stk: Any?, acc: Any?): Any? {
+private fun xaXifCollectTypeSyms(stk: Any?, acc: Any?): Any? {
     if (stk == null) {
         return acc
     } else {
@@ -2326,7 +2326,7 @@ fun xaXifCollectTypeSyms(stk: Any?, acc: Any?): Any? {
 }
 
 // Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
-fun xaXifUdefsSigTypes(defs: Any?, acc: Any?): Any? {
+private fun xaXifUdefsSigTypes(defs: Any?, acc: Any?): Any? {
     if (defs == null) {
         return acc
     } else {
@@ -2342,7 +2342,7 @@ fun xaXifUdefsSigTypes(defs: Any?, acc: Any?): Any? {
 // Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
 // so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
 // !caps: !jit
-fun xaXifExpandMacForms(forms0: Any?, ifm: Any?, partial: Any?): Any? {
+private fun xaXifExpandMacForms(forms0: Any?, ifm: Any?, partial: Any?): Any? {
     if (partial == null) {
         return xaExpandProgramIf(forms0, ifm)
     } else {
@@ -2539,7 +2539,7 @@ fun xaXifPickDbasePins(items: Any?, acc: Any?): Any? {
 }
 
 // Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map.
-fun xaXifRecordXu(name: Any?, pu: Any?, mod: Any?): Any? {
+private fun xaXifRecordXu(name: Any?, pu: Any?, mod: Any?): Any? {
     val umask = xaXaoPuMask(pu, 0L, 0L)
     if (umask > 0L) {
         val k = " ?xu " + stringDowncase(name)
@@ -2610,7 +2610,7 @@ fun xaXifRawHasParamP(stk: Any?, stypes: Any?): Any? {
 }
 
 // Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
-fun xaXifRecordGfn(fname: Any?, rawptypes: Any?, rawret: Any?, hasret: Any?, fntps: Any?, needGen: Any?, mod: Any?): Any? {
+private fun xaXifRecordGfn(fname: Any?, rawptypes: Any?, rawret: Any?, hasret: Any?, fntps: Any?, needGen: Any?, mod: Any?): Any? {
     val tt = xaCmodTyptbl(mod)
     val ft = if (tt == null) null else tt.first
     val st0 = if (tt == null) null else tt.second.first
@@ -2626,14 +2626,14 @@ fun xaXifRecordGfn(fname: Any?, rawptypes: Any?, rawret: Any?, hasret: Any?, fnt
 
 // Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
 // (strictly: an unknown bare name is not assumed to be a struct).
-fun xaXifTypeKnownP(rawt: Any?, stypes: Any?, fntpset: Any?): Any? {
+private fun xaXifTypeKnownP(rawt: Any?, stypes: Any?, fntpset: Any?): Any? {
     return xaIsTypeExprLoop(listOf(Pair(rawt, null)), stypes, true, fntpset, true, true)
 }
 
 // Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
 // struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
 // an alias name as a struct.
-fun xaXifChkKnownType(rawt: Any?, stypes: Any?, fntpset: Any?, name: Any?): Any? {
+private fun xaXifChkKnownType(rawt: Any?, stypes: Any?, fntpset: Any?, name: Any?): Any? {
     if ((xaXifTypeKnownP(rawt, stypes, fntpset)) != null) {
         return true
     } else {
@@ -2643,7 +2643,7 @@ fun xaXifChkKnownType(rawt: Any?, stypes: Any?, fntpset: Any?, name: Any?): Any?
 
 // Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
 // (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
-fun xaXifSanitizeParams(ps: Any?, stypes: Any?, fntpset: Any?, name: Any?, acc: Any?): Any? {
+private fun xaXifSanitizeParams(ps: Any?, stypes: Any?, fntpset: Any?, name: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -2766,7 +2766,7 @@ fun xaXifRecordXnull(name: Any?, sname: Any?, rawparams: Any?, body: Any?, mod: 
 
 // Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 // the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
-fun xaXifRecordRest(name: Any?, ridx: Any?, mod: Any?): Any? {
+private fun xaXifRecordRest(name: Any?, ridx: Any?, mod: Any?): Any? {
     val tt = xaCmodTyptbl(mod)
     val ft = if (tt == null) null else tt.first
     val st = if (tt == null) null else tt.second.first
@@ -2778,7 +2778,7 @@ fun xaXifRecordRest(name: Any?, ridx: Any?, mod: Any?): Any? {
 }
 
 // Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
-fun xaXifPutExtft(name: Any?, ptypes: Any?, rtype: Any?, hastyp: Any?, mod: Any?): Any? {
+private fun xaXifPutExtft(name: Any?, ptypes: Any?, rtype: Any?, hastyp: Any?, mod: Any?): Any? {
     if (hastyp != null || !(rtype == 0L)) {
         val tt = xaCmodTyptbl(mod)
         val ft = if (tt == null) null else tt.first
@@ -2802,7 +2802,7 @@ fun xaXifPutExtft(name: Any?, ptypes: Any?, rtype: Any?, hastyp: Any?, mod: Any?
 
 // Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
 // `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
-fun xaXifApplySigsLoop(items: Any?, ifm: Any?, mod: Any?): Any? {
+private fun xaXifApplySigsLoop(items: Any?, ifm: Any?, mod: Any?): Any? {
     if (items == null) {
         return mod
     } else {
@@ -2827,7 +2827,7 @@ fun xaXifApplySigsLoop(items: Any?, ifm: Any?, mod: Any?): Any? {
 }
 
 // Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
-fun xaXifStubRawTypes(stub: Any?): Any? {
+private fun xaXifStubRawTypes(stub: Any?): Any? {
     val ps = if (pairp(stub.second.second)) nth(2L, stub) else null
     val sig = xaSplitDefunSig(if (pairp(stub.second.second)) stub.second.second.second else null)
     val pts = xaXifParamRawTypes(ps, null)
@@ -2855,7 +2855,7 @@ fun xaXifParamRawTypes(ps: Any?, acc: Any?): Any? {
 
 // Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
 // whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
-fun xaXifSigsNeedGenP(items: Any?, ifm: Any?, stypes: Any?): Any? {
+private fun xaXifSigsNeedGenP(items: Any?, ifm: Any?, stypes: Any?): Any? {
     if (items == null) {
         return null
     } else {
@@ -2938,12 +2938,12 @@ fun xaXifScanUnit(forms: Any?, objid: Any?, items: Any?, ifm: Any?, privmap: Any
 }
 
 // Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
-fun xaUxdWsP(ch: Long): Boolean {
+private fun xaUxdWsP(ch: Long): Boolean {
     return (ch == 32L || ch == 9L || ch == 13L)
 }
 
 // Advance an index past leading horizontal whitespace in a daemon manifest line.
-fun xaUxdSkipWsL(s: String, i: Long, end: Long): Long {
+private fun xaUxdSkipWsL(s: String, i: Long, end: Long): Long {
     when {
         i >= end -> {
             return i
@@ -2958,7 +2958,7 @@ fun xaUxdSkipWsL(s: String, i: Long, end: Long): Long {
 }
 
 // Trim trailing horizontal whitespace from a daemon manifest line.
-fun xaUxdTrimWsR(s: String, l0: Long, i: Long): Long {
+private fun xaUxdTrimWsR(s: String, l0: Long, i: Long): Long {
     when {
         i <= l0 -> {
             return i
@@ -2973,7 +2973,7 @@ fun xaUxdTrimWsR(s: String, l0: Long, i: Long): Long {
 }
 
 // Join a base directory and relative file path for daemon manifest resolution.
-fun xaUxdJoinPath(dir: String, rel: String): String {
+private fun xaUxdJoinPath(dir: String, rel: String): String {
     when {
         dir == "." -> {
             return rel
@@ -2989,14 +2989,14 @@ fun xaUxdJoinPath(dir: String, rel: String): String {
 
 // Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices).
 // !caps: !fs-ro
-fun xaUxdRegfileP(p: Any?): Any? {
+private fun xaUxdRegfileP(p: Any?): Any? {
     val st = sysStat(p)
     return (pairp(st) && (nth(2L, st) and 61440L) == 32768L)
 }
 
 // Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
 // !caps: !fs-ro
-fun xaUxdManLoop(text: Any?, pos: Any?, n: Any?, mdir: Any?, acc: Any?): Any? {
+private fun xaUxdManLoop(text: Any?, pos: Any?, n: Any?, mdir: Any?, acc: Any?): Any? {
     if (pos >= n) {
         return Pair(true, reverse(acc))
     } else {
@@ -3022,7 +3022,7 @@ fun xaUxdManLoop(text: Any?, pos: Any?, n: Any?, mdir: Any?, acc: Any?): Any? {
 
 // Load and parse all source files listed in a compiler-daemon manifest file.
 // !caps: !fs-ro
-fun xaUxdReadManifest(mpath: Any?, cwd: Any?): Any? {
+private fun xaUxdReadManifest(mpath: Any?, cwd: Any?): Any? {
     if (xaUxdRegfileP(mpath) == null) {
         return Pair(null, "manifest file not found: " + mpath)
     } else {
@@ -3032,7 +3032,7 @@ fun xaUxdReadManifest(mpath: Any?, cwd: Any?): Any? {
 }
 
 // Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
-fun xaUxdOneLineLoop(s: String, i: Long, n: Long, acc: XaCompStrList): String {
+private fun xaUxdOneLineLoop(s: String, i: Long, n: Long, acc: XaCompStrList): String {
     if (i >= n) {
         return xaJoinRev(acc)
     } else {
@@ -3043,24 +3043,24 @@ fun xaUxdOneLineLoop(s: String, i: Long, n: Long, acc: XaCompStrList): String {
 }
 
 // Sanitize an arbitrary message string into a single-line daemon response.
-fun xaUxdOneLine(s: String): String {
+private fun xaUxdOneLine(s: String): String {
     return xaUxdOneLineLoop(s, 0L, s.length, null)
 }
 
 // Write a bounded-timeout reply to a client Unix socket fd and close it.
 // !caps: !net
-fun xaUxdReplyClose(cfd: Any?, msg: Any?): Any? {
+private fun xaUxdReplyClose(cfd: Any?, msg: Any?): Any? {
     unixWriteBounded(cfd, msg, 2000L)
     return unixClose(cfd)
 }
 
 // Verify a single capability token requested for daemon eval is empty or `none`.
-fun xaUxdEvalCapSafeP(c: String): Boolean {
+private fun xaUxdEvalCapSafeP(c: String): Boolean {
     return (c == "" || c == "none")
 }
 
 // Verify every comma-separated capability token in a daemon eval request is safe (`none`).
-fun xaUxdEvalCapsListOkP(xs: XaCompStrList): Boolean {
+private fun xaUxdEvalCapsListOkP(xs: XaCompStrList): Boolean {
     when {
         xs == null -> {
             return true
@@ -3075,7 +3075,7 @@ fun xaUxdEvalCapsListOkP(xs: XaCompStrList): Boolean {
 }
 
 // Reject any daemon `(eval ...)` request asking for capabilities beyond `none`.
-fun xaUxdEvalCapsOkP(caps: Any?): Any? {
+private fun xaUxdEvalCapsOkP(caps: Any?): Any? {
     when {
         caps == null -> {
             return true
@@ -3094,14 +3094,14 @@ fun xaUxdEvalCapsOkP(caps: Any?): Any? {
 }
 
 // Check that a daemon compile request path is a non-empty absolute path starting with `/`.
-fun xaUxdAbsolutePathP(path: Any?): Any? {
+private fun xaUxdAbsolutePathP(path: Any?): Any? {
     return (stringp(path) && path.size > 0L && charCodeAt(path, 0L) == 47L)
 }
 
 // Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
 // read/parse its source or manifest.
 // !caps: !fs
-fun xaUxdReadCompileReq(req: Any?, fingerprint: Any?): Any? {
+private fun xaUxdReadCompileReq(req: Any?, fingerprint: Any?): Any? {
     val rlen = xaListLen(req)
     when {
         ((!(rlen == 13L) && !(rlen == 14L)) || !(nth(11L, req) == fingerprint)) -> {
@@ -3141,7 +3141,7 @@ fun xaUxdReadCompileReq(req: Any?, fingerprint: Any?): Any? {
 // x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
 // `alien` build) and write the ELF.
 // !caps: (!jit !try !fs)
-fun xaUxdHandleCompileAir(fpm: Any?, req: Any?): Any? {
+private fun xaUxdHandleCompileAir(fpm: Any?, req: Any?): Any? {
     val caps = nth(3L, req)
     val traceFn = nth(8L, req)
     val tfn = if (stringp(traceFn) && traceFn.size > 0L) traceFn else null
@@ -3178,7 +3178,7 @@ fun xaUxdHandleCompileAir(fpm: Any?, req: Any?): Any? {
 }
 
 // Error payload of a failed `xa-try` (or an error message) as text.
-fun xaUxdErrText(v: Any?): Any? {
+private fun xaUxdErrText(v: Any?): Any? {
     if (stringp(v)) {
         return v
     } else {
@@ -3187,13 +3187,13 @@ fun xaUxdErrText(v: Any?): Any? {
 }
 
 // Single-line `ERR <msg>` daemon reply for an error payload.
-fun xaUxdErrLine(v: Any?): Any? {
+private fun xaUxdErrLine(v: Any?): Any? {
     return "ERR " + xaUxdOneLine(xaUxdErrText(v)) + "\n"
 }
 
 // Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
 // !caps: (!jit !try !fs)
-fun xaUxdCompileAirReply(req: Any?, fpm: Any?): Any? {
+private fun xaUxdCompileAirReply(req: Any?, fpm: Any?): Any? {
     val res = xaTry({ xaUxdHandleCompileAir(fpm, req) })
     if (res[0] == "ok") {
         return res[1]
@@ -3203,7 +3203,7 @@ fun xaUxdCompileAirReply(req: Any?, fpm: Any?): Any? {
 }
 
 // Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
-fun xaUxdEvalParse(req: Any?): Any? {
+private fun xaUxdEvalParse(req: Any?): Any? {
     val rlen = xaListLen(req)
     if (!(rlen == 7L) && !(rlen == 8L)) {
         return Pair(null, "bad eval request")
@@ -3263,7 +3263,7 @@ fun xaUxdEvalParse(req: Any?): Any? {
 
 // Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
 // !caps: !jit
-fun xaUxdRunEval(line: Any?): Any? {
+private fun xaUxdRunEval(line: Any?): Any? {
     val parsed = xaStdParseLisp(line)
     if (pairp(parsed.first) == null || parsed.second != null || !(parsed.first.first == "eval")) {
         return "ERR bad eval request"
@@ -3298,7 +3298,7 @@ fun xaUxdEvalWorker(): Any? {
 }
 
 // Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
-fun xaUxdEvalTcMode(line: String): Any? {
+private fun xaUxdEvalTcMode(line: String): Any? {
     val pres = xaStdParseLispTry(line)
     if (!(pres[0] == "ok")) {
         return null
@@ -3325,7 +3325,7 @@ fun xaUxdEvalTcMode(line: String): Any? {
 
 // Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 // !caps: (!exec !net)
-fun xaUxdHandleEval(cfd: Any?, line: String): Any? {
+private fun xaUxdHandleEval(cfd: Any?, line: String): Any? {
     val tcm = xaUxdEvalTcMode(line)
     val cmd = run {
         when {
@@ -3352,7 +3352,7 @@ fun xaUxdHandleEval(cfd: Any?, line: String): Any? {
 // Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
 // and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
 // !caps: (!try !fs !jit)
-fun xaUxdPrepCompile(line: String, fingerprint: Any?): Any? {
+private fun xaUxdPrepCompile(line: String, fingerprint: Any?): Any? {
     val pres = xaStdParseLispTry(line)
     if (!(pres[0] == "ok")) {
         return Pair(null, "parse error")
@@ -3386,7 +3386,7 @@ fun xaUxdPrepCompile(line: String, fingerprint: Any?): Any? {
 // Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
 // requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
 // !caps: (!exec !net)
-fun xaUxdDispatchControl(cfd: Any?, line: Any?, fingerprint: Any?): Any? {
+private fun xaUxdDispatchControl(cfd: Any?, line: Any?, fingerprint: Any?): Any? {
     when {
         line == "(ping)" -> {
             xaUxdReplyClose(cfd, "PONG\n")
@@ -3420,7 +3420,7 @@ fun xaUxdDispatchControl(cfd: Any?, line: Any?, fingerprint: Any?): Any? {
 
 // Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`.
 // !caps: (!exec !net !try !fs !jit)
-fun xaUxdDispatchAir(cfd: Any?, line: Any?, fingerprint: Any?): Any? {
+private fun xaUxdDispatchAir(cfd: Any?, line: Any?, fingerprint: Any?): Any? {
     val ctl = xaUxdDispatchControl(cfd, line, fingerprint)
     if (!(ctl == "compile")) {
         return ctl
@@ -3436,7 +3436,7 @@ fun xaUxdDispatchAir(cfd: Any?, line: Any?, fingerprint: Any?): Any? {
 
 // Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
 // !caps: (!net !fs)
-fun xaUxdShutdown(lfd: Any?, sockPath: Any?): Any? {
+private fun xaUxdShutdown(lfd: Any?, sockPath: Any?): Any? {
     unixClose(lfd)
     val _2 = sysUnlink(sockPath)
     return 0L
@@ -3444,7 +3444,7 @@ fun xaUxdShutdown(lfd: Any?, sockPath: Any?): Any? {
 
 // Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
 // !caps: (!exec !net !try !fs !jit)
-fun xaUxdLoopAir(lfd: Any?, sockPath: Any?, fingerprint: Any?): Any? {
+private fun xaUxdLoopAir(lfd: Any?, sockPath: Any?, fingerprint: Any?): Any? {
     val cfd = unixAccept(lfd)
     if (cfd == null) {
         return xaUxdShutdown(lfd, sockPath)
@@ -3467,7 +3467,7 @@ fun xaUxdLoopAir(lfd: Any?, sockPath: Any?, fingerprint: Any?): Any? {
 
 // Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
 // !caps: !exec
-fun xaUxdSelfFingerprint(): Any? {
+private fun xaUxdSelfFingerprint(): Any? {
     val identity = sysExec(
         listOf("/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/\$PPID/exe\""),
         ""
@@ -3494,7 +3494,7 @@ fun xaUnixDaemonServeAir(sockPath: Any?): Any? {
 }
 
 // Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
-fun xaLeanNat(n: Any?): Any? {
+private fun xaLeanNat(n: Any?): Any? {
     if (numberp(n) && n >= 0L) {
         return n.toString()
     } else {
@@ -3503,7 +3503,7 @@ fun xaLeanNat(n: Any?): Any? {
 }
 
 // Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel).
-fun xaLeanInt(n: Any?): Any? {
+private fun xaLeanInt(n: Any?): Any? {
     when {
         numberp(n) == null -> {
             return "18446744073709551616"
@@ -3523,7 +3523,7 @@ fun xaLeanPushInvalid(op: Any?, acc: Any?): Any? {
 }
 
 // Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement.
-fun xaLeanPushBr(op: Any?, lbl: Any?, nextva: Any?, tbl: Any?, acc: Any?): Any? {
+private fun xaLeanPushBr(op: Any?, lbl: Any?, nextva: Any?, tbl: Any?, acc: Any?): Any? {
     val dst = xaSbGetVal(lbl, tbl)
     if (dst == null) {
         return xaLeanPushInvalid(op, acc)
@@ -3534,7 +3534,7 @@ fun xaLeanPushBr(op: Any?, lbl: Any?, nextva: Any?, tbl: Any?, acc: Any?): Any? 
 }
 
 // Emit a `.branchRel8` Lean 4 `RawEncCheck` with the resolved 8-bit short-branch displacement.
-fun xaLeanPushBr8(op: Any?, lbl: Any?, nextva: Any?, tbl: Any?, acc: Any?): Any? {
+private fun xaLeanPushBr8(op: Any?, lbl: Any?, nextva: Any?, tbl: Any?, acc: Any?): Any? {
     val dst = xaSbGetVal(lbl, tbl)
     if (dst == null) {
         return xaLeanPushInvalid(op, acc)
@@ -3545,56 +3545,56 @@ fun xaLeanPushBr8(op: Any?, lbl: Any?, nextva: Any?, tbl: Any?, acc: Any?): Any?
 }
 
 // Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices.
-fun xaLeanPushRegreg(op: Any?, dst: Any?, src: Any?, acc: Any?): Any? {
+private fun xaLeanPushRegreg(op: Any?, dst: Any?, src: Any?, acc: Any?): Any? {
     return Pair(xaCat5(".regReg ", xaLeanNat(op), " ", xaLeanNat(dst), " " + xaLeanNat(src)), acc)
 }
 
 // Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement.
-fun xaLeanPushRegmem(op: Any?, reg: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaLeanPushRegmem(op: Any?, reg: Any?, base: Any?, disp: Any?, acc: Any?): Any? {
     val p1 = xaCat5(".regMem ", xaLeanNat(op), " ", xaLeanNat(reg), " ")
     return Pair(xaCat4(p1, xaLeanNat(base), " ", xaLeanInt(disp)), acc)
 }
 
 // Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
 // `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
-fun xaLeanPushMemimm(op: Any?, base: Any?, disp: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaLeanPushMemimm(op: Any?, base: Any?, disp: Any?, imm: Any?, acc: Any?): Any? {
     val p1 = xaCat5(".memImm32 ", xaLeanNat(op), " ", xaLeanNat(base), " ")
     return Pair(xaCat4(p1, xaLeanInt(disp), " ", xaLeanInt(imm)), acc)
 }
 
 // Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement.
-fun xaLeanPushSib(op: Any?, reg: Any?, base: Any?, idx: Any?, scale: Any?, disp: Any?, acc: Any?): Any? {
+private fun xaLeanPushSib(op: Any?, reg: Any?, base: Any?, idx: Any?, scale: Any?, disp: Any?, acc: Any?): Any? {
     val p1 = xaCat5(".sibOp ", xaLeanNat(op), " ", xaLeanNat(reg), " ")
     val p2 = xaCat5(xaLeanNat(base), " ", xaLeanNat(idx), " ", xaLeanNat(scale))
     return Pair(xaCat4(p1, p2, " ", xaLeanInt(disp)), acc)
 }
 
 // Emit a `.vexOp` Lean 4 `RawEncCheck` recording a 3-register AVX/VEX opcode and operand register indices.
-fun xaLeanPushVex(op: Any?, dst: Any?, src1: Any?, src2: Any?, acc: Any?): Any? {
+private fun xaLeanPushVex(op: Any?, dst: Any?, src1: Any?, src2: Any?, acc: Any?): Any? {
     val p1 = xaCat5(".vexOp ", xaLeanNat(op), " ", xaLeanNat(dst), " ")
     return Pair(xaCat4(p1, xaLeanNat(src1), " ", xaLeanNat(src2)), acc)
 }
 
 // Emit a `.vexImm` Lean 4 `RawEncCheck` recording a VEX opcode with an 8-bit immediate.
-fun xaLeanPushVeximm(op: Any?, dst: Any?, src: Any?, imm8: Any?, acc: Any?): Any? {
+private fun xaLeanPushVeximm(op: Any?, dst: Any?, src: Any?, imm8: Any?, acc: Any?): Any? {
     val p1 = xaCat5(".vexImm ", xaLeanNat(op), " ", xaLeanNat(dst), " ")
     return Pair(xaCat4(p1, xaLeanNat(src), " ", xaLeanNat(imm8)), acc)
 }
 
 // Emit a `.aluImm32` Lean 4 `RawEncCheck` recording an ALU/TLS immediate instruction.
-fun xaLeanPushAluimm(op: Any?, dst: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaLeanPushAluimm(op: Any?, dst: Any?, imm: Any?, acc: Any?): Any? {
     val p1 = xaCat5(".aluImm32 ", xaLeanNat(op), " ", xaLeanNat(dst), " ")
     return Pair(p1 + xaLeanInt(imm), acc)
 }
 
 // Emit a `.shiftImm` Lean 4 `RawEncCheck` recording a shift-by-immediate instruction.
-fun xaLeanPushShiftimm(op: Any?, dst: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaLeanPushShiftimm(op: Any?, dst: Any?, imm: Any?, acc: Any?): Any? {
     val p1 = xaCat5(".shiftImm ", xaLeanNat(op), " ", xaLeanNat(dst), " ")
     return Pair(p1 + xaLeanInt(imm), acc)
 }
 
 // Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move.
-fun xaLeanPushMovimm(dst: Any?, imm: Any?, acc: Any?): Any? {
+private fun xaLeanPushMovimm(dst: Any?, imm: Any?, acc: Any?): Any? {
     return Pair(xaCat4(".movImm64 ", xaLeanNat(dst), " ", xaLeanInt(imm)), acc)
 }
 
@@ -3777,7 +3777,7 @@ fun xaLeanCollectIrRaw(insts: Any?, pos: Any?, vbase: Any?, tbl: Any?, acc: Any?
 }
 
 // Format a non-empty list of Lean 4 check terms as an indented `[ ... ]` list literal.
-fun xaLeanFmtItemsLoop(items: Any?, first: Any?, acc: Any?): Any? {
+private fun xaLeanFmtItemsLoop(items: Any?, first: Any?, acc: Any?): Any? {
     if (items == null) {
         return xaJoinRev(Pair("  ]\n", acc))
     } else {
@@ -3787,7 +3787,7 @@ fun xaLeanFmtItemsLoop(items: Any?, first: Any?, acc: Any?): Any? {
 }
 
 // Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty).
-fun xaLeanFmtChecks(items: Any?): Any? {
+private fun xaLeanFmtChecks(items: Any?): Any? {
     if (items == null) {
         return "  []\n"
     } else {
@@ -3804,7 +3804,7 @@ fun xaLeanFormatLiveIr(items: Any?): Any? {
 }
 
 // Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions.
-fun xaIrSexpEscLoop(s: Any?, i: Any?, start: Any?, n: Any?, acc: Any?): Any? {
+private fun xaIrSexpEscLoop(s: Any?, i: Any?, start: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         if (acc == null) {
             return xaCat3("\"", s, "\"")
@@ -3852,7 +3852,7 @@ fun xaIrSexpEsc(s: Any?): Any? {
 }
 
 // Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text.
-fun xaIrSexpArg(v: Any?): Any? {
+private fun xaIrSexpArg(v: Any?): Any? {
     when {
         numberp(v) -> {
             return v.toString()
@@ -3885,7 +3885,7 @@ fun xaIrSexpArgsLoop(args: Any?, acc: Any?): Any? {
 }
 
 // Format one IR instruction tuple as a single-line S-expression (summarizing opcode 48 ASCII blobs by byte length).
-fun xaIrSexpInst(ins: Any?): Any? {
+private fun xaIrSexpInst(ins: Any?): Any? {
     val op = ins.first
     if (op == 48L) {
         val arg = nth(1L, ins)
@@ -3932,7 +3932,7 @@ fun xaIrSexpInst(ins: Any?): Any? {
 }
 
 // Serialize a list of IR instructions into an S-expression list body.
-fun xaIrSexpListLoop(insts: Any?, acc: Any?): Any? {
+private fun xaIrSexpListLoop(insts: Any?, acc: Any?): Any? {
     if (insts == null) {
         return xaJoinRev(Pair(")", acc))
     } else {
@@ -3963,7 +3963,7 @@ fun xaEmitRawIrGasTo(codeinsts: Any?, outPath: Any?): Any? {
 }
 
 // Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word).
-fun xaEncChunkLen(ch: Any?): Any? {
+private fun xaEncChunkLen(ch: Any?): Any? {
     when {
         stringp(ch) -> {
             return ch.size
@@ -3987,7 +3987,7 @@ fun xaEncChunksLen(chs: Any?, acc: Any?): Any? {
 }
 
 // Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`.
-fun xaCheckEncSizesLoop(insts: Any?, pos: Any?, codeend: Any?, tbl: Any?, idx: Any?): Any? {
+private fun xaCheckEncSizesLoop(insts: Any?, pos: Any?, codeend: Any?, tbl: Any?, idx: Any?): Any? {
     if (insts == null) {
         if (!(pos == codeend)) {
             error(xaCat4("enc-size total mismatch: pos=", pos.toString(), " codeend=", codeend.toString()))
@@ -4026,7 +4026,7 @@ fun xaCheckEncSizes(codeinsts: Any?): Any? {
 }
 
 // SHA-256 round constants.
-fun xaXifShaK(): Any? {
+private fun xaXifShaK(): Any? {
     return listOf(
         1116352408L, 1899447441L, 3049323471L, 3921009573L, 961987163L, 1508970993L,
         2453635748L, 2870763221L, 3624381080L, 310598401L, 607225278L, 1426881987L,
@@ -4044,12 +4044,12 @@ fun xaXifShaK(): Any? {
 }
 
 // 32-bit right rotation of `x` by `n`.
-fun xaXifRotr(x: Any?, n: Any?): Any? {
+private fun xaXifRotr(x: Any?, n: Any?): Any? {
     return (x shr n) or ((x and ((1L shl n) - 1L)) shl (32L - n))
 }
 
 // Padded message of `s` as a byte vector (a multiple of 64 bytes).
-fun xaXifShaPad(s: Any?): Any? {
+private fun xaXifShaPad(s: Any?): Any? {
     val n = s.size
     val r0 = Pair(128L, xaObjUnpackStr(s, 0L, n, null))
     val z = (56L - ((n + 1L) % 64L)) and 63L
@@ -4058,7 +4058,7 @@ fun xaXifShaPad(s: Any?): Any? {
 }
 
 // Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`.
-fun xaXifShaW(m: Any?, off: Any?, t: Any?, ws: Any?): Any? {
+private fun xaXifShaW(m: Any?, off: Any?, t: Any?, ws: Any?): Any? {
     if (t < 16L) {
         return (m[(off + (4L * t)).toInt()] shl 24L) or ((m[(off + ((4L * t) + 1L)).toInt()] shl 16L) or ((m[(off + ((4L * t) + 2L)).toInt()] shl 8L) or m[(off + ((4L * t) + 3L)).toInt()]))
     } else {
@@ -4073,7 +4073,7 @@ fun xaXifShaW(m: Any?, off: Any?, t: Any?, ws: Any?): Any? {
 }
 
 // The 64 schedule words of the block at `off`, in reverse order.
-fun xaXifShaSched(m: Any?, off: Any?, t: Any?, ws: Any?): Any? {
+private fun xaXifShaSched(m: Any?, off: Any?, t: Any?, ws: Any?): Any? {
     if (t >= 64L) {
         return ws
     } else {
@@ -4082,7 +4082,7 @@ fun xaXifShaSched(m: Any?, off: Any?, t: Any?, ws: Any?): Any? {
 }
 
 // Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`.
-fun xaXifShaRounds(st: Any?, w: Any?, t: Any?, k: Any?): Any? {
+private fun xaXifShaRounds(st: Any?, w: Any?, t: Any?, k: Any?): Any? {
     if (t >= 64L) {
         return st
     } else {
@@ -4110,7 +4110,7 @@ fun xaXifShaRounds(st: Any?, w: Any?, t: Any?, k: Any?): Any? {
 }
 
 // Pairwise 32-bit sums of state lists `xs` and `ys`.
-fun xaXifShaAdd(xs: Any?, ys: Any?, acc: Any?): Any? {
+private fun xaXifShaAdd(xs: Any?, ys: Any?, acc: Any?): Any? {
     if (xs == null) {
         return reverse(acc)
     } else {
@@ -4119,7 +4119,7 @@ fun xaXifShaAdd(xs: Any?, ys: Any?, acc: Any?): Any? {
 }
 
 // Hash state after the blocks of padded message `m` from byte offset `off`.
-fun xaXifShaBlocks(m: Any?, off: Any?, hs: Any?, k: Any?): Any? {
+private fun xaXifShaBlocks(m: Any?, off: Any?, hs: Any?, k: Any?): Any? {
     if (off >= m.size) {
         return hs
     } else {
@@ -4129,7 +4129,7 @@ fun xaXifShaBlocks(m: Any?, off: Any?, hs: Any?, k: Any?): Any? {
 }
 
 // Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev.
-fun xaXifShaHex8(x: Any?, i: Any?, acc: Any?): Any? {
+private fun xaXifShaHex8(x: Any?, i: Any?, acc: Any?): Any? {
     if (i < 0L) {
         return acc
     } else {
@@ -4156,7 +4156,7 @@ fun xaXifSha256Hex(s: Any?): Any? {
 }
 
 // Hex digits of every state word of `hs`, consed in order for xa-join-rev.
-fun xaXifShaHexLoop(hs: Any?, acc: Any?): Any? {
+private fun xaXifShaHexLoop(hs: Any?, acc: Any?): Any? {
     if (hs == null) {
         return acc
     } else {
@@ -4170,7 +4170,7 @@ fun xaXifAbiFieldP(f: Any?, k: Any?): Any? {
 }
 
 // Field `(k ...)` of `abi-entry` record `m`, else nil.
-fun xaXifAbiField(m: Any?, k: Any?): Any? {
+private fun xaXifAbiField(m: Any?, k: Any?): Any? {
     when {
         !pairp(m) -> {
             return null
@@ -4185,12 +4185,12 @@ fun xaXifAbiField(m: Any?, k: Any?): Any? {
 }
 
 // True for an `(abi-entry ...)` record form.
-fun xaXifAbiEntryP(m: Any?): Any? {
+private fun xaXifAbiEntryP(m: Any?): Any? {
     return (pairp(m) && symbolp(m.first) && stringDowncase(m.first.toString()) == "abi-entry")
 }
 
 // Record fields of `m` (after the head and the two names) without the `obj` field.
-fun xaXifAbiNoObj(fs: Any?, acc: Any?): Any? {
+private fun xaXifAbiNoObj(fs: Any?, acc: Any?): Any? {
     when {
         fs == null -> {
             return reverse(acc)
@@ -4220,7 +4220,7 @@ fun xaXifAbiEntryWsym(m: Any?): Any? {
 }
 
 // True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
-fun xaXifAbiRepsP(xs: Any?): Any? {
+private fun xaXifAbiRepsP(xs: Any?): Any? {
     when {
         xs == null -> {
             return true
@@ -4242,7 +4242,7 @@ fun xaXifAbiRepsP(xs: Any?): Any? {
 }
 
 // True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index.
-fun xaXifAbiGuardsP(xs: Any?): Any? {
+private fun xaXifAbiGuardsP(xs: Any?): Any? {
     when {
         xs == null -> {
             return true
@@ -4260,7 +4260,7 @@ fun xaXifAbiGuardsP(xs: Any?): Any? {
 }
 
 // Count `(ngpr . nfp)` representations in rep list `rs`.
-fun xaXifAbiCntReps(rs: Any?, ng: Any?, nf: Any?): Any? {
+private fun xaXifAbiCntReps(rs: Any?, ng: Any?, nf: Any?): Any? {
     when {
         rs == null -> {
             return Pair(ng, nf)
@@ -4275,7 +4275,7 @@ fun xaXifAbiCntReps(rs: Any?, ng: Any?, nf: Any?): Any? {
 }
 
 // True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
-fun xaXifAbiWorkerKindOkP(k: Any?, tgt: Any?, ps: Any?, rs: Any?): Any? {
+private fun xaXifAbiWorkerKindOkP(k: Any?, tgt: Any?, ps: Any?, rs: Any?): Any? {
     val nrs = xaListLen(rs)
     val nps = xaListLen(ps)
     val rc = xaXifAbiCntReps(rs, 0L, 0L)
@@ -4350,7 +4350,7 @@ fun xaXifAbiEntryValidP(m: Any?): Any? {
 }
 
 // True for an interface item `(xif-meta (abi-entry ...))`.
-fun xaXifAbiItemP(it: Any?): Any? {
+private fun xaXifAbiItemP(it: Any?): Any? {
     return ((xaXifItemKindP(it, "xif-meta")) != null &&
         pairp(it.second) &&
         (xaXifAbiEntryP(nth(1L, it))) != null)
@@ -4358,7 +4358,7 @@ fun xaXifAbiItemP(it: Any?): Any? {
 
 // Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
 // longer matches the record), consed in order onto `acc`.
-fun xaXifAbiEntryStaleLoop(items: Any?, acc: Any?): Any? {
+private fun xaXifAbiEntryStaleLoop(items: Any?, acc: Any?): Any? {
     when {
         items == null -> {
             return reverse(acc)
@@ -4383,7 +4383,7 @@ fun xaXifAbiEntryStaleItems(items: Any?): Any? {
 }
 
 // True when some item of `items` is an `abi-entry` record.
-fun xaXifAbiAnyP(items: Any?): Any? {
+private fun xaXifAbiAnyP(items: Any?): Any? {
     when {
         items == null -> {
             return null
@@ -4398,7 +4398,7 @@ fun xaXifAbiAnyP(items: Any?): Any? {
 }
 
 // Parse a non-negative decimal integer string into a fixnum (defaults to 0 on empty/non-digit input).
-fun xaXaoParseUidLoop(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaXaoParseUidLoop(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -4412,7 +4412,7 @@ fun xaXaoParseUidLoop(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Convert a unit-index string argument into its non-negative integer unit id.
-fun xaXaoParseUid(s: Any?): Any? {
+private fun xaXaoParseUid(s: Any?): Any? {
     if (stringp(s) && s.size > 0L) {
         return xaXaoParseUidLoop(s, 0L, s.size, 0L)
     } else {
@@ -4421,7 +4421,7 @@ fun xaXaoParseUid(s: Any?): Any? {
 }
 
 // Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
-fun xaXaoUnitHasImportStk(stk: Any?): Any? {
+private fun xaXaoUnitHasImportStk(stk: Any?): Any? {
     when {
         stk == null -> {
             return null
@@ -4451,12 +4451,12 @@ fun xaXaoUnitHasImportStk(stk: Any?): Any? {
 }
 
 // Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration.
-fun xaXaoUnitHasImportP(forms: Any?): Any? {
+private fun xaXaoUnitHasImportP(forms: Any?): Any? {
     return xaXaoUnitHasImportStk(listOf(forms))
 }
 
 // Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
-fun xaXaoModExportSet(body: Any?, acc: Any?): Any? {
+private fun xaXaoModExportSet(body: Any?, acc: Any?): Any? {
     if (pairp(body) == null) {
         return acc
     } else {
@@ -4470,7 +4470,7 @@ fun xaXaoModExportSet(body: Any?, acc: Any?): Any? {
 }
 
 // Insert each symbol in an `(export ...)` tail into `acc`.
-fun xaXaoModExportSyms(xs: Any?, acc: Any?): Any? {
+private fun xaXaoModExportSyms(xs: Any?, acc: Any?): Any? {
     if (pairp(xs) == null) {
         return acc
     } else {
@@ -4483,7 +4483,7 @@ fun xaXaoModExportSyms(xs: Any?, acc: Any?): Any? {
 }
 
 // Return true if any `defmacro` inside a module body is exported, malformed, reserved, nested, or macro-generating.
-fun xaXaoModBodyExpMacP(body: Any?, exps: Any?): Any? {
+private fun xaXaoModBodyExpMacP(body: Any?, exps: Any?): Any? {
     if (pairp(body) == null) {
         return null
     } else {
@@ -4515,7 +4515,7 @@ fun xaXaoModBodyExpMacP(body: Any?, exps: Any?): Any? {
 }
 
 // Return true if `forms` contains any top-level, exported-module, nested, malformed, or macro-generating `defmacro`.
-fun xaXaoUnitHasExpMacP(forms: Any?): Any? {
+private fun xaXaoUnitHasExpMacP(forms: Any?): Any? {
     if (pairp(forms) == null) {
         return null
     } else {
@@ -4557,7 +4557,7 @@ fun xaXaoSpecialFormP(nm: Any?): Any? {
 
 // Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
 // strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
-fun xaXaoCollectPubDefs(forms: Any?, acc: Any?): Any? {
+private fun xaXaoCollectPubDefs(forms: Any?, acc: Any?): Any? {
     if (pairp(forms) == null) {
         if (acc == null) {
             return null
@@ -4617,7 +4617,7 @@ fun xaXaoCollectPubDefs(forms: Any?, acc: Any?): Any? {
 }
 
 // Record every non-local, non-special-form evaluated value/type reference from `todo` into AVL set `acc`.
-fun xaXaoCollectTodoExtRefs(todo: Any?, hmap: Any?, tmap: Any?, mmap: Any?, acc: Any?): Any? {
+private fun xaXaoCollectTodoExtRefs(todo: Any?, hmap: Any?, tmap: Any?, mmap: Any?, acc: Any?): Any? {
     if (todo == null) {
         return acc
     } else {

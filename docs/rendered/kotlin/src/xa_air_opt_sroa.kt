@@ -41,7 +41,7 @@ fun xaAirSroaDst1(ins: Any?): Any? {
 
 // True when a field operand of AIR type `ty` can stand in for a read: a variable, or an immediate one instruction
 // rematerializes (`h.const` for `val`, `l.add k 0` for `i64`).
-fun xaAirSroaOpOkP(op: Any?, ty: Any?): Any? {
+private fun xaAirSroaOpOkP(op: Any?, ty: Any?): Any? {
     val tag = if (pairp(op)) op.first else null
     when {
         tag == "var" -> {
@@ -62,37 +62,37 @@ fun xaAirSroaOpOkP(op: Any?, ty: Any?): Any? {
 // Root record of one candidate: (kind tag hdr slots elems ptr def-key del-keys). `slots` maps a tagged byte offset to
 // `(type . operand)`, `elems` holds the pair fields `(car cdr)`, `ptr` names the raw allocation (or nil), `def-key`
 // keys the defining instruction and `del-keys` the allocation and its initializing stores.
-fun xaAirSroaMkRoot(kind: Any?, tag: Any?, hdr: Any?, slots: Any?, elems: Any?, ptr: Any?, defKey: Any?, delKeys: Any?): Any? {
+private fun xaAirSroaMkRoot(kind: Any?, tag: Any?, hdr: Any?, slots: Any?, elems: Any?, ptr: Any?, defKey: Any?, delKeys: Any?): Any? {
     return listOf(kind, tag, hdr, slots, elems, ptr, defKey, delKeys)
 }
 
 // Kind name of a root record.
-fun xaAirSroaRKind(r: Any?): Any? {
+private fun xaAirSroaRKind(r: Any?): Any? {
     return nth(0L, r)
 }
 
 // Pointer tag of a root record.
-fun xaAirSroaRTag(r: Any?): Any? {
+private fun xaAirSroaRTag(r: Any?): Any? {
     return nth(1L, r)
 }
 
 // Header word of a root record (nil for a pair).
-fun xaAirSroaRHdr(r: Any?): Any? {
+private fun xaAirSroaRHdr(r: Any?): Any? {
     return nth(2L, r)
 }
 
 // Tagged-offset slot map of a root record.
-fun xaAirSroaRSlots(r: Any?): Any? {
+private fun xaAirSroaRSlots(r: Any?): Any? {
     return nth(3L, r)
 }
 
 // Pair fields `(car cdr)` of a root record.
-fun xaAirSroaRElems(r: Any?): Any? {
+private fun xaAirSroaRElems(r: Any?): Any? {
     return nth(4L, r)
 }
 
 // Header kind name of a scalar-replaceable raw allocation (raw i64/f64 struct or boxed vector), or nil.
-fun xaAirSroaHdrKind(hdr: Any?): Any? {
+private fun xaAirSroaHdrKind(hdr: Any?): Any? {
     val k = hdr and 255L
     when {
         k == 152L -> {
@@ -113,7 +113,7 @@ fun xaAirSroaHdrKind(hdr: Any?): Any? {
 // Static result of an `h.is` / `h.check` kind test on a root ('yes, 'no, or nil when undecided), evaluated exactly as
 // H-to-L lowers the test (`xa-air-h2l-kind-spec`): a pair has pointer tag 1, every other root pointer tag 5 and the
 // header subtag of its kind (so `vec` also holds for a raw struct), and a fresh record is never nil or a number.
-fun xaAirSroaKindTest(r: Any?, k: Any?): Any? {
+private fun xaAirSroaKindTest(r: Any?, k: Any?): Any? {
     val spec = xaAirH2lKindSpec(k)
     val tag = xaAirSroaRTag(r)
     val hdr = xaAirSroaRHdr(r)
@@ -156,7 +156,7 @@ fun xaAirSroaKindTest(r: Any?, k: Any?): Any? {
 }
 
 // Static truth of an `h.refine` / `h.check` fact on a root: kind and pointer-tag facts are decided, any other fact is not.
-fun xaAirSroaFactTest(r: Any?, f: Any?): Any? {
+private fun xaAirSroaFactTest(r: Any?, f: Any?): Any? {
     when {
         (pairp(f) && f.first == "kind") -> {
             return xaAirSroaKindTest(r, nth(1L, f))
@@ -175,7 +175,7 @@ fun xaAirSroaFactTest(r: Any?, f: Any?): Any? {
 }
 
 // Adds one to `cnt[name]` for each `(var name)` of `ops` (block-reference arguments included) that `keys` holds.
-fun xaAirSroaCountRefs(ops: Any?, keys: Any?, cnt: Any?): Any? {
+private fun xaAirSroaCountRefs(ops: Any?, keys: Any?, cnt: Any?): Any? {
     if (ops == null) {
         return cnt
     } else {
@@ -205,7 +205,7 @@ fun xaAirSroaCountRefs(ops: Any?, keys: Any?, cnt: Any?): Any? {
 }
 
 // Pass A over one block: indexes `l.alloc` results as `name -> (blk idx size hdr)`.
-fun xaAirSroaScanAllocs(insts: Any?, i: Any?, n: Any?, b: Any?, allocs: Any?): Any? {
+private fun xaAirSroaScanAllocs(insts: Any?, i: Any?, n: Any?, b: Any?, allocs: Any?): Any? {
     if (i >= n) {
         return allocs
     } else {
@@ -229,7 +229,7 @@ fun xaAirSroaScanAllocs(insts: Any?, i: Any?, n: Any?, b: Any?, allocs: Any?): A
 
 // Pass B over one block: for every `l.alloc` pointer, records its `l.store`s `(b i type off val)` and `l.tag`s
 // `(b i dst tag)` and counts every reference. Returns `(stores tags refs)`.
-fun xaAirSroaScanPtrUses(insts: Any?, i: Any?, n: Any?, b: Any?, allocs: Any?, st: Any?): Any? {
+private fun xaAirSroaScanPtrUses(insts: Any?, i: Any?, n: Any?, b: Any?, allocs: Any?, st: Any?): Any? {
     if (i >= n) {
         return st
     } else {
@@ -268,7 +268,7 @@ fun xaAirSroaScanPtrUses(insts: Any?, i: Any?, n: Any?, b: Any?, allocs: Any?, s
 // Folds a raw allocation's stores into a tagged-offset slot map plus the keys to delete, or nil when a store is not an
 // 8-byte aligned in-bounds i64/val/f64 field write between the allocation `ai` and the tag `ti` of block `ab`, writes a
 // slot twice, or stores a value no read can rematerialize.
-fun xaAirSroaStoreSlots(sts: Any?, ab: Any?, ai: Any?, ti: Any?, size: Any?, tag: Any?, slots: Any?, dels: Any?): Any? {
+private fun xaAirSroaStoreSlots(sts: Any?, ab: Any?, ai: Any?, ti: Any?, size: Any?, tag: Any?, slots: Any?, dels: Any?): Any? {
     if (sts == null) {
         return Pair(slots, dels)
     } else {
@@ -303,7 +303,7 @@ fun xaAirSroaStoreSlots(sts: Any?, ab: Any?, ai: Any?, ti: Any?, size: Any?, tag
 
 // Root record `(name . record)` of one tagged raw allocation, or nil when its tag, header, stores or reference count
 // (every reference must be one of its own initializing stores or its single `l.tag`) disqualify it.
-fun xaAirSroaAllocRoot(p: Any?, ainfo: Any?, stores: Any?, tags: Any?, refs: Any?): Any? {
+private fun xaAirSroaAllocRoot(p: Any?, ainfo: Any?, stores: Any?, tags: Any?, refs: Any?): Any? {
     val tg = tags[p]
     val sts = stores[p]
     val nref = refs[p]
@@ -341,7 +341,7 @@ fun xaAirSroaAllocRoot(p: Any?, ainfo: Any?, stores: Any?, tags: Any?, refs: Any
 }
 
 // Element slots of an `h.vec.new` root (element k at tagged offset 11+8k), or nil when an element cannot be read back.
-fun xaAirSroaVecSlots(args: Any?, k: Any?, slots: Any?): Any? {
+private fun xaAirSroaVecSlots(args: Any?, k: Any?, slots: Any?): Any? {
     when {
         args == null -> {
             return slots
@@ -356,7 +356,7 @@ fun xaAirSroaVecSlots(args: Any?, k: Any?, slots: Any?): Any? {
 }
 
 // Root record of a fresh composite value instruction (`h.vec.new` boxed vector or `h.cons` pair), or nil.
-fun xaAirSroaValueRoot(op: Any?, args: Any?, key: Any?): Any? {
+private fun xaAirSroaValueRoot(op: Any?, args: Any?, key: Any?): Any? {
     when {
         (op == "h.cons" &&
             xaListLen(args) == 2L &&
@@ -381,7 +381,7 @@ fun xaAirSroaValueRoot(op: Any?, args: Any?, key: Any?): Any? {
 
 // Pass C over one block: collects composite value roots, the `h.refine` / `h.check` forwarding pairs `(dst . src)` and
 // `h.const` integer and symbol constants. Returns `(roots names fwds)`.
-fun xaAirSroaScanValues(insts: Any?, i: Any?, n: Any?, b: Any?, acc: Any?): Any? {
+private fun xaAirSroaScanValues(insts: Any?, i: Any?, n: Any?, b: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -421,7 +421,7 @@ fun xaAirSroaScanValues(insts: Any?, i: Any?, n: Any?, b: Any?, acc: Any?): Any?
 }
 
 // Adds the raw allocation roots of `ps` (allocation pointer names) to `(roots names fwds)`.
-fun xaAirSroaAddAllocRoots(ps: Any?, allocs: Any?, st: Any?, acc: Any?): Any? {
+private fun xaAirSroaAddAllocRoots(ps: Any?, allocs: Any?, st: Any?, acc: Any?): Any? {
     if (ps == null) {
         return acc
     } else {
@@ -436,7 +436,7 @@ fun xaAirSroaAddAllocRoots(ps: Any?, allocs: Any?, st: Any?, acc: Any?): Any? {
 }
 
 // Discovery pass C over all blocks: composite value roots and forwarding pairs. Returns `(roots names fwds)`.
-fun xaAirSroaValuesLoop(blocks: Any?, b: Any?, nb: Any?, acc: Any?): Any? {
+private fun xaAirSroaValuesLoop(blocks: Any?, b: Any?, nb: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return acc
     } else {
@@ -446,7 +446,7 @@ fun xaAirSroaValuesLoop(blocks: Any?, b: Any?, nb: Any?, acc: Any?): Any? {
 }
 
 // Discovery pass B over all blocks (terminators included in the reference counts). Returns `(stores tags refs)`.
-fun xaAirSroaPtrLoop(blocks: Any?, b: Any?, nb: Any?, allocs: Any?, st: Any?): Any? {
+private fun xaAirSroaPtrLoop(blocks: Any?, b: Any?, nb: Any?, allocs: Any?, st: Any?): Any? {
     if (b >= nb) {
         return st
     } else {
@@ -459,7 +459,7 @@ fun xaAirSroaPtrLoop(blocks: Any?, b: Any?, nb: Any?, allocs: Any?, st: Any?): A
 }
 
 // Collects the `l.alloc` pointers of all blocks as `name -> (blk idx size hdr)`.
-fun xaAirSroaAllocsLoop(blocks: Any?, b: Any?, nb: Any?, allocs: Any?): Any? {
+private fun xaAirSroaAllocsLoop(blocks: Any?, b: Any?, nb: Any?, allocs: Any?): Any? {
     if (b >= nb) {
         return allocs
     } else {
@@ -469,7 +469,7 @@ fun xaAirSroaAllocsLoop(blocks: Any?, b: Any?, nb: Any?, allocs: Any?): Any? {
 }
 
 // Runs candidate discovery over a function's blocks. Returns `(roots names fwds)`.
-fun xaAirSroaDiscover(blocks: Any?, nb: Any?): Any? {
+private fun xaAirSroaDiscover(blocks: Any?, nb: Any?): Any? {
     val acc = xaAirSroaValuesLoop(blocks, 0L, nb, listOf(emptyMap(), null, null))
     val allocs = xaAirSroaAllocsLoop(blocks, 0L, nb, emptyMap())
     if (allocs.size == 0L) {
@@ -481,7 +481,7 @@ fun xaAirSroaDiscover(blocks: Any?, nb: Any?): Any? {
 }
 
 // Records every block-reference target of `ops` (and its argument list) into `inc` (name -> list of arg lists).
-fun xaAirSroaEdges(ops: Any?, inc: Any?): Any? {
+private fun xaAirSroaEdges(ops: Any?, inc: Any?): Any? {
     if (ops == null) {
         return inc
     } else {
@@ -502,7 +502,7 @@ fun xaAirSroaEdges(ops: Any?, inc: Any?): Any? {
 }
 
 // Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing.
-fun xaAirSroaInstTargets(insts: Any?, i: Any?, n: Any?, badt: Any?): Any? {
+private fun xaAirSroaInstTargets(insts: Any?, i: Any?, n: Any?, badt: Any?): Any? {
     if (i >= n) {
         return badt
     } else {
@@ -516,7 +516,7 @@ fun xaAirSroaInstTargets(insts: Any?, i: Any?, n: Any?, badt: Any?): Any? {
 }
 
 // Adds every block-reference target name of `ops` to the set `badt`.
-fun xaAirSroaMarkEdgeTargets(ops: Any?, badt: Any?): Any? {
+private fun xaAirSroaMarkEdgeTargets(ops: Any?, badt: Any?): Any? {
     if (ops == null) {
         return badt
     } else {
@@ -556,7 +556,7 @@ fun xaAirSroaCfgLoop(blocks: Any?, b: Any?, nb: Any?, inc: Any?, badt: Any?): An
 }
 
 // Forwards aliases through `h.refine` / `h.check` pairs. Returns `(alias . changed)`.
-fun xaAirSroaAliasFwds(fwds: Any?, alias: Any?, chg: Any?): Any? {
+private fun xaAirSroaAliasFwds(fwds: Any?, alias: Any?, chg: Any?): Any? {
     if (fwds == null) {
         return Pair(alias, chg)
     } else {
@@ -571,7 +571,7 @@ fun xaAirSroaAliasFwds(fwds: Any?, alias: Any?, chg: Any?): Any? {
 }
 
 // Common root of argument `j` over every incoming argument list, or nil when one is missing or not an alias of it.
-fun xaAirSroaCommonRoot(arglists: Any?, j: Any?, alias: Any?, root: Any?): Any? {
+private fun xaAirSroaCommonRoot(arglists: Any?, j: Any?, alias: Any?, root: Any?): Any? {
     if (arglists == null) {
         return root
     } else {
@@ -587,7 +587,7 @@ fun xaAirSroaCommonRoot(arglists: Any?, j: Any?, alias: Any?, root: Any?): Any? 
 
 // Aliases each parameter of one block whose incoming arguments all alias one root; records it in `pmap`
 // (name -> (block . index)). Returns `(alias pmap changed)`.
-fun xaAirSroaAliasBparams(ps: Any?, j: Any?, bname: Any?, arglists: Any?, nps: Any?, alias: Any?, pmap: Any?, chg: Any?): Any? {
+private fun xaAirSroaAliasBparams(ps: Any?, j: Any?, bname: Any?, arglists: Any?, nps: Any?, alias: Any?, pmap: Any?, chg: Any?): Any? {
     if (ps == null) {
         return listOf(alias, pmap, chg)
     } else {
@@ -612,7 +612,7 @@ fun xaAirSroaAliasBparams(ps: Any?, j: Any?, bname: Any?, arglists: Any?, nps: A
 }
 
 // True when every incoming argument list has exactly `n` entries.
-fun xaAirSroaArgLensP(arglists: Any?, n: Any?): Any? {
+private fun xaAirSroaArgLensP(arglists: Any?, n: Any?): Any? {
     when {
         arglists == null -> {
             return true
@@ -627,7 +627,7 @@ fun xaAirSroaArgLensP(arglists: Any?, n: Any?): Any? {
 }
 
 // One parameter-aliasing sweep over all eligible blocks. Returns `(alias pmap changed)`.
-fun xaAirSroaAliasBlocks(blocks: Any?, b: Any?, nb: Any?, inc: Any?, badt: Any?, alias: Any?, pmap: Any?, chg: Any?): Any? {
+private fun xaAirSroaAliasBlocks(blocks: Any?, b: Any?, nb: Any?, inc: Any?, badt: Any?, alias: Any?, pmap: Any?, chg: Any?): Any? {
     if (b >= nb) {
         return listOf(alias, pmap, chg)
     } else {
@@ -645,7 +645,7 @@ fun xaAirSroaAliasBlocks(blocks: Any?, b: Any?, nb: Any?, inc: Any?, badt: Any?,
 
 // Alias fixpoint over forwarding instructions and block parameters (bounded by `fuel` sweeps).
 // Returns `(alias . pmap)`, `alias` mapping every alias name (roots included) to its root name.
-fun xaAirSroaAliasFix(blocks: Any?, inc: Any?, badt: Any?, fwds: Any?, alias: Any?, pmap: Any?, fuel: Long): Any? {
+private fun xaAirSroaAliasFix(blocks: Any?, inc: Any?, badt: Any?, fwds: Any?, alias: Any?, pmap: Any?, fuel: Long): Any? {
     val fr = xaAirSroaAliasFwds(fwds, alias, null)
     val br = xaAirSroaAliasBlocks(blocks, 0L, blocks.size, inc, badt, fr.first, pmap, null)
     if (fuel > 0L && (fr.second != null || (nth(2L, br)) != null)) {
@@ -665,7 +665,7 @@ fun xaAirSroaSeedAlias(names: Any?, alias: Any?): Any? {
 }
 
 // Active root record of an operand (an alias of a root in `good`), or nil.
-fun xaAirSroaOpRoot(op: Any?, ctx: Any?, good: Any?): Any? {
+private fun xaAirSroaOpRoot(op: Any?, ctx: Any?, good: Any?): Any? {
     val nm = xaFfiCstrOpVar(op)
     val rn = if (nm == null) null else (nth(1L, ctx))[nm]
     if (rn != null && good.containsKey(rn)) {
@@ -676,7 +676,7 @@ fun xaAirSroaOpRoot(op: Any?, ctx: Any?, good: Any?): Any? {
 }
 
 // Known i64 integer of an operand (`imm-i` or a propagated i64 constant), or nil.
-fun xaAirSroaCiOf(op: Any?, ci: Any?): Any? {
+private fun xaAirSroaCiOf(op: Any?, ci: Any?): Any? {
     val k = xaAirSroaImmInt(op)
     if (k != null) {
         return k
@@ -691,7 +691,7 @@ fun xaAirSroaCiOf(op: Any?, ci: Any?): Any? {
 }
 
 // Known val constant of an operand as `(i . k)` or `(s . name)`, or nil.
-fun xaAirSroaCvOf(op: Any?, cv: Any?): Any? {
+private fun xaAirSroaCvOf(op: Any?, cv: Any?): Any? {
     val tag = if (pairp(op)) op.first else null
     when {
         tag == "imm-i" -> {
@@ -738,7 +738,7 @@ fun xaAirSroaFoldI64(op: Any?, args: Any?, ci: Any?): Any? {
 }
 
 // Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil.
-fun xaAirSroaFoldCmp(op: Any?, args: Any?, ci: Any?): Any? {
+private fun xaAirSroaFoldCmp(op: Any?, args: Any?, ci: Any?): Any? {
     val a = xaAirSroaCiOf(nth(0L, args), ci)
     val b = xaAirSroaCiOf(nth(1L, args), ci)
     if (a == null || b == null || a < 0L || b < 0L) {
@@ -784,7 +784,7 @@ fun xaAirSroaFoldCmp(op: Any?, args: Any?, ci: Any?): Any? {
 }
 
 // Folds a fixnum comparison or identity test of two known val constants to 'true / 'false, or nil.
-fun xaAirSroaFoldVcmp(op: Any?, args: Any?, cv: Any?): Any? {
+private fun xaAirSroaFoldVcmp(op: Any?, args: Any?, cv: Any?): Any? {
     val a = xaAirSroaCvOf(nth(0L, args), cv)
     val b = xaAirSroaCvOf(nth(1L, args), cv)
     when {
@@ -844,7 +844,7 @@ fun xaAirSroaFoldVcmp(op: Any?, args: Any?, cv: Any?): Any? {
 
 // Field operand a read of root `r` yields, or nil: `l.load` (type `ty`, tagged offset), `h.car` / `h.cdr`, or
 // `h.vec.ref` with a known non-negative index. A header read is resolved separately.
-fun xaAirSroaFieldOp(r: Any?, op: Any?, args: Any?, ci: Any?, cv: Any?): Any? {
+private fun xaAirSroaFieldOp(r: Any?, op: Any?, args: Any?, ci: Any?, cv: Any?): Any? {
     when {
         op == "l.load" -> {
             val ty = xaAirSroaImmType(nth(0L, args))
@@ -879,7 +879,7 @@ fun xaAirSroaFieldOp(r: Any?, op: Any?, args: Any?, ci: Any?, cv: Any?): Any? {
 }
 
 // True when an `l.load` of root `r` reads its header word.
-fun xaAirSroaHdrLoadP(r: Any?, args: Any?): Any? {
+private fun xaAirSroaHdrLoadP(r: Any?, args: Any?): Any? {
     return (xaAirSroaRHdr(r) != null &&
         xaListLen(args) == 3L &&
         xaAirSroaImmType(nth(0L, args)) == "i64" &&
@@ -887,7 +887,7 @@ fun xaAirSroaHdrLoadP(r: Any?, args: Any?): Any? {
 }
 
 // Vector length of an active vector root, from its length slot, or nil.
-fun xaAirSroaVecLen(r: Any?): Any? {
+private fun xaAirSroaVecLen(r: Any?): Any? {
     val s = xaAirSroaRSlots(r)[3L]
     if (xaAirSroaRKind(r) == "vec" && pairp(s) && s.first == "i64") {
         return xaAirSroaImmInt(s.second)
@@ -898,7 +898,7 @@ fun xaAirSroaVecLen(r: Any?): Any? {
 
 // Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
 // vector lengths and the comparisons over them. Returns `(ci cv cb)`.
-fun xaAirSroaConstInst(ins: Any?, ctx: Any?, good: Any?, cs: Any?): Any? {
+private fun xaAirSroaConstInst(ins: Any?, ctx: Any?, good: Any?, cs: Any?): Any? {
     val op = xaAirInstOp(ins).toString()
     val args = xaAirInstArgs(ins)
     val d0 = xaAirSroaDst1(ins)
@@ -1009,7 +1009,7 @@ fun xaAirSroaConstInst(ins: Any?, ctx: Any?, good: Any?, cs: Any?): Any? {
 }
 
 // Constant sweep over one block's instructions.
-fun xaAirSroaConstInsts(insts: Any?, i: Any?, n: Any?, ctx: Any?, good: Any?, cs: Any?): Any? {
+private fun xaAirSroaConstInsts(insts: Any?, i: Any?, n: Any?, ctx: Any?, good: Any?, cs: Any?): Any? {
     if (i >= n) {
         return cs
     } else {
@@ -1025,7 +1025,7 @@ fun xaAirSroaConstInsts(insts: Any?, i: Any?, n: Any?, ctx: Any?, good: Any?, cs
 }
 
 // Constant sweeps over all blocks, repeated (bounded by `fuel`) until no new fact appears. Returns `(ci cv cb)`.
-fun xaAirSroaConsts(blocks: Any?, b: Any?, nb: Any?, ctx: Any?, good: Any?, cs: Any?, fuel: Long, n0: Long): Any? {
+private fun xaAirSroaConsts(blocks: Any?, b: Any?, nb: Any?, ctx: Any?, good: Any?, cs: Any?, fuel: Long, n0: Long): Any? {
     if (b >= nb) {
         val n1 = (nth(0L, cs)).size + ((nth(1L, cs)).size + (nth(2L, cs)).size)
         if (fuel > 0L && !(n1 == n0)) {
@@ -1056,7 +1056,7 @@ fun xaAirSroaSuccNames(blk: Any?, cb: Any?): Any? {
 }
 
 // Appends the instruction-level block-reference targets of `insts` to `acc`.
-fun xaAirSroaInstSuccs(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaAirSroaInstSuccs(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -1065,7 +1065,7 @@ fun xaAirSroaInstSuccs(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Prepends the block-reference target names of `ops` to `acc`.
-fun xaAirSroaEdgeNames(ops: Any?, acc: Any?): Any? {
+private fun xaAirSroaEdgeNames(ops: Any?, acc: Any?): Any? {
     if (ops == null) {
         return acc
     } else {
@@ -1086,7 +1086,7 @@ fun xaAirSroaEdgeNames(ops: Any?, acc: Any?): Any? {
 }
 
 // Worklist reachability from the entry block over decided edges. Returns the set of reachable block names.
-fun xaAirSroaReach(work: Any?, blocks: Any?, blkidx: Any?, cb: Any?, seen: Any?): Any? {
+private fun xaAirSroaReach(work: Any?, blocks: Any?, blkidx: Any?, cb: Any?, seen: Any?): Any? {
     if (work == null) {
         return seen
     } else {
@@ -1112,7 +1112,7 @@ fun xaAirSroaReach(work: Any?, blocks: Any?, blkidx: Any?, cb: Any?, seen: Any?)
 
 // Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
 // a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
-fun xaAirSroaAliasArgs(args: Any?, j: Any?, ctx: Any?, good: Any?, acc: Any?): Any? {
+private fun xaAirSroaAliasArgs(args: Any?, j: Any?, ctx: Any?, good: Any?, acc: Any?): Any? {
     if (args == null) {
         return acc
     } else {
@@ -1143,7 +1143,7 @@ fun xaAirSroaAliasArgs(args: Any?, j: Any?, ctx: Any?, good: Any?, acc: Any?): A
 }
 
 // Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
-fun xaAirSroaAliasNested(ops: Any?, ctx: Any?, good: Any?, acc: Any?): Any? {
+private fun xaAirSroaAliasNested(ops: Any?, ctx: Any?, good: Any?, acc: Any?): Any? {
     if (ops == null) {
         return acc
     } else {
@@ -1180,7 +1180,7 @@ fun xaAirSroaMarkBad(hits: Any?, bad: Any?): Any? {
 // Rewrite action for one use of root `r` at operand `pos` of instruction `ins`, or nil when the use escapes:
 // 'del (a decided forwarding check whose result `alias` maps to the same root `rn`), `(rep inst)` or
 // `(val dst type operand)` for a field read.
-fun xaAirSroaUseAction(r: Any?, rn: Any?, pos: Any?, ins: Any?, cs: Any?, alias: Any?): Any? {
+private fun xaAirSroaUseAction(r: Any?, rn: Any?, pos: Any?, ins: Any?, cs: Any?, alias: Any?): Any? {
     val op = xaAirInstOp(ins).toString()
     val args = xaAirInstArgs(ins)
     val dsts = xaAirInstDsts(ins)
@@ -1257,7 +1257,7 @@ fun xaAirSroaUseAction(r: Any?, rn: Any?, pos: Any?, ins: Any?, cs: Any?, alias:
 
 // Classifies the instructions of one reachable block. Returns `(bad acts)`, `acts` mapping a root name to its list of
 // `(key . action)`.
-fun xaAirSroaClassifyInsts(insts: Any?, i: Any?, n: Any?, b: Any?, ctx: Any?, good: Any?, cs: Any?, bad: Any?, acts: Any?): Any? {
+private fun xaAirSroaClassifyInsts(insts: Any?, i: Any?, n: Any?, b: Any?, ctx: Any?, good: Any?, cs: Any?, bad: Any?, acts: Any?): Any? {
     if (i >= n) {
         return listOf(bad, acts)
     } else {
@@ -1295,7 +1295,7 @@ fun xaAirSroaClassifyInsts(insts: Any?, i: Any?, n: Any?, b: Any?, ctx: Any?, go
 
 // Checks the block-reference arguments of a reachable terminator: an active alias may only flow into a parameter that
 // aliases the same root. Returns the updated bad set.
-fun xaAirSroaClassifyEdge(bname: Any?, args: Any?, j: Any?, ctx: Any?, good: Any?, bad: Any?): Any? {
+private fun xaAirSroaClassifyEdge(bname: Any?, args: Any?, j: Any?, ctx: Any?, good: Any?, bad: Any?): Any? {
     if (args == null) {
         return bad
     } else {
@@ -1318,7 +1318,7 @@ fun xaAirSroaClassifyEdge(bname: Any?, args: Any?, j: Any?, ctx: Any?, good: Any
 }
 
 // True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
-fun xaAirSroaGrpEdgeP(ctx: Any?, good: Any?, pn: Any?, rn: Any?): Any? {
+private fun xaAirSroaGrpEdgeP(ctx: Any?, good: Any?, pn: Any?, rn: Any?): Any? {
     val gid = if (pn == null) null else (nth(6L, ctx))[pn]
     return (gid != null &&
         good.containsKey(pn) &&
@@ -1326,7 +1326,7 @@ fun xaAirSroaGrpEdgeP(ctx: Any?, good: Any?, pn: Any?, rn: Any?): Any? {
 }
 
 // Name of parameter `j` of block `bname`, or nil.
-fun xaAirSroaParamNameAt(ctx: Any?, bname: Any?, j: Any?): Any? {
+private fun xaAirSroaParamNameAt(ctx: Any?, bname: Any?, j: Any?): Any? {
     val bi = (nth(3L, ctx))[bname]
     if (bi == null) {
         return null
@@ -1341,7 +1341,7 @@ fun xaAirSroaParamNameAt(ctx: Any?, bname: Any?, j: Any?): Any? {
 }
 
 // Checks all operands of a reachable terminator (decided branches folded first): a direct alias operand escapes.
-fun xaAirSroaClassifyTerm(ops: Any?, ctx: Any?, good: Any?, bad: Any?): Any? {
+private fun xaAirSroaClassifyTerm(ops: Any?, ctx: Any?, good: Any?, bad: Any?): Any? {
     if (ops == null) {
         return bad
     } else {
@@ -1372,7 +1372,7 @@ fun xaAirSroaClassifyTerm(ops: Any?, ctx: Any?, good: Any?, bad: Any?): Any? {
 }
 
 // Classifies every reachable block. Returns `(bad acts)`.
-fun xaAirSroaClassify(blocks: Any?, b: Any?, nb: Any?, ctx: Any?, good: Any?, cs: Any?, reach: Any?, bad: Any?, acts: Any?): Any? {
+private fun xaAirSroaClassify(blocks: Any?, b: Any?, nb: Any?, ctx: Any?, good: Any?, cs: Any?, reach: Any?, bad: Any?, acts: Any?): Any? {
     if (b >= nb) {
         return listOf(bad, acts)
     } else {
@@ -1390,7 +1390,7 @@ fun xaAirSroaClassify(blocks: Any?, b: Any?, nb: Any?, ctx: Any?, good: Any?, cs
 }
 
 // Removes the roots of `names` that `bad` holds from the active set. Returns `(good . removed-any)`.
-fun xaAirSroaDropBad(names: Any?, bad: Any?, good: Any?, chg: Any?): Any? {
+private fun xaAirSroaDropBad(names: Any?, bad: Any?, good: Any?, chg: Any?): Any? {
     when {
         names == null -> {
             return Pair(good, chg)
@@ -1406,7 +1406,7 @@ fun xaAirSroaDropBad(names: Any?, bad: Any?, good: Any?, chg: Any?): Any? {
 
 // Shrinks the active root set to a fixed point: constant facts and reachability come from the active roots only, and a
 // root with an escaping use in a reachable block leaves the set. Returns `(good cs reach acts)`.
-fun xaAirSroaSolve(ctx: Any?, good: Any?, fuel: Long): Any? {
+private fun xaAirSroaSolve(ctx: Any?, good: Any?, fuel: Long): Any? {
     val blocks = nth(2L, ctx)
     val nb = blocks.size
     val cs = xaAirSroaConsts(blocks, 0L, nb, ctx, good, listOf(emptyMap(), emptyMap(), emptyMap()), 6L, 0L)
@@ -1424,7 +1424,7 @@ fun xaAirSroaSolve(ctx: Any?, good: Any?, fuel: Long): Any? {
 
 // Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
 // `(good . removed-any)`.
-fun xaAirSroaGrpProp(gids: Any?, gmem: Any?, good: Any?, chg: Any?): Any? {
+private fun xaAirSroaGrpProp(gids: Any?, gmem: Any?, good: Any?, chg: Any?): Any? {
     if (gids == null) {
         return Pair(good, chg)
     } else {
@@ -1455,7 +1455,7 @@ fun xaAirSroaAnyInP(xs: Any?, s: Any?): Any? {
 }
 
 // Removes every name of `xs` from the set `s`.
-fun xaAirSroaDelAll(xs: Any?, s: Any?): Any? {
+private fun xaAirSroaDelAll(xs: Any?, s: Any?): Any? {
     if (xs == null) {
         return s
     } else {
@@ -1465,7 +1465,7 @@ fun xaAirSroaDelAll(xs: Any?, s: Any?): Any? {
 
 // Builds the rewrite tables of the surviving roots: `(act subst dead drop)` with `act` (key -> action), `subst`
 // (field read dst -> variable), `dead` (alias names) and `drop` (block name -> dropped parameter indices).
-fun xaAirSroaPlan(names: Any?, ctx: Any?, good: Any?, acts: Any?, tbl: Any?): Any? {
+private fun xaAirSroaPlan(names: Any?, ctx: Any?, good: Any?, acts: Any?, tbl: Any?): Any? {
     if (names == null) {
         return tbl
     } else {
@@ -1488,7 +1488,7 @@ fun xaAirSroaPlan(names: Any?, ctx: Any?, good: Any?, acts: Any?, tbl: Any?): An
 }
 
 // Marks the defining, allocation and store instruction keys of a surviving root for deletion.
-fun xaAirSroaPlanDels(keys: Any?, act: Any?): Any? {
+private fun xaAirSroaPlanDels(keys: Any?, act: Any?): Any? {
     when {
         keys == null -> {
             return act
@@ -1503,7 +1503,7 @@ fun xaAirSroaPlanDels(keys: Any?, act: Any?): Any? {
 }
 
 // Adds one root's use actions to `act`, routing variable field reads into `subst`. Returns `(act . subst)`.
-fun xaAirSroaPlanActs(`as`: Any?, act: Any?, subst: Any?): Any? {
+private fun xaAirSroaPlanActs(`as`: Any?, act: Any?, subst: Any?): Any? {
     if (`as` == null) {
         return Pair(act, subst)
     } else {
@@ -1518,7 +1518,7 @@ fun xaAirSroaPlanActs(`as`: Any?, act: Any?, subst: Any?): Any? {
 }
 
 // Collects the dead alias names and dropped block parameters of the surviving roots by walking the alias names.
-fun xaAirSroaPlanAliases(anames: Any?, ctx: Any?, good: Any?, dead: Any?, drop: Any?): Any? {
+private fun xaAirSroaPlanAliases(anames: Any?, ctx: Any?, good: Any?, dead: Any?, drop: Any?): Any? {
     if (anames == null) {
         return Pair(dead, drop)
     } else {
@@ -1581,7 +1581,7 @@ fun xaAirSroaSubstOps(ops: Any?, tbl: Any?, acc: Any?): Any? {
 }
 
 // Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
-fun xaAirSroaSubstBlkRef(op: Any?, tbl: Any?): Any? {
+private fun xaAirSroaSubstBlkRef(op: Any?, tbl: Any?): Any? {
     return listOf(
         "blk-ref",
         nth(1L, op),
@@ -1597,7 +1597,7 @@ fun xaAirSroaSubstBlkRef(op: Any?, tbl: Any?): Any? {
 }
 
 // Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
-fun xaAirSroaDropArgs(args: Any?, j: Any?, dj: Any?, sp: Any?, tbl: Any?, acc: Any?): Any? {
+private fun xaAirSroaDropArgs(args: Any?, j: Any?, dj: Any?, sp: Any?, tbl: Any?, acc: Any?): Any? {
     val se = if (args == null) null else xaAirSroaAssq(j, sp)
     when {
         args == null -> {
@@ -1630,7 +1630,7 @@ fun xaAirSroaDropArgs(args: Any?, j: Any?, dj: Any?, sp: Any?, tbl: Any?, acc: A
 }
 
 // Entry `(j . specs)` of a split list, or nil.
-fun xaAirSroaAssq(j: Any?, sp: Any?): Any? {
+private fun xaAirSroaAssq(j: Any?, sp: Any?): Any? {
     when {
         sp == null -> {
             return null
@@ -1645,7 +1645,7 @@ fun xaAirSroaAssq(j: Any?, sp: Any?): Any? {
 }
 
 // Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
-fun xaAirSroaExpand(op: Any?, specs: Any?, tbl: Any?, acc: Any?): Any? {
+private fun xaAirSroaExpand(op: Any?, specs: Any?, tbl: Any?, acc: Any?): Any? {
     if (specs == null) {
         return acc
     } else {
@@ -1670,7 +1670,7 @@ fun xaAirSroaExpand(op: Any?, specs: Any?, tbl: Any?, acc: Any?): Any? {
 }
 
 // Facts with `len-of` references renamed through `subst` and dropped when they name a dead alias or a non-variable.
-fun xaAirSroaFacts(facts: Any?, subst: Any?, dead: Any?, acc: Any?): Any? {
+private fun xaAirSroaFacts(facts: Any?, subst: Any?, dead: Any?, acc: Any?): Any? {
     if (facts == null) {
         return reverse(acc)
     } else {
@@ -1690,7 +1690,7 @@ fun xaAirSroaFacts(facts: Any?, subst: Any?, dead: Any?, acc: Any?): Any? {
 }
 
 // Materializes a non-variable field operand read into `dst` of type `ty` (`h.const` or `l.add k 0`).
-fun xaAirSroaRemat(dst: Any?, ty: Any?, op: Any?, src: Any?): Any? {
+private fun xaAirSroaRemat(dst: Any?, ty: Any?, op: Any?, src: Any?): Any? {
     if (ty == "i64") {
         return xaAirMkInst(
             listOf(listOf(dst, "i64")),
@@ -1706,7 +1706,7 @@ fun xaAirSroaRemat(dst: Any?, ty: Any?, op: Any?, src: Any?): Any? {
 }
 
 // Rewrites one block's instructions under the plan. Returns the new instruction list (reversed in `acc`).
-fun xaAirSroaRwInsts(insts: Any?, i: Any?, n: Any?, b: Any?, tbl: Any?, acc: Any?): Any? {
+private fun xaAirSroaRwInsts(insts: Any?, i: Any?, n: Any?, b: Any?, tbl: Any?, acc: Any?): Any? {
     if (i >= n) {
         return reverse(acc)
     } else {
@@ -1758,7 +1758,7 @@ fun xaAirSroaRwInsts(insts: Any?, i: Any?, n: Any?, b: Any?, tbl: Any?, acc: Any
 
 // Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
 // the rest renamed like instruction facts.
-fun xaAirSroaRwParams(ps: Any?, j: Any?, dj: Any?, sp: Any?, tbl: Any?, acc: Any?): Any? {
+private fun xaAirSroaRwParams(ps: Any?, j: Any?, dj: Any?, sp: Any?, tbl: Any?, acc: Any?): Any? {
     when {
         ps == null -> {
             return reverse(acc)
@@ -1839,7 +1839,7 @@ fun xaAirSroaBlkidx(blocks: Any?, b: Any?, nb: Any?, idx: Any?): Any? {
 
 // One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
 // this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
-fun xaAirSroaRound(fn: Any?, tailsOk: Any?): Any? {
+private fun xaAirSroaRound(fn: Any?, tailsOk: Any?): Any? {
     val r = xaAirSroaRoundCore(fn)
     if (r == fn) {
         return xaAirSroaVersionTry(fn, tailsOk)
@@ -1850,7 +1850,7 @@ fun xaAirSroaRound(fn: Any?, tailsOk: Any?): Any? {
 
 // One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
 // the rewrite. Returns `fn` itself when no root survives.
-fun xaAirSroaRoundCore(fn: Any?): Any? {
+private fun xaAirSroaRoundCore(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
     val disc = xaAirSroaDiscover(blocks, nb)
@@ -1906,7 +1906,7 @@ fun xaAirSroaRoundCore(fn: Any?): Any? {
 }
 
 // Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
-fun xaAirSroaApply(fn: Any?, blocks: Any?, nb: Any?, ctx: Any?, af: Any?, gx: Any?, sv: Any?): Any? {
+private fun xaAirSroaApply(fn: Any?, blocks: Any?, nb: Any?, ctx: Any?, af: Any?, gx: Any?, sv: Any?): Any? {
     val good = nth(0L, sv)
     val t0 = xaAirSroaPlan(
         nth(5L, ctx),
@@ -1931,7 +1931,7 @@ fun xaAirSroaApply(fn: Any?, blocks: Any?, nb: Any?, ctx: Any?, af: Any?, gx: An
 }
 
 // Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
-fun xaAirSroaPlanSplit(ps: Any?, good: Any?, spl: Any?): Any? {
+private fun xaAirSroaPlanSplit(ps: Any?, good: Any?, spl: Any?): Any? {
     if (ps == null) {
         return spl
     } else {
@@ -1945,7 +1945,7 @@ fun xaAirSroaPlanSplit(ps: Any?, good: Any?, spl: Any?): Any? {
 }
 
 // Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
-fun xaAirSroaSpecParams(specs: Any?, acc: Any?): Any? {
+private fun xaAirSroaSpecParams(specs: Any?, acc: Any?): Any? {
     if (specs == null) {
         return acc
     } else {
@@ -1957,7 +1957,7 @@ fun xaAirSroaSpecParams(specs: Any?, acc: Any?): Any? {
 }
 
 // Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
-fun xaAirSroaCvInsts(insts: Any?, i: Any?, n: Any?, cvm: Any?): Any? {
+private fun xaAirSroaCvInsts(insts: Any?, i: Any?, n: Any?, cvm: Any?): Any? {
     if (i >= n) {
         return cvm
     } else {
@@ -1984,7 +1984,7 @@ fun xaAirSroaCvScan(blocks: Any?, b: Any?, nb: Any?, cvm: Any?): Any? {
 }
 
 // Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
-fun xaAirSroaOpConst(op: Any?, cvm: Any?): Any? {
+private fun xaAirSroaOpConst(op: Any?, cvm: Any?): Any? {
     val tag = if (pairp(op)) op.first else null
     when {
         tag == "var" -> {
@@ -2037,7 +2037,7 @@ fun xaAirSroaDefnames(blocks: Any?, b: Any?, nb: Any?, s: Any?): Any? {
 }
 
 // Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`.
-fun xaAirSroaIncEdges(ops: Any?, b: Any?, inc: Any?): Any? {
+private fun xaAirSroaIncEdges(ops: Any?, b: Any?, inc: Any?): Any? {
     if (ops == null) {
         return inc
     } else {
@@ -2073,7 +2073,7 @@ fun xaAirSroaIncSrc(blocks: Any?, b: Any?, nb: Any?, inc: Any?): Any? {
 }
 
 // True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
-fun xaAirSroaSrcLensP(es: Any?, n: Any?): Any? {
+private fun xaAirSroaSrcLensP(es: Any?, n: Any?): Any? {
     when {
         es == null -> {
             return true
@@ -2088,7 +2088,7 @@ fun xaAirSroaSrcLensP(es: Any?, n: Any?): Any? {
 }
 
 // Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
-fun xaAirSroaGcParams(ps: Any?, j: Any?, bname: Any?, alias: Any?, cand: Any?): Any? {
+private fun xaAirSroaGcParams(ps: Any?, j: Any?, bname: Any?, alias: Any?, cand: Any?): Any? {
     if (ps == null) {
         return cand
     } else {
@@ -2104,7 +2104,7 @@ fun xaAirSroaGcParams(ps: Any?, j: Any?, bname: Any?, alias: Any?, cand: Any?): 
 }
 
 // Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
-fun xaAirSroaGcBlocks(blocks: Any?, b: Any?, nb: Any?, inc: Any?, badt: Any?, alias: Any?, cand: Any?): Any? {
+private fun xaAirSroaGcBlocks(blocks: Any?, b: Any?, nb: Any?, inc: Any?, badt: Any?, alias: Any?, cand: Any?): Any? {
     if (b >= nb) {
         return cand
     } else {
@@ -2135,7 +2135,7 @@ fun xaAirSroaGcBlocks(blocks: Any?, b: Any?, nb: Any?, inc: Any?, badt: Any?, al
 
 // Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
 // variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
-fun xaAirSroaArgClass(op: Any?, src: Any?, alias: Any?, roots: Any?, cand: Any?, extOk: Any?): Any? {
+private fun xaAirSroaArgClass(op: Any?, src: Any?, alias: Any?, roots: Any?, cand: Any?, extOk: Any?): Any? {
     val nm = xaFfiCstrOpVar(op)
     when {
         nm == null -> {
@@ -2157,7 +2157,7 @@ fun xaAirSroaArgClass(op: Any?, src: Any?, alias: Any?, roots: Any?, cand: Any?,
 }
 
 // True when argument `j` of every incoming edge of `es` classifies.
-fun xaAirSroaGcArgsOk(es: Any?, j: Any?, alias: Any?, roots: Any?, cand: Any?, extOk: Any?): Any? {
+private fun xaAirSroaGcArgsOk(es: Any?, j: Any?, alias: Any?, roots: Any?, cand: Any?, extOk: Any?): Any? {
     when {
         es == null -> {
             return true
@@ -2172,7 +2172,7 @@ fun xaAirSroaGcArgsOk(es: Any?, j: Any?, alias: Any?, roots: Any?, cand: Any?, e
 }
 
 // One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
-fun xaAirSroaGcSweep(names: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, extOk: Any?, chg: Any?): Any? {
+private fun xaAirSroaGcSweep(names: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, extOk: Any?, chg: Any?): Any? {
     if (names == null) {
         return Pair(cand, chg)
     } else {
@@ -2186,7 +2186,7 @@ fun xaAirSroaGcSweep(names: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any
 }
 
 // Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
-fun xaAirSroaGcFix(names: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, extOk: Any?, fuel: Long): Any? {
+private fun xaAirSroaGcFix(names: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, extOk: Any?, fuel: Long): Any? {
     val r = xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, null)
     when {
         !(r.second != null) -> {
@@ -2202,7 +2202,7 @@ fun xaAirSroaGcFix(names: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?,
 }
 
 // Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
-fun xaAirSroaGcPairsEs(es: Any?, j: Any?, p: Any?, cand: Any?, acc: Any?): Any? {
+private fun xaAirSroaGcPairsEs(es: Any?, j: Any?, p: Any?, cand: Any?, acc: Any?): Any? {
     if (es == null) {
         return acc
     } else {
@@ -2218,7 +2218,7 @@ fun xaAirSroaGcPairsEs(es: Any?, j: Any?, p: Any?, cand: Any?, acc: Any?): Any? 
 }
 
 // Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
-fun xaAirSroaGcPairs(names: Any?, inc: Any?, cand: Any?, acc: Any?): Any? {
+private fun xaAirSroaGcPairs(names: Any?, inc: Any?, cand: Any?, acc: Any?): Any? {
     if (names == null) {
         return acc
     } else {
@@ -2242,7 +2242,7 @@ fun xaAirSroaLabInit(names: Any?, k: Long, lab: Any?): Any? {
 }
 
 // One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
-fun xaAirSroaLabSweep(pairs: Any?, lab: Any?, chg: Any?): Any? {
+private fun xaAirSroaLabSweep(pairs: Any?, lab: Any?, chg: Any?): Any? {
     if (pairs == null) {
         return Pair(lab, chg)
     } else {
@@ -2265,7 +2265,7 @@ fun xaAirSroaLabSweep(pairs: Any?, lab: Any?, chg: Any?): Any? {
 }
 
 // Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
-fun xaAirSroaLabFix(pairs: Any?, lab: Any?, fuel: Long): Any? {
+private fun xaAirSroaLabFix(pairs: Any?, lab: Any?, fuel: Long): Any? {
     val r = xaAirSroaLabSweep(pairs, lab, null)
     if (r.second != null && fuel > 0L) {
         return xaAirSroaLabFix(pairs, r.first, fuel - 1L)
@@ -2275,7 +2275,7 @@ fun xaAirSroaLabFix(pairs: Any?, lab: Any?, fuel: Long): Any? {
 }
 
 // Surviving candidates grouped by label: label -> list of names.
-fun xaAirSroaLabGroups(names: Any?, lab: Any?, cand: Any?, acc: Any?): Any? {
+private fun xaAirSroaLabGroups(names: Any?, lab: Any?, cand: Any?, acc: Any?): Any? {
     when {
         names == null -> {
             return acc
@@ -2291,7 +2291,7 @@ fun xaAirSroaLabGroups(names: Any?, lab: Any?, cand: Any?, acc: Any?): Any? {
 }
 
 // Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
-fun xaAirSroaGfEs(es: Any?, j: Any?, alias: Any?, roots: Any?, cand: Any?, fs: Any?, ext: Any?): Any? {
+private fun xaAirSroaGfEs(es: Any?, j: Any?, alias: Any?, roots: Any?, cand: Any?, fs: Any?, ext: Any?): Any? {
     if (es == null) {
         return Pair(fs, ext)
     } else {
@@ -2310,7 +2310,7 @@ fun xaAirSroaGfEs(es: Any?, j: Any?, alias: Any?, roots: Any?, cand: Any?, fs: A
 }
 
 // Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
-fun xaAirSroaGf(ps: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, acc: Any?): Any? {
+private fun xaAirSroaGf(ps: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, acc: Any?): Any? {
     if (ps == null) {
         return acc
     } else {
@@ -2327,7 +2327,7 @@ fun xaAirSroaGf(ps: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, acc: 
 }
 
 // True when every slot of `keys` has the same type in slot maps `a` and `b`.
-fun xaAirSroaSlotsMatch(keys: Any?, a: Any?, b: Any?): Any? {
+private fun xaAirSroaSlotsMatch(keys: Any?, a: Any?, b: Any?): Any? {
     when {
         keys == null -> {
             return true
@@ -2342,7 +2342,7 @@ fun xaAirSroaSlotsMatch(keys: Any?, a: Any?, b: Any?): Any? {
 }
 
 // True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
-fun xaAirSroaShapesOk(fs: Any?, roots: Any?, r0: Any?): Any? {
+private fun xaAirSroaShapesOk(fs: Any?, roots: Any?, r0: Any?): Any? {
     if (fs == null) {
         return true
     } else {
@@ -2357,7 +2357,7 @@ fun xaAirSroaShapesOk(fs: Any?, roots: Any?, r0: Any?): Any? {
 }
 
 // Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
-fun xaAirSroaSlotConst(fs: Any?, roots: Any?, k: Any?, cvm: Any?, c: Any?): Any? {
+private fun xaAirSroaSlotConst(fs: Any?, roots: Any?, k: Any?, cvm: Any?, c: Any?): Any? {
     if (fs == null) {
         return c
     } else {
@@ -2372,7 +2372,7 @@ fun xaAirSroaSlotConst(fs: Any?, roots: Any?, k: Any?, cvm: Any?, c: Any?): Any?
 
 // Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
 // the varying `(slot . type)` in slot order.
-fun xaAirSroaSlotSplit(keys: Any?, r0: Any?, fs: Any?, roots: Any?, cvm: Any?, consts: Any?, fields: Any?): Any? {
+private fun xaAirSroaSlotSplit(keys: Any?, r0: Any?, fs: Any?, roots: Any?, cvm: Any?, consts: Any?, fields: Any?): Any? {
     if (keys == null) {
         return Pair(consts, reverse(fields))
     } else {
@@ -2388,7 +2388,7 @@ fun xaAirSroaSlotSplit(keys: Any?, r0: Any?, fs: Any?, roots: Any?, cvm: Any?, c
 }
 
 // True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
-fun xaAirSroaOnCycleP(bname: Any?, blocks: Any?, blkidx: Any?): Any? {
+private fun xaAirSroaOnCycleP(bname: Any?, blocks: Any?, blkidx: Any?): Any? {
     val bi = blkidx[bname]
     return (bi != null &&
         (xaAirSroaReach(
@@ -2401,7 +2401,7 @@ fun xaAirSroaOnCycleP(bname: Any?, blocks: Any?, blkidx: Any?): Any? {
 }
 
 // True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
-fun xaAirSroaLoopGrpP(ps: Any?, cand: Any?, blocks: Any?, blkidx: Any?): Any? {
+private fun xaAirSroaLoopGrpP(ps: Any?, cand: Any?, blocks: Any?, blkidx: Any?): Any? {
     when {
         ps == null -> {
             return null
@@ -2418,7 +2418,7 @@ fun xaAirSroaLoopGrpP(ps: Any?, cand: Any?, blocks: Any?, blkidx: Any?): Any? {
 // One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
 // or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
 // shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
-fun xaAirSroaMkGroup(ps: Any?, bx: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, cvm: Any?, extOk: Any?): Any? {
+private fun xaAirSroaMkGroup(ps: Any?, bx: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, cvm: Any?, extOk: Any?): Any? {
     val fe = xaAirSroaGf(ps, inc, alias, roots, cand, Pair(emptyMap(), null))
     val fs = mapKeys(fe.first)
     val r0 = if (fs == null) null else roots[fs.first]
@@ -2438,7 +2438,7 @@ fun xaAirSroaMkGroup(ps: Any?, bx: Any?, inc: Any?, alias: Any?, roots: Any?, ca
 }
 
 // Builds the groups of every component label of `labs`.
-fun xaAirSroaMkGroups(labs: Any?, gm: Any?, bx: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, cvm: Any?, extOk: Any?, acc: Any?): Any? {
+private fun xaAirSroaMkGroups(labs: Any?, gm: Any?, bx: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, cvm: Any?, extOk: Any?, acc: Any?): Any? {
     if (labs == null) {
         return acc
     } else {
@@ -2460,7 +2460,7 @@ fun xaAirSroaMkGroups(labs: Any?, gm: Any?, bx: Any?, inc: Any?, alias: Any?, ro
 
 // Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
 // (greatest fixed point), split into connected components. Returns `(cand . groups)`.
-fun xaAirSroaGroups(blocks: Any?, nb: Any?, inc: Any?, badt: Any?, alias: Any?, roots: Any?, cvm: Any?, extOk: Any?): Any? {
+private fun xaAirSroaGroups(blocks: Any?, nb: Any?, inc: Any?, badt: Any?, alias: Any?, roots: Any?, cvm: Any?, extOk: Any?): Any? {
     val cand0 = xaAirSroaGcBlocks(blocks, 0L, nb, inc, badt, alias, emptyMap())
     val names = mapKeys(cand0)
     val n = xaListLen(names) + 1L
@@ -2487,7 +2487,7 @@ fun xaAirSroaGroups(blocks: Any?, nb: Any?, inc: Any?, badt: Any?, alias: Any?, 
 }
 
 // Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
-fun xaAirSroaFnames(fields: Any?, p: Any?, vt: Any?, taken: Any?, k: Long, acc: Any?): Any? {
+private fun xaAirSroaFnames(fields: Any?, p: Any?, vt: Any?, taken: Any?, k: Long, acc: Any?): Any? {
     if (fields == null) {
         return Pair(reverse(acc), taken)
     } else {
@@ -2504,7 +2504,7 @@ fun xaAirSroaFnames(fields: Any?, p: Any?, vt: Any?, taken: Any?, k: Long, acc: 
 }
 
 // Slot map of a group parameter's root record: the constants plus one field variable per spec.
-fun xaAirSroaSpecSlots(specs: Any?, slots: Any?): Any? {
+private fun xaAirSroaSpecSlots(specs: Any?, slots: Any?): Any? {
     if (specs == null) {
         return slots
     } else {
@@ -2516,7 +2516,7 @@ fun xaAirSroaSpecSlots(specs: Any?, slots: Any?): Any? {
 }
 
 // Root record of a group parameter: the group shape read through its field variables (no defining instruction).
-fun xaAirSroaPseudoRoot(r0: Any?, consts: Any?, specs: Any?): Any? {
+private fun xaAirSroaPseudoRoot(r0: Any?, consts: Any?, specs: Any?): Any? {
     if (xaAirSroaRKind(r0) == "pair") {
         return xaAirSroaMkRoot(
             "pair",
@@ -2543,7 +2543,7 @@ fun xaAirSroaPseudoRoot(r0: Any?, consts: Any?, specs: Any?): Any? {
 }
 
 // Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
-fun xaAirSroaGxParams(ps: Any?, g: Any?, gid: Any?, cand: Any?, vt: Any?, gx: Any?): Any? {
+private fun xaAirSroaGxParams(ps: Any?, g: Any?, gid: Any?, cand: Any?, vt: Any?, gx: Any?): Any? {
     if (ps == null) {
         return gx
     } else {
@@ -2579,7 +2579,7 @@ fun xaAirSroaGxFeed(fs: Any?, gid: Any?, gfeed: Any?): Any? {
 }
 
 // Adds every group of `gs` to the extension.
-fun xaAirSroaGxLoop(gs: Any?, gid: Long, cand: Any?, vt: Any?, gx: Any?): Any? {
+private fun xaAirSroaGxLoop(gs: Any?, gid: Long, cand: Any?, vt: Any?, gx: Any?): Any? {
     if (gs == null) {
         return gx
     } else {
@@ -2605,7 +2605,7 @@ fun xaAirSroaGxLoop(gs: Any?, gid: Long, cand: Any?, vt: Any?, gx: Any?): Any? {
 
 // Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
 // become roots of their own read through fresh field variables.
-fun xaAirSroaGx(blocks: Any?, nb: Any?, cfg: Any?, alias: Any?, disc: Any?): Any? {
+private fun xaAirSroaGx(blocks: Any?, nb: Any?, cfg: Any?, alias: Any?, disc: Any?): Any? {
     val gr = xaAirSroaGroups(
         blocks,
         nb,
@@ -2625,7 +2625,7 @@ fun xaAirSroaGx(blocks: Any?, nb: Any?, cfg: Any?, alias: Any?, disc: Any?): Any
 }
 
 // Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not).
-fun xaAirSroaEntrySplit(fn: Any?): Any? {
+private fun xaAirSroaEntrySplit(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
     val inc = (xaAirSroaCfgLoop(blocks, 0L, nb, emptyMap(), emptyMap())).first
@@ -2647,7 +2647,7 @@ fun xaAirSroaEntrySplit(fn: Any?): Any? {
 }
 
 // Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
-fun xaAirSroaVpMap(gs: Any?, cand: Any?, vp: Any?): Any? {
+private fun xaAirSroaVpMap(gs: Any?, cand: Any?, vp: Any?): Any? {
     if (gs == null) {
         return vp
     } else {
@@ -2660,7 +2660,7 @@ fun xaAirSroaVpMap(gs: Any?, cand: Any?, vp: Any?): Any? {
 }
 
 // Adds each parameter of group `g` to the versioning map.
-fun xaAirSroaVpParams(ps: Any?, g: Any?, cand: Any?, vp: Any?): Any? {
+private fun xaAirSroaVpParams(ps: Any?, g: Any?, cand: Any?, vp: Any?): Any? {
     if (ps == null) {
         return vp
     } else {
@@ -2678,7 +2678,7 @@ fun xaAirSroaVpParams(ps: Any?, g: Any?, cand: Any?, vp: Any?): Any? {
 // Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
 // handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
 // tail of an earlier version guard (`tails`: block index -> failure edge).
-fun xaAirSroaVplan(fn: Any?, tailsOk: Any?): Any? {
+private fun xaAirSroaVplan(fn: Any?, tailsOk: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
     val disc = xaAirSroaDiscover(blocks, nb)
@@ -2717,7 +2717,7 @@ fun xaAirSroaVplan(fn: Any?, tailsOk: Any?): Any? {
 }
 
 // True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
-fun xaAirSroaVgPureP(insts: Any?, i: Long, n: Long): Any? {
+private fun xaAirSroaVgPureP(insts: Any?, i: Long, n: Long): Any? {
     if (i >= n) {
         return true
     } else {
@@ -2742,7 +2742,7 @@ fun xaAirSroaVgPureP(insts: Any?, i: Long, n: Long): Any? {
 
 // Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
 // guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
-fun xaAirSroaVgTail(blocks: Any?, b: Any?, inc: Any?): Any? {
+private fun xaAirSroaVgTail(blocks: Any?, b: Any?, inc: Any?): Any? {
     val blk = blocks[b.toInt()]
     val bn = xaAirBlkName(blk)
     val es = inc[bn]
@@ -2767,7 +2767,7 @@ fun xaAirSroaVgTail(blocks: Any?, b: Any?, inc: Any?): Any? {
 }
 
 // Version guard tails of blocks `b`..: block index -> failure edge.
-fun xaAirSroaVgTails(blocks: Any?, b: Any?, nb: Any?, inc: Any?, acc: Any?): Any? {
+private fun xaAirSroaVgTails(blocks: Any?, b: Any?, nb: Any?, inc: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return acc
     } else {
@@ -2778,7 +2778,7 @@ fun xaAirSroaVgTails(blocks: Any?, b: Any?, nb: Any?, inc: Any?, acc: Any?): Any
 
 // Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
 // value also feeds, kept only when SROA then replaces every guard-built copy.
-fun xaAirSroaVersionTry(fn: Any?, tailsOk: Any?): Any? {
+private fun xaAirSroaVersionTry(fn: Any?, tailsOk: Any?): Any? {
     val d = xaAirSroaDiscover(xaAirFnBlocks(fn), xaAirFnBlocks(fn).size)
     if ((nth(1L, d)) == null) {
         return fn
@@ -2817,7 +2817,7 @@ fun xaAirSroaVersionTry(fn: Any?, tailsOk: Any?): Any? {
 }
 
 // Names an instruction list defines, pushed onto `acc`.
-fun xaAirSroaInstsDefs(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaAirSroaInstsDefs(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -2826,7 +2826,7 @@ fun xaAirSroaInstsDefs(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
-fun xaAirSroaClNames(ns: Any?, vt: Any?, vm: Any?, taken: Any?): Any? {
+private fun xaAirSroaClNames(ns: Any?, vt: Any?, vm: Any?, taken: Any?): Any? {
     if (ns == null) {
         return Pair(vm, taken)
     } else {
@@ -2836,7 +2836,7 @@ fun xaAirSroaClNames(ns: Any?, vt: Any?, vm: Any?, taken: Any?): Any? {
 }
 
 // Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
-fun xaAirSroaClMaps(blocks: Any?, b: Any?, nb: Any?, vt: Any?, bi: Any?, vm: Any?, bm: Any?, taken: Any?): Any? {
+private fun xaAirSroaClMaps(blocks: Any?, b: Any?, nb: Any?, vt: Any?, bi: Any?, vm: Any?, bm: Any?, taken: Any?): Any? {
     if (b >= nb) {
         return listOf(vm, bm, bi, taken)
     } else {
@@ -2863,7 +2863,7 @@ fun xaAirSroaClMaps(blocks: Any?, b: Any?, nb: Any?, vt: Any?, bi: Any?, vm: Any
 }
 
 // Variable operands renamed through `vm`.
-fun xaAirSroaClVars(ops: Any?, vm: Any?, acc: Any?): Any? {
+private fun xaAirSroaClVars(ops: Any?, vm: Any?, acc: Any?): Any? {
     if (ops == null) {
         return reverse(acc)
     } else {
@@ -2873,13 +2873,13 @@ fun xaAirSroaClVars(ops: Any?, vm: Any?, acc: Any?): Any? {
 }
 
 // Block reference retargeted through `bm` with renamed arguments.
-fun xaAirSroaClRef(op: Any?, vm: Any?, bm: Any?): Any? {
+private fun xaAirSroaClRef(op: Any?, vm: Any?, bm: Any?): Any? {
     val n = bm[nth(1L, op)]
     return listOf("blk-ref", if (n == null) nth(1L, op) else n, xaAirSroaClVars(nth(2L, op), vm, null))
 }
 
 // Operands renamed through the clone maps (block references and switch arms included).
-fun xaAirSroaClOps(ops: Any?, vm: Any?, bm: Any?, acc: Any?): Any? {
+private fun xaAirSroaClOps(ops: Any?, vm: Any?, bm: Any?, acc: Any?): Any? {
     if (ops == null) {
         return reverse(acc)
     } else {
@@ -2910,7 +2910,7 @@ fun xaAirSroaClOps(ops: Any?, vm: Any?, bm: Any?, acc: Any?): Any? {
 }
 
 // Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
-fun xaAirSroaClDsts(ds: Any?, vm: Any?, acc: Any?): Any? {
+private fun xaAirSroaClDsts(ds: Any?, vm: Any?, acc: Any?): Any? {
     if (ds == null) {
         return reverse(acc)
     } else {
@@ -2922,7 +2922,7 @@ fun xaAirSroaClDsts(ds: Any?, vm: Any?, acc: Any?): Any? {
 }
 
 // Renamed copy of an instruction vector.
-fun xaAirSroaClInsts(insts: Any?, i: Any?, n: Any?, vm: Any?, bm: Any?, acc: Any?): Any? {
+private fun xaAirSroaClInsts(insts: Any?, i: Any?, n: Any?, vm: Any?, bm: Any?, acc: Any?): Any? {
     if (i >= n) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -2946,7 +2946,7 @@ fun xaAirSroaClInsts(insts: Any?, i: Any?, n: Any?, vm: Any?, bm: Any?, acc: Any
 }
 
 // Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
-fun xaAirSroaClBlocks(blocks: Any?, b: Any?, nb: Any?, vm: Any?, bm: Any?, acc: Any?): Any? {
+private fun xaAirSroaClBlocks(blocks: Any?, b: Any?, nb: Any?, vm: Any?, bm: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return reverse(acc)
     } else {
@@ -2977,7 +2977,7 @@ fun xaAirSroaClBlocks(blocks: Any?, b: Any?, nb: Any?, vm: Any?, bm: Any?, acc: 
 }
 
 // Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
-fun xaAirSroaVgFresh(base: Any?, st: Any?): Any? {
+private fun xaAirSroaVgFresh(base: Any?, st: Any?): Any? {
     val nm = xaAirOptLicmFresh(base, "", nth(3L, st), nth(0L, st), nth(1L, st))
     return Pair(nm, listOf(
         nth(0L, st),
@@ -2992,7 +2992,7 @@ fun xaAirSroaVgFresh(base: Any?, st: Any?): Any? {
 }
 
 // Fresh guard block name; returns (name . st).
-fun xaAirSroaVgFreshBlk(st: Any?): Any? {
+private fun xaAirSroaVgFreshBlk(st: Any?): Any? {
     val nm = xaAirOptLicmFreshBlk("sroa_vg", nth(3L, st), nth(2L, st))
     return Pair(nm, listOf(
         nth(0L, st),
@@ -3007,7 +3007,7 @@ fun xaAirSroaVgFreshBlk(st: Any?): Any? {
 }
 
 // Appends an instruction to the current guard block.
-fun xaAirSroaVgEmit(ins: Any?, st: Any?): Any? {
+private fun xaAirSroaVgEmit(ins: Any?, st: Any?): Any? {
     return listOf(
         nth(0L, st),
         nth(1L, st),
@@ -3021,7 +3021,7 @@ fun xaAirSroaVgEmit(ins: Any?, st: Any?): Any? {
 }
 
 // Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
-fun xaAirSroaVgDef(base: Any?, ty: Any?, op: Any?, args: Any?, st: Any?): Any? {
+private fun xaAirSroaVgDef(base: Any?, ty: Any?, op: Any?, args: Any?, st: Any?): Any? {
     val nr = xaAirSroaVgFresh(base, st)
     return Pair(listOf("var", nr.first), xaAirSroaVgEmit(
         xaAirMkInst(listOf(listOf(nr.first, ty)), op, args, null, null, null),
@@ -3030,7 +3030,7 @@ fun xaAirSroaVgDef(base: Any?, ty: Any?, op: Any?, args: Any?, st: Any?): Any? {
 }
 
 // Ends the current guard block with `term` and opens block `next` (nil for none).
-fun xaAirSroaVgClose(term: Any?, next: Any?, st: Any?): Any? {
+private fun xaAirSroaVgClose(term: Any?, next: Any?, st: Any?): Any? {
     val blk = xaAirMkBlk(-1L, nth(6L, st), null, xaAirListToVec(reverse(nth(7L, st))), term, null)
     return listOf(
         nth(0L, st),
@@ -3045,7 +3045,7 @@ fun xaAirSroaVgClose(term: Any?, next: Any?, st: Any?): Any? {
 }
 
 // Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
-fun xaAirSroaVgBr(cnd: Any?, fail: Any?, st: Any?): Any? {
+private fun xaAirSroaVgBr(cnd: Any?, fail: Any?, st: Any?): Any? {
     val nr = xaAirSroaVgFreshBlk(st)
     return xaAirSroaVgClose(
         xaAirMkTerm("br", listOf(cnd, listOf("blk-ref", nr.first, null), fail), null, null),
@@ -3055,7 +3055,7 @@ fun xaAirSroaVgBr(cnd: Any?, fail: Any?, st: Any?): Any? {
 }
 
 // Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
-fun xaAirSroaVgConsts(keys: Any?, consts: Any?, ur: Any?, fail: Any?, st: Any?): Any? {
+private fun xaAirSroaVgConsts(keys: Any?, consts: Any?, ur: Any?, fail: Any?, st: Any?): Any? {
     if (keys == null) {
         return st
     } else {
@@ -3081,7 +3081,7 @@ fun xaAirSroaVgConsts(keys: Any?, consts: Any?, ur: Any?, fail: Any?, st: Any?):
 }
 
 // Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
-fun xaAirSroaVgLoads(fields: Any?, ur: Any?, st: Any?, vals: Any?): Any? {
+private fun xaAirSroaVgLoads(fields: Any?, ur: Any?, st: Any?, vals: Any?): Any? {
     if (fields == null) {
         return Pair(vals, st)
     } else {
@@ -3099,7 +3099,7 @@ fun xaAirSroaVgLoads(fields: Any?, ur: Any?, st: Any?, vals: Any?): Any? {
 }
 
 // Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
-fun xaAirSroaVgSlotOp(k: Any?, vals: Any?, consts: Any?, st: Any?): Any? {
+private fun xaAirSroaVgSlotOp(k: Any?, vals: Any?, consts: Any?, st: Any?): Any? {
     val v = vals[k]
     val c = consts[k]
     when {
@@ -3117,7 +3117,7 @@ fun xaAirSroaVgSlotOp(k: Any?, vals: Any?, consts: Any?, st: Any?): Any? {
 }
 
 // Emits the initializing stores of a raw copy `p` for the slots `keys`.
-fun xaAirSroaVgStores(keys: Any?, p: Any?, vals: Any?, consts: Any?, st: Any?): Any? {
+private fun xaAirSroaVgStores(keys: Any?, p: Any?, vals: Any?, consts: Any?, st: Any?): Any? {
     if (keys == null) {
         return st
     } else {
@@ -3143,7 +3143,7 @@ fun xaAirSroaVgStores(keys: Any?, p: Any?, vals: Any?, consts: Any?, st: Any?): 
 }
 
 // Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
-fun xaAirSroaVgVec(n: Any?, k: Any?, vals: Any?, consts: Any?, st: Any?, acc: Any?): Any? {
+private fun xaAirSroaVgVec(n: Any?, k: Any?, vals: Any?, consts: Any?, st: Any?, acc: Any?): Any? {
     if (k >= n) {
         return xaAirSroaVgDef("sroa_vr", "val", "h.vec.new", reverse(acc), st)
     } else {
@@ -3153,7 +3153,7 @@ fun xaAirSroaVgVec(n: Any?, k: Any?, vals: Any?, consts: Any?, st: Any?, acc: An
 }
 
 // Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
-fun xaAirSroaVgBuild(ur: Any?, g: Any?, st: Any?): Any? {
+private fun xaAirSroaVgBuild(ur: Any?, g: Any?, st: Any?): Any? {
     val r0 = nth(4L, g)
     val ld = xaAirSroaVgLoads(nth(2L, g), ur, st, emptyMap())
     if ((nth(5L, r0)) == null) {
@@ -3174,7 +3174,7 @@ fun xaAirSroaVgBuild(ur: Any?, g: Any?, st: Any?): Any? {
 
 // Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
 // loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
-fun xaAirSroaVgExt(u: Any?, g: Any?, fail: Any?, st: Any?): Any? {
+private fun xaAirSroaVgExt(u: Any?, g: Any?, fail: Any?, st: Any?): Any? {
     val r0 = nth(4L, g)
     val k = xaAirSroaRKind(r0)
     val c1 = xaAirSroaVgDef("sroa_vk", "b1", "h.is", listOf(listOf("imm-kind", k), u), st)
@@ -3216,7 +3216,7 @@ fun xaAirSroaVgExt(u: Any?, g: Any?, fail: Any?, st: Any?): Any? {
 }
 
 // Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
-fun xaAirSroaVeExts(args: Any?, j: Long, gm: Any?, vx: Any?, acc: Any?): Any? {
+private fun xaAirSroaVeExts(args: Any?, j: Long, gm: Any?, vx: Any?, acc: Any?): Any? {
     if (args == null) {
         return reverse(acc)
     } else {
@@ -3230,7 +3230,7 @@ fun xaAirSroaVeExts(args: Any?, j: Long, gm: Any?, vx: Any?, acc: Any?): Any? {
 }
 
 // Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
-fun xaAirSroaVgExts(ex: Any?, args: Any?, fail: Any?, st: Any?, subs: Any?): Any? {
+private fun xaAirSroaVgExts(ex: Any?, args: Any?, fail: Any?, st: Any?, subs: Any?): Any? {
     if (ex == null) {
         return Pair(subs, st)
     } else {
@@ -3269,7 +3269,7 @@ fun xaAirSroaVeSubargs(args: Any?, j: Long, subs: Any?, acc: Any?): Any? {
 // Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
 // value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
 // Returns (edge . st).
-fun xaAirSroaVeEdge(ref: Any?, vx: Any?, bm: Any?, st: Any?): Any? {
+private fun xaAirSroaVeEdge(ref: Any?, vx: Any?, bm: Any?, st: Any?): Any? {
     val ex = xaAirSroaVeExts(nth(2L, ref), 0L, (nth(0L, vx))[nth(1L, ref)], vx, null)
     if (ex == null) {
         return Pair(ref, st)
@@ -3304,7 +3304,7 @@ fun xaAirSroaVeEdge(ref: Any?, vx: Any?, bm: Any?, st: Any?): Any? {
 }
 
 // Rewrites the entry terminator operands edge by edge. Returns (ops . st).
-fun xaAirSroaVeOps(ops: Any?, vx: Any?, bm: Any?, st: Any?, acc: Any?): Any? {
+private fun xaAirSroaVeOps(ops: Any?, vx: Any?, bm: Any?, st: Any?, acc: Any?): Any? {
     if (ops == null) {
         return Pair(reverse(acc), st)
     } else {
@@ -3327,7 +3327,7 @@ fun xaAirSroaVeOps(ops: Any?, vx: Any?, bm: Any?, st: Any?, acc: Any?): Any? {
 }
 
 // True when some edge of `ops` feeds an unknown value to a versioned parameter.
-fun xaAirSroaVeAnyP(ops: Any?, vx: Any?): Any? {
+private fun xaAirSroaVeAnyP(ops: Any?, vx: Any?): Any? {
     when {
         ops == null -> {
             return null
@@ -3348,7 +3348,7 @@ fun xaAirSroaVeAnyP(ops: Any?, vx: Any?): Any? {
 // Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
 // copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
 // (fn . copy-names).
-fun xaAirSroaChainExtend(fn: Any?, vx: Any?): Any? {
+private fun xaAirSroaChainExtend(fn: Any?, vx: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
     val st0 = listOf(
@@ -3366,7 +3366,7 @@ fun xaAirSroaChainExtend(fn: Any?, vx: Any?): Any? {
 }
 
 // Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
-fun xaAirSroaCeBlocks(blocks: Any?, b: Any?, nb: Any?, vx: Any?, st: Any?, acc: Any?): Any? {
+private fun xaAirSroaCeBlocks(blocks: Any?, b: Any?, nb: Any?, vx: Any?, st: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return Pair(reverse(acc), st)
     } else {
@@ -3400,7 +3400,7 @@ fun xaAirSroaCeBlocks(blocks: Any?, b: Any?, nb: Any?, vx: Any?, st: Any?, acc: 
 
 // Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
 // original copy behind every failed guard. Returns (fn . copy-names).
-fun xaAirSroaVersion(fn: Any?, vx: Any?): Any? {
+private fun xaAirSroaVersion(fn: Any?, vx: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
     val vt = xaAirSroaDefnames(blocks, 0L, nb, emptyMap())
@@ -3471,7 +3471,7 @@ fun xaAirSroaCloAttrsOk(attrs: Any?): Any? {
 }
 
 // True when every parameter spec of `ps` has type `val`.
-fun xaAirSroaAllValP(ps: Any?): Any? {
+private fun xaAirSroaAllValP(ps: Any?): Any? {
     when {
         ps == null -> {
             return true
@@ -3496,7 +3496,7 @@ fun xaAirSroaLamOkP(fn: Any?): Any? {
 }
 
 // Collects `l.clo.self` results of one block's instructions into the set `s`.
-fun xaAirSroaSelfInsts(insts: Any?, i: Any?, n: Any?, s: Any?): Any? {
+private fun xaAirSroaSelfInsts(insts: Any?, i: Any?, n: Any?, s: Any?): Any? {
     if (i >= n) {
         return s
     } else {
@@ -3512,7 +3512,7 @@ fun xaAirSroaSelfInsts(insts: Any?, i: Any?, n: Any?, s: Any?): Any? {
 
 // Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
 // loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
-fun xaAirSroaEnvInsts(insts: Any?, i: Any?, n: Any?, b: Any?, selfs: Any?, ncaps: Any?, cps: Any?, st: Any?): Any? {
+private fun xaAirSroaEnvInsts(insts: Any?, i: Any?, n: Any?, b: Any?, selfs: Any?, ncaps: Any?, cps: Any?, st: Any?): Any? {
     if (i >= n) {
         return st
     } else {
@@ -3570,7 +3570,7 @@ fun xaAirSroaEnvInsts(insts: Any?, i: Any?, n: Any?, b: Any?, selfs: Any?, ncaps
 }
 
 // Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
-fun xaAirSroaEnvBlocks(blocks: Any?, b: Any?, nb: Any?, selfs: Any?, ncaps: Any?, cps: Any?, st: Any?): Any? {
+private fun xaAirSroaEnvBlocks(blocks: Any?, b: Any?, nb: Any?, selfs: Any?, ncaps: Any?, cps: Any?, st: Any?): Any? {
     when {
         (st == null || b >= nb) -> {
             return st
@@ -3594,7 +3594,7 @@ fun xaAirSroaEnvBlocks(blocks: Any?, b: Any?, nb: Any?, selfs: Any?, ncaps: Any?
 }
 
 // Instructions of one block without the keys of `dels`.
-fun xaAirSroaKeepInsts(insts: Any?, i: Any?, n: Any?, b: Any?, dels: Any?, acc: Any?): Any? {
+private fun xaAirSroaKeepInsts(insts: Any?, i: Any?, n: Any?, b: Any?, dels: Any?, acc: Any?): Any? {
     if (i >= n) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3610,7 +3610,7 @@ fun xaAirSroaKeepInsts(insts: Any?, i: Any?, n: Any?, b: Any?, dels: Any?, acc: 
 }
 
 // Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
-fun xaAirSroaEnvRebuild(blocks: Any?, b: Any?, nb: Any?, dels: Any?, pre: Any?, acc: Any?): Any? {
+private fun xaAirSroaEnvRebuild(blocks: Any?, b: Any?, nb: Any?, dels: Any?, pre: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3645,7 +3645,7 @@ fun xaAirSroaCapParams(n: Any?, k: Long, vt: Any?, taken: Any?, acc: Any?): Any?
 }
 
 // Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
-fun xaAirSroaMkLike(fn: Any?, name: Any?, pre: Any?, blocks: Any?): Any? {
+private fun xaAirSroaMkLike(fn: Any?, name: Any?, pre: Any?, blocks: Any?): Any? {
     return xaAirOptRebuildFn(
         xaAirMkFn(
             name,
@@ -3692,12 +3692,12 @@ fun xaAirSroaSelfScan(blocks: Any?, b: Any?, nb: Any?, s: Any?): Any? {
 }
 
 // Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
-fun xaAirSroaCloKinds(dk: Any?): Any? {
+private fun xaAirSroaCloKinds(dk: Any?): Any? {
     return ((dk + ("rt-ok" to true)) + ("trap-ok" to true))
 }
 
 // Fresh module-unique name `<base>__sroa_env<k>`.
-fun xaAirSroaCloName(base: Any?, fm: Any?, pend: Any?, k: Long): Any? {
+private fun xaAirSroaCloName(base: Any?, fm: Any?, pend: Any?, k: Long): Any? {
     val nm = base + "__sroa_env" + k.toString()
     if (fm.containsKey(nm) || pend.containsKey(nm)) {
         return xaAirSroaCloName(base, fm, pend, k + 1L)
@@ -3707,7 +3707,7 @@ fun xaAirSroaCloName(base: Any?, fm: Any?, pend: Any?, k: Long): Any? {
 }
 
 // Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
-fun xaAirSroaCloInsts(insts: Any?, i: Any?, n: Any?, fm: Any?, roots: Any?): Any? {
+private fun xaAirSroaCloInsts(insts: Any?, i: Any?, n: Any?, fm: Any?, roots: Any?): Any? {
     if (i >= n) {
         return roots
     } else {
@@ -3739,7 +3739,7 @@ fun xaAirSroaCloInsts(insts: Any?, i: Any?, n: Any?, fm: Any?, roots: Any?): Any
 }
 
 // Local closure roots of a function.
-fun xaAirSroaCloRoots(blocks: Any?, b: Any?, nb: Any?, fm: Any?, roots: Any?): Any? {
+private fun xaAirSroaCloRoots(blocks: Any?, b: Any?, nb: Any?, fm: Any?, roots: Any?): Any? {
     if (b >= nb) {
         return roots
     } else {
@@ -3749,7 +3749,7 @@ fun xaAirSroaCloRoots(blocks: Any?, b: Any?, nb: Any?, fm: Any?, roots: Any?): A
 }
 
 // Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
-fun xaAirSroaCloAliasGrps(labs: Any?, gm: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, pmap: Any?): Any? {
+private fun xaAirSroaCloAliasGrps(labs: Any?, gm: Any?, inc: Any?, alias: Any?, roots: Any?, cand: Any?, pmap: Any?): Any? {
     if (labs == null) {
         return Pair(alias, pmap)
     } else {
@@ -3783,7 +3783,7 @@ fun xaAirSroaCloAliasPs(ps: Any?, rn: Any?, alias: Any?): Any? {
 
 // Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
 // closure carried unchanged around a loop stays known). Returns (alias . pmap).
-fun xaAirSroaCloAlias(blocks: Any?, nb: Any?, badt: Any?, roots: Any?): Any? {
+private fun xaAirSroaCloAlias(blocks: Any?, nb: Any?, badt: Any?, roots: Any?): Any? {
     val alias = xaAirSroaSeedAlias(mapKeys(roots), emptyMap())
     val inc = xaAirSroaIncSrc(blocks, 0L, nb, emptyMap())
     val cand0 = xaAirSroaGcBlocks(blocks, 0L, nb, inc, badt, alias, emptyMap())
@@ -3806,7 +3806,7 @@ fun xaAirSroaCloAlias(blocks: Any?, nb: Any?, badt: Any?, roots: Any?): Any? {
 
 // Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
 // (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
-fun xaAirSroaCloSite(ins: Any?, pos: Any?, info: Any?, fm: Any?, fname: Any?): Any? {
+private fun xaAirSroaCloSite(ins: Any?, pos: Any?, info: Any?, fm: Any?, fname: Any?): Any? {
     val op = xaAirInstOp(ins).toString()
     val args = xaAirInstArgs(ins)
     val dsts = xaAirInstDsts(ins)
@@ -3841,7 +3841,7 @@ fun xaAirSroaCloSite(ins: Any?, pos: Any?, info: Any?, fm: Any?, fname: Any?): A
 }
 
 // Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
-fun xaAirSroaCloClsInsts(insts: Any?, i: Any?, n: Any?, b: Any?, cctx: Any?, st: Any?): Any? {
+private fun xaAirSroaCloClsInsts(insts: Any?, i: Any?, n: Any?, b: Any?, cctx: Any?, st: Any?): Any? {
     if (i >= n) {
         return st
     } else {
@@ -3878,7 +3878,7 @@ fun xaAirSroaCloClsInsts(insts: Any?, i: Any?, n: Any?, b: Any?, cctx: Any?, st:
 
 // Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
 // operands escape unless they are edges into a parameter aliasing the same closure.
-fun xaAirSroaCloClsTerm(term: Any?, b: Any?, cctx: Any?, st: Any?): Any? {
+private fun xaAirSroaCloClsTerm(term: Any?, b: Any?, cctx: Any?, st: Any?): Any? {
     val args = xaAirTermArgs(term)
     val good = nth(0L, cctx)
     val hits = xaAirSroaAliasArgs(args, 0L, nth(4L, cctx), good, null)
@@ -3894,7 +3894,7 @@ fun xaAirSroaCloClsTerm(term: Any?, b: Any?, cctx: Any?, st: Any?): Any? {
 }
 
 // Classifies the closure uses of every block. Returns `(bad sites)`.
-fun xaAirSroaCloCls(blocks: Any?, b: Any?, nb: Any?, cctx: Any?, st: Any?): Any? {
+private fun xaAirSroaCloCls(blocks: Any?, b: Any?, nb: Any?, cctx: Any?, st: Any?): Any? {
     if (b >= nb) {
         return st
     } else {
@@ -3906,7 +3906,7 @@ fun xaAirSroaCloCls(blocks: Any?, b: Any?, nb: Any?, cctx: Any?, st: Any?): Any?
 }
 
 // Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
-fun xaAirSroaCloAnalyze(fn: Any?, roots: Any?, fm: Any?): Any? {
+private fun xaAirSroaCloAnalyze(fn: Any?, roots: Any?, fm: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
     val cfg = xaAirSroaCfgLoop(blocks, 0L, nb, emptyMap(), emptyMap())
@@ -3933,7 +3933,7 @@ fun xaAirSroaCloAnalyze(fn: Any?, roots: Any?, fm: Any?): Any? {
 }
 
 // First closure root of `rns` free of escapes with at least one site, or nil.
-fun xaAirSroaCloPick(rns: Any?, an: Any?): Any? {
+private fun xaAirSroaCloPick(rns: Any?, an: Any?): Any? {
     when {
         rns == null -> {
             return null
@@ -3948,7 +3948,7 @@ fun xaAirSroaCloPick(rns: Any?, an: Any?): Any? {
 }
 
 // First higher-order site `(key . (hof . name))` among `sites`, or nil.
-fun xaAirSroaCloHofSite(sites: Any?): Any? {
+private fun xaAirSroaCloHofSite(sites: Any?): Any? {
     when {
         sites == null -> {
             return null
@@ -3963,7 +3963,7 @@ fun xaAirSroaCloHofSite(sites: Any?): Any? {
 }
 
 // Instruction at key `key` of a block vector.
-fun xaAirSroaInstAt(blocks: Any?, key: Any?): Any? {
+private fun xaAirSroaInstAt(blocks: Any?, key: Any?): Any? {
     return (xaAirBlkInsts(blocks[(key / 1048576L).toInt()]))[(key % 1048576L).toInt()]
 }
 
@@ -3992,7 +3992,7 @@ fun xaAirSroaParamVars(ps: Any?, acc: Any?): Any? {
 }
 
 // Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
-fun xaAirSroaCloCall(ins: Any?, tgt: Any?, caps: Any?, rest: Any?): Any? {
+private fun xaAirSroaCloCall(ins: Any?, tgt: Any?, caps: Any?, rest: Any?): Any? {
     return xaAirMkInst(
         xaAirInstDsts(ins),
         "call",
@@ -4004,7 +4004,7 @@ fun xaAirSroaCloCall(ins: Any?, tgt: Any?, caps: Any?, rest: Any?): Any? {
 }
 
 // Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
-fun xaAirSroaCloReps(sites: Any?, blocks: Any?, tgt: Any?, caps: Any?, reps: Any?): Any? {
+private fun xaAirSroaCloReps(sites: Any?, blocks: Any?, tgt: Any?, caps: Any?, reps: Any?): Any? {
     if (sites == null) {
         return reps
     } else {
@@ -4036,7 +4036,7 @@ fun xaAirSroaCloReps(sites: Any?, blocks: Any?, tgt: Any?, caps: Any?, reps: Any
 
 // Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
 // direct call returning its result. Returns (treps . taken).
-fun xaAirSroaCloTreps(sites: Any?, blocks: Any?, tgt: Any?, caps: Any?, spec: Any?, vt: Any?, taken: Any?, treps: Any?): Any? {
+private fun xaAirSroaCloTreps(sites: Any?, blocks: Any?, tgt: Any?, caps: Any?, spec: Any?, vt: Any?, taken: Any?, treps: Any?): Any? {
     if (sites == null) {
         return Pair(treps, taken)
     } else {
@@ -4072,7 +4072,7 @@ fun xaAirSroaCloTreps(sites: Any?, blocks: Any?, tgt: Any?, caps: Any?, spec: An
 }
 
 // Dropped alias parameters of closure root `rn`: block name -> indices.
-fun xaAirSroaCloDrop(ps: Any?, alias: Any?, pmap: Any?, rn: Any?, drop: Any?): Any? {
+private fun xaAirSroaCloDrop(ps: Any?, alias: Any?, pmap: Any?, rn: Any?, drop: Any?): Any? {
     if (ps == null) {
         return drop
     } else {
@@ -4088,7 +4088,7 @@ fun xaAirSroaCloDrop(ps: Any?, alias: Any?, pmap: Any?, rn: Any?, drop: Any?): A
 }
 
 // Instructions of one block under the replacements `reps`, reversed onto `acc`.
-fun xaAirSroaCloRwInsts(insts: Any?, i: Any?, n: Any?, b: Any?, reps: Any?, acc: Any?): Any? {
+private fun xaAirSroaCloRwInsts(insts: Any?, i: Any?, n: Any?, b: Any?, reps: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -4106,7 +4106,7 @@ fun xaAirSroaCloRwInsts(insts: Any?, i: Any?, n: Any?, b: Any?, reps: Any?, acc:
 
 // Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
 // their edge arguments dropped.
-fun xaAirSroaCloRw(blocks: Any?, b: Any?, nb: Any?, reps: Any?, treps: Any?, drop: Any?, acc: Any?): Any? {
+private fun xaAirSroaCloRw(blocks: Any?, b: Any?, nb: Any?, reps: Any?, treps: Any?, drop: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -4150,7 +4150,7 @@ fun xaAirSroaCloRw(blocks: Any?, b: Any?, nb: Any?, reps: Any?, treps: Any?, dro
 
 // Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
 // as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
-fun xaAirSroaCloApply(blocks: Any?, an: Any?, rn: Any?, tgt: Any?, caps: Any?, spec: Any?, drop0: Any?): Any? {
+private fun xaAirSroaCloApply(blocks: Any?, an: Any?, rn: Any?, tgt: Any?, caps: Any?, spec: Any?, drop0: Any?): Any? {
     val sites = (nth(4L, an))[rn]
     val nb = blocks.size
     val tr = xaAirSroaCloTreps(
@@ -4175,7 +4175,7 @@ fun xaAirSroaCloApply(blocks: Any?, an: Any?, rn: Any?, tgt: Any?, caps: Any?, s
 }
 
 // True when no block of `blocks` ends in a direct or unknown tail call.
-fun xaAirSroaNoTailP(blocks: Any?, b: Long, nb: Long): Any? {
+private fun xaAirSroaNoTailP(blocks: Any?, b: Long, nb: Long): Any? {
     when {
         b >= nb -> {
             return true
@@ -4193,7 +4193,7 @@ fun xaAirSroaNoTailP(blocks: Any?, b: Long, nb: Long): Any? {
 }
 
 // True when a site list holds a tail site.
-fun xaAirSroaHasTailP(sites: Any?): Any? {
+private fun xaAirSroaHasTailP(sites: Any?): Any? {
     when {
         sites == null -> {
             return null
@@ -4209,7 +4209,7 @@ fun xaAirSroaHasTailP(sites: Any?): Any? {
 
 // Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
 // leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
-fun xaAirSroaHofSpec(h: Any?, idx: Any?, tgt: Any?, nparams: Any?, ncaps: Any?, name: Any?, fm: Any?): Any? {
+private fun xaAirSroaHofSpec(h: Any?, idx: Any?, tgt: Any?, nparams: Any?, ncaps: Any?, name: Any?, fm: Any?): Any? {
     val blocks = xaAirFnBlocks(h)
     val nb = blocks.size
     val e = blocks[0]
@@ -4254,7 +4254,7 @@ fun xaAirSroaHofSpec(h: Any?, idx: Any?, tgt: Any?, nparams: Any?, ncaps: Any?, 
 }
 
 // True when an operand list names one of the functions of `pend` by symbol.
-fun xaAirSroaNamesPendP(ops: Any?, pend: Any?): Any? {
+private fun xaAirSroaNamesPendP(ops: Any?, pend: Any?): Any? {
     when {
         ops == null -> {
             return null
@@ -4269,7 +4269,7 @@ fun xaAirSroaNamesPendP(ops: Any?, pend: Any?): Any? {
 }
 
 // True when some instruction of `insts` names a function of `pend`.
-fun xaAirSroaInstsPendP(insts: Any?, i: Long, n: Long, pend: Any?): Any? {
+private fun xaAirSroaInstsPendP(insts: Any?, i: Long, n: Long, pend: Any?): Any? {
     when {
         i >= n -> {
             return null
@@ -4284,7 +4284,7 @@ fun xaAirSroaInstsPendP(insts: Any?, i: Long, n: Long, pend: Any?): Any? {
 }
 
 // True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
-fun xaAirSroaRefsPendP(blocks: Any?, b: Long, nb: Long, pend: Any?): Any? {
+private fun xaAirSroaRefsPendP(blocks: Any?, b: Long, nb: Long, pend: Any?): Any? {
     if (b >= nb) {
         return null
     } else {
@@ -4296,7 +4296,7 @@ fun xaAirSroaRefsPendP(blocks: Any?, b: Long, nb: Long, pend: Any?): Any? {
 }
 
 // Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
-fun xaAirSroaDeadCloInsts(insts: Any?, i: Long, n: Long, names: Any?, uses: Any?, acc: Any?): Any? {
+private fun xaAirSroaDeadCloInsts(insts: Any?, i: Long, n: Long, names: Any?, uses: Any?, acc: Any?): Any? {
     if (i >= n) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -4311,7 +4311,7 @@ fun xaAirSroaDeadCloInsts(insts: Any?, i: Long, n: Long, names: Any?, uses: Any?
 }
 
 // Blocks without the unused allocations of the devirtualized closures.
-fun xaAirSroaDeadCloBlks(blocks: Any?, b: Long, nb: Long, names: Any?, uses: Any?, acc: Any?): Any? {
+private fun xaAirSroaDeadCloBlks(blocks: Any?, b: Long, nb: Long, names: Any?, uses: Any?, acc: Any?): Any? {
     if (b >= nb) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -4336,7 +4336,7 @@ fun xaAirSroaDeadCloBlks(blocks: Any?, b: Long, nb: Long, names: Any?, uses: Any
 
 // Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
 // the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
-fun xaAirSroaCloHof(fn: Any?, an: Any?, rn: Any?, site: Any?, ename: Any?, fm: Any?, dk: Any?, pend: Any?): Any? {
+private fun xaAirSroaCloHof(fn: Any?, an: Any?, rn: Any?, site: Any?, ename: Any?, fm: Any?, dk: Any?, pend: Any?): Any? {
     val info = (nth(0L, an))[rn]
     val hname = nth(1L, site.second)
     val pos = nth(2L, site.second)
@@ -4374,7 +4374,7 @@ fun xaAirSroaCloHof(fn: Any?, an: Any?, rn: Any?, site: Any?, ename: Any?, fm: A
 
 // One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
 // (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
-fun xaAirSroaCloStep(fn: Any?, an: Any?, rn: Any?, ef: Any?, fm: Any?, dk: Any?, pend: Any?): Any? {
+private fun xaAirSroaCloStep(fn: Any?, an: Any?, rn: Any?, ef: Any?, fm: Any?, dk: Any?, pend: Any?): Any? {
     val sites = (nth(4L, an))[rn]
     val hs = xaAirSroaCloHofSite(sites)
     val ename = xaAirFnName(ef)
@@ -4408,7 +4408,7 @@ fun xaAirSroaCloStep(fn: Any?, an: Any?, rn: Any?, ef: Any?, fm: Any?, dk: Any?,
 
 // Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
 // `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
-fun xaAirSroaCloIter(fn: Any?, fm: Any?, dk: Any?, pend: Any?, names: Any?, skip: Any?, fuel: Long): Any? {
+private fun xaAirSroaCloIter(fn: Any?, fm: Any?, dk: Any?, pend: Any?, names: Any?, skip: Any?, fuel: Long): Any? {
     val blocks = xaAirFnBlocks(fn)
     val roots = xaAirSroaDelAll(mapKeys(skip), xaAirSroaCloRoots(blocks, 0L, blocks.size, fm, emptyMap()))
     val an = if (roots.size == 0L) null else xaAirSroaCloAnalyze(fn, roots, fm)
@@ -4430,7 +4430,7 @@ fun xaAirSroaCloIter(fn: Any?, fm: Any?, dk: Any?, pend: Any?, names: Any?, skip
 
 // Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
 // the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
-fun xaAirSroaCloFn(fn: Any?, fm: Any?, dk: Any?): Any? {
+private fun xaAirSroaCloFn(fn: Any?, fm: Any?, dk: Any?): Any? {
     if (!((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != null)) {
         return fn
     } else {
@@ -4489,7 +4489,7 @@ fun xaAirSroaCloFns(fns: Any?, dk: Any?): Any? {
 // Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 // `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
 // function that had none, so no other pass can have retargeted their failure edges.
-fun xaAirSroaFnLoop(fn: Any?, fuel: Long, tailsOk: Any?): Any? {
+private fun xaAirSroaFnLoop(fn: Any?, fuel: Long, tailsOk: Any?): Any? {
     if (fuel <= 0L) {
         return fn
     } else {
@@ -4507,13 +4507,13 @@ fun xaAirSroaFnLoop(fn: Any?, fuel: Long, tailsOk: Any?): Any? {
 }
 
 // True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
-fun xaAirSroaHasVgP(fn: Any?): Any? {
+private fun xaAirSroaHasVgP(fn: Any?): Any? {
     val bi = xaAirSroaBlkidx(xaAirFnBlocks(fn), 0L, xaAirFnBlocks(fn).size, emptyMap())
     return xaAirSroaVgNameInP(mapKeys(bi))
 }
 
 // True when some name of `ns` starts with `sroa_vg`.
-fun xaAirSroaVgNameInP(ns: Any?): Any? {
+private fun xaAirSroaVgNameInP(ns: Any?): Any? {
     when {
         ns == null -> {
             return null
@@ -4652,7 +4652,7 @@ fun xaAirOptSroaInlKinds(fn: Any?, dataKinds: Any?): Any? {
 }
 
 // True when every block ending in `trap` is marked `cold`.
-fun xaAirSroaTrapsColdP(blocks: Any?, b: Any?, nb: Any?): Any? {
+private fun xaAirSroaTrapsColdP(blocks: Any?, b: Any?, nb: Any?): Any? {
     if (b >= nb) {
         return true
     } else {
@@ -4669,7 +4669,7 @@ fun xaAirSroaTrapsColdP(blocks: Any?, b: Any?, nb: Any?): Any? {
 }
 
 // True when some block returns a record it allocates itself (`l.tag`, `h.vec.new` or `h.cons` result).
-fun xaAirSroaReturnsFreshP(blocks: Any?, b: Any?, nb: Any?): Any? {
+private fun xaAirSroaReturnsFreshP(blocks: Any?, b: Any?, nb: Any?): Any? {
     if (b >= nb) {
         return null
     } else {
@@ -4686,7 +4686,7 @@ fun xaAirSroaReturnsFreshP(blocks: Any?, b: Any?, nb: Any?): Any? {
 }
 
 // True when `insts` define `v` by a fresh-record instruction.
-fun xaAirSroaDefinedFreshP(insts: Any?, i: Any?, n: Any?, v: Any?): Any? {
+private fun xaAirSroaDefinedFreshP(insts: Any?, i: Any?, n: Any?, v: Any?): Any? {
     when {
         i >= n -> {
             return null

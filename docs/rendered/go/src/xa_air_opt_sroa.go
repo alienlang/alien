@@ -227,6 +227,7 @@ func xaAirSroaDst1(ins any) any {
 
 // True when a field operand of AIR type `ty` can stand in for a read: a variable, or an immediate one instruction
 // rematerializes (`h.const` for `val`, `l.add k 0` for `i64`).
+// local
 func xaAirSroaOpOkP(op any, ty any) any {
 	tag := func() any { if pairp(op) { return alHead(op) }; return nil }()
 	if alEq(tag, alSym("var")) {
@@ -246,36 +247,43 @@ func xaAirSroaOpOkP(op any, ty any) any {
 // Root record of one candidate: (kind tag hdr slots elems ptr def-key del-keys). `slots` maps a tagged byte offset to
 // `(type . operand)`, `elems` holds the pair fields `(car cdr)`, `ptr` names the raw allocation (or nil), `def-key`
 // keys the defining instruction and `del-keys` the allocation and its initializing stores.
+// local
 func xaAirSroaMkRoot(kind any, tag any, hdr any, slots any, elems any, ptr any, defKey any, delKeys any) any {
 	return []any{kind, tag, hdr, slots, elems, ptr, defKey, delKeys}
 }
 
 // Kind name of a root record.
+// local
 func xaAirSroaRKind(r any) any {
 	return nth(0, r)
 }
 
 // Pointer tag of a root record.
+// local
 func xaAirSroaRTag(r any) any {
 	return nth(1, r)
 }
 
 // Header word of a root record (nil for a pair).
+// local
 func xaAirSroaRHdr(r any) any {
 	return nth(2, r)
 }
 
 // Tagged-offset slot map of a root record.
+// local
 func xaAirSroaRSlots(r any) any {
 	return nth(3, r)
 }
 
 // Pair fields `(car cdr)` of a root record.
+// local
 func xaAirSroaRElems(r any) any {
 	return nth(4, r)
 }
 
 // Header kind name of a scalar-replaceable raw allocation (raw i64/f64 struct or boxed vector), or nil.
+// local
 func xaAirSroaHdrKind(hdr any) any {
 	k := (hdr & 255)
 	if (k == 152) {
@@ -292,6 +300,7 @@ func xaAirSroaHdrKind(hdr any) any {
 // Static result of an `h.is` / `h.check` kind test on a root ('yes, 'no, or nil when undecided), evaluated exactly as
 // H-to-L lowers the test (`xa-air-h2l-kind-spec`): a pair has pointer tag 1, every other root pointer tag 5 and the
 // header subtag of its kind (so `vec` also holds for a raw struct), and a fresh record is never nil or a number.
+// local
 func xaAirSroaKindTest(r any, k any) any {
 	spec := xaAirH2lKindSpec(k)
 	tag := xaAirSroaRTag(r)
@@ -327,6 +336,7 @@ func xaAirSroaKindTest(r any, k any) any {
 }
 
 // Static truth of an `h.refine` / `h.check` fact on a root: kind and pointer-tag facts are decided, any other fact is not.
+// local
 func xaAirSroaFactTest(r any, f any) any {
 	if (pairp(f) && alEqual(alHead(f), "kind")) {
 		return xaAirSroaKindTest(r, nth(1, f))
@@ -342,6 +352,7 @@ func xaAirSroaFactTest(r any, f any) any {
 }
 
 // Adds one to `cnt[name]` for each `(var name)` of `ops` (block-reference arguments included) that `keys` holds.
+// local
 func xaAirSroaCountRefs(ops any, keys any, cnt any) any {
 	if (ops == nil) {
 		return cnt
@@ -367,6 +378,7 @@ func xaAirSroaCountRefs(ops any, keys any, cnt any) any {
 }
 
 // Pass A over one block: indexes `l.alloc` results as `name -> (blk idx size hdr)`.
+// local
 func xaAirSroaScanAllocs(insts any, i any, n any, b any, allocs any) any {
 	if (i >= n) {
 		return allocs
@@ -391,6 +403,7 @@ func xaAirSroaScanAllocs(insts any, i any, n any, b any, allocs any) any {
 
 // Pass B over one block: for every `l.alloc` pointer, records its `l.store`s `(b i type off val)` and `l.tag`s
 // `(b i dst tag)` and counts every reference. Returns `(stores tags refs)`.
+// local
 func xaAirSroaScanPtrUses(insts any, i any, n any, b any, allocs any, st any) any {
 	if (i >= n) {
 		return st
@@ -430,6 +443,7 @@ func xaAirSroaScanPtrUses(insts any, i any, n any, b any, allocs any, st any) an
 // Folds a raw allocation's stores into a tagged-offset slot map plus the keys to delete, or nil when a store is not an
 // 8-byte aligned in-bounds i64/val/f64 field write between the allocation `ai` and the tag `ti` of block `ab`, writes a
 // slot twice, or stores a value no read can rematerialize.
+// local
 func xaAirSroaStoreSlots(sts any, ab any, ai any, ti any, size any, tag any, slots any, dels any) any {
 	if (sts == nil) {
 		return alCons(slots, dels)
@@ -465,6 +479,7 @@ func xaAirSroaStoreSlots(sts any, ab any, ai any, ti any, size any, tag any, slo
 
 // Root record `(name . record)` of one tagged raw allocation, or nil when its tag, header, stores or reference count
 // (every reference must be one of its own initializing stores or its single `l.tag`) disqualify it.
+// local
 func xaAirSroaAllocRoot(p any, ainfo any, stores any, tags any, refs any) any {
 	tg := alGet(tags, p)
 	sts := alGet(stores, p)
@@ -503,6 +518,7 @@ func xaAirSroaAllocRoot(p any, ainfo any, stores any, tags any, refs any) any {
 }
 
 // Element slots of an `h.vec.new` root (element k at tagged offset 11+8k), or nil when an element cannot be read back.
+// local
 func xaAirSroaVecSlots(args any, k any, slots any) any {
 	if (args == nil) {
 		return slots
@@ -518,6 +534,7 @@ func xaAirSroaVecSlots(args any, k any, slots any) any {
 }
 
 // Root record of a fresh composite value instruction (`h.vec.new` boxed vector or `h.cons` pair), or nil.
+// local
 func xaAirSroaValueRoot(op any, args any, key any) any {
 	if (alEqual(op, "h.cons") &&
 		(xaListLen(args) == 2) &&
@@ -548,6 +565,7 @@ func xaAirSroaValueRoot(op any, args any, key any) any {
 
 // Pass C over one block: collects composite value roots, the `h.refine` / `h.check` forwarding pairs `(dst . src)` and
 // `h.const` integer and symbol constants. Returns `(roots names fwds)`.
+// local
 func xaAirSroaScanValues(insts any, i any, n any, b any, acc any) any {
 	if (i >= n) {
 		return acc
@@ -583,6 +601,7 @@ func xaAirSroaScanValues(insts any, i any, n any, b any, acc any) any {
 }
 
 // Adds the raw allocation roots of `ps` (allocation pointer names) to `(roots names fwds)`.
+// local
 func xaAirSroaAddAllocRoots(ps any, allocs any, st any, acc any) any {
 	if (ps == nil) {
 		return acc
@@ -598,6 +617,7 @@ func xaAirSroaAddAllocRoots(ps any, allocs any, st any, acc any) any {
 }
 
 // Discovery pass C over all blocks: composite value roots and forwarding pairs. Returns `(roots names fwds)`.
+// local
 func xaAirSroaValuesLoop(blocks any, b any, nb any, acc any) any {
 	if (b >= nb) {
 		return acc
@@ -613,6 +633,7 @@ func xaAirSroaValuesLoop(blocks any, b any, nb any, acc any) any {
 }
 
 // Discovery pass B over all blocks (terminators included in the reference counts). Returns `(stores tags refs)`.
+// local
 func xaAirSroaPtrLoop(blocks any, b any, nb any, allocs any, st any) any {
 	if (b >= nb) {
 		return st
@@ -626,6 +647,7 @@ func xaAirSroaPtrLoop(blocks any, b any, nb any, allocs any, st any) any {
 }
 
 // Collects the `l.alloc` pointers of all blocks as `name -> (blk idx size hdr)`.
+// local
 func xaAirSroaAllocsLoop(blocks any, b any, nb any, allocs any) any {
 	if (b >= nb) {
 		return allocs
@@ -641,6 +663,7 @@ func xaAirSroaAllocsLoop(blocks any, b any, nb any, allocs any) any {
 }
 
 // Runs candidate discovery over a function's blocks. Returns `(roots names fwds)`.
+// local
 func xaAirSroaDiscover(blocks any, nb any) any {
 	acc := xaAirSroaValuesLoop(blocks, 0, nb, []any{map[any]any{}, nil, nil})
 	allocs := xaAirSroaAllocsLoop(blocks, 0, nb, map[any]any{})
@@ -653,6 +676,7 @@ func xaAirSroaDiscover(blocks any, nb any) any {
 }
 
 // Records every block-reference target of `ops` (and its argument list) into `inc` (name -> list of arg lists).
+// local
 func xaAirSroaEdges(ops any, inc any) any {
 	if (ops == nil) {
 		return inc
@@ -670,6 +694,7 @@ func xaAirSroaEdges(ops any, inc any) any {
 }
 
 // Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing.
+// local
 func xaAirSroaInstTargets(insts any, i any, n any, badt any) any {
 	if (i >= n) {
 		return badt
@@ -684,6 +709,7 @@ func xaAirSroaInstTargets(insts any, i any, n any, badt any) any {
 }
 
 // Adds every block-reference target name of `ops` to the set `badt`.
+// local
 func xaAirSroaMarkEdgeTargets(ops any, badt any) any {
 	if (ops == nil) {
 		return badt
@@ -720,6 +746,7 @@ func xaAirSroaCfgLoop(blocks any, b any, nb any, inc any, badt any) any {
 }
 
 // Forwards aliases through `h.refine` / `h.check` pairs. Returns `(alias . changed)`.
+// local
 func xaAirSroaAliasFwds(fwds any, alias any, chg any) any {
 	if (fwds == nil) {
 		return alCons(alias, chg)
@@ -735,6 +762,7 @@ func xaAirSroaAliasFwds(fwds any, alias any, chg any) any {
 }
 
 // Common root of argument `j` over every incoming argument list, or nil when one is missing or not an alias of it.
+// local
 func xaAirSroaCommonRoot(arglists any, j any, alias any, root any) any {
 	if (arglists == nil) {
 		return root
@@ -751,6 +779,7 @@ func xaAirSroaCommonRoot(arglists any, j any, alias any, root any) any {
 
 // Aliases each parameter of one block whose incoming arguments all alias one root; records it in `pmap`
 // (name -> (block . index)). Returns `(alias pmap changed)`.
+// local
 func xaAirSroaAliasBparams(ps any, j any, bname any, arglists any, nps any, alias any, pmap any, chg any) any {
 	if (ps == nil) {
 		return []any{alias, pmap, chg}
@@ -776,6 +805,7 @@ func xaAirSroaAliasBparams(ps any, j any, bname any, arglists any, nps any, alia
 }
 
 // True when every incoming argument list has exactly `n` entries.
+// local
 func xaAirSroaArgLensP(arglists any, n any) any {
 	if (arglists == nil) {
 		return true
@@ -787,6 +817,7 @@ func xaAirSroaArgLensP(arglists any, n any) any {
 }
 
 // One parameter-aliasing sweep over all eligible blocks. Returns `(alias pmap changed)`.
+// local
 func xaAirSroaAliasBlocks(blocks any, b any, nb any, inc any, badt any, alias any, pmap any, chg any) any {
 	if (b >= nb) {
 		return []any{alias, pmap, chg}
@@ -805,6 +836,7 @@ func xaAirSroaAliasBlocks(blocks any, b any, nb any, inc any, badt any, alias an
 
 // Alias fixpoint over forwarding instructions and block parameters (bounded by `fuel` sweeps).
 // Returns `(alias . pmap)`, `alias` mapping every alias name (roots included) to its root name.
+// local
 func xaAirSroaAliasFix(blocks any, inc any, badt any, fwds any, alias any, pmap any, fuel int64) any {
 	fr := xaAirSroaAliasFwds(fwds, alias, nil)
 	br := xaAirSroaAliasBlocks(blocks, 0, alLen(blocks), inc, badt, alHead(fr), pmap, nil)
@@ -825,6 +857,7 @@ func xaAirSroaSeedAlias(names any, alias any) any {
 }
 
 // Active root record of an operand (an alias of a root in `good`), or nil.
+// local
 func xaAirSroaOpRoot(op any, ctx any, good any) any {
 	nm := xaFfiCstrOpVar(op)
 	rn := func() any { if (nm == nil) { return nil }; return alGet(nth(1, ctx), nm) }()
@@ -836,6 +869,7 @@ func xaAirSroaOpRoot(op any, ctx any, good any) any {
 }
 
 // Known i64 integer of an operand (`imm-i` or a propagated i64 constant), or nil.
+// local
 func xaAirSroaCiOf(op any, ci any) any {
 	k := xaAirSroaImmInt(op)
 	if (!(k == nil)) {
@@ -851,6 +885,7 @@ func xaAirSroaCiOf(op any, ci any) any {
 }
 
 // Known val constant of an operand as `(i . k)` or `(s . name)`, or nil.
+// local
 func xaAirSroaCvOf(op any, cv any) any {
 	tag := func() any { if pairp(op) { return alHead(op) }; return nil }()
 	if alEq(tag, alSym("imm-i")) {
@@ -888,6 +923,7 @@ func xaAirSroaFoldI64(op any, args any, ci any) any {
 }
 
 // Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil.
+// local
 func xaAirSroaFoldCmp(op any, args any, ci any) any {
 	a := xaAirSroaCiOf(nth(0, args), ci)
 	b := xaAirSroaCiOf(nth(1, args), ci)
@@ -922,6 +958,7 @@ func xaAirSroaFoldCmp(op any, args any, ci any) any {
 }
 
 // Folds a fixnum comparison or identity test of two known val constants to 'true / 'false, or nil.
+// local
 func xaAirSroaFoldVcmp(op any, args any, cv any) any {
 	a := xaAirSroaCvOf(nth(0, args), cv)
 	b := xaAirSroaCvOf(nth(1, args), cv)
@@ -972,6 +1009,7 @@ func xaAirSroaFoldVcmp(op any, args any, cv any) any {
 
 // Field operand a read of root `r` yields, or nil: `l.load` (type `ty`, tagged offset), `h.car` / `h.cdr`, or
 // `h.vec.ref` with a known non-negative index. A header read is resolved separately.
+// local
 func xaAirSroaFieldOp(r any, op any, args any, ci any, cv any) any {
 	if alEqual(op, "l.load") {
 		ty := xaAirSroaImmType(nth(0, args))
@@ -1001,6 +1039,7 @@ func xaAirSroaFieldOp(r any, op any, args any, ci any, cv any) any {
 }
 
 // True when an `l.load` of root `r` reads its header word.
+// local
 func xaAirSroaHdrLoadP(r any, args any) any {
 	return ((!(xaAirSroaRHdr(r) == nil)) &&
 		(xaListLen(args) == 3) &&
@@ -1009,6 +1048,7 @@ func xaAirSroaHdrLoadP(r any, args any) any {
 }
 
 // Vector length of an active vector root, from its length slot, or nil.
+// local
 func xaAirSroaVecLen(r any) any {
 	s := alGet(xaAirSroaRSlots(r), 3)
 	if (alEqual(xaAirSroaRKind(r), "vec") && pairp(s) && alEqual(alHead(s), "i64")) {
@@ -1020,6 +1060,7 @@ func xaAirSroaVecLen(r any) any {
 
 // Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
 // vector lengths and the comparisons over them. Returns `(ci cv cb)`.
+// local
 func xaAirSroaConstInst(ins any, ctx any, good any, cs any) any {
 	op := alStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
@@ -1117,6 +1158,7 @@ func xaAirSroaConstInst(ins any, ctx any, good any, cs any) any {
 }
 
 // Constant sweep over one block's instructions.
+// local
 func xaAirSroaConstInsts(insts any, i any, n any, ctx any, good any, cs any) any {
 	if (i >= n) {
 		return cs
@@ -1133,6 +1175,7 @@ func xaAirSroaConstInsts(insts any, i any, n any, ctx any, good any, cs any) any
 }
 
 // Constant sweeps over all blocks, repeated (bounded by `fuel`) until no new fact appears. Returns `(ci cv cb)`.
+// local
 func xaAirSroaConsts(blocks any, b any, nb any, ctx any, good any, cs any, fuel int64, n0 int64) any {
 	if (b >= nb) {
 		n1 := alWrap((alLen(nth(0, cs)) + alWrap((alLen(nth(1, cs)) + alLen(nth(2, cs))))))
@@ -1164,6 +1207,7 @@ func xaAirSroaSuccNames(blk any, cb any) any {
 }
 
 // Appends the instruction-level block-reference targets of `insts` to `acc`.
+// local
 func xaAirSroaInstSuccs(insts any, i any, n any, acc any) any {
 	if (i >= n) {
 		return acc
@@ -1178,6 +1222,7 @@ func xaAirSroaInstSuccs(insts any, i any, n any, acc any) any {
 }
 
 // Prepends the block-reference target names of `ops` to `acc`.
+// local
 func xaAirSroaEdgeNames(ops any, acc any) any {
 	if (ops == nil) {
 		return acc
@@ -1195,6 +1240,7 @@ func xaAirSroaEdgeNames(ops any, acc any) any {
 }
 
 // Worklist reachability from the entry block over decided edges. Returns the set of reachable block names.
+// local
 func xaAirSroaReach(work any, blocks any, blkidx any, cb any, seen any) any {
 	if (work == nil) {
 		return seen
@@ -1221,6 +1267,7 @@ func xaAirSroaReach(work any, blocks any, blkidx any, cb any, seen any) any {
 
 // Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
 // a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
+// local
 func xaAirSroaAliasArgs(args any, j any, ctx any, good any, acc any) any {
 	if (args == nil) {
 		return acc
@@ -1248,6 +1295,7 @@ func xaAirSroaAliasArgs(args any, j any, ctx any, good any, acc any) any {
 }
 
 // Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
+// local
 func xaAirSroaAliasNested(ops any, ctx any, good any, acc any) any {
 	if (ops == nil) {
 		return acc
@@ -1280,6 +1328,7 @@ func xaAirSroaMarkBad(hits any, bad any) any {
 // Rewrite action for one use of root `r` at operand `pos` of instruction `ins`, or nil when the use escapes:
 // 'del (a decided forwarding check whose result `alias` maps to the same root `rn`), `(rep inst)` or
 // `(val dst type operand)` for a field read.
+// local
 func xaAirSroaUseAction(r any, rn any, pos any, ins any, cs any, alias any) any {
 	op := alStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
@@ -1346,6 +1395,7 @@ func xaAirSroaUseAction(r any, rn any, pos any, ins any, cs any, alias any) any 
 
 // Classifies the instructions of one reachable block. Returns `(bad acts)`, `acts` mapping a root name to its list of
 // `(key . action)`.
+// local
 func xaAirSroaClassifyInsts(insts any, i any, n any, b any, ctx any, good any, cs any, bad any, acts any) any {
 	if (i >= n) {
 		return []any{bad, acts}
@@ -1390,6 +1440,7 @@ func xaAirSroaClassifyInsts(insts any, i any, n any, b any, ctx any, good any, c
 
 // Checks the block-reference arguments of a reachable terminator: an active alias may only flow into a parameter that
 // aliases the same root. Returns the updated bad set.
+// local
 func xaAirSroaClassifyEdge(bname any, args any, j any, ctx any, good any, bad any) any {
 	if (args == nil) {
 		return bad
@@ -1425,6 +1476,7 @@ func xaAirSroaClassifyEdge(bname any, args any, j any, ctx any, good any, bad an
 }
 
 // True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
+// local
 func xaAirSroaGrpEdgeP(ctx any, good any, pn any, rn any) any {
 	gid := func() any { if (pn == nil) { return nil }; return alGet(nth(6, ctx), pn) }()
 	return alAnd(
@@ -1446,6 +1498,7 @@ func xaAirSroaGrpEdgeP(ctx any, good any, pn any, rn any) any {
 }
 
 // Name of parameter `j` of block `bname`, or nil.
+// local
 func xaAirSroaParamNameAt(ctx any, bname any, j any) any {
 	bi := alGet(nth(3, ctx), bname)
 	if (bi == nil) {
@@ -1461,6 +1514,7 @@ func xaAirSroaParamNameAt(ctx any, bname any, j any) any {
 }
 
 // Checks all operands of a reachable terminator (decided branches folded first): a direct alias operand escapes.
+// local
 func xaAirSroaClassifyTerm(ops any, ctx any, good any, bad any) any {
 	if (ops == nil) {
 		return bad
@@ -1488,6 +1542,7 @@ func xaAirSroaClassifyTerm(ops any, ctx any, good any, bad any) any {
 }
 
 // Classifies every reachable block. Returns `(bad acts)`.
+// local
 func xaAirSroaClassify(blocks any, b any, nb any, ctx any, good any, cs any, reach any, bad any, acts any) any {
 	if (b >= nb) {
 		return []any{bad, acts}
@@ -1506,6 +1561,7 @@ func xaAirSroaClassify(blocks any, b any, nb any, ctx any, good any, cs any, rea
 }
 
 // Removes the roots of `names` that `bad` holds from the active set. Returns `(good . removed-any)`.
+// local
 func xaAirSroaDropBad(names any, bad any, good any, chg any) any {
 	if (names == nil) {
 		return alCons(good, chg)
@@ -1518,6 +1574,7 @@ func xaAirSroaDropBad(names any, bad any, good any, chg any) any {
 
 // Shrinks the active root set to a fixed point: constant facts and reachability come from the active roots only, and a
 // root with an escaping use in a reachable block leaves the set. Returns `(good cs reach acts)`.
+// local
 func xaAirSroaSolve(ctx any, good any, fuel int64) any {
 	blocks := nth(2, ctx)
 	nb := alLen(blocks)
@@ -1556,6 +1613,7 @@ func xaAirSroaSolve(ctx any, good any, fuel int64) any {
 
 // Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
 // `(good . removed-any)`.
+// local
 func xaAirSroaGrpProp(gids any, gmem any, good any, chg any) any {
 	if (gids == nil) {
 		return alCons(good, chg)
@@ -1584,6 +1642,7 @@ func xaAirSroaAnyInP(xs any, s any) any {
 }
 
 // Removes every name of `xs` from the set `s`.
+// local
 func xaAirSroaDelAll(xs any, s any) any {
 	if (xs == nil) {
 		return s
@@ -1597,6 +1656,7 @@ func xaAirSroaDelAll(xs any, s any) any {
 
 // Builds the rewrite tables of the surviving roots: `(act subst dead drop)` with `act` (key -> action), `subst`
 // (field read dst -> variable), `dead` (alias names) and `drop` (block name -> dropped parameter indices).
+// local
 func xaAirSroaPlan(names any, ctx any, good any, acts any, tbl any) any {
 	if (names == nil) {
 		return tbl
@@ -1620,6 +1680,7 @@ func xaAirSroaPlan(names any, ctx any, good any, acts any, tbl any) any {
 }
 
 // Marks the defining, allocation and store instruction keys of a surviving root for deletion.
+// local
 func xaAirSroaPlanDels(keys any, act any) any {
 	if (keys == nil) {
 		return act
@@ -1631,6 +1692,7 @@ func xaAirSroaPlanDels(keys any, act any) any {
 }
 
 // Adds one root's use actions to `act`, routing variable field reads into `subst`. Returns `(act . subst)`.
+// local
 func xaAirSroaPlanActs(as any, act any, subst any) any {
 	if (as == nil) {
 		return alCons(act, subst)
@@ -1646,6 +1708,7 @@ func xaAirSroaPlanActs(as any, act any, subst any) any {
 }
 
 // Collects the dead alias names and dropped block parameters of the surviving roots by walking the alias names.
+// local
 func xaAirSroaPlanAliases(anames any, ctx any, good any, dead any, drop any) any {
 	if (anames == nil) {
 		return alCons(dead, drop)
@@ -1704,6 +1767,7 @@ func xaAirSroaSubstOps(ops any, tbl any, acc any) any {
 }
 
 // Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
+// local
 func xaAirSroaSubstBlkRef(op any, tbl any) any {
 	return []any{
 		alSym("blk-ref"),
@@ -1720,6 +1784,7 @@ func xaAirSroaSubstBlkRef(op any, tbl any) any {
 }
 
 // Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
+// local
 func xaAirSroaDropArgs(args any, j any, dj any, sp any, tbl any, acc any) any {
 	se := func() any { if (args == nil) { return nil }; return xaAirSroaAssq(j, sp) }()
 	if (args == nil) {
@@ -1748,6 +1813,7 @@ func xaAirSroaDropArgs(args any, j any, dj any, sp any, tbl any, acc any) any {
 }
 
 // Entry `(j . specs)` of a split list, or nil.
+// local
 func xaAirSroaAssq(j any, sp any) any {
 	if (sp == nil) {
 		return nil
@@ -1759,6 +1825,7 @@ func xaAirSroaAssq(j any, sp any) any {
 }
 
 // Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
+// local
 func xaAirSroaExpand(op any, specs any, tbl any, acc any) any {
 	if (specs == nil) {
 		return acc
@@ -1780,6 +1847,7 @@ func xaAirSroaExpand(op any, specs any, tbl any, acc any) any {
 }
 
 // Facts with `len-of` references renamed through `subst` and dropped when they name a dead alias or a non-variable.
+// local
 func xaAirSroaFacts(facts any, subst any, dead any, acc any) any {
 	if (facts == nil) {
 		return reverse(acc)
@@ -1800,6 +1868,7 @@ func xaAirSroaFacts(facts any, subst any, dead any, acc any) any {
 }
 
 // Materializes a non-variable field operand read into `dst` of type `ty` (`h.const` or `l.add k 0`).
+// local
 func xaAirSroaRemat(dst any, ty any, op any, src any) any {
 	if alEqual(ty, "i64") {
 		return xaAirMkInst(
@@ -1816,6 +1885,7 @@ func xaAirSroaRemat(dst any, ty any, op any, src any) any {
 }
 
 // Rewrites one block's instructions under the plan. Returns the new instruction list (reversed in `acc`).
+// local
 func xaAirSroaRwInsts(insts any, i any, n any, b any, tbl any, acc any) any {
 	if (i >= n) {
 		return reverse(acc)
@@ -1858,6 +1928,7 @@ func xaAirSroaRwInsts(insts any, i any, n any, b any, tbl any, acc any) any {
 
 // Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
 // the rest renamed like instruction facts.
+// local
 func xaAirSroaRwParams(ps any, j any, dj any, sp any, tbl any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
@@ -1934,6 +2005,7 @@ func xaAirSroaBlkidx(blocks any, b any, nb any, idx any) any {
 
 // One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
 // this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
+// local
 func xaAirSroaRound(fn any, tailsOk any) any {
 	r := xaAirSroaRoundCore(fn)
 	if alEq(r, fn) {
@@ -1945,6 +2017,7 @@ func xaAirSroaRound(fn any, tailsOk any) any {
 
 // One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
 // the rewrite. Returns `fn` itself when no root survives.
+// local
 func xaAirSroaRoundCore(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -2005,6 +2078,7 @@ func xaAirSroaRoundCore(fn any) any {
 }
 
 // Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
+// local
 func xaAirSroaApply(fn any, blocks any, nb any, ctx any, af any, gx any, sv any) any {
 	good := nth(0, sv)
 	t0 := xaAirSroaPlan(
@@ -2030,6 +2104,7 @@ func xaAirSroaApply(fn any, blocks any, nb any, ctx any, af any, gx any, sv any)
 }
 
 // Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
+// local
 func xaAirSroaPlanSplit(ps any, good any, spl any) any {
 	if (ps == nil) {
 		return spl
@@ -2044,6 +2119,7 @@ func xaAirSroaPlanSplit(ps any, good any, spl any) any {
 }
 
 // Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
+// local
 func xaAirSroaSpecParams(specs any, acc any) any {
 	if (specs == nil) {
 		return acc
@@ -2056,6 +2132,7 @@ func xaAirSroaSpecParams(specs any, acc any) any {
 }
 
 // Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
+// local
 func xaAirSroaCvInsts(insts any, i any, n any, cvm any) any {
 	if (i >= n) {
 		return cvm
@@ -2088,6 +2165,7 @@ func xaAirSroaCvScan(blocks any, b any, nb any, cvm any) any {
 }
 
 // Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
+// local
 func xaAirSroaOpConst(op any, cvm any) any {
 	tag := func() any { if pairp(op) { return alHead(op) }; return nil }()
 	if alEq(tag, alSym("var")) {
@@ -2141,6 +2219,7 @@ func xaAirSroaDefnames(blocks any, b any, nb any, s any) any {
 }
 
 // Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`.
+// local
 func xaAirSroaIncEdges(ops any, b any, inc any) any {
 	if (ops == nil) {
 		return inc
@@ -2177,6 +2256,7 @@ func xaAirSroaIncSrc(blocks any, b any, nb any, inc any) any {
 }
 
 // True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
+// local
 func xaAirSroaSrcLensP(es any, n any) any {
 	if (es == nil) {
 		return true
@@ -2188,6 +2268,7 @@ func xaAirSroaSrcLensP(es any, n any) any {
 }
 
 // Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
+// local
 func xaAirSroaGcParams(ps any, j any, bname any, alias any, cand any) any {
 	if (ps == nil) {
 		return cand
@@ -2204,6 +2285,7 @@ func xaAirSroaGcParams(ps any, j any, bname any, alias any, cand any) any {
 }
 
 // Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
+// local
 func xaAirSroaGcBlocks(blocks any, b any, nb any, inc any, badt any, alias any, cand any) any {
 	if (b >= nb) {
 		return cand
@@ -2235,6 +2317,7 @@ func xaAirSroaGcBlocks(blocks any, b any, nb any, inc any, badt any, alias any, 
 
 // Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
 // variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
+// local
 func xaAirSroaArgClass(op any, src any, alias any, roots any, cand any, extOk any) any {
 	nm := xaFfiCstrOpVar(op)
 	if (nm == nil) {
@@ -2251,6 +2334,7 @@ func xaAirSroaArgClass(op any, src any, alias any, roots any, cand any, extOk an
 }
 
 // True when argument `j` of every incoming edge of `es` classifies.
+// local
 func xaAirSroaGcArgsOk(es any, j any, alias any, roots any, cand any, extOk any) any {
 	if (es == nil) {
 		return true
@@ -2262,6 +2346,7 @@ func xaAirSroaGcArgsOk(es any, j any, alias any, roots any, cand any, extOk any)
 }
 
 // One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
+// local
 func xaAirSroaGcSweep(names any, inc any, alias any, roots any, cand any, extOk any, chg any) any {
 	if (names == nil) {
 		return alCons(cand, chg)
@@ -2277,6 +2362,7 @@ func xaAirSroaGcSweep(names any, inc any, alias any, roots any, cand any, extOk 
 }
 
 // Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
+// local
 func xaAirSroaGcFix(names any, inc any, alias any, roots any, cand any, extOk any, fuel int64) any {
 	r := xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, nil)
 	if (!alTruthy(alTail(r))) {
@@ -2289,6 +2375,7 @@ func xaAirSroaGcFix(names any, inc any, alias any, roots any, cand any, extOk an
 }
 
 // Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
+// local
 func xaAirSroaGcPairsEs(es any, j any, p any, cand any, acc any) any {
 	if (es == nil) {
 		return acc
@@ -2305,6 +2392,7 @@ func xaAirSroaGcPairsEs(es any, j any, p any, cand any, acc any) any {
 }
 
 // Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
+// local
 func xaAirSroaGcPairs(names any, inc any, cand any, acc any) any {
 	if (names == nil) {
 		return acc
@@ -2329,6 +2417,7 @@ func xaAirSroaLabInit(names any, k int64, lab any) any {
 }
 
 // One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
+// local
 func xaAirSroaLabSweep(pairs any, lab any, chg any) any {
 	if (pairs == nil) {
 		return alCons(lab, chg)
@@ -2348,6 +2437,7 @@ func xaAirSroaLabSweep(pairs any, lab any, chg any) any {
 }
 
 // Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
+// local
 func xaAirSroaLabFix(pairs any, lab any, fuel int64) any {
 	r := xaAirSroaLabSweep(pairs, lab, nil)
 	if (alTruthy(alTail(r)) && (fuel > 0)) {
@@ -2358,6 +2448,7 @@ func xaAirSroaLabFix(pairs any, lab any, fuel int64) any {
 }
 
 // Surviving candidates grouped by label: label -> list of names.
+// local
 func xaAirSroaLabGroups(names any, lab any, cand any, acc any) any {
 	if (names == nil) {
 		return acc
@@ -2375,6 +2466,7 @@ func xaAirSroaLabGroups(names any, lab any, cand any, acc any) any {
 }
 
 // Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
+// local
 func xaAirSroaGfEs(es any, j any, alias any, roots any, cand any, fs any, ext any) any {
 	if (es == nil) {
 		return alCons(fs, ext)
@@ -2394,6 +2486,7 @@ func xaAirSroaGfEs(es any, j any, alias any, roots any, cand any, fs any, ext an
 }
 
 // Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
+// local
 func xaAirSroaGf(ps any, inc any, alias any, roots any, cand any, acc any) any {
 	if (ps == nil) {
 		return acc
@@ -2411,6 +2504,7 @@ func xaAirSroaGf(ps any, inc any, alias any, roots any, cand any, acc any) any {
 }
 
 // True when every slot of `keys` has the same type in slot maps `a` and `b`.
+// local
 func xaAirSroaSlotsMatch(keys any, a any, b any) any {
 	if (keys == nil) {
 		return true
@@ -2423,6 +2517,7 @@ func xaAirSroaSlotsMatch(keys any, a any, b any) any {
 }
 
 // True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
+// local
 func xaAirSroaShapesOk(fs any, roots any, r0 any) any {
 	if (fs == nil) {
 		return true
@@ -2458,6 +2553,7 @@ func xaAirSroaShapesOk(fs any, roots any, r0 any) any {
 }
 
 // Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
+// local
 func xaAirSroaSlotConst(fs any, roots any, k any, cvm any, c any) any {
 	if (fs == nil) {
 		return c
@@ -2473,6 +2569,7 @@ func xaAirSroaSlotConst(fs any, roots any, k any, cvm any, c any) any {
 
 // Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
 // the varying `(slot . type)` in slot order.
+// local
 func xaAirSroaSlotSplit(keys any, r0 any, fs any, roots any, cvm any, consts any, fields any) any {
 	if (keys == nil) {
 		return alCons(consts, reverse(fields))
@@ -2489,6 +2586,7 @@ func xaAirSroaSlotSplit(keys any, r0 any, fs any, roots any, cvm any, consts any
 }
 
 // True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
+// local
 func xaAirSroaOnCycleP(bname any, blocks any, blkidx any) any {
 	bi := alGet(blkidx, bname)
 	return ((!(bi == nil)) &&
@@ -2502,6 +2600,7 @@ func xaAirSroaOnCycleP(bname any, blocks any, blkidx any) any {
 }
 
 // True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
+// local
 func xaAirSroaLoopGrpP(ps any, cand any, blocks any, blkidx any) any {
 	if (ps == nil) {
 		return nil
@@ -2515,6 +2614,7 @@ func xaAirSroaLoopGrpP(ps any, cand any, blocks any, blkidx any) any {
 // One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
 // or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
 // shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
+// local
 func xaAirSroaMkGroup(ps any, bx any, inc any, alias any, roots any, cand any, cvm any, extOk any) any {
 	fe := xaAirSroaGf(ps, inc, alias, roots, cand, alCons(map[any]any{}, nil))
 	fs := mapKeys(alHead(fe))
@@ -2535,6 +2635,7 @@ func xaAirSroaMkGroup(ps any, bx any, inc any, alias any, roots any, cand any, c
 }
 
 // Builds the groups of every component label of `labs`.
+// local
 func xaAirSroaMkGroups(labs any, gm any, bx any, inc any, alias any, roots any, cand any, cvm any, extOk any, acc any) any {
 	if (labs == nil) {
 		return acc
@@ -2557,6 +2658,7 @@ func xaAirSroaMkGroups(labs any, gm any, bx any, inc any, alias any, roots any, 
 
 // Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
 // (greatest fixed point), split into connected components. Returns `(cand . groups)`.
+// local
 func xaAirSroaGroups(blocks any, nb any, inc any, badt any, alias any, roots any, cvm any, extOk any) any {
 	cand0 := xaAirSroaGcBlocks(blocks, 0, nb, inc, badt, alias, map[any]any{})
 	names := mapKeys(cand0)
@@ -2584,6 +2686,7 @@ func xaAirSroaGroups(blocks any, nb any, inc any, badt any, alias any, roots any
 }
 
 // Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
+// local
 func xaAirSroaFnames(fields any, p any, vt any, taken any, k int64, acc any) any {
 	if (fields == nil) {
 		return alCons(reverse(acc), taken)
@@ -2601,6 +2704,7 @@ func xaAirSroaFnames(fields any, p any, vt any, taken any, k int64, acc any) any
 }
 
 // Slot map of a group parameter's root record: the constants plus one field variable per spec.
+// local
 func xaAirSroaSpecSlots(specs any, slots any) any {
 	if (specs == nil) {
 		return slots
@@ -2613,6 +2717,7 @@ func xaAirSroaSpecSlots(specs any, slots any) any {
 }
 
 // Root record of a group parameter: the group shape read through its field variables (no defining instruction).
+// local
 func xaAirSroaPseudoRoot(r0 any, consts any, specs any) any {
 	if alEqual(xaAirSroaRKind(r0), "pair") {
 		return xaAirSroaMkRoot(
@@ -2640,6 +2745,7 @@ func xaAirSroaPseudoRoot(r0 any, consts any, specs any) any {
 }
 
 // Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
+// local
 func xaAirSroaGxParams(ps any, g any, gid any, cand any, vt any, gx any) any {
 	if (ps == nil) {
 		return gx
@@ -2680,6 +2786,7 @@ func xaAirSroaGxFeed(fs any, gid any, gfeed any) any {
 }
 
 // Adds every group of `gs` to the extension.
+// local
 func xaAirSroaGxLoop(gs any, gid int64, cand any, vt any, gx any) any {
 	if (gs == nil) {
 		return gx
@@ -2706,6 +2813,7 @@ func xaAirSroaGxLoop(gs any, gid int64, cand any, vt any, gx any) any {
 
 // Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
 // become roots of their own read through fresh field variables.
+// local
 func xaAirSroaGx(blocks any, nb any, cfg any, alias any, disc any) any {
 	gr := xaAirSroaGroups(
 		blocks,
@@ -2734,6 +2842,7 @@ func xaAirSroaGx(blocks any, nb any, cfg any, alias any, disc any) any {
 }
 
 // Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not).
+// local
 func xaAirSroaEntrySplit(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -2756,6 +2865,7 @@ func xaAirSroaEntrySplit(fn any) any {
 }
 
 // Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
+// local
 func xaAirSroaVpMap(gs any, cand any, vp any) any {
 	if (gs == nil) {
 		return vp
@@ -2769,6 +2879,7 @@ func xaAirSroaVpMap(gs any, cand any, vp any) any {
 }
 
 // Adds each parameter of group `g` to the versioning map.
+// local
 func xaAirSroaVpParams(ps any, g any, cand any, vp any) any {
 	if (ps == nil) {
 		return vp
@@ -2787,6 +2898,7 @@ func xaAirSroaVpParams(ps any, g any, cand any, vp any) any {
 // Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
 // handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
 // tail of an earlier version guard (`tails`: block index -> failure edge).
+// local
 func xaAirSroaVplan(fn any, tailsOk any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -2826,6 +2938,7 @@ func xaAirSroaVplan(fn any, tailsOk any) any {
 }
 
 // True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
+// local
 func xaAirSroaVgPureP(insts any, i int64, n int64) any {
 	if (i >= n) {
 		return true
@@ -2855,6 +2968,7 @@ func xaAirSroaVgPureP(insts any, i int64, n int64) any {
 
 // Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
 // guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
+// local
 func xaAirSroaVgTail(blocks any, b any, inc any) any {
 	blk := alVecRef(blocks, b)
 	bn := xaAirBlkName(blk)
@@ -2880,6 +2994,7 @@ func xaAirSroaVgTail(blocks any, b any, inc any) any {
 }
 
 // Version guard tails of blocks `b`..: block index -> failure edge.
+// local
 func xaAirSroaVgTails(blocks any, b any, nb any, inc any, acc any) any {
 	if (b >= nb) {
 		return acc
@@ -2897,6 +3012,7 @@ func xaAirSroaVgTails(blocks any, b any, nb any, inc any, acc any) any {
 
 // Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
 // value also feeds, kept only when SROA then replaces every guard-built copy.
+// local
 func xaAirSroaVersionTry(fn any, tailsOk any) any {
 	d := xaAirSroaDiscover(xaAirFnBlocks(fn), alLen(xaAirFnBlocks(fn)))
 	if (nth(1, d) == nil) {
@@ -2932,6 +3048,7 @@ func xaAirSroaVersionTry(fn any, tailsOk any) any {
 }
 
 // Names an instruction list defines, pushed onto `acc`.
+// local
 func xaAirSroaInstsDefs(insts any, i any, n any, acc any) any {
 	if (i >= n) {
 		return acc
@@ -2946,6 +3063,7 @@ func xaAirSroaInstsDefs(insts any, i any, n any, acc any) any {
 }
 
 // Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
+// local
 func xaAirSroaClNames(ns any, vt any, vm any, taken any) any {
 	if (ns == nil) {
 		return alCons(vm, taken)
@@ -2961,6 +3079,7 @@ func xaAirSroaClNames(ns any, vt any, vm any, taken any) any {
 }
 
 // Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
+// local
 func xaAirSroaClMaps(blocks any, b any, nb any, vt any, bi any, vm any, bm any, taken any) any {
 	if (b >= nb) {
 		return []any{vm, bm, bi, taken}
@@ -2988,6 +3107,7 @@ func xaAirSroaClMaps(blocks any, b any, nb any, vt any, bi any, vm any, bm any, 
 }
 
 // Variable operands renamed through `vm`.
+// local
 func xaAirSroaClVars(ops any, vm any, acc any) any {
 	if (ops == nil) {
 		return reverse(acc)
@@ -3002,6 +3122,7 @@ func xaAirSroaClVars(ops any, vm any, acc any) any {
 }
 
 // Block reference retargeted through `bm` with renamed arguments.
+// local
 func xaAirSroaClRef(op any, vm any, bm any) any {
 	n := alGet(bm, nth(1, op))
 	return []any{
@@ -3012,6 +3133,7 @@ func xaAirSroaClRef(op any, vm any, bm any) any {
 }
 
 // Operands renamed through the clone maps (block references and switch arms included).
+// local
 func xaAirSroaClOps(ops any, vm any, bm any, acc any) any {
 	if (ops == nil) {
 		return reverse(acc)
@@ -3038,6 +3160,7 @@ func xaAirSroaClOps(ops any, vm any, bm any, acc any) any {
 }
 
 // Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
+// local
 func xaAirSroaClDsts(ds any, vm any, acc any) any {
 	if (ds == nil) {
 		return reverse(acc)
@@ -3050,6 +3173,7 @@ func xaAirSroaClDsts(ds any, vm any, acc any) any {
 }
 
 // Renamed copy of an instruction vector.
+// local
 func xaAirSroaClInsts(insts any, i any, n any, vm any, bm any, acc any) any {
 	if (i >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -3074,6 +3198,7 @@ func xaAirSroaClInsts(insts any, i any, n any, vm any, bm any, acc any) any {
 }
 
 // Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
+// local
 func xaAirSroaClBlocks(blocks any, b any, nb any, vm any, bm any, acc any) any {
 	if (b >= nb) {
 		return reverse(acc)
@@ -3105,6 +3230,7 @@ func xaAirSroaClBlocks(blocks any, b any, nb any, vm any, bm any, acc any) any {
 }
 
 // Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
+// local
 func xaAirSroaVgFresh(base any, st any) any {
 	nm := xaAirOptLicmFresh(base, "", nth(3, st), nth(0, st), nth(1, st))
 	return alCons(nm, []any{
@@ -3120,6 +3246,7 @@ func xaAirSroaVgFresh(base any, st any) any {
 }
 
 // Fresh guard block name; returns (name . st).
+// local
 func xaAirSroaVgFreshBlk(st any) any {
 	nm := xaAirOptLicmFreshBlk("sroa_vg", nth(3, st), nth(2, st))
 	return alCons(nm, []any{
@@ -3135,6 +3262,7 @@ func xaAirSroaVgFreshBlk(st any) any {
 }
 
 // Appends an instruction to the current guard block.
+// local
 func xaAirSroaVgEmit(ins any, st any) any {
 	return []any{
 		nth(0, st),
@@ -3149,12 +3277,14 @@ func xaAirSroaVgEmit(ins any, st any) any {
 }
 
 // Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
+// local
 func xaAirSroaVgDef(base any, ty any, op any, args any, st any) any {
 	nr := xaAirSroaVgFresh(base, st)
 	return alCons([]any{alSym("var"), alHead(nr)}, xaAirSroaVgEmit(xaAirMkInst([]any{[]any{alHead(nr), ty}}, op, args, nil, nil, nil), alTail(nr)))
 }
 
 // Ends the current guard block with `term` and opens block `next` (nil for none).
+// local
 func xaAirSroaVgClose(term any, next any, st any) any {
 	blk := xaAirMkBlk(-1, nth(6, st), nil, xaAirListToVec(reverse(nth(7, st))), term, nil)
 	return []any{
@@ -3170,6 +3300,7 @@ func xaAirSroaVgClose(term any, next any, st any) any {
 }
 
 // Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
+// local
 func xaAirSroaVgBr(cnd any, fail any, st any) any {
 	nr := xaAirSroaVgFreshBlk(st)
 	return xaAirSroaVgClose(
@@ -3180,6 +3311,7 @@ func xaAirSroaVgBr(cnd any, fail any, st any) any {
 }
 
 // Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
+// local
 func xaAirSroaVgConsts(keys any, consts any, ur any, fail any, st any) any {
 	if (keys == nil) {
 		return st
@@ -3206,6 +3338,7 @@ func xaAirSroaVgConsts(keys any, consts any, ur any, fail any, st any) any {
 }
 
 // Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
+// local
 func xaAirSroaVgLoads(fields any, ur any, st any, vals any) any {
 	if (fields == nil) {
 		return alCons(vals, st)
@@ -3224,6 +3357,7 @@ func xaAirSroaVgLoads(fields any, ur any, st any, vals any) any {
 }
 
 // Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
+// local
 func xaAirSroaVgSlotOp(k any, vals any, consts any, st any) any {
 	v := alGet(vals, k)
 	c := alGet(consts, k)
@@ -3238,6 +3372,7 @@ func xaAirSroaVgSlotOp(k any, vals any, consts any, st any) any {
 }
 
 // Emits the initializing stores of a raw copy `p` for the slots `keys`.
+// local
 func xaAirSroaVgStores(keys any, p any, vals any, consts any, st any) any {
 	if (keys == nil) {
 		return st
@@ -3269,6 +3404,7 @@ func xaAirSroaVgStores(keys any, p any, vals any, consts any, st any) any {
 }
 
 // Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
+// local
 func xaAirSroaVgVec(n any, k any, vals any, consts any, st any, acc any) any {
 	if (k >= n) {
 		return xaAirSroaVgDef("sroa_vr", "val", "h.vec.new", reverse(acc), st)
@@ -3279,6 +3415,7 @@ func xaAirSroaVgVec(n any, k any, vals any, consts any, st any, acc any) any {
 }
 
 // Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
+// local
 func xaAirSroaVgBuild(ur any, g any, st any) any {
 	r0 := nth(4, g)
 	ld := xaAirSroaVgLoads(nth(2, g), ur, st, map[any]any{})
@@ -3300,6 +3437,7 @@ func xaAirSroaVgBuild(ur any, g any, st any) any {
 
 // Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
 // loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
+// local
 func xaAirSroaVgExt(u any, g any, fail any, st any) any {
 	r0 := nth(4, g)
 	k := xaAirSroaRKind(r0)
@@ -3346,6 +3484,7 @@ func xaAirSroaVgExt(u any, g any, fail any, st any) any {
 }
 
 // Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
+// local
 func xaAirSroaVeExts(args any, j int64, gm any, vx any, acc any) any {
 	if (args == nil) {
 		return reverse(acc)
@@ -3366,6 +3505,7 @@ func xaAirSroaVeExts(args any, j int64, gm any, vx any, acc any) any {
 }
 
 // Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
+// local
 func xaAirSroaVgExts(ex any, args any, fail any, st any, subs any) any {
 	if (ex == nil) {
 		return alCons(subs, st)
@@ -3410,6 +3550,7 @@ func xaAirSroaVeSubargs(args any, j int64, subs any, acc any) any {
 // Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
 // value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
 // Returns (edge . st).
+// local
 func xaAirSroaVeEdge(ref any, vx any, bm any, st any) any {
 	ex := xaAirSroaVeExts(nth(2, ref), 0, alGet(nth(0, vx), nth(1, ref)), vx, nil)
 	if (ex == nil) {
@@ -3436,6 +3577,7 @@ func xaAirSroaVeEdge(ref any, vx any, bm any, st any) any {
 }
 
 // Rewrites the entry terminator operands edge by edge. Returns (ops . st).
+// local
 func xaAirSroaVeOps(ops any, vx any, bm any, st any, acc any) any {
 	if (ops == nil) {
 		return alCons(reverse(acc), st)
@@ -3461,6 +3603,7 @@ func xaAirSroaVeOps(ops any, vx any, bm any, st any, acc any) any {
 }
 
 // True when some edge of `ops` feeds an unknown value to a versioned parameter.
+// local
 func xaAirSroaVeAnyP(ops any, vx any) any {
 	if (ops == nil) {
 		return nil
@@ -3477,6 +3620,7 @@ func xaAirSroaVeAnyP(ops any, vx any) any {
 // Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
 // copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
 // (fn . copy-names).
+// local
 func xaAirSroaChainExtend(fn any, vx any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -3495,6 +3639,7 @@ func xaAirSroaChainExtend(fn any, vx any) any {
 }
 
 // Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
+// local
 func xaAirSroaCeBlocks(blocks any, b any, nb any, vx any, st any, acc any) any {
 	if (b >= nb) {
 		return alCons(reverse(acc), st)
@@ -3529,6 +3674,7 @@ func xaAirSroaCeBlocks(blocks any, b any, nb any, vx any, st any, acc any) any {
 
 // Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
 // original copy behind every failed guard. Returns (fn . copy-names).
+// local
 func xaAirSroaVersion(fn any, vx any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -3594,6 +3740,7 @@ func xaAirSroaCloAttrsOk(attrs any) any {
 }
 
 // True when every parameter spec of `ps` has type `val`.
+// local
 func xaAirSroaAllValP(ps any) any {
 	if (ps == nil) {
 		return true
@@ -3631,6 +3778,7 @@ func xaAirSroaLamOkP(fn any) any {
 }
 
 // Collects `l.clo.self` results of one block's instructions into the set `s`.
+// local
 func xaAirSroaSelfInsts(insts any, i any, n any, s any) any {
 	if (i >= n) {
 		return s
@@ -3647,6 +3795,7 @@ func xaAirSroaSelfInsts(insts any, i any, n any, s any) any {
 
 // Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
 // loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
+// local
 func xaAirSroaEnvInsts(insts any, i any, n any, b any, selfs any, ncaps any, cps any, st any) any {
 	if (i >= n) {
 		return st
@@ -3704,6 +3853,7 @@ func xaAirSroaEnvInsts(insts any, i any, n any, b any, selfs any, ncaps any, cps
 }
 
 // Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
+// local
 func xaAirSroaEnvBlocks(blocks any, b any, nb any, selfs any, ncaps any, cps any, st any) any {
 	if ((st == nil) || (b >= nb)) {
 		return st
@@ -3724,6 +3874,7 @@ func xaAirSroaEnvBlocks(blocks any, b any, nb any, selfs any, ncaps any, cps any
 }
 
 // Instructions of one block without the keys of `dels`.
+// local
 func xaAirSroaKeepInsts(insts any, i any, n any, b any, dels any, acc any) any {
 	if (i >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -3740,6 +3891,7 @@ func xaAirSroaKeepInsts(insts any, i any, n any, b any, dels any, acc any) any {
 }
 
 // Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
+// local
 func xaAirSroaEnvRebuild(blocks any, b any, nb any, dels any, pre any, acc any) any {
 	if (b >= nb) {
 		return xaAirListToVec(reverse(acc))
@@ -3781,6 +3933,7 @@ func xaAirSroaCapParams(n any, k int64, vt any, taken any, acc any) any {
 }
 
 // Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
+// local
 func xaAirSroaMkLike(fn any, name any, pre any, blocks any) any {
 	return xaAirOptRebuildFn(
 		xaAirMkFn(
@@ -3828,11 +3981,13 @@ func xaAirSroaSelfScan(blocks any, b any, nb any, s any) any {
 }
 
 // Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
+// local
 func xaAirSroaCloKinds(dk any) any {
 	return alPut(alPut(dk, alSym("rt-ok"), true), alSym("trap-ok"), true)
 }
 
 // Fresh module-unique name `<base>__sroa_env<k>`.
+// local
 func xaAirSroaCloName(base any, fm any, pend any, k int64) any {
 	nm := alCat(base, alCat("__sroa_env", alStr(k)))
 	if (alHas(fm, nm) || alHas(pend, nm)) {
@@ -3843,6 +3998,7 @@ func xaAirSroaCloName(base any, fm any, pend any, k int64) any {
 }
 
 // Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
+// local
 func xaAirSroaCloInsts(insts any, i any, n any, fm any, roots any) any {
 	if (i >= n) {
 		return roots
@@ -3883,6 +4039,7 @@ func xaAirSroaCloInsts(insts any, i any, n any, fm any, roots any) any {
 }
 
 // Local closure roots of a function.
+// local
 func xaAirSroaCloRoots(blocks any, b any, nb any, fm any, roots any) any {
 	if (b >= nb) {
 		return roots
@@ -3899,6 +4056,7 @@ func xaAirSroaCloRoots(blocks any, b any, nb any, fm any, roots any) any {
 }
 
 // Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
+// local
 func xaAirSroaCloAliasGrps(labs any, gm any, inc any, alias any, roots any, cand any, pmap any) any {
 	if (labs == nil) {
 		return alCons(alias, pmap)
@@ -3933,6 +4091,7 @@ func xaAirSroaCloAliasPs(ps any, rn any, alias any) any {
 
 // Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
 // closure carried unchanged around a loop stays known). Returns (alias . pmap).
+// local
 func xaAirSroaCloAlias(blocks any, nb any, badt any, roots any) any {
 	alias := xaAirSroaSeedAlias(mapKeys(roots), map[any]any{})
 	inc := xaAirSroaIncSrc(blocks, 0, nb, map[any]any{})
@@ -3956,6 +4115,7 @@ func xaAirSroaCloAlias(blocks any, nb any, badt any, roots any) any {
 
 // Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
 // (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
+// local
 func xaAirSroaCloSite(ins any, pos any, info any, fm any, fname any) any {
 	op := alStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
@@ -3985,6 +4145,7 @@ func xaAirSroaCloSite(ins any, pos any, info any, fm any, fname any) any {
 }
 
 // Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
+// local
 func xaAirSroaCloClsInsts(insts any, i any, n any, b any, cctx any, st any) any {
 	if (i >= n) {
 		return st
@@ -4018,6 +4179,7 @@ func xaAirSroaCloClsInsts(insts any, i any, n any, b any, cctx any, st any) any 
 
 // Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
 // operands escape unless they are edges into a parameter aliasing the same closure.
+// local
 func xaAirSroaCloClsTerm(term any, b any, cctx any, st any) any {
 	args := xaAirTermArgs(term)
 	good := nth(0, cctx)
@@ -4037,6 +4199,7 @@ func xaAirSroaCloClsTerm(term any, b any, cctx any, st any) any {
 }
 
 // Classifies the closure uses of every block. Returns `(bad sites)`.
+// local
 func xaAirSroaCloCls(blocks any, b any, nb any, cctx any, st any) any {
 	if (b >= nb) {
 		return st
@@ -4055,6 +4218,7 @@ func xaAirSroaCloCls(blocks any, b any, nb any, cctx any, st any) any {
 }
 
 // Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
+// local
 func xaAirSroaCloAnalyze(fn any, roots any, fm any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -4082,6 +4246,7 @@ func xaAirSroaCloAnalyze(fn any, roots any, fm any) any {
 }
 
 // First closure root of `rns` free of escapes with at least one site, or nil.
+// local
 func xaAirSroaCloPick(rns any, an any) any {
 	if (rns == nil) {
 		return nil
@@ -4093,6 +4258,7 @@ func xaAirSroaCloPick(rns any, an any) any {
 }
 
 // First higher-order site `(key . (hof . name))` among `sites`, or nil.
+// local
 func xaAirSroaCloHofSite(sites any) any {
 	if (sites == nil) {
 		return nil
@@ -4104,6 +4270,7 @@ func xaAirSroaCloHofSite(sites any) any {
 }
 
 // Instruction at key `key` of a block vector.
+// local
 func xaAirSroaInstAt(blocks any, key any) any {
 	return alVecRef(xaAirBlkInsts(alVecRef(blocks, alWrap(alDiv(key, 1048576)))), alMod(key, 1048576))
 }
@@ -4129,6 +4296,7 @@ func xaAirSroaParamVars(ps any, acc any) any {
 }
 
 // Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
+// local
 func xaAirSroaCloCall(ins any, tgt any, caps any, rest any) any {
 	return xaAirMkInst(
 		xaAirInstDsts(ins),
@@ -4141,6 +4309,7 @@ func xaAirSroaCloCall(ins any, tgt any, caps any, rest any) any {
 }
 
 // Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
+// local
 func xaAirSroaCloReps(sites any, blocks any, tgt any, caps any, reps any) any {
 	if (sites == nil) {
 		return reps
@@ -4169,6 +4338,7 @@ func xaAirSroaCloReps(sites any, blocks any, tgt any, caps any, reps any) any {
 
 // Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
 // direct call returning its result. Returns (treps . taken).
+// local
 func xaAirSroaCloTreps(sites any, blocks any, tgt any, caps any, spec any, vt any, taken any, treps any) any {
 	if (sites == nil) {
 		return alCons(treps, taken)
@@ -4201,6 +4371,7 @@ func xaAirSroaCloTreps(sites any, blocks any, tgt any, caps any, spec any, vt an
 }
 
 // Dropped alias parameters of closure root `rn`: block name -> indices.
+// local
 func xaAirSroaCloDrop(ps any, alias any, pmap any, rn any, drop any) any {
 	if (ps == nil) {
 		return drop
@@ -4217,6 +4388,7 @@ func xaAirSroaCloDrop(ps any, alias any, pmap any, rn any, drop any) any {
 }
 
 // Instructions of one block under the replacements `reps`, reversed onto `acc`.
+// local
 func xaAirSroaCloRwInsts(insts any, i any, n any, b any, reps any, acc any) any {
 	if (i >= n) {
 		return acc
@@ -4235,6 +4407,7 @@ func xaAirSroaCloRwInsts(insts any, i any, n any, b any, reps any, acc any) any 
 
 // Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
 // their edge arguments dropped.
+// local
 func xaAirSroaCloRw(blocks any, b any, nb any, reps any, treps any, drop any, acc any) any {
 	if (b >= nb) {
 		return xaAirListToVec(reverse(acc))
@@ -4279,6 +4452,7 @@ func xaAirSroaCloRw(blocks any, b any, nb any, reps any, treps any, drop any, ac
 
 // Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
 // as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
+// local
 func xaAirSroaCloApply(blocks any, an any, rn any, tgt any, caps any, spec any, drop0 any) any {
 	sites := alGet(nth(4, an), rn)
 	nb := alLen(blocks)
@@ -4304,6 +4478,7 @@ func xaAirSroaCloApply(blocks any, an any, rn any, tgt any, caps any, spec any, 
 }
 
 // True when no block of `blocks` ends in a direct or unknown tail call.
+// local
 func xaAirSroaNoTailP(blocks any, b int64, nb int64) any {
 	if (b >= nb) {
 		return true
@@ -4318,6 +4493,7 @@ func xaAirSroaNoTailP(blocks any, b int64, nb int64) any {
 }
 
 // True when a site list holds a tail site.
+// local
 func xaAirSroaHasTailP(sites any) any {
 	if (sites == nil) {
 		return nil
@@ -4330,6 +4506,7 @@ func xaAirSroaHasTailP(sites any) any {
 
 // Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
 // leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
+// local
 func xaAirSroaHofSpec(h any, idx any, tgt any, nparams any, ncaps any, name any, fm any) any {
 	blocks := xaAirFnBlocks(h)
 	nb := alLen(blocks)
@@ -4381,6 +4558,7 @@ func xaAirSroaHofSpec(h any, idx any, tgt any, nparams any, ncaps any, name any,
 }
 
 // True when an operand list names one of the functions of `pend` by symbol.
+// local
 func xaAirSroaNamesPendP(ops any, pend any) any {
 	if (ops == nil) {
 		return nil
@@ -4392,6 +4570,7 @@ func xaAirSroaNamesPendP(ops any, pend any) any {
 }
 
 // True when some instruction of `insts` names a function of `pend`.
+// local
 func xaAirSroaInstsPendP(insts any, i int64, n int64, pend any) any {
 	if (i >= n) {
 		return nil
@@ -4403,6 +4582,7 @@ func xaAirSroaInstsPendP(insts any, i int64, n int64, pend any) any {
 }
 
 // True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
+// local
 func xaAirSroaRefsPendP(blocks any, b int64, nb int64, pend any) any {
 	if (b >= nb) {
 		return nil
@@ -4423,6 +4603,7 @@ func xaAirSroaRefsPendP(blocks any, b int64, nb int64, pend any) any {
 }
 
 // Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
+// local
 func xaAirSroaDeadCloInsts(insts any, i int64, n int64, names any, uses any, acc any) any {
 	if (i >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -4445,6 +4626,7 @@ func xaAirSroaDeadCloInsts(insts any, i int64, n int64, names any, uses any, acc
 }
 
 // Blocks without the unused allocations of the devirtualized closures.
+// local
 func xaAirSroaDeadCloBlks(blocks any, b int64, nb int64, names any, uses any, acc any) any {
 	if (b >= nb) {
 		return xaAirListToVec(reverse(acc))
@@ -4470,6 +4652,7 @@ func xaAirSroaDeadCloBlks(blocks any, b int64, nb int64, names any, uses any, ac
 
 // Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
 // the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
+// local
 func xaAirSroaCloHof(fn any, an any, rn any, site any, ename any, fm any, dk any, pend any) any {
 	info := alGet(nth(0, an), rn)
 	hname := nth(1, alTail(site))
@@ -4516,6 +4699,7 @@ func xaAirSroaCloHof(fn any, an any, rn any, site any, ename any, fm any, dk any
 
 // One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
 // (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
+// local
 func xaAirSroaCloStep(fn any, an any, rn any, ef any, fm any, dk any, pend any) any {
 	sites := alGet(nth(4, an), rn)
 	hs := xaAirSroaCloHofSite(sites)
@@ -4545,6 +4729,7 @@ func xaAirSroaCloStep(fn any, an any, rn any, ef any, fm any, dk any, pend any) 
 
 // Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
 // `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
+// local
 func xaAirSroaCloIter(fn any, fm any, dk any, pend any, names any, skip any, fuel int64) any {
 	blocks := xaAirFnBlocks(fn)
 	roots := xaAirSroaDelAll(mapKeys(skip), xaAirSroaCloRoots(blocks, 0, alLen(blocks), fm, map[any]any{}))
@@ -4575,6 +4760,7 @@ func xaAirSroaCloIter(fn any, fm any, dk any, pend any, names any, skip any, fue
 
 // Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
 // the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
+// local
 func xaAirSroaCloFn(fn any, fm any, dk any) any {
 	if (!(alTruthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")))) {
 		return fn
@@ -4634,6 +4820,7 @@ func xaAirSroaCloFns(fns any, dk any) any {
 // Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 // `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
 // function that had none, so no other pass can have retargeted their failure edges.
+// local
 func xaAirSroaFnLoop(fn any, fuel int64, tailsOk any) any {
 	if (fuel <= 0) {
 		return fn
@@ -4657,12 +4844,14 @@ func xaAirSroaFnLoop(fn any, fuel int64, tailsOk any) any {
 }
 
 // True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
+// local
 func xaAirSroaHasVgP(fn any) any {
 	bi := xaAirSroaBlkidx(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn)), map[any]any{})
 	return xaAirSroaVgNameInP(mapKeys(bi))
 }
 
 // True when some name of `ns` starts with `sroa_vg`.
+// local
 func xaAirSroaVgNameInP(ns any) any {
 	if (ns == nil) {
 		return nil
@@ -4833,6 +5022,7 @@ func xaAirOptSroaInlKinds(fn any, dataKinds any) any {
 }
 
 // True when every block ending in `trap` is marked `cold`.
+// local
 func xaAirSroaTrapsColdP(blocks any, b any, nb any) any {
 	if (b >= nb) {
 		return true
@@ -4850,6 +5040,7 @@ func xaAirSroaTrapsColdP(blocks any, b any, nb any) any {
 }
 
 // True when some block returns a record it allocates itself (`l.tag`, `h.vec.new` or `h.cons` result).
+// local
 func xaAirSroaReturnsFreshP(blocks any, b any, nb any) any {
 	if (b >= nb) {
 		return nil
@@ -4867,6 +5058,7 @@ func xaAirSroaReturnsFreshP(blocks any, b any, nb any) any {
 }
 
 // True when `insts` define `v` by a fresh-record instruction.
+// local
 func xaAirSroaDefinedFreshP(insts any, i any, n any, v any) any {
 	if (i >= n) {
 		return nil

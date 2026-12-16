@@ -71,7 +71,8 @@ export function xaTrdynNameP(nm: unknown): unknown {
  * Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
  * alias expansion writes for `(type A (dyn T))`), or nil.
  */
-export function xaTrdynTyName(ty: unknown): unknown {
+// local
+function xaTrdynTyName(ty: unknown): unknown {
   const u = xaTrdynUnref(ty);
   const h = (symbolp(u) ? u : ((pairp(u) && symbolp(head(u))) ? head(u) : null));
   if ((al_truthy(h) && al_truthy(xaTrdynNameP(stringDowncase(al_str(h)))))) {
@@ -85,7 +86,8 @@ export function xaTrdynTyName(ty: unknown): unknown {
  * Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
  * dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
  */
-export function xaTrdynUnref(ty: unknown): unknown {
+// local
+function xaTrdynUnref(ty: unknown): unknown {
   if ((al_truthy(xaTrStructRefP(ty)) && al_truthy(xaTrdynNameP(stringDowncase(al_str(nth(1n, ty))))))) {
     return nth(1n, ty);
   } else {
@@ -98,7 +100,8 @@ export function xaTrdynUnref(ty: unknown): unknown {
  * byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
  * and a binding list always starts with `(`).
  */
-export function xaTrdynNameTrait(nm: unknown): unknown {
+// local
+function xaTrdynNameTrait(nm: unknown): unknown {
   if (((al_len(nm) > 6n) && al_equal(al_at(nm, 5n), 124n))) {
     const c = stringFind(nm, ":", 6n);
     const n = ((c > 6n) ? xaTrKNum(nm, 6n, c, 0n) : -1n);
@@ -136,7 +139,8 @@ export function xaTrdynSpecParse(spec: unknown): unknown {
  * `xa-trdyn-spec-parse` with every binding's type expanded through the unit's type aliases, so a binding names
  * one nominal however the alias is spelled.
  */
-export function xaTrdynSpecParseX(spec: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynSpecParseX(spec: unknown, ctx: unknown): unknown {
   const p = xaTrdynSpecParse(spec);
   const _b = xaTrdynChkNoBorrow([nth(2n, p)]);
   return [nth(0n, p), nth(1n, p), xaTrdynExpBinds(nth(2n, p), ctx, null)];
@@ -146,7 +150,8 @@ export function xaTrdynSpecParseX(spec: unknown, ctx: unknown): unknown {
  * Fails on a read-only borrow type anywhere inside a dyn spec's bindings (Wave-T18C allows `&` only at the top
  * level of a `def` parameter; a binding would otherwise erase it into the nominal's name).
  */
-export function xaTrdynChkNoBorrow(stk: unknown): unknown {
+// local
+function xaTrdynChkNoBorrow(stk: unknown): unknown {
   if ((stk === null)) {
     return true;
   } else if (al_truthy(xaBorTypeP(head(stk)))) {
@@ -159,7 +164,8 @@ export function xaTrdynChkNoBorrow(stk: unknown): unknown {
 }
 
 /** Alias-expanded `(name . type)` bindings. */
-export function xaTrdynExpBinds(bs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynExpBinds(bs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((bs === null)) {
     return reverse(acc);
   } else {
@@ -168,7 +174,8 @@ export function xaTrdynExpBinds(bs: unknown, ctx: unknown, acc: unknown): unknow
 }
 
 /** Argument walk of `xa-trdyn-spec-parse`: `(= (A) Ty)` entries are bindings, everything else an effect argument. */
-export function xaTrdynSpecArgs(xs: unknown, tlow: unknown, effs: unknown, binds: unknown): unknown {
+// local
+function xaTrdynSpecArgs(xs: unknown, tlow: unknown, effs: unknown, binds: unknown): unknown {
   if ((xs === null)) {
     return [tlow, reverse(effs), reverse(binds)];
   } else if (al_truthy(xaTrmpEqConP(head(xs)))) {
@@ -196,12 +203,14 @@ export function xaTrdynSpecArgs(xs: unknown, tlow: unknown, effs: unknown, binds
 }
 
 /** Tests whether a raw effect argument names `!dyn`. */
-export function xaTrdynHasDynP(x: unknown): unknown {
+// local
+function xaTrdynHasDynP(x: unknown): unknown {
   return xaStrInListP("!dyn", xaTrefNorm(x, null));
 }
 
 /** Normal-form effect sets of a spec's effect arguments, padded with pure sets to the trait's arity. */
-export function xaTrdynSpecSets(effs: unknown, n: unknown, tdisp: unknown, acc: unknown): unknown {
+// local
+function xaTrdynSpecSets(effs: unknown, n: unknown, tdisp: unknown, acc: unknown): unknown {
   if ((effs === null)) {
     return xaTrefPad(reverse(acc), n, null);
   } else if (al_truthy(xaTrdynHasDynP(head(effs)))) {
@@ -212,7 +221,8 @@ export function xaTrdynSpecSets(effs: unknown, n: unknown, tdisp: unknown, acc: 
 }
 
 /** Canonical text of a binding list, sorted by associated type name (the struct-name suffix). */
-export function xaTrdynBindsKey(binds: unknown): unknown {
+// local
+function xaTrdynBindsKey(binds: unknown): unknown {
   if ((binds === null)) {
     return "";
   } else {
@@ -221,7 +231,8 @@ export function xaTrdynBindsKey(binds: unknown): unknown {
 }
 
 /** Sorts `(name . type)` bindings by name. */
-export function xaTrdynSortBinds(bs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynSortBinds(bs: unknown, acc: unknown): unknown {
   if ((bs === null)) {
     return acc;
   } else {
@@ -230,7 +241,8 @@ export function xaTrdynSortBinds(bs: unknown, acc: unknown): unknown {
 }
 
 /** Inserts one binding into a name-sorted list. */
-export function xaTrdynInsBind(b: unknown, xs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynInsBind(b: unknown, xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return xaObjWasmBs(acc, [b]);
   } else if (al_truthy(xaTrefStrLt(head(b), head(head(xs))))) {
@@ -258,7 +270,8 @@ export function xaTrdynNomName(tlow: unknown, binds: unknown): unknown {
  * Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
  * `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
  */
-export function xaTrdynPlainTraitP(tlow: unknown): unknown {
+// local
+function xaTrdynPlainTraitP(tlow: unknown): unknown {
   return (
     al_bool((al_len(tlow) > 0n)) &&
     (al_bool((!(al_equal(al_at(tlow, 0n), 124n)))) && al_bool((stringFind(tlow, "|(", 0n) < 0n)))
@@ -266,7 +279,8 @@ export function xaTrdynPlainTraitP(tlow: unknown): unknown {
 }
 
 /** The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols). */
-export function xaTrdynNomType(nm: unknown, args: unknown): unknown {
+// local
+function xaTrdynNomType(nm: unknown, args: unknown): unknown {
   if ((args === null)) {
     return stringToSymbol(nm);
   } else {
@@ -275,7 +289,8 @@ export function xaTrdynNomType(nm: unknown, args: unknown): unknown {
 }
 
 /** Rendered clauses of a list of normal-form sets. */
-export function xaTrdynRenderAll(sets: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRenderAll(sets: unknown, acc: unknown): unknown {
   if ((sets === null)) {
     return reverse(acc);
   } else {
@@ -292,7 +307,8 @@ export function xaTrdynSlotOrder(tlow: unknown, ctx: unknown): unknown {
 }
 
 /** Explicit-stack walk of `xa-trdyn-slot-order` (supertraits pushed in reverse so the first is visited next). */
-export function xaTrdynOrderLoop(stk: unknown, ctx: unknown, seen: unknown, acc: unknown, n: unknown): unknown {
+// local
+function xaTrdynOrderLoop(stk: unknown, ctx: unknown, seen: unknown, acc: unknown, n: unknown): unknown {
   if (((stk === null) || (n > xaTrSuperCap()))) {
     return reverse(acc);
   } else if (al_truthy(xaSbHasP(head(stk), seen))) {
@@ -313,12 +329,14 @@ export function xaTrdynPushMs(tlow: unknown, recs: unknown, acc: unknown): unkno
 }
 
 /** Fails with the object-safety diagnostic of Section 4.2. */
-export function xaTrdynUnsafe(tdisp: unknown, why: unknown): unknown {
+// local
+function xaTrdynUnsafe(tdisp: unknown, why: unknown): unknown {
   throw new Error(("Trait error: trait " + (tdisp + (" is not object safe: " + why))));
 }
 
 /** Tests whether a type mentions the symbol named `tp` at any depth. */
-export function xaTrdynMentionsP(stk: unknown, tp: unknown): unknown {
+// local
+function xaTrdynMentionsP(stk: unknown, tp: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if (pairp(head(stk))) {
@@ -333,7 +351,8 @@ export function xaTrdynMentionsP(stk: unknown, tp: unknown): unknown {
 }
 
 /** Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth. */
-export function xaTrdynHasNomP(stk: unknown): unknown {
+// local
+function xaTrdynHasNomP(stk: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if (pairp(head(stk))) {
@@ -386,7 +405,8 @@ export function xaTrdynChkSupers(ss: unknown, tdisp: unknown, binds: unknown, ct
 }
 
 /** Object safety of a supertrait as a boolean: one type parameter and every method passing O2 and O3. */
-export function xaTrdynSafeTry(tlow: unknown, binds: unknown, ctx: unknown, d: unknown): unknown {
+// local
+function xaTrdynSafeTry(tlow: unknown, binds: unknown, ctx: unknown, d: unknown): unknown {
   const trec = xaTrmpTrec(tlow, ctx);
   const tps = xaTrmpTrecTps(trec);
   return (
@@ -401,7 +421,8 @@ export function xaTrdynSafeTry(tlow: unknown, binds: unknown, ctx: unknown, d: u
 }
 
 /** Boolean form of the O2 / O3 method checks. */
-export function xaTrdynMethodsOkP(recs: unknown, tp: unknown, binds: unknown, tlow: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynMethodsOkP(recs: unknown, tp: unknown, binds: unknown, tlow: unknown, ctx: unknown): unknown {
   if ((recs === null)) {
     return true;
   } else if ((xaTrdynMethodWhy(head(recs), tp, binds, tlow, ctx) === null)) {
@@ -412,7 +433,8 @@ export function xaTrdynMethodsOkP(recs: unknown, tp: unknown, binds: unknown, tl
 }
 
 /** O2 / O3 with the Section 4.2 reason for each method of a trait. */
-export function xaTrdynChkMethods(recs: unknown, tp: unknown, binds: unknown, tlow: unknown, tdisp: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynChkMethods(recs: unknown, tp: unknown, binds: unknown, tlow: unknown, tdisp: unknown, ctx: unknown): unknown {
   if ((recs === null)) {
     return true;
   } else {
@@ -426,7 +448,8 @@ export function xaTrdynChkMethods(recs: unknown, tp: unknown, binds: unknown, tl
 }
 
 /** Reason one method breaks O2 or O3, or nil. */
-export function xaTrdynMethodWhy(r: unknown, tp: unknown, binds: unknown, tlow: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynMethodWhy(r: unknown, tp: unknown, binds: unknown, tlow: unknown, ctx: unknown): unknown {
   const ps = nth(2n, r);
   const p0 = (pairp(ps) ? tail(head(ps)) : null);
   if (((
@@ -445,7 +468,8 @@ export function xaTrdynMethodWhy(r: unknown, tp: unknown, binds: unknown, tlow: 
 }
 
 /** Substitutes bound associated type projections `(A self)` in one type (unbound ones are left for the check). */
-export function xaTrdynBindTy(ty: unknown, binds: unknown, tp: unknown): unknown {
+// local
+function xaTrdynBindTy(ty: unknown, binds: unknown, tp: unknown): unknown {
   if ((binds === null)) {
     return ty;
   } else if ((pairp(ty) &&
@@ -465,12 +489,14 @@ export function xaTrdynBindTy(ty: unknown, binds: unknown, tp: unknown): unknown
 }
 
 /** Indirection keeping `xa-trdyn-bind-ty` free of non-tail direct self-recursion. */
-export function xaTrdynBindTy1(ty: unknown, binds: unknown, tp: unknown): unknown {
+// local
+function xaTrdynBindTy1(ty: unknown, binds: unknown, tp: unknown): unknown {
   return xaTrdynBindTy(ty, binds, tp);
 }
 
 /** Substitutes bindings in each type of a list. */
-export function xaTrdynBindTys(tys: unknown, binds: unknown, tp: unknown, acc: unknown): unknown {
+// local
+function xaTrdynBindTys(tys: unknown, binds: unknown, tp: unknown, acc: unknown): unknown {
   if ((tys === null)) {
     return reverse(acc);
   } else {
@@ -479,7 +505,8 @@ export function xaTrdynBindTys(tys: unknown, binds: unknown, tp: unknown, acc: u
 }
 
 /** The binding of one associated type name, or nil. */
-export function xaTrdynBindOf(nm: unknown, binds: unknown): unknown {
+// local
+function xaTrdynBindOf(nm: unknown, binds: unknown): unknown {
   if ((binds === null)) {
     return null;
   } else if (al_equal(xaTrBaseName(head(head(binds))), nm)) {
@@ -493,7 +520,8 @@ export function xaTrdynBindOf(nm: unknown, binds: unknown): unknown {
  * First associated type projection over Self that a slot-order method uses and the spec leaves unbound, as
  * `(assoc . method)`, or nil.
  */
-export function xaTrdynUnboundAssoc(order: unknown, binds: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynUnboundAssoc(order: unknown, binds: unknown, ctx: unknown): unknown {
   if ((order === null)) {
     return null;
   } else {
@@ -510,7 +538,8 @@ export function xaTrdynUnboundAssoc(order: unknown, binds: unknown, ctx: unknown
 }
 
 /** First projection `(A self)` in a type list naming a declared associated type with no binding, or nil. */
-export function xaTrdynProjIn(stk: unknown, tp: unknown, assocs: unknown, binds: unknown): unknown {
+// local
+function xaTrdynProjIn(stk: unknown, tp: unknown, assocs: unknown, binds: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if ((pairp(head(stk)) === null)) {
@@ -554,7 +583,8 @@ export function xaTrdynProjIn(stk: unknown, tp: unknown, assocs: unknown, binds:
 }
 
 /** Tests whether an associated type name is declared by a trait record's assoc list. */
-export function xaTrdynAssocDeclaredP(nm: unknown, assocs: unknown): unknown {
+// local
+function xaTrdynAssocDeclaredP(nm: unknown, assocs: unknown): unknown {
   if ((assocs === null)) {
     return null;
   } else if (al_equal(xaTrBaseName(head(head(assocs))), nm)) {
@@ -565,7 +595,8 @@ export function xaTrdynAssocDeclaredP(nm: unknown, assocs: unknown): unknown {
 }
 
 /** Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse). */
-export function xaTrdynTagMode(xs: unknown, mode: unknown, acc: unknown): unknown {
+// local
+function xaTrdynTagMode(xs: unknown, mode: unknown, acc: unknown): unknown {
   if (pairp(xs)) {
     return xaTrdynTagMode(tail(xs), mode, cons(cons(head(xs), mode), acc));
   } else if ((xs === null)) {
@@ -576,7 +607,8 @@ export function xaTrdynTagMode(xs: unknown, mode: unknown, acc: unknown): unknow
 }
 
 /** Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`. */
-export function xaTrdynPushMode(xs: unknown, mode: unknown, rem: unknown): unknown {
+// local
+function xaTrdynPushMode(xs: unknown, mode: unknown, rem: unknown): unknown {
   if (al_truthy(xaAsmProperListP(xs))) {
     return xaAppendFast(xaTrdynTagMode(xs, mode, null), rem);
   } else {
@@ -585,7 +617,8 @@ export function xaTrdynPushMode(xs: unknown, mode: unknown, rem: unknown): unkno
 }
 
 /** Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`). */
-export function xaTrdynColParams(ps: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColParams(ps: unknown, rem: unknown): unknown {
   if ((!pairp(ps))) {
     return rem;
   } else {
@@ -603,7 +636,8 @@ export function xaTrdynColParams(ps: unknown, rem: unknown): unknown {
  * Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
  * typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
  */
-export function xaTrdynColBnds(bs: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColBnds(bs: unknown, rem: unknown): unknown {
   if ((!pairp(bs))) {
     return rem;
   } else {
@@ -621,7 +655,8 @@ export function xaTrdynColBnds(bs: unknown, rem: unknown): unknown {
 }
 
 /** Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`. */
-export function xaTrdynColSome(spec: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColSome(spec: unknown, rem: unknown): unknown {
   if ((!pairp(spec))) {
     return rem;
   } else if (symbolp(head(spec))) {
@@ -640,7 +675,8 @@ export function xaTrdynColSome(spec: unknown, rem: unknown): unknown {
 }
 
 /** Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`). */
-export function xaTrdynColSigTail(xs: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColSigTail(xs: unknown, rem: unknown): unknown {
   if ((pairp(xs) &&
     symbolp(head(xs)) &&
     (!(head(xs) === null)) &&
@@ -653,12 +689,14 @@ export function xaTrdynColSigTail(xs: unknown, rem: unknown): unknown {
 }
 
 /** Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists. */
-export function xaTrdynColSfields1(fs: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColSfields1(fs: unknown, rem: unknown): unknown {
   return xaTrdynColSfields(fs, rem);
 }
 
 /** Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`). */
-export function xaTrdynColSfields(fs: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColSfields(fs: unknown, rem: unknown): unknown {
   if ((!pairp(fs))) {
     return rem;
   } else {
@@ -669,7 +707,8 @@ export function xaTrdynColSfields(fs: unknown, rem: unknown): unknown {
 }
 
 /** Pushes `data` variant specs `(V field...)` onto `rem`. */
-export function xaTrdynColDvars(vs: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColDvars(vs: unknown, rem: unknown): unknown {
   if ((!pairp(vs))) {
     return rem;
   } else {
@@ -679,7 +718,8 @@ export function xaTrdynColDvars(vs: unknown, rem: unknown): unknown {
 }
 
 /** Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head. */
-export function xaTrdynColCaseCls(cls: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColCaseCls(cls: unknown, rem: unknown): unknown {
   if ((!pairp(cls))) {
     return rem;
   } else {
@@ -689,7 +729,8 @@ export function xaTrdynColCaseCls(cls: unknown, rem: unknown): unknown {
 }
 
 /** Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`. */
-export function xaTrdynColMcls(cls: unknown, recvP: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColMcls(cls: unknown, recvP: unknown, rem: unknown): unknown {
   if ((!pairp(cls))) {
     return rem;
   } else {
@@ -712,7 +753,8 @@ export function xaTrdynColMcls(cls: unknown, recvP: unknown, rem: unknown): unkn
 }
 
 /** Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`). */
-export function xaTrdynColRecItems(its: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColRecItems(its: unknown, rem: unknown): unknown {
   if ((!pairp(its))) {
     return rem;
   } else {
@@ -738,7 +780,8 @@ export function xaTrdynColRecItems(its: unknown, rem: unknown): unknown {
 }
 
 /** Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`. */
-export function xaTrdynColImpl(es: unknown, rem: unknown): unknown {
+// local
+function xaTrdynColImpl(es: unknown, rem: unknown): unknown {
   if ((!pairp(es))) {
     return rem;
   } else {
@@ -753,7 +796,8 @@ export function xaTrdynColImpl(es: unknown, rem: unknown): unknown {
 }
 
 /** Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode. */
-export function xaTrdynColExprStep(x: unknown, rem: unknown, acc: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynColExprStep(x: unknown, rem: unknown, acc: unknown, ctx: unknown): unknown {
   if ((!(symbolp(head(x)) && (!(head(x) === null))))) {
     return xaTrdynCollectM(xaTrdynPushMode(x, sym("expr"), rem), acc, ctx);
   } else {
@@ -830,7 +874,8 @@ export function xaTrdynColExprStep(x: unknown, rem: unknown, acc: unknown, ctx: 
  * and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
  * datum lists as dyn types.
  */
-export function xaTrdynCollectM(stk: unknown, acc: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynCollectM(stk: unknown, acc: unknown, ctx: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else {
@@ -879,7 +924,8 @@ export function xaTrdynCollect(stk: unknown, acc: unknown, ctx: unknown): unknow
 }
 
 /** Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures). */
-export function xaTrdynCollectTy(stk: unknown, acc: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynCollectTy(stk: unknown, acc: unknown, ctx: unknown): unknown {
   return xaTrdynCollectM(xaTrdynTagMode(stk, sym("ty"), null), acc, ctx);
 }
 
@@ -887,7 +933,8 @@ export function xaTrdynCollectTy(stk: unknown, acc: unknown, ctx: unknown): unkn
  * Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
  * `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
  */
-export function xaTrdynDynTyP(x: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynDynTyP(x: unknown, ctx: unknown): unknown {
   return (
     al_truthy(xaTrdynHeadP(x, "dyn"))
       ? (
@@ -932,7 +979,8 @@ export function xaTrdynPackFormP(x: unknown): unknown {
  * Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
  * holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
  */
-export function xaTrdynQqFormP(x: unknown): unknown {
+// local
+function xaTrdynQqFormP(x: unknown): unknown {
   return (
     al_truthy(xaTrdynHeadP(x, "quasiquote"))
       ? (pairp(tail(x)) && al_bool((tail(tail(x)) === null)))
@@ -941,7 +989,8 @@ export function xaTrdynQqFormP(x: unknown): unknown {
 }
 
 /** Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data). */
-export function xaTrdynQqHoles(x: unknown, rest: unknown): unknown {
+// local
+function xaTrdynQqHoles(x: unknown, rest: unknown): unknown {
   return xaAppendFast(xaChkPushQqUnqRaw([cons(nth(1n, x), 0n)], null), rest);
 }
 
@@ -949,7 +998,8 @@ export function xaTrdynQqHoles(x: unknown, rest: unknown): unknown {
  * Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
  * `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
  */
-export function xaTrdynPushElems(x: unknown, rest: unknown): unknown {
+// local
+function xaTrdynPushElems(x: unknown, rest: unknown): unknown {
   if (al_truthy(xaAsmProperListP(x))) {
     return xaAppendFast(x, rest);
   } else {
@@ -981,7 +1031,8 @@ export function xaTrdynChkForge(stk: unknown): unknown {
 }
 
 /** Tests whether a name is one Pass B generates for dyn thunks (`__xat_dyn_`) or check-copy stubs (`__xat_stub_`). */
-export function xaTrdynGenNameP(nm: unknown): unknown {
+// local
+function xaTrdynGenNameP(nm: unknown): unknown {
   return (
     (al_bool((al_len(nm) > 10n)) && al_equal(al_sub(nm, 0n, 10n), "__xat_dyn_")) ||
     (al_bool((al_len(nm) > 11n)) && al_equal(al_sub(nm, 0n, 11n), "__xat_stub_"))
@@ -1018,7 +1069,8 @@ export function xaTrdynFormsUseP(forms: unknown): unknown {
 }
 
 /** Nominal type of one dyn spec, validating its trait, effect arguments and bindings. */
-export function xaTrdynSpecType(spec: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynSpecType(spec: unknown, ctx: unknown): unknown {
   const p = xaTrdynSpecParseX(spec, ctx);
   const trec = xaTrmpTrec(nth(0n, p), ctx);
   const tdisp = xaTrTraitDisp(nth(0n, p), ctx);
@@ -1041,7 +1093,8 @@ export function xaTrdynSpecType(spec: unknown, ctx: unknown): unknown {
  * One metadata-only struct record per distinct dyn nominal the specs name, after the object-safety and binding
  * checks; returns `(names-avl . metas)`.
  */
-export function xaTrdynMetas(specs: unknown, ctx: unknown, seen: unknown, acc: unknown): unknown {
+// local
+function xaTrdynMetas(specs: unknown, ctx: unknown, seen: unknown, acc: unknown): unknown {
   if ((specs === null)) {
     return cons(seen, reverse(acc));
   } else {
@@ -1061,7 +1114,8 @@ export function xaTrdynMetas(specs: unknown, ctx: unknown, seen: unknown, acc: u
  * slot-order method typed `(fn (any A2 ...) R E)`, the trait's effect parameters its own. The thunk's own dyn
  * parameter is written `any` here so it adds no negative occurrence: the effect variance is the trait's.
  */
-export function xaTrdynStructMeta(tlow: unknown, binds: unknown, nm: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynStructMeta(tlow: unknown, binds: unknown, nm: unknown, ctx: unknown): unknown {
   const trec = xaTrmpTrec(tlow, ctx);
   const tdisp = xaTrTraitDisp(tlow, ctx);
   const order = xaTrdynSlotOrder(tlow, ctx);
@@ -1086,7 +1140,8 @@ export function xaTrdynStructMeta(tlow: unknown, binds: unknown, nm: unknown, ct
 }
 
 /** `"fn"` kind strings, one per thunk field. */
-export function xaTrdynFnKinds(xs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynFnKinds(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else {
@@ -1095,7 +1150,8 @@ export function xaTrdynFnKinds(xs: unknown, acc: unknown): unknown {
 }
 
 /** Thunk field types of the slot-order methods. */
-export function xaTrdynFieldTypes(order: unknown, selft: unknown, binds: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynFieldTypes(order: unknown, selft: unknown, binds: unknown, ctx: unknown, acc: unknown): unknown {
   if ((order === null)) {
     return reverse(acc);
   } else {
@@ -1107,7 +1163,8 @@ export function xaTrdynFieldTypes(order: unknown, selft: unknown, binds: unknown
  * Function type of one slot's thunk: the dyn value, then the method's other parameters, its result and clause,
  * all with bound associated types substituted and the effect clause under `sigma` (nil keeps variables).
  */
-export function xaTrdynMethodFty(ent: unknown, selft: unknown, binds: unknown, ctx: unknown, sigma: unknown): unknown {
+// local
+function xaTrdynMethodFty(ent: unknown, selft: unknown, binds: unknown, ctx: unknown, sigma: unknown): unknown {
   const r = tail(ent);
   const tp = head(xaTrmpTrecTps(xaTrmpTrec(head(ent), ctx)));
   const ps = xaTrefSubst(xaTrdynBindTys(xaTrmpPairTys(tail(nth(2n, r)), null), binds, tp, null), sigma);
@@ -1116,7 +1173,8 @@ export function xaTrdynMethodFty(ent: unknown, selft: unknown, binds: unknown, c
 }
 
 /** Rewrites `(dyn spec)` to its nominal type inside a pure type expression. */
-export function xaTrdynRwTy(x: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwTy(x: unknown, ctx: unknown): unknown {
   if ((pairp(x) === null)) {
     return x;
   } else if ((al_truthy(xaTrdynHeadP(x, "quote")) || al_truthy(xaTrdynHeadP(x, "__xa_vec_lit")))) {
@@ -1133,7 +1191,8 @@ export function xaTrdynRwTy(x: unknown, ctx: unknown): unknown {
 }
 
 /** Rewrites each element of a type list in `'ty` mode, preserving dotted tails. */
-export function xaTrdynRwTyElems(xs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwTyElems(xs: unknown, ctx: unknown, acc: unknown): unknown {
   if (pairp(xs)) {
     return xaTrdynRwTyElems(tail(xs), ctx, cons(xaTrdynRwTy1(head(xs), ctx), acc));
   } else {
@@ -1142,12 +1201,14 @@ export function xaTrdynRwTyElems(xs: unknown, ctx: unknown, acc: unknown): unkno
 }
 
 /** Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion. */
-export function xaTrdynRwTy1(x: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwTy1(x: unknown, ctx: unknown): unknown {
   return xaTrdynRwTy(x, ctx);
 }
 
 /** Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr). */
-export function xaTrdynRwParams(ps: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwParams(ps: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(ps))) {
     return xaRevPrepend(acc, ps);
   } else {
@@ -1162,7 +1223,8 @@ export function xaTrdynRwParams(ps: unknown, ctx: unknown, acc: unknown): unknow
 }
 
 /** Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`). */
-export function xaTrdynRwBnds(bs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwBnds(bs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(bs))) {
     return xaRevPrepend(acc, bs);
   } else {
@@ -1183,7 +1245,8 @@ export function xaTrdynRwBnds(bs: unknown, ctx: unknown, acc: unknown): unknown 
 }
 
 /** Rewrites `if-some`/`when-some` binding spec. */
-export function xaTrdynRwSome(spec: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwSome(spec: unknown, ctx: unknown): unknown {
   if ((!pairp(spec))) {
     return spec;
   } else if (symbolp(head(spec))) {
@@ -1202,7 +1265,8 @@ export function xaTrdynRwSome(spec: unknown, ctx: unknown): unknown {
 }
 
 /** Rewrites `[-> ret] body...` tail of `def`/`lambda`. */
-export function xaTrdynRwSigTail(xs: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwSigTail(xs: unknown, ctx: unknown): unknown {
   if ((pairp(xs) &&
     symbolp(head(xs)) &&
     (!(head(xs) === null)) &&
@@ -1215,12 +1279,14 @@ export function xaTrdynRwSigTail(xs: unknown, ctx: unknown): unknown {
 }
 
 /** Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists. */
-export function xaTrdynRwSfields1(fs: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwSfields1(fs: unknown, ctx: unknown): unknown {
   return xaTrdynRwSfields(fs, ctx, null);
 }
 
 /** Rewrites `struct`/`defstruct` or `data`-variant field specs. */
-export function xaTrdynRwSfields(fs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwSfields(fs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(fs))) {
     return xaRevPrepend(acc, fs);
   } else {
@@ -1231,7 +1297,8 @@ export function xaTrdynRwSfields(fs: unknown, ctx: unknown, acc: unknown): unkno
 }
 
 /** Rewrites `data` variant specs `(V field...)`. */
-export function xaTrdynRwDvars(vs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwDvars(vs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(vs))) {
     return xaRevPrepend(acc, vs);
   } else {
@@ -1242,7 +1309,8 @@ export function xaTrdynRwDvars(vs: unknown, ctx: unknown, acc: unknown): unknown
 }
 
 /** Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim. */
-export function xaTrdynRwCaseCls(cls: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwCaseCls(cls: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(cls))) {
     return xaRevPrepend(acc, cls);
   } else {
@@ -1253,7 +1321,8 @@ export function xaTrdynRwCaseCls(cls: unknown, ctx: unknown, acc: unknown): unkn
 }
 
 /** Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat. */
-export function xaTrdynRwPat(p: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwPat(p: unknown, ctx: unknown): unknown {
   if ((!pairp(p))) {
     return p;
   } else if ((al_truthy(xaTrdynHeadP(p, "quote")) || al_truthy(xaTrdynHeadP(p, "__xa_vec_lit")))) {
@@ -1270,12 +1339,14 @@ export function xaTrdynRwPat(p: unknown, ctx: unknown): unknown {
 }
 
 /** Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion. */
-export function xaTrdynRwPat1(p: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwPat1(p: unknown, ctx: unknown): unknown {
   return xaTrdynRwPat(p, ctx);
 }
 
 /** Rewrites sub-pattern list elements in `'pat` mode. */
-export function xaTrdynRwPatElems(xs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwPatElems(xs: unknown, ctx: unknown, acc: unknown): unknown {
   if (pairp(xs)) {
     return xaTrdynRwPatElems(tail(xs), ctx, cons(xaTrdynRwPat1(head(xs), ctx), acc));
   } else {
@@ -1284,7 +1355,8 @@ export function xaTrdynRwPatElems(xs: unknown, ctx: unknown, acc: unknown): unkn
 }
 
 /** Rewrites `(record ...)` pattern field items. */
-export function xaTrdynRwRecItems(its: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwRecItems(its: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(its))) {
     return xaRevPrepend(acc, its);
   } else {
@@ -1310,7 +1382,8 @@ export function xaTrdynRwRecItems(its: unknown, ctx: unknown, acc: unknown): unk
 }
 
 /** Rewrites `match` / `recv-match` clauses. */
-export function xaTrdynRwMcls(cls: unknown, recvP: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwMcls(cls: unknown, recvP: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(cls))) {
     return xaRevPrepend(acc, cls);
   } else {
@@ -1335,7 +1408,8 @@ export function xaTrdynRwMcls(cls: unknown, recvP: unknown, ctx: unknown, acc: u
 }
 
 /** Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms). */
-export function xaTrdynRwImpl(es: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwImpl(es: unknown, ctx: unknown, acc: unknown): unknown {
   if ((!pairp(es))) {
     return xaRevPrepend(acc, es);
   } else {
@@ -1446,7 +1520,8 @@ export function xaTrdynRw(x: unknown, ctx: unknown): unknown {
 }
 
 /** Rewrites each element of a list (never its tails as forms), keeping a dotted tail as written. */
-export function xaTrdynRwElems(xs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwElems(xs: unknown, ctx: unknown, acc: unknown): unknown {
   if (pairp(xs)) {
     return xaTrdynRwElems(tail(xs), ctx, cons(xaTrdynRw1(head(xs), ctx), acc));
   } else {
@@ -1455,7 +1530,8 @@ export function xaTrdynRwElems(xs: unknown, ctx: unknown, acc: unknown): unknown
 }
 
 /** Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion. */
-export function xaTrdynRw1(x: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRw1(x: unknown, ctx: unknown): unknown {
   return xaTrdynRw(x, ctx);
 }
 
@@ -1463,7 +1539,8 @@ export function xaTrdynRw1(x: unknown, ctx: unknown): unknown {
  * Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
  * templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
  */
-export function xaTrdynRwQq(x: unknown, depth: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwQq(x: unknown, depth: unknown, ctx: unknown): unknown {
   if ((pairp(x) === null)) {
     return x;
   } else if (((al_truthy(xaTrdynHeadP(x, "unquote")) || al_truthy(xaTrdynHeadP(x, "unquote-splicing"))) &&
@@ -1487,7 +1564,8 @@ export function xaTrdynRwQq(x: unknown, depth: unknown, ctx: unknown): unknown {
 }
 
 /** Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written. */
-export function xaTrdynRwQqElems(xs: unknown, depth: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwQqElems(xs: unknown, depth: unknown, ctx: unknown, acc: unknown): unknown {
   if (pairp(xs)) {
     return xaTrdynRwQqElems(tail(xs), depth, ctx, cons(xaTrdynRwQq1(head(xs), depth, ctx), acc));
   } else {
@@ -1496,7 +1574,8 @@ export function xaTrdynRwQqElems(xs: unknown, depth: unknown, ctx: unknown, acc:
 }
 
 /** Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion. */
-export function xaTrdynRwQq1(x: unknown, depth: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwQq1(x: unknown, depth: unknown, ctx: unknown): unknown {
   return xaTrdynRwQq(x, depth, ctx);
 }
 
@@ -1529,7 +1608,8 @@ export function xaTrdynPassA(forms0: unknown, r: unknown): unknown {
 }
 
 /** Lowercase names of the traits a unit declares (its `trait` forms) and seeds (sibling trait records). */
-export function xaTrdynTraitNames(forms: unknown, ifm: unknown, acc: unknown): unknown {
+// local
+function xaTrdynTraitNames(forms: unknown, ifm: unknown, acc: unknown): unknown {
   if (pairp(forms)) {
     const f = head(forms);
     const h = ((al_truthy(xaTrdynHeadP(f, "trait")) && pairp(tail(f))) ? nth(1n, f) : null);
@@ -1554,7 +1634,8 @@ export function xaTrdynTraitNames(forms: unknown, ifm: unknown, acc: unknown): u
  * Dyn specs written in the trait records' method signatures (Pass A lowers trait forms into records before
  * the dyn rewrite, so their dyn types need the nominal structs too).
  */
-export function xaTrdynTrecSpecs(tns: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynTrecSpecs(tns: unknown, ctx: unknown, acc: unknown): unknown {
   if ((tns === null)) {
     return acc;
   } else {
@@ -1566,12 +1647,14 @@ export function xaTrdynTrecSpecs(tns: unknown, ctx: unknown, acc: unknown): unkn
  * Every method parameter and result type of a trait record (slot 2 holds the method records
  * `(_ name ((param . type) ...) ret ...)`).
  */
-export function xaTrdynTrecTypes(trec: unknown): unknown {
+// local
+function xaTrdynTrecTypes(trec: unknown): unknown {
   return xaTrdynMrecTypes((pairp(trec) ? xaNthSafe(2n, trec) : null), null);
 }
 
 /** Parameter and result types of a list of method records. */
-export function xaTrdynMrecTypes(recs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynMrecTypes(recs: unknown, acc: unknown): unknown {
   if ((pairp(recs) === null)) {
     return acc;
   } else {
@@ -1585,7 +1668,8 @@ export function xaTrdynMrecTypes(recs: unknown, acc: unknown): unknown {
 }
 
 /** Types of `(param . type)` pairs. */
-export function xaTrdynPtypes(ps: unknown, acc: unknown): unknown {
+// local
+function xaTrdynPtypes(ps: unknown, acc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return acc;
   } else {
@@ -1594,12 +1678,14 @@ export function xaTrdynPtypes(ps: unknown, acc: unknown): unknown {
 }
 
 /** A trait record with the dyn types of its method parameters and results rewritten to nominals. */
-export function xaTrdynRwTrec(trec: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwTrec(trec: unknown, ctx: unknown): unknown {
   return xaTrefPutNth(trec, 2n, xaTrdynRwMrecs(nth(2n, trec), ctx, null), null);
 }
 
 /** Method records with their parameter types and result rewritten. */
-export function xaTrdynRwMrecs(recs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwMrecs(recs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((pairp(recs) === null)) {
     return reverse(acc);
   } else {
@@ -1621,7 +1707,8 @@ export function xaTrdynRwMrecs(recs: unknown, ctx: unknown, acc: unknown): unkno
 }
 
 /** `(param . type)` pairs with each type rewritten. */
-export function xaTrdynRwPs(ps: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwPs(ps: unknown, ctx: unknown, acc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return reverse(acc);
   } else {
@@ -1633,7 +1720,8 @@ export function xaTrdynRwPs(ps: unknown, ctx: unknown, acc: unknown): unknown {
  * Rewrites the dyn types inside every listed trait record that has one, so trait method signatures compare
  * against the nominal types callers use.
  */
-export function xaTrdynRwTrecs(tns: unknown, ctx0: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwTrecs(tns: unknown, ctx0: unknown, ctx: unknown): unknown {
   if ((tns === null)) {
     return ctx;
   } else {
@@ -1650,7 +1738,8 @@ export function xaTrdynRwTrecs(tns: unknown, ctx0: unknown, ctx: unknown): unkno
  * Collects dyn specs written in local impls' associated-type bindings (`(:type A (dyn T))`), which Pass A lowered
  * into `ctx` before `xa-trdyn-pass-a` ran.
  */
-export function xaTrdynAbSpecs(notes: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynAbSpecs(notes: unknown, ctx: unknown, acc: unknown): unknown {
   if ((notes === null)) {
     return acc;
   } else {
@@ -1659,7 +1748,8 @@ export function xaTrdynAbSpecs(notes: unknown, ctx: unknown, acc: unknown): unkn
 }
 
 /** Collects dyn specs from one `(name . type)` associated-type binding list. */
-export function xaTrdynAbBindSpecs(bs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynAbBindSpecs(bs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((bs === null)) {
     return acc;
   } else {
@@ -1668,7 +1758,8 @@ export function xaTrdynAbBindSpecs(bs: unknown, ctx: unknown, acc: unknown): unk
 }
 
 /** Rewrites `(dyn ...)` inside a `(name . type)` associated-type binding list. */
-export function xaTrdynRwAbBinds(bs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwAbBinds(bs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((bs === null)) {
     return reverse(acc);
   } else {
@@ -1677,7 +1768,8 @@ export function xaTrdynRwAbBinds(bs: unknown, ctx: unknown, acc: unknown): unkno
 }
 
 /** Rewrites associated-type bindings inside `pp:<trait>` parameterized impl records. */
-export function xaTrdynRwPpRecs(recs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrdynRwPpRecs(recs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((recs === null)) {
     return reverse(acc);
   } else {
@@ -1694,7 +1786,8 @@ export function xaTrdynRwPpRecs(recs: unknown, ctx: unknown, acc: unknown): unkn
 }
 
 /** Rewrites associated-type bindings inside `ab:`, `pp:`, `p:`, and ` ?mpimpls` entries of `ctx`. */
-export function xaTrdynRwAbAll(notes: unknown, ctx0: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynRwAbAll(notes: unknown, ctx0: unknown, ctx: unknown): unknown {
   if ((notes === null)) {
     return ctx;
   } else {
@@ -1703,7 +1796,8 @@ export function xaTrdynRwAbAll(notes: unknown, ctx0: unknown, ctx: unknown): unk
 }
 
 /** Worker of `xa-trdyn-rw-ab-all` updating concrete `ab:`, parameterized `pp:`/`p:`, and ` ?mpimpls` notes. */
-export function xaTrdynRwAbLoop(notes: unknown, ctx0: unknown, ctx: unknown, ppseen: unknown, nacc: unknown): unknown {
+// local
+function xaTrdynRwAbLoop(notes: unknown, ctx0: unknown, ctx: unknown, ppseen: unknown, nacc: unknown): unknown {
   if ((notes === null)) {
     return xaAvlPut(" ?mpimpls", reverse(nacc), ctx);
   } else {
@@ -1753,7 +1847,8 @@ export function xaTrdynRwAbLoop(notes: unknown, ctx0: unknown, ctx: unknown, pps
 }
 
 /** Parsed spec `(tlow bindings)` of a dyn nominal name, recorded by Pass A under `dyn:<name>`. */
-export function xaTrdynNomInfo(nm: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynNomInfo(nm: unknown, ctx: unknown): unknown {
   const h = xaAvlGet(("dyn:" + nm), ctx);
   if ((h === null)) {
     return [xaTrdynNameTrait(nm), null];
@@ -1773,7 +1868,8 @@ export function xaTrdynNoteNoms(specs: unknown, ctx: unknown): unknown {
 }
 
 /** Effect sets a dyn nominal type carries (its effect arguments in normal form). */
-export function xaTrdynTySets(ty: unknown): unknown {
+// local
+function xaTrdynTySets(ty: unknown): unknown {
   if (pairp(ty)) {
     return xaTrefNormSets(tail(ty), null, null);
   } else {
@@ -1782,13 +1878,15 @@ export function xaTrdynTySets(ty: unknown): unknown {
 }
 
 /** Display of a dyn nominal type as its source spec, `(source !fs)`. */
-export function xaTrdynShow(ty: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynShow(ty: unknown, ctx: unknown): unknown {
   const nm = xaTrdynTyName(ty);
   return ("(" + (xaTrTraitDisp(xaTrdynNameTrait(nm), ctx) + (xaTrdynShowSets(xaTrdynTySets(ty), "") + (xaTrdynShowBinds(nth(1n, xaTrdynNomInfo(nm, ctx)), "") + ")"))));
 }
 
 /** Space-led display of `(= (A) T)` bindings. */
-export function xaTrdynShowBinds(bs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynShowBinds(bs: unknown, acc: unknown): unknown {
   if ((bs === null)) {
     return acc;
   } else {
@@ -1797,7 +1895,8 @@ export function xaTrdynShowBinds(bs: unknown, acc: unknown): unknown {
 }
 
 /** Space-led display of a list of sets. */
-export function xaTrdynShowSets(sets: unknown, acc: unknown): unknown {
+// local
+function xaTrdynShowSets(sets: unknown, acc: unknown): unknown {
   if ((sets === null)) {
     return acc;
   } else {
@@ -1852,7 +1951,8 @@ export function xaTrdynChkPackEffs(teps: unknown, vars: unknown, eff: unknown, r
 }
 
 /** Associated-type equality of a pack (Section 4.4): every binding of the spec equals the impl's own. */
-export function xaTrdynChkPackBinds(binds: unknown, tlow: unknown, c: unknown, tdisp: unknown, cshow: unknown, spec: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynChkPackBinds(binds: unknown, tlow: unknown, c: unknown, tdisp: unknown, cshow: unknown, spec: unknown, ctx: unknown): unknown {
   if ((binds === null)) {
     return true;
   } else {
@@ -1890,7 +1990,8 @@ export function xaTrdynChkPackBinds(binds: unknown, tlow: unknown, c: unknown, t
  * impl's binding, or one an object-safe supertrait's impl makes): the projection `(A c)` normalized through
  * every impl, as `(name . type)`, or nil when no impl selects it.
  */
-export function xaTrdynProjBind(aname: unknown, c: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynProjBind(aname: unknown, c: unknown, ctx: unknown): unknown {
   const proj = [stringToSymbol(aname), c];
   const nt = (al_truthy(xaTratProjP(proj, ctx)) ? xaTratNormalize(proj, ctx, null) : proj);
   if (al_equal(nt, proj)) {
@@ -1906,7 +2007,8 @@ export function xaTrdynProjBind(aname: unknown, c: unknown, ctx: unknown): unkno
  * `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
  * `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
  */
-export function xaTrdynThunkName(nm: unknown, tlow: unknown, comp: unknown, m: unknown): unknown {
+// local
+function xaTrdynThunkName(nm: unknown, tlow: unknown, comp: unknown, m: unknown): unknown {
   const tail_2 = (xaTrZenc(tlow) + ("_" + (xaTrZenc(comp) + ("_" + xaTrZenc(xaTrBaseName(m))))));
   if (al_equal(nm, xaTrdynNomName(tlow, null))) {
     return ("__xat_dyn_" + tail_2);
@@ -1916,7 +2018,8 @@ export function xaTrdynThunkName(nm: unknown, tlow: unknown, comp: unknown, m: u
 }
 
 /** Typed thunk parameters `((p1 A1) ...)`. */
-export function xaTrdynThunkPs(tys: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaTrdynThunkPs(tys: unknown, i: unknown, acc: unknown): unknown {
   if ((tys === null)) {
     return reverse(acc);
   } else {
@@ -2075,7 +2178,8 @@ export function xaTrdynErasableP(c: unknown, binds: unknown, tlow: unknown, tps:
 }
 
 /** True when each trait has a blanket impl for constructor `head` whose element constraints are all empty. */
-export function xaTrdynFreeImplsP(tls: unknown, head_2: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynFreeImplsP(tls: unknown, head_2: unknown, ctx: unknown): unknown {
   if ((tls === null)) {
     return true;
   } else {
@@ -2093,7 +2197,8 @@ export function xaTrdynFreeImplsP(tls: unknown, head_2: unknown, ctx: unknown): 
 }
 
 /** True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect. */
-export function xaTrdynCpsFreeP(cps: unknown): unknown {
+// local
+function xaTrdynCpsFreeP(cps: unknown): unknown {
   if ((cps === null)) {
     return true;
   } else if ((pairp(head(cps)) && (tail(head(cps)) === null))) {
@@ -2108,12 +2213,14 @@ export function xaTrdynCpsFreeP(cps: unknown): unknown {
  * replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
  * own header parameters instead of fixing them, and its name differs from every concrete instance.
  */
-export function xaTrdynMark(c: unknown): unknown {
+// local
+function xaTrdynMark(c: unknown): unknown {
   return cons(head(c), xaTrdynMarks(tail(c), null));
 }
 
 /** One `__xat_any` marker per element of a list. */
-export function xaTrdynMarks(xs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynMarks(xs: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return acc;
   } else {
@@ -2122,12 +2229,14 @@ export function xaTrdynMarks(xs: unknown, acc: unknown): unknown {
 }
 
 /** Tests whether a type is the `__xat_any` marker. */
-export function xaTrdynMarkP(x: unknown): unknown {
+// local
+function xaTrdynMarkP(x: unknown): unknown {
   return (symbolp(x) && (al_bool((!(x === null))) && al_equal(stringDowncase(al_str(x)), "__xat_any")));
 }
 
 /** The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise). */
-export function xaTrdynUnmark(c: unknown): unknown {
+// local
+function xaTrdynUnmark(c: unknown): unknown {
   if ((pairp(c) && al_truthy(xaAsmProperListP(c)) && al_truthy(xaTrdynSomeMarkP(tail(c))))) {
     return cons(head(c), xaTrdynUnmarks(tail(c), null));
   } else {
@@ -2136,7 +2245,8 @@ export function xaTrdynUnmark(c: unknown): unknown {
 }
 
 /** Tests whether a list holds a `__xat_any` marker. */
-export function xaTrdynSomeMarkP(xs: unknown): unknown {
+// local
+function xaTrdynSomeMarkP(xs: unknown): unknown {
   if ((pairp(xs) === null)) {
     return null;
   } else if (al_truthy(xaTrdynMarkP(head(xs)))) {
@@ -2147,7 +2257,8 @@ export function xaTrdynSomeMarkP(xs: unknown): unknown {
 }
 
 /** Each marker of a list replaced by `any`. */
-export function xaTrdynUnmarks(xs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynUnmarks(xs: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return reverse(acc);
   } else {
@@ -2208,7 +2319,8 @@ export function xaTrdynUnmarkEnv(tvs: unknown, benv: unknown): unknown {
 }
 
 /** The concrete-receiver half of `xa-trdyn-rw-pack`. */
-export function xaTrdynRwPackC(nt: unknown, nm: unknown, info: unknown, tlow: unknown, tdisp: unknown, e: unknown, c: unknown, ctx: unknown, st: unknown): unknown {
+// local
+function xaTrdynRwPackC(nt: unknown, nm: unknown, info: unknown, tlow: unknown, tdisp: unknown, e: unknown, c: unknown, ctx: unknown, st: unknown): unknown {
   const cshow = xaTrTyShow(xaTrdynUnmark(c));
   const spec = al_sub((xaTrdynShow(nt, ctx)), 1n, (al_len(xaTrdynShow(nt, ctx)) - 1n));
   const _im = (al_truthy(xaTrmpHasImplP(tlow, [c], ctx, 0n)) ? true : xaTrmpNoImpl(tdisp, [c], ctx));
@@ -2241,7 +2353,8 @@ export function xaTrdynRwPackC(nt: unknown, nm: unknown, info: unknown, tlow: un
 }
 
 /** Index of a method in a slot order, or -1. */
-export function xaTrdynSlotOf(m: unknown, order: unknown, i: unknown): unknown {
+// local
+function xaTrdynSlotOf(m: unknown, order: unknown, i: unknown): unknown {
   if ((order === null)) {
     return -1n;
   } else if (al_equal(nth(0n, tail(head(order))), m)) {
@@ -2264,7 +2377,8 @@ export function xaTrdynRecvP(tys: unknown): unknown {
  * The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
  * sibling's transported template still spells in source form.
  */
-export function xaTrdynNominal(x: unknown, ctx: unknown): unknown {
+// local
+function xaTrdynNominal(x: unknown, ctx: unknown): unknown {
   if ((!(xaTrdynTyName(x) === null))) {
     return xaTrdynUnref(x);
   } else if ((al_truthy(xaTrdynHeadP(x, "dyn")) && pairp(tail(x)))) {
@@ -2389,7 +2503,8 @@ export function xaTrdynMspec(args: unknown): unknown {
 }
 
 /** Lowercase kind of a marker spec (`"__xa_dynm"`, ...). */
-export function xaTrdynMkind(spec: unknown): unknown {
+// local
+function xaTrdynMkind(spec: unknown): unknown {
   return stringDowncase(al_str(head(spec)));
 }
 
@@ -2409,7 +2524,8 @@ export function xaTrdynRwMarker(hd: unknown, args: unknown, st: unknown): unknow
 }
 
 /** Checker raw-type evaluation of a quoted type. */
-export function xaTrdynRaw(rawt: unknown, state: unknown): unknown {
+// local
+function xaTrdynRaw(rawt: unknown, state: unknown): unknown {
   return xaGtypRawEval(rawt, al_vec_ref(state, 7n), al_vec_ref(state, 3n), null);
 }
 
@@ -2478,7 +2594,8 @@ export function xaTrdynEvalPack(spec: unknown, rhs: unknown, env: unknown, kstk:
  * variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
  * so a marker on anything else keeps the call's own type and the ordinary checks apply.
  */
-export function xaTrdynEvalNull(spec: unknown, rhs: unknown, env: unknown, kstk: unknown, state: unknown, dyn: unknown): unknown {
+// local
+function xaTrdynEvalNull(spec: unknown, rhs: unknown, env: unknown, kstk: unknown, state: unknown, dyn: unknown): unknown {
   const r = xaGtypEval(rhs, env, null, state, dyn);
   const dt = xaTrdynRaw(nth(1n, spec), state);
   const ct = xaGtypDeref(head(r), head(tail(r)));
@@ -2549,13 +2666,15 @@ export function xaTrdynNullOkP(rhs: unknown, ct: unknown, dt: unknown, env: unkn
 }
 
 /** Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`. */
-export function xaTrdynNullXctorP(nm: unknown, tname: unknown, st0: unknown): unknown {
+// local
+function xaTrdynNullXctorP(nm: unknown, tname: unknown, st0: unknown): unknown {
   const k = xaSbGetVal((" ?xnull:" + stringDowncase(nm)), st0);
   return (numberp(k) && al_equal(xaSbGetVal(("datatag:" + al_str(k)), st0), ("struct:" + tname)));
 }
 
 /** Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`. */
-export function xaTrdynNullCtorP(frec: unknown, tname: unknown, st0: unknown): unknown {
+// local
+function xaTrdynNullCtorP(frec: unknown, tname: unknown, st0: unknown): unknown {
   const b = (
     (pairp(frec) &&
       al_equal(xaListLen(frec), 4n) &&
@@ -2593,7 +2712,8 @@ export function xaTrdynNullCtorP(frec: unknown, tname: unknown, st0: unknown): u
  * Checks a marker's receiver expression against the type the marker records, like an argument against a
  * parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
  */
-export function xaTrdynChkRecv(e: unknown, exp: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
+// local
+function xaTrdynChkRecv(e: unknown, exp: unknown, env: unknown, state: unknown, dyn: unknown): unknown {
   const r = xaGtypEval(e, env, null, state, dyn);
   const ur = xaGtypUnifyOne(head(r), exp, tail(r));
   if (al_truthy(head(ur))) {
@@ -2624,7 +2744,8 @@ export function xaTrdynCtyName(t0: unknown): unknown {
  * Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
  * `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
  */
-export function xaTrdynCtyFind(stk: unknown, n: unknown): unknown {
+// local
+function xaTrdynCtyFind(stk: unknown, n: unknown): unknown {
   if (((stk === null) || (n > 256n))) {
     return null;
   } else if ((!(xaTrdynCtyName(head(stk)) === null))) {
@@ -2704,7 +2825,8 @@ export function xaTrdynBiOpaque(hn: unknown, argVals: unknown, state: unknown, d
 }
 
 /** Opacity check of argument positions `i` up to (not including) `lim`. */
-export function xaTrdynOpaqueArgs(hn: unknown, vals: unknown, state: unknown, dyn: unknown, i: unknown, lim: unknown): unknown {
+// local
+function xaTrdynOpaqueArgs(hn: unknown, vals: unknown, state: unknown, dyn: unknown, i: unknown, lim: unknown): unknown {
   if (((pairp(vals) === null) || (i >= lim))) {
     return true;
   } else {
@@ -2714,7 +2836,8 @@ export function xaTrdynOpaqueArgs(hn: unknown, vals: unknown, state: unknown, dy
 }
 
 /** Opacity check of the key positions (even indices) of a `map` literal. */
-export function xaTrdynOpaqueKeys(hn: unknown, vals: unknown, state: unknown, dyn: unknown): unknown {
+// local
+function xaTrdynOpaqueKeys(hn: unknown, vals: unknown, state: unknown, dyn: unknown): unknown {
   if ((pairp(vals) === null)) {
     return true;
   } else {
@@ -2792,7 +2915,8 @@ export function xaTrdynStubFix(stub: unknown, ifm: unknown, mod: unknown): unkno
 }
 
 /** Registers the metadata-only struct of each spec's nominal unless the module's type table already has it. */
-export function xaTrdynRegStructs(specs: unknown, ctx: unknown, mod: unknown): unknown {
+// local
+function xaTrdynRegStructs(specs: unknown, ctx: unknown, mod: unknown): unknown {
   if ((specs === null)) {
     return mod;
   } else {
@@ -2824,7 +2948,8 @@ export function xaTrdynPostAlias(forms: unknown, ctx: unknown): unknown {
 }
 
 /** Names of the dyn metadata structs a form list already declares, as an AVL set. */
-export function xaTrdynDeclared(forms: unknown, acc: unknown): unknown {
+// local
+function xaTrdynDeclared(forms: unknown, acc: unknown): unknown {
   if ((pairp(forms) === null)) {
     return acc;
   } else if ((al_truthy(xaTrdynHeadP(head(forms), "__xa_struct_meta")) &&
@@ -2856,7 +2981,8 @@ export function xaTrdynCanon(x: unknown): unknown {
 }
 
 /** `xa-trdyn-canon` over each element of a list. */
-export function xaTrdynCanonElems(xs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynCanonElems(xs: unknown, acc: unknown): unknown {
   if (pairp(xs)) {
     return xaTrdynCanonElems(tail(xs), cons(xaTrdynCanon1(head(xs)), acc));
   } else {
@@ -2865,12 +2991,14 @@ export function xaTrdynCanonElems(xs: unknown, acc: unknown): unknown {
 }
 
 /** Indirection keeping `xa-trdyn-canon` free of non-tail direct self-recursion. */
-export function xaTrdynCanon1(x: unknown): unknown {
+// local
+function xaTrdynCanon1(x: unknown): unknown {
   return xaTrdynCanon(x);
 }
 
 /** Normal-form effect arguments of a dyn spec (bindings kept as written). */
-export function xaTrdynCanonArgs(xs: unknown, acc: unknown): unknown {
+// local
+function xaTrdynCanonArgs(xs: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return reverse(acc);
   } else if (al_truthy(xaTrefEffargP(head(xs)))) {

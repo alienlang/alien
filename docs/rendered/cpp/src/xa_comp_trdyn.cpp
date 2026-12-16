@@ -513,6 +513,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
 /// alias expansion writes for `(type A (dyn T))`), or nil.
+// local
 [[nodiscard]] AlVal xa_trdyn_ty_name(auto ty) {
   const auto u = xa_trdyn_unref(ty);
   const auto h = [&]() -> AlVal {
@@ -533,6 +534,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
 /// dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
+// local
 [[nodiscard]] AlVal xa_trdyn_unref(auto ty) {
   if (al_truthy(xa_tr_struct_ref_p(ty)) &&
     al_truthy(xa_trdyn_name_p(al_string_downcase(al_str(al_nth(int64_t{1}, ty)))))) {
@@ -545,6 +547,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
 /// byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
 /// and a binding list always starts with `(`).
+// local
 [[nodiscard]] AlVal xa_trdyn_name_trait(auto nm) {
   if ((al_len(nm) > int64_t{6}) && al_equal(al_at_c<5>(nm), int64_t{124})) {
     const auto c = al_string_find(nm, ":", int64_t{6});
@@ -586,6 +589,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// `xa-trdyn-spec-parse` with every binding's type expanded through the unit's type aliases, so a binding names
 /// one nominal however the alias is spelled.
+// local
 [[nodiscard]] AlVal xa_trdyn_spec_parse_x(auto spec, auto ctx) {
   const auto p = xa_trdyn_spec_parse(spec);
   [[maybe_unused]] const auto _b = xa_trdyn_chk_no_borrow(al_list(al_nth(int64_t{2}, p)));
@@ -598,6 +602,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Fails on a read-only borrow type anywhere inside a dyn spec's bindings (Wave-T18C allows `&` only at the top
 /// level of a `def` parameter; a binding would otherwise erase it into the nominal's name).
+// local
 [[nodiscard]] AlVal xa_trdyn_chk_no_borrow(auto stk) {
   if (al_is_null(stk)) {
     return true;
@@ -611,6 +616,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Alias-expanded `(name . type)` bindings.
+// local
 [[nodiscard]] AlVal xa_trdyn_exp_binds(auto bs, auto ctx, auto acc) {
   if (al_is_null(bs)) {
     return al_reverse(acc);
@@ -624,6 +630,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Argument walk of `xa-trdyn-spec-parse`: `(= (A) Ty)` entries are bindings, everything else an effect argument.
+// local
 [[nodiscard]] AlVal xa_trdyn_spec_args(auto xs, auto tlow, auto effs, auto binds) {
   if (al_is_null(xs)) {
     return al_list(tlow, al_reverse(effs), al_reverse(binds));
@@ -657,11 +664,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a raw effect argument names `!dyn`.
+// local
 [[nodiscard]] AlVal xa_trdyn_has_dyn_p(auto x) {
   return xa_str_in_list_p("!dyn", xa_tref_norm(x, nullptr));
 }
 
 /// Normal-form effect sets of a spec's effect arguments, padded with pure sets to the trait's arity.
+// local
 [[nodiscard]] AlVal xa_trdyn_spec_sets(auto effs, auto n, auto tdisp, auto acc) {
   if (al_is_null(effs)) {
     return xa_tref_pad(al_reverse(acc), n, nullptr);
@@ -678,6 +687,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Canonical text of a binding list, sorted by associated type name (the struct-name suffix).
+// local
 [[nodiscard]] AlVal xa_trdyn_binds_key(auto binds) {
   if (al_is_null(binds)) {
     return "";
@@ -687,6 +697,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Sorts `(name . type)` bindings by name.
+// local
 [[nodiscard]] AlVal xa_trdyn_sort_binds(auto bs, auto acc) {
   if (al_is_null(bs)) {
     return acc;
@@ -696,6 +707,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Inserts one binding into a name-sorted list.
+// local
 [[nodiscard]] AlVal xa_trdyn_ins_bind(auto b, auto xs, auto acc) {
   if (al_is_null(xs)) {
     return xa_obj_wasm_bs(acc, al_list(b));
@@ -720,6 +732,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
 /// `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+// local
 [[nodiscard]] AlVal xa_trdyn_plain_trait_p(auto tlow) {
   return ((al_len(tlow) > int64_t{0}) &&
     (!(al_equal(al_at_c<0>(tlow), int64_t{124}))) &&
@@ -727,6 +740,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
+// local
 [[nodiscard]] AlVal xa_trdyn_nom_type(auto nm, auto args) {
   if (al_is_null(args)) {
     return al_sym(nm);
@@ -736,6 +750,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rendered clauses of a list of normal-form sets.
+// local
 [[nodiscard]] AlVal xa_trdyn_render_all(auto sets, auto acc) {
   if (al_is_null(sets)) {
     return al_reverse(acc);
@@ -751,6 +766,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Explicit-stack walk of `xa-trdyn-slot-order` (supertraits pushed in reverse so the first is visited next).
+// local
 [[nodiscard]] AlVal xa_trdyn_order_loop(auto stk, auto ctx, auto seen, auto acc, auto n) {
   if (al_is_null(stk) || (n > xa_tr_super_cap())) {
     return al_reverse(acc);
@@ -785,11 +801,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Fails with the object-safety diagnostic of Section 4.2.
+// local
 [[nodiscard]] AlVal xa_trdyn_unsafe(auto tdisp, auto why) {
   throw std::runtime_error(al_str(al_cat("Trait error: trait ", al_cat(tdisp, al_cat(" is not object safe: ", why)))));
 }
 
 /// Tests whether a type mentions the symbol named `tp` at any depth.
+// local
 [[nodiscard]] AlVal xa_trdyn_mentions_p(auto stk, auto tp) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -808,6 +826,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
+// local
 [[nodiscard]] AlVal xa_trdyn_has_nom_p(auto stk) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -878,6 +897,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Object safety of a supertrait as a boolean: one type parameter and every method passing O2 and O3.
+// local
 [[nodiscard]] AlVal xa_trdyn_safe_try(auto tlow, auto binds, auto ctx, [[maybe_unused]] auto d) {
   const auto trec = xa_trmp_trec(tlow, ctx);
   const auto tps = xa_trmp_trec_tps(trec);
@@ -895,6 +915,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Boolean form of the O2 / O3 method checks.
+// local
 [[nodiscard]] AlVal xa_trdyn_methods_ok_p(auto recs, auto tp, auto binds, auto tlow, auto ctx) {
   if (al_is_null(recs)) {
     return true;
@@ -906,6 +927,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// O2 / O3 with the Section 4.2 reason for each method of a trait.
+// local
 [[nodiscard]] AlVal xa_trdyn_chk_methods(auto recs, auto tp, auto binds, auto tlow, auto tdisp, auto ctx) {
   if (al_is_null(recs)) {
     return true;
@@ -920,6 +942,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Reason one method breaks O2 or O3, or nil.
+// local
 [[nodiscard]] AlVal xa_trdyn_method_why(auto r, auto tp, auto binds, [[maybe_unused]] auto tlow, [[maybe_unused]] auto ctx) {
   const auto ps = al_nth(int64_t{2}, r);
   const auto p0 = al_if(al_is_pair(ps), [&]() { return al_tail(al_head(ps)); }, [&]() { return nullptr; });
@@ -942,6 +965,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Substitutes bound associated type projections `(A self)` in one type (unbound ones are left for the check).
+// local
 [[nodiscard]] AlVal xa_trdyn_bind_ty(auto ty, auto binds, auto tp) {
   if (al_is_null(binds)) {
     return ty;
@@ -962,11 +986,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-trdyn-bind-ty` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trdyn_bind_ty1(auto ty, auto binds, auto tp) {
   return xa_trdyn_bind_ty(ty, binds, tp);
 }
 
 /// Substitutes bindings in each type of a list.
+// local
 [[nodiscard]] AlVal xa_trdyn_bind_tys(auto tys, auto binds, auto tp, auto acc) {
   if (al_is_null(tys)) {
     return al_reverse(acc);
@@ -981,6 +1007,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// The binding of one associated type name, or nil.
+// local
 [[nodiscard]] AlVal xa_trdyn_bind_of(auto nm, auto binds) {
   if (al_is_null(binds)) {
     return nullptr;
@@ -993,6 +1020,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// First associated type projection over Self that a slot-order method uses and the spec leaves unbound, as
 /// `(assoc . method)`, or nil.
+// local
 [[nodiscard]] AlVal xa_trdyn_unbound_assoc(auto order, auto binds, auto ctx) {
   if (al_is_null(order)) {
     return nullptr;
@@ -1015,6 +1043,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// First projection `(A self)` in a type list naming a declared associated type with no binding, or nil.
+// local
 [[nodiscard]] AlVal xa_trdyn_proj_in(auto stk, auto tp, auto assocs, auto binds) {
   if (al_is_null(stk)) {
     return nullptr;
@@ -1069,6 +1098,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether an associated type name is declared by a trait record's assoc list.
+// local
 [[nodiscard]] AlVal xa_trdyn_assoc_declared_p(auto nm, auto assocs) {
   if (al_is_null(assocs)) {
     return nullptr;
@@ -1080,6 +1110,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
+// local
 [[nodiscard]] AlVal xa_trdyn_tag_mode(auto xs, auto mode, auto acc) {
   if (al_is_pair(xs)) {
     return xa_trdyn_tag_mode(al_tail(xs), mode, al_cons(al_cons(al_head(xs), mode), acc));
@@ -1091,6 +1122,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
+// local
 [[nodiscard]] AlVal xa_trdyn_push_mode(auto xs, auto mode, auto rem) {
   if (al_truthy(xa_asm_proper_list_p(xs))) {
     return xa_append_fast(xa_trdyn_tag_mode(xs, mode, nullptr), rem);
@@ -1100,6 +1132,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
+// local
 [[nodiscard]] AlVal xa_trdyn_col_params(auto ps, auto rem) {
   if (!al_is_pair(ps)) {
     return rem;
@@ -1112,6 +1145,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
 /// typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
+// local
 [[nodiscard]] AlVal xa_trdyn_col_bnds(auto bs, auto rem) {
   if (!al_is_pair(bs)) {
     return rem;
@@ -1134,6 +1168,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
+// local
 [[nodiscard]] AlVal xa_trdyn_col_some(auto spec, auto rem) {
   if (!al_is_pair(spec)) {
     return rem;
@@ -1155,6 +1190,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
+// local
 [[nodiscard]] AlVal xa_trdyn_col_sig_tail(auto xs, auto rem) {
   if (al_is_pair(xs) &&
     al_is_sym(al_head(xs)) &&
@@ -1168,11 +1204,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
+// local
 [[nodiscard]] AlVal xa_trdyn_col_sfields1(auto fs, auto rem) {
   return xa_trdyn_col_sfields(fs, rem);
 }
 
 /// Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
+// local
 [[nodiscard]] AlVal xa_trdyn_col_sfields(auto fs, auto rem) {
   if (!al_is_pair(fs)) {
     return rem;
@@ -1194,6 +1232,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes `data` variant specs `(V field...)` onto `rem`.
+// local
 [[nodiscard]] AlVal xa_trdyn_col_dvars(auto vs, auto rem) {
   if (!al_is_pair(vs)) {
     return rem;
@@ -1207,6 +1246,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
+// local
 [[nodiscard]] AlVal xa_trdyn_col_case_cls(auto cls, auto rem) {
   if (!al_is_pair(cls)) {
     return rem;
@@ -1220,6 +1260,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
+// local
 [[nodiscard]] AlVal xa_trdyn_col_mcls(auto cls, auto recv_p, auto rem) {
   if (!al_is_pair(cls)) {
     return rem;
@@ -1243,6 +1284,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
+// local
 [[nodiscard]] AlVal xa_trdyn_col_rec_items(auto its, auto rem) {
   if (!al_is_pair(its)) {
     return rem;
@@ -1269,6 +1311,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
+// local
 [[nodiscard]] AlVal xa_trdyn_col_impl(auto es, auto rem) {
   if (!al_is_pair(es)) {
     return rem;
@@ -1288,6 +1331,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
+// local
 [[nodiscard]] AlVal xa_trdyn_col_expr_step(auto x, auto rem, auto acc, auto ctx) {
   if (!(al_is_sym(al_head(x)) && (!al_is_null(al_head(x))))) {
     return xa_trdyn_collect_m(xa_trdyn_push_mode(x, al_sym("expr"), rem), acc, ctx);
@@ -1422,6 +1466,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
 /// and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
 /// datum lists as dyn types.
+// local
 [[nodiscard]] AlVal xa_trdyn_collect_m(auto stk, auto acc, auto ctx) {
   if (al_is_null(stk)) {
     return acc;
@@ -1481,12 +1526,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
+// local
 [[nodiscard]] AlVal xa_trdyn_collect_ty(auto stk, auto acc, auto ctx) {
   return xa_trdyn_collect_m(xa_trdyn_tag_mode(stk, al_sym("ty"), nullptr), acc, ctx);
 }
 
 /// Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 /// `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
+// local
 [[nodiscard]] AlVal xa_trdyn_dyn_ty_p(auto x, auto ctx) {
   return al_and(
     xa_trdyn_head_p(x, "dyn"),
@@ -1535,6 +1582,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
 /// holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+// local
 [[nodiscard]] AlVal xa_trdyn_qq_form_p(auto x) {
   return al_and(
     xa_trdyn_head_p(x, "quasiquote"),
@@ -1545,6 +1593,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+// local
 [[nodiscard]] AlVal xa_trdyn_qq_holes(auto x, auto rest) {
   return xa_append_fast(
     xa_chk_push_qq_unq_raw(al_list(al_cons(al_nth(int64_t{1}, x), int64_t{0})), nullptr),
@@ -1554,6 +1603,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 /// `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
+// local
 [[nodiscard]] AlVal xa_trdyn_push_elems(auto x, auto rest) {
   if (al_truthy(xa_asm_proper_list_p(x))) {
     return xa_append_fast(x, rest);
@@ -1584,6 +1634,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a name is one Pass B generates for dyn thunks (`__xat_dyn_`) or check-copy stubs (`__xat_stub_`).
+// local
 [[nodiscard]] AlVal xa_trdyn_gen_name_p(auto nm) {
   return (((al_len(nm) > int64_t{10}) && al_equal(al_sub(nm, int64_t{0}, int64_t{10}), "__xat_dyn_")) ||
     ((al_len(nm) > int64_t{11}) && al_equal(al_sub(nm, int64_t{0}, int64_t{11}), "__xat_stub_")));
@@ -1617,6 +1668,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Nominal type of one dyn spec, validating its trait, effect arguments and bindings.
+// local
 [[nodiscard]] AlVal xa_trdyn_spec_type(auto spec, auto ctx) {
   const auto p = xa_trdyn_spec_parse_x(spec, ctx);
   const auto trec = xa_trmp_trec(al_nth(int64_t{0}, p), ctx);
@@ -1645,6 +1697,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// One metadata-only struct record per distinct dyn nominal the specs name, after the object-safety and binding
 /// checks; returns `(names-avl . metas)`.
+// local
 [[nodiscard]] AlVal xa_trdyn_metas(auto specs, auto ctx, auto seen, auto acc) {
   if (al_is_null(specs)) {
     return al_cons(seen, al_reverse(acc));
@@ -1668,6 +1721,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// The `(__xa_struct_meta " dyn:<t>" ...)` record of one nominal: slot 1 the receiver (`any`), then one field per
 /// slot-order method typed `(fn (any A2 ...) R E)`, the trait's effect parameters its own. The thunk's own dyn
 /// parameter is written `any` here so it adds no negative occurrence: the effect variance is the trait's.
+// local
 [[nodiscard]] AlVal xa_trdyn_struct_meta(auto tlow, auto binds, auto nm, auto ctx) {
   const auto trec = xa_trmp_trec(tlow, ctx);
   const auto tdisp = xa_tr_trait_disp(tlow, ctx);
@@ -1695,6 +1749,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// `"fn"` kind strings, one per thunk field.
+// local
 [[nodiscard]] AlVal xa_trdyn_fn_kinds(auto xs, auto acc) {
   if (al_is_null(xs)) {
     return acc;
@@ -1704,6 +1759,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Thunk field types of the slot-order methods.
+// local
 [[nodiscard]] AlVal xa_trdyn_field_types(auto order, auto selft, auto binds, auto ctx, auto acc) {
   if (al_is_null(order)) {
     return al_reverse(acc);
@@ -1720,6 +1776,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Function type of one slot's thunk: the dyn value, then the method's other parameters, its result and clause,
 /// all with bound associated types substituted and the effect clause under `sigma` (nil keeps variables).
+// local
 [[nodiscard]] AlVal xa_trdyn_method_fty(auto ent, auto selft, auto binds, auto ctx, auto sigma) {
   const auto r = al_tail(ent);
   const auto tp = al_head(xa_trmp_trec_tps(xa_trmp_trec(al_head(ent), ctx)));
@@ -1742,6 +1799,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_ty(auto x, auto ctx) {
   if (al_is_null(al_is_pair(x))) {
     return x;
@@ -1759,6 +1817,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_ty_elems(auto xs, auto ctx, auto acc) {
   if (al_is_pair(xs)) {
     return xa_trdyn_rw_ty_elems(al_tail(xs), ctx, al_cons(xa_trdyn_rw_ty1(al_head(xs), ctx), acc));
@@ -1768,11 +1827,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_ty1(auto x, auto ctx) {
   return xa_trdyn_rw_ty(x, ctx);
 }
 
 /// Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_params(auto ps, auto ctx, auto acc) {
   if (!al_is_pair(ps)) {
     return xa_rev_prepend(acc, ps);
@@ -1784,6 +1845,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_bnds(auto bs, auto ctx, auto acc) {
   if (!al_is_pair(bs)) {
     return xa_rev_prepend(acc, bs);
@@ -1802,6 +1864,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `if-some`/`when-some` binding spec.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_some(auto spec, auto ctx) {
   if (!al_is_pair(spec)) {
     return spec;
@@ -1823,6 +1886,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `[-> ret] body...` tail of `def`/`lambda`.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_sig_tail(auto xs, auto ctx) {
   if (al_is_pair(xs) &&
     al_is_sym(al_head(xs)) &&
@@ -1836,11 +1900,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_sfields1(auto fs, auto ctx) {
   return xa_trdyn_rw_sfields(fs, ctx, nullptr);
 }
 
 /// Rewrites `struct`/`defstruct` or `data`-variant field specs.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_sfields(auto fs, auto ctx, auto acc) {
   if (!al_is_pair(fs)) {
     return xa_rev_prepend(acc, fs);
@@ -1862,6 +1928,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `data` variant specs `(V field...)`.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_dvars(auto vs, auto ctx, auto acc) {
   if (!al_is_pair(vs)) {
     return xa_rev_prepend(acc, vs);
@@ -1873,6 +1940,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_case_cls(auto cls, auto ctx, auto acc) {
   if (!al_is_pair(cls)) {
     return xa_rev_prepend(acc, cls);
@@ -1884,6 +1952,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_pat(auto p, auto ctx) {
   if (!al_is_pair(p)) {
     return p;
@@ -1905,11 +1974,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_pat1(auto p, auto ctx) {
   return xa_trdyn_rw_pat(p, ctx);
 }
 
 /// Rewrites sub-pattern list elements in `'pat` mode.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_pat_elems(auto xs, auto ctx, auto acc) {
   if (al_is_pair(xs)) {
     return xa_trdyn_rw_pat_elems(
@@ -1923,6 +1994,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `(record ...)` pattern field items.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_rec_items(auto its, auto ctx, auto acc) {
   if (!al_is_pair(its)) {
     return xa_rev_prepend(acc, its);
@@ -1958,6 +2030,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `match` / `recv-match` clauses.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_mcls(auto cls, auto recv_p, auto ctx, auto acc) {
   if (!al_is_pair(cls)) {
     return xa_rev_prepend(acc, cls);
@@ -1976,6 +2049,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_impl(auto es, auto ctx, auto acc) {
   if (!al_is_pair(es)) {
     return xa_rev_prepend(acc, es);
@@ -2078,6 +2152,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites each element of a list (never its tails as forms), keeping a dotted tail as written.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_elems(auto xs, auto ctx, auto acc) {
   if (al_is_pair(xs)) {
     return xa_trdyn_rw_elems(al_tail(xs), ctx, al_cons(xa_trdyn_rw1(al_head(xs), ctx), acc));
@@ -2087,12 +2162,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw1(auto x, auto ctx) {
   return xa_trdyn_rw(x, ctx);
 }
 
 /// Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
 /// templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_qq(auto x, auto depth, auto ctx) {
   if (al_is_null(al_is_pair(x))) {
     return x;
@@ -2114,6 +2191,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_qq_elems(auto xs, auto depth, auto ctx, auto acc) {
   if (al_is_pair(xs)) {
     return xa_trdyn_rw_qq_elems(
@@ -2128,6 +2206,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_qq1(auto x, auto depth, auto ctx) {
   return xa_trdyn_rw_qq(x, depth, ctx);
 }
@@ -2167,6 +2246,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Lowercase names of the traits a unit declares (its `trait` forms) and seeds (sibling trait records).
+// local
 [[nodiscard]] AlVal xa_trdyn_trait_names(auto forms, auto ifm, auto acc) {
   if (al_is_pair(forms)) {
     const auto f = al_head(forms);
@@ -2208,6 +2288,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Dyn specs written in the trait records' method signatures (Pass A lowers trait forms into records before
 /// the dyn rewrite, so their dyn types need the nominal structs too).
+// local
 [[nodiscard]] AlVal xa_trdyn_trec_specs(auto tns, auto ctx, auto acc) {
   if (al_is_null(tns)) {
     return acc;
@@ -2222,6 +2303,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Every method parameter and result type of a trait record (slot 2 holds the method records
 /// `(_ name ((param . type) ...) ret ...)`).
+// local
 [[nodiscard]] AlVal xa_trdyn_trec_types(auto trec) {
   return xa_trdyn_mrec_types(
     al_if(al_is_pair(trec), [&]() { return xa_nth_safe(int64_t{2}, trec); }, [&]() { return nullptr; }),
@@ -2230,6 +2312,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Parameter and result types of a list of method records.
+// local
 [[nodiscard]] AlVal xa_trdyn_mrec_types(auto recs, auto acc) {
   if (al_is_null(al_is_pair(recs))) {
     return acc;
@@ -2243,6 +2326,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Types of `(param . type)` pairs.
+// local
 [[nodiscard]] AlVal xa_trdyn_ptypes(auto ps, auto acc) {
   if (al_is_null(al_is_pair(ps))) {
     return acc;
@@ -2255,6 +2339,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// A trait record with the dyn types of its method parameters and results rewritten to nominals.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_trec(auto trec, auto ctx) {
   return xa_tref_put_nth(
     trec,
@@ -2265,6 +2350,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Method records with their parameter types and result rewritten.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_mrecs(auto recs, auto ctx, auto acc) {
   if (al_is_null(al_is_pair(recs))) {
     return al_reverse(acc);
@@ -2298,6 +2384,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// `(param . type)` pairs with each type rewritten.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_ps(auto ps, auto ctx, auto acc) {
   if (al_is_null(al_is_pair(ps))) {
     return al_reverse(acc);
@@ -2312,6 +2399,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Rewrites the dyn types inside every listed trait record that has one, so trait method signatures compare
 /// against the nominal types callers use.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_trecs(auto tns, auto ctx0, auto ctx) {
   if (al_is_null(tns)) {
     return ctx;
@@ -2327,6 +2415,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Collects dyn specs written in local impls' associated-type bindings (`(:type A (dyn T))`), which Pass A lowered
 /// into `ctx` before `xa-trdyn-pass-a` ran.
+// local
 [[nodiscard]] AlVal xa_trdyn_ab_specs(auto notes, auto ctx, auto acc) {
   if (al_is_null(notes)) {
     return acc;
@@ -2340,6 +2429,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Collects dyn specs from one `(name . type)` associated-type binding list.
+// local
 [[nodiscard]] AlVal xa_trdyn_ab_bind_specs(auto bs, auto ctx, auto acc) {
   if (al_is_null(bs)) {
     return acc;
@@ -2353,6 +2443,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites `(dyn ...)` inside a `(name . type)` associated-type binding list.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_ab_binds(auto bs, auto ctx, auto acc) {
   if (al_is_null(bs)) {
     return al_reverse(acc);
@@ -2366,6 +2457,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites associated-type bindings inside `pp:<trait>` parameterized impl records.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_pp_recs(auto recs, auto ctx, auto acc) {
   if (al_is_null(recs)) {
     return al_reverse(acc);
@@ -2391,6 +2483,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Rewrites associated-type bindings inside `ab:`, `pp:`, `p:`, and ` ?mpimpls` entries of `ctx`.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_ab_all(auto notes, auto ctx0, auto ctx) {
   if (al_is_null(notes)) {
     return ctx;
@@ -2400,6 +2493,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Worker of `xa-trdyn-rw-ab-all` updating concrete `ab:`, parameterized `pp:`/`p:`, and ` ?mpimpls` notes.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_ab_loop(auto notes, auto ctx0, auto ctx, auto ppseen, auto nacc) {
   if (al_is_null(notes)) {
     return xa_avl_put(" ?mpimpls", al_reverse(nacc), ctx);
@@ -2464,6 +2558,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Parsed spec `(tlow bindings)` of a dyn nominal name, recorded by Pass A under `dyn:<name>`.
+// local
 [[nodiscard]] AlVal xa_trdyn_nom_info(auto nm, auto ctx) {
   const auto h = xa_avl_get(al_cat("dyn:", nm), ctx);
   if (al_is_null(h)) {
@@ -2491,6 +2586,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Effect sets a dyn nominal type carries (its effect arguments in normal form).
+// local
 [[nodiscard]] AlVal xa_trdyn_ty_sets(auto ty) {
   if (al_is_pair(ty)) {
     return xa_tref_norm_sets(al_tail(ty), nullptr, nullptr);
@@ -2500,12 +2596,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Display of a dyn nominal type as its source spec, `(source !fs)`.
+// local
 [[nodiscard]] AlVal xa_trdyn_show(auto ty, auto ctx) {
   const auto nm = xa_trdyn_ty_name(ty);
   return al_cat("(", al_cat(xa_tr_trait_disp(xa_trdyn_name_trait(nm), ctx), al_cat(xa_trdyn_show_sets(xa_trdyn_ty_sets(ty), ""), al_cat(xa_trdyn_show_binds(al_nth(int64_t{1}, xa_trdyn_nom_info(nm, ctx)), ""), ")"))));
 }
 
 /// Space-led display of `(= (A) T)` bindings.
+// local
 [[nodiscard]] AlVal xa_trdyn_show_binds(auto bs, auto acc) {
   if (al_is_null(bs)) {
     return acc;
@@ -2518,6 +2616,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Space-led display of a list of sets.
+// local
 [[nodiscard]] AlVal xa_trdyn_show_sets(auto sets, auto acc) {
   if (al_is_null(sets)) {
     return acc;
@@ -2590,6 +2689,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Associated-type equality of a pack (Section 4.4): every binding of the spec equals the impl's own.
+// local
 [[nodiscard]] AlVal xa_trdyn_chk_pack_binds(auto binds, auto tlow, auto c, auto tdisp, auto cshow, auto spec, auto ctx) {
   if (al_is_null(binds)) {
     return true;
@@ -2626,6 +2726,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Binding of an associated type at receiver `c` that no concrete `ab:` record holds directly (a parameterized
 /// impl's binding, or one an object-safe supertrait's impl makes): the projection `(A c)` normalized through
 /// every impl, as `(name . type)`, or nil when no impl selects it.
+// local
 [[nodiscard]] AlVal xa_trdyn_proj_bind(auto aname, auto c, auto ctx) {
   const auto proj = al_list(al_sym(aname), c);
   const auto nt = al_if(al_truthy(xa_trat_proj_p(proj, ctx)), [&]() { return xa_trat_normalize(proj, ctx, nullptr); }, [&]() { return proj; });
@@ -2640,6 +2741,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
 /// `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
 /// `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+// local
 [[nodiscard]] AlVal xa_trdyn_thunk_name(auto nm, auto tlow, auto comp, auto m) {
   const auto tail = al_cat(xa_tr_zenc(tlow), al_cat("_", al_cat(xa_tr_zenc(comp), al_cat("_", xa_tr_zenc(xa_tr_base_name(m))))));
   if (al_equal(nm, xa_trdyn_nom_name(tlow, nullptr))) {
@@ -2650,6 +2752,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Typed thunk parameters `((p1 A1) ...)`.
+// local
 [[nodiscard]] AlVal xa_trdyn_thunk_ps(auto tys, auto i, auto acc) {
   if (al_is_null(tys)) {
     return al_reverse(acc);
@@ -2850,6 +2953,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
+// local
 [[nodiscard]] AlVal xa_trdyn_free_impls_p(auto tls, auto head, auto ctx) {
   if (al_is_null(tls)) {
     return true;
@@ -2870,6 +2974,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
+// local
 [[nodiscard]] AlVal xa_trdyn_cps_free_p(auto cps) {
   if (al_is_null(cps)) {
     return true;
@@ -2883,11 +2988,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
 /// replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
 /// own header parameters instead of fixing them, and its name differs from every concrete instance.
+// local
 [[nodiscard]] AlVal xa_trdyn_mark(auto c) {
   return al_cons(al_head(c), xa_trdyn_marks(al_tail(c), nullptr));
 }
 
 /// One `__xat_any` marker per element of a list.
+// local
 [[nodiscard]] AlVal xa_trdyn_marks(auto xs, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return acc;
@@ -2897,11 +3004,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a type is the `__xat_any` marker.
+// local
 [[nodiscard]] AlVal xa_trdyn_mark_p(auto x) {
   return (al_is_sym(x) && (!al_is_null(x)) && al_equal(al_string_downcase(al_str(x)), "__xat_any"));
 }
 
 /// The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
+// local
 [[nodiscard]] AlVal xa_trdyn_unmark(auto c) {
   if (al_is_pair(c) &&
     al_truthy(xa_asm_proper_list_p(c)) &&
@@ -2913,6 +3022,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a list holds a `__xat_any` marker.
+// local
 [[nodiscard]] AlVal xa_trdyn_some_mark_p(auto xs) {
   if (al_is_null(al_is_pair(xs))) {
     return nullptr;
@@ -2924,6 +3034,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Each marker of a list replaced by `any`.
+// local
 [[nodiscard]] AlVal xa_trdyn_unmarks(auto xs, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return al_reverse(acc);
@@ -2988,6 +3099,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// The concrete-receiver half of `xa-trdyn-rw-pack`.
+// local
 [[nodiscard]] AlVal xa_trdyn_rw_pack_c(auto nt, auto nm, auto info, auto tlow, auto tdisp, auto e, auto c, auto ctx, auto st) {
   const auto cshow = xa_tr_ty_show(xa_trdyn_unmark(c));
   const auto spec = al_sub(xa_trdyn_show(nt, ctx), int64_t{1}, (al_len(xa_trdyn_show(nt, ctx)) - int64_t{1}));
@@ -3038,6 +3150,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Index of a method in a slot order, or -1.
+// local
 [[nodiscard]] AlVal xa_trdyn_slot_of(auto m, auto order, auto i) {
   if (al_is_null(order)) {
     return int64_t{-1};
@@ -3065,6 +3178,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
 /// sibling's transported template still spells in source form.
+// local
 [[nodiscard]] AlVal xa_trdyn_nominal(auto x, auto ctx) {
   if (!al_is_null(xa_trdyn_ty_name(x))) {
     return xa_trdyn_unref(x);
@@ -3204,6 +3318,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Lowercase kind of a marker spec (`"__xa_dynm"`, ...).
+// local
 [[nodiscard]] AlVal xa_trdyn_mkind(auto spec) {
   return al_string_downcase(al_str(al_head(spec)));
 }
@@ -3232,6 +3347,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Checker raw-type evaluation of a quoted type.
+// local
 [[nodiscard]] AlVal xa_trdyn_raw(auto rawt, auto state) {
   return xa_gtyp_raw_eval(rawt, al_at_c<7>(state), al_at_c<3>(state), nullptr);
 }
@@ -3311,6 +3427,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
 /// variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
 /// so a marker on anything else keeps the call's own type and the ordinary checks apply.
+// local
 [[nodiscard]] AlVal xa_trdyn_eval_null(auto spec, auto rhs, auto env, auto kstk, auto state, auto dyn) {
   const auto r = xa_gtyp_eval(rhs, env, nullptr, state, dyn);
   const auto dt = xa_trdyn_raw(al_nth(int64_t{1}, spec), state);
@@ -3391,6 +3508,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
+// local
 [[nodiscard]] AlVal xa_trdyn_null_xctor_p(auto nm, auto tname, auto st0) {
   const auto k = xa_sb_get_val(al_cat(" ?xnull:", al_string_downcase(nm)), st0);
   return (al_is_int(k) &&
@@ -3398,6 +3516,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
+// local
 [[nodiscard]] AlVal xa_trdyn_null_ctor_p(auto frec, auto tname, auto st0) {
   const auto b = [&]() -> AlVal {
     if (al_is_pair(frec) &&
@@ -3422,6 +3541,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Checks a marker's receiver expression against the type the marker records, like an argument against a
 /// parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
+// local
 [[nodiscard]] AlVal xa_trdyn_chk_recv(auto e, auto exp_, auto env, auto state, auto dyn) {
   const auto r = xa_gtyp_eval(e, env, nullptr, state, dyn);
   const auto ur = xa_gtyp_unify_one(al_head(r), exp_, al_tail(r));
@@ -3451,6 +3571,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 
 /// Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
 /// `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+// local
 [[nodiscard]] AlVal xa_trdyn_cty_find(auto stk, auto n) {
   if (al_is_null(stk) || (n > int64_t{256})) {
     return nullptr;
@@ -3541,6 +3662,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Opacity check of argument positions `i` up to (not including) `lim`.
+// local
 [[nodiscard]] AlVal xa_trdyn_opaque_args(auto hn, auto vals, auto state, auto dyn, auto i, auto lim) {
   if (al_is_null(al_is_pair(vals)) || (i >= lim)) {
     return true;
@@ -3551,6 +3673,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Opacity check of the key positions (even indices) of a `map` literal.
+// local
 [[nodiscard]] AlVal xa_trdyn_opaque_keys(auto hn, auto vals, auto state, auto dyn) {
   if (al_is_null(al_is_pair(vals))) {
     return true;
@@ -3620,6 +3743,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Registers the metadata-only struct of each spec's nominal unless the module's type table already has it.
+// local
 [[nodiscard]] AlVal xa_trdyn_reg_structs(auto specs, auto ctx, auto mod) {
   if (al_is_null(specs)) {
     return mod;
@@ -3659,6 +3783,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Names of the dyn metadata structs a form list already declares, as an AVL set.
+// local
 [[nodiscard]] AlVal xa_trdyn_declared(auto forms, auto acc) {
   if (al_is_null(al_is_pair(forms))) {
     return acc;
@@ -3695,6 +3820,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// `xa-trdyn-canon` over each element of a list.
+// local
 [[nodiscard]] AlVal xa_trdyn_canon_elems(auto xs, auto acc) {
   if (al_is_pair(xs)) {
     return xa_trdyn_canon_elems(al_tail(xs), al_cons(xa_trdyn_canon1(al_head(xs)), acc));
@@ -3704,11 +3830,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 }
 
 /// Indirection keeping `xa-trdyn-canon` free of non-tail direct self-recursion.
+// local
 [[nodiscard]] AlVal xa_trdyn_canon1(auto x) {
   return xa_trdyn_canon(x);
 }
 
 /// Normal-form effect arguments of a dyn spec (bindings kept as written).
+// local
 [[nodiscard]] AlVal xa_trdyn_canon_args(auto xs, auto acc) {
   if (al_is_null(al_is_pair(xs))) {
     return al_reverse(acc);

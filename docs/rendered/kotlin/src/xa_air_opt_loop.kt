@@ -106,7 +106,7 @@ fun xaAirOptLoopFreshBlk(base: Any?, sfx: Any?, n: Long, blkidx: Any?, taken: An
 }
 
 // Number of code-emitting instructions (free re-tags and constants excluded) of the blocks `bids`.
-fun xaAirOptLoopNinsts(bids: Any?, blocks: Any?, acc: Long): Any? {
+private fun xaAirOptLoopNinsts(bids: Any?, blocks: Any?, acc: Long): Any? {
     if (bids == null) {
         return acc
     } else {
@@ -116,7 +116,7 @@ fun xaAirOptLoopNinsts(bids: Any?, blocks: Any?, acc: Long): Any? {
 }
 
 // Adds the code-emitting instructions of insts[i..n) to a count.
-fun xaAirOptLoopNcost(insts: Any?, i: Long, n: Long, acc: Long): Any? {
+private fun xaAirOptLoopNcost(insts: Any?, i: Long, n: Long, acc: Long): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -130,7 +130,7 @@ fun xaAirOptLoopNcost(insts: Any?, i: Long, n: Long, acc: Long): Any? {
 }
 
 // Facts of a fact list without `len-of` entries (which would name values of another scope).
-fun xaAirOptLoopLocalFacts(facts: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopLocalFacts(facts: Any?, acc: Any?): Any? {
     when {
         facts == null -> {
             return reverse(acc)
@@ -145,7 +145,7 @@ fun xaAirOptLoopLocalFacts(facts: Any?, acc: Any?): Any? {
 }
 
 // Block references of a terminator operand list (`blk-ref` operands and `sw-arm` targets), in order.
-fun xaAirOptLoopRefs(args: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopRefs(args: Any?, acc: Any?): Any? {
     if (args == null) {
         return reverse(acc)
     } else {
@@ -178,7 +178,7 @@ fun xaAirOptLoopBlkRefs(blk: Any?): Any? {
 }
 
 // Block references among `refs` that target block `name`.
-fun xaAirOptLoopRefsTo(refs: Any?, name: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopRefsTo(refs: Any?, name: Any?, acc: Any?): Any? {
     when {
         refs == null -> {
             return reverse(acc)
@@ -204,13 +204,13 @@ fun xaAirOptLoopEdgeArgs(blk: Any?, name: Any?): Any? {
 
 // Rewrites one block reference: its target renamed through `bmap`, and `extra` appended to its arguments when it
 // targets `ext-name`.
-fun xaAirOptLoopRtRef(r: Any?, bmap: Any?, extName: Any?, extra: Any?): Any? {
+private fun xaAirOptLoopRtRef(r: Any?, bmap: Any?, extName: Any?, extra: Any?): Any? {
     val args = if (nth(1L, r) == extName) append(nth(2L, r), extra) else nth(2L, r)
     return listOf("blk-ref", if (bmap.containsKey(nth(1L, r))) bmap[nth(1L, r)] else nth(1L, r), args)
 }
 
 // Rewrites the block references of a terminator operand list (see xa-air-opt-loop-rt-ref).
-fun xaAirOptLoopRtArgs(args: Any?, bmap: Any?, extName: Any?, extra: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopRtArgs(args: Any?, bmap: Any?, extName: Any?, extra: Any?, acc: Any?): Any? {
     if (args == null) {
         return reverse(acc)
     } else {
@@ -233,7 +233,7 @@ fun xaAirOptLoopRtArgs(args: Any?, bmap: Any?, extName: Any?, extra: Any?, acc: 
 }
 
 // Terminator with its targets renamed through `bmap` and `extra` arguments appended on the edge to `ext-name`.
-fun xaAirOptLoopRtTerm(term: Any?, bmap: Any?, extName: Any?, extra: Any?): Any? {
+private fun xaAirOptLoopRtTerm(term: Any?, bmap: Any?, extName: Any?, extra: Any?): Any? {
     if (term == null) {
         return term
     } else {
@@ -247,7 +247,7 @@ fun xaAirOptLoopRtTerm(term: Any?, bmap: Any?, extName: Any?, extra: Any?): Any?
 }
 
 // Block with a replaced instruction vector and terminator.
-fun xaAirOptLoopWith(blk: Any?, insts: Any?, term: Any?): Any? {
+private fun xaAirOptLoopWith(blk: Any?, insts: Any?, term: Any?): Any? {
     return xaAirMkBlk(
         xaAirBlkId(blk),
         xaAirBlkName(blk),
@@ -291,7 +291,7 @@ fun xaAirOptLoopClosedP(bids: Any?, h: Any?, body: Any?, blocks: Any?, blkidx: A
 }
 
 // True when every block reference targets a body block.
-fun xaAirOptLoopRefsInP(refs: Any?, body: Any?, blkidx: Any?): Any? {
+private fun xaAirOptLoopRefsInP(refs: Any?, body: Any?, blkidx: Any?): Any? {
     when {
         refs == null -> {
             return true
@@ -391,7 +391,7 @@ fun xaAirOptLoopRecN(h: Any?, fx: Any?, lim: Long): Any? {
 }
 
 // Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
-fun xaAirOptLoopJoinInArgs(u: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopJoinInArgs(u: Any?, lp: Any?, fx: Any?): Any? {
     val site = if (xaAirOptLicmVarP(u) != null) xaAirOptLicmSite(nth(1L, u), fx[2], fx[0]) else null
     val m = if (pairp(site) && (nth(1L, site)) == null) nth(0L, site) else null
     val mb = if (numberp(m)) fx[0][m.toInt()] else null
@@ -416,7 +416,7 @@ fun xaAirOptLoopJoinInArgs(u: Any?, lp: Any?, fx: Any?): Any? {
 }
 
 // True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
-fun xaAirOptLoopInvWl(ws: Any?, want: Any?, lp: Any?, fx: Any?, seen: Any?, n: Long): Any? {
+private fun xaAirOptLoopInvWl(ws: Any?, want: Any?, lp: Any?, fx: Any?, seen: Any?, n: Long): Any? {
     when {
         ws == null -> {
             return true
@@ -450,7 +450,7 @@ fun xaAirOptLoopInvWl(ws: Any?, want: Any?, lp: Any?, fx: Any?, seen: Any?, n: L
 
 // True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
 // non-header body joins, as xa-air-opt-loop-fwd's merged latch).
-fun xaAirOptLoopInvParamP(vn: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopInvParamP(vn: Any?, lp: Any?, fx: Any?): Any? {
     val k = xaAirOptLoopParamIdx(xaAirBlkParams(fx[0][lp[0].toInt()]), vn, 0L)
     val la = if (k < 0L) null else nth(k, lp[6])
     val want = listOf("var", vn)
@@ -492,7 +492,7 @@ fun xaAirOptLoopEmit2(ms: Any?, b1: Any?, t1: Any?, b2: Any?, t2: Any?, op: Any?
 
 // True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
 // (off 6) whose kind V's facts prove.
-fun xaAirOptLoopLenLoadP(op: Any?, args: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopLenLoadP(op: Any?, args: Any?, fx: Any?): Any? {
     return (op == "l.load" &&
         xaListLen(args) == 3L &&
         pairp(nth(0L, args)) &&
@@ -508,7 +508,7 @@ fun xaAirOptLoopLenLoadP(op: Any?, args: Any?, fx: Any?): Any? {
 }
 
 // True when a fact list carries `(len-of V)` where V is a proven packed vector or string that is loop invariant.
-fun xaAirOptLoopLenFactP(facts: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopLenFactP(facts: Any?, lp: Any?, fx: Any?): Any? {
     when {
         facts == null -> {
             return null
@@ -532,7 +532,7 @@ fun xaAirOptLoopLenFactP(facts: Any?, lp: Any?, fx: Any?): Any? {
 // True when variable operand `n` of loop `lp` is the length word of a loop-invariant or length-stable
 // (xa-air-opt-loop-lenstable-p) packed vector or string (loaded or carrying a propagated `(len-of V)` fact), or that
 // word shifted left by 3 (the limit a raw tagged index is checked against).
-fun xaAirOptLoopLenOpndP(n: Any?, lp: Any?, fx: Any?, d: Long): Any? {
+private fun xaAirOptLoopLenOpndP(n: Any?, lp: Any?, fx: Any?, d: Long): Any? {
     val ni = xaAirOptLoopDef(nth(1L, n), fx)
     val nop = if (ni == null) "" else xaAirOptLicmOpstr(xaAirInstOp(ni))
     val nargs = if (ni == null) null else xaAirInstArgs(ni)
@@ -583,7 +583,7 @@ fun xaAirOptLoopMat(a: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Long): A
 
 // Variable case of xa-air-opt-loop-mat: outside values stay, invariant header parameters map through `am`, and pure
 // or length-word instructions of the body are re-emitted over materialized operands.
-fun xaAirOptLoopMatVar(vn: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Any?): Any? {
+private fun xaAirOptLoopMatVar(vn: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Any?): Any? {
     val site = xaAirOptLicmSite(vn, fx[2], fx[0])
     when {
         site == null -> {
@@ -607,7 +607,7 @@ fun xaAirOptLoopMatVar(vn: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Any?
 // True unless `(l.val.bits A)` reads a `val` not proven a non-pointer (by a fact or a dominating tag test) in a loop
 // with a safepoint (or an unknown or region op): the raw bits of a heap pointer taken at the loop entry go stale once
 // the loop moves the object, the rule LICM follows (xa-air-opt-licm-stable-p).
-fun xaAirOptLoopBitsOkP(op: Any?, args: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopBitsOkP(op: Any?, args: Any?, lp: Any?, fx: Any?): Any? {
     return (!(op == "l.val.bits") ||
         (pairp(args) &&
             xaAirOptLicmVarP(args.first) != null &&
@@ -630,7 +630,7 @@ fun xaAirOptLoopBitsOkP(op: Any?, args: Any?, lp: Any?, fx: Any?): Any? {
 // true arm: the true block is the header entered from outside only from the branch, or a block other than the entry
 // (whose implicit function-entry edge no predecessor list shows) that the branch alone enters and that dominates the
 // header. A then never moves, so its raw bits are stable across safepoints.
-fun xaAirOptLoopImmDomP(an: Any?, lp: Any?, fx: Any?, b: Long, n: Long): Any? {
+private fun xaAirOptLoopImmDomP(an: Any?, lp: Any?, fx: Any?, b: Long, n: Long): Any? {
     val d = xaSbGetVal(b, fx[5])
     val term = if (numberp(d) && !(d == b)) xaAirBlkTerm(fx[0][d.toInt()]) else null
     val args = if (term == null) null else xaAirTermArgs(term)
@@ -658,7 +658,7 @@ fun xaAirOptLoopImmDomP(an: Any?, lp: Any?, fx: Any?, b: Long, n: Long): Any? {
 }
 
 // True when operand `c` is `(l.eq (l.and (l.val.bits A) 7) k)` with k 0 or 7 and A the `val` named `an`.
-fun xaAirOptLoopTagTestP(c: Any?, an: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopTagTestP(c: Any?, an: Any?, fx: Any?): Any? {
     val ca = if (xaAirOptLoopDefOp(c, fx) == "l.eq") xaAirOptLoopDefArgs(c, fx) else null
     val k = xaAirOptLoopImm(nth(1L, ca))
     val m = if (xaAirOptLoopDefOp(nth(0L, ca), fx) == "l.and") xaAirOptLoopDefArgs(nth(0L, ca), fx) else null
@@ -670,7 +670,7 @@ fun xaAirOptLoopTagTestP(c: Any?, an: Any?, fx: Any?): Any? {
 // Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
 // bits only of a proven non-pointer). The length word of a vector length-equal to a length-stable header parameter
 // reads that parameter's entry operand (xa-air-opt-loop-stable-len-hp). Equal re-emitted instructions are shared.
-fun xaAirOptLoopMatIns(ins: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Any?): Any? {
+private fun xaAirOptLoopMatIns(ins: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Any?): Any? {
     val op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     val dsts = xaAirInstDsts(ins)
     val dty = if (pairp(dsts) && dsts.second == null) nth(1L, dsts.first) else null
@@ -699,7 +699,7 @@ fun xaAirOptLoopMatIns(ins: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Any
 }
 
 // Materializes an operand list: (operands . state), or nil when any operand varies.
-fun xaAirOptLoopMatArgs(args: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopMatArgs(args: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, d: Any?, acc: Any?): Any? {
     if (args == null) {
         return Pair(reverse(acc), ms)
     } else {
@@ -718,7 +718,7 @@ fun xaAirOptLoopInvP(a: Any?, lp: Any?, fx: Any?): Any? {
 }
 
 // Parameter map sending each header parameter to itself (for invariance probes).
-fun xaAirOptLoopIdentityAm(lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopIdentityAm(lp: Any?, fx: Any?): Any? {
     return xaAirVsumBindMap(
         xaAirBlkParams(fx[0][lp[0].toInt()]),
         xaAirSroaParamVars(xaAirBlkParams(fx[0][lp[0].toInt()]), null),
@@ -728,7 +728,7 @@ fun xaAirOptLoopIdentityAm(lp: Any?, fx: Any?): Any? {
 
 // Continue relation ("lt" "le" "gt" "ge" "ne") of a loop that stays on the true arm of a compare `op` (on its false arm
 // when `inv`), or nil.
-fun xaAirOptLoopRel(op: Any?, inv: Any?): Any? {
+private fun xaAirOptLoopRel(op: Any?, inv: Any?): Any? {
     when {
         op == "l.lt" -> {
             if (inv != null) {
@@ -779,7 +779,7 @@ fun xaAirOptLoopRel(op: Any?, inv: Any?): Any? {
 }
 
 // (Y . k) when operand `a` is `(l.add Y (i k))` (either order) with k in 1..2^20, else nil.
-fun xaAirOptLoopGoff(a: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopGoff(a: Any?, fx: Any?): Any? {
     val args = if (xaAirOptLoopDefOp(a, fx) == "l.add") xaAirOptLoopDefArgs(a, fx) else null
     val k0 = xaAirOptLoopImm(nth(1L, args))
     val k1 = xaAirOptLoopImm(nth(0L, args))
@@ -793,7 +793,7 @@ fun xaAirOptLoopGoff(a: Any?, fx: Any?): Any? {
 
 // (x l incl k eq) of continue relation `rel` over the compare operands (P Q): the loop runs while X + k < L (incl nil)
 // or X + k <= L (incl t), or while X != L (eq t), L invariant. Mode 0 accepts only the strict k = 0 forms.
-fun xaAirOptLoopGform(rel: Any?, ca: Any?, lp: Any?, fx: Any?, gm: Long): Any? {
+private fun xaAirOptLoopGform(rel: Any?, ca: Any?, lp: Any?, fx: Any?, gm: Long): Any? {
     val pq = (rel == "lt" || rel == "le")
     val ne = rel == "ne"
     val qi = xaAirOptLoopInvP(nth(1L, ca), lp, fx)
@@ -822,7 +822,7 @@ fun xaAirOptLoopGform(rel: Any?, ca: Any?, lp: Any?, fx: Any?, gm: Long): Any? {
 // satisfy the relation of xa-air-opt-loop-gform. inv-p marks continuing on the false arm: mode 0 accepts `l.lt X L`
 // or `l.gt L X`, or the inverted `l.ge X L` or `l.le L X` that `(if (>= i n) done ...)` lowers to; mode 1 adds
 // inclusive, offset (`(fx<= (fx+ i 4) n)`) and `l.eq`/`l.ne` guards. Else nil.
-fun xaAirOptLoopGuardAt(b: Any?, lp: Any?, fx: Any?, gm: Long): Any? {
+private fun xaAirOptLoopGuardAt(b: Any?, lp: Any?, fx: Any?, gm: Long): Any? {
     val term = xaAirBlkTerm(fx[0][b.toInt()])
     val args = if (term == null) null else xaAirTermArgs(term)
     if (!(term != null &&
@@ -870,7 +870,7 @@ fun xaAirOptLoopGuardAt(b: Any?, lp: Any?, fx: Any?, gm: Long): Any? {
 
 // Next block of the header's spine after body block `b` of loop `lp`: b ends in a branch with one arm outside the
 // body and the other entering a non-header block that b alone enters, which is returned; else nil.
-fun xaAirOptLoopSpineNext(b: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopSpineNext(b: Any?, lp: Any?, fx: Any?): Any? {
     val rs = xaAirOptLoopBlkRefs(fx[0][b.toInt()])
     val r1 = if (xaListLen(rs) == 2L) fx[1][nth(1L, nth(0L, rs))] else null
     val r2 = if (xaListLen(rs) == 2L) fx[1][nth(1L, nth(1L, rs))] else null
@@ -900,7 +900,7 @@ fun xaAirOptLoopSpineNext(b: Any?, lp: Any?, fx: Any?): Any? {
 // Guard of loop `lp` at block `b` (xa-air-opt-loop-guard-at) or, in mode 2, at a block of the header's spine
 // (xa-air-opt-loop-spine-next, at most 4 deep), a deeper ordered guard beating the first `l.ne` one (`best`): the body
 // past the guard is entered only through its continuing arm, and earlier spine exits just leave the loop sooner.
-fun xaAirOptLoopGuardSp(b: Any?, lp: Any?, fx: Any?, gm: Long, n: Long, best: Any?): Any? {
+private fun xaAirOptLoopGuardSp(b: Any?, lp: Any?, fx: Any?, gm: Long, n: Long, best: Any?): Any? {
     val g = xaAirOptLoopGuardAt(b, lp, fx, if (gm > 1L) 1L else gm)
     val nx = if (gm < 2L || n >= 4L) null else xaAirOptLoopSpineNext(b, lp, fx)
     when {
@@ -932,7 +932,7 @@ fun xaAirOptLoopXP(a: Any?, p: Any?, pval: Any?, fx: Any?): Any? {
 
 // Step c of `(l.add X (i c))` or `(l.add (i c) X)` over the IV value of `p`, or nil (c > 0, below 2^20, a
 // multiple of 8 when p is tagged).
-fun xaAirOptLoopAddStep(op: Any?, args: Any?, p: Any?, pval: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopAddStep(op: Any?, args: Any?, p: Any?, pval: Any?, fx: Any?): Any? {
     val c0 = if (xaListLen(args) == 2L) xaAirOptLoopImm(nth(1L, args)) else null
     val c1 = if (xaListLen(args) == 2L) xaAirOptLoopImm(nth(0L, args)) else null
     val c = run {
@@ -988,7 +988,7 @@ fun xaAirOptLoopPlainStep(u: Any?, p: Any?, pval: Any?, fx: Any?): Any? {
 
 // Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
 // operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
-fun xaAirOptLoopJoinIv(ws: Any?, p: Any?, pval: Any?, lp: Any?, fx: Any?, c: Any?, ovf: Any?, rs: Any?, seen: Any?, n: Long): Any? {
+private fun xaAirOptLoopJoinIv(ws: Any?, p: Any?, pval: Any?, lp: Any?, fx: Any?, c: Any?, ovf: Any?, rs: Any?, seen: Any?, n: Long): Any? {
     when {
         ws == null -> {
             if (numberp(c)) {
@@ -1051,7 +1051,7 @@ fun xaAirOptLoopJoinIv(ws: Any?, p: Any?, pval: Any?, lp: Any?, fx: Any?, c: Any
 
 // Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
 // `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
-fun xaAirOptLoopOvfEdge(q: Any?, mname: Any?, j: Any?, lp: Any?, p: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopOvfEdge(q: Any?, mname: Any?, j: Any?, lp: Any?, p: Any?, fx: Any?): Any? {
     val blocks = fx[0]
     val al = xaAirOptLoopEdgeArgs(blocks[q.toInt()], mname)
     val a = if (al == "no" || j >= xaListLen(al)) null else nth(j, al)
@@ -1081,7 +1081,7 @@ fun xaAirOptLoopOvfEdge(q: Any?, mname: Any?, j: Any?, lp: Any?, p: Any?, fx: An
 }
 
 // ('slow r flag) when block r ends in `br flag Q X` whose true arm is block q and false arm another block.
-fun xaAirOptLoopSlowEdge(q: Any?, r: Any?, blocks: Any?): Any? {
+private fun xaAirOptLoopSlowEdge(q: Any?, r: Any?, blocks: Any?): Any? {
     val term = xaAirBlkTerm(blocks[r.toInt()])
     val args = if (term == null) null else xaAirTermArgs(term)
     val qn = xaAirBlkName(blocks[q.toInt()])
@@ -1100,7 +1100,7 @@ fun xaAirOptLoopSlowEdge(q: Any?, r: Any?, blocks: Any?): Any? {
 }
 
 // Folds the edge classes of an overflow-merge latch value into (c flag slow-rs), or nil when inconsistent.
-fun xaAirOptLoopOvfFold(qs: Any?, mname: Any?, j: Any?, lp: Any?, p: Any?, fx: Any?, c: Any?, flag: Any?, rs: Any?): Any? {
+private fun xaAirOptLoopOvfFold(qs: Any?, mname: Any?, j: Any?, lp: Any?, p: Any?, fx: Any?, c: Any?, flag: Any?, rs: Any?): Any? {
     if (qs == null) {
         if (numberp(c) && flag != null) {
             return listOf(c, flag, rs)
@@ -1131,7 +1131,7 @@ fun xaAirOptLoopOvfFold(qs: Any?, mname: Any?, j: Any?, lp: Any?, p: Any?, fx: A
 }
 
 // Overflow-merge step (c slow-rs) of a tagged latch value `u` that is a body block parameter, or nil.
-fun xaAirOptLoopOvfStep(u: Any?, lp: Any?, p: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopOvfStep(u: Any?, lp: Any?, p: Any?, fx: Any?): Any? {
     val site = if (xaAirOptLicmVarP(u) != null) xaAirOptLicmSite(nth(1L, u), fx[2], fx[0]) else null
     val m = if (pairp(site) && (nth(1L, site)) == null) nth(0L, site) else null
     if (m == null || m == lp[0] || !lp[1].containsKey(m)) {
@@ -1157,7 +1157,7 @@ fun xaAirOptLoopIv(lp: Any?, fx: Any?): Any? {
 // Induction record of loop `lp` under guard mode `gm` (xa-air-opt-loop-guard-sp), or nil. A tagged IV must carry the
 // `fix` fact: its raw bits then never move under a GC, so every `(l.val.bits p)` agrees. inv-p marks an inverted
 // guard (exit on the true arm), gblk is the guard block; an `l.ne`/`l.eq` guard needs a power-of-two step.
-fun xaAirOptLoopIvX(lp: Any?, fx: Any?, gm: Long): Any? {
+private fun xaAirOptLoopIvX(lp: Any?, fx: Any?, gm: Long): Any? {
     val g = xaAirOptLoopGuardSp(lp[0], lp, fx, gm, 0L, null)
     val h = lp[0]
     val hps = xaAirBlkParams(fx[0][h.toInt()])
@@ -1278,7 +1278,7 @@ fun xaAirOptLoopNameVals(ds: Any?, fx: Any?, vmap: Any?, taken: Any?): Any? {
 }
 
 // Adds fresh names for the destinations of insts[i..n) to the value map: returns (vmap . taken).
-fun xaAirOptLoopNameInsts(insts: Any?, i: Long, n: Long, fx: Any?, vmap: Any?, taken: Any?): Any? {
+private fun xaAirOptLoopNameInsts(insts: Any?, i: Long, n: Long, fx: Any?, vmap: Any?, taken: Any?): Any? {
     if (i >= n) {
         return Pair(vmap, taken)
     } else {
@@ -1288,7 +1288,7 @@ fun xaAirOptLoopNameInsts(insts: Any?, i: Long, n: Long, fx: Any?, vmap: Any?, t
 }
 
 // Fresh block and value names for a clone of `blks` (block records): returns #(bmap vmap taken).
-fun xaAirOptLoopNameBlks(blks: Any?, fx: Any?, sfx: Any?, bmap: Any?, vmap: Any?, taken: Any?): Any? {
+private fun xaAirOptLoopNameBlks(blks: Any?, fx: Any?, sfx: Any?, bmap: Any?, vmap: Any?, taken: Any?): Any? {
     if (blks == null) {
         return listOf(bmap, vmap, taken)
     } else {
@@ -1338,7 +1338,7 @@ fun xaAirOptLoopRenParams(ps: Any?, vmap: Any?, acc: Any?): Any? {
 }
 
 // Instructions of a cloned block: operands substituted and destinations renamed.
-fun xaAirOptLoopRenInsts(insts: Any?, i: Long, n: Long, vmap: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopRenInsts(insts: Any?, i: Long, n: Long, vmap: Any?, acc: Any?): Any? {
     if (i >= n) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -1361,7 +1361,7 @@ fun xaAirOptLoopRenInsts(insts: Any?, i: Long, n: Long, vmap: Any?, acc: Any?): 
 }
 
 // Clone of one block under (bmap vmap): renamed parameters, instructions, edge arguments and in-loop targets.
-fun xaAirOptLoopCloneBlk(blk: Any?, bmap: Any?, vmap: Any?): Any? {
+private fun xaAirOptLoopCloneBlk(blk: Any?, bmap: Any?, vmap: Any?): Any? {
     val insts = xaAirBlkInsts(blk)
     return xaAirMkBlk(
         -1L,
@@ -1380,7 +1380,7 @@ fun xaAirOptLoopClone(blks: Any?, fx: Any?, sfx: Any?, taken: Any?): Any? {
 }
 
 // Tail-recursive list loop of xa-air-opt-loop-clone.
-fun xaAirOptLoopCloneList(blks: Any?, bmap: Any?, vmap: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopCloneList(blks: Any?, bmap: Any?, vmap: Any?, acc: Any?): Any? {
     if (blks == null) {
         return reverse(acc)
     } else {
@@ -1408,7 +1408,7 @@ fun xaAirOptLoopCurBlks(bids: Any?, rm: Any?, blocks: Any?, acc: Any?): Any? {
 }
 
 // Replaces, in a block list, the block named `name` by the block record `nblk`.
-fun xaAirOptLoopReplaceNamed(blks: Any?, name: Any?, nblk: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopReplaceNamed(blks: Any?, name: Any?, nblk: Any?, acc: Any?): Any? {
     when {
         blks == null -> {
             return reverse(acc)
@@ -1520,7 +1520,7 @@ fun xaAirOptLoopFold(op: Any?, cs: Any?, ms: Any?, fx: Any?): Any? {
 }
 
 // Map of every destination name of the instructions `insts`.
-fun xaAirOptLoopFoldDefs(insts: Any?, m: Any?): Any? {
+private fun xaAirOptLoopFoldDefs(insts: Any?, m: Any?): Any? {
     if (insts == null) {
         return m
     } else {
@@ -1529,7 +1529,7 @@ fun xaAirOptLoopFoldDefs(insts: Any?, m: Any?): Any? {
 }
 
 // Map of the variable operands of `cs` that `defs` defines (folded during the walk).
-fun xaAirOptLoopFoldPend(cs: Any?, defs: Any?, m: Any?): Any? {
+private fun xaAirOptLoopFoldPend(cs: Any?, defs: Any?, m: Any?): Any? {
     when {
         cs == null -> {
             return m
@@ -1545,7 +1545,7 @@ fun xaAirOptLoopFoldPend(cs: Any?, defs: Any?, m: Any?): Any? {
 
 // Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
 // (acc . state), acc nil before the first. Returns the pair.
-fun xaAirOptLoopFoldOuts(op: Any?, cs: Any?, defs: Any?, seen: Any?, s: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopFoldOuts(op: Any?, cs: Any?, defs: Any?, seen: Any?, s: Any?, fx: Any?): Any? {
     when {
         cs == null -> {
             return s
@@ -1568,7 +1568,7 @@ fun xaAirOptLoopFoldOuts(op: Any?, cs: Any?, defs: Any?, seen: Any?, s: Any?, fx
 }
 
 // Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state).
-fun xaAirOptLoopFoldOne(op: Any?, c: Any?, acc: Any?, ms: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopFoldOne(op: Any?, c: Any?, acc: Any?, ms: Any?, fx: Any?): Any? {
     val z = xaAirOptLoopEmit(ms, "lv_z", "i64", "l.zext", listOf(listOf("imm-type", "i64"), c), fx)
     if (acc == null) {
         return z
@@ -1586,7 +1586,7 @@ fun xaAirOptLoopFoldOne(op: Any?, c: Any?, acc: Any?, ms: Any?, fx: Any?): Any? 
 
 // Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
 // flag among its destinations is folded once. Returns (acc . state).
-fun xaAirOptLoopFoldWalk(op: Any?, insts: Any?, pend: Any?, acc: Any?, ms: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopFoldWalk(op: Any?, insts: Any?, pend: Any?, acc: Any?, ms: Any?, fx: Any?): Any? {
     if (insts == null) {
         return Pair(acc, ms)
     } else {
@@ -1603,7 +1603,7 @@ fun xaAirOptLoopFoldWalk(op: Any?, insts: Any?, pend: Any?, acc: Any?, ms: Any?,
 }
 
 // Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state).
-fun xaAirOptLoopFoldDsts(op: Any?, ds: Any?, pend: Any?, acc: Any?, ms: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopFoldDsts(op: Any?, ds: Any?, pend: Any?, acc: Any?, ms: Any?, fx: Any?): Any? {
     when {
         ds == null -> {
             return listOf(pend, acc, ms)
@@ -1633,7 +1633,7 @@ fun xaAirOptLoopAllLatchesInvP(latches: Any?, hname: Any?, pname: Any?, k: Long,
 }
 
 // Common variable name passed at parameter index `k` by all outside predecessors `outs` into `hname`, or nil.
-fun xaAirOptLoopOutsSameVar(outs: Any?, hname: Any?, k: Long, blocks: Any?, cur: Any?): Any? {
+private fun xaAirOptLoopOutsSameVar(outs: Any?, hname: Any?, k: Long, blocks: Any?, cur: Any?): Any? {
     if (outs == null) {
         return cur
     } else {
@@ -1648,7 +1648,7 @@ fun xaAirOptLoopOutsSameVar(outs: Any?, hname: Any?, k: Long, blocks: Any?, cur:
 }
 
 // Merges propagatable facts (`fix`, `kind`, and dominating `len-of`) from `src-facts` into `dst-facts`.
-fun xaAirOptLoopMergeFacts(srcFacts: Any?, dstFacts: Any?, pty: Any?, h: Any?, fx: Any?, changed: Any?): Any? {
+private fun xaAirOptLoopMergeFacts(srcFacts: Any?, dstFacts: Any?, pty: Any?, h: Any?, fx: Any?, changed: Any?): Any? {
     if (srcFacts == null) {
         return Pair(dstFacts, changed)
     } else {
@@ -1685,7 +1685,7 @@ fun xaAirOptLoopMergeFacts(srcFacts: Any?, dstFacts: Any?, pty: Any?, h: Any?, f
 }
 
 // Propagates invariant facts into the parameters of one loop header `h`: returns (new-params extra-fm changed-p).
-fun xaAirOptLoopPropParams(ps: Any?, k: Long, h: Any?, hname: Any?, latches: Any?, outs: Any?, fx: Any?, fm: Any?, acc: Any?, changed: Any?): Any? {
+private fun xaAirOptLoopPropParams(ps: Any?, k: Long, h: Any?, hname: Any?, latches: Any?, outs: Any?, fx: Any?, fm: Any?, acc: Any?, changed: Any?): Any? {
     if (ps == null) {
         return listOf(reverse(acc), fm, changed)
     } else {
@@ -1733,7 +1733,7 @@ fun xaAirOptLoopPropParams(ps: Any?, k: Long, h: Any?, hname: Any?, latches: Any
 }
 
 // Walks RPO headers (outer before inner) propagating invariant `kind`, `fix` and `len-of` facts across nested loops.
-fun xaAirOptLoopPropHdrs(rpo: Any?, fx: Any?, rm: Any?, fm: Any?, changed: Any?): Any? {
+private fun xaAirOptLoopPropHdrs(rpo: Any?, fx: Any?, rm: Any?, fm: Any?, changed: Any?): Any? {
     if (rpo == null) {
         return Pair(rm, changed)
     } else {
@@ -1783,7 +1783,7 @@ fun xaAirOptLoopPropHdrs(rpo: Any?, fx: Any?, rm: Any?, fm: Any?, changed: Any?)
 
 // Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
 // `fn`, given its already built (non-nil) function context `fx`.
-fun xaAirOptLoopPropFactsFx(fn: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopPropFactsFx(fn: Any?, fx: Any?): Any? {
     val r = xaAirOptLoopPropHdrs(fx[4], fx, emptyMap(), emptyMap(), null)
     if (!(r.second != null)) {
         return fn
@@ -1793,7 +1793,7 @@ fun xaAirOptLoopPropFactsFx(fn: Any?, fx: Any?): Any? {
 }
 
 // Rebuilds `fn` from `fx` with replaced blocks `rm`.
-fun xaAirOptOptRebuildOrNoop(fn: Any?, fx: Any?, rm: Any?): Any? {
+private fun xaAirOptOptRebuildOrNoop(fn: Any?, fx: Any?, rm: Any?): Any? {
     return xaAirOptRebuildFn(
         fn,
         xaAirListToVec(xaAirOptLoopBlkList(fx[0], 0L, fx[0].size, rm, null, null))
@@ -1821,7 +1821,7 @@ fun xaAirOptLoopInvI64P(k: Any?, lp: Any?, fx: Any?): Any? {
 
 // Linear form (s S ts c), S dropped when s = 0, or nil past the small ranges the dispatch assumes (|s|, |k| <= 2^20,
 // |c| <= 2^32, at most 4 terms).
-fun xaAirOptLoopLinMk(s: Long, sv: Any?, ts: Any?, c: Long): Any? {
+private fun xaAirOptLoopLinMk(s: Long, sv: Any?, ts: Any?, c: Long): Any? {
     if (s > 1048576L ||
         s < -1048576L ||
         c > 4294967296L ||
@@ -1835,7 +1835,7 @@ fun xaAirOptLoopLinMk(s: Long, sv: Any?, ts: Any?, c: Long): Any? {
 }
 
 // True when every term coefficient of `ts` lies in -2^20..2^20.
-fun xaAirOptLoopLinSmallP(ts: Any?): Any? {
+private fun xaAirOptLoopLinSmallP(ts: Any?): Any? {
     when {
         ts == null -> {
             return true
@@ -1850,7 +1850,7 @@ fun xaAirOptLoopLinSmallP(ts: Any?): Any? {
 }
 
 // Term list `ts` with `(k . a)` added: k joins the coefficient of an equal operand (a zero sum drops the term).
-fun xaAirOptLoopLinT1(ts: Any?, k: Long, a: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopLinT1(ts: Any?, k: Long, a: Any?, acc: Any?): Any? {
     when {
         ts == null -> {
             if (k == 0L) {
@@ -1872,7 +1872,7 @@ fun xaAirOptLoopLinT1(ts: Any?, k: Long, a: Any?, acc: Any?): Any? {
 }
 
 // Term list `ts` plus every term of `us` scaled by `k`.
-fun xaAirOptLoopLinTs(ts: Any?, us: Any?, k: Long): Any? {
+private fun xaAirOptLoopLinTs(ts: Any?, us: Any?, k: Long): Any? {
     if (us == null) {
         return ts
     } else {
@@ -1885,7 +1885,7 @@ fun xaAirOptLoopLinTs(ts: Any?, us: Any?, k: Long): Any? {
 }
 
 // Linear form l1 + k*l2 (|k| at most 2^20), or nil when either is nil or both scale the base by different strides.
-fun xaAirOptLoopLinAdd(l1: Any?, l2: Any?, k: Long): Any? {
+private fun xaAirOptLoopLinAdd(l1: Any?, l2: Any?, k: Long): Any? {
     if (l1 == null ||
         l2 == null ||
         (!(nth(0L, l1) == 0L) && !(nth(0L, l2) == 0L) && !(nth(1L, l1) == nth(1L, l2)))) {
@@ -1901,7 +1901,7 @@ fun xaAirOptLoopLinAdd(l1: Any?, l2: Any?, k: Long): Any? {
 }
 
 // Form (s y nil 0) when `l` is a pure multiple (s nil nil 0) of the base and `y` an invariant `i64` operand, else nil.
-fun xaAirOptLoopLinStr(l: Any?, y: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopLinStr(l: Any?, y: Any?, lp: Any?, fx: Any?): Any? {
     if (pairp(l) &&
         !(nth(0L, l) == 0L) &&
         (nth(1L, l)) == null &&
@@ -1917,7 +1917,7 @@ fun xaAirOptLoopLinStr(l: Any?, y: Any?, lp: Any?, fx: Any?): Any? {
 // Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
 // invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
 // disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
-fun xaAirOptLoopLin(a: Any?, b: Any?, lp: Any?, iv: Any?, fx: Any?, d: Long): Any? {
+private fun xaAirOptLoopLin(a: Any?, b: Any?, lp: Any?, iv: Any?, fx: Any?, d: Long): Any? {
     val op = xaAirOptLoopDefOp(a, fx)
     val args = xaAirOptLoopDefArgs(a, fx)
     val x = nth(0L, args)
@@ -1983,7 +1983,7 @@ fun xaAirOptLoopLin(a: Any?, b: Any?, lp: Any?, iv: Any?, fx: Any?, d: Long): An
 }
 
 // Linear form (xa-air-opt-loop-lin) of the subexpression `a` one level deeper.
-fun xaAirOptLoopLin1(a: Any?, b: Any?, lp: Any?, iv: Any?, fx: Any?, d: Long): Any? {
+private fun xaAirOptLoopLin1(a: Any?, b: Any?, lp: Any?, iv: Any?, fx: Any?, d: Long): Any? {
     return xaAirOptLoopLin(a, b, lp, iv, fx, d + 1L)
 }
 
@@ -2026,7 +2026,7 @@ fun xaAirOptLoopIdx(i: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
 // Bounds check `(bid cname n-opnd spec)` of body block `b`: it ends in `br (l.ult I N) ...` defined in b, with I an
 // index of spec xa-air-opt-loop-idx (not a negative constant, which always wraps from the end) and N an invariant
 // length operand; else nil.
-fun xaAirOptLoopCheck(b: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopCheck(b: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
     val term = xaAirBlkTerm(fx[0][b.toInt()])
     val args = if (term == null) null else xaAirTermArgs(term)
     val c = run {
@@ -2079,7 +2079,7 @@ fun xaAirOptLoopCheck(b: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
 // Bounds checks of the non-cold body blocks `bids` past the guard (dominated by its continuing arm, so the IV stays
 // below its limit there), at most 128. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
 // they never pollute the fast-path dispatch conjunction.
-fun xaAirOptLoopChecks(bids: Any?, lp: Any?, iv: Any?, fx: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopChecks(bids: Any?, lp: Any?, iv: Any?, fx: Any?, acc: Any?): Any? {
     when {
         (bids == null || xaListLen(acc) >= 128L) -> {
             return reverse(acc)
@@ -2120,7 +2120,7 @@ fun xaAirOptLoopOvf(op: Any?, a: Any?, b: Any?, st: Any?, fx: Any?): Any? {
 }
 
 // Adds one term holding when no overflow flag of the state's `bad` list is set: returns the state (nil stays nil).
-fun xaAirOptLoopNobad(st: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopNobad(st: Any?, fx: Any?): Any? {
     if (st == null || st[1] == null) {
         return st
     } else {
@@ -2133,7 +2133,7 @@ fun xaAirOptLoopNobad(st: Any?, fx: Any?): Any? {
 // Effective exclusive IV limit L': L, else L - k (+ 1 when inclusive), wrapping for the short-trip test; with `ck` it
 // and L + c are redone overflow-checked, so `X + k` never wraps below L' + c. A constant L' is folded only inside the
 // fixnum range the compiler computes in. Returns (limit . state), or nil for a BigInt L or an out-of-range constant.
-fun xaAirOptLoopLeff(iv: Any?, l: Any?, st: Any?, fx: Any?, ck: Any?): Any? {
+private fun xaAirOptLoopLeff(iv: Any?, l: Any?, st: Any?, fx: Any?, ck: Any?): Any? {
     val k = iv[14]
     val incl = iv[13]
     val lv = xaAirOptLoopImm(l)
@@ -2164,7 +2164,7 @@ fun xaAirOptLoopLeff(iv: Any?, l: Any?, st: Any?, fx: Any?, ck: Any?): Any? {
 }
 
 // `(op a b)` into the dispatch state: overflow-checked (xa-air-opt-loop-ovf) when `ck`, else wrapping.
-fun xaAirOptLoopOp2(ck: Any?, op: Any?, a: Any?, b: Any?, st: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopOp2(ck: Any?, op: Any?, a: Any?, b: Any?, st: Any?, fx: Any?): Any? {
     if (ck != null) {
         return xaAirOptLoopOvf(op + ".ovf", a, b, st, fx)
     } else {
@@ -2187,7 +2187,7 @@ fun xaAirOptLoopMatTs(ts: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, acc: Any
 }
 
 // Group list `gs` of (key cmin cmax) with the constant `c` joined to the group of `key` (a new one when absent).
-fun xaAirOptLoopGput(gs: Any?, key: Any?, c: Long, acc: Any?): Any? {
+private fun xaAirOptLoopGput(gs: Any?, key: Any?, c: Long, acc: Any?): Any? {
     when {
         gs == null -> {
             return reverse(Pair(listOf(key, c, c), acc))
@@ -2207,7 +2207,7 @@ fun xaAirOptLoopGput(gs: Any?, key: Any?, c: Long, acc: Any?): Any? {
 
 // Dispatch groups (key cmin cmax) of the checks `cks`: checks of one length N whose indices differ only in c share
 // the key (N base sar s S terms) of materialized operands. Returns (groups . ms), or nil.
-fun xaAirOptLoopGroups(cks: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopGroups(cks: Any?, lp: Any?, fx: Any?, am: Any?, ms: Any?, acc: Any?): Any? {
     if (cks == null) {
         return Pair(acc, ms)
     } else {
@@ -2292,7 +2292,7 @@ fun xaAirOptLoopGend(w: Any?, s: Long, tt: Any?, c: Long, sar: Any?, st: Any?, f
 // Dispatch terms of group `g` over the IV endpoints `ep` #(b0 xhi ulo uhi): S >= 0 for a stride S, lo = s*Wlo + T +
 // cmin >= 0 and hi = s*Whi + T + cmax < N (W the endpoints times S, swapped for s < 0; shifted right by 3 under sar),
 // exactly the conjunction of its checks. Returns the state, or nil for a negative constant endpoint.
-fun xaAirOptLoopGcond(g: Any?, ep: Any?, st: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopGcond(g: Any?, ep: Any?, st: Any?, fx: Any?): Any? {
     val key = nth(0L, g)
     val s = nth(3L, key)
     val sv = nth(4L, key)
@@ -2344,7 +2344,7 @@ fun xaAirOptLoopGcond(g: Any?, ep: Any?, st: Any?, fx: Any?): Any? {
 }
 
 // Dispatch terms of every group: returns the state or nil.
-fun xaAirOptLoopGconds(gs: Any?, ep: Any?, st: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopGconds(gs: Any?, ep: Any?, st: Any?, fx: Any?): Any? {
     if (gs == null || st == null) {
         return st
     } else {
@@ -2410,7 +2410,7 @@ private fun xaAirOptLoopSemitUrem(st: Any?, rd: Any?, c: Long, fx: Any?): Any? {
     return xaAirOptLoopSemit(qd.second, "lv_rm", "i64", "l.sub", listOf(rd, qd.first), fx)
 }
 
-fun xaAirOptLoopBceCondEx(cks: Any?, fcks: Any?, wf: Any?, lp: Any?, iv: Any?, fx: Any?, dk: Any?, trapOk: Any?): Any? {
+private fun xaAirOptLoopBceCondEx(cks: Any?, fcks: Any?, wf: Any?, lp: Any?, iv: Any?, fx: Any?, dk: Any?, trapOk: Any?): Any? {
     val am = dk[2]
     val pval = iv[2]
     val c = iv[5]
@@ -2631,7 +2631,7 @@ fun xaAirOptLoopDset(ds: Any?, m: Any?): Any? {
 }
 
 // Adds to `acc` (a set) the names of `defs` read by the operands, edge arguments or `len-of` facts in `ops`.
-fun xaAirOptLoopUsesOps(ops: Any?, defs: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopUsesOps(ops: Any?, defs: Any?, acc: Any?): Any? {
     if (ops == null) {
         return acc
     } else {
@@ -2657,7 +2657,7 @@ fun xaAirOptLoopUsesOps(ops: Any?, defs: Any?, acc: Any?): Any? {
 }
 
 // Adds the uses of `defs` by insts[i..n) to a set.
-fun xaAirOptLoopUsesInsts(insts: Any?, i: Long, n: Long, defs: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopUsesInsts(insts: Any?, i: Long, n: Long, defs: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -2705,7 +2705,7 @@ fun xaAirOptLoopOutUses(blocks: Any?, b: Long, nb: Long, body: Any?, defs: Any?,
 }
 
 // Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
-fun xaAirOptLoopUsesParams(ps: Any?, defs: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopUsesParams(ps: Any?, defs: Any?, acc: Any?): Any? {
     if (ps == null) {
         return acc
     } else {
@@ -2719,7 +2719,7 @@ fun xaAirOptLoopUsesParams(ps: Any?, defs: Any?, acc: Any?): Any? {
 
 // Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
 // values' types and their facts minus `len-of`.
-fun xaAirOptLoopExitParams(us: Any?, fx: Any?, taken: Any?, ps: Any?, subst: Any?): Any? {
+private fun xaAirOptLoopExitParams(us: Any?, fx: Any?, taken: Any?, ps: Any?, subst: Any?): Any? {
     if (us == null) {
         return listOf(reverse(ps), subst, taken)
     } else {
@@ -2737,7 +2737,7 @@ fun xaAirOptLoopExitParams(us: Any?, fx: Any?, taken: Any?, ps: Any?, subst: Any
 }
 
 // Rewrites every block outside the loop body through `subst`, into the replacement map.
-fun xaAirOptLoopSubstOut(blocks: Any?, b: Long, nb: Long, body: Any?, subst: Any?, rm: Any?): Any? {
+private fun xaAirOptLoopSubstOut(blocks: Any?, b: Long, nb: Long, body: Any?, subst: Any?, rm: Any?): Any? {
     if (b >= nb) {
         return rm
     } else {
@@ -2757,7 +2757,7 @@ fun xaAirOptLoopSubstOut(blocks: Any?, b: Long, nb: Long, body: Any?, subst: Any
 // Exit SSA repair for versioning region `rg` = (set . ids): loop values used outside it become new parameters of
 // dedicated exit blocks entered only from `rg` (single guard-only exit fast path, or disjoint multi-exit LCSSA).
 // Returns (replacements . taken), or 'no when exits share outside blocks or have outside predecessors.
-fun xaAirOptLoopLcssa(lp: Any?, iv: Any?, fx: Any?, rg: Any?, taken: Any?, multiOk: Any?): Any? {
+private fun xaAirOptLoopLcssa(lp: Any?, iv: Any?, fx: Any?, rg: Any?, taken: Any?, multiOk: Any?): Any? {
     val blocks = fx[0]
     val h = iv[12]
     val defs = xaAirOptLoopDefs(rg.second, blocks, emptyMap())
@@ -2983,7 +2983,7 @@ private fun xaAirOptLoopLcssaMulti(lp: Any?, fx: Any?, rg: Any?, defs: Any?, tak
 
 // True when every successor of the region blocks `bids` but the guard block `g` lies in the region `set` or is a
 // terminal block reading no region value `defs` (a shared trap, which both copies may then enter).
-fun xaAirOptLoopShutP(bids: Any?, g: Long, set: Any?, blocks: Any?, blkidx: Any?, defs: Any?): Any? {
+private fun xaAirOptLoopShutP(bids: Any?, g: Long, set: Any?, blocks: Any?, blkidx: Any?, defs: Any?): Any? {
     when {
         bids == null -> {
             return true
@@ -3005,7 +3005,7 @@ fun xaAirOptLoopShutP(bids: Any?, g: Long, set: Any?, blocks: Any?, blkidx: Any?
 }
 
 // Successor test of xa-air-opt-loop-shut-p over the block references `refs`.
-fun xaAirOptLoopShutRefsP(refs: Any?, set: Any?, blocks: Any?, blkidx: Any?, defs: Any?): Any? {
+private fun xaAirOptLoopShutRefsP(refs: Any?, set: Any?, blocks: Any?, blkidx: Any?, defs: Any?): Any? {
     val s = if (refs == null) null else blkidx[nth(1L, refs.first)]
     when {
         refs == null -> {
@@ -3024,7 +3024,7 @@ fun xaAirOptLoopShutRefsP(refs: Any?, set: Any?, blocks: Any?, blkidx: Any?, def
 }
 
 // Variable operands of a name list.
-fun xaAirOptLoopNameVars(ns: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopNameVars(ns: Any?, acc: Any?): Any? {
     if (ns == null) {
         return reverse(acc)
     } else {
@@ -3033,7 +3033,7 @@ fun xaAirOptLoopNameVars(ns: Any?, acc: Any?): Any? {
 }
 
 // True when every name is defined in a body block of loop `lp` that dominates block `g`.
-fun xaAirOptLoopAllInP(ns: Any?, g: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopAllInP(ns: Any?, g: Any?, lp: Any?, fx: Any?): Any? {
     val d = if (ns == null) null else xaAirOptLoopDblk(ns.first, fx)
     when {
         ns == null -> {
@@ -3096,13 +3096,13 @@ fun xaAirOptLoopCkBids(cks: Any?, acc: Any?): Any? {
 }
 
 // Loop BCE versioning of one canonical loop with at least one bounds check.
-fun xaAirOptLoopBce(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
+private fun xaAirOptLoopBce(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
     return xaAirOptLoopBceN(fn, fx, lp, iv, 1L)
 }
 
 // Loop BCE/FFI/writable versioning of one canonical loop with at least `mn` bounds/FFI/writable guards, or (when
 // `mn == 1`) any hoistable writable-setter plan (`wf`) even after `(len-is N)` folded away all bounds checks.
-fun xaAirOptLoopBceN(fn: Any?, fx: Any?, lp: Any?, iv: Any?, mn: Long): Any? {
+private fun xaAirOptLoopBceN(fn: Any?, fx: Any?, lp: Any?, iv: Any?, mn: Long): Any? {
     val cks = xaAirOptLoopChecks(lp[2], lp, iv, fx, null)
     val fcks = xaAirOptLoopFfiChecks(lp[2], lp, iv, fx, null)
     val nck = xaListLen(cks) + xaListLen(fcks)
@@ -3144,7 +3144,7 @@ fun xaAirOptLoopRegion(lp: Any?, fx: Any?): Any? {
 }
 
 // Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
-fun xaAirOptLoopDomtree(rpo: Any?, h: Any?, fx: Any?, set: Any?, rev: Any?, ni: Long): Any? {
+private fun xaAirOptLoopDomtree(rpo: Any?, h: Any?, fx: Any?, set: Any?, rev: Any?, ni: Long): Any? {
     when {
         (xaListLen(rev) > 40L || ni > 400L) -> {
             return null
@@ -3169,7 +3169,7 @@ fun xaAirOptLoopDomtree(rpo: Any?, h: Any?, fx: Any?, set: Any?, rev: Any?, ni: 
 }
 
 // Tail-recursive scan of xa-air-opt-loop-region over the body ids.
-fun xaAirOptLoopSinks(bids: Any?, lp: Any?, fx: Any?, set: Any?, rev: Any?, nrev: Long): Any? {
+private fun xaAirOptLoopSinks(bids: Any?, lp: Any?, fx: Any?, set: Any?, rev: Any?, nrev: Long): Any? {
     if (bids == null) {
         return Pair(set, reverse(rev))
     } else {
@@ -3180,7 +3180,7 @@ fun xaAirOptLoopSinks(bids: Any?, lp: Any?, fx: Any?, set: Any?, rev: Any?, nrev
 
 // Adds the terminal targets among `refs` whose predecessors all lie in the body to the region: returns `(set rev nrev)`.
 // A sink also reached from outside the body would stay reachable from the clone through that path.
-fun xaAirOptLoopSinksRefs(refs: Any?, lp: Any?, fx: Any?, set: Any?, rev: Any?, nrev: Long): Any? {
+private fun xaAirOptLoopSinksRefs(refs: Any?, lp: Any?, fx: Any?, set: Any?, rev: Any?, nrev: Long): Any? {
     if (refs == null) {
         return listOf(set, rev, nrev)
     } else {
@@ -3594,7 +3594,7 @@ fun xaAirOptLoopBceApply(fn: Any?, fx: Any?, lp: Any?, iv: Any?, cks: Any?, fcks
 
 // True when `rtn` names a packed setter routine (`rt_fbip_*_vec_set`, `rt_b_*_vec_set` of the five packed kinds): it
 // stores in place and returns its vector, returns a copy of the same length, or raises.
-fun xaAirOptLoopSetRtP(rtn: Any?): Any? {
+private fun xaAirOptLoopSetRtP(rtn: Any?): Any? {
     return (stringp(rtn) &&
         (rtn == "rt_fbip_i64_vec_set" ||
             rtn == "rt_fbip_f64_vec_set" ||
@@ -3630,7 +3630,7 @@ fun xaAirOptLoopInArgs(j: Long, preds: Any?, blocks: Any?, bname: Any?, acc: Any
 }
 
 // Operands whose length the value `vn` of loop `lp` has (see xa-air-opt-loop-leneq-p), or 'no.
-fun xaAirOptLoopLeneqSrcs(vn: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopLeneqSrcs(vn: Any?, lp: Any?, fx: Any?): Any? {
     val site = xaAirOptLicmSite(vn, fx[2], fx[0])
     val b = if (pairp(site)) nth(0L, site) else null
     val ins = if (pairp(site)) nth(1L, site) else null
@@ -3669,7 +3669,7 @@ fun xaAirOptLoopLeneqSrcs(vn: Any?, lp: Any?, fx: Any?): Any? {
 // True when every operand of the worklist `ws` has the length of header parameter `pn` on every path of one
 // iteration: `pn` itself, or a value all of whose sources (xa-air-opt-loop-leneq-srcs) do. `seen` skips values already
 // expanded; at most 256 values are examined.
-fun xaAirOptLoopLeneqP(ws: Any?, pn: Any?, lp: Any?, fx: Any?, seen: Any?, n: Long): Any? {
+private fun xaAirOptLoopLeneqP(ws: Any?, pn: Any?, lp: Any?, fx: Any?, seen: Any?, n: Long): Any? {
     when {
         ws == null -> {
             return true
@@ -3712,7 +3712,7 @@ fun xaAirOptLoopLenstableP(pn: Any?, lp: Any?, fx: Any?): Any? {
 // the word then materializes from P's entry. V is P or length-equal to it (xa-air-opt-loop-leneq-p), as a setter
 // chain's later updates are; every such value is a vector of P's packed kind (a setter returns its vector or a copy
 // of it, or raises), so offset 3 is its length word even when V itself carries no kind fact.
-fun xaAirOptLoopStableLenHp(op: Any?, args: Any?, lp: Any?, fx: Any?, am: Any?): Any? {
+private fun xaAirOptLoopStableLenHp(op: Any?, args: Any?, lp: Any?, fx: Any?, am: Any?): Any? {
     if (op == "l.load" &&
         xaListLen(args) == 3L &&
         pairp(nth(0L, args)) &&
@@ -3727,7 +3727,7 @@ fun xaAirOptLoopStableLenHp(op: Any?, args: Any?, lp: Any?, fx: Any?, am: Any?):
 }
 
 // First header parameter of `ps` that `am` covers, that is length-stable, and that operand `v` is length-equal to.
-fun xaAirOptLoopLenHp(ps: Any?, v: Any?, lp: Any?, fx: Any?, am: Any?): Any? {
+private fun xaAirOptLoopLenHp(ps: Any?, v: Any?, lp: Any?, fx: Any?, am: Any?): Any? {
     when {
         ps == null -> {
             return null
@@ -3747,7 +3747,7 @@ fun xaAirOptLoopLenHp(ps: Any?, v: Any?, lp: Any?, fx: Any?, am: Any?): Any? {
 }
 
 // Forcing map `m` with the check block H and the probe block W of every site forced to their pass arm (1).
-fun xaAirOptLoopFmapSites(sites: Any?, m: Any?): Any? {
+private fun xaAirOptLoopFmapSites(sites: Any?, m: Any?): Any? {
     if (sites == null) {
         return m
     } else {
@@ -3759,7 +3759,7 @@ fun xaAirOptLoopFmapSites(sites: Any?, m: Any?): Any? {
 }
 
 // Block ids of the block references `refs` pushed onto the worklist `wl`.
-fun xaAirOptLoopRefIds(refs: Any?, blkidx: Any?, wl: Any?): Any? {
+private fun xaAirOptLoopRefIds(refs: Any?, blkidx: Any?, wl: Any?): Any? {
     if (refs == null) {
         return wl
     } else {
@@ -3769,7 +3769,7 @@ fun xaAirOptLoopRefIds(refs: Any?, blkidx: Any?, wl: Any?): Any? {
 
 // Blocks of the body set `body` reachable from the worklist `wl` when each block of the forcing map `fm` follows only
 // the forced arm of its `br`: a set.
-fun xaAirOptLoopReach(wl: Any?, fm: Any?, blocks: Any?, blkidx: Any?, body: Any?, seen: Any?): Any? {
+private fun xaAirOptLoopReach(wl: Any?, fm: Any?, blocks: Any?, blkidx: Any?, body: Any?, seen: Any?): Any? {
     when {
         wl == null -> {
             return seen
@@ -3804,7 +3804,7 @@ fun xaAirOptLoopReach(wl: Any?, fm: Any?, blocks: Any?, blkidx: Any?, body: Any?
 }
 
 // True when every instruction of insts[i..n) keeps a pwf proof (xa-air-pwf-safe-inst-p).
-fun xaAirOptLoopSafeInstsP(insts: Any?, i: Long, n: Long): Any? {
+private fun xaAirOptLoopSafeInstsP(insts: Any?, i: Long, n: Long): Any? {
     when {
         i >= n -> {
             return true
@@ -3819,7 +3819,7 @@ fun xaAirOptLoopSafeInstsP(insts: Any?, i: Long, n: Long): Any? {
 }
 
 // True when every instruction of the blocks `ids` keeps a pwf proof.
-fun xaAirOptLoopSafeBlksP(ids: Any?, blocks: Any?): Any? {
+private fun xaAirOptLoopSafeBlksP(ids: Any?, blocks: Any?): Any? {
     when {
         ids == null -> {
             return true
@@ -3917,14 +3917,14 @@ private fun xaAirOptLoopIdentWl(ws: Any?, lp: Any?, fx: Any?, rs: Any?, seen: An
 }
 
 // Header parameter that the value `v` is on every path reachable under the forcing (the set `rs`), or nil.
-fun xaAirOptLoopIdent(v: Any?, lp: Any?, fx: Any?, rs: Any?, n: Long): Any? {
+private fun xaAirOptLoopIdent(v: Any?, lp: Any?, fx: Any?, rs: Any?, n: Long): Any? {
     n
     return xaAirOptLoopIdentWl(listOf(listOf("var", v)), lp, fx, rs, emptyMap(), null, 0L)
 }
 
 // Distinct container header parameters of `sites` (xa-air-opt-loop-ident under the reachable set `rs`) consed onto
 // `acc`, or 'no when some container is not one or its latch argument is not that very parameter.
-fun xaAirOptLoopWfHps(sites: Any?, lp: Any?, fx: Any?, rs: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopWfHps(sites: Any?, lp: Any?, fx: Any?, rs: Any?, acc: Any?): Any? {
     if (sites == null) {
         return acc
     } else {
@@ -3973,7 +3973,7 @@ fun xaAirOptLoopWfSites(bids: Any?, blocks: Any?, preds: Any?, defs: Any?, uses:
 
 // Map from each site's check block H to the length of its trailing single-use sandbox test (xa-air-pwf-sb-tail),
 // which the forced clone drops.
-fun xaAirOptLoopHdrop(sites: Any?, blocks: Any?, uses: Any?, m: Any?): Any? {
+private fun xaAirOptLoopHdrop(sites: Any?, blocks: Any?, uses: Any?, m: Any?): Any? {
     if (sites == null) {
         return m
     } else {
@@ -4098,7 +4098,7 @@ private fun xaAirOptLoopWrCondsRec(hps: Any?, am: Any?, ms: Any?, rterms: Any?, 
 }
 
 // Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
-fun xaAirOptLoopWrConds(hps: Any?, am: Any?, ms: Any?, terms: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopWrConds(hps: Any?, am: Any?, ms: Any?, terms: Any?, fx: Any?): Any? {
     val r = xaAirOptLoopWrCondsRec(hps, am, ms, null, null, fx)
     return Pair(xaAppendFast(terms, reverse(r.first)), r.second)
 }
@@ -4198,7 +4198,7 @@ fun xaAirOptLoopAttrAnyP(blocks: Any?, b: Long, nb: Long, key: Any?): Any? {
 
 // The blocks `b..nb-1` with every `lv-wdisp` dispatch `br c F S` replaced by an unmarked `jump S` that keeps its
 // parameters and instructions, as a list: LICM or GVN may have placed values there that the original loop uses.
-fun xaAirOptLoopUnforceBlks(blocks: Any?, b: Long, nb: Long, acc: Any?): Any? {
+private fun xaAirOptLoopUnforceBlks(blocks: Any?, b: Long, nb: Long, acc: Any?): Any? {
     if (b >= nb) {
         return reverse(acc)
     } else {
@@ -4231,7 +4231,7 @@ fun xaAirOptLoopUnforceBlks(blocks: Any?, b: Long, nb: Long, acc: Any?): Any? {
 }
 
 // Names of the `lv-wdisp` blocks of `b..nb-1` as a set.
-fun xaAirOptLoopWdispNames(blocks: Any?, b: Long, nb: Long, m: Any?): Any? {
+private fun xaAirOptLoopWdispNames(blocks: Any?, b: Long, nb: Long, m: Any?): Any? {
     when {
         b >= nb -> {
             return m
@@ -4247,7 +4247,7 @@ fun xaAirOptLoopWdispNames(blocks: Any?, b: Long, nb: Long, m: Any?): Any? {
 
 // True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
 // ownership probe or a CPU-feature query), so it can go once nothing uses that result.
-fun xaAirOptLoopDeadOpP(ins: Any?): Any? {
+private fun xaAirOptLoopDeadOpP(ins: Any?): Any? {
     val op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     val k = xaAirOptLicmOpClass(op)
     return (k == "pure" ||
@@ -4268,7 +4268,7 @@ fun xaAirOptLoopDeadOpP(ins: Any?): Any? {
 }
 
 // Use counts `uses` with one use of every variable operand of `args` taken back.
-fun xaAirOptLoopUnuse(args: Any?, uses: Any?): Any? {
+private fun xaAirOptLoopUnuse(args: Any?, uses: Any?): Any? {
     when {
         args == null -> {
             return uses
@@ -4289,7 +4289,7 @@ fun xaAirOptLoopUnuse(args: Any?, uses: Any?): Any? {
 // Instructions insts[0..i] of a revoked dispatch, scanned last to first, minus those whose single result has no use
 // left and whose op only computes it (xa-air-opt-loop-dead-op-p): the dispatch tests die with its branch, a value
 // the loop uses stays. Returns (kept instructions in order . uses).
-fun xaAirOptLoopDceInsts(insts: Any?, i: Long, uses: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopDceInsts(insts: Any?, i: Long, uses: Any?, acc: Any?): Any? {
     if (i < 0L) {
         return Pair(acc, uses)
     } else {
@@ -4356,7 +4356,7 @@ fun xaAirOptLoopUnforceFn(fn: Any?): Any? {
 }
 
 // Strength-reduction spec of `ins` for `mode` ('mul or 'shl), or nil: ('b K) for X*K / X<<s, ('s K) for (l.sar X 3)*K.
-fun xaAirOptLoopSrSpec(ins: Any?, lp: Any?, iv: Any?, fx: Any?, mode: Any?): Any? {
+private fun xaAirOptLoopSrSpec(ins: Any?, lp: Any?, iv: Any?, fx: Any?, mode: Any?): Any? {
     val op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     val args = xaAirInstArgs(ins)
     val ds = xaAirInstDsts(ins)
@@ -4387,7 +4387,7 @@ fun xaAirOptLoopSrSpec(ins: Any?, lp: Any?, iv: Any?, fx: Any?, mode: Any?): Any
 }
 
 // Multiplier spec of `x * k` (see xa-air-opt-loop-sr-spec), or nil.
-fun xaAirOptLoopSrMul(x: Any?, k: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopSrMul(x: Any?, k: Any?, lp: Any?, iv: Any?, fx: Any?): Any? {
     val pn = iv[1]
     val pval = iv[2]
     val kc = xaAirOptLoopImm(k)
@@ -4432,7 +4432,7 @@ fun xaAirOptLoopFixParamP(pn: Any?, lp: Any?, fx: Any?): Any? {
 }
 
 // Fused scan of strength-reduction candidates (dst-name spec) over non-cold-dominated blocks of `bids`, up to `lim`.
-fun xaAirOptLoopSrCands(bids: Any?, lp: Any?, iv: Any?, fx: Any?, lim: Long, mode: Any?, i: Long, insts: Any?, ni: Long, acc: Any?): Any? {
+private fun xaAirOptLoopSrCands(bids: Any?, lp: Any?, iv: Any?, fx: Any?, lim: Long, mode: Any?, i: Long, insts: Any?, ni: Long, acc: Any?): Any? {
     when {
         lim <= xaListLen(acc) -> {
             return acc
@@ -4470,7 +4470,7 @@ fun xaAirOptLoopSrCands(bids: Any?, lp: Any?, iv: Any?, fx: Any?, lim: Long, mod
 }
 
 // Emits entry value Q0 and step S of one candidate at the dispatch block: returns ((q0 s) . state).
-fun xaAirOptLoopSrInit(cand: Any?, b0: Any?, lp: Any?, iv: Any?, fx: Any?, am: Any?, ms: Any?): Any? {
+private fun xaAirOptLoopSrInit(cand: Any?, b0: Any?, lp: Any?, iv: Any?, fx: Any?, am: Any?, ms: Any?): Any? {
     val sp = nth(1L, cand)
     val k = nth(1L, sp)
     val c = iv[5]
@@ -4483,7 +4483,7 @@ fun xaAirOptLoopSrInit(cand: Any?, b0: Any?, lp: Any?, iv: Any?, fx: Any?, am: A
 }
 
 // Emits Q0 and S for every candidate: returns (((q0 s) ...) . state).
-fun xaAirOptLoopSrInits(cands: Any?, b0: Any?, lp: Any?, iv: Any?, fx: Any?, am: Any?, ms: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopSrInits(cands: Any?, b0: Any?, lp: Any?, iv: Any?, fx: Any?, am: Any?, ms: Any?, acc: Any?): Any? {
     if (cands == null) {
         return Pair(reverse(acc), ms)
     } else {
@@ -4520,7 +4520,7 @@ fun xaAirOptLoopSrNames(cands: Any?, qs: Any?, fx: Any?, taken: Any?, ps: Any?, 
 }
 
 // Removes instructions whose single destination is in `dead` from insts[i..n).
-fun xaAirOptLoopDrop(insts: Any?, i: Long, n: Long, dead: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopDrop(insts: Any?, i: Long, n: Long, dead: Any?, acc: Any?): Any? {
     if (i >= n) {
         return reverse(acc)
     } else {
@@ -4574,7 +4574,7 @@ fun xaAirOptLoopLsr(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
 }
 
 // Rewriting half of xa-air-opt-loop-lsr: adds Q header params and latch increments, drops candidates, substitutes uses.
-fun xaAirOptLoopLsrApply(fn: Any?, fx: Any?, lp: Any?, cands: Any?, dk: Any?, ir: Any?): Any? {
+private fun xaAirOptLoopLsrApply(fn: Any?, fx: Any?, lp: Any?, cands: Any?, dk: Any?, ir: Any?): Any? {
     val blocks = fx[0]
     val h = lp[0]
     val la = lp[3]
@@ -4612,7 +4612,7 @@ fun xaAirOptLoopLsrApply(fn: Any?, fx: Any?, lp: Any?, cands: Any?, dk: Any?, ir
 }
 
 // Entry values Q0 of the candidate inits.
-fun xaAirOptLoopQ0s(inits: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopQ0s(inits: Any?, acc: Any?): Any? {
     if (inits == null) {
         return reverse(acc)
     } else {
@@ -4621,7 +4621,7 @@ fun xaAirOptLoopQ0s(inits: Any?, acc: Any?): Any? {
 }
 
 // Set of candidate destination names.
-fun xaAirOptLoopCandSet(cands: Any?, m: Any?): Any? {
+private fun xaAirOptLoopCandSet(cands: Any?, m: Any?): Any? {
     if (cands == null) {
         return m
     } else {
@@ -4630,7 +4630,7 @@ fun xaAirOptLoopCandSet(cands: Any?, m: Any?): Any? {
 }
 
 // Drops the candidate instructions from every loop block into the replacement map (keeping prior replacements).
-fun xaAirOptLoopDropBlks(bids: Any?, blocks: Any?, dead: Any?, rm: Any?): Any? {
+private fun xaAirOptLoopDropBlks(bids: Any?, blocks: Any?, dead: Any?, rm: Any?): Any? {
     if (bids == null) {
         return rm
     } else {
@@ -4665,7 +4665,7 @@ fun xaAirOptLoopNoColdP(bids: Any?, blocks: Any?): Any? {
 }
 
 // Unroll factor of a canonical loop with induction record `iv`: 4, 2, or 0 when the loop is not a tiny pure loop.
-fun xaAirOptLoopFactor(lp: Any?, iv: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopFactor(lp: Any?, iv: Any?, fx: Any?): Any? {
     val blocks = fx[0]
     val bids = lp[2]
     val n = xaAirOptLoopNinsts(bids, blocks, 0L)
@@ -4679,7 +4679,7 @@ fun xaAirOptLoopFactor(lp: Any?, iv: Any?, fx: Any?): Any? {
 }
 
 // Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
-fun xaAirOptLoopCopies(blks: Any?, fx: Any?, f: Long, taken: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopCopies(blks: Any?, fx: Any?, f: Long, taken: Any?, acc: Any?): Any? {
     if (f <= 0L) {
         return Pair(reverse(acc), taken)
     } else {
@@ -4690,7 +4690,7 @@ fun xaAirOptLoopCopies(blks: Any?, fx: Any?, f: Long, taken: Any?, acc: Any?): A
 
 // Rewrites copy j of the unrolled body: its header ends in `br (l.lt X_j Lm) T_j H` for j = 0 and in a jump to T_j
 // otherwise, and its latch edge enters the header of the next copy (copy 0 after the last).
-fun xaAirOptLoopUnrollCopy(cl: Any?, nextHn: Any?, lp: Any?, iv: Any?, fx: Any?, lm: Any?, cu: Any?): Any? {
+private fun xaAirOptLoopUnrollCopy(cl: Any?, nextHn: Any?, lp: Any?, iv: Any?, fx: Any?, lm: Any?, cu: Any?): Any? {
     val bmap = cl[1]
     val vmap = cl[2]
     val hn = bmap[lp[5]]
@@ -4740,7 +4740,7 @@ fun xaAirOptLoopNoLh(attrs: Any?, acc: Any?): Any? {
 // Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
 // once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
 // without the mark leaves `blks` unchanged.
-fun xaAirOptLoopMoveTick(blks: Any?, hn: Any?, tn: Any?): Any? {
+private fun xaAirOptLoopMoveTick(blks: Any?, hn: Any?, tn: Any?): Any? {
     val hb = xaAirOptLoopFindNamed(blks, hn)
     val tb = xaAirOptLoopFindNamed(blks, tn)
     if (!((xaAirOptLicmTagP(xaAirBlkAttrs(hb), "loop-header")) != null)) {
@@ -4767,7 +4767,7 @@ fun xaAirOptLoopMoveTick(blks: Any?, hn: Any?, tn: Any?): Any? {
 }
 
 // Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.
-fun xaAirOptLoopUnrollHead(hb: Any?, tref: Any?, lp: Any?, iv: Any?, vmap: Any?, lm: Any?, cu: Any?): Any? {
+private fun xaAirOptLoopUnrollHead(hb: Any?, tref: Any?, lp: Any?, iv: Any?, vmap: Any?, lm: Any?, cu: Any?): Any? {
     val x = iv[3]
     val x0 = if (vmap.containsKey(nth(1L, x))) vmap[nth(1L, x)] else x
     val ci = xaAirMkInst(listOf(listOf(cu, "b1")), "l.lt", listOf(x0, lm), null, null, null)
@@ -4790,7 +4790,7 @@ fun xaAirOptLoopUnrollHead(hb: Any?, tref: Any?, lp: Any?, iv: Any?, vmap: Any?,
 
 // Rewrites every copy (j = 0..f-1, `hs` the headers from copy j on, `h0` the header of copy 0) and concatenates
 // their blocks.
-fun xaAirOptLoopUnrollAll(cls: Any?, hs: Any?, h0: Any?, lp: Any?, iv: Any?, fx: Any?, lm: Any?, cu: Any?, j: Long, acc: Any?): Any? {
+private fun xaAirOptLoopUnrollAll(cls: Any?, hs: Any?, h0: Any?, lp: Any?, iv: Any?, fx: Any?, lm: Any?, cu: Any?, j: Long, acc: Any?): Any? {
     if (cls == null) {
         return acc
     } else {
@@ -4811,7 +4811,7 @@ fun xaAirOptLoopUnrollAll(cls: Any?, hs: Any?, h0: Any?, lp: Any?, iv: Any?, fx:
 }
 
 // Copy header names of the clone list.
-fun xaAirOptLoopCopyHns(cls: Any?, hn: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopCopyHns(cls: Any?, hn: Any?, acc: Any?): Any? {
     if (cls == null) {
         return reverse(acc)
     } else {
@@ -4820,7 +4820,7 @@ fun xaAirOptLoopCopyHns(cls: Any?, hn: Any?, acc: Any?): Any? {
 }
 
 // Unrolling of one tiny canonical loop: returns (new-fn . header-names) or nil.
-fun xaAirOptLoopUnroll(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
+private fun xaAirOptLoopUnroll(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
     val f = xaAirOptLoopFactor(lp, iv, fx)
     val k = (f - 1L) * iv[5]
     if (f == 0L || k >= 1048576L) {
@@ -4839,7 +4839,7 @@ fun xaAirOptLoopUnroll(fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
 }
 
 // Rewriting half of xa-air-opt-loop-unroll: builds the copies, chains them, and dispatches on the wrap test.
-fun xaAirOptLoopUnrollApply(fn: Any?, fx: Any?, lp: Any?, iv: Any?, f: Any?, dk: Any?, lm: Any?, ok: Any?): Any? {
+private fun xaAirOptLoopUnrollApply(fn: Any?, fx: Any?, lp: Any?, iv: Any?, f: Any?, dk: Any?, lm: Any?, ok: Any?): Any? {
     val blocks = fx[0]
     val ms = ok.second
     val cp = xaAirOptLoopCopies(xaAirOptLoopCurBlks(lp[2], emptyMap(), blocks, null), fx, f, ms[1], null)
@@ -4859,7 +4859,7 @@ fun xaAirOptLoopUnrollApply(fn: Any?, fx: Any?, lp: Any?, iv: Any?, f: Any?, dk:
 
 // True when operand `a` (a variable, edge reference or switch arm, recursively) only reads values that dominate
 // position `i` of reachable block `b` (block parameters sit at position -1) and every edge matches its target's arity.
-fun xaAirOptLoopDomOpsP(ops: Any?, b: Any?, i: Long, fx: Any?): Any? {
+private fun xaAirOptLoopDomOpsP(ops: Any?, b: Any?, i: Long, fx: Any?): Any? {
     if (ops == null) {
         return true
     } else {
@@ -4886,7 +4886,7 @@ fun xaAirOptLoopDomOpsP(ops: Any?, b: Any?, i: Long, fx: Any?): Any? {
 }
 
 // True when block reference `r` names an existing block and passes one argument of the right type per parameter.
-fun xaAirOptLoopArityP(r: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopArityP(r: Any?, fx: Any?): Any? {
     val t0 = fx[1][nth(1L, r)]
     return (numberp(t0) &&
         xaListLen(nth(2L, r)) == xaListLen(xaAirBlkParams(fx[0][t0.toInt()])) &&
@@ -4894,7 +4894,7 @@ fun xaAirOptLoopArityP(r: Any?, fx: Any?): Any? {
 }
 
 // True when every variable edge argument has its target parameter's type (immediates are not checked).
-fun xaAirOptLoopArgTypesP(args: Any?, ps: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopArgTypesP(args: Any?, ps: Any?, fx: Any?): Any? {
     when {
         (args == null || ps == null) -> {
             return true
@@ -4910,7 +4910,7 @@ fun xaAirOptLoopArgTypesP(args: Any?, ps: Any?, fx: Any?): Any? {
 }
 
 // True when the value-table entry `e` of a used value defines it before position `i` of block `b` or in a dominator.
-fun xaAirOptLoopDomUseP(e: Any?, b: Any?, i: Long, fx: Any?): Any? {
+private fun xaAirOptLoopDomUseP(e: Any?, b: Any?, i: Long, fx: Any?): Any? {
     return (pairp(e) &&
         numberp(nth(3L, e)) &&
         numberp(nth(4L, e)) &&
@@ -4918,7 +4918,7 @@ fun xaAirOptLoopDomUseP(e: Any?, b: Any?, i: Long, fx: Any?): Any? {
 }
 
 // True when every instruction and the terminator of reachable block `b` read only dominating values.
-fun xaAirOptLoopDomInstsP(insts: Any?, i: Long, n: Long, b: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopDomInstsP(insts: Any?, i: Long, n: Long, b: Any?, fx: Any?): Any? {
     if (i >= n) {
         return true
     } else {
@@ -4928,7 +4928,7 @@ fun xaAirOptLoopDomInstsP(insts: Any?, i: Long, n: Long, b: Any?, fx: Any?): Any
 }
 
 // SSA safety net over the reachable blocks `rpo` of a rewritten function: every use is dominated by its definition.
-fun xaAirOptLoopSsaOkP(rpo: Any?, fx: Any?): Any? {
+private fun xaAirOptLoopSsaOkP(rpo: Any?, fx: Any?): Any? {
     if (rpo == null) {
         return true
     } else {
@@ -4952,7 +4952,7 @@ fun xaAirOptLoopFnOkP(fn: Any?): Any? {
 }
 
 // Applies transformation `kind` ('bce, 'lsr or 'unroll) to a canonical loop: (new-fn . header-names) or nil.
-fun xaAirOptLoopApply(kind: Any?, fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
+private fun xaAirOptLoopApply(kind: Any?, fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? {
     when {
         kind == "bce" -> {
             return xaAirOptLoopBce(fn, fx, lp, iv)
@@ -4967,7 +4967,7 @@ fun xaAirOptLoopApply(kind: Any?, fn: Any?, fx: Any?, lp: Any?, iv: Any?): Any? 
 }
 
 // Marks `kind` done for every header name.
-fun xaAirOptLoopMark(kind: Any?, names: Any?, done: Any?): Any? {
+private fun xaAirOptLoopMark(kind: Any?, names: Any?, done: Any?): Any? {
     if (names == null) {
         return done
     } else {
@@ -4984,7 +4984,7 @@ fun xaAirOptLoopCanonEntry(fn: Any?, fx: Any?): Any? {
 // Function `fn` with a fresh block O passing its parameters (copies of header h's, facts kept) on to h, entered instead
 // of h by the predecessors `ps`: the outside ones and all latches but one (that latch alone then closes an inner loop
 // nested in O's, as LLVM's loop-simplify separates nested loops), or every latch (O then is the only latch).
-fun xaAirOptLoopFwd(fn: Any?, fx: Any?, h: Long, ps: Any?): Any? {
+private fun xaAirOptLoopFwd(fn: Any?, fx: Any?, h: Long, ps: Any?): Any? {
     val blocks = fx[0]
     val hb = blocks[h.toInt()]
     val on = xaAirOptLoopFreshBlk(xaAirBlkName(hb), "_lo", 0L, fx[1], emptyMap())
@@ -5014,7 +5014,7 @@ fun xaAirOptLoopFwd(fn: Any?, fx: Any?, h: Long, ps: Any?): Any? {
 }
 
 // Replacement map retargeting, through `bm`, the edges of every block of `ps`.
-fun xaAirOptLoopFwdRm(ps: Any?, blocks: Any?, bm: Any?, rm: Any?): Any? {
+private fun xaAirOptLoopFwdRm(ps: Any?, blocks: Any?, bm: Any?, rm: Any?): Any? {
     if (ps == null) {
         return rm
     } else {
@@ -5028,7 +5028,7 @@ fun xaAirOptLoopFwdRm(ps: Any?, blocks: Any?, bm: Any?, rm: Any?): Any? {
 }
 
 // True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
-fun xaAirOptLoopReachesP(wl: Any?, tgt: Long, s1: Long, s2: Long, fx: Any?, seen: Any?): Any? {
+private fun xaAirOptLoopReachesP(wl: Any?, tgt: Long, s1: Long, s2: Long, fx: Any?, seen: Any?): Any? {
     if (wl == null) {
         return null
     } else {
@@ -5061,7 +5061,7 @@ fun xaAirOptLoopReachesP(wl: Any?, tgt: Long, s1: Long, s2: Long, fx: Any?, seen
 // (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
 // inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
 // `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
-fun xaAirOptLoopSepBce(cs: Any?, fn: Any?, fx: Any?, h: Long, mn: Long): Any? {
+private fun xaAirOptLoopSepBce(cs: Any?, fn: Any?, fx: Any?, h: Long, mn: Long): Any? {
     if (cs == null) {
         return null
     } else {
@@ -5084,7 +5084,7 @@ fun xaAirOptLoopSepBce(cs: Any?, fn: Any?, fx: Any?, h: Long, mn: Long): Any? {
 
 // Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
 // merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
-fun xaAirOptLoopSepSets(ls: Any?, fx: Any?, h: Long): Any? {
+private fun xaAirOptLoopSepSets(ls: Any?, fx: Any?, h: Long): Any? {
     return Pair(Pair(ls, null), run {
         if (pairp(ls.second.second)) {
             null
@@ -5100,7 +5100,7 @@ fun xaAirOptLoopSepSets(ls: Any?, fx: Any?, h: Long): Any? {
 }
 
 // Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
-fun xaAirOptLoopBySize(ls: Any?, fx: Any?, h: Long, acc: Any?): Any? {
+private fun xaAirOptLoopBySize(ls: Any?, fx: Any?, h: Long, acc: Any?): Any? {
     if (ls == null) {
         return xaAirOptLoopCkBids(acc, null)
     } else {
@@ -5114,7 +5114,7 @@ fun xaAirOptLoopBySize(ls: Any?, fx: Any?, h: Long, acc: Any?): Any? {
 }
 
 // List `ps` of (latch size) with `x` inserted before the first entry of a smaller size.
-fun xaAirOptLoopInsDesc(x: Any?, ps: Any?, acc: Any?): Any? {
+private fun xaAirOptLoopInsDesc(x: Any?, ps: Any?, acc: Any?): Any? {
     if (ps == null || nth(1L, x) > nth(1L, ps.first)) {
         return xaRevPrepend(acc, Pair(x, ps))
     } else {
@@ -5137,7 +5137,7 @@ private fun xaAirOptLoopWbceMulti(fn: Any?, fx: Any?, h: Long, ls: Any?): Any? {
 // Tries `kind` on the headers `hdrs` (inner loops first): returns (fn done real-p), or nil when no header is left.
 // BCE takes loops of up to 128 blocks and guards down the header's spine, 'mbce multi-latch loops (2 to 4 latches),
 // 'wbce IV-free writable-only loops; strength reduction takes mode-1 guards, unrolling only mode-0 ones.
-fun xaAirOptLoopTry(kind: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: Any?): Any? {
+private fun xaAirOptLoopTry(kind: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: Any?): Any? {
     if (hdrs == null) {
         return null
     } else {
@@ -5229,7 +5229,7 @@ fun xaAirOptLoopTry(kind: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: Any?): Any
 
 // Outcome of xa-air-opt-loop-try for the rewrite `r` (or nil) of loop `key`: (fn done t) when it keeps SSA dominance
 // (xa-air-opt-loop-fn-ok-p), else the search goes on past the loop.
-fun xaAirOptLoopTook(kind: Any?, r: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: Any?, key: Any?): Any? {
+private fun xaAirOptLoopTook(kind: Any?, r: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: Any?, key: Any?): Any? {
     if (r == null || !(xaAirOptLoopFnOkP(r.first) != null)) {
         return xaAirOptLoopTry(kind, hdrs.second, fn, fx, (done + (key to true)))
     } else {
@@ -5240,7 +5240,7 @@ fun xaAirOptLoopTook(kind: Any?, r: Any?, hdrs: Any?, fn: Any?, fx: Any?, done: 
 // Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
 // `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
 // phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
-fun xaAirOptLoopFcxC(fn: Any?, cache: Any?): Any? {
+private fun xaAirOptLoopFcxC(fn: Any?, cache: Any?): Any? {
     if (pairp(cache) && cache.first == fn) {
         return cache.second
     } else {
@@ -5358,7 +5358,7 @@ fun xaAirOptLoopFn(fn: Any?): Any? {
 }
 
 // Unwrap loop-invariant header params and single-predecessor block params to their canonical incoming operand (depth <= 8).
-fun xaAirOptLvMmtUnwrapInv(op: Any?, lp: Any?, fx: Any?, d: Long): Any? {
+private fun xaAirOptLvMmtUnwrapInv(op: Any?, lp: Any?, fx: Any?, d: Long): Any? {
     if (d >= 8L || !(xaAirOptLicmVarP(op) != null)) {
         return op
     } else {
@@ -5432,7 +5432,7 @@ fun xaAirOptLvMmtSelSameP(arg: Any?, c: Any?, lp: Any?, fx: Any?): Any? {
 }
 
 // Whether untagged `i64` operand `u` represents the same value as tagged `val` operand `v`.
-fun xaAirOptLvMmtValPairP(u: Any?, v: Any?, lp: Any?, fx: Any?): Any? {
+private fun xaAirOptLvMmtValPairP(u: Any?, v: Any?, lp: Any?, fx: Any?): Any? {
     when {
         (xaAirOptLoopDefOp(v, fx) == "l.fix.word" &&
             (xaAirOptLvMmtSelSameP(u, (xaAirOptLoopDefArgs(v, fx)).first, lp, fx)) != null) -> {

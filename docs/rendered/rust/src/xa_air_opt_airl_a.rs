@@ -1110,10 +1110,11 @@ pub fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, block
         let orig = al_vec_ref(insts, i);
         let ins = (if (subst.len() == 0) { orig } else { xa_air_opt_subst_inst(orig, subst) });
         let sub_chg = (!(al_eq(ins, orig)));
-        let dsts = xa_air_inst_dsts(ins);
-        let iop = xa_air_inst_op(ins);
-        let iargs = xa_air_inst_args(ins);
-        let d0 = (if pairp(dsts) { xa_air_v_dst_name(head(dsts)) } else { None });
+        let iv = vecp(ins);
+        let dsts = (if al_truthy(&(iv)) { ins[1] } else { nth(1, ins) });
+        let iop = (if al_truthy(&(iv)) { ins[2] } else { nth(2, ins) });
+        let iargs = (if al_truthy(&(iv)) { ins[3] } else { nth(3, ins) });
+        let d0 = (if pairp(dsts) { head(head(dsts)) } else { None });
         let fit61_m = nth(0, ext);
         let alloc_m = nth(1, ext);
         let fstore_m = nth(2, ext);
@@ -1136,9 +1137,9 @@ pub fn xa_air_opt_l_sr_insts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, block
                 chg,
                 iop,
                 iargs,
-                xa_air_inst_facts(ins),
-                xa_air_inst_src(ins),
-                xa_air_inst_attrs(ins),
+                (if al_truthy(&(iv)) { ins[4] } else { nth(4, ins) }),
+                (if al_truthy(&(iv)) { ins[5] } else { nth(5, ins) }),
+                (if al_truthy(&(iv)) { ins[6] } else { nth(6, ins) }),
                 ins,
                 sub_chg,
                 fit61_m,

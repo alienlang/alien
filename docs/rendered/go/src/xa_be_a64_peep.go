@@ -230,6 +230,7 @@ func xaBeA64FindF64PoolLbl(xs any, bits any, lim any) any {
 
 // Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
 // data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
+// local
 func xaBeA64EmitF64BitsFpr(bits any, freg any, tmp any, st any) any {
 	imm8 := xaBeA64FmovImm8(bits)
 	if alEqual(bits, 0) {
@@ -366,6 +367,7 @@ func xaBeA64NhrCallDeps(op any, args any, attrs any, deps any) any {
 }
 
 // Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
+// local
 func xaBeA64NhrInstDeps(insts any, i any, n any, deps any) any {
 	if ((deps == nil) || (i >= n)) {
 		return deps
@@ -390,6 +392,7 @@ func xaBeA64NhrInstDeps(insts any, i any, n any, deps any) any {
 }
 
 // Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
+// local
 func xaBeA64NhrBlkDeps(blocks any, i any, n any, deps any) any {
 	if ((deps == nil) || (i >= n)) {
 		return deps
@@ -425,12 +428,14 @@ func xaBeA64NhrBlkDeps(blocks any, i any, n any, deps any) any {
 }
 
 // Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
+// local
 func xaBeA64NhrFnDeps(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	return xaBeA64NhrBlkDeps(blocks, 0, xaAirVNblks(blocks), true)
 }
 
 // Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
+// local
 func xaBeA64NhrInit(funcs any, candidates any, edges any) any {
 	if (funcs == nil) {
 		return alCons(candidates, edges)
@@ -531,6 +536,7 @@ func xaBeA64NhrDemoteCall(mi any, ins any, op any, c0 any, nhrM any) any {
 }
 
 // True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
+// local
 func xaBeA64PeepCsetNeutralP(ins any, r any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
@@ -544,6 +550,7 @@ func xaBeA64PeepCsetNeutralP(ins any, r any) any {
 }
 
 // Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
+// local
 func xaBeA64PeepCsetSinkScan(xs any, r any, fuel any, midsRev any) any {
 	if (xs == nil) {
 		return nil
@@ -566,6 +573,7 @@ func xaBeA64PeepCsetSinkScan(xs any, r any, fuel any, midsRev any) any {
 }
 
 // Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
+// local
 func xaBeA64PeepPreLoop(xs any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
@@ -606,11 +614,13 @@ func xaBeA64PeepPre(ir any) any {
 }
 
 // True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
+// local
 func xaBeA64PeepFrameBaseP(b any) any {
 	return (alEqual(b, 29) || alEqual(b, 31))
 }
 
 // Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
+// local
 func xaBeA64PeepStLdRep(ins any, ins1 any) any {
 	op := alHead(ins)
 	op1 := alHead(ins1)
@@ -634,6 +644,7 @@ func xaBeA64PeepStLdRep(ins any, ins1 any) any {
 }
 
 // True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
+// local
 func xaBeA64PeepDeadMovP(ins any, ins1 any) any {
 	d := nth(1, ins)
 	s := nth(2, ins)
@@ -656,6 +667,7 @@ func xaBeA64PeepDeadMovP(ins any, ins1 any) any {
 }
 
 // Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead.
+// local
 func xaBeA64PeepCmp0Br(ins any, ins1 any, rest any, flagM any) any {
 	if (alEq(alHead(ins), alSym("cmp-i")) &&
 		alEqual(nth(2, ins), 0) &&
@@ -1262,6 +1274,7 @@ func xaBeA64PeepPostLoopEx(xs any, refM any, flagM any, backM any, x16OkP any, c
 }
 
 // True when `xs` holds any late branch, compare, bit-test, `adds`/`subs`, `mul-add`, or shift-ALU opportunity.
+// local
 func xaBeA64PeepHasCmp0BrP(xs any) any {
 	if ((xs == nil) || (alTail(xs) == nil)) {
 		return nil
@@ -1295,6 +1308,7 @@ func xaBeA64PeepHasCmp0BrP(xs any) any {
 }
 
 // True when `xs` holds a self/dead/foldable move, zero-store, retargetable op, `mul-add`, shift-ALU, or frame reload pair.
+// local
 func xaBeA64PeepHasMovStP(xs any) any {
 	if ((xs == nil) || (alTail(xs) == nil)) {
 		return nil
@@ -2282,6 +2296,7 @@ func xaBeA64OwnStep(in any, oin any, out any) any {
 // Input index of each output instruction xv[j, n) (input cursor `p`, `ni` input instructions), on `acc` reversed: the
 // object `eq` to it ahead of the cursor (128 ahead first, then the rest; the cursor moves past it), else behind the
 // cursor (code a pass moved up; the cursor stays), else -1 (a new object).
+// local
 func xaBeA64OwnMatch(xv any, j any, n any, iv any, p any, ni any, acc any) any {
 	if (j >= n) {
 		return reverse(acc)
@@ -2304,6 +2319,7 @@ func xaBeA64OwnMatch(xv any, j any, n any, iv any, p any, ni any, acc any) any {
 }
 
 // Set (map) of the input indices m[j, n) matched by some output instruction (kept or moved code).
+// local
 func xaBeA64OwnUsed(m any, j any, n any, acc any) any {
 	if (j >= n) {
 		return acc
@@ -2318,6 +2334,7 @@ func xaBeA64OwnUsed(m any, j any, n any, acc any) any {
 // `ov` the input owners; `pa` the input index of the last forward match; `used` the matched input indices), on `acc`
 // reversed. A run of new objects between forward matches `pa` and `qb` replaced the input instructions D of (pa, qb)
 // that no output instruction is (code the pass moved elsewhere is not replaced); xa-be-a64-own-new-run assigns them.
+// local
 func xaBeA64OwnRuns(m any, j any, n any, xv any, iv any, ov any, pa any, used any, acc any) any {
 	if (j >= n) {
 		return reverse(acc)
@@ -2373,6 +2390,7 @@ func xaBeA64OwnRuns(m any, j any, n any, xv any, iv any, ov any, pa any, used an
 // takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
 // instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
 // an owner).
+// local
 func xaBeA64OwnNewRun(xv any, j0 any, j any, e any, iv any, ov any, dv any, i any, one any, acc any, longP any) any {
 	if (j >= e) {
 		return acc
@@ -2448,6 +2466,7 @@ func xaBeA64OwnNewRun(xv any, j0 any, j any, e any, iv any, ov any, dv any, i an
 }
 
 // True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+// local
 func xaBeA64OwnAllLblsP(iv any, dv any, i any) any {
 	if (i >= alLen(dv)) {
 		return true
@@ -2460,6 +2479,7 @@ func xaBeA64OwnAllLblsP(iv any, dv any, i any) any {
 
 // Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
 // sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+// local
 func xaBeA64OwnBrOwner(iv any, ov any, dv any, po any) any {
 	pblk := func() any { if (vecp(po) && (!(alTruthy(alAt(po, 2)))) && (alAt(po, 0) >= 0)) { return alAt(po, 0) }; return -1 }()
 	same := func() any { if (pblk >= 0) { return xaBeA64OwnLastBrBlk(iv, ov, dv, alLen(dv), pblk) }; return nil }()
@@ -2471,6 +2491,7 @@ func xaBeA64OwnBrOwner(iv any, ov any, dv any, po any) any {
 }
 
 // Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+// local
 func xaBeA64OwnLastBrBlk(iv any, ov any, dv any, e any, blk any) any {
 	if (e <= 0) {
 		return nil
@@ -2489,6 +2510,7 @@ func xaBeA64OwnLastBrBlk(iv any, ov any, dv any, e any, blk any) any {
 }
 
 // Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+// local
 func xaBeA64OwnUniqBr(iv any, ov any, dv any, i any, n any, best any) any {
 	if (i >= n) {
 		return best
@@ -2511,6 +2533,7 @@ func xaBeA64OwnUniqBr(iv any, ov any, dv any, i any, n any, best any) any {
 }
 
 // True when every register name of `rs` is the scratch `x16` or `x17`.
+// local
 func xaBeA64EvScratchOnlyP(rs any) any {
 	if (rs == nil) {
 		return true
@@ -2522,6 +2545,7 @@ func xaBeA64EvScratchOnlyP(rs any) any {
 }
 
 // Number of the instructions of xv[j, e) with opcode `op`, plus `k`.
+// local
 func xaBeA64OwnOpCount(xv any, j any, e any, op any, k any) any {
 	if (j >= e) {
 		return k
@@ -2533,6 +2557,7 @@ func xaBeA64OwnOpCount(xv any, j any, e any, op any, k any) any {
 }
 
 // Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+// local
 func xaBeA64OwnTailCount(xv any, j any, e any, ins any, k any) any {
 	if (j >= e) {
 		return k
@@ -2546,6 +2571,7 @@ func xaBeA64OwnTailCount(xv any, j any, e any, ins any, k any) any {
 }
 
 // Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+// local
 func xaBeA64OwnImmCount(xv any, j any, e any, ins any, k any) any {
 	if (j >= e) {
 		return k
@@ -2559,6 +2585,7 @@ func xaBeA64OwnImmCount(xv any, j any, e any, ins any, k any) any {
 }
 
 // Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
+// local
 func xaBeA64OwnUnused(i any, lo any, used any, acc any) any {
 	if (i <= lo) {
 		return acc
@@ -2573,6 +2600,7 @@ func xaBeA64OwnUnused(i any, lo any, used any, acc any) any {
 // move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
 // tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
 // tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+// local
 func xaBeA64OwnSource(ins any, iv any, dv any, nth any, nt any, ni any) any {
 	ds := xaBeA64EvDstRegs(ins)
 	kw := func() any { if (ds == nil) { return -1 }; return xaBeA64OwnLastWrites(alHead(ds), iv, dv, alLen(dv)) }()
@@ -2648,6 +2676,7 @@ func xaBeA64OwnSource(ins any, iv any, dv any, nth any, nt any, ni any) any {
 }
 
 // Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+// local
 func xaBeA64OwnNthSameTail(ins any, iv any, dv any, i any, k any) any {
 	if ((k < 0) || (i >= alLen(dv))) {
 		return -1
@@ -2664,6 +2693,7 @@ func xaBeA64OwnNthSameTail(ins any, iv any, dv any, i any, k any) any {
 }
 
 // Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
+// local
 func xaBeA64OwnSameTail(ins any, iv any, dv any, e any) any {
 	if (e <= 0) {
 		return -1
@@ -2678,6 +2708,7 @@ func xaBeA64OwnSameTail(ins any, iv any, dv any, e any) any {
 }
 
 // Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+// local
 func xaBeA64OwnNthSameImm(ins any, iv any, dv any, i any, k any) any {
 	if ((k < 0) || (i >= alLen(dv))) {
 		return -1
@@ -2696,6 +2727,7 @@ func xaBeA64OwnNthSameImm(ins any, iv any, dv any, i any, k any) any {
 }
 
 // Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
+// local
 func xaBeA64OwnSameImm(ins any, iv any, dv any, e any) any {
 	if (e <= 0) {
 		return -1
@@ -2712,6 +2744,7 @@ func xaBeA64OwnSameImm(ins any, iv any, dv any, e any) any {
 }
 
 // Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
+// local
 func xaBeA64OwnNthOp(op any, iv any, dv any, i any, k any) any {
 	if (i >= alLen(dv)) {
 		return -1
@@ -2725,6 +2758,7 @@ func xaBeA64OwnNthOp(op any, iv any, dv any, i any, k any) any {
 }
 
 // Input index of the last of dv[0, e) with opcode `op`, or -1.
+// local
 func xaBeA64OwnLastOp(op any, iv any, dv any, e any) any {
 	if (e <= 0) {
 		return -1
@@ -2736,6 +2770,7 @@ func xaBeA64OwnLastOp(op any, iv any, dv any, e any) any {
 }
 
 // Input index of the last of dv[0, e) writing register `r`, or -1.
+// local
 func xaBeA64OwnLastWrites(r any, iv any, dv any, e any) any {
 	if (e <= 0) {
 		return -1
@@ -2748,6 +2783,7 @@ func xaBeA64OwnLastWrites(r any, iv any, dv any, e any) any {
 
 // Input index of the last non-move of dv[0, e) writing register `r`, or -1 (avoids attributing a fused ALU op to a
 // later deleted `mov-rr`/`fmov-dd` that reused `r`).
+// local
 func xaBeA64OwnLastNonmovWrites(r any, iv any, dv any, e any) any {
 	if (e <= 0) {
 		return -1
@@ -2763,6 +2799,7 @@ func xaBeA64OwnLastNonmovWrites(r any, iv any, dv any, e any) any {
 }
 
 // End of the run of -1 entries of m starting at j (below n).
+// local
 func xaBeA64OwnRunEnd(m any, j any, n any) any {
 	if ((j >= n) || (alAt(m, j) >= 0)) {
 		return j
@@ -2772,6 +2809,7 @@ func xaBeA64OwnRunEnd(m any, j any, n any) any {
 }
 
 // Input index of the first forward match (greater than `pa`) of m[j, n), else `ni`.
+// local
 func xaBeA64OwnNextFwd(m any, j any, n any, pa any, ni any) any {
 	if (j >= n) {
 		return ni
@@ -2783,6 +2821,7 @@ func xaBeA64OwnNextFwd(m any, j any, n any, pa any, ni any) any {
 }
 
 // `(list o)` when the owner of every input index dv[i, ..) is `equal` to `o`, else nil.
+// local
 func xaBeA64OwnUniq(ov any, dv any, i any, o any) any {
 	if (i >= alLen(dv)) {
 		return []any{o}
@@ -2840,6 +2879,7 @@ func xaBeA64EvPayload(evP any, irList any, cmod any, meta any, bind any) any {
 }
 
 // Index in ev[lo, hi) of the object `eq` to `ins`, or -1.
+// local
 func xaBeA64EvFind(ins any, ev any, lo any, hi any) any {
 	if (lo >= hi) {
 		return -1
@@ -2851,6 +2891,7 @@ func xaBeA64EvFind(ins any, ev any, lo any, hi any) any {
 }
 
 // True for an AArch64 MIR op whose operands are all registers and should not be matched by shrink-wrap prefix alignment.
+// local
 func xaBeA64EvRegOpP(op any) any {
 	return member(
 		op,
@@ -2886,6 +2927,7 @@ func xaBeA64EvRegOpP(op any) any {
 // of the start of the body, so each of its instructions takes the owner of the next emitted body instruction like it
 // (xa-be-a64-ev-same-op, from the first AIR-owned emitted instruction, 8 ahead at most; register moves, branches and
 // labels, which a pass may create or retarget, are left to the fill), unmatched ones nil.
+// local
 func xaBeA64EvSwPrefix(v any, os any, ev any, evo any) any {
 	pp := xaBeA64CspEvPush(v, 0, alLen(v))
 	b0 := xaBeA64EvFirstOwned(evo, 0, alLen(evo))
@@ -2898,6 +2940,7 @@ func xaBeA64EvSwPrefix(v any, os any, ev any, evo any) any {
 
 // True when v[i, e) holds a return, trap or call (then the first frame push is no shrink-wrapped prologue but a cold
 // bridge after a frameless body).
+// local
 func xaBeA64EvExitInP(v any, i any, e any) any {
 	if (i >= e) {
 		return nil
@@ -2909,6 +2952,7 @@ func xaBeA64EvExitInP(v any, i any, e any) any {
 }
 
 // Index of the first AIR-owned entry of evo[i, n), or -1.
+// local
 func xaBeA64EvFirstOwned(evo any, i any, n any) any {
 	if (i >= n) {
 		return -1
@@ -2920,6 +2964,7 @@ func xaBeA64EvFirstOwned(evo any, i any, n any) any {
 }
 
 // Loop of xa-be-a64-ev-sw-prefix over the owners `os` from final index `j` (prefix end `pp`, emitted cursor `c`).
+// local
 func xaBeA64EvSwLoop(v any, os any, ev any, evo any, j any, pp any, c any, acc any) any {
 	if (os == nil) {
 		return reverse(acc)
@@ -3074,6 +3119,7 @@ func xaBeA64EvSameOp(ins any, ev any, evo any, lo any, hi any) any {
 
 // Order key of an owner (`pos` maps a block id to its emitted position): 0 for the prologue, hot owners by (block
 // position, index), every cold owner after every hot one and a duplicate copy `K` keyed apart from them.
+// local
 func xaBeA64EvKey(o any, pos any) any {
 	if (!vecp(o)) {
 		return 0
@@ -3089,6 +3135,7 @@ func xaBeA64EvKey(o any, pos any) any {
 }
 
 // Hot order key of the position of owner `o` (xa-be-a64-ev-key of its main owner).
+// local
 func xaBeA64EvHotKey(o any, pos any) any {
 	return alWrap((alWrap((alWrap((xaAirIpaGetCnt(pos, alAt(o, 0)) + 1)) * 65536)) + alWrap((alAt(o, 1) + 1))))
 }
@@ -3097,6 +3144,7 @@ func xaBeA64EvHotKey(o any, pos any) any {
 // the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
 // instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
 // which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
+// local
 func xaBeA64EvFill(rv any, ri any, nx any, nl any, acc any) any {
 	if (rv == nil) {
 		return acc
@@ -3149,6 +3197,7 @@ func xaBeA64EvBrP(ins any) any {
 
 // Owners `os` of the final instructions `ir` where a cold run that does not begin with a label continues the previous
 // owner (`pv`): out-of-line code a pass placed right after its hot block belongs to that block's range, on `acc`.
+// local
 func xaBeA64EvColdLbl(ir any, os any, pv any, acc any) any {
 	if ((ir == nil) || (os == nil)) {
 		return reverse(acc)
@@ -3363,6 +3412,7 @@ func xaBeA64EvBrOwners(ir any, os any, m any) any {
 // Owner vector `ov` with every machine call that no AIR call of its owner matches moved to the nearest earlier AIR call
 // of the same block it matches, or (when a stray block stole the run after a previous block's label) to the nearest
 // matching AIR call at or after the immediately preceding run's owner, from index `j`.
+// local
 func xaBeA64EvCallOwn(v any, ov any, afn any, fnLblMap any, j any, n any) any {
 	if (j >= n) {
 		return ov
@@ -3432,6 +3482,7 @@ func xaBeA64EvCallOwn(v any, ov any, afn any, fnLblMap any, j any, n any) any {
 // If the run of `o` containing user or `rt_b_*` call `m` at `j` follows (within up to 2 preceding hot runs) a hot owner
 // `po` whose block has a matching AIR call at or after `(at po 1)`, return `(rs2 . (vec bid idx nil))` so re-owning
 // `[rs2 .. j]` keeps the block contiguous; else nil.
+// local
 func xaBeA64EvPrevBlkCall(ov any, j any, o any, afn any, m any, fnLblMap any) any {
 	if (alEq(alHead(m), alSym("bl")) &&
 		stringp(nth(1, m)) &&
@@ -3443,6 +3494,7 @@ func xaBeA64EvPrevBlkCall(ov any, j any, o any, afn any, m any, fnLblMap any) an
 }
 
 // Walk back up to `k` preceding runs from `rs` looking for a hot owner whose block has a matching AIR call.
+// local
 func xaBeA64EvPrevBlkCallK(ov any, rs any, afn any, m any, fnLblMap any, k any) any {
 	if ((rs <= 0) || (k <= 0)) {
 		return nil
@@ -3469,6 +3521,7 @@ func xaBeA64EvPrevBlkCallK(ov any, rs any, afn any, m any, fnLblMap any, k any) 
 }
 
 // `ov` with owner `nw` on every index in `[lo, hi]`.
+// local
 func xaBeA64EvReownRange(ov any, lo any, hi any, nw any) any {
 	if (lo > hi) {
 		return ov
@@ -3479,6 +3532,7 @@ func xaBeA64EvReownRange(ov any, lo any, hi any, nw any) any {
 
 // After re-owning v[lo, hi] to hot owner `nw`, re-own any cold trap stub whose entry label is targeted by a branch in
 // v[lo, hi] to `(vec (at nw 0) (at nw 1) t)` so the stub remains owned by its entering hot range.
+// local
 func xaBeA64EvReownStubs(v any, ov any, lo any, hi any, nw any, n any) any {
 	if (lo > hi) {
 		return ov
@@ -3496,6 +3550,7 @@ func xaBeA64EvReownStubs(v any, ov any, lo any, hi any, nw any, n any) any {
 }
 
 // If `(lbl tg)` at index `i` starts a cold run in `ov`, re-own that cold run to `cnw`.
+// local
 func xaBeA64EvReownStubLbl(v any, ov any, tg any, cnw any, i any, n any) any {
 	if (i >= n) {
 		return ov
@@ -3512,6 +3567,7 @@ func xaBeA64EvReownStubLbl(v any, ov any, tg any, cnw any, i any, n any) any {
 }
 
 // First index of the contiguous run of owner `o` ending at or after `j`.
+// local
 func xaBeA64EvRunStart(ov any, j any, o any) any {
 	if ((j <= 0) || (!(alEqual(alAt(ov, alWrap((j - 1))), o)))) {
 		return j
@@ -3521,6 +3577,7 @@ func xaBeA64EvRunStart(ov any, j any, o any) any {
 }
 
 // Index of the first AIR call at or after `i` in block `bid` matching machine call `m`, or -1.
+// local
 func xaBeA64EvNextCall(afn any, bid any, i any, m any, fnLblMap any) any {
 	ni := xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(xaAirFnBlocks(afn), bid)))
 	if (i >= ni) {
@@ -3533,6 +3590,7 @@ func xaBeA64EvNextCall(afn any, bid any, i any, m any, fnLblMap any) any {
 }
 
 // Index of the nearest AIR call at or before `i` in block `bid` matching machine call `m`, or -1.
+// local
 func xaBeA64EvPrevCall(afn any, bid any, i any, m any, fnLblMap any) any {
 	if (i < 0) {
 		return -1
@@ -3544,6 +3602,7 @@ func xaBeA64EvPrevCall(afn any, bid any, i any, m any, fnLblMap any) any {
 }
 
 // `ov` with owner `nw` on index `j` and on every earlier index of the same run (owner `o`).
+// local
 func xaBeA64EvReown(ov any, j any, o any, nw any) any {
 	if ((j < 0) || (!(alEqual(alAt(ov, j), o)))) {
 		return ov
@@ -3553,6 +3612,7 @@ func xaBeA64EvReown(ov any, j any, o any, nw any) any {
 }
 
 // Map `block label -> bid` of the blocks of the emitted order `ord` (labels `lm`, xa-be-x64-block-label).
+// local
 func xaBeA64EvBlkLbls(lm any, ord any, m any) any {
 	if (ord == nil) {
 		return m
@@ -3563,6 +3623,7 @@ func xaBeA64EvBlkLbls(lm any, ord any, m any) any {
 
 // Owners `os` of the final instructions `ir` with every block label forced to the first instruction of its AIR block
 // (a pass may rebuild a label object, but its name keeps the block), on `acc`.
+// local
 func xaBeA64EvForceLbls(ir any, os any, blM any, acc any) any {
 	if ((ir == nil) || (os == nil)) {
 		return reverse(acc)
@@ -3580,6 +3641,7 @@ func xaBeA64EvForceLbls(ir any, os any, blM any, acc any) any {
 
 // Owners `os` with every prologue owner after the first AIR owner cleared (prologue code a pass moved into a block, such
 // as a cold-call bridge frame, belongs to the code it now precedes), on `acc` (`seen`: an AIR owner was passed).
+// local
 func xaBeA64EvLatePro(os any, seen any, acc any) any {
 	if (os == nil) {
 		return reverse(acc)
@@ -3594,6 +3656,7 @@ func xaBeA64EvLatePro(os any, seen any, acc any) any {
 }
 
 // Forward fill of the owners xa-be-a64-ev-fill left nil with the previous owner (`pv`), on `acc`.
+// local
 func xaBeA64EvFillFwd(os any, pv any, acc any) any {
 	if (os == nil) {
 		return reverse(acc)
@@ -3665,6 +3728,7 @@ func xaBeA64EvMono(os any, pos any, cur any, hc any, closed any, acc any) any {
 }
 
 // True for a duplicate owner `(vec bid idx nil K)` (copy `K` of a hot instruction's code, xa-be-a64-ev-mark-dups).
+// local
 func xaBeA64EvDupP(o any) any {
 	return (vecp(o) && (alLen(o) == 4))
 }
@@ -3674,6 +3738,7 @@ func xaBeA64EvDupP(o any) any {
 // (xa-be-a64-ev-pos-runs); the main run is the one holding a call, else the one best placed among its block's
 // neighbours (xa-be-a64-ev-run-score), else the first; every other run without a call becomes copy `K` (`(vec bid
 // idx nil K)`, K counting from 1 in machine order).
+// local
 func xaBeA64EvMarkDups(ir any, os any) any {
 	ov := xaAirListToVec(os)
 	iv := xaAirListToVec(ir)
@@ -3687,6 +3752,7 @@ func xaBeA64EvMarkDups(ir any, os any) any {
 
 // Index of the frame push of a shrink-wrapped prefix (the first `stp x29, x30, [sp, #-16]!` past the entry stack check
 // that no label precedes: the prefix falls into it), or -1 (a push at the entry, or only trap-stub pushes).
+// local
 func xaBeA64EvSwPush(iv any) any {
 	p := xaBeA64CspEvPush(iv, 0, alLen(iv))
 	if alTruthy(xaBeA64EvSwJoinP(iv, p, alLen(iv))) {
@@ -3711,6 +3777,7 @@ func xaBeA64EvStubAfterP(iv any, j any, n any) any {
 }
 
 // The runs of `runs` starting after the shrink-wrap push `pp` (the loop or body copy is the main one), else `dflt`.
+// local
 func xaBeA64EvAfterRuns(runs any, pp any, dflt any) any {
 	a := xaBeA64EvRunsAfter(runs, pp, nil)
 	if ((pp < 0) || (a == nil)) {
@@ -3721,6 +3788,7 @@ func xaBeA64EvAfterRuns(runs any, pp any, dflt any) any {
 }
 
 // The runs of `runs` starting after `pp`, on `acc` (in order).
+// local
 func xaBeA64EvRunsAfter(runs any, pp any, acc any) any {
 	if (runs == nil) {
 		return reverse(acc)
@@ -3742,6 +3810,7 @@ func xaBeA64EvPosKey(o any) any {
 
 // Map `key -> ((start . end) ...)` (machine order) of the runs of every hot position over ov[j, n) (`cur` the open
 // run's key, `s` its start).
+// local
 func xaBeA64EvPosRuns(iv any, ov any, j any, n any, cur any, s any, m any) any {
 	if (j >= n) {
 		return xaBeA64EvRunClose(m, cur, s, n)
@@ -3758,6 +3827,7 @@ func xaBeA64EvPosRuns(iv any, ov any, j any, n any, cur any, s any, m any) any {
 }
 
 // `m` with the run `(s . e)` of key `k` appended (no run when `k` is nil).
+// local
 func xaBeA64EvRunClose(m any, k any, s any, e any) any {
 	if ((k == nil) || (s < 0)) {
 		return m
@@ -3768,6 +3838,7 @@ func xaBeA64EvRunClose(m any, k any, s any, e any) any {
 
 // Main run of a position among its runs `runs`: the first holding a call, else the first of the highest
 // xa-be-a64-ev-run-score.
+// local
 func xaBeA64EvMainRun(iv any, ov any, runs any) any {
 	c := xaBeA64EvCallRun(iv, runs)
 	if pairp(c) {
@@ -3778,6 +3849,7 @@ func xaBeA64EvMainRun(iv any, ov any, runs any) any {
 }
 
 // First run of `runs` holding a call, or nil.
+// local
 func xaBeA64EvCallRun(iv any, runs any) any {
 	if (runs == nil) {
 		return nil
@@ -3789,6 +3861,7 @@ func xaBeA64EvCallRun(iv any, runs any) any {
 }
 
 // First run of the highest score in `runs` (best `b` of score `bs` so far).
+// local
 func xaBeA64EvBestRun(iv any, ov any, runs any, b any, bs any) any {
 	if (runs == nil) {
 		return b
@@ -3805,6 +3878,7 @@ func xaBeA64EvBestRun(iv any, ov any, runs any, b any, bs any) any {
 // Placement score of the run `r` = `(s . e)` of position `(bid, idx)`: one for the owned instruction before it (labels
 // aside) of the same block at a position not after it, one for the one after it of the same block at a position not
 // before it.
+// local
 func xaBeA64EvRunScore(iv any, ov any, r any) any {
 	o := alAt(ov, alHead(r))
 	p := xaBeA64EvPrevOwned(iv, ov, alWrap((alHead(r) - 1)))
@@ -3813,6 +3887,7 @@ func xaBeA64EvRunScore(iv any, ov any, r any) any {
 }
 
 // Owner of the last hot-owned non-label instruction of ov[0, j], or nil.
+// local
 func xaBeA64EvPrevOwned(iv any, ov any, j any) any {
 	if (j < 0) {
 		return nil
@@ -3824,6 +3899,7 @@ func xaBeA64EvPrevOwned(iv any, ov any, j any) any {
 }
 
 // Owner of the first hot-owned non-label instruction of ov[j, n), or nil.
+// local
 func xaBeA64EvNextOwned(iv any, ov any, j any, n any) any {
 	if (j >= n) {
 		return nil
@@ -3837,6 +3913,7 @@ func xaBeA64EvNextOwned(iv any, ov any, j any, n any) any {
 // Owners ov[j, n) on `acc` reversed with every run of a position other than its main one (`mains`) and without a call
 // marked as copy `K` (`kd`: copies so far per position; a label inside a run keeps its owner); the copy of body code a
 // shrink-wrapped prefix runs before the frame push at `pp` is a duplicate whatever precedes it.
+// local
 func xaBeA64EvDupApply(iv any, ov any, j any, n any, rs any, mains any, kd any, acc any, pp any) any {
 	if (j >= n) {
 		return reverse(acc)
@@ -3931,6 +4008,7 @@ func xaBeA64EvDupApply(iv any, ov any, j any, n any, rs any, mains any, kd any, 
 // True when the opcodes of v[s, e) but labels, branches and register moves are, in order, those the main run `m` =
 // `(ms . me)` starts with, and some computation is copied when the run branches (the shape alien-ir-verify demands of a
 // duplicate range: a copy of the start of its position's code; frame pushes or glue a pass attached are no copy).
+// local
 func xaBeA64EvCopyLikeP(iv any, s any, e any, m any) any {
 	d := xaBeA64EvOpsOf(iv, s, e, nil)
 	return alAnd(
@@ -3947,6 +4025,7 @@ func xaBeA64EvCopyLikeP(iv any, s any, e any, m any) any {
 }
 
 // Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`.
+// local
 func xaBeA64EvOpsOf(iv any, s any, e any, acc any) any {
 	if (s >= e) {
 		return acc
@@ -3959,6 +4038,7 @@ func xaBeA64EvOpsOf(iv any, s any, e any, acc any) any {
 }
 
 // True when list `a` is a prefix of list `b`.
+// local
 func xaBeA64EvOpsPrefixP(a any, b any) any {
 	if (a == nil) {
 		return true
@@ -3972,6 +4052,7 @@ func xaBeA64EvOpsPrefixP(a any, b any) any {
 }
 
 // True when v[s, e) holds a branch.
+// local
 func xaBeA64EvBrInP(iv any, s any, e any) any {
 	if (s >= e) {
 		return nil
@@ -3985,6 +4066,7 @@ func xaBeA64EvBrInP(iv any, s any, e any) any {
 // Owners `ds` (marked by xa-be-a64-ev-mark-dups) with each duplicate extended over the unowned branches right after
 // it (`ms`: the owners before marking; no label between: the branches a pass appended to its copy), on `acc` (`pd`: the
 // duplicate the open copy continues).
+// local
 func xaBeA64EvDupExt(ir any, ds any, ms any, pd any, acc any) any {
 	if ((ir == nil) || (ds == nil)) {
 		return reverse(acc)
@@ -4024,6 +4106,7 @@ func xaBeA64EvDupExt(ir any, ds any, ms any, pd any, acc any) any {
 // duplicate run of `dv` laid over it where it does not split one position's range of `bv` (the owner of `bv` right
 // before it and the next owner after it, labels aside, differ: the copy sits between two positions' code, not inside
 // one), from index `j`.
+// local
 func xaBeA64EvDupOverlay(iv any, bv any, dv any, j any, n any, acc any, pp any) any {
 	if (j >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -4061,6 +4144,7 @@ func xaBeA64EvDupOverlay(iv any, bv any, dv any, j any, n any, acc any, pp any) 
 // Final owners `ov` from index `j` with every duplicate run whose code is no copy of the start of its position's main
 // range (xa-be-a64-ev-copy-like-p against the final tiling) given to the code before it (`pv`: the last owner that is no
 // duplicate), as a vector.
+// local
 func xaBeA64EvDupCheck(iv any, ov any, j any, n any, acc any) any {
 	if (j >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -4098,6 +4182,7 @@ func xaBeA64EvDupCheck(iv any, ov any, j any, n any, acc any) any {
 }
 
 // First index of ov[j, n) owned by `o` (`equal`), or -1.
+// local
 func xaBeA64EvOwnerAt(ov any, o any, j any, n any) any {
 	if (j >= n) {
 		return -1
@@ -4184,6 +4269,7 @@ func xaBeA64EvFinalOwners(v any, ir any, os any, pos any) any {
 }
 
 // Set of `(bid . idx)` keys that currently own a cold range in `ov`.
+// local
 func xaBeA64EvColdSet(ov any, j any, n any, m any) any {
 	if (j >= n) {
 		return m
@@ -4199,6 +4285,7 @@ func xaBeA64EvColdSet(ov any, j any, n any, m any) any {
 }
 
 // Branch target label of instruction `ins`, or nil.
+// local
 func xaBeA64EvBrTgt(ins any) any {
 	op := alHead(ins)
 	if (alEq(op, alSym("b")) || alEq(op, alSym("b-far"))) {
@@ -4221,6 +4308,7 @@ func xaBeA64EvBrTgt(ins any) any {
 }
 
 // Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
+// local
 func xaBeA64EvHotBrMap(v any, ov any, j any, n any, m any) any {
 	if (j >= n) {
 		return m
@@ -4237,6 +4325,7 @@ func xaBeA64EvHotBrMap(v any, ov any, j any, n any, m any) any {
 }
 
 // True when owner list `os` contains hot AIR owner `(bid, idx)`.
+// local
 func xaBeA64EvOwnersHasP(os any, bid any, idx any) any {
 	if (os == nil) {
 		return nil
@@ -4346,6 +4435,7 @@ func xaBeA64EvColdRunEnd(v any, ov any, k any, lim any, o any) any {
 // Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 // its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 // to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
+// local
 func xaBeA64EvFixColdOwners(v any, ov any, j any, n any, cset any, bmap any, acc any) any {
 	if (j >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -4431,11 +4521,13 @@ func xaBeA64EvFixColdOwners(v any, ov any, j any, n any, cset any, bmap any, acc
 // labels, register moves and branches owned like its structural twin in the body v[re, n)
 // (xa-be-a64-ev-twin-p; the first one from the cursor `c` on, else from the body start): the renamed copy of the body
 // code a pass hoisted before the frame push.
+// local
 func xaBeA64EvPrefixTwins(v any, mv any, j any, pp any, re any, n any, acc any) any {
 	return xaBeA64EvTwinsLoop(v, mv, j, pp, re, n, re, acc)
 }
 
 // Loop of xa-be-a64-ev-prefix-twins from index `j` (body cursor `c`).
+// local
 func xaBeA64EvTwinsLoop(v any, mv any, j any, pp any, re any, n any, c any, acc any) any {
 	if (j >= alLen(mv)) {
 		return reverse(acc)
@@ -4456,6 +4548,7 @@ func xaBeA64EvTwinsLoop(v any, mv any, j any, pp any, re any, n any, c any, acc 
 }
 
 // Index of the first hot-owned instruction of v[c, e) twin to `ins` (xa-be-a64-ev-twin-p), or -1.
+// local
 func xaBeA64EvTwinAt(v any, mv any, ins any, c any, e any) any {
 	if (c >= e) {
 		return -1
@@ -4469,6 +4562,7 @@ func xaBeA64EvTwinAt(v any, mv any, ins any, c any, e any) any {
 // True when instructions `a` and `b` have the same opcode and operand count and agree at every operand up to register
 // numbers (fixnums 0..30, a renamed copy); a conditional branch's target is not compared (the copy branches to the
 // copy's labels).
+// local
 func xaBeA64EvTwinP(a any, b any) any {
 	return alAnd(
 		alEq(alHead(a), alHead(b)),
@@ -4494,6 +4588,7 @@ func xaBeA64EvTwinP(a any, b any) any {
 }
 
 // Operand loop of xa-be-a64-ev-twin-p (`eq-p`: an operand agreed exactly so far).
+// local
 func xaBeA64EvTwinOpsP(a any, b any, eqP any) any {
 	if ((a == nil) || (b == nil)) {
 		return alAnd((a == nil), func() any { return alAnd((b == nil), func() any { return eqP }) })
@@ -4513,6 +4608,7 @@ func xaBeA64EvTwinOpsP(a any, b any, eqP any) any {
 
 // Set of the hot position keys of the owners ov[j, n) of computing instructions (no label, branch or register move:
 // the glue a pass attaches to a position is no copy of its code).
+// local
 func xaBeA64EvHotKeys(iv any, ov any, j any, n any, m any) any {
 	if (j >= n) {
 		return m
@@ -4539,6 +4635,7 @@ func xaBeA64EvHotKeys(iv any, ov any, j any, n any, m any) any {
 // of a position the body also holds (`ks`) is a duplicate of it when it is that position's twin (or a branch or label
 // continuing such a copy), else code of no AIR owner (`(vec -1 -1 nil 0)`, glue a pass made); a position only the prefix
 // runs keeps its owner unless it comes back after other code (`kd`: the ones met), then glue of the code before it.
+// local
 func xaBeA64EvPrefixDups(iv any, ov any, tv any, j any, e any, ks any, bks any, kd any, acc any) any {
 	if (j >= e) {
 		return reverse(acc)
@@ -4601,6 +4698,7 @@ func xaBeA64EvPrefixDups(iv any, ov any, tv any, j any, e any, ks any, bks any, 
 // End of the prologue region of the shrink-wrapped frame push at `pp` (the push, the stores and register moves after it
 // and the jump into the body; a label, call, conditional branch or other AIR-owned instruction of the pre-fill owners
 // `mv` ends it).
+// local
 func xaBeA64EvRegionEnd(iv any, mv any, j any, n any) any {
 	ins := func() any { if (j < n) { return alAt(iv, j) }; return nil }()
 	if ((ins == nil) ||
@@ -4618,6 +4716,7 @@ func xaBeA64EvRegionEnd(iv any, mv any, j any, n any) any {
 }
 
 // End of the run of owners equal to `o` in dv[j, n).
+// local
 func xaBeA64EvSameRun(dv any, j any, n any, o any) any {
 	if ((j >= n) || (!(alEqual(alAt(dv, j), o)))) {
 		return j
@@ -4628,6 +4727,7 @@ func xaBeA64EvSameRun(dv any, j any, n any, o any) any {
 
 // True when the last instruction of ov[0, j] with an owner (an unowned label skipped) is owned by the prologue (`pro`,
 // nil, or its cold code `(-1 ...)`): code a shrink-wrapped prefix reaches stays in the prologue's code.
+// local
 func xaBeA64EvProBeforeP(iv any, ov any, j any) any {
 	if (j < 0) {
 		return true
@@ -4642,6 +4742,7 @@ func xaBeA64EvProBeforeP(iv any, ov any, j any) any {
 }
 
 // The run `(s . e)` of `runs` holding index `j`, or nil.
+// local
 func xaBeA64EvRunOfIdx(runs any, j any) any {
 	if (runs == nil) {
 		return nil
@@ -4653,6 +4754,7 @@ func xaBeA64EvRunOfIdx(runs any, j any) any {
 }
 
 // First non-label index from `s` (the first instruction a run's copy number is counted at).
+// local
 func xaBeA64EvRunFirst(iv any, s any) any {
 	if ((s >= alLen(iv)) || (!(alEq(alHead(alAt(iv, s)), alSym("lbl"))))) {
 		return s
@@ -4662,6 +4764,7 @@ func xaBeA64EvRunFirst(iv any, s any) any {
 }
 
 // Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`.
+// local
 func xaBeA64EvRuns(ov any, kv any, j any, n any, s any, acc any) any {
 	if (j >= n) {
 		return reverse(func() any { if (s < n) { return alCons([]any{alAt(ov, s), s, n}, acc) }; return acc }())
@@ -4673,6 +4776,7 @@ func xaBeA64EvRuns(ov any, kv any, j any, n any, s any, acc any) any {
 }
 
 // AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil.
+// local
 func xaBeA64EvAirIns(airFn any, bid any, idx any) any {
 	blks := xaAirFnBlocks(airFn)
 	if ((bid < 0) || (bid >= xaAirVNblks(blks))) {
@@ -4696,6 +4800,7 @@ func xaBeA64EvAirIns(airFn any, bid any, idx any) any {
 // True when the machine call `m` (in a cold range when `cold-p`) is the call of AIR call instruction `ins`: the callee
 // label for `call` / `call.u`, the runtime label for `call.rt`, `blr` (hot) or `bl rt_call_clo` for `call.clo`, and
 // any `bl` / `blr` for `call.ext*`.
+// local
 func xaBeA64EvCallMatchP(ins any, m any, coldP any, fnLblMap any) any {
 	op := func() any { if (ins == nil) { return "" }; return xaBeA64OpStr(xaAirInstOp(ins)) }()
 	if (alEqual(op, "call") || alEqual(op, "call.u")) {
@@ -4720,6 +4825,7 @@ func xaBeA64EvCallMatchP(ins any, m any, coldP any, fnLblMap any) any {
 }
 
 // MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0.
+// local
 func xaBeA64EvMflags(mfn any, bid any, idx any) any {
 	blks := xaAirRaMfnBlks(mfn)
 	if ((bid < 0) || (bid >= alLen(blks))) {
@@ -4735,6 +4841,7 @@ func xaBeA64EvMflags(mfn any, bid any, idx any) any {
 }
 
 // Path name of owner `o` for AIR instruction `ins` (`two-p`: a `call.clo` with a cold slow path).
+// local
 func xaBeA64EvPath(o any, twoP any) any {
 	if (alTruthy(xaBeA64EvDupP(o)) && (alAt(o, 3) == 0)) {
 		return "(pro)"
@@ -4754,6 +4861,7 @@ func xaBeA64EvPath(o any, twoP any) any {
 }
 
 // Owner keys (xa-be-a64-ev-key) of the owner vector ov[j, n), on `acc`, as a vector.
+// local
 func xaBeA64EvKeys(ov any, pos any, j any, n any, acc any) any {
 	if (j >= n) {
 		return xaAirListToVec(reverse(acc))
@@ -4763,6 +4871,7 @@ func xaBeA64EvKeys(ov any, pos any, j any, n any, acc any) any {
 }
 
 // True when some cold run of `runs` is owned by AIR instruction `(bid, idx)`.
+// local
 func xaBeA64EvHasColdP(runs any, bid any, idx any) any {
 	if (runs == nil) {
 		return nil
@@ -4782,6 +4891,7 @@ func xaBeA64EvHasColdP(runs any, bid any, idx any) any {
 }
 
 // True when AIR instruction `(bid, idx)` of `afn` is a `call.clo` lowered with a cold slow path (`runs`).
+// local
 func xaBeA64EvTwoP(afn any, runs any, bid any, idx any) any {
 	ins := xaBeA64EvAirIns(afn, bid, idx)
 	return alAnd(
@@ -4798,6 +4908,7 @@ func xaBeA64EvTwoP(afn any, runs any, bid any, idx any) any {
 }
 
 // `(blk idx path start end)` text of one range of owner `o`.
+// local
 func xaBeA64EvRngText(bid any, idx any, path any, s any, e any) any {
 	return xaCat5(
 		xaCat4(" (", alStr(bid), " ", alStr(idx)),
@@ -4811,6 +4922,7 @@ func xaBeA64EvRngText(bid any, idx any, path any, s any, e any) any {
 // The imap entries `(owner start end)` in final order: every run, with an empty hot range (owner `(vec bid idx nil)`) at
 // its block's next code position for each AIR position without code (`cb`/`ni`: the open hot block and its next
 // position; `seen`: blocks opened), every block without code at the end `n`. The prologue region's runs are dropped.
+// local
 func xaBeA64EvSeq(runs any, afn any, n any, cb any, ni any, seen any, acc any) any {
 	if (runs == nil) {
 		return xaBeA64EvSeqRest(afn, 0, n, seen, xaBeA64EvClose(afn, cb, ni, n, acc))
@@ -4847,6 +4959,7 @@ func xaBeA64EvSeq(runs any, afn any, n any, cb any, ni any, seen any, acc any) a
 }
 
 // Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`.
+// local
 func xaBeA64EvEmpties(bid any, i any, k any, pos any, acc any) any {
 	if (i >= k) {
 		return acc
@@ -4856,6 +4969,7 @@ func xaBeA64EvEmpties(bid any, i any, k any, pos any, acc any) any {
 }
 
 // `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`.
+// local
 func xaBeA64EvClose(afn any, cb any, ni any, pos any, acc any) any {
 	if ((cb == nil) || (cb < 0)) {
 		return acc
@@ -4871,6 +4985,7 @@ func xaBeA64EvClose(afn any, cb any, ni any, pos any, acc any) any {
 }
 
 // `acc` (reversed entries) completed with empty ranges at `n` for every block from `b` not `seen`, in order.
+// local
 func xaBeA64EvSeqRest(afn any, b any, n any, seen any, acc any) any {
 	if (b >= xaAirVNblks(xaAirFnBlocks(afn))) {
 		return reverse(acc)
@@ -4886,6 +5001,7 @@ func xaBeA64EvSeqRest(afn any, b any, n any, seen any, acc any) any {
 }
 
 // imap range texts of the sequence entries `es`, on `acc`.
+// local
 func xaBeA64EvSeqText(es any, afn any, runs any, acc any) any {
 	if (es == nil) {
 		return acc
@@ -4907,6 +5023,7 @@ func xaBeA64EvSeqText(es any, afn any, runs any, acc any) any {
 }
 
 // Hot runs (`cold-p` nil) or cold runs (`cold-p` t) of `runs` with an AIR owner (prologue runs excluded from hot).
+// local
 func xaBeA64EvSelRuns(runs any, coldP any, acc any) any {
 	if (runs == nil) {
 		return reverse(acc)
@@ -4932,6 +5049,7 @@ func xaBeA64EvSelRuns(runs any, coldP any, acc any) any {
 // `(calls ...)` records of v[j, n) on `acc` (text) with the bound AIR calls `(j bid idx path flags)` on `bound`:
 // a call matching its owner's AIR call (xa-be-a64-ev-call-match-p, first match per range) gets `(air BLK IDX PATH)`
 // and the instruction's MIR safepoint bit, any other call its machine-shape origin (xa-be-a64-csp-ev-origin).
+// local
 func xaBeA64EvCalls(v any, j any, n any, own any, kv any, afn any, mfn any, runs any, fnLblMap any, used any, acc any, bound any) any {
 	if (j >= n) {
 		return alCons(reverse(acc), reverse(bound))
@@ -5004,6 +5122,7 @@ func xaBeA64EvCalls(v any, j any, n any, own any, kv any, afn any, mfn any, runs
 // `(site ...)` texts on `acc`: every recognized cold-safepoint save plan of xa-be-a64-csp-ev-plan (`(rt alloc)` slow
 // paths and bridge saves included), and an empty `(site J (plan))` for each bound AIR call converted to a cold
 // safepoint (MIR flag 256, `bound`) whose call saves nothing.
+// local
 func xaBeA64EvSites(v any, sp any, n any, nn any, bound any, acc any) any {
 	if (bound == nil) {
 		return acc
@@ -5039,6 +5158,7 @@ func xaBeA64EvSites(v any, sp any, n any, nn any, bound any, acc any) any {
 
 // Set of the machine call indices of the bound AIR calls `bound` (`(j bid idx path flags)`) that are no cold safepoint
 // (MIR flag 256 clear): their frame stores and loads are spills, never a save plan.
+// local
 func xaBeA64EvOrdinary(bound any, m any) any {
 	if (bound == nil) {
 		return m
@@ -5051,6 +5171,7 @@ func xaBeA64EvOrdinary(bound any, m any) any {
 }
 
 // Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1.
+// local
 func xaBeA64EvFirstDef(v any, s any, e any, loc any) any {
 	if (s >= e) {
 		return -1
@@ -5063,6 +5184,7 @@ func xaBeA64EvFirstDef(v any, s any, e any, loc any) any {
 
 // Index of the last instruction of v[s, e) writing register `loc` ("xN" / "dN"; "" for any GPR other than x29, x30
 // or sp, or any FP register), or -1.
+// local
 func xaBeA64EvLastDef(v any, s any, e any, loc any) any {
 	if (e <= s) {
 		return -1
@@ -5075,6 +5197,7 @@ func xaBeA64EvLastDef(v any, s any, e any, loc any) any {
 
 // xa-be-a64-ev-last-def over an instruction's own range, where a backend call (a `bl` / `blr` in the range of an AIR
 // instruction that is no call, such as the `rt_alloc_clo` of an `h.clo.new`) also writes its result `x0`.
+// local
 func xaBeA64EvLastDefBl(v any, s any, e any, loc any) any {
 	if (e <= s) {
 		return -1
@@ -5089,6 +5212,7 @@ func xaBeA64EvLastDefBl(v any, s any, e any, loc any) any {
 }
 
 // Register name of the RA location of AIR value `nm` (`bind` slots 7 and 8: vmap and locations), or "".
+// local
 func xaBeA64EvRaReg(bind any, nm any) any {
 	vid := xaAirRaVmapGet(alAt(bind, 7), nm)
 	loc := func() any { if (vid == nil) { return nil }; return xaBeA64RaLoc(alAt(bind, 8), vid) }()
@@ -5104,6 +5228,7 @@ func xaBeA64EvRaReg(bind any, nm any) any {
 
 // True when the register allocator gave AIR value `nm` a location (a register or a frame slot; a value fused into its
 // user, such as a compare feeding a branch, has none and gets no def anchor).
+// local
 func xaBeA64EvLocP(bind any, nm any) any {
 	vid := xaAirRaVmapGet(alAt(bind, 7), nm)
 	return ((!(vid == nil)) && (!(xaBeA64RaLoc(alAt(bind, 8), vid) == nil)))
@@ -5210,6 +5335,7 @@ func xaBeA64EvAnchor(v any, h any, hs any, loc any, afn any, bind any) any {
 }
 
 // True when v[s, e) holds labels only (a range with no code: the block label of an instruction lowered elsewhere).
+// local
 func xaBeA64EvLblsOnlyP(v any, s any, e any) any {
 	if (s >= e) {
 		return true
@@ -5223,6 +5349,7 @@ func xaBeA64EvLblsOnlyP(v any, s any, e any) any {
 // Anchor of a value without an RA register (a frame slot) in the non-empty range v[s, e): the last write of the
 // register the range's last frame store stores (the value's bits on their way to its slot), else the last register
 // write that is no frame address computation (`add`/`sub` of x29 into a scratch address register), or -1.
+// local
 func xaBeA64EvSpillDef(v any, s any, e any) any {
 	k := xaBeA64EvLastStore(v, s, e)
 	r := func() any {
@@ -5267,6 +5394,7 @@ func xaBeA64EvSlotSpillDef(v any, s any, e any, soff any, fr any) any {
 }
 
 // Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1.
+// local
 func xaBeA64EvLastStore(v any, s any, e any) any {
 	if (e <= s) {
 		return -1
@@ -5314,6 +5442,7 @@ func xaBeA64EvLastNonaddr(v any, s any, e any) any {
 }
 
 // RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
+// local
 func xaBeA64EvOwnerReg(afn any, bind any, o any) any {
 	ins := xaBeA64EvAirIns(afn, alAt(o, 0), alAt(o, 1))
 	ds := func() any { if ((ins == nil) || alTruthy(xaBeA64EvTermP(afn, alAt(o, 0), alAt(o, 1)))) { return nil }; return xaAirInstDsts(ins) }()
@@ -5325,6 +5454,7 @@ func xaBeA64EvOwnerReg(afn any, bind any, o any) any {
 }
 
 // The non-empty run of `hs` holding index `j`, or nil.
+// local
 func xaBeA64EvRunOf(hs any, j any) any {
 	if (hs == nil) {
 		return nil
@@ -5337,11 +5467,13 @@ func xaBeA64EvRunOf(hs any, j any) any {
 
 // Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
 // pair load anchors two values, one per register).
+// local
 func xaBeA64EvClaimKey(v any, j any, rloc any) any {
 	return alCat(alStr(j), alCat(":", xaBeA64EvAnchorReg(alAt(v, j), rloc)))
 }
 
 // Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1.
+// local
 func xaBeA64EvLastFree(v any, s any, e any, claimed any) any {
 	j := xaBeA64EvLastDef(v, s, e, "")
 	if (j < 0) {
@@ -5354,6 +5486,7 @@ func xaBeA64EvLastFree(v any, s any, e any, claimed any) any {
 }
 
 // Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil.
+// local
 func xaBeA64EvPrevRun(hs any, bid any, s any, acc any) any {
 	if (hs == nil) {
 		return acc
@@ -5367,6 +5500,7 @@ func xaBeA64EvPrevRun(hs any, bid any, s any, acc any) any {
 }
 
 // First non-empty hot run of block `bid` starting at `s` in `hs`, or nil.
+// local
 func xaBeA64EvNextRun(hs any, bid any, s any) any {
 	if (hs == nil) {
 		return nil
@@ -5380,6 +5514,7 @@ func xaBeA64EvNextRun(hs any, bid any, s any) any {
 }
 
 // True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
+// local
 func xaBeA64EvWritesP(ins any, loc any) any {
 	ds := xaBeA64EvDstRegs(ins)
 	return (pairp(ds) && (alEqual(loc, "") || (!(member(loc, ds) == nil))))
@@ -5387,6 +5522,7 @@ func xaBeA64EvWritesP(ins any, loc any) any {
 
 // Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single
 // destination (xa-be-a64-ev-dst-reg), else nil.
+// local
 func xaBeA64EvDstRegs(ins any) any {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
@@ -5405,6 +5541,7 @@ func xaBeA64EvDstRegs(ins any) any {
 }
 
 // Names "xN" of the register numbers `rs` below 29, in order, appended to `acc` reversed.
+// local
 func xaBeA64EvGprsBelow29(rs any, acc any) any {
 	if (rs == nil) {
 		return reverse(acc)
@@ -5417,6 +5554,7 @@ func xaBeA64EvGprsBelow29(rs any, acc any) any {
 
 // Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
 // first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
+// local
 func xaBeA64EvAnchorReg(ins any, rloc any) any {
 	ds := func() any { if alTruthy(member(alHead(ins), []any{alSym("bl"), alSym("blr")})) { return []any{"x0"} }; return xaBeA64EvDstRegs(ins) }()
 	if (ds == nil) {
@@ -5429,6 +5567,7 @@ func xaBeA64EvAnchorReg(ins any, rloc any) any {
 }
 
 // Destination register name ("xN" / "dN") of a single-destination instruction, or "".
+// local
 func xaBeA64EvDstReg(ins any) any {
 	op := alHead(ins)
 	if (alTruthy(xaBeA64PeepSingleGprDefP(op)) && numberp(nth(1, ins)) && (nth(1, ins) < 29)) {
@@ -5534,6 +5673,7 @@ func xaBeA64EvCallOpP(op any) any {
 }
 
 // `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
+// local
 func xaBeA64EvCallAnchors(bound any, bid any, idx any, acc any) any {
 	if (bound == nil) {
 		return acc
@@ -5552,6 +5692,7 @@ func xaBeA64EvCallAnchors(bound any, bid any, idx any, acc any) any {
 // `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 // for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 // write of its hot range.
+// local
 func xaBeA64EvDefs(hs any, v any, afn any, bound any, acc any, bind any) any {
 	r0 := xaBeA64EvDefsLoop(hs, hs, v, afn, bound, acc, bind, map[any]any{}, 0)
 	return alHead(xaBeA64EvDefsLoop(hs, hs, v, afn, bound, alHead(r0), bind, alTail(r0), 1))
@@ -5560,6 +5701,7 @@ func xaBeA64EvDefs(hs any, v any, afn any, bound any, acc any, bind any) any {
 // Loop of xa-be-a64-ev-defs over the hot runs `hr` (`hs` all of them): pass 0 binds the instructions with code of their
 // own, pass 1 the empty ranges (to a neighbour's unclaimed write), so an own-range write is never taken by a merged
 // neighbour; an anchor register already `claimed` (xa-be-a64-ev-claim-key) binds no other value. Returns `(acc . claimed)`.
+// local
 func xaBeA64EvDefsLoop(hr any, hs any, v any, afn any, bound any, acc any, bind any, claimed any, pass any) any {
 	if (hr == nil) {
 		return alCons(acc, claimed)
@@ -5695,6 +5837,7 @@ func xaBeA64EvDefsLoop(hr any, hs any, v any, afn any, bound any, acc any, bind 
 }
 
 // Anchor texts ` (dup J 0 "REG")` of the duplicate anchors `ds` (`((J . REG) ...)`), on `acc`.
+// local
 func xaBeA64EvDupTexts(ds any, acc any) any {
 	if (ds == nil) {
 		return acc
@@ -5773,6 +5916,7 @@ func xaBeA64EvDupAnchors(v any, own any, afn any, hs any, bind any, j any, n any
 
 // `(j . path)` of the hot-path machine call bound to AIR call `(bid, idx)` in `bound` (`(j bid idx path flags)`), or
 // `(-1 . "main")`.
+// local
 func xaBeA64EvHotCall(bound any, bid any, idx any) any {
 	if (bound == nil) {
 		return alCons(-1, "main")
@@ -5787,6 +5931,7 @@ func xaBeA64EvHotCall(bound any, bid any, idx any) any {
 }
 
 // Index of the first `csel` of v[s, e) selecting register `xk` (the multi-value receive of result `k`), or -1.
+// local
 func xaBeA64EvRecvCsel(v any, s any, e any, k any) any {
 	if (s >= e) {
 		return -1
@@ -5809,6 +5954,7 @@ func xaBeA64EvOtherMvCselP(ins any, k any) any {
 
 // Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
 // receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
+// local
 func xaBeA64EvMvDefs(h any, v any, dsts any, hc any, bind any, i any, g any, f any, acc any, claimed any) any {
 	if ((dsts == nil) || (alHead(hc) < 0)) {
 		return alCons(acc, claimed)
@@ -5880,6 +6026,7 @@ func xaBeA64EvMvDefs(h any, v any, dsts any, hc any, bind any, i any, g any, f a
 
 // `(def ...)` texts on `acc` of the block parameters of `afn` from block `b` with a register RA location: `(main -2 0)`
 // records the register a parameter takes at its block's entry (where the verifier renames each edge argument).
+// local
 func xaBeA64EvParamDefs(afn any, b any, bind any, acc any) any {
 	blks := xaAirFnBlocks(afn)
 	if (b >= xaAirVNblks(blks)) {
@@ -5895,6 +6042,7 @@ func xaBeA64EvParamDefs(afn any, b any, bind any, acc any) any {
 }
 
 // Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated.
+// local
 func xaBeA64EvRaSlotOff(bind any, nm any) any {
 	vid := xaAirRaVmapGet(alAt(bind, 7), nm)
 	loc := func() any { if (vid == nil) { return nil }; return xaBeA64RaLoc(alAt(bind, 8), vid) }()
@@ -5919,6 +6067,7 @@ func xaBeA64EvRaSlotOff(bind any, nm any) any {
 }
 
 // xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location).
+// local
 func xaBeA64EvParamDefsLoop(ps any, bind any, acc any) any {
 	if (ps == nil) {
 		return acc
@@ -5946,6 +6095,7 @@ func xaBeA64EvParamDefsLoop(ps any, bind any, acc any) any {
 }
 
 // True when any operand in AIR argument list `args` is variable `nm`.
+// local
 func xaBeA64EvArgsVarP(args any, nm any) any {
 	if (args == nil) {
 		return nil
@@ -5957,6 +6107,7 @@ func xaBeA64EvArgsVarP(args any, nm any) any {
 }
 
 // True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`).
+// local
 func xaBeA64EvStoreToSlotP(v any, s any, k any, soff any, fr any) any {
 	if ((k < s) || (soff > -16)) {
 		return nil
@@ -6059,6 +6210,7 @@ func xaBeA64EvStoreToSlotP(v any, s any, k any, soff any, fr any) any {
 }
 
 // True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator.
+// local
 func xaBeA64EvOvfOpP(op any) any {
 	return (alEqual(op, "l.add.ovf") ||
 		alEqual(op, "l.sub.ovf") ||
@@ -6068,6 +6220,7 @@ func xaBeA64EvOvfOpP(op any) any {
 }
 
 // True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
+// local
 func xaBeA64EvOvfBrFusedP(afn any, hs any, v any, bid any, idx any) any {
 	ins := xaBeA64EvAirIns(afn, bid, idx)
 	r := func() any { if (ins == nil) { return nil }; return xaBeA64EvRunAt(hs, bid, idx) }()
@@ -6226,6 +6379,7 @@ func xaBeA64EvFusedNextP(afn any, hs any, bind any, o any, rloc any, v any, h an
 }
 
 // True when v[s, e) holds a call.
+// local
 func xaBeA64EvHasCallP(v any, s any, e any) any {
 	if (s >= e) {
 		return nil
@@ -6239,6 +6393,7 @@ func xaBeA64EvHasCallP(v any, s any, e any) any {
 // Anchor index in the range of the AIR instruction just before owner `o` when `o` (an empty range) is the user that
 // instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
 // the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
+// local
 func xaBeA64EvFusedPrev(afn any, hs any, bind any, o any, v any) any {
 	po := func() any { if (alAt(o, 1) > 0) { return []any{alAt(o, 0), alWrap((alAt(o, 1) - 1)), alAt(o, 2)} }; return nil }()
 	ph := func() any { if (po == nil) { return nil }; return xaBeA64EvRunAt(hs, alAt(po, 0), alAt(po, 1)) }()
@@ -6264,6 +6419,7 @@ func xaBeA64EvFusedPrev(afn any, hs any, bind any, o any, v any) any {
 }
 
 // The hot run of AIR position `(bid, idx)` in `hs`, or nil.
+// local
 func xaBeA64EvRunAt(hs any, bid any, idx any) any {
 	if (hs == nil) {
 		return nil
@@ -6279,6 +6435,7 @@ func xaBeA64EvRunAt(hs any, bid any, idx any) any {
 
 // Operand name of a one-operand identity AIR instruction (a bit reinterpretation, move, refinement, or `l.fix.word` of
 // a tag-0 word) lowered to no code, whose result therefore shares its operand's register; else nil.
+// local
 func xaBeA64EvCopySrc(ins any) any {
 	op := xaBeA64OpStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
@@ -6299,6 +6456,7 @@ func xaBeA64EvCopySrc(ins any) any {
 }
 
 // True when `(bid, idx)` names the terminator of its block.
+// local
 func xaBeA64EvTermP(afn any, bid any, idx any) any {
 	return (idx == xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(xaAirFnBlocks(afn), bid))))
 }

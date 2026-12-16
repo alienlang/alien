@@ -65,6 +65,7 @@ def xa_air_parse_type(form):
 
 # Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
 # `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
+# local
 def xa_air_parse_fact(form):
     if symbolp(form):
         s = symbol_to_string(form)
@@ -119,6 +120,7 @@ def xa_air_parse_fact(form):
         return xa_air_err("air-parse: invalid fact form")
 
 # Tail-recursively parses a list of refinement facts, short-circuiting on the first error.
+# local
 def xa_air_parse_facts_loop(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -130,6 +132,7 @@ def xa_air_parse_facts_loop(xs, acc):
             return xa_air_parse_facts_loop(tail(xs), cons(tail(fr), acc))
 
 # Parses a function or block parameter (bare name defaulting to val, or typed with optional facts).
+# local
 def xa_air_parse_param(form):
     if symbolp(form):
         nm = xa_air_val_ident_str(form)
@@ -175,6 +178,7 @@ def xa_air_parse_param(form):
         return xa_air_err("air-parse: malformed parameter")
 
 # Tail-recursively parses a parameter list into canonical (name type facts) entries.
+# local
 def xa_air_parse_params_loop(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -186,6 +190,7 @@ def xa_air_parse_params_loop(xs, acc):
             return xa_air_parse_params_loop(tail(xs), cons(tail(pr), acc))
 
 # Rejects duplicate SSA value names within a parameter list using a balanced string map.
+# local
 def xa_air_check_dup_params_loop(ps, seen):
     if (ps is None):
         return xa_air_ok(True)
@@ -197,6 +202,7 @@ def xa_air_check_dup_params_loop(ps, seen):
             return xa_air_check_dup_params_loop(tail(ps), xa_sb_put(nm, True, seen))
 
 # Tail-recursively parses a function's return type signature list.
+# local
 def xa_air_parse_rets_loop(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -208,6 +214,7 @@ def xa_air_parse_rets_loop(xs, acc):
             return xa_air_parse_rets_loop(tail(xs), cons(tail(tr), acc))
 
 # Folds a list of effect names or integer masks into a validated 9-bit effect bitmask.
+# local
 def xa_air_parse_effs_loop(xs, mask):
     if (xs is None):
         return xa_air_ok(mask)
@@ -230,6 +237,7 @@ def xa_air_parse_effs_loop(xs, mask):
                     return xa_air_parse_effs_loop(tail(xs), (mask | b))
 
 # Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
+# local
 def xa_air_parse_caps_loop(xs, mask):
     if (xs is None):
         return xa_air_ok(mask)
@@ -252,6 +260,7 @@ def xa_air_parse_caps_loop(xs, mask):
                     return xa_air_parse_caps_loop(tail(xs), (mask | b))
 
 # Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan).
+# local
 def xa_air_special_float_str(s):
     low = string_downcase(s)
     if (al_equal(low, "inf") or al_equal(low, "+inf")):
@@ -294,6 +303,7 @@ def xa_air_parse_operand_f(v):
         return xa_air_err("air-parse: invalid (f ...) operand")
 
 # Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms).
+# local
 def xa_air_parse_simple_operand(form):
     if (form is None):
         return xa_air_ok([sym("imm-nil")])
@@ -366,6 +376,7 @@ def xa_air_parse_simple_operand(form):
         return xa_air_err("air-parse: malformed operand")
 
 # Tail-recursively parses the argument operands passed to a block target reference.
+# local
 def xa_air_parse_blk_ref_args(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -377,6 +388,7 @@ def xa_air_parse_blk_ref_args(xs, acc):
             return xa_air_parse_blk_ref_args(tail(xs), cons(tail(or1), acc))
 
 # Parses a block jump target as either a bare label or (label arg...) carrying block arguments.
+# local
 def xa_air_parse_blk_ref(form):
     if (symbolp(form) or stringp(form)):
         bn = xa_air_ident_str(form)
@@ -398,6 +410,7 @@ def xa_air_parse_blk_ref(form):
         return xa_air_err("air-parse: malformed block ref")
 
 # Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
+# local
 def xa_air_parse_operand(form):
     if (pairp(form) and
         al_truthy(xa_air_proper_list_p(form)) and
@@ -408,6 +421,7 @@ def xa_air_parse_operand(form):
         return xa_air_parse_simple_operand(form)
 
 # Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr).
+# local
 def xa_air_clause_head_p(x):
     if (pairp(x) and al_truthy(xa_air_proper_list_p(x))):
         hd = xa_air_ident_str(head(x))
@@ -440,6 +454,7 @@ def xa_air_clause_head_p(x):
         return None
 
 # Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+# local
 def xa_air_reserved_clause_p(hd) -> bool:
     return (
         al_equal(hd, "wproof") or
@@ -464,6 +479,7 @@ def xa_air_reserved_clause_p(hd) -> bool:
 # Internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`, `raw-f64-v2`,
 # `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
 # `xa-air-v-has-tag-p` matches both shapes.
+# local
 def xa_air_reserved_fn_attr_p(x) -> bool:
     k = (xa_air_ident_str(head(x)) if (pairp(x) and al_truthy(xa_air_proper_list_p(x))) else (xa_air_ident_str(x) if (symbolp(x) or stringp(x)) else None))
     return (
@@ -487,6 +503,7 @@ def xa_air_reserved_fn_attr_p(x) -> bool:
     )
 
 # Rejects (attr k v) keys that have dedicated first-class clause syntax.
+# local
 def xa_air_reserved_attr_key_p(k):
     return (
         True
@@ -520,6 +537,7 @@ def xa_air_attr_has_key_p(attrs, k):
         return xa_air_attr_has_key_p(tail(attrs), k)
 
 # Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses.
+# local
 def xa_air_split_tail_clauses_loop(rev_xs, clauses):
     if (pairp(rev_xs) and al_truthy(xa_air_clause_head_p(head(rev_xs)))):
         return xa_air_split_tail_clauses_loop(tail(rev_xs), cons(head(rev_xs), clauses))
@@ -596,6 +614,7 @@ def xa_air_parse_clauses_loop(xs, facts, src, attrs):
                 return xa_air_err(("air-parse: invalid or unknown clause " + (hd if stringp(hd) else "")))
 
 # Tail-recursively parses a homogeneous list of general AIR operands.
+# local
 def xa_air_parse_op_list_loop(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -650,6 +669,7 @@ def xa_air_op_takes_type0_p(op):
     )
 
 # Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
+# local
 def xa_air_op_takes_sym0_p(op):
     return (
         al_equal(op, "call") or
@@ -684,10 +704,12 @@ def xa_air_op_takes_sym0_p(op):
     )
 
 # Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
+# local
 def xa_air_op_takes_kind0_p(op):
     return (al_equal(op, "h.is") or al_equal(op, "h.check"))
 
 # Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name.
+# local
 def xa_air_type_form_p(x):
     return al_or(
         (
@@ -699,6 +721,7 @@ def xa_air_type_form_p(x):
     )
 
 # Parses a leading type argument, accepting either bare type syntax or explicit (type ...).
+# local
 def xa_air_parse_type_arg0(a0):
     if (pairp(a0) and
         al_truthy(xa_air_proper_list_p(a0)) and
@@ -712,6 +735,7 @@ def xa_air_parse_type_arg0(a0):
             return xa_air_ok([sym("imm-type"), tail(tr)])
 
 # Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
+# local
 def xa_air_parse_sym_arg0(a0):
     if (symbolp(a0) and (not al_equal(a0, True))):
         s = symbol_to_string(a0)
@@ -728,6 +752,7 @@ def xa_air_parse_sym_arg0(a0):
         return xa_air_parse_operand(a0)
 
 # Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
+# local
 def xa_air_guard_kind_p(k):
     return (
         stringp(k) and
@@ -744,6 +769,7 @@ def xa_air_guard_kind_p(k):
     )
 
 # Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...).
+# local
 def xa_air_parse_kind_arg0(a0):
     if (pairp(a0) and
         al_truthy(xa_air_proper_list_p(a0)) and
@@ -757,6 +783,7 @@ def xa_air_parse_kind_arg0(a0):
             return xa_air_err(("air-parse: unknown kind " + (k if stringp(k) else "")))
 
 # Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
+# local
 def xa_air_parse_fact_arg(a1):
     if (pairp(a1) and
         al_truthy(xa_air_proper_list_p(a1)) and
@@ -770,6 +797,7 @@ def xa_air_parse_fact_arg(a1):
             return xa_air_ok([sym("imm-fact"), tail(fr)])
 
 # Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)).
+# local
 def xa_air_parse_sw_key(k):
     if numberp(k):
         return xa_air_ok(k)
@@ -803,6 +831,7 @@ def xa_air_parse_sw_key(k):
         return xa_air_err("air-parse: invalid switch key")
 
 # Parses a single (key target) branch arm into a (sw-arm key blk-ref) record.
+# local
 def xa_air_parse_sw_arm(arm):
     if (not (pairp(arm) and al_truthy(xa_air_proper_list_p(arm)) and al_equal(xa_list_len(arm), 2))):
         return xa_air_err("air-parse: malformed switch arm")
@@ -818,6 +847,7 @@ def xa_air_parse_sw_arm(arm):
                 return xa_air_ok([sym("sw-arm"), tail(kr), tail(br1)])
 
 # Tail-recursively parses a list of switch arms into sw-arm records.
+# local
 def xa_air_parse_sw_arms_loop(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -829,6 +859,7 @@ def xa_air_parse_sw_arms_loop(xs, acc):
             return xa_air_parse_sw_arms_loop(tail(xs), cons(tail(ar), acc))
 
 # Checks whether an element has the 2-item proper-list shape of a grouped switch arm.
+# local
 def xa_air_grouped_sw_arm_elem_p(a):
     return (
         (al_equal(xa_list_len(a), 2) if al_truthy(xa_air_proper_list_p(a)) else None)
@@ -837,6 +868,7 @@ def xa_air_grouped_sw_arm_elem_p(a):
     )
 
 # Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape.
+# local
 def xa_air_all_sw_arms_p(xs):
     if (xs is None):
         return True
@@ -846,6 +878,7 @@ def xa_air_all_sw_arms_p(xs):
         return None
 
 # Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands.
+# local
 def xa_air_grouped_sw_arms_p(r1):
     if (r1 is None):
         return True
@@ -857,6 +890,7 @@ def xa_air_grouped_sw_arms_p(r1):
         return None
 
 # Recognizes a (default target) clause in switch and h.case forms.
+# local
 def xa_air_default_clause_p(x):
     return (
         (
@@ -869,6 +903,7 @@ def xa_air_default_clause_p(x):
     )
 
 # Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms.
+# local
 def xa_air_operand_tag_hd_p(hd):
     return (
         al_equal(hd, "i") or
@@ -891,6 +926,7 @@ def xa_air_operand_tag_hd_p(hd):
     )
 
 # Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms.
+# local
 def xa_air_parse_hcase_flat_loop(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -925,6 +961,7 @@ def xa_air_parse_hcase_flat_loop(xs, acc):
                 return xa_air_parse_hcase_flat_loop(tail(xs), cons(tail(or1), acc))
 
 # Parses h.case arms and optional default target in either grouped or flat textual syntax.
+# local
 def xa_air_parse_hcase_tail(rest):
     if (rest is None):
         return xa_air_ok(None)
@@ -951,6 +988,7 @@ def xa_air_parse_hcase_tail(rest):
             return xa_air_parse_hcase_flat_loop(rest, None)
 
 # Parses a leading type argument followed by standard operands for typed memory and cast ops.
+# local
 def xa_air_parse_typed0_and_rest(a0, rest):
     r0 = xa_air_parse_type_arg0(a0)
     if al_truthy(xa_air_err_p(r0)):
@@ -963,6 +1001,7 @@ def xa_air_parse_typed0_and_rest(a0, rest):
             return xa_air_ok(cons(tail(r0), tail(rr)))
 
 # Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics.
+# local
 def xa_air_parse_sym0_and_rest(a0, rest):
     r0 = xa_air_parse_sym_arg0(a0)
     if al_truthy(xa_air_err_p(r0)):
@@ -975,6 +1014,7 @@ def xa_air_parse_sym0_and_rest(a0, rest):
             return xa_air_ok(cons(tail(r0), tail(rr)))
 
 # Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name.
+# local
 def xa_air_parse_tc_args(op, a0, rest, n):
     if ((al_equal(op, "l.tc.load") and (al_equal(n, 2) or al_equal(n, 3))) or
         (al_equal(op, "l.tc.store") and (al_equal(n, 3) or al_equal(n, 4)))):
@@ -996,6 +1036,7 @@ def xa_air_parse_tc_args(op, a0, rest, n):
         return xa_air_parse_sym0_and_rest(a0, rest)
 
 # Identifies conversion and broadcast ops that accept an optional leading target-type argument.
+# local
 def xa_air_parse_opt_width_op_p(op):
     return (
         al_equal(op, "l.zext") or
@@ -1021,6 +1062,7 @@ def xa_air_parse_opt_width_op_p(op):
     )
 
 # Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
+# local
 def xa_air_parse_op_args(op, raw_args):
     if (raw_args is None):
         return xa_air_ok(None)
@@ -1128,6 +1170,7 @@ def xa_air_parse_op_args(op, raw_args):
             return xa_air_parse_op_list_loop(raw_args, None)
 
 # Parses a single SSA destination as either a bare name (defaulting to val) or (name type).
+# local
 def xa_air_parse_dst_spec(spec):
     if symbolp(spec):
         nm = xa_air_val_ident_str(spec)
@@ -1155,6 +1198,7 @@ def xa_air_parse_dst_spec(spec):
         return xa_air_err("air-parse: malformed dst spec")
 
 # Tail-recursively parses a multi-destination list for instructions returning multiple SSA values.
+# local
 def xa_air_parse_dsts_loop(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -1166,6 +1210,7 @@ def xa_air_parse_dsts_loop(xs, acc):
             return xa_air_parse_dsts_loop(tail(xs), cons(tail(dr), acc))
 
 # Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations.
+# local
 def xa_air_single_typed_dst_p(dst_form):
     if (pairp(dst_form) and
         al_truthy(xa_air_proper_list_p(dst_form)) and
@@ -1180,6 +1225,7 @@ def xa_air_single_typed_dst_p(dst_form):
         return None
 
 # Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings.
+# local
 def xa_air_parse_dsts(dst_form):
     if (dst_form is None):
         return xa_air_ok(None)
@@ -1198,6 +1244,7 @@ def xa_air_parse_dsts(dst_form):
         return xa_air_err("air-parse: malformed dst list")
 
 # Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses.
+# local
 def xa_air_parse_inst(form):
     if (not (pairp(form) and al_truthy(xa_air_proper_list_p(form)))):
         return xa_air_err("air-parse: malformed instruction")
@@ -1248,6 +1295,7 @@ def xa_air_parse_inst(form):
                     return xa_air_ok(xa_air_mk_inst(None, hd, tail(ar), nth(0, cinfo), nth(1, cinfo), nth(2, cinfo)))
 
 # Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...).
+# local
 def xa_air_parse_jump_term(raw_args):
     if (raw_args is None):
         return xa_air_err("air-parse: jump requires target block")
@@ -1269,6 +1317,7 @@ def xa_air_parse_jump_term(raw_args):
                 return xa_air_ok([[sym("blk-ref"), bn, tail(ar)]])
 
 # Parses a conditional br terminator's condition operand and true/false block references.
+# local
 def xa_air_parse_br_term(raw_args):
     if (not al_equal(xa_list_len(raw_args), 3)):
         return xa_air_err("air-parse: br requires cond and 2 branch targets")
@@ -1286,6 +1335,7 @@ def xa_air_parse_br_term(raw_args):
             return xa_air_ok([tail(cnd), tail(b1), tail(b2)])
 
 # Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses.
+# local
 def xa_air_split_switch_flat(xs, acc):
     if (xs is None):
         return xa_air_err("air-parse: switch missing (default ...) clause")
@@ -1295,6 +1345,7 @@ def xa_air_split_switch_flat(xs, acc):
         return xa_air_split_switch_flat(tail(xs), cons(head(xs), acc))
 
 # Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses.
+# local
 def xa_air_parse_switch_term(raw_args):
     if (xa_list_len(raw_args) < 2):
         return xa_air_err("air-parse: switch requires value, arms, and default")
@@ -1338,6 +1389,7 @@ def xa_air_parse_switch_term(raw_args):
                         return xa_air_ok([cons(tail(vr), xa_append_fast(tail(ar), [tail(dr)])), tail(cr)])
 
 # Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
+# local
 def xa_air_finish_term(op, args, ci):
     if (not (nth(0, ci) is None)):
         return xa_air_err("air-parse: terminators cannot have (facts ...) clause")
@@ -1345,6 +1397,7 @@ def xa_air_finish_term(op, args, ci):
         return xa_air_ok(xa_air_mk_term(op, args, nth(1, ci), nth(2, ci)))
 
 # Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret).
+# local
 def xa_air_parse_term(form):
     if (not (pairp(form) and al_truthy(xa_air_proper_list_p(form)))):
         return xa_air_err("air-parse: malformed terminator")
@@ -1406,11 +1459,13 @@ def xa_air_parse_term(form):
                 return xa_air_finish_term(op, tail(ar), tail(cr))
 
 # Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
+# local
 def xa_air_term_op_p(op):
     info = xa_air_op_info_term(op)
     return al_bool((not (info is None)))
 
 # Tail-recursively parses a list of non-empty symbol or string attribute tags.
+# local
 def xa_air_parse_str_attrs_loop(xs, acc):
     if (xs is None):
         return xa_air_ok(reverse(acc))
@@ -1422,6 +1477,7 @@ def xa_air_parse_str_attrs_loop(xs, acc):
             return xa_air_err("air-parse: attr must be non-empty symbol or string")
 
 # Parses a block's body forms into sequential instructions and requires the final form to be a terminator.
+# local
 def xa_air_parse_blk_insts_loop(xs, acc):
     if (xs is None):
         return xa_air_err("air-parse: block missing terminator")
@@ -1449,6 +1505,7 @@ def xa_air_parse_blk_insts_loop(xs, acc):
             return xa_air_parse_blk_insts_loop(tail(xs), cons(tail(ir), acc))
 
 # Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record.
+# local
 def xa_air_parse_block(form, blk_id):
     if (not (pairp(form) and al_truthy(xa_air_proper_list_p(form)) and (xa_list_len(form) >= 4))):
         return xa_air_err("air-parse: malformed block form")
@@ -1499,6 +1556,7 @@ def xa_air_parse_block(form, blk_id):
                         return xa_air_ok(xa_air_mk_blk(blk_id, bname, tail(pr), xa_air_list_to_vec(ilist), term, tail(ar)))
 
 # Registers block parameter SSA bindings into the function value table, rejecting duplicate names.
+# local
 def xa_air_reg_params_valtbl(params, blk_id, valtbl, valord_rev, vid):
     if (params is None):
         return xa_air_ok([valtbl, valord_rev, vid])
@@ -1513,6 +1571,7 @@ def xa_air_reg_params_valtbl(params, blk_id, valtbl, valord_rev, vid):
             return xa_air_reg_params_valtbl(tail(params), blk_id, xa_sb_put(pname, [vid, pty, pfacts, blk_id, -1, "param"], valtbl), cons(pname, valord_rev), al_wrap((vid + 1)))
 
 # Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
+# local
 def xa_air_reg_dsts_valtbl(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid):
     if (dsts is None):
         return xa_air_ok([valtbl, valord_rev, vid])
@@ -1526,6 +1585,7 @@ def xa_air_reg_dsts_valtbl(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid
             return xa_air_reg_dsts_valtbl(tail(dsts), op, facts, blk_id, idx, xa_sb_put(dname, [vid, dty, facts, blk_id, idx, op], valtbl), cons(dname, valord_rev), al_wrap((vid + 1)))
 
 # Walks all instructions in a block to populate the function's SSA value table and definition order.
+# local
 def xa_air_reg_insts_valtbl(insts, i, n, blk_id, valtbl, valord_rev, vid):
     if (i >= n):
         return xa_air_ok([valtbl, valord_rev, vid])
@@ -1542,6 +1602,7 @@ def xa_air_reg_insts_valtbl(insts, i, n, blk_id, valtbl, valord_rev, vid):
             return xa_air_reg_insts_valtbl(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
 
 # Parses all blocks in a function while building its value table, definition order, and block-name index.
+# local
 def xa_air_parse_blocks_loop(bforms, blk_id, blk_acc, valtbl, valord_rev, vid, blkidx):
     if (bforms is None):
         return xa_air_ok([reverse(blk_acc), valtbl, reverse(valord_rev), blkidx])
@@ -1567,10 +1628,12 @@ def xa_air_parse_blocks_loop(bforms, blk_id, blk_acc, valtbl, valord_rev, vid, b
                     return xa_air_parse_blocks_loop(tail(bforms), al_wrap((blk_id + 1)), cons(blk, blk_acc), nth(0, sti), nth(1, sti), nth(2, sti), nblkidx)
 
 # Validates that an (entry ...) function attribute lists at least one valid exported alias.
+# local
 def xa_air_entry_attr_valid_p(xs):
     return (xa_air_entry_aliases_ok_p(xs) if pairp(xs) else None)
 
 # Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol.
+# local
 def xa_air_entry_aliases_ok_p(xs):
     if (xs is None):
         return True
@@ -1708,10 +1771,12 @@ def xa_air_parse_func(form):
                                 )
 
 # Tests whether a value is a non-float integer in the unsigned byte range 0..255.
+# local
 def xa_air_v_byte_int_p(x):
     return (numberp(x) and (al_bool((not f64p(x))) and (al_bool((x >= 0)) and al_bool((x <= 255)))))
 
 # Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads.
+# local
 def xa_air_v_byte_list_ok_p(xs):
     if (xs is None):
         return True
@@ -1724,6 +1789,7 @@ def xa_air_v_byte_list_ok_p(xs):
         return None
 
 # Tail-recursively verifies that every element of a vector is an unsigned byte (0..255).
+# local
 def xa_air_v_byte_vec_ok_loop(v, i, n):
     if (i >= n):
         return True
@@ -1733,6 +1799,7 @@ def xa_air_v_byte_vec_ok_loop(v, i, n):
         return None
 
 # Tests whether a value is a vector of valid unsigned bytes (0..255).
+# local
 def xa_air_v_byte_vec_ok_p(v):
     return (xa_air_v_byte_vec_ok_loop(v, 0, al_len(v)) if vecp(v) else None)
 
@@ -1779,6 +1846,7 @@ def xa_air_parse_data(form):
             return xa_air_ok([lbl, kind, payload])
 
 # Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
+# local
 def xa_air_parse_mod_items(items, data_acc, fn_acc, attr_acc):
     if (items is None):
         return xa_air_ok([reverse(data_acc), reverse(fn_acc), reverse(attr_acc)])
@@ -1853,6 +1921,7 @@ def xa_air_fmt_type(ty) -> str:
         return "val"
 
 # Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
+# local
 def xa_air_fmt_fact(f) -> str:
     if stringp(f):
         return xa_air_sym_repr(f)
@@ -1878,10 +1947,12 @@ def xa_air_fmt_fact(f) -> str:
         return xa_std_format_sexp(f)
 
 # Tail-recursively formats a list of refinement facts into printable strings.
+# local
 def xa_air_fmt_facts_loop(fs: list[Any], acc: XaAirStrList) -> XaAirStrList:
     return xa_air_map_list_loop(xa_air_fmt_fact, fs, acc)
 
 # Formats a function or block parameter as (name type) or (name type (facts...)).
+# local
 def xa_air_fmt_param(p: list[Any]) -> str:
     nm = xa_air_sym_repr(nth(0, p))
     ty = xa_air_fmt_type(nth(1, p))
@@ -1892,6 +1963,7 @@ def xa_air_fmt_param(p: list[Any]) -> str:
         return xa_cat5("(", nm, " ", ty, xa_cat3(" (", xa_air_join_sp(xa_air_fmt_facts_loop(fs, None)), "))"))
 
 # Formats a parameter list as a parenthesized, space-separated sequence.
+# local
 def xa_air_fmt_params_loop(ps: list[Any], acc: XaAirStrList) -> str:
     if (ps is None):
         return xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
@@ -1899,6 +1971,7 @@ def xa_air_fmt_params_loop(ps: list[Any], acc: XaAirStrList) -> str:
         return xa_air_fmt_params_loop(tail(ps), cons(xa_air_fmt_param(head(ps)), acc))
 
 # Formats a function's return type list as a parenthesized, space-separated sequence.
+# local
 def xa_air_fmt_rets_loop(rs: list[Any], acc: XaAirStrList) -> str:
     if (rs is None):
         return xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
@@ -1906,6 +1979,7 @@ def xa_air_fmt_rets_loop(rs: list[Any], acc: XaAirStrList) -> str:
         return xa_air_fmt_rets_loop(tail(rs), cons(xa_air_fmt_type(head(rs)), acc))
 
 # Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
+# local
 def xa_air_fmt_imm_f(s: str) -> str:
     if (al_truthy(xa_air_hex_imm_p(s)) or al_truthy(xa_std_fl_lit_p(s))):
         return xa_cat3("(f ", s, ")")
@@ -1913,6 +1987,7 @@ def xa_air_fmt_imm_f(s: str) -> str:
         return xa_cat3("(f ", xa_std_escape_str(s), ")")
 
 # Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
+# local
 def xa_air_fmt_simple_operand(opnd) -> str:
     if (not pairp(opnd)):
         return xa_std_format_sexp(opnd)
@@ -1946,10 +2021,12 @@ def xa_air_fmt_simple_operand(opnd) -> str:
             return xa_std_format_sexp(opnd)
 
 # Tail-recursively formats a list of simple operands into canonical text fragments.
+# local
 def xa_air_fmt_simple_op_list_loop(xs: list[Any], acc: XaAirStrList) -> XaAirStrList:
     return xa_air_map_list_loop(xa_air_fmt_simple_operand, xs, acc)
 
 # Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
+# local
 def xa_air_fmt_blk_ref_list(br1: list[Any]) -> str:
     bn = xa_air_sym_repr(nth(1, br1))
     args = nth(2, br1)
@@ -1959,6 +2036,7 @@ def xa_air_fmt_blk_ref_list(br1: list[Any]) -> str:
         return xa_cat4("(", bn, " ", (xa_air_join_sp(xa_air_fmt_simple_op_list_loop(args, None)) + ")"))
 
 # Renders a br target as bare label when nullary or (label args...) when passing block arguments.
+# local
 def xa_air_fmt_blk_ref_br(br1: list[Any]) -> str:
     bn = xa_air_sym_repr(nth(1, br1))
     args = nth(2, br1)
@@ -1968,6 +2046,7 @@ def xa_air_fmt_blk_ref_br(br1: list[Any]) -> str:
         return xa_cat4("(", bn, " ", (xa_air_join_sp(xa_air_fmt_simple_op_list_loop(args, None)) + ")"))
 
 # Renders a switch arm key as a decimal integer or canonical AIR symbol.
+# local
 def xa_air_fmt_sw_key(k) -> str:
     if numberp(k):
         return number_to_string(k)
@@ -1975,12 +2054,14 @@ def xa_air_fmt_sw_key(k) -> str:
         return xa_air_sym_repr(k)
 
 # Renders a (sw-arm key blk-ref) entry as (key (label args...)).
+# local
 def xa_air_fmt_sw_arm(arm: list[Any]) -> str:
     k = xa_air_fmt_sw_key(nth(1, arm))
     br1 = xa_air_fmt_blk_ref_list(nth(2, arm))
     return xa_cat5("(", k, " ", br1, ")")
 
 # Renders any instruction operand, including (blk label args...) references and sw-arm entries.
+# local
 def xa_air_fmt_operand(opnd) -> str:
     if (not pairp(opnd)):
         return xa_std_format_sexp(opnd)
@@ -1999,10 +2080,12 @@ def xa_air_fmt_operand(opnd) -> str:
             return xa_air_fmt_simple_operand(opnd)
 
 # Tail-recursively formats a list of general AIR operands into canonical strings.
+# local
 def xa_air_fmt_op_list_loop(xs: list[Any], acc: XaAirStrList) -> XaAirStrList:
     return xa_air_map_list_loop(xa_air_fmt_operand, xs, acc)
 
 # Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
+# local
 def xa_air_fmt_attr(kv):
     if (not (pairp(kv) and pairp(tail(kv)))):
         return xa_cat3("(attr unknown ", xa_std_format_sexp(kv), ")")
@@ -2039,6 +2122,7 @@ def xa_air_fmt_attr(kv):
             )
 
 # Tail-recursively formats an instruction or terminator attribute list into trailing clause strings.
+# local
 def xa_air_fmt_attrs_clauses(attrs, acc):
     if (attrs is None):
         return reverse(acc)
@@ -2046,6 +2130,7 @@ def xa_air_fmt_attrs_clauses(attrs, acc):
         return xa_air_fmt_attrs_clauses(tail(attrs), cons(xa_air_fmt_attr(head(attrs)), acc))
 
 # Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+# local
 def xa_air_fmt_src_pos(src):
     if numberp(src):
         return src
@@ -2055,6 +2140,7 @@ def xa_air_fmt_src_pos(src):
         return None
 
 # Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
+# local
 def xa_air_fmt_tail_clauses(facts, src, attrs):
     c1 = (
         None
@@ -2067,10 +2153,12 @@ def xa_air_fmt_tail_clauses(facts, src, attrs):
     return c3
 
 # Formats a single SSA destination binding as (name type).
+# local
 def xa_air_fmt_dst(d):
     return xa_cat5("(", xa_air_sym_repr(nth(0, d)), " ", xa_air_fmt_type(nth(1, d)), ")")
 
 # Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...).
+# local
 def xa_air_fmt_dsts_loop(ds, acc):
     if (ds is None):
         return xa_cat3("(", xa_air_join_sp(reverse(acc)), ")")
@@ -2078,6 +2166,7 @@ def xa_air_fmt_dsts_loop(ds, acc):
         return xa_air_fmt_dsts_loop(tail(ds), cons(xa_air_fmt_dst(head(ds)), acc))
 
 # Formats an instruction's destination list, omitting outer parens for single-result bindings.
+# local
 def xa_air_fmt_dsts(ds):
     if (tail(ds) is None):
         return xa_air_fmt_dst(head(ds))
@@ -2085,6 +2174,7 @@ def xa_air_fmt_dsts(ds):
         return xa_air_fmt_dsts_loop(ds, None)
 
 # Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands.
+# local
 def xa_air_split_hcase_args(xs, arms_acc, def_blk, extra_acc):
     if (xs is None):
         return [reverse(arms_acc), def_blk, reverse(extra_acc)]
@@ -2098,6 +2188,7 @@ def xa_air_split_hcase_args(xs, arms_acc, def_blk, extra_acc):
             return xa_air_split_hcase_args(tail(xs), arms_acc, def_blk, cons(xa_air_fmt_operand(x), extra_acc))
 
 # Formats h.case into its canonical grouped-arms and (default ...) token sequence.
+# local
 def xa_air_fmt_hcase_parts(args):
     if (args is None):
         return ["h.case"]
@@ -2117,6 +2208,7 @@ def xa_air_fmt_hcase_parts(args):
         return xa_append_fast(p2, extras)
 
 # Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case.
+# local
 def xa_air_fmt_call_str(op, args):
     if al_equal(op, "h.case"):
         return xa_cat3("(", xa_air_join_sp(xa_air_fmt_hcase_parts(args)), ")")
@@ -2128,6 +2220,7 @@ def xa_air_fmt_call_str(op, args):
             return xa_cat5("(", sop, " ", xa_air_join_sp(xa_air_fmt_op_list_loop(args, None)), ")")
 
 # Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses.
+# local
 def xa_air_fmt_inst(ins):
     dsts = xa_air_inst_dsts(ins)
     op = xa_air_inst_op(ins)
@@ -2153,6 +2246,7 @@ def xa_air_fmt_inst(ins):
             return xa_cat5("      (= ", dstr, (" " + cstr), (" " + xa_air_join_sp(clauses)), ")")
 
 # Splits a switch terminator's argument tail into formatted arms and the final default block ref.
+# local
 def xa_air_fmt_switch_arms(xs, arms_acc):
     if (xs is None):
         return cons(reverse(arms_acc), None)
@@ -2162,6 +2256,7 @@ def xa_air_fmt_switch_arms(xs, arms_acc):
         return xa_air_fmt_switch_arms(tail(xs), cons(xa_air_fmt_sw_arm(head(xs)), arms_acc))
 
 # Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators.
+# local
 def xa_air_fmt_term(tm):
     op = xa_air_term_op(tm)
     args = xa_air_term_args(tm)
@@ -2198,6 +2293,7 @@ def xa_air_fmt_term(tm):
     return xa_cat3("      (", xa_air_join_sp(xa_append_fast(core, clauses)), ")")
 
 # Tail-recursively formats a list of attribute symbol names using canonical escaping.
+# local
 def xa_air_fmt_sym_list(xs, acc):
     if (xs is None):
         return reverse(acc)
@@ -2205,6 +2301,7 @@ def xa_air_fmt_sym_list(xs, acc):
         return xa_air_fmt_sym_list(tail(xs), cons(xa_air_sym_repr(head(xs)), acc))
 
 # Appends all formatted instructions of a basic block onto a reversed string accumulator.
+# local
 def xa_air_fmt_blk_insts(insts, i, n, acc):
     if (i >= n):
         return acc
@@ -2212,6 +2309,7 @@ def xa_air_fmt_blk_insts(insts, i, n, acc):
         return xa_air_fmt_blk_insts(insts, al_wrap((i + 1)), n, cons("\n", cons(xa_air_fmt_inst(al_vec_ref(insts, i)), acc)))
 
 # Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator.
+# local
 def xa_air_fmt_block(blk, acc):
     bname = xa_air_sym_repr(xa_air_blk_name(blk))
     pstr = xa_air_fmt_params_loop(xa_air_blk_params(blk), None)
@@ -2232,6 +2330,7 @@ def xa_air_fmt_block(blk, acc):
     return acc4
 
 # Appends all formatted basic blocks of a function onto a reversed string accumulator.
+# local
 def xa_air_fmt_fn_blocks(blocks, i, n, acc):
     if (i >= n):
         return acc
@@ -2239,6 +2338,7 @@ def xa_air_fmt_fn_blocks(blocks, i, n, acc):
         return xa_air_fmt_fn_blocks(blocks, al_wrap((i + 1)), n, xa_air_fmt_block(al_vec_ref(blocks, i), cons("\n", acc)))
 
 # Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause.
+# local
 def xa_air_fmt_fn_extra_attrs(xs, acc):
     if (xs is None):
         return reverse(acc)
@@ -2253,6 +2353,7 @@ def xa_air_fmt_fn_extra_attrs(xs, acc):
             ))
 
 # Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
+# local
 def xa_air_fmt_fn_attrs(fn):
     effs = xa_air_fn_effects(fn)
     caps = xa_air_fn_caps(fn)
@@ -2271,6 +2372,7 @@ def xa_air_fmt_fn_attrs(fn):
     return p3
 
 # Appends a complete formatted (func ...) definition onto a reversed string accumulator.
+# local
 def xa_air_fmt_fn_into(fn, acc):
     fname = xa_air_sym_repr(xa_air_fn_name(fn))
     pstr = xa_air_fmt_params_loop(xa_air_fn_params(fn), None)
@@ -2292,6 +2394,7 @@ def xa_air_print_fn(fn):
     return xa_join_rev(xa_air_fmt_fn_into(fn, None))
 
 # Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
+# local
 def xa_air_fmt_mod_data(ds, acc):
     if (ds is None):
         return acc
@@ -2307,6 +2410,7 @@ def xa_air_fmt_mod_data(ds, acc):
         return xa_air_fmt_mod_data(tail(ds), cons(line, cons("\n", acc)))
 
 # Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.
+# local
 def xa_air_fmt_mod_funcs(fns, acc):
     if (fns is None):
         return acc
@@ -2346,6 +2450,7 @@ def xa_air_wproof_fact_errs(fn, fname, acc):
     return xa_air_wproof_blk_errs(blocks, 0, l_p, fname, e1)
 
 # True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
+# local
 def xa_air_wproof_h_ops_p(blocks, b):
     if (b >= al_len(blocks)):
         return None
@@ -2355,6 +2460,7 @@ def xa_air_wproof_h_ops_p(blocks, b):
         return xa_air_wproof_h_ops_p(blocks, al_wrap((b + 1)))
 
 # Scan of instructions `i..` for xa-air-wproof-h-ops-p.
+# local
 def xa_air_wproof_h_insts_p(insts, i):
     if (i >= al_len(insts)):
         return None
@@ -2371,6 +2477,7 @@ def xa_air_wproof_h_insts_p(insts, i):
         return xa_air_wproof_h_insts_p(insts, al_wrap((i + 1)))
 
 # Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
+# local
 def xa_air_wproof_blk_errs(blocks, b, l_p, fname, acc):
     if (b >= al_len(blocks)):
         return acc
@@ -2381,6 +2488,7 @@ def xa_air_wproof_blk_errs(blocks, b, l_p, fname, acc):
         return xa_air_wproof_blk_errs(blocks, al_wrap((b + 1)), l_p, fname, xa_air_wproof_inst_errs(xa_air_blk_insts(blk), 0, fname, e1))
 
 # Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
+# local
 def xa_air_wproof_ps_errs(ps, all, ok_place, l_p, fname, acc):
     if (ps is None):
         return acc
@@ -2388,6 +2496,7 @@ def xa_air_wproof_ps_errs(ps, all, ok_place, l_p, fname, acc):
         return xa_air_wproof_ps_errs(tail(ps), all, ok_place, l_p, fname, xa_air_wproof_fs_errs(xa_air_v_param_facts(head(ps)), all, ok_place, l_p, fname, acc))
 
 # Errors of the fact list `fs` of one parameter.
+# local
 def xa_air_wproof_fs_errs(fs, all, ok_place, l_p, fname, acc):
     if (fs is None):
         return acc
@@ -2398,6 +2507,7 @@ def xa_air_wproof_fs_errs(fs, all, ok_place, l_p, fname, acc):
         return xa_air_wproof_fs_errs(tail(fs), all, ok_place, l_p, fname, (acc if (e is None) else cons(("[AIR verify] " + (fname + (": " + e))), acc)))
 
 # True when every `(C P)` term of `ts` names a parameter of `ps`.
+# local
 def xa_air_wproof_peers_in_p(ts, ps):
     if (ts is None):
         return True
@@ -2407,6 +2517,7 @@ def xa_air_wproof_peers_in_p(ts, ps):
         return None
 
 # True when a parameter of `ps` is named `n`.
+# local
 def xa_air_wproof_param_named_p(ps, n):
     if (ps is None):
         return None
@@ -2416,6 +2527,7 @@ def xa_air_wproof_param_named_p(ps, n):
         return xa_air_wproof_param_named_p(tail(ps), n)
 
 # Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
+# local
 def xa_air_wproof_inst_errs(insts, i, fname, acc):
     if (i >= al_len(insts)):
         return acc
@@ -2429,10 +2541,12 @@ def xa_air_wproof_inst_errs(insts, i, fname, acc):
         return xa_air_wproof_inst_errs(insts, al_wrap((i + 1)), fname, (acc if (e is None) else cons(("[AIR verify] " + (fname + (": " + e))), acc)))
 
 # True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
+# local
 def xa_air_wproof_nt_p(x, k):
     return xa_air_wproof_nt_loop([x], k)
 
 # Worklist loop of xa-air-wproof-nt-p.
+# local
 def xa_air_wproof_nt_loop(stk, k):
     if ((stk is None) or (k <= 0)):
         return None
@@ -2467,6 +2581,7 @@ def xa_air_wproof_peer_drop(fn):
         )
 
 # True for a parameter fact the peer drop removes.
+# local
 def xa_air_wproof_pd_fact_p(f, vt):
     if (not pairp(f)):
         return None
@@ -2496,6 +2611,7 @@ def xa_air_wproof_pd_fact_p(f, vt):
         )
 
 # True when a parameter of `ps` carries a fact the peer drop removes.
+# local
 def xa_air_wproof_pd_ps_p(ps, vt):
     if (ps is None):
         return None
@@ -2505,6 +2621,7 @@ def xa_air_wproof_pd_ps_p(ps, vt):
         return xa_air_wproof_pd_ps_p(tail(ps), vt)
 
 # True when the fact list `fs` holds a fact the peer drop removes.
+# local
 def xa_air_wproof_pd_fs_p(fs, vt):
     if (fs is None):
         return None
@@ -2514,6 +2631,7 @@ def xa_air_wproof_pd_fs_p(fs, vt):
         return xa_air_wproof_pd_fs_p(tail(fs), vt)
 
 # True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
+# local
 def xa_air_wproof_pd_blks_p(blocks, b, vt):
     if (b >= al_len(blocks)):
         return None
@@ -2523,6 +2641,7 @@ def xa_air_wproof_pd_blks_p(blocks, b, vt):
         return xa_air_wproof_pd_blks_p(blocks, al_wrap((b + 1)), vt)
 
 # Parameters `ps` with the dropped facts removed.
+# local
 def xa_air_wproof_pd_ps(ps, vt, acc):
     if (ps is None):
         return reverse(acc)
@@ -2532,6 +2651,7 @@ def xa_air_wproof_pd_ps(ps, vt, acc):
         return xa_air_wproof_pd_ps(tail(ps), vt, cons(([nth(0, p), nth(1, p)] if (fs is None) else [nth(0, p), nth(1, p), fs]), acc))
 
 # Fact list `fs` without the dropped facts.
+# local
 def xa_air_wproof_pd_fs(fs, vt, acc):
     if (fs is None):
         return reverse(acc)
@@ -2541,6 +2661,7 @@ def xa_air_wproof_pd_fs(fs, vt, acc):
         return xa_air_wproof_pd_fs(tail(fs), vt, cons(head(fs), acc))
 
 # Blocks `b..` with the dropped parameter facts removed.
+# local
 def xa_air_wproof_pd_blks(blocks, b, vt, acc):
     if (b >= al_len(blocks)):
         return reverse(acc)
@@ -2564,6 +2685,7 @@ def xa_air_wproof_pd_blks(blocks, b, vt, acc):
 
 # Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
 # internal `(cert ...)` wrapper is never accepted from input.
+# local
 def xa_air_wproof_parse_fact(hd, form):
     if al_equal(hd, "cert"):
         return xa_air_err("air-parse: reserved (cert ...) fact")
@@ -2582,6 +2704,7 @@ def xa_air_wproof_parse_fact(hd, form):
             return xa_air_err("air-parse: invalid len-lin in fact")
 
 # `(C "P")` terms of a parsed `len-lin` form, or 'bad.
+# local
 def xa_air_wproof_parse_terms(xs, acc):
     if (xs is None):
         return reverse(acc)
@@ -2598,6 +2721,7 @@ def xa_air_wproof_parse_terms(xs, acc):
         return sym("bad")
 
 # Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
+# local
 def xa_air_wproof_fmt_fact(f):
     if al_equal(head(f), "cert"):
         return ("(cert " + (xa_air_wproof_fmt_claim(nth(1, f)) + ")"))
@@ -2605,6 +2729,7 @@ def xa_air_wproof_fmt_fact(f):
         return xa_air_wproof_fmt_claim(f)
 
 # Canonical text of a `len-lin` or `shape` claim.
+# local
 def xa_air_wproof_fmt_claim(f):
     if (not pairp(f)):
         return xa_std_format_sexp(f)
@@ -2614,6 +2739,7 @@ def xa_air_wproof_fmt_claim(f):
         return ("(len-lin " + (str(nth(1, f)) + (xa_air_wproof_fmt_named(tail(tail(f)), None) + ")")))
 
 # ` (C P)` texts of named `len-lin` terms.
+# local
 def xa_air_wproof_fmt_named(ts, acc):
     if (ts is None):
         return xa_join_rev(acc)
@@ -2622,6 +2748,7 @@ def xa_air_wproof_fmt_named(ts, acc):
 
 # Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
 # `(shape S)` of a `shape` fact.
+# local
 def xa_air_wproof_fmt_canon(cn):
     if al_truthy(xa_air_wproof_shape_p(cn)):
         return ("(shape " + (xa_air_sym_repr(str(nth(1, cn))) + ")"))
@@ -2629,6 +2756,7 @@ def xa_air_wproof_fmt_canon(cn):
         return ("(len-lin " + (str(head(cn)) + (xa_air_wproof_fmt_idx(tail(cn), None) + ")")))
 
 # ` (C J)` texts of canonical terms.
+# local
 def xa_air_wproof_fmt_idx(ts, acc):
     if (ts is None):
         return xa_join_rev(acc)
@@ -2638,6 +2766,7 @@ def xa_air_wproof_fmt_idx(ts, acc):
 # Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
 # FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
 # generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
+# local
 def xa_air_wproof_fmt_clause(v):
     if (not (pairp(v) and pairp(tail(v)) and pairp(tail(tail(v))))):
         return "(attr wproof ?)"
@@ -2645,6 +2774,7 @@ def xa_air_wproof_fmt_clause(v):
         return ("(attr wproof (" + (xa_air_sym_repr(str(head(v))) + (" (ops" + (xa_air_wproof_fmt_ops(tail(nth(1, v)), None) + (") (wit" + (xa_air_wproof_fmt_wits(tail(nth(2, v)), None) + ")))"))))))
 
 # ` V` texts of clause operands (`_` for a non-variable operand).
+# local
 def xa_air_wproof_fmt_ops(xs, acc):
     if (xs is None):
         return xa_join_rev(acc)
@@ -2652,6 +2782,7 @@ def xa_air_wproof_fmt_ops(xs, acc):
         return xa_air_wproof_fmt_ops(tail(xs), cons((" " + (xa_air_sym_repr(head(xs)) if stringp(head(xs)) else "_")), acc))
 
 # ` (I KIND FACT)` texts of clause witnesses.
+# local
 def xa_air_wproof_fmt_wits(ws, acc):
     if (ws is None):
         return xa_join_rev(acc)
@@ -2667,6 +2798,7 @@ def xa_air_wproof_fmt_wits(ws, acc):
         ))
 
 # Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
+# local
 def xa_air_wproof_fmt_body(x):
     b = (nth(1, x) if pairp(tail(x)) else None)
     k = (str(head(b)) if pairp(b) else "checked")
@@ -2677,6 +2809,7 @@ def xa_air_wproof_fmt_body(x):
         return ("(wproof-body " + (k + ")"))
 
 # ` (I FACT)` texts of a twin's entry facts.
+# local
 def xa_air_wproof_fmt_entry(es, acc):
     if (es is None):
         return xa_join_rev(acc)
@@ -2684,6 +2817,7 @@ def xa_air_wproof_fmt_entry(es, acc):
         return xa_air_wproof_fmt_entry(tail(es), cons((" (" + (str(head(head(es))) + (" " + (xa_air_wproof_fmt_canon(tail(head(es))) + ")")))), acc))
 
 # True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+# local
 def xa_air_v_fcmp_pred_ok_p(pred) -> bool:
     p = string_downcase(str(pred))
     return (
@@ -2944,6 +3078,7 @@ def xa_air_r2u_clone_copy(lbids, hbid: int, blocks, hname, nxt_h, lset_n, sfx, v
         )
         return xa_air_r2u_clone_copy(tail(lbids), hbid, blocks, hname, nxt_h, lset_n, sfx, vren, exit_on_true, ivb_nm, vk, pin_p, cons(xa_air_mk_blk(-1, bn, nps, nis, ntm, nat), acc))
 
+# local
 def xa_air_r2u_clone_all(k: int, trip: int, lbids, hbid: int, blocks, hname, lset_n, defkeys, pfx, exit_on_true, ivb_nm, start: int, stp: int, pin_p, acc):
     if (k >= trip):
         return acc
@@ -3708,6 +3843,7 @@ def xa_air_r2j_apply(fn, blocks: list[Any], nb: int, hit):
     )
     return xa_air_opt_rebuild_fn(fn, blks2)
 
+# local
 def xa_air_r2j_loop_ex(fn, rem: int, max_bi: int):
     if (rem <= 0):
         return fn

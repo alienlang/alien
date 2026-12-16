@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 210 fns, 0 structs | 0 effectful]
 % effects: pmap=1
 -module(alien_mod).
--export([xa_air_parse_type/1, xa_air_parse_fact/1, xa_air_parse_facts_loop/2, xa_air_parse_param/1, xa_air_parse_params_loop/2, xa_air_check_dup_params_loop/2, xa_air_parse_rets_loop/2, xa_air_parse_effs_loop/2, xa_air_parse_caps_loop/2, xa_air_special_float_str/1, xa_air_parse_operand_f/1, xa_air_parse_simple_operand/1, xa_air_parse_blk_ref_args/2, xa_air_parse_blk_ref/1, xa_air_parse_operand/1, xa_air_clause_head_p/1, xa_air_reserved_clause_p/1, xa_air_reserved_fn_attr_p/1, xa_air_reserved_attr_key_p/1, xa_air_attr_has_key_p/2, xa_air_split_tail_clauses_loop/2, xa_air_parse_clauses_loop/4, xa_air_parse_op_list_loop/2, xa_air_op_takes_type0_p/1, xa_air_op_takes_sym0_p/1, xa_air_op_takes_kind0_p/1, xa_air_type_form_p/1, xa_air_parse_type_arg0/1, xa_air_parse_sym_arg0/1, xa_air_guard_kind_p/1, xa_air_parse_kind_arg0/1, xa_air_parse_fact_arg/1, xa_air_parse_sw_key/1, xa_air_parse_sw_arm/1, xa_air_parse_sw_arms_loop/2, xa_air_grouped_sw_arm_elem_p/1, xa_air_all_sw_arms_p/1, xa_air_grouped_sw_arms_p/1, xa_air_default_clause_p/1, xa_air_operand_tag_hd_p/1, xa_air_parse_hcase_flat_loop/2, xa_air_parse_hcase_tail/1, xa_air_parse_typed0_and_rest/2, xa_air_parse_sym0_and_rest/2, xa_air_parse_tc_args/4, xa_air_parse_opt_width_op_p/1, xa_air_parse_op_args/2, xa_air_parse_dst_spec/1, xa_air_parse_dsts_loop/2, xa_air_single_typed_dst_p/1, xa_air_parse_dsts/1, xa_air_parse_inst/1, xa_air_parse_jump_term/1, xa_air_parse_br_term/1, xa_air_split_switch_flat/2, xa_air_parse_switch_term/1, xa_air_finish_term/3, xa_air_parse_term/1, xa_air_term_op_p/1, xa_air_parse_str_attrs_loop/2, xa_air_parse_blk_insts_loop/2, xa_air_parse_block/2, xa_air_reg_params_valtbl/5, xa_air_reg_dsts_valtbl/8, xa_air_reg_insts_valtbl/7, xa_air_parse_blocks_loop/7, xa_air_entry_attr_valid_p/1, xa_air_entry_aliases_ok_p/1, xa_air_parse_fn_attrs_loop/4, xa_air_parse_func/1, xa_air_v_byte_int_p/1, xa_air_v_byte_list_ok_p/1, xa_air_v_byte_vec_ok_loop/3, xa_air_v_byte_vec_ok_p/1, xa_air_v_data_payload_ok_p/2, xa_air_data_kind_valid_p/1, xa_air_parse_data/1, xa_air_parse_mod_items/4, xa_air_parse_mod/1, xa_air_parse_str/1, xa_air_fmt_type/1, xa_air_fmt_fact/1, xa_air_fmt_facts_loop/2, xa_air_fmt_param/1, xa_air_fmt_params_loop/2, xa_air_fmt_rets_loop/2, xa_air_fmt_imm_f/1, xa_air_fmt_simple_operand/1, xa_air_fmt_simple_op_list_loop/2, xa_air_fmt_blk_ref_list/1, xa_air_fmt_blk_ref_br/1, xa_air_fmt_sw_key/1, xa_air_fmt_sw_arm/1, xa_air_fmt_operand/1, xa_air_fmt_op_list_loop/2, xa_air_fmt_attr/1, xa_air_fmt_attrs_clauses/2, xa_air_fmt_src_pos/1, xa_air_fmt_tail_clauses/3, xa_air_fmt_dst/1, xa_air_fmt_dsts_loop/2, xa_air_fmt_dsts/1, xa_air_split_hcase_args/4, xa_air_fmt_hcase_parts/1, xa_air_fmt_call_str/2, xa_air_fmt_inst/1, xa_air_fmt_switch_arms/2, xa_air_fmt_term/1, xa_air_fmt_sym_list/2, xa_air_fmt_blk_insts/4, xa_air_fmt_block/2, xa_air_fmt_fn_blocks/4, xa_air_fmt_fn_extra_attrs/2, xa_air_fmt_fn_attrs/1, xa_air_fmt_fn_into/2, xa_air_print_fn/1, xa_air_fmt_mod_data/2, xa_air_fmt_mod_funcs/2, xa_air_print_mod/1, xa_air_wproof_fact_errs/3, xa_air_wproof_h_ops_p/2, xa_air_wproof_h_insts_p/2, xa_air_wproof_blk_errs/5, xa_air_wproof_ps_errs/6, xa_air_wproof_fs_errs/6, xa_air_wproof_peers_in_p/2, xa_air_wproof_param_named_p/2, xa_air_wproof_inst_errs/4, xa_air_wproof_nt_p/2, xa_air_wproof_nt_loop/2, xa_air_wproof_peer_drop/1, xa_air_wproof_pd_fact_p/2, xa_air_wproof_pd_ps_p/2, xa_air_wproof_pd_fs_p/2, xa_air_wproof_pd_blks_p/3, xa_air_wproof_pd_ps/3, xa_air_wproof_pd_fs/3, xa_air_wproof_pd_blks/4, xa_air_wproof_parse_fact/2, xa_air_wproof_parse_terms/2, xa_air_wproof_fmt_fact/1, xa_air_wproof_fmt_claim/1, xa_air_wproof_fmt_named/2, xa_air_wproof_fmt_canon/1, xa_air_wproof_fmt_idx/2, xa_air_wproof_fmt_clause/1, xa_air_wproof_fmt_ops/2, xa_air_wproof_fmt_wits/2, xa_air_wproof_fmt_body/1, xa_air_wproof_fmt_entry/2, xa_air_v_fcmp_pred_ok_p/1, xa_air_v_check_idx_tail/8, xa_air_v_check_mut_base/7, xa_air_v_check_fcmp/8, xa_air_r2u_ren_ops/7, xa_air_r2u_ren_dsts/3, xa_air_r2u_ren_insts/9, xa_air_r2u_strip_lh/2, xa_air_r2u_build_vren/3, xa_air_r2u_clone_all/15, xa_air_r2_no_frefs_p/2, xa_air_r2u_facts_clean_p/3, xa_air_r2u_try_header/8, xa_air_r2u_emit/15, xa_air_r2m_merge_map/3, xa_air_opt_r2_memfwd_fn/1, xa_air_r2j_bind_params/3, xa_air_r2j_loop_ex/3, xa_air_r2j_loop/2, xa_air_r2rl_cold_trap_p/1, xa_air_r2rl_param_of/5, xa_air_r2rl_no_reg_p/3, xa_air_r2rl_sub_insts/2, xa_air_r2rl_sub_loop/5, xa_air_opt_r2_rec_leaf_fn/1, xa_air_r2eq_targs/3, xa_air_r2eq_dset/4, xa_air_opt_r2_split_dom_eq_fn/1]).
+-export([xa_air_parse_type/1, xa_air_parse_operand_f/1, xa_air_attr_has_key_p/2, xa_air_parse_clauses_loop/4, xa_air_op_takes_type0_p/1, xa_air_parse_fn_attrs_loop/4, xa_air_parse_func/1, xa_air_v_data_payload_ok_p/2, xa_air_data_kind_valid_p/1, xa_air_parse_data/1, xa_air_parse_mod/1, xa_air_parse_str/1, xa_air_fmt_type/1, xa_air_print_fn/1, xa_air_print_mod/1, xa_air_wproof_fact_errs/3, xa_air_wproof_peer_drop/1, xa_air_v_check_idx_tail/8, xa_air_v_check_mut_base/7, xa_air_v_check_fcmp/8, xa_air_r2u_ren_ops/7, xa_air_r2u_ren_dsts/3, xa_air_r2u_ren_insts/9, xa_air_r2u_strip_lh/2, xa_air_r2u_build_vren/3, xa_air_r2_no_frefs_p/2, xa_air_r2u_facts_clean_p/3, xa_air_r2u_try_header/8, xa_air_r2u_emit/15, xa_air_r2m_merge_map/3, xa_air_opt_r2_memfwd_fn/1, xa_air_r2j_bind_params/3, xa_air_r2j_loop/2, xa_air_r2rl_cold_trap_p/1, xa_air_r2rl_param_of/5, xa_air_r2rl_no_reg_p/3, xa_air_r2rl_sub_insts/2, xa_air_r2rl_sub_loop/5, xa_air_opt_r2_rec_leaf_fn/1, xa_air_r2eq_targs/3, xa_air_r2eq_dset/4, xa_air_opt_r2_split_dom_eq_fn/1]).
 
 %% Parses an S-expression scalar or (v/vec elem lanes) vector type into canonical AIR representation.
 xa_air_parse_type(Form) ->
@@ -38,6 +38,7 @@ xa_air_parse_type(Form) ->
 
 %% Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
 %% `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
+% local
 xa_air_parse_fact(Form) ->
     case is_atom(Form) of
         true -> S = al_str(Form),
@@ -105,6 +106,7 @@ xa_air_parse_fact(Form) ->
     end.
 
 %% Tail-recursively parses a list of refinement facts, short-circuiting on the first error.
+% local
 xa_air_parse_facts_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -117,6 +119,7 @@ xa_air_parse_facts_loop(Xs, Acc) ->
     end.
 
 %% Parses a function or block parameter (bare name defaulting to val, or typed with optional facts).
+% local
 xa_air_parse_param(Form) ->
     case is_atom(Form) of
         true -> Nm = xa_air_val_ident_str(Form),
@@ -170,6 +173,7 @@ xa_air_parse_param(Form) ->
     end.
 
 %% Tail-recursively parses a parameter list into canonical (name type facts) entries.
+% local
 xa_air_parse_params_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -182,6 +186,7 @@ xa_air_parse_params_loop(Xs, Acc) ->
     end.
 
 %% Rejects duplicate SSA value names within a parameter list using a balanced string map.
+% local
 xa_air_check_dup_params_loop(Ps, Seen) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> xa_air_ok(true);
@@ -194,6 +199,7 @@ xa_air_check_dup_params_loop(Ps, Seen) ->
     end.
 
 %% Tail-recursively parses a function's return type signature list.
+% local
 xa_air_parse_rets_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -206,6 +212,7 @@ xa_air_parse_rets_loop(Xs, Acc) ->
     end.
 
 %% Folds a list of effect names or integer masks into a validated 9-bit effect bitmask.
+% local
 xa_air_parse_effs_loop(Xs, Mask) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(Mask);
@@ -232,6 +239,7 @@ xa_air_parse_effs_loop(Xs, Mask) ->
     end.
 
 %% Folds a list of capability names or integer masks into a validated 10-bit capability bitmask (0..1023).
+% local
 xa_air_parse_caps_loop(Xs, Mask) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(Mask);
@@ -258,6 +266,7 @@ xa_air_parse_caps_loop(Xs, Mask) ->
     end.
 
 %% Canonicalizes textual special floating-point literals (inf, +inf, -inf, nan).
+% local
 xa_air_special_float_str(S) ->
     Low = string:lowercase(S),
     case ((Low =:= "inf") orelse (Low =:= "+inf")) of
@@ -307,6 +316,7 @@ xa_air_parse_operand_f(V) ->
     end.
 
 %% Parses a non-block-ref AIR operand (literals, SSA vars, and tagged immediate forms).
+% local
 xa_air_parse_simple_operand(Form) ->
     case (Form =:= nil orelse Form =:= []) of
         true -> xa_air_ok(['imm-nil']);
@@ -395,6 +405,7 @@ xa_air_parse_simple_operand(Form) ->
     end.
 
 %% Tail-recursively parses the argument operands passed to a block target reference.
+% local
 xa_air_parse_blk_ref_args(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -407,6 +418,7 @@ xa_air_parse_blk_ref_args(Xs, Acc) ->
     end.
 
 %% Parses a block jump target as either a bare label or (label arg...) carrying block arguments.
+% local
 xa_air_parse_blk_ref(Form) ->
     case (is_atom(Form) orelse is_list(Form)) of
         true -> Bn = xa_air_ident_str(Form),
@@ -430,6 +442,7 @@ xa_air_parse_blk_ref(Form) ->
     end.
 
 %% Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
+% local
 xa_air_parse_operand(Form) ->
     case ((is_list(Form) andalso Form =/= []) andalso
         al_truthy(xa_air_proper_list_p(Form)) andalso
@@ -440,6 +453,7 @@ xa_air_parse_operand(Form) ->
     end.
 
 %% Tests whether an S-expression is a trailing metadata clause (facts, src, ord, reuse, cap, eff, attr).
+% local
 xa_air_clause_head_p(X) ->
     case ((is_list(X) andalso X =/= []) andalso al_truthy(xa_air_proper_list_p(X))) of
         true ->
@@ -477,6 +491,7 @@ xa_air_clause_head_p(X) ->
     end.
 
 %% Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+% local
 % -spec xa_air_reserved_clause_p(any()) -> boolean().
 xa_air_reserved_clause_p(Hd) ->
     ((Hd =:= "wproof") orelse
@@ -493,6 +508,7 @@ xa_air_reserved_clause_p(Hd) ->
 %% Internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`, `raw-f64-v2`,
 %% `closed-world`, and the leaf clone compile's `leaf-nojt`), rejected in parsed input as atoms and as list heads since
 %% `xa-air-v-has-tag-p` matches both shapes.
+% local
 % -spec xa_air_reserved_fn_attr_p(any()) -> boolean().
 xa_air_reserved_fn_attr_p(X) ->
     K = case ((is_list(X) andalso X =/= []) andalso al_truthy(xa_air_proper_list_p(X))) of
@@ -513,6 +529,7 @@ xa_air_reserved_fn_attr_p(X) ->
         (K =:= "leaf-nojt")).
 
 %% Rejects (attr k v) keys that have dedicated first-class clause syntax.
+% local
 xa_air_reserved_attr_key_p(K) ->
     case (K =:= "ord") of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -551,6 +568,7 @@ xa_air_attr_has_key_p(Attrs, K) ->
     end.
 
 %% Strips trailing metadata clauses off a reversed raw argument list, separating operands from clauses.
+% local
 xa_air_split_tail_clauses_loop(RevXs, Clauses) ->
     case ((is_list(RevXs) andalso RevXs =/= []) andalso al_truthy(xa_air_clause_head_p(al_car(RevXs)))) of
         true -> xa_air_split_tail_clauses_loop(al_cdr(RevXs), al_cons(al_car(RevXs), Clauses));
@@ -666,6 +684,7 @@ xa_air_parse_clauses_loop(Xs, Facts, Src, Attrs) ->
     end.
 
 %% Tail-recursively parses a homogeneous list of general AIR operands.
+% local
 xa_air_parse_op_list_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -697,6 +716,7 @@ xa_air_op_takes_type0_p(Op) ->
         (Op =:= "v.store")).
 
 %% Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
+% local
 xa_air_op_takes_sym0_p(Op) ->
     ((Op =:= "call") orelse
         (Op =:= "call.u") orelse
@@ -713,10 +733,12 @@ xa_air_op_takes_sym0_p(Op) ->
         (Op =:= "trap")).
 
 %% Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
+% local
 xa_air_op_takes_kind0_p(Op) ->
     ((Op =:= "h.is") orelse (Op =:= "h.check")).
 
 %% Tests whether a raw argument parses as an explicit (type ...) form or a bare AIR type name.
+% local
 xa_air_type_form_p(X) ->
     case case (is_list(X) andalso X =/= []) of
         true ->
@@ -733,6 +755,7 @@ xa_air_type_form_p(X) ->
     end.
 
 %% Parses a leading type argument, accepting either bare type syntax or explicit (type ...).
+% local
 xa_air_parse_type_arg0(A0) ->
     case ((is_list(A0) andalso A0 =/= []) andalso
         al_truthy(xa_air_proper_list_p(A0)) andalso
@@ -747,6 +770,7 @@ xa_air_parse_type_arg0(A0) ->
     end.
 
 %% Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
+% local
 xa_air_parse_sym_arg0(A0) ->
     case (is_atom(A0) andalso (not (A0 =:= true))) of
         true -> S = al_str(A0),
@@ -764,6 +788,7 @@ xa_air_parse_sym_arg0(A0) ->
     end.
 
 %% Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
+% local
 xa_air_guard_kind_p(K) ->
     (is_list(K) andalso
         (not (K =:= "t")) andalso
@@ -774,6 +799,7 @@ xa_air_guard_kind_p(K) ->
             (not al_null(xa_air_kind_info(K))))).
 
 %% Parses a leading kind argument for h.is/h.check, accepting bare names or (kind ...).
+% local
 xa_air_parse_kind_arg0(A0) ->
     case ((is_list(A0) andalso A0 =/= []) andalso
         al_truthy(xa_air_proper_list_p(A0)) andalso
@@ -794,6 +820,7 @@ xa_air_parse_kind_arg0(A0) ->
     end.
 
 %% Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
+% local
 xa_air_parse_fact_arg(A1) ->
     case ((is_list(A1) andalso A1 =/= []) andalso
         al_truthy(xa_air_proper_list_p(A1)) andalso
@@ -808,6 +835,7 @@ xa_air_parse_fact_arg(A1) ->
     end.
 
 %% Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)).
+% local
 xa_air_parse_sw_key(K) ->
     case is_number(K) of
         true -> xa_air_ok(K);
@@ -845,6 +873,7 @@ xa_air_parse_sw_key(K) ->
     end.
 
 %% Parses a single (key target) branch arm into a (sw-arm key blk-ref) record.
+% local
 xa_air_parse_sw_arm(Arm) ->
     case (not ((is_list(Arm) andalso Arm =/= []) andalso
         al_truthy(xa_air_proper_list_p(Arm)) andalso
@@ -864,6 +893,7 @@ xa_air_parse_sw_arm(Arm) ->
     end.
 
 %% Tail-recursively parses a list of switch arms into sw-arm records.
+% local
 xa_air_parse_sw_arms_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -876,6 +906,7 @@ xa_air_parse_sw_arms_loop(Xs, Acc) ->
     end.
 
 %% Checks whether an element has the 2-item proper-list shape of a grouped switch arm.
+% local
 xa_air_grouped_sw_arm_elem_p(A) ->
     case (is_list(A) andalso A =/= []) of
         true ->
@@ -884,6 +915,7 @@ xa_air_grouped_sw_arm_elem_p(A) ->
     end.
 
 %% Verifies that every entry in a candidate grouped switch-arm list has valid 2-item arm shape.
+% local
 xa_air_all_sw_arms_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -894,6 +926,7 @@ xa_air_all_sw_arms_p(Xs) ->
     end.
 
 %% Distinguishes grouped ((k blk) ...) switch syntax from flat arm lists or tagged (i/sym ...) operands.
+% local
 xa_air_grouped_sw_arms_p(R1) ->
     case (R1 =:= nil orelse R1 =:= []) of
         true -> true;
@@ -908,6 +941,7 @@ xa_air_grouped_sw_arms_p(R1) ->
     end.
 
 %% Recognizes a (default target) clause in switch and h.case forms.
+% local
 xa_air_default_clause_p(X) ->
     case (is_list(X) andalso X =/= []) of
         true ->
@@ -920,6 +954,7 @@ xa_air_default_clause_p(X) ->
     end.
 
 %% Identifies S-expression heads that denote tagged AIR operands rather than h.case dispatch arms.
+% local
 xa_air_operand_tag_hd_p(Hd) ->
     ((Hd =:= "i") orelse
         (Hd =:= "f") orelse
@@ -932,6 +967,7 @@ xa_air_operand_tag_hd_p(Hd) ->
         (Hd =:= "blk")).
 
 %% Parses flat h.case arguments, disambiguating (default ...), tagged operands, and (key target) arms.
+% local
 xa_air_parse_hcase_flat_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -972,6 +1008,7 @@ xa_air_parse_hcase_flat_loop(Xs, Acc) ->
     end.
 
 %% Parses h.case arms and optional default target in either grouped or flat textual syntax.
+% local
 xa_air_parse_hcase_tail(Rest) ->
     case (Rest =:= nil orelse Rest =:= []) of
         true -> xa_air_ok(nil);
@@ -1002,6 +1039,7 @@ xa_air_parse_hcase_tail(Rest) ->
     end.
 
 %% Parses a leading type argument followed by standard operands for typed memory and cast ops.
+% local
 xa_air_parse_typed0_and_rest(A0, Rest) ->
     R0 = xa_air_parse_type_arg0(A0),
     case al_truthy(xa_air_err_p(R0)) of
@@ -1015,6 +1053,7 @@ xa_air_parse_typed0_and_rest(A0, Rest) ->
     end.
 
 %% Parses a leading symbol argument followed by standard operands for calls, traps, and intrinsics.
+% local
 xa_air_parse_sym0_and_rest(A0, Rest) ->
     R0 = xa_air_parse_sym_arg0(A0),
     case al_truthy(xa_air_err_p(R0)) of
@@ -1028,6 +1067,7 @@ xa_air_parse_sym0_and_rest(A0, Rest) ->
     end.
 
 %% Parses l.tc.load/l.tc.store arguments, handling the optional leading type before the TC slot name.
+% local
 xa_air_parse_tc_args(Op, A0, Rest, N) ->
     case (((Op =:= "l.tc.load") andalso ((N =:= 2) orelse (N =:= 3))) orelse
         ((Op =:= "l.tc.store") andalso ((N =:= 3) orelse (N =:= 4)))) of
@@ -1053,6 +1093,7 @@ xa_air_parse_tc_args(Op, A0, Rest, N) ->
     end.
 
 %% Identifies conversion and broadcast ops that accept an optional leading target-type argument.
+% local
 xa_air_parse_opt_width_op_p(Op) ->
     ((Op =:= "l.zext") orelse
         (Op =:= "l.sext") orelse
@@ -1066,6 +1107,7 @@ xa_air_parse_opt_width_op_p(Op) ->
         (Op =:= "v.extract")).
 
 %% Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.
+% local
 xa_air_parse_op_args(Op, RawArgs) ->
     case (RawArgs =:= nil orelse RawArgs =:= []) of
         true -> xa_air_ok(nil);
@@ -1191,6 +1233,7 @@ xa_air_parse_op_args(Op, RawArgs) ->
     end.
 
 %% Parses a single SSA destination as either a bare name (defaulting to val) or (name type).
+% local
 xa_air_parse_dst_spec(Spec) ->
     case is_atom(Spec) of
         true -> Nm = xa_air_val_ident_str(Spec),
@@ -1223,6 +1266,7 @@ xa_air_parse_dst_spec(Spec) ->
     end.
 
 %% Tail-recursively parses a multi-destination list for instructions returning multiple SSA values.
+% local
 xa_air_parse_dsts_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -1235,6 +1279,7 @@ xa_air_parse_dsts_loop(Xs, Acc) ->
     end.
 
 %% Disambiguates a single typed destination (v i64) from a 2-element list of untyped destinations.
+% local
 xa_air_single_typed_dst_p(DstForm) ->
     case ((is_list(DstForm) andalso DstForm =/= []) andalso
         al_truthy(xa_air_proper_list_p(DstForm)) andalso
@@ -1248,6 +1293,7 @@ xa_air_single_typed_dst_p(DstForm) ->
     end.
 
 %% Parses the destination clause of (= dst ...) for bare, single-typed, or multi-value bindings.
+% local
 xa_air_parse_dsts(DstForm) ->
     case (DstForm =:= nil orelse DstForm =:= []) of
         true -> xa_air_ok(nil);
@@ -1269,6 +1315,7 @@ xa_air_parse_dsts(DstForm) ->
     end.
 
 %% Parses a single AIR instruction in either (= dst (op ...)) or void (op ...) form with trailing clauses.
+% local
 xa_air_parse_inst(Form) ->
     case (not ((is_list(Form) andalso Form =/= []) andalso al_truthy(xa_air_proper_list_p(Form)))) of
         true -> xa_air_err("air-parse: malformed instruction");
@@ -1329,6 +1376,7 @@ xa_air_parse_inst(Form) ->
     end.
 
 %% Parses a jump terminator supporting both (jump (blk args...)) and shorthand (jump blk args...).
+% local
 xa_air_parse_jump_term(RawArgs) ->
     case (RawArgs =:= nil orelse RawArgs =:= []) of
         true -> xa_air_err("air-parse: jump requires target block");
@@ -1352,6 +1400,7 @@ xa_air_parse_jump_term(RawArgs) ->
     end.
 
 %% Parses a conditional br terminator's condition operand and true/false block references.
+% local
 xa_air_parse_br_term(RawArgs) ->
     case (not (xa_list_len(RawArgs) =:= 3)) of
         true -> xa_air_err("air-parse: br requires cond and 2 branch targets");
@@ -1372,6 +1421,7 @@ xa_air_parse_br_term(RawArgs) ->
     end.
 
 %% Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses.
+% local
 xa_air_split_switch_flat(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_err("air-parse: switch missing (default ...) clause");
@@ -1382,6 +1432,7 @@ xa_air_split_switch_flat(Xs, Acc) ->
     end.
 
 %% Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses.
+% local
 xa_air_parse_switch_term(RawArgs) ->
     case (xa_list_len(RawArgs) < 2) of
         true -> xa_air_err("air-parse: switch requires value, arms, and default");
@@ -1434,6 +1485,7 @@ xa_air_parse_switch_term(RawArgs) ->
     end.
 
 %% Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
+% local
 xa_air_finish_term(Op, Args, Ci) ->
     case (not al_null(al_nth(0, Ci))) of
         true -> xa_air_err("air-parse: terminators cannot have (facts ...) clause");
@@ -1441,6 +1493,7 @@ xa_air_finish_term(Op, Args, Ci) ->
     end.
 
 %% Parses a basic block's final terminator form (br, switch, jump, ret, tailcall, trap, unreachable, h.catch-ret).
+% local
 xa_air_parse_term(Form) ->
     case (not ((is_list(Form) andalso Form =/= []) andalso al_truthy(xa_air_proper_list_p(Form)))) of
         true -> xa_air_err("air-parse: malformed terminator");
@@ -1513,11 +1566,13 @@ xa_air_parse_term(Form) ->
     end.
 
 %% Tests whether an opcode mnemonic names a block terminator rather than an ordinary instruction.
+% local
 xa_air_term_op_p(Op) ->
     Info = xa_air_op_info_term(Op),
     (not (Info =:= nil orelse Info =:= [])).
 
 %% Tail-recursively parses a list of non-empty symbol or string attribute tags.
+% local
 xa_air_parse_str_attrs_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_ok(lists:reverse(Acc));
@@ -1530,6 +1585,7 @@ xa_air_parse_str_attrs_loop(Xs, Acc) ->
     end.
 
 %% Parses a block's body forms into sequential instructions and requires the final form to be a terminator.
+% local
 xa_air_parse_blk_insts_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_air_err("air-parse: block missing terminator");
@@ -1562,6 +1618,7 @@ xa_air_parse_blk_insts_loop(Xs, Acc) ->
     end.
 
 %% Parses a (block name (params...) [(attrs ...)] insts... term) form into an air-blk record.
+% local
 xa_air_parse_block(Form, BlkId) ->
     case (not ((is_list(Form) andalso Form =/= []) andalso
         al_truthy(xa_air_proper_list_p(Form)) andalso
@@ -1622,6 +1679,7 @@ xa_air_parse_block(Form, BlkId) ->
     end.
 
 %% Registers block parameter SSA bindings into the function value table, rejecting duplicate names.
+% local
 xa_air_reg_params_valtbl(Params, BlkId, Valtbl, ValordRev, Vid) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> xa_air_ok([Valtbl, ValordRev, Vid]);
@@ -1644,6 +1702,7 @@ xa_air_reg_params_valtbl(Params, BlkId, Valtbl, ValordRev, Vid) ->
     end.
 
 %% Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
+% local
 xa_air_reg_dsts_valtbl(Dsts, Op, Facts, BlkId, Idx, Valtbl, ValordRev, Vid) ->
     case (Dsts =:= nil orelse Dsts =:= []) of
         true -> xa_air_ok([Valtbl, ValordRev, Vid]);
@@ -1668,6 +1727,7 @@ xa_air_reg_dsts_valtbl(Dsts, Op, Facts, BlkId, Idx, Valtbl, ValordRev, Vid) ->
     end.
 
 %% Walks all instructions in a block to populate the function's SSA value table and definition order.
+% local
 xa_air_reg_insts_valtbl(Insts, I, N, BlkId, Valtbl, ValordRev, Vid) ->
     case (I >= N) of
         true -> xa_air_ok([Valtbl, ValordRev, Vid]);
@@ -1694,6 +1754,7 @@ xa_air_reg_insts_valtbl(Insts, I, N, BlkId, Valtbl, ValordRev, Vid) ->
     end.
 
 %% Parses all blocks in a function while building its value table, definition order, and block-name index.
+% local
 xa_air_parse_blocks_loop(Bforms, BlkId, BlkAcc, Valtbl, ValordRev, Vid, Blkidx) ->
     case (Bforms =:= nil orelse Bforms =:= []) of
         true -> xa_air_ok([lists:reverse(BlkAcc), Valtbl, lists:reverse(ValordRev), Blkidx]);
@@ -1742,10 +1803,12 @@ xa_air_parse_blocks_loop(Bforms, BlkId, BlkAcc, Valtbl, ValordRev, Vid, Blkidx) 
     end.
 
 %% Validates that an (entry ...) function attribute lists at least one valid exported alias.
+% local
 xa_air_entry_attr_valid_p(Xs) ->
     case (is_list(Xs) andalso Xs =/= []) of true -> xa_air_entry_aliases_ok_p(Xs); false -> nil end.
 
 %% Checks that every entry-point alias in an (entry ...) attribute is a non-empty string or non-t symbol.
+% local
 xa_air_entry_aliases_ok_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -1915,10 +1978,12 @@ xa_air_parse_func(Form) ->
     end.
 
 %% Tests whether a value is a non-float integer in the unsigned byte range 0..255.
+% local
 xa_air_v_byte_int_p(X) ->
     (is_number(X) andalso (not is_float(X)) andalso (X >= 0) andalso (X =< 255)).
 
 %% Validates that a proper list contains only unsigned byte integers (0..255) for static data payloads.
+% local
 xa_air_v_byte_list_ok_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -1932,6 +1997,7 @@ xa_air_v_byte_list_ok_p(Xs) ->
     end.
 
 %% Tail-recursively verifies that every element of a vector is an unsigned byte (0..255).
+% local
 xa_air_v_byte_vec_ok_loop(V, I, N) ->
     case (I >= N) of
         true -> true;
@@ -1942,6 +2008,7 @@ xa_air_v_byte_vec_ok_loop(V, I, N) ->
     end.
 
 %% Tests whether a value is a vector of valid unsigned bytes (0..255).
+% local
 xa_air_v_byte_vec_ok_p(V) ->
     case (is_tuple(V) andalso element(1, V) =:= al_vec) of
         true ->
@@ -2006,6 +2073,7 @@ xa_air_parse_data(Form) ->
     end.
 
 %% Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
+% local
 xa_air_parse_mod_items(Items, DataAcc, FnAcc, AttrAcc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> xa_air_ok([lists:reverse(DataAcc), lists:reverse(FnAcc), lists:reverse(AttrAcc)]);
@@ -2099,6 +2167,7 @@ xa_air_fmt_type(Ty) ->
     end.
 
 %% Renders an atomic or structured AIR refinement fact (kind, tag, range, len-of, len-is, len-class) to canonical text.
+% local
 % -spec xa_air_fmt_fact(any()) -> string().
 xa_air_fmt_fact(F) ->
     case is_list(F) of
@@ -2132,11 +2201,13 @@ xa_air_fmt_fact(F) ->
     end.
 
 %% Tail-recursively formats a list of refinement facts into printable strings.
+% local
 % -spec xa_air_fmt_facts_loop(list(), xa_air_str_list()) -> xa_air_str_list().
 xa_air_fmt_facts_loop(Fs, Acc) ->
     xa_air_map_list_loop(fun xa_air_fmt_fact/1, Fs, Acc).
 
 %% Formats a function or block parameter as (name type) or (name type (facts...)).
+% local
 % -spec xa_air_fmt_param(list()) -> string().
 xa_air_fmt_param(P) ->
     Nm = xa_air_sym_repr(al_nth(0, P)),
@@ -2148,6 +2219,7 @@ xa_air_fmt_param(P) ->
     end.
 
 %% Formats a parameter list as a parenthesized, space-separated sequence.
+% local
 % -spec xa_air_fmt_params_loop(list(), xa_air_str_list()) -> string().
 xa_air_fmt_params_loop(Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
@@ -2156,6 +2228,7 @@ xa_air_fmt_params_loop(Ps, Acc) ->
     end.
 
 %% Formats a function's return type list as a parenthesized, space-separated sequence.
+% local
 % -spec xa_air_fmt_rets_loop(list(), xa_air_str_list()) -> string().
 xa_air_fmt_rets_loop(Rs, Acc) ->
     case (Rs =:= nil orelse Rs =:= []) of
@@ -2164,6 +2237,7 @@ xa_air_fmt_rets_loop(Rs, Acc) ->
     end.
 
 %% Renders a float immediate as (f literal) for hex/numeric literals or (f "str") for special values.
+% local
 % -spec xa_air_fmt_imm_f(string()) -> string().
 xa_air_fmt_imm_f(S) ->
     case (al_truthy(xa_air_hex_imm_p(S)) orelse al_truthy(xa_std_fl_lit_p(S))) of
@@ -2172,6 +2246,7 @@ xa_air_fmt_imm_f(S) ->
     end.
 
 %% Renders a non-block-ref AIR operand (SSA var or tagged immediate) into canonical syntax.
+% local
 % -spec xa_air_fmt_simple_operand(any()) -> string().
 xa_air_fmt_simple_operand(Opnd) ->
     case (not (is_list(Opnd) andalso Opnd =/= [])) of
@@ -2218,11 +2293,13 @@ xa_air_fmt_simple_operand(Opnd) ->
     end.
 
 %% Tail-recursively formats a list of simple operands into canonical text fragments.
+% local
 % -spec xa_air_fmt_simple_op_list_loop(list(), xa_air_str_list()) -> xa_air_str_list().
 xa_air_fmt_simple_op_list_loop(Xs, Acc) ->
     xa_air_map_list_loop(fun xa_air_fmt_simple_operand/1, Xs, Acc).
 
 %% Renders a block reference as a parenthesized (label args...) form (used in switch and h.case arms).
+% local
 % -spec xa_air_fmt_blk_ref_list(list()) -> string().
 xa_air_fmt_blk_ref_list(Br1) ->
     Bn = xa_air_sym_repr(al_nth(1, Br1)),
@@ -2233,6 +2310,7 @@ xa_air_fmt_blk_ref_list(Br1) ->
     end.
 
 %% Renders a br target as bare label when nullary or (label args...) when passing block arguments.
+% local
 % -spec xa_air_fmt_blk_ref_br(list()) -> string().
 xa_air_fmt_blk_ref_br(Br1) ->
     Bn = xa_air_sym_repr(al_nth(1, Br1)),
@@ -2243,6 +2321,7 @@ xa_air_fmt_blk_ref_br(Br1) ->
     end.
 
 %% Renders a switch arm key as a decimal integer or canonical AIR symbol.
+% local
 % -spec xa_air_fmt_sw_key(any()) -> string().
 xa_air_fmt_sw_key(K) ->
     case is_number(K) of
@@ -2251,6 +2330,7 @@ xa_air_fmt_sw_key(K) ->
     end.
 
 %% Renders a (sw-arm key blk-ref) entry as (key (label args...)).
+% local
 % -spec xa_air_fmt_sw_arm(list()) -> string().
 xa_air_fmt_sw_arm(Arm) ->
     K = xa_air_fmt_sw_key(al_nth(1, Arm)),
@@ -2258,6 +2338,7 @@ xa_air_fmt_sw_arm(Arm) ->
     xa_cat5("(", K, " ", Br1, ")").
 
 %% Renders any instruction operand, including (blk label args...) references and sw-arm entries.
+% local
 % -spec xa_air_fmt_operand(any()) -> string().
 xa_air_fmt_operand(Opnd) ->
     case (not (is_list(Opnd) andalso Opnd =/= [])) of
@@ -2279,11 +2360,13 @@ xa_air_fmt_operand(Opnd) ->
     end.
 
 %% Tail-recursively formats a list of general AIR operands into canonical strings.
+% local
 % -spec xa_air_fmt_op_list_loop(list(), xa_air_str_list()) -> xa_air_str_list().
 xa_air_fmt_op_list_loop(Xs, Acc) ->
     xa_air_map_list_loop(fun xa_air_fmt_operand/1, Xs, Acc).
 
 %% Renders an attribute entry as its dedicated clause (ord/reuse/cap/eff) or generic (attr k v).
+% local
 xa_air_fmt_attr(Kv) ->
     case (not ((is_list(Kv) andalso Kv =/= []) andalso al_pairp(al_cdr(Kv)))) of
         true -> xa_cat3("(attr unknown ", xa_std_format_sexp(Kv), ")");
@@ -2351,6 +2434,7 @@ xa_air_fmt_attr(Kv) ->
     end.
 
 %% Tail-recursively formats an instruction or terminator attribute list into trailing clause strings.
+% local
 xa_air_fmt_attrs_clauses(Attrs, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> lists:reverse(Acc);
@@ -2358,6 +2442,7 @@ xa_air_fmt_attrs_clauses(Attrs, Acc) ->
     end.
 
 %% Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+% local
 xa_air_fmt_src_pos(Src) ->
     case is_number(Src) of
         true -> Src;
@@ -2370,6 +2455,7 @@ xa_air_fmt_src_pos(Src) ->
     end.
 
 %% Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
+% local
 xa_air_fmt_tail_clauses(Facts, Src, Attrs) ->
     C1 = case (Facts =:= nil orelse Facts =:= []) of
         true -> nil;
@@ -2387,10 +2473,12 @@ xa_air_fmt_tail_clauses(Facts, Src, Attrs) ->
     C3.
 
 %% Formats a single SSA destination binding as (name type).
+% local
 xa_air_fmt_dst(D) ->
     xa_cat5("(", xa_air_sym_repr(al_nth(0, D)), " ", xa_air_fmt_type(al_nth(1, D)), ")").
 
 %% Formats a multi-value SSA destination list as ((v1 t1) (v2 t2) ...).
+% local
 xa_air_fmt_dsts_loop(Ds, Acc) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> xa_cat3("(", xa_air_join_sp(lists:reverse(Acc)), ")");
@@ -2398,6 +2486,7 @@ xa_air_fmt_dsts_loop(Ds, Acc) ->
     end.
 
 %% Formats an instruction's destination list, omitting outer parens for single-result bindings.
+% local
 xa_air_fmt_dsts(Ds) ->
     case al_null(al_cdr(Ds)) of
         true -> xa_air_fmt_dst(al_car(Ds));
@@ -2405,6 +2494,7 @@ xa_air_fmt_dsts(Ds) ->
     end.
 
 %% Separates h.case arguments into formatted arms, the optional default block ref, and trailing operands.
+% local
 xa_air_split_hcase_args(Xs, ArmsAcc, DefBlk, ExtraAcc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [lists:reverse(ArmsAcc), DefBlk, lists:reverse(ExtraAcc)];
@@ -2426,6 +2516,7 @@ xa_air_split_hcase_args(Xs, ArmsAcc, DefBlk, ExtraAcc) ->
     end.
 
 %% Formats h.case into its canonical grouped-arms and (default ...) token sequence.
+% local
 xa_air_fmt_hcase_parts(Args) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> ["h.case"];
@@ -2445,6 +2536,7 @@ xa_air_fmt_hcase_parts(Args) ->
     end.
 
 %% Renders the (op args...) RHS expression of an assignment instruction, special-casing h.case.
+% local
 xa_air_fmt_call_str(Op, Args) ->
     case (Op =:= "h.case") of
         true -> xa_cat3("(", xa_air_join_sp(xa_air_fmt_hcase_parts(Args)), ")");
@@ -2457,6 +2549,7 @@ xa_air_fmt_call_str(Op, Args) ->
     end.
 
 %% Renders a single AIR instruction line (assignment or void form) with 6-space indentation and clauses.
+% local
 xa_air_fmt_inst(Ins) ->
     Dsts = xa_air_inst_dsts(Ins),
     Op = xa_air_inst_op(Ins),
@@ -2483,6 +2576,7 @@ xa_air_fmt_inst(Ins) ->
     end.
 
 %% Splits a switch terminator's argument tail into formatted arms and the final default block ref.
+% local
 xa_air_fmt_switch_arms(Xs, ArmsAcc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> [lists:reverse(ArmsAcc)];
@@ -2493,6 +2587,7 @@ xa_air_fmt_switch_arms(Xs, ArmsAcc) ->
     end.
 
 %% Renders a block's terminator line with canonical syntax for jump, br, switch, and general terminators.
+% local
 xa_air_fmt_term(Tm) ->
     Op = xa_air_term_op(Tm),
     Args = xa_air_term_args(Tm),
@@ -2527,6 +2622,7 @@ xa_air_fmt_term(Tm) ->
     xa_cat3("      (", xa_air_join_sp(xa_append_fast(Core, Clauses)), ")").
 
 %% Tail-recursively formats a list of attribute symbol names using canonical escaping.
+% local
 xa_air_fmt_sym_list(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -2534,6 +2630,7 @@ xa_air_fmt_sym_list(Xs, Acc) ->
     end.
 
 %% Appends all formatted instructions of a basic block onto a reversed string accumulator.
+% local
 xa_air_fmt_blk_insts(Insts, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -2547,6 +2644,7 @@ xa_air_fmt_blk_insts(Insts, I, N, Acc) ->
     end.
 
 %% Appends a formatted (block ...) form (header, attrs, instructions, terminator) onto a reversed accumulator.
+% local
 xa_air_fmt_block(Blk, Acc) ->
     Bname = xa_air_sym_repr(xa_air_blk_name(Blk)),
     Pstr = xa_air_fmt_params_loop(xa_air_blk_params(Blk), nil),
@@ -2563,6 +2661,7 @@ xa_air_fmt_block(Blk, Acc) ->
     Acc4.
 
 %% Appends all formatted basic blocks of a function onto a reversed string accumulator.
+% local
 xa_air_fmt_fn_blocks(Blocks, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -2576,6 +2675,7 @@ xa_air_fmt_fn_blocks(Blocks, I, N, Acc) ->
     end.
 
 %% Formats non-effects/non-caps function attributes for inclusion in a function's (attrs ...) clause.
+% local
 xa_air_fmt_fn_extra_attrs(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -2598,6 +2698,7 @@ xa_air_fmt_fn_extra_attrs(Xs, Acc) ->
     end.
 
 %% Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
+% local
 xa_air_fmt_fn_attrs(Fn) ->
     Effs = xa_air_fn_effects(Fn),
     Caps = xa_air_fn_caps(Fn),
@@ -2617,6 +2718,7 @@ xa_air_fmt_fn_attrs(Fn) ->
     P3.
 
 %% Appends a complete formatted (func ...) definition onto a reversed string accumulator.
+% local
 xa_air_fmt_fn_into(Fn, Acc) ->
     Fname = xa_air_sym_repr(xa_air_fn_name(Fn)),
     Pstr = xa_air_fmt_params_loop(xa_air_fn_params(Fn), nil),
@@ -2637,6 +2739,7 @@ xa_air_print_fn(Fn) ->
     xa_join_rev(xa_air_fmt_fn_into(Fn, nil)).
 
 %% Appends all formatted (data ...) declarations of a module onto a reversed string accumulator.
+% local
 xa_air_fmt_mod_data(Ds, Acc) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> Acc;
@@ -2653,6 +2756,7 @@ xa_air_fmt_mod_data(Ds, Acc) ->
     end.
 
 %% Appends all formatted (func ...) definitions of a module onto a reversed string accumulator.
+% local
 xa_air_fmt_mod_funcs(Fns, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> Acc;
@@ -2690,6 +2794,7 @@ xa_air_wproof_fact_errs(Fn, Fname, Acc) ->
     xa_air_wproof_blk_errs(Blocks, 0, LP, Fname, E1).
 
 %% True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
+% local
 xa_air_wproof_h_ops_p(Blocks, B) ->
     case (B >= al_len(Blocks)) of
         true -> nil;
@@ -2700,6 +2805,7 @@ xa_air_wproof_h_ops_p(Blocks, B) ->
     end.
 
 %% Scan of instructions `i..` for xa-air-wproof-h-ops-p.
+% local
 xa_air_wproof_h_insts_p(Insts, I) ->
     case (I >= al_len(Insts)) of
         true -> nil;
@@ -2717,6 +2823,7 @@ xa_air_wproof_h_insts_p(Insts, I) ->
     end.
 
 %% Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
+% local
 xa_air_wproof_blk_errs(Blocks, B, LP, Fname, Acc) ->
     case (B >= al_len(Blocks)) of
         true -> Acc;
@@ -2741,6 +2848,7 @@ xa_air_wproof_blk_errs(Blocks, B, LP, Fname, Acc) ->
     end.
 
 %% Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
+% local
 xa_air_wproof_ps_errs(Ps, All, OkPlace, LP, Fname, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -2756,6 +2864,7 @@ xa_air_wproof_ps_errs(Ps, All, OkPlace, LP, Fname, Acc) ->
     end.
 
 %% Errors of the fact list `fs` of one parameter.
+% local
 xa_air_wproof_fs_errs(Fs, All, OkPlace, LP, Fname, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> Acc;
@@ -2801,6 +2910,7 @@ xa_air_wproof_fs_errs(Fs, All, OkPlace, LP, Fname, Acc) ->
     end.
 
 %% True when every `(C P)` term of `ts` names a parameter of `ps`.
+% local
 xa_air_wproof_peers_in_p(Ts, Ps) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> true;
@@ -2812,6 +2922,7 @@ xa_air_wproof_peers_in_p(Ts, Ps) ->
     end.
 
 %% True when a parameter of `ps` is named `n`.
+% local
 xa_air_wproof_param_named_p(Ps, N) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> nil;
@@ -2822,6 +2933,7 @@ xa_air_wproof_param_named_p(Ps, N) ->
     end.
 
 %% Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
+% local
 xa_air_wproof_inst_errs(Insts, I, Fname, Acc) ->
     case (I >= al_len(Insts)) of
         true -> Acc;
@@ -2850,10 +2962,12 @@ xa_air_wproof_inst_errs(Insts, I, Fname, Acc) ->
     end.
 
 %% True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
+% local
 xa_air_wproof_nt_p(X, K) ->
     xa_air_wproof_nt_loop([X], K).
 
 %% Worklist loop of xa-air-wproof-nt-p.
+% local
 xa_air_wproof_nt_loop(Stk, K) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (K =< 0)) of
         true -> nil;
@@ -2894,6 +3008,7 @@ xa_air_wproof_peer_drop(Fn) ->
     end.
 
 %% True for a parameter fact the peer drop removes.
+% local
 xa_air_wproof_pd_fact_p(F, Vt) ->
     case (not (is_list(F) andalso F =/= [])) of
         true -> nil;
@@ -2936,6 +3051,7 @@ xa_air_wproof_pd_fact_p(F, Vt) ->
     end.
 
 %% True when a parameter of `ps` carries a fact the peer drop removes.
+% local
 xa_air_wproof_pd_ps_p(Ps, Vt) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> nil;
@@ -2946,6 +3062,7 @@ xa_air_wproof_pd_ps_p(Ps, Vt) ->
     end.
 
 %% True when the fact list `fs` holds a fact the peer drop removes.
+% local
 xa_air_wproof_pd_fs_p(Fs, Vt) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> nil;
@@ -2956,6 +3073,7 @@ xa_air_wproof_pd_fs_p(Fs, Vt) ->
     end.
 
 %% True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
+% local
 xa_air_wproof_pd_blks_p(Blocks, B, Vt) ->
     case (B >= al_len(Blocks)) of
         true -> nil;
@@ -2966,6 +3084,7 @@ xa_air_wproof_pd_blks_p(Blocks, B, Vt) ->
     end.
 
 %% Parameters `ps` with the dropped facts removed.
+% local
 xa_air_wproof_pd_ps(Ps, Vt, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
@@ -2983,6 +3102,7 @@ xa_air_wproof_pd_ps(Ps, Vt, Acc) ->
     end.
 
 %% Fact list `fs` without the dropped facts.
+% local
 xa_air_wproof_pd_fs(Fs, Vt, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> lists:reverse(Acc);
@@ -2993,6 +3113,7 @@ xa_air_wproof_pd_fs(Fs, Vt, Acc) ->
     end.
 
 %% Blocks `b..` with the dropped parameter facts removed.
+% local
 xa_air_wproof_pd_blks(Blocks, B, Vt, Acc) ->
     case (B >= al_len(Blocks)) of
         true -> lists:reverse(Acc);
@@ -3019,6 +3140,7 @@ xa_air_wproof_pd_blks(Blocks, B, Vt, Acc) ->
 
 %% Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
 %% internal `(cert ...)` wrapper is never accepted from input.
+% local
 xa_air_wproof_parse_fact(Hd, Form) ->
     case (Hd =:= "cert") of
         true -> xa_air_err("air-parse: reserved (cert ...) fact");
@@ -3041,6 +3163,7 @@ xa_air_wproof_parse_fact(Hd, Form) ->
     end.
 
 %% `(C "P")` terms of a parsed `len-lin` form, or 'bad.
+% local
 xa_air_wproof_parse_terms(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -3058,6 +3181,7 @@ xa_air_wproof_parse_terms(Xs, Acc) ->
     end.
 
 %% Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
+% local
 xa_air_wproof_fmt_fact(F) ->
     case (al_car(F) =:= "cert") of
         true -> ("(cert " ++ (xa_air_wproof_fmt_claim(al_nth(1, F)) ++ ")"));
@@ -3065,6 +3189,7 @@ xa_air_wproof_fmt_fact(F) ->
     end.
 
 %% Canonical text of a `len-lin` or `shape` claim.
+% local
 xa_air_wproof_fmt_claim(F) ->
     case (not (is_list(F) andalso F =/= [])) of
         true -> xa_std_format_sexp(F);
@@ -3075,6 +3200,7 @@ xa_air_wproof_fmt_claim(F) ->
     end.
 
 %% ` (C P)` texts of named `len-lin` terms.
+% local
 xa_air_wproof_fmt_named(Ts, Acc) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> xa_join_rev(Acc);
@@ -3087,6 +3213,7 @@ xa_air_wproof_fmt_named(Ts, Acc) ->
 
 %% Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
 %% `(shape S)` of a `shape` fact.
+% local
 xa_air_wproof_fmt_canon(Cn) ->
     case al_truthy(xa_air_wproof_shape_p(Cn)) of
         true -> ("(shape " ++ (xa_air_sym_repr(al_str(al_nth(1, Cn))) ++ ")"));
@@ -3094,6 +3221,7 @@ xa_air_wproof_fmt_canon(Cn) ->
     end.
 
 %% ` (C J)` texts of canonical terms.
+% local
 xa_air_wproof_fmt_idx(Ts, Acc) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> xa_join_rev(Acc);
@@ -3107,6 +3235,7 @@ xa_air_wproof_fmt_idx(Ts, Acc) ->
 %% Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
 %% FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
 %% generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
+% local
 xa_air_wproof_fmt_clause(V) ->
     case (not ((is_list(V) andalso V =/= []) andalso al_pairp(al_cdr(V)) andalso al_pairp(al_cdr(al_cdr(V))))) of
         true -> "(attr wproof ?)";
@@ -3114,6 +3243,7 @@ xa_air_wproof_fmt_clause(V) ->
     end.
 
 %% ` V` texts of clause operands (`_` for a non-variable operand).
+% local
 xa_air_wproof_fmt_ops(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> xa_join_rev(Acc);
@@ -3128,6 +3258,7 @@ xa_air_wproof_fmt_ops(Xs, Acc) ->
     end.
 
 %% ` (I KIND FACT)` texts of clause witnesses.
+% local
 xa_air_wproof_fmt_wits(Ws, Acc) ->
     case (Ws =:= nil orelse Ws =:= []) of
         true -> xa_join_rev(Acc);
@@ -3146,6 +3277,7 @@ xa_air_wproof_fmt_wits(Ws, Acc) ->
     end.
 
 %% Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
+% local
 xa_air_wproof_fmt_body(X) ->
     B = case al_pairp(al_cdr(X)) of
         true -> al_nth(1, X);
@@ -3165,6 +3297,7 @@ xa_air_wproof_fmt_body(X) ->
     end.
 
 %% ` (I FACT)` texts of a twin's entry facts.
+% local
 xa_air_wproof_fmt_entry(Es, Acc) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> xa_join_rev(Acc);
@@ -3176,6 +3309,7 @@ xa_air_wproof_fmt_entry(Es, Acc) ->
     end.
 
 %% True when `pred` is a valid IEEE-754 floating-point comparison predicate for `l.fcmp`.
+% local
 % -spec xa_air_v_fcmp_pred_ok_p(any()) -> boolean().
 xa_air_v_fcmp_pred_ok_p(Pred) ->
     P = string:lowercase(al_str(Pred)),
@@ -3489,6 +3623,7 @@ xa_air_r2u_clone_copy(Lbids, Hbid, Blocks, Hname, NxtH, LsetN, Sfx, Vren, ExitOn
             )
     end.
 
+% local
 % -spec xa_air_r2u_clone_all(integer(), integer(), any(), integer(), any(), any(), any(), any(), any(), any(), any(), integer(), integer(), any(), any()) -> any().
 xa_air_r2u_clone_all(K, Trip, Lbids, Hbid, Blocks, Hname, LsetN, Defkeys, Pfx, ExitOnTrue, IvbNm, Start, Stp, PinP, Acc) ->
     case (K >= Trip) of
@@ -4429,6 +4564,7 @@ xa_air_r2j_apply(Fn, Blocks, Nb, Hit) ->
     end,
     xa_air_opt_rebuild_fn(Fn, Blks2).
 
+% local
 % -spec xa_air_r2j_loop_ex(any(), integer(), integer()) -> any().
 xa_air_r2j_loop_ex(Fn, Rem, MaxBi) ->
     case (Rem =< 0) of

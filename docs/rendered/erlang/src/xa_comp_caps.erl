@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_cap_one_mask/1, xa_caps_to_mask_loop/2, xa_caps_to_mask/1, xa_mask_to_caps/1, xa_fncap_add_cap/2, xa_fncap_union_caps/2, xa_fncap_split_dyn/3, xa_fncap_ext_lookup/2, xa_fncap_push_cond/3, xa_fncap_push_case/3, xa_fncap_push_let_rhss/3, xa_fncap_push_letstar/3, xa_fncap_st_new/1, xa_fncap_st_cap/2, xa_fncap_st_mask/2, xa_fncap_st_evars/2, xa_fncap_st_targ/2, xa_fncap_st_callee/2, xa_fncap_st_ind/1, xa_fncap_st_ind_tracked/1, xa_fncap_ind_join/2, xa_fncap_st_escbi/3, xa_fncap_st_escpv/3, xa_fncap_st_escfn/2, xa_fncap_st_esclam/3, xa_fncap_st_pmapfn/2, xa_fncap_st_pmaplam/3, xa_fncap_st_uniq_bit/2, xa_fncap_st_uniq/1, xa_fncap_rawt_fn_eff/1, xa_fncap_rawt_may_be_fn_p/1, xa_fncap_rawt_or_fn_eff_loop/4, xa_fncap_rawt_or_fn_eff/1, xa_fncap_put_bnd/3, xa_fncap_init_bnd/3, xa_fncap_rawt_cont_eff/1, xa_fncap_bind_lam_params/2, xa_fncap_stub_params_ok_p/1, xa_fncap_pure_err_lam_p/3, xa_fncap_let_bnd_peff/4, xa_fncap_rawt_arg_eff/1, xa_fncap_rawt_arg_eff_list/2, xa_fncap_param_eff/2, xa_fncap_evars_all_in_p/2, xa_fncap_eff_params_loop/4, xa_fncap_callee_eff_params/2, xa_fncap_bnd_peff/2, xa_fncap_bnd_peff_any/2, xa_fncap_proj_bi_p/1, xa_fncap_fn_ret_evars_p/2, xa_fncap_rawt_calls_eff_p/1, xa_fncap_rawt_scalar_p/1, xa_fncap_rawt_nom_evars/2, xa_fncap_fn_nom_evars_p/2, xa_fncap_eff_tracked_p/4, xa_fncap_noret/2, xa_fncap_ret_ctor_p/2, xa_fncap_eff_tracked_ctx_p/3, xa_fncap_let_bnd_val/5, xa_fncap_chk_evars_decl/4, xa_fncap_fmt_mask_loop/2, xa_fncap_fmt_mask/1, xa_fncap_any_in_list_p/2, xa_fncap_ho_kind/1, xa_fncap_ho_req/1, xa_fncap_is_inline_lam_p/1, xa_fncap_pure_worker_kind_p/1, xa_fncap_scan_pure_arg/7, xa_fncap_scan_par_vec/7, xa_fncap_scan_ho/7, xa_fncap_scan_eff_args/10, xa_fncap_expand_eff_args/7, xa_fncap_scan_eff_args_loop/10, xa_fncap_cont_kind/2, xa_fncap_container_ctor_p/2, xa_fncap_cont_items/2, xa_fncap_cont_split_loop/5, xa_fncap_cont_split/2, xa_fncap_all_eff_eps/4, xa_fncap_cb_target/4, xa_fncap_dyn_eff_params/4, xa_fncap_scan_ho_cb/8, xa_fncap_push_exprs/3, xa_fncap_mark_uq_name/3, xa_fncap_names_in_up_p/2, xa_fncap_targs_in_up_p/2, xa_fncap_build_upstr_loop/4, xa_fncap_build_upstr/1, xa_fncap_rec_needs_uq_p/2, xa_fncap_scan_call/7, xa_fncap_sym_in_list_p/2, xa_fncap_dup_bnd_p/3, xa_fncap_lam_has_eff_param_p/1, xa_fncap_direct_push_let_rhss/3, xa_fncap_direct_let_shadows_p/2, xa_fncap_direct_push_letstar/5, xa_fncap_direct_push_cond/3, xa_fncap_direct_push_case/3, xa_fncap_var_direct_loop/2, xa_fncap_scan_let_bnds/9, xa_fncap_scan_letstar_bnds/7, xa_fncap_push_seq/4, xa_fncap_push_cond_ret/4, xa_fncap_push_case_ret/4, xa_fncap_push_if_ret/4, xa_fncap_values_comps/1, xa_fncap_push_values_loop/6, xa_fncap_push_values/4, xa_fncap_scan_loop/4, xa_fncap_targs_lams/2, xa_fncap_escbis_mask/3, xa_fncap_analyze_lam_work/15, xa_fncap_analyze_targs_loop/12, xa_fncap_analyze_lams/12, xa_fncap_has_unknown_ext_p/3, xa_fncap_collect_plams_loop/8, xa_fncap_push_body_loop/4, xa_fncap_push_body/3, xa_fncap_scan_exprs/5, xa_fncap_rawt_evars/2, xa_fncap_rawt_has_evar_p/1, xa_fncap_rawps_has_pair_p/1, xa_fncap_index_stypes/5, xa_fncap_build_epm/4, xa_fncap_build_idx/2, xa_fncap_init_one/7, xa_fncap_rec_needs_la_p/2, xa_fncap_init_info_seq/13, xa_fncap_init_chunk_loop/8, xa_fncap_init_chunk_worker/1, xa_fncap_mk_init_tasks/8, xa_fncap_merge_init_items/13, xa_fncap_merge_init_vec/15, xa_fncap_init_info_par/8, xa_fncap_merge_deps/4, xa_fncap_targ_mask_work/5, xa_fncap_targs_has_dyn_p/1, xa_fncap_targs_has_poly_or_ind_p/5, xa_fncap_merge_targs/6, xa_fncap_check_targs_loop/8, xa_fncap_targs_dyn_ee_p/6, xa_fncap_targs_cont_ee_p/6, xa_fncap_targ_repub_p/6, xa_fncap_ret_pubs_evars_p/3, xa_fncap_any_cont_ee_p/5, xa_fncap_fp_step/6, xa_fncap_fp_loop/5, xa_fncap_chk_decl_allowed/3, xa_fncap_chk_inf_caps/5, xa_fncap_fn_mask/3, xa_fncap_unknown_ext_p/4, xa_fncap_fn_hasdyn_p/4, xa_fncap_check_pmapfns/5, xa_fncap_any_dep_eff_p/6, xa_fncap_targs_has_poly_or_unk_p/4, xa_fncap_lam_eff_p/6, xa_fncap_check_pelams/7, xa_fncap_esc_what/1, xa_fncap_check_escbis/5, xa_fncap_check_escfns/8, xa_fncap_check_elams/10, xa_fncap_deps_ext_dyneff_p/3, xa_fncap_pass1_loop/10, xa_fncap_pelams_ind_p/3, xa_fncap_deps_poly_or_ind_p/3, xa_fncap_dep_poly_or_ind_p/3, xa_fncap_pmapfns_ind_p/3, xa_fncap_check_pmap_ind/7, xa_fncap_param_idx_map/3, xa_fncap_param_ind_loop/8]).
+-export([xa_cap_one_mask/1, xa_caps_to_mask/1, xa_mask_to_caps/1, xa_fncap_union_caps/2, xa_fncap_ext_lookup/2, xa_fncap_push_cond/3, xa_fncap_push_case/3, xa_fncap_push_let_rhss/3, xa_fncap_push_letstar/3, xa_fncap_rawt_fn_eff/1, xa_fncap_callee_eff_params/2, xa_fncap_rawt_calls_eff_p/1, xa_fncap_rawt_nom_evars/2, xa_fncap_eff_tracked_p/4, xa_fncap_any_in_list_p/2, xa_fncap_ho_kind/1, xa_fncap_ho_req/1, xa_fncap_is_inline_lam_p/1, xa_fncap_build_upstr/1, xa_fncap_scan_loop/4, xa_fncap_analyze_lam_work/15, xa_fncap_has_unknown_ext_p/3, xa_fncap_scan_exprs/5, xa_fncap_rawt_evars/2, xa_fncap_build_idx/2, xa_fncap_init_info_par/8, xa_fncap_merge_deps/4, xa_fncap_targs_has_dyn_p/1, xa_fncap_merge_targs/6, xa_fncap_check_targs_loop/8, xa_fncap_targs_dyn_ee_p/6, xa_fncap_targs_cont_ee_p/6, xa_fncap_any_cont_ee_p/5, xa_fncap_fp_loop/5, xa_fncap_fn_mask/3, xa_fncap_unknown_ext_p/4, xa_fncap_fn_hasdyn_p/4, xa_fncap_check_pmapfns/5, xa_fncap_lam_eff_p/6, xa_fncap_check_pelams/7, xa_fncap_check_escbis/5, xa_fncap_check_escfns/8, xa_fncap_check_elams/10, xa_fncap_deps_ext_dyneff_p/3, xa_fncap_pass1_loop/10, xa_fncap_check_pmap_ind/7, xa_fncap_param_idx_map/3, xa_fncap_param_ind_loop/8]).
 
 %% Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
 %% `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512; composites `io+ffi`, `io+fs-ro`, `io+fs-rw` OR theirs).
@@ -25,6 +25,7 @@ xa_cap_one_mask(C) ->
     ).
 
 %% Folds a list of capability names into a combined capability bitmask.
+% local
 xa_caps_to_mask_loop(Caps, Acc) ->
     case (Caps =:= nil orelse Caps =:= []) of
         true -> Acc;
@@ -79,6 +80,7 @@ xa_mask_to_caps(Mask) ->
     end.
 
 %% Inserts a non-nil string into a small deduplicated capability/callee list.
+% local
 xa_fncap_add_cap(C, Acc) ->
     case (C =:= nil orelse C =:= []) of
         true -> Acc;
@@ -102,6 +104,7 @@ xa_fncap_union_caps(Cs, Acc) ->
     end.
 
 %% Separates `"dyn"` from concrete capability names in a function's declared capability list.
+% local
 xa_fncap_split_dyn(Cs, Hasdyn, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> al_cons(Hasdyn, lists:reverse(Acc));
@@ -179,10 +182,12 @@ xa_fncap_push_letstar(Bnds, Bnd, Stk) ->
 
 %% Scan state: (caps_mask calset callist ind effesc escfns esclams pmapfns pmaplams escbis hasu targs evars)
 %% Allocates an empty 13-slot capability scan state seeded with initial capability mask `caps0`.
+% local
 xa_fncap_st_new(Caps0) ->
     [Caps0, nil, nil, nil, nil, nil, nil, nil, nil, nil, 0, nil, nil].
 
 %% Sets a required capability's bit in slot 0 of the capability scan state.
+% local
 xa_fncap_st_cap(St, Rc) ->
     case (Rc =:= nil orelse Rc =:= []) of
         true -> St;
@@ -211,6 +216,7 @@ xa_fncap_st_cap(St, Rc) ->
     end.
 
 %% Bitwise-ORs a capability bitmask directly into slot 0 of the capability scan state.
+% local
 xa_fncap_st_mask(St, Mask) ->
     Oldm = al_nth(0, St),
     case ((Oldm band Mask) =:= Mask) of
@@ -234,6 +240,7 @@ xa_fncap_st_mask(St, Mask) ->
     end.
 
 %% Unions invoked polymorphic effect variable names `evs` into slot 12 (`evars`) of the capability scan state.
+% local
 xa_fncap_st_evars(St, Evs) ->
     case (Evs =:= nil orelse Evs =:= []) of
         true -> St;
@@ -256,6 +263,7 @@ xa_fncap_st_evars(St, Evs) ->
     end.
 
 %% Records a typed-effect call-site argument entry in slot 11 (`targs`) of the capability scan state.
+% local
 xa_fncap_st_targ(St, Item) ->
     [
         al_nth(0, St),
@@ -274,6 +282,7 @@ xa_fncap_st_targ(St, Item) ->
     ].
 
 %% Records a direct user-function call dependency in slots 1–2 of the capability scan state.
+% local
 xa_fncap_st_callee(St, Hn) ->
     case (not al_null(xa_sb_has_p(Hn, al_nth(1, St)))) of
         true -> St;
@@ -297,6 +306,7 @@ xa_fncap_st_callee(St, Hn) ->
 
 %% Marks slot 3 (`ind`) when a function performs an indirect/dynamic closure call whose target carries no
 %% tracked effect; `t` always wins over an earlier effect-tracked `'tracked` marker.
+% local
 xa_fncap_st_ind(St) ->
     case (al_nth(3, St) =:= true) of
         true -> St;
@@ -321,6 +331,7 @@ xa_fncap_st_ind(St) ->
 %% Marks slot 3 (`ind`) as an EFFECT-TRACKED dynamic closure call: the target's effect is published by a
 %% type the effect checker already charges the caller for (a callback read out of an `(Router !e)` field,
 %% say), so `!dyn` isolation does not have to cover it even when the module has escaping effectful closures.
+% local
 xa_fncap_st_ind_tracked(St) ->
     case al_null(al_nth(3, St)) of
         true ->
@@ -344,6 +355,7 @@ xa_fncap_st_ind_tracked(St) ->
 
 %% Joins two indirection markers: an untracked call (`t`) wins over an effect-tracked one (`'tracked`),
 %% which wins over no indirection at all.
+% local
 xa_fncap_ind_join(A, B) ->
     case ((A =:= true) orelse (B =:= true)) of
         true -> true;
@@ -358,6 +370,7 @@ xa_fncap_ind_join(A, B) ->
     end.
 
 %% Records an effectful builtin escaping as a first-class value (setting `effesc`, `caps_mask`, and `escbis`).
+% local
 xa_fncap_st_escbi(St, Nm, Rc) ->
     Nc = (al_nth(0, St) bor xa_cap_one_mask(Rc)),
     Nb = xa_fncap_add_cap(Nm, al_nth(9, St)),
@@ -379,10 +392,12 @@ xa_fncap_st_escbi(St, Nm, Rc) ->
 
 %% Records an effect-carrying parameter or binding escaping as a first-class value: same bookkeeping as
 %% `xa-fncap-st-escbi`, but tagged so the `!dyn` diagnostic does not call it an effectful builtin.
+% local
 xa_fncap_st_escpv(St, Nm, Rc) ->
     xa_fncap_st_escbi(St, (" ?pv " ++ Nm), Rc).
 
 %% Records a user function escaping as a first-class value in `escfns` (slot 5) for post-fixpoint effect checks.
+% local
 xa_fncap_st_escfn(St, Nm) ->
     Nf = xa_fncap_add_cap(Nm, al_nth(5, St)),
     [
@@ -402,6 +417,7 @@ xa_fncap_st_escfn(St, Nm) ->
     ].
 
 %% Records an escaping `lambda` `(bnd body)` in `esclams` (slot 6) for deferred nested effect analysis.
+% local
 xa_fncap_st_esclam(St, Nbnd, Lbody) ->
     [
         al_nth(0, St),
@@ -421,6 +437,7 @@ xa_fncap_st_esclam(St, Nbnd, Lbody) ->
 
 %% Records a user function passed as a parallel worker (`pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) for
 %% purity verification.
+% local
 xa_fncap_st_pmapfn(St, Nm) ->
     Np = xa_fncap_add_cap(Nm, al_nth(7, St)),
     [
@@ -440,6 +457,7 @@ xa_fncap_st_pmapfn(St, Nm) ->
     ].
 
 %% Records an inline lambda passed as a parallel worker in `pmaplams` (slot 8) for worker-purity verification.
+% local
 xa_fncap_st_pmaplam(St, Nbnd, Lbody) ->
     [
         al_nth(0, St),
@@ -459,6 +477,7 @@ xa_fncap_st_pmaplam(St, Nbnd, Lbody) ->
 
 %% Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
 %% `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
+% local
 xa_fncap_st_uniq_bit(St, Bit) ->
     Old = al_nth(10, St),
     case ((Old band Bit) =:= Bit) of
@@ -483,6 +502,7 @@ xa_fncap_st_uniq_bit(St, Bit) ->
 
 %% Sets bit 1 of `hasu` (slot 10) when `__xa_uniq`, `with-arena`, or a `!T` lambda param is encountered to
 %% trigger uniqueness checking.
+% local
 xa_fncap_st_uniq(St) ->
     xa_fncap_st_uniq_bit(St, 1).
 
@@ -512,6 +532,7 @@ xa_fncap_rawt_fn_eff(Rawt) ->
 
 %% True when a raw union member without an explicit `(fn ... eff)` annotation may still hold an unannotated callable
 %% (`any`, bare `fn`/`function`, effect-less `(fn ...)`/`(function ...)`, or a nullable wrapper around one).
+% local
 xa_fncap_rawt_may_be_fn_p(Rawt) ->
     case (Rawt =:= nil orelse Rawt =:= []) of
         true -> nil;
@@ -535,6 +556,7 @@ xa_fncap_rawt_may_be_fn_p(Rawt) ->
 
 %% Worker of `xa-fncap-rawt-or-fn-eff` joining the effects of every effect-annotated callable member in a union,
 %% returning `nil` (opaque callable) if any member may hold an unannotated callable or if no member carries an effect.
+% local
 xa_fncap_rawt_or_fn_eff_loop(Ms, Found, Mask, Evs) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true ->
@@ -561,6 +583,7 @@ xa_fncap_rawt_or_fn_eff_loop(Ms, Found, Mask, Evs) ->
 
 %% Returns the joined effect spec of all effect-annotated `(fn ...)` members of a union annotation, or `nil` when any
 %% member is an unannotated callable (`any`/`fn`/effect-less `(fn ...)`) so impure union arms cannot masquerade as pure.
+% local
 xa_fncap_rawt_or_fn_eff(Ms) ->
     xa_fncap_rawt_or_fn_eff_loop(Ms, nil, 0, nil).
 
@@ -569,6 +592,7 @@ xa_fncap_rawt_or_fn_eff(Ms) ->
 %% entry is read only by the effect-tracking test (`xa-fncap-eff-tracked-p`): every escape rule keeps
 %% ignoring it, because merely projecting a callback out of such a parameter is not an escape.
 %% Binds `nm` to `val` in `bnd`, recording `" ?has_eff_bnd"` whenever `val` carries an effect or tracked status.
+% local
 xa_fncap_put_bnd(Nm, Val, Bnd) ->
     case (Val =:= true) of
         true -> xa_avl_put(Nm, true, Bnd);
@@ -576,6 +600,7 @@ xa_fncap_put_bnd(Nm, Val, Bnd) ->
     end.
 
 %% Seeds the capability scanner's lexical binding map `bnd` from function parameters with effect-annotated entries marked.
+% local
 xa_fncap_init_bnd(Params, Rawps, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> Acc;
@@ -614,6 +639,7 @@ xa_fncap_init_bnd(Params, Rawps, Acc) ->
 %% Effect spec of a parameter whose effect-polymorphic callbacks sit inside a container type
 %% (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none or when any
 %% other slot of it could hold an unannotated callable (`xa-fncap-rawt-calls-eff-p`), which a projection could read.
+% local
 xa_fncap_rawt_cont_eff(Rawt) ->
     Pe = xa_fncap_rawt_arg_eff(Rawt),
     case ((is_list(Pe) andalso Pe =/= []) andalso
@@ -625,6 +651,7 @@ xa_fncap_rawt_cont_eff(Rawt) ->
 
 %% Extends `bnd` with lambda parameters from `rawps` as plain opaque bindings, never trusting a `(fn ... eff)`
 %% annotation on them: nothing verifies what a caller passes to a lambda, so calling one must stay an `ind`/`!dyn` call.
+% local
 xa_fncap_bind_lam_params(Rawps, Bnd) ->
     case (Rawps =:= nil orelse Rawps =:= []) of
         true -> Bnd;
@@ -641,6 +668,7 @@ xa_fncap_bind_lam_params(Rawps, Bnd) ->
 
 %% True when `ps` is a proper list of plain 2-element `(param type)` pairs with no `&rest`, refinements, or
 %% `error` parameter shadowing the builtin `error`.
+% local
 xa_fncap_stub_params_ok_p(Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
@@ -662,6 +690,7 @@ xa_fncap_stub_params_ok_p(Ps) ->
 %% True when `val` is a literal 5-element `(lambda ((p0 T0) ...) -> R (error "<msg>"))` stub with no header
 %% contracts/refinements and unshadowed builtin `error` (not in `bnd`, `funs`, or its own parameters), so its
 %% declared effect annotation stays sound even under `--no-typecheck`.
+% local
 xa_fncap_pure_err_lam_p(Val, Bnd, Funs) ->
     case (is_list(Val) andalso Val =/= []) of
         true ->
@@ -722,6 +751,7 @@ xa_fncap_pure_err_lam_p(Val, Bnd, Funs) ->
 %% Extracts an explicit `(fn ... eff)` effect annotation from a typed `let` binding's 3-arg `(__xa_uniq _ rhs (quote T))`
 %% RHS, trusting it only for a literal lambda whose body the checker itself walks (or an unshadowed pure
 %% `(error "<msg>")` stub when `--no-typecheck` is set), never for an opaque value.
+% local
 xa_fncap_let_bnd_peff(B, Notc, Bnd, Funs) ->
     case (al_null((is_list(B) andalso B =/= [])) orelse al_null(al_pairp(al_cdr(B)))) of
         true -> nil;
@@ -757,6 +787,7 @@ xa_fncap_let_bnd_peff(B, Notc, Bnd, Funs) ->
 %% site instantiates. Only the argument-checking path uses this wider search; a parameter's own binding
 %% keeps the narrow `xa-fncap-rawt-fn-eff` reading, and a nominal effect argument such as `(Router !e)` is
 %% left to the precise generic checker.
+% local
 xa_fncap_rawt_arg_eff(Rawt) ->
     Direct = xa_fncap_rawt_fn_eff(Rawt),
     case (not (Direct =:= nil orelse Direct =:= [])) of
@@ -777,6 +808,7 @@ xa_fncap_rawt_arg_eff(Rawt) ->
 %% there is none, or `'multi` when two different ones appear (which no single positional effect can
 %% describe). Only an effect variable widens the escape rule: a container of concretely effectful callbacks
 %% keeps the historical "cannot escape as first-class value without !dyn" treatment.
+% local
 xa_fncap_rawt_arg_eff_list(Xs, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> Acc;
@@ -801,6 +833,7 @@ xa_fncap_rawt_arg_eff_list(Xs, Acc) ->
 %% Effect an argument at this parameter must satisfy. A direct `(fn ... eff)` annotation always counts; a
 %% container's element effect counts only when the callee itself declares every effect variable it names,
 %% because only then can the callee propagate that effect to its own caller.
+% local
 xa_fncap_param_eff(Rawt, Decl) ->
     Direct = xa_fncap_rawt_fn_eff(Rawt),
     case (not (Direct =:= nil orelse Direct =:= [])) of
@@ -815,6 +848,7 @@ xa_fncap_param_eff(Rawt, Decl) ->
     end.
 
 %% Tests whether every effect variable name in `evs` is declared in `target`.
+% local
 xa_fncap_evars_all_in_p(Evs, Target) ->
     case (Evs =:= nil orelse Evs =:= []) of
         true -> true;
@@ -825,6 +859,7 @@ xa_fncap_evars_all_in_p(Evs, Target) ->
     end.
 
 %% Collect declared effect-parameter indices for a generic function signature.
+% local
 xa_fncap_eff_params_loop(Rawps, Idx, Decl, Acc) ->
     case (Rawps =:= nil orelse Rawps =:= []) of
         true -> lists:reverse(Acc);
@@ -856,6 +891,7 @@ xa_fncap_callee_eff_params(Callee, Stypes) ->
 %% Checks whether `bnd` binds `nm` to an unshadowed effect-annotated parameter `("eff" mask evars)`, returning it or `nil`.
 %% A `"cont"` container binding is deliberately NOT returned here: projecting a callback out of a container
 %% is not a call of it and not an escape of it, so every caller of this lookup keeps its previous behavior.
+% local
 xa_fncap_bnd_peff(Nm, Bnd) ->
     Pe = xa_fncap_bnd_peff_any(Nm, Bnd),
     case ((not (Pe =:= nil orelse Pe =:= [])) andalso al_null(xa_nth_safe(3, Pe))) of
@@ -865,6 +901,7 @@ xa_fncap_bnd_peff(Nm, Bnd) ->
 
 %% Same lookup as `xa-fncap-bnd-peff`, but container (`"cont"`) bindings count too: used only to decide
 %% whether a dynamic call target is effect-tracked.
+% local
 xa_fncap_bnd_peff_any(Nm, Bnd) ->
     Bh = xa_avl_get(Nm, Bnd),
     case ((not (Bh =:= nil orelse Bh =:= [])) andalso
@@ -876,6 +913,7 @@ xa_fncap_bnd_peff_any(Nm, Bnd) ->
 
 %% Builtins that read a callback back out of a container: the effect an effect-tracked container publishes
 %% travels with the element, so calling that element is still an accounted dynamic call.
+% local
 xa_fncap_proj_bi_p(Bn) ->
     xa_str_in(
         Bn,
@@ -905,6 +943,7 @@ xa_fncap_proj_bi_p(Bn) ->
 %% no parameter mentions is bound by nothing at a call site (`(def (get-h !e) ((r any)) -> (fn (map) map !e) ...)`),
 %% and an `any` or effect-less slot (`(pair (fn (i64) i64 !e) any)`) charges no effect, so neither makes a dynamic
 %% call through the result effect-tracked.
+% local
 xa_fncap_fn_ret_evars_p(Fn, Stypes) ->
     Ghit = case (Stypes =:= nil orelse Stypes =:= []) of
         true -> nil;
@@ -965,6 +1004,7 @@ xa_fncap_rawt_calls_eff_p(Stk) ->
     end.
 
 %% Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors).
+% local
 xa_fncap_rawt_scalar_p(S) ->
     case xa_str_in(
         S,
@@ -1031,6 +1071,7 @@ xa_fncap_rawt_nom_evars(Stk, Acc) ->
 %% effect argument (`(r (Router !e))`). Only a DIRECT call lets the type checker instantiate that variable from
 %% the argument and charge the caller for it, so a `funcall`/`apply`/`spawn` naming `fn` is an unaccounted
 %% dynamic call (`(funcall dispatch io-router req)` would otherwise run the `!io` handler uncharged).
+% local
 xa_fncap_fn_nom_evars_p(Fn, Stypes) ->
     Ghit = case (Stypes =:= nil orelse Stypes =:= []) of
         true -> nil;
@@ -1094,6 +1135,7 @@ xa_fncap_eff_tracked_p(E, Bnd, Stypes, Depth) ->
 %% Marks `bnd` as being OUTSIDE the enclosing function's return position, so an effect-polymorphic value
 %% escaping here is not covered by the declared return type's effect variables. Only a function whose return
 %% type publishes an effect variable pays for the marker, so the common path allocates nothing.
+% local
 xa_fncap_noret(Bnd, Effctx) ->
     case (al_null(xa_nth_safe(4, Effctx)) orelse (not al_null(xa_sb_has_p(" ?noret", Bnd)))) of
         true -> Bnd;
@@ -1105,6 +1147,7 @@ xa_fncap_noret(Bnd, Effctx) ->
 %% callback reaching the return value through one of them is still published by the declared return type.
 %% `values` is excluded on purpose: nothing here says WHICH component a callback lands in, and C2's
 %% `(values (NoBox 0) (vec-set slot 0 f))` hides `f` in the component that publishes no effect.
+% local
 xa_fncap_ret_ctor_p(Hn, Bnd) ->
     case al_null(xa_sb_has_p(Hn, Bnd)) of
         true ->
@@ -1127,6 +1170,7 @@ xa_fncap_ret_ctor_p(Hn, Bnd) ->
 
 %% Fast-guarded wrapper around `xa-fncap-eff-tracked-p` skipping the walk when neither `bnd` has effect-tracked
 %% bindings nor the module declares any return-effect-polymorphic functions.
+% local
 xa_fncap_eff_tracked_ctx_p(Rhs, Bnd, Effctx) ->
     Idx = xa_nth_safe(6, Effctx),
     case ((not (Idx =:= nil orelse Idx =:= [])) andalso
@@ -1139,6 +1183,7 @@ xa_fncap_eff_tracked_ctx_p(Rhs, Bnd, Effctx) ->
 %% Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
 %% annotation when there is one, `'tracked-val` when the initializer is an effect-tracked projection (so
 %% calling the name later stays an accounted dynamic call), else an opaque `t`.
+% local
 xa_fncap_let_bnd_val(B, Rhs, Bnd, Funs, Effctx) ->
     Pe = xa_fncap_let_bnd_peff(B, xa_nth_safe(3, Effctx), Bnd, Funs),
     case (not (Pe =:= nil orelse Pe =:= [])) of
@@ -1150,6 +1195,7 @@ xa_fncap_let_bnd_val(B, Rhs, Bnd, Funs, Effctx) ->
     end.
 
 %% Verifies every effect variable in `evars` is declared in `effdecl-set` on `curfn`, raising a capability error if missing.
+% local
 xa_fncap_chk_evars_decl(Evars, EffdeclSet, Curfn, What) ->
     case (Evars =:= nil orelse Evars =:= []) of
         true -> true;
@@ -1161,6 +1207,7 @@ xa_fncap_chk_evars_decl(Evars, EffdeclSet, Curfn, What) ->
     end.
 
 %% Formats a capability bitmask as `()`, `!cap`, or `(!c1 !c2 ...)` for effect error diagnostics.
+% local
 xa_fncap_fmt_mask_loop(Cs, Acc) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> (Acc ++ ")");
@@ -1173,6 +1220,7 @@ xa_fncap_fmt_mask_loop(Cs, Acc) ->
     end.
 
 %% Formats a capability bitmask into readable surface syntax (`()`, `!io`, `(!io !fs)`).
+% local
 xa_fncap_fmt_mask(Mask) ->
     case (Mask =:= 0) of
         true -> "()";
@@ -1262,11 +1310,13 @@ xa_fncap_is_inline_lam_p(X) ->
 
 %% Identifies parallel worker forms (`pmap`, `pmap-vec`, `pfold`, `__xa_future`, `__xa_par_run`) whose
 %% worker must be pure.
+% local
 xa_fncap_pure_worker_kind_p(Kind) ->
     ((Kind =:= 2) orelse (Kind =:= 4) orelse (Kind =:= 5) orelse (Kind =:= 6) orelse (Kind =:= 7)).
 
 %% Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
 %% functions (`stypes`) and recording user fns/lambdas for purity checks.
+% local
 xa_fncap_scan_pure_arg(Targ, Kind, Bnd, Funs, Stypes, St, Sr) ->
     case (is_atom(Targ) andalso al_null(xa_sb_has_p(al_str(Targ), Bnd))) of
         true -> Tn = al_str(Targ),
@@ -1329,6 +1379,7 @@ end)
     end.
 
 %% Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity.
+% local
 xa_fncap_scan_par_vec(Elems, Kind, Bnd, Funs, Stypes, St, Sr) ->
     case (Elems =:= nil orelse Elems =:= []) of
         true -> al_cons(St, Sr);
@@ -1339,6 +1390,7 @@ xa_fncap_scan_par_vec(Elems, Kind, Bnd, Funs, Stypes, St, Sr) ->
 
 %% Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
 %% for caps, indirection, and worker purity.
+% local
 xa_fncap_scan_ho(Kind, Args, Bnd, Rem, Funs, St, Effctx) ->
     St0 = xa_fncap_st_cap(St, xa_fncap_ho_req(Kind)),
     Nbd = xa_fncap_noret(Bnd, Effctx),
@@ -1480,6 +1532,7 @@ xa_fncap_scan_ho(Kind, Args, Bnd, Rem, Funs, St, Effctx) ->
 
 %% Checks direct call arguments against a callee's effect-annotated parameters, expanding an inline
 %% container constructor in an effect-checked position first so its elements are checked one by one.
+% local
 xa_fncap_scan_eff_args(Callee, Args, Idx, Eps, Bnd, Funs, Stypes, Notc, St, Sr) ->
     Ex = xa_fncap_expand_eff_args(Args, Idx, Eps, Bnd, nil, nil, Idx),
     xa_fncap_scan_eff_args_loop(Callee, al_car(Ex), Idx, al_cdr(Ex), Bnd, Funs, Stypes, Notc, St, Sr).
@@ -1489,6 +1542,7 @@ xa_fncap_scan_eff_args(Callee, Args, Idx, Eps, Bnd, Funs, Stypes, Notc, St, Sr) 
 %% tail-recursive scan. The non-element parts of the constructor (a `put` receiver and key) follow the
 %% elements with no effect entry, so they are still scanned as ordinary arguments. Everything else is
 %% passed through unchanged.
+% local
 xa_fncap_expand_eff_args(Args, Idx, Eps, Bnd, Aacc, Eacc, Nidx) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> al_cons(lists:reverse(Aacc), Eacc);
@@ -1530,6 +1584,7 @@ xa_fncap_expand_eff_args(Args, Idx, Eps, Bnd, Aacc, Eacc, Nidx) ->
     end.
 
 %% Worker of `xa-fncap-scan-eff-args` partitioning already-expanded call arguments into `targs` vs normal
+% local
 xa_fncap_scan_eff_args_loop(Callee, Args, Idx, Eps, Bnd, Funs, Stypes, Notc, St, Sr) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> al_cons(St, Sr);
@@ -1694,6 +1749,7 @@ xa_fncap_scan_eff_args_loop(Callee, Args, Idx, Eps, Bnd, Funs, Stypes, Notc, St,
 %% Classifies an inline container constructor argument whose elements land in a parameter whose element
 %% type carries the callee's effect: `1` for a `list`/`vec` literal (every argument is an element), `2` for
 %% a `put`/`map-put` insertion (only the value is), `0` for anything else.
+% local
 xa_fncap_cont_kind(A, Bnd) ->
     case (al_null((is_list(A) andalso A =/= [])) orelse
         al_null(is_atom(al_car(A))) orelse
@@ -1715,10 +1771,12 @@ xa_fncap_cont_kind(A, Bnd) ->
 %% Recognizes an inline container constructor argument (`(list ...)`, `(vec ...)`, `#(...)`,
 %% `(put m k v)`) whose elements land in a parameter whose element type carries the callee's effect, so
 %% each element is checked against that effect instead of counting as an unconstrained escape.
+% local
 xa_fncap_container_ctor_p(A, Bnd) ->
     (xa_fncap_cont_kind(A, Bnd) > 0).
 
 %% Tags each argument of a `list`/`vec` literal as an element candidate for `xa-fncap-cont-split-loop`.
+% local
 xa_fncap_cont_items(Xs, Acc) ->
     case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> lists:reverse(Acc);
@@ -1729,6 +1787,7 @@ xa_fncap_cont_items(Xs, Acc) ->
 %% candidate becomes an element unless it is itself a container, in which case its own parts are queued.
 %% `n` bounds the work so a pathological literal cannot blow up the scan; exceeding it gives up (`nil`),
 %% which leaves the argument opaque exactly as before this expansion existed.
+% local
 xa_fncap_cont_split_loop(Stk, Bnd, Elems, Others, N) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> al_cons(lists:reverse(Elems), lists:reverse(Others));
@@ -1768,6 +1827,7 @@ xa_fncap_cont_split_loop(Stk, Bnd, Elems, Others, N) ->
 %% element effect and the remaining sub-expressions that stay ordinary arguments, flattening nested
 %% containers so `(list (list io-fn))` and `(put (make-map) "k" io-fn)` are checked element by element.
 %% Returns `(elems . others)`, or `nil` when the argument is not a container constructor.
+% local
 xa_fncap_cont_split(A, Bnd) ->
     case al_null(xa_fncap_container_ctor_p(A, Bnd)) of
         true -> nil;
@@ -1777,6 +1837,7 @@ xa_fncap_cont_split(A, Bnd) ->
 %% Prepends onto `acc` a positional effect entry for EVERY element of a container constructor, each
 %% carrying the element effect `pe` of the parameter the container flows into, tagged `"cont"` so the
 %% module-wide laundering check can tell a closure built into a container from one passed directly.
+% local
 xa_fncap_all_eff_eps(Xs, Idx, Pe, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -1791,6 +1852,7 @@ xa_fncap_all_eff_eps(Xs, Idx, Pe, Acc) ->
 
 %% Returns `(name . eps)` when the target of a `funcall`/`apply`/`spawn` is an unshadowed user function with
 %% effect-typed callback parameters (whose arguments must be checked like a direct call's), else `nil`.
+% local
 xa_fncap_cb_target(Args, Bnd, Funs, Stypes) ->
     case ((is_list(Args) andalso Args =/= []) andalso
         is_atom(al_car(Args)) andalso
@@ -1812,6 +1874,7 @@ xa_fncap_cb_target(Args, Bnd, Funs, Stypes) ->
 
 %% Records an unchecked dynamic (`'dyn`, plus `ind`) argument for every effect-typed parameter at index >= `from`
 %% (the ones an `apply`/`spawn` feeds from a runtime list).
+% local
 xa_fncap_dyn_eff_params(Callee, Eps, From, St) ->
     case (Eps =:= nil orelse Eps =:= []) of
         true -> St;
@@ -1829,6 +1892,7 @@ xa_fncap_dyn_eff_params(Callee, Eps, From, St) ->
 
 %% Scans `(funcall F a ...)`, `(apply F a ... xs)` or `(spawn F xs)` for a user function F with effect-typed
 %% callback parameters: positional arguments get the direct-call typed-effect checks, list-fed ones count as `'dyn`.
+% local
 xa_fncap_scan_ho_cb(Bn, Cbt, Args, Bnd, Rem, Funs, St, Effctx) ->
     Tn = al_car(Cbt),
     Eps = al_cdr(Cbt),
@@ -1867,6 +1931,7 @@ xa_fncap_scan_ho_cb(Bn, Cbt, Args, Bnd, Rem, Funs, St, Effctx) ->
 
 %% Pushes only compound expressions and symbols from `xs` paired with `bnd` onto the capability scan stack,
 %% skipping inert literals (numbers, strings, `nil`, `t`, floats).
+% local
 xa_fncap_push_exprs(Bnd, Acc, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
@@ -1883,6 +1948,7 @@ xa_fncap_push_exprs(Bnd, Acc, Xs) ->
     end.
 
 %% Sets `hasu` bit 16 on capability scan state `st` when `nm` names a function with `!unique` parameters in `fidx`.
+% local
 xa_fncap_mark_uq_name(St, Nm, Effctx) ->
     Idx = xa_nth_safe(6, Effctx),
     case ((Idx =:= nil orelse Idx =:= []) orelse (al_len(Idx) < 5)) of
@@ -1903,6 +1969,7 @@ xa_fncap_mark_uq_name(St, Nm, Effctx) ->
     end.
 
 %% True when any name in list `nms` matches an entry in string-keyed uniqueness table `up` `(exact-map . low-map)`.
+% local
 xa_fncap_names_in_up_p(Nms, Up) ->
     case (Nms =:= nil orelse Nms =:= []) of
         true -> nil;
@@ -1917,6 +1984,7 @@ xa_fncap_names_in_up_p(Nms, Up) ->
     end.
 
 %% True when any typed-effect argument in `targs` (recursing into `'lamrec`) references a `!unique`-param function in `up`.
+% local
 xa_fncap_targs_in_up_p(Stk, Up) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -1940,6 +2008,7 @@ xa_fncap_targs_in_up_p(Stk, Up) ->
     end.
 
 %% Builds a string-keyed `(exact-map . low-map)` of `!unique`-parameter function names from `utbl` for fused scanning.
+% local
 xa_fncap_build_upstr_loop(Ks, Utbl, Em, Lm) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true ->
@@ -1976,6 +2045,7 @@ xa_fncap_build_upstr(Utbl) ->
 
 %% True when capability summary `rec1` needs uniqueness checking (uses `with-arena`/`__xa_uniq`/unique lambda or
 %% references any `!unique`-parameter function via calls, escapes, parallel workers, or typed-effect args).
+% local
 xa_fncap_rec_needs_uq_p(Rec1, Fidx) ->
     H = al_nth(9, Rec1),
     case (not ((H band 17) =:= 0)) of
@@ -2001,6 +2071,7 @@ xa_fncap_rec_needs_uq_p(Rec1, Fidx) ->
 
 %% Scans a non-special call form `(hn args...)`, validating `xa-try` thunk arity, higher-order calls,
 %% `extern-c` calls, local effect variables, and callee typed-effect arguments.
+% local
 xa_fncap_scan_call(Hn, Args, Bnd, Rem, Funs, St, Effctx) ->
     Abnd = case (al_null(xa_nth_safe(4, Effctx)) orelse al_truthy(xa_fncap_ret_ctor_p(Hn, Bnd))) of
         true -> Bnd;
@@ -2117,6 +2188,7 @@ xa_fncap_scan_call(Hn, Args, Bnd, Rem, Funs, St, Effctx) ->
     end.
 
 %% Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
+% local
 xa_fncap_sym_in_list_p(Nm, Syms) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> nil;
@@ -2127,6 +2199,7 @@ xa_fncap_sym_in_list_p(Nm, Syms) ->
     end.
 
 %% Counts bindings in `bnds` whose bound variable name equals `nm` to detect duplicate parallel `let` binders.
+% local
 xa_fncap_dup_bnd_p(Nm, Bnds, Cnt) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> (Cnt > 1);
@@ -2139,6 +2212,7 @@ xa_fncap_dup_bnd_p(Nm, Bnds, Cnt) ->
     end.
 
 %% Tests whether any parameter spec in a lambda's `rawps` carries an explicit `(fn ... eff)` effect annotation.
+% local
 xa_fncap_lam_has_eff_param_p(Rawps) ->
     case al_null((is_list(Rawps) andalso Rawps =/= [])) of
         true -> nil;
@@ -2151,6 +2225,7 @@ xa_fncap_lam_has_eff_param_p(Rawps) ->
     end.
 
 %% Pushes every RHS of a `let` binding list onto the direct-call escape-check stack, returning `'bad` on malformed entries.
+% local
 xa_fncap_direct_push_let_rhss(Bnds, InLam, Stk) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> Stk;
@@ -2165,6 +2240,7 @@ xa_fncap_direct_push_let_rhss(Bnds, InLam, Stk) ->
     end.
 
 %% Checks whether any binding in a `let` binding list shadows `nm`, returning `'bad` on malformed binding lists.
+% local
 xa_fncap_direct_let_shadows_p(Bnds, Nm) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> nil;
@@ -2181,6 +2257,7 @@ xa_fncap_direct_let_shadows_p(Bnds, Nm) ->
     end.
 
 %% Sequentially pushes `let*` RHSs (and `body` if `nm` is never shadowed) onto the direct-call escape-check stack.
+% local
 xa_fncap_direct_push_letstar(Bnds, Body, Nm, InLam, Stk) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> xa_push_exprs_with(InLam, Stk, Body);
@@ -2202,6 +2279,7 @@ xa_fncap_direct_push_letstar(Bnds, Body, Nm, InLam, Stk) ->
     end.
 
 %% Pushes all `cond` clause expressions onto the direct-call escape-check stack, returning `'bad` on malformed clauses.
+% local
 xa_fncap_direct_push_cond(Cls, InLam, Stk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> Stk;
@@ -2214,6 +2292,7 @@ xa_fncap_direct_push_cond(Cls, InLam, Stk) ->
     end.
 
 %% Pushes all `case` clause bodies (skipping key datums) onto the direct-call escape-check stack, returning `'bad` on malformed clauses.
+% local
 xa_fncap_direct_push_case(Cls, InLam, Stk) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> Stk;
@@ -2227,6 +2306,7 @@ xa_fncap_direct_push_case(Cls, InLam, Stk) ->
 
 %% Explicit-stack escape verifier proving local binding `nm` is never mutated, never captured by any nested `lambda`,
 %% and never referenced outside direct same-level call head position `(nm arg ...)`.
+% local
 xa_fncap_var_direct_loop(Stk, Nm) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -2355,6 +2435,7 @@ end),
 %% Processes parallel `let` bindings for `xa-fncap-scan-loop`: inlines non-escaping local lambda bodies directly into
 %% the enclosing scan state (binding `'local-lam` in `nbnd`) so direct calls require no `!dyn`. An initializer is
 %% scanned outside return position, and a name bound to an effect-tracked projection keeps that status.
+% local
 xa_fncap_scan_let_bnds(Bnds, Allb, Body, Obnd, Nbnd, Funs, St, Stk, Effctx) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> [Nbnd, St, Stk];
@@ -2423,6 +2504,7 @@ xa_fncap_scan_let_bnds(Bnds, Allb, Body, Obnd, Nbnd, Funs, St, Stk, Effctx) ->
 
 %% Processes sequential `let*` bindings for `xa-fncap-scan-loop`, inlining non-escaping local lambda bodies directly
 %% into the enclosing scan state (binding `'local-lam`) when remaining bindings and body only direct-call it.
+% local
 xa_fncap_scan_letstar_bnds(Bnds, Body, Cbnd, Funs, St, Stk, Effctx) ->
     case al_null((is_list(Bnds) andalso Bnds =/= [])) of
         true -> [Cbnd, St, Stk];
@@ -2481,6 +2563,7 @@ xa_fncap_scan_letstar_bnds(Bnds, Body, Cbnd, Funs, St, Stk, Effctx) ->
     end.
 
 %% Pushes a sequential expression list onto `stk`, marking every non-final expression outside return position (`?noret`).
+% local
 xa_fncap_push_seq(Bnd, Stk, Exprs, Effctx) ->
     case (al_null(xa_nth_safe(4, Effctx)) orelse al_truthy(xa_sb_has_p(" ?noret", Bnd))) of
         true -> xa_push_exprs_with(Bnd, Stk, Exprs);
@@ -2489,6 +2572,7 @@ xa_fncap_push_seq(Bnd, Stk, Exprs, Effctx) ->
 
 %% Pushes `cond` clauses onto `stk`: a body-less clause `(test)` returns `test` (keeps `bnd`); otherwise `test` and
 %% non-final body expressions are marked outside return position (`?noret`).
+% local
 xa_fncap_push_cond_ret(Cls, Bnd, Stk, Effctx) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -2506,6 +2590,7 @@ xa_fncap_push_cond_ret(Cls, Bnd, Stk, Effctx) ->
     end.
 
 %% Pushes `case` clause bodies onto `stk`, marking non-final body expressions outside return position (`?noret`).
+% local
 xa_fncap_push_case_ret(Cls, Bnd, Stk, Effctx) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -2519,6 +2604,7 @@ xa_fncap_push_case_ret(Cls, Bnd, Stk, Effctx) ->
     end.
 
 %% Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
+% local
 xa_fncap_push_if_ret(Args, Bnd, Stk, Effctx) ->
     case al_null((is_list(Args) andalso Args =/= [])) of
         true -> Stk;
@@ -2539,6 +2625,7 @@ xa_fncap_push_if_ret(Args, Bnd, Stk, Effctx) ->
     end.
 
 %% Component types of a declared `(values T0 T1 ...)` return type, or `nil` for any other return type.
+% local
 xa_fncap_values_comps(Rawret) ->
     case ((is_list(Rawret) andalso Rawret =/= []) andalso
         al_truthy(xa_asm_proper_list_p(Rawret)) andalso
@@ -2551,6 +2638,7 @@ xa_fncap_values_comps(Rawret) ->
 %% Pushes the operands of a `(values ...)`, keeping return-position status only on the components whose
 %% declared return-type slot publishes an effect variable. C2 hid an effectful callback in the `(vec any)`
 %% component of a `(values (Box !e) (vec any))` return, which publishes none and must not be covered.
+% local
 xa_fncap_push_values_loop(Args, Idx, Comps, Bnd, Nbnd, Stk) ->
     case al_null((is_list(Args) andalso Args =/= [])) of
         true -> Stk;
@@ -2569,6 +2657,7 @@ xa_fncap_push_values_loop(Args, Idx, Comps, Bnd, Nbnd, Stk) ->
     end.
 
 %% Entry point of `xa-fncap-push-values-loop`, skipped when the function publishes no effect variable at all.
+% local
 xa_fncap_push_values(Args, Bnd, Rem, Effctx) ->
     case al_null(xa_nth_safe(4, Effctx)) of
         true -> xa_push_exprs_with(Bnd, Rem, Args);
@@ -2786,6 +2875,7 @@ xa_fncap_scan_loop(Stk, Funs, St, Effctx) ->
     end.
 
 %% Extracts `'lam` payload `(nbnd lbody)` entries from `targs` onto `acc` for transitive worklist scanning.
+% local
 xa_fncap_targs_lams(Targs, Acc) ->
     case (Targs =:= nil orelse Targs =:= []) of
         true -> Acc;
@@ -2802,6 +2892,7 @@ xa_fncap_targs_lams(Targs, Acc) ->
 
 %% Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
 %% a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
+% local
 xa_fncap_escbis_mask(Escbis, Stypes, Mask) ->
     case (Escbis =:= nil orelse Escbis =:= []) of
         true -> Mask;
@@ -2854,6 +2945,7 @@ xa_fncap_analyze_lam_work(Work, Funs, Caps, Ind, Effesc, Callist, Escfns, Pmapfn
 %% Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records that keep slot 5, the
 %% container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
 %% and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
+% local
 xa_fncap_analyze_targs_loop(Todo, Funs, Effctx, Ind, Effesc, Escfns, Pmapfns, Pmaplams, Escbis, Hasu, Esclams, Acc) ->
     case (Todo =:= nil orelse Todo =:= []) of
         true -> [Ind, Pmapfns, Pmaplams, Hasu, lists:reverse(Acc), Effesc, Escfns, Escbis, Esclams];
@@ -2915,6 +3007,7 @@ xa_fncap_analyze_targs_loop(Todo, Funs, Effctx, Ind, Effesc, Escfns, Pmapfns, Pm
 
 %% Analyzes a list of captured lambdas individually (including nested typed-effect call args) and aggregates
 %% their combined capabilities, dependencies, uniqueness flags, and analyzed typed-effect arguments.
+% local
 xa_fncap_analyze_lams(Lams, Funs, Caps, Ind, Callist, Escfns, Pmapfns, Pmaplams, Hasu, Targs, Effctx, Acc) ->
     case (Lams =:= nil orelse Lams =:= []) of
         true -> [Caps, Ind, Callist, Escfns, Pmapfns, Pmaplams, Hasu, lists:reverse(Acc), Targs];
@@ -2996,6 +3089,7 @@ xa_fncap_has_unknown_ext_p(Deps, Funs, Globs) ->
 
 %% Transitively analyzes nested parallel-worker lambdas discovered inside outer parallel workers,
 %% preserving all nested typed-effect arguments for capability propagation and checking.
+% local
 xa_fncap_collect_plams_loop(Todo, Funs, Ind, Pmapfns, Pelams, Hasu, Ptargs, Effctx) ->
     case (Todo =:= nil orelse Todo =:= []) of
         true -> [Ind, Pmapfns, Pelams, Hasu, Ptargs];
@@ -3016,6 +3110,7 @@ xa_fncap_collect_plams_loop(Todo, Funs, Ind, Pmapfns, Pelams, Hasu, Ptargs, Effc
 %% Pushes a function body onto the scan stack, marking every form but the last as outside return position:
 %% only the value the function actually returns is published by its declared return type, so a callback
 %% escaping into an earlier statement is not covered by the return type's effect variables.
+% local
 xa_fncap_push_body_loop(Bnd, Nbnd, Exprs, Acc) ->
     case al_null((is_list(Exprs) andalso Exprs =/= [])) of
         true -> Acc;
@@ -3027,6 +3122,7 @@ xa_fncap_push_body_loop(Bnd, Nbnd, Exprs, Acc) ->
 
 %% Entry point of `xa-fncap-push-body-loop`, skipped entirely when the function publishes no effect
 %% variable in its return type (then no escape is ever covered and the marker would only cost work).
+% local
 xa_fncap_push_body(Bnd, Exprs, Effctx) ->
     case al_null(xa_nth_safe(4, Effctx)) of
         true -> xa_push_exprs_with(Bnd, nil, Exprs);
@@ -3155,6 +3251,7 @@ xa_fncap_rawt_evars(Stk, Acc) ->
     end.
 
 %% Early-out predicate testing whether a raw type expression tree contains any `!e` effect variable token.
+% local
 xa_fncap_rawt_has_evar_p(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3174,6 +3271,7 @@ xa_fncap_rawt_has_evar_p(Stk) ->
     end.
 
 %% True when any element of a raw parameter type list is a compound list (only compound types can carry `(fn ... eff)`).
+% local
 xa_fncap_rawps_has_pair_p(Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> nil;
@@ -3184,6 +3282,7 @@ xa_fncap_rawps_has_pair_p(Ps) ->
     end.
 
 %% Single pass over `stypes` keys indexing `" ?gfn:"` and `" ?fneffdecl:"` entries and detecting return-effect polymorphism.
+% local
 xa_fncap_index_stypes(Ks, Stypes, Gfn, Fneff, Retp) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> [Gfn, Fneff, Retp];
@@ -3212,6 +3311,7 @@ xa_fncap_index_stypes(Ks, Stypes, Gfn, Fneff, Retp) ->
     end.
 
 %% Precomputes effect-annotated parameter lists for every function in `gfn` that declares compound parameter types.
+% local
 xa_fncap_build_epm(Ks, Gfn, Fneff, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -3273,6 +3373,7 @@ xa_fncap_build_idx(Stypes, Upstr) ->
     end.
 
 %% Scans one function into `(rec1 . has5-p)`, or `nil` for extern/bodyless declarations, using precomputed `fidx`.
+% local
 xa_fncap_init_one(Fn, Fncaps, Funs, Globs, Stypes, Notc, Fidx) ->
     Frec = xa_sb_get_val(Fn, Funs),
     case ((Frec =:= nil orelse Frec =:= []) orelse al_null(al_nth(3, Frec))) of
@@ -3367,6 +3468,7 @@ xa_fncap_init_one(Fn, Fncaps, Funs, Globs, Stypes, Notc, Fidx) ->
     end.
 
 %% True when a scanned function summary may need post-typecheck let/lambda annotation stripping.
+% local
 xa_fncap_rec_needs_la_p(Rec1, Has5) ->
     case Has5 of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -3378,6 +3480,7 @@ xa_fncap_rec_needs_la_p(Rec1, Has5) ->
     end.
 
 %% Sequential capability-summary scanner over `names`, collecting `tbl`, `depnames`, `hasu`, and per-feature function sets.
+% local
 xa_fncap_init_info_seq(Names, Fncaps, Funs, Globs, Stypes, Notc, Fidx, Tbl, Depnames, Hasu, Uqfns, Lafns, Sqfns) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> [Tbl, lists:reverse(Depnames), Hasu, Uqfns, lists:reverse(Lafns), lists:reverse(Sqfns)];
@@ -3440,6 +3543,7 @@ xa_fncap_init_info_seq(Names, Fncaps, Funs, Globs, Stypes, Notc, Fidx, Tbl, Depn
     end.
 
 %% Worker loop scanning one slice of function names into IPC-safe `(fn rec1 has5)` or `('deep . fn)` entries.
+% local
 xa_fncap_init_chunk_loop(Names, Fncaps, Funs, Globs, Stypes, Notc, Fidx, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> lists:reverse(Acc);
@@ -3468,6 +3572,7 @@ xa_fncap_init_chunk_loop(Names, Fncaps, Funs, Globs, Stypes, Notc, Fidx, Acc) ->
     end.
 
 %% `pmap-vec` worker entry scanning one slice of functions for `xa-fncap-init-info-par`.
+% local
 xa_fncap_init_chunk_worker(Task) ->
     xa_fncap_init_chunk_loop(
         al_at(Task, 0),
@@ -3481,6 +3586,7 @@ xa_fncap_init_chunk_worker(Task) ->
     ).
 
 %% Builds the vector of chunk tasks for parallel `xa-fncap-init-info-par`.
+% local
 xa_fncap_mk_init_tasks(Chunks, Fncaps, Funs, Globs, Stypes, Notc, Fidx, Acc) ->
     case (Chunks =:= nil orelse Chunks =:= []) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -3498,6 +3604,7 @@ xa_fncap_mk_init_tasks(Chunks, Fncaps, Funs, Globs, Stypes, Notc, Fidx, Acc) ->
     end.
 
 %% Merges one chunk's `(fn rec1 has5)` / `('deep . fn)` records into the capability summary tables in exact order.
+% local
 xa_fncap_merge_init_items(Items, Tbl, Depnames, Hasu, Uqfns, Lafns, Sqfns, Fncaps, Funs, Globs, Stypes, Notc, Fidx) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> [Tbl, Depnames, Hasu, Uqfns, Lafns, Sqfns];
@@ -3581,6 +3688,7 @@ xa_fncap_merge_init_items(Items, Tbl, Depnames, Hasu, Uqfns, Lafns, Sqfns, Fncap
     end.
 
 %% Merges all parallel chunk vectors from `xa-fncap-init-info-par` in exact chunk order.
+% local
 xa_fncap_merge_init_vec(ResVec, Idx, N, Tbl, Depnames, Hasu, Uqfns, Lafns, Sqfns, Fncaps, Funs, Globs, Stypes, Notc, Fidx) ->
     case (Idx >= N) of
         true -> [Tbl, lists:reverse(Depnames), Hasu, Uqfns, lists:reverse(Lafns), lists:reverse(Sqfns)];
@@ -3668,6 +3776,7 @@ xa_fncap_merge_deps(Deps, Info, Globs, Mask) ->
     end.
 
 %% Explicit-worklist helper computing the transitive capability bitmask of analyzed typed-effect arguments.
+% local
 xa_fncap_targ_mask_work(Stk, Info, Globs, Stypes, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -3712,6 +3821,7 @@ xa_fncap_targs_has_dyn_p(Stk) ->
     end.
 
 %% Explicit-worklist predicate testing whether any typed-effect arg invokes a polymorphic effect var, effect-poly fn, or dynamic call (`ind`).
+% local
 xa_fncap_targs_has_poly_or_ind_p(Stk, Funs, Info, Globs, Stypes) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3861,6 +3971,7 @@ xa_fncap_targs_cont_ee_p(Targs, Encl, Funs, Info, Globs, Stypes) ->
 %% `(acr-child-spec id start)` does passing `start` on to `make-ChildSpec`. The callable then leaves `encl` only
 %% with a value whose type names those variables, so every caller instantiating them with an effectful callable
 %% is itself marked by `xa-fncap-targs-cont-ee-p`, the same rule that lets `encl` return such a value at all.
+% local
 xa_fncap_targ_repub_p(Ta, Encl, Funs, Info, Globs, Stypes) ->
     Kind = al_nth(3, Ta),
     Aval = al_nth(4, Ta),
@@ -3882,6 +3993,7 @@ xa_fncap_targ_repub_p(Ta, Encl, Funs, Info, Globs, Stypes) ->
 
 %% True when `callee`'s declared return type mentions one of the effect variables `evs` that a typed-effect
 %% parameter of it carries, so a callable passed at that parameter may be returned or built into the result.
+% local
 xa_fncap_ret_pubs_evars_p(Callee, Evs, Stypes) ->
     case ((Evs =:= nil orelse Evs =:= []) orelse (Stypes =:= nil orelse Stypes =:= [])) of
         true -> nil;
@@ -3908,6 +4020,7 @@ xa_fncap_any_cont_ee_p(Names, Funs, Info, Globs, Stypes) ->
     end.
 
 %% Runs one inter-procedural capability propagation sweep across functions with dependencies or polymorphic effect calls.
+% local
 xa_fncap_fp_step(Names, Fncaps, Info, Globs, Stypes, Changed) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Changed, Info);
@@ -3954,6 +4067,7 @@ xa_fncap_fp_loop(Names, Fncaps, Info, Globs, Stypes) ->
     end.
 
 %% Verifies every capability declared on a function (other than `!dyn`) is permitted by the module's `--caps` allowlist.
+% local
 xa_fncap_chk_decl_allowed(Fn, Dcaps, Allowed) ->
     case (Dcaps =:= nil orelse Dcaps =:= []) of
         true -> true;
@@ -3966,6 +4080,7 @@ xa_fncap_chk_decl_allowed(Fn, Dcaps, Allowed) ->
     end.
 
 %% Verifies every transitively required capability is declared on the function (enforcing pure-by-default semantics).
+% local
 xa_fncap_chk_inf_caps(Fn, Icaps, Deffcaps, Hasdecl, Rawstr) ->
     case (Icaps =:= nil orelse Icaps =:= []) of
         true -> true;
@@ -4046,6 +4161,7 @@ xa_fncap_check_pmapfns(Fn, Pmapfns, Funs, Info, Globs) ->
     end.
 
 %% Tests whether any dependency of a lambda is effectful, unknown-extern, or (when `chk-dyn`) carries `!dyn`.
+% local
 xa_fncap_any_dep_eff_p(Deps, Funs, Info, Globs, ChkDyn, Fncaps) ->
     case (Deps =:= nil orelse Deps =:= []) of
         true -> nil;
@@ -4062,6 +4178,7 @@ xa_fncap_any_dep_eff_p(Deps, Funs, Info, Globs, ChkDyn, Fncaps) ->
 %% Explicit-worklist predicate testing whether any typed-effect arg inside an escaping or worker lambda
 %% invokes a polymorphic effect var or passes an unknown external function (excluding plain `'dyn` indirection,
 %% which already sets `ind` and is enforced by pass 2 and `xa-fncap-check-pmap-ind`).
+% local
 xa_fncap_targs_has_poly_or_unk_p(Stk, Funs, Info, Globs) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -4137,6 +4254,7 @@ xa_fncap_check_pelams(Fn, Pelams, Funs, Info, Globs, Fncaps, Stypes) ->
 %% Describes an escaping first-class value in the `!dyn` diagnostic: an effect-carrying parameter or
 %% binding recorded by `xa-fncap-st-escpv` reads as one (a struct field carrying both `!e` and a concrete
 %% effect is not a builtin), every other entry is an effectful builtin.
+% local
 xa_fncap_esc_what(Nm) ->
     case ((al_len(Nm) > 5) andalso (al_sub(Nm, 0, 5) =:= " ?pv ")) of
         true -> ("effect-carrying value " ++ al_sub(Nm, 5, al_len(Nm)));
@@ -4322,6 +4440,7 @@ xa_fncap_pass1_loop(Names, Fncaps, Funs, Info, Globs, Stypes, CheckModP, Allowed
 
 %% Checks whether any parallel-worker lambda performs an indirect/dynamic closure call, directly or through a callee
 %% it calls (`xa-fncap-deps-poly-or-ind-p`).
+% local
 xa_fncap_pelams_ind_p(Pelams, Info, Stypes) ->
     case (Pelams =:= nil orelse Pelams =:= []) of
         true -> nil;
@@ -4339,6 +4458,7 @@ xa_fncap_pelams_ind_p(Pelams, Info, Stypes) ->
 %% effect-tracked dynamic call of its own (`ind` = `'tracked`), whose callback the type checker charges only to that
 %% callee's caller. Once effectful closures escape, either can run one inside the worker, which must stay pure. A
 %% callee with an untracked dynamic call is left to pass 2, which requires `!dyn` of it (and so purity checks reject it).
+% local
 xa_fncap_deps_poly_or_ind_p(Deps, Info, Stypes) ->
     case (Deps =:= nil orelse Deps =:= []) of
         true -> nil;
@@ -4349,6 +4469,7 @@ xa_fncap_deps_poly_or_ind_p(Deps, Info, Stypes) ->
     end.
 
 %% One callee of `xa-fncap-deps-poly-or-ind-p`.
+% local
 xa_fncap_dep_poly_or_ind_p(D, Info, Stypes) ->
     Irec = xa_sb_get_val(D, Info),
     (((not (Irec =:= nil orelse Irec =:= [])) andalso (al_nth(1, Irec) =:= tracked)) orelse
@@ -4358,6 +4479,7 @@ xa_fncap_dep_poly_or_ind_p(D, Info, Stypes) ->
 %% Checks whether any parallel-worker target function performs an indirect/dynamic or effect-polymorphic call, itself
 %% or through a direct callee (`xa-fncap-deps-poly-or-ind-p`); a worker with effect-typed callback parameters counts
 %% too, since its arguments (list elements, fold accumulators) are unchecked.
+% local
 xa_fncap_pmapfns_ind_p(Pmapfns, Info, Stypes) ->
     case (Pmapfns =:= nil orelse Pmapfns =:= []) of
         true -> nil;

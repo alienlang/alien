@@ -4,7 +4,7 @@
 
 /// Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
 /// when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
-func xaXaoOptHooksAirX64(_ localSet: Any?, _ force: Any?) -> Any? {
+private func xaXaoOptHooksAirX64(_ localSet: Any?, _ force: Any?) -> Any? {
     if !(force != nil || (xaSbGet("xa-std-parse-lisp", localSet)) != nil) {
         return nil
     } else {
@@ -27,7 +27,7 @@ func xaXaoOptHooksAirX64(_ localSet: Any?, _ force: Any?) -> Any? {
 }
 
 /// Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
-func xaCliO2Loop(_ av: Any?) -> Any? {
+private func xaCliO2Loop(_ av: Any?) -> Any? {
     if av == nil {
         return nil
     } else if (av.0 == "-O2" || av.0 == "--O2") {
@@ -49,7 +49,7 @@ func xaCliO2P() -> Any? {
 }
 
 /// Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
-func xaCliAcrLoop(_ av: Any?, _ mode: Any?) -> Any? {
+private func xaCliAcrLoop(_ av: Any?, _ mode: Any?) -> Any? {
     if av == nil {
         return mode
     } else if av.0 == "--acr-coop" {
@@ -63,7 +63,7 @@ func xaCliAcrLoop(_ av: Any?, _ mode: Any?) -> Any? {
 
 /// Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
 // !caps: (!io !try)
-func xaCliAcrMode() -> Any? {
+private func xaCliAcrMode() -> Any? {
     let r = xaTry({ sysArgv() })
     if (r[0] == "ok" && pairp(r[1])) {
         return xaCliAcrLoop(xaObjCliAfterDd(r[1].1), nil)
@@ -73,7 +73,7 @@ func xaCliAcrMode() -> Any? {
 }
 
 /// Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
-func xaXaoAcrStubParams(_ i: Any?, _ n: Any?, _ ps: Any?, _ vt: Any?, _ vo: Any?) -> Any? {
+private func xaXaoAcrStubParams(_ i: Any?, _ n: Any?, _ ps: Any?, _ vt: Any?, _ vo: Any?) -> Any? {
     if i >= n {
         return [reverse(ps), vt, reverse(vo)]
     } else {
@@ -89,7 +89,7 @@ func xaXaoAcrStubParams(_ i: Any?, _ n: Any?, _ ps: Any?, _ vt: Any?, _ vo: Any?
 }
 
 /// Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub.
-func xaXaoAcrStubRets(_ n: Any?, _ tys: Any?, _ ops: Any?) -> Any? {
+private func xaXaoAcrStubRets(_ n: Any?, _ tys: Any?, _ ops: Any?) -> Any? {
     if n <= 0 {
         return (tys, ops)
     } else {
@@ -99,7 +99,7 @@ func xaXaoAcrStubRets(_ n: Any?, _ tys: Any?, _ ops: Any?) -> Any? {
 
 /// Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
 /// `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
-func xaXaoAcrStubFn(_ nm: Any?, _ sig: Any?) -> Any? {
+private func xaXaoAcrStubFn(_ nm: Any?, _ sig: Any?) -> Any? {
     let ar = nth(0, sig)
     let rc = nth(1, sig)
     let cmask = nth(2, sig)
@@ -131,7 +131,7 @@ func xaXaoAcrStubFn(_ nm: Any?, _ sig: Any?) -> Any? {
 }
 
 /// Convert every entry of `ext-sigs` into a temporary trailing stub `air-fn` for ACR auditing/verification.
-func xaXaoAcrExtStubs(_ ks: Any?, _ extSigs: Any?, _ acc: Any?) -> Any? {
+private func xaXaoAcrExtStubs(_ ks: Any?, _ extSigs: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return reverse(acc)
     } else {
@@ -152,7 +152,7 @@ func xaXaoTakeN(_ xs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 /// Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
 /// module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
 /// call effects afterwards.
-func xaXaoAcrRewriteLmod(_ lmod: Any?, _ cmod0b: Any?, _ extSigs: Any?, _ preemptP: Any?) -> Any? {
+private func xaXaoAcrRewriteLmod(_ lmod: Any?, _ cmod0b: Any?, _ extSigs: Any?, _ preemptP: Any?) -> Any? {
     if xaAirRtModUsesJitP(lmod) != nil {
         fatalError("acr-compile: JIT-host compilation is not supported by the ACR runtime")
     } else {
@@ -185,7 +185,7 @@ func xaXaoAcrRewriteLmod(_ lmod: Any?, _ cmod0b: Any?, _ extSigs: Any?, _ preemp
 }
 
 /// Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`).
-func xaXaoAcrFrameBytes(_ irList: Any?, _ acc: Any?) -> Any? {
+private func xaXaoAcrFrameBytes(_ irList: Any?, _ acc: Any?) -> Any? {
     if irList == nil {
         return acc
     } else {
@@ -230,7 +230,7 @@ func xaXaoAcrFrameBytes(_ irList: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Prefix `.Lacr_p_` / `.Lacr_pr_` inline poll labels with `objid` so they stay unit-local and never collide on COMDAT.
-func xaXaoAcrLocLbl(_ s: Any?, _ objid: Any?) -> Any? {
+private func xaXaoAcrLocLbl(_ s: Any?, _ objid: Any?) -> Any? {
     if !stringp(s) {
         return s
     } else if (Int64(s.count) >= 8 && sub(s, 0, 8) == ".Lacr_p_") {
@@ -243,7 +243,7 @@ func xaXaoAcrLocLbl(_ s: Any?, _ objid: Any?) -> Any? {
 }
 
 /// Rewrite `.Lacr_p_*` / `.Lacr_pr_*` labels inside one compiled x86-64 function IR list to unit-local `objid`-prefixed names.
-func xaXaoAcrLocIr(_ xs: Any?, _ objid: Any?, _ acc: Any?) -> Any? {
+private func xaXaoAcrLocIr(_ xs: Any?, _ objid: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return reverse(acc)
     } else {
@@ -264,7 +264,7 @@ func xaXaoAcrLocIr(_ xs: Any?, _ objid: Any?, _ acc: Any?) -> Any? {
 
 /// Peephole, optionally inline ACR preemption polls + verify post-RA CFG + localize poll labels, and track max frame bytes.
 /// Returns `(cons flat-rev-acc max-frame)`.
-func xaAirXaoX64FlattenIrsAcr(_ irs: Any?, _ fns: Any?, _ mod: Any?, _ objid: Any?, _ preemptP: Any?, _ jtblMap: Any?, _ acc: Any?, _ mf: Any?) -> Any? {
+private func xaAirXaoX64FlattenIrsAcr(_ irs: Any?, _ fns: Any?, _ mod: Any?, _ objid: Any?, _ preemptP: Any?, _ jtblMap: Any?, _ acc: Any?, _ mf: Any?) -> Any? {
     if irs == nil {
         return (acc, mf)
     } else {
@@ -300,7 +300,7 @@ func xaAirXaoX64FlattenIrsAcr(_ irs: Any?, _ fns: Any?, _ mod: Any?, _ objid: An
 }
 
 /// Emit a startup `acr_max_frame = max(acr_max_frame, unit-mf)` guard when an ACR unit claims more than 4096 bytes.
-func xaXaoAcrBumpMfIr(_ objid: Any?, _ unitMf: Any?, _ buf: Any?) -> Any? {
+private func xaXaoAcrBumpMfIr(_ objid: Any?, _ unitMf: Any?, _ buf: Any?) -> Any? {
     if unitMf <= 4096 {
         return buf
     } else {
@@ -318,7 +318,7 @@ func xaXaoAcrBumpMfIr(_ objid: Any?, _ unitMf: Any?, _ buf: Any?) -> Any? {
 }
 
 /// Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator.
-func xaAirXaoX64FlattenIrs(_ irs: Any?, _ mod: Any?, _ acc: Any?) -> Any? {
+private func xaAirXaoX64FlattenIrs(_ irs: Any?, _ mod: Any?, _ acc: Any?) -> Any? {
     if irs == nil {
         return acc
     } else {
@@ -329,7 +329,7 @@ func xaAirXaoX64FlattenIrs(_ irs: Any?, _ mod: Any?, _ acc: Any?) -> Any? {
 
 /// Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
 /// accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
-func xaAirXaoX64QuotesBuf(_ wquos: Any?, _ qenv: Any?, _ acc: Any?) -> Any? {
+private func xaAirXaoX64QuotesBuf(_ wquos: Any?, _ qenv: Any?, _ acc: Any?) -> Any? {
     if wquos == nil {
         return acc
     } else {
@@ -342,7 +342,7 @@ func xaAirXaoX64QuotesBuf(_ wquos: Any?, _ qenv: Any?, _ acc: Any?) -> Any? {
 
 /// Build an XAO unit's `initlbl` routine (symbol/bignum interning, optional ACR `acr_max_frame` bump, and quoted data)
 /// and, when top-level forms exist, a separate `xa_top_<objpfx>` routine calling the synthetic top-level function.
-func xaAirXaoX64InitIrAcr(_ initlbl: Any?, _ allowskip: Any?, _ cmod: Any?, _ topFn: Any?, _ fnLblMap: Any?, _ acrMf: Any?) -> Any? {
+private func xaAirXaoX64InitIrAcr(_ initlbl: Any?, _ allowskip: Any?, _ cmod: Any?, _ topFn: Any?, _ fnLblMap: Any?, _ acrMf: Any?) -> Any? {
     let qmod0 = xaCmodUpd(cmod, _code, nil, _cold, nil)
     let pi = xaInitPreinternQuotes(reverse(xaCmodXcmquos(qmod0)), 0, 0, 0, nil, qmod0)
     let smod2 = nth(3, pi)
@@ -381,13 +381,13 @@ func xaAirXaoX64InitIrAcr(_ initlbl: Any?, _ allowskip: Any?, _ cmod: Any?, _ to
 }
 
 /// Standard non-ACR wrapper for `xa-air-xao-x64-init-ir-acr`.
-func xaAirXaoX64InitIrAs(_ initlbl: Any?, _ allowskip: Any?, _ cmod: Any?, _ topFn: Any?, _ fnLblMap: Any?) -> Any? {
+private func xaAirXaoX64InitIrAs(_ initlbl: Any?, _ allowskip: Any?, _ cmod: Any?, _ topFn: Any?, _ fnLblMap: Any?) -> Any? {
     return xaAirXaoX64InitIrAcr(initlbl, allowskip, cmod, topFn, fnLblMap, 0)
 }
 
 /// Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
 /// the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
-func xaAirXaoX64ParChunk(_ task: Any?) -> Any? {
+private func xaAirXaoX64ParChunk(_ task: Any?) -> Any? {
     let baseId = nth(0, task)
     let chunkFuncs = nth(1, task)
     let cmod = nth(2, task)
@@ -419,7 +419,7 @@ func xaAirXaoX64ParChunk(_ task: Any?) -> Any? {
 
 /// Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
 /// symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
-func xaAirXaoX64ParMerge(_ resVec: Any?, _ idx: Any?, _ nchunks: Any?, _ cmod: Any?, _ newId: Any?, _ irsRev: Any?, _ syms: Any?, _ symord: Any?, _ strs: Any?, _ strord: Any?, _ bigs: Any?, _ bigord: Any?, _ quos: Any?, _ data: Any?) -> Any? {
+private func xaAirXaoX64ParMerge(_ resVec: Any?, _ idx: Any?, _ nchunks: Any?, _ cmod: Any?, _ newId: Any?, _ irsRev: Any?, _ syms: Any?, _ symord: Any?, _ strs: Any?, _ strord: Any?, _ bigs: Any?, _ bigord: Any?, _ quos: Any?, _ data: Any?) -> Any? {
     if idx >= nchunks {
         return xaAirOk(
             [
@@ -483,7 +483,7 @@ func xaAirXaoX64ParMerge(_ resVec: Any?, _ idx: Any?, _ nchunks: Any?, _ cmod: A
 }
 
 /// Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers.
-func xaAirXaoX64CompilePar(_ funcs: Any?, _ modData: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ cmod: Any?, _ checkP: Any?) -> Any? {
+private func xaAirXaoX64CompilePar(_ funcs: Any?, _ modData: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ cmod: Any?, _ checkP: Any?) -> Any? {
     let nfuncs = xaListLen(funcs)
     if (checkP != nil || nfuncs < 32) {
         return xaBeX64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, nil, checkP, nil)
@@ -642,19 +642,19 @@ func xaCompileXaoAirX64CoreFmt(_ forms0: Any?, _ objid: Any?, _ extalist: Any?, 
 
 /// Compile one x86-64 AIR module into text-format `XAO1`.
 // !caps: (!jit !io !try)
-func xaCompileXaoAirX64Core(_ forms0: Any?, _ objid: Any?, _ extalist: Any?, _ forcehooks: Any?, _ ifitems: Any?) -> Any? {
+private func xaCompileXaoAirX64Core(_ forms0: Any?, _ objid: Any?, _ extalist: Any?, _ forcehooks: Any?, _ ifitems: Any?) -> Any? {
     return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, nil, nil)
 }
 
 /// Compile one x86-64 AIR module into binary `XAO7`.
 // !caps: (!jit !io !try)
-func xaCompileXao7AirX64Core(_ forms0: Any?, _ objid: Any?, _ extalist: Any?, _ forcehooks: Any?, _ ifitems: Any?) -> Any? {
+private func xaCompileXao7AirX64Core(_ forms0: Any?, _ objid: Any?, _ extalist: Any?, _ forcehooks: Any?, _ ifitems: Any?) -> Any? {
     return xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, true, nil)
 }
 
 /// Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
 /// a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
-func xaCompileRtXaoAirX64Fmt(_ xao7P: Any?) -> Any? {
+private func xaCompileRtXaoAirX64Fmt(_ xao7P: Any?) -> Any? {
     let rtPr = xaAirRtFullModAndLblMap("x86-64")
     let rtMod = rtPr.0
     let rtFnLblMap = rtPr.1
@@ -740,7 +740,7 @@ func xaCompileRtXao7AirX64() -> Any? {
 }
 
 /// Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
-func xaXaoAcrRtManifest() -> Any? {
+private func xaXaoAcrRtManifest() -> Any? {
     let allForms = xaAppendFast(
         xaAcrRtForms(),
         xaAppendFast(xaAcrDioForms(), xaAppendFast(xaAcrReactorForms(), xaAcrParForms()))
@@ -792,7 +792,7 @@ func xaXaoAcrRtManifest() -> Any? {
 }
 
 /// Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing).
-func xaXaoAcrGcGate(_ ir: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
+private func xaXaoAcrGcGate(_ ir: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if ir == nil {
         if seen != nil {
             return reverse(acc)
@@ -807,7 +807,7 @@ func xaXaoAcrGcGate(_ ir: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Patch the quad after `(label "acr_max_frame")` in normalized ACR `.data` to `mf` (fails closed if absent).
-func xaXaoAcrPatchMaxFrame(_ xs: Any?, _ mf: Any?, _ acc: Any?) -> Any? {
+private func xaXaoAcrPatchMaxFrame(_ xs: Any?, _ mf: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         fatalError("acr-xao: acr_max_frame missing from ACR runtime .data")
     } else if (pairp(xs.0) && xs.0.0 == 0 && nth(1, xs.0) == "acr_max_frame") {
@@ -822,7 +822,7 @@ func xaXaoAcrPatchMaxFrame(_ xs: Any?, _ mf: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation.
-func xaXaoAcrLowerRt() -> Any? {
+private func xaXaoAcrLowerRt() -> Any? {
     let man = xaXaoAcrRtManifest()
     let manifest = xaAcrPrepareManifest(man)
     let stockRaw = manifest.1
@@ -854,7 +854,7 @@ func xaXaoAcrLowerRt() -> Any? {
 
 /// Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
 /// handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
-func xaCompileRtAcrXaoAirX64Fmt(_ xao7P: Any?) -> Any? {
+private func xaCompileRtAcrXaoAirX64Fmt(_ xao7P: Any?) -> Any? {
     let rtPr = xaAirRtFullModAndLblMap("x86-64")
     let rtMod = rtPr.0
     let rtFnLblMap = rtPr.1
@@ -982,7 +982,7 @@ func xaCompileXao7AirX64(_ forms: Any?, _ objid: Any?, _ extforms: Any?) -> Any?
 
 /// Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
 /// `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
-func xaTrmHdrTp(_ p: Any?) -> Any? {
+private func xaTrmHdrTp(_ p: Any?) -> Any? {
     if (pairp(p) && symbolp(p.0) && p.0 != nil) {
         return p.0
     } else {
@@ -991,7 +991,7 @@ func xaTrmHdrTp(_ p: Any?) -> Any? {
 }
 
 /// Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
-func xaTrmHdrBareTail(_ ps: Any?, _ acc: Any?) -> Any? {
+private func xaTrmHdrBareTail(_ ps: Any?, _ acc: Any?) -> Any? {
     if (pairp(ps) == nil || xaTrmpKwP(ps.0) != nil) {
         return reverse(acc)
     } else {
@@ -1015,7 +1015,7 @@ func xaTrmDefHeadP(_ hn: Any?) -> Any? {
 }
 
 /// Test whether a top-level form is a `(trait ...)` declaration.
-func xaTrmTraitFormP(_ f: Any?) -> Any? {
+private func xaTrmTraitFormP(_ f: Any?) -> Any? {
     return (pairp(f) && symbolp(f.0) && stringDowncase(String(f.0)) == "trait")
 }
 
@@ -1093,7 +1093,7 @@ func xaTrmTraitSuperNames(_ ms: Any?, _ acc: Any?) -> Any? {
 /// through its definition header, never through the `def` keyword itself. A trait body may not use the private
 /// `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
 /// here either: the trait validator rejects the whole declaration.
-func xaTrmTraitMemberName(_ m: Any?) -> Any? {
+private func xaTrmTraitMemberName(_ m: Any?) -> Any? {
     if pairp(m) == nil {
         return nil
     } else if symbolp(m.0) == nil {
@@ -1159,7 +1159,7 @@ func xaTrmImplHead(_ f: Any?) -> Any? {
 /// Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
 /// (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
 /// body; a malformed method yields nil so the unit's own compile diagnoses it.
-func xaTrmLowerMethod(_ m: Any?, _ trait: Any?, _ type: Any?) -> Any? {
+private func xaTrmLowerMethod(_ m: Any?, _ trait: Any?, _ type: Any?) -> Any? {
     if (pairp(m) &&
         symbolp(m.0) &&
         xaAsmProperListP(m) != nil &&
@@ -1181,7 +1181,7 @@ func xaTrmLowerMethod(_ m: Any?, _ trait: Any?, _ type: Any?) -> Any? {
 }
 
 /// Lower every method of one `(impl ...)` block.
-func xaTrmLowerImplMethods(_ ms: Any?, _ trait: Any?, _ type: Any?, _ acc: Any?) -> Any? {
+private func xaTrmLowerImplMethods(_ ms: Any?, _ trait: Any?, _ type: Any?, _ acc: Any?) -> Any? {
     if pairp(ms) == nil {
         return reverse(acc)
     } else {
@@ -1218,13 +1218,13 @@ func xaTrmLowerImpls(_ forms: Any?, _ acc: Any?) -> Any? {
 
 /// Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
 /// `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
-func xaTrmTraitMethodNames(_ ms: Any?, _ acc: Any?) -> Any? {
+private func xaTrmTraitMethodNames(_ ms: Any?, _ acc: Any?) -> Any? {
     let mems = xaTrmTraitMembers(ms, nil)
     return xaTrmTraitMethodNamesLoop(mems, acc)
 }
 
 /// Fold the method names of already `:super`-filtered trait body entries onto `acc`.
-func xaTrmTraitMethodNamesLoop(_ ms: Any?, _ acc: Any?) -> Any? {
+private func xaTrmTraitMethodNamesLoop(_ ms: Any?, _ acc: Any?) -> Any? {
     if pairp(ms) == nil {
         return acc
     } else {
@@ -1293,7 +1293,7 @@ func xaTrmKeepImpls(_ mod: Any?) -> Any? {
 }
 
 /// Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
-func xaXifHeadInP(_ f: Any?, _ names: Any?) -> Any? {
+private func xaXifHeadInP(_ f: Any?, _ names: Any?) -> Any? {
     if (pairp(f) && symbolp(f.0)) {
         let hn = stringDowncase(String(f.0))
         return xaAirDualStrMemP(hn, names)
@@ -1340,7 +1340,7 @@ func xaXifParamCount(_ ps: Any?, _ n: Any?) -> Any? {
 }
 
 /// Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
-func xaXifParamsTypedP(_ ps: Any?) -> Any? {
+private func xaXifParamsTypedP(_ ps: Any?) -> Any? {
     if pairp(ps) == nil {
         return nil
     } else if pairp(ps.0) {
@@ -1440,7 +1440,7 @@ func xaXifStripRetRef(_ rawret: Any?, _ fntpset: Any?) -> Any? {
 
 /// True when the second item of a 2-element return spec is a closed union type argument rather than a
 /// refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
-func xaXifUnionTypeArgP(_ p0: Any?, _ mentRes: Any?) -> Any? {
+private func xaXifUnionTypeArgP(_ p0: Any?, _ mentRes: Any?) -> Any? {
     return (mentRes == nil && pairp(p0) && symbolp(p0.0) && stringDowncase(String(p0.0)) == "or")
 }
 
@@ -1472,7 +1472,7 @@ func xaXifHdrHasEffvarP(_ ps: Any?) -> Any? {
 }
 
 /// Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
-func xaXifRawHasFnEffP(_ stk: Any?) -> Any? {
+private func xaXifRawHasFnEffP(_ stk: Any?) -> Any? {
     if stk == nil {
         return nil
     } else {
@@ -1498,7 +1498,7 @@ func xaXifRawHasFnEffP(_ stk: Any?) -> Any? {
 }
 
 /// Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
-func xaXifEscLineRep(_ c: Any?) -> Any? {
+private func xaXifEscLineRep(_ c: Any?) -> Any? {
     if c == 92 {
         return "\\\\"
     } else if c == 10 {
@@ -1511,7 +1511,7 @@ func xaXifEscLineRep(_ c: Any?) -> Any? {
 }
 
 /// Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload.
-func xaXifEscLineLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ start: Any?, _ acc: Any?) -> Any? {
+private func xaXifEscLineLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ start: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return xaJoinRev((sub(s, start, n), acc))
     } else {
@@ -1525,12 +1525,12 @@ func xaXifEscLineLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ start: Any?, _ acc: Any
 }
 
 /// Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing.
-func xaXifEscLine(_ s: Any?) -> Any? {
+private func xaXifEscLine(_ s: Any?) -> Any? {
     return xaXifEscLineLoop(s, 0, Int64(s.count), 0, nil)
 }
 
 /// Return the last element of a non-empty list, or `nil` if empty.
-func xaXifLastForm(_ xs: Any?) -> Any? {
+private func xaXifLastForm(_ xs: Any?) -> Any? {
     if pairp(xs) == nil {
         return nil
     } else if xs.1 == nil {
@@ -1541,7 +1541,7 @@ func xaXifLastForm(_ xs: Any?) -> Any? {
 }
 
 /// Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub.
-func xaXifMkAnys(_ n: Any?, _ acc: Any?) -> Any? {
+private func xaXifMkAnys(_ n: Any?, _ acc: Any?) -> Any? {
     if n <= 0 {
         return acc
     } else {
@@ -1550,7 +1550,7 @@ func xaXifMkAnys(_ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1.
-func xaXifBodyMvCountStk(_ stk: Any?) -> Any? {
+private func xaXifBodyMvCountStk(_ stk: Any?) -> Any? {
     if stk == nil {
         return 1
     } else {
@@ -1589,7 +1589,7 @@ func xaXifBodyMvCountStk(_ stk: Any?) -> Any? {
 }
 
 /// Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown.
-func xaXifBodyMvCount(_ body: Any?) -> Any? {
+private func xaXifBodyMvCount(_ body: Any?) -> Any? {
     let e = xaXifLastForm(body)
     if e == nil {
         return 1
@@ -1599,7 +1599,7 @@ func xaXifBodyMvCount(_ body: Any?) -> Any? {
 }
 
 /// Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
-func xaXifCanonVlinSlot(_ expr: Any?) -> Any? {
+private func xaXifCanonVlinSlot(_ expr: Any?) -> Any? {
     let slot = xaVlinParse(expr)
     let txt = xaVlinFmtUser(slot)
     let fs = xaStdParseLisp(txt)
@@ -1611,7 +1611,7 @@ func xaXifCanonVlinSlot(_ expr: Any?) -> Any? {
 }
 
 /// Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
-func xaXifCanonVlinList(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaXifCanonVlinList(_ xs: Any?, _ acc: Any?) -> Any? {
     if pairp(xs) == nil {
         return reverse(acc)
     } else {
@@ -1620,7 +1620,7 @@ func xaXifCanonVlinList(_ xs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
-func xaXifCanonVlinRec(_ items: Any?, _ acc: Any?) -> Any? {
+private func xaXifCanonVlinRec(_ items: Any?, _ acc: Any?) -> Any? {
     if pairp(items) == nil {
         return reverse(acc)
     } else if (symbolp(items.0) && items.0 != nil && stringDowncase(String(items.0)) == "&open") {
@@ -1650,7 +1650,7 @@ func xaXifCanonVlinRec(_ items: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
-func xaXifCanonVlinDyn(_ items: Any?, _ acc: Any?) -> Any? {
+private func xaXifCanonVlinDyn(_ items: Any?, _ acc: Any?) -> Any? {
     if pairp(items) == nil {
         return reverse(acc)
     } else if (pairp(items.0) &&
@@ -1668,7 +1668,7 @@ func xaXifCanonVlinDyn(_ items: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
-func xaXifCanonVlinRaw(_ ty: Any?) -> Any? {
+private func xaXifCanonVlinRaw(_ ty: Any?) -> Any? {
     if (pairp(ty) && xaAsmProperListP(ty) != nil && symbolp(ty.0) && ty.0 != nil) == nil {
         return ty
     } else {
@@ -1697,12 +1697,12 @@ func xaXifCanonVlinRaw(_ ty: Any?) -> Any? {
 }
 
 /// Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
-func xaXifCanonVlinRaw1(_ ty: Any?) -> Any? {
+private func xaXifCanonVlinRaw1(_ ty: Any?) -> Any? {
     return xaXifCanonVlinRaw(ty)
 }
 
 /// Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
-func xaXifCanonVlinParams(_ ps: Any?, _ acc: Any?) -> Any? {
+private func xaXifCanonVlinParams(_ ps: Any?, _ acc: Any?) -> Any? {
     if pairp(ps) == nil {
         return reverse(acc)
     } else if (pairp(ps.0) && pairp(ps.0.1) && !(stringp(nth(1, ps.0)))) {
@@ -1713,7 +1713,7 @@ func xaXifCanonVlinParams(_ ps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
-func xaXifCanonVlinRawvars(_ rvs: Any?, _ acc: Any?) -> Any? {
+private func xaXifCanonVlinRawvars(_ rvs: Any?, _ acc: Any?) -> Any? {
     if pairp(rvs) == nil {
         return reverse(acc)
     } else {
@@ -1726,7 +1726,7 @@ func xaXifCanonVlinRawvars(_ rvs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
-func xaXifCanonVlinMetas(_ ms: Any?, _ acc: Any?) -> Any? {
+private func xaXifCanonVlinMetas(_ ms: Any?, _ acc: Any?) -> Any? {
     if pairp(ms) == nil {
         return reverse(acc)
     } else {
@@ -1774,7 +1774,7 @@ func xaXifCanonVlinMetas(_ ms: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
-func xaXifMetasNeedT21P(_ ms: Any?) -> Any? {
+private func xaXifMetasNeedT21P(_ ms: Any?) -> Any? {
     if pairp(ms) == nil {
         return nil
     } else if xaXaoT21MetaNeedsP(ms.0) != nil {
@@ -1786,7 +1786,7 @@ func xaXifMetasNeedT21P(_ ms: Any?) -> Any? {
 
 /// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 /// without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
-func xaXifSigLinePair(_ f0: Any?, _ stypes: Any?, _ isgen: Any?) -> Any? {
+private func xaXifSigLinePair(_ f0: Any?, _ stypes: Any?, _ isgen: Any?) -> Any? {
     let f = xaNteUserSpell(f0)
     let hdr = nth(1, f)
     let isgenfn = pairp(hdr)
@@ -1853,7 +1853,7 @@ func xaXifSigLinePair(_ f0: Any?, _ stypes: Any?, _ isgen: Any?) -> Any? {
 /// Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
 /// `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
 /// instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
-func xaXifNullBody(_ isgen: Any?, _ params: Any?, _ body: Any?) -> Any? {
+private func xaXifNullBody(_ isgen: Any?, _ params: Any?, _ body: Any?) -> Any? {
     if (isgen != nil && params == nil && pairp(body) && body.1 == nil && xaXifNullLitP(body.0) != nil) {
         return body.0
     } else {
@@ -1862,7 +1862,7 @@ func xaXifNullBody(_ isgen: Any?, _ params: Any?, _ body: Any?) -> Any? {
 }
 
 /// True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
-func xaXifNullLitP(_ b: Any?) -> Any? {
+private func xaXifNullLitP(_ b: Any?) -> Any? {
     return (pairp(b) &&
         symbolp(b.0) &&
         String(b.0) == "__xa_vec_lit" &&
@@ -1883,7 +1883,7 @@ func xaXifSigLine(_ f: Any?, _ stypes: Any?, _ isgen: Any?) -> Any? {
 }
 
 /// Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
-func xaXifSigLinesT21(_ defs: Any?, _ stypes: Any?, _ isgen: Any?, _ seen: Any?, _ acc: Any?, _ t21p: Any?) -> Any? {
+private func xaXifSigLinesT21(_ defs: Any?, _ stypes: Any?, _ isgen: Any?, _ seen: Any?, _ acc: Any?, _ t21p: Any?) -> Any? {
     if defs == nil {
         return [acc, seen, t21p]
     } else if xaXifDefShapeOkP(defs.0) == nil {
@@ -1914,7 +1914,7 @@ func xaXifSigLinesT21(_ defs: Any?, _ stypes: Any?, _ isgen: Any?, _ seen: Any?,
 
 /// Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 /// tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
-func xaXifDefShapeOkP(_ f: Any?) -> Any? {
+private func xaXifDefShapeOkP(_ f: Any?) -> Any? {
     return (xaAsmProperListP(f) != nil &&
         pairp(f.1) &&
         pairp(f.1.1) &&
@@ -1922,7 +1922,7 @@ func xaXifDefShapeOkP(_ f: Any?) -> Any? {
 }
 
 /// Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
-func xaXifVariantNames(_ vmeta: Any?, _ acc: Any?) -> Any? {
+private func xaXifVariantNames(_ vmeta: Any?, _ acc: Any?) -> Any? {
     if vmeta == nil {
         return acc
     } else {
@@ -1931,7 +1931,7 @@ func xaXifVariantNames(_ vmeta: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines.
-func xaXifMetaTriggers(_ metas: Any?, _ acc: Any?) -> Any? {
+private func xaXifMetaTriggers(_ metas: Any?, _ acc: Any?) -> Any? {
     if metas == nil {
         return acc
     } else {
@@ -1950,7 +1950,7 @@ func xaXifMetaTriggers(_ metas: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names.
-func xaXifDefTriggers(_ defs: Any?, _ acc: Any?) -> Any? {
+private func xaXifDefTriggers(_ defs: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else {
@@ -1984,7 +1984,7 @@ func xaXifModTriggers(_ forms: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Derive `mod:<prefix>` triggers from slash-qualified symbol names when definitions were pre-flattened.
-func xaXifSlashModTriggers(_ names: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
+private func xaXifSlashModTriggers(_ names: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return acc
     } else {
@@ -2000,7 +2000,7 @@ func xaXifSlashModTriggers(_ names: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Format expanded struct/data metadata forms as `M <meta>` XIF1 lines.
-func xaXifMetaLines(_ metas: Any?, _ acc: Any?) -> Any? {
+private func xaXifMetaLines(_ metas: Any?, _ acc: Any?) -> Any? {
     if metas == nil {
         return acc
     } else {
@@ -2009,7 +2009,7 @@ func xaXifMetaLines(_ metas: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
-func xaXifJoinNames(_ ns: XaCompStrList, _ acc: XaCompStrList) -> XaCompStrList {
+private func xaXifJoinNames(_ ns: XaCompStrList, _ acc: XaCompStrList) -> XaCompStrList {
     if ns == nil {
         return acc
     } else {
@@ -2019,7 +2019,7 @@ func xaXifJoinNames(_ ns: XaCompStrList, _ acc: XaCompStrList) -> XaCompStrList 
 
 /// Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
 /// a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
-func xaXifStripForms(_ forms: Any?, _ acc: Any?) -> Any? {
+private func xaXifStripForms(_ forms: Any?, _ acc: Any?) -> Any? {
     if forms == nil {
         return reverse(acc)
     } else if pairp(forms) == nil {
@@ -2030,7 +2030,7 @@ func xaXifStripForms(_ forms: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
-func xaXifStripDef(_ f: Any?) -> Any? {
+private func xaXifStripDef(_ f: Any?) -> Any? {
     if (pairp(f) && symbolp(f.0)) {
         let hn = stringDowncase(String(f.0))
         if (hn == "def" || hn == "defun") {
@@ -2084,13 +2084,13 @@ func xaXaoIfaceWith(_ forms0: Any?, _ extforms: Any?) -> Any? {
 /// Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
 /// (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
 /// diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
-func xaXifExpandModForms(_ forms0: Any?, _ ifm: Any?, _ partial: Any?) -> Any? {
+private func xaXifExpandModForms(_ forms0: Any?, _ ifm: Any?, _ partial: Any?) -> Any? {
     let _fe = xaFeScanFormsOpts(forms0, nil)
     return xaExpandModulesIfOpt(xaXifStripForms(forms0, nil), ifm, partial)
 }
 
 /// Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
-func xaXifCollectTypeSyms(_ stk: Any?, _ acc: Any?) -> Any? {
+private func xaXifCollectTypeSyms(_ stk: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else {
@@ -2107,7 +2107,7 @@ func xaXifCollectTypeSyms(_ stk: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
-func xaXifUdefsSigTypes(_ defs: Any?, _ acc: Any?) -> Any? {
+private func xaXifUdefsSigTypes(_ defs: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else {
@@ -2123,7 +2123,7 @@ func xaXifUdefsSigTypes(_ defs: Any?, _ acc: Any?) -> Any? {
 /// Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
 /// so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
 // !caps: !jit
-func xaXifExpandMacForms(_ forms0: Any?, _ ifm: Any?, _ partial: Any?) -> Any? {
+private func xaXifExpandMacForms(_ forms0: Any?, _ ifm: Any?, _ partial: Any?) -> Any? {
     if partial == nil {
         return xaExpandProgramIf(forms0, ifm)
     } else {
@@ -2311,7 +2311,7 @@ func xaXifPickDbasePins(_ items: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map.
-func xaXifRecordXu(_ name: Any?, _ pu: Any?, _ mod: Any?) -> Any? {
+private func xaXifRecordXu(_ name: Any?, _ pu: Any?, _ mod: Any?) -> Any? {
     let umask = xaXaoPuMask(pu, 0, 0)
     if umask > 0 {
         let k = " ?xu " + stringDowncase(name)
@@ -2372,7 +2372,7 @@ func xaXifRawHasParamP(_ stk: Any?, _ stypes: Any?) -> Any? {
 }
 
 /// Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
-func xaXifRecordGfn(_ fname: Any?, _ rawptypes: Any?, _ rawret: Any?, _ hasret: Any?, _ fntps: Any?, _ needGen: Any?, _ mod: Any?) -> Any? {
+private func xaXifRecordGfn(_ fname: Any?, _ rawptypes: Any?, _ rawret: Any?, _ hasret: Any?, _ fntps: Any?, _ needGen: Any?, _ mod: Any?) -> Any? {
     let tt = xaCmodTyptbl(mod)
     let ft = (tt == nil ? nil : tt.0)
     let st0 = (tt == nil ? nil : tt.1.0)
@@ -2388,14 +2388,14 @@ func xaXifRecordGfn(_ fname: Any?, _ rawptypes: Any?, _ rawret: Any?, _ hasret: 
 
 /// Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
 /// (strictly: an unknown bare name is not assumed to be a struct).
-func xaXifTypeKnownP(_ rawt: Any?, _ stypes: Any?, _ fntpset: Any?) -> Any? {
+private func xaXifTypeKnownP(_ rawt: Any?, _ stypes: Any?, _ fntpset: Any?) -> Any? {
     return xaIsTypeExprLoop([(rawt, nil)], stypes, true, fntpset, true, true)
 }
 
 /// Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
 /// struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
 /// an alias name as a struct.
-func xaXifChkKnownType(_ rawt: Any?, _ stypes: Any?, _ fntpset: Any?, _ name: Any?) -> Any? {
+private func xaXifChkKnownType(_ rawt: Any?, _ stypes: Any?, _ fntpset: Any?, _ name: Any?) -> Any? {
     if (xaXifTypeKnownP(rawt, stypes, fntpset)) != nil {
         return true
     } else {
@@ -2405,7 +2405,7 @@ func xaXifChkKnownType(_ rawt: Any?, _ stypes: Any?, _ fntpset: Any?, _ name: An
 
 /// Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
 /// (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
-func xaXifSanitizeParams(_ ps: Any?, _ stypes: Any?, _ fntpset: Any?, _ name: Any?, _ acc: Any?) -> Any? {
+private func xaXifSanitizeParams(_ ps: Any?, _ stypes: Any?, _ fntpset: Any?, _ name: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -2516,7 +2516,7 @@ func xaXifRecordXnull(_ name: Any?, _ sname: Any?, _ rawparams: Any?, _ body: An
 
 /// Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 /// the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
-func xaXifRecordRest(_ name: Any?, _ ridx: Any?, _ mod: Any?) -> Any? {
+private func xaXifRecordRest(_ name: Any?, _ ridx: Any?, _ mod: Any?) -> Any? {
     let tt = xaCmodTyptbl(mod)
     let ft = (tt == nil ? nil : tt.0)
     let st = (tt == nil ? nil : tt.1.0)
@@ -2525,7 +2525,7 @@ func xaXifRecordRest(_ name: Any?, _ ridx: Any?, _ mod: Any?) -> Any? {
 }
 
 /// Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
-func xaXifPutExtft(_ name: Any?, _ ptypes: Any?, _ rtype: Any?, _ hastyp: Any?, _ mod: Any?) -> Any? {
+private func xaXifPutExtft(_ name: Any?, _ ptypes: Any?, _ rtype: Any?, _ hastyp: Any?, _ mod: Any?) -> Any? {
     if (hastyp != nil || !(rtype == 0)) {
         let tt = xaCmodTyptbl(mod)
         let ft = (tt == nil ? nil : tt.0)
@@ -2546,7 +2546,7 @@ func xaXifPutExtft(_ name: Any?, _ ptypes: Any?, _ rtype: Any?, _ hastyp: Any?, 
 
 /// Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
 /// `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
-func xaXifApplySigsLoop(_ items: Any?, _ ifm: Any?, _ mod: Any?) -> Any? {
+private func xaXifApplySigsLoop(_ items: Any?, _ ifm: Any?, _ mod: Any?) -> Any? {
     if items == nil {
         return mod
     } else {
@@ -2563,7 +2563,7 @@ func xaXifApplySigsLoop(_ items: Any?, _ ifm: Any?, _ mod: Any?) -> Any? {
 }
 
 /// Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
-func xaXifStubRawTypes(_ stub: Any?) -> Any? {
+private func xaXifStubRawTypes(_ stub: Any?) -> Any? {
     let ps = (pairp(stub.1.1) ? nth(2, stub) : nil)
     let sig = xaSplitDefunSig((pairp(stub.1.1) ? stub.1.1.1 : nil))
     let pts = xaXifParamRawTypes(ps, nil)
@@ -2587,7 +2587,7 @@ func xaXifParamRawTypes(_ ps: Any?, _ acc: Any?) -> Any? {
 
 /// Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
 /// whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
-func xaXifSigsNeedGenP(_ items: Any?, _ ifm: Any?, _ stypes: Any?) -> Any? {
+private func xaXifSigsNeedGenP(_ items: Any?, _ ifm: Any?, _ stypes: Any?) -> Any? {
     if items == nil {
         return nil
     } else {
@@ -2666,12 +2666,12 @@ func xaXifScanUnit(_ forms: Any?, _ objid: Any?, _ items: Any?, _ ifm: Any?, _ p
 }
 
 /// Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
-func xaUxdWsP(_ ch: Int64) -> Bool {
+private func xaUxdWsP(_ ch: Int64) -> Bool {
     return (ch == 32 || ch == 9 || ch == 13)
 }
 
 /// Advance an index past leading horizontal whitespace in a daemon manifest line.
-func xaUxdSkipWsL(_ s: String, _ i: Int64, _ end: Int64) -> Int64 {
+private func xaUxdSkipWsL(_ s: String, _ i: Int64, _ end: Int64) -> Int64 {
     if i >= end {
         return i
     } else if xaUxdWsP(charCodeAt(s, i)) {
@@ -2682,7 +2682,7 @@ func xaUxdSkipWsL(_ s: String, _ i: Int64, _ end: Int64) -> Int64 {
 }
 
 /// Trim trailing horizontal whitespace from a daemon manifest line.
-func xaUxdTrimWsR(_ s: String, _ l0: Int64, _ i: Int64) -> Int64 {
+private func xaUxdTrimWsR(_ s: String, _ l0: Int64, _ i: Int64) -> Int64 {
     if i <= l0 {
         return i
     } else if xaUxdWsP(charCodeAt(s, i - 1)) {
@@ -2693,7 +2693,7 @@ func xaUxdTrimWsR(_ s: String, _ l0: Int64, _ i: Int64) -> Int64 {
 }
 
 /// Join a base directory and relative file path for daemon manifest resolution.
-func xaUxdJoinPath(_ dir: String, _ rel: String) -> String {
+private func xaUxdJoinPath(_ dir: String, _ rel: String) -> String {
     if dir == "." {
         return rel
     } else if dir == "/" {
@@ -2705,14 +2705,14 @@ func xaUxdJoinPath(_ dir: String, _ rel: String) -> String {
 
 /// Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices).
 // !caps: !fs-ro
-func xaUxdRegfileP(_ p: Any?) -> Any? {
+private func xaUxdRegfileP(_ p: Any?) -> Any? {
     let st = sysStat(p)
     return (pairp(st) && (nth(2, st) & 61440) == 32768)
 }
 
 /// Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
 // !caps: !fs-ro
-func xaUxdManLoop(_ text: Any?, _ pos: Any?, _ n: Any?, _ mdir: Any?, _ acc: Any?) -> Any? {
+private func xaUxdManLoop(_ text: Any?, _ pos: Any?, _ n: Any?, _ mdir: Any?, _ acc: Any?) -> Any? {
     if pos >= n {
         return (true, reverse(acc))
     } else {
@@ -2738,7 +2738,7 @@ func xaUxdManLoop(_ text: Any?, _ pos: Any?, _ n: Any?, _ mdir: Any?, _ acc: Any
 
 /// Load and parse all source files listed in a compiler-daemon manifest file.
 // !caps: !fs-ro
-func xaUxdReadManifest(_ mpath: Any?, _ cwd: Any?) -> Any? {
+private func xaUxdReadManifest(_ mpath: Any?, _ cwd: Any?) -> Any? {
     if xaUxdRegfileP(mpath) == nil {
         return (nil, "manifest file not found: " + mpath)
     } else {
@@ -2748,7 +2748,7 @@ func xaUxdReadManifest(_ mpath: Any?, _ cwd: Any?) -> Any? {
 }
 
 /// Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
-func xaUxdOneLineLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: XaCompStrList) -> String {
+private func xaUxdOneLineLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: XaCompStrList) -> String {
     if i >= n {
         return xaJoinRev(acc)
     } else {
@@ -2759,24 +2759,24 @@ func xaUxdOneLineLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: XaCompStrList)
 }
 
 /// Sanitize an arbitrary message string into a single-line daemon response.
-func xaUxdOneLine(_ s: String) -> String {
+private func xaUxdOneLine(_ s: String) -> String {
     return xaUxdOneLineLoop(s, 0, Int64(s.count), nil)
 }
 
 /// Write a bounded-timeout reply to a client Unix socket fd and close it.
 // !caps: !net
-func xaUxdReplyClose(_ cfd: Any?, _ msg: Any?) -> Any? {
+private func xaUxdReplyClose(_ cfd: Any?, _ msg: Any?) -> Any? {
     _ = unixWriteBounded(cfd, msg, 2000)
     return unixClose(cfd)
 }
 
 /// Verify a single capability token requested for daemon eval is empty or `none`.
-func xaUxdEvalCapSafeP(_ c: String) -> Bool {
+private func xaUxdEvalCapSafeP(_ c: String) -> Bool {
     return (c == "" || c == "none")
 }
 
 /// Verify every comma-separated capability token in a daemon eval request is safe (`none`).
-func xaUxdEvalCapsListOkP(_ xs: XaCompStrList) -> Bool {
+private func xaUxdEvalCapsListOkP(_ xs: XaCompStrList) -> Bool {
     if xs == nil {
         return true
     } else if xaUxdEvalCapSafeP(xs.0) {
@@ -2787,7 +2787,7 @@ func xaUxdEvalCapsListOkP(_ xs: XaCompStrList) -> Bool {
 }
 
 /// Reject any daemon `(eval ...)` request asking for capabilities beyond `none`.
-func xaUxdEvalCapsOkP(_ caps: Any?) -> Any? {
+private func xaUxdEvalCapsOkP(_ caps: Any?) -> Any? {
     if caps == nil {
         return true
     } else if stringp(caps) {
@@ -2802,14 +2802,14 @@ func xaUxdEvalCapsOkP(_ caps: Any?) -> Any? {
 }
 
 /// Check that a daemon compile request path is a non-empty absolute path starting with `/`.
-func xaUxdAbsolutePathP(_ path: Any?) -> Any? {
+private func xaUxdAbsolutePathP(_ path: Any?) -> Any? {
     return (stringp(path) && Int64(path.count) > 0 && charCodeAt(path, 0) == 47)
 }
 
 /// Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
 /// read/parse its source or manifest.
 // !caps: !fs
-func xaUxdReadCompileReq(_ req: Any?, _ fingerprint: Any?) -> Any? {
+private func xaUxdReadCompileReq(_ req: Any?, _ fingerprint: Any?) -> Any? {
     let rlen = xaListLen(req)
     if ((!(rlen == 13) && !(rlen == 14)) || !(nth(11, req) == fingerprint)) {
         return (nil, "bad compile request or compiler identity mismatch")
@@ -2840,7 +2840,7 @@ func xaUxdReadCompileReq(_ req: Any?, _ fingerprint: Any?) -> Any? {
 /// x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
 /// `alien` build) and write the ELF.
 // !caps: (!jit !try !fs)
-func xaUxdHandleCompileAir(_ fpm: Any?, _ req: Any?) -> Any? {
+private func xaUxdHandleCompileAir(_ fpm: Any?, _ req: Any?) -> Any? {
     let caps = nth(3, req)
     let traceFn = nth(8, req)
     let tfn = ((stringp(traceFn) && Int64(traceFn.count) > 0) ? traceFn : nil)
@@ -2873,7 +2873,7 @@ func xaUxdHandleCompileAir(_ fpm: Any?, _ req: Any?) -> Any? {
 }
 
 /// Error payload of a failed `xa-try` (or an error message) as text.
-func xaUxdErrText(_ v: Any?) -> Any? {
+private func xaUxdErrText(_ v: Any?) -> Any? {
     if stringp(v) {
         return v
     } else {
@@ -2882,13 +2882,13 @@ func xaUxdErrText(_ v: Any?) -> Any? {
 }
 
 /// Single-line `ERR <msg>` daemon reply for an error payload.
-func xaUxdErrLine(_ v: Any?) -> Any? {
+private func xaUxdErrLine(_ v: Any?) -> Any? {
     return "ERR " + xaUxdOneLine(xaUxdErrText(v)) + "\n"
 }
 
 /// Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
 // !caps: (!jit !try !fs)
-func xaUxdCompileAirReply(_ req: Any?, _ fpm: Any?) -> Any? {
+private func xaUxdCompileAirReply(_ req: Any?, _ fpm: Any?) -> Any? {
     let res = xaTry({ xaUxdHandleCompileAir(fpm, req) })
     if res[0] == "ok" {
         return res[1]
@@ -2898,7 +2898,7 @@ func xaUxdCompileAirReply(_ req: Any?, _ fpm: Any?) -> Any? {
 }
 
 /// Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
-func xaUxdEvalParse(_ req: Any?) -> Any? {
+private func xaUxdEvalParse(_ req: Any?) -> Any? {
     let rlen = xaListLen(req)
     if (!(rlen == 7) && !(rlen == 8)) {
         return (nil, "bad eval request")
@@ -2950,7 +2950,7 @@ func xaUxdEvalParse(_ req: Any?) -> Any? {
 
 /// Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
 // !caps: !jit
-func xaUxdRunEval(_ line: Any?) -> Any? {
+private func xaUxdRunEval(_ line: Any?) -> Any? {
     let parsed = xaStdParseLisp(line)
     if (pairp(parsed.0) == nil || parsed.1 != nil || !(parsed.0.0 == "eval")) {
         return "ERR bad eval request"
@@ -2978,7 +2978,7 @@ func xaUxdEvalWorker() -> Any? {
 }
 
 /// Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
-func xaUxdEvalTcMode(_ line: String) -> Any? {
+private func xaUxdEvalTcMode(_ line: String) -> Any? {
     let pres = xaStdParseLispTry(line)
     if !(pres[0] == "ok") {
         return nil
@@ -3001,7 +3001,7 @@ func xaUxdEvalTcMode(_ line: String) -> Any? {
 
 /// Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
 // !caps: (!exec !net)
-func xaUxdHandleEval(_ cfd: Any?, _ line: String) -> Any? {
+private func xaUxdHandleEval(_ cfd: Any?, _ line: String) -> Any? {
     let tcm = xaUxdEvalTcMode(line)
     let cmd = ({
         if tcm == "strict" {
@@ -3024,7 +3024,7 @@ func xaUxdHandleEval(_ cfd: Any?, _ line: String) -> Any? {
 /// Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
 /// and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
 // !caps: (!try !fs !jit)
-func xaUxdPrepCompile(_ line: String, _ fingerprint: Any?) -> Any? {
+private func xaUxdPrepCompile(_ line: String, _ fingerprint: Any?) -> Any? {
     let pres = xaStdParseLispTry(line)
     if !(pres[0] == "ok") {
         return (nil, "parse error")
@@ -3054,7 +3054,7 @@ func xaUxdPrepCompile(_ line: String, _ fingerprint: Any?) -> Any? {
 /// Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
 /// requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
 // !caps: (!exec !net)
-func xaUxdDispatchControl(_ cfd: Any?, _ line: Any?, _ fingerprint: Any?) -> Any? {
+private func xaUxdDispatchControl(_ cfd: Any?, _ line: Any?, _ fingerprint: Any?) -> Any? {
     if line == "(ping)" {
         _ = xaUxdReplyClose(cfd, "PONG\n")
         return true
@@ -3080,7 +3080,7 @@ func xaUxdDispatchControl(_ cfd: Any?, _ line: Any?, _ fingerprint: Any?) -> Any
 
 /// Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`.
 // !caps: (!exec !net !try !fs !jit)
-func xaUxdDispatchAir(_ cfd: Any?, _ line: Any?, _ fingerprint: Any?) -> Any? {
+private func xaUxdDispatchAir(_ cfd: Any?, _ line: Any?, _ fingerprint: Any?) -> Any? {
     let ctl = xaUxdDispatchControl(cfd, line, fingerprint)
     if !(ctl == "compile") {
         return ctl
@@ -3093,7 +3093,7 @@ func xaUxdDispatchAir(_ cfd: Any?, _ line: Any?, _ fingerprint: Any?) -> Any? {
 
 /// Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
 // !caps: (!net !fs)
-func xaUxdShutdown(_ lfd: Any?, _ sockPath: Any?) -> Any? {
+private func xaUxdShutdown(_ lfd: Any?, _ sockPath: Any?) -> Any? {
     _ = unixClose(lfd)
     let _2 = sysUnlink(sockPath)
     return 0
@@ -3101,7 +3101,7 @@ func xaUxdShutdown(_ lfd: Any?, _ sockPath: Any?) -> Any? {
 
 /// Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
 // !caps: (!exec !net !try !fs !jit)
-func xaUxdLoopAir(_ lfd: Any?, _ sockPath: Any?, _ fingerprint: Any?) -> Any? {
+private func xaUxdLoopAir(_ lfd: Any?, _ sockPath: Any?, _ fingerprint: Any?) -> Any? {
     let cfd = unixAccept(lfd)
     if cfd == nil {
         return xaUxdShutdown(lfd, sockPath)
@@ -3120,7 +3120,7 @@ func xaUxdLoopAir(_ lfd: Any?, _ sockPath: Any?, _ fingerprint: Any?) -> Any? {
 
 /// Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
 // !caps: !exec
-func xaUxdSelfFingerprint() -> Any? {
+private func xaUxdSelfFingerprint() -> Any? {
     let identity = sysExec(["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\""], "")
     if !(identity.0 == 0) {
         fatalError("could not fingerprint running compiler")
@@ -3144,7 +3144,7 @@ func xaUnixDaemonServeAir(_ sockPath: Any?) -> Any? {
 }
 
 /// Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
-func xaLeanNat(_ n: Any?) -> Any? {
+private func xaLeanNat(_ n: Any?) -> Any? {
     if (numberp(n) && n >= 0) {
         return String(n)
     } else {
@@ -3153,7 +3153,7 @@ func xaLeanNat(_ n: Any?) -> Any? {
 }
 
 /// Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel).
-func xaLeanInt(_ n: Any?) -> Any? {
+private func xaLeanInt(_ n: Any?) -> Any? {
     if numberp(n) == nil {
         return "18446744073709551616"
     } else if n < 0 {
@@ -3169,7 +3169,7 @@ func xaLeanPushInvalid(_ op: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement.
-func xaLeanPushBr(_ op: Any?, _ lbl: Any?, _ nextva: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushBr(_ op: Any?, _ lbl: Any?, _ nextva: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     let dst = xaSbGetVal(lbl, tbl)
     if dst == nil {
         return xaLeanPushInvalid(op, acc)
@@ -3180,7 +3180,7 @@ func xaLeanPushBr(_ op: Any?, _ lbl: Any?, _ nextva: Any?, _ tbl: Any?, _ acc: A
 }
 
 /// Emit a `.branchRel8` Lean 4 `RawEncCheck` with the resolved 8-bit short-branch displacement.
-func xaLeanPushBr8(_ op: Any?, _ lbl: Any?, _ nextva: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushBr8(_ op: Any?, _ lbl: Any?, _ nextva: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     let dst = xaSbGetVal(lbl, tbl)
     if dst == nil {
         return xaLeanPushInvalid(op, acc)
@@ -3191,56 +3191,56 @@ func xaLeanPushBr8(_ op: Any?, _ lbl: Any?, _ nextva: Any?, _ tbl: Any?, _ acc: 
 }
 
 /// Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices.
-func xaLeanPushRegreg(_ op: Any?, _ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushRegreg(_ op: Any?, _ dst: Any?, _ src: Any?, _ acc: Any?) -> Any? {
     return (xaCat5(".regReg ", xaLeanNat(op), " ", xaLeanNat(dst), " " + xaLeanNat(src)), acc)
 }
 
 /// Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement.
-func xaLeanPushRegmem(_ op: Any?, _ reg: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushRegmem(_ op: Any?, _ reg: Any?, _ base: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let p1 = xaCat5(".regMem ", xaLeanNat(op), " ", xaLeanNat(reg), " ")
     return (xaCat4(p1, xaLeanNat(base), " ", xaLeanInt(disp)), acc)
 }
 
 /// Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
 /// `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
-func xaLeanPushMemimm(_ op: Any?, _ base: Any?, _ disp: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushMemimm(_ op: Any?, _ base: Any?, _ disp: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     let p1 = xaCat5(".memImm32 ", xaLeanNat(op), " ", xaLeanNat(base), " ")
     return (xaCat4(p1, xaLeanInt(disp), " ", xaLeanInt(imm)), acc)
 }
 
 /// Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement.
-func xaLeanPushSib(_ op: Any?, _ reg: Any?, _ base: Any?, _ idx: Any?, _ scale: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushSib(_ op: Any?, _ reg: Any?, _ base: Any?, _ idx: Any?, _ scale: Any?, _ disp: Any?, _ acc: Any?) -> Any? {
     let p1 = xaCat5(".sibOp ", xaLeanNat(op), " ", xaLeanNat(reg), " ")
     let p2 = xaCat5(xaLeanNat(base), " ", xaLeanNat(idx), " ", xaLeanNat(scale))
     return (xaCat4(p1, p2, " ", xaLeanInt(disp)), acc)
 }
 
 /// Emit a `.vexOp` Lean 4 `RawEncCheck` recording a 3-register AVX/VEX opcode and operand register indices.
-func xaLeanPushVex(_ op: Any?, _ dst: Any?, _ src1: Any?, _ src2: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushVex(_ op: Any?, _ dst: Any?, _ src1: Any?, _ src2: Any?, _ acc: Any?) -> Any? {
     let p1 = xaCat5(".vexOp ", xaLeanNat(op), " ", xaLeanNat(dst), " ")
     return (xaCat4(p1, xaLeanNat(src1), " ", xaLeanNat(src2)), acc)
 }
 
 /// Emit a `.vexImm` Lean 4 `RawEncCheck` recording a VEX opcode with an 8-bit immediate.
-func xaLeanPushVeximm(_ op: Any?, _ dst: Any?, _ src: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushVeximm(_ op: Any?, _ dst: Any?, _ src: Any?, _ imm8: Any?, _ acc: Any?) -> Any? {
     let p1 = xaCat5(".vexImm ", xaLeanNat(op), " ", xaLeanNat(dst), " ")
     return (xaCat4(p1, xaLeanNat(src), " ", xaLeanNat(imm8)), acc)
 }
 
 /// Emit a `.aluImm32` Lean 4 `RawEncCheck` recording an ALU/TLS immediate instruction.
-func xaLeanPushAluimm(_ op: Any?, _ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushAluimm(_ op: Any?, _ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     let p1 = xaCat5(".aluImm32 ", xaLeanNat(op), " ", xaLeanNat(dst), " ")
     return (p1 + xaLeanInt(imm), acc)
 }
 
 /// Emit a `.shiftImm` Lean 4 `RawEncCheck` recording a shift-by-immediate instruction.
-func xaLeanPushShiftimm(_ op: Any?, _ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushShiftimm(_ op: Any?, _ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     let p1 = xaCat5(".shiftImm ", xaLeanNat(op), " ", xaLeanNat(dst), " ")
     return (p1 + xaLeanInt(imm), acc)
 }
 
 /// Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move.
-func xaLeanPushMovimm(_ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
+private func xaLeanPushMovimm(_ dst: Any?, _ imm: Any?, _ acc: Any?) -> Any? {
     return (xaCat4(".movImm64 ", xaLeanNat(dst), " ", xaLeanInt(imm)), acc)
 }
 
@@ -3377,7 +3377,7 @@ func xaLeanCollectIrRaw(_ insts: Any?, _ pos: Any?, _ vbase: Any?, _ tbl: Any?, 
 }
 
 /// Format a non-empty list of Lean 4 check terms as an indented `[ ... ]` list literal.
-func xaLeanFmtItemsLoop(_ items: Any?, _ first: Any?, _ acc: Any?) -> Any? {
+private func xaLeanFmtItemsLoop(_ items: Any?, _ first: Any?, _ acc: Any?) -> Any? {
     if items == nil {
         return xaJoinRev(("  ]\n", acc))
     } else {
@@ -3387,7 +3387,7 @@ func xaLeanFmtItemsLoop(_ items: Any?, _ first: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty).
-func xaLeanFmtChecks(_ items: Any?) -> Any? {
+private func xaLeanFmtChecks(_ items: Any?) -> Any? {
     if items == nil {
         return "  []\n"
     } else {
@@ -3404,7 +3404,7 @@ func xaLeanFormatLiveIr(_ items: Any?) -> Any? {
 }
 
 /// Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions.
-func xaIrSexpEscLoop(_ s: Any?, _ i: Any?, _ start: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaIrSexpEscLoop(_ s: Any?, _ i: Any?, _ start: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         if acc == nil {
             return xaCat3("\"", s, "\"")
@@ -3446,7 +3446,7 @@ func xaIrSexpEsc(_ s: Any?) -> Any? {
 }
 
 /// Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text.
-func xaIrSexpArg(_ v: Any?) -> Any? {
+private func xaIrSexpArg(_ v: Any?) -> Any? {
     if numberp(v) {
         return String(v)
     } else if stringp(v) {
@@ -3472,7 +3472,7 @@ func xaIrSexpArgsLoop(_ args: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Format one IR instruction tuple as a single-line S-expression (summarizing opcode 48 ASCII blobs by byte length).
-func xaIrSexpInst(_ ins: Any?) -> Any? {
+private func xaIrSexpInst(_ ins: Any?) -> Any? {
     let op = ins.0
     if op == 48 {
         let arg = nth(1, ins)
@@ -3515,7 +3515,7 @@ func xaIrSexpInst(_ ins: Any?) -> Any? {
 }
 
 /// Serialize a list of IR instructions into an S-expression list body.
-func xaIrSexpListLoop(_ insts: Any?, _ acc: Any?) -> Any? {
+private func xaIrSexpListLoop(_ insts: Any?, _ acc: Any?) -> Any? {
     if insts == nil {
         return xaJoinRev((")", acc))
     } else {
@@ -3546,7 +3546,7 @@ func xaEmitRawIrGasTo(_ codeinsts: Any?, _ outPath: Any?) -> Any? {
 }
 
 /// Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word).
-func xaEncChunkLen(_ ch: Any?) -> Any? {
+private func xaEncChunkLen(_ ch: Any?) -> Any? {
     if stringp(ch) {
         return Int64(ch.count)
     } else if ch < 0 {
@@ -3566,7 +3566,7 @@ func xaEncChunksLen(_ chs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`.
-func xaCheckEncSizesLoop(_ insts: Any?, _ pos: Any?, _ codeend: Any?, _ tbl: Any?, _ idx: Any?) -> Any? {
+private func xaCheckEncSizesLoop(_ insts: Any?, _ pos: Any?, _ codeend: Any?, _ tbl: Any?, _ idx: Any?) -> Any? {
     if insts == nil {
         if !(pos == codeend) {
             fatalError(xaCat4("enc-size total mismatch: pos=", String(pos), " codeend=", String(codeend)))
@@ -3605,7 +3605,7 @@ func xaCheckEncSizes(_ codeinsts: Any?) -> Any? {
 }
 
 /// SHA-256 round constants.
-func xaXifShaK() -> Any? {
+private func xaXifShaK() -> Any? {
     return [
         1116352408,
         1899447441,
@@ -3675,12 +3675,12 @@ func xaXifShaK() -> Any? {
 }
 
 /// 32-bit right rotation of `x` by `n`.
-func xaXifRotr(_ x: Any?, _ n: Any?) -> Any? {
+private func xaXifRotr(_ x: Any?, _ n: Any?) -> Any? {
     return (x >> n) | ((x & ((1 << n) - 1)) << (32 - n))
 }
 
 /// Padded message of `s` as a byte vector (a multiple of 64 bytes).
-func xaXifShaPad(_ s: Any?) -> Any? {
+private func xaXifShaPad(_ s: Any?) -> Any? {
     let n = Int64(s.count)
     let r0 = (128, xaObjUnpackStr(s, 0, n, nil))
     let z = (56 - ((n + 1) % 64)) & 63
@@ -3689,7 +3689,7 @@ func xaXifShaPad(_ s: Any?) -> Any? {
 }
 
 /// Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`.
-func xaXifShaW(_ m: Any?, _ off: Any?, _ t: Any?, _ ws: Any?) -> Any? {
+private func xaXifShaW(_ m: Any?, _ off: Any?, _ t: Any?, _ ws: Any?) -> Any? {
     if t < 16 {
         return (m[Int(off + (4 * t))] << 24) | ((m[Int(off + ((4 * t) + 1))] << 16) | ((m[Int(off + ((4 * t) + 2))] << 8) | m[Int(off + ((4 * t) + 3))]))
     } else {
@@ -3704,7 +3704,7 @@ func xaXifShaW(_ m: Any?, _ off: Any?, _ t: Any?, _ ws: Any?) -> Any? {
 }
 
 /// The 64 schedule words of the block at `off`, in reverse order.
-func xaXifShaSched(_ m: Any?, _ off: Any?, _ t: Any?, _ ws: Any?) -> Any? {
+private func xaXifShaSched(_ m: Any?, _ off: Any?, _ t: Any?, _ ws: Any?) -> Any? {
     if t >= 64 {
         return ws
     } else {
@@ -3713,7 +3713,7 @@ func xaXifShaSched(_ m: Any?, _ off: Any?, _ t: Any?, _ ws: Any?) -> Any? {
 }
 
 /// Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`.
-func xaXifShaRounds(_ st: Any?, _ w: Any?, _ t: Any?, _ k: Any?) -> Any? {
+private func xaXifShaRounds(_ st: Any?, _ w: Any?, _ t: Any?, _ k: Any?) -> Any? {
     if t >= 64 {
         return st
     } else {
@@ -3736,7 +3736,7 @@ func xaXifShaRounds(_ st: Any?, _ w: Any?, _ t: Any?, _ k: Any?) -> Any? {
 }
 
 /// Pairwise 32-bit sums of state lists `xs` and `ys`.
-func xaXifShaAdd(_ xs: Any?, _ ys: Any?, _ acc: Any?) -> Any? {
+private func xaXifShaAdd(_ xs: Any?, _ ys: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return reverse(acc)
     } else {
@@ -3745,7 +3745,7 @@ func xaXifShaAdd(_ xs: Any?, _ ys: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Hash state after the blocks of padded message `m` from byte offset `off`.
-func xaXifShaBlocks(_ m: Any?, _ off: Any?, _ hs: Any?, _ k: Any?) -> Any? {
+private func xaXifShaBlocks(_ m: Any?, _ off: Any?, _ hs: Any?, _ k: Any?) -> Any? {
     if off >= Int64(m.count) {
         return hs
     } else {
@@ -3755,7 +3755,7 @@ func xaXifShaBlocks(_ m: Any?, _ off: Any?, _ hs: Any?, _ k: Any?) -> Any? {
 }
 
 /// Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev.
-func xaXifShaHex8(_ x: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaXifShaHex8(_ x: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if i < 0 {
         return acc
     } else {
@@ -3779,7 +3779,7 @@ func xaXifSha256Hex(_ s: Any?) -> Any? {
 }
 
 /// Hex digits of every state word of `hs`, consed in order for xa-join-rev.
-func xaXifShaHexLoop(_ hs: Any?, _ acc: Any?) -> Any? {
+private func xaXifShaHexLoop(_ hs: Any?, _ acc: Any?) -> Any? {
     if hs == nil {
         return acc
     } else {
@@ -3793,7 +3793,7 @@ func xaXifAbiFieldP(_ f: Any?, _ k: Any?) -> Any? {
 }
 
 /// Field `(k ...)` of `abi-entry` record `m`, else nil.
-func xaXifAbiField(_ m: Any?, _ k: Any?) -> Any? {
+private func xaXifAbiField(_ m: Any?, _ k: Any?) -> Any? {
     if !pairp(m) {
         return nil
     } else if (xaXifAbiFieldP(m.0, k)) != nil {
@@ -3804,12 +3804,12 @@ func xaXifAbiField(_ m: Any?, _ k: Any?) -> Any? {
 }
 
 /// True for an `(abi-entry ...)` record form.
-func xaXifAbiEntryP(_ m: Any?) -> Any? {
+private func xaXifAbiEntryP(_ m: Any?) -> Any? {
     return (pairp(m) && symbolp(m.0) && stringDowncase(String(m.0)) == "abi-entry")
 }
 
 /// Record fields of `m` (after the head and the two names) without the `obj` field.
-func xaXifAbiNoObj(_ fs: Any?, _ acc: Any?) -> Any? {
+private func xaXifAbiNoObj(_ fs: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
     } else if (xaXifAbiFieldP(fs.0, "obj")) != nil {
@@ -3835,7 +3835,7 @@ func xaXifAbiEntryWsym(_ m: Any?) -> Any? {
 }
 
 /// True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
-func xaXifAbiRepsP(_ xs: Any?) -> Any? {
+private func xaXifAbiRepsP(_ xs: Any?) -> Any? {
     if xs == nil {
         return true
     } else if !pairp(xs) {
@@ -3852,7 +3852,7 @@ func xaXifAbiRepsP(_ xs: Any?) -> Any? {
 }
 
 /// True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index.
-func xaXifAbiGuardsP(_ xs: Any?) -> Any? {
+private func xaXifAbiGuardsP(_ xs: Any?) -> Any? {
     if xs == nil {
         return true
     } else if !pairp(xs) {
@@ -3865,7 +3865,7 @@ func xaXifAbiGuardsP(_ xs: Any?) -> Any? {
 }
 
 /// Count `(ngpr . nfp)` representations in rep list `rs`.
-func xaXifAbiCntReps(_ rs: Any?, _ ng: Any?, _ nf: Any?) -> Any? {
+private func xaXifAbiCntReps(_ rs: Any?, _ ng: Any?, _ nf: Any?) -> Any? {
     if rs == nil {
         return (ng, nf)
     } else if String(rs.0) == "f64" {
@@ -3876,7 +3876,7 @@ func xaXifAbiCntReps(_ rs: Any?, _ ng: Any?, _ nf: Any?) -> Any? {
 }
 
 /// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
-func xaXifAbiWorkerKindOkP(_ k: Any?, _ tgt: Any?, _ ps: Any?, _ rs: Any?) -> Any? {
+private func xaXifAbiWorkerKindOkP(_ k: Any?, _ tgt: Any?, _ ps: Any?, _ rs: Any?) -> Any? {
     let nrs = xaListLen(rs)
     let nps = xaListLen(ps)
     let rc = xaXifAbiCntReps(rs, 0, 0)
@@ -3944,13 +3944,13 @@ func xaXifAbiEntryValidP(_ m: Any?) -> Any? {
 }
 
 /// True for an interface item `(xif-meta (abi-entry ...))`.
-func xaXifAbiItemP(_ it: Any?) -> Any? {
+private func xaXifAbiItemP(_ it: Any?) -> Any? {
     return ((xaXifItemKindP(it, "xif-meta")) != nil && pairp(it.1) && (xaXifAbiEntryP(nth(1, it))) != nil)
 }
 
 /// Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
 /// longer matches the record), consed in order onto `acc`.
-func xaXifAbiEntryStaleLoop(_ items: Any?, _ acc: Any?) -> Any? {
+private func xaXifAbiEntryStaleLoop(_ items: Any?, _ acc: Any?) -> Any? {
     if items == nil {
         return reverse(acc)
     } else if (xaXifAbiItemP(items.0) != nil && !((xaXifAbiEntryValidP(nth(1, items.0))) != nil)) {
@@ -3971,7 +3971,7 @@ func xaXifAbiEntryStaleItems(_ items: Any?) -> Any? {
 }
 
 /// True when some item of `items` is an `abi-entry` record.
-func xaXifAbiAnyP(_ items: Any?) -> Any? {
+private func xaXifAbiAnyP(_ items: Any?) -> Any? {
     if items == nil {
         return nil
     } else if xaXifAbiItemP(items.0) != nil {
@@ -3982,7 +3982,7 @@ func xaXifAbiAnyP(_ items: Any?) -> Any? {
 }
 
 /// Parse a non-negative decimal integer string into a fixnum (defaults to 0 on empty/non-digit input).
-func xaXaoParseUidLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaXaoParseUidLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -3996,7 +3996,7 @@ func xaXaoParseUidLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Convert a unit-index string argument into its non-negative integer unit id.
-func xaXaoParseUid(_ s: Any?) -> Any? {
+private func xaXaoParseUid(_ s: Any?) -> Any? {
     if (stringp(s) && Int64(s.count) > 0) {
         return xaXaoParseUidLoop(s, 0, Int64(s.count), 0)
     } else {
@@ -4005,7 +4005,7 @@ func xaXaoParseUid(_ s: Any?) -> Any? {
 }
 
 /// Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
-func xaXaoUnitHasImportStk(_ stk: Any?) -> Any? {
+private func xaXaoUnitHasImportStk(_ stk: Any?) -> Any? {
     if stk == nil {
         return nil
     } else if pairp(stk.0) == nil {
@@ -4024,12 +4024,12 @@ func xaXaoUnitHasImportStk(_ stk: Any?) -> Any? {
 }
 
 /// Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration.
-func xaXaoUnitHasImportP(_ forms: Any?) -> Any? {
+private func xaXaoUnitHasImportP(_ forms: Any?) -> Any? {
     return xaXaoUnitHasImportStk([forms])
 }
 
 /// Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
-func xaXaoModExportSet(_ body: Any?, _ acc: Any?) -> Any? {
+private func xaXaoModExportSet(_ body: Any?, _ acc: Any?) -> Any? {
     if pairp(body) == nil {
         return acc
     } else {
@@ -4043,7 +4043,7 @@ func xaXaoModExportSet(_ body: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Insert each symbol in an `(export ...)` tail into `acc`.
-func xaXaoModExportSyms(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaXaoModExportSyms(_ xs: Any?, _ acc: Any?) -> Any? {
     if pairp(xs) == nil {
         return acc
     } else {
@@ -4056,7 +4056,7 @@ func xaXaoModExportSyms(_ xs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Return true if any `defmacro` inside a module body is exported, malformed, reserved, nested, or macro-generating.
-func xaXaoModBodyExpMacP(_ body: Any?, _ exps: Any?) -> Any? {
+private func xaXaoModBodyExpMacP(_ body: Any?, _ exps: Any?) -> Any? {
     if pairp(body) == nil {
         return nil
     } else {
@@ -4084,7 +4084,7 @@ func xaXaoModBodyExpMacP(_ body: Any?, _ exps: Any?) -> Any? {
 }
 
 /// Return true if `forms` contains any top-level, exported-module, nested, malformed, or macro-generating `defmacro`.
-func xaXaoUnitHasExpMacP(_ forms: Any?) -> Any? {
+private func xaXaoUnitHasExpMacP(_ forms: Any?) -> Any? {
     if pairp(forms) == nil {
         return nil
     } else {
@@ -4131,7 +4131,7 @@ func xaXaoSpecialFormP(_ nm: Any?) -> Any? {
 
 /// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
 /// strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
-func xaXaoCollectPubDefs(_ forms: Any?, _ acc: Any?) -> Any? {
+private func xaXaoCollectPubDefs(_ forms: Any?, _ acc: Any?) -> Any? {
     if pairp(forms) == nil {
         if acc == nil {
             return nil
@@ -4184,7 +4184,7 @@ func xaXaoCollectPubDefs(_ forms: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Record every non-local, non-special-form evaluated value/type reference from `todo` into AVL set `acc`.
-func xaXaoCollectTodoExtRefs(_ todo: Any?, _ hmap: Any?, _ tmap: Any?, _ mmap: Any?, _ acc: Any?) -> Any? {
+private func xaXaoCollectTodoExtRefs(_ todo: Any?, _ hmap: Any?, _ tmap: Any?, _ mmap: Any?, _ acc: Any?) -> Any? {
     if todo == nil {
         return acc
     } else {

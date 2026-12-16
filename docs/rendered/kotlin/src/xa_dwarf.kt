@@ -32,7 +32,7 @@ fun xaDwUleb(v: Any?): Any? {
 }
 
 // Push the SLEB128 encoding of an integer onto a reversed byte list.
-fun xaDwSlebRev(v: Any?, acc: Any?): Any? {
+private fun xaDwSlebRev(v: Any?, acc: Any?): Any? {
     val lo = v and 127L
     val hi = v shr 7L
     val done = ((hi == 0L && (lo and 64L) == 0L) || (hi == -1L && !((lo and 64L) == 0L)))
@@ -77,7 +77,7 @@ fun xaDwZeros(n: Any?): Any? {
 }
 
 // Grow a zero string geometrically until it covers `n` bytes.
-fun xaDwZerosLoop(n: Any?, z: Any?): Any? {
+private fun xaDwZerosLoop(n: Any?, z: Any?): Any? {
     if (z.length >= n) {
         return substring(z, 0L, n)
     } else {
@@ -101,7 +101,7 @@ fun xaDwDigits(s: Any?, i: Any?): Any? {
 }
 
 // Accumulate decimal digits of `s[i..n)` into `acc`.
-fun xaDwDigitsLoop(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaDwDigitsLoop(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -125,7 +125,7 @@ fun xaDwSkipWs(s: Any?, i: Any?, n: Any?): Any? {
 }
 
 // Index just past the terminator `term` of a string or bar symbol whose body starts at `i` (escapes skip a byte).
-fun xaDwSkipDelim(s: Any?, i: Any?, n: Any?, term: Any?): Any? {
+private fun xaDwSkipDelim(s: Any?, i: Any?, n: Any?, term: Any?): Any? {
     when {
         i >= n -> {
             return n
@@ -190,7 +190,7 @@ fun xaDwSkipDatum(s: Any?, i: Any?, n: Any?, depth: Any?): Any? {
 }
 
 // Decode the escapes of a bar-symbol body as the reader does (`xa-std-unesc`: `\n`, `\t`, `\r`, else the byte itself).
-fun xaDwUnbar(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaDwUnbar(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     when {
         i >= n -> {
             return xaDwJoin(reverse(acc))
@@ -205,7 +205,7 @@ fun xaDwUnbar(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // The symbol token at or after `i` as `(downcased-text . end)`, or nil when the next datum is not a symbol.
-fun xaDwReadSym(s: Any?, i: Any?, n: Any?): Any? {
+private fun xaDwReadSym(s: Any?, i: Any?, n: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         j >= n -> {
@@ -226,7 +226,7 @@ fun xaDwReadSym(s: Any?, i: Any?, n: Any?): Any? {
 }
 
 // The name of a definition whose header follows `i`: a plain symbol, or the first symbol of a generic header list.
-fun xaDwReadDefName(s: Any?, i: Any?, n: Any?): Any? {
+private fun xaDwReadDefName(s: Any?, i: Any?, n: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     if (j < n && charCodeAt(s, j) == 40L) {
         val r = xaDwReadSym(s, j + 1L, n)
@@ -251,7 +251,7 @@ fun xaDwDefHeadP(hd: Any?): Any? {
 }
 
 // True for a head that declares rather than runs code (it does not start the top-level init code).
-fun xaDwDeclHeadP(hd: Any?): Any? {
+private fun xaDwDeclHeadP(hd: Any?): Any? {
     return (xaDwDefHeadP(hd) != null ||
         hd == "defmacro" ||
         hd == "struct" ||
@@ -270,7 +270,7 @@ fun xaDwDeclHeadP(hd: Any?): Any? {
 }
 
 // Generated function names of a struct with fields `fields`: constructor, predicate, accessors and updaters.
-fun xaDwStructNames(nm: Any?, fields: Any?, acc: Any?): Any? {
+private fun xaDwStructNames(nm: Any?, fields: Any?, acc: Any?): Any? {
     if (fields == null) {
         return Pair("make-" + nm, Pair(nm + "-p", acc))
     } else {
@@ -280,7 +280,7 @@ fun xaDwStructNames(nm: Any?, fields: Any?, acc: Any?): Any? {
 }
 
 // Field names of the struct field specs from `i` up to the form's closing parenthesis (unwrapping grouped `((f T) ...)`).
-fun xaDwStructFields(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaDwStructFields(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -311,7 +311,7 @@ fun xaDwStructFields(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Record `(name . off)` for every name in `names`, each qualified by `pfx`.
-fun xaDwAddNames(names: Any?, pfx: Any?, off: Any?, acc: Any?): Any? {
+private fun xaDwAddNames(names: Any?, pfx: Any?, off: Any?, acc: Any?): Any? {
     if (names == null) {
         return acc
     } else {
@@ -321,7 +321,7 @@ fun xaDwAddNames(names: Any?, pfx: Any?, off: Any?, acc: Any?): Any? {
 
 // Entries of one list form starting at `j` whose head symbol `hd` ends at `he`: a definition's name, a struct's
 // generated names, or nothing.
-fun xaDwFormEntries(s: Any?, n: Any?, j: Any?, hd: Any?, he: Any?, pfx: Any?, acc: Any?): Any? {
+private fun xaDwFormEntries(s: Any?, n: Any?, j: Any?, hd: Any?, he: Any?, pfx: Any?, acc: Any?): Any? {
     when {
         xaDwDefHeadP(hd) != null -> {
             val nm = xaDwReadDefName(s, he, n)
@@ -366,7 +366,7 @@ fun xaDwFormEntries(s: Any?, n: Any?, j: Any?, hd: Any?, he: Any?, pfx: Any?, ac
 
 // Generated function names of the variants of a `data` form from `i` to its closing parenthesis: each variant's
 // constructor and `-p` predicate, and a `<variant>-<field>` accessor per field.
-fun xaDwDataNames(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaDwDataNames(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -404,7 +404,7 @@ fun xaDwDataNames(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // Accessor names `<variant>-<field>` of a variant's fields.
-fun xaDwVariantNames(v: Any?, fields: Any?, acc: Any?): Any? {
+private fun xaDwVariantNames(v: Any?, fields: Any?, acc: Any?): Any? {
     if (fields == null) {
         return acc
     } else {
@@ -415,7 +415,7 @@ fun xaDwVariantNames(v: Any?, fields: Any?, acc: Any?): Any? {
 // Entries of an `(impl (Trait type) (def method ...) ...)` form whose header follows `he`: each method's
 // `__xat_impl_<trait>_<type>_<method>` helper (named by the compiler's own `xa-tr-impl-name`) at its `def`. A
 // structured target type, or any other shape, adds nothing (the unnamed-function fallback lines those helpers).
-fun xaDwImplEntries(s: Any?, n: Any?, he: Any?, acc: Any?): Any? {
+private fun xaDwImplEntries(s: Any?, n: Any?, he: Any?, acc: Any?): Any? {
     val k = xaDwSkipWs(s, he, n)
     if (!(k < n && charCodeAt(s, k) == 40L)) {
         return acc
@@ -431,7 +431,7 @@ fun xaDwImplEntries(s: Any?, n: Any?, he: Any?, acc: Any?): Any? {
 }
 
 // Method entries of an impl body from `i` to its closing parenthesis.
-fun xaDwImplMethods(s: Any?, i: Any?, n: Any?, tr: Any?, ty: Any?, acc: Any?): Any? {
+private fun xaDwImplMethods(s: Any?, i: Any?, n: Any?, tr: Any?, ty: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -456,7 +456,7 @@ fun xaDwImplMethods(s: Any?, i: Any?, n: Any?, tr: Any?, ty: Any?, acc: Any?): A
 }
 
 // Scan the body forms of `(module m ...)` from `i` to its closing parenthesis, qualifying names with `pfx`.
-fun xaDwScanModule(s: Any?, i: Any?, n: Any?, pfx: Any?, acc: Any?): Any? {
+private fun xaDwScanModule(s: Any?, i: Any?, n: Any?, pfx: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -481,7 +481,7 @@ fun xaDwScanModule(s: Any?, i: Any?, n: Any?, pfx: Any?, acc: Any?): Any? {
 // Scan the top-level data from `i`: returns `#(entries first-init-offset forms)`, entries being reversed
 // `(name . offset)` pairs, first-init-offset the first top-level datum that is not a declaration (or -1), and
 // forms every top-level datum as reversed `(offset . declaration-p)` pairs.
-fun xaDwScanTop(s: Any?, i: Any?, n: Any?, acc: Any?, init: Any?, forms: Any?): Any? {
+private fun xaDwScanTop(s: Any?, i: Any?, n: Any?, acc: Any?, init: Any?, forms: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     if (j >= n) {
         return listOf(acc, init, forms)
@@ -515,7 +515,7 @@ fun xaDwScanTop(s: Any?, i: Any?, n: Any?, acc: Any?, init: Any?, forms: Any?): 
 }
 
 // One-based line of each ascending byte offset in `offs` (a single forward pass over the newlines of `s`).
-fun xaDwOffsLines(s: Any?, offs: Any?, pos: Any?, line: Any?, acc: Any?): Any? {
+private fun xaDwOffsLines(s: Any?, offs: Any?, pos: Any?, line: Any?, acc: Any?): Any? {
     if (offs == null) {
         return reverse(acc)
     } else {
@@ -530,7 +530,7 @@ fun xaDwOffsLines(s: Any?, offs: Any?, pos: Any?, line: Any?, acc: Any?): Any? {
 
 // Add each name of `names` with the matching line of `lines` to the name -> `(file . line)` map `m`. The last
 // definition of a name wins, as in the compiler, which keeps the later of two same-named definitions.
-fun xaDwLinesMap(names: Any?, lines: Any?, file: Any?, m: Any?): Any? {
+private fun xaDwLinesMap(names: Any?, lines: Any?, file: Any?, m: Any?): Any? {
     if (names == null) {
         return m
     } else {
@@ -541,7 +541,7 @@ fun xaDwLinesMap(names: Any?, lines: Any?, file: Any?, m: Any?): Any? {
 // Scan source text `s` of file index `file` into the name -> `(file . line)` map `m`; returns
 // `#(m init-line forms)` where init-line is the line of the first top-level code form (or -1) and forms lists every
 // top-level form as ascending `(line . declaration-p)` pairs.
-fun xaDwScanSource(s: Any?, file: Any?, m: Any?): Any? {
+private fun xaDwScanSource(s: Any?, file: Any?, m: Any?): Any? {
     val n = s.length
     val start = if (n >= 2L && (stringEqAt(s, 0L, "#!")) != null) xaStdTokComment(s, 2L, n) else 0L
     val r = xaDwScanTop(s, start, n, null, -1L, null)
@@ -558,7 +558,7 @@ fun xaDwScanSource(s: Any?, file: Any?, m: Any?): Any? {
 }
 
 // `(line . declaration-p)` of each `(offset . declaration-p)` form, in order.
-fun xaDwFormsLines(fofs: Any?, lm: Any?, acc: Any?): Any? {
+private fun xaDwFormsLines(fofs: Any?, lm: Any?, acc: Any?): Any? {
     if (fofs == null) {
         return reverse(acc)
     } else {
@@ -567,7 +567,7 @@ fun xaDwFormsLines(fofs: Any?, lm: Any?, acc: Any?): Any? {
 }
 
 // Lines of scanner entries, in order, through an offset -> line map.
-fun xaDwEntsLines(ents: Any?, lm: Any?, acc: Any?): Any? {
+private fun xaDwEntsLines(ents: Any?, lm: Any?, acc: Any?): Any? {
     if (ents == null) {
         return reverse(acc)
     } else {
@@ -576,7 +576,7 @@ fun xaDwEntsLines(ents: Any?, lm: Any?, acc: Any?): Any? {
 }
 
 // Map each offset to its line.
-fun xaDwOffLineMap(offs: Any?, lines: Any?, m: Any?): Any? {
+private fun xaDwOffLineMap(offs: Any?, lines: Any?, m: Any?): Any? {
     if (offs == null) {
         return m
     } else {
@@ -605,7 +605,7 @@ fun xaDwLblAddr(v: Any?): Any? {
 }
 
 // Group the function labels of `lbls` whose address lies in `[lo, hi)` into an address -> labels map.
-fun xaDwCodeLabels(lbls: Any?, tbl: Any?, lo: Any?, hi: Any?, m: Any?): Any? {
+private fun xaDwCodeLabels(lbls: Any?, tbl: Any?, lo: Any?, hi: Any?, m: Any?): Any? {
     if (lbls == null) {
         return m
     } else {
@@ -620,7 +620,7 @@ fun xaDwCodeLabels(lbls: Any?, tbl: Any?, lo: Any?, hi: Any?, m: Any?): Any? {
 }
 
 // fid -> name map inverting the module function table `funs` (name -> (fid arity ...)).
-fun xaDwFidNames(names: Any?, funs: Any?, m: Any?): Any? {
+private fun xaDwFidNames(names: Any?, funs: Any?, m: Any?): Any? {
     if (names == null) {
         return m
     } else {
@@ -635,7 +635,7 @@ fun xaDwFidNames(names: Any?, funs: Any?, m: Any?): Any? {
 
 // `(chunk-prefix . rest)` of a lifted-lambda label: the parallel lowering workers of programs with 64 or more
 // definitions prefix their lambda labels with `_c<k>_` (each numbering its lambdas from 0), else the prefix is "".
-fun xaDwChunkSplit(l: Any?): Any? {
+private fun xaDwChunkSplit(l: Any?): Any? {
     if ((xaDwPrefixP(l, "_c")) != null && l.length > 3L) {
         val us = stringFind(l, "_", 2L)
         if (us > 2L && (xaDwDigits(substring(l, 0L, us), 2L)) != null) {
@@ -679,13 +679,13 @@ fun xaDwLamOwners(lbls: Any?, m: Any?): Any? {
 }
 
 // Key of lambda `idx` of the lowering chunk with label prefix `pfx`.
-fun xaDwLamKey(pfx: Any?, idx: Any?): Any? {
+private fun xaDwLamKey(pfx: Any?, idx: Any?): Any? {
     return pfx + idx.toString()
 }
 
 // Source name of a user-code label (`xfn_<fid>`, `[_c<k>_]xfn_lam_<idx>`, the top-level init, `xfn:<name>`), or nil
 // for any other label. Lifted lambdas are named `<owner>.lambda<idx>`, like a compiler-generated part of their owner.
-fun xaDwUserName(lbl: Any?, fidn: Any?, lamo: Any?): Any? {
+private fun xaDwUserName(lbl: Any?, fidn: Any?, lamo: Any?): Any? {
     when {
         lbl == "xfn___air_top_init" -> {
             return "__air_top_init"
@@ -732,7 +732,7 @@ fun xaDwUserName(lbl: Any?, fidn: Any?, lamo: Any?): Any? {
 
 // `name` without the `.lambda<digits>` suffix `xa-dw-user-name` gives a lifted lambda: only the last `.lambda` (index
 // `best` once the scan from `i` ends, -1 when none) is cut, and only when digits alone follow it.
-fun xaDwStripLam(name: Any?, i: Any?, best: Any?): Any? {
+private fun xaDwStripLam(name: Any?, i: Any?, best: Any?): Any? {
     val d = stringFind(name, ".lambda", i)
     if (d < 0L) {
         if (best > 0L && (xaDwDigits(name, best + 7L)) != null) {
@@ -779,7 +779,7 @@ fun xaDwLineKey(name: Any?): Any? {
 // CFI seed kind of a function whose labels are `lbls`: 2 for the process entry `_start` and the `--acr` green-stack
 // entry trampolines (no return address), 1 for the trampoline continuation labels entered inside an established rbp
 // frame, else 0.
-fun xaDwSeedKind(lbls: Any?): Any? {
+private fun xaDwSeedKind(lbls: Any?): Any? {
     when {
         lbls == null -> {
             return 0L
@@ -799,7 +799,7 @@ fun xaDwSeedKind(lbls: Any?): Any? {
 }
 
 // Preferred display label among aliases: a user-code label first, else the shortest (then alphabetically first).
-fun xaDwPrimaryLabel(lbls: Any?, best: Any?): Any? {
+private fun xaDwPrimaryLabel(lbls: Any?, best: Any?): Any? {
     when {
         lbls == null -> {
             return best
@@ -826,7 +826,7 @@ fun xaDwPrimaryLabel(lbls: Any?, best: Any?): Any? {
 }
 
 // Byte-wise lexicographic order of two strings of equal length from index `i`.
-fun xaDwStrLessP(a: Any?, b: Any?, i: Any?): Any? {
+private fun xaDwStrLessP(a: Any?, b: Any?, i: Any?): Any? {
     when {
         i >= a.length -> {
             return null
@@ -844,7 +844,7 @@ fun xaDwStrLessP(a: Any?, b: Any?, i: Any?): Any? {
 }
 
 // First `(file . line)` of the runtime map `m` for any of the labels `lbls`, else `(pseudo . 1)`.
-fun xaDwRtLine(lbls: Any?, m: Any?, pseudo: Any?): Any? {
+private fun xaDwRtLine(lbls: Any?, m: Any?, pseudo: Any?): Any? {
     when {
         lbls == null -> {
             return Pair(pseudo, 1L)
@@ -907,7 +907,7 @@ fun xaDwFnRecords(starts: Any?, hi: Any?, ctx: Any?, acc: Any?): Any? {
 // its embedded standard library definition (`pvec-push`, `get-or`, `xa-std-*`, ...) in the runtime sources (kind
 // `rt`: the runtime CU lines it, still under its source name), else kind t without a line for `xa-dw-fill-lines`.
 // The exact name goes first, so a real function named like a lifted lambda (`f.lambda0`) keeps its own definition.
-fun xaDwUserFl(uname: Any?, ctx: Any?): Any? {
+private fun xaDwUserFl(uname: Any?, ctx: Any?): Any? {
     val key = xaDwLineKey(uname)
     val ufl = xaDwGet2(ctx[3], uname, key)
     val sfl = if (ufl == null) xaDwGet2(ctx[5], uname, key) else null
@@ -929,7 +929,7 @@ fun xaDwGet2(m: Any?, a: Any?, b: Any?): Any? {
 }
 
 // Function id of a record's `xfn_<fid>` label, or -1.
-fun xaDwRecFid(lbls: Any?): Any? {
+private fun xaDwRecFid(lbls: Any?): Any? {
     when {
         lbls == null -> {
             return -1L
@@ -944,7 +944,7 @@ fun xaDwRecFid(lbls: Any?): Any? {
 }
 
 // fid -> `(file . line)` of the user records with a line.
-fun xaDwKnownFids(fs: Any?, m: Any?): Any? {
+private fun xaDwKnownFids(fs: Any?, m: Any?): Any? {
     if (fs == null) {
         return m
     } else {
@@ -958,7 +958,7 @@ fun xaDwKnownFids(fs: Any?, m: Any?): Any? {
 }
 
 // Largest key of ascending `ks` below `u` (-1 when none).
-fun xaDwBelow(ks: Any?, u: Any?, best: Any?): Any? {
+private fun xaDwBelow(ks: Any?, u: Any?, best: Any?): Any? {
     if (ks == null || ks.first >= u) {
         return best
     } else {
@@ -967,7 +967,7 @@ fun xaDwBelow(ks: Any?, u: Any?, best: Any?): Any? {
 }
 
 // Smallest key of ascending `ks` above `u` (-1 when none).
-fun xaDwAbove(ks: Any?, u: Any?): Any? {
+private fun xaDwAbove(ks: Any?, u: Any?): Any? {
     when {
         ks == null -> {
             return -1L
@@ -982,7 +982,7 @@ fun xaDwAbove(ks: Any?, u: Any?): Any? {
 }
 
 // Line of the first non-declaration form strictly between lines `lo` and `hi`, or 0.
-fun xaDwFormBetween(forms: Any?, lo: Any?, hi: Any?): Any? {
+private fun xaDwFormBetween(forms: Any?, lo: Any?, hi: Any?): Any? {
     when {
         forms == null -> {
             return 0L
@@ -998,7 +998,7 @@ fun xaDwFormBetween(forms: Any?, lo: Any?, hi: Any?): Any? {
 
 // `(file . line)` for the unnamed user function with id `u`, from the known fid map `km`, its ascending keys `ks`
 // and the file -> forms map `fm`; 1073741823 (past any source line) stands for "no upper neighbor in this file".
-fun xaDwFallbackLine(u: Any?, km: Any?, ks: Any?, fm: Any?): Any? {
+private fun xaDwFallbackLine(u: Any?, km: Any?, ks: Any?, fm: Any?): Any? {
     val lo = xaDwBelow(ks, u, -1L)
     val hi = xaDwAbove(ks, u)
     val lof = if (lo < 0L) null else km[lo]
@@ -1043,13 +1043,13 @@ fun xaDwFallbackLine(u: Any?, km: Any?, ks: Any?, fm: Any?): Any? {
 }
 
 // Copy of record `f` with file and line.
-fun xaDwWithLine(f: Any?, fl: Any?): Any? {
+private fun xaDwWithLine(f: Any?, fl: Any?): Any? {
     return listOf(f[0], f[1], f[2], f[3], fl.first, fl.second, f[6], f[7])
 }
 
 // Fill the lines of unnamed user records with an id (first pass) or a lambda owner (second pass, `nm` maps
 // names to `(file . line)`).
-fun xaDwFillPass(fs: Any?, km: Any?, ks: Any?, fm: Any?, nm: Any?, acc: Any?): Any? {
+private fun xaDwFillPass(fs: Any?, km: Any?, ks: Any?, fm: Any?, nm: Any?, acc: Any?): Any? {
     if (fs == null) {
         return reverse(acc)
     } else {
@@ -1096,7 +1096,7 @@ fun xaDwFillPass(fs: Any?, km: Any?, ks: Any?, fm: Any?, nm: Any?, acc: Any?): A
 }
 
 // name -> `(file . line)` of the lined user records.
-fun xaDwNameLines(fs: Any?, m: Any?): Any? {
+private fun xaDwNameLines(fs: Any?, m: Any?): Any? {
     if (fs == null) {
         return m
     } else {
@@ -1128,7 +1128,7 @@ fun xaDwScanSources(paths: Any?): Any? {
 // Scan `paths` with file indices from `file` into the map `m` and the file -> forms map `fm`; `init` is the init
 // line found for file 1. Returns `#(map init-line forms)`.
 // !caps: (!fs-ro !try)
-fun xaDwScanFiles(paths: Any?, file: Any?, m: Any?, init: Any?, fm: Any?): Any? {
+private fun xaDwScanFiles(paths: Any?, file: Any?, m: Any?, init: Any?, fm: Any?): Any? {
     if (paths == null) {
         return listOf(m, init, fm)
     } else {
@@ -1146,7 +1146,7 @@ fun xaDwScanFiles(paths: Any?, file: Any?, m: Any?, init: Any?, fm: Any?): Any? 
 }
 
 // Earliest of two `string-find` results (-1 = absent).
-fun xaDwMinPos(a: Any?, b: Any?): Any? {
+private fun xaDwMinPos(a: Any?, b: Any?): Any? {
     when {
         a < 0L -> {
             return b
@@ -1167,7 +1167,7 @@ fun xaDwMinPos(a: Any?, b: Any?): Any? {
 // v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
 // (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
 // definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
-fun xaDwRtEntries(s: Any?, i: Any?, n: Any?, a64: Any?, acc: Any?): Any? {
+private fun xaDwRtEntries(s: Any?, i: Any?, n: Any?, a64: Any?, acc: Any?): Any? {
     val r = stringFind(s, "routine \"", i)
     val l = if (a64 != null) -1L else stringFind(s, "(label \"", i)
     val a = if (a64 != null) stringFind(s, "\n    (list 'lbl \"", i) else -1L
@@ -1218,7 +1218,7 @@ fun xaDwRtEntries(s: Any?, i: Any?, n: Any?, a64: Any?, acc: Any?): Any? {
 
 // Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 // (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
-fun xaDwScanRtSource(s: Any?, file: Any?, m: Any?, a64: Any?): Any? {
+private fun xaDwScanRtSource(s: Any?, file: Any?, m: Any?, a64: Any?): Any? {
     val ents = xaDwRtEntries(s, 0L, s.length, a64, null)
     val offs = xaAirOptParStripIdx(ents, null)
     val lm = xaDwOffLineMap(offs, xaDwOffsLines(s, offs, 0L, 1L, null), emptyMap())
@@ -1244,7 +1244,7 @@ fun xaDwScanRtSources(paths: Any?, file: Any?, m: Any?, a64: Any?): Any? {
 
 // Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
 // removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
-fun xaDwNormPath(p: Any?): Any? {
+private fun xaDwNormPath(p: Any?): Any? {
     if (!(stringp(p) && p.length > 0L && charCodeAt(p, 0L) == 47L)) {
         return p
     } else {
@@ -1258,7 +1258,7 @@ fun xaDwNormPath(p: Any?): Any? {
 }
 
 // Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules.
-fun xaDwNormSegs(p: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaDwNormSegs(p: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
@@ -1291,7 +1291,7 @@ fun xaDwNormSegs(p: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 }
 
 // `("/" a "/" b ...)` from the segments `(a b ...)`.
-fun xaDwNormJoin(segs: Any?, acc: Any?): Any? {
+private fun xaDwNormJoin(segs: Any?, acc: Any?): Any? {
     if (segs == null) {
         return reverse(acc)
     } else {
@@ -1300,7 +1300,7 @@ fun xaDwNormJoin(segs: Any?, acc: Any?): Any? {
 }
 
 // `xa-dw-norm-path` over a list of paths.
-fun xaDwNormAll(ps: Any?, acc: Any?): Any? {
+private fun xaDwNormAll(ps: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -1309,7 +1309,7 @@ fun xaDwNormAll(ps: Any?, acc: Any?): Any? {
 }
 
 // The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized.
-fun xaDwResolveMaps(maps: Any?, cdir: Any?, acc: Any?): Any? {
+private fun xaDwResolveMaps(maps: Any?, cdir: Any?, acc: Any?): Any? {
     if (maps == null) {
         return reverse(acc)
     } else {
@@ -1320,7 +1320,7 @@ fun xaDwResolveMaps(maps: Any?, cdir: Any?, acc: Any?): Any? {
 }
 
 // The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil.
-fun xaDwMapFind(maps: Any?, p: Any?): Any? {
+private fun xaDwMapFind(maps: Any?, p: Any?): Any? {
     when {
         maps == null -> {
             return null
@@ -1335,7 +1335,7 @@ fun xaDwMapFind(maps: Any?, p: Any?): Any? {
 }
 
 // True when the non-empty `old` equals `p` or is a prefix of it ending at a `/` boundary.
-fun xaDwDirPrefixP(p: Any?, old: Any?): Any? {
+private fun xaDwDirPrefixP(p: Any?, old: Any?): Any? {
     val n = old.length
     return (n > 0L &&
         (xaDwPrefixP(p, old)) != null &&
@@ -1344,7 +1344,7 @@ fun xaDwDirPrefixP(p: Any?, old: Any?): Any? {
 
 // `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one `/` between
 // the new prefix and the rest of the path (the old prefix may be the root, the new one may end in `/`).
-fun xaDwMapPath(maps: Any?, p: Any?): Any? {
+private fun xaDwMapPath(maps: Any?, p: Any?): Any? {
     val m = xaDwMapFind(maps, p)
     if (m == null) {
         return p
@@ -1359,7 +1359,7 @@ fun xaDwMapPath(maps: Any?, p: Any?): Any? {
 }
 
 // `xa-dw-map-path` over a list of paths.
-fun xaDwMapAll(maps: Any?, ps: Any?, acc: Any?): Any? {
+private fun xaDwMapAll(maps: Any?, ps: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -1368,7 +1368,7 @@ fun xaDwMapAll(maps: Any?, ps: Any?, acc: Any?): Any? {
 }
 
 // Paths relative to `root` (each `root/...` loses that prefix; others stay as they are).
-fun xaDwRelAll(root: Any?, ps: Any?, acc: Any?): Any? {
+private fun xaDwRelAll(root: Any?, ps: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -1432,7 +1432,7 @@ fun xaDwStrtabBytes(st: Any?): Any? {
 }
 
 // Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
-fun xaDwModPfx(s: Any?, i: Any?, last: Any?): Any? {
+private fun xaDwModPfx(s: Any?, i: Any?, last: Any?): Any? {
     if (i >= s.length) {
         if (last < 0L) {
             return ""
@@ -1445,7 +1445,7 @@ fun xaDwModPfx(s: Any?, i: Any?, last: Any?): Any? {
 }
 
 // Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
-fun xaDwResolveAlias(nm: Any?, aliases: Any?, pfx: Any?, depth: Any?): Any? {
+private fun xaDwResolveAlias(nm: Any?, aliases: Any?, pfx: Any?, depth: Any?): Any? {
     if (depth <= 0L || aliases == null) {
         return nm
     } else {
@@ -1462,7 +1462,7 @@ fun xaDwResolveAlias(nm: Any?, aliases: Any?, pfx: Any?, depth: Any?): Any? {
 }
 
 // Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
-fun xaDwFieldTy(tname: Any?, aliases: Any?, pfx: Any?): Any? {
+private fun xaDwFieldTy(tname: Any?, aliases: Any?, pfx: Any?): Any? {
     val s = xaDwResolveAlias(stringDowncase(tname), aliases, pfx, 16L)
     when {
         (s == "i64" || s == "fixnum") -> {
@@ -1478,7 +1478,7 @@ fun xaDwFieldTy(tname: Any?, aliases: Any?, pfx: Any?): Any? {
 }
 
 // True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
-fun xaDwBuiltinTyP(s: Any?): Any? {
+private fun xaDwBuiltinTyP(s: Any?): Any? {
     when {
         (s.length > 1L && charCodeAt(s, 0L) == 33L) -> {
             return xaTypeFbipBaseP(substring(s, 1L, s.length))
@@ -1508,7 +1508,7 @@ fun xaDwBuiltinTyP(s: Any?): Any? {
 
 // True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
 // Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
-fun xaDwTexprSymP(s: Any?, tnames: Any?, tpset: Any?, pfx: Any?): Any? {
+private fun xaDwTexprSymP(s: Any?, tnames: Any?, tpset: Any?, pfx: Any?): Any? {
     return (xaDwBuiltinTyP(s) != null ||
         stringFind(s, "/", 0L) >= 0L ||
         tpset.containsKey(s) ||
@@ -1517,7 +1517,7 @@ fun xaDwTexprSymP(s: Any?, tnames: Any?, tpset: Any?, pfx: Any?): Any? {
 }
 
 // True when every `(fname . fty)` pair in `fs` has field type `want`.
-fun xaDwAllFieldTyP(fs: Any?, want: Any?): Any? {
+private fun xaDwAllFieldTyP(fs: Any?, want: Any?): Any? {
     when {
         fs == null -> {
             return true
@@ -1532,7 +1532,7 @@ fun xaDwAllFieldTyP(fs: Any?, want: Any?): Any? {
 }
 
 // Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
-fun xaDwListItems(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
+private fun xaDwListItems(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -1564,7 +1564,7 @@ fun xaDwListItems(s: Any?, i: Any?, n: Any?, acc: Any?): Any? {
 // field only when `a` is a symbol, its tail is empty or a refinement list, and `b` is a list or recognized type name;
 // otherwise it is a grouped field list (`((x f64) (y f64))`, `(x y)`, `((x i64) y)`) unwrapped once into `'group` mode.
 // ADT variants (`'data` mode) never unwrap grouped lists and keep every field boxed (`"val"`).
-fun xaDwStructFieldSpecs(s: Any?, i: Any?, n: Any?, mode: Any?, tnames: Any?, aliases: Any?, tpset: Any?, pfx: Any?, acc: Any?): Any? {
+private fun xaDwStructFieldSpecs(s: Any?, i: Any?, n: Any?, mode: Any?, tnames: Any?, aliases: Any?, tpset: Any?, pfx: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -1643,7 +1643,7 @@ fun xaDwStructFieldSpecs(s: Any?, i: Any?, n: Any?, mode: Any?, tnames: Any?, al
 
 // Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
 // When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
-fun xaDwMakeFieldRecs(fs: Any?, off: Any?, forceVal: Any?, acc: Any?): Any? {
+private fun xaDwMakeFieldRecs(fs: Any?, off: Any?, forceVal: Any?, acc: Any?): Any? {
     if (fs == null) {
         return reverse(acc)
     } else {
@@ -1653,7 +1653,7 @@ fun xaDwMakeFieldRecs(fs: Any?, off: Any?, forceVal: Any?, acc: Any?): Any? {
 }
 
 // Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
-fun xaDwDataStructSpecs(s: Any?, i: Any?, n: Any?, pfx: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
+private fun xaDwDataStructSpecs(s: Any?, i: Any?, n: Any?, pfx: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -1689,7 +1689,7 @@ fun xaDwDataStructSpecs(s: Any?, i: Any?, n: Any?, pfx: Any?, tnames: Any?, alia
 // Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
 // Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)`/`(newtype ...)` aliases)
 // use unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
-fun xaDwFormStructs(s: Any?, n: Any?, hd: Any?, he: Any?, pfx: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
+private fun xaDwFormStructs(s: Any?, n: Any?, hd: Any?, he: Any?, pfx: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
     when {
         (hd == "struct" || hd == "defstruct") -> {
             val k = xaDwSkipWs(s, he, n)
@@ -1732,7 +1732,7 @@ fun xaDwFormStructs(s: Any?, n: Any?, hd: Any?, he: Any?, pfx: Any?, tnames: Any
 
 // Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)` /
 // `(newtype Name Base)` aliases from one list form into `(tnames . aliases)`.
-fun xaDwTdeclForm(s: Any?, n: Any?, hd: Any?, he: Any?, pfx: Any?, st: Any?): Any? {
+private fun xaDwTdeclForm(s: Any?, n: Any?, hd: Any?, he: Any?, pfx: Any?, st: Any?): Any? {
     when {
         (hd == "struct" || hd == "defstruct" || hd == "data") -> {
             val nm = xaDwReadDefName(s, he, n)
@@ -1763,7 +1763,7 @@ fun xaDwTdeclForm(s: Any?, n: Any?, hd: Any?, he: Any?, pfx: Any?, st: Any?): An
 }
 
 // Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
-fun xaDwTdeclMod(s: Any?, i: Any?, n: Any?, pfx: Any?, st: Any?): Any? {
+private fun xaDwTdeclMod(s: Any?, i: Any?, n: Any?, pfx: Any?, st: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -1786,7 +1786,7 @@ fun xaDwTdeclMod(s: Any?, i: Any?, n: Any?, pfx: Any?, st: Any?): Any? {
 }
 
 // Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
-fun xaDwTdeclTop(s: Any?, i: Any?, n: Any?, st: Any?): Any? {
+private fun xaDwTdeclTop(s: Any?, i: Any?, n: Any?, st: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     if (j >= n) {
         return st
@@ -1810,7 +1810,7 @@ fun xaDwTdeclTop(s: Any?, i: Any?, n: Any?, st: Any?): Any? {
 }
 
 // Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
-fun xaDwScanStructsMod(s: Any?, i: Any?, n: Any?, pfx: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
+private fun xaDwScanStructsMod(s: Any?, i: Any?, n: Any?, pfx: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     when {
         (j >= n || charCodeAt(s, j) == 41L) -> {
@@ -1835,7 +1835,7 @@ fun xaDwScanStructsMod(s: Any?, i: Any?, n: Any?, pfx: Any?, tnames: Any?, alias
 }
 
 // Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
-fun xaDwScanStructsTop(s: Any?, i: Any?, n: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
+private fun xaDwScanStructsTop(s: Any?, i: Any?, n: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
     val j = xaDwSkipWs(s, i, n)
     if (j >= n) {
         return acc
@@ -1874,7 +1874,7 @@ fun xaDwScanStructsTop(s: Any?, i: Any?, n: Any?, tnames: Any?, aliases: Any?, a
 
 // Read readable source files from `paths` into a forward list of texts.
 // !caps: (!fs-ro !try)
-fun xaDwReadTexts(paths: Any?, acc: Any?): Any? {
+private fun xaDwReadTexts(paths: Any?, acc: Any?): Any? {
     if (paths == null) {
         return reverse(acc)
     } else {
@@ -1885,7 +1885,7 @@ fun xaDwReadTexts(paths: Any?, acc: Any?): Any? {
 }
 
 // Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
-fun xaDwTdeclTexts(txts: Any?, st: Any?): Any? {
+private fun xaDwTdeclTexts(txts: Any?, st: Any?): Any? {
     if (txts == null) {
         return st
     } else {
@@ -1897,7 +1897,7 @@ fun xaDwTdeclTexts(txts: Any?, st: Any?): Any? {
 }
 
 // Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
-fun xaDwScanStructsTexts(txts: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
+private fun xaDwScanStructsTexts(txts: Any?, tnames: Any?, aliases: Any?, acc: Any?): Any? {
     if (txts == null) {
         return acc
     } else {
@@ -1914,7 +1914,7 @@ fun xaDwScanStructsTexts(txts: Any?, tnames: Any?, aliases: Any?, acc: Any?): An
 }
 
 // Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
-fun xaDwDedupStructs(rev: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaDwDedupStructs(rev: Any?, seen: Any?, acc: Any?): Any? {
     if (rev == null) {
         return acc
     } else {
@@ -1971,7 +1971,7 @@ fun xaDwAbbrev(): Any? {
 }
 
 // Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
-fun xaDwOneBaseType(name: Any?, enc: Any?, sz: Any?, pos: Any?, st: Any?, elfRel: Any?, rels: Any?): Any? {
+private fun xaDwOneBaseType(name: Any?, enc: Any?, sz: Any?, pos: Any?, st: Any?, elfRel: Any?, rels: Any?): Any? {
     val sr = xaDwStrtabAdd(name, st)
     val b = xaDwJoin(listOf(xaDwU8(7L), xaDwU32(sr.first), xaDwU8(enc), xaDwU8(sz)))
     val r1 = if (elfRel != null) Pair(listOf(pos + 1L, 10L, "str", sr.first), rels) else rels
@@ -1996,7 +1996,7 @@ fun xaDwBaseTypesSt(off: Any?, pos: Any?, st: Any?, elfRel: Any?, rels: Any?): A
 }
 
 // Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
-fun xaDwStructMembers(fs: Any?, tyMap: Any?, pos: Any?, st: Any?, elfRel: Any?, rels: Any?, parts: Any?): Any? {
+private fun xaDwStructMembers(fs: Any?, tyMap: Any?, pos: Any?, st: Any?, elfRel: Any?, rels: Any?, parts: Any?): Any? {
     if (fs == null) {
         return listOf(xaDwJoin(reverse(parts)), st, rels)
     } else {
@@ -2043,7 +2043,7 @@ fun xaDwStructTypesSt(specs: Any?, tyMap: Any?, off: Any?, pos: Any?, ptrSz: Any
 }
 
 // Collect all distinct callee names from an inline node list (using mutual helper for nested children).
-fun xaDwCollectInlCalleesKids(kids: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaDwCollectInlCalleesKids(kids: Any?, seen: Any?, acc: Any?): Any? {
     if (kids == null) {
         return Pair(seen, acc)
     } else {
@@ -2052,7 +2052,7 @@ fun xaDwCollectInlCalleesKids(kids: Any?, seen: Any?, acc: Any?): Any? {
 }
 
 // Collect all distinct callee names referenced by inline span nodes `nodes`.
-fun xaDwCollectInlCallees(nodes: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaDwCollectInlCallees(nodes: Any?, seen: Any?, acc: Any?): Any? {
     if (nodes == null) {
         return Pair(seen, acc)
     } else {
@@ -2124,7 +2124,7 @@ fun xaDwParamLoc(p: Any?): Any? {
 }
 
 // DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
-fun xaDwParamDies(ps: Any?, tyMap: Any?, st: Any?, acc: Any?): Any? {
+private fun xaDwParamDies(ps: Any?, tyMap: Any?, st: Any?, acc: Any?): Any? {
     if (ps == null) {
         return Pair(xaDwJoin(reverse(acc)), st)
     } else {
@@ -2143,7 +2143,7 @@ fun xaDwParamDies(ps: Any?, tyMap: Any?, st: Any?, acc: Any?): Any? {
 
 // DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
 // threading `.debug_str` builder `st`; returns `(bytes . st1)`.
-fun xaDwVarDies(vs: Any?, tyMap: Any?, st: Any?, acc: Any?): Any? {
+private fun xaDwVarDies(vs: Any?, tyMap: Any?, st: Any?, acc: Any?): Any? {
     if (vs == null) {
         return Pair(xaDwJoin(reverse(acc)), st)
     } else {
@@ -2186,12 +2186,12 @@ fun xaDwVarDies(vs: Any?, tyMap: Any?, st: Any?, acc: Any?): Any? {
 }
 
 // Mutual helper for nested `DW_TAG_inlined_subroutine` children.
-fun xaDwInlDiesKids(kids: Any?, absMap: Any?): Any? {
+private fun xaDwInlDiesKids(kids: Any?, absMap: Any?): Any? {
     return xaDwInlDies(kids, absMap, null)
 }
 
 // DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
-fun xaDwInlDies(nodes: Any?, absMap: Any?, acc: Any?): Any? {
+private fun xaDwInlDies(nodes: Any?, absMap: Any?, acc: Any?): Any? {
     if (nodes == null) {
         return xaDwJoin(reverse(acc))
     } else {
@@ -2263,7 +2263,7 @@ fun xaDwInlRanges(inls: Any?, acc: Any?): Any? {
 }
 
 // True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
-fun xaDwRangeOverlapsP(s: Any?, e: Any?, rs: Any?): Any? {
+private fun xaDwRangeOverlapsP(s: Any?, e: Any?, rs: Any?): Any? {
     when {
         rs == null -> {
             return null
@@ -2303,7 +2303,7 @@ fun xaDwFilterVarBlocks(vs: Any?, used: Any?, acc: Any?): Any? {
 }
 
 // DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
-fun xaDwSubprogramDieKids(f: Any?, ps: Any?, vs: Any?, inls: Any?, tyMap: Any?, absMap: Any?, st: Any?): Any? {
+private fun xaDwSubprogramDieKids(f: Any?, ps: Any?, vs: Any?, inls: Any?, tyMap: Any?, absMap: Any?, st: Any?): Any? {
     val vs1 = if (vs == null) null else xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, null), null)
     val sr = xaDwStrtabAdd(f[2], st)
     val pr = if (ps == null) Pair("", sr.second) else xaDwParamDies(ps, tyMap, sr.second, null)
@@ -2327,7 +2327,7 @@ fun xaDwSubprogramDieKids(f: Any?, ps: Any?, vs: Any?, inls: Any?, tyMap: Any?, 
 }
 
 // DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
-fun xaDwSubprogramDies(fs: Any?, pm: Any?, vm: Any?, inlm: Any?, tyMap: Any?, absMap: Any?, st: Any?, acc: Any?): Any? {
+private fun xaDwSubprogramDies(fs: Any?, pm: Any?, vm: Any?, inlm: Any?, tyMap: Any?, absMap: Any?, st: Any?, acc: Any?): Any? {
     if (fs == null) {
         return Pair(reverse(acc), st)
     } else {
@@ -2343,7 +2343,7 @@ fun xaDwSubprogramDies(fs: Any?, pm: Any?, vm: Any?, inlm: Any?, tyMap: Any?, ab
 
 // One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
 // `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
-fun xaDwCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: Any?, extra: Any?, st: Any?): Any? {
+private fun xaDwCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: Any?, extra: Any?, st: Any?): Any? {
     val sp0 = xaDwStrtabAdd(xaDwProducer(), st)
     val sp1 = xaDwStrtabAdd(name, sp0.second)
     val sp2 = xaDwStrtabAdd(compDir, sp1.second)
@@ -2431,7 +2431,7 @@ fun xaDwAranges(runs: Any?, cuOff: Any?): Any? {
 }
 
 // `(address, length)` tuple bytes of the runs.
-fun xaDwArangesTuples(runs: Any?, acc: Any?): Any? {
+private fun xaDwArangesTuples(runs: Any?, acc: Any?): Any? {
     if (runs == null) {
         return xaDwJoin(reverse(acc))
     } else {
@@ -2448,7 +2448,7 @@ fun xaDwLineClose(st: Any?): Any? {
 }
 
 // Bytes of a row at `addr` for `file`:`line` given the open sequence `st` (nil to start one there).
-fun xaDwLineRowAt(addr: Any?, file: Any?, line: Any?, st: Any?): Any? {
+private fun xaDwLineRowAt(addr: Any?, file: Any?, line: Any?, st: Any?): Any? {
     val file0 = if (st == null) 1L else nth(1L, st)
     val line0 = if (st == null) 1L else nth(2L, st)
     return xaDwJoin(
@@ -2546,7 +2546,7 @@ fun xaDwLine(fs: Any?, paths: Any?, ss: Any?): Any? {
 // The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 // or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
 // `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
-fun xaDwDebugSections(ufs: Any?, uss: Any?, uext: Any?, usrcs: Any?, rfs: Any?, rsrcs: Any?, compDir: Any?, rtCompDir: Any?): Any? {
+private fun xaDwDebugSections(ufs: Any?, uss: Any?, uext: Any?, usrcs: Any?, rfs: Any?, rsrcs: Any?, compDir: Any?, rtCompDir: Any?): Any? {
     val l1 = xaDwLine(ufs, usrcs, uss)
     val l2 = xaDwLine(rfs, rsrcs, null)
     val uRuns = xaDwRuns(ufs, 0L, null, null)
@@ -2590,7 +2590,7 @@ fun xaDwShstrtab(secs: Any?, pos: Any?, parts: Any?, offs: Any?): Any? {
 }
 
 // One 64-byte section header.
-fun xaDwShdr(sec: Any?, nameOff: Any?): Any? {
+private fun xaDwShdr(sec: Any?, nameOff: Any?): Any? {
     return xaDwJoin(
         listOf(
             xaDwU32(nameOff),
@@ -2640,7 +2640,7 @@ fun xaDwShdrs(secs: Any?, offs: Any?, acc: Any?): Any? {
 }
 
 // `.symtab` and `.strtab` for local function symbols `(name addr size)` in section `shndx`: `(symtab . strtab)`.
-fun xaDwSymtab(syms: Any?, shndx: Any?, pos: Any?, sparts: Any?, nparts: Any?): Any? {
+private fun xaDwSymtab(syms: Any?, shndx: Any?, pos: Any?, sparts: Any?, nparts: Any?): Any? {
     if (syms == null) {
         return Pair(xaDwJoin(reverse(sparts)), xaDwJoin(reverse(nparts)))
     } else {
@@ -2661,7 +2661,7 @@ fun xaDwSymtab(syms: Any?, shndx: Any?, pos: Any?, sparts: Any?, nparts: Any?): 
 }
 
 // Function symbols of the records: one per label (aliases share an address), user functions named by source name.
-fun xaDwFnSyms(fs: Any?, acc: Any?): Any? {
+private fun xaDwFnSyms(fs: Any?, acc: Any?): Any? {
     if (fs == null) {
         return reverse(acc)
     } else {
@@ -2674,7 +2674,7 @@ fun xaDwFnSyms(fs: Any?, acc: Any?): Any? {
 }
 
 // Patch the section-table fields of the ELF header of `img` (e_shoff, e_shentsize 64, e_shnum, e_shstrndx).
-fun xaDwPatchEhdr(img: Any?, shoff: Any?, shnum: Any?, shstrndx: Any?): Any? {
+private fun xaDwPatchEhdr(img: Any?, shoff: Any?, shnum: Any?, shstrndx: Any?): Any? {
     return xaDwJoin(
         listOf(
             substring(img, 0L, 40L),
@@ -2690,7 +2690,7 @@ fun xaDwPatchEhdr(img: Any?, shoff: Any?, shnum: Any?, shstrndx: Any?): Any? {
 
 // Append the sections to the image: lay out the appended data after the last image byte, the section header table
 // after it (8-aligned), and patch the ELF header to point at the table. The last section must be `.shstrtab`.
-fun xaDwAssemble(img: Any?, secs0: Any?): Any? {
+private fun xaDwAssemble(img: Any?, secs0: Any?): Any? {
     val names = xaDwShstrtab(secs0, 0L, null, null)
     val secs1 = append(xaDwButlast(secs0, null), listOf(xaDwSetData(xaWordZivLast(secs0), names.first)))
     val pl = xaDwPlace(secs1, img.length, null, null)
@@ -2702,7 +2702,7 @@ fun xaDwAssemble(img: Any?, secs0: Any?): Any? {
 }
 
 // All but the last element of a list.
-fun xaDwButlast(xs: Any?, acc: Any?): Any? {
+private fun xaDwButlast(xs: Any?, acc: Any?): Any? {
     if (xs == null || xs.second == null) {
         return reverse(acc)
     } else {
@@ -2716,7 +2716,7 @@ fun xaDwSetData(s: Any?, d: Any?): Any? {
 }
 
 // Bytes of one packed scalar chunk: a raw string, a negative zero run, or a word whose top byte holds its length.
-fun xaDwWordStr(ch: Any?): Any? {
+private fun xaDwWordStr(ch: Any?): Any? {
     when {
         stringp(ch) -> {
             return ch
@@ -2732,7 +2732,7 @@ fun xaDwWordStr(ch: Any?): Any? {
 }
 
 // Bytes of a parallel-chunk vector: its packed words with the patched relocation words spliced in index order.
-fun xaDwPvecStr(pv: Any?, plen: Any?, rv: Any?, rlen: Any?, pi: Any?, ri: Any?, acc: Any?): Any? {
+private fun xaDwPvecStr(pv: Any?, plen: Any?, rv: Any?, rlen: Any?, pi: Any?, ri: Any?, acc: Any?): Any? {
     if (pi >= plen) {
         return xaDwJoin(reverse(acc))
     } else {
@@ -2751,7 +2751,7 @@ fun xaDwPvecStr(pv: Any?, plen: Any?, rv: Any?, rlen: Any?, pi: Any?, ri: Any?, 
 }
 
 // Bytes of any chunk form of the packed ELF writer.
-fun xaDwChunkStr(ch: Any?): Any? {
+private fun xaDwChunkStr(ch: Any?): Any? {
     if (vecp(ch)) {
         return xaDwPvecStr(ch[0], ch[0].size, ch[1], ch[1].size, 0L, 0L, null)
     } else {
@@ -2760,7 +2760,7 @@ fun xaDwChunkStr(ch: Any?): Any? {
 }
 
 // Flatten a forward chunk list in blocks of 1024 chunks, so no list ever holds one string per image byte.
-fun xaDwFlatten(chunks: Any?, blk: Any?, nblk: Any?, done: Any?): Any? {
+private fun xaDwFlatten(chunks: Any?, blk: Any?, nblk: Any?, done: Any?): Any? {
     when {
         chunks == null -> {
             return xaDwJoin(reverse(if (blk == null) done else Pair(xaDwJoin(reverse(blk)), done)))
@@ -2818,7 +2818,7 @@ fun xaDwCfiFuncs(fs: Any?, lo: Any?, acc: Any?): Any? {
 }
 
 // True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
-fun xaDwX64FfiProP(s: Any?, off: Any?, fnlen: Any?, p: Any?): Any? {
+private fun xaDwX64FfiProP(s: Any?, off: Any?, fnlen: Any?, p: Any?): Any? {
     return ((p + 10L) <= fnlen &&
         charCodeAt(s, off + p) == 83L &&
         charCodeAt(s, off + (p + 1L)) == 85L &&
@@ -2833,7 +2833,7 @@ fun xaDwX64FfiProP(s: Any?, off: Any?, fnlen: Any?, p: Any?): Any? {
 }
 
 // Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
-fun xaDwX64FfiFindPro(s: Any?, off: Any?, fnlen: Any?, evs: Any?): Any? {
+private fun xaDwX64FfiFindPro(s: Any?, off: Any?, fnlen: Any?, evs: Any?): Any? {
     when {
         evs == null -> {
             return -1L
@@ -2851,7 +2851,7 @@ fun xaDwX64FfiFindPro(s: Any?, off: Any?, fnlen: Any?, evs: Any?): Any? {
 }
 
 // Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
-fun xaDwX64FfiBit(r: Any?): Any? {
+private fun xaDwX64FfiBit(r: Any?): Any? {
     when {
         r == 3L -> {
             return 1L
@@ -2875,7 +2875,7 @@ fun xaDwX64FfiBit(r: Any?): Any? {
 }
 
 // Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
-fun xaDwX64FfiMerge(old: Any?, new: Any?): Any? {
+private fun xaDwX64FfiMerge(old: Any?, new: Any?): Any? {
     when {
         old == null -> {
             return new
@@ -2902,7 +2902,7 @@ fun xaDwX64FfiMerge(old: Any?, new: Any?): Any? {
 }
 
 // Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
-fun xaDwX64FfiBody(`in`: Any?, body: Any?): Any? {
+private fun xaDwX64FfiBody(`in`: Any?, body: Any?): Any? {
     val c = `in`.first
     when {
         xaDwcStFp(c) < 0L -> {
@@ -2924,7 +2924,7 @@ fun xaDwX64FfiBody(`in`: Any?, body: Any?): Any? {
 }
 
 // Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
-fun xaDwX64FfiEmitCm(prevCm: Any?, curCm: Any?, specs: Any?, ops: Any?): Any? {
+private fun xaDwX64FfiEmitCm(prevCm: Any?, curCm: Any?, specs: Any?, ops: Any?): Any? {
     if (specs == null) {
         return ops
     } else {
@@ -2950,7 +2950,7 @@ fun xaDwX64FfiEmitCm(prevCm: Any?, curCm: Any?, specs: Any?, ops: Any?): Any? {
 }
 
 // Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
-fun xaDwX64FfiEmitRule(prevR: Any?, prevCm: Any?, curR: Any?, curCm: Any?, ops: Any?): Any? {
+private fun xaDwX64FfiEmitRule(prevR: Any?, prevCm: Any?, curR: Any?, curCm: Any?, ops: Any?): Any? {
     val specs = listOf(
         listOf(1L, 3L, 2L),
         listOf(2L, 12L, 4L),
@@ -2964,7 +2964,7 @@ fun xaDwX64FfiEmitRule(prevR: Any?, prevCm: Any?, curR: Any?, curCm: Any?, ops: 
 }
 
 // Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
-fun xaDwX64FfiEdge(pending: Any?, ev: Any?, fnlen: Any?, p: Any?, out: Any?): Any? {
+private fun xaDwX64FfiEdge(pending: Any?, ev: Any?, fnlen: Any?, p: Any?, out: Any?): Any? {
     val tg = xaDwcEvTarget(ev, fnlen, null)
     if (tg < 0L) {
         return Pair(pending, null)
@@ -2980,7 +2980,7 @@ fun xaDwX64FfiEdge(pending: Any?, ev: Any?, fnlen: Any?, p: Any?, out: Any?): An
 }
 
 // One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
-fun xaDwX64FfiSweep(pts: Any?, evs: Any?, all: Any?, pending: Any?, fnlen: Any?, pro: Any?, cur: Any?, prevR: Any?, prevCm: Any?, loc: Any?, body: Any?, changed: Any?, ops: Any?): Any? {
+private fun xaDwX64FfiSweep(pts: Any?, evs: Any?, all: Any?, pending: Any?, fnlen: Any?, pro: Any?, cur: Any?, prevR: Any?, prevCm: Any?, loc: Any?, body: Any?, changed: Any?, ops: Any?): Any? {
     if (pts == null) {
         return listOf(ops, pending, changed)
     } else {
@@ -3084,7 +3084,7 @@ fun xaDwX64FfiSweep(pts: Any?, evs: Any?, all: Any?, pending: Any?, fnlen: Any?,
 }
 
 // Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
-fun xaDwX64FfiFix(pts: Any?, evs: Any?, pending: Any?, fnlen: Any?, pro: Any?, seed: Any?, left: Any?): Any? {
+private fun xaDwX64FfiFix(pts: Any?, evs: Any?, pending: Any?, fnlen: Any?, pro: Any?, seed: Any?, left: Any?): Any? {
     val r = xaDwX64FfiSweep(
         pts,
         evs,
@@ -3118,7 +3118,7 @@ fun xaDwX64FfiFix(pts: Any?, evs: Any?, pending: Any?, fnlen: Any?, pro: Any?, s
 }
 
 // Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
-fun xaDwX64FfiFnOps(s: Any?, off: Any?, fnlen: Any?): Any? {
+private fun xaDwX64FfiFnOps(s: Any?, off: Any?, fnlen: Any?): Any? {
     val dec = xaDwcFnDecode(s, off, off + fnlen, off, null, null)
     val evs = if (dec.first != null) reverse(dec.second) else null
     val pro = if (evs == null) -1L else xaDwX64FfiFindPro(s, off, fnlen, evs)
@@ -3202,7 +3202,7 @@ fun xaDwDebugFrame(s: Any?, base: Any?, funcs: Any?, a64: Any?): Any? {
 }
 
 // Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
-fun xaDwEhCie(a64: Any?): Any? {
+private fun xaDwEhCie(a64: Any?): Any? {
     val body = reverse(if (a64 != null) listOf(0L, 0L, 0L, 0L, 1L, 122L, 82L, 0L, 4L, 120L, 30L, 1L, 27L, 12L, 31L, 0L, 8L, 30L) else listOf(0L, 0L, 0L, 0L, 1L, 122L, 82L, 0L, 1L, 120L, 16L, 1L, 27L, 12L, 7L, 8L, 144L, 1L))
     val n = 4L + body.size
     val padded = xaDwcPad8(n, body)
@@ -3211,7 +3211,7 @@ fun xaDwEhCie(a64: Any?): Any? {
 }
 
 // One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
-fun xaDwEhFde(ciePtr: Any?, flen: Any?, ops: Any?): Any? {
+private fun xaDwEhFde(ciePtr: Any?, flen: Any?, ops: Any?): Any? {
     val n = 17L + ops.size
     val pad = (8L - (n and 7L)) and 7L
     val hdr = xaObjUnpackPk(
@@ -3263,7 +3263,7 @@ fun xaDwEhFrame(s: Any?, funcs: Any?, a64: Any?): Any? {
 // Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 // (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 // `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
-fun xaDwElfSections(lay: Any?, dw: Any?, fs: Any?, frames: Any?): Any? {
+private fun xaDwElfSections(lay: Any?, dw: Any?, fs: Any?, frames: Any?): Any? {
     val codeoff = lay[0]
     val dataoff = lay[2]
     val datasz = lay[3]

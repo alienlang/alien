@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 247 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mem_tail_len/2, xa_idx_disp/1, xa_idx_disp_tail_len/2, xa_align8_pad/1, xa_align16_pad/1, xa_align32_pad/1, xa_align64_pad/1, xa_align_op_pad/3, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_testri_size/2, xa_testri8_size/1, xa_imm8_or32_size/1, xa_aluri_size/2, xa_shiftri_size/1, xa_alu_rr_opcode/1, xa_alu_ri_ext/1, xa_unary_ext/1, xa_shift_ext/1, xa_alist_get_val/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_rr_word/3, xa_enc_movrr_raw/3, xa_enc_fence_raw/2, xa_enc_inst_raw/4, xa_enc_avx2_int_raw/3, xa_gas_avx2_int/2, xa_enc_gsbase_raw/3, xa_enc_jmps_raw_to/4, xa_enc_jccs_raw/5, xa_enc_rel5_dst/5, xa_enc_rel5_raw/5, xa_enc_jcc_dst/5, xa_enc_jcc_raw/5, xa_enc_movrr32_raw/3, xa_enc_xorrr32_raw/3, xa_chk_reg16/2, xa_enc_ror32_raw/3, xa_enc_ror64_raw/3, xa_enc_bswap32_raw/2, xa_enc_bswap64_raw/2, xa_enc_memop32_raw/5, xa_enc_memop32_nr/5, xa_chk_shift/1, xa_enc_shiftcl_raw/3, xa_enc_pushpop_raw/3, xa_enc_pushi_raw/2, xa_enc_regff_raw/3, xa_enc_cmovcc_raw/4, xa_enc_imulrri_raw/4, xa_enc_bsf_raw/3, xa_enc_tzcnt_raw/3, xa_enc_bsr_raw/3, xa_enc_pfx_rexw_xr_raw/5, xa_enc_pfx_xmem_raw/6, xa_enc_movdquxm_raw/4, xa_enc_xx_raw/5, xa_chk_u8/2, xa_enc_xxi_raw/6, xa_enc_pfx_0f38_xx_raw/5, xa_enc_pfx_0f3a_xxi_raw/6, xa_enc_0f38_xx_raw/4, xa_enc_0f3a_xxi_raw/5, xa_enc_0f_xx_raw/4, xa_enc_pmovmskb_raw/3, xa_enc_cvttsd2si_raw/3, xa_vex_b1/3, xa_vex_b2_pp/4, xa_vex_b2/2, xa_enc_vex_rrr_pp_raw/9, xa_enc_vex_yyy_pp_raw/8, xa_enc_vex_yyy_raw/7, xa_enc_vex_ymem_pp_raw/7, xa_enc_vex_ymem_raw/6, xa_enc_vex_yy_pp_raw/6, xa_enc_fpx_raw/3, xa_enc_vextractf128_raw/4, xa_enc_alurr_raw/3, xa_enc_ripop_dst/6, xa_enc_ripop_raw/6, xa_enc_movdqu_xrip_dst/5, xa_enc_movdqu_xrip_raw/5, xa_enc_movdqu_xrip_ext/2, xa_enc_movri_raw/3, xa_enc_movri_u32/4, xa_enc_memop_raw/6, xa_enc_mem0_raw/5, xa_enc_mem8_raw/6, xa_enc_mem32_raw/6, xa_enc_popcnt_raw/3, xa_enc_gsop_raw/4, xa_enc_mem_tail0_raw/4, xa_enc_mem_tail8_raw/5, xa_enc_mem_tail32_raw/5, xa_enc_mem_tail_raw/4, xa_enc_lock0f_raw/5, xa_enc_lockxchg_raw/4, xa_enc_movx_rm_raw/5, xa_enc_movzx_idx_disp_raw/6, xa_enc_idxop_disp_raw/8, xa_xidx_size/1, xa_enc_pfx_xidx_raw/8, xa_chk_sib_idx/2, xa_enc_sib_tail_raw/6, xa_enc_vsib_raw/2, xa_enc_setcc_raw/3, xa_enc_movzx_rb_raw/2, xa_enc_mov_mi64_raw/4, xa_enc_mov_mr16_raw/4, xa_enc_movsx_rr_raw/4, xa_enc_mov_gsi64_raw/3, xa_enc_imulrr_raw/3, xa_enc_shiftr_raw/4, xa_enc_unary_raw/3, xa_enc_div32_raw/2, xa_enc_testri_raw/3, xa_enc_testri8_raw/3, xa_enc_aluri_raw/4, xa_pass1_loop/4, xa_pass1_data/4, xa_push_data_u64_raw/2, xa_pass2_raw_loop/5, xa_page_align/1, xa_push_elf_ehdr_phnum_raw/3, xa_push_elf_ehdr_raw/2, xa_elf_code_off/0, xa_elf_air_jit_code_off/0, xa_elf_hdr_pad/2, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_abs_val/1, xa_pass1_align_loop/5, xa_can_short_br_p/5, xa_relax_pass1_loop/8, xa_relax_p1_align16/9, xa_relax_p1_align8/9, xa_x64_compact_tc_prefix/3, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_push_rel5/4, xa_stream_enc_rel5/5, xa_stream_push_jcc/4, xa_stream_enc_jcc/5, xa_stream_push_ripop/5, xa_stream_enc_ripop/6, xa_stream_enc_movdqu_xrip/5, xa_pack_pos_acnt/2, xa_can_short_br_pos_p/5, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_enc_inst/5, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_align_req_mask/2, xa_stream_fn_pass2/7, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_rels_rev/5, xa_stream_resolve_rels/5, xa_stream_resolve_chunk/2, xa_stream_resolve_ref/4, xa_stream_resolve_chunk_task/1, xa_stream_collect_vec_tasks/4, xa_stream_tasks_to_vec/1, xa_stream_resolve_par_loop/5, xa_stream_resolve_all/3, xa_stream_resolve_loop/3, xa_rt_bss_buffer_p/1, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_pk_hex_loop/3, xa_pvec_chunk_hex_loop/7, xa_chunk_to_hex/1, xa_chunks_to_hex_loop/2, xa_chunks_to_hex_safe_loop/3, xa_chunks_to_hex_safe/1, xa_obj_unpack_pk/3, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_next_nondot_off/2, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_obj_x64_apply_sym_names/3, xa_emit_x64_obj_bundle/6, xa_enc_r15op_raw/4, xa_enc_mov_r15i64_raw/3, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_pass2_code_opts/10, xa_obj_x64_win64_nonvol_p/1, xa_obj_x64_unw_pre_ok_p/1, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_drop_allocs/3, xa_obj_x64_unw_chk_cutoff/3, xa_obj_x64_unw_chk_tail_pushes/2, xa_obj_x64_unw_prolog_op_p/1, xa_obj_x64_unw_final/5, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_zero_offs/2, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probes/3, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
+-export([xa_idx_disp/1, xa_align8_pad/1, xa_align16_pad/1, xa_align32_pad/1, xa_align64_pad/1, xa_inst_size/2, xa_pushi_size/1, xa_movri_size/2, xa_aluri_size/2, xa_lbl_get_val/2, xa_lookup_label/2, xa_push_zeros_raw/2, xa_push_ascii_raw/2, xa_enc_inst_raw/4, xa_enc_avx2_int_raw/3, xa_gas_avx2_int/2, xa_enc_rel5_raw/5, xa_enc_jcc_raw/5, xa_chk_reg16/2, xa_enc_ror64_raw/3, xa_enc_pushi_raw/2, xa_enc_imulrri_raw/4, xa_enc_pfx_xmem_raw/6, xa_enc_ripop_raw/6, xa_enc_movdqu_xrip_raw/5, xa_enc_movdqu_xrip_ext/2, xa_enc_movri_raw/3, xa_enc_vsib_raw/2, xa_enc_testri8_raw/3, xa_pass1_loop/4, xa_pass1_data/4, xa_pass2_raw_loop/5, xa_elf_code_off/0, xa_elf_air_jit_code_off/0, xa_elf_hdr_pad/2, xa_push_air_jit_note_raw/3, xa_push_elf_phdr_raw/6, xa_can_short_br_p/5, xa_x64_compact_tc_prefix/3, xa_x64_compact_tc_stores/1, xa_relax_code_chunk/4, xa_emit_elf_core/3, xa_emit_elf_packed/3, xa_stream_new/2, xa_stream_pass1_align_fn/5, xa_build_tbla_map/2, xa_build_tbla_alist/2, xa_apply_evts_nobr/5, xa_stream_add_ir/3, xa_relax_fn_events/8, xa_stream_fn_pass2_loop/6, xa_stream_fn_pass2_unaligned/7, xa_align_req_mask/2, xa_stream_add_fn_ir_norm/5, xa_stream_add_fn_ir/3, xa_stream_resolve_loop/3, xa_rt_bss_buffer_p/1, xa_rt_bss_split/3, xa_rt_bss_bind_labels/3, xa_stream_finish_elf_opts/5, xa_stream_finish_elf_parts/5, xa_stream_finish_jit/3, xa_chunks_to_hex_loop/2, xa_chunks_to_hex_safe/1, xa_obj_unpack_pk/3, xa_obj_unpack_str/4, xa_obj_unpack_chunks_loop/2, xa_obj_chunks_str/1, xa_obj_dot_lbl_p/1, xa_obj_x64_pass1/4, xa_obj_x64_mk_sec_syms/5, xa_obj_x64_classify_lbl/5, xa_obj_x64_pass2_code/8, xa_obj_x64_pass2_data/8, xa_obj_x64_str_set/2, xa_obj_x64_index_bss/3, xa_obj_x64_sym_map/2, xa_obj_x64_resolve_globals/3, xa_obj_x64_opt_get/3, xa_emit_x64_obj_bundle/6, xa_inst_size_opts/3, xa_enc_inst_raw_opts/6, xa_obj_x64_pass1_opts/5, xa_obj_x64_unw_fp_close/4, xa_obj_x64_unw_emit/6, xa_obj_x64_unw_push_op/2, xa_obj_x64_collect_unwind/10, xa_obj_x64_win64_probe_expand/2, xa_emit_x64_obj_bundle_opts/6]).
 
 %% Verifies a signed 32-bit relocation fits in `i32`, formatting the label name only on overflow to keep the hot path allocation-free.
 % local
@@ -12,6 +12,7 @@ xa_chk_i32_lbl(N, Lbl) ->
     end.
 
 %% Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
+% local
 % -spec xa_mem_tail_len(integer(), integer()) -> integer().
 xa_mem_tail_len(Base, Disp) ->
     Bl = (Base band 7),
@@ -37,6 +38,7 @@ xa_idx_disp(Ins) ->
     end.
 
 %% Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
+% local
 % -spec xa_idx_disp_tail_len(integer(), integer()) -> integer().
 xa_idx_disp_tail_len(Base, Disp) ->
     Bl = (Base band 7),
@@ -69,6 +71,7 @@ xa_align64_pad(N) ->
     (al_wrap((0 - N)) band 63).
 
 %% Padding of an `align32` (191) or `align64` (267): explicit byte count `(op n)` from a relaxer, else pad of pos.
+% local
 % -spec xa_align_op_pad(any(), integer(), integer()) -> integer().
 xa_align_op_pad(Ins, Pos, Mask) ->
     case al_pairp(al_cdr(Ins)) of
@@ -234,6 +237,7 @@ xa_movri_size(Dst, Imm) ->
     end.
 
 %% Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32.
+% local
 xa_testri_size(Dst, Imm) ->
     case ((Imm >= 0) andalso (Imm =< 127)) of
         true -> xa_testri8_size(Dst);
@@ -241,6 +245,7 @@ xa_testri_size(Dst, Imm) ->
     end.
 
 %% Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX).
+% local
 xa_testri8_size(Dst) ->
     case (Dst =:= 0) of
         true -> 2;
@@ -251,6 +256,7 @@ xa_testri8_size(Dst) ->
     end.
 
 %% Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
+% local
 xa_imm8_or32_size(Imm) ->
     case al_truthy(xa_i8_fits(Imm)) of
         true -> 4;
@@ -268,6 +274,7 @@ xa_aluri_size(Dst, Imm) ->
     end.
 
 %% x86 has an implicit-one immediate shift encoding that omits the count byte.
+% local
 xa_shiftri_size(Cnt) ->
     case (Cnt =:= 1) of
         true -> 3;
@@ -275,6 +282,7 @@ xa_shiftri_size(Cnt) ->
     end.
 
 %% Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
+% local
 xa_alu_rr_opcode(Op) ->
     case Op of
         23 -> 1;
@@ -290,6 +298,7 @@ xa_alu_rr_opcode(Op) ->
     end.
 
 %% Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7).
+% local
 xa_alu_ri_ext(Op) ->
     case Op of
         11 -> 0;
@@ -301,6 +310,7 @@ xa_alu_ri_ext(Op) ->
     end.
 
 %% Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7).
+% local
 xa_unary_ext(Op) ->
     case Op of
         62 -> 2;
@@ -312,6 +322,7 @@ xa_unary_ext(Op) ->
     end.
 
 %% Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7).
+% local
 xa_shift_ext(Op) ->
     case Op of
         34 -> 4;
@@ -320,6 +331,7 @@ xa_shift_ext(Op) ->
     end.
 
 %% Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
+% local
 xa_alist_get_val(K, Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -364,6 +376,7 @@ xa_push_ascii_raw(S, Acc) ->
     end.
 
 %% Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately.
+% local
 % -spec xa_enc_rr_word(integer(), integer(), integer()) -> integer().
 xa_enc_rr_word(Opc, Dst, Src) ->
     (216172782126366792 bor (case (Src >= 8) of
@@ -375,6 +388,7 @@ end bor (case (Dst >= 8) of
 end bor (al_wrap((Opc bsl 8)) bor (al_wrap(((Src band 7) bsl 19)) bor al_wrap(((Dst band 7) bsl 16))))))).
 
 %% Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
+% local
 xa_enc_movrr_raw(Dst, Src, Acc) ->
     al_cons(xa_enc_rr_word(137, Dst, Src), Acc).
 
@@ -873,6 +887,7 @@ end, Acc);
 
 %% Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 %% Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
+% local
 xa_enc_fence_raw(K, Acc) ->
     case (K =:= 0) of
         true -> al_cons(xa_pk3(15, 174, 232), Acc);
@@ -1158,10 +1173,12 @@ xa_gas_avx2_int(Op, Ins) ->
     end.
 
 %% Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
+% local
 xa_enc_gsbase_raw(Ext, R, Acc) ->
     al_cons(xa_pk5(243, xa_rex_b(xa_reg_hi(R)), 15, 174, xa_modrm(3, Ext, xa_reg_lo(R))), Acc).
 
 %% Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
+% local
 xa_enc_jmps_raw_to(Lbl, Vaddr, Lbls, Acc) ->
     Dst = xa_lookup_label(Lbl, Lbls),
     Nxt = al_wrap((Vaddr + 2)),
@@ -1172,6 +1189,7 @@ xa_enc_jmps_raw_to(Lbl, Vaddr, Lbls, Acc) ->
     end.
 
 %% Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8.
+% local
 xa_enc_jccs_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
     Ccnum = xa_cc_code(Cc),
     Dst = xa_lookup_label(Lbl, Lbls),
@@ -1185,6 +1203,7 @@ xa_enc_jccs_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
     end.
 
 %% Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address.
+% local
 xa_enc_rel5_dst(Opc, Lbl, Dst, Vaddr, Acc) ->
     Nxt = al_wrap((Vaddr + 5)),
     Rel = xa_chk_i32_lbl(al_wrap((Dst - Nxt)), Lbl),
@@ -1195,6 +1214,7 @@ xa_enc_rel5_raw(Opc, Lbl, Vaddr, Lbls, Acc) ->
     xa_enc_rel5_dst(Opc, Lbl, xa_lookup_label(Lbl, Lbls), Vaddr, Acc).
 
 %% Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address.
+% local
 xa_enc_jcc_dst(Cc, Lbl, Dst, Vaddr, Acc) ->
     Ccnum = xa_cc_code(Cc),
     Nxt = al_wrap((Vaddr + 6)),
@@ -1206,6 +1226,7 @@ xa_enc_jcc_raw(Cc, Lbl, Vaddr, Lbls, Acc) ->
     xa_enc_jcc_dst(Cc, Lbl, xa_lookup_label(Lbl, Lbls), Vaddr, Acc).
 
 %% Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
+% local
 xa_enc_movrr32_raw(Dst, Src, Acc) ->
     R = xa_reg_hi(Src),
     B = xa_reg_hi(Dst),
@@ -1216,6 +1237,7 @@ xa_enc_movrr32_raw(Dst, Src, Acc) ->
     end.
 
 %% Emit a 32-bit XOR with only the REX bits needed to address extended registers.
+% local
 xa_enc_xorrr32_raw(Dst, Src, Acc) ->
     R = xa_reg_hi(Src),
     B = xa_reg_hi(Dst),
@@ -1234,6 +1256,7 @@ xa_chk_reg16(R, What) ->
 
 %% 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
 %% Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
+% local
 xa_enc_ror32_raw(Dst, Cnt, Acc) ->
     D = xa_chk_reg16(Dst, "ror-ri32"),
     Mrm = xa_modrm(3, 1, xa_reg_lo(D)),
@@ -1253,6 +1276,7 @@ xa_enc_ror64_raw(Dst, Cnt, Acc) ->
     end.
 
 %% Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
+% local
 xa_enc_bswap32_raw(Dst, Acc) ->
     D = xa_chk_reg16(Dst, "bswap32"),
     case (xa_reg_hi(D) =:= 1) of
@@ -1261,11 +1285,13 @@ xa_enc_bswap32_raw(Dst, Acc) ->
     end.
 
 %% Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions.
+% local
 xa_enc_bswap64_raw(Dst, Acc) ->
     D = xa_chk_reg16(Dst, "bswap64"),
     al_cons(xa_pk3(al_wrap((72 + xa_reg_hi(D))), 15, al_wrap((200 + xa_reg_lo(D)))), Acc).
 
 %% mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
+% local
 xa_enc_memop32_raw(Opc, R, Base, Disp, Acc) ->
     Rr = xa_chk_reg16(R, "mov r32,[m]"),
     Bb = xa_chk_reg16(Base, "mov r32,[m]"),
@@ -1275,6 +1301,7 @@ xa_enc_memop32_raw(Opc, R, Base, Disp, Acc) ->
     end.
 
 %% Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi.
+% local
 xa_enc_memop32_nr(Opc, R, Base, Disp, Acc) ->
     Rl = xa_reg_lo(R),
     Bl = xa_reg_lo(Base),
@@ -1298,6 +1325,7 @@ xa_enc_memop32_nr(Opc, R, Base, Disp, Acc) ->
     end.
 
 %% Validate that a 32-bit rotate immediate lies in 0..31 before encoding.
+% local
 xa_chk_shift(N) ->
     case ((N >= 0) andalso (N =< 31)) of
         true -> N;
@@ -1305,12 +1333,14 @@ xa_chk_shift(N) ->
     end.
 
 %% Encode 64-bit variable shift by cl (REX.W 0xD3 /ext).
+% local
 xa_enc_shiftcl_raw(Ext, Dst, Acc) ->
     Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, Ext, xa_reg_lo(Dst)),
     al_cons(xa_pk3(Rex, 211, Mrm), Acc).
 
 %% Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
+% local
 xa_enc_pushpop_raw(Baseop, R, Acc) ->
     Opb = al_wrap((Baseop + xa_reg_lo(R))),
     case (xa_reg_hi(R) =:= 1) of
@@ -1326,6 +1356,7 @@ xa_enc_pushi_raw(Imm, Acc) ->
     end.
 
 %% Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
+% local
 xa_enc_regff_raw(Ext, R, Acc) ->
     Mrm = xa_modrm(3, Ext, xa_reg_lo(R)),
     case (xa_reg_hi(R) =:= 1) of
@@ -1334,6 +1365,7 @@ xa_enc_regff_raw(Ext, R, Acc) ->
     end.
 
 %% Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM).
+% local
 xa_enc_cmovcc_raw(Cc, Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Opc2 = (64 + xa_cc_code(Cc)),
@@ -1350,6 +1382,7 @@ xa_enc_imulrri_raw(Dst, Src, Imm, Acc) ->
     end.
 
 %% Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts.
+% local
 xa_enc_bsf_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
@@ -1357,18 +1390,21 @@ xa_enc_bsf_raw(Dst, Src, Acc) ->
 
 %% Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
 %% so the backend only selects it for an `l.ctz` operand proven nonzero.
+% local
 xa_enc_tzcnt_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
     al_cons(xa_pk5(243, Rex, 15, 188, Mrm), Acc).
 
 %% Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
+% local
 xa_enc_bsr_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
     al_cons(xa_pk4(Rex, 15, 189, Mrm), Acc).
 
 %% Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd).
+% local
 xa_enc_pfx_rexw_xr_raw(Pfx, Opc2, Xmm, Gpr, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Xmm), 0, xa_reg_hi(Gpr)),
     Mrm = xa_modrm(3, xa_reg_lo(Xmm), xa_reg_lo(Gpr)),
@@ -1389,10 +1425,12 @@ xa_enc_pfx_xmem_raw(Pfx, Opc2, Xmm, Base, Disp, Acc) ->
     xa_enc_mem_tail_raw(Xlo, Blo, Disp, A1).
 
 %% Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]).
+% local
 xa_enc_movdquxm_raw(Xmm, Base, Disp, Acc) ->
     xa_enc_pfx_xmem_raw(243, 111, Xmm, Base, Disp, Acc).
 
 %% Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
+% local
 xa_enc_xx_raw(Pfx, Opc2, Xdst, Xsrc, Acc) ->
     D = xa_chk_reg16(Xdst, "xx"),
     S = xa_chk_reg16(Xsrc, "xx"),
@@ -1405,6 +1443,7 @@ xa_enc_xx_raw(Pfx, Opc2, Xdst, Xsrc, Acc) ->
     end.
 
 %% Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
+% local
 xa_chk_u8(N, What) ->
     case (is_number(N) andalso (not is_float(N)) andalso (N >= 0) andalso (N =< 255)) of
         true -> N;
@@ -1412,6 +1451,7 @@ xa_chk_u8(N, What) ->
     end.
 
 %% Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
+% local
 xa_enc_xxi_raw(Pfx, Opc2, Xdst, Xsrc, Imm8, Acc) ->
     D = xa_chk_reg16(Xdst, "xxi"),
     S = xa_chk_reg16(Xsrc, "xxi"),
@@ -1425,6 +1465,7 @@ xa_enc_xxi_raw(Pfx, Opc2, Xdst, Xsrc, Imm8, Acc) ->
     end.
 
 %% Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
+% local
 xa_enc_pfx_0f38_xx_raw(Pfx, Opc3, Xdst, Xsrc, Acc) ->
     D = xa_chk_reg16(Xdst, "pfx-0f38"),
     S = xa_chk_reg16(Xsrc, "pfx-0f38"),
@@ -1437,6 +1478,7 @@ xa_enc_pfx_0f38_xx_raw(Pfx, Opc3, Xdst, Xsrc, Acc) ->
     end.
 
 %% Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
+% local
 xa_enc_pfx_0f3a_xxi_raw(Pfx, Opc3, Xdst, Xsrc, Imm8, Acc) ->
     D = xa_chk_reg16(Xdst, "pfx-0f3a"),
     S = xa_chk_reg16(Xsrc, "pfx-0f3a"),
@@ -1450,6 +1492,7 @@ xa_enc_pfx_0f3a_xxi_raw(Pfx, Opc3, Xdst, Xsrc, Imm8, Acc) ->
     end.
 
 %% Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
+% local
 xa_enc_0f38_xx_raw(Opc3, Xdst, Xsrc, Acc) ->
     D = xa_chk_reg16(Xdst, "0f38-xx"),
     S = xa_chk_reg16(Xsrc, "0f38-xx"),
@@ -1462,6 +1505,7 @@ xa_enc_0f38_xx_raw(Opc3, Xdst, Xsrc, Acc) ->
     end.
 
 %% Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+% local
 xa_enc_0f3a_xxi_raw(Opc3, Xdst, Xsrc, Imm8, Acc) ->
     D = xa_chk_reg16(Xdst, "0f3a-xxi"),
     S = xa_chk_reg16(Xsrc, "0f3a-xxi"),
@@ -1475,6 +1519,7 @@ xa_enc_0f3a_xxi_raw(Opc3, Xdst, Xsrc, Imm8, Acc) ->
     end.
 
 %% Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
+% local
 xa_enc_0f_xx_raw(Opc2, Xdst, Xsrc, Acc) ->
     D = xa_chk_reg16(Xdst, "0f-xx"),
     S = xa_chk_reg16(Xsrc, "0f-xx"),
@@ -1487,6 +1532,7 @@ xa_enc_0f_xx_raw(Opc2, Xdst, Xsrc, Acc) ->
     end.
 
 %% Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits.
+% local
 xa_enc_pmovmskb_raw(Gpr, Xsrc, Acc) ->
     Ghi = xa_reg_hi(Gpr),
     Xhi = xa_reg_hi(Xsrc),
@@ -1497,24 +1543,29 @@ xa_enc_pmovmskb_raw(Gpr, Xsrc, Acc) ->
     end.
 
 %% Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM).
+% local
 xa_enc_cvttsd2si_raw(Gpr, Xmm, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Gpr), 0, xa_reg_hi(Xmm)),
     Mrm = xa_modrm(3, xa_reg_lo(Gpr), xa_reg_lo(Xmm)),
     al_cons(xa_pk5(242, Rex, 15, 44, Mrm), Acc).
 
 %% Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension.
+% local
 xa_vex_b1(R, B, M5) ->
     ((al_wrap((al_wrap((1 - R)) bsl 7)) bor 64) bor (al_wrap((al_wrap((1 - B)) bsl 5)) bor M5)).
 
 %% Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
+% local
 xa_vex_b2_pp(W, Vreg, L, Pp) ->
     (al_wrap((W bsl 7)) bor (al_wrap((al_wrap((15 - (Vreg band 15))) bsl 3)) bor (al_wrap((L bsl 2)) bor Pp))).
 
 %% Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
+% local
 xa_vex_b2(W, Vreg) ->
     xa_vex_b2_pp(W, Vreg, 1, 1).
 
 %% Encode a 3-operand VEX register instruction with the selected vector length.
+% local
 xa_enc_vex_rrr_pp_raw(M5, Pp, W, L, Opc, Dst, Src1, Src2, Acc) ->
     B1 = xa_vex_b1(xa_reg_hi(Dst), xa_reg_hi(Src2), M5),
     B2 = xa_vex_b2_pp(W, Src1, L, Pp),
@@ -1522,14 +1573,17 @@ xa_enc_vex_rrr_pp_raw(M5, Pp, W, L, Opc, Dst, Src1, Src2, Acc) ->
     al_cons(xa_pk5(196, B1, B2, Opc, Mrm), Acc).
 
 %% Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
+% local
 xa_enc_vex_yyy_pp_raw(M5, Pp, W, Opc, Ydst, Ysrc1, Ysrc2, Acc) ->
     xa_enc_vex_rrr_pp_raw(M5, Pp, W, 1, Opc, Ydst, Ysrc1, Ysrc2, Acc).
 
 %% Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
+% local
 xa_enc_vex_yyy_raw(M5, W, Opc, Ydst, Ysrc1, Ysrc2, Acc) ->
     xa_enc_vex_yyy_pp_raw(M5, 1, W, Opc, Ydst, Ysrc1, Ysrc2, Acc).
 
 %% Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
+% local
 xa_enc_vex_ymem_pp_raw(M5, Pp, Opc, Yreg, Base, Disp, Acc) ->
     B1 = xa_vex_b1(xa_reg_hi(Yreg), xa_reg_hi(Base), M5),
     B2 = xa_vex_b2_pp(0, 0, 1, Pp),
@@ -1537,10 +1591,12 @@ xa_enc_vex_ymem_pp_raw(M5, Pp, Opc, Yreg, Base, Disp, Acc) ->
     xa_enc_mem_tail_raw(xa_reg_lo(Yreg), xa_reg_lo(Base), Disp, A1).
 
 %% Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1).
+% local
 xa_enc_vex_ymem_raw(M5, Opc, Yreg, Base, Disp, Acc) ->
     xa_enc_vex_ymem_pp_raw(M5, 1, Opc, Yreg, Base, Disp, Acc).
 
 %% Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
+% local
 xa_enc_vex_yy_pp_raw(M5, Pp, Opc, Dst, Src, Acc) ->
     B1 = xa_vex_b1(xa_reg_hi(Dst), xa_reg_hi(Src), M5),
     B2 = xa_vex_b2_pp(0, 0, 1, Pp),
@@ -1548,6 +1604,7 @@ xa_enc_vex_yy_pp_raw(M5, Pp, Opc, Dst, Src, Acc) ->
     al_cons(xa_pk5(196, B1, B2, Opc, Mrm), Acc).
 
 %% Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
+% local
 xa_enc_fpx_raw(Op, Ins, Acc) ->
     D = xa_chk_reg16(al_nth(1, Ins), "fpx"),
     S = al_nth(2, Ins),
@@ -1608,6 +1665,7 @@ xa_enc_fpx_raw(Op, Ins, Acc) ->
     end.
 
 %% Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
+% local
 xa_enc_vextractf128_raw(Xdst, Ysrc, Imm8, Acc) ->
     B1 = xa_vex_b1(xa_reg_hi(Ysrc), xa_reg_hi(Xdst), 3),
     B2 = xa_vex_b2(0, 0),
@@ -1615,11 +1673,13 @@ xa_enc_vextractf128_raw(Xdst, Ysrc, Imm8, Acc) ->
     al_cons(xa_pk6(196, B1, B2, 25, Mrm, (Imm8 band 255)), Acc).
 
 %% Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
+% local
 xa_enc_alurr_raw(Ins, Op, Acc) ->
     Operands = al_cdr(Ins),
     al_cons(xa_enc_rr_word(xa_alu_rr_opcode(Op), al_car(Operands), al_car(al_cdr(Operands))), Acc).
 
 %% Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
+% local
 xa_enc_ripop_dst(Opc, R, Lbl, Dst, Vaddr, Acc) ->
     Rex = xa_rex_w1(xa_reg_hi(R), 0),
     Mrm = xa_modrm(0, xa_reg_lo(R), 5),
@@ -1632,6 +1692,7 @@ xa_enc_ripop_raw(Opc, R, Lbl, Vaddr, Lbls, Acc) ->
     xa_enc_ripop_dst(Opc, R, Lbl, xa_lookup_label(Lbl, Lbls), Vaddr, Acc).
 
 %% Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
+% local
 xa_enc_movdqu_xrip_dst(Xmm, Lbl, Dst, Vaddr, Acc) ->
     X = xa_chk_reg16(Xmm, "movdqu-xrip"),
     Hi = xa_reg_hi(X),
@@ -1680,6 +1741,7 @@ xa_enc_movri_raw(Dst, Imm, Acc) ->
     end.
 
 %% Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
+% local
 xa_enc_movri_u32(Hi, Dlo, Imm, Acc) ->
     Opb = (184 + Dlo),
     case (Hi =:= 1) of
@@ -1688,6 +1750,7 @@ xa_enc_movri_u32(Hi, Dlo, Imm, Acc) ->
     end.
 
 %% Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling.
+% local
 xa_enc_memop_raw(W, Opc, R, Base, Disp, Acc) ->
     Rex = xa_rex(W, xa_reg_hi(R), 0, xa_reg_hi(Base)),
     Rl = xa_reg_lo(R),
@@ -1702,6 +1765,7 @@ xa_enc_memop_raw(W, Opc, R, Base, Disp, Acc) ->
     end.
 
 %% Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12.
+% local
 xa_enc_mem0_raw(Rex, Opc, Mrm, Hassib, Acc) ->
     case al_truthy(Hassib) of
         true -> al_cons(xa_pk4(Rex, Opc, Mrm, 36), Acc);
@@ -1709,6 +1773,7 @@ xa_enc_mem0_raw(Rex, Opc, Mrm, Hassib, Acc) ->
     end.
 
 %% Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte.
+% local
 xa_enc_mem8_raw(Rex, Opc, Mrm, Hassib, Disp, Acc) ->
     case al_truthy(Hassib) of
         true -> al_cons(xa_pk5(Rex, Opc, Mrm, 36, Disp), Acc);
@@ -1716,6 +1781,7 @@ xa_enc_mem8_raw(Rex, Opc, Mrm, Hassib, Disp, Acc) ->
     end.
 
 %% Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte.
+% local
 xa_enc_mem32_raw(Rex, Opc, Mrm, Hassib, Disp, Acc) ->
     D32 = xa_chk_i32(Disp, "mem32"),
     case al_truthy(Hassib) of
@@ -1724,12 +1790,14 @@ xa_enc_mem32_raw(Rex, Opc, Mrm, Hassib, Disp, Acc) ->
     end.
 
 %% Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM).
+% local
 xa_enc_popcnt_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
     al_cons(xa_pk5(243, Rex, 15, 184, Mrm), Acc).
 
 %% Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32).
+% local
 xa_enc_gsop_raw(Opc, R, Off, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(R), 0, 0),
     Mrm = xa_modrm(0, xa_reg_lo(R), 4),
@@ -1737,6 +1805,7 @@ xa_enc_gsop_raw(Opc, R, Off, Acc) ->
     al_cons(xa_pk_u32(xa_chk_i32(Off, "gs-offset")), A1).
 
 %% Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode.
+% local
 xa_enc_mem_tail0_raw(Rl, Bl, Hassib, Acc) ->
     Mrm = xa_modrm(0, Rl, Bl),
     case al_truthy(Hassib) of
@@ -1745,6 +1814,7 @@ xa_enc_mem_tail0_raw(Rl, Bl, Hassib, Acc) ->
     end.
 
 %% Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode.
+% local
 xa_enc_mem_tail8_raw(Rl, Bl, Hassib, Disp, Acc) ->
     Mrm = xa_modrm(1, Rl, Bl),
     case al_truthy(Hassib) of
@@ -1753,6 +1823,7 @@ xa_enc_mem_tail8_raw(Rl, Bl, Hassib, Disp, Acc) ->
     end.
 
 %% Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode.
+% local
 xa_enc_mem_tail32_raw(Rl, Bl, Hassib, Disp, Acc) ->
     D32 = xa_chk_i32(Disp, "mem-tail32"),
     Mrm = xa_modrm(2, Rl, Bl),
@@ -1762,6 +1833,7 @@ xa_enc_mem_tail32_raw(Rl, Bl, Hassib, Disp, Acc) ->
     end.
 
 %% Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
+% local
 xa_enc_mem_tail_raw(Rl, Bl, Disp, Acc) ->
     Hassib = (Bl =:= 4),
     case ((Disp =:= 0) andalso (not (Bl =:= 5))) of
@@ -1773,6 +1845,7 @@ xa_enc_mem_tail_raw(Rl, Bl, Disp, Acc) ->
     end.
 
 %% Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1).
+% local
 xa_enc_lock0f_raw(Opc2, R, Base, Disp, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(R), 0, xa_reg_hi(Base)),
     Rl = xa_reg_lo(R),
@@ -1781,6 +1854,7 @@ xa_enc_lock0f_raw(Opc2, R, Base, Disp, Acc) ->
     xa_enc_mem_tail_raw(Rl, Bl, Disp, A1).
 
 %% Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail).
+% local
 xa_enc_lockxchg_raw(R, Base, Disp, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(R), 0, xa_reg_hi(Base)),
     Rl = xa_reg_lo(R),
@@ -1789,6 +1863,7 @@ xa_enc_lockxchg_raw(R, Base, Disp, Acc) ->
     xa_enc_mem_tail_raw(Rl, Bl, Disp, A1).
 
 %% Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
+% local
 xa_enc_movx_rm_raw(Opc2, Rd, Base, Disp, Acc) ->
     R = xa_chk_reg16(Rd, "movx-rm"),
     B = xa_chk_reg16(Base, "movx-rm"),
@@ -1797,6 +1872,7 @@ xa_enc_movx_rm_raw(Opc2, Rd, Base, Disp, Acc) ->
     xa_enc_mem_tail_raw(xa_reg_lo(R), xa_reg_lo(B), Disp, A1).
 
 %% Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
+% local
 xa_enc_movzx_idx_disp_raw(Opc2, R, Base, Idx, Disp, Acc) ->
     case (Idx =:= 4) of
         true -> error("x86-64 SIB index cannot be rsp (reg 4)");
@@ -1817,6 +1893,7 @@ xa_enc_movzx_idx_disp_raw(Opc2, R, Base, Idx, Disp, Acc) ->
     end.
 
 %% Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
+% local
 xa_enc_idxop_disp_raw(W, Opc, R, Base, Idx, Sc, Disp, Acc) ->
     case (Idx =:= 4) of
         true -> error("x86-64 SIB index cannot be rsp (reg 4)");
@@ -1843,6 +1920,7 @@ xa_enc_idxop_disp_raw(W, Opc, R, Base, Idx, Sc, Disp, Acc) ->
 %% Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
 %% store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
 %% a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
+% local
 xa_xidx_size(Ins) ->
     al_wrap((case (((al_car(Ins) >= 210) andalso (al_nth(6, Ins) >= 2)) orelse
     (al_nth(1, Ins) >= 8) orelse
@@ -1861,6 +1939,7 @@ end + xa_idx_disp_tail_len(
 %% Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
 %% 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
 %% rsp index is rejected and r12 is a legal index.
+% local
 xa_enc_pfx_xidx_raw(Pfx, Opc2, Xmm, Base, Idx, Sc, Disp, Acc) ->
     X = xa_chk_reg16(Xmm, "pfx-xidx"),
     B = xa_chk_reg16(Base, "pfx-xidx"),
@@ -1879,6 +1958,7 @@ xa_enc_pfx_xidx_raw(Pfx, Opc2, Xmm, Base, Idx, Sc, Disp, Acc) ->
     ).
 
 %% Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
+% local
 xa_chk_sib_idx(Idx, Sc) ->
     I = xa_chk_reg16(Idx, "sib-index"),
     case (I =:= 4) of
@@ -1891,6 +1971,7 @@ xa_chk_sib_idx(Idx, Sc) ->
 
 %% Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
 %% rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
+% local
 xa_enc_sib_tail_raw(Rl, B, I, Sc, Disp, Acc) ->
     Bl = xa_reg_lo(B),
     Sib = al_wrap((al_wrap((al_wrap((Sc * 64)) + al_wrap((xa_reg_lo(I) * 8)))) + xa_reg_lo(B))),
@@ -1966,6 +2047,7 @@ xa_enc_vsib_raw(Ins, Acc) ->
     end.
 
 %% Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
+% local
 xa_enc_setcc_raw(Cc, Dst, Acc) ->
     D = xa_chk_reg16(Dst, "setcc"),
     Opc2 = al_wrap((144 + xa_cc_code(Cc))),
@@ -1979,6 +2061,7 @@ xa_enc_setcc_raw(Cc, Dst, Acc) ->
     end.
 
 %% Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15.
+% local
 xa_enc_movzx_rb_raw(Dst, Acc) ->
     D = xa_chk_reg16(Dst, "movzx-rb"),
     Dl = xa_reg_lo(D),
@@ -1992,6 +2075,7 @@ xa_enc_movzx_rb_raw(Dst, Acc) ->
     end.
 
 %% Encode sign-extended 32-bit immediate store to 64-bit memory (REX.W 0xC7 /0 [base+disp], imm32).
+% local
 xa_enc_mov_mi64_raw(Base, Disp, Imm, Acc) ->
     B = xa_chk_reg16(Base, "mov-mi64"),
     I32 = xa_chk_i32(Imm, "mov-mi64"),
@@ -2002,6 +2086,7 @@ xa_enc_mov_mi64_raw(Base, Disp, Imm, Acc) ->
     al_cons(xa_pk_u32(I32), _Th3).
 
 %% Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
+% local
 xa_enc_mov_mr16_raw(Base, Disp, Rs, Acc) ->
     B = xa_chk_reg16(Base, "mov-mr16"),
     R = xa_chk_reg16(Rs, "mov-mr16"),
@@ -2014,6 +2099,7 @@ xa_enc_mov_mr16_raw(Base, Disp, Rs, Acc) ->
     xa_enc_mem_tail_raw(xa_reg_lo(R), xa_reg_lo(B), Disp, A1).
 
 %% Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63).
+% local
 xa_enc_movsx_rr_raw(Wty, Rd, Rs, Acc) ->
     R = xa_chk_reg16(Rd, "movsx-rr"),
     S = xa_chk_reg16(Rs, "movsx-rr"),
@@ -2027,6 +2113,7 @@ xa_enc_movsx_rr_raw(Wty, Rd, Rs, Acc) ->
     end.
 
 %% Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32).
+% local
 xa_enc_mov_gsi64_raw(Off, Imm, Acc) ->
     O32 = xa_chk_i32(Off, "mov-gsi64-off"),
     I32 = xa_chk_i32(Imm, "mov-gsi64-imm"),
@@ -2036,12 +2123,14 @@ xa_enc_mov_gsi64_raw(Off, Imm, Acc) ->
     al_cons(xa_pk_u32(I32), _Th3).
 
 %% Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM).
+% local
 xa_enc_imulrr_raw(Dst, Src, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(Dst), 0, xa_reg_hi(Src)),
     Mrm = xa_modrm(3, xa_reg_lo(Dst), xa_reg_lo(Src)),
     al_cons(xa_pk4(Rex, 15, 175, Mrm), Acc).
 
 %% Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
+% local
 xa_enc_shiftr_raw(Op, Dst, Cnt, Acc) ->
     Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, xa_shift_ext(Op), xa_reg_lo(Dst)),
@@ -2051,12 +2140,14 @@ xa_enc_shiftr_raw(Op, Dst, Cnt, Acc) ->
     end.
 
 %% Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
+% local
 xa_enc_unary_raw(Op, Dst, Acc) ->
     Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
     Mrm = xa_modrm(3, xa_unary_ext(Op), xa_reg_lo(Dst)),
     al_cons(xa_pk3(Rex, 247, Mrm), Acc).
 
 %% Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
+% local
 xa_enc_div32_raw(Dst, Acc) ->
     Mrm = xa_modrm(3, 6, xa_reg_lo(Dst)),
     case (Dst >= 8) of
@@ -2065,6 +2156,7 @@ xa_enc_div32_raw(Dst, Acc) ->
     end.
 
 %% Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
+% local
 xa_enc_testri_raw(Dst, Imm, Acc) ->
     case ((Imm >= 0) andalso (Imm =< 127)) of
         true -> xa_enc_testri8_raw(Dst, Imm, Acc);
@@ -2088,6 +2180,7 @@ xa_enc_testri8_raw(Dst, Imm, Acc) ->
     end.
 
 %% Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
+% local
 xa_enc_aluri_raw(Op, Dst, Imm, Acc) ->
     Rex = xa_rex(1, 0, 0, xa_reg_hi(Dst)),
     Ext = xa_alu_ri_ext(Op),
@@ -2135,6 +2228,7 @@ xa_pass1_data(Insts, Pos, Vbase, Tbl) ->
     end.
 
 %% Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
+% local
 xa_push_data_u64_raw(N, Acc) ->
     case (N =:= 0) of
         true -> al_cons(-8, Acc);
@@ -2198,6 +2292,7 @@ xa_pass2_raw_loop(Insts, Pos, Vbase, Lbls, Acc) ->
     end.
 
 %% Round a byte offset up to the next 4096-byte Linux ELF page boundary.
+% local
 xa_page_align(N) ->
     Rem = al_mod(N, 4096),
     case (Rem =:= 0) of
@@ -2208,6 +2303,7 @@ xa_page_align(N) ->
     end.
 
 %% Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
+% local
 xa_push_elf_ehdr_phnum_raw(Entry, Phnum, Acc) ->
     _Th1 = Acc,
     _Th2 = al_cons(xa_pk4(127, 69, 76, 70), _Th1),
@@ -2223,6 +2319,7 @@ xa_push_elf_ehdr_phnum_raw(Entry, Phnum, Acc) ->
     al_cons(-4, _Th11).
 
 %% Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
+% local
 xa_push_elf_ehdr_raw(Entry, Acc) ->
     xa_push_elf_ehdr_phnum_raw(Entry, 2, Acc).
 
@@ -2282,6 +2379,7 @@ xa_push_elf_phdr_raw(Flags, Off, Vaddr, Filesz, Memsz, Acc) ->
     xa_push_u64_raw(4096, _Th8).
 
 %% Return the non-negative magnitude of an integer for branch-relaxation distance bounds.
+% local
 xa_abs_val(N) ->
     case (N < 0) of
         true -> (0 - N);
@@ -2289,6 +2387,7 @@ xa_abs_val(N) ->
     end.
 
 %% Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count.
+% local
 xa_pass1_align_loop(Insts, Pos, Vbase, Acnt, Tbl) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> al_cons(Pos, Tbl);
@@ -2346,6 +2445,7 @@ xa_can_short_br_p(Lbl, Va, Acnt, Tbl, NearSize) ->
     end.
 
 %% Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
+% local
 xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> [Newp, Tbl1, lists:reverse(Acc)];
@@ -2430,6 +2530,7 @@ xa_relax_pass1_loop(Insts, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
     end.
 
 %% Track old vs relaxed 16-byte alignment padding deltas during branch relaxation.
+% local
 xa_relax_p1_align16(Ins, Rem, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
     Osz = xa_align16_pad(Oldp),
     Nsz = xa_align16_pad(Newp),
@@ -2445,6 +2546,7 @@ xa_relax_p1_align16(Ins, Rem, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
     ).
 
 %% Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
+% local
 xa_relax_p1_align8(Ins, Rem, Oldp, Newp, Vbase, Acnt, Tbla, Tbl1, Acc) ->
     Osz = xa_align8_pad(Oldp),
     Nsz = xa_align8_pad(Newp),
@@ -2555,6 +2657,7 @@ xa_stream_new(Startpos, Seedtbl) ->
     [Startpos, Seedtbl, nil].
 
 %% Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder.
+% local
 xa_stream_push_rel5(Opc, Lbl, Vaddr, Acc) ->
     Pfx = xa_pk1(Opc),
     A1 = al_cons(Pfx, Acc),
@@ -2563,6 +2666,7 @@ xa_stream_push_rel5(Opc, Lbl, Vaddr, Acc) ->
     al_cons(Ref, A1).
 
 %% Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref.
+% local
 xa_stream_enc_rel5(Opc, Lbl, Vaddr, Lbls, Acc) ->
     Dst = xa_lbl_get_val(Lbl, Lbls),
     case (Dst =:= nil orelse Dst =:= []) of
@@ -2571,6 +2675,7 @@ xa_stream_enc_rel5(Opc, Lbl, Vaddr, Lbls, Acc) ->
     end.
 
 %% Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder.
+% local
 xa_stream_push_jcc(Cc, Lbl, Vaddr, Acc) ->
     Ccnum = xa_cc_code(Cc),
     Opc2 = al_wrap((128 + Ccnum)),
@@ -2581,6 +2686,7 @@ xa_stream_push_jcc(Cc, Lbl, Vaddr, Acc) ->
     al_cons(Ref, A1).
 
 %% Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref.
+% local
 xa_stream_enc_jcc(Cc, Lbl, Vaddr, Lbls, Acc) ->
     Dst = xa_lbl_get_val(Lbl, Lbls),
     case (Dst =:= nil orelse Dst =:= []) of
@@ -2589,6 +2695,7 @@ xa_stream_enc_jcc(Cc, Lbl, Vaddr, Lbls, Acc) ->
     end.
 
 %% Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder.
+% local
 xa_stream_push_ripop(Opc, R, Lbl, Vaddr, Acc) ->
     Rex = xa_rex_w1(xa_reg_hi(R), 0),
     Mrm = xa_modrm(0, xa_reg_lo(R), 5),
@@ -2599,6 +2706,7 @@ xa_stream_push_ripop(Opc, R, Lbl, Vaddr, Acc) ->
     al_cons(Ref, A1).
 
 %% Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref.
+% local
 xa_stream_enc_ripop(Opc, R, Lbl, Vaddr, Lbls, Acc) ->
     Dst = xa_lbl_get_val(Lbl, Lbls),
     case (Dst =:= nil orelse Dst =:= []) of
@@ -2607,6 +2715,7 @@ xa_stream_enc_ripop(Opc, R, Lbl, Vaddr, Lbls, Acc) ->
     end.
 
 %% Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
+% local
 xa_stream_enc_movdqu_xrip(Xmm, Lbl, Vaddr, Lbls, Acc) ->
     Dst = xa_lbl_get_val(Lbl, Lbls),
     case (Dst =:= nil orelse Dst =:= []) of
@@ -2628,6 +2737,7 @@ xa_stream_enc_movdqu_xrip(Xmm, Lbl, Vaddr, Lbls, Acc) ->
 
 %% Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 %% cons pair) for allocation-free short-branch checks.
+% local
 xa_pack_pos_acnt(Pos, Acnt) ->
     case ((Pos >= 0) andalso (Pos < 1099511627776) andalso (Acnt >= 0) andalso (Acnt < 1048576)) of
         true -> (al_wrap((Pos bsl 20)) bor Acnt);
@@ -2635,6 +2745,7 @@ xa_pack_pos_acnt(Pos, Acnt) ->
     end.
 
 %% Apply the same rel8 bound to the compact streaming label table.
+% local
 xa_can_short_br_pos_p(Lbl, Pos, Acnt, Tbl, NearSize) ->
     Info = xa_lbl_get_val(Lbl, Tbl),
     case (Info =:= nil orelse Info =:= []) of
@@ -2994,6 +3105,7 @@ xa_relax_fn_events(Evts, Newp, Vbase, Tbla, Usemap, Gtbl, Ltbl, Brflags) ->
     end.
 
 %% Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
+% local
 xa_stream_fn_enc_inst(Ins, Vaddr, Gtbl, Ltbl, Acc) ->
     Op = al_car(Ins),
     case Op of
@@ -3883,6 +3995,7 @@ xa_align_req_mask(Insts, M) ->
     end.
 
 %% Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
+% local
 xa_stream_fn_pass2(Insts, Pos, Vbase, Gtbl, Ltbl, Brflags, Acc) ->
     case (((Vbase band 63) =:= 0) orelse ((Vbase band xa_align_req_mask(Insts, 15)) =:= 0)) of
         true -> xa_stream_fn_pass2_loop(Insts, al_wrap((Vbase + Pos)), Gtbl, Ltbl, Brflags, Acc);
@@ -3961,6 +4074,7 @@ xa_stream_add_fn_ir(Insts, Vbase, Sst) ->
 
 %% Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 %% `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
+% local
 xa_stream_resolve_rels_rev(Rrels, Last, Cvbase, Tbl, Acc) ->
     case (Rrels =:= nil orelse Rrels =:= []) of
         true -> al_vec(Acc);
@@ -3985,6 +4099,7 @@ xa_stream_resolve_rels_rev(Rrels, Last, Cvbase, Tbl, Acc) ->
     end.
 
 %% Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches.
+% local
 xa_stream_resolve_rels(Rels, Last, Cvbase, Tbl, Acc) ->
     case (Rels =:= nil orelse Rels =:= []) of
         true -> al_vec(nil);
@@ -3995,6 +4110,7 @@ xa_stream_resolve_rels(Rels, Last, Cvbase, Tbl, Acc) ->
     end.
 
 %% Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map.
+% local
 xa_stream_resolve_chunk(El, Tbl) ->
     Pvec = al_at(El, 0),
     Plen = al_at(El, 1),
@@ -4004,6 +4120,7 @@ xa_stream_resolve_chunk(El, Tbl) ->
     al_vec([Pvec, Rvec]).
 
 %% Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk.
+% local
 xa_stream_resolve_ref(El, Rem, Tbl, Out) ->
     Lbl = al_car(El),
     Dst = xa_lookup_label(Lbl, Tbl),
@@ -4014,11 +4131,13 @@ xa_stream_resolve_ref(El, Rem, Tbl, Out) ->
 
 %% Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
 %% `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
+% local
 xa_stream_resolve_chunk_task(Task) ->
     El = al_car(Task),
     xa_stream_resolve_rels(al_at(El, 2), al_wrap((al_at(El, 1) - 1)), al_at(El, 3), al_cdr(Task), nil).
 
 %% Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
+% local
 xa_stream_collect_vec_tasks(Revacc, Tbl, Cnt, Acc) ->
     case (Revacc =:= nil orelse Revacc =:= []) of
         true -> al_cons(Cnt, Acc);
@@ -4031,6 +4150,7 @@ xa_stream_collect_vec_tasks(Revacc, Tbl, Cnt, Acc) ->
     end.
 
 %% Convert a list of tasks into a vector for `pmap-vec`.
+% local
 xa_stream_tasks_to_vec(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> al_vec([]);
@@ -4039,6 +4159,7 @@ xa_stream_tasks_to_vec(Xs) ->
 
 %% Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
 %% patching scalar rel32 refs.
+% local
 xa_stream_resolve_par_loop(Revacc, Tbl, ResVec, Vidx, Out) ->
     case (Revacc =:= nil orelse Revacc =:= []) of
         true -> Out;
@@ -4065,6 +4186,7 @@ xa_stream_resolve_par_loop(Revacc, Tbl, ResVec, Vidx, Out) ->
     end.
 
 %% Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
+% local
 xa_stream_resolve_all(Revacc, Tbl, Out) ->
     Vc = xa_stream_collect_vec_tasks(Revacc, Tbl, 0, nil),
     Cnt = al_car(Vc),
@@ -4275,6 +4397,7 @@ xa_stream_finish_jit(Sst, Udata, Jitvbase) ->
     [Totbytes, Dataoff, Initaddr, Expaddr, Gsaddr, Geaddr, Chunks].
 
 %% Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
+% local
 % -spec xa_pk_hex_loop(integer(), integer(), xa_ir_str_list()) -> string().
 xa_pk_hex_loop(Val, Cnt, Acc) ->
     case (Cnt =< 0) of
@@ -4286,6 +4409,7 @@ xa_pk_hex_loop(Val, Cnt, Acc) ->
     end.
 
 %% Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
+% local
 % -spec xa_pvec_chunk_hex_loop(list(integer()), integer(), list(integer()), integer(), integer(), integer(), xa_ir_str_list()) -> string().
 xa_pvec_chunk_hex_loop(Pvec, Plen, Rvec, Rlen, Pi, Ri, Acc) ->
     case (Pi >= Plen) of
@@ -4308,6 +4432,7 @@ xa_pvec_chunk_hex_loop(Pvec, Plen, Rvec, Rlen, Pi, Ri, Acc) ->
     end.
 
 %% Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
+% local
 % -spec xa_chunk_to_hex(any()) -> string().
 xa_chunk_to_hex(Ch) ->
     case is_list(Ch) of
@@ -4334,6 +4459,7 @@ xa_chunks_to_hex_loop(Xs, Acc) ->
 
 %% Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
 %% within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
+% local
 % -spec xa_chunks_to_hex_safe_loop(list(), integer(), xa_ir_str_list()) -> any().
 xa_chunks_to_hex_safe_loop(Xs, Tot, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -4477,6 +4603,7 @@ xa_obj_x64_pass1(Insts, Pos, Lmap, RevOrd) ->
     end.
 
 %% Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
+% local
 xa_obj_x64_next_nondot_off(Ord, SecEnd) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> SecEnd;
@@ -4827,6 +4954,7 @@ xa_obj_x64_opt_get(Opts, Key, Defval) ->
     end.
 
 %% Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
+% local
 xa_obj_x64_apply_sym_names(Syms, NameM, Acc) ->
     case (Syms =:= nil orelse Syms =:= []) of
         true -> lists:reverse(Acc);
@@ -4935,6 +5063,7 @@ xa_emit_x64_obj_bundle(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts)
     xa_emit_x64_obj_bundle_format(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts, nil).
 
 %% Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
+% local
 xa_enc_r15op_raw(Opc, R, Off, Acc) ->
     Rex = xa_rex(1, xa_reg_hi(R), 0, 1),
     Mrm = xa_modrm(2, xa_reg_lo(R), 7),
@@ -4942,6 +5071,7 @@ xa_enc_r15op_raw(Opc, R, Off, Acc) ->
     al_cons(xa_pk3_u32(Rex, Opc, Mrm, D32), Acc).
 
 %% Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
+% local
 xa_enc_mov_r15i64_raw(Off, Imm, Acc) ->
     O32 = xa_chk_i32(Off, "tc-r15-imm-off"),
     I32 = xa_chk_i32(Imm, "tc-r15-imm-val"),
@@ -5021,6 +5151,7 @@ xa_obj_x64_pass1_opts(Insts, Pos, Lmap, RevOrd, TcR15P) ->
 
 %% Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
 %% are resolved in place).
+% local
 xa_obj_x64_pass2_code_opts(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsAcc, TcR15P, Win64P) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> al_cons(BytesAcc, lists:reverse(RelsAcc));
@@ -5178,6 +5309,7 @@ xa_obj_x64_pass2_code_opts(Insts, Pos, TextM, DataM, BssM, ExtM, BytesAcc, RelsA
     end.
 
 %% Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
+% local
 xa_obj_x64_win64_nonvol_p(R) ->
     ((R =:= 3) orelse
         (R =:= 5) orelse
@@ -5190,6 +5322,7 @@ xa_obj_x64_win64_nonvol_p(R) ->
 
 %% Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
 %% ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
+% local
 xa_obj_x64_unw_pre_ok_p(Ins) ->
     Op = al_car(Ins),
     case Op of
@@ -5227,6 +5360,7 @@ xa_obj_x64_unw_fp_close(Fn, Ops, Pro, Nk) ->
 
 %% Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
 %% (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
+% local
 xa_obj_x64_unw_drop_allocs(Fn, Ops, K) ->
     case (K =< 0) of
         true -> Ops;
@@ -5239,6 +5373,7 @@ xa_obj_x64_unw_drop_allocs(Fn, Ops, K) ->
 %% Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
 %% left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
 %% prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
+% local
 xa_obj_x64_unw_chk_cutoff(Fn, Mode, Insts) ->
     case (Mode =:= fppush) of
         true -> xa_obj_x64_unw_chk_tail_pushes(Fn, Insts);
@@ -5251,6 +5386,7 @@ xa_obj_x64_unw_chk_cutoff(Fn, Mode, Insts) ->
     end.
 
 %% Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register.
+% local
 xa_obj_x64_unw_chk_tail_pushes(Fn, Insts) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> true;
@@ -5268,6 +5404,7 @@ xa_obj_x64_unw_chk_tail_pushes(Fn, Insts) ->
     end.
 
 %% True for a nofp prologue insn or Win64 stack probe before sub rsp (push, probe 182, sub rsp 8k, mov/lea rbp, xmm save).
+% local
 xa_obj_x64_unw_prolog_op_p(Ins) ->
     Op = al_car(Ins),
     ((Op =:= 18) orelse
@@ -5282,6 +5419,7 @@ xa_obj_x64_unw_prolog_op_p(Ins) ->
         (((Op =:= 151) orelse (Op =:= 98)) andalso (al_nth(1, Ins) =:= 4) andalso (al_nth(3, Ins) >= 6))).
 
 %% Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
+% local
 xa_obj_x64_unw_final(Fn, Mode, Ops, Pro, Nk) ->
     case (Mode =:= fppush) of
         true -> xa_obj_x64_unw_fp_close(Fn, Ops, Pro, Nk);
@@ -5306,6 +5444,7 @@ xa_obj_x64_unw_emit(Fn, Start, Pos, Pro, Ops, Acc) ->
     end.
 
 %% Rewrite a reversed op list so every op applies at offset 0 (continuation label reusing preceding frame, e.g. rt_try_catch).
+% local
 xa_obj_x64_unw_zero_offs(Ops, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
@@ -5587,6 +5726,7 @@ xa_obj_x64_collect_unwind(Insts, Pos, TcR15P, Fn, Start, Mode, Pro, Ops, Nk, Acc
     end.
 
 %% Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+% local
 xa_obj_x64_win64_probes(K, N, Acc) ->
     case (K > N) of
         true ->

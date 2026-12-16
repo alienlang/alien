@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 241 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_emit_f64_bits_fpr/4, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_nhr_inst_deps/4, xa_be_a64_nhr_blk_deps/4, xa_be_a64_nhr_fn_deps/1, xa_be_a64_nhr_init/3, xa_be_a64_compute_nhr_fns/1, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_cset_neutral_p/2, xa_be_a64_peep_cset_sink_scan/4, xa_be_a64_peep_pre_loop/2, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_frame_base_p/1, xa_be_a64_peep_st_ld_rep/2, xa_be_a64_peep_dead_mov_p/2, xa_be_a64_peep_cmp0_br/4, xa_be_a64_peep_has_cmp0_br_p/1, xa_be_a64_peep_has_mov_st_p/1, xa_be_a64_peep_post/1, xa_be_a64_peep_fold_csel_op/2, xa_be_a64_elide_pure_leaf_frame/5, xa_be_a64_mark_os_direct_allocs/1, xa_be_a64_hoist_loop_consts/1, xa_be_a64_own_chain/3, xa_be_a64_own_step/3, xa_be_a64_own_match/7, xa_be_a64_own_used/4, xa_be_a64_own_runs/9, xa_be_a64_own_new_run/11, xa_be_a64_own_all_lbls_p/3, xa_be_a64_own_br_owner/4, xa_be_a64_own_last_br_blk/5, xa_be_a64_own_uniq_br/6, xa_be_a64_ev_scratch_only_p/1, xa_be_a64_own_op_count/5, xa_be_a64_own_tail_count/5, xa_be_a64_own_imm_count/5, xa_be_a64_own_unused/4, xa_be_a64_own_source/6, xa_be_a64_own_nth_same_tail/5, xa_be_a64_own_same_tail/4, xa_be_a64_own_nth_same_imm/5, xa_be_a64_own_same_imm/4, xa_be_a64_own_nth_op/5, xa_be_a64_own_last_op/4, xa_be_a64_own_last_writes/4, xa_be_a64_own_last_nonmov_writes/4, xa_be_a64_own_run_end/3, xa_be_a64_own_next_fwd/5, xa_be_a64_own_uniq/4, xa_be_a64_ev_split/7, xa_be_a64_ev_strip_em/2, xa_be_a64_ev_payload/5, xa_be_a64_ev_find/4, xa_be_a64_ev_reg_op_p/1, xa_be_a64_ev_sw_prefix/4, xa_be_a64_ev_exit_in_p/3, xa_be_a64_ev_first_owned/3, xa_be_a64_ev_sw_loop/8, xa_be_a64_ev_same_op/5, xa_be_a64_ev_key/2, xa_be_a64_ev_hot_key/2, xa_be_a64_ev_fill/5, xa_be_a64_ev_br_p/1, xa_be_a64_ev_cold_lbl/4, xa_be_a64_ev_stubs/6, xa_be_a64_ev_br_owners/3, xa_be_a64_ev_call_own/6, xa_be_a64_ev_prev_blk_call/6, xa_be_a64_ev_prev_blk_call_k/6, xa_be_a64_ev_reown_range/4, xa_be_a64_ev_reown_stubs/6, xa_be_a64_ev_reown_stub_lbl/6, xa_be_a64_ev_run_start/3, xa_be_a64_ev_next_call/5, xa_be_a64_ev_prev_call/5, xa_be_a64_ev_reown/4, xa_be_a64_ev_blk_lbls/3, xa_be_a64_ev_force_lbls/4, xa_be_a64_ev_late_pro/3, xa_be_a64_ev_fill_fwd/3, xa_be_a64_ev_mono/6, xa_be_a64_ev_dup_p/1, xa_be_a64_ev_mark_dups/2, xa_be_a64_ev_sw_push/1, xa_be_a64_ev_stub_after_p/3, xa_be_a64_ev_after_runs/3, xa_be_a64_ev_runs_after/3, xa_be_a64_ev_pos_key/1, xa_be_a64_ev_pos_runs/7, xa_be_a64_ev_run_close/4, xa_be_a64_ev_main_run/3, xa_be_a64_ev_call_run/2, xa_be_a64_ev_best_run/5, xa_be_a64_ev_run_score/3, xa_be_a64_ev_prev_owned/3, xa_be_a64_ev_next_owned/4, xa_be_a64_ev_dup_apply/9, xa_be_a64_ev_copy_like_p/4, xa_be_a64_ev_ops_of/4, xa_be_a64_ev_ops_prefix_p/2, xa_be_a64_ev_br_in_p/3, xa_be_a64_ev_dup_ext/5, xa_be_a64_ev_dup_overlay/7, xa_be_a64_ev_dup_check/5, xa_be_a64_ev_owner_at/4, xa_be_a64_ev_final_owners/4, xa_be_a64_ev_cold_set/4, xa_be_a64_ev_br_tgt/1, xa_be_a64_ev_hot_br_map/5, xa_be_a64_ev_owners_has_p/3, xa_be_a64_ev_fix_cold_owners/7, xa_be_a64_ev_prefix_twins/7, xa_be_a64_ev_twins_loop/8, xa_be_a64_ev_twin_at/5, xa_be_a64_ev_twin_p/2, xa_be_a64_ev_twin_ops_p/3, xa_be_a64_ev_hot_keys/5, xa_be_a64_ev_prefix_dups/9, xa_be_a64_ev_region_end/4, xa_be_a64_ev_same_run/4, xa_be_a64_ev_pro_before_p/3, xa_be_a64_ev_run_of_idx/2, xa_be_a64_ev_run_first/2, xa_be_a64_ev_runs/6, xa_be_a64_ev_air_ins/3, xa_be_a64_ev_call_match_p/4, xa_be_a64_ev_mflags/3, xa_be_a64_ev_path/2, xa_be_a64_ev_keys/5, xa_be_a64_ev_has_cold_p/3, xa_be_a64_ev_two_p/4, xa_be_a64_ev_rng_text/5, xa_be_a64_ev_seq/7, xa_be_a64_ev_empties/5, xa_be_a64_ev_close/5, xa_be_a64_ev_seq_rest/5, xa_be_a64_ev_seq_text/4, xa_be_a64_ev_sel_runs/3, xa_be_a64_ev_calls/12, xa_be_a64_ev_sites/6, xa_be_a64_ev_ordinary/2, xa_be_a64_ev_first_def/4, xa_be_a64_ev_last_def/4, xa_be_a64_ev_last_def_bl/4, xa_be_a64_ev_ra_reg/2, xa_be_a64_ev_loc_p/2, xa_be_a64_ev_anchor/6, xa_be_a64_ev_lbls_only_p/3, xa_be_a64_ev_spill_def/3, xa_be_a64_ev_slot_spill_def/5, xa_be_a64_ev_last_store/3, xa_be_a64_ev_last_nonaddr/3, xa_be_a64_ev_owner_reg/3, xa_be_a64_ev_run_of/2, xa_be_a64_ev_claim_key/3, xa_be_a64_ev_last_free/4, xa_be_a64_ev_prev_run/4, xa_be_a64_ev_next_run/3, xa_be_a64_ev_writes_p/2, xa_be_a64_ev_dst_regs/1, xa_be_a64_ev_gprs_below_29/2, xa_be_a64_ev_anchor_reg/2, xa_be_a64_ev_dst_reg/1, xa_be_a64_ev_call_op_p/1, xa_be_a64_ev_call_anchors/4, xa_be_a64_ev_defs/6, xa_be_a64_ev_defs_loop/9, xa_be_a64_ev_dup_texts/2, xa_be_a64_ev_dup_anchors/8, xa_be_a64_ev_hot_call/3, xa_be_a64_ev_recv_csel/4, xa_be_a64_ev_mv_defs/10, xa_be_a64_ev_param_defs/4, xa_be_a64_ev_ra_slot_off/2, xa_be_a64_ev_param_defs_loop/3, xa_be_a64_ev_args_var_p/2, xa_be_a64_ev_store_to_slot_p/5, xa_be_a64_ev_ovf_op_p/1, xa_be_a64_ev_ovf_br_fused_p/5, xa_be_a64_ev_fused_next_p/7, xa_be_a64_ev_has_call_p/3, xa_be_a64_ev_fused_prev/5, xa_be_a64_ev_run_at/3, xa_be_a64_ev_copy_src/1, xa_be_a64_ev_term_p/3, xa_be_a64_csp_bind_ev/3]).
+-export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_compute_nhr_fns/1, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_post/1, xa_be_a64_peep_fold_csel_op/2, xa_be_a64_elide_pure_leaf_frame/5, xa_be_a64_mark_os_direct_allocs/1, xa_be_a64_hoist_loop_consts/1, xa_be_a64_own_chain/3, xa_be_a64_own_step/3, xa_be_a64_ev_split/7, xa_be_a64_ev_strip_em/2, xa_be_a64_ev_payload/5, xa_be_a64_ev_same_op/5, xa_be_a64_ev_br_p/1, xa_be_a64_ev_stubs/6, xa_be_a64_ev_br_owners/3, xa_be_a64_ev_mono/6, xa_be_a64_ev_stub_after_p/3, xa_be_a64_ev_pos_key/1, xa_be_a64_ev_final_owners/4, xa_be_a64_ev_anchor/6, xa_be_a64_ev_slot_spill_def/5, xa_be_a64_ev_last_nonaddr/3, xa_be_a64_ev_call_op_p/1, xa_be_a64_ev_dup_anchors/8, xa_be_a64_ev_fused_next_p/7, xa_be_a64_csp_bind_ev/3]).
 
 %% Encode an f64 bit pattern as the 8-bit VFP immediate of `fmov Dd, #imm`, or return -1 when it is not representable
 %% (the low 48 bits must be zero and the exponent must be `!b:bbbbbbbb:cd`).
@@ -62,6 +62,7 @@ xa_be_a64_find_f64_pool_lbl(Xs, Bits, Lim) ->
 
 %% Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
 %% data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
+% local
 xa_be_a64_emit_f64_bits_fpr(Bits, Freg, Tmp, St) ->
     Imm8 = xa_be_a64_fmov_imm8(Bits),
     case (Bits =:= 0) of
@@ -200,6 +201,7 @@ end);
     end.
 
 %% Scan one block's instructions for NHR eligibility, threading the dependency state (nil stops the scan).
+% local
 xa_be_a64_nhr_inst_deps(Insts, I, N, Deps) ->
     case ((Deps =:= nil orelse Deps =:= []) orelse (I >= N)) of
         true -> Deps;
@@ -223,6 +225,7 @@ xa_be_a64_nhr_inst_deps(Insts, I, N, Deps) ->
     end.
 
 %% Scan every block (handler blocks and user traps disqualify; tail calls count as call-graph edges).
+% local
 xa_be_a64_nhr_blk_deps(Blocks, I, N, Deps) ->
     case ((Deps =:= nil orelse Deps =:= []) orelse (I >= N)) of
         true -> Deps;
@@ -259,11 +262,13 @@ xa_be_a64_nhr_blk_deps(Blocks, I, N, Deps) ->
     end.
 
 %% Dependency state of one AIR-L function: t (leaf-like), a callee name list, or nil (not NHR).
+% local
 xa_be_a64_nhr_fn_deps(Fn) ->
     Blocks = xa_air_fn_blocks(Fn),
     xa_be_a64_nhr_blk_deps(Blocks, 0, xa_air_v_nblks(Blocks), true).
 
 %% Collect optimistic NHR candidates and their call-graph edges for greatest-fixpoint pruning.
+% local
 xa_be_a64_nhr_init(Funcs, Candidates, Edges) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> al_cons(Candidates, Edges);
@@ -362,6 +367,7 @@ xa_be_a64_nhr_demote_call(Mi, Ins, Op, C0, NhrM) ->
     end.
 
 %% True when `ins` neither reads nor writes NZCV nor touches GPR `r`, so a `cset r` may move across it.
+% local
 xa_be_a64_peep_cset_neutral_p(Ins, R) ->
     case al_car(Ins) of
         AlCase_1 when AlCase_1 =:= movz; AlCase_1 =:= movn; AlCase_1 =:= movk; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add' -> (not (al_nth(1, Ins) =:= R));
@@ -370,6 +376,7 @@ xa_be_a64_peep_cset_neutral_p(Ins, R) ->
     end.
 
 %% Scan up to `fuel` neutral insns after `cset r`; returns `(mids-rev . rest)` when `rest` starts with `cmp-i r 0`.
+% local
 xa_be_a64_peep_cset_sink_scan(Xs, R, Fuel, MidsRev) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -392,6 +399,7 @@ xa_be_a64_peep_cset_sink_scan(Xs, R, Fuel, MidsRev) ->
     end.
 
 %% Forward loop sinking each `cset r cc` past flag/`r`-neutral moves so it lands next to its `cmp-i r 0` test.
+% local
 xa_be_a64_peep_pre_loop(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -427,10 +435,12 @@ xa_be_a64_peep_pre(Ir) ->
     end.
 
 %% True for the frame base registers whose slots are thread-private and never device memory (`x29`, `sp`).
+% local
 xa_be_a64_peep_frame_base_p(B) ->
     ((B =:= 29) orelse (B =:= 31)).
 
 %% Rewrite for `str/stur xR, [fb, off]; ldr/ldur xR2, [fb, off]`: `'drop` (R2 = R), a `mov-rr R2 R`, or nil (no match).
+% local
 xa_be_a64_peep_st_ld_rep(Ins, Ins1) ->
     Op = al_car(Ins),
     Op1 = al_car(Ins1),
@@ -452,6 +462,7 @@ xa_be_a64_peep_st_ld_rep(Ins, Ins1) ->
     end.
 
 %% True when `mov-rr d s` is dead because the very next instruction overwrites all of `d` without reading it.
+% local
 xa_be_a64_peep_dead_mov_p(Ins, Ins1) ->
     D = al_nth(1, Ins),
     S = al_nth(2, Ins),
@@ -470,6 +481,7 @@ xa_be_a64_peep_dead_mov_p(Ins, Ins1) ->
     end.
 
 %% Rewrite `cmp-i r 0; bcond cc L` (`eq`/`ne`/`lt`/`ge`/`ls`/`hi`) to `cbz`/`cbnz`/`tbnz #63`/`tbz #63` when flags are dead.
+% local
 xa_be_a64_peep_cmp0_br(Ins, Ins1, Rest, FlagM) ->
     case ((al_car(Ins) =:= 'cmp-i') andalso
         (al_nth(2, Ins) =:= 0) andalso
@@ -1138,6 +1150,7 @@ xa_be_a64_peep_post_loop_ex(Xs, RefM, FlagM, BackM, X16OkP, CopyM, Acc, Chg) ->
     end.
 
 %% True when `xs` holds any late branch, compare, bit-test, `adds`/`subs`, `mul-add`, or shift-ALU opportunity.
+% local
 xa_be_a64_peep_has_cmp0_br_p(Xs) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
         true -> nil;
@@ -1170,6 +1183,7 @@ xa_be_a64_peep_has_cmp0_br_p(Xs) ->
     end.
 
 %% True when `xs` holds a self/dead/foldable move, zero-store, retargetable op, `mul-add`, shift-ALU, or frame reload pair.
+% local
 xa_be_a64_peep_has_mov_st_p(Xs) ->
     case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
         true -> nil;
@@ -2116,6 +2130,7 @@ xa_be_a64_own_step(In, Oin, Out) ->
 %% Input index of each output instruction xv[j, n) (input cursor `p`, `ni` input instructions), on `acc` reversed: the
 %% object `eq` to it ahead of the cursor (128 ahead first, then the rest; the cursor moves past it), else behind the
 %% cursor (code a pass moved up; the cursor stays), else -1 (a new object).
+% local
 xa_be_a64_own_match(Xv, J, N, Iv, P, Ni, Acc) ->
     case (J >= N) of
         true -> lists:reverse(Acc);
@@ -2149,6 +2164,7 @@ xa_be_a64_own_match(Xv, J, N, Iv, P, Ni, Acc) ->
     end.
 
 %% Set (map) of the input indices m[j, n) matched by some output instruction (kept or moved code).
+% local
 xa_be_a64_own_used(M, J, N, Acc) ->
     case (J >= N) of
         true -> Acc;
@@ -2162,6 +2178,7 @@ xa_be_a64_own_used(M, J, N, Acc) ->
 %% `ov` the input owners; `pa` the input index of the last forward match; `used` the matched input indices), on `acc`
 %% reversed. A run of new objects between forward matches `pa` and `qb` replaced the input instructions D of (pa, qb)
 %% that no output instruction is (code the pass moved elsewhere is not replaced); xa-be-a64-own-new-run assigns them.
+% local
 xa_be_a64_own_runs(M, J, N, Xv, Iv, Ov, Pa, Used, Acc) ->
     case (J >= N) of
         true -> lists:reverse(Acc);
@@ -2231,6 +2248,7 @@ xa_be_a64_own_runs(M, J, N, Xv, Iv, Ov, Pa, Used, Acc) ->
 %% takes its input's owner, else D's single owner `one`, else xa-be-a64-own-source (`j0`: the run's first new
 %% instruction; for a run far longer than the code it replaced, `long-p`, only an instruction of an opcode D holds takes
 %% an owner).
+% local
 xa_be_a64_own_new_run(Xv, J0, J, E, Iv, Ov, Dv, I, One, Acc, LongP) ->
     case (J >= E) of
         true -> Acc;
@@ -2310,6 +2328,7 @@ xa_be_a64_own_new_run(Xv, J0, J, E, Iv, Ov, Dv, I, One, Acc, LongP) ->
     end.
 
 %% True when every input instruction in dv[i, ..) is a label (no real instruction was replaced in `(pa, qb)`).
+% local
 xa_be_a64_own_all_lbls_p(Iv, Dv, I) ->
     case (I >= al_len(Dv)) of
         true -> true;
@@ -2321,6 +2340,7 @@ xa_be_a64_own_all_lbls_p(Iv, Dv, I) ->
 
 %% Hot AIR owner of the branch in `dv` that a fused or retargeted branch replaced: prefer the last hot branch in `dv`
 %% sharing the preceding owner `po`'s block, else the unique block's last hot branch in `dv`, else nil.
+% local
 xa_be_a64_own_br_owner(Iv, Ov, Dv, Po) ->
     Pblk = case ((is_tuple(Po) andalso element(1, Po) =:= al_vec) andalso
         (not al_truthy(al_at(Po, 2))) andalso
@@ -2338,6 +2358,7 @@ xa_be_a64_own_br_owner(Iv, Ov, Dv, Po) ->
     end.
 
 %% Last hot AIR-owned branch in dv[0, e) whose block id equals `blk`, or nil.
+% local
 xa_be_a64_own_last_br_blk(Iv, Ov, Dv, E, Blk) ->
     case (E =< 0) of
         true -> nil;
@@ -2354,6 +2375,7 @@ xa_be_a64_own_last_br_blk(Iv, Ov, Dv, E, Blk) ->
     end.
 
 %% Last hot AIR-owned branch in dv[i, n) when every hot AIR-owned branch in `dv` shares one block (`best`), else nil.
+% local
 xa_be_a64_own_uniq_br(Iv, Ov, Dv, I, N, Best) ->
     case (I >= N) of
         true -> Best;
@@ -2374,6 +2396,7 @@ xa_be_a64_own_uniq_br(Iv, Ov, Dv, I, N, Best) ->
     end.
 
 %% True when every register name of `rs` is the scratch `x16` or `x17`.
+% local
 xa_be_a64_ev_scratch_only_p(Rs) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> true;
@@ -2384,6 +2407,7 @@ xa_be_a64_ev_scratch_only_p(Rs) ->
     end.
 
 %% Number of the instructions of xv[j, e) with opcode `op`, plus `k`.
+% local
 xa_be_a64_own_op_count(Xv, J, E, Op, K) ->
     case (J >= E) of
         true -> K;
@@ -2394,6 +2418,7 @@ xa_be_a64_own_op_count(Xv, J, E, Op, K) ->
     end.
 
 %% Number of the instructions of xv[j, e) with the same opcode and operand tail after operand 0 as `ins`, plus `k`.
+% local
 xa_be_a64_own_tail_count(Xv, J, E, Ins, K) ->
     case (J >= E) of
         true -> K;
@@ -2406,6 +2431,7 @@ xa_be_a64_own_tail_count(Xv, J, E, Ins, K) ->
     end.
 
 %% Number of the instructions of xv[j, e) with the same opcode and immediate tail after dst/src as `ins`, plus `k`.
+% local
 xa_be_a64_own_imm_count(Xv, J, E, Ins, K) ->
     case (J >= E) of
         true -> K;
@@ -2418,6 +2444,7 @@ xa_be_a64_own_imm_count(Xv, J, E, Ins, K) ->
     end.
 
 %% Input indices of (lo, i] that no output instruction matched (`used`), ascending, on `acc`.
+% local
 xa_be_a64_own_unused(I, Lo, Used, Acc) ->
     case (I =< Lo) of
         true -> Acc;
@@ -2431,6 +2458,7 @@ xa_be_a64_own_unused(I, Lo, Used, Acc) ->
 %% move, the last writing its destination; else exact match; else the `nt`-th (or last) of the same opcode and operand
 %% tail; else the same opcode writing the same register; else the `ni`-th (or last) of the same opcode and immediate
 %% tail; else the `nth`-th (or last) of the same opcode; else the last writing `ins`'s destination, else the first.
+% local
 xa_be_a64_own_source(Ins, Iv, Dv, Nth, Nt, Ni) ->
     Ds = xa_be_a64_ev_dst_regs(Ins),
     Kw = case (Ds =:= nil orelse Ds =:= []) of
@@ -2518,6 +2546,7 @@ xa_be_a64_own_source(Ins, Iv, Dv, Nth, Nt, Ni) ->
     end.
 
 %% Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and operand tail after operand 0 as `ins`, or -1.
+% local
 xa_be_a64_own_nth_same_tail(Ins, Iv, Dv, I, K) ->
     case ((K < 0) orelse (I >= al_len(Dv))) of
         true -> -1;
@@ -2533,6 +2562,7 @@ xa_be_a64_own_nth_same_tail(Ins, Iv, Dv, I, K) ->
     end.
 
 %% Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
+% local
 xa_be_a64_own_same_tail(Ins, Iv, Dv, E) ->
     case (E =< 0) of
         true -> -1;
@@ -2545,6 +2575,7 @@ xa_be_a64_own_same_tail(Ins, Iv, Dv, E) ->
     end.
 
 %% Input index of the `k`-th (from 0) of dv[i, ..) with the same opcode and immediate tail after dst/src as `ins`, or -1.
+% local
 xa_be_a64_own_nth_same_imm(Ins, Iv, Dv, I, K) ->
     case ((K < 0) orelse (I >= al_len(Dv))) of
         true -> -1;
@@ -2562,6 +2593,7 @@ xa_be_a64_own_nth_same_imm(Ins, Iv, Dv, I, K) ->
     end.
 
 %% Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
+% local
 xa_be_a64_own_same_imm(Ins, Iv, Dv, E) ->
     case (E =< 0) of
         true -> -1;
@@ -2576,6 +2608,7 @@ xa_be_a64_own_same_imm(Ins, Iv, Dv, E) ->
     end.
 
 %% Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
+% local
 xa_be_a64_own_nth_op(Op, Iv, Dv, I, K) ->
     case (I >= al_len(Dv)) of
         true -> -1;
@@ -2589,6 +2622,7 @@ xa_be_a64_own_nth_op(Op, Iv, Dv, I, K) ->
     end.
 
 %% Input index of the last of dv[0, e) with opcode `op`, or -1.
+% local
 xa_be_a64_own_last_op(Op, Iv, Dv, E) ->
     case (E =< 0) of
         true -> -1;
@@ -2599,6 +2633,7 @@ xa_be_a64_own_last_op(Op, Iv, Dv, E) ->
     end.
 
 %% Input index of the last of dv[0, e) writing register `r`, or -1.
+% local
 xa_be_a64_own_last_writes(R, Iv, Dv, E) ->
     case (E =< 0) of
         true -> -1;
@@ -2610,6 +2645,7 @@ xa_be_a64_own_last_writes(R, Iv, Dv, E) ->
 
 %% Input index of the last non-move of dv[0, e) writing register `r`, or -1 (avoids attributing a fused ALU op to a
 %% later deleted `mov-rr`/`fmov-dd` that reused `r`).
+% local
 xa_be_a64_own_last_nonmov_writes(R, Iv, Dv, E) ->
     case (E =< 0) of
         true -> -1;
@@ -2623,6 +2659,7 @@ xa_be_a64_own_last_nonmov_writes(R, Iv, Dv, E) ->
     end.
 
 %% End of the run of -1 entries of m starting at j (below n).
+% local
 xa_be_a64_own_run_end(M, J, N) ->
     case ((J >= N) orelse (al_at(M, J) >= 0)) of
         true -> J;
@@ -2630,6 +2667,7 @@ xa_be_a64_own_run_end(M, J, N) ->
     end.
 
 %% Input index of the first forward match (greater than `pa`) of m[j, n), else `ni`.
+% local
 xa_be_a64_own_next_fwd(M, J, N, Pa, Ni) ->
     case (J >= N) of
         true -> Ni;
@@ -2640,6 +2678,7 @@ xa_be_a64_own_next_fwd(M, J, N, Pa, Ni) ->
     end.
 
 %% `(list o)` when the owner of every input index dv[i, ..) is `equal` to `o`, else nil.
+% local
 xa_be_a64_own_uniq(Ov, Dv, I, O) ->
     case (I >= al_len(Dv)) of
         true -> [O];
@@ -2695,6 +2734,7 @@ xa_be_a64_ev_payload(EvP, IrList, Cmod, Meta, Bind) ->
     end.
 
 %% Index in ev[lo, hi) of the object `eq` to `ins`, or -1.
+% local
 xa_be_a64_ev_find(Ins, Ev, Lo, Hi) ->
     case (Lo >= Hi) of
         true -> -1;
@@ -2705,6 +2745,7 @@ xa_be_a64_ev_find(Ins, Ev, Lo, Hi) ->
     end.
 
 %% True for an AArch64 MIR op whose operands are all registers and should not be matched by shrink-wrap prefix alignment.
+% local
 xa_be_a64_ev_reg_op_p(Op) ->
     member(
         Op,
@@ -2739,6 +2780,7 @@ xa_be_a64_ev_reg_op_p(Op) ->
 %% of the start of the body, so each of its instructions takes the owner of the next emitted body instruction like it
 %% (xa-be-a64-ev-same-op, from the first AIR-owned emitted instruction, 8 ahead at most; register moves, branches and
 %% labels, which a pass may create or retarget, are left to the fill), unmatched ones nil.
+% local
 xa_be_a64_ev_sw_prefix(V, Os, Ev, Evo) ->
     Pp = xa_be_a64_csp_ev_push(V, 0, al_len(V)),
     B0 = xa_be_a64_ev_first_owned(Evo, 0, al_len(Evo)),
@@ -2749,6 +2791,7 @@ xa_be_a64_ev_sw_prefix(V, Os, Ev, Evo) ->
 
 %% True when v[i, e) holds a return, trap or call (then the first frame push is no shrink-wrapped prologue but a cold
 %% bridge after a frameless body).
+% local
 xa_be_a64_ev_exit_in_p(V, I, E) ->
     case (I >= E) of
         true -> nil;
@@ -2759,6 +2802,7 @@ xa_be_a64_ev_exit_in_p(V, I, E) ->
     end.
 
 %% Index of the first AIR-owned entry of evo[i, n), or -1.
+% local
 xa_be_a64_ev_first_owned(Evo, I, N) ->
     case (I >= N) of
         true -> -1;
@@ -2769,6 +2813,7 @@ xa_be_a64_ev_first_owned(Evo, I, N) ->
     end.
 
 %% Loop of xa-be-a64-ev-sw-prefix over the owners `os` from final index `j` (prefix end `pp`, emitted cursor `c`).
+% local
 xa_be_a64_ev_sw_loop(V, Os, Ev, Evo, J, Pp, C, Acc) ->
     case (Os =:= nil orelse Os =:= []) of
         true -> lists:reverse(Acc);
@@ -2903,6 +2948,7 @@ xa_be_a64_ev_same_op(Ins, Ev, Evo, Lo, Hi) ->
 
 %% Order key of an owner (`pos` maps a block id to its emitted position): 0 for the prologue, hot owners by (block
 %% position, index), every cold owner after every hot one and a duplicate copy `K` keyed apart from them.
+% local
 xa_be_a64_ev_key(O, Pos) ->
     case (not (is_tuple(O) andalso element(1, O) =:= al_vec)) of
         true -> 0;
@@ -2922,6 +2968,7 @@ end + al_wrap((al_wrap((al_wrap((xa_air_ipa_get_cnt(Pos, al_at(O, 0)) + 1)) * 65
     end.
 
 %% Hot order key of the position of owner `o` (xa-be-a64-ev-key of its main owner).
+% local
 xa_be_a64_ev_hot_key(O, Pos) ->
     al_wrap((al_wrap((al_wrap((xa_air_ipa_get_cnt(Pos, al_at(O, 0)) + 1)) * 65536)) + al_wrap((al_at(O, 1) + 1)))).
 
@@ -2929,6 +2976,7 @@ xa_be_a64_ev_hot_key(O, Pos) ->
 %% the next matched instruction (`nx`), unless a label or unconditional terminator sits between them or the unmatched
 %% instruction is a branch (pass glue ending a block, or a branch a pass retargeted, belongs to the code before it), in
 %% which case it is left nil for xa-be-a64-ev-fill-fwd. `nl`: a label or terminator boundary was passed.
+% local
 xa_be_a64_ev_fill(Rv, Ri, Nx, Nl, Acc) ->
     case (Rv =:= nil orelse Rv =:= []) of
         true -> Acc;
@@ -2988,6 +3036,7 @@ xa_be_a64_ev_br_p(Ins) ->
 
 %% Owners `os` of the final instructions `ir` where a cold run that does not begin with a label continues the previous
 %% owner (`pv`): out-of-line code a pass placed right after its hot block belongs to that block's range, on `acc`.
+% local
 xa_be_a64_ev_cold_lbl(Ir, Os, Pv, Acc) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse (Os =:= nil orelse Os =:= [])) of
         true -> lists:reverse(Acc);
@@ -3217,6 +3266,7 @@ xa_be_a64_ev_br_owners(Ir, Os, M) ->
 %% Owner vector `ov` with every machine call that no AIR call of its owner matches moved to the nearest earlier AIR call
 %% of the same block it matches, or (when a stray block stole the run after a previous block's label) to the nearest
 %% matching AIR call at or after the immediately preceding run's owner, from index `j`.
+% local
 xa_be_a64_ev_call_own(V, Ov, Afn, FnLblMap, J, N) ->
     case (J >= N) of
         true -> Ov;
@@ -3290,6 +3340,7 @@ xa_be_a64_ev_call_own(V, Ov, Afn, FnLblMap, J, N) ->
 %% If the run of `o` containing user or `rt_b_*` call `m` at `j` follows (within up to 2 preceding hot runs) a hot owner
 %% `po` whose block has a matching AIR call at or after `(at po 1)`, return `(rs2 . (vec bid idx nil))` so re-owning
 %% `[rs2 .. j]` keeps the block contiguous; else nil.
+% local
 xa_be_a64_ev_prev_blk_call(Ov, J, O, Afn, M, FnLblMap) ->
     case ((al_car(M) =:= bl) andalso
         is_list(al_nth(1, M)) andalso
@@ -3300,6 +3351,7 @@ xa_be_a64_ev_prev_blk_call(Ov, J, O, Afn, M, FnLblMap) ->
     end.
 
 %% Walk back up to `k` preceding runs from `rs` looking for a hot owner whose block has a matching AIR call.
+% local
 xa_be_a64_ev_prev_blk_call_k(Ov, Rs, Afn, M, FnLblMap, K) ->
     case ((Rs =< 0) orelse (K =< 0)) of
         true -> nil;
@@ -3328,6 +3380,7 @@ xa_be_a64_ev_prev_blk_call_k(Ov, Rs, Afn, M, FnLblMap, K) ->
     end.
 
 %% `ov` with owner `nw` on every index in `[lo, hi]`.
+% local
 xa_be_a64_ev_reown_range(Ov, Lo, Hi, Nw) ->
     case (Lo > Hi) of
         true -> Ov;
@@ -3336,6 +3389,7 @@ xa_be_a64_ev_reown_range(Ov, Lo, Hi, Nw) ->
 
 %% After re-owning v[lo, hi] to hot owner `nw`, re-own any cold trap stub whose entry label is targeted by a branch in
 %% v[lo, hi] to `(vec (at nw 0) (at nw 1) t)` so the stub remains owned by its entering hot range.
+% local
 xa_be_a64_ev_reown_stubs(V, Ov, Lo, Hi, Nw, N) ->
     case (Lo > Hi) of
         true -> Ov;
@@ -3355,6 +3409,7 @@ xa_be_a64_ev_reown_stubs(V, Ov, Lo, Hi, Nw, N) ->
     end.
 
 %% If `(lbl tg)` at index `i` starts a cold run in `ov`, re-own that cold run to `cnw`.
+% local
 xa_be_a64_ev_reown_stub_lbl(V, Ov, Tg, Cnw, I, N) ->
     case (I >= N) of
         true -> Ov;
@@ -3369,6 +3424,7 @@ xa_be_a64_ev_reown_stub_lbl(V, Ov, Tg, Cnw, I, N) ->
     end.
 
 %% First index of the contiguous run of owner `o` ending at or after `j`.
+% local
 xa_be_a64_ev_run_start(Ov, J, O) ->
     case ((J =< 0) orelse (not (al_at(Ov, al_wrap((J - 1))) =:= O))) of
         true -> J;
@@ -3376,6 +3432,7 @@ xa_be_a64_ev_run_start(Ov, J, O) ->
     end.
 
 %% Index of the first AIR call at or after `i` in block `bid` matching machine call `m`, or -1.
+% local
 xa_be_a64_ev_next_call(Afn, Bid, I, M, FnLblMap) ->
     Ni = xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(Afn), Bid))),
     case (I >= Ni) of
@@ -3387,6 +3444,7 @@ xa_be_a64_ev_next_call(Afn, Bid, I, M, FnLblMap) ->
     end.
 
 %% Index of the nearest AIR call at or before `i` in block `bid` matching machine call `m`, or -1.
+% local
 xa_be_a64_ev_prev_call(Afn, Bid, I, M, FnLblMap) ->
     case (I < 0) of
         true -> -1;
@@ -3397,6 +3455,7 @@ xa_be_a64_ev_prev_call(Afn, Bid, I, M, FnLblMap) ->
     end.
 
 %% `ov` with owner `nw` on index `j` and on every earlier index of the same run (owner `o`).
+% local
 xa_be_a64_ev_reown(Ov, J, O, Nw) ->
     case ((J < 0) orelse (not (al_at(Ov, J) =:= O))) of
         true -> Ov;
@@ -3404,6 +3463,7 @@ xa_be_a64_ev_reown(Ov, J, O, Nw) ->
     end.
 
 %% Map `block label -> bid` of the blocks of the emitted order `ord` (labels `lm`, xa-be-x64-block-label).
+% local
 xa_be_a64_ev_blk_lbls(Lm, Ord, M) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> M;
@@ -3417,6 +3477,7 @@ xa_be_a64_ev_blk_lbls(Lm, Ord, M) ->
 
 %% Owners `os` of the final instructions `ir` with every block label forced to the first instruction of its AIR block
 %% (a pass may rebuild a label object, but its name keeps the block), on `acc`.
+% local
 xa_be_a64_ev_force_lbls(Ir, Os, BlM, Acc) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse (Os =:= nil orelse Os =:= [])) of
         true -> lists:reverse(Acc);
@@ -3439,6 +3500,7 @@ xa_be_a64_ev_force_lbls(Ir, Os, BlM, Acc) ->
 
 %% Owners `os` with every prologue owner after the first AIR owner cleared (prologue code a pass moved into a block, such
 %% as a cold-call bridge frame, belongs to the code it now precedes), on `acc` (`seen`: an AIR owner was passed).
+% local
 xa_be_a64_ev_late_pro(Os, Seen, Acc) ->
     case (Os =:= nil orelse Os =:= []) of
         true -> lists:reverse(Acc);
@@ -3459,6 +3521,7 @@ xa_be_a64_ev_late_pro(Os, Seen, Acc) ->
     end.
 
 %% Forward fill of the owners xa-be-a64-ev-fill left nil with the previous owner (`pv`), on `acc`.
+% local
 xa_be_a64_ev_fill_fwd(Os, Pv, Acc) ->
     case (Os =:= nil orelse Os =:= []) of
         true -> lists:reverse(Acc);
@@ -3550,6 +3613,7 @@ xa_be_a64_ev_mono(Os, Pos, Cur, Hc, Closed, Acc) ->
     end.
 
 %% True for a duplicate owner `(vec bid idx nil K)` (copy `K` of a hot instruction's code, xa-be-a64-ev-mark-dups).
+% local
 xa_be_a64_ev_dup_p(O) ->
     ((is_tuple(O) andalso element(1, O) =:= al_vec) andalso (al_len(O) =:= 4)).
 
@@ -3558,6 +3622,7 @@ xa_be_a64_ev_dup_p(O) ->
 %% (xa-be-a64-ev-pos-runs); the main run is the one holding a call, else the one best placed among its block's
 %% neighbours (xa-be-a64-ev-run-score), else the first; every other run without a call becomes copy `K` (`(vec bid
 %% idx nil K)`, K counting from 1 in machine order).
+% local
 xa_be_a64_ev_mark_dups(Ir, Os) ->
     Ov = xa_air_list_to_vec(Os),
     Iv = xa_air_list_to_vec(Ir),
@@ -3568,6 +3633,7 @@ xa_be_a64_ev_mark_dups(Ir, Os) ->
 
 %% Index of the frame push of a shrink-wrapped prefix (the first `stp x29, x30, [sp, #-16]!` past the entry stack check
 %% that no label precedes: the prefix falls into it), or -1 (a push at the entry, or only trap-stub pushes).
+% local
 xa_be_a64_ev_sw_push(Iv) ->
     P = xa_be_a64_csp_ev_push(Iv, 0, al_len(Iv)),
     case al_truthy(xa_be_a64_ev_sw_join_p(Iv, P, al_len(Iv))) of
@@ -3590,6 +3656,7 @@ xa_be_a64_ev_stub_after_p(Iv, J, N) ->
     end.
 
 %% The runs of `runs` starting after the shrink-wrap push `pp` (the loop or body copy is the main one), else `dflt`.
+% local
 xa_be_a64_ev_after_runs(Runs, Pp, Dflt) ->
     A = xa_be_a64_ev_runs_after(Runs, Pp, nil),
     case ((Pp < 0) orelse (A =:= nil orelse A =:= [])) of
@@ -3598,6 +3665,7 @@ xa_be_a64_ev_after_runs(Runs, Pp, Dflt) ->
     end.
 
 %% The runs of `runs` starting after `pp`, on `acc` (in order).
+% local
 xa_be_a64_ev_runs_after(Runs, Pp, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
@@ -3619,6 +3687,7 @@ xa_be_a64_ev_pos_key(O) ->
 
 %% Map `key -> ((start . end) ...)` (machine order) of the runs of every hot position over ov[j, n) (`cur` the open
 %% run's key, `s` its start).
+% local
 xa_be_a64_ev_pos_runs(Iv, Ov, J, N, Cur, S, M) ->
     case (J >= N) of
         true -> xa_be_a64_ev_run_close(M, Cur, S, N);
@@ -3637,6 +3706,7 @@ xa_be_a64_ev_pos_runs(Iv, Ov, J, N, Cur, S, M) ->
     end.
 
 %% `m` with the run `(s . e)` of key `k` appended (no run when `k` is nil).
+% local
 xa_be_a64_ev_run_close(M, K, S, E) ->
     case ((K =:= nil orelse K =:= []) orelse (S < 0)) of
         true -> M;
@@ -3649,6 +3719,7 @@ end ++ [al_cons(S, E)]))
 
 %% Main run of a position among its runs `runs`: the first holding a call, else the first of the highest
 %% xa-be-a64-ev-run-score.
+% local
 xa_be_a64_ev_main_run(Iv, Ov, Runs) ->
     C = xa_be_a64_ev_call_run(Iv, Runs),
     case (is_list(C) andalso C =/= []) of
@@ -3657,6 +3728,7 @@ xa_be_a64_ev_main_run(Iv, Ov, Runs) ->
     end.
 
 %% First run of `runs` holding a call, or nil.
+% local
 xa_be_a64_ev_call_run(Iv, Runs) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> nil;
@@ -3667,6 +3739,7 @@ xa_be_a64_ev_call_run(Iv, Runs) ->
     end.
 
 %% First run of the highest score in `runs` (best `b` of score `bs` so far).
+% local
 xa_be_a64_ev_best_run(Iv, Ov, Runs, B, Bs) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> B;
@@ -3681,6 +3754,7 @@ xa_be_a64_ev_best_run(Iv, Ov, Runs, B, Bs) ->
 %% Placement score of the run `r` = `(s . e)` of position `(bid, idx)`: one for the owned instruction before it (labels
 %% aside) of the same block at a position not after it, one for the one after it of the same block at a position not
 %% before it.
+% local
 xa_be_a64_ev_run_score(Iv, Ov, R) ->
     O = al_at(Ov, al_car(R)),
     P = xa_be_a64_ev_prev_owned(Iv, Ov, al_wrap((al_car(R) - 1))),
@@ -3698,6 +3772,7 @@ end + case ((is_tuple(X) andalso element(1, X) =:= al_vec) andalso
 end)).
 
 %% Owner of the last hot-owned non-label instruction of ov[0, j], or nil.
+% local
 xa_be_a64_ev_prev_owned(Iv, Ov, J) ->
     case (J < 0) of
         true -> nil;
@@ -3708,6 +3783,7 @@ xa_be_a64_ev_prev_owned(Iv, Ov, J) ->
     end.
 
 %% Owner of the first hot-owned non-label instruction of ov[j, n), or nil.
+% local
 xa_be_a64_ev_next_owned(Iv, Ov, J, N) ->
     case (J >= N) of
         true -> nil;
@@ -3720,6 +3796,7 @@ xa_be_a64_ev_next_owned(Iv, Ov, J, N) ->
 %% Owners ov[j, n) on `acc` reversed with every run of a position other than its main one (`mains`) and without a call
 %% marked as copy `K` (`kd`: copies so far per position; a label inside a run keeps its owner); the copy of body code a
 %% shrink-wrapped prefix runs before the frame push at `pp` is a duplicate whatever precedes it.
+% local
 xa_be_a64_ev_dup_apply(Iv, Ov, J, N, Rs, Mains, Kd, Acc, Pp) ->
     case (J >= N) of
         true -> lists:reverse(Acc);
@@ -3830,6 +3907,7 @@ end + 1));
 %% True when the opcodes of v[s, e) but labels, branches and register moves are, in order, those the main run `m` =
 %% `(ms . me)` starts with, and some computation is copied when the run branches (the shape alien-ir-verify demands of a
 %% duplicate range: a copy of the start of its position's code; frame pushes or glue a pass attached are no copy).
+% local
 xa_be_a64_ev_copy_like_p(Iv, S, E, M) ->
     D = xa_be_a64_ev_ops_of(Iv, S, E, nil),
     case (is_list(M) andalso M =/= []) of
@@ -3846,6 +3924,7 @@ xa_be_a64_ev_copy_like_p(Iv, S, E, M) ->
     end.
 
 %% Opcodes of v[s, e) but labels, branches and register moves, reversed on `acc`.
+% local
 xa_be_a64_ev_ops_of(Iv, S, E, Acc) ->
     case (S >= E) of
         true -> Acc;
@@ -3857,6 +3936,7 @@ xa_be_a64_ev_ops_of(Iv, S, E, Acc) ->
     end.
 
 %% True when list `a` is a prefix of list `b`.
+% local
 xa_be_a64_ev_ops_prefix_p(A, B) ->
     case (A =:= nil orelse A =:= []) of
         true -> true;
@@ -3870,6 +3950,7 @@ xa_be_a64_ev_ops_prefix_p(A, B) ->
     end.
 
 %% True when v[s, e) holds a branch.
+% local
 xa_be_a64_ev_br_in_p(Iv, S, E) ->
     case (S >= E) of
         true -> nil;
@@ -3882,6 +3963,7 @@ xa_be_a64_ev_br_in_p(Iv, S, E) ->
 %% Owners `ds` (marked by xa-be-a64-ev-mark-dups) with each duplicate extended over the unowned branches right after
 %% it (`ms`: the owners before marking; no label between: the branches a pass appended to its copy), on `acc` (`pd`: the
 %% duplicate the open copy continues).
+% local
 xa_be_a64_ev_dup_ext(Ir, Ds, Ms, Pd, Acc) ->
     case ((Ir =:= nil orelse Ir =:= []) orelse (Ds =:= nil orelse Ds =:= [])) of
         true -> lists:reverse(Acc);
@@ -3923,6 +4005,7 @@ xa_be_a64_ev_dup_ext(Ir, Ds, Ms, Pd, Acc) ->
 %% duplicate run of `dv` laid over it where it does not split one position's range of `bv` (the owner of `bv` right
 %% before it and the next owner after it, labels aside, differ: the copy sits between two positions' code, not inside
 %% one), from index `j`.
+% local
 xa_be_a64_ev_dup_overlay(Iv, Bv, Dv, J, N, Acc, Pp) ->
     case (J >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -3971,6 +4054,7 @@ xa_be_a64_ev_dup_overlay(Iv, Bv, Dv, J, N, Acc, Pp) ->
 %% Final owners `ov` from index `j` with every duplicate run whose code is no copy of the start of its position's main
 %% range (xa-be-a64-ev-copy-like-p against the final tiling) given to the code before it (`pv`: the last owner that is no
 %% duplicate), as a vector.
+% local
 xa_be_a64_ev_dup_check(Iv, Ov, J, N, Acc) ->
     case (J >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -4008,6 +4092,7 @@ xa_be_a64_ev_dup_check(Iv, Ov, J, N, Acc) ->
     end.
 
 %% First index of ov[j, n) owned by `o` (`equal`), or -1.
+% local
 xa_be_a64_ev_owner_at(Ov, O, J, N) ->
     case (J >= N) of
         true -> -1;
@@ -4100,6 +4185,7 @@ xa_be_a64_ev_final_owners(V, Ir, Os, Pos) ->
     ).
 
 %% Set of `(bid . idx)` keys that currently own a cold range in `ov`.
+% local
 xa_be_a64_ev_cold_set(Ov, J, N, M) ->
     case (J >= N) of
         true -> M;
@@ -4119,6 +4205,7 @@ xa_be_a64_ev_cold_set(Ov, J, N, M) ->
     end.
 
 %% Branch target label of instruction `ins`, or nil.
+% local
 xa_be_a64_ev_br_tgt(Ins) ->
     Op = al_car(Ins),
     case ((Op =:= b) orelse (Op =:= 'b-far')) of
@@ -4138,6 +4225,7 @@ xa_be_a64_ev_br_tgt(Ins) ->
     end.
 
 %% Map `lbl -> list of owners` in `ov` that branch to `lbl` (hot, cold, duplicate, or `pro`), built in one O(N) pass.
+% local
 xa_be_a64_ev_hot_br_map(V, Ov, J, N, M) ->
     case (J >= N) of
         true -> M;
@@ -4156,6 +4244,7 @@ xa_be_a64_ev_hot_br_map(V, Ov, J, N, M) ->
     end.
 
 %% True when owner list `os` contains hot AIR owner `(bid, idx)`.
+% local
 xa_be_a64_ev_owners_has_p(Os, Bid, Idx) ->
     case (Os =:= nil orelse Os =:= []) of
         true -> nil;
@@ -4260,6 +4349,7 @@ xa_be_a64_ev_cold_run_end(V, Ov, K, Lim, O) ->
 %% Re-attribute any cold range `[j, e)` in `ov` that fails A-CSP cold-range ownership (its owner no longer branches to
 %% its entry label, a non-small-trap range is entered from outside its owner, or a call-free `ret` stub was attributed
 %% to an AIR owner) to the actual entering hot owner or prologue stub `(-1 -1 t)` when stub-safe.
+% local
 xa_be_a64_ev_fix_cold_owners(V, Ov, J, N, Cset, Bmap, Acc) ->
     case (J >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -4358,10 +4448,12 @@ xa_be_a64_ev_fix_cold_owners(V, Ov, J, N, Cset, Bmap, Acc) ->
 %% labels, register moves and branches owned like its structural twin in the body v[re, n)
 %% (xa-be-a64-ev-twin-p; the first one from the cursor `c` on, else from the body start): the renamed copy of the body
 %% code a pass hoisted before the frame push.
+% local
 xa_be_a64_ev_prefix_twins(V, Mv, J, Pp, Re, N, Acc) ->
     xa_be_a64_ev_twins_loop(V, Mv, J, Pp, Re, N, Re, Acc).
 
 %% Loop of xa-be-a64-ev-prefix-twins from index `j` (body cursor `c`).
+% local
 xa_be_a64_ev_twins_loop(V, Mv, J, Pp, Re, N, C, Acc) ->
     case (J >= al_len(Mv)) of
         true -> lists:reverse(Acc);
@@ -4393,6 +4485,7 @@ xa_be_a64_ev_twins_loop(V, Mv, J, Pp, Re, N, C, Acc) ->
     end.
 
 %% Index of the first hot-owned instruction of v[c, e) twin to `ins` (xa-be-a64-ev-twin-p), or -1.
+% local
 xa_be_a64_ev_twin_at(V, Mv, Ins, C, E) ->
     case (C >= E) of
         true -> -1;
@@ -4406,6 +4499,7 @@ xa_be_a64_ev_twin_at(V, Mv, Ins, C, E) ->
 %% True when instructions `a` and `b` have the same opcode and operand count and agree at every operand up to register
 %% numbers (fixnums 0..30, a renamed copy); a conditional branch's target is not compared (the copy branches to the
 %% copy's labels).
+% local
 xa_be_a64_ev_twin_p(A, B) ->
     case (al_car(A) =:= al_car(B)) of
         true ->
@@ -4426,6 +4520,7 @@ xa_be_a64_ev_twin_p(A, B) ->
     end.
 
 %% Operand loop of xa-be-a64-ev-twin-p (`eq-p`: an operand agreed exactly so far).
+% local
 xa_be_a64_ev_twin_ops_p(A, B, EqP) ->
     case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
         true -> case (A =:= nil orelse A =:= []) of
@@ -4449,6 +4544,7 @@ xa_be_a64_ev_twin_ops_p(A, B, EqP) ->
 
 %% Set of the hot position keys of the owners ov[j, n) of computing instructions (no label, branch or register move:
 %% the glue a pass attaches to a position is no copy of its code).
+% local
 xa_be_a64_ev_hot_keys(Iv, Ov, J, N, M) ->
     case (J >= N) of
         true -> M;
@@ -4474,6 +4570,7 @@ xa_be_a64_ev_hot_keys(Iv, Ov, J, N, M) ->
 %% of a position the body also holds (`ks`) is a duplicate of it when it is that position's twin (or a branch or label
 %% continuing such a copy), else code of no AIR owner (`(vec -1 -1 nil 0)`, glue a pass made); a position only the prefix
 %% runs keeps its owner unless it comes back after other code (`kd`: the ones met), then glue of the code before it.
+% local
 xa_be_a64_ev_prefix_dups(Iv, Ov, Tv, J, E, Ks, Bks, Kd, Acc) ->
     case (J >= E) of
         true -> lists:reverse(Acc);
@@ -4539,6 +4636,7 @@ xa_be_a64_ev_prefix_dups(Iv, Ov, Tv, J, E, Ks, Bks, Kd, Acc) ->
 %% End of the prologue region of the shrink-wrapped frame push at `pp` (the push, the stores and register moves after it
 %% and the jump into the body; a label, call, conditional branch or other AIR-owned instruction of the pre-fill owners
 %% `mv` ends it).
+% local
 xa_be_a64_ev_region_end(Iv, Mv, J, N) ->
     Ins = case (J < N) of
         true -> al_at(Iv, J);
@@ -4558,6 +4656,7 @@ xa_be_a64_ev_region_end(Iv, Mv, J, N) ->
     end.
 
 %% End of the run of owners equal to `o` in dv[j, n).
+% local
 xa_be_a64_ev_same_run(Dv, J, N, O) ->
     case ((J >= N) orelse (not (al_at(Dv, J) =:= O))) of
         true -> J;
@@ -4566,6 +4665,7 @@ xa_be_a64_ev_same_run(Dv, J, N, O) ->
 
 %% True when the last instruction of ov[0, j] with an owner (an unowned label skipped) is owned by the prologue (`pro`,
 %% nil, or its cold code `(-1 ...)`): code a shrink-wrapped prefix reaches stays in the prologue's code.
+% local
 xa_be_a64_ev_pro_before_p(Iv, Ov, J) ->
     case (J < 0) of
         true -> true;
@@ -4579,6 +4679,7 @@ xa_be_a64_ev_pro_before_p(Iv, Ov, J) ->
     end.
 
 %% The run `(s . e)` of `runs` holding index `j`, or nil.
+% local
 xa_be_a64_ev_run_of_idx(Runs, J) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> nil;
@@ -4589,6 +4690,7 @@ xa_be_a64_ev_run_of_idx(Runs, J) ->
     end.
 
 %% First non-label index from `s` (the first instruction a run's copy number is counted at).
+% local
 xa_be_a64_ev_run_first(Iv, S) ->
     case ((S >= al_len(Iv)) orelse (not (al_car(al_at(Iv, S)) =:= lbl))) of
         true -> S;
@@ -4596,6 +4698,7 @@ xa_be_a64_ev_run_first(Iv, S) ->
     end.
 
 %% Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`.
+% local
 xa_be_a64_ev_runs(Ov, Kv, J, N, S, Acc) ->
     case (J >= N) of
         true -> lists:reverse(case (S < N) of
@@ -4609,6 +4712,7 @@ end);
     end.
 
 %% AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil.
+% local
 xa_be_a64_ev_air_ins(AirFn, Bid, Idx) ->
     Blks = xa_air_fn_blocks(AirFn),
     case ((Bid < 0) orelse (Bid >= xa_air_v_nblks(Blks))) of
@@ -4632,6 +4736,7 @@ xa_be_a64_ev_air_ins(AirFn, Bid, Idx) ->
 %% True when the machine call `m` (in a cold range when `cold-p`) is the call of AIR call instruction `ins`: the callee
 %% label for `call` / `call.u`, the runtime label for `call.rt`, `blr` (hot) or `bl rt_call_clo` for `call.clo`, and
 %% any `bl` / `blr` for `call.ext*`.
+% local
 xa_be_a64_ev_call_match_p(Ins, M, ColdP, FnLblMap) ->
     Op = case (Ins =:= nil orelse Ins =:= []) of
         true -> "";
@@ -4659,6 +4764,7 @@ xa_be_a64_ev_call_match_p(Ins, M, ColdP, FnLblMap) ->
     end.
 
 %% MIR flags of AIR instruction `idx` of block `bid` in the MIR function `mfn`, or 0.
+% local
 xa_be_a64_ev_mflags(Mfn, Bid, Idx) ->
     Blks = xa_air_ra_mfn_blks(Mfn),
     case ((Bid < 0) orelse (Bid >= al_len(Blks))) of
@@ -4672,6 +4778,7 @@ xa_be_a64_ev_mflags(Mfn, Bid, Idx) ->
     end.
 
 %% Path name of owner `o` for AIR instruction `ins` (`two-p`: a `call.clo` with a cold slow path).
+% local
 xa_be_a64_ev_path(O, TwoP) ->
     case (al_truthy(xa_be_a64_ev_dup_p(O)) andalso (al_at(O, 3) =:= 0)) of
         true -> "(pro)";
@@ -4691,6 +4798,7 @@ xa_be_a64_ev_path(O, TwoP) ->
     end.
 
 %% Owner keys (xa-be-a64-ev-key) of the owner vector ov[j, n), on `acc`, as a vector.
+% local
 xa_be_a64_ev_keys(Ov, Pos, J, N, Acc) ->
     case (J >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -4698,6 +4806,7 @@ xa_be_a64_ev_keys(Ov, Pos, J, N, Acc) ->
     end.
 
 %% True when some cold run of `runs` is owned by AIR instruction `(bid, idx)`.
+% local
 xa_be_a64_ev_has_cold_p(Runs, Bid, Idx) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> nil;
@@ -4719,6 +4828,7 @@ xa_be_a64_ev_has_cold_p(Runs, Bid, Idx) ->
     end.
 
 %% True when AIR instruction `(bid, idx)` of `afn` is a `call.clo` lowered with a cold slow path (`runs`).
+% local
 xa_be_a64_ev_two_p(Afn, Runs, Bid, Idx) ->
     Ins = xa_be_a64_ev_air_ins(Afn, Bid, Idx),
     case (not (Ins =:= nil orelse Ins =:= [])) of
@@ -4732,6 +4842,7 @@ xa_be_a64_ev_two_p(Afn, Runs, Bid, Idx) ->
     end.
 
 %% `(blk idx path start end)` text of one range of owner `o`.
+% local
 xa_be_a64_ev_rng_text(Bid, Idx, Path, S, E) ->
     xa_cat5(
         xa_cat4(" (", al_str(Bid), " ", al_str(Idx)),
@@ -4744,6 +4855,7 @@ xa_be_a64_ev_rng_text(Bid, Idx, Path, S, E) ->
 %% The imap entries `(owner start end)` in final order: every run, with an empty hot range (owner `(vec bid idx nil)`) at
 %% its block's next code position for each AIR position without code (`cb`/`ni`: the open hot block and its next
 %% position; `seen`: blocks opened), every block without code at the end `n`. The prologue region's runs are dropped.
+% local
 xa_be_a64_ev_seq(Runs, Afn, N, Cb, Ni, Seen, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> xa_be_a64_ev_seq_rest(Afn, 0, N, Seen, xa_be_a64_ev_close(Afn, Cb, Ni, N, Acc));
@@ -4780,6 +4892,7 @@ xa_be_a64_ev_seq(Runs, Afn, N, Cb, Ni, Seen, Acc) ->
     end.
 
 %% Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`.
+% local
 xa_be_a64_ev_empties(Bid, I, K, Pos, Acc) ->
     case (I >= K) of
         true -> Acc;
@@ -4787,6 +4900,7 @@ xa_be_a64_ev_empties(Bid, I, K, Pos, Acc) ->
     end.
 
 %% `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`.
+% local
 xa_be_a64_ev_close(Afn, Cb, Ni, Pos, Acc) ->
     case ((Cb =:= nil orelse Cb =:= []) orelse (Cb < 0)) of
         true -> Acc;
@@ -4801,6 +4915,7 @@ xa_be_a64_ev_close(Afn, Cb, Ni, Pos, Acc) ->
     end.
 
 %% `acc` (reversed entries) completed with empty ranges at `n` for every block from `b` not `seen`, in order.
+% local
 xa_be_a64_ev_seq_rest(Afn, B, N, Seen, Acc) ->
     case (B >= xa_air_v_nblks(xa_air_fn_blocks(Afn))) of
         true -> lists:reverse(Acc);
@@ -4818,6 +4933,7 @@ xa_be_a64_ev_seq_rest(Afn, B, N, Seen, Acc) ->
     end.
 
 %% imap range texts of the sequence entries `es`, on `acc`.
+% local
 xa_be_a64_ev_seq_text(Es, Afn, Runs, Acc) ->
     case (Es =:= nil orelse Es =:= []) of
         true -> Acc;
@@ -4838,6 +4954,7 @@ xa_be_a64_ev_seq_text(Es, Afn, Runs, Acc) ->
     end.
 
 %% Hot runs (`cold-p` nil) or cold runs (`cold-p` t) of `runs` with an AIR owner (prologue runs excluded from hot).
+% local
 xa_be_a64_ev_sel_runs(Runs, ColdP, Acc) ->
     case (Runs =:= nil orelse Runs =:= []) of
         true -> lists:reverse(Acc);
@@ -4859,6 +4976,7 @@ xa_be_a64_ev_sel_runs(Runs, ColdP, Acc) ->
 %% `(calls ...)` records of v[j, n) on `acc` (text) with the bound AIR calls `(j bid idx path flags)` on `bound`:
 %% a call matching its owner's AIR call (xa-be-a64-ev-call-match-p, first match per range) gets `(air BLK IDX PATH)`
 %% and the instruction's MIR safepoint bit, any other call its machine-shape origin (xa-be-a64-csp-ev-origin).
+% local
 xa_be_a64_ev_calls(V, J, N, Own, Kv, Afn, Mfn, Runs, FnLblMap, Used, Acc, Bound) ->
     case (J >= N) of
         true -> al_cons(lists:reverse(Acc), lists:reverse(Bound));
@@ -4936,6 +5054,7 @@ xa_be_a64_ev_calls(V, J, N, Own, Kv, Afn, Mfn, Runs, FnLblMap, Used, Acc, Bound)
 %% `(site ...)` texts on `acc`: every recognized cold-safepoint save plan of xa-be-a64-csp-ev-plan (`(rt alloc)` slow
 %% paths and bridge saves included), and an empty `(site J (plan))` for each bound AIR call converted to a cold
 %% safepoint (MIR flag 256, `bound`) whose call saves nothing.
+% local
 xa_be_a64_ev_sites(V, Sp, N, Nn, Bound, Acc) ->
     case (Bound =:= nil orelse Bound =:= []) of
         true -> Acc;
@@ -4967,6 +5086,7 @@ xa_be_a64_ev_sites(V, Sp, N, Nn, Bound, Acc) ->
 
 %% Set of the machine call indices of the bound AIR calls `bound` (`(j bid idx path flags)`) that are no cold safepoint
 %% (MIR flag 256 clear): their frame stores and loads are spills, never a save plan.
+% local
 xa_be_a64_ev_ordinary(Bound, M) ->
     case (Bound =:= nil orelse Bound =:= []) of
         true -> M;
@@ -4981,6 +5101,7 @@ xa_be_a64_ev_ordinary(Bound, M) ->
     end.
 
 %% Index of the first instruction of v[s, e) writing register `loc` (as xa-be-a64-ev-last-def), or -1.
+% local
 xa_be_a64_ev_first_def(V, S, E, Loc) ->
     case (S >= E) of
         true -> -1;
@@ -4992,6 +5113,7 @@ xa_be_a64_ev_first_def(V, S, E, Loc) ->
 
 %% Index of the last instruction of v[s, e) writing register `loc` ("xN" / "dN"; "" for any GPR other than x29, x30
 %% or sp, or any FP register), or -1.
+% local
 xa_be_a64_ev_last_def(V, S, E, Loc) ->
     case (E =< S) of
         true -> -1;
@@ -5003,6 +5125,7 @@ xa_be_a64_ev_last_def(V, S, E, Loc) ->
 
 %% xa-be-a64-ev-last-def over an instruction's own range, where a backend call (a `bl` / `blr` in the range of an AIR
 %% instruction that is no call, such as the `rt_alloc_clo` of an `h.clo.new`) also writes its result `x0`.
+% local
 xa_be_a64_ev_last_def_bl(V, S, E, Loc) ->
     case (E =< S) of
         true -> -1;
@@ -5017,6 +5140,7 @@ xa_be_a64_ev_last_def_bl(V, S, E, Loc) ->
     end.
 
 %% Register name of the RA location of AIR value `nm` (`bind` slots 7 and 8: vmap and locations), or "".
+% local
 xa_be_a64_ev_ra_reg(Bind, Nm) ->
     Vid = xa_air_ra_vmap_get(al_at(Bind, 7), Nm),
     Loc = case (Vid =:= nil orelse Vid =:= []) of
@@ -5033,6 +5157,7 @@ xa_be_a64_ev_ra_reg(Bind, Nm) ->
 
 %% True when the register allocator gave AIR value `nm` a location (a register or a frame slot; a value fused into its
 %% user, such as a compare feeding a branch, has none and gets no def anchor).
+% local
 xa_be_a64_ev_loc_p(Bind, Nm) ->
     Vid = xa_air_ra_vmap_get(al_at(Bind, 7), Nm),
     ((not (Vid =:= nil orelse Vid =:= [])) andalso
@@ -5156,6 +5281,7 @@ xa_be_a64_ev_anchor(V, H, Hs, Loc, Afn, Bind) ->
     end.
 
 %% True when v[s, e) holds labels only (a range with no code: the block label of an instruction lowered elsewhere).
+% local
 xa_be_a64_ev_lbls_only_p(V, S, E) ->
     case (S >= E) of
         true -> true;
@@ -5168,6 +5294,7 @@ xa_be_a64_ev_lbls_only_p(V, S, E) ->
 %% Anchor of a value without an RA register (a frame slot) in the non-empty range v[s, e): the last write of the
 %% register the range's last frame store stores (the value's bits on their way to its slot), else the last register
 %% write that is no frame address computation (`add`/`sub` of x29 into a scratch address register), or -1.
+% local
 xa_be_a64_ev_spill_def(V, S, E) ->
     K = xa_be_a64_ev_last_store(V, S, E),
     R = case (K < 0) of
@@ -5211,6 +5338,7 @@ xa_be_a64_ev_slot_spill_def(V, S, E, Soff, Fr) ->
     end.
 
 %% Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1.
+% local
 xa_be_a64_ev_last_store(V, S, E) ->
     case (E =< S) of
         true -> -1;
@@ -5252,6 +5380,7 @@ xa_be_a64_ev_last_nonaddr(V, S, E) ->
     end.
 
 %% RA register of the first result of the AIR instruction of owner `o` ("" for none, a terminator or a frame slot).
+% local
 xa_be_a64_ev_owner_reg(Afn, Bind, O) ->
     Ins = xa_be_a64_ev_air_ins(Afn, al_at(O, 0), al_at(O, 1)),
     Ds = case ((Ins =:= nil orelse Ins =:= []) orelse
@@ -5265,6 +5394,7 @@ xa_be_a64_ev_owner_reg(Afn, Bind, O) ->
     end.
 
 %% The non-empty run of `hs` holding index `j`, or nil.
+% local
 xa_be_a64_ev_run_of(Hs, J) ->
     case (Hs =:= nil orelse Hs =:= []) of
         true -> nil;
@@ -5276,10 +5406,12 @@ xa_be_a64_ev_run_of(Hs, J) ->
 
 %% Key of the `claimed` map of an anchor `j` binding RA location `rloc`: the index and the register it writes for it (a
 %% pair load anchors two values, one per register).
+% local
 xa_be_a64_ev_claim_key(V, J, Rloc) ->
     (al_str(J) ++ (":" ++ xa_be_a64_ev_anchor_reg(al_at(V, J), Rloc))).
 
 %% Index of the last register write of v[s, e) not `claimed` by another value's anchor, or -1.
+% local
 xa_be_a64_ev_last_free(V, S, E, Claimed) ->
     J = xa_be_a64_ev_last_def(V, S, E, ""),
     case (J < 0) of
@@ -5291,6 +5423,7 @@ xa_be_a64_ev_last_free(V, S, E, Claimed) ->
     end.
 
 %% Last non-empty hot run of block `bid` ending at `s` in `hs` (the code an empty range's lowering merged into), or nil.
+% local
 xa_be_a64_ev_prev_run(Hs, Bid, S, Acc) ->
     case (Hs =:= nil orelse Hs =:= []) of
         true -> Acc;
@@ -5303,6 +5436,7 @@ xa_be_a64_ev_prev_run(Hs, Bid, S, Acc) ->
     end.
 
 %% First non-empty hot run of block `bid` starting at `s` in `hs`, or nil.
+% local
 xa_be_a64_ev_next_run(Hs, Bid, S) ->
     case (Hs =:= nil orelse Hs =:= []) of
         true -> nil;
@@ -5315,12 +5449,14 @@ xa_be_a64_ev_next_run(Hs, Bid, S) ->
     end.
 
 %% True when `ins` writes register `loc` ("" for any register of xa-be-a64-ev-dst-regs).
+% local
 xa_be_a64_ev_writes_p(Ins, Loc) ->
     Ds = xa_be_a64_ev_dst_regs(Ins),
     ((is_list(Ds) andalso Ds =/= []) andalso ((Loc =:= "") orelse (not al_null(member(Loc, Ds))))).
 
 %% Destination register names ("xN" below x29 / "dN") of `ins`: both registers of a pair load, else its single
 %% destination (xa-be-a64-ev-dst-reg), else nil.
+% local
 xa_be_a64_ev_dst_regs(Ins) ->
     case al_car(Ins) of
         AlCase_1 when AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-pre'; AlCase_1 =:= 'ldp-post' -> xa_be_a64_ev_gprs_below_29([al_nth(1, Ins), al_nth(2, Ins)], nil);
@@ -5333,6 +5469,7 @@ xa_be_a64_ev_dst_regs(Ins) ->
     end.
 
 %% Names "xN" of the register numbers `rs` below 29, in order, appended to `acc` reversed.
+% local
 xa_be_a64_ev_gprs_below_29(Rs, Acc) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> lists:reverse(Acc);
@@ -5344,6 +5481,7 @@ xa_be_a64_ev_gprs_below_29(Rs, Acc) ->
 
 %% Name of the register an anchor `ins` writes for RA location `rloc`: `rloc` itself when `ins` writes it, else its
 %% first destination (xa-be-a64-ev-dst-regs; x0 for a call), else "".
+% local
 xa_be_a64_ev_anchor_reg(Ins, Rloc) ->
     Ds = case al_truthy(member(al_car(Ins), [bl, blr])) of
         true -> ["x0"];
@@ -5358,6 +5496,7 @@ xa_be_a64_ev_anchor_reg(Ins, Rloc) ->
     end.
 
 %% Destination register name ("xN" / "dN") of a single-destination instruction, or "".
+% local
 xa_be_a64_ev_dst_reg(Ins) ->
     Op = al_car(Ins),
     case (al_truthy(xa_be_a64_peep_single_gpr_def_p(Op)) andalso
@@ -5464,6 +5603,7 @@ xa_be_a64_ev_call_op_p(Op) ->
         (Op =:= "call.ext.raw")).
 
 %% `((PATH J 0) ...)` anchor texts of the bound calls of AIR instruction `(bid, idx)` in `bound`, on `acc`.
+% local
 xa_be_a64_ev_call_anchors(Bound, Bid, Idx, Acc) ->
     case (Bound =:= nil orelse Bound =:= []) of
         true -> Acc;
@@ -5481,6 +5621,7 @@ xa_be_a64_ev_call_anchors(Bound, Bid, Idx, Acc) ->
 %% `(def ...)` record texts of the hot runs `hs` on `acc`: result 0 of every AIR instruction with destinations, bound
 %% for a call to its machine calls (`x0`, or `d0` for an `f64` / `f32` result) and otherwise to the last register
 %% write of its hot range.
+% local
 xa_be_a64_ev_defs(Hs, V, Afn, Bound, Acc, Bind) ->
     R0 = xa_be_a64_ev_defs_loop(Hs, Hs, V, Afn, Bound, Acc, Bind, #{}, 0),
     al_car(xa_be_a64_ev_defs_loop(Hs, Hs, V, Afn, Bound, al_car(R0), Bind, al_cdr(R0), 1)).
@@ -5488,6 +5629,7 @@ xa_be_a64_ev_defs(Hs, V, Afn, Bound, Acc, Bind) ->
 %% Loop of xa-be-a64-ev-defs over the hot runs `hr` (`hs` all of them): pass 0 binds the instructions with code of their
 %% own, pass 1 the empty ranges (to a neighbour's unclaimed write), so an own-range write is never taken by a merged
 %% neighbour; an anchor register already `claimed` (xa-be-a64-ev-claim-key) binds no other value. Returns `(acc . claimed)`.
+% local
 xa_be_a64_ev_defs_loop(Hr, Hs, V, Afn, Bound, Acc, Bind, Claimed, Pass) ->
     case (Hr =:= nil orelse Hr =:= []) of
         true -> al_cons(Acc, Claimed);
@@ -5644,6 +5786,7 @@ xa_be_a64_ev_defs_loop(Hr, Hs, V, Afn, Bound, Acc, Bind, Claimed, Pass) ->
     end.
 
 %% Anchor texts ` (dup J 0 "REG")` of the duplicate anchors `ds` (`((J . REG) ...)`), on `acc`.
+% local
 xa_be_a64_ev_dup_texts(Ds, Acc) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> Acc;
@@ -5743,6 +5886,7 @@ end),
 
 %% `(j . path)` of the hot-path machine call bound to AIR call `(bid, idx)` in `bound` (`(j bid idx path flags)`), or
 %% `(-1 . "main")`.
+% local
 xa_be_a64_ev_hot_call(Bound, Bid, Idx) ->
     case (Bound =:= nil orelse Bound =:= []) of
         true -> al_cons(-1, "main");
@@ -5756,6 +5900,7 @@ xa_be_a64_ev_hot_call(Bound, Bid, Idx) ->
     end.
 
 %% Index of the first `csel` of v[s, e) selecting register `xk` (the multi-value receive of result `k`), or -1.
+% local
 xa_be_a64_ev_recv_csel(V, S, E, K) ->
     case (S >= E) of
         true -> -1;
@@ -5776,6 +5921,7 @@ xa_be_a64_ev_other_mv_csel_p(Ins, K) ->
 
 %% Emit `(def ...)` anchors for multi-result AIR call `dsts` from hot machine call `hc`: prefers the result's own
 %% receive `csel`, then its last/first write (excluding another result's receive `csel`), else the call itself.
+% local
 xa_be_a64_ev_mv_defs(H, V, Dsts, Hc, Bind, I, G, F, Acc, Claimed) ->
     case ((Dsts =:= nil orelse Dsts =:= []) orelse (al_car(Hc) < 0)) of
         true -> al_cons(Acc, Claimed);
@@ -5872,6 +6018,7 @@ end ++ al_str(K)),
 
 %% `(def ...)` texts on `acc` of the block parameters of `afn` from block `b` with a register RA location: `(main -2 0)`
 %% records the register a parameter takes at its block's entry (where the verifier renames each edge argument).
+% local
 xa_be_a64_ev_param_defs(Afn, B, Bind, Acc) ->
     Blks = xa_air_fn_blocks(Afn),
     case (B >= xa_air_v_nblks(Blks)) of
@@ -5886,6 +6033,7 @@ xa_be_a64_ev_param_defs(Afn, B, Bind, Acc) ->
     end.
 
 %% Frame offset (`<= -16`, 8-byte aligned) of `nm`'s RA stack slot (`gc-slot`/`raw-slot`), or 0 when not frame-allocated.
+% local
 xa_be_a64_ev_ra_slot_off(Bind, Nm) ->
     Vid = xa_air_ra_vmap_get(al_at(Bind, 7), Nm),
     Loc = case (Vid =:= nil orelse Vid =:= []) of
@@ -5911,6 +6059,7 @@ xa_be_a64_ev_ra_slot_off(Bind, Nm) ->
     end.
 
 %% xa-be-a64-ev-param-defs over one block's parameter list `ps` (records register or GC-slot RA location).
+% local
 xa_be_a64_ev_param_defs_loop(Ps, Bind, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -5937,6 +6086,7 @@ xa_be_a64_ev_param_defs_loop(Ps, Bind, Acc) ->
     end.
 
 %% True when any operand in AIR argument list `args` is variable `nm`.
+% local
 xa_be_a64_ev_args_var_p(Args, Nm) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> nil;
@@ -5947,6 +6097,7 @@ xa_be_a64_ev_args_var_p(Args, Nm) ->
     end.
 
 %% True when store `v[k]` inside `v[s, e)` writes to frame slot offset `soff <= -16` (direct `stur-x`, `sp`-relative, or deep `sub-i`).
+% local
 xa_be_a64_ev_store_to_slot_p(V, S, K, Soff, Fr) ->
     case ((K < S) orelse (Soff > -16)) of
         true -> nil;
@@ -6034,6 +6185,7 @@ xa_be_a64_ev_store_to_slot_p(V, S, K, Soff, Fr) ->
     end.
 
 %% True for two-result overflow/carry ops that `xa-be-a64-match-br-fusion` can fuse forwards into the block terminator.
+% local
 xa_be_a64_ev_ovf_op_p(Op) ->
     ((Op =:= "l.add.ovf") orelse
         (Op =:= "l.sub.ovf") orelse
@@ -6042,6 +6194,7 @@ xa_be_a64_ev_ovf_op_p(Op) ->
         (Op =:= "l.sub.c")).
 
 %% True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
+% local
 xa_be_a64_ev_ovf_br_fused_p(Afn, Hs, V, Bid, Idx) ->
     Ins = xa_be_a64_ev_air_ins(Afn, Bid, Idx),
     R = case (Ins =:= nil orelse Ins =:= []) of
@@ -6198,6 +6351,7 @@ xa_be_a64_ev_fused_next_p(Afn, Hs, Bind, O, Rloc, V, H) ->
     end.
 
 %% True when v[s, e) holds a call.
+% local
 xa_be_a64_ev_has_call_p(V, S, E) ->
     case (S >= E) of
         true -> nil;
@@ -6210,6 +6364,7 @@ xa_be_a64_ev_has_call_p(V, S, E) ->
 %% Anchor index in the range of the AIR instruction just before owner `o` when `o` (an empty range) is the user that
 %% instruction's lowering computed (xa-be-a64-ev-fused-next-p): the spill-store's source write when `o` is spilled, else
 %% the range's last register write (into `o`'s register, or the register its edge argument goes to); else -1.
+% local
 xa_be_a64_ev_fused_prev(Afn, Hs, Bind, O, V) ->
     Po = case (al_at(O, 1) > 0) of
         true -> al_vec([al_at(O, 0), al_wrap((al_at(O, 1) - 1)), al_at(O, 2)]);
@@ -6257,6 +6412,7 @@ xa_be_a64_ev_fused_prev(Afn, Hs, Bind, O, V) ->
     end.
 
 %% The hot run of AIR position `(bid, idx)` in `hs`, or nil.
+% local
 xa_be_a64_ev_run_at(Hs, Bid, Idx) ->
     case (Hs =:= nil orelse Hs =:= []) of
         true -> nil;
@@ -6273,6 +6429,7 @@ xa_be_a64_ev_run_at(Hs, Bid, Idx) ->
 
 %% Operand name of a one-operand identity AIR instruction (a bit reinterpretation, move, refinement, or `l.fix.word` of
 %% a tag-0 word) lowered to no code, whose result therefore shares its operand's register; else nil.
+% local
 xa_be_a64_ev_copy_src(Ins) ->
     Op = xa_be_a64_op_str(xa_air_inst_op(Ins)),
     Args = xa_air_inst_args(Ins),
@@ -6295,6 +6452,7 @@ xa_be_a64_ev_copy_src(Ins) ->
     end.
 
 %% True when `(bid, idx)` names the terminator of its block.
+% local
 xa_be_a64_ev_term_p(Afn, Bid, Idx) ->
     (Idx =:= xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(xa_air_fn_blocks(Afn), Bid)))).
 
