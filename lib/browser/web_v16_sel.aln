@@ -56,22 +56,42 @@
     (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a)))
       (if (fx>= a b) "" (sub s a b))))
 
-  (def- find-close-paren ((s str) (i i64) (n i64) (d i64)) -> i64
+  ;; Find closing ')' at nesting depth d, skipping quoted strings and backslash escapes.
+  (def- find-close-paren-q ((s str) (i i64) (n i64) (d i64) (q i64)) -> i64
     (if (fx>= i n) -1
       (let ((b (byte s i)))
         (cond
-          ((fx= b 40) (find-close-paren s (fx+ i 1) n (fx+ d 1)))
-          ((fx= b 41) (if (fx= d 1) i (find-close-paren s (fx+ i 1) n (fx- d 1))))
-          (t (find-close-paren s (fx+ i 1) n d))))))
+          ((not (fx= q 0))
+           (cond ((and (fx= b 92) (fx< (fx+ i 1) n)) (find-close-paren-q s (fx+ i 2) n d q))
+                 ((fx= b q) (find-close-paren-q s (fx+ i 1) n d 0))
+                 (t (find-close-paren-q s (fx+ i 1) n d q))))
+          ((and (fx= b 92) (fx< (fx+ i 1) n)) (find-close-paren-q s (fx+ i 2) n d 0))
+          ((or (fx= b 34) (fx= b 39)) (find-close-paren-q s (fx+ i 1) n d b))
+          ((fx= b 40) (find-close-paren-q s (fx+ i 1) n (fx+ d 1) 0))
+          ((fx= b 41) (if (fx= d 1) i (find-close-paren-q s (fx+ i 1) n (fx- d 1) 0)))
+          (t (find-close-paren-q s (fx+ i 1) n d 0))))))
 
-  (def- find-top-comma ((s str) (i i64) (end i64) (d i64)) -> i64
+  (def- find-close-paren ((s str) (i i64) (n i64) (d i64)) -> i64
+    (find-close-paren-q s i n d 0))
+
+  ;; Find top-level comma in s[i, end) at paren/bracket depth d, skipping quoted strings and backslash escapes.
+  (def- find-top-comma-q ((s str) (i i64) (end i64) (d i64) (q i64)) -> i64
     (if (fx>= i end) -1
       (let ((b (byte s i)))
         (cond
-          ((or (fx= b 40) (fx= b 91)) (find-top-comma s (fx+ i 1) end (fx+ d 1)))
-          ((or (fx= b 41) (fx= b 93)) (find-top-comma s (fx+ i 1) end (if (fx> d 0) (fx- d 1) 0)))
+          ((not (fx= q 0))
+           (cond ((and (fx= b 92) (fx< (fx+ i 1) end)) (find-top-comma-q s (fx+ i 2) end d q))
+                 ((fx= b q) (find-top-comma-q s (fx+ i 1) end d 0))
+                 (t (find-top-comma-q s (fx+ i 1) end d q))))
+          ((and (fx= b 92) (fx< (fx+ i 1) end)) (find-top-comma-q s (fx+ i 2) end d 0))
+          ((or (fx= b 34) (fx= b 39)) (find-top-comma-q s (fx+ i 1) end d b))
+          ((or (fx= b 40) (fx= b 91)) (find-top-comma-q s (fx+ i 1) end (fx+ d 1) 0))
+          ((or (fx= b 41) (fx= b 93)) (find-top-comma-q s (fx+ i 1) end (if (fx> d 0) (fx- d 1) 0) 0))
           ((and (fx= b 44) (fx= d 0)) i)
-          (t (find-top-comma s (fx+ i 1) end d))))))
+          (t (find-top-comma-q s (fx+ i 1) end d 0))))))
+
+  (def- find-top-comma ((s str) (i i64) (end i64) (d i64)) -> i64
+    (find-top-comma-q s i end d 0))
 
   (def- parse-int-go ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
     (if (fx>= i n)
@@ -182,37 +202,58 @@
                      ((fx> a 0) (and (fx>= diff 0) (fx= (fxmod diff a) 0)))
                      (t (and (fx<= diff 0) (fx= (fxmod (fx- 0 diff) (fx- 0 a)) 0)))))))))))))
 
-  (def- unquote-css ((raw str)) -> str
-    (let* ((s (trim raw)) (n (len s)))
-      (if (and (fx>= n 2) (or (and (fx= (byte s 0) 34) (fx= (byte s (fx- n 1)) 34))
-                              (and (fx= (byte s 0) 39) (fx= (byte s (fx- n 1)) 39))))
-        (sub s 1 (fx- n 1))
-        s)))
-
-  ;; Shared CSS attribute-selector operator matcher (`[k]`, `=`, `~=`, `|=`, `^=`, `$=`, `*=`).
-  (def- match-attr-op? ((has-k bool) (av str) (op i64) (has-op bool) (vn str)) -> bool
+  ;; Find closing quote q in s[i, n) skipping backslash escapes, or -1 if unclosed.
+  (def- find-close-quote ((s str) (i i64) (n i64) (q i64)) -> i64
     (cond
-      ((not has-k) nil)
-      ((not has-op) (equal av vn))
-      ((fx= op 126) (has-word-tok? av vn 0 (len av) (len vn)))
-      ((fx= op 124) (or (equal av vn) (and (fx> (len av) (len vn)) (equal (sub av 0 (len vn)) vn) (fx= (byte av (len vn)) 45))))
-      ((fx= op 94) (and (fx> (len vn) 0) (fx>= (len av) (len vn)) (equal (sub av 0 (len vn)) vn)))
-      ((fx= op 36) (and (fx> (len vn) 0) (fx>= (len av) (len vn)) (equal (sub av (fx- (len av) (len vn)) (len av)) vn)))
-      ((fx= op 42) (and (fx> (len vn) 0) (str-contains-at? av vn 0 (len av) (len vn))))
-      (t nil)))
+      ((fx>= i n) -1)
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (find-close-quote s (fx+ i 2) n q))
+      ((fx= (byte s i) q) i)
+      (t (find-close-quote s (fx+ i 1) n q))))
+
+  ;; Parse CSS Selectors 4 attribute RHS (quoted or unquoted value + optional `i`/`s` flag) -> (ok? val ci?).
+  (def- parse-attr-rhs ((raw str)) -> (tuple bool str bool)
+    (let* ((s (trim raw)) (n (len s)))
+      (if (fx= n 0)
+        (vec nil "" nil)
+        (let ((b0 (byte s 0)))
+          (if (or (fx= b0 34) (fx= b0 39))
+            (let ((eq (find-close-quote s 1 n b0)))
+              (if (fx< eq 0)
+                (vec nil "" nil)
+                (let ((val (unesc-ident (sub s 1 eq))) (fl (fast-lo (trim (sub s (fx+ eq 1) n)))))
+                  (cond ((or (fx= (len fl) 0) (equal fl "s")) (vec t val nil))
+                        ((equal fl "i") (vec t val t))
+                        (t (vec nil "" nil))))))
+            (let* ((ws (find-unquoted-rhs-end s 0 n)) (val (unesc-ident (sub s 0 ws))) (fl (fast-lo (trim (sub s ws n)))))
+              (cond ((or (fx= (len fl) 0) (equal fl "s")) (vec t val nil))
+                    ((equal fl "i") (vec t val t))
+                    (t (vec nil "" nil)))))))))
+
+  ;; Shared CSS attribute-selector operator matcher (`[k]`, `=`, `~=`, `|=`, `^=`, `$=`, `*=`) with optional ASCII case-insensitivity.
+  (def- match-attr-op? ((has-k bool) (av0 str) (op i64) (has-op bool) (vn0 str) (ci? bool)) -> bool
+    (let ((av (if ci? (fast-lo av0) av0)) (vn (if ci? (fast-lo vn0) vn0)))
+      (cond
+        ((not has-k) nil)
+        ((not has-op) (equal av vn))
+        ((fx= op 126) (has-word-tok? av vn 0 (len av) (len vn)))
+        ((fx= op 124) (or (equal av vn) (and (fx> (len av) (len vn)) (equal (sub av 0 (len vn)) vn) (fx= (byte av (len vn)) 45))))
+        ((fx= op 94) (and (fx> (len vn) 0) (fx>= (len av) (len vn)) (equal (sub av 0 (len vn)) vn)))
+        ((fx= op 36) (and (fx> (len vn) 0) (fx>= (len av) (len vn)) (equal (sub av (fx- (len av) (len vn)) (len av)) vn)))
+        ((fx= op 42) (and (fx> (len vn) 0) (str-contains-at? av vn 0 (len av) (len vn))))
+        (t nil))))
 
   (def- match-attr-sel? ((doc h5/HtmlDoc) (nid i64) (inner str)) -> bool
     (let* ((tr (trim inner)) (n (len tr)) (eq (_cu/find-char tr 0 n 61)))
       (cond
         ((fx= n 0) nil)
-        ((fx< eq 0) (not (null (h5-attr-val doc nid (fast-lo tr)))))
+        ((fx< eq 0) (not (null (h5-attr-val doc nid (fast-lo (unesc-ident tr))))))
         (t
          (let* ((op (if (fx> eq 0) (byte tr (fx- eq 1)) 0))
                 (has-op (or (fx= op 126) (fx= op 124) (fx= op 94) (fx= op 36) (fx= op 42)))
-                (kn (fast-lo (trim (sub tr 0 (if has-op (fx- eq 1) eq)))))
-                (vn (unquote-css (trim (sub tr (fx+ eq 1) n))))
+                (kn (fast-lo (unesc-ident (trim (sub tr 0 (if has-op (fx- eq 1) eq))))))
+                (rhs (parse-attr-rhs (sub tr (fx+ eq 1) n)))
                 (ov (h5-attr-val doc nid kn)))
-           (match-attr-op? (not (null ov)) (if (null ov) "" ov) op has-op vn))))))
+           (and (at rhs 0) (match-attr-op? (not (null ov)) (if (null ov) "" ov) op has-op (at rhs 1) (at rhs 2))))))))
 
   (def- str-contains-at? ((s str) (sub0 str) (i i64) (n i64) (sn i64)) -> bool
     (cond
@@ -220,31 +261,100 @@
       ((string-eq-at s i sub0) t)
       (t (str-contains-at? s sub0 (fx+ i 1) n sn))))
 
+  ;; Find closing ']' in s[i, n), skipping quoted strings and backslash escapes both inside and outside quotes.
   (def- find-close-brack ((s str) (i i64) (n i64) (q i64)) -> i64
     (if (fx>= i n) -1
       (let ((b (byte s i)))
         (cond
           ((fx> q 0)
-           (cond ((fx= b 92) (find-close-brack s (fx+ i 2) n q))
+           (cond ((and (fx= b 92) (fx< (fx+ i 1) n)) (find-close-brack s (fx+ i 2) n q))
                  ((fx= b q) (find-close-brack s (fx+ i 1) n 0))
                  (t (find-close-brack s (fx+ i 1) n q))))
+          ((and (fx= b 92) (fx< (fx+ i 1) n)) (find-close-brack s (fx+ i 2) n 0))
           ((or (fx= b 34) (fx= b 39)) (find-close-brack s (fx+ i 1) n b))
           ((fx= b 93) i)
           (t (find-close-brack s (fx+ i 1) n 0))))))
+
+  ;; True for a CSS newline byte (LF, FF, CR), which cannot be escaped outside a string.
+  (def- nl-byte? ((b i64)) -> bool (or (fx= b 10) (fx= b 12) (fx= b 13)))
+
+  ;; True for an ASCII hexadecimal digit byte.
+  (def- hex-byte? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70))))
+
+  ;; True when a CSS Syntax 3 escape starts at i (backslash followed by a non-newline byte).
+  (def- esc-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< (fx+ i 1) n) (fx= (byte s i) 92) (not (nl-byte? (byte s (fx+ i 1))))))
+
+  ;; End index of up to 6 hexadecimal escape digits starting at i (capped at lim).
+  (def- hex-run-end ((s str) (i i64) (n i64) (lim i64)) -> i64
+    (if (and (fx< i n) (fx< i lim) (hex-byte? (byte s i))) (hex-run-end s (fx+ i 1) n lim) i))
+
+  ;; Index just past a CSS escape at i: 1-6 hex digits + optional single whitespace (CRLF = one), or 2 bytes.
+  (def- esc-end ((s str) (i i64) (n i64)) -> i64
+    (if (hex-byte? (byte s (fx+ i 1)))
+      (let ((h (hex-run-end s (fx+ i 1) n (fx+ i 7))))
+        (cond
+          ((and (fx< (fx+ h 1) n) (fx= (byte s h) 13) (fx= (byte s (fx+ h 1)) 10)) (fx+ h 2))
+          ((and (fx< h n) (_cu/ws?-2 (byte s h))) (fx+ h 1))
+          (t h)))
+      (fx+ i 2)))
+
+  ;; Decode hexadecimal digits s[i, e) into an integer code point.
+  (def- hex-val ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e)
+      acc
+      (let ((b (byte s i)))
+        (hex-val s (fx+ i 1) e (fx+ (fxshl acc 4) (cond ((fx<= b 57) (fx- b 48)) ((fx<= b 70) (fx- b 55)) (t (fx- b 87))))))))
+
+  ;; Encode Unicode scalar value cp (<= U+10FFFF) as UTF-8 bytes into sb.
+  (def- push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (let (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 192 (fxshr cp 6)))))
+         (strbuf-push-byte! b1 (fx+ 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12))))
+              ((b2 !strbuf) (strbuf-push-byte! b1 (fx+ 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! b2 (fx+ 128 (fxand cp 63)))))
+      (t
+       (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 240 (fxshr cp 18))))
+              ((b2 !strbuf) (strbuf-push-byte! b1 (fx+ 128 (fxand (fxshr cp 12) 63))))
+              ((b3 !strbuf) (strbuf-push-byte! b2 (fx+ 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! b3 (fx+ 128 (fxand cp 63)))))))
+
+  ;; End of an unquoted CSS attribute value starting at i, skipping CSS escapes (`\ `, `\]`, hex+ws).
+  (def- find-unquoted-rhs-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((esc-at? s i n) (find-unquoted-rhs-end s (esc-end s i n) n))
+      ((_cu/ws?-2 (byte s i)) i)
+      (t (find-unquoted-rhs-end s (fx+ i 1) n))))
+
+  ;; End of a simple selector token starting at i, keeping CSS escapes intact.
   (def- simple-tok-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
       (let ((b (byte s i)))
         (cond
-          ((and (fx= b 92) (fx< (fx+ i 1) n)) (simple-tok-end s (fx+ i 2) n))
+          ((esc-at? s i n) (simple-tok-end s (esc-end s i n) n))
           ((or (fx= b 46) (fx= b 35) (fx= b 91) (fx= b 58) (_cu/ws?-2 b)) i)
           (t (simple-tok-end s (fx+ i 1) n))))))
 
+  ;; Decode CSS Syntax 3 escapes in s[i, n): 1-6 hex digits (+ optional single ws, invalid -> U+FFFD),
+  ;; single-byte non-newline escapes, and dropped backslash-newline line continuations.
   (def- unesc-ident-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (cond
       ((fx>= i n) (strbuf-to-str sb))
-      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n))
-       (unesc-ident-go s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
-      (t (unesc-ident-go s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+      ((not (fx= (byte s i) 92)) (unesc-ident-go s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))
+      ((and (esc-at? s i n) (hex-byte? (byte s (fx+ i 1))))
+       (let ((v (hex-val s (fx+ i 1) (hex-run-end s (fx+ i 1) n (fx+ i 7)) 0)))
+         (unesc-ident-go s (esc-end s i n) n
+           (push-utf8 sb (if (or (fx= v 0) (and (fx>= v 55296) (fx<= v 57343)) (fx> v 1114111)) 65533 v)))))
+      ((esc-at? s i n) (unesc-ident-go s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
+      ((fx>= (fx+ i 1) n) (strbuf-to-str (push-utf8 sb 65533)))
+      ((and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10)) (unesc-ident-go s (fx+ i 3) n sb))
+      (t (unesc-ident-go s (fx+ i 2) n sb))))
 
   (def- unesc-ident ((s str)) -> str
     (if (fx< (_cu/find-char s 0 (len s) 92) 0) s (unesc-ident-go s 0 (len s) (strbuf-new (len s)))))
@@ -333,7 +443,7 @@
                   (match-compound-go? doc nid s e n depth (cdr pr)) (cons nil (cdr pr))))))
            (t
             (let ((e (simple-tok-end s i n)))
-              (if (equal (h5/html-tag-name doc nid) (bytes-ascii-downcase (sub s i e)))
+              (if (equal (h5/html-tag-name doc nid) (bytes-ascii-downcase (unesc-ident (sub s i e))))
                 (match-compound-go? doc nid s e n depth rem1) (cons nil rem1)))))))))
 
   ;; Parse one complex selector into reversed list of (combinator-before . compound-str), comb: 0=none, 1=' ', 2='>', 3='+', 4='~'.
@@ -360,7 +470,7 @@
     (if (fx>= i n) n
       (let ((b (byte s i)))
         (cond
-          ((and (fx= b 92) (fx< (fx+ i 1) n)) (scan-compound-end s (fx+ i 2) n d))
+          ((esc-at? s i n) (scan-compound-end s (esc-end s i n) n d))
           ((or (fx= b 34) (fx= b 39))
            (let ((qe (skip-qstr s (fx+ i 1) n b))) (scan-compound-end s qe n d)))
           ((or (fx= b 40) (fx= b 91)) (scan-compound-end s (fx+ i 1) n (fx+ d 1)))
@@ -569,24 +679,35 @@
     (let ((m (parse-dec-milli (sub s 0 (fx- n ul)))))
       (if (or (fx< m 0) (fx< mul 0) (fx> mul 1000000)) -1 (fx/ (fx* m mul) dv))))
 
-  ;; Evaluate `calc(a + b)` / `calc(a - b)` (depth-bounded <= 4, single top-level operator) to px; -1 otherwise.
+  ;; Last top-level `" + "` or `" - "` index in s[i, n) (left-associative calc parsing), returning (idx . is-plus?).
+  (def- find-last-calc-op ((s str) (i i64) (n i64) (d i64) (best i64) (is-p bool)) -> (pair i64 bool)
+    (cond
+      ((fx> (fx+ i 3) n) (cons best is-p))
+      ((fx= (byte s i) 40) (find-last-calc-op s (fx+ i 1) n (fx+ d 1) best is-p))
+      ((fx= (byte s i) 41) (find-last-calc-op s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0) best is-p))
+      ((and (fx= d 0) (string-eq-at s i " + ")) (find-last-calc-op s (fx+ i 3) n 0 i t))
+      ((and (fx= d 0) (string-eq-at s i " - ")) (find-last-calc-op s (fx+ i 3) n 0 i nil))
+      (t (find-last-calc-op s (fx+ i 1) n d best is-p))))
+
+  ;; Evaluate left-associative chained `calc(a + b - c ...)` (depth-bounded <= 8) to px; -1 otherwise.
   (def- mq-calc-px ((inner str) (vw i64) (vh i64) (dep i64)) -> i64
-    (if (fx> dep 4)
+    (if (fx> dep 8)
       -1
-      (let* ((s (trim inner)) (n (len s)) (pp (find-kw-top s 0 n " + " 0)) (mp (find-kw-top s 0 n " - " 0))
-             (op (cond ((fx>= pp 0) pp) (t mp))))
+      (let* ((s (trim inner)) (n (len s)) (op-pr (find-last-calc-op s 0 n 0 -1 nil))
+             (op (car op-pr)) (is-p (cdr op-pr)))
         (if (fx< op 0) (parse-mq-px-go s vw vh (fx+ dep 1))
-          (let ((a (parse-mq-px-go (sub s 0 op) vw vh (fx+ dep 1)))
+          (let ((a (mq-calc-px (sub s 0 op) vw vh (fx+ dep 1)))
                 (b (parse-mq-px-go (sub s (fx+ op 3) n) vw vh (fx+ dep 1))))
-            (cond ((or (fx< a 0) (fx< b 0)) -1) ((fx>= pp 0) (fx+ a b)) ((fx< a b) -1) (t (fx- a b))))))))
+            (cond ((or (fx< a 0) (fx< b 0)) -1) (is-p (fx+ a b)) ((fx< a b) -1) (t (fx- a b))))))))
 
   ;; Resolve a media-feature length (px, em/rem at 16px, vw/vh, decimal values, depth-bounded calc) to whole px; -1 unknown.
   (def- parse-mq-px-go ((val str) (vw i64) (vh i64) (dep i64)) -> i64
     (let* ((s (bytes-ascii-downcase (trim val))) (n (len s)))
       (cond
-        ((or (fx= n 0) (fx> dep 4)) -1)
+        ((or (fx= n 0) (fx> dep 8)) -1)
         ((equal s "0") 0)
         ((and (fx> n 6) (equal (sub s 0 5) "calc(") (fx= (byte s (fx- n 1)) 41)) (mq-calc-px (sub s 5 (fx- n 1)) vw vh (fx+ dep 1)))
+        ((and (fx> n 2) (fx= (byte s 0) 40) (fx= (byte s (fx- n 1)) 41)) (mq-calc-px (sub s 1 (fx- n 1)) vw vh (fx+ dep 1)))
         ((and (fx> n 2) (equal (sub s (fx- n 2) n) "px")) (mq-unit-px s n 2 1 1000))
         ((and (fx> n 3) (equal (sub s (fx- n 3) n) "rem")) (mq-unit-px s n 3 16 1000))
         ((and (fx> n 2) (equal (sub s (fx- n 2) n) "em")) (mq-unit-px s n 2 16 1000))
@@ -611,22 +732,53 @@
     (let ((m (mq-res-milli v)))
       (cond ((fx< m 0) -1) (min? (if (fx<= m 1000) 1 0)) (t (if (fx>= m 1000) 1 0)))))
 
+  ;; First MQ4 range operator byte (`<`, `>`, `=`) in s[i, n), or -1.
+  (def- mq-op-pos ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((or (fx= (byte s i) 60) (fx= (byte s i) 62) (fx= (byte s i) 61)) i)
+      (t (mq-op-pos s (fx+ i 1) n))))
+
+  ;; Range operator code at p: 1 `<`, 2 `<=`, 3 `>`, 4 `>=`, 5 `=`.
+  (def- mq-op-code ((s str) (p i64) (n i64)) -> i64
+    (let ((eq (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 61))))
+      (cond ((fx= (byte s p) 60) (if eq 2 1)) ((fx= (byte s p) 62) (if eq 4 3)) (t 5))))
+
+  ;; Compare non-negative pixel values a op b; returns 1, 0, or -1 if malformed.
+  (def- mq-range-cmp ((a i64) (op i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((fx= op 1) (if (fx< a b) 1 0))
+      ((fx= op 2) (if (fx<= a b) 1 0))
+      ((fx= op 3) (if (fx> a b) 1 0))
+      ((fx= op 4) (if (fx>= a b) 1 0))
+      (t (if (fx= a b) 1 0))))
+
+  ;; Operand value for MQ4 range: `width`/`height` or length in px.
+  (def- mq-range-val ((tok str) (vw i64) (vh i64)) -> i64
+    (cond ((equal tok "width") vw) ((equal tok "height") vh) (t (parse-mq-px tok vw vh))))
+
+  ;; True when tok is a range-capable dimension name (`width` or `height`).
+  (def- mq-dim-name? ((tok str)) -> bool (or (equal tok "width") (equal tok "height")))
+
+  ;; Evaluate MQ4 §2.4.2 range syntax (`width >= 768px`, `400px <= width`, `width = 800px`, `400px <= width <= 800px`).
   (def- eval-mq-range ((s str) (vw i64) (vh i64)) -> i64
-    (let* ((n (len s)) (lt (_cu/find-char s 0 n 60)) (gt (_cu/find-char s 0 n 62))
-           (op-i (cond ((and (fx>= lt 0) (fx>= gt 0)) (_cu/imin lt gt)) ((fx>= lt 0) lt) (t gt))))
-      (if (fx<= op-i 0) -1
-        (let* ((op-b (byte s op-i))
-               (eq? (and (fx< (fx+ op-i 1) n) (fx= (byte s (fx+ op-i 1)) 61)))
-               (prop (trim (sub s 0 op-i))) (val (trim (sub s (fx+ op-i (if eq? 2 1)) n)))
-               (dim (cond ((equal prop "width") vw) ((equal prop "height") vh) (t -1))))
-          (if (fx< dim 0) -1
-            (let ((px (parse-mq-px val vw vh)))
-              (cond
-                ((fx< px 0) -1)
-                ((and (fx= op-b 60) eq?) (if (fx<= dim px) 1 0))
-                ((fx= op-b 60) (if (fx< dim px) 1 0))
-                (eq? (if (fx>= dim px) 1 0))
-                (t (if (fx> dim px) 1 0)))))))))
+    (let* ((n (len s)) (p1 (mq-op-pos s 0 n)))
+      (if (fx<= p1 0) -1
+        (let* ((op1 (mq-op-code s p1 n)) (e1 (fx+ p1 (if (or (fx= op1 2) (fx= op1 4)) 2 1)))
+               (a (trim (sub s 0 p1))) (p2 (mq-op-pos s e1 n)))
+          (if (fx< p2 0)
+            (let ((b (trim (sub s e1 n))))
+              (if (or (mq-dim-name? a) (mq-dim-name? b)) (mq-range-cmp (mq-range-val a vw vh) op1 (mq-range-val b vw vh)) -1))
+            (let* ((op2 (mq-op-code s p2 n)) (e2 (fx+ p2 (if (or (fx= op2 2) (fx= op2 4)) 2 1)))
+                   (b (trim (sub s e1 p2))) (d (trim (sub s e2 n)))
+                   (same-dir (or (and (fx<= op1 2) (fx<= op2 2))
+                                 (and (or (fx= op1 3) (fx= op1 4)) (or (fx= op2 3) (fx= op2 4))))))
+              (if (and same-dir (mq-dim-name? b) (fx< (mq-op-pos s e2 n) 0))
+                (let ((r1 (mq-range-cmp (mq-range-val a vw vh) op1 (mq-range-val b vw vh)))
+                      (r2 (mq-range-cmp (mq-range-val b vw vh) op2 (mq-range-val d vw vh))))
+                  (cond ((or (fx= r1 0) (fx= r2 0)) 0) ((or (fx< r1 0) (fx< r2 0)) -1) (t 1)))
+                -1)))))))
 
   (def- mq-word-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n (let ((b (byte s i))) (if (or (_cu/ws?-2 b) (fx= b 40) (fx= b 41)) i (mq-word-end s (fx+ i 1) n)))))
@@ -916,13 +1068,13 @@
     (let* ((tr (trim inner)) (n (len tr)) (eq (_cu/find-char tr 0 n 61)))
       (cond
         ((fx= n 0) nil)
-        ((fx< eq 0) (has attrs (fast-lo tr)))
+        ((fx< eq 0) (has attrs (fast-lo (unesc-ident tr))))
         (t
          (let* ((op (if (fx> eq 0) (byte tr (fx- eq 1)) 0))
                 (has-op (or (fx= op 126) (fx= op 124) (fx= op 94) (fx= op 36) (fx= op 42)))
-                (kn (fast-lo (trim (sub tr 0 (if has-op (fx- eq 1) eq)))))
-                (vn (unquote-css (trim (sub tr (fx+ eq 1) n)))))
-           (match-attr-op? (has attrs kn) (get-or attrs kn "") op has-op vn))))))
+                (kn (fast-lo (unesc-ident (trim (sub tr 0 (if has-op (fx- eq 1) eq))))))
+                (rhs (parse-attr-rhs (sub tr (fx+ eq 1) n))))
+           (and (at rhs 0) (match-attr-op? (has attrs kn) (get-or attrs kn "") op has-op (at rhs 1) (at rhs 2))))))))
 
   ;; Match one pseudo-class on SelNode with depth <= 4; budget/depth exhaustion fails closed even inside `:not()`.
   (def- sel-match-pseudo ((sd SelDoc) (sn SelNode) (pnm str) (arg str) (dep i64) (st0 i64)) -> (pair bool i64)
