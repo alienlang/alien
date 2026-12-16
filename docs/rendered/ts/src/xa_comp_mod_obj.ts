@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 218 fns, 0 structs | 22 effectful]
+// [Alien pure view (ts) | 229 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3145,114 +3145,242 @@ export function xaObjPrepLmodFpc(forms: unknown, td: unknown, libP: unknown, pfx
   return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts];
 }
 
-/** True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`). */
+/** Build an O(1) lookup set of lowercase user function names in `fns`. */
 // local
-function xaObjWcAppCallP(cn: unknown): unknown {
+function xaObjWcFnSet(fns: unknown, m: unknown): unknown {
+  if ((fns === null)) {
+    return m;
+  } else {
+    return xaObjWcFnSet(tail(fns), mapPut(m, al_str(xaAirFnName(head(fns))), true));
+  }
+}
+
+/** Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`. */
+// local
+function xaObjWcAddCallee(cn: unknown, fnm: unknown, fnSet: unknown, cmap: unknown, cs: unknown): unknown {
+  if ((stringp(cn) && (!(al_equal(cn, fnm))) && fnSet.has(cn) && (!cmap.has(cn)))) {
+    return cons(mapPut(cmap, cn, true), cons(cn, cs));
+  } else {
+    return cons(cmap, cs);
+  }
+}
+
+/** True when runtime callee `cn` invokes a user closure indirectly (dynamic call/apply or HOF). */
+// local
+function xaObjWcRtHofP(cn: unknown): unknown {
   return (
-    stringp(cn)
-      ? al_or(
-        stringEqAt(cn, 0n, "rt_b_map_"),
-        () => al_or(
-          stringEqAt(cn, 0n, "rt_b_str"),
-          () => al_or(
-            stringEqAt(cn, 0n, "rt_b_format"),
-            () => al_or(
-              stringEqAt(cn, 0n, "rt_b_parse_"),
-              () => al_or(
-                stringEqAt(cn, 0n, "rt_b_pvec_"),
-                () => al_or(
-                  stringEqAt(cn, 0n, "rt_b_bytes_"),
-                  () => al_or(
-                    stringEqAt(cn, 0n, "rt_b_print"),
-                    () => al_or(
-                      stringEqAt(cn, 0n, "rt_b_hash_"),
-                      () => al_or(
-                        stringEqAt(cn, 0n, "rt_b_sort"),
-                        () => al_or(
-                          stringEqAt(cn, 0n, "rt_b_read_"),
-                          () => al_or(
-                            stringEqAt(cn, 0n, "rt_b_write_"),
-                            () => al_or(
-                              stringEqAt(cn, 0n, "rt_b_file_"),
-                              () => al_or(stringEqAt(cn, 0n, "rt_b_json_"), () => stringEqAt(cn, 0n, "rt_strbuf_"))
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
+    stringp(cn) &&
+    (
+      al_equal(cn, "rt_b_funcall") ||
+      (
+        al_equal(cn, "rt_b_apply") ||
+        (
+          al_equal(cn, "rt_apply") ||
+          (
+            al_equal(cn, "rt_b_sort") ||
+            (
+              al_equal(cn, "rt_b_map_fold") ||
+              (
+                al_equal(cn, "rt_b_pvec_fold") ||
+                (
+                  al_equal(cn, "rt_b_xa_try") ||
+                  (al_equal(cn, "rt_b_pmap") || (al_equal(cn, "rt_b_pmap_vec") || al_equal(cn, "rt_b_pfold")))
                 )
               )
             )
           )
         )
       )
-      : null
+    )
   );
 }
 
-/** Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`. */
+/** Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`. */
 // local
-function xaObjWcScanInsts(insts: unknown, i: unknown, n: unknown, fnm: unknown, recP: unknown, appP: unknown): unknown {
+function xaObjWcScanInsts(insts: unknown, i: unknown, n: unknown, fnm: unknown, fnSet: unknown, lrP: unknown, ccP: unknown, cmap: unknown, cs: unknown, cloM: unknown): unknown {
   if ((i >= n)) {
-    return cons(recP, appP);
+    return [lrP, ccP, cmap, cs, cloM];
   } else {
     const ins = xaAirVInstAt(insts, i);
     const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
-    const cn = (
-      (al_equal(op, "call") ||
-        al_equal(op, "call.u") ||
-        al_equal(op, "call.rt") ||
-        al_equal(op, "h.call"))
-        ? xaAirVCalleeName(args)
-        : null
-    );
-    return xaObjWcScanInsts(insts, al_wrap((i + 1n)), n, fnm, (al_truthy(recP) ? recP : (stringp(cn) && al_equal(cn, fnm))), (al_truthy(appP) ? appP : xaObjWcAppCallP(cn)));
+    if ((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "h.call"))) {
+      const cn = xaAirVCalleeName(args);
+      const selfP = (stringp(cn) && al_equal(cn, fnm));
+      const e = xaObjWcAddCallee(cn, fnm, fnSet, cmap, cs);
+      return xaObjWcScanInsts(insts, al_wrap((i + 1n)), n, fnm, fnSet, (al_truthy(lrP) ? lrP : selfP), ccP, head(e), tail(e), cloM);
+    } else if (al_equal(op, "h.clo.new")) {
+      const cn = xaAirVCalleeName(args);
+      const ok = (stringp(cn) && (al_bool((!al_truthy(xaAirVCloBuiltinNameP(cn)))) && al_bool(fnSet.has(cn))));
+      const cm2 = (al_truthy(ok) ? mapPut(cloM, cn, true) : cloM);
+      const e = (al_truthy(ok) ? xaObjWcAddCallee(cn, fnm, fnSet, cmap, cs) : cons(cmap, cs));
+      return xaObjWcScanInsts(insts, al_wrap((i + 1n)), n, fnm, fnSet, lrP, ccP, head(e), tail(e), cm2);
+    } else if ((al_equal(op, "call.clo") ||
+      al_equal(op, "h.call.clo") ||
+      (al_equal(op, "call.rt") && al_truthy(xaObjWcRtHofP(xaAirVCalleeName(args)))))) {
+      return xaObjWcScanInsts(insts, al_wrap((i + 1n)), n, fnm, fnSet, lrP, true, cmap, cs, cloM);
+    } else {
+      return xaObjWcScanInsts(insts, al_wrap((i + 1n)), n, fnm, fnSet, lrP, ccP, cmap, cs, cloM);
+    }
   }
 }
 
-/** True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge). */
+/** True when any decoded CFG terminator edge `(bid args catch-p)` targets block index `<= bi` (loop back-edge). */
 // local
-function xaObjWcBackEdgeP(xs: unknown, bi: unknown, blkidx: unknown): unknown {
-  if ((xs === null)) {
+function xaObjWcBackEdgeP(edges: unknown, bi: unknown): unknown {
+  if ((edges === null)) {
     return null;
-  } else if ((pairp(head(xs)) &&
-    al_eq(xaAirVOpTag(head(xs)), sym("lbl")) &&
-    al_truthy((() => {
-      const ti = (blkidx.get(xaAirVOpArg1(head(xs))) ?? null);
-      return (numberp(ti) && al_bool((ti <= bi)));
-    })()))) {
+  } else if (al_truthy((() => {
+    const ti = head(head(edges));
+    return (numberp(ti) && al_bool((ti <= bi)));
+  })())) {
     return true;
   } else {
-    return xaObjWcBackEdgeP(tail(xs), bi, blkidx);
+    return xaObjWcBackEdgeP(tail(edges), bi);
   }
 }
 
-/** Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`. */
+/** Scan AIR-H blocks `bi..nb-1`, returning `(list ninst maxb lr-p clo-call-p callees clo-m)`. */
 // local
-function xaObjWcScanBlks(blks: unknown, bi: unknown, nb: unknown, fnm: unknown, blkidx: unknown, ninst: unknown, lrP: unknown, appP: unknown): unknown {
+function xaObjWcScanBlks(blks: unknown, bi: unknown, nb: unknown, fnm: unknown, blkidx: unknown, fnSet: unknown, ninst: unknown, maxb: unknown, lrP: unknown, ccP: unknown, cmap: unknown, cs: unknown, cloM: unknown): unknown {
   if ((bi >= nb)) {
-    return [ninst, lrP, appP];
+    return [ninst, maxb, lrP, ccP, cs, cloM];
   } else {
     const b = xaAirVBlkAt(blks, bi);
     const is = xaAirBlkInsts(b);
     const ni = xaAirVNinsts(is);
-    const ir = xaObjWcScanInsts(is, 0n, ni, fnm, lrP, appP);
+    const mb1 = ((ni > maxb) ? ni : maxb);
+    const lhP = xaAirVHasAttrP(xaAirBlkAttrs(b), "loop-header");
+    const ir = xaObjWcScanInsts(is, 0n, ni, fnm, fnSet, (al_truthy(lrP) ? lrP : lhP), ccP, cmap, cs, cloM);
     const tm = xaAirBlkTerm(b);
     const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
     const ta = ((tm === null) ? null : xaAirTermArgs(tm));
-    const tcn = (
-      (al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt"))
-        ? xaAirVCalleeName(ta)
-        : null
+    const beP = ((!(tm === null)) ? xaObjWcBackEdgeP(xaAirVTermEdgesLoop(ta, blkidx, null), bi) : null);
+    const tcn = ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) ? xaAirVCalleeName(ta) : null);
+    const lr1 = al_or(nth(0n, ir), () => (al_truthy(beP) ? beP : (stringp(tcn) && al_equal(tcn, fnm))));
+    const cc1 = al_or(
+      nth(1n, ir),
+      () => (
+        al_equal(top, "tailcall.clo")
+          ? true
+          : (al_equal(top, "tailcall.rt") ? xaObjWcRtHofP(xaAirVCalleeName(ta)) : null)
+      )
     );
-    const lr1 = al_or(
-      head(ir),
-      () => ((stringp(tcn) && al_equal(tcn, fnm)) ? true : xaObjWcBackEdgeP(ta, bi, blkidx))
+    const e = xaObjWcAddCallee(tcn, fnm, fnSet, nth(2n, ir), nth(3n, ir));
+    return xaObjWcScanBlks(blks, al_wrap((bi + 1n)), nb, fnm, blkidx, fnSet, al_wrap((ninst + ni)), mb1, lr1, cc1, head(e), tail(e), nth(4n, ir));
+  }
+}
+
+/** Increment call-graph indegree for each target in `cs`. */
+// local
+function xaObjWcIncIndeg(cs: unknown, indeg: unknown): unknown {
+  if ((cs === null)) {
+    return indeg;
+  } else {
+    const w = head(cs);
+    const d = (indeg.get(w) ?? null);
+    return xaObjWcIncIndeg(tail(cs), mapPut(indeg, w, ((d === null) ? 1n : al_wrap((d + 1n)))));
+  }
+}
+
+/** Build O(I + E) per-function instruction/max-block counts, call graph, indegrees, loop/closure flags, and closure targets. */
+// local
+function xaObjWcBuildCg(fns: unknown, fnSet: unknown, ninstM: unknown, maxbM: unknown, adjM: unknown, indegM: unknown, lrM: unknown, ccM: unknown, cloM: unknown): unknown {
+  if ((fns === null)) {
+    return [ninstM, maxbM, adjM, indegM, lrM, ccM, cloM];
+  } else {
+    const fn = head(fns);
+    const fnm = al_str(xaAirFnName(fn));
+    const blks = xaAirFnBlocks(fn);
+    const nb = xaAirVNblks(blks);
+    const st = (
+      (nb > 0n)
+        ? xaObjWcScanBlks(blks, 0n, nb, fnm, xaAirFnBlkidx(fn), fnSet, 0n, 0n, null, null, new Map(), null, cloM)
+        : [0n, 0n, null, null, null, cloM]
     );
-    const ap1 = al_or(tail(ir), () => xaObjWcAppCallP(tcn));
-    return xaObjWcScanBlks(blks, al_wrap((bi + 1n)), nb, fnm, blkidx, al_wrap((ninst + ni)), lr1, ap1);
+    const cs = nth(4n, st);
+    return xaObjWcBuildCg(tail(fns), fnSet, mapPut(ninstM, fnm, nth(0n, st)), mapPut(maxbM, fnm, nth(1n, st)), mapPut(adjM, fnm, cs), xaObjWcIncIndeg(cs, indegM), (al_truthy(nth(2n, st)) ? mapPut(lrM, fnm, true) : lrM), (al_truthy(nth(3n, st)) ? mapPut(ccM, fnm, true) : ccM), nth(5n, st));
+  }
+}
+
+/** Collect all function names with indegree 0 as the initial Kahn topological-peel queue. */
+// local
+function xaObjWcZeroIndeg(fns: unknown, indeg: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fnm = al_str(xaAirFnName(head(fns)));
+    const d = (indeg.get(fnm) ?? null);
+    return xaObjWcZeroIndeg(tail(fns), indeg, (((d === null) || (d === 0n)) ? cons(fnm, acc) : acc));
+  }
+}
+
+/** Decrement indegrees of neighbors `cs` during Kahn peel, pushing newly zero-indegree nodes onto `q`. */
+// local
+function xaObjWcKahnStep(cs: unknown, indeg: unknown, q: unknown): unknown {
+  if ((cs === null)) {
+    return cons(indeg, q);
+  } else {
+    const w = head(cs);
+    const d0 = (indeg.get(w) ?? null);
+    const d = (numberp(d0) ? al_wrap((d0 - 1n)) : 0n);
+    return xaObjWcKahnStep(tail(cs), mapPut(indeg, w, d), ((d === 0n) ? cons(w, q) : q));
+  }
+}
+
+/** O(V + E) Kahn peel: every node absent from the returned `peeled` map belongs to or is reachable from a cycle. */
+// local
+function xaObjWcKahn(q: unknown, adjM: unknown, indeg: unknown, peeled: unknown): unknown {
+  if ((q === null)) {
+    return peeled;
+  } else {
+    const u = head(q);
+    const st = xaObjWcKahnStep((adjM.get(u) ?? null), indeg, tail(q));
+    return xaObjWcKahn(tail(st), adjM, head(st), mapPut(peeled, u, true));
+  }
+}
+
+/** Enqueue all unvisited names in `ns` into `(cons hot wl)`. */
+// local
+function xaObjWcEnq(ns: unknown, hot: unknown, wl: unknown): unknown {
+  if ((ns === null)) {
+    return cons(hot, wl);
+  } else {
+    const w = head(ns);
+    if (hot.has(w)) {
+      return xaObjWcEnq(tail(ns), hot, wl);
+    } else {
+      return xaObjWcEnq(tail(ns), mapPut(hot, w, true), cons(w, wl));
+    }
+  }
+}
+
+/** Seed initial hot map and BFS worklist with every looping, self-recursive, or mutual-cycle-reachable function. */
+// local
+function xaObjWcSeedHot(fns: unknown, lrM: unknown, peeled: unknown, hot: unknown, wl: unknown): unknown {
+  if ((fns === null)) {
+    return cons(hot, wl);
+  } else {
+    const fnm = al_str(xaAirFnName(head(fns)));
+    if ((lrM.has(fnm) || (!peeled.has(fnm)))) {
+      return xaObjWcSeedHot(tail(fns), lrM, peeled, mapPut(hot, fnm, true), cons(fnm, wl));
+    } else {
+      return xaObjWcSeedHot(tail(fns), lrM, peeled, hot, wl);
+    }
+  }
+}
+
+/** O(V + E) call-graph BFS propagating hotness from loops/cycles to all reachable callees (and closures on `call.clo`). */
+// local
+function xaObjWcHotBfs(wl: unknown, adjM: unknown, ccM: unknown, cloM: unknown, cloDone: unknown, hot: unknown): unknown {
+  if ((wl === null)) {
+    return hot;
+  } else {
+    const u = head(wl);
+    const r1 = xaObjWcEnq((adjM.get(u) ?? null), hot, tail(wl));
+    const needClo = (al_bool((!al_truthy(cloDone))) && al_bool(ccM.has(u)));
+    const r2 = (al_truthy(needClo) ? xaObjWcEnq(mapKeys(cloM), head(r1), tail(r1)) : r1);
+    return xaObjWcHotBfs(tail(r2), adjM, ccM, cloM, (al_truthy(cloDone) ? cloDone : needClo), head(r2));
   }
 }
 
@@ -3278,29 +3406,35 @@ function xaObjWcModInsts(fns: unknown, lim: unknown, acc: unknown): unknown {
 }
 
 /**
- * Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
- * `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+ * Apply `"opt-size"` to cold acyclic setup functions (`ninst > 100` and either unreachable from any loop/cycle,
+ * or an acyclic giant straight-line initialization chain with `maxb >= 80` that would inflate single-frame Wasm locals).
  */
 // local
-function xaObjWcColdOptsizeFns(fns: unknown, acc: unknown): unknown {
+function xaObjWcStampCold(fns: unknown, ninstM: unknown, maxbM: unknown, lrM: unknown, peeled: unknown, hot: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
   } else {
     const fn = head(fns);
-    const blks = xaAirFnBlocks(fn);
-    const nb = xaAirVNblks(blks);
+    const fnm = al_str(xaAirFnName(fn));
     const at = xaAirFnAttrs(fn);
-    const st = (
-      (nb > 0n)
-        ? xaObjWcScanBlks(blks, 0n, nb, al_str(xaAirFnName(fn)), xaAirFnBlkidx(fn), 0n, null, null)
-        : [0n, null, null]
+    const ni = (ninstM.get(fnm) ?? null);
+    const mb = (maxbM.get(fnm) ?? null);
+    const straightInit = (
+      numberp(mb) &&
+      (al_bool((mb >= 80n)) && (al_bool((!lrM.has(fnm))) && al_bool(peeled.has(fnm))))
     );
     const coldBig = (
-      al_bool((nth(0n, st) > 100n)) &&
-      (
-        al_bool((!(al_truthy(nth(1n, st))))) &&
-        al_bool((!(al_truthy(xaAirVHasAttrP(at, "opt-size")))))
-      )
+      numberp(ni)
+        ? (
+          (ni > 100n)
+            ? (
+              al_truthy(((!hot.has(fnm)) ? true : straightInit))
+                ? al_bool((!(al_truthy(xaAirVHasAttrP(at, "opt-size")))))
+                : null
+            )
+            : null
+        )
+        : null
     );
     const nfn = (
       al_truthy(coldBig)
@@ -3310,7 +3444,7 @@ function xaObjWcColdOptsizeFns(fns: unknown, acc: unknown): unknown {
           xaAirFnRets(fn),
           xaAirFnEffects(fn),
           xaAirFnCaps(fn),
-          blks,
+          xaAirFnBlocks(fn),
           xaAirFnValtbl(fn),
           xaAirFnValord(fn),
           xaAirFnBlkidx(fn),
@@ -3318,26 +3452,35 @@ function xaObjWcColdOptsizeFns(fns: unknown, acc: unknown): unknown {
         )
         : fn
     );
-    return xaObjWcColdOptsizeFns(tail(fns), cons(nfn, acc));
+    return xaObjWcStampCold(tail(fns), ninstM, maxbM, lrM, peeled, hot, cons(nfn, acc));
   }
 }
 
 /**
- * Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
- * `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
- * applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+ * Stamp `"opt-size"` on large cold acyclic setup functions (`ninst > 100`, loop-unreachable or acyclic `maxb >= 80`
+ * straight-line init chains) so setup tables stay small and within 8 KiB compact-TC frames while hot kernels get `-O2`.
+ */
+// local
+function xaObjWcColdOptsizeFns(fns: unknown): unknown {
+  const fnSet = xaObjWcFnSet(fns, new Map());
+  const cg = xaObjWcBuildCg(fns, fnSet, new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
+  const peeled = xaObjWcKahn(xaObjWcZeroIndeg(fns, nth(3n, cg), null), nth(2n, cg), nth(3n, cg), new Map());
+  const seed = xaObjWcSeedHot(fns, nth(4n, cg), peeled, new Map(), null);
+  const hot = xaObjWcHotBfs(tail(seed), nth(2n, cg), nth(5n, cg), nth(6n, cg), null, head(seed));
+  return xaObjWcStampCold(fns, nth(0n, cg), nth(1n, cg), nth(4n, cg), peeled, hot, null);
+}
+
+/**
+ * Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact compute modules (`<= 2500` AIR-H insts)
+ * get full `-O2` AIR-H/AIR-L optimization (with `"opt-size"` only on cold loop-unreachable setup functions), while
+ * larger modules (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size and 24 KiB embedded stacks in budget.
  */
 export function xaObjWasmCompactO2Mod(mod: unknown): unknown {
   const fns = xaAirModFuncs(mod);
   if ((xaObjWcModInsts(fns, 2500n, 0n) > 2500n)) {
     return xaObjAddFnAttrMod(mod, "wasm-compact");
   } else {
-    return xaAirMkMod(
-      xaAirModName(mod),
-      xaAirModData(mod),
-      xaObjWcColdOptsizeFns(fns, null),
-      xaAirModAttrs(mod)
-    );
+    return xaAirMkMod(xaAirModName(mod), xaAirModData(mod), xaObjWcColdOptsizeFns(fns), xaAirModAttrs(mod));
   }
 }
 

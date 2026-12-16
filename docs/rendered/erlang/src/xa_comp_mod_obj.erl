@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 218 fns, 0 structs | 22 effectful]
+% [Alien pure view (erlang) | 229 fns, 0 structs | 22 effectful]
 -module(alien_mod).
 -export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_extra_roots_opts/4, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_a64_label_set/2, xa_obj_init_rt_roots_for/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns_td_ir/8, xa_obj_x64_compile_rt_td/6, xa_obj_flatten_irs_rev/2, xa_obj_align_uirs_if/5, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_for/4, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/8, xa_obj_a64_ir_uses_bl_p/2, xa_obj_a64_emit_tramps_indexed_loop/10, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_indexed_size/10, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps_shaken/8, xa_obj_a64_rt_tramps_opts/5, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_x64_exp_tramps_ro/9, xa_obj_finish_x64/12, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/13, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/14, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod_fpc/13, xa_obj_wasm_compact_o2_mod/1, xa_obj_wasm_no_simd_p/1, xa_obj_wasm_compact_p/1, xa_obj_add_fn_attr_mod/2, xa_obj_add_fn_attr_fns/3, xa_obj_no_loop_vec_mod/1, xa_obj_no_loop_vec_fns/2, xa_obj_finish_isa/9, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj_opts_ir/17, xa_compile_air_obj_opts_ir_fpc/18, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_cli_verify_ir_p/0, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_cli_wasm_pages/2, xa_obj_cli_wasm_stack_kib/2, xa_obj_cli_wasm_opt/3, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_tgt_with_tc_r15/1, xa_tgt_with_win64_leaf_tier2/1, xa_tgt_with_leaf_force_loopraw/1, xa_obj_cli_hosted_defaults/0, xa_compile_air_obj_cli_opts/1, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_expand_module_private_macros_source/1]).
 
@@ -3938,124 +3938,140 @@ xa_obj_prep_lmod_fpc(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contrac
     Cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(Lmod), Cmod0b),
     [Cmod0p, Lmod, TopFn, FnLblMap, DataMap, Exps, Exts].
 
-%% True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+%% Build an O(1) lookup set of lowercase user function names in `fns`.
 % local
-xa_obj_wc_app_call_p(Cn) ->
-    case is_list(Cn) of
-        true ->
-            case string_eq_at(Cn, 0, "rt_b_map_") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case string_eq_at(Cn, 0, "rt_b_str") of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            case string_eq_at(Cn, 0, "rt_b_format") of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                _ ->
-                                    case string_eq_at(Cn, 0, "rt_b_parse_") of
-                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                        _ ->
-                                            case string_eq_at(Cn, 0, "rt_b_pvec_") of
-                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                                                _ ->
-                                                    case string_eq_at(Cn, 0, "rt_b_bytes_") of
-                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-                                                        _ ->
-                                                            case string_eq_at(Cn, 0, "rt_b_print") of
-                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                                                _ ->
-                                                                    case string_eq_at(Cn, 0, "rt_b_hash_") of
-                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
-                                                                        _ ->
-                                                                            case string_eq_at(Cn, 0, "rt_b_sort") of
-                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
-                                                                                _ ->
-                                                                                    case string_eq_at(Cn, 0, "rt_b_read_") of
-                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
-                                                                                        _ ->
-                                                                                            case string_eq_at(Cn, 0, "rt_b_write_") of
-                                                                                                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
-                                                                                                _ ->
-                                                                                                    case string_eq_at(Cn, 0, "rt_b_file_") of
-                                                                                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
-                                                                                                        _ ->
-                                                                                                            case string_eq_at(Cn, 0, "rt_b_json_") of
-                                                                                                                AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
-                                                                                                                _ ->
-                                                                                                                    string_eq_at(Cn, 0, "rt_strbuf_")
-                                                                                                            end
-                                                                                                    end
-                                                                                            end
-                                                                                    end
-                                                                            end
-                                                                    end
-                                                            end
-                                                    end
-                                            end
-                                    end
-                            end
-                    end
-            end;
-        false -> nil
+xa_obj_wc_fn_set(Fns, M) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> M;
+        false -> xa_obj_wc_fn_set(al_cdr(Fns), al_put(M, al_str(xa_air_fn_name(al_car(Fns))), true))
     end.
 
-%% Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+%% Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`.
 % local
-xa_obj_wc_scan_insts(Insts, I, N, Fnm, RecP, AppP) ->
+xa_obj_wc_add_callee(Cn, Fnm, FnSet, Cmap, Cs) ->
+    case (is_list(Cn) andalso
+        (not (Cn =:= Fnm)) andalso
+        maps:is_key(Cn, FnSet) andalso
+        (not maps:is_key(Cn, Cmap))) of
+        true -> [al_put(Cmap, Cn, true) | al_cons(Cn, Cs)];
+        false -> al_cons(Cmap, Cs)
+    end.
+
+%% True when runtime callee `cn` invokes a user closure indirectly (dynamic call/apply or HOF).
+% local
+xa_obj_wc_rt_hof_p(Cn) ->
+    (is_list(Cn) andalso
+        ((Cn =:= "rt_b_funcall") orelse
+            (Cn =:= "rt_b_apply") orelse
+            (Cn =:= "rt_apply") orelse
+            (Cn =:= "rt_b_sort") orelse
+            (Cn =:= "rt_b_map_fold") orelse
+            (Cn =:= "rt_b_pvec_fold") orelse
+            (Cn =:= "rt_b_xa_try") orelse
+            (Cn =:= "rt_b_pmap") orelse
+            (Cn =:= "rt_b_pmap_vec") orelse
+            (Cn =:= "rt_b_pfold"))).
+
+%% Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
+% local
+xa_obj_wc_scan_insts(Insts, I, N, Fnm, FnSet, LrP, CcP, Cmap, Cs, CloM) ->
     case (I >= N) of
-        true -> al_cons(RecP, AppP);
+        true -> [LrP, CcP, Cmap, Cs, CloM];
         false ->
             Ins = xa_air_v_inst_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
             Args = xa_air_inst_args(Ins),
-            Cn = case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt") orelse (Op =:= "h.call")) of
-                true -> xa_air_v_callee_name(Args);
-                false -> nil
-            end,
-            xa_obj_wc_scan_insts(
-                Insts,
-                al_wrap((I + 1)),
-                N,
-                Fnm,
-                case RecP of
-                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                    _ ->
-                        (is_list(Cn) andalso (Cn =:= Fnm))
-                end,
-                case AppP of
-                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                    _ ->
-                        xa_obj_wc_app_call_p(Cn)
+            case ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "h.call")) of
+                true -> Cn = xa_air_v_callee_name(Args),
+                SelfP = (is_list(Cn) andalso (Cn =:= Fnm)),
+                E = xa_obj_wc_add_callee(Cn, Fnm, FnSet, Cmap, Cs),
+                xa_obj_wc_scan_insts(
+                    Insts,
+                    al_wrap((I + 1)),
+                    N,
+                    Fnm,
+                    FnSet,
+                    case LrP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> SelfP end,
+                    CcP,
+                    al_car(E),
+                    al_cdr(E),
+                    CloM
+                );
+                false -> case (Op =:= "h.clo.new") of
+                    true -> Cn_1 = xa_air_v_callee_name(Args),
+                    Ok = (is_list(Cn_1) andalso
+                        (not al_truthy(xa_air_v_clo_builtin_name_p(Cn_1))) andalso
+                        maps:is_key(Cn_1, FnSet)),
+                    Cm2 = case al_truthy(Ok) of
+                        true -> al_put(CloM, Cn_1, true);
+                        false -> CloM
+                    end,
+                    E_1 = case al_truthy(Ok) of
+                        true -> xa_obj_wc_add_callee(Cn_1, Fnm, FnSet, Cmap, Cs);
+                        false -> al_cons(Cmap, Cs)
+                    end,
+                    xa_obj_wc_scan_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Fnm,
+                        FnSet,
+                        LrP,
+                        CcP,
+                        al_car(E_1),
+                        al_cdr(E_1),
+                        Cm2
+                    );
+                    false -> case ((Op =:= "call.clo") orelse
+                        (Op =:= "h.call.clo") orelse
+                        ((Op =:= "call.rt") andalso al_truthy(xa_obj_wc_rt_hof_p(xa_air_v_callee_name(Args))))) of
+                        true -> xa_obj_wc_scan_insts(Insts, al_wrap((I + 1)), N, Fnm, FnSet, LrP, true, Cmap, Cs, CloM);
+                        false -> xa_obj_wc_scan_insts(Insts, al_wrap((I + 1)), N, Fnm, FnSet, LrP, CcP, Cmap, Cs, CloM)
+                    end
                 end
-            )
+            end
     end.
 
-%% True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+%% True when any decoded CFG terminator edge `(bid args catch-p)` targets block index `<= bi` (loop back-edge).
 % local
-xa_obj_wc_back_edge_p(Xs, Bi, Blkidx) ->
-    case (Xs =:= nil orelse Xs =:= []) of
+xa_obj_wc_back_edge_p(Edges, Bi) ->
+    case (Edges =:= nil orelse Edges =:= []) of
         true -> nil;
-        false -> case (al_pairp(al_car(Xs)) andalso
-            (xa_air_v_op_tag(al_car(Xs)) =:= lbl) andalso
-            al_truthy(begin
-                Ti = maps:get(xa_air_v_op_arg1(al_car(Xs)), Blkidx, nil),
-                (is_number(Ti) andalso (Ti =< Bi))
-            end)) of
+        false -> case al_truthy(begin
+            Ti = al_car(al_car(Edges)),
+            (is_number(Ti) andalso (Ti =< Bi))
+        end) of
             true -> true;
-            false -> xa_obj_wc_back_edge_p(al_cdr(Xs), Bi, Blkidx)
+            false -> xa_obj_wc_back_edge_p(al_cdr(Edges), Bi)
         end
     end.
 
-%% Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+%% Scan AIR-H blocks `bi..nb-1`, returning `(list ninst maxb lr-p clo-call-p callees clo-m)`.
 % local
-xa_obj_wc_scan_blks(Blks, Bi, Nb, Fnm, Blkidx, Ninst, LrP, AppP) ->
+xa_obj_wc_scan_blks(Blks, Bi, Nb, Fnm, Blkidx, FnSet, Ninst, Maxb, LrP, CcP, Cmap, Cs, CloM) ->
     case (Bi >= Nb) of
-        true -> [Ninst, LrP, AppP];
+        true -> [Ninst, Maxb, LrP, CcP, Cs, CloM];
         false ->
             B = xa_air_v_blk_at(Blks, Bi),
             Is = xa_air_blk_insts(B),
             Ni = xa_air_v_ninsts(Is),
-            Ir = xa_obj_wc_scan_insts(Is, 0, Ni, Fnm, LrP, AppP),
+            Mb1 = case (Ni > Maxb) of
+                true -> Ni;
+                false -> Maxb
+            end,
+            LhP = xa_air_v_has_attr_p(xa_air_blk_attrs(B), "loop-header"),
+            Ir = xa_obj_wc_scan_insts(
+                Is,
+                0,
+                Ni,
+                Fnm,
+                FnSet,
+                case LrP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> LhP end,
+                CcP,
+                Cmap,
+                Cs,
+                CloM
+            ),
             Tm = xa_air_blk_term(B),
             Top = case (Tm =:= nil orelse Tm =:= []) of
                 true -> "";
@@ -4065,25 +4081,204 @@ xa_obj_wc_scan_blks(Blks, Bi, Nb, Fnm, Blkidx, Ninst, LrP, AppP) ->
                 true -> nil;
                 false -> xa_air_term_args(Tm)
             end,
-            Tcn = case ((Top =:= "tailcall") orelse (Top =:= "tailcall.u") orelse (Top =:= "tailcall.rt")) of
+            BeP = case (not (Tm =:= nil orelse Tm =:= [])) of
+                true ->
+                    xa_obj_wc_back_edge_p(xa_air_v_term_edges_loop(Ta, Blkidx, nil), Bi);
+                false -> nil
+            end,
+            Tcn = case ((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) of
                 true -> xa_air_v_callee_name(Ta);
                 false -> nil
             end,
-            Lr1 = case al_car(Ir) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            Lr1 = case al_nth(0, Ir) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case (is_list(Tcn) andalso (Tcn =:= Fnm)) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    case BeP of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            xa_obj_wc_back_edge_p(Ta, Bi, Blkidx)
+                            (is_list(Tcn) andalso (Tcn =:= Fnm))
                     end
             end,
-            Ap1 = case al_cdr(Ir) of
-                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+            Cc1 = case al_nth(1, Ir) of
+                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                 _ ->
-                    xa_obj_wc_app_call_p(Tcn)
+                    case (Top =:= "tailcall.clo") of
+                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                        _ ->
+                            case (Top =:= "tailcall.rt") of
+                                true ->
+                                    xa_obj_wc_rt_hof_p(xa_air_v_callee_name(Ta));
+                                false -> nil
+                            end
+                    end
             end,
-            xa_obj_wc_scan_blks(Blks, al_wrap((Bi + 1)), Nb, Fnm, Blkidx, al_wrap((Ninst + Ni)), Lr1, Ap1)
+            E = xa_obj_wc_add_callee(Tcn, Fnm, FnSet, al_nth(2, Ir), al_nth(3, Ir)),
+            xa_obj_wc_scan_blks(
+                Blks,
+                al_wrap((Bi + 1)),
+                Nb,
+                Fnm,
+                Blkidx,
+                FnSet,
+                al_wrap((Ninst + Ni)),
+                Mb1,
+                Lr1,
+                Cc1,
+                al_car(E),
+                al_cdr(E),
+                al_nth(4, Ir)
+            )
+    end.
+
+%% Increment call-graph indegree for each target in `cs`.
+% local
+xa_obj_wc_inc_indeg(Cs, Indeg) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> Indeg;
+        false ->
+            W = al_car(Cs),
+            D = maps:get(W, Indeg, nil),
+            xa_obj_wc_inc_indeg(
+                al_cdr(Cs),
+                al_put(Indeg, W, case (D =:= nil orelse D =:= []) of
+                    true -> 1;
+                    false -> al_wrap((D + 1))
+                end)
+            )
+    end.
+
+%% Build O(I + E) per-function instruction/max-block counts, call graph, indegrees, loop/closure flags, and closure targets.
+% local
+xa_obj_wc_build_cg(Fns, FnSet, NinstM, MaxbM, AdjM, IndegM, LrM, CcM, CloM) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> [NinstM, MaxbM, AdjM, IndegM, LrM, CcM, CloM];
+        false ->
+            Fn = al_car(Fns),
+            Fnm = al_str(xa_air_fn_name(Fn)),
+            Blks = xa_air_fn_blocks(Fn),
+            Nb = xa_air_v_nblks(Blks),
+            St = case (Nb > 0) of
+                true -> xa_obj_wc_scan_blks(Blks, 0, Nb, Fnm, xa_air_fn_blkidx(Fn), FnSet, 0, 0, nil, nil, #{}, nil, CloM);
+                false -> [0, 0, nil, nil, nil, CloM]
+            end,
+            Cs = al_nth(4, St),
+            xa_obj_wc_build_cg(
+                al_cdr(Fns),
+                FnSet,
+                al_put(NinstM, Fnm, al_nth(0, St)),
+                al_put(MaxbM, Fnm, al_nth(1, St)),
+                al_put(AdjM, Fnm, Cs),
+                xa_obj_wc_inc_indeg(Cs, IndegM),
+                case al_truthy(al_nth(2, St)) of
+                    true -> al_put(LrM, Fnm, true);
+                    false -> LrM
+                end,
+                case al_truthy(al_nth(3, St)) of
+                    true -> al_put(CcM, Fnm, true);
+                    false -> CcM
+                end,
+                al_nth(5, St)
+            )
+    end.
+
+%% Collect all function names with indegree 0 as the initial Kahn topological-peel queue.
+% local
+xa_obj_wc_zero_indeg(Fns, Indeg, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false ->
+            Fnm = al_str(xa_air_fn_name(al_car(Fns))),
+            D = maps:get(Fnm, Indeg, nil),
+            xa_obj_wc_zero_indeg(
+                al_cdr(Fns),
+                Indeg,
+                case ((D =:= nil orelse D =:= []) orelse (D =:= 0)) of
+                    true -> al_cons(Fnm, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Decrement indegrees of neighbors `cs` during Kahn peel, pushing newly zero-indegree nodes onto `q`.
+% local
+xa_obj_wc_kahn_step(Cs, Indeg, Q) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> al_cons(Indeg, Q);
+        false ->
+            W = al_car(Cs),
+            D0 = maps:get(W, Indeg, nil),
+            D = case is_number(D0) of
+                true -> al_wrap((D0 - 1));
+                false -> 0
+            end,
+            xa_obj_wc_kahn_step(
+                al_cdr(Cs),
+                al_put(Indeg, W, D),
+                case (D =:= 0) of
+                    true -> al_cons(W, Q);
+                    false -> Q
+                end
+            )
+    end.
+
+%% O(V + E) Kahn peel: every node absent from the returned `peeled` map belongs to or is reachable from a cycle.
+% local
+xa_obj_wc_kahn(Q, AdjM, Indeg, Peeled) ->
+    case (Q =:= nil orelse Q =:= []) of
+        true -> Peeled;
+        false ->
+            U = al_car(Q),
+            St = xa_obj_wc_kahn_step(maps:get(U, AdjM, nil), Indeg, al_cdr(Q)),
+            xa_obj_wc_kahn(al_cdr(St), AdjM, al_car(St), al_put(Peeled, U, true))
+    end.
+
+%% Enqueue all unvisited names in `ns` into `(cons hot wl)`.
+% local
+xa_obj_wc_enq(Ns, Hot, Wl) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> al_cons(Hot, Wl);
+        false ->
+            W = al_car(Ns),
+            case maps:is_key(W, Hot) of
+                true -> xa_obj_wc_enq(al_cdr(Ns), Hot, Wl);
+                false -> xa_obj_wc_enq(al_cdr(Ns), al_put(Hot, W, true), al_cons(W, Wl))
+            end
+    end.
+
+%% Seed initial hot map and BFS worklist with every looping, self-recursive, or mutual-cycle-reachable function.
+% local
+xa_obj_wc_seed_hot(Fns, LrM, Peeled, Hot, Wl) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> al_cons(Hot, Wl);
+        false ->
+            Fnm = al_str(xa_air_fn_name(al_car(Fns))),
+            case (maps:is_key(Fnm, LrM) orelse (not maps:is_key(Fnm, Peeled))) of
+                true -> xa_obj_wc_seed_hot(al_cdr(Fns), LrM, Peeled, al_put(Hot, Fnm, true), al_cons(Fnm, Wl));
+                false -> xa_obj_wc_seed_hot(al_cdr(Fns), LrM, Peeled, Hot, Wl)
+            end
+    end.
+
+%% O(V + E) call-graph BFS propagating hotness from loops/cycles to all reachable callees (and closures on `call.clo`).
+% local
+xa_obj_wc_hot_bfs(Wl, AdjM, CcM, CloM, CloDone, Hot) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Hot;
+        false ->
+            U = al_car(Wl),
+            R1 = xa_obj_wc_enq(maps:get(U, AdjM, nil), Hot, al_cdr(Wl)),
+            NeedClo = ((not al_truthy(CloDone)) andalso maps:is_key(U, CcM)),
+            R2 = case al_truthy(NeedClo) of
+                true -> xa_obj_wc_enq(maps:keys(CloM), al_car(R1), al_cdr(R1));
+                false -> R1
+            end,
+            xa_obj_wc_hot_bfs(
+                al_cdr(R2),
+                AdjM,
+                CcM,
+                CloM,
+                case CloDone of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> NeedClo end,
+                al_car(R2)
+            )
     end.
 
 %% Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
@@ -4109,24 +4304,35 @@ xa_obj_wc_mod_insts(Fns, Lim, Acc) ->
         xa_obj_wc_mod_insts(al_cdr(Fns), Lim, xa_obj_wc_count_blks(Blks, 0, xa_air_v_nblks(Blks), Acc))
     end.
 
-%% Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
-%% `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+%% Apply `"opt-size"` to cold acyclic setup functions (`ninst > 100` and either unreachable from any loop/cycle,
+%% or an acyclic giant straight-line initialization chain with `maxb >= 80` that would inflate single-frame Wasm locals).
 % local
-xa_obj_wc_cold_optsize_fns(Fns, Acc) ->
+xa_obj_wc_stamp_cold(Fns, NinstM, MaxbM, LrM, Peeled, Hot, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Fn = al_car(Fns),
-            Blks = xa_air_fn_blocks(Fn),
-            Nb = xa_air_v_nblks(Blks),
+            Fnm = al_str(xa_air_fn_name(Fn)),
             At = xa_air_fn_attrs(Fn),
-            St = case (Nb > 0) of
-                true -> xa_obj_wc_scan_blks(Blks, 0, Nb, al_str(xa_air_fn_name(Fn)), xa_air_fn_blkidx(Fn), 0, nil, nil);
-                false -> [0, nil, nil]
+            Ni = maps:get(Fnm, NinstM, nil),
+            Mb = maps:get(Fnm, MaxbM, nil),
+            StraightInit = (is_number(Mb) andalso
+                (Mb >= 80) andalso
+                (not maps:is_key(Fnm, LrM)) andalso
+                maps:is_key(Fnm, Peeled)),
+            ColdBig = case is_number(Ni) of
+                true ->
+                    case (Ni > 100) of
+                        true ->
+                            case ((not maps:is_key(Fnm, Hot)) orelse al_truthy(StraightInit)) of
+                                true ->
+                                    (not al_truthy(xa_air_v_has_attr_p(At, "opt-size")));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
             end,
-            ColdBig = ((al_nth(0, St) > 100) andalso
-                (not al_truthy(al_nth(1, St))) andalso
-                (not al_truthy(xa_air_v_has_attr_p(At, "opt-size")))),
             Nfn = case al_truthy(ColdBig) of
                 true ->
                     xa_air_mk_fn(
@@ -4135,7 +4341,7 @@ xa_obj_wc_cold_optsize_fns(Fns, Acc) ->
                         xa_air_fn_rets(Fn),
                         xa_air_fn_effects(Fn),
                         xa_air_fn_caps(Fn),
-                        Blks,
+                        xa_air_fn_blocks(Fn),
                         xa_air_fn_valtbl(Fn),
                         xa_air_fn_valord(Fn),
                         xa_air_fn_blkidx(Fn),
@@ -4143,12 +4349,23 @@ xa_obj_wc_cold_optsize_fns(Fns, Acc) ->
                     );
                 false -> Fn
             end,
-            xa_obj_wc_cold_optsize_fns(al_cdr(Fns), al_cons(Nfn, Acc))
+            xa_obj_wc_stamp_cold(al_cdr(Fns), NinstM, MaxbM, LrM, Peeled, Hot, al_cons(Nfn, Acc))
     end.
 
-%% Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
-%% `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
-%% applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+%% Stamp `"opt-size"` on large cold acyclic setup functions (`ninst > 100`, loop-unreachable or acyclic `maxb >= 80`
+%% straight-line init chains) so setup tables stay small and within 8 KiB compact-TC frames while hot kernels get `-O2`.
+% local
+xa_obj_wc_cold_optsize_fns(Fns) ->
+    FnSet = xa_obj_wc_fn_set(Fns, #{}),
+    Cg = xa_obj_wc_build_cg(Fns, FnSet, #{}, #{}, #{}, #{}, #{}, #{}, #{}),
+    Peeled = xa_obj_wc_kahn(xa_obj_wc_zero_indeg(Fns, al_nth(3, Cg), nil), al_nth(2, Cg), al_nth(3, Cg), #{}),
+    Seed = xa_obj_wc_seed_hot(Fns, al_nth(4, Cg), Peeled, #{}, nil),
+    Hot = xa_obj_wc_hot_bfs(al_cdr(Seed), al_nth(2, Cg), al_nth(5, Cg), al_nth(6, Cg), nil, al_car(Seed)),
+    xa_obj_wc_stamp_cold(Fns, al_nth(0, Cg), al_nth(1, Cg), al_nth(4, Cg), Peeled, Hot, nil).
+
+%% Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact compute modules (`<= 2500` AIR-H insts)
+%% get full `-O2` AIR-H/AIR-L optimization (with `"opt-size"` only on cold loop-unreachable setup functions), while
+%% larger modules (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size and 24 KiB embedded stacks in budget.
 xa_obj_wasm_compact_o2_mod(Mod) ->
     Fns = xa_air_mod_funcs(Mod),
     case (xa_obj_wc_mod_insts(Fns, 2500, 0) > 2500) of
@@ -4157,7 +4374,7 @@ xa_obj_wasm_compact_o2_mod(Mod) ->
             xa_air_mk_mod(
                 xa_air_mod_name(Mod),
                 xa_air_mod_data(Mod),
-                xa_obj_wc_cold_optsize_fns(Fns, nil),
+                xa_obj_wc_cold_optsize_fns(Fns),
                 xa_air_mod_attrs(Mod)
             )
     end.

@@ -5388,10 +5388,26 @@ private fun xaBeWasmVCountVals(ks: Any?, vt: Any?, n: Any?): Any? {
 }
 
 // Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
-private fun xaBeWasmVShadowOne(f: Any?, maxSlots: Any?, availBytes: Any?, mc: Any?): Any? {
-    val vt = xaAirFnValtbl(f)
+fun xaBeWasmVShadowOne(f: Any?, maxSlots: Any?, availBytes: Any?, mc: Any?): Any? {
+    val ns = (mc != null && (xaBeWasmO(mc, "no-simd")) != null)
+    val f0 = run {
+        when {
+            mc == null -> {
+                f
+            }
+            ns != null -> {
+                xaAirOptLvAvx2StripFn(f)
+            }
+            else -> {
+                xaBeWasmW256Fn(f, mc)
+            }
+        }
+    }
+    val f1 = if (ns != null) xaBeWasmNosimdFn(f0) else f0
+    val f2 = xaBeWasmPruneFn(f1)
+    val vt = xaAirFnValtbl(f2)
     val nv = xaBeWasmVCountVals(mapKeys(vt), vt, 0L)
-    val blks = xaAirFnBlocks(f)
+    val blks = xaAirFnBlocks(f2)
     val nb = xaAirVNblks(blks)
     val nogc = run {
         if (mc == null) {
@@ -5406,9 +5422,9 @@ private fun xaBeWasmVShadowOne(f: Any?, maxSlots: Any?, availBytes: Any?, mc: An
         }
     }
     val fnRes = run {
-        val info = if (mc == null || mc["fns"] == null) null else xaBeWasmFnInfo(xaAirFnName(f), mc)
+        val info = if (mc == null || mc["fns"] == null) null else xaBeWasmFnInfo(xaAirFnName(f2), mc)
         if (info == null) {
-            xaBeWasmResVts(xaAirFnRets(f))
+            xaBeWasmResVts(xaAirFnRets(f2))
         } else {
             xaBeWasmInfoRvts(info)
         }
@@ -5417,43 +5433,76 @@ private fun xaBeWasmVShadowOne(f: Any?, maxSlots: Any?, availBytes: Any?, mc: An
     val s = if (scan == null) 0L else nth(0L, scan)
     val r = if (scan == null) 0L else nth(1L, scan)
     val hasCall = if (scan == null) null else nth(4L, scan)
-    val nat = run {
+    val fps = xaAirFnParams(f2)
+    val np = xaListLen(fps)
+    val np3 = 3L * np
+    val al = run {
         if (!(hasCall != null)) {
-            0L
+            null
         } else {
-            val fps = xaAirFnParams(f)
-            val np = xaListLen(fps)
             val eps = if (nb > 0L) xaAirBlkParams(xaAirVBlkAt(blks, 0L)) else null
             val sp = xaBeWasmSeedParams(fps, eps, 0L, emptyMap(), emptyMap())
-            val al = xaBeWasmAssignLocals(blks, 0L, nb, sp.first, sp.second, np, null)
-            val ntemp = run {
-                if ((xaBeWasmHasV128LocalP(nth(3L, al))) != null ||
-                    (xaBeWasmFnHasSdotP(blks, 0L, nb)) != null ||
-                    (xaBeWasmFnHasF64LoadxP(blks, 0L, nb)) != null) {
-                    21L
-                } else {
-                    17L
-                }
-            }
-            xaBeWasmNativeReserve(np + (ntemp + xaListLen(nth(3L, al))))
+            xaBeWasmAssignLocals(blks, 0L, nb, sp.first, sp.second, np, null)
         }
     }
-    val rb = xaBeWasmAlign(r, 16L) + nat
-    val worstTot = (8L * ((nv + s) + 2L)) + rb
+    val ntemp = run {
+        when {
+            al == null -> {
+                0L
+            }
+            ((xaBeWasmHasV128LocalP(nth(3L, al))) != null ||
+                (xaBeWasmFnHasSdotP(blks, 0L, nb)) != null ||
+                (xaBeWasmFnHasF64LoadxP(blks, 0L, nb)) != null) -> {
+                21L
+            }
+            else -> {
+                17L
+            }
+        }
+    }
+    val nlocRaw = if (al == null) 0L else xaListLen(nth(3L, al))
+    val nat = if (!(hasCall != null)) 0L else xaBeWasmNativeReserve(np3 + (ntemp + nlocRaw))
+    val rAl = xaBeWasmAlign(r, 16L)
+    val ssp384P = (hasCall != null &&
+        s == 0L &&
+        r == 0L &&
+        mc != null &&
+        mc["fns"] != null &&
+        run {
+            val ng = xaAirVHasAttrP(xaAirFnAttrs(f2), "noguard")
+            ((xaBeWasmFnInfo(if (ng != null) "__wasm_pro_ssp384_ng" else "__wasm_pro_ssp384", mc)) != null &&
+                (xaBeWasmFnInfo("__wasm_epi_ssp384", mc)) != null)
+        })
+    val worstTot0 = (8L * ((nv + s) + 2L)) + (rAl + nat)
+    val worstTot = if (ssp384P != null && worstTot0 < 384L) 384L else worstTot0
     if (nv <= maxSlots && (availBytes <= 0L || worstTot <= availBytes)) {
         return null
     } else {
         val cfg = xaBeWasmCfgInfo(blks, vt)
         val livein = xaBeWasmLiveFix(nth(2L, cfg), emptyMap(), nb)
         val across = xaBeWasmAcrossAll(blks, nth(2L, cfg), livein, 0L, nb, vt, nogc, emptyMap())
-        val k = (xaBeWasmAssignSlots(mapKeys(across), across, emptyMap(), 0L)).second
-        val tot = (8L * ((k + s) + 2L)) + rb
+        val sl = xaBeWasmAssignSlots(mapKeys(across), across, emptyMap(), 0L)
+        val k = sl.second
+        val natEst = run {
+            if (!(hasCall != null)) {
+                0L
+            } else {
+                val kc = (xaBeWasmKconstMap(blks, nb, nth(1L, al), null)).first
+                val __th_1 = xaBeWasmBuildTrees(blks, nb, kc, emptyMap(), sl.first)
+                val __th_2 = xaBeWasmEstNlocals(nlocRaw, kc, emptyMap(), __th_1)
+                val __th_3 = ntemp + __th_2
+                val __th_4 = np3 + __th_3
+                xaBeWasmNativeReserve(__th_4)
+            }
+        }
+        val tot0 = (8L * ((k + s) + 2L)) + (rAl + natEst)
+        val tot = if (ssp384P != null && k == 0L && tot0 < 384L) 384L else tot0
         when {
             k > maxSlots -> {
-                return "function " + xaAirFnName(f).toString() + " requires " + k.toString() + " shadow slots exceeding target cap " + maxSlots.toString()
+                return "function " + xaAirFnName(f2).toString() + " requires " + k.toString() + " shadow slots exceeding target cap " + maxSlots.toString()
             }
             (availBytes > 0L && tot > availBytes) -> {
-                return "function " + xaAirFnName(f).toString() + " requires " + tot.toString() + " shadow-frame bytes exceeding target cap " + availBytes.toString()
+                return "function " + xaAirFnName(f2).toString() + " requires " + tot.toString() + " shadow-frame bytes exceeding target cap " + availBytes.toString()
             }
             else -> {
                 return null

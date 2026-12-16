@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 220 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 221 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -538,7 +538,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 [[nodiscard]] AlVal xa_air_ipa_insts_clo_new_p(auto insts, int64_t i, int64_t n);
 [[nodiscard]] AlVal xa_air_opt_h_inline_insts_site_p(auto insts, int64_t i, int64_t n, auto cand_map, auto self);
-[[nodiscard]] AlVal xa_air_opt_par_any_loop_opt_p(auto fns);
 [[nodiscard]] AlVal xa_air_ipa_fix_op_p(auto opnd, auto blks, auto vt, auto inc_m, int64_t fuel);
 
 /// True when `fn` carries the `-O2` `loop-opt` attribute.
@@ -2009,10 +2008,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
+/// True when any function in `fns` is `-O2` (`loop-opt`) without `"opt-size"` or `"wasm-compact"`.
+// local
+[[nodiscard]] AlVal xa_air_ipa_any_hot_loop_opt_p(auto fns) {
+  if (al_is_null(fns)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto at = xa_air_fn_attrs(al_head(fns));
+    return al_and(
+      xa_air_v_has_attr_p(at, "loop-opt"),
+      [&]() -> AlVal {
+        return ((!(al_truthy(xa_air_v_has_attr_p(at, "opt-size")))) &&
+          (!(al_truthy(xa_air_v_has_attr_p(at, "wasm-compact")))));
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xa_air_ipa_any_hot_loop_opt_p(al_tail(fns));
+  }
+}
+
+/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
 [[nodiscard]] AlVal xa_air_ipa_hof_caller(auto fn, auto st) {
   if ((!al_truthy(xa_air_ipa_loop_opt_p(fn))) ||
     al_truthy(xa_air_ipa_top_init_p(fn)) ||
+    al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")) ||
     (!(al_truthy(xa_air_ipa_blks_clo_new_p(
       xa_air_fn_blocks(fn),
       int64_t{0},
@@ -2066,10 +2087,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 [[nodiscard]] AlVal xa_air_ipa_spec_hof(auto funcs, [[maybe_unused]] auto data_kinds) {
-  if ((!al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))) ||
-    (al_is_pair(funcs) &&
-      (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_head(funcs)), "opt-size")) ||
-        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(al_head(funcs)), "wasm-compact"))))) {
+  if (!al_truthy(xa_air_ipa_any_hot_loop_opt_p(funcs))) {
     return funcs;
   } else {
     const auto fm = xa_air_sroa_fn_map(funcs, AlMap{});

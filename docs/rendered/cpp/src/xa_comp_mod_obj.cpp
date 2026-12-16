@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 218 fns, 0 structs | 22 effectful]
+// [Alien pure view (cpp) | 229 fns, 0 structs | 22 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4738,112 +4738,358 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_list(cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts);
 }
 
-/// True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+/// Build an O(1) lookup set of lowercase user function names in `fns`.
 // local
-[[nodiscard]] AlVal xa_obj_wc_app_call_p(auto cn) {
-  return al_and(
-    al_is_str(cn),
-    [&]() -> AlVal {
-      return (al_string_eq_at(cn, int64_t{0}, "rt_b_map_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_str") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_format") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_parse_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_pvec_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_bytes_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_print") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_hash_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_sort") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_read_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_write_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_file_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_b_json_") ||
-        al_string_eq_at(cn, int64_t{0}, "rt_strbuf_"));
-    }
-  );
+[[nodiscard]] AlVal xa_obj_wc_fn_set(auto fns, auto m) {
+  if (al_is_null(fns)) {
+    return m;
+  } else {
+    return xa_obj_wc_fn_set(al_tail(fns), al_put(m, al_str(xa_air_fn_name(al_head(fns))), true));
+  }
 }
 
-/// Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+/// Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`.
 // local
-[[nodiscard]] AlVal xa_obj_wc_scan_insts(auto insts, auto i, auto n, auto fnm, auto rec_p, auto app_p) {
+[[nodiscard]] AlVal xa_obj_wc_add_callee(auto cn, auto fnm, auto fn_set, auto cmap, auto cs) {
+  if (al_is_str(cn) && (!(al_equal(cn, fnm))) && al_has(fn_set, cn) && (!(al_has(cmap, cn)))) {
+    return al_cons(al_put(cmap, cn, true), al_cons(cn, cs));
+  } else {
+    return al_cons(cmap, cs);
+  }
+}
+
+/// True when runtime callee `cn` invokes a user closure indirectly (dynamic call/apply or HOF).
+// local
+[[nodiscard]] AlVal xa_obj_wc_rt_hof_p(auto cn) {
+  return (al_is_str(cn) &&
+    (al_equal(cn, "rt_b_funcall") ||
+      al_equal(cn, "rt_b_apply") ||
+      al_equal(cn, "rt_apply") ||
+      al_equal(cn, "rt_b_sort") ||
+      al_equal(cn, "rt_b_map_fold") ||
+      al_equal(cn, "rt_b_pvec_fold") ||
+      al_equal(cn, "rt_b_xa_try") ||
+      al_equal(cn, "rt_b_pmap") ||
+      al_equal(cn, "rt_b_pmap_vec") ||
+      al_equal(cn, "rt_b_pfold")));
+}
+
+/// Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
+// local
+[[nodiscard]] AlVal xa_obj_wc_scan_insts(auto insts, auto i, auto n, auto fnm, auto fn_set, auto lr_p, auto cc_p, auto cmap, auto cs, auto clo_m) {
   if (i >= n) {
-    return al_cons(rec_p, app_p);
+    return al_list(lr_p, cc_p, cmap, cs, clo_m);
   } else {
     const auto ins = xa_air_v_inst_at(insts, i);
     const auto op = al_str(xa_air_inst_op(ins));
     const auto args = xa_air_inst_args(ins);
-    const auto cn = [&]() -> AlVal {
-      if (al_equal(op, "call") ||
-        al_equal(op, "call.u") ||
-        al_equal(op, "call.rt") ||
-        al_equal(op, "h.call")) {
-        return xa_air_v_callee_name(args);
-      } else {
-        return nullptr;
-      }
-    }();
-    return xa_obj_wc_scan_insts(
-      insts,
-      al_fx_add(i, int64_t{1}),
-      n,
-      fnm,
-      al_or(rec_p, [&]() -> AlVal { return (al_is_str(cn) && al_equal(cn, fnm)); }),
-      al_or(app_p, [&]() -> AlVal { return xa_obj_wc_app_call_p(cn); })
-    );
+    if (al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "h.call")) {
+      const auto cn = xa_air_v_callee_name(args);
+      const auto self_p = (al_is_str(cn) && al_equal(cn, fnm));
+      const auto e = xa_obj_wc_add_callee(cn, fnm, fn_set, cmap, cs);
+      return xa_obj_wc_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        fnm,
+        fn_set,
+        al_or(lr_p, [&]() -> AlVal { return self_p; }),
+        cc_p,
+        al_head(e),
+        al_tail(e),
+        clo_m
+      );
+    } else if (al_equal(op, "h.clo.new")) {
+      const auto cn = xa_air_v_callee_name(args);
+      const auto ok = (al_is_str(cn) && (!al_truthy(xa_air_v_clo_builtin_name_p(cn))) && al_has(fn_set, cn));
+      const auto cm2 = al_if(al_truthy(ok), [&]() { return al_put(clo_m, cn, true); }, [&]() { return clo_m; });
+      const auto e = al_if(al_truthy(ok), [&]() { return xa_obj_wc_add_callee(cn, fnm, fn_set, cmap, cs); }, [&]() { return al_cons(cmap, cs); });
+      return xa_obj_wc_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        fnm,
+        fn_set,
+        lr_p,
+        cc_p,
+        al_head(e),
+        al_tail(e),
+        cm2
+      );
+    } else if (al_equal(op, "call.clo") ||
+      al_equal(op, "h.call.clo") ||
+      (al_equal(op, "call.rt") && al_truthy(xa_obj_wc_rt_hof_p(xa_air_v_callee_name(args))))) {
+      return xa_obj_wc_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        fnm,
+        fn_set,
+        lr_p,
+        true,
+        cmap,
+        cs,
+        clo_m
+      );
+    } else {
+      return xa_obj_wc_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        fnm,
+        fn_set,
+        lr_p,
+        cc_p,
+        cmap,
+        cs,
+        clo_m
+      );
+    }
   }
 }
 
-/// True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+/// True when any decoded CFG terminator edge `(bid args catch-p)` targets block index `<= bi` (loop back-edge).
 // local
-[[nodiscard]] AlVal xa_obj_wc_back_edge_p(auto xs, auto bi, auto blkidx) {
-  if (al_is_null(xs)) {
+[[nodiscard]] AlVal xa_obj_wc_back_edge_p(auto edges, auto bi) {
+  if (al_is_null(edges)) {
     return nullptr;
-  } else if (al_is_pair(al_head(xs)) &&
-    al_eq(xa_air_v_op_tag(al_head(xs)), al_sym("lbl")) &&
-    al_truthy([&]() -> AlVal {
-      const auto ti = al_get(blkidx, xa_air_v_op_arg1(al_head(xs)));
-      return (al_is_int(ti) && (ti <= bi));
-    }())) {
+  } else if (al_truthy([&]() -> AlVal {
+    const auto ti = al_head(al_head(edges));
+    return (al_is_int(ti) && (ti <= bi));
+  }())) {
     return true;
   } else {
-    return xa_obj_wc_back_edge_p(al_tail(xs), bi, blkidx);
+    return xa_obj_wc_back_edge_p(al_tail(edges), bi);
   }
 }
 
-/// Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+/// Scan AIR-H blocks `bi..nb-1`, returning `(list ninst maxb lr-p clo-call-p callees clo-m)`.
 // local
-[[nodiscard]] AlVal xa_obj_wc_scan_blks(auto blks, auto bi, auto nb, auto fnm, auto blkidx, auto ninst, auto lr_p, auto app_p) {
+[[nodiscard]] AlVal xa_obj_wc_scan_blks(auto blks, auto bi, auto nb, auto fnm, auto blkidx, auto fn_set, auto ninst, auto maxb, auto lr_p, auto cc_p, auto cmap, auto cs, auto clo_m) {
   if (bi >= nb) {
-    return al_list(ninst, lr_p, app_p);
+    return al_list(ninst, maxb, lr_p, cc_p, cs, clo_m);
   } else {
     const auto b = xa_air_v_blk_at(blks, bi);
     const auto is = xa_air_blk_insts(b);
     const auto ni = xa_air_v_ninsts(is);
-    const auto ir = xa_obj_wc_scan_insts(is, int64_t{0}, ni, fnm, lr_p, app_p);
+    const auto mb1 = al_if((ni > maxb), [&]() { return ni; }, [&]() { return maxb; });
+    const auto lh_p = xa_air_v_has_attr_p(xa_air_blk_attrs(b), "loop-header");
+    const auto ir = xa_obj_wc_scan_insts(
+      is,
+      int64_t{0},
+      ni,
+      fnm,
+      fn_set,
+      al_or(lr_p, [&]() -> AlVal { return lh_p; }),
+      cc_p,
+      cmap,
+      cs,
+      clo_m
+    );
     const auto tm = xa_air_blk_term(b);
     const auto top = al_if(al_is_null(tm), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tm)); });
     const auto ta = al_if(al_is_null(tm), [&]() { return nullptr; }, [&]() { return xa_air_term_args(tm); });
-    const auto tcn = al_if((al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt")), [&]() { return xa_air_v_callee_name(ta); }, [&]() { return nullptr; });
+    const auto be_p = al_and(
+      (!al_is_null(tm)),
+      [&]() -> AlVal {
+        return xa_obj_wc_back_edge_p(xa_air_v_term_edges_loop(ta, blkidx, nullptr), bi);
+      }
+    );
+    const auto tcn = al_if((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")), [&]() { return xa_air_v_callee_name(ta); }, [&]() { return nullptr; });
     const auto lr1 = al_or(
-      al_head(ir),
+      al_nth(int64_t{0}, ir),
+      [&]() -> AlVal {
+        return al_or(be_p, [&]() -> AlVal { return (al_is_str(tcn) && al_equal(tcn, fnm)); });
+      }
+    );
+    const auto cc1 = al_or(
+      al_nth(int64_t{1}, ir),
       [&]() -> AlVal {
         return al_or(
-          (al_is_str(tcn) && al_equal(tcn, fnm)),
+          al_equal(top, "tailcall.clo"),
           [&]() -> AlVal {
-            return xa_obj_wc_back_edge_p(ta, bi, blkidx);
+            return al_and(
+              al_equal(top, "tailcall.rt"),
+              [&]() -> AlVal {
+                return xa_obj_wc_rt_hof_p(xa_air_v_callee_name(ta));
+              }
+            );
           }
         );
       }
     );
-    const auto ap1 = al_or(al_tail(ir), [&]() -> AlVal { return xa_obj_wc_app_call_p(tcn); });
+    const auto e = xa_obj_wc_add_callee(tcn, fnm, fn_set, al_nth(int64_t{2}, ir), al_nth(int64_t{3}, ir));
     return xa_obj_wc_scan_blks(
       blks,
       al_fx_add(bi, int64_t{1}),
       nb,
       fnm,
       blkidx,
+      fn_set,
       al_fx_add(ninst, ni),
+      mb1,
       lr1,
-      ap1
+      cc1,
+      al_head(e),
+      al_tail(e),
+      al_nth(int64_t{4}, ir)
+    );
+  }
+}
+
+/// Increment call-graph indegree for each target in `cs`.
+// local
+[[nodiscard]] AlVal xa_obj_wc_inc_indeg(auto cs, auto indeg) {
+  if (al_is_null(cs)) {
+    return indeg;
+  } else {
+    const auto w = al_head(cs);
+    const auto d = al_get(indeg, w);
+    return xa_obj_wc_inc_indeg(
+      al_tail(cs),
+      al_put(indeg, w, al_if(al_is_null(d), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(d, int64_t{1}); }))
+    );
+  }
+}
+
+/// Build O(I + E) per-function instruction/max-block counts, call graph, indegrees, loop/closure flags, and closure targets.
+// local
+[[nodiscard]] AlVal xa_obj_wc_build_cg(auto fns, auto fn_set, auto ninst_m, auto maxb_m, auto adj_m, auto indeg_m, auto lr_m, auto cc_m, auto clo_m) {
+  if (al_is_null(fns)) {
+    return al_list(ninst_m, maxb_m, adj_m, indeg_m, lr_m, cc_m, clo_m);
+  } else {
+    const auto fn = al_head(fns);
+    const auto fnm = al_str(xa_air_fn_name(fn));
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nb = xa_air_v_nblks(blks);
+    const auto st = [&]() -> AlVal {
+      if (nb > int64_t{0}) {
+        return xa_obj_wc_scan_blks(
+          blks,
+          int64_t{0},
+          nb,
+          fnm,
+          xa_air_fn_blkidx(fn),
+          fn_set,
+          int64_t{0},
+          int64_t{0},
+          nullptr,
+          nullptr,
+          AlMap{},
+          nullptr,
+          clo_m
+        );
+      } else {
+        return al_list(int64_t{0}, int64_t{0}, nullptr, nullptr, nullptr, clo_m);
+      }
+    }();
+    const auto cs = al_nth(int64_t{4}, st);
+    return xa_obj_wc_build_cg(
+      al_tail(fns),
+      fn_set,
+      al_put(ninst_m, fnm, al_nth(int64_t{0}, st)),
+      al_put(maxb_m, fnm, al_nth(int64_t{1}, st)),
+      al_put(adj_m, fnm, cs),
+      xa_obj_wc_inc_indeg(cs, indeg_m),
+      al_if(al_truthy(al_nth(int64_t{2}, st)), [&]() { return al_put(lr_m, fnm, true); }, [&]() { return lr_m; }),
+      al_if(al_truthy(al_nth(int64_t{3}, st)), [&]() { return al_put(cc_m, fnm, true); }, [&]() { return cc_m; }),
+      al_nth(int64_t{5}, st)
+    );
+  }
+}
+
+/// Collect all function names with indegree 0 as the initial Kahn topological-peel queue.
+// local
+[[nodiscard]] AlVal xa_obj_wc_zero_indeg(auto fns, auto indeg, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fnm = al_str(xa_air_fn_name(al_head(fns)));
+    const auto d = al_get(indeg, fnm);
+    return xa_obj_wc_zero_indeg(
+      al_tail(fns),
+      indeg,
+      al_if((al_is_null(d) || (d == int64_t{0})), [&]() { return al_cons(fnm, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Decrement indegrees of neighbors `cs` during Kahn peel, pushing newly zero-indegree nodes onto `q`.
+// local
+[[nodiscard]] AlVal xa_obj_wc_kahn_step(auto cs, auto indeg, auto q) {
+  if (al_is_null(cs)) {
+    return al_cons(indeg, q);
+  } else {
+    const auto w = al_head(cs);
+    const auto d0 = al_get(indeg, w);
+    const auto d = al_if(al_is_int(d0), [&]() { return al_fx_sub(d0, int64_t{1}); }, [&]() { return int64_t{0}; });
+    return xa_obj_wc_kahn_step(
+      al_tail(cs),
+      al_put(indeg, w, d),
+      al_if((d == int64_t{0}), [&]() { return al_cons(w, q); }, [&]() { return q; })
+    );
+  }
+}
+
+/// O(V + E) Kahn peel: every node absent from the returned `peeled` map belongs to or is reachable from a cycle.
+// local
+[[nodiscard]] AlVal xa_obj_wc_kahn(auto q, auto adj_m, auto indeg, auto peeled) {
+  if (al_is_null(q)) {
+    return peeled;
+  } else {
+    const auto u = al_head(q);
+    const auto st = xa_obj_wc_kahn_step(al_get(adj_m, u), indeg, al_tail(q));
+    return xa_obj_wc_kahn(al_tail(st), adj_m, al_head(st), al_put(peeled, u, true));
+  }
+}
+
+/// Enqueue all unvisited names in `ns` into `(cons hot wl)`.
+// local
+[[nodiscard]] AlVal xa_obj_wc_enq(auto ns, auto hot, auto wl) {
+  if (al_is_null(ns)) {
+    return al_cons(hot, wl);
+  } else {
+    const auto w = al_head(ns);
+    if (al_has(hot, w)) {
+      return xa_obj_wc_enq(al_tail(ns), hot, wl);
+    } else {
+      return xa_obj_wc_enq(al_tail(ns), al_put(hot, w, true), al_cons(w, wl));
+    }
+  }
+}
+
+/// Seed initial hot map and BFS worklist with every looping, self-recursive, or mutual-cycle-reachable function.
+// local
+[[nodiscard]] AlVal xa_obj_wc_seed_hot(auto fns, auto lr_m, auto peeled, auto hot, auto wl) {
+  if (al_is_null(fns)) {
+    return al_cons(hot, wl);
+  } else {
+    const auto fnm = al_str(xa_air_fn_name(al_head(fns)));
+    if (al_has(lr_m, fnm) || (!(al_has(peeled, fnm)))) {
+      return xa_obj_wc_seed_hot(al_tail(fns), lr_m, peeled, al_put(hot, fnm, true), al_cons(fnm, wl));
+    } else {
+      return xa_obj_wc_seed_hot(al_tail(fns), lr_m, peeled, hot, wl);
+    }
+  }
+}
+
+/// O(V + E) call-graph BFS propagating hotness from loops/cycles to all reachable callees (and closures on `call.clo`).
+// local
+[[nodiscard]] AlVal xa_obj_wc_hot_bfs(auto wl, auto adj_m, auto cc_m, auto clo_m, auto clo_done, auto hot) {
+  if (al_is_null(wl)) {
+    return hot;
+  } else {
+    const auto u = al_head(wl);
+    const auto r1 = xa_obj_wc_enq(al_get(adj_m, u), hot, al_tail(wl));
+    const auto need_clo = ((!al_truthy(clo_done)) && al_has(cc_m, u));
+    const auto r2 = al_if(al_truthy(need_clo), [&]() { return xa_obj_wc_enq(al_map_keys(clo_m), al_head(r1), al_tail(r1)); }, [&]() { return r1; });
+    return xa_obj_wc_hot_bfs(
+      al_tail(r2),
+      adj_m,
+      cc_m,
+      clo_m,
+      al_or(clo_done, [&]() -> AlVal { return need_clo; }),
+      al_head(r2)
     );
   }
 }
@@ -4878,36 +5124,35 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
-/// `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+/// Apply `"opt-size"` to cold acyclic setup functions (`ninst > 100` and either unreachable from any loop/cycle,
+/// or an acyclic giant straight-line initialization chain with `maxb >= 80` that would inflate single-frame Wasm locals).
 // local
-[[nodiscard]] AlVal xa_obj_wc_cold_optsize_fns(auto fns, auto acc) {
+[[nodiscard]] AlVal xa_obj_wc_stamp_cold(auto fns, auto ninst_m, auto maxb_m, auto lr_m, auto peeled, auto hot, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
   } else {
     const auto fn = al_head(fns);
-    const auto blks = xa_air_fn_blocks(fn);
-    const auto nb = xa_air_v_nblks(blks);
+    const auto fnm = al_str(xa_air_fn_name(fn));
     const auto at = xa_air_fn_attrs(fn);
-    const auto st = [&]() -> AlVal {
-      if (nb > int64_t{0}) {
-        return xa_obj_wc_scan_blks(
-          blks,
-          int64_t{0},
-          nb,
-          al_str(xa_air_fn_name(fn)),
-          xa_air_fn_blkidx(fn),
-          int64_t{0},
-          nullptr,
-          nullptr
+    const auto ni = al_get(ninst_m, fnm);
+    const auto mb = al_get(maxb_m, fnm);
+    const auto straight_init = (al_is_int(mb) && (mb >= int64_t{80}) && (!(al_has(lr_m, fnm))) && al_has(peeled, fnm));
+    const auto cold_big = al_and(
+      al_is_int(ni),
+      [&]() -> AlVal {
+        return al_and(
+          (ni > int64_t{100}),
+          [&]() -> AlVal {
+            return al_and(
+              al_or((!(al_has(hot, fnm))), [&]() -> AlVal { return straight_init; }),
+              [&]() -> AlVal {
+                return (!(al_truthy(xa_air_v_has_attr_p(at, "opt-size"))));
+              }
+            );
+          }
         );
-      } else {
-        return sexp(int64_t{0}, nullptr, nullptr);
       }
-    }();
-    const auto cold_big = ((al_nth(int64_t{0}, st) > int64_t{100}) &&
-      (!(al_truthy(al_nth(int64_t{1}, st)))) &&
-      (!(al_truthy(xa_air_v_has_attr_p(at, "opt-size")))));
+    );
     const auto nfn = [&]() -> AlVal {
       if (al_truthy(cold_big)) {
         return xa_air_mk_fn(
@@ -4916,7 +5161,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           xa_air_fn_rets(fn),
           xa_air_fn_effects(fn),
           xa_air_fn_caps(fn),
-          blks,
+          xa_air_fn_blocks(fn),
           xa_air_fn_valtbl(fn),
           xa_air_fn_valord(fn),
           xa_air_fn_blkidx(fn),
@@ -4926,13 +5171,63 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return fn;
       }
     }();
-    return xa_obj_wc_cold_optsize_fns(al_tail(fns), al_cons(nfn, acc));
+    return xa_obj_wc_stamp_cold(
+      al_tail(fns),
+      ninst_m,
+      maxb_m,
+      lr_m,
+      peeled,
+      hot,
+      al_cons(nfn, acc)
+    );
   }
 }
 
-/// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
-/// `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
-/// applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+/// Stamp `"opt-size"` on large cold acyclic setup functions (`ninst > 100`, loop-unreachable or acyclic `maxb >= 80`
+/// straight-line init chains) so setup tables stay small and within 8 KiB compact-TC frames while hot kernels get `-O2`.
+// local
+[[nodiscard]] AlVal xa_obj_wc_cold_optsize_fns(auto fns) {
+  const auto fn_set = xa_obj_wc_fn_set(fns, AlMap{});
+  const auto cg = xa_obj_wc_build_cg(
+    fns,
+    fn_set,
+    AlMap{},
+    AlMap{},
+    AlMap{},
+    AlMap{},
+    AlMap{},
+    AlMap{},
+    AlMap{}
+  );
+  const auto peeled = xa_obj_wc_kahn(
+    xa_obj_wc_zero_indeg(fns, al_nth(int64_t{3}, cg), nullptr),
+    al_nth(int64_t{2}, cg),
+    al_nth(int64_t{3}, cg),
+    AlMap{}
+  );
+  const auto seed = xa_obj_wc_seed_hot(fns, al_nth(int64_t{4}, cg), peeled, AlMap{}, nullptr);
+  const auto hot = xa_obj_wc_hot_bfs(
+    al_tail(seed),
+    al_nth(int64_t{2}, cg),
+    al_nth(int64_t{5}, cg),
+    al_nth(int64_t{6}, cg),
+    nullptr,
+    al_head(seed)
+  );
+  return xa_obj_wc_stamp_cold(
+    fns,
+    al_nth(int64_t{0}, cg),
+    al_nth(int64_t{1}, cg),
+    al_nth(int64_t{4}, cg),
+    peeled,
+    hot,
+    nullptr
+  );
+}
+
+/// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact compute modules (`<= 2500` AIR-H insts)
+/// get full `-O2` AIR-H/AIR-L optimization (with `"opt-size"` only on cold loop-unreachable setup functions), while
+/// larger modules (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size and 24 KiB embedded stacks in budget.
 [[nodiscard]] AlVal xa_obj_wasm_compact_o2_mod(auto mod) {
   const auto fns = xa_air_mod_funcs(mod);
   if (xa_obj_wc_mod_insts(fns, int64_t{2500}, int64_t{0}) > int64_t{2500}) {
@@ -4941,7 +5236,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return xa_air_mk_mod(
       xa_air_mod_name(mod),
       xa_air_mod_data(mod),
-      xa_obj_wc_cold_optsize_fns(fns, nullptr),
+      xa_obj_wc_cold_optsize_fns(fns),
       xa_air_mod_attrs(mod)
     );
   }

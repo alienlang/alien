@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2952,40 +2952,42 @@ def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, c
     cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b)
     return [cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts]
 
-# True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+# Build an O(1) lookup set of lowercase user function names in `fns`.
 # local
-def xa_obj_wc_app_call_p(cn):
+def xa_obj_wc_fn_set(fns, m):
+    if (fns is None):
+        return m
+    else:
+        return xa_obj_wc_fn_set(tail(fns), map_put(m, str(xa_air_fn_name(head(fns))), True))
+
+# Record user callee `cn` in `(cons cmap cs)` when `cn` is another module function not yet in `cmap`.
+# local
+def xa_obj_wc_add_callee(cn, fnm, fn_set, cmap, cs):
+    if (stringp(cn) and (not al_equal(cn, fnm)) and (cn in fn_set) and (not (cn in cmap))):
+        return cons(map_put(cmap, cn, True), cons(cn, cs))
+    else:
+        return cons(cmap, cs)
+
+# True when runtime callee `cn` invokes a user closure indirectly (dynamic call/apply or HOF).
+# local
+def xa_obj_wc_rt_hof_p(cn):
     return (
-        al_or(
-            string_eq_at(cn, 0, "rt_b_map_"),
-            lambda: al_or(
-                string_eq_at(cn, 0, "rt_b_str"),
-                lambda: al_or(
-                    string_eq_at(cn, 0, "rt_b_format"),
-                    lambda: al_or(
-                        string_eq_at(cn, 0, "rt_b_parse_"),
-                        lambda: al_or(
-                            string_eq_at(cn, 0, "rt_b_pvec_"),
-                            lambda: al_or(
-                                string_eq_at(cn, 0, "rt_b_bytes_"),
-                                lambda: al_or(
-                                    string_eq_at(cn, 0, "rt_b_print"),
-                                    lambda: al_or(
-                                        string_eq_at(cn, 0, "rt_b_hash_"),
-                                        lambda: al_or(
-                                            string_eq_at(cn, 0, "rt_b_sort"),
-                                            lambda: al_or(
-                                                string_eq_at(cn, 0, "rt_b_read_"),
-                                                lambda: al_or(
-                                                    string_eq_at(cn, 0, "rt_b_write_"),
-                                                    lambda: al_or(
-                                                        string_eq_at(cn, 0, "rt_b_file_"),
-                                                        lambda: al_or(string_eq_at(cn, 0, "rt_b_json_"), lambda: string_eq_at(cn, 0, "rt_strbuf_"))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
+        stringp(cn) and
+        (
+            al_equal(cn, "rt_b_funcall") or
+            (
+                al_equal(cn, "rt_b_apply") or
+                (
+                    al_equal(cn, "rt_apply") or
+                    (
+                        al_equal(cn, "rt_b_sort") or
+                        (
+                            al_equal(cn, "rt_b_map_fold") or
+                            (
+                                al_equal(cn, "rt_b_pvec_fold") or
+                                (
+                                    al_equal(cn, "rt_b_xa_try") or
+                                    (al_equal(cn, "rt_b_pmap") or (al_equal(cn, "rt_b_pmap_vec") or al_equal(cn, "rt_b_pfold")))
                                 )
                             )
                         )
@@ -2993,65 +2995,179 @@ def xa_obj_wc_app_call_p(cn):
                 )
             )
         )
-        if stringp(cn)
-        else None
     )
 
-# Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+# Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
 # local
-def xa_obj_wc_scan_insts(insts, i, n, fnm, rec_p, app_p):
+def xa_obj_wc_scan_insts(insts, i, n, fnm, fn_set, lr_p, cc_p, cmap, cs, clo_m):
     if (i >= n):
-        return cons(rec_p, app_p)
+        return [lr_p, cc_p, cmap, cs, clo_m]
     else:
         ins = xa_air_v_inst_at(insts, i)
         op = str(xa_air_inst_op(ins))
         args = xa_air_inst_args(ins)
-        cn = (
-            xa_air_v_callee_name(args)
-            if (al_equal(op, "call") or
-                al_equal(op, "call.u") or
-                al_equal(op, "call.rt") or
-                al_equal(op, "h.call"))
-            else None
-        )
-        return xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, (rec_p if al_truthy(rec_p) else (stringp(cn) and al_equal(cn, fnm))), (app_p if al_truthy(app_p) else xa_obj_wc_app_call_p(cn)))
+        if (al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "h.call")):
+            cn = xa_air_v_callee_name(args)
+            self_p = (stringp(cn) and al_equal(cn, fnm))
+            e = xa_obj_wc_add_callee(cn, fnm, fn_set, cmap, cs)
+            return xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, (lr_p if al_truthy(lr_p) else self_p), cc_p, head(e), tail(e), clo_m)
+        elif al_equal(op, "h.clo.new"):
+            cn = xa_air_v_callee_name(args)
+            ok = (
+                stringp(cn) and
+                (al_bool((not al_truthy(xa_air_v_clo_builtin_name_p(cn)))) and al_bool((cn in fn_set)))
+            )
+            cm2 = (map_put(clo_m, cn, True) if al_truthy(ok) else clo_m)
+            e = (xa_obj_wc_add_callee(cn, fnm, fn_set, cmap, cs) if al_truthy(ok) else cons(cmap, cs))
+            return xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, cc_p, head(e), tail(e), cm2)
+        elif (al_equal(op, "call.clo") or
+            al_equal(op, "h.call.clo") or
+            (al_equal(op, "call.rt") and al_truthy(xa_obj_wc_rt_hof_p(xa_air_v_callee_name(args))))):
+            return xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, True, cmap, cs, clo_m)
+        else:
+            return xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, cc_p, cmap, cs, clo_m)
 
-# True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+# True when any decoded CFG terminator edge `(bid args catch-p)` targets block index `<= bi` (loop back-edge).
 # local
-def xa_obj_wc_back_edge_p(xs, bi, blkidx):
-    if (xs is None):
+def xa_obj_wc_back_edge_p(edges, bi):
+    if (edges is None):
         return None
-    elif (pairp(head(xs)) and
-        al_eq(xa_air_v_op_tag(head(xs)), sym("lbl")) and
-        al_truthy((lambda ti: (numberp(ti) and al_bool((ti <= bi))))(blkidx.get(xa_air_v_op_arg1(head(xs)))))):
+    elif al_truthy((lambda ti: (numberp(ti) and al_bool((ti <= bi))))(head(head(edges)))):
         return True
     else:
-        return xa_obj_wc_back_edge_p(tail(xs), bi, blkidx)
+        return xa_obj_wc_back_edge_p(tail(edges), bi)
 
-# Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+# Scan AIR-H blocks `bi..nb-1`, returning `(list ninst maxb lr-p clo-call-p callees clo-m)`.
 # local
-def xa_obj_wc_scan_blks(blks, bi, nb, fnm, blkidx, ninst, lr_p, app_p):
+def xa_obj_wc_scan_blks(blks, bi, nb, fnm, blkidx, fn_set, ninst, maxb, lr_p, cc_p, cmap, cs, clo_m):
     if (bi >= nb):
-        return [ninst, lr_p, app_p]
+        return [ninst, maxb, lr_p, cc_p, cs, clo_m]
     else:
         b = xa_air_v_blk_at(blks, bi)
         is_ = xa_air_blk_insts(b)
         ni = xa_air_v_ninsts(is_)
-        ir = xa_obj_wc_scan_insts(is_, 0, ni, fnm, lr_p, app_p)
+        mb1 = (ni if (ni > maxb) else maxb)
+        lh_p = xa_air_v_has_attr_p(xa_air_blk_attrs(b), "loop-header")
+        ir = xa_obj_wc_scan_insts(is_, 0, ni, fnm, fn_set, (lr_p if al_truthy(lr_p) else lh_p), cc_p, cmap, cs, clo_m)
         tm = xa_air_blk_term(b)
         top = ("" if (tm is None) else str(xa_air_term_op(tm)))
         ta = (None if (tm is None) else xa_air_term_args(tm))
-        tcn = (
-            xa_air_v_callee_name(ta)
-            if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u") or al_equal(top, "tailcall.rt"))
+        be_p = (
+            xa_obj_wc_back_edge_p(xa_air_v_term_edges_loop(ta, blkidx, None), bi)
+            if (not (tm is None))
             else None
         )
-        lr1 = al_or(
-            head(ir),
-            lambda: (True if (stringp(tcn) and al_equal(tcn, fnm)) else xa_obj_wc_back_edge_p(ta, bi, blkidx))
+        tcn = (
+            xa_air_v_callee_name(ta)
+            if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))
+            else None
         )
-        ap1 = al_or(tail(ir), lambda: xa_obj_wc_app_call_p(tcn))
-        return xa_obj_wc_scan_blks(blks, al_wrap((bi + 1)), nb, fnm, blkidx, al_wrap((ninst + ni)), lr1, ap1)
+        lr1 = al_or(nth(0, ir), lambda: (be_p if al_truthy(be_p) else (stringp(tcn) and al_equal(tcn, fnm))))
+        cc1 = al_or(
+            nth(1, ir),
+            lambda: (
+                True
+                if al_equal(top, "tailcall.clo")
+                else (xa_obj_wc_rt_hof_p(xa_air_v_callee_name(ta)) if al_equal(top, "tailcall.rt") else None)
+            )
+        )
+        e = xa_obj_wc_add_callee(tcn, fnm, fn_set, nth(2, ir), nth(3, ir))
+        return xa_obj_wc_scan_blks(blks, al_wrap((bi + 1)), nb, fnm, blkidx, fn_set, al_wrap((ninst + ni)), mb1, lr1, cc1, head(e), tail(e), nth(4, ir))
+
+# Increment call-graph indegree for each target in `cs`.
+# local
+def xa_obj_wc_inc_indeg(cs, indeg):
+    if (cs is None):
+        return indeg
+    else:
+        w = head(cs)
+        d = indeg.get(w)
+        return xa_obj_wc_inc_indeg(tail(cs), map_put(indeg, w, (1 if (d is None) else al_wrap((d + 1)))))
+
+# Build O(I + E) per-function instruction/max-block counts, call graph, indegrees, loop/closure flags, and closure targets.
+# local
+def xa_obj_wc_build_cg(fns, fn_set, ninst_m, maxb_m, adj_m, indeg_m, lr_m, cc_m, clo_m):
+    if (fns is None):
+        return [ninst_m, maxb_m, adj_m, indeg_m, lr_m, cc_m, clo_m]
+    else:
+        fn = head(fns)
+        fnm = str(xa_air_fn_name(fn))
+        blks = xa_air_fn_blocks(fn)
+        nb = xa_air_v_nblks(blks)
+        st = (
+            xa_obj_wc_scan_blks(blks, 0, nb, fnm, xa_air_fn_blkidx(fn), fn_set, 0, 0, None, None, {}, None, clo_m)
+            if (nb > 0)
+            else [0, 0, None, None, None, clo_m]
+        )
+        cs = nth(4, st)
+        return xa_obj_wc_build_cg(tail(fns), fn_set, map_put(ninst_m, fnm, nth(0, st)), map_put(maxb_m, fnm, nth(1, st)), map_put(adj_m, fnm, cs), xa_obj_wc_inc_indeg(cs, indeg_m), (map_put(lr_m, fnm, True) if al_truthy(nth(2, st)) else lr_m), (map_put(cc_m, fnm, True) if al_truthy(nth(3, st)) else cc_m), nth(5, st))
+
+# Collect all function names with indegree 0 as the initial Kahn topological-peel queue.
+# local
+def xa_obj_wc_zero_indeg(fns, indeg, acc):
+    if (fns is None):
+        return acc
+    else:
+        fnm = str(xa_air_fn_name(head(fns)))
+        d = indeg.get(fnm)
+        return xa_obj_wc_zero_indeg(tail(fns), indeg, (cons(fnm, acc) if ((d is None) or al_num_eq(d, 0)) else acc))
+
+# Decrement indegrees of neighbors `cs` during Kahn peel, pushing newly zero-indegree nodes onto `q`.
+# local
+def xa_obj_wc_kahn_step(cs, indeg, q):
+    if (cs is None):
+        return cons(indeg, q)
+    else:
+        w = head(cs)
+        d0 = indeg.get(w)
+        d = (al_wrap((d0 - 1)) if numberp(d0) else 0)
+        return xa_obj_wc_kahn_step(tail(cs), map_put(indeg, w, d), (cons(w, q) if al_num_eq(d, 0) else q))
+
+# O(V + E) Kahn peel: every node absent from the returned `peeled` map belongs to or is reachable from a cycle.
+# local
+def xa_obj_wc_kahn(q, adj_m, indeg, peeled):
+    if (q is None):
+        return peeled
+    else:
+        u = head(q)
+        st = xa_obj_wc_kahn_step(adj_m.get(u), indeg, tail(q))
+        return xa_obj_wc_kahn(tail(st), adj_m, head(st), map_put(peeled, u, True))
+
+# Enqueue all unvisited names in `ns` into `(cons hot wl)`.
+# local
+def xa_obj_wc_enq(ns, hot, wl):
+    if (ns is None):
+        return cons(hot, wl)
+    else:
+        w = head(ns)
+        if (w in hot):
+            return xa_obj_wc_enq(tail(ns), hot, wl)
+        else:
+            return xa_obj_wc_enq(tail(ns), map_put(hot, w, True), cons(w, wl))
+
+# Seed initial hot map and BFS worklist with every looping, self-recursive, or mutual-cycle-reachable function.
+# local
+def xa_obj_wc_seed_hot(fns, lr_m, peeled, hot, wl):
+    if (fns is None):
+        return cons(hot, wl)
+    else:
+        fnm = str(xa_air_fn_name(head(fns)))
+        if ((fnm in lr_m) or (not (fnm in peeled))):
+            return xa_obj_wc_seed_hot(tail(fns), lr_m, peeled, map_put(hot, fnm, True), cons(fnm, wl))
+        else:
+            return xa_obj_wc_seed_hot(tail(fns), lr_m, peeled, hot, wl)
+
+# O(V + E) call-graph BFS propagating hotness from loops/cycles to all reachable callees (and closures on `call.clo`).
+# local
+def xa_obj_wc_hot_bfs(wl, adj_m, cc_m, clo_m, clo_done, hot):
+    if (wl is None):
+        return hot
+    else:
+        u = head(wl)
+        r1 = xa_obj_wc_enq(adj_m.get(u), hot, tail(wl))
+        need_clo = (al_bool((not al_truthy(clo_done))) and al_bool((u in cc_m)))
+        r2 = (xa_obj_wc_enq(map_keys(clo_m), head(r1), tail(r1)) if al_truthy(need_clo) else r1)
+        return xa_obj_wc_hot_bfs(tail(r2), adj_m, cc_m, clo_m, (clo_done if al_truthy(clo_done) else need_clo), head(r2))
 
 # Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
 # local
@@ -3070,28 +3186,34 @@ def xa_obj_wc_mod_insts(fns, lim, acc):
         blks = xa_air_fn_blocks(head(fns))
         return xa_obj_wc_mod_insts(tail(fns), lim, xa_obj_wc_count_blks(blks, 0, xa_air_v_nblks(blks), acc))
 
-# Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
-# `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+# Apply `"opt-size"` to cold acyclic setup functions (`ninst > 100` and either unreachable from any loop/cycle,
+# or an acyclic giant straight-line initialization chain with `maxb >= 80` that would inflate single-frame Wasm locals).
 # local
-def xa_obj_wc_cold_optsize_fns(fns, acc):
+def xa_obj_wc_stamp_cold(fns, ninst_m, maxb_m, lr_m, peeled, hot, acc):
     if (fns is None):
         return reverse(acc)
     else:
         fn = head(fns)
-        blks = xa_air_fn_blocks(fn)
-        nb = xa_air_v_nblks(blks)
+        fnm = str(xa_air_fn_name(fn))
         at = xa_air_fn_attrs(fn)
-        st = (
-            xa_obj_wc_scan_blks(blks, 0, nb, str(xa_air_fn_name(fn)), xa_air_fn_blkidx(fn), 0, None, None)
-            if (nb > 0)
-            else [0, None, None]
+        ni = ninst_m.get(fnm)
+        mb = maxb_m.get(fnm)
+        straight_init = (
+            numberp(mb) and
+            (al_bool((mb >= 80)) and (al_bool((not (fnm in lr_m))) and al_bool((fnm in peeled))))
         )
         cold_big = (
-            al_bool((nth(0, st) > 100)) and
             (
-                al_bool((not al_truthy(nth(1, st)))) and
-                al_bool((not al_truthy(xa_air_v_has_attr_p(at, "opt-size"))))
+                (
+                    al_bool((not al_truthy(xa_air_v_has_attr_p(at, "opt-size"))))
+                    if al_truthy((True if (not (fnm in hot)) else straight_init))
+                    else None
+                )
+                if (ni > 100)
+                else None
             )
+            if numberp(ni)
+            else None
         )
         nfn = (
             xa_air_mk_fn(
@@ -3100,7 +3222,7 @@ def xa_obj_wc_cold_optsize_fns(fns, acc):
                 xa_air_fn_rets(fn),
                 xa_air_fn_effects(fn),
                 xa_air_fn_caps(fn),
-                blks,
+                xa_air_fn_blocks(fn),
                 xa_air_fn_valtbl(fn),
                 xa_air_fn_valord(fn),
                 xa_air_fn_blkidx(fn),
@@ -3109,11 +3231,22 @@ def xa_obj_wc_cold_optsize_fns(fns, acc):
             if al_truthy(cold_big)
             else fn
         )
-        return xa_obj_wc_cold_optsize_fns(tail(fns), cons(nfn, acc))
+        return xa_obj_wc_stamp_cold(tail(fns), ninst_m, maxb_m, lr_m, peeled, hot, cons(nfn, acc))
 
-# Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
-# `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
-# applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+# Stamp `"opt-size"` on large cold acyclic setup functions (`ninst > 100`, loop-unreachable or acyclic `maxb >= 80`
+# straight-line init chains) so setup tables stay small and within 8 KiB compact-TC frames while hot kernels get `-O2`.
+# local
+def xa_obj_wc_cold_optsize_fns(fns):
+    fn_set = xa_obj_wc_fn_set(fns, {})
+    cg = xa_obj_wc_build_cg(fns, fn_set, {}, {}, {}, {}, {}, {}, {})
+    peeled = xa_obj_wc_kahn(xa_obj_wc_zero_indeg(fns, nth(3, cg), None), nth(2, cg), nth(3, cg), {})
+    seed = xa_obj_wc_seed_hot(fns, nth(4, cg), peeled, {}, None)
+    hot = xa_obj_wc_hot_bfs(tail(seed), nth(2, cg), nth(5, cg), nth(6, cg), None, head(seed))
+    return xa_obj_wc_stamp_cold(fns, nth(0, cg), nth(1, cg), nth(4, cg), peeled, hot, None)
+
+# Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact compute modules (`<= 2500` AIR-H insts)
+# get full `-O2` AIR-H/AIR-L optimization (with `"opt-size"` only on cold loop-unreachable setup functions), while
+# larger modules (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size and 24 KiB embedded stacks in budget.
 def xa_obj_wasm_compact_o2_mod(mod):
     fns = xa_air_mod_funcs(mod)
     if (xa_obj_wc_mod_insts(fns, 2500, 0) > 2500):
@@ -3122,7 +3255,7 @@ def xa_obj_wasm_compact_o2_mod(mod):
         return xa_air_mk_mod(
             xa_air_mod_name(mod),
             xa_air_mod_data(mod),
-            xa_obj_wc_cold_optsize_fns(fns, None),
+            xa_obj_wc_cold_optsize_fns(fns),
             xa_air_mod_attrs(mod)
         )
 
