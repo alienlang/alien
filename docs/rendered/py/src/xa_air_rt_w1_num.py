@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 56 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -645,25 +645,37 @@ def xa_air_rt_w1n_zip(keys, vals, acc):
     else:
         return xa_air_rt_w1n_zip(tail(keys), tail(vals), cons(cons(head(keys), head(vals)), acc))
 
-# Look up an integer template id in the numeric template table (fail-closed on unknown id).
+# Populate an O(1) hash map from a numeric template alist.
 # local
-def xa_air_rt_w1n_num_lookup(tid, tbl):
+def xa_air_rt_w1n_fill_nmap(tbl, m):
     if (tbl is None):
-        raise RuntimeError("xa-air-rt-w1n: unknown numeric template")
-    elif al_num_eq(head(head(tbl)), tid):
-        return tail(head(tbl))
+        return m
     else:
-        return xa_air_rt_w1n_num_lookup(tid, tail(tbl))
+        e = head(tbl)
+        return xa_air_rt_w1n_fill_nmap(tail(tbl), map_put(m, head(e), tail(e)))
 
-# Look up a symbol shorthand in the symbol template table (returns nil if absent).
+# Look up an integer template id in the O(1) numeric template map (fail-closed on unknown id).
 # local
-def xa_air_rt_w1n_sym_lookup(sym_2, tbl):
-    if (tbl is None):
-        return None
-    elif al_eq(head(head(tbl)), sym_2):
-        return tail(head(tbl))
+def xa_air_rt_w1n_num_lookup(tid, nmap):
+    e = nmap.get(tid)
+    if (e is None):
+        raise RuntimeError("xa-air-rt-w1n: unknown numeric template")
     else:
-        return xa_air_rt_w1n_sym_lookup(sym_2, tail(tbl))
+        return e
+
+# Populate a hash map from the symbol shorthand table plus built-in $x0..$x16 tags (O(1) lookup).
+# local
+def xa_air_rt_w1n_fill_smap(tbl, m):
+    if (tbl is None):
+        return m
+    else:
+        e = head(tbl)
+        return xa_air_rt_w1n_fill_smap(tail(tbl), map_put(m, head(e), tail(e)))
+
+# Build the combined O(1) symbol dispatch map (built-in $x* -> fixnum tag, stbl -> (keys body)).
+# local
+def xa_air_rt_w1n_make_smap(stbl):
+    return xa_air_rt_w1n_fill_smap(stbl, map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put({}, sym("$x0"), 0), sym("$x1"), 1), sym("$x2"), 2), sym("$x3"), 3), sym("$x7"), 7), sym("$x8"), 8), sym("$x9"), 9), sym("$x10"), 10), sym("$x11"), 11), sym("$x12"), 12), sym("$x13"), 13), sym("$x16"), 16))
 
 # Prepend reversed acc onto tail in tail position.
 # local
@@ -751,83 +763,84 @@ def xa_air_rt_w1n_exp_chunks(keys, body, args, acc, rest):
 #   ($x12 x b...) -> (if (!= x 0) b...) | ($x13 x b...) -> (if (== x 0) b...) | ($x16 c a...) -> (if c (tailcall a...))
 #   (tid a...) [tid > 0] -> numeric template tid | (-tid a...) [tid > 0] -> chunk-splice tid
 #   (-101 x) -> w1n-dlen8 | (-102 dst x d) -> w1n-put-d8 | (-103 r out) -> w1n-swar8-binds
-# Expand one macro-head form (hd . args) onto pend as (t . new-pend), or nil if not a shorthand head.
+# Expand one numeric-headed form (hd . args) onto pend.
 # local
-def xa_air_rt_w1n_expand_hd(hd, args, pend, ntbl, stbl):
-    if numberp(hd):
-        if al_num_eq(hd, -101):
-            return cons(True, cons(xa_air_rt_w1n_dlen8(head(args)), pend))
-        elif al_num_eq(hd, -102):
-            return cons(True, cons(xa_air_rt_w1n_put_d8(head(args), head(tail(args)), head(tail(tail(args)))), pend))
-        elif al_num_eq(hd, -103):
-            return cons(True, cons(xa_air_rt_w1n_swar8_binds(head(args), head(tail(args))), pend))
-        elif (hd > 0):
-            e = xa_air_rt_w1n_num_lookup(hd, ntbl)
-            return cons(True, cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), args, None)), pend))
-        elif (hd < 0):
-            e = xa_air_rt_w1n_num_lookup(al_wrap((0 - hd)), ntbl)
-            return cons(True, xa_air_rt_w1n_exp_chunks(head(e), head(tail(e)), args, None, pend))
-        else:
-            raise RuntimeError("xa-air-rt-w1n-expand-hd: template id 0 not allowed in body")
-    elif al_eq(hd, sym("$x0")):
-        e = xa_air_rt_w1n_num_lookup(head(args), ntbl)
-        return cons(
-            True,
-            cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), tail(args), None)), pend)
-        )
-    elif al_eq(hd, sym("$x1")):
-        e = xa_air_rt_w1n_num_lookup(head(args), ntbl)
-        return cons(True, xa_air_rt_w1n_exp_rows(head(e), head(tail(e)), head(tail(args)), None, pend))
-    elif al_eq(hd, sym("$x2")):
-        return cons(True, xa_air_rt_w1n_exp_i64_binds(args, None, pend))
-    elif al_eq(hd, sym("$x3")):
-        return cons(True, xa_air_rt_w1n_exp_stores(head(args), tail(args), None, pend))
-    elif al_eq(hd, sym("$x7")):
-        return cons(True, xa_air_rt_w1n_exp_params(args, None, pend))
-    elif al_eq(hd, sym("$x8")):
-        return cons(True, cons(cons(sym("let*"), cons([cons(sym("$x2"), head(args))], tail(args))), pend))
-    elif al_eq(hd, sym("$x9")):
-        return cons(True, cons(cons(sym("let"), cons([cons(sym("$x2"), head(args))], tail(args))), pend))
-    elif al_eq(hd, sym("$x10")):
-        return cons(True, xa_air_rt_w1n_exp_sets(args, None, pend))
-    elif al_eq(hd, sym("$x11")):
-        return cons(True, cons([sym("if"), head(args), cons(sym("progn"), tail(args))], pend))
-    elif al_eq(hd, sym("$x12")):
-        return cons(True, cons(cons(sym("if"), cons([sym("!="), head(args), 0], tail(args))), pend))
-    elif al_eq(hd, sym("$x13")):
-        return cons(True, cons(cons(sym("if"), cons([sym("=="), head(args), 0], tail(args))), pend))
-    elif al_eq(hd, sym("$x16")):
-        return cons(True, cons([sym("if"), head(args), cons(sym("tailcall"), tail(args))], pend))
-    elif symbolp(hd):
-        e = xa_air_rt_w1n_sym_lookup(hd, stbl)
-        if (e is None):
-            return None
-        else:
-            return cons(True, cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), args, None)), pend))
+def xa_air_rt_w1n_expand_num(hd, args, pend, nvec):
+    if al_num_eq(hd, -101):
+        return cons(xa_air_rt_w1n_dlen8(head(args)), pend)
+    elif al_num_eq(hd, -102):
+        return cons(xa_air_rt_w1n_put_d8(head(args), head(tail(args)), head(tail(tail(args)))), pend)
+    elif al_num_eq(hd, -103):
+        return cons(xa_air_rt_w1n_swar8_binds(head(args), head(tail(args))), pend)
+    elif (hd > 0):
+        e = xa_air_rt_w1n_num_lookup(hd, nvec)
+        return cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), args, None)), pend)
+    elif (hd < 0):
+        e = xa_air_rt_w1n_num_lookup(al_wrap((0 - hd)), nvec)
+        return xa_air_rt_w1n_exp_chunks(head(e), head(tail(e)), args, None, pend)
     else:
-        return None
+        raise RuntimeError("xa-air-rt-w1n-expand-hd: template id 0 not allowed in body")
 
-# Iterative tail-recursive S-expression walker expanding w1n template shorthands.
+# Expand one symbol-shorthand hit (fixnum tag for built-in $x* or (keys body) pair from stbl) onto pend.
 # local
-def xa_air_rt_w1n_walk(pend, done, stk, ntbl, stbl):
+def xa_air_rt_w1n_expand_sym(hit, args, pend, nvec):
+    if pairp(hit):
+        return cons(xa_air_rt_pal_ffi_sub(head(tail(hit)), xa_air_rt_w1n_zip(head(hit), args, None)), pend)
+    else:
+        if al_num_eq(hit, 0):
+            e = xa_air_rt_w1n_num_lookup(head(args), nvec)
+            return cons(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), tail(args), None)), pend)
+        elif al_num_eq(hit, 1):
+            e = xa_air_rt_w1n_num_lookup(head(args), nvec)
+            return xa_air_rt_w1n_exp_rows(head(e), head(tail(e)), head(tail(args)), None, pend)
+        elif al_num_eq(hit, 2):
+            return xa_air_rt_w1n_exp_i64_binds(args, None, pend)
+        elif al_num_eq(hit, 3):
+            return xa_air_rt_w1n_exp_stores(head(args), tail(args), None, pend)
+        elif al_num_eq(hit, 7):
+            return xa_air_rt_w1n_exp_params(args, None, pend)
+        elif al_num_eq(hit, 8):
+            return cons(cons(sym("let*"), cons([cons(sym("$x2"), head(args))], tail(args))), pend)
+        elif al_num_eq(hit, 9):
+            return cons(cons(sym("let"), cons([cons(sym("$x2"), head(args))], tail(args))), pend)
+        elif al_num_eq(hit, 10):
+            return xa_air_rt_w1n_exp_sets(args, None, pend)
+        elif al_num_eq(hit, 11):
+            return cons([sym("if"), head(args), cons(sym("progn"), tail(args))], pend)
+        elif al_num_eq(hit, 12):
+            return cons(cons(sym("if"), cons([sym("!="), head(args), 0], tail(args))), pend)
+        elif al_num_eq(hit, 13):
+            return cons(cons(sym("if"), cons([sym("=="), head(args), 0], tail(args))), pend)
+        else:
+            return cons([sym("if"), head(args), cons(sym("tailcall"), tail(args))], pend)
+
+# Iterative tail-recursive S-expression walker expanding w1n template shorthands (O(1) dispatch).
+# local
+def xa_air_rt_w1n_walk(pend, done, stk, nvec, smap):
     if (pend is None):
         res = reverse(done)
         if (stk is None):
             return res
         else:
             fr = head(stk)
-            return xa_air_rt_w1n_walk(head(fr), cons(res, tail(fr)), tail(stk), ntbl, stbl)
+            return xa_air_rt_w1n_walk(head(fr), cons(res, tail(fr)), tail(stk), nvec, smap)
     else:
         el = head(pend)
         rest = tail(pend)
         if pairp(el):
-            exp = xa_air_rt_w1n_expand_hd(head(el), tail(el), rest, ntbl, stbl)
-            if (not (exp is None)):
-                return xa_air_rt_w1n_walk(tail(exp), done, stk, ntbl, stbl)
+            hd = head(el)
+            if numberp(hd):
+                return xa_air_rt_w1n_walk(xa_air_rt_w1n_expand_num(hd, tail(el), rest, nvec), done, stk, nvec, smap)
+            elif symbolp(hd):
+                hit = smap.get(hd)
+                if (hit is None):
+                    return xa_air_rt_w1n_walk(el, None, cons(cons(rest, done), stk), nvec, smap)
+                else:
+                    return xa_air_rt_w1n_walk(xa_air_rt_w1n_expand_sym(hit, tail(el), rest, nvec), done, stk, nvec, smap)
             else:
-                return xa_air_rt_w1n_walk(el, None, cons(cons(rest, done), stk), ntbl, stbl)
+                return xa_air_rt_w1n_walk(el, None, cons(cons(rest, done), stk), nvec, smap)
         else:
-            return xa_air_rt_w1n_walk(rest, cons(el, done), stk, ntbl, stbl)
+            return xa_air_rt_w1n_walk(rest, cons(el, done), stk, nvec, smap)
 
 # Normalize a compact noguard routine header (routine name params ret body...) -> full AIR header.
 # local
@@ -849,21 +862,159 @@ def xa_air_rt_w1n_norm_hdr(r):
 
 # Expand one compact routine entry (full, numeric-template, or compact noguard) into full AIR.
 # local
-def xa_air_rt_w1n_expand_one(it, ntbl, stbl):
+def xa_air_rt_w1n_expand_one(it, nvec, smap):
     a2 = head(tail(tail(it)))
     a3 = tail(tail(tail(it)))
     r = (it if (pairp(a3) and al_eq(head(a3), sym("->"))) else ((
         lambda e:
             xa_air_rt_w1n_norm_hdr(xa_air_rt_pal_ffi_sub(head(tail(e)), xa_air_rt_w1n_zip(head(e), cons(head(tail(it)), a3), None)))
-    )(xa_air_rt_w1n_num_lookup(a2, ntbl)) if numberp(a2) else xa_air_rt_w1n_norm_hdr(it)))
-    return xa_air_rt_w1n_walk(r, None, None, ntbl, stbl)
+    )(xa_air_rt_w1n_num_lookup(a2, nvec)) if numberp(a2) else xa_air_rt_w1n_norm_hdr(it)))
+    return xa_air_rt_w1n_walk(r, None, None, nvec, smap)
 
-# Public helper expanding a list of compact routine entries onto acc (reversed) in tail position.
-def xa_air_rt_w1n_expand_list(rs, ntbl, stbl, acc):
+# Tail-recursive inner loop over compact routine entries using prebuilt O(1) nvec and smap.
+# local
+def xa_air_rt_w1n_expand_loop(rs, nvec, smap, acc):
     if (rs is None):
         return reverse(acc)
     else:
-        return xa_air_rt_w1n_expand_list(tail(rs), ntbl, stbl, cons(xa_air_rt_w1n_expand_one(head(rs), ntbl, stbl), acc))
+        return xa_air_rt_w1n_expand_loop(tail(rs), nvec, smap, cons(xa_air_rt_w1n_expand_one(head(rs), nvec, smap), acc))
+
+# Public helper expanding a list of compact routine entries onto acc (reversed) in tail position.
+def xa_air_rt_w1n_expand_list(rs, ntbl, stbl, acc):
+    nvec = xa_air_rt_w1n_fill_nmap(ntbl, {})
+    smap = xa_air_rt_w1n_make_smap(stbl)
+    return xa_air_rt_w1n_expand_loop(rs, nvec, smap, acc)
+
+# Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
+# local
+def xa_air_rt_w1n_exp_param_list(ps, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        if (pairp(p) and al_eq(head(p), sym("$x7"))):
+            return xa_air_rt_w1n_exp_param_list(tail(ps), xa_air_rt_w1n_rev_prepend(xa_air_rt_w1n_exp_params(tail(p), None, None), acc))
+        else:
+            return xa_air_rt_w1n_exp_param_list(tail(ps), cons(p, acc))
+
+# Build a valid lazy AIR routine header form (routine name params -> rets [attrs] (xa-lazy-rt kind it)) with zero body walk.
+# local
+def xa_air_rt_w1n_lazy_one(it, kind, nvec):
+    nm = head(tail(it))
+    a2 = head(tail(tail(it)))
+    a3 = tail(tail(tail(it)))
+    hdr3 = ((
+        lambda rets:
+            (
+                lambda r5:
+                    (
+                        lambda at:
+                            [a2, rets, at]
+                    )((head(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else None))
+            )(tail(tail(a3)))
+    )(head(tail(a3))) if (pairp(a3) and al_eq(head(a3), sym("->"))) else ((
+        lambda e:
+            (
+                lambda b:
+                    (
+                        lambda b2:
+                            (
+                                lambda b3:
+                                    (
+                                        lambda raw3:
+                                            xa_air_rt_pal_ffi_sub(raw3, xa_air_rt_w1n_zip(head(e), cons(nm, a3), None))
+                                    )((
+                                            (
+                                                lambda r5:
+                                                    (
+                                                        lambda at:
+                                                            [b2, head(tail(b3)), at]
+                                                    )((head(r5) if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))) else None))
+                                            )(tail(tail(b3)))
+                                            if (pairp(b3) and al_eq(head(b3), sym("->")))
+                                            else [b2, [head(b3)], [sym("attrs"), sym("noguard")]]
+                                        ))
+                            )(tail(tail(tail(b))))
+                    )(head(tail(tail(b))))
+            )(head(tail(e)))
+    )(xa_air_rt_w1n_num_lookup(a2, nvec)) if numberp(a2) else [a2, [head(a3)], [sym("attrs"), sym("noguard")]]))
+    ps = xa_air_rt_w1n_exp_param_list(head(hdr3), None)
+    rets = head(tail(hdr3))
+    at = head(tail(tail(hdr3)))
+    ltag = [sym("xa-lazy-rt"), kind, it]
+    if (at is None):
+        return [sym("routine"), nm, ps, sym("->"), rets, ltag]
+    else:
+        return [sym("routine"), nm, ps, sym("->"), rets, at, ltag]
+
+# Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
+# local
+def xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc):
+    if (rs is None):
+        return reverse(acc)
+    else:
+        return xa_air_rt_w1n_lazy_loop(tail(rs), kind, nvec, cons(xa_air_rt_w1n_lazy_one(head(rs), kind, nvec), acc))
+
+# Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
+def xa_air_rt_w1n_lazy_list(rs, kind, ntbl, acc):
+    nvec = xa_air_rt_w1n_fill_nmap(ntbl, {})
+    return xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc)
+
+# Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+def xa_air_rt_w1n_expand_lazy_tag(ltag):
+    kind = head(tail(ltag))
+    it = head(tail(tail(ltag)))
+    ntbl = (xa_air_rt_w1n_ntbl() if al_eq(kind, sym("w1n")) else xa_air_rt_w1d_bytes_ntbl())
+    nvec = xa_air_rt_w1n_fill_nmap(ntbl, {})
+    smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl())
+    return xa_air_rt_w1n_expand_one(it, nvec, smap)
+
+# Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
+# local
+def xa_air_rt_w1n_form_lazy_tag(f):
+    if (pairp(f) and al_eq(head(f), sym("routine"))):
+        r5 = tail(tail(tail(tail(tail(f)))))
+        if (r5 is None):
+            return None
+        else:
+            b0 = (
+                (head(tail(r5)) if pairp(tail(r5)) else None)
+                if (pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs")))
+                else head(r5)
+            )
+            if (pairp(b0) and al_eq(head(b0), sym("xa-lazy-rt"))):
+                return b0
+            else:
+                return None
+    else:
+        return None
+
+# If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
+def xa_air_rt_w1n_expand_if_lazy(f):
+    lt = xa_air_rt_w1n_form_lazy_tag(f)
+    if (lt is None):
+        return f
+    else:
+        return xa_air_rt_w1n_expand_lazy_tag(lt)
+
+# If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
+def xa_air_rt_w1n_expand_lazy_body(b):
+    if (pairp(b) and pairp(head(b)) and al_eq(head(head(b)), sym("xa-lazy-rt"))):
+        full = xa_air_rt_w1n_expand_lazy_tag(head(b))
+        r5 = tail(tail(tail(tail(tail(full)))))
+        if (pairp(r5) and pairp(head(r5)) and al_eq(head(head(r5)), sym("attrs"))):
+            return tail(r5)
+        else:
+            return r5
+    else:
+        return b
+
+# Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
+def xa_air_rt_w1n_expand_lazy_forms(fs, acc):
+    if (fs is None):
+        return reverse(acc)
+    else:
+        return xa_air_rt_w1n_expand_lazy_forms(tail(fs), cons(xa_air_rt_w1n_expand_if_lazy(head(fs)), acc))
 
 # Numeric AIR routine/sub-form templates (part 1).
 # local
@@ -8010,56 +8161,94 @@ def xa_air_rt_w1n_grpc_13():
         ]
     ]]]
 
+# Combined numeric template table for w1_num routines (shared with lazy on-demand expansion).
+def xa_air_rt_w1n_ntbl():
+    return append(xa_air_rt_w1n_ntmpl_1(), xa_air_rt_w1n_ntmpl_2())
+
 # Public shared symbol shorthand AIR template table reused across w1_num and w1_data_bytes.
 def xa_air_rt_w1n_stmpl():
     return xa_air_rt_w1n_stmpl_1()
 
-# Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
-# fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
-def xa_air_rt_w1n_routines():
-    ntbl = append(xa_air_rt_w1n_ntmpl_1(), xa_air_rt_w1n_ntmpl_2())
-    stbl = xa_air_rt_w1n_stmpl()
+# Raw compact f64 ops and u64 format routine group for w1_num.
+# local
+def xa_air_rt_w1n_grpa_all():
+    return append(xa_air_rt_w1n_grpa_1(), append(xa_air_rt_w1n_grpa_2(), xa_air_rt_w1n_grpa_3()))
+
+# Raw compact Ryu formatting routine group for w1_num.
+# local
+def xa_air_rt_w1n_grpb_all():
+    return append(xa_air_rt_w1n_grpb_1(), append(xa_air_rt_w1n_grpb_2(), xa_air_rt_w1n_grpb_3()))
+
+# Raw compact float, vector reduction, BLAS, and diet routine group for w1_num.
+# local
+def xa_air_rt_w1n_grpc_all():
     return append(
-        xa_air_rt_w1n_expand_list(append(xa_air_rt_w1n_grpa_1(), append(xa_air_rt_w1n_grpa_2(), xa_air_rt_w1n_grpa_3())), ntbl, stbl, None),
+        xa_air_rt_w1n_grpc_1(),
+        append(
+            xa_air_rt_w1n_grpc_2(),
+            append(
+                xa_air_rt_w1n_grpc_3(),
+                append(
+                    xa_air_rt_w1n_grpc_4(),
+                    append(
+                        xa_air_rt_w1n_grpc_5(),
+                        append(
+                            xa_air_rt_w1n_grpc_6(),
+                            append(
+                                xa_air_rt_w1n_grpc_7(),
+                                append(
+                                    xa_air_rt_w1n_grpc_8(),
+                                    append(
+                                        xa_air_rt_w1n_grpc_9(),
+                                        append(
+                                            xa_air_rt_w1n_grpc_10(),
+                                            append(xa_air_rt_w1n_grpc_11(), append(xa_air_rt_w1n_grpc_12(), xa_air_rt_w1n_grpc_13()))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Public export returning Wave 1 Numerics Alien-S v2 routines (eagerly expanded).
+def xa_air_rt_w1n_routines():
+    nvec = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), {})
+    smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl())
+    return append(
+        xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpa_all(), nvec, smap, None),
         cons(
             xa_air_rt_w1n_parse_fixnum_fast_routine(),
             cons(
                 xa_air_rt_w1n_scan_dec_exp_routine(),
                 append(
-                    xa_air_rt_w1n_expand_list(append(xa_air_rt_w1n_grpb_1(), append(xa_air_rt_w1n_grpb_2(), xa_air_rt_w1n_grpb_3())), ntbl, stbl, None),
+                    xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpb_all(), nvec, smap, None),
                     append(
                         xa_air_rt_w1n_big_routines(),
-                        xa_air_rt_w1n_expand_list(append(
-                            xa_air_rt_w1n_grpc_1(),
-                            append(
-                                xa_air_rt_w1n_grpc_2(),
-                                append(
-                                    xa_air_rt_w1n_grpc_3(),
-                                    append(
-                                        xa_air_rt_w1n_grpc_4(),
-                                        append(
-                                            xa_air_rt_w1n_grpc_5(),
-                                            append(
-                                                xa_air_rt_w1n_grpc_6(),
-                                                append(
-                                                    xa_air_rt_w1n_grpc_7(),
-                                                    append(
-                                                        xa_air_rt_w1n_grpc_8(),
-                                                        append(
-                                                            xa_air_rt_w1n_grpc_9(),
-                                                            append(
-                                                                xa_air_rt_w1n_grpc_10(),
-                                                                append(xa_air_rt_w1n_grpc_11(), append(xa_air_rt_w1n_grpc_12(), xa_air_rt_w1n_grpc_13()))
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        ), ntbl, stbl, None)
+                        xa_air_rt_w1n_expand_loop(xa_air_rt_w1n_grpc_all(), nvec, smap, None)
+                    )
+                )
+            )
+        )
+    )
+
+# Lazy Wave 1 Numerics routines: valid AIR headers with (xa-lazy-rt w1n it) bodies expanded only when reachable.
+def xa_air_rt_w1n_routines_lazy():
+    nvec = xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), {})
+    return append(
+        xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpa_all(), sym("w1n"), nvec, None),
+        cons(
+            xa_air_rt_w1n_parse_fixnum_fast_routine(),
+            cons(
+                xa_air_rt_w1n_scan_dec_exp_routine(),
+                append(
+                    xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpb_all(), sym("w1n"), nvec, None),
+                    append(
+                        xa_air_rt_w1n_big_routines(),
+                        xa_air_rt_w1n_lazy_loop(xa_air_rt_w1n_grpc_all(), sym("w1n"), nvec, None)
                     )
                 )
             )

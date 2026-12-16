@@ -1000,7 +1000,7 @@ def xa_comp_rt_full_fast_loop(forms, data_rev, rforms_rev, key_m):
 
 # Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 def xa_comp_rt_full_fast():
-    r = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms(), None, None, {})
+    r = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms_lazy(), None, None, {})
     return [nth(0, r), nth(1, r), None, nth(2, r)]
 
 # Resolve every routine (a raw form, or the name a template-selected runtime carries) to its template byte offset;
@@ -1654,7 +1654,7 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
         else:
             cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
             tmpl_full = (None if (tmpl is None) else xa_comp_tmpl_materialize_all(tmpl))
-            full_forms = xa_air_rt_full_merged_forms()
+            full_forms = xa_air_rt_full_merged_forms_lazy()
             sigs1 = (xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()) if (sigs is None) else sigs)
             flm1 = (
                 xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, {}))
@@ -1662,7 +1662,7 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
                 else fn_lbl_map
             )
             dm1 = (xa_be_x64_build_data_map_loop(mod_data, {}) if (data_map is None) else data_map)
-            tasks = xa_air_split_chunks_rr(xa_air_rt_named_forms(rforms), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, [target_s, bclo_tbl, tmpl_full, xa_air_rt_fpre_table()])
+            tasks = xa_air_split_chunks_rr(xa_air_rt_w1n_expand_lazy_forms(xa_air_rt_named_forms(rforms), None), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, [target_s, bclo_tbl, tmpl_full, xa_air_rt_fpre_table()])
             res_vec = (
                 [xa_air_par_rt_lower_compile_chunk(al_at(tasks, 0))]
                 if al_num_eq(nworkers, 1)
@@ -1701,7 +1701,7 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
                 )
             ]
     else:
-        full_forms = (xa_air_rt_full_merged_forms() if (sigs is None) else None)
+        full_forms = (xa_air_rt_full_merged_forms_lazy() if (sigs is None) else None)
         sigs1 = (xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()) if (sigs is None) else sigs)
         flm1 = (
             xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, {}))
@@ -1709,7 +1709,7 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
             else fn_lbl_map
         )
         dm1 = (xa_be_x64_build_data_map_loop(mod_data, {}) if (data_map is None) else data_map)
-        res = xa_air_par_rt_lower_compile_loop(xa_air_rt_named_forms(rforms), target_s, sigs1, bclo_tbl, flm1, dm1, cmod, sst0, None, xa_air_ra_target_x64(), None, None)
+        res = xa_air_par_rt_lower_compile_loop(xa_air_rt_w1n_expand_lazy_forms(xa_air_rt_named_forms(rforms), None), target_s, sigs1, bclo_tbl, flm1, dm1, cmod, sst0, None, xa_air_ra_target_x64(), None, None)
         return [head(res), nth(1, res), nth(3, res)]
 
 # Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk of functions.

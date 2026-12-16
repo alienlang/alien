@@ -1797,13 +1797,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         tmpl
       );
     } else {
-      const auto full_forms = xa_air_rt_full_merged_forms();
+      const auto full_forms = xa_air_rt_full_merged_forms_lazy();
       const auto sigs = xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs());
       const auto full_lbl_map = xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, AlMap{}));
       const auto rt_dm = xa_be_x64_build_data_map_loop(rt_data, AlMap{});
       const auto target = xa_air_ra_target_x64();
       return xa_air_par_rt_lower_compile_loop(
-        rt_rforms,
+        xa_air_rt_w1n_expand_lazy_forms(rt_rforms, nullptr),
         "x86-64",
         sigs,
         nullptr,

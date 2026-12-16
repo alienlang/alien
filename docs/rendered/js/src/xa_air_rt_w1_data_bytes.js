@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 35 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -11353,8 +11353,7 @@ function xaAirRtW1dMgrp1() {
   ];
 }
 
-/** Combined numeric template table for w1_data_bytes routines. */
-// local
+/** Combined numeric template table for w1_data_bytes routines (exported for lazy on-demand expansion). */
 function xaAirRtW1dBytesNtbl() {
   return append(
     xaAirRtW1dBntmpl1(),
@@ -11365,56 +11364,50 @@ function xaAirRtW1dBytesNtbl() {
   );
 }
 
-/** SIMD f64 mask routines exported to xa-air-rt-w1d-routines. */
-function xaAirRtW1dSimdMaskF64() {
-  return xaAirRtW1nExpandList(xaAirRtW1dMgrp1(), xaAirRtW1dBytesNtbl(), xaAirRtW1nStmpl(), null);
-}
-
-/** Public export returning the Group E bytes, typed-vector, and SIMD routine bundle. */
-function xaAirRtW1dBytesRoutines() {
-  return xaAirRtW1nExpandList(
+/** Raw compact Group E bytes, typed-vector, and SIMD routine list. */
+// local
+function xaAirRtW1dBgrpAll() {
+  return append(
+    xaAirRtW1dBgrp1(),
     append(
-      xaAirRtW1dBgrp1(),
+      xaAirRtW1dBgrp2(),
       append(
-        xaAirRtW1dBgrp2(),
+        xaAirRtW1dBgrp3(),
         append(
-          xaAirRtW1dBgrp3(),
+          xaAirRtW1dBgrp4(),
           append(
-            xaAirRtW1dBgrp4(),
+            xaAirRtW1dBgrp5(),
             append(
-              xaAirRtW1dBgrp5(),
+              xaAirRtW1dBgrp6(),
               append(
-                xaAirRtW1dBgrp6(),
+                xaAirRtW1dBgrp7(),
                 append(
-                  xaAirRtW1dBgrp7(),
+                  xaAirRtW1dBgrp8(),
                   append(
-                    xaAirRtW1dBgrp8(),
+                    xaAirRtW1dBgrp9(),
                     append(
-                      xaAirRtW1dBgrp9(),
+                      xaAirRtW1dBgrp10(),
                       append(
-                        xaAirRtW1dBgrp10(),
+                        xaAirRtW1dBgrp11(),
                         append(
-                          xaAirRtW1dBgrp11(),
+                          xaAirRtW1dBgrp12(),
                           append(
-                            xaAirRtW1dBgrp12(),
+                            xaAirRtW1dBgrp13(),
                             append(
-                              xaAirRtW1dBgrp13(),
+                              xaAirRtW1dBgrp14(),
                               append(
-                                xaAirRtW1dBgrp14(),
+                                xaAirRtW1dBgrp15(),
                                 append(
-                                  xaAirRtW1dBgrp15(),
+                                  xaAirRtW1dBgrp16(),
                                   append(
-                                    xaAirRtW1dBgrp16(),
+                                    xaAirRtW1dBgrp17(),
                                     append(
-                                      xaAirRtW1dBgrp17(),
+                                      xaAirRtW1dBgrp18(),
                                       append(
-                                        xaAirRtW1dBgrp18(),
+                                        xaAirRtW1dBgrp19(),
                                         append(
-                                          xaAirRtW1dBgrp19(),
-                                          append(
-                                            xaAirRtW1dBgrp20(),
-                                            append(xaAirRtW1dBgrp21(), append(xaAirRtW1dBgrp22(), xaAirRtW1dBgrp23()))
-                                          )
+                                          xaAirRtW1dBgrp20(),
+                                          append(xaAirRtW1dBgrp21(), append(xaAirRtW1dBgrp22(), xaAirRtW1dBgrp23()))
                                         )
                                       )
                                     )
@@ -11433,10 +11426,22 @@ function xaAirRtW1dBytesRoutines() {
           )
         )
       )
-    ),
-    xaAirRtW1dBytesNtbl(),
-    xaAirRtW1nStmpl(),
-    null
+    )
   );
+}
+
+/** SIMD f64 mask routines exported to xa-air-rt-w1d-routines. */
+function xaAirRtW1dSimdMaskF64() {
+  return xaAirRtW1nExpandList(xaAirRtW1dMgrp1(), xaAirRtW1dBytesNtbl(), xaAirRtW1nStmpl(), null);
+}
+
+/** Public export returning the Group E bytes, typed-vector, and SIMD routine bundle (eagerly expanded). */
+function xaAirRtW1dBytesRoutines() {
+  return xaAirRtW1nExpandList(xaAirRtW1dBgrpAll(), xaAirRtW1dBytesNtbl(), xaAirRtW1nStmpl(), null);
+}
+
+/** Lazy Group E bytes, typed-vector, and SIMD routines expanded on demand only when reachable. */
+function xaAirRtW1dBytesRoutinesLazy() {
+  return xaAirRtW1nLazyList(xaAirRtW1dBgrpAll(), sym("w1d"), xaAirRtW1dBytesNtbl(), null);
 }
 

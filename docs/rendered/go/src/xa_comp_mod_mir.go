@@ -1537,7 +1537,7 @@ func xaCompRtFullFastLoop(forms any, dataRev any, rformsRev any, keyM any) any {
 
 // Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 func xaCompRtFullFast() any {
-	r := xaCompRtFullFastLoop(xaAirRtFullMergedForms(), nil, nil, map[any]any{})
+	r := xaCompRtFullFastLoop(xaAirRtFullMergedFormsLazy(), nil, nil, map[any]any{})
 	return []any{nth(0, r), nth(1, r), nil, nth(2, r)}
 }
 
@@ -2498,12 +2498,12 @@ func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modD
 		} else {
 			cmodw := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
 			tmplFull := func() any { if (tmpl == nil) { return nil }; return xaCompTmplMaterializeAll(tmpl) }()
-			fullForms := xaAirRtFullMergedForms()
+			fullForms := xaAirRtFullMergedFormsLazy()
 			sigs1 := func() any { if (sigs == nil) { return xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) }; return sigs }()
 			flm1 := func() any { if (sigs == nil) { return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, map[any]any{})) }; return fnLblMap }()
 			dm1 := func() any { if (dataMap == nil) { return xaBeX64BuildDataMapLoop(modData, map[any]any{}) }; return dataMap }()
 			tasks := xaAirSplitChunksRr(
-				xaAirRtNamedForms(rforms),
+				xaAirRtW1nExpandLazyForms(xaAirRtNamedForms(rforms), nil),
 				nworkers,
 				id0,
 				10000000,
@@ -2544,12 +2544,12 @@ func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modD
 			}
 		}
 	} else {
-		fullForms := func() any { if (sigs == nil) { return xaAirRtFullMergedForms() }; return nil }()
+		fullForms := func() any { if (sigs == nil) { return xaAirRtFullMergedFormsLazy() }; return nil }()
 		sigs1 := func() any { if (sigs == nil) { return xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) }; return sigs }()
 		flm1 := func() any { if (sigs == nil) { return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, map[any]any{})) }; return fnLblMap }()
 		dm1 := func() any { if (dataMap == nil) { return xaBeX64BuildDataMapLoop(modData, map[any]any{}) }; return dataMap }()
 		res := xaAirParRtLowerCompileLoop(
-			xaAirRtNamedForms(rforms),
+			xaAirRtW1nExpandLazyForms(xaAirRtNamedForms(rforms), nil),
 			targetS,
 			sigs1,
 			bcloTbl,

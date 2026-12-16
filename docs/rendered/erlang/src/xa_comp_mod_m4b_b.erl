@@ -1196,13 +1196,13 @@ xa_comp_rt_par_full_worker(Task) ->
     Res = case (not (Starts =:= nil orelse Starts =:= [])) of
         true -> xa_comp_rt_tmpl_chunk_loop(Starts, xa_cmod_xcmid(M0), M0, 0, nil, nil, nil, nil, Tmpl);
         false ->
-            FullForms = xa_air_rt_full_merged_forms(),
+            FullForms = xa_air_rt_full_merged_forms_lazy(),
             Sigs = xa_air_rt_scan_mod_sigs(FullForms, xa_air_rt_default_sigs()),
             FullLblMap = xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(FullForms, #{})),
             RtDm = xa_be_x64_build_data_map_loop(RtData, #{}),
             Target = xa_air_ra_target_x64(),
             xa_air_par_rt_lower_compile_loop(
-                RtRforms,
+                xa_air_rt_w1n_expand_lazy_forms(RtRforms, nil),
                 "x86-64",
                 Sigs,
                 nil,
