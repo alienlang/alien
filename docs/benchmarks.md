@@ -1597,13 +1597,13 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
 
 ## 9. Additional A/B Harnesses
 
-- **Freestanding Typed Alien-S (`--target x86-64-none -O2 --verify-ir` vs GCC 11.5 / Clang 23.1 / Rust 1.99 `#![no_std]` `-O3`, 15 interleaved rounds on AMD EPYC Genoa, 5/5 bit-exact parity; [`results.json`](../bench/alien_s/results.json), [`bench/alien_s/README.md`](../bench/alien_s/README.md)):**
-  - `eq_bytes` (256 B): **10.17 ns** (`25.16 GB/s`; **1.37x** faster than Clang `13.95 ns`, **1.53x** faster than GCC `15.89 ns`, **2.02x** faster than Rust `20.58 ns`).
-  - `find_byte` (256 B): **22.20 ns** (`11.53 GB/s`; **1.16x** faster than Clang `26.79 ns`, **1.21x** faster than GCC `26.92 ns`, **1.31x** faster than Rust `28.97 ns`).
-  - `cmp_bytes` (256 B): **13.95 ns** (`18.35 GB/s`; **1.07x** faster than Clang `14.94 ns`, **1.10x** faster than GCC `16.06 ns`, **1.49x** faster than Rust `20.74 ns`).
-  - `scan_dec_exp` (10 B batch): **5.94 ns** (`168.24 Mcalls/s`; **1.05x** faster than Clang `6.33 ns`, **1.14x** faster than Rust `6.75 ns`; trails GCC `5.68 ns` by `0.27 ns` / `4.7%`, Active WIP).
-  - `crc32c_sw` (256 B, zero LUT): **1,271.98 ns** (`201.26 MB/s`; **1.16x** faster than Rust `1,476.73 ns`, **1.24x** faster than Clang `1,583.94 ns`, **2.35x** faster than GCC `2,994.74 ns`).
-  - Compiled `.text` footprint: **1,295 B** on `x86-64-none -O2` (`0` undefined symbols, smaller than Rust `1,355 B` with `2` panic relocations) and **1,340 B** on `aarch64-none -O2` (GCC `1,243 B`, Clang `995 B`).
+- **Freestanding Typed Alien-S (`--target x86-64-none -O2 --verify-ir` vs GCC 15.2 / Clang 23.1 / Rust 1.99 `#![no_std]` `-O3`, 9 interleaved rounds on AMD EPYC Genoa, 15/15 `#1` clean sweep, bit-exact parity; [`results.json`](../bench/alien_s/results.json), [`bench/alien_s/README.md`](../bench/alien_s/README.md)):**
+  - `eq_bytes` (256 B): **11.35 ns** (**1.47x** GCC `16.68 ns`, **1.42x** Clang `16.17 ns`, **1.85x** Rust `20.95 ns`).
+  - `cmp_bytes` (256 B): **16.57 ns** (**1.19x** GCC `19.66 ns`, **1.04x** Clang `17.24 ns`, **1.37x** Rust `22.64 ns`).
+  - `find_byte` (256 B): **24.08 ns** (**1.25x** GCC `30.09 ns`, **1.26x** Clang `30.27 ns`, **1.30x** Rust `31.30 ns`).
+  - `scan_dec_exp` (10 B batch): **5.86 ns** (**1.08x** GCC `6.30 ns`, **1.23x** Clang `7.19 ns`, **1.27x** Rust `7.47 ns`).
+  - `crc32c_sw` (256 B, zero LUT): **1,344.86 ns** (**2.23x** GCC `3,004.65 ns`, **1.21x** Clang `1,628.52 ns`, **1.13x** Rust `1,518.88 ns`).
+  - Compiled `.text` footprint: **1,295 B** on `x86-64-none -O2` (`0` undefined symbols, smaller than Rust `1,355 B` with `2` panic relocations) and **1,260 B** on `aarch64-none -O2` (GCC `1,243 B`, Clang `995 B`).
 
 - **Live Multi-Pillar Wasm32 Playground ([`bench/playground/results.json`](../bench/playground/results.json), [Live Playground](https://alienlang.github.io/alien/playground/)):**
   - **Footprint:** 7 zero-import `--verify-ir` Wasm32 binaries totaling **0.98 MiB** gz9 (`2.67 MiB` raw, `10.75 MiB` init RAM; eager cold shell **515.9 KiB** gz9)
