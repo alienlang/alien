@@ -22,6 +22,10 @@
   (def- ident-ch? ((b i64)) -> bool
     (or (ident-start? b) (and (fx>= b 48) (fx<= b 57))))
 
+  ;; Skip horizontal ASCII whitespace only (space/tab; never crosses line terminators per ECMA-262 [no LineTerminator here]).
+  (def- skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-hws s (fx+ i 1) n) i))
+
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (_cu/ws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
 
@@ -53,8 +57,9 @@
                 (push-tpl-text! (strbuf-push-byte! (strbuf-push-byte! sb 92) nx) s (fx+ i 2) end cap)))))
           ((fx= b 34) (push-tpl-text! (strbuf-push-str! sb "\\\"") s (fx+ i 1) end cap))
           ((fx= b 92) (push-tpl-text! (strbuf-push-str! sb "\\\\") s (fx+ i 1) end cap))
-          ((fx= b 10) (push-tpl-text! (strbuf-push-str! sb "\\n") s (fx+ i 1) end cap))
-          ((fx= b 13) (push-tpl-text! (strbuf-push-str! sb "\\r") s (fx+ i 1) end cap))
+          ((and (fx= b 13) (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 10))
+           (push-tpl-text! (strbuf-push-str! sb "\\n") s (fx+ i 2) end cap))
+          ((or (fx= b 10) (fx= b 13)) (push-tpl-text! (strbuf-push-str! sb "\\n") s (fx+ i 1) end cap))
           (t (push-tpl-text! (strbuf-push-byte! sb b) s (fx+ i 1) end cap))))))
 
   (def- skip-quoted ((s str) (i i64) (n i64) (q i64)) -> i64
@@ -207,43 +212,60 @@
                   (desugar-tpl-go v18s s (fx+ ex-end 1) n (fx+ ex-end 1) nil dep cap b5))))))))
       (t (desugar-tpl-go v18s s (fx+ i 1) n seg-st first dep cap sb))))
 
-  ;; Find end of expression body for an expression arrow `=> expr` (honors quotes, regexes, backticks, comments, and delimiters).
-  (def- find-arrow-expr-end ((s str) (i i64) (n i64) (p i64) (b i64) (k i64) (allow-nl bool)) -> i64
+  ;; Find end of expression body for an expression arrow `=> expr` (honors quotes, regexes, backticks, comments,
+  ;; balanced delimiters, and ternary `?` / `:` depth while skipping `??` and `?.`).
+  (def- find-arrow-expr-end ((s str) (i i64) (n i64) (p i64) (b i64) (k i64) (q i64) (allow-nl bool)) -> i64
     (if (fx>= i n)
       n
       (let ((c (byte s i)))
         (cond
           ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
-           (find-arrow-expr-end s (skip-line-comment s (fx+ i 2) n) n p b k allow-nl))
+           (find-arrow-expr-end s (skip-line-comment s (fx+ i 2) n) n p b k q allow-nl))
           ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
            (let ((ni (skip-block-comment s (fx+ i 2) n)))
-             (if (fx< ni 0) n (find-arrow-expr-end s ni n p b k allow-nl))))
+             (if (fx< ni 0) n (find-arrow-expr-end s ni n p b k q allow-nl))))
           ((and (fx= c 47) (regex-can-start? s i))
            (let ((ni (skip-regex-go s (fx+ i 1) n nil)))
-             (if (fx< ni 0) n (find-arrow-expr-end s ni n p b k allow-nl))))
+             (if (fx< ni 0) n (find-arrow-expr-end s ni n p b k q allow-nl))))
           ((or (fx= c 34) (fx= c 39))
-           (find-arrow-expr-end s (skip-quoted s (fx+ i 1) n c) n p b k allow-nl))
+           (find-arrow-expr-end s (skip-quoted s (fx+ i 1) n c) n p b k q allow-nl))
           ((fx= c 96)
-           (find-arrow-expr-end s (skip-backtick s (fx+ i 1) n 0) n p b k allow-nl))
-          ((fx= c 40) (find-arrow-expr-end s (fx+ i 1) n (fx+ p 1) b k allow-nl))
-          ((fx= c 41) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n (if (fx> p 0) (fx- p 1) 0) b k allow-nl)))
-          ((fx= c 91) (find-arrow-expr-end s (fx+ i 1) n p (fx+ b 1) k allow-nl))
-          ((fx= c 93) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n p (if (fx> b 0) (fx- b 1) 0) k allow-nl)))
-          ((fx= c 123) (find-arrow-expr-end s (fx+ i 1) n p b (fx+ k 1) allow-nl))
-          ((fx= c 125) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n p b (if (fx> k 0) (fx- k 1) 0) allow-nl)))
+           (find-arrow-expr-end s (skip-backtick s (fx+ i 1) n 0) n p b k q allow-nl))
+          ((fx= c 40) (find-arrow-expr-end s (fx+ i 1) n (fx+ p 1) b k q allow-nl))
+          ((fx= c 41) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n (if (fx> p 0) (fx- p 1) 0) b k q allow-nl)))
+          ((fx= c 91) (find-arrow-expr-end s (fx+ i 1) n p (fx+ b 1) k q allow-nl))
+          ((fx= c 93) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n p (if (fx> b 0) (fx- b 1) 0) k q allow-nl)))
+          ((fx= c 123) (find-arrow-expr-end s (fx+ i 1) n p b (fx+ k 1) q allow-nl))
+          ((fx= c 125) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n p b (if (fx> k 0) (fx- k 1) 0) q allow-nl)))
+          ((and (fx= p 0) (fx= b 0) (fx= k 0) (fx= c 63))
+           (let ((nx (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+             (cond
+               ((fx= nx 63) (find-arrow-expr-end s (fx+ i 2) n 0 0 0 q allow-nl))
+               ((and (fx= nx 46)
+                     (not (and (fx< (fx+ i 2) n) (fx>= (byte s (fx+ i 2)) 48) (fx<= (byte s (fx+ i 2)) 57))))
+                (find-arrow-expr-end s (fx+ i 2) n 0 0 0 q allow-nl))
+               (t (find-arrow-expr-end s (fx+ i 1) n 0 0 0 (fx+ q 1) allow-nl)))))
+          ((and (fx= p 0) (fx= b 0) (fx= k 0) (fx= c 58))
+           (if (fx= q 0) i (find-arrow-expr-end s (fx+ i 1) n 0 0 0 (fx- q 1) allow-nl)))
           ((and (fx= p 0) (fx= b 0) (fx= k 0)
                 (or (fx= c 44) (fx= c 59) (and (not allow-nl) (fx= c 10)))) i)
-          (t (find-arrow-expr-end s (fx+ i 1) n p b k allow-nl))))))
+          (t (find-arrow-expr-end s (fx+ i 1) n p b k q allow-nl))))))
 
-  ;; Find closing `)` for a parenthesized parameter list `(a, b)`, returning -1 if non-param tokens appear.
+  ;; Validate strict parenthesized arrow parameter list `()` or `(id (, id)*)` and return index of closing `)`, or -1.
+  (def- match-arrow-params-go ((s str) (i0 i64) (n i64) (st i64)) -> i64
+    (let ((i (skip-ws s i0 n)))
+      (if (fx>= i n)
+        -1
+        (let ((c (byte s i)))
+          (cond
+            ((fx= c 41) (if (fx= st 2) -1 i))
+            ((fx= c 44) (if (fx= st 1) (match-arrow-params-go s (fx+ i 1) n 2) -1))
+            ((and (not (fx= st 1)) (ident-start? c))
+             (match-arrow-params-go s (ident-end s i n) n 1))
+            (t -1))))))
+
   (def- match-arrow-params ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      -1
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 41) i)
-          ((or (ident-ch? c) (_cu/ws? c) (fx= c 44)) (match-arrow-params s (fx+ i 1) n))
-          (t -1)))))
+    (match-arrow-params-go s i n 0))
 
   (def- ident-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (ident-ch? (byte s i))) (ident-end s (fx+ i 1) n) i))
@@ -406,7 +428,7 @@
                ((res/Ok body-js)
                 (cons (fx+ rb 1) (cat "function(" params ") {" body-js "}")))))))
         (t
-         (let ((eend (find-arrow-expr-end s b0 n 0 0 0 nil)))
+         (let ((eend (find-arrow-expr-end s b0 n 0 0 0 0 nil)))
            (if (body-uses-lexical-this? s b0 eend)
              (cons -1 "")
              (match (desugar-pass v18s (sub s b0 eend) (fx+ dep 2) cap)
@@ -614,7 +636,7 @@
            ;; Parenthesized arrow `(a, b) => ...`
            ((fx= b 40)
             (let* ((rp (match-arrow-params s (fx+ i 1) n))
-                   (ar (if (fx>= rp 0) (skip-ws s (fx+ rp 1) n) -1)))
+                   (ar (if (fx>= rp 0) (skip-hws s (fx+ rp 1) n) -1)))
               (if (and (fx>= ar 0) (at-arrow? s ar n))
                 (let ((r (emit-arrow v18s s (sub s (fx+ i 1) rp) (fx+ ar 2) n dep cap)))
                   (if (fx< (car r) 0) (res/Err "invalid arrow function body")
@@ -631,7 +653,7 @@
                    (scan-go v18s fi1 s (car fo) n dep cap (fx+ for-id 1) (strbuf-push-str! sb (cdr fo))))
                   (t (scan-go v18s fi1 s (fx+ i 3) n dep cap for-id (strbuf-push-str! sb "for")))))
               (let* ((ie (ident-end s i n))
-                     (ar (skip-ws s ie n))
+                     (ar (skip-hws s ie n))
                      (id (sub s i ie)))
                 (if (and (at-arrow? s ar n) (not (equal id "return")) (not (equal id "case")))
                   (let ((r (emit-arrow v18s s id (fx+ ar 2) n dep cap)))
