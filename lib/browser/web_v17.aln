@@ -23,7 +23,8 @@
           inputeditres-sel0 inputeditres-sel1 inputeditres-copy-ok
           v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit?
           v17-find-admit? v17-find-step-idx
-          v17-live-fx-budget-ok? v17-gif-meta-ok?)
+          v17-live-fx-budget-ok? v17-gif-meta-ok?
+          v17-var-candidate? v17-css-var-cycles v17-css-var-cycles-str v17-css-var-cycles-dec)
 
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
@@ -673,4 +674,202 @@
             (fx< frames 20) (fx> frames 256) (fx< delay-cs 2) (fx> delay-cs 300)
             (fx< tbytes 32) (fx> tbytes 1572864))
       nil
-      (fx= (vs/sec-gif-showcase-v17-ok w h frames delay-cs tbytes) 1))))
+      (fx= (vs/sec-gif-showcase-v17-ok w h frames delay-cs tbytes) 1)))
+
+  ;; --- 7. Linear-Time CSS var() Dependency Cycle Analysis (O(V + E) Tarjan SCC) ---
+
+  ;; True when some `(` in s at or after i follows ASCII case-insensitive `var`.
+  (def v17-var-candidate? ((s str) (i i64)) -> bool
+    (let ((lp (bytes-find-byte s i 40)))
+      (cond
+        ((fx< lp 0) nil)
+        ((and (fx>= lp 3)
+              (or (fx= (byte s (fx- lp 3)) 118) (fx= (byte s (fx- lp 3)) 86))
+              (or (fx= (byte s (fx- lp 2)) 97) (fx= (byte s (fx- lp 2)) 65))
+              (or (fx= (byte s (fx- lp 1)) 114) (fx= (byte s (fx- lp 1)) 82)))
+         t)
+        (t (v17-var-candidate? s (fx+ lp 1))))))
+
+  ;; Index past a CSS quoted string opened by quote byte q at i - 1 (CSS Syntax 3 escapes and bad-string newlines).
+  (def- vc-skip-str ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) q) (fx+ i 1))
+      ((let ((b (byte s i))) (or (fx= b 10) (fx= b 12) (fx= b 13))) i)
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10))
+       (vc-skip-str s (fx+ i 3) n q))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (vc-skip-str s (fx+ i 2) n q))
+      (t (vc-skip-str s (fx+ i 1) n q))))
+
+  ;; First index >= i in s[i, n) holding `,`, `)`, `(`, `"`, or `'`, or n when absent.
+  (def- vc-name-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (fx= b 44) (fx= b 41) (fx= b 40) (fx= b 34) (fx= b 39)) i (vc-name-end s (fx+ i 1) n)))))
+
+  ;; Prepend every element of xs onto acc in reverse order.
+  (def- vc-rev-prepend ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (vc-rev-prepend (cdr xs) (cons (car xs) acc))))
+
+  ;; True when an unprefixed ASCII case-insensitive `var(` call begins at s[i].
+  (def- vc-var-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= (fx+ i 4) n)
+         (or (fx= (byte s i) 118) (fx= (byte s i) 86))
+         (or (fx= (byte s (fx+ i 1)) 97) (fx= (byte s (fx+ i 1)) 65))
+         (or (fx= (byte s (fx+ i 2)) 114) (fx= (byte s (fx+ i 2)) 82))
+         (fx= (byte s (fx+ i 3)) 40)
+         (or (fx= i 0) (not (_cu/ident-byte? (byte s (fx- i 1)))))))
+
+  ;; Single-pass O(len(s)) extraction of closed var() target ids (including fallbacks) from s[i, n).
+  (def- vc-scan-edges ((s str) (i i64) (n i64) (ids (map str i64)) (d i64)
+                       (pend (list (pair i64 i64))) (cur (list i64)) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 34) (fx= b 39)) (vc-scan-edges s (vc-skip-str s (fx+ i 1) n b) n ids d pend cur acc))
+          ((vc-var-at? s i n)
+           (let* ((a (fx+ i 4)) (k (vc-name-end s a n)))
+             (cond
+               ((fx>= k n) acc)
+               ((fx= (byte s k) 41)
+                (let ((vid (get-or ids (trim (sub s a k)) -1)))
+                  (if (null pend)
+                    (vc-scan-edges s (fx+ k 1) n ids d nil nil (if (fx>= vid 0) (cons vid acc) acc))
+                    (vc-scan-edges s (fx+ k 1) n ids d pend (if (fx>= vid 0) (cons vid cur) cur) acc))))
+               ((fx= (byte s k) 44)
+                (let ((vid (get-or ids (trim (sub s a k)) -1)))
+                  (vc-scan-edges s (fx+ k 1) n ids (fx+ d 1) (cons (cons d vid) pend) cur acc)))
+               (t (vc-scan-edges s k n ids (fx+ d 1) (cons (cons d -1) pend) cur acc)))))
+          ((fx= b 40) (vc-scan-edges s (fx+ i 1) n ids (fx+ d 1) pend cur acc))
+          ((and (fx= b 41) (fx> d 0))
+           (let ((d1 (fx- d 1)))
+             (if (and (not (null pend)) (fx= (car (car pend)) d1))
+               (let* ((vid (cdr (car pend))) (p1 (cdr pend)) (c1 (if (fx>= vid 0) (cons vid cur) cur)))
+                 (if (null p1)
+                   (vc-scan-edges s (fx+ i 1) n ids d1 nil nil (vc-rev-prepend c1 acc))
+                   (vc-scan-edges s (fx+ i 1) n ids d1 p1 c1 acc)))
+               (vc-scan-edges s (fx+ i 1) n ids d1 pend cur acc))))
+          (t (vc-scan-edges s (fx+ i 1) n ids d pend cur acc))))))
+
+  ;; Collect non-internal keys whose values may contain `var(` into (values rev-names id-map count).
+  (def- vc-index-keys ((ks (list str)) (vars (map str str)) (n i64) (ns (list str)) (ids (map str i64)))
+      -> (values (list str) (map str i64) i64)
+    (if (null ks)
+      (values ns ids n)
+      (let ((k (car ks)))
+        (if (and (fx> (len k) 0) (not (fx= (byte k 0) 32)))
+          (let ((sv (get vars k)))
+            (if (and (fx>= (len sv) 6) (v17-var-candidate? sv 0))
+              (vc-index-keys (cdr ks) vars (fx+ n 1) (cons k ns) (put ids k n))
+              (vc-index-keys (cdr ks) vars n ns ids)))
+          (vc-index-keys (cdr ks) vars n ns ids)))))
+
+  ;; Populate names and adjacency vectors from reversed active-key list in O(V + total_bytes).
+  (def- vc-fill-graph ((ns (list str)) (i i64) (vars (map str str)) (ids (map str i64))
+                       (names (!vec str)) (adj (!vec (list i64)))) -> (values (vec str) (vec (list i64)))
+    (if (null ns)
+      (values names adj)
+      (let* ((k (car ns))
+             (sv (get vars k))
+             (es (vc-scan-edges sv 0 (len sv) ids 0 nil nil nil))
+             ((n1 (!vec str)) (vec-set names i k))
+             ((a1 (!vec (list i64))) (vec-set adj i es)))
+        (vc-fill-graph (cdr ns) (fx- i 1) vars ids n1 a1))))
+
+  ;; Clear on-stk (and mark cyc when multi) for every node in tarj down to u.
+  (def- vc-tarjan-pop ((st !i64-vec) (n i64) (u i64) (tarj (list i64)) (multi bool)) -> !i64-vec
+    (if (null tarj)
+      st
+      (let* ((x (car tarj))
+             ((s1 !i64-vec) (i64-vec-set st (fx+ (fx* 2 n) x) 0))
+             ((s2 !i64-vec) (if multi (i64-vec-set s1 (fx+ (fx* 3 n) x) 1) s1)))
+        (if (fx= x u) s2 (vc-tarjan-pop s2 n u (cdr tarj) multi)))))
+
+  ;; Drop nodes from tarj down to and including u.
+  (def- vc-tarjan-drop ((u i64) (tarj (list i64))) -> (list i64)
+    (cond ((null tarj) nil) ((fx= (car tarj) u) (cdr tarj)) (t (vc-tarjan-drop u (cdr tarj)))))
+
+  ;; Iterative self-tail-recursive O(V + E) Tarjan SCC over packed 4*n state [disc | low | on-stk | cyc].
+  (def- vc-tarjan ((root i64) (n i64) (adj (vec (list i64))) (st !i64-vec) (tarj (list i64))
+                   (call (list (pair i64 (list i64)))) (timer i64)) -> i64-vec
+    (if (null call)
+      (cond
+        ((fx>= root n) st)
+        ((fx> (i64-vec-ref st root) 0) (vc-tarjan (fx+ root 1) n adj st tarj nil timer))
+        (t
+         (let* (((s1 !i64-vec) (i64-vec-set st root timer))
+                ((s2 !i64-vec) (i64-vec-set s1 (fx+ n root) timer))
+                ((s3 !i64-vec) (i64-vec-set s2 (fx+ (fx* 2 n) root) 1)))
+           (vc-tarjan (fx+ root 1) n adj s3 (cons root tarj) (cons (cons root (at adj root)) nil) (fx+ timer 1)))))
+      (let* ((fr (car call)) (u (car fr)) (es (cdr fr)) (rest (cdr call)))
+        (if (not (null es))
+          (let ((w (car es)) (c1 (cons (cons u (cdr es)) rest)))
+            (cond
+              ((fx= w u)
+               (let (((s1 !i64-vec) (i64-vec-set st (fx+ (fx* 3 n) u) 1)))
+                 (vc-tarjan root n adj s1 tarj c1 timer)))
+              ((fx= (i64-vec-ref st w) 0)
+               (let* (((s1 !i64-vec) (i64-vec-set st w timer))
+                      ((s2 !i64-vec) (i64-vec-set s1 (fx+ n w) timer))
+                      ((s3 !i64-vec) (i64-vec-set s2 (fx+ (fx* 2 n) w) 1)))
+                 (vc-tarjan root n adj s3 (cons w tarj) (cons (cons w (at adj w)) c1) (fx+ timer 1))))
+              ((fx= (i64-vec-ref st (fx+ (fx* 2 n) w)) 1)
+               (let* ((dw (i64-vec-ref st w))
+                      (lu (i64-vec-ref st (fx+ n u)))
+                      ((s1 !i64-vec) (if (fx< dw lu) (i64-vec-set st (fx+ n u) dw) st)))
+                 (vc-tarjan root n adj s1 tarj c1 timer)))
+              (t (vc-tarjan root n adj st tarj c1 timer))))
+          (let ((du (i64-vec-ref st u)) (lu (i64-vec-ref st (fx+ n u))))
+            (cond
+              ((fx= lu du)
+               (let* ((multi (and (not (null tarj)) (not (fx= (car tarj) u))))
+                      ((s1 !i64-vec) (vc-tarjan-pop st n u tarj multi)))
+                 (vc-tarjan root n adj s1 (vc-tarjan-drop u tarj) rest timer)))
+              ((null rest) (vc-tarjan root n adj st tarj nil timer))
+              (t
+               (let* ((p (car (car rest))) (lp (i64-vec-ref st (fx+ n p)))
+                      ((s1 !i64-vec) (if (fx< lu lp) (i64-vec-set st (fx+ n p) lu) st)))
+                 (vc-tarjan root n adj s1 tarj rest timer)))))))))
+
+  ;; Collect cyclic variable names from st[3*n .. 4*n) into a sentinel-tagged cycle map.
+  (def- vc-collect-cyc ((names (vec str)) (st i64-vec) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
+    (if (fx>= i n)
+      acc
+      (vc-collect-cyc names st (fx+ i 1) n
+        (if (fx= (i64-vec-ref st (fx+ (fx* 3 n) i)) 1) (put acc (at names i) 1) acc))))
+
+  ;; Exact set of CSS custom properties in vars participating in any dependency cycle (O(V + E)), tagged with `"" -> 1`.
+  (def v17-css-var-cycles ((vars (map str str))) -> (map str i64)
+    (bind (ns ids n) (vc-index-keys (map-keys vars) vars 0 nil (map))
+      (if (fx= n 0)
+        (map "" 1)
+        (bind (names adj) (vc-fill-graph ns (fx- n 1) vars ids (vec-make n "") (vec-make n nil))
+          (let ((st (vc-tarjan 0 n adj (i64-vec-make (fx* 4 n) 0) nil nil 1)))
+            (vc-collect-cyc names st 0 n (map "" 1)))))))
+
+  ;; Encode cyclic keys delimited by byte 1, returning "?" if any cyclic key contains byte 1.
+  (def- vc-enc-go ((ks (list str)) (sb !strbuf)) -> str
+    (cond
+      ((null ks) (strbuf-to-str (strbuf-push-byte! sb 1)))
+      ((fx= (len (car ks)) 0) (vc-enc-go (cdr ks) sb))
+      ((fx>= (bytes-find-byte (car ks) 0 1) 0) "?")
+      (t (vc-enc-go (cdr ks) (strbuf-push-str! (strbuf-push-byte! sb 1) (car ks))))))
+
+  ;; Serialize a cycle map into a compact cache string (`""` when acyclic, `\x01`-delimited names, or `"?"` if uncacheable).
+  (def v17-css-var-cycles-str ((cyc (map str i64))) -> str
+    (if (fx<= (len cyc) 1) "" (vc-enc-go (map-keys cyc) (strbuf-new 64))))
+
+  ;; Decode byte-1 delimited cyclic variable names back into a sentinel-tagged cycle map.
+  (def- vc-dec-go ((s str) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
+    (if (fx>= i n)
+      acc
+      (let ((nx (bytes-find-byte s i 1)))
+        (if (fx< nx 0)
+          acc
+          (vc-dec-go s (fx+ nx 1) n (if (fx> nx i) (put acc (sub s i nx) 1) acc))))))
+
+  ;; Reconstruct a sentinel-tagged cycle map from v17-css-var-cycles-str output (`""` -> empty in O(1)).
+  (def v17-css-var-cycles-dec ((enc str)) -> (map str i64)
+    (if (fx= (len enc) 0) (map "" 1) (vc-dec-go enc 1 (len enc) (map "" 1)))))

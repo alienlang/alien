@@ -718,8 +718,11 @@
   (def- js-typeof ((v JsVal)) -> str
     (match v ((JNum _) "number") ((JStr _) "string") ((JBool _) "boolean") ((JUndef) "undefined")
              ((JFn _ _) "function") ((JNative _) "function") ((JBudgetNative _) "function") (_ "object")))
+  (def- js-str-to-num ((s str)) -> f64
+    (let* ((n (len s)) (rx (bi/radix-literal s)) (r (if (cdr rx) (cons (car rx) n) (bi/num-prefix s 0 n))) (e (cdr r)))
+      (if (= (bi/js-skip-ws s (if (< e 0) 0 e) n) n) (if (< e 0) 0.0 (car r)) (f64/ 0.0 0.0))))
   (def- js-to-num ((v JsVal)) -> f64
-    (match v ((JNum x) x) ((JBool b) (if b 1.0 0.0)) ((JNull) 0.0) ((JStr s) (bi/str-to-num s)) (_ (f64/ 0.0 0.0))))
+    (match v ((JNum x) x) ((JBool b) (if b 1.0 0.0)) ((JNull) 0.0) ((JStr s) (js-str-to-num s)) (_ (f64/ 0.0 0.0))))
   (def- val-bytes ((v JsVal)) -> i64
     (match v ((JStr s) (+ 8 (len s))) ((JArr xs) (+ 16 (* 16 (len xs)))) ((JObj m) (+ 16 (* 32 (len m)))) (_ 8)))
   ;; Deep approximate heap bytes of a freshly allocated value (delegated to `js_dom_v14`).
@@ -1217,7 +1220,7 @@
       (if (not (and (or (equal op "*") (equal op "/") (equal op "%")) (sym-tok? tk))) (StepOk lhs pos r)
         (match (eval-primary toks (+ pos 1) r lims (+ depth 1))
           ((StepOk rhs p1 r1)
-           (let ((a (match lhs ((JNum x) x) (_ 0.0))) (b (match rhs ((JNum x) x) (_ 0.0))))
+           (let ((a (js-to-num lhs)) (b (js-to-num rhs)))
              (eval-mul-tail toks (JNum (if (equal op "%") (bi/js-rem a b) (d11/num-arith-op op a b))) p1 r1 lims depth)))
           (other other)))))
   (def- eval-add ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
@@ -1231,10 +1234,12 @@
           ((StepOk rhs p1 r1)
            (if (and (equal op "+") (or (match lhs ((JStr _) t) (_ nil)) (match rhs ((JStr _) t) (_ nil))))
              (match (concat-str-step (js-val-to-str lhs) (js-val-to-str rhs) p1 r1 lims) ((StepOk v _ r2) (eval-add-tail toks v p1 r2 lims depth)) (other other))
-             (let ((a (match lhs ((JNum x) x) (_ 0.0))) (b (match rhs ((JNum x) x) (_ 0.0))))
+             (let ((a (js-to-num lhs)) (b (js-to-num rhs)))
                (eval-add-tail toks (JNum (d11/num-arith-op op a b)) p1 r1 lims depth))))
           (other other)))))
-  (def- nan-val? ((v JsVal)) -> bool (match v ((JNum x) (not (f64= x x))) (_ nil)))
+  (def- js-loose-eq? ((a JsVal) (b JsVal)) -> bool
+    (cond ((js-val-strict-eq? a b) t) ((and (nullish? a) (nullish? b)) t) ((or (nullish? a) (nullish? b)) nil)
+          ((or (match a ((JNum _) t) ((JBool _) t) (_ nil)) (match b ((JNum _) t) ((JBool _) t) (_ nil))) (f64= (js-to-num a) (js-to-num b))) (t nil)))
   (def- eval-cmp ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-add toks pos r lims (+ depth 1)) lhs p1 r1
       (let* ((tk (bi/tok-at toks p1)) (op (bi/jtok-val tk)))
@@ -1242,10 +1247,11 @@
                           (equal op "===") (equal op "!==") (equal op "==") (equal op "!=")) (sym-tok? tk)))
           (StepOk lhs p1 r1)
           (with-step (eval-add toks (+ p1 1) r1 lims (+ depth 1)) rhs p2 r2
-            (let* ((a (match lhs ((JNum x) x) (_ 0.0))) (b (match rhs ((JNum x) x) (_ 0.0))) (nc (d11/num-cmp-op op a b))
-                   (leq (and (not (nan-val? lhs)) (not (nan-val? rhs)) (equal (js-val-to-str lhs) (js-val-to-str rhs))))
-                   (bv (cond ((>= nc 0) (= nc 1)) ((equal op "===") (js-val-strict-eq? lhs rhs))
-                             ((equal op "!==") (not (js-val-strict-eq? lhs rhs))) ((equal op "==") leq) (t (not leq)))))
+            (let* ((nc (d11/num-cmp-op op (js-to-num lhs) (js-to-num rhs)))
+                   (bv (cond ((>= nc 0)
+                              (match lhs ((JStr sa) (match rhs ((JStr sb) (let ((c (d11/str-cmp-op op sa sb))) (and (not (null c)) c))) (_ (= nc 1)))) (_ (= nc 1))))
+                             ((equal op "===") (js-val-strict-eq? lhs rhs)) ((equal op "!==") (not (js-val-strict-eq? lhs rhs)))
+                             ((equal op "==") (js-loose-eq? lhs rhs)) (t (not (js-loose-eq? lhs rhs))))))
               (StepOk (JBool bv) p2 r2)))))))
 
   ;; Execute a single statement (StepFatal ALWAYS propagates directly out of try/catch/finally).

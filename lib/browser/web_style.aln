@@ -798,42 +798,57 @@
                       ((or (equal p "background") (equal p "background-color")) "imp:bg") ((equal p "border-color") "imp:bc") (t ""))))
          (if (fx= (len k) 0) st (sp st k 1))))))
 
-  ;; Phase 1a: collect custom properties `--*` first so `font-size: var(--sz); --sz: 24px;` resolves cleanly.
-  (def- apply-decls-vars ((st Sty) (ds (list css/CssDecl))) -> Sty
+  ;; Collect `--*` custom properties into vs, tracking whether any changed and whether any new value contains `var(`.
+  (def- apply-vars-go ((vs (map str str)) (ds (list css/CssDecl)) (chg bool) (new-var bool)) -> (values (map str str) bool bool)
     (if (null ds)
-      st
+      (values vs chg new-var)
       (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
         (if (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
-          (apply-decls-vars (set-vars st (put (sty-vars st) p dv)) (cdr ds))
-          (apply-decls-vars st (cdr ds))))))
+          (apply-vars-go (put vs p dv) (cdr ds) t (or new-var (and (fx>= (len dv) 6) (w17/v17-var-candidate? dv 0))))
+          (apply-vars-go vs (cdr ds) chg new-var)))))
+
+  ;; Phase 1a: collect custom properties `--*` first and refresh cached O(V + E) cycle metadata once per table change.
+  (def- apply-decls-vars ((st Sty) (ds (list css/CssDecl))) -> Sty
+    (bind (vs chg new-var) (apply-vars-go (sty-vars st) ds nil nil)
+      (if (not chg)
+        st
+        (let* ((zero-cyc (and (has vs " __cyc") (fx= (len (get vs " __cyc")) 0)))
+               (vs1 (if new-var (put vs " __has_var" "1") vs)))
+          (cond
+            ((not (has vs1 " __has_var")) (set-vars st (put vs1 " __cyc" "")))
+            ((and zero-cyc (not new-var)) (set-vars st vs1))
+            (t (set-vars st (put vs1 " __cyc" (w17/v17-css-var-cycles-str (w17/v17-css-var-cycles vs1))))))))))
 
   ;; Phase 1b: resolve `font-size` / `font` against immutable parent-fs and actual vw.
-  (def- apply-decls-p1 ((st Sty) (ds (list css/CssDecl)) (parent-fs i64) (vw i64)) -> Sty
+  (def- apply-decls-p1 ((st Sty) (ds (list css/CssDecl)) (parent-fs i64) (vw i64) (cyc (map str i64))) -> Sty
     (if (null ds)
       st
       (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
         (if (or (equal p "font-size") (equal p "font"))
-          (let ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var dv (sty-vars st)))))
-            (apply-decls-p1 (apply-font-vp st p rv parent-fs vw) (cdr ds) parent-fs vw))
-          (apply-decls-p1 st (cdr ds) parent-fs vw)))))
+          (let ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var-cyc dv (sty-vars st) cyc))))
+            (apply-decls-p1 (apply-font-vp st p rv parent-fs vw) (cdr ds) parent-fs vw cyc))
+          (apply-decls-p1 st (cdr ds) parent-fs vw cyc)))))
 
   ;; Phase 2 of two-phase cascade: apply all non-var, non-font-size layout/visual declarations against finalized font-size.
-  (def- apply-decls-p2 ((st Sty) (ds (list css/CssDecl)) (vw i64)) -> Sty
+  (def- apply-decls-p2 ((st Sty) (ds (list css/CssDecl)) (vw i64) (cyc (map str i64))) -> Sty
     (if (null ds)
       st
       (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
         (if (or (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45)) (equal p "font-size"))
-          (apply-decls-p2 st (cdr ds) vw)
-          (let* ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var dv (sty-vars st))))
+          (apply-decls-p2 st (cdr ds) vw cyc)
+          (let* ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var-cyc dv (sty-vars st) cyc)))
                  (st1 (apply-decl st p rv vw))
                  (st2 (if (and (css/cssdecl-important d) (not (eq st1 st))) (mark-imp-dim st1 p t) st1)))
-            (apply-decls-p2 st2 (cdr ds) vw))))))
+            (apply-decls-p2 st2 (cdr ds) vw cyc))))))
 
   (def- res-cc ((st Sty) (ks (list str)) (fg i64)) -> Sty
     (if (null ks) st (res-cc (if (fx= (sg st (car ks) 0) -2) (sp st (car ks) fg) st) (cdr ks) fg)))
   (def apply-decls ((st Sty) (ds (list css/CssDecl)) (vw i64)) -> Sty
     (if (null ds) st
-      (let* ((st2 (apply-decls-p2 (apply-decls-p1 (apply-decls-vars st ds) ds (sty-fs st) vw) ds vw)))
+      (let* ((st0 (apply-decls-vars st ds))
+             (cstr (get-or (sty-vars st0) " __cyc" ""))
+             (cyc (if (and (fx> (len cstr) 0) (fx= (byte cstr 0) 1)) (w17/v17-css-var-cycles-dec cstr) (map)))
+             (st2 (apply-decls-p2 (apply-decls-p1 st0 ds (sty-fs st) vw cyc) ds vw cyc)))
         (if (sty-has-box st2) (res-cc st2 (list "bg" "bc" "blc" "brc" "btc" "bbc") (sty-fg st2)) st2))))
 
   ;; camelCase -> kebab-case loop.

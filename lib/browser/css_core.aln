@@ -7,7 +7,7 @@
           CssRule make-cssrule cssrule-p cssrule-selector cssrule-specificity cssrule-decls cssrule-order
           CssSheet make-csssheet csssheet-p csssheet-rules csssheet-urls-found csssheet-index
           css-parse-stylesheet css-parse-stylesheet-forgiving css-parse-inline-decls css-parse-decls-fast css-specificity-of
-          css-color-rgba css-rgb-rgba css-hsl-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var
+          css-color-rgba css-rgb-rgba css-hsl-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var css-resolve-var-cyc
           css-rule-bucket-key css-index-rules css-cascade-decls-for-elem
           css-selector-matches-elem? css-ws? css-strip-comments css-trim-l css-trim-r css-trim css-side-idx
           css-milli css-opacity-q8 css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls
@@ -1167,73 +1167,85 @@
           ((fx= b 41) (if (fx= d 0) i (match-var-rparen s (fx+ i 1) n (fx- d 1))))
           (t (match-var-rparen s (fx+ i 1) n d))))))
 
-  ;; Resolve one `var(inner)` body (inside `(` and `)`), charging 1 + len(val)/64 against bud and tracking seen for defined vars.
+  ;; Resolve or lazily compute the O(V + E) cyclic custom-property map once per var-table/call.
+  (def- ensure-var-cyc ((vars (map str str)) (cyc (map str i64))) -> (map str i64)
+    (cond
+      ((has cyc "") cyc)
+      ((has vars " __cyc")
+       (let ((enc (get vars " __cyc")))
+         (cond ((fx= (len enc) 0) (map "" 1)) ((fx= (byte enc 0) 1) (w17/v17-css-var-cycles-dec enc)) (t (w17/v17-css-var-cycles vars)))))
+      (t (w17/v17-css-var-cycles vars))))
+
+  ;; Resolve one `var(inner)` body (inside `(` and `)`), charging 1 + len(val)/64 against bud and caching O(V + E) cycles.
   (def- resolve-one-var ((s str) (a i64) (b i64) (vars (map str str)) (depth i64)
-                         (bud i64) (seen (list str))) -> (pair str i64)
+                         (bud i64) (seen (list str)) (cyc (map str i64))) -> (values str i64 (map str i64))
     (let* ((inner (fast-trim (sub s a b)))
            (comma (bytes-find-byte inner 0 44))
            (vname (if (fx< comma 0) inner (fast-trim (sub inner 0 comma))))
            (fb (if (fx< comma 0) "" (fast-trim (sub inner (fx+ comma 1) (len inner)))))
            (has-v (has vars vname)))
-      (cond
-        ((not has-v)
-         (if (fx= (len fb) 0) (cons "" (fx- bud 1))
-           (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen)))
-        ((not (null (member vname seen)))
-         (if (fx= (len fb) 0) (cons "" (fx- bud 1))
-           (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen)))
-        (t
-         (let* ((sv (get vars vname))
-                (r (resolve-css-var-b sv vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len sv) 6))) (cons vname seen))))
-           (if (and (fx= (len (car r)) 0) (fx> (len fb) 0))
-             (resolve-css-var-b fb vars (fx+ depth 1) (cdr r) seen)
-             r))))))
+      (if (not has-v)
+        (if (fx= (len fb) 0) (values "" (fx- bud 1) cyc)
+          (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen cyc))
+        (let* ((sv (get vars vname))
+               (has-call (and (fx>= (len sv) 6) (var-candidate? sv 0)))
+               (cyc1 (if has-call (ensure-var-cyc vars cyc) cyc)))
+          (cond
+            ((and has-call (has cyc1 vname))
+             (if (fx= (len fb) 0) (values "" (fx- bud 1) cyc1)
+               (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen cyc1)))
+            ((not (null (member vname seen))) (values "" (fx- bud 1) cyc1))
+            (t
+             (bind (rv rb rc) (resolve-css-var-b sv vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len sv) 6))) (cons vname seen) cyc1)
+               (if (and (fx= (len rv) 0) (fx> (len fb) 0))
+                 (resolve-css-var-b fb vars (fx+ depth 1) rb seen rc)
+                 (values rv rb rc)))))))))
 
   ;; Substitute var(--name[, fallback]) calls in s[i, n) starting with first call at vp (depth <= 8, output <= 16 KiB,
-  ;; weighted budget bud where each substitution costs 1 + len(val)/64, cycles yield ""); returns (text . rem-budget).
+  ;; weighted budget bud where each substitution costs 1 + len(val)/64, cycles yield ""); returns (values text rem-budget cyc).
   (def- resolve-vars-scan ((s str) (i i64) (n i64) (vp i64) (vars (map str str)) (depth i64) (sb !strbuf)
-                           (bud i64) (seen (list str))) -> (pair str i64)
+                           (bud i64) (seen (list str)) (cyc (map str i64))) -> (values str i64 (map str i64))
     (if (or (fx<= bud 0) (fx< vp 0))
-      (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) bud)
+      (values (strbuf-to-str (strbuf-push-slice! sb s i n)) bud cyc)
       (let ((rp (match-var-rparen s (fx+ vp 4) n 0)))
         (if (fx< rp 0)
-          (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) bud)
-          (let* ((rr (resolve-one-var s (fx+ vp 4) rp vars depth bud seen))
-                 (nb (cdr rr))
-                 ((s1 !strbuf) (if (fx> vp i) (strbuf-push-slice! sb s i vp) sb))
-                 ((s2 !strbuf) (strbuf-push-str! s1 (car rr)))
-                 (ni (fx+ rp 1)))
-            (if (or (fx> (strbuf-len s2) 16384) (fx<= nb 0))
-              (cons "" 0)
-              (resolve-vars-scan s ni n (find-var-call s ni n) vars depth s2 nb seen)))))))
+          (values (strbuf-to-str (strbuf-push-slice! sb s i n)) bud cyc)
+          (bind (rv nb rc) (resolve-one-var s (fx+ vp 4) rp vars depth bud seen cyc)
+            (let* (((s1 !strbuf) (if (fx> vp i) (strbuf-push-slice! sb s i vp) sb))
+                   ((s2 !strbuf) (strbuf-push-str! s1 rv))
+                   (ni (fx+ rp 1)))
+              (if (or (fx> (strbuf-len s2) 16384) (fx<= nb 0))
+                (values "" 0 rc)
+                (resolve-vars-scan s ni n (find-var-call s ni n) vars depth s2 nb seen rc))))))))
 
-  ;; `resolve-css-var` with native `var(` candidate pre-check, single-var zero-strbuf fast path, weighted budget, and cycle stack.
-  (def- resolve-css-var-b ((val str) (vars (map str str)) (depth i64) (bud i64) (seen (list str))) -> (pair str i64)
+  ;; `resolve-css-var` with native `var(` candidate pre-check, single-var zero-strbuf fast path, weighted budget, and cycle cache.
+  (def- resolve-css-var-b ((val str) (vars (map str str)) (depth i64) (bud i64)
+                           (seen (list str)) (cyc (map str i64))) -> (values str i64 (map str i64))
     (cond
-      ((fx<= bud 0) (cons "" 0))
-      ((or (fx< (len val) 6) (and (fx> depth 0) (not (var-candidate? val 0)))) (cons (fast-trim val) bud))
+      ((fx<= bud 0) (values "" 0 cyc))
+      ((or (fx< (len val) 6) (and (fx> depth 0) (not (var-candidate? val 0)))) (values (fast-trim val) bud cyc))
       (t
        (let* ((s (fast-trim val)) (n (len s)) (vp (find-var-call s 0 n)))
          (cond
-           ((fx< vp 0) (cons s bud))
-           ((or (fx>= depth 8) (fx> n 4096)) (cons "" 0))
+           ((fx< vp 0) (values s bud cyc))
+           ((or (fx>= depth 8) (fx> n 4096)) (values "" 0 cyc))
            (t
             (let ((rp (if (fx= vp 0) (match-var-rparen s 4 n 0) -1)))
               (if (fx= rp (fx- n 1))
-                (let* ((rr (resolve-one-var s 4 rp vars depth bud seen)) (out (car rr)))
-                  (if (or (fx<= (cdr rr) 0) (fx> (len out) 16384)) (cons "" 0) rr))
-                (let* ((rr (resolve-vars-scan s 0 n vp vars depth (strbuf-new (fx+ n 16)) bud seen)) (out (car rr)))
-                  (if (or (fx<= (cdr rr) 0) (fx> (len out) 16384)) (cons "" 0) (cons (fast-trim out) (cdr rr))))))))))))
+                (bind (out rb rc) (resolve-one-var s 4 rp vars depth bud seen cyc)
+                  (if (or (fx<= rb 0) (fx> (len out) 16384)) (values "" 0 rc) (values out rb rc)))
+                (bind (out rb rc) (resolve-vars-scan s 0 n vp vars depth (strbuf-new (fx+ n 16)) bud seen cyc)
+                  (if (or (fx<= rb 0) (fx> (len out) 16384)) (values "" 0 rc) (values (fast-trim out) rb rc)))))))))))
 
-  ;; Resolve all var(--name[, fallback]) calls in val with cycle detection, depth cap <= 8, 16 KiB output cap, and
-  ;; a 256-unit weighted budget (1 + len/64 per substitution); invalidates to "" on cap/budget exhaustion so raw var() never leaks.
-  (def- resolve-css-var ((val str) (vars (map str str)) (depth i64)) -> str
+  ;; Resolve all var(--name[, fallback]) calls in val using an optional precomputed cycle map cyc (depth <= 8, 16 KiB cap, 256-unit budget).
+  (def css-resolve-var-cyc ((val str) (vars (map str str)) (cyc (map str i64))) -> str
     (if (or (fx< (len val) 6) (not (var-candidate? val 0)))
       val
-      (let ((r (resolve-css-var-b val vars depth 256 nil))) (if (fx<= (cdr r) 0) "" (car r)))))
+      (bind (out rb _) (resolve-css-var-b val vars 0 256 nil cyc) (if (fx<= rb 0) "" out))))
 
+  ;; Resolve all var(--name[, fallback]) calls in val with O(V + E) cycle detection; invalidates to "" on cap/budget exhaustion.
   (def css-resolve-var ((val str) (vars (map str str))) -> str
-    (resolve-css-var val vars 0))
+    (css-resolve-var-cyc val vars (map)))
 
   ;; Compact packed table of 56 named CSS colors ("name:RRGGBBAA;" -- eliminates 12 KB of cond branches).
   (def- named-color-tab () -> str
