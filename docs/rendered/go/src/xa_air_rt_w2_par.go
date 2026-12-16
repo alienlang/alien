@@ -56,6 +56,39 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alLen(v any) int64 {
+	switch x := v.(type) {
+	case string:
+		return int64(len(x))
+	case []any:
+		return int64(len(x))
+	case []float64:
+		return int64(len(x))
+	case []int64:
+		return int64(len(x))
+	case []float32:
+		return int64(len(x))
+	case []int32:
+		return int64(len(x))
+	case []uint8:
+		return int64(len(x))
+	case map[any]any:
+		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
+	default:
+		return 0
+	}
+}
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -117,127 +150,29 @@ func xaAirRtW2pMask8Rev(k any, acc any) any {
 // Public export returning Wave 2 Parallel static (data ...) forms: actor/future/network errors,
 // monitor/result symbols, ALNODE02 handshake tags, /proc or /sys paths, and the symbol-interning lowercase/mask maps.
 func xaAirRtW2pData() any {
-	return alCons([]any{alSym("data"), "rt_d_w2p_lc256", "raw", xaAirRtW2pLc256Rev(255, nil)}, alCons([]any{alSym("data"), "rt_d_w2p_mask8", "raw", xaAirRtW2pMask8Rev(7, nil)}, []any{
-		[]any{alSym("data"), "rt_d_w2p_msg_not_pid", "string", "Expected pid\n"},
+	a0 := []any{
+		[]any{alSym("data"), "rt_d_w2p_mask8", "raw", xaAirRtW2pMask8Rev(7, nil)},
+		[]any{alSym("data"), "rt_d_w2p_lc256", "raw", xaAirRtW2pLc256Rev(255, nil)},
+	}
+	s1 := "rt_d_w2p_msg_not_pid\tExpected pid\n|rt_d_w2p_msg_pid_rng\tmake-pid expects node and local ids in 0..4294967295\n|rt_d_w2p_msg_not_fut\tExpected future\n|rt_d_w2p_msg_msg_err\tMessage encoding/decoding error|rt_d_w2p_msg_unser\tUnserializable message value\n|rt_d_w2p_msg_clone_err\tThread spawn/pool error|rt_d_w2p_msg_jit_spawn\tspawn is not allowed inside xa-jit-call|rt_d_w2p_spawn_list\tspawn: expected proper list, got |rt_d_w2p_msg_net_err\tActor network error|rt_d_w2p_msg_sb_fut\tCannot force pending future inside sandbox|rt_d_w2p_msg_cookie\tnode-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n|rt_d_w2p_msg_bind\tALIEN_NODE_BIND must be a dotted-quad IPv4 address (node-listen binds 127.0.0.1 by default)\n|rt_d_w2p_msg_nc_cap\tnode-connect: listener closed or refused the connection (listener at capacity, or not an Alien node); retry later\n|rt_d_w2p_msg_nc_to\tnode-connect: timed out waiting for the listener's handshake greeting (not an Alien node, or listener overloaded)\n|rt_d_w2p_msg_nc_sh\tnode-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n|rt_d_w2p_msg_nc_rst\tnode-connect: network error while reading the listener's handshake greeting (connection reset)\n|rt_d_w2p_msg_auth\tnode-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n|rt_d_w2p_msg_id0\tnode-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n|rt_d_w2p_msg_xfer_big\tTask value too large to transfer between threads (over 512 MiB)\n|rt_d_w2p_msg_xfer_cell\tTask value holds a mutable cell and cannot be transferred between threads\n|rt_d_w2p_msg_xfer_bad\tTask value has a corrupt object header\n|rt_d_w2p_eb_escape\text-bytes: cannot escape thread-local host-mapped view\n|rt_d_w2p_msg_intern_heap\trt_intern_buf: on-heap buffer > 512 bytes|rt_d_w2p_sym_ok\tok|rt_d_w2p_sym_err\terr|rt_d_w2p_sym_down\tdown|rt_d_w2p_sym_normal\tnormal|rt_d_w2p_sym_error\terror|rt_d_w2p_sym_noproc\tnoproc|"
+	__th_1 := a0
+	__th_2 := xaAirRtParseStrDataRev(s1, 0, alLen(s1), __th_1)
+	__th_3 := xaRevPrepend(
 		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_pid_rng",
-			"string",
-			"make-pid expects node and local ids in 0..4294967295\n",
+			[]any{alSym("data"), "rt_d_w2p_nsec_magic", "raw", []any{65, 76, 78, 79, 68, 69, 48, 50}},
+			[]any{alSym("data"), "rt_d_w2p_nsec_lbl_c", "raw", []any{65, 76, 78, 79, 68, 69, 45, 67}},
+			[]any{alSym("data"), "rt_d_w2p_nsec_lbl_s", "raw", []any{65, 76, 78, 79, 68, 69, 45, 83}},
+			[]any{alSym("data"), "rt_d_w2p_env_cookie", "raw", "ALIEN_NODE_COOKIE="},
+			[]any{alSym("data"), "rt_d_w2p_env_bind", "raw", "ALIEN_NODE_BIND="},
+			[]any{alSym("data"), "rt_d_w2p_env_max_workers", "raw", "ALIEN_POOL_MAX_WORKERS="},
+			[]any{alSym("data"), "rt_d_w2p_thread_status", "raw", "/proc/thread-self/status"},
+			[]any{alSym("data"), "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"},
+			[]any{alSym("data"), "rt_d_w2p_proc_task", "raw", "/proc/self/task/"},
+			[]any{alSym("data"), "rt_d_w2p_localhost", "raw", "localhost"},
 		},
-		[]any{alSym("data"), "rt_d_w2p_msg_not_fut", "string", "Expected future\n"},
-		[]any{alSym("data"), "rt_d_w2p_msg_msg_err", "string", "Message encoding/decoding error"},
-		[]any{alSym("data"), "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"},
-		[]any{alSym("data"), "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_jit_spawn",
-			"string",
-			"spawn is not allowed inside xa-jit-call",
-		},
-		[]any{alSym("data"), "rt_d_w2p_spawn_list", "string", "spawn: expected proper list, got "},
-		[]any{alSym("data"), "rt_d_w2p_msg_net_err", "string", "Actor network error"},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_sb_fut",
-			"string",
-			"Cannot force pending future inside sandbox",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_cookie",
-			"string",
-			"node-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_bind",
-			"string",
-			"ALIEN_NODE_BIND must be a dotted-quad IPv4 address (node-listen binds 127.0.0.1 by default)\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_nc_cap",
-			"string",
-			"node-connect: listener closed or refused the connection (listener at capacity, or not an Alien node); retry later\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_nc_to",
-			"string",
-			"node-connect: timed out waiting for the listener's handshake greeting (not an Alien node, or listener overloaded)\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_nc_sh",
-			"string",
-			"node-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_nc_rst",
-			"string",
-			"node-connect: network error while reading the listener's handshake greeting (connection reset)\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_auth",
-			"string",
-			"node-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_id0",
-			"string",
-			"node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_xfer_big",
-			"string",
-			"Task value too large to transfer between threads (over 512 MiB)\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_xfer_cell",
-			"string",
-			"Task value holds a mutable cell and cannot be transferred between threads\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_xfer_bad",
-			"string",
-			"Task value has a corrupt object header\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_eb_escape",
-			"string",
-			"ext-bytes: cannot escape thread-local host-mapped view\n",
-		},
-		[]any{
-			alSym("data"),
-			"rt_d_w2p_msg_intern_heap",
-			"string",
-			"rt_intern_buf: on-heap buffer > 512 bytes",
-		},
-		[]any{alSym("data"), "rt_d_w2p_sym_ok", "string", "ok"},
-		[]any{alSym("data"), "rt_d_w2p_sym_err", "string", "err"},
-		[]any{alSym("data"), "rt_d_w2p_sym_down", "string", "down"},
-		[]any{alSym("data"), "rt_d_w2p_sym_normal", "string", "normal"},
-		[]any{alSym("data"), "rt_d_w2p_sym_error", "string", "error"},
-		[]any{alSym("data"), "rt_d_w2p_sym_noproc", "string", "noproc"},
-		[]any{alSym("data"), "rt_d_w2p_nsec_magic", "raw", []any{65, 76, 78, 79, 68, 69, 48, 50}},
-		[]any{alSym("data"), "rt_d_w2p_nsec_lbl_c", "raw", []any{65, 76, 78, 79, 68, 69, 45, 67}},
-		[]any{alSym("data"), "rt_d_w2p_nsec_lbl_s", "raw", []any{65, 76, 78, 79, 68, 69, 45, 83}},
-		[]any{alSym("data"), "rt_d_w2p_env_cookie", "raw", "ALIEN_NODE_COOKIE="},
-		[]any{alSym("data"), "rt_d_w2p_env_bind", "raw", "ALIEN_NODE_BIND="},
-		[]any{alSym("data"), "rt_d_w2p_env_max_workers", "raw", "ALIEN_POOL_MAX_WORKERS="},
-		[]any{alSym("data"), "rt_d_w2p_thread_status", "raw", "/proc/thread-self/status"},
-		[]any{alSym("data"), "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"},
-		[]any{alSym("data"), "rt_d_w2p_proc_task", "raw", "/proc/self/task/"},
-		[]any{alSym("data"), "rt_d_w2p_localhost", "raw", "localhost"},
-	}))
+		__th_2,
+	)
+	return reverse(__th_3)
 }
 
 // Alien-S let* bindings for t = w & 0x7f.. and out = the i64 variable w with every ASCII A-Z byte lane folded to

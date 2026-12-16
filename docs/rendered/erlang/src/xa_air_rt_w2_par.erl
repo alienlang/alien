@@ -57,97 +57,29 @@ xa_air_rt_w2p_mask8_rev(K, Acc) ->
 %% Public export returning Wave 2 Parallel static (data ...) forms: actor/future/network errors,
 %% monitor/result symbols, ALNODE02 handshake tags, /proc or /sys paths, and the symbol-interning lowercase/mask maps.
 xa_air_rt_w2p_data() ->
-    [[data, "rt_d_w2p_lc256", "raw", xa_air_rt_w2p_lc256_rev(255, nil)] | al_cons([data, "rt_d_w2p_mask8", "raw", xa_air_rt_w2p_mask8_rev(7, nil)], [
-    [data, "rt_d_w2p_msg_not_pid", "string", "Expected pid\n"],
-    [data, "rt_d_w2p_msg_pid_rng", "string", "make-pid expects node and local ids in 0..4294967295\n"],
-    [data, "rt_d_w2p_msg_not_fut", "string", "Expected future\n"],
-    [data, "rt_d_w2p_msg_msg_err", "string", "Message encoding/decoding error"],
-    [data, "rt_d_w2p_msg_unser", "string", "Unserializable message value\n"],
-    [data, "rt_d_w2p_msg_clone_err", "string", "Thread spawn/pool error"],
-    [data, "rt_d_w2p_msg_jit_spawn", "string", "spawn is not allowed inside xa-jit-call"],
-    [data, "rt_d_w2p_spawn_list", "string", "spawn: expected proper list, got "],
-    [data, "rt_d_w2p_msg_net_err", "string", "Actor network error"],
-    [data, "rt_d_w2p_msg_sb_fut", "string", "Cannot force pending future inside sandbox"],
-    [
-        data,
-        "rt_d_w2p_msg_cookie",
-        "string",
-        "node-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n"
+    A0 = [
+        [data, "rt_d_w2p_mask8", "raw", xa_air_rt_w2p_mask8_rev(7, nil)],
+        [data, "rt_d_w2p_lc256", "raw", xa_air_rt_w2p_lc256_rev(255, nil)]
     ],
-    [
-        data,
-        "rt_d_w2p_msg_bind",
-        "string",
-        "ALIEN_NODE_BIND must be a dotted-quad IPv4 address (node-listen binds 127.0.0.1 by default)\n"
-    ],
-    [
-        data,
-        "rt_d_w2p_msg_nc_cap",
-        "string",
-        "node-connect: listener closed or refused the connection (listener at capacity, or not an Alien node); retry later\n"
-    ],
-    [
-        data,
-        "rt_d_w2p_msg_nc_to",
-        "string",
-        "node-connect: timed out waiting for the listener's handshake greeting (not an Alien node, or listener overloaded)\n"
-    ],
-    [
-        data,
-        "rt_d_w2p_msg_nc_sh",
-        "string",
-        "node-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n"
-    ],
-    [
-        data,
-        "rt_d_w2p_msg_nc_rst",
-        "string",
-        "node-connect: network error while reading the listener's handshake greeting (connection reset)\n"
-    ],
-    [
-        data,
-        "rt_d_w2p_msg_auth",
-        "string",
-        "node-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n"
-    ],
-    [
-        data,
-        "rt_d_w2p_msg_id0",
-        "string",
-        "node-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n"
-    ],
-    [
-        data,
-        "rt_d_w2p_msg_xfer_big",
-        "string",
-        "Task value too large to transfer between threads (over 512 MiB)\n"
-    ],
-    [
-        data,
-        "rt_d_w2p_msg_xfer_cell",
-        "string",
-        "Task value holds a mutable cell and cannot be transferred between threads\n"
-    ],
-    [data, "rt_d_w2p_msg_xfer_bad", "string", "Task value has a corrupt object header\n"],
-    [data, "rt_d_w2p_eb_escape", "string", "ext-bytes: cannot escape thread-local host-mapped view\n"],
-    [data, "rt_d_w2p_msg_intern_heap", "string", "rt_intern_buf: on-heap buffer > 512 bytes"],
-    [data, "rt_d_w2p_sym_ok", "string", "ok"],
-    [data, "rt_d_w2p_sym_err", "string", "err"],
-    [data, "rt_d_w2p_sym_down", "string", "down"],
-    [data, "rt_d_w2p_sym_normal", "string", "normal"],
-    [data, "rt_d_w2p_sym_error", "string", "error"],
-    [data, "rt_d_w2p_sym_noproc", "string", "noproc"],
-    [data, "rt_d_w2p_nsec_magic", "raw", [65, 76, 78, 79, 68, 69, 48, 50]],
-    [data, "rt_d_w2p_nsec_lbl_c", "raw", [65, 76, 78, 79, 68, 69, 45, 67]],
-    [data, "rt_d_w2p_nsec_lbl_s", "raw", [65, 76, 78, 79, 68, 69, 45, 83]],
-    [data, "rt_d_w2p_env_cookie", "raw", "ALIEN_NODE_COOKIE="],
-    [data, "rt_d_w2p_env_bind", "raw", "ALIEN_NODE_BIND="],
-    [data, "rt_d_w2p_env_max_workers", "raw", "ALIEN_POOL_MAX_WORKERS="],
-    [data, "rt_d_w2p_thread_status", "raw", "/proc/thread-self/status"],
-    [data, "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"],
-    [data, "rt_d_w2p_proc_task", "raw", "/proc/self/task/"],
-    [data, "rt_d_w2p_localhost", "raw", "localhost"]
-])].
+    S1 = "rt_d_w2p_msg_not_pid\tExpected pid\n|rt_d_w2p_msg_pid_rng\tmake-pid expects node and local ids in 0..4294967295\n|rt_d_w2p_msg_not_fut\tExpected future\n|rt_d_w2p_msg_msg_err\tMessage encoding/decoding error|rt_d_w2p_msg_unser\tUnserializable message value\n|rt_d_w2p_msg_clone_err\tThread spawn/pool error|rt_d_w2p_msg_jit_spawn\tspawn is not allowed inside xa-jit-call|rt_d_w2p_spawn_list\tspawn: expected proper list, got |rt_d_w2p_msg_net_err\tActor network error|rt_d_w2p_msg_sb_fut\tCannot force pending future inside sandbox|rt_d_w2p_msg_cookie\tnode-listen/node-connect require env ALIEN_NODE_COOKIE (shared secret, 16..256 bytes)\n|rt_d_w2p_msg_bind\tALIEN_NODE_BIND must be a dotted-quad IPv4 address (node-listen binds 127.0.0.1 by default)\n|rt_d_w2p_msg_nc_cap\tnode-connect: listener closed or refused the connection (listener at capacity, or not an Alien node); retry later\n|rt_d_w2p_msg_nc_to\tnode-connect: timed out waiting for the listener's handshake greeting (not an Alien node, or listener overloaded)\n|rt_d_w2p_msg_nc_sh\tnode-connect: truncated handshake greeting (listener closed the connection or timed out mid-greeting; not an Alien node?)\n|rt_d_w2p_msg_nc_rst\tnode-connect: network error while reading the listener's handshake greeting (connection reset)\n|rt_d_w2p_msg_auth\tnode-connect: peer failed ALIEN_NODE_COOKIE authentication (wrong cookie, not an Alien node, or handshake timeout)\n|rt_d_w2p_msg_id0\tnode-listen/node-connect: node ids 0 (the local alias of pids minted before node-listen) and 4294967295 (unroutable remote pids) are reserved; use 1..4294967294\n|rt_d_w2p_msg_xfer_big\tTask value too large to transfer between threads (over 512 MiB)\n|rt_d_w2p_msg_xfer_cell\tTask value holds a mutable cell and cannot be transferred between threads\n|rt_d_w2p_msg_xfer_bad\tTask value has a corrupt object header\n|rt_d_w2p_eb_escape\text-bytes: cannot escape thread-local host-mapped view\n|rt_d_w2p_msg_intern_heap\trt_intern_buf: on-heap buffer > 512 bytes|rt_d_w2p_sym_ok\tok|rt_d_w2p_sym_err\terr|rt_d_w2p_sym_down\tdown|rt_d_w2p_sym_normal\tnormal|rt_d_w2p_sym_error\terror|rt_d_w2p_sym_noproc\tnoproc|",
+    _Th1 = A0,
+    _Th2 = xa_air_rt_parse_str_data_rev(S1, 0, al_len(S1), _Th1),
+    _Th3 = xa_rev_prepend(
+        [
+            [data, "rt_d_w2p_nsec_magic", "raw", [65, 76, 78, 79, 68, 69, 48, 50]],
+            [data, "rt_d_w2p_nsec_lbl_c", "raw", [65, 76, 78, 79, 68, 69, 45, 67]],
+            [data, "rt_d_w2p_nsec_lbl_s", "raw", [65, 76, 78, 79, 68, 69, 45, 83]],
+            [data, "rt_d_w2p_env_cookie", "raw", "ALIEN_NODE_COOKIE="],
+            [data, "rt_d_w2p_env_bind", "raw", "ALIEN_NODE_BIND="],
+            [data, "rt_d_w2p_env_max_workers", "raw", "ALIEN_POOL_MAX_WORKERS="],
+            [data, "rt_d_w2p_thread_status", "raw", "/proc/thread-self/status"],
+            [data, "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"],
+            [data, "rt_d_w2p_proc_task", "raw", "/proc/self/task/"],
+            [data, "rt_d_w2p_localhost", "raw", "localhost"]
+        ],
+        _Th2
+    ),
+    lists:reverse(_Th3).
 
 %% Alien-S let* bindings for t = w & 0x7f.. and out = the i64 variable w with every ASCII A-Z byte lane folded to
 %% a-z: the lane test ((t + 0x3f..) ^ (t + 0x25..)) & ~(w | 0x7f..) is branch-free and exact for all 256 byte
@@ -4093,6 +4025,12 @@ xa_air_rt_w2p_routines_lazy() ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
