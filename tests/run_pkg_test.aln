@@ -7682,11 +7682,12 @@
       (run-gopt-edge repo-dir alien tmp-dir))))
 
 ;; Verify the pure proximal modules, analytical certificates and heap-bounded inputs.
-(def- run-prox-opt ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def- run-prox-opt ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "prox_ops" "prox_fista" "prox_pdhg"))
     (transcript-parity repo-dir alien tmp-dir "prox_opt" "tests/prox_opt_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "prox_opt_edge" "tests/prox_opt_edge_test.aln")
     (run-prox-edge repo-dir alien tmp-dir)))
 
 ;; Watch RSS with GNU time when installed and always apply the runtime heap limits and deadline.
