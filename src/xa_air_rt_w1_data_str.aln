@@ -480,14 +480,16 @@
     (routine "rt_w1d_sfind_verify_resume"
       ((hp ptr) (np ptr) ($x7 pos lim nlen m_in step))
       val
-      ($x9 (last_idx (- nlen 1) mm m_in)
+      ($x9 (last_idx (- nlen 1) mm m_in work 0 wlim (select (>= step 16) (shl step 2) 256))
         (while (!= mm 0)
-          (let
-            ((cand ptr (ptr+ hp (+ pos (ctz mm)))) (j i64 1))
+          (let*
+            ((off i64 (ctz mm)) (cand ptr (ptr+ hp (+ pos off))) (j i64 1))
             (while (and (<= (+ j 8) last_idx) (== (load i64 cand j) (load i64 np j))) (set! j (+ j 8)))
             ($x15 (and (<= (+ j 4) last_idx) (== ($x29 cand j) ($x29 np j))) j (+ j 4))
             (while (and (< j last_idx) (== ($x5 cand j) ($x5 np j))) (set! j (+ j 1)))
-            ($x14 (== j last_idx) (fix-word (shl (- (ptr->i64 cand) (ptr->i64 hp)) 3))))
+            ($x14 (== j last_idx) (fix-word (shl (+ pos off) 3)))
+            (set! work (+ work j))
+            ($x16 (> work wlim) "rt_w1d_sfind_twoway" hp np (+ (+ pos off) 1) lim nlen))
           (set! mm (and mm (- mm 1))))
         ($x9 (nxt (+ pos step))
           (if (> nxt lim) (ret (i64->val -8)))
@@ -509,7 +511,9 @@
                 ($x16 (>= span 15) "rt_w1d_sfind_neon" hp np nxt lim nlen)
                 ($x16 (>= span 7) "rt_w1d_sfind_tail8" hp np nxt lim nlen)
                 (tailcall "rt_w1d_sfind_tail" hp np nxt lim nlen))
-              (portable (tailcall "rt_w1d_sfind_tail" hp np nxt lim nlen)))))))))
+              (portable
+                ($x16 (>= span 7) "rt_w1d_sfind_swar" hp np nxt lim nlen)
+                (tailcall "rt_w1d_sfind_tail" hp np nxt lim nlen)))))))))
 
 ;; Part 6a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
 ;; `rt_w1d_sfind_sse2` (moved `rt_w1d_sfind_tail8` to xa-air-rt-w1d-poly-part-20 to keep shard LOC < 3000).
@@ -660,7 +664,9 @@
           swar_lim
           (- lim 7)
           pos
-          si)
+          si
+          work
+          0)
         (while (<= pos swar_lim)
           ($x8
             (x0 (xor (load i64 hp pos) pat0) hz0 (and (and (- x0 ones) (xor x0 -1)) highs))
@@ -682,7 +688,10 @@
                         (!= (zext i64 (load i8 hp (+ cand k))) (zext i64 (load i8 np k)))
                         (progn (set! ok 0) (break)))
                         (set! k (+ k 1))))
-                        (if (!= ok 0) (ret (fix-word (shl cand 3)))))))
+                        (if (!= ok 0) (ret (fix-word (shl cand 3))))
+                        (set! work (+ work k))
+                        ($x16 (> work (select (> (- pos si) 64) (shl (- pos si) 2) 256))
+                          "rt_w1d_sfind_twoway" hp np (+ cand 1) lim nlen))))
                   (set! hz (and hz (- hz 1)))))))
           (set! pos (+ pos 8)))
         (if (> pos lim) (ret (i64->val -8)))

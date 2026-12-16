@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 122 fns, 0 structs | 11 effectful]
+// [Alien pure view (cpp) | 123 fns, 0 structs | 11 effectful]
 
 #include <any>
 #include <cstddef>
@@ -422,6 +422,11 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline std::vector<int64_t> al_i64_vec_from_list(const C&) { return {}; }
 inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
+  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
+  else { (void)b; }
+  return a;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -536,7 +541,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_jit_aln_diag(auto full, auto symalist);
 [[nodiscard]] AlVal xa_jit_aln_overlap(auto uforms, auto embed, auto symalist, auto jitvbase, auto entry, auto pm);
 [[nodiscard]] AlVal xa_fev_clo_p(auto v);
-[[nodiscard]] AlVal xa_fev_apply_bi(auto hn, auto args, auto fuel, auto mem);
+[[nodiscard]] AlVal xa_fev_apply_bi(auto hn0, auto args, auto fuel, auto mem);
 [[nodiscard]] AlVal xa_umac_push_vec_q(auto v, int64_t i, int64_t n, auto stk);
 [[nodiscard]] AlVal xa_umac_syms_in_next(auto forms, auto cmap, auto dups, AlMap csym, auto out);
 
@@ -2634,31 +2639,51 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
-/// (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+/// Untyped tail-recursive reverse-list concatenation for `xa-fev-safe-append-loop` so non-list final `acc` values
+/// (e.g. `(append '(1) 2)` -> `(1 . 2)`) match `rt_variadic_append` without hitting `xa-append-fast`'s `(ys list)` guard.
+// local
+[[nodiscard]] AlVal xa_fev_concat_rev(auto rparts, auto acc) {
+  if (al_is_null(rparts)) {
+    return acc;
+  } else {
+    return xa_fev_concat_rev(al_tail(rparts), al_append(al_head(rparts), acc));
+  }
+}
+
+/// Tail-recursive safe `append` charging fuel and allocation bytes per copied element of proper prefix lists (falling
+/// back to sandbox JIT on dotted/non-list prefixes) and attaching the final argument in O(1) without scanning it
+/// (matching `rt_variadic_append` in `src/xa_air_rt_core.aln`); returns `(list t val rem-fuel rem-mem)` or `nil`.
 // local
 [[nodiscard]] AlVal xa_fev_safe_append_loop(auto args, auto rev_lists, auto fuel, auto mem) {
   if (al_is_null(args)) {
-    return al_list(true, xa_air_rt_w1d_concat_rev(rev_lists, nullptr), fuel, mem);
+    return al_list(true, xa_fev_concat_rev(rev_lists, nullptr), fuel, mem);
+  } else if (al_is_null(al_tail(args))) {
+    if (fuel <= int64_t{1}) {
+      return nullptr;
+    } else {
+      return al_list(
+        true,
+        xa_fev_concat_rev(rev_lists, al_head(args)),
+        al_fx_sub(fuel, int64_t{1}),
+        mem
+      );
+    }
   } else {
     const auto pl = xa_fev_plen_lim(al_head(args), int64_t{0}, fuel);
     if (pl < int64_t{0}) {
       return nullptr;
     } else {
       const auto f1 = al_fx_sub(fuel, al_fx_add(pl, int64_t{1}));
-      if (al_is_null(al_tail(args))) {
-        if (f1 <= int64_t{0}) {
-          return nullptr;
-        } else {
-          return al_list(true, xa_air_rt_w1d_concat_rev(rev_lists, al_head(args)), f1, mem);
-        }
+      const auto m1 = al_fx_sub(mem, al_fx_mul(pl, int64_t{32}));
+      if ((f1 <= int64_t{0}) || (m1 <= int64_t{0})) {
+        return nullptr;
       } else {
-        const auto m1 = al_fx_sub(mem, al_fx_mul(pl, int64_t{32}));
-        if ((f1 <= int64_t{0}) || (m1 <= int64_t{0})) {
-          return nullptr;
-        } else {
-          return xa_fev_safe_append_loop(al_tail(args), al_cons(al_head(args), rev_lists), f1, m1);
-        }
+        return xa_fev_safe_append_loop(
+          al_tail(args),
+          al_if((pl > int64_t{0}), [&]() { return al_cons(al_head(args), rev_lists); }, [&]() { return rev_lists; }),
+          f1,
+          m1
+        );
       }
     }
   }
@@ -3178,7 +3203,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_fev_apply_bi_sym(auto hd, auto args, auto fuel, auto mem) {
   if ((fuel <= int64_t{1}) || (mem <= int64_t{0})) {
     return nullptr;
-  } else if (al_eq(hd, al_sym("cons"))) {
+  } else if (al_eq(hd, al_sym("cons")) || al_eq(hd, al_sym("__xa_b_cons"))) {
     if (al_is_pair(args) &&
       al_is_pair(al_tail(args)) &&
       al_is_null(al_tail(al_tail(args))) &&
@@ -3339,7 +3364,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 
 /// Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
 /// `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
-[[nodiscard]] AlVal xa_fev_apply_bi(auto hn, auto args, auto fuel, auto mem) {
+[[nodiscard]] AlVal xa_fev_apply_bi(auto hn0, auto args, auto fuel, auto mem) {
+  const auto hn = al_if(((al_len(hn0) > int64_t{7}) && al_string_eq_at(hn0, int64_t{0}, "__xa_b_")), [&]() { return al_sub(hn0, int64_t{7}, al_len(hn0)); }, [&]() { return hn0; });
   const auto n = xa_fev_plen_lim(args, int64_t{0}, fuel);
   if (n < int64_t{0}) {
     return nullptr;

@@ -1885,14 +1885,24 @@ def xa_air_rt_w1d_slice_part_05():
             sym("val"),
             [
                 sym("$x9"),
-                [sym("last_idx"), [sym("-"), sym("nlen"), 1], sym("mm"), sym("m_in")],
+                [
+                    sym("last_idx"),
+                    [sym("-"), sym("nlen"), 1],
+                    sym("mm"),
+                    sym("m_in"),
+                    sym("work"),
+                    0,
+                    sym("wlim"),
+                    [sym("select"), [sym(">="), sym("step"), 16], [sym("shl"), sym("step"), 2], 256]
+                ],
                 [
                     sym("while"),
                     [sym("!="), sym("mm"), 0],
                     [
-                        sym("let"),
+                        sym("let*"),
                         [
-                            [sym("cand"), sym("ptr"), [sym("ptr+"), sym("hp"), [sym("+"), sym("pos"), [sym("ctz"), sym("mm")]]]],
+                            [sym("off"), sym("i64"), [sym("ctz"), sym("mm")]],
+                            [sym("cand"), sym("ptr"), [sym("ptr+"), sym("hp"), [sym("+"), sym("pos"), sym("off")]]],
                             [sym("j"), sym("i64"), 1]
                         ],
                         [
@@ -1930,10 +1940,18 @@ def xa_air_rt_w1d_slice_part_05():
                         [
                             sym("$x14"),
                             [sym("=="), sym("j"), sym("last_idx")],
-                            [
-                                sym("fix-word"),
-                                [sym("shl"), [sym("-"), [sym("ptr->i64"), sym("cand")], [sym("ptr->i64"), sym("hp")]], 3]
-                            ]
+                            [sym("fix-word"), [sym("shl"), [sym("+"), sym("pos"), sym("off")], 3]]
+                        ],
+                        [sym("set!"), sym("work"), [sym("+"), sym("work"), sym("j")]],
+                        [
+                            sym("$x16"),
+                            [sym(">"), sym("work"), sym("wlim")],
+                            "rt_w1d_sfind_twoway",
+                            sym("hp"),
+                            sym("np"),
+                            [sym("+"), [sym("+"), sym("pos"), sym("off")], 1],
+                            sym("lim"),
+                            sym("nlen")
                         ]
                     ],
                     [sym("set!"), sym("mm"), [sym("and"), sym("mm"), [sym("-"), sym("mm"), 1]]]
@@ -2015,6 +2033,16 @@ def xa_air_rt_w1d_slice_part_05():
                             ],
                             [
                                 sym("portable"),
+                                [
+                                    sym("$x16"),
+                                    [sym(">="), sym("span"), 7],
+                                    "rt_w1d_sfind_swar",
+                                    sym("hp"),
+                                    sym("np"),
+                                    sym("nxt"),
+                                    sym("lim"),
+                                    sym("nlen")
+                                ],
                                 [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
                             ]
                         ]
@@ -2598,7 +2626,9 @@ def xa_air_rt_w1d_slice_part_06b():
                 sym("swar_lim"),
                 [sym("-"), sym("lim"), 7],
                 sym("pos"),
-                sym("si")
+                sym("si"),
+                sym("work"),
+                0
             ],
             [
                 sym("while"),
@@ -2700,6 +2730,26 @@ def xa_air_rt_w1d_slice_part_06b():
                                                 sym("if"),
                                                 [sym("!="), sym("ok"), 0],
                                                 [sym("ret"), [sym("fix-word"), [sym("shl"), sym("cand"), 3]]]
+                                            ],
+                                            [sym("set!"), sym("work"), [sym("+"), sym("work"), sym("k")]],
+                                            [
+                                                sym("$x16"),
+                                                [
+                                                    sym(">"),
+                                                    sym("work"),
+                                                    [
+                                                        sym("select"),
+                                                        [sym(">"), [sym("-"), sym("pos"), sym("si")], 64],
+                                                        [sym("shl"), [sym("-"), sym("pos"), sym("si")], 2],
+                                                        256
+                                                    ]
+                                                ],
+                                                "rt_w1d_sfind_twoway",
+                                                sym("hp"),
+                                                sym("np"),
+                                                [sym("+"), sym("cand"), 1],
+                                                sym("lim"),
+                                                sym("nlen")
                                             ]
                                         ]
                                     ]

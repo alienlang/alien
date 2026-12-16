@@ -1228,13 +1228,13 @@ xa_air_rt_w1d_slice_part_05() ->
             val,
             [
                 '$x9',
-                [last_idx, ['-', nlen, 1], mm, m_in],
+                [last_idx, ['-', nlen, 1], mm, m_in, work, 0, wlim, [select, ['>=', step, 16], [shl, step, 2], 256]],
                 [
                     while,
                     ['!=', mm, 0],
                     [
-                        'let',
-                        [[cand, ptr, ['ptr+', hp, ['+', pos, [ctz, mm]]]], [j, i64, 1]],
+                        'let*',
+                        [[off, i64, [ctz, mm]], [cand, ptr, ['ptr+', hp, ['+', pos, off]]], [j, i64, 1]],
                         [
                             while,
                             ['and', ['<=', ['+', j, 8], last_idx], ['==', [load, i64, cand, j], [load, i64, np, j]]],
@@ -1251,7 +1251,9 @@ xa_air_rt_w1d_slice_part_05() ->
                             ['and', ['<', j, last_idx], ['==', ['$x5', cand, j], ['$x5', np, j]]],
                             ['set!', j, ['+', j, 1]]
                         ],
-                        ['$x14', ['==', j, last_idx], ['fix-word', [shl, ['-', ['ptr->i64', cand], ['ptr->i64', hp]], 3]]]
+                        ['$x14', ['==', j, last_idx], ['fix-word', [shl, ['+', pos, off], 3]]],
+                        ['set!', work, ['+', work, j]],
+                        ['$x16', ['>', work, wlim], "rt_w1d_sfind_twoway", hp, np, ['+', ['+', pos, off], 1], lim, nlen]
                     ],
                     ['set!', mm, ['and', mm, ['-', mm, 1]]]
                 ],
@@ -1286,7 +1288,11 @@ xa_air_rt_w1d_slice_part_05() ->
                                 ['$x16', ['>=', span, 7], "rt_w1d_sfind_tail8", hp, np, nxt, lim, nlen],
                                 [tailcall, "rt_w1d_sfind_tail", hp, np, nxt, lim, nlen]
                             ],
-                            [portable, [tailcall, "rt_w1d_sfind_tail", hp, np, nxt, lim, nlen]]
+                            [
+                                portable,
+                                ['$x16', ['>=', span, 7], "rt_w1d_sfind_swar", hp, np, nxt, lim, nlen],
+                                [tailcall, "rt_w1d_sfind_tail", hp, np, nxt, lim, nlen]
+                            ]
                         ]
                     ]
                 ]
@@ -1660,7 +1666,9 @@ xa_air_rt_w1d_slice_part_06b() ->
                     swar_lim,
                     ['-', lim, 7],
                     pos,
-                    si
+                    si,
+                    work,
+                    0
                 ],
                 [
                     while,
@@ -1721,7 +1729,18 @@ xa_air_rt_w1d_slice_part_06b() ->
                                                         ['set!', k, ['+', k, 1]]
                                                     ]
                                                 ],
-                                                ['if', ['!=', ok, 0], [ret, ['fix-word', [shl, cand, 3]]]]
+                                                ['if', ['!=', ok, 0], [ret, ['fix-word', [shl, cand, 3]]]],
+                                                ['set!', work, ['+', work, k]],
+                                                [
+                                                    '$x16',
+                                                    ['>', work, [select, ['>', ['-', pos, si], 64], [shl, ['-', pos, si], 2], 256]],
+                                                    "rt_w1d_sfind_twoway",
+                                                    hp,
+                                                    np,
+                                                    ['+', cand, 1],
+                                                    lim,
+                                                    nlen
+                                                ]
                                             ]
                                         ]
                                     ],
