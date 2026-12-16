@@ -1701,13 +1701,9 @@
 
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
 (def- xa-be-x64-zero-arg-trap-p (tgt)
-  (and (stringp tgt)
-       (or (equal tgt "rt_err_type") (equal tgt "rt_err_pair") (equal tgt "rt_err_not_num")
-           (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_vec") (equal tgt "rt_err_notfn")
-           (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero") (equal tgt "rt_err_arity")
-           (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_sb_cap_err") (equal tgt "rt_sb_stack_err")
-           (equal tgt "rt_err_match_arity") (equal tgt "rt_err_match_fail")
-           (equal tgt "rt_sandbox_fuel_err") (equal tgt "rt_gc_oom"))))
+  (and (stringp tgt) (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_")
+       (xa-set-has tgt
+         " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom ")))
 
 ;; Collect `(addr-m . br-m)` over `xs`: `addr-m` holds labels referenced by non-branch ops (`call`, `lea-rip`,
 ;; `mov-rrip`, `mov-ripr`, `quad-label`, `movdqu-xrip`), and `br-m` holds labels targeted by branches/jumps (`5..8`).

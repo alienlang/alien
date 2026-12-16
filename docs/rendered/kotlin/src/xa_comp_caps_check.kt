@@ -1187,21 +1187,10 @@ fun xaUqUpdTargetIdx(hn: Any?, argc: Any?): Any? {
             return 2L
         }
         ((argc == 3L &&
-                (hn == "put" ||
-                    hn == "vec-set" ||
-                    hn == "i64-vec-set" ||
-                    hn == "f64-vec-set" ||
-                    hn == "f32-vec-set" ||
-                    hn == "i32-vec-set" ||
-                    hn == "u8-vec-set" ||
-                    hn == "u8-vec-set-u16" ||
-                    hn == "u8-vec-set-u32" ||
-                    hn == "u8-vec-set-u56" ||
-                    hn == "u8-vec-copy-str" ||
-                    hn == "map-put" ||
-                    hn == "ffi-read-f64-vec-into!" ||
-                    hn == "ffi-read-bytes-into!" ||
-                    hn == "ffi-read-i32-vec-into!")) ||
+                (xaSetHas(
+                    hn,
+                    " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+                )) != null) ||
             (argc == 4L && hn == "u8-vec-fill") ||
             (argc == 5L && hn == "u8-vec-copy-str-2d") ||
             (argc == 2L && (hn == "map-del" || hn == "del"))) -> {

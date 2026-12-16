@@ -6098,50 +6098,20 @@ export function xaBeA64NeonF32QuietFn(fn: unknown): unknown {
 /** True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup. */
 export function xaBeA64ZeroArgTrapP(tgt: unknown): unknown {
   return (
-    stringp(tgt) &&
-    (
-      al_equal(tgt, "rt_err_type") ||
-      (
-        al_equal(tgt, "rt_err_pair") ||
-        (
-          al_equal(tgt, "rt_err_not_num") ||
-          (
-            al_equal(tgt, "rt_err_not_str") ||
-            (
-              al_equal(tgt, "rt_err_not_vec") ||
-              (
-                al_equal(tgt, "rt_err_notfn") ||
-                (
-                  al_equal(tgt, "rt_prim_oob") ||
-                  (
-                    al_equal(tgt, "rt_div_zero") ||
-                    (
-                      al_equal(tgt, "rt_err_arity") ||
-                      (
-                        al_equal(tgt, "rt_err_i64raw_ovf") ||
-                        (
-                          al_equal(tgt, "rt_sb_cap_err") ||
-                          (
-                            al_equal(tgt, "rt_sb_stack_err") ||
-                            (
-                              al_equal(tgt, "rt_err_match_arity") ||
-                              (
-                                al_equal(tgt, "rt_err_match_fail") ||
-                                (al_equal(tgt, "rt_sandbox_fuel_err") || al_equal(tgt, "rt_gc_oom"))
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
+    stringp(tgt)
+      ? (
+        (al_len(tgt) >= 9n)
+          ? (
+            al_truthy(stringEqAt(tgt, 0n, "rt_"))
+              ? xaSetHas(
+                tgt,
+                " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom "
               )
-            )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 

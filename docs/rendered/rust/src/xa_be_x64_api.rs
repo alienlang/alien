@@ -3050,49 +3050,22 @@ fn xa_be_x64_pp_hbm_pro(xs: Val, st: i64, ref_m: Val, pfx: Val, sm: Val, cm: Val
 /// `src/xa_air_rt_w1_data.aln` (every one is `(tailcall "rt_fatal_str" (data "..."))` and never reads `%rax`!).
 // local
 fn xa_be_x64_pp_hbm_trap_sym_p(sym_2: Val) -> bool {
-    (
-        stringp(sym_2) &&
-        (
-            (sym_2 == "rt_err_i32_rng") ||
-            (
-                (sym_2 == "rt_err_u8_rng") ||
-                (
-                    (sym_2 == "rt_prim_oob") ||
-                    (
-                        (sym_2 == "rt_div_zero") ||
-                        (
-                            (sym_2 == "rt_err_type") ||
-                            (
-                                (sym_2 == "rt_err_pair") ||
-                                (
-                                    (sym_2 == "rt_err_not_num") ||
-                                    (
-                                        (sym_2 == "rt_err_arity") ||
-                                        (
-                                            (sym_2 == "rt_err_i64raw_ovf") ||
-                                            (
-                                                (sym_2 == "rt_sb_cap_err") ||
-                                                (
-                                                    (sym_2 == "rt_sb_stack_err") ||
-                                                    (
-                                                        (sym_2 == "rt_sandbox_fuel_err") ||
-                                                        (
-                                                            (sym_2 == "rt_err_match_arity") ||
-                                                            ((sym_2 == "rt_err_match_fail") || ((sym_2 == "rt_gc_oom") || (sym_2 == "rt_err_catch_depth")))
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(sym_2) {
+        if (sym_2.len() >= 9) {
+            if al_truthy(&(string_eq_at(sym_2, 0, "rt_"))) {
+                xa_set_has(
+                    sym_2,
+                    " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// True ONLY when `ins` is a verified zero-arg noreturn runtime trap call followed immediately by `op 75` (pause)

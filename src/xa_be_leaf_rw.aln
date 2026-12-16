@@ -757,15 +757,17 @@
   (cond ((null order) (reverse acc)) ((equal (car order) bn) (xa-rev-prepend acc (xa-append-fast names (cdr order))))
         (t (xa-be-leaf-rw-splice-acc (cdr order) bn names (cons (car order) acc)))))
 
-;; (R1) Fold the `br` of block bn to a `jump` on a b1 proved constant in the post-fixpoint of the CURRENT ref, then
-;; prune unreachable blocks via a CFG walk (prove before prune: the decision is computed before any removal).
+;; (R1) Fold the `br` of block bn to a `jump` on a b1 proved constant in the post-fixpoint of the CURRENT ref (or by a
+;; dominating loop-versioning non-overflow sum bound for `p + i > 0`), then prune unreachable blocks via a CFG walk.
 ;; Keeps cached `an` valid within the current round (dead edges pruned) and clears cached `tch` so subsequent R8 sees
 ;; newly-untouched blocks immediately.
 (def xa-be-leaf-rw-r1 (ref bn)
   (let* ((ra (xa-be-leaf-rw-an ref)) (ref1 (car ra)) (an (cdr ra))
          (b (xa-be-leaf-rw-blk ref1 bn))
          (bi (if (or (eq an 'fail) (null b)) nil (xa-be-leaf-iv-bidx an bn)))
-         (d (if (and bi (equal (xa-be-leaf-rw-top b) "br")) (xa-be-leaf-iv-decision an bi) nil)))
+         (d0 (if (and bi (equal (xa-be-leaf-rw-top b) "br")) (xa-be-leaf-iv-decision an bi) nil))
+         (d (if (and (null d0) bi (equal (xa-be-leaf-rw-top b) "br") (xa-be-leaf-rw-r1-dom-sum-p ref1 an bi bn b))
+              'true d0)))
     (if (null d)
       'fail
       (let* ((ta (xa-air-term-args (xa-be-leaf-rb-term b)))
@@ -1257,6 +1259,272 @@
               (had-out (put r2 "tch-stale" t))
               (t r2))))))))
 
+;; (R8edge) PRE-edge bailout on `br` terminator arm `slot` (1 or 2) of block `bn`: requires `touched[bn] == false` AND
+;; `nonpre-blk[bn] == false` (zero memory/call/FP/unwitnessed-div effects on any path through the end of `bn`), redirects
+;; arm `slot` to a fresh cold `(trap "leaf_bail")` block `<bn>_eb<slot>`, prunes dead blocks, and keeps >= 1 reachable `ret`.
+(def xa-be-leaf-rw-r8edge (ref bn slot)
+  (let* ((b (xa-be-leaf-rw-blk ref bn))
+         (tm (if b (xa-be-leaf-rb-term b) nil))
+         (ta (if (and b (equal (xa-be-leaf-rw-top b) "br")) (xa-air-term-args tm) nil))
+         (ok0 (and b (or (fx= slot 1) (fx= slot 2)) (fx= (xa-list-len ta) 3)))
+         (tgt (if ok0 (nth 1 (nth slot ta)) nil))
+         (tb (if tgt (xa-be-leaf-rw-blk ref tgt) nil))
+         (bail-bn (if ok0 (cat bn (if (fx= slot 1) "_eb1" "_eb2")) nil)))
+    (if (or (not ok0) (null tb) (xa-be-leaf-rw-bail-term-p (xa-be-leaf-rb-term tb))
+            (not (null (xa-be-leaf-rw-blk ref bail-bn))))
+      'fail
+      (let* ((rt0 (xa-be-leaf-rw-touched-res ref))
+             (rt (if (and (has (cdr rt0) bn) (get (car rt0) "tch-stale"))
+                   (xa-be-leaf-rw-touched-res (put (put (car rt0) "tch" nil) "tch-stale" nil))
+                   rt0))
+             (ref1 (car rt)) (tch (cdr rt))
+             (ra (if (has tch bn) nil (xa-be-leaf-rw-an ref1)))
+             (ref2 (if ra (car ra) ref1)) (an (if ra (cdr ra) 'fail)))
+        (if (or (has tch bn) (eq an 'fail) (xa-be-leaf-rw-nonpre-blk-at-p ref2 an bn b))
+          'fail
+          (let* ((bref (list 'blk-ref bail-bn nil))
+                 (nta (if (fx= slot 1) (list (nth 0 ta) bref (nth 2 ta)) (list (nth 0 ta) (nth 1 ta) bref)))
+                 (ntm (xa-air-mk-term "br" nta (xa-air-term-src tm) (xa-air-term-attrs tm)))
+                 (bblk (xa-be-leaf-rb-mk bail-bn nil nil (xa-be-leaf-rw-bail-term) (list "cold")))
+                 (r1 (put (xa-be-leaf-rw-put-blk (xa-be-leaf-rw-set-term ref2 bn ntm) bblk)
+                       "order" (xa-append-fast (get ref2 "order") (list bail-bn))))
+                 (r2 (xa-be-leaf-rw-prune (xa-be-leaf-rw-log r1 (list 'R8edge bail-bn)))))
+            (if (not (xa-be-leaf-rw-has-ret-p r2)) 'fail (put r2 "tch-stale" t))))))))
+
+;; List of predecessor block names of `nm` from `ref`'s incremental `preds` index.
+(def- xa-be-leaf-rw-preds (ref nm)
+  (let ((pr (get ref "preds"))) (if (has pr nm) (map-keys (get pr nm)) nil)))
+
+;; Follow invariant/single-pred non-entry block-parameter copies on SSA var `v` up to `fuel` hops to canonicalize aliases.
+(def- xa-be-leaf-rw-root-val (ref v fuel)
+  (if (or (fx<= fuel 0) (not (stringp v)))
+    v
+    (let* ((dm (get ref "defm")) (de (if (has dm v) (get dm v) nil))
+           (e0 (car (get ref "order")))
+           (bn (if (and (pairp de) (eq (cdr de) 'param) (not (equal (car de) e0))) (car de) nil))
+           (b (if bn (xa-be-leaf-rw-blk ref bn) nil))
+           (ps (if b (xa-be-leaf-rb-params b) nil))
+           (idx (if ps (xa-be-leaf-rw-param-pos ps v 0) -1))
+           (prs (if (fx>= idx 0) (xa-be-leaf-rw-preds ref bn) nil))
+           (nv (if (pairp prs) (xa-be-leaf-rw-inv-param-src ref bn idx v prs nil) nil)))
+      (if (and nv (not (equal nv v))) (xa-be-leaf-rw-root-val ref nv (fx- fuel 1)) v))))
+
+;; Sole non-self incoming SSA var at param `idx` of block `bn` across all predecessors `prs`, else nil.
+(def- xa-be-leaf-rw-inv-param-src (ref bn idx v prs cur)
+  (if (null prs)
+    cur
+    (let* ((pb (xa-be-leaf-rw-blk ref (car prs)))
+           (refs (if pb (xa-be-leaf-iv-term-refs (xa-be-leaf-rb-term pb)) nil))
+           (mref (if refs (xa-be-leaf-rw-sole-bref refs bn nil) nil))
+           (arg (if (and mref (pairp (nth 2 mref)) (fx< idx (xa-list-len (nth 2 mref)))) (nth idx (nth 2 mref)) nil))
+           (av (if arg (xa-be-leaf-rw-vname arg) nil)))
+      (cond
+        ((null av) nil)
+        ((equal av v) (xa-be-leaf-rw-inv-param-src ref bn idx v (cdr prs) cur))
+        ((or (null cur) (equal cur av)) (xa-be-leaf-rw-inv-param-src ref bn idx v (cdr prs) av))
+        (t nil)))))
+
+;; Index of parameter `v` in block parameter list `ps`, or -1.
+(def- xa-be-leaf-rw-param-pos (ps v (i i64))
+  (cond ((null ps) -1) ((equal (xa-air-v-param-name (car ps)) v) i) (t (xa-be-leaf-rw-param-pos (cdr ps) v (fx+ i 1)))))
+
+;; Sole `blk-ref` in `refs` targeting `bn`, or nil when zero or multiple refs target `bn`.
+(def- xa-be-leaf-rw-sole-bref (refs bn found)
+  (cond
+    ((null refs) found)
+    ((equal (nth 1 (car refs)) bn) (if found nil (xa-be-leaf-rw-sole-bref (cdr refs) bn (car refs))))
+    (t (xa-be-leaf-rw-sole-bref (cdr refs) bn found))))
+
+;; Canonical identity of a tagged fixnum word: `(l.val.bits v)` or `(l.shl v 3)` canonicalizes through root copies.
+(def- xa-be-leaf-rw-word-id (ref wn)
+  (let* ((rw (xa-be-leaf-rw-root-val ref wn 8))
+         (iv (xa-be-leaf-rw-dop ref rw "l.val.bits"))
+         (is (if iv nil (xa-be-leaf-rw-dop ref rw "l.shl"))))
+    (cond
+      ((and iv (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg iv 0)))
+       (cons 'vb (xa-be-leaf-rw-root-val ref (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg iv 0)) 8)))
+      ((and is (equal (xa-be-leaf-rw-arg is 1) '(imm-i 3)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg is 0)))
+       (cons 'shl3 (xa-be-leaf-rw-root-val ref (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg is 0)) 8)))
+      (t (cons 'raw rw)))))
+
+;; True when `tgt` is a non-entry block whose every non-backedge predecessor is `dn` via `br` arm `slot` only.
+(def- xa-be-leaf-rw-dom-arm-p (ref an idom tgt dn slot)
+  (let* ((ti (xa-be-leaf-iv-bidx an tgt)) (db (xa-be-leaf-rw-blk ref dn))
+         (ta (if (and db (equal (xa-be-leaf-rw-top db) "br")) (xa-air-term-args (xa-be-leaf-rb-term db)) nil))
+         (o-slot (if (fx= slot 1) 2 1)))
+    (and ti (fx> ti 0) (not (equal tgt (car (get ref "order"))))
+         ta (equal (nth 1 (nth slot ta)) tgt) (not (equal (nth 1 (nth o-slot ta)) tgt))
+         (xa-be-leaf-rw-dom-arm-preds-p an idom ti dn (xa-be-leaf-rw-preds ref tgt)))))
+
+;; Verify every predecessor in `prs` is either `dn` or dominated by `ti` (a loop backedge).
+(def- xa-be-leaf-rw-dom-arm-preds-p (an idom ti dn prs)
+  (cond
+    ((null prs) t)
+    ((equal (car prs) dn) (xa-be-leaf-rw-dom-arm-preds-p an idom ti dn (cdr prs)))
+    (t (let ((pi (xa-be-leaf-iv-bidx an (car prs))))
+         (and pi (xa-be-leaf-iv-dom-p idom ti pi) (xa-be-leaf-rw-dom-arm-preds-p an idom ti dn (cdr prs)))))))
+
+;; Return untagged var `u` when `wn = (l.shl u 3)` and `0 <= u <= 2^60 - 1` at `bn` (no shift wraparound), else nil.
+(def- xa-be-leaf-rw-untag-of (ref an bn wn)
+  (let* ((i (xa-be-leaf-rw-dop ref wn "l.shl"))
+         (u (if (and i (equal (xa-be-leaf-rw-arg i 1) '(imm-i 3))) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg i 0)) nil))
+         (uav (if u (xa-be-leaf-rw-av an bn (list 'var u)) nil)))
+    (if (and u (vecp uav) (>= (xa-be-leaf-iv-lo uav) 0) (<= (xa-be-leaf-iv-hi uav) 1152921504606846975)) u nil)))
+
+;; Collect `(req-true . req-false)` `b1` sets implied by `b1` var `cn` being true (walking `l.ne ... 0`, `l.and`, `l.zext`, `l.eq ... 0`, `l.or`).
+(def- xa-be-leaf-rw-req-b1 (ref wl rt rf fuel)
+  (if (or (null wl) (fx<= fuel 0))
+    (cons rt rf)
+    (let* ((it (car wl))
+           (mode (car it))
+           (nm (cdr it))
+           (ins (xa-be-leaf-rw-dinst ref nm))
+           (op (if ins (xa-be-leaf-rw-op ins) "")))
+      (cond
+        ((and (eq mode 't1) (has rt nm)) (xa-be-leaf-rw-req-b1 ref (cdr wl) rt rf fuel))
+        ((and (eq mode 'f1) (has rf nm)) (xa-be-leaf-rw-req-b1 ref (cdr wl) rt rf fuel))
+        ((eq mode 't1)
+         (let ((rt1 (put rt nm t)))
+           (cond
+             ((and (equal op "l.ne") (equal (xa-be-leaf-rw-arg ins 1) '(imm-i 0)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0)))
+              (xa-be-leaf-rw-req-b1 ref (cons (cons 'nz (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0))) (cdr wl)) rt1 rf (fx- fuel 1)))
+             ((and (equal op "l.eq") (equal (xa-be-leaf-rw-arg ins 1) '(imm-i 0)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0)))
+              (xa-be-leaf-rw-req-b1 ref (cons (cons 'zr (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0))) (cdr wl)) rt1 rf (fx- fuel 1)))
+             (t (xa-be-leaf-rw-req-b1 ref (cdr wl) rt1 rf (fx- fuel 1))))))
+        ((eq mode 'f1) (xa-be-leaf-rw-req-b1 ref (cdr wl) rt (put rf nm t) (fx- fuel 1)))
+        ((eq mode 'nz)
+         (cond
+           ((and (equal op "l.and") (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1)))
+            (xa-be-leaf-rw-req-b1 ref
+              (cons (cons 'nz (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0)))
+                (cons (cons 'nz (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1))) (cdr wl)))
+              rt rf (fx- fuel 1)))
+           ((and (equal op "l.and") (equal (xa-be-leaf-rw-arg ins 0) '(imm-i 1)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1)))
+            (xa-be-leaf-rw-req-b1 ref (cons (cons 'nz (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1))) (cdr wl)) rt rf (fx- fuel 1)))
+           ((and (equal op "l.and") (equal (xa-be-leaf-rw-arg ins 1) '(imm-i 1)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0)))
+            (xa-be-leaf-rw-req-b1 ref (cons (cons 'nz (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0))) (cdr wl)) rt rf (fx- fuel 1)))
+           ((and (equal op "l.zext") (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1)))
+            (xa-be-leaf-rw-req-b1 ref (cons (cons 't1 (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1))) (cdr wl)) rt rf (fx- fuel 1)))
+           (t (xa-be-leaf-rw-req-b1 ref (cdr wl) rt rf (fx- fuel 1)))))
+        ((eq mode 'zr)
+         (cond
+           ((and (equal op "l.or") (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1)))
+            (xa-be-leaf-rw-req-b1 ref
+              (cons (cons 'zr (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0)))
+                (cons (cons 'zr (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1))) (cdr wl)))
+              rt rf (fx- fuel 1)))
+           ((and (equal op "l.or") (equal (xa-be-leaf-rw-arg ins 0) '(imm-i 0)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1)))
+            (xa-be-leaf-rw-req-b1 ref (cons (cons 'zr (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1))) (cdr wl)) rt rf (fx- fuel 1)))
+           ((and (equal op "l.or") (equal (xa-be-leaf-rw-arg ins 1) '(imm-i 0)) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0)))
+            (xa-be-leaf-rw-req-b1 ref (cons (cons 'zr (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 0))) (cdr wl)) rt rf (fx- fuel 1)))
+           ((and (equal op "l.zext") (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1)))
+            (xa-be-leaf-rw-req-b1 ref (cons (cons 'f1 (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ins 1))) (cdr wl)) rt rf (fx- fuel 1)))
+           (t (xa-be-leaf-rw-req-b1 ref (cdr wl) rt rf (fx- fuel 1)))))
+        (t (xa-be-leaf-rw-req-b1 ref (cdr wl) rt rf (fx- fuel 1)))))))
+
+;; True when `rt`/`rf` (proven true/false `b1` vars) prove `ovf(pw' + (nw' - 8)) == 0 && (pw' + (nw' - 8)) > 0`.
+(def- xa-be-leaf-rw-req-has-sum-p (ref rt-ks rf pid nid)
+  (if (null rt-ks)
+    nil
+    (let* ((ci (xa-be-leaf-rw-dop ref (car rt-ks) "l.gt"))
+           (rv (if (and ci (equal (xa-be-leaf-rw-arg ci 1) '(imm-i 0))) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ci 0)) nil))
+           (ai (if rv (xa-be-leaf-rw-dop ref rv "l.add.ovf") nil))
+           (ds (if ai (xa-air-inst-dsts ai) nil))
+           (o1 (if (and ds (pairp (cdr ds)) (equal (xa-air-v-dst-name (car ds)) rv)) (xa-air-v-dst-name (nth 1 ds)) nil))
+           (a0 (if o1 (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ai 0)) nil))
+           (a1 (if o1 (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ai 1)) nil))
+           (ok (and o1 (has rf o1) a0 a1
+                    (or (and (equal (xa-be-leaf-rw-word-id ref a0) pid) (xa-be-leaf-rw-sub8-of-p ref a1 nid))
+                        (and (equal (xa-be-leaf-rw-word-id ref a1) pid) (xa-be-leaf-rw-sub8-of-p ref a0 nid))))))
+      (if ok t (xa-be-leaf-rw-req-has-sum-p ref (cdr rt-ks) rf pid nid)))))
+
+;; True when `xn` is `(l.sub nw' (imm-i 8))` whose `nw'` matches word-id `nid`.
+(def- xa-be-leaf-rw-sub8-of-p (ref xn nid)
+  (let ((si (xa-be-leaf-rw-dop ref xn "l.sub")))
+    (and si (equal (xa-be-leaf-rw-arg si 1) '(imm-i 8))
+         (let ((n0 (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 0))))
+           (and n0 (equal (xa-be-leaf-rw-word-id ref n0) nid))))))
+
+;; Walk dominator chain from `cur` to find a strictly dominating `single-entry` true-arm `br` proving `ovf(pid + nid - 8) == 0 && > 0`.
+(def- xa-be-leaf-rw-dom-ovf-ok-p (ref an idom blks bi cur pid nid fuel)
+  (if (or (fx<= fuel 0) (not (has idom cur)))
+    nil
+    (let* ((d (get idom cur))
+           (dn (xa-air-blk-name (xa-air-v-blk-at blks d))) (db (if dn (xa-be-leaf-rw-blk ref dn) nil))
+           (ta (if (and db (equal (xa-be-leaf-rw-top db) "br")) (xa-air-term-args (xa-be-leaf-rb-term db)) nil))
+           (cn (if ta (xa-be-leaf-rw-vname (car ta)) nil))
+           (t1 (if ta (nth 1 (nth 1 ta)) nil))
+           (hit (and cn t1 (xa-be-leaf-rw-dom-arm-p ref an idom t1 dn 1)
+                     (let ((t1i (xa-be-leaf-iv-bidx an t1)))
+                       (and t1i (xa-be-leaf-iv-dom-p idom t1i bi)))
+                     (let ((rq (xa-be-leaf-rw-req-b1 ref (list (cons 't1 cn)) (map) (map) 64)))
+                       (xa-be-leaf-rw-req-has-sum-p ref (map-keys (car rq)) (cdr rq) pid nid)))))
+      (cond
+        (hit t)
+        ((fx= d cur) nil)
+        (t (xa-be-leaf-rw-dom-ovf-ok-p ref an idom blks bi d pid nid (fx- fuel 1)))))))
+
+;; Return `word-id` of upper bound `nw` if `nw` has `Z(nw) = true` (multiple of 8) at `dn`, else nil.
+(def- xa-be-leaf-rw-tag0-nid (ref an dn nw)
+  (let ((nav (if nw (xa-be-leaf-rw-av an dn (list 'var nw)) nil)))
+    (if (and (vecp nav) (xa-be-leaf-iv-z nav)) (xa-be-leaf-rw-word-id ref nw) nil)))
+
+;; Walk `idom` from `cur` to find a dominating strict upper bound `iw < nw` (or `iu < nw >> 3`) with `Z(nw) = true`.
+(def- xa-be-leaf-rw-dom-lt-nid (ref an idom blks bi cur iw iu fuel)
+  (if (or (fx<= fuel 0) (not (has idom cur)))
+    nil
+    (let* ((d (get idom cur)) (dn (xa-air-blk-name (xa-air-v-blk-at blks d))) (db (if dn (xa-be-leaf-rw-blk ref dn) nil))
+           (ta (if (and db (equal (xa-be-leaf-rw-top db) "br")) (xa-air-term-args (xa-be-leaf-rb-term db)) nil))
+           (cn (if ta (xa-be-leaf-rw-vname (car ta)) nil)) (ci (if cn (xa-be-leaf-rw-dinst ref cn) nil))
+           (cop (if ci (xa-be-leaf-rw-op ci) ""))
+           (t1 (if ta (nth 1 (nth 1 ta)) nil)) (t2 (if ta (nth 1 (nth 2 ta)) nil))
+           (t1i (if t1 (xa-be-leaf-iv-bidx an t1) nil)) (t2i (if t2 (xa-be-leaf-iv-bidx an t2) nil))
+           (in-t (and t1i (xa-be-leaf-rw-dom-arm-p ref an idom t1 dn 1) (xa-be-leaf-iv-dom-p idom t1i bi)))
+           (in-f (and t2i (xa-be-leaf-rw-dom-arm-p ref an idom t2 dn 2) (xa-be-leaf-iv-dom-p idom t2i bi)))
+           (a0 (if ci (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ci 0)) nil))
+           (a1 (if ci (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ci 1)) nil))
+           (ub (cond
+                 ((and a0 a1 (or (and in-t (equal cop "l.lt")) (and in-f (equal cop "l.ge"))))
+                  (cond ((equal a0 iw) (xa-be-leaf-rw-tag0-nid ref an dn a1))
+                        ((and iu (equal a0 iu))
+                         (let ((si (xa-be-leaf-rw-dop ref (xa-be-leaf-rw-root-val ref a1 8) "l.sar")))
+                           (if (and si (equal (xa-be-leaf-rw-arg si 1) '(imm-i 3)))
+                             (xa-be-leaf-rw-tag0-nid ref an dn (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 0))) nil)))
+                        (t nil)))
+                 ((and a0 a1 (or (and in-t (equal cop "l.gt")) (and in-f (equal cop "l.le"))))
+                  (cond ((equal a1 iw) (xa-be-leaf-rw-tag0-nid ref an dn a0))
+                        ((and iu (equal a1 iu))
+                         (let ((si (xa-be-leaf-rw-dop ref (xa-be-leaf-rw-root-val ref a0 8) "l.sar")))
+                           (if (and si (equal (xa-be-leaf-rw-arg si 1) '(imm-i 3)))
+                             (xa-be-leaf-rw-tag0-nid ref an dn (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 0))) nil)))
+                        (t nil)))
+                 (t nil))))
+      (cond
+        ((not (null ub)) ub)
+        ((fx= d cur) nil)
+        (t (xa-be-leaf-rw-dom-lt-nid ref an idom blks bi d iw iu (fx- fuel 1)))))))
+
+;; Prove `br (l.gt (l.add pw iw) 0)` statically true when `0 < pw`, `0 <= iw < nw` (all tag0), and a dominating dispatch proved `pw + nw - 8` non-overflowing > 0.
+(def- xa-be-leaf-rw-r1-dom-sum-p (ref an bi bn b)
+  (let* ((ta (xa-air-term-args (xa-be-leaf-rb-term b)))
+         (cn (xa-be-leaf-rw-vname (car ta))) (ci (if cn (xa-be-leaf-rw-dop ref cn "l.gt") nil))
+         (sv (if (and ci (equal (xa-be-leaf-rw-arg ci 1) '(imm-i 0))) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg ci 0)) nil))
+         (si (if sv (xa-be-leaf-rw-dop ref sv "l.add") nil))
+         (x0 (if si (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 0)) nil))
+         (x1 (if si (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 1)) nil)))
+    (if (not (and x0 x1))
+      nil
+      (let* ((av0 (xa-be-leaf-rw-av an bn (list 'var x0))) (av1 (xa-be-leaf-rw-av an bn (list 'var x1)))
+             (ok0 (and (vecp av0) (xa-be-leaf-iv-z av0) (vecp av1) (xa-be-leaf-iv-z av1)))
+             (idom (get an "idom")) (blks (get (get an "cfg") "blks")))
+        (and ok0
+             (or (and (> (xa-be-leaf-iv-lo av0) 0) (>= (xa-be-leaf-iv-lo av1) 0)
+                      (let ((nid (xa-be-leaf-rw-dom-lt-nid ref an idom blks bi bi x1 (xa-be-leaf-rw-untag-of ref an bn x1) 64)))
+                        (and nid (xa-be-leaf-rw-dom-ovf-ok-p ref an idom blks bi bi (xa-be-leaf-rw-word-id ref x0) nid 64))))
+                 (and (> (xa-be-leaf-iv-lo av1) 0) (>= (xa-be-leaf-iv-lo av0) 0)
+                      (let ((nid (xa-be-leaf-rw-dom-lt-nid ref an idom blks bi bi x0 (xa-be-leaf-rw-untag-of ref an bn x0) 64)))
+                        (and nid (xa-be-leaf-rw-dom-ovf-ok-p ref an idom blks bi bi (xa-be-leaf-rw-word-id ref x1) nid 64))))))))))
+
 ;; Normalized trap kind of terminator `tm` (string), or `nil` when `tm` is not a trap or has no valid kind.
 (def xa-be-leaf-rw-trap-kind (tm)
   (if (equal (str (xa-air-term-op tm)) "trap")
@@ -1285,12 +1553,8 @@
          (xa-be-leaf-rw-r8-body-ok-p ref b)
          (if call-p
            (and (or (equal top "trap") (equal top "ret"))
-                (or (equal rs "rt_error") (equal rs "rt_err_user") (equal rs "rt_err_type") (equal rs "rt_err_not_num")
-                    (equal rs "rt_err_not_str") (equal rs "rt_err_i64_msg") (equal rs "rt_prim_oob") (equal rs "rt_prim_oob_val")
-                    (equal rs "rt_ffi_trap_msg") (equal rs "rt_ffi_err_int_ovf") (equal rs "rt_ffi_sb_cap_val") (equal rs "rt_ffi_sb_cap_i64")
-                    (equal rs "rt_w1d_err_not_num_val") (equal rs "rt_w1d_err_vsz_val") (equal rs "rt_w1d_err_not_i32v_val")
-                    (equal rs "rt_w1d_err_not_i64v_val") (equal rs "rt_w1d_err_not_u8v_val") (equal rs "rt_w1d_err_not_f64v_val")
-                    (equal rs "rt_w1d_err_i32_rng_val")))
+                (xa-set-has rs
+                  " rt_error rt_err_user rt_err_type rt_err_not_num rt_err_not_str rt_err_i64_msg rt_prim_oob rt_prim_oob_val rt_ffi_trap_msg rt_ffi_err_int_ovf rt_ffi_sb_cap_val rt_ffi_sb_cap_i64 rt_w1d_err_not_num_val rt_w1d_err_vsz_val rt_w1d_err_not_i32v_val rt_w1d_err_not_i64v_val rt_w1d_err_not_u8v_val rt_w1d_err_not_f64v_val rt_w1d_err_i32_rng_val "))
            (xa-be-leaf-rw-r8e-trap-p tm)))))
 
 ;; (R8e) Read-only terminal cold-error outlining: rewrites a non-entry terminal error/trap block `bn` with
@@ -1319,15 +1583,9 @@
 ;; True when runtime symbol `rs` is a scalar FFI read/write/ptr-add fallback (must be proved by R1/R3/R3w or
 ;; remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
 (def xa-be-leaf-rw-scalar-ffi-fb-p (rs)
-  (and (fx> (len rs) 11)
-       (or (equal rs "rt_ffi_read_u8") (equal rs "rt_ffi_read_u16") (equal rs "rt_ffi_read_i32") (equal rs "rt_ffi_read_u32")
-           (equal rs "rt_ffi_read_u32_be") (equal rs "rt_ffi_read_i64") (equal rs "rt_ffi_read_i64_fx") (equal rs "rt_ffi_read_u64")
-           (equal rs "rt_ffi_read_u64_be") (equal rs "rt_ffi_read_f32") (equal rs "rt_ffi_read_f64")
-           (equal rs "rt_ffi_read_f32_u") (equal rs "rt_ffi_read_f64_u")
-           (equal rs "rt_ffi_write_u8") (equal rs "rt_ffi_write_u16") (equal rs "rt_ffi_write_i32") (equal rs "rt_ffi_write_u32_be")
-           (equal rs "rt_ffi_write_i64") (equal rs "rt_ffi_write_u64_be")
-           (equal rs "rt_ffi_write_f32") (equal rs "rt_ffi_write_f64")
-           (equal rs "rt_ffi_write_f32_u") (equal rs "rt_ffi_write_f64_u") (equal rs "rt_ffi_ptr_add"))))
+  (and (fx> (len rs) 11) (string-eq-at rs 0 "rt_ffi_")
+       (xa-set-has rs
+         " rt_ffi_read_u8 rt_ffi_read_u16 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_read_u64_be rt_ffi_read_f32 rt_ffi_read_f64 rt_ffi_read_f32_u rt_ffi_read_f64_u rt_ffi_write_u8 rt_ffi_write_u16 rt_ffi_write_i32 rt_ffi_write_u32_be rt_ffi_write_i64 rt_ffi_write_u64_be rt_ffi_write_f32 rt_ffi_write_f64 rt_ffi_write_f32_u rt_ffi_write_f64_u rt_ffi_ptr_add ")))
 ;; True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
 (def xa-be-leaf-rw-excl-rt-p (rs) (and (stringp rs) (or (equal rs "rt_div_zero") (xa-be-leaf-rw-scalar-ffi-fb-p rs))))
 ;; True when instruction list `is` contains a scalar FFI fallback call or `rt_div_zero` (any `xa-air-v-callee-name` encoding).
@@ -1703,10 +1961,9 @@
 
 ;; True when runtime symbol `rs` is one of the 14 pure borrowed-slice FFI routines expanded by R17.
 (def xa-be-leaf-rw-r17-sym-p (rs)
-  (or (equal rs "rt_ffi_crc32c") (equal rs "rt_ffi_find_byte") (equal rs "rt_ffi_memeq") (equal rs "rt_ffi_memset")
-      (equal rs "rt_ffi_memcpy") (equal rs "rt_ffi_copy_at") (equal rs "rt_ffi_xxh64") (equal rs "rt_ffi_skip_json_ws")
-      (equal rs "rt_ffi_find_json_special") (equal rs "rt_ffi_span_eq") (equal rs "rt_ffi_read_leb128_to")
-      (equal rs "rt_ffi_read_zigzag_to") (equal rs "rt_ffi_write_leb128") (equal rs "rt_ffi_write_zigzag")))
+  (and (stringp rs) (fx>= (len rs) 12) (string-eq-at rs 0 "rt_ffi_")
+       (xa-set-has rs
+         " rt_ffi_crc32c rt_ffi_find_byte rt_ffi_memeq rt_ffi_memset rt_ffi_memcpy rt_ffi_copy_at rt_ffi_xxh64 rt_ffi_skip_json_ws rt_ffi_find_json_special rt_ffi_span_eq rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_write_leb128 rt_ffi_write_zigzag ")))
 
 ;; (R17) Checked borrowed-slice FFI call expansion for `dn = (call.rt (sym rt_ffi_*) ...)`.
 (def xa-be-leaf-rw-r17 (ref dn)

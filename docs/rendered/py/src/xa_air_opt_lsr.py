@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 240 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 245 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6039,4 +6039,114 @@ def xa_air_opt_r17_ret_param_fns(fns):
         return fns
     else:
         return xa_air_r17rp_apply_fns(fns, rp_m, None)
+
+# Negative step `-c` (`-2^20 < -c < 0`, multiple of 8 when `pval`) of `(l.sub[.ovf] X c)` or `(l.add[.ovf] X -c)`, else nil.
+def xa_air_opt_loop_sub_step(op, args, p, pval, fx):
+    if (not al_num_eq(xa_list_len(args), 2)):
+        return None
+    else:
+        a0 = nth(0, args)
+        a1 = nth(1, args)
+        c0 = xa_air_opt_loop_imm(a1)
+        c1 = xa_air_opt_loop_imm(a0)
+        d = (al_wrap((0 - c0)) if ((al_equal(op, "l.sub") or al_equal(op, "l.sub.ovf")) and
+            numberp(c0) and
+            (c0 > 0) and
+            al_truthy(xa_air_opt_loop_x_p(a0, p, pval, fx))) else (c0 if ((al_equal(op, "l.add") or al_equal(op, "l.add.ovf")) and
+            numberp(c0) and
+            (c0 < 0) and
+            al_truthy(xa_air_opt_loop_x_p(a0, p, pval, fx))) else (c1 if ((al_equal(op, "l.add") or al_equal(op, "l.add.ovf")) and
+            numberp(c1) and
+            (c1 < 0) and
+            al_truthy(xa_air_opt_loop_x_p(a1, p, pval, fx))) else None)))
+        if (numberp(d) and (d < 0) and (d > -1048576) and ((not al_truthy(pval)) or al_num_eq((d & 7), 0))):
+            return d
+        else:
+            return None
+
+# Negative plain-latch step of downward IV `p` (raw `i64` or tagged `l.fix.word`), else nil.
+def xa_air_opt_loop_down_plain_step(u, p, pval, fx):
+    if (not al_truthy(xa_air_opt_licm_var_p(u))):
+        return None
+    elif (not al_truthy(pval)):
+        op = xa_air_opt_loop_def_op(u, fx)
+        if (al_equal(op, "l.sub") or al_equal(op, "l.add")):
+            return xa_air_opt_loop_sub_step(op, xa_air_opt_loop_def_args(u, fx), p, None, fx)
+        else:
+            return None
+    elif al_equal(xa_air_opt_loop_def_op(u, fx), "l.fix.word"):
+        w = head(xa_air_opt_loop_def_args(u, fx))
+        op = xa_air_opt_loop_def_op(w, fx)
+        if (al_equal(op, "l.sub") or al_equal(op, "l.add")):
+            return xa_air_opt_loop_sub_step(op, xa_air_opt_loop_def_args(w, fx), p, True, fx)
+        else:
+            return None
+    else:
+        return None
+
+# Classify one incoming edge `q -> M` of a downward overflow-merge latch value (`l.sub.ovf` or `l.add.ovf`).
+# local
+def xa_air_opt_loop_dovf_edge(q, mname, j, lp, p, fx):
+    blocks = fx[0]
+    al = xa_air_opt_loop_edge_args(al_vec_ref(blocks, q), mname)
+    a = (None if (al_eq(al, sym("no")) or (j >= xa_list_len(al))) else nth(j, al))
+    w = (
+        head(xa_air_opt_loop_def_args(a, fx))
+        if al_equal(xa_air_opt_loop_def_op(a, fx), "l.fix.word")
+        else None
+    )
+    wi = (xa_air_opt_loop_def(nth(1, w), fx) if al_truthy(xa_air_opt_licm_var_p(w)) else None)
+    wds = (None if (wi is None) else xa_air_inst_dsts(wi))
+    wop = ("" if (wi is None) else xa_air_opt_licm_opstr(xa_air_inst_op(wi)))
+    qps = fx[3].get(q)
+    if ((not (wi is None)) and
+        al_num_eq(xa_list_len(wds), 2) and
+        al_equal(nth(0, head(wds)), nth(1, w)) and
+        (al_equal(wop, "l.sub.ovf") or al_equal(wop, "l.add.ovf")) and
+        numberp(xa_air_opt_loop_sub_step(wop, xa_air_inst_args(wi), p, True, fx))):
+        return [sym("fast"), xa_air_opt_loop_sub_step(wop, xa_air_inst_args(wi), p, True, fx), nth(0, nth(1, wds))]
+    elif (pairp(qps) and
+        (tail(qps) is None) and
+        (head(qps) in lp[1]) and
+        (not al_num_eq(head(qps), lp[0]))):
+        return xa_air_opt_loop_slow_edge(q, head(qps), blocks)
+    else:
+        return None
+
+# Fold incoming edges of a downward overflow-merge latch value into `(c flag slow-rs)`, else nil.
+# local
+def xa_air_opt_loop_dovf_fold(qs, mname, j, lp, p, fx, c, flag, rs):
+    if (qs is None):
+        if (numberp(c) and (not (flag is None))):
+            return [c, flag, rs]
+        else:
+            return None
+    else:
+        e = (xa_air_opt_loop_dovf_edge(head(qs), mname, j, lp, p, fx) if (head(qs) in lp[1]) else None)
+        if (e is None):
+            return None
+        elif al_eq(nth(0, e), sym("fast")):
+            if (((c is None) or al_equal(c, nth(1, e))) and ((flag is None) or al_equal(flag, nth(2, e)))):
+                return xa_air_opt_loop_dovf_fold(tail(qs), mname, j, lp, p, fx, nth(1, e), nth(2, e), rs)
+            else:
+                return None
+        elif ((flag is None) or al_equal(flag, nth(2, e))):
+            return xa_air_opt_loop_dovf_fold(tail(qs), mname, j, lp, p, fx, c, nth(2, e), cons(nth(1, e), rs))
+        else:
+            return None
+
+# Downward overflow-merge step `(c slow-rs)` (`c < 0`) of a tagged latch value `u`, else nil.
+def xa_air_opt_loop_down_ovf_step(u, lp, p, fx):
+    site = (xa_air_opt_licm_site(nth(1, u), fx[2], fx[0]) if al_truthy(xa_air_opt_licm_var_p(u)) else None)
+    m = (nth(0, site) if (pairp(site) and (nth(1, site) is None)) else None)
+    if ((m is None) or al_num_eq(m, lp[0]) or (not (m in lp[1]))):
+        return None
+    else:
+        mblk = al_vec_ref(fx[0], m)
+        j = xa_air_opt_loop_param_idx(xa_air_blk_params(mblk), nth(1, u), 0)
+        r = xa_air_opt_loop_dovf_fold(fx[3].get(m), xa_air_blk_name(mblk), j, lp, p, fx, None, None, None)
+        if (r is None):
+            return None
+        else:
+            return [nth(0, r), nth(2, r)]
 

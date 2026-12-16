@@ -5475,14 +5475,14 @@ func xaAirOptLoopFfiSbOpP(a any, fx any) any {
 
 // Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
 // local
-func xaAirOptLoopFfiSumParts(a0 any, a1 any, lp any, iv any, fx any) any {
+func xaAirOptLoopFfiSumParts(a0 any, a1 any, lp any, iv any, sivs any, fx any) any {
 	w0 := xaAirOptLoopFfiInvWp(a0, lp, fx)
-	s1 := func() any { if (w0 == nil) { return nil }; return xaAirOptLoopIdx(a1, lp, iv, fx) }()
+	s1 := func() any { if (w0 == nil) { return nil }; return xaAirOptLoopIdx(a1, lp, iv, sivs, fx) }()
 	if ((!(s1 == nil)) && (!(alTruthy(nth(2, s1)))) && (xaListLen(nth(2, nth(0, s1))) <= 1)) {
 		return alCons(w0, s1)
 	} else {
 		w1 := xaAirOptLoopFfiInvWp(a1, lp, fx)
-		s0 := func() any { if (w1 == nil) { return nil }; return xaAirOptLoopIdx(a0, lp, iv, fx) }()
+		s0 := func() any { if (w1 == nil) { return nil }; return xaAirOptLoopIdx(a0, lp, iv, sivs, fx) }()
 		if ((!(s0 == nil)) && (!(alTruthy(nth(2, s0)))) && (xaListLen(nth(2, nth(0, s0))) <= 1)) {
 			return alCons(w1, s0)
 		} else {
@@ -5494,7 +5494,7 @@ func xaAirOptLoopFfiSumParts(a0 any, a1 any, lp any, iv any, fx any) any {
 // Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 // wp-spec extra)` or nil.
 // local
-func xaAirOptLoopFfiCheck(b any, lp any, iv any, fx any) any {
+func xaAirOptLoopFfiCheck(b any, lp any, iv any, sivs any, fx any) any {
 	blocks := alVecRef(fx, 0)
 	blkidx := alVecRef(fx, 1)
 	term := xaAirBlkTerm(alVecRef(blocks, b))
@@ -5548,7 +5548,7 @@ func xaAirOptLoopFfiCheck(b any, lp any, iv any, fx any) any {
 			return []any{alSym("pos"), b, 1, ws, geP}
 		} else if (alEqual(xaAirOptLoopDefOp(lhs, fx), "l.add") && (xaListLen(xaAirOptLoopDefArgs(lhs, fx)) == 2)) {
 			la := xaAirOptLoopDefArgs(lhs, fx)
-			sp := xaAirOptLoopFfiSumParts(nth(0, la), nth(1, la), lp, iv, fx)
+			sp := xaAirOptLoopFfiSumParts(nth(0, la), nth(1, la), lp, iv, sivs, fx)
 			if (sp == nil) {
 				return nil
 			} else {
@@ -5563,19 +5563,20 @@ func xaAirOptLoopFfiCheck(b any, lp any, iv any, fx any) any {
 }
 
 // Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-func xaAirOptLoopFfiChecks(bids any, lp any, iv any, fx any, acc any) any {
+func xaAirOptLoopFfiChecks(bids any, lp any, iv any, sivs any, fx any, acc any) any {
 	if ((bids == nil) || (xaListLen(acc) >= 64)) {
 		return reverse(acc)
 	} else if ((alHead(bids) == alVecRef(lp, 0)) ||
 		alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(alVecRef(alVecRef(fx, 0), alHead(bids))), "cold")) ||
 		(!(alTruthy(xaAirVDomP(alGet(alVecRef(fx, 1), nth(1, alVecRef(iv, 6))), alHead(bids), alVecRef(fx, 5)))))) {
-		return xaAirOptLoopFfiChecks(alTail(bids), lp, iv, fx, acc)
+		return xaAirOptLoopFfiChecks(alTail(bids), lp, iv, sivs, fx, acc)
 	} else {
-		ck := xaAirOptLoopFfiCheck(alHead(bids), lp, iv, fx)
+		ck := xaAirOptLoopFfiCheck(alHead(bids), lp, iv, sivs, fx)
 		return xaAirOptLoopFfiChecks(
 			alTail(bids),
 			lp,
 			iv,
+			sivs,
 			fx,
 			func() any { if (ck == nil) { return acc }; return alCons(ck, acc) }(),
 		)
@@ -5698,34 +5699,11 @@ func xaAirOptLoopFfiCond1(fc any, lp any, iv any, fx any, am any, ep any, st any
 			st0 := []any{alVecRef(alTail(mw), 0), alVecRef(alTail(mw), 1), alTail(rt)}
 			sv := alHead(rs)
 			s := nth(0, l)
-			bx := alEq(nth(1, sp), alSym("x"))
+			elo := xaAirOptLoopEpLo(nth(1, sp), ep)
+			ehi := xaAirOptLoopEpHi(nth(1, sp), ep)
 			st1 := func() any { if (sv == nil) { return st0 }; return xaAirOptLoopGood("l.ge", sv, []any{alSym("imm-i"), 0}, st0, fx) }()
-			w0 := func() any {
-				if (sv == nil) {
-					return alCons(alVecRef(ep, func() any { if alTruthy(bx) { return 0 }; return 2 }()), st1)
-				} else {
-					return xaAirOptLoopOvf(
-						"l.mul.ovf",
-						alVecRef(ep, func() any { if alTruthy(bx) { return 0 }; return 2 }()),
-						sv,
-						st1,
-						fx,
-					)
-				}
-			}()
-			w1 := func() any {
-				if (sv == nil) {
-					return alCons(alVecRef(ep, func() any { if alTruthy(bx) { return 1 }; return 3 }()), alTail(w0))
-				} else {
-					return xaAirOptLoopOvf(
-						"l.mul.ovf",
-						alVecRef(ep, func() any { if alTruthy(bx) { return 1 }; return 3 }()),
-						sv,
-						alTail(w0),
-						fx,
-					)
-				}
-			}()
+			w0 := func() any { if (sv == nil) { return alCons(elo, st1) }; return xaAirOptLoopOvf("l.mul.ovf", elo, sv, st1, fx) }()
+			w1 := func() any { if (sv == nil) { return alCons(ehi, alTail(w0)) }; return xaAirOptLoopOvf("l.mul.ovf", ehi, sv, alTail(w0), fx) }()
 			tt := xaAirOptLoopTsum(alHead(rt), nil, alTail(w1), fx)
 			lo := xaAirOptLoopGend(
 				alHead(func() any { if (s < 0) { return w1 }; return w0 }()),

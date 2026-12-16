@@ -1223,34 +1223,22 @@ fn xa_r4w_resample_v16_rec() -> Val {
 /// Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
 // local
 fn xa_be_wasm_media_leaf_known_p(nm: Val) -> Val {
-    (
-        (nm == "rt_r4_byte_op_hw") ||
-        (
-            (nm == "rt_r4_swizzle4_hw") ||
-            (
-                (nm == "rt_r4_deinterleave_hw") ||
-                (
-                    (nm == "rt_r4_interleave_hw") ||
-                    (
-                        (nm == "rt_r4_macc_u8_hw") ||
-                        (
-                            (nm == "rt_r4_resample_h_hw") ||
-                            (
-                                (nm == "rt_r4_resample_v16_hw") ||
-                                (
-                                    (nm == "rt_r5_png_unfilter_hw") ||
-                                    (
-                                        (nm == "rt_r5_vp8l_xform_hw") ||
-                                        ((nm == "rt_r5_idct8x8_hw") || ((nm == "rt_r5_fdct8x8_hw") || (nm == "rt_r5_vp8_lpf_hw")))
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(nm) {
+        if (nm.len() >= 16) {
+            if al_truthy(&(string_eq_at(nm, 0, "rt_r"))) {
+                xa_set_has(
+                    nm,
+                    " rt_r4_byte_op_hw rt_r4_swizzle4_hw rt_r4_deinterleave_hw rt_r4_interleave_hw rt_r4_macc_u8_hw rt_r4_resample_h_hw rt_r4_resample_v16_hw rt_r5_png_unfilter_hw rt_r5_vp8l_xform_hw rt_r5_idct8x8_hw rt_r5_fdct8x8_hw rt_r5_vp8_lpf_hw "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered

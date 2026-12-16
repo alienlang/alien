@@ -3850,7 +3850,8 @@ func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, 
 			return hmod2
 		}
 	}()
-	hmod3 := func() any { if alEq(o2Real, alSym("size")) { return xaObjAddFnAttrMod(hmod2b, "opt-size") }; return hmod2b }()
+	hmod2c := func() any { if (pairp(exps) && (!alTruthy(xaTgtWasmP(td)))) { return xaObjAddFnAttrMod(hmod2b, "ffi-lib") }; return hmod2b }()
+	hmod3 := func() any { if alEq(o2Real, alSym("size")) { return xaObjAddFnAttrMod(hmod2c, "opt-size") }; return hmod2c }()
 	hmod4 := func() any {
 		if alTruthy(o0P) {
 			return xaAirMkMod(

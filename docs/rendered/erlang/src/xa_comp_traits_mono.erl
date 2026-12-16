@@ -3940,18 +3940,10 @@ xa_norm_vec_lits(Forms) ->
 %% xa-std-* internals). --jit-aln / xa-jit-call compile only embeds the stdlib when the program mentions one of them,
 %% so an in-process JIT call stays a sub-millisecond operation.
 xa_pub_std_name_p(Nm) ->
-    ((Nm =:= "pvec-empty") orelse
-        (Nm =:= "pvecp") orelse
-        (Nm =:= "pvec-len") orelse
-        (Nm =:= "pvec-ref") orelse
-        (Nm =:= "pvec-set") orelse
-        (Nm =:= "pvec-push") orelse
-        (Nm =:= "map-get-or") orelse
-        (Nm =:= "get-or") orelse
-        (Nm =:= "vec-get-or") orelse
-        (Nm =:= "pvec-get-or") orelse
-        (Nm =:= "list-head-or") orelse
-        (Nm =:= "try-parse-lisp")).
+    xa_set_has(
+        Nm,
+        " pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp "
+    ).
 
 %% Fast scan testing whether JIT user forms reference public stdlib (`pvec-*`), its private library entry points
 %% (`xa-std-twin-name-p`), or `unquote-splicing`, avoiding unneeded stdlib embedding. Raw `#(...)` vectors in

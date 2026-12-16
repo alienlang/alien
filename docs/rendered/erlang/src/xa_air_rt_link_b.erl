@@ -159,23 +159,22 @@ xa_air_rt_refs_use_sym_p(Refs) ->
         true -> nil;
         false -> case al_truthy(begin
             Nm = al_car(Refs),
-            (is_list(Nm) andalso
-                ((Nm =:= "rt_intern_buf") orelse
-                    (Nm =:= "rt_intern_buf_ptr") orelse
-                    (Nm =:= "rt_b_string_to_symbol") orelse
-                    (Nm =:= "rt_clo_string_to_symbol") orelse
-                    (Nm =:= "rt_b_sym") orelse
-                    (Nm =:= "rt_clo_sym") orelse
-                    (Nm =:= "rt_b_slice_to_symbol") orelse
-                    (Nm =:= "rt_clo_slice_to_symbol") orelse
-                    (Nm =:= "rt_str_range_to_sym") orelse
-                    (Nm =:= "rt_b_parse_lisp") orelse
-                    (Nm =:= "rt_clo_parse_lisp") orelse
-                    (Nm =:= "rt_parse_lisp") orelse
-                    (Nm =:= "rt_b_format_program") orelse
-                    (Nm =:= "rt_clo_format_program") orelse
-                    (Nm =:= "rt_cli_aln_file_arg") orelse
-                    (Nm =:= "rt_cli_aln_manifest")))
+            case is_list(Nm) of
+                true ->
+                    case (al_len(Nm) >= 8) of
+                        true ->
+                            case al_truthy(string_eq_at(Nm, 0, "rt_")) of
+                                true ->
+                                    xa_set_has(
+                                        Nm,
+                                        " rt_intern_buf rt_intern_buf_ptr rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
+                                    );
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
         end) of
             true -> true;
             false -> xa_air_rt_refs_use_sym_p(al_cdr(Refs))
@@ -189,21 +188,22 @@ xa_air_rt_refs_use_hot_sym_p(Refs) ->
         true -> nil;
         false -> case al_truthy(begin
             Nm = al_car(Refs),
-            (is_list(Nm) andalso
-                ((Nm =:= "rt_b_string_to_symbol") orelse
-                    (Nm =:= "rt_clo_string_to_symbol") orelse
-                    (Nm =:= "rt_b_sym") orelse
-                    (Nm =:= "rt_clo_sym") orelse
-                    (Nm =:= "rt_b_slice_to_symbol") orelse
-                    (Nm =:= "rt_clo_slice_to_symbol") orelse
-                    (Nm =:= "rt_str_range_to_sym") orelse
-                    (Nm =:= "rt_b_parse_lisp") orelse
-                    (Nm =:= "rt_clo_parse_lisp") orelse
-                    (Nm =:= "rt_parse_lisp") orelse
-                    (Nm =:= "rt_b_format_program") orelse
-                    (Nm =:= "rt_clo_format_program") orelse
-                    (Nm =:= "rt_cli_aln_file_arg") orelse
-                    (Nm =:= "rt_cli_aln_manifest")))
+            case is_list(Nm) of
+                true ->
+                    case (al_len(Nm) >= 8) of
+                        true ->
+                            case al_truthy(string_eq_at(Nm, 0, "rt_")) of
+                                true ->
+                                    xa_set_has(
+                                        Nm,
+                                        " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest "
+                                    );
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
         end) of
             true -> true;
             false -> xa_air_rt_refs_use_hot_sym_p(al_cdr(Refs))

@@ -3153,10 +3153,10 @@ func xaAirOptR11I32SextShlFn(_ fn: Any?) -> Any? {
     }
 }
 
-/// Map `v -> (untagged-i64-op)` for `(h.const (i K))` (`K` in `i32`) and `(l.fix.word (l.shl u 3)) (tag0)`.
-private func xaAirR12fsScanIv(_ iv: [Any], _ i: Int64, _ n: Int64, _ shlM: Any?, _ vm: Any?) -> Any? {
+/// Collect `(cons vm tm)` mapping fixnum `val` defs to untagged `i64` ops (`vm`) and tagged `tag0` `i64` ops (`tm`).
+private func xaAirR12fsScanIv(_ iv: [Any], _ i: Int64, _ n: Int64, _ shlM: Any?, _ vm: Any?, _ tm: Any?) -> Any? {
     if i >= n {
-        return vm
+        return (vm, tm)
     } else {
         let ins = iv[Int(i)]
         let op = String(xaAirInstOp(ins))
@@ -3166,41 +3166,34 @@ private func xaAirR12fsScanIv(_ iv: [Any], _ i: Int64, _ n: Int64, _ shlM: Any?,
             op == "h.const" &&
             xaListLen(`as`) == 1 &&
             xaAirVOpTag(`as`.0) == "imm-i" &&
-            xaAirS3FixnumP(xaAirVOpArg1(`as`.0)) != nil &&
-            xaAirVOpArg1(`as`.0) >= -2147483648 &&
-            xaAirVOpArg1(`as`.0) <= 2147483647) {
-            return xaAirR12fsScanIv(
-                iv,
-                i + 1,
-                n,
-                shlM,
-                vm.merging([d: ["imm-i", xaAirVOpArg1(`as`.0)]]) { _, new in new }
-            )
+            xaAirS3FixnumP(xaAirVOpArg1(`as`.0)) != nil) {
+            let kv = xaAirVOpArg1(`as`.0)
+            let vm1 = ((kv >= -2147483648 && kv <= 2147483647) ? vm.merging([d: ["imm-i", kv]]) { _, new in new } : vm)
+            let tm1 = ((kv >= -144115188075855872 && kv <= 144115188075855871) ? tm.merging([d: ["imm-i", kv * 8]]) { _, new in new } : tm)
+            return xaAirR12fsScanIv(iv, i + 1, n, shlM, vm1, tm1)
         } else if (d != nil &&
             op == "l.fix.word" &&
             xaListLen(`as`) == 1 &&
             xaAirVOpTag(`as`.0) == "var" &&
-            (xaAirOptKdAttrTrueP(xaAirInstAttrs(ins), "tag0")) != nil &&
-            (shlM.index(forKey: xaAirVOpArg1(`as`.0)) != nil)) {
-            return xaAirR12fsScanIv(
-                iv,
-                i + 1,
-                n,
-                shlM,
-                vm.merging([d: ["var", shlM[xaAirVOpArg1(`as`.0)]]]) { _, new in new }
-            )
+            (xaAirOptKdAttrTrueP(xaAirInstAttrs(ins), "tag0")) != nil) {
+            let wn = xaAirVOpArg1(`as`.0)
+            let vm1 = ((shlM.index(forKey: wn) != nil) ? vm.merging([d: ["var", shlM[wn]]]) { _, new in new } : vm)
+            let tm1 = tm.merging([d: `as`.0]) { _, new in new }
+            return xaAirR12fsScanIv(iv, i + 1, n, shlM, vm1, tm1)
         } else {
-            return xaAirR12fsScanIv(iv, i + 1, n, shlM, vm)
+            return xaAirR12fsScanIv(iv, i + 1, n, shlM, vm, tm)
         }
     }
 }
 
-private func xaAirR12fsScanBlks(_ blks: [Any], _ b: Int64, _ nb: Int64, _ shlM: Any?, _ vm: Any?) -> Any? {
+/// Run `xa-air-r12fs-scan-iv` across all blocks `blks[b..nb)` returning `(cons vm tm)`.
+private func xaAirR12fsScanBlks(_ blks: [Any], _ b: Int64, _ nb: Int64, _ shlM: Any?, _ vm: Any?, _ tm: Any?) -> Any? {
     if b >= nb {
-        return vm
+        return (vm, tm)
     } else {
         let iv = xaAirBlkInsts(blks[Int(b)])
-        return xaAirR12fsScanBlks(blks, b + 1, nb, shlM, xaAirR12fsScanIv(iv, 0, Int64(iv.count), shlM, vm))
+        let r = xaAirR12fsScanIv(iv, 0, Int64(iv.count), shlM, vm, tm)
+        return xaAirR12fsScanBlks(blks, b + 1, nb, shlM, r.0, r.1)
     }
 }
 
@@ -3208,7 +3201,8 @@ private func xaAirR12fsFactsOkP(_ fs: Any?) -> Any? {
     return (fs == nil || (pairp(fs) && fs.1 == nil && String(fs.0) == "fix"))
 }
 
-private func xaAirR12fsRwIv(_ iv: [Any], _ i: Int64, _ n: Int64, _ vm: Any?, _ vt: Any?, _ tk: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+/// Rewrite fixnum `val` `l.select` instructions in `iv` into untagged `l.select` + `l.shl 3` (via `vm`) or tagged `l.select` (via `tm`).
+private func xaAirR12fsRwIv(_ iv: [Any], _ i: Int64, _ n: Int64, _ vm: Any?, _ tm: Any?, _ vt: Any?, _ tk: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if i >= n {
         return [(chg != nil ? xaAirListToVec(reverse(acc)) : iv), tk, chg]
     } else {
@@ -3216,17 +3210,18 @@ private func xaAirR12fsRwIv(_ iv: [Any], _ i: Int64, _ n: Int64, _ vm: Any?, _ v
         let op = String(xaAirInstOp(ins))
         let `as` = xaAirInstArgs(ins)
         let d = xaAirSroaDst1(ins)
-        if (d != nil &&
+        let selOk = (d != nil &&
             op == "l.select" &&
             xaListLen(`as`) == 3 &&
             String(xaAirVParamType(xaAirInstDsts(ins).0)) == "val" &&
             xaAirR12fsFactsOkP(xaAirInstFacts(ins)) != nil &&
             xaAirVOpTag(nth(1, `as`)) == "var" &&
-            (vm.index(forKey: xaAirVOpArg1(nth(1, `as`))) != nil) &&
-            xaAirVOpTag(nth(2, `as`)) == "var" &&
-            (vm.index(forKey: xaAirVOpArg1(nth(2, `as`))) != nil)) {
-            let u0 = vm[xaAirVOpArg1(nth(1, `as`))]
-            let u1 = vm[xaAirVOpArg1(nth(2, `as`))]
+            xaAirVOpTag(nth(2, `as`)) == "var")
+        let k1 = (selOk != nil ? xaAirVOpArg1(nth(1, `as`)) : nil)
+        let k2 = (selOk != nil ? xaAirVOpArg1(nth(2, `as`)) : nil)
+        if (selOk != nil && (vm.index(forKey: k1) != nil) && (vm.index(forKey: k2) != nil)) {
+            let u0 = vm[k1]
+            let u1 = vm[k2]
             let du = xaAirOptLoopFreshBlk("_r12fs_u_", "", Int64(tk.count), vt, tk)
             let tk1 = tk.merging([du: true]) { _, new in new }
             let ds = xaAirOptLoopFreshBlk("_r12fs_s_", "", Int64(tk1.count), vt, tk1)
@@ -3241,26 +3236,43 @@ private func xaAirR12fsRwIv(_ iv: [Any], _ i: Int64, _ n: Int64, _ vm: Any?, _ v
                 xaAirInstSrc(ins),
                 [["tag0", true]]
             )
-            return xaAirR12fsRwIv(iv, i + 1, n, vm, vt, tk2, (iFw, (iShl, (iSel, acc))), true)
+            return xaAirR12fsRwIv(iv, i + 1, n, vm, tm, vt, tk2, (iFw, (iShl, (iSel, acc))), true)
+        } else if (selOk != nil && (tm.index(forKey: k1) != nil) && (tm.index(forKey: k2) != nil)) {
+            let w0 = tm[k1]
+            let w1 = tm[k2]
+            let dt = xaAirOptLoopFreshBlk("_r12fs_t_", "", Int64(tk.count), vt, tk)
+            let tk1 = tk.merging([dt: true]) { _, new in new }
+            let iSel = xaAirMkInst([[dt, "i64"]], "l.select", [nth(0, `as`), w0, w1], nil, xaAirInstSrc(ins), nil)
+            let iFw = xaAirMkInst(
+                xaAirInstDsts(ins),
+                "l.fix.word",
+                [["var", dt]],
+                xaAirInstFacts(ins),
+                xaAirInstSrc(ins),
+                [["tag0", true]]
+            )
+            return xaAirR12fsRwIv(iv, i + 1, n, vm, tm, vt, tk1, (iFw, (iSel, acc)), true)
         } else {
-            return xaAirR12fsRwIv(iv, i + 1, n, vm, vt, tk, (ins, acc), chg)
+            return xaAirR12fsRwIv(iv, i + 1, n, vm, tm, vt, tk, (ins, acc), chg)
         }
     }
 }
 
-private func xaAirR12fsRwBlks(_ blks: [Any], _ b: Int64, _ nb: Int64, _ vm: Any?, _ vt: Any?, _ tk: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+/// Apply `xa-air-r12fs-rw-iv` across all blocks `blks[b..nb)`.
+private func xaAirR12fsRwBlks(_ blks: [Any], _ b: Int64, _ nb: Int64, _ vm: Any?, _ tm: Any?, _ vt: Any?, _ tk: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if b >= nb {
         return ((chg != nil ? xaAirListToVec(reverse(acc)) : blks), chg)
     } else {
         let blk = blks[Int(b)]
         let iv = xaAirBlkInsts(blk)
-        let r = xaAirR12fsRwIv(iv, 0, Int64(iv.count), vm, vt, tk, nil, nil)
+        let r = xaAirR12fsRwIv(iv, 0, Int64(iv.count), vm, tm, vt, tk, nil, nil)
         if (nth(2, r)) != nil {
             return xaAirR12fsRwBlks(
                 blks,
                 b + 1,
                 nb,
                 vm,
+                tm,
                 vt,
                 nth(1, r),
                 (xaAirMkBlk(
@@ -3274,7 +3286,7 @@ private func xaAirR12fsRwBlks(_ blks: [Any], _ b: Int64, _ nb: Int64, _ vm: Any?
                 true
             )
         } else {
-            return xaAirR12fsRwBlks(blks, b + 1, nb, vm, vt, nth(1, r), (blk, acc), chg)
+            return xaAirR12fsRwBlks(blks, b + 1, nb, vm, tm, vt, nth(1, r), (blk, acc), chg)
         }
     }
 }
@@ -3293,11 +3305,13 @@ private func xaAirR12fsRounds(_ fn: Any?, _ rem: Int64, _ chg: Any?) -> Any? {
             let i32fM = xaAirR11ssCollectI32f(blks, 0, nb, [:])
             let i32M = (xaAirR11ssFix(blks, nb, it, vt, i32fM, [:], [:], 4)).0
             let shlM = xaAirR10fmScanShlBlks(blks, 0, nb, xaAirR12fsI32ToSw(mapKeys(i32M), [:]), [:])
-            let vm = xaAirR12fsScanBlks(blks, 0, nb, shlM, [:])
-            if Int64(vm.count) == 0 {
+            let vmtm = xaAirR12fsScanBlks(blks, 0, nb, shlM, [:], [:])
+            let vm = vmtm.0
+            let tm = vmtm.1
+            if (Int64(vm.count) == 0 && Int64(tm.count) == 0) {
                 return (fn, chg)
             } else {
-                let rr = xaAirR12fsRwBlks(blks, 0, nb, vm, vt, [:], nil, nil)
+                let rr = xaAirR12fsRwBlks(blks, 0, nb, vm, tm, vt, [:], nil, nil)
                 if !(rr.1 != nil) {
                     return (fn, chg)
                 } else {
@@ -3317,11 +3331,12 @@ private func xaAirR12fsI32ToSw(_ ks: Any?, _ m: Any?) -> Any? {
     }
 }
 
+/// Unbox nested fixnum `val` `l.select` trees (up to 8 levels) into a single `i64` `l.select` chain + `l.fix.word`.
 func xaAirOptR12UnboxFixSelFn(_ fn: Any?) -> Any? {
     if !(xaAirOptLoopEnabledP(fn) != nil) {
         return fn
     } else {
-        let r = xaAirR12fsRounds(fn, 4, nil)
+        let r = xaAirR12fsRounds(fn, 8, nil)
         if r.1 != nil {
             return xaAirOptLCfgDce(xaAirOptLFnCore(r.0))
         } else {

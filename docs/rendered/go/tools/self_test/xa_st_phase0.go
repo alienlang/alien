@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 25 effectful]
+// [Alien pure view (go) | 183 fns, 0 structs | 25 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -2902,7 +2902,21 @@ func xatIrvpDefs(forms any, names any, acc any) any {
 	}
 }
 
-// Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+// Extract space-delimited tokens from flat `xa-set-has` table `s` matching `pred` into set map `acc`.
+// local
+func xatIrvpSetToks(s any, i int64, n int64, pred any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		sp := stringFind(s, " ", i)
+		end := func() any { if (sp < 0) { return n }; return sp }()
+		tok := func() any { if (end > i) { return alSub(s, i, end) }; return "" }()
+		acc1 := func() any { if ((alLen(tok) > 0) && alTruthy(pred(tok))) { return alPut(acc, tok, true) }; return acc }()
+		return xatIrvpSetToks(s, alWrap((end + 1)), n, pred, acc1)
+	}
+}
+
+// Collect string literals (and `xa-set-has` flat-set tokens) inside S-expression worklist `todo` matching `pred` into `acc`.
 // local
 func xatIrvpStrs(todo any, pred any, acc any) any {
 	if (todo == nil) {
@@ -2916,6 +2930,8 @@ func xatIrvpStrs(todo any, pred any, acc any) any {
 				pred,
 				func() any { if alTruthy(pred(x)) { return alPut(acc, x, true) }; return acc }(),
 			)
+		} else if (pairp(x) && alEq(alHead(x), alSym("xa-set-has")) && (xatListLen(x) == 3) && stringp(nth(2, x))) {
+			return xatIrvpStrs(r, pred, xatIrvpSetToks(nth(2, x), 0, alLen(nth(2, x)), pred, acc))
 		} else if pairp(x) {
 			return xatIrvpStrs(alCons(alHead(x), alCons(alTail(x), r)), pred, acc)
 		} else {
@@ -3255,7 +3271,7 @@ func xatPhase0IrvParity(root any) any {
 						xatIrvpReadDefs(
 							root,
 							"src/xa_comp_word.aln",
-							[]any{"xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"},
+							[]any{"xa-word-rt-nogc-p", "xa-word-rt-zc-ffi-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"},
 						),
 					),
 				),

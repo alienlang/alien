@@ -483,6 +483,10 @@ inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 
 [[nodiscard]] AlVal xa_air_l_eval_cond_at(auto test, auto env, auto true_blk, auto false_blk, auto allow_t, auto allow_f, auto kstk, auto st);
 [[nodiscard]] AlVal xa_air_l_eval_cond_body(auto body, auto env, auto true_blk, auto false_blk, auto allow_t, auto allow_f, auto outer_env, auto kstk, auto st);
@@ -1413,22 +1417,25 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 [[nodiscard]] AlVal xa_air_l_ffi_inline_p(auto rt_name) {
-  return (al_equal(rt_name, "rt_ffi_ptr_add") ||
-    al_equal(rt_name, "rt_ffi_read_i64") ||
-    al_equal(rt_name, "rt_ffi_read_i64_fx") ||
-    al_equal(rt_name, "rt_ffi_read_u64") ||
-    al_equal(rt_name, "rt_ffi_write_i64") ||
-    al_equal(rt_name, "rt_ffi_read_i32") ||
-    al_equal(rt_name, "rt_ffi_read_u32") ||
-    al_equal(rt_name, "rt_ffi_write_i32") ||
-    al_equal(rt_name, "rt_ffi_read_u16") ||
-    al_equal(rt_name, "rt_ffi_write_u16") ||
-    al_equal(rt_name, "rt_ffi_read_u8") ||
-    al_equal(rt_name, "rt_ffi_write_u8") ||
-    al_equal(rt_name, "rt_ffi_read_u32_be") ||
-    al_equal(rt_name, "rt_ffi_write_u32_be") ||
-    al_equal(rt_name, "rt_ffi_read_u64_be") ||
-    al_equal(rt_name, "rt_ffi_write_u64_be"));
+  return al_and(
+    al_is_str(rt_name),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(rt_name) >= int64_t{14}),
+        [&]() -> AlVal {
+          return al_and(
+            al_string_eq_at(rt_name, int64_t{0}, "rt_ffi_"),
+            [&]() -> AlVal {
+              return xa_set_has(
+                rt_name,
+                " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
@@ -2706,28 +2713,26 @@ inline std::string al_string_downcase(std::string s) {
 /// True when `rt-name` is a provably non-allocating `ext-bytes` or `mut-bytes` runtime leaf eligible for `(attr nogc t)`.
 // local
 [[nodiscard]] AlVal xa_air_l_ext_bytes_nogc_rt_p(auto rt_name) {
-  return (al_equal(rt_name, "rt_ext_bytes_len") ||
-    al_equal(rt_name, "rt_ext_bytes_u8_at") ||
-    al_equal(rt_name, "rt_ext_bytes_u16_at") ||
-    al_equal(rt_name, "rt_ext_bytes_u32_at") ||
-    al_equal(rt_name, "rt_ext_bytes_eq") ||
-    al_equal(rt_name, "rt_ext_bytes_eq_str_at") ||
-    al_equal(rt_name, "rt_ext_bytes_cmp_str_range") ||
-    al_equal(rt_name, "rt_ext_bytes_crc32c") ||
-    al_equal(rt_name, "rt_mut_bytes_len") ||
-    al_equal(rt_name, "rt_mut_bytes_u8_at") ||
-    al_equal(rt_name, "rt_mut_bytes_u16_at") ||
-    al_equal(rt_name, "rt_mut_bytes_u32_at") ||
-    al_equal(rt_name, "rt_mut_bytes_set_u8") ||
-    al_equal(rt_name, "rt_mut_bytes_set_u16") ||
-    al_equal(rt_name, "rt_mut_bytes_set_u32") ||
-    al_equal(rt_name, "rt_mut_bytes_set_i64") ||
-    al_equal(rt_name, "rt_mut_bytes_fill") ||
-    al_equal(rt_name, "rt_mut_bytes_copy_from") ||
-    al_equal(rt_name, "rt_mut_bytes_swizzle4") ||
-    al_equal(rt_name, "rt_mut_bytes_color_conv") ||
-    al_equal(rt_name, "rt_mut_bytes_png_unfilter") ||
-    al_equal(rt_name, "rt_mut_bytes_yuv420_to_rgba"));
+  return al_and(
+    al_is_str(rt_name),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(rt_name) >= int64_t{15}),
+        [&]() -> AlVal {
+          return al_and(
+            (al_string_eq_at(rt_name, int64_t{0}, "rt_ext_bytes_") ||
+              al_string_eq_at(rt_name, int64_t{0}, "rt_mut_bytes_")),
+            [&]() -> AlVal {
+              return xa_set_has(
+                rt_name,
+                " rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba "
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.

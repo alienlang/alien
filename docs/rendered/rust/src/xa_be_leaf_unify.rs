@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 256 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -82,6 +82,8 @@ pub fn xa_be_leaf_ub_step(ref_: Val, step: Val) -> Val {
         xa_be_leaf_rw_r8(ref0, a)
     } else if al_eq(rule, sym("r8nc")) {
         xa_be_leaf_rw_r8nc(ref0, a)
+    } else if al_eq(rule, sym("r8edge")) {
+        xa_be_leaf_rw_r8edge(ref0, a, b)
     } else if al_eq(rule, sym("r8e")) {
         xa_be_leaf_rw_r8e(ref0, a)
     } else if al_eq(rule, sym("r8ncro")) {
@@ -405,19 +407,31 @@ pub fn xa_be_leaf_ub_r3_cands_acc(ref_: Val, ns: Val, pc: Val, acc: Val) -> Val 
 }
 
 pub fn xa_be_leaf_ub_r3w_cands(ref_: Val) -> Val {
-    if (!(al_truthy(&(xa_be_leaf_ub_has_rtsym_p(ref_, ref_.get("order"), vec!["rt_ffi_write_i64", "rt_ffi_write_u64_be"]))))) {
+    let ord = ref_.get("order");
+    if (ord.is_none() ||
+        (!(al_truthy(&(xa_be_leaf_ub_has_rtsym_p(ref_, ord, vec!["rt_ffi_write_i64", "rt_ffi_write_u64_be"])))))) {
         None
     } else {
-        xa_be_leaf_ub_r3w_cands_acc(ref_, ref_.get("order"), xa_be_leaf_rw_pred_counts(ref_), None)
+        xa_be_leaf_ub_r3w_cands_acc(ref_, tail(ord), xa_be_leaf_rw_pred_counts(ref_), None)
     }
 }
 
 pub fn xa_be_leaf_ub_r3w_cands_acc(ref_: Val, ns: Val, pc: Val, acc: Val) -> Val {
     if ns.is_none() {
         reverse(acc)
-    } else if (pc.contains_key(head(ns)) &&
-        ((pc.get(head(ns)) == 2) || (pc.get(head(ns)) == 3)) &&
-        (xa_list_len(xa_be_leaf_rb_params(xa_be_leaf_rw_blk(ref_, head(ns)))) <= 1)) {
+    } else if al_truthy(&({
+        let b = xa_be_leaf_rw_blk(ref_, head(ns));
+        (
+            pc.contains_key(head(ns)) &&
+            (
+                (pc.get(head(ns)) == 1) &&
+                (
+                    xa_be_leaf_rb_params(b).is_none() &&
+                    (!((xa_be_leaf_rw_r3w_only_store(xa_be_leaf_rb_insts(b), None)).is_none()))
+                )
+            )
+        )
+    })) {
         xa_be_leaf_ub_r3w_cands_acc(ref_, tail(ns), pc, cons(head(ns), acc))
     } else {
         xa_be_leaf_ub_r3w_cands_acc(ref_, tail(ns), pc, acc)
@@ -650,7 +664,7 @@ pub fn xa_be_leaf_ub_warm(s: Val) -> Val {
 /// Precompute once per round the set of `br` blocks `tn` that are the SOLE surviving W2 nonzero witness for some
 /// reachable integer division in `ref` AND whose failing edge targets a cold block eligible for R8 bailout: R1 skips
 /// folding `tn` in the search so the 1-cycle zero-test survives for R9 and both MIR verifiers. Cost separates into
-/// `iv-analyze`, W2 index construction (`single-entry-p`/`refs-to` scans `order` on multi-pred joins), and per-division
+/// `iv-analyze`, O(V) W2 index construction (`single-entry-p` fast-rejects multi-pred joins via `pc`), and per-division
 /// classification (`alias-src`, `idom` walks in `xa-be-leaf-iv-dom-p`, and cold-arm body checks).
 pub fn xa_be_leaf_ub_keep_w2_map(ref_: Val) -> Val {
     if (!al_truthy(&(xa_be_leaf_rw_has_div_p(ref_)))) {
@@ -2359,6 +2373,12 @@ pub fn xa_be_leaf_ub_eff_replay(es: Val, em: Val, r8: Val) -> Val {
             xa_be_leaf_ub_eff_replay(tail(es), map_put(em, nth(1, e), None), r8)
         } else if al_eq(tag, sym("r8")) {
             xa_be_leaf_ub_eff_replay(tail(es), map_put(em, nth(1, e), None), map_put(r8, nth(1, e), true))
+        } else if al_eq(tag, sym("r8edge")) {
+            if em.contains_key(nth(1, e)) {
+                sym("fail")
+            } else {
+                xa_be_leaf_ub_eff_replay(tail(es), map_put(em, nth(1, e), None), map_put(r8, nth(1, e), true))
+            }
         } else if al_eq(tag, sym("r10m")) {
             if ((!(em.contains_key(nth(1, e)))) || (!(em.contains_key(nth(2, e))))) {
                 sym("fail")
@@ -2582,7 +2602,7 @@ pub fn xa_be_leaf_ub_exit_maps(es: Val, mm: Val, rm: Val, r0s: Val, r8m: Val) ->
             xa_be_leaf_ub_exit_maps(tail(es), mm, map_put(rm, nth(1, e), true), r0s, r8m)
         } else if (al_eq(tag, sym("r0")) && pairp(nth(2, e))) {
             xa_be_leaf_ub_exit_maps(tail(es), mm, map_put(rm, nth(1, e), true), map_put(r0s, nth(1, e), true), r8m)
-        } else if al_eq(tag, sym("r8")) {
+        } else if (al_eq(tag, sym("r8")) || al_eq(tag, sym("r8edge"))) {
             xa_be_leaf_ub_exit_maps(tail(es), mm, rm, r0s, map_put(r8m, nth(1, e), true))
         } else {
             xa_be_leaf_ub_exit_maps(tail(es), mm, rm, r0s, r8m)
@@ -3383,7 +3403,148 @@ pub fn xa_be_leaf_ub_has_r8e_trap_p(ref_: Val, ns: Val) -> Val {
     }
 }
 
-/// Late `R8nc`/`R8e`/`R8ncro` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
+/// Enqueue unvisited predecessor block names `prs` onto reverse-BFS worklist `wl` and visited map `vis`.
+// local
+fn xa_be_leaf_ub_rev_enq(prs: Val, wl: Val, vis: Val) -> Val {
+    if prs.is_none() {
+        cons(wl, vis)
+    } else if vis.contains_key(head(prs)) {
+        xa_be_leaf_ub_rev_enq(tail(prs), wl, vis)
+    } else {
+        xa_be_leaf_ub_rev_enq(tail(prs), cons(head(prs), wl), map_put(vis, head(prs), true))
+    }
+}
+
+/// Reverse CFG BFS over `ref["preds"]` from seed list `wl`: returns map of every block that can reach a seed (`O(B+E)`).
+// local
+fn xa_be_leaf_ub_rev_bfs(ref_: Val, wl: Val, vis: Val) -> Val {
+    if wl.is_none() {
+        vis
+    } else {
+        let pr = ref_.get("preds");
+        let prs = (if pr.contains_key(head(wl)) { map_keys(pr.get(head(wl))) } else { None });
+        let nx = xa_be_leaf_ub_rev_enq(prs, tail(wl), vis);
+        xa_be_leaf_ub_rev_bfs(ref_, head(nx), tail(nx))
+    }
+}
+
+/// Single-pass scan collecting irreducible-op and `"lv-bce-fh"` seeds as `(list ir-wl ir-vis lv-wl lv-vis)`.
+// local
+fn xa_be_leaf_ub_r8edge_seeds(ref_: Val, ns: Val, ir_wl: Val, ir_vis: Val, lv_wl: Val, lv_vis: Val) -> Val {
+    if ns.is_none() {
+        vec![ir_wl, ir_vis, lv_wl, lv_vis]
+    } else {
+        let bn = head(ns);
+        let b = xa_be_leaf_rw_blk(ref_, bn);
+        let is_ir = (if al_truthy(&(b)) { xa_be_leaf_rw_has_irred_p(ref_, b) } else { None });
+        let is_lv = (if al_truthy(&(b)) { xa_air_v_has_attr_p(xa_be_leaf_rb_attrs(b), "lv-bce-fh") } else { None });
+        xa_be_leaf_ub_r8edge_seeds(ref_, tail(ns), (if al_truthy(&(is_ir)) { cons(bn, ir_wl) } else { ir_wl }), (if al_truthy(&(is_ir)) { map_put(ir_vis, bn, true) } else { ir_vis }), (if al_truthy(&(is_lv)) { cons(bn, lv_wl) } else { lv_wl }), (if al_truthy(&(is_lv)) { map_put(lv_vis, bn, true) } else { lv_vis }))
+    }
+}
+
+/// True when an `"lv-bce-fh"` fast loop header is reachable within `fuel` `jump`/`br` hops from `wl` (`O(1)`).
+// local
+fn xa_be_leaf_ub_has_lvfh_p(ref_: Val, wl: Val, vis: Val, fuel: Val) -> Val {
+    if (wl.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let bn = head(wl);
+        let b = xa_be_leaf_rw_blk(ref_, bn);
+        if b.is_none() {
+            xa_be_leaf_ub_has_lvfh_p(ref_, tail(wl), vis, fuel)
+        } else if al_truthy(&(xa_air_v_has_attr_p(xa_be_leaf_rb_attrs(b), "lv-bce-fh"))) {
+            true
+        } else {
+            let top = xa_be_leaf_rw_top(b);
+            let nx = if ((top == "jump") || (top == "br")) {
+                xa_be_leaf_ub_can_ret_enq(xa_be_leaf_iv_term_refs(xa_be_leaf_rb_term(b)), tail(wl), vis)
+            } else {
+                cons(tail(wl), vis)
+            };
+            xa_be_leaf_ub_has_lvfh_p(ref_, head(nx), tail(nx), al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Check whether `R8edge` may bail PRE `br` arm `t-self` using precomputed `rir` and multi-source `rlv` (`O(1)`).
+// local
+fn xa_be_leaf_ub_r8edge_arm_p(ref_: Val, rir: Val, rlv: Val, t_self: Val, t_sib: Val) -> Val {
+    let tb = xa_be_leaf_rw_blk(ref_, t_self);
+    if (!(al_truthy(&(tb)) &&
+        rir.contains_key(t_self) &&
+        (!al_truthy(&(xa_be_leaf_rw_bail_term_p(xa_be_leaf_rb_term(tb))))) &&
+        (!(al_truthy(&(xa_air_v_has_attr_p(xa_be_leaf_rb_attrs(tb), "lv-bce-fh"))))))) {
+        None
+    } else if al_truthy(&(xa_air_v_has_attr_p(xa_be_leaf_rb_attrs(tb), "loop-header"))) {
+        true
+    } else if ((rlv.len() == 0) || rlv.contains_key(t_self) || (!rlv.contains_key(t_sib))) {
+        None
+    } else {
+        xa_be_leaf_ub_has_lvfh_p(ref_, vec![t_sib], map_put(HashMap::new(), t_sib, true), 4)
+    }
+}
+
+/// Walk PRE `br` blocks in `ns` using precomputed `rir` and `rlv`, accumulating `(bn . slot)` `R8edge` candidates.
+// local
+fn xa_be_leaf_ub_r8edge_walk(ref_: Val, an: Val, ns: Val, tch: Val, rir: Val, rlv: Val, acc: Val) -> Val {
+    if ns.is_none() {
+        reverse(acc)
+    } else {
+        let bn = head(ns);
+        let b = xa_be_leaf_rw_blk(ref_, bn);
+        let ok = if al_truthy(&(b)) {
+            (
+                (!tch.contains_key(bn)) &&
+                (
+                    (xa_be_leaf_rw_top(b) == "br") &&
+                    (!(al_truthy(&(xa_be_leaf_rw_nonpre_blk_at_p(ref_, an, bn, b)))))
+                )
+            )
+        } else {
+            None
+        };
+        let ta = (if al_truthy(&(ok)) { xa_air_term_args(xa_be_leaf_rb_term(b)) } else { None });
+        let t1 = (if (al_truthy(&(ok)) && (xa_list_len(ta) == 3)) { nth(1, nth(1, ta)) } else { None });
+        let t2 = (if (al_truthy(&(ok)) && (xa_list_len(ta) == 3)) { nth(1, nth(2, ta)) } else { None });
+        let diff = (if al_truthy(&(t1)) { (if al_truthy(&(t2)) { (!(t1 == t2)) } else { None }) } else { None });
+        let acc1 = if (al_truthy(&(diff)) && al_truthy(&(xa_be_leaf_ub_r8edge_arm_p(ref_, rir, rlv, t1, t2)))) {
+            cons(cons(bn, 1), acc)
+        } else {
+            acc
+        };
+        let acc2 = if (al_truthy(&(diff)) && al_truthy(&(xa_be_leaf_ub_r8edge_arm_p(ref_, rir, rlv, t2, t1)))) {
+            cons(cons(bn, 2), acc1)
+        } else {
+            acc1
+        };
+        xa_be_leaf_ub_r8edge_walk(ref_, an, tail(ns), tch, rir, rlv, acc2)
+    }
+}
+
+/// Scan PRE `br` blocks for `R8edge` bailout candidates in strict `O(B+E+I)` via two multi-source reverse BFS passes.
+// local
+fn xa_be_leaf_ub_r8edge_scan(ref_: Val, an: Val, ns: Val, tch: Val, acc: Val) -> Val {
+    let sd = xa_be_leaf_ub_r8edge_seeds(ref_, ns, None, HashMap::new(), None, HashMap::new());
+    let rir = xa_be_leaf_ub_rev_bfs(ref_, nth(0, sd), nth(1, sd));
+    if (rir.len() == 0) {
+        None
+    } else {
+        let rlv = xa_be_leaf_ub_rev_bfs(ref_, nth(2, sd), nth(3, sd));
+        xa_be_leaf_ub_r8edge_walk(ref_, an, ns, tch, rir, rlv, acc)
+    }
+}
+
+/// Attempt each `(bn . slot)` `R8edge` candidate in `es` against state `s` until fuel runs out.
+// local
+fn xa_be_leaf_ub_try_r8edge(s: Val, rnd: Val, es: Val) -> Val {
+    if (es.is_none() || (nth(3, s) <= 0)) {
+        s
+    } else {
+        xa_be_leaf_ub_try_r8edge(xa_be_leaf_ub_try(s, vec![rnd, sym("r8edge"), head(head(es)), tail(head(es))]), rnd, tail(es))
+    }
+}
+
+/// Late `R8nc`/`R8e`/`R8ncro`/`R8edge` phase (up to `fuel` iterations): only runs after standard rounds stall with irreducible
 /// ops or `R8e`-eligible non-`div0` traps remaining; priority order: (1) direct `touched == false` non-deferred `R8nc`,
 /// (2) `wr-touched == false` terminal cold-error/trap blocks (`R8e`), (3) direct `wr-touched == false` non-deferred
 /// `R8ncro` (so cold arms after a hot load bail directly without bailing any hot dominating load block),
@@ -3451,41 +3612,59 @@ pub fn xa_be_leaf_ub_r8nc_phase(s: Val, r: Val, cap: Val, fuel: Val, used_p: Val
                 } else {
                     let r2 = (if al_truthy(&(t3)) { al_wrap((r1 + 1)) } else { r1 });
                     let s2 = (if al_truthy(&(t3)) { t3 } else { vec![rref1, nth(1, s1), None, nth(3, s1)] });
-                    let rc = xa_be_leaf_ub_r8nc_cands(nth(0, s2));
-                    let cs = tail(rc);
-                    let t4 = if pairp(cs) {
-                        xa_be_leaf_ub_try_each(vec![head(rc), nth(1, s2), None, nth(3, s2)], al_wrap((r2 + 1)), sym("r8nc"), cs)
+                    let rt2 = xa_be_leaf_rw_touched_res(nth(0, s2));
+                    let ra2 = xa_be_leaf_rw_an(head(rt2));
+                    let es2 = if al_eq(tail(ra2), sym("fail")) {
+                        None
+                    } else {
+                        xa_be_leaf_ub_r8edge_scan(head(ra2), tail(ra2), head(ra2).get("order"), tail(rt2), None)
+                    };
+                    let t3b = if pairp(es2) {
+                        xa_be_leaf_ub_try_r8edge(vec![head(ra2), nth(1, s2), None, nth(3, s2)], al_wrap((r2 + 1)), es2)
                     } else {
                         None
                     };
-                    if (al_truthy(&(t4)) && al_truthy(&(nth(2, t4)))) {
-                        xa_be_leaf_ub_r8nc_step(t4, al_wrap((r2 + 1)), cap, fuel)
+                    if (al_truthy(&(t3b)) && al_truthy(&(nth(2, t3b)))) {
+                        xa_be_leaf_ub_r8nc_step(t3b, al_wrap((r2 + 1)), cap, fuel)
                     } else {
-                        let r3 = (if al_truthy(&(t4)) { al_wrap((r2 + 1)) } else { r2 });
-                        let s3 = (if al_truthy(&(t4)) { t4 } else { vec![head(rc), nth(1, s2), None, nth(3, s2)] });
-                        let re2 = xa_be_leaf_rw_touched_core(nth(0, s3), true);
-                        let rref2 = head(re2);
-                        let wt2 = tail(re2);
-                        let ro2 = rref2.get("order");
-                        let cs2 = (if pairp(ro2) { xa_be_leaf_ub_r8nc_scan(rref2, tail(ro2), wt2, None) } else { None });
-                        let t5 = if pairp(cs2) {
-                            xa_be_leaf_ub_try_each(vec![rref2, nth(1, s3), None, nth(3, s3)], al_wrap((r3 + 1)), sym("r8ncro"), cs2)
+                        let r2b = (if al_truthy(&(t3b)) { al_wrap((r2 + 1)) } else { r2 });
+                        let s2b = (if al_truthy(&(t3b)) { t3b } else { vec![head(ra2), nth(1, s2), None, nth(3, s2)] });
+                        let rc = xa_be_leaf_ub_r8nc_cands(nth(0, s2b));
+                        let cs = tail(rc);
+                        let t4 = if pairp(cs) {
+                            xa_be_leaf_ub_try_each(vec![head(rc), nth(1, s2b), None, nth(3, s2b)], al_wrap((r2b + 1)), sym("r8nc"), cs)
                         } else {
                             None
                         };
-                        if (al_truthy(&(t5)) && al_truthy(&(nth(2, t5)))) {
-                            let res5 = xa_be_leaf_ub_r8nc_step_ro(t5, al_wrap((r3 + 1)), cap, fuel);
-                            if al_truthy(&(res5)) {
-                                res5
-                            } else {
-                                vec![s3, r3, used_p]
-                            }
+                        if (al_truthy(&(t4)) && al_truthy(&(nth(2, t4)))) {
+                            xa_be_leaf_ub_r8nc_step(t4, al_wrap((r2b + 1)), cap, fuel)
                         } else {
-                            vec![
-                                (if al_truthy(&(t5)) { t5 } else { vec![rref2, nth(1, s3), None, nth(3, s3)] }),
-                                (if al_truthy(&(t5)) { al_wrap((r3 + 1)) } else { r3 }),
-                                used_p
-                            ]
+                            let r3 = (if al_truthy(&(t4)) { al_wrap((r2b + 1)) } else { r2b });
+                            let s3 = (if al_truthy(&(t4)) { t4 } else { vec![head(rc), nth(1, s2b), None, nth(3, s2b)] });
+                            let re2 = xa_be_leaf_rw_touched_core(nth(0, s3), true);
+                            let rref2 = head(re2);
+                            let wt2 = tail(re2);
+                            let ro2 = rref2.get("order");
+                            let cs2 = (if pairp(ro2) { xa_be_leaf_ub_r8nc_scan(rref2, tail(ro2), wt2, None) } else { None });
+                            let t5 = if pairp(cs2) {
+                                xa_be_leaf_ub_try_each(vec![rref2, nth(1, s3), None, nth(3, s3)], al_wrap((r3 + 1)), sym("r8ncro"), cs2)
+                            } else {
+                                None
+                            };
+                            if (al_truthy(&(t5)) && al_truthy(&(nth(2, t5)))) {
+                                let res5 = xa_be_leaf_ub_r8nc_step_ro(t5, al_wrap((r3 + 1)), cap, fuel);
+                                if al_truthy(&(res5)) {
+                                    res5
+                                } else {
+                                    vec![s3, r3, used_p]
+                                }
+                            } else {
+                                vec![
+                                    (if al_truthy(&(t5)) { t5 } else { vec![rref2, nth(1, s3), None, nth(3, s3)] }),
+                                    (if al_truthy(&(t5)) { al_wrap((r3 + 1)) } else { r3 }),
+                                    used_p
+                                ]
+                            }
                         }
                     }
                 }

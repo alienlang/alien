@@ -3905,11 +3905,11 @@ func xaAirOptR11I32SextShlFn(fn any) any {
 	}
 }
 
-// Map `v -> (untagged-i64-op)` for `(h.const (i K))` (`K` in `i32`) and `(l.fix.word (l.shl u 3)) (tag0)`.
+// Collect `(cons vm tm)` mapping fixnum `val` defs to untagged `i64` ops (`vm`) and tagged `tag0` `i64` ops (`tm`).
 // local
-func xaAirR12fsScanIv(iv []any, i int64, n int64, shlM any, vm any) any {
+func xaAirR12fsScanIv(iv []any, i int64, n int64, shlM any, vm any, tm any) any {
 	if (i >= n) {
-		return vm
+		return alCons(vm, tm)
 	} else {
 		ins := alVecRef(iv, i)
 		op := alStr(xaAirInstOp(ins))
@@ -3919,48 +3919,35 @@ func xaAirR12fsScanIv(iv []any, i int64, n int64, shlM any, vm any) any {
 			alEqual(op, "h.const") &&
 			(xaListLen(as) == 1) &&
 			alEq(xaAirVOpTag(alHead(as)), alSym("imm-i")) &&
-			alTruthy(xaAirS3FixnumP(xaAirVOpArg1(alHead(as)))) &&
-			(xaAirVOpArg1(alHead(as)) >= -2147483648) &&
-			(xaAirVOpArg1(alHead(as)) <= 2147483647)) {
-			return xaAirR12fsScanIv(
-				iv,
-				alWrap((i + 1)),
-				n,
-				shlM,
-				alPut(vm, d, []any{alSym("imm-i"), xaAirVOpArg1(alHead(as))}),
-			)
+			alTruthy(xaAirS3FixnumP(xaAirVOpArg1(alHead(as))))) {
+			kv := xaAirVOpArg1(alHead(as))
+			vm1 := func() any { if ((kv >= -2147483648) && (kv <= 2147483647)) { return alPut(vm, d, []any{alSym("imm-i"), kv}) }; return vm }()
+			tm1 := func() any { if ((kv >= -144115188075855872) && (kv <= 144115188075855871)) { return alPut(tm, d, []any{alSym("imm-i"), alWrap((kv * 8))}) }; return tm }()
+			return xaAirR12fsScanIv(iv, alWrap((i + 1)), n, shlM, vm1, tm1)
 		} else if ((!(d == nil)) &&
 			alEqual(op, "l.fix.word") &&
 			(xaListLen(as) == 1) &&
 			alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
-			alTruthy(xaAirOptKdAttrTrueP(xaAirInstAttrs(ins), "tag0")) &&
-			alHas(shlM, xaAirVOpArg1(alHead(as)))) {
-			return xaAirR12fsScanIv(
-				iv,
-				alWrap((i + 1)),
-				n,
-				shlM,
-				alPut(vm, d, []any{alSym("var"), alGet(shlM, xaAirVOpArg1(alHead(as)))}),
-			)
+			alTruthy(xaAirOptKdAttrTrueP(xaAirInstAttrs(ins), "tag0"))) {
+			wn := xaAirVOpArg1(alHead(as))
+			vm1 := func() any { if alHas(shlM, wn) { return alPut(vm, d, []any{alSym("var"), alGet(shlM, wn)}) }; return vm }()
+			tm1 := alPut(tm, d, alHead(as))
+			return xaAirR12fsScanIv(iv, alWrap((i + 1)), n, shlM, vm1, tm1)
 		} else {
-			return xaAirR12fsScanIv(iv, alWrap((i + 1)), n, shlM, vm)
+			return xaAirR12fsScanIv(iv, alWrap((i + 1)), n, shlM, vm, tm)
 		}
 	}
 }
 
+// Run `xa-air-r12fs-scan-iv` across all blocks `blks[b..nb)` returning `(cons vm tm)`.
 // local
-func xaAirR12fsScanBlks(blks []any, b int64, nb int64, shlM any, vm any) any {
+func xaAirR12fsScanBlks(blks []any, b int64, nb int64, shlM any, vm any, tm any) any {
 	if (b >= nb) {
-		return vm
+		return alCons(vm, tm)
 	} else {
 		iv := xaAirBlkInsts(alVecRef(blks, b))
-		return xaAirR12fsScanBlks(
-			blks,
-			alWrap((b + 1)),
-			nb,
-			shlM,
-			xaAirR12fsScanIv(iv, 0, alLen(iv), shlM, vm),
-		)
+		r := xaAirR12fsScanIv(iv, 0, alLen(iv), shlM, vm, tm)
+		return xaAirR12fsScanBlks(blks, alWrap((b + 1)), nb, shlM, alHead(r), alTail(r))
 	}
 }
 
@@ -3969,8 +3956,9 @@ func xaAirR12fsFactsOkP(fs any) any {
 	return ((fs == nil) || (pairp(fs) && (alTail(fs) == nil) && alEqual(alStr(alHead(fs)), "fix")))
 }
 
+// Rewrite fixnum `val` `l.select` instructions in `iv` into untagged `l.select` + `l.shl 3` (via `vm`) or tagged `l.select` (via `tm`).
 // local
-func xaAirR12fsRwIv(iv []any, i int64, n int64, vm any, vt any, tk any, acc any, chg any) any {
+func xaAirR12fsRwIv(iv []any, i int64, n int64, vm any, tm any, vt any, tk any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
 			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return iv }(),
@@ -3982,17 +3970,37 @@ func xaAirR12fsRwIv(iv []any, i int64, n int64, vm any, vt any, tk any, acc any,
 		op := alStr(xaAirInstOp(ins))
 		as := xaAirInstArgs(ins)
 		d := xaAirSroaDst1(ins)
-		if ((!(d == nil)) &&
-			alEqual(op, "l.select") &&
-			(xaListLen(as) == 3) &&
-			alEqual(alStr(xaAirVParamType(alHead(xaAirInstDsts(ins)))), "val") &&
-			alTruthy(xaAirR12fsFactsOkP(xaAirInstFacts(ins))) &&
-			alEq(xaAirVOpTag(nth(1, as)), alSym("var")) &&
-			alHas(vm, xaAirVOpArg1(nth(1, as))) &&
-			alEq(xaAirVOpTag(nth(2, as)), alSym("var")) &&
-			alHas(vm, xaAirVOpArg1(nth(2, as)))) {
-			u0 := alGet(vm, xaAirVOpArg1(nth(1, as)))
-			u1 := alGet(vm, xaAirVOpArg1(nth(2, as)))
+		selOk := alAnd(
+			(!(d == nil)),
+			func() any {
+				return alAnd(
+					alEqual(op, "l.select"),
+					func() any {
+						return alAnd(
+							(xaListLen(as) == 3),
+							func() any {
+								return alAnd(
+									alEqual(alStr(xaAirVParamType(alHead(xaAirInstDsts(ins)))), "val"),
+									func() any {
+										return alAnd(
+											xaAirR12fsFactsOkP(xaAirInstFacts(ins)),
+											func() any {
+												return (alEq(xaAirVOpTag(nth(1, as)), alSym("var")) && alEq(xaAirVOpTag(nth(2, as)), alSym("var")))
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		k1 := func() any { if alTruthy(selOk) { return xaAirVOpArg1(nth(1, as)) }; return nil }()
+		k2 := func() any { if alTruthy(selOk) { return xaAirVOpArg1(nth(2, as)) }; return nil }()
+		if (alTruthy(selOk) && alHas(vm, k1) && alHas(vm, k2)) {
+			u0 := alGet(vm, k1)
+			u1 := alGet(vm, k2)
 			du := xaAirOptLoopFreshBlk("_r12fs_u_", "", alLen(tk), vt, tk)
 			tk1 := alPut(tk, du, true)
 			ds := xaAirOptLoopFreshBlk("_r12fs_s_", "", alLen(tk1), vt, tk1)
@@ -4026,31 +4034,56 @@ func xaAirR12fsRwIv(iv []any, i int64, n int64, vm any, vt any, tk any, acc any,
 				alWrap((i + 1)),
 				n,
 				vm,
+				tm,
 				vt,
 				tk2,
 				alCons(iFw, alCons(iShl, alCons(iSel, acc))),
 				true,
 			)
+		} else if (alTruthy(selOk) && alHas(tm, k1) && alHas(tm, k2)) {
+			w0 := alGet(tm, k1)
+			w1 := alGet(tm, k2)
+			dt := xaAirOptLoopFreshBlk("_r12fs_t_", "", alLen(tk), vt, tk)
+			tk1 := alPut(tk, dt, true)
+			iSel := xaAirMkInst(
+				[]any{[]any{dt, "i64"}},
+				"l.select",
+				[]any{nth(0, as), w0, w1},
+				nil,
+				xaAirInstSrc(ins),
+				nil,
+			)
+			iFw := xaAirMkInst(
+				xaAirInstDsts(ins),
+				"l.fix.word",
+				[]any{[]any{alSym("var"), dt}},
+				xaAirInstFacts(ins),
+				xaAirInstSrc(ins),
+				[]any{[]any{"tag0", true}},
+			)
+			return xaAirR12fsRwIv(iv, alWrap((i + 1)), n, vm, tm, vt, tk1, alCons(iFw, alCons(iSel, acc)), true)
 		} else {
-			return xaAirR12fsRwIv(iv, alWrap((i + 1)), n, vm, vt, tk, alCons(ins, acc), chg)
+			return xaAirR12fsRwIv(iv, alWrap((i + 1)), n, vm, tm, vt, tk, alCons(ins, acc), chg)
 		}
 	}
 }
 
+// Apply `xa-air-r12fs-rw-iv` across all blocks `blks[b..nb)`.
 // local
-func xaAirR12fsRwBlks(blks []any, b int64, nb int64, vm any, vt any, tk any, acc any, chg any) any {
+func xaAirR12fsRwBlks(blks []any, b int64, nb int64, vm any, tm any, vt any, tk any, acc any, chg any) any {
 	if (b >= nb) {
 		return alCons(func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return blks }(), chg)
 	} else {
 		blk := alVecRef(blks, b)
 		iv := xaAirBlkInsts(blk)
-		r := xaAirR12fsRwIv(iv, 0, alLen(iv), vm, vt, tk, nil, nil)
+		r := xaAirR12fsRwIv(iv, 0, alLen(iv), vm, tm, vt, tk, nil, nil)
 		if alTruthy(nth(2, r)) {
 			return xaAirR12fsRwBlks(
 				blks,
 				alWrap((b + 1)),
 				nb,
 				vm,
+				tm,
 				vt,
 				nth(1, r),
 				alCons(xaAirMkBlk(
@@ -4064,7 +4097,7 @@ func xaAirR12fsRwBlks(blks []any, b int64, nb int64, vm any, vt any, tk any, acc
 				true,
 			)
 		} else {
-			return xaAirR12fsRwBlks(blks, alWrap((b + 1)), nb, vm, vt, nth(1, r), alCons(blk, acc), chg)
+			return xaAirR12fsRwBlks(blks, alWrap((b + 1)), nb, vm, tm, vt, nth(1, r), alCons(blk, acc), chg)
 		}
 	}
 }
@@ -4090,11 +4123,13 @@ func xaAirR12fsRounds(fn any, rem int64, chg any) any {
 				xaAirR12fsI32ToSw(mapKeys(i32M), map[any]any{}),
 				map[any]any{},
 			)
-			vm := xaAirR12fsScanBlks(blks, 0, nb, shlM, map[any]any{})
-			if (alLen(vm) == 0) {
+			vmtm := xaAirR12fsScanBlks(blks, 0, nb, shlM, map[any]any{}, map[any]any{})
+			vm := alHead(vmtm)
+			tm := alTail(vmtm)
+			if ((alLen(vm) == 0) && (alLen(tm) == 0)) {
 				return alCons(fn, chg)
 			} else {
-				rr := xaAirR12fsRwBlks(blks, 0, nb, vm, vt, map[any]any{}, nil, nil)
+				rr := xaAirR12fsRwBlks(blks, 0, nb, vm, tm, vt, map[any]any{}, nil, nil)
 				if (!alTruthy(alTail(rr))) {
 					return alCons(fn, chg)
 				} else {
@@ -4115,11 +4150,12 @@ func xaAirR12fsI32ToSw(ks any, m any) any {
 	}
 }
 
+// Unbox nested fixnum `val` `l.select` trees (up to 8 levels) into a single `i64` `l.select` chain + `l.fix.word`.
 func xaAirOptR12UnboxFixSelFn(fn any) any {
 	if (!alTruthy(xaAirOptLoopEnabledP(fn))) {
 		return fn
 	} else {
-		r := xaAirR12fsRounds(fn, 4, nil)
+		r := xaAirR12fsRounds(fn, 8, nil)
 		if alTruthy(alTail(r)) {
 			return xaAirOptLCfgDce(xaAirOptLFnCore(alHead(r)))
 		} else {

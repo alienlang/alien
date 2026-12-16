@@ -4635,14 +4635,14 @@ fn xa_air_opt_loop_ffi_sb_op_p(a: Val, fx: Val) -> Val {
 
 /// Match `(l.add a0 a1)` as `(wp-spec . wo-spec)` with one invariant base and one linear offset (`sar = nil`, <= 1 term).
 // local
-fn xa_air_opt_loop_ffi_sum_parts(a0: Val, a1: Val, lp: Val, iv: Val, fx: Val) -> Val {
+fn xa_air_opt_loop_ffi_sum_parts(a0: Val, a1: Val, lp: Val, iv: Val, sivs: Val, fx: Val) -> Val {
     let w0 = xa_air_opt_loop_ffi_inv_wp(a0, lp, fx);
-    let s1 = (if w0.is_none() { None } else { xa_air_opt_loop_idx(a1, lp, iv, fx) });
+    let s1 = (if w0.is_none() { None } else { xa_air_opt_loop_idx(a1, lp, iv, sivs, fx) });
     if ((!s1.is_none()) && (!(al_truthy(&(nth(2, s1))))) && (xa_list_len(nth(2, nth(0, s1))) <= 1)) {
         cons(w0, s1)
     } else {
         let w1 = xa_air_opt_loop_ffi_inv_wp(a1, lp, fx);
-        let s0 = (if w1.is_none() { None } else { xa_air_opt_loop_idx(a0, lp, iv, fx) });
+        let s0 = (if w1.is_none() { None } else { xa_air_opt_loop_idx(a0, lp, iv, sivs, fx) });
         if ((!s0.is_none()) && (!(al_truthy(&(nth(2, s0))))) && (xa_list_len(nth(2, nth(0, s0))) <= 1)) {
             cons(w1, s0)
         } else {
@@ -4654,7 +4654,7 @@ fn xa_air_opt_loop_ffi_sum_parts(a0: Val, a1: Val, lp: Val, iv: Val, fx: Val) ->
 /// Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 /// wp-spec extra)` or nil.
 // local
-fn xa_air_opt_loop_ffi_check(b: Val, lp: Val, iv: Val, fx: Val) -> Val {
+fn xa_air_opt_loop_ffi_check(b: Val, lp: Val, iv: Val, sivs: Val, fx: Val) -> Val {
     let blocks = fx[0];
     let blkidx = fx[1];
     let term = xa_air_blk_term(al_vec_ref(blocks, b));
@@ -4707,7 +4707,7 @@ fn xa_air_opt_loop_ffi_check(b: Val, lp: Val, iv: Val, fx: Val) -> Val {
         } else if ((xa_air_opt_loop_def_op(lhs, fx) == "l.add") &&
             (xa_list_len(xa_air_opt_loop_def_args(lhs, fx)) == 2)) {
             let la = xa_air_opt_loop_def_args(lhs, fx);
-            let sp = xa_air_opt_loop_ffi_sum_parts(nth(0, la), nth(1, la), lp, iv, fx);
+            let sp = xa_air_opt_loop_ffi_sum_parts(nth(0, la), nth(1, la), lp, iv, sivs, fx);
             if sp.is_none() {
                 None
             } else {
@@ -4722,16 +4722,16 @@ fn xa_air_opt_loop_ffi_check(b: Val, lp: Val, iv: Val, fx: Val) -> Val {
 }
 
 /// Collect FFI guards across non-cold body blocks dominated by the loop guard's continuing arm (up to 64).
-pub fn xa_air_opt_loop_ffi_checks(bids: Val, lp: Val, iv: Val, fx: Val, acc: Val) -> Val {
+pub fn xa_air_opt_loop_ffi_checks(bids: Val, lp: Val, iv: Val, sivs: Val, fx: Val, acc: Val) -> Val {
     if (bids.is_none() || (xa_list_len(acc) >= 64)) {
         reverse(acc)
     } else if ((head(bids) == lp[0]) ||
         al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(fx[0], head(bids))), "cold"))) ||
         (!(al_truthy(&(xa_air_v_dom_p(fx[1].get(nth(1, iv[6])), head(bids), fx[5])))))) {
-        xa_air_opt_loop_ffi_checks(tail(bids), lp, iv, fx, acc)
+        xa_air_opt_loop_ffi_checks(tail(bids), lp, iv, sivs, fx, acc)
     } else {
-        let ck = xa_air_opt_loop_ffi_check(head(bids), lp, iv, fx);
-        xa_air_opt_loop_ffi_checks(tail(bids), lp, iv, fx, (if ck.is_none() { acc } else { cons(ck, acc) }))
+        let ck = xa_air_opt_loop_ffi_check(head(bids), lp, iv, sivs, fx);
+        xa_air_opt_loop_ffi_checks(tail(bids), lp, iv, sivs, fx, (if ck.is_none() { acc } else { cons(ck, acc) }))
     }
 }
 
@@ -4843,33 +4843,18 @@ fn xa_air_opt_loop_ffi_cond1(fc: Val, lp: Val, iv: Val, fx: Val, am: Val, ep: Va
             let st0 = vec![tail(mw)[0], tail(mw)[1], tail(rt)];
             let sv = head(rs);
             let s = nth(0, l);
-            let bx = al_eq(nth(1, sp), sym("x"));
+            let elo = xa_air_opt_loop_ep_lo(nth(1, sp), ep);
+            let ehi = xa_air_opt_loop_ep_hi(nth(1, sp), ep);
             let st1 = if sv.is_none() {
                 st0
             } else {
                 xa_air_opt_loop_good("l.ge", sv, vec![sym("imm-i"), 0], st0, fx)
             };
-            let w0 = if sv.is_none() {
-                cons(al_vec_ref(ep, (if al_truthy(&(bx)) { 0 } else { 2 })), st1)
-            } else {
-                xa_air_opt_loop_ovf(
-                    "l.mul.ovf",
-                    al_vec_ref(ep, (if al_truthy(&(bx)) { 0 } else { 2 })),
-                    sv,
-                    st1,
-                    fx
-                )
-            };
+            let w0 = (if sv.is_none() { cons(elo, st1) } else { xa_air_opt_loop_ovf("l.mul.ovf", elo, sv, st1, fx) });
             let w1 = if sv.is_none() {
-                cons(al_vec_ref(ep, (if al_truthy(&(bx)) { 1 } else { 3 })), tail(w0))
+                cons(ehi, tail(w0))
             } else {
-                xa_air_opt_loop_ovf(
-                    "l.mul.ovf",
-                    al_vec_ref(ep, (if al_truthy(&(bx)) { 1 } else { 3 })),
-                    sv,
-                    tail(w0),
-                    fx
-                )
+                xa_air_opt_loop_ovf("l.mul.ovf", ehi, sv, tail(w0), fx)
             };
             let tt = xa_air_opt_loop_tsum(head(rt), None, tail(w1), fx);
             let lo = xa_air_opt_loop_gend(

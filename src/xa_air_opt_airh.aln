@@ -1467,13 +1467,9 @@
 ;; Zero-alloc pure non-reentrant string/bytes/len runtime leaves safe to clone inside `-O2` multi-value (`mv-rt`) callees.
 (def- xa-air-opt-h-inline-o2-rt-p (rt-name data-kinds)
   (and (not (null (get data-kinds 'rt-ok))) (not (null (get data-kinds 'mv-rt)))
-       (or (equal rt-name "rt_b_len") (equal rt-name "rt_b_string_length") (equal rt-name "rt_b_vec_len")
-           (equal rt-name "rt_b_i64_vec_len") (equal rt-name "rt_b_i32_vec_len") (equal rt-name "rt_b_u8_vec_len")
-           (equal rt-name "rt_b_f64_vec_len") (equal rt-name "rt_b_f32_vec_len") (equal rt-name "rt_b_bytes_find_byte")
-           (equal rt-name "rt_b_bytes_find_byte_in") (equal rt-name "rt_b_bytes_skip_ws")
-           (equal rt-name "rt_b_bytes_find_json_special") (equal rt-name "rt_b_bytes_byte")
-           (equal rt-name "rt_b_bytes_scan_atom") (equal rt-name "rt_b_char_code_at")
-           (equal rt-name "rt_b_string_eq_at") (equal rt-name "rt_b_string_find"))))
+       (stringp rt-name) (fx>= (len rt-name) 8) (string-eq-at rt-name 0 "rt_b_")
+       (xa-set-has rt-name
+         " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find ")))
 
 ;; True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/
 ;; `handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).

@@ -3341,7 +3341,8 @@ fun xaObjPrepLmodFpc(forms: Any?, td: Any?, libP: Any?, pfx: Any?, minos: Any?, 
             }
         }
     }
-    val hmod3 = if (o2Real == "size") xaObjAddFnAttrMod(hmod2b, "opt-size") else hmod2b
+    val hmod2c = if (pairp(exps) && !(xaTgtWasmP(td) != null)) xaObjAddFnAttrMod(hmod2b, "ffi-lib") else hmod2b
+    val hmod3 = if (o2Real == "size") xaObjAddFnAttrMod(hmod2c, "opt-size") else hmod2c
     val hmod4 = run {
         if (o0P != null) {
             xaAirMkMod(

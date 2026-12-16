@@ -2758,25 +2758,30 @@ xa_air_opt_h_inline_dir_call_ok_p(Opstr, CalleeName, Valtbl, DataKinds, Args, At
 %% Zero-alloc pure non-reentrant string/bytes/len runtime leaves safe to clone inside `-O2` multi-value (`mv-rt`) callees.
 % local
 xa_air_opt_h_inline_o2_rt_p(RtName, DataKinds) ->
-    ((not al_null(maps:get('rt-ok', DataKinds, nil))) andalso
-        (not al_null(maps:get('mv-rt', DataKinds, nil))) andalso
-        ((RtName =:= "rt_b_len") orelse
-            (RtName =:= "rt_b_string_length") orelse
-            (RtName =:= "rt_b_vec_len") orelse
-            (RtName =:= "rt_b_i64_vec_len") orelse
-            (RtName =:= "rt_b_i32_vec_len") orelse
-            (RtName =:= "rt_b_u8_vec_len") orelse
-            (RtName =:= "rt_b_f64_vec_len") orelse
-            (RtName =:= "rt_b_f32_vec_len") orelse
-            (RtName =:= "rt_b_bytes_find_byte") orelse
-            (RtName =:= "rt_b_bytes_find_byte_in") orelse
-            (RtName =:= "rt_b_bytes_skip_ws") orelse
-            (RtName =:= "rt_b_bytes_find_json_special") orelse
-            (RtName =:= "rt_b_bytes_byte") orelse
-            (RtName =:= "rt_b_bytes_scan_atom") orelse
-            (RtName =:= "rt_b_char_code_at") orelse
-            (RtName =:= "rt_b_string_eq_at") orelse
-            (RtName =:= "rt_b_string_find"))).
+    case (not al_null(maps:get('rt-ok', DataKinds, nil))) of
+        true ->
+            case (not al_null(maps:get('mv-rt', DataKinds, nil))) of
+                true ->
+                    case is_list(RtName) of
+                        true ->
+                            case (al_len(RtName) >= 8) of
+                                true ->
+                                    case al_truthy(string_eq_at(RtName, 0, "rt_b_")) of
+                                        true ->
+                                            xa_set_has(
+                                                RtName,
+                                                " rt_b_len rt_b_string_length rt_b_vec_len rt_b_i64_vec_len rt_b_i32_vec_len rt_b_u8_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_json_special rt_b_bytes_byte rt_b_bytes_scan_atom rt_b_char_code_at rt_b_string_eq_at rt_b_string_find "
+                                            );
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% True when a `call.rt` is to a whitelisted leaf runtime safe to clone in an inline (no `unique`/`ret-guard`/
 %% `handler`/`caps`/`noinline` attrs, only absent or `(cap ffi)`, no `unique` facts or dsts, immutable data args).

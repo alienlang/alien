@@ -2258,21 +2258,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 /// its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 [[nodiscard]] AlVal xa_xif_lenvec_head_p(auto hs) {
-  return (al_equal(hs, "f64-vec") ||
-    al_equal(hs, "i64-vec") ||
-    al_equal(hs, "f32-vec") ||
-    al_equal(hs, "i32-vec") ||
-    al_equal(hs, "u8-vec") ||
-    al_equal(hs, "!f64-vec") ||
-    al_equal(hs, "!i64-vec") ||
-    al_equal(hs, "!f32-vec") ||
-    al_equal(hs, "!i32-vec") ||
-    al_equal(hs, "!u8-vec") ||
-    al_equal(hs, "&f64-vec") ||
-    al_equal(hs, "&i64-vec") ||
-    al_equal(hs, "&f32-vec") ||
-    al_equal(hs, "&i32-vec") ||
-    al_equal(hs, "&u8-vec"));
+  return xa_set_has(
+    hs,
+    " f64-vec i64-vec f32-vec i32-vec u8-vec !f64-vec !i64-vec !f32-vec !i32-vec !u8-vec &f64-vec &i64-vec &f32-vec &i32-vec &u8-vec "
+  );
 }
 
 /// True for a fixed literal or compound linear length index inside a type application, never a refinement predicate,
@@ -3616,19 +3605,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return true;
     } else if (al_is_pair(x) && al_is_sym(al_head(x)) && al_is_pair(al_tail(x))) {
       const auto hs = al_string_downcase(al_str(al_head(x)));
-      if (al_equal(hs, "vec") ||
-        al_equal(hs, "!vec") ||
-        al_equal(hs, "list") ||
-        al_equal(hs, "pvec") ||
-        al_equal(hs, "map") ||
-        al_equal(hs, "!map") ||
-        al_equal(hs, "pair") ||
-        al_equal(hs, "slice") ||
-        al_equal(hs, "fn") ||
-        al_equal(hs, "?") ||
-        al_equal(hs, "tuple") ||
-        al_equal(hs, "future") ||
-        al_equal(hs, "values")) {
+      if (al_truthy(xa_set_has(hs, " vec !vec list pvec map !map pair slice fn ? tuple future values "))) {
         return true;
       } else if (al_truthy(xa_xif_lenvec_head_p(hs))) {
         return true;

@@ -771,23 +771,10 @@ def xa_air_l_ro_upd_base(bn):
         al_equal(bn, "i32-vec-simd-batch") or
         al_equal(bn, "i32-vec-cms3-add")):
         return "i32-vec"
-    elif (al_equal(bn, "u8-vec-blit-2d") or
-        al_equal(bn, "u8-vec-copy") or
-        al_equal(bn, "u8-vec-byte-op") or
-        al_equal(bn, "u8-vec-lut256") or
-        al_equal(bn, "u8-vec-swizzle4") or
-        al_equal(bn, "u8-vec-deinterleave") or
-        al_equal(bn, "u8-vec-interleave") or
-        al_equal(bn, "u8-vec-macc-u8") or
-        al_equal(bn, "u8-vec-resample-v16") or
-        al_equal(bn, "u8-vec-png-unfilter-row") or
-        al_equal(bn, "u8-vec-vp8-lpf") or
-        al_equal(bn, "secret-slot-aead-seal-into") or
-        al_equal(bn, "secret-slot-aead-open-into") or
-        al_equal(bn, "secret-slot-aes128-ecb-into") or
-        al_equal(bn, "secret-slot-aes256-ecb-into") or
-        al_equal(bn, "secret-slot-quic-1rtt-seal-into") or
-        al_equal(bn, "secret-slot-quic-1rtt-open-into")):
+    elif al_truthy(xa_set_has(
+        bn,
+        " u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into "
+    )):
         return "u8-vec"
     elif (al_equal(bn, "i64-vec-ntt") or
         al_equal(bn, "i64-vec-pqmul") or
@@ -807,21 +794,10 @@ def xa_air_l_uniq_upd_idx(bn, argc):
     elif (xa_air_l_ro_upd_idx(bn, argc) >= 0):
         return xa_air_l_ro_upd_idx(bn, argc)
     elif (al_num_eq(argc, 3) and
-        (al_equal(bn, "put") or
-            al_equal(bn, "vec-set") or
-            al_equal(bn, "i64-vec-set") or
-            al_equal(bn, "f64-vec-set") or
-            al_equal(bn, "f32-vec-set") or
-            al_equal(bn, "i32-vec-set") or
-            al_equal(bn, "u8-vec-set") or
-            al_equal(bn, "u8-vec-set-u16") or
-            al_equal(bn, "u8-vec-set-u32") or
-            al_equal(bn, "u8-vec-set-u56") or
-            al_equal(bn, "u8-vec-copy-str") or
-            al_equal(bn, "map-put") or
-            al_equal(bn, "ffi-read-f64-vec-into!") or
-            al_equal(bn, "ffi-read-bytes-into!") or
-            al_equal(bn, "ffi-read-i32-vec-into!"))):
+        al_truthy(xa_set_has(
+            bn,
+            " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+        ))):
         return 0
     elif (al_num_eq(argc, 4) and al_equal(bn, "u8-vec-fill")):
         return 0
@@ -3187,9 +3163,14 @@ def xa_air_l_s1_plan(fname, body, params, raw_pnames, ptys, sq, is_main):
             (not al_truthy(xa_air_l_s1_mentions_p([tail(pc)], string_to_symbol(fname))))):
             return None
         else:
+            pt = xa_air_l_s1_part_guards(fname, names, gs, tail(pc))
+            igs = (gs if (head(pt) is None) else head(pt))
+            vgs = (None if (head(pt) is None) else tail(pt))
+            imask = (gmask if (head(pt) is None) else xa_air_l_s1_mask(names, igs, None))
+            inner = xa_air_l_s1_wrap(reverse(vgs), tail(pc))
             return cons(
-                [xa_air_l_s1_wrap(reverse(gs), [sym("__xa_self_hdr"), tail(pc)])],
-                [sym("self1"), gmask, names, ptys, xa_air_l_s1_col(params, 2, None), None, None, None]
+                [xa_air_l_s1_wrap(reverse(igs), [sym("__xa_self_hdr"), inner])],
+                [sym("self1"), imask, names, ptys, xa_air_l_s1_col(params, 2, None), None, None, None]
             )
 
 # SSA values the environment binds to `names`, or `'bad` when one is unbound or a mutable cell.

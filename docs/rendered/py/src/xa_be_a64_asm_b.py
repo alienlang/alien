@@ -1913,46 +1913,7 @@ def xa_be_a64_peep_run_r6_g3(cfg, safe_slot_min, fpd_env, copy_m, and_m, ext_m, 
             (r < 31) and
             pairp(r1) and
             al_eq(head(head(r1)), sym("bcond")) and
-            al_truthy((
-                lambda cc1:
-                    (
-                        al_equal(cc1, "eq") or
-                        (
-                            al_equal(cc1, "e") or
-                            (
-                                al_equal(cc1, "ne") or
-                                (
-                                    al_equal(cc1, "lt") or
-                                    (
-                                        al_equal(cc1, "l") or
-                                        (
-                                            al_equal(cc1, "ge") or
-                                            (
-                                                al_equal(cc1, "ls") or
-                                                (
-                                                    al_equal(cc1, "be") or
-                                                    (
-                                                        al_equal(cc1, "hi") or
-                                                        (
-                                                            al_equal(cc1, "a") or
-                                                            (
-                                                                al_equal(cc1, "cc") or
-                                                                (
-                                                                    al_equal(cc1, "lo") or
-                                                                    (al_equal(cc1, "b") or (al_equal(cc1, "cs") or (al_equal(cc1, "hs") or al_equal(cc1, "ae"))))
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-            )(nth(1, head(r1))))):
+            al_truthy(xa_set_has(nth(1, head(r1)), " eq e ne lt l ge ls be hi a cc lo b cs hs ae "))):
             cc1 = nth(1, head(r1))
             tgt1 = nth(2, head(r1))
             if (al_equal(cc1, "cc") or al_equal(cc1, "lo") or al_equal(cc1, "b")):
@@ -3074,59 +3035,24 @@ def xa_be_a64_peep_aligned8_lbl_p(lbl):
 # Identify known noreturn runtime error labels (reads at most `x0`, never returns to caller).
 def xa_be_a64_peep_noreturn_trap_p(lbl):
     return (
-        stringp(lbl) and
         (
-            al_bool((al_len(lbl) >= 9)) and
             (
-                al_bool(al_num_eq(al_at(lbl, 0), 114)) and
                 (
-                    al_bool(al_num_eq(al_at(lbl, 1), 116)) and
-                    (
-                        al_equal(lbl, "rt_sb_stack_err") or
-                        (
-                            al_equal(lbl, "rt_sandbox_fuel_err") or
-                            (
-                                al_equal(lbl, "rt_err_type") or
-                                (
-                                    al_equal(lbl, "rt_err_match_arity") or
-                                    (
-                                        al_equal(lbl, "rt_err_match_fail") or
-                                        (
-                                            al_equal(lbl, "rt_err_val") or
-                                            (
-                                                al_equal(lbl, "rt_err_pair") or
-                                                (
-                                                    al_equal(lbl, "rt_err_not_num") or
-                                                    (
-                                                        al_equal(lbl, "rt_err_i64_val") or
-                                                        (
-                                                            al_equal(lbl, "rt_prim_oob") or
-                                                            (
-                                                                al_equal(lbl, "rt_div_zero") or
-                                                                (
-                                                                    al_equal(lbl, "rt_err_arity") or
-                                                                    (
-                                                                        al_equal(lbl, "rt_err_i64raw_ovf") or
-                                                                        (
-                                                                            al_equal(lbl, "rt_sb_cap_err") or
-                                                                            (al_equal(lbl, "rt_gc_oom") or al_equal(lbl, "rt_err_catch_depth"))
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
+                    xa_set_has(
+                        lbl,
+                        " rt_sb_stack_err rt_sandbox_fuel_err rt_err_type rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_not_num rt_err_i64_val rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_gc_oom rt_err_catch_depth "
                     )
+                    if al_num_eq(al_at(lbl, 1), 116)
+                    else None
                 )
+                if al_num_eq(al_at(lbl, 0), 114)
+                else None
             )
+            if (al_len(lbl) >= 9)
+            else None
         )
+        if stringp(lbl)
+        else None
     )
 
 # Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.

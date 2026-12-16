@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 202 fns, 0 structs | 27 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3198,6 +3198,18 @@ pub fn xa_air_opt_l_sar_sel_arm_p(opnd: Val, dst_nm: Val, def_m: Val, valtbl: Va
         } else {
             None
         }
+    } else {
+        None
+    }
+}
+
+/// True when `l.shr` distributing into `opnd` simplifies directly (imm-i, `l.shl`, or nested `l.select`).
+pub fn xa_air_opt_l_shr_sel_arm_p(opnd: Val, def_m: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(opnd), sym("imm-i")) {
+        true
+    } else if al_eq(xa_air_v_op_tag(opnd), sym("var")) {
+        let d = def_m.get(xa_air_v_op_arg1(opnd));
+        (pairp(d) && (al_eq(head(d), sym("shl")) || al_eq(head(d), sym("select-i64"))))
     } else {
         None
     }

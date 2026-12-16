@@ -3711,22 +3711,12 @@ private fun xaBeA64PostPeepLoop(xs: Any?, lblM: Any?, linM: Any?, flagM: Any?, c
 // True when `tgt` is a non-GC-walking immediate fatal exit trap (never scans `[x29, #-8]` or unwinds catch frames).
 fun xaBeA64CompactExitTrapP(tgt: Any?): Any? {
     return (stringp(tgt) &&
-        (tgt == "rt_prim_oob" ||
-            tgt == "rt_prim_oob_val" ||
-            tgt == "rt_div_zero" ||
-            tgt == "rt_fx_ovf" ||
-            tgt == "rt_err_i64raw_ovf" ||
-            tgt == "rt_err_type" ||
-            tgt == "rt_err_match_arity" ||
-            tgt == "rt_err_match_fail" ||
-            tgt == "rt_err_pair" ||
-            tgt == "rt_err_not_num" ||
-            tgt == "rt_err_i64_val" ||
-            tgt == "rt_err_arity" ||
-            tgt == "rt_sb_stack_err" ||
-            tgt == "rt_sb_cap_err" ||
-            tgt == "rt_sandbox_fuel_err" ||
-            tgt == "rt_gc_oom"))
+        tgt.size >= 9L &&
+        (stringEqAt(tgt, 0L, "rt_")) != null &&
+        (xaSetHas(
+            tgt,
+            " rt_prim_oob rt_prim_oob_val rt_div_zero rt_fx_ovf rt_err_i64raw_ovf rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_err_not_num rt_err_i64_val rt_err_arity rt_sb_stack_err rt_sb_cap_err rt_sandbox_fuel_err rt_gc_oom "
+        )) != null)
 }
 
 // Validate a spill-free `no-tc` + `noguard` AArch64 IR list for empty 16B GC-header compaction:

@@ -1747,20 +1747,25 @@ func xaAirOptHInlineInstsSiteP(insts any, i int64, n int64, candMap any, self an
 
 // Runtime routines that read only the `f64` payload of their `val` arguments, never their identity.
 func xaAirSroaBxRtP(rtn any) any {
-	return (alEqual(rtn, "rt_b_f64_add") ||
-		alEqual(rtn, "rt_b_f64_sub") ||
-		alEqual(rtn, "rt_b_f64_mul") ||
-		alEqual(rtn, "rt_b_f64_div") ||
-		alEqual(rtn, "rt_b_f64_lt") ||
-		alEqual(rtn, "rt_b_f64_gt") ||
-		alEqual(rtn, "rt_b_f64_eq") ||
-		alEqual(rtn, "rt_b_f64_sqrt") ||
-		alEqual(rtn, "rt_b_f64_floor") ||
-		alEqual(rtn, "rt_b_f64_ceil") ||
-		alEqual(rtn, "rt_b_f64_trunc") ||
-		alEqual(rtn, "rt_b_f64_to_bits") ||
-		alEqual(rtn, "rt_b_f64_to_int") ||
-		alEqual(rtn, "rt_b_f64_to_str"))
+	return alAnd(
+		stringp(rtn),
+		func() any {
+			return alAnd(
+				(alLen(rtn) >= 11),
+				func() any {
+					return alAnd(
+						stringEqAt(rtn, 0, "rt_b_f64_"),
+						func() any {
+							return xaSetHas(
+								rtn,
+								" rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_to_bits rt_b_f64_to_int rt_b_f64_to_str ",
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Identity class of an instruction's variable operands: 'value when each is read only for its numeric value or kind,

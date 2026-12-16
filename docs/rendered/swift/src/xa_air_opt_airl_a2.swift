@@ -1462,6 +1462,18 @@ func xaAirOptLSbposXferInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sb: Any?, _ 
         if (d0 != nil && op == "call.rt" && pairp(args) && xaAirVOpTag(args.0) == "imm-sym") {
             let rtn = String(xaAirVOpArg1(args.0))
             let nz1 = xaAirOptLSbposRtNzArgs(rtn, args, zeroM, nzV)
+            let intV1 = ({
+                if ((rtn == "rt_add2" || rtn == "rt_sub2" || rtn == "rt_mul2") &&
+                    xaListLen(args) == 3 &&
+                    xaAirVOpTag(nth(1, args)) == "var" &&
+                    xaAirVOpTag(nth(2, args)) == "var" &&
+                    (xaAirOptLSbposSetHasP(intV_2, xaAirVOpArg1(nth(1, args)))) != nil &&
+                    (xaAirOptLSbposSetHasP(intV_2, xaAirVOpArg1(nth(2, args)))) != nil) {
+                    return xaAirOptLSbposSetPut(intV_2, d0)
+                } else {
+                    return intV_2
+                }
+            }())
             if xaAirOptLSbposRtGatedP(rtn) != nil {
                 return xaAirOptLSbposXferInsts(
                     insts,
@@ -1472,7 +1484,7 @@ func xaAirOptLSbposXferInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sb: Any?, _ 
                     posV,
                     nz1,
                     fixV_2,
-                    intV_2,
+                    intV1,
                     bgV,
                     sbLoads,
                     sbEq2s,
@@ -1488,7 +1500,7 @@ func xaAirOptLSbposXferInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sb: Any?, _ 
                     posV,
                     nz1,
                     fixV_2,
-                    intV_2,
+                    intV1,
                     bgV,
                     sbLoads,
                     sbEq2s,
@@ -1504,7 +1516,7 @@ func xaAirOptLSbposXferInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ sb: Any?, _ 
                     posV,
                     nz1,
                     fixV_2,
-                    intV_2,
+                    intV1,
                     bgV,
                     [:],
                     [:],

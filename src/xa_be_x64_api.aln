@@ -1708,13 +1708,9 @@
 ;; Verified zero-arg `() -> ()` `(attrs noguard noreturn)` Alien runtime trap stubs in `src/xa_air_rt_core.aln` &
 ;; `src/xa_air_rt_w1_data.aln` (every one is `(tailcall "rt_fatal_str" (data "..."))` and never reads `%rax`!).
 (def- xa-be-x64-pp-hbm-trap-sym-p (sym) -> bool
-  (and (stringp sym)
-       (or (equal sym "rt_err_i32_rng") (equal sym "rt_err_u8_rng") (equal sym "rt_prim_oob")
-           (equal sym "rt_div_zero") (equal sym "rt_err_type") (equal sym "rt_err_pair")
-           (equal sym "rt_err_not_num") (equal sym "rt_err_arity") (equal sym "rt_err_i64raw_ovf")
-           (equal sym "rt_sb_cap_err") (equal sym "rt_sb_stack_err") (equal sym "rt_sandbox_fuel_err")
-           (equal sym "rt_err_match_arity") (equal sym "rt_err_match_fail")
-           (equal sym "rt_gc_oom") (equal sym "rt_err_catch_depth"))))
+  (and (stringp sym) (fx>= (len sym) 9) (string-eq-at sym 0 "rt_")
+       (xa-set-has sym
+         " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth ")))
 
 ;; True ONLY when `ins` is a verified zero-arg noreturn runtime trap call followed immediately by `op 75` (pause)
 ;; + label/end, OR by `(9 trap-sym) (75)` + label/end (`(unreachable)` after `rt_err_i32_rng`), ensuring a returning

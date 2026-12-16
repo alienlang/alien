@@ -4259,7 +4259,11 @@ fun xaAirOptLvTryU8Mred(fn: Any?, fx_2: Any?, lp: Any?, iv: Any?): Any? {
         val dk = xaAirOptLoopDisp(lp, fx_2, emptyMap())
         val am = dk[2]
         val pr = xaAirOptLvPreRange(lp, iv, fx_2, dk, 16L)
-        val b0 = if (pr == null) null else xaAirOptLoopB0(iv, dk, pr[4], fx_2)
+        val limC = if (pr == null) null else xaAirOptLoopImm(pr[2])
+        val leafSkip = (numberp(limC) &&
+            limC <= (if (iv[2] != null) 16384L else 2048L) &&
+            (xaAirVHasAttrP(xaAirFnAttrs(fn), "ffi-lib")) != null)
+        val b0 = if (pr == null || leafSkip != null) null else xaAirOptLoopB0(iv, dk, pr[4], fx_2)
         val lm1 = if (b0 == null) null else xaAirOptLoopEmit(b0.second, "lv_lm", "i64", "l.sub", listOf(pr[2], listOf("imm-i", 1L)), fx_2)
         val cAl = run {
             when {

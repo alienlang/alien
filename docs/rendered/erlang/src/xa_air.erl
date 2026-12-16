@@ -4759,178 +4759,29 @@ xa_air_l_ident_data(Pfx, Kind, Src, Payload, St) ->
 %% Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
 %% omit safepoint flags and avoid forcing counted GC frames.
 xa_air_ffi_nogc_p(Nm) ->
-    case (Nm =:= "rt_ffi_find_json_special") of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            case (Nm =:= "rt_ffi_skip_json_ws") of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    case (Nm =:= "rt_ffi_span_eq") of
-                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                        _ ->
-                            case (Nm =:= "rt_ffi_memeq") of
-                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                _ ->
-                                    case (Nm =:= "rt_ffi_copy_at") of
-                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+    case is_list(Nm) of
+        true ->
+            case (al_len(Nm) >= 13) of
+                true ->
+                    case (al_at(Nm, 0) =:= 114) of
+                        true ->
+                            case (al_at(Nm, 3) =:= 102) of
+                                true ->
+                                    case xa_set_has(
+                                        Nm,
+                                        " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec "
+                                    ) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                         _ ->
-                                            case (Nm =:= "rt_ffi_memcpy") of
-                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-                                                _ ->
-                                                    case (Nm =:= "rt_ffi_memset") of
-                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                                        _ ->
-                                                            case (Nm =:= "rt_ffi_read_u8") of
-                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
-                                                                _ ->
-                                                                    case (Nm =:= "rt_ffi_write_u8") of
-                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
-                                                                        _ ->
-                                                                            case (Nm =:= "rt_ffi_read_i64_fx") of
-                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
-                                                                                _ ->
-                                                                                    case (Nm =:= "rt_ffi_read_i32") of
-                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
-                                                                                        _ ->
-                                                                                            case (Nm =:= "rt_ffi_read_u32") of
-                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
-                                                                                                _ ->
-                                                                                                    case (Nm =:= "rt_ffi_write_i32") of
-                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
-                                                                                                        _ ->
-                                                                                                            case (Nm =:= "rt_ffi_read_u16") of
-                                                                                                                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
-                                                                                                                _ ->
-                                                                                                                    case (Nm =:= "rt_ffi_write_u16") of
-                                                                                                                        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
-                                                                                                                        _ ->
-                                                                                                                            case (Nm =:= "rt_ffi_write_i64") of
-                                                                                                                                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
-                                                                                                                                _ ->
-                                                                                                                                    case (Nm =:= "rt_ffi_write_f64") of
-                                                                                                                                        AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
-                                                                                                                                        _ ->
-                                                                                                                                            case (Nm =:= "rt_ffi_write_f32") of
-                                                                                                                                                AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
-                                                                                                                                                _ ->
-                                                                                                                                                    case (Nm =:= "rt_ffi_read_f64_u") of
-                                                                                                                                                        AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
-                                                                                                                                                        _ ->
-                                                                                                                                                            case (Nm =:= "rt_ffi_read_f32_u") of
-                                                                                                                                                                AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
-                                                                                                                                                                _ ->
-                                                                                                                                                                    case (Nm =:= "rt_ffi_write_f64_u") of
-                                                                                                                                                                        AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
-                                                                                                                                                                        _ ->
-                                                                                                                                                                            case (Nm =:= "rt_ffi_write_f32_u") of
-                                                                                                                                                                                AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
-                                                                                                                                                                                _ ->
-                                                                                                                                                                                    case (Nm =:= "rt_ffi_err_int_ovf") of
-                                                                                                                                                                                        AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
-                                                                                                                                                                                        _ ->
-                                                                                                                                                                                            case (Nm =:= "rt_ffi_read_u32_be") of
-                                                                                                                                                                                                AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
-                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                    case (Nm =:= "rt_ffi_write_u32_be") of
-                                                                                                                                                                                                        AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
-                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                            case (Nm =:= "rt_ffi_write_u64_be") of
-                                                                                                                                                                                                                AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
-                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_f64_dot_ptr_u") of
-                                                                                                                                                                                                                        AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
-                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                            case (Nm =:= "rt_ffi_scan_copy_json_str") of
-                                                                                                                                                                                                                                AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
-                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_parse_i64_to") of
-                                                                                                                                                                                                                                        AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
-                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                            case (Nm =:= "rt_ffi_parse_f64_to") of
-                                                                                                                                                                                                                                                AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
-                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_read_leb128_to") of
-                                                                                                                                                                                                                                                        AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
-                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                            case (Nm =:= "rt_ffi_read_zigzag_to") of
-                                                                                                                                                                                                                                                                AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
-                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_read_zigzag_array") of
-                                                                                                                                                                                                                                                                        AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
-                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                            case (Nm =:= "rt_ffi_write_leb128") of
-                                                                                                                                                                                                                                                                                AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
-                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_write_zigzag") of
-                                                                                                                                                                                                                                                                                        AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
-                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                            case (Nm =:= "rt_ffi_write_zigzag_from") of
-                                                                                                                                                                                                                                                                                                AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
-                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_write_zigzag_array") of
-                                                                                                                                                                                                                                                                                                        AlOr_37 when AlOr_37 =/= nil, AlOr_37 =/= false -> AlOr_37;
-                                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                                            case (Nm =:= "rt_ffi_write_bytes") of
-                                                                                                                                                                                                                                                                                                                AlOr_38 when AlOr_38 =/= nil, AlOr_38 =/= false -> AlOr_38;
-                                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_write_i64_dec") of
-                                                                                                                                                                                                                                                                                                                        AlOr_39 when AlOr_39 =/= nil, AlOr_39 =/= false -> AlOr_39;
-                                                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                                                            case (Nm =:= "rt_ffi_crc32") of
-                                                                                                                                                                                                                                                                                                                                AlOr_40 when AlOr_40 =/= nil, AlOr_40 =/= false -> AlOr_40;
-                                                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_crc32c") of
-                                                                                                                                                                                                                                                                                                                                        AlOr_41 when AlOr_41 =/= nil, AlOr_41 =/= false -> AlOr_41;
-                                                                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                                                                            case (Nm =:= "rt_ffi_find_byte") of
-                                                                                                                                                                                                                                                                                                                                                AlOr_42 when AlOr_42 =/= nil, AlOr_42 =/= false -> AlOr_42;
-                                                                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                                                                    case (Nm =:= "rt_ffi_write_i32_vec") of
-                                                                                                                                                                                                                                                                                                                                                        AlOr_43 when AlOr_43 =/= nil, AlOr_43 =/= false -> AlOr_43;
-                                                                                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                                                                                            xa_word_rt_zc_ffi_p(Nm)
-                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                            end
-                                                                                                                                                                                    end
-                                                                                                                                                                            end
-                                                                                                                                                                    end
-                                                                                                                                                            end
-                                                                                                                                                    end
-                                                                                                                                            end
-                                                                                                                                    end
-                                                                                                                            end
-                                                                                                                    end
-                                                                                                            end
-                                                                                                    end
-                                                                                            end
-                                                                                    end
-                                                                            end
-                                                                    end
-                                                            end
-                                                    end
-                                            end
-                                    end
-                            end
-                    end
-            end
+                                            xa_word_rt_zc_ffi_p(Nm)
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.

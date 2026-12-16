@@ -173,19 +173,7 @@ xa_ffi_type_tok(X) ->
 
 %% Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 xa_ffi_atomic_param_type_valid_p(Ty) ->
-    (is_list(Ty) andalso
-        ((Ty =:= "i64") orelse
-            (Ty =:= "u64") orelse
-            (Ty =:= "i32") orelse
-            (Ty =:= "u32") orelse
-            (Ty =:= "f64") orelse
-            (Ty =:= "f32") orelse
-            (Ty =:= "bool") orelse
-            (Ty =:= "c-ptr") orelse
-            (Ty =:= "c-str") orelse
-            (Ty =:= "c-bytes") orelse
-            (Ty =:= "c-bytes-view") orelse
-            (Ty =:= "c-mut-bytes"))).
+    xa_set_has(Ty, " i64 u64 i32 u32 f64 f32 bool c-ptr c-str c-bytes c-bytes-view c-mut-bytes ").
 
 %% Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
 xa_ffi_ret_type_valid_p(Ty) ->
@@ -550,11 +538,10 @@ xa_ffi_parse_export_opts(Form, StrictP) ->
                                             true -> error(("FFI error in " ++ (Ctx ++ (": invalid FFI return type " ++ al_str(RawRet)))));
                                             false -> OnErr = case (Flen =:= 8) of
                                                 true -> xa_ffi_parse_export_on_error(Form, Ctx, Rty);
-                                                false ->
-                                                    case al_truthy(StrictP) of
-                                                        true -> xa_ffi_strict_default_on_error(Rty);
-                                                        false -> 0
-                                                    end
+                                                false -> case al_truthy(StrictP) of
+                                                    true -> xa_ffi_strict_default_on_error(Rty);
+                                                    false -> 0
+                                                end
                                             end,
                                             xa_ffi_mk_export_err(CSym, al_str(AfnSym), Params, Rty, OnErr)
                                         end

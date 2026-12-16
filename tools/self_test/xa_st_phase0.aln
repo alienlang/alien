@@ -1642,13 +1642,25 @@
           (cons f acc)
           acc)))))
 
-;; Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+;; Extract space-delimited tokens from flat `xa-set-has` table `s` matching `pred` into set map `acc`.
+(def- xat-irvp-set-toks (s (i i64) (n i64) pred acc)
+  (if (fx>= i n)
+    acc
+    (let* ((sp (string-find s " " i))
+           (end (if (fx< sp 0) n sp))
+           (tok (if (fx> end i) (sub s i end) ""))
+           (acc1 (if (and (fx> (len tok) 0) (funcall pred tok)) (put acc tok t) acc)))
+      (xat-irvp-set-toks s (fx+ end 1) n pred acc1))))
+
+;; Collect string literals (and `xa-set-has` flat-set tokens) inside S-expression worklist `todo` matching `pred` into `acc`.
 (def- xat-irvp-strs (todo pred acc)
   (if (null todo)
     acc
     (let ((x (car todo)) (r (cdr todo)))
       (cond
         ((stringp x) (xat-irvp-strs r pred (if (funcall pred x) (put acc x t) acc)))
+        ((and (pairp x) (eq (car x) 'xa-set-has) (fx= (xat-list-len x) 3) (stringp (nth 2 x)))
+         (xat-irvp-strs r pred (xat-irvp-set-toks (nth 2 x) 0 (len (nth 2 x)) pred acc)))
         ((pairp x) (xat-irvp-strs (cons (car x) (cons (cdr x) r)) pred acc))
         (t (xat-irvp-strs r pred acc))))))
 
@@ -1835,7 +1847,7 @@
                           (append (xat-irvp-read-defs root "src/xa_be_a64_abi.aln" (list "xa-be-a64-rt-nogc-p"))
                             (append (xat-irvp-read-defs root "src/xa_air.aln" (list "xa-air-ffi-nogc-p"))
                               (xat-irvp-read-defs root "src/xa_comp_word.aln"
-                                (list "xa-word-rt-nogc-p" "xa-word-rt-fix-p" "xa-word-rt-bitop-p"))))
+                                (list "xa-word-rt-nogc-p" "xa-word-rt-zc-ffi-p" "xa-word-rt-fix-p" "xa-word-rt-bitop-p"))))
                           xat-irvp-rt-p (map)))
                (a64-irv (xat-irvp-strs (xat-irvp-read-defs root "tools/ir_verify/xa_irv_a64_csp.aln"
                                          (list "xav-a64-csp-rt-nogc-names"))

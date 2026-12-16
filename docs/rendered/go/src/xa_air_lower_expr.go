@@ -1118,23 +1118,10 @@ func xaAirLRoUpdBase(bn any) any {
 		alEqual(bn, "i32-vec-simd-batch") ||
 		alEqual(bn, "i32-vec-cms3-add")) {
 		return "i32-vec"
-	} else if (alEqual(bn, "u8-vec-blit-2d") ||
-		alEqual(bn, "u8-vec-copy") ||
-		alEqual(bn, "u8-vec-byte-op") ||
-		alEqual(bn, "u8-vec-lut256") ||
-		alEqual(bn, "u8-vec-swizzle4") ||
-		alEqual(bn, "u8-vec-deinterleave") ||
-		alEqual(bn, "u8-vec-interleave") ||
-		alEqual(bn, "u8-vec-macc-u8") ||
-		alEqual(bn, "u8-vec-resample-v16") ||
-		alEqual(bn, "u8-vec-png-unfilter-row") ||
-		alEqual(bn, "u8-vec-vp8-lpf") ||
-		alEqual(bn, "secret-slot-aead-seal-into") ||
-		alEqual(bn, "secret-slot-aead-open-into") ||
-		alEqual(bn, "secret-slot-aes128-ecb-into") ||
-		alEqual(bn, "secret-slot-aes256-ecb-into") ||
-		alEqual(bn, "secret-slot-quic-1rtt-seal-into") ||
-		alEqual(bn, "secret-slot-quic-1rtt-open-into")) {
+	} else if alTruthy(xaSetHas(
+		bn,
+		" u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into ",
+	)) {
 		return "u8-vec"
 	} else if (alEqual(bn, "i64-vec-ntt") ||
 		alEqual(bn, "i64-vec-pqmul") ||
@@ -1155,21 +1142,10 @@ func xaAirLUniqUpdIdx(bn any, argc any) any {
 	} else if (xaAirLRoUpdIdx(bn, argc) >= 0) {
 		return xaAirLRoUpdIdx(bn, argc)
 	} else if ((argc == 3) &&
-		(alEqual(bn, "put") ||
-			alEqual(bn, "vec-set") ||
-			alEqual(bn, "i64-vec-set") ||
-			alEqual(bn, "f64-vec-set") ||
-			alEqual(bn, "f32-vec-set") ||
-			alEqual(bn, "i32-vec-set") ||
-			alEqual(bn, "u8-vec-set") ||
-			alEqual(bn, "u8-vec-set-u16") ||
-			alEqual(bn, "u8-vec-set-u32") ||
-			alEqual(bn, "u8-vec-set-u56") ||
-			alEqual(bn, "u8-vec-copy-str") ||
-			alEqual(bn, "map-put") ||
-			alEqual(bn, "ffi-read-f64-vec-into!") ||
-			alEqual(bn, "ffi-read-bytes-into!") ||
-			alEqual(bn, "ffi-read-i32-vec-into!"))) {
+		alTruthy(xaSetHas(
+			bn,
+			" put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! ",
+		))) {
 		return 0
 	} else if ((argc == 4) && alEqual(bn, "u8-vec-fill")) {
 		return 0
@@ -4033,7 +4009,12 @@ func xaAirLS1Plan(fname any, body any, params any, rawPnames any, ptys any, sq a
 			(!(alTruthy(xaAirLS1MentionsP([]any{alTail(pc)}, alSym(fname)))))) {
 			return nil
 		} else {
-			return alCons([]any{xaAirLS1Wrap(reverse(gs), []any{alSym("__xa_self_hdr"), alTail(pc)})}, []any{alSym("self1"), gmask, names, ptys, xaAirLS1Col(params, 2, nil), nil, nil, nil})
+			pt := xaAirLS1PartGuards(fname, names, gs, alTail(pc))
+			igs := func() any { if (alHead(pt) == nil) { return gs }; return alHead(pt) }()
+			vgs := func() any { if (alHead(pt) == nil) { return nil }; return alTail(pt) }()
+			imask := func() any { if (alHead(pt) == nil) { return gmask }; return xaAirLS1Mask(names, igs, nil) }()
+			inner := xaAirLS1Wrap(reverse(vgs), alTail(pc))
+			return alCons([]any{xaAirLS1Wrap(reverse(igs), []any{alSym("__xa_self_hdr"), inner})}, []any{alSym("self1"), imask, names, ptys, xaAirLS1Col(params, 2, nil), nil, nil, nil})
 		}
 	}
 }

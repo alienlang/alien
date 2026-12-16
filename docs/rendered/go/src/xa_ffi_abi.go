@@ -363,19 +363,7 @@ func xaFfiTypeTok(x any) any {
 
 // Return true when `ty` is in the closed atomic FFI parameter type subset (excludes `void` and `c-fn`).
 func xaFfiAtomicParamTypeValidP(ty any) any {
-	return (stringp(ty) &&
-		(alEqual(ty, "i64") ||
-			alEqual(ty, "u64") ||
-			alEqual(ty, "i32") ||
-			alEqual(ty, "u32") ||
-			alEqual(ty, "f64") ||
-			alEqual(ty, "f32") ||
-			alEqual(ty, "bool") ||
-			alEqual(ty, "c-ptr") ||
-			alEqual(ty, "c-str") ||
-			alEqual(ty, "c-bytes") ||
-			alEqual(ty, "c-bytes-view") ||
-			alEqual(ty, "c-mut-bytes")))
+	return xaSetHas(ty, " i64 u64 i32 u32 f64 f32 bool c-ptr c-str c-bytes c-bytes-view c-mut-bytes ")
 }
 
 // Return true when `ty` is in the closed FFI return type subset (excludes `c-str` and `c-fn`).
@@ -715,7 +703,15 @@ func xaFfiParseExportOpts(form any, strictP any) any {
 			} else if (xaFfiRetTypeValidP(rty) == nil) {
 				panic(alCat("FFI error in ", alCat(ctx, alCat(": invalid FFI return type ", alStr(rawRet)))))
 			} else {
-				onErr := func() any { if (flen == 8) { return xaFfiParseExportOnError(form, ctx, rty) }; return func() any { if alTruthy(strictP) { return xaFfiStrictDefaultOnError(rty) }; return 0 }() }()
+				onErr := func() any {
+					if (flen == 8) {
+						return xaFfiParseExportOnError(form, ctx, rty)
+					} else if alTruthy(strictP) {
+						return xaFfiStrictDefaultOnError(rty)
+					} else {
+						return 0
+					}
+				}()
 				return xaFfiMkExportErr(cSym, alStr(afnSym), params, rty, onErr)
 			}
 		}

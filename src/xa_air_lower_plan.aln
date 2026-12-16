@@ -402,12 +402,9 @@
 
 ;; Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 (def xa-air-l-ffi-inline-p (rt-name)
-  (or (equal rt-name "rt_ffi_ptr_add") (equal rt-name "rt_ffi_read_i64") (equal rt-name "rt_ffi_read_i64_fx")
-      (equal rt-name "rt_ffi_read_u64") (equal rt-name "rt_ffi_write_i64") (equal rt-name "rt_ffi_read_i32")
-      (equal rt-name "rt_ffi_read_u32") (equal rt-name "rt_ffi_write_i32") (equal rt-name "rt_ffi_read_u16")
-      (equal rt-name "rt_ffi_write_u16") (equal rt-name "rt_ffi_read_u8") (equal rt-name "rt_ffi_write_u8")
-      (equal rt-name "rt_ffi_read_u32_be") (equal rt-name "rt_ffi_write_u32_be")
-      (equal rt-name "rt_ffi_read_u64_be") (equal rt-name "rt_ffi_write_u64_be")))
+  (and (stringp rt-name) (fx>= (len rt-name) 14) (string-eq-at rt-name 0 "rt_ffi_")
+       (xa-set-has rt-name
+         " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be ")))
 
 ;; Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
 (def- xa-air-l-emit-ffi-base-off (base wo st)
@@ -788,15 +785,10 @@
 
 ;; True when `rt-name` is a provably non-allocating `ext-bytes` or `mut-bytes` runtime leaf eligible for `(attr nogc t)`.
 (def- xa-air-l-ext-bytes-nogc-rt-p (rt-name)
-  (or (equal rt-name "rt_ext_bytes_len") (equal rt-name "rt_ext_bytes_u8_at") (equal rt-name "rt_ext_bytes_u16_at")
-      (equal rt-name "rt_ext_bytes_u32_at") (equal rt-name "rt_ext_bytes_eq") (equal rt-name "rt_ext_bytes_eq_str_at")
-      (equal rt-name "rt_ext_bytes_cmp_str_range") (equal rt-name "rt_ext_bytes_crc32c")
-      (equal rt-name "rt_mut_bytes_len") (equal rt-name "rt_mut_bytes_u8_at") (equal rt-name "rt_mut_bytes_u16_at")
-      (equal rt-name "rt_mut_bytes_u32_at") (equal rt-name "rt_mut_bytes_set_u8") (equal rt-name "rt_mut_bytes_set_u16")
-      (equal rt-name "rt_mut_bytes_set_u32") (equal rt-name "rt_mut_bytes_set_i64")
-      (equal rt-name "rt_mut_bytes_fill") (equal rt-name "rt_mut_bytes_copy_from")
-      (equal rt-name "rt_mut_bytes_swizzle4") (equal rt-name "rt_mut_bytes_color_conv")
-      (equal rt-name "rt_mut_bytes_png_unfilter") (equal rt-name "rt_mut_bytes_yuv420_to_rgba")))
+  (and (stringp rt-name) (fx>= (len rt-name) 15)
+       (or (string-eq-at rt-name 0 "rt_ext_bytes_") (string-eq-at rt-name 0 "rt_mut_bytes_"))
+       (xa-set-has rt-name
+         " rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba ")))
 
 ;; Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
 (def- xa-air-l-finish-args-call-rt (data vnames kstk st)

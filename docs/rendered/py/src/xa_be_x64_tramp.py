@@ -2780,104 +2780,20 @@ def xa_be_x64_pp_sld_lv_ctx(ir, no_mv_ret_p, lv_ctx):
 # `rt_err_user`, and all argument-taking `rt_err_*` routines).
 def xa_be_x64_pp_sld_trap_call_p(tgt) -> bool:
     return (
-        stringp(tgt) and
         (
-            al_equal(tgt, "rt_prim_oob") or
             (
-                al_equal(tgt, "rt_prim_oob_val") or
-                (
-                    al_equal(tgt, "rt_div_zero") or
-                    (
-                        al_equal(tgt, "rt_gc_oom") or
-                        (
-                            al_equal(tgt, "rt_sb_stack_err") or
-                            (
-                                al_equal(tgt, "rt_sandbox_fuel_err") or
-                                (
-                                    al_equal(tgt, "rt_err_pair") or
-                                    (
-                                        al_equal(tgt, "rt_err_pair_val") or
-                                        (
-                                            al_equal(tgt, "rt_err_not_num") or
-                                            (
-                                                al_equal(tgt, "rt_err_not_num_val") or
-                                                (
-                                                    al_equal(tgt, "rt_err_not_str") or
-                                                    (
-                                                        al_equal(tgt, "rt_err_not_str_val") or
-                                                        (
-                                                            al_equal(tgt, "rt_err_not_vec") or
-                                                            (
-                                                                al_equal(tgt, "rt_err_str_big") or
-                                                                (
-                                                                    al_equal(tgt, "rt_err_str_big_val") or
-                                                                    (
-                                                                        al_equal(tgt, "rt_err_arity") or
-                                                                        (
-                                                                            al_equal(tgt, "rt_err_notfn") or
-                                                                            (
-                                                                                al_equal(tgt, "rt_err_type") or
-                                                                                (
-                                                                                    al_equal(tgt, "rt_err_type_val") or
-                                                                                    (
-                                                                                        al_equal(tgt, "rt_err_match_arity") or
-                                                                                        (
-                                                                                            al_equal(tgt, "rt_err_match_fail") or
-                                                                                            (
-                                                                                                al_equal(tgt, "rt_err_i64raw_ovf") or
-                                                                                                (
-                                                                                                    al_equal(tgt, "rt_err_catch_depth") or
-                                                                                                    (
-                                                                                                        al_equal(tgt, "rt_err_not_map") or
-                                                                                                        (
-                                                                                                            al_equal(tgt, "rt_err_not_slice") or
-                                                                                                            (
-                                                                                                                al_equal(tgt, "rt_err_depth") or
-                                                                                                                (
-                                                                                                                    al_equal(tgt, "rt_err_i32_rng") or
-                                                                                                                    (
-                                                                                                                        al_equal(tgt, "rt_err_u8_rng") or
-                                                                                                                        (
-                                                                                                                            al_equal(tgt, "rt_err_f32add_len") or
-                                                                                                                            (
-                                                                                                                                al_equal(tgt, "rt_err_i32add_len") or
-                                                                                                                                (
-                                                                                                                                    al_equal(tgt, "rt_err_nul") or
-                                                                                                                                    (
-                                                                                                                                        al_equal(tgt, "rt_err_io") or
-                                                                                                                                        (al_equal(tgt, "rt_err_f64_int") or al_equal(tgt, "rt_err_arena_depth"))
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+                xa_set_has(
+                    tgt,
+                    " rt_prim_oob rt_prim_oob_val rt_div_zero rt_gc_oom rt_sb_stack_err rt_sandbox_fuel_err rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_str_big rt_err_str_big_val rt_err_arity rt_err_notfn rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_i64raw_ovf rt_err_catch_depth rt_err_not_map rt_err_not_slice rt_err_depth rt_err_i32_rng rt_err_u8_rng rt_err_f32add_len rt_err_i32add_len rt_err_nul rt_err_io rt_err_f64_int rt_err_arena_depth "
                 )
+                if al_truthy(string_eq_at(tgt, 0, "rt_"))
+                else None
             )
+            if (al_len(tgt) >= 9)
+            else None
         )
+        if stringp(tgt)
+        else None
     )
 
 # Stage-0 tail-recursive CFG deadness proof for non-pointer-proven `d` (treats strictly 0-arg noreturn runtime

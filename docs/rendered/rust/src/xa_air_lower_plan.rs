@@ -687,49 +687,22 @@ pub fn xa_air_l_step_cond_clause(cls: Val, env: Val, in_tail: Val, want_mv: Val,
 
 /// Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
 pub fn xa_air_l_ffi_inline_p(rt_name: Val) -> Val {
-    (
-        (rt_name == "rt_ffi_ptr_add") ||
-        (
-            (rt_name == "rt_ffi_read_i64") ||
-            (
-                (rt_name == "rt_ffi_read_i64_fx") ||
-                (
-                    (rt_name == "rt_ffi_read_u64") ||
-                    (
-                        (rt_name == "rt_ffi_write_i64") ||
-                        (
-                            (rt_name == "rt_ffi_read_i32") ||
-                            (
-                                (rt_name == "rt_ffi_read_u32") ||
-                                (
-                                    (rt_name == "rt_ffi_write_i32") ||
-                                    (
-                                        (rt_name == "rt_ffi_read_u16") ||
-                                        (
-                                            (rt_name == "rt_ffi_write_u16") ||
-                                            (
-                                                (rt_name == "rt_ffi_read_u8") ||
-                                                (
-                                                    (rt_name == "rt_ffi_write_u8") ||
-                                                    (
-                                                        (rt_name == "rt_ffi_read_u32_be") ||
-                                                        (
-                                                            (rt_name == "rt_ffi_write_u32_be") ||
-                                                            ((rt_name == "rt_ffi_read_u64_be") || (rt_name == "rt_ffi_write_u64_be"))
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(rt_name) {
+        if (rt_name.len() >= 14) {
+            if al_truthy(&(string_eq_at(rt_name, 0, "rt_ffi_"))) {
+                xa_set_has(
+                    rt_name,
+                    " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
@@ -1645,67 +1618,22 @@ fn xa_air_l_finish_args_raw(tag: Val, data: Val, vnames: Val, kstk: Val, st: Val
 /// True when `rt-name` is a provably non-allocating `ext-bytes` or `mut-bytes` runtime leaf eligible for `(attr nogc t)`.
 // local
 fn xa_air_l_ext_bytes_nogc_rt_p(rt_name: Val) -> Val {
-    (
-        (rt_name == "rt_ext_bytes_len") ||
-        (
-            (rt_name == "rt_ext_bytes_u8_at") ||
-            (
-                (rt_name == "rt_ext_bytes_u16_at") ||
-                (
-                    (rt_name == "rt_ext_bytes_u32_at") ||
-                    (
-                        (rt_name == "rt_ext_bytes_eq") ||
-                        (
-                            (rt_name == "rt_ext_bytes_eq_str_at") ||
-                            (
-                                (rt_name == "rt_ext_bytes_cmp_str_range") ||
-                                (
-                                    (rt_name == "rt_ext_bytes_crc32c") ||
-                                    (
-                                        (rt_name == "rt_mut_bytes_len") ||
-                                        (
-                                            (rt_name == "rt_mut_bytes_u8_at") ||
-                                            (
-                                                (rt_name == "rt_mut_bytes_u16_at") ||
-                                                (
-                                                    (rt_name == "rt_mut_bytes_u32_at") ||
-                                                    (
-                                                        (rt_name == "rt_mut_bytes_set_u8") ||
-                                                        (
-                                                            (rt_name == "rt_mut_bytes_set_u16") ||
-                                                            (
-                                                                (rt_name == "rt_mut_bytes_set_u32") ||
-                                                                (
-                                                                    (rt_name == "rt_mut_bytes_set_i64") ||
-                                                                    (
-                                                                        (rt_name == "rt_mut_bytes_fill") ||
-                                                                        (
-                                                                            (rt_name == "rt_mut_bytes_copy_from") ||
-                                                                            (
-                                                                                (rt_name == "rt_mut_bytes_swizzle4") ||
-                                                                                (
-                                                                                    (rt_name == "rt_mut_bytes_color_conv") ||
-                                                                                    ((rt_name == "rt_mut_bytes_png_unfilter") || (rt_name == "rt_mut_bytes_yuv420_to_rgba"))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
+    if stringp(rt_name) {
+        if (rt_name.len() >= 15) {
+            if al_truthy(&(al_or(string_eq_at(rt_name, 0, "rt_ext_bytes_"), || string_eq_at(rt_name, 0, "rt_mut_bytes_")))) {
+                xa_set_has(
+                    rt_name,
+                    " rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at rt_mut_bytes_set_u8 rt_mut_bytes_set_u16 rt_mut_bytes_set_u32 rt_mut_bytes_set_i64 rt_mut_bytes_fill rt_mut_bytes_copy_from rt_mut_bytes_swizzle4 rt_mut_bytes_color_conv rt_mut_bytes_png_unfilter rt_mut_bytes_yuv420_to_rgba "
                 )
-            )
-        )
-    )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.

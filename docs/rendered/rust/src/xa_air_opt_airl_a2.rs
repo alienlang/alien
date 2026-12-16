@@ -1528,12 +1528,22 @@ pub fn xa_air_opt_l_sbpos_xfer_insts(insts: Val, i: Val, n: Val, sb: Val, pos_m:
             al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
             let rtn = xa_air_v_op_arg1(head(args)).to_string();
             let nz1 = xa_air_opt_l_sbpos_rt_nz_args(rtn, args, zero_m, nz_v);
-            if al_truthy(&(xa_air_opt_l_sbpos_rt_gated_p(rtn))) {
-                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, true, pos_m, pos_v, nz1, fix_v_2, int_v_2, bg_v, sb_loads, sb_eq2s, zero_m)
-            } else if al_truthy(&(xa_air_opt_l_sbpos_rt_pure_p(rtn))) {
-                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz1, fix_v_2, int_v_2, bg_v, sb_loads, sb_eq2s, zero_m)
+            let int_v1 = if (((rtn == "rt_add2") || (rtn == "rt_sub2") || (rtn == "rt_mul2")) &&
+                    (xa_list_len(args) == 3) &&
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+                    al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) &&
+                    al_truthy(&(xa_air_opt_l_sbpos_set_has_p(int_v_2, xa_air_v_op_arg1(nth(1, args))))) &&
+                    al_truthy(&(xa_air_opt_l_sbpos_set_has_p(int_v_2, xa_air_v_op_arg1(nth(2, args)))))) {
+                xa_air_opt_l_sbpos_set_put(int_v_2, d0)
             } else {
-                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz1, fix_v_2, int_v_2, bg_v, HashMap::new(), HashMap::new(), zero_m)
+                int_v_2
+            };
+            if al_truthy(&(xa_air_opt_l_sbpos_rt_gated_p(rtn))) {
+                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, true, pos_m, pos_v, nz1, fix_v_2, int_v1, bg_v, sb_loads, sb_eq2s, zero_m)
+            } else if al_truthy(&(xa_air_opt_l_sbpos_rt_pure_p(rtn))) {
+                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz1, fix_v_2, int_v1, bg_v, sb_loads, sb_eq2s, zero_m)
+            } else {
+                xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, None, pos_m, pos_v, nz1, fix_v_2, int_v1, bg_v, HashMap::new(), HashMap::new(), zero_m)
             }
         } else if ((!d0.is_none()) && al_truthy(&(xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs)))) {
             xa_air_opt_l_sbpos_xfer_insts(insts, al_wrap((i + 1)), n, sb, pos_m, pos_v, nz_v, fix_v_2, int_v_2, bg_v, map_put(sb_loads, d0, true), sb_eq2s, zero_m)

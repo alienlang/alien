@@ -2279,13 +2279,9 @@
 
 ;; Exact software helpers neither allocate nor use the moving heap.
 (def- xa-be-x64-fpx-soft-nogc-p (nm)
-  (or (equal nm "rt_fma_soft_f64") (equal nm "rt_fma_soft_f32")
-      (equal nm "rt_fmsub_soft_f64") (equal nm "rt_fmsub_soft_f32")
-      (equal nm "rt_fma_soft_v2f64") (equal nm "rt_fma_soft_v4f32")
-      (equal nm "rt_f16_to_f32") (equal nm "rt_f32_to_f16")
-      (equal nm "rt_f16_widen_v") (equal nm "rt_f16_narrow_v")
-      (equal nm "rt_soft_f64_floor") (equal nm "rt_soft_f64_ceil")
-      (equal nm "rt_soft_f64_trunc") (equal nm "rt_soft_f64_round")))
+  (and (stringp nm) (fx>= (len nm) 13) (fx= (char-code-at nm 0) 114)
+       (xa-set-has nm
+         " rt_fma_soft_f64 rt_fma_soft_f32 rt_fmsub_soft_f64 rt_fmsub_soft_f32 rt_fma_soft_v2f64 rt_fma_soft_v4f32 rt_f16_to_f32 rt_f32_to_f16 rt_f16_widen_v rt_f16_narrow_v rt_soft_f64_floor rt_soft_f64_ceil rt_soft_f64_trunc rt_soft_f64_round ")))
 
 ;; Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow
 ;; consumer (`bswap32`, `mov-rr32`, `and` mask, or dead-dst 32-bit SIB store): returns 'drop2 (drop `145` and the

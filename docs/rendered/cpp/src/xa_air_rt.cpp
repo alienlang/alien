@@ -4172,27 +4172,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Lowers the conversion, unary, ALU, comparison, select and fma expression ops of xa-air-rt-step-expr.
 // local
 [[nodiscard]] AlVal xa_air_rt_step_expr_alu(auto hd, auto form, auto kstk, auto st) {
-  if (al_equal(hd, "val->i64") ||
-    al_equal(hd, "i64->val") ||
-    al_equal(hd, "ptr->i64") ||
-    al_equal(hd, "i64->ptr") ||
-    al_equal(hd, "fix-word") ||
-    al_equal(hd, "neg") ||
-    al_equal(hd, "not") ||
-    al_equal(hd, "fsqrt") ||
-    al_equal(hd, "ffloor") ||
-    al_equal(hd, "fceil") ||
-    al_equal(hd, "ftrunc") ||
-    al_equal(hd, "i64->f64") ||
-    al_equal(hd, "f64->i64") ||
-    al_equal(hd, "f32->f64") ||
-    al_equal(hd, "f64->f32") ||
-    al_equal(hd, "popcnt") ||
-    al_equal(hd, "popcnt-swar") ||
-    al_equal(hd, "clz") ||
-    al_equal(hd, "ctz") ||
-    al_equal(hd, "bswap32") ||
-    al_equal(hd, "bswap64")) {
+  if (al_truthy(xa_set_has(
+    hd,
+    " val->i64 i64->val ptr->i64 i64->ptr fix-word neg not fsqrt ffloor fceil ftrunc i64->f64 f64->i64 f32->f64 f64->f32 popcnt popcnt-swar clz ctz bswap32 bswap64 "
+  ))) {
     return xa_air_rt_eval_args(
       al_sym("unop"),
       hd,

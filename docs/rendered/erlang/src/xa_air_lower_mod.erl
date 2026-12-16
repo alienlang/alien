@@ -4442,27 +4442,10 @@ xa_air_l_rcc_known_f64_p(E, Fpar, FnSigs) ->
                     false -> case al_truthy(xa_sb_has_p(Hn, FnSigs)) of
                         true -> Rg = al_nth(3, xa_sb_get_val(Hn, FnSigs)),
                         ((is_list(Rg) andalso Rg =/= []) andalso al_null(al_cdr(Rg)) andalso (al_car(Rg) =:= "f64"));
-                        false -> ((Hn =:= "f64-fma") orelse
-                            (Hn =:= "f32-fma") orelse
-                            (Hn =:= "f64+") orelse
-                            (Hn =:= "f64-") orelse
-                            (Hn =:= "f64*") orelse
-                            (Hn =:= "f64/") orelse
-                            (Hn =:= "f64sqrt") orelse
-                            (Hn =:= "f64-floor") orelse
-                            (Hn =:= "f64-ceil") orelse
-                            (Hn =:= "f64-trunc") orelse
-                            (Hn =:= "f64") orelse
-                            (Hn =:= "f64-vec-ref") orelse
-                            (Hn =:= "f32-vec-ref") orelse
-                            (Hn =:= "f64-vec-dot") orelse
-                            (Hn =:= "ffi-read-f64") orelse
-                            (Hn =:= "ffi-read-f32") orelse
-                            (Hn =:= "ffi-f64-dot-ptr") orelse
-                            (Hn =:= "f32-vec-dot") orelse
-                            (Hn =:= "f32-vec-dot-at") orelse
-                            (Hn =:= "ext-bytes-f32-dot-at") orelse
-                            (Hn =:= "ext-bytes-f32-l2-at"))
+                        false -> xa_set_has(
+                            Hn,
+                            " f64-fma f32-fma f64+ f64- f64* f64/ f64sqrt f64-floor f64-ceil f64-trunc f64 f64-vec-ref f32-vec-ref f64-vec-dot ffi-read-f64 ffi-read-f32 ffi-f64-dot-ptr f32-vec-dot f32-vec-dot-at ext-bytes-f32-dot-at ext-bytes-f32-l2-at "
+                        )
                     end
                 end
             end

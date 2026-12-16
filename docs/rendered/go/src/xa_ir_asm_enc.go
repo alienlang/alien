@@ -4606,22 +4606,10 @@ func xaStreamResolveLoop(revacc any, tbl any, out any) any {
 // Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
 // initialized records, or members of a range traversed through start/end labels.
 func xaRtBssBufferP(lbl any) any {
-	return (alEqual(lbl, "rt_actor_buckets") ||
-		alEqual(lbl, "rt_pool_l0_inline_job") ||
-		alEqual(lbl, "rt_pool_l1_inline_job") ||
-		alEqual(lbl, "rt_peer_buckets") ||
-		alEqual(lbl, "rt_conn_pend") ||
-		alEqual(lbl, "rt_hs_slots") ||
-		alEqual(lbl, "rt_unix_fd_tab") ||
-		alEqual(lbl, "rt_shm_tab") ||
-		alEqual(lbl, "rt_proc_tab") ||
-		alEqual(lbl, "rt_mmap_tab") ||
-		alEqual(lbl, "rt_uring_tab") ||
-		alEqual(lbl, "rt_pal_futex_table") ||
-		alEqual(lbl, "rt_lib_init_errbuf") ||
-		alEqual(lbl, "rt_lib_pool_thr") ||
-		alEqual(lbl, "rt_slab_pool") ||
-		alEqual(lbl, "xa_qs_cells"))
+	return xaSetHas(
+		lbl,
+		" rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_pool_thr rt_slab_pool xa_qs_cells ",
+	)
 }
 
 // Recognize an optional alignment before the next object in either target's data IR.

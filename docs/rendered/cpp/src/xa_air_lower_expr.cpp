@@ -1737,23 +1737,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(bn, "i32-vec-simd-batch") ||
     al_equal(bn, "i32-vec-cms3-add")) {
     return "i32-vec";
-  } else if (al_equal(bn, "u8-vec-blit-2d") ||
-    al_equal(bn, "u8-vec-copy") ||
-    al_equal(bn, "u8-vec-byte-op") ||
-    al_equal(bn, "u8-vec-lut256") ||
-    al_equal(bn, "u8-vec-swizzle4") ||
-    al_equal(bn, "u8-vec-deinterleave") ||
-    al_equal(bn, "u8-vec-interleave") ||
-    al_equal(bn, "u8-vec-macc-u8") ||
-    al_equal(bn, "u8-vec-resample-v16") ||
-    al_equal(bn, "u8-vec-png-unfilter-row") ||
-    al_equal(bn, "u8-vec-vp8-lpf") ||
-    al_equal(bn, "secret-slot-aead-seal-into") ||
-    al_equal(bn, "secret-slot-aead-open-into") ||
-    al_equal(bn, "secret-slot-aes128-ecb-into") ||
-    al_equal(bn, "secret-slot-aes256-ecb-into") ||
-    al_equal(bn, "secret-slot-quic-1rtt-seal-into") ||
-    al_equal(bn, "secret-slot-quic-1rtt-open-into")) {
+  } else if (al_truthy(xa_set_has(
+    bn,
+    " u8-vec-blit-2d u8-vec-copy u8-vec-byte-op u8-vec-lut256 u8-vec-swizzle4 u8-vec-deinterleave u8-vec-interleave u8-vec-macc-u8 u8-vec-resample-v16 u8-vec-png-unfilter-row u8-vec-vp8-lpf secret-slot-aead-seal-into secret-slot-aead-open-into secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into secret-slot-quic-1rtt-seal-into secret-slot-quic-1rtt-open-into "
+  ))) {
     return "u8-vec";
   } else if (al_equal(bn, "i64-vec-ntt") ||
     al_equal(bn, "i64-vec-pqmul") ||
@@ -1775,21 +1762,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (xa_air_l_ro_upd_idx(bn, argc) >= int64_t{0}) {
     return xa_air_l_ro_upd_idx(bn, argc);
   } else if ((argc == int64_t{3}) &&
-    (al_equal(bn, "put") ||
-      al_equal(bn, "vec-set") ||
-      al_equal(bn, "i64-vec-set") ||
-      al_equal(bn, "f64-vec-set") ||
-      al_equal(bn, "f32-vec-set") ||
-      al_equal(bn, "i32-vec-set") ||
-      al_equal(bn, "u8-vec-set") ||
-      al_equal(bn, "u8-vec-set-u16") ||
-      al_equal(bn, "u8-vec-set-u32") ||
-      al_equal(bn, "u8-vec-set-u56") ||
-      al_equal(bn, "u8-vec-copy-str") ||
-      al_equal(bn, "map-put") ||
-      al_equal(bn, "ffi-read-f64-vec-into!") ||
-      al_equal(bn, "ffi-read-bytes-into!") ||
-      al_equal(bn, "ffi-read-i32-vec-into!"))) {
+    al_truthy(xa_set_has(
+      bn,
+      " put vec-set i64-vec-set f64-vec-set f32-vec-set i32-vec-set u8-vec-set u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56 u8-vec-copy-str map-put ffi-read-f64-vec-into! ffi-read-bytes-into! ffi-read-i32-vec-into! "
+    ))) {
     return int64_t{0};
   } else if ((argc == int64_t{4}) && al_equal(bn, "u8-vec-fill")) {
     return int64_t{0};
@@ -5130,9 +5106,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (!(al_truthy(xa_air_l_s1_mentions_p(al_list(al_tail(pc)), al_sym(fname)))))) {
       return nullptr;
     } else {
-      return al_cons(al_list(xa_air_l_s1_wrap(al_reverse(gs), al_list(al_sym("__xa_self_hdr"), al_tail(pc)))), al_list(
+      const auto pt = xa_air_l_s1_part_guards(fname, names, gs, al_tail(pc));
+      const auto igs = al_if(al_is_null(al_head(pt)), [&]() { return gs; }, [&]() { return al_head(pt); });
+      const auto vgs = al_if(al_is_null(al_head(pt)), [&]() { return nullptr; }, [&]() { return al_tail(pt); });
+      const auto imask = al_if(al_is_null(al_head(pt)), [&]() { return gmask; }, [&]() { return xa_air_l_s1_mask(names, igs, nullptr); });
+      const auto inner = xa_air_l_s1_wrap(al_reverse(vgs), al_tail(pc));
+      return al_cons(al_list(xa_air_l_s1_wrap(al_reverse(igs), al_list(al_sym("__xa_self_hdr"), inner))), al_list(
         al_sym("self1"),
-        gmask,
+        imask,
         names,
         ptys,
         xa_air_l_s1_col(params, int64_t{2}, nullptr),

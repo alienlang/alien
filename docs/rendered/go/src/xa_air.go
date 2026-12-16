@@ -4585,207 +4585,25 @@ func xaAirLIdentData(pfx any, kind any, src any, payload any, st any) any {
 // Classify portable non-allocating FFI runtime helpers shared by x86-64, AArch64, and wasm32 call.rt sites so they
 // omit safepoint flags and avoid forcing counted GC frames.
 func xaAirFfiNogcP(nm any) any {
-	return alOr(
-		alEqual(nm, "rt_ffi_find_json_special"),
+	return alAnd(
+		stringp(nm),
 		func() any {
-			return alOr(
-				alEqual(nm, "rt_ffi_skip_json_ws"),
+			return alAnd(
+				(alLen(nm) >= 13),
 				func() any {
-					return alOr(
-						alEqual(nm, "rt_ffi_span_eq"),
+					return alAnd(
+						(alAt(nm, 0) == 114),
 						func() any {
-							return alOr(
-								alEqual(nm, "rt_ffi_memeq"),
+							return alAnd(
+								(alAt(nm, 3) == 102),
 								func() any {
 									return alOr(
-										alEqual(nm, "rt_ffi_copy_at"),
+										xaSetHas(
+											nm,
+											" rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_write_i64 rt_ffi_write_f64 rt_ffi_write_f32 rt_ffi_read_f64_u rt_ffi_read_f32_u rt_ffi_write_f64_u rt_ffi_write_f32_u rt_ffi_err_int_ovf rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_write_u64_be rt_ffi_f64_dot_ptr_u rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec ",
+										),
 										func() any {
-											return alOr(
-												alEqual(nm, "rt_ffi_memcpy"),
-												func() any {
-													return alOr(
-														alEqual(nm, "rt_ffi_memset"),
-														func() any {
-															return alOr(
-																alEqual(nm, "rt_ffi_read_u8"),
-																func() any {
-																	return alOr(
-																		alEqual(nm, "rt_ffi_write_u8"),
-																		func() any {
-																			return alOr(
-																				alEqual(nm, "rt_ffi_read_i64_fx"),
-																				func() any {
-																					return alOr(
-																						alEqual(nm, "rt_ffi_read_i32"),
-																						func() any {
-																							return alOr(
-																								alEqual(nm, "rt_ffi_read_u32"),
-																								func() any {
-																									return alOr(
-																										alEqual(nm, "rt_ffi_write_i32"),
-																										func() any {
-																											return alOr(
-																												alEqual(nm, "rt_ffi_read_u16"),
-																												func() any {
-																													return alOr(
-																														alEqual(nm, "rt_ffi_write_u16"),
-																														func() any {
-																															return alOr(
-																																alEqual(nm, "rt_ffi_write_i64"),
-																																func() any {
-																																	return alOr(
-																																		alEqual(nm, "rt_ffi_write_f64"),
-																																		func() any {
-																																			return alOr(
-																																				alEqual(nm, "rt_ffi_write_f32"),
-																																				func() any {
-																																					return alOr(
-																																						alEqual(nm, "rt_ffi_read_f64_u"),
-																																						func() any {
-																																							return alOr(
-																																								alEqual(nm, "rt_ffi_read_f32_u"),
-																																								func() any {
-																																									return alOr(
-																																										alEqual(nm, "rt_ffi_write_f64_u"),
-																																										func() any {
-																																											return alOr(
-																																												alEqual(nm, "rt_ffi_write_f32_u"),
-																																												func() any {
-																																													return alOr(
-																																														alEqual(nm, "rt_ffi_err_int_ovf"),
-																																														func() any {
-																																															return alOr(
-																																																alEqual(nm, "rt_ffi_read_u32_be"),
-																																																func() any {
-																																																	return alOr(
-																																																		alEqual(nm, "rt_ffi_write_u32_be"),
-																																																		func() any {
-																																																			return alOr(
-																																																				alEqual(nm, "rt_ffi_write_u64_be"),
-																																																				func() any {
-																																																					return alOr(
-																																																						alEqual(nm, "rt_ffi_f64_dot_ptr_u"),
-																																																						func() any {
-																																																							return alOr(
-																																																								alEqual(nm, "rt_ffi_scan_copy_json_str"),
-																																																								func() any {
-																																																									return alOr(
-																																																										alEqual(nm, "rt_ffi_parse_i64_to"),
-																																																										func() any {
-																																																											return alOr(
-																																																												alEqual(nm, "rt_ffi_parse_f64_to"),
-																																																												func() any {
-																																																													return alOr(
-																																																														alEqual(nm, "rt_ffi_read_leb128_to"),
-																																																														func() any {
-																																																															return alOr(
-																																																																alEqual(nm, "rt_ffi_read_zigzag_to"),
-																																																																func() any {
-																																																																	return alOr(
-																																																																		alEqual(nm, "rt_ffi_read_zigzag_array"),
-																																																																		func() any {
-																																																																			return alOr(
-																																																																				alEqual(nm, "rt_ffi_write_leb128"),
-																																																																				func() any {
-																																																																					return alOr(
-																																																																						alEqual(nm, "rt_ffi_write_zigzag"),
-																																																																						func() any {
-																																																																							return alOr(
-																																																																								alEqual(nm, "rt_ffi_write_zigzag_from"),
-																																																																								func() any {
-																																																																									return alOr(
-																																																																										alEqual(nm, "rt_ffi_write_zigzag_array"),
-																																																																										func() any {
-																																																																											return alOr(
-																																																																												alEqual(nm, "rt_ffi_write_bytes"),
-																																																																												func() any {
-																																																																													return alOr(
-																																																																														alEqual(nm, "rt_ffi_write_i64_dec"),
-																																																																														func() any {
-																																																																															return alOr(
-																																																																																alEqual(nm, "rt_ffi_crc32"),
-																																																																																func() any {
-																																																																																	return alOr(
-																																																																																		alEqual(nm, "rt_ffi_crc32c"),
-																																																																																		func() any {
-																																																																																			return alOr(
-																																																																																				alEqual(nm, "rt_ffi_find_byte"),
-																																																																																				func() any {
-																																																																																					return alOr(alEqual(nm, "rt_ffi_write_i32_vec"), func() any { return xaWordRtZcFfiP(nm) })
-																																																																																				},
-																																																																																			)
-																																																																																		},
-																																																																																	)
-																																																																																},
-																																																																															)
-																																																																														},
-																																																																													)
-																																																																												},
-																																																																											)
-																																																																										},
-																																																																									)
-																																																																								},
-																																																																							)
-																																																																						},
-																																																																					)
-																																																																				},
-																																																																			)
-																																																																		},
-																																																																	)
-																																																																},
-																																																															)
-																																																														},
-																																																													)
-																																																												},
-																																																											)
-																																																										},
-																																																									)
-																																																								},
-																																																							)
-																																																						},
-																																																					)
-																																																				},
-																																																			)
-																																																		},
-																																																	)
-																																																},
-																																															)
-																																														},
-																																													)
-																																												},
-																																											)
-																																										},
-																																									)
-																																								},
-																																							)
-																																						},
-																																					)
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
+											return xaWordRtZcFfiP(nm)
 										},
 									)
 								},

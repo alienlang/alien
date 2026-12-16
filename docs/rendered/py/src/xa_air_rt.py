@@ -2209,27 +2209,10 @@ def xa_air_rt_step_expr(form, kstk, st):
 # Lowers the conversion, unary, ALU, comparison, select and fma expression ops of xa-air-rt-step-expr.
 # local
 def xa_air_rt_step_expr_alu(hd, form, kstk, st):
-    if (al_equal(hd, "val->i64") or
-        al_equal(hd, "i64->val") or
-        al_equal(hd, "ptr->i64") or
-        al_equal(hd, "i64->ptr") or
-        al_equal(hd, "fix-word") or
-        al_equal(hd, "neg") or
-        al_equal(hd, "not") or
-        al_equal(hd, "fsqrt") or
-        al_equal(hd, "ffloor") or
-        al_equal(hd, "fceil") or
-        al_equal(hd, "ftrunc") or
-        al_equal(hd, "i64->f64") or
-        al_equal(hd, "f64->i64") or
-        al_equal(hd, "f32->f64") or
-        al_equal(hd, "f64->f32") or
-        al_equal(hd, "popcnt") or
-        al_equal(hd, "popcnt-swar") or
-        al_equal(hd, "clz") or
-        al_equal(hd, "ctz") or
-        al_equal(hd, "bswap32") or
-        al_equal(hd, "bswap64")):
+    if al_truthy(xa_set_has(
+        hd,
+        " val->i64 i64->val ptr->i64 i64->ptr fix-word neg not fsqrt ffloor fceil ftrunc i64->f64 f64->i64 f32->f64 f64->f32 popcnt popcnt-swar clz ctz bswap32 bswap64 "
+    )):
         return xa_air_rt_eval_args(sym("unop"), hd, [nth(1, form)], None, kstk, st)
     elif al_equal(hd, "f64->bits"):
         return xa_air_rt_eval_args(sym("ty-unop"), cons("l.bitcast", "i64"), [nth(1, form)], None, kstk, st)

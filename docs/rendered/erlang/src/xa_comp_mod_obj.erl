@@ -3987,9 +3987,13 @@ xa_obj_prep_lmod_fpc(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contrac
             false -> Hmod2
         end
     end,
-    Hmod3 = case (O2Real =:= size) of
-        true -> xa_obj_add_fn_attr_mod(Hmod2b, "opt-size");
+    Hmod2c = case ((is_list(Exps) andalso Exps =/= []) andalso (not al_truthy(xa_tgt_wasm_p(Td)))) of
+        true -> xa_obj_add_fn_attr_mod(Hmod2b, "ffi-lib");
         false -> Hmod2b
+    end,
+    Hmod3 = case (O2Real =:= size) of
+        true -> xa_obj_add_fn_attr_mod(Hmod2c, "opt-size");
+        false -> Hmod2c
     end,
     Hmod4 = case al_truthy(O0P) of
         true ->

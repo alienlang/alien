@@ -1588,6 +1588,18 @@ fun xaAirOptLSbposXferInsts(insts: Any?, i: Any?, n: Any?, sb: Any?, posM: Any?,
             (d0 != null && op == "call.rt" && pairp(args) && xaAirVOpTag(args.first) == "imm-sym") -> {
                 val rtn = xaAirVOpArg1(args.first).toString()
                 val nz1 = xaAirOptLSbposRtNzArgs(rtn, args, zeroM, nzV)
+                val intV1 = run {
+                    if ((rtn == "rt_add2" || rtn == "rt_sub2" || rtn == "rt_mul2") &&
+                        xaListLen(args) == 3L &&
+                        xaAirVOpTag(nth(1L, args)) == "var" &&
+                        xaAirVOpTag(nth(2L, args)) == "var" &&
+                        (xaAirOptLSbposSetHasP(intV_2, xaAirVOpArg1(nth(1L, args)))) != null &&
+                        (xaAirOptLSbposSetHasP(intV_2, xaAirVOpArg1(nth(2L, args)))) != null) {
+                        xaAirOptLSbposSetPut(intV_2, d0)
+                    } else {
+                        intV_2
+                    }
+                }
                 when {
                     xaAirOptLSbposRtGatedP(rtn) != null -> {
                         return xaAirOptLSbposXferInsts(
@@ -1599,7 +1611,7 @@ fun xaAirOptLSbposXferInsts(insts: Any?, i: Any?, n: Any?, sb: Any?, posM: Any?,
                             posV,
                             nz1,
                             fixV_2,
-                            intV_2,
+                            intV1,
                             bgV,
                             sbLoads,
                             sbEq2s,
@@ -1616,7 +1628,7 @@ fun xaAirOptLSbposXferInsts(insts: Any?, i: Any?, n: Any?, sb: Any?, posM: Any?,
                             posV,
                             nz1,
                             fixV_2,
-                            intV_2,
+                            intV1,
                             bgV,
                             sbLoads,
                             sbEq2s,
@@ -1633,7 +1645,7 @@ fun xaAirOptLSbposXferInsts(insts: Any?, i: Any?, n: Any?, sb: Any?, posM: Any?,
                             posV,
                             nz1,
                             fixV_2,
-                            intV_2,
+                            intV1,
                             bgV,
                             emptyMap(),
                             emptyMap(),

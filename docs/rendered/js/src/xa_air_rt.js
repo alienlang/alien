@@ -2611,27 +2611,10 @@ function xaAirRtStepExpr(form, kstk, st) {
 /** Lowers the conversion, unary, ALU, comparison, select and fma expression ops of xa-air-rt-step-expr. */
 // local
 function xaAirRtStepExprAlu(hd, form, kstk, st) {
-  if ((al_equal(hd, "val->i64") ||
-    al_equal(hd, "i64->val") ||
-    al_equal(hd, "ptr->i64") ||
-    al_equal(hd, "i64->ptr") ||
-    al_equal(hd, "fix-word") ||
-    al_equal(hd, "neg") ||
-    al_equal(hd, "not") ||
-    al_equal(hd, "fsqrt") ||
-    al_equal(hd, "ffloor") ||
-    al_equal(hd, "fceil") ||
-    al_equal(hd, "ftrunc") ||
-    al_equal(hd, "i64->f64") ||
-    al_equal(hd, "f64->i64") ||
-    al_equal(hd, "f32->f64") ||
-    al_equal(hd, "f64->f32") ||
-    al_equal(hd, "popcnt") ||
-    al_equal(hd, "popcnt-swar") ||
-    al_equal(hd, "clz") ||
-    al_equal(hd, "ctz") ||
-    al_equal(hd, "bswap32") ||
-    al_equal(hd, "bswap64"))) {
+  if (al_truthy(xaSetHas(
+    hd,
+    " val->i64 i64->val ptr->i64 i64->ptr fix-word neg not fsqrt ffloor fceil ftrunc i64->f64 f64->i64 f32->f64 f64->f32 popcnt popcnt-swar clz ctz bswap32 bswap64 "
+  ))) {
     return xaAirRtEvalArgs(sym("unop"), hd, [nth(1n, form)], null, kstk, st);
   } else if (al_equal(hd, "f64->bits")) {
     return xaAirRtEvalArgs(sym("ty-unop"), cons("l.bitcast", "i64"), [nth(1n, form)], null, kstk, st);

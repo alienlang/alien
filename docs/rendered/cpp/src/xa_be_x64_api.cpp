@@ -4517,22 +4517,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] bool xa_be_x64_pp_hbm_trap_sym_p(auto sym) {
   return (al_is_str(sym) &&
-    (al_equal(sym, "rt_err_i32_rng") ||
-      al_equal(sym, "rt_err_u8_rng") ||
-      al_equal(sym, "rt_prim_oob") ||
-      al_equal(sym, "rt_div_zero") ||
-      al_equal(sym, "rt_err_type") ||
-      al_equal(sym, "rt_err_pair") ||
-      al_equal(sym, "rt_err_not_num") ||
-      al_equal(sym, "rt_err_arity") ||
-      al_equal(sym, "rt_err_i64raw_ovf") ||
-      al_equal(sym, "rt_sb_cap_err") ||
-      al_equal(sym, "rt_sb_stack_err") ||
-      al_equal(sym, "rt_sandbox_fuel_err") ||
-      al_equal(sym, "rt_err_match_arity") ||
-      al_equal(sym, "rt_err_match_fail") ||
-      al_equal(sym, "rt_gc_oom") ||
-      al_equal(sym, "rt_err_catch_depth")));
+    (al_len(sym) >= int64_t{9}) &&
+    al_string_eq_at(sym, int64_t{0}, "rt_") &&
+    al_truthy(xa_set_has(
+      sym,
+      " rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_type rt_err_pair rt_err_not_num rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_sb_stack_err rt_sandbox_fuel_err rt_err_match_arity rt_err_match_fail rt_gc_oom rt_err_catch_depth "
+    )));
 }
 
 /// True ONLY when `ins` is a verified zero-arg noreturn runtime trap call followed immediately by `op 75` (pause)

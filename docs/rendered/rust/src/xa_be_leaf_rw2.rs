@@ -53,20 +53,16 @@ pub fn xa_be_leaf_rw_arg(ins: Val, i: Val) -> Val {
     nth(i, xa_air_inst_args(ins))
 }
 
-/// True when block bn has no parameters and exactly one incoming reference, from block pb slot k (calls `refs-to`,
-/// which avoids an `order` scan for 0 or 1 distinct predecessor block while still scanning that predecessor's
-/// terminator and matching edges, and scans `order` on multi-pred joins).
+/// True when block bn has no parameters and exactly one incoming reference, from block pb slot k: O(1) fast-reject
+/// via `pc[bn] == 1` and `preds[bn][pb]` so multi-pred blocks never invoke `refs-to`'s O(V) `order` scan; when
+/// `pc[bn] == 1`, scans only pb's terminator to verify slot k.
 pub fn xa_be_leaf_rw_single_entry_p(ref_: Val, bn: Val, pb: Val, k: Val) -> Val {
-    let b = xa_be_leaf_rw_blk(ref_, bn);
-    let rs = xa_be_leaf_rw_refs_to(ref_, bn);
-    if al_truthy(&(b)) {
-        (
-            xa_be_leaf_rb_params(b).is_none() &&
-            (pairp(rs) && (tail(rs).is_none() && ((nth(0, head(rs)) == pb) && (nth(1, head(rs)) == k))))
-        )
-    } else {
-        None
-    }
+    let pc = ref_.get("pc");
+    let b = (if (pc.contains_key(bn) && (pc.get(bn) == 1)) { xa_be_leaf_rw_blk(ref_, bn) } else { None });
+    let pr = (if (al_truthy(&(b)) && xa_be_leaf_rb_params(b).is_none()) { ref_.get("preds") } else { None });
+    let pm = (if (al_truthy(&(pr)) && pr.contains_key(bn)) { pr.get(bn) } else { None });
+    let rs = (if (al_truthy(&(pm)) && pm.contains_key(pb)) { xa_be_leaf_rw_refs_to(ref_, bn) } else { None });
+    (pairp(rs) && (tail(rs).is_none() && ((nth(0, head(rs)) == pb) && (nth(1, head(rs)) == k))))
 }
 
 /// Retype parameter pn to type ty in the function parameter list and in its defining block's parameter list.

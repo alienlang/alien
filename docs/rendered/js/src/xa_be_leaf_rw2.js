@@ -83,26 +83,22 @@ function xaBeLeafRwArg(ins, i) {
 }
 
 /**
- * True when block bn has no parameters and exactly one incoming reference, from block pb slot k (calls `refs-to`,
- * which avoids an `order` scan for 0 or 1 distinct predecessor block while still scanning that predecessor's
- * terminator and matching edges, and scans `order` on multi-pred joins).
+ * True when block bn has no parameters and exactly one incoming reference, from block pb slot k: O(1) fast-reject
+ * via `pc[bn] == 1` and `preds[bn][pb]` so multi-pred blocks never invoke `refs-to`'s O(V) `order` scan; when
+ * `pc[bn] == 1`, scans only pb's terminator to verify slot k.
  */
 function xaBeLeafRwSingleEntryP(ref, bn, pb, k) {
-  const b = xaBeLeafRwBlk(ref, bn);
-  const rs = xaBeLeafRwRefsTo(ref, bn);
+  const pc = (ref.get("pc") ?? null);
+  const b = ((pc.has(bn) && ((pc.get(bn) ?? null) === 1n)) ? xaBeLeafRwBlk(ref, bn) : null);
+  const pr = ((al_truthy(b) && (xaBeLeafRbParams(b) === null)) ? (ref.get("preds") ?? null) : null);
+  const pm = ((al_truthy(pr) && pr.has(bn)) ? (pr.get(bn) ?? null) : null);
+  const rs = ((al_truthy(pm) && pm.has(pb)) ? xaBeLeafRwRefsTo(ref, bn) : null);
   return (
-    al_truthy(b)
-      ? (
-        al_bool((xaBeLeafRbParams(b) === null)) &&
-        (
-          pairp(rs) &&
-          (
-            al_bool((tail(rs) === null)) &&
-            (al_equal(nth(0n, head(rs)), pb) && al_bool((nth(1n, head(rs)) === k)))
-          )
-        )
-      )
-      : null
+    pairp(rs) &&
+    (
+      al_bool((tail(rs) === null)) &&
+      (al_equal(nth(0n, head(rs)), pb) && al_bool((nth(1n, head(rs)) === k)))
+    )
   );
 }
 

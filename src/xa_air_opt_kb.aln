@@ -445,12 +445,40 @@
                  (list x (xa-air-opt-kb-mk-ref xav (car rt) (cdr rt))
                        (xa-air-opt-kb-mk-ref xav (car rf) (cdr rf))))))))))))
 
-;; Evaluate one `l.select` arm `arm-op` under refined `x -> x-ref`, looking through `l.add`/`l.sub` of imm and 1 nested `l.select`.
+;; True when `y` is `(l.and (l.shl z 3) (* m 8))` and `x` is `(l.and z m)` with `0 < m <= 2^50`, proving `y == x << 3`.
+(def- xa-air-opt-kb-shl3-alias-p (y x valtbl blocks)
+  (let ((dx (xa-air-opt-kb-def-of (list 'var x) valtbl blocks))
+        (dy (xa-air-opt-kb-def-of (list 'var y) valtbl blocks)))
+    (if (not (and (pairp dx) (pairp dy) (equal (car dx) "l.and") (equal (car dy) "l.and")))
+      nil
+      (let* ((ax (xa-air-inst-args (cdr dx))) (ay (xa-air-inst-args (cdr dy)))
+             (zx (if (fx= (xa-list-len ax) 2) (nth 0 ax) nil)) (mx (if (fx= (xa-list-len ax) 2) (nth 1 ax) nil))
+             (sy (if (fx= (xa-list-len ay) 2) (nth 0 ay) nil)) (my (if (fx= (xa-list-len ay) 2) (nth 1 ay) nil))
+             (ds (if (and (not (null sy)) (eq (xa-air-v-op-tag sy) 'var)) (xa-air-opt-kb-def-of sy valtbl blocks) nil))
+             (as (if (and (pairp ds) (equal (car ds) "l.shl")) (xa-air-inst-args (cdr ds)) nil)))
+        (and (not (null as)) (fx= (xa-list-len as) 2) (equal (nth 0 as) zx) (equal (nth 1 as) '(imm-i 3))
+             (eq (xa-air-v-op-tag mx) 'imm-i) (eq (xa-air-v-op-tag my) 'imm-i)
+             (numberp (xa-air-v-op-arg1 mx)) (not (f64p (xa-air-v-op-arg1 mx)))
+             (> (xa-air-v-op-arg1 mx) 0) (<= (xa-air-v-op-arg1 mx) 1125899906842624)
+             (equal (xa-air-v-op-arg1 my) (* (xa-air-v-op-arg1 mx) 8)))))))
+
+;; Non-recursive 1-step unwrapper for `xa-air-opt-kb-sel-arm` (keeps Stage-0 tail-rec discipline across `l.fix.word`/`l.shl`/`l.add`).
+(def- xa-air-opt-kb-sel-leaf (arm-op x x-ref av-m fold-m valtbl blocks (depth i64))
+  (cond
+    ((eq x-ref 'empty) 'empty)
+    ((not (eq (xa-air-v-op-tag arm-op) 'var)) (xa-air-opt-kb-word arm-op av-m valtbl))
+    ((equal (xa-air-v-op-arg1 arm-op) x) x-ref)
+    ((xa-air-opt-kb-shl3-alias-p (xa-air-v-op-arg1 arm-op) x valtbl blocks) (xa-air-opt-kb-shl-c x-ref 3))
+    (t (xa-air-opt-kb-sel-arm arm-op x x-ref av-m fold-m valtbl blocks depth))))
+
+;; Evaluate one `l.select` arm `arm-op` under refined `x -> x-ref`, looking through `l.fix.word`, `l.val.bits`, `l.shl`,
+;; `l.add`/`l.sub` of imm, shifted-mask aliases, and nested `l.select` up to `depth`.
 (def- xa-air-opt-kb-sel-arm (arm-op x x-ref av-m fold-m valtbl blocks (depth i64))
   (cond
     ((eq x-ref 'empty) 'empty)
     ((not (eq (xa-air-v-op-tag arm-op) 'var)) (xa-air-opt-kb-word arm-op av-m valtbl))
     ((equal (xa-air-v-op-arg1 arm-op) x) x-ref)
+    ((xa-air-opt-kb-shl3-alias-p (xa-air-v-op-arg1 arm-op) x valtbl blocks) (xa-air-opt-kb-shl-c x-ref 3))
     (t
      (let ((yd (xa-air-opt-kb-def-of arm-op valtbl blocks))
            (aty (str (xa-air-v-val-type (xa-air-v-op-arg1 arm-op) valtbl))))
@@ -458,12 +486,25 @@
          (xa-air-opt-kb-word arm-op av-m valtbl)
          (let ((yop (car yd)) (yas (xa-air-inst-args (cdr yd))))
            (cond
-             ((and (equal aty "i64") (or (equal yop "l.add") (equal yop "l.sub")) (fx= (xa-list-len yas) 2)
-                   (or (and (eq (xa-air-v-op-tag (nth 0 yas)) 'var) (equal (xa-air-v-op-arg1 (nth 0 yas)) x)
-                            (eq (xa-air-v-op-tag (nth 1 yas)) 'imm-i))
-                       (and (equal yop "l.add") (eq (xa-air-v-op-tag (nth 1 yas)) 'var)
-                            (equal (xa-air-v-op-arg1 (nth 1 yas)) x) (eq (xa-air-v-op-tag (nth 0 yas)) 'imm-i))))
-              (xa-air-opt-kb-binop yop (nth 0 yas) (nth 1 yas) (put av-m x x-ref)))
+             ((and (fx> depth 0) (equal yop "l.fix.word") (fx= (xa-list-len yas) 1))
+              (let ((a0 (xa-air-opt-kb-sel-leaf (nth 0 yas) x x-ref av-m fold-m valtbl blocks (fx- depth 1))))
+                (cond ((or (null a0) (eq a0 'empty)) a0) (t (xa-air-opt-kb-and-c a0 -8)))))
+             ((and (fx> depth 0) (equal yop "l.val.bits") (fx= (xa-list-len yas) 1))
+              (xa-air-opt-kb-sel-arm (nth 0 yas) x x-ref av-m fold-m valtbl blocks (fx- depth 1)))
+             ((and (fx> depth 0) (equal aty "i64") (equal yop "l.shl") (fx= (xa-list-len yas) 2)
+                   (eq (xa-air-v-op-tag (nth 1 yas)) 'imm-i)
+                   (numberp (xa-air-v-op-arg1 (nth 1 yas))) (not (f64p (xa-air-v-op-arg1 (nth 1 yas))))
+                   (>= (xa-air-v-op-arg1 (nth 1 yas)) 0) (<= (xa-air-v-op-arg1 (nth 1 yas)) 3))
+              (let ((a0 (xa-air-opt-kb-sel-leaf (nth 0 yas) x x-ref av-m fold-m valtbl blocks (fx- depth 1))))
+                (cond ((or (null a0) (eq a0 'empty)) a0) (t (xa-air-opt-kb-shl-c a0 (xa-air-v-op-arg1 (nth 1 yas)))))))
+             ((and (fx> depth 0) (equal aty "i64") (or (equal yop "l.add") (equal yop "l.sub")) (fx= (xa-list-len yas) 2)
+                   (or (eq (xa-air-v-op-tag (nth 1 yas)) 'imm-i)
+                       (and (equal yop "l.add") (eq (xa-air-v-op-tag (nth 0 yas)) 'imm-i))))
+              (let* ((v0 (if (eq (xa-air-v-op-tag (nth 1 yas)) 'imm-i) (nth 0 yas) (nth 1 yas)))
+                     (a0 (xa-air-opt-kb-sel-leaf v0 x x-ref av-m fold-m valtbl blocks (fx- depth 1)))
+                     (am1 (if (and (eq (xa-air-v-op-tag v0) 'var) (not (null a0)) (not (eq a0 'empty)))
+                            (put av-m (xa-air-v-op-arg1 v0) a0) (put av-m x x-ref))))
+                (xa-air-opt-kb-binop yop (nth 0 yas) (nth 1 yas) am1)))
              ((and (fx> depth 0) (or (equal aty "i64") (equal aty "val"))
                    (equal yop "l.select") (fx= (xa-list-len yas) 3))
               (xa-air-opt-kb-sel-refine yas (put av-m x x-ref) fold-m valtbl blocks (fx- depth 1)))
@@ -503,12 +544,12 @@
     ((equal opstr "l.load") (xa-air-opt-kb-load args slen-m valtbl))
     ((and (equal opstr "call.rt") (pairp args)) (let ((rtn (xa-air-v-callee-name args))) (cond
          ((equal rtn "rt_b_i32_vec_ref") (xa-air-opt-kb-mk nil 0 -8 -17179869184 17179869176))
-         ((equal rtn "rt_b_u8_vec_ref") (xa-air-opt-kb-mk nil 0 2040 0 2040)) (t nil))))
+         ((or (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_ffi_read_u8")) (xa-air-opt-kb-mk nil 0 2040 0 2040)) (t nil))))
     ((and (equal opstr "l.select") (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
      (let ((cv (if (eq (xa-air-v-op-tag (car args)) 'var) (get fold-m (xa-air-v-op-arg1 (car args))) nil)))
        (cond ((eq cv 'true) (xa-air-opt-kb-word (nth 1 args) av-m valtbl))
          ((eq cv 'false) (xa-air-opt-kb-word (nth 2 args) av-m valtbl))
-         (t (xa-air-opt-kb-sel-refine args av-m fold-m valtbl blocks 1))))) (t nil)))
+         (t (xa-air-opt-kb-sel-refine args av-m fold-m valtbl blocks 5))))) (t nil)))
 
 ;; 6-arg compatibility wrapper for `xa-air-opt-kb-xfer-ex` without cross-block `l.select` condition lookup.
 (def xa-air-opt-kb-xfer (opstr args av-m fold-m slen-m valtbl)
@@ -1147,8 +1188,11 @@
                 (v (cond (imm-b a) ((eq (xa-air-v-op-tag a) 'imm-i) b) (t nil)))
                 (av0 (if (or (null v) (xa-air-opt-kb-tag-test-p insts i v)) nil (xa-air-opt-kb-near-av insts i v valtbl 6)))
                 (av (if (or (not (null av0)) (null v)) av0 (xa-air-opt-kb-def-av v valtbl blocks)))
-                (k (if (null av) nil (xa-air-opt-kb-opnd (if imm-b b a) (map)))))
-           (or (and (not (null av))
+                (k (if (null av) nil (xa-air-opt-kb-opnd (if imm-b b a) (map))))
+                (u8k (and (equal opstr "l.ule") imm-b (not (null v))
+                          (or (equal (xa-air-v-op-arg1 b) 2040) (equal (xa-air-v-op-arg1 b) 255)))))
+           (or u8k
+               (and (not (null av))
                     (not (null (if imm-b (xa-air-opt-kb-cmp opstr av k) (xa-air-opt-kb-cmp opstr k av)))))
                (and (not (null v)) (eq (xa-air-v-op-tag v) 'var)
                     (let ((sd (xa-air-opt-kb-def-of v valtbl blocks)))
@@ -2710,10 +2754,8 @@
 
 ;; True when single-dst `op` is pure and side-effect-free so an unused def can be skipped during backward `need64`.
 (def- xa-air-lo32-pure-op-p (op)
-  (or (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.and") (equal op "l.or") (equal op "l.xor")
-      (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.rotr32") (equal op "l.copy")
-      (equal op "l.select") (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc")
-      (equal op "l.not") (equal op "l.neg") (equal op "l.popcnt") (equal op "l.ctz") (equal op "l.clz")))
+  (xa-set-has op
+    " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.rotr32 l.copy l.select l.zext l.sext l.trunc l.not l.neg l.popcnt l.ctz l.clz "))
 
 ;; Mark all operands of `ins` in `used-m` and only those whose high 32 bits may be observed in `need64`.
 (def- xa-air-lo32-back-inst (ins valtbl kff-m used-m need64)

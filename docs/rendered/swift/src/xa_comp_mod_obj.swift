@@ -3154,7 +3154,8 @@ func xaObjPrepLmodFpc(_ forms: Any?, _ td: Any?, _ libP: Any?, _ pfx: Any?, _ mi
             return hmod2
         }
     }())
-    let hmod3 = (o2Real == "size" ? xaObjAddFnAttrMod(hmod2b, "opt-size") : hmod2b)
+    let hmod2c = ((pairp(exps) && !(xaTgtWasmP(td) != nil)) ? xaObjAddFnAttrMod(hmod2b, "ffi-lib") : hmod2b)
+    let hmod3 = (o2Real == "size" ? xaObjAddFnAttrMod(hmod2c, "opt-size") : hmod2c)
     let hmod4 = ({
         if o0P != nil {
             return xaAirMkMod(
