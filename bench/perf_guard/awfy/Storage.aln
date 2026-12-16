@@ -1,0 +1,54 @@
+;; Are We Fast Yet: Storage (faithful port of smarr/are-we-fast-yet)
+;; Depth-7 quadtree allocation & GC stress (leaf size 1..10 via SOM RNG), verifies 5461 nodes.
+
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1309) 13849) 65535))
+
+(def- build-tree ((depth i64) (seed i64) (cnt i64)) -> (values any i64 i64)
+  (let ((c1 (fx+ cnt 1)))
+    (if (fx= depth 1)
+      (let* ((s1 (rng-next seed))
+             (n (fx+ (fxmod s1 10) 1)))
+        (values (vec-make n nil) s1 c1))
+      (bind (a0 s1 c2) (build-tree (fx- depth 1) seed c1)
+        (bind (a1 s2 c3) (build-tree (fx- depth 1) s1 c2)
+          (bind (a2 s3 c4) (build-tree (fx- depth 1) s2 c3)
+            (bind (a3 s4 c5) (build-tree (fx- depth 1) s3 c4)
+              (values (vec a0 a1 a2 a3) s4 c5))))))))
+
+(def- run-inner ((i i64) (n i64) (ok bool)) -> bool
+  (if (fx>= i n)
+    ok
+    (bind (_tree _s cnt) (build-tree 7 74755 0)
+      (run-inner (fx+ i 1) n (and ok (fx= cnt 5461))))))
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner 0 inner t))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 7))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 1000)))
+    (let* ((_w1 (run-inner 0 inner t)) (_w2 (run-inner 0 inner t)) (_w3 (run-inner 0 inner t)))
+      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+        (let* ((s (sort-vec ts 1 outer))
+               (med (i64-vec-ref s (fx/ outer 2)))
+               (mn (i64-vec-ref s 0)))
+          (print (cat "RESULT Storage median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+          (if ok 0 1))))))

@@ -1,0 +1,59 @@
+(def- swap ((v !i32-vec) (i i64) (j i64)) -> !i32-vec
+  (let* ((tmp (i32-vec-ref v i))
+         ((v1 !i32-vec) (i32-vec-set v i (i32-vec-ref v j))))
+    (i32-vec-set v1 j tmp)))
+
+(def- permute-loop ((v !i32-vec) (n1 i64) (i i64)) -> !i32-vec
+  (if (fx< i 0)
+    v
+    (let* (((v1 !i32-vec) (swap v n1 i))
+           ((v2 !i32-vec) (permute-rec v1 n1))
+           ((v3 !i32-vec) (swap v2 n1 i)))
+      (permute-loop v3 n1 (fx- i 1)))))
+
+(def- permute-rec ((v !i32-vec) (n i64)) -> !i32-vec
+  (let* (((v1 !i32-vec) (i32-vec-set v 6 (fx+ (i32-vec-ref v 6) 1))))
+    (if (fx= n 0)
+      v1
+      (let* ((n1 (fx- n 1))
+             ((v2 !i32-vec) (permute-rec v1 n1)))
+        (permute-loop v2 n1 n1)))))
+
+(def- run-inner ((i i64) (n i64) (ok bool)) -> bool
+  (if (fx>= i n)
+    ok
+    (let* (((v0 !i32-vec) (i32-vec-make 7 0))
+           ((v !i32-vec) (permute-rec v0 6))
+           (cnt (i32-vec-ref v 6)))
+      (run-inner (fx+ i 1) n (and ok (fx= cnt 8660))))))
+
+(def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
+  (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
+    (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
+    (values v j)))
+
+(def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((key (i64-vec-ref v i)))
+      (bind (v1 j) (sort-shift v (fx- i 1) key)
+        (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
+
+(def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
+  (if (fx>= i outer)
+    (values ts ok)
+    (let* ((t0 (sys-time-ns))
+           (r (run-inner 0 inner t))
+           (t1 (sys-time-ns)))
+      (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (outer (if (fx> (len args) 1) (int (at args 1)) 7))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 1000)))
+    (let* ((_w1 (run-inner 0 inner t)) (_w2 (run-inner 0 inner t)) (_w3 (run-inner 0 inner t)))
+      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+        (let* ((s (sort-vec ts 1 outer))
+               (med (i64-vec-ref s (fx/ outer 2)))
+               (mn (i64-vec-ref s 0)))
+          (print (cat "RESULT Permute median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+          (if ok 0 1))))))

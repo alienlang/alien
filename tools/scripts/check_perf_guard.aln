@@ -29,7 +29,7 @@
 ;; Default CLI option map.
 (def- default-opts () -> any
   (map "mode" "quick" "budgets" "bench/perf_guard/budgets.json" "ratchet" nil "json-out" ""
-       "baseline" "" "check-budget-diff" "" "compare-base" "" "compare-head" ""
+       "baseline" "" "check-budget-diff" "" "compare-base" "" "compare-head" "" "awfy-dir" ""
        "strict-new" nil "strict-profile" nil "allow-unbudgeted" nil "skip-workload-check" nil
        "cpus" "" "jobs" 0 "only" "" "no-perf" nil "no-valgrind" nil "keep" nil
        "self-test" nil "heavy" nil "error" ""))
@@ -68,10 +68,10 @@
                      (put (put o "compare-base" a1) "compare-head" a2)))))
     ((and (equal (car as) "--jobs") (pairp (cdr as)) (not (jobs-ok-p (car (cdr as)))))
      (put o "error" (cat "--jobs needs an integer in 1..32, got " (car (cdr as)))))
-    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only"))
+    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--awfy-dir"))
           (pairp (cdr as)) (or (equal (car (cdr as)) "") (s/starts-with (car (cdr as)) "--")))
      (put o "error" (cat (car as) " needs a non-empty value, got \"" (car (cdr as)) "\"")))
-    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--jobs"))
+    ((and (pgc/member-str (car as) (list "--budgets" "--json-out" "--baseline" "--check-budget-diff" "--cpus" "--only" "--awfy-dir" "--jobs"))
           (pairp (cdr as)))
      (let ((k (sub (car as) 2 (len (car as)))))
        (parse-args (cdr (cdr as))
@@ -214,6 +214,7 @@
          "stage2-rss-budget" s2-bud "stage2-rss-limit" s2-lim "stage2-rss-tight" s2-tight
          "stage2-insns-limit" s2-ilim "stage2-branches-limit" s2-blim
          "alien" (cat root "/build/alien") "compiler" (cat root "/build/alien-compiler") "cc" cc
+         "awfy-dir" (if (equal (get o "awfy-dir") "") "" (canon-path (get o "awfy-dir")))
          "reps" (if (equal mode "full") 3 1)
          "stage2" (and (equal mode "full") (get o "heavy") (pgc/only-p only "stage2_self"))
          "heavy" (and (equal mode "full") (get o "heavy"))
@@ -230,10 +231,11 @@
 ;; Task builders (compile, build, runtime, RSS, devloop, cachegrind)
 ;; ===========================================================================
 
-;; Compiler argv for one compile entry.
-(def- compile-argv ((alien str) (src str) (opt str) (target str) (kind str) (extra (list str)) (out str)) -> (list str)
-  (append (list alien "--no-macro-cache" "--file" src opt "--target" target)
-          (append extra (list (if (equal kind "elf") "--out-elf" "--out-obj") out))))
+;; Compiler argv for one compile entry (remapping bench/perf_guard/awfy/ when read-only --awfy-dir is set).
+(def- compile-argv ((cfg any) (src str) (opt str) (target str) (kind str) (extra (list str)) (out str)) -> (list str)
+  (let ((src1 (pgm/remap-awfy-path (get cfg "awfy-dir") src)))
+    (append (list (get cfg "alien") "--no-macro-cache" "--file" src1 opt "--target" target)
+            (append extra (list (if (equal kind "elf") "--out-elf" "--out-obj") out)))))
 
 ;; Output path of compile id at repetition rep.
 (def- compile-out ((cfg any) (id str) (rep i64)) -> str
@@ -307,7 +309,7 @@
            (id (at c 0))
            (tid (cat "c:" id ":" (str rep)))
            (out (compile-out cfg id rep))
-           (argv (compile-argv (get cfg "alien") (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) out))
+           (argv (compile-argv cfg (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) out))
            (rss (pgc/member-str id (pgc/rss-compiles)))
            (raw-c (est-cost (get cfg "prof") (cat "compile." id) ".wall_us")))
       (compile-tasks-band cfg (cdr cs) rep band
@@ -327,7 +329,7 @@
     (reverse acc)
     (let* ((b (car bs))
            (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (at b 3) "x86-64-linux"))
-           (argv (compile-argv (get cfg "alien") (at b 1) (pgc/build-opt b) "x86-64-linux" (at b 3) (at b 2) out)))
+           (argv (compile-argv cfg (at b 1) (pgc/build-opt b) "x86-64-linux" (at b 3) (at b 2) out)))
       (build-tasks cfg (cdr bs) backfill
                    (cons (make-task cfg (if backfill 0 2000000) (cat "b:" (at b 0)) argv
                                     (if backfill (pgm/single-compile-env) (pgm/cold-env))
@@ -409,7 +411,8 @@
       (run-tasks-loop (cdr rs) cfg rep
                       (cons (make-task cfg (est-cost (get cfg "prof") (pgc/run-base id) wsfx)
                                        (cat "r:" id ":" (str rep))
-                                       (cons bin (pgc/subst-args cfg (at r 3) rep nil))
+                                       (cons bin (pgm/remap-awfy-args (get cfg "awfy-dir") (get cfg "root")
+                                                                      (pgc/subst-args cfg (at r 3) rep nil)))
                                        env (if from-root (get cfg "root") (get cfg "work")) t pin nil)
                             acc)))))
 
@@ -654,7 +657,7 @@
            (out (compile-out cfg id rep))
            (out1p (compile-out cfg id 1))
            (tid (cat "c:" id ":" (str rep)))
-           (argv (compile-argv (get cfg "alien") (at d 3) (at d 4) (at d 5) "elf" (at d 6) out))
+           (argv (compile-argv cfg (at d 3) (at d 4) (at d 5) "elf" (at d 6) out))
            (want-rss (pgc/member-str id (pgc/rss-compiles)))
            (tk (make-task cfg 4000000 tid argv (pgm/par-compile-env) (get cfg "root") t nil want-rss))
            (r (pgm/run-solo-task cfg tk))
@@ -683,7 +686,8 @@
         (let* ((cdir (cat (get cfg "work") "/warm_cache_" id))
                (_mk (sh/mkdir-p cdir))
                (wenv (pgm/warm-env cdir))
-               (argv (append (list (get cfg "alien") "--file" (at d 3) (at d 4) "--target" (at d 5))
+               (argv (append (list (get cfg "alien") "--file" (pgm/remap-awfy-path (get cfg "awfy-dir") (at d 3))
+                                   (at d 4) "--target" (at d 5))
                              (append (at d 6) (list "--out-elf" out))))
                (tk0 (make-task cfg 4000000 (cat "b:warm_" id) argv wenv (get cfg "root") nil t nil))
                (r0 (pgm/run-solo-task cfg tk0))
@@ -1478,6 +1482,11 @@
       ((and (get o "skip-workload-check")
             (or (get o "ratchet") (get o "strict-profile") (get o "strict-new")))
        (fail-early o argv "--skip-workload-check is read-only bisect-only and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
+      ((and (not (equal (get o "awfy-dir") ""))
+            (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (not (get o "skip-workload-check"))))
+       (fail-early o argv "--awfy-dir is read-only bisect-only, requires --skip-workload-check, and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
+      ((and (not (equal (get o "awfy-dir") "")) (not (sh/dir-p (get o "awfy-dir"))))
+       (fail-early o argv (cat "--awfy-dir does not name an existing directory: " (get o "awfy-dir"))))
       ((and (get o "heavy") (not (equal (get o "mode") "full")))
        (fail-early o argv "--heavy needs --full"))
       ((get o "self-test") (if (fx= (pgst/self-test) 0) 0 2))
