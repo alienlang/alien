@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1214,7 +1214,7 @@ func xaAirRtW1nLazyList(rs any, kind any, ntbl any, acc any) any {
 	return xaAirRtW1nLazyLoop(rs, kind, nvec, acc)
 }
 
-// Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+// Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
 // Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
 func xaAirRtW1nExpandLazyTagCached(ltag any, cache any) any {
 	kind := alHead(alTail(ltag))
@@ -1223,22 +1223,29 @@ func xaAirRtW1nExpandLazyTagCached(ltag any, cache any) any {
 	w1n0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(cache)) }()
 	w1d0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(alTail(cache))) }()
 	emp0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(alTail(alTail(cache)))) }()
-	smap1 := func() any { if (smap0 == nil) { return xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) }; return smap0 }()
-	w1n1 := func() any { if (alEq(kind, alSym("w1n")) && (w1n0 == nil)) { return xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), map[any]any{}) }; return w1n0 }()
-	w1d1 := func() any { if (alEq(kind, alSym("w1d")) && (w1d0 == nil)) { return xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), map[any]any{}) }; return w1d0 }()
-	emp1 := func() any { if (alEq(kind, alSym("w2p")) && (emp0 == nil)) { return map[any]any{} }; return emp0 }()
-	nvec := func() any {
-		if alEq(kind, alSym("w1n")) {
-			return w1n1
-		} else if alEq(kind, alSym("w1d")) {
-			return w1d1
-		} else if alEq(kind, alSym("w2p")) {
-			return emp1
-		} else {
-			panic("xa-air-rt-w1n: unknown lazy routine kind")
-		}
-	}()
-	return alCons(xaAirRtW1nExpandOne(it, nvec, smap1), []any{smap1, w1n1, w1d1, emp1})
+	w1f0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(alTail(alTail(alTail(cache))))) }()
+	if alEq(kind, alSym("w1f")) {
+		w1f1 := func() any { if (w1f0 == nil) { return xaAirRtW1fTmpls() }; return w1f0 }()
+		return alCons(xaAirRtW1fExpandOne(it, w1f1), []any{smap0, w1n0, w1d0, emp0, w1f1})
+	} else {
+		smap1 := func() any { if (smap0 == nil) { return xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) }; return smap0 }()
+		w1n1 := func() any { if (alEq(kind, alSym("w1n")) && (w1n0 == nil)) { return xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), map[any]any{}) }; return w1n0 }()
+		w1d1 := func() any { if (alEq(kind, alSym("w1d")) && (w1d0 == nil)) { return xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), map[any]any{}) }; return w1d0 }()
+		emp1 := func() any { if ((alEq(kind, alSym("w2p")) || alEq(kind, alSym("ffi"))) && (emp0 == nil)) { return map[any]any{} }; return emp0 }()
+		nvec := func() any {
+			if alEq(kind, alSym("w1n")) {
+				return w1n1
+			} else if alEq(kind, alSym("w1d")) {
+				return w1d1
+			} else if (alEq(kind, alSym("w2p")) || alEq(kind, alSym("ffi"))) {
+				return emp1
+			} else {
+				panic("xa-air-rt-w1n: unknown lazy routine kind")
+			}
+		}()
+		src := func() any { if alEq(kind, alSym("ffi")) { return xaAirRtPalFfiExpand(it) }; return it }()
+		return alCons(xaAirRtW1nExpandOne(src, nvec, smap1), []any{smap1, w1n1, w1d1, emp1, w1f0})
+	}
 }
 
 // Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
@@ -1246,8 +1253,7 @@ func xaAirRtW1nExpandLazyTag(ltag any) any {
 	return alHead(xaAirRtW1nExpandLazyTagCached(ltag, nil))
 }
 
-// Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
-// local
+// Public helper extracting the lazy tag (xa-lazy-rt kind it) from a routine form, or nil if already expanded.
 func xaAirRtW1nFormLazyTag(f any) any {
 	if (pairp(f) && alEq(alHead(f), alSym("routine"))) {
 		r5 := alTail(alTail(alTail(alTail(alTail(f)))))
@@ -1266,14 +1272,19 @@ func xaAirRtW1nFormLazyTag(f any) any {
 	}
 }
 
-// If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
-func xaAirRtW1nExpandIfLazy(f any) any {
+// Cached variant of `xa-air-rt-w1n-expand-if-lazy`: returns `(expanded-form . updated-cache)`.
+func xaAirRtW1nExpandIfLazyCached(f any, cache any) any {
 	lt := xaAirRtW1nFormLazyTag(f)
 	if (lt == nil) {
-		return f
+		return alCons(f, cache)
 	} else {
-		return xaAirRtW1nExpandLazyTag(lt)
+		return xaAirRtW1nExpandLazyTagCached(lt, cache)
 	}
+}
+
+// If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
+func xaAirRtW1nExpandIfLazy(f any) any {
+	return alHead(xaAirRtW1nExpandIfLazyCached(f, nil))
 }
 
 // Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 57 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7333,56 +7333,42 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
 /// air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
 /// and the scalar marshalers only compute, compare or convert integers and floats.
-/// Raw compacted FFI routine bundle.
+/// Raw unexpanded FFI routine bundle (containing both __SB__/__NUL__/__OOB__/__OVF__ and $x* shorthands).
 // local
-[[nodiscard]] AlVal xa_air_rt_pal_ffi_raw() {
-  [[maybe_unused]] const auto _x_th_1 = xa_air_rt_pal_ffi_expand(
-    [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_th_1 = xa_air_rt_pal_ffi_fd_buffers();
-      [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_pal_ffi_state(), _x_th_1);
-      return xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), _x_th_2);
-    }()
-  );
-  [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), _x_th_3);
-  [[maybe_unused]] const auto _x_th_5 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), _x_th_4);
-  [[maybe_unused]] const auto _x_th_6 = xa_append_fast(
-    xa_air_rt_pal_ffi_expand(
-      [&]() -> AlVal {
-        [[maybe_unused]] const auto _x_th_6 = xa_air_rt_pal_ffi_f64_vectors();
-        [[maybe_unused]] const auto _x_th_7 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _x_th_6);
-        [[maybe_unused]] const auto _x_th_8 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _x_th_7);
-        [[maybe_unused]] const auto _x_th_9 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _x_th_8);
-        [[maybe_unused]] const auto _x_th_10 = xa_append_fast(xa_air_rt_pal_ffi_bytes_slow(), _x_th_9);
-        return xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _x_th_10);
-      }()
-    ),
-    _x_th_5
-  );
-  [[maybe_unused]] const auto _x_th_7 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _x_th_6);
-  [[maybe_unused]] const auto _x_th_8 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_cstr_cleanup()), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_cbytes()), _x_th_8);
-  [[maybe_unused]] const auto _x_th_10 = xa_append_fast(
-    xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_strings_and_cleanup()),
-    _x_th_9
-  );
-  return xa_append_fast(xa_air_rt_pal_ffi_scalars(), _x_th_10);
+[[nodiscard]] AlVal xa_air_rt_pal_ffi_raw_unexp() {
+  [[maybe_unused]] const auto _x_th_1 = xa_air_rt_pal_ffi_fd_buffers();
+  [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_pal_ffi_state(), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_append_fast(xa_air_rt_pal_ffi_dot_and_allocation(), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_sse(), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_append_fast(xa_air_rt_pal_ffi_dot_norm_avx(), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = xa_append_fast(xa_air_rt_pal_ffi_dot_sse(), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = xa_append_fast(xa_air_rt_pal_ffi_dot_avx(), _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = xa_append_fast(xa_air_rt_pal_ffi_f64_vectors(), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = xa_append_fast(xa_air_rt_pal_ffi_byte_memory(), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = xa_append_fast(xa_air_rt_pal_ffi_secret_memory(), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = xa_append_fast(xa_air_rt_pal_ffi_wide_scalars(), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = xa_append_fast(xa_air_rt_pal_ffi_bytes_slow(), _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = xa_append_fast(xa_air_rt_pal_ffi_bytes_and_strings(), _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = xa_append_fast(xa_air_rt_pal_ffi_errors_and_pointers(), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = xa_append_fast(xa_air_rt_pal_ffi_cstr_cleanup(), _x_th_14);
+  [[maybe_unused]] const auto _x_th_16 = xa_append_fast(xa_air_rt_pal_ffi_cbytes(), _x_th_15);
+  [[maybe_unused]] const auto _x_th_17 = xa_append_fast(xa_air_rt_pal_ffi_strings_and_cleanup(), _x_th_16);
+  return xa_append_fast(xa_air_rt_pal_ffi_scalars(), _x_th_17);
 }
 
 /// Public export assembling all FFI routines (eagerly expanded).
 [[nodiscard]] AlVal xa_air_rt_pal_ffi_routines() {
   return xa_air_rt_w1n_expand_list(
-    xa_air_rt_pal_ffi_raw(),
+    xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_raw_unexp()),
     nullptr,
     xa_air_rt_w1n_stmpl(),
     nullptr
   );
 }
 
-/// Lazy FFI routines keeping compacted bodies unexpanded until reachable.
+/// Lazy FFI routines deferring both pal-ffi-expand and $x* expansion until actually reachable.
 [[nodiscard]] AlVal xa_air_rt_pal_ffi_routines_lazy() {
-  return xa_air_rt_w1n_lazy_list(xa_air_rt_pal_ffi_raw(), al_sym("w2p"), nullptr, nullptr);
+  return xa_air_rt_w1n_lazy_list(xa_air_rt_pal_ffi_raw_unexp(), al_sym("ffi"), nullptr, nullptr);
 }
 
 /// Scan the remaining JSON string with bounded word loads, then copy only after validation.
@@ -13027,35 +13013,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
+/// Raw unexpanded FFI scan/JSON/LEB128/CRC32 tail routines.
 // local
 [[nodiscard]] AlVal xa_air_rt_pal_ffi_scan_tail_raw() {
-  [[maybe_unused]] const auto _x_th_1 = xa_air_rt_pal_ffi_expand(
-    [&]() -> AlVal {
-      [[maybe_unused]] const auto _x_th_1 = xa_air_rt_pal_ffi_be_f32_routines();
-      [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_pal_ffi_write_i64_dec_routines(), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_array_routines(), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_array_routines(), _x_th_3);
-      [[maybe_unused]] const auto _x_th_5 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), _x_th_4);
-      [[maybe_unused]] const auto _x_th_6 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), _x_th_5);
-      [[maybe_unused]] const auto _x_th_7 = xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), _x_th_6);
-      [[maybe_unused]] const auto _x_th_8 = xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), _x_th_7);
-      return xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), _x_th_8);
-    }()
-  );
-  [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), _x_th_1);
-  [[maybe_unused]] const auto _x_th_3 = xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_json_entry()), _x_th_2);
-  [[maybe_unused]] const auto _x_th_4 = xa_append_fast(
-    xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_slow_routines()),
-    _x_th_3
-  );
-  return xa_append_fast(xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_crc32_routines()), _x_th_4);
+  [[maybe_unused]] const auto _x_th_1 = xa_air_rt_pal_ffi_be_f32_routines();
+  [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_pal_ffi_write_i64_dec_routines(), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_array_routines(), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_array_routines(), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_append_fast(xa_air_rt_pal_ffi_leb128_write_routines(), _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = xa_append_fast(xa_air_rt_pal_ffi_leb128_read_routines(), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = xa_append_fast(xa_air_rt_pal_ffi_memeq_routines(), _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = xa_append_fast(xa_air_rt_pal_ffi_parse_i64_routines(), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = xa_append_fast(xa_air_rt_pal_ffi_parse_f64_routines(), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = xa_append_fast(xa_air_rt_pal_ffi_json_long(), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = xa_append_fast(xa_air_rt_pal_ffi_json_entry(), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = xa_append_fast(xa_air_rt_pal_ffi_scan_slow_routines(), _x_th_11);
+  return xa_append_fast(xa_air_rt_pal_ffi_crc32_routines(), _x_th_12);
 }
 
 /// Assemble FFI scan routines with caller-supplied tail (eager or lazy).
 // local
-[[nodiscard]] AlVal xa_air_rt_pal_ffi_scan_with(auto tail) {
-  return xa_append_fast(xa_air_rt_pal_ffi_expand(sexp(sexp(al_sym("routine"), "rt_ffi_memcpy_raw", sexp(
+[[nodiscard]] AlVal xa_air_rt_pal_ffi_scan_with(auto head_raw, auto tail) {
+  return xa_append_fast(head_raw, tail);
+}
+
+/// Raw unexpanded FFI scan head routines.
+// local
+[[nodiscard]] AlVal xa_air_rt_pal_ffi_scan_head_raw() {
+  return sexp(sexp(al_sym("routine"), "rt_ffi_memcpy_raw", sexp(
     sexp(al_sym("d"), al_sym("i64")),
     sexp(al_sym("s"), al_sym("i64")),
     sexp(al_sym("n"), al_sym("i64"))
@@ -14202,14 +14187,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       )
     )
-  ))), tail);
+  ));
 }
 
 /// Public export assembling FFI scan routines (eagerly expanded).
 [[nodiscard]] AlVal xa_air_rt_pal_ffi_scan_routines() {
   return xa_air_rt_pal_ffi_scan_with(
+    xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_head_raw()),
     xa_air_rt_w1n_expand_list(
-      xa_air_rt_pal_ffi_scan_tail_raw(),
+      xa_air_rt_pal_ffi_expand(xa_air_rt_pal_ffi_scan_tail_raw()),
       nullptr,
       xa_air_rt_w1n_stmpl(),
       nullptr
@@ -14217,12 +14203,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Lazy FFI scan routines keeping compacted tail bodies unexpanded until reachable.
+/// Lazy FFI scan routines deferring both pal-ffi-expand and $x* expansion until reachable.
 [[nodiscard]] AlVal xa_air_rt_pal_ffi_scan_routines_lazy() {
   return xa_air_rt_pal_ffi_scan_with(
     xa_air_rt_w1n_lazy_list(
+      xa_air_rt_pal_ffi_scan_head_raw(),
+      al_sym("ffi"),
+      nullptr,
+      nullptr
+    ),
+    xa_air_rt_w1n_lazy_list(
       xa_air_rt_pal_ffi_scan_tail_raw(),
-      al_sym("w2p"),
+      al_sym("ffi"),
       nullptr,
       nullptr
     )

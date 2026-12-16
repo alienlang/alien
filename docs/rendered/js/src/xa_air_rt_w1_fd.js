@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 38 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -11202,29 +11202,86 @@ function xaAirRtW1fPart16() {
   ]];
 }
 
+/** Expand a single `w1_fd` routine item `it` on demand using `tmpls` (called by `'w1f` lazy tag expansion). */
+function xaAirRtW1fExpandOne(it, tmpls) {
+  const r = (
+    al_eq(nth(3n, it), sym("->"))
+      ? it
+      : (() => {
+        const e = xaAirRtW1fFind(nth(2n, it), tmpls);
+        return head(xaAirRtSubRows(nth(2n, e), nth(1n, e), [cons(nth(1n, it), tail(tail(tail(it))))], null));
+      })()
+  );
+  return xaAirRtW1fWalk(r, null, null, tmpls);
+}
+
+/** Public accessor returning the combined `w1_fd` template table for on-demand `'w1f` lazy expansion. */
+function xaAirRtW1fTmpls() {
+  return xaAppendFast(xaAirRtW1fTmpls1(), xaAirRtW1fTmpls2());
+}
+
+/**
+ * Zero-body-walk lazy wrapper for `w1_fd` part lists: verbatim `(routine ... -> ...)` headers are wrapped with
+ * `(xa-lazy-rt w1f it)` without walking bodies; template-headed items expand only their 1-line routine header.
+ */
+// local
+function xaAirRtW1fLazyExpand(parts, items, tmpls, acc) {
+  if ((!(items === null))) {
+    const it = head(items);
+    const r = (
+      al_eq(nth(3n, it), sym("->"))
+        ? (() => {
+          const r5 = tail(tail(tail(tail(tail(it)))));
+          const at = ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? head(r5) : null);
+          const ltag = [sym("xa-lazy-rt"), sym("w1f"), it];
+          if ((at === null)) {
+            return [sym("routine"), nth(1n, it), nth(2n, it), sym("->"), nth(4n, it), ltag];
+          } else {
+            return [sym("routine"), nth(1n, it), nth(2n, it), sym("->"), nth(4n, it), at, ltag];
+          }
+        })()
+        : xaAirRtW1fExpandOne(it, tmpls)
+    );
+    return xaAirRtW1fLazyExpand(parts, tail(items), tmpls, cons(r, acc));
+  } else if ((parts === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1fLazyExpand(tail(parts), head(parts), tmpls, acc);
+  }
+}
+
+/** Returns the 16 `w1_fd` part lists in canonical order. */
+// local
+function xaAirRtW1fParts() {
+  return [
+    xaAirRtW1fPart01(),
+    xaAirRtW1fPart02(),
+    xaAirRtW1fPart03(),
+    xaAirRtW1fPart04(),
+    xaAirRtW1fPart05(),
+    xaAirRtW1fPart06(),
+    xaAirRtW1fPart07(),
+    xaAirRtW1fPart08(),
+    xaAirRtW1fPart09(),
+    xaAirRtW1fPart10(),
+    xaAirRtW1fPart11(),
+    xaAirRtW1fPart12(),
+    xaAirRtW1fPart13(),
+    xaAirRtW1fPart14(),
+    xaAirRtW1fPart15(),
+    xaAirRtW1fPart16()
+  ];
+}
+
 /** Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, u8-vec word/copy/fill, and R4 byte-lane routines into one flat list. */
 function xaAirRtW1fRoutines() {
-  const tmpls = xaAppendFast(xaAirRtW1fTmpls1(), xaAirRtW1fTmpls2());
-  return xaAppendFast(
-    xaAirRtW1fExpand([
-      xaAirRtW1fPart01(),
-      xaAirRtW1fPart02(),
-      xaAirRtW1fPart03(),
-      xaAirRtW1fPart04(),
-      xaAirRtW1fPart05(),
-      xaAirRtW1fPart06(),
-      xaAirRtW1fPart07(),
-      xaAirRtW1fPart08(),
-      xaAirRtW1fPart09(),
-      xaAirRtW1fPart10(),
-      xaAirRtW1fPart11(),
-      xaAirRtW1fPart12(),
-      xaAirRtW1fPart13(),
-      xaAirRtW1fPart14(),
-      xaAirRtW1fPart15(),
-      xaAirRtW1fPart16()
-    ], null, tmpls, null),
-    xaAirRtW1r5Routines()
-  );
+  const tmpls = xaAirRtW1fTmpls();
+  return xaAppendFast(xaAirRtW1fExpand(xaAirRtW1fParts(), null, tmpls, null), xaAirRtW1r5Routines());
+}
+
+/** Lazy variant keeping verbatim `w1_fd` routine bodies unwalked until actually reachable. */
+function xaAirRtW1fRoutinesLazy() {
+  const tmpls = xaAirRtW1fTmpls();
+  return xaAppendFast(xaAirRtW1fLazyExpand(xaAirRtW1fParts(), null, tmpls, null), xaAirRtW1r5Routines());
 }
 

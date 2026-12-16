@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 79 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1110,7 +1110,7 @@ pub fn xa_air_rt_w1n_lazy_list(rs: Val, kind: Val, ntbl: Val, acc: Val) -> Val {
     xa_air_rt_w1n_lazy_loop(rs, kind, nvec, acc)
 }
 
-/// Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+/// Expand a single (xa-lazy-rt kind it) marker with an immutable 5-tuple cache `(smap w1n-nv w1d-nv empty-nv w1f-tmpls)`.
 /// Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
 pub fn xa_air_rt_w1n_expand_lazy_tag_cached(ltag: Val, cache: Val) -> Val {
     let kind = head(tail(ltag));
@@ -1119,20 +1119,31 @@ pub fn xa_air_rt_w1n_expand_lazy_tag_cached(ltag: Val, cache: Val) -> Val {
     let w1n0 = (if cache.is_none() { None } else { head(tail(cache)) });
     let w1d0 = (if cache.is_none() { None } else { head(tail(tail(cache))) });
     let emp0 = (if cache.is_none() { None } else { head(tail(tail(tail(cache)))) });
-    let smap1 = (if smap0.is_none() { xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()) } else { smap0 });
-    let w1n1 = if (al_eq(kind, sym("w1n")) && w1n0.is_none()) {
-        xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), HashMap::new())
+    let w1f0 = (if cache.is_none() { None } else { head(tail(tail(tail(tail(cache))))) });
+    if al_eq(kind, sym("w1f")) {
+        let w1f1 = (if w1f0.is_none() { xa_air_rt_w1f_tmpls() } else { w1f0 });
+        cons(xa_air_rt_w1f_expand_one(it, w1f1), vec![smap0, w1n0, w1d0, emp0, w1f1])
     } else {
-        w1n0
-    };
-    let w1d1 = if (al_eq(kind, sym("w1d")) && w1d0.is_none()) {
-        xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), HashMap::new())
-    } else {
-        w1d0
-    };
-    let emp1 = (if (al_eq(kind, sym("w2p")) && emp0.is_none()) { HashMap::new() } else { emp0 });
-    let nvec = (if al_eq(kind, sym("w1n")) { w1n1 } else { (if al_eq(kind, sym("w1d")) { w1d1 } else { (if al_eq(kind, sym("w2p")) { emp1 } else { panic!("{}", "xa-air-rt-w1n: unknown lazy routine kind") }) }) });
-    cons(xa_air_rt_w1n_expand_one(it, nvec, smap1), vec![smap1, w1n1, w1d1, emp1])
+        let smap1 = (if smap0.is_none() { xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl()) } else { smap0 });
+        let w1n1 = if (al_eq(kind, sym("w1n")) && w1n0.is_none()) {
+            xa_air_rt_w1n_fill_nmap(xa_air_rt_w1n_ntbl(), HashMap::new())
+        } else {
+            w1n0
+        };
+        let w1d1 = if (al_eq(kind, sym("w1d")) && w1d0.is_none()) {
+            xa_air_rt_w1n_fill_nmap(xa_air_rt_w1d_bytes_ntbl(), HashMap::new())
+        } else {
+            w1d0
+        };
+        let emp1 = if ((al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) && emp0.is_none()) {
+            HashMap::new()
+        } else {
+            emp0
+        };
+        let nvec = (if al_eq(kind, sym("w1n")) { w1n1 } else { (if al_eq(kind, sym("w1d")) { w1d1 } else { (if (al_eq(kind, sym("w2p")) || al_eq(kind, sym("ffi"))) { emp1 } else { panic!("{}", "xa-air-rt-w1n: unknown lazy routine kind") }) }) });
+        let src = (if al_eq(kind, sym("ffi")) { xa_air_rt_pal_ffi_expand(it) } else { it });
+        cons(xa_air_rt_w1n_expand_one(src, nvec, smap1), vec![smap1, w1n1, w1d1, emp1, w1f0])
+    }
 }
 
 /// Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
@@ -1140,9 +1151,8 @@ pub fn xa_air_rt_w1n_expand_lazy_tag(ltag: Val) -> Val {
     head(xa_air_rt_w1n_expand_lazy_tag_cached(ltag, None))
 }
 
-/// Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
-// local
-fn xa_air_rt_w1n_form_lazy_tag(f: Val) -> Val {
+/// Public helper extracting the lazy tag (xa-lazy-rt kind it) from a routine form, or nil if already expanded.
+pub fn xa_air_rt_w1n_form_lazy_tag(f: Val) -> Val {
     if (pairp(f) && al_eq(head(f), sym("routine"))) {
         let r5 = tail(tail(tail(tail(tail(f)))));
         if r5.is_none() {
@@ -1164,14 +1174,19 @@ fn xa_air_rt_w1n_form_lazy_tag(f: Val) -> Val {
     }
 }
 
-/// If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
-pub fn xa_air_rt_w1n_expand_if_lazy(f: Val) -> Val {
+/// Cached variant of `xa-air-rt-w1n-expand-if-lazy`: returns `(expanded-form . updated-cache)`.
+pub fn xa_air_rt_w1n_expand_if_lazy_cached(f: Val, cache: Val) -> Val {
     let lt = xa_air_rt_w1n_form_lazy_tag(f);
     if lt.is_none() {
-        f
+        cons(f, cache)
     } else {
-        xa_air_rt_w1n_expand_lazy_tag(lt)
+        xa_air_rt_w1n_expand_lazy_tag_cached(lt, cache)
     }
+}
+
+/// If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
+pub fn xa_air_rt_w1n_expand_if_lazy(f: Val) -> Val {
+    head(xa_air_rt_w1n_expand_if_lazy_cached(f, None))
 }
 
 /// Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 66 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 67 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_refs_use_try_p/1, xa_air_rt_refs_use_sym_p/1, xa_air_rt_compact_elf_alts_ext/8, xa_air_rt_compact_obj_alts_ext/7, xa_air_rt_refs_use_par_p/1, xa_air_rt_alts_has_target_p/2, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_mode/5, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_fpre_table/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_mode/5, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_syms_x64/2, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_m4b_str_in_p/2, xa_air_rt_find_fn/2, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
+-export([xa_air_rt_refs_use_try_p/1, xa_air_rt_refs_use_sym_p/1, xa_air_rt_compact_elf_alts_ext/8, xa_air_rt_compact_obj_alts_ext/7, xa_air_rt_refs_use_par_p/1, xa_air_rt_alts_has_target_p/2, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_mode/5, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_fpre_table/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_mode/5, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_syms_x64/2, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_m4b_str_in_p/2, xa_air_rt_find_fn/2, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_raw_worklist_indexed_exp/7, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
 %% Accumulate upper capability bits (raws, pvec, map, pfold, pmapv, pmap, jit-sb, cli-gen) for symbol `nm`.
 % local
@@ -1065,11 +1065,14 @@ xa_air_rt_shaken_raw_from_refs_opts(Target, URefs, ExtraRoots, LinkMode, Index) 
         false -> al_cdr(xa_air_rt_standalone_jit_aliases(Alts, nil, AliasM0))
     end,
     BcloTbl = xa_air_rt_bclo_table(),
-    Visited = case al_truthy(LinkMode) of
-        true -> xa_air_rt_raw_worklist_indexed(Wl0, #{}, AliasM, BodyM, Target, BcloTbl, Index);
-        false -> xa_air_rt_raw_worklist(Wl0, #{}, AliasM, BodyM, Target, BcloTbl)
+    VisPr = case al_truthy(LinkMode) of
+        true -> xa_air_rt_raw_worklist_indexed_exp(Wl0, #{}, AliasM, BodyM, Target, BcloTbl, Index);
+        false -> [xa_air_rt_raw_worklist(Wl0, #{}, AliasM, BodyM, Target, BcloTbl) | [nil]]
     end,
-    KeptForms0 = xa_air_rt_raw_filter_forms(Forms, Visited, nil),
+    Visited = al_car(VisPr),
+    ExpM = al_car(al_cdr(VisPr)),
+    ExpCache = al_cdr(al_cdr(VisPr)),
+    KeptForms0 = xa_air_rt_raw_filter_forms_cached(Forms, Visited, ExpM, ExpCache, nil),
     KeptForms = case al_truthy(xa_air_rt_static_target_p(Target)) of
         true ->
             xa_air_rt_drop_pal_data(
@@ -1726,9 +1729,9 @@ xa_air_rt_merge_routine_groups_indexed(Groups) ->
 %% Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
 %% Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
 % local
-xa_air_rt_raw_worklist_indexed_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Index, Cache) ->
+xa_air_rt_raw_worklist_indexed_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Index, Cache, ExpM) ->
     case (Wl =:= nil orelse Wl =:= []) of
-        true -> Visited;
+        true -> [Visited | al_cons(ExpM, Cache)];
         false ->
             Sym = al_car(Wl),
             Rest = al_cdr(Wl),
@@ -1741,7 +1744,18 @@ xa_air_rt_raw_worklist_indexed_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl,
                 false -> Canon
             end,
             case ((not is_list(Key)) orelse al_truthy(xa_sb_has_p(Key, Visited))) of
-                true -> xa_air_rt_raw_worklist_indexed_loop(Rest, Visited, AliasM, BodyM, Target, BcloTbl, Index, Cache);
+                true ->
+                    xa_air_rt_raw_worklist_indexed_loop(
+                        Rest,
+                        Visited,
+                        AliasM,
+                        BodyM,
+                        Target,
+                        BcloTbl,
+                        Index,
+                        Cache,
+                        ExpM
+                    );
                 false ->
                     Visited1 = xa_sb_put(Key, true, Visited),
                     Deps = case (Canon =:= nil orelse Canon =:= []) of
@@ -1757,7 +1771,17 @@ xa_air_rt_raw_worklist_indexed_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl,
                             true -> xa_air_rt_tramp_deps(Key, Rest);
                             false -> al_cons(al_car(Clo), Rest)
                         end,
-                        xa_air_rt_raw_worklist_indexed_loop(Next, Visited1, AliasM, BodyM, Target, BcloTbl, Index, Cache);
+                        xa_air_rt_raw_worklist_indexed_loop(
+                            Next,
+                            Visited1,
+                            AliasM,
+                            BodyM,
+                            Target,
+                            BcloTbl,
+                            Index,
+                            Cache,
+                            ExpM
+                        );
                         false -> case al_truthy(Deps) of
                             true -> xa_air_rt_raw_worklist_indexed_loop(
                                 al_cdr(Deps),
@@ -1767,28 +1791,66 @@ xa_air_rt_raw_worklist_indexed_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl,
                                 Target,
                                 BcloTbl,
                                 Index,
-                                Cache
+                                Cache,
+                                ExpM
                             );
-                            false -> Bc = xa_air_rt_w1n_expand_lazy_body_cached(xa_sb_get_val(Canon, BodyM), Cache),
-                            Next_1 = xa_air_rt_raw_scan_body(al_car(Bc), Target, BcloTbl, Rest),
-                            xa_air_rt_raw_worklist_indexed_loop(
-                                Next_1,
-                                Visited1,
-                                AliasM,
-                                BodyM,
-                                Target,
-                                BcloTbl,
-                                Index,
-                                al_cdr(Bc)
-                            )
+                            false -> RawBody = xa_sb_get_val(Canon, BodyM),
+                            B0 = case (is_list(RawBody) andalso RawBody =/= []) of
+                                true -> al_car(RawBody);
+                                false -> nil
+                            end,
+                            case ((is_list(B0) andalso B0 =/= []) andalso (al_car(B0) =:= 'xa-lazy-rt')) of
+                                true ->
+                                    Ec = xa_air_rt_w1n_expand_lazy_tag_cached(B0, Cache),
+                                    Ef = al_car(Ec),
+                                    R5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Ef))))),
+                                    Eb = case ((is_list(R5) andalso R5 =/= []) andalso
+                                        al_pairp(al_car(R5)) andalso
+                                        (al_car(al_car(R5)) =:= attrs)) of
+                                        true -> al_cdr(R5);
+                                        false -> R5
+                                    end,
+                                    Next_1 = xa_air_rt_raw_scan_body(Eb, Target, BcloTbl, Rest),
+                                    xa_air_rt_raw_worklist_indexed_loop(
+                                        Next_1,
+                                        Visited1,
+                                        AliasM,
+                                        BodyM,
+                                        Target,
+                                        BcloTbl,
+                                        Index,
+                                        al_cdr(Ec),
+                                        case (ExpM =:= nil orelse ExpM =:= []) of
+                                            true -> nil;
+                                            false -> xa_sb_put(Canon, Ef, ExpM)
+                                        end
+                                    );
+                                false ->
+                                    Next_2 = xa_air_rt_raw_scan_body(RawBody, Target, BcloTbl, Rest),
+                                    xa_air_rt_raw_worklist_indexed_loop(
+                                        Next_2,
+                                        Visited1,
+                                        AliasM,
+                                        BodyM,
+                                        Target,
+                                        BcloTbl,
+                                        Index,
+                                        Cache,
+                                        ExpM
+                                    )
+                            end
                         end
                     end
             end
     end.
 
+%% Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice.
+xa_air_rt_raw_worklist_indexed_exp(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Index) ->
+    xa_air_rt_raw_worklist_indexed_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Index, nil, #{}).
+
 %% Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
 xa_air_rt_raw_worklist_indexed(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Index) ->
-    xa_air_rt_raw_worklist_indexed_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Index, nil).
+    al_car(xa_air_rt_raw_worklist_indexed_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl, Index, nil, nil)).
 
 %% Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
 xa_air_rt_raw_live_data(Data, Visited, Acc) ->

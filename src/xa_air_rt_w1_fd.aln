@@ -2256,27 +2256,51 @@
     (routine "rt_fbip_u8_vec_resample_v16" 8 dst hbuf hstr "rt_w1f_resample_v16" 1)
   ))
 
+;; Expand a single `w1_fd` routine item `it` on demand using `tmpls` (called by `'w1f` lazy tag expansion).
+(def xa-air-rt-w1f-expand-one (it tmpls)
+  (let ((r (if (eq (nth 3 it) '->)
+             it
+             (let ((e (xa-air-rt-w1f-find (nth 2 it) tmpls)))
+               (car (xa-air-rt-sub-rows (nth 2 e) (nth 1 e)
+                      (list (cons (nth 1 it) (cdr (cdr (cdr it))))) nil))))))
+    (xa-air-rt-w1f-walk r nil nil tmpls)))
+
+;; Public accessor returning the combined `w1_fd` template table for on-demand `'w1f` lazy expansion.
+(def xa-air-rt-w1f-tmpls ()
+  (xa-append-fast (xa-air-rt-w1f-tmpls-1) (xa-air-rt-w1f-tmpls-2)))
+
+;; Zero-body-walk lazy wrapper for `w1_fd` part lists: verbatim `(routine ... -> ...)` headers are wrapped with
+;; `(xa-lazy-rt w1f it)` without walking bodies; template-headed items expand only their 1-line routine header.
+(def- xa-air-rt-w1f-lazy-expand (parts items tmpls acc)
+  (cond
+    ((not (null items))
+     (let* ((it (car items))
+            (r (if (eq (nth 3 it) '->)
+                 (let* ((r5 (cdr (cdr (cdr (cdr (cdr it))))))
+                        (at (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (car r5) nil))
+                        (ltag (list 'xa-lazy-rt 'w1f it)))
+                   (if (null at)
+                     (list 'routine (nth 1 it) (nth 2 it) '-> (nth 4 it) ltag)
+                     (list 'routine (nth 1 it) (nth 2 it) '-> (nth 4 it) at ltag)))
+                 (xa-air-rt-w1f-expand-one it tmpls))))
+       (xa-air-rt-w1f-lazy-expand parts (cdr items) tmpls (cons r acc))))
+    ((null parts) (reverse acc))
+    (t (xa-air-rt-w1f-lazy-expand (cdr parts) (car parts) tmpls acc))))
+
+;; Returns the 16 `w1_fd` part lists in canonical order.
+(def- xa-air-rt-w1f-parts ()
+  (list
+    (xa-air-rt-w1f-part-01) (xa-air-rt-w1f-part-02) (xa-air-rt-w1f-part-03) (xa-air-rt-w1f-part-04)
+    (xa-air-rt-w1f-part-05) (xa-air-rt-w1f-part-06) (xa-air-rt-w1f-part-07) (xa-air-rt-w1f-part-08)
+    (xa-air-rt-w1f-part-09) (xa-air-rt-w1f-part-10) (xa-air-rt-w1f-part-11) (xa-air-rt-w1f-part-12)
+    (xa-air-rt-w1f-part-13) (xa-air-rt-w1f-part-14) (xa-air-rt-w1f-part-15) (xa-air-rt-w1f-part-16)))
+
 ;; Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, u8-vec word/copy/fill, and R4 byte-lane routines into one flat list.
 (def xa-air-rt-w1f-routines ()
-  (let ((tmpls (xa-append-fast (xa-air-rt-w1f-tmpls-1) (xa-air-rt-w1f-tmpls-2))))
-    (xa-append-fast
-      (xa-air-rt-w1f-expand
-        (list
-          (xa-air-rt-w1f-part-01)
-            (xa-air-rt-w1f-part-02)
-            (xa-air-rt-w1f-part-03)
-            (xa-air-rt-w1f-part-04)
-            (xa-air-rt-w1f-part-05)
-            (xa-air-rt-w1f-part-06)
-            (xa-air-rt-w1f-part-07)
-            (xa-air-rt-w1f-part-08)
-            (xa-air-rt-w1f-part-09)
-            (xa-air-rt-w1f-part-10)
-            (xa-air-rt-w1f-part-11)
-            (xa-air-rt-w1f-part-12)
-            (xa-air-rt-w1f-part-13)
-            (xa-air-rt-w1f-part-14)
-            (xa-air-rt-w1f-part-15)
-            (xa-air-rt-w1f-part-16))
-        nil tmpls nil)
-      (xa-air-rt-w1r5-routines))))
+  (let ((tmpls (xa-air-rt-w1f-tmpls)))
+    (xa-append-fast (xa-air-rt-w1f-expand (xa-air-rt-w1f-parts) nil tmpls nil) (xa-air-rt-w1r5-routines))))
+
+;; Lazy variant keeping verbatim `w1_fd` routine bodies unwalked until actually reachable.
+(def xa-air-rt-w1f-routines-lazy ()
+  (let ((tmpls (xa-air-rt-w1f-tmpls)))
+    (xa-append-fast (xa-air-rt-w1f-lazy-expand (xa-air-rt-w1f-parts) nil tmpls nil) (xa-air-rt-w1r5-routines))))

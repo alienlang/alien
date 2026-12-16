@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 119 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 120 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_full_merged_forms_lazy/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_apple_a64_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_merged_forms_for_lazy/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_fpx_soft_helper/3, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_qval_push_elems/3, xa_air_rt_qflags_to_roots/3, xa_air_rt_scan_quos_roots/3, xa_air_rt_scan_mod_data_roots/3, xa_air_rt_scan_fns_immf_p/1, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_compact_core_roots/0, xa_air_rt_compact_lib_core_roots/0, xa_air_rt_tramp_deps/2, xa_air_rt_standalone_jit_alts/0, xa_air_rt_nonjit_sb_alts/0, xa_air_rt_compact_nopar_alts/0, xa_air_rt_no_flt_except_parse_alts/0, xa_air_rt_no_arena_elf_alts/0, xa_air_rt_zero_stub_alts/0, xa_air_rt_refs_use_apply_p/1, xa_air_rt_r5_split_fns/1]).
+-export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_full_merged_forms_lazy/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_apple_a64_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_merged_forms_for_lazy/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_fpx_soft_helper/3, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_qval_push_elems/3, xa_air_rt_qflags_to_roots/3, xa_air_rt_scan_quos_roots/3, xa_air_rt_scan_mod_data_roots/3, xa_air_rt_scan_fns_immf_p/1, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms_cached/5, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_compact_core_roots/0, xa_air_rt_compact_lib_core_roots/0, xa_air_rt_tramp_deps/2, xa_air_rt_standalone_jit_alts/0, xa_air_rt_nonjit_sb_alts/0, xa_air_rt_compact_nopar_alts/0, xa_air_rt_no_flt_except_parse_alts/0, xa_air_rt_no_arena_elf_alts/0, xa_air_rt_zero_stub_alts/0, xa_air_rt_refs_use_apply_p/1, xa_air_rt_r5_split_fns/1]).
 
 %% Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 xa_air_rt_variadic_rt_p(Nm) ->
@@ -87,21 +87,11 @@ xa_air_rt_full_data_forms_pal(Pal) ->
         nil
     ).
 
-%% Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+%% Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w1f/w2s/w2p/pal routine lists (eager or lazy).
 % local
-xa_air_rt_full_merged_forms_with(CoreRs, W1nRs, W1dRs, W1sRs, W2sRs, W2pRs, PalRs) ->
+xa_air_rt_full_merged_forms_with(CoreRs, W1nRs, W1dRs, W1sRs, W1fRs, W2sRs, W2pRs, PalRs) ->
     Dlist = xa_air_rt_full_data_forms(),
-    RoutineLists = [
-        CoreRs,
-        W1nRs,
-        W1dRs,
-        W1sRs,
-        xa_air_rt_w1f_routines(),
-        xa_air_rt_w1u_routines(),
-        W2sRs,
-        W2pRs,
-        PalRs
-    ],
+    RoutineLists = [CoreRs, W1nRs, W1dRs, W1sRs, W1fRs, xa_air_rt_w1u_routines(), W2sRs, W2pRs, PalRs],
     Routines = xa_air_rt_merge_routine_groups(RoutineLists, nil),
     xa_append_fast(Dlist, Routines).
 
@@ -112,18 +102,20 @@ xa_air_rt_full_merged_forms() ->
         xa_air_rt_w1n_routines(),
         xa_air_rt_w1d_routines(),
         xa_air_rt_w1s_routines(),
+        xa_air_rt_w1f_routines(),
         xa_air_rt_w2s_routines(),
         xa_air_rt_w2p_routines(),
         xa_air_rt_pal_routines()
     ).
 
-%% Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+%% Lazy variant keeping core, w1_num, w1_data, w1_sys, w1_fd, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 xa_air_rt_full_merged_forms_lazy() ->
     xa_air_rt_full_merged_forms_with(
         xa_air_rt_core_routines_lazy(),
         xa_air_rt_w1n_routines_lazy(),
         xa_air_rt_w1d_routines_lazy(),
         xa_air_rt_w1s_routines_lazy(),
+        xa_air_rt_w1f_routines_lazy(),
         xa_air_rt_w2s_routines_lazy(),
         xa_air_rt_w2p_routines_lazy(),
         xa_air_rt_pal_routines_lazy()
@@ -206,7 +198,10 @@ xa_air_rt_full_merged_forms_for_opt(Target, LazyP) ->
                 true -> xa_air_rt_w1s_routines_lazy();
                 false -> xa_air_rt_w1s_routines()
             end,
-            xa_air_rt_w1f_routines(),
+            case al_truthy(LazyP) of
+                true -> xa_air_rt_w1f_routines_lazy();
+                false -> xa_air_rt_w1f_routines()
+            end,
             xa_air_rt_w1u_routines(),
             case al_truthy(LazyP) of
                 true -> xa_air_rt_w2s_routines_lazy();
@@ -1687,7 +1682,9 @@ xa_air_rt_raw_worklist(Wl, Visited, AliasM, BodyM, Target, BcloTbl) ->
     xa_air_rt_raw_worklist_loop(Wl, Visited, AliasM, BodyM, Target, BcloTbl, nil).
 
 %% Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
-xa_air_rt_raw_filter_forms(Forms, Visited, Acc) ->
+%% Cached helper for `xa-air-rt-raw-filter-forms`: reuses pre-expanded forms from `exp-m` (when present)
+%% and threads a single lazy-expansion table `cache` across all kept routines (O(N), zero per-routine table rebuilds).
+xa_air_rt_raw_filter_forms_cached(Forms, Visited, ExpM, Cache, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -1695,17 +1692,38 @@ xa_air_rt_raw_filter_forms(Forms, Visited, Acc) ->
             case ((is_list(F) andalso F =/= []) andalso (xa_air_rt_kw_str(al_car(F)) =:= "routine")) of
                 true ->
                     Nm = xa_air_rt_routine_name(F),
-                    xa_air_rt_raw_filter_forms(
-                        al_cdr(Forms),
-                        Visited,
-                        case al_null(xa_sb_get(Nm, Visited)) of
-                            true -> Acc;
-                            false -> al_cons(xa_air_rt_w1n_expand_if_lazy(F), Acc)
-                        end
-                    );
-                false -> xa_air_rt_raw_filter_forms(al_cdr(Forms), Visited, al_cons(F, Acc))
+                    case al_null(xa_sb_get(Nm, Visited)) of
+                        true -> xa_air_rt_raw_filter_forms_cached(al_cdr(Forms), Visited, ExpM, Cache, Acc);
+                        false ->
+                            Lt = xa_air_rt_w1n_form_lazy_tag(F),
+                            Pre = case ((Lt =:= nil orelse Lt =:= []) orelse (ExpM =:= nil orelse ExpM =:= [])) of
+                                true -> nil;
+                                false -> xa_sb_get_val(Nm, ExpM)
+                            end,
+                            case (not (Pre =:= nil orelse Pre =:= [])) of
+                                true -> xa_air_rt_raw_filter_forms_cached(al_cdr(Forms), Visited, ExpM, Cache, al_cons(Pre, Acc));
+                                false ->
+                                    case (Lt =:= nil orelse Lt =:= []) of
+                                        true -> xa_air_rt_raw_filter_forms_cached(al_cdr(Forms), Visited, ExpM, Cache, al_cons(F, Acc));
+                                        false ->
+                                            Ec = xa_air_rt_w1n_expand_lazy_tag_cached(Lt, Cache),
+                                            xa_air_rt_raw_filter_forms_cached(
+                                                al_cdr(Forms),
+                                                Visited,
+                                                ExpM,
+                                                al_cdr(Ec),
+                                                al_cons(al_car(Ec), Acc)
+                                            )
+                                    end
+                            end
+                    end;
+                false -> xa_air_rt_raw_filter_forms_cached(al_cdr(Forms), Visited, ExpM, Cache, al_cons(F, Acc))
             end
     end.
+
+%% Retains only visited `(routine ...)` forms (expanding lazy bodies with a shared cache) plus all non-routine forms.
+xa_air_rt_raw_filter_forms(Forms, Visited, Acc) ->
+    xa_air_rt_raw_filter_forms_cached(Forms, Visited, nil, nil, Acc).
 
 %% Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
 xa_air_rt_static_target_p(Target) ->

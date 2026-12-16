@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 119 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 120 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -566,16 +566,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+/// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w1f/w2s/w2p/pal routine lists (eager or lazy).
 // local
-[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto core_rs, auto w1n_rs, auto w1d_rs, auto w1s_rs, auto w2s_rs, auto w2p_rs, auto pal_rs) {
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto core_rs, auto w1n_rs, auto w1d_rs, auto w1s_rs, auto w1f_rs, auto w2s_rs, auto w2p_rs, auto pal_rs) {
   const auto dlist = xa_air_rt_full_data_forms();
   const auto routine_lists = al_list(
     core_rs,
     w1n_rs,
     w1d_rs,
     w1s_rs,
-    xa_air_rt_w1f_routines(),
+    w1f_rs,
     xa_air_rt_w1u_routines(),
     w2s_rs,
     w2p_rs,
@@ -592,19 +592,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     xa_air_rt_w1n_routines(),
     xa_air_rt_w1d_routines(),
     xa_air_rt_w1s_routines(),
+    xa_air_rt_w1f_routines(),
     xa_air_rt_w2s_routines(),
     xa_air_rt_w2p_routines(),
     xa_air_rt_pal_routines()
   );
 }
 
-/// Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+/// Lazy variant keeping core, w1_num, w1_data, w1_sys, w1_fd, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 [[nodiscard]] AlVal xa_air_rt_full_merged_forms_lazy() {
   return xa_air_rt_full_merged_forms_with(
     xa_air_rt_core_routines_lazy(),
     xa_air_rt_w1n_routines_lazy(),
     xa_air_rt_w1d_routines_lazy(),
     xa_air_rt_w1s_routines_lazy(),
+    xa_air_rt_w1f_routines_lazy(),
     xa_air_rt_w2s_routines_lazy(),
     xa_air_rt_w2p_routines_lazy(),
     xa_air_rt_pal_routines_lazy()
@@ -686,7 +688,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_rt_w1d_aead_nonx64_stubs(),
       xa_air_rt_w1d_modexp_nonx64_stubs(),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w1s_routines_lazy(); }, [&]() { return xa_air_rt_w1s_routines(); }),
-      xa_air_rt_w1f_routines(),
+      al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w1f_routines_lazy(); }, [&]() { return xa_air_rt_w1f_routines(); }),
       xa_air_rt_w1u_routines(),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w2s_routines_lazy(); }, [&]() { return xa_air_rt_w2s_routines(); }),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w2p_routines_lazy(); }, [&]() { return xa_air_rt_w2p_routines(); }),
@@ -2152,22 +2154,62 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
-[[nodiscard]] AlVal xa_air_rt_raw_filter_forms(auto forms, auto visited, auto acc) {
+/// Cached helper for `xa-air-rt-raw-filter-forms`: reuses pre-expanded forms from `exp-m` (when present)
+/// and threads a single lazy-expansion table `cache` across all kept routines (O(N), zero per-routine table rebuilds).
+[[nodiscard]] AlVal xa_air_rt_raw_filter_forms_cached(auto forms, auto visited, auto exp_m, auto cache, auto acc) {
   if (al_is_null(forms)) {
     return al_reverse(acc);
   } else {
     const auto f = al_head(forms);
     if (al_is_pair(f) && al_equal(xa_air_rt_kw_str(al_head(f)), "routine")) {
       const auto nm = xa_air_rt_routine_name(f);
-      return xa_air_rt_raw_filter_forms(
+      if (al_is_null(xa_sb_get(nm, visited))) {
+        return xa_air_rt_raw_filter_forms_cached(al_tail(forms), visited, exp_m, cache, acc);
+      } else {
+        const auto lt = xa_air_rt_w1n_form_lazy_tag(f);
+        const auto pre = al_if((al_is_null(lt) || al_is_null(exp_m)), [&]() { return nullptr; }, [&]() { return xa_sb_get_val(nm, exp_m); });
+        if (!al_is_null(pre)) {
+          return xa_air_rt_raw_filter_forms_cached(
+            al_tail(forms),
+            visited,
+            exp_m,
+            cache,
+            al_cons(pre, acc)
+          );
+        } else if (al_is_null(lt)) {
+          return xa_air_rt_raw_filter_forms_cached(
+            al_tail(forms),
+            visited,
+            exp_m,
+            cache,
+            al_cons(f, acc)
+          );
+        } else {
+          const auto ec = xa_air_rt_w1n_expand_lazy_tag_cached(lt, cache);
+          return xa_air_rt_raw_filter_forms_cached(
+            al_tail(forms),
+            visited,
+            exp_m,
+            al_tail(ec),
+            al_cons(al_head(ec), acc)
+          );
+        }
+      }
+    } else {
+      return xa_air_rt_raw_filter_forms_cached(
         al_tail(forms),
         visited,
-        al_if(al_is_null(xa_sb_get(nm, visited)), [&]() { return acc; }, [&]() { return al_cons(xa_air_rt_w1n_expand_if_lazy(f), acc); })
+        exp_m,
+        cache,
+        al_cons(f, acc)
       );
-    } else {
-      return xa_air_rt_raw_filter_forms(al_tail(forms), visited, al_cons(f, acc));
     }
   }
+}
+
+/// Retains only visited `(routine ...)` forms (expanding lazy bodies with a shared cache) plus all non-routine forms.
+[[nodiscard]] AlVal xa_air_rt_raw_filter_forms(auto forms, auto visited, auto acc) {
+  return xa_air_rt_raw_filter_forms_cached(forms, visited, nullptr, nullptr, acc);
 }
 
 /// Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
