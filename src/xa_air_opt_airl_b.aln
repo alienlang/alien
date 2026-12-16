@@ -2641,7 +2641,7 @@
                (xa-air-opt-l-fn-core f1) f1))
          (f2m (if allow-ml-p (xa-air-opt-r8-memloop-fn f2) f2))
          (f3 (if (xa-air-v-has-attr-p (xa-air-fn-attrs f2) "opt-size")
-               (xa-air-opt-l-o2-pre f2)
+               (if wasm-p (xa-air-opt-l-o2-pre f2) (let* ((f2p (xa-air-opt-l-o2-pre f2)) (f2l (xa-air-opt-loop-fn f2p))) (if (eq f2l f2p) f2p (xa-air-opt-r8-fold-idx-mem-fn f2l))))
                (xa-air-opt-r8-fold-idx-mem-fn (xa-air-opt-r8-ifconv-inc-fn (xa-air-opt-r8-cold-ret-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn (xa-air-opt-r8-sink-extract-fn f2m))))))))))
          (f4 (xa-air-opt-kb-lo32-fn (xa-air-opt-l-o2-post-pre f3))))
     (if wasm-p f4 (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f4)))))

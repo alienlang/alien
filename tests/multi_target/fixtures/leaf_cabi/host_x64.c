@@ -16,6 +16,7 @@ int alien_lib_shutdown(void);
 int alien_lib_thread_detach(void);
 const char *alien_last_error(void);
 extern int64_t rt_lib_init_state;
+extern int64_t rt_lib_leaf_gate;
 
 #define DECL1(R, n, A) R n(A); R xa_lf_slow_##n(A);
 #define DECL2(R, n, A, B) R n(A, B); R xa_lf_slow_##n(A, B);
@@ -240,8 +241,10 @@ int main(int argc, char **argv) {
   /* Test #14b (POSIX): the intermediate stopping state 3 routes every leaf entry to the slow path and :on-error. */
   if (!strcmp(g, "stop")) {
     CHECK(alien_lib_init() == 0); CHECK(rd_u8(buf) == 42);
+    __atomic_fetch_and(&rt_lib_leaf_gate, ~1LL, __ATOMIC_ACQ_REL);
     __atomic_store_n(&rt_lib_init_state, 3, __ATOMIC_RELEASE); CHECK(rd_u8(buf) == -9); CHECK(wr_i32(buf, 1) == -9);
-    __atomic_store_n(&rt_lib_init_state, 1, __ATOMIC_RELEASE); CHECK(rd_u8(buf) == 42);
+    __atomic_store_n(&rt_lib_init_state, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&rt_lib_leaf_gate, 1LL, __ATOMIC_ACQ_REL); CHECK(rd_u8(buf) == 42);
     puts("LC_STOP_OK"); return 0; }
   FAIL("unknown group %s", g);
 }

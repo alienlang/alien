@@ -100,7 +100,7 @@
   ;; Copy obj to gobj with every selected export's xa_lf_fast_<c-sym> and xa_lf_slow_<c-sym> (and the lifecycle state)
   ;; globalized.
   (def lcc-globalize (oc obj gobj recs) (!fs-ro !exec)
-    (lcc-ok-p (lcc-run (append (list oc "--globalize-symbol=rt_lib_init_state") (append (lcc-glob-flags (lcc-selected recs) nil) (list obj gobj))))))
+    (lcc-ok-p (lcc-run (append (list oc "--globalize-symbol=rt_lib_init_state" "--globalize-symbol=rt_lib_leaf_gate") (append (lcc-glob-flags (lcc-selected recs) nil) (list obj gobj))))))
   (def lcc-glob-flags (ns acc)
     (if (null ns) acc (lcc-glob-flags (cdr ns) (cons (cat "--globalize-symbol=xa_lf_slow_" (car ns)) (cons (cat "--globalize-symbol=xa_lf_fast_" (car ns)) acc)))))
 
