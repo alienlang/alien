@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 75 fns, 8 structs | 0 effectful]
+% [Alien pure view (erlang) | 77 fns, 8 structs | 0 effectful]
 -module(acr_h2_hpack).
 -export([acr_h2_preface/0, read_u24_be/2, read_u32_be/2, read_u31_be/2, parse_dec/1, fx_min/2, fx_max/2, acr_h2_encode_frame/4, validate_h2_frame/1, acr_h2_frame_settings/1, acr_h2_frame_settings_ack/0, acr_h2_frame_ping/2, acr_h2_frame_goaway/3, acr_h2_frame_rst_stream/2, acr_h2_frame_window_update/2, strip_data_padding/2, strip_headers_envelope/2, parse_settings_for_role/5, parse_settings_loop/4, acr_h2_hpack_int_encode/3, hpack_int_decode/3, acr_h2_huffman_encode/1, acr_h2_huffman_decode/1, hpackctx_entries/1, acr_h2_hpack_new/1, acr_h2_hpack_set_max_size/2, acr_h2_hpack_set_proto_max/2, acr_h2_hpack_encode/3, acr_h2_max_header_list/0, hpack_decode_block/2, acr_h2_default_max_body/0, acr_h2_max_conn_buffer/0, acr_h2_max_pending_ctl/0, acr_h2_max_ctl_frames/0, acr_h2_reader_window/0]).
 
@@ -7,7 +7,7 @@
 
 %% RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
 %% with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
--record(hpackctx, {table, tail, head, size, max_size, proto_max_size, huff, pending_upd, static_names, by_name, by_pair}).
+-record(hpackctx, {table, tail, head, size, max_size, proto_max_size, huff, pending_upd, static_names, by_name, by_pair, indexed}).
 
 %% Parsed SETTINGS frame values threaded across updates, tracking minimum HEADER_TABLE_SIZE and
 %% peak INITIAL_WINDOW_SIZE across duplicate entries in one frame (RFC 9113 Section 6.5.3).
@@ -41,7 +41,7 @@ h2frame_with_stream_id(Rec, Val) -> Rec#h2frame{stream_id = Val}.
 h2frame_payload(#h2frame{payload = Val}) -> Val.
 h2frame_with_payload(Rec, Val) -> Rec#h2frame{payload = Val}.
 
-make_hpackctx(Table, Tail, Head, Size, MaxSize, ProtoMaxSize, Huff, PendingUpd, StaticNames, ByName, ByPair) -> #hpackctx{table = Table, tail = Tail, head = Head, size = Size, max_size = MaxSize, proto_max_size = ProtoMaxSize, huff = Huff, pending_upd = PendingUpd, static_names = StaticNames, by_name = ByName, by_pair = ByPair}.
+make_hpackctx(Table, Tail, Head, Size, MaxSize, ProtoMaxSize, Huff, PendingUpd, StaticNames, ByName, ByPair, Indexed) -> #hpackctx{table = Table, tail = Tail, head = Head, size = Size, max_size = MaxSize, proto_max_size = ProtoMaxSize, huff = Huff, pending_upd = PendingUpd, static_names = StaticNames, by_name = ByName, by_pair = ByPair, indexed = Indexed}.
 hpackctx_p(X) -> is_record(X, hpackctx).
 hpackctx_table(#hpackctx{table = Val}) -> Val.
 hpackctx_with_table(Rec, Val) -> Rec#hpackctx{table = Val}.
@@ -65,6 +65,8 @@ hpackctx_by_name(#hpackctx{by_name = Val}) -> Val.
 hpackctx_with_by_name(Rec, Val) -> Rec#hpackctx{by_name = Val}.
 hpackctx_by_pair(#hpackctx{by_pair = Val}) -> Val.
 hpackctx_with_by_pair(Rec, Val) -> Rec#hpackctx{by_pair = Val}.
+hpackctx_indexed(#hpackctx{indexed = Val}) -> Val.
+hpackctx_with_indexed(Rec, Val) -> Rec#hpackctx{indexed = Val}.
 
 make_h2settingsvals(Ok, ErrCode, HdrTbl, InitWin, MaxFrame, MaxStreams, MinHdrTbl, PeakInitWin) -> #h2settingsvals{ok = Ok, err_code = ErrCode, hdr_tbl = HdrTbl, init_win = InitWin, max_frame = MaxFrame, max_streams = MaxStreams, min_hdr_tbl = MinHdrTbl, peak_init_win = PeakInitWin}.
 h2settingsvals_p(X) -> is_record(X, h2settingsvals).
@@ -1329,7 +1331,20 @@ acr_h2_hpack_new(MaxTableSize) ->
         true -> 0;
         false -> MaxTableSize
     end,
-    make_hpackctx(#{}, 0, 0, 0, Msz, Msz, build_huff_table(), -1, hpack_index_names(61, #{}), #{}, #{}).
+    make_hpackctx(
+        #{},
+        0,
+        0,
+        0,
+        Msz,
+        Msz,
+        build_huff_table(),
+        -1,
+        hpack_index_names(61, #{}),
+        #{},
+        #{},
+        nil
+    ).
 
 %% Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
 % local
@@ -1404,7 +1419,8 @@ acr_h2_hpack_set_max_size(Ctx, NewMax) ->
         hpackctx_pending_upd(Ctx),
         hpackctx_static_names(Ctx),
         Bn,
-        Bp
+        Bp,
+        hpackctx_indexed(Ctx)
     ).
 
 %% Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context (clamped >= 0); a shrink evicts entries and
@@ -1441,11 +1457,36 @@ acr_h2_hpack_set_proto_max(Ctx, ProtoMax) ->
         Pend,
         hpackctx_static_names(Ctx),
         Bn,
-        Bp
+        Bp,
+        hpackctx_indexed(Ctx)
     ).
 
+%% Rebuild reverse lookup maps across live sequence range [seq..head) in ascending order (cold transition path).
+% local
+% -spec hpack_reindex(#{integer() => {string(), string()}}, integer(), integer(), #{string() => integer()}, #{string() => #{string() => integer()}}) -> {#{string() => integer()}, #{string() => #{string() => integer()}}}.
+hpack_reindex(Tbl, Seq, Head, Bn, Bp) ->
+    case (Seq >= Head) of
+        true -> al_cons(Bn, Bp);
+        false ->
+            E = maps:get(Seq, Tbl, nil),
+            Nm = al_car(E),
+            Vl = al_cdr(E),
+            Vm = case maps:is_key(Nm, Bp) of
+                true -> maps:get(Nm, Bp, nil);
+                false -> #{}
+            end,
+            hpack_reindex(
+                Tbl,
+                al_wrap((Seq + 1)),
+                Head,
+                al_put(Bn, Nm, Seq),
+                al_put(Bp, Nm, al_put(Vm, Vl, Seq))
+            )
+    end.
+
 %% Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
-%% idx maintains the encoder-only reverse maps (decoder inserts skip them; bindings always name live entries).
+%% maintains reverse maps when idx or already indexed so decoder-only contexts pay zero map cost while
+%% already-indexed contexts update incrementally without rebuilding.
 % local
 % -spec hpack_insert(hpackctx(), string(), string(), boolean()) -> hpackctx().
 hpack_insert(Ctx, Name, Val, Idx) ->
@@ -1453,6 +1494,8 @@ hpack_insert(Ctx, Name, Val, Idx) ->
     Msz = hpackctx_max_size(Ctx),
     Pmsz = hpackctx_proto_max_size(Ctx),
     Ht = hpackctx_huff(Ctx),
+    WasIdx = hpackctx_indexed(Ctx),
+    Maint = case Idx of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> WasIdx end,
     case (Esz > Msz) of
         true ->
             make_hpackctx(
@@ -1466,25 +1509,42 @@ hpack_insert(Ctx, Name, Val, Idx) ->
                 hpackctx_pending_upd(Ctx),
                 hpackctx_static_names(Ctx),
                 #{},
-                #{}
+                #{},
+                WasIdx
             );
         false ->
             {values, Tbl, Bn, Bp, Tail, Head, Sz} = hpack_evict(
                 hpackctx_table(Ctx),
-                hpackctx_by_name(Ctx),
-                hpackctx_by_pair(Ctx),
+                case al_truthy(WasIdx) of
+                    true -> hpackctx_by_name(Ctx);
+                    false -> #{}
+                end,
+                case al_truthy(WasIdx) of
+                    true -> hpackctx_by_pair(Ctx);
+                    false -> #{}
+                end,
                 hpackctx_tail(Ctx),
                 hpackctx_head(Ctx),
                 hpackctx_size(Ctx),
                 al_wrap((Msz - Esz))
             ),
-            Bp1 = case al_truthy(Idx) of
+            Rebuilt = case (al_truthy(Idx) andalso (not al_truthy(WasIdx)) andalso (Tail < Head)) of
+                true -> hpack_reindex(Tbl, Tail, Head, #{}, #{});
+                false -> al_cons(Bn, Bp)
+            end,
+            Bn0 = al_car(Rebuilt),
+            Bp0 = al_cdr(Rebuilt),
+            Bn1 = case al_truthy(Maint) of
+                true -> al_put(Bn0, Name, Head);
+                false -> #{}
+            end,
+            Bp1 = case al_truthy(Maint) of
                 true ->
-                    al_put(Bp, Name, al_put(case maps:is_key(Name, Bp) of
-    true -> maps:get(Name, Bp, nil);
+                    al_put(Bp0, Name, al_put(case maps:is_key(Name, Bp0) of
+    true -> maps:get(Name, Bp0, nil);
     false -> #{}
 end, Val, Head));
-                false -> Bp
+                false -> #{}
             end,
             make_hpackctx(
                 al_put(Tbl, Head, al_cons(Name, Val)),
@@ -1496,11 +1556,9 @@ end, Val, Head));
                 Ht,
                 hpackctx_pending_upd(Ctx),
                 hpackctx_static_names(Ctx),
-                case al_truthy(Idx) of
-                    true -> al_put(Bn, Name, Head);
-                    false -> Bn
-                end,
-                Bp1
+                Bn1,
+                Bp1,
+                Maint
             )
     end.
 
@@ -1539,31 +1597,62 @@ hpack_static_exact(Name, Val, Idx) ->
             end
     end.
 
-%% Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first.
+%% Rebuild reverse lookup maps once in O(N) when encoder-side lookup first touches an unindexed context.
 % local
-% -spec hpack_find_dynamic(hpackctx(), string(), string(), integer()) -> {integer(), boolean()}.
+% -spec hpack_ensure_indexed(hpackctx()) -> hpackctx().
+hpack_ensure_indexed(Ctx) ->
+    case al_truthy(hpackctx_indexed(Ctx)) of
+        true -> Ctx;
+        false ->
+            Tail = hpackctx_tail(Ctx),
+            Head = hpackctx_head(Ctx),
+            Rebuilt = case (Tail < Head) of
+                true -> hpack_reindex(hpackctx_table(Ctx), Tail, Head, #{}, #{});
+                false -> al_cons(#{}, #{})
+            end,
+            make_hpackctx(
+                hpackctx_table(Ctx),
+                Tail,
+                Head,
+                hpackctx_size(Ctx),
+                hpackctx_max_size(Ctx),
+                hpackctx_proto_max_size(Ctx),
+                hpackctx_huff(Ctx),
+                hpackctx_pending_upd(Ctx),
+                hpackctx_static_names(Ctx),
+                al_car(Rebuilt),
+                al_cdr(Rebuilt),
+                true
+            )
+    end.
+
+%% Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first;
+%% rebuilds reverse maps once in O(N) on first encoder-side dynamic lookup of a decoder-populated context.
+% local
+% -spec hpack_find_dynamic(hpackctx(), string(), string(), integer()) -> {integer(), boolean(), hpackctx()}.
 hpack_find_dynamic(Ctx, Name, Val, First) ->
-    Head1 = al_wrap((hpackctx_head(Ctx) - 1)),
-    Bp = hpackctx_by_pair(Ctx),
+    Ctx1 = hpack_ensure_indexed(Ctx),
+    Head1 = al_wrap((hpackctx_head(Ctx1) - 1)),
+    Bp = hpackctx_by_pair(Ctx1),
     Pseq = case maps:is_key(Name, Bp) of
         true -> al_map_get_or(maps:get(Name, Bp, nil), Val, -1);
         false -> -1
     end,
     case (Pseq >= 0) of
-        true -> al_cons(al_wrap((62 + al_wrap((Head1 - Pseq)))), true);
+        true -> {values, al_wrap((62 + al_wrap((Head1 - Pseq)))), true, Ctx1};
         false -> case (First > 0) of
-            true -> [First];
-            false -> Nseq = al_map_get_or(hpackctx_by_name(Ctx), Name, -1),
+            true -> {values, First, nil, Ctx1};
+            false -> Nseq = al_map_get_or(hpackctx_by_name(Ctx1), Name, -1),
             case (Nseq >= 0) of
-                true -> [al_wrap((62 + al_wrap((Head1 - Nseq))))];
-                false -> [0]
+                true -> {values, al_wrap((62 + al_wrap((Head1 - Nseq)))), nil, Ctx1};
+                false -> {values, 0, nil, Ctx1}
             end
         end
     end.
 
-%% Search static then dynamic table for (name . val) in O(1), returning (cons index exact-match-p).
+%% Search static then dynamic table for (name . val) in O(1), returning (values index exact-match-p ctx).
 % local
-% -spec hpack_find(hpackctx(), string(), string()) -> {integer(), boolean()}.
+% -spec hpack_find(hpackctx(), string(), string()) -> {integer(), boolean(), hpackctx()}.
 hpack_find(Ctx, Name, Val) ->
     First = al_map_get_or(hpackctx_static_names(Ctx), Name, 0),
     Exact = case (First =:= 0) of
@@ -1571,7 +1660,7 @@ hpack_find(Ctx, Name, Val) ->
         false -> hpack_static_exact(Name, Val, First)
     end,
     case (Exact > 0) of
-        true -> al_cons(Exact, true);
+        true -> {values, Exact, true, Ctx};
         false -> hpack_find_dynamic(Ctx, Name, Val, First)
     end.
 
@@ -1588,7 +1677,7 @@ hpack_encode_str(Ht, S, UseHuffman, Acc) ->
         false -> [S | al_cons(acr_h2_hpack_int_encode(al_len(S), 0, 7), Acc)]
     end.
 
-%% Encode header list sequentially, threading updated HpackCtx.
+%% Encode header list sequentially, threading updated (and indexed) HpackCtx.
 % local
 % -spec hpack_encode_loop(hpackctx(), list({string(), string()}), boolean(), list(string())) -> {string(), hpackctx()}.
 hpack_encode_loop(Ctx, Hdrs, UseHuffman, Acc) ->
@@ -1598,20 +1687,18 @@ hpack_encode_loop(Ctx, Hdrs, UseHuffman, Acc) ->
             H = al_car(Hdrs),
             Name = al_car(H),
             Val = al_cdr(H),
-            Found = hpack_find(Ctx, Name, Val),
-            Idx = al_car(Found),
-            Exact = al_cdr(Found),
             Ht = hpackctx_huff(Ctx),
+            {values, Idx, Exact, Ctx0} = hpack_find(Ctx, Name, Val),
             case al_truthy(Exact) of
                 true -> Wire = acr_h2_hpack_int_encode(Idx, 128, 7),
-                hpack_encode_loop(Ctx, al_cdr(Hdrs), UseHuffman, al_cons(Wire, Acc));
+                hpack_encode_loop(Ctx0, al_cdr(Hdrs), UseHuffman, al_cons(Wire, Acc));
                 false -> case (Idx > 0) of
                     true -> Chunks = hpack_encode_str(Ht, Val, UseHuffman, al_cons(acr_h2_hpack_int_encode(Idx, 64, 6), Acc)),
-                    Ctx1 = hpack_insert(Ctx, Name, Val, true),
+                    Ctx1 = hpack_insert(Ctx0, Name, Val, true),
                     hpack_encode_loop(Ctx1, al_cdr(Hdrs), UseHuffman, Chunks);
                     false -> NameChunks = hpack_encode_str(Ht, Name, UseHuffman, al_cons(bytes_byte(64), Acc)),
                     Chunks_1 = hpack_encode_str(Ht, Val, UseHuffman, NameChunks),
-                    Ctx1_1 = hpack_insert(Ctx, Name, Val, true),
+                    Ctx1_1 = hpack_insert(Ctx0, Name, Val, true),
                     hpack_encode_loop(Ctx1_1, al_cdr(Hdrs), UseHuffman, Chunks_1)
                 end
             end
@@ -1635,7 +1722,8 @@ acr_h2_hpack_encode(Ctx, Headers, UseHuffman) ->
                 -1,
                 hpackctx_static_names(Ctx),
                 hpackctx_by_name(Ctx),
-                hpackctx_by_pair(Ctx)
+                hpackctx_by_pair(Ctx),
+                hpackctx_indexed(Ctx)
             ),
             hpack_encode_loop(Ctx1, Headers, UseHuffman, [acr_h2_hpack_int_encode(Pend, 32, 5)])
     end.

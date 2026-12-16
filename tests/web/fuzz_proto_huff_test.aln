@@ -1165,10 +1165,223 @@
               (and (fx= (qpack/qpackdecres-status qdec-ric1-static) 2)
                    (fx= (qpack/qpackdecres-err qdec-ric1-static) 512))))))
 
+;; Regression tests for mixed encoder/decoder reverse-index consistency in acr_h3_qpack and acr_h2_hpack.
+(def- test-hpack-qpack-mixed-index () -> bool
+  (let* ((ht (huff/acr-huff-build-table))
+         (qt0 (qpack/qpack-table-new 4096 16))
+         (insts (cat (qpack/qpack-enc-set-cap 4096)
+                     (qpack/qpack-enc-insert-literal "x-dec-a" "val1" nil ht)
+                     (qpack/qpack-enc-insert-literal "x-dec-b" "val2" nil ht)
+                     (qpack/qpack-enc-duplicate 1)))
+         (sr1 (qpack/qpack-apply-encoder-stream qt0 insts))
+         (qt1 (qpack/qpackstreamres-tbl sr1))
+         ;; Encoding on a decoder-populated QPACK table must reuse live dynamic entries (0 new encoder insts, RIC=3).
+         (qenc1 (qpack/qpack-encode-section-stream qt1 1 (list (cons "x-dec-a" "val1") (cons "x-dec-b" "val2")) nil))
+         ;; QPACK pure-reuse encode on decoder-populated table transitions to indexed mode; re-encoding reuses cleanly.
+         (qenc1b (qpack/qpack-encode-section-stream (qpack/qpackencres-tbl qenc1) 2
+                   (list (cons "x-dec-a" "val1") (cons "x-dec-b" "val2")) nil))
+         (qdec1b (qpack/qpack-decode-section-dyn qt1 (qpack/qpackencres-block qenc1b)))
+         ;; QPACK capped max-ref predecessor across duplicate entries and partial eviction (max-blocked = 0).
+         (qnb0 (qpack/qpack-table-new 4096 0))
+         (qnb1 (qpack/qpackstreamres-tbl
+                 (qpack/qpack-apply-encoder-stream qnb0
+                   (cat (qpack/qpack-enc-set-cap 4096)
+                        (qpack/qpack-enc-insert-literal "x-dup" "v" nil ht)
+                        (qpack/qpack-enc-insert-literal "x-mid" "m" nil ht)
+                        (qpack/qpack-enc-duplicate 1)))))
+         (qnb2 (qpack/qpackstreamres-tbl (qpack/qpack-apply-decoder-stream qnb1 (qpack/qpack-enc-ic-inc 2))))
+         (qnb-enc1 (qpack/qpack-encode-section-stream qnb2 1 (list (cons "x-dup" "v")) nil))
+         (qnb-ev-opt (qpack/qpack-table-set-cap (qpack/qpackencres-tbl qnb-enc1) 76))
+         (qnb-ev (if (null qnb-ev-opt) qnb2 qnb-ev-opt))
+         (qnb-enc2 (qpack/qpack-encode-section-stream qnb-ev 2 (list (cons "x-dup" "v")) nil))
+         ;; Mixing an encoder-side insert then another decoder-side insert must keep qpack-table-find exact.
+         (qt2-opt (qpack/qpack-table-insert qt1 "x-enc-c" "val3"))
+         (qt2 (if (null qt2-opt) qt1 qt2-opt))
+         (sr2 (qpack/qpack-apply-encoder-stream qt2 (qpack/qpack-enc-insert-literal "x-dec-d" "val4" nil ht)))
+         (qt3 (qpack/qpackstreamres-tbl sr2))
+         ;; Overwriting an existing name via decoder stream must return the newest index (not a stale indexed one).
+         (sr3 (qpack/qpack-apply-encoder-stream qt3 (qpack/qpack-enc-insert-literal "x-enc-c" "val5" nil ht)))
+         (qt4 (qpack/qpackstreamres-tbl sr3))
+         ;; Transitioning back to encoder-side insert must rebuild reverse maps including exact oldest live index ndr.
+         (qt5-opt (qpack/qpack-table-insert qt4 "x-enc-e" "val6"))
+         (qt5 (if (null qt5-opt) qt4 qt5-opt))
+         (qold1 (qpack/qpackstreamres-tbl
+                  (qpack/qpack-apply-encoder-stream (qpack/qpack-table-new 4096 16)
+                    (cat (qpack/qpack-enc-set-cap 4096)
+                         (qpack/qpack-enc-insert-literal "x-oldest" "v0" nil ht)
+                         (qpack/qpack-enc-insert-literal "x-second" "v1" nil ht)))))
+         (qold2-opt (qpack/qpack-table-insert qold1 "x-third" "v2"))
+         (qold2 (if (null qold2-opt) qold1 qold2-opt))
+         ;; HPACK: decoding onto an HpackCtx and then encoding exact-hit batches must reindex once and reuse live
+         ;; dynamic entries; encode -> decode -> encode must find the newest decoded entry rather than stale maps.
+         (hc0 (h2hp/acr-h2-hpack-new 4096))
+         (he1 (h2hp/acr-h2-hpack-encode hc0 (list (cons "x-foo" "bar") (cons "x-foo" "baz") (cons "x-qux" "1")) t))
+         (hd0 (h2hp/acr-h2-hpack-new 4096))
+         (hdec-ok (match (h2hp/hpack-decode-block hd0 (car he1))
+                    ((h2hp/HpDecOk _ hd1)
+                     (let* ((he-ex1 (h2hp/acr-h2-hpack-encode hd1
+                                      (list (cons "x-foo" "bar") (cons "x-qux" "1") (cons "x-foo" "bar")) nil))
+                            (he-ex2 (h2hp/acr-h2-hpack-encode (cdr he-ex1)
+                                      (list (cons "x-foo" "baz") (cons "x-foo" "bar")) nil))
+                            (he2 (h2hp/acr-h2-hpack-encode (cdr he-ex2)
+                                   (list (cons "x-foo" "bar") (cons "x-foo" "other") (cons "x-qux" "1")) nil))
+                            (w2 (car he2))
+                            (hd2 (cdr he2))
+                            ;; Decode a fresh pair onto hd2 (currently indexed), then re-encode it: must index in 1 byte.
+                            (he3 (h2hp/acr-h2-hpack-encode (h2hp/acr-h2-hpack-new 4096) (list (cons "x-fresh" "nv")) nil))
+                            (hdec2 (h2hp/hpack-decode-block hd2 (car he3))))
+                       (and (fx= (len (car he-ex1)) 3)
+                            (fx= (len (car he-ex2)) 2)
+                            (fx= (len w2) 10)
+                            (match hdec2
+                              ((h2hp/HpDecOk _ hd3)
+                               (let ((he4 (h2hp/acr-h2-hpack-encode hd3 (list (cons "x-fresh" "nv")) nil)))
+                                 (fx= (len (car he4)) 1)))
+                              (_ nil)))))
+                    (_ nil))))
+    (and (chk "qpack-dec-stream-ok" (fx= (qpack/qpackstreamres-err sr1) 0))
+         (chk "qpack-dec-find-upto-reuses-live"
+              (and (fx= (len (qpack/qpackencres-enc-insts qenc1)) 0)
+                   (fx= (qpack/qpackencres-ric qenc1) 3)
+                   (fx= (len (qpack/qpackencres-enc-insts qenc1b)) 0)
+                   (fx= (qpack/qpackencres-ric qenc1b) 3)
+                   (fx= (qpack/qpackdecres-status qdec1b) 0)
+                   (equal (qpack/qpackdecres-fields qdec1b)
+                          (list (cons "x-dec-a" "val1") (cons "x-dec-b" "val2")))))
+         (chk "qpack-pred-dup-and-evict"
+              (and (fx= (len (qpack/qpackencres-enc-insts qnb-enc1)) 0)
+                   (fx= (qpack/qpackencres-ric qnb-enc1) 1)
+                   (fx= (qpack/qpacktable-dropped-count qnb-ev) 1)
+                   (fx= (qpack/qpack-table-find qnb-ev "x-dup" "v" t) 2)
+                   (fx= (qpack/qpackencres-ric qnb-enc2) 0)))
+         (chk "qpack-mixed-find-dec-a" (fx= (qpack/qpack-table-find qt3 "x-dec-a" "val1" t) 2))
+         (chk "qpack-mixed-find-enc-c" (fx= (qpack/qpack-table-find qt3 "x-enc-c" "val3" t) 3))
+         (chk "qpack-mixed-find-dec-d" (fx= (qpack/qpack-table-find qt3 "x-dec-d" "val4" t) 4))
+         (chk "qpack-mixed-find-dec-d-name" (fx= (qpack/qpack-table-find qt3 "x-dec-d" "" nil) 4))
+         (chk "qpack-mixed-newest-name" (fx= (qpack/qpack-table-find qt4 "x-enc-c" "" nil) 5))
+         (chk "qpack-mixed-reindexed-find"
+              (and (fx= (qpack/qpack-table-find qt5 "x-dec-a" "val1" t) 2)
+                   (fx= (qpack/qpack-table-find qt5 "x-dec-d" "val4" t) 4)
+                   (fx= (qpack/qpack-table-find qt5 "x-enc-c" "" nil) 5)
+                   (fx= (qpack/qpack-table-find qt5 "x-enc-e" "val6" t) 6)
+                   (fx= (qpack/qpack-table-find qold2 "x-oldest" "v0" t) 0)))
+         (chk "hpack-dec-then-enc-reuses-dynamic" hdec-ok))))
+
+;; AVL predecessor pin: 4 duplicate ("x-dup", "v") inserts build a height-3 IdxSet {0, 1, 2, 3} with root 1;
+;; with max-blocked=0 and known-received=3 (max-ref=2), predecessor search must descend right to pick abs=2 (RIC=3).
+(def- test-qpack-avl-pred () -> bool
+  (let* ((ht (huff/acr-huff-build-table))
+         (qt0 (qpack/qpack-table-new 4096 0))
+         (insts (cat (qpack/qpack-enc-set-cap 4096)
+                     (qpack/qpack-enc-insert-literal "x-dup" "v" nil ht)
+                     (qpack/qpack-enc-duplicate 0)
+                     (qpack/qpack-enc-duplicate 0)
+                     (qpack/qpack-enc-duplicate 0)))
+         (sr1 (qpack/qpack-apply-encoder-stream qt0 insts))
+         (sr2 (qpack/qpack-apply-decoder-stream (qpack/qpackstreamres-tbl sr1) (qpack/qpack-enc-ic-inc 3)))
+         (qt2 (qpack/qpackstreamres-tbl sr2))
+         (enc (qpack/qpack-encode-section-stream qt2 1 (list (cons "x-dup" "v")) nil))
+         (dec (qpack/qpack-decode-section-dyn qt2 (qpack/qpackencres-block enc))))
+    (and (chk "qpack-avl-pred-streams-ok"
+              (and (fx= (qpack/qpackstreamres-err sr1) 0) (fx= (qpack/qpackstreamres-err sr2) 0)))
+         (chk "qpack-avl-pred-ric3-optimal"
+              (and (fx= (len (qpack/qpackencres-enc-insts enc)) 0)
+                   (fx= (qpack/qpackencres-ric enc) 3)
+                   (equal (qpack/qpackencres-block enc) (cat (bytes-byte 4) (bytes-byte 1) (bytes-byte 129)))
+                   (fx= (qpack/qpackdecres-status dec) 0)
+                   (equal (qpack/qpackdecres-fields dec) (list (cons "x-dup" "v"))))))))
+
+;; Build a list of n copies of (name . val) in O(n) tail-recursively.
+(def- rep-hdr ((n i64) (p (pair str str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) acc (rep-hdr (fx- n 1) p (cons p acc))))
+
+;; Populate a QPACK decoder table with entries [i..n) via encoder-stream literal inserts.
+(def- qpack-fill-dec-buf ((i i64) (n i64) (ht huff/HuffTable) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (qpack-fill-dec-buf (fx+ i 1) n ht
+      (cons (qpack/qpack-enc-insert-literal "x-k" (str i) nil ht) acc))))
+
+;; Encode one raw HPACK literal-with-incremental-indexing field ("x-h", val).
+(def- hpack-lit-field ((val str)) -> str
+  (cat (bytes-byte 64) (bytes-byte 3) "x-h" (bytes-byte (len val)) val))
+
+;; Build one HPACK block of literal-with-indexing fields for indices [i..end).
+(def- hpack-fill-block ((i i64) (end i64) (acc (list str))) -> str
+  (if (fx>= i end) (bytes-concat (reverse acc))
+    (hpack-fill-block (fx+ i 1) end (cons (hpack-lit-field (str i)) acc))))
+
+;; Decode blocks of 500 entries into ctx to populate [i..n) live HPACK entries without hitting max-header-list.
+(def- hpack-fill-dec ((ctx h2hp/HpackCtx) (i i64) (n i64)) -> (? h2hp/HpackCtx)
+  (if (fx>= i n) ctx
+    (let* ((end (if (fx< (fx+ i 500) n) (fx+ i 500) n))
+           (blk (hpack-fill-block i end nil)))
+      (match (h2hp/hpack-decode-block ctx blk)
+        ((h2hp/HpDecOk _ c1) (hpack-fill-dec c1 end n))
+        (_ nil)))))
+
+;; Run k alternating QPACK decoder-insert / encoder-lookup / section-ack steps; must stay O(k log N).
+(def- qpack-alt-loop ((tbl qpack/QpackTable) (ht huff/HuffTable) (i i64) (k i64)) -> bool
+  (if (fx>= i k) t
+    (let* ((v (str (fx+ 20000 i)))
+           (sr1 (qpack/qpack-apply-encoder-stream tbl (qpack/qpack-enc-insert-literal "x-k" v nil ht))))
+      (if (not (fx= (qpack/qpackstreamres-err sr1) 0)) nil
+        (let* ((t1 (qpack/qpackstreamres-tbl sr1))
+               (er (qpack/qpack-encode-section-stream t1 1 (list (cons "x-k" v)) nil)))
+          (if (or (not (fx= (len (qpack/qpackencres-enc-insts er)) 0))
+                  (not (fx= (qpack/qpackencres-ric er) (qpack/qpacktable-insert-count t1))))
+            nil
+            (let ((sr2 (qpack/qpack-apply-decoder-stream (qpack/qpackencres-tbl er) (qpack/qpack-enc-section-ack 1))))
+              (if (not (fx= (qpack/qpackstreamres-err sr2) 0)) nil
+                (qpack-alt-loop (qpack/qpackstreamres-tbl sr2) ht (fx+ i 1) k)))))))))
+
+;; Run k alternating HPACK decoder-insert / encoder-lookup steps; must stay O(k).
+(def- hpack-alt-loop ((ctx h2hp/HpackCtx) (i i64) (k i64)) -> bool
+  (if (fx>= i k) t
+    (let ((v (str (fx+ 20000 i))))
+      (match (h2hp/hpack-decode-block ctx (hpack-lit-field v))
+        ((h2hp/HpDecOk _ c1)
+         (let ((er (h2hp/acr-h2-hpack-encode c1 (list (cons "x-h" v)) nil)))
+           (if (not (fx= (len (car er)) 1)) nil
+             (hpack-alt-loop (cdr er) (fx+ i 1) k))))
+        (_ nil)))))
+
+;; Scaling regression: verifies O(N + H) exact-hit batches and O(K log N) / O(K) alternating
+;; decoder-insert / encoder-lookup steps on both QPACK and HPACK stay bounded without quadratic rebuilds.
+(def- test-hpack-qpack-scaling () -> bool
+  (let* ((ht (huff/acr-huff-build-table))
+         (qsr (qpack/qpack-apply-encoder-stream (qpack/qpack-table-new 65536 16)
+                (cat (qpack/qpack-enc-set-cap 65536) (qpack-fill-dec-buf 0 1500 ht nil))))
+         (qt1 (qpack/qpackstreamres-tbl qsr))
+         (qhits (rep-hdr 12000 (cons "x-k" "0") nil))
+         (qer (qpack/qpack-encode-section-stream qt1 1 qhits nil))
+         (qack (qpack/qpack-apply-decoder-stream (qpack/qpackencres-tbl qer) (qpack/qpack-enc-section-ack 1)))
+         (hc1 (hpack-fill-dec (h2hp/acr-h2-hpack-new 165000) 0 4000))
+         (hhits (rep-hdr 12000 (cons "x-h" "0") nil))
+         (hpack-ok
+           (if (null hc1) nil
+             (let* ((sz0 (h2hp/hpackctx-size hc1))
+                    (her (h2hp/acr-h2-hpack-encode hc1 hhits nil)))
+               (and (fx= (len (car her)) 36000)
+                    (fx= (h2hp/hpackctx-size (cdr her)) sz0)
+                    (hpack-alt-loop (cdr her) 0 1500))))))
+    (and (chk "qpack-scaling-fill-ok"
+              (and (fx= (qpack/qpackstreamres-err qsr) 0)
+                   (fx= (qpack/qpacktable-insert-count qt1) 1500)))
+         (chk "qpack-scaling-exact-hit-onh"
+              (and (fx= (len (qpack/qpackencres-enc-insts qer)) 0)
+                   (fx= (qpack/qpackencres-ric qer) 1)
+                   (fx= (qpack/qpackstreamres-err qack) 0)))
+         (chk "qpack-scaling-alternating-ok"
+              (qpack-alt-loop (qpack/qpackstreamres-tbl qack) ht 0 1500))
+         (chk "hpack-scaling-exact-hit-and-alternating-ok" hpack-ok))))
+
 ;; Entry point: run every fuzz family; any property violation raises with its label.
 (def main () -> i64
   (if (and (test-huffman)
            (test-wasm32-hpack-qpack)
+           (test-hpack-qpack-mixed-index)
+           (test-qpack-avl-pred)
+           (test-hpack-qpack-scaling)
            (test-jwt-claims)
            (test-jwt-mw)
            (cookie-fuzz-loop 0 300 777)
