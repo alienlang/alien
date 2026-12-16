@@ -60,6 +60,8 @@
     (if (fx>= i n) -1
       (let ((b (byte s i)))
         (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n)) (find-close-paren s (fx+ i 2) n d))
+          ((or (fx= b 34) (fx= b 39)) (find-close-paren s (skip-qstr s (fx+ i 1) n b) n d))
           ((fx= b 40) (find-close-paren s (fx+ i 1) n (fx+ d 1)))
           ((fx= b 41) (if (fx= d 1) i (find-close-paren s (fx+ i 1) n (fx- d 1))))
           (t (find-close-paren s (fx+ i 1) n d))))))
@@ -68,6 +70,8 @@
     (if (fx>= i end) -1
       (let ((b (byte s i)))
         (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) end)) (find-top-comma s (fx+ i 2) end d))
+          ((or (fx= b 34) (fx= b 39)) (find-top-comma s (skip-qstr s (fx+ i 1) end b) end d))
           ((or (fx= b 40) (fx= b 91)) (find-top-comma s (fx+ i 1) end (fx+ d 1)))
           ((or (fx= b 41) (fx= b 93)) (find-top-comma s (fx+ i 1) end (if (fx> d 0) (fx- d 1) 0)))
           ((and (fx= b 44) (fx= d 0)) i)

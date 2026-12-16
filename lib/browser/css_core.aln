@@ -1160,9 +1160,7 @@
         ((not has-v)
          (if (fx= (len fb) 0) (cons "" (fx- bud 1))
            (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen)))
-        ((not (null (member vname seen)))
-         (if (fx= (len fb) 0) (cons "" (fx- bud 1))
-           (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen)))
+        ((not (null (member vname seen))) (cons "" (fx- bud 1)))
         (t
          (let* ((sv (get vars vname))
                 (r (resolve-css-var-b sv vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len sv) 6))) (cons vname seen))))
@@ -1364,6 +1362,8 @@
       best
       (let ((b (byte s i)))
         (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n)) (last-combinator s (fx+ i 2) n depth best))
+          ((or (fx= b 34) (fx= b 39)) (last-combinator s (skip-css-string s (fx+ i 1) n b) n depth best))
           ((or (fx= b 40) (fx= b 91)) (last-combinator s (fx+ i 1) n (fx+ depth 1) best))
           ((or (fx= b 41) (fx= b 93)) (last-combinator s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) best))
           ((and (fx= depth 0) (or (ws? b) (fx= b 62) (fx= b 43) (fx= b 126))) (last-combinator s (fx+ i 1) n depth i))
