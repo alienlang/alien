@@ -4966,7 +4966,7 @@ function xaAirOptLFnPostRo(fn, roFns) {
           const f3b = (al_eq(f3, f2b) ? f3 : xaAirOptR1Sar3Fn(f3));
           const f4 = xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b));
           const f5 = xaAirOptR1Load2WinFn(f4);
-          const f6 = (al_eq(f5, f4) ? f5 : xaAirOptR1SinkBrFn(f5));
+          const f6 = xaAirOptKbLo32Fn((al_eq(f5, f4) ? f5 : xaAirOptR1SinkBrFn(f5)));
           const f7 = (() => {
             const fa = xaAirFnAttrs(f6);
             if ((al_truthy(xaAirVHasAttrP(fa, "tgt-wasm")) || al_truthy(xaAirVHasAttrP(fa, "opt-size")))) {

@@ -5560,7 +5560,7 @@ xa_air_opt_l_kind_guard_fold(Fn) ->
 %% W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
 xa_air_opt_l_fn_pre(Fn0) ->
     WasmP = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn0), "tgt-wasm"),
-    F0 = xa_air_opt_l_alg_fold_fn(xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(Fn0))))))))),
+    F0 = xa_air_opt_l_alg_fold_fn(xa_air_opt_l_ifconv_fn(xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_kb_lo32_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(Fn0)))))))))),
     F1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(F0)),
     Caps1 = xa_air_fn_caps(F1),
     F2 = case ((not (F1 =:= F0)) andalso
@@ -5574,7 +5574,7 @@ xa_air_opt_l_fn_pre(Fn0) ->
         true -> xa_air_opt_l_o2_pre(F2);
         false -> xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_o2_pre(xa_air_opt_l_unroll_scan_fn(F2))))
     end,
-    F4 = xa_air_opt_l_o2_post_pre(F3),
+    F4 = xa_air_opt_kb_lo32_fn(xa_air_opt_l_o2_post_pre(F3)),
     case al_truthy(WasmP) of
         true -> F4;
         false -> xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(F4))
