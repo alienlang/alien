@@ -1,6 +1,8 @@
+;; Advance SOM linear congruential RNG state.
 (def- rng-next ((s i64)) -> i64
   (fxand (fx+ (fx* s 1309) 13849) 65535))
 
+;; Initialize 100 balls (x, y, xv, yv) from SOM RNG seed.
 (def- init-balls ((b !i32-vec) (i i64) (seed i64)) -> !i32-vec
   (if (fx>= i 400)
     b
@@ -41,12 +43,14 @@
                ((b5 !i32-vec) (i32-vec-set b4 400 (fx+ (i32-vec-ref b4 400) 1))))
           (step-balls b5 (fx+ idx 4)))))))
 
+;; Simulate 50 steps of 100-ball physics and return total wall bounces.
 (def- sim-steps ((b !i32-vec) (s i64)) -> i64
   (if (fx>= s 50)
     (i32-vec-ref b 400)
     (let (((b1 !i32-vec) (step-balls b 0)))
       (sim-steps b1 (fx+ s 1)))))
 
+;; Run one full benchmark inner workload and verify canonical AWFY checksum.
 (def- run-inner ((i i64) (n i64) (ok bool)) -> bool
   (if (fx>= i n)
     ok
@@ -55,17 +59,20 @@
            (c (sim-steps b 0)))
       (run-inner (fx+ i 1) n (and ok (fx= c 1331))))))
 
+;; Insertion-sort inner shift for benchmark timing samples.
 (def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
   (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
     (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
     (values v j)))
 
+;; Insertion-sort timing samples ascending to extract min and median.
 (def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
   (if (fx>= i n) v
     (let ((key (i64-vec-ref v i)))
       (bind (v1 j) (sort-shift v (fx- i 1) key)
         (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
 
+;; Run `outer` timed rounds and record elapsed microseconds.
 (def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
   (if (fx>= i outer)
     (values ts ok)
@@ -74,14 +81,17 @@
            (t1 (sys-time-ns)))
       (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
 
+;; CLI entrypoint matching bench/awfy/aln conventions: args[1]=outer, args[2]=inner.
 (def xa-cli-main () -> i64 !io
   (let* ((args (sys-argv))
          (outer (if (fx> (len args) 1) (int (at args 1)) 7))
-         (inner (if (fx> (len args) 2) (int (at args 2)) 1500)))
-    (let* ((_w1 (run-inner 0 inner t)) (_w2 (run-inner 0 inner t)) (_w3 (run-inner 0 inner t)))
-      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
-        (let* ((s (sort-vec ts 1 outer))
-               (med (i64-vec-ref s (fx/ outer 2)))
-               (mn (i64-vec-ref s 0)))
-          (print (cat "RESULT Bounce median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
-          (if ok 0 1))))))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 1500))
+         (_w1 (run-inner 0 inner t))
+         (_w2 (run-inner 0 inner t))
+         (_w3 (run-inner 0 inner t)))
+    (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+      (let* ((s (sort-vec ts 1 outer))
+             (med (i64-vec-ref s (fx/ outer 2)))
+             (mn (i64-vec-ref s 0)))
+        (print (cat "RESULT Bounce median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))
