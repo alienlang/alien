@@ -1287,7 +1287,7 @@
            (rest (cdr insts))
            (op (car ins)))
       (case op
-        (0 (xa-pass1-loop rest pos vbase (xa-lbl-put (car (cdr ins)) (fx+ vbase pos) tbl)))
+        (0 (xa-pass1-loop rest pos vbase (xa-lbl-put-strict (car (cdr ins)) (fx+ vbase pos) tbl)))
         ((46 47) (xa-pass1-loop rest (fx+ pos 8) vbase tbl))
         (48 (xa-pass1-loop rest (fx+ pos (len (car (cdr ins)))) vbase tbl))
         (49 (xa-pass1-loop rest (fx+ pos (car (cdr ins))) vbase tbl))
@@ -1420,7 +1420,7 @@
     (let* ((ins (car insts))
            (op (car ins)))
       (if (fx= op 0)
-        (xa-pass1-align-loop (cdr insts) pos vbase acnt (xa-lbl-put (nth 1 ins) (cons (fx+ vbase pos) acnt) tbl))
+        (xa-pass1-align-loop (cdr insts) pos vbase acnt (xa-lbl-put-strict (nth 1 ins) (cons (fx+ vbase pos) acnt) tbl))
         (let ((sz (xa-inst-size ins pos)))
           (cond
             ((or (fx= op 51) (fx= op 50)) (xa-pass1-align-loop (cdr insts) (fx+ pos sz) vbase (fx+ acnt 1) tbl))
@@ -1449,7 +1449,7 @@
            (op (car ins)))
       (cond
         ((fx= op 0)
-         (xa-relax-pass1-loop (cdr insts) oldp newp vbase acnt tbla (xa-lbl-put (nth 1 ins) (fx+ vbase newp) tbl1) (cons ins acc)))
+         (xa-relax-pass1-loop (cdr insts) oldp newp vbase acnt tbla (xa-lbl-put-strict (nth 1 ins) (fx+ vbase newp) tbl1) (cons ins acc)))
         ((fx= op 51)
          (xa-relax-p1-align16 ins (cdr insts) oldp newp vbase acnt tbla tbl1 acc))
         ((fx= op 50)
@@ -1750,8 +1750,8 @@
                (pos (if (pairp pa) (car pa) (fxshr pa 20)))
                (addr (fx+ vbase pos)))
           (if (numberp lbl)
-            (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl (if usemap (put ltbl lbl addr) (cons (cons lbl addr) ltbl)))
-            (xa-apply-evts-nobr (cdr fevts) vbase usemap (put (if (null gtbl) (map) gtbl) lbl addr) ltbl)))
+            (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl (xa-lbl-local-put-strict lbl addr usemap ltbl))
+            (xa-apply-evts-nobr (cdr fevts) vbase usemap (xa-lbl-put-strict lbl addr gtbl) ltbl)))
         (xa-apply-evts-nobr (cdr fevts) vbase usemap gtbl ltbl)))))
 
 ;; Relax and stream-encode a top-level IR chunk, updating position, global labels, and chunk accumulator.
@@ -1776,8 +1776,8 @@
             (0
              (let ((addr (fx+ vbase p0)))
                (if (numberp lbl)
-                 (xa-relax-fn-events rest p0 vbase tbla usemap gtbl (if usemap (put ltbl lbl addr) (cons (cons lbl addr) ltbl)) brflags)
-                 (xa-relax-fn-events rest p0 vbase tbla usemap (put (if (null gtbl) (map) gtbl) lbl addr) ltbl brflags))))
+                 (xa-relax-fn-events rest p0 vbase tbla usemap gtbl (xa-lbl-local-put-strict lbl addr usemap ltbl) brflags)
+                 (xa-relax-fn-events rest p0 vbase tbla usemap (xa-lbl-put-strict lbl addr gtbl) ltbl brflags))))
             (5
              (let ((oldp (if (pairp pa) (car pa) (fxshr pa 20)))
                    (acnt (if (pairp pa) (cdr pa) (fxand pa 1048575))))
