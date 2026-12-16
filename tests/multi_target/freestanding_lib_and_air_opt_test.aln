@@ -3014,7 +3014,7 @@
                                  "(((1 8 6) (43 7 15 6 51) (10 8 -1) (140 \"ne\" 6) (141 6) (4 8 0) (21)) t)") ""))
          (ubv1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((263 16 0) 0 nil)") ""))
          (ubv2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((263 0 16) 0 nil)") ""))
-         (ubv3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((277 0 1) 0 nil)") ""))
+         (ubv3 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((279 0 1) 0 nil)") ""))
          ;; Direct `bt-rr` (op 263) encoder REX/ModRM packed 4B words (`48 0F A3 C1` & `4D 0F A3 D1`), leaf flags-def, Rule 26, and `'leaf-cfg` Win64/forbid tests!
          (uenc1 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-enc-inst-raw" "--args" "((263 1 0) 0 nil nil)") ""))
          (uenc2 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-enc-inst-raw" "--args" "((263 9 10) 0 nil nil)") ""))
@@ -3066,7 +3066,7 @@
                   (fx= (at ub5 0) 0) (not (s/contains (at ub5 1) "(1 8 6)")) (s/contains (at ub5 1) "(10 6 -1)")
                   (fx= (at ubv1 0) 0) (s/contains (at ubv1 1) "invalid reg")
                   (fx= (at ubv2 0) 0) (s/contains (at ubv2 1) "invalid reg")
-                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..276")
+                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..278")
                   (fx= (at uenc1 0) 0) (equal (s/trim (at uenc1 1)) "(288230379400400712)")
                   (fx= (at uenc2 0) 0) (equal (s/trim (at uenc2 1)) "(288230379668836173)")
                   (fx= (at ufdef 0) 0) (equal (s/trim (at ufdef 1)) "(\"cf\" \"of\" \"sf\" \"af\" \"pf\")")
@@ -6428,6 +6428,251 @@
                              " sh5=" (at sh5 1) " sh9=" (at sh9 1) " sh4=" (at sh4 1) " sh12=" (at sh12 1)
                              " fgok=" (str fg-ok-inlined) " fg5=" (str fg5-kept))) 1))))
 
+;; Direct verified AIR-L unit tests for Swing 219 mixed-width f64/(v f64 2) memfwd + DSE and H3 unique-preheader-edge cd-BCE.
+(def- run-swing219-air-unit-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((comp (tk/resolve-selftest-compiler))
+         (f-mix (cat work "/s219_mix.air"))
+         (f-cd2 (cat work "/s219_cd2.air"))
+         (mix-air
+           (cat "(air-module s219_mix\n"
+                "  (func mix_pack ((v val ((kind f64-vec))) (a f64) (b f64)) -> ((v f64 2)) (attrs (effects read write) loop-opt)\n"
+                "    (block b0 ((v val ((kind f64-vec))) (a f64) (b f64))\n"
+                "      (l.store (type f64) v (i 11) a) (l.store (type f64) v (i 19) b)\n"
+                "      (= (r (v f64 2)) (v.load (type (v f64 2)) v (i 11))) (ret r)))\n"
+                "  (func mix_ext ((v val ((kind f64-vec))) (p (v f64 2))) -> (f64) (attrs (effects read write) loop-opt)\n"
+                "    (block b0 ((v val ((kind f64-vec))) (p (v f64 2)))\n"
+                "      (v.store (type (v f64 2)) v (i 11) p)\n"
+                "      (= (r0 f64) (l.load (type f64) v (i 11))) (= (r1 f64) (l.load (type f64) v (i 19)))\n"
+                "      (= (s f64) (l.fadd r0 r1)) (ret s)))\n"
+                "  (func mix_kill ((v val ((kind f64-vec))) (p (v f64 2)) (c f64)) -> (f64) (attrs (effects read write) loop-opt)\n"
+                "    (block b0 ((v val ((kind f64-vec))) (p (v f64 2)) (c f64))\n"
+                "      (v.store (type (v f64 2)) v (i 11) p) (l.store (type f64) v (i 19) c)\n"
+                "      (= (r0 f64) (l.load (type f64) v (i 11))) (= (r1 f64) (l.load (type f64) v (i 19)))\n"
+                "      (= (s f64) (l.fadd r0 r1)) (ret s)))\n"
+                "  (func mix_dse_nw ((v val ((kind f64-vec))) (a f64) (b f64) (p (v f64 2))) -> (i64) (attrs (effects write) loop-opt)\n"
+                "    (block b0 ((v val ((kind f64-vec))) (a f64) (b f64) (p (v f64 2)))\n"
+                "      (l.store (type f64) v (i 11) a) (l.store (type f64) v (i 19) b)\n"
+                "      (v.store (type (v f64 2)) v (i 11) p) (ret (i 0))))\n"
+                "  (func mix_dse_wn ((v val ((kind f64-vec))) (a f64) (b f64) (p (v f64 2))) -> (i64) (attrs (effects write) loop-opt)\n"
+                "    (block b0 ((v val ((kind f64-vec))) (a f64) (b f64) (p (v f64 2)))\n"
+                "      (v.store (type (v f64 2)) v (i 11) p)\n"
+                "      (l.store (type f64) v (i 11) a) (l.store (type f64) v (i 19) b) (ret (i 0))))\n"
+                "  (func mix_dse_keep ((v val ((kind f64-vec))) (a f64) (b f64) (p (v f64 2))) -> (f64) (attrs (effects read write) loop-opt)\n"
+                "    (block b0 ((v val ((kind f64-vec))) (a f64) (b f64) (p (v f64 2)))\n"
+                "      (v.store (type (v f64 2)) v (i 11) p) (= (r1 f64) (l.load (type f64) v (i 19)))\n"
+                "      (l.store (type f64) v (i 11) a) (l.store (type f64) v (i 19) b) (ret r1)))\n"
+                "  (func mix_dse_part ((v val ((kind f64-vec))) (a f64) (p (v f64 2))) -> (i64) (attrs (effects write) loop-opt)\n"
+                "    (block b0 ((v val ((kind f64-vec))) (a f64) (p (v f64 2)))\n"
+                "      (v.store (type (v f64 2)) v (i 11) p) (l.store (type f64) v (i 11) a) (ret (i 0)))))\n"))
+         (cd2-air
+           (cat "(air-module s219_cd2\n"
+                "  (func cd_two_edge ((fl b1) (a val ((kind f64-vec))) (sa i64) (m1 val (fix)) (m2 val (fix)) (z f64)) -> (f64) (attrs (effects read trap div noreturn) loop-opt)\n"
+                "    (block entry ((fl b1) (a val ((kind f64-vec))) (sa i64) (m1 val (fix)) (m2 val (fix)) (z f64))\n"
+                "      (= (mb1 i64) (l.val.bits m1)) (= (mb2 i64) (l.val.bits m2))\n"
+                "      (= (ln i64) (l.load (type i64) a (i 3)))\n"
+                "      (br fl (hdr (i 0) mb1 z) (hdr (i 100) mb2 z)))\n"
+                "    (block hdr ((ia i64) (m i64) (acc f64)) (attrs loop-header)\n"
+                "      (= (g2 b1) (l.ge m (i 16))) (br g2 arm2 chk1))\n"
+                "    (block chk1 () (= (g1 b1) (l.gt m (i 0))) (br g1 arm1 done))\n"
+                "    (block arm2 () (= (c2a b1) (l.ult ia ln)) (br c2a a2_ok1 oob))\n"
+                "    (block a2_ok1 ()\n"
+                "      (= (x0 f64) (l.loadx (type f64) a ia (i 3) (i 11))) (= (ia1 i64) (l.add ia sa))\n"
+                "      (= (c2b b1) (l.ult ia1 ln)) (br c2b a2_ok2 oob))\n"
+                "    (block a2_ok2 ()\n"
+                "      (= (x1 f64) (l.loadx (type f64) a ia1 (i 3) (i 11))) (= (ia2 i64) (l.add ia1 sa))\n"
+                "      (= (s0 f64) (l.fadd acc x0)) (= (s1 f64) (l.fadd s0 x1)) (= (m_2 i64) (l.sub m (i 16)))\n"
+                "      (jump hdr ia2 m_2 s1))\n"
+                "    (block arm1 () (= (c1 b1) (l.ult ia ln)) (br c1 a1_ok oob))\n"
+                "    (block a1_ok ()\n"
+                "      (= (y0 f64) (l.loadx (type f64) a ia (i 3) (i 11))) (= (ia3 i64) (l.add ia sa))\n"
+                "      (= (s2 f64) (l.fadd acc y0)) (= (m_1 i64) (l.sub m (i 8))) (jump hdr ia3 m_1 s2))\n"
+                "    (block oob () (attrs cold) (trap bounds))\n"
+                "    (block done () (ret acc)))\n"
+                "  (func cd_one_edge ((fl b1) (a val ((kind f64-vec))) (sa i64) (m1 val (fix)) (m2 val (fix)) (z f64)) -> (f64) (attrs (effects read trap div noreturn) loop-opt)\n"
+                "    (block entry ((fl b1) (a val ((kind f64-vec))) (sa i64) (m1 val (fix)) (m2 val (fix)) (z f64))\n"
+                "      (= (mb1 i64) (l.val.bits m1)) (= (mb2 i64) (l.val.bits m2))\n"
+                "      (= (ln i64) (l.load (type i64) a (i 3)))\n"
+                "      (jump hdr (i 0) mb1 z))\n"
+                "    (block hdr ((ia i64) (m i64) (acc f64)) (attrs loop-header)\n"
+                "      (= (g2 b1) (l.ge m (i 16))) (br g2 arm2 chk1))\n"
+                "    (block chk1 () (= (g1 b1) (l.gt m (i 0))) (br g1 arm1 done))\n"
+                "    (block arm2 () (= (c2a b1) (l.ult ia ln)) (br c2a a2_ok1 oob))\n"
+                "    (block a2_ok1 ()\n"
+                "      (= (x0 f64) (l.loadx (type f64) a ia (i 3) (i 11))) (= (ia1 i64) (l.add ia sa))\n"
+                "      (= (c2b b1) (l.ult ia1 ln)) (br c2b a2_ok2 oob))\n"
+                "    (block a2_ok2 ()\n"
+                "      (= (x1 f64) (l.loadx (type f64) a ia1 (i 3) (i 11))) (= (ia2 i64) (l.add ia1 sa))\n"
+                "      (= (s0 f64) (l.fadd acc x0)) (= (s1 f64) (l.fadd s0 x1)) (= (m_2 i64) (l.sub m (i 16)))\n"
+                "      (jump hdr ia2 m_2 s1))\n"
+                "    (block arm1 () (= (c1 b1) (l.ult ia ln)) (br c1 a1_ok oob))\n"
+                "    (block a1_ok ()\n"
+                "      (= (y0 f64) (l.loadx (type f64) a ia (i 3) (i 11))) (= (ia3 i64) (l.add ia sa))\n"
+                "      (= (s2 f64) (l.fadd acc y0)) (= (m_1 i64) (l.sub m (i 8))) (jump hdr ia3 m_1 s2))\n"
+                "    (block oob () (attrs cold) (trap bounds))\n"
+                "    (block done () (ret acc))))\n"))
+         (_ (write-file f-mix mix-air))
+         (_ (write-file f-cd2 cd2-air))
+         (rm (sh/exec-cmd (list comp "--call" "xa-air-opt-s219-mix-memfwd-text" "--file-arg" f-mix) ""))
+         (rc (sh/exec-cmd (list comp "--call" "xa-air-r8-cd-strided-bce-text" "--file-arg" f-cd2) ""))
+         (mo (at rm 1))
+         (co (at rc 1))
+         (cut (lambda ((txt str) (nm str)) -> str
+                (let ((i (string-find txt (cat "(func " (cat nm " ")) 0)))
+                  (if (fx< i 0) ""
+                    (let ((j (string-find txt "\\n  (func " (fx+ i 1))))
+                      (sub txt i (if (fx< j 0) (len txt) j)))))))
+         (t-pack (cut mo "mix_pack")) (t-ext (cut mo "mix_ext")) (t-kill (cut mo "mix_kill"))
+         (t-nw (cut mo "mix_dse_nw")) (t-wn (cut mo "mix_dse_wn"))
+         (t-kp (cut mo "mix_dse_keep")) (t-pt (cut mo "mix_dse_part"))
+         (t-cd2 (cut co "cd_two_edge")) (t-cd1 (cut co "cd_one_edge"))
+         (ok (and (fx= (at rm 0) 0) (fx= (at rc 0) 0)
+                  (s/contains t-pack "(v.pack ") (not (s/contains t-pack "(v.load "))
+                  (s/contains t-ext "(v.extract (type f64) p (i 0))")
+                  (s/contains t-ext "(v.extract (type f64) p (i 1))")
+                  (not (s/contains t-ext "(l.load "))
+                  ;; Partial overwrite of lane 1 kills wide entry so lane-0 load stays `l.load` and lane-1 forwards to `c`.
+                  (s/contains t-kill "(l.load (type f64) v (i 11))") (not (s/contains t-kill "(v.extract "))
+                  (s/contains t-kill "(l.fadd r0 c)")
+                  ;; Mixed-width DSE: narrow->wide removes both scalar stores; wide->narrow removes wide store;
+                  ;; read-then-overwrite extracts lane 1 before DSE; partial overwrite keeps `v.store`.
+                  (s/contains t-nw "(v.store ") (not (s/contains t-nw "(l.store "))
+                  (s/contains t-wn "(l.store ") (not (s/contains t-wn "(v.store "))
+                  (s/contains t-kp "(v.extract (type f64) p (i 1))") (not (s/contains t-kp "(v.store "))
+                  (s/contains t-pt "(v.store ") (s/contains t-pt "(l.store ")
+                  ;; H3: 2-edge preheader MUST NOT version into unchecked fast clone, while identical 1-edge control MUST.
+                  (not (equal t-cd2 "")) (not (s/contains t-cd2 "_cd_go")) (not (s/contains t-cd2 "_cdf"))
+                  (not (equal t-cd1 "")) (s/contains t-cd1 "_cd_go"))))
+    (if ok
+      (progn (print "[PASS] Swing219 AIR-L units: mixed-width f64/v2f64 memfwd(pack+extract+kill)+DSE(nw+wn+keep)+H3-2edge-reject/1edge-fire (all IR-verified)") 0)
+      (progn (print-err (cat "[FAIL] Swing219 AIR-L units: rm=" (str (at rm 0)) " rc=" (str (at rc 0))
+                             "\nrm_err=" (at rm 2) "\nrc_err=" (at rc 2)
+                             "\npack=" t-pack "\next=" t-ext "\nkill=" t-kill
+                             "\nnw=" t-nw "\nwn=" t-wn "\nkp=" t-kp "\ncd2=" t-cd2 "\ncd1=" t-cd1)) 1))))
+
+;; Build a 60-arm `us-big` loop source (>= 128 blocks, LICM preheader h>0, unknown ws length, singleton `cap=16`)
+;; so `--emit-air-l` genuinely fires `'eq-inv` loop-invariant guard unswitching (`_r8us` + `_usd`).
+(def- s219-us-big-arms ((k i64) (acc str)) -> str
+  (if (fx< k 40) acc
+    (s219-us-big-arms (fx- k 1)
+      (cat acc "    ((fx= (fxand i 127) " (str k) ") (us-big ws flag (fx+ i (fx+ 1 (fxand cap 4096))) n cap (f64+ acc " (str (fx- 100 k)) ".0)))\n"))))
+
+;; Swing 219 regressions: strided countdown multi-latch BCE (positive/negative stride, m<=0, OOB trap parity),
+;; live loop-invariant guard unswitching (`_r8us` + `_usd`, incl. 0-trip short-vec no-trap & short-vec trap),
+;; mixed-width f64/v2f64 memfwd/DSE, call-arg addk sinking, and length-root CSE.
+(def run-swing219-opt-regress-tests (work) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((fsrc (cat work "/s219_all.aln")) (wsrc (cat work "/s219_w32.aln"))
+         (b1 (cat work "/s219_o1")) (b2 (cat work "/s219_o2"))
+         (ba (cat work "/s219_a64")) (bw (cat work "/s219_w32.wasm")) (fair (cat work "/s219_o2.airl"))
+         (wjs (cat work "/s219_w32.mjs"))
+         (us-src (cat "(def- us-big ((ws !f64-vec) (flag bool) (i i64) (n i64) (cap i64) (acc f64)) -> f64\n"
+                      "  (cond\n    ((fx>= i n) acc)\n"
+                      (s219-us-big-arms 99 "")
+                      "    (t (let* ((x (f64 (fx+ i 1))) (k (if flag 2.0 3.0))\n"
+                      "              ((w0 !f64-vec) (f64-vec-set ws 0 (f64+ x 1.0)))\n"
+                      "              ((w1 !f64-vec) (f64-vec-set w0 1 (f64+ x 2.0)))\n"
+                      "              ((w2 !f64-vec) (f64-vec-set w1 2 (f64* (f64-vec-ref w1 0) k)))\n"
+                      "              ((w3 !f64-vec) (f64-vec-set w2 3 (f64* (f64-vec-ref w2 1) k)))\n"
+                      "              ((w4 !f64-vec) (f64-vec-set w3 5 (f64+ (f64-vec-ref w3 2) (f64-vec-ref w3 3))))\n"
+                      "              (s (f64+ (f64-vec-ref w4 0) (f64+ (f64-vec-ref w4 2) (f64-vec-ref w4 5)))))\n"
+                      "         (us-big w4 flag (fx+ i 1) n cap (f64+ acc s))))))\n"))
+         (core (cat "(def- sdot ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (sa i64) (sb i64) (m i64) (acc f64)) -> f64\n"
+                    "  (cond\n"
+                    "    ((fx>= m 4)\n"
+                    "     (let* ((s0 (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib))))\n"
+                    "            (ia1 (fx+ ia sa)) (ib1 (fx+ ib sb))\n"
+                    "            (s1 (f64+ s0 (f64* (f64-vec-ref a ia1) (f64-vec-ref b ib1))))\n"
+                    "            (ia2 (fx+ ia1 sa)) (ib2 (fx+ ib1 sb))\n"
+                    "            (s2 (f64+ s1 (f64* (f64-vec-ref a ia2) (f64-vec-ref b ib2))))\n"
+                    "            (ia3 (fx+ ia2 sa)) (ib3 (fx+ ib2 sb))\n"
+                    "            (s3 (f64+ s2 (f64* (f64-vec-ref a ia3) (f64-vec-ref b ib3)))))\n"
+                    "       (sdot a b (fx+ ia3 sa) (fx+ ib3 sb) sa sb (fx- m 4) s3)))\n"
+                    "    ((fx> m 0)\n"
+                    "     (sdot a b (fx+ ia sa) (fx+ ib sb) sa sb (fx- m 1)\n"
+                    "           (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib)))))\n"
+                    "    (t acc)))\n"
+                    us-src
+                    "(def- tree-walk ((b !i32-vec) (c i64) (r i64)) -> !i32-vec\n"
+                    "  (if (fx>= r 3) b\n"
+                    "    (let* (((b1 !i32-vec) (i32-vec-set b (fx+ c r) (fx+ (i32-vec-ref b (fx+ c r)) 1)))\n"
+                    "           ((b2 !i32-vec) (if (fx>= c 3) b1 (tree-walk b1 (fx+ c 1) 0))))\n"
+                    "      (tree-walk b2 c (fx+ r 1)))))\n"
+                    "(def- lpres-mark ((v !f64-vec) (cap i64)) -> !f64-vec\n"
+                    "  (if (fx= (f64-vec-len v) cap) (f64-vec-set v (fx- cap 1) 9.0) v))\n"
+                    "(def- lpres-loop ((v !f64-vec) (i i64) (n i64) (cap i64)) -> f64-vec\n"
+                    "  (if (fx>= i n) v\n"
+                    "    (let (((v1 !f64-vec) (if (fx= (f64-vec-len v) cap) (f64-vec-set v i (f64 i)) (lpres-mark v cap))))\n"
+                    "      (lpres-loop v1 (fx+ i 1) n cap))))\n"
+                    "(def- fill-seq ((v !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+                    "  (if (fx>= i n) v (fill-seq (f64-vec-set v i (f64 (fx+ i 1))) (fx+ i 1) n)))\n"))
+         (src (cat core
+                   "(def xa-cli-main () -> i64 (!io !try)\n"
+                   "  (let* ((a (fill-seq (f64-vec-make 16 0.0) 0 16))\n"
+                   "         (b (fill-seq (f64-vec-make 24 0.0) 0 24))\n"
+                   "         (d1 (int (sdot a b 0 1 1 2 9 0.0)))\n"
+                   "         (d2 (int (sdot a b 8 10 -1 -1 5 0.0)))\n"
+                   "         (d3 (int (sdot a b 0 0 1 1 0 7.0)))\n"
+                   "         (d4 (int (sdot a b 0 0 1 1 -3 11.0)))\n"
+                   "         (d5 (if (eq (at (xa-try (lambda () (sdot a b 10 0 2 1 5 0.0))) 0) 'ok) 0 99))\n"
+                   "         (w1 (int (us-big (f64-vec-make 8 0.0) t 0 10 16 0.0)))\n"
+                   "         (w2 (int (us-big (f64-vec-make 12 0.0) nil 0 10 16 0.0)))\n"
+                   "         (w0 (int (us-big (f64-vec-make 2 0.0) t 0 0 16 7.0)))\n"
+                   "         (w3 (if (eq (at (xa-try (lambda () (us-big (f64-vec-make 4 0.0) t 0 2 16 0.0))) 0) 'ok) 0 88))\n"
+                   "         (tw (tree-walk (i32-vec-make 8 0) 0 0))\n"
+                   "         (ts (fx+ (i32-vec-ref tw 0) (fx+ (i32-vec-ref tw 3) (i32-vec-ref tw 5))))\n"
+                   "         (lp (lpres-loop (f64-vec-make 16 0.0) 0 8 16))\n"
+                   "         (lp2 (lpres-loop (f64-vec-make 12 0.0) 0 4 16)))\n"
+                   "    (print (cat (str d1) \",\" (str d2) \",\" (str d3) \",\" (str d4) \",\" (str d5)\n"
+                   "                \",\" (str w1) \",\" (str w2) \",\" (str w0) \",\" (str w3) \",\" (str ts)\n"
+                   "                \",\" (str (int (f64-vec-ref lp 7)))\n"
+                   "                \",\" (str (int (f64-vec-ref lp2 0))))) 0))\n"))
+         (srcw (cat core
+                    "(def xa-cli-main () -> i64 !io\n"
+                    "  (let* ((a (fill-seq (f64-vec-make 16 0.0) 0 16))\n"
+                    "         (b (fill-seq (f64-vec-make 24 0.0) 0 24))\n"
+                    "         (d1 (int (sdot a b 0 1 1 2 9 0.0))) (d2 (int (sdot a b 8 10 -1 -1 5 0.0)))\n"
+                    "         (d3 (int (sdot a b 0 0 1 1 0 7.0))) (d4 (int (sdot a b 0 0 1 1 -3 11.0)))\n"
+                    "         (w1 (int (us-big (f64-vec-make 8 0.0) t 0 10 16 0.0)))\n"
+                    "         (w2 (int (us-big (f64-vec-make 12 0.0) nil 0 10 16 0.0)))\n"
+                    "         (w0 (int (us-big (f64-vec-make 2 0.0) t 0 0 16 7.0)))\n"
+                    "         (tw (tree-walk (i32-vec-make 8 0) 0 0))\n"
+                    "         (ts (fx+ (i32-vec-ref tw 0) (fx+ (i32-vec-ref tw 3) (i32-vec-ref tw 5))))\n"
+                    "         (lp (lpres-loop (f64-vec-make 16 0.0) 0 8 16))\n"
+                    "         (lp2 (lpres-loop (f64-vec-make 12 0.0) 0 4 16)))\n"
+                    "    (print (cat (str d1) \",\" (str d2) \",\" (str d3) \",\" (str d4) \",99,\" (str w1) \",\" (str w2)\n"
+                    "                \",\" (str w0) \",88,\" (str ts) \",\" (str (int (f64-vec-ref lp 7))) \",\" (str (int (f64-vec-ref lp2 0))))) 0))\n"))
+         (_ (write-file fsrc src)) (_ (write-file wsrc srcw))
+         (c1 (sh/exec-cmd (list "build/alien" "-O1" "--caps" "io,try" "--file" fsrc "--out-elf" b1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--caps" "io,try" "--file" fsrc "--out-elf" b2) ""))
+         (ca (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--target" "aarch64-linux" "--caps" "io,try" "--file" fsrc "--out-elf" ba) ""))
+         (cw (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--target" "wasm32-wasi" "--caps" "io" "--file" wsrc "--out-obj" bw) ""))
+         (ci (sh/exec-cmd (list "build/alien" "-O2" "--caps" "io,try" "--file" fsrc "--emit-air-l" "--out" fair) ""))
+         (x1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1) "") c1))
+         (x2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2) "") c2))
+         (xg (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--gc-size" "65536") "") c2))
+         (qemu-p (sh/which "qemu-aarch64")) (node-p (sh/which "node"))
+         (_ (write-file wjs (cat "import fs from 'node:fs'; import {WASI} from 'node:wasi';\n"
+                                 "const w = new WASI({version:'preview1', returnOnExit:true});\n"
+                                 "const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), w.getImportObject());\n"
+                                 "process.exit(w.start(instance));\n")))
+         (xa (if (and (fx= (at ca 0) 0) (not (null qemu-p))) (sh/exec-cmd (list qemu-p ba) "") (list 0 (at x1 1) "")))
+         (xw (if (and (fx= (at cw 0) 0) (not (null node-p))) (sh/exec-cmd (list node-p wjs bw) "") (list 0 (at x1 1) "")))
+         (ir (if (fx= (at ci 0) 0) (read-file fair) ""))
+         (has-cd (s/contains ir "_cd_go"))
+         (has-sk (s/contains ir "_sk_a"))
+         (has-us (and (s/contains ir "_r8us") (s/contains ir "_r8us_c")))
+         (ru (run-swing219-air-unit-tests work))
+         (o1s (s/trim (at x1 1))) (o2s (s/trim (at x2 1)))
+         (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at ca 0) 0) (fx= (at cw 0) 0) (fx= (at ci 0) 0)
+                  (fx= (at x1 0) 0) (fx= (at x2 0) 0) (fx= (at xg 0) 0) (fx= (at xa 0) 0) (fx= (at xw 0) 0)
+                  (equal o1s o2s) (equal o2s (s/trim (at xg 1)))
+                  (equal o2s (s/trim (at xa 1))) (equal o2s (s/trim (at xw 1)))
+                  (s/contains o2s ",99,") (s/contains o2s ",88,") has-cd has-sk has-us (fx= ru 0))))
+    (if ok
+      (progn (print (cat "[PASS] Swing219 optimizer regressions: strided-cd-bce+live-unswitch(_r8us/_usd)+mixed-memfwd/DSE+sink-addk+lpres x64/a64/w32/GC64K (" o2s ")")) 0)
+      (progn (print-err (cat "[FAIL] Swing219 regressions: c=" (str (at c1 0)) "/" (str (at c2 0)) "/" (str (at ca 0)) "/" (str (at cw 0))
+                             " x=" o1s " | " o2s " | " (s/trim (at xa 1)) " | " (s/trim (at xw 1))
+                             " cd=" (str has-cd) " sk=" (str has-sk) " us=" (str has-us) " ru=" (str ru))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -6491,7 +6736,8 @@
          (raw39 (run-awfy-r26-soundness-tests work))
          (raw40 (run-awfy-r26-redteam-tests))
          (rs5b (run-shared-i64-trap-leaf-regress-tests work))
+         (r219 (run-swing219-opt-regress-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 rs5b)))))))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b r219))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))

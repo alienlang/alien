@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3829,7 +3829,11 @@ def xa_be_x64_lc_rw_body(xs, hdr, k1: int, k2: int, lm, sm, pfx, hdr_tail, pfx_e
         else (
             lambda ex_l:
                 xa_append_fast(
-                    [[0, l2], [4, k1, 4611686018427387904]],
+                    (
+                        [[0, l2], [4, 10, 0], [4, k1, 4611686018427387904]]
+                        if al_num_eq(k2, 10)
+                        else [[0, l2], [4, k1, 4611686018427387904]]
+                    ),
                     xa_append_fast(
                         ([[34, rw, shk]] if (shk > 0) else None),
                         [st_rv, nth(0, bt0), nth(1, bt0), [5, nth(1, b20), hdr], [7, ex_l]]
@@ -3860,6 +3864,14 @@ def xa_be_x64_lc_rw_body(xs, hdr, k1: int, k2: int, lm, sm, pfx, hdr_tail, pfx_e
         )
     )
     return [after_be, xa_rev_prepend(hot_seq, acc), xa_rev_prepend(zc_stubs, xa_rev_prepend(miss_blk, stubs1))]
+
+# Push sentinel init for `k1` (plus zero-init for `k2` when `k2 == 10`, preventing MIR closure-env false-read on `r10`).
+# local
+def xa_be_x64_lc_push_init(k1: int, k2: int, sent, acc):
+    if al_num_eq(k2, 10):
+        return cons([4, k1, sent], cons([4, 10, 0], acc))
+    else:
+        return cons([4, k1, sent], acc)
 
 # Rewrite function IR with sentinel initialization on every entry/back-edge to `hdr` and forwarded loop body.
 # local
@@ -3899,30 +3911,47 @@ def xa_be_x64_lc_rw_fn(xs, hdr, k1: int, k2: int, lm, sm, pfx, hdr_tail, pfx_exi
                                 (al_bool(al_num_eq(pp, 8)) or (al_bool(al_num_eq(pp, 21)) or al_bool(al_num_eq(pp, 60))))
                             )
                     )(head(head(tail(acc)))))))))
-            acc1 = (cons(ins, acc) if (not al_truthy(fall_p)) else (cons(ins, cons(head(acc), cons([4, k1, sent], tail(acc)))) if al_truthy(has_aln) else cons(ins, cons([4, k1, sent], acc))))
+            acc1 = (cons(ins, acc) if (not al_truthy(fall_p)) else (cons(ins, cons(head(acc), xa_be_x64_lc_push_init(k1, k2, sent, tail(acc)))) if al_truthy(has_aln) else cons(ins, xa_be_x64_lc_push_init(k1, k2, sent, acc))))
             return xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, al_bool((not al_truthy(done))), done, 0, sid, lt_m, no_mv_ret_p, lv_ctx, acc1, stubs)
         elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and al_equal(nth(1, ins), hdr)):
-            return xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, None, done, 7, sid, lt_m, no_mv_ret_p, lv_ctx, cons([7, hdr], cons([4, k1, sent], acc)), stubs)
+            return xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, None, done, 7, sid, lt_m, no_mv_ret_p, lv_ctx, cons([7, hdr], xa_be_x64_lc_push_init(k1, k2, sent, acc)), stubs)
         elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and al_equal(nth(2, ins), hdr)):
-            if al_truthy(xa_be_x64_pp_sld_dead_p(k1, r1, lt_m, no_mv_ret_p, lv_ctx)):
+            if (al_truthy(xa_be_x64_pp_sld_dead_p(k1, r1, lt_m, no_mv_ret_p, lv_ctx)) and
+                ((not al_num_eq(k2, 10)) or
+                    al_truthy(xa_be_x64_pp_sld_dead_p(10, r1, lt_m, no_mv_ret_p, lv_ctx)))):
                 p0 = (head(acc) if pairp(acc) else None)
                 po = (-1 if (p0 is None) else head(p0))
                 fuse_p = (
                     (
                         (al_bool(al_num_eq(po, 22)) or al_bool(al_num_eq(po, 28))) and
-                        (al_bool((not al_num_eq(nth(1, p0), k1))) and al_bool((not al_num_eq(nth(2, p0), k1))))
+                        (
+                            al_bool((not al_num_eq(nth(1, p0), k1))) and
+                            (
+                                al_bool((not al_num_eq(nth(2, p0), k1))) and
+                                (
+                                    al_bool((not al_num_eq(k2, 10))) or
+                                    (al_bool((not al_num_eq(nth(1, p0), 10))) and al_bool((not al_num_eq(nth(2, p0), 10))))
+                                )
+                            )
+                        )
                     ) or
-                    (al_bool(al_num_eq(po, 10)) and al_bool((not al_num_eq(nth(1, p0), k1))))
+                    (
+                        al_bool(al_num_eq(po, 10)) and
+                        (
+                            al_bool((not al_num_eq(nth(1, p0), k1))) and
+                            (al_bool((not al_num_eq(k2, 10))) or al_bool((not al_num_eq(nth(1, p0), 10))))
+                        )
+                    )
                 )
                 acc1 = (
-                    cons([5, nth(1, ins), hdr], cons(p0, cons([4, k1, sent], tail(acc))))
+                    cons([5, nth(1, ins), hdr], cons(p0, xa_be_x64_lc_push_init(k1, k2, sent, tail(acc))))
                     if al_truthy(fuse_p)
-                    else cons([5, nth(1, ins), hdr], cons([4, k1, sent], acc))
+                    else cons([5, nth(1, ins), hdr], xa_be_x64_lc_push_init(k1, k2, sent, acc))
                 )
                 return xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, in_hdr, done, 5, sid, lt_m, no_mv_ret_p, lv_ctx, acc1, stubs)
             else:
                 rl = (lp + "r_" + str(sid))
-                return xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, in_hdr, done, 5, al_wrap((sid + 1)), lt_m, no_mv_ret_p, lv_ctx, cons([5, nth(1, ins), rl], acc), cons([7, hdr], cons([4, k1, sent], cons([0, rl], stubs))))
+                return xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, in_hdr, done, 5, al_wrap((sid + 1)), lt_m, no_mv_ret_p, lv_ctx, cons([5, nth(1, ins), rl], acc), cons([7, hdr], xa_be_x64_lc_push_init(k1, k2, sent, cons([0, rl], stubs))))
         elif al_num_eq(op, 6):
             return xa_be_x64_lc_rw_fn(r1, hdr, k1, k2, lm, sm, pfx, hdr_tail, pfx_exits, lp, in_hdr, done, 5, sid, lt_m, no_mv_ret_p, lv_ctx, cons([5, nth(1, ins), nth(2, ins)], acc), stubs)
         elif al_num_eq(op, 8):
@@ -4608,7 +4637,7 @@ def xa_be_x64_pp_lc_stlf(ir, no_mv_ret_p, lv_ctx):
                 if (ctx is None):
                     return ir
                 else:
-                    cands = xa_append_fast([11, 10, 9, 8, 6, 2, 1, 0], xa_be_x64_lc_pro_saved(ir, 20, None))
+                    cands = xa_append_fast([11, 9, 8, 6, 2, 1, 0, 10], xa_be_x64_lc_pro_saved(ir, 20, None))
                     hit = xa_be_x64_lc_find(ir, bm, cands, lt_m, ref_m, no_mv_ret_p, ctx)
                     if (hit is None):
                         return ir

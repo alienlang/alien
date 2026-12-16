@@ -1381,7 +1381,8 @@ export function xaAirOptR2PostFn(fn: unknown): unknown {
     const f4s = (al_eq(f4, f3u) ? f4 : xaAirOptR1Sar3FnEx(f4, true));
     const f5 = (al_truthy(szP) ? f4s : xaAirOptR3MlLoopFn(f4s));
     const f5b = xaAirOptR4PostFn(f5);
-    const f6 = xaAirOptR3OrderLatchFn(f5b);
+    const f6a = xaAirOptR3OrderLatchFn(f5b);
+    const f6 = xaAirR8SinkCallAddkFn(f6a);
     if (al_eq(f6, fn)) {
       return fn;
     } else {
@@ -5522,8 +5523,7 @@ function xaAirR3wgDomDfs(blocks: readonly unknown[], wl: unknown, dchM: unknown,
 }
 
 /** Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil. */
-// local
-function xaAirR3wgDomSet(blocks: readonly unknown[], b: bigint, nb: bigint, b0: bigint, idom: unknown, instTgts: unknown, acc: unknown, n: bigint): unknown {
+export function xaAirR3wgDomSet(blocks: readonly unknown[], b: bigint, nb: bigint, b0: bigint, idom: unknown, instTgts: unknown, acc: unknown, n: bigint): unknown {
   const r = xaAirR3wgDomDfs(blocks, [b0], xaAirR5DomChildren(al_wrap((nb - 1n)), idom, new Map()), instTgts, acc, null, n);
   if ((r === null)) {
     return null;
@@ -5533,8 +5533,7 @@ function xaAirR3wgDomSet(blocks: readonly unknown[], b: bigint, nb: bigint, b0: 
 }
 
 /** Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params. */
-// local
-function xaAirR3wgDset(bids: unknown, b0: bigint, sp: bigint, blocks: unknown, dset: unknown, bsetN: unknown): unknown {
+export function xaAirR3wgDset(bids: unknown, b0: bigint, sp: bigint, blocks: unknown, dset: unknown, bsetN: unknown): unknown {
   if ((bids === null)) {
     return cons(dset, bsetN);
   } else {
@@ -6895,8 +6894,7 @@ export function xaAirOptR3MlUnboxIvFn(fn: unknown): unknown {
 }
 
 /** Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`. */
-// local
-function xaAirR3mlMarkCold(blocks: readonly unknown[], b: bigint, nb: bigint, h: bigint, flag: unknown, pre: bigint, npre: unknown, dset: unknown, acc: unknown): unknown {
+export function xaAirR3mlMarkCold(blocks: readonly unknown[], b: bigint, nb: bigint, h: bigint, flag: unknown, pre: bigint, npre: unknown, dset: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
   } else {

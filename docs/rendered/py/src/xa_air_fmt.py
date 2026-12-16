@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
 # effects: pmap=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2468,16 +2468,32 @@ def xa_air_wproof_peer_drop(fn):
 
 # True for a parameter fact the peer drop removes.
 def xa_air_wproof_pd_fact_p(f, vt):
-    return al_or(
-        xa_air_wproof_claim_p(f),
-        lambda: (
-            pairp(f) and
-            (
-                al_equal(str(head(f)), "len-of") and
-                (pairp(tail(f)) and al_bool((xa_air_v_val_entry(str(nth(1, f)), vt) is None)))
+    if (not pairp(f)):
+        return None
+    else:
+        c0 = head(f)
+        h = (c0 if stringp(c0) else str(c0))
+        return (
+            True
+            if al_equal(h, "len-lin")
+            else (
+                True
+                if al_equal(h, "shape")
+                else (
+                    True
+                    if al_equal(h, "cert")
+                    else (
+                        (
+                            (lambda x: al_bool((xa_air_v_val_entry((x if stringp(x) else str(x)), vt) is None)))(nth(1, f))
+                            if pairp(tail(f))
+                            else None
+                        )
+                        if al_equal(h, "len-of")
+                        else None
+                    )
+                )
             )
         )
-    )
 
 # True when a parameter of `ps` carries a fact the peer drop removes.
 def xa_air_wproof_pd_ps_p(ps, vt):
@@ -3208,6 +3224,94 @@ def xa_air_r2u_keep_blks(blocks: list[Any], b: int, nb: int, pre_bid: int, npblk
 
 # Constant-offset `v.load`/`v.store` & `l.load`/`l.store` forwarding + self-store DSE.
 # Caps store->load forwarding distance at `<= 160` insts on large blocks (`> 64` insts) to avoid extending live ranges across hundreds of FP ops and causing XMM stack spills.
+# Mixed-width forwarding helper for `xa-air-r2m-fwd-insts`:
+# - `v.load (v f64 2)` from two adjacent `f64` entries at `d` and `d+8` -> `v.pack`
+# - `l.load f64` from an enclosing `(v f64 2)` entry at `d` (lane 0) or `d-8` (lane 1) -> `v.extract`
+# local
+def xa_air_r2m_dist_ok_p(ent, i: int, n: int):
+    return (
+        (
+            True
+            if (n <= 64)
+            else (lambda hp: (numberp(hp) and al_bool((al_wrap((i - hp)) <= 160))))(nth(6, ent))
+        )
+        if (not (ent is None))
+        else None
+    )
+
+# Forward a mixed-width f64/(v f64 2) load from a dominating store when byte ranges align.
+# local
+def xa_air_r2m_try_mix_fwd(op, ds, ty0, tk, base, d: int, i: int, n: int, vt, ents, sub_m):
+    if (al_equal(op, "v.load") and al_equal(tk, "v:f64:2")):
+        h0 = xa_air_r2m_find(ents, base, "f64", d)
+        h1 = xa_air_r2m_find(ents, base, "f64", al_wrap((d + 8)))
+        if (al_truthy(xa_air_r2m_dist_ok_p(h0, i, n)) and
+            al_truthy(xa_air_r2m_dist_ok_p(h1, i, n)) and
+            al_truthy(xa_air_type_eq_p(xa_air_v_op_type(nth(4, h0), vt), "f64")) and
+            al_truthy(xa_air_type_eq_p(xa_air_v_op_type(nth(4, h1), vt), "f64"))):
+            ops = (
+                [nth(4, h0), nth(4, h1)]
+                if al_num_eq(al_len(sub_m), 0)
+                else xa_air_opt_subst_ops([nth(4, h0), nth(4, h1)], sub_m, None)
+            )
+            return xa_air_mk_inst(ds, "v.pack", cons([sym("imm-type"), ty0], ops), None, None, None)
+        else:
+            return None
+    elif (al_equal(op, "l.load") and al_equal(tk, "f64")):
+        h0 = xa_air_r2m_find(ents, base, "v:f64:2", d)
+        h1 = (
+            xa_air_r2m_find(ents, base, "v:f64:2", al_wrap((d - 8)))
+            if ((h0 is None) and (d >= 8))
+            else None
+        )
+        hv = (h0 if (not (h0 is None)) else h1)
+        lane = (0 if (not (h0 is None)) else 1)
+        if (al_truthy(xa_air_r2m_dist_ok_p(hv, i, n)) and
+            al_equal(xa_air_r2m_ty_key(xa_air_v_op_type(nth(4, hv), vt)), "v:f64:2")):
+            vop = (
+                nth(4, hv)
+                if al_num_eq(al_len(sub_m), 0)
+                else head(xa_air_opt_subst_ops([nth(4, hv)], sub_m, None))
+            )
+            return xa_air_mk_inst(
+                ds,
+                "v.extract",
+                [[sym("imm-type"), "f64"], vop, [sym("imm-i"), lane]],
+                None,
+                None,
+                None
+            )
+        else:
+            return None
+    else:
+        return None
+
+# True when a store `(base, tk, d)` is completely overwritten by a later store in `live-st` (exact or mixed f64/(v f64 2)).
+# local
+def xa_air_r2m_dse_dead_p(live_st, base, tk, d: int):
+    return (
+        al_bool((not (xa_air_r2m_find(live_st, base, tk, d) is None))) or
+        (
+            (
+                al_equal(tk, "f64") and
+                (
+                    al_bool((not (xa_air_r2m_find(live_st, base, "v:f64:2", d) is None))) or
+                    (
+                        al_bool((d >= 8)) and
+                        al_bool((not (xa_air_r2m_find(live_st, base, "v:f64:2", al_wrap((d - 8))) is None)))
+                    )
+                )
+            ) or
+            (
+                al_equal(tk, "v:f64:2") and
+                (
+                    al_bool((not (xa_air_r2m_find(live_st, base, "f64", d) is None))) and
+                    al_bool((not (xa_air_r2m_find(live_st, base, "f64", al_wrap((d + 8))) is None)))
+                )
+            )
+        )
+    )
+
 # local
 def xa_air_r2m_fwd_insts(insts: list[Any], i: int, n: int, vt, ents, sub_m, acc, chg):
     if (i >= n):
@@ -3246,15 +3350,7 @@ def xa_air_r2m_fwd_insts(insts: list[Any], i: int, n: int, vt, ents, sub_m, acc,
             base = xa_air_v_op_arg1(nth(1, as_))
             d = xa_air_v_op_arg1(nth(2, as_))
             hit = (xa_air_r2m_find(ents, base, tk, d) if (sz > 0) else None)
-            dist_ok = (
-                (
-                    True
-                    if (n <= 64)
-                    else (lambda hp: (numberp(hp) and al_bool((al_wrap((i - hp)) <= 160))))(nth(6, hit))
-                )
-                if (not (hit is None))
-                else None
-            )
+            dist_ok = xa_air_r2m_dist_ok_p(hit, i, n)
             hit_ok = (
                 (
                     True
@@ -3268,8 +3364,16 @@ def xa_air_r2m_fwd_insts(insts: list[Any], i: int, n: int, vt, ents, sub_m, acc,
                 if al_truthy(dist_ok)
                 else None
             )
+            mix = (
+                None
+                if (al_truthy(hit_ok) or (sz <= 0))
+                else xa_air_r2m_try_mix_fwd(op, ds, ty0, tk, base, d, i, n, vt, ents, sub_m)
+            )
             if al_truthy(hit_ok):
                 return xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, ents, map_put(sub_m, xa_air_v_dst_name(head(ds)), nth(4, hit)), acc, True)
+            elif (not (mix is None)):
+                e1 = cons([base, tk, d, sz, [sym("var"), xa_air_v_dst_name(head(ds))], sym("ld"), i], ents)
+                return xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, e1, sub_m, cons(mix, acc), True)
             else:
                 e1 = (
                     cons([base, tk, d, sz, [sym("var"), xa_air_v_dst_name(head(ds))], sym("ld"), i], ents)
@@ -3374,7 +3478,7 @@ def xa_air_r2m_dse_insts(insts: list[Any], i: int, live_st, acc, chg):
             d = xa_air_v_op_arg1(nth(2, as_))
             if (sz <= 0):
                 return xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), None, cons(ins, acc), chg)
-            elif (not (xa_air_r2m_find(live_st, base, tk, d) is None)):
+            elif al_truthy(xa_air_r2m_dse_dead_p(live_st, base, tk, d)):
                 return xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), live_st, acc, True)
             else:
                 return xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), cons([base, tk, d, sz, True], xa_air_r2m_kill(live_st, base, d, sz, None)), cons(ins, acc), chg)

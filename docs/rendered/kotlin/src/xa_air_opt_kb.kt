@@ -2570,7 +2570,7 @@ fun xaAirOptKbCmpOpP(opstr: Any?, c2: Long): Any? {
 // bounds check may fold; a link fed by another link, so a chain may fold; or a comparison its operands' local values
 // decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 fun xaAirOptKbScanInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: Any?, flags: Long): Long {
-    if (i >= n) {
+    if (i >= n || flags == 3L) {
         return flags
     } else {
         val ins = insts[i.toInt()]
@@ -2588,7 +2588,7 @@ fun xaAirOptKbScanInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, block
                     ((c2 == 97L || c2 == 115L) &&
                         (xaAirOptKbLinkShapeP(opstr, xaAirInstArgs(ins))) != null &&
                         (xaAirOptKbChainP(insts, i, xaAirInstArgs(ins))) != null) ||
-                    (xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) != null ||
+                    (c2 == 109L && (xaAirOptR2KbMulTrigP(opstr, c2, ins, valtbl, blocks)) != null) ||
                     ((xaAirOptKbCmpOpP(opstr, c2)) != null &&
                         (xaAirOptKbCmpDecidedP(opstr, insts, i, valtbl, blocks)) != null))) -> {
                 return xaAirOptKbScanInsts(insts, i + 1L, n, valtbl, blocks, flags or 1L)
@@ -2602,7 +2602,7 @@ fun xaAirOptKbScanInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, block
 
 // xa-air-opt-kb-scan-insts over blocks[b..nb).
 fun xaAirOptKbScan(blocks: List<Any?>, b: Long, nb: Long, valtbl: Any?, flags: Long): Long {
-    if (b >= nb) {
+    if (b >= nb || flags == 3L) {
         return flags
     } else {
         val insts = xaAirBlkInsts(blocks[b.toInt()])

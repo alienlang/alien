@@ -3244,7 +3244,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// bounds check may fold; a link fed by another link, so a chain may fold; or a comparison its operands' local values
 /// decide), 2 for an `h.case` or `h.catch.enter`, whose targets the RPO must follow.
 [[nodiscard]] int64_t xa_air_opt_kb_scan_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto valtbl, auto blocks, int64_t flags) {
-  if (i >= n) {
+  if ((i >= n) || (flags == int64_t{3})) {
     return flags;
   } else {
     const auto ins = al_vec_ref(insts, i);
@@ -3269,7 +3269,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         (((c2 == int64_t{97}) || (c2 == int64_t{115})) &&
           al_truthy(xa_air_opt_kb_link_shape_p(opstr, xa_air_inst_args(ins))) &&
           al_truthy(xa_air_opt_kb_chain_p(insts, i, xa_air_inst_args(ins)))) ||
-        al_truthy(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks)) ||
+        ((c2 == int64_t{109}) &&
+          al_truthy(xa_air_opt_r2_kb_mul_trig_p(opstr, c2, ins, valtbl, blocks))) ||
         (al_truthy(xa_air_opt_kb_cmp_op_p(opstr, c2)) &&
           al_truthy(xa_air_opt_kb_cmp_decided_p(opstr, insts, i, valtbl, blocks))))) {
       return xa_air_opt_kb_scan_insts(
@@ -3288,7 +3289,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// xa-air-opt-kb-scan-insts over blocks[b..nb).
 [[nodiscard]] int64_t xa_air_opt_kb_scan(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto valtbl, int64_t flags) {
-  if (b >= nb) {
+  if ((b >= nb) || (flags == int64_t{3})) {
     return flags;
   } else {
     const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));

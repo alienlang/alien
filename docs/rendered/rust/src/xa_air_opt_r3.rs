@@ -1378,7 +1378,8 @@ pub fn xa_air_opt_r2_post_fn(fn_: Val) -> Val {
         let f4s = (if al_eq(f4, f3u) { f4 } else { xa_air_opt_r1_sar3_fn_ex(f4, true) });
         let f5 = (if al_truthy(&(sz_p)) { f4s } else { xa_air_opt_r3_ml_loop_fn(f4s) });
         let f5b = xa_air_opt_r4_post_fn(f5);
-        let f6 = xa_air_opt_r3_order_latch_fn(f5b);
+        let f6a = xa_air_opt_r3_order_latch_fn(f5b);
+        let f6 = xa_air_r8_sink_call_addk_fn(f6a);
         if al_eq(f6, fn_) {
             fn_
         } else {
@@ -5681,8 +5682,7 @@ fn xa_air_r3wg_dom_dfs(blocks: Vec<Val>, wl: Val, dch_m: Val, inst_tgts: Val, ac
 }
 
 /// Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil.
-// local
-fn xa_air_r3wg_dom_set(blocks: Vec<Val>, b: i64, nb: i64, b0: i64, idom: Val, inst_tgts: Val, acc: Val, n: i64) -> Val {
+pub fn xa_air_r3wg_dom_set(blocks: Vec<Val>, b: i64, nb: i64, b0: i64, idom: Val, inst_tgts: Val, acc: Val, n: i64) -> Val {
     let r = xa_air_r3wg_dom_dfs(blocks, vec![b0], xa_air_r5_dom_children(al_wrap((nb - 1)), idom, HashMap::new()), inst_tgts, acc, None, n);
     if r.is_none() {
         None
@@ -5692,8 +5692,7 @@ fn xa_air_r3wg_dom_set(blocks: Vec<Val>, b: i64, nb: i64, b0: i64, idom: Val, in
 }
 
 /// Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params.
-// local
-fn xa_air_r3wg_dset(bids: Val, b0: i64, sp: i64, blocks: Val, dset: Val, bset_n: Val) -> Val {
+pub fn xa_air_r3wg_dset(bids: Val, b0: i64, sp: i64, blocks: Val, dset: Val, bset_n: Val) -> Val {
     if bids.is_none() {
         cons(dset, bset_n)
     } else {
@@ -7118,8 +7117,7 @@ pub fn xa_air_opt_r3_ml_unbox_iv_fn(fn_: Val) -> Val {
 }
 
 /// Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`.
-// local
-fn xa_air_r3ml_mark_cold(blocks: Vec<Val>, b: i64, nb: i64, h: i64, flag: Val, pre: i64, npre: Val, dset: Val, acc: Val) -> Val {
+pub fn xa_air_r3ml_mark_cold(blocks: Vec<Val>, b: i64, nb: i64, h: i64, flag: Val, pre: i64, npre: Val, dset: Val, acc: Val) -> Val {
     if (b >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else {

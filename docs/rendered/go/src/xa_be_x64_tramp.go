@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3964,7 +3964,7 @@ func xaBeX64LcRwBody(xs any, hdr any, k1 int64, k2 int64, lm any, sm any, pfx an
 		} else {
 			exL := nth(1, alHead(afterBe))
 			return xaAppendFast(
-				[]any{[]any{0, l2}, []any{4, k1, 4611686018427387904}},
+				func() any { if (k2 == 10) { return []any{[]any{0, l2}, []any{4, 10, 0}, []any{4, k1, 4611686018427387904}} }; return []any{[]any{0, l2}, []any{4, k1, 4611686018427387904}} }(),
 				xaAppendFast(
 					func() any { if (shk > 0) { return []any{[]any{34, rw, shk}} }; return nil }(),
 					[]any{stRv, nth(0, bt0), nth(1, bt0), []any{5, nth(1, b20), hdr}, []any{7, exL}},
@@ -4014,6 +4014,16 @@ func xaBeX64LcRwBody(xs any, hdr any, k1 int64, k2 int64, lm any, sm any, pfx an
 		}
 	}()
 	return []any{afterBe, xaRevPrepend(hotSeq, acc), xaRevPrepend(zcStubs, xaRevPrepend(missBlk, stubs1))}
+}
+
+// Push sentinel init for `k1` (plus zero-init for `k2` when `k2 == 10`, preventing MIR closure-env false-read on `r10`).
+// local
+func xaBeX64LcPushInit(k1 int64, k2 int64, sent any, acc any) any {
+	if (k2 == 10) {
+		return alCons([]any{4, k1, sent}, alCons([]any{4, 10, 0}, acc))
+	} else {
+		return alCons([]any{4, k1, sent}, acc)
+	}
 }
 
 // Rewrite function IR with sentinel initialization on every entry/back-edge to `hdr` and forwarded loop body.
@@ -4089,9 +4099,9 @@ func xaBeX64LcRwFn(xs any, hdr any, k1 int64, k2 int64, lm any, sm any, pfx any,
 				if (!alTruthy(fallP)) {
 					return alCons(ins, acc)
 				} else if alTruthy(hasAln) {
-					return alCons(ins, alCons(alHead(acc), alCons([]any{4, k1, sent}, alTail(acc))))
+					return alCons(ins, alCons(alHead(acc), xaBeX64LcPushInit(k1, k2, sent, alTail(acc))))
 				} else {
-					return alCons(ins, alCons([]any{4, k1, sent}, acc))
+					return alCons(ins, xaBeX64LcPushInit(k1, k2, sent, acc))
 				}
 			}()
 			return xaBeX64LcRwFn(
@@ -4134,16 +4144,20 @@ func xaBeX64LcRwFn(xs any, hdr any, k1 int64, k2 int64, lm any, sm any, pfx any,
 				ltM,
 				noMvRetP,
 				lvCtx,
-				alCons([]any{7, hdr}, alCons([]any{4, k1, sent}, acc)),
+				alCons([]any{7, hdr}, xaBeX64LcPushInit(k1, k2, sent, acc)),
 				stubs,
 			)
 		} else if (((op == 5) || (op == 6)) && alEqual(nth(2, ins), hdr)) {
-			if alTruthy(xaBeX64PpSldDeadP(k1, r1, ltM, noMvRetP, lvCtx)) {
+			if (alTruthy(xaBeX64PpSldDeadP(k1, r1, ltM, noMvRetP, lvCtx)) &&
+				((!(k2 == 10)) || alTruthy(xaBeX64PpSldDeadP(10, r1, ltM, noMvRetP, lvCtx)))) {
 				p0 := func() any { if pairp(acc) { return alHead(acc) }; return nil }()
 				po := func() any { if (p0 == nil) { return -1 }; return alHead(p0) }()
-				fuseP := ((((po == 22) || (po == 28)) && (!(nth(1, p0) == k1)) && (!(nth(2, p0) == k1))) ||
-					((po == 10) && (!(nth(1, p0) == k1))))
-				acc1 := func() any { if alTruthy(fuseP) { return alCons([]any{5, nth(1, ins), hdr}, alCons(p0, alCons([]any{4, k1, sent}, alTail(acc)))) }; return alCons([]any{5, nth(1, ins), hdr}, alCons([]any{4, k1, sent}, acc)) }()
+				fuseP := ((((po == 22) || (po == 28)) &&
+						(!(nth(1, p0) == k1)) &&
+						(!(nth(2, p0) == k1)) &&
+						((!(k2 == 10)) || ((!(nth(1, p0) == 10)) && (!(nth(2, p0) == 10))))) ||
+					((po == 10) && (!(nth(1, p0) == k1)) && ((!(k2 == 10)) || (!(nth(1, p0) == 10)))))
+				acc1 := func() any { if alTruthy(fuseP) { return alCons([]any{5, nth(1, ins), hdr}, alCons(p0, xaBeX64LcPushInit(k1, k2, sent, alTail(acc)))) }; return alCons([]any{5, nth(1, ins), hdr}, xaBeX64LcPushInit(k1, k2, sent, acc)) }()
 				return xaBeX64LcRwFn(
 					r1,
 					hdr,
@@ -4186,7 +4200,7 @@ func xaBeX64LcRwFn(xs any, hdr any, k1 int64, k2 int64, lm any, sm any, pfx any,
 					noMvRetP,
 					lvCtx,
 					alCons([]any{5, nth(1, ins), rl}, acc),
-					alCons([]any{7, hdr}, alCons([]any{4, k1, sent}, alCons([]any{0, rl}, stubs))),
+					alCons([]any{7, hdr}, xaBeX64LcPushInit(k1, k2, sent, alCons([]any{0, rl}, stubs))),
 				)
 			}
 		} else if (op == 6) {
@@ -5075,7 +5089,7 @@ func xaBeX64PpLcStlf(ir any, noMvRetP any, lvCtx any) any {
 				if (ctx == nil) {
 					return ir
 				} else {
-					cands := xaAppendFast([]any{11, 10, 9, 8, 6, 2, 1, 0}, xaBeX64LcProSaved(ir, 20, nil))
+					cands := xaAppendFast([]any{11, 9, 8, 6, 2, 1, 0, 10}, xaBeX64LcProSaved(ir, 20, nil))
 					hit := xaBeX64LcFind(ir, bm, cands, ltM, refM, noMvRetP, ctx)
 					if (hit == nil) {
 						return ir

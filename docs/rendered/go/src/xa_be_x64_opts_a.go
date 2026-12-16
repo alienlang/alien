@@ -3392,11 +3392,11 @@ func xaBeX64CompactRawFrameEx(ir any, airFn any, fr any, noguardP any, hasFpGetP
 	res := func() any {
 		if ((ir1 == nil) ||
 			alTruthy(hasFpGetP) ||
-			(xaBeX64FrTier2OutBytes(fr) > 0) ||
-			alTruthy(xaBeX64Tier2InP(airFn)) ||
 			alTruthy(xaBeX64FrCountedP(fr)) ||
 			alTruthy(xaBeX64FrFramelessP(fr)) ||
-			(alTruthy(isRtFn) && (!alTruthy(rawOk)))) {
+			(xaBeX64FrTier2OutBytes(fr) > 0) ||
+			(alTruthy(isRtFn) && (!alTruthy(rawOk))) ||
+			alTruthy(xaBeX64Tier2InP(airFn))) {
 			return ir1
 		} else {
 			sc := xaBeX64CrfScan(ir1, xaBeX64CrfLbls(ir1, map[any]any{}), nil, nil, nil, nil, 0)
@@ -6914,7 +6914,8 @@ func xaBeX64AvxRewriteIr(xs any, irAll any, prevLblP any, blks any, nb any, lblT
 func xaBeX64Avx2VecWrap(pair any, airFn any, fr any) any {
 	ir := alHead(pair)
 	cmod := alTail(pair)
-	if (!(alTruthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod)))) {
+	if ((!(alTruthy(xaBeX64AvxFnOkP(ir, airFn, fr, cmod)))) ||
+		(!(alTruthy(xaBeX64AvxHasSblkLoopP(ir, nil, 0, nil))))) {
 		return pair
 	} else {
 		refM := xaBeX64CollectRefLbls(ir, map[any]any{})

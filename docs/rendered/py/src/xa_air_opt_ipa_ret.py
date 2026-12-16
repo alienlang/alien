@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 250 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5417,9 +5417,242 @@ def xa_air_ipa_hrel_apply_one(fn, knm, hrel):
                 )
                 fn2 = (xa_air_ipa_hrel_stamp_loops(fn1) if (nb > 1) else fn1)
                 if al_truthy(has_rel):
-                    return xa_air_opt_licm_fn(xa_air_opt_l_dom_prop_core_rel(xa_air_opt_l_sr(fn2), rseed))
+                    return xa_air_opt_licm_fn(xa_air_opt_l_dom_prop_core_rel(xa_air_opt_l_sr(xa_air_opt_kd_fn(fn2)), rseed))
                 elif (al_truthy(tail(fp_r)) or al_truthy(tail(bp_r))):
-                    return xa_air_opt_licm_fn(xa_air_opt_l_dom_prop_core(xa_air_opt_l_sr(fn2)))
+                    return xa_air_opt_licm_fn(xa_air_opt_l_dom_prop_core(xa_air_opt_l_sr(xa_air_opt_kd_fn(fn2))))
                 else:
                     return fn2
+
+# Mark call-arg counts in `cm` and non-call uses in `nm` for operands `ops`.
+# local
+def xa_air_r8sk_mark_ops(ops, is_call_arg, cm, nm):
+    if (ops is None):
+        return cons(cm, nm)
+    else:
+        o = head(ops)
+        tg = xa_air_v_op_tag(o)
+        if al_eq(tg, sym("var")):
+            vn = xa_air_v_op_arg1(o)
+            if al_truthy(is_call_arg):
+                return xa_air_r8sk_mark_ops(tail(ops), is_call_arg, map_put(cm, vn, al_wrap(((cm.get(vn) if (vn in cm) else 0) + 1))), nm)
+            else:
+                return xa_air_r8sk_mark_ops(tail(ops), is_call_arg, cm, map_put(nm, vn, True))
+        elif al_eq(tg, sym("blk-ref")):
+            return xa_air_r8sk_mark_ops(xa_append_fast(xa_air_v_op_arg2(o), tail(ops)), None, cm, nm)
+        elif al_eq(tg, sym("sw-arm")):
+            return xa_air_r8sk_mark_ops(cons(nth(2, o), tail(ops)), None, cm, nm)
+        else:
+            return xa_air_r8sk_mark_ops(tail(ops), is_call_arg, cm, nm)
+
+# Scan all instructions and terminators across `blks[b..nb)` collecting `(call-use-map . non-call-map)`.
+# local
+def xa_air_r8sk_scan_blks(blks: list[Any], b: int, nb: int, i: int, cm, nm):
+    if (b >= nb):
+        return cons(cm, nm)
+    else:
+        blk = al_vec_ref(blks, b)
+        iv = xa_air_blk_insts(blk)
+        if (i < al_len(iv)):
+            ins = al_vec_ref(iv, i)
+            op = xa_air_r8_opstr(ins)
+            as_ = xa_air_inst_args(ins)
+            is_c = ((al_equal(op, "call") or al_equal(op, "call.u")) and pairp(as_))
+            r = xa_air_r8sk_mark_ops((tail(as_) if al_truthy(is_c) else as_), is_c, cm, nm)
+            return xa_air_r8sk_scan_blks(blks, b, nb, al_wrap((i + 1)), head(r), tail(r))
+        else:
+            tm = xa_air_blk_term(blk)
+            r1 = (cons(cm, nm) if (tm is None) else xa_air_r8sk_mark_ops(xa_air_term_args(tm), None, cm, nm))
+            return xa_air_r8sk_scan_blks(blks, al_wrap((b + 1)), nb, 0, head(r1), tail(r1))
+
+# Find pure `(l.add`/`l.sub` `(var entry-param) (imm-i k))` defs used ONLY as >= 2 call args.
+# local
+def xa_air_r8sk_find_blks(blks: list[Any], b: int, nb: int, i: int, e_ps, cm, nm, cand_m):
+    if (b >= nb):
+        return cand_m
+    else:
+        iv = xa_air_blk_insts(al_vec_ref(blks, b))
+        if (i >= al_len(iv)):
+            return xa_air_r8sk_find_blks(blks, al_wrap((b + 1)), nb, 0, e_ps, cm, nm, cand_m)
+        else:
+            ins = al_vec_ref(iv, i)
+            op = xa_air_r8_opstr(ins)
+            as_ = xa_air_inst_args(ins)
+            ds = xa_air_inst_dsts(ins)
+            dn = (xa_air_v_dst_name(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+            ok = (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        al_bool((xa_air_v_op_arg1(nth(1, as_)) >= -4096)) and
+                                                        (
+                                                            al_bool((xa_air_v_op_arg1(nth(1, as_)) <= 4096)) and
+                                                            (al_bool((not (dn in nm))) and (al_bool((dn in cm)) and al_bool((cm.get(dn) >= 2))))
+                                                        )
+                                                    )
+                                                    if al_truthy(xa_air_s3_fixnum_p(xa_air_v_op_arg1(nth(1, as_))))
+                                                    else None
+                                                )
+                                                if al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))
+                                                else None
+                                            )
+                                            if (xa_air_v_op_arg1(nth(0, as_)) in e_ps)
+                                            else None
+                                        )
+                                        if al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var"))
+                                        else None
+                                    )
+                                    if al_num_eq(xa_list_len(as_), 2)
+                                    else None
+                                )
+                                if (al_equal(op, "l.add") or al_equal(op, "l.sub"))
+                                else None
+                            )
+                            if al_equal(str(xa_air_v_param_type(head(ds))), "i64")
+                            else None
+                        )
+                        if (xa_air_inst_attrs(ins) is None)
+                        else None
+                    )
+                    if (xa_air_inst_facts(ins) is None)
+                    else None
+                )
+                if (not (dn is None))
+                else None
+            )
+            return xa_air_r8sk_find_blks(blks, b, nb, al_wrap((i + 1)), e_ps, cm, nm, (map_put(cand_m, dn, cons(b, ins)) if al_truthy(ok) else cand_m))
+
+# Clone `cand-m` defs right before each `call` argument use.
+# local
+def xa_air_r8sk_rw_cargs(args, cand_m, vt, id: int, pre_is, out_as):
+    if (args is None):
+        return [reverse(out_as), pre_is, id]
+    else:
+        a = head(args)
+        vn = (xa_air_v_op_arg1(a) if al_eq(xa_air_v_op_tag(a), sym("var")) else None)
+        ce = (None if (vn is None) else cand_m.get(vn))
+        if (ce is None):
+            return xa_air_r8sk_rw_cargs(tail(args), cand_m, vt, id, pre_is, cons(a, out_as))
+        else:
+            fr = xa_air_opt_fresh_var("_sk_a", id, vt)
+            nn = head(fr)
+            oi = tail(ce)
+            ci = xa_air_r8_mk(nn, "i64", xa_air_inst_op(oi), xa_air_inst_args(oi))
+            return xa_air_r8sk_rw_cargs(tail(args), cand_m, vt, tail(fr), cons(ci, pre_is), cons([sym("var"), nn], out_as))
+
+# Rewrite instructions of one block dropping sunk `cand-m` defs and cloning them before call sites.
+# local
+def xa_air_r8sk_rw_iv(iv: list[Any], i: int, n: int, cand_m, vt, id: int, acc, chg):
+    if (i >= n):
+        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else iv), id, chg]
+    else:
+        ins = al_vec_ref(iv, i)
+        op = xa_air_r8_opstr(ins)
+        as_ = xa_air_inst_args(ins)
+        ds = xa_air_inst_dsts(ins)
+        dn = (xa_air_v_dst_name(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+        if ((not (dn is None)) and (dn in cand_m)):
+            return xa_air_r8sk_rw_iv(iv, al_wrap((i + 1)), n, cand_m, vt, id, acc, True)
+        elif ((al_equal(op, "call") or al_equal(op, "call.u")) and pairp(as_)):
+            cr = xa_air_r8sk_rw_cargs(tail(as_), cand_m, vt, id, None, None)
+            if (nth(1, cr) is None):
+                return xa_air_r8sk_rw_iv(iv, al_wrap((i + 1)), n, cand_m, vt, nth(2, cr), cons(ins, acc), chg)
+            else:
+                ni = xa_air_mk_inst(
+                    ds,
+                    xa_air_inst_op(ins),
+                    cons(head(as_), nth(0, cr)),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+                return xa_air_r8sk_rw_iv(iv, al_wrap((i + 1)), n, cand_m, vt, nth(2, cr), cons(ni, xa_append_fast(nth(1, cr), acc)), True)
+        else:
+            return xa_air_r8sk_rw_iv(iv, al_wrap((i + 1)), n, cand_m, vt, id, cons(ins, acc), chg)
+
+# Apply `xa-air-r8sk-rw-iv` across `blks[b..nb)`.
+# local
+def xa_air_r8sk_rw_blks(blks: list[Any], b: int, nb: int, cand_m, vt, id: int, acc, chg):
+    if (b >= nb):
+        return cons(xa_air_list_to_vec(reverse(acc)), chg)
+    else:
+        blk = al_vec_ref(blks, b)
+        iv = xa_air_blk_insts(blk)
+        r = xa_air_r8sk_rw_iv(iv, 0, al_len(iv), cand_m, vt, id, None, None)
+        nbk = (
+            xa_air_mk_blk(
+                b,
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            )
+            if al_truthy(nth(2, r))
+            else blk
+        )
+        return xa_air_r8sk_rw_blks(blks, al_wrap((b + 1)), nb, cand_m, vt, nth(1, r), cons(nbk, acc), (chg if al_truthy(chg) else nth(2, r)))
+
+# Collect entry-block `i64` parameter names into `m`.
+# local
+def xa_air_r8sk_entry_i64(ps, m):
+    if (ps is None):
+        return m
+    else:
+        p = head(ps)
+        return xa_air_r8sk_entry_i64(tail(ps), (
+            map_put(m, xa_air_v_param_name(p), True)
+            if al_equal(str(xa_air_v_param_type(p)), "i64")
+            else m
+        ))
+
+# Fast zero-alloc check: true when `blks` has >= 2 `call`/`call.u` instructions.
+# local
+def xa_air_r8sk_2calls_p(blks: list[Any], b: int, nb: int, i: int, c: int) -> bool:
+    if (c >= 2):
+        return True
+    elif (b >= nb):
+        return None
+    else:
+        iv = xa_air_blk_insts(al_vec_ref(blks, b))
+        if (i >= al_len(iv)):
+            return xa_air_r8sk_2calls_p(blks, al_wrap((b + 1)), nb, 0, c)
+        else:
+            op = xa_air_r8_opstr(al_vec_ref(iv, i))
+            return xa_air_r8sk_2calls_p(blks, b, nb, al_wrap((i + 1)), (al_wrap((c + 1)) if (al_equal(op, "call") or al_equal(op, "call.u")) else c))
+
+# Sink loop-free call-arg-only `(l.add entry_param imm)` definitions to each call site to free a callee-saved register.
+def xa_air_r8_sink_call_addk_fn(fn):
+    blks = xa_air_fn_blocks(fn)
+    nb = (al_len(blks) if vecp(blks) else 0)
+    at = xa_air_fn_attrs(fn)
+    if ((not al_truthy(xa_air_opt_loop_enabled_p(fn))) or
+        (nb < 3) or
+        (nb > 160) or
+        al_truthy(xa_air_v_has_attr_p(at, "opt-size")) or
+        al_truthy(xa_air_opt_has_handler_p(blks, 0, nb)) or
+        (not al_truthy(xa_air_r8sk_2calls_p(blks, 0, nb, 0, 0))) or
+        al_truthy(xa_air_m4b_blks_has_cycle_p(blks, xa_air_fn_blkidx(fn)))):
+        return fn
+    else:
+        e_ps = xa_air_r8sk_entry_i64(xa_air_blk_params(blks[0]), {})
+        if al_num_eq(al_len(e_ps), 0):
+            return fn
+        else:
+            us = xa_air_r8sk_scan_blks(blks, 0, nb, 0, {}, {})
+            cand_m = xa_air_r8sk_find_blks(blks, 0, nb, 0, e_ps, head(us), tail(us), {})
+            if al_num_eq(al_len(cand_m), 0):
+                return fn
+            else:
+                rw = xa_air_r8sk_rw_blks(blks, 0, nb, cand_m, xa_air_fn_valtbl(fn), 0, None, None)
+                if (not al_truthy(tail(rw))):
+                    return fn
+                else:
+                    return xa_air_opt_rebuild_fn(fn, head(rw))
 
