@@ -1234,6 +1234,8 @@ func xaAirH2lEmitTvecLen(xOp any, sub any, known any, rtn any, dst any, st any) 
 			[]any{[]any{"tag0", true}},
 			alTail(shr),
 		)
+	} else if alTruthy(xaAirH2lStSzP(st)) {
+		return xaAirH2lEmitDst(dst, "val", "call.rt", []any{[]any{alSym("imm-sym"), rtn}, xOp}, nil, st)
 	} else {
 		src := xaAirH2lStSrc(st)
 		brs := xaAirH2lFreshBlk(st)
@@ -1572,6 +1574,15 @@ func xaAirH2lEmitVecLen(vOp any, dst any, knownVecNew any, knownVec any, st any)
 		fwr0 := xaAirH2lEmitFresh("val", "l.fix.word", []any{[]any{alSym("var"), alHead(sub8)}}, alTail(sub8))
 		st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(fwr0)}, src), alTail(fwr0))
 		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st5)
+	} else if alTruthy(xaAirH2lStSzP(st)) {
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_b_vec_len"}, vOp},
+			nil,
+			st,
+		)
 	} else {
 		src := xaAirH2lStSrc(st)
 		wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{vOp}, st)
@@ -1849,6 +1860,18 @@ func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, nonne
 			efacts,
 			nil,
 			alTail(uir),
+		)
+	} else if (alTruthy(xaAirH2lStSzP(st)) &&
+		(!alTruthy(knownVecNew)) &&
+		(!alTruthy(isI64Idx)) &&
+		(!(alTruthy(knownVec) && (!(constK == nil)) && (constK == 0)))) {
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_b_vec_ref"}, vOp, idxOp},
+			nil,
+			st,
 		)
 	} else {
 		src := xaAirH2lStSrc(st)
@@ -2149,6 +2172,15 @@ func xaAirH2lEmitStrLen(sOp any, dst any, knownStr any, st any) any {
 			[]any{[]any{alSym("var"), alHead(shr)}},
 			[]any{[]any{"tag0", true}},
 			alTail(shr),
+		)
+	} else if alTruthy(xaAirH2lStSzP(st)) {
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_b_string_length"}, sOp},
+			nil,
+			st,
 		)
 	} else {
 		src := xaAirH2lStSrc(st)
@@ -4037,7 +4069,8 @@ func xaAirH2lDropAttrLoop(attrs any, k any, acc any) any {
 // map/symbol), else nil.
 func xaAirH2lGetorCallee(args any, dsts any, attrs any, valtbl any, blocks any, st any) any {
 	cn := func() any { if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))) { return alStr(xaAirVOpArg1(alHead(args))) }; return "" }()
-	if ((alEqual(cn, "get-or") || alEqual(cn, "map-get-or")) &&
+	if ((!alTruthy(xaAirH2lStSzP(st))) &&
+		(alEqual(cn, "get-or") || alEqual(cn, "map-get-or")) &&
 		(xaListLen(args) == 4) &&
 		pairp(dsts) &&
 		(alTail(dsts) == nil) &&
@@ -5228,14 +5261,12 @@ func xaAirH2lInstH(ins any, op0 any, op any, dsts any, origArgs any, args any, f
 		bro := xaAirH2lFreshBlk(alTail(ir))
 		oblk := alHead(bro)
 		i64P := alEqual(kind, "fix")
-		brt := func() any { if alTruthy(i64P) { return xaAirH2lFreshBlk(alTail(bro)) }; return xaAirH2lEnsureTypeTrapBlk("type", src, alTail(bro)) }()
-		tblk := alHead(brt)
 		st1 := func() any {
 			if alTruthy(i64P) {
-				__th_1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(cvar, oblk, nil, tblk, nil, src), alTail(brt))
-				__th_2 := xaAirH2lEmitTrapBlkVal(tblk, "i64", chkOp, src, __th_1)
-				return xaAirH2lOpenBlk(oblk, nil, nil, __th_2)
+				return xaAirH2lEmitCheckI64(cvar, oblk, chkOp, src, alTail(bro))
 			} else {
+				brt := xaAirH2lEnsureTypeTrapBlk("type", src, alTail(bro))
+				tblk := alHead(brt)
 				__th_1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(cvar, oblk, nil, tblk, nil, src), alTail(brt))
 				__th_2 := xaAirH2lFinishLocalTrapBlk("type", tblk, src, __th_1)
 				return xaAirH2lOpenBlk(oblk, nil, nil, __th_2)
@@ -5670,7 +5701,16 @@ func xaAirH2lLowerMapGetOp(origArgs any, args any, valtbl any, blocks any, st0 a
 			)
 		},
 	)
-	if alTruthy(ksym) {
+	if alTruthy(xaAirH2lStSzP(st0)) {
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_b_map_get_raw"}, nth(0, args), a1},
+			nil,
+			st0,
+		)
+	} else if alTruthy(ksym) {
 		return xaAirH2lEmitMapGet(nth(0, args), a1, true, dst, st0)
 	} else if alTruthy(kfix) {
 		return xaAirH2lEmitMapGetFix(nth(0, args), a1, dst, st0)
@@ -5810,7 +5850,18 @@ func xaAirH2lLowerRtTvecRef(origArgs any, args any, facts any, attrs any, valtbl
 			return nil
 		}
 	}()
-	return xaAirH2lEmitTvecRef(tvk, cname, nth(1, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
+	if alTruthy(xaAirH2lTvecRefSzP(tvk, cname, known, attrs, dst, st0)) {
+		return xaAirH2lEmitFacts(
+			[]any{[]any{dst, "val"}},
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), cname}, nth(1, args), a1},
+			facts,
+			attrs,
+			st0,
+		)
+	} else {
+		return xaAirH2lEmitTvecRef(tvk, cname, nth(1, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
+	}
 }
 
 // Dispatch polymorphic len using known string, vector, or typed-vector facts.
@@ -5971,7 +6022,8 @@ func xaAirH2lLowerRtAt(ins any, dsts any, origArgs any, args any, facts any, src
 			dst,
 			st0,
 		)
-	} else if (alEq(xaAirVOpTag(a0), alSym("var")) &&
+	} else if ((!alTruthy(xaAirH2lStSzP(st0))) &&
+		alEq(xaAirVOpTag(a0), alSym("var")) &&
 		alEq(xaAirVOpTag(a1), alSym("var")) &&
 		(!(dst == nil)) &&
 		alTruthy(xaAirH2lOpMayBeKindP(a0, kmap, valtbl, blocks, "vec"))) {
@@ -6434,7 +6486,8 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 			kmap,
 			st0,
 		)
-	} else if (alEqual(cname, "rt_b_map_has") &&
+	} else if ((!alTruthy(xaAirH2lStSzP(st0))) &&
+		alEqual(cname, "rt_b_map_has") &&
 		(xaListLen(args) == 3) &&
 		(!(dst == nil)) &&
 		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
@@ -6547,8 +6600,13 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		kv := xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, xaAirH2lTvecKindStr(ek))
 		ki := xaAirH2lArgFixP(2, ak2, origArgs, args, kmap, valtbl, blocks)
 		kx := func() any { if alTruthy(xaAirH2lTvecFloatP(ek)) { return xaAirH2lArgKindP(3, nil, origArgs, args, kmap, "f64") }; return xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks) }()
-		return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0)
-	} else if ((!(dst == nil)) &&
+		if alTruthy(xaAirH2lStSzP(st0)) {
+			return xaAirH2lEmitPackedSetDirect(ek, args, dst, st0)
+		} else {
+			return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0)
+		}
+	} else if ((!alTruthy(xaAirH2lStSzP(st0))) &&
+		(!(dst == nil)) &&
 		(xaWordU8setWidth(cname) > 0) &&
 		(xaListLen(args) == 4) &&
 		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
@@ -6571,7 +6629,8 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		)
 		kx := xaAirH2lArgFixP(3, nil, origArgs, args, kmap, valtbl, blocks)
 		return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0)
-	} else if (alEqual(cname, "rt_fbip_strbuf_push_byte") &&
+	} else if ((!alTruthy(xaAirH2lStSzP(st0))) &&
+		alEqual(cname, "rt_fbip_strbuf_push_byte") &&
 		(!(dst == nil)) &&
 		(xaListLen(args) == 3) &&
 		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
@@ -6621,7 +6680,8 @@ func xaAirH2lLowerRtAccess(ins any, dsts any, origArgs any, args any, facts any,
 		return xaAirH2lWordEmit(cname, args, origArgs, ak1, ak2, kmap, valtbl, blocks, dst, st0)
 	} else if alTruthy(xaWordU64CallP(cname, args, dst, valtbl)) {
 		return xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st0)
-	} else if (alEqual(cname, "rt_b_bytes_skip_ws") &&
+	} else if ((!alTruthy(xaAirH2lStSzP(st0))) &&
+		alEqual(cname, "rt_b_bytes_skip_ws") &&
 		(xaListLen(args) == 3) &&
 		alEq(xaAirVOpTag(nth(1, args)), alSym("var")) &&
 		alEq(xaAirVOpTag(nth(2, args)), alSym("var")) &&

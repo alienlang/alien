@@ -3921,19 +3921,30 @@ pub fn xa_be_a64_par_merge_packed_parts(code_chunks: Val, data_forms: Val, bss_s
     let code_end = nth(0, sh);
     let tbl1 = nth(1, sh);
     let placed = nth(2, sh);
-    let dseg = xa_be_a64_data_seg_layout(code_end, vbase);
+    let dseg0 = xa_be_a64_data_seg_layout(code_end, vbase);
+    let dlay0 = xa_be_a64_layout_loop(data_forms, 0, tail(dseg0), None, tbl1);
+    let data_sz0 = head(dlay0);
+    let bss_pad0 = xa_be_a64_align_pad(data_sz0, 8);
+    let bss_end0 = ((data_sz0 + bss_pad0) + bss_size);
+    let rt_bss_off0 = (if (rt_bss_size == 0) { bss_end0 } else { xa_be_a64_align_up(bss_end0, 16) });
+    let dmemsz0 = (rt_bss_off0 + rt_bss_size);
+    let dseg = xa_be_a64_data_seg_layout_pg(code_end, vbase, dmemsz0);
     let data_off = head(dseg);
     let data_vaddr = tail(dseg);
-    let dlay = xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1);
+    let dlay = if (data_vaddr == tail(dseg0)) {
+        dlay0
+    } else {
+        xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1)
+    };
     let data_sz = head(dlay);
     let tbl2 = tail(dlay);
     let bss_pad = xa_be_a64_align_pad(data_sz, 8);
     let bss_vaddr = ((data_vaddr + data_sz) + bss_pad);
     let bss_end = ((data_sz + bss_pad) + bss_size);
     let rt_bss_off = (if (rt_bss_size == 0) { bss_end } else { xa_be_a64_align_up(bss_end, 16) });
+    let dmemsz = (rt_bss_off + rt_bss_size);
     let tbl3 = xa_be_a64_bind_bss_labels(rt_bss_labels, (data_vaddr + rt_bss_off), map_put(tbl2, "xa_bss_base", cons(bss_vaddr, None)));
     let entry = xa_be_a64_lookup_lbl("_start", tbl3, true);
-    let dmemsz = (rt_bss_off + rt_bss_size);
     let r0 = xa_be_a64_push_ehdr(entry, (if al_truthy(&(jit_note_p)) { 3 } else { 2 }), None);
     let r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0);
     let r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1);

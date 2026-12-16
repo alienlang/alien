@@ -3136,7 +3136,8 @@ fn xa_be_x64_compile_fn_legalized_b(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         } else {
             map_put(HashMap::new(), fn0_name, true)
         } } else { (if al_truthy(&(xa_cmod_map_p(nhr_tag))) { xa_obj_x64_str_set(map_keys(nhr_tag), nogc_fns) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) }) });
-        let rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m, fn_lbl_map);
+        let air_l_fn0a = (if al_truthy(&(fast_ra_p)) { air_l_fn0 } else { xa_be_x64_mark_os_direct_allocs(air_l_fn0) });
+        let rm = xa_be_x64_ra_remat_ipra(air_l_fn0a, fast_ra_p, check_p, target, eff_nogc, ipra_m, fn_lbl_map);
         let air_l_fn = nth(0, rm);
         let mir_res = nth(1, rm);
         let mfn = nth(0, mir_res);

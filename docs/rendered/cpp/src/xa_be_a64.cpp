@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 125 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3504,6 +3504,20 @@ template <typename A = AlVal>
   return al_cons(off, ((vbase + xa_be_a64_align_up(code_end, int64_t{65536})) + (off & int64_t{65535})));
 }
 
+/// Page-aware RW data segment layout: promotes `data-off` to the next 4 KiB page boundary when doing so eliminates
+/// a straddling writable 4 KiB RAM page (`(off & 4095) + ((dmemsz - 1) & 4095) >= 4096`) at <= 0.8% image-size cost.
+[[nodiscard]] AlVal xa_be_a64_data_seg_layout_pg(int64_t code_end, int64_t vbase, int64_t dmemsz) {
+  const auto off0 = xa_be_a64_align_up(code_end, int64_t{16});
+  const auto r = (off0 & int64_t{4095});
+  const auto pad = al_if((r == int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_sub(int64_t{4096}, r); });
+  const auto align_p = ((dmemsz > int64_t{0}) &&
+    (pad > int64_t{0}) &&
+    (al_fx_add(r, (al_fx_sub(dmemsz, int64_t{1}) & int64_t{4095})) >= int64_t{4096}) &&
+    (pad <= al_shr(al_fx_add(code_end, dmemsz), int64_t{7})));
+  const auto off = al_if(al_truthy(align_p), [&]() { return al_fx_add(off0, pad); }, [&]() { return off0; });
+  return al_cons(off, ((vbase + xa_be_a64_align_up(code_end, int64_t{65536})) + (off & int64_t{65535})));
+}
+
 /// Two-segment static Linux AArch64 ELF64 writer:
 /// Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 /// Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
@@ -3514,17 +3528,22 @@ template <typename A = AlVal>
   const auto code_end = al_nth(int64_t{0}, cinfo);
   const auto tbl1 = al_nth(int64_t{1}, cinfo);
   const auto wcode = al_nth(int64_t{2}, cinfo);
-  const auto dseg = xa_be_a64_data_seg_layout(code_end, vbase);
+  const auto dseg0 = xa_be_a64_data_seg_layout(code_end, vbase);
+  const auto dlay0 = xa_be_a64_layout_loop(data_forms, int64_t{0}, al_tail(dseg0), nullptr, tbl1);
+  const auto data_sz0 = al_head(dlay0);
+  const auto bss_pad0 = xa_be_a64_align_pad(data_sz0, int64_t{8});
+  const auto dmemsz0 = ((data_sz0 + bss_pad0) + bss_size);
+  const auto dseg = xa_be_a64_data_seg_layout_pg(code_end, vbase, dmemsz0);
   const auto data_off = al_head(dseg);
   const auto data_vaddr = al_tail(dseg);
-  const auto dlay = xa_be_a64_layout_loop(data_forms, int64_t{0}, data_vaddr, nullptr, tbl1);
+  const auto dlay = al_if((data_vaddr == al_tail(dseg0)), [&]() { return dlay0; }, [&]() { return xa_be_a64_layout_loop(data_forms, int64_t{0}, data_vaddr, nullptr, tbl1); });
   const auto data_sz = al_head(dlay);
   const auto tbl2 = al_tail(dlay);
   const auto bss_pad = xa_be_a64_align_pad(data_sz, int64_t{8});
   const auto bss_vaddr = ((data_vaddr + data_sz) + bss_pad);
+  const auto dmemsz = ((data_sz + bss_pad) + bss_size);
   const auto tbl3 = al_put(tbl2, "xa_bss_base", al_cons(bss_vaddr, nullptr));
   const auto entry = xa_be_a64_lookup_lbl("_start", tbl3, true);
-  const auto dmemsz = ((data_sz + bss_pad) + bss_size);
   const auto r0 = xa_be_a64_push_ehdr(entry, int64_t{2}, nullptr);
   const auto r1 = xa_be_a64_push_phdr(
     int64_t{5},

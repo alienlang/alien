@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2772,6 +2772,20 @@ func xaBeA64DataSegLayout(codeEnd int64, vbase int64) any {
 	return alCons(off, ((vbase + xaBeA64AlignUp(codeEnd, 65536)) + (off & 65535)))
 }
 
+// Page-aware RW data segment layout: promotes `data-off` to the next 4 KiB page boundary when doing so eliminates
+// a straddling writable 4 KiB RAM page (`(off & 4095) + ((dmemsz - 1) & 4095) >= 4096`) at <= 0.8% image-size cost.
+func xaBeA64DataSegLayoutPg(codeEnd int64, vbase int64, dmemsz int64) any {
+	off0 := xaBeA64AlignUp(codeEnd, 16)
+	r := (off0 & 4095)
+	pad := func() any { if (r == 0) { return 0 }; return alWrap((4096 - r)) }()
+	alignP := ((dmemsz > 0) &&
+		(pad > 0) &&
+		(alWrap((r + (alWrap((dmemsz - 1)) & 4095))) >= 4096) &&
+		(pad <= alShr(alWrap((codeEnd + dmemsz)), 7)))
+	off := func() any { if alTruthy(alignP) { return alWrap((off0 + pad)) }; return off0 }()
+	return alCons(off, ((vbase + xaBeA64AlignUp(codeEnd, 65536)) + (off & 65535)))
+}
+
 // Two-segment static Linux AArch64 ELF64 writer:
 // Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 // Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
@@ -2782,17 +2796,22 @@ func xaBeA64EmitElf(codeForms any, dataForms any, bssSize any) any {
 	codeEnd := nth(0, cinfo)
 	tbl1 := nth(1, cinfo)
 	wcode := nth(2, cinfo)
-	dseg := xaBeA64DataSegLayout(codeEnd, vbase)
+	dseg0 := xaBeA64DataSegLayout(codeEnd, vbase)
+	dlay0 := xaBeA64LayoutLoop(dataForms, 0, alTail(dseg0), nil, tbl1)
+	dataSz0 := alHead(dlay0)
+	bssPad0 := xaBeA64AlignPad(dataSz0, 8)
+	dmemsz0 := ((dataSz0 + bssPad0) + bssSize)
+	dseg := xaBeA64DataSegLayoutPg(codeEnd, vbase, dmemsz0)
 	dataOff := alHead(dseg)
 	dataVaddr := alTail(dseg)
-	dlay := xaBeA64LayoutLoop(dataForms, 0, dataVaddr, nil, tbl1)
+	dlay := func() any { if (dataVaddr == alTail(dseg0)) { return dlay0 }; return xaBeA64LayoutLoop(dataForms, 0, dataVaddr, nil, tbl1) }()
 	dataSz := alHead(dlay)
 	tbl2 := alTail(dlay)
 	bssPad := xaBeA64AlignPad(dataSz, 8)
 	bssVaddr := ((dataVaddr + dataSz) + bssPad)
+	dmemsz := ((dataSz + bssPad) + bssSize)
 	tbl3 := alPut(tbl2, "xa_bss_base", alCons(bssVaddr, nil))
 	entry := xaBeA64LookupLbl("_start", tbl3, true)
-	dmemsz := ((dataSz + bssPad) + bssSize)
 	r0 := xaBeA64PushEhdr(entry, 2, nil)
 	r1 := xaBeA64PushPhdr(5, 0, vbase, codeEnd, codeEnd, 65536, r0)
 	r2 := xaBeA64PushPhdr(6, dataOff, dataVaddr, dataSz, dmemsz, 65536, r1)

@@ -678,8 +678,7 @@ fn xa_init_syms_len_ok_p(symord: Val) -> bool {
 }
 
 /// True when `symord` uses the compact length-prefixed startup intern loop (`>= 4` symbols, all `<= 255` bytes).
-// local
-fn xa_init_syms_loop_p(symord: Val) -> bool {
+pub fn xa_init_syms_loop_p(symord: Val) -> bool {
     let n = xa_list_len(symord);
     if (n >= 4) {
         (if (al_wrap((n * 8)) <= 2147483640) { xa_init_syms_len_ok_p(symord) } else { None })

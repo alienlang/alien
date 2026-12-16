@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -126,6 +126,39 @@ def xa_be_a64_trampoline_ir_shaken(cli_main_p, shani_p, crc32c_p):
 # Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
 def xa_be_a64_trampoline_ir_opts(cli_main_p):
     return xa_be_a64_trampoline_ir_shaken(cli_main_p, True, True)
+
+# Emit a compact GC-safe AArch64 startup loop interning contiguous `xsym_*` globals from packed `xsymp_<id0>`
+# (uses callee-saved raw `x23` = slot offset and `x24` = packed byte offset, saved/restored by caller).
+# local
+def xa_be_a64_init_syms_packed(symord, cmod, acc):
+    n = xa_list_len(symord)
+    sid0 = head(head(symord))
+    slbl0 = xa_obj_sym("xsym_", sid0, cmod)
+    plbl0 = xa_obj_sym("xsymp_", sid0, cmod)
+    pfx = xa_cmod_xcmobjpfx(cmod)
+    l_lp = (".Lasi_lp_" + pfx)
+    l_dn = (".Lasi_dn_" + pfx)
+    end_off = al_wrap((n * 8))
+    __th_1 = acc
+    __th_2 = cons([sym("movz"), 23, 0, 0], __th_1)
+    __th_3 = cons([sym("movz"), 24, 0, 0], __th_2)
+    __th_4 = cons([sym("lbl"), l_lp], __th_3)
+    __th_5 = xa_be_a64_emit_imm64_onto(16, end_off, __th_4)
+    __th_6 = cons([sym("cmp-r"), 23, 16], __th_5)
+    __th_7 = cons([sym("bcond"), "cs", l_dn], __th_6)
+    __th_8 = cons([sym("adr-lbl"), 0, plbl0], __th_7)
+    __th_9 = cons([sym("add-r"), 0, 0, 24], __th_8)
+    __th_10 = cons([sym("ldr-b"), 1, 0, 0], __th_9)
+    __th_11 = cons([sym("add-i"), 0, 0, 1], __th_10)
+    __th_12 = cons([sym("add-i"), 16, 1, 2], __th_11)
+    __th_13 = cons([sym("add-r"), 24, 24, 16], __th_12)
+    __th_14 = cons([sym("bl"), "rt_intern_buf"], __th_13)
+    __th_15 = cons([sym("adr-lbl"), 16, slbl0], __th_14)
+    __th_16 = cons([sym("add-r"), 16, 16, 23], __th_15)
+    __th_17 = cons([sym("str-x"), 0, 16, 0], __th_16)
+    __th_18 = cons([sym("add-i"), 23, 23, 8], __th_17)
+    __th_19 = cons([sym("b"), l_lp], __th_18)
+    return cons([sym("lbl"), l_dn], __th_19)
 
 # Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
 # Emit startup code interning every static symbol literal via `rt_intern_buf` into its `xsym_*` global.
@@ -431,21 +464,31 @@ def xa_be_a64_init_program_core(initlbl, allowskip, cmod, rquos, top_fn, fn_lbl_
     nq0 = nth(0, qr)
     cmod1 = nth(1, qr)
     quocode_rev = nth(2, qr)
+    rsyms = reverse(xa_cmod_xcmsymord(cmod1))
+    sym_lp = xa_init_syms_loop_p(rsyms)
     nslots = xa_frame_slots_check((al_wrap((nq0 + 1)) if al_num_eq((al_wrap((1 + nq0)) % 2), 1) else nq0))
-    tot_below = al_wrap((8 * al_wrap((1 + nslots))))
+    tot_gc = al_wrap((8 * al_wrap((1 + nslots))))
+    tot_below = (al_wrap((tot_gc + 16)) if al_truthy(sym_lp) else tot_gc)
+    raw_sv = (
+        [
+            cons("x23", al_wrap((0 - al_wrap((tot_gc + 8))))),
+            cons("x24", al_wrap((0 - al_wrap((tot_gc + 16)))))
+        ]
+        if al_truthy(sym_lp)
+        else None
+    )
     sb_p = xa_cmod_sandbox_p(cmod1)
     _sb_fchk = (
         raise_err("Sandbox frame size limit exceeded")
         if (al_truthy(sb_p) and (tot_below > 32768))
         else True
     )
-    symbig_rev = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    xa_be_a64_init_bigs_loop(reverse(xa_cmod_xcmbigord(cmod1)), cmod1, __th_2)
-            )(xa_be_a64_init_syms_loop(reverse(xa_cmod_xcmsymord(cmod1)), cmod1, __th_1))
-    )(None)
+    sym_rev = (
+        xa_be_a64_init_syms_packed(rsyms, cmod1, None)
+        if al_truthy(sym_lp)
+        else xa_be_a64_init_syms_loop(rsyms, cmod1, None)
+    )
+    symbig_rev = xa_be_a64_init_bigs_loop(reverse(xa_cmod_xcmbigord(cmod1)), cmod1, sym_rev)
     st0 = [None, None, cmod1]
     st0a = xa_be_a64_emit([sym("lbl"), initlbl], st0)
     st0b = (
@@ -470,7 +513,10 @@ def xa_be_a64_init_program_core(initlbl, allowskip, cmod, rquos, top_fn, fn_lbl_
                                                 lambda __th_6:
                                                     (
                                                         lambda __th_7:
-                                                            xa_be_a64_init_nil_slots_loop(0, nslots, __th_7)
+                                                            (
+                                                                lambda __th_8:
+                                                                    xa_be_a64_save_raw_pairs(sym("x"), raw_sv, __th_8)
+                                                            )(xa_be_a64_init_nil_slots_loop(0, nslots, __th_7))
                                                     )(xa_be_a64_emit([sym("movz"), 16, 7, 0], __th_6))
                                             )(xa_be_a64_emit([sym("stur-x"), 16, 29, -8], __th_5))
                                     )(xa_be_a64_emit_imm64(16, nslots, __th_4))
@@ -556,9 +602,12 @@ def xa_be_a64_init_program_core(initlbl, allowskip, cmod, rquos, top_fn, fn_lbl_
                         lambda __th_2:
                             (
                                 lambda __th_3:
-                                    xa_be_a64_emit([sym("ret")], __th_3)
-                            )(xa_be_a64_emit([sym("ldp-post"), 29, 30, 31, 2], __th_2))
-                    )(xa_be_a64_emit([sym("mov-rr"), 31, 29], __th_1))
+                                    (
+                                        lambda __th_4:
+                                            xa_be_a64_emit([sym("ret")], __th_4)
+                                    )(xa_be_a64_emit([sym("ldp-post"), 29, 30, 31, 2], __th_3))
+                            )(xa_be_a64_emit([sym("mov-rr"), 31, 29], __th_2))
+                    )(xa_be_a64_restore_raw_pairs(sym("x"), raw_sv, __th_1))
             )(st2))
         if al_truthy(split_xao)
         else (
@@ -571,9 +620,12 @@ def xa_be_a64_init_program_core(initlbl, allowskip, cmod, rquos, top_fn, fn_lbl_
                                     lambda __th_2:
                                         (
                                             lambda __th_3:
-                                                xa_be_a64_emit([sym("ret")], __th_3)
-                                        )(xa_be_a64_emit([sym("ldp-post"), 29, 30, 31, 2], __th_2))
-                                )(xa_be_a64_emit([sym("mov-rr"), 31, 29], __th_1))
+                                                (
+                                                    lambda __th_4:
+                                                        xa_be_a64_emit([sym("ret")], __th_4)
+                                                )(xa_be_a64_emit([sym("ldp-post"), 29, 30, 31, 2], __th_3))
+                                        )(xa_be_a64_emit([sym("mov-rr"), 31, 29], __th_2))
+                                )(xa_be_a64_restore_raw_pairs(sym("x"), raw_sv, __th_1))
                         )(st3)
                 )((
                         (

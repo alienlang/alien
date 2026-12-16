@@ -664,7 +664,7 @@ private func xaInitSymsLenOkP(_ symord: Any?) -> Bool {
 }
 
 /// True when `symord` uses the compact length-prefixed startup intern loop (`>= 4` symbols, all `<= 255` bytes).
-private func xaInitSymsLoopP(_ symord: Any?) -> Bool {
+func xaInitSymsLoopP(_ symord: Any?) -> Bool {
     let n = xaListLen(symord)
     return (n >= 4 && (n * 8) <= 2147483640 && xaInitSymsLenOkP(symord))
 }

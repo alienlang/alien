@@ -3786,6 +3786,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
     ),
     xrt_mk_job(
         'temp-cmd',
+        "os-size-opt",
+        "",
+        al_vec([
+            Repo,
+            NeedCd,
+            "ossize",
+            xrt_aln_script(Repo, "tests/compiler/os_size_opt_test.aln", nil),
+            EnvS
+        ])
+    ),
+    xrt_mk_job(
+        'temp-cmd',
         "p3-a64-static-quote",
         "",
         al_vec([

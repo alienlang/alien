@@ -702,8 +702,7 @@ function xaInitSymsLenOkP(symord: unknown): boolean {
 }
 
 /** True when `symord` uses the compact length-prefixed startup intern loop (`>= 4` symbols, all `<= 255` bytes). */
-// local
-function xaInitSymsLoopP(symord: unknown): boolean {
+export function xaInitSymsLoopP(symord: unknown): boolean {
   const n = xaListLen(symord);
   return ((n >= 4n) ? ((al_wrap((n * 8n)) <= 2147483640n) ? xaInitSymsLenOkP(symord) : null) : null);
 }

@@ -990,58 +990,64 @@ fun xaAirH2lEmitConstLen(nlen: Any?, dst: Any?, st: Any?): Any? {
 // as the element count at +3, the runtime's own formula. Unless `known`, the tag-5/subtag-`sub` check comes first and a
 // mismatch calls `rtn` (cold) for its result or error.
 fun xaAirH2lEmitTvecLen(xOp: Any?, sub: Any?, known: Any?, rtn: Any?, dst: Any?, st: Any?): Any? {
-    if (known != null) {
-        val lr = xaAirH2lEmitFresh(
-            "i64",
-            "l.load",
-            listOf(listOf("imm-type", "i64"), xOp, listOf("imm-i", 3L)),
-            st
-        )
-        val shr = xaAirH2lEmitFresh(
-            "i64",
-            "l.shl",
-            listOf(listOf("var", lr.first), listOf("imm-i", 3L)),
-            lr.second
-        )
-        return xaAirH2lEmitDst(
-            dst,
-            "val",
-            "l.fix.word",
-            listOf(listOf("var", shr.first)),
-            listOf(listOf("tag0", true)),
-            shr.second
-        )
-    } else {
-        val src = xaAirH2lStSrc(st)
-        val brs = xaAirH2lFreshBlk(st)
-        val sblk = brs.first
-        val brj = xaAirH2lFreshBlk(brs.second)
-        val jblk = brj.first
-        val st1 = xaAirH2lEmitSubtagGuard(xOp, sub, sblk, src, brj.second)
-        val lr = xaAirH2lEmitFresh(
-            "i64",
-            "l.load",
-            listOf(listOf("imm-type", "i64"), xOp, listOf("imm-i", 3L)),
-            st1
-        )
-        val shr = xaAirH2lEmitFresh(
-            "i64",
-            "l.shl",
-            listOf(listOf("var", lr.first), listOf("imm-i", 3L)),
-            lr.second
-        )
-        val fwr = xaAirH2lEmitFreshAttrs(
-            "val",
-            "l.fix.word",
-            listOf(listOf("var", shr.first)),
-            listOf(listOf("tag0", true)),
-            shr.second
-        )
-        val st2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fwr.first), src), fwr.second)
-        val st3 = xaAirH2lOpenBlk(sblk, null, listOf("cold"), st2)
-        val svr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", rtn), xOp), st3)
-        val st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(svr.first), src), svr.second)
-        return xaAirH2lOpenBlk(jblk, listOf(listOf(dst, "val", null)), null, st4)
+    when {
+        known != null -> {
+            val lr = xaAirH2lEmitFresh(
+                "i64",
+                "l.load",
+                listOf(listOf("imm-type", "i64"), xOp, listOf("imm-i", 3L)),
+                st
+            )
+            val shr = xaAirH2lEmitFresh(
+                "i64",
+                "l.shl",
+                listOf(listOf("var", lr.first), listOf("imm-i", 3L)),
+                lr.second
+            )
+            return xaAirH2lEmitDst(
+                dst,
+                "val",
+                "l.fix.word",
+                listOf(listOf("var", shr.first)),
+                listOf(listOf("tag0", true)),
+                shr.second
+            )
+        }
+        xaAirH2lStSzP(st) != null -> {
+            return xaAirH2lEmitDst(dst, "val", "call.rt", listOf(listOf("imm-sym", rtn), xOp), null, st)
+        }
+        else -> {
+            val src = xaAirH2lStSrc(st)
+            val brs = xaAirH2lFreshBlk(st)
+            val sblk = brs.first
+            val brj = xaAirH2lFreshBlk(brs.second)
+            val jblk = brj.first
+            val st1 = xaAirH2lEmitSubtagGuard(xOp, sub, sblk, src, brj.second)
+            val lr = xaAirH2lEmitFresh(
+                "i64",
+                "l.load",
+                listOf(listOf("imm-type", "i64"), xOp, listOf("imm-i", 3L)),
+                st1
+            )
+            val shr = xaAirH2lEmitFresh(
+                "i64",
+                "l.shl",
+                listOf(listOf("var", lr.first), listOf("imm-i", 3L)),
+                lr.second
+            )
+            val fwr = xaAirH2lEmitFreshAttrs(
+                "val",
+                "l.fix.word",
+                listOf(listOf("var", shr.first)),
+                listOf(listOf("tag0", true)),
+                shr.second
+            )
+            val st2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fwr.first), src), fwr.second)
+            val st3 = xaAirH2lOpenBlk(sblk, null, listOf("cold"), st2)
+            val svr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", rtn), xOp), st3)
+            val st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(svr.first), src), svr.second)
+            return xaAirH2lOpenBlk(jblk, listOf(listOf(dst, "val", null)), null, st4)
+        }
     }
 }
 
@@ -1333,6 +1339,9 @@ fun xaAirH2lEmitVecLen(vOp: Any?, dst: Any?, knownVecNew: Any?, knownVec: Any?, 
             val st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fwr0.first), src), fwr0.second)
             return xaAirH2lOpenBlk(jblk, listOf(listOf(dst, "val", null)), null, st5)
         }
+        xaAirH2lStSzP(st) != null -> {
+            return xaAirH2lEmitDst(dst, "val", "call.rt", listOf(listOf("imm-sym", "rt_b_vec_len"), vOp), null, st)
+        }
         else -> {
             val src = xaAirH2lStSrc(st)
             val wr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(vOp), st)
@@ -1573,6 +1582,19 @@ fun xaAirH2lEmitVecRef(vOp: Any?, idxOp: Any?, isI64Idx: Any?, knownFixIdx: Any?
                 efacts,
                 null,
                 uir.second
+            )
+        }
+        (xaAirH2lStSzP(st) != null &&
+            !(knownVecNew != null) &&
+            !(isI64Idx != null) &&
+            !(knownVec != null && constK != null && constK == 0L)) -> {
+            return xaAirH2lEmitDst(
+                dst,
+                "val",
+                "call.rt",
+                listOf(listOf("imm-sym", "rt_b_vec_ref"), vOp, idxOp),
+                null,
+                st
             )
         }
         else -> {
@@ -1857,74 +1879,87 @@ fun xaAirH2lEmitVecRef(vOp: Any?, idxOp: Any?, isI64Idx: Any?, knownFixIdx: Any?
 // Lower `h.str.len` into a direct offset-6 length load shifted to fixnum when known-string, or tag-2
 // check with cold `rt_b_string_length` fallback.
 fun xaAirH2lEmitStrLen(sOp: Any?, dst: Any?, knownStr: Any?, st: Any?): Any? {
-    if (knownStr != null) {
-        val lr = xaAirH2lEmitFresh(
-            "i64",
-            "l.load",
-            listOf(listOf("imm-type", "i64"), sOp, listOf("imm-i", 6L)),
-            st
-        )
-        val shr = xaAirH2lEmitFresh(
-            "i64",
-            "l.shl",
-            listOf(listOf("var", lr.first), listOf("imm-i", 3L)),
-            lr.second
-        )
-        return xaAirH2lEmitDst(
-            dst,
-            "val",
-            "l.fix.word",
-            listOf(listOf("var", shr.first)),
-            listOf(listOf("tag0", true)),
-            shr.second
-        )
-    } else {
-        val src = xaAirH2lStSrc(st)
-        val wr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(sOp), st)
-        val tgr = xaAirH2lEmitFresh(
-            "i64",
-            "l.and",
-            listOf(listOf("var", wr.first), listOf("imm-i", 7L)),
-            wr.second
-        )
-        val i2r = xaAirH2lEmitFresh(
-            "b1",
-            "l.eq",
-            listOf(listOf("var", tgr.first), listOf("imm-i", 2L)),
-            tgr.second
-        )
-        val brf = xaAirH2lFreshBlk(i2r.second)
-        val fblk = brf.first
-        val brs = xaAirH2lFreshBlk(brf.second)
-        val sblk = brs.first
-        val brj = xaAirH2lFreshBlk(brs.second)
-        val jblk = brj.first
-        val st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(i2r.first, fblk, null, sblk, null, src), brj.second)
-        val st2 = xaAirH2lOpenBlk(fblk, null, null, st1)
-        val lr = xaAirH2lEmitFresh(
-            "i64",
-            "l.load",
-            listOf(listOf("imm-type", "i64"), sOp, listOf("imm-i", 6L)),
-            st2
-        )
-        val shr = xaAirH2lEmitFresh(
-            "i64",
-            "l.shl",
-            listOf(listOf("var", lr.first), listOf("imm-i", 3L)),
-            lr.second
-        )
-        val fwr = xaAirH2lEmitFreshAttrs(
-            "val",
-            "l.fix.word",
-            listOf(listOf("var", shr.first)),
-            listOf(listOf("tag0", true)),
-            shr.second
-        )
-        val st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fwr.first), src), fwr.second)
-        val st4 = xaAirH2lOpenBlk(sblk, null, listOf("cold"), st3)
-        val svr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", "rt_b_string_length"), sOp), st4)
-        val st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(svr.first), src), svr.second)
-        return xaAirH2lOpenBlk(jblk, listOf(listOf(dst, "val", null)), null, st5)
+    when {
+        knownStr != null -> {
+            val lr = xaAirH2lEmitFresh(
+                "i64",
+                "l.load",
+                listOf(listOf("imm-type", "i64"), sOp, listOf("imm-i", 6L)),
+                st
+            )
+            val shr = xaAirH2lEmitFresh(
+                "i64",
+                "l.shl",
+                listOf(listOf("var", lr.first), listOf("imm-i", 3L)),
+                lr.second
+            )
+            return xaAirH2lEmitDst(
+                dst,
+                "val",
+                "l.fix.word",
+                listOf(listOf("var", shr.first)),
+                listOf(listOf("tag0", true)),
+                shr.second
+            )
+        }
+        xaAirH2lStSzP(st) != null -> {
+            return xaAirH2lEmitDst(
+                dst,
+                "val",
+                "call.rt",
+                listOf(listOf("imm-sym", "rt_b_string_length"), sOp),
+                null,
+                st
+            )
+        }
+        else -> {
+            val src = xaAirH2lStSrc(st)
+            val wr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(sOp), st)
+            val tgr = xaAirH2lEmitFresh(
+                "i64",
+                "l.and",
+                listOf(listOf("var", wr.first), listOf("imm-i", 7L)),
+                wr.second
+            )
+            val i2r = xaAirH2lEmitFresh(
+                "b1",
+                "l.eq",
+                listOf(listOf("var", tgr.first), listOf("imm-i", 2L)),
+                tgr.second
+            )
+            val brf = xaAirH2lFreshBlk(i2r.second)
+            val fblk = brf.first
+            val brs = xaAirH2lFreshBlk(brf.second)
+            val sblk = brs.first
+            val brj = xaAirH2lFreshBlk(brs.second)
+            val jblk = brj.first
+            val st1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(i2r.first, fblk, null, sblk, null, src), brj.second)
+            val st2 = xaAirH2lOpenBlk(fblk, null, null, st1)
+            val lr = xaAirH2lEmitFresh(
+                "i64",
+                "l.load",
+                listOf(listOf("imm-type", "i64"), sOp, listOf("imm-i", 6L)),
+                st2
+            )
+            val shr = xaAirH2lEmitFresh(
+                "i64",
+                "l.shl",
+                listOf(listOf("var", lr.first), listOf("imm-i", 3L)),
+                lr.second
+            )
+            val fwr = xaAirH2lEmitFreshAttrs(
+                "val",
+                "l.fix.word",
+                listOf(listOf("var", shr.first)),
+                listOf(listOf("tag0", true)),
+                shr.second
+            )
+            val st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fwr.first), src), fwr.second)
+            val st4 = xaAirH2lOpenBlk(sblk, null, listOf("cold"), st3)
+            val svr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", "rt_b_string_length"), sOp), st4)
+            val st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(svr.first), src), svr.second)
+            return xaAirH2lOpenBlk(jblk, listOf(listOf(dst, "val", null)), null, st5)
+        }
     }
 }
 
@@ -3585,7 +3620,8 @@ fun xaAirH2lDropAttrLoop(attrs: Any?, k: Any?, acc: Any?): Any? {
 // map/symbol), else nil.
 fun xaAirH2lGetorCallee(args: Any?, dsts: Any?, attrs: Any?, valtbl: Any?, blocks: Any?, st: Any?): Any? {
     val cn = if (pairp(args) && xaAirVOpTag(args.first) == "imm-sym") xaAirVOpArg1(args.first).toString() else ""
-    if ((cn == "get-or" || cn == "map-get-or") &&
+    if (!(xaAirH2lStSzP(st) != null) &&
+        (cn == "get-or" || cn == "map-get-or") &&
         xaListLen(args) == 4L &&
         pairp(dsts) &&
         dsts.second == null &&
@@ -4718,14 +4754,12 @@ private fun xaAirH2lInstH(ins: Any?, op0: Any?, op: Any?, dsts: Any?, origArgs: 
             val bro = xaAirH2lFreshBlk(ir.second)
             val oblk = bro.first
             val i64P = kind == "fix"
-            val brt = if (i64P != null) xaAirH2lFreshBlk(bro.second) else xaAirH2lEnsureTypeTrapBlk("type", src, bro.second)
-            val tblk = brt.first
             val st1 = run {
                 if (i64P != null) {
-                    val __th_1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(cvar, oblk, null, tblk, null, src), brt.second)
-                    val __th_2 = xaAirH2lEmitTrapBlkVal(tblk, "i64", chkOp, src, __th_1)
-                    xaAirH2lOpenBlk(oblk, null, null, __th_2)
+                    xaAirH2lEmitCheckI64(cvar, oblk, chkOp, src, bro.second)
                 } else {
+                    val brt = xaAirH2lEnsureTypeTrapBlk("type", src, bro.second)
+                    val tblk = brt.first
                     val __th_1 = xaAirH2lCloseBlk(xaAirH2lBrTerm(cvar, oblk, null, tblk, null, src), brt.second)
                     val __th_2 = xaAirH2lFinishLocalTrapBlk("type", tblk, src, __th_1)
                     xaAirH2lOpenBlk(oblk, null, null, __th_2)
@@ -4964,6 +4998,16 @@ private fun xaAirH2lLowerMapGetOp(origArgs: Any?, args: Any?, valtbl: Any?, bloc
             (xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "symbol")) != null ||
             (xaAirH2lOpMayBeKindP(a1, kmap, valtbl, blocks, "fix")) != null))
     when {
+        xaAirH2lStSzP(st0) != null -> {
+            return xaAirH2lEmitDst(
+                dst,
+                "val",
+                "call.rt",
+                listOf(listOf("imm-sym", "rt_b_map_get_raw"), nth(0L, args), a1),
+                null,
+                st0
+            )
+        }
         ksym != null -> {
             return xaAirH2lEmitMapGet(nth(0L, args), a1, true, dst, st0)
         }
@@ -5060,7 +5104,18 @@ private fun xaAirH2lLowerRtTvecRef(origArgs: Any?, args: Any?, facts: Any?, attr
             }
         }
     }
-    return xaAirH2lEmitTvecRef(tvk, cname, nth(1L, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
+    if ((xaAirH2lTvecRefSzP(tvk, cname, known, attrs, dst, st0)) != null) {
+        return xaAirH2lEmitFacts(
+            listOf(listOf(dst, "val")),
+            "call.rt",
+            listOf(listOf("imm-sym", cname), nth(1L, args), a1),
+            facts,
+            attrs,
+            st0
+        )
+    } else {
+        return xaAirH2lEmitTvecRef(tvk, cname, nth(1L, args), a1, known, ck, kf2, inb, dst, facts, attrs, st0)
+    }
 }
 
 // Dispatch polymorphic len using known string, vector, or typed-vector facts.
@@ -5143,7 +5198,8 @@ private fun xaAirH2lLowerRtAt(ins: Any?, dsts: Any?, origArgs: Any?, args: Any?,
                 st0
             )
         }
-        (xaAirVOpTag(a0) == "var" &&
+        (!(xaAirH2lStSzP(st0) != null) &&
+            xaAirVOpTag(a0) == "var" &&
             xaAirVOpTag(a1) == "var" &&
             dst != null &&
             (xaAirH2lOpMayBeKindP(a0, kmap, valtbl, blocks, "vec")) != null) -> {
@@ -5501,7 +5557,8 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
                 st0
             )
         }
-        (cname == "rt_b_map_has" &&
+        (!(xaAirH2lStSzP(st0) != null) &&
+            cname == "rt_b_map_has" &&
             xaListLen(args) == 3L &&
             dst != null &&
             xaAirVOpTag(nth(1L, args)) == "var" &&
@@ -5585,9 +5642,14 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             val kv = xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, xaAirH2lTvecKindStr(ek))
             val ki = xaAirH2lArgFixP(2L, ak2, origArgs, args, kmap, valtbl, blocks)
             val kx = if (xaAirH2lTvecFloatP(ek) != null) xaAirH2lArgKindP(3L, null, origArgs, args, kmap, "f64") else xaAirH2lArgFixP(3L, null, origArgs, args, kmap, valtbl, blocks)
-            return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0)
+            if (xaAirH2lStSzP(st0) != null) {
+                return xaAirH2lEmitPackedSetDirect(ek, args, dst, st0)
+            } else {
+                return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0)
+            }
         }
-        (dst != null &&
+        (!(xaAirH2lStSzP(st0) != null) &&
+            dst != null &&
             xaWordU8setWidth(cname) > 0L &&
             xaListLen(args) == 4L &&
             xaAirVOpTag(nth(1L, args)) == "var" &&
@@ -5606,7 +5668,8 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
             val kx = xaAirH2lArgFixP(3L, null, origArgs, args, kmap, valtbl, blocks)
             return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0)
         }
-        (cname == "rt_fbip_strbuf_push_byte" &&
+        (!(xaAirH2lStSzP(st0) != null) &&
+            cname == "rt_fbip_strbuf_push_byte" &&
             dst != null &&
             xaListLen(args) == 3L &&
             xaAirVOpTag(nth(1L, args)) == "var" &&
@@ -5653,7 +5716,8 @@ private fun xaAirH2lLowerRtAccess(ins: Any?, dsts: Any?, origArgs: Any?, args: A
         (xaWordU64CallP(cname, args, dst, valtbl)) != null -> {
             return xaWordU64Emit(cname, args, origArgs, kmap, valtbl, blocks, dst, st0)
         }
-        (cname == "rt_b_bytes_skip_ws" &&
+        (!(xaAirH2lStSzP(st0) != null) &&
+            cname == "rt_b_bytes_skip_ws" &&
             xaListLen(args) == 3L &&
             xaAirVOpTag(nth(1L, args)) == "var" &&
             xaAirVOpTag(nth(2L, args)) == "var" &&

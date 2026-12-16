@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 189 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 190 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_modexp_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity6_p/1, xa_word_rt_arity7_p/1, xa_word_rt_arity8_p/1, xa_word_rt_arity4_p/1, xa_word_rt_arity9_p/1, xa_word_rt_arity12_p/1, xa_word_rt_zc_ffi_p/1, xa_word_zc_ffi_lower_builtin/1, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_u8load_width/1, xa_word_u8set_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/4, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5, xa_air_h2l_word_u8load_raw/5, xa_air_h2l_word_emit_u8load/9, xa_air_h2l_word_u8set_store/6, xa_air_h2l_word_emit_u8set/8, xa_word_u64_cw_rt_kind/1, xa_word_u64_bclo_specs/0, xa_word_u64_rt1_p/1, xa_word_u64_rt2_p/1, xa_word_u64_rt_p/1, xa_word_u64_canon_rt_p/1, xa_word_u64_bin_lop/1, xa_word_u64_cmp_lop/1, xa_word_u64_norm_i64/1, xa_word_u64_const_i64/4, xa_word_u64_const_canon/4, xa_word_u64_put_map/4, xa_word_u64_lookup/2, xa_word_u64_lookup_canon/2, xa_word_u64_lookup_signed/2, xa_word_u64_has_call_blks/3, xa_word_u64_has_call_insts/3, xa_word_u64_peel_clean_blks/3, xa_word_u64_peel_clean_insts/3, xa_word_u64_peel_edges/5, xa_word_u64_peel_term_edges/3, xa_word_u64_peel_prod_p/3, xa_word_u64_peel_param_ok/7, xa_word_u64_peel_any_param/7, xa_word_u64_peel_sfx/3, xa_word_u64_peel_sfx_free_p/2, xa_word_u64_peel_maps/6, xa_word_u64_peel_add_ps/3, xa_word_u64_peel_add_is/5, xa_word_u64_peel_facts/3, xa_word_u64_peel_vops/3, xa_word_u64_peel_bref/5, xa_word_u64_peel_ops/6, xa_word_u64_peel_ps/3, xa_word_u64_peel_is/6, xa_word_u64_peel_ds/3, xa_word_u64_peel_orig/6, xa_word_u64_peel_clone/6, xa_word_u64_peel_entry/2, xa_word_u64_prod_kind/4, xa_word_u64_scan_prods/10, xa_word_u64_scan_prods_is/11, xa_word_u64_cons_kind/5, xa_word_u64_param_cands/7, xa_word_u64_add_bcands/4, xa_word_u64_edge_ok_p/9, xa_word_u64_edge_prune/11, xa_word_u64_edge_prune_ps/11, xa_word_u64_edges_all_ok/9, xa_word_u64_edge_fix/9, xa_word_u64_mark_box/4, xa_word_u64_scan_puses/14, xa_word_u64_scan_puses_is/8, xa_word_u64_scan_tm_ops/6, xa_word_u64_scan_edge_deps/6, xa_word_u64_filter_umat/4, xa_word_u64_filter_names/3, xa_word_u64_eq_edge_ok_p/8, xa_word_u64_eq_edges_ok/9, xa_word_u64_eq_prune_blks/12, xa_word_u64_eq_prune_ps/12, xa_word_u64_eq_fix/16, xa_word_u64_param_names/3, xa_word_u64_mark_arg/6, xa_word_u64_scan_elide/12, xa_word_u64_scan_elide_is/11, xa_word_u64_ev_bad/12, xa_word_u64_init/11, xa_word_u64_block_params/3, xa_word_u64_blk_setup/9, xa_word_u64_mat_blk/3, xa_word_u64_edge_arg/5, xa_word_u64_edge_args/7, xa_word_u64_term_ops/7, xa_word_u64_close_both/6, xa_word_u64_unbox_op/6, xa_word_u64_as_var/2, xa_word_u64_box_to/5, xa_word_u64_bin_fixsafe_p/3, xa_word_u64_emit_rot/5, xa_word_u64_emit_udiv/5, xa_word_u64_call_p/4, xa_word_u64_emit/8, xa_word_l_cse_addc_fn/1, xa_word_l_sr_umulh/4, xa_word_l_fold_loadx_add/6, xa_word_l_sc_check_imm/4, xa_word_l_sr_umulh_step/29, xa_word_l_sc_resolve_param/13, xa_word_kd_caller_u64_const/3]).
 
@@ -1189,67 +1189,98 @@ xa_air_h2l_word_emit_push(Args, K, Kf, Float, Ksb, Dst, St) ->
         true -> xa_word_u64_lookup(XOp, St);
         false -> nil
     end,
-    Src = xa_air_h2l_st_src(St),
-    Slow = xa_air_h2l_fresh_blk(St),
-    Fail = al_car(Slow),
-    Join = xa_air_h2l_fresh_blk(al_cdr(Slow)),
-    Xr = case (not (U64v =:= nil orelse U64v =:= [])) of
-        true -> al_cons(U64v, al_cdr(Join));
-        false -> xa_air_h2l_word_push_val(XOp, Float, Kf, Fail, Src, al_cdr(Join))
-    end,
-    Sbm = xa_air_h2l_emit_fresh("i64", "l.tc.load", [['imm-type', "i64"], ['imm-sym', "sandbox"]], al_cdr(Xr)),
-    S0 = xa_air_h2l_guard("l.ne", [[var, al_car(Sbm)], ['imm-i', 2]], Fail, Src, al_cdr(Sbm)),
-    S1 = case al_truthy(Ksb) of
-        true -> S0;
-        false -> xa_air_h2l_emit_subtag_guard(SbOp, 208, Fail, Src, S0)
-    end,
-    S3 = xa_air_h2l_word_owner_guard(SbOp, Fail, Src, S1),
-    Nr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SbOp, ['imm-i', 3]], S3),
-    Capr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SbOp, ['imm-i', 11]], al_cdr(Nr)),
-    Endr = xa_air_h2l_emit_fresh(
-        "i64",
-        "l.add",
-        [
-            [var, al_car(Nr)],
-            [
-                'imm-i',
-                case (K =:= 7) of
-                    true -> 8;
-                    false -> K
-                end
-            ]
-        ],
-        al_cdr(Capr)
-    ),
-    S4 = xa_air_h2l_guard("l.ule", [[var, al_car(Endr)], [var, al_car(Capr)]], Fail, Src, al_cdr(Endr)),
-    Rw = case (not (U64v =:= nil orelse U64v =:= [])) of
-        true -> al_cons([var, U64v], S4);
+    case al_truthy(xa_air_h2l_st_sz_p(St)) of
+        true -> xa_air_h2l_word_push_direct(Args, Uv, U64v, Dst, St);
         false ->
-            xa_air_h2l_word_push_raw(
-                XOp,
-                case al_truthy(Float) of
-                    true -> K;
-                    false -> 0
-                end,
-                al_car(Xr),
-                S4
-            )
-    end,
-    S5 = xa_air_h2l_word_push_store(SbOp, [var, al_car(Nr)], al_car(Rw), K, al_cdr(Rw)),
-    N1 = xa_air_h2l_emit_fresh("i64", "l.add", [[var, al_car(Nr)], ['imm-i', K]], S5),
-    S6 = xa_air_h2l_emit_facts(
-        nil,
-        "l.store",
-        [['imm-type', "i64"], SbOp, ['imm-i', 3], [var, al_car(N1)]],
-        nil,
-        nil,
-        al_cdr(N1)
-    ),
-    S7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Join), [xa_air_v_op_arg1(SbOp)], Src), S6),
-    S8 = xa_air_h2l_open_blk(Fail, nil, ["cold"], S7),
-    Ret = xa_air_h2l_word_push_cold(Args, Uv, U64v, S8),
-    S9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Join), [al_car(Ret)], Src), al_cdr(Ret)),
-    xa_air_h2l_open_blk(al_car(Join), [[Dst, "val", nil]], nil, S9).
+            Src = xa_air_h2l_st_src(St),
+            Slow = xa_air_h2l_fresh_blk(St),
+            Fail = al_car(Slow),
+            Join = xa_air_h2l_fresh_blk(al_cdr(Slow)),
+            Xr = case (not (U64v =:= nil orelse U64v =:= [])) of
+                true -> al_cons(U64v, al_cdr(Join));
+                false -> xa_air_h2l_word_push_val(XOp, Float, Kf, Fail, Src, al_cdr(Join))
+            end,
+            Sbm = xa_air_h2l_emit_fresh("i64", "l.tc.load", [['imm-type', "i64"], ['imm-sym', "sandbox"]], al_cdr(Xr)),
+            S0 = xa_air_h2l_guard("l.ne", [[var, al_car(Sbm)], ['imm-i', 2]], Fail, Src, al_cdr(Sbm)),
+            S1 = case al_truthy(Ksb) of
+                true -> S0;
+                false -> xa_air_h2l_emit_subtag_guard(SbOp, 208, Fail, Src, S0)
+            end,
+            S3 = xa_air_h2l_word_owner_guard(SbOp, Fail, Src, S1),
+            Nr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SbOp, ['imm-i', 3]], S3),
+            Capr = xa_air_h2l_emit_fresh("i64", "l.load", [['imm-type', "i64"], SbOp, ['imm-i', 11]], al_cdr(Nr)),
+            Endr = xa_air_h2l_emit_fresh(
+                "i64",
+                "l.add",
+                [
+                    [var, al_car(Nr)],
+                    [
+                        'imm-i',
+                        case (K =:= 7) of
+                            true -> 8;
+                            false -> K
+                        end
+                    ]
+                ],
+                al_cdr(Capr)
+            ),
+            S4 = xa_air_h2l_guard("l.ule", [[var, al_car(Endr)], [var, al_car(Capr)]], Fail, Src, al_cdr(Endr)),
+            Rw = case (not (U64v =:= nil orelse U64v =:= [])) of
+                true -> al_cons([var, U64v], S4);
+                false ->
+                    xa_air_h2l_word_push_raw(
+                        XOp,
+                        case al_truthy(Float) of
+                            true -> K;
+                            false -> 0
+                        end,
+                        al_car(Xr),
+                        S4
+                    )
+            end,
+            S5 = xa_air_h2l_word_push_store(SbOp, [var, al_car(Nr)], al_car(Rw), K, al_cdr(Rw)),
+            N1 = xa_air_h2l_emit_fresh("i64", "l.add", [[var, al_car(Nr)], ['imm-i', K]], S5),
+            S6 = xa_air_h2l_emit_facts(
+                nil,
+                "l.store",
+                [['imm-type', "i64"], SbOp, ['imm-i', 3], [var, al_car(N1)]],
+                nil,
+                nil,
+                al_cdr(N1)
+            ),
+            S7 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Join), [xa_air_v_op_arg1(SbOp)], Src), S6),
+            S8 = xa_air_h2l_open_blk(Fail, nil, ["cold"], S7),
+            Ret = xa_air_h2l_word_push_cold(Args, Uv, U64v, S8),
+            S9 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Join), [al_car(Ret)], Src), al_cdr(Ret)),
+            xa_air_h2l_open_blk(al_car(Join), [[Dst, "val", nil]], nil, S9)
+    end.
+
+%% Size-compact `-Os`/`--wasm-compact` direct `call.rt` lowering for `rt_fbip_strbuf_push_*`, re-boxing elided f64/u64.
+% local
+xa_air_h2l_word_push_direct(Args, Uv, U64v, Dst, St) ->
+    case (not (Uv =:= nil orelse Uv =:= [])) of
+        true -> Bx = xa_air_h2l_box_f64_to(Uv, nil, nil, nil, St),
+        xa_air_h2l_emit_dst(
+            Dst,
+            "val",
+            "call.rt",
+            [al_nth(0, Args), al_nth(1, Args), [var, al_car(Bx)]],
+            nil,
+            al_cdr(Bx)
+        );
+        false -> case (not (U64v =:= nil orelse U64v =:= [])) of
+            true -> Bx_1 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_w1d_u64_to_val"], [var, U64v]], St),
+            xa_air_h2l_emit_dst(
+                Dst,
+                "val",
+                "call.rt",
+                [al_nth(0, Args), al_nth(1, Args), [var, al_car(Bx_1)]],
+                nil,
+                al_cdr(Bx_1)
+            );
+            false -> xa_air_h2l_emit_dst(Dst, "val", "call.rt", Args, nil, St)
+        end
+    end.
 
 %% Value check of an inline append, as `(f64-var . state)`: the fixnum tag guard of an integer append (skipped when
 %% `kf` proves it; no f64), or the unboxed f64 of a float append (the elided box's value, a proven f64's payload or a

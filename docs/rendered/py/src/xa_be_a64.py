@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 125 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2126,6 +2126,25 @@ def xa_be_a64_data_seg_layout(code_end: int, vbase: int):
     off = xa_be_a64_align_up(code_end, 16)
     return cons(off, ((vbase + xa_be_a64_align_up(code_end, 65536)) + (off & 65535)))
 
+# Page-aware RW data segment layout: promotes `data-off` to the next 4 KiB page boundary when doing so eliminates
+# a straddling writable 4 KiB RAM page (`(off & 4095) + ((dmemsz - 1) & 4095) >= 4096`) at <= 0.8% image-size cost.
+def xa_be_a64_data_seg_layout_pg(code_end: int, vbase: int, dmemsz: int):
+    off0 = xa_be_a64_align_up(code_end, 16)
+    r = (off0 & 4095)
+    pad = (0 if al_num_eq(r, 0) else al_wrap((4096 - r)))
+    align_p = (
+        al_bool((dmemsz > 0)) and
+        (
+            al_bool((pad > 0)) and
+            (
+                al_bool((al_wrap((r + (al_wrap((dmemsz - 1)) & 4095))) >= 4096)) and
+                al_bool((pad <= (al_wrap((code_end + dmemsz)) >> 7)))
+            )
+        )
+    )
+    off = (al_wrap((off0 + pad)) if al_truthy(align_p) else off0)
+    return cons(off, ((vbase + xa_be_a64_align_up(code_end, 65536)) + (off & 65535)))
+
 # Two-segment static Linux AArch64 ELF64 writer:
 # Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
 # Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
@@ -2136,17 +2155,26 @@ def xa_be_a64_emit_elf(code_forms, data_forms, bss_size):
     code_end = nth(0, cinfo)
     tbl1 = nth(1, cinfo)
     wcode = nth(2, cinfo)
-    dseg = xa_be_a64_data_seg_layout(code_end, vbase)
+    dseg0 = xa_be_a64_data_seg_layout(code_end, vbase)
+    dlay0 = xa_be_a64_layout_loop(data_forms, 0, tail(dseg0), None, tbl1)
+    data_sz0 = head(dlay0)
+    bss_pad0 = xa_be_a64_align_pad(data_sz0, 8)
+    dmemsz0 = ((data_sz0 + bss_pad0) + bss_size)
+    dseg = xa_be_a64_data_seg_layout_pg(code_end, vbase, dmemsz0)
     data_off = head(dseg)
     data_vaddr = tail(dseg)
-    dlay = xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1)
+    dlay = (
+        dlay0
+        if al_num_eq(data_vaddr, tail(dseg0))
+        else xa_be_a64_layout_loop(data_forms, 0, data_vaddr, None, tbl1)
+    )
     data_sz = head(dlay)
     tbl2 = tail(dlay)
     bss_pad = xa_be_a64_align_pad(data_sz, 8)
     bss_vaddr = ((data_vaddr + data_sz) + bss_pad)
+    dmemsz = ((data_sz + bss_pad) + bss_size)
     tbl3 = map_put(tbl2, "xa_bss_base", cons(bss_vaddr, None))
     entry = xa_be_a64_lookup_lbl("_start", tbl3, True)
-    dmemsz = ((data_sz + bss_pad) + bss_size)
     r0 = xa_be_a64_push_ehdr(entry, 2, None)
     r1 = xa_be_a64_push_phdr(5, 0, vbase, code_end, code_end, 65536, r0)
     r2 = xa_be_a64_push_phdr(6, data_off, data_vaddr, data_sz, dmemsz, 65536, r1)

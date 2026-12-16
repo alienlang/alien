@@ -5927,23 +5927,30 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto code_end = al_nth(int64_t{0}, sh);
   const auto tbl1 = al_nth(int64_t{1}, sh);
   const auto placed = al_nth(int64_t{2}, sh);
-  const auto dseg = xa_be_a64_data_seg_layout(code_end, vbase);
+  const auto dseg0 = xa_be_a64_data_seg_layout(code_end, vbase);
+  const auto dlay0 = xa_be_a64_layout_loop(data_forms, int64_t{0}, al_tail(dseg0), nullptr, tbl1);
+  const auto data_sz0 = al_head(dlay0);
+  const auto bss_pad0 = xa_be_a64_align_pad(data_sz0, int64_t{8});
+  const auto bss_end0 = ((data_sz0 + bss_pad0) + bss_size);
+  const auto rt_bss_off0 = al_if((rt_bss_size == int64_t{0}), [&]() { return bss_end0; }, [&]() { return xa_be_a64_align_up(bss_end0, int64_t{16}); });
+  const auto dmemsz0 = (rt_bss_off0 + rt_bss_size);
+  const auto dseg = xa_be_a64_data_seg_layout_pg(code_end, vbase, dmemsz0);
   const auto data_off = al_head(dseg);
   const auto data_vaddr = al_tail(dseg);
-  const auto dlay = xa_be_a64_layout_loop(data_forms, int64_t{0}, data_vaddr, nullptr, tbl1);
+  const auto dlay = al_if((data_vaddr == al_tail(dseg0)), [&]() { return dlay0; }, [&]() { return xa_be_a64_layout_loop(data_forms, int64_t{0}, data_vaddr, nullptr, tbl1); });
   const auto data_sz = al_head(dlay);
   const auto tbl2 = al_tail(dlay);
   const auto bss_pad = xa_be_a64_align_pad(data_sz, int64_t{8});
   const auto bss_vaddr = ((data_vaddr + data_sz) + bss_pad);
   const auto bss_end = ((data_sz + bss_pad) + bss_size);
   const auto rt_bss_off = al_if((rt_bss_size == int64_t{0}), [&]() { return bss_end; }, [&]() { return xa_be_a64_align_up(bss_end, int64_t{16}); });
+  const auto dmemsz = (rt_bss_off + rt_bss_size);
   const auto tbl3 = xa_be_a64_bind_bss_labels(
     rt_bss_labels,
     (data_vaddr + rt_bss_off),
     al_put(tbl2, "xa_bss_base", al_cons(bss_vaddr, nullptr))
   );
   const auto entry = xa_be_a64_lookup_lbl("_start", tbl3, true);
-  const auto dmemsz = (rt_bss_off + rt_bss_size);
   const auto r0 = xa_be_a64_push_ehdr(entry, (al_truthy(jit_note_p) ? int64_t{3} : int64_t{2}), nullptr);
   const auto r1 = xa_be_a64_push_phdr(
     int64_t{5},

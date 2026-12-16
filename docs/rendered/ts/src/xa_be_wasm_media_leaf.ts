@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 132 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3801,6 +3801,126 @@ function xaBeWasmDmPass2(blks: unknown, bi: unknown, nb: unknown, entry: unknown
   }
 }
 
+/** True when `opnd` is constant fixnum `1` (literal `imm-i 1` or SSA var mapped to `1` in `icm`). */
+// local
+function xaBeWasmDmConst1P(opnd: unknown, icm: unknown): unknown {
+  return (
+    (al_eq(xaAirVOpTag(opnd), sym("imm-i")) && al_equal(xaAirVOpArg1(opnd), 1n)) ||
+    (al_eq(xaAirVOpTag(opnd), sym("var")) && al_equal((icm.get(xaAirVOpArg1(opnd)) ?? null), 1n))
+  );
+}
+
+/** Rewrite direct `(call.rt rt_b_vec_ref v 1)` instructions in `insts[i..n)` to `(call.rt rt_wasm_vref1 v)`. */
+// local
+function xaBeWasmDmVref1Insts(insts: unknown, i: unknown, n: unknown, icm: unknown, acc: unknown, chg: unknown): unknown {
+  if ((i >= n)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const a = xaAirInstArgs(ins);
+    const hit = (
+      al_equal(al_str(xaAirInstOp(ins)), "call.rt")
+        ? (
+          (xaListLen(a) === 3n)
+            ? (
+              al_eq(xaAirVOpTag(head(a)), sym("imm-sym"))
+                ? (
+                  al_equal(al_str(xaAirVOpArg1(head(a))), "rt_b_vec_ref")
+                    ? xaBeWasmDmConst1P(nth(2n, a), icm)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaBeWasmDmVref1Insts(insts, al_wrap((i + 1n)), n, icm, cons(
+      (
+        al_truthy(hit)
+          ? xaAirMkInst(
+            xaAirInstDsts(ins),
+            "call.rt",
+            [[sym("imm-sym"), "rt_wasm_vref1"], nth(1n, a)],
+            xaAirInstFacts(ins),
+            xaAirInstSrc(ins),
+            xaAirInstAttrs(ins)
+          )
+          : ins
+      ),
+      acc
+    ), (al_truthy(chg) ? chg : hit));
+  }
+}
+
+/** Rewrite direct `call.rt`/`tailcall.rt` of `rt_b_vec_ref` with constant index `1` to `rt_wasm_vref1` across `blks`. */
+// local
+function xaBeWasmDmFoldVref1Blks(blks: unknown, bi: unknown, nb: unknown, icm: unknown, acc: unknown, chg: unknown): unknown {
+  if ((bi >= nb)) {
+    if (al_truthy(chg)) {
+      return xaAirListToVec(reverse(acc));
+    } else {
+      return blks;
+    }
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const is = xaAirBlkInsts(b);
+    const nis = xaBeWasmDmVref1Insts(is, 0n, xaAirVNinsts(is), icm, null, null);
+    const tm = xaAirBlkTerm(b);
+    const ta = ((tm === null) ? null : xaAirTermArgs(tm));
+    const thit = (
+      (!(tm === null))
+        ? (
+          al_equal(al_str(xaAirTermOp(tm)), "tailcall.rt")
+            ? (
+              (xaListLen(ta) === 3n)
+                ? (
+                  al_eq(xaAirVOpTag(head(ta)), sym("imm-sym"))
+                    ? (
+                      al_equal(al_str(xaAirVOpArg1(head(ta))), "rt_b_vec_ref")
+                        ? xaBeWasmDmConst1P(nth(2n, ta), icm)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const ntm = (
+      al_truthy(thit)
+        ? xaAirMkTerm(
+          "tailcall.rt",
+          [[sym("imm-sym"), "rt_wasm_vref1"], nth(1n, ta)],
+          xaAirTermSrc(tm),
+          xaAirTermAttrs(tm)
+        )
+        : tm
+    );
+    return xaBeWasmDmFoldVref1Blks(blks, al_wrap((bi + 1n)), nb, icm, cons(
+      (
+        ((!(nis === null)) || al_truthy(thit))
+          ? xaAirMkBlk(
+            xaAirBlkId(b),
+            xaAirBlkName(b),
+            xaAirBlkParams(b),
+            ((nis === null) ? is : nis),
+            ntm,
+            xaAirBlkAttrs(b)
+          )
+          : b
+      ),
+      acc
+    ), (al_truthy(chg) ? chg : ((!(nis === null)) ? true : thit)));
+  }
+}
+
 /** Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`. */
 export function xaBeWasmDietDiamondsFns(fns: unknown, acc: unknown): unknown {
   if ((fns === null)) {
@@ -3809,39 +3929,65 @@ export function xaBeWasmDietDiamondsFns(fns: unknown, acc: unknown): unknown {
     const fn = head(fns);
     const blks0 = xaAirFnBlocks(fn);
     const nb = xaAirVNblks(blks0);
+    const wcP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact");
     return xaBeWasmDietDiamondsFns(tail(fns), cons(
       (
-        (nb <= 1n)
+        (nb <= 0n)
           ? fn
           : (() => {
-            const sc0 = xaBeWasmGdScanBlks(blks0, 0n, nb, new Map(), new Map());
-            const dm0 = xaBeWasmDmScanBlks(blks0, 0n, nb, new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
-            const vt0 = (() => {
-              const v = xaAirFnValtbl(fn);
-              if ((v === null)) {
-                return new Map();
-              } else {
-                return v;
-              }
-            })();
-            const r1 = xaBeWasmDmPass1(blks0, 0n, nb, head(sc0), tail(sc0), nth(0n, dm0), nth(3n, dm0), nth(4n, dm0), nth(5n, dm0), nth(6n, dm0), vt0, 0n, null);
-            const blks1 = nth(0n, r1);
-            const sc1 = xaBeWasmGdScanBlks(blks1, 0n, nb, new Map(), new Map());
-            const in1 = xaBeWasmGdPredCounts(blks1, 0n, nb, new Map());
-            const entry = xaAirBlkName(xaAirVBlkAt(blks1, 0n));
-            const r2 = xaBeWasmDmPass2(blks1, 0n, nb, entry, head(sc1), tail(sc1), in1, nth(1n, r1), nth(2n, r1), null);
-            return xaAirMkFn(
-              xaAirFnName(fn),
-              xaAirFnParams(fn),
-              xaAirFnRets(fn),
-              xaAirFnEffects(fn),
-              xaAirFnCaps(fn),
-              nth(0n, r2),
-              nth(1n, r2),
-              xaAirFnValord(fn),
-              xaAirFnBlkidx(fn),
-              xaAirFnAttrs(fn)
+            const dm0 = (
+              (al_truthy(wcP) || (nb > 1n))
+                ? xaBeWasmDmScanBlks(blks0, 0n, nb, new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map())
+                : null
             );
+            const icm0 = ((dm0 === null) ? null : nth(0n, dm0));
+            const blksA = (al_truthy(wcP) ? xaBeWasmDmFoldVref1Blks(blks0, 0n, nb, icm0, null, null) : blks0);
+            if ((nb <= 1n)) {
+              if (al_eq(blksA, blks0)) {
+                return fn;
+              } else {
+                return xaAirMkFn(
+                  xaAirFnName(fn),
+                  xaAirFnParams(fn),
+                  xaAirFnRets(fn),
+                  xaAirFnEffects(fn),
+                  xaAirFnCaps(fn),
+                  blksA,
+                  xaAirFnValtbl(fn),
+                  xaAirFnValord(fn),
+                  xaAirFnBlkidx(fn),
+                  xaAirFnAttrs(fn)
+                );
+              }
+            } else {
+              const sc0 = xaBeWasmGdScanBlks(blksA, 0n, nb, new Map(), new Map());
+              const vt0 = (() => {
+                const v = xaAirFnValtbl(fn);
+                if ((v === null)) {
+                  return new Map();
+                } else {
+                  return v;
+                }
+              })();
+              const r1 = xaBeWasmDmPass1(blksA, 0n, nb, head(sc0), tail(sc0), icm0, nth(3n, dm0), nth(4n, dm0), nth(5n, dm0), nth(6n, dm0), vt0, 0n, null);
+              const blks1 = nth(0n, r1);
+              const sc1 = xaBeWasmGdScanBlks(blks1, 0n, nb, new Map(), new Map());
+              const in1 = xaBeWasmGdPredCounts(blks1, 0n, nb, new Map());
+              const entry = xaAirBlkName(xaAirVBlkAt(blks1, 0n));
+              const r2 = xaBeWasmDmPass2(blks1, 0n, nb, entry, head(sc1), tail(sc1), in1, nth(1n, r1), nth(2n, r1), null);
+              return xaAirMkFn(
+                xaAirFnName(fn),
+                xaAirFnParams(fn),
+                xaAirFnRets(fn),
+                xaAirFnEffects(fn),
+                xaAirFnCaps(fn),
+                nth(0n, r2),
+                nth(1n, r2),
+                xaAirFnValord(fn),
+                xaAirFnBlkidx(fn),
+                xaAirFnAttrs(fn)
+              );
+            }
           })()
       ),
       acc

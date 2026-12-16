@@ -703,7 +703,7 @@ private fun xaInitSymsLenOkP(symord: Any?): Boolean {
 }
 
 // True when `symord` uses the compact length-prefixed startup intern loop (`>= 4` symbols, all `<= 255` bytes).
-private fun xaInitSymsLoopP(symord: Any?): Boolean {
+fun xaInitSymsLoopP(symord: Any?): Boolean {
     val n = xaListLen(symord)
     return (n >= 4L && (n * 8L) <= 2147483640L && xaInitSymsLenOkP(symord))
 }

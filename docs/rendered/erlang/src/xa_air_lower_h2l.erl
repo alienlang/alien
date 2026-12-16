@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 236 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 244 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_u64map/1, xa_air_h2l_st_set_u64map/2, xa_air_h2l_st_elideu64/1, xa_air_h2l_st_set_elideu64/2, xa_air_h2l_st_o2_p/1, xa_air_h2l_st_set_o2/2, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/7, xa_air_l_r1w_taint_insts/8, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/7, xa_air_l_r1w_taint_fix/6, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_all_fix_vec_p/3, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_wproof_load_of_p/3, xa_air_wproof_guard_atoms/8, xa_air_wproof_shape_raw/7, xa_air_wproof_shape_up/3, xa_air_wproof_has_atoms_p/2, xa_air_wproof_struct_fn_p/1, xa_air_wproof_struct_blks_p/2, xa_air_wproof_struct_insts_p/2, xa_air_wproof_needs_map/2, xa_air_wproof_shape_needs/1, xa_air_wproof_needs_ps/4, xa_air_wproof_atom_sym/1, xa_air_wproof_tested_atoms/5, xa_air_l_worker_drop_guards/1, xa_air_wproof_shape_efs/2, xa_air_wproof_fold_blks/6, xa_air_wproof_drop_is/3, xa_air_wproof_vec_drop/4, xa_air_wproof_var_uses/4, xa_air_wproof_tree_uses/4, xa_air_wproof_fold_p/4, xa_air_wproof_ast_scan/4, xa_air_wproof_ast_mk_p/2, xa_air_wproof_ends_p/2, xa_air_wproof_ast_defs_p/2, xa_air_wproof_module_proposals_p/1, xa_air_opt_add_preds_u/3, xa_air_opt_add_in_edges_u/3, xa_air_opt_h_mv_cands_p/2, xa_air_opt_h_filter_mv_fns/2, xa_air_opt_idom_dense_pv/4, xa_air_opt_idom_dense/4, xa_air_wproof_dag_p/4, xa_air_wproof_h_info_opts/3, xa_air_wproof_struct_set/2, xa_air_wproof_stage_a_split/7, xa_air_wproof_has_loop_or_clo_p/2, xa_air_wproof_fn_map_u/2, xa_air_wproof_fn_map_add/2, xa_air_wproof_pick_cands/4, xa_air_wproof_free_keys/3, xa_air_wproof_merge_final/3, xa_air_wproof_unfinalized/3, xa_air_wproof_lookup_fns/3, xa_air_wproof_sl_add_twins/5, xa_air_wproof_final_h_map/3, xa_air_wproof_sl_add_extra_shape/6, xa_air_h2l_seed_blks_u/13, xa_air_h2l_scan_meta_u/12, xa_air_r2_ult_key/2, xa_air_opt_r2_post_dom_fn/1, xa_air_r2_apply_edits/5, xa_air_opt_r2_const_hoist_fn/1]).
+-export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_u64map/1, xa_air_h2l_st_set_u64map/2, xa_air_h2l_st_elideu64/1, xa_air_h2l_st_set_elideu64/2, xa_air_h2l_st_o2_p/1, xa_air_h2l_st_sz_p/1, xa_air_h2l_st_set_o2/2, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/7, xa_air_l_r1w_taint_insts/8, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/7, xa_air_l_r1w_taint_fix/6, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_ensure_val_trap_blk/3, xa_air_h2l_emit_trap_blk_param/5, xa_air_h2l_multi_fix_chk_p/4, xa_air_h2l_emit_check_i64/5, xa_air_h2l_emit_packed_set_direct/4, xa_air_h2l_tvec_ref_sz_p/6, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_all_fix_vec_p/3, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_wproof_load_of_p/3, xa_air_wproof_guard_atoms/8, xa_air_wproof_shape_raw/7, xa_air_wproof_shape_up/3, xa_air_wproof_has_atoms_p/2, xa_air_wproof_struct_fn_p/1, xa_air_wproof_struct_blks_p/2, xa_air_wproof_struct_insts_p/2, xa_air_wproof_needs_map/2, xa_air_wproof_shape_needs/1, xa_air_wproof_needs_ps/4, xa_air_wproof_atom_sym/1, xa_air_wproof_tested_atoms/5, xa_air_l_worker_drop_guards/1, xa_air_wproof_shape_efs/2, xa_air_wproof_fold_blks/6, xa_air_wproof_drop_is/3, xa_air_wproof_vec_drop/4, xa_air_wproof_var_uses/4, xa_air_wproof_tree_uses/4, xa_air_wproof_fold_p/4, xa_air_wproof_ast_scan/4, xa_air_wproof_ast_mk_p/2, xa_air_wproof_ends_p/2, xa_air_wproof_ast_defs_p/2, xa_air_wproof_module_proposals_p/1, xa_air_opt_add_preds_u/3, xa_air_opt_add_in_edges_u/3, xa_air_opt_h_mv_cands_p/2, xa_air_opt_h_filter_mv_fns/2, xa_air_opt_idom_dense_pv/4, xa_air_opt_idom_dense/4, xa_air_wproof_dag_p/4, xa_air_wproof_h_info_opts/3, xa_air_wproof_struct_set/2, xa_air_wproof_stage_a_split/7, xa_air_wproof_has_loop_or_clo_p/2, xa_air_wproof_fn_map_u/2, xa_air_wproof_fn_map_add/2, xa_air_wproof_pick_cands/4, xa_air_wproof_free_keys/3, xa_air_wproof_merge_final/3, xa_air_wproof_unfinalized/3, xa_air_wproof_lookup_fns/3, xa_air_wproof_sl_add_twins/5, xa_air_wproof_final_h_map/3, xa_air_wproof_sl_add_extra_shape/6, xa_air_h2l_seed_blks_u/13, xa_air_h2l_scan_meta_u/12, xa_air_r2_ult_key/2, xa_air_opt_r2_post_dom_fn/1, xa_air_r2_apply_edits/5, xa_air_opt_r2_const_hoist_fn/1]).
 
 %% State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 %% Hot slots:
@@ -15,7 +15,7 @@
 %% 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 %% 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
 %% 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
-%% 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
+%% 14: opt-mode (`'size` for `-Os`/`--wasm-compact`, `t` for `-O2` non-compact, `nil` otherwise)
 xa_air_h2l_mk_st(UsedVals, UsedBlks, Subst) ->
     al_vec([
         0,
@@ -168,9 +168,13 @@ xa_air_h2l_st_set_elideu64(St, M) ->
 
 %% Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 xa_air_h2l_st_o2_p(St) ->
-    al_at(al_at(St, 5), 14).
+    (al_at(al_at(St, 5), 14) =:= true).
 
-%% Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+%% Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
+xa_air_h2l_st_sz_p(St) ->
+    (al_at(al_at(St, 5), 14) =:= size).
+
+%% Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 xa_air_h2l_st_set_o2(St, O2P) ->
     C = al_at(St, 5),
     xa_air_h2l_st_with_cold(St, vec_set(C, 14, O2P)).
@@ -1247,8 +1251,151 @@ xa_air_h2l_finish_local_trap_blk(Kind, Tblk, Src, St) ->
         false -> St
     end.
 
+%% Shared per-function parameterized trap block for value-carrying traps (kind `"i64"`).
+%% Records `(cons kind (cons tblk (cons src tval)))` in `traptype`; allocates a fresh local block on `'no-share`.
+xa_air_h2l_ensure_val_trap_blk(Kind, Src, St) ->
+    Cur = xa_air_h2l_st_traptype(St),
+    Ent = case (is_list(Cur) andalso Cur =/= []) of
+        true -> xa_air_h2l_trap_find(Kind, Cur);
+        false -> nil
+    end,
+    case (is_list(Ent) andalso Ent =/= []) of
+        true -> al_cons(al_car(al_cdr(Ent)), St);
+        false -> case (Cur =:= 'no-share') of
+            true -> xa_air_h2l_fresh_blk(St);
+            false -> Brt = xa_air_h2l_fresh_blk(St),
+            Tblk = al_car(Brt),
+            Vr = xa_air_h2l_fresh_val(al_cdr(Brt)),
+            Tval = al_car(Vr),
+            al_cons(Tblk, xa_air_h2l_st_set_traptype(al_cdr(Vr), al_cons([Kind | [Tblk | al_cons(Src, Tval)]], Cur)))
+        end
+    end.
+
+%% Emit a shared parameterized cold trap block `bname((tval val)): (trap trap-kind tval)`.
+xa_air_h2l_emit_trap_blk_param(Bname, TrapKind, Tval, Src, St) ->
+    _Th1 = St,
+    _Th2 = xa_air_h2l_open_blk(Bname, [[Tval, "val", nil]], ["cold"], _Th1),
+    xa_air_h2l_close_blk(xa_air_mk_term("trap", [['imm-sym', TrapKind], [var, Tval]], Src, nil), _Th2).
+
+%% True when AIR-H blocks `blocks[b..nb)` contain at least 2 `h.check fix` instructions (counted via `cnt`).
+xa_air_h2l_multi_fix_chk_p(Blocks, B, Nb, Cnt) ->
+    case (Cnt >= 2) of
+        true -> true;
+        false -> case (B >= Nb) of
+            true -> nil;
+            false -> xa_air_h2l_multi_fix_chk_insts(xa_air_blk_insts(al_at(Blocks, B)), 0, Blocks, B, Nb, Cnt)
+        end
+    end.
+
+%% Count `h.check fix` instructions across one block's instruction vector `insts`.
+% local
+xa_air_h2l_multi_fix_chk_insts(Insts, I, Blocks, B, Nb, Cnt) ->
+    case (Cnt >= 2) of
+        true -> true;
+        false -> case (I >= al_len(Insts)) of
+            true -> xa_air_h2l_multi_fix_chk_p(Blocks, al_wrap((B + 1)), Nb, Cnt);
+            false -> Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Hit = case (Op =:= "h.check") of
+                true ->
+                    begin
+                        As = xa_air_inst_args(Ins),
+                        ((is_list(As) andalso As =/= []) andalso (xa_air_v_op_arg1(al_car(As)) =:= "fix"))
+                    end;
+                false -> nil
+            end,
+            xa_air_h2l_multi_fix_chk_insts(
+                Insts,
+                al_wrap((I + 1)),
+                Blocks,
+                B,
+                Nb,
+                case al_truthy(Hit) of
+                    true -> al_wrap((Cnt + 1));
+                    false -> Cnt
+                end
+            )
+        end
+    end.
+
+%% Emit an `h.check fix` branch targeting the shared parameterized `"i64"` trap block when safe, else a local trap.
+xa_air_h2l_emit_check_i64(Cvar, Oblk, ChkOp, Src, St) ->
+    Tt = xa_air_h2l_st_traptype(St),
+    case ((not (Tt =:= 'no-share')) andalso
+        ((not (is_list(Tt) andalso Tt =/= [])) orelse al_null(xa_air_h2l_trap_find("no-i64", Tt))) andalso
+        (xa_air_v_op_tag(ChkOp) =:= var) andalso
+        al_null(xa_air_h2l_lookup_unboxed_f64(ChkOp, St)) andalso
+        al_null(xa_word_u64_lookup(ChkOp, St))) of
+        true ->
+            Brt = xa_air_h2l_ensure_val_trap_blk("i64", Src, St),
+            Tblk = al_car(Brt),
+            _Th1 = xa_air_h2l_close_blk(
+                xa_air_h2l_br_term(Cvar, Oblk, nil, Tblk, [xa_air_v_op_arg1(ChkOp)], Src),
+                al_cdr(Brt)
+            ),
+            xa_air_h2l_open_blk(Oblk, nil, nil, _Th1);
+        false ->
+            Brt_1 = xa_air_h2l_fresh_blk(St),
+            Tblk_1 = al_car(Brt_1),
+            _Th1_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(Cvar, Oblk, nil, Tblk_1, nil, Src), al_cdr(Brt_1)),
+            _Th2 = xa_air_h2l_emit_trap_blk_val(Tblk_1, "i64", ChkOp, Src, _Th1_1),
+            xa_air_h2l_open_blk(Oblk, nil, nil, _Th2)
+    end.
+
+%% Size-compact `-Os`/`--wasm-compact` lowering for `rt_fbip_*_vec_set`: emits a direct `call.rt` instead of
+%% expanding the 6-block inline writability/bounds fast path, re-boxing any elided `f64`/`u64` operand first.
+xa_air_h2l_emit_packed_set_direct(Ek, Args, Dst, St) ->
+    V = al_nth(1, Args),
+    Idx = al_nth(2, Args),
+    X = al_nth(3, Args),
+    UvX = case al_truthy(xa_air_h2l_tvec_float_p(Ek)) of
+        true -> xa_air_h2l_lookup_unboxed_f64(X, St);
+        false -> nil
+    end,
+    U64X = case ((Ek =:= i64) andalso
+        (xa_air_v_op_tag(X) =:= var) andalso
+        al_truthy(xa_sb_has_p(xa_air_v_op_arg1(X), xa_air_h2l_st_elideu64(St)))) of
+        true -> xa_word_u64_lookup_signed(X, St);
+        false -> nil
+    end,
+    case (not (UvX =:= nil orelse UvX =:= [])) of
+        true -> Bx = xa_air_h2l_box_f64_to(UvX, nil, nil, nil, St),
+        xa_air_h2l_emit_dst(
+            Dst,
+            "val",
+            "call.rt",
+            [al_nth(0, Args), V, Idx, [var, al_car(Bx)]],
+            nil,
+            al_cdr(Bx)
+        );
+        false -> case (not (U64X =:= nil orelse U64X =:= [])) of
+            true -> Bx_1 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_w1d_i64_to_val"], [var, U64X]], St),
+            xa_air_h2l_emit_dst(
+                Dst,
+                "val",
+                "call.rt",
+                [al_nth(0, Args), V, Idx, [var, al_car(Bx_1)]],
+                nil,
+                al_cdr(Bx_1)
+            );
+            false -> xa_air_h2l_emit_dst(Dst, "val", "call.rt", Args, nil, St)
+        end
+    end.
+
+%% True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`.
+xa_air_h2l_tvec_ref_sz_p(Ek, Rtn, Known, Attrs, Dst, St) ->
+    case al_truthy(xa_air_h2l_st_sz_p(St)) of
+        true ->
+            ((not (((not (Ek =:= i64)) orelse
+                        (not al_null(xa_air_v_get_attr(Attrs, "fxuse"))) orelse
+                        al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elideu64(St)))) andalso
+                    (al_truthy(Known) orelse (not (Rtn =:= "rt_b_at"))))) andalso
+                (not al_truthy(xa_sb_has_p(Dst, xa_air_h2l_st_elidebox(St)))));
+        false -> nil
+    end.
+
 %% Trap block carrying the offending value (kind "i64": typed-i64 guard failure needs the value's type for the message).
-%% Always emitted locally (the value is only in scope here), right after the branch that targets it.
+%% Used when trap sharing is disabled (`'no-share`) or the operand requires B3 boxing inside the local cold block.
 xa_air_h2l_emit_trap_blk_val(Bname, TrapKind, Vop, Src, St) ->
     _Th1 = St,
     _Th2 = xa_air_h2l_open_blk(Bname, nil, ["cold"], _Th1),

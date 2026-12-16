@@ -4835,23 +4835,30 @@ fun xaBeA64ParMergePackedParts(codeChunks: Any?, dataForms: Any?, bssSize: Any?,
     val codeEnd = nth(0L, sh)
     val tbl1 = nth(1L, sh)
     val placed = nth(2L, sh)
-    val dseg = xaBeA64DataSegLayout(codeEnd, vbase)
+    val dseg0 = xaBeA64DataSegLayout(codeEnd, vbase)
+    val dlay0 = xaBeA64LayoutLoop(dataForms, 0L, dseg0.second, null, tbl1)
+    val dataSz0 = dlay0.first
+    val bssPad0 = xaBeA64AlignPad(dataSz0, 8L)
+    val bssEnd0 = (dataSz0 + bssPad0) + bssSize
+    val rtBssOff0 = if (rtBssSize == 0L) bssEnd0 else xaBeA64AlignUp(bssEnd0, 16L)
+    val dmemsz0 = rtBssOff0 + rtBssSize
+    val dseg = xaBeA64DataSegLayoutPg(codeEnd, vbase, dmemsz0)
     val dataOff = dseg.first
     val dataVaddr = dseg.second
-    val dlay = xaBeA64LayoutLoop(dataForms, 0L, dataVaddr, null, tbl1)
+    val dlay = if (dataVaddr == dseg0.second) dlay0 else xaBeA64LayoutLoop(dataForms, 0L, dataVaddr, null, tbl1)
     val dataSz = dlay.first
     val tbl2 = dlay.second
     val bssPad = xaBeA64AlignPad(dataSz, 8L)
     val bssVaddr = (dataVaddr + dataSz) + bssPad
     val bssEnd = (dataSz + bssPad) + bssSize
     val rtBssOff = if (rtBssSize == 0L) bssEnd else xaBeA64AlignUp(bssEnd, 16L)
+    val dmemsz = rtBssOff + rtBssSize
     val tbl3 = xaBeA64BindBssLabels(
         rtBssLabels,
         dataVaddr + rtBssOff,
         (tbl2 + ("xa_bss_base" to Pair(bssVaddr, null)))
     )
     val entry = xaBeA64LookupLbl("_start", tbl3, true)
-    val dmemsz = rtBssOff + rtBssSize
     val r0 = xaBeA64PushEhdr(entry, if (jitNoteP != null) 3L else 2L, null)
     val r1 = xaBeA64PushPhdr(5L, 0L, vbase, codeEnd, codeEnd, 65536L, r0)
     val r2 = xaBeA64PushPhdr(6L, dataOff, dataVaddr, dataSz, dmemsz, 65536L, r1)

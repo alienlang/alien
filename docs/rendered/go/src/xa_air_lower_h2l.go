@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -210,7 +210,7 @@ func alNarrow[T any](x any) T {
 // 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 // 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
 // 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
-// 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
+// 14: opt-mode (`'size` for `-Os`/`--wasm-compact`, `t` for `-O2` non-compact, `nil` otherwise)
 func xaAirH2lMkSt(usedVals any, usedBlks any, subst any) any {
 	return []any{
 		0,
@@ -424,10 +424,15 @@ func xaAirH2lStSetElideu64(st any, m any) any {
 
 // Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 func xaAirH2lStO2P(st any) any {
-	return alVecRef(alVecRef(st, 5), 14)
+	return alEq(alVecRef(alVecRef(st, 5), 14), true)
 }
 
-// Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+// Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
+func xaAirH2lStSzP(st any) any {
+	return alEq(alVecRef(alVecRef(st, 5), 14), alSym("size"))
+}
+
+// Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 func xaAirH2lStSetO2(st any, o2P any) any {
 	c := alVecRef(st, 5)
 	return xaAirH2lStWithCold(st, vecSet(c, 14, o2P))
@@ -1643,8 +1648,166 @@ func xaAirH2lFinishLocalTrapBlk(kind any, tblk any, src any, st any) any {
 	}
 }
 
+// Shared per-function parameterized trap block for value-carrying traps (kind `"i64"`).
+// Records `(cons kind (cons tblk (cons src tval)))` in `traptype`; allocates a fresh local block on `'no-share`.
+func xaAirH2lEnsureValTrapBlk(kind any, src any, st any) any {
+	cur := xaAirH2lStTraptype(st)
+	ent := func() any { if pairp(cur) { return xaAirH2lTrapFind(kind, cur) }; return nil }()
+	if pairp(ent) {
+		return alCons(alHead(alTail(ent)), st)
+	} else if alEq(cur, alSym("no-share")) {
+		return xaAirH2lFreshBlk(st)
+	} else {
+		brt := xaAirH2lFreshBlk(st)
+		tblk := alHead(brt)
+		vr := xaAirH2lFreshVal(alTail(brt))
+		tval := alHead(vr)
+		return alCons(tblk, xaAirH2lStSetTraptype(alTail(vr), alCons(alCons(kind, alCons(tblk, alCons(src, tval))), cur)))
+	}
+}
+
+// Emit a shared parameterized cold trap block `bname((tval val)): (trap trap-kind tval)`.
+func xaAirH2lEmitTrapBlkParam(bname any, trapKind any, tval any, src any, st any) any {
+	__th_1 := st
+	__th_2 := xaAirH2lOpenBlk(bname, []any{[]any{tval, "val", nil}}, []any{"cold"}, __th_1)
+	return xaAirH2lCloseBlk(
+		xaAirMkTerm(
+			"trap",
+			[]any{[]any{alSym("imm-sym"), trapKind}, []any{alSym("var"), tval}},
+			src,
+			nil,
+		),
+		__th_2,
+	)
+}
+
+// True when AIR-H blocks `blocks[b..nb)` contain at least 2 `h.check fix` instructions (counted via `cnt`).
+func xaAirH2lMultiFixChkP(blocks any, b any, nb any, cnt any) any {
+	if (cnt >= 2) {
+		return true
+	} else if (b >= nb) {
+		return nil
+	} else {
+		return xaAirH2lMultiFixChkInsts(xaAirBlkInsts(alVecRef(blocks, b)), 0, blocks, b, nb, cnt)
+	}
+}
+
+// Count `h.check fix` instructions across one block's instruction vector `insts`.
+// local
+func xaAirH2lMultiFixChkInsts(insts any, i any, blocks any, b any, nb any, cnt any) any {
+	if (cnt >= 2) {
+		return true
+	} else if (i >= alLen(insts)) {
+		return xaAirH2lMultiFixChkP(blocks, alWrap((b + 1)), nb, cnt)
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		hit := alAnd(
+			alEqual(op, "h.check"),
+			func() any {
+				return func() any {
+					as := xaAirInstArgs(ins)
+					return (pairp(as) && alEqual(xaAirVOpArg1(alHead(as)), "fix"))
+				}()
+			},
+		)
+		return xaAirH2lMultiFixChkInsts(
+			insts,
+			alWrap((i + 1)),
+			blocks,
+			b,
+			nb,
+			func() any { if alTruthy(hit) { return alWrap((cnt + 1)) }; return cnt }(),
+		)
+	}
+}
+
+// Emit an `h.check fix` branch targeting the shared parameterized `"i64"` trap block when safe, else a local trap.
+func xaAirH2lEmitCheckI64(cvar any, oblk any, chkOp any, src any, st any) any {
+	tt := xaAirH2lStTraptype(st)
+	if ((!(alEq(tt, alSym("no-share")))) &&
+		((!pairp(tt)) || (xaAirH2lTrapFind("no-i64", tt) == nil)) &&
+		alEq(xaAirVOpTag(chkOp), alSym("var")) &&
+		(xaAirH2lLookupUnboxedF64(chkOp, st) == nil) &&
+		(xaWordU64Lookup(chkOp, st) == nil)) {
+		brt := xaAirH2lEnsureValTrapBlk("i64", src, st)
+		tblk := alHead(brt)
+		__th_1 := xaAirH2lCloseBlk(
+			xaAirH2lBrTerm(cvar, oblk, nil, tblk, []any{xaAirVOpArg1(chkOp)}, src),
+			alTail(brt),
+		)
+		return xaAirH2lOpenBlk(oblk, nil, nil, __th_1)
+	} else {
+		brt := xaAirH2lFreshBlk(st)
+		tblk := alHead(brt)
+		__th_1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(cvar, oblk, nil, tblk, nil, src), alTail(brt))
+		__th_2 := xaAirH2lEmitTrapBlkVal(tblk, "i64", chkOp, src, __th_1)
+		return xaAirH2lOpenBlk(oblk, nil, nil, __th_2)
+	}
+}
+
+// Size-compact `-Os`/`--wasm-compact` lowering for `rt_fbip_*_vec_set`: emits a direct `call.rt` instead of
+// expanding the 6-block inline writability/bounds fast path, re-boxing any elided `f64`/`u64` operand first.
+func xaAirH2lEmitPackedSetDirect(ek any, args any, dst any, st any) any {
+	v := nth(1, args)
+	idx := nth(2, args)
+	x := nth(3, args)
+	uvX := func() any { if alTruthy(xaAirH2lTvecFloatP(ek)) { return xaAirH2lLookupUnboxedF64(x, st) }; return nil }()
+	u64X := func() any {
+		if (alEq(ek, alSym("i64")) &&
+			alEq(xaAirVOpTag(x), alSym("var")) &&
+			alTruthy(xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st)))) {
+			return xaWordU64LookupSigned(x, st)
+		} else {
+			return nil
+		}
+	}()
+	if (!(uvX == nil)) {
+		bx := xaAirH2lBoxF64To(uvX, nil, nil, nil, st)
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{nth(0, args), v, idx, []any{alSym("var"), alHead(bx)}},
+			nil,
+			alTail(bx),
+		)
+	} else if (!(u64X == nil)) {
+		bx := xaAirH2lEmitFresh(
+			"val",
+			"call.rt",
+			[]any{[]any{alSym("imm-sym"), "rt_w1d_i64_to_val"}, []any{alSym("var"), u64X}},
+			st,
+		)
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"call.rt",
+			[]any{nth(0, args), v, idx, []any{alSym("var"), alHead(bx)}},
+			nil,
+			alTail(bx),
+		)
+	} else {
+		return xaAirH2lEmitDst(dst, "val", "call.rt", args, nil, st)
+	}
+}
+
+// True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`.
+func xaAirH2lTvecRefSzP(ek any, rtn any, known any, attrs any, dst any, st any) any {
+	return alAnd(
+		xaAirH2lStSzP(st),
+		func() any {
+			return ((!(((!(alEq(ek, alSym("i64")))) ||
+						(!(xaAirVGetAttr(attrs, "fxuse") == nil)) ||
+						alTruthy(xaSbHasP(dst, xaAirH2lStElideu64(st)))) &&
+					(alTruthy(known) || (!(alEqual(rtn, "rt_b_at")))))) &&
+				(!(alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st))))))
+		},
+	)
+}
+
 // Trap block carrying the offending value (kind "i64": typed-i64 guard failure needs the value's type for the message).
-// Always emitted locally (the value is only in scope here), right after the branch that targets it.
+// Used when trap sharing is disabled (`'no-share`) or the operand requires B3 boxing inside the local cold block.
 func xaAirH2lEmitTrapBlkVal(bname any, trapKind any, vop any, src any, st any) any {
 	__th_1 := st
 	__th_2 := xaAirH2lOpenBlk(bname, nil, []any{"cold"}, __th_1)

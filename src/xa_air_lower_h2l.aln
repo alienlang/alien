@@ -18,7 +18,7 @@
 ;; 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 ;; 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
 ;; 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
-;; 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
+;; 14: opt-mode (`'size` for `-Os`/`--wasm-compact`, `t` for `-O2` non-compact, `nil` otherwise)
 (def xa-air-h2l-mk-st (used-vals used-blks subst)
   (vec 0 nil nil 0 nil
     (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map) (map) (map) nil)))
@@ -115,9 +115,12 @@
     (xa-air-h2l-st-with-cold st (vec-set c 13 m))))
 
 ;; Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
-(def xa-air-h2l-st-o2-p (st) (vec-ref (vec-ref st 5) 14))
+(def xa-air-h2l-st-o2-p (st) (eq (vec-ref (vec-ref st 5) 14) t))
 
-;; Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+;; Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
+(def xa-air-h2l-st-sz-p (st) (eq (vec-ref (vec-ref st 5) 14) 'size))
+
+;; Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 (def xa-air-h2l-st-set-o2 (st o2-p)
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st (vec-set c 14 o2-p))))
@@ -619,8 +622,96 @@
     (xa-air-h2l-emit-trap-blk tblk kind src st)
     st))
 
+;; Shared per-function parameterized trap block for value-carrying traps (kind `"i64"`).
+;; Records `(cons kind (cons tblk (cons src tval)))` in `traptype`; allocates a fresh local block on `'no-share`.
+(def xa-air-h2l-ensure-val-trap-blk (kind src st)
+  (let* ((cur (xa-air-h2l-st-traptype st))
+         (ent (if (pairp cur) (xa-air-h2l-trap-find kind cur) nil)))
+    (cond
+      ((pairp ent) (cons (car (cdr ent)) st))
+      ((eq cur 'no-share) (xa-air-h2l-fresh-blk st))
+      (t
+       (let* ((brt (xa-air-h2l-fresh-blk st))
+              (tblk (car brt))
+              (vr (xa-air-h2l-fresh-val (cdr brt)))
+              (tval (car vr)))
+         (cons tblk (xa-air-h2l-st-set-traptype (cdr vr)
+                      (cons (cons kind (cons tblk (cons src tval))) cur))))))))
+
+;; Emit a shared parameterized cold trap block `bname((tval val)): (trap trap-kind tval)`.
+(def xa-air-h2l-emit-trap-blk-param (bname trap-kind tval src st)
+  (->> st
+    (xa-air-h2l-open-blk bname (list (list tval "val" nil)) (list "cold"))
+    (xa-air-h2l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym trap-kind) (list 'var tval)) src nil))))
+
+;; True when AIR-H blocks `blocks[b..nb)` contain at least 2 `h.check fix` instructions (counted via `cnt`).
+(def xa-air-h2l-multi-fix-chk-p (blocks b nb cnt)
+  (cond
+    ((fx>= cnt 2) t)
+    ((fx>= b nb) nil)
+    (t (xa-air-h2l-multi-fix-chk-insts (xa-air-blk-insts (vec-ref blocks b)) 0 blocks b nb cnt))))
+
+;; Count `h.check fix` instructions across one block's instruction vector `insts`.
+(def- xa-air-h2l-multi-fix-chk-insts (insts i blocks b nb cnt)
+  (cond
+    ((fx>= cnt 2) t)
+    ((fx>= i (vec-len insts)) (xa-air-h2l-multi-fix-chk-p blocks (fx+ b 1) nb cnt))
+    (t
+     (let* ((ins (vec-ref insts i))
+            (op (str (xa-air-inst-op ins)))
+            (hit (and (equal op "h.check")
+                      (let ((as (xa-air-inst-args ins)))
+                        (and (pairp as) (equal (xa-air-v-op-arg1 (car as)) "fix"))))))
+       (xa-air-h2l-multi-fix-chk-insts insts (fx+ i 1) blocks b nb (if hit (fx+ cnt 1) cnt))))))
+
+;; Emit an `h.check fix` branch targeting the shared parameterized `"i64"` trap block when safe, else a local trap.
+(def xa-air-h2l-emit-check-i64 (cvar oblk chk-op src st)
+  (let ((tt (xa-air-h2l-st-traptype st)))
+    (if (and (not (eq tt 'no-share))
+             (or (not (pairp tt)) (null (xa-air-h2l-trap-find "no-i64" tt)))
+             (eq (xa-air-v-op-tag chk-op) 'var)
+             (null (xa-air-h2l-lookup-unboxed-f64 chk-op st))
+             (null (xa-word-u64-lookup chk-op st)))
+      (let* ((brt (xa-air-h2l-ensure-val-trap-blk "i64" src st))
+             (tblk (car brt)))
+        (->> (xa-air-h2l-close-blk (xa-air-h2l-br-term cvar oblk nil tblk (list (xa-air-v-op-arg1 chk-op)) src) (cdr brt))
+          (xa-air-h2l-open-blk oblk nil nil)))
+      (let* ((brt (xa-air-h2l-fresh-blk st))
+             (tblk (car brt)))
+        (->> (xa-air-h2l-close-blk (xa-air-h2l-br-term cvar oblk nil tblk nil src) (cdr brt))
+          (xa-air-h2l-emit-trap-blk-val tblk "i64" chk-op src)
+          (xa-air-h2l-open-blk oblk nil nil))))))
+
+;; Size-compact `-Os`/`--wasm-compact` lowering for `rt_fbip_*_vec_set`: emits a direct `call.rt` instead of
+;; expanding the 6-block inline writability/bounds fast path, re-boxing any elided `f64`/`u64` operand first.
+(def xa-air-h2l-emit-packed-set-direct (ek args dst st)
+  (let* ((v (nth 1 args)) (idx (nth 2 args)) (x (nth 3 args))
+         (uv-x (if (xa-air-h2l-tvec-float-p ek) (xa-air-h2l-lookup-unboxed-f64 x st) nil))
+         (u64-x (if (and (eq ek 'i64) (eq (xa-air-v-op-tag x) 'var)
+                         (xa-sb-has-p (xa-air-v-op-arg1 x) (xa-air-h2l-st-elideu64 st)))
+                  (xa-word-u64-lookup-signed x st) nil)))
+    (cond
+      ((not (null uv-x))
+       (let ((bx (xa-air-h2l-box-f64-to uv-x nil nil nil st)))
+         (xa-air-h2l-emit-dst dst "val" "call.rt"
+           (list (nth 0 args) v idx (list 'var (car bx))) nil (cdr bx))))
+      ((not (null u64-x))
+       (let ((bx (xa-air-h2l-emit-fresh "val" "call.rt"
+                   (list (list 'imm-sym "rt_w1d_i64_to_val") (list 'var u64-x)) st)))
+         (xa-air-h2l-emit-dst dst "val" "call.rt"
+           (list (nth 0 args) v idx (list 'var (car bx))) nil (cdr bx))))
+      (t (xa-air-h2l-emit-dst dst "val" "call.rt" args nil st)))))
+
+;; True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`.
+(def xa-air-h2l-tvec-ref-sz-p (ek rtn known attrs dst st)
+  (and (xa-air-h2l-st-sz-p st)
+       (not (and (or (not (eq ek 'i64)) (not (null (xa-air-v-get-attr attrs "fxuse")))
+                     (xa-sb-has-p dst (xa-air-h2l-st-elideu64 st)))
+                 (or known (not (equal rtn "rt_b_at")))))
+       (not (xa-sb-has-p dst (xa-air-h2l-st-elidebox st)))))
+
 ;; Trap block carrying the offending value (kind "i64": typed-i64 guard failure needs the value's type for the message).
-;; Always emitted locally (the value is only in scope here), right after the branch that targets it.
+;; Used when trap sharing is disabled (`'no-share`) or the operand requires B3 boxing inside the local cold block.
 (def xa-air-h2l-emit-trap-blk-val (bname trap-kind vop src st)
   (->> st
     (xa-air-h2l-open-blk bname nil (list "cold"))

@@ -1303,26 +1303,87 @@
                     (list (list 'var (car hit))) (cdr hit) nil (xa-air-term-src tm)) acc)))
         (xa-be-wasm-dm-pass2 blks (fx+ bi 1) nb entry bmap uc in-cnt vt nid (cons b acc))))))
 
+;; True when `opnd` is constant fixnum `1` (literal `imm-i 1` or SSA var mapped to `1` in `icm`).
+(def- xa-be-wasm-dm-const1-p (opnd icm)
+  (or (and (eq (xa-air-v-op-tag opnd) 'imm-i) (equal (xa-air-v-op-arg1 opnd) 1))
+      (and (eq (xa-air-v-op-tag opnd) 'var) (equal (get icm (xa-air-v-op-arg1 opnd)) 1))))
+
+;; Rewrite direct `(call.rt rt_b_vec_ref v 1)` instructions in `insts[i..n)` to `(call.rt rt_wasm_vref1 v)`.
+(def- xa-be-wasm-dm-vref1-insts (insts i n icm acc chg)
+  (if (fx>= i n)
+    (if chg (xa-air-list-to-vec (reverse acc)) nil)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (a (xa-air-inst-args ins))
+           (hit (and (equal (str (xa-air-inst-op ins)) "call.rt")
+                     (fx= (xa-list-len a) 3)
+                     (eq (xa-air-v-op-tag (car a)) 'imm-sym)
+                     (equal (str (xa-air-v-op-arg1 (car a))) "rt_b_vec_ref")
+                     (xa-be-wasm-dm-const1-p (nth 2 a) icm))))
+      (xa-be-wasm-dm-vref1-insts insts (fx+ i 1) n icm
+        (cons (if hit
+                (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
+                  (list (list 'imm-sym "rt_wasm_vref1") (nth 1 a))
+                  (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                ins)
+              acc)
+        (or chg hit)))))
+
+;; Rewrite direct `call.rt`/`tailcall.rt` of `rt_b_vec_ref` with constant index `1` to `rt_wasm_vref1` across `blks`.
+(def- xa-be-wasm-dm-fold-vref1-blks (blks bi nb icm acc chg)
+  (if (fx>= bi nb)
+    (if chg (xa-air-list-to-vec (reverse acc)) blks)
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (is (xa-air-blk-insts b))
+           (nis (xa-be-wasm-dm-vref1-insts is 0 (xa-air-v-ninsts is) icm nil nil))
+           (tm (xa-air-blk-term b))
+           (ta (if (null tm) nil (xa-air-term-args tm)))
+           (thit (and (not (null tm)) (equal (str (xa-air-term-op tm)) "tailcall.rt")
+                      (fx= (xa-list-len ta) 3)
+                      (eq (xa-air-v-op-tag (car ta)) 'imm-sym)
+                      (equal (str (xa-air-v-op-arg1 (car ta))) "rt_b_vec_ref")
+                      (xa-be-wasm-dm-const1-p (nth 2 ta) icm)))
+           (ntm (if thit
+                  (xa-air-mk-term "tailcall.rt" (list (list 'imm-sym "rt_wasm_vref1") (nth 1 ta))
+                    (xa-air-term-src tm) (xa-air-term-attrs tm))
+                  tm)))
+      (xa-be-wasm-dm-fold-vref1-blks blks (fx+ bi 1) nb icm
+        (cons (if (or (not (null nis)) thit)
+                (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                  (if (null nis) is nis) ntm (xa-air-blk-attrs b))
+                b)
+              acc)
+        (or chg (not (null nis)) thit)))))
+
 ;; Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
 (def xa-be-wasm-diet-diamonds-fns (fns acc)
   (if (null fns)
     (reverse acc)
-    (let* ((fn (car fns)) (blks0 (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks0)))
+    (let* ((fn (car fns)) (blks0 (xa-air-fn-blocks fn)) (nb (xa-air-v-nblks blks0))
+           (wc-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact")))
       (xa-be-wasm-diet-diamonds-fns (cdr fns)
-        (cons (if (fx<= nb 1) fn
-                (let* ((sc0 (xa-be-wasm-gd-scan-blks blks0 0 nb (map) (map)))
-                       (dm0 (xa-be-wasm-dm-scan-blks blks0 0 nb (map) (map) (map) (map) (map) (map) (map)))
-                       (vt0 (let ((v (xa-air-fn-valtbl fn))) (if (null v) (map) v)))
-                       (r1 (xa-be-wasm-dm-pass1 blks0 0 nb (car sc0) (cdr sc0)
-                             (nth 0 dm0) (nth 3 dm0) (nth 4 dm0) (nth 5 dm0) (nth 6 dm0) vt0 0 nil))
-                       (blks1 (nth 0 r1))
-                       (sc1 (xa-be-wasm-gd-scan-blks blks1 0 nb (map) (map)))
-                       (in1 (xa-be-wasm-gd-pred-counts blks1 0 nb (map)))
-                       (entry (xa-air-blk-name (xa-air-v-blk-at blks1 0)))
-                       (r2 (xa-be-wasm-dm-pass2 blks1 0 nb entry (car sc1) (cdr sc1) in1 (nth 1 r1) (nth 2 r1) nil)))
-                  (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
-                    (xa-air-fn-effects fn) (xa-air-fn-caps fn) (nth 0 r2)
-                    (nth 1 r2) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
+        (cons (if (fx<= nb 0) fn
+                (let* ((dm0 (if (or wc-p (fx> nb 1))
+                              (xa-be-wasm-dm-scan-blks blks0 0 nb (map) (map) (map) (map) (map) (map) (map))
+                              nil))
+                       (icm0 (if (null dm0) nil (nth 0 dm0)))
+                       (blks-a (if wc-p (xa-be-wasm-dm-fold-vref1-blks blks0 0 nb icm0 nil nil) blks0)))
+                  (if (fx<= nb 1)
+                    (if (eq blks-a blks0) fn
+                      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                        (xa-air-fn-effects fn) (xa-air-fn-caps fn) blks-a
+                        (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)))
+                    (let* ((sc0 (xa-be-wasm-gd-scan-blks blks-a 0 nb (map) (map)))
+                           (vt0 (let ((v (xa-air-fn-valtbl fn))) (if (null v) (map) v)))
+                           (r1 (xa-be-wasm-dm-pass1 blks-a 0 nb (car sc0) (cdr sc0)
+                                 icm0 (nth 3 dm0) (nth 4 dm0) (nth 5 dm0) (nth 6 dm0) vt0 0 nil))
+                           (blks1 (nth 0 r1))
+                           (sc1 (xa-be-wasm-gd-scan-blks blks1 0 nb (map) (map)))
+                           (in1 (xa-be-wasm-gd-pred-counts blks1 0 nb (map)))
+                           (entry (xa-air-blk-name (xa-air-v-blk-at blks1 0)))
+                           (r2 (xa-be-wasm-dm-pass2 blks1 0 nb entry (car sc1) (cdr sc1) in1 (nth 1 r1) (nth 2 r1) nil)))
+                      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                        (xa-air-fn-effects fn) (xa-air-fn-caps fn) (nth 0 r2)
+                        (nth 1 r2) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))))
               acc)))))
 
 ;; Merge linear jump chain starting from `head-b` (currently at `cur-b`) into `(cons merged-blk consumed-set)`.
