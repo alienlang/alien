@@ -1545,7 +1545,7 @@ def xa_be_a64_peep_op_ext(op):
         return cons(sym("zext"), 7)
     elif al_equal(__xar_case_k, sym("v-umov-h")) or al_equal(__xar_case_k, sym("ldr-h")) or al_equal(__xar_case_k, sym("ldur-h")) or al_equal(__xar_case_k, sym("ldr-rh")):
         return cons(sym("zext"), 15)
-    elif al_equal(__xar_case_k, sym("v-umov-s")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldr-rw")) or al_equal(__xar_case_k, sym("udiv32")):
+    elif al_equal(__xar_case_k, sym("v-umov-s")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldr-rw")) or al_equal(__xar_case_k, sym("udiv32")) or al_equal(__xar_case_k, sym("rev32")) or al_equal(__xar_case_k, sym("ror-i32")) or al_equal(__xar_case_k, sym("rorv32")):
         return cons(sym("zext"), 31)
     elif al_equal(__xar_case_k, sym("clz")):
         return cons(sym("zext"), 6)

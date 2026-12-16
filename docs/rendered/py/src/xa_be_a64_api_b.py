@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -91,8 +91,21 @@ def xa_be_a64_sw_prune_restores(rs, target_xs, acc):
         else:
             return xa_be_a64_sw_prune_restores(r1, target_xs, cons(ins, acc))
 
+# Reuse or emit one shared `.Lswp_` prologue-and-restore stub `(pro; rm1; b tgt)`, keyed by `(list 'framed tgt rm1)` in `stub-lbl-m`.
+# local
+def xa_be_a64_sw_pro_stub(tgt, rm1, pro, stub_lbl_m, cmod, stubs_acc):
+    key = [sym("framed"), tgt, rm1]
+    if (key in stub_lbl_m):
+        return [stub_lbl_m.get(key), stub_lbl_m, cmod, stubs_acc]
+    else:
+        lp = xa_cmod_label(".Lswp_", cmod)
+        plbl = head(lp)
+        cmod1 = tail(lp)
+        st1 = cons([sym("b"), tgt], xa_rev_prepend(rm1, xa_rev_prepend(pro, cons([sym("lbl"), plbl], stubs_acc))))
+        return [plbl, map_put(stub_lbl_m, key, plbl), cmod1, st1]
+
 # Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
-# If a `'framed` branch targets `rem-lbl` (with identical `restores`), it jumps directly to shared `fall-lbl` on `pro`.
+# Identical framed/split/inv-split prologue stubs share one `.Lswp_` (or `fall-lbl` on `pro` when targeting `rem-lbl`).
 def xa_be_a64_sw_rewrite_pfx(xs, pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href_m, cmod, pfx_acc, stubs_acc):
     if (xs is None):
         return [reverse(pfx_acc), reverse(stubs_acc), href_m, cmod]
@@ -110,41 +123,39 @@ def xa_be_a64_sw_rewrite_pfx(xs, pro, rem_lbl, fall_lbl, fall_restores, full_res
                 else map_put(href_m, tgt, (1 if (hc is None) else al_wrap((hc + 1))))
             )
             if al_eq(stag, sym("framed")):
-                if ((not (rem_lbl is None)) and
-                    (not (fall_lbl is None)) and
-                    al_equal(nth(1, stub), rem_lbl) and
-                    al_equal(nth(2, stub), fall_restores)):
-                    return xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href1, cmod, cons(xa_be_a64_sw_retarget_br(br_ins, fall_lbl), pfx_acc), stubs_acc)
-                else:
-                    lp = xa_cmod_label(".Lswp_", cmod)
-                    plbl = head(lp)
-                    cmod1 = tail(lp)
-                    rm1 = xa_be_a64_sw_prune_restores(nth(2, stub), xa_be_a64_sw_find_lbl_tail(full_rest, nth(1, stub)), None)
-                    st1 = cons(
-                        [sym("b"), nth(1, stub)],
-                        xa_rev_prepend(rm1, xa_rev_prepend(pro, cons([sym("lbl"), plbl], stubs_acc)))
-                    )
-                    return xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href1, cmod1, cons(xa_be_a64_sw_retarget_br(br_ins, plbl), pfx_acc), st1)
+                ftgt = nth(1, stub)
+                rm1 = xa_be_a64_sw_prune_restores(nth(2, stub), xa_be_a64_sw_find_lbl_tail(full_rest, ftgt), None)
+                ps = (
+                    [fall_lbl, stub_lbl_m, cmod, stubs_acc]
+                    if ((not (rem_lbl is None)) and
+                        (not (fall_lbl is None)) and
+                        al_equal(ftgt, rem_lbl) and
+                        al_equal(rm1, fall_restores))
+                    else xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod, stubs_acc)
+                )
+                return xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, nth(1, ps), href1, nth(2, ps), cons(xa_be_a64_sw_retarget_br(br_ins, nth(0, ps)), pfx_acc), nth(3, ps))
             elif al_eq(stag, sym("split")):
                 lp = xa_cmod_label(".Lsw_", cmod)
                 slbl = head(lp)
                 cmod1 = tail(lp)
-                lp2 = xa_cmod_label(".Lswp_", cmod1)
-                plbl = head(lp2)
-                cmod2 = tail(lp2)
-                rm1 = xa_be_a64_sw_prune_restores(nth(5, stub), xa_be_a64_sw_find_lbl_tail(full_rest, nth(3, stub)), None)
+                ftgt = nth(3, stub)
+                rm1 = xa_be_a64_sw_prune_restores(nth(5, stub), xa_be_a64_sw_find_lbl_tail(full_rest, ftgt), None)
+                ps = (
+                    [fall_lbl, stub_lbl_m, cmod1, stubs_acc]
+                    if ((not (rem_lbl is None)) and
+                        (not (fall_lbl is None)) and
+                        al_equal(ftgt, rem_lbl) and
+                        al_equal(rm1, fall_restores))
+                    else xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod1, stubs_acc)
+                )
                 st1 = xa_rev_prepend(
                     nth(4, stub),
                     cons(
-                        xa_be_a64_sw_retarget_br(nth(2, stub), plbl),
-                        xa_rev_prepend(nth(1, stub), cons([sym("lbl"), slbl], stubs_acc))
+                        xa_be_a64_sw_retarget_br(nth(2, stub), nth(0, ps)),
+                        xa_rev_prepend(nth(1, stub), cons([sym("lbl"), slbl], nth(3, ps)))
                     )
                 )
-                st2 = cons(
-                    [sym("b"), nth(3, stub)],
-                    xa_rev_prepend(rm1, xa_rev_prepend(pro, cons([sym("lbl"), plbl], st1)))
-                )
-                return xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href1, cmod2, cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), st2)
+                return xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, nth(1, ps), href1, nth(2, ps), cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), st1)
             elif al_eq(stag, sym("exit2")):
                 lp = xa_cmod_label(".Lsw_", cmod)
                 slbl = head(lp)
@@ -157,18 +168,20 @@ def xa_be_a64_sw_rewrite_pfx(xs, pro, rem_lbl, fall_lbl, fall_restores, full_res
                 lp = xa_cmod_label(".Lsw_", cmod)
                 slbl = head(lp)
                 cmod1 = tail(lp)
-                lp2 = xa_cmod_label(".Lswp_", cmod1)
-                plbl = head(lp2)
-                cmod2 = tail(lp2)
-                rm1 = xa_be_a64_sw_prune_restores(nth(3, stub), xa_be_a64_sw_find_lbl_tail(full_rest, nth(1, stub)), None)
-                em = xa_be_a64_sw_emit_steps(nth(2, stub), pro, cmod2, {}, [[sym("lbl"), slbl]], stubs_acc)
-                st1 = cons([sym("b"), plbl], nth(0, em))
-                sa1 = xa_append_fast(st1, nth(1, em))
-                sa2 = cons(
-                    [sym("b"), nth(1, stub)],
-                    xa_rev_prepend(rm1, xa_rev_prepend(pro, cons([sym("lbl"), plbl], sa1)))
+                ftgt = nth(1, stub)
+                rm1 = xa_be_a64_sw_prune_restores(nth(3, stub), xa_be_a64_sw_find_lbl_tail(full_rest, ftgt), None)
+                ps = (
+                    [fall_lbl, stub_lbl_m, cmod1, stubs_acc]
+                    if ((not (rem_lbl is None)) and
+                        (not (fall_lbl is None)) and
+                        al_equal(ftgt, rem_lbl) and
+                        al_equal(rm1, fall_restores))
+                    else xa_be_a64_sw_pro_stub(ftgt, rm1, pro, stub_lbl_m, cmod1, stubs_acc)
                 )
-                return xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, stub_lbl_m, href1, nth(2, em), cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), sa2)
+                em = xa_be_a64_sw_emit_steps(nth(2, stub), pro, nth(2, ps), {}, [[sym("lbl"), slbl]], nth(3, ps))
+                st1 = cons([sym("b"), nth(0, ps)], nth(0, em))
+                sa1 = xa_append_fast(st1, nth(1, em))
+                return xa_be_a64_sw_rewrite_pfx(tail(xs), pro, rem_lbl, fall_lbl, fall_restores, full_rest, nth(1, ps), href1, nth(2, em), cons(xa_be_a64_sw_retarget_br(br_ins, slbl), pfx_acc), sa1)
             else:
                 key = cons(tgt, stub)
                 if (key in stub_lbl_m):
@@ -1258,6 +1271,23 @@ def xa_be_a64_ccsw_emit_items(items, fr, pro, any_fp, cs_gc, cs_raw, remap_m, co
             rw = (it if al_num_eq(al_len(remap_m), 0) else xa_be_a64_rcs_subst_ins(it, remap_m))
             return xa_be_a64_ccsw_emit_items(tail(items), fr, pro, any_fp, cs_gc, cs_raw, remap_m, cold_live_m, (acc if al_eq(rw, sym("drop")) else cons(rw, acc)))
 
+# True when the hot-path instructions of partitioned `items` (skipping `'cold` and `'trap` stubs) contain a backward branch to an earlier local label.
+# local
+def xa_be_a64_ccsw_has_loop_p(items, seen):
+    if (items is None):
+        return None
+    else:
+        it = head(items)
+        op = head(it)
+        if (al_eq(op, sym("cold")) or al_eq(op, sym("trap"))):
+            return xa_be_a64_ccsw_has_loop_p(tail(items), seen)
+        elif (al_eq(op, sym("lbl")) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, it)))):
+            return xa_be_a64_ccsw_has_loop_p(tail(items), map_put(seen, nth(1, it), True))
+        elif al_truthy((lambda __xar_k: (al_bool((nth(1, it) in seen)) if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) else (al_bool((nth(2, it) in seen)) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("cbnz-far")) else (al_bool((nth(3, it) in seen)) if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("tbnz-far")) else None))))(op)):
+            return True
+        else:
+            return xa_be_a64_ccsw_has_loop_p(tail(items), seen)
+
 # Cold-call frameless hot-path shrink-wrapping: when a framed function's ONLY calls are cold slow-path runtime helpers
 # (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 # stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
@@ -1283,12 +1313,17 @@ def xa_be_a64_cold_call_sw_ex(ir, fr, clo_self_vids, has_fp_get_p, call_use_m, r
             pro = nth(1, sp)
             rest = nth(2, sp)
             part = xa_be_a64_ccsw_partition(rest, None, 0, None, None)
+            multi_ok = (
+                (True if (nth(2, part) <= 1) else xa_be_a64_ccsw_has_loop_p(nth(1, part), {}))
+                if al_truthy(nth(0, part))
+                else None
+            )
             ue1617 = (
                 al_or(xa_be_a64_peep_reg_ue_p(rest, 16, True), lambda: xa_be_a64_peep_reg_ue_p(rest, 17, True))
-                if al_truthy(nth(0, part))
+                if al_truthy(multi_ok)
                 else True
             )
-            if (al_truthy(ue1617) or (not al_truthy(nth(0, part)))):
+            if (al_truthy(ue1617) or (not al_truthy(multi_ok))):
                 return ir
             else:
                 items = nth(1, part)
@@ -1454,17 +1489,24 @@ def xa_be_a64_shrink_wrap(ir, fr, noguard_p, has_fp_get_p, cmod):
                                 rem0 = nth(2, cut)
                                 join_lbl = nth(3, cut)
                                 join_orig = nth(4, cut)
-                                rem_lbl = (nth(1, head(rem0)) if (pairp(rem0) and al_eq(head(head(rem0)), sym("lbl"))) else None)
+                                rem_lbl = (nth(1, head(rem0)) if (pairp(rem0) and al_eq(head(head(rem0)), sym("lbl"))) else (nth(1, head(rem0)) if (pairp(rem0) and
+                                    al_eq(head(head(rem0)), sym("b")) and
+                                    al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, head(rem0))))) else None))
                                 flp = (xa_cmod_label(".Lswf_", cmod) if (not (rem_lbl is None)) else cons(None, cmod))
                                 fall_lbl = head(flp)
                                 cmod0 = tail(flp)
-                                rw = xa_be_a64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, rem_lbl, fall_lbl, restores, rest, {}, {}, cmod0, None, None)
+                                rem_tail = (
+                                    xa_be_a64_sw_find_lbl_tail(rest, rem_lbl)
+                                    if ((not (rem_lbl is None)) and pairp(rem0) and al_eq(head(head(rem0)), sym("b")))
+                                    else rem0
+                                )
+                                restores1 = xa_be_a64_sw_prune_restores(restores, rem_tail, None)
+                                rw = xa_be_a64_sw_rewrite_pfx(reverse(nth(0, cut)), pro, rem_lbl, fall_lbl, restores1, rest, {}, {}, cmod0, None, None)
                                 pfx_rw = nth(0, rw)
                                 stubs = nth(1, rw)
                                 href_m = nth(2, rw)
                                 cmod1 = nth(3, rw)
                                 pro_with_fl = (pro if (fall_lbl is None) else cons([sym("lbl"), fall_lbl], pro))
-                                restores1 = xa_be_a64_sw_prune_restores(restores, rem0, None)
                                 if (not (join_lbl is None)):
                                     lp = xa_cmod_label(".Lswb_", cmod1)
                                     blbl = head(lp)

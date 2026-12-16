@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 108 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4152,6 +4152,32 @@ template <typename C> inline auto al_reverse(const C& xs) {
           acc
         );
       }
+    } else if ((immr == int64_t{0}) &&
+      (d < int64_t{31}) &&
+      (rn < int64_t{31}) &&
+      al_is_pair(r1) &&
+      al_eq(al_head(al_head(r1)), al_sym("ubfm")) &&
+      al_equal(al_nth(int64_t{1}, al_head(r1)), d) &&
+      al_equal(al_nth(int64_t{2}, al_head(r1)), d) &&
+      al_equal(al_nth(int64_t{3}, al_head(r1)), int64_t{0}) &&
+      (al_nth(int64_t{4}, al_head(r1)) <= imms)) {
+      return xa_be_a64_peep_run_r6(
+        al_cons(al_list(al_sym("ubfm"), d, rn, int64_t{0}, al_nth(int64_t{4}, al_head(r1))), al_tail(r1)),
+        cfg,
+        safe_slot_min,
+        fpd_env,
+        fpd1,
+        copy_m,
+        and_m,
+        slot_m,
+        qslot_m,
+        ext_m,
+        kt,
+        cmp_sig,
+        mvclr_p,
+        edge_m,
+        acc
+      );
     } else if (al_truthy(is_lsl) &&
       (d < int64_t{31}) &&
       (rn < int64_t{31}) &&
@@ -5671,6 +5697,88 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when `ins` is a 4-field single-GPR load from `[d + imm]` overwriting `d`.
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_load_same_reg_p(auto ins, auto d) {
+  const auto xar_case_k = al_head(ins);
+  if (al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldur-x")) || al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldrsw-x")) || al_equal(xar_case_k, al_sym("ldursw-x")) || al_equal(xar_case_k, al_sym("ldr-h")) || al_equal(xar_case_k, al_sym("ldur-h")) || al_equal(xar_case_k, al_sym("ldrsh-x")) || al_equal(xar_case_k, al_sym("ldursh-x")) || al_equal(xar_case_k, al_sym("ldr-b")) || al_equal(xar_case_k, al_sym("ldur-b")) || al_equal(xar_case_k, al_sym("ldrsb-x")) || al_equal(xar_case_k, al_sym("ldursb-x"))) {
+    return (al_equal(al_nth(int64_t{1}, ins), d) && al_equal(al_nth(int64_t{2}, ins), d));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Deduplicate `add-i12`/`sub-i12` via `and-m` and share page-base GPR across adjacent `(add-i12 d rn hi); (ldr d [d, lo]); (add-i12 d2 rn hi)`.
+[[nodiscard]] AlVal xa_be_a64_peep_add12_cse(auto op, auto ins, auto r1, auto and_m) {
+  const auto d = al_nth(int64_t{1}, ins);
+  const auto rn = al_nth(int64_t{2}, ins);
+  const auto imm = al_nth(int64_t{3}, ins);
+  if ((d == rn) && (imm == int64_t{0})) {
+    return al_cons(true, r1);
+  } else if ((d < int64_t{31}) &&
+    (rn < int64_t{31}) &&
+    (!(d == rn)) &&
+    (!(d == int64_t{29})) &&
+    (!(rn == int64_t{29}))) {
+    const auto sig = al_list(rn, op, imm);
+    const auto prev_r = al_if(al_is_null(and_m), [&]() { return int64_t{-1}; }, [&]() { return xa_be_a64_peep_al_find_sig(sig, and_m); });
+    if ((prev_r >= int64_t{0}) && (prev_r == d)) {
+      return al_cons(true, r1);
+    } else if ((prev_r >= int64_t{0}) &&
+      al_is_pair(r1) &&
+      al_truthy(xa_be_a64_peep_load_same_reg_p(al_head(r1), d))) {
+      return al_cons(true, al_cons(al_list(al_head(al_head(r1)), d, prev_r, al_nth(int64_t{3}, al_head(r1))), al_tail(r1)));
+    } else if ((prev_r < int64_t{0}) &&
+      al_is_pair(r1) &&
+      al_is_pair(al_tail(r1)) &&
+      al_truthy(xa_be_a64_peep_load_same_reg_p(al_head(r1), d))) {
+      const auto i1 = al_head(r1);
+      const auto i2 = al_head(al_tail(r1));
+      if (al_eq(al_head(i2), op) &&
+        al_equal(al_nth(int64_t{2}, i2), rn) &&
+        al_equal(al_nth(int64_t{3}, i2), imm) &&
+        (al_nth(int64_t{1}, i2) < int64_t{26}) &&
+        (!(al_nth(int64_t{1}, i2) == d)) &&
+        (!(al_nth(int64_t{1}, i2) == rn))) {
+        const auto d2 = al_nth(int64_t{1}, i2);
+        return al_cons(true, al_cons(al_list(op, d2, rn, imm), al_cons(al_list(al_head(i1), d, d2, al_nth(int64_t{3}, i1)), al_tail(al_tail(r1)))));
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Late post-peephole local rewrites: `(movn 16 0 0); (sub-r d 16 s) -> (mvn-r d s)` and post-reload `add-i12`/`sub-i12` page-base sharing.
+[[nodiscard]] AlVal xa_be_a64_peep_post_rw(auto ins, auto ins1, auto rest) {
+  const auto op = al_head(ins);
+  if (al_eq(op, al_sym("movn")) &&
+    al_equal(al_nth(int64_t{1}, ins), int64_t{16}) &&
+    al_equal(al_nth(int64_t{2}, ins), int64_t{0}) &&
+    al_equal(al_nth(int64_t{3}, ins), int64_t{0}) &&
+    al_eq(al_head(ins1), al_sym("sub-r")) &&
+    al_equal(al_nth(int64_t{2}, ins1), int64_t{16}) &&
+    (al_nth(int64_t{3}, ins1) < int64_t{31}) &&
+    (!(al_equal(al_nth(int64_t{3}, ins1), int64_t{16}))) &&
+    (al_equal(al_nth(int64_t{1}, ins1), int64_t{16}) ||
+      al_truthy(xa_be_a64_peep_gpr_dead_in_p(al_tail(rest), int64_t{16}, int64_t{8})))) {
+    return al_cons(al_list(al_sym("mvn-r"), al_nth(int64_t{1}, ins1), al_nth(int64_t{3}, ins1)), al_tail(rest));
+  } else if (al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))) {
+    const auto a12 = xa_be_a64_peep_add12_cse(op, ins, rest, nullptr);
+    if (al_is_null(a12)) {
+      return nullptr;
+    } else {
+      return al_tail(a12);
+    }
+  } else {
+    return nullptr;
+  }
+}
+
 /// Dispatch group 7 of `xa-be-a64-peep-run-r6` covering `adr-ldr-x` CSE and the single-GPR-def catch-all arm.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_run_r6_g7(auto cfg, auto safe_slot_min, auto fpd_env, auto copy_m, auto and_m, auto ext_m, auto kt, auto cmp_sig, auto mvclr_p, auto edge_m, auto acc, auto ins, auto r1, auto op, auto slot_m, auto qslot_m, auto fpd1) {
@@ -5778,14 +5886,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     }
   } else if (al_equal(xar_case_k, al_sym("movk")) || al_equal(xar_case_k, al_sym("add-i12")) || al_equal(xar_case_k, al_sym("sub-i12")) || al_equal(xar_case_k, al_sym("adds-i")) || al_equal(xar_case_k, al_sym("subs-i")) || al_equal(xar_case_k, al_sym("adds-i12")) || al_equal(xar_case_k, al_sym("subs-i12")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("adds-r")) || al_equal(xar_case_k, al_sym("subs-r")) || al_equal(xar_case_k, al_sym("add-r-lsr")) || al_equal(xar_case_k, al_sym("add-r-asr")) || al_equal(xar_case_k, al_sym("sub-r-lsl")) || al_equal(xar_case_k, al_sym("sub-r-lsr")) || al_equal(xar_case_k, al_sym("sub-r-asr")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("bic-r")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("orn-r")) || al_equal(xar_case_k, al_sym("and-r-lsl")) || al_equal(xar_case_k, al_sym("and-r-lsr")) || al_equal(xar_case_k, al_sym("and-r-asr")) || al_equal(xar_case_k, al_sym("orr-r-lsl")) || al_equal(xar_case_k, al_sym("orr-r-lsr")) || al_equal(xar_case_k, al_sym("orr-r-asr")) || al_equal(xar_case_k, al_sym("eor-r-lsl")) || al_equal(xar_case_k, al_sym("eor-r-lsr")) || al_equal(xar_case_k, al_sym("eor-r-asr")) || al_equal(xar_case_k, al_sym("smulh")) || al_equal(xar_case_k, al_sym("umulh")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("udiv32")) || al_equal(xar_case_k, al_sym("madd")) || al_equal(xar_case_k, al_sym("msub")) || al_equal(xar_case_k, al_sym("orr-bm")) || al_equal(xar_case_k, al_sym("orr-bm0")) || al_equal(xar_case_k, al_sym("eor-bm")) || al_equal(xar_case_k, al_sym("eor-bm0")) || al_equal(xar_case_k, al_sym("lslv")) || al_equal(xar_case_k, al_sym("lsrv")) || al_equal(xar_case_k, al_sym("asrv")) || al_equal(xar_case_k, al_sym("rorv")) || al_equal(xar_case_k, al_sym("rorv32")) || al_equal(xar_case_k, al_sym("ror-i32")) || al_equal(xar_case_k, al_sym("ror-i64")) || al_equal(xar_case_k, al_sym("rbit")) || al_equal(xar_case_k, al_sym("clz")) || al_equal(xar_case_k, al_sym("rev")) || al_equal(xar_case_k, al_sym("rev32")) || al_equal(xar_case_k, al_sym("neg-r")) || al_equal(xar_case_k, al_sym("mvn-r")) || al_equal(xar_case_k, al_sym("cset")) || al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("csinc")) || al_equal(xar_case_k, al_sym("csinv")) || al_equal(xar_case_k, al_sym("csneg")) || al_equal(xar_case_k, al_sym("adr-lbl")) || al_equal(xar_case_k, al_sym("adr-lbl-add")) || al_equal(xar_case_k, al_sym("fmov-xd")) || al_equal(xar_case_k, al_sym("fmov-xs")) || al_equal(xar_case_k, al_sym("fcvtzs-xd")) || al_equal(xar_case_k, al_sym("v-umov-b")) || al_equal(xar_case_k, al_sym("v-umov-h")) || al_equal(xar_case_k, al_sym("v-umov-s")) || al_equal(xar_case_k, al_sym("v-umov-d")) || al_equal(xar_case_k, al_sym("v-smov-b")) || al_equal(xar_case_k, al_sym("v-smov-h")) || al_equal(xar_case_k, al_sym("v-smov-s")) || al_equal(xar_case_k, al_sym("ldr-x")) || al_equal(xar_case_k, al_sym("ldr-w")) || al_equal(xar_case_k, al_sym("ldur-w")) || al_equal(xar_case_k, al_sym("ldrsw-x")) || al_equal(xar_case_k, al_sym("ldursw-x")) || al_equal(xar_case_k, al_sym("ldr-h")) || al_equal(xar_case_k, al_sym("ldur-h")) || al_equal(xar_case_k, al_sym("ldrsh-x")) || al_equal(xar_case_k, al_sym("ldursh-x")) || al_equal(xar_case_k, al_sym("ldr-b")) || al_equal(xar_case_k, al_sym("ldur-b")) || al_equal(xar_case_k, al_sym("ldrsb-x")) || al_equal(xar_case_k, al_sym("ldursb-x")) || al_equal(xar_case_k, al_sym("ldr-rx")) || al_equal(xar_case_k, al_sym("ldr-rw")) || al_equal(xar_case_k, al_sym("ldrsw-rx")) || al_equal(xar_case_k, al_sym("ldr-rh")) || al_equal(xar_case_k, al_sym("ldrsh-rx")) || al_equal(xar_case_k, al_sym("ldr-rb")) || al_equal(xar_case_k, al_sym("ldrsb-rx"))) {
-    const auto swr = al_if(al_eq(op, al_sym("orr-bm")), [&]() { return xa_be_a64_peep_fold_swidth_range(ins, r1, al_at_c<1>(cfg), al_at_c<5>(cfg), copy_m); }, [&]() { return nullptr; });
-    const auto csb = al_if((al_is_null(swr) && al_eq(op, al_sym("cset")) && al_is_pair(r1)), [&]() { return xa_be_a64_peep_fold_cset_bitop(ins, al_head(r1), al_tail(r1), ext_m); }, [&]() { return nullptr; });
-    const auto cs_same = (al_is_null(swr) &&
+    const auto a12 = al_if((al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))), [&]() { return xa_be_a64_peep_add12_cse(op, ins, r1, and_m); }, [&]() { return nullptr; });
+    const auto swr = al_if((al_is_null(a12) && al_eq(op, al_sym("orr-bm"))), [&]() { return xa_be_a64_peep_fold_swidth_range(ins, r1, al_at_c<1>(cfg), al_at_c<5>(cfg), copy_m); }, [&]() { return nullptr; });
+    const auto csb = al_if((al_is_null(a12) && al_is_null(swr) && al_eq(op, al_sym("cset")) && al_is_pair(r1)), [&]() { return xa_be_a64_peep_fold_cset_bitop(ins, al_head(r1), al_tail(r1), ext_m); }, [&]() { return nullptr; });
+    const auto cs_same = (al_is_null(a12) &&
+      al_is_null(swr) &&
       al_is_null(csb) &&
       al_eq(op, al_sym("csel")) &&
       al_equal(al_nth(int64_t{2}, ins), al_nth(int64_t{3}, ins)) &&
       (al_nth(int64_t{1}, ins) < int64_t{29}));
-    const auto id_bin = (al_is_null(swr) &&
+    const auto id_bin = (al_is_null(a12) &&
+      al_is_null(swr) &&
       al_is_null(csb) &&
       (!al_truthy(cs_same)) &&
       (al_eq(op, al_sym("orr-r")) ||
@@ -5796,7 +5907,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (al_nth(int64_t{1}, ins) < int64_t{29}) &&
       (al_nth(int64_t{2}, ins) < int64_t{31}));
     const auto retgt = [&]() -> AlVal {
-      if ((!al_is_null(swr)) ||
+      if ((!al_is_null(a12)) ||
+        (!al_is_null(swr)) ||
         (!al_is_null(csb)) ||
         al_truthy(cs_same) ||
         al_truthy(id_bin) ||
@@ -5806,7 +5918,25 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return xa_be_a64_peep_try_retarget(ins, r1);
       }
     }();
-    if (!al_is_null(swr)) {
+    if (!al_is_null(a12)) {
+      return xa_be_a64_peep_run_r6(
+        al_tail(a12),
+        cfg,
+        safe_slot_min,
+        fpd_env,
+        fpd1,
+        copy_m,
+        and_m,
+        slot_m,
+        qslot_m,
+        ext_m,
+        kt,
+        cmp_sig,
+        mvclr_p,
+        edge_m,
+        acc
+      );
+    } else if (!al_is_null(swr)) {
       return xa_be_a64_peep_run_r6(
         swr,
         cfg,
@@ -5929,6 +6059,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
           (!(al_nth(int64_t{2}, ins) == d)) &&
           (!(al_nth(int64_t{3}, ins) == d))) {
           return al_cons(al_cons(d, al_list(al_nth(int64_t{2}, ins), al_sym("orr-r"), al_nth(int64_t{3}, ins))), am0);
+        } else if ((al_eq(op, al_sym("add-i12")) || al_eq(op, al_sym("sub-i12"))) &&
+          (d < int64_t{31}) &&
+          (!(d == int64_t{29})) &&
+          (al_nth(int64_t{2}, ins) < int64_t{31}) &&
+          (!(al_nth(int64_t{2}, ins) == int64_t{29})) &&
+          (!(al_nth(int64_t{2}, ins) == d))) {
+          return al_cons(al_cons(d, al_list(al_nth(int64_t{2}, ins), op, al_nth(int64_t{3}, ins))), am0);
         } else {
           return am0;
         }
@@ -6229,7 +6366,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             } else {
               return xa_set_has(
                 lbl,
-                " rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_end rt_perm_ptr rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock "
+                " rt_actor_lock rt_actor_buckets rt_arena_epoch_gen rt_cli_argc rt_cli_argv rt_cli_envp rt_conn_pend rt_cpend_next rt_const_frozen rt_cli_call_args rt_dead_thr_head rt_dead_thr_lock rt_ext_bytes_state rt_ext_bytes_reg_ptr rt_ext_bytes_default_reg rt_ffi_state_root rt_ffi_handle_next_gen rt_hs_next rt_hs_slots rt_hash_seed rt_has_fsgsbase rt_has_sse42 rt_has_sha_ni rt_has_avx2_fma rt_jit_symtab rt_lib_err_active rt_lib_init_errbuf rt_lib_init_owner rt_lib_init_state rt_lib_lifecycle_lock rt_lib_orphan_msgs rt_lib_pool_thr rt_lib_stopping rt_lib_tc_count rt_lib_tc_key rt_lib_thr_live rt_listen_fd rt_listen_port rt_mmap_tab rt_mon_fl_lock rt_mon_freelist rt_msg_slab_cnt rt_msg_slab_head rt_msg_slab_lock rt_mut_bytes_gen rt_main_stk_limit rt_media_hw_flags rt_multicore_active rt_node_id rt_nur_rsv_end rt_nur_rsv_base rt_next_local_id rt_opt_sbworker rt_perm_chunk_head rt_perm_end rt_perm_ptr rt_pool_stop rt_proc_tab rt_peer_lock rt_perm_lock rt_pool_lock rt_proc_lock rt_pool_inited rt_pool_l0_gen rt_pool_l0_job rt_pool_l1_job rt_peer_buckets rt_pool_l0_done rt_pool_l0_lock rt_pool_l1_done rt_pool_l1_lock rt_pool_fut_head rt_pool_fut_lock rt_pool_fut_ring rt_pool_fut_tail rt_pool_nworkers rt_pool_wake_seq rt_pool_l0_scratch rt_pool_l1_helpers rt_proc_generation rt_pool_l0_inline_job rt_pool_l1_inline_job rt_remote_pend rt_rl_stdin_poison rt_shm_tab rt_sym_lock rt_semi_size rt_slab_pool rt_str_empty rt_sym_buckets rt_shm_generation rt_static_roots_end rt_static_roots_start rt_tcp_conn_cnt rt_uring_tab rt_ux_fd_lock rt_unix_fd_tab rt_user_cli_list rt_ux_fd_generation rt_val_t rt_val_empty_str rt_weak_swept rt_xf_blk_cnt rt_xf_blk_head rt_xf_blk_lock "
               );
             }
           }

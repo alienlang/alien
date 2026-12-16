@@ -1245,6 +1245,17 @@ func xaBeA64PeepPostLoopEx(xs any, refM any, flagM any, backM any, x16OkP any, c
 				acc,
 				true,
 			)
+		} else if (!(xaBeA64PeepPostRw(ins, ins1, rest) == nil)) {
+			return xaBeA64PeepPostLoopEx(
+				xaBeA64PeepPostRw(ins, ins1, rest),
+				refM,
+				flagM,
+				backM,
+				x16OkP,
+				copyM,
+				acc,
+				true,
+			)
 		} else if ((!(alEq(op, alSym("movk")))) &&
 			alTruthy(xaBeA64PeepSingleGprDefP(op)) &&
 			(!(xaBeA64PeepTryRetarget(ins, rest) == nil))) {
