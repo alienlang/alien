@@ -509,7 +509,7 @@
     -> (res/Result str str)
     (cond
       ((null packets) (res/Err "opus_ogg: cannot mux empty packet list"))
-      ((fx> (len vendor) 65009) (res/Err "opus_ogg: vendor string exceeds single Ogg page"))
+      ((fx> (len vendor) 65008) (res/Err "opus_ogg: vendor string exceeds single Ogg page"))
       ((fx> total-pcm-frames 576460752303357951)
        (res/Err "opus_ogg: total_pcm_frames exceeds max granule"))
       (t

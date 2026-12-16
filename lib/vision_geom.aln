@@ -870,6 +870,13 @@
                     (srgb-to-lin (f64/ (f64 (c/clamp-i64 g 0 255)) 255.0))
                     (srgb-to-lin (f64/ (f64 (c/clamp-i64 b 0 255)) 255.0))))
 
+  ;; Evaluates lab-finv(u) scaled by sc^3 without overflowing u^3 when max(fx, fy, fz) > 1e50.
+  (def- lab-finv-scaled ((u f64) (sc f64) (sc3 f64)) -> f64
+    (cond
+      ((f64= sc 1.0) (lab-finv u))
+      ((f64> u 0.20689655172413793) (let ((us (f64* u sc))) (f64* us (f64* us us))))
+      (t (f64* (lab-finv u) sc3))))
+
   ;; Converts one CIE L*a*b* (D65) triple back to 8-bit sRGB.
   (def lab-to-rgb-px ((l f64) (a f64) (b f64)) -> (values i64 i64 i64)
     (if (or (not (c/f64-finite? l)) (not (c/f64-finite? a)) (not (c/f64-finite? b)))
@@ -877,9 +884,12 @@
       (let* ((fy (f64/ (f64+ l 16.0) 116.0))
              (fx (f64+ fy (f64/ a 500.0)))
              (fz (f64- fy (f64/ b 200.0)))
-             (x (f64* 0.95047 (lab-finv fx)))
-             (y (lab-finv fy))
-             (z (f64* 1.08883 (lab-finv fz)))
+             (pm (c/f64-max fx (c/f64-max fy fz)))
+             (sc (if (f64> pm 1.0e50) (f64/ 1.0e50 pm) 1.0))
+             (sc3 (f64* sc (f64* sc sc)))
+             (x (f64* 0.95047 (lab-finv-scaled fx sc sc3)))
+             (y (lab-finv-scaled fy sc sc3))
+             (z (f64* 1.08883 (lab-finv-scaled fz sc sc3)))
              (rl (f64+ (f64+ (f64* 3.2404542 x) (f64* -1.5371385 y)) (f64* -0.4985314 z)))
              (gl (f64+ (f64+ (f64* -0.9692660 x) (f64* 1.8760108 y)) (f64* 0.0415560 z)))
              (bl (f64+ (f64+ (f64* 0.0556434 x) (f64* -0.2040259 y)) (f64* 1.0572252 z))))
