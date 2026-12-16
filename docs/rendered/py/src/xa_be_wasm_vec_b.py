@@ -4576,27 +4576,32 @@ def xa_be_wasm_v_shadow_one(f, max_slots, avail_bytes, mc):
     if ((nv <= max_slots) and ((avail_bytes <= 0) or (worst_tot <= avail_bytes))):
         return None
     else:
-        cfg = xa_be_wasm_cfg_info(blks, vt)
+        kcs = xa_be_wasm_kconst_map(
+            blks,
+            nb,
+            ({} if (al is None) else nth(1, al)),
+            (None if (mc is None) else mc.get("dm"))
+        )
+        kc = head(kcs)
+        lvtbl = (vt if al_num_eq(al_len(tail(kcs)), 0) else xa_be_wasm_kconst_valtbl(map_keys(tail(kcs)), vt))
+        cfg = xa_be_wasm_cfg_info(blks, lvtbl)
         livein = xa_be_wasm_live_fix(nth(2, cfg), {}, nb)
-        across = xa_be_wasm_across_all(blks, nth(2, cfg), livein, 0, nb, vt, nogc, {})
+        across = xa_be_wasm_across_all(blks, nth(2, cfg), livein, 0, nb, lvtbl, nogc, {})
         sl = xa_be_wasm_assign_slots(map_keys(across), across, {}, 0)
         k = tail(sl)
         nat_est = (
             0
             if (not al_truthy(has_call))
             else (
-                lambda kc:
+                lambda __th_1:
                     (
-                        lambda __th_1:
+                        lambda __th_2:
                             (
-                                lambda __th_2:
-                                    (
-                                        lambda __th_3:
-                                            (lambda __th_4: xa_be_wasm_native_reserve(__th_4))(al_wrap((np3 + __th_3)))
-                                    )(al_wrap((ntemp + __th_2)))
-                            )(xa_be_wasm_est_nlocals(nloc_raw, kc, {}, __th_1))
-                    )(xa_be_wasm_build_trees(blks, nb, kc, {}, head(sl)))
-            )(head(xa_be_wasm_kconst_map(blks, nb, nth(1, al), None)))
+                                lambda __th_3:
+                                    (lambda __th_4: xa_be_wasm_native_reserve(__th_4))(al_wrap((np3 + __th_3)))
+                            )(al_wrap((ntemp + __th_2)))
+                    )(xa_be_wasm_est_nlocals(nloc_raw, kc, {}, __th_1))
+            )(xa_be_wasm_build_trees(blks, nb, kc, {}, head(sl)))
         )
         tot0 = al_wrap((al_wrap((8 * al_wrap((al_wrap((k + s)) + 2)))) + al_wrap((r_al + nat_est))))
         tot = (384 if (al_truthy(ssp384_p) and al_num_eq(k, 0) and (tot0 < 384)) else tot0)

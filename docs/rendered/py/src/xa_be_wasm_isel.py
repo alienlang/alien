@@ -677,9 +677,11 @@ def xa_be_wasm_thunk_slot(name, mc):
             )(mc)
         )
 
-# Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
+# Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil.
 def xa_be_wasm_code_lbl_name(lbl, mc):
-    nm = mc.get("lbl2name").get(lbl)
+    ea = mc.get("entry-alias")
+    ca = (None if (ea is None) else ea.get(lbl))
+    nm = (ca if (not (ca is None)) else mc.get("lbl2name").get(lbl))
     if (not (nm is None)):
         return nm
     elif (not (xa_be_wasm_fn_info(lbl, mc) is None)):

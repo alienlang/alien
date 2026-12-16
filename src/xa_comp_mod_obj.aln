@@ -1926,7 +1926,7 @@
        (or (equal cn "rt_b_funcall") (equal cn "rt_b_apply") (equal cn "rt_apply")
            (equal cn "rt_b_sort") (equal cn "rt_b_map_fold") (equal cn "rt_b_pvec_fold")
            (equal cn "rt_b_xa_try") (equal cn "rt_b_pmap") (equal cn "rt_b_pmap_vec")
-           (equal cn "rt_b_pfold"))))
+           (equal cn "rt_b_pfold") (equal cn "rt_b_par_run") (equal cn "rt_b_force"))))
 
 ;; Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
 (def- xa-obj-wc-scan-insts (insts i n fnm fn-set lr-p cc-p cmap cs clo-m)
@@ -1947,7 +1947,7 @@
                 (cm2 (if ok (put clo-m cn t) clo-m))
                 (e (if ok (xa-obj-wc-add-callee cn fnm fn-set cmap cs) (cons cmap cs))))
            (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p cc-p (car e) (cdr e) cm2)))
-        ((or (equal op "call.clo") (equal op "h.call.clo")
+        ((or (equal op "call.clo") (equal op "h.call.clo") (equal op "h.mv.call")
              (and (equal op "call.rt") (xa-obj-wc-rt-hof-p (xa-air-v-callee-name args))))
          (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p t cmap cs clo-m))
         (t (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p cc-p cmap cs clo-m))))))

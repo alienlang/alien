@@ -146598,10 +146598,11 @@ AJ U2 ^ !AJ0 xA8w
      t)
     (t (xa-air-ipa-any-hot-loop-opt-p (cdr fns)))))
 
-;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
+;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`, `"opt-size"`, and `"wasm-compact"`.
 (def xa-air-ipa-hof-caller (fn st)
   (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn)
           (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")
+          (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact")
           (not (xa-air-ipa-blks-clo-new-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)))))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))
@@ -304044,12 +304045,21 @@ AJ U2 ^ !AJ0 xA8w
     ((not (null (get gcs (car work)))) (xa-be-wasm-gc-close (cdr work) rev gcs))
     (t (xa-be-wasm-gc-close (xa-append-fast (xa-be-wasm-mg-list rev (car work)) (cdr work)) rev (put gcs (car work) t)))))
 
-;; Known functions outside the collecting set.
+;; Register `(entry ...)` aliases `aliases` with value `v` in map `m`.
+(def- xa-be-wasm-reg-entry-aliases (aliases v m)
+  (if (null aliases)
+    m
+    (xa-be-wasm-reg-entry-aliases (cdr aliases) v (put m (car aliases) v))))
+
+;; Known functions outside the collecting set (including `(entry ...)` aliases).
 (def xa-be-wasm-gc-complement (fns gcs m)
   (cond
     ((null fns) m)
     ((not (null (get gcs (xa-air-fn-name (car fns))))) (xa-be-wasm-gc-complement (cdr fns) gcs m))
-    (t (xa-be-wasm-gc-complement (cdr fns) gcs (put m (xa-air-fn-name (car fns)) t)))))
+    (t (let* ((f (car fns))
+              (m1 (xa-be-wasm-reg-entry-aliases (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil) t
+                    (put m (xa-air-fn-name f) t))))
+         (xa-be-wasm-gc-complement (cdr fns) gcs m1)))))
 
 ;; Inter-procedural no-collection set (name -> t) over all AIR functions of the module: a function is in it when no
 ;; path that returns to its caller can reach a safepoint (allocation, arena exit, closure or host call, or a call to
@@ -305688,17 +305698,25 @@ AJ U2 ^ !AJ0 xA8w
 ;;; 11. Module driver
 ;;; ============================================================================
 
-;; Register AIR callables, enabling native fixed multi-results only for user code.
+;; Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code.
 (def xa-be-wasm-reg-air (fns idx mc user-p)
   (if (null fns)
     (cons mc idx)
     (let* ((f (car fns))
+           (nm (xa-air-fn-name f))
            (rets (xa-air-fn-rets f))
            (var-p (xa-air-v-has-attr-p (xa-air-fn-attrs f) "var-results"))
            (rec (list idx (xa-be-wasm-ptypes (xa-air-fn-params f) nil) rets var-p
                       (and user-p (not var-p) (pairp (cdr rets)) (fx<= (xa-list-len rets) 8)
-                           (xa-be-wasm-native-rets-p (xa-air-fn-blocks f) 0 (xa-list-len rets))))))
-      (xa-be-wasm-reg-air (cdr fns) (fx+ idx 1) (put mc "fns" (put (get mc "fns") (xa-air-fn-name f) rec)) user-p))))
+                           (xa-be-wasm-native-rets-p (xa-air-fn-blocks f) 0 (xa-list-len rets)))))
+           (aliases (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil))
+           (fm (xa-be-wasm-reg-entry-aliases aliases rec (put (get mc "fns") nm rec)))
+           (mc1 (if (null aliases)
+                  (put mc "fns" fm)
+                  (let ((ea0 (get mc "entry-alias")))
+                    (put (put mc "fns" fm) "entry-alias"
+                      (xa-be-wasm-reg-entry-aliases aliases nm (if (null ea0) (map) ea0)))))))
+      (xa-be-wasm-reg-air (cdr fns) (fx+ idx 1) mc1 user-p))))
 
 ;; AIR parameter type names of a parameter list.
 (def xa-be-wasm-ptypes (ps acc)
@@ -305991,7 +306009,7 @@ AJ U2 ^ !AJ0 xA8w
          (nimp (nth 2 ei))
          (mc0 (->> (map)
                 (xa-be-wasm-mput "cmod" cmod1) (xa-be-wasm-mput "fns" (map)) (xa-be-wasm-mput "thunks" (map)) (xa-be-wasm-mput "thunk-ord" nil) (xa-be-wasm-mput "nthunk" 0)
-                (xa-be-wasm-mput "raw-lbls" (map)) (xa-be-wasm-mput "f64-lbls" (map)) (xa-be-wasm-mput "caps" caps)
+                (xa-be-wasm-mput "raw-lbls" (map)) (xa-be-wasm-mput "f64-lbls" (map)) (xa-be-wasm-mput "caps" caps) (xa-be-wasm-mput "dm" data-map)
                 (xa-be-wasm-mput "wasi" wasi) (xa-be-wasm-mput "lib-p" lib-p) (xa-be-wasm-mput "imports" (nth 1 ei))
                 (xa-be-wasm-mput "types" (put (put (map) (format-sexp (cons (list 126 127 127) (list 126))) 0)
                                (format-sexp (cons nil nil)) 1))
@@ -306655,9 +306673,11 @@ AJ U2 ^ !AJ0 xA8w
                    (xa-be-wasm-mput "thunks" (put (get mc "thunks") name k))
                    (xa-be-wasm-mput "thunk-ord" (cons name (get mc "thunk-ord"))))))))))
 
-;; Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
+;; Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil.
 (def xa-be-wasm-code-lbl-name (lbl mc)
-  (let ((nm (get (get mc "lbl2name") lbl)))
+  (let* ((ea (get mc "entry-alias"))
+         (ca (if (null ea) nil (get ea lbl)))
+         (nm (if (not (null ca)) ca (get (get mc "lbl2name") lbl))))
     (cond
       ((not (null nm)) nm)
       ((not (null (xa-be-wasm-fn-info lbl mc))) lbl)
@@ -310907,11 +310927,24 @@ AJ U2 ^ !AJ0 xA8w
            (hit (if (and (pairp x) (fx= (car x) 47) (stringp (nth 1 x))) (get l2n (nth 1 x)) nil)))
       (xa-be-wasm-mvn-seed-data (cdr ins) l2n (if (null hit) seeds (put seeds hit t))))))
 
+;; Map `(entry ...)` aliases `aliases` of AIR function `nm` to `nm` in `m`.
+(def- xa-be-wasm-mvn-alias-put (aliases nm m)
+  (if (null aliases) m (xa-be-wasm-mvn-alias-put (cdr aliases) nm (put m (car aliases) nm))))
+
+;; Map `(entry ...)` aliases of every AIR function in `fns` to its canonical name in `m`.
+(def- xa-be-wasm-mvn-alias-map (fns m)
+  (if (null fns)
+    m
+    (let* ((f (car fns)) (nm (xa-air-fn-name f))
+           (aliases (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil)))
+      (xa-be-wasm-mvn-alias-map (cdr fns) (xa-be-wasm-mvn-alias-put aliases nm m)))))
+
 ;; Compute closed-world set of AIR functions whose `$mvn` global can ever be read (`var-results`, thunks, tail-callees).
 (def xa-be-wasm-mvn-obs-set (fns bclo-flbls cmod flm rlm)
   (let* ((l0 (xa-be-wasm-mvn-fn-ids fns (map)))
          (l1 (if (mapp flm) (xa-be-wasm-mvn-flm-map (map-keys flm) flm l0) l0))
-         (l2n (if (mapp rlm) (xa-be-wasm-mvn-rlm-map (map-keys rlm) rlm l1) l1))
+         (l2 (if (mapp rlm) (xa-be-wasm-mvn-rlm-map (map-keys rlm) rlm l1) l1))
+         (l2n (xa-be-wasm-mvn-alias-map fns l2))
          (sc (xa-be-wasm-mvn-scan-fns fns l2n (map) (map)))
          (s1 (xa-be-wasm-mvn-seed-lbls bclo-flbls l2n (car sc)))
          (s2 (if (null cmod) s1 (xa-be-wasm-mvn-seed-data (xa-norm-insts (xa-cmod-xcmdata cmod)) l2n s1))))
@@ -316841,20 +316874,22 @@ AJ U2 ^ !AJ0 xA8w
          (worst-tot (if (and ssp384-p (fx< worst-tot0 384)) 384 worst-tot0)))
     (if (and (fx<= nv max-slots) (or (fx<= avail-bytes 0) (fx<= worst-tot avail-bytes)))
       nil
-      (let* ((cfg (xa-be-wasm-cfg-info blks vt))
+      (let* ((kcs (xa-be-wasm-kconst-map blks nb (if (null al) (map) (nth 1 al)) (if (null mc) nil (get mc "dm"))))
+             (kc (car kcs))
+             (lvtbl (if (fx= (map-len (cdr kcs)) 0) vt (xa-be-wasm-kconst-valtbl (map-keys (cdr kcs)) vt)))
+             (cfg (xa-be-wasm-cfg-info blks lvtbl))
              (livein (xa-be-wasm-live-fix (nth 2 cfg) (map) nb))
-             (across (xa-be-wasm-across-all blks (nth 2 cfg) livein 0 nb vt nogc (map)))
+             (across (xa-be-wasm-across-all blks (nth 2 cfg) livein 0 nb lvtbl nogc (map)))
              (sl (xa-be-wasm-assign-slots (map-keys across) across (map) 0))
              (k (cdr sl))
              (nat-est
                (if (not has-call)
                  0
-                 (let ((kc (car (xa-be-wasm-kconst-map blks nb (nth 1 al) nil))))
-                   (->> (xa-be-wasm-build-trees blks nb kc (map) (car sl))
-                     (xa-be-wasm-est-nlocals nloc-raw kc (map))
-                     (fx+ ntemp)
-                     (fx+ np3)
-                     xa-be-wasm-native-reserve))))
+                 (->> (xa-be-wasm-build-trees blks nb kc (map) (car sl))
+                   (xa-be-wasm-est-nlocals nloc-raw kc (map))
+                   (fx+ ntemp)
+                   (fx+ np3)
+                   xa-be-wasm-native-reserve)))
              (tot0 (fx+ (fx* 8 (fx+ (fx+ k s) 2)) (fx+ r-al nat-est)))
              (tot (if (and ssp384-p (fx= k 0) (fx< tot0 384)) 384 tot0)))
         (cond
@@ -463858,7 +463893,7 @@ AJ U2 ^ !AJ0 xA8w
        (or (equal cn "rt_b_funcall") (equal cn "rt_b_apply") (equal cn "rt_apply")
            (equal cn "rt_b_sort") (equal cn "rt_b_map_fold") (equal cn "rt_b_pvec_fold")
            (equal cn "rt_b_xa_try") (equal cn "rt_b_pmap") (equal cn "rt_b_pmap_vec")
-           (equal cn "rt_b_pfold"))))
+           (equal cn "rt_b_pfold") (equal cn "rt_b_par_run") (equal cn "rt_b_force"))))
 
 ;; Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
 (def- xa-obj-wc-scan-insts (insts i n fnm fn-set lr-p cc-p cmap cs clo-m)
@@ -463879,7 +463914,7 @@ AJ U2 ^ !AJ0 xA8w
                 (cm2 (if ok (put clo-m cn t) clo-m))
                 (e (if ok (xa-obj-wc-add-callee cn fnm fn-set cmap cs) (cons cmap cs))))
            (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p cc-p (car e) (cdr e) cm2)))
-        ((or (equal op "call.clo") (equal op "h.call.clo")
+        ((or (equal op "call.clo") (equal op "h.call.clo") (equal op "h.mv.call")
              (and (equal op "call.rt") (xa-obj-wc-rt-hof-p (xa-air-v-callee-name args))))
          (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p t cmap cs clo-m))
         (t (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm fn-set lr-p cc-p cmap cs clo-m))))))

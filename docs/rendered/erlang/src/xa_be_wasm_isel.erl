@@ -782,9 +782,17 @@ end)
         end
     end.
 
-%% Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
+%% Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil.
 xa_be_wasm_code_lbl_name(Lbl, Mc) ->
-    Nm = maps:get(Lbl, maps:get("lbl2name", Mc, nil), nil),
+    Ea = maps:get("entry-alias", Mc, nil),
+    Ca = case (Ea =:= nil orelse Ea =:= []) of
+        true -> nil;
+        false -> maps:get(Lbl, Ea, nil)
+    end,
+    Nm = case (not (Ca =:= nil orelse Ca =:= [])) of
+        true -> Ca;
+        false -> maps:get(Lbl, maps:get("lbl2name", Mc, nil), nil)
+    end,
     case (not (Nm =:= nil orelse Nm =:= [])) of
         true -> Nm;
         false -> case (not al_null(xa_be_wasm_fn_info(Lbl, Mc))) of

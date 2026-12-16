@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 255 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 256 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1499,14 +1499,26 @@ pub fn xa_be_wasm_gc_close(work: Val, rev: Val, gcs: Val) -> Val {
     }
 }
 
-/// Known functions outside the collecting set.
+/// Register `(entry ...)` aliases `aliases` with value `v` in map `m`.
+// local
+fn xa_be_wasm_reg_entry_aliases(aliases: Val, v: Val, m: Val) -> Val {
+    if aliases.is_none() {
+        m
+    } else {
+        xa_be_wasm_reg_entry_aliases(tail(aliases), v, map_put(m, head(aliases), v))
+    }
+}
+
+/// Known functions outside the collecting set (including `(entry ...)` aliases).
 pub fn xa_be_wasm_gc_complement(fns: Val, gcs: Val, m: Val) -> Val {
     if fns.is_none() {
         m
     } else if (!gcs.get(xa_air_fn_name(head(fns))).is_none()) {
         xa_be_wasm_gc_complement(tail(fns), gcs, m)
     } else {
-        xa_be_wasm_gc_complement(tail(fns), gcs, map_put(m, xa_air_fn_name(head(fns)), true))
+        let f = head(fns);
+        let m1 = xa_be_wasm_reg_entry_aliases(xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), None), true, map_put(m, xa_air_fn_name(f), true));
+        xa_be_wasm_gc_complement(tail(fns), gcs, m1)
     }
 }
 
@@ -3907,12 +3919,13 @@ pub fn xa_be_wasm_data_lbls(ins: Val, m: Val) -> Val {
     }
 }
 
-/// Register AIR callables, enabling native fixed multi-results only for user code.
+/// Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code.
 pub fn xa_be_wasm_reg_air(fns: Val, idx: Val, mc: Val, user_p: Val) -> Val {
     if fns.is_none() {
         cons(mc, idx)
     } else {
         let f = head(fns);
+        let nm = xa_air_fn_name(f);
         let rets = xa_air_fn_rets(f);
         let var_p = xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results");
         let rec = vec![
@@ -3938,7 +3951,17 @@ pub fn xa_be_wasm_reg_air(fns: Val, idx: Val, mc: Val, user_p: Val) -> Val {
                 None
             }
         ];
-        xa_be_wasm_reg_air(tail(fns), al_wrap((idx + 1)), map_put(mc, "fns", map_put(mc.get("fns"), xa_air_fn_name(f), rec)), user_p)
+        let aliases = xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), None);
+        let fm = xa_be_wasm_reg_entry_aliases(aliases, rec, map_put(mc.get("fns"), nm, rec));
+        let mc1 = if aliases.is_none() {
+            map_put(mc, "fns", fm)
+        } else {
+            {
+                let ea0 = mc.get("entry-alias");
+                map_put(map_put(mc, "fns", fm), "entry-alias", xa_be_wasm_reg_entry_aliases(aliases, nm, (if ea0.is_none() { HashMap::new() } else { ea0 })))
+            }
+        };
+        xa_be_wasm_reg_air(tail(fns), al_wrap((idx + 1)), mc1, user_p)
     }
 }
 
@@ -4401,19 +4424,20 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
         let __th_7 = xa_be_wasm_mput("raw-lbls", HashMap::new(), __th_6);
         let __th_8 = xa_be_wasm_mput("f64-lbls", HashMap::new(), __th_7);
         let __th_9 = xa_be_wasm_mput("caps", caps, __th_8);
-        let __th_10 = xa_be_wasm_mput("wasi", wasi, __th_9);
-        let __th_11 = xa_be_wasm_mput("lib-p", lib_p, __th_10);
-        let __th_12 = xa_be_wasm_mput("imports", nth(1, ei), __th_11);
-        let __th_13 = xa_be_wasm_mput("types", map_put(map_put(HashMap::new(), format_sexp(cons(vec![126, 127, 127], vec![126])), 0), format_sexp(cons(None, None)), 1), __th_12);
-        let __th_14 = xa_be_wasm_mput("ntypes", 2, __th_13);
-        let __th_15 = xa_be_wasm_mput("typelist", vec![vec![None, None], vec![vec![126, 127, 127], vec![126]]], __th_14);
-        let __th_16 = xa_be_wasm_mput("flm-any", fn_lbl_map, __th_15);
-        let __th_17 = xa_be_wasm_mput("wo", nth(8, td), __th_16);
-        let __th_18 = xa_be_wasm_mput("mcu-nogc", mcu_ok, __th_17);
-        let __th_19 = xa_be_wasm_mput("compact-tc", ctc_ok, __th_18);
-        let __th_20 = xa_be_wasm_mput("wleaf-map", tail(wl_pr), __th_19);
-        let __th_21 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), __th_20);
-        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_21)
+        let __th_10 = xa_be_wasm_mput("dm", data_map, __th_9);
+        let __th_11 = xa_be_wasm_mput("wasi", wasi, __th_10);
+        let __th_12 = xa_be_wasm_mput("lib-p", lib_p, __th_11);
+        let __th_13 = xa_be_wasm_mput("imports", nth(1, ei), __th_12);
+        let __th_14 = xa_be_wasm_mput("types", map_put(map_put(HashMap::new(), format_sexp(cons(vec![126, 127, 127], vec![126])), 0), format_sexp(cons(None, None)), 1), __th_13);
+        let __th_15 = xa_be_wasm_mput("ntypes", 2, __th_14);
+        let __th_16 = xa_be_wasm_mput("typelist", vec![vec![None, None], vec![vec![126, 127, 127], vec![126]]], __th_15);
+        let __th_17 = xa_be_wasm_mput("flm-any", fn_lbl_map, __th_16);
+        let __th_18 = xa_be_wasm_mput("wo", nth(8, td), __th_17);
+        let __th_19 = xa_be_wasm_mput("mcu-nogc", mcu_ok, __th_18);
+        let __th_20 = xa_be_wasm_mput("compact-tc", ctc_ok, __th_19);
+        let __th_21 = xa_be_wasm_mput("wleaf-map", tail(wl_pr), __th_20);
+        let __th_22 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), __th_21);
+        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_22)
     };
     let mc0b = if al_truthy(&(wasi)) {
         head(xa_be_wasm_reg_named(vec![

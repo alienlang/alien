@@ -3412,7 +3412,13 @@ fn xa_obj_wc_rt_hof_p(cn: Val) -> Val {
                                 (cn == "rt_b_pvec_fold") ||
                                 (
                                     (cn == "rt_b_xa_try") ||
-                                    ((cn == "rt_b_pmap") || ((cn == "rt_b_pmap_vec") || (cn == "rt_b_pfold")))
+                                    (
+                                        (cn == "rt_b_pmap") ||
+                                        (
+                                            (cn == "rt_b_pmap_vec") ||
+                                            ((cn == "rt_b_pfold") || ((cn == "rt_b_par_run") || (cn == "rt_b_force")))
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -3449,6 +3455,7 @@ fn xa_obj_wc_scan_insts(insts: Val, i: Val, n: Val, fnm: Val, fn_set: Val, lr_p:
             xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, cc_p, head(e), tail(e), cm2)
         } else if ((op == "call.clo") ||
             (op == "h.call.clo") ||
+            (op == "h.mv.call") ||
             ((op == "call.rt") && al_truthy(&(xa_obj_wc_rt_hof_p(xa_air_v_callee_name(args)))))) {
             xa_obj_wc_scan_insts(insts, al_wrap((i + 1)), n, fnm, fn_set, lr_p, true, cmap, cs, clo_m)
         } else {

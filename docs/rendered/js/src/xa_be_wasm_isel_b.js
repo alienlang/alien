@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 221 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3835,11 +3835,35 @@ function xaBeWasmMvnSeedData(ins, l2n, seeds) {
   }
 }
 
+/** Map `(entry ...)` aliases `aliases` of AIR function `nm` to `nm` in `m`. */
+// local
+function xaBeWasmMvnAliasPut(aliases, nm, m) {
+  if ((aliases === null)) {
+    return m;
+  } else {
+    return xaBeWasmMvnAliasPut(tail(aliases), nm, mapPut(m, head(aliases), nm));
+  }
+}
+
+/** Map `(entry ...)` aliases of every AIR function in `fns` to its canonical name in `m`. */
+// local
+function xaBeWasmMvnAliasMap(fns, m) {
+  if ((fns === null)) {
+    return m;
+  } else {
+    const f = head(fns);
+    const nm = xaAirFnName(f);
+    const aliases = xaBeX64FnEntryAliases(xaAirFnAttrs(f), null);
+    return xaBeWasmMvnAliasMap(tail(fns), xaBeWasmMvnAliasPut(aliases, nm, m));
+  }
+}
+
 /** Compute closed-world set of AIR functions whose `$mvn` global can ever be read (`var-results`, thunks, tail-callees). */
 function xaBeWasmMvnObsSet(fns, bcloFlbls, cmod, flm, rlm) {
   const l0 = xaBeWasmMvnFnIds(fns, new Map());
   const l1 = (mapp(flm) ? xaBeWasmMvnFlmMap(mapKeys(flm), flm, l0) : l0);
-  const l2n = (mapp(rlm) ? xaBeWasmMvnRlmMap(mapKeys(rlm), rlm, l1) : l1);
+  const l2 = (mapp(rlm) ? xaBeWasmMvnRlmMap(mapKeys(rlm), rlm, l1) : l1);
+  const l2n = xaBeWasmMvnAliasMap(fns, l2);
   const sc = xaBeWasmMvnScanFns(fns, l2n, new Map(), new Map());
   const s1 = xaBeWasmMvnSeedLbls(bcloFlbls, l2n, head(sc));
   const s2 = ((cmod === null) ? s1 : xaBeWasmMvnSeedData(xaNormInsts(xaCmodXcmdata(cmod)), l2n, s1));

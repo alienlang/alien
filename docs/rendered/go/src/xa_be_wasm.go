@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 255 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 256 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1793,14 +1793,30 @@ func xaBeWasmGcClose(work any, rev any, gcs any) any {
 	}
 }
 
-// Known functions outside the collecting set.
+// Register `(entry ...)` aliases `aliases` with value `v` in map `m`.
+// local
+func xaBeWasmRegEntryAliases(aliases any, v any, m any) any {
+	if (aliases == nil) {
+		return m
+	} else {
+		return xaBeWasmRegEntryAliases(alTail(aliases), v, alPut(m, alHead(aliases), v))
+	}
+}
+
+// Known functions outside the collecting set (including `(entry ...)` aliases).
 func xaBeWasmGcComplement(fns any, gcs any, m any) any {
 	if (fns == nil) {
 		return m
 	} else if (!(alGet(gcs, xaAirFnName(alHead(fns))) == nil)) {
 		return xaBeWasmGcComplement(alTail(fns), gcs, m)
 	} else {
-		return xaBeWasmGcComplement(alTail(fns), gcs, alPut(m, xaAirFnName(alHead(fns)), true))
+		f := alHead(fns)
+		m1 := xaBeWasmRegEntryAliases(
+			xaBeX64FnEntryAliases(xaAirFnAttrs(f), nil),
+			true,
+			alPut(m, xaAirFnName(f), true),
+		)
+		return xaBeWasmGcComplement(alTail(fns), gcs, m1)
 	}
 }
 
@@ -5367,12 +5383,13 @@ func xaBeWasmDataLbls(ins any, m any) any {
 	}
 }
 
-// Register AIR callables, enabling native fixed multi-results only for user code.
+// Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code.
 func xaBeWasmRegAir(fns any, idx any, mc any, userP any) any {
 	if (fns == nil) {
 		return alCons(mc, idx)
 	} else {
 		f := alHead(fns)
+		nm := xaAirFnName(f)
 		rets := xaAirFnRets(f)
 		varP := xaAirVHasAttrP(xaAirFnAttrs(f), "var-results")
 		rec := []any{
@@ -5402,12 +5419,21 @@ func xaBeWasmRegAir(fns any, idx any, mc any, userP any) any {
 				},
 			),
 		}
-		return xaBeWasmRegAir(
-			alTail(fns),
-			alWrap((idx + 1)),
-			alPut(mc, "fns", alPut(alGet(mc, "fns"), xaAirFnName(f), rec)),
-			userP,
-		)
+		aliases := xaBeX64FnEntryAliases(xaAirFnAttrs(f), nil)
+		fm := xaBeWasmRegEntryAliases(aliases, rec, alPut(alGet(mc, "fns"), nm, rec))
+		mc1 := func() any {
+			if (aliases == nil) {
+				return alPut(mc, "fns", fm)
+			} else {
+				ea0 := alGet(mc, "entry-alias")
+				return alPut(alPut(mc, "fns", fm), "entry-alias", xaBeWasmRegEntryAliases(
+					aliases,
+					nm,
+					func() any { if (ea0 == nil) { return map[any]any{} }; return ea0 }(),
+				))
+			}
+		}()
+		return xaBeWasmRegAir(alTail(fns), alWrap((idx + 1)), mc1, userP)
 	}
 }
 
@@ -5875,30 +5901,31 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 		__th_7 := xaBeWasmMput("raw-lbls", map[any]any{}, __th_6)
 		__th_8 := xaBeWasmMput("f64-lbls", map[any]any{}, __th_7)
 		__th_9 := xaBeWasmMput("caps", caps, __th_8)
-		__th_10 := xaBeWasmMput("wasi", wasi, __th_9)
-		__th_11 := xaBeWasmMput("lib-p", libP, __th_10)
-		__th_12 := xaBeWasmMput("imports", nth(1, ei), __th_11)
-		__th_13 := xaBeWasmMput(
+		__th_10 := xaBeWasmMput("dm", dataMap, __th_9)
+		__th_11 := xaBeWasmMput("wasi", wasi, __th_10)
+		__th_12 := xaBeWasmMput("lib-p", libP, __th_11)
+		__th_13 := xaBeWasmMput("imports", nth(1, ei), __th_12)
+		__th_14 := xaBeWasmMput(
 			"types",
 			alPut(alPut(map[any]any{}, formatSexp(alCons([]any{126, 127, 127}, []any{126})), 0), formatSexp(alCons(nil, nil)), 1),
-			__th_12,
+			__th_13,
 		)
-		__th_14 := xaBeWasmMput("ntypes", 2, __th_13)
-		__th_15 := xaBeWasmMput(
+		__th_15 := xaBeWasmMput("ntypes", 2, __th_14)
+		__th_16 := xaBeWasmMput(
 			"typelist",
 			[]any{[]any{nil, nil}, []any{[]any{126, 127, 127}, []any{126}}},
-			__th_14,
+			__th_15,
 		)
-		__th_16 := xaBeWasmMput("flm-any", fnLblMap, __th_15)
-		__th_17 := xaBeWasmMput("wo", nth(8, td), __th_16)
-		__th_18 := xaBeWasmMput("mcu-nogc", mcuOk, __th_17)
-		__th_19 := xaBeWasmMput("compact-tc", ctcOk, __th_18)
-		__th_20 := xaBeWasmMput("wleaf-map", alTail(wlPr), __th_19)
-		__th_21 := xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_20)
+		__th_17 := xaBeWasmMput("flm-any", fnLblMap, __th_16)
+		__th_18 := xaBeWasmMput("wo", nth(8, td), __th_17)
+		__th_19 := xaBeWasmMput("mcu-nogc", mcuOk, __th_18)
+		__th_20 := xaBeWasmMput("compact-tc", ctcOk, __th_19)
+		__th_21 := xaBeWasmMput("wleaf-map", alTail(wlPr), __th_20)
+		__th_22 := xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_21)
 		return xaBeWasmMput(
 			"nursery",
 			func() any { if numberp(nurseryBytes) { return nurseryBytes }; return 4194304 }(),
-			__th_21,
+			__th_22,
 		)
 	}()
 	mc0b := func() any {

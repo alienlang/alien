@@ -767,12 +767,21 @@
     ((not (null (get gcs (car work)))) (xa-be-wasm-gc-close (cdr work) rev gcs))
     (t (xa-be-wasm-gc-close (xa-append-fast (xa-be-wasm-mg-list rev (car work)) (cdr work)) rev (put gcs (car work) t)))))
 
-;; Known functions outside the collecting set.
+;; Register `(entry ...)` aliases `aliases` with value `v` in map `m`.
+(def- xa-be-wasm-reg-entry-aliases (aliases v m)
+  (if (null aliases)
+    m
+    (xa-be-wasm-reg-entry-aliases (cdr aliases) v (put m (car aliases) v))))
+
+;; Known functions outside the collecting set (including `(entry ...)` aliases).
 (def xa-be-wasm-gc-complement (fns gcs m)
   (cond
     ((null fns) m)
     ((not (null (get gcs (xa-air-fn-name (car fns))))) (xa-be-wasm-gc-complement (cdr fns) gcs m))
-    (t (xa-be-wasm-gc-complement (cdr fns) gcs (put m (xa-air-fn-name (car fns)) t)))))
+    (t (let* ((f (car fns))
+              (m1 (xa-be-wasm-reg-entry-aliases (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil) t
+                    (put m (xa-air-fn-name f) t))))
+         (xa-be-wasm-gc-complement (cdr fns) gcs m1)))))
 
 ;; Inter-procedural no-collection set (name -> t) over all AIR functions of the module: a function is in it when no
 ;; path that returns to its caller can reach a safepoint (allocation, arena exit, closure or host call, or a call to
@@ -2411,17 +2420,25 @@
 ;;; 11. Module driver
 ;;; ============================================================================
 
-;; Register AIR callables, enabling native fixed multi-results only for user code.
+;; Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code.
 (def xa-be-wasm-reg-air (fns idx mc user-p)
   (if (null fns)
     (cons mc idx)
     (let* ((f (car fns))
+           (nm (xa-air-fn-name f))
            (rets (xa-air-fn-rets f))
            (var-p (xa-air-v-has-attr-p (xa-air-fn-attrs f) "var-results"))
            (rec (list idx (xa-be-wasm-ptypes (xa-air-fn-params f) nil) rets var-p
                       (and user-p (not var-p) (pairp (cdr rets)) (fx<= (xa-list-len rets) 8)
-                           (xa-be-wasm-native-rets-p (xa-air-fn-blocks f) 0 (xa-list-len rets))))))
-      (xa-be-wasm-reg-air (cdr fns) (fx+ idx 1) (put mc "fns" (put (get mc "fns") (xa-air-fn-name f) rec)) user-p))))
+                           (xa-be-wasm-native-rets-p (xa-air-fn-blocks f) 0 (xa-list-len rets)))))
+           (aliases (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil))
+           (fm (xa-be-wasm-reg-entry-aliases aliases rec (put (get mc "fns") nm rec)))
+           (mc1 (if (null aliases)
+                  (put mc "fns" fm)
+                  (let ((ea0 (get mc "entry-alias")))
+                    (put (put mc "fns" fm) "entry-alias"
+                      (xa-be-wasm-reg-entry-aliases aliases nm (if (null ea0) (map) ea0)))))))
+      (xa-be-wasm-reg-air (cdr fns) (fx+ idx 1) mc1 user-p))))
 
 ;; AIR parameter type names of a parameter list.
 (def xa-be-wasm-ptypes (ps acc)
@@ -2714,7 +2731,7 @@
          (nimp (nth 2 ei))
          (mc0 (->> (map)
                 (xa-be-wasm-mput "cmod" cmod1) (xa-be-wasm-mput "fns" (map)) (xa-be-wasm-mput "thunks" (map)) (xa-be-wasm-mput "thunk-ord" nil) (xa-be-wasm-mput "nthunk" 0)
-                (xa-be-wasm-mput "raw-lbls" (map)) (xa-be-wasm-mput "f64-lbls" (map)) (xa-be-wasm-mput "caps" caps)
+                (xa-be-wasm-mput "raw-lbls" (map)) (xa-be-wasm-mput "f64-lbls" (map)) (xa-be-wasm-mput "caps" caps) (xa-be-wasm-mput "dm" data-map)
                 (xa-be-wasm-mput "wasi" wasi) (xa-be-wasm-mput "lib-p" lib-p) (xa-be-wasm-mput "imports" (nth 1 ei))
                 (xa-be-wasm-mput "types" (put (put (map) (format-sexp (cons (list 126 127 127) (list 126))) 0)
                                (format-sexp (cons nil nil)) 1))
