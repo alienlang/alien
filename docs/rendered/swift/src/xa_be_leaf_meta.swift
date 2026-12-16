@@ -57,12 +57,12 @@ func xaBeLeafGmNopwP(_ text: Any?, _ p: Any?, _ b: Any?) -> Any? {
     }
 }
 
-/// True when words [p, b) are exactly an AArch64 alignment fill for position p: `align32` `nop` words, or
-/// `align8` / `align16` zero words. A zero-length gap is fill.
+/// True when words [p, b) are exactly an AArch64 alignment fill for position p: `align8`/`align16`/`align32`
+/// `nop` words. A zero-length gap is fill.
 func xaBeLeafGmA64FillP(_ text: Any?, _ p: Any?, _ b: Any?) -> Any? {
     return (p == b ||
-        (xaBeLeafGmUp(p, 32) == b && (xaBeLeafGmNopwP(text, p, b)) != nil) ||
-        ((xaBeLeafGmUp(p, 8) == b || xaBeLeafGmUp(p, 16) == b) && (xaBeLeafGmZerosP(text, p, b)) != nil))
+        ((xaBeLeafGmUp(p, 8) == b || xaBeLeafGmUp(p, 16) == b || xaBeLeafGmUp(p, 32) == b) &&
+            (xaBeLeafGmNopwP(text, p, b)) != nil))
 }
 
 /// Instruction boundaries of text from start up to b (ascending, start first), or nil unless the decode lands

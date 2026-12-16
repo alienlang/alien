@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -1907,7 +1907,7 @@ function xavA64CspDefSites(af: readonly unknown[]): ReadonlyMap<unknown, unknown
 // local
 function xavA64CspAnchorErr(af: readonly unknown[], v: readonly unknown[], ov: readonly unknown[], bound: ReadonlyMap<unknown, unknown>, sp: readonly unknown[], nm: string, ds: readonly unknown[], a: readonly unknown[], loc: string, hm: ReadonlyMap<unknown, unknown>, cm: ReadonlyMap<unknown, unknown>): string | null {
   if (al_truthy(xavA64CspDupAnchorP(a))) {
-    return xavA64CspDupAnchorErr(af, v, ov, nm, ds, a);
+    return xavA64CspDupAnchorErr(af, v, ov, nm, ds, a, hm);
   } else {
     return xavA64CspMainAnchorErr(af, v, ov, bound, sp, nm, ds, a, loc, hm, cm);
   }
@@ -1915,11 +1915,11 @@ function xavA64CspAnchorErr(af: readonly unknown[], v: readonly unknown[], ov: r
 
 /**
  * Diagnostic for a duplicate-range anchor `(dup J POS LOC)` of value `nm` at `(bid idx pos)`, or nil: index J lies in
- * a duplicate range of the value's AIR instruction, which is no call or identity copy, result position 0, and writes
- * register LOC.
+ * a duplicate range of the value's AIR instruction (or of the immediately following block terminator when `pi` is an
+ * `l.*.ovf`/`l.*.c` fused into it), which is no call or identity copy, result position 0, and writes register LOC.
  */
 // local
-function xavA64CspDupAnchorErr(af: readonly unknown[], v: readonly unknown[], ov: readonly unknown[], nm: string, ds: readonly unknown[], a: readonly unknown[]): string | null {
+function xavA64CspDupAnchorErr(af: readonly unknown[], v: readonly unknown[], ov: readonly unknown[], nm: string, ds: readonly unknown[], a: readonly unknown[], hm: ReadonlyMap<unknown, unknown>): string | null {
   const j = nth(1n, a);
   const ow = (((j >= 0n) && (j < al_len(v))) ? al_at(ov, j) : null);
   const pi = xavA64CspAirIns(af, nth(0n, ds), nth(1n, ds));
@@ -1927,7 +1927,12 @@ function xavA64CspDupAnchorErr(af: readonly unknown[], v: readonly unknown[], ov
   if ((!(vecp(ow) &&
     al_equal(al_at(ow, 2n), "dup") &&
     (al_at(ow, 0n) === nth(0n, ds)) &&
-    (al_at(ow, 1n) === nth(1n, ds))))) {
+    ((al_at(ow, 1n) === nth(1n, ds)) ||
+      (pairp(pi) &&
+        al_truthy(member(nth(1n, pi), ["l.add.ovf", "l.sub.ovf", "l.mul.ovf", "l.add.c", "l.sub.c"])) &&
+        (al_at(ow, 1n) === al_wrap((nth(1n, ds) + 1n))) &&
+        (al_at(ow, 1n) === al_len(al_at(al_at(al_at(af, 10n), nth(0n, ds)), 6n))) &&
+        al_truthy(xavA64CspFusedIntoP(hm, v, nth(0n, ds), nth(1n, ds), al_at(ow, 1n)))))))) {
     return ("duplicate def anchor of " + nm + " lies outside the duplicates of its AIR instruction");
   } else if (((pi === null) ||
     al_truthy(xavA64CspCallOpP(nth(1n, pi))) ||
@@ -2747,22 +2752,43 @@ function xavA64CspRawRoots(af: readonly unknown[], cm: ReadonlyMap<unknown, unkn
   }), new Map(), cm);
 }
 
-/** Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or `'skip` for non-scalar constants. */
+/**
+ * Group scalar constant values in `consts` (`nm -> fixnum-word`) by exact machine word `cw -> ((v . root) ...)`
+ * so CSE-shared identical `h.const` registers (`nil`, `t`, fixnum) match equivalent constant `l.select` arms.
+ */
 // local
-function xavA64CspLselArmSpecs(arg: unknown, eqv: ReadonlyMap<unknown, unknown>, consts: ReadonlyMap<unknown, unknown>): unknown {
+function xavA64CspConstGroups(consts: ReadonlyMap<unknown, unknown>, eqv: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  return al_map_fold(((m: ReadonlyMap<unknown, unknown>, nm: string, cw: any): ReadonlyMap<unknown, unknown> => {
+    if (al_truthy(fixnump(cw))) {
+      const it = cons(sym("v"), xavA64CspRoot(eqv, nm, 16n));
+      const cur = al_map_get_or(m, cw, null);
+      if (al_truthy(member(it, cur))) {
+        return m;
+      } else {
+        return mapPut(m, cw, cons(it, cur));
+      }
+    } else {
+      return m;
+    }
+  }), new Map(), consts);
+}
+
+/** Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or nil for non-scalar constants. */
+// local
+function xavA64CspLselArmSpecs(arg: unknown, eqv: ReadonlyMap<unknown, unknown>, consts: ReadonlyMap<unknown, unknown>, cgrp: ReadonlyMap<unknown, unknown>): readonly unknown[] {
   if ((arg === null)) {
-    return [cons(sym("k"), 7n)];
+    return cons(cons(sym("k"), 7n), al_map_get_or(cgrp, 7n, null));
   } else if (al_eq(arg, true)) {
-    return [cons(sym("k"), 15n)];
+    return cons(cons(sym("k"), 15n), al_map_get_or(cgrp, 15n, null));
   } else if (symbolp(arg)) {
     const v = xavA64CspAtom(arg);
     const r = xavA64CspRoot(eqv, v, 16n);
     if (consts.has(v)) {
       const cw = (consts.get(v) ?? null);
       if (al_truthy(fixnump(cw))) {
-        return [cons(sym("v"), r), cons(sym("k"), cw)];
+        return cons(cons(sym("k"), cw), al_map_get_or(cgrp, cw, [cons(sym("v"), r)]));
       } else {
-        return sym("skip");
+        return null;
       }
     } else {
       return [cons(sym("v"), r)];
@@ -2772,15 +2798,17 @@ function xavA64CspLselArmSpecs(arg: unknown, eqv: ReadonlyMap<unknown, unknown>,
     al_truthy(fixnump(nth(1n, arg))) &&
     (nth(1n, arg) >= -35184372088832n) &&
     (nth(1n, arg) <= 35184372088831n))) {
-    return [cons(sym("k"), al_wrap((nth(1n, arg) << 3n)))];
+    const cw = al_wrap((nth(1n, arg) << 3n));
+    return cons(cons(sym("k"), cw), al_map_get_or(cgrp, cw, null));
   } else {
-    return sym("skip");
+    return null;
   }
 }
 
 /** Map `root -> arm-specs` for heap-pointer `val`-typed `l.select` instructions in `af` with trackable arm operands. */
 // local
 function xavA64CspLselMap(af: readonly unknown[], eqv: ReadonlyMap<unknown, unknown>, gcs: ReadonlyMap<unknown, unknown>, consts: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  const cgrp = xavA64CspConstGroups(consts, eqv);
   return xavListFold(
     ((m: ReadonlyMap<unknown, unknown>, b: any): ReadonlyMap<unknown, unknown> => {
       return xavListFold(
@@ -2795,9 +2823,9 @@ function xavA64CspLselMap(af: readonly unknown[], eqv: ReadonlyMap<unknown, unkn
             if ((!(al_truthy(member(al_map_get_or(gcs, rt, null), [true, sym("tag0")]))))) {
               return m2;
             } else {
-              const s1 = xavA64CspLselArmSpecs(nth(1n, args), eqv, consts);
-              const s2 = xavA64CspLselArmSpecs(nth(2n, args), eqv, consts);
-              if ((al_eq(s1, sym("skip")) || al_eq(s2, sym("skip")))) {
+              const s1 = xavA64CspLselArmSpecs(nth(1n, args), eqv, consts, cgrp);
+              const s2 = xavA64CspLselArmSpecs(nth(2n, args), eqv, consts, cgrp);
+              if (((s1 === null) || (s2 === null))) {
                 return m2;
               } else {
                 return mapPut(m2, rt, append(s1, s2));

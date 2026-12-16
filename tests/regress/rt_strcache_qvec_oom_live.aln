@@ -1,0 +1,145 @@
+;; regress: modes=o1,noa64
+;; Live regression pins for: (1) wide (>2048-element) unstaged quoted vectors at -O2 on x86-64 and AArch64 requiring
+;; `rt_rem_slot` alongside `rt_w2p_alloc_vec_nil`, (2) `rt_str_cache_ensure` tight-VA fallback for `number-to-string`
+;; (0..99) and 1-byte string ops (`string-ref`, `substring`, `sub`) without fatal OOM, (3) `string-join` with a 1-byte
+;; separator on long (>1024 B) and GC64K nursery-full paths, and (4) `bytes-byte` inside a no-heap-regs 7-int-param
+;; caller under exhausted VA exiting cleanly with OOM (rc 1) instead of SIGSEGV (rc 139).
+
+;; Discover `qemu-aarch64` or `qemu-aarch64-static` in PATH, returning "" when absent.
+(def- qv-qemu () -> str !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 || command -v qemu-aarch64-static") ""))
+         (o (cadr r)))
+    (if (and (fx= (car r) 0) (fx> (len o) 1)) (sub o 0 (fx- (len o) 1)) "")))
+
+;; Drop one trailing newline from `s`.
+(def- qv-trim ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (at s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s))
+
+;; Build a space-separated decimal list `0 1 ... (n-1)` for a wide quoted vector literal.
+(def- qv-iota-str ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (qv-iota-str (fx+ i 1) n (cons (str i) acc))))
+
+;; Compile `src-path` to `bp` with `extra` flags; return "" on success or compiler output on failure.
+(def- qv-build ((src-path str) (bp str) (extra (list str))) -> str !exec
+  (let ((r (sys-exec (append (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache")
+                       (append extra (list "--file" src-path "--bin" bp))) "")))
+    (if (fx= (car r) 0) "" (cat (cadr r) (nth 2 r)))))
+
+;; Verify a 2100-element flat quoted vector compiles at -O2 and runs with exact length and elements.
+(def- qv-check-wide ((dir str) (tag str) (extra (list str)) (runner (list str))) -> bool (!io !fs !exec)
+  (let* ((fp (cat dir "/" tag ".aln"))
+         (bp (cat dir "/" tag ".bin"))
+         (src (cat "(def main () -> (list i64) (let ((v '#(" (qv-iota-str 0 2100 nil)
+                   "))) (list (vec-len v) (vec-ref v 0) (vec-ref v 1050) (vec-ref v 2099))))\n"))
+         (_w (write-file fp src))
+         (e (qv-build fp bp extra)))
+    (if (fx> (len e) 0)
+      (progn (print-err (cat "qv-check-wide build failed " tag ": " e)) nil)
+      (let* ((cmd (append runner (list bp "--call" "main")))
+             (r (sys-exec cmd "")))
+        (if (and (fx= (car r) 0) (equal (qv-trim (cadr r)) "(2100 0 1050 2099)"))
+          t
+          (progn (print-err (cat "qv-check-wide run failed " tag ": " (cadr r) (nth 2 r))) nil))))))
+
+;; Shared VA-exhaustion prefix mapping `p16m`, `p1m`, `p64k`, and `p4k` files inside `dir`.
+(def- qv-eat-va-prefix ((dir str)) -> str
+  (cat "(def- eat-fd ((fd i64) (sz i64) (n i64) (acc (list i64))) -> (list i64) (!fs !try)\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let ((r (xa-try (lambda () (fd-mmap-ro fd sz 0)))))\n"
+       "      (if (and (eq (vec-ref r 0) 'ok) (fx>= (vec-ref r 1) 0))\n"
+       "        (eat-fd fd sz (fx- n 1) (cons (vec-ref r 1) acc))\n"
+       "        acc))))\n"
+       "(def- pad ((nm str)) -> i64 !fs (fd-open (cat \"" dir "/\" nm) 0 0))\n"))
+
+;; Source exercising 0..99 formatting, 1-byte string extraction, and 1-byte `string-join` under exhausted VA.
+(def- qv-strcache-src ((dir str)) -> str
+  (cat (qv-eat-va-prefix dir)
+       "(def- rep-s ((s str) (n i64) (acc str)) -> str\n"
+       "  (if (fx<= n 0) acc (rep-s (cat s s) (fxshr n 1) (if (fx= (fxand n 1) 1) (cat acc s) acc))))\n"
+       "(def main () -> (list str) (!fs !try)\n"
+       "  (let* ((chunk (rep-s \"x\" 600 \"\"))\n"
+       "         (m0 (eat-fd (pad \"p16m\") 16777216 20 nil))\n"
+       "         (m1 (eat-fd (pad \"p1m\") 1048576 20 nil))\n"
+       "         (m2 (eat-fd (pad \"p64k\") 65536 20 nil))\n"
+       "         (m3 (eat-fd (pad \"p4k\") 4096 20 nil))\n"
+       "         (n0 (number-to-string 0))\n"
+       "         (n27 (number-to-string 27))\n"
+       "         (n99 (number-to-string 99))\n"
+       "         (b1 (string-ref \"AZ!\" 1))\n"
+       "         (b2 (substring \"hello\" 4 5))\n"
+       "         (b3 (sub \"ABC\" 0 1))\n"
+       "         (j1 (string-join (list chunk chunk chunk) \",\"))\n"
+       "         (ok-j (if (and (fx= (len j1) 1802) (fx= (byte j1 600) 44) (fx= (byte j1 1201) 44)) \"jok\" \"jbad\")))\n"
+       "    (list n0 n27 n99 b1 b2 b3 ok-j)))\n"))
+
+;; Source exercising `bytes-byte` inside a `def-` no-heap-regs 7-int-param caller under exhausted VA.
+(def- qv-nhr-bb-src ((dir str)) -> str
+  (cat (qv-eat-va-prefix dir)
+       "(def- nhr-bb ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64\n"
+       "  (if (fx<= g 0)\n"
+       "    (let ((s (bytes-byte a)))\n"
+       "      (fx+ (byte s 0) (fx+ b (fx+ c (fx+ d (fx+ e f))))))\n"
+       "    (nhr-bb (fx+ a 1) (fx+ b 2) (fx+ c 3) (fx+ d 4) (fx+ e 5) (fx+ f 6) (fx- g 1))))\n"
+       "(def main () -> i64 (!fs !try)\n"
+       "  (let* ((m0 (eat-fd (pad \"p16m\") 16777216 20 nil))\n"
+       "         (m1 (eat-fd (pad \"p1m\") 1048576 20 nil))\n"
+       "         (m2 (eat-fd (pad \"p64k\") 65536 20 nil))\n"
+       "         (m3 (eat-fd (pad \"p4k\") 4096 20 nil))\n"
+       "         (k (fxand (len m0) 3)))\n"
+       "    (nhr-bb (fx+ 64 k) (fx+ 11 k) (fx+ 22 k) (fx+ 33 k) (fx+ 44 k) (fx+ 55 k) 1)))\n"))
+
+;; Run the tight-VA string-cache fallback binary under `ulimit -v 140000` with `--gc-size 65536`.
+(def- qv-check-strcache ((dir str) (tag str) (extra (list str))) -> bool (!io !fs !exec)
+  (let* ((fp (cat dir "/" tag ".aln"))
+         (bp (cat dir "/" tag ".bin"))
+         (_w (write-file fp (qv-strcache-src dir)))
+         (e (qv-build fp bp extra)))
+    (if (fx> (len e) 0)
+      (progn (print-err (cat "qv-check-strcache build failed " tag ": " e)) nil)
+      (let* ((cmd "ulimit -v 140000 && ALIEN_OLD_VA_CAP=0 exec \"$1\" --gc-size 65536 --call main")
+             (r (sys-exec (list "/usr/bin/timeout" "60" "/bin/sh" "-c" cmd "_" bp) ""))
+             (want "(\"0\" \"27\" \"99\" \"Z\" \"o\" \"A\" \"jok\")"))
+        (if (and (fx= (car r) 0) (equal (qv-trim (cadr r)) want))
+          t
+          (progn
+            (print-err (cat "qv-check-strcache run failed " tag ": rc=" (str (car r))
+                            " out=" (cadr r) " err=" (nth 2 r)))
+            nil))))))
+
+;; Verify `bytes-byte` in a no-heap-regs 7-int-param caller exits cleanly with rc 1 + "Out of memory" (not SIGSEGV).
+(def- qv-check-nhr-bb ((dir str) (tag str) (extra (list str))) -> bool (!io !fs !exec)
+  (let* ((fp (cat dir "/" tag ".aln"))
+         (bp (cat dir "/" tag ".bin"))
+         (_w (write-file fp (qv-nhr-bb-src dir)))
+         (e (qv-build fp bp extra)))
+    (if (fx> (len e) 0)
+      (progn (print-err (cat "qv-check-nhr-bb build failed " tag ": " e)) nil)
+      (let* ((cmd "ulimit -v 140000 && ALIEN_OLD_VA_CAP=0 exec \"$1\" --gc-size 65536 --call main")
+             (r (sys-exec (list "/usr/bin/timeout" "60" "/bin/sh" "-c" cmd "_" bp) ""))
+             (rc (car r))
+             (err (nth 2 r)))
+        (if (and (fx= rc 1) (fx>= (string-find err "Out of memory" 0) 0))
+          t
+          (progn
+            (print-err (cat "qv-check-nhr-bb run failed " tag ": rc=" (str rc) " out=" (cadr r) " err=" err))
+            nil))))))
+
+;; Entry point verifying wide quoted vectors, tight-VA string-cache fallbacks, and NHR `bytes-byte` OOM safety.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((dir (cat "/tmp/alien_rt_sq_live_" (str (sys-time-ns))))
+         (_mk (sys-mkdir dir))
+         (_p (sys-exec (list "/bin/sh" "-c"
+                         "cd \"$1\" && head -c 16777216 /dev/zero > p16m && head -c 1048576 /dev/zero > p1m && head -c 65536 /dev/zero > p64k && head -c 4096 /dev/zero > p4k"
+                         "_" dir) ""))
+         (q (qv-qemu))
+         (_sk (if (fx> (len q) 0) t (print-err "[SKIP] rt_strcache_qvec_oom_live AArch64 tier: qemu-aarch64 not found")))
+         (w-x64 (qv-check-wide dir "w_x64" (list "-O2") nil))
+         (w-a64 (if (fx> (len q) 0) (qv-check-wide dir "w_a64" (list "-O2" "--target" "aarch64-linux") (list q)) t))
+         (s-o1 (qv-check-strcache dir "sc_o1" (list "-O1")))
+         (s-o2 (qv-check-strcache dir "sc_o2" (list "-O2")))
+         (n-o1 (qv-check-nhr-bb dir "nhr_o1" (list "-O1")))
+         (n-o2 (qv-check-nhr-bb dir "nhr_o2" (list "-O2")))
+         (_rm (sys-exec (list "rm" "-rf" dir) "")))
+    (list w-x64 w-a64 s-o1 s-o2 n-o1 n-o2)))

@@ -6496,10 +6496,14 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         al_list(
           "xfn_nilm_pos_2",
           int64_t{0},
-          int64_t{0},
+          int64_t{16},
           true,
           al_list(
             al_list(int64_t{0}, "xfn_nilm_pos_2"),
+            al_list(int64_t{18}, int64_t{5}),
+            al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+            al_list(int64_t{20}, int64_t{0}),
+            al_list(int64_t{12}, int64_t{4}, int64_t{8}),
             al_list(int64_t{1}, int64_t{0}, int64_t{2}),
             al_list(int64_t{36}, int64_t{7}, int64_t{3}),
             al_list(int64_t{4}, int64_t{6}, int64_t{7}),
@@ -6522,6 +6526,8 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             al_list(int64_t{11}, int64_t{7}, int64_t{2}),
             al_list(int64_t{1}, int64_t{6}, int64_t{0}),
             al_list(int64_t{9}, "rt_b_string_ref"),
+            al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+            al_list(int64_t{19}, int64_t{5}),
             al_list(int64_t{21})
           )
         )

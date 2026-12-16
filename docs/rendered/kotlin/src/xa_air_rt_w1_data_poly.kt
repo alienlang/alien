@@ -2641,6 +2641,66 @@ private fun xaAirRtW1dPolyPart04a(): Any? {
                         "let",
                         listOf(listOf("tbl", "i64", listOf("call", "rt_str_cache_ensure"))),
                         listOf(
+                            "if",
+                            listOf("==", "tbl", 0L),
+                            listOf(
+                                "let",
+                                listOf(listOf("s", "val", listOf("call", "rt_str_alloc", 1L))),
+                                listOf(
+                                    "store",
+                                    "i8",
+                                    listOf("i64->ptr", listOf("-", listOf("val->i64", "s"), 2L)),
+                                    16L,
+                                    listOf("trunc", "i8", "b")
+                                ),
+                                listOf("ret", "s")
+                            )
+                        ),
+                        listOf(
+                            "ret",
+                            listOf(
+                                "i64->val",
+                                listOf("or", listOf("+", listOf("+", "tbl", 2400L), listOf("*", "b", 24L)), 2L)
+                            )
+                        )
+                    )
+                )
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_w1d_byte_str_init_ng",
+            listOf(listOf("b", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "impl",
+                listOf(
+                    "wasm32",
+                    listOf(
+                        "ret",
+                        listOf(
+                            "i64->val",
+                            listOf(
+                                "or",
+                                listOf("+", listOf("val->i64", listOf("data", "rt_d_byte_strs")), listOf("*", "b", 24L)),
+                                2L
+                            )
+                        )
+                    )
+                ),
+                listOf(
+                    "portable",
+                    listOf(
+                        "let",
+                        listOf(listOf("tbl", "i64", listOf("call", "rt_str_cache_ensure"))),
+                        listOf(
+                            "if",
+                            listOf("==", "tbl", 0L),
+                            listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret", listOf(null)))
+                        ),
+                        listOf(
                             "ret",
                             listOf(
                                 "i64->val",
@@ -4552,11 +4612,6 @@ private fun xaAirRtW1dJoinDriver(nm: Any?, params: Any?, binds: Any?, preForms: 
 // Part 9 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 // `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 private fun xaAirRtW1dPolyPart09(): Any? {
-    val sep1Let = listOf(
-        "let",
-        listOf(listOf("sep1", "val", listOf("call", "rt_w1d_byte_str_init_get", "sepb"))),
-        "__tc__"
-    )
     return listOf(
         xaAirRtPalFfiSub(
             listOf(
@@ -4636,31 +4691,31 @@ private fun xaAirRtW1dPolyPart09(): Any? {
         ),
         xaAirRtW1dJoinDriver(
             "rt_w1d_join_sep1",
-            listOf(listOf("lst", "val"), listOf("sepb", "i64")),
-            listOf(listOf("lw", "i64", listOf("val->i64", "lst"))),
+            listOf(listOf("lst", "val"), listOf("sep", "val"), listOf("sepb", "i64")),
+            listOf(
+                listOf("lw", "i64", listOf("val->i64", "lst")),
+                listOf("wsep", "i64", listOf("val->i64", "sep"))
+            ),
             null,
             -1L,
             listOf("+", listOf("+", "tot", "elen"), 1L),
             "u>",
             null,
-            xaAirRtPalFfiSub(
-                sep1Let,
-                listOf(listOf("__tc__", "tailcall", "rt_w1d_string_join_slow", listOf("i64->val", "lw"), "sep1", "tot"))
+            listOf(
+                "tailcall",
+                "rt_w1d_string_join_slow",
+                listOf("i64->val", "lw"),
+                listOf("i64->val", "wsep"),
+                "tot"
             ),
             listOf("or", listOf("!=", "big", 0L), listOf("u>", "tot", 1024L)),
-            xaAirRtPalFfiSub(
-                sep1Let,
-                listOf(
-                    listOf(
-                        "__tc__",
-                        "tailcall",
-                        "rt_w1d_join_copy_long",
-                        "cur",
-                        listOf("i64->val", "lw"),
-                        "sep1",
-                        1L
-                    )
-                )
+            listOf(
+                "tailcall",
+                "rt_w1d_join_copy_long",
+                "cur",
+                listOf("i64->val", "lw"),
+                listOf("i64->val", "wsep"),
+                1L
             ),
             listOf("tailcall", "rt_w1d_join_fill_sep1", "cur", "lw", "sepb")
         ),
@@ -4771,6 +4826,7 @@ private fun xaAirRtW1dPolyPart09(): Any? {
                             "tailcall",
                             "rt_w1d_join_sep1",
                             "lst",
+                            "sep",
                             listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "wsep"), 14L))
                         )
                     ),

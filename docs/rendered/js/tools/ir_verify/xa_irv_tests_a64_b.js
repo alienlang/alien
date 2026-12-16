@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 63 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 68 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7730,107 +7730,591 @@ function xavA64GfpRunReal(comp, td, rtA) {
 }
 
 /**
+ * Build an A-CSP dump exercising chained `l.select` with CSE-shared `h.const t`/`h.const nil` registers (`mode`: `'ok`,
+ * `'wrong-const`, or `'wrong-outer`).
+ */
+// local
+/** @param {string} fname @param {string} mode @returns {readonly unknown[]} */
+function xavA64CspLselCseDump(fname, mode) {
+  return [
+    sym("xa-air-a64-mir-dump-v2"),
+    "a64-lsel-cse",
+    null,
+    [
+      sym("air-module"),
+      sym("m"),
+      [
+        sym("func"),
+        stringToSymbol(fname),
+        [[sym("a"), sym("val")], [sym("x"), sym("i64")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs")],
+        [
+          sym("block"),
+          sym("entry"),
+          [[sym("a"), sym("val")], [sym("x"), sym("i64")]],
+          [sym("="), [sym("vt1"), sym("val")], [sym("h.const"), true]],
+          [sym("="), [sym("vn1"), sym("val")], [sym("h.const"), null]],
+          [sym("="), [sym("vz"), sym("val")], [sym("h.const"), [sym("i"), 0n]]],
+          [sym("="), [sym("vt2"), sym("val")], [sym("h.const"), true]],
+          [sym("="), [sym("vn2"), sym("val")], [sym("h.const"), null]],
+          [sym("="), [sym("c1"), sym("b1")], [sym("l.eq"), sym("x"), [sym("i"), 8n]]],
+          [sym("="), [sym("s1"), sym("val")], [sym("l.select"), sym("c1"), sym("vt1"), sym("vn2")]],
+          [sym("="), [sym("c2"), sym("b1")], [sym("l.eq"), sym("x"), [sym("i"), 16n]]],
+          [sym("="), [sym("s2"), sym("val")], [sym("l.select"), sym("c2"), sym("vt2"), sym("vn2")]],
+          [sym("="), [sym("c3"), sym("b1")], [sym("l.eq"), sym("x"), [sym("i"), 24n]]],
+          [sym("="), [sym("s3"), sym("val")], [sym("l.select"), sym("c3"), sym("s1"), sym("s2")]],
+          [sym("ret"), sym("s3")]
+        ]
+      ]
+    ],
+    [
+      [
+        fname,
+        0n,
+        0n,
+        null,
+        [
+          [sym("lbl"), fname],
+          [sym("adr-ldr-x"), 2n, "rt_val_t"],
+          [sym("movz"), 4n, 7n, 0n],
+          [sym("movz"), 5n, 0n, 0n],
+          [sym("cmp-i"), 1n, 8n],
+          (
+            al_eq(mode, sym("wrong-const"))
+              ? [sym("csel"), 0n, 2n, 5n, "eq"]
+              : [sym("csel"), 0n, 2n, 4n, "eq"]
+          ),
+          [sym("cmp-i"), 1n, 16n],
+          (
+            al_eq(mode, sym("wrong-const"))
+              ? [sym("csel"), 3n, 2n, 5n, "eq"]
+              : [sym("csel"), 3n, 2n, 4n, "eq"]
+          ),
+          [sym("cmp-i"), 1n, 24n],
+          (
+            al_eq(mode, sym("wrong-outer"))
+              ? [sym("csel"), 0n, 0n, 2n, "eq"]
+              : [sym("csel"), 0n, 0n, 3n, "eq"]
+          ),
+          [sym("cmp-i"), 0n, 7n],
+          [sym("ret")]
+        ],
+        null,
+        [
+          sym("ev"),
+          1n,
+          [
+            sym("csp-v1"),
+            0n,
+            -1n,
+            [
+              sym("imap"),
+              [sym("fn"), fname],
+              [0n, 0n, sym("main"), 1n, 2n],
+              [0n, 1n, sym("main"), 2n, 3n],
+              [0n, 2n, sym("main"), 3n, 4n],
+              [0n, 3n, sym("main"), 4n, 4n],
+              [0n, 4n, sym("main"), 4n, 4n],
+              [0n, 5n, sym("main"), 4n, 5n],
+              [0n, 6n, sym("main"), 5n, 6n],
+              [0n, 7n, sym("main"), 6n, 7n],
+              [0n, 8n, sym("main"), 7n, 8n],
+              [0n, 9n, sym("main"), 8n, 9n],
+              [0n, 10n, sym("main"), 9n, 10n],
+              [0n, 11n, sym("main"), 10n, 12n]
+            ],
+            [
+              sym("def"),
+              ["vt1", [[sym("main"), 1n, 0n]], "x2"],
+              ["vn1", [[sym("main"), 2n, 0n]], "x4"],
+              ["vz", [[sym("main"), 3n, 0n]], "x5"],
+              ["s1", [[sym("main"), 5n, 0n]], "x0"],
+              ["s2", [[sym("main"), 7n, 0n]], "x3"],
+              ["s3", [[sym("main"), 9n, 0n]], "x0"]
+            ],
+            [sym("use")],
+            [sym("calls")]
+          ],
+          [sym("air-fn"), fname],
+          [
+            sym("tier2-v1"),
+            [sym("sig"), [sym("params"), sym("val"), sym("i64")], [sym("rets"), sym("val")], sym("legacy")],
+            [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("i64"), sym("gpr"), 1n]],
+            0n,
+            0n,
+            [sym("entry-copy"), 0n, 0n],
+            [sym("calls")]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/**
+ * Build an A-CSP dump exercising a `dup` anchor on a fused `l.mul.ovf`+`br` terminator (`mode`: `'ok`, `'non-ovf`,
+ * or `'unfused`).
+ */
+// local
+/** @param {string} fname @param {string} mode @returns {readonly unknown[]} */
+function xavA64CspOvfDupDump(fname, mode) {
+  const airOp = (al_eq(mode, sym("non-ovf")) ? sym("l.add") : sym("l.mul.ovf"));
+  const unf = al_eq(mode, sym("unfused"));
+  const s0 = (al_eq(mode, sym("unfused")) ? 15n : 12n);
+  return [
+    sym("xa-air-a64-mir-dump-v2"),
+    "a64-ovf-dup",
+    null,
+    [
+      sym("air-module"),
+      sym("m"),
+      [
+        sym("func"),
+        stringToSymbol(fname),
+        [[sym("a"), sym("val")], [sym("x"), sym("i64")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs")],
+        [
+          sym("block"),
+          sym("entry"),
+          [[sym("a"), sym("val")], [sym("x"), sym("i64")]],
+          (
+            al_eq(mode, sym("non-ovf"))
+              ? [sym("="), [sym("m"), sym("i64")], [sym("l.add"), sym("x"), [sym("i"), 8n]]]
+              : [sym("="), [[sym("m"), sym("i64")], [sym("ov"), sym("b1")]], [airOp, sym("x"), [sym("i"), 8n]]]
+          ),
+          (
+            al_eq(mode, sym("non-ovf"))
+              ? [sym("jump"), sym("b2")]
+              : [sym("br"), sym("ov"), sym("b1"), sym("b2")]
+          )
+        ],
+        [sym("block"), sym("b1"), null, [sym("attrs"), sym("cold")], [sym("ret"), sym("a")]],
+        [
+          sym("block"),
+          sym("b2"),
+          null,
+          [sym("attrs"), sym("cold")],
+          [
+            sym("="),
+            [sym("r"), sym("val")],
+            [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("a"), sym("a")]
+          ],
+          [sym("="), [sym("sh"), sym("i64")], [sym("l.sub"), sym("m"), [sym("i"), 8n]]],
+          [
+            sym("="),
+            [sym("fv"), sym("val")],
+            [sym("l.fix.word"), sym("sh")],
+            [sym("attr"), sym("tag0"), true]
+          ],
+          [sym("ret"), sym("fv")]
+        ]
+      ]
+    ],
+    [
+      [
+        fname,
+        2n,
+        48n,
+        true,
+        [
+          [sym("lbl"), fname],
+          [sym("ubfm"), 16n, 1n, 61n, 60n],
+          [sym("cmp-r-asr"), 1n, 16n, 3n],
+          [sym("mov-rr"), 8n, 16n],
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("sub-i"), 31n, 31n, 48n],
+          [sym("movz"), 16n, 2n, 0n],
+          [sym("stp-off"), 19n, 16n, 29n, -2n],
+          [sym("movz"), 16n, 7n, 0n],
+          [sym("stur-x"), 16n, 29n, -24n],
+          [sym("b"), ".Lb2"],
+          [sym("lbl"), ".Lm"],
+          [sym("ubfm"), 16n, 1n, 61n, 60n],
+          [sym("cmp-r-asr"), 1n, 16n, 3n],
+          [sym("mov-rr"), 8n, 16n],
+          [sym("bcond"), "ne", ".Lb1"],
+          [sym("lbl"), ".Lb2"],
+          [sym("stur-x"), 8n, 29n, -32n],
+          [sym("stur-x"), 0n, 29n, -24n],
+          [sym("mov-rr"), 1n, 0n],
+          [sym("bl"), "rt_b_cons"],
+          [sym("ldur-x"), 8n, 29n, -32n],
+          [sym("ldur-x"), 0n, 29n, -24n],
+          [sym("movz"), 16n, 7n, 0n],
+          [sym("stur-x"), 16n, 29n, -24n],
+          [sym("sub-i"), 0n, 8n, 8n],
+          [sym("ldur-x"), 19n, 29n, -16n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")],
+          [sym("lbl"), ".Lb1"],
+          [sym("ldur-x"), 19n, 29n, -16n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ],
+        null,
+        [
+          sym("ev"),
+          1n,
+          [
+            sym("csp-v1"),
+            2n,
+            10n,
+            append(
+              [sym("imap"), [sym("fn"), fname]],
+              (
+                al_truthy(unf)
+                  ? [[0n, 0n, [sym("dup"), 1n], 1n, 3n], [0n, 1n, [sym("dup"), 1n], 3n, 4n]]
+                  : [[0n, 1n, [sym("dup"), 1n], 1n, 4n]]
+              ),
+              [
+                [-1n, -1n, [sym("pro")], 4n, 12n],
+                [0n, 0n, sym("main"), 12n, s0],
+                [0n, 1n, sym("main"), s0, 17n],
+                [2n, 0n, sym("main"), 17n, 26n],
+                [2n, 1n, sym("main"), 26n, 27n],
+                [2n, 2n, sym("main"), 27n, 27n],
+                [2n, 3n, sym("main"), 27n, 31n],
+                [1n, 0n, sym("main"), 31n, 36n]
+              ]
+            ),
+            [
+              sym("def"),
+              [
+                "m",
+                [[sym("dup"), 3n, 0n, "x8"], [sym("main"), (al_truthy(unf) ? 13n : 15n), 0n]],
+                (al_truthy(unf) ? "x16" : "x8")
+              ],
+              ["r", [[sym("main"), 21n, 0n]], "x0"],
+              ["sh", [[sym("main"), 26n, 0n]], "x0"],
+              ["fv", [[sym("main"), -1n, 0n]], "=sh"]
+            ],
+            [sym("use")],
+            [sym("calls"), [21n, [sym("air"), 2n, 0n, sym("main")], 1n]],
+            [sym("site"), 21n, [sym("plan"), ["x0", sym("val"), -24n], ["x8", sym("raw"), -32n]]]
+          ],
+          [sym("air-fn"), fname],
+          [
+            sym("tier2-v1"),
+            [sym("sig"), [sym("params"), sym("val"), sym("i64")], [sym("rets"), sym("val")], sym("legacy")],
+            [sym("layout"), [0n, sym("val"), sym("gpr"), 0n], [1n, sym("i64"), sym("gpr"), 1n]],
+            0n,
+            0n,
+            [sym("entry-copy"), 0n, 0n],
+            [sym("calls")]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/**
+ * Build an A-CSP dump for fused `l.shl`+`l.add` spilling its result to a raw slot before `l.fix.word (attr tag0 t)`
+ * spills it into a GC slot across a cold call (`good-p` anchors `sum`; `nil` mis-anchors the fused shift `sh`).
+ */
+// local
+/** @param {string} fname @param {boolean} goodP @returns {readonly unknown[]} */
+function xavA64CspFusedSpillDump(fname, goodP) {
+  return [
+    sym("xa-air-a64-mir-dump-v2"),
+    "a64-fused-spill",
+    null,
+    [
+      sym("air-module"),
+      sym("m"),
+      [
+        sym("func"),
+        stringToSymbol(fname),
+        [[sym("x"), sym("i64")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs")],
+        [
+          sym("block"),
+          sym("entry"),
+          [[sym("x"), sym("i64")]],
+          [sym("="), [sym("bv"), sym("val")], [sym("h.const"), [sym("i"), 2n]]],
+          [sym("="), [sym("b"), sym("i64")], [sym("l.val.bits"), sym("bv")]],
+          [sym("jump"), sym("b0"), [sym("i"), 0n]]
+        ],
+        [
+          sym("block"),
+          sym("b0"),
+          [[sym("k"), sym("i64")]],
+          [sym("="), [sym("sh"), sym("i64")], [sym("l.shl"), sym("k"), [sym("i"), 2n]]],
+          [sym("="), [sym("sum"), sym("i64")], [sym("l.add"), sym("b"), sym("sh")]],
+          [sym("="), [sym("k2"), sym("i64")], [sym("l.add"), sym("k"), [sym("i"), 8n]]],
+          [sym("="), [sym("done"), sym("b1")], [sym("l.eq"), sym("x"), [sym("i"), 0n]]],
+          [sym("br"), sym("done"), sym("b1"), [sym("b0"), sym("k2")]]
+        ],
+        [
+          sym("block"),
+          sym("b1"),
+          null,
+          [sym("attrs"), sym("cold")],
+          [
+            sym("="),
+            [sym("fv"), sym("val")],
+            [sym("l.fix.word"), sym("sum")],
+            [sym("attr"), sym("tag0"), true]
+          ],
+          [
+            sym("="),
+            [sym("r"), sym("val")],
+            [sym("call.rt"), [sym("sym"), sym("rt_b_cons")], sym("fv"), sym("fv")]
+          ],
+          [sym("ret"), sym("fv")]
+        ]
+      ]
+    ],
+    [
+      [
+        fname,
+        2n,
+        48n,
+        true,
+        [
+          [sym("lbl"), fname],
+          [sym("stp-pre"), 29n, 30n, 31n, -2n],
+          [sym("mov-rr"), 29n, 31n],
+          [sym("sub-i"), 31n, 31n, 48n],
+          [sym("movz"), 16n, 2n, 0n],
+          [sym("stp-off"), 19n, 16n, 29n, -2n],
+          [sym("movz"), 16n, 7n, 0n],
+          [sym("stur-x"), 16n, 29n, -24n],
+          [sym("movz"), 2n, 16n, 0n],
+          [sym("movz"), 3n, 0n, 0n],
+          [sym("lbl"), ".Lb0"],
+          [sym("add-r-lsl"), 16n, 2n, 3n, 2n],
+          [sym("stur-x"), 16n, 29n, -32n],
+          [sym("add-i"), 3n, 3n, 8n],
+          [sym("cbnz"), 0n, ".Lb0"],
+          [sym("lbl"), ".Lb1"],
+          [sym("ldur-x"), 1n, 29n, -32n],
+          [sym("stur-x"), 1n, 29n, -24n],
+          [sym("mov-rr"), 0n, 1n],
+          [sym("bl"), "rt_b_cons"],
+          [sym("ldur-x"), 1n, 29n, -24n],
+          [sym("movz"), 16n, 7n, 0n],
+          [sym("stur-x"), 16n, 29n, -24n],
+          [sym("mov-rr"), 0n, 1n],
+          [sym("ldur-x"), 19n, 29n, -16n],
+          [sym("mov-rr"), 31n, 29n],
+          [sym("ldp-post"), 29n, 30n, 31n, 2n],
+          [sym("ret")]
+        ],
+        null,
+        [
+          sym("ev"),
+          1n,
+          [
+            sym("csp-v1"),
+            2n,
+            7n,
+            [
+              sym("imap"),
+              [sym("fn"), fname],
+              [-1n, -1n, [sym("pro")], 1n, 8n],
+              [0n, 0n, sym("main"), 8n, 9n],
+              [0n, 1n, sym("main"), 9n, 9n],
+              [0n, 2n, sym("main"), 9n, 10n],
+              [1n, 0n, sym("main"), 10n, 13n],
+              [1n, 1n, sym("main"), 13n, 13n],
+              [1n, 2n, sym("main"), 13n, 14n],
+              [1n, 3n, sym("main"), 14n, 14n],
+              [1n, 4n, sym("main"), 14n, 15n],
+              [2n, 0n, sym("main"), 15n, 17n],
+              [2n, 1n, sym("main"), 17n, 23n],
+              [2n, 2n, sym("main"), 23n, 28n]
+            ],
+            [
+              sym("def"),
+              ["k", [[sym("main"), -2n, 0n]], "x3"],
+              ["bv", [[sym("main"), 8n, 0n]], "x2"],
+              ["b", [[sym("main"), -1n, 0n]], "=bv"],
+              [(al_truthy(goodP) ? "sum" : "sh"), [[sym("main"), 11n, 0n]], "x16"],
+              ["k2", [[sym("main"), 13n, 0n]], "x3"],
+              ["fv", [[sym("main"), 16n, 0n]], "x1"],
+              ["r", [[sym("main"), 19n, 0n]], "x0"]
+            ],
+            [sym("use")],
+            [sym("calls"), [19n, [sym("air"), 2n, 1n, sym("main")], 1n]],
+            [sym("site"), 19n, [sym("plan"), ["x1", sym("val"), -24n]]]
+          ],
+          [sym("air-fn"), fname],
+          [
+            sym("tier2-v1"),
+            [sym("sig"), [sym("params"), sym("i64")], [sym("rets"), sym("val")], sym("legacy")],
+            [sym("layout"), [0n, sym("i64"), sym("gpr"), 0n]],
+            0n,
+            0n,
+            [sym("entry-copy"), 0n, 0n],
+            [sym("calls")]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Positive fixtures for CSE-shared `l.select` constant chains, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion. */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64CspPosLselOvfCases() {
+  return [
+    ["a64-csp-pos-lsel-cse-const-chain", null, xavA64CspLselCseDump("xfn_lcse_p1", sym("ok"))],
+    ["a64-csp-pos-ovf-br-dup-anchor", null, xavA64CspOvfDupDump("xfn_ovfd_p1", sym("ok"))],
+    ["a64-csp-pos-fused-spill-tag0-gc-slot", null, xavA64CspFusedSpillDump("xfn_fsp_p1", true)]
+  ];
+}
+
+/** Negative fixtures sealing CSE-shared `l.select` constants, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion. */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64CspNegLselOvfCases() {
+  return [
+    [
+      "a64-csp-neg-lsel-cse-wrong-const",
+      null,
+      xavA64CspLselCseDump("xfn_lcse_n1", sym("wrong-const")),
+      "x0 read after a call clobbered it"
+    ],
+    [
+      "a64-csp-neg-lsel-cse-wrong-outer-op",
+      null,
+      xavA64CspLselCseDump("xfn_lcse_n2", sym("wrong-outer")),
+      "x0 read after a call clobbered it"
+    ],
+    [
+      "a64-csp-neg-non-ovf-term-dup-anchor",
+      null,
+      xavA64CspOvfDupDump("xfn_ovfd_n1", sym("non-ovf")),
+      "duplicate def anchor of m lies outside the duplicates of its AIR instruction"
+    ],
+    [
+      "a64-csp-neg-unfused-ovf-term-dup-anchor",
+      null,
+      xavA64CspOvfDupDump("xfn_ovfd_n2", sym("unfused")),
+      "duplicate def anchor of m lies outside the duplicates of its AIR instruction"
+    ],
+    [
+      "a64-csp-neg-fused-spill-wrong-anchor",
+      null,
+      xavA64CspFusedSpillDump("xfn_fsp_n1", null),
+      "stur-x stores the raw i64 value sh into a GC slot"
+    ]
+  ];
+}
+
+/**
  * Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
  * Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
  */
 /** @param {string} comp @param {string} td @param {readonly unknown[]} rtA @caps (!fs !exec !try) @returns {readonly unknown[]} */
 function xavRunA64Selftest(comp, td, rtA, verbose) {
   const rtB = xavMakeRtTablesOpts(true);
-  const negs = xavA64AcrNeg(xavPolAcrInternal(), append(xavA64NegPrivCases(), append(xavA64NegFrameCases(), append(xavA64NegPolicyCases(), append(xavA64NegHardeningCases(), append(xavA64NegRound2Cases(), append(xavA64NegB4CasesA(), append(
-    xavA64NegB4CasesB(),
+  const negs = xavA64AcrNeg(xavPolAcrInternal(), append(xavA64NegPrivCases(), append(xavA64NegFrameCases(), append(xavA64NegPolicyCases(), append(xavA64NegHardeningCases(), append(xavA64NegRound2Cases(), append(xavA64NegB4CasesA(), append(xavA64NegB4CasesB(), append(
+    xavA64NegW6A7CasesA(),
     append(
-      xavA64NegW6A7CasesA(),
+      xavA64NegW6A7CasesB(),
       append(
-        xavA64NegW6A7CasesB(),
+        xavA64NegW6A6Cases(),
         append(
-          xavA64NegW6A6Cases(),
+          xavA64NegW6BCases(),
           append(
-            xavA64NegW6BCases(),
+            xavA64NegW6CatchCases(),
             append(
-              xavA64NegW6CatchCases(),
+              xavA64NegW6ReviewCases(),
               append(
-                xavA64NegW6ReviewCases(),
+                xavA64NegVecCases(),
                 append(
-                  xavA64NegVecCases(),
+                  xavA64NegW7FuelCases(),
                   append(
-                    xavA64NegW7FuelCases(),
+                    xavA64NegW7EnvCases(),
                     append(
-                      xavA64NegW7EnvCases(),
+                      xavA64NegW8Cases(),
                       append(
-                        xavA64NegW8Cases(),
+                        xavA64NegW8r2Cases(),
                         append(
-                          xavA64NegW8r2Cases(),
+                          xavA64NegW87Cases(),
                           append(
-                            xavA64NegW87Cases(),
+                            xavA64NegR85bCases(),
                             append(
-                              xavA64NegR85bCases(),
+                              xavA64NegW93EntryCases(),
                               append(
-                                xavA64NegW93EntryCases(),
+                                xavA64NegW93AllocCases(),
                                 append(
-                                  xavA64NegW93AllocCases(),
+                                  xavA64IsrX9NegCases(),
                                   append(
-                                    xavA64IsrX9NegCases(),
+                                    xavA64NegFrameLinkCases(),
                                     append(
-                                      xavA64NegFrameLinkCases(),
+                                      xavA64NegTcLinkCases(),
                                       append(
-                                        xavA64NegTcLinkCases(),
+                                        xavA64NegR141cCases(),
                                         append(
-                                          xavA64NegR141cCases(),
+                                          xavA64NegVscrCases(),
                                           append(
-                                            xavA64NegVscrCases(),
+                                            xavA64NegR159Cases(),
                                             append(
-                                              xavA64NegR159Cases(),
+                                              xavA64NegR159CasesB(),
                                               append(
-                                                xavA64NegR159CasesB(),
+                                                xavA64NegR159bCases(),
                                                 append(
-                                                  xavA64NegR159bCases(),
+                                                  xavA64NegR159bCasesB(),
                                                   append(
-                                                    xavA64NegR159bCasesB(),
+                                                    xavA64NegR159cCases(),
                                                     append(
-                                                      xavA64NegR159cCases(),
+                                                      xavA64NegR159cCasesB(),
                                                       append(
-                                                        xavA64NegR159cCasesB(),
+                                                        xavA64NegR181bCases(),
                                                         append(
-                                                          xavA64NegR181bCases(),
+                                                          xavA64W2D4aNegCases(),
                                                           append(
-                                                            xavA64W2D4aNegCases(),
+                                                            xavA64NegR191StagedCases(),
                                                             append(
-                                                              xavA64NegR191StagedCases(),
+                                                              xavA64NegR191UnwrittenCases(),
                                                               append(
-                                                                xavA64NegR191UnwrittenCases(),
+                                                                xavA64NegR191bCdCases(),
                                                                 append(
-                                                                  xavA64NegR191bCdCases(),
+                                                                  xavA64NegR191cCasesA(),
                                                                   append(
-                                                                    xavA64NegR191cCasesA(),
+                                                                    xavA64NegR191cCasesB(),
                                                                     append(
-                                                                      xavA64NegR191cCasesB(),
+                                                                      xavA64NegR191dCasesA(),
                                                                       append(
-                                                                        xavA64NegR191dCasesA(),
+                                                                        xavA64NegR191dCasesB(),
                                                                         append(
-                                                                          xavA64NegR191dCasesB(),
+                                                                          xavA64NegR191eCasesA(),
                                                                           append(
-                                                                            xavA64NegR191eCasesA(),
+                                                                            xavA64NegR191eCasesB(),
                                                                             append(
-                                                                              xavA64NegR191eCasesB(),
+                                                                              xavA64NegR191fCasesA(),
                                                                               append(
-                                                                                xavA64NegR191fCasesA(),
+                                                                                xavA64NegR191fCasesB(),
                                                                                 append(
-                                                                                  xavA64NegR191fCasesB(),
+                                                                                  xavA64NegR191gCasesA(),
                                                                                   append(
-                                                                                    xavA64NegR191gCasesA(),
+                                                                                    xavA64NegR191gCasesB(),
                                                                                     append(
-                                                                                      xavA64NegR191gCasesB(),
+                                                                                      xavA64NegR191hCasesA(),
                                                                                       append(
-                                                                                        xavA64NegR191hCasesA(),
+                                                                                        xavA64NegR191hCasesB(),
                                                                                         append(
-                                                                                          xavA64NegR191hCasesB(),
+                                                                                          xavA64NegR191hCasesC(),
                                                                                           append(
-                                                                                            xavA64NegR191hCasesC(),
+                                                                                            xavA64NegR191iCases(),
                                                                                             append(
-                                                                                              xavA64NegR191iCases(),
+                                                                                              xavA64NegM8InterprocCases(),
                                                                                               append(
-                                                                                                xavA64NegM8InterprocCases(),
-                                                                                                append(xavA64NegR1074Cases(), append(xavA64NegGfpGuardCases(), xavA64NegCspCases()))
+                                                                                                xavA64NegR1074Cases(),
+                                                                                                append(xavA64NegGfpGuardCases(), append(xavA64CspNegLselOvfCases(), xavA64NegCspCases()))
                                                                                               )
                                                                                             )
                                                                                           )
@@ -7877,7 +8361,7 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
         )
       )
     )
-  ))))))));
+  )))))))));
   const poss = xavA64AcrPos(
     xavPolAcrPublic(),
     append(
@@ -7924,7 +8408,10 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                                               xavA64R191gPosCases(),
                                               append(
                                                 xavA64R191hPosCases(),
-                                                append(xavA64PosR1074Cases(), append(xavA64PosGfpGuardCases(), xavA64CspPosCases()))
+                                                append(
+                                                  xavA64PosR1074Cases(),
+                                                  append(xavA64PosGfpGuardCases(), append(xavA64CspPosLselOvfCases(), xavA64CspPosCases()))
+                                                )
                                               )
                                             )
                                           )

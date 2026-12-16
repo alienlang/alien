@@ -1110,7 +1110,7 @@ func xaAirRtQvalPushMap(ks any, m any, slot any, stk any) any {
 
 // Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
 // 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
-// 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+// 8=wide-vec (`rt_w2p_alloc_vec_nil`, `rt_rem_slot`), 16=cons (`rt_b_cons`).
 // local
 func xaAirRtScanQvalLoop(stk any, flags any) any {
 	if (stk == nil) {
@@ -1196,7 +1196,7 @@ func xaAirRtQflagsToRoots(flags any, f64P any, acc any) any {
 	a0 := func() any { if (!((flags & 1) == 0)) { return alCons(func() any { if alTruthy(f64P) { return "rt_b_f64" }; return "rt_f64_box" }(), a00) }; return a00 }()
 	a1 := func() any { if (!((flags & 2) == 0)) { return alCons("rt_cstr_to_num", a0) }; return a0 }()
 	a2 := func() any { if (!((flags & 4) == 0)) { return alCons("rt_b_map_from_pairs", a1) }; return a1 }()
-	a3 := func() any { if (!((flags & 8) == 0)) { return alCons("rt_w2p_alloc_vec_nil", a2) }; return a2 }()
+	a3 := func() any { if (!((flags & 8) == 0)) { return alCons("rt_w2p_alloc_vec_nil", alCons("rt_rem_slot", a2)) }; return a2 }()
 	a4 := func() any { if (!((flags & 64) == 0)) { return alCons("rt_b_vec", a3) }; return a3 }()
 	a5 := func() any { if (!((flags & 128) == 0)) { return alCons("rt_intern_buf", a4) }; return a4 }()
 	if (!((flags & 16) == 0)) {

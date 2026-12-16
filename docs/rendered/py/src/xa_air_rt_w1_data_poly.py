@@ -2784,6 +2784,66 @@ def xa_air_rt_w1d_poly_part_04a():
                         sym("let"),
                         [[sym("tbl"), sym("i64"), [sym("call"), "rt_str_cache_ensure"]]],
                         [
+                            sym("if"),
+                            [sym("=="), sym("tbl"), 0],
+                            [
+                                sym("let"),
+                                [[sym("s"), sym("val"), [sym("call"), "rt_str_alloc", 1]]],
+                                [
+                                    sym("store"),
+                                    sym("i8"),
+                                    [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("s")], 2]],
+                                    16,
+                                    [sym("trunc"), sym("i8"), sym("b")]
+                                ],
+                                [sym("ret"), sym("s")]
+                            ]
+                        ],
+                        [
+                            sym("ret"),
+                            [
+                                sym("i64->val"),
+                                [sym("or"), [sym("+"), [sym("+"), sym("tbl"), 2400], [sym("*"), sym("b"), 24]], 2]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_byte_str_init_ng",
+            [[sym("b"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [
+                    sym("wasm32"),
+                    [
+                        sym("ret"),
+                        [
+                            sym("i64->val"),
+                            [
+                                sym("or"),
+                                [sym("+"), [sym("val->i64"), [sym("data"), "rt_d_byte_strs"]], [sym("*"), sym("b"), 24]],
+                                2
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [[sym("tbl"), sym("i64"), [sym("call"), "rt_str_cache_ensure"]]],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("tbl"), 0],
+                            [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [None]]]
+                        ],
+                        [
                             sym("ret"),
                             [
                                 sym("i64->val"),
@@ -4887,11 +4947,6 @@ def xa_air_rt_w1d_join_driver(nm, params, binds, pre_forms, tot_init, tot_step, 
 # `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 # local
 def xa_air_rt_w1d_poly_part_09():
-    sep1_let = [
-        sym("let"),
-        [[sym("sep1"), sym("val"), [sym("call"), "rt_w1d_byte_str_init_get", sym("sepb")]]],
-        sym("__tc__")
-    ]
     return [
         xa_air_rt_pal_ffi_sub(
             [
@@ -4960,32 +5015,23 @@ def xa_air_rt_w1d_poly_part_09():
             [sym("store"), sym("i8"), sym("dst"), 0, [sym("trunc"), sym("i8"), sym("sepb")]],
             [sym("set!"), sym("dst"), [sym("ptr+"), sym("dst"), 1]]
         ]),
-        xa_air_rt_w1d_join_driver("rt_w1d_join_sep1", [[sym("lst"), sym("val")], [sym("sepb"), sym("i64")]], [[sym("lw"), sym("i64"), [sym("val->i64"), sym("lst")]]], None, -1, [sym("+"), [sym("+"), sym("tot"), sym("elen")], 1], sym("u>"), None, xa_air_rt_pal_ffi_sub(
-            sep1_let,
-            [
-                [
-                    sym("__tc__"),
-                    sym("tailcall"),
-                    "rt_w1d_string_join_slow",
-                    [sym("i64->val"), sym("lw")],
-                    sym("sep1"),
-                    sym("tot")
-                ]
-            ]
-        ), [sym("or"), [sym("!="), sym("big"), 0], [sym("u>"), sym("tot"), 1024]], xa_air_rt_pal_ffi_sub(
-            sep1_let,
-            [
-                [
-                    sym("__tc__"),
-                    sym("tailcall"),
-                    "rt_w1d_join_copy_long",
-                    sym("cur"),
-                    [sym("i64->val"), sym("lw")],
-                    sym("sep1"),
-                    1
-                ]
-            ]
-        ), [sym("tailcall"), "rt_w1d_join_fill_sep1", sym("cur"), sym("lw"), sym("sepb")]),
+        xa_air_rt_w1d_join_driver("rt_w1d_join_sep1", [[sym("lst"), sym("val")], [sym("sep"), sym("val")], [sym("sepb"), sym("i64")]], [
+            [sym("lw"), sym("i64"), [sym("val->i64"), sym("lst")]],
+            [sym("wsep"), sym("i64"), [sym("val->i64"), sym("sep")]]
+        ], None, -1, [sym("+"), [sym("+"), sym("tot"), sym("elen")], 1], sym("u>"), None, [
+            sym("tailcall"),
+            "rt_w1d_string_join_slow",
+            [sym("i64->val"), sym("lw")],
+            [sym("i64->val"), sym("wsep")],
+            sym("tot")
+        ], [sym("or"), [sym("!="), sym("big"), 0], [sym("u>"), sym("tot"), 1024]], [
+            sym("tailcall"),
+            "rt_w1d_join_copy_long",
+            sym("cur"),
+            [sym("i64->val"), sym("lw")],
+            [sym("i64->val"), sym("wsep")],
+            1
+        ], [sym("tailcall"), "rt_w1d_join_fill_sep1", sym("cur"), sym("lw"), sym("sepb")]),
         xa_air_rt_w1d_join_fill_sep("rt_w1d_join_fill_sepN", [
             [sym("cur"), sym("i64")],
             [sym("lw"), sym("i64")],
@@ -5093,6 +5139,7 @@ def xa_air_rt_w1d_poly_part_09():
                             sym("tailcall"),
                             "rt_w1d_join_sep1",
                             sym("lst"),
+                            sym("sep"),
                             [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("wsep")], 14]]
                         ]
                     ],

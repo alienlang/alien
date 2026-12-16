@@ -3411,12 +3411,18 @@ pub fn xal_st_r16_xao_checks(comp: String, qemu: String) -> Val {
                                                                 xal_st_xif_build_on(comp, "r18 colliding private module ADT vs public ADT (public first, private pinned)", vec![nire_u1, priv_u0, cls_u2], "(other other nil nil)", None, tgts, qemu),
                                                                 || al_or(
                                                                     xal_st_xif_build_on(comp, "r18 colliding private module ADT vs public ADT (differing variant arities)", vec![priv_u0_ar, nire_u1, cls_u2], "(other other nil nil)", None, tgts, qemu),
-                                                                    || xal_st_xif_build_on(comp, "r16 concrete effect fn param + alias + funcall/apply", vec![
-                                                                        "(type IoFn (fn (i64) i64 !io))",
-                                                                        "(def run-io ((f IoFn) (x i64)) -> i64 !io (funcall f x))\n           (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))",
-                                                                        "(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))",
-                                                                        "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))"
-                                                                    ], "(42 42 42 42)", None, tgts, qemu)
+                                                                    || al_or(
+                                                                        xal_st_xif_build_on(comp, "r16 concrete effect fn param + alias + funcall/apply", vec![
+                                                                            "(type IoFn (fn (i64) i64 !io))",
+                                                                            "(def run-io ((f IoFn) (x i64)) -> i64 !io (funcall f x))\n           (def (apply1 !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (funcall f x))",
+                                                                            "(def bump-io ((x i64)) -> i64 !io (if nil (print x) nil) (+ x 1))",
+                                                                            "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))"
+                                                                        ], "(42 42 42 42)", None, tgts, qemu),
+                                                                        || xal_st_xif_build_on(comp, "XAO multi-unit raw leaves with align32 padding", vec![
+                                                                            "(def- leaf-a ((x i64) (y i64)) -> i64 (if (< x y) (+ (* x 3) y) (- (* x 5) y)))\n               (def- leaf-b ((n i64) (acc i64)) -> i64 (if (<= n 0) acc (leaf-b (- n 1) (+ acc (leaf-a n 3)))))\n               (def run-leaves ((n i64)) -> i64 (+ (leaf-a n 7) (leaf-b n 0)))",
+                                                                            "(def main () -> i64 (+ (run-leaves 6) (run-leaves 10)))"
+                                                                        ], "412", None, tgts, qemu)
+                                                                    )
                                                                 )
                                                             )
                                                         )
@@ -3463,7 +3469,7 @@ fn xal_st_verify_ir(comp: String) -> Option<String> {
     } else {
         let man = xal_path_join(td, "test.manifest");
         let paths = xal_st_xif_write_units(td, vec![
-            concat("(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)", "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
+            concat("(def- leaf-step ((x i64) (y i64)) -> i64 (+ (* x 3) y))", "(def bump ((x i64)) -> i64 (- (leaf-step x 1) (* x 2))) (def through (f) f)", "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
             concat("(def main () (let ((f (through bump))) (funcall f 41)))", "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))")
         ], 0, None);
         let _w = bytes_write_file(bytes_concat(paths), man, 384);

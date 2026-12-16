@@ -66,24 +66,18 @@ xa_be_leaf_gm_nopw_p(Text, P, B) ->
         end
     end.
 
-%% True when words [p, b) are exactly an AArch64 alignment fill for position p: `align32` `nop` words, or
-%% `align8` / `align16` zero words. A zero-length gap is fill.
+%% True when words [p, b) are exactly an AArch64 alignment fill for position p: `align8`/`align16`/`align32`
+%% `nop` words. A zero-length gap is fill.
 xa_be_leaf_gm_a64_fill_p(Text, P, B) ->
     case (P =:= B) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case case (xa_be_leaf_gm_up(P, 32) =:= B) of
+            case ((xa_be_leaf_gm_up(P, 8) =:= B) orelse
+                (xa_be_leaf_gm_up(P, 16) =:= B) orelse
+                (xa_be_leaf_gm_up(P, 32) =:= B)) of
                 true ->
                     xa_be_leaf_gm_nopw_p(Text, P, B);
                 false -> nil
-            end of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    case ((xa_be_leaf_gm_up(P, 8) =:= B) orelse (xa_be_leaf_gm_up(P, 16) =:= B)) of
-                        true ->
-                            xa_be_leaf_gm_zeros_p(Text, P, B);
-                        false -> nil
-                    end
             end
     end.
 

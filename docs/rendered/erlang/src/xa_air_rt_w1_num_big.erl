@@ -2289,6 +2289,7 @@ xa_air_rt_w1n_big_part_10() ->
                     [
                         'let',
                         [[tbl, i64, [call, "rt_str_cache_ensure"]]],
+                        ['if', ['==', tbl, 0], [tailcall, "rt_w1n_fmt_u64", [shr, w, 3], 0]],
                         [ret, ['i64->val', ['or', ['+', tbl, ['*', w, 3]], 2]]]
                     ]
                 ]

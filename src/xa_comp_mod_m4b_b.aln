@@ -53,7 +53,7 @@
            (q-extra (cond
                       ((pairp has-quos-p) has-quos-p)
                       ((null has-quos-p) nil)
-                      (t (list "rt_w2s_qs_prefault" "rt_w2s_qs_pf_kick" "rt_w2p_alloc_vec_nil"
+                      (t (list "rt_w2s_qs_prefault" "rt_w2s_qs_pf_kick" "rt_w2p_alloc_vec_nil" "rt_rem_slot"
                                "rt_b_cons" "rt_b_map_from_pairs" "rt_f64_box" "rt_cstr_to_num"))))
            (u-all (xa-append-fast bclo-fns (xa-append-fast init-q q-extra)))
            (er0 (if compact-p

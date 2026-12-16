@@ -1049,7 +1049,7 @@ function xaAirRtQvalPushMap(ks, m, slot, stk) {
 /**
  * Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
  * 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
- * 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+ * 8=wide-vec (`rt_w2p_alloc_vec_nil`, `rt_rem_slot`), 16=cons (`rt_b_cons`).
  */
 // local
 function xaAirRtScanQvalLoop(stk, flags) {
@@ -1113,7 +1113,7 @@ function xaAirRtQflagsToRoots(flags, f64P, acc) {
   const a0 = ((!((flags & 1n) === 0n)) ? cons((al_truthy(f64P) ? "rt_b_f64" : "rt_f64_box"), a00) : a00);
   const a1 = ((!((flags & 2n) === 0n)) ? cons("rt_cstr_to_num", a0) : a0);
   const a2 = ((!((flags & 4n) === 0n)) ? cons("rt_b_map_from_pairs", a1) : a1);
-  const a3 = ((!((flags & 8n) === 0n)) ? cons("rt_w2p_alloc_vec_nil", a2) : a2);
+  const a3 = ((!((flags & 8n) === 0n)) ? cons("rt_w2p_alloc_vec_nil", cons("rt_rem_slot", a2)) : a2);
   const a4 = ((!((flags & 64n) === 0n)) ? cons("rt_b_vec", a3) : a3);
   const a5 = ((!((flags & 128n) === 0n)) ? cons("rt_intern_buf", a4) : a4);
   if ((!((flags & 16n) === 0n))) {
