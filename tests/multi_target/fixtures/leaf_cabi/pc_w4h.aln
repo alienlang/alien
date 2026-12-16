@@ -17,7 +17,7 @@
 ;;;  15. w4h_multiarg_compact_skip: 10-arg stack+FPR+c-ptr binary wire-format skip with rodata LUT & Tier-2 bail (Tier 2)
 ;;;  Negative controls (must stay Tier 0):
 ;;;  16. w4h_neg_escape_scratch:    local u8-vec escaping to a runtime call (Tier 0)
-;;;  17. w4h_neg_big_scratch:       512B local u8-vec exceeding 256B stack-scratch cap (Tier 0)
+;;;  17. w4h_neg_big_scratch:       4096B local u8-vec exceeding 2048B stack-scratch cap (Tier 0)
 
 ;; 1. Borrowed-slice Bloom probe (R5u64 dynamic positive-divisor mod).
 (def- w4h-bloom-loop ((p int) (n-bits i64) (h1 int) (h2 int) (k i64) (i i64)) -> i64 (!ffi)
@@ -406,9 +406,9 @@
     (if (fx= (u8-vec-sum (u8-vec-set b 0 (fxand x 255))) 0) 0 1)))
 (export-c "w4h_neg_escape_scratch" w4h-neg-escape-scratch ((x i32)) -> i64 :on-error -77)
 
-;; 17. Negative control: 512B local u8-vec exceeding 256B stack-scratch cap (must stay Tier 0).
+;; 17. Negative control: 4096B local u8-vec exceeding 2048B stack-scratch cap (must stay Tier 0).
 (def w4h-neg-big-scratch ((x i64)) -> i64
-  (let* (((b !u8-vec) (u8-vec-make 512 0))
+  (let* (((b !u8-vec) (u8-vec-make 4096 0))
          ((b1 !u8-vec) (u8-vec-set b 0 (fxand x 255))))
     (u8-vec-ref b1 0)))
 (export-c "w4h_neg_big_scratch" w4h-neg-big-scratch ((x i32)) -> i64 :on-error -77)

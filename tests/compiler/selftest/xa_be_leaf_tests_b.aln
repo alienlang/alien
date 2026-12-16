@@ -1435,6 +1435,88 @@
     (list "prov-a64-sub-x29-nonpos-rejects"
       (xa-be-leaf-mir-mem-prov-ok-p '((lbl ".Lleaf_a64_t") (sub-i 0 29 -16) (ldr-x 1 0 0) (movz 0 0 0) (ret)) "aarch64" '(alloca . 64) 64 0 ".Lbail") nil)))
 
+;; Expanded leaf promoter unit self-tests: per-site R8e vs strict bailout MIR isolation, MIR provenance strictness
+;; on unknown-offset `'ro` and dynamic-index `'al`, spill-overlap vs dynamic-index poison-all, signed/unsigned
+;; truncation-identity folding (`xa-be-leaf-iv-trunc-id-p`), `R5aloop` + `R10m` exit map, BigInt/inexact `f64-vec`
+;; fill refusal, bare-trap `R8e` outlining trigger, and `del-blk` `ro-err-blks` pruning.
+(def xa-be-leaf-st-g2w1-cases ()
+  (let* ((bp (cons ".Lbail" ".Lbail_ro"))
+         ;; Two-arm x86-64 MIR: arm 1 has a foreign load then `.Lbail_ro` (valid R8e), arm 2 has a foreign load then strict `.Lbail` (MUST reject!).
+         (x64-mix-bad (xa-air-list-to-vec '((0 ".L0") (10 7 0) (5 "e" ".L2") (2 0 6 0) (7 ".Lbail_ro") (0 ".L2") (2 0 6 8) (7 ".Lbail"))))
+         ;; Two-arm x86-64 MIR: arm 1 has strict `.Lbail` before any load, arm 2 has a foreign load then `.Lbail_ro` (MUST accept!).
+         (x64-mix-ok  (xa-air-list-to-vec '((0 ".L0") (10 7 0) (5 "e" ".Lbail") (2 0 6 0) (10 0 0) (5 "e" ".Lbail_ro") (21))))
+         ;; Same two-arm isolation on AArch64.
+         (a64-mix-bad (xa-air-list-to-vec '((lbl ".L0") (cbz 0 ".L2") (ldr-x 0 1 0) (b ".Lbail_ro") (lbl ".L2") (ldr-x 0 1 8) (b ".Lbail"))))
+         (a64-mix-ok  (xa-air-list-to-vec '((lbl ".L0") (cbz 0 ".Lbail") (ldr-x 0 1 0) (cbz 0 ".Lbail_ro") (ret))))
+         ;; MIR `pre-prov-mem-p` provenance maps: `'ro` (must reject), `'al`+dyn (must reject), `'al`+const (must accept).
+         (pt-ro (put (map) 1 'ro))
+         (pt-al-d (put (map) 1 '(al -64 64)))
+         (pt-al-k (put (put (map) 1 '(al -64 64)) 2 '(k . 3)))
+         ;; Spill invalidation: base+disp store preserves disjoint slot -80 and poisons overlapping slot -64;
+         ;; dynamic-index `'al` store poisons ALL negative private spill slots (-80 AND -64).
+         (pt-sp (put (put (put (map) 1 '(al -64 64)) -64 'ro) -80 'ro))
+         (sp-const (xa-be-leaf-prov-step-x64 '(3 1 0 0) pt-sp nil 64 0))
+         (sp-dyn   (xa-be-leaf-prov-step-x64 '(45 1 2 0) pt-sp nil 64 0))
+         (sp-a64-d (xa-be-leaf-prov-step-a64 '(str-rx 0 1 2 1) pt-sp nil 64 0 0))
+         ;; Truncation-identity CFG (`t8 = l.trunc i8 x`, `s8 = l.sext i64 t8`, `z8 = l.zext i64 t8`).
+         (it8 (xa-air-mk-inst '(("t8" "i8")) "l.trunc" '((imm-type "i8") (var "x")) nil nil nil))
+         (is8 (xa-air-mk-inst '(("s8" "i64")) "l.sext" '((imm-type "i64") (var "t8")) nil nil nil))
+         (iz8 (xa-air-mk-inst '(("z8" "i64")) "l.zext" '((imm-type "i64") (var "t8")) nil nil nil))
+         (tcfg (put (put (put (put (map) "ins" (put (put (put (map) "t8" (cons 0 it8)) "s8" (cons 0 is8)) "z8" (cons 0 iz8))) "ty" (map)) "key" (map)) "vkey" (map)))
+         ;; `R5aloop` splits B -> D, then `R10m` merges prefix B into P: exit map MUST keep B -> D.
+         (em (xa-be-leaf-ub-exit-maps '((R5aloop "B" "D" "H" "L" "v" 8) (R10m "P" "B")) (map) (map) (map) (map)))
+         ;; BigInt (`2^62`) and inexact fixnum (`2^53 + 1`) fills MUST safely return nil; exact `2^53` returns IEEE-754 bits.
+         (fbig (xa-be-leaf-st-fn "(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (cb val) (h.const (i 4611686018427387904))) (= (ci val) (h.const (i 9007199254740993))) (= (co val) (h.const (i 9007199254740992))) (ret co))))" "f"))
+         (rbig (xa-be-leaf-rw-of-fn fbig '(("x" . "i64")) "i64"))
+         ;; Checked foreign load followed by a bare `(trap (sym bounds))` block (zero inadmissible instructions) MUST
+         ;; trigger `R8e` outlining and validate, while `(trap (sym div0))`, `(call.rt rt_div_zero)` + `ret`, and
+         ;; `(call.rt rt_error)` + `(trap (sym div0))` MUST all decline `R8e`.
+         (fbt (xa-be-leaf-st-fn "(air-module m (func f ((p val)) -> (val) (attrs (effects read trap) (caps ffi)) (block entry ((p val)) (= (pw i64) (l.val.bits p)) (= (pz i64) (l.sar pw (i 3))) (= (nz b1) (l.gt pz (i 0))) (br nz b1 b_nil)) (block b_nil () (= (z0 val) (h.const (i -1)) (facts fix)) (ret z0)) (block b1 () (= (pr ptr) (l.i64.to.ptr pz) (cap ffi)) (= (v i64) (l.load (type i64) pr (i 0))) (= (ok b1) (l.ge v (i 0))) (br ok b_ok b_err)) (block b_ok () (= (v1 i64) (l.and v (i 255))) (= (vs i64) (l.shl v1 (i 3))) (= (rv val) (l.fix.word vs) (attr tag0 t)) (ret rv)) (block b_err () (trap (sym bounds)))))" "f"))
+         (fdv (xa-be-leaf-st-fn "(air-module m (func f ((p val)) -> (val) (attrs (effects read trap) (caps ffi)) (block entry ((p val)) (= (pw i64) (l.val.bits p)) (= (pz i64) (l.sar pw (i 3))) (= (nz b1) (l.gt pz (i 0))) (br nz b1 b_nil)) (block b_nil () (= (z0 val) (h.const (i -1)) (facts fix)) (ret z0)) (block b1 () (= (pr ptr) (l.i64.to.ptr pz) (cap ffi)) (= (v i64) (l.load (type i64) pr (i 0))) (= (ok b1) (l.ge v (i 0))) (br ok b_ok b_err)) (block b_ok () (= (v1 i64) (l.and v (i 255))) (= (vs i64) (l.shl v1 (i 3))) (= (rv val) (l.fix.word vs) (attr tag0 t)) (ret rv)) (block b_err () (trap (sym div0)))))" "f"))
+         (fdv-call (xa-be-leaf-st-fn "(air-module m (func f ((p val)) -> (val) (attrs (effects read trap) (caps ffi)) (block entry ((p val)) (= (pw i64) (l.val.bits p)) (= (pz i64) (l.sar pw (i 3))) (= (nz b1) (l.gt pz (i 0))) (br nz b1 b_nil)) (block b_nil () (= (z0 val) (h.const (i -1)) (facts fix)) (ret z0)) (block b1 () (= (pr ptr) (l.i64.to.ptr pz) (cap ffi)) (= (v i64) (l.load (type i64) pr (i 0))) (= (ok b1) (l.ge v (i 0))) (br ok b_ok b_err)) (block b_ok () (= (v1 i64) (l.and v (i 255))) (= (vs i64) (l.shl v1 (i 3))) (= (rv val) (l.fix.word vs) (attr tag0 t)) (ret rv)) (block b_err () (= (er val) (call.rt (sym rt_div_zero))) (ret er))))" "f"))
+         (fdv-mix (xa-be-leaf-st-fn "(air-module m (func f ((p val)) -> (val) (attrs (effects read trap) (caps ffi)) (block entry ((p val)) (= (pw i64) (l.val.bits p)) (= (pz i64) (l.sar pw (i 3))) (= (nz b1) (l.gt pz (i 0))) (br nz b1 b_nil)) (block b_nil () (= (z0 val) (h.const (i -1)) (facts fix)) (ret z0)) (block b1 () (= (pr ptr) (l.i64.to.ptr pz) (cap ffi)) (= (v i64) (l.load (type i64) pr (i 0))) (= (ok b1) (l.ge v (i 0))) (br ok b_ok b_err)) (block b_ok () (= (v1 i64) (l.and v (i 255))) (= (vs i64) (l.shl v1 (i 3))) (= (rv val) (l.fix.word vs) (attr tag0 t)) (ret rv)) (block b_err () (= (em val) (h.const (i 0)) (facts fix)) (= (er val) (call.rt (sym rt_error) em)) (trap (sym div0)))))" "f"))
+         (fdv-utr (xa-be-leaf-st-fn "(air-module m (func f ((p val)) -> (val) (attrs (effects read trap) (caps ffi)) (block entry ((p val)) (= (pw i64) (l.val.bits p)) (= (pz i64) (l.sar pw (i 3))) (= (nz b1) (l.gt pz (i 0))) (br nz b1 b_nil)) (block b_nil () (= (z0 val) (h.const (i -1)) (facts fix)) (ret z0)) (block b1 () (= (pr ptr) (l.i64.to.ptr pz) (cap ffi)) (= (v i64) (l.load (type i64) pr (i 0))) (= (ok b1) (l.ge v (i 0))) (br ok b_ok b_err)) (block b_ok () (= (v1 i64) (l.and v (i 255))) (= (vs i64) (l.shl v1 (i 3))) (= (rv val) (l.fix.word vs) (attr tag0 t)) (ret rv)) (block b_err () (= (er val) (call.rt (sym rt_div_zero))) (trap (sym user)))))" "f"))
+         (sbt (xa-be-leaf-ub-search-data fbt '(("p" . "c-ptr")) "i64" nil))
+         (sdv (xa-be-leaf-ub-search-data fdv '(("p" . "c-ptr")) "i64" nil))
+         (sdv-call (xa-be-leaf-ub-search-data fdv-call '(("p" . "c-ptr")) "i64" nil))
+         (sdv-mix (xa-be-leaf-ub-search-data fdv-mix '(("p" . "c-ptr")) "i64" nil))
+         (sdv-utr (xa-be-leaf-ub-search-data fdv-utr '(("p" . "c-ptr")) "i64" nil))
+         (rdel (xa-be-leaf-rw-del-blk (put (xa-be-leaf-rw-of-fn fbt '(("p" . "c-ptr")) "i64") "ro-err-blks" (put (map) "b_err" t)) "b_err")))
+    (list
+      (list "g2w1-mir-x64-ro-cannot-weaken-strict" (xa-be-leaf-prefix-ok-ex3-p x64-mix-bad "x86-64" bp nil -64 0 nil t t 0 t) nil)
+      (list "g2w1-mir-x64-ro-and-strict-ok"        (xa-be-leaf-prefix-ok-ex3-p x64-mix-ok  "x86-64" bp nil -64 0 nil t t 0 t) t)
+      (list "g2w1-mir-a64-ro-cannot-weaken-strict" (xa-be-leaf-prefix-ok-ex3-p a64-mix-bad "aarch64" bp nil -64 0 nil t t 0 t) nil)
+      (list "g2w1-mir-a64-ro-and-strict-ok"        (xa-be-leaf-prefix-ok-ex3-p a64-mix-ok  "aarch64" bp nil -64 0 nil t t 0 t) t)
+      (list "g2w1-pre-prov-x64-ro-rejects"         (xa-be-leaf-pre-prov-mem-p '(38 0 1 0) "x86-64" pt-ro) nil)
+      (list "g2w1-pre-prov-x64-al-dyn-rejects"     (xa-be-leaf-pre-prov-mem-p '(45 1 2 0) "x86-64" pt-al-d) nil)
+      (list "g2w1-pre-prov-x64-al-const-ok"        (xa-be-leaf-pre-prov-mem-p '(3 1 0 0)  "x86-64" pt-al-d) t)
+      (list "g2w1-pre-prov-x64-al-k-ok"            (xa-be-leaf-pre-prov-mem-p '(45 1 2 0) "x86-64" pt-al-k) t)
+      (list "g2w1-pre-prov-a64-ro-rejects"         (xa-be-leaf-pre-prov-mem-p '(ldr-b 0 1 0) "aarch64" pt-ro) nil)
+      (list "g2w1-pre-prov-a64-al-dyn-rejects"     (xa-be-leaf-pre-prov-mem-p '(str-rx 0 1 2 1) "aarch64" pt-al-d) nil)
+      (list "g2w1-pre-prov-a64-al-k-ok"            (xa-be-leaf-pre-prov-mem-p '(str-rx 0 1 2 1) "aarch64" pt-al-k) t)
+      (list "g2w1-clr-spills-const-exact"          (and (eq (get sp-const -64) 'bad-al) (eq (get sp-const -80) 'ro)) t)
+      (list "g2w1-clr-spills-x64-dyn-poisons-all"  (and (eq (get sp-dyn -64) 'bad-al) (eq (get sp-dyn -80) 'bad-al)) t)
+      (list "g2w1-clr-spills-a64-dyn-poisons-all"  (and (eq (get sp-a64-d -64) 'bad-al) (eq (get sp-a64-d -80) 'bad-al)) t)
+      (list "g2w1-trunc-id-sext-zext"
+        (and (xa-be-leaf-iv-trunc-id-p (put (put (map) "cfg" tcfg) "vals" (put (map) "x" (vec -128 127 0 (xa-be-leaf-iv-umax) nil))) (map) tcfg '(var "s8") '(var "x"))
+             (not (xa-be-leaf-iv-trunc-id-p (put (put (map) "cfg" tcfg) "vals" (put (map) "x" (vec -129 127 0 (xa-be-leaf-iv-umax) nil))) (map) tcfg '(var "s8") '(var "x")))
+             (xa-be-leaf-iv-trunc-id-p (put (put (map) "cfg" tcfg) "vals" (put (map) "x" (vec 0 255 0 255 nil))) (map) tcfg '(var "z8") '(var "x"))
+             (not (xa-be-leaf-iv-trunc-id-p (put (put (map) "cfg" tcfg) "vals" (put (map) "x" (vec -1 10 0 (xa-be-leaf-iv-umax) nil))) (map) tcfg '(var "z8") '(var "x"))))
+        t)
+      (list "g2w1-r5aloop-r10m-exit-owner"         (get (nth 0 em) "B") "D")
+      (list "g2w1-r5a-f64-bigint-declines"
+        (and (null (xa-be-leaf-rw-r5a-f64-init rbig '(var "cb")))
+             (null (xa-be-leaf-rw-r5a-f64-init rbig '(var "ci")))
+             (equal (xa-be-leaf-rw-r5a-f64-init rbig '(var "co")) (xa-be-a64-f64-to-bits (f64 9007199254740992))))
+        t)
+      (list "g2w1-r8e-bare-bounds-trap-promotes"
+        (and sbt (has (get (nth 2 sbt) "ro-err-blks") "b_err")
+             (xa-be-leaf-ub-verify-fn fbt (nth 0 sbt) '(("p" . "c-ptr")) "i64" (nth 1 sbt)))
+        t)
+      (list "g2w1-r8e-div0-trap-declines"          (null sdv) t)
+      (list "g2w1-r8e-div0-call-declines"          (and (null sdv-call) (null sdv-mix) (null sdv-utr)) t)
+      (list "g2w1-del-blk-prunes-ro-err"           (has (get rdel "ro-err-blks") "b_err") nil))))
+
 ;; Part B backend self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-backend-selftest ()
   (let ((n (xa-be-leaf-st-loop "xa-be-leaf-backend-selftest"
@@ -1453,6 +1535,7 @@
                                      (xa-append-fast (xa-be-leaf-st-prov-cases)
                                        (xa-append-fast (xa-be-leaf-st-mc-cases)
                                          (xa-append-fast (xa-be-leaf-st-r15-cases)
-                                           (xa-append-fast (xa-be-leaf-st-r15-pipe-cases) (xa-be-leaf-st-loopraw-cases)))))))))))))))))
+                                           (xa-append-fast (xa-be-leaf-st-r15-pipe-cases)
+                                             (xa-append-fast (xa-be-leaf-st-loopraw-cases) (xa-be-leaf-st-g2w1-cases))))))))))))))))))
              0)))
     (cat "OK " (str n))))
