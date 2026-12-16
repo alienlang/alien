@@ -949,6 +949,8 @@ fn xa_be_a64_peep_post_loop_ex(xs: Val, ref_m: Val, flag_m: Val, back_m: Val, x1
             xa_be_a64_peep_post_loop_ex(cons(xa_be_a64_peep_fold_shift_alu_ex(ins, ins1, tail(rest)), tail(rest)), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if (!((xa_be_a64_peep_unscale_narrow(ins, rest)).is_none())) {
             xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_unscale_narrow(ins, rest), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
+        } else if (!((xa_be_a64_peep_post_rw(ins, ins1, rest)).is_none())) {
+            xa_be_a64_peep_post_loop_ex(xa_be_a64_peep_post_rw(ins, ins1, rest), ref_m, flag_m, back_m, x16_ok_p, copy_m, acc, true)
         } else if ((!(al_eq(op, sym("movk")))) &&
             al_truthy(&(xa_be_a64_peep_single_gpr_def_p(op))) &&
             (!((xa_be_a64_peep_try_retarget(ins, rest)).is_none()))) {

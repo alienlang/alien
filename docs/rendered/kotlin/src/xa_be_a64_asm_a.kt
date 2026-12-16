@@ -2027,7 +2027,7 @@ fun xaBeA64PeepOpExt(op: Any?): Any? {
         "v-umov-h", "ldr-h", "ldur-h", "ldr-rh" -> {
             return Pair("zext", 15L)
         }
-        "v-umov-s", "ldr-w", "ldur-w", "ldr-rw", "udiv32" -> {
+        "v-umov-s", "ldr-w", "ldur-w", "ldr-rw", "udiv32", "rev32", "ror-i32", "rorv32" -> {
             return Pair("zext", 31L)
         }
         "clz" -> {

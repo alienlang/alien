@@ -1998,7 +1998,7 @@ func xaBeA64PeepOpExt(op any) any {
 		return alCons(alSym("zext"), 7)
 	case alSym("v-umov-h"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldr-rh"):
 		return alCons(alSym("zext"), 15)
-	case alSym("v-umov-s"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldr-rw"), alSym("udiv32"):
+	case alSym("v-umov-s"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldr-rw"), alSym("udiv32"), alSym("rev32"), alSym("ror-i32"), alSym("rorv32"):
 		return alCons(alSym("zext"), 31)
 	case alSym("clz"):
 		return alCons(alSym("zext"), 6)

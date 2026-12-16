@@ -1103,11 +1103,9 @@ xa_be_a64_peep_post_loop_ex(Xs, RefM, FlagM, BackM, X16OkP, CopyM, Acc, Chg) ->
                                                                                                 Acc,
                                                                                                 true
                                                                                             );
-                                                                                            false -> case ((not (Op =:= movk)) andalso
-                                                                                                al_truthy(xa_be_a64_peep_single_gpr_def_p(Op)) andalso
-                                                                                                (not al_null(xa_be_a64_peep_try_retarget(Ins, Rest)))) of
+                                                                                            false -> case (not al_null(xa_be_a64_peep_post_rw(Ins, Ins1, Rest))) of
                                                                                                 true -> xa_be_a64_peep_post_loop_ex(
-                                                                                                    al_cons(xa_be_a64_peep_try_retarget(Ins, Rest), al_cdr(Rest)),
+                                                                                                    xa_be_a64_peep_post_rw(Ins, Ins1, Rest),
                                                                                                     RefM,
                                                                                                     FlagM,
                                                                                                     BackM,
@@ -1116,16 +1114,30 @@ xa_be_a64_peep_post_loop_ex(Xs, RefM, FlagM, BackM, X16OkP, CopyM, Acc, Chg) ->
                                                                                                     Acc,
                                                                                                     true
                                                                                                 );
-                                                                                                false -> xa_be_a64_peep_post_loop_ex(
-                                                                                                    Rest,
-                                                                                                    RefM,
-                                                                                                    FlagM,
-                                                                                                    BackM,
-                                                                                                    X16OkP,
-                                                                                                    xa_be_a64_peep_post_cp_step(Ins, CopyM),
-                                                                                                    al_cons(Ins, Acc),
-                                                                                                    Chg
-                                                                                                )
+                                                                                                false -> case ((not (Op =:= movk)) andalso
+                                                                                                    al_truthy(xa_be_a64_peep_single_gpr_def_p(Op)) andalso
+                                                                                                    (not al_null(xa_be_a64_peep_try_retarget(Ins, Rest)))) of
+                                                                                                    true -> xa_be_a64_peep_post_loop_ex(
+                                                                                                        al_cons(xa_be_a64_peep_try_retarget(Ins, Rest), al_cdr(Rest)),
+                                                                                                        RefM,
+                                                                                                        FlagM,
+                                                                                                        BackM,
+                                                                                                        X16OkP,
+                                                                                                        CopyM,
+                                                                                                        Acc,
+                                                                                                        true
+                                                                                                    );
+                                                                                                    false -> xa_be_a64_peep_post_loop_ex(
+                                                                                                        Rest,
+                                                                                                        RefM,
+                                                                                                        FlagM,
+                                                                                                        BackM,
+                                                                                                        X16OkP,
+                                                                                                        xa_be_a64_peep_post_cp_step(Ins, CopyM),
+                                                                                                        al_cons(Ins, Acc),
+                                                                                                        Chg
+                                                                                                    )
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end

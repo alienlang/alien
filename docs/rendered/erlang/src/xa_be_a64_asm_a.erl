@@ -1689,7 +1689,7 @@ xa_be_a64_peep_op_ext(Op) ->
         AlCase_3 when AlCase_3 =:= 'v-smov-s'; AlCase_3 =:= 'ldrsw-x'; AlCase_3 =:= 'ldursw-x'; AlCase_3 =:= 'ldrsw-rx' -> al_cons(sext, 31);
         AlCase_4 when AlCase_4 =:= 'v-umov-b'; AlCase_4 =:= 'ldr-b'; AlCase_4 =:= 'ldur-b'; AlCase_4 =:= 'ldr-rb' -> al_cons(zext, 7);
         AlCase_5 when AlCase_5 =:= 'v-umov-h'; AlCase_5 =:= 'ldr-h'; AlCase_5 =:= 'ldur-h'; AlCase_5 =:= 'ldr-rh' -> al_cons(zext, 15);
-        AlCase_6 when AlCase_6 =:= 'v-umov-s'; AlCase_6 =:= 'ldr-w'; AlCase_6 =:= 'ldur-w'; AlCase_6 =:= 'ldr-rw'; AlCase_6 =:= udiv32 -> al_cons(zext, 31);
+        AlCase_6 when AlCase_6 =:= 'v-umov-s'; AlCase_6 =:= 'ldr-w'; AlCase_6 =:= 'ldur-w'; AlCase_6 =:= 'ldr-rw'; AlCase_6 =:= udiv32; AlCase_6 =:= rev32; AlCase_6 =:= 'ror-i32'; AlCase_6 =:= rorv32 -> al_cons(zext, 31);
         clz -> al_cons(zext, 6);
         cset -> al_cons(zext, 0);
         _ -> nil
