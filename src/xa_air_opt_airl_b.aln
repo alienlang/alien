@@ -5,47 +5,7 @@
 ;; Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 ;; when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
 (def xa-air-opt-gvn-nonbarrier-fast-p (op)
-  (if (fx< (len op) 3)
-    nil
-    (let ((c0 (char-code-at op 0))
-          (c2 (char-code-at op 2)))
-      (cond
-        ((fx= c0 104)
-         (cond
-           ((fx= c2 99) (or (equal op "h.const") (equal op "h.car") (equal op "h.cdr")))
-           ((fx= c2 101) (equal op "h.eq"))
-           ((fx= c2 102) (or (equal op "h.fx.add") (equal op "h.fx.sub") (equal op "h.fx.mul")
-                             (equal op "h.fx.and") (equal op "h.fx.or") (equal op "h.fx.xor")
-                             (equal op "h.fx.shl") (equal op "h.fx.shr") (equal op "h.fx.eq")
-                             (equal op "h.fx.lt") (equal op "h.fx.gt") (equal op "h.fx.le")
-                             (equal op "h.fx.ge")))
-           ((fx= c2 105) (equal op "h.is"))
-           ((fx= c2 110) (equal op "h.null?"))
-           ((fx= c2 114) (equal op "h.refine"))
-           ((fx= c2 115) (or (equal op "h.str.len") (equal op "h.str.byte")))
-           ((fx= c2 118) (or (equal op "h.vec.len") (equal op "h.vec.ref")))
-           (t nil)))
-        ((not (fx= c0 108)) nil)
-        ((fx= c2 97) (or (equal op "l.add") (equal op "l.and") (equal op "l.add.ovf")))
-        ((fx= c2 101) (equal op "l.eq"))
-        ((fx= c2 102) (or (equal op "l.fix.word") (equal op "l.fadd") (equal op "l.fsub")
-                          (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")
-                          (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fcmp") (equal op "l.fmin")
-                          (equal op "l.fmax")))
-        ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
-        ((fx= c2 108) (or (equal op "l.load") (equal op "l.loadx") (equal op "l.load.imm")
-                          (equal op "l.lt") (equal op "l.le")))
-        ((fx= c2 109) (or (equal op "l.mul") (equal op "l.mul.ovf")))
-        ((fx= c2 110) (or (equal op "l.ne") (equal op "l.neg") (equal op "l.not")))
-        ((fx= c2 111) (equal op "l.or"))
-        ((fx= c2 115) (or (equal op "l.sub") (equal op "l.sub.ovf") (equal op "l.shl") (equal op "l.shr")
-                          (equal op "l.sar") (equal op "l.select") (equal op "l.sext")))
-        ((fx= c2 116) (or (equal op "l.tag") (equal op "l.tc.load")))
-        ((fx= c2 117) (or (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
-        ((fx= c2 118) (equal op "l.val.bits"))
-        ((fx= c2 120) (equal op "l.xor"))
-        ((fx= c2 122) (equal op "l.zext"))
-        (t nil)))))
+  (xa-set-has op " h.const h.car h.cdr h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.eq h.fx.lt h.fx.gt h.fx.le h.fx.ge h.is h.null? h.refine h.str.len h.str.byte h.vec.len h.vec.ref l.add l.and l.add.ovf l.eq l.fix.word l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.fma l.fmsub l.fcmp l.fmin l.fmax l.gt l.ge l.load l.loadx l.load.imm l.lt l.le l.mul l.mul.ovf l.ne l.neg l.not l.or l.sub l.sub.ovf l.shl l.shr l.sar l.select l.sext l.tag l.tc.load l.ult l.ule l.ugt l.uge l.val.bits l.xor l.zext "))
 
 ;; Reuse is bounded by calls, allocation, mutation, synchronization and GC. In particular,
 ;; raw l.val.bits (and raw loads from heap memory) must not be kept live across a safepoint.
