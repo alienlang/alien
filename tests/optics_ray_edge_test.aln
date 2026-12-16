@@ -118,11 +118,112 @@
                                     (o/opticalray-opl (o/opticaltrace-ray t3b)))) 1e-12))))
     (and ok1 ok2 ok3)))
 
+;; Checks exact IEEE-754 f64 bit equality, including signed zero.
+(def- f64-bit-eq? ((a f64) (b f64)) -> bool
+  (and (f64= a b) (if (f64= a 0.0) (f64= (f64/ 1.0 a) (f64/ 1.0 b)) t)))
+
+;; Checks bit-exact parity across trace status, intersection count and every ray coordinate.
+(def- trace-bit-eq? ((t1 o/OpticalTrace) (t2 o/OpticalTrace)) -> bool
+  (let ((r1 (o/opticaltrace-ray t1)) (r2 (o/opticaltrace-ray t2)))
+    (and (eq (o/opticaltrace-status t1) (o/opticaltrace-status t2))
+         (= (o/opticaltrace-count t1) (o/opticaltrace-count t2))
+         (f64-bit-eq? (o/opticalray-x r1) (o/opticalray-x r2))
+         (f64-bit-eq? (o/opticalray-y r1) (o/opticalray-y r2))
+         (f64-bit-eq? (o/opticalray-z r1) (o/opticalray-z r2))
+         (f64-bit-eq? (o/opticalray-dx r1) (o/opticalray-dx r2))
+         (f64-bit-eq? (o/opticalray-dy r1) (o/opticalray-dy r2))
+         (f64-bit-eq? (o/opticalray-dz r1) (o/opticalray-dz r2))
+         (f64-bit-eq? (o/opticalray-index r1) (o/opticalray-index r2))
+         (f64-bit-eq? (o/opticalray-opl r1) (o/opticalray-opl r2)))))
+
+;; Compares packed (lanes=4096) and direct (lanes=8) traces bit-for-bit on single-ray and bundle entrypoints.
+(def- direct-parity-ok? ((q o/OpticalRay) (ss (list o/OpticalSurface)) (want sym)) -> bool
+  (let* ((lim-hi (ok (o/optics-limits 4096 16 32)))
+         (lim-lo (ok (o/optics-limits 8 16 32)))
+         (th (ok (o/optics-trace-ray q ss lim-hi)))
+         (tl (ok (o/optics-trace-ray q ss lim-lo)))
+         (bl (car (ok (o/optics-trace-bundle (list q) ss lim-lo)))))
+    (and (eq (o/opticaltrace-status th) want)
+         (trace-bit-eq? th tl)
+         (trace-bit-eq? th bl))))
+
+;; Pins direct-vs-packed parity on asphere scan resolution, a8 slope, rmax/dlo clamps, ec rounding and clip threshold.
+(def- direct-edge-pins-ok? () -> bool
+  (let* ((q1 (ok (o/optics-ray 4.419617218566702 5.854925037263014 0.2863732663936363
+                   0.7327078157019034 -0.27326972916781345 0.0 1.0)))
+         (s1 (ok (o/optics-surface 0.0 0.007777997672713048 0.0 0.0005806100216887946
+                   1.6110608252230325e-05 -1.5623283645974638e-07 14.142045742629433 1.0 1.0 'refract)))
+         (q2 (ok (o/optics-ray -10.351589829846867 22.31306186867675 0.07163297510661165
+                   0.5097848752086596 -0.35980539688658686 0.0 1.5)))
+         (s2 (ok (o/optics-surface 0.0 0.005620032281459154 0.0 3.935839828760663e-05
+                   5.029213296493049e-07 -6.027034865033324e-10 33.74079252365737 1.5 1.7 'refract)))
+         (q3 (ok (o/optics-ray -4.203727960758047 -9.667964844863683 -2.2631822261245604
+                   0.3812235026258435 0.3193616936569772 2.3226636544460586e-08 1.5)))
+         (s3 (ok (o/optics-surface 0.0 -0.0025133451957373328 0.0 -0.004560191947116956
+                   5.664198181082209e-08 5.941272067502556e-08 34.7649284243923 1.5 1.0 'refract)))
+         (q4 (ok (o/optics-ray -5.722605198717508 -5.97007965970507 -3.4937946698249647
+                   0.16350805555776382 0.08156397782951041 1.0 1.0)))
+         (s4 (ok (o/optics-surface 0.0 0.15185639103656023 0.0 0.0 0.0 -2.364507464832793e-09
+                   7.889721668899808 1.0 2.4 'refract)))
+         (q-ec (ok (o/optics-ray 5.3 0.0 0.0 0.0 0.0 1.0 1.0)))
+         (s-ec (ok (o/optics-surface 10.0 0.1 0.3 0.0 0.0 0.0 10.0 1.0 1.5 'refract)))
+         (q-clip (ok (o/optics-ray 6.000000000000001e-131 8.000000000000001e-131 -1.0 0.0 0.0 1.0 1.0)))
+         (s-clip (ok (o/optics-surface 0.0 0.0 0.0 0.0 0.0 0.0 1.0e-130 1.0 1.0 'refract))))
+    (and (direct-parity-ok? q1 (list s1) 'miss)
+         (direct-parity-ok? q2 (list s2) 'miss)
+         (direct-parity-ok? q3 (list s3) 'miss)
+         (direct-parity-ok? q4 (list s4) 'ok)
+         (direct-parity-ok? q-ec (list s-ec) 'ok)
+         (direct-parity-ok? q-clip (list s-clip) 'vignetted))))
+
+;; Builds a 6-surface refractive prescription whose paraxial slope overflows to infinity.
+(def- overflow-refract-surfs ((i i64) (acc (list o/OpticalSurface))) -> (list o/OpticalSurface)
+  (if (fx>= i 6) (reverse acc)
+    (let* ((ev (fx= (fxand i 1) 0))
+           (n0 (if ev 1.0 1.0e25)) (n1 (if ev 1.0e25 1.0))
+           (c (if ev 1.0e25 -1.0e25))
+           (s (ok (o/optics-surface (f64* (f64 i) 1.0e25) c 0.0 0.0 0.0 0.0 1.0e25 n0 n1 'refract))))
+      (overflow-refract-surfs (fx+ i 1) (cons s acc)))))
+
+;; Verifies tight-lanes direct tracing parity (aspheres, vertex-plane fallback, subnormal apertures) and paraxial overflow.
+(def- direct-and-paraxial-ok? ((lim o/OpticsLimits)) -> bool
+  (let* ((s-flat (ok (o/optics-surface 10.0 0.0 0.0 0.01 0.0 0.0 10.0 1.0 1.5 'refract)))
+         (q-dp (ok (o/optics-ray 5.0 0.0 10.5 0.0 0.0 1.0 1.0)))
+         (q-w0 (ok (o/optics-ray -6.0 0.0 11.0 1.0 0.0 0.0 1.0)))
+         (s-a4 (ok (o/optics-surface 10.0 -0.1 0.0 0.02 0.0 0.0 5.0 1.0 1.5 'refract)))
+         (s-a6 (ok (o/optics-surface 10.0 -0.1 0.0 0.0 0.002 0.0 5.0 1.0 1.5 'refract)))
+         (s-a8 (ok (o/optics-surface 10.0 -0.1 0.0 0.0 0.0 0.0002 5.0 1.0 1.5 'refract)))
+         (s-vp (ok (o/optics-surface 10.0 -0.05 0.0 0.05 0.0 0.0 2.0 1.0 1.5 'refract)))
+         (q-vp (ok (o/optics-ray 3.0 0.0 11.0 0.05 0.0 1.0 1.0)))
+         (s-sph (ok (o/optics-surface 0.0 0.1 0.0 0.0 0.0 0.0 9.0 1.0 1.0 'mirror)))
+         (q-sph (ok (o/optics-ray -7.0 0.0 2.0 0.98 0.0 -0.2 1.0)))
+         (s-sub (ok (o/optics-surface 0.0 0.0 0.0 0.0 0.0 0.0 2.0e-162 1.0 1.0 'refract)))
+         (q-sub-out (ok (o/optics-ray 2.5e-162 0.0 -1.0 0.0 0.0 1.0 1.0)))
+         (q-sub-in (ok (o/optics-ray 1.5e-162 0.0 -1.0 0.0 0.0 1.0 1.0)))
+         (m0 (ok (o/optics-surface 0.0 1.0e30 0.0 0.0 0.0 0.0 1.0e30 1.0e30 1.0e30 'mirror)))
+         (m1 (ok (o/optics-surface -1.0e30 -1.0e30 0.0 0.0 0.0 0.0 1.0e30 1.0e30 1.0e30 'mirror)))
+         (m2 (ok (o/optics-surface 1.0e30 1.0e30 0.0 0.0 0.0 0.0 1.0e30 1.0e30 1.0e30 'mirror)))
+         (s-afocal (ok (o/optics-surface 0.0 0.0 0.0 0.0 0.0 0.0 5.0 1.0 1.5 'refract)))
+         (s-conv (ok (o/optics-surface 0.0 0.1 0.0 0.0 0.0 0.0 5.0 1.0 1.5 'refract))))
+    (and (direct-parity-ok? q-dp (list s-flat) 'ok)
+         (direct-parity-ok? q-w0 (list s-flat) 'ok)
+         (direct-parity-ok? q-w0 (list s-a4) 'ok)
+         (direct-parity-ok? q-w0 (list s-a6) 'ok)
+         (direct-parity-ok? q-w0 (list s-a8) 'ok)
+         (direct-parity-ok? q-vp (list s-vp) 'vignetted)
+         (direct-parity-ok? q-sph (list s-sph) 'ok)
+         (direct-parity-ok? q-sub-out (list s-sub) 'vignetted)
+         (direct-parity-ok? q-sub-in (list s-sub) 'ok)
+         (r/err-p (o/optics-paraxial-focal (overflow-refract-surfs 0 nil) lim))
+         (r/err-p (o/optics-paraxial-focal (list m0 m1 m2 m1 m2 m1) lim))
+         (r/err-p (o/optics-paraxial-focal (list s-afocal) lim))
+         (f64< (num/abs (f64- (ok (o/optics-paraxial-focal (list s-conv) lim)) 30.0)) 1e-12))))
+
 ;; Reuses valid optical state so the hostile campaign's memory cost is bounded and measurable.
 (def main () -> str
   (let ((lim (ok (o/optics-limits 4096 16 32))))
-    (if (soa-asphere-monotonicity-ok? lim)
+    (if (and (soa-asphere-monotonicity-ok? lim) (direct-and-paraxial-ok? lim) (direct-edge-pins-ok?))
       (trials 0 79125841 (ok (o/optics-ray 0.0 0.0 -1.0 0.0 0.0 1.0 1.0))
         (ok (o/optics-surface 0.0 0.0 0.0 0.0 0.0 0.0 4.0 1.0 1.5 'refract))
         (ok (g/optics-abcd-space 1.0 1.0)) lim)
-      (error "SoA asphere monotonicity regression failed"))))
+      (error "optics edge regression failed"))))
