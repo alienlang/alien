@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 211 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1915,28 +1915,52 @@ def xa_air_opt_lv_ms_gpairs(gs, rest, ps):
     else:
         return xa_air_opt_lv_ms_gpairs(gs, tail(rest), xa_air_opt_lv_pair_plus_([sym("var"), nth(1, head(gs)[2])], [sym("var"), nth(1, head(rest)[2])], ps))
 
-# Value trees of every lane group of `gs`, appended in group order.
-def xa_air_opt_lv_ms_trees(gs, acc):
+# Value trees of every lane group of `gs`, collected in O(N) via `xa-rev-prepend` + `reverse`.
+# local
+def xa_air_opt_lv_ms_trees_rev(gs, rev_acc):
     if (gs is None):
+        return reverse(rev_acc)
+    else:
+        return xa_air_opt_lv_ms_trees_rev(tail(gs), xa_rev_prepend(head(gs)[4], rev_acc))
+
+def xa_air_opt_lv_ms_trees(gs, acc):
+    ts = xa_air_opt_lv_ms_trees_rev(gs, None)
+    if (acc is None):
+        return ts
+    else:
+        return xa_append_fast(acc, ts)
+
+# Adds `(nth 1 leaf)` for every load leaf in `lds` to set `m`.
+# local
+def xa_air_opt_lv_ms_lds_put(lds, m):
+    if (lds is None):
+        return m
+    else:
+        return xa_air_opt_lv_ms_lds_put(tail(lds), map_put(m, nth(1, head(lds)), True))
+
+# Backward suffix walk for `xa-air-opt-lv-ms-early`: O(G) total tree visits instead of O(G^2).
+# local
+def xa_air_opt_lv_ms_early_rev(rgs, mode, later, acc):
+    if (rgs is None):
         return acc
     else:
-        return xa_air_opt_lv_ms_trees(tail(gs), append(acc, head(gs)[4]))
+        gr = head(rgs)
+        ok = (al_eq(mode, sym("s")) and al_bool((not (gr[2] in later))))
+        later1 = (
+            xa_air_opt_lv_ms_lds_put(head(xa_air_opt_lv_vt_leaves(gr[4], None, None)), later)
+            if (al_eq(mode, sym("s")) and (not (tail(rgs) is None)))
+            else later
+        )
+        return xa_air_opt_lv_ms_early_rev(tail(rgs), mode, later1, cons([gr[0], gr[1], gr[2], gr[3], gr[4], gr[5], gr[6], ok], acc))
 
 # Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so
 # its stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
 def xa_air_opt_lv_ms_early(gs, mode, acc):
-    if (gs is None):
-        return reverse(acc)
+    res = xa_air_opt_lv_ms_early_rev(reverse(gs), mode, {}, None)
+    if (acc is None):
+        return res
     else:
-        gr = head(gs)
-        ok = (
-            al_eq(mode, sym("s")) and
-            al_bool((not al_truthy(xa_air_opt_lv_mmt_ref_p(
-                head(xa_air_opt_lv_vt_leaves(xa_air_opt_lv_ms_trees(tail(gs), None), None, None)),
-                gr[2]
-            ))))
-        )
-        return xa_air_opt_lv_ms_early(tail(gs), mode, cons([gr[0], gr[1], gr[2], gr[3], gr[4], gr[5], gr[6], ok], acc))
+        return xa_append_fast(reverse(acc), res)
 
 # Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`.
 def xa_air_opt_lv_nn_scan(wl, acc):

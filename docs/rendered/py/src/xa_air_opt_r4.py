@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 200 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 202 fns, 0 structs | 0 effectful]
 # effects: pmap=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -277,7 +277,7 @@ def xa_air_r4sb0_can_append_p(iv: list[Any], i: int, n: int, dset):
     else:
         ins = al_vec_ref(iv, i)
         if ((not al_truthy(xa_air_r4sb0_nontrap_alu_p(str(xa_air_inst_op(ins))))) or
-            al_truthy(xa_air_sroa_any_in_p(map_keys(dset), xa_air_r4_inst_vars(ins, {})))):
+            al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_inst_args(ins), dset))):
             return None
         else:
             return xa_air_r4sb0_can_append_p(iv, al_wrap((i + 1)), n, dset)
@@ -5089,7 +5089,7 @@ def xa_air_r4uf_iv_self_calls_ok(iv: list[Any], i: int, n: int, fname, pidx: int
 
 # local
 def xa_air_r4uf_check_vb(fn, blks: list[Any], nb: int, fname, pidx: int, np: int, vb):
-    a_res = xa_air_r4uf_scan_vb(blks, 0, nb, vb, {}, {}, True)
+    a_res = xa_air_r4uf_scan_vb(blks, 0, nb, vb, map_put({}, vb, True), {}, {}, True)
     if ((not al_truthy(nth(0, a_res))) or
         (not al_truthy(xa_air_r2u_facts_clean_p(fn, blks, nth(2, a_res)))) or
         (not al_truthy(xa_air_r2u_facts_clean_p(fn, blks, nth(1, a_res))))):
@@ -5109,30 +5109,29 @@ def xa_air_r4uf_check_vb(fn, blks: list[Any], nb: int, fname, pidx: int, np: int
                 return None
 
 # local
-def xa_air_r4uf_scan_vb(blks: list[Any], b: int, nb: int, vb, add_m, sar_m, ok):
+def xa_air_r4uf_scan_vb(blks: list[Any], b: int, nb: int, vb, vb_m, add_m, sar_m, ok):
     if ((not al_truthy(ok)) or (b >= nb)):
         return [ok, add_m, sar_m]
     else:
         blk = al_vec_ref(blks, b)
         tm = xa_air_blk_term(blk)
-        if ((not (tm is None)) and (vb in xa_air_r4_collect_vars_ops(xa_air_term_args(tm), {}))):
+        if ((not (tm is None)) and al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_term_args(tm), vb_m))):
             return [None, add_m, sar_m]
         else:
-            r = xa_air_r4uf_scan_vb_iv(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), vb, add_m, sar_m)
-            return xa_air_r4uf_scan_vb(blks, al_wrap((b + 1)), nb, vb, nth(1, r), nth(2, r), nth(0, r))
+            r = xa_air_r4uf_scan_vb_iv(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), vb, vb_m, add_m, sar_m)
+            return xa_air_r4uf_scan_vb(blks, al_wrap((b + 1)), nb, vb, vb_m, nth(1, r), nth(2, r), nth(0, r))
 
 # local
-def xa_air_r4uf_scan_vb_iv(iv: list[Any], i: int, n: int, vb, add_m, sar_m):
+def xa_air_r4uf_scan_vb_iv(iv: list[Any], i: int, n: int, vb, vb_m, add_m, sar_m):
     if (i >= n):
         return [True, add_m, sar_m]
     else:
         ins = al_vec_ref(iv, i)
-        vs = xa_air_r4_inst_vars(ins, {})
-        if (not (vb in vs)):
-            return xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, add_m, sar_m)
+        as_ = xa_air_inst_args(ins)
+        if (not al_truthy(xa_air_r4uf_ops_in_m_p(as_, vb_m))):
+            return xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, vb_m, add_m, sar_m)
         else:
             op = str(xa_air_inst_op(ins))
-            as_ = xa_air_inst_args(ins)
             d = xa_air_sroa_dst1(ins)
             if (al_equal(op, "l.sar") and
                 (not (d is None)) and
@@ -5142,7 +5141,7 @@ def xa_air_r4uf_scan_vb_iv(iv: list[Any], i: int, n: int, vb, add_m, sar_m):
                 al_equal(xa_air_v_op_arg1(nth(0, as_)), vb) and
                 al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
                 al_equal(xa_air_v_op_arg1(nth(1, as_)), 3)):
-                return xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, add_m, map_put(sar_m, d, True))
+                return xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, vb_m, add_m, map_put(sar_m, d, True))
             elif (al_truthy(xa_air_r4uf_cmp_op_p(op)) and
                 (not (d is None)) and
                 (xa_air_inst_facts(ins) is None) and
@@ -5158,7 +5157,7 @@ def xa_air_r4uf_scan_vb_iv(iv: list[Any], i: int, n: int, vb, add_m, sar_m):
                             (al_bool((m <= 1000000000000000)) and al_bool(al_num_eq((m & 7), 0)))
                         )
                 )(xa_air_v_op_arg1(nth(1, as_))))):
-                return xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, add_m, sar_m)
+                return xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, vb_m, add_m, sar_m)
             elif (al_equal(op, "l.add") and
                 (not (d is None)) and
                 (xa_air_inst_facts(ins) is None) and
@@ -5171,9 +5170,39 @@ def xa_air_r4uf_scan_vb_iv(iv: list[Any], i: int, n: int, vb, add_m, sar_m):
                     lambda m:
                         (al_bool((m >= -8192)) and (al_bool((m <= 8192)) and al_bool(al_num_eq((m & 7), 0))))
                 )(xa_air_v_op_arg1(nth(1, as_))))):
-                return xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, map_put(add_m, d, al_div(xa_air_v_op_arg1(nth(1, as_)), 8)), sar_m)
+                return xa_air_r4uf_scan_vb_iv(iv, al_wrap((i + 1)), n, vb, vb_m, map_put(add_m, d, al_div(xa_air_v_op_arg1(nth(1, as_)), 8)), sar_m)
             else:
                 return [None, add_m, sar_m]
+
+# Zero-allocation O(arity) check returning `t` when any variable operand in `ops` (including `blk-ref`/`sw-arm`) is in `m`.
+# local
+def xa_air_r4uf_ops_in_m_wl(ops, wl, m):
+    if (ops is None):
+        if (wl is None):
+            return None
+        else:
+            return xa_air_r4uf_ops_in_m_wl(head(wl), tail(wl), m)
+    else:
+        a = head(ops)
+        tg = xa_air_v_op_tag(a)
+        if al_eq(tg, sym("var")):
+            if (xa_air_v_op_arg1(a) in m):
+                return True
+            else:
+                return xa_air_r4uf_ops_in_m_wl(tail(ops), wl, m)
+        elif al_eq(tg, sym("blk-ref")):
+            return xa_air_r4uf_ops_in_m_wl(xa_air_v_op_arg2(a), (wl if (tail(ops) is None) else cons(tail(ops), wl)), m)
+        elif al_eq(tg, sym("sw-arm")):
+            return xa_air_r4uf_ops_in_m_wl([nth(2, a)], (wl if (tail(ops) is None) else cons(tail(ops), wl)), m)
+        else:
+            return xa_air_r4uf_ops_in_m_wl(tail(ops), wl, m)
+
+# local
+def xa_air_r4uf_ops_in_m_p(ops, m):
+    if ((ops is None) or al_num_eq(al_len(m), 0)):
+        return None
+    else:
+        return xa_air_r4uf_ops_in_m_wl(ops, None, m)
 
 # local
 def xa_air_r4uf_scan_adds(blks: list[Any], b: int, nb: int, add_m, fw_m, ok):
@@ -5182,8 +5211,7 @@ def xa_air_r4uf_scan_adds(blks: list[Any], b: int, nb: int, add_m, fw_m, ok):
     else:
         blk = al_vec_ref(blks, b)
         tm = xa_air_blk_term(blk)
-        if ((not (tm is None)) and
-            al_truthy(xa_air_sroa_any_in_p(map_keys(add_m), xa_air_r4_collect_vars_ops(xa_air_term_args(tm), {})))):
+        if ((not (tm is None)) and al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_term_args(tm), add_m))):
             return cons(None, fw_m)
         else:
             r = xa_air_r4uf_scan_adds_iv(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), add_m, fw_m)
@@ -5195,12 +5223,11 @@ def xa_air_r4uf_scan_adds_iv(iv: list[Any], i: int, n: int, add_m, fw_m):
         return cons(True, fw_m)
     else:
         ins = al_vec_ref(iv, i)
-        vs = xa_air_r4_inst_vars(ins, {})
-        if (not al_truthy(xa_air_sroa_any_in_p(map_keys(add_m), vs))):
+        as_ = xa_air_inst_args(ins)
+        if (not al_truthy(xa_air_r4uf_ops_in_m_p(as_, add_m))):
             return xa_air_r4uf_scan_adds_iv(iv, al_wrap((i + 1)), n, add_m, fw_m)
         else:
             op = str(xa_air_inst_op(ins))
-            as_ = xa_air_inst_args(ins)
             d = xa_air_sroa_dst1(ins)
             if (al_equal(op, "l.fix.word") and
                 (not (d is None)) and
@@ -5219,8 +5246,7 @@ def xa_air_r4uf_scan_fws(blks: list[Any], b: int, nb: int, fname, pidx: int, fw_
     else:
         blk = al_vec_ref(blks, b)
         tm = xa_air_blk_term(blk)
-        if ((not (tm is None)) and
-            al_truthy(xa_air_sroa_any_in_p(map_keys(fw_m), xa_air_r4_collect_vars_ops(xa_air_term_args(tm), {})))):
+        if ((not (tm is None)) and al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_term_args(tm), fw_m))):
             return None
         elif al_truthy(xa_air_r4uf_scan_fws_iv(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), fname, pidx, fw_m)):
             return xa_air_r4uf_scan_fws(blks, al_wrap((b + 1)), nb, fname, pidx, fw_m)
@@ -5233,12 +5259,11 @@ def xa_air_r4uf_scan_fws_iv(iv: list[Any], i: int, n: int, fname, pidx: int, fw_
         return True
     else:
         ins = al_vec_ref(iv, i)
-        vs = xa_air_r4_inst_vars(ins, {})
-        if (not al_truthy(xa_air_sroa_any_in_p(map_keys(fw_m), vs))):
+        as_ = xa_air_inst_args(ins)
+        if (not al_truthy(xa_air_r4uf_ops_in_m_p(as_, fw_m))):
             return xa_air_r4uf_scan_fws_iv(iv, al_wrap((i + 1)), n, fname, pidx, fw_m)
         else:
             op = str(xa_air_inst_op(ins))
-            as_ = xa_air_inst_args(ins)
             if (al_equal(op, "call") and
                 pairp(as_) and
                 al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) and
@@ -5246,10 +5271,7 @@ def xa_air_r4uf_scan_fws_iv(iv: list[Any], i: int, n: int, fname, pidx: int, fw_
                 (xa_list_len(tail(as_)) > pidx) and
                 al_eq(xa_air_v_op_tag(nth(pidx, tail(as_))), sym("var")) and
                 (xa_air_v_op_arg1(nth(pidx, tail(as_))) in fw_m) and
-                (not al_truthy(xa_air_sroa_any_in_p(
-                    map_keys(fw_m),
-                    xa_air_r4_collect_vars_ops(xa_air_r4d2_drop_nth(tail(as_), pidx, 0, None), {})
-                )))):
+                (not al_truthy(xa_air_r4uf_ops_in_m_p(xa_air_r4d2_drop_nth(tail(as_), pidx, 0, None), fw_m)))):
                 return xa_air_r4uf_scan_fws_iv(iv, al_wrap((i + 1)), n, fname, pidx, fw_m)
             else:
                 return None

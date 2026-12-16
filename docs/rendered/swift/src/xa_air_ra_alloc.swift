@@ -3097,7 +3097,7 @@ func xaAirRaAeExactLiveLocs(_ blks: Any?, _ bid: Any?, _ iAe: Any?, _ liveIn: An
     let lo1 = xaAirRaAeAddEcs(blk[6], psM, lo0)
     let liveAfter = xaAirRaAeBwdScan(minsts, n - 1, i0, lo1)
     let dset = ((iAe >= 0 && iAe < n) ? xaAirRaOpndsAddDefs(minsts[Int(iAe)][2], [:]) : [:])
-    return xaAirRaChkAeLiveLocs(mapKeys(liveAfter), dset, locMap, vrepM, [:])
+    return xaAirRaChkAeLiveLocsMap(liveAfter, dset, locMap, vrepM)
 }
 
 /// True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).

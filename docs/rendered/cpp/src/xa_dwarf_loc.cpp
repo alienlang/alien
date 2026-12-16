@@ -3239,7 +3239,7 @@ inline std::string al_string_downcase(std::string s) {
 /// any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 [[nodiscard]] AlVal xa_dwl_resolve_shadows(auto raws, auto seen, auto done) {
   if (al_is_null(raws)) {
-    return done;
+    return al_reverse(done);
   } else {
     const auto it = al_head(raws);
     const auto nm = al_at_c<0>(it);
@@ -3255,13 +3255,9 @@ inline std::string al_string_downcase(std::string s) {
         al_at_c<6>(it),
         true,
       };
-      return xa_dwl_resolve_shadows(al_tail(raws), seen, al_append(done1, al_list(nit)));
+      return xa_dwl_resolve_shadows(al_tail(raws), seen, al_cons(nit, done1));
     } else {
-      return xa_dwl_resolve_shadows(
-        al_tail(raws),
-        al_put(seen, nm, true),
-        al_append(done, al_list(it))
-      );
+      return xa_dwl_resolve_shadows(al_tail(raws), al_put(seen, nm, true), al_cons(it, done));
     }
   }
 }

@@ -620,8 +620,22 @@
           (cons (len bd) (os-wasm-body-has-loop-p bd 0 (len bd))))
         (os-wasm-find-body (cdr bodies) names n-imp (fx+ k 1) tgt)))))
 
+;; Build an `O(m)` nested `(fx+ (fx* ... 3) k)` body of depth `m` using a list accumulator (no quadratic concat).
+(def- os-wasm-pad-body ((k i64) (m i64) (hd (list str)) (tl (list str))) -> str
+  (if (fx>= k m)
+    (cat (string-join (reverse hd) "") "x" (string-join tl ""))
+    (os-wasm-pad-body (fx+ k 1) m (cons "(fx+ (fx* " hd) (cons (cat " 3) " (str (fx+ k 1)) ")") tl))))
+
+;; Build `n` pad exports (~360 AIR-H insts each) so `-O2 --wasm-compact` exceeds the 2500-inst large-app threshold.
+(def- os-wasm-pad-fns ((i i64) (n i64) (body str) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (let ((fn (cat "(def wc-pad-" (str i) " ((x i64)) -> i64 " body ")\n"
+                   "(export-c \"pad_" (str i) "\" wc-pad-" (str i) " ((x i32)) -> i32 :on-error -1)")))
+      (os-wasm-pad-fns (fx+ i 1) n body (cons fn acc)))))
+
 ;; Directly test `xa-obj-a64-ir-uses-bl-p` on nonempty call-free vs `bl`-calling IR, plus end-to-end
-;; Wasm32 `-O2 --wasm-compact` (WITHOUT `-Os`) 4-trip loop backedge preservation (R17 gate).
+;; Wasm32 `-O2 --wasm-compact` (WITHOUT `-Os`) 4-trip loop backedge preservation on large apps (>2500 AIR-H insts).
 (def- os-check-direct-pass-gates ((dir str) (alien str) (comp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((u0 (s/trim (os-run (list comp "--call" "xa-obj-a64-ir-uses-bl-p" "--args"
                                    "(((lbl \"f\") (movz 0 1 0) (ret)) \"__xa_a64_tramp_enter_os\")"))))
@@ -633,7 +647,8 @@
     (os-chk (cat "xa-obj-a64-ir-uses-bl-p returns nil on nonempty call-free IR and t on bl IR (" u0 "/" u1 ")")
       (and (equal u0 "nil") (equal u1 "t")))
     (write-file t4
-      (cat "(def- sum4-go ((v i64-vec) (i i64) (acc i64)) -> i64\n"
+      (cat (os-wasm-pad-fns 0 12 (os-wasm-pad-body 0 120 nil nil) nil) "\n"
+           "(def- sum4-go ((v i64-vec) (i i64) (acc i64)) -> i64\n"
            "  (if (fx>= i 4) acc\n"
            "    (sum4-go v (fx+ i 1) (fx+ acc (fx* (i64-vec-ref v i) (fx+ i 3))))))\n"
            "(export-c \"sum4_entry\" sum4-entry ((n i32)) -> i32 :on-error -1)\n"
@@ -885,27 +900,26 @@
     (write-file al-src
       (cat "(def mk-once ((x i64)) -> any\n"
            "  (cond\n"
-           "    ((fx= x 1) (cons x 11))\n"
-           "    ((fx= x 2) (cons x 22))\n"
-           "    ((fx= x 3) (cons x 33))\n"
-           "    (t (cons x 44))))\n"
+           "    ((fx= x 1) (vec x 11 0))\n"
+           "    ((fx= x 2) (vec x 22 0))\n"
+           "    ((fx= x 3) (vec x 33 0))\n"
+           "    (t (vec x 44 0))))\n"
            "(def mk-loop ((n i64) (i i64) (acc any)) -> any\n"
-           "  (if (fx>= i n) acc (mk-loop n (fx+ i 1) (cons (fx+ i 1) acc))))\n"
+           "  (if (fx>= i n) acc (mk-loop n (fx+ i 1) (vec (fx+ i 1) acc 0))))\n"
            "(def mk-nested ((rows i64) (cols i64) (r i64) (acc any)) -> any\n"
            "  (if (fx>= r rows) acc\n"
-           "    (let ((row (cons r cols)))\n"
+           "    (let ((row (vec r cols 0)))\n"
            "      (let ((inner (mk-loop cols 0 nil)))\n"
-           "        (mk-nested rows cols (fx+ r 1) (cons (cons row inner) acc))))))\n"
+           "        (mk-nested rows cols (fx+ r 1) (vec row inner acc))))))\n"
            "(def sum-xs ((xs any) (acc i64)) -> i64\n"
-           "  (if (null xs) acc (sum-xs (cdr xs) (fx+ acc (car xs)))))\n"
+           "  (if (null xs) acc (sum-xs (at xs 1) (fx+ acc (at xs 0)))))\n"
            "(def sum-nest ((rs any) (acc i64)) -> i64\n"
            "  (if (null rs) acc\n"
-           "    (let ((e (car rs)))\n"
-           "      (sum-nest (cdr rs) (fx+ acc (fx+ (car (car e)) (sum-xs (cdr e) 0)))))))\n"
+           "    (sum-nest (at rs 2) (fx+ acc (fx+ (at (at rs 0) 0) (sum-xs (at rs 1) 0))))))\n"
            "(def xa-cli-main () -> i64 !io\n"
            "  (let ((p1 (mk-once 1)) (p2 (mk-once 2)) (p9 (mk-once 9)) (xs (mk-loop 10 0 nil)) (ns (mk-nested 4 5 0 nil)))\n"
-           "    (progn (print (cat (str (fx+ (car p1) (cdr p1))) \",\" (str (fx+ (car p2) (cdr p2))) \",\"\n"
-           "                       (str (fx+ (car p9) (cdr p9))) \",\" (str (sum-xs xs 0)) \",\" (str (sum-nest ns 0)))) 0)))\n"))
+           "    (progn (print (cat (str (fx+ (at p1 0) (at p1 1))) \",\" (str (fx+ (at p2 0) (at p2 1))) \",\"\n"
+           "                       (str (fx+ (at p9 0) (at p9 1))) \",\" (str (sum-xs xs 0)) \",\" (str (sum-nest ns 0)))) 0)))\n"))
     (os-run (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" al-src "--out-elf" al-o2))
     (os-run (list alien "-Os" "--target" "aarch64-linux" "--verify-ir" "--file" al-src "--out-elf" al-os))
     (if (not (null qemu))

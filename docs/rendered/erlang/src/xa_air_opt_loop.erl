@@ -4395,23 +4395,24 @@ xa_air_opt_loop_wf_conds(Wf, Am, Ms, Terms, Fx) ->
         Fx
     ),
     Cs = xa_air_opt_loop_emit(al_cdr(Sb), "lv_sbok", "b1", "l.ne", [al_car(Sb), ['imm-i', 2]], Fx),
-    xa_air_opt_loop_wr_conds(al_nth(1, Wf), Am, al_cdr(Cs), (Terms ++ [al_car(Cs)]), Fx).
+    R = xa_air_opt_loop_wr_conds_rec(al_nth(1, Wf), Am, al_cdr(Cs), [al_car(Cs)], nil, Fx),
+    al_cons(xa_append_fast(Terms, lists:reverse(al_car(R))), al_cdr(R)).
 
-%% Emit pairwise `vw != prev` disjointness terms so `lv-wdisp` never enters an unchecked multi-container clone on aliases.
+%% Emit pairwise `vw != prev` disjointness terms onto reversed `rterms` in O(N) (zero quadratic `append`).
 % local
-xa_air_opt_loop_wr_disj(Vw, Prevs, Ms, Terms, Fx) ->
+xa_air_opt_loop_wr_disj(Vw, Prevs, Ms, Rterms, Fx) ->
     case (Prevs =:= nil orelse Prevs =:= []) of
-        true -> al_cons(Terms, Ms);
+        true -> al_cons(Rterms, Ms);
         false ->
             Dj = xa_air_opt_loop_emit(Ms, "lv_wdj", "b1", "l.ne", [Vw, al_car(Prevs)], Fx),
-            xa_air_opt_loop_wr_disj(Vw, al_cdr(Prevs), al_cdr(Dj), (Terms ++ [al_car(Dj)]), Fx)
+            xa_air_opt_loop_wr_disj(Vw, al_cdr(Prevs), al_cdr(Dj), al_cons(al_car(Dj), Rterms), Fx)
     end.
 
-%% Per-parameter ownership and pairwise disjointness probes over container parameter names `hps`.
+%% Per-parameter ownership and pairwise disjointness probes over container parameter names `hps` onto reversed `rterms`.
 % local
-xa_air_opt_loop_wr_conds_rec(Hps, Am, Ms, Terms, Prevs, Fx) ->
+xa_air_opt_loop_wr_conds_rec(Hps, Am, Ms, Rterms, Prevs, Fx) ->
     case (Hps =:= nil orelse Hps =:= []) of
-        true -> al_cons(Terms, Ms);
+        true -> al_cons(Rterms, Ms);
         false ->
             Vw = xa_air_opt_loop_emit(Ms, "lv_vw", "i64", "l.val.bits", [maps:get(al_car(Hps), Am, nil)], Fx),
             Ob = xa_air_opt_loop_emit(al_cdr(Vw), "lv_ob", "i64", "l.sub", [al_car(Vw), ['imm-i', 5]], Fx),
@@ -4424,7 +4425,7 @@ xa_air_opt_loop_wr_conds_rec(Hps, Am, Ms, Terms, Prevs, Fx) ->
                 Fx
             ),
             Cw = xa_air_opt_loop_emit(al_cdr(Ow), "lv_wok", "b1", "l.ne", [al_car(Ow), ['imm-i', 0]], Fx),
-            Dj = xa_air_opt_loop_wr_disj(al_car(Vw), Prevs, al_cdr(Cw), (Terms ++ [al_car(Cw)]), Fx),
+            Dj = xa_air_opt_loop_wr_disj(al_car(Vw), Prevs, al_cdr(Cw), al_cons(al_car(Cw), Rterms), Fx),
             xa_air_opt_loop_wr_conds_rec(
                 al_cdr(Hps),
                 Am,
@@ -4437,7 +4438,8 @@ xa_air_opt_loop_wr_conds_rec(Hps, Am, Ms, Terms, Prevs, Fx) ->
 
 %% Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
 xa_air_opt_loop_wr_conds(Hps, Am, Ms, Terms, Fx) ->
-    xa_air_opt_loop_wr_conds_rec(Hps, Am, Ms, Terms, nil, Fx).
+    R = xa_air_opt_loop_wr_conds_rec(Hps, Am, Ms, nil, nil, Fx),
+    al_cons(xa_append_fast(Terms, lists:reverse(al_car(R))), al_cdr(R)).
 
 %% Build `(hmap . wmap)` indexing cloned check-block drop counts and probe-block names for O(N) `wf-force`.
 % local

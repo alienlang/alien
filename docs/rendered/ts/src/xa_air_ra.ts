@@ -2531,16 +2531,16 @@ export function xaAirRaRpoDfsLoop(stk: unknown, blks: unknown, coldV: unknown, h
   }
 }
 
-/** Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span. */
-export function xaAirRaRpoUnreachedLoop(i: unknown, nblks: unknown, blks: unknown, coldV: unknown, heads: unknown, vis: unknown, acc: unknown): unknown {
+/** Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order. */
+export function xaAirRaRpoUnreachedLoop(i: unknown, nblks: unknown, blks: unknown, coldV: unknown, heads: unknown, vis: unknown, accRev: unknown): unknown {
   if ((i >= nblks)) {
-    return acc;
+    return reverse(accRev);
   } else if ((!(al_truthy(xaAirRaBsetHas(vis, i))))) {
     const ssuccs = xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks);
     const res = xaAirRaRpoDfsLoop([cons(i, ssuccs)], blks, coldV, heads, nblks, xaAirRaBsetAdd(vis, i), null);
-    return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, heads, head(res), xaAppendFast(acc, tail(res)));
+    return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, heads, head(res), xaRevPrepend(tail(res), accRev));
   } else {
-    return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, heads, vis, acc);
+    return xaAirRaRpoUnreachedLoop(al_wrap((i + 1n)), nblks, blks, coldV, heads, vis, accRev);
   }
 }
 
@@ -2588,16 +2588,15 @@ function xaAirRaRpoHeadsLoopU(stk: unknown, blks: unknown, nblks: unknown, vis: 
 
 /**
  * xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
- * a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
- * the whole order.
+ * each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
  */
 // local
 /** @unique vis: !i64-vec */
-function xaAirRaRpoDfsAllU(stk: unknown, i: unknown, blks: unknown, coldV: unknown, heads: unknown, nblks: unknown, vis: bigint[], rpo: unknown, acc: unknown): unknown {
+function xaAirRaRpoDfsAllU(stk: unknown, i: unknown, blks: unknown, coldV: unknown, heads: unknown, nblks: unknown, vis: bigint[], rpo: unknown, accRev: unknown): unknown {
   if ((stk === null)) {
-    const acc1 = ((rpo === null) ? acc : xaAppendFast(acc, rpo));
+    const acc1 = ((rpo === null) ? accRev : xaRevPrepend(rpo, accRev));
     if ((i >= nblks)) {
-      return acc1;
+      return reverse(acc1);
     } else if (((al_vec_ref(vis, (i >> 5n)) & al_wrap((1n << ((i & 31n) & 63n)))) === 0n)) {
       return xaAirRaRpoDfsAllU([cons(i, xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks))], al_wrap((i + 1n)), blks, coldV, heads, nblks, i64VecSet(vis, (i >> 5n), (al_vec_ref(vis, (i >> 5n)) | al_wrap((1n << ((i & 31n) & 63n))))), null, acc1);
     } else {
@@ -2609,16 +2608,16 @@ function xaAirRaRpoDfsAllU(stk: unknown, i: unknown, blks: unknown, coldV: unkno
     const bid = head(top);
     const remSuccs = tail(top);
     if ((remSuccs === null)) {
-      return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, cons(bid, rpo), acc);
+      return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, cons(bid, rpo), accRev);
     } else {
       const s = head(remSuccs);
       const nstk = cons(cons(bid, tail(remSuccs)), remStk);
       if (((s >= 0n) &&
         (s < nblks) &&
         ((al_vec_ref(vis, (s >> 5n)) & al_wrap((1n << ((s & 31n) & 63n)))) === 0n))) {
-        return xaAirRaRpoDfsAllU(cons(cons(s, xaAirRaRpoOrderSuccs(s, blks, coldV, heads, nblks)), nstk), i, blks, coldV, heads, nblks, i64VecSet(vis, (s >> 5n), (al_vec_ref(vis, (s >> 5n)) | al_wrap((1n << ((s & 31n) & 63n))))), rpo, acc);
+        return xaAirRaRpoDfsAllU(cons(cons(s, xaAirRaRpoOrderSuccs(s, blks, coldV, heads, nblks)), nstk), i, blks, coldV, heads, nblks, i64VecSet(vis, (s >> 5n), (al_vec_ref(vis, (s >> 5n)) | al_wrap((1n << ((s & 31n) & 63n))))), rpo, accRev);
       } else {
-        return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, acc);
+        return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, accRev);
       }
     }
   }
@@ -2643,7 +2642,7 @@ export function xaAirRaRpoOrderCv(mfn: unknown, coldV: unknown): unknown {
     const s0 = xaAirRaRpoOrderSuccs(0n, blks, coldV, heads, nblks);
     const res0 = xaAirRaRpoDfsLoop([cons(0n, s0)], blks, coldV, heads, nblks, s00, null);
     const reachRpo = tail(res0);
-    const allRpo = xaAirRaRpoUnreachedLoop(1n, nblks, blks, coldV, heads, head(res0), reachRpo);
+    const allRpo = xaAirRaRpoUnreachedLoop(1n, nblks, blks, coldV, heads, head(res0), reverse(reachRpo));
     return allRpo;
   }
 }

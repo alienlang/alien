@@ -766,12 +766,12 @@
     ((xa-be-wasm-val-p (car names) valtbl) (xa-be-wasm-filter-vals (cdr names) valtbl (cons (car names) acc)))
     (t (xa-be-wasm-filter-vals (cdr names) valtbl acc))))
 
-;; Remove a list of names from a set map.
+;; Remove a list of names from a set map, short-circuiting empty maps in O(1).
 (def xa-be-wasm-set-del-list (names m)
-  (if (null names) m (xa-be-wasm-set-del-list (cdr names) (del m (car names)))))
+  (if (or (null names) (fx= (map-len m) 0)) m (xa-be-wasm-set-del-list (cdr names) (del m (car names)))))
 
-;; Union of set maps b into a.
-(def xa-be-wasm-set-union (a b) (xa-obj-x64-str-set (map-keys b) a))
+;; Union of set maps `a` and `b` in O(min(|a|, |b|)), returning immediately on empty or `eq` sets.
+(def xa-be-wasm-set-union (a b) (xa-be-wasm-set-union-fast a b))
 
 ;; Names of an instruction's destinations.
 (def xa-be-wasm-dst-names (dsts acc)
@@ -846,9 +846,9 @@
     (cons changed livein)
     (let* ((inf (get infos i))
            (out (xa-be-wasm-live-out (nth 0 inf) livein (map)))
-           (in (xa-be-wasm-set-union (nth 1 inf) (xa-be-wasm-set-del-list (map-keys (nth 2 inf)) out)))
+           (in (xa-be-wasm-set-union (nth 1 inf) (xa-be-wasm-set-diff out (nth 2 inf))))
            (old (xa-be-wasm-set-of livein i))
-           (same (fx= (len (map-keys in)) (len (map-keys old)))))
+           (same (fx= (map-len in) (map-len old))))
       (if same
         (xa-be-wasm-live-sweep infos livein (fx- i 1) changed)
         (xa-be-wasm-live-sweep infos (put livein i in) (fx- i 1) t)))))
@@ -1052,7 +1052,7 @@
     ((null (get outs (car ps))) (xa-be-wasm-ssync-meet (cdr ps) outs found acc))
     ((not found) (xa-be-wasm-ssync-meet (cdr ps) outs t (car (get outs (car ps)))))
     (t (xa-be-wasm-ssync-meet (cdr ps) outs t
-         (xa-be-wasm-ssync-inter (map-keys acc) (car (get outs (car ps))) (map))))))
+         (xa-be-wasm-ssync-meet-pair acc (car (get outs (car ps))))))))
 
 ;; Entry sync set of block bi, or nil while every predecessor is still unknown (optimistic top). The function
 ;; entry block and blocks without predecessors start empty; block parameters are rewritten by edge copies.
@@ -2821,3 +2821,28 @@
       (append g1 (list (xa-be-wasm-g32 (/ (+ memlim 4096) 65536)) (xa-be-wasm-g64 0) (xa-be-wasm-g64 0)
                        (xa-be-wasm-g64 0) (xa-be-wasm-g64 0) (xa-be-wasm-g64 0)))
       g1)))
+
+;; Set difference `out \ kill` in O(min(|out|, |kill|)) via unordered `map-fold`, short-circuiting empty maps in O(1).
+(def- xa-be-wasm-set-diff (out kill)
+  (let ((no (map-len out)) (nk (map-len kill)))
+    (cond
+      ((or (fx= no 0) (fx= nk 0)) out)
+      ((fx<= no nk) (map-fold (lambda (acc k _v) (if (has kill k) acc (put acc k t))) (map) out))
+      (t (map-fold (lambda (acc k _v) (del acc k)) out kill)))))
+
+;; Union of set maps `a` and `b` in O(min(|a|, |b|)) via unordered `map-fold`, returning immediately on empty or `eq` sets.
+(def- xa-be-wasm-set-union-fast (a b)
+  (cond
+    ((eq a b) a)
+    ((fx= (map-len a) 0) b)
+    ((fx= (map-len b) 0) a)
+    ((fx< (map-len a) (map-len b)) (map-fold (lambda (acc k _v) (put acc k t)) b a))
+    (t (map-fold (lambda (acc k _v) (put acc k t)) a b))))
+
+;; Intersect two sync sets `acc` and `p` in O(min(|acc|, |p|)) via unordered `map-fold`, short-circuiting `eq` or empty maps in O(1).
+(def- xa-be-wasm-ssync-meet-pair (acc p)
+  (cond
+    ((or (eq acc p) (fx= (map-len acc) 0)) acc)
+    ((fx= (map-len p) 0) p)
+    ((fx<= (map-len acc) (map-len p)) (map-fold (lambda (m k _v) (if (null (get p k)) m (put m k t))) (map) acc))
+    (t (map-fold (lambda (m k _v) (if (null (get acc k)) m (put m k t))) (map) p))))

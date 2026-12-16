@@ -579,10 +579,11 @@ def xa_air_opt_kb_width(ty) -> int:
     else:
         return 0
 
-# `(l.zext (type i64) x)` is in [0, 2^w - 1] and `(l.sext (type i64) x)` in [-2^(w-1), 2^(w-1) - 1] for the
-# width w of x's type.
+# `(l.zext (type i64) x)` (or 1-arg `(l.zext x)`) is in `[0, 2^w - 1]` and `(l.sext ... x)` in `[-2^(w-1), 2^(w-1) - 1]`.
 def xa_air_opt_kb_ext(zext_p, args, valtbl):
-    w = xa_air_opt_kb_width(xa_air_v_op_type(nth(1, args), valtbl))
+    has_ty = (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+    src = ((nth(1, args) if pairp(tail(args)) else None) if al_truthy(has_ty) else (head(args) if pairp(args) else None))
+    w = (0 if (src is None) else xa_air_opt_kb_width(xa_air_v_op_type(src, valtbl)))
     if al_num_eq(w, 0):
         return None
     elif al_truthy(zext_p):

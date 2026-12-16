@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4506,7 +4506,20 @@ func xaR8mlSczApply(fn any, blocks []any, alI int64, viI int64, czI int64) any {
 			xaAirBlkTerm(al),
 			xaAirBlkAttrs(al),
 		)
-		nvis := xaR8mlSczMergeVi(vis, 0, alWrap((nv - 2)), zis, 0, nz, ldH, stH, map[any]any{}, nil)
+		nvis := xaR8mlSczMergeVi(
+			vis,
+			0,
+			alWrap((nv - 2)),
+			zis,
+			0,
+			nz,
+			ldH,
+			stH,
+			map[any]any{},
+			xaAirFnValtbl(fn),
+			map[any]any{},
+			nil,
+		)
 		__th_1 := xaAirMkBlk(
 			xaAirBlkId(vi),
 			xaAirBlkName(vi),
@@ -4521,9 +4534,35 @@ func xaR8mlSczApply(fn any, blocks []any, alI int64, viI int64, czI int64) any {
 	}
 }
 
+// Allocate a fresh SSA name `(cat pfx (str tag))` absent from `vt` and `taken`; returns `(list nm next-tag taken1)`.
+// local
+func xaR8FreshVar(pfx string, tag int64, vt any, taken any) any {
+	cand := alCat(pfx, alStr(tag))
+	if ((mapp(vt) && alHas(vt, cand)) || alHas(taken, cand)) {
+		return xaR8FreshVar(pfx, alWrap((tag + 1)), vt, taken)
+	} else {
+		return []any{cand, alWrap((tag + 1)), alPut(taken, cand, true)}
+	}
+}
+
+// Pick the smallest `tag >= tag0` whose `mlc<tag>_` and `mlz<tag>_` prefixes are absent from `vt` and `bidx`.
+// local
+func xaR8mlPickTag(tag int64, vt any, bidx any) int64 {
+	s := alStr(tag)
+	pc := alCat("mlc", alCat(s, "_"))
+	pz := alCat("mlz", alCat(s, "_"))
+	if (((!mapp(vt)) || (alTruthy(xaAirOptBwPfxFreeM(vt, pc)) && alTruthy(xaAirOptBwPfxFreeM(vt, pz)))) &&
+		((!mapp(bidx)) ||
+			(alTruthy(xaAirOptBwPfxFreeM(bidx, pc)) && alTruthy(xaAirOptBwPfxFreeM(bidx, pz))))) {
+		return tag
+	} else {
+		return xaR8mlPickTag(alWrap((tag + 1)), vt, bidx)
+	}
+}
+
 // Splice `vis[0..nv2)`, then freshly-named copy of `zis[0..nz)`, then `ld-h`, `st-h` into one instruction vector.
 // local
-func xaR8mlSczMergeVi(vis []any, i int64, nv2 int64, zis []any, j int64, nz int64, ldH any, stH any, rmap any, acc any) any {
+func xaR8mlSczMergeVi(vis []any, i int64, nv2 int64, zis []any, j int64, nz int64, ldH any, stH any, rmap any, vt any, taken any, acc any) any {
 	if (i < nv2) {
 		return xaR8mlSczMergeVi(
 			vis,
@@ -4535,6 +4574,8 @@ func xaR8mlSczMergeVi(vis []any, i int64, nv2 int64, zis []any, j int64, nz int6
 			ldH,
 			stH,
 			rmap,
+			vt,
+			taken,
 			alCons(alVecRef(vis, i), acc),
 		)
 	} else if (j < nz) {
@@ -4542,7 +4583,8 @@ func xaR8mlSczMergeVi(vis []any, i int64, nv2 int64, zis []any, j int64, nz int6
 		ds := xaAirInstDsts(zi)
 		if (pairp(ds) && (alTail(ds) == nil)) {
 			old := xaAirVDstName(alHead(ds))
-			nw := alCat("scz_", old)
+			fr := xaR8FreshVar(alCat("scz_", alCat(old, "_")), 0, vt, taken)
+			nw := nth(0, fr)
 			nzi := xaAirMkInst(
 				[]any{[]any{nw, xaAirVParamType(alHead(ds))}},
 				xaAirInstOp(zi),
@@ -4561,10 +4603,25 @@ func xaR8mlSczMergeVi(vis []any, i int64, nv2 int64, zis []any, j int64, nz int6
 				ldH,
 				stH,
 				alPut(rmap, old, []any{alSym("var"), nw}),
+				vt,
+				nth(2, fr),
 				alCons(nzi, acc),
 			)
 		} else {
-			return xaR8mlSczMergeVi(vis, i, nv2, zis, alWrap((j + 1)), nz, ldH, stH, rmap, alCons(zi, acc))
+			return xaR8mlSczMergeVi(
+				vis,
+				i,
+				nv2,
+				zis,
+				alWrap((j + 1)),
+				nz,
+				ldH,
+				stH,
+				rmap,
+				vt,
+				taken,
+				alCons(zi, acc),
+			)
 		}
 	} else {
 		return xaAirListToVec(reverse(alCons(stH, alCons(ldH, acc))))
@@ -4584,7 +4641,8 @@ func xaR8mlRounds(fn any, tag int64, rem int64, chg any) any {
 		blocks := xaAirFnBlocks(fn)
 		nb := alLen(blocks)
 		sc := xaR8mlScanBlks(blocks, 0, nb, map[any]any{}, map[any]any{})
-		nf := xaR8mlScanRound(fn, 0, tag, alHead(sc), alTail(sc))
+		tag1 := xaR8mlPickTag(tag, xaAirFnValtbl(fn), xaAirFnBlkidx(fn))
+		nf := xaR8mlScanRound(fn, 0, tag1, alHead(sc), alTail(sc))
 		if (nf == nil) {
 			if alTruthy(chg) {
 				return xaAirOptLFnCore(xaAirOptDceFn(xaR8mlSchedCopyZero(fn)))
@@ -4592,7 +4650,7 @@ func xaR8mlRounds(fn any, tag int64, rem int64, chg any) any {
 				return fn
 			}
 		} else {
-			return xaR8mlRounds(nf, alWrap((tag + 1)), alWrap((rem - 1)), true)
+			return xaR8mlRounds(nf, alWrap((tag1 + 1)), alWrap((rem - 1)), true)
 		}
 	}
 }
@@ -5479,13 +5537,17 @@ func xaR8seUsesInsts(insts []any, i int64, n int64, vn any, c int64) any {
 }
 
 // Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`.
+// Returns `(list blocks1 next-tag taken1)` with SSA names proven absent from `vt` and `taken`.
 // local
-func xaR8seSpliceInto(blocks []any, ub int64, iShr any, iAnd any, shrNm any, andNm any, tag any) any {
+func xaR8seSpliceInto(blocks []any, ub int64, iShr any, iAnd any, shrNm any, andNm any, tag int64, vt any, taken any) any {
 	blk := alVecRef(blocks, ub)
 	iv := xaAirBlkInsts(blk)
 	tm := xaAirBlkTerm(blk)
-	ns := alCat(shrNm, alCat("_sk", alStr(tag)))
-	na := alCat(andNm, alCat("_sk", alStr(tag)))
+	fs := xaR8FreshVar(alCat(shrNm, "_sk"), tag, vt, taken)
+	ns := nth(0, fs)
+	fa := xaR8FreshVar(alCat(andNm, "_sk"), tag, vt, nth(2, fs))
+	na := nth(0, fa)
+	nt := func() any { if (nth(1, fs) > nth(1, fa)) { return nth(1, fs) }; return nth(1, fa) }()
 	i1 := xaAirMkInst([]any{[]any{ns, "i64"}}, "l.shr", xaAirInstArgs(iShr), nil, nil, nil)
 	i2 := xaAirMkInst(
 		[]any{[]any{na, "i64"}},
@@ -5500,11 +5562,15 @@ func xaR8seSpliceInto(blocks []any, ub int64, iShr any, iAnd any, shrNm any, and
 	ntm := func() any { if (tm == nil) { return nil }; return xaAirOptSubstTerm(tm, sm) }()
 	at := xaAirBlkAttrs(blk)
 	nat := func() any { if alTruthy(xaAirVHasAttrP(at, "cold")) { return at }; return alCons("cold", at) }()
-	return vecSet(
-		blocks,
-		ub,
-		xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), niv, ntm, nat),
-	)
+	return []any{
+		vecSet(
+			blocks,
+			ub,
+			xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), niv, ntm, nat),
+		),
+		nt,
+		nth(2, fa),
+	}
 }
 
 // Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
@@ -5523,12 +5589,13 @@ func xaR8seRwInsts(insts []any, i int64, n int64, sm any, acc any) any {
 	}
 }
 
-// True when every block in `ubs` is a single-pred non-loop block distinct from `src-b` (and not a loop-header).
+// True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`.
 // local
 func xaR8seUbsOkP(ubs any, srcB int64, blocks []any, pcM any) any {
 	if (ubs == nil) {
 		return true
-	} else if ((alHead(ubs) == srcB) ||
+	} else if ((alHead(ubs) <= 0) ||
+		(alHead(ubs) == srcB) ||
 		alTruthy(func() any {
 			b := alVecRef(blocks, alHead(ubs))
 			return alOr(xaR8mlLhP(b), func() any { return (!(xaR8mlPc(pcM, xaAirBlkName(b)) == 1)) })
@@ -5594,30 +5661,23 @@ func xaR8seScan(fn any, blocks []any, b int64, nb int64, pcM any, tag int64) any
 							xaAirBlkAttrs(blk),
 						),
 					)
-					b1 := xaR8seSpliceAll(ubs, b0, i0, i1, sn, an, tag)
-					nfn := xaAirOptRebuildFn(fn, b1)
-					return xaR8seScan(nfn, xaAirFnBlocks(nfn), alWrap((b + 1)), nb, pcM, alWrap((tag + 2)))
+					sr := xaR8seSpliceAll(ubs, b0, i0, i1, sn, an, tag, xaAirFnValtbl(fn), map[any]any{})
+					nfn := xaAirOptRebuildFn(fn, nth(0, sr))
+					return xaR8seScan(nfn, xaAirFnBlocks(nfn), alWrap((b + 1)), nb, pcM, nth(1, sr))
 				}
 			}
 		}
 	}
 }
 
-// Splice `(i0, i1)` into each target block in `ubs`.
+// Splice `(i0, i1)` into each target block in `ubs`; returns `(list blocks1 next-tag taken1)`.
 // local
-func xaR8seSpliceAll(ubs any, blocks []any, i0 any, i1 any, sn any, an any, tag int64) any {
+func xaR8seSpliceAll(ubs any, blocks []any, i0 any, i1 any, sn any, an any, tag int64, vt any, taken any) any {
 	if (ubs == nil) {
-		return blocks
+		return []any{blocks, tag, taken}
 	} else {
-		return xaR8seSpliceAll(
-			alTail(ubs),
-			xaR8seSpliceInto(blocks, alHead(ubs), i0, i1, sn, an, tag),
-			i0,
-			i1,
-			sn,
-			an,
-			alWrap((tag + 1)),
-		)
+		r := xaR8seSpliceInto(blocks, alHead(ubs), i0, i1, sn, an, tag, vt, taken)
+		return xaR8seSpliceAll(alTail(ubs), nth(0, r), i0, i1, sn, an, nth(1, r), vt, nth(2, r))
 	}
 }
 
@@ -5862,7 +5922,7 @@ func xaR8icMatchArm(incBlk any, jref any) any {
 
 // Scan blocks rewriting `(br cmp (blk-ref B_inc nil) (blk-ref B_join args-f))` into branchless `l.zext` + `l.add`.
 // local
-func xaR8icScan(blocks any, i int64, n int64, bidx any, pcM any, dropM any, tag int64, acc any, chg any) any {
+func xaR8icScan(blocks any, i int64, n int64, bidx any, pcM any, vt any, dropM any, tag int64, taken any, acc any, chg any) any {
 	if (i >= n) {
 		if alTruthy(chg) {
 			return alCons(xaR8icPrune(reverse(acc), dropM, 0, nil), true)
@@ -5874,7 +5934,7 @@ func xaR8icScan(blocks any, i int64, n int64, bidx any, pcM any, dropM any, tag 
 		bn := xaAirBlkName(blk)
 		tm := xaAirBlkTerm(blk)
 		if (alHas(dropM, bn) || (tm == nil) || (!(alEqual(alStr(xaAirTermOp(tm)), "br")))) {
-			return xaR8icScan(blocks, alWrap((i + 1)), n, bidx, pcM, dropM, tag, alCons(blk, acc), chg)
+			return xaR8icScan(blocks, alWrap((i + 1)), n, bidx, pcM, vt, dropM, tag, taken, alCons(blk, acc), chg)
 		} else {
 			tas := xaAirTermArgs(tm)
 			cOp := nth(0, tas)
@@ -5892,15 +5952,23 @@ func xaR8icScan(blocks any, i int64, n int64, bidx any, pcM any, dropM any, tag 
 					return -1
 				}
 			}()
-			m := func() any { if (tid >= 0) { return xaR8icMatchArm(alVecRef(blocks, tid), fref) }; return nil }()
+			m := func() any { if (tid > 0) { return xaR8icMatchArm(alVecRef(blocks, tid), fref) }; return nil }()
 			if (m == nil) {
-				return xaR8icScan(blocks, alWrap((i + 1)), n, bidx, pcM, dropM, tag, alCons(blk, acc), chg)
+				return xaR8icScan(blocks, alWrap((i + 1)), n, bidx, pcM, vt, dropM, tag, taken, alCons(blk, acc), chg)
 			} else {
 				v1 := nth(0, m)
 				vOp := nth(1, m)
 				argsT := nth(2, m)
-				vz := alCat("_r8ic_", alStr(tag))
-				iZ := xaAirMkInst([]any{[]any{vz, "i64"}}, "l.zext", []any{cOp}, nil, nil, nil)
+				fr := xaR8FreshVar("_r8ic_", tag, vt, taken)
+				vz := nth(0, fr)
+				iZ := xaAirMkInst(
+					[]any{[]any{vz, "i64"}},
+					"l.zext",
+					[]any{[]any{alSym("imm-type"), "i64"}, cOp},
+					nil,
+					nil,
+					nil,
+				)
 				iA := xaAirMkInst(
 					[]any{[]any{v1, "i64"}},
 					"l.add",
@@ -5924,8 +5992,10 @@ func xaR8icScan(blocks any, i int64, n int64, bidx any, pcM any, dropM any, tag 
 					n,
 					bidx,
 					pcM,
+					vt,
 					alPut(dropM, tnm, true),
-					alWrap((tag + 1)),
+					nth(1, fr),
+					nth(2, fr),
 					alCons(nblk, acc),
 					true,
 				)
@@ -5975,7 +6045,19 @@ func xaAirOptR8IfconvIncFn(fn any) any {
 		return fn
 	} else {
 		pcM := alTail(xaR8mlScanBlks(blocks, 0, nb, map[any]any{}, map[any]any{}))
-		r := xaR8icScan(blocks, 0, nb, bidx, pcM, map[any]any{}, 0, nil, nil)
+		r := xaR8icScan(
+			blocks,
+			0,
+			nb,
+			bidx,
+			pcM,
+			xaAirFnValtbl(fn),
+			map[any]any{},
+			0,
+			map[any]any{},
+			nil,
+			nil,
+		)
 		if alTruthy(alTail(r)) {
 			return xaAirOptRebuildFn(fn, alHead(r))
 		} else {

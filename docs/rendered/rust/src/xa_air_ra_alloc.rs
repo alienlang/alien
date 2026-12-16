@@ -2862,7 +2862,7 @@ pub fn xa_air_ra_ae_exact_live_locs(blks: Val, bid: Val, i_ae: Val, live_in: Val
     } else {
         HashMap::new()
     };
-    xa_air_ra_chk_ae_live_locs(map_keys(live_after), dset, loc_map, vrep_m, HashMap::new())
+    xa_air_ra_chk_ae_live_locs_map(live_after, dset, loc_map, vrep_m)
 }
 
 /// True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).

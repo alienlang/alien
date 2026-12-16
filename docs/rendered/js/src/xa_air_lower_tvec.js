@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 282 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4830,14 +4830,29 @@ function xaAirWproofAtomsSubP(as, bs) {
   }
 }
 
-/** `acc` with every atom of `as` it lacks appended. */
+/** `acc` with every atom of `as` it lacks appended once in expected O(|acc| + |as|) using a seen-map (order preserved). */
+// local
+function xaAirWproofAtomsUnionRev(acc, seed, as, seen, addRev) {
+  if ((!(seed === null))) {
+    return xaAirWproofAtomsUnionRev(acc, tail(seed), as, mapPut(seen, head(seed), true), addRev);
+  } else if ((as === null)) {
+    if ((addRev === null)) {
+      return acc;
+    } else {
+      return xaAppendFast(acc, reverse(addRev));
+    }
+  } else if (seen.has(head(as))) {
+    return xaAirWproofAtomsUnionRev(acc, null, tail(as), seen, addRev);
+  } else {
+    return xaAirWproofAtomsUnionRev(acc, null, tail(as), mapPut(seen, head(as), true), cons(head(as), addRev));
+  }
+}
+
 function xaAirWproofAtomsUnion(acc, as) {
   if ((as === null)) {
     return acc;
-  } else if (al_truthy(xaAirH2lBceMemP(head(as), acc))) {
-    return xaAirWproofAtomsUnion(acc, tail(as));
   } else {
-    return xaAirWproofAtomsUnion(xaAppendFast(acc, [head(as)]), tail(as));
+    return xaAirWproofAtomsUnionRev(acc, acc, as, new Map(), null);
   }
 }
 

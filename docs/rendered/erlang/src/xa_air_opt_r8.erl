@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 211 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_r22_fn/1, xa_air_r1_collect_lt/11, xa_air_r1_lt_ok_p/9, xa_air_r1_any_dom_s3/6, xa_air_opt_lv_lin_mul/4, xa_air_opt_lv_lin_mul_root/3, xa_air_opt_lv_match_sdiv/2, xa_air_opt_lv_match_fdiv/2, xa_air_opt_lv_match_fmod/3, xa_air_opt_lv_i32_unwrap/1, xa_air_opt_lv_i32_get_iv/2, xa_air_opt_lv_i32_lnames/3, xa_air_opt_lv_sv_small_div/7, xa_air_opt_r8_memloop_fn/1, xa_air_opt_r8_fold_idx_mem_fn/1, xa_air_opt_r8_constprop_index/1, xa_air_opt_r8_constprop_mod/2, xa_air_opt_r8_sink_extract_fn/1, xa_air_opt_r8_cold_ret_fn/1, xa_air_opt_r8_ifconv_inc_fn/1, xa_air_rt_s_sum_atom/2, xa_air_rt_s_sum_atom_p/1, xa_air_rt_s_sum_parts/1, xa_air_rt_s_sum_atoms_for/3, xa_air_rt_s_sum_noovf_p/3, xa_air_rt_s_prop_sum_lb/3, xa_air_rt_s_sum_inbounds_p/5, xa_air_rt_s_lin_sum_atom/2, xa_air_rt_s_post_cmp_sums/3, xa_air_rt_s_elim_sums/2, xa_air_rt_s_sum_has_p/2, xa_air_rt_s_sum3_after_while/5, xa_air_rt_s_while_nonzero_trip/4, xa_air_dt_unsafe_p/3, xa_air_opt_dedup_traps_fn/1, xa_air_r8_mk/4, xa_air_r8_opstr/1, xa_air_r8_load3_var/2, xa_air_r8_term_edges/4, xa_air_r8_ren_blk/6, xa_air_r8_emit_zand/5, xa_air_r8_fresh_n/5, xa_air_r8_loop_ctx/4, xa_air_r8_hdr_dset/4, xa_air_kd_sec_backs/7, xa_air_opt_kd_sec_bounds/9, xa_air_kd_has_self_tc_p/4, xa_air_kd_param_rng_fact/2, xa_air_kd_merge_b0_seed/2, xa_air_kd_build_mod8_m/5, xa_air_kd_stamp_hdr_rngs/4]).
 
@@ -3936,7 +3936,20 @@ xa_r8ml_scz_apply(Fn, Blocks, AlI, ViI, CzI) ->
                 xa_air_blk_term(Al),
                 xa_air_blk_attrs(Al)
             ),
-            Nvis = xa_r8ml_scz_merge_vi(Vis, 0, al_wrap((Nv - 2)), Zis, 0, Nz, LdH, StH, #{}, nil),
+            Nvis = xa_r8ml_scz_merge_vi(
+                Vis,
+                0,
+                al_wrap((Nv - 2)),
+                Zis,
+                0,
+                Nz,
+                LdH,
+                StH,
+                #{},
+                xa_air_fn_valtbl(Fn),
+                #{},
+                nil
+            ),
             _Th1 = xa_air_mk_blk(
                 xa_air_blk_id(Vi),
                 xa_air_blk_name(Vi),
@@ -3950,10 +3963,37 @@ xa_r8ml_scz_apply(Fn, Blocks, AlI, ViI, CzI) ->
             xa_air_opt_l_fn_core(_Th3)
     end.
 
+%% Allocate a fresh SSA name `(cat pfx (str tag))` absent from `vt` and `taken`; returns `(list nm next-tag taken1)`.
+% local
+% -spec xa_r8_fresh_var(string(), integer(), any(), any()) -> any().
+xa_r8_fresh_var(Pfx, Tag, Vt, Taken) ->
+    Cand = (Pfx ++ al_str(Tag)),
+    case ((is_map(Vt) andalso maps:is_key(Cand, Vt)) orelse maps:is_key(Cand, Taken)) of
+        true -> xa_r8_fresh_var(Pfx, al_wrap((Tag + 1)), Vt, Taken);
+        false -> [Cand, al_wrap((Tag + 1)), al_put(Taken, Cand, true)]
+    end.
+
+%% Pick the smallest `tag >= tag0` whose `mlc<tag>_` and `mlz<tag>_` prefixes are absent from `vt` and `bidx`.
+% local
+% -spec xa_r8ml_pick_tag(integer(), any(), any()) -> integer().
+xa_r8ml_pick_tag(Tag, Vt, Bidx) ->
+    S = al_str(Tag),
+    Pc = ("mlc" ++ (S ++ "_")),
+    Pz = ("mlz" ++ (S ++ "_")),
+    case (((not is_map(Vt)) orelse
+            (al_truthy(xa_air_opt_bw_pfx_free_m(Vt, Pc)) andalso
+                al_truthy(xa_air_opt_bw_pfx_free_m(Vt, Pz)))) andalso
+        ((not is_map(Bidx)) orelse
+            (al_truthy(xa_air_opt_bw_pfx_free_m(Bidx, Pc)) andalso
+                al_truthy(xa_air_opt_bw_pfx_free_m(Bidx, Pz))))) of
+        true -> Tag;
+        false -> xa_r8ml_pick_tag(al_wrap((Tag + 1)), Vt, Bidx)
+    end.
+
 %% Splice `vis[0..nv2)`, then freshly-named copy of `zis[0..nz)`, then `ld-h`, `st-h` into one instruction vector.
 % local
-% -spec xa_r8ml_scz_merge_vi(list(), integer(), integer(), list(), integer(), integer(), any(), any(), any(), any()) -> any().
-xa_r8ml_scz_merge_vi(Vis, I, Nv2, Zis, J, Nz, LdH, StH, Rmap, Acc) ->
+% -spec xa_r8ml_scz_merge_vi(list(), integer(), integer(), list(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
+xa_r8ml_scz_merge_vi(Vis, I, Nv2, Zis, J, Nz, LdH, StH, Rmap, Vt, Taken, Acc) ->
     case (I < Nv2) of
         true -> xa_r8ml_scz_merge_vi(
             Vis,
@@ -3965,6 +4005,8 @@ xa_r8ml_scz_merge_vi(Vis, I, Nv2, Zis, J, Nz, LdH, StH, Rmap, Acc) ->
             LdH,
             StH,
             Rmap,
+            Vt,
+            Taken,
             al_cons(al_at(Vis, I), Acc)
         );
         false -> case (J < Nz) of
@@ -3973,7 +4015,8 @@ xa_r8ml_scz_merge_vi(Vis, I, Nv2, Zis, J, Nz, LdH, StH, Rmap, Acc) ->
             case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
                 true ->
                     Old = xa_air_v_dst_name(al_car(Ds)),
-                    Nw = ("scz_" ++ Old),
+                    Fr = xa_r8_fresh_var(("scz_" ++ (Old ++ "_")), 0, Vt, Taken),
+                    Nw = al_nth(0, Fr),
                     Nzi = xa_air_mk_inst(
                         [[Nw, xa_air_v_param_type(al_car(Ds))]],
                         xa_air_inst_op(Zi),
@@ -3992,9 +4035,25 @@ xa_r8ml_scz_merge_vi(Vis, I, Nv2, Zis, J, Nz, LdH, StH, Rmap, Acc) ->
                         LdH,
                         StH,
                         al_put(Rmap, Old, [var, Nw]),
+                        Vt,
+                        al_nth(2, Fr),
                         al_cons(Nzi, Acc)
                     );
-                false -> xa_r8ml_scz_merge_vi(Vis, I, Nv2, Zis, al_wrap((J + 1)), Nz, LdH, StH, Rmap, al_cons(Zi, Acc))
+                false ->
+                    xa_r8ml_scz_merge_vi(
+                        Vis,
+                        I,
+                        Nv2,
+                        Zis,
+                        al_wrap((J + 1)),
+                        Nz,
+                        LdH,
+                        StH,
+                        Rmap,
+                        Vt,
+                        Taken,
+                        al_cons(Zi, Acc)
+                    )
             end;
             false -> xa_air_list_to_vec(lists:reverse([StH | al_cons(LdH, Acc)]))
         end
@@ -4014,14 +4073,15 @@ xa_r8ml_rounds(Fn, Tag, Rem, Chg) ->
             Blocks = xa_air_fn_blocks(Fn),
             Nb = al_len(Blocks),
             Sc = xa_r8ml_scan_blks(Blocks, 0, Nb, #{}, #{}),
-            Nf = xa_r8ml_scan_round(Fn, 0, Tag, al_car(Sc), al_cdr(Sc)),
+            Tag1 = xa_r8ml_pick_tag(Tag, xa_air_fn_valtbl(Fn), xa_air_fn_blkidx(Fn)),
+            Nf = xa_r8ml_scan_round(Fn, 0, Tag1, al_car(Sc), al_cdr(Sc)),
             case (Nf =:= nil orelse Nf =:= []) of
                 true ->
                     case al_truthy(Chg) of
                         true -> xa_air_opt_l_fn_core(xa_air_opt_dce_fn(xa_r8ml_sched_copy_zero(Fn)));
                         false -> Fn
                     end;
-                false -> xa_r8ml_rounds(Nf, al_wrap((Tag + 1)), al_wrap((Rem - 1)), true)
+                false -> xa_r8ml_rounds(Nf, al_wrap((Tag1 + 1)), al_wrap((Rem - 1)), true)
             end
     end.
 
@@ -4968,14 +5028,21 @@ xa_r8se_uses_insts(Insts, I, N, Vn, C) ->
     end.
 
 %% Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`.
+%% Returns `(list blocks1 next-tag taken1)` with SSA names proven absent from `vt` and `taken`.
 % local
-% -spec xa_r8se_splice_into(list(), integer(), any(), any(), any(), any(), any()) -> any().
-xa_r8se_splice_into(Blocks, Ub, IShr, IAnd, ShrNm, AndNm, Tag) ->
+% -spec xa_r8se_splice_into(list(), integer(), any(), any(), any(), any(), integer(), any(), any()) -> any().
+xa_r8se_splice_into(Blocks, Ub, IShr, IAnd, ShrNm, AndNm, Tag, Vt, Taken) ->
     Blk = al_at(Blocks, Ub),
     Iv = xa_air_blk_insts(Blk),
     Tm = xa_air_blk_term(Blk),
-    Ns = (ShrNm ++ ("_sk" ++ al_str(Tag))),
-    Na = (AndNm ++ ("_sk" ++ al_str(Tag))),
+    Fs = xa_r8_fresh_var((ShrNm ++ "_sk"), Tag, Vt, Taken),
+    Ns = al_nth(0, Fs),
+    Fa = xa_r8_fresh_var((AndNm ++ "_sk"), Tag, Vt, al_nth(2, Fs)),
+    Na = al_nth(0, Fa),
+    Nt = case (al_nth(1, Fs) > al_nth(1, Fa)) of
+        true -> al_nth(1, Fs);
+        false -> al_nth(1, Fa)
+    end,
     I1 = xa_air_mk_inst([[Ns, "i64"]], "l.shr", xa_air_inst_args(IShr), nil, nil, nil),
     I2 = xa_air_mk_inst(
         [[Na, "i64"]],
@@ -4996,11 +5063,15 @@ xa_r8se_splice_into(Blocks, Ub, IShr, IAnd, ShrNm, AndNm, Tag) ->
         true -> At;
         false -> al_cons("cold", At)
     end,
-    vec_set(
-        Blocks,
-        Ub,
-        xa_air_mk_blk(xa_air_blk_id(Blk), xa_air_blk_name(Blk), xa_air_blk_params(Blk), Niv, Ntm, Nat)
-    ).
+    [
+        vec_set(
+            Blocks,
+            Ub,
+            xa_air_mk_blk(xa_air_blk_id(Blk), xa_air_blk_name(Blk), xa_air_blk_params(Blk), Niv, Ntm, Nat)
+        ),
+        Nt,
+        al_nth(2, Fa)
+    ].
 
 %% Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`.
 % local
@@ -5018,13 +5089,14 @@ xa_r8se_rw_insts(Insts, I, N, Sm, Acc) ->
             )
     end.
 
-%% True when every block in `ubs` is a single-pred non-loop block distinct from `src-b` (and not a loop-header).
+%% True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`.
 % local
 % -spec xa_r8se_ubs_ok_p(any(), integer(), list(), any()) -> any().
 xa_r8se_ubs_ok_p(Ubs, SrcB, Blocks, PcM) ->
     case (Ubs =:= nil orelse Ubs =:= []) of
         true -> true;
-        false -> case ((al_car(Ubs) =:= SrcB) orelse
+        false -> case ((al_car(Ubs) =< 0) orelse
+            (al_car(Ubs) =:= SrcB) orelse
             al_truthy(begin
                 B = al_at(Blocks, al_car(Ubs)),
                 case xa_r8ml_lh_p(B) of
@@ -5099,30 +5171,23 @@ xa_r8se_scan(Fn, Blocks, B, Nb, PcM, Tag) ->
                                             xa_air_blk_attrs(Blk)
                                         )
                                     ),
-                                    B1 = xa_r8se_splice_all(Ubs, B0, I0, I1, Sn, An, Tag),
-                                    Nfn = xa_air_opt_rebuild_fn(Fn, B1),
-                                    xa_r8se_scan(Nfn, xa_air_fn_blocks(Nfn), al_wrap((B + 1)), Nb, PcM, al_wrap((Tag + 2)))
+                                    Sr = xa_r8se_splice_all(Ubs, B0, I0, I1, Sn, An, Tag, xa_air_fn_valtbl(Fn), #{}),
+                                    Nfn = xa_air_opt_rebuild_fn(Fn, al_nth(0, Sr)),
+                                    xa_r8se_scan(Nfn, xa_air_fn_blocks(Nfn), al_wrap((B + 1)), Nb, PcM, al_nth(1, Sr))
                             end
                     end
             end
     end.
 
-%% Splice `(i0, i1)` into each target block in `ubs`.
+%% Splice `(i0, i1)` into each target block in `ubs`; returns `(list blocks1 next-tag taken1)`.
 % local
-% -spec xa_r8se_splice_all(any(), list(), any(), any(), any(), any(), integer()) -> any().
-xa_r8se_splice_all(Ubs, Blocks, I0, I1, Sn, An, Tag) ->
+% -spec xa_r8se_splice_all(any(), list(), any(), any(), any(), any(), integer(), any(), any()) -> any().
+xa_r8se_splice_all(Ubs, Blocks, I0, I1, Sn, An, Tag, Vt, Taken) ->
     case (Ubs =:= nil orelse Ubs =:= []) of
-        true -> Blocks;
+        true -> [Blocks, Tag, Taken];
         false ->
-            xa_r8se_splice_all(
-                al_cdr(Ubs),
-                xa_r8se_splice_into(Blocks, al_car(Ubs), I0, I1, Sn, An, Tag),
-                I0,
-                I1,
-                Sn,
-                An,
-                al_wrap((Tag + 1))
-            )
+            R = xa_r8se_splice_into(Blocks, al_car(Ubs), I0, I1, Sn, An, Tag, Vt, Taken),
+            xa_r8se_splice_all(al_cdr(Ubs), al_nth(0, R), I0, I1, Sn, An, al_nth(1, R), Vt, al_nth(2, R))
     end.
 
 %% General-purpose pass sinking unused leading bitfield extracts out of branch headers into exclusive cold children.
@@ -5393,8 +5458,8 @@ xa_r8ic_match_arm(IncBlk, Jref) ->
 
 %% Scan blocks rewriting `(br cmp (blk-ref B_inc nil) (blk-ref B_join args-f))` into branchless `l.zext` + `l.add`.
 % local
-% -spec xa_r8ic_scan(any(), integer(), integer(), any(), any(), any(), integer(), any(), any()) -> any().
-xa_r8ic_scan(Blocks, I, N, Bidx, PcM, DropM, Tag, Acc, Chg) ->
+% -spec xa_r8ic_scan(any(), integer(), integer(), any(), any(), any(), any(), integer(), any(), any(), any()) -> any().
+xa_r8ic_scan(Blocks, I, N, Bidx, PcM, Vt, DropM, Tag, Taken, Acc, Chg) ->
     case (I >= N) of
         true ->
             case al_truthy(Chg) of
@@ -5408,7 +5473,7 @@ xa_r8ic_scan(Blocks, I, N, Bidx, PcM, DropM, Tag, Acc, Chg) ->
             case (maps:is_key(Bn, DropM) orelse
                 (Tm =:= nil orelse Tm =:= []) orelse
                 (not (al_str(xa_air_term_op(Tm)) =:= "br"))) of
-                true -> xa_r8ic_scan(Blocks, al_wrap((I + 1)), N, Bidx, PcM, DropM, Tag, al_cons(Blk, Acc), Chg);
+                true -> xa_r8ic_scan(Blocks, al_wrap((I + 1)), N, Bidx, PcM, Vt, DropM, Tag, Taken, al_cons(Blk, Acc), Chg);
                 false ->
                     Tas = xa_air_term_args(Tm),
                     COp = al_nth(0, Tas),
@@ -5423,18 +5488,19 @@ xa_r8ic_scan(Blocks, I, N, Bidx, PcM, DropM, Tag, Acc, Chg) ->
                         true -> maps:get(Tnm, Bidx, nil);
                         false -> -1
                     end,
-                    M = case (Tid >= 0) of
+                    M = case (Tid > 0) of
                         true -> xa_r8ic_match_arm(al_at(Blocks, Tid), Fref);
                         false -> nil
                     end,
                     case (M =:= nil orelse M =:= []) of
-                        true -> xa_r8ic_scan(Blocks, al_wrap((I + 1)), N, Bidx, PcM, DropM, Tag, al_cons(Blk, Acc), Chg);
+                        true -> xa_r8ic_scan(Blocks, al_wrap((I + 1)), N, Bidx, PcM, Vt, DropM, Tag, Taken, al_cons(Blk, Acc), Chg);
                         false ->
                             V1 = al_nth(0, M),
                             VOp = al_nth(1, M),
                             ArgsT = al_nth(2, M),
-                            Vz = ("_r8ic_" ++ al_str(Tag)),
-                            IZ = xa_air_mk_inst([[Vz, "i64"]], "l.zext", [COp], nil, nil, nil),
+                            Fr = xa_r8_fresh_var("_r8ic_", Tag, Vt, Taken),
+                            Vz = al_nth(0, Fr),
+                            IZ = xa_air_mk_inst([[Vz, "i64"]], "l.zext", [['imm-type', "i64"], COp], nil, nil, nil),
                             IA = xa_air_mk_inst([[V1, "i64"]], "l.add", [VOp, [var, Vz]], nil, nil, nil),
                             Iv = xa_air_blk_insts(Blk),
                             Niv = xa_air_opt_licm_vec_append(Iv, 0, al_len(Iv), [IZ, IA], nil),
@@ -5451,8 +5517,10 @@ xa_r8ic_scan(Blocks, I, N, Bidx, PcM, DropM, Tag, Acc, Chg) ->
                                 N,
                                 Bidx,
                                 PcM,
+                                Vt,
                                 al_put(DropM, Tnm, true),
-                                al_wrap((Tag + 1)),
+                                al_nth(1, Fr),
+                                al_nth(2, Fr),
                                 al_cons(Nblk, Acc),
                                 true
                             )
@@ -5504,7 +5572,7 @@ xa_air_opt_r8_ifconv_inc_fn(Fn) ->
         true -> Fn;
         false ->
             PcM = al_cdr(xa_r8ml_scan_blks(Blocks, 0, Nb, #{}, #{})),
-            R = xa_r8ic_scan(Blocks, 0, Nb, Bidx, PcM, #{}, 0, nil, nil),
+            R = xa_r8ic_scan(Blocks, 0, Nb, Bidx, PcM, xa_air_fn_valtbl(Fn), #{}, 0, #{}, nil, nil),
             case al_truthy(al_cdr(R)) of
                 true -> xa_air_opt_rebuild_fn(Fn, al_car(R));
                 false -> Fn

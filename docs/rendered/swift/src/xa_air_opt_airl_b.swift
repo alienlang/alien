@@ -647,7 +647,7 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
             if (one != nil &&
                 (facts == nil ||
                     !((xaAirOptTagsHasP(facts, "unique")) != nil || (xaAirOptTagsHasP(facts, "young")) != nil)) &&
-                !(xaAirOptGvnSpecialAttrsP(attrs) != nil)) {
+                (attrs == nil || !(xaAirOptGvnSpecialAttrsP(attrs) != nil))) {
                 if sbLoad != nil {
                     return xaAirOptGvnSandboxKey(iargs, attrs)
                 } else if (vctx1 == nil || Int64((nth(0, vctx1)).count) == 0) {
@@ -659,17 +659,24 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
                 return nil
             }
         }())
-        let key = ((cold != nil && xaAirOptGvnArithKeyP(key0) != nil) ? nil : key0)
+        let key = ((cold != nil && key0 != nil && xaAirOptGvnArithKeyP(key0) != nil) ? nil : key0)
         let subChg = (chg != nil || !(orig == ins))
         if key == nil {
+            let isAexit = op == "h.arena.exit"
+            let isSt = (!(hi != nil) && attrs == nil && (op == "l.store" || op == "l.storex"))
+            let lb1Ne = Int64(lb1.count) > 0
+            let barP = ((avNonempty != nil || lb1Ne != nil) &&
+                !(isAexit != nil) &&
+                !(isSt != nil) &&
+                (xaAirOptGvnBarrierP(op, attrs)) != nil)
             let next = ({
                 if !(avNonempty != nil) {
                     return av
-                } else if op == "h.arena.exit" {
+                } else if isAexit != nil {
                     return xaAirOptGvnAvEmpty()
-                } else if (!(hi != nil) && attrs == nil && (op == "l.store" || op == "l.storex")) {
+                } else if isSt != nil {
                     return xaAirOptGvnFilterStore(av, op, xaAirInstArgs(ins), valtbl)
-                } else if (xaAirOptGvnBarrierP(op, attrs)) != nil {
+                } else if barP != nil {
                     return xaAirOptGvnOnBarrier(op, attrs, av, vctx1, valtbl)
                 } else {
                     return av
@@ -697,7 +704,7 @@ private func xaAirOptGvnInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ av: Any?
                 hi,
                 valtbl,
                 vctx1,
-                xaAirOptGvnLb1Next(op, attrs, lb1)
+                ((lb1Ne != nil && (isAexit != nil || isSt != nil || barP != nil)) ? [:] : lb1)
             )
         } else {
             let dst = dsts.0

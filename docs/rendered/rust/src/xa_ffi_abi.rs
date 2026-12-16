@@ -3480,6 +3480,7 @@ fn xa_ffi_cstr_verify_one(fn_: Val, bs_mask: Val, str_mask: Val, fix_mask: Val, 
     if (al_eq(sm, sym("fail")) ||
         al_eq(bsm, sym("fail")) ||
         al_eq(fm_local, sym("fail")) ||
+        (nth(8, st)).is_none() ||
         (!(al_truthy(&(xa_be_x64_leaf_all_fix_p(nth(5, st), sm)))))) {
         sym("fail")
     } else {

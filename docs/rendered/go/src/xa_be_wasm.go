@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 249 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 252 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -135,6 +135,13 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -144,6 +151,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alDel(m any, k any) map[any]any {
 	mp, ok := m.(map[any]any)
 	if !ok { panic("map-del: expected map") }
@@ -1780,18 +1788,18 @@ func xaBeWasmFilterVals(names any, valtbl any, acc any) any {
 	}
 }
 
-// Remove a list of names from a set map.
+// Remove a list of names from a set map, short-circuiting empty maps in O(1).
 func xaBeWasmSetDelList(names any, m any) any {
-	if (names == nil) {
+	if ((names == nil) || (alLen(m) == 0)) {
 		return m
 	} else {
 		return xaBeWasmSetDelList(alTail(names), alDel(m, alHead(names)))
 	}
 }
 
-// Union of set maps b into a.
+// Union of set maps `a` and `b` in O(min(|a|, |b|)), returning immediately on empty or `eq` sets.
 func xaBeWasmSetUnion(a any, b any) any {
-	return xaObjX64StrSet(mapKeys(b), a)
+	return xaBeWasmSetUnionFast(a, b)
 }
 
 // Names of an instruction's destinations.
@@ -1917,9 +1925,9 @@ func xaBeWasmLiveSweep(infos any, livein any, i any, changed any) any {
 	} else {
 		inf := alGet(infos, i)
 		out := xaBeWasmLiveOut(nth(0, inf), livein, map[any]any{})
-		in := xaBeWasmSetUnion(nth(1, inf), xaBeWasmSetDelList(mapKeys(nth(2, inf)), out))
+		in := xaBeWasmSetUnion(nth(1, inf), xaBeWasmSetDiff(out, nth(2, inf)))
 		old := xaBeWasmSetOf(livein, i)
-		same := (alLen(mapKeys(in)) == alLen(mapKeys(old)))
+		same := (alLen(in) == alLen(old))
 		if alTruthy(same) {
 			return xaBeWasmLiveSweep(infos, livein, alWrap((i - 1)), changed)
 		} else {
@@ -2277,7 +2285,7 @@ func xaBeWasmSsyncMeet(ps any, outs any, found any, acc any) any {
 			alTail(ps),
 			outs,
 			true,
-			xaBeWasmSsyncInter(mapKeys(acc), alHead(alGet(outs, alHead(ps))), map[any]any{}),
+			xaBeWasmSsyncMeetPair(acc, alHead(alGet(outs, alHead(ps)))),
 		)
 	}
 }
@@ -6077,6 +6085,74 @@ func xaBeWasmGlobals(memlim any, ffiBase any, ffiLimit any, mc any) any {
 		)
 	} else {
 		return g1
+	}
+}
+
+// Set difference `out \ kill` in O(min(|out|, |kill|)) via unordered `map-fold`, short-circuiting empty maps in O(1).
+// local
+func xaBeWasmSetDiff(out any, kill any) any {
+	no := alLen(out)
+	nk := alLen(kill)
+	if ((no == 0) || (nk == 0)) {
+		return out
+	} else if (no <= nk) {
+		return alMapFold(func(acc any, k any, _v any) any {
+			if alHas(kill, k) {
+				return acc
+			} else {
+				return alPut(acc, k, true)
+			}
+		}, map[any]any{}, out)
+	} else {
+		return alMapFold(func(acc any, k any, _v any) any {
+			return alDel(acc, k)
+		}, out, kill)
+	}
+}
+
+// Union of set maps `a` and `b` in O(min(|a|, |b|)) via unordered `map-fold`, returning immediately on empty or `eq` sets.
+// local
+func xaBeWasmSetUnionFast(a any, b any) any {
+	if alEq(a, b) {
+		return a
+	} else if (alLen(a) == 0) {
+		return b
+	} else if (alLen(b) == 0) {
+		return a
+	} else if (alLen(a) < alLen(b)) {
+		return alMapFold(func(acc any, k any, _v any) any {
+			return alPut(acc, k, true)
+		}, b, a)
+	} else {
+		return alMapFold(func(acc any, k any, _v any) any {
+			return alPut(acc, k, true)
+		}, a, b)
+	}
+}
+
+// Intersect two sync sets `acc` and `p` in O(min(|acc|, |p|)) via unordered `map-fold`, short-circuiting `eq` or empty maps in O(1).
+// local
+func xaBeWasmSsyncMeetPair(acc any, p any) any {
+	if (alEq(acc, p) || (alLen(acc) == 0)) {
+		return acc
+	} else if (alLen(p) == 0) {
+		return p
+	} else if (alLen(acc) <= alLen(p)) {
+		return alMapFold(func(m any, k any, _v any) any {
+			if (alGet(p, k) == nil) {
+				return m
+			} else {
+				return alPut(m, k, true)
+			}
+		}, map[any]any{}, acc)
+	} else {
+		return alMapFold(func(m any, k any, _v any) any {
+			if (alGet(acc, k) == nil) {
+				return m
+			} else {
+				return alPut(m, k, true)
+			}
+		}, map[any]any{}, p)
 	}
 }
 

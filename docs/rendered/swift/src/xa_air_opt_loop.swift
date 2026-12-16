@@ -3583,23 +3583,24 @@ func xaAirOptLoopWfConds(_ wf: Any?, _ am: Any?, _ ms: Any?, _ terms: Any?, _ fx
         fx
     )
     let cs = xaAirOptLoopEmit(sb.1, "lv_sbok", "b1", "l.ne", [sb.0, ["imm-i", 2]], fx)
-    return xaAirOptLoopWrConds(nth(1, wf), am, cs.1, append(terms, [cs.0]), fx)
+    let r = xaAirOptLoopWrCondsRec(nth(1, wf), am, cs.1, [cs.0], nil, fx)
+    return (xaAppendFast(terms, reverse(r.0)), r.1)
 }
 
-/// Emit pairwise `vw != prev` disjointness terms so `lv-wdisp` never enters an unchecked multi-container clone on aliases.
-private func xaAirOptLoopWrDisj(_ vw: Any?, _ prevs: Any?, _ ms: Any?, _ terms: Any?, _ fx: Any?) -> Any? {
+/// Emit pairwise `vw != prev` disjointness terms onto reversed `rterms` in O(N) (zero quadratic `append`).
+private func xaAirOptLoopWrDisj(_ vw: Any?, _ prevs: Any?, _ ms: Any?, _ rterms: Any?, _ fx: Any?) -> Any? {
     if prevs == nil {
-        return (terms, ms)
+        return (rterms, ms)
     } else {
         let dj = xaAirOptLoopEmit(ms, "lv_wdj", "b1", "l.ne", [vw, prevs.0], fx)
-        return xaAirOptLoopWrDisj(vw, prevs.1, dj.1, append(terms, [dj.0]), fx)
+        return xaAirOptLoopWrDisj(vw, prevs.1, dj.1, (dj.0, rterms), fx)
     }
 }
 
-/// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps`.
-private func xaAirOptLoopWrCondsRec(_ hps: Any?, _ am: Any?, _ ms: Any?, _ terms: Any?, _ prevs: Any?, _ fx: Any?) -> Any? {
+/// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps` onto reversed `rterms`.
+private func xaAirOptLoopWrCondsRec(_ hps: Any?, _ am: Any?, _ ms: Any?, _ rterms: Any?, _ prevs: Any?, _ fx: Any?) -> Any? {
     if hps == nil {
-        return (terms, ms)
+        return (rterms, ms)
     } else {
         let vw = xaAirOptLoopEmit(ms, "lv_vw", "i64", "l.val.bits", [am[hps.0]], fx)
         let ob = xaAirOptLoopEmit(vw.1, "lv_ob", "i64", "l.sub", [vw.0, ["imm-i", 5]], fx)
@@ -3612,14 +3613,15 @@ private func xaAirOptLoopWrCondsRec(_ hps: Any?, _ am: Any?, _ ms: Any?, _ terms
             fx
         )
         let cw = xaAirOptLoopEmit(ow.1, "lv_wok", "b1", "l.ne", [ow.0, ["imm-i", 0]], fx)
-        let dj = xaAirOptLoopWrDisj(vw.0, prevs, cw.1, append(terms, [cw.0]), fx)
+        let dj = xaAirOptLoopWrDisj(vw.0, prevs, cw.1, (cw.0, rterms), fx)
         return xaAirOptLoopWrCondsRec(hps.1, am, dj.1, dj.0, (vw.0, prevs), fx)
     }
 }
 
 /// Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
 func xaAirOptLoopWrConds(_ hps: Any?, _ am: Any?, _ ms: Any?, _ terms: Any?, _ fx: Any?) -> Any? {
-    return xaAirOptLoopWrCondsRec(hps, am, ms, terms, nil, fx)
+    let r = xaAirOptLoopWrCondsRec(hps, am, ms, nil, nil, fx)
+    return (xaAppendFast(terms, reverse(r.0)), r.1)
 }
 
 /// Build `(hmap . wmap)` indexing cloned check-block drop counts and probe-block names for O(N) `wf-force`.

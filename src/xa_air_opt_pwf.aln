@@ -1919,20 +1919,31 @@
       (xa-air-pwf-gc-ubdb insts (fx+ i 1) n term tm (xa-air-pwf-gc-exposed-ops (xa-air-inst-args ins) tm db ub)
         (xa-air-pwf-gc-def-dsts (xa-air-inst-dsts ins) db)))))
 
-;; Union of the live-in sets lin of the blocks of the successor list ss, added to acc.
+;; Union of the live-in sets lin of the blocks of the successor list ss, added to acc (O(K) unordered `map-fold`).
 (def xa-air-pwf-gc-out (ss lin acc)
   (if (null ss)
     acc
     (let ((s (get lin (car ss))))
-      (xa-air-pwf-gc-out (cdr ss) lin (if (null s) acc (xa-air-opt-licm-optional-loop (map-keys s) (map) acc))))))
+      (xa-air-pwf-gc-out (cdr ss) lin
+        (if (or (null s) (fx= (map-len s) 0)) acc
+          (map-fold (lambda (d k _v) (if (has d k) d (put d k t))) acc s))))))
 
 ;; Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
 ;; not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
 (def xa-air-pwf-gc-top ((b i64) (blocks vec) blkidx ubdm lin)
-  (let ((ud (get ubdm b)))
-    (xa-air-opt-licm-optional-loop
-      (map-keys (xa-air-pwf-gc-out (xa-air-opt-blk-succs-opt (vec-ref blocks b) blkidx nil) lin (map)))
-      (cdr ud) (car ud))))
+  (let* ((ud (get ubdm b))
+         (out (xa-air-pwf-gc-out (xa-air-opt-blk-succs-opt (vec-ref blocks b) blkidx nil) lin (map)))
+         (db (cdr ud)))
+    (if (fx= (map-len out) 0)
+      (car ud)
+      (map-fold (lambda (d k _v) (if (or (has db k) (has d k)) d (put d k t))) (car ud) out))))
+
+;; Removes block parameters `ps` from live set `m` in O(|ps|) without copying or sorting `m`.
+(def- xa-air-pwf-gc-del-params (ps m)
+  (if (or (null ps) (fx= (map-len m) 0))
+    m
+    (let ((nm (xa-air-v-param-name (car ps))))
+      (xa-air-pwf-gc-del-params (cdr ps) (if (has m nm) (del m nm) m)))))
 
 ;; One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
 ;; set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
@@ -1941,7 +1952,7 @@
     (cons lin changed)
     (let* ((b (car ord))
            (top (xa-air-pwf-gc-top b blocks blkidx ubdm lin))
-           (in (xa-air-opt-licm-optional-loop (map-keys top) (xa-be-leaf-nnz-pmap (xa-air-blk-params (vec-ref blocks b)) (map)) (map)))
+           (in (xa-air-pwf-gc-del-params (xa-air-blk-params (vec-ref blocks b)) top))
            (old (get lin b)))
       (if (fx> (map-len in) (if (null old) 0 (map-len old)))
         (xa-air-pwf-gc-live-round (cdr ord) blocks blkidx ubdm (put lin b in) t)

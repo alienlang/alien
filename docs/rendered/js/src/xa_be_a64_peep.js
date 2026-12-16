@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 239 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 241 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2979,7 +2979,7 @@ function xaBeA64EvSwLoop(v, os, ev, evo, j, pp, c, acc) {
 
 /**
  * Index of the first AIR-owned emitted instruction of ev[lo, hi) matching `ins` (exact operands after the first, or
- * for immediate-bearing ops, identical immediate tail after dst/src so shrink-wrap register renames match in order), or -1.
+ * for immediate-/tail-bearing ops, identical non-register tail so shrink-wrap register renames match in order), or -1.
  */
 function xaBeA64EvSameOp(ins, ev, evo, lo, hi) {
   if ((lo >= hi)) {
@@ -2989,43 +2989,110 @@ function xaBeA64EvSameOp(ins, ev, evo, lo, hi) {
     (xaListLen(al_at(ev, lo)) === xaListLen(ins)) &&
     ((xaListLen(ins) < 3n) ||
       al_equal(tail(tail(al_at(ev, lo))), tail(tail(ins))) ||
+      ((xaListLen(ins) === 3n) &&
+        al_truthy(member(head(ins), [sym("mvn-r"), sym("neg-r"), sym("clz"), sym("rbit"), sym("rev"), sym("rev32")]))) ||
       ((xaListLen(ins) === 4n) &&
-        al_truthy(member(
-          head(ins),
-          [
-            sym("add-r"),
-            sym("sub-r"),
-            sym("adds-r"),
-            sym("subs-r"),
-            sym("mul"),
-            sym("and-r"),
-            sym("orr-r"),
-            sym("eor-r")
-          ]
-        ))) ||
+        (al_truthy(member(
+            head(ins),
+            [
+              sym("add-r"),
+              sym("sub-r"),
+              sym("adds-r"),
+              sym("subs-r"),
+              sym("mul"),
+              sym("and-r"),
+              sym("bic-r"),
+              sym("orr-r"),
+              sym("eor-r"),
+              sym("orn-r")
+            ]
+          )) ||
+          (al_truthy(member(
+              head(ins),
+              [
+                sym("cmp-r-lsl"),
+                sym("cmp-r-lsr"),
+                sym("cmp-r-asr"),
+                sym("tst-r-lsl"),
+                sym("tst-r-lsr"),
+                sym("tst-r-asr")
+              ]
+            )) &&
+            al_equal(nth(3n, al_at(ev, lo)), nth(3n, ins))))) ||
       ((xaListLen(ins) >= 4n) &&
         al_truthy(member(
           head(ins),
           [
             sym("add-i"),
             sym("sub-i"),
+            sym("add-i12"),
+            sym("sub-i12"),
             sym("adds-i"),
             sym("subs-i"),
+            sym("adds-i12"),
+            sym("subs-i12"),
+            sym("ror-i32"),
+            sym("ror-i64"),
             sym("ldur-x"),
             sym("ldr-x"),
             sym("ldur-w"),
             sym("ldr-w"),
+            sym("ldursw-x"),
+            sym("ldrsw-x"),
+            sym("ldur-h"),
+            sym("ldr-h"),
+            sym("ldursh-x"),
+            sym("ldrsh-x"),
+            sym("ldur-b"),
+            sym("ldr-b"),
+            sym("ldursb-x"),
+            sym("ldrsb-x"),
             sym("ldur-d"),
             sym("ldr-d"),
             sym("ubfm"),
             sym("sbfm"),
             sym("and-bm"),
+            sym("and-bm0"),
             sym("orr-bm"),
+            sym("orr-bm0"),
             sym("eor-bm"),
-            sym("tst-bm")
+            sym("eor-bm0"),
+            sym("tst-bm"),
+            sym("tst-bm0")
           ]
         )) &&
-        al_equal(tail(tail(tail(al_at(ev, lo)))), tail(tail(tail(ins)))))))) {
+        al_equal(tail(tail(tail(al_at(ev, lo)))), tail(tail(tail(ins))))) ||
+      ((xaListLen(ins) === 5n) &&
+        (al_truthy(member(head(ins), [sym("csel"), sym("csinc"), sym("csinv"), sym("csneg")])) ||
+          (al_truthy(member(
+              head(ins),
+              [
+                sym("add-r-lsl"),
+                sym("add-r-lsr"),
+                sym("add-r-asr"),
+                sym("sub-r-lsl"),
+                sym("sub-r-lsr"),
+                sym("sub-r-asr"),
+                sym("and-r-lsl"),
+                sym("and-r-lsr"),
+                sym("and-r-asr"),
+                sym("orr-r-lsl"),
+                sym("orr-r-lsr"),
+                sym("orr-r-asr"),
+                sym("eor-r-lsl"),
+                sym("eor-r-lsr"),
+                sym("eor-r-asr"),
+                sym("ldr-rx"),
+                sym("ldr-rw"),
+                sym("ldrsw-rx"),
+                sym("ldr-rh"),
+                sym("ldrsh-rx"),
+                sym("ldr-rb"),
+                sym("ldrsb-rx"),
+                sym("ldp-off")
+              ]
+            )) &&
+            al_equal(nth(4n, al_at(ev, lo)), nth(4n, ins)))))))) {
     return lo;
   } else {
     return xaBeA64EvSameOp(ins, ev, evo, al_wrap((lo + 1n)), hi);
@@ -4850,16 +4917,30 @@ function xaBeA64EvAnchor(v, h, hs, loc, afn, bind) {
       : null
   );
   const nrl = ((nx === null) ? "" : xaBeA64EvOwnerReg(afn, bind, nth(0n, nx)));
-  const jn = (
-    ((nx === null) ||
-      al_equal(loc, "") ||
-      al_equal(nrl, loc) ||
-      al_truthy(xaBeA64EvHasCallP(v, nth(1n, nx), nth(2n, nx))) ||
-      (al_truthy(xaBeA64EvFusedNextP(afn, hs, bind, nth(0n, nx), nrl, v, nx)) &&
-        al_equal(xaBeA64EvOwnerReg(afn, bind, [al_at(nth(0n, nx), 0n), al_wrap((al_at(nth(0n, nx), 1n) + 1n)), al_at(nth(0n, nx), 2n)]), loc)))
-      ? -1n
-      : xaBeA64EvFirstDef(v, nth(1n, nx), nth(2n, nx), loc)
+  const ovfSp = (
+    ((!al_truthy(codeP)) &&
+      (!(nx === null)) &&
+      al_equal(loc, "") &&
+      (!(al_truthy(xaBeA64EvHasCallP(v, nth(1n, nx), nth(2n, nx))))) &&
+      al_truthy(xaBeA64EvOvfBrFusedP(afn, hs, v, al_at(nth(0n, h), 0n), al_at(nth(0n, h), 1n))))
+      ? (() => {
+        const oi = xaBeA64EvAirIns(afn, al_at(nth(0n, h), 0n), al_at(nth(0n, h), 1n));
+        const od = ((oi === null) ? null : xaAirInstDsts(oi));
+        const soff = (pairp(od) ? xaBeA64EvRaSlotOff(bind, xaAirVDstName(head(od))) : 0n);
+        if ((soff <= -16n)) {
+          return xaBeA64EvSlotSpillDef(v, nth(1n, nx), nth(2n, nx), soff, al_at(bind, 12n));
+        } else {
+          return -1n;
+        }
+      })()
+      : -1n
   );
+  const jn = ((ovfSp >= 0n) ? ovfSp : (((nx === null) ||
+    al_equal(loc, "") ||
+    al_equal(nrl, loc) ||
+    al_truthy(xaBeA64EvHasCallP(v, nth(1n, nx), nth(2n, nx))) ||
+    (al_truthy(xaBeA64EvFusedNextP(afn, hs, bind, nth(0n, nx), nrl, v, nx)) &&
+      al_equal(xaBeA64EvOwnerReg(afn, bind, [al_at(nth(0n, nx), 0n), al_wrap((al_at(nth(0n, nx), 1n) + 1n)), al_at(nth(0n, nx), 2n)]), loc))) ? -1n : xaBeA64EvFirstDef(v, nth(1n, nx), nth(2n, nx), loc)));
   const jp = (
     ((pv === null) ||
       al_equal(loc, "") ||
@@ -4881,6 +4962,12 @@ function xaBeA64EvAnchor(v, h, hs, loc, afn, bind) {
     return jp;
   } else if ((jn >= 0n)) {
     return jn;
+  } else if (((jp >= 0n) &&
+    al_truthy((() => {
+      const pi = xaBeA64EvAirIns(afn, al_at(nth(0n, pv), 0n), al_at(nth(0n, pv), 1n));
+      return (al_bool((!(pi === null))) && al_bool((!(xaBeA64EvCopySrc(pi) === null))));
+    })()))) {
+    return -1n;
   } else {
     return jp;
   }
@@ -4910,6 +4997,32 @@ function xaBeA64EvSpillDef(v, s, e) {
     return j;
   } else {
     return xaBeA64EvLastDupLoop(v, s, e, -1n);
+  }
+}
+
+/** Index of the last store in v[s, e) writing frame slot `soff <= -16`, or -1. */
+// local
+function xaBeA64EvLastSlotStore(v, s, e, soff, fr) {
+  if ((e <= s)) {
+    return -1n;
+  } else if (al_truthy(xaBeA64EvStoreToSlotP(v, s, al_wrap((e - 1n)), soff, fr))) {
+    return al_wrap((e - 1n));
+  } else {
+    return xaBeA64EvLastSlotStore(v, s, al_wrap((e - 1n)), soff, fr);
+  }
+}
+
+/**
+ * Def anchor of a value spilled to frame slot `soff <= -16` inside v[s, e): the last write of the register stored to
+ * `soff` before that store, or -1.
+ */
+function xaBeA64EvSlotSpillDef(v, s, e, soff, fr) {
+  const k = xaBeA64EvLastSlotStore(v, s, e, soff, fr);
+  const r = ((k < 0n) ? "" : xaBeA64EvAnchorReg([sym("ldur-x"), nth(1n, al_at(v, k))], ""));
+  if (al_equal(r, "")) {
+    return -1n;
+  } else {
+    return xaBeA64EvLastDefBl(v, s, k, r);
   }
 }
 
@@ -5278,7 +5391,7 @@ function xaBeA64EvDefsLoop(hr, hs, v, afn, bound, acc, bind, claimed, pass) {
       ((d0 === null) ||
         al_truthy(xaBeA64EvCallOpP(op)) ||
         (!(xaBeA64EvCopySrc(ins) === null)) ||
-        ((pass === 1n) && (!(al_truthy(xaBeA64EvOvfBrFusedP(afn, hs, al_at(o, 0n), al_at(o, 1n)))))))
+        ((pass === 1n) && (!(al_truthy(xaBeA64EvOvfBrFusedP(afn, hs, v, al_at(o, 0n), al_at(o, 1n)))))))
         ? null
         : (() => {
           const x = ((al_at(bind, 11n)).get(cons(al_at(o, 0n), al_at(o, 1n))) ?? null);
@@ -5336,7 +5449,7 @@ function xaBeA64EvDupAnchors(v, own, afn, hs, bind, j, n, m) {
       const termP = xaBeA64EvTermP(afn, bid, idx);
       const ovfP = (
         al_truthy(termP)
-          ? ((idx > 0n) ? xaBeA64EvOvfBrFusedP(afn, hs, bid, al_wrap((idx - 1n))) : null)
+          ? ((idx > 0n) ? xaBeA64EvOvfBrFusedP(afn, hs, v, bid, al_wrap((idx - 1n))) : null)
           : null
       );
       const ins = xaBeA64EvAirIns(afn, bid, (al_truthy(ovfP) ? al_wrap((idx - 1n)) : idx));
@@ -5348,11 +5461,17 @@ function xaBeA64EvDupAnchors(v, own, afn, hs, bind, j, n, m) {
           : xaAirInstDsts(ins)
       );
       const prl = ((al_truthy(ovfP) && pairp(ds)) ? xaBeA64EvRaReg(bind, xaAirVDstName(head(ds))) : "");
-      const ja = ((!pairp(ds)) ? -1n : ((al_truthy(ovfP) && (!(al_equal(prl, "")))) ? xaBeA64EvFirstDef(v, j, e, prl) : xaBeA64EvLastDupLoop(v, j, e, -1n)));
+      const psoff = (
+        (al_truthy(ovfP) && pairp(ds) && al_equal(prl, ""))
+          ? xaBeA64EvRaSlotOff(bind, xaAirVDstName(head(ds)))
+          : 0n
+      );
+      const ovfSpP = (al_truthy(ovfP) ? al_bool((psoff <= -16n)) : null);
+      const ja = ((!pairp(ds)) ? -1n : ((al_truthy(ovfP) && (!(al_equal(prl, "")))) ? xaBeA64EvFirstDef(v, j, e, prl) : (al_truthy(ovfSpP) ? xaBeA64EvSlotSpillDef(v, j, e, psoff, al_at(bind, 12n)) : xaBeA64EvLastDupLoop(v, j, e, -1n))));
       const r = ((ja >= 0n) ? xaBeA64EvAnchorReg(al_at(v, ja), prl) : "");
       const k = cons(bid, (al_truthy(ovfP) ? al_wrap((idx - 1n)) : idx));
       return xaBeA64EvDupAnchors(v, own, afn, hs, bind, e, n, (
-        ((ja < 0n) || al_equal(r, "") || al_truthy(member(r, ["x16", "x17"])))
+        ((ja < 0n) || al_equal(r, "") || ((!al_truthy(ovfSpP)) && al_truthy(member(r, ["x16", "x17"]))))
           ? m
           : mapPut(m, k, cons(cons(ja, r), (m.has(k) ? (m.get(k) ?? null) : null)))
       ));
@@ -5619,13 +5738,13 @@ function xaBeA64EvOvfOpP(op) {
   );
 }
 
-/** True when `(bid, idx)` is an empty-range `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`. */
-function xaBeA64EvOvfBrFusedP(afn, hs, bid, idx) {
+/** True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`. */
+function xaBeA64EvOvfBrFusedP(afn, hs, v, bid, idx) {
   const ins = xaBeA64EvAirIns(afn, bid, idx);
   const r = ((ins === null) ? null : xaBeA64EvRunAt(hs, bid, idx));
   const tr = (
     (pairp(r) &&
-      (nth(1n, r) >= nth(2n, r)) &&
+      al_truthy(xaBeA64EvLblsOnlyP(v, nth(1n, r), nth(2n, r))) &&
       al_truthy(xaBeA64EvTermP(afn, bid, al_wrap((idx + 1n)))))
       ? xaBeA64EvRunAt(hs, bid, al_wrap((idx + 1n)))
       : null
@@ -5677,72 +5796,80 @@ function xaBeA64EvFusedNextP(afn, hs, bind, o, rloc, v, h) {
               ? (
                 (xaBeA64EvCopySrc(nx) === null)
                   ? (
-                    (!(al_truthy(xaBeA64EvOvfBrFusedP(afn, hs, al_at(o, 0n), al_wrap((al_at(o, 1n) + 1n))))))
+                    (!(cur === null))
                       ? (
-                        (!(al_equal(al_str(xaAirVParamType(head(ds))), "b1")))
+                        (xaBeA64EvCopySrc(cur) === null)
                           ? (
-                            (!al_truthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(nx)))))
+                            pairp(cds)
                               ? (
-                                ((!(al_equal(rn, ""))) && al_equal(rn, rloc))
-                                  ? true
-                                  : (
-                                    ((!(al_equal(rn, ""))) &&
-                                      (xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), rn) > (al_equal(rloc, "") ? -1n : xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), rloc))))
-                                      ? true
-                                      : al_or(
-                                        (
-                                          (soff <= -16n)
-                                            ? (
-                                              pairp(cds)
-                                                ? (
-                                                  al_truthy(xaBeA64EvArgsVarP(xaAirInstArgs(nx), xaAirVDstName(head(cds))))
-                                                    ? (
-                                                      (al_equal(rloc, "") || (xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), rloc) < 0n))
-                                                        ? (
-                                                          (!(al_truthy(xaBeA64EvHasCallP(v, nth(1n, h), nth(2n, h)))))
+                                al_truthy(xaBeA64EvArgsVarP(xaAirInstArgs(nx), xaAirVDstName(head(cds))))
+                                  ? (
+                                    (!(al_truthy(xaBeA64EvOvfBrFusedP(afn, hs, v, al_at(o, 0n), al_wrap((al_at(o, 1n) + 1n))))))
+                                      ? (
+                                        (!(al_equal(al_str(xaAirVParamType(head(ds))), "b1")))
+                                          ? (
+                                            (!al_truthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(nx)))))
+                                              ? (
+                                                ((!(al_equal(rn, ""))) && al_equal(rn, rloc))
+                                                  ? true
+                                                  : (
+                                                    ((!(al_equal(rn, ""))) &&
+                                                      (xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), rn) > (al_equal(rloc, "") ? -1n : xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), rloc))))
+                                                      ? true
+                                                      : al_or(
+                                                        (
+                                                          (soff <= -16n)
                                                             ? (
-                                                              (!al_truthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(cur)))))
+                                                              (al_equal(rloc, "") || (xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), rloc) < 0n))
                                                                 ? (
-                                                                  al_truthy(xaBeA64EvStoreToSlotP(v, nth(1n, h), xaBeA64EvLastStore(v, nth(1n, h), nth(2n, h)), soff, al_at(bind, 12n)))
-                                                                    ? al_bool((xaBeA64EvSpillDef(v, nth(1n, h), nth(2n, h)) >= 0n))
+                                                                  (!(al_truthy(xaBeA64EvHasCallP(v, nth(1n, h), nth(2n, h)))))
+                                                                    ? (
+                                                                      (!al_truthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(cur)))))
+                                                                        ? (
+                                                                          al_truthy(xaBeA64EvStoreToSlotP(v, nth(1n, h), xaBeA64EvLastStore(v, nth(1n, h), nth(2n, h)), soff, al_at(bind, 12n)))
+                                                                            ? al_bool((xaBeA64EvSpillDef(v, nth(1n, h), nth(2n, h)) >= 0n))
+                                                                            : null
+                                                                        )
+                                                                        : null
+                                                                    )
                                                                     : null
                                                                 )
                                                                 : null
                                                             )
                                                             : null
-                                                        )
-                                                        : null
-                                                    )
-                                                    : null
-                                                )
-                                                : null
-                                            )
-                                            : null
-                                        ),
-                                        () => (() => {
-                                          const jw = xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), "");
-                                          return (
-                                            al_bool((!(al_equal(rloc, "")))) &&
-                                            (
-                                              al_bool((xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), rloc) < 0n)) &&
-                                              (
-                                                al_bool((jw >= 0n)) &&
-                                                (
-                                                  al_bool((jw === al_wrap((nth(2n, h) - 1n)))) &&
-                                                  (
-                                                    al_bool((!(al_truthy(member(xaBeA64EvAnchorReg(al_at(v, jw), ""), ["x16", "x17"]))))) &&
-                                                    (
-                                                      al_bool((!(al_truthy(xaBeA64EvHasCallP(v, nth(1n, h), nth(2n, h)))))) &&
-                                                      al_bool((!al_truthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(cur))))))
-                                                    )
+                                                        ),
+                                                        () => (() => {
+                                                          const jw = xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), "");
+                                                          return (
+                                                            al_bool((!(al_equal(rloc, "")))) &&
+                                                            (
+                                                              al_bool((xaBeA64EvLastDef(v, nth(1n, h), nth(2n, h), rloc) < 0n)) &&
+                                                              (
+                                                                al_bool((jw >= 0n)) &&
+                                                                (
+                                                                  al_bool((jw === al_wrap((nth(2n, h) - 1n)))) &&
+                                                                  (
+                                                                    al_bool((!(al_truthy(member(xaBeA64EvAnchorReg(al_at(v, jw), ""), ["x16", "x17"]))))) &&
+                                                                    (
+                                                                      al_bool((!(al_truthy(xaBeA64EvHasCallP(v, nth(1n, h), nth(2n, h)))))) &&
+                                                                      al_bool((!al_truthy(xaBeA64EvCallOpP(xaBeA64OpStr(xaAirInstOp(cur))))))
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          );
+                                                        })()
+                                                      )
                                                   )
-                                                )
                                               )
-                                            )
-                                          );
-                                        })()
+                                              : null
+                                          )
+                                          : null
                                       )
+                                      : null
                                   )
+                                  : null
                               )
                               : null
                           )

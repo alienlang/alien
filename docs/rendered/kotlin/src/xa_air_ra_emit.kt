@@ -1399,43 +1399,39 @@ fun xaAirRaChkPlanHasP(ents: Any?, loc: Any?, rk: Any?): Any? {
     }
 }
 
-// Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
-// or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
-// caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
-fun xaAirRaChkPreciseVids(vids: Any?, defs: Any?, spP: Any?, callP: Any?, cspP: Any?, clobs: Any?, ents: Any?, locMap: Any?, vrepM: Any?, target: Any?, countedP: Any?, ipos: Any?, errs: Any?): Any? {
-    if (vids == null) {
+// Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+// across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+// cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+// may hold them.
+fun xaAirRaChkPreciseVids(live: Any?, defs: Any?, spP: Any?, callP: Any?, cspP: Any?, clobs: Any?, ents: Any?, locMap: Any?, vrepM: Any?, target: Any?, countedP: Any?, ipos: Any?, errs: Any?): Any? {
+    if (live == null || live.size == 0L) {
         return errs
     } else {
-        val vid = vids.first
-        val loc = locMap[vid]
-        val rk = xaAirRaRepKind(vrepM[vid])
-        val csaveP = (cspP != null &&
-            stringp(loc) &&
-            ((xaAirRaTgtIsScratchP(target, loc)) != null || (xaAirRaTgtIsFpP(target, loc)) != null))
-        val errs1 = run {
+        return run { val mf_fn = { es, vid, _v ->
+            val loc = locMap[vid]
+            val rk = xaAirRaRepKind(vrepM[vid])
+            val csaveP = (cspP != null &&
+                stringp(loc) &&
+                ((xaAirRaTgtIsScratchP(target, loc)) != null || (xaAirRaTgtIsFpP(target, loc)) != null))
             when {
                 (loc == null || defs.containsKey(vid)) -> {
-                    errs
+                    es
                 }
                 ((spP != null || callP != null || (cspP != null && !(csaveP != null))) &&
                     !((xaAirRaChkLocAllowedP(rk, (spP != null || cspP != null), callP, countedP, loc, target)) != null)) -> {
-                    Pair("live-across violation on vreg " + vid.toString() + " loc=" + formatSexp(loc) + " at pos " + ipos.toString(), errs)
+                    Pair("live-across violation on vreg " + vid.toString() + " loc=" + formatSexp(loc) + " at pos " + ipos.toString(), es)
                 }
                 (stringp(loc) && (xaAirRaInListP(loc, clobs)) != null) -> {
-                    Pair("live-across clobber of vreg " + vid.toString() + " reg=" + loc + " at pos " + ipos.toString(), errs)
+                    Pair("live-across clobber of vreg " + vid.toString() + " reg=" + loc + " at pos " + ipos.toString(), es)
                 }
                 (csaveP != null && (rk == "simd" || !((xaAirRaChkPlanHasP(ents, loc, rk)) != null))) -> {
-                    Pair("cold-safepoint save missing for vreg " + vid.toString() + " reg=" + loc + " at pos " + ipos.toString(), errs)
+                    Pair("cold-safepoint save missing for vreg " + vid.toString() + " reg=" + loc + " at pos " + ipos.toString(), es)
                 }
                 else -> {
-                    errs
+                    es
                 }
             }
-        }
-        return xaAirRaChkPreciseVids(
-            vids.second, defs, spP, callP, cspP, clobs, ents, locMap, vrepM, target,
-            countedP, ipos, errs1
-        )
+        }; val mf_init = errs; val mf_map = live; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
     }
 }
 
@@ -1781,20 +1777,20 @@ fun xaAirRaChkParamInterf(params: Any?, live: Any?, occ: Any?, locMap: Any?, ccm
 }
 
 // Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
-// clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
-fun xaAirRaChkColoc(vids: Any?, live: Any?, occ: Any?, locMap: Any?, ipos: Any?, errs: Any?): Any? {
-    if (vids == null) {
+// clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+// updates assume one vreg per location.
+fun xaAirRaChkColoc(live: Any?, liveAfter: Any?, occ: Any?, locMap: Any?, ipos: Any?, errs: Any?): Any? {
+    if (live == null || live.size == 0L) {
         return errs
     } else {
-        val loc = locMap[vids.first]
-        return xaAirRaChkColoc(
-            vids.second,
-            live,
-            occ,
-            locMap,
-            ipos,
-            if (loc != null && xaAirRaChkLiveCount(occ[loc], live, 0L) > 1L) Pair("interference: co-located copies live across pos " + ipos.toString() + " in " + formatSexp(loc), errs) else errs
-        )
+        return run { val mf_fn = { es, vid, _v ->
+            val loc = locMap[vid]
+            if (loc != null && xaAirRaChkLiveCount(occ[loc], liveAfter, 0L) > 1L) {
+                Pair("interference: co-located copies live across pos " + ipos.toString() + " in " + formatSexp(loc), es)
+            } else {
+                es
+            }
+        }; val mf_init = errs; val mf_map = live; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
     }
 }
 
@@ -1837,20 +1833,19 @@ fun xaAirRaChkPlanEnts(ents: Any?, dset: Any?, live: Any?, occ: Any?, vrepM: Any
     }
 }
 
-// Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit).
-fun xaAirRaChkAeLiveLocs(vids: Any?, dset: Any?, locMap: Any?, vrepM: Any?, m: Any?): Any? {
-    if (vids == null) {
-        return m
+// Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort).
+fun xaAirRaChkAeLiveLocsMap(live: Any?, dset: Any?, locMap: Any?, vrepM: Any?): Any? {
+    if (live == null || live.size == 0L) {
+        return emptyMap()
     } else {
-        val v = vids.first
-        val loc = locMap[v]
-        return xaAirRaChkAeLiveLocs(
-            vids.second,
-            dset,
-            locMap,
-            vrepM,
-            if (loc != null && !dset.containsKey(v) && xaAirRaRepKind(vrepM[v]) == "val") (m + (loc to true)) else m
-        )
+        return run { val mf_fn = { m, v, _val ->
+            val loc = locMap[v]
+            if (loc != null && !dset.containsKey(v) && xaAirRaRepKind(vrepM[v]) == "val") {
+                (m + (loc to true))
+            } else {
+                m
+            }
+        }; val mf_init = emptyMap(); val mf_map = live; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
     }
 }
 
@@ -1875,6 +1870,7 @@ fun xaAirRaChkPreciseInsts(minsts: Any?, i: Any?, blkStart: Any?, live: Any?, oc
         val defs = mi[2]
         val uses = mi[1]
         val dset = xaAirRaOpndsAddDefs(defs, emptyMap())
+        val live1 = xaAirRaChkLiveKill(defs, live)
         val specialP = (clobs != null || spP != null || callP != null || cspP != null || !((fl and 32L) == 0L))
         val colocP = (spP != null || cspP != null || !((fl and 32L) == 0L))
         val errs1a = run {
@@ -1882,7 +1878,7 @@ fun xaAirRaChkPreciseInsts(minsts: Any?, i: Any?, blkStart: Any?, live: Any?, oc
                 errs
             } else {
                 xaAirRaChkPreciseVids(
-                    mapKeys(live),
+                    live,
                     dset,
                     spP,
                     callP,
@@ -1898,7 +1894,7 @@ fun xaAirRaChkPreciseInsts(minsts: Any?, i: Any?, blkStart: Any?, live: Any?, oc
                 )
             }
         }
-        val errs1 = if (!(colocP != null)) errs1a else xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, errs1a)
+        val errs1 = if (!(colocP != null)) errs1a else xaAirRaChkColoc(live, live1, occ, locMap, ipos, errs1a)
         val errs2 = run {
             val __th_1 = errs1
             val __th_2 = xaAirRaChkDefInterf(defs, dset, live, occ, locMap, ccm, emptyMap(), ipos, __th_1)
@@ -1921,12 +1917,11 @@ fun xaAirRaChkPreciseInsts(minsts: Any?, i: Any?, blkStart: Any?, live: Any?, oc
                             vrepM
                         )
                     } else {
-                        xaAirRaChkAeLiveLocs(mapKeys(live), dset, locMap, vrepM, emptyMap())
+                        xaAirRaChkAeLiveLocsMap(live, dset, locMap, vrepM)
                     }
                 }))
             }
         }
-        val live1 = xaAirRaChkLiveKill(defs, live)
         val live2 = xaAirRaOpndsAddDefs(uses, live1)
         val og = xaAirRaChkOccGen(
             xaAirRaLivOpndsVids(uses, null),

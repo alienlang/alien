@@ -2867,10 +2867,10 @@ func xaAirRaRpoDfsLoop(stk any, blks any, coldV any, heads any, nblks any, vis a
 	}
 }
 
-// Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-func xaAirRaRpoUnreachedLoop(i any, nblks any, blks any, coldV any, heads any, vis any, acc any) any {
+// Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order.
+func xaAirRaRpoUnreachedLoop(i any, nblks any, blks any, coldV any, heads any, vis any, accRev any) any {
 	if (i >= nblks) {
-		return acc
+		return reverse(accRev)
 	} else if (!(alTruthy(xaAirRaBsetHas(vis, i)))) {
 		ssuccs := xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks)
 		res := xaAirRaRpoDfsLoop(
@@ -2889,10 +2889,10 @@ func xaAirRaRpoUnreachedLoop(i any, nblks any, blks any, coldV any, heads any, v
 			coldV,
 			heads,
 			alHead(res),
-			xaAppendFast(acc, alTail(res)),
+			xaRevPrepend(alTail(res), accRev),
 		)
 	} else {
-		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, heads, vis, acc)
+		return xaAirRaRpoUnreachedLoop(alWrap((i + 1)), nblks, blks, coldV, heads, vis, accRev)
 	}
 }
 
@@ -2953,15 +2953,14 @@ func xaAirRaRpoHeadsLoopU(stk any, blks any, nblks any, vis []int64, onstk []int
 }
 
 // xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
-// a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
-// the whole order.
+// each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
 // local
 // !unique: vis: !i64-vec
-func xaAirRaRpoDfsAllU(stk any, i any, blks any, coldV any, heads any, nblks any, vis []int64, rpo any, acc any) any {
+func xaAirRaRpoDfsAllU(stk any, i any, blks any, coldV any, heads any, nblks any, vis []int64, rpo any, accRev any) any {
 	if (stk == nil) {
-		acc1 := func() any { if (rpo == nil) { return acc }; return xaAppendFast(acc, rpo) }()
+		acc1 := func() any { if (rpo == nil) { return accRev }; return xaRevPrepend(rpo, accRev) }()
 		if (i >= nblks) {
-			return acc1
+			return reverse(acc1)
 		} else if ((alVecRef(vis, alShr(i, 5)) & alWrap(alShl(1, (i & 31)))) == 0) {
 			return xaAirRaRpoDfsAllU(
 				[]any{alCons(i, xaAirRaRpoOrderSuccs(i, blks, coldV, heads, nblks))},
@@ -2983,7 +2982,7 @@ func xaAirRaRpoDfsAllU(stk any, i any, blks any, coldV any, heads any, nblks any
 		bid := alHead(top)
 		remSuccs := alTail(top)
 		if (remSuccs == nil) {
-			return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, alCons(bid, rpo), acc)
+			return xaAirRaRpoDfsAllU(remStk, i, blks, coldV, heads, nblks, vis, alCons(bid, rpo), accRev)
 		} else {
 			s := alHead(remSuccs)
 			nstk := alCons(alCons(bid, alTail(remSuccs)), remStk)
@@ -2997,10 +2996,10 @@ func xaAirRaRpoDfsAllU(stk any, i any, blks any, coldV any, heads any, nblks any
 					nblks,
 					i64VecSet(vis, alShr(s, 5), (alVecRef(vis, alShr(s, 5)) | alWrap(alShl(1, (s & 31))))),
 					rpo,
-					acc,
+					accRev,
 				)
 			} else {
-				return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, acc)
+				return xaAirRaRpoDfsAllU(nstk, i, blks, coldV, heads, nblks, vis, rpo, accRev)
 			}
 		}
 	}
@@ -3047,7 +3046,7 @@ func xaAirRaRpoOrderCv(mfn any, coldV any) any {
 		s0 := xaAirRaRpoOrderSuccs(0, blks, coldV, heads, nblks)
 		res0 := xaAirRaRpoDfsLoop([]any{alCons(0, s0)}, blks, coldV, heads, nblks, s00, nil)
 		reachRpo := alTail(res0)
-		allRpo := xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, heads, alHead(res0), reachRpo)
+		allRpo := xaAirRaRpoUnreachedLoop(1, nblks, blks, coldV, heads, alHead(res0), reverse(reachRpo))
 		return allRpo
 	}
 }

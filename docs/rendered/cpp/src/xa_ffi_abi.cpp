@@ -4584,6 +4584,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   if (al_eq(sm, al_sym("fail")) ||
     al_eq(bsm, al_sym("fail")) ||
     al_eq(fm_local, al_sym("fail")) ||
+    al_is_null(al_nth(int64_t{8}, st)) ||
     (!(al_truthy(xa_be_x64_leaf_all_fix_p(al_nth(int64_t{5}, st), sm))))) {
     return al_sym("fail");
   } else {

@@ -1380,48 +1380,33 @@ func xaAirRaChkPlanHasP(_ ents: Any?, _ loc: Any?, _ rk: Any?) -> Any? {
     }
 }
 
-/// Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
-/// or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
-/// caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
-func xaAirRaChkPreciseVids(_ vids: Any?, _ defs: Any?, _ spP: Any?, _ callP: Any?, _ cspP: Any?, _ clobs: Any?, _ ents: Any?, _ locMap: Any?, _ vrepM: Any?, _ target: Any?, _ countedP: Any?, _ ipos: Any?, _ errs: Any?) -> Any? {
-    if vids == nil {
+/// Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+/// across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+/// cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+/// may hold them.
+func xaAirRaChkPreciseVids(_ live: Any?, _ defs: Any?, _ spP: Any?, _ callP: Any?, _ cspP: Any?, _ clobs: Any?, _ ents: Any?, _ locMap: Any?, _ vrepM: Any?, _ target: Any?, _ countedP: Any?, _ ipos: Any?, _ errs: Any?) -> Any? {
+    if (live == nil || Int64(live.count) == 0) {
         return errs
     } else {
-        let vid = vids.0
-        let loc = locMap[vid]
-        let rk = xaAirRaRepKind(vrepM[vid])
-        let csaveP = (cspP != nil &&
-            stringp(loc) &&
-            ((xaAirRaTgtIsScratchP(target, loc)) != nil || (xaAirRaTgtIsFpP(target, loc)) != nil))
-        let errs1 = ({
+        return ({ let mf_fn = { (es, vid, _v) in
+            let loc = locMap[vid]
+            let rk = xaAirRaRepKind(vrepM[vid])
+            let csaveP = (cspP != nil &&
+                stringp(loc) &&
+                ((xaAirRaTgtIsScratchP(target, loc)) != nil || (xaAirRaTgtIsFpP(target, loc)) != nil))
             if (loc == nil || (defs.index(forKey: vid) != nil)) {
-                return errs
+                return es
             } else if ((spP != nil || callP != nil || (cspP != nil && !(csaveP != nil))) &&
                 !((xaAirRaChkLocAllowedP(rk, (spP != nil || cspP != nil), callP, countedP, loc, target)) != nil)) {
-                return ("live-across violation on vreg " + String(vid) + " loc=" + formatSexp(loc) + " at pos " + String(ipos), errs)
+                return ("live-across violation on vreg " + String(vid) + " loc=" + formatSexp(loc) + " at pos " + String(ipos), es)
             } else if (stringp(loc) && (xaAirRaInListP(loc, clobs)) != nil) {
-                return ("live-across clobber of vreg " + String(vid) + " reg=" + loc + " at pos " + String(ipos), errs)
+                return ("live-across clobber of vreg " + String(vid) + " reg=" + loc + " at pos " + String(ipos), es)
             } else if (csaveP != nil && (rk == "simd" || !((xaAirRaChkPlanHasP(ents, loc, rk)) != nil))) {
-                return ("cold-safepoint save missing for vreg " + String(vid) + " reg=" + loc + " at pos " + String(ipos), errs)
+                return ("cold-safepoint save missing for vreg " + String(vid) + " reg=" + loc + " at pos " + String(ipos), es)
             } else {
-                return errs
+                return es
             }
-        }())
-        return xaAirRaChkPreciseVids(
-            vids.1,
-            defs,
-            spP,
-            callP,
-            cspP,
-            clobs,
-            ents,
-            locMap,
-            vrepM,
-            target,
-            countedP,
-            ipos,
-            errs1
-        )
+        }; let mf_init = errs; let mf_map = live; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     }
 }
 
@@ -1741,20 +1726,20 @@ func xaAirRaChkParamInterf(_ params: Any?, _ live: Any?, _ occ: Any?, _ locMap: 
 }
 
 /// Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
-/// clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
-func xaAirRaChkColoc(_ vids: Any?, _ live: Any?, _ occ: Any?, _ locMap: Any?, _ ipos: Any?, _ errs: Any?) -> Any? {
-    if vids == nil {
+/// clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+/// updates assume one vreg per location.
+func xaAirRaChkColoc(_ live: Any?, _ liveAfter: Any?, _ occ: Any?, _ locMap: Any?, _ ipos: Any?, _ errs: Any?) -> Any? {
+    if (live == nil || Int64(live.count) == 0) {
         return errs
     } else {
-        let loc = locMap[vids.0]
-        return xaAirRaChkColoc(
-            vids.1,
-            live,
-            occ,
-            locMap,
-            ipos,
-            ((loc != nil && xaAirRaChkLiveCount(occ[loc], live, 0) > 1) ? ("interference: co-located copies live across pos " + String(ipos) + " in " + formatSexp(loc), errs) : errs)
-        )
+        return ({ let mf_fn = { (es, vid, _v) in
+            let loc = locMap[vid]
+            if (loc != nil && xaAirRaChkLiveCount(occ[loc], liveAfter, 0) > 1) {
+                return ("interference: co-located copies live across pos " + String(ipos) + " in " + formatSexp(loc), es)
+            } else {
+                return es
+            }
+        }; let mf_init = errs; let mf_map = live; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     }
 }
 
@@ -1792,20 +1777,19 @@ func xaAirRaChkPlanEnts(_ ents: Any?, _ dset: Any?, _ live: Any?, _ occ: Any?, _
     }
 }
 
-/// Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit).
-func xaAirRaChkAeLiveLocs(_ vids: Any?, _ dset: Any?, _ locMap: Any?, _ vrepM: Any?, _ m: Any?) -> Any? {
-    if vids == nil {
-        return m
+/// Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort).
+func xaAirRaChkAeLiveLocsMap(_ live: Any?, _ dset: Any?, _ locMap: Any?, _ vrepM: Any?) -> Any? {
+    if (live == nil || Int64(live.count) == 0) {
+        return [:]
     } else {
-        let v = vids.0
-        let loc = locMap[v]
-        return xaAirRaChkAeLiveLocs(
-            vids.1,
-            dset,
-            locMap,
-            vrepM,
-            ((loc != nil && !(dset.index(forKey: v) != nil) && xaAirRaRepKind(vrepM[v]) == "val") ? m.merging([loc: true]) { _, new in new } : m)
-        )
+        return ({ let mf_fn = { (m, v, _val) in
+            let loc = locMap[v]
+            if (loc != nil && !(dset.index(forKey: v) != nil) && xaAirRaRepKind(vrepM[v]) == "val") {
+                return m.merging([loc: true]) { _, new in new }
+            } else {
+                return m
+            }
+        }; let mf_init = [:]; let mf_map = live; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     }
 }
 
@@ -1830,6 +1814,7 @@ func xaAirRaChkPreciseInsts(_ minsts: Any?, _ i: Any?, _ blkStart: Any?, _ live:
         let defs = mi[2]
         let uses = mi[1]
         let dset = xaAirRaOpndsAddDefs(defs, [:])
+        let live1 = xaAirRaChkLiveKill(defs, live)
         let specialP = (clobs != nil || spP != nil || callP != nil || cspP != nil || !((fl & 32) == 0))
         let colocP = (spP != nil || cspP != nil || !((fl & 32) == 0))
         let errs1a = ({
@@ -1837,7 +1822,7 @@ func xaAirRaChkPreciseInsts(_ minsts: Any?, _ i: Any?, _ blkStart: Any?, _ live:
                 return errs
             } else {
                 return xaAirRaChkPreciseVids(
-                    mapKeys(live),
+                    live,
                     dset,
                     spP,
                     callP,
@@ -1853,7 +1838,7 @@ func xaAirRaChkPreciseInsts(_ minsts: Any?, _ i: Any?, _ blkStart: Any?, _ live:
                 )
             }
         }())
-        let errs1 = (!(colocP != nil) ? errs1a : xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, errs1a))
+        let errs1 = (!(colocP != nil) ? errs1a : xaAirRaChkColoc(live, live1, occ, locMap, ipos, errs1a))
         let errs2 = ({
             let __th_1 = errs1
             let __th_2 = xaAirRaChkDefInterf(defs, dset, live, occ, locMap, ccm, [:], ipos, __th_1)
@@ -1876,12 +1861,11 @@ func xaAirRaChkPreciseInsts(_ minsts: Any?, _ i: Any?, _ blkStart: Any?, _ live:
                             vrepM
                         )
                     } else {
-                        return xaAirRaChkAeLiveLocs(mapKeys(live), dset, locMap, vrepM, [:])
+                        return xaAirRaChkAeLiveLocsMap(live, dset, locMap, vrepM)
                     }
                 }())]) { _, new in new }
             }
         }())
-        let live1 = xaAirRaChkLiveKill(defs, live)
         let live2 = xaAirRaOpndsAddDefs(uses, live1)
         let og = xaAirRaChkOccGen(
             xaAirRaLivOpndsVids(uses, nil),

@@ -39,6 +39,13 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
+}
 function al_mod(a, b) { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
   if (b === 0n) throw new Error("division by zero");
@@ -1022,39 +1029,50 @@ function xaAirRaChkPlanHasP(ents, loc, rk) {
 }
 
 /**
- * Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
- * or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
- * caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
+ * Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+ * across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+ * cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+ * may hold them.
  */
-function xaAirRaChkPreciseVids(vids, defs, spP, callP, cspP, clobs, ents, locMap, vrepM, target, countedP, ipos, errs) {
-  if ((vids === null)) {
+function xaAirRaChkPreciseVids(live, defs, spP, callP, cspP, clobs, ents, locMap, vrepM, target, countedP, ipos, errs) {
+  if (((live === null) || (al_len(live) === 0n))) {
     return errs;
   } else {
-    const vid = head(vids);
-    const loc = (locMap.get(vid) ?? null);
-    const rk = xaAirRaRepKind((vrepM.get(vid) ?? null));
-    const csaveP = (
-      al_truthy(cspP)
-        ? (
-          stringp(loc)
-            ? al_or(xaAirRaTgtIsScratchP(target, loc), () => xaAirRaTgtIsFpP(target, loc))
-            : null
-        )
-        : null
-    );
-    const errs1 = (((loc === null) || defs.has(vid)) ? errs : (((al_truthy(spP) || al_truthy(callP) || (al_truthy(cspP) && (!al_truthy(csaveP)))) &&
-      (!(al_truthy(xaAirRaChkLocAllowedP(rk, (al_truthy(spP) ? spP : cspP), callP, countedP, loc, target))))) ? cons(
-      ("live-across violation on vreg " + (al_str(vid) + (" loc=" + (formatSexp(loc) + (" at pos " + al_str(ipos)))))),
-      errs
-    ) : ((stringp(loc) && al_truthy(xaAirRaInListP(loc, clobs))) ? cons(
-      ("live-across clobber of vreg " + (al_str(vid) + (" reg=" + (loc + (" at pos " + al_str(ipos)))))),
-      errs
-    ) : ((al_truthy(csaveP) &&
-      (al_eq(rk, sym("simd")) || (!(al_truthy(xaAirRaChkPlanHasP(ents, loc, rk)))))) ? cons(
-      ("cold-safepoint save missing for vreg " + (al_str(vid) + (" reg=" + (loc + (" at pos " + al_str(ipos)))))),
-      errs
-    ) : errs))));
-    return xaAirRaChkPreciseVids(tail(vids), defs, spP, callP, cspP, clobs, ents, locMap, vrepM, target, countedP, ipos, errs1);
+    return al_map_fold(((es, vid, _v) => {
+      const loc = (locMap.get(vid) ?? null);
+      const rk = xaAirRaRepKind((vrepM.get(vid) ?? null));
+      const csaveP = (
+        al_truthy(cspP)
+          ? (
+            stringp(loc)
+              ? al_or(xaAirRaTgtIsScratchP(target, loc), () => xaAirRaTgtIsFpP(target, loc))
+              : null
+          )
+          : null
+      );
+      if (((loc === null) || defs.has(vid))) {
+        return es;
+      } else if (((al_truthy(spP) || al_truthy(callP) || (al_truthy(cspP) && (!al_truthy(csaveP)))) &&
+        (!(al_truthy(xaAirRaChkLocAllowedP(rk, (al_truthy(spP) ? spP : cspP), callP, countedP, loc, target)))))) {
+        return cons(
+          ("live-across violation on vreg " + (al_str(vid) + (" loc=" + (formatSexp(loc) + (" at pos " + al_str(ipos)))))),
+          es
+        );
+      } else if ((stringp(loc) && al_truthy(xaAirRaInListP(loc, clobs)))) {
+        return cons(
+          ("live-across clobber of vreg " + (al_str(vid) + (" reg=" + (loc + (" at pos " + al_str(ipos)))))),
+          es
+        );
+      } else if ((al_truthy(csaveP) &&
+        (al_eq(rk, sym("simd")) || (!(al_truthy(xaAirRaChkPlanHasP(ents, loc, rk))))))) {
+        return cons(
+          ("cold-safepoint save missing for vreg " + (al_str(vid) + (" reg=" + (loc + (" at pos " + al_str(ipos)))))),
+          es
+        );
+      } else {
+        return es;
+      }
+    }), errs, live);
   }
 }
 
@@ -1330,21 +1348,24 @@ function xaAirRaChkParamInterf(params, live, occ, locMap, ccm, seen, bstart, err
 
 /**
  * Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
- * clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
+ * clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+ * updates assume one vreg per location.
  */
-function xaAirRaChkColoc(vids, live, occ, locMap, ipos, errs) {
-  if ((vids === null)) {
+function xaAirRaChkColoc(live, liveAfter, occ, locMap, ipos, errs) {
+  if (((live === null) || (al_len(live) === 0n))) {
     return errs;
   } else {
-    const loc = (locMap.get(head(vids)) ?? null);
-    return xaAirRaChkColoc(tail(vids), live, occ, locMap, ipos, (
-      ((!(loc === null)) && (xaAirRaChkLiveCount((occ.get(loc) ?? null), live, 0n) > 1n))
-        ? cons(
+    return al_map_fold(((es, vid, _v) => {
+      const loc = (locMap.get(vid) ?? null);
+      if (((!(loc === null)) && (xaAirRaChkLiveCount((occ.get(loc) ?? null), liveAfter, 0n) > 1n))) {
+        return cons(
           ("interference: co-located copies live across pos " + (al_str(ipos) + (" in " + formatSexp(loc)))),
-          errs
-        )
-        : errs
-    ));
+          es
+        );
+      } else {
+        return es;
+      }
+    }), errs, live);
   }
 }
 
@@ -1372,20 +1393,21 @@ function xaAirRaChkPlanEnts(ents, dset, live, occ, vrepM, seen, ipos, errs) {
   }
 }
 
-/** Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit). */
-function xaAirRaChkAeLiveLocs(vids, dset, locMap, vrepM, m) {
-  if ((vids === null)) {
-    return m;
+/** Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort). */
+function xaAirRaChkAeLiveLocsMap(live, dset, locMap, vrepM) {
+  if (((live === null) || (al_len(live) === 0n))) {
+    return new Map();
   } else {
-    const v = head(vids);
-    const loc = (locMap.get(v) ?? null);
-    return xaAirRaChkAeLiveLocs(tail(vids), dset, locMap, vrepM, (
-      ((!(loc === null)) &&
+    return al_map_fold(((m, v, _val) => {
+      const loc = (locMap.get(v) ?? null);
+      if (((!(loc === null)) &&
         (!dset.has(v)) &&
-        al_eq(xaAirRaRepKind((vrepM.get(v) ?? null)), sym("val")))
-        ? mapPut(m, loc, true)
-        : m
-    ));
+        al_eq(xaAirRaRepKind((vrepM.get(v) ?? null)), sym("val")))) {
+        return mapPut(m, loc, true);
+      } else {
+        return m;
+      }
+    }), new Map(), live);
   }
 }
 
@@ -1418,6 +1440,7 @@ function xaAirRaChkPreciseInsts(minsts, i, blkStart, live, occ, locMap, vrepM, t
     const defs = al_vec_ref(mi, 2n);
     const uses = al_vec_ref(mi, 1n);
     const dset = xaAirRaOpndsAddDefs(defs, new Map());
+    const live1 = xaAirRaChkLiveKill(defs, live);
     const specialP = (
       (!(clobs === null))
         ? true
@@ -1431,13 +1454,9 @@ function xaAirRaChkPreciseInsts(minsts, i, blkStart, live, occ, locMap, vrepM, t
     const errs1a = (
       (!al_truthy(specialP))
         ? errs
-        : xaAirRaChkPreciseVids(mapKeys(live), dset, spP, callP, cspP, clobs, (al_truthy(cspP) ? (planM.get(ipos) ?? null) : null), locMap, vrepM, target, countedP, ipos, errs)
+        : xaAirRaChkPreciseVids(live, dset, spP, callP, cspP, clobs, (al_truthy(cspP) ? (planM.get(ipos) ?? null) : null), locMap, vrepM, target, countedP, ipos, errs)
     );
-    const errs1 = (
-      (!al_truthy(colocP))
-        ? errs1a
-        : xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, errs1a)
-    );
+    const errs1 = ((!al_truthy(colocP)) ? errs1a : xaAirRaChkColoc(live, live1, occ, locMap, ipos, errs1a));
     const errs2 = (() => {
       const __th_1 = errs1;
       const __th_2 = xaAirRaChkDefInterf(defs, dset, live, occ, locMap, ccm, new Map(), ipos, __th_1);
@@ -1462,10 +1481,9 @@ function xaAirRaChkPreciseInsts(minsts, i, blkStart, live, occ, locMap, vrepM, t
               locMap,
               vrepM
             )
-            : xaAirRaChkAeLiveLocs(mapKeys(live), dset, locMap, vrepM, new Map())
+            : xaAirRaChkAeLiveLocsMap(live, dset, locMap, vrepM)
         ))
     );
-    const live1 = xaAirRaChkLiveKill(defs, live);
     const live2 = xaAirRaOpndsAddDefs(uses, live1);
     const og = xaAirRaChkOccGen(xaAirRaLivOpndsVids(uses, null), live2, xaAirRaChkOccKill(defs, occ, locMap), locMap, ccm, ipos, errs3);
     return xaAirRaChkPreciseInsts(minsts, al_wrap((i - 1n)), blkStart, live2, head(og), locMap, vrepM, target, countedP, allCaller, planM, ccm, aeM1, abnCtx, tail(og));
