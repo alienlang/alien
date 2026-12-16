@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 14 structs | 50 effectful]
+# [Alien pure view (python) | 121 fns, 15 structs | 54 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -39,11 +39,14 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_redis
 
-# export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
+# export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolmonstats, rpoolqstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolmonstatsreply, rpoolqstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, redispoolqstats, make-redispoolqstats, redispoolqstats-p, redispoolqstats-wby-pid, redispoolqstats-qlen, redispoolqstats-wdead, redispoolqstats-wlive, redispoolqstats-mons, respscan, respscan-status, respscan-rem, respscan-depth, respscan-stack, respscan-skip, resp-scan-init, resp-scan-chunk, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-mon-stats, redis-pool-qstats, redis-pool-stop
 
 import acr_net as net
 
@@ -198,6 +201,15 @@ class AcrRedis__RedisPoolStats:
     pending: int
     stopping: bool
 
+# Snapshot of internal pool lazy-deletion queue and monitor bookkeeping.
+@dataclass(frozen=True)
+class AcrRedis__RedisPoolQStats:
+    wby_pid: int
+    qlen: int
+    wdead: int
+    wlive: int
+    mons: int
+
 # Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
 # only by the pool's own background connector actors.
 @dataclass(frozen=True)
@@ -228,11 +240,22 @@ class AcrRedis__RPoolStats:
     ref: int
 
 @dataclass(frozen=True)
+class AcrRedis__RPoolMonStats:
+    reply: Pid[AcrRedis__RedisPoolReply]
+    ref: int
+    target: Pid[AcrRedis__RedisPoolReply]
+
+@dataclass(frozen=True)
+class AcrRedis__RPoolQStats:
+    reply: Pid[AcrRedis__RedisPoolReply]
+    ref: int
+
+@dataclass(frozen=True)
 class AcrRedis__RPoolStop:
     reply: Pid[AcrRedis__RedisPoolReply]
     ref: int
 
-AcrRedis__RedisPoolMsg = AcrRedis__RPoolCheckout | AcrRedis__RPoolCheckin | AcrRedis__RPoolDrop | AcrRedis__RPoolCancel | AcrRedis__RPoolConnected | AcrRedis__RPoolStats | AcrRedis__RPoolStop
+AcrRedis__RedisPoolMsg = AcrRedis__RPoolCheckout | AcrRedis__RPoolCheckin | AcrRedis__RPoolDrop | AcrRedis__RPoolCancel | AcrRedis__RPoolConnected | AcrRedis__RPoolStats | AcrRedis__RPoolMonStats | AcrRedis__RPoolQStats | AcrRedis__RPoolStop
 
 # Typed response protocol returned by a Redis connection pool manager actor.
 @dataclass(frozen=True)
@@ -250,11 +273,22 @@ class AcrRedis__RPoolStatsReply:
     stats: AcrRedis__RedisPoolStats
 
 @dataclass(frozen=True)
+class AcrRedis__RPoolMonStatsReply:
+    ref: int
+    mon_count: int
+    target_waiters: int
+
+@dataclass(frozen=True)
+class AcrRedis__RPoolQStatsReply:
+    ref: int
+    stats: AcrRedis__RedisPoolQStats
+
+@dataclass(frozen=True)
 class AcrRedis__RPoolStopReply:
     ref: int
     ok: bool
 
-AcrRedis__RedisPoolReply = AcrRedis__RPoolConnReply | AcrRedis__RPoolCancelAck | AcrRedis__RPoolStatsReply | AcrRedis__RPoolStopReply
+AcrRedis__RedisPoolReply = AcrRedis__RPoolConnReply | AcrRedis__RPoolCancelAck | AcrRedis__RPoolStatsReply | AcrRedis__RPoolMonStatsReply | AcrRedis__RPoolQStatsReply | AcrRedis__RPoolStopReply
 
 # Handle wrapping a running Redis connection pool manager actor.
 @dataclass(frozen=True)
@@ -592,16 +626,20 @@ def acr_redis__valid_bignum_loop(s: str, pos: int, n: int) -> bool:
         else:
             return None
 
+# Validate a RESP3 BigNumber payload directly from s[lo..hi) with zero slicing.
+# local
+def acr_redis__valid_bignum_range(s: str, lo: int, hi: int) -> bool:
+    if (lo >= hi):
+        return None
+    elif (al_num_eq(al_at(s, lo), 45) or al_num_eq(al_at(s, lo), 43)):
+        return (acr_redis__valid_bignum_loop(s, al_wrap((lo + 1)), hi) if (al_wrap((hi - lo)) > 1) else None)
+    else:
+        return acr_redis__valid_bignum_loop(s, lo, hi)
+
 # Validate a RESP3 BigNumber payload string.
 # local
 def acr_redis__valid_bignum_p(s: str) -> bool:
-    n = al_len(s)
-    if al_num_eq(n, 0):
-        return None
-    elif (al_num_eq(al_at(s, 0), 45) or al_num_eq(al_at(s, 0), 43)):
-        return (acr_redis__valid_bignum_loop(s, 1, n) if (n > 1) else None)
-    else:
-        return acr_redis__valid_bignum_loop(s, 0, n)
+    return acr_redis__valid_bignum_range(s, 0, al_len(s))
 
 # Return the index of the first non-digit byte in s at or after pos (n when all digits).
 # local
@@ -628,19 +666,35 @@ def acr_redis__valid_double_exp(s: str, pos: int, n: int) -> bool:
         p3 = acr_redis__skip_digits(s, p2, n)
         return (al_bool((p3 > p2)) and al_bool(al_num_eq(p3, n)))
 
-# Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
+# Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` in s[lo..hi).
 # local
-def acr_redis__valid_double_p(s: str) -> bool:
-    n = al_len(s)
-    p0 = (1 if ((n > 0) and (al_num_eq(al_at(s, 0), 45) or al_num_eq(al_at(s, 0), 43))) else 0)
-    p1 = acr_redis__skip_digits(s, p0, n)
+def acr_redis__valid_finite_double_range(s: str, lo: int, hi: int) -> bool:
+    p0 = (
+        al_wrap((lo + 1))
+        if ((lo < hi) and (al_num_eq(al_at(s, lo), 45) or al_num_eq(al_at(s, lo), 43)))
+        else lo
+    )
+    p1 = acr_redis__skip_digits(s, p0, hi)
     if al_num_eq(p1, p0):
         return None
-    elif ((p1 < n) and al_num_eq(al_at(s, p1), 46)):
-        p2 = acr_redis__skip_digits(s, al_wrap((p1 + 1)), n)
-        return (acr_redis__valid_double_exp(s, p2, n) if (p2 > al_wrap((p1 + 1))) else None)
+    elif ((p1 < hi) and al_num_eq(al_at(s, p1), 46)):
+        p2 = acr_redis__skip_digits(s, al_wrap((p1 + 1)), hi)
+        return (acr_redis__valid_double_exp(s, p2, hi) if (p2 > al_wrap((p1 + 1))) else None)
     else:
-        return acr_redis__valid_double_exp(s, p1, n)
+        return acr_redis__valid_double_exp(s, p1, hi)
+
+# Validate any RESP3 double literal (inf, +inf, -inf, nan, or finite) directly in s[lo..hi) with zero slicing.
+# local
+def acr_redis__valid_resp_double_range(s: str, lo: int, hi: int) -> bool:
+    n = al_wrap((hi - lo))
+    if (al_num_eq(n, 3) and
+        (al_truthy(string_eq_at(s, lo, "inf")) or al_truthy(string_eq_at(s, lo, "nan")))):
+        return True
+    elif (al_num_eq(n, 4) and
+        (al_truthy(string_eq_at(s, lo, "+inf")) or al_truthy(string_eq_at(s, lo, "-inf")))):
+        return True
+    else:
+        return acr_redis__valid_finite_double_range(s, lo, hi)
 
 # Parse a RESP3 double payload (supporting inf, +inf, -inf, nan, and finite decimal/scientific forms).
 # local
@@ -651,26 +705,30 @@ def acr_redis__parse_resp_double(s: str) -> Result[float, str]:
         return ok(f64("-inf"))
     elif al_equal(s, "nan"):
         return ok(f64("nan"))
-    elif al_truthy(acr_redis__valid_double_p(s)):
+    elif al_truthy(acr_redis__valid_finite_double_range(s, 0, al_len(s))):
         return ok(f64(s))
     else:
         return err("protocol: invalid RESP3 double literal")
 
-# Decode a length-prefixed bulk payload starting after the header CRLF.
+# Decode a length-prefixed bulk payload starting after the header CRLF, rejecting a bad first trailer byte immediately.
 # local
 def acr_redis__decode_bulk_payload(buf: str, n: int, body_start: int, blen: int) -> Result[tuple[str, int], str]:
     if (blen > 16777216):
         return err("limit: RESP bulk length exceeds 16 MiB")
     elif (blen < 0):
         return err("protocol: invalid negative RESP bulk length")
-    elif (al_wrap((al_wrap((body_start + blen)) + 2)) > n):
-        return err("incomplete: bulk payload truncated")
     else:
         end = al_wrap((body_start + blen))
-        if (al_num_eq(al_at(buf, end), 13) and al_num_eq(al_at(buf, al_wrap((end + 1))), 10)):
-            return ok(cons(al_sub(buf, body_start, end), al_wrap((end + 2))))
-        else:
+        if (end >= n):
+            return err("incomplete: bulk payload truncated")
+        elif (not al_num_eq(al_at(buf, end), 13)):
             return err("protocol: missing CRLF after RESP bulk payload")
+        elif (al_wrap((end + 1)) >= n):
+            return err("incomplete: bulk payload truncated")
+        elif (not al_num_eq(al_at(buf, al_wrap((end + 1))), 10)):
+            return err("protocol: missing CRLF after RESP bulk payload")
+        else:
+            return ok(cons(al_sub(buf, body_start, end), al_wrap((end + 2))))
 
 # Unwrap Result bindings sequentially, short-circuiting immediately on Err.
 # macro
@@ -705,7 +763,7 @@ def acr_redis__with_crlf(cr_var, buf, n, lstart, body):
         ]
     ]
 
-# Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+# Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice, rejecting a bad first trailer byte immediately.
 # macro
 def acr_redis__decode_bulk_slice(buf, n, bstart, blen):
     return [
@@ -713,13 +771,21 @@ def acr_redis__decode_bulk_slice(buf, n, bstart, blen):
         [[sym("__bl"), blen], [sym("__bs"), bstart], [sym("__end"), [sym("fx+"), sym("__bs"), sym("__bl")]]],
         [
             sym("cond"),
-            [[sym("fx>"), [sym("fx+"), sym("__end"), 2], n], [sym("err"), "incomplete: bulk payload truncated"]],
+            [[sym("fx>="), sym("__end"), n], [sym("err"), "incomplete: bulk payload truncated"]],
             [
-                [
-                    sym("and"),
-                    [sym("fx="), [sym("byte"), buf, sym("__end")], 13],
-                    [sym("fx="), [sym("byte"), buf, [sym("fx+"), sym("__end"), 1]], 10]
-                ],
+                [sym("not"), [sym("fx="), [sym("byte"), buf, sym("__end")], 13]],
+                [sym("err"), "protocol: missing CRLF after RESP bulk payload"]
+            ],
+            [
+                [sym("fx>="), [sym("fx+"), sym("__end"), 1], n],
+                [sym("err"), "incomplete: bulk payload truncated"]
+            ],
+            [
+                [sym("not"), [sym("fx="), [sym("byte"), buf, [sym("fx+"), sym("__end"), 1]], 10]],
+                [sym("err"), "protocol: missing CRLF after RESP bulk payload"]
+            ],
+            [
+                True,
                 [
                     sym("ok"),
                     [
@@ -728,8 +794,7 @@ def acr_redis__decode_bulk_slice(buf, n, bstart, blen):
                         [sym("fx+"), sym("__end"), 2]
                     ]
                 ]
-            ],
-            [True, [sym("err"), "protocol: missing CRLF after RESP bulk payload"]]
+            ]
         ]
     ]
 
@@ -885,7 +950,9 @@ def acr_redis__decode_resp_loop(buf: str, n: int, pos: int, depth: int, frames: 
     else:
         prefix = al_at(buf, pos)
         lstart = al_wrap((pos + 1))
-        if al_num_eq(prefix, 36):
+        if (al_num_eq(prefix, 13) or al_num_eq(prefix, 10)):
+            return err("protocol: bare CR or LF in RESP header line")
+        elif al_num_eq(prefix, 36):
             return acr_redis__let_ok((p(acr_redis__decode_bulk_fast(buf, n, lstart)))(), (
                 lambda done, v, fs, d1:
                     (
@@ -974,33 +1041,85 @@ def acr_redis__tcp_write_all(fd: int, data: str, deadline: int) -> bool:
         w = net.acr_tcp_write_opt(fd, data, tmo)
         return (al_bool((not (w is None))) and al_bool(al_num_eq(w, al_len(data))))
 
-# Join a newest-first chunk list into one buffer with a single copy.
+# Join a newest-first chunk list into one buffer with a single copy (empty list returns "").
 # local
 def acr_redis__join_chunks(chunks: list[str]) -> str:
-    if (tail(chunks) is None):
+    if (chunks is None):
+        return ""
+    elif (tail(chunks) is None):
         return head(chunks)
     else:
         return bytes_concat(reverse(chunks))
 
 # Incremental O(N) RESP2/RESP3 frame-completion scanner for trickled reads (avoids O(N^2) buffer copy & re-parse).
 # status: 0 = need more bytes, 1 = frame complete or malformed (join chunks once and run resp-decode-at).
+# verb-pos: 0 = none, 1..4 = remaining body bytes until verbatim ':' separator, -1 = missing ':' detected.
 @dataclass(frozen=True)
 class AcrRedis__RespScan:
     status: int
     rem: int
+    depth: int
+    stack: list[int]
     skip: int
     line_chunks: list[str]
     line_len: int
     prev_cr: bool
+    verb_pos: int
+
+# Construct an initial RespScan awaiting one root RESP frame at nesting depth 0.
+def acr_redis__resp_scan_init() -> AcrRedis__RespScan:
+    return acr_redis__make_respscan(0, 1, 0, [1], 0, None, 0, None, 0)
 
 # Construct a terminal RespScan signaling resp-fill to join once and run resp-decode-at.
 # local
 def acr_redis__resp_scan_done() -> AcrRedis__RespScan:
-    return acr_redis__make_respscan(1, 0, 0, None, 0, None)
+    return acr_redis__make_respscan(1, 0, 0, None, 0, None, 0, None, 0)
 
-# Advance RespScan over one complete CRLF-terminated header line s[lo..hi).
+# Pop completed 0-count frames from stack, decrementing depth for each exited aggregate level.
 # local
-def acr_redis__resp_scan_line_range(s: str, lo: int, hi: int, rem: int) -> AcrRedis__RespScan:
+def acr_redis__resp_scan_unwind(rem: int, depth: int, stk: list[int]) -> AcrRedis__RespScan:
+    if (stk is None):
+        return acr_redis__resp_scan_done()
+    elif (head(stk) <= 0):
+        if (tail(stk) is None):
+            return acr_redis__resp_scan_done()
+        else:
+            return acr_redis__resp_scan_unwind(rem, al_wrap((depth - 1)), tail(stk))
+    else:
+        return acr_redis__make_respscan(0, rem, depth, stk, 0, None, 0, None, 0)
+
+# Complete one leaf or bulk RESP value on top of stack and unwind finished aggregates.
+# local
+def acr_redis__resp_scan_finish_item(rem: int, depth: int, stk: list[int]) -> AcrRedis__RespScan:
+    rem1 = al_wrap((rem - 1))
+    if ((rem1 <= 0) or (stk is None)):
+        return acr_redis__resp_scan_done()
+    else:
+        return acr_redis__resp_scan_unwind(rem1, depth, cons(al_wrap((head(stk) - 1)), tail(stk)))
+
+# Enter a nested aggregate frame expecting child-cnt items, failing fast if depth > 64 or rem exceeds cap.
+# local
+def acr_redis__resp_scan_open_agg(rem: int, depth: int, stk: list[int], child_cnt: int) -> AcrRedis__RespScan:
+    depth1 = al_wrap((depth + 1))
+    rem1 = al_wrap((al_wrap((rem - 1)) + child_cnt))
+    if ((depth1 > 64) or (rem1 <= 0) or (rem1 > 16842768) or (stk is None)):
+        return acr_redis__resp_scan_done()
+    else:
+        return acr_redis__make_respscan(
+            0,
+            rem1,
+            depth1,
+            cons(child_cnt, cons(al_wrap((head(stk) - 1)), tail(stk))),
+            0,
+            None,
+            0,
+            None,
+            0
+        )
+
+# Advance RespScan over one complete CRLF-terminated header line s[lo..hi), validating all scalar leaf grammars.
+# local
+def acr_redis__resp_scan_line_range(s: str, lo: int, hi: int, rem: int, depth: int, stk: list[int]) -> AcrRedis__RespScan:
     if (lo >= hi):
         return acr_redis__resp_scan_done()
     else:
@@ -1012,15 +1131,21 @@ def acr_redis__resp_scan_line_range(s: str, lo: int, hi: int, rem: int) -> AcrRe
                 return acr_redis__resp_scan_done()
             elif False:
                 if (al_num_eq(prefix, 36) and al_num_eq(blen, -1)):
-                    rem1 = al_wrap((rem - 1))
-                    if (rem1 <= 0):
-                        return acr_redis__resp_scan_done()
-                    else:
-                        return acr_redis__make_respscan(0, rem1, 0, None, 0, None)
-                elif ((blen < 0) or (blen > 16777216)):
+                    return acr_redis__resp_scan_finish_item(rem, depth, stk)
+                elif ((blen < 0) or (blen > 16777216) or (al_num_eq(prefix, 61) and (blen < 4))):
                     return acr_redis__resp_scan_done()
                 else:
-                    return acr_redis__make_respscan(0, rem, al_wrap((blen + 2)), None, 0, None)
+                    return acr_redis__make_respscan(
+                        0,
+                        rem,
+                        depth,
+                        stk,
+                        al_wrap((blen + 2)),
+                        None,
+                        0,
+                        None,
+                        (4 if al_num_eq(prefix, 61) else 0)
+                    )
             else:
                 return None
         elif (al_num_eq(prefix, 42) or al_num_eq(prefix, 126) or al_num_eq(prefix, 62)):
@@ -1028,20 +1153,12 @@ def acr_redis__resp_scan_line_range(s: str, lo: int, hi: int, rem: int) -> AcrRe
             if False:
                 return acr_redis__resp_scan_done()
             elif False:
-                if (al_num_eq(prefix, 42) and al_num_eq(cnt, -1)):
-                    rem1 = al_wrap((rem - 1))
-                    if (rem1 <= 0):
-                        return acr_redis__resp_scan_done()
-                    else:
-                        return acr_redis__make_respscan(0, rem1, 0, None, 0, None)
+                if ((al_num_eq(prefix, 42) and al_num_eq(cnt, -1)) or al_num_eq(cnt, 0)):
+                    return acr_redis__resp_scan_finish_item(rem, depth, stk)
                 elif ((cnt < 0) or (cnt > 65536)):
                     return acr_redis__resp_scan_done()
                 else:
-                    rem1 = al_wrap((al_wrap((rem - 1)) + cnt))
-                    if ((rem1 <= 0) or (rem1 > 16842768)):
-                        return acr_redis__resp_scan_done()
-                    else:
-                        return acr_redis__make_respscan(0, rem1, 0, None, 0, None)
+                    return acr_redis__resp_scan_open_agg(rem, depth, stk, cnt)
             else:
                 return None
         elif (al_num_eq(prefix, 37) or al_num_eq(prefix, 124)):
@@ -1051,91 +1168,118 @@ def acr_redis__resp_scan_line_range(s: str, lo: int, hi: int, rem: int) -> AcrRe
             elif False:
                 if ((cnt < 0) or (cnt > 65536)):
                     return acr_redis__resp_scan_done()
+                elif (al_num_eq(prefix, 37) and al_num_eq(cnt, 0)):
+                    return acr_redis__resp_scan_finish_item(rem, depth, stk)
                 else:
-                    rem1 = al_wrap(((al_wrap((rem - 1)) if al_num_eq(prefix, 37) else rem) + al_wrap((cnt << 1))))
-                    if ((rem1 <= 0) or (rem1 > 16842768)):
-                        return acr_redis__resp_scan_done()
-                    else:
-                        return acr_redis__make_respscan(0, rem1, 0, None, 0, None)
+                    return acr_redis__resp_scan_open_agg(rem, depth, stk, (al_wrap((cnt << 1)) if al_num_eq(prefix, 37) else al_wrap((al_wrap((cnt << 1)) + 1))))
             else:
                 return None
-        elif (al_num_eq(prefix, 43) or
-            al_num_eq(prefix, 45) or
-            al_num_eq(prefix, 58) or
-            al_num_eq(prefix, 95) or
-            al_num_eq(prefix, 35) or
-            al_num_eq(prefix, 44) or
-            al_num_eq(prefix, 40)):
-            rem1 = al_wrap((rem - 1))
-            if (rem1 <= 0):
+        elif (al_num_eq(prefix, 43) or al_num_eq(prefix, 45)):
+            return acr_redis__resp_scan_finish_item(rem, depth, stk)
+        elif al_num_eq(prefix, 58):
+            __xar_m = acr_redis__parse_strict_int_range(s, lstart, hi)
+            if False:
                 return acr_redis__resp_scan_done()
+            elif False:
+                return acr_redis__resp_scan_finish_item(rem, depth, stk)
             else:
-                return acr_redis__make_respscan(0, rem1, 0, None, 0, None)
+                return None
+        elif al_num_eq(prefix, 95):
+            if al_num_eq(hi, lstart):
+                return acr_redis__resp_scan_finish_item(rem, depth, stk)
+            else:
+                return acr_redis__resp_scan_done()
+        elif al_num_eq(prefix, 35):
+            if (al_num_eq(al_wrap((hi - lstart)), 1) and
+                (al_num_eq(al_at(s, lstart), 116) or al_num_eq(al_at(s, lstart), 102))):
+                return acr_redis__resp_scan_finish_item(rem, depth, stk)
+            else:
+                return acr_redis__resp_scan_done()
+        elif al_num_eq(prefix, 44):
+            if al_truthy(acr_redis__valid_resp_double_range(s, lstart, hi)):
+                return acr_redis__resp_scan_finish_item(rem, depth, stk)
+            else:
+                return acr_redis__resp_scan_done()
+        elif al_num_eq(prefix, 40):
+            if al_truthy(acr_redis__valid_bignum_range(s, lstart, hi)):
+                return acr_redis__resp_scan_finish_item(rem, depth, stk)
+            else:
+                return acr_redis__resp_scan_done()
         else:
             return acr_redis__resp_scan_done()
 
-# Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1).
-# local
+# Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1)
+# while failing fast on >64 KiB header lines, bare CR/LF, corrupt bulk trailers, malformed leaves,
+# verbatim errors, and depth > 64.
 def acr_redis__resp_scan_chunk(sc: AcrRedis__RespScan, chunk: str, pos: int, n: int) -> AcrRedis__RespScan:
     if ((not al_num_eq(acr_redis__respscan_status(sc), 0)) or (pos >= n)):
         return sc
     elif (acr_redis__respscan_skip(sc) > 0):
         avail = al_wrap((n - pos))
         sk = acr_redis__respscan_skip(sc)
-        if (avail < sk):
-            return acr_redis__respscan_with_skip(sc, al_wrap((sk - avail)))
-        else:
-            rem1 = al_wrap((acr_redis__respscan_rem(sc) - 1))
-            if (rem1 <= 0):
-                return acr_redis__resp_scan_done()
+        if (sk > 2):
+            body_rem = al_wrap((sk - 2))
+            k = (avail if (avail < body_rem) else body_rem)
+            vp = acr_redis__respscan_verb_pos(sc)
+            sc1 = acr_redis__respscan_with_skip(sc, al_wrap((sk - k)))
+            sc2 = (sc1 if (vp <= 0) else (acr_redis__respscan_with_verb_pos(sc1, al_wrap((vp - k))) if (k < vp) else (acr_redis__respscan_with_verb_pos(sc1, 0) if al_num_eq(al_at(chunk, al_wrap((pos + al_wrap((vp - 1))))), 58) else acr_redis__respscan_with_verb_pos(sc1, -1))))
+            return acr_redis__resp_scan_chunk(sc2, chunk, al_wrap((pos + k)), n)
+        elif al_num_eq(sk, 2):
+            if al_num_eq(al_at(chunk, pos), 13):
+                return acr_redis__resp_scan_chunk(acr_redis__respscan_with_skip(sc, 1), chunk, al_wrap((pos + 1)), n)
             else:
-                return acr_redis__resp_scan_chunk(acr_redis__make_respscan(0, rem1, 0, None, 0, None), chunk, al_wrap((pos + sk)), n)
-    elif (al_truthy(acr_redis__respscan_prev_cr(sc)) and al_num_eq(al_at(chunk, pos), 10)):
-        raw = acr_redis__join_chunks(acr_redis__respscan_line_chunks(sc))
-        rlen = al_len(raw)
-        sc1 = acr_redis__resp_scan_line_range(raw, 0, (al_wrap((rlen - 1)) if (rlen > 0) else 0), acr_redis__respscan_rem(sc))
-        return acr_redis__resp_scan_chunk(sc1, chunk, al_wrap((pos + 1)), n)
+                return acr_redis__resp_scan_done()
+        else:
+            if (al_num_eq(al_at(chunk, pos), 10) and (acr_redis__respscan_verb_pos(sc) >= 0)):
+                return acr_redis__resp_scan_chunk(acr_redis__resp_scan_finish_item(acr_redis__respscan_rem(sc), acr_redis__respscan_depth(sc), acr_redis__respscan_stack(sc)), chunk, al_wrap((pos + 1)), n)
+            else:
+                return acr_redis__resp_scan_done()
+    elif al_truthy(acr_redis__respscan_prev_cr(sc)):
+        if al_num_eq(al_at(chunk, pos), 10):
+            raw = acr_redis__join_chunks(acr_redis__respscan_line_chunks(sc))
+            rlen = al_len(raw)
+            sc1 = acr_redis__resp_scan_line_range(raw, 0, (al_wrap((rlen - 1)) if (rlen > 0) else 0), acr_redis__respscan_rem(sc), acr_redis__respscan_depth(sc), acr_redis__respscan_stack(sc))
+            return acr_redis__resp_scan_chunk(sc1, chunk, al_wrap((pos + 1)), n)
+        else:
+            return acr_redis__resp_scan_done()
     else:
         lf = bytes_find_byte(chunk, pos, 10)
         lcs = acr_redis__respscan_line_chunks(sc)
         llen = acr_redis__respscan_line_len(sc)
         if (lf < 0):
             nl = al_wrap((llen + al_wrap((n - pos))))
-            if (nl > 65538):
+            cr = bytes_find_byte(chunk, pos, 13)
+            max_nl = (65538 if al_num_eq(cr, al_wrap((n - 1))) else 65537)
+            if ((nl > max_nl) or
+                ((cr >= 0) and ((cr < al_wrap((n - 1))) or (al_num_eq(llen, 0) and al_num_eq(cr, pos))))):
                 return acr_redis__resp_scan_done()
             else:
                 seg = (chunk if al_num_eq(pos, 0) else al_sub(chunk, pos, n))
                 return acr_redis__make_respscan(
                     0,
                     acr_redis__respscan_rem(sc),
+                    acr_redis__respscan_depth(sc),
+                    acr_redis__respscan_stack(sc),
                     0,
                     cons(seg, lcs),
                     nl,
-                    al_bool(al_num_eq(al_at(chunk, al_wrap((n - 1))), 13))
+                    al_bool(al_num_eq(cr, al_wrap((n - 1)))),
+                    0
                 )
-        elif ((lf > pos) and al_num_eq(al_at(chunk, al_wrap((lf - 1))), 13)):
+        elif ((lf > pos) and
+            al_num_eq(bytes_find_byte_in(chunk, pos, lf, 13), al_wrap((lf - 1))) and
+            (al_wrap((llen + al_wrap((al_wrap((lf - 1)) - pos)))) <= 65537)):
             sc1 = (
-                acr_redis__resp_scan_line_range(chunk, pos, al_wrap((lf - 1)), acr_redis__respscan_rem(sc))
+                acr_redis__resp_scan_line_range(chunk, pos, al_wrap((lf - 1)), acr_redis__respscan_rem(sc), acr_redis__respscan_depth(sc), acr_redis__respscan_stack(sc))
                 if (lcs is None)
                 else (
                     lambda line:
-                        acr_redis__resp_scan_line_range(line, 0, al_len(line), acr_redis__respscan_rem(sc))
+                        acr_redis__resp_scan_line_range(line, 0, al_len(line), acr_redis__respscan_rem(sc), acr_redis__respscan_depth(sc), acr_redis__respscan_stack(sc))
                 )(acr_redis__join_chunks(cons(al_sub(chunk, pos, al_wrap((lf - 1))), lcs)))
             )
             return acr_redis__resp_scan_chunk(sc1, chunk, al_wrap((lf + 1)), n)
         else:
-            nl = al_wrap((llen + al_wrap((al_wrap((lf + 1)) - pos))))
-            if (nl > 65538):
-                return acr_redis__resp_scan_done()
-            else:
-                return acr_redis__resp_scan_chunk(acr_redis__make_respscan(
-                    0,
-                    acr_redis__respscan_rem(sc),
-                    0,
-                    cons(al_sub(chunk, pos, al_wrap((lf + 1))), lcs),
-                    nl,
-                    None
-                ), chunk, al_wrap((lf + 1)), n)
+            return acr_redis__resp_scan_done()
 
 # Read one socket chunk into chunks before deadline, advancing RespScan and continuing resp-fill.
 # local
@@ -1190,7 +1334,7 @@ def acr_redis__resp_fill(fd: int, chunks: list[str], total: int, sc: AcrRedis__R
                 if (total >= 16842768):
                     return err("limit: RESP frame buffer exceeded 16 MiB")
                 else:
-                    sc2 = acr_redis__resp_scan_chunk(acr_redis__make_respscan(0, 1, 0, None, 0, None), joined, 0, total)
+                    sc2 = acr_redis__resp_scan_chunk(acr_redis__resp_scan_init(), joined, 0, total)
                     return acr_redis__resp_fill_read(fd, [joined], total, sc2, deadline, True)
             else:
                 return err(e)
@@ -1213,7 +1357,7 @@ def acr_redis__read_one_resp(fd: int, cur: tuple[str, int], deadline: int) -> Re
         if al_truthy(acr_redis__err_incomplete_p(e)):
             rest = (buf if al_num_eq(pos, 0) else al_sub(buf, pos, al_len(buf)))
             rlen = al_len(rest)
-            sc0 = acr_redis__resp_scan_chunk(acr_redis__make_respscan(0, 1, 0, None, 0, None), rest, 0, rlen)
+            sc0 = acr_redis__resp_scan_chunk(acr_redis__resp_scan_init(), rest, 0, rlen)
             return acr_redis__resp_fill(fd, (None if al_num_eq(rlen, 0) else [rest]), rlen, sc0, deadline, True)
         else:
             return err(e)
@@ -1616,15 +1760,24 @@ class AcrRedis__PoolLease:
     conn: AcrRedis__RedisConn
 
 # Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
-# waiters are newest-first; mons lists callers already monitored for crash cleanup.
+# waiters (newest-first back) and waiters-out (oldest-first front) store monotonic waiter seqs for
+# amortized O(1) FIFO wakeups with lazy deletion via wlive (seq -> PoolWaiter) and wby-pid
+# (pid -> ref -> seq -> t), compacted in amortized O(1) when tombstones (wdead) exceed live + 64;
+# mons maps each monitored live caller pid to its count of currently queued waiters (0 when idle/leased;
+# removed on caller DOWN) so monitor checks and non-waiting caller exits stay O(1).
 @dataclass(frozen=True)
 class AcrRedis__PoolSt:
     idle: list[AcrRedis__RedisConn]
-    waiters: list[AcrRedis__PoolWaiter]
+    waiters: list[int]
+    waiters_out: list[int]
+    wseq: int
+    wdead: int
+    wlive: dict[int, AcrRedis__PoolWaiter]
+    wby_pid: dict[Pid[AcrRedis__RedisPoolReply], dict[int, dict[int, bool]]]
     leases: list[AcrRedis__PoolLease]
     open: int
     pending: int
-    mons: list[Pid[AcrRedis__RedisPoolReply]]
+    mons: dict[Pid[AcrRedis__RedisPoolReply], int]
     stopping: bool
 
 # Ask a connection actor to close its socket and exit without waiting (never blocks the pool loop).
@@ -1665,26 +1818,6 @@ def acr_redis__open_pool_conns(host: str, port: int, timeout_ms: int, rem: int, 
 def acr_redis__same_conn_p(a: AcrRedis__RedisConn, b: AcrRedis__RedisConn) -> bool:
     return al_equal(acr_redis__redisconn_actor(a), acr_redis__redisconn_actor(b))
 
-# Return t iff pid p appears in xs.
-# local
-def acr_redis__pid_member_p(xs: list[Pid[AcrRedis__RedisPoolReply]], p: Pid[AcrRedis__RedisPoolReply]) -> bool:
-    if (xs is None):
-        return None
-    elif al_equal(head(xs), p):
-        return True
-    else:
-        return acr_redis__pid_member_p(tail(xs), p)
-
-# Remove every occurrence of pid p from xs.
-# local
-def acr_redis__pid_remove(xs: list[Pid[AcrRedis__RedisPoolReply]], p: Pid[AcrRedis__RedisPoolReply], acc: list[Pid[AcrRedis__RedisPoolReply]]) -> list[Pid[AcrRedis__RedisPoolReply]]:
-    if (xs is None):
-        return reverse(acc)
-    elif al_equal(head(xs), p):
-        return acr_redis__pid_remove(tail(xs), p, acc)
-    else:
-        return acr_redis__pid_remove(tail(xs), p, cons(head(xs), acc))
-
 # Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return).
 # local
 def acr_redis__find_lease_conn(ls: list[AcrRedis__PoolLease], conn: AcrRedis__RedisConn) -> AcrRedis__PoolLease | None:
@@ -1716,37 +1849,109 @@ def acr_redis__find_lease_ref(ls: list[AcrRedis__PoolLease], holder: Pid[AcrRedi
     else:
         return acr_redis__find_lease_ref(tail(ls), holder, ref)
 
-# Return t iff a waiter (reply, ref) is queued.
+# Record waiter seq under wby-pid[reply][ref] in O(1).
 # local
-def acr_redis__waiter_member_p(ws: list[AcrRedis__PoolWaiter], reply: Pid[AcrRedis__RedisPoolReply], ref: int) -> bool:
-    if (ws is None):
-        return None
-    elif (al_num_eq(acr_redis__poolwaiter_ref(head(ws)), ref) and
-        al_equal(acr_redis__poolwaiter_reply(head(ws)), reply)):
-        return True
-    else:
-        return acr_redis__waiter_member_p(tail(ws), reply, ref)
+def acr_redis__wby_pid_add(wbyp: dict[Pid[AcrRedis__RedisPoolReply], dict[int, dict[int, bool]]], reply: Pid[AcrRedis__RedisPoolReply], ref: int, seq: int) -> dict[Pid[AcrRedis__RedisPoolReply], dict[int, dict[int, bool]]]:
+    rmap = al_map_get_or(wbyp, reply, {})
+    smap = al_map_get_or(rmap, ref, {})
+    return map_put(wbyp, reply, map_put(rmap, ref, map_put(smap, seq, True)))
 
-# Remove the queued waiter (reply, ref), preserving queue order.
+# Remove a single served waiter seq from wby-pid[reply][ref] in O(1), pruning empty inner maps.
 # local
-def acr_redis__waiter_remove(ws: list[AcrRedis__PoolWaiter], reply: Pid[AcrRedis__RedisPoolReply], ref: int, acc: list[AcrRedis__PoolWaiter]) -> list[AcrRedis__PoolWaiter]:
-    if (ws is None):
-        return reverse(acc)
-    elif (al_num_eq(acr_redis__poolwaiter_ref(head(ws)), ref) and
-        al_equal(acr_redis__poolwaiter_reply(head(ws)), reply)):
-        return acr_redis__waiter_remove(tail(ws), reply, ref, acc)
+def acr_redis__wby_pid_del_seq(wbyp: dict[Pid[AcrRedis__RedisPoolReply], dict[int, dict[int, bool]]], reply: Pid[AcrRedis__RedisPoolReply], ref: int, seq: int) -> dict[Pid[AcrRedis__RedisPoolReply], dict[int, dict[int, bool]]]:
+    if (not (reply in wbyp)):
+        return wbyp
     else:
-        return acr_redis__waiter_remove(tail(ws), reply, ref, cons(head(ws), acc))
+        rmap = wbyp.get(reply)
+        if (not (ref in rmap)):
+            return wbyp
+        else:
+            smap1 = map_del(rmap.get(ref), seq)
+            rmap1 = (map_del(rmap, ref) if al_num_eq(al_len(smap1), 0) else map_put(rmap, ref, smap1))
+            if al_num_eq(al_len(rmap1), 0):
+                return map_del(wbyp, reply)
+            else:
+                return map_put(wbyp, reply, rmap1)
 
-# Remove every queued waiter belonging to caller p (used when p exits).
+# Delete every seq in seqs from wlive, returning (values wlive1 removed-count).
 # local
-def acr_redis__waiters_without(ws: list[AcrRedis__PoolWaiter], p: Pid[AcrRedis__RedisPoolReply], acc: list[AcrRedis__PoolWaiter]) -> list[AcrRedis__PoolWaiter]:
-    if (ws is None):
-        return reverse(acc)
-    elif al_equal(acr_redis__poolwaiter_reply(head(ws)), p):
-        return acr_redis__waiters_without(tail(ws), p, acc)
+def acr_redis__wlive_del_seqs(seqs: list[int], wlive: dict[int, AcrRedis__PoolWaiter], removed: int) -> tuple[dict[int, AcrRedis__PoolWaiter], int]:
+    if (seqs is None):
+        return (wlive, removed)
     else:
-        return acr_redis__waiters_without(tail(ws), p, cons(head(ws), acc))
+        s = head(seqs)
+        if (s in wlive):
+            return acr_redis__wlive_del_seqs(tail(seqs), map_del(wlive, s), al_wrap((removed + 1)))
+        else:
+            return acr_redis__wlive_del_seqs(tail(seqs), wlive, removed)
+
+# Delete every waiter seq owned by one caller (across all its refs in rmap) from wlive.
+# local
+def acr_redis__wlive_del_rmap(refs: list[int], rmap: dict[int, dict[int, bool]], wlive: dict[int, AcrRedis__PoolWaiter], removed: int) -> tuple[dict[int, AcrRedis__PoolWaiter], int]:
+    if (refs is None):
+        return (wlive, removed)
+    else:
+        smap = rmap.get(head(refs))
+        wlive1, rem1 = acr_redis__wlive_del_seqs(map_keys(smap), wlive, removed)
+        return acr_redis__wlive_del_rmap(tail(refs), rmap, wlive1, rem1)
+
+# Keep only seqs still present in wlive, preserving original list order.
+# local
+def acr_redis__filter_live_seqs(xs: list[int], wlive: dict[int, AcrRedis__PoolWaiter], acc: list[int]) -> list[int]:
+    if (xs is None):
+        return reverse(acc)
+    elif (head(xs) in wlive):
+        return acr_redis__filter_live_seqs(tail(xs), wlive, cons(head(xs), acc))
+    else:
+        return acr_redis__filter_live_seqs(tail(xs), wlive, acc)
+
+# Compact tombstoned seqs from waiters/waiters-out when empty (O(1)) or wdead > live + 64 (amortized O(1)).
+# local
+def acr_redis__pool_maybe_compact(wb: list[int], wf: list[int], wlive: dict[int, AcrRedis__PoolWaiter], wdead: int) -> tuple[list[int], list[int], int]:
+    live = al_len(wlive)
+    if al_num_eq(live, 0):
+        return (None, None, 0)
+    elif (wdead > al_wrap((live + 64))):
+        return (acr_redis__filter_live_seqs(wb, wlive, None), acr_redis__filter_live_seqs(wf, wlive, None), 0)
+    else:
+        return (wb, wf, wdead)
+
+# Pop the oldest live waiter from (wb, wf), skipping tombstones in amortized O(1) FIFO order.
+# local
+def acr_redis__pool_pop_live(wb: list[int], wf: list[int], wlive: dict[int, AcrRedis__PoolWaiter], wdead: int) -> tuple[tuple[int, AcrRedis__PoolWaiter] | None, list[int], list[int], int]:
+    if (not (wf is None)):
+        s = head(wf)
+        wf1 = tail(wf)
+        if (s in wlive):
+            return (cons(s, wlive.get(s)), wb, wf1, wdead)
+        else:
+            return acr_redis__pool_pop_live(wb, wf1, wlive, (al_wrap((wdead - 1)) if (wdead > 0) else 0))
+    elif (not (wb is None)):
+        return acr_redis__pool_pop_live(None, reverse(wb), wlive, wdead)
+    else:
+        return (None, None, None, 0)
+
+# Monitor caller p once if not yet monitored and add delta (0=immediate lease, 1=queued waiter) to mons[p].
+# local
+# !caps: !actors
+def acr_redis__mons_monitor_add(ms: dict[Pid[AcrRedis__RedisPoolReply], int], p: Pid[AcrRedis__RedisPoolReply], delta: int) -> dict[Pid[AcrRedis__RedisPoolReply], int]:
+    if (p in ms):
+        if al_num_eq(delta, 0):
+            return ms
+        else:
+            return map_put(ms, p, al_wrap((al_map_get_or(ms, p, 0) + delta)))
+    else:
+        monitor(p)
+        return map_put(ms, p, delta)
+
+# Decrement caller p's queued-waiter count in mons by n (clamped >= 0, keeping monitor key until DOWN).
+# local
+def acr_redis__mons_dec(ms: dict[Pid[AcrRedis__RedisPoolReply], int], p: Pid[AcrRedis__RedisPoolReply], n: int) -> dict[Pid[AcrRedis__RedisPoolReply], int]:
+    c = al_map_get_or(ms, p, 0)
+    if (c <= 0):
+        return ms
+    else:
+        return map_put(ms, p, (al_wrap((c - n)) if (c > n) else 0))
 
 # Split leases into those held by p (shut down, returning the count) and the rest.
 # local
@@ -1760,49 +1965,72 @@ def acr_redis__reap_holder(ls: list[AcrRedis__PoolLease], p: Pid[AcrRedis__Redis
     else:
         return acr_redis__reap_holder(tail(ls), p, cons(head(ls), keep), n)
 
-# Notify all queued checkout waiters (oldest first) of failure why.
+# Notify all live queued checkout waiters in seqs (oldest first) of failure why and zero their mons counts.
 # local
 # !caps: !actors
-def acr_redis__fail_waiters(ws: list[AcrRedis__PoolWaiter], why: str) -> bool:
-    if (ws is None):
-        return True
+def acr_redis__fail_waiters(seqs: list[int], wlive: dict[int, AcrRedis__PoolWaiter], why: str, ms: dict[Pid[AcrRedis__RedisPoolReply], int]) -> dict[Pid[AcrRedis__RedisPoolReply], int]:
+    if (seqs is None):
+        return ms
     else:
-        w = head(ws)
-        send(
-            acr_redis__poolwaiter_reply(w),
-            AcrRedis__RPoolConnReply(acr_redis__poolwaiter_ref(w), err(why))
-        )
-        return acr_redis__fail_waiters(tail(ws), why)
-
-# Lease conn to waiter w and record the lease.
-# local
-# !caps: !actors
-def acr_redis__pool_grant(st: AcrRedis__PoolSt, w: AcrRedis__PoolWaiter, conn: AcrRedis__RedisConn) -> AcrRedis__PoolSt:
-    send(
-        acr_redis__poolwaiter_reply(w),
-        AcrRedis__RPoolConnReply(acr_redis__poolwaiter_ref(w), ok(conn))
-    )
-    return acr_redis__poolst_with_leases(
-        st,
-        cons(
-            acr_redis__make_poollease(acr_redis__poolwaiter_reply(w), acr_redis__poolwaiter_ref(w), conn),
-            acr_redis__poolst_leases(st)
-        )
-    )
+        s = head(seqs)
+        if (not (s in wlive)):
+            return acr_redis__fail_waiters(tail(seqs), wlive, why, ms)
+        else:
+            w = wlive.get(s)
+            reply = acr_redis__poolwaiter_reply(w)
+            send(reply, AcrRedis__RPoolConnReply(acr_redis__poolwaiter_ref(w), err(why)))
+            return acr_redis__fail_waiters(tail(seqs), wlive, why, (map_put(ms, reply, 0) if (al_map_get_or(ms, reply, 0) > 0) else ms))
 
 # Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
-# waiter, or park it idle.
+# live waiter in amortized O(1) FIFO order, or park it idle.
 # local
 # !caps: !actors
 def acr_redis__pool_release(st: AcrRedis__PoolSt, conn: AcrRedis__RedisConn) -> AcrRedis__PoolSt:
     if al_truthy(acr_redis__poolst_stopping(st)):
         acr_redis__shutdown_conn(conn)
         return acr_redis__poolst_with_open(st, al_wrap((acr_redis__poolst_open(st) - 1)))
-    elif (not (acr_redis__poolst_waiters(st) is None)):
-        rev = reverse(acr_redis__poolst_waiters(st))
-        return acr_redis__pool_grant(acr_redis__poolst_with_waiters(st, reverse(tail(rev))), head(rev), conn)
-    else:
+    elif (al_len(acr_redis__poolst_wlive(st)) <= 0):
         return acr_redis__poolst_with_idle(st, cons(conn, acr_redis__poolst_idle(st)))
+    else:
+        hit, wb1, wf1, wd1 = acr_redis__pool_pop_live(acr_redis__poolst_waiters(st), acr_redis__poolst_waiters_out(st), acr_redis__poolst_wlive(st), acr_redis__poolst_wdead(st))
+        if (hit is None):
+            return acr_redis__make_poolst(
+                cons(conn, acr_redis__poolst_idle(st)),
+                None,
+                None,
+                acr_redis__poolst_wseq(st),
+                0,
+                acr_redis__poolst_wlive(st),
+                acr_redis__poolst_wby_pid(st),
+                acr_redis__poolst_leases(st),
+                acr_redis__poolst_open(st),
+                acr_redis__poolst_pending(st),
+                acr_redis__poolst_mons(st),
+                acr_redis__poolst_stopping(st)
+            )
+        else:
+            seq = head(hit)
+            w = tail(hit)
+            reply = acr_redis__poolwaiter_reply(w)
+            ref_2 = acr_redis__poolwaiter_ref(w)
+            wlive1 = map_del(acr_redis__poolst_wlive(st), seq)
+            wby1 = acr_redis__wby_pid_del_seq(acr_redis__poolst_wby_pid(st), reply, ref_2, seq)
+            send(reply, AcrRedis__RPoolConnReply(ref_2, ok(conn)))
+            wb2, wf2, wd2 = acr_redis__pool_maybe_compact(wb1, wf1, wlive1, wd1)
+            return acr_redis__make_poolst(
+                acr_redis__poolst_idle(st),
+                wb2,
+                wf2,
+                acr_redis__poolst_wseq(st),
+                wd2,
+                wlive1,
+                wby1,
+                cons(acr_redis__make_poollease(reply, ref_2, conn), acr_redis__poolst_leases(st)),
+                acr_redis__poolst_open(st),
+                acr_redis__poolst_pending(st),
+                acr_redis__mons_dec(acr_redis__poolst_mons(st), reply, 1),
+                acr_redis__poolst_stopping(st)
+            )
 
 # Start background connects (off the pool loop) while waiters outnumber in-flight connects and
 # open capacity remains, so a transient failure never permanently shrinks the pool.
@@ -1810,7 +2038,7 @@ def acr_redis__pool_release(st: AcrRedis__PoolSt, conn: AcrRedis__RedisConn) -> 
 # !caps: (!io !actors)
 def acr_redis__pool_ensure_connects(cfg: AcrRedis__PoolCfg, st: AcrRedis__PoolSt, pself: Pid[AcrRedis__RedisPoolMsg]) -> AcrRedis__PoolSt:
     if ((not al_truthy(acr_redis__poolst_stopping(st))) and
-        (acr_redis__poolst_pending(st) < al_len(acr_redis__poolst_waiters(st))) and
+        (acr_redis__poolst_pending(st) < al_len(acr_redis__poolst_wlive(st))) and
         (acr_redis__poolst_open(st) < acr_redis__poolcfg_size(cfg))):
         host = acr_redis__poolcfg_host(cfg)
         port = acr_redis__poolcfg_port(cfg)
@@ -1826,16 +2054,6 @@ def acr_redis__pool_ensure_connects(cfg: AcrRedis__PoolCfg, st: AcrRedis__PoolSt
     else:
         return st
 
-# Monitor caller p once so its leases and queued waiters are reclaimed if it exits.
-# local
-# !caps: !actors
-def acr_redis__pool_monitor(st: AcrRedis__PoolSt, p: Pid[AcrRedis__RedisPoolReply]) -> AcrRedis__PoolSt:
-    if al_truthy(acr_redis__pid_member_p(acr_redis__poolst_mons(st), p)):
-        return st
-    else:
-        monitor(p)
-        return acr_redis__poolst_with_mons(st, cons(p, acr_redis__poolst_mons(st)))
-
 # Snapshot pool accounting for redis-pool-stats.
 # local
 def acr_redis__pool_stats_of(st: AcrRedis__PoolSt) -> AcrRedis__RedisPoolStats:
@@ -1843,25 +2061,55 @@ def acr_redis__pool_stats_of(st: AcrRedis__PoolSt) -> AcrRedis__RedisPoolStats:
         al_len(acr_redis__poolst_idle(st)),
         al_len(acr_redis__poolst_leases(st)),
         acr_redis__poolst_open(st),
-        al_len(acr_redis__poolst_waiters(st)),
+        al_len(acr_redis__poolst_wlive(st)),
         acr_redis__poolst_pending(st),
         acr_redis__poolst_stopping(st)
     )
 
-# Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily.
+# Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily in O(1).
 # local
 # !caps: (!io !actors)
 def acr_redis__pool_on_checkout(cfg: AcrRedis__PoolCfg, st: AcrRedis__PoolSt, pself: Pid[AcrRedis__RedisPoolMsg], reply: Pid[AcrRedis__RedisPoolReply], ref: int) -> AcrRedis__PoolSt:
     if al_truthy(acr_redis__poolst_stopping(st)):
         send(reply, AcrRedis__RPoolConnReply(ref, err("pool: stopped")))
         return st
+    elif (not (acr_redis__poolst_idle(st) is None)):
+        ms1 = acr_redis__mons_monitor_add(acr_redis__poolst_mons(st), reply, 0)
+        conn = head(acr_redis__poolst_idle(st))
+        send(reply, AcrRedis__RPoolConnReply(ref, ok(conn)))
+        return acr_redis__make_poolst(
+            tail(acr_redis__poolst_idle(st)),
+            acr_redis__poolst_waiters(st),
+            acr_redis__poolst_waiters_out(st),
+            acr_redis__poolst_wseq(st),
+            acr_redis__poolst_wdead(st),
+            acr_redis__poolst_wlive(st),
+            acr_redis__poolst_wby_pid(st),
+            cons(acr_redis__make_poollease(reply, ref, conn), acr_redis__poolst_leases(st)),
+            acr_redis__poolst_open(st),
+            acr_redis__poolst_pending(st),
+            ms1,
+            acr_redis__poolst_stopping(st)
+        )
     else:
-        st1 = acr_redis__pool_monitor(st, reply)
-        w = acr_redis__make_poolwaiter(reply, ref)
-        if (not (acr_redis__poolst_idle(st1) is None)):
-            return acr_redis__pool_grant(acr_redis__poolst_with_idle(st1, tail(acr_redis__poolst_idle(st1))), w, head(acr_redis__poolst_idle(st1)))
-        else:
-            return acr_redis__pool_ensure_connects(cfg, acr_redis__poolst_with_waiters(st1, cons(w, acr_redis__poolst_waiters(st1))), pself)
+        seq = acr_redis__poolst_wseq(st)
+        wlive1 = map_put(acr_redis__poolst_wlive(st), seq, acr_redis__make_poolwaiter(reply, ref))
+        wby1 = acr_redis__wby_pid_add(acr_redis__poolst_wby_pid(st), reply, ref, seq)
+        ms1 = acr_redis__mons_monitor_add(acr_redis__poolst_mons(st), reply, 1)
+        return acr_redis__pool_ensure_connects(cfg, acr_redis__make_poolst(
+            None,
+            cons(seq, acr_redis__poolst_waiters(st)),
+            acr_redis__poolst_waiters_out(st),
+            al_wrap((seq + 1)),
+            acr_redis__poolst_wdead(st),
+            wlive1,
+            wby1,
+            acr_redis__poolst_leases(st),
+            acr_redis__poolst_open(st),
+            acr_redis__poolst_pending(st),
+            ms1,
+            acr_redis__poolst_stopping(st)
+        ), pself)
 
 # Handle a background connect result; on failure with nothing left to serve waiters, fail them.
 # local
@@ -1874,50 +2122,139 @@ def acr_redis__pool_on_connected(cfg: AcrRedis__PoolCfg, st: AcrRedis__PoolSt, p
     elif False:
         st2 = acr_redis__poolst_with_open(st1, al_wrap((acr_redis__poolst_open(st1) - 1)))
         if ((acr_redis__poolst_leases(st2) is None) and al_num_eq(acr_redis__poolst_pending(st2), 0)):
-            acr_redis__fail_waiters(reverse(acr_redis__poolst_waiters(st2)), ("pool: reconnect failed: " + e))
-            return acr_redis__poolst_with_waiters(st2, None)
+            why = ("pool: reconnect failed: " + e)
+            wl = acr_redis__poolst_wlive(st2)
+            ms1 = acr_redis__fail_waiters(acr_redis__poolst_waiters_out(st2), wl, why, acr_redis__poolst_mons(st2))
+            ms2 = acr_redis__fail_waiters(reverse(acr_redis__poolst_waiters(st2)), wl, why, ms1)
+            return acr_redis__make_poolst(
+                acr_redis__poolst_idle(st2),
+                None,
+                None,
+                acr_redis__poolst_wseq(st2),
+                0,
+                {},
+                {},
+                acr_redis__poolst_leases(st2),
+                acr_redis__poolst_open(st2),
+                acr_redis__poolst_pending(st2),
+                ms2,
+                acr_redis__poolst_stopping(st2)
+            )
         else:
             return st2
     else:
         return None
 
-# Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity.
+# Handle a caller exit notice: skip waiter maps in O(1) when caller has no queued waiters,
+# lazily remove only p's queued waiters in O(waiters(p)) when wq > 0, shut down its leased
+# conns, delete its monitor entry, and refill capacity.
 # local
 # !caps: (!io !actors)
 def acr_redis__pool_on_down(cfg: AcrRedis__PoolCfg, st: AcrRedis__PoolSt, pself: Pid[AcrRedis__RedisPoolMsg], p: Pid[AcrRedis__RedisPoolReply]) -> AcrRedis__PoolSt:
     reaped = acr_redis__reap_holder(acr_redis__poolst_leases(st), p, None, 0)
-    st1 = acr_redis__make_poolst(
-        acr_redis__poolst_idle(st),
-        acr_redis__waiters_without(acr_redis__poolst_waiters(st), p, None),
-        head(reaped),
-        al_wrap((acr_redis__poolst_open(st) - tail(reaped))),
-        acr_redis__poolst_pending(st),
-        acr_redis__pid_remove(acr_redis__poolst_mons(st), p, None),
-        acr_redis__poolst_stopping(st)
+    wq = al_map_get_or(acr_redis__poolst_mons(st), p, 0)
+    mons1 = map_del(acr_redis__poolst_mons(st), p)
+    st1 = (
+        acr_redis__make_poolst(
+            acr_redis__poolst_idle(st),
+            acr_redis__poolst_waiters(st),
+            acr_redis__poolst_waiters_out(st),
+            acr_redis__poolst_wseq(st),
+            acr_redis__poolst_wdead(st),
+            acr_redis__poolst_wlive(st),
+            acr_redis__poolst_wby_pid(st),
+            head(reaped),
+            al_wrap((acr_redis__poolst_open(st) - tail(reaped))),
+            acr_redis__poolst_pending(st),
+            mons1,
+            acr_redis__poolst_stopping(st)
+        )
+        if (al_num_eq(wq, 0) or (not (p in acr_redis__poolst_wby_pid(st))))
+        else (
+            lambda rmap:
+                (
+                    lambda wlive1, removed:
+                        (
+                            lambda wb1, wf1, wd1:
+                                acr_redis__make_poolst(
+                                    acr_redis__poolst_idle(st),
+                                    wb1,
+                                    wf1,
+                                    acr_redis__poolst_wseq(st),
+                                    wd1,
+                                    wlive1,
+                                    map_del(acr_redis__poolst_wby_pid(st), p),
+                                    head(reaped),
+                                    al_wrap((acr_redis__poolst_open(st) - tail(reaped))),
+                                    acr_redis__poolst_pending(st),
+                                    mons1,
+                                    acr_redis__poolst_stopping(st)
+                                )
+                        )(*(acr_redis__pool_maybe_compact(acr_redis__poolst_waiters(st), acr_redis__poolst_waiters_out(st), wlive1, al_wrap((acr_redis__poolst_wdead(st) + removed)))))
+                )(*(acr_redis__wlive_del_rmap(map_keys(rmap), rmap, acr_redis__poolst_wlive(st), 0)))
+        )(acr_redis__poolst_wby_pid(st).get(p))
     )
     return acr_redis__pool_ensure_connects(cfg, st1, pself)
 
-# Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel.
+# Reclaim a lease granted to (reply, ref) just before a cancel arrived, if still active.
+# local
+# !caps: !actors
+def acr_redis__pool_cancel_lease(st: AcrRedis__PoolSt, reply: Pid[AcrRedis__RedisPoolReply], ref: int) -> AcrRedis__PoolSt:
+    l = acr_redis__find_lease_ref(acr_redis__poolst_leases(st), reply, ref)
+    if (l is None):
+        return st
+    else:
+        return acr_redis__pool_release(acr_redis__poolst_with_leases(
+            st,
+            acr_redis__remove_lease_conn(acr_redis__poolst_leases(st), acr_redis__poollease_conn(l), None)
+        ), acr_redis__poollease_conn(l))
+
+# Handle a checkout cancel: lazily remove all matching (reply, ref) waiters in amortized O(1)
+# with exact wlive/wby-pid/mons accounting, or reclaim a lease granted just before the cancel.
 # local
 # !caps: !actors
 def acr_redis__pool_on_cancel(st: AcrRedis__PoolSt, reply: Pid[AcrRedis__RedisPoolReply], ref: int) -> AcrRedis__PoolSt:
+    wq = al_map_get_or(acr_redis__poolst_mons(st), reply, 0)
+    wbyp = acr_redis__poolst_wby_pid(st)
     st1 = (
-        acr_redis__poolst_with_waiters(
-            st,
-            acr_redis__waiter_remove(acr_redis__poolst_waiters(st), reply, ref, None)
-        )
-        if al_truthy(acr_redis__waiter_member_p(acr_redis__poolst_waiters(st), reply, ref))
-        else (
-            lambda l:
+        (
+            lambda rmap:
                 (
-                    st
-                    if (l is None)
-                    else acr_redis__pool_release(acr_redis__poolst_with_leases(
-                        st,
-                        acr_redis__remove_lease_conn(acr_redis__poolst_leases(st), acr_redis__poollease_conn(l), None)
-                    ), acr_redis__poollease_conn(l))
+                    acr_redis__pool_cancel_lease(st, reply, ref)
+                    if (not (ref in rmap))
+                    else (
+                        lambda smap:
+                            (
+                                lambda wlive1, removed:
+                                    (
+                                        lambda rmap1:
+                                            (
+                                                lambda wby1:
+                                                    (
+                                                        lambda wb1, wf1, wd1:
+                                                            acr_redis__make_poolst(
+                                                                acr_redis__poolst_idle(st),
+                                                                wb1,
+                                                                wf1,
+                                                                acr_redis__poolst_wseq(st),
+                                                                wd1,
+                                                                wlive1,
+                                                                wby1,
+                                                                acr_redis__poolst_leases(st),
+                                                                acr_redis__poolst_open(st),
+                                                                acr_redis__poolst_pending(st),
+                                                                acr_redis__mons_dec(acr_redis__poolst_mons(st), reply, removed),
+                                                                acr_redis__poolst_stopping(st)
+                                                            )
+                                                    )(*(acr_redis__pool_maybe_compact(acr_redis__poolst_waiters(st), acr_redis__poolst_waiters_out(st), wlive1, al_wrap((acr_redis__poolst_wdead(st) + removed)))))
+                                            )((map_del(wbyp, reply) if al_num_eq(al_len(rmap1), 0) else map_put(wbyp, reply, rmap1)))
+                                    )(map_del(rmap, ref))
+                            )(*(acr_redis__wlive_del_seqs(map_keys(smap), acr_redis__poolst_wlive(st), 0)))
+                    )(rmap.get(ref))
                 )
-        )(acr_redis__find_lease_ref(acr_redis__poolst_leases(st), reply, ref))
+        )(wbyp.get(reply))
+        if ((wq > 0) and (reply in wbyp))
+        else acr_redis__pool_cancel_lease(st, reply, ref)
     )
     send(reply, AcrRedis__RPoolCancelAck(ref))
     return st1
@@ -1957,17 +2294,46 @@ def acr_redis__pool_step(cfg: AcrRedis__PoolCfg, st: AcrRedis__PoolSt, pself: Pi
         case AcrRedis__RPoolStats(reply, ref_2):
             send(reply, AcrRedis__RPoolStatsReply(ref_2, acr_redis__pool_stats_of(st)))
             return st
+        case AcrRedis__RPoolMonStats(reply, ref_2, target):
+            ms = acr_redis__poolst_mons(st)
+            send(
+                reply,
+                AcrRedis__RPoolMonStatsReply(ref_2, al_len(ms), (ms.get(target) if (target in ms) else -1))
+            )
+            return st
+        case AcrRedis__RPoolQStats(reply, ref_2):
+            send(
+                reply,
+                AcrRedis__RPoolQStatsReply(
+                    ref_2,
+                    acr_redis__make_redispoolqstats(
+                        al_len(acr_redis__poolst_wby_pid(st)),
+                        al_wrap((al_len(acr_redis__poolst_waiters(st)) + al_len(acr_redis__poolst_waiters_out(st)))),
+                        acr_redis__poolst_wdead(st),
+                        al_len(acr_redis__poolst_wlive(st)),
+                        al_len(acr_redis__poolst_mons(st))
+                    )
+                )
+            )
+            return st
         case AcrRedis__RPoolStop(reply, ref_2):
             acr_redis__shutdown_conn_list(acr_redis__poolst_idle(st))
-            acr_redis__fail_waiters(reverse(acr_redis__poolst_waiters(st)), "pool: stopped")
+            wl = acr_redis__poolst_wlive(st)
+            ms1 = acr_redis__fail_waiters(acr_redis__poolst_waiters_out(st), wl, "pool: stopped", acr_redis__poolst_mons(st))
+            ms2 = acr_redis__fail_waiters(reverse(acr_redis__poolst_waiters(st)), wl, "pool: stopped", ms1)
             send(reply, AcrRedis__RPoolStopReply(ref_2, True))
             return acr_redis__make_poolst(
                 None,
                 None,
+                None,
+                acr_redis__poolst_wseq(st),
+                0,
+                {},
+                {},
                 acr_redis__poolst_leases(st),
                 al_wrap((acr_redis__poolst_open(st) - al_len(acr_redis__poolst_idle(st)))),
                 acr_redis__poolst_pending(st),
-                acr_redis__poolst_mons(st),
+                ms2,
                 True
             )
         case [_xa_m0, p, _] if _xa_m0 == sym("down"):
@@ -1998,7 +2364,7 @@ def acr_redis__redis_pool_start(host: str, port: int, pool_size: int, timeout_ms
             return err(e)
         elif False:
             cfg = acr_redis__make_poolcfg(host, port, timeout_ms, pool_size)
-            st = acr_redis__make_poolst(conns, None, None, pool_size, 0, None, None)
+            st = acr_redis__make_poolst(conns, None, None, 0, 0, {}, {}, None, pool_size, 0, {}, None)
             actor = spawn((lambda : acr_redis__redis_pool_loop(cfg, st)), None)
             return ok(acr_redis__make_redispool(actor))
         else:
@@ -2025,7 +2391,15 @@ def acr_redis__drain_pool_replies() -> bool:
                                 else (
                                     True
                                     if isinstance(__xar_m, AcrRedis__RPoolStatsReply)
-                                    else (True if isinstance(__xar_m, AcrRedis__RPoolStopReply) else None)
+                                    else (
+                                        True
+                                        if isinstance(__xar_m, AcrRedis__RPoolMonStatsReply)
+                                        else (
+                                            True
+                                            if isinstance(__xar_m, AcrRedis__RPoolQStatsReply)
+                                            else (True if isinstance(__xar_m, AcrRedis__RPoolStopReply) else None)
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -2125,8 +2499,8 @@ def acr_redis__redis_pool_checkout(pool: AcrRedis__RedisPool, timeout_ms: int) -
         ref_2 = acr_redis__fresh_ref()
         me = self()
         send(pactor, AcrRedis__RPoolCheckout(me, ref_2))
-        __xar_t18_tmp475 = acr_redis__await_rpool_conn(pactor, ref_2, 25, timeout_ms)
-        if (__xar_t18_tmp475 is None):
+        __xar_t18_tmp562 = acr_redis__await_rpool_conn(pactor, ref_2, 25, timeout_ms)
+        if (__xar_t18_tmp562 is None):
             if al_truthy(acr_redis____acr_rt_pid_alive(pactor)):
                 send(pactor, AcrRedis__RPoolCancel(me, ref_2))
                 acr_redis__await_rpool_cancel(pactor, ref_2, 25, 5000)
@@ -2136,7 +2510,7 @@ def acr_redis__redis_pool_checkout(pool: AcrRedis__RedisPool, timeout_ms: int) -
             else:
                 return err("pool: stopped")
         else:
-            res = __xar_t18_tmp475
+            res = __xar_t18_tmp562
             return res
 
 # Return a healthy checked-out connection to the pool.
@@ -2273,10 +2647,99 @@ def acr_redis__pool_rpc(pool, req_ctor, await_fn, timeout_ms):
         ]
     ]
 
+# Await RPoolMonStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+# local
+# !caps: !actors
+def acr_redis__await_rpool_mon_stats(pactor: Pid[AcrRedis__RedisPoolMsg], ref: int, slice: int, rem: int) -> tuple[int, int] | None:
+    w = (0 if (rem <= 0) else (rem if (rem < slice) else slice))
+    got = (
+        lambda __xar_msg:
+            (
+                None
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda r, mc, tw: cons(mc, tw))(__xar_m.ref, __xar_m.mon_count, __xar_m.target_waiters)
+                            if (isinstance(__xar_m, AcrRedis__RPoolMonStatsReply) and (lambda r, mc, tw: al_num_eq(r, ref))(__xar_m.ref, __xar_m.mon_count, __xar_m.target_waiters))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if (not (got is None)):
+        return got
+    elif (al_wrap((rem - w)) <= 0):
+        return None
+    elif al_truthy(acr_redis____acr_rt_pid_alive(pactor)):
+        return acr_redis__await_rpool_mon_stats(pactor, ref, (al_wrap((slice * 2)) if (slice < 250) else 250), al_wrap((rem - w)))
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrRedis__RPoolMonStatsReply(r, mc, tw) if al_num_eq(r, ref):
+                    return cons(mc, tw)
+
 # Query pool accounting, returning nil if the pool does not answer within 5 seconds.
 # !caps: (!io !actors)
 def acr_redis__redis_pool_stats(pool: AcrRedis__RedisPool) -> AcrRedis__RedisPoolStats | None:
     return acr_redis__pool_rpc(pool, acr_redis__rpoolstats, acr_redis__await_rpool_stats, 5000)
+
+# Await RPoolQStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+# local
+# !caps: !actors
+def acr_redis__await_rpool_qstats(pactor: Pid[AcrRedis__RedisPoolMsg], ref: int, slice: int, rem: int) -> AcrRedis__RedisPoolQStats | None:
+    w = (0 if (rem <= 0) else (rem if (rem < slice) else slice))
+    got = (
+        lambda __xar_msg:
+            (
+                None
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda r, val: val)(__xar_m.ref, __xar_m.stats)
+                            if (isinstance(__xar_m, AcrRedis__RPoolQStatsReply) and (lambda r, val: al_num_eq(r, ref))(__xar_m.ref, __xar_m.stats))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(w))
+    if (not (got is None)):
+        return got
+    elif (al_wrap((rem - w)) <= 0):
+        return None
+    elif al_truthy(acr_redis____acr_rt_pid_alive(pactor)):
+        return acr_redis__await_rpool_qstats(pactor, ref, (al_wrap((slice * 2)) if (slice < 250) else 250), al_wrap((rem - w)))
+    else:
+        __xar_msg = recv_timeout(0)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrRedis__RPoolQStatsReply(r, val) if al_num_eq(r, ref):
+                    return val
+
+# Query pool monitor accounting as (cons total-monitored-pids target-queued-waiters-or-neg1).
+# !caps: (!io !actors)
+def acr_redis__redis_pool_mon_stats(pool: AcrRedis__RedisPool, target: Pid[AcrRedis__RedisPoolReply]) -> tuple[int, int] | None:
+    pactor = acr_redis__redispool_actor(pool)
+    if (not al_truthy(acr_redis____acr_rt_pid_alive(pactor))):
+        return None
+    else:
+        acr_redis__drain_pool_replies()
+        ref_2 = acr_redis__fresh_ref()
+        send(pactor, AcrRedis__RPoolMonStats(self(), ref_2, target))
+        return acr_redis__await_rpool_mon_stats(pactor, ref_2, 25, 5000)
+
+# Query internal pool lazy-deletion queue and monitor bookkeeping, returning nil if pool is stopped.
+# !caps: (!io !actors)
+def acr_redis__redis_pool_qstats(pool: AcrRedis__RedisPool) -> AcrRedis__RedisPoolQStats | None:
+    return acr_redis__pool_rpc(pool, acr_redis__rpoolqstats, acr_redis__await_rpool_qstats, 5000)
 
 # Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
 # and shut down leased conns as they are returned or their holders exit.

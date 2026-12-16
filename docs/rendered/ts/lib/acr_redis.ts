@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 108 fns, 14 structs | 50 effectful]
+// [Alien pure view (ts) | 121 fns, 15 structs | 54 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -50,6 +50,10 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
     if (b === 0n) throw new Error("division by zero");
@@ -67,7 +71,7 @@ import * as ref from "./acr_ref";
 import * as result from "./result";
 
 export namespace acr_redis {
-  // export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
+  // export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolmonstats, rpoolqstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolmonstatsreply, rpoolqstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, redispoolqstats, make-redispoolqstats, redispoolqstats-p, redispoolqstats-wby-pid, redispoolqstats-qlen, redispoolqstats-wdead, redispoolqstats-wlive, redispoolqstats-mons, respscan, respscan-status, respscan-rem, respscan-depth, respscan-stack, respscan-skip, resp-scan-init, resp-scan-chunk, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-mon-stats, redis-pool-qstats, redis-pool-stop
 
   /** Maximum aggregate nesting depth allowed during RESP3/RESP2 encoding and decoding. */
   export function respMaxDepth(): bigint {
@@ -153,24 +157,37 @@ export namespace acr_redis {
     readonly stopping: boolean;
   }
 
+  /** Snapshot of internal pool lazy-deletion queue and monitor bookkeeping. */
+  export interface RedisPoolQStats {
+    readonly wbyPid: bigint;
+    readonly qlen: bigint;
+    readonly wdead: bigint;
+    readonly wlive: bigint;
+    readonly mons: bigint;
+  }
+
   /**
    * Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
    * only by the pool's own background connector actors.
    */
-  export type RedisPoolMsg = { tag: "RPoolCheckout"; reply: Pid<RedisPoolReply>; ref: bigint } | { tag: "RPoolCheckin"; conn: RedisConn } | { tag: "RPoolDrop"; conn: RedisConn } | { tag: "RPoolCancel"; reply: Pid<RedisPoolReply>; ref: bigint } | { tag: "RPoolConnected"; res: Result<RedisConn, string> } | { tag: "RPoolStats"; reply: Pid<RedisPoolReply>; ref: bigint } | { tag: "RPoolStop"; reply: Pid<RedisPoolReply>; ref: bigint };
+  export type RedisPoolMsg = { tag: "RPoolCheckout"; reply: Pid<RedisPoolReply>; ref: bigint } | { tag: "RPoolCheckin"; conn: RedisConn } | { tag: "RPoolDrop"; conn: RedisConn } | { tag: "RPoolCancel"; reply: Pid<RedisPoolReply>; ref: bigint } | { tag: "RPoolConnected"; res: Result<RedisConn, string> } | { tag: "RPoolStats"; reply: Pid<RedisPoolReply>; ref: bigint } | { tag: "RPoolMonStats"; reply: Pid<RedisPoolReply>; ref: bigint; target: Pid<RedisPoolReply> } | { tag: "RPoolQStats"; reply: Pid<RedisPoolReply>; ref: bigint } | { tag: "RPoolStop"; reply: Pid<RedisPoolReply>; ref: bigint };
   export function RPoolCheckout(reply: Pid<RedisPoolReply>, ref: bigint): RedisPoolMsg { return { tag: "RPoolCheckout", reply, ref }; }
   export function RPoolCheckin(conn: RedisConn): RedisPoolMsg { return { tag: "RPoolCheckin", conn }; }
   export function RPoolDrop(conn: RedisConn): RedisPoolMsg { return { tag: "RPoolDrop", conn }; }
   export function RPoolCancel(reply: Pid<RedisPoolReply>, ref: bigint): RedisPoolMsg { return { tag: "RPoolCancel", reply, ref }; }
   export function RPoolConnected(res: Result<RedisConn, string>): RedisPoolMsg { return { tag: "RPoolConnected", res }; }
   export function RPoolStats(reply: Pid<RedisPoolReply>, ref: bigint): RedisPoolMsg { return { tag: "RPoolStats", reply, ref }; }
+  export function RPoolMonStats(reply: Pid<RedisPoolReply>, ref: bigint, target: Pid<RedisPoolReply>): RedisPoolMsg { return { tag: "RPoolMonStats", reply, ref, target }; }
+  export function RPoolQStats(reply: Pid<RedisPoolReply>, ref: bigint): RedisPoolMsg { return { tag: "RPoolQStats", reply, ref }; }
   export function RPoolStop(reply: Pid<RedisPoolReply>, ref: bigint): RedisPoolMsg { return { tag: "RPoolStop", reply, ref }; }
 
   /** Typed response protocol returned by a Redis connection pool manager actor. */
-  export type RedisPoolReply = { tag: "RPoolConnReply"; ref: bigint; res: Result<RedisConn, string> } | { tag: "RPoolCancelAck"; ref: bigint } | { tag: "RPoolStatsReply"; ref: bigint; stats: RedisPoolStats } | { tag: "RPoolStopReply"; ref: bigint; ok: boolean };
+  export type RedisPoolReply = { tag: "RPoolConnReply"; ref: bigint; res: Result<RedisConn, string> } | { tag: "RPoolCancelAck"; ref: bigint } | { tag: "RPoolStatsReply"; ref: bigint; stats: RedisPoolStats } | { tag: "RPoolMonStatsReply"; ref: bigint; monCount: bigint; targetWaiters: bigint } | { tag: "RPoolQStatsReply"; ref: bigint; stats: RedisPoolQStats } | { tag: "RPoolStopReply"; ref: bigint; ok: boolean };
   export function RPoolConnReply(ref: bigint, res: Result<RedisConn, string>): RedisPoolReply { return { tag: "RPoolConnReply", ref, res }; }
   export function RPoolCancelAck(ref: bigint): RedisPoolReply { return { tag: "RPoolCancelAck", ref }; }
   export function RPoolStatsReply(ref: bigint, stats: RedisPoolStats): RedisPoolReply { return { tag: "RPoolStatsReply", ref, stats }; }
+  export function RPoolMonStatsReply(ref: bigint, monCount: bigint, targetWaiters: bigint): RedisPoolReply { return { tag: "RPoolMonStatsReply", ref, monCount, targetWaiters }; }
+  export function RPoolQStatsReply(ref: bigint, stats: RedisPoolQStats): RedisPoolReply { return { tag: "RPoolQStatsReply", ref, stats }; }
   export function RPoolStopReply(ref: bigint, ok: boolean): RedisPoolReply { return { tag: "RPoolStopReply", ref, ok }; }
 
   /** Handle wrapping a running Redis connection pool manager actor. */
@@ -613,17 +630,22 @@ export namespace acr_redis {
     }
   }
 
+  /** Validate a RESP3 BigNumber payload directly from s[lo..hi) with zero slicing. */
+  // local
+  function validBignumRange(s: string, lo: bigint, hi: bigint): boolean {
+    if ((lo >= hi)) {
+      return null;
+    } else if (((al_at(s, lo) === 45n) || (al_at(s, lo) === 43n))) {
+      return ((al_wrap((hi - lo)) > 1n) ? validBignumLoop(s, al_wrap((lo + 1n)), hi) : null);
+    } else {
+      return validBignumLoop(s, lo, hi);
+    }
+  }
+
   /** Validate a RESP3 BigNumber payload string. */
   // local
   function validBignumP(s: string): boolean {
-    const n = al_len(s);
-    if ((n === 0n)) {
-      return null;
-    } else if (((al_at(s, 0n) === 45n) || (al_at(s, 0n) === 43n))) {
-      return ((n > 1n) ? validBignumLoop(s, 1n, n) : null);
-    } else {
-      return validBignumLoop(s, 0n, n);
-    }
+    return validBignumRange(s, 0n, al_len(s));
   }
 
   /** Return the index of the first non-digit byte in s at or after pos (n when all digits). */
@@ -651,19 +673,31 @@ export namespace acr_redis {
     }
   }
 
-  /** Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64. */
+  /** Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` in s[lo..hi). */
   // local
-  function validDoubleP(s: string): boolean {
-    const n = al_len(s);
-    const p0 = (((n > 0n) && ((al_at(s, 0n) === 45n) || (al_at(s, 0n) === 43n))) ? 1n : 0n);
-    const p1 = skipDigits(s, p0, n);
+  function validFiniteDoubleRange(s: string, lo: bigint, hi: bigint): boolean {
+    const p0 = (((lo < hi) && ((al_at(s, lo) === 45n) || (al_at(s, lo) === 43n))) ? al_wrap((lo + 1n)) : lo);
+    const p1 = skipDigits(s, p0, hi);
     if ((p1 === p0)) {
       return null;
-    } else if (((p1 < n) && (al_at(s, p1) === 46n))) {
-      const p2 = skipDigits(s, al_wrap((p1 + 1n)), n);
-      return ((p2 > al_wrap((p1 + 1n))) ? validDoubleExp(s, p2, n) : null);
+    } else if (((p1 < hi) && (al_at(s, p1) === 46n))) {
+      const p2 = skipDigits(s, al_wrap((p1 + 1n)), hi);
+      return ((p2 > al_wrap((p1 + 1n))) ? validDoubleExp(s, p2, hi) : null);
     } else {
-      return validDoubleExp(s, p1, n);
+      return validDoubleExp(s, p1, hi);
+    }
+  }
+
+  /** Validate any RESP3 double literal (inf, +inf, -inf, nan, or finite) directly in s[lo..hi) with zero slicing. */
+  // local
+  function validRespDoubleRange(s: string, lo: bigint, hi: bigint): boolean {
+    const n = al_wrap((hi - lo));
+    if (((n === 3n) && (al_truthy(stringEqAt(s, lo, "inf")) || al_truthy(stringEqAt(s, lo, "nan"))))) {
+      return true;
+    } else if (((n === 4n) && (al_truthy(stringEqAt(s, lo, "+inf")) || al_truthy(stringEqAt(s, lo, "-inf"))))) {
+      return true;
+    } else {
+      return validFiniteDoubleRange(s, lo, hi);
     }
   }
 
@@ -676,28 +710,32 @@ export namespace acr_redis {
       return ok(f64("-inf"));
     } else if (al_equal(s, "nan")) {
       return ok(f64("nan"));
-    } else if (al_truthy(validDoubleP(s))) {
+    } else if (al_truthy(validFiniteDoubleRange(s, 0n, al_len(s)))) {
       return ok(f64(s));
     } else {
       return err("protocol: invalid RESP3 double literal");
     }
   }
 
-  /** Decode a length-prefixed bulk payload starting after the header CRLF. */
+  /** Decode a length-prefixed bulk payload starting after the header CRLF, rejecting a bad first trailer byte immediately. */
   // local
   function decodeBulkPayload(buf: string, n: bigint, bodyStart: bigint, blen: bigint): Result<[string, bigint], string> {
     if ((blen > 16777216n)) {
       return err("limit: RESP bulk length exceeds 16 MiB");
     } else if ((blen < 0n)) {
       return err("protocol: invalid negative RESP bulk length");
-    } else if ((al_wrap((al_wrap((bodyStart + blen)) + 2n)) > n)) {
-      return err("incomplete: bulk payload truncated");
     } else {
       const end = al_wrap((bodyStart + blen));
-      if (((al_at(buf, end) === 13n) && (al_at(buf, al_wrap((end + 1n))) === 10n))) {
-        return ok(cons(al_sub(buf, bodyStart, end), al_wrap((end + 2n))));
-      } else {
+      if ((end >= n)) {
+        return err("incomplete: bulk payload truncated");
+      } else if ((!(al_at(buf, end) === 13n))) {
         return err("protocol: missing CRLF after RESP bulk payload");
+      } else if ((al_wrap((end + 1n)) >= n)) {
+        return err("incomplete: bulk payload truncated");
+      } else if ((!(al_at(buf, al_wrap((end + 1n))) === 10n))) {
+        return err("protocol: missing CRLF after RESP bulk payload");
+      } else {
+        return ok(cons(al_sub(buf, bodyStart, end), al_wrap((end + 2n))));
       }
     }
   }
@@ -742,7 +780,7 @@ export namespace acr_redis {
     ];
   }
 
-  /** Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice. */
+  /** Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice, rejecting a bad first trailer byte immediately. */
   // macro
   export function decodeBulkSlice(buf: unknown, n: unknown, bstart: unknown, blen: unknown): unknown {
     return [
@@ -750,16 +788,21 @@ export namespace acr_redis {
       [[sym("__bl"), blen], [sym("__bs"), bstart], [sym("__end"), [sym("fx+"), sym("__bs"), sym("__bl")]]],
       [
         sym("cond"),
+        [[sym("fx>="), sym("__end"), n], [sym("err"), "incomplete: bulk payload truncated"]],
         [
-          [sym("fx>"), [sym("fx+"), sym("__end"), 2n], n],
+          [sym("not"), [sym("fx="), [sym("byte"), buf, sym("__end")], 13n]],
+          [sym("err"), "protocol: missing CRLF after RESP bulk payload"]
+        ],
+        [
+          [sym("fx>="), [sym("fx+"), sym("__end"), 1n], n],
           [sym("err"), "incomplete: bulk payload truncated"]
         ],
         [
-          [
-            sym("and"),
-            [sym("fx="), [sym("byte"), buf, sym("__end")], 13n],
-            [sym("fx="), [sym("byte"), buf, [sym("fx+"), sym("__end"), 1n]], 10n]
-          ],
+          [sym("not"), [sym("fx="), [sym("byte"), buf, [sym("fx+"), sym("__end"), 1n]], 10n]],
+          [sym("err"), "protocol: missing CRLF after RESP bulk payload"]
+        ],
+        [
+          true,
           [
             sym("ok"),
             [
@@ -768,8 +811,7 @@ export namespace acr_redis {
               [sym("fx+"), sym("__end"), 2n]
             ]
           ]
-        ],
-        [true, [sym("err"), "protocol: missing CRLF after RESP bulk payload"]]
+        ]
       ]
     ];
   }
@@ -946,7 +988,9 @@ export namespace acr_redis {
     } else {
       const prefix = al_at(buf, pos);
       const lstart = al_wrap((pos + 1n));
-      if ((prefix === 36n)) {
+      if (((prefix === 13n) || (prefix === 10n))) {
+        return err("protocol: bare CR or LF in RESP header line");
+      } else if ((prefix === 36n)) {
         return letOk((p(decodeBulkFast(buf, n, lstart)))(), (() => {
           const [done, v, fs, d1]: [boolean, RespVal, readonly RespDecFrame[], bigint] = deliverRespFrames(head(p), frames, depth);
           if (al_truthy(done)) {
@@ -1066,10 +1110,12 @@ export namespace acr_redis {
     }
   }
 
-  /** Join a newest-first chunk list into one buffer with a single copy. */
+  /** Join a newest-first chunk list into one buffer with a single copy (empty list returns ""). */
   // local
   function joinChunks(chunks: readonly string[]): string {
-    if ((tail(chunks) === null)) {
+    if ((chunks === null)) {
+      return "";
+    } else if ((tail(chunks) === null)) {
       return head(chunks);
     } else {
       return bytesConcat(reverse(chunks));
@@ -1079,25 +1125,83 @@ export namespace acr_redis {
   /**
    * Incremental O(N) RESP2/RESP3 frame-completion scanner for trickled reads (avoids O(N^2) buffer copy & re-parse).
    * status: 0 = need more bytes, 1 = frame complete or malformed (join chunks once and run resp-decode-at).
+   * verb-pos: 0 = none, 1..4 = remaining body bytes until verbatim ':' separator, -1 = missing ':' detected.
    */
   export interface RespScan {
     readonly status: bigint;
     readonly rem: bigint;
+    readonly depth: bigint;
+    readonly stack: readonly bigint[];
     readonly skip: bigint;
     readonly lineChunks: readonly string[];
     readonly lineLen: bigint;
     readonly prevCr: boolean;
+    readonly verbPos: bigint;
+  }
+
+  /** Construct an initial RespScan awaiting one root RESP frame at nesting depth 0. */
+  export function respScanInit(): RespScan {
+    return makeRespscan(0n, 1n, 0n, [1n], 0n, null, 0n, null, 0n);
   }
 
   /** Construct a terminal RespScan signaling resp-fill to join once and run resp-decode-at. */
   // local
   function respScanDone(): RespScan {
-    return makeRespscan(1n, 0n, 0n, null, 0n, null);
+    return makeRespscan(1n, 0n, 0n, null, 0n, null, 0n, null, 0n);
   }
 
-  /** Advance RespScan over one complete CRLF-terminated header line s[lo..hi). */
+  /** Pop completed 0-count frames from stack, decrementing depth for each exited aggregate level. */
   // local
-  function respScanLineRange(s: string, lo: bigint, hi: bigint, rem: bigint): RespScan {
+  function respScanUnwind(rem: bigint, depth: bigint, stk: readonly bigint[]): RespScan {
+    if ((stk === null)) {
+      return respScanDone();
+    } else if ((head(stk) <= 0n)) {
+      if ((tail(stk) === null)) {
+        return respScanDone();
+      } else {
+        return respScanUnwind(rem, al_wrap((depth - 1n)), tail(stk));
+      }
+    } else {
+      return makeRespscan(0n, rem, depth, stk, 0n, null, 0n, null, 0n);
+    }
+  }
+
+  /** Complete one leaf or bulk RESP value on top of stack and unwind finished aggregates. */
+  // local
+  function respScanFinishItem(rem: bigint, depth: bigint, stk: readonly bigint[]): RespScan {
+    const rem1 = al_wrap((rem - 1n));
+    if (((rem1 <= 0n) || (stk === null))) {
+      return respScanDone();
+    } else {
+      return respScanUnwind(rem1, depth, cons(al_wrap((head(stk) - 1n)), tail(stk)));
+    }
+  }
+
+  /** Enter a nested aggregate frame expecting child-cnt items, failing fast if depth > 64 or rem exceeds cap. */
+  // local
+  function respScanOpenAgg(rem: bigint, depth: bigint, stk: readonly bigint[], childCnt: bigint): RespScan {
+    const depth1 = al_wrap((depth + 1n));
+    const rem1 = al_wrap((al_wrap((rem - 1n)) + childCnt));
+    if (((depth1 > 64n) || (rem1 <= 0n) || (rem1 > 16842768n) || (stk === null))) {
+      return respScanDone();
+    } else {
+      return makeRespscan(
+        0n,
+        rem1,
+        depth1,
+        cons(childCnt, cons(al_wrap((head(stk) - 1n)), tail(stk))),
+        0n,
+        null,
+        0n,
+        null,
+        0n
+      );
+    }
+  }
+
+  /** Advance RespScan over one complete CRLF-terminated header line s[lo..hi), validating all scalar leaf grammars. */
+  // local
+  function respScanLineRange(s: string, lo: bigint, hi: bigint, rem: bigint, depth: bigint, stk: readonly bigint[]): RespScan {
     if ((lo >= hi)) {
       return respScanDone();
     } else {
@@ -1110,16 +1214,21 @@ export namespace acr_redis {
         }
         if (false) {
           if (((prefix === 36n) && (blen === -1n))) {
-            const rem1 = al_wrap((rem - 1n));
-            if ((rem1 <= 0n)) {
-              return respScanDone();
-            } else {
-              return makeRespscan(0n, rem1, 0n, null, 0n, null);
-            }
-          } else if (((blen < 0n) || (blen > 16777216n))) {
+            return respScanFinishItem(rem, depth, stk);
+          } else if (((blen < 0n) || (blen > 16777216n) || ((prefix === 61n) && (blen < 4n)))) {
             return respScanDone();
           } else {
-            return makeRespscan(0n, rem, al_wrap((blen + 2n)), null, 0n, null);
+            return makeRespscan(
+              0n,
+              rem,
+              depth,
+              stk,
+              al_wrap((blen + 2n)),
+              null,
+              0n,
+              null,
+              ((prefix === 61n) ? 4n : 0n)
+            );
           }
         }
         return null;
@@ -1129,22 +1238,12 @@ export namespace acr_redis {
           return respScanDone();
         }
         if (false) {
-          if (((prefix === 42n) && (cnt === -1n))) {
-            const rem1 = al_wrap((rem - 1n));
-            if ((rem1 <= 0n)) {
-              return respScanDone();
-            } else {
-              return makeRespscan(0n, rem1, 0n, null, 0n, null);
-            }
+          if ((((prefix === 42n) && (cnt === -1n)) || (cnt === 0n))) {
+            return respScanFinishItem(rem, depth, stk);
           } else if (((cnt < 0n) || (cnt > 65536n))) {
             return respScanDone();
           } else {
-            const rem1 = al_wrap((al_wrap((rem - 1n)) + cnt));
-            if (((rem1 <= 0n) || (rem1 > 16842768n))) {
-              return respScanDone();
-            } else {
-              return makeRespscan(0n, rem1, 0n, null, 0n, null);
-            }
+            return respScanOpenAgg(rem, depth, stk, cnt);
           }
         }
         return null;
@@ -1156,28 +1255,48 @@ export namespace acr_redis {
         if (false) {
           if (((cnt < 0n) || (cnt > 65536n))) {
             return respScanDone();
+          } else if (((prefix === 37n) && (cnt === 0n))) {
+            return respScanFinishItem(rem, depth, stk);
           } else {
-            const rem1 = al_wrap((((prefix === 37n) ? al_wrap((rem - 1n)) : rem) + al_wrap((cnt << 1n))));
-            if (((rem1 <= 0n) || (rem1 > 16842768n))) {
-              return respScanDone();
-            } else {
-              return makeRespscan(0n, rem1, 0n, null, 0n, null);
-            }
+            return respScanOpenAgg(rem, depth, stk, ((prefix === 37n) ? al_wrap((cnt << 1n)) : al_wrap((al_wrap((cnt << 1n)) + 1n))));
           }
         }
         return null;
-      } else if (((prefix === 43n) ||
-        (prefix === 45n) ||
-        (prefix === 58n) ||
-        (prefix === 95n) ||
-        (prefix === 35n) ||
-        (prefix === 44n) ||
-        (prefix === 40n))) {
-        const rem1 = al_wrap((rem - 1n));
-        if ((rem1 <= 0n)) {
+      } else if (((prefix === 43n) || (prefix === 45n))) {
+        return respScanFinishItem(rem, depth, stk);
+      } else if ((prefix === 58n)) {
+        const __xar_m = parseStrictIntRange(s, lstart, hi);
+        if (false) {
           return respScanDone();
+        }
+        if (false) {
+          return respScanFinishItem(rem, depth, stk);
+        }
+        return null;
+      } else if ((prefix === 95n)) {
+        if ((hi === lstart)) {
+          return respScanFinishItem(rem, depth, stk);
         } else {
-          return makeRespscan(0n, rem1, 0n, null, 0n, null);
+          return respScanDone();
+        }
+      } else if ((prefix === 35n)) {
+        if (((al_wrap((hi - lstart)) === 1n) &&
+          ((al_at(s, lstart) === 116n) || (al_at(s, lstart) === 102n)))) {
+          return respScanFinishItem(rem, depth, stk);
+        } else {
+          return respScanDone();
+        }
+      } else if ((prefix === 44n)) {
+        if (al_truthy(validRespDoubleRange(s, lstart, hi))) {
+          return respScanFinishItem(rem, depth, stk);
+        } else {
+          return respScanDone();
+        }
+      } else if ((prefix === 40n)) {
+        if (al_truthy(validBignumRange(s, lstart, hi))) {
+          return respScanFinishItem(rem, depth, stk);
+        } else {
+          return respScanDone();
         }
       } else {
         return respScanDone();
@@ -1185,65 +1304,84 @@ export namespace acr_redis {
     }
   }
 
-  /** Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1). */
-  // local
-  function respScanChunk(sc: RespScan, chunk: string, pos: bigint, n: bigint): RespScan {
+  /**
+   * Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1)
+   * while failing fast on >64 KiB header lines, bare CR/LF, corrupt bulk trailers, malformed leaves,
+   * verbatim errors, and depth > 64.
+   */
+  export function respScanChunk(sc: RespScan, chunk: string, pos: bigint, n: bigint): RespScan {
     if (((!(respscanStatus(sc) === 0n)) || (pos >= n))) {
       return sc;
     } else if ((respscanSkip(sc) > 0n)) {
       const avail = al_wrap((n - pos));
       const sk = respscanSkip(sc);
-      if ((avail < sk)) {
-        return respscanWithSkip(sc, al_wrap((sk - avail)));
-      } else {
-        const rem1 = al_wrap((respscanRem(sc) - 1n));
-        if ((rem1 <= 0n)) {
-          return respScanDone();
+      if ((sk > 2n)) {
+        const bodyRem = al_wrap((sk - 2n));
+        const k = ((avail < bodyRem) ? avail : bodyRem);
+        const vp = respscanVerbPos(sc);
+        const sc1 = respscanWithSkip(sc, al_wrap((sk - k)));
+        const sc2 = ((vp <= 0n) ? sc1 : ((k < vp) ? respscanWithVerbPos(sc1, al_wrap((vp - k))) : ((al_at(chunk, al_wrap((pos + al_wrap((vp - 1n))))) === 58n) ? respscanWithVerbPos(sc1, 0n) : respscanWithVerbPos(sc1, -1n))));
+        return respScanChunk(sc2, chunk, al_wrap((pos + k)), n);
+      } else if ((sk === 2n)) {
+        if ((al_at(chunk, pos) === 13n)) {
+          return respScanChunk(respscanWithSkip(sc, 1n), chunk, al_wrap((pos + 1n)), n);
         } else {
-          return respScanChunk(makeRespscan(0n, rem1, 0n, null, 0n, null), chunk, al_wrap((pos + sk)), n);
+          return respScanDone();
+        }
+      } else {
+        if (((al_at(chunk, pos) === 10n) && (respscanVerbPos(sc) >= 0n))) {
+          return respScanChunk(respScanFinishItem(respscanRem(sc), respscanDepth(sc), respscanStack(sc)), chunk, al_wrap((pos + 1n)), n);
+        } else {
+          return respScanDone();
         }
       }
-    } else if ((al_truthy(respscanPrevCr(sc)) && (al_at(chunk, pos) === 10n))) {
-      const raw = joinChunks(respscanLineChunks(sc));
-      const rlen = al_len(raw);
-      const sc1 = respScanLineRange(raw, 0n, ((rlen > 0n) ? al_wrap((rlen - 1n)) : 0n), respscanRem(sc));
-      return respScanChunk(sc1, chunk, al_wrap((pos + 1n)), n);
+    } else if (al_truthy(respscanPrevCr(sc))) {
+      if ((al_at(chunk, pos) === 10n)) {
+        const raw = joinChunks(respscanLineChunks(sc));
+        const rlen = al_len(raw);
+        const sc1 = respScanLineRange(raw, 0n, ((rlen > 0n) ? al_wrap((rlen - 1n)) : 0n), respscanRem(sc), respscanDepth(sc), respscanStack(sc));
+        return respScanChunk(sc1, chunk, al_wrap((pos + 1n)), n);
+      } else {
+        return respScanDone();
+      }
     } else {
       const lf = bytesFindByte(chunk, pos, 10n);
       const lcs = respscanLineChunks(sc);
       const llen = respscanLineLen(sc);
       if ((lf < 0n)) {
         const nl = al_wrap((llen + al_wrap((n - pos))));
-        if ((nl > 65538n)) {
+        const cr = bytesFindByte(chunk, pos, 13n);
+        const maxNl = ((cr === al_wrap((n - 1n))) ? 65538n : 65537n);
+        if (((nl > maxNl) || ((cr >= 0n) && ((cr < al_wrap((n - 1n))) || ((llen === 0n) && (cr === pos)))))) {
           return respScanDone();
         } else {
           const seg = ((pos === 0n) ? chunk : al_sub(chunk, pos, n));
           return makeRespscan(
             0n,
             respscanRem(sc),
+            respscanDepth(sc),
+            respscanStack(sc),
             0n,
             cons(seg, lcs),
             nl,
-            al_bool((al_at(chunk, al_wrap((n - 1n))) === 13n))
+            al_bool((cr === al_wrap((n - 1n)))),
+            0n
           );
         }
-      } else if (((lf > pos) && (al_at(chunk, al_wrap((lf - 1n))) === 13n))) {
+      } else if (((lf > pos) &&
+        (bytesFindByteIn(chunk, pos, lf, 13n) === al_wrap((lf - 1n))) &&
+        (al_wrap((llen + al_wrap((al_wrap((lf - 1n)) - pos)))) <= 65537n))) {
         const sc1 = (
           (lcs === null)
-            ? respScanLineRange(chunk, pos, al_wrap((lf - 1n)), respscanRem(sc))
+            ? respScanLineRange(chunk, pos, al_wrap((lf - 1n)), respscanRem(sc), respscanDepth(sc), respscanStack(sc))
             : (() => {
               const line = joinChunks(cons(al_sub(chunk, pos, al_wrap((lf - 1n))), lcs));
-              return respScanLineRange(line, 0n, al_len(line), respscanRem(sc));
+              return respScanLineRange(line, 0n, al_len(line), respscanRem(sc), respscanDepth(sc), respscanStack(sc));
             })()
         );
         return respScanChunk(sc1, chunk, al_wrap((lf + 1n)), n);
       } else {
-        const nl = al_wrap((llen + al_wrap((al_wrap((lf + 1n)) - pos))));
-        if ((nl > 65538n)) {
-          return respScanDone();
-        } else {
-          return respScanChunk(makeRespscan(0n, respscanRem(sc), 0n, cons(al_sub(chunk, pos, al_wrap((lf + 1n))), lcs), nl, null), chunk, al_wrap((lf + 1n)), n);
-        }
+        return respScanDone();
       }
     }
   }
@@ -1310,7 +1448,7 @@ export namespace acr_redis {
           if ((total >= 16842768n)) {
             return err("limit: RESP frame buffer exceeded 16 MiB");
           } else {
-            const sc2 = respScanChunk(makeRespscan(0n, 1n, 0n, null, 0n, null), joined, 0n, total);
+            const sc2 = respScanChunk(respScanInit(), joined, 0n, total);
             return respFillRead(fd, [joined], total, sc2, deadline, true);
           }
         } else {
@@ -1340,7 +1478,7 @@ export namespace acr_redis {
       if (al_truthy(errIncompleteP(e))) {
         const rest = ((pos === 0n) ? buf : al_sub(buf, pos, al_len(buf)));
         const rlen = al_len(rest);
-        const sc0 = respScanChunk(makeRespscan(0n, 1n, 0n, null, 0n, null), rest, 0n, rlen);
+        const sc0 = respScanChunk(respScanInit(), rest, 0n, rlen);
         return respFill(fd, ((rlen === 0n) ? null : [rest]), rlen, sc0, deadline, true);
       } else {
         return err(e);
@@ -1846,15 +1984,24 @@ export namespace acr_redis {
 
   /**
    * Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
-   * waiters are newest-first; mons lists callers already monitored for crash cleanup.
+   * waiters (newest-first back) and waiters-out (oldest-first front) store monotonic waiter seqs for
+   * amortized O(1) FIFO wakeups with lazy deletion via wlive (seq -> PoolWaiter) and wby-pid
+   * (pid -> ref -> seq -> t), compacted in amortized O(1) when tombstones (wdead) exceed live + 64;
+   * mons maps each monitored live caller pid to its count of currently queued waiters (0 when idle/leased;
+   * removed on caller DOWN) so monitor checks and non-waiting caller exits stay O(1).
    */
   export interface PoolSt {
     readonly idle: readonly RedisConn[];
-    readonly waiters: readonly PoolWaiter[];
+    readonly waiters: readonly bigint[];
+    readonly waitersOut: readonly bigint[];
+    readonly wseq: bigint;
+    readonly wdead: bigint;
+    readonly wlive: ReadonlyMap<bigint, PoolWaiter>;
+    readonly wbyPid: ReadonlyMap<Pid<RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>>;
     readonly leases: readonly PoolLease[];
     readonly open: bigint;
     readonly pending: bigint;
-    readonly mons: readonly Pid<RedisPoolReply>[];
+    readonly mons: ReadonlyMap<Pid<RedisPoolReply>, bigint>;
     readonly stopping: boolean;
   }
 
@@ -1903,30 +2050,6 @@ export namespace acr_redis {
     return al_equal(redisconnActor(a), redisconnActor(b));
   }
 
-  /** Return t iff pid p appears in xs. */
-  // local
-  function pidMemberP(xs: readonly Pid<RedisPoolReply>[], p: Pid<RedisPoolReply>): boolean {
-    if ((xs === null)) {
-      return null;
-    } else if (al_equal(head(xs), p)) {
-      return true;
-    } else {
-      return pidMemberP(tail(xs), p);
-    }
-  }
-
-  /** Remove every occurrence of pid p from xs. */
-  // local
-  function pidRemove(xs: readonly Pid<RedisPoolReply>[], p: Pid<RedisPoolReply>, acc: readonly Pid<RedisPoolReply>[]): readonly Pid<RedisPoolReply>[] {
-    if ((xs === null)) {
-      return reverse(acc);
-    } else if (al_equal(head(xs), p)) {
-      return pidRemove(tail(xs), p, acc);
-    } else {
-      return pidRemove(tail(xs), p, cons(head(xs), acc));
-    }
-  }
-
   /** Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return). */
   // local
   function findLeaseConn(ls: readonly PoolLease[], conn: RedisConn): PoolLease | null {
@@ -1963,39 +2086,129 @@ export namespace acr_redis {
     }
   }
 
-  /** Return t iff a waiter (reply, ref) is queued. */
+  /** Record waiter seq under wby-pid[reply][ref] in O(1). */
   // local
-  function waiterMemberP(ws: readonly PoolWaiter[], reply: Pid<RedisPoolReply>, ref: bigint): boolean {
-    if ((ws === null)) {
-      return null;
-    } else if (((poolwaiterRef(head(ws)) === ref) && al_equal(poolwaiterReply(head(ws)), reply))) {
-      return true;
+  function wbyPidAdd(wbyp: ReadonlyMap<Pid<RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>>, reply: Pid<RedisPoolReply>, ref: bigint, seq: bigint): ReadonlyMap<Pid<RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>> {
+    const rmap = al_map_get_or(wbyp, reply, new Map());
+    const smap = al_map_get_or(rmap, ref, new Map());
+    return mapPut(wbyp, reply, mapPut(rmap, ref, mapPut(smap, seq, true)));
+  }
+
+  /** Remove a single served waiter seq from wby-pid[reply][ref] in O(1), pruning empty inner maps. */
+  // local
+  function wbyPidDelSeq(wbyp: ReadonlyMap<Pid<RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>>, reply: Pid<RedisPoolReply>, ref: bigint, seq: bigint): ReadonlyMap<Pid<RedisPoolReply>, ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>> {
+    if ((!wbyp.has(reply))) {
+      return wbyp;
     } else {
-      return waiterMemberP(tail(ws), reply, ref);
+      const rmap = (wbyp.get(reply) ?? null);
+      if ((!rmap.has(ref))) {
+        return wbyp;
+      } else {
+        const smap1 = mapDel((rmap.get(ref) ?? null), seq);
+        const rmap1 = ((al_len(smap1) === 0n) ? mapDel(rmap, ref) : mapPut(rmap, ref, smap1));
+        if ((al_len(rmap1) === 0n)) {
+          return mapDel(wbyp, reply);
+        } else {
+          return mapPut(wbyp, reply, rmap1);
+        }
+      }
     }
   }
 
-  /** Remove the queued waiter (reply, ref), preserving queue order. */
+  /** Delete every seq in seqs from wlive, returning (values wlive1 removed-count). */
   // local
-  function waiterRemove(ws: readonly PoolWaiter[], reply: Pid<RedisPoolReply>, ref: bigint, acc: readonly PoolWaiter[]): readonly PoolWaiter[] {
-    if ((ws === null)) {
-      return reverse(acc);
-    } else if (((poolwaiterRef(head(ws)) === ref) && al_equal(poolwaiterReply(head(ws)), reply))) {
-      return waiterRemove(tail(ws), reply, ref, acc);
+  function wliveDelSeqs(seqs: readonly bigint[], wlive: ReadonlyMap<bigint, PoolWaiter>, removed: bigint): [ReadonlyMap<bigint, PoolWaiter>, bigint] {
+    if ((seqs === null)) {
+      return [wlive, removed];
     } else {
-      return waiterRemove(tail(ws), reply, ref, cons(head(ws), acc));
+      const s = head(seqs);
+      if (wlive.has(s)) {
+        return wliveDelSeqs(tail(seqs), mapDel(wlive, s), al_wrap((removed + 1n)));
+      } else {
+        return wliveDelSeqs(tail(seqs), wlive, removed);
+      }
     }
   }
 
-  /** Remove every queued waiter belonging to caller p (used when p exits). */
+  /** Delete every waiter seq owned by one caller (across all its refs in rmap) from wlive. */
   // local
-  function waitersWithout(ws: readonly PoolWaiter[], p: Pid<RedisPoolReply>, acc: readonly PoolWaiter[]): readonly PoolWaiter[] {
-    if ((ws === null)) {
-      return reverse(acc);
-    } else if (al_equal(poolwaiterReply(head(ws)), p)) {
-      return waitersWithout(tail(ws), p, acc);
+  function wliveDelRmap(refs: readonly bigint[], rmap: ReadonlyMap<bigint, ReadonlyMap<bigint, boolean>>, wlive: ReadonlyMap<bigint, PoolWaiter>, removed: bigint): [ReadonlyMap<bigint, PoolWaiter>, bigint] {
+    if ((refs === null)) {
+      return [wlive, removed];
     } else {
-      return waitersWithout(tail(ws), p, cons(head(ws), acc));
+      const smap = (rmap.get(head(refs)) ?? null);
+      const [wlive1, rem1]: [ReadonlyMap<bigint, PoolWaiter>, bigint] = wliveDelSeqs(mapKeys(smap), wlive, removed);
+      return wliveDelRmap(tail(refs), rmap, wlive1, rem1);
+    }
+  }
+
+  /** Keep only seqs still present in wlive, preserving original list order. */
+  // local
+  function filterLiveSeqs(xs: readonly bigint[], wlive: ReadonlyMap<bigint, PoolWaiter>, acc: readonly bigint[]): readonly bigint[] {
+    if ((xs === null)) {
+      return reverse(acc);
+    } else if (wlive.has(head(xs))) {
+      return filterLiveSeqs(tail(xs), wlive, cons(head(xs), acc));
+    } else {
+      return filterLiveSeqs(tail(xs), wlive, acc);
+    }
+  }
+
+  /** Compact tombstoned seqs from waiters/waiters-out when empty (O(1)) or wdead > live + 64 (amortized O(1)). */
+  // local
+  function poolMaybeCompact(wb: readonly bigint[], wf: readonly bigint[], wlive: ReadonlyMap<bigint, PoolWaiter>, wdead: bigint): [readonly bigint[], readonly bigint[], bigint] {
+    const live = al_len(wlive);
+    if ((live === 0n)) {
+      return [null, null, 0n];
+    } else if ((wdead > al_wrap((live + 64n)))) {
+      return [filterLiveSeqs(wb, wlive, null), filterLiveSeqs(wf, wlive, null), 0n];
+    } else {
+      return [wb, wf, wdead];
+    }
+  }
+
+  /** Pop the oldest live waiter from (wb, wf), skipping tombstones in amortized O(1) FIFO order. */
+  // local
+  function poolPopLive(wb: readonly bigint[], wf: readonly bigint[], wlive: ReadonlyMap<bigint, PoolWaiter>, wdead: bigint): [[bigint, PoolWaiter] | null, readonly bigint[], readonly bigint[], bigint] {
+    if ((!(wf === null))) {
+      const s = head(wf);
+      const wf1 = tail(wf);
+      if (wlive.has(s)) {
+        return [cons(s, (wlive.get(s) ?? null)), wb, wf1, wdead];
+      } else {
+        return poolPopLive(wb, wf1, wlive, ((wdead > 0n) ? al_wrap((wdead - 1n)) : 0n));
+      }
+    } else if ((!(wb === null))) {
+      return poolPopLive(null, reverse(wb), wlive, wdead);
+    } else {
+      return [null, null, null, 0n];
+    }
+  }
+
+  /** Monitor caller p once if not yet monitored and add delta (0=immediate lease, 1=queued waiter) to mons[p]. */
+  // local
+  /** @caps !actors */
+  function monsMonitorAdd(ms: ReadonlyMap<Pid<RedisPoolReply>, bigint>, p: Pid<RedisPoolReply>, delta: bigint): ReadonlyMap<Pid<RedisPoolReply>, bigint> {
+    if (ms.has(p)) {
+      if ((delta === 0n)) {
+        return ms;
+      } else {
+        return mapPut(ms, p, al_wrap((al_map_get_or(ms, p, 0n) + delta)));
+      }
+    } else {
+      monitor(p);
+      return mapPut(ms, p, delta);
+    }
+  }
+
+  /** Decrement caller p's queued-waiter count in mons by n (clamped >= 0, keeping monitor key until DOWN). */
+  // local
+  function monsDec(ms: ReadonlyMap<Pid<RedisPoolReply>, bigint>, p: Pid<RedisPoolReply>, n: bigint): ReadonlyMap<Pid<RedisPoolReply>, bigint> {
+    const c = al_map_get_or(ms, p, 0n);
+    if ((c <= 0n)) {
+      return ms;
+    } else {
+      return mapPut(ms, p, ((c > n) ? al_wrap((c - n)) : 0n));
     }
   }
 
@@ -2013,33 +2226,28 @@ export namespace acr_redis {
     }
   }
 
-  /** Notify all queued checkout waiters (oldest first) of failure why. */
+  /** Notify all live queued checkout waiters in seqs (oldest first) of failure why and zero their mons counts. */
   // local
   /** @caps !actors */
-  function failWaiters(ws: readonly PoolWaiter[], why: string): boolean {
-    if ((ws === null)) {
-      return true;
+  function failWaiters(seqs: readonly bigint[], wlive: ReadonlyMap<bigint, PoolWaiter>, why: string, ms: ReadonlyMap<Pid<RedisPoolReply>, bigint>): ReadonlyMap<Pid<RedisPoolReply>, bigint> {
+    if ((seqs === null)) {
+      return ms;
     } else {
-      const w = head(ws);
-      send(poolwaiterReply(w), RPoolConnReply(poolwaiterRef(w), err(why)));
-      return failWaiters(tail(ws), why);
+      const s = head(seqs);
+      if ((!wlive.has(s))) {
+        return failWaiters(tail(seqs), wlive, why, ms);
+      } else {
+        const w = (wlive.get(s) ?? null);
+        const reply = poolwaiterReply(w);
+        send(reply, RPoolConnReply(poolwaiterRef(w), err(why)));
+        return failWaiters(tail(seqs), wlive, why, ((al_map_get_or(ms, reply, 0n) > 0n) ? mapPut(ms, reply, 0n) : ms));
+      }
     }
-  }
-
-  /** Lease conn to waiter w and record the lease. */
-  // local
-  /** @caps !actors */
-  function poolGrant(st: PoolSt, w: PoolWaiter, conn: RedisConn): PoolSt {
-    send(poolwaiterReply(w), RPoolConnReply(poolwaiterRef(w), ok(conn)));
-    return poolstWithLeases(
-      st,
-      cons(makePoollease(poolwaiterReply(w), poolwaiterRef(w), conn), poolstLeases(st))
-    );
   }
 
   /**
    * Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
-   * waiter, or park it idle.
+   * live waiter in amortized O(1) FIFO order, or park it idle.
    */
   // local
   /** @caps !actors */
@@ -2047,11 +2255,49 @@ export namespace acr_redis {
     if (al_truthy(poolstStopping(st))) {
       shutdownConn(conn);
       return poolstWithOpen(st, al_wrap((poolstOpen(st) - 1n)));
-    } else if ((!(poolstWaiters(st) === null))) {
-      const rev = reverse(poolstWaiters(st));
-      return poolGrant(poolstWithWaiters(st, reverse(tail(rev))), head(rev), conn);
-    } else {
+    } else if ((al_len(poolstWlive(st)) <= 0n)) {
       return poolstWithIdle(st, cons(conn, poolstIdle(st)));
+    } else {
+      const [hit, wb1, wf1, wd1]: [[bigint, PoolWaiter] | null, readonly bigint[], readonly bigint[], bigint] = poolPopLive(poolstWaiters(st), poolstWaitersOut(st), poolstWlive(st), poolstWdead(st));
+      if ((hit === null)) {
+        return makePoolst(
+          cons(conn, poolstIdle(st)),
+          null,
+          null,
+          poolstWseq(st),
+          0n,
+          poolstWlive(st),
+          poolstWbyPid(st),
+          poolstLeases(st),
+          poolstOpen(st),
+          poolstPending(st),
+          poolstMons(st),
+          poolstStopping(st)
+        );
+      } else {
+        const seq = head(hit);
+        const w = tail(hit);
+        const reply = poolwaiterReply(w);
+        const ref_2 = poolwaiterRef(w);
+        const wlive1 = mapDel(poolstWlive(st), seq);
+        const wby1 = wbyPidDelSeq(poolstWbyPid(st), reply, ref_2, seq);
+        send(reply, RPoolConnReply(ref_2, ok(conn)));
+        const [wb2, wf2, wd2]: [readonly bigint[], readonly bigint[], bigint] = poolMaybeCompact(wb1, wf1, wlive1, wd1);
+        return makePoolst(
+          poolstIdle(st),
+          wb2,
+          wf2,
+          poolstWseq(st),
+          wd2,
+          wlive1,
+          wby1,
+          cons(makePoollease(reply, ref_2, conn), poolstLeases(st)),
+          poolstOpen(st),
+          poolstPending(st),
+          monsDec(poolstMons(st), reply, 1n),
+          poolstStopping(st)
+        );
+      }
     }
   }
 
@@ -2063,7 +2309,7 @@ export namespace acr_redis {
   /** @caps (!io !actors) */
   function poolEnsureConnects(cfg: PoolCfg, st: PoolSt, pself: Pid<RedisPoolMsg>): PoolSt {
     if (((!al_truthy(poolstStopping(st))) &&
-      (poolstPending(st) < al_len(poolstWaiters(st))) &&
+      (poolstPending(st) < al_len(poolstWlive(st))) &&
       (poolstOpen(st) < poolcfgSize(cfg)))) {
       const host = poolcfgHost(cfg);
       const port = poolcfgPort(cfg);
@@ -2083,18 +2329,6 @@ export namespace acr_redis {
     }
   }
 
-  /** Monitor caller p once so its leases and queued waiters are reclaimed if it exits. */
-  // local
-  /** @caps !actors */
-  function poolMonitor(st: PoolSt, p: Pid<RedisPoolReply>): PoolSt {
-    if (al_truthy(pidMemberP(poolstMons(st), p))) {
-      return st;
-    } else {
-      monitor(p);
-      return poolstWithMons(st, cons(p, poolstMons(st)));
-    }
-  }
-
   /** Snapshot pool accounting for redis-pool-stats. */
   // local
   function poolStatsOf(st: PoolSt): RedisPoolStats {
@@ -2102,27 +2336,56 @@ export namespace acr_redis {
       al_len(poolstIdle(st)),
       al_len(poolstLeases(st)),
       poolstOpen(st),
-      al_len(poolstWaiters(st)),
+      al_len(poolstWlive(st)),
       poolstPending(st),
       poolstStopping(st)
     );
   }
 
-  /** Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily. */
+  /** Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily in O(1). */
   // local
   /** @caps (!io !actors) */
   function poolOnCheckout(cfg: PoolCfg, st: PoolSt, pself: Pid<RedisPoolMsg>, reply: Pid<RedisPoolReply>, ref: bigint): PoolSt {
     if (al_truthy(poolstStopping(st))) {
       send(reply, RPoolConnReply(ref, err("pool: stopped")));
       return st;
+    } else if ((!(poolstIdle(st) === null))) {
+      const ms1 = monsMonitorAdd(poolstMons(st), reply, 0n);
+      const conn = head(poolstIdle(st));
+      send(reply, RPoolConnReply(ref, ok(conn)));
+      return makePoolst(
+        tail(poolstIdle(st)),
+        poolstWaiters(st),
+        poolstWaitersOut(st),
+        poolstWseq(st),
+        poolstWdead(st),
+        poolstWlive(st),
+        poolstWbyPid(st),
+        cons(makePoollease(reply, ref, conn), poolstLeases(st)),
+        poolstOpen(st),
+        poolstPending(st),
+        ms1,
+        poolstStopping(st)
+      );
     } else {
-      const st1 = poolMonitor(st, reply);
-      const w = makePoolwaiter(reply, ref);
-      if ((!(poolstIdle(st1) === null))) {
-        return poolGrant(poolstWithIdle(st1, tail(poolstIdle(st1))), w, head(poolstIdle(st1)));
-      } else {
-        return poolEnsureConnects(cfg, poolstWithWaiters(st1, cons(w, poolstWaiters(st1))), pself);
-      }
+      const seq = poolstWseq(st);
+      const wlive1 = mapPut(poolstWlive(st), seq, makePoolwaiter(reply, ref));
+      const wby1 = wbyPidAdd(poolstWbyPid(st), reply, ref, seq);
+      const ms1 = monsMonitorAdd(poolstMons(st), reply, 1n);
+      return poolEnsureConnects(cfg, makePoolst(
+        null,
+        cons(seq, poolstWaiters(st)),
+        poolstWaitersOut(st),
+        al_wrap((seq + 1n)),
+        poolstWdead(st),
+        wlive1,
+        wby1,
+        poolstLeases(st),
+        poolstOpen(st),
+        poolstPending(st),
+        ms1,
+        poolstStopping(st)
+      ), pself);
     }
   }
 
@@ -2138,8 +2401,24 @@ export namespace acr_redis {
     if (false) {
       const st2 = poolstWithOpen(st1, al_wrap((poolstOpen(st1) - 1n)));
       if (((poolstLeases(st2) === null) && (poolstPending(st2) === 0n))) {
-        failWaiters(reverse(poolstWaiters(st2)), ("pool: reconnect failed: " + e));
-        return poolstWithWaiters(st2, null);
+        const why = ("pool: reconnect failed: " + e);
+        const wl = poolstWlive(st2);
+        const ms1 = failWaiters(poolstWaitersOut(st2), wl, why, poolstMons(st2));
+        const ms2 = failWaiters(reverse(poolstWaiters(st2)), wl, why, ms1);
+        return makePoolst(
+          poolstIdle(st2),
+          null,
+          null,
+          poolstWseq(st2),
+          0n,
+          new Map(),
+          new Map(),
+          poolstLeases(st2),
+          poolstOpen(st2),
+          poolstPending(st2),
+          ms2,
+          poolstStopping(st2)
+        );
       } else {
         return st2;
       }
@@ -2147,38 +2426,106 @@ export namespace acr_redis {
     return null;
   }
 
-  /** Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity. */
+  /**
+   * Handle a caller exit notice: skip waiter maps in O(1) when caller has no queued waiters,
+   * lazily remove only p's queued waiters in O(waiters(p)) when wq > 0, shut down its leased
+   * conns, delete its monitor entry, and refill capacity.
+   */
   // local
   /** @caps (!io !actors) */
   function poolOnDown(cfg: PoolCfg, st: PoolSt, pself: Pid<RedisPoolMsg>, p: Pid<RedisPoolReply>): PoolSt {
     const reaped = reapHolder(poolstLeases(st), p, null, 0n);
-    const st1 = makePoolst(
-      poolstIdle(st),
-      waitersWithout(poolstWaiters(st), p, null),
-      reaped[0],
-      al_wrap((poolstOpen(st) - reaped[1])),
-      poolstPending(st),
-      pidRemove(poolstMons(st), p, null),
-      poolstStopping(st)
+    const wq = al_map_get_or(poolstMons(st), p, 0n);
+    const mons1 = mapDel(poolstMons(st), p);
+    const st1 = (
+      ((wq === 0n) || (!poolstWbyPid(st).has(p)))
+        ? makePoolst(
+          poolstIdle(st),
+          poolstWaiters(st),
+          poolstWaitersOut(st),
+          poolstWseq(st),
+          poolstWdead(st),
+          poolstWlive(st),
+          poolstWbyPid(st),
+          reaped[0],
+          al_wrap((poolstOpen(st) - reaped[1])),
+          poolstPending(st),
+          mons1,
+          poolstStopping(st)
+        )
+        : (() => {
+          const rmap = (poolstWbyPid(st).get(p) ?? null);
+          const [wlive1, removed]: [ReadonlyMap<bigint, PoolWaiter>, bigint] = wliveDelRmap(mapKeys(rmap), rmap, poolstWlive(st), 0n);
+          const [wb1, wf1, wd1]: [readonly bigint[], readonly bigint[], bigint] = poolMaybeCompact(poolstWaiters(st), poolstWaitersOut(st), wlive1, al_wrap((poolstWdead(st) + removed)));
+          return makePoolst(
+            poolstIdle(st),
+            wb1,
+            wf1,
+            poolstWseq(st),
+            wd1,
+            wlive1,
+            mapDel(poolstWbyPid(st), p),
+            reaped[0],
+            al_wrap((poolstOpen(st) - reaped[1])),
+            poolstPending(st),
+            mons1,
+            poolstStopping(st)
+          );
+        })()
     );
     return poolEnsureConnects(cfg, st1, pself);
   }
 
-  /** Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel. */
+  /** Reclaim a lease granted to (reply, ref) just before a cancel arrived, if still active. */
+  // local
+  /** @caps !actors */
+  function poolCancelLease(st: PoolSt, reply: Pid<RedisPoolReply>, ref: bigint): PoolSt {
+    const l = findLeaseRef(poolstLeases(st), reply, ref);
+    if ((l === null)) {
+      return st;
+    } else {
+      return poolRelease(poolstWithLeases(st, removeLeaseConn(poolstLeases(st), poolleaseConn(l), null)), poolleaseConn(l));
+    }
+  }
+
+  /**
+   * Handle a checkout cancel: lazily remove all matching (reply, ref) waiters in amortized O(1)
+   * with exact wlive/wby-pid/mons accounting, or reclaim a lease granted just before the cancel.
+   */
   // local
   /** @caps !actors */
   function poolOnCancel(st: PoolSt, reply: Pid<RedisPoolReply>, ref: bigint): PoolSt {
+    const wq = al_map_get_or(poolstMons(st), reply, 0n);
+    const wbyp = poolstWbyPid(st);
     const st1 = (
-      al_truthy(waiterMemberP(poolstWaiters(st), reply, ref))
-        ? poolstWithWaiters(st, waiterRemove(poolstWaiters(st), reply, ref, null))
-        : (() => {
-          const l = findLeaseRef(poolstLeases(st), reply, ref);
-          if ((l === null)) {
-            return st;
+      ((wq > 0n) && wbyp.has(reply))
+        ? (() => {
+          const rmap = (wbyp.get(reply) ?? null);
+          if ((!rmap.has(ref))) {
+            return poolCancelLease(st, reply, ref);
           } else {
-            return poolRelease(poolstWithLeases(st, removeLeaseConn(poolstLeases(st), poolleaseConn(l), null)), poolleaseConn(l));
+            const smap = (rmap.get(ref) ?? null);
+            const [wlive1, removed]: [ReadonlyMap<bigint, PoolWaiter>, bigint] = wliveDelSeqs(mapKeys(smap), poolstWlive(st), 0n);
+            const rmap1 = mapDel(rmap, ref);
+            const wby1 = ((al_len(rmap1) === 0n) ? mapDel(wbyp, reply) : mapPut(wbyp, reply, rmap1));
+            const [wb1, wf1, wd1]: [readonly bigint[], readonly bigint[], bigint] = poolMaybeCompact(poolstWaiters(st), poolstWaitersOut(st), wlive1, al_wrap((poolstWdead(st) + removed)));
+            return makePoolst(
+              poolstIdle(st),
+              wb1,
+              wf1,
+              poolstWseq(st),
+              wd1,
+              wlive1,
+              wby1,
+              poolstLeases(st),
+              poolstOpen(st),
+              poolstPending(st),
+              monsDec(poolstMons(st), reply, removed),
+              poolstStopping(st)
+            );
           }
         })()
+        : poolCancelLease(st, reply, ref)
     );
     send(reply, RPoolCancelAck(ref));
     return st1;
@@ -2229,19 +2576,55 @@ export namespace acr_redis {
       send(reply, RPoolStatsReply(ref_2, poolStatsOf(st)));
       return st;
     }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolMonStats")) {
+      const reply = __xar_msg.reply;
+      const ref_2 = __xar_msg.ref;
+      const target = __xar_msg.target;
+      const ms = poolstMons(st);
+      send(
+        reply,
+        RPoolMonStatsReply(ref_2, al_len(ms), (ms.has(target) ? (ms.get(target) ?? null) : -1n))
+      );
+      return st;
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolQStats")) {
+      const reply = __xar_msg.reply;
+      const ref_2 = __xar_msg.ref;
+      send(
+        reply,
+        RPoolQStatsReply(
+          ref_2,
+          makeRedispoolqstats(
+            al_len(poolstWbyPid(st)),
+            al_wrap((al_len(poolstWaiters(st)) + al_len(poolstWaitersOut(st)))),
+            poolstWdead(st),
+            al_len(poolstWlive(st)),
+            al_len(poolstMons(st))
+          )
+        )
+      );
+      return st;
+    }
     if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "RPoolStop")) {
       const reply = __xar_msg.reply;
       const ref_2 = __xar_msg.ref;
       shutdownConnList(poolstIdle(st));
-      failWaiters(reverse(poolstWaiters(st)), "pool: stopped");
+      const wl = poolstWlive(st);
+      const ms1 = failWaiters(poolstWaitersOut(st), wl, "pool: stopped", poolstMons(st));
+      const ms2 = failWaiters(reverse(poolstWaiters(st)), wl, "pool: stopped", ms1);
       send(reply, RPoolStopReply(ref_2, true));
       return makePoolst(
         null,
         null,
+        null,
+        poolstWseq(st),
+        0n,
+        new Map(),
+        new Map(),
         poolstLeases(st),
         al_wrap((poolstOpen(st) - al_len(poolstIdle(st)))),
         poolstPending(st),
-        poolstMons(st),
+        ms2,
         true
       );
     }
@@ -2280,7 +2663,7 @@ export namespace acr_redis {
       }
       if (false) {
         const cfg = makePoolcfg(host, port, timeoutMs, poolSize);
-        const st = makePoolst(conns, null, null, poolSize, 0n, null, null);
+        const st = makePoolst(conns, null, null, 0n, 0n, new Map(), new Map(), null, poolSize, 0n, new Map(), null);
         const actor = spawn(
           (() => {
             return redisPoolLoop(cfg, st);
@@ -2313,6 +2696,12 @@ export namespace acr_redis {
           return true;
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolStatsReply")) {
+          return true;
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolMonStatsReply")) {
+          return true;
+        }
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolQStatsReply")) {
           return true;
         }
         if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolStopReply")) {
@@ -2432,8 +2821,8 @@ export namespace acr_redis {
       const ref_2 = freshRef();
       const me = self();
       send(pactor, RPoolCheckout(me, ref_2));
-      const __xar_t18_tmp475 = awaitRpoolConn(pactor, ref_2, 25n, timeoutMs);
-      if ((__xar_t18_tmp475 === null)) {
+      const __xar_t18_tmp562 = awaitRpoolConn(pactor, ref_2, 25n, timeoutMs);
+      if ((__xar_t18_tmp562 === null)) {
         if (al_truthy(__acr_rt_pid_alive(pactor))) {
           send(pactor, RPoolCancel(me, ref_2));
           awaitRpoolCancel(pactor, ref_2, 25n, 5000n);
@@ -2445,7 +2834,7 @@ export namespace acr_redis {
           return err("pool: stopped");
         }
       } else {
-        const res = __xar_t18_tmp475;
+        const res = __xar_t18_tmp562;
         return res;
       }
     }
@@ -2614,10 +3003,122 @@ export namespace acr_redis {
     ];
   }
 
+  /** Await RPoolMonStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits. */
+  // local
+  /** @caps !actors */
+  function awaitRpoolMonStats(pactor: Pid<RedisPoolMsg>, ref: bigint, slice: bigint, rem: bigint): [bigint, bigint] | null {
+    const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
+    const got = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolMonStatsReply")) {
+          const r = __xar_m.ref;
+          const mc = __xar_m.monCount;
+          const tw = __xar_m.targetWaiters;
+          if ((r === ref)) {
+            return cons(mc, tw);
+          }
+        }
+        return null;
+      }
+    })();
+    if ((!(got === null))) {
+      return got;
+    } else if ((al_wrap((rem - w)) <= 0n)) {
+      return null;
+    } else if (al_truthy(__acr_rt_pid_alive(pactor))) {
+      return awaitRpoolMonStats(pactor, ref, ((slice < 250n) ? al_wrap((slice * 2n)) : 250n), al_wrap((rem - w)));
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolMonStatsReply")) {
+          const r = __xar_m.ref;
+          const mc = __xar_m.monCount;
+          const tw = __xar_m.targetWaiters;
+          if ((r === ref)) {
+            return cons(mc, tw);
+          }
+        }
+        return null;
+      }
+    }
+  }
+
   /** Query pool accounting, returning nil if the pool does not answer within 5 seconds. */
   /** @caps (!io !actors) */
   export function redisPoolStats(pool: RedisPool): RedisPoolStats | null {
     return poolRpc(pool, rpoolstats, awaitRpoolStats, 5000n);
+  }
+
+  /** Await RPoolQStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits. */
+  // local
+  /** @caps !actors */
+  function awaitRpoolQstats(pactor: Pid<RedisPoolMsg>, ref: bigint, slice: bigint, rem: bigint): RedisPoolQStats | null {
+    const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
+    const got = (() => {
+      const __xar_msg = recvTimeout(w); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolQStatsReply")) {
+          const r = __xar_m.ref;
+          const val = __xar_m.stats;
+          if ((r === ref)) {
+            return val;
+          }
+        }
+        return null;
+      }
+    })();
+    if ((!(got === null))) {
+      return got;
+    } else if ((al_wrap((rem - w)) <= 0n)) {
+      return null;
+    } else if (al_truthy(__acr_rt_pid_alive(pactor))) {
+      return awaitRpoolQstats(pactor, ref, ((slice < 250n) ? al_wrap((slice * 2n)) : 250n), al_wrap((rem - w)));
+    } else {
+      const __xar_msg = recvTimeout(0n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RPoolQStatsReply")) {
+          const r = __xar_m.ref;
+          const val = __xar_m.stats;
+          if ((r === ref)) {
+            return val;
+          }
+        }
+        return null;
+      }
+    }
+  }
+
+  /** Query pool monitor accounting as (cons total-monitored-pids target-queued-waiters-or-neg1). */
+  /** @caps (!io !actors) */
+  export function redisPoolMonStats(pool: RedisPool, target: Pid<RedisPoolReply>): [bigint, bigint] | null {
+    const pactor = redispoolActor(pool);
+    if ((!al_truthy(__acr_rt_pid_alive(pactor)))) {
+      return null;
+    } else {
+      drainPoolReplies();
+      const ref_2 = freshRef();
+      send(pactor, RPoolMonStats(self(), ref_2, target));
+      return awaitRpoolMonStats(pactor, ref_2, 25n, 5000n);
+    }
+  }
+
+  /** Query internal pool lazy-deletion queue and monitor bookkeeping, returning nil if pool is stopped. */
+  /** @caps (!io !actors) */
+  export function redisPoolQstats(pool: RedisPool): RedisPoolQStats | null {
+    return poolRpc(pool, rpoolqstats, awaitRpoolQstats, 5000n);
   }
 
   /**

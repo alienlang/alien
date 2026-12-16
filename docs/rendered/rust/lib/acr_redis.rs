@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 108 fns, 14 structs | 50 effectful]
+// [Alien pure view (rust) | 121 fns, 15 structs | 54 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -19,7 +19,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_redis {
-    // export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-stop
+    // export: resp-max-depth, resp-max-bulk-len, resp-max-elems, resp-max-line-len, resp-max-push-skip, redis-max-timeout-ms, redis-pool-checkout-ms, respval, respsimple, resperror, respint, respbulk, respnull, respbool, respdouble, respbignum, respbloberror, respverbatim, resparray, respmap, respset, resppush, redisconn, make-redisconn, redisconn-p, redisconn-actor, redisconn-timeout-ms, redisconnmsg, rconncmd, rconnpipeline, rconnclose, rconnshutdown, redisconnreply, rconnvalreply, rconnpipereply, rconnclosereply, redispool, make-redispool, redispool-p, redispool-actor, redispoolmsg, rpoolcheckout, rpoolcheckin, rpooldrop, rpoolcancel, rpoolconnected, rpoolstats, rpoolmonstats, rpoolqstats, rpoolstop, redispoolreply, rpoolconnreply, rpoolcancelack, rpoolstatsreply, rpoolmonstatsreply, rpoolqstatsreply, rpoolstopreply, redispoolstats, make-redispoolstats, redispoolstats-p, redispoolstats-idle, redispoolstats-leased, redispoolstats-open, redispoolstats-waiters, redispoolstats-pending, redispoolstats-stopping, redispoolqstats, make-redispoolqstats, redispoolqstats-p, redispoolqstats-wby-pid, redispoolqstats-qlen, redispoolqstats-wdead, redispoolqstats-wlive, redispoolqstats-mons, respscan, respscan-status, respscan-rem, respscan-depth, respscan-stack, respscan-skip, resp-scan-init, resp-scan-chunk, resp-encode, resp-encode-cmd, resp-decode-at, resp-decode, redis-connect, redis-cmd, redis-get, redis-set, redis-del, redis-incr, redis-pipeline, redis-close, redis-pool-start, redis-pool-checkout, redis-pool-checkin, redis-pool-drop, redis-pool-cmd, redis-pool-cmd-opts, redis-pool-stats, redis-pool-mon-stats, redis-pool-qstats, redis-pool-stop
 
     use acr_net as net;
 
@@ -123,6 +123,19 @@ pub mod acr_redis {
         RedisPoolStats { idle, leased, open, waiters, pending, stopping }
     }
 
+    /// Snapshot of internal pool lazy-deletion queue and monitor bookkeeping.
+    pub struct RedisPoolQStats {
+        pub wby_pid: i64,
+        pub qlen: i64,
+        pub wdead: i64,
+        pub wlive: i64,
+        pub mons: i64,
+    }
+
+    pub fn make_redispoolqstats(wby_pid: i64, qlen: i64, wdead: i64, wlive: i64, mons: i64) -> RedisPoolQStats {
+        RedisPoolQStats { wby_pid, qlen, wdead, wlive, mons }
+    }
+
     /// Typed request protocol sent to a Redis connection pool manager actor. RPoolConnected is sent
     /// only by the pool's own background connector actors.
     #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +146,8 @@ pub mod acr_redis {
         RPoolCancel(Pid<RedisPoolReply>, i64),
         RPoolConnected(Result<RedisConn, String>),
         RPoolStats(Pid<RedisPoolReply>, i64),
+        RPoolMonStats(Pid<RedisPoolReply>, i64, Pid<RedisPoolReply>),
+        RPoolQStats(Pid<RedisPoolReply>, i64),
         RPoolStop(Pid<RedisPoolReply>, i64),
     }
 
@@ -142,6 +157,8 @@ pub mod acr_redis {
         RPoolConnReply(i64, Result<RedisConn, String>),
         RPoolCancelAck(i64),
         RPoolStatsReply(i64, RedisPoolStats),
+        RPoolMonStatsReply(i64, i64, i64),
+        RPoolQStatsReply(i64, RedisPoolQStats),
         RPoolStopReply(i64, bool),
     }
 
@@ -562,17 +579,22 @@ pub mod acr_redis {
         }
     }
 
+    /// Validate a RESP3 BigNumber payload directly from s[lo..hi) with zero slicing.
+    // local
+    fn valid_bignum_range(s: String, lo: i64, hi: i64) -> bool {
+        if (lo >= hi) {
+            None
+        } else if ((al_at(s, lo) == 45) || (al_at(s, lo) == 43)) {
+            (if (al_wrap((hi - lo)) > 1) { valid_bignum_loop(s, al_wrap((lo + 1)), hi) } else { None })
+        } else {
+            valid_bignum_loop(s, lo, hi)
+        }
+    }
+
     /// Validate a RESP3 BigNumber payload string.
     // local
     fn valid_bignum_p(s: String) -> bool {
-        let n = s.len();
-        if (n == 0) {
-            None
-        } else if ((al_at(s, 0) == 45) || (al_at(s, 0) == 43)) {
-            (if (n > 1) { valid_bignum_loop(s, 1, n) } else { None })
-        } else {
-            valid_bignum_loop(s, 0, n)
-        }
+        valid_bignum_range(s, 0, s.len())
     }
 
     /// Return the index of the first non-digit byte in s at or after pos (n when all digits).
@@ -604,19 +626,37 @@ pub mod acr_redis {
         }
     }
 
-    /// Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` before calling f64.
+    /// Validate a finite RESP3 double `[+-]?digit+(.digit+)?([eE][+-]?digit+)?` in s[lo..hi).
     // local
-    fn valid_double_p(s: String) -> bool {
-        let n = s.len();
-        let p0 = (if ((n > 0) && ((al_at(s, 0) == 45) || (al_at(s, 0) == 43))) { 1 } else { 0 });
-        let p1 = skip_digits(s, p0, n);
+    fn valid_finite_double_range(s: String, lo: i64, hi: i64) -> bool {
+        let p0 = if ((lo < hi) && ((al_at(s, lo) == 45) || (al_at(s, lo) == 43))) {
+            al_wrap((lo + 1))
+        } else {
+            lo
+        };
+        let p1 = skip_digits(s, p0, hi);
         if (p1 == p0) {
             None
-        } else if ((p1 < n) && (al_at(s, p1) == 46)) {
-            let p2 = skip_digits(s, al_wrap((p1 + 1)), n);
-            (if (p2 > al_wrap((p1 + 1))) { valid_double_exp(s, p2, n) } else { None })
+        } else if ((p1 < hi) && (al_at(s, p1) == 46)) {
+            let p2 = skip_digits(s, al_wrap((p1 + 1)), hi);
+            (if (p2 > al_wrap((p1 + 1))) { valid_double_exp(s, p2, hi) } else { None })
         } else {
-            valid_double_exp(s, p1, n)
+            valid_double_exp(s, p1, hi)
+        }
+    }
+
+    /// Validate any RESP3 double literal (inf, +inf, -inf, nan, or finite) directly in s[lo..hi) with zero slicing.
+    // local
+    fn valid_resp_double_range(s: String, lo: i64, hi: i64) -> bool {
+        let n = al_wrap((hi - lo));
+        if ((n == 3) &&
+            (al_truthy(&(string_eq_at(s, lo, "inf"))) || al_truthy(&(string_eq_at(s, lo, "nan"))))) {
+            true
+        } else if ((n == 4) &&
+            (al_truthy(&(string_eq_at(s, lo, "+inf"))) || al_truthy(&(string_eq_at(s, lo, "-inf"))))) {
+            true
+        } else {
+            valid_finite_double_range(s, lo, hi)
         }
     }
 
@@ -629,33 +669,37 @@ pub mod acr_redis {
             ok(f64("-inf"))
         } else if (s == "nan") {
             ok(f64("nan"))
-        } else if al_truthy(&(valid_double_p(s))) {
+        } else if al_truthy(&(valid_finite_double_range(s, 0, s.len()))) {
             ok(f64(s))
         } else {
             err("protocol: invalid RESP3 double literal")
         }
     }
 
-    /// Decode a length-prefixed bulk payload starting after the header CRLF.
+    /// Decode a length-prefixed bulk payload starting after the header CRLF, rejecting a bad first trailer byte immediately.
     // local
     fn decode_bulk_payload(buf: String, n: i64, body_start: i64, blen: i64) -> Result<(String, i64), String> {
         if (blen > 16777216) {
             err("limit: RESP bulk length exceeds 16 MiB")
         } else if (blen < 0) {
             err("protocol: invalid negative RESP bulk length")
-        } else if (al_wrap((al_wrap((body_start + blen)) + 2)) > n) {
-            err("incomplete: bulk payload truncated")
         } else {
             let end = al_wrap((body_start + blen));
-            if ((al_at(buf, end) == 13) && (al_at(buf, al_wrap((end + 1))) == 10)) {
+            if (end >= n) {
+                err("incomplete: bulk payload truncated")
+            } else if (!(al_at(buf, end) == 13)) {
+                err("protocol: missing CRLF after RESP bulk payload")
+            } else if (al_wrap((end + 1)) >= n) {
+                err("incomplete: bulk payload truncated")
+            } else if (!(al_at(buf, al_wrap((end + 1))) == 10)) {
+                err("protocol: missing CRLF after RESP bulk payload")
+            } else {
                 ok(
                     cons(
                         (&buf[body_start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                         al_wrap((end + 2))
                     )
                 )
-            } else {
-                err("protocol: missing CRLF after RESP bulk payload")
             }
         }
     }
@@ -700,7 +744,7 @@ pub mod acr_redis {
         ]
     }
 
-    /// Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice.
+    /// Emit an inline bounds + CRLF check for a fast-path RESP bulk string slice, rejecting a bad first trailer byte immediately.
     // macro
     pub fn decode_bulk_slice(buf: Val, n: Val, bstart: Val, blen: Val) -> Val {
         vec![
@@ -712,16 +756,21 @@ pub mod acr_redis {
             ],
             vec![
                 sym("cond"),
+                vec![vec![sym("fx>="), sym("__end"), n], vec![sym("err"), "incomplete: bulk payload truncated"]],
                 vec![
-                    vec![sym("fx>"), vec![sym("fx+"), sym("__end"), 2], n],
+                    vec![sym("not"), vec![sym("fx="), vec![sym("byte"), buf, sym("__end")], 13]],
+                    vec![sym("err"), "protocol: missing CRLF after RESP bulk payload"]
+                ],
+                vec![
+                    vec![sym("fx>="), vec![sym("fx+"), sym("__end"), 1], n],
                     vec![sym("err"), "incomplete: bulk payload truncated"]
                 ],
                 vec![
-                    vec![
-                        sym("and"),
-                        vec![sym("fx="), vec![sym("byte"), buf, sym("__end")], 13],
-                        vec![sym("fx="), vec![sym("byte"), buf, vec![sym("fx+"), sym("__end"), 1]], 10]
-                    ],
+                    vec![sym("not"), vec![sym("fx="), vec![sym("byte"), buf, vec![sym("fx+"), sym("__end"), 1]], 10]],
+                    vec![sym("err"), "protocol: missing CRLF after RESP bulk payload"]
+                ],
+                vec![
+                    true,
                     vec![
                         sym("ok"),
                         vec![
@@ -730,8 +779,7 @@ pub mod acr_redis {
                             vec![sym("fx+"), sym("__end"), 2]
                         ]
                     ]
-                ],
-                vec![true, vec![sym("err"), "protocol: missing CRLF after RESP bulk payload"]]
+                ]
             ]
         ]
     }
@@ -917,7 +965,9 @@ pub mod acr_redis {
         } else {
             let prefix = al_at(buf, pos);
             let lstart = al_wrap((pos + 1));
-            if (prefix == 36) {
+            if ((prefix == 13) || (prefix == 10)) {
+                err("protocol: bare CR or LF in RESP header line")
+            } else if (prefix == 36) {
                 let_ok((p(decode_bulk_fast(buf, n, lstart)))(), {
                     let (done, v, fs, d1): (bool, RespVal, Vec<RespDecFrame>, i64) = deliver_resp_frames(head(p), frames, depth);
                     if al_truthy(&(done)) {
@@ -1037,10 +1087,12 @@ pub mod acr_redis {
         }
     }
 
-    /// Join a newest-first chunk list into one buffer with a single copy.
+    /// Join a newest-first chunk list into one buffer with a single copy (empty list returns "").
     // local
     fn join_chunks(chunks: Vec<String>) -> String {
-        if tail(chunks).is_none() {
+        if chunks.is_none() {
+            ""
+        } else if tail(chunks).is_none() {
             head(chunks)
         } else {
             bytes_concat(reverse(chunks))
@@ -1049,28 +1101,86 @@ pub mod acr_redis {
 
     /// Incremental O(N) RESP2/RESP3 frame-completion scanner for trickled reads (avoids O(N^2) buffer copy & re-parse).
     /// status: 0 = need more bytes, 1 = frame complete or malformed (join chunks once and run resp-decode-at).
+    /// verb-pos: 0 = none, 1..4 = remaining body bytes until verbatim ':' separator, -1 = missing ':' detected.
     pub struct RespScan {
         pub status: i64,
         pub rem: i64,
+        pub depth: i64,
+        pub stack: Vec<i64>,
         pub skip: i64,
         pub line_chunks: Vec<String>,
         pub line_len: i64,
         pub prev_cr: bool,
+        pub verb_pos: i64,
     }
 
-    pub fn make_respscan(status: i64, rem: i64, skip: i64, line_chunks: Vec<String>, line_len: i64, prev_cr: bool) -> RespScan {
-        RespScan { status, rem, skip, line_chunks, line_len, prev_cr }
+    pub fn make_respscan(status: i64, rem: i64, depth: i64, stack: Vec<i64>, skip: i64, line_chunks: Vec<String>, line_len: i64, prev_cr: bool, verb_pos: i64) -> RespScan {
+        RespScan { status, rem, depth, stack, skip, line_chunks, line_len, prev_cr, verb_pos }
+    }
+
+    /// Construct an initial RespScan awaiting one root RESP frame at nesting depth 0.
+    pub fn resp_scan_init() -> RespScan {
+        make_respscan(0, 1, 0, vec![1], 0, None, 0, None, 0)
     }
 
     /// Construct a terminal RespScan signaling resp-fill to join once and run resp-decode-at.
     // local
     fn resp_scan_done() -> RespScan {
-        make_respscan(1, 0, 0, None, 0, None)
+        make_respscan(1, 0, 0, None, 0, None, 0, None, 0)
     }
 
-    /// Advance RespScan over one complete CRLF-terminated header line s[lo..hi).
+    /// Pop completed 0-count frames from stack, decrementing depth for each exited aggregate level.
     // local
-    fn resp_scan_line_range(s: String, lo: i64, hi: i64, rem: i64) -> RespScan {
+    fn resp_scan_unwind(rem: i64, depth: i64, stk: Vec<i64>) -> RespScan {
+        if stk.is_none() {
+            resp_scan_done()
+        } else if (head(stk) <= 0) {
+            if tail(stk).is_none() {
+                resp_scan_done()
+            } else {
+                resp_scan_unwind(rem, al_wrap((depth - 1)), tail(stk))
+            }
+        } else {
+            make_respscan(0, rem, depth, stk, 0, None, 0, None, 0)
+        }
+    }
+
+    /// Complete one leaf or bulk RESP value on top of stack and unwind finished aggregates.
+    // local
+    fn resp_scan_finish_item(rem: i64, depth: i64, stk: Vec<i64>) -> RespScan {
+        let rem1 = al_wrap((rem - 1));
+        if ((rem1 <= 0) || stk.is_none()) {
+            resp_scan_done()
+        } else {
+            resp_scan_unwind(rem1, depth, cons(al_wrap((head(stk) - 1)), tail(stk)))
+        }
+    }
+
+    /// Enter a nested aggregate frame expecting child-cnt items, failing fast if depth > 64 or rem exceeds cap.
+    // local
+    fn resp_scan_open_agg(rem: i64, depth: i64, stk: Vec<i64>, child_cnt: i64) -> RespScan {
+        let depth1 = al_wrap((depth + 1));
+        let rem1 = al_wrap((al_wrap((rem - 1)) + child_cnt));
+        if ((depth1 > 64) || (rem1 <= 0) || (rem1 > 16842768) || stk.is_none()) {
+            resp_scan_done()
+        } else {
+            make_respscan(
+                0,
+                rem1,
+                depth1,
+                cons(child_cnt, cons(al_wrap((head(stk) - 1)), tail(stk))),
+                0,
+                None,
+                0,
+                None,
+                0
+            )
+        }
+    }
+
+    /// Advance RespScan over one complete CRLF-terminated header line s[lo..hi), validating all scalar leaf grammars.
+    // local
+    fn resp_scan_line_range(s: String, lo: i64, hi: i64, rem: i64, depth: i64, stk: Vec<i64>) -> RespScan {
         if (lo >= hi) {
             resp_scan_done()
         } else {
@@ -1082,16 +1192,21 @@ pub mod acr_redis {
                     resp_scan_done()
                 } else if false {
                     if ((prefix == 36) && (blen == -1)) {
-                        let rem1 = al_wrap((rem - 1));
-                        if (rem1 <= 0) {
-                            resp_scan_done()
-                        } else {
-                            make_respscan(0, rem1, 0, None, 0, None)
-                        }
-                    } else if ((blen < 0) || (blen > 16777216)) {
+                        resp_scan_finish_item(rem, depth, stk)
+                    } else if ((blen < 0) || (blen > 16777216) || ((prefix == 61) && (blen < 4))) {
                         resp_scan_done()
                     } else {
-                        make_respscan(0, rem, al_wrap((blen + 2)), None, 0, None)
+                        make_respscan(
+                            0,
+                            rem,
+                            depth,
+                            stk,
+                            al_wrap((blen + 2)),
+                            None,
+                            0,
+                            None,
+                            (if (prefix == 61) { 4 } else { 0 })
+                        )
                     }
                 } else {
                     None
@@ -1101,22 +1216,12 @@ pub mod acr_redis {
                 if false {
                     resp_scan_done()
                 } else if false {
-                    if ((prefix == 42) && (cnt == -1)) {
-                        let rem1 = al_wrap((rem - 1));
-                        if (rem1 <= 0) {
-                            resp_scan_done()
-                        } else {
-                            make_respscan(0, rem1, 0, None, 0, None)
-                        }
+                    if (((prefix == 42) && (cnt == -1)) || (cnt == 0)) {
+                        resp_scan_finish_item(rem, depth, stk)
                     } else if ((cnt < 0) || (cnt > 65536)) {
                         resp_scan_done()
                     } else {
-                        let rem1 = al_wrap((al_wrap((rem - 1)) + cnt));
-                        if ((rem1 <= 0) || (rem1 > 16842768)) {
-                            resp_scan_done()
-                        } else {
-                            make_respscan(0, rem1, 0, None, 0, None)
-                        }
+                        resp_scan_open_agg(rem, depth, stk, cnt)
                     }
                 } else {
                     None
@@ -1128,29 +1233,48 @@ pub mod acr_redis {
                 } else if false {
                     if ((cnt < 0) || (cnt > 65536)) {
                         resp_scan_done()
+                    } else if ((prefix == 37) && (cnt == 0)) {
+                        resp_scan_finish_item(rem, depth, stk)
                     } else {
-                        let rem1 = al_wrap(((if (prefix == 37) { al_wrap((rem - 1)) } else { rem }) + al_wrap((cnt << 1))));
-                        if ((rem1 <= 0) || (rem1 > 16842768)) {
-                            resp_scan_done()
-                        } else {
-                            make_respscan(0, rem1, 0, None, 0, None)
-                        }
+                        resp_scan_open_agg(rem, depth, stk, (if (prefix == 37) { al_wrap((cnt << 1)) } else { al_wrap((al_wrap((cnt << 1)) + 1)) }))
                     }
                 } else {
                     None
                 }
-            } else if ((prefix == 43) ||
-                (prefix == 45) ||
-                (prefix == 58) ||
-                (prefix == 95) ||
-                (prefix == 35) ||
-                (prefix == 44) ||
-                (prefix == 40)) {
-                let rem1 = al_wrap((rem - 1));
-                if (rem1 <= 0) {
+            } else if ((prefix == 43) || (prefix == 45)) {
+                resp_scan_finish_item(rem, depth, stk)
+            } else if (prefix == 58) {
+                let __xar_m = parse_strict_int_range(s, lstart, hi);
+                if false {
                     resp_scan_done()
+                } else if false {
+                    resp_scan_finish_item(rem, depth, stk)
                 } else {
-                    make_respscan(0, rem1, 0, None, 0, None)
+                    None
+                }
+            } else if (prefix == 95) {
+                if (hi == lstart) {
+                    resp_scan_finish_item(rem, depth, stk)
+                } else {
+                    resp_scan_done()
+                }
+            } else if (prefix == 35) {
+                if ((al_wrap((hi - lstart)) == 1) && ((al_at(s, lstart) == 116) || (al_at(s, lstart) == 102))) {
+                    resp_scan_finish_item(rem, depth, stk)
+                } else {
+                    resp_scan_done()
+                }
+            } else if (prefix == 44) {
+                if al_truthy(&(valid_resp_double_range(s, lstart, hi))) {
+                    resp_scan_finish_item(rem, depth, stk)
+                } else {
+                    resp_scan_done()
+                }
+            } else if (prefix == 40) {
+                if al_truthy(&(valid_bignum_range(s, lstart, hi))) {
+                    resp_scan_finish_item(rem, depth, stk)
+                } else {
+                    resp_scan_done()
                 }
             } else {
                 resp_scan_done()
@@ -1158,36 +1282,53 @@ pub mod acr_redis {
         }
     }
 
-    /// Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1).
-    // local
-    fn resp_scan_chunk(sc: RespScan, chunk: String, pos: i64, n: i64) -> RespScan {
+    /// Incrementally scan newly arrived chunk[pos..n) in O(|chunk|), skipping bulk payloads in O(1)
+    /// while failing fast on >64 KiB header lines, bare CR/LF, corrupt bulk trailers, malformed leaves,
+    /// verbatim errors, and depth > 64.
+    pub fn resp_scan_chunk(sc: RespScan, chunk: String, pos: i64, n: i64) -> RespScan {
         if ((!(respscan_status(sc) == 0)) || (pos >= n)) {
             sc
         } else if (respscan_skip(sc) > 0) {
             let avail = al_wrap((n - pos));
             let sk = respscan_skip(sc);
-            if (avail < sk) {
-                respscan_with_skip(sc, al_wrap((sk - avail)))
-            } else {
-                let rem1 = al_wrap((respscan_rem(sc) - 1));
-                if (rem1 <= 0) {
-                    resp_scan_done()
+            if (sk > 2) {
+                let body_rem = al_wrap((sk - 2));
+                let k = (if (avail < body_rem) { avail } else { body_rem });
+                let vp = respscan_verb_pos(sc);
+                let sc1 = respscan_with_skip(sc, al_wrap((sk - k)));
+                let sc2 = (if (vp <= 0) { sc1 } else { (if (k < vp) { respscan_with_verb_pos(sc1, al_wrap((vp - k))) } else { (if (al_at(chunk, al_wrap((pos + al_wrap((vp - 1))))) == 58) { respscan_with_verb_pos(sc1, 0) } else { respscan_with_verb_pos(sc1, -1) }) }) });
+                resp_scan_chunk(sc2, chunk, al_wrap((pos + k)), n)
+            } else if (sk == 2) {
+                if (al_at(chunk, pos) == 13) {
+                    resp_scan_chunk(respscan_with_skip(sc, 1), chunk, al_wrap((pos + 1)), n)
                 } else {
-                    resp_scan_chunk(make_respscan(0, rem1, 0, None, 0, None), chunk, al_wrap((pos + sk)), n)
+                    resp_scan_done()
+                }
+            } else {
+                if ((al_at(chunk, pos) == 10) && (respscan_verb_pos(sc) >= 0)) {
+                    resp_scan_chunk(resp_scan_finish_item(respscan_rem(sc), respscan_depth(sc), respscan_stack(sc)), chunk, al_wrap((pos + 1)), n)
+                } else {
+                    resp_scan_done()
                 }
             }
-        } else if (al_truthy(&(respscan_prev_cr(sc))) && (al_at(chunk, pos) == 10)) {
-            let raw = join_chunks(respscan_line_chunks(sc));
-            let rlen = raw.len();
-            let sc1 = resp_scan_line_range(raw, 0, (if (rlen > 0) { al_wrap((rlen - 1)) } else { 0 }), respscan_rem(sc));
-            resp_scan_chunk(sc1, chunk, al_wrap((pos + 1)), n)
+        } else if al_truthy(&(respscan_prev_cr(sc))) {
+            if (al_at(chunk, pos) == 10) {
+                let raw = join_chunks(respscan_line_chunks(sc));
+                let rlen = raw.len();
+                let sc1 = resp_scan_line_range(raw, 0, (if (rlen > 0) { al_wrap((rlen - 1)) } else { 0 }), respscan_rem(sc), respscan_depth(sc), respscan_stack(sc));
+                resp_scan_chunk(sc1, chunk, al_wrap((pos + 1)), n)
+            } else {
+                resp_scan_done()
+            }
         } else {
             let lf = bytes_find_byte(chunk, pos, 10);
             let lcs = respscan_line_chunks(sc);
             let llen = respscan_line_len(sc);
             if (lf < 0) {
                 let nl = al_wrap((llen + al_wrap((n - pos))));
-                if (nl > 65538) {
+                let cr = bytes_find_byte(chunk, pos, 13);
+                let max_nl = (if (cr == al_wrap((n - 1))) { 65538 } else { 65537 });
+                if ((nl > max_nl) || ((cr >= 0) && ((cr < al_wrap((n - 1))) || ((llen == 0) && (cr == pos))))) {
                     resp_scan_done()
                 } else {
                     let seg = if (pos == 0) {
@@ -1195,38 +1336,35 @@ pub mod acr_redis {
                     } else {
                         (&chunk[pos..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                     };
-                    make_respscan(0, respscan_rem(sc), 0, cons(seg, lcs), nl, (al_at(chunk, al_wrap((n - 1))) == 13))
+                    make_respscan(
+                        0,
+                        respscan_rem(sc),
+                        respscan_depth(sc),
+                        respscan_stack(sc),
+                        0,
+                        cons(seg, lcs),
+                        nl,
+                        (cr == al_wrap((n - 1))),
+                        0
+                    )
                 }
-            } else if ((lf > pos) && (al_at(chunk, al_wrap((lf - 1))) == 13)) {
+            } else if ((lf > pos) &&
+                (bytes_find_byte_in(chunk, pos, lf, 13) == al_wrap((lf - 1))) &&
+                (al_wrap((llen + al_wrap((al_wrap((lf - 1)) - pos)))) <= 65537)) {
                 let sc1 = if lcs.is_none() {
-                    resp_scan_line_range(chunk, pos, al_wrap((lf - 1)), respscan_rem(sc))
+                    resp_scan_line_range(chunk, pos, al_wrap((lf - 1)), respscan_rem(sc), respscan_depth(sc), respscan_stack(sc))
                 } else {
                     {
                         let line = join_chunks(cons(
                             (&chunk[pos..al_wrap((lf - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
                             lcs
                         ));
-                        resp_scan_line_range(line, 0, line.len(), respscan_rem(sc))
+                        resp_scan_line_range(line, 0, line.len(), respscan_rem(sc), respscan_depth(sc), respscan_stack(sc))
                     }
                 };
                 resp_scan_chunk(sc1, chunk, al_wrap((lf + 1)), n)
             } else {
-                let nl = al_wrap((llen + al_wrap((al_wrap((lf + 1)) - pos))));
-                if (nl > 65538) {
-                    resp_scan_done()
-                } else {
-                    resp_scan_chunk(make_respscan(
-                        0,
-                        respscan_rem(sc),
-                        0,
-                        cons(
-                            (&chunk[pos..al_wrap((lf + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                            lcs
-                        ),
-                        nl,
-                        None
-                    ), chunk, al_wrap((lf + 1)), n)
-                }
+                resp_scan_done()
             }
         }
     }
@@ -1290,7 +1428,7 @@ pub mod acr_redis {
                     if (total >= 16842768) {
                         err("limit: RESP frame buffer exceeded 16 MiB")
                     } else {
-                        let sc2 = resp_scan_chunk(make_respscan(0, 1, 0, None, 0, None), joined, 0, total);
+                        let sc2 = resp_scan_chunk(resp_scan_init(), joined, 0, total);
                         resp_fill_read(fd, vec![joined], total, sc2, deadline, true)
                     }
                 } else {
@@ -1322,7 +1460,7 @@ pub mod acr_redis {
                     (&buf[pos..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 };
                 let rlen = rest.len();
-                let sc0 = resp_scan_chunk(make_respscan(0, 1, 0, None, 0, None), rest, 0, rlen);
+                let sc0 = resp_scan_chunk(resp_scan_init(), rest, 0, rlen);
                 resp_fill(fd, (if (rlen == 0) { None } else { vec![rest] }), rlen, sc0, deadline, true)
             } else {
                 err(e)
@@ -1829,19 +1967,28 @@ pub mod acr_redis {
     }
 
     /// Pool manager state. open counts idle + leased + pending connects and never exceeds the pool size;
-    /// waiters are newest-first; mons lists callers already monitored for crash cleanup.
+    /// waiters (newest-first back) and waiters-out (oldest-first front) store monotonic waiter seqs for
+    /// amortized O(1) FIFO wakeups with lazy deletion via wlive (seq -> PoolWaiter) and wby-pid
+    /// (pid -> ref -> seq -> t), compacted in amortized O(1) when tombstones (wdead) exceed live + 64;
+    /// mons maps each monitored live caller pid to its count of currently queued waiters (0 when idle/leased;
+    /// removed on caller DOWN) so monitor checks and non-waiting caller exits stay O(1).
     pub struct PoolSt {
         pub idle: Vec<RedisConn>,
-        pub waiters: Vec<PoolWaiter>,
+        pub waiters: Vec<i64>,
+        pub waiters_out: Vec<i64>,
+        pub wseq: i64,
+        pub wdead: i64,
+        pub wlive: HashMap<i64, PoolWaiter>,
+        pub wby_pid: HashMap<Pid<RedisPoolReply>, HashMap<i64, HashMap<i64, bool>>>,
         pub leases: Vec<PoolLease>,
         pub open: i64,
         pub pending: i64,
-        pub mons: Vec<Pid<RedisPoolReply>>,
+        pub mons: HashMap<Pid<RedisPoolReply>, i64>,
         pub stopping: bool,
     }
 
-    pub fn make_poolst(idle: Vec<RedisConn>, waiters: Vec<PoolWaiter>, leases: Vec<PoolLease>, open: i64, pending: i64, mons: Vec<Pid<RedisPoolReply>>, stopping: bool) -> PoolSt {
-        PoolSt { idle, waiters, leases, open, pending, mons, stopping }
+    pub fn make_poolst(idle: Vec<RedisConn>, waiters: Vec<i64>, waiters_out: Vec<i64>, wseq: i64, wdead: i64, wlive: HashMap<i64, PoolWaiter>, wby_pid: HashMap<Pid<RedisPoolReply>, HashMap<i64, HashMap<i64, bool>>>, leases: Vec<PoolLease>, open: i64, pending: i64, mons: HashMap<Pid<RedisPoolReply>, i64>, stopping: bool) -> PoolSt {
+        PoolSt { idle, waiters, waiters_out, wseq, wdead, wlive, wby_pid, leases, open, pending, mons, stopping }
     }
 
     /// Ask a connection actor to close its socket and exit without waiting (never blocks the pool loop).
@@ -1889,30 +2036,6 @@ pub mod acr_redis {
         (redisconn_actor(a) == redisconn_actor(b))
     }
 
-    /// Return t iff pid p appears in xs.
-    // local
-    fn pid_member_p(xs: Vec<Pid<RedisPoolReply>>, p: Pid<RedisPoolReply>) -> bool {
-        if xs.is_none() {
-            None
-        } else if (head(xs) == p) {
-            true
-        } else {
-            pid_member_p(tail(xs), p)
-        }
-    }
-
-    /// Remove every occurrence of pid p from xs.
-    // local
-    fn pid_remove(xs: Vec<Pid<RedisPoolReply>>, p: Pid<RedisPoolReply>, acc: Vec<Pid<RedisPoolReply>>) -> Vec<Pid<RedisPoolReply>> {
-        if xs.is_none() {
-            reverse(acc)
-        } else if (head(xs) == p) {
-            pid_remove(tail(xs), p, acc)
-        } else {
-            pid_remove(tail(xs), p, cons(head(xs), acc))
-        }
-    }
-
     /// Find the lease holding conn, or nil when conn is not currently leased (stale or duplicate return).
     // local
     fn find_lease_conn(ls: Vec<PoolLease>, conn: RedisConn) -> Option<PoolLease> {
@@ -1949,39 +2072,129 @@ pub mod acr_redis {
         }
     }
 
-    /// Return t iff a waiter (reply, ref) is queued.
+    /// Record waiter seq under wby-pid[reply][ref] in O(1).
     // local
-    fn waiter_member_p(ws: Vec<PoolWaiter>, reply: Pid<RedisPoolReply>, ref_: i64) -> bool {
-        if ws.is_none() {
-            None
-        } else if ((poolwaiter_ref(head(ws)) == ref_) && (poolwaiter_reply(head(ws)) == reply)) {
-            true
+    fn wby_pid_add(wbyp: HashMap<Pid<RedisPoolReply>, HashMap<i64, HashMap<i64, bool>>>, reply: Pid<RedisPoolReply>, ref_: i64, seq: i64) -> HashMap<Pid<RedisPoolReply>, HashMap<i64, HashMap<i64, bool>>> {
+        let rmap = al_map_get_or(wbyp, reply, HashMap::new());
+        let smap = al_map_get_or(rmap, ref_, HashMap::new());
+        map_put(wbyp, reply, map_put(rmap, ref_, map_put(smap, seq, true)))
+    }
+
+    /// Remove a single served waiter seq from wby-pid[reply][ref] in O(1), pruning empty inner maps.
+    // local
+    fn wby_pid_del_seq(wbyp: HashMap<Pid<RedisPoolReply>, HashMap<i64, HashMap<i64, bool>>>, reply: Pid<RedisPoolReply>, ref_: i64, seq: i64) -> HashMap<Pid<RedisPoolReply>, HashMap<i64, HashMap<i64, bool>>> {
+        if (!wbyp.contains_key(reply)) {
+            wbyp
         } else {
-            waiter_member_p(tail(ws), reply, ref_)
+            let rmap = wbyp.get(reply);
+            if (!rmap.contains_key(ref_)) {
+                wbyp
+            } else {
+                let smap1 = map_del(rmap.get(ref_), seq);
+                let rmap1 = (if (smap1.len() == 0) { map_del(rmap, ref_) } else { map_put(rmap, ref_, smap1) });
+                if (rmap1.len() == 0) {
+                    map_del(wbyp, reply)
+                } else {
+                    map_put(wbyp, reply, rmap1)
+                }
+            }
         }
     }
 
-    /// Remove the queued waiter (reply, ref), preserving queue order.
+    /// Delete every seq in seqs from wlive, returning (values wlive1 removed-count).
     // local
-    fn waiter_remove(ws: Vec<PoolWaiter>, reply: Pid<RedisPoolReply>, ref_: i64, acc: Vec<PoolWaiter>) -> Vec<PoolWaiter> {
-        if ws.is_none() {
-            reverse(acc)
-        } else if ((poolwaiter_ref(head(ws)) == ref_) && (poolwaiter_reply(head(ws)) == reply)) {
-            waiter_remove(tail(ws), reply, ref_, acc)
+    fn wlive_del_seqs(seqs: Vec<i64>, wlive: HashMap<i64, PoolWaiter>, removed: i64) -> (HashMap<i64, PoolWaiter>, i64) {
+        if seqs.is_none() {
+            (wlive, removed)
         } else {
-            waiter_remove(tail(ws), reply, ref_, cons(head(ws), acc))
+            let s = head(seqs);
+            if wlive.contains_key(s) {
+                wlive_del_seqs(tail(seqs), map_del(wlive, s), al_wrap((removed + 1)))
+            } else {
+                wlive_del_seqs(tail(seqs), wlive, removed)
+            }
         }
     }
 
-    /// Remove every queued waiter belonging to caller p (used when p exits).
+    /// Delete every waiter seq owned by one caller (across all its refs in rmap) from wlive.
     // local
-    fn waiters_without(ws: Vec<PoolWaiter>, p: Pid<RedisPoolReply>, acc: Vec<PoolWaiter>) -> Vec<PoolWaiter> {
-        if ws.is_none() {
-            reverse(acc)
-        } else if (poolwaiter_reply(head(ws)) == p) {
-            waiters_without(tail(ws), p, acc)
+    fn wlive_del_rmap(refs: Vec<i64>, rmap: HashMap<i64, HashMap<i64, bool>>, wlive: HashMap<i64, PoolWaiter>, removed: i64) -> (HashMap<i64, PoolWaiter>, i64) {
+        if refs.is_none() {
+            (wlive, removed)
         } else {
-            waiters_without(tail(ws), p, cons(head(ws), acc))
+            let smap = rmap.get(head(refs));
+            let (wlive1, rem1): (HashMap<i64, PoolWaiter>, i64) = wlive_del_seqs(map_keys(smap), wlive, removed);
+            wlive_del_rmap(tail(refs), rmap, wlive1, rem1)
+        }
+    }
+
+    /// Keep only seqs still present in wlive, preserving original list order.
+    // local
+    fn filter_live_seqs(xs: Vec<i64>, wlive: HashMap<i64, PoolWaiter>, acc: Vec<i64>) -> Vec<i64> {
+        if xs.is_none() {
+            reverse(acc)
+        } else if wlive.contains_key(head(xs)) {
+            filter_live_seqs(tail(xs), wlive, cons(head(xs), acc))
+        } else {
+            filter_live_seqs(tail(xs), wlive, acc)
+        }
+    }
+
+    /// Compact tombstoned seqs from waiters/waiters-out when empty (O(1)) or wdead > live + 64 (amortized O(1)).
+    // local
+    fn pool_maybe_compact(wb: Vec<i64>, wf: Vec<i64>, wlive: HashMap<i64, PoolWaiter>, wdead: i64) -> (Vec<i64>, Vec<i64>, i64) {
+        let live = wlive.len();
+        if (live == 0) {
+            (None, None, 0)
+        } else if (wdead > al_wrap((live + 64))) {
+            (filter_live_seqs(wb, wlive, None), filter_live_seqs(wf, wlive, None), 0)
+        } else {
+            (wb, wf, wdead)
+        }
+    }
+
+    /// Pop the oldest live waiter from (wb, wf), skipping tombstones in amortized O(1) FIFO order.
+    // local
+    fn pool_pop_live(wb: Vec<i64>, wf: Vec<i64>, wlive: HashMap<i64, PoolWaiter>, wdead: i64) -> (Option<(i64, PoolWaiter)>, Vec<i64>, Vec<i64>, i64) {
+        if (!wf.is_none()) {
+            let s = head(wf);
+            let wf1 = tail(wf);
+            if wlive.contains_key(s) {
+                (cons(s, wlive.get(s)), wb, wf1, wdead)
+            } else {
+                pool_pop_live(wb, wf1, wlive, (if (wdead > 0) { al_wrap((wdead - 1)) } else { 0 }))
+            }
+        } else if (!wb.is_none()) {
+            pool_pop_live(None, reverse(wb), wlive, wdead)
+        } else {
+            (None, None, None, 0)
+        }
+    }
+
+    /// Monitor caller p once if not yet monitored and add delta (0=immediate lease, 1=queued waiter) to mons[p].
+    // local
+    // !caps: !actors
+    fn mons_monitor_add(ms: HashMap<Pid<RedisPoolReply>, i64>, p: Pid<RedisPoolReply>, delta: i64) -> HashMap<Pid<RedisPoolReply>, i64> {
+        if ms.contains_key(p) {
+            if (delta == 0) {
+                ms
+            } else {
+                map_put(ms, p, al_wrap((al_map_get_or(ms, p, 0) + delta)))
+            }
+        } else {
+            monitor(p);
+            map_put(ms, p, delta)
+        }
+    }
+
+    /// Decrement caller p's queued-waiter count in mons by n (clamped >= 0, keeping monitor key until DOWN).
+    // local
+    fn mons_dec(ms: HashMap<Pid<RedisPoolReply>, i64>, p: Pid<RedisPoolReply>, n: i64) -> HashMap<Pid<RedisPoolReply>, i64> {
+        let c = al_map_get_or(ms, p, 0);
+        if (c <= 0) {
+            ms
+        } else {
+            map_put(ms, p, (if (c > n) { al_wrap((c - n)) } else { 0 }))
         }
     }
 
@@ -1999,43 +2212,76 @@ pub mod acr_redis {
         }
     }
 
-    /// Notify all queued checkout waiters (oldest first) of failure why.
+    /// Notify all live queued checkout waiters in seqs (oldest first) of failure why and zero their mons counts.
     // local
     // !caps: !actors
-    fn fail_waiters(ws: Vec<PoolWaiter>, why: String) -> bool {
-        if ws.is_none() {
-            true
+    fn fail_waiters(seqs: Vec<i64>, wlive: HashMap<i64, PoolWaiter>, why: String, ms: HashMap<Pid<RedisPoolReply>, i64>) -> HashMap<Pid<RedisPoolReply>, i64> {
+        if seqs.is_none() {
+            ms
         } else {
-            let w = head(ws);
-            send(poolwaiter_reply(w), acr_redis::RedisPoolReply::RPoolConnReply(poolwaiter_ref(w), err(why)));
-            fail_waiters(tail(ws), why)
+            let s = head(seqs);
+            if (!wlive.contains_key(s)) {
+                fail_waiters(tail(seqs), wlive, why, ms)
+            } else {
+                let w = wlive.get(s);
+                let reply = poolwaiter_reply(w);
+                send(reply, acr_redis::RedisPoolReply::RPoolConnReply(poolwaiter_ref(w), err(why)));
+                fail_waiters(tail(seqs), wlive, why, (if (al_map_get_or(ms, reply, 0) > 0) { map_put(ms, reply, 0) } else { ms }))
+            }
         }
     }
 
-    /// Lease conn to waiter w and record the lease.
-    // local
-    // !caps: !actors
-    fn pool_grant(st: PoolSt, w: PoolWaiter, conn: RedisConn) -> PoolSt {
-        send(poolwaiter_reply(w), acr_redis::RedisPoolReply::RPoolConnReply(poolwaiter_ref(w), ok(conn)));
-        poolst_with_leases(
-            st,
-            cons(make_poollease(poolwaiter_reply(w), poolwaiter_ref(w), conn), poolst_leases(st))
-        )
-    }
-
     /// Return a healthy unleased conn to service: shut it down while stopping, hand it to the oldest
-    /// waiter, or park it idle.
+    /// live waiter in amortized O(1) FIFO order, or park it idle.
     // local
     // !caps: !actors
     fn pool_release(st: PoolSt, conn: RedisConn) -> PoolSt {
         if al_truthy(&(poolst_stopping(st))) {
             shutdown_conn(conn);
             poolst_with_open(st, al_wrap((poolst_open(st) - 1)))
-        } else if (!poolst_waiters(st).is_none()) {
-            let rev = reverse(poolst_waiters(st));
-            pool_grant(poolst_with_waiters(st, reverse(tail(rev))), head(rev), conn)
-        } else {
+        } else if (poolst_wlive(st).len() <= 0) {
             poolst_with_idle(st, cons(conn, poolst_idle(st)))
+        } else {
+            let (hit, wb1, wf1, wd1): (Option<(i64, PoolWaiter)>, Vec<i64>, Vec<i64>, i64) = pool_pop_live(poolst_waiters(st), poolst_waiters_out(st), poolst_wlive(st), poolst_wdead(st));
+            if hit.is_none() {
+                make_poolst(
+                    cons(conn, poolst_idle(st)),
+                    None,
+                    None,
+                    poolst_wseq(st),
+                    0,
+                    poolst_wlive(st),
+                    poolst_wby_pid(st),
+                    poolst_leases(st),
+                    poolst_open(st),
+                    poolst_pending(st),
+                    poolst_mons(st),
+                    poolst_stopping(st)
+                )
+            } else {
+                let seq = head(hit);
+                let w = tail(hit);
+                let reply = poolwaiter_reply(w);
+                let ref__2 = poolwaiter_ref(w);
+                let wlive1 = map_del(poolst_wlive(st), seq);
+                let wby1 = wby_pid_del_seq(poolst_wby_pid(st), reply, ref__2, seq);
+                send(reply, acr_redis::RedisPoolReply::RPoolConnReply(ref__2, ok(conn)));
+                let (wb2, wf2, wd2): (Vec<i64>, Vec<i64>, i64) = pool_maybe_compact(wb1, wf1, wlive1, wd1);
+                make_poolst(
+                    poolst_idle(st),
+                    wb2,
+                    wf2,
+                    poolst_wseq(st),
+                    wd2,
+                    wlive1,
+                    wby1,
+                    cons(make_poollease(reply, ref__2, conn), poolst_leases(st)),
+                    poolst_open(st),
+                    poolst_pending(st),
+                    mons_dec(poolst_mons(st), reply, 1),
+                    poolst_stopping(st)
+                )
+            }
         }
     }
 
@@ -2045,7 +2291,7 @@ pub mod acr_redis {
     // !caps: (!io !actors)
     fn pool_ensure_connects(cfg: PoolCfg, st: PoolSt, pself: Pid<RedisPoolMsg>) -> PoolSt {
         if ((!al_truthy(&(poolst_stopping(st)))) &&
-            (poolst_pending(st) < poolst_waiters(st).len()) &&
+            (poolst_pending(st) < poolst_wlive(st).len()) &&
             (poolst_open(st) < poolcfg_size(cfg))) {
             let host = poolcfg_host(cfg);
             let port = poolcfg_port(cfg);
@@ -2065,18 +2311,6 @@ pub mod acr_redis {
         }
     }
 
-    /// Monitor caller p once so its leases and queued waiters are reclaimed if it exits.
-    // local
-    // !caps: !actors
-    fn pool_monitor(st: PoolSt, p: Pid<RedisPoolReply>) -> PoolSt {
-        if al_truthy(&(pid_member_p(poolst_mons(st), p))) {
-            st
-        } else {
-            monitor(p);
-            poolst_with_mons(st, cons(p, poolst_mons(st)))
-        }
-    }
-
     /// Snapshot pool accounting for redis-pool-stats.
     // local
     fn pool_stats_of(st: PoolSt) -> RedisPoolStats {
@@ -2084,27 +2318,56 @@ pub mod acr_redis {
             poolst_idle(st).len(),
             poolst_leases(st).len(),
             poolst_open(st),
-            poolst_waiters(st).len(),
+            poolst_wlive(st).len(),
             poolst_pending(st),
             poolst_stopping(st)
         )
     }
 
-    /// Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily.
+    /// Handle a checkout: refuse while stopping, lease an idle conn, or queue and connect lazily in O(1).
     // local
     // !caps: (!io !actors)
     fn pool_on_checkout(cfg: PoolCfg, st: PoolSt, pself: Pid<RedisPoolMsg>, reply: Pid<RedisPoolReply>, ref_: i64) -> PoolSt {
         if al_truthy(&(poolst_stopping(st))) {
             send(reply, acr_redis::RedisPoolReply::RPoolConnReply(ref_, err("pool: stopped")));
             st
+        } else if (!poolst_idle(st).is_none()) {
+            let ms1 = mons_monitor_add(poolst_mons(st), reply, 0);
+            let conn = head(poolst_idle(st));
+            send(reply, acr_redis::RedisPoolReply::RPoolConnReply(ref_, ok(conn)));
+            make_poolst(
+                tail(poolst_idle(st)),
+                poolst_waiters(st),
+                poolst_waiters_out(st),
+                poolst_wseq(st),
+                poolst_wdead(st),
+                poolst_wlive(st),
+                poolst_wby_pid(st),
+                cons(make_poollease(reply, ref_, conn), poolst_leases(st)),
+                poolst_open(st),
+                poolst_pending(st),
+                ms1,
+                poolst_stopping(st)
+            )
         } else {
-            let st1 = pool_monitor(st, reply);
-            let w = make_poolwaiter(reply, ref_);
-            if (!poolst_idle(st1).is_none()) {
-                pool_grant(poolst_with_idle(st1, tail(poolst_idle(st1))), w, head(poolst_idle(st1)))
-            } else {
-                pool_ensure_connects(cfg, poolst_with_waiters(st1, cons(w, poolst_waiters(st1))), pself)
-            }
+            let seq = poolst_wseq(st);
+            let wlive1 = map_put(poolst_wlive(st), seq, make_poolwaiter(reply, ref_));
+            let wby1 = wby_pid_add(poolst_wby_pid(st), reply, ref_, seq);
+            let ms1 = mons_monitor_add(poolst_mons(st), reply, 1);
+            pool_ensure_connects(cfg, make_poolst(
+                None,
+                cons(seq, poolst_waiters(st)),
+                poolst_waiters_out(st),
+                al_wrap((seq + 1)),
+                poolst_wdead(st),
+                wlive1,
+                wby1,
+                poolst_leases(st),
+                poolst_open(st),
+                poolst_pending(st),
+                ms1,
+                poolst_stopping(st)
+            ), pself)
         }
     }
 
@@ -2119,8 +2382,24 @@ pub mod acr_redis {
         } else if false {
             let st2 = poolst_with_open(st1, al_wrap((poolst_open(st1) - 1)));
             if (poolst_leases(st2).is_none() && (poolst_pending(st2) == 0)) {
-                fail_waiters(reverse(poolst_waiters(st2)), concat("pool: reconnect failed: ", e));
-                poolst_with_waiters(st2, None)
+                let why = concat("pool: reconnect failed: ", e);
+                let wl = poolst_wlive(st2);
+                let ms1 = fail_waiters(poolst_waiters_out(st2), wl, why, poolst_mons(st2));
+                let ms2 = fail_waiters(reverse(poolst_waiters(st2)), wl, why, ms1);
+                make_poolst(
+                    poolst_idle(st2),
+                    None,
+                    None,
+                    poolst_wseq(st2),
+                    0,
+                    HashMap::new(),
+                    HashMap::new(),
+                    poolst_leases(st2),
+                    poolst_open(st2),
+                    poolst_pending(st2),
+                    ms2,
+                    poolst_stopping(st2)
+                )
             } else {
                 st2
             }
@@ -2129,38 +2408,102 @@ pub mod acr_redis {
         }
     }
 
-    /// Handle a caller exit notice: drop its waiters, shut down its leased conns, and refill capacity.
+    /// Handle a caller exit notice: skip waiter maps in O(1) when caller has no queued waiters,
+    /// lazily remove only p's queued waiters in O(waiters(p)) when wq > 0, shut down its leased
+    /// conns, delete its monitor entry, and refill capacity.
     // local
     // !caps: (!io !actors)
     fn pool_on_down(cfg: PoolCfg, st: PoolSt, pself: Pid<RedisPoolMsg>, p: Pid<RedisPoolReply>) -> PoolSt {
         let reaped = reap_holder(poolst_leases(st), p, None, 0);
-        let st1 = make_poolst(
-            poolst_idle(st),
-            waiters_without(poolst_waiters(st), p, None),
-            head(reaped),
-            al_wrap((poolst_open(st) - tail(reaped))),
-            poolst_pending(st),
-            pid_remove(poolst_mons(st), p, None),
-            poolst_stopping(st)
-        );
+        let wq = al_map_get_or(poolst_mons(st), p, 0);
+        let mons1 = map_del(poolst_mons(st), p);
+        let st1 = if ((wq == 0) || (!poolst_wby_pid(st).contains_key(p))) {
+            make_poolst(
+                poolst_idle(st),
+                poolst_waiters(st),
+                poolst_waiters_out(st),
+                poolst_wseq(st),
+                poolst_wdead(st),
+                poolst_wlive(st),
+                poolst_wby_pid(st),
+                head(reaped),
+                al_wrap((poolst_open(st) - tail(reaped))),
+                poolst_pending(st),
+                mons1,
+                poolst_stopping(st)
+            )
+        } else {
+            {
+                let rmap = poolst_wby_pid(st).get(p);
+                let (wlive1, removed): (HashMap<i64, PoolWaiter>, i64) = wlive_del_rmap(map_keys(rmap), rmap, poolst_wlive(st), 0);
+                let (wb1, wf1, wd1): (Vec<i64>, Vec<i64>, i64) = pool_maybe_compact(poolst_waiters(st), poolst_waiters_out(st), wlive1, al_wrap((poolst_wdead(st) + removed)));
+                make_poolst(
+                    poolst_idle(st),
+                    wb1,
+                    wf1,
+                    poolst_wseq(st),
+                    wd1,
+                    wlive1,
+                    map_del(poolst_wby_pid(st), p),
+                    head(reaped),
+                    al_wrap((poolst_open(st) - tail(reaped))),
+                    poolst_pending(st),
+                    mons1,
+                    poolst_stopping(st)
+                )
+            }
+        };
         pool_ensure_connects(cfg, st1, pself)
     }
 
-    /// Handle a checkout cancel: dequeue the waiter, or reclaim a lease granted just before the cancel.
+    /// Reclaim a lease granted to (reply, ref) just before a cancel arrived, if still active.
+    // local
+    // !caps: !actors
+    fn pool_cancel_lease(st: PoolSt, reply: Pid<RedisPoolReply>, ref_: i64) -> PoolSt {
+        let l = find_lease_ref(poolst_leases(st), reply, ref_);
+        if l.is_none() {
+            st
+        } else {
+            pool_release(poolst_with_leases(st, remove_lease_conn(poolst_leases(st), poollease_conn(l), None)), poollease_conn(l))
+        }
+    }
+
+    /// Handle a checkout cancel: lazily remove all matching (reply, ref) waiters in amortized O(1)
+    /// with exact wlive/wby-pid/mons accounting, or reclaim a lease granted just before the cancel.
     // local
     // !caps: !actors
     fn pool_on_cancel(st: PoolSt, reply: Pid<RedisPoolReply>, ref_: i64) -> PoolSt {
-        let st1 = if al_truthy(&(waiter_member_p(poolst_waiters(st), reply, ref_))) {
-            poolst_with_waiters(st, waiter_remove(poolst_waiters(st), reply, ref_, None))
-        } else {
+        let wq = al_map_get_or(poolst_mons(st), reply, 0);
+        let wbyp = poolst_wby_pid(st);
+        let st1 = if ((wq > 0) && wbyp.contains_key(reply)) {
             {
-                let l = find_lease_ref(poolst_leases(st), reply, ref_);
-                if l.is_none() {
-                    st
+                let rmap = wbyp.get(reply);
+                if (!rmap.contains_key(ref_)) {
+                    pool_cancel_lease(st, reply, ref_)
                 } else {
-                    pool_release(poolst_with_leases(st, remove_lease_conn(poolst_leases(st), poollease_conn(l), None)), poollease_conn(l))
+                    let smap = rmap.get(ref_);
+                    let (wlive1, removed): (HashMap<i64, PoolWaiter>, i64) = wlive_del_seqs(map_keys(smap), poolst_wlive(st), 0);
+                    let rmap1 = map_del(rmap, ref_);
+                    let wby1 = (if (rmap1.len() == 0) { map_del(wbyp, reply) } else { map_put(wbyp, reply, rmap1) });
+                    let (wb1, wf1, wd1): (Vec<i64>, Vec<i64>, i64) = pool_maybe_compact(poolst_waiters(st), poolst_waiters_out(st), wlive1, al_wrap((poolst_wdead(st) + removed)));
+                    make_poolst(
+                        poolst_idle(st),
+                        wb1,
+                        wf1,
+                        poolst_wseq(st),
+                        wd1,
+                        wlive1,
+                        wby1,
+                        poolst_leases(st),
+                        poolst_open(st),
+                        poolst_pending(st),
+                        mons_dec(poolst_mons(st), reply, removed),
+                        poolst_stopping(st)
+                    )
                 }
             }
+        } else {
+            pool_cancel_lease(st, reply, ref_)
         };
         send(reply, acr_redis::RedisPoolReply::RPoolCancelAck(ref_));
         st1
@@ -2205,19 +2548,57 @@ pub mod acr_redis {
             let ref__2 = __xar_msg.ref_;
             send(reply, acr_redis::RedisPoolReply::RPoolStatsReply(ref__2, pool_stats_of(st)));
             st
+        } else if matches!(__xar_msg, acr_redis::RedisPoolMsg::RPoolMonStats(..)) {
+            let reply = __xar_msg.reply;
+            let ref__2 = __xar_msg.ref_;
+            let target = __xar_msg.target;
+            let ms = poolst_mons(st);
+            send(
+                reply,
+                acr_redis::RedisPoolReply::RPoolMonStatsReply(
+                    ref__2,
+                    ms.len(),
+                    (if ms.contains_key(target) { ms.get(target) } else { -1 })
+                )
+            );
+            st
+        } else if matches!(__xar_msg, acr_redis::RedisPoolMsg::RPoolQStats(..)) {
+            let reply = __xar_msg.reply;
+            let ref__2 = __xar_msg.ref_;
+            send(
+                reply,
+                acr_redis::RedisPoolReply::RPoolQStatsReply(
+                    ref__2,
+                    make_redispoolqstats(
+                        poolst_wby_pid(st).len(),
+                        al_wrap((poolst_waiters(st).len() + poolst_waiters_out(st).len())),
+                        poolst_wdead(st),
+                        poolst_wlive(st).len(),
+                        poolst_mons(st).len()
+                    )
+                )
+            );
+            st
         } else if matches!(__xar_msg, acr_redis::RedisPoolMsg::RPoolStop(..)) {
             let reply = __xar_msg.reply;
             let ref__2 = __xar_msg.ref_;
             shutdown_conn_list(poolst_idle(st));
-            fail_waiters(reverse(poolst_waiters(st)), "pool: stopped");
+            let wl = poolst_wlive(st);
+            let ms1 = fail_waiters(poolst_waiters_out(st), wl, "pool: stopped", poolst_mons(st));
+            let ms2 = fail_waiters(reverse(poolst_waiters(st)), wl, "pool: stopped", ms1);
             send(reply, acr_redis::RedisPoolReply::RPoolStopReply(ref__2, true));
             make_poolst(
                 None,
                 None,
+                None,
+                poolst_wseq(st),
+                0,
+                HashMap::new(),
+                HashMap::new(),
                 poolst_leases(st),
                 al_wrap((poolst_open(st) - poolst_idle(st).len())),
                 poolst_pending(st),
-                poolst_mons(st),
+                ms2,
                 true
             )
         } else if (is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) {
@@ -2253,7 +2634,20 @@ pub mod acr_redis {
                 err(e)
             } else if false {
                 let cfg = make_poolcfg(host, port, timeout_ms, pool_size);
-                let st = make_poolst(conns, None, None, pool_size, 0, None, None);
+                let st = make_poolst(
+                    conns,
+                    None,
+                    None,
+                    0,
+                    0,
+                    HashMap::new(),
+                    HashMap::new(),
+                    None,
+                    pool_size,
+                    0,
+                    HashMap::new(),
+                    None
+                );
                 let actor = spawn(
                     (|| {
                         redis_pool_loop(cfg, st)
@@ -2287,6 +2681,12 @@ pub mod acr_redis {
                             true
                         }
                         acr_redis::RedisPoolReply::RPoolStatsReply(_, _) => {
+                            true
+                        }
+                        acr_redis::RedisPoolReply::RPoolMonStatsReply(_, _, _) => {
+                            true
+                        }
+                        acr_redis::RedisPoolReply::RPoolQStatsReply(_, _) => {
                             true
                         }
                         acr_redis::RedisPoolReply::RPoolStopReply(_, _) => {
@@ -2411,8 +2811,8 @@ pub mod acr_redis {
             let ref__2 = fresh_ref();
             let me = self_();
             send(pactor, acr_redis::RedisPoolMsg::RPoolCheckout(me, ref__2));
-            let __xar_t18_tmp475 = await_rpool_conn(pactor, ref__2, 25, timeout_ms);
-            if (__xar_t18_tmp475).is_none() {
+            let __xar_t18_tmp562 = await_rpool_conn(pactor, ref__2, 25, timeout_ms);
+            if (__xar_t18_tmp562).is_none() {
                 if al_truthy(&(__acr_rt_pid_alive(pactor))) {
                     send(pactor, acr_redis::RedisPoolMsg::RPoolCancel(me, ref__2));
                     await_rpool_cancel(pactor, ref__2, 25, 5000);
@@ -2424,7 +2824,7 @@ pub mod acr_redis {
                     err("pool: stopped")
                 }
             } else {
-                let res = __xar_t18_tmp475;
+                let res = __xar_t18_tmp562;
                 res
             }
         }
@@ -2589,10 +2989,120 @@ pub mod acr_redis {
         ]
     }
 
+    /// Await RPoolMonStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+    // local
+    // !caps: !actors
+    fn await_rpool_mon_stats(pactor: Pid<RedisPoolMsg>, ref_: i64, slice: i64, rem: i64) -> Option<(i64, i64)> {
+        let w = (if (rem <= 0) { 0 } else { (if (rem < slice) { rem } else { slice }) });
+        let got = {
+            let __xar_msg = recv_timeout(w); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_redis::RedisPoolReply::RPoolMonStatsReply(r, mc, tw) if (r == ref_) => {
+                            cons(mc, tw)
+                        }
+                        _ => None
+                    }
+                }
+            }
+        };
+        if (!got.is_none()) {
+            got
+        } else if (al_wrap((rem - w)) <= 0) {
+            None
+        } else if al_truthy(&(__acr_rt_pid_alive(pactor))) {
+            await_rpool_mon_stats(pactor, ref_, (if (slice < 250) { al_wrap((slice * 2)) } else { 250 }), al_wrap((rem - w)))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_redis::RedisPoolReply::RPoolMonStatsReply(r, mc, tw) if (r == ref_) => {
+                            cons(mc, tw)
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
     /// Query pool accounting, returning nil if the pool does not answer within 5 seconds.
     // !caps: (!io !actors)
     pub fn redis_pool_stats(pool: RedisPool) -> Option<RedisPoolStats> {
         pool_rpc(pool, rpoolstats, await_rpool_stats, 5000)
+    }
+
+    /// Await RPoolQStatsReply matching ref from pactor up to rem ms, fast-failing if pactor exits.
+    // local
+    // !caps: !actors
+    fn await_rpool_qstats(pactor: Pid<RedisPoolMsg>, ref_: i64, slice: i64, rem: i64) -> Option<RedisPoolQStats> {
+        let w = (if (rem <= 0) { 0 } else { (if (rem < slice) { rem } else { slice }) });
+        let got = {
+            let __xar_msg = recv_timeout(w); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_redis::RedisPoolReply::RPoolQStatsReply(r, val) if (r == ref_) => {
+                            val
+                        }
+                        _ => None
+                    }
+                }
+            }
+        };
+        if (!got.is_none()) {
+            got
+        } else if (al_wrap((rem - w)) <= 0) {
+            None
+        } else if al_truthy(&(__acr_rt_pid_alive(pactor))) {
+            await_rpool_qstats(pactor, ref_, (if (slice < 250) { al_wrap((slice * 2)) } else { 250 }), al_wrap((rem - w)))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    None
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_redis::RedisPoolReply::RPoolQStatsReply(r, val) if (r == ref_) => {
+                            val
+                        }
+                        _ => None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Query pool monitor accounting as (cons total-monitored-pids target-queued-waiters-or-neg1).
+    // !caps: (!io !actors)
+    pub fn redis_pool_mon_stats(pool: RedisPool, target: Pid<RedisPoolReply>) -> Option<(i64, i64)> {
+        let pactor = redispool_actor(pool);
+        if (!al_truthy(&(__acr_rt_pid_alive(pactor)))) {
+            None
+        } else {
+            drain_pool_replies();
+            let ref__2 = fresh_ref();
+            send(pactor, acr_redis::RedisPoolMsg::RPoolMonStats(self_(), ref__2, target));
+            await_rpool_mon_stats(pactor, ref__2, 25, 5000)
+        }
+    }
+
+    /// Query internal pool lazy-deletion queue and monitor bookkeeping, returning nil if pool is stopped.
+    // !caps: (!io !actors)
+    pub fn redis_pool_qstats(pool: RedisPool) -> Option<RedisPoolQStats> {
+        pool_rpc(pool, rpoolqstats, await_rpool_qstats, 5000)
     }
 
     /// Stop a Redis connection pool: reject new checkouts, fail queued waiters, shut down idle conns now,
