@@ -1110,7 +1110,7 @@ func xaAirH2lEmitPackedSet(ek any, args any, knownV any, knownI any, knownX any,
 			bx := xaAirH2lEmitFresh(
 				"val",
 				"call.rt",
-				[]any{[]any{alSym("imm-sym"), "rt_w1d_i64_to_val"}, []any{alSym("var"), u64X}},
+				[]any{[]any{alSym("imm-sym"), "rt_i64_to_val"}, []any{alSym("var"), u64X}},
 				s9,
 			)
 			return xaAirH2lEmitFresh(

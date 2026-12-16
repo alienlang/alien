@@ -754,7 +754,7 @@ export function xaAirH2lEmitPackedSet(ek: unknown, args: unknown, knownV: unknow
     const bx = xaAirH2lBoxF64To(uvX, null, null, null, s9);
     return xaAirH2lEmitFresh("val", "call.rt", [nth(0n, args), v, idx, [sym("var"), head(bx)]], tail(bx));
   })() : ((!(u64X === null)) ? (() => {
-    const bx = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_w1d_i64_to_val"], [sym("var"), u64X]], s9);
+    const bx = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), u64X]], s9);
     return xaAirH2lEmitFresh("val", "call.rt", [nth(0n, args), v, idx, [sym("var"), head(bx)]], tail(bx));
   })() : xaAirH2lEmitFresh("val", "call.rt", args, s9)));
   const s10 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));

@@ -1776,7 +1776,7 @@ func xaAirH2lEmitPackedSetDirect(ek any, args any, dst any, st any) any {
 		bx := xaAirH2lEmitFresh(
 			"val",
 			"call.rt",
-			[]any{[]any{alSym("imm-sym"), "rt_w1d_i64_to_val"}, []any{alSym("var"), u64X}},
+			[]any{[]any{alSym("imm-sym"), "rt_i64_to_val"}, []any{alSym("var"), u64X}},
 			st,
 		)
 		return xaAirH2lEmitDst(

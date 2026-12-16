@@ -1369,7 +1369,7 @@ xa_air_h2l_emit_packed_set_direct(Ek, Args, Dst, St) ->
             al_cdr(Bx)
         );
         false -> case (not (U64X =:= nil orelse U64X =:= [])) of
-            true -> Bx_1 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_w1d_i64_to_val"], [var, U64X]], St),
+            true -> Bx_1 = xa_air_h2l_emit_fresh("val", "call.rt", [['imm-sym', "rt_i64_to_val"], [var, U64X]], St),
             xa_air_h2l_emit_dst(
                 Dst,
                 "val",

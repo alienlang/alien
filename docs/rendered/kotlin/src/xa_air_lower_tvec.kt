@@ -935,7 +935,7 @@ fun xaAirH2lEmitPackedSet(ek: Any?, args: Any?, knownV: Any?, knownI: Any?, know
                 val bx = xaAirH2lEmitFresh(
                     "val",
                     "call.rt",
-                    listOf(listOf("imm-sym", "rt_w1d_i64_to_val"), listOf("var", u64X)),
+                    listOf(listOf("imm-sym", "rt_i64_to_val"), listOf("var", u64X)),
                     s9
                 )
                 xaAirH2lEmitFresh(
