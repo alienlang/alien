@@ -221,7 +221,7 @@
 
   ;; Number of keys currently stored in one origin's localStorage map.
   (def ls-key-count ((store (map str str))) -> i64
-    (len (map-keys store)))
+    (len store))
 
   ;; Read value for key k in origin store, returning nil if absent.
   (def ls-get ((store (map str str)) (k str)) -> (? str)

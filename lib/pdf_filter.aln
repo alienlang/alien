@@ -354,10 +354,6 @@
   ;; LZW (ISO 32000-1 7.4.4)
   ;; ---------------------------------------------------------------------------
 
-  ;; Bytes of an LZW code: single bytes below 256, table entries (codes 258 and up) from the map, "" otherwise.
-  (def- lzw-entry ((tb (map i64 str)) (code i64)) -> str
-    (if (fx< code 256) (bytes-byte code) (get-or tb code "")))
-
   ;; Code width for the next code given the table size and the EarlyChange flag.
   (def- lzw-width ((size i64) (early i64)) -> i64
     (let ((t1 (fx+ size early)))
@@ -372,23 +368,52 @@
                (word (fx+ (fx+ (fxshl b0 16) (fxshl b1 8)) b2)))
           (fxand (fxshr word (fx- 24 (fx+ (fxand bp 7) w))) (fx- (fxshl 1 w) 1))))))
 
-  ;; LZW decode loop over codes; prev is the previous entry ("" right after a clear, which empties the table).
-  (def- lzw-loop ((s str) (bp i64) (tb (map i64 str)) (size i64) (prev str) (early i64) (sb !strbuf) (max-out i64))
-    -> (r/Result str str)
+  ;; First byte of an LZW code: the byte itself below 256, or the cached first byte in tab[2*code].
+  (def- lzw-first ((tab &i32-vec) (c i64)) -> i64
+    (if (fx< c 256) c (fxand (fxshr (i32-vec-ref tab (fxshl c 1)) 8) 255)))
+
+  ;; Byte length of an LZW code: 1 below 256, or the cached length in tab[2*code + 1].
+  (def- lzw-clen ((tab &i32-vec) (c i64)) -> i64
+    (if (fx< c 256) 1 (i32-vec-ref tab (fx+ (fxshl c 1) 1))))
+
+  ;; Walks prefix links from code backwards into rev[pos..cur-len) in O(cur-len) time.
+  (def- lzw-fill-rev ((tab &i32-vec) (c i64) (pos i64) (rev !u8-vec)) -> !u8-vec
+    (if (fx< c 256)
+      (u8-vec-set rev pos c)
+      (let ((word (i32-vec-ref tab (fxshl c 1))))
+        (lzw-fill-rev tab (fxshr word 16) (fx- pos 1) (u8-vec-set rev pos (fxand word 255))))))
+
+  ;; Appends rev[i..n) into sb in forward order.
+  (def- lzw-push-rev ((rev &u8-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb (lzw-push-rev rev (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref rev i)))))
+
+  ;; LZW decode loop using flat 32 KiB tab (prefix<<16|first<<8|suffix, len) and 4 KiB scratch rev buffer.
+  ;; prev is the previous code (-1 right after a clear, which resets size to 258 without reallocating).
+  (def- lzw-loop ((s str) (bp i64) (tab !i32-vec) (rev !u8-vec) (size i64) (prev i64) (early i64)
+                  (sb !strbuf) (max-out i64)) -> (r/Result str str)
     (let* ((w (lzw-width size early)) (code (lzw-code s bp w)))
       (cond
         ((or (fx< code 0) (fx= code 257)) (r/Ok (strbuf-to-str sb)))
-        ((fx= code 256) (lzw-loop s (fx+ bp w) (map) 258 "" early sb max-out))
-        (t (let ((cur (cond ((fx< code size) (lzw-entry tb code))
-                            ((and (fx= code size) (fx> (len prev) 0)) (cat prev (sub prev 0 1)))
-                            (t ""))))
-             (cond
-               ((fx= (len cur) 0) (r/Err "pdf: invalid LZW code"))
-               ((fx> (fx+ (strbuf-len sb) (len cur)) max-out) (r/Err (too-big)))
-               ((and (fx> (len prev) 0) (fx< size 4096))
-                (lzw-loop s (fx+ bp w) (put tb size (cat prev (sub cur 0 1))) (fx+ size 1) cur early (strbuf-push-str! sb cur)
-                          max-out))
-               (t (lzw-loop s (fx+ bp w) tb size cur early (strbuf-push-str! sb cur) max-out))))))))
+        ((fx= code 256) (lzw-loop s (fx+ bp w) tab rev 258 -1 early sb max-out))
+        ((or (fx> code size) (and (fx= code size) (fx< prev 0))) (r/Err "pdf: invalid LZW code"))
+        (t
+         (let* ((kw? (fx= code size))
+                (cur-first (if kw? (lzw-first tab prev) (lzw-first tab code)))
+                (cur-len (if kw? (fx+ (lzw-clen tab prev) 1) (lzw-clen tab code))))
+           (if (fx> (fx+ (strbuf-len sb) cur-len) max-out)
+             (r/Err (too-big))
+             (let* ((ins? (and (fx>= prev 0) (fx< size 4096)))
+                    (pf (if ins? (lzw-first tab prev) 0))
+                    (pl (if ins? (lzw-clen tab prev) 0))
+                    (slot (fxshl size 1))
+                    (word (fxor (fxshl prev 16) (fxor (fxshl pf 8) cur-first)))
+                    ((tab1 !i32-vec) (if ins? (i32-vec-set (i32-vec-set tab slot word) (fx+ slot 1) (fx+ pl 1)) tab))
+                    (next-size (if ins? (fx+ size 1) size)))
+               (if (fx< code 256)
+                 (lzw-loop s (fx+ bp w) tab1 rev next-size code early (strbuf-push-byte! sb code) max-out)
+                 (let* (((rev1 !u8-vec) (lzw-fill-rev tab1 code (fx- cur-len 1) rev))
+                        ((sb1 !strbuf) (lzw-push-rev rev1 0 cur-len sb)))
+                   (lzw-loop s (fx+ bp w) tab1 rev1 next-size code early sb1 max-out))))))))))
 
   ;; Decodes LZWDecode data within max-out bytes; early is the /EarlyChange flag (strictly 0 or 1 per ISO 32000-1).
   (def lzw-decode ((s str) (early i64) (max-out i64)) -> (r/Result str str)
@@ -396,7 +421,8 @@
       (cond
         ((fx< cap 0) (r/Err (too-big)))
         ((not (or (fx= early 0) (fx= early 1))) (r/Err "pdf: invalid LZW EarlyChange"))
-        (t (lzw-loop s 0 (map) 258 "" early (strbuf-new (cap-len (fx+ (fx* (len s) 2) 16) cap)) cap)))))
+        (t (lzw-loop s 0 (i32-vec-make 8192 0) (u8-vec-make 4096 0) 258 -1 early
+                     (strbuf-new (cap-len (fx+ (fx* (len s) 2) 16) cap)) cap)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Filter chains

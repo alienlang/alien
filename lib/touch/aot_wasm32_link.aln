@@ -114,82 +114,94 @@
             (scan-calls s (cdr call) (cons (cons i (car call)) acc)))
           (scan-calls s (next-op s op (fx+ i 1)) acc)))))
 
-  ;; Build the call-site table in module-local function order.
-  (def- index-bodies ((bs (list str)) (acc (vec (list (pair i64 i64))))) -> (vec (list (pair i64 i64)))
-    (if (null bs)
+  ;; Build the call-site table in module-local function order using a preallocated !vec.
+  (def- index-bodies ((bs (list str)) (i i64) (acc (!vec (list (pair i64 i64))))) -> (vec (list (pair i64 i64)))
+    (if (or (null bs) (fx>= i (len acc)))
       acc
       (let ((s (car bs)))
         (if (fx<= (len s) 0)
-          (index-bodies (cdr bs) (vec-push acc nil))
+          (index-bodies (cdr bs) (fx+ i 1) acc)
           (let ((decls (read-u s (skip-leb s 0) 0 0)))
-            (index-bodies (cdr bs) (vec-push acc (scan-calls s (skip-locals s (car decls) (cdr decls)) nil))))))))
+            (index-bodies (cdr bs) (fx+ i 1)
+                          (put acc i (scan-calls s (skip-locals s (car decls) (cdr decls)) nil))))))))
 
-  ;; Traverse a worklist of direct calls, including recursive cycles only once and skipping out-of-range targets.
+  ;; Traverse a worklist of direct calls over a dense !u8-vec, skipping cycles and out-of-range targets.
   (def- mark-live ((todo (list i64)) (edges (vec (list (pair i64 i64))))
-                   (nimp i64) (seen (map i64 bool))) -> (map i64 bool)
+                   (nimp i64) (seen !u8-vec)) -> u8-vec
     (if (null todo)
       seen
       (let ((i (car todo)))
         (cond
-          ((or (fx< i 0) (fx>= i (fx+ nimp (len edges))) (has seen i))
+          ((or (fx< i 0) (fx>= i (u8-vec-len seen)) (not (fx= (u8-vec-ref seen i) 0)))
            (mark-live (cdr todo) edges nimp seen))
           (t
-           (mark-live (if (< i nimp) (cdr todo) (add-targets (at edges (fx- i nimp)) (cdr todo)))
-                      edges nimp (put seen i t)))))))
+           (mark-live (if (fx< i nimp) (cdr todo) (add-targets (at edges (fx- i nimp)) (cdr todo)))
+                      edges nimp (u8-vec-set seen i 1)))))))
 
   ;; Queue the targets of a newly reached function.
   (def- add-targets ((sites (list (pair i64 i64))) (todo (list i64))) -> (list i64)
     (if (null sites) todo (add-targets (cdr sites) (cons (cdr (car sites)) todo))))
 
-  ;; Keep original ordering for deterministic, dense function indices.
-  (def- assign-ids ((i i64) (end i64) (next i64) (live (map i64 bool)) (ids (map i64 i64))) -> (map i64 i64)
+  ;; Assign deterministic dense function indices into a flat !i64-vec (-1 = dead).
+  (def- assign-ids ((i i64) (end i64) (next i64) (live u8-vec) (ids !i64-vec)) -> i64-vec
     (cond
-      ((= i end) ids)
-      ((has live i) (assign-ids (fx+ i 1) end (fx+ next 1) live (put ids i next)))
+      ((fx>= i end) ids)
+      ((not (fx= (u8-vec-ref live i) 0))
+       (assign-ids (fx+ i 1) end (fx+ next 1) live (i64-vec-set ids i next)))
       (t (assign-ids (fx+ i 1) end next live ids))))
 
   ;; Unassigned u32 sentinel so out-of-range ids never truncate modulo 2^32 onto live function 0.
   (def- dead-id () -> i64 4294967295)
 
+  ;; Look up a remapped dense function id in ids, returning dead-id for dead or out-of-range indices.
+  (def- lookup-id ((ids i64-vec) (k i64)) -> i64
+    (if (and (fx>= k 0) (fx< k (i64-vec-len ids)))
+      (let ((v (i64-vec-ref ids k))) (if (fx>= v 0) v (dead-id)))
+      (dead-id)))
+
+  ;; True iff function index i is assigned a live compacted slot in ids.
+  (def- live-id? ((ids i64-vec) (i i64)) -> bool
+    (and (fx>= i 0) (fx< i (i64-vec-len ids)) (fx>= (i64-vec-ref ids i) 0)))
+
   ;; Replace each function-index immediate; never rewrite a different immediate.
-  (def- relocate ((s str) (sites (list (pair i64 i64))) (i i64) (ids (map i64 i64)) (buf !strbuf)) -> str
+  (def- relocate ((s str) (sites (list (pair i64 i64))) (i i64) (ids i64-vec) (buf !strbuf)) -> str
     (let ((slen (len s)))
       (if (null sites)
-        (strbuf-to-str (if (fx< i slen) (strbuf-push-str! buf (sub s i slen)) buf))
+        (strbuf-to-str (if (fx< i slen) (strbuf-push-slice! buf s i slen) buf))
         (let* ((off0 (fx+ 1 (car (car sites))))
                (off (if (fx> off0 slen) slen off0))
-               (tgt (cdr (car sites)))
-               (nid (if (has ids tgt) (get ids tgt) (dead-id)))
-               ((b !strbuf) (if (fx< i off) (strbuf-push-str! buf (sub s i off)) buf)))
+               (nid (lookup-id ids (cdr (car sites))))
+               ((b !strbuf) (if (fx< i off) (strbuf-push-slice! buf s i off) buf)))
           (relocate s (cdr sites) (skip-leb s off) ids (we/sb-u32! b nid))))))
 
   ;; Select and relocate bodies, updating the length LEB after call compaction.
   (def- pick-bodies ((bs (list str)) (i i64) (nimp i64) (edges (vec (list (pair i64 i64))))
-                     (ids (map i64 i64)) (acc (list str))) -> (list str)
+                     (ids i64-vec) (acc (list str))) -> (list str)
     (cond
       ((null bs) (reverse acc))
-      ((not (has ids i)) (pick-bodies (cdr bs) (fx+ i 1) nimp edges ids acc))
+      ((not (live-id? ids i)) (pick-bodies (cdr bs) (fx+ i 1) nimp edges ids acc))
       (t (let* ((s (car bs))
                 (b (relocate s (at edges (fx- i nimp)) (skip-leb s 0) ids (strbuf-new (len s)))))
            (pick-bodies (cdr bs) (fx+ i 1) nimp edges ids (cons (cat (we/u32-leb (len b)) b) acc))))))
 
   ;; Filter a section whose entries are indexed by function ID.
-  (def- pick-entries ((xs (list str)) (i i64) (ids (map i64 i64)) (acc (list str))) -> (list str)
+  (def- pick-entries ((xs (list str)) (i i64) (ids i64-vec) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc)
-      (pick-entries (cdr xs) (fx+ i 1) ids (if (has ids i) (cons (car xs) acc) acc))))
+      (pick-entries (cdr xs) (fx+ i 1) ids (if (live-id? ids i) (cons (car xs) acc) acc))))
 
   ;; Translate all exported roots to the compact index space, mapping unassigned ids to dead-id.
-  (def- remap-exports ((xs (list i64)) (ids (map i64 i64)) (acc (list i64))) -> (list i64)
+  (def- remap-exports ((xs (list i64)) (ids i64-vec) (acc (list i64))) -> (list i64)
     (if (null xs)
       (reverse acc)
-      (let ((k (car xs)))
-        (remap-exports (cdr xs) ids (cons (if (has ids k) (get ids k) (dead-id)) acc)))))
+      (remap-exports (cdr xs) ids (cons (lookup-id ids (car xs)) acc))))
 
   ;; Strip unused defined and imported functions without changing external ABI.
   (def link-fns ((imps (list str)) (types (list str)) (bodies (list str)) (roots (list i64))) -> WasmLink
     (let* ((nimp (len imps))
-           (edges (index-bodies bodies (vec)))
-           (live (mark-live roots edges nimp (map)))
-           (ids (assign-ids 0 (fx+ nimp (len bodies)) 0 live (map))))
+           (nb (len bodies))
+           (total (fx+ nimp nb))
+           (edges (index-bodies bodies 0 (vec-make nb nil)))
+           (live (mark-live roots edges nimp (u8-vec-make total 0)))
+           (ids (assign-ids 0 total 0 live (i64-vec-make total -1))))
       (make-wasmlink (pick-entries imps 0 ids nil) (pick-entries types nimp ids nil)
-                      (pick-bodies bodies nimp nimp edges ids nil) (remap-exports roots ids nil)))))
+                     (pick-bodies bodies nimp nimp edges ids nil) (remap-exports roots ids nil)))))

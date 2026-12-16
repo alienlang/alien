@@ -123,7 +123,7 @@
        (let* ((g1 (purge-expired-grants (map-keys grants) now-u grants))
               (max-grants (if (fx> max-global 288230376151711743) 1152921504606846975 (fx* max-global 4)))
               (gid (live/attachgrant-id g))
-              (ok (and (not (has g1 gid)) (fx< (len (map-keys g1)) max-grants) (fx<= now-u (live/attachgrant-exp-unix g)))))
+              (ok (and (not (has g1 gid)) (fx< (len g1) max-grants) (fx<= now-u (live/attachgrant-exp-unix g)))))
          (if ok
            (progn
              (send reply (AdmRepBool ref t))

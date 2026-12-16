@@ -1036,33 +1036,43 @@
   (def- expr-callees ((e fe/MirExpr) (acc (list i64))) -> (list i64)
     (expr-callees-work (list e) acc))
 
-  (def- index-mir-fns ((fns (list fe/MirFn)) (i i64) (acc (map i64 fe/MirFn))) -> (map i64 fe/MirFn)
-    (if (null fns) acc (index-mir-fns (cdr fns) (fx+ i 1) (put acc i (car fns)))))
+  ;; Populate a dense flat vector of MirFn entries in O(N) for direct O(1) index lookup.
+  (def- fill-mir-fns ((fns (list fe/MirFn)) (i i64) (v (!vec fe/MirFn))) -> (vec fe/MirFn)
+    (if (null fns) v (fill-mir-fns (cdr fns) (fx+ i 1) (put v i (car fns)))))
 
-  (def- live-mir-dfs ((todo (list i64)) (fmap (map i64 fe/MirFn)) (seen (map i64 bool))) -> (map i64 bool)
+  ;; Mark all MirFn indices reachable from entry roots over a flat !u8-vec visited table.
+  (def- live-mir-dfs ((todo (list i64)) (fvec (vec fe/MirFn)) (seen !u8-vec)) -> u8-vec
     (if (null todo)
       seen
       (let ((id (car todo)))
-        (if (or (has seen id) (not (has fmap id)))
-          (live-mir-dfs (cdr todo) fmap seen)
-          (live-mir-dfs (expr-callees (fe/mirfn-body (get fmap id)) (cdr todo)) fmap (put seen id t))))))
+        (if (or (fx< id 0) (fx>= id (len fvec)) (not (fx= (u8-vec-ref seen id) 0)))
+          (live-mir-dfs (cdr todo) fvec seen)
+          (live-mir-dfs (expr-callees (fe/mirfn-body (at fvec id)) (cdr todo))
+                        fvec (u8-vec-set seen id 1))))))
 
-  (def- reachable-mir-fns ((m fe/MirMod)) -> (map i64 bool)
-    (let* ((fmap (index-mir-fns (fe/mirmod-fns m) 0 (map)))
-           (rrow (fe/mirmod-entry-render-row m))
-           (roots (list (fe/mirmod-entry-init m) (fe/mirmod-entry-update m) (fe/mirmod-entry-view m)))
-           (roots1 (if (= rrow 65535) roots (cons rrow roots))))
-      (live-mir-dfs roots1 fmap (map))))
+  ;; Compute the dense 0..N-1 reachability table for MirMod functions from all entry roots.
+  (def- reachable-mir-fns ((m fe/MirMod)) -> u8-vec
+    (let ((fns (fe/mirmod-fns m)))
+      (if (null fns)
+        (u8-vec-make 0 0)
+        (let* ((n (len fns))
+               (fvec (fill-mir-fns (cdr fns) 1 (vec-make n (car fns))))
+               (rrow (fe/mirmod-entry-render-row m))
+               (roots (list (fe/mirmod-entry-init m) (fe/mirmod-entry-update m) (fe/mirmod-entry-view m)))
+               (roots1 (if (= rrow 65535) roots (cons rrow roots))))
+          (live-mir-dfs roots1 fvec (u8-vec-make n 0))))))
 
+  ;; Emit minimal stub body for unreachable functions before link-time stripping.
   (def- dead-stub-body () -> str
     (wrap-code-body (we/u32-leb 0)
                     (cat (bytes-byte (we/OP-I64-CONST)) (we/s64-leb 1) (bytes-byte (we/OP-END)))))
 
-  (def- compile-all-fns ((fns (list fe/MirFn)) (idx i64) (live (map i64 bool))
+  ;; Lower each live MirFn to Wasm bytecode while substituting dead stubs for unreachable indices.
+  (def- compile-all-fns ((fns (list fe/MirFn)) (idx i64) (live u8-vec)
                          (wp WPool) (acc (list str))) -> (res/Result (pair (list str) WPool) (pair i64 str))
     (cond
       ((null fns) (res/Ok (cons (reverse acc) wp)))
-      ((not (has live idx))
+      ((or (fx< idx 0) (fx>= idx (u8-vec-len live)) (fx= (u8-vec-ref live idx) 0))
        (compile-all-fns (cdr fns) (fx+ idx 1) live wp (cons (dead-stub-body) acc)))
       (t
        (match (compile-one-fn (car fns) wp)

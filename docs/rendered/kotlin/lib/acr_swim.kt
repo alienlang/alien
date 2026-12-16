@@ -496,7 +496,7 @@ object AcrSwim {
         val m2 = (st.members + (myId to selfMb))
         val st2 = withIncMembers(st, newInc, m2)
         val refuteRumor = SwimRumor(myId, st.me, "alive", newInc)
-        val rng2 = gossipToPeers(st2, listOf(refuteRumor), stateCrdtWire(st2), 1L + mapKeys(m2).size)
+        val rng2 = gossipToPeers(st2, listOf(refuteRumor), stateCrdtWire(st2), 1L + m2.size)
         return withRng(st2, rng2)
     }
 
@@ -664,7 +664,7 @@ object AcrSwim {
     private fun retireDead(st: SwimState, now: Long): SwimState {
         val m = st.members
         val m2 = capDead(dropExpiredDead(mapKeys(m), m, st.id, now, swimDeadRetentionNs(st.cfg)))
-        if (mapKeys(m2).size == mapKeys(m).size) {
+        if (m2.size == m.size) {
             return st
         } else {
             return withMembers(st, m2)

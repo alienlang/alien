@@ -529,14 +529,6 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
     return AlMap{};
   } else { (void)m; (void)k; return AlMap{}; }
 }
-template <typename M> inline auto al_map_keys(const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
-}
 inline AlVal al_recv() { return nullptr; }
 inline AlVal al_recv_timeout(const AlVal&) { return nullptr; }
 inline AlVal al_quasiquote(AlVal x) { return x; }
@@ -3628,7 +3620,7 @@ template <typename M = AlVal>
 // local
 // effects: (!io !actors)
 [[nodiscard]] bool conn_drain(q::Quicconn c, std::unordered_map<AlPid<H3WkCmd>, int64_t> active, int64_t deadline, H3Budget bud) {
-  if ((al_len(al_map_keys(active)) == int64_t{0}) || (al_sys_time_ns() >= deadline)) {
+  if ((al_len(active) == int64_t{0}) || (al_sys_time_ns() >= deadline)) {
     return al_truthy(q::quic_close(c, int64_t{256}, "server shutdown"));
   } else {
     const auto xar_msg = al_recv_timeout(int64_t{50}); // recv-match

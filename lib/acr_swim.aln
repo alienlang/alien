@@ -397,7 +397,7 @@
            (st2 (with-inc-members st new-inc m2))
            (refute-rumor (make-swimrumor my-id (swimstate-me st) 'alive new-inc))
            (rng2 (gossip-to-peers st2 (list refute-rumor) (state-crdt-wire st2)
-                                  (fx+ 1 (len (map-keys m2))))))
+                                  (fx+ 1 (len m2)))))
       (with-rng st2 rng2)))
 
   ;; Merge one incoming SwimRumor into SwimState. Out-of-range incarnations and unknown statuses are
@@ -529,7 +529,7 @@
     (let* ((m (swimstate-members st))
            (m2 (cap-dead (drop-expired-dead (map-keys m) m (swimstate-id st) now
                                             (swim-dead-retention-ns (swimstate-cfg st))))))
-      (if (fx= (len (map-keys m2)) (len (map-keys m))) st (with-members st m2))))
+      (if (fx= (len m2) (len m)) st (with-members st m2))))
 
   ;; Keep only relays whose deadline has not passed.
   (def- live-relays ((rs (list SwimRelay)) (now i64) (acc (list SwimRelay))) -> (list SwimRelay)

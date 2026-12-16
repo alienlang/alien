@@ -2390,7 +2390,7 @@ enum AcrH3 {
     /// being answered so uploads already in flight can complete during the drain.
     // !caps: (!io !actors)
     private static func connDrain(_ c: Q.Quicconn, _ active: [Any /* pid<H3WkCmd> */: Int64], _ deadline: Int64, _ bud: H3Budget) -> Bool {
-        if (Int64(mapKeys(active).count) == 0 || sysTimeNs() >= deadline) {
+        if (Int64(active.count) == 0 || sysTimeNs() >= deadline) {
             return Q.quicClose(c, 256, "server shutdown")
         } else {
             let __msg = alRecvTimeout(50) // recv-match
