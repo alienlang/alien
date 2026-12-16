@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 196 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 210 fns, 0 structs | 14 effectful]
 // effects: spawn=1
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -1083,12 +1083,46 @@ pub fn xae_b_bytes_aes128_ccm_star_open(args: Val, genv: Val) -> Val {
     bytes_aes128_ccm_star_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
 }
 
+/// Builtin handler for RFC 8452 bytes-aes256-gcm-siv-seal(key, nonce, aad, pt).
+pub fn xae_b_bytes_aes256_gcm_siv_seal(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        xae_raise("bytes-aes256-gcm-siv-seal expects 4 arguments");
+    }
+    bytes_aes256_gcm_siv_seal(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+/// Builtin handler for RFC 8452 bytes-aes256-gcm-siv-open(key, nonce, aad, ct).
+pub fn xae_b_bytes_aes256_gcm_siv_open(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        xae_raise("bytes-aes256-gcm-siv-open expects 4 arguments");
+    }
+    bytes_aes256_gcm_siv_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
 /// Builtin handler for secret-slot-from-bytes(bytes).
 pub fn xae_b_secret_slot_from_bytes(args: Val, genv: Val) -> Val {
     if (!(args.len() == 1)) {
         xae_raise("secret-slot-from-bytes expects 1 argument");
     }
     secret_slot_from_bytes(nth(0, args))
+}
+
+/// Builtin handler for sys-random-bytes(n) returning n CSPRNG bytes as a string.
+// !caps: !fs-ro
+pub fn xae_b_sys_random_bytes(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 1)) {
+        xae_raise("sys-random-bytes expects 1 argument");
+    }
+    sys_random_bytes(nth(0, args))
+}
+
+/// Builtin handler for secret-slot-random(n) allocating n CSPRNG bytes in an off-heap secret slot.
+// !caps: !fs-ro
+pub fn xae_b_secret_slot_random(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 1)) {
+        xae_raise("secret-slot-random expects 1 argument");
+    }
+    secret_slot_random(nth(0, args))
 }
 
 /// Builtin handler for secret-slot-len(slot).
@@ -1107,12 +1141,92 @@ pub fn xae_b_secret_slot_live_p(args: Val, genv: Val) -> Val {
     secret_slot_live_p(nth(0, args))
 }
 
+/// Builtin handler for secret-slot-slice(slot, off, len).
+pub fn xae_b_secret_slot_slice(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 3)) {
+        xae_raise("secret-slot-slice expects 3 arguments");
+    }
+    secret_slot_slice(nth(0, args), nth(1, args), nth(2, args))
+}
+
+/// Builtin handler for secret-slot-concat(slot1, slot2).
+pub fn xae_b_secret_slot_concat(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 2)) {
+        xae_raise("secret-slot-concat expects 2 arguments");
+    }
+    secret_slot_concat(nth(0, args), nth(1, args))
+}
+
 /// Builtin handler for secret-slot-wipe!(slot).
 pub fn xae_b_secret_slot_wipe(args: Val, genv: Val) -> Val {
     if (!(args.len() == 1)) {
         xae_raise("secret-slot-wipe! expects 1 argument");
     }
     secret_slot_wipe_bang(nth(0, args))
+}
+
+/// Builtin handler for secret-slot-aead-seal(alg, slot, nonce, aad, pt).
+pub fn xae_b_secret_slot_aead_seal(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 5)) {
+        xae_raise("secret-slot-aead-seal expects 5 arguments");
+    }
+    secret_slot_aead_seal(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+}
+
+/// Builtin handler for secret-slot-aead-open(alg, slot, nonce, aad, ct).
+pub fn xae_b_secret_slot_aead_open(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 5)) {
+        xae_raise("secret-slot-aead-open expects 5 arguments");
+    }
+    secret_slot_aead_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+}
+
+/// Builtin handler for secret-slot-tls13-seal(suite, slot, seq, inner-ct, body).
+pub fn xae_b_secret_slot_tls13_seal(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 5)) {
+        xae_raise("secret-slot-tls13-seal expects 5 arguments");
+    }
+    secret_slot_tls13_seal(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+}
+
+/// Builtin handler for secret-slot-tls13-open(suite, slot, seq, rec).
+pub fn xae_b_secret_slot_tls13_open(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        xae_raise("secret-slot-tls13-open expects 4 arguments");
+    }
+    secret_slot_tls13_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+/// Builtin handler for secret-slot-hmac-into(alg, slot, msg).
+pub fn xae_b_secret_slot_hmac_into(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 3)) {
+        xae_raise("secret-slot-hmac-into expects 3 arguments");
+    }
+    secret_slot_hmac_into(nth(0, args), nth(1, args), nth(2, args))
+}
+
+/// Builtin handler for secret-slot-hkdf-expand(alg, slot, info, out-len).
+pub fn xae_b_secret_slot_hkdf_expand(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 4)) {
+        xae_raise("secret-slot-hkdf-expand expects 4 arguments");
+    }
+    secret_slot_hkdf_expand(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+/// Builtin handler for secret-slot-hkdf-iv12(alg, slot, info).
+pub fn xae_b_secret_slot_hkdf_iv12(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 3)) {
+        xae_raise("secret-slot-hkdf-iv12 expects 3 arguments");
+    }
+    secret_slot_hkdf_iv12(nth(0, args), nth(1, args), nth(2, args))
+}
+
+/// Builtin handler for secret-slot-ct-eq(slot1, slot2).
+pub fn xae_b_secret_slot_ct_eq(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 2)) {
+        xae_raise("secret-slot-ct-eq expects 2 arguments");
+    }
+    secret_slot_ct_eq(nth(0, args), nth(1, args))
 }
 
 /// Builtin handler for secret-slot-aes128-ecb(slot, blk16).

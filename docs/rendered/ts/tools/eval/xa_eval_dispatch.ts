@@ -975,6 +975,14 @@ export function xaeDispatchPure1(bname: unknown, argVals: unknown, genv: unknown
     {
       return xaeBBytesAes128CcmStarOpen(argVals, genv);
     }
+    case sym("bytes-aes256-gcm-siv-seal"):
+    {
+      return xaeBBytesAes256GcmSivSeal(argVals, genv);
+    }
+    case sym("bytes-aes256-gcm-siv-open"):
+    {
+      return xaeBBytesAes256GcmSivOpen(argVals, genv);
+    }
     case sym("secret-slot-from-bytes"):
     {
       return xaeBSecretSlotFromBytes(argVals, genv);
@@ -987,9 +995,45 @@ export function xaeDispatchPure1(bname: unknown, argVals: unknown, genv: unknown
     {
       return xaeBSecretSlotLiveP(argVals, genv);
     }
+    case sym("secret-slot-slice"):
+    {
+      return xaeBSecretSlotSlice(argVals, genv);
+    }
+    case sym("secret-slot-concat"):
+    {
+      return xaeBSecretSlotConcat(argVals, genv);
+    }
     case sym("secret-slot-wipe!"):
     {
       return xaeBSecretSlotWipe(argVals, genv);
+    }
+    case sym("secret-slot-aead-seal"):
+    {
+      return xaeBSecretSlotAeadSeal(argVals, genv);
+    }
+    case sym("secret-slot-aead-open"):
+    {
+      return xaeBSecretSlotAeadOpen(argVals, genv);
+    }
+    case sym("secret-slot-tls13-seal"):
+    {
+      return xaeBSecretSlotTls13Seal(argVals, genv);
+    }
+    case sym("secret-slot-tls13-open"):
+    {
+      return xaeBSecretSlotTls13Open(argVals, genv);
+    }
+    case sym("secret-slot-hmac-into"):
+    {
+      return xaeBSecretSlotHmacInto(argVals, genv);
+    }
+    case sym("secret-slot-hkdf-expand"):
+    {
+      return xaeBSecretSlotHkdfExpand(argVals, genv);
+    }
+    case sym("secret-slot-hkdf-iv12"):
+    {
+      return xaeBSecretSlotHkdfIv12(argVals, genv);
     }
     case sym("secret-slot-aes128-ecb"):
     {
@@ -1014,6 +1058,10 @@ export function xaeDispatchPure1(bname: unknown, argVals: unknown, genv: unknown
     case sym("secret-slot-aes128-hp-mask5"):
     {
       return xaeBSecretSlotAes128HpMask5(argVals, genv);
+    }
+    case sym("secret-slot-ct-eq"):
+    {
+      return xaeBSecretSlotCtEq(argVals, genv);
     }
     case sym("char-code"):
     {
@@ -1328,6 +1376,14 @@ export function xaeDispatchLeaf(bname: unknown, argVals: unknown, genv: unknown)
     {
       return [xaeBProcWait(argVals, genv), genv];
     }
+    case sym("sys-random-bytes"):
+    {
+      return [xaeBSysRandomBytes(argVals, genv), genv];
+    }
+    case sym("secret-slot-random"):
+    {
+      return [xaeBSecretSlotRandom(argVals, genv), genv];
+    }
     default:
     {
       return [xaeDispatchPure1(bname, argVals, genv), genv];
@@ -1585,16 +1641,30 @@ function xaeDispatchBuiltinGo(bname: unknown, argVals: unknown, genv: unknown): 
     case sym("bytes-hmac-sha384-mac"):
     case sym("bytes-aes128-ccm-star-seal"):
     case sym("bytes-aes128-ccm-star-open"):
+    case sym("bytes-aes256-gcm-siv-seal"):
+    case sym("bytes-aes256-gcm-siv-open"):
+    case sym("sys-random-bytes"):
     case sym("secret-slot-from-bytes"):
+    case sym("secret-slot-random"):
     case sym("secret-slot-len"):
     case sym("secret-slot-live-p"):
+    case sym("secret-slot-slice"):
+    case sym("secret-slot-concat"):
     case sym("secret-slot-wipe!"):
+    case sym("secret-slot-aead-seal"):
+    case sym("secret-slot-aead-open"):
+    case sym("secret-slot-tls13-seal"):
+    case sym("secret-slot-tls13-open"):
+    case sym("secret-slot-hmac-into"):
+    case sym("secret-slot-hkdf-expand"):
+    case sym("secret-slot-hkdf-iv12"):
     case sym("secret-slot-aes128-ecb"):
     case sym("secret-slot-aes256-ecb"):
     case sym("secret-slot-aes128-ecb-into"):
     case sym("secret-slot-aes256-ecb-into"):
     case sym("secret-slot-aes128-ecb-u64"):
     case sym("secret-slot-aes128-hp-mask5"):
+    case sym("secret-slot-ct-eq"):
     {
       if ((xaeGenvTryDepth(genv) > 0n)) {
         return xaeDispatchLeaf(bname, argVals, genv);
@@ -1627,16 +1697,28 @@ export function xaeLazyPureBiP(sym_2: string): boolean {
     case sym("bytes-hmac-sha384-mac"):
     case sym("bytes-aes128-ccm-star-seal"):
     case sym("bytes-aes128-ccm-star-open"):
+    case sym("bytes-aes256-gcm-siv-seal"):
+    case sym("bytes-aes256-gcm-siv-open"):
     case sym("secret-slot-from-bytes"):
     case sym("secret-slot-len"):
     case sym("secret-slot-live-p"):
+    case sym("secret-slot-slice"):
+    case sym("secret-slot-concat"):
     case sym("secret-slot-wipe!"):
+    case sym("secret-slot-aead-seal"):
+    case sym("secret-slot-aead-open"):
+    case sym("secret-slot-tls13-seal"):
+    case sym("secret-slot-tls13-open"):
+    case sym("secret-slot-hmac-into"):
+    case sym("secret-slot-hkdf-expand"):
+    case sym("secret-slot-hkdf-iv12"):
     case sym("secret-slot-aes128-ecb"):
     case sym("secret-slot-aes256-ecb"):
     case sym("secret-slot-aes128-ecb-into"):
     case sym("secret-slot-aes256-ecb-into"):
     case sym("secret-slot-aes128-ecb-u64"):
     case sym("secret-slot-aes128-hp-mask5"):
+    case sym("secret-slot-ct-eq"):
     {
       return true;
     }

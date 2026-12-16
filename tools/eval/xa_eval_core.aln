@@ -413,7 +413,7 @@
           ((eq sym '|nil|) nil)
           ((xae-lazy-pure-bi-p sym) (xae-make-builtin sym))
           ((and (not (and (pairp (at genv 7)) (eq (car (at genv 7)) 'pure-env)))
-                (xae-lazy-ffi-bi-p sym))
+                (or (xae-lazy-ffi-bi-p sym) (eq sym 'secret-slot-random) (eq sym 'sys-random-bytes)))
            (xae-make-builtin sym))
           (t
            (let ((spec (xae-xat-spec-lookup sym genv)))

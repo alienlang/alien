@@ -623,7 +623,8 @@ xae_bi_cap_name(Nm) ->
                 (Nm =:= "sys-lstat") orelse
                 (Nm =:= "sys-readlink") orelse
                 (Nm =:= "sys-getcwd") orelse
-                (Nm =:= "sys-random-bytes")) of
+                (Nm =:= "sys-random-bytes") orelse
+                (Nm =:= "secret-slot-random")) of
                 true -> "fs-ro";
                 false -> case ((Nm =:= "write-file") orelse
                     (Nm =:= "append-file") orelse
@@ -679,10 +680,11 @@ xae_bi_cap_name_2(Nm) ->
                 (Nm =:= "sys-fd-read-exact-ptr") orelse
                 (Nm =:= "sys-fd-write-ptr")) of
                 true -> "io+ffi";
-                false -> case (al_truthy(xae_str_pfx_p(Nm, "ffi-")) andalso
-                    (not (Nm =:= "ffi-null-ptr")) andalso
-                    (not (Nm =:= "ffi-ptr-null?")) andalso
-                    (not (Nm =:= "ffi-callback"))) of
+                false -> case ((Nm =:= "secret-slot-from-ffi") orelse
+                    (al_truthy(xae_str_pfx_p(Nm, "ffi-")) andalso
+                        (not (Nm =:= "ffi-null-ptr")) andalso
+                        (not (Nm =:= "ffi-ptr-null?")) andalso
+                        (not (Nm =:= "ffi-callback")))) of
                     true -> "ffi";
                     false -> case ((Nm =:= "fd-pread") orelse
                         (Nm =:= "fd-pread-u8") orelse
