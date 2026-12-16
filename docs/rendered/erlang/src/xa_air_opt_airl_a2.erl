@@ -958,73 +958,32 @@ xa_air_opt_l_cfg_dce(Fn) ->
 %% Every folded predicate becomes a compile-time b1 constant without extending any SSA live range (MIR Rule R1).
 %% True for FFI runtime calls that enforce the Tier-1 `sandbox == 2` trap on entry and never mutate TC[sandbox].
 xa_air_opt_l_sbpos_rt_gated_p(Rtn) ->
-    ((Rtn =:= "rt_ffi_find_json_special") orelse
-        (Rtn =:= "rt_ffi_skip_json_ws") orelse
-        (Rtn =:= "rt_ffi_span_eq") orelse
-        (Rtn =:= "rt_ffi_memeq") orelse
-        (Rtn =:= "rt_ffi_copy_at") orelse
-        (Rtn =:= "rt_ffi_memcpy") orelse
-        (Rtn =:= "rt_ffi_memset") orelse
-        (Rtn =:= "rt_ffi_read_u8") orelse
-        (Rtn =:= "rt_ffi_write_u8") orelse
-        (Rtn =:= "rt_ffi_read_i64") orelse
-        (Rtn =:= "rt_ffi_read_i64_fx") orelse
-        (Rtn =:= "rt_ffi_write_i64") orelse
-        (Rtn =:= "rt_ffi_read_i32") orelse
-        (Rtn =:= "rt_ffi_read_u32") orelse
-        (Rtn =:= "rt_ffi_write_i32") orelse
-        (Rtn =:= "rt_ffi_read_u32_be") orelse
-        (Rtn =:= "rt_ffi_write_u32_be") orelse
-        (Rtn =:= "rt_ffi_read_u64_be") orelse
-        (Rtn =:= "rt_ffi_write_u64_be") orelse
-        (Rtn =:= "rt_ffi_read_f64") orelse
-        (Rtn =:= "rt_ffi_write_f64") orelse
-        (Rtn =:= "rt_ffi_read_f32") orelse
-        (Rtn =:= "rt_ffi_write_f32") orelse
-        (Rtn =:= "rt_ffi_f64_dot_ptr_u") orelse
-        (Rtn =:= "rt_ffi_parse_f64_to") orelse
-        (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
-        (Rtn =:= "rt_ffi_parse_i64_to") orelse
-        (Rtn =:= "rt_ffi_read_leb128_to") orelse
-        (Rtn =:= "rt_ffi_read_zigzag_to") orelse
-        (Rtn =:= "rt_ffi_read_zigzag_array") orelse
-        (Rtn =:= "rt_ffi_write_leb128") orelse
-        (Rtn =:= "rt_ffi_write_zigzag") orelse
-        (Rtn =:= "rt_ffi_write_zigzag_from") orelse
-        (Rtn =:= "rt_ffi_write_zigzag_array") orelse
-        (Rtn =:= "rt_ffi_write_bytes") orelse
-        (Rtn =:= "rt_ffi_write_i64_dec") orelse
-        (Rtn =:= "rt_ffi_crc32c") orelse
-        (Rtn =:= "rt_ffi_xxh64") orelse
-        (Rtn =:= "rt_ffi_find_byte") orelse
-        (Rtn =:= "rt_ffi_write_i32_vec")).
+    case is_list(Rtn) of
+        true ->
+            case al_truthy(string_eq_at(Rtn, 0, "rt_ffi_")) of
+                true ->
+                    xa_set_has(
+                        Rtn,
+                        " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr_u rt_ffi_parse_f64_to rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
+                    );
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
     case xa_air_opt_l_sbpos_rt_gated_p(Rtn) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            ((Rtn =:= "rt_b_bytes_find_json_special") orelse
-                (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
-                (Rtn =:= "rt_b_bytes_find_byte") orelse
-                (Rtn =:= "rt_b_bytes_find_byte_in") orelse
-                (Rtn =:= "rt_b_bytes_find_html_special") orelse
-                (Rtn =:= "rt_b_bytes_u32_at") orelse
-                (Rtn =:= "rt_b_string_eq_at") orelse
-                (Rtn =:= "rt_b_str_eq") orelse
-                (Rtn =:= "rt_b_char_code_at") orelse
-                (Rtn =:= "rt_add2") orelse
-                (Rtn =:= "rt_sub2") orelse
-                (Rtn =:= "rt_mul2") orelse
-                (Rtn =:= "rt_add2_fold") orelse
-                (Rtn =:= "rt_sub2_fold") orelse
-                (Rtn =:= "rt_mul2_fold") orelse
-                (Rtn =:= "rt_b_lt") orelse
-                (Rtn =:= "rt_b_le") orelse
-                (Rtn =:= "rt_b_gt") orelse
-                (Rtn =:= "rt_b_ge") orelse
-                (Rtn =:= "rt_b_eq") orelse
-                (Rtn =:= "rt_f64_unbox"))
+            case is_list(Rtn) of
+                true ->
+                    xa_set_has(
+                        Rtn,
+                        " rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_bytes_u32_at rt_b_string_eq_at rt_b_str_eq rt_b_char_code_at rt_add2 rt_sub2 rt_mul2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_b_lt rt_b_le rt_b_gt rt_b_ge rt_b_eq rt_f64_unbox "
+                    );
+                false -> nil
+            end
     end.
 
 %% Allowlist of non-call AIR-L/AIR-H instructions that cannot mutate TC[sandbox] (all stores/calls clear by default).
@@ -1271,31 +1230,12 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
                         (Rtn =:= "rt_ffi_read_zigzag_array")) of
                         true -> M1_2 = al_put(NzM, P1, true),
                         xa_air_opt_l_sbpos_maybe_put(M1_2, xa_air_opt_l_sbpos_nth_var_name(Args, 4));
-                        false -> case ((Rtn =:= "rt_ffi_read_u8") orelse
-                            (Rtn =:= "rt_ffi_write_u8") orelse
-                            (Rtn =:= "rt_ffi_read_i64") orelse
-                            (Rtn =:= "rt_ffi_read_i64_fx") orelse
-                            (Rtn =:= "rt_ffi_write_i64") orelse
-                            (Rtn =:= "rt_ffi_read_i32") orelse
-                            (Rtn =:= "rt_ffi_read_u32") orelse
-                            (Rtn =:= "rt_ffi_write_i32") orelse
-                            (Rtn =:= "rt_ffi_read_u32_be") orelse
-                            (Rtn =:= "rt_ffi_write_u32_be") orelse
-                            (Rtn =:= "rt_ffi_read_u64_be") orelse
-                            (Rtn =:= "rt_ffi_write_u64_be") orelse
-                            (Rtn =:= "rt_ffi_read_f64") orelse
-                            (Rtn =:= "rt_ffi_write_f64") orelse
-                            (Rtn =:= "rt_ffi_read_f32") orelse
-                            (Rtn =:= "rt_ffi_write_f32") orelse
-                            (Rtn =:= "rt_ffi_write_leb128") orelse
-                            (Rtn =:= "rt_ffi_write_zigzag") orelse
-                            (Rtn =:= "rt_ffi_write_bytes") orelse
-                            (Rtn =:= "rt_ffi_write_i64_dec") orelse
-                            (Rtn =:= "rt_ffi_crc32c") orelse
-                            (Rtn =:= "rt_ffi_xxh64") orelse
-                            (Rtn =:= "rt_ffi_find_byte") orelse
-                            (Rtn =:= "rt_ffi_write_i32_vec") orelse
-                            (Rtn =:= "rt_ffi_ptr_add")) of
+                        false -> case (is_list(Rtn) andalso
+                            al_truthy(string_eq_at(Rtn, 0, "rt_ffi_")) andalso
+                            al_truthy(xa_set_has(
+                                Rtn,
+                                " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
+                            ))) of
                             true -> al_put(NzM, P1, true);
                             false -> NzM
                         end
@@ -1307,28 +1247,18 @@ xa_air_opt_l_sbpos_rt_nz_args(Rtn, Args, ZeroM, NzM) ->
 
 %% True when a `call.rt` target is verified to return a tagged fixnum on every normal-return path.
 xa_air_opt_l_sbpos_rt_fix_ret_p(Rtn) ->
-    ((Rtn =:= "rt_ffi_read_u8") orelse
-        (Rtn =:= "rt_ffi_read_i64_fx") orelse
-        (Rtn =:= "rt_ffi_read_i32") orelse
-        (Rtn =:= "rt_ffi_read_u32") orelse
-        (Rtn =:= "rt_ffi_read_u32_be") orelse
-        (Rtn =:= "rt_ffi_scan_copy_json_str") orelse
-        (Rtn =:= "rt_ffi_parse_i64_to") orelse
-        (Rtn =:= "rt_ffi_parse_f64_to") orelse
-        (Rtn =:= "rt_ffi_read_leb128_to") orelse
-        (Rtn =:= "rt_ffi_read_zigzag_to") orelse
-        (Rtn =:= "rt_ffi_read_zigzag_array") orelse
-        (Rtn =:= "rt_ffi_write_leb128") orelse
-        (Rtn =:= "rt_ffi_write_zigzag") orelse
-        (Rtn =:= "rt_ffi_write_zigzag_from") orelse
-        (Rtn =:= "rt_ffi_write_zigzag_array") orelse
-        (Rtn =:= "rt_ffi_write_bytes") orelse
-        (Rtn =:= "rt_ffi_write_i64_dec") orelse
-        (Rtn =:= "rt_ffi_crc32c") orelse
-        (Rtn =:= "rt_ffi_find_byte") orelse
-        (Rtn =:= "rt_ffi_write_i32_vec") orelse
-        (Rtn =:= "rt_ffi_find_json_special") orelse
-        (Rtn =:= "rt_ffi_skip_json_ws")).
+    case is_list(Rtn) of
+        true ->
+            case al_truthy(string_eq_at(Rtn, 0, "rt_ffi_")) of
+                true ->
+                    xa_set_has(
+                        Rtn,
+                        " rt_ffi_read_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_parse_f64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_find_json_special rt_ffi_skip_json_ws "
+                    );
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
 %% treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).

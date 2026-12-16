@@ -1870,8 +1870,14 @@ function xaBeA64EncTextXaoLoop(forms, pos, tbl, chs, defs, rels) {
           })()
           : defs
       ), rels);
-    } else if ((al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32")))) {
-      const pad = xaBeA64AlignPad(pos, (al_eq(op, sym("align32")) ? 32n : (al_eq(op, sym("align16")) ? 16n : 8n)));
+    } else if ((al_eq(op, sym("align8")) ||
+      al_eq(op, sym("align16")) ||
+      al_eq(op, sym("align16-pad")) ||
+      al_eq(op, sym("align32")))) {
+      const pad = xaBeA64AlignPad(
+        pos,
+        (al_eq(op, sym("align32")) ? 32n : ((al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) ? 16n : 8n))
+      );
       if ((!((pad & 3n) === 0n))) {
         throw new Error(("Unaligned AArch64 XAO1 code alignment pad: " + al_str(pad)));
       } else {
@@ -3803,14 +3809,12 @@ function xaBeA64LeafChkOrGrp(ps, i, ptr56P, first, slow, acc) {
       );
       if ((!al_truthy(hit))) {
         return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, first, slow, acc);
+      } else if ((first === null)) {
+        return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, i, slow, acc);
+      } else if (numberp(first)) {
+        return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, sym("many"), slow, cons([sym("orr-r"), 9n, first, i], acc));
       } else {
-        if ((first === null)) {
-          return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, i, slow, acc);
-        } else if (numberp(first)) {
-          return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, sym("many"), slow, cons([sym("orr-r"), 9n, first, i], acc));
-        } else {
-          return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, sym("many"), slow, cons([sym("orr-r"), 9n, 9n, i], acc));
-        }
+        return xaBeA64LeafChkOrGrp(tail(ps), al_wrap((i + 1n)), ptr56P, sym("many"), slow, cons([sym("orr-r"), 9n, 9n, i], acc));
       }
     }
   }
@@ -3821,9 +3825,10 @@ function xaBeA64LeafChkOrGrp(ps, i, ptr56P, first, slow, acc) {
  * register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
  */
 function xaBeA64LeafCheckArgs(ps, i, slow, acc) {
-  const a0 = xaBeA64LeafChkOrGrp(ps, i, true, null, slow, acc);
-  const a1 = xaBeA64LeafChkOrGrp(ps, i, null, null, slow, a0);
-  return xaBeA64LeafCheckI64(ps, i, slow, a1);
+  const __th_1 = acc;
+  const __th_2 = xaBeA64LeafChkOrGrp(ps, i, true, null, slow, __th_1);
+  const __th_3 = xaBeA64LeafChkOrGrp(ps, i, null, null, slow, __th_2);
+  return xaBeA64LeafCheckI64(ps, i, slow, __th_3);
 }
 
 // local
@@ -3878,7 +3883,7 @@ function xaBeA64LeafFirstLbl(ir) {
   } else if ((pairp(head(ir)) &&
     al_truthy(xaBeX64LeafInP(
       head(head(ir)),
-      [sym("align"), sym("align8"), sym("align16"), sym("align32"), sym("p2align")]
+      [sym("align"), sym("align8"), sym("align16"), sym("align16-pad"), sym("align32"), sym("p2align")]
     )))) {
     return xaBeA64LeafFirstLbl(tail(ir));
   } else {
@@ -4023,8 +4028,7 @@ function xaA64mdProbeIr(lbl) {
       const __th_31 = cons([sym("movz"), 0n, 7n, 0n], __th_30);
       const __th_32 = cons([sym("lbl"), ".La_md_ret"], __th_31);
       const __th_33 = cons([sym("add-i"), 31n, 31n, 32n], __th_32);
-      const __th_34 = cons([sym("str-x"), 31n, 28n, 224n], __th_33);
-      return cons([sym("ret")], __th_34);
+      return cons([sym("ret")], __th_33);
     })()
   );
 }
@@ -4137,8 +4141,7 @@ function xaA64mdCrc32IeeeIr(lbl) {
       const __th_9 = cons([sym("ubfm"), 0n, 0n, 32n, 63n], __th_8);
       const __th_10 = cons([sym("mvn-r"), 0n, 0n], __th_9);
       const __th_11 = cons([sym("ubfm"), 0n, 0n, 0n, 31n], __th_10);
-      const __th_12 = cons([sym("str-x"), 31n, 28n, 224n], __th_11);
-      return cons([sym("ret")], __th_12);
+      return cons([sym("ret")], __th_11);
     })()
   );
 }

@@ -1447,7 +1447,7 @@
     (case op
       (lbl 0)
       (align8 (xa-be-a64-align-pad pos 8))
-      (align16 (xa-be-a64-align-pad pos 16))
+      ((align16 align16-pad) (xa-be-a64-align-pad pos 16))
       (align32 (xa-be-a64-align-pad pos 32))
       ((u64 u64-lbl addr) 8)
       (bytes (len (nth 1 form)))
@@ -1468,8 +1468,8 @@
       (case op
         (lbl
          (xa-be-a64-layout-loop (cdr forms) pos vbase (cons (cadr form) pending) lbls))
-        ((align8 align16 align32)
-         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
+        ((align8 align16 align16-pad align32)
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8)))))
            (xa-be-a64-layout-loop (cdr forms) (fx+ pos pad) vbase pending lbls)))
         ((u64 u64-lbl addr bytes zeros)
          (let ((sz (xa-be-a64-form-size form pos)))
@@ -1552,8 +1552,8 @@
            (op (car form)))
       (case op
         (lbl (xa-be-a64-encode-loop-ex (cdr forms) pos vbase lbls code-p acc))
-        ((align8 align16 align32)
-         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
+        ((align8 align16 align16-pad align32)
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8)))))
            (xa-be-a64-encode-loop-ex (cdr forms) (+ pos pad) vbase lbls code-p
              (if (and code-p (fx= (fxand pad 3) 0))
                (xa-be-a64-push-nops-enc (fxshr pad 2) acc)
@@ -1851,8 +1851,8 @@
         (case op
           (lbl
            (xa-be-a64-obj-encode-code-loop (cdr forms) pos oenv bytes-acc trels-acc ext-st))
-          ((align8 align16 align32)
-           (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
+          ((align8 align16 align16-pad align32)
+           (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8)))))
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos pad) oenv
                (if (fx= (fxand pad 3) 0)
                  (xa-be-a64-push-nops-enc (fxshr pad 2) bytes-acc)
@@ -2214,6 +2214,19 @@
          (mod2 (xa-be-a64-cmod-set-data mod1 (xa-rev-prepend qs-data (xa-cmod-xcmdata mod1)))))
     (cons mod2 (xa-append-fast (cdr ipr) (xa-be-a64-qs-routines-ir)))))
 
+;; Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
+;; Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
+(def- xa-be-a64-collect-pad-ends (forms (pos i64) acc)
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (op (car f))
+           (sz (xa-be-a64-form-size f pos))
+           (acc1 (if (and (eq op 'align16-pad) (fx> pos 0) (fx> sz 0))
+                   (put (if (null acc) (map) acc) (fx+ pos sz) sz)
+                   acc)))
+      (xa-be-a64-collect-pad-ends (cdr forms) (fx+ pos sz) acc1))))
+
 ;; Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 (def xa-be-a64-emit-obj-bundle (code-forms0 data-forms0 bss-size0 global-defs ext-syms tgt-desc opts)
   (let* ((dsplit (xa-rt-bss-split data-forms0 'lbl 'zeros))
@@ -2260,6 +2273,8 @@
          (lib-p (xa-be-a64-obj-opt opts 'lib-p nil))
          (lib-pfx (xa-be-a64-obj-opt opts 'lib-pfx ""))
          (minos (xa-be-a64-obj-opt opts 'minos 0))
-         (sdk (xa-be-a64-obj-opt opts 'sdk 0)))
-    (xa-obj-mk-bundle "aarch64" os obj-fmt lib-p lib-pfx minos sdk
-      text-bytes data-bytes bss-size text-relocs data-relocs local-defs resolved-globals all-exts)))
+         (sdk (xa-be-a64-obj-opt opts 'sdk 0))
+         (pad-ends (if apple-p (xa-be-a64-collect-pad-ends wcode 0 nil) nil))
+         (bundle (xa-obj-mk-bundle "aarch64" os obj-fmt lib-p lib-pfx minos sdk
+                   text-bytes data-bytes bss-size text-relocs data-relocs local-defs resolved-globals all-exts)))
+    (xa-obj-set-pad-ends bundle pad-ends)))

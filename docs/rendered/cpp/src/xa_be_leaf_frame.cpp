@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 185 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -500,6 +500,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_leaf_prov_eq_ks(auto a, auto b, auto ks);
 [[nodiscard]] AlVal xa_be_x64_leaf_param_homes_loop(auto params, auto cls_list, auto tags, auto loc_map, auto vmap, auto live_m, auto fr, auto acc);
 [[nodiscard]] AlVal xa_be_x64_leaf_chk_cls_loop(auto cls_list, auto tags, auto win64_p, auto l_slow, auto use_bias, auto acc);
+[[nodiscard]] AlVal xa_be_leaf_fn_has_op_p(auto f, auto ops);
 [[nodiscard]] AlVal xa_be_leaf_has_op_blks(auto bs, auto i, auto ops);
 [[nodiscard]] AlVal xa_be_leaf_has_op_insts(auto xs, auto i, auto ops);
 [[nodiscard]] AlVal xa_be_leaf_al_blks(auto bs, auto i, auto k, auto tot);
@@ -606,6 +607,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// that were compare chains already are unchanged); larger, more numerous or
 /// looping switches keep their jump tables (and so the general path), where the chains would cost more than the entry
 /// saves. a64-p picks the AArch64 jump-table rule. The clone stays subject to every independent MIR check.
+/// CSE redundant pure ops (notably repeated `(l.shr q 3)` + `(l.i64.to.ptr)` across adjacent FFI loads after R3
+/// collapse) on a verified leaf clone before x86-64/AArch64 instruction selection.
+[[nodiscard]] AlVal xa_be_leaf_cse_fn(auto lfn) {
+  if (!(al_truthy(xa_be_leaf_fn_has_op_p(lfn, sexp("l.shr", "l.sar", "l.i64.to.ptr"))))) {
+    return lfn;
+  } else {
+    const auto gr = xa_air_opt_gvn_opt_aux(
+      xa_air_fn_blocks(lfn),
+      xa_air_fn_blkidx(lfn),
+      nullptr,
+      nullptr,
+      xa_air_fn_valtbl(lfn),
+      nullptr,
+      nullptr
+    );
+    if (al_truthy(al_nth(int64_t{1}, gr))) {
+      return xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(lfn, al_nth(int64_t{0}, gr)));
+    } else {
+      return lfn;
+    }
+  }
+}
+
+/// Tag `lfn` with `leaf-nojt` when its jump-table switches fit `xa-be-leaf-nojt-max-arms`.
 [[nodiscard]] AlVal xa_be_leaf_nojt_fn(auto lfn, auto a64_p) {
   if (xa_be_leaf_nojt_arms(
     xa_air_fn_blocks(lfn),
@@ -5069,7 +5094,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_is_null(u)) {
       return nullptr;
     } else {
-      const auto lfn = al_nth(int64_t{0}, u);
+      const auto lfn = xa_be_leaf_cse_fn(al_nth(int64_t{0}, u));
       const auto tags = al_nth(int64_t{1}, u);
       const auto wits = al_nth(int64_t{2}, u);
       const auto mdata = xa_be_leaf_idx_mod_data(idx);

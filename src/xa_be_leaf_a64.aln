@@ -1235,7 +1235,7 @@
     (cons
       (if (null u)
         nil
-        (let* ((lfn (nth 0 u))
+        (let* ((lfn (xa-be-leaf-cse-fn (nth 0 u)))
                (tags (nth 1 u))
                (wits (nth 2 u))
                (mdata (xa-be-leaf-idx-mod-data idx))

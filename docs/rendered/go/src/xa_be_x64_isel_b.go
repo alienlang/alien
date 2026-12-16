@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3191,8 +3191,22 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 				return 268
 			} else if alEqual(ety, "i32") {
 				return 269
+			} else if alEqual(ety, "i64") {
+				return 277
 			} else if alEqual(ety, "f64") {
 				return alSym("vcmpgtpd")
+			} else {
+				return nil
+			}
+		} else if alEqual(opstr, "v.min") {
+			if alEqual(ety, "i64") {
+				return alSym("vpminsq")
+			} else {
+				return nil
+			}
+		} else if alEqual(opstr, "v.max") {
+			if alEqual(ety, "i64") {
+				return alSym("vpmaxsq")
 			} else {
 				return nil
 			}
@@ -3213,6 +3227,35 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 		return xaBeX64VBinopOpc16(opstr, ety)
 	} else {
 		return nil
+	}
+}
+
+// Register-resident 32-byte `(vec i64 4)` `v.min`/`v.max` via `vpcmpgtq` (277) + `vpblendvb` (278).
+// Reuses `dx` as compare mask when distinct from `ax`/`bx`, else picks an allocator-approved temp with 32B save/restore
+// when live/nonvolatile (preserving Win64 callee-saved `xmm6..xmm15` and leaf volatile-only candidates).
+// local
+func xaBeX64VFastI64Minmax(minP any, dx any, ax any, bx any, fr any, st any) any {
+	ca := func() any { if alTruthy(minP) { return bx }; return ax }()
+	cb := func() any { if alTruthy(minP) { return ax }; return bx }()
+	if ((!(dx == ax)) && (!(dx == bx))) {
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{277, dx, ca, cb}, __th_1)
+		return xaBeX64Emit([]any{278, dx, bx, ax, dx}, __th_2)
+	} else {
+		t0 := xaBeX64PickXmmTemp(fr, []any{dx, ax, bx})
+		f0 := xaBeX64XmmFreeP(fr, t0)
+		tmp3 := xaBeX64FrTmp3(fr)
+		s0 := func() any { if alTruthy(f0) { return st }; return xaBeX64Emit([]any{128, 5, tmp3, t0}, st) }()
+		s1 := func() any {
+			__th_1 := s0
+			__th_2 := xaBeX64Emit([]any{277, t0, ca, cb}, __th_1)
+			return xaBeX64Emit([]any{278, dx, bx, ax, t0}, __th_2)
+		}()
+		if alTruthy(f0) {
+			return s1
+		} else {
+			return xaBeX64Emit([]any{127, t0, 5, tmp3}, s1)
+		}
 	}
 }
 
@@ -3244,6 +3287,10 @@ func xaBeX64VFastBinop(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, lo
 			return xaBeX64Emit([]any{270, dx, ax, bx, 0}, st)
 		} else if alEq(opc, alSym("vcmpgtpd")) {
 			return xaBeX64Emit([]any{270, dx, bx, ax, 1}, st)
+		} else if alEq(opc, alSym("vpmaxsq")) {
+			return xaBeX64VFastI64Minmax(nil, dx, ax, bx, fr, st)
+		} else if alEq(opc, alSym("vpminsq")) {
+			return xaBeX64VFastI64Minmax(true, dx, ax, bx, fr, st)
 		} else {
 			return xaBeX64Emit([]any{opc, dx, ax, bx}, st)
 		}

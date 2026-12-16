@@ -1273,6 +1273,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(lbl, "rt_ffi_cleanup_unwind") ||
             al_equal(lbl, "rt_ffi_clear_last_err") ||
             al_equal(lbl, "rt_ffi_copy_at") ||
+            al_equal(lbl, "rt_ffi_crc32") ||
             al_equal(lbl, "rt_ffi_crc32c") ||
             al_equal(lbl, "rt_ffi_cstr_to_val"));
         }
@@ -2657,6 +2658,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return int64_t{0};
           } else if (al_equal(nm, "rt_ffi_cleanup_unwind") || al_equal(nm, "rt_ffi_cstr_to_val")) {
             return int64_t{1};
+          } else if (al_equal(nm, "rt_ffi_crc32")) {
+            return int64_t{3};
           } else if (al_equal(nm, "rt_ffi_crc32c")) {
             return int64_t{2};
           } else if (al_equal(nm, "rt_ffi_copy_at")) {

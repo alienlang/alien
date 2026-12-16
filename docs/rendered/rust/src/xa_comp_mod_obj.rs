@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 202 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 206 fns, 0 structs | 22 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -537,6 +537,79 @@ pub fn xa_obj_flatten_irs_rev(irs: Val, acc: Val) -> Val {
     }
 }
 
+/// True when MIR instruction `ins` is a zero-byte DWARF debug label (`xdbg_*`), excluded from `-g`-invariant sizing.
+// local
+fn xa_obj_ir_dbg_lbl_p(ins: Val, a64_p: Val) -> Val {
+    if pairp(ins) {
+        if al_truthy(&((if al_truthy(&(a64_p)) { al_eq(head(ins), sym("lbl")) } else { (head(ins) == 0) }))) {
+            (
+                pairp(tail(ins)) &&
+                (
+                    stringp(nth(1, ins)) &&
+                    (
+                        ((nth(1, ins)).len() >= 5) &&
+                        ((&(nth(1, ins))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xdbg_")
+                    )
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `ir` has at most `rem` non-debug instructions (invariant under `-g`).
+// local
+fn xa_obj_ir_compact_p(ir: Val, a64_p: Val, rem: i64) -> bool {
+    if ir.is_none() {
+        true
+    } else if al_truthy(&(xa_obj_ir_dbg_lbl_p(head(ir), a64_p))) {
+        xa_obj_ir_compact_p(tail(ir), a64_p, rem)
+    } else if (rem <= 0) {
+        None
+    } else {
+        xa_obj_ir_compact_p(tail(ir), a64_p, al_wrap((rem - 1)))
+    }
+}
+
+/// Prepend 16B alignment (`(51)` on x86-64, `(align16-pad)` on AArch64 emitting `nop`s with explicit Mach-O pad provenance)
+/// to compact (<=48 non-debug insns) or entry-loop user functions right before final `.text` flattening (strict `--lib -O2`).
+// local
+fn xa_obj_align_uirs_lib_o2(funcs: Val, u_irs: Val, a64_p: Val, acc: Val) -> Val {
+    if (funcs.is_none() || u_irs.is_none()) {
+        if u_irs.is_none() {
+            reverse(acc)
+        } else {
+            xa_rev_prepend(acc, u_irs)
+        }
+    } else {
+        let fbs = xa_air_fn_blocks(head(funcs));
+        let ir = head(u_irs);
+        let need = al_or(
+            if (xa_air_v_nblks(fbs) > 0) {
+                xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(fbs, 0)), "loop-header")
+            } else {
+                None
+            },
+            || xa_obj_ir_compact_p(ir, a64_p, 48)
+        );
+        let aop = (if al_truthy(&(a64_p)) { vec![sym("align16-pad")] } else { vec![51] });
+        let ir1 = (if (al_truthy(&(need)) && pairp(ir) && (!(head(ir) == aop))) { cons(aop, ir) } else { ir });
+        xa_obj_align_uirs_lib_o2(tail(funcs), tail(u_irs), a64_p, cons(ir1, acc))
+    }
+}
+
+/// Apply `xa-obj-align-uirs-lib-o2` iff `lib-p` and strict `-O2` are active on `cmod0`.
+pub fn xa_obj_align_uirs_if(lib_p: Val, cmod0: Val, lmod1: Val, u_irs: Val, a64_p: Val) -> Val {
+    if (al_truthy(&(lib_p)) && al_truthy(&(xa_cmod_o2_strict_p(cmod0)))) {
+        xa_obj_align_uirs_lib_o2(xa_air_mod_funcs(lmod1), u_irs, a64_p, None)
+    } else {
+        u_irs
+    }
+}
+
 /// Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
 /// A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 pub fn xa_obj_x64_pro_r15(nslots: Val, acc: Val) -> Val {
@@ -669,7 +742,8 @@ pub fn xa_obj_a64_ir_uses_bl_p(ir: Val, sym_2: Val) -> Val {
 }
 
 /// Emit AArch64 export-c trampolines with shared TC save/restore helpers, optionally adding a verified leaf entry.
-pub fn xa_obj_a64_emit_tramps_indexed_loop(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, idx: Val, lse_p: Val, out_p: Val, acc: Val) -> Val {
+/// When `align-p` (strict `--lib -O2` only), 16B-align each export trampoline entry.
+pub fn xa_obj_a64_emit_tramps_indexed_loop(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, idx: Val, lse_p: Val, out_p: Val, align_p: Val, acc: Val) -> Val {
     if exps.is_none() {
         let base = xa_obj_flatten_irs_rev(reverse(acc), None);
         if (al_eq(out_p, sym("size")) &&
@@ -686,7 +760,13 @@ pub fn xa_obj_a64_emit_tramps_indexed_loop(exps: Val, lib_pfx: Val, tgt_desc: Va
         let d = head(exps);
         let flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
         let tir = xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(d, lib_pfx, tgt_desc, flbl, lib_p, lse_p, out_p);
-        xa_obj_a64_emit_tramps_indexed_loop(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, cons(xa_be_a64_leaf_tramp_td(d, flbl, idx, tir, tgt_desc), acc))
+        let lir = xa_be_a64_leaf_tramp_td(d, flbl, idx, tir, tgt_desc);
+        let lir1 = if (al_truthy(&(align_p)) && pairp(lir) && (!(head(lir) == vec![sym("align16-pad")]))) {
+            cons(vec![sym("align16-pad")], lir)
+        } else {
+            lir
+        };
+        xa_obj_a64_emit_tramps_indexed_loop(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, align_p, cons(lir1, acc))
     }
 }
 
@@ -694,13 +774,14 @@ pub fn xa_obj_a64_emit_tramps_indexed_loop(exps: Val, lib_pfx: Val, tgt_desc: Va
 /// Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 pub fn xa_obj_a64_emit_tramps_indexed(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, idx: Val, lse_p: Val, acc: Val) -> Val {
     let out_p = (pairp(exps) && (!al_truthy(&(xa_obj_leaf_short_catch_p(tgt_desc)))));
-    xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc)
+    xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, None, acc)
 }
 
-/// Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
-pub fn xa_obj_a64_emit_tramps_indexed_size(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, idx: Val, lse_p: Val, size_p: Val, acc: Val) -> Val {
+/// Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os` and
+/// 16B-aligns export entries under strict `--lib -O2` (`align-p`).
+pub fn xa_obj_a64_emit_tramps_indexed_size(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_map: Val, lib_p: Val, idx: Val, lse_p: Val, size_p: Val, align_p: Val, acc: Val) -> Val {
     let out_p = (if ((!pairp(exps)) || al_truthy(&(xa_obj_leaf_short_catch_p(tgt_desc)))) { None } else { (if al_truthy(&(size_p)) { sym("size") } else { true }) });
-    xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc)
+    xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, align_p, acc)
 }
 
 /// Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
@@ -1111,7 +1192,8 @@ fn xa_obj_a64_collect_ref_lbls(forms: Val, m: Val) -> Val {
             al_eq(op, sym("u64")) ||
             al_eq(op, sym("zeros")) ||
             al_eq(op, sym("align8")) ||
-            al_eq(op, sym("align16"))) {
+            al_eq(op, sym("align16")) ||
+            al_eq(op, sym("align16-pad"))) {
             xa_obj_a64_collect_ref_lbls(tail(forms), m)
         } else if pairp(f) {
             xa_obj_a64_collect_ref_lbls(tail(forms), xa_obj_add_str_ops(tail(f), m))
@@ -1976,7 +2058,8 @@ pub fn xa_obj_x64_exp_tramps_ro(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_m
     } else {
         None
     };
-    let exp_ir = xa_be_x64_emit_export_c_tramps_td_data(
+    let align_p = (if al_truthy(&(lib_p)) { xa_cmod_o2_strict_p(cmod) } else { None });
+    let exp_ir = xa_be_x64_emit_export_c_tramps_td_data_opt(
         exps,
         lib_pfx,
         tgt_desc,
@@ -1984,7 +2067,8 @@ pub fn xa_obj_x64_exp_tramps_ro(exps: Val, lib_pfx: Val, tgt_desc: Val, fn_lbl_m
         lib_p,
         (if al_truthy(&(skip_leaf)) { None } else { xa_air_mod_funcs(lmod1) }),
         (if al_truthy(&(skip_leaf)) { None } else { u_irs }),
-        exp_md
+        exp_md,
+        align_p
     );
     cons(
         exp_ir,
@@ -2062,6 +2146,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         let exp_pr = xa_obj_x64_exp_tramps_ro(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, lmod1, u_irs, xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "opt-o0"), cmod2);
         let exp_ir = head(exp_pr);
         let cmod2_2 = tail(exp_pr);
+        let u_irs_2 = xa_obj_align_uirs_if(lib_p, cmod0, lmod1, u_irs, None);
         let cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map);
         let sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs);
         let cb_enter_ir = if al_truthy(&(sa_p)) {
@@ -2097,7 +2182,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         let ir_refs = if al_truthy(&(uses_jit_p)) {
             None
         } else {
-            xa_obj_x64_irs_rt_refs(cons(entry_ir, cons(cb_enter_ir, cons(exp_ir, cons(cb_ir, u_irs)))), HashMap::new(), None)
+            xa_obj_x64_irs_rt_refs(cons(entry_ir, cons(cb_enter_ir, cons(exp_ir, cons(cb_ir, u_irs_2)))), HashMap::new(), None)
         };
         let eb_roots = (if al_truthy(&(eb_p)) { xa_ffi_eb_rt_roots() } else { None });
         let qs_p = (if al_truthy(&(coff_p)) { (!al_truthy(&(xa_cmod_sandbox_p(cmod2_2)))) } else { None });
@@ -2129,7 +2214,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
             (!al_truthy(&(uses_jit_p))) &&
             (tgt_desc.is_none() || (xa_tgt_name(tgt_desc) == "x86-64-linux")) &&
             al_truthy(&(xa_air_m4b_tmpl_have_p()))) {
-            xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
+            xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs_2, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
         } else {
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, None, link_mode);
             let rt_mod = head(rt_pr);
@@ -2168,7 +2253,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
                     let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
                     let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
                     let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
-                    let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
+                    let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs_2, __th_7);
                     xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
                 }
             } else {
@@ -2194,7 +2279,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
                 let __th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, __th_4);
                 let __th_6 = xa_obj_x64_collect_ref_lbls(init_ir, __th_5);
                 let __th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6);
-                let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
+                let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs_2, __th_7);
                 xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
             };
             let tramp_base = xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), uses_jit_p, xa_obj_a64_has_fn_p(rt_fns, "rt_gc_run"), xa_rt_ffi_bmi2_needed_p_fns(rt_fns), pre_refs, tail(pswap));
@@ -2217,7 +2302,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
                 xa_append_fast(tramp_base, cstubs),
                 pthr_ir,
                 xa_obj_flatten_irs_rev(rt_irs, None),
-                xa_obj_flatten_irs_rev(u_irs, None),
+                xa_obj_flatten_irs_rev(u_irs_2, None),
                 init_ir
             ], None);
             let ncode = xa_norm_insts(code_all);
@@ -2537,7 +2622,12 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         } else {
             exp_idx0
         };
-        let exp_ir = xa_obj_a64_emit_tramps_indexed_size(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), xa_obj_lmod_opt_size_p(lmod1), None);
+        let exp_ir = xa_obj_a64_emit_tramps_indexed_size(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), xa_obj_lmod_opt_size_p(lmod1), (if al_truthy(&(lib_p)) { xa_cmod_o2_strict_p(cmod0) } else { None }), None);
+        let u_irs_2 = if (al_truthy(&(lib_p)) && al_truthy(&(xa_cmod_o2_strict_p(cmod0)))) {
+            xa_obj_align_uirs_lib_o2(xa_air_mod_funcs(lmod1), u_irs, true, None)
+        } else {
+            u_irs
+        };
         let cmod2_2 = if al_truthy(&(exp_md)) {
             xa_be_leaf_cmod_add_ro(exp_ir, exp_md, cmod2, "aarch64")
         } else {
@@ -2565,7 +2655,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         let ir_refs = if al_truthy(&(uses_jit_p)) {
             None
         } else {
-            xa_obj_a64_irs_rt_refs(cons(entry_ir, cons(exp_ir, cons(cb_ir, u_irs))), HashMap::new(), None)
+            xa_obj_a64_irs_rt_refs(cons(entry_ir, cons(exp_ir, cons(cb_ir, u_irs_2))), HashMap::new(), None)
         };
         let eb_roots = (if al_truthy(&(eb_p)) { xa_ffi_eb_rt_roots() } else { None });
         let extra_roots = xa_append_fast(
@@ -2614,7 +2704,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
         let t_refs = if al_truthy(&(uses_jit_p)) {
             None
         } else {
-            xa_obj_a64_irs_collect_ref_lbls(rt_irs, xa_obj_a64_irs_collect_ref_lbls(u_irs, HashMap::new()))
+            xa_obj_a64_irs_collect_ref_lbls(rt_irs, xa_obj_a64_irs_collect_ref_lbls(u_irs_2, HashMap::new()))
         };
         let bclo_refs = if al_truthy(&(uses_jit_p)) {
             map_keys(bclo_tbl)
@@ -2695,7 +2785,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
             tramp_ir,
             pthr_ir,
             xa_obj_flatten_irs_rev(rt_irs, None),
-            xa_obj_flatten_irs_rev(u_irs, None),
+            xa_obj_flatten_irs_rev(u_irs_2, None),
             init_ir
         ], None);
         let rt_data_pal = xa_be_a64_rt_data_pal(apple_p);

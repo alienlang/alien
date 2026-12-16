@@ -3249,10 +3249,13 @@ fn xa_be_a64_fn_layout_loop_ext(forms: Val, pos: Val, vbase: Val, pending: Val, 
         let op = head(form);
         if al_eq(op, sym("lbl")) {
             xa_be_a64_fn_layout_loop_ext(tail(forms), pos, vbase, cons(head(tail(form)), pending), ltbl, fn_gtbl, sdefs, fn_str_lbls, fn_vaddr, gtbl_in)
-        } else if (al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32"))) {
+        } else if (al_eq(op, sym("align8")) ||
+            al_eq(op, sym("align16")) ||
+            al_eq(op, sym("align16-pad")) ||
+            al_eq(op, sym("align32"))) {
             let pad = xa_be_a64_align_pad(
                 pos,
-                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+                (if al_eq(op, sym("align32")) { 32 } else { (if (al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) { 16 } else { 8 }) })
             );
             xa_be_a64_fn_layout_loop_ext(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fn_gtbl, sdefs, fn_str_lbls, fn_vaddr, gtbl_in)
         } else if al_eq(op, sym("zeros")) {
@@ -3328,10 +3331,13 @@ pub fn xa_be_a64_fn_layout_loop(forms: Val, pos: Val, vbase: Val, pending: Val, 
         let op = head(form);
         if al_eq(op, sym("lbl")) {
             xa_be_a64_fn_layout_loop(tail(forms), pos, vbase, cons(nth(1, form), pending), ltbl, fn_gtbl, sdefs)
-        } else if (al_eq(op, sym("align8")) || al_eq(op, sym("align16")) || al_eq(op, sym("align32"))) {
+        } else if (al_eq(op, sym("align8")) ||
+            al_eq(op, sym("align16")) ||
+            al_eq(op, sym("align16-pad")) ||
+            al_eq(op, sym("align32"))) {
             let pad = xa_be_a64_align_pad(
                 pos,
-                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+                (if al_eq(op, sym("align32")) { 32 } else { (if (al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) { 16 } else { 8 }) })
             );
             xa_be_a64_fn_layout_loop(tail(forms), al_wrap((pos + pad)), vbase, pending, ltbl, fn_gtbl, sdefs)
         } else if al_eq(op, sym("zeros")) {
@@ -3552,10 +3558,10 @@ fn xa_be_a64_fn_encode_loop_env(forms: Val, pos: Val, fenv: Val, acc: Val, rels:
         let __xar_case_k = op;
         if __xar_case_k == sym("lbl") {
             xa_be_a64_fn_encode_loop_env(tail(forms), pos, fenv, acc, rels, widx, ven_gtbl)
-        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align32") {
+        } else if __xar_case_k == sym("align8") || __xar_case_k == sym("align16") || __xar_case_k == sym("align16-pad") || __xar_case_k == sym("align32") {
             let pad = xa_be_a64_align_pad(
                 pos,
-                (if al_eq(op, sym("align32")) { 32 } else { (if al_eq(op, sym("align16")) { 16 } else { 8 }) })
+                (if al_eq(op, sym("align32")) { 32 } else { (if (al_eq(op, sym("align16")) || al_eq(op, sym("align16-pad"))) { 16 } else { 8 }) })
             );
             let nw = (pad >> 2);
             xa_be_a64_fn_encode_loop_env(tail(forms), al_wrap((pos + pad)), fenv, xa_be_a64_push_nops_enc(nw, acc), rels, al_wrap((widx + nw)), ven_gtbl)

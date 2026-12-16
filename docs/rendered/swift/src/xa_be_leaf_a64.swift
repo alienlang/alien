@@ -2407,7 +2407,7 @@ func xaBeA64LeafUTryTdOptU(_ d: Any?, _ flbl: Any?, _ idx: Any?, _ td: Any?, _ u
         if u == nil {
             return nil
         } else {
-            let lfn = nth(0, u)
+            let lfn = xaBeLeafCseFn(nth(0, u))
             let tags = nth(1, u)
             let wits = nth(2, u)
             let mdata = xaBeLeafIdxModData(idx)

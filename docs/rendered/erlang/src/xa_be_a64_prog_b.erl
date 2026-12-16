@@ -2232,12 +2232,12 @@ xa_be_a64_enc_text_xao_loop(Forms, Pos, Tbl, Chs, Defs, Rels) ->
                     end,
                     Rels
                 );
-                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= align32)) of
+                false -> case ((Op =:= align8) orelse (Op =:= align16) orelse (Op =:= 'align16-pad') orelse (Op =:= align32)) of
                     true -> Pad = xa_be_a64_align_pad(
                         Pos,
                         case (Op =:= align32) of
                             true -> 32;
-                            false -> case (Op =:= align16) of
+                            false -> case ((Op =:= align16) orelse (Op =:= 'align16-pad')) of
                                 true -> 16;
                                 false -> 8
                             end
@@ -4096,28 +4096,27 @@ xa_be_a64_leaf_chk_or_grp(Ps, I, Ptr56P, First, Slow, Acc) ->
                     end,
                     case (not al_truthy(Hit)) of
                         true -> xa_be_a64_leaf_chk_or_grp(al_cdr(Ps), al_wrap((I + 1)), Ptr56P, First, Slow, Acc);
-                        false ->
-                            case (First =:= nil orelse First =:= []) of
-                                true -> xa_be_a64_leaf_chk_or_grp(al_cdr(Ps), al_wrap((I + 1)), Ptr56P, I, Slow, Acc);
-                                false -> case is_number(First) of
-                                    true -> xa_be_a64_leaf_chk_or_grp(
-                                        al_cdr(Ps),
-                                        al_wrap((I + 1)),
-                                        Ptr56P,
-                                        many,
-                                        Slow,
-                                        al_cons(['orr-r', 9, First, I], Acc)
-                                    );
-                                    false -> xa_be_a64_leaf_chk_or_grp(
-                                        al_cdr(Ps),
-                                        al_wrap((I + 1)),
-                                        Ptr56P,
-                                        many,
-                                        Slow,
-                                        al_cons(['orr-r', 9, 9, I], Acc)
-                                    )
-                                end
+                        false -> case (First =:= nil orelse First =:= []) of
+                            true -> xa_be_a64_leaf_chk_or_grp(al_cdr(Ps), al_wrap((I + 1)), Ptr56P, I, Slow, Acc);
+                            false -> case is_number(First) of
+                                true -> xa_be_a64_leaf_chk_or_grp(
+                                    al_cdr(Ps),
+                                    al_wrap((I + 1)),
+                                    Ptr56P,
+                                    many,
+                                    Slow,
+                                    al_cons(['orr-r', 9, First, I], Acc)
+                                );
+                                false -> xa_be_a64_leaf_chk_or_grp(
+                                    al_cdr(Ps),
+                                    al_wrap((I + 1)),
+                                    Ptr56P,
+                                    many,
+                                    Slow,
+                                    al_cons(['orr-r', 9, 9, I], Acc)
+                                )
                             end
+                        end
                     end
             end
     end.
@@ -4125,9 +4124,10 @@ xa_be_a64_leaf_chk_or_grp(Ps, I, Ptr56P, First, Slow, Acc) ->
 %% Reject out-of-range integer/pointer args before touching any incoming C
 %% register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 xa_be_a64_leaf_check_args(Ps, I, Slow, Acc) ->
-    A0 = xa_be_a64_leaf_chk_or_grp(Ps, I, true, nil, Slow, Acc),
-    A1 = xa_be_a64_leaf_chk_or_grp(Ps, I, nil, nil, Slow, A0),
-    xa_be_a64_leaf_check_i64(Ps, I, Slow, A1).
+    _Th1 = Acc,
+    _Th2 = xa_be_a64_leaf_chk_or_grp(Ps, I, true, nil, Slow, _Th1),
+    _Th3 = xa_be_a64_leaf_chk_or_grp(Ps, I, nil, nil, Slow, _Th2),
+    xa_be_a64_leaf_check_i64(Ps, I, Slow, _Th3).
 
 % local
 xa_be_a64_leaf_check_i64(Ps, I, Slow, Acc) ->
@@ -4188,7 +4188,7 @@ xa_be_a64_leaf_first_lbl(Ir) ->
             is_list(al_nth(1, al_car(Ir)))) of
             true -> al_nth(1, al_car(Ir));
             false -> case (al_pairp(al_car(Ir)) andalso
-                al_truthy(xa_be_x64_leaf_in_p(al_car(al_car(Ir)), [align, align8, align16, align32, p2align]))) of
+                al_truthy(xa_be_x64_leaf_in_p(al_car(al_car(Ir)), [align, align8, align16, 'align16-pad', align32, p2align]))) of
                 true -> xa_be_a64_leaf_first_lbl(al_cdr(Ir));
                 false -> nil
             end
@@ -4349,8 +4349,7 @@ xa_a64md_probe_ir(Lbl) ->
     _Th31 = al_cons([movz, 0, 7, 0], _Th30),
     _Th32 = al_cons([lbl, ".La_md_ret"], _Th31),
     _Th33 = al_cons(['add-i', 31, 31, 32], _Th32),
-    _Th34 = al_cons(['str-x', 31, 28, 224], _Th33),
-    al_cons([ret], _Th34)
+    al_cons([ret], _Th33)
 end).
 
 %% Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
@@ -4471,8 +4470,7 @@ xa_a64md_crc32_ieee_ir(Lbl) ->
     _Th9_3 = al_cons([ubfm, 0, 0, 32, 63], _Th8_3),
     _Th10_2 = al_cons(['mvn-r', 0, 0], _Th9_3),
     _Th11_2 = al_cons([ubfm, 0, 0, 0, 31], _Th10_2),
-    _Th12_2 = al_cons(['str-x', 31, 28, 224], _Th11_2),
-    al_cons([ret], _Th12_2)
+    al_cons([ret], _Th11_2)
 end).
 
 %% Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).

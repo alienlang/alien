@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 202 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 206 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -492,6 +492,68 @@ def xa_obj_flatten_irs_rev(irs, acc):
     else:
         return xa_obj_flatten_irs_rev(tail(irs), xa_rev_prepend(head(irs), acc))
 
+# True when MIR instruction `ins` is a zero-byte DWARF debug label (`xdbg_*`), excluded from `-g`-invariant sizing.
+# local
+def xa_obj_ir_dbg_lbl_p(ins, a64_p):
+    return (
+        (
+            (
+                pairp(tail(ins)) and
+                (
+                    stringp(nth(1, ins)) and
+                    (al_bool((al_len(nth(1, ins)) >= 5)) and al_equal(al_sub((nth(1, ins)), 0, 5), "xdbg_"))
+                )
+            )
+            if al_truthy((al_eq(head(ins), sym("lbl")) if al_truthy(a64_p) else al_equal(head(ins), 0)))
+            else None
+        )
+        if pairp(ins)
+        else None
+    )
+
+# True when `ir` has at most `rem` non-debug instructions (invariant under `-g`).
+# local
+def xa_obj_ir_compact_p(ir, a64_p, rem: int) -> bool:
+    if (ir is None):
+        return True
+    elif al_truthy(xa_obj_ir_dbg_lbl_p(head(ir), a64_p)):
+        return xa_obj_ir_compact_p(tail(ir), a64_p, rem)
+    elif (rem <= 0):
+        return None
+    else:
+        return xa_obj_ir_compact_p(tail(ir), a64_p, al_wrap((rem - 1)))
+
+# Prepend 16B alignment (`(51)` on x86-64, `(align16-pad)` on AArch64 emitting `nop`s with explicit Mach-O pad provenance)
+# to compact (<=48 non-debug insns) or entry-loop user functions right before final `.text` flattening (strict `--lib -O2`).
+# local
+def xa_obj_align_uirs_lib_o2(funcs, u_irs, a64_p, acc):
+    if ((funcs is None) or (u_irs is None)):
+        if (u_irs is None):
+            return reverse(acc)
+        else:
+            return xa_rev_prepend(acc, u_irs)
+    else:
+        fbs = xa_air_fn_blocks(head(funcs))
+        ir = head(u_irs)
+        need = al_or(
+            (
+                xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(fbs, 0)), "loop-header")
+                if (xa_air_v_nblks(fbs) > 0)
+                else None
+            ),
+            lambda: xa_obj_ir_compact_p(ir, a64_p, 48)
+        )
+        aop = ([sym("align16-pad")] if al_truthy(a64_p) else [51])
+        ir1 = (cons(aop, ir) if (al_truthy(need) and pairp(ir) and (not al_equal(head(ir), aop))) else ir)
+        return xa_obj_align_uirs_lib_o2(tail(funcs), tail(u_irs), a64_p, cons(ir1, acc))
+
+# Apply `xa-obj-align-uirs-lib-o2` iff `lib-p` and strict `-O2` are active on `cmod0`.
+def xa_obj_align_uirs_if(lib_p, cmod0, lmod1, u_irs, a64_p):
+    if (al_truthy(lib_p) and al_truthy(xa_cmod_o2_strict_p(cmod0))):
+        return xa_obj_align_uirs_lib_o2(xa_air_mod_funcs(lmod1), u_irs, a64_p, None)
+    else:
+        return u_irs
+
 # Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
 # A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 def xa_obj_x64_pro_r15(nslots, acc):
@@ -600,7 +662,8 @@ def xa_obj_a64_ir_uses_bl_p(ir, sym_2):
         return xa_obj_a64_ir_uses_bl_p(tail(ir), sym_2)
 
 # Emit AArch64 export-c trampolines with shared TC save/restore helpers, optionally adding a verified leaf entry.
-def xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc):
+# When `align-p` (strict `--lib -O2` only), 16B-align each export trampoline entry.
+def xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, align_p, acc):
     if (exps is None):
         base = xa_obj_flatten_irs_rev(reverse(acc), None)
         if (al_eq(out_p, sym("size")) and
@@ -616,18 +679,25 @@ def xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
         tir = xa_be_a64_emit_export_c_tramp_lbl_opts_lse_out(d, lib_pfx, tgt_desc, flbl, lib_p, lse_p, out_p)
-        return xa_obj_a64_emit_tramps_indexed_loop(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, cons(xa_be_a64_leaf_tramp_td(d, flbl, idx, tir, tgt_desc), acc))
+        lir = xa_be_a64_leaf_tramp_td(d, flbl, idx, tir, tgt_desc)
+        lir1 = (
+            cons([sym("align16-pad")], lir)
+            if (al_truthy(align_p) and pairp(lir) and (not al_equal(head(lir), [sym("align16-pad")])))
+            else lir
+        )
+        return xa_obj_a64_emit_tramps_indexed_loop(tail(exps), lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, align_p, cons(lir1, acc))
 
 # Emit AArch64 export-c trampolines, optionally replacing the entry with a verified leaf and outlining shared TC helpers.
 # Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 def xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, acc):
     out_p = (pairp(exps) and al_bool((not al_truthy(xa_obj_leaf_short_catch_p(tgt_desc)))))
-    return xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc)
+    return xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, None, acc)
 
-# Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
-def xa_obj_a64_emit_tramps_indexed_size(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, size_p, acc):
+# Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os` and
+# 16B-aligns export entries under strict `--lib -O2` (`align-p`).
+def xa_obj_a64_emit_tramps_indexed_size(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, size_p, align_p, acc):
     out_p = (None if ((not pairp(exps)) or al_truthy(xa_obj_leaf_short_catch_p(tgt_desc))) else (sym("size") if al_truthy(size_p) else True))
-    return xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, acc)
+    return xa_obj_a64_emit_tramps_indexed_loop(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, idx, lse_p, out_p, align_p, acc)
 
 # Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
 # placeholder that the runtime shaker kept because rt_pal_thread_spawn_tc is reachable).
@@ -975,7 +1045,8 @@ def xa_obj_a64_collect_ref_lbls(forms, m):
             al_eq(op, sym("u64")) or
             al_eq(op, sym("zeros")) or
             al_eq(op, sym("align8")) or
-            al_eq(op, sym("align16"))):
+            al_eq(op, sym("align16")) or
+            al_eq(op, sym("align16-pad"))):
             return xa_obj_a64_collect_ref_lbls(tail(forms), m)
         elif pairp(f):
             return xa_obj_a64_collect_ref_lbls(tail(forms), xa_obj_add_str_ops(tail(f), m))
@@ -1758,7 +1829,8 @@ def xa_obj_x64_exp_tramps_ro(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, lmod1, 
         if (al_truthy(lib_p) and (not al_truthy(skip_leaf)) and pairp(exps))
         else None
     )
-    exp_ir = xa_be_x64_emit_export_c_tramps_td_data(
+    align_p = (xa_cmod_o2_strict_p(cmod) if al_truthy(lib_p) else None)
+    exp_ir = xa_be_x64_emit_export_c_tramps_td_data_opt(
         exps,
         lib_pfx,
         tgt_desc,
@@ -1766,7 +1838,8 @@ def xa_obj_x64_exp_tramps_ro(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, lmod1, 
         lib_p,
         (None if al_truthy(skip_leaf) else xa_air_mod_funcs(lmod1)),
         (None if al_truthy(skip_leaf) else u_irs),
-        exp_md
+        exp_md,
+        align_p
     )
     return cons(
         exp_ir,
@@ -1844,6 +1917,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         exp_pr = xa_obj_x64_exp_tramps_ro(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, lmod1, u_irs, xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "opt-o0"), cmod2)
         exp_ir = head(exp_pr)
         cmod2_2 = tail(exp_pr)
+        u_irs_2 = xa_obj_align_uirs_if(lib_p, cmod0, lmod1, u_irs, None)
         cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
         sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
         cb_enter_ir = (
@@ -1871,7 +1945,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         ir_refs = (
             None
             if al_truthy(uses_jit_p)
-            else xa_obj_x64_irs_rt_refs(cons(entry_ir, cons(cb_enter_ir, cons(exp_ir, cons(cb_ir, u_irs)))), {}, None)
+            else xa_obj_x64_irs_rt_refs(cons(entry_ir, cons(cb_enter_ir, cons(exp_ir, cons(cb_ir, u_irs_2)))), {}, None)
         )
         eb_roots = (xa_ffi_eb_rt_roots() if al_truthy(eb_p) else None)
         qs_p = (al_bool((not al_truthy(xa_cmod_sandbox_p(cmod2_2)))) if al_truthy(coff_p) else None)
@@ -1903,7 +1977,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             (not al_truthy(uses_jit_p)) and
             ((tgt_desc is None) or al_equal(xa_tgt_name(tgt_desc), "x86-64-linux")) and
             al_truthy(xa_air_m4b_tmpl_have_p())):
-            return xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
+            return xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs_2, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, xa_obj_keep_btbl_p(lib_p, lmod1, cmod0, tgt_desc))
         else:
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, None, link_mode)
             rt_mod = head(rt_pr)
@@ -1948,7 +2022,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                                                                         (
                                                                             lambda __th_8:
                                                                                 xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
-                                                                        )(xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7))
+                                                                        )(xa_obj_x64_irs_collect_ref_lbls(u_irs_2, __th_7))
                                                                 )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6))
                                                         )(xa_obj_x64_collect_ref_lbls(init_ir, __th_5))
                                                 )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
@@ -1988,7 +2062,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                                                                     (
                                                                         lambda __th_8:
                                                                             xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
-                                                                    )(xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7))
+                                                                    )(xa_obj_x64_irs_collect_ref_lbls(u_irs_2, __th_7))
                                                             )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6))
                                                     )(xa_obj_x64_collect_ref_lbls(init_ir, __th_5))
                                             )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
@@ -2016,7 +2090,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 xa_append_fast(tramp_base, cstubs),
                 pthr_ir,
                 xa_obj_flatten_irs_rev(rt_irs, None),
-                xa_obj_flatten_irs_rev(u_irs, None),
+                xa_obj_flatten_irs_rev(u_irs_2, None),
                 init_ir
             ], None)
             ncode = xa_norm_insts(code_all)
@@ -2311,7 +2385,12 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
             if (al_truthy(exp_idx0) and al_truthy(exp_md))
             else exp_idx0
         )
-        exp_ir = xa_obj_a64_emit_tramps_indexed_size(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), xa_obj_lmod_opt_size_p(lmod1), None)
+        exp_ir = xa_obj_a64_emit_tramps_indexed_size(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), xa_obj_lmod_opt_size_p(lmod1), (xa_cmod_o2_strict_p(cmod0) if al_truthy(lib_p) else None), None)
+        u_irs_2 = (
+            xa_obj_align_uirs_lib_o2(xa_air_mod_funcs(lmod1), u_irs, True, None)
+            if (al_truthy(lib_p) and al_truthy(xa_cmod_o2_strict_p(cmod0)))
+            else u_irs
+        )
         cmod2_2 = (xa_be_leaf_cmod_add_ro(exp_ir, exp_md, cmod2, "aarch64") if al_truthy(exp_md) else cmod2)
         cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, xa_be_a64_use_lse_p(cmod0))
         sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
@@ -2331,7 +2410,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         ir_refs = (
             None
             if al_truthy(uses_jit_p)
-            else xa_obj_a64_irs_rt_refs(cons(entry_ir, cons(exp_ir, cons(cb_ir, u_irs))), {}, None)
+            else xa_obj_a64_irs_rt_refs(cons(entry_ir, cons(exp_ir, cons(cb_ir, u_irs_2))), {}, None)
         )
         eb_roots = (xa_ffi_eb_rt_roots() if al_truthy(eb_p) else None)
         extra_roots = xa_append_fast(
@@ -2380,7 +2459,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         t_refs = (
             None
             if al_truthy(uses_jit_p)
-            else xa_obj_a64_irs_collect_ref_lbls(rt_irs, xa_obj_a64_irs_collect_ref_lbls(u_irs, {}))
+            else xa_obj_a64_irs_collect_ref_lbls(rt_irs, xa_obj_a64_irs_collect_ref_lbls(u_irs_2, {}))
         )
         bclo_refs = (
             map_keys(bclo_tbl)
@@ -2464,7 +2543,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
             tramp_ir,
             pthr_ir,
             xa_obj_flatten_irs_rev(rt_irs, None),
-            xa_obj_flatten_irs_rev(u_irs, None),
+            xa_obj_flatten_irs_rev(u_irs_2, None),
             init_ir
         ], None)
         rt_data_pal = xa_be_a64_rt_data_pal(apple_p)

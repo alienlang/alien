@@ -1,0 +1,65 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Regression: fixnum-vs-BigInt range comparison short-circuiting (both proven fix and dynamic int/any,
+;; LHS/RHS BigInt, boundary +-2^60, +-2^63, f64, non-number trap), l.bswap involution folding,
+;; and tag0 preservation across (fx* h K) / FNV recurrences.
+
+(def- hide (x) (car (list x)))
+(def- try1 (f) (!try) (xa-try f))
+
+;; Proven fixnum vs out-of-range static BigInt comparisons (all 5 ops, both operand orders).
+(def- fix-bi-all ((x i64)) -> (list bool)
+  (list
+    (and (>= x -9223372036854775808) (<= x 9223372036854775807))
+    (< x -1152921504606846977)
+    (<= x -1152921504606846977)
+    (> x -1152921504606846977)
+    (>= x -1152921504606846977)
+    (= x -1152921504606846977)
+    (< x 1152921504606846976)
+    (<= x 1152921504606846976)
+    (> x 1152921504606846976)
+    (>= x 1152921504606846976)
+    (= x 1152921504606846976)
+    (< -1152921504606846977 x)
+    (> -1152921504606846977 x)
+    (< 1152921504606846976 x)
+    (> 1152921504606846976 x)
+    (= 1152921504606846976 x)))
+
+;; Dynamic int/any vs BigInt i64 range check (must handle fixnums, BigInts, f64, and type errors).
+(def- dyn-i64-range (x)
+  (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
+
+(def- dyn-bi-eq (x)
+  (= x 1152921504606846976))
+
+;; l.bswap involution round-trip across fixnum and full 64-bit unsigned range.
+(def- bswap2 ((x int)) -> int
+  (u64-bswap (u64-bswap x)))
+
+;; Tagged fixnum FNV-style multiply recurrence (tests R1W tag0 retention without redundant and -8).
+(def- fnv-recur ((i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (fnv-recur (fx+ i 1) n (fx* (fxxor h i) 16777619))))
+
+(def main () -> any !try
+  (let* ((f0 (fix-bi-all (hide 0)))
+         (fmin (fix-bi-all (hide -1152921504606846976)))
+         (fmax (fix-bi-all (hide 1152921504606846975)))
+         (dr (list
+               (dyn-i64-range (hide 0))
+               (dyn-i64-range (hide -1152921504606846976))
+               (dyn-i64-range (hide 1152921504606846975))
+               (dyn-i64-range (hide -9223372036854775808))
+               (dyn-i64-range (hide 9223372036854775807))
+               (dyn-i64-range (hide -9223372036854775809))
+               (dyn-i64-range (hide 9223372036854775808))
+               (eq (vec-ref (try1 (lambda () (dyn-i64-range (hide 1.5)))) 0) 'err)
+               (dyn-bi-eq (hide 1152921504606846975))
+               (dyn-bi-eq (hide 1152921504606846976))))
+         (terr (eq (vec-ref (try1 (lambda () (dyn-i64-range (hide "nope")))) 0) 'err))
+         (bs (list (bswap2 (hide 0))
+                   (bswap2 (hide 305419896))
+                   (bswap2 (hide 18446744073709551615))
+                   (bswap2 (hide 1152921504606846976))))
+         (fh (fnv-recur 0 (hide 256) (hide 2166136261))))
+    (list (equal f0 fmin) (equal f0 fmax) f0 dr terr bs fh)))

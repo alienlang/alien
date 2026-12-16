@@ -4622,6 +4622,26 @@ function xavPolNegBsxFpxCases(): readonly unknown[] {
         ]
       ),
       "xfn_fpx_n13@4: numeric SIMD opcode 265 requires proven rt_has_avx512vl_dq guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-unguarded-avx2-vpcmpgtq",
+      null,
+      xavPolDump(
+        "xfn_fpx_n14",
+        0n,
+        [[0n, "xfn_fpx_n14"], [277n, 15n, 8n, 12n], [105n], [4n, 0n, 7n], [21n]]
+      ),
+      "xfn_fpx_n14@1: numeric SIMD opcode 277 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+    ],
+    [
+      "fpx-neg-unguarded-avx2-vpblendvb",
+      null,
+      xavPolDump(
+        "xfn_fpx_n15",
+        0n,
+        [[0n, "xfn_fpx_n15"], [278n, 0n, 15n, 8n, 12n], [105n], [4n, 0n, 7n], [21n]]
+      ),
+      "xfn_fpx_n15@1: numeric SIMD opcode 278 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
     ]
   ];
 }
@@ -4859,20 +4879,27 @@ function xavPolPosBsxFpxCases(): readonly unknown[] {
       )
     ],
     [
-      "avx2-pos-i32-sub-shift-blend-273-276",
+      "avx2-pos-i32-sub-shift-blend-273-278",
       true,
       xavPolDump(
         "xfn_avxc_p2",
         0n,
         [
           [0n, "xfn_avxc_p2"],
+          [16n, 1n, "rt_has_avx2_fma"],
+          [28n, 1n, 1n],
+          [5n, "e", 9107n],
           [113n, 8n, 8n, 8n],
           [113n, 12n, 12n, 12n],
           [273n, 15n, 8n, 12n],
           [274n, 15n, 15n, 7n],
           [275n, 0n, 15n, 5n],
           [276n, 15n, 0n, 12n, 170n],
+          [277n, 15n, 8n, 12n],
+          [278n, 0n, 15n, 8n, 12n],
+          [278n, 15n, 8n, 8n, 15n],
           [105n],
+          [0n, 9107n],
           [4n, 0n, 7n],
           [21n]
         ]
@@ -6234,6 +6261,24 @@ function xavPolNegBsxNzPrespillCases(): readonly unknown[] {
       true,
       xavPolDump("xfn_avxc_n10", 0n, [[0n, "xfn_avxc_n10"], [276n, 0n, 1n, 2n], [4n, 0n, 7n], [21n]]),
       "xfn_avxc_n10@1: invalid vpblendd operand in op 276"
+    ],
+    [
+      "avx2-neg-vpcmpgtq-badreg",
+      true,
+      xavPolDump("xfn_avxc_n11", 0n, [[0n, "xfn_avxc_n11"], [277n, 16n, 1n, 2n], [4n, 0n, 7n], [21n]]),
+      "xfn_avxc_n11@1: invalid VEX yyy operand in op 277"
+    ],
+    [
+      "avx2-neg-vpblendvb-badmask",
+      true,
+      xavPolDump("xfn_avxc_n12", 0n, [[0n, "xfn_avxc_n12"], [278n, 0n, 1n, 2n, 16n], [4n, 0n, 7n], [21n]]),
+      "xfn_avxc_n12@1: invalid vpblendvb operand in op 278"
+    ],
+    [
+      "avx2-neg-vpblendvb-arity4",
+      true,
+      xavPolDump("xfn_avxc_n13", 0n, [[0n, "xfn_avxc_n13"], [278n, 0n, 1n, 2n], [4n, 0n, 7n], [21n]]),
+      "xfn_avxc_n13@1: invalid vpblendvb operand in op 278"
     ]
   ];
 }

@@ -4653,13 +4653,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     } else if (al_eq(op, al_sym("align8")) ||
       al_eq(op, al_sym("align16")) ||
+      al_eq(op, al_sym("align16-pad")) ||
       al_eq(op, al_sym("align32"))) {
       const auto pad = xa_be_a64_align_pad(
         pos,
         [&]() -> AlVal {
           if (al_eq(op, al_sym("align32"))) {
             return int64_t{32};
-          } else if (al_eq(op, al_sym("align16"))) {
+          } else if (al_eq(op, al_sym("align16")) || al_eq(op, al_sym("align16-pad"))) {
             return int64_t{16};
           } else {
             return int64_t{8};
@@ -4794,13 +4795,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
       );
     } else if (al_eq(op, al_sym("align8")) ||
       al_eq(op, al_sym("align16")) ||
+      al_eq(op, al_sym("align16-pad")) ||
       al_eq(op, al_sym("align32"))) {
       const auto pad = xa_be_a64_align_pad(
         pos,
         [&]() -> AlVal {
           if (al_eq(op, al_sym("align32"))) {
             return int64_t{32};
-          } else if (al_eq(op, al_sym("align16"))) {
+          } else if (al_eq(op, al_sym("align16")) || al_eq(op, al_sym("align16-pad"))) {
             return int64_t{16};
           } else {
             return int64_t{8};
@@ -5177,13 +5179,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto xar_case_k = op;
     if (al_equal(xar_case_k, al_sym("lbl"))) {
       return xa_be_a64_fn_encode_loop_env(al_tail(forms), pos, fenv, acc, rels, widx, ven_gtbl);
-    } else if (al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align32"))) {
+    } else if (al_equal(xar_case_k, al_sym("align8")) || al_equal(xar_case_k, al_sym("align16")) || al_equal(xar_case_k, al_sym("align16-pad")) || al_equal(xar_case_k, al_sym("align32"))) {
       const auto pad = xa_be_a64_align_pad(
         pos,
         [&]() -> AlVal {
           if (al_eq(op, al_sym("align32"))) {
             return int64_t{32};
-          } else if (al_eq(op, al_sym("align16"))) {
+          } else if (al_eq(op, al_sym("align16")) || al_eq(op, al_sym("align16-pad"))) {
             return int64_t{16};
           } else {
             return int64_t{8};

@@ -1314,6 +1314,7 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-read-i32-vec-into!") ||
 			alEqual(s, "ffi-write-i32-vec") ||
 			alEqual(s, "ffi-read-bytes-into!") ||
+			alEqual(s, "ffi-crc32") ||
 			alEqual(s, "ffi-crc32c") ||
 			alEqual(s, "ffi-xxh64") ||
 			alEqual(s, "ffi-find-byte") ||

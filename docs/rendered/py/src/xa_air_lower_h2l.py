@@ -776,7 +776,7 @@ def xa_air_l_r1w_blks(blocks, b, nb, tm, acc, chg):
             acc
         ), (chg if al_truthy(chg) else al_bool((not (ni is None)))))
 
-# Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
+# Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `(l.sar _ 3)`.
 # local
 def xa_air_l_r1w_need_insts(insts, i: int, n: int, mask: int) -> int:
     if ((i >= n) or al_num_eq(mask, 7)):
@@ -785,7 +785,16 @@ def xa_air_l_r1w_need_insts(insts, i: int, n: int, mask: int) -> int:
         ins = al_vec_ref(insts, i)
         o0 = (ins[2] if vecp(ins) else xa_air_inst_op(ins))
         op = (o0 if stringp(o0) else str(o0))
-        m1 = ((mask | 1) if (al_equal(op, "l.mul") or al_equal(op, "l.mul.ovf")) else ((mask | 2) if al_equal(op, "l.fix.word") else ((mask | 4) if al_equal(op, "l.sar") else mask)))
+        c0 = (al_at(op, 0) if (al_len(op) >= 5) else 0)
+        c2 = (al_at(op, 2) if al_num_eq(c0, 108) else 0)
+        m1 = ((mask | 1) if (al_num_eq(c2, 109) and (al_equal(op, "l.mul") or al_equal(op, "l.mul.ovf"))) else ((mask | 2) if (al_num_eq(c2, 102) and al_equal(op, "l.fix.word")) else ((
+            lambda as_:
+                (
+                    (mask | 4)
+                    if (pairp(as_) and pairp(tail(as_)) and al_equal(nth(1, as_), [sym("imm-i"), 3]))
+                    else mask
+                )
+        )(xa_air_inst_args(ins)) if (al_num_eq(c2, 115) and al_equal(op, "l.sar") and al_num_eq((mask & 4), 0)) else mask)))
         return xa_air_l_r1w_need_insts(insts, al_wrap((i + 1)), n, m1)
 
 # Bitmask of R1W-relevant ops across `blocks[b..nb)` (bits 1=mul, 2=fix.word, 4=sar).
@@ -803,35 +812,43 @@ def xa_air_l_r1w_needs_mask(blocks, b: int, nb: int, mask: int) -> int:
 # shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
 # Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 def xa_air_l_r1w_fn(fn):
+    return xa_air_l_r1w_fn_ex(fn, None)
+
+# Extended R1W legalization (`rt0-p = t` enables runtime-checked `tag0` facts from `(w & 7) == 0` branches on x86-64).
+def xa_air_l_r1w_fn_ex(fn, rt0_p):
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
     mask = (0 if al_num_eq(nb, 0) else xa_air_l_r1w_needs_mask(blocks, 0, nb, 0))
     if ((not al_num_eq((mask & 3), 3)) and (not al_num_eq((mask & 5), 5))):
         return fn
     else:
-        fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn))
-        sm_bs = (
+        need_sm = al_bool((not al_num_eq((mask & 4), 0)))
+        sm_r = (
             None
-            if al_num_eq((mask & 4), 0)
-            else xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, xa_air_fn_blkidx(fn))
+            if (not al_truthy(need_sm))
+            else xa_air_l_r1w_sarmul_run(blocks, nb, xa_air_fn_blkidx(fn))
         )
+        sm_bs = (head(sm_r) if pairp(sm_r) else None)
+        sm_fx = (tail(sm_r) if pairp(sm_r) else None)
         fn1 = (fn if (sm_bs is None) else xa_air_opt_rebuild_fn_bi(fn, sm_bs, xa_air_fn_blkidx(fn)))
         bs1 = xa_air_fn_blocks(fn1)
-        fx_in1 = (
-            fx_in
-            if ((sm_bs is None) or (not al_num_eq((mask & 3), 3)))
-            else xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn1))
-        )
         tm = (
             {}
             if (not al_num_eq((mask & 3), 3))
             else (
-                lambda preds0:
+                lambda fx_in1:
                     (
-                        lambda preds:
-                            xa_air_l_r1w_taint_fix(bs1, nb, fn1, preds, {}, fx_in1)
-                    )(xa_air_l_r1w_preds(bs1, 0, nb, preds0))
-            )(map_put({}, xa_air_blk_name(bs1[0]), cons(1, -1)))
+                        lambda preds0:
+                            (
+                                lambda preds:
+                                    xa_air_l_r1w_taint_fix(bs1, nb, fn1, preds, {}, fx_in1)
+                            )(xa_air_l_r1w_preds(bs1, 0, nb, preds0))
+                    )(map_put({}, xa_air_blk_name(bs1[0]), cons(1, -1)))
+            )((
+                    sm_fx
+                    if ((not al_truthy(rt0_p)) and (sm_bs is None) and (not (sm_fx is None)))
+                    else xa_air_l_r1w_fx_run_ex(bs1, nb, xa_air_fn_blkidx(fn1), rt0_p)
+                ))
         )
         tb = (None if al_num_eq(al_len(tm), 0) else xa_air_l_r1w_blks(bs1, 0, nb, tm, None, None))
         if (not (tb is None)):
@@ -1518,10 +1535,13 @@ def xa_air_h2l_build_data_kinds(data, acc):
                                                             (
                                                                 lambda acc2:
                                                                     (
-                                                                        xa_sb_put(("$u:" + nth(0, d)), True, acc2)
-                                                                        if ((nv >= 0) and (nv < 18446744073709551616))
-                                                                        else acc2
-                                                                    )
+                                                                        lambda acc3:
+                                                                            (
+                                                                                xa_sb_put(("$u:" + nth(0, d)), True, acc3)
+                                                                                if ((nv >= 0) and (nv < 18446744073709551616))
+                                                                                else acc3
+                                                                            )
+                                                                    )((xa_sb_put("$has-bs", True, xa_sb_put(("$bs:" + nth(0, d)), -1, acc2)) if (nv < -1152921504606846976) else (xa_sb_put("$has-bs", True, xa_sb_put(("$bs:" + nth(0, d)), 1, acc2)) if (nv > 1152921504606846975) else acc2)))
                                                             )(xa_sb_put(("$i:" + nth(0, d)), i64v, acc1))
                                                     )(((u64 - 18446744073709551616) if (u64 >= 9223372036854775808) else u64))
                                             )((nv % 18446744073709551616))
@@ -2603,40 +2623,6 @@ def xa_air_h2l_emit_gen_arith(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_co
         st8 = xa_air_h2l_open_blk(sblk, None, ["cold"], xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fvr)], src), tail(fvr)))
         svr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rt_lbl], a_op, b_op], st8)
         return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(svr)], src), tail(svr)))
-
-# Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
-def xa_air_h2l_emit_gen_cmp(info, a_op, b_op, dst, a_fix, b_fix, a_const, b_const, st):
-    if (al_truthy(xa_air_h2l_st_sz_p(st)) and
-        (not al_truthy(xa_air_h2l_st_sz_wasm_p(st))) and
-        (not (al_truthy(a_fix) and al_truthy(b_fix)))):
-        return xa_air_h2l_emit_gen_cmp_rt(nth(1, info), a_op, b_op, dst, st)
-    else:
-        lcmp = nth(0, info)
-        rt_lbl = nth(1, info)
-        src = xa_air_h2l_st_src(st)
-        ar = xa_air_h2l_fx_unbox(a_op, a_const, st)
-        wa_op = head(ar)
-        br = xa_air_h2l_fx_unbox(b_op, b_const, tail(ar))
-        wb_op = head(br)
-        cr = xa_air_h2l_fx_tag_cond(wa_op, wb_op, a_fix, b_fix, tail(br))
-        ok_v = head(cr)
-        st1 = tail(cr)
-        if (ok_v is None):
-            return xa_air_h2l_emit_dst(dst, "b1", lcmp, [wa_op, wb_op], None, st1)
-        else:
-            brf = xa_air_h2l_fresh_blk(st1)
-            fblk = head(brf)
-            brs = xa_air_h2l_fresh_blk(tail(brf))
-            sblk = head(brs)
-            brj = xa_air_h2l_fresh_blk(tail(brs))
-            jblk = head(brj)
-            st3 = xa_air_h2l_open_blk(fblk, None, None, xa_air_h2l_close_blk(xa_air_h2l_br_term(ok_v, fblk, None, sblk, None, src), tail(brj)))
-            fcr = xa_air_h2l_emit_fresh("b1", lcmp, [wa_op, wb_op], st3)
-            st5 = xa_air_h2l_open_blk(sblk, None, ["cold"], xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(fcr)], src), tail(fcr)))
-            srr = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), rt_lbl], a_op, b_op], st5)
-            swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr))
-            scr = xa_air_h2l_emit_fresh("b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7]], tail(swr))
-            return xa_air_h2l_open_blk(jblk, [[dst, "b1", None]], None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(scr)], src), tail(scr)))
 
 # Emit the chained fast-path guards (fixnum tags, non-zero divisor, and `INT_MIN / -1` overflow) routing
 # edge cases to the runtime fallback.

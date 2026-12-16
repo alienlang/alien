@@ -2961,7 +2961,7 @@ xa_be_a64_leaf_u_try_td_opt_u(D, Flbl, Idx, Td, UntagP, Pu) ->
     al_cons(case (U =:= nil orelse U =:= []) of
     true -> nil;
     false ->
-        Lfn = al_nth(0, U),
+        Lfn = xa_be_leaf_cse_fn(al_nth(0, U)),
         Tags = al_nth(1, U),
         Wits = al_nth(2, U),
         Mdata = xa_be_leaf_idx_mod_data(Idx),

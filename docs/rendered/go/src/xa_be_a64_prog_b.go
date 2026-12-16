@@ -2276,13 +2276,16 @@ func xaBeA64EncTextXaoLoop(forms any, pos any, tbl any, chs any, defs any, rels 
 				}(),
 				rels,
 			)
-		} else if (alEq(op, alSym("align8")) || alEq(op, alSym("align16")) || alEq(op, alSym("align32"))) {
+		} else if (alEq(op, alSym("align8")) ||
+			alEq(op, alSym("align16")) ||
+			alEq(op, alSym("align16-pad")) ||
+			alEq(op, alSym("align32"))) {
 			pad := xaBeA64AlignPad(
 				pos,
 				func() any {
 					if alEq(op, alSym("align32")) {
 						return 32
-					} else if alEq(op, alSym("align16")) {
+					} else if (alEq(op, alSym("align16")) || alEq(op, alSym("align16-pad"))) {
 						return 16
 					} else {
 						return 8
@@ -4194,28 +4197,26 @@ func xaBeA64LeafChkOrGrp(ps any, i any, ptr56P any, first any, slow any, acc any
 			hit := func() any { if alTruthy(ptr56P) { return (alEqual(fty, "leaf-ptr56") || alEqual(fty, "leaf-rawptr56")) }; return (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) }()
 			if (!alTruthy(hit)) {
 				return xaBeA64LeafChkOrGrp(alTail(ps), alWrap((i + 1)), ptr56P, first, slow, acc)
+			} else if (first == nil) {
+				return xaBeA64LeafChkOrGrp(alTail(ps), alWrap((i + 1)), ptr56P, i, slow, acc)
+			} else if numberp(first) {
+				return xaBeA64LeafChkOrGrp(
+					alTail(ps),
+					alWrap((i + 1)),
+					ptr56P,
+					alSym("many"),
+					slow,
+					alCons([]any{alSym("orr-r"), 9, first, i}, acc),
+				)
 			} else {
-				if (first == nil) {
-					return xaBeA64LeafChkOrGrp(alTail(ps), alWrap((i + 1)), ptr56P, i, slow, acc)
-				} else if numberp(first) {
-					return xaBeA64LeafChkOrGrp(
-						alTail(ps),
-						alWrap((i + 1)),
-						ptr56P,
-						alSym("many"),
-						slow,
-						alCons([]any{alSym("orr-r"), 9, first, i}, acc),
-					)
-				} else {
-					return xaBeA64LeafChkOrGrp(
-						alTail(ps),
-						alWrap((i + 1)),
-						ptr56P,
-						alSym("many"),
-						slow,
-						alCons([]any{alSym("orr-r"), 9, 9, i}, acc),
-					)
-				}
+				return xaBeA64LeafChkOrGrp(
+					alTail(ps),
+					alWrap((i + 1)),
+					ptr56P,
+					alSym("many"),
+					slow,
+					alCons([]any{alSym("orr-r"), 9, 9, i}, acc),
+				)
 			}
 		}
 	}
@@ -4224,9 +4225,10 @@ func xaBeA64LeafChkOrGrp(ps any, i any, ptr56P any, first any, slow any, acc any
 // Reject out-of-range integer/pointer args before touching any incoming C
 // register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 func xaBeA64LeafCheckArgs(ps any, i any, slow any, acc any) any {
-	a0 := xaBeA64LeafChkOrGrp(ps, i, true, nil, slow, acc)
-	a1 := xaBeA64LeafChkOrGrp(ps, i, nil, nil, slow, a0)
-	return xaBeA64LeafCheckI64(ps, i, slow, a1)
+	__th_1 := acc
+	__th_2 := xaBeA64LeafChkOrGrp(ps, i, true, nil, slow, __th_1)
+	__th_3 := xaBeA64LeafChkOrGrp(ps, i, nil, nil, slow, __th_2)
+	return xaBeA64LeafCheckI64(ps, i, slow, __th_3)
 }
 
 // local
@@ -4286,7 +4288,14 @@ func xaBeA64LeafFirstLbl(ir any) any {
 	} else if (pairp(alHead(ir)) &&
 		alTruthy(xaBeX64LeafInP(
 			alHead(alHead(ir)),
-			[]any{alSym("align"), alSym("align8"), alSym("align16"), alSym("align32"), alSym("p2align")},
+			[]any{
+				alSym("align"),
+				alSym("align8"),
+				alSym("align16"),
+				alSym("align16-pad"),
+				alSym("align32"),
+				alSym("p2align"),
+			},
 		))) {
 		return xaBeA64LeafFirstLbl(alTail(ir))
 	} else {
@@ -4435,8 +4444,7 @@ func xaA64mdProbeIr(lbl any) any {
 			__th_31 := alCons([]any{alSym("movz"), 0, 7, 0}, __th_30)
 			__th_32 := alCons([]any{alSym("lbl"), ".La_md_ret"}, __th_31)
 			__th_33 := alCons([]any{alSym("add-i"), 31, 31, 32}, __th_32)
-			__th_34 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_33)
-			return alCons([]any{alSym("ret")}, __th_34)
+			return alCons([]any{alSym("ret")}, __th_33)
 		}(),
 	)
 }
@@ -4562,8 +4570,7 @@ func xaA64mdCrc32IeeeIr(lbl any) any {
 			__th_9 := alCons([]any{alSym("ubfm"), 0, 0, 32, 63}, __th_8)
 			__th_10 := alCons([]any{alSym("mvn-r"), 0, 0}, __th_9)
 			__th_11 := alCons([]any{alSym("ubfm"), 0, 0, 0, 31}, __th_10)
-			__th_12 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_11)
-			return alCons([]any{alSym("ret")}, __th_12)
+			return alCons([]any{alSym("ret")}, __th_11)
 		}(),
 	)
 }

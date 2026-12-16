@@ -8703,6 +8703,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         kfix1,
         a_const,
         b_const,
+        valtbl,
+        blocks,
         st0
       );
     } else if (al_equal(op, "h.div") || al_equal(op, "h.mod")) {

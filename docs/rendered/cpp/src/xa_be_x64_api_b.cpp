@@ -2824,14 +2824,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_and(
     al_is_str(tgt),
     [&]() -> AlVal {
-      return [&]() -> AlVal {
-        const auto xar_case_k = tgt;
-        if (al_equal(xar_case_k, "rt_b_bytes_skip_ws") || al_equal(xar_case_k, "rt_b_bytes_scan_atom") || al_equal(xar_case_k, "rt_b_bytes_find_byte") || al_equal(xar_case_k, "rt_b_bytes_find_byte_in") || al_equal(xar_case_k, "rt_b_bytes_find_html_special") || al_equal(xar_case_k, "rt_b_len") || al_equal(xar_case_k, "rt_b_vec_len") || al_equal(xar_case_k, "rt_b_str_len") || al_equal(xar_case_k, "rt_b_map_len") || al_equal(xar_case_k, "rt_b_at") || al_equal(xar_case_k, "rt_b_vec_ref") || al_equal(xar_case_k, "rt_b_car") || al_equal(xar_case_k, "rt_b_cdr") || al_equal(xar_case_k, "rt_b_nth") || al_equal(xar_case_k, "rt_b_map_get") || al_equal(xar_case_k, "rt_b_map_get_id_sub") || al_equal(xar_case_k, "rt_b_map_get_sym_raw") || al_equal(xar_case_k, "rt_b_map_has_sym_raw") || al_equal(xar_case_k, "rt_b_map_get_str_sub") || al_equal(xar_case_k, "rt_add2") || al_equal(xar_case_k, "rt_sub2") || al_equal(xar_case_k, "rt_mul2") || al_equal(xar_case_k, "rt_div2") || al_equal(xar_case_k, "rt_mod2") || al_equal(xar_case_k, "rt_neg") || al_equal(xar_case_k, "rt_add2_fold") || al_equal(xar_case_k, "rt_sub2_fold") || al_equal(xar_case_k, "rt_mul2_fold") || al_equal(xar_case_k, "rt_i64_to_val") || al_equal(xar_case_k, "rt_u64_to_val") || al_equal(xar_case_k, "rt_str_range_to_sym") || al_equal(xar_case_k, "rt_str_range_to_str")) {
-          return true;
-        } else {
-          return nullptr;
-        }
-      }();
+      return xa_set_has(
+        tgt,
+        " rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_len rt_b_vec_len rt_b_str_len rt_b_map_len rt_b_at rt_b_vec_ref rt_b_car rt_b_cdr rt_b_nth rt_b_map_get rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_i64_to_val rt_u64_to_val rt_str_range_to_sym rt_str_range_to_str rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c "
+      );
     }
   );
 }
@@ -3913,10 +3909,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 /// unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 [[nodiscard]] AlVal xa_be_x64_ra_remat_core(auto air_fn00, auto fast_ra_p, auto check_p, auto target, auto nogc_fns, auto ipra_m, auto fn_lbl_map) {
-  const auto air_fn0a = xa_air_l_r1w_fn(air_fn00);
+  const auto air_fn0a = xa_air_l_r1w_fn_ex(air_fn00, (!al_truthy(fast_ra_p)));
   const auto air_fn0 = xa_be_x64_vsib_fold_fn(air_fn0a);
   const auto air_fn1 = al_if(al_truthy(fast_ra_p), [&]() { return air_fn0; }, [&]() { return xa_air_ra_remat_presplit(air_fn0, target); });
-  const auto air_fn = al_if(al_eq(air_fn1, air_fn0a), [&]() { return air_fn1; }, [&]() { return xa_air_l_r1w_fn(air_fn1); });
+  const auto air_fn = al_if(al_eq(air_fn1, air_fn0a), [&]() { return air_fn1; }, [&]() { return xa_air_l_r1w_fn_ex(air_fn1, (!al_truthy(fast_ra_p))); });
   const auto r0 = xa_be_x64_ra_remat_once(air_fn, fast_ra_p, check_p, target, nogc_fns, ipra_m);
   return xa_be_x64_r1w_post_ra_fix(
     al_nth(int64_t{0}, r0),

@@ -2049,10 +2049,10 @@ xa_be_x64_r1w_preserves_vk1_p(Ins, OkVal, OkI64, Gb, DecM) ->
 xa_be_x64_r1w_rt_vk1_p(Tgt) ->
     case is_list(Tgt) of
         true ->
-            case Tgt of
-                AlCase_1 when AlCase_1 =:= "rt_b_bytes_skip_ws"; AlCase_1 =:= "rt_b_bytes_scan_atom"; AlCase_1 =:= "rt_b_bytes_find_byte"; AlCase_1 =:= "rt_b_bytes_find_byte_in"; AlCase_1 =:= "rt_b_bytes_find_html_special"; AlCase_1 =:= "rt_b_len"; AlCase_1 =:= "rt_b_vec_len"; AlCase_1 =:= "rt_b_str_len"; AlCase_1 =:= "rt_b_map_len"; AlCase_1 =:= "rt_b_at"; AlCase_1 =:= "rt_b_vec_ref"; AlCase_1 =:= "rt_b_car"; AlCase_1 =:= "rt_b_cdr"; AlCase_1 =:= "rt_b_nth"; AlCase_1 =:= "rt_b_map_get"; AlCase_1 =:= "rt_b_map_get_id_sub"; AlCase_1 =:= "rt_b_map_get_sym_raw"; AlCase_1 =:= "rt_b_map_has_sym_raw"; AlCase_1 =:= "rt_b_map_get_str_sub"; AlCase_1 =:= "rt_add2"; AlCase_1 =:= "rt_sub2"; AlCase_1 =:= "rt_mul2"; AlCase_1 =:= "rt_div2"; AlCase_1 =:= "rt_mod2"; AlCase_1 =:= "rt_neg"; AlCase_1 =:= "rt_add2_fold"; AlCase_1 =:= "rt_sub2_fold"; AlCase_1 =:= "rt_mul2_fold"; AlCase_1 =:= "rt_i64_to_val"; AlCase_1 =:= "rt_u64_to_val"; AlCase_1 =:= "rt_str_range_to_sym"; AlCase_1 =:= "rt_str_range_to_str" -> true;
-                _ -> nil
-            end;
+            xa_set_has(
+                Tgt,
+                " rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_html_special rt_b_len rt_b_vec_len rt_b_str_len rt_b_map_len rt_b_at rt_b_vec_ref rt_b_car rt_b_cdr rt_b_nth rt_b_map_get rt_b_map_get_id_sub rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_i64_to_val rt_u64_to_val rt_str_range_to_sym rt_str_range_to_str rt_ffi_read_i64_fx rt_ffi_read_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_u64_be rt_ffi_read_u8 rt_ffi_ptr_add rt_ffi_crc32 rt_ffi_crc32c "
+            );
         false -> nil
     end.
 
@@ -3015,7 +3015,7 @@ xa_be_x64_r1w_post_ra_fix(AirFn, Mir, Ra, FastRaP, CheckP, Target, NogcFns, Ipra
 %% (xa-air-l-r1w-fn), vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn), RA runs, and post-RA
 %% unguarded-param R1 legalization fires only if an unguarded-param `i64` actually lost `vkind = 1` via raw spill.
 xa_be_x64_ra_remat_core(AirFn00, FastRaP, CheckP, Target, NogcFns, IpraM, FnLblMap) ->
-    AirFn0a = xa_air_l_r1w_fn(AirFn00),
+    AirFn0a = xa_air_l_r1w_fn_ex(AirFn00, (not al_truthy(FastRaP))),
     AirFn0 = xa_be_x64_vsib_fold_fn(AirFn0a),
     AirFn1 = case al_truthy(FastRaP) of
         true -> AirFn0;
@@ -3023,7 +3023,7 @@ xa_be_x64_ra_remat_core(AirFn00, FastRaP, CheckP, Target, NogcFns, IpraM, FnLblM
     end,
     AirFn = case (AirFn1 =:= AirFn0a) of
         true -> AirFn1;
-        false -> xa_air_l_r1w_fn(AirFn1)
+        false -> xa_air_l_r1w_fn_ex(AirFn1, (not al_truthy(FastRaP)))
     end,
     R0 = xa_be_x64_ra_remat_once(AirFn, FastRaP, CheckP, Target, NogcFns, IpraM),
     xa_be_x64_r1w_post_ra_fix(

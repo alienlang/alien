@@ -3086,41 +3086,52 @@ xcb_simd_op_err(Op, Ins) ->
                                             end;
                                         false -> nil
                                     end;
-                                    false -> case ((Op =:= 112) orelse
-                                        (Op =:= 155) orelse
-                                        (Op =:= 157) orelse
-                                        (Op =:= 221) orelse
-                                        (Op =:= 223) orelse
-                                        (Op =:= 239) orelse
-                                        (Op =:= 253) orelse
-                                        (Op =:= 254) orelse
-                                        (Op =:= 255) orelse
-                                        (Op =:= 262) orelse
-                                        (Op =:= 265) orelse
-                                        (Op =:= 274) orelse
-                                        (Op =:= 275)) of
-                                        true -> case (Al =:= 4) of
+                                    false -> case (Op =:= 278) of
+                                        true -> case (Al =:= 5) of
                                             true ->
                                                 case al_truthy(xav_reg_ok_p(R2)) of
                                                     true ->
-                                                        case al_truthy(fixnump(R3)) of true -> ((R3 >= 0) andalso (R3 =< 255)); false -> nil end;
+                                                        case al_truthy(xav_reg_ok_p(R3)) of true -> xav_reg_ok_p(al_nth(4, Ins)); false -> nil end;
                                                     false -> nil
                                                 end;
                                             false -> nil
                                         end;
-                                        false -> case ((Op =:= 110) orelse (Op =:= 125)) of
-                                            true -> case ((Al =:= 4) orelse ((Al =:= 5) andalso (al_nth(4, Ins) =:= 0))) of
+                                        false -> case ((Op =:= 112) orelse
+                                            (Op =:= 155) orelse
+                                            (Op =:= 157) orelse
+                                            (Op =:= 221) orelse
+                                            (Op =:= 223) orelse
+                                            (Op =:= 239) orelse
+                                            (Op =:= 253) orelse
+                                            (Op =:= 254) orelse
+                                            (Op =:= 255) orelse
+                                            (Op =:= 262) orelse
+                                            (Op =:= 265) orelse
+                                            (Op =:= 274) orelse
+                                            (Op =:= 275)) of
+                                            true -> case (Al =:= 4) of
                                                 true ->
-                                                    case al_truthy(xav_reg_ok_p(R2)) of true -> xav_reg_ok_p(R3); false -> nil end;
+                                                    case al_truthy(xav_reg_ok_p(R2)) of
+                                                        true ->
+                                                            case al_truthy(fixnump(R3)) of true -> ((R3 >= 0) andalso (R3 =< 255)); false -> nil end;
+                                                        false -> nil
+                                                    end;
                                                 false -> nil
                                             end;
-                                            false -> case (al_truthy(xcb_fma_p(Op)) orelse al_truthy(xcb_simd_three_p(Op))) of
-                                                true -> case (Al =:= 4) of
+                                            false -> case ((Op =:= 110) orelse (Op =:= 125)) of
+                                                true -> case ((Al =:= 4) orelse ((Al =:= 5) andalso (al_nth(4, Ins) =:= 0))) of
                                                     true ->
                                                         case al_truthy(xav_reg_ok_p(R2)) of true -> xav_reg_ok_p(R3); false -> nil end;
                                                     false -> nil
                                                 end;
-                                                false -> case (Al =:= 3) of true -> xav_reg_ok_p(R2); false -> nil end
+                                                false -> case (al_truthy(xcb_fma_p(Op)) orelse al_truthy(xcb_simd_three_p(Op))) of
+                                                    true -> case (Al =:= 4) of
+                                                        true ->
+                                                            case al_truthy(xav_reg_ok_p(R2)) of true -> xav_reg_ok_p(R3); false -> nil end;
+                                                        false -> nil
+                                                    end;
+                                                    false -> case (Al =:= 3) of true -> xav_reg_ok_p(R2); false -> nil end
+                                                end
                                             end
                                         end
                                     end
@@ -3221,14 +3232,17 @@ xcb_simd_read(St, Op, Ins) ->
                                                     true -> [xcb_ymm(St, X1), xcb_ymm(St, X2), xcb_ymm(St, al_nth(3, Ins))];
                                                     false -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + X2))), xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))]
                                                 end;
-                                                false -> case al_truthy(xcb_simd_three_p(Op)) of
-                                                    true -> case al_truthy(V256) of
-                                                        true -> [xcb_ymm(St, X2), xcb_ymm(St, al_nth(3, Ins))];
-                                                        false -> [xcb_reg(St, al_wrap((16 + X2))), xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))]
-                                                    end;
-                                                    false -> case (Op =:= 158) of
-                                                        true -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + X2))), xcb_reg(St, 16)];
-                                                        false -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + X2)))]
+                                                false -> case (Op =:= 278) of
+                                                    true -> [xcb_ymm(St, X2), xcb_ymm(St, al_nth(3, Ins)), xcb_ymm(St, al_nth(4, Ins))];
+                                                    false -> case al_truthy(xcb_simd_three_p(Op)) of
+                                                        true -> case al_truthy(V256) of
+                                                            true -> [xcb_ymm(St, X2), xcb_ymm(St, al_nth(3, Ins))];
+                                                            false -> [xcb_reg(St, al_wrap((16 + X2))), xcb_reg(St, al_wrap((16 + al_nth(3, Ins))))]
+                                                        end;
+                                                        false -> case (Op =:= 158) of
+                                                            true -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + X2))), xcb_reg(St, 16)];
+                                                            false -> [xcb_reg(St, D), xcb_reg(St, al_wrap((16 + X2)))]
+                                                        end
                                                     end
                                                 end
                                             end
@@ -3406,7 +3420,9 @@ xcb_simd_three_p(Op) ->
             269,
             270,
             273,
-            276
+            276,
+            277,
+            278
         ]
     ).
 
@@ -5367,8 +5383,8 @@ xcb_avx2_all_fail_p(C0, St, Xs, Idx, WantK, Needle) ->
             end
     end.
 
-%% Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
-%% 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+%% Direct xcb-step CT checks for all 11 AVX/AVX2 opcodes 268..278: upper-lane 256-bit taint flow from every source
+%% (including 3-source vpblendvb mask), 256-bit VEX destination clearing, GPR-only movemask writes, vcmppd FP sink, and bounds.
 % local
 % -spec xcb_avx2_268_276_selftest_ok_p(xai_cfg_map(), any()) -> boolean().
 xcb_avx2_268_276_selftest_ok_p(C0, St0) ->
@@ -5404,7 +5420,12 @@ xcb_avx2_268_276_selftest_ok_p(C0, St0) ->
         [274, 3, 1, 7],
         [275, 3, 1, 5],
         [276, 3, 1, 2, 170],
-        [276, 3, 2, 1, 170]
+        [276, 3, 2, 1, 170],
+        [277, 3, 1, 2],
+        [277, 3, 2, 1],
+        [278, 3, 1, 2, 2],
+        [278, 3, 2, 1, 2],
+        [278, 3, 2, 2, 1]
     ],
     PubClear = [
         [268, 8, 1, 2],
@@ -5417,7 +5438,10 @@ xcb_avx2_268_276_selftest_ok_p(C0, St0) ->
         [275, 8, 1, 0],
         [275, 8, 1, 255],
         [276, 8, 1, 2, 0],
-        [276, 8, 1, 2, 255]
+        [276, 8, 1, 2, 255],
+        [277, 8, 1, 2],
+        [278, 8, 1, 2, 2],
+        [278, 8, 1, 1, 2]
     ],
     BadOps = [
         [268, -1, 1, 2],
@@ -5471,7 +5495,18 @@ xcb_avx2_268_276_selftest_ok_p(C0, St0) ->
         [276, 8, 1, 2, 1.0],
         [276, 8, 1, 2, nil],
         [276, 8, 1, 2],
-        [276, 8, 1, 2, 170, 0]
+        [276, 8, 1, 2, 170, 0],
+        [277, 8, 16, 2],
+        [277, 8, 1],
+        [277, 8, 1, 2, 0],
+        [278, 16, 1, 2, 3],
+        [278, 8, 16, 2, 3],
+        [278, 8, 1, 16, 3],
+        [278, 8, 1, 2, 16],
+        [278, 8, 1, 2, -1],
+        [278, 8, 1, 2, nil],
+        [278, 8, 1, 2],
+        [278, 8, 1, 2, 3, 0]
     ],
     {values, C1, S1, K1, T1} = xcb_step(C0, StSec, [271, 0, 1], 0),
     {values, C2, S2, K2, T2} = xcb_step(C0, StSec, [272, 0, 1], 1),

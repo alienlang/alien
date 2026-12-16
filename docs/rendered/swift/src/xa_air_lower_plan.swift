@@ -589,21 +589,17 @@ func xaAirLFfiInlineP(_ rtName: Any?) -> Any? {
         rtName == "rt_ffi_write_u64_be")
 }
 
-/// Shared helper: from `(sum wp wo st)` produced by `xa-air-l-emit-ffi-addr-guard`, emit base `ptr`
-/// (`(l.i64.to.ptr (l.shr wp 3))`) and signed byte offset `(l.sar wo 3)` returning `(list ptr off st)`.
-private func xaAirLEmitFfiBaseOff(_ wp: Any?, _ wo: Any?, _ st: Any?) -> Any? {
-    let base = xaAirLEmit1("ffb", "i64", "l.shr", [["var", wp], ["imm-i", 3]], st)
-    let ptr = xaAirLEmit1Attrs("ffp", "ptr", "l.i64.to.ptr", [["var", base.0]], [["cap", "ffi"]], base.1)
+/// Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
+private func xaAirLEmitFfiBaseOff(_ base: Any?, _ wo: Any?, _ st: Any?) -> Any? {
+    let ptr = xaAirLEmit1Attrs("ffp", "ptr", "l.i64.to.ptr", [["var", base]], [["cap", "ffi"]], st)
     let off = xaAirLEmit1("ffo", "i64", "l.sar", [["var", wo], ["imm-i", 3]], ptr.1)
     return [ptr.0, off.0, off.1]
 }
 
-/// Guard inline scalar FFI base pointer and offset as fixnums with `wp > 0` and non-wrapping sum; branch to
-/// `b-cold` on any edge case and leave the fast block open returning `(list sum wp wo st)`.
-func xaAirLEmitFfiAddrGuard(_ pv: Any?, _ offv: Any?, _ allowZeroSumP: Any?, _ bCold: Any?, _ st: Any?) -> Any? {
-    let wpr = xaAirLEmit1("fpw", "i64", "l.val.bits", [["var", pv]], st)
-    let wp = wpr.0
-    let ptg = xaAirLEmit1("fpt", "i64", "l.and", [["var", wp], ["imm-i", 7]], wpr.1)
+/// Guard inline scalar FFI base pointer (already extracted as `wp` with pre-untagged `base` before `sb2`) and offset
+/// as fixnums with `wp > 0` and non-wrapping sum; returns `(list sum base wo st)`.
+func xaAirLEmitFfiAddrGuard(_ wp: Any?, _ base: Any?, _ offv: Any?, _ allowZeroSumP: Any?, _ bCold: Any?, _ st: Any?) -> Any? {
+    let ptg = xaAirLEmit1("fpt", "i64", "l.and", [["var", wp], ["imm-i", 7]], st)
     let pfix = xaAirLEmit1("fpf", "b1", "l.eq", [["var", ptg.0], ["imm-i", 0]], ptg.1)
     let bp1 = xaAirLFreshBlk("ffp_", pfix.1)
     let st1 = xaAirLCloseBlk(
@@ -647,7 +643,7 @@ func xaAirLEmitFfiAddrGuard(_ pv: Any?, _ offv: Any?, _ allowZeroSumP: Any?, _ b
         ),
         bfast.1
     )
-    return [sum, wp, wo, xaAirLOpenBlk(bfast.0, nil, nil, st4)]
+    return [sum, base, wo, xaAirLOpenBlk(bfast.0, nil, nil, st4)]
 }
 
 /// Guard an inline FFI write value as a fixnum (and in `[0..255]` when `u8-p` is true), branching to
@@ -687,10 +683,10 @@ func xaAirLEmitFfiColdJoin(_ rtName: Any?, _ vnames: Any?, _ bCold: Any?, _ bJoi
 }
 
 /// Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
-private func xaAirLEmitFfiI32(_ rtName: Any?, _ pv: Any?, _ offv: Any?, _ vnames: Any?, _ bCold: Any?, _ bJoin: Any?, _ st0: Any?) -> Any? {
+private func xaAirLEmitFfiI32(_ rtName: Any?, _ wp: Any?, _ base: Any?, _ offv: Any?, _ vnames: Any?, _ bCold: Any?, _ bJoin: Any?, _ st0: Any?) -> Any? {
     if (rtName == "rt_ffi_write_i32" || rtName == "rt_ffi_write_u32_be") {
         let beP = rtName == "rt_ffi_write_u32_be"
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let vr = xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, nth(3, gr))
         let iv = xaAirLEmit1("ffi", "i64", "l.sar", [["var", vr.0], ["imm-i", 3]], vr.1)
         let ok = ({
@@ -726,7 +722,7 @@ private func xaAirLEmitFfiI32(_ rtName: Any?, _ pv: Any?, _ offv: Any?, _ vnames
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else {
         let beP = rtName == "rt_ffi_read_u32_be"
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let bo = xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
         let wr0 = xaAirLEmit1(
             "ffw",
@@ -746,9 +742,9 @@ private func xaAirLEmitFfiI32(_ rtName: Any?, _ pv: Any?, _ offv: Any?, _ vnames
 }
 
 /// Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
-private func xaAirLEmitFfiU64Be(_ rtName: Any?, _ pv: Any?, _ offv: Any?, _ vnames: Any?, _ bCold: Any?, _ bJoin: Any?, _ st0: Any?) -> Any? {
+private func xaAirLEmitFfiU64Be(_ rtName: Any?, _ wp: Any?, _ base: Any?, _ offv: Any?, _ vnames: Any?, _ bCold: Any?, _ bJoin: Any?, _ st0: Any?) -> Any? {
     if rtName == "rt_ffi_write_u64_be" {
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let vr = xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, nth(3, gr))
         let ok = xaAirLEmit1("ffq", "b1", "l.ge", [["var", vr.0], ["imm-i", 0]], vr.1)
         let bok = xaAirLFreshBlk("ffok_", ok.1)
@@ -775,7 +771,7 @@ private func xaAirLEmitFfiU64Be(_ rtName: Any?, _ pv: Any?, _ offv: Any?, _ vnam
         let stf = xaAirLCloseBlk(xaAirMkTerm("jump", [["blk-ref", bJoin, [["var", nr.0]]]], nil, nil), nr.1)
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else {
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let bo = xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
         let raw0 = xaAirLEmit1(
             "ffv",
@@ -811,24 +807,29 @@ func xaAirLEmitFfiScalar(_ rtName: Any?, _ vnames: Any?, _ st: Any?) -> Any? {
     let bj = xaAirLFreshBlk("ffjn_", bc.1)
     let bCold = bc.0
     let bJoin = bj.0
-    let st0 = (rtName == "rt_ffi_ptr_add" ? bj.1 : xaAirLEmitSb2Br(bCold, bj.1))
     let pv = nth(0, vnames)
     let offv = nth(1, vnames)
+    let ptrAddP = rtName == "rt_ffi_ptr_add"
+    let wpr = xaAirLEmit1("fpw", "i64", "l.val.bits", [["var", pv]], bj.1)
+    let wp = wpr.0
+    let bsr = (ptrAddP != nil ? (nil, wpr.1) : xaAirLEmit1("ffb", "i64", "l.shr", [["var", wp], ["imm-i", 3]], wpr.1))
+    let base = bsr.0
+    let st0 = (ptrAddP != nil ? bsr.1 : xaAirLEmitSb2Br(bCold, bsr.1))
     if (rtName == "rt_ffi_read_i32" ||
         rtName == "rt_ffi_read_u32" ||
         rtName == "rt_ffi_write_i32" ||
         rtName == "rt_ffi_read_u32_be" ||
         rtName == "rt_ffi_write_u32_be") {
-        return xaAirLEmitFfiI32(rtName, pv, offv, vnames, bCold, bJoin, st0)
+        return xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
     } else if (rtName == "rt_ffi_read_u64_be" || rtName == "rt_ffi_write_u64_be") {
-        return xaAirLEmitFfiU64Be(rtName, pv, offv, vnames, bCold, bJoin, st0)
-    } else if rtName == "rt_ffi_ptr_add" {
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, true, bCold, st0)
+        return xaAirLEmitFfiU64Be(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
+    } else if ptrAddP != nil {
+        let gr = xaAirLEmitFfiAddrGuard(wp, nil, offv, true, bCold, st0)
         let fwr = xaAirLEmit1Attrs("ffx", "val", "l.fix.word", [["var", gr.0]], [["tag0", true]], nth(3, gr))
         let stf = xaAirLCloseBlk(xaAirMkTerm("jump", [["blk-ref", bJoin, [["var", fwr.0]]]], nil, nil), fwr.1)
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else if (rtName == "rt_ffi_read_i64" || rtName == "rt_ffi_read_i64_fx") {
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let bo = xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
         let raw = xaAirLEmit1(
             "ffv",
@@ -856,7 +857,7 @@ func xaAirLEmitFfiScalar(_ rtName: Any?, _ vnames: Any?, _ st: Any?) -> Any? {
         let stf = xaAirLCloseBlk(xaAirMkTerm("jump", [["blk-ref", bJoin, [["var", fwr.0]]]], nil, nil), fwr.1)
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else if rtName == "rt_ffi_write_i64" {
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let vr = xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, nth(3, gr))
         let bo = xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), vr.1)
         let iv = xaAirLEmit1("ffi", "i64", "l.sar", [["var", vr.0], ["imm-i", 3]], nth(2, bo))
@@ -876,7 +877,7 @@ func xaAirLEmitFfiScalar(_ rtName: Any?, _ vnames: Any?, _ st: Any?) -> Any? {
         let stf = xaAirLCloseBlk(xaAirMkTerm("jump", [["blk-ref", bJoin, [["var", nr.0]]]], nil, nil), nr.1)
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else if rtName == "rt_ffi_read_u8" {
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let bo = xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
         let br = xaAirLEmit1(
             "ffb",
@@ -891,7 +892,7 @@ func xaAirLEmitFfiScalar(_ rtName: Any?, _ vnames: Any?, _ st: Any?) -> Any? {
         let stf = xaAirLCloseBlk(xaAirMkTerm("jump", [["blk-ref", bJoin, [["var", fwr.0]]]], nil, nil), fwr.1)
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else {
-        let gr = xaAirLEmitFfiAddrGuard(pv, offv, nil, bCold, st0)
+        let gr = xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
         let vr = xaAirLEmitFfiValGuard(nth(2, vnames), true, bCold, nth(3, gr))
         let bo = xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), vr.1)
         let iv = xaAirLEmit1("ffi", "i64", "l.shr", [["var", vr.0], ["imm-i", 3]], nth(2, bo))
@@ -4456,15 +4457,16 @@ private func xaAirLR1wHasSmB(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ s: Any?) -
 }
 
 /// Eliminate redundant `(l.sar w 3)` + `(l.mul sr 8*c)` (inline or hoisted `_lhk_`/`_c64_`) on proven-`tag0` `w`.
-func xaAirLR1wSarmulRun(_ blocks: Any?, _ nb: Any?, _ fxIn: Any?, _ blkidx: Any?) -> Any? {
-    if Int64(fxIn.count) == 0 {
+func xaAirLR1wSarmulRun(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?) -> Any? {
+    let sc = xaAirLR1wSar3B(blocks, 0, nb, [:], [:])
+    let sar3m = sc.0
+    let cm = sc.1
+    if (Int64(sar3m.count) == 0 || !((xaAirLR1wHasSmB(blocks, 0, nb, sar3m)) != nil)) {
         return nil
     } else {
-        let sc = xaAirLR1wSar3B(blocks, 0, nb, [:], [:])
-        let sar3m = sc.0
-        let cm = sc.1
-        if (Int64(sar3m.count) == 0 || !((xaAirLR1wHasSmB(blocks, 0, nb, sar3m)) != nil)) {
-            return nil
+        let fxIn = xaAirLR1wFxRun(blocks, nb, blkidx)
+        if Int64(fxIn.count) == 0 {
+            return (nil, fxIn)
         } else {
             let rt0In = xaAirLR1wFxRunEx(blocks, nb, blkidx, true)
             let nc = xaAirLR1wNcB(blocks, 0, nb, [:])
@@ -4474,11 +4476,11 @@ func xaAirLR1wSarmulRun(_ blocks: Any?, _ nb: Any?, _ fxIn: Any?, _ blkidx: Any?
             let r = (Int64(okCm.count) == Int64(krw0.count) ? r0 : xaAirLR1wSmB(blocks, 0, nb, fxIn, rt0In, nc, sar3m, cm, okCm, nil, [:], [:]))
             let rw = nth(1, r)
             if Int64(rw.count) == 0 {
-                return nil
+                return (nil, fxIn)
             } else {
                 let deadC = xaAirLR1wSmMrg(mapKeys(nth(2, r)), rw)
                 let live = xaAirLR1wCntB(nth(0, r), 0, nb, deadC, [:])
-                return xaAirLR1wSmFin(nth(0, r), 0, nb, deadC, live, okCm, cm, nil)
+                return (xaAirLR1wSmFin(nth(0, r), 0, nb, deadC, live, okCm, cm, nil), fxIn)
             }
         }
     }

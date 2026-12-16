@@ -2386,6 +2386,8 @@ func xcbSimdOpErr(_ op: Int64, _ ins: [Any]) -> String? {
                     (fixnump(nth(4, ins))) != nil &&
                     nth(4, ins) >= 0 &&
                     nth(4, ins) <= 255)
+            } else if op == 278 {
+                return (al == 5 && xavRegOkP(r2) != nil && xavRegOkP(r3) != nil && (xavRegOkP(nth(4, ins))) != nil)
             } else if (op == 112 ||
                 op == 155 ||
                 op == 157 ||
@@ -2486,6 +2488,8 @@ func xcbSimdRead(_ st: Any?, _ op: Int64, _ ins: [Any]) -> [Any] {
         } else {
             return [xcbReg(st, d), xcbReg(st, 16 + x2), xcbReg(st, 16 + nth(3, ins))]
         }
+    } else if op == 278 {
+        return [xcbYmm(st, x2), xcbYmm(st, nth(3, ins)), xcbYmm(st, nth(4, ins))]
     } else if xcbSimdThreeP(op) {
         if v256 != nil {
             return [xcbYmm(st, x2), xcbYmm(st, nth(3, ins))]
@@ -2644,7 +2648,9 @@ func xcbSimdThreeP(_ op: Int64) -> Bool {
             269,
             270,
             273,
-            276
+            276,
+            277,
+            278
         ]
     )
 }
@@ -4206,8 +4212,8 @@ private func xcbAvx2AllFailP(_ c0: XaiCfgMap, _ st: Any?, _ xs: [Any], _ idx: In
     }
 }
 
-/// Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
-/// 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+/// Direct xcb-step CT checks for all 11 AVX/AVX2 opcodes 268..278: upper-lane 256-bit taint flow from every source
+/// (including 3-source vpblendvb mask), 256-bit VEX destination clearing, GPR-only movemask writes, vcmppd FP sink, and bounds.
 private func xcbAvx2268276SelftestOkP(_ c0: XaiCfgMap, _ st0: Any?) -> Bool {
     let p0 = xctConst(0)
     let lo0 = xctConst(42)
@@ -4231,7 +4237,12 @@ private func xcbAvx2268276SelftestOkP(_ c0: XaiCfgMap, _ st0: Any?) -> Bool {
         [274, 3, 1, 7],
         [275, 3, 1, 5],
         [276, 3, 1, 2, 170],
-        [276, 3, 2, 1, 170]
+        [276, 3, 2, 1, 170],
+        [277, 3, 1, 2],
+        [277, 3, 2, 1],
+        [278, 3, 1, 2, 2],
+        [278, 3, 2, 1, 2],
+        [278, 3, 2, 2, 1]
     ]
     let pubClear = [
         [268, 8, 1, 2],
@@ -4244,7 +4255,10 @@ private func xcbAvx2268276SelftestOkP(_ c0: XaiCfgMap, _ st0: Any?) -> Bool {
         [275, 8, 1, 0],
         [275, 8, 1, 255],
         [276, 8, 1, 2, 0],
-        [276, 8, 1, 2, 255]
+        [276, 8, 1, 2, 255],
+        [277, 8, 1, 2],
+        [278, 8, 1, 2, 2],
+        [278, 8, 1, 1, 2]
     ]
     let badOps = [
         [268, -1, 1, 2],
@@ -4298,7 +4312,18 @@ private func xcbAvx2268276SelftestOkP(_ c0: XaiCfgMap, _ st0: Any?) -> Bool {
         [276, 8, 1, 2, 1.0],
         [276, 8, 1, 2, nil],
         [276, 8, 1, 2],
-        [276, 8, 1, 2, 170, 0]
+        [276, 8, 1, 2, 170, 0],
+        [277, 8, 16, 2],
+        [277, 8, 1],
+        [277, 8, 1, 2, 0],
+        [278, 16, 1, 2, 3],
+        [278, 8, 16, 2, 3],
+        [278, 8, 1, 16, 3],
+        [278, 8, 1, 2, 16],
+        [278, 8, 1, 2, -1],
+        [278, 8, 1, 2, nil],
+        [278, 8, 1, 2],
+        [278, 8, 1, 2, 3, 0]
     ]
     let (c1, s1, k1, t1) = xcbStep(c0, stSec, [271, 0, 1], 0)
     let (c2, s2, k2, t2) = xcbStep(c0, stSec, [272, 0, 1], 1)

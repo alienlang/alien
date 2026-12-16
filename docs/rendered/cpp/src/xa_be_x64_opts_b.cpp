@@ -1577,6 +1577,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{274}:
       case int64_t{275}:
       case int64_t{276}:
+      case int64_t{277}:
+      case int64_t{278}:
       {
         return int64_t{0};
       }
@@ -1979,6 +1981,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       case int64_t{274}:
       case int64_t{275}:
       case int64_t{276}:
+      case int64_t{277}:
+      case int64_t{278}:
       {
         return ins;
       }
@@ -2405,7 +2409,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (op == int64_t{264}) ||
         (op == int64_t{265}) ||
         ((op >= int64_t{268}) && (op <= int64_t{270})) ||
-        ((op >= int64_t{273}) && (op <= int64_t{276}))) {
+        ((op >= int64_t{273}) && (op <= int64_t{278}))) {
         return xa_be_x64_rcs_can_strip_frame_p(al_tail(xs), seen_pro);
       } else if ((op == int64_t{57}) ||
         (op == int64_t{58}) ||

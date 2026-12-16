@@ -1985,8 +1985,13 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 270n:
     case 273n:
     case 276n:
+    case 277n:
     {
       return [0n, 0n, (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins))];
+    }
+    case 278n:
+    {
+      return [0n, 0n, (xavBitm(xavI2(ins)) | (xavBitm(xavI3(ins)) | xavBitm(xavI4(ins)))), xavBitm(xavI1(ins))];
     }
     case 175n:
     case 176n:
@@ -3235,6 +3240,8 @@ export function xavGprWriteSuperset(ins: readonly unknown[]): bigint {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return 0n;
     }
@@ -3637,6 +3644,8 @@ function xavSlotEqPureOpP(op: bigint): boolean {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return true;
     }

@@ -574,6 +574,10 @@
         ((null xs) (xa-obj-set-field nil n v (fx+ i 1) (cons nil acc))) (t (xa-obj-set-field (cdr xs) n v (fx+ i 1) (cons (car xs) acc)))))
 ;; Mark a compiler-lowered ObjBundle (field 18 = `'ro-split-ok`) as obeying Alien's whole-bundle `.data` layout contract.
 (def xa-obj-mark-ro-ok (b) (xa-obj-set-field b 18 'ro-split-ok 0 nil))
+;; Attach optional compiler-proven dead inter-function alignment padding map `{entry_off -> pad_bytes}` (field 19).
+(def xa-obj-set-pad-ends (b pm) (if (null pm) b (xa-obj-set-field b 19 pm 0 nil)))
+;; Return optional dead inter-function alignment padding map (field 19) of an ObjBundle, or nil.
+(def xa-obj-b-pad-ends (b) (if (fx> (xa-list-len b) 19) (let ((m (nth 19 b))) (if (mapp m) m nil)) nil))
 ;; Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
 (def- xa-obj-x64-data-payload-sz (insts acc)
   (cond
@@ -905,12 +909,13 @@
                              (trels1 (xa-obj-ro-remap-trels trelocs ro-set nil))
                              (drels1 (if (null drelocs) nil (xa-obj-ro-remap-drels drelocs kept-ivs (vec-len kept-ivs) ro-set nil)))
                              (tail0 (xa-obj-bss-drop bundle 15))
-                             (nb (xa-append-fast (xa-obj-mk-bundle (xa-obj-b-arch bundle) (xa-obj-b-os bundle) (xa-obj-b-fmt bundle)
-                                                   (xa-obj-b-lib-p bundle) (xa-obj-b-lib-pfx bundle) (xa-obj-b-minos bundle) (xa-obj-b-sdk bundle)
-                                                   (xa-obj-b-text bundle) da-str (xa-obj-b-bss bundle) trels1 drels1 (car lr) (car gr) (xa-obj-b-exts bundle))
-                                   (if (pairp tail0)
-                                     (cons (car tail0) (if (pairp (cdr tail0)) (cons (car (cdr tail0)) (if (pairp (cdr (cdr tail0))) (list (car (cdr (cdr tail0)))) nil)) nil))
-                                     nil))))
+                             (nb0 (xa-append-fast (xa-obj-mk-bundle (xa-obj-b-arch bundle) (xa-obj-b-os bundle) (xa-obj-b-fmt bundle)
+                                                    (xa-obj-b-lib-p bundle) (xa-obj-b-lib-pfx bundle) (xa-obj-b-minos bundle) (xa-obj-b-sdk bundle)
+                                                    (xa-obj-b-text bundle) da-str (xa-obj-b-bss bundle) trels1 drels1 (car lr) (car gr) (xa-obj-b-exts bundle))
+                                    (if (pairp tail0)
+                                      (cons (car tail0) (if (pairp (cdr tail0)) (cons (car (cdr tail0)) (if (pairp (cdr (cdr tail0))) (list (car (cdr (cdr tail0)))) nil)) nil))
+                                      nil)))
+                             (nb (xa-obj-set-pad-ends nb0 (xa-obj-b-pad-ends bundle))))
                         (cons ro-str nb)))))))))))))
 
 ;; Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 231 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1037,11 +1037,11 @@ def xa_be_x64_leaf_index(funcs, irs, m):
         return xa_be_x64_leaf_index(tail(funcs), tail(irs), (map_put(m, lbl, cons(head(funcs), ir)) if stringp(lbl) else m))
 
 # Tail-recursively emit each export's trampoline, emitting shared cold TC/gs helpers only when at least one declined
-# export actually references them (`used-out-p`).
+# export actually references them (`used-out-p`). When `align-p` (`--lib -O2` only), 16B-align each export entry.
 def xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, out_p, acc):
-    return xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None, acc)
+    return xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None, None, acc)
 
-def xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx, out_p, used_out_p, acc):
+def xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx, out_p, used_out_p, align_p, acc):
     if (exps is None):
         base = xa_obj_flatten_irs_rev(reverse(acc), None)
         if (al_truthy(out_p) and al_truthy(used_out_p)):
@@ -1055,17 +1055,21 @@ def xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx,
         d = head(exps)
         flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map)
         lir = (None if (idx is None) else xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td))
-        tir = (
+        tir0 = (
             xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p)
             if (lir is None)
             else lir
         )
-        return xa_be_x64_emit_export_c_tramps_loop_opt2(tail(exps), lib_pfx, td, fn_lbl_map, idx, out_p, True, cons(tir, acc))
+        tir = (
+            cons([51], tir0)
+            if (al_truthy(align_p) and pairp(tir0) and (not al_equal(head(tir0), [51])))
+            else tir0
+        )
+        return xa_be_x64_emit_export_c_tramps_loop_opt2(tail(exps), lib_pfx, td, fn_lbl_map, idx, out_p, True, align_p, cons(tir, acc))
 
-# Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-# qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
-# outlined cold TC save/restore and `gs:` restore helpers across exports.
-def xa_be_x64_emit_export_c_tramps_td_data(exps, lib_pfx, td, fn_lbl_map, lib_p, funcs, irs, mod_data):
+# Emit the export-c trampolines of an x86-64 relocatable object for target td, optionally 16B-aligning each export
+# entry under strict `--lib -O2` (`align-p`).
+def xa_be_x64_emit_export_c_tramps_td_data_opt(exps, lib_pfx, td, fn_lbl_map, lib_p, funcs, irs, mod_data, align_p):
     out_p = (pairp(exps) and al_bool((not ((not (td is None)) and al_truthy(xa_tgt_win64_abi_p(td))))))
     idx0 = (
         xa_be_x64_leaf_index(funcs, irs, {})
@@ -1074,7 +1078,10 @@ def xa_be_x64_emit_export_c_tramps_td_data(exps, lib_pfx, td, fn_lbl_map, lib_p,
     )
     md = (None if ((idx0 is None) or (mod_data is None)) else (mod_data if (vecp(mod_data) and (al_len(mod_data) >= 4) and al_eq(mod_data[0], sym("leaf-mod-data"))) else xa_be_leaf_mod_data_pack(mod_data)))
     idx = (map_put(idx0, sym("xa-leaf-mod-data"), md) if (al_truthy(idx0) and al_truthy(md)) else idx0)
-    return xa_be_x64_emit_export_c_tramps_loop_opt(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None)
+    return xa_be_x64_emit_export_c_tramps_loop_opt2(exps, lib_pfx, td, fn_lbl_map, idx, out_p, None, align_p, None)
+
+def xa_be_x64_emit_export_c_tramps_td_data(exps, lib_pfx, td, fn_lbl_map, lib_p, funcs, irs, mod_data):
+    return xa_be_x64_emit_export_c_tramps_td_data_opt(exps, lib_pfx, td, fn_lbl_map, lib_p, funcs, irs, mod_data, None)
 
 def xa_be_x64_emit_export_c_tramps_td(exps, lib_pfx, td, fn_lbl_map, lib_p, funcs, irs):
     return xa_be_x64_emit_export_c_tramps_td_data(exps, lib_pfx, td, fn_lbl_map, lib_p, funcs, irs, None)
@@ -1675,6 +1682,8 @@ def xa_be_x64_wide_inst_bad_p(ins, valtbl, vmap, loc_map):
         al_equal(opstr, "v.sub") or
         al_equal(opstr, "v.mul") or
         al_equal(opstr, "v.div") or
+        al_equal(opstr, "v.min") or
+        al_equal(opstr, "v.max") or
         al_equal(opstr, "v.cmpeq") or
         al_equal(opstr, "v.cmpgt") or
         al_equal(opstr, "v.xor") or

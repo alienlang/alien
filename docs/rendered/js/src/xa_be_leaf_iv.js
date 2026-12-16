@@ -1961,11 +1961,7 @@ function xaBeLeafIvTruncIdP(st, env, cfg, se, x) {
   const av = ((al_len(wty) > 0n) ? xaBeLeafIvOpvEnv(st, env, x) : null);
   return (
     vecp(av)
-      ? (
-        al_equal(sop, "l.sext")
-          ? (al_equal(wty, "i8") ? (al_bool((xaBeLeafIvLo(av) >= -128n)) && al_bool((xaBeLeafIvHi(av) <= 127n))) : (al_equal(wty, "i16") ? (al_bool((xaBeLeafIvLo(av) >= -32768n)) && al_bool((xaBeLeafIvHi(av) <= 32767n))) : (al_equal(wty, "i32") ? (al_bool((xaBeLeafIvLo(av) >= -2147483648n)) && al_bool((xaBeLeafIvHi(av) <= 2147483647n))) : null)))
-          : (al_equal(wty, "i8") ? al_bool((xaBeLeafIvUhi(av) <= 255n)) : (al_equal(wty, "i16") ? al_bool((xaBeLeafIvUhi(av) <= 65535n)) : (al_equal(wty, "i32") ? al_bool((xaBeLeafIvUhi(av) <= 4294967295n)) : null)))
-      )
+      ? (al_equal(sop, "l.sext") ? (al_equal(wty, "i8") ? (al_bool((xaBeLeafIvLo(av) >= -128n)) && al_bool((xaBeLeafIvHi(av) <= 127n))) : (al_equal(wty, "i16") ? (al_bool((xaBeLeafIvLo(av) >= -32768n)) && al_bool((xaBeLeafIvHi(av) <= 32767n))) : (al_equal(wty, "i32") ? (al_bool((xaBeLeafIvLo(av) >= -2147483648n)) && al_bool((xaBeLeafIvHi(av) <= 2147483647n))) : null))) : (al_equal(wty, "i8") ? al_bool((xaBeLeafIvUhi(av) <= 255n)) : (al_equal(wty, "i16") ? al_bool((xaBeLeafIvUhi(av) <= 65535n)) : (al_equal(wty, "i32") ? al_bool((xaBeLeafIvUhi(av) <= 4294967295n)) : null))))
       : null
   );
 }
@@ -2043,7 +2039,7 @@ function xaBeLeafIvInstEval(st, env, ins) {
           al_equal(sym_2, "rt_ffi_read_leb128_to") ||
           al_equal(sym_2, "rt_ffi_read_zigzag_to") ||
           al_equal(sym_2, "rt_ffi_write_leb128") ||
-          al_equal(sym_2, "rt_ffi_write_zigzag")) ? xaBeLeafIvSv(true, -8n, 2147483648n, true) : (al_equal(sym_2, "rt_ffi_crc32c") ? xaBeLeafIvSv(true, 0n, 34359738360n, true) : ((al_equal(sym_2, "rt_ffi_memset") ||
+          al_equal(sym_2, "rt_ffi_write_zigzag")) ? xaBeLeafIvSv(true, -8n, 2147483648n, true) : ((al_equal(sym_2, "rt_ffi_crc32") || al_equal(sym_2, "rt_ffi_crc32c")) ? xaBeLeafIvSv(true, 0n, 34359738360n, true) : ((al_equal(sym_2, "rt_ffi_memset") ||
           al_equal(sym_2, "rt_ffi_memcpy") ||
           al_equal(sym_2, "rt_ffi_copy_at") ||
           al_equal(sym_2, "rt_ffi_skip_json_ws") ||

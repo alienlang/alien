@@ -265,6 +265,10 @@ export function xaOpIdV(op: string): bigint {
 export function xaOpIdV2(op: string): bigint {
   if (al_equal(op, "vpblendd-yyyi")) {
     return 276n;
+  } else if (al_equal(op, "vpcmpgtq-yyy")) {
+    return 277n;
+  } else if (al_equal(op, "vpblendvb-yyyy")) {
+    return 278n;
   } else {
     return xaOpIdStr(op, "|vmovups-ym:121|vmovups-my:122|vaddps-yyy:123|vmulps-yyy:124|vfmadd231ps-yyy:125|vfmadd231ss-xxx:162|vbroadcastss-ym:126|vmovdqu-ym:127|vmovdqu-my:128|vpaddd-yyy:129|vpmulld-yyy:130|vpcmpeqb-yyy:131|vpmovmskb-ry:132|vpbroadcastb-yx:133|vcvtps2pd-ym:134|vmovapd-yy:164|vbroadcastsd-yx:165|vbroadcastss-yx:166|vcvtps2pd-yx:167|vpmovsxdq-ym:171|vpaddq-yyy:172|vpmovsxdq-yx:173|vpor-yyy:174|vfmadd213pd-yyy:175|vfmadd213ps-yyy:176|vpsubq-yyy:249|vpand-yyy:250|vpmuludq-yyy:251|vpunpcklqdq-yyy:252|vpsrlq-yyi:253|vpsllq-yyi:254|vpshufd-yyi:255|vpbroadcastq-yx:256|vinserti128-yyxi:257|vextracti128-xyi:258|vmovq-xr:259|vmovq-rx:260|vpmullq-yyy:264|vprolq-yyi:265|vpcmpgtb-yyy:268|vpcmpgtd-yyy:269|vcmppd-yyyi:270|vmovmskps-ry:271|vmovmskpd-ry:272|vpsubd-yyy:273|vpsrld-yyi:274|vpslld-yyi:275|");
   }
@@ -2364,6 +2368,8 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return null;
     }
@@ -3862,6 +3868,8 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return null;
     }
@@ -5978,7 +5986,7 @@ export function xaGasInst(ins: unknown): unknown {
   } else if ((((op >= 249n) && (op <= 260n)) ||
     (op === 264n) ||
     (op === 265n) ||
-    ((op >= 268n) && (op <= 276n)))) {
+    ((op >= 268n) && (op <= 278n)))) {
     return xaGasAvx2Int(op, ins);
   } else {
     return xaGasInstHigh(op, ins);

@@ -2540,6 +2540,14 @@ pub fn xcb_simd_op_err(op: i64, ins: Vec<Val>) -> Option<String> {
             }
         } else {
             None
+        } } else { (if (op == 278) { if (al == 5) {
+            if al_truthy(&(xav_reg_ok_p(r2))) {
+                (if al_truthy(&(xav_reg_ok_p(r3))) { xav_reg_ok_p(nth(4, ins)) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
         } } else { (if ((op == 112) ||
             (op == 155) ||
             (op == 157) ||
@@ -2568,7 +2576,7 @@ pub fn xcb_simd_op_err(op: i64, ins: Vec<Val>) -> Option<String> {
             (if al_truthy(&(xav_reg_ok_p(r2))) { xav_reg_ok_p(r3) } else { None })
         } else {
             None
-        } } else { (if (al == 3) { xav_reg_ok_p(r2) } else { None }) }) }) }) }) }) }) }) }) })
+        } } else { (if (al == 3) { xav_reg_ok_p(r2) } else { None }) }) }) }) }) }) }) }) }) }) })
     } else {
         None
     };
@@ -2675,6 +2683,8 @@ pub fn xcb_simd_read(st: Val, op: i64, ins: Vec<Val>) -> Vec<Val> {
         } else {
             vec![xcb_reg(st, d), xcb_reg(st, al_wrap((16 + x2))), xcb_reg(st, al_wrap((16 + nth(3, ins))))]
         }
+    } else if (op == 278) {
+        vec![xcb_ymm(st, x2), xcb_ymm(st, nth(3, ins)), xcb_ymm(st, nth(4, ins))]
     } else if al_truthy(&(xcb_simd_three_p(op))) {
         if al_truthy(&(v256)) {
             vec![xcb_ymm(st, x2), xcb_ymm(st, nth(3, ins))]
@@ -2849,7 +2859,9 @@ pub fn xcb_simd_three_p(op: i64) -> bool {
             269,
             270,
             273,
-            276
+            276,
+            277,
+            278
         ]
     )
 }
@@ -4626,8 +4638,8 @@ fn xcb_avx2_all_fail_p(c0: XaiCfgMap, st: Val, xs: Vec<Val>, idx: i64, want_k: i
     }
 }
 
-/// Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
-/// 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+/// Direct xcb-step CT checks for all 11 AVX/AVX2 opcodes 268..278: upper-lane 256-bit taint flow from every source
+/// (including 3-source vpblendvb mask), 256-bit VEX destination clearing, GPR-only movemask writes, vcmppd FP sink, and bounds.
 // local
 fn xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0: Val) -> bool {
     let p0 = xct_const(0);
@@ -4648,7 +4660,12 @@ fn xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0: Val) -> bool {
         vec![274, 3, 1, 7],
         vec![275, 3, 1, 5],
         vec![276, 3, 1, 2, 170],
-        vec![276, 3, 2, 1, 170]
+        vec![276, 3, 2, 1, 170],
+        vec![277, 3, 1, 2],
+        vec![277, 3, 2, 1],
+        vec![278, 3, 1, 2, 2],
+        vec![278, 3, 2, 1, 2],
+        vec![278, 3, 2, 2, 1]
     ];
     let pub_clear = vec![
         vec![268, 8, 1, 2],
@@ -4661,7 +4678,10 @@ fn xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0: Val) -> bool {
         vec![275, 8, 1, 0],
         vec![275, 8, 1, 255],
         vec![276, 8, 1, 2, 0],
-        vec![276, 8, 1, 2, 255]
+        vec![276, 8, 1, 2, 255],
+        vec![277, 8, 1, 2],
+        vec![278, 8, 1, 2, 2],
+        vec![278, 8, 1, 1, 2]
     ];
     let bad_ops = vec![
         vec![268, -1, 1, 2],
@@ -4715,7 +4735,18 @@ fn xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0: Val) -> bool {
         vec![276, 8, 1, 2, 1.0],
         vec![276, 8, 1, 2, None],
         vec![276, 8, 1, 2],
-        vec![276, 8, 1, 2, 170, 0]
+        vec![276, 8, 1, 2, 170, 0],
+        vec![277, 8, 16, 2],
+        vec![277, 8, 1],
+        vec![277, 8, 1, 2, 0],
+        vec![278, 16, 1, 2, 3],
+        vec![278, 8, 16, 2, 3],
+        vec![278, 8, 1, 16, 3],
+        vec![278, 8, 1, 2, 16],
+        vec![278, 8, 1, 2, -1],
+        vec![278, 8, 1, 2, None],
+        vec![278, 8, 1, 2],
+        vec![278, 8, 1, 2, 3, 0]
     ];
     let (c1, s1, k1, t1) = xcb_step(c0, st_sec, vec![271, 0, 1], 0);
     let (c2, s2, k2, t2) = xcb_step(c0, st_sec, vec![272, 0, 1], 1);

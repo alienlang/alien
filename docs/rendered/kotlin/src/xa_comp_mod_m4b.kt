@@ -5158,42 +5158,83 @@ private fun xaAirM4bLOpMaskInsts(insts: List<Any?>, i: Long, n: Long, m: Long): 
         return m
     } else {
         val op = xaAirInstOp(insts[i.toInt()]).toString()
+        val c0 = if (op.length >= 4L) charCodeAt(op, 0L) else 0L
+        val c2 = if (op.length >= 4L) charCodeAt(op, 2L) else 0L
         val bit = run {
             when {
-                op == "l.sar" -> {
-                    4L
+                c0 == 104L -> {
+                    if (c2 == 102L && (op == "h.f64.box" || op == "h.f64.unbox")) {
+                        32L
+                    } else {
+                        0L
+                    }
                 }
-                op == "l.ult" -> {
-                    8L
+                !(c0 == 108L) -> {
+                    0L
                 }
-                op == "l.loadx" -> {
-                    16L
+                c2 == 115L -> {
+                    when {
+                        op == "l.sar" -> {
+                            4L
+                        }
+                        op == "l.sdiv" -> {
+                            64L
+                        }
+                        else -> {
+                            0L
+                        }
+                    }
                 }
-                op == "l.load" -> {
-                    128L
+                c2 == 117L -> {
+                    when {
+                        op == "l.ult" -> {
+                            8L
+                        }
+                        op == "l.udiv" -> {
+                            64L
+                        }
+                        else -> {
+                            0L
+                        }
+                    }
                 }
-                (op == "l.or" || op == "l.xor" || op == "l.trunc") -> {
+                c2 == 108L -> {
+                    when {
+                        op == "l.load" -> {
+                            128L
+                        }
+                        op == "l.loadx" -> {
+                            16L
+                        }
+                        else -> {
+                            0L
+                        }
+                    }
+                }
+                c2 == 102L -> {
+                    if (op == "l.fcmp" ||
+                        op == "l.fmin" ||
+                        op == "l.fmax" ||
+                        op == "l.fsub" ||
+                        op == "l.fneg" ||
+                        op == "l.fabs" ||
+                        op == "l.fadd" ||
+                        op == "l.fmul" ||
+                        op == "l.fdiv" ||
+                        op == "l.fsqrt" ||
+                        op == "l.ffloor" ||
+                        op == "l.fceil" ||
+                        op == "l.ftrunc") {
+                        32L
+                    } else {
+                        0L
+                    }
+                }
+                ((c2 == 111L && op == "l.or") ||
+                    (c2 == 120L && op == "l.xor") ||
+                    (c2 == 116L && op == "l.trunc") ||
+                    (c2 == 98L && op == "l.bswap")) -> {
                     256L
-                }
-                (op == "l.sdiv" || op == "l.udiv") -> {
-                    64L
-                }
-                (op == "l.fcmp" ||
-                    op == "l.fmin" ||
-                    op == "l.fmax" ||
-                    op == "l.fsub" ||
-                    op == "l.fneg" ||
-                    op == "l.fabs" ||
-                    op == "l.fadd" ||
-                    op == "l.fmul" ||
-                    op == "l.fdiv" ||
-                    op == "l.fsqrt" ||
-                    op == "l.ffloor" ||
-                    op == "l.fceil" ||
-                    op == "l.ftrunc" ||
-                    op == "h.f64.box" ||
-                    op == "h.f64.unbox") -> {
-                    32L
                 }
                 else -> {
                     0L

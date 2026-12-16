@@ -176,9 +176,10 @@
 
 ;; The `l.fcmp` instruction of `insts` that defines `c` (scanning back from index `i`), or nil.
 (def xa-air-opt-l-fmm-def (insts (i i64) c)
-  (if (fx< i 0) nil (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
-      (if (and (pairp ds) (equal (str (car (car ds))) (str c)))
-        (if (equal (str (xa-air-inst-op ins)) "l.fcmp") ins nil) (xa-air-opt-l-fmm-def insts (fx- i 1) c)))))
+  (if (fx< i 0) nil (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (d0 (if (pairp ds) (car (car ds)) nil)))
+      (if (and (not (null d0)) (equal (if (stringp d0) d0 (str d0)) (if (stringp c) c (str c))))
+        (let ((op (xa-air-inst-op ins))) (if (equal (if (stringp op) op (str op)) "l.fcmp") ins nil))
+        (xa-air-opt-l-fmm-def insts (fx- i 1) c)))))
 
 ;; Index of the only position where operand lists `xs` and `ys` (equal length) differ, else -1.
 (def xa-air-opt-l-fmm-diff (xs ys (i i64) (k i64)) -> i64
@@ -516,16 +517,16 @@
 (def xa-air-opt-l-fmm-match (blk blocks blkidx valtbl)
   (let* ((term (xa-air-blk-term blk))
          (targs (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")) (xa-air-term-args term) nil))
-         (shp (if (and (pairp targs) (fx= (xa-list-len targs) 3) (eq (xa-air-v-op-tag (nth 0 targs)) 'var)
-                       (eq (xa-air-v-op-tag (nth 1 targs)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 targs)) 'blk-ref))
-                (xa-air-opt-l-fmm-shape (nth 1 targs) (nth 2 targs) term blocks blkidx) nil))
-         (insts (xa-air-blk-insts blk))
-         (ci (if (null shp) nil (xa-air-opt-l-fmm-def insts (fx- (vec-len insts) 1) (xa-air-v-op-arg1 (nth 0 targs)))))
+         (insts (if (and (pairp targs) (fx= (xa-list-len targs) 3) (eq (xa-air-v-op-tag (nth 0 targs)) 'var)
+                         (eq (xa-air-v-op-tag (nth 1 targs)) 'blk-ref) (eq (xa-air-v-op-tag (nth 2 targs)) 'blk-ref))
+                  (xa-air-blk-insts blk) nil))
+         (ci (if (null insts) nil (xa-air-opt-l-fmm-def insts (fx- (vec-len insts) 1) (xa-air-v-op-arg1 (nth 0 targs)))))
          (cargs (if (null ci) nil (xa-air-inst-args ci)))
          (pred (if (or (null ci) (not (fx= (xa-list-len cargs) 3))) nil (xa-air-opt-l-fmm-pred cargs)))
-         (tv (if (null pred) nil (xa-air-opt-l-fmm-at (nth 3 shp) (nth 5 shp))))
-         (fv (if (null pred) nil (xa-air-opt-l-fmm-at (nth 4 shp) (nth 5 shp)))))
-    (if (and (not (null pred)) (eq (xa-air-v-op-tag tv) 'var) (eq (xa-air-v-op-tag fv) 'var)
+         (shp (if (null pred) nil (xa-air-opt-l-fmm-shape (nth 1 targs) (nth 2 targs) term blocks blkidx)))
+         (tv (if (null shp) nil (xa-air-opt-l-fmm-at (nth 3 shp) (nth 5 shp))))
+         (fv (if (null shp) nil (xa-air-opt-l-fmm-at (nth 4 shp) (nth 5 shp)))))
+    (if (and (not (null shp)) (eq (xa-air-v-op-tag tv) 'var) (eq (xa-air-v-op-tag fv) 'var)
              (xa-air-v-type-is-p (xa-air-v-op-type tv valtbl) "f64") (xa-air-v-type-is-p (xa-air-v-op-type fv valtbl) "f64"))
       (let* ((sel (xa-air-opt-l-fmm-sel pred (nth 1 cargs) (nth 2 cargs) tv fv))
              (dst (if (null sel) nil (xa-air-opt-l-fmm-dest (nth 3 shp) (nth 5 shp) blocks blkidx)))) (cond
@@ -551,14 +552,16 @@
   (let ((nm (cat "fmm_" (str n)))) (if (or (not (null (get valtbl nm))) (not (null (get blkidx nm))))
       (xa-air-opt-l-fmm-fresh (fx+ n 1) valtbl blkidx) (cons nm n))))
 
-;; Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+;; Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)` (zero-alloc when unchanged).
 (def xa-air-opt-l-fmm-scan (blocks (b i64) (nb i64) valtbl blkidx (n i64) acc changed)
-  (if (fx>= b nb) (cons (reverse acc) changed) (let* ((blk (vec-ref blocks b))
-           (m (xa-air-opt-l-fmm-match blk blocks blkidx valtbl))) (if (null m)
-        (xa-air-opt-l-fmm-scan blocks (fx+ b 1) nb valtbl blkidx n (cons blk acc) changed)
-        (let ((nr (xa-air-opt-l-fmm-fresh n valtbl blkidx)))
+  (if (fx>= b nb) (cons (if changed (reverse acc) nil) changed)
+    (let* ((blk (vec-ref blocks b)) (m (xa-air-opt-l-fmm-match blk blocks blkidx valtbl)))
+      (if (null m)
+        (xa-air-opt-l-fmm-scan blocks (fx+ b 1) nb valtbl blkidx n (if changed (cons blk acc) acc) changed)
+        (let ((nr (xa-air-opt-l-fmm-fresh n valtbl blkidx))
+              (pfx (if changed acc (xa-air-opt-ci64-blk-pfx blocks 0 b nil))))
           (xa-air-opt-l-fmm-scan blocks (fx+ b 1) nb valtbl blkidx (fx+ (cdr nr) 1)
-            (cons (xa-air-opt-l-fmm-rewrite blk m (car nr)) acc) t))))))
+            (cons (xa-air-opt-l-fmm-rewrite blk m (car nr)) pfx) t))))))
 
 ;; Fuses every branchy f64 min/max `br` of `fn` into l.fmin / l.fmax. It runs on the cleaned CFG (after
 ;; xa-air-opt-l-fn-core: threaded joins, no dead arm code); a rewrite only drops edges (a duplicate one, or the edges to

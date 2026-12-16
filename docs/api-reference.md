@@ -594,7 +594,7 @@ Operands are evaluated once, left to right. After evaluation, the operations che
 
 Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`. Use `get`, `put`, `del`, `has`, and `len` from [Section 1](#1-1-token-type-directed-polymorphic-operations) or the explicit `map-*` builtins below.
 
-- **[`map`](../src/xa_air_lower_plan.aln#L1239) *(form)*:**
+- **[`map`](../src/xa_air_lower_plan.aln#L1233) *(form)*:**
   - **Signature:** `(map k1 v1 ...)`
   - **Cap:** `pure`
   - **Description:** Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count.
@@ -1476,6 +1476,10 @@ Pure (`--caps none`) Castagnoli CRC32C, IEEE 802.3 CRC-32, and RFC 1950 Adler-32
   - **Signature:** `(crc32-ieee-u8-vec seed buf off len)`
   - **Cap:** `pure`
   - **Description:** Seeded IEEE 802.3 CRC-32 (`0xEDB88320`) over `u8-vec` slice `[off..off+len)` returning `i64`; borrows `!u8-vec` read-only without consuming ownership.
+- **`ffi-crc32`:**
+  - **Signature:** `(ffi-crc32 ptr n seed)`
+  - **Cap:** `!ffi`
+  - **Description:** Zero-copy hardware-accelerated IEEE 802.3 CRC-32 (`0xEDB88320`) over foreign `ptr[0..n)` (`0 <= n <= 256 MiB`, caller must provide readable native memory for the span) with low-32-bit `seed`, returning unsigned 32-bit `i64` matching `(crc32-ieee-str seed (ffi-read-str ptr n) 0 n)` (PCLMULQDQ/VPCLMULQDQ on x86-64, PMULL/PMULL2 on AArch64, slice-by-8 scalar fallback on Wasm32/Windows/short buffers; TC-free leaf `rt_lib_ffi_crc32` in `--lib` builds).
 - **`adler32-update`:**
   - **Signature:** `(adler32-update adler s off len)`
   - **Cap:** `pure`

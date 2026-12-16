@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 184 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 185 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -105,7 +105,31 @@ export function xaBeLeafCtxDataMap(cSym: unknown, plan: unknown): unknown {
  * that were compare chains already are unchanged); larger, more numerous or
  * looping switches keep their jump tables (and so the general path), where the chains would cost more than the entry
  * saves. a64-p picks the AArch64 jump-table rule. The clone stays subject to every independent MIR check.
+ * CSE redundant pure ops (notably repeated `(l.shr q 3)` + `(l.i64.to.ptr)` across adjacent FFI loads after R3
+ * collapse) on a verified leaf clone before x86-64/AArch64 instruction selection.
  */
+export function xaBeLeafCseFn(lfn: unknown): unknown {
+  if ((!(al_truthy(xaBeLeafFnHasOpP(lfn, ["l.shr", "l.sar", "l.i64.to.ptr"]))))) {
+    return lfn;
+  } else {
+    const gr = xaAirOptGvnOptAux(
+      xaAirFnBlocks(lfn),
+      xaAirFnBlkidx(lfn),
+      null,
+      null,
+      xaAirFnValtbl(lfn),
+      null,
+      null
+    );
+    if (al_truthy(nth(1n, gr))) {
+      return xaAirOptLCfgDce(xaAirOptRebuildFn(lfn, nth(0n, gr)));
+    } else {
+      return lfn;
+    }
+  }
+}
+
+/** Tag `lfn` with `leaf-nojt` when its jump-table switches fit `xa-be-leaf-nojt-max-arms`. */
 export function xaBeLeafNojtFn(lfn: unknown, a64P: unknown): unknown {
   if ((xaBeLeafNojtArms(xaAirFnBlocks(lfn), 0n, xaAirFnValtbl(lfn), a64P, 0n) > xaBeLeafNojtMaxArms())) {
     return lfn;
@@ -3943,7 +3967,7 @@ export function xaBeX64LeafUTryOptU(d: unknown, flbl: unknown, idx: unknown, td:
       (u === null)
         ? null
         : (() => {
-          const lfn = nth(0n, u);
+          const lfn = xaBeLeafCseFn(nth(0n, u));
           const tags = nth(1n, u);
           const wits = nth(2n, u);
           const mdata = xaBeLeafIdxModData(idx);

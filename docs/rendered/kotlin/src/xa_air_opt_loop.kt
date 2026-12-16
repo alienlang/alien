@@ -3560,6 +3560,7 @@ fun xaAirOptLoopBceApply(fn: Any?, fx: Any?, lp: Any?, iv: Any?, cks: Any?, fcks
         val cb3 = xaAirOptLoopTagBceFh(cb3d, fh, null)
         val dps = xaAirSroaParamVars(dk[1], null)
         val sp = xaAirOptLoopSplit(reverse(ms[0]), cr[2], null)
+        val fbr = xaAirOptLoopFoldFfiBase(cb3, sp.second, fcks, fn, fx, cl[3])
         val tn = xaAirOptLoopFreshBlk(dk[0], "_t", 0L, fx[1], cl[3])
         val d0 = xaAirMkBlk(
             -1L,
@@ -3578,7 +3579,7 @@ fun xaAirOptLoopBceApply(fn: Any?, fx: Any?, lp: Any?, iv: Any?, cks: Any?, fcks
             -1L,
             tn,
             null,
-            xaAirListToVec(sp.second),
+            xaAirListToVec(fbr.second),
             xaAirMkTerm(
                 "br",
                 listOf(cr[0], listOf("blk-ref", fh, dps), listOf("blk-ref", hn, dps)),
@@ -3587,7 +3588,7 @@ fun xaAirOptLoopBceApply(fn: Any?, fx: Any?, lp: Any?, iv: Any?, cks: Any?, fcks
             ),
             if (wf == null) null else listOf("lv-wdisp")
         )
-        return Pair(xaAirOptLoopAssemble(fn, fx, lp, rm, Pair(d0, Pair(d1, cb3)), dk[0]), listOf(hn, fh))
+        return Pair(xaAirOptLoopAssemble(fn, fx, lp, rm, Pair(d0, Pair(d1, fbr.first)), dk[0]), listOf(hn, fh))
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 167 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1159,6 +1159,29 @@ func xaObjMarkRoOk(b any) any {
 	return xaObjSetField(b, 18, alSym("ro-split-ok"), 0, nil)
 }
 
+// Attach optional compiler-proven dead inter-function alignment padding map `{entry_off -> pad_bytes}` (field 19).
+func xaObjSetPadEnds(b any, pm any) any {
+	if (pm == nil) {
+		return b
+	} else {
+		return xaObjSetField(b, 19, pm, 0, nil)
+	}
+}
+
+// Return optional dead inter-function alignment padding map (field 19) of an ObjBundle, or nil.
+func xaObjBPadEnds(b any) any {
+	if (xaListLen(b) > 19) {
+		m := nth(19, b)
+		if mapp(m) {
+			return m
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
 // local
 func xaObjX64DataPayloadSz(insts any, acc any) any {
@@ -2183,7 +2206,7 @@ func xaObjSplitRodataBundle(bundle any) any {
 						trels1 := xaObjRoRemapTrels(trelocs, roSet, nil)
 						drels1 := func() any { if (drelocs == nil) { return nil }; return xaObjRoRemapDrels(drelocs, keptIvs, alLen(keptIvs), roSet, nil) }()
 						tail0 := xaObjBssDrop(bundle, 15)
-						nb := xaAppendFast(
+						nb0 := xaAppendFast(
 							xaObjMkBundle(
 								xaObjBArch(bundle),
 								xaObjBOs(bundle),
@@ -2203,6 +2226,7 @@ func xaObjSplitRodataBundle(bundle any) any {
 							),
 							func() any { if pairp(tail0) { return alCons(alHead(tail0), func() any { if pairp(alTail(tail0)) { return alCons(alHead(alTail(tail0)), func() any { if pairp(alTail(alTail(tail0))) { return []any{alHead(alTail(alTail(tail0)))} }; return nil }()) }; return nil }()) }; return nil }(),
 						)
+						nb := xaObjSetPadEnds(nb0, xaObjBPadEnds(bundle))
 						return alCons(roStr, nb)
 					}
 				}

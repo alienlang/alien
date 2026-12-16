@@ -3286,7 +3286,7 @@ private func xaBeA64ChkOneInstG2(_ ins: Any?, _ idx: Any?, _ errs: Any?, _ op: A
         } else {
             return ("invalid sysreg operand at #" + String(idx), errs)
         }
-    case "ret", "nop", "align8", "align16", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex":
+    case "ret", "nop", "align8", "align16", "align16-pad", "align32", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex":
         return errs
     case "svc", "hvc", "smc", "brk":
         if ((xaBeA64ChkFxP(nth(1, ins))) != nil && nth(1, ins) >= 0 && nth(1, ins) <= 65535) {

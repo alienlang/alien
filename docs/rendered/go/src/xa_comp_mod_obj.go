@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 202 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 206 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -726,6 +726,78 @@ func xaObjFlattenIrsRev(irs any, acc any) any {
 	}
 }
 
+// True when MIR instruction `ins` is a zero-byte DWARF debug label (`xdbg_*`), excluded from `-g`-invariant sizing.
+// local
+func xaObjIrDbgLblP(ins any, a64P any) any {
+	return alAnd(
+		pairp(ins),
+		func() any {
+			return alAnd(
+				func() any { if alTruthy(a64P) { return alEq(alHead(ins), alSym("lbl")) }; return alEqual(alHead(ins), 0) }(),
+				func() any {
+					return (pairp(alTail(ins)) &&
+						stringp(nth(1, ins)) &&
+						(alLen(nth(1, ins)) >= 5) &&
+						alEqual(alSub(nth(1, ins), 0, 5), "xdbg_"))
+				},
+			)
+		},
+	)
+}
+
+// True when `ir` has at most `rem` non-debug instructions (invariant under `-g`).
+// local
+func xaObjIrCompactP(ir any, a64P any, rem int64) bool {
+	if (ir == nil) {
+		return true
+	} else if alTruthy(xaObjIrDbgLblP(alHead(ir), a64P)) {
+		return xaObjIrCompactP(alTail(ir), a64P, rem)
+	} else if (rem <= 0) {
+		return nil
+	} else {
+		return xaObjIrCompactP(alTail(ir), a64P, alWrap((rem - 1)))
+	}
+}
+
+// Prepend 16B alignment (`(51)` on x86-64, `(align16-pad)` on AArch64 emitting `nop`s with explicit Mach-O pad provenance)
+// to compact (<=48 non-debug insns) or entry-loop user functions right before final `.text` flattening (strict `--lib -O2`).
+// local
+func xaObjAlignUirsLibO2(funcs any, uIrs any, a64P any, acc any) any {
+	if ((funcs == nil) || (uIrs == nil)) {
+		if (uIrs == nil) {
+			return reverse(acc)
+		} else {
+			return xaRevPrepend(acc, uIrs)
+		}
+	} else {
+		fbs := xaAirFnBlocks(alHead(funcs))
+		ir := alHead(uIrs)
+		need := alOr(
+			alAnd(
+				(xaAirVNblks(fbs) > 0),
+				func() any {
+					return xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(fbs, 0)), "loop-header")
+				},
+			),
+			func() any {
+				return xaObjIrCompactP(ir, a64P, 48)
+			},
+		)
+		aop := func() any { if alTruthy(a64P) { return []any{alSym("align16-pad")} }; return []any{51} }()
+		ir1 := func() any { if (alTruthy(need) && pairp(ir) && (!(alEqual(alHead(ir), aop)))) { return alCons(aop, ir) }; return ir }()
+		return xaObjAlignUirsLibO2(alTail(funcs), alTail(uIrs), a64P, alCons(ir1, acc))
+	}
+}
+
+// Apply `xa-obj-align-uirs-lib-o2` iff `lib-p` and strict `-O2` are active on `cmod0`.
+func xaObjAlignUirsIf(libP any, cmod0 any, lmod1 any, uIrs any, a64P any) any {
+	if (alTruthy(libP) && alTruthy(xaCmodO2StrictP(cmod0))) {
+		return xaObjAlignUirsLibO2(xaAirModFuncs(lmod1), uIrs, a64P, nil)
+	} else {
+		return uIrs
+	}
+}
+
 // Emit a GC-scannable 2-root prologue for tc-r15 mode (pushing tagged nil in slot -32 to preserve -40-slot*8 offsets).
 // A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 func xaObjX64ProR15(nslots any, acc any) any {
@@ -869,7 +941,8 @@ func xaObjA64IrUsesBlP(ir any, sym any) any {
 }
 
 // Emit AArch64 export-c trampolines with shared TC save/restore helpers, optionally adding a verified leaf entry.
-func xaObjA64EmitTrampsIndexedLoop(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, lseP any, outP any, acc any) any {
+// When `align-p` (strict `--lib -O2` only), 16B-align each export trampoline entry.
+func xaObjA64EmitTrampsIndexedLoop(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, lseP any, outP any, alignP any, acc any) any {
 	if (exps == nil) {
 		base := xaObjFlattenIrsRev(reverse(acc), nil)
 		if (alEq(outP, alSym("size")) && alTruthy(xaObjA64IrUsesBlP(base, "__xa_a64_tramp_enter_os"))) {
@@ -885,6 +958,8 @@ func xaObjA64EmitTrampsIndexedLoop(exps any, libPfx any, tgtDesc any, fnLblMap a
 		d := alHead(exps)
 		flbl := xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
 		tir := xaBeA64EmitExportCTrampLblOptsLseOut(d, libPfx, tgtDesc, flbl, libP, lseP, outP)
+		lir := xaBeA64LeafTrampTd(d, flbl, idx, tir, tgtDesc)
+		lir1 := func() any { if (alTruthy(alignP) && pairp(lir) && (!(alEqual(alHead(lir), []any{alSym("align16-pad")})))) { return alCons([]any{alSym("align16-pad")}, lir) }; return lir }()
 		return xaObjA64EmitTrampsIndexedLoop(
 			alTail(exps),
 			libPfx,
@@ -894,7 +969,8 @@ func xaObjA64EmitTrampsIndexedLoop(exps any, libPfx any, tgtDesc any, fnLblMap a
 			idx,
 			lseP,
 			outP,
-			alCons(xaBeA64LeafTrampTd(d, flbl, idx, tir, tgtDesc), acc),
+			alignP,
+			alCons(lir1, acc),
 		)
 	}
 }
@@ -903,11 +979,12 @@ func xaObjA64EmitTrampsIndexedLoop(exps any, libPfx any, tgtDesc any, fnLblMap a
 // Keep inline general trampolines when the Test #12 short-catch negative-control harness knob is active.
 func xaObjA64EmitTrampsIndexed(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, lseP any, acc any) any {
 	outP := (pairp(exps) && (!alTruthy(xaObjLeafShortCatchP(tgtDesc))))
-	return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, acc)
+	return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, nil, acc)
 }
 
-// Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os`.
-func xaObjA64EmitTrampsIndexedSize(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, lseP any, sizeP any, acc any) any {
+// Size-aware variant of `xa-obj-a64-emit-tramps-indexed`: outlines full entry/exit/catch helpers under `-Os` and
+// 16B-aligns export entries under strict `--lib -O2` (`align-p`).
+func xaObjA64EmitTrampsIndexedSize(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, idx any, lseP any, sizeP any, alignP any, acc any) any {
 	outP := func() any {
 		if ((!pairp(exps)) || alTruthy(xaObjLeafShortCatchP(tgtDesc))) {
 			return nil
@@ -917,7 +994,18 @@ func xaObjA64EmitTrampsIndexedSize(exps any, libPfx any, tgtDesc any, fnLblMap a
 			return true
 		}
 	}()
-	return xaObjA64EmitTrampsIndexedLoop(exps, libPfx, tgtDesc, fnLblMap, libP, idx, lseP, outP, acc)
+	return xaObjA64EmitTrampsIndexedLoop(
+		exps,
+		libPfx,
+		tgtDesc,
+		fnLblMap,
+		libP,
+		idx,
+		lseP,
+		outP,
+		alignP,
+		acc,
+	)
 }
 
 // Report whether an AIR function list defines the routine named nm (used to detect the Apple pthread trampoline
@@ -1368,7 +1456,8 @@ func xaObjA64CollectRefLbls(forms any, m any) any {
 			alEq(op, alSym("u64")) ||
 			alEq(op, alSym("zeros")) ||
 			alEq(op, alSym("align8")) ||
-			alEq(op, alSym("align16"))) {
+			alEq(op, alSym("align16")) ||
+			alEq(op, alSym("align16-pad"))) {
 			return xaObjA64CollectRefLbls(alTail(forms), m)
 		} else if pairp(f) {
 			return xaObjA64CollectRefLbls(alTail(forms), xaObjAddStrOps(alTail(f), m))
@@ -2322,7 +2411,8 @@ func xaObjX64PthrIr(win64P any, tcR15P any, usesJitP any, preRefs any, saP any) 
 // Emit x86-64 export-c trampolines with packed leaf read-only LUT data and append referenced read-only tables to `cmod`.
 func xaObjX64ExpTrampsRo(exps any, libPfx any, tgtDesc any, fnLblMap any, libP any, lmod1 any, uIrs any, skipLeaf any, cmod any) any {
 	expMd := func() any { if (alTruthy(libP) && (!alTruthy(skipLeaf)) && pairp(exps)) { return xaBeLeafModDataPack(xaAirModData(lmod1)) }; return nil }()
-	expIr := xaBeX64EmitExportCTrampsTdData(
+	alignP := alAnd(libP, func() any { return xaCmodO2StrictP(cmod) })
+	expIr := xaBeX64EmitExportCTrampsTdDataOpt(
 		exps,
 		libPfx,
 		tgtDesc,
@@ -2331,6 +2421,7 @@ func xaObjX64ExpTrampsRo(exps any, libPfx any, tgtDesc any, fnLblMap any, libP a
 		func() any { if alTruthy(skipLeaf) { return nil }; return xaAirModFuncs(lmod1) }(),
 		func() any { if alTruthy(skipLeaf) { return nil }; return uIrs }(),
 		expMd,
+		alignP,
 	)
 	return alCons(expIr, func() any { if alTruthy(expMd) { return xaBeLeafCmodAddRo(expIr, expMd, cmod, "x86-64") }; return cmod }())
 }
@@ -2393,6 +2484,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		)
 		expIr := alHead(expPr)
 		cmod2_2 := alTail(expPr)
+		uIrs_2 := xaObjAlignUirsIf(libP, cmod0, lmod1, uIrs, nil)
 		cbIr := xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, nil), tgtDesc, fnLblMap)
 		saP := xaObjSaAnchorP(libP, exps, cbs)
 		cbEnterIr := func() any { if alTruthy(saP) { return xaObjX64StandaloneCbEnterIr(alOr(tcR15P, func() any { return win64P })) }; return nil }()
@@ -2424,7 +2516,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				return nil
 			} else {
 				return xaObjX64IrsRtRefs(
-					alCons(entryIr, alCons(cbEnterIr, alCons(expIr, alCons(cbIr, uIrs)))),
+					alCons(entryIr, alCons(cbEnterIr, alCons(expIr, alCons(cbIr, uIrs_2)))),
 					map[any]any{},
 					nil,
 				)
@@ -2471,7 +2563,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				bcloRefs0,
 				hasFfi,
 				cmod2_2,
-				uIrs,
+				uIrs_2,
 				expIr,
 				cbIr,
 				saP,
@@ -2536,7 +2628,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 					__th_5 := xaObjX64CollectRefLbls(cbIr, __th_4)
 					__th_6 := xaObjX64CollectRefLbls(initIr, __th_5)
 					__th_7 := xaObjX64IrsCollectRefLbls(rtIrs, __th_6)
-					__th_8 := xaObjX64IrsCollectRefLbls(uIrs, __th_7)
+					__th_8 := xaObjX64IrsCollectRefLbls(uIrs_2, __th_7)
 					return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_8)
 				} else {
 					return nil
@@ -2564,7 +2656,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				__th_5 := xaObjX64CollectRefLbls(cbIr, __th_4)
 				__th_6 := xaObjX64CollectRefLbls(initIr, __th_5)
 				__th_7 := xaObjX64IrsCollectRefLbls(rtIrs, __th_6)
-				__th_8 := xaObjX64IrsCollectRefLbls(uIrs, __th_7)
+				__th_8 := xaObjX64IrsCollectRefLbls(uIrs_2, __th_7)
 				return xaBeA64AddBcloFlbls(bcloRefs, bcloTbl, __th_8)
 			}()
 			trampBase := xaObjX64TrampsShaken(
@@ -2590,7 +2682,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 					xaAppendFast(trampBase, cstubs),
 					pthrIr,
 					xaObjFlattenIrsRev(rtIrs, nil),
-					xaObjFlattenIrsRev(uIrs, nil),
+					xaObjFlattenIrsRev(uIrs_2, nil),
 					initIr,
 				},
 				nil,
@@ -2896,8 +2988,10 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			expIdx,
 			xaBeA64UseLseP(cmod0),
 			xaObjLmodOptSizeP(lmod1),
+			alAnd(libP, func() any { return xaCmodO2StrictP(cmod0) }),
 			nil,
 		)
+		uIrs_2 := func() any { if (alTruthy(libP) && alTruthy(xaCmodO2StrictP(cmod0))) { return xaObjAlignUirsLibO2(xaAirModFuncs(lmod1), uIrs, true, nil) }; return uIrs }()
 		cmod2_2 := func() any { if alTruthy(expMd) { return xaBeLeafCmodAddRo(expIr, expMd, cmod2, "aarch64") }; return cmod2 }()
 		cbIr := xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0))
 		saP := xaObjSaAnchorP(libP, exps, cbs)
@@ -2932,7 +3026,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			}
 		}()
 		exactP := (!alTruthy(usesJitP))
-		irRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64IrsRtRefs(alCons(entryIr, alCons(expIr, alCons(cbIr, uIrs))), map[any]any{}, nil) }()
+		irRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64IrsRtRefs(alCons(entryIr, alCons(expIr, alCons(cbIr, uIrs_2))), map[any]any{}, nil) }()
 		ebRoots := func() any { if alTruthy(ebP) { return xaFfiEbRtRoots() }; return nil }()
 		extraRoots := xaAppendFast(
 			ebRoots,
@@ -3003,7 +3097,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		ipr := xaBeA64InitProgramIr(cmod3, topFn, fnLblMap)
 		modf := alHead(ipr)
 		initIr := alTail(ipr)
-		tRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64IrsCollectRefLbls(rtIrs, xaObjA64IrsCollectRefLbls(uIrs, map[any]any{})) }()
+		tRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64IrsCollectRefLbls(rtIrs, xaObjA64IrsCollectRefLbls(uIrs_2, map[any]any{})) }()
 		bcloRefs := func() any {
 			if alTruthy(usesJitP) {
 				return mapKeys(bcloTbl)
@@ -3086,7 +3180,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 				trampIr,
 				pthrIr,
 				xaObjFlattenIrsRev(rtIrs, nil),
-				xaObjFlattenIrsRev(uIrs, nil),
+				xaObjFlattenIrsRev(uIrs_2, nil),
 				initIr,
 			},
 			nil,

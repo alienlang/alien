@@ -2233,6 +2233,14 @@ def xcb_simd_op_err(op: int, ins: list[Any]) -> str | None:
             else None
         ) if al_num_eq(op, 276) else ((
             (
+                (xav_reg_ok_p(nth(4, ins)) if al_truthy(xav_reg_ok_p(r3)) else None)
+                if al_truthy(xav_reg_ok_p(r2))
+                else None
+            )
+            if al_num_eq(al, 5)
+            else None
+        ) if al_num_eq(op, 278) else ((
+            (
                 ((al_bool((r3 >= 0)) and al_bool((r3 <= 255))) if al_truthy(fixnump(r3)) else None)
                 if al_truthy(xav_reg_ok_p(r2))
                 else None
@@ -2255,7 +2263,7 @@ def xcb_simd_op_err(op: int, ins: list[Any]) -> str | None:
             (xav_reg_ok_p(r3) if al_truthy(xav_reg_ok_p(r2)) else None)
             if (al_num_eq(al, 4) or (al_num_eq(al, 5) and al_equal(nth(4, ins), 0)))
             else None
-        ) if (al_num_eq(op, 110) or al_num_eq(op, 125)) else (((xav_reg_ok_p(r3) if al_truthy(xav_reg_ok_p(r2)) else None) if al_num_eq(al, 4) else None) if (al_truthy(xcb_fma_p(op)) or al_truthy(xcb_simd_three_p(op))) else (xav_reg_ok_p(r2) if al_num_eq(al, 3) else None))))))))))
+        ) if (al_num_eq(op, 110) or al_num_eq(op, 125)) else (((xav_reg_ok_p(r3) if al_truthy(xav_reg_ok_p(r2)) else None) if al_num_eq(al, 4) else None) if (al_truthy(xcb_fma_p(op)) or al_truthy(xcb_simd_three_p(op))) else (xav_reg_ok_p(r2) if al_num_eq(al, 3) else None)))))))))))
         if al_truthy(xav_reg_ok_p(r1))
         else None
     )
@@ -2358,6 +2366,8 @@ def xcb_simd_read(st, op: int, ins: list[Any]) -> list[Any]:
             return [xcb_ymm(st, x1), xcb_ymm(st, x2), xcb_ymm(st, nth(3, ins))]
         else:
             return [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + x2))), xcb_reg(st, al_wrap((16 + nth(3, ins))))]
+    elif al_num_eq(op, 278):
+        return [xcb_ymm(st, x2), xcb_ymm(st, nth(3, ins)), xcb_ymm(st, nth(4, ins))]
     elif al_truthy(xcb_simd_three_p(op)):
         if al_truthy(v256):
             return [xcb_ymm(st, x2), xcb_ymm(st, nth(3, ins))]
@@ -2514,7 +2524,9 @@ def xcb_simd_three_p(op: int) -> bool:
             269,
             270,
             273,
-            276
+            276,
+            277,
+            278
         ]
     )
 
@@ -4038,8 +4050,8 @@ def xcb_avx2_all_fail_p(c0: XaiCfgMap, st, xs: list[Any], idx: int, want_k: int,
             else None
         )
 
-# Direct xcb-step CT checks for all 9 AVX/AVX2 opcodes 268..276: upper-lane 256-bit taint flow from every source,
-# 256-bit VEX destination clearing, GPR-only movemask writes preserving ymm0, vcmppd (270) FP sink, and bounds.
+# Direct xcb-step CT checks for all 11 AVX/AVX2 opcodes 268..278: upper-lane 256-bit taint flow from every source
+# (including 3-source vpblendvb mask), 256-bit VEX destination clearing, GPR-only movemask writes, vcmppd FP sink, and bounds.
 # local
 def xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0) -> bool:
     p0 = xct_const(0)
@@ -4060,7 +4072,12 @@ def xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0) -> bool:
         [274, 3, 1, 7],
         [275, 3, 1, 5],
         [276, 3, 1, 2, 170],
-        [276, 3, 2, 1, 170]
+        [276, 3, 2, 1, 170],
+        [277, 3, 1, 2],
+        [277, 3, 2, 1],
+        [278, 3, 1, 2, 2],
+        [278, 3, 2, 1, 2],
+        [278, 3, 2, 2, 1]
     ]
     pub_clear = [
         [268, 8, 1, 2],
@@ -4073,7 +4090,10 @@ def xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0) -> bool:
         [275, 8, 1, 0],
         [275, 8, 1, 255],
         [276, 8, 1, 2, 0],
-        [276, 8, 1, 2, 255]
+        [276, 8, 1, 2, 255],
+        [277, 8, 1, 2],
+        [278, 8, 1, 2, 2],
+        [278, 8, 1, 1, 2]
     ]
     bad_ops = [
         [268, -1, 1, 2],
@@ -4127,7 +4147,18 @@ def xcb_avx2_268_276_selftest_ok_p(c0: XaiCfgMap, st0) -> bool:
         [276, 8, 1, 2, 1.0],
         [276, 8, 1, 2, None],
         [276, 8, 1, 2],
-        [276, 8, 1, 2, 170, 0]
+        [276, 8, 1, 2, 170, 0],
+        [277, 8, 16, 2],
+        [277, 8, 1],
+        [277, 8, 1, 2, 0],
+        [278, 16, 1, 2, 3],
+        [278, 8, 16, 2, 3],
+        [278, 8, 1, 16, 3],
+        [278, 8, 1, 2, 16],
+        [278, 8, 1, 2, -1],
+        [278, 8, 1, 2, None],
+        [278, 8, 1, 2],
+        [278, 8, 1, 2, 3, 0]
     ]
     c1, s1, k1, t1 = xcb_step(c0, st_sec, [271, 0, 1], 0)
     c2, s2, k2, t2 = xcb_step(c0, st_sec, [272, 0, 1], 1)

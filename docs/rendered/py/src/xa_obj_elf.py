@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -834,6 +834,24 @@ def xa_obj_set_field(xs, n, v, i, acc):
 def xa_obj_mark_ro_ok(b):
     return xa_obj_set_field(b, 18, sym("ro-split-ok"), 0, None)
 
+# Attach optional compiler-proven dead inter-function alignment padding map `{entry_off -> pad_bytes}` (field 19).
+def xa_obj_set_pad_ends(b, pm):
+    if (pm is None):
+        return b
+    else:
+        return xa_obj_set_field(b, 19, pm, 0, None)
+
+# Return optional dead inter-function alignment padding map (field 19) of an ObjBundle, or nil.
+def xa_obj_b_pad_ends(b):
+    if (xa_list_len(b) > 19):
+        m = nth(19, b)
+        if mapp(m):
+            return m
+        else:
+            return None
+    else:
+        return None
+
 # Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
 # local
 def xa_obj_x64_data_payload_sz(insts, acc):
@@ -1576,7 +1594,7 @@ def xa_obj_split_rodata_bundle(bundle):
                             else xa_obj_ro_remap_drels(drelocs, kept_ivs, al_len(kept_ivs), ro_set, None)
                         )
                         tail0 = xa_obj_bss_drop(bundle, 15)
-                        nb = xa_append_fast(
+                        nb0 = xa_append_fast(
                             xa_obj_mk_bundle(xa_obj_b_arch(bundle), xa_obj_b_os(bundle), xa_obj_b_fmt(bundle), xa_obj_b_lib_p(bundle), xa_obj_b_lib_pfx(bundle), xa_obj_b_minos(bundle), xa_obj_b_sdk(bundle), xa_obj_b_text(bundle), da_str, xa_obj_b_bss(bundle), trels1, drels1, head(lr), head(gr), xa_obj_b_exts(bundle)),
                             (
                                 cons(
@@ -1591,6 +1609,7 @@ def xa_obj_split_rodata_bundle(bundle):
                                 else None
                             )
                         )
+                        nb = xa_obj_set_pad_ends(nb0, xa_obj_b_pad_ends(bundle))
                         return cons(ro_str, nb)
 
 # Build `.shstrtab` bytes and section-name offset table for executable section `text-sec-name` (default `".text"`).

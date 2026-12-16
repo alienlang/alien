@@ -2500,7 +2500,7 @@ pub fn xa_be_a64_leaf_u_try_td_opt_u(d: Val, flbl: Val, idx: Val, td: Val, untag
             None
         } else {
             {
-                let lfn = nth(0, u);
+                let lfn = xa_be_leaf_cse_fn(nth(0, u));
                 let tags = nth(1, u);
                 let wits = nth(2, u);
                 let mdata = xa_be_leaf_idx_mod_data(idx);

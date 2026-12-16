@@ -2930,6 +2930,9 @@ fun xaFfiCstrRtMap(nm: Any?): Any? {
         nm == "rt_ffi_find_byte" -> {
             return "rt_lib_ffi_find_byte"
         }
+        nm == "rt_ffi_crc32" -> {
+            return "rt_lib_ffi_crc32"
+        }
         nm == "rt_ffi_crc32c" -> {
             return "rt_lib_ffi_crc32c"
         }
@@ -2965,6 +2968,7 @@ fun xaFfiCstrRtFixP(nm: Any?): Any? {
             "rt_b_bytes_find_json_special",
             "rt_b_bytes_find_html_special",
             "rt_ffi_find_byte",
+            "rt_ffi_crc32",
             "rt_ffi_crc32c",
             "rt_ffi_memcpy",
             "rt_ffi_memset"
