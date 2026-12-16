@@ -200,6 +200,7 @@
          (s2-blim (if (and (fixnump s2-bb0) (fx> s2-bb0 0)) (pgv/limit-of s2-bb0 (pgv/tol-of b "branches")) -1))
          (cc (find-cc))
          (rss-h (pgm/build-rss-helper root work cc))
+         (reuse-ids (pgc/compile-ids (at (pgm/split-solo-rss-compiles compiles) 0)))
          (p1-par (and (equal mode "full") (not (equal rss-h "no-cc")) (not (equal rss-h "failed"))
                       (not (equal rss-h "")) (fx>= (pgm/mem-available-kb) 33554432))))
     (map "root" root "work" work "mode" mode "perf" perf "perf-full" pfull "perf-bin" perf-bin
@@ -218,9 +219,11 @@
          "heavy" (and (equal mode "full") (get o "heavy"))
          "gzip-bin" (sh/which "gzip") "objdump-bin" (sh/which "objdump")
          "rss-helper" rss-h "p1-par-rss" p1-par "p1-nonrss-reps" nil
-         "compiles" compiles "reuse-ids" (pgc/compile-ids compiles) "runs" runs
+         "compiles" compiles
+         "reuse-ids" reuse-ids
+         "runs" runs
          "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs
-         "builds" (needed-builds runs rsss cgs only (pgc/compile-ids compiles) (pgc/runtime-builds) nil)
+         "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
          "leaf-bin" nil "lib-trim-bin" nil "lib-rss-bin" nil)))
 
 ;; ===========================================================================
@@ -241,7 +244,7 @@
     ((equal id "deltablue_o2_x64_warm")
      (cat (get cfg "work") "/" id ".elf"))
     (t (let ((c (pgc/find-build (pgc/compile-catalog) id)))
-         (pgf/out-path (get cfg "work") (if (fx= rep 1) id (cat id ".r" (str rep))) (at c 5) (at c 4))))))
+         (pgm/compile-out-path (get cfg "work") id rep (at c 5) (at c 4))))))
 
 ;; Repetition-1 output path of compile id.
 (def- out1 ((cfg any) (id str)) -> str (compile-out cfg id 1))
@@ -952,7 +955,7 @@
 (def- rep-nonrss-compiles ((cs (list any))) -> (list any)
   (at (pgm/split-rep-compiles cs (pgc/rss-compiles)) 0))
 
-;; RSS repeating compiles (deltablue_o2_x64 and pc_lib_os; kept in extra-reps as in v3.0.3).
+;; RSS repeating compiles that stay in extra-reps (deltablue_o2_x64; pc_lib_os runs solo in Phase 2).
 (def- rep-rss-compiles ((cs (list any))) -> (list any)
   (at (pgm/split-rep-compiles cs (pgc/rss-compiles)) 1))
 
@@ -1048,16 +1051,18 @@
       (run-solo-list cfg (cdr ts) (put acc (at r 0) r)))))
 
 ;; Runs repetitions 2..reps: RSS repeating compiles (plus non-RSS repeating compiles when Phase-1 backfill
-;; was not active, and serial full1 RSS compiles on < 32 GiB runners), then runtimes.
+;; was not active, and serial full1 RSS compiles on < 32 GiB runners), then runtimes. Solo RSS compiles
+;; (pc_lib_os) are excluded here and measured in pgm/run-and-absorb-solo-rss.
 (def- extra-reps ((cfg any) (st any) (rep i64)) -> any (!io !fs-ro !exec !actors !try)
   (if (fx> rep (get cfg "reps"))
     st
     (let* ((ser-rss (and (not (get cfg "p1-par-rss")) (pgm/rss-ok-p cfg)))
+           (par-cs (at (pgm/split-solo-rss-compiles (get cfg "compiles")) 0))
            (rcs (if (get cfg "p1-nonrss-reps")
-                  (rep-rss-compiles (get cfg "compiles"))
-                  (rep-compiles (get cfg "compiles") nil)))
+                  (rep-rss-compiles par-cs)
+                  (rep-compiles par-cs nil)))
            (rc0 (pgm/run-dynamic-pool cfg (compile-tasks cfg rcs rep nil)))
-           (f1s (if ser-rss (full1-rss-compiles (get cfg "compiles") nil) nil))
+           (f1s (if ser-rss (full1-rss-compiles par-cs nil) nil))
            (heavy-ts (compile-tasks cfg f1s rep nil))
            (rc (if (pairp heavy-ts) (run-solo-list cfg heavy-ts rc0) rc0))
            (cids (append (pgc/compile-ids rcs) (pgc/compile-ids f1s)))
@@ -1086,18 +1091,22 @@
                      (cons "runtime.acr_*_mw / mem.rss_acr_churn: fewer than 4 distinct physical cores"
                            (get st0b "skips")))
                 st0b))
-         ;; Phase 1: Band 2 (rep-1 compiles + full1 RSS reps), Band 1 (non-RSS rep 2..3 backfill),
+         ;; Phase 1: Band 2 (rep-1 parallel compiles + full1 RSS reps), Band 1 (non-RSS rep 2..3 backfill),
          ;; Band 0 (pinned cost-0 builds when CPU pinning is active; else separate build-before-compile barrier).
-         (f1-rss (if (pgm/rss-ok-p cfg0) (full1-rss-compiles (get cfg0 "compiles") nil) nil))
+         ;; Solo RSS compiles (v3.0.8: pc_lib_os) stay out of Phase 1 and run strictly solo in Phase 2.
+         (cs-split (pgm/split-solo-rss-compiles (get cfg0 "compiles")))
+         (par-cs (at cs-split 0))
+         (solo-cs (at cs-split 1))
+         (f1-rss (if (pgm/rss-ok-p cfg0) (full1-rss-compiles par-cs nil) nil))
          (p1-nonrss (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss"))
-                      (rep-nonrss-compiles (get cfg0 "compiles"))
+                      (rep-nonrss-compiles par-cs)
                       nil))
          (p1-extra-ts (append (phase1-extra-tasks cfg0 f1-rss 2 1000000000 nil)
                               (phase1-extra-tasks cfg0 p1-nonrss 2 1 nil)))
          (p1-extra-ids (if (and (fx>= (get cfg0 "reps") 3) (get cfg0 "p1-par-rss"))
                          (pgc/compile-ids (append f1-rss p1-nonrss))
                          nil))
-         (ct1 (append (compile-tasks cfg0 (get cfg0 "compiles") 1 nil) p1-extra-ts))
+         (ct1 (append (compile-tasks cfg0 par-cs 1 nil) p1-extra-ts))
          (can-backfill-builds (pgm/can-backfill-builds-p cfg0 ct1))
          (res1 (if can-backfill-builds
                  (pgm/run-dynamic-pool cfg0 (append ct1 (build-tasks cfg0 (get cfg0 "builds") t nil)))
@@ -1105,7 +1114,7 @@
                         (rc (pgm/run-dynamic-pool cfg0 ct1)))
                    (merge-map-all rc rb (map-keys rb)))))
          (st1a (absorb-compiles cfg0 (check-builds cfg0 st0 res1 (get cfg0 "builds")) res1
-                                (pgc/compile-ids (get cfg0 "compiles")) 1))
+                                (pgc/compile-ids par-cs) 1))
          (st1 (absorb-phase1-extra cfg0 st1a res1 p1-extra-ids 2))
          ;; Link C hosts (leaf_call, lib_trim_host, and lib_rss_host) and symlink build/ tools.
          (lk-leaf (if (not (null (pgc/find-build (get cfg0 "builds") "leaf")))
@@ -1124,14 +1133,15 @@
                              "leaf-bin" (at lk-leaf 0))
                         "lib-trim-bin" (at lk-trim 0))
                    "lib-rss-bin" (at lk-rss 0)))
-         ;; Phase 2: rep-1 runtimes, extra reps, RSS scenarios, cachegrind, solo devloop, and isolated stage2_self.
+         ;; Phase 2: rep-1 runtimes, extra reps, RSS scenarios, cachegrind, solo RSS compiles, solo devloop, and stage2_self.
          (res2 (run-task-batch cfg (run-tasks cfg 1)))
          (st2 (pgm/absorb-leaf-v3 cfg (absorb-runs cfg (at lk-rss 1) res2 (pgc/run-ids (get cfg "runs")) 1) res2 1))
          (st3 (extra-reps cfg st2 2))
          (res-rss (run-task-batch cfg (rss-tasks cfg (get cfg "rss-runs") nil)))
          (st4 (absorb-rss-runs cfg st3 res-rss (get cfg "rss-runs")))
          (st5 (run-and-absorb-cg cfg st4))
-         (st6 (run-and-absorb-devloop cfg st5 (get cfg "devloop-runs")))
+         (st5b (pgm/run-and-absorb-solo-rss cfg st5 solo-cs 1 (get cfg "reps")))
+         (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs")))
          (st7 (run-and-absorb-stage2 cfg st6)))
     ;; Phase 3: sizes, multi-target format validation, and invariants.
     (vec cfg (absorb-sizes-and-invariants cfg st7))))
@@ -1216,16 +1226,24 @@
     (let ((bad (confirm-bad-walls rows nil)))
       (if (null bad)
         st
-        (let* ((c-sub (keep-wall-entries (get cfg "compiles") "compile." bad nil))
-               (r-sub (keep-wall-entries (get cfg "runs") "runtime." bad nil))
-               (need-leaf (or (pgc/member-str "runtime.leaf_cabi.ps_per_call" bad)
-                              (pgc/member-str "runtime.leaf_cabi.add1_ps" bad)
-                              (pgc/member-str "runtime.leaf_cabi.mix_ps" bad)))
-               (cfg3 (put (put (put (put (put (put cfg "reps" 3) "compiles" c-sub) "runs" r-sub) "stage2" nil)
+        (let* ((bad-m (str-list-to-set bad (make-map)))
+               (c-sub (keep-wall-entries (get cfg "compiles") "compile." bad-m nil))
+               (c-sp (pgm/split-solo-rss-compiles c-sub))
+               (par-sub (at c-sp 0))
+               (solo-sub (at c-sp 1))
+               (r-sub (keep-wall-entries (get cfg "runs") "runtime." bad-m nil))
+               (need-leaf (or (has bad-m "runtime.leaf_cabi.ps_per_call")
+                              (has bad-m "runtime.leaf_cabi.add1_ps")
+                              (has bad-m "runtime.leaf_cabi.mix_ps")))
+               (cfg3 (put (put (put (put (put (put cfg "reps" 3) "compiles" par-sub) "runs" r-sub) "stage2" nil)
                                "p1-par-rss" t)
                           "leaf-bin" (if need-leaf (get cfg "leaf-bin") nil))))
           (progn (print "[INFO] perf unavailable and a wall budget regressed: re-measuring those jobs 2 more times")
-                 (extra-reps cfg3 st 2)))))))
+                 (pgm/run-and-absorb-solo-rss cfg3 (extra-reps cfg3 st 2) solo-sub 2 3)))))))
+
+;; Indexes a list of strings into a hash map set in O(k) for O(1) membership lookups.
+(def- str-list-to-set ((xs (list str)) (acc any)) -> any
+  (if (null xs) acc (str-list-to-set (cdr xs) (put acc (car xs) t))))
 
 ;; Non-warn-only wall rows that failed or warned on < 3 samples.
 (def- confirm-bad-walls ((rows (list any)) (acc (list str))) -> (list str)
@@ -1239,14 +1257,25 @@
      (confirm-bad-walls (cdr rows) (cons (at (car rows) 0) acc)))
     (t (confirm-bad-walls (cdr rows) acc))))
 
-;; Filters catalog entries whose wall metric is in bad.
-(def- keep-wall-entries ((xs (list any)) (pfx str) (bad (list str)) (acc (list any))) -> (list any)
+;; Filters catalog entries whose wall metric is in bad-m in strictly O(|xs|) time.
+(def- keep-wall-entries ((xs (list any)) (pfx str) (bad-m any) (acc (list any))) -> (list any)
   (cond
     ((null xs) (reverse acc))
     ((let ((base (if (equal pfx "runtime.") (pgc/run-base (at (car xs) 0)) (cat pfx (at (car xs) 0)))))
-       (or (pgc/member-str (cat base ".wall_us") bad) (pgc/member-str (cat base ".median_us") bad)))
-     (keep-wall-entries (cdr xs) pfx bad (cons (car xs) acc)))
-    (t (keep-wall-entries (cdr xs) pfx bad acc))))
+       (or (has bad-m (cat base ".wall_us")) (has bad-m (cat base ".median_us"))))
+     (keep-wall-entries (cdr xs) pfx bad-m (cons (car xs) acc)))
+    (t (keep-wall-entries (cdr xs) pfx bad-m acc))))
+
+;; Enriches JSON v2 report provenance with stage2_rss_mode, stage2_rss_ratchet_ok, and pc_lib_os_rss_solo.
+(def- enrich-provenance ((prov0 any) (st any)) -> any
+  (let* ((s2m (if (stringp (get st "stage2-mode")) (get st "stage2-mode") ""))
+         (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m)))
+         (prov2 (if (has (get st "samples") "mem.stage2_self.max_rss_kb")
+                  (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st "samples"))))
+                  prov1)))
+    (if (has (get st "samples") "mem.pc_lib_os.max_rss_kb")
+      (put prov2 "pc_lib_os_rss_solo" t)
+      prov2)))
 
 ;; Prints summary, writes JSON v2 report with provenance (when not already written), and returns exit status.
 (def- finish ((cfg any) (b any) (o any) (st any) (rows (list any)) (t0 i64) (exp-n i64)
@@ -1258,11 +1287,7 @@
                       pre-wrote
                       (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
                                                             (get cfg "host") argv exp-n (len rows)))
-                             (s2m (if (stringp (get st "stage2-mode")) (get st "stage2-mode") ""))
-                             (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m)))
-                             (prov (if (has (get st "samples") "mem.stage2_self.max_rss_kb")
-                                     (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st "samples"))))
-                                     prov1)))
+                             (prov (enrich-provenance prov0 st)))
                         (sh/write-atomic (get o "json-out")
                                          (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf")
                                                              status errs rows pgc/app-row-p)
@@ -1357,11 +1382,7 @@
                       t
                       (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler")
                                                             (get cfg "host") argv (len exp) (len rows)))
-                             (s2m (if (stringp (get st5 "stage2-mode")) (get st5 "stage2-mode") ""))
-                             (prov1 (if (equal s2m "") prov0 (put prov0 "stage2_rss_mode" s2m)))
-                             (prov (if (has (get st5 "samples") "mem.stage2_self.max_rss_kb")
-                                     (put prov1 "stage2_rss_ratchet_ok" (null (stage2-no-ratchet-ids (get st5 "samples"))))
-                                     prov1)))
+                             (prov (enrich-provenance prov0 st5)))
                         (sh/write-atomic jo
                                          (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf")
                                                              pre-status errs5 rows pgc/app-row-p)
@@ -1429,7 +1450,9 @@
                               (str (len (get cfg0 "cpus")))
                               (if (get cfg0 "quiet") " quiet" " least-busy (host loaded)") " pinned cores "
                               (str (get cfg0 "cpus")) ", " (str (get cfg0 "reps")) " rep(s)")))
-              (ftr (xa-try (lambda () -> i64 (finalize-guard cfg0 b1 o bpath ks kh base-m argv t0))))
+              (ftr (if (not (pgm/baseline-pc-lib-os-compat-p cfg0 base-m))
+                     (vec 'ok (fail-early o argv "--baseline report used legacy/parallel pc_lib_os RSS; regenerate baseline on v3.0.8+ for solo pc_lib_os RSS comparison"))
+                     (xa-try (lambda () -> i64 (finalize-guard cfg0 b1 o bpath ks kh base-m argv t0)))))
               (_cl (if (get o "keep") (print (cat "[INFO] work dir kept: " (get cfg0 "work"))) (sh/rm-rf (get cfg0 "work")))))
          (if (eq (at ftr 0) 'ok)
            (at ftr 1)
