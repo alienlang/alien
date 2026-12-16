@@ -741,17 +741,12 @@
              ((equal p "overflow-wrap") (sp st "wbrk" (w14/v14-parse-word-break v)))
              ((or (equal p "overflow") (equal p "overflow-x") (equal p "overflow-y"))
               (let* ((ws (words-go v 0 (len v) nil))
-                     (fw (if (null ws) "" (car ws)))
-                     (oc (cond ((equal fw "visible") 0) ((or (equal fw "hidden") (equal fw "clip")) 1)
-                               ((equal fw "scroll") 2) ((equal fw "auto") 3) (t -1))))
+                     (oc (ovf-code (if (null ws) "" (car ws)))))
                 (cond
                   ((fx< oc 0) st)
                   ((equal p "overflow")
-                   (let* ((sw (if (and (not (null ws)) (not (null (cdr ws)))) (car (cdr ws)) ""))
-                          (oc2 (cond ((equal sw "visible") 0) ((or (equal sw "hidden") (equal sw "clip")) 1)
-                                     ((equal sw "scroll") 2) ((equal sw "auto") 3) (t -1)))
-                          (oy (if (fx>= oc2 0) oc2 oc)))
-                     (sp (sp st "ovfx" oc) "ovfy" oy)))
+                   (let* ((oc2 (ovf-code (if (and (not (null ws)) (not (null (cdr ws)))) (car (cdr ws)) ""))))
+                     (sp (sp st "ovfx" oc) "ovfy" (if (fx>= oc2 0) oc2 oc))))
                   ((equal p "overflow-x") (sp st "ovfx" oc))
                   (t (sp st "ovfy" oc)))))
              (t st)))
@@ -791,21 +786,31 @@
       ((equal p "padding") (sp (sp (sp (sp (sp st "imp:p" 1) "imp:pt" 1) "imp:pr" 1) "imp:pb" 1) "imp:pl" 1))
       ((or (equal p "gap") (equal p "grid-gap")) (sp (sp st "imp:cgap" 1) "imp:rgap" 1))
       (t
-       (let ((k (cond ((equal p "width") "imp:w") ((equal p "max-width") "imp:maxw") ((equal p "height") "imp:h")
-                      ((equal p "min-height") "imp:minh") ((equal p "top") "imp:top") ((equal p "column-gap") "imp:cgap")
-                      ((equal p "row-gap") "imp:rgap") ((equal p "padding-top") "imp:pt") ((equal p "padding-right") "imp:pr")
-                      ((equal p "padding-bottom") "imp:pb") ((equal p "padding-left") "imp:pl") ((equal p "color") "imp:fg")
-                      ((or (equal p "background") (equal p "background-color")) "imp:bg") ((equal p "border-color") "imp:bc") (t ""))))
-         (if (fx= (len k) 0) st (sp st k 1))))))
+       (let* ((tab ";width=w;max-width=maxw;height=h;min-height=minh;top=top;column-gap=cgap;row-gap=rgap;padding-top=pt;padding-right=pr;padding-bottom=pb;padding-left=pl;color=fg;background=bg;background-color=bg;border-color=bc;")
+              (ix (string-find tab (cat ";" (cat p "=")) 0)))
+         (if (fx< ix 0) st (let ((a (fx+ ix (fx+ (len p) 2)))) (sp st (cat "imp:" (sub tab a (bytes-find-byte tab a 59))) 1)))))))
 
-  ;; Phase 1a: collect custom properties `--*` first so `font-size: var(--sz); --sz: 24px;` resolves cleanly.
-  (def- apply-decls-vars ((st Sty) (ds (list css/CssDecl))) -> Sty
+  ;; Collect `--*` custom properties into vs, recording only keys whose `var()` graph edges changed.
+  (def- apply-vars-go ((vs (map str str)) (ds (list css/CssDecl)) (mks (list str))) -> (pair (map str str) (list str))
     (if (null ds)
-      st
+      (cons vs mks)
       (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
         (if (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
-          (apply-decls-vars (set-vars st (put (sty-vars st) p dv)) (cdr ds))
-          (apply-decls-vars st (cdr ds))))))
+          (let* ((has-p (has vs p)) (old (if has-p (get vs p) "")))
+            (if (and has-p (equal old dv))
+              (apply-vars-go vs (cdr ds) mks)
+              (let ((gchg (or (and (fx>= (len old) 6) (w17/v17-var-candidate? old 0))
+                              (and (fx>= (len dv) 6) (w17/v17-var-candidate? dv 0)))))
+                (apply-vars-go (put vs p dv) (cdr ds) (if gchg (cons p mks) mks)))))
+          (apply-vars-go vs (cdr ds) mks)))))
+
+  ;; Phase 1a: collect custom properties `--*` first and refresh cached cycle/GRAIL/chain metadata only on graph changes.
+  (def- apply-decls-vars ((st Sty) (ds (list css/CssDecl))) -> Sty
+    (let* ((vs0 (sty-vars st)) (pr (apply-vars-go vs0 ds nil)) (vs (car pr)) (mks (cdr pr)))
+      (cond
+        ((eq vs vs0) st)
+        ((null mks) (set-vars st (if (has vs " __cyc") vs (put vs " __cyc" "0"))))
+        (t (set-vars st (w17/v17-css-var-cache-update vs mks))))))
 
   ;; Phase 1b: resolve `font-size` / `font` against immutable parent-fs and actual vw.
   (def- apply-decls-p1 ((st Sty) (ds (list css/CssDecl)) (parent-fs i64) (vw i64)) -> Sty
@@ -829,11 +834,26 @@
                  (st2 (if (and (css/cssdecl-important d) (not (eq st1 st))) (mark-imp-dim st1 p t) st1)))
             (apply-decls-p2 st2 (cdr ds) vw))))))
 
+  ;; Overflow keyword code: 0 visible, 1 hidden/clip, 2 scroll, 3 auto, -1 invalid.
+  (def- ovf-code ((w str)) -> i64
+    (cond ((equal w "visible") 0) ((or (equal w "hidden") (equal w "clip")) 1)
+          ((equal w "scroll") 2) ((equal w "auto") 3) (t -1)))
+
   (def- res-cc ((st Sty) (ks (list str)) (fg i64)) -> Sty
     (if (null ks) st (res-cc (if (fx= (sg st (car ks) 0) -2) (sp st (car ks) fg) st) (cdr ks) fg)))
+  ;; True when ds has >= 8 non-custom declarations containing `(` (amortizes one snapshot on var-heavy elements).
+  (def- many-var-decls? ((ds (list css/CssDecl)) (n i64)) -> bool
+    (if (or (fx>= n 8) (null ds)) (fx>= n 8)
+      (let ((p (css/cssdecl-prop (car ds))))
+        (many-var-decls? (cdr ds) (if (and (fx>= (bytes-find-byte (css/cssdecl-val (car ds)) 0 40) 0)
+                                           (not (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45)))) (fx+ n 1) n)))))
   (def apply-decls ((st Sty) (ds (list css/CssDecl)) (vw i64)) -> Sty
     (if (null ds) st
-      (let* ((st2 (apply-decls-p2 (apply-decls-p1 (apply-decls-vars st ds) ds (sty-fs st) vw) ds vw)))
+      (let* ((st0a (apply-decls-vars st ds))
+             (c0 (get-or (sty-vars st0a) " __cyc" ""))
+             (st0 (if (and (fx> (len c0) 0) (fx= (byte c0 0) 63) (many-var-decls? ds 0))
+                    (set-vars st0a (w17/v17-css-var-maybe-snap (sty-vars st0a) 8)) st0a))
+             (st2 (apply-decls-p2 (apply-decls-p1 st0 ds (sty-fs st) vw) ds vw)))
         (if (sty-has-box st2) (res-cc st2 (list "bg" "bc" "blc" "brc" "btc" "bbc") (sty-fg st2)) st2))))
 
   ;; camelCase -> kebab-case loop.
@@ -1197,12 +1217,10 @@
   (def- add-anc-cls ((cls (list str)) (d i64) (m (map str i64))) -> (map str i64)
     (if (null cls) m (add-anc-cls (cdr cls) d (put m (car cls) d))))
 
-  ;; True when node list contains at least one non-text element child (skips ancestor map updates on leaf elements).
-  (def- has-elem-child? ((ns (list lh/LegacyNode))) -> bool
-    (cond
-      ((null ns) nil)
-      ((not (equal (lh/legacynode-tag (car ns)) "#text")) t)
-      (t (has-elem-child? (cdr ns)))))
+  ;; Count non-text element children of ns, stopping at lim.
+  (def- count-elem-ch ((ns (list lh/LegacyNode)) (acc i64) (lim i64)) -> i64
+    (if (or (null ns) (fx>= acc lim)) acc
+      (count-elem-ch (cdr ns) (if (equal (lh/legacynode-tag (car ns)) "#text") acc (fx+ acc 1)) lim)))
 
   ;; Visually-hidden (`sr-only`) detection & inherited `visibility: hidden` (preserves real ancestor opacity in `"rop"`).
   (def- vis-hide ((st0 Sty)) -> Sty
@@ -1253,11 +1271,14 @@
            (all-d (cond ((null ovd) decls) ((null decls) ovd) (t (append decls ovd))))
            (st2 (vis-hide (if (null all-d) st0 (apply-decls st0 all-d vw))))
            (d1 (fx+ (sty-depth parent) 1))
-           (need-anc (and has-rules (has-elem-child? (lh/legacynode-children nd))))
+           (v2 (sty-vars st2)) (q? (let ((c (get-or v2 " __cyc" ""))) (and (fx> (len c) 0) (fx= (byte c 0) 63))))
+           (ec (count-elem-ch (lh/legacynode-children nd) 0 (if q? 8 1)))
+           (vs2 (if (and q? (fx> ec 0)) (w17/v17-css-var-maybe-snap v2 ec) v2))
+           (need-anc (and has-rules (fx> ec 0)))
            (child-anc (if need-anc (fxor anc (elem-bloom tg idv cls)) anc))
            (child-acls (if (and need-anc (not (null cls))) (add-anc-cls cls d1 acls) acls))
            (child-atag (if (and need-anc (not (has atag tg))) (put atag tg d1) atag)))
-      (make-sty (sty-s st2) (sty-has-box st2) (sty-vars st2)
+      (make-sty (sty-s st2) (sty-has-box st2) vs2
                 (if (equal resolved-href "") (sty-href parent) resolved-href)
                 (if is-click key (sty-click parent)) child-anc child-acls child-atag d1
                 (sty-fg st2) (sty-fs st2) (sty-lh st2) (sty-disp st2) (sty-align st2)

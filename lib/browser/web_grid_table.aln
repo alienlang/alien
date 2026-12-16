@@ -56,13 +56,16 @@
 
   ;; --- CSS Custom Properties: `var(--name, fallback)` with strict cycle detection & depth cap <= 16 ---
 
-  ;; Extend custom property map `base` with any `--*` declarations in `ds`.
+  ;; Extend custom property map `base` with any `--*` declarations in `ds`, preserving cached cycle metadata when unchanged.
   (def css-vars-extract ((ds (list css/CssDecl)) (base (map str str))) -> (map str str)
     (if (null ds)
       base
       (let* ((d (car ds)) (p (css/cssdecl-prop d)))
         (if (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
-          (css-vars-extract (cdr ds) (put base p (ws/trim (css/cssdecl-val d))))
+          (let ((v (ws/trim (css/cssdecl-val d))))
+            (if (and (has base p) (equal (get base p) v))
+              (css-vars-extract (cdr ds) base)
+              (css-vars-extract (cdr ds) (put (if (has base " __cyc") (del base " __cyc") base) p v))))
           (css-vars-extract (cdr ds) base)))))
 
   ;; Find first top-level comma inside s[i, end), or -1 if absent.
@@ -448,36 +451,30 @@
     (if (null ds)
       (cons st ex)
       (let* ((d (car ds)) (p (css/cssdecl-prop d)) (v0 (css/cssdecl-val d))
-             (v (if (fx< (bytes-find-byte v0 0 40) 0) v0 (css/css-resolve-var v0 vars)))
-             (fs (ws/sty-fs st)))
-        (cond
-          ((equal p "grid-template-columns")
-           (apply-v11-decls-slim (cdr ds) vars st
-             (make-v11extra (v11extra-z-index ex) v (v11extra-fixed-left ex) (v11extra-fixed-right ex)
-                            (v11extra-fixed-bottom ex)) vw))
-          ((equal p "z-index")
-           (let ((zv (w17/v17-eval-css-len-px (cat v "px") vw 720 0 fs 16 nil -65536 65536)))
-             (apply-v11-decls-slim (cdr ds) vars st
-               (if (fx= zv (w17/CSS-MATH-NONE)) ex
-                 (make-v11extra (w17/v17-clamp-zindex zv) (v11extra-grid-tpl ex) (v11extra-fixed-left ex)
-                                (v11extra-fixed-right ex) (v11extra-fixed-bottom ex))) vw)))
-          ((or (equal p "left") (equal p "right") (equal p "bottom"))
-           (let ((px (w17/v17-eval-css-len-px v vw 720 vw fs 16 nil -4096 8192)))
-             (apply-v11-decls-slim (cdr ds) vars st
-               (if (fx= px (w17/CSS-MATH-NONE)) ex
-                 (make-v11extra (v11extra-z-index ex) (v11extra-grid-tpl ex)
-                   (if (equal p "left") px (v11extra-fixed-left ex))
-                   (if (equal p "right") px (v11extra-fixed-right ex))
-                   (if (equal p "bottom") px (v11extra-fixed-bottom ex)))) vw)))
-          (t (apply-v11-decls-slim (cdr ds) vars st ex vw))))))
+             (is-gt (equal p "grid-template-columns")) (is-z (equal p "z-index"))
+             (is-l (equal p "left")) (is-r (equal p "right")) (is-b (equal p "bottom")))
+        (if (not (or is-gt is-z is-l is-r is-b))
+          (apply-v11-decls-slim (cdr ds) vars st ex vw)
+          (let* ((v (if (fx< (bytes-find-byte v0 0 40) 0) v0 (css/css-resolve-var v0 vars)))
+                 (px (if is-gt 0
+                       (w17/v17-eval-css-len-px (if is-z (cat v "px") v) vw 720 (if is-z 0 vw) (ws/sty-fs st) 16 nil
+                                                (if is-z -65536 -4096) (if is-z 65536 8192))))
+                 (ex1 (if (and (not is-gt) (fx= px (w17/CSS-MATH-NONE)))
+                        ex
+                        (make-v11extra
+                          (if is-z (w17/v17-clamp-zindex px) (v11extra-z-index ex))
+                          (if is-gt v (v11extra-grid-tpl ex))
+                          (if is-l px (v11extra-fixed-left ex))
+                          (if is-r px (v11extra-fixed-right ex))
+                          (if is-b px (v11extra-fixed-bottom ex))))))
+            (apply-v11-decls-slim (cdr ds) vars st ex1 vw))))))
 
+  ;; Extract V11 extra inline layout hints using already-cascaded `ws/sty-vars` (preserving `!important` and cycle cache).
   (def v11-apply-extra-style ((st ws/Sty) (nd lh/LegacyNode) (vw i64)) -> (pair ws/Sty V11Extra)
     (let ((inl (get-or (lh/legacynode-attrs nd) "style" "")))
       (if (fx= (len inl) 0)
         (cons st (empty-v11extra))
-        (let* ((ds (css/css-parse-decls-fast inl))
-               (vs (css-vars-extract ds (ws/sty-vars st))))
-          (apply-v11-decls-slim ds vs st (empty-v11extra) vw)))))
+        (apply-v11-decls-slim (css/css-parse-decls-fast inl) (ws/sty-vars st) st (empty-v11extra) vw))))
 
   ;; --- Pure box-width, flex math, and DOM/script scanning helpers (extracted from web_engine.aln) ---
 
