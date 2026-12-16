@@ -47,7 +47,8 @@
           (t (res/Ok (make-dictionary 0 s (seq/empty-entropy))))))
 
   ;; Stores validated sizes and checksum mode for one frame, with -1 for no content size.
-  (struct Header (window i64) (content-size i64) (cap i64) (message str) (checksum bool)
+  ;; block-max is 131072 for single-segment frames (RFC 8878 compressed block bound) else min(window, 131072).
+  (struct Header (window i64) (block-max i64) (content-size i64) (cap i64) (message str) (checksum bool)
     (empty (? i64)) (caller-cap i64))
 
   ;; Typed single-frame failures are consumed by the HTTP request body decoder.
@@ -63,12 +64,13 @@
       (let* ((word (if (fx<= (fx+ p 4) (len s)) (fxand (bytes-u32-at s p) 16777215) (b/le s p 3)))
              (kind (fxand (fxshr word 1) 3)) (n (fxshr word 3))
              (last (fx= (fxand word 1) 1)) (q (fx+ p 3)) (end (fx+ q (if (fx= kind 1) 1 n)))
-             (max (b/min-size (header-window hd) 131072)) (cap (b/min-size (fx+ o max) (header-cap hd)))
+             (max (b/min-size (header-window hd) 131072)) (cmax (header-block-max hd))
+             (cap (b/min-size (fx+ o max) (header-cap hd)))
              (msg (if (fx< (fx+ o max) (header-cap hd)) "zstd: block exceeds maximum size" (header-message hd)))
              (typed (not (null (header-empty hd))))
              (output-limit (and typed (fx= cap (header-caller-cap hd)))))
         (cond ((fx= kind 3) (out/Fail "zstd: reserved block type"))
-              ((or (fx> n max) (fx> end (len s))) (out/Fail "zstd: invalid block size"))
+              ((or (fx> n (if (fx= kind 2) cmax max)) (fx> end (len s))) (out/Fail "zstd: invalid block size"))
               ((fx< kind 2)
                (if (fx> (fx+ o n) cap) (if output-limit (out/Stop (out/OutputLimit)) (out/Fail msg))
                  (let ((next (after-block last end entropy budget)))
@@ -123,7 +125,7 @@
                          ((fx> n cap) (if (null empty) (out/BInvalid msg) (out/Stopped (out/OutputLimit))))
                          ((fx> win window-cap) (out/BInvalid "zstd: window exceeds limit"))
                          ((and (not (fx= id 0)) (not (fx= id (dictionary-id dict)))) (out/BInvalid "zstd: missing or mismatched dictionary ID"))
-                         (t (body s end (make-header win n (if (fx< n 0) cap n)
+                         (t (body s end (make-header win (if one 131072 (b/min-size win 131072)) n (if (fx< n 0) cap n)
                                                      (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
                                                      (fx> (fxand flags 4) 0) empty cap) dict budget)))))))))
 
@@ -202,7 +204,7 @@
                          ((and one (fx> n cap)) (seq/SStopped (out/OutputLimit)))
                          ((fx> win window-cap) (seq/SStopped (out/Unsupported "zstd: window exceeds limit")))
                          ((fx> n cap) (seq/SStopped (out/OutputLimit)))
-                         (t (let* ((hd (make-header win n (if (fx< n 0) cap n)
+                         (t (let* ((hd (make-header win (if one 131072 (b/min-size win 131072)) n (if (fx< n 0) cap n)
                                                     (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
                                                     (fx> (fxand flags 4) 0) empty cap))
                                    (open (lambda ((q0 i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
