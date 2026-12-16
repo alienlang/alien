@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 69 fns, 2 structs | 0 effectful]
+// [Alien pure view (cpp) | 70 fns, 2 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -393,7 +393,7 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 
 namespace acr_tls_crypto {
 
-// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
+// export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, mgf1-h, mgf1-sha256, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 // using namespace crypto_scalar25519  (import crypto_scalar25519)
 // namespace r = result  (import result)
@@ -1091,25 +1091,47 @@ struct P256Point;
   return std::nullopt;
 }
 
-/// Expand MGF1-SHA256 blocks until exactly mask-len bytes have been produced.
+/// Expand RFC 8017 MGF1 blocks (hl=32 SHA-256 or hl=48 SHA-384) into an exact-sized affine strbuf (zero sub interning).
 // local
-[[nodiscard]] std::string mgf1_loop(std::string seed, int64_t mask_len, int64_t counter, std::string acc) {
-  if (al_len(acc) >= mask_len) {
-    return al_sub(acc, int64_t{0}, mask_len);
+// !unique: sb: !strbuf
+[[nodiscard]] std::string mgf1_loop(int64_t hl, std::string seed, int64_t mask_len, int64_t done, int64_t counter, Strbuf sb) {
+  if (done >= mask_len) {
+    return strbuf_to_str(sb);
   } else {
-    return mgf1_loop(
-      seed,
-      mask_len,
-      al_fx_add(counter, int64_t{1}),
-      al_cat(acc, al_sha256(al_cat(seed, bytes_u32_be(counter))))
-    );
+    const Strbuf mb = strbuf_new(al_fx_add(al_len(seed), int64_t{4})); // !unique
+    const Strbuf mb_2 = strbuf_push_str_bang(mb, seed); // !unique
+    const Strbuf mb_3 = strbuf_push_byte_bang(mb_2, (al_shr(counter, int64_t{24}) & int64_t{255})); // !unique
+    const Strbuf mb_4 = strbuf_push_byte_bang(mb_3, (al_shr(counter, int64_t{16}) & int64_t{255})); // !unique
+    const Strbuf mb_5 = strbuf_push_byte_bang(mb_4, (al_shr(counter, int64_t{8}) & int64_t{255})); // !unique
+    const Strbuf mb_6 = strbuf_push_byte_bang(mb_5, (counter & int64_t{255})); // !unique
+    const auto block = tls_hash(hl, strbuf_to_str(mb_6));
+    const auto rem = al_fx_sub(mask_len, done);
+    if (rem >= hl) {
+      const Strbuf sb1 = strbuf_push_str_bang(sb, block); // !unique
+      return mgf1_loop(hl, seed, mask_len, al_fx_add(done, hl), al_fx_add(counter, int64_t{1}), sb1);
+    } else {
+      const Strbuf sb1 = strbuf_push_slice_bang(sb, block, int64_t{0}, rem); // !unique
+      return strbuf_to_str(sb1);
+    }
+  }
+}
+
+/// RFC 8017 MGF1 using SHA-256 (hl=32) or SHA-384 (hl=48) with exact pre-sized strbuf output.
+[[nodiscard]] std::string mgf1_h(int64_t hl, std::string seed, int64_t mask_len) {
+  if (!((hl == int64_t{32}) || (hl == int64_t{48}))) {
+    throw std::runtime_error(al_str("Invalid MGF1 hash length"));
+  } else if ((mask_len < int64_t{0}) || (mask_len > al_fx_mul(int64_t{4294967296LL}, hl))) {
+    throw std::runtime_error(al_str("Invalid MGF1 mask length"));
+  } else if (mask_len == int64_t{0}) {
+    return "";
+  } else {
+    return mgf1_loop(hl, seed, mask_len, int64_t{0}, int64_t{0}, strbuf_new(mask_len));
   }
 }
 
 /// MGF1 with SHA-256.
-// local
 [[nodiscard]] std::string mgf1_sha256(std::string seed, int64_t mask_len) {
-  return mgf1_loop(seed, mask_len, int64_t{0}, "");
+  return mgf1_h(int64_t{32}, seed, mask_len);
 }
 
 /// Require a run of zero bytes followed by the PSS 0x01 delimiter.
