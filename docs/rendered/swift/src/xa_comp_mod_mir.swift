@@ -125,7 +125,7 @@ private func xaAirCompileFnsTgtFactsLoop(_ funcs: Any?, _ fnLblMap: Any?, _ data
             let irList = nth(0, payload)
             let newCmod = nth(1, payload)
             let opt = xaPeepholeForMod(irList, newCmod)
-            let nsst = xaStreamAddFnIr(opt, 4194304, sst)
+            let nsst = xaStreamAddFnIrFused(opt, 4194304, sst)
             return xaAirCompileFnsTgtFactsLoop(
                 funcs.1,
                 fnLblMap,
@@ -430,7 +430,7 @@ private func xaAirParRtLowerCompileLoopFpre(_ rforms: Any?, _ targetS: Any?, _ s
             let res = xaAirParRtCompileOne(form, targetS, sigs, fnLblMap, dataMap, mod, target, fpre)
             let opt = res.0
             let sst1 = xaAirM4bTmplAlignAk(sst, xaAirM4bTmplAlignKind(opt), mod)
-            let nsst = xaStreamAddFnIr(opt, 0, sst1)
+            let nsst = xaStreamAddFnIrFused(opt, 0, sst1)
             let nsdefs = xaParCollectStrDefs(opt, nth(1, nsst), sdefs)
             let nbacc = (bcloTbl == nil ? bacc : (xaAirRtFnBcloList(nth(2, res), bcloTbl), bacc))
             return xaAirParRtLowerCompileLoopFpre(
@@ -2259,7 +2259,7 @@ func xaAirStreamIrs(_ irs: Any?, _ sst: Any?) -> Any? {
     if irs == nil {
         return sst
     } else {
-        return xaAirStreamIrs(irs.1, xaStreamAddFnIr(irs.0, 4194304, sst))
+        return xaAirStreamIrs(irs.1, xaStreamAddFnIrFused(irs.0, 4194304, sst))
     }
 }
 
@@ -3916,7 +3916,7 @@ private func xaM4bReencodeUserLoop(_ ufns: Any?, _ vbase: Any?, _ tbl: Any?, _ r
             fatalError("forbidden raw-byte/align op in USER-MIR: " + flbl)
         } else {
             let pos0 = st - vbase
-            let st1 = xaStreamAddFnIr(insts, vbase, [pos0, [:], nil])
+            let st1 = xaStreamAddFnIrFused(insts, vbase, [pos0, [:], nil])
             let endOff = nth(0, st1)
             let tbl1 = xaM4bMergeTbl(nth(1, st1), tbl)
             let refM1 = xaAirM4bCollectCodeaccLbls(nth(2, st1), refM)

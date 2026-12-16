@@ -133,7 +133,7 @@ private fun xaAirCompileFnsTgtFactsLoop(funcs: Any?, fnLblMap: Any?, dataMap: An
             val irList = nth(0L, payload)
             val newCmod = nth(1L, payload)
             val opt = xaPeepholeForMod(irList, newCmod)
-            val nsst = xaStreamAddFnIr(opt, 4194304L, sst)
+            val nsst = xaStreamAddFnIrFused(opt, 4194304L, sst)
             return xaAirCompileFnsTgtFactsLoop(
                 funcs.second, fnLblMap, dataMap, newCmod, fastRaP, nsst, target, nogcFns,
                 nhrCtx
@@ -431,7 +431,7 @@ private fun xaAirParRtLowerCompileLoopFpre(rforms: Any?, targetS: Any?, sigs: An
             val res = xaAirParRtCompileOne(form, targetS, sigs, fnLblMap, dataMap, mod, target, fpre)
             val opt = res.first
             val sst1 = xaAirM4bTmplAlignAk(sst, xaAirM4bTmplAlignKind(opt), mod)
-            val nsst = xaStreamAddFnIr(opt, 0L, sst1)
+            val nsst = xaStreamAddFnIrFused(opt, 0L, sst1)
             val nsdefs = xaParCollectStrDefs(opt, nth(1L, nsst), sdefs)
             val nbacc = if (bcloTbl == null) bacc else Pair(xaAirRtFnBcloList(nth(2L, res), bcloTbl), bacc)
             return xaAirParRtLowerCompileLoopFpre(
@@ -2245,7 +2245,7 @@ fun xaAirStreamIrs(irs: Any?, sst: Any?): Any? {
     if (irs == null) {
         return sst
     } else {
-        return xaAirStreamIrs(irs.second, xaStreamAddFnIr(irs.first, 4194304L, sst))
+        return xaAirStreamIrs(irs.second, xaStreamAddFnIrFused(irs.first, 4194304L, sst))
     }
 }
 
@@ -4037,7 +4037,7 @@ private fun xaM4bReencodeUserLoop(ufns: Any?, vbase: Any?, tbl: Any?, refM: Any?
             }
             else -> {
                 val pos0 = st - vbase
-                val st1 = xaStreamAddFnIr(insts, vbase, listOf(pos0, emptyMap(), null))
+                val st1 = xaStreamAddFnIrFused(insts, vbase, listOf(pos0, emptyMap(), null))
                 val endOff = nth(0L, st1)
                 val tbl1 = xaM4bMergeTbl(nth(1L, st1), tbl)
                 val refM1 = xaAirM4bCollectCodeaccLbls(nth(2L, st1), refM)

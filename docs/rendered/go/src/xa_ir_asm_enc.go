@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 250 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3382,16 +3382,43 @@ func xaCanShortBrPosP(lbl any, pos any, acnt any, tbl any, nearSize any) any {
 	}
 }
 
+// True when `insts` contains no explicit short-branch opcodes `6` (`jcc-s`) or `8` (`jmp-s`),
+// so fusing `(1 4 5) (19 5)` into 1-byte `leave` cannot shift an explicit short branch across an alignment directive.
+func xaStreamNoShortBrP(insts any) any {
+	if (insts == nil) {
+		return true
+	} else if alTruthy(func() any {
+		op := alHead(alHead(insts))
+		return (alEqual(op, 6) || alEqual(op, 8))
+	}()) {
+		return nil
+	} else {
+		return xaStreamNoShortBrP(alTail(insts))
+	}
+}
+
 // Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
 // the inner loop keeps the run's origin fixed and only computes its length when it records an event.
-func xaStreamPass1AlignFn(insts any, pos any, run any, evts any, meta any) any {
-	return xaStreamPass1AlignCursor(insts, pos, alWrap((pos - run)), evts, meta)
+func xaStreamPass1AlignFn(insts any, pos any, run any, evts any, meta any, fuseP any) any {
+	return xaStreamPass1AlignCursor(insts, pos, alWrap((pos - run)), evts, meta, fuseP)
+}
+
+// True when `ins` is `(1 4 5)` (`mov rsp, rbp`) immediately followed by `(19 5)` (`pop rbp`),
+// which encodes identically as 1-byte `leave` (`0xC9`) on System V x86-64 ELF64 (saving 3 B).
+// local
+func xaStreamLeavePairP(ins any, rest any) any {
+	return ((alHead(alTail(ins)) == 4) &&
+		(alHead(alTail(alTail(ins))) == 5) &&
+		pairp(rest) &&
+		pairp(alHead(rest)) &&
+		alEqual(alHead(alHead(rest)), 19) &&
+		alEqual(alHead(alTail(alHead(rest))), 5))
 }
 
 // Sizes instructions and records compact label, branch and alignment events. `meta` packs
 // hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
 // local
-func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any) any {
+func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any, fuseP any) any {
 	if (insts == nil) {
 		return []any{pos, alWrap((pos - origin)), evts, alShr(meta, 21), (!((meta & 1) == 0))}
 	} else {
@@ -3409,9 +3436,16 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 				pos,
 				alCons(alCons(alWrap(alShl(alWrap((pos - origin)), 6)), alCons(pa, lbl)), evts),
 				alWrap((meta + 2097152)),
+				fuseP,
 			)
-		case 1, 22, 23, 24, 25, 26, 27, 28, 29, 30:
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + 3)), origin, evts, meta)
+		case 1:
+			if (alTruthy(fuseP) && alTruthy(xaStreamLeavePairP(ins, rest))) {
+				return xaStreamPass1AlignCursor(alTail(rest), alWrap((pos + 1)), origin, evts, meta, fuseP)
+			} else {
+				return xaStreamPass1AlignCursor(rest, alWrap((pos + 3)), origin, evts, meta, fuseP)
+			}
+		case 22, 23, 24, 25, 26, 27, 28, 29, 30:
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + 3)), origin, evts, meta, fuseP)
 		case 2, 14:
 			t1 := alTail(ins)
 			t2 := alTail(t1)
@@ -3427,7 +3461,7 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 					return alWrap((7 + sib))
 				}
 			}()
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta, fuseP)
 		case 3, 39:
 			t1 := alTail(ins)
 			bl := (alHead(t1) & 7)
@@ -3442,11 +3476,11 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 					return alWrap((7 + sib))
 				}
 			}()
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta, fuseP)
 		case 4:
 			t1 := alTail(ins)
 			sz := xaMovriSize(alHead(t1), alHead(alTail(t1)))
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta, fuseP)
 		case 5:
 			lbl := alHead(alTail(alTail(ins)))
 			pa := xaPackPosAcnt(pos, (alShr(meta, 1) & 1048575))
@@ -3457,9 +3491,10 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 				next,
 				alCons(alCons((alWrap(alShl(alWrap((pos - origin)), 6)) | 5), alCons(pa, lbl)), evts),
 				(meta | 1),
+				fuseP,
 			)
 		case 6, 8:
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + 2)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + 2)), origin, evts, meta, fuseP)
 		case 7:
 			lbl := alHead(alTail(ins))
 			pa := xaPackPosAcnt(pos, (alShr(meta, 1) & 1048575))
@@ -3470,28 +3505,36 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 				next,
 				alCons(alCons((alWrap(alShl(alWrap((pos - origin)), 6)) | 7), alCons(pa, lbl)), evts),
 				(meta | 1),
+				fuseP,
 			)
 		case 9:
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + 5)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + 5)), origin, evts, meta, fuseP)
 		case 10, 11, 12, 31, 32, 33, 266:
 			args := alTail(ins)
 			sz := func() any { if (op == 266) { return xaAdd32riSize(alHead(args), alHead(alTail(args))) }; return xaAluriSize(alHead(args), alHead(alTail(args))) }()
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta, fuseP)
 		case 13:
 			t1 := alTail(ins)
 			sz := xaTestriSize(alHead(t1), alHead(alTail(t1)))
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta, fuseP)
 		case 15, 16, 17:
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + 7)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + 7)), origin, evts, meta, fuseP)
 		case 18, 19:
 			sz := func() any { if (alHead(alTail(ins)) >= 8) { return 2 }; return 1 }()
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + sz)), origin, evts, meta, fuseP)
 		case 21:
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + 1)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + 1)), origin, evts, meta, fuseP)
 		case 34, 35, 36:
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + xaShiftriSize(nth(2, ins)))), origin, evts, meta)
+			return xaStreamPass1AlignCursor(
+				rest,
+				alWrap((pos + xaShiftriSize(nth(2, ins)))),
+				origin,
+				evts,
+				meta,
+				fuseP,
+			)
 		case 37:
-			return xaStreamPass1AlignCursor(rest, alWrap((pos + 4)), origin, evts, meta)
+			return xaStreamPass1AlignCursor(rest, alWrap((pos + 4)), origin, evts, meta, fuseP)
 		case 50, 51:
 			next := alWrap((pos + func() any { if (op == 51) { return xaAlign16Pad(pos) }; return xaAlign8Pad(pos) }()))
 			return xaStreamPass1AlignCursor(
@@ -3500,9 +3543,10 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 				next,
 				alCons((alWrap(alShl(alWrap((pos - origin)), 6)) | op), evts),
 				alWrap((meta + 2)),
+				fuseP,
 			)
 		default:
-			if (((op == 191) || (op == 267)) && (alTail(ins) == nil)) {
+			if (numberp(op) && ((op == 191) || (op == 267)) && (alTail(ins) == nil)) {
 				m := func() any { if (op == 267) { return 63 }; return 31 }()
 				next := alWrap((pos + (alWrap((0 - pos)) & m)))
 				return xaStreamPass1AlignCursor(
@@ -3511,9 +3555,10 @@ func xaStreamPass1AlignCursor(insts any, pos any, origin any, evts any, meta any
 					next,
 					alCons((alWrap(alShl(alWrap((pos - origin)), 6)) | m), evts),
 					alWrap((meta + func() any { if (op == 267) { return 10 }; return 6 }())),
+					fuseP,
 				)
 			} else if numberp(op) {
-				return xaStreamPass1AlignCursor(rest, alWrap((pos + xaInstSize(ins, pos))), origin, evts, meta)
+				return xaStreamPass1AlignCursor(rest, alWrap((pos + xaInstSize(ins, pos))), origin, evts, meta, fuseP)
 			} else {
 				return nil
 			}
@@ -3757,15 +3802,26 @@ func xaStreamFnPass2Loop(insts any, va any, gtbl any, ltbl any, brflags any, acc
 		case 0:
 			return xaStreamFnPass2Loop(rest, va, gtbl, ltbl, brflags, acc)
 		case 1:
-			fields := alTail(ins)
-			return xaStreamFnPass2Loop(
-				rest,
-				alWrap((va + 3)),
-				gtbl,
-				ltbl,
-				brflags,
-				alCons(xaEncRrWord(137, alHead(fields), alHead(alTail(fields))), acc),
-			)
+			if alTruthy(xaStreamLeavePairP(ins, rest)) {
+				return xaStreamFnPass2Loop(
+					alTail(rest),
+					alWrap((va + 1)),
+					gtbl,
+					ltbl,
+					brflags,
+					alCons(72057594037928137, acc),
+				)
+			} else {
+				fields := alTail(ins)
+				return xaStreamFnPass2Loop(
+					rest,
+					alWrap((va + 3)),
+					gtbl,
+					ltbl,
+					brflags,
+					alCons(xaEncRrWord(137, alHead(fields), alHead(alTail(fields))), acc),
+				)
+			}
 		case 2, 14:
 			t1 := alTail(ins)
 			t2 := alTail(t1)
@@ -4262,8 +4318,8 @@ func xaStreamFnPass2Loop(insts any, va any, gtbl any, ltbl any, brflags any, acc
 	}
 }
 
-// Fallback pass-2 loop for rare unaligned `vbase` values where `align8`/`align16` padding depends on `pos` rather than `vbase + pos`.
-func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any, brflags any, acc any) any {
+// Fallback pass-2 loop for rare unaligned `vbase` values or functions with explicit short branches (`fuse-p = nil`).
+func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any, brflags any, acc any, fuseP any) any {
 	if (insts == nil) {
 		return acc
 	} else {
@@ -4273,6 +4329,31 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 		va := alWrap((vbase + pos))
 		__xar_case_k := op
 		switch __xar_case_k {
+		case 1:
+			if (alTruthy(fuseP) && alTruthy(xaStreamLeavePairP(ins, rest))) {
+				return xaStreamFnPass2Unaligned(
+					alTail(rest),
+					alWrap((pos + 1)),
+					vbase,
+					gtbl,
+					ltbl,
+					brflags,
+					alCons(72057594037928137, acc),
+					fuseP,
+				)
+			} else {
+				fields := alTail(ins)
+				return xaStreamFnPass2Unaligned(
+					rest,
+					alWrap((pos + 3)),
+					vbase,
+					gtbl,
+					ltbl,
+					brflags,
+					alCons(xaEncRrWord(137, alHead(fields), alHead(alTail(fields))), acc),
+					fuseP,
+				)
+			}
 		case 50:
 			pad := xaAlign8Pad(pos)
 			return xaStreamFnPass2Unaligned(
@@ -4283,6 +4364,7 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 				ltbl,
 				brflags,
 				xaPushZerosRaw(pad, acc),
+				fuseP,
 			)
 		case 51, 191, 267:
 			pad := func() any { if (op == 51) { return xaAlign16Pad(pos) }; return xaAlignOpPad(ins, pos, func() any { if (op == 267) { return 63 }; return 31 }()) }()
@@ -4294,6 +4376,7 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 				ltbl,
 				brflags,
 				xaPushNopsRaw(pad, acc),
+				fuseP,
 			)
 		case 5:
 			t1 := alTail(ins)
@@ -4310,6 +4393,7 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 					ltbl,
 					nbr,
 					xaEncJccsRaw(cc, lbl, va, func() any { if numberp(lbl) { return ltbl }; return gtbl }(), acc),
+					fuseP,
 				)
 			} else {
 				return xaStreamFnPass2Unaligned(
@@ -4320,6 +4404,7 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 					ltbl,
 					nbr,
 					xaStreamEncJcc(cc, lbl, va, func() any { if numberp(lbl) { return ltbl }; return gtbl }(), acc),
+					fuseP,
 				)
 			}
 		case 7:
@@ -4335,6 +4420,7 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 					ltbl,
 					nbr,
 					xaEncJmpsRawTo(lbl, va, func() any { if numberp(lbl) { return ltbl }; return gtbl }(), acc),
+					fuseP,
 				)
 			} else {
 				return xaStreamFnPass2Unaligned(
@@ -4351,12 +4437,13 @@ func xaStreamFnPass2Unaligned(insts any, pos any, vbase any, gtbl any, ltbl any,
 						func() any { if numberp(lbl) { return ltbl }; return gtbl }(),
 						acc,
 					),
+					fuseP,
 				)
 			}
 		default:
 			sz := xaInstSize(ins, pos)
 			nacc := xaStreamFnEncInst(ins, va, gtbl, ltbl, acc)
-			return xaStreamFnPass2Unaligned(rest, alWrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc)
+			return xaStreamFnPass2Unaligned(rest, alWrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc, fuseP)
 		}
 	}
 }
@@ -4377,22 +4464,22 @@ func xaAlignReqMask(insts any, m int64) int64 {
 	}
 }
 
-// Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
+// Dispatch pass-2 encoding to the aligned fast path (when `fuse-p` and `vbase` satisfies `xa-align-req-mask`) or fallback.
 // local
-func xaStreamFnPass2(insts any, pos any, vbase any, gtbl any, ltbl any, brflags any, acc any) any {
-	if (((vbase & 63) == 0) || ((vbase & xaAlignReqMask(insts, 15)) == 0)) {
+func xaStreamFnPass2(insts any, pos any, vbase any, gtbl any, ltbl any, brflags any, acc any, fuseP any) any {
+	if (alTruthy(fuseP) && (((vbase & 63) == 0) || ((vbase & xaAlignReqMask(insts, 15)) == 0))) {
 		return xaStreamFnPass2Loop(insts, alWrap((vbase + pos)), gtbl, ltbl, brflags, acc)
 	} else {
-		return xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc)
+		return xaStreamFnPass2Unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc, fuseP)
 	}
 }
 
 // Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
-// or relaxed label layout, and encodes pass-2 bytes.
-func xaStreamAddFnIrNorm(ninsts any, pos any, vbase any, gtbl any, acc any) any {
-	p1 := xaStreamPass1AlignFn(ninsts, pos, 0, nil, 0)
+// or relaxed label layout, and encodes pass-2 bytes. `fuse-p` enables 1-byte `leave` fusion for compiler-generated streams.
+func xaStreamAddFnIrNorm(ninsts any, pos any, vbase any, gtbl any, acc any, fuseP any) any {
+	p1 := xaStreamPass1AlignFn(ninsts, pos, 0, nil, 0, fuseP)
 	if (p1 == nil) {
-		return xaStreamAddFnIrNorm(xaNormInstsLoop(ninsts, nil), pos, vbase, gtbl, acc)
+		return xaStreamAddFnIrNorm(xaNormInstsLoop(ninsts, nil), pos, vbase, gtbl, acc, fuseP)
 	} else {
 		endpos := nth(0, p1)
 		tailrun := nth(1, p1)
@@ -4400,7 +4487,7 @@ func xaStreamAddFnIrNorm(ninsts any, pos any, vbase any, gtbl any, acc any) any 
 		nlbls := nth(3, p1)
 		hasbr := nth(4, p1)
 		if (nlbls == 0) {
-			return []any{endpos, gtbl, xaStreamFnPass2(ninsts, pos, vbase, gtbl, nil, nil, acc)}
+			return []any{endpos, gtbl, xaStreamFnPass2(ninsts, pos, vbase, gtbl, nil, nil, acc, fuseP)}
 		} else if (hasbr == nil) {
 			fevts := reverse(evts)
 			usemap := (nlbls > 8)
@@ -4413,8 +4500,7 @@ func xaStreamAddFnIrNorm(ninsts any, pos any, vbase any, gtbl any, acc any) any 
 			)
 			gtbl1 := alHead(tp)
 			ltbl1 := alTail(tp)
-			nacc := xaStreamFnPass2(ninsts, pos, vbase, gtbl1, ltbl1, nil, acc)
-			return []any{endpos, gtbl1, nacc}
+			return []any{endpos, gtbl1, xaStreamFnPass2(ninsts, pos, vbase, gtbl1, ltbl1, nil, acc, fuseP)}
 		} else {
 			fevts := reverse(evts)
 			usemap := (nlbls > 8)
@@ -4431,10 +4517,11 @@ func xaStreamAddFnIrNorm(ninsts any, pos any, vbase any, gtbl any, acc any) any 
 			)
 			newpos := alWrap((alHead(rel) + tailrun))
 			gtbl1 := nth(1, rel)
-			ltbl1 := nth(2, rel)
-			brflags := nth(3, rel)
-			nacc := xaStreamFnPass2(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc)
-			return []any{newpos, gtbl1, nacc}
+			return []any{
+				newpos,
+				gtbl1,
+				xaStreamFnPass2(ninsts, pos, vbase, gtbl1, nth(2, rel), nth(3, rel), acc, fuseP),
+			}
 		}
 	}
 }
@@ -4447,6 +4534,20 @@ func xaStreamAddFnIr(insts any, vbase any, sst any) any {
 		vbase,
 		nth(1, sst),
 		nth(2, sst),
+		nil,
+	)
+}
+
+// Stream-encode compiler-generated AIR->x64 IR, enabling 1-byte `leave` fusion when no explicit short branches appear.
+func xaStreamAddFnIrFused(insts any, vbase any, sst any) any {
+	ninsts := xaX64CompactTcStores(xaNormInsts(insts))
+	return xaStreamAddFnIrNorm(
+		ninsts,
+		alHead(sst),
+		vbase,
+		nth(1, sst),
+		nth(2, sst),
+		xaStreamNoShortBrP(ninsts),
 	)
 }
 

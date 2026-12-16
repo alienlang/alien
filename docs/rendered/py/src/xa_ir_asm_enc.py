@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 247 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 250 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2492,15 +2492,40 @@ def xa_can_short_br_pos_p(lbl, pos, acnt, tbl, near_size):
         dstac = (tail(info) if pairp(info) else (info & 1048575))
         return xa_rel8_span_p(dstp, pos, al_wrap((dstac - acnt)), near_size)
 
+# True when `insts` contains no explicit short-branch opcodes `6` (`jcc-s`) or `8` (`jmp-s`),
+# so fusing `(1 4 5) (19 5)` into 1-byte `leave` cannot shift an explicit short branch across an alignment directive.
+def xa_stream_no_short_br_p(insts):
+    if (insts is None):
+        return True
+    elif al_truthy((lambda op: (al_equal(op, 6) or al_equal(op, 8)))(head(head(insts)))):
+        return None
+    else:
+        return xa_stream_no_short_br_p(tail(insts))
+
 # Fused pass-1 scan over one function's numeric IR. The public cursor is a byte run since the last event;
 # the inner loop keeps the run's origin fixed and only computes its length when it records an event.
-def xa_stream_pass1_align_fn(insts, pos, run, evts, meta):
-    return xa_stream_pass1_align_cursor(insts, pos, al_wrap((pos - run)), evts, meta)
+def xa_stream_pass1_align_fn(insts, pos, run, evts, meta, fuse_p):
+    return xa_stream_pass1_align_cursor(insts, pos, al_wrap((pos - run)), evts, meta, fuse_p)
+
+# True when `ins` is `(1 4 5)` (`mov rsp, rbp`) immediately followed by `(19 5)` (`pop rbp`),
+# which encodes identically as 1-byte `leave` (`0xC9`) on System V x86-64 ELF64 (saving 3 B).
+# local
+def xa_stream_leave_pair_p(ins, rest):
+    return (
+        al_bool(al_num_eq(head(tail(ins)), 4)) and
+        (
+            al_bool(al_num_eq(head(tail(tail(ins))), 5)) and
+            (
+                pairp(rest) and
+                (pairp(head(rest)) and (al_equal(head(head(rest)), 19) and al_equal(head(tail(head(rest))), 5)))
+            )
+        )
+    )
 
 # Sizes instructions and records compact label, branch and alignment events. `meta` packs
 # hasbr|acnt<<1|nlbls<<21. Returns nil if symbolic opcodes require normalization.
 # local
-def xa_stream_pass1_align_cursor(insts, pos, origin, evts, meta):
+def xa_stream_pass1_align_cursor(insts, pos, origin, evts, meta, fuse_p):
     if (insts is None):
         return [pos, al_wrap((pos - origin)), evts, (meta >> 21), al_bool((not al_num_eq((meta & 1), 0)))]
     else:
@@ -2511,9 +2536,14 @@ def xa_stream_pass1_align_cursor(insts, pos, origin, evts, meta):
         if al_equal(__xar_case_k, 0):
             lbl = head(tail(ins))
             pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575))
-            return xa_stream_pass1_align_cursor(rest, pos, pos, cons(cons(al_wrap((al_wrap((pos - origin)) << 6)), cons(pa, lbl)), evts), al_wrap((meta + 2097152)))
-        elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30):
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 3)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, pos, pos, cons(cons(al_wrap((al_wrap((pos - origin)) << 6)), cons(pa, lbl)), evts), al_wrap((meta + 2097152)), fuse_p)
+        elif al_equal(__xar_case_k, 1):
+            if (al_truthy(fuse_p) and al_truthy(xa_stream_leave_pair_p(ins, rest))):
+                return xa_stream_pass1_align_cursor(tail(rest), al_wrap((pos + 1)), origin, evts, meta, fuse_p)
+            else:
+                return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 3)), origin, evts, meta, fuse_p)
+        elif al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30):
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 3)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14):
             t1 = tail(ins)
             t2 = tail(t1)
@@ -2521,32 +2551,32 @@ def xa_stream_pass1_align_cursor(insts, pos, origin, evts, meta):
             disp = head(tail(t2))
             sib = (1 if al_num_eq(bl, 4) else 0)
             sz = (al_wrap((3 + sib)) if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))) else (al_wrap((4 + sib)) if ((disp >= -128) and (disp <= 127)) else al_wrap((7 + sib))))
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39):
             t1 = tail(ins)
             bl = (head(t1) & 7)
             disp = head(tail(t1))
             sib = (1 if al_num_eq(bl, 4) else 0)
             sz = (al_wrap((3 + sib)) if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))) else (al_wrap((4 + sib)) if ((disp >= -128) and (disp <= 127)) else al_wrap((7 + sib))))
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 4):
             t1 = tail(ins)
             sz = xa_movri_size(head(t1), head(tail(t1)))
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 5):
             lbl = head(tail(tail(ins)))
             pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575))
             next = al_wrap((pos + 6))
-            return xa_stream_pass1_align_cursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6)) | 5), cons(pa, lbl)), evts), (meta | 1))
+            return xa_stream_pass1_align_cursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6)) | 5), cons(pa, lbl)), evts), (meta | 1), fuse_p)
         elif al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 8):
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 2)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 2)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 7):
             lbl = head(tail(ins))
             pa = xa_pack_pos_acnt(pos, ((meta >> 1) & 1048575))
             next = al_wrap((pos + 5))
-            return xa_stream_pass1_align_cursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6)) | 7), cons(pa, lbl)), evts), (meta | 1))
+            return xa_stream_pass1_align_cursor(rest, next, next, cons(cons((al_wrap((al_wrap((pos - origin)) << 6)) | 7), cons(pa, lbl)), evts), (meta | 1), fuse_p)
         elif al_equal(__xar_case_k, 9):
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 5)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 5)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 266):
             args = tail(ins)
             sz = (
@@ -2554,32 +2584,32 @@ def xa_stream_pass1_align_cursor(insts, pos, origin, evts, meta):
                 if al_num_eq(op, 266)
                 else xa_aluri_size(head(args), head(tail(args)))
             )
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 13):
             t1 = tail(ins)
             sz = xa_testri_size(head(t1), head(tail(t1)))
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17):
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 7)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 7)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19):
             sz = (2 if (head(tail(ins)) >= 8) else 1)
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + sz)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 21):
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 1)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 1)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + xa_shiftri_size(nth(2, ins)))), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + xa_shiftri_size(nth(2, ins)))), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 37):
-            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 4)), origin, evts, meta)
+            return xa_stream_pass1_align_cursor(rest, al_wrap((pos + 4)), origin, evts, meta, fuse_p)
         elif al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51):
             next = al_wrap((pos + (xa_align16_pad(pos) if al_num_eq(op, 51) else xa_align8_pad(pos))))
-            return xa_stream_pass1_align_cursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6)) | op), evts), al_wrap((meta + 2)))
+            return xa_stream_pass1_align_cursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6)) | op), evts), al_wrap((meta + 2)), fuse_p)
         else:
-            if ((al_num_eq(op, 191) or al_num_eq(op, 267)) and (tail(ins) is None)):
+            if (numberp(op) and (al_num_eq(op, 191) or al_num_eq(op, 267)) and (tail(ins) is None)):
                 m = (63 if al_num_eq(op, 267) else 31)
                 next = al_wrap((pos + (al_wrap((0 - pos)) & m)))
-                return xa_stream_pass1_align_cursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6)) | m), evts), al_wrap((meta + (10 if al_num_eq(op, 267) else 6))))
+                return xa_stream_pass1_align_cursor(rest, next, next, cons((al_wrap((al_wrap((pos - origin)) << 6)) | m), evts), al_wrap((meta + (10 if al_num_eq(op, 267) else 6))), fuse_p)
             elif numberp(op):
-                return xa_stream_pass1_align_cursor(rest, al_wrap((pos + xa_inst_size(ins, pos))), origin, evts, meta)
+                return xa_stream_pass1_align_cursor(rest, al_wrap((pos + xa_inst_size(ins, pos))), origin, evts, meta, fuse_p)
             else:
                 return None
 
@@ -2729,8 +2759,11 @@ def xa_stream_fn_pass2_loop(insts, va, gtbl, ltbl, brflags, acc):
         if al_equal(__xar_case_k, 0):
             return xa_stream_fn_pass2_loop(rest, va, gtbl, ltbl, brflags, acc)
         elif al_equal(__xar_case_k, 1):
-            fields = tail(ins)
-            return xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons(xa_enc_rr_word(137, head(fields), head(tail(fields))), acc))
+            if al_truthy(xa_stream_leave_pair_p(ins, rest)):
+                return xa_stream_fn_pass2_loop(tail(rest), al_wrap((va + 1)), gtbl, ltbl, brflags, cons(72057594037928137, acc))
+            else:
+                fields = tail(ins)
+                return xa_stream_fn_pass2_loop(rest, al_wrap((va + 3)), gtbl, ltbl, brflags, cons(xa_enc_rr_word(137, head(fields), head(tail(fields))), acc))
         elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14):
             t1 = tail(ins)
             t2 = tail(t1)
@@ -2921,8 +2954,8 @@ def xa_stream_fn_pass2_loop(insts, va, gtbl, ltbl, brflags, acc):
             nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc)
             return xa_stream_fn_pass2_loop(rest, al_wrap((va + sz)), gtbl, ltbl, brflags, nacc)
 
-# Fallback pass-2 loop for rare unaligned `vbase` values where `align8`/`align16` padding depends on `pos` rather than `vbase + pos`.
-def xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc):
+# Fallback pass-2 loop for rare unaligned `vbase` values or functions with explicit short branches (`fuse-p = nil`).
+def xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc, fuse_p):
     if (insts is None):
         return acc
     else:
@@ -2931,16 +2964,22 @@ def xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc):
         op = head(ins)
         va = al_wrap((vbase + pos))
         __xar_case_k = op
-        if al_equal(__xar_case_k, 50):
+        if al_equal(__xar_case_k, 1):
+            if (al_truthy(fuse_p) and al_truthy(xa_stream_leave_pair_p(ins, rest))):
+                return xa_stream_fn_pass2_unaligned(tail(rest), al_wrap((pos + 1)), vbase, gtbl, ltbl, brflags, cons(72057594037928137, acc), fuse_p)
+            else:
+                fields = tail(ins)
+                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 3)), vbase, gtbl, ltbl, brflags, cons(xa_enc_rr_word(137, head(fields), head(tail(fields))), acc), fuse_p)
+        elif al_equal(__xar_case_k, 50):
             pad = xa_align8_pad(pos)
-            return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xa_push_zeros_raw(pad, acc))
+            return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xa_push_zeros_raw(pad, acc), fuse_p)
         elif al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267):
             pad = (
                 xa_align16_pad(pos)
                 if al_num_eq(op, 51)
                 else xa_align_op_pad(ins, pos, (63 if al_num_eq(op, 267) else 31))
             )
-            return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xa_push_nops_raw(pad, acc))
+            return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + pad)), vbase, gtbl, ltbl, brflags, xa_push_nops_raw(pad, acc), fuse_p)
         elif al_equal(__xar_case_k, 5):
             t1 = tail(ins)
             cc = head(t1)
@@ -2948,21 +2987,21 @@ def xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc):
             issh = (head(brflags) if pairp(brflags) else None)
             nbr = (tail(brflags) if pairp(brflags) else None)
             if al_truthy(issh):
-                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jccs_raw(cc, lbl, va, (ltbl if numberp(lbl) else gtbl), acc))
+                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jccs_raw(cc, lbl, va, (ltbl if numberp(lbl) else gtbl), acc), fuse_p)
             else:
-                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, nbr, xa_stream_enc_jcc(cc, lbl, va, (ltbl if numberp(lbl) else gtbl), acc))
+                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 6)), vbase, gtbl, ltbl, nbr, xa_stream_enc_jcc(cc, lbl, va, (ltbl if numberp(lbl) else gtbl), acc), fuse_p)
         elif al_equal(__xar_case_k, 7):
             lbl = head(tail(ins))
             issh = (head(brflags) if pairp(brflags) else None)
             nbr = (tail(brflags) if pairp(brflags) else None)
             if al_truthy(issh):
-                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jmps_raw_to(lbl, va, (ltbl if numberp(lbl) else gtbl), acc))
+                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 2)), vbase, gtbl, ltbl, nbr, xa_enc_jmps_raw_to(lbl, va, (ltbl if numberp(lbl) else gtbl), acc), fuse_p)
             else:
-                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, nbr, xa_stream_enc_rel5(233, lbl, va, (ltbl if numberp(lbl) else gtbl), acc))
+                return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + 5)), vbase, gtbl, ltbl, nbr, xa_stream_enc_rel5(233, lbl, va, (ltbl if numberp(lbl) else gtbl), acc), fuse_p)
         else:
             sz = xa_inst_size(ins, pos)
             nacc = xa_stream_fn_enc_inst(ins, va, gtbl, ltbl, acc)
-            return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc)
+            return xa_stream_fn_pass2_unaligned(rest, al_wrap((pos + sz)), vbase, gtbl, ltbl, brflags, nacc, fuse_p)
 
 # Return the required base-alignment mask (`15`, `31`, or `63`) for `insts` to use the vaddr-aligned pass-2 fast path.
 def xa_align_req_mask(insts, m: int) -> int:
@@ -2977,20 +3016,21 @@ def xa_align_req_mask(insts, m: int) -> int:
         else:
             return xa_align_req_mask(tail(insts), m)
 
-# Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
+# Dispatch pass-2 encoding to the aligned fast path (when `fuse-p` and `vbase` satisfies `xa-align-req-mask`) or fallback.
 # local
-def xa_stream_fn_pass2(insts, pos, vbase, gtbl, ltbl, brflags, acc):
-    if (al_num_eq((vbase & 63), 0) or al_num_eq((vbase & xa_align_req_mask(insts, 15)), 0)):
+def xa_stream_fn_pass2(insts, pos, vbase, gtbl, ltbl, brflags, acc, fuse_p):
+    if (al_truthy(fuse_p) and
+        (al_num_eq((vbase & 63), 0) or al_num_eq((vbase & xa_align_req_mask(insts, 15)), 0))):
         return xa_stream_fn_pass2_loop(insts, al_wrap((vbase + pos)), gtbl, ltbl, brflags, acc)
     else:
-        return xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc)
+        return xa_stream_fn_pass2_unaligned(insts, pos, vbase, gtbl, ltbl, brflags, acc, fuse_p)
 
 # Per-function streaming assembler: runs pass-1 sizing (normalizing symbolic IR on demand), applies fast-path
-# or relaxed label layout, and encodes pass-2 bytes.
-def xa_stream_add_fn_ir_norm(ninsts, pos, vbase, gtbl, acc):
-    p1 = xa_stream_pass1_align_fn(ninsts, pos, 0, None, 0)
+# or relaxed label layout, and encodes pass-2 bytes. `fuse-p` enables 1-byte `leave` fusion for compiler-generated streams.
+def xa_stream_add_fn_ir_norm(ninsts, pos, vbase, gtbl, acc, fuse_p):
+    p1 = xa_stream_pass1_align_fn(ninsts, pos, 0, None, 0, fuse_p)
     if (p1 is None):
-        return xa_stream_add_fn_ir_norm(xa_norm_insts_loop(ninsts, None), pos, vbase, gtbl, acc)
+        return xa_stream_add_fn_ir_norm(xa_norm_insts_loop(ninsts, None), pos, vbase, gtbl, acc, fuse_p)
     else:
         endpos = nth(0, p1)
         tailrun = nth(1, p1)
@@ -2998,15 +3038,14 @@ def xa_stream_add_fn_ir_norm(ninsts, pos, vbase, gtbl, acc):
         nlbls = nth(3, p1)
         hasbr = nth(4, p1)
         if al_num_eq(nlbls, 0):
-            return [endpos, gtbl, xa_stream_fn_pass2(ninsts, pos, vbase, gtbl, None, None, acc)]
+            return [endpos, gtbl, xa_stream_fn_pass2(ninsts, pos, vbase, gtbl, None, None, acc, fuse_p)]
         elif (hasbr is None):
             fevts = reverse(evts)
             usemap = al_bool((nlbls > 8))
             tp = xa_apply_evts_nobr(fevts, vbase, usemap, gtbl, ({} if al_truthy(usemap) else None))
             gtbl1 = head(tp)
             ltbl1 = tail(tp)
-            nacc = xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, ltbl1, None, acc)
-            return [endpos, gtbl1, nacc]
+            return [endpos, gtbl1, xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, ltbl1, None, acc, fuse_p)]
         else:
             fevts = reverse(evts)
             usemap = al_bool((nlbls > 8))
@@ -3014,14 +3053,20 @@ def xa_stream_add_fn_ir_norm(ninsts, pos, vbase, gtbl, acc):
             rel = xa_relax_fn_events(fevts, pos, vbase, tbla, usemap, gtbl, ({} if al_truthy(usemap) else None), None)
             newpos = al_wrap((head(rel) + tailrun))
             gtbl1 = nth(1, rel)
-            ltbl1 = nth(2, rel)
-            brflags = nth(3, rel)
-            nacc = xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, ltbl1, brflags, acc)
-            return [newpos, gtbl1, nacc]
+            return [
+                newpos,
+                gtbl1,
+                xa_stream_fn_pass2(ninsts, pos, vbase, gtbl1, nth(2, rel), nth(3, rel), acc, fuse_p)
+            ]
 
 # Relax and stream-encode one function's IR without polluting the global label table with numeric local labels.
 def xa_stream_add_fn_ir(insts, vbase, sst):
-    return xa_stream_add_fn_ir_norm(xa_x64_compact_tc_stores(xa_norm_insts(insts)), head(sst), vbase, nth(1, sst), nth(2, sst))
+    return xa_stream_add_fn_ir_norm(xa_x64_compact_tc_stores(xa_norm_insts(insts)), head(sst), vbase, nth(1, sst), nth(2, sst), None)
+
+# Stream-encode compiler-generated AIR->x64 IR, enabling 1-byte `leave` fusion when no explicit short branches appear.
+def xa_stream_add_fn_ir_fused(insts, vbase, sst):
+    ninsts = xa_x64_compact_tc_stores(xa_norm_insts(insts))
+    return xa_stream_add_fn_ir_norm(ninsts, head(sst), vbase, nth(1, sst), nth(2, sst), xa_stream_no_short_br_p(ninsts))
 
 # Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 # `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.

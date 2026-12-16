@@ -756,7 +756,7 @@
            (a1 (xa-init-emit-qval-dst qv 0 slot qenv nil))
            (a2 (cons (list 17 qlbl 0) a1))
            (ir (reverse a2))
-           (nsst (xa-stream-add-fn-ir-norm ir (car csst) 0 (nth 1 csst) (nth 2 csst))))
+           (nsst (xa-stream-add-fn-ir-norm ir (car csst) 0 (nth 1 csst) (nth 2 csst) nil)))
       (xa-init-par-quotes-loop (cdr quos) slot o2p qenv nsst))))
 
 ;; `pmap-vec` worker compiling one contiguous weight-balanced quote chunk into packed `(cpos plen pvec rels)` bytes.
@@ -807,7 +807,7 @@
            (qlbl (xa-init-qenv-lbl "xq_" (car ent) (at qenv 3)))
            (a1 (xa-init-emit-qval-dst (cdr ent) 0 slot qenv nil))
            (ir (reverse (cons (list 17 qlbl 0) a1)))
-           (nsst (xa-stream-add-fn-ir-norm ir (car sst) vbase (nth 1 sst) (nth 2 sst))))
+           (nsst (xa-stream-add-fn-ir-norm ir (car sst) vbase (nth 1 sst) (nth 2 sst) nil)))
       (xa-init-stream-seq-quotes (cdr quos) slot qenv vbase nsst))))
 
 ;; Build a vector of parallel worker tasks from partitioned chunks and three shared context args.
@@ -1607,13 +1607,16 @@
   (let* ((insts (xa-x64-compact-tc-stores insts0)) (pos (car sst))
          (gtbl (nth 1 sst))
          (acc (nth 2 sst))
-         (p1 (xa-stream-pass1-align-fn insts pos 0 nil 0)))
+         (fuse-p (xa-stream-no-short-br-p insts))
+         (p1 (xa-stream-pass1-align-fn insts pos 0 nil 0 fuse-p)))
     (if (null p1)
-      (let ((out (xa-stream-add-fn-ir insts 0 sst)))
-        (cons out (xa-par-collect-str-defs insts (nth 1 out) sdefs)))
+      (let* ((ninsts (xa-norm-insts insts))
+             (out (xa-stream-add-fn-ir-fused ninsts 0 sst)))
+        (cons out (xa-par-collect-str-defs ninsts (nth 1 out) sdefs)))
       (let ((nlbls (nth 3 p1)))
         (if (fx= nlbls 0)
-          (cons (list (car p1) gtbl (xa-stream-fn-pass2-loop insts pos gtbl nil nil acc)) sdefs)
+          (cons (list (car p1) gtbl (if fuse-p (xa-stream-fn-pass2-loop insts pos gtbl nil nil acc)
+                                      (xa-stream-fn-pass2-unaligned insts pos 0 gtbl nil nil acc nil))) sdefs)
           (let* ((evts (reverse (nth 2 p1)))
                  (usemap (fx> nlbls 8))
                  (ltbl (if usemap (map) nil))
@@ -1624,7 +1627,8 @@
                         (let ((tp (xa-apply-evts-nobr evts 0 usemap gtbl ltbl)))
                           (list (car p1) (car tp) (cdr tp) nil))))
                  (g1 (nth 1 lay))
-                 (a1 (xa-stream-fn-pass2-loop insts pos g1 (nth 2 lay) (nth 3 lay) acc)))
+                 (a1 (if fuse-p (xa-stream-fn-pass2-loop insts pos g1 (nth 2 lay) (nth 3 lay) acc)
+                       (xa-stream-fn-pass2-unaligned insts pos 0 g1 (nth 2 lay) (nth 3 lay) acc nil))))
             (cons (list (car lay) g1 a1) (xa-par-add-event-defs evts g1 sdefs))))))))
 
 ;; Export only named labels, in reverse definition order matching the worker's original IR walk.
