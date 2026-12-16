@@ -99,15 +99,17 @@
     "runMod(wGc, -3, false);\n"
     "console.log('HOST_FASTPATH_OK');\n"))
 
-;; Node/Bun WASI driver validating AWFY Permute `--wasm-embedded` (1->2 pages) and `--wasm-compact` parity.
+;; Node/Bun WASI driver validating AWFY Permute + Richards `--wasm-embedded` (1->2 pages) and `--wasm-compact` parity.
 (def- wer-wasi-js () -> str
   (cat
     "import fs from 'node:fs';\n"
-    "const [wEmb, wCmp] = process.argv.slice(2);\n"
+    "const [wEmb, wCmp, wRich] = process.argv.slice(2);\n"
     "function runWasi(path, expectMaxPages) {\n"
     "  let inst, out = '';\n"
     "  const dec = new TextDecoder();\n"
     "  const wasi = {\n"
+    "    args_sizes_get(a, b) { const dv = new DataView(inst.exports.memory.buffer); dv.setUint32(a, 0, true); dv.setUint32(b, 0, true); return 0; },\n"
+    "    args_get() { return 0; },\n"
     "    fd_write(fd, iovs, len, nw) {\n"
     "      const dv = new DataView(inst.exports.memory.buffer), u8 = new Uint8Array(inst.exports.memory.buffer);\n"
     "      let tot = 0;\n"
@@ -130,14 +132,15 @@
     "}\n"
     "runWasi(wEmb, 2);\n"
     "runWasi(wCmp, 0);\n"
+    "runWasi(wRich, 2);\n"
     "console.log('AWFY_EMB_OK');\n"))
 
 ;; Run compiled Wasm checks on engine `eng` (`node` or `bun`), skipping cleanly if unavailable.
-(def- wer-run-engine ((label str) (eng str) (hjs str) (wjs str) (w2p str) (wgr str) (wgc str) (pe str) (pc str)) -> i64 (!exec !io)
+(def- wer-run-engine ((label str) (eng str) (hjs str) (wjs str) (w2p str) (wgr str) (wgc str) (pe str) (pc str) (re str)) -> i64 (!exec !io)
   (if (fx= (len eng) 0)
     (progn (print-err (cat "[SKIP] wasm32_embedded_compact_ram_host_fastpath: " label " not found")) 0)
     (let ((o1 (wer-trim (wer-exec-ok (cat label " host") (list eng hjs w2p wgr wgc))))
-          (o2 (wer-trim (wer-exec-ok (cat label " awfy") (list eng wjs pe pc)))))
+          (o2 (wer-trim (wer-exec-ok (cat label " awfy") (list eng wjs pe pc re)))))
       (if (and (equal o1 "HOST_FASTPATH_OK") (equal o2 "AWFY_EMB_OK"))
         0
         (error (cat "wasm32_embedded_compact_ram_host_fastpath: " label " failed: " o1 " / " o2))))))
@@ -152,6 +155,7 @@
          (wgc (cat dir "/host_gc128k.wasm"))
          (pe (cat dir "/permute_emb.wasm"))
          (pc (cat dir "/permute_cmp.wasm"))
+         (re (cat dir "/richards_emb.wasm"))
          (_w1 (write-file hsrc (wer-host-src)))
          (_w2 (write-file hjs (wer-host-js)))
          (_w3 (write-file wjs (wer-wasi-js)))
@@ -170,10 +174,13 @@
          (_c5 (wer-exec-ok "compile permute cmp"
                 (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip" "--verify-ir"
                       "--file" "bench/awfy/aln/Permute.aln" "--out-obj" pc)))
+         (_c6 (wer-exec-ok "compile richards emb 2p"
+                (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-embedded" "--wasm-max-pages" "2" "--verify-ir"
+                      "--file" "bench/awfy/aln/Richards.aln" "--out-obj" re)))
          (node-bin (wer-find-bin "node"))
          (bun-bin (wer-find-bin "bun")))
-    (wer-run-engine "node" node-bin hjs wjs w2p wgr wgc pe pc)
-    (wer-run-engine "bun" bun-bin hjs wjs w2p wgr wgc pe pc)
+    (wer-run-engine "node" node-bin hjs wjs w2p wgr wgc pe pc re)
+    (wer-run-engine "bun" bun-bin hjs wjs w2p wgr wgc pe pc re)
     42))
 
 ;; Entry point managing a private scratch directory around all embedded RAM/host/AWFY checks.

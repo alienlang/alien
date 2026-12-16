@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 220 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1068,10 +1068,31 @@ def xa_air_ipa_insts_clo_new_p(insts, i: int, n: int):
     else:
         return xa_air_ipa_insts_clo_new_p(insts, al_wrap((i + 1)), n)
 
-# Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
+# True when any function in `fns` is `-O2` (`loop-opt`) without `"opt-size"` or `"wasm-compact"`.
+# local
+def xa_air_ipa_any_hot_loop_opt_p(fns):
+    if (fns is None):
+        return None
+    elif al_truthy((
+        lambda at:
+            (
+                (
+                    al_bool((not al_truthy(xa_air_v_has_attr_p(at, "opt-size")))) and
+                    al_bool((not al_truthy(xa_air_v_has_attr_p(at, "wasm-compact"))))
+                )
+                if al_truthy(xa_air_v_has_attr_p(at, "loop-opt"))
+                else None
+            )
+    )(xa_air_fn_attrs(head(fns)))):
+        return True
+    else:
+        return xa_air_ipa_any_hot_loop_opt_p(tail(fns))
+
+# Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
 def xa_air_ipa_hof_caller(fn, st):
     if ((not al_truthy(xa_air_ipa_loop_opt_p(fn))) or
         al_truthy(xa_air_ipa_top_init_p(fn)) or
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "opt-size")) or
         (not al_truthy(xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)))))):
         return cons(fn, st)
     else:
@@ -1102,10 +1123,7 @@ def xa_air_ipa_spec_hof_loop(fs, orig, st, acc, chg):
 
 # Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 def xa_air_ipa_spec_hof(funcs, data_kinds):
-    if ((not al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))) or
-        (pairp(funcs) and
-            (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "opt-size")) or
-                al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(head(funcs)), "wasm-compact"))))):
+    if (not al_truthy(xa_air_ipa_any_hot_loop_opt_p(funcs))):
         return funcs
     else:
         fm = xa_air_sroa_fn_map(funcs, {})
