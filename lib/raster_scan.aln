@@ -1690,6 +1690,21 @@
               (cx f64) (cy f64) (r f64) (r2 f64) (fx f64) (fy f64) (centered bool)
               (lut i64-vec) (cpl i64-vec) (spread sym)))
 
+  ;; Cold overflow/underflow-safe linear gradient step vector (dtdx, dtdy) when unscaled dx^2 + dy^2 overflows or underflows.
+  (def- linear-step-scaled ((x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> (values bool f64 f64)
+    (if (not (and (m/f64-finite? x0) (m/f64-finite? y0) (m/f64-finite? x1) (m/f64-finite? y1)))
+      (values nil 0.0 0.0)
+      (let* ((hdx (f64- (f64* 0.5 x1) (f64* 0.5 x0)))
+             (hdy (f64- (f64* 0.5 y1) (f64* 0.5 y0)))
+             (hd (m/f64-hypot hdx hdy)))
+        (if (or (not (m/f64-finite? hd)) (not (f64> hd 5.0e-10)))
+          (values nil 0.0 0.0)
+          (let ((dtdx (f64* 0.5 (f64/ (f64/ hdx hd) hd)))
+                (dtdy (f64* 0.5 (f64/ (f64/ hdy hd) hd))))
+            (if (and (m/f64-finite? dtdx) (m/f64-finite? dtdy))
+              (values t dtdx dtdy)
+              (values nil 0.0 0.0)))))))
+
   ;; Prepares a linear gradient OpWork descriptor from an already-built 256-entry packed RGBA LUT.
   (def- prep-linear-lut ((edata f64-vec) (ecnt i64) (bx0 i64) (bx1 i64) (bw i64) (stride i64)
                          (by0 i64) (by1 i64) (eo bool) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
@@ -1698,17 +1713,21 @@
       (OpSkip)
       (let* ((dx (f64- x1 x0)) (dy (f64- y1 y0))
              (len2 (f64+ (f64* dx dx) (f64* dy dy))))
-        (if (or (not (f64= (f64- len2 len2) 0.0)) (f64< len2 1.0e-18))
-          (let* ((pw (i64-vec-ref lut 255))
-                 (sa (fxand (fxshr pw 24) 255)))
-            (if (fx<= sa 0)
-              (OpSkip)
-              (let ((sr (fxand pw 255)) (sg (fxand (fxshr pw 8) 255)) (sb (fxand (fxshr pw 16) 255)))
-                (OpSolid edata ecnt bx0 bx1 bw stride by0 by1 eo sr sg sb sa (cp-word sr sg sb sa)
-                         (fxor -16777216 (fxand pw 16777215)) (f64 sa)))))
+        (if (and (f64= (f64- len2 len2) 0.0) (not (f64< len2 1.0e-18)))
           (let ((inv (f64/ 1.0 len2)))
             (OpLinear edata ecnt bx0 bx1 bw stride by0 by1 eo x0 y0 (f64* dx inv) (f64* dy inv) lut
-                      (if (and (not eo) (eq spread 'pad)) (build-cp-lut lut) (i64-vec-make 0 0)) spread))))))
+                      (if (and (not eo) (eq spread 'pad)) (build-cp-lut lut) (i64-vec-make 0 0)) spread))
+          (bind (ok dtdx dtdy) (linear-step-scaled x0 y0 x1 y1)
+            (if ok
+              (OpLinear edata ecnt bx0 bx1 bw stride by0 by1 eo x0 y0 dtdx dtdy lut
+                        (if (and (not eo) (eq spread 'pad)) (build-cp-lut lut) (i64-vec-make 0 0)) spread)
+              (let* ((pw (i64-vec-ref lut 255))
+                     (sa (fxand (fxshr pw 24) 255)))
+                (if (fx<= sa 0)
+                  (OpSkip)
+                  (let ((sr (fxand pw 255)) (sg (fxand (fxshr pw 8) 255)) (sb (fxand (fxshr pw 16) 255)))
+                    (OpSolid edata ecnt bx0 bx1 bw stride by0 by1 eo sr sg sb sa (cp-word sr sg sb sa)
+                             (fxor -16777216 (fxand pw 16777215)) (f64 sa)))))))))))
 
   ;; Prepares a radial gradient OpWork descriptor from an already-built 256-entry packed RGBA LUT.
   (def- prep-radial-lut ((edata f64-vec) (ecnt i64) (bx0 i64) (bx1 i64) (bw i64) (stride i64)

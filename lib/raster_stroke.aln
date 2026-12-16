@@ -399,7 +399,48 @@
             (subs-to-path (cdr subs)
               (subs-to-path-verts xs ys 1 n (rp/path-move-to p (f64-vec-ref xs 0) (f64-vec-ref ys 0)))))))))
 
-  ;; Expands p into stroked polygon Subpaths enforcing RasterLimits.
+  ;; True iff every coordinate in xs[i..n) and ys[i..n) is finite and strictly inside (-1e140, 1e140).
+  (def- sub-in-bounds? ((xs f64-vec) (ys f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((x (f64-vec-ref xs i)) (y (f64-vec-ref ys i)))
+        (if (and (f64> x -1.0e140) (f64< x 1.0e140) (f64> y -1.0e140) (f64< y 1.0e140))
+          (sub-in-bounds? xs ys (fx+ i 1) n)
+          nil))))
+
+  ;; True iff every vertex across all input Subpaths is finite and safely bounded against stroke overflow.
+  (def- subs-in-bounds? ((subs (list rp/Subpath))) -> bool
+    (cond
+      ((null subs) t)
+      ((let ((sp (car subs))) (sub-in-bounds? (rp/subpath-xs sp) (rp/subpath-ys sp) 0 (rp/subpath-n sp)))
+       (subs-in-bounds? (cdr subs)))
+      (t nil)))
+
+  ;; Checks every coordinate of a Subpath [i, n) is finite (inline NaN-sticky check, zero boxing).
+  (def- sub-coords-finite? ((xs f64-vec) (ys f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((x (f64-vec-ref xs i)) (y (f64-vec-ref ys i)))
+        (if (f64= (f64+ (f64- x x) (f64- y y)) 0.0)
+          (sub-coords-finite? xs ys (fx+ i 1) n)
+          nil))))
+
+  ;; True iff every vertex across all emitted stroke Subpaths is finite (guards stroke-path against NaN/Inf).
+  (def- subs-all-finite? ((subs (list rp/Subpath))) -> bool
+    (cond
+      ((null subs) t)
+      ((let ((sp (car subs))) (sub-coords-finite? (rp/subpath-xs sp) (rp/subpath-ys sp) 0 (rp/subpath-n sp)))
+       (subs-all-finite? (cdr subs)))
+      (t nil)))
+
+  ;; Validates finiteness of expanded stroke polygons before returning Ok.
+  (def- check-stroke-subs ((res (res/Result (list rp/Subpath) str))) -> (res/Result (list rp/Subpath) str)
+    (match res
+      ((res/Err e) (res/Err e))
+      ((res/Ok polys)
+       (if (subs-all-finite? polys) (res/Ok polys) (res/Err "raster: stroke coordinate overflow")))))
+
+  ;; Expands p into stroked polygon Subpaths enforcing RasterLimits and coordinate finiteness.
   (def- expand-stroke-subs ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits))
     -> (res/Result (list rp/Subpath) str)
     (let ((w (strokestyle-width style))
@@ -416,12 +457,14 @@
              (match (rp/path-flatten-subpaths p 0.15 lim)
                ((res/Err e) (res/Err e))
                ((res/Ok subs)
-                (bind (dv dn cycle) (prepare-dash-vec (strokestyle-dash-array style))
-                  (if (fx= dn 0)
-                    (stroke-solid-list subs hw cap join mlim budget nil)
-                    (match (dash-all-subs subs dv dn cycle doff budget nil)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok dsubs) (stroke-solid-list dsubs hw cap join mlim budget nil))))))))))))
+                (let* ((safe (and (f64< hw 1.0e140) (f64< (f64* mlim hw) 1.0e140) (subs-in-bounds? subs)))
+                       (raw (bind (dv dn cycle) (prepare-dash-vec (strokestyle-dash-array style))
+                              (if (fx= dn 0)
+                                (stroke-solid-list subs hw cap join mlim budget nil)
+                                (match (dash-all-subs subs dv dn cycle doff budget nil)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok dsubs) (stroke-solid-list dsubs hw cap join mlim budget nil)))))))
+                  (if safe raw (check-stroke-subs raw))))))))))
 
   ;; Appends one non-horizontal edge directly into packed affine ebuf while counting every polygon edge (including
   ;; horizontal ones) in ebuf[1] against ecap so max-edges matches subpaths-to-edges identically.
