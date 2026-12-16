@@ -780,7 +780,69 @@
          (_10 (r13-assert (and (fx= (nth 0 r-req-miss) 1)
                                (r13-contains (nth 2 r-req-miss) "missing marker block <!-- BENCH:HEADLINE_TABLE:START -->"))
                 "update-bench-docs still fails closed when required HEADLINE_TABLE is missing"
-                (cat (nth 1 r-req-miss) (nth 2 r-req-miss)))))
+                (cat (nth 1 r-req-miss) (nth 2 r-req-miss))))
+         ;; Touch clean AOT sync: fails closed when only results OR only generator exists under --root.
+         (_wh5 (write-file (cat copy-root "/README.md") rm-orig))
+         (_td (sys-mkdir (cat copy-root "/bench/touch")))
+         (_tr1 (write-file (cat copy-root "/bench/touch/results_clean_aot_compile.json") "{}"))
+         (r-tmiss-gen (r13-exec (list runner script "--root" copy-root "--check")))
+         (_11 (r13-assert (and (fx= (nth 0 r-tmiss-gen) 1)
+                               (r13-contains (nth 2 r-tmiss-gen) "Touch clean AOT chart generator missing"))
+                "update-bench-docs fails closed when touch results exist without generator"
+                (cat (nth 1 r-tmiss-gen) (nth 2 r-tmiss-gen))))
+         (_tr2 (sys-unlink (cat copy-root "/bench/touch/results_clean_aot_compile.json")))
+         (_ts1 (write-file (cat copy-root "/bench/touch/gen_clean_aot_chart.aln") "(def xa-cli-main () 0)\n"))
+         (r-tmiss-res (r13-exec (list runner script "--root" copy-root "--check")))
+         (_12 (r13-assert (and (fx= (nth 0 r-tmiss-res) 1)
+                               (r13-contains (nth 2 r-tmiss-res) "Touch clean AOT results missing"))
+                "update-bench-docs fails closed when touch generator exists without results"
+                (cat (nth 1 r-tmiss-res) (nth 2 r-tmiss-res)))))
+    t))
+
+;; Verify tests/media/run_media_tests.aln CLI flags (--help, -h, unknown flag) and longest-def 150 vs 151 EOF boundary.
+(def- test-media-runner-pins ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (alien-bin (cat root "/build/alien"))
+         (lib-dir (cat root "/lib"))
+         (media-script (cat root "/tests/media/run_media_tests.aln"))
+         (flag-dir (cat work "/media_flag_cwd"))
+         (_fd (sys-mkdir flag-dir))
+         (r-mh (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" \"$4\" --help" (list flag-dir runner lib-dir media-script)))
+         (_1 (r13-assert (and (fx= (nth 0 r-mh) 0) (r13-contains (nth 1 r-mh) "usage: run_media_tests.aln"))
+               "run_media_tests --help exits 0 with usage"
+               (cat (nth 1 r-mh) (nth 2 r-mh))))
+         (r-mh-short (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" \"$4\" -h" (list flag-dir runner lib-dir media-script)))
+         (_2 (r13-assert (and (fx= (nth 0 r-mh-short) 0)
+                              (r13-contains (nth 1 r-mh-short) "usage: run_media_tests.aln")
+                              (not (fx= (nth 0 (r13-exec (list "test" "-e" (cat flag-dir "/-h")))) 0)))
+               "run_media_tests -h exits 0 with usage without creating -h dir"
+               (cat (nth 1 r-mh-short) (nth 2 r-mh-short))))
+         (r-mb (r13-sh "cd \"$1\" && \"$2\" --lib-dir \"$3\" \"$4\" --bogus-flag" (list flag-dir runner lib-dir media-script)))
+         (_3 (r13-assert (and (fx= (nth 0 r-mb) 2)
+                              (r13-contains (nth 2 r-mb) "unknown flag: --bogus-flag")
+                              (not (fx= (nth 0 (r13-exec (list "test" "-e" (cat flag-dir "/--bogus-flag")))) 0)))
+               "run_media_tests rejects unknown flags with exit 2 without creating dir"
+               (cat (nth 1 r-mb) (nth 2 r-mb))))
+         ;; Pin longest-def EOF boundary: 150-line final def passes, 151-line final def (with or without trailing blanks) fails.
+         (probe-file (cat work "/probe_longest_def.aln"))
+         (_wp (write-file probe-file
+                (cat (read-file media-script)
+                     "\n(def probe-mk-lines ((n i64) (acc (list str))) -> (list str)\n"
+                     "  (if (fx<= n 0) acc (probe-mk-lines (fx- n 1) (cons \"  1\" acc))))\n"
+                     "(def probe-longest-def () -> str\n"
+                     "  (let* ((l150 (cons \"(def ok-150 ()\" (append (probe-mk-lines 148 nil) (list \"  0)\"))))\n"
+                     "         (l151 (cons \"(def bad-151 ()\" (append (probe-mk-lines 149 nil) (list \"  0)\"))))\n"
+                     "         (l151b (append l151 (list \"\" \"   \")))\n"
+                     "         (r150 (longest-def l150 0 -1 \"\" 0 \"\"))\n"
+                     "         (r151 (longest-def l151 0 -1 \"\" 0 \"\"))\n"
+                     "         (r151b (longest-def l151b 0 -1 \"\" 0 \"\")))\n"
+                     "    (cat \"R150=\" r150 \"|R151=\" r151 \"|R151B=\" r151b)))\n")))
+         (r-ld (r13-exec (list alien-bin "--lib-dir" lib-dir "--jit-aln" probe-file "--run" "probe-longest-def")))
+         (_4 (r13-assert (and (fx= (nth 0 r-ld) 0)
+                              (r13-contains (nth 1 r-ld)
+                                "R150=|R151=(def bad-151 () spans 151 lines|R151B=(def bad-151 () spans 151 lines"))
+               "run_media_tests longest-def pins 150-pass vs 151-fail at EOF"
+               (cat (nth 1 r-ld) (nth 2 r-ld)))))
     t))
 
 ;; Run render-src over a one-source tree whose render wrapper rewrites the source (same size, mtime reset) mid-render.
@@ -2806,6 +2868,7 @@ theorem t2 : True := trivial
                  (test-sync-guide-timeless root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
+                 (test-media-runner-pins root work)
                  (test-render-src root work)
                  (test-render-src-default-langs root work)
                  (test-cli-scripts-security-hardening root work)

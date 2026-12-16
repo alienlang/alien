@@ -29,6 +29,12 @@
 (def- (check-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
   (match r ((res/Ok _) (error (cat "FAIL expected Err: " msg))) ((res/Err _) 0)))
 
+;; Asserts r failed with exact "jpeg: work budget exceeded" error.
+(def- (check-work-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+  (match r
+    ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat msg " work err, got: " e)))
+    ((res/Ok _) (error (cat "FAIL: " msg " must fail with work budget exceeded")))))
+
 ;; Encodes unsigned 16-bit big-endian integer.
 (def- u16be ((v i64)) -> str
   (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
@@ -83,22 +89,23 @@
 (def- jpg-seg ((mk i64) (body str)) -> str
   (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ 2 (len body))) body))
 
+;; Standard minimal SOI + DQT(q=16) + 1-sym DC DHT (and optional AC DHT when ac? is true).
+(def- jpg-std-hdr ((ac? bool)) -> str
+  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
+         (dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (ac (if ac? (jpg-seg 196 (cat (bytes-of '(16 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))) "")))
+    (cat (bytes-of '(255 216)) dqt dc ac)))
+
 ;; Builds a minimal valid JPEG with arbitrary SOF marker (192=SOF0, 194=SOF2), per-comp sampling factors, and scan spec.
 (def- build-custom-sof-jpeg ((sof-mk i64) (w i64) (h i64) (nf i64)
                              (h0 i64) (v0 i64) (h1 i64) (v1 i64) (h2 i64) (v2 i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (cbody (cond
+  (let* ((cbody (cond
                   ((fx= nf 1) (cat (bytes-byte 1) (bytes-byte (fxor (fxshl h0 4) v0)) (bytes-byte 0)))
                   ((fx= nf 3)
                    (cat (bytes-byte 1) (bytes-byte (fxor (fxshl h0 4) v0)) (bytes-byte 0)
                         (bytes-byte 2) (bytes-byte (fxor (fxshl h1 4) v1)) (bytes-byte 0)
                         (bytes-byte 3) (bytes-byte (fxor (fxshl h2 4) v2)) (bytes-byte 0)))
-                  (t (cat (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
-                          (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
-                          (bytes-byte 3) (bytes-byte 17) (bytes-byte 0)
-                          (bytes-byte 4) (bytes-byte 17) (bytes-byte 0)))))
+                  (t (bytes-of '(1 17 0 2 17 0 3 17 0 4 17 0)))))
          (sof (jpg-seg sof-mk (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte nf) cbody)))
          (mh (if (fx> h0 h1) h0 h1)) (mv (if (fx> v0 v1) v0 v1))
          (mcols (fx/ (fx+ w (fx- (fxshl mh 3) 1)) (fxshl mh 3)))
@@ -107,31 +114,20 @@
          (tot-bits (fx* (fx* mcols mrows) (fx* blks-per-mcu (if (fx= sof-mk 194) 1 2))))
          (nb (fx+ (fx/ (fx+ tot-bits 7) 8) 2))
          (ent (bytes-from-tvec (u8-vec-make nb 0) 0 nb))
-         (sos-comps (cond
-                      ((fx= nf 1) (cat (bytes-byte 1) (bytes-byte 0)))
-                      ((fx= nf 3) (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0)))
-                      (t (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0) (bytes-byte 4) (bytes-byte 0)))))
+         (sos-comps (cond ((fx= nf 1) (bytes-of '(1 0))) ((fx= nf 3) (bytes-of '(1 0 2 0 3 0))) (t (bytes-of '(1 0 2 0 3 0 4 0)))))
          (sos (jpg-seg 218 (cat (bytes-byte nf) sos-comps (bytes-byte 0)
                                 (bytes-byte (if (fx= sof-mk 194) 0 63)) (bytes-byte 0)))))
-    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof sos ent (bytes-byte 255) (bytes-byte 217))))
+    (cat (jpg-std-hdr t) sof sos ent (bytes-of '(255 217)))))
 
 ;; Builds a valid multi-scan sequential 4:4:4 JPEG partitioned as SOS(0, 1) followed by SOS(2).
 (def- build-multiscan-01-2-jpeg ((w i64) (h i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
-                                (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+  (let* ((sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-of '(3 1 17 0 2 17 0 3 17 0)))))
          (blks (fx* (fx/ (fx+ w 7) 8) (fx/ (fx+ h 7) 8)))
          (ent1 (bytes-from-tvec (u8-vec-make (fx+ blks 4) 0) 0 (fx+ blks 4)))
          (ent2 (bytes-from-tvec (u8-vec-make (fx+ blks 4) 0) 0 (fx+ blks 4)))
-         (sos1 (jpg-seg 218 (cat (bytes-byte 2) (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0)
-                                 (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
-         (sos2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 3) (bytes-byte 0)
-                                 (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
-    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof sos1 ent1 sos2 ent2 (bytes-byte 255) (bytes-byte 217))))
+         (sos1 (jpg-seg 218 (bytes-of '(2 1 0 2 0 0 63 0))))
+         (sos2 (jpg-seg 218 (bytes-of '(1 3 0 0 63 0)))))
+    (cat (jpg-std-hdr t) sof sos1 ent1 sos2 ent2 (bytes-of '(255 217)))))
 
 ;; Tests pure jpeg_thumb_geom predicates and edge cases.
 (def- test-thumb-geom () -> i64 (!io)
@@ -205,35 +201,20 @@
       (check (fx= (img/image-byte-at p8 0) 128) "prog s8 neutral dc=128")))
   0)
 
-;; Builds a valid non-interleaved 4x4/1x1 JPEG (3 single-component SOS scans to satisfy ITU-T T.81 <= 10 blocks/MCU).
-(def- build-4x4-1x1-jpeg ((w i64) (h i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
-                                (bytes-byte 1) (bytes-byte 68) (bytes-byte 0)
-                                (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+;; Builds a valid 3-scan non-interleaved SOF0 JPEG with Y sampling byte yhv (68=4x4, 17=1x1) and 1x1 chroma.
+(def- build-3scan-jpeg ((w i64) (h i64) (yhv i64)) -> str
+  (let* ((sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-of (list 3 1 yhv 0 2 17 0 3 17 0)))))
          (ent (bytes-from-tvec (u8-vec-make 32 0) 0 32))
-         (s1 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
-         (s2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
-         (s3 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
-    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof s1 ent s2 ent s3 ent (bytes-byte 255) (bytes-byte 217))))
+         (s1 (jpg-seg 218 (bytes-of '(1 1 0 0 63 0))))
+         (s2 (jpg-seg 218 (bytes-of '(1 2 0 0 63 0))))
+         (s3 (jpg-seg 218 (bytes-of '(1 3 0 0 63 0)))))
+    (cat (jpg-std-hdr t) sof s1 ent s2 ent s3 ent (bytes-of '(255 217)))))
+
+;; Builds a valid non-interleaved 4x4/1x1 JPEG (3 single-component SOS scans to satisfy ITU-T T.81 <= 10 blocks/MCU).
+(def- build-4x4-1x1-jpeg ((w i64) (h i64)) -> str (build-3scan-jpeg w h 68))
 
 ;; Builds a valid 3-scan non-interleaved SOF0 4:4:4 JPEG (scans 0; 1; 2;) for multi-scan thumbnail fallback regression.
-(def- build-multiscan-444-3scan-jpeg ((w i64) (h i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
-                                (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
-         (ent (bytes-from-tvec (u8-vec-make 32 0) 0 32))
-         (s1 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
-         (s2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
-         (s3 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
-    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof s1 ent s2 ent s3 ent (bytes-byte 255) (bytes-byte 217))))
+(def- build-multiscan-444-3scan-jpeg ((w i64) (h i64)) -> str (build-3scan-jpeg w h 17))
 
 ;; Tests non-allowlisted fallbacks: 4:2:2, true 4x4/1x1, (2x2, 2x2, 1x1), multi-scan (0 1; 2;) & 3-scan 4:4:4, and CMYK.
 (def- test-non-allowlist-fallback () -> i64 (!io)
@@ -337,36 +318,21 @@
 
 ;; Builds a valid baseline 4:4:4 JPEG with reordered SOS components (3, 2, 1).
 (def- build-reordered-sos-jpeg ((w i64) (h i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
-                                (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+  (let* ((sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-of '(3 1 17 0 2 17 0 3 17 0)))))
          (blks (fx* (fx/ (fx+ w 7) 8) (fx/ (fx+ h 7) 8)))
          (ent (bytes-from-tvec (u8-vec-make (fx+ (fx* blks 2) 4) 0) 0 (fx+ (fx* blks 2) 4)))
-         (sos (jpg-seg 218 (cat (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0)
-                                (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
-    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof sos ent (bytes-byte 255) (bytes-byte 217))))
+         (sos (jpg-seg 218 (bytes-of '(3 3 0 2 0 1 0 0 63 0)))))
+    (cat (jpg-std-hdr t) sof sos ent (bytes-of '(255 217)))))
 
 ;; Builds a valid 2-SOS baseline 4:4:4 JPEG where SOS1 has standard (1, 2, 3) and SOS2 overwrites comp 1.
 (def- build-two-sos-std-jpeg ((w i64) (h i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
-                                (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
-                                (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+  (let* ((sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-of '(3 1 17 0 2 17 0 3 17 0)))))
          (blks (fx* (fx/ (fx+ w 7) 8) (fx/ (fx+ h 7) 8)))
          (ent1 (bytes-from-tvec (u8-vec-make (fx+ (fx* blks 2) 4) 0) 0 (fx+ (fx* blks 2) 4)))
          (ent2 (bytes-from-tvec (u8-vec-make (fx+ blks 4) 0) 0 (fx+ blks 4)))
-         (sos1 (jpg-seg 218 (cat (bytes-byte 3) (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0)
-                                 (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
-         (sos2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
-                                 (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
-    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof sos1 ent1 sos2 ent2 (bytes-byte 255) (bytes-byte 217))))
+         (sos1 (jpg-seg 218 (bytes-of '(3 1 0 2 0 3 0 0 63 0))))
+         (sos2 (jpg-seg 218 (bytes-of '(1 1 0 0 63 0)))))
+    (cat (jpg-std-hdr t) sof sos1 ent1 sos2 ent2 (bytes-of '(255 217)))))
 
 ;; Adversarial regressions: multi-scan/reordered-SOS thumbnails, dup SOI, mismatched RST, TEM work DoS, and 61-bit IDCT DC clamp.
 (def- test-adversarial-regressions () -> i64 (!io)
@@ -1472,18 +1438,10 @@
          (j-trunc (build-r5-big-cb-ac (rep-str pat3 7 (strbuf-new 24)) com20k)))
     (check (img/image-equal? (car pr-r5) (car pr-sc)) "r5 big-cb full direct==scaled")
     ;; At max-work=12250, budget cuts mid-Cb-AC entropy: both direct r5 and scaled-work must report work budget exceeded.
-    (match (jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim 12250)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") "r5 cb-ac direct loose 12250 work err"))
-      ((res/Ok _) (error "FAIL: r5 cb-ac direct loose 12250 must fail")))
-    (match (jth/jpeg-decode-scaled-work j-full 8 lim 12250)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") "r5 cb-ac scaled loose 12250 work err"))
-      ((res/Ok _) (error "FAIL: r5 cb-ac scaled loose 12250 must fail")))
-    (match (jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim-tight 12250)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") "r5 cb-ac direct tight-mem 12250 work err"))
-      ((res/Ok _) (error "FAIL: r5 cb-ac direct tight-mem 12250 must fail")))
-    (match (jth/jpeg-decode-scaled-work j-full 8 lim-tight 12250)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") "r5 cb-ac scaled tight-mem 12250 work err"))
-      ((res/Ok _) (error "FAIL: r5 cb-ac scaled tight-mem 12250 must fail")))
+    (check-work-err (jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim 12250) "r5 cb-ac direct loose 12250")
+    (check-work-err (jth/jpeg-decode-scaled-work j-full 8 lim 12250) "r5 cb-ac scaled loose 12250")
+    (check-work-err (jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim-tight 12250) "r5 cb-ac direct tight-mem 12250")
+    (check-work-err (jth/jpeg-decode-scaled-work j-full 8 lim-tight 12250) "r5 cb-ac scaled tight-mem 12250")
     ;; Real marker truncation before budget-end must preserve non-work truncation error.
     (match (jth/jpeg-decode-scaled-work j-trunc 8 lim 15000)
       ((res/Ok _) (error "FAIL: r5 truncated Cb AC at real COM must fail"))
@@ -1639,49 +1597,34 @@
 
 ;; Builds a progressive grayscale w x h DRI=1 JPEG with 1-byte MCU0, ff-n 0xFF fill bytes, RST0, 1-byte MCU1, and EOI.
 (def- build-prog-gray-dri-ff ((w i64) (h i64) (ff-n i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dri (jpg-seg 221 (u16be 1)))
+  (let* ((dri (jpg-seg 221 (u16be 1)))
          (sof (jpg-seg 194 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-of '(1 1 17 0)))))
          (sos (jpg-seg 218 (bytes-of '(1 1 0 0 0 0))))
          (ffs (bytes-from-tvec (u8-vec-make ff-n 255) 0 ff-n)))
-    (cat (bytes-of '(255 216)) dqt dht-dc dri sof sos
-         (bytes-byte 0) ffs (bytes-of '(255 208)) (bytes-byte 0) (bytes-of '(255 217)))))
+    (cat (jpg-std-hdr nil) dri sof sos (bytes-byte 0) ffs (bytes-of '(255 208 0 255 217)))))
 
 ;; Builds a baseline 8x8 4:4:4 JPEG with 1-byte entropy followed by ff-n 0xFF fill bytes before EOI.
 (def- build-base444-ff-fill ((ff-n i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-of '(16 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 8) (bytes-of '(3 1 17 0 2 17 0 3 17 0)))))
+  (let* ((sof (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 8) (bytes-of '(3 1 17 0 2 17 0 3 17 0)))))
          (sos (jpg-seg 218 (bytes-of '(3 1 0 2 0 3 0 0 63 0))))
          (ffs (bytes-from-tvec (u8-vec-make ff-n 255) 0 ff-n)))
-    (cat (bytes-of '(255 216)) dqt dht-dc dht-ac sof sos
-         (bytes-byte 0) ffs (bytes-of '(255 217)))))
+    (cat (jpg-std-hdr t) sof sos (bytes-byte 0) ffs (bytes-of '(255 217)))))
 
 ;; Builds a baseline 16x8 4:4:4 DRI=1 JPEG with junk-n zero bytes before RST0.
 (def- build-base444-dri-junk ((junk-n i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-of '(16 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dri (jpg-seg 221 (u16be 1)))
+  (let* ((dri (jpg-seg 221 (u16be 1)))
          (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 16) (bytes-of '(3 1 17 0 2 17 0 3 17 0)))))
          (sos (jpg-seg 218 (bytes-of '(3 1 0 2 0 3 0 0 63 0))))
          (junk (bytes-from-tvec (u8-vec-make junk-n 0) 0 junk-n)))
-    (cat (bytes-of '(255 216)) dqt dht-dc dht-ac dri sof sos
-         (bytes-byte 0) junk (bytes-of '(255 208)) (bytes-of '(0 0)) (bytes-of '(255 217)))))
+    (cat (jpg-std-hdr t) dri sof sos (bytes-byte 0) junk (bytes-of '(255 208 0 0 255 217)))))
 
 ;; Builds a baseline 32x16 4:2:0 DRI=1 JPEG with junk-n zero bytes before RST0.
 (def- build-base420-dri-junk ((junk-n i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-of '(16 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dri (jpg-seg 221 (u16be 1)))
+  (let* ((dri (jpg-seg 221 (u16be 1)))
          (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be 16) (u16be 32) (bytes-of '(3 1 34 0 2 17 0 3 17 0)))))
          (sos (jpg-seg 218 (bytes-of '(3 1 0 2 0 3 0 0 63 0))))
          (junk (bytes-from-tvec (u8-vec-make junk-n 0) 0 junk-n)))
-    (cat (bytes-of '(255 216)) dqt dht-dc dht-ac dri sof sos
-         (bytes-of '(0 0)) junk (bytes-of '(255 208)) (bytes-of '(0 0)) (bytes-of '(255 217)))))
+    (cat (jpg-std-hdr t) dri sof sos (bytes-of '(0 0)) junk (bytes-of '(255 208 0 0 255 217)))))
 
 ;; Asserts raw fails with work-budget error at tight-w and decodes bit-exact to clean at gen-w across scales 2, 4, and 8.
 (def- check-work-err-scales248 ((raw str) (clean str) (lim img/ImageLimits)
@@ -1694,9 +1637,7 @@
 ;; Asserts one scale fails with exact work-budget error at tight-w and matches clean bit-exact under gen-w.
 (def- check-work-err-one ((raw str) (clean str) (sc i64) (lim img/ImageLimits)
                           (tight-w i64) (gen-w i64) (tag str)) -> i64 (!io)
-  (match (jth/jpeg-decode-scaled-work raw sc lim tight-w)
-    ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat tag " work err, got: " e)))
-    ((res/Ok _) (error (cat "FAIL: " tag " must fail with work budget exceeded"))))
+  (check-work-err (jth/jpeg-decode-scaled-work raw sc lim tight-w) tag)
   (let ((im-ref (car (unwrap-ok (jth/jpeg-decode-scaled-work clean sc lim gen-w) (cat tag " clean"))))
         (im-got (car (unwrap-ok (jth/jpeg-decode-scaled-work raw sc lim gen-w) (cat tag " generous")))))
     (check (img/image-equal? im-ref im-got) (cat tag " generous exact parity")))
@@ -1711,6 +1652,13 @@
     (check (fx< budget 50000) (cat tag " processed budget << 200k tail"))
     (let ((pr1 (unwrap-ok (jth/jpeg-decode-scaled-work with-tail sc lim budget) (cat tag " with-tail"))))
       (check (img/image-equal? (car pr0) (car pr1)) (cat tag " with-tail exact parity"))))
+  0)
+
+;; Asserts clean JPEG plus large post-EOI tail decodes exact across scales 2, 4, and 8.
+(def- check-post-eoi-tail-248 ((clean str) (tail str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+  (check-post-eoi-tail clean tail 2 lim (cat tag " s2"))
+  (check-post-eoi-tail clean tail 4 lim (cat tag " s4"))
+  (check-post-eoi-tail clean tail 8 lim (cat tag " s8"))
   0)
 
 ;; Regressions for progressive DRI 0xFF-fill budget bypass (Bug 1), baseline FF/DRI junk bypass (Bug 2), and post-EOI tail.
@@ -1731,40 +1679,23 @@
          (b420-dri-junk (build-base420-dri-junk 200000))
          (tail200k (bytes-from-tvec (u8-vec-make 200000 65) 0 200000)))
     ;; Bug 1a: direct r5 must report work budget (not empty ""), wrapper must report work budget (not Ok)
-    (match (jpg/jpeg-decode-prog-scaled-r5 prog16-ff 8 lim 3000)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "bug1a direct r5 work err, got: " e)))
-      ((res/Ok _) (error "FAIL: bug1a direct r5 @3000 must fail")))
-    (match (jth/jpeg-decode-scaled-work prog16-ff 8 lim 3000)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "bug1a wrapper work err, got: " e)))
-      ((res/Ok _) (error "FAIL: bug1a wrapper @3000 must fail")))
+    (check-work-err (jpg/jpeg-decode-prog-scaled-r5 prog16-ff 8 lim 3000) "bug1a direct r5 @3000")
+    (check-work-err (jth/jpeg-decode-scaled-work prog16-ff 8 lim 3000) "bug1a wrapper @3000")
     (let ((p-ref (car (unwrap-ok (jth/jpeg-decode-scaled-work prog16-clean 8 lim 200000) "bug1a clean")))
           (p-got (car (unwrap-ok (jth/jpeg-decode-scaled-work prog16-ff 8 lim 200000) "bug1a generous"))))
       (check (img/image-equal? p-ref p-got) "bug1a generous exact parity"))
     ;; Bug 1b: 1024x1024 compact 512 KiB case must report work budget (not empty "" or progressive memory err)
-    (match (jpg/jpeg-decode-prog-scaled-r5 prog1k-ff 8 lim-512k 1055000)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "bug1b direct r5 work err, got: " e)))
-      ((res/Ok _) (error "FAIL: bug1b direct r5 @1055000 must fail")))
-    (match (jth/jpeg-decode-scaled-work prog1k-ff 8 lim-512k 1055000)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "bug1b wrapper work err, got: " e)))
-      ((res/Ok _) (error "FAIL: bug1b wrapper @1055000 must fail")))
+    (check-work-err (jpg/jpeg-decode-prog-scaled-r5 prog1k-ff 8 lim-512k 1055000) "bug1b direct r5 @1055000")
+    (check-work-err (jth/jpeg-decode-scaled-work prog1k-ff 8 lim-512k 1055000) "bug1b wrapper @1055000")
     ;; Bug 2: baseline 4:4:4 FF fill (6000), 4:4:4 DRI junk (5540), 4:2:0 DRI junk (7000) across scales 2/4/8
     (check-work-err-scales248 b444-ff b444-clean lim 6000 1000000 "bug2 base444 ff-fill")
     (check-work-err-scales248 b444-dri-junk b444-dri-clean lim 5540 1000000 "bug2 base444 dri-junk")
     (check-work-err-scales248 b420-dri-junk b420-dri-clean lim 7000 1000000 "bug2 base420 dri-junk")
     ;; Post-EOI trailing junk: tiny valid JPEGs + 200k post-EOI bytes still succeed under processed-bytes budget
-    (check-post-eoi-tail b444-clean tail200k 2 lim "post-eoi base444 s2")
-    (check-post-eoi-tail b444-clean tail200k 4 lim "post-eoi base444 s4")
-    (check-post-eoi-tail b444-clean tail200k 8 lim "post-eoi base444 s8")
-    (check-post-eoi-tail b444-dri-clean tail200k 2 lim "post-eoi base444-dri s2")
-    (check-post-eoi-tail b444-dri-clean tail200k 4 lim "post-eoi base444-dri s4")
-    (check-post-eoi-tail b444-dri-clean tail200k 8 lim "post-eoi base444-dri s8")
-    (check-post-eoi-tail b420-dri-clean tail200k 2 lim "post-eoi base420-dri s2")
-    (check-post-eoi-tail b420-dri-clean tail200k 4 lim "post-eoi base420-dri s4")
-    (check-post-eoi-tail b420-dri-clean tail200k 8 lim "post-eoi base420-dri s8")
-    (let ((j16-420 (make-test-jpeg 16 16 3 'y420)))
-      (check-post-eoi-tail j16-420 tail200k 2 lim "post-eoi real420 s2")
-      (check-post-eoi-tail j16-420 tail200k 4 lim "post-eoi real420 s4")
-      (check-post-eoi-tail j16-420 tail200k 8 lim "post-eoi real420 s8"))
+    (check-post-eoi-tail-248 b444-clean tail200k lim "post-eoi base444")
+    (check-post-eoi-tail-248 b444-dri-clean tail200k lim "post-eoi base444-dri")
+    (check-post-eoi-tail-248 b420-dri-clean tail200k lim "post-eoi base420-dri")
+    (check-post-eoi-tail-248 (make-test-jpeg 16 16 3 'y420) tail200k lim "post-eoi real420")
     (check-post-eoi-tail prog16-clean tail200k 8 lim "post-eoi prog16-dri s8")
     (let* ((pr0 (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 prog16-clean 8 lim 100000) "post-eoi prog16 direct clean"))
            (budget (fx+ (fx- 100000 (cdr pr0)) 512))
@@ -1784,12 +1715,9 @@
 
 ;; Builds a 16x16 progressive 4:2:0 JPEG (no DRI) with 42 1-component DC scans each padded with ff-n 0xFF bytes.
 (def- build-prog420-42dc-ff ((ff-n i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (sof (jpg-seg 194 (cat (bytes-byte 8) (u16be 16) (u16be 16) (bytes-of '(3 1 34 0 2 17 0 3 17 0)))))
+  (let* ((sof (jpg-seg 194 (cat (bytes-byte 8) (u16be 16) (u16be 16) (bytes-of '(3 1 34 0 2 17 0 3 17 0)))))
          (ffs (bytes-from-tvec (u8-vec-make ff-n 255) 0 ff-n))
-         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 256 (fx* 42 (fx+ ff-n 12))))
-                                          (cat (bytes-of '(255 216)) dqt dht-dc sof)))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 256 (fx* 42 (fx+ ff-n 12)))) (cat (jpg-std-hdr nil) sof)))
          ((sb1 !strbuf) (push-14-dc-scans! 1 13 ffs sb0))
          ((sb2 !strbuf) (push-14-dc-scans! 2 13 ffs sb1))
          ((sb3 !strbuf) (push-14-dc-scans! 3 13 ffs sb2)))
@@ -1804,48 +1732,37 @@
 
 ;; Builds a 16x16 progressive 4:2:0 JPEG (no DRI) with 20 Y AC scans each padded with ff-n 0xFF bytes.
 (def- build-prog420-20ac-ff ((ff-n i64)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-of '(16 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (sof (jpg-seg 194 (cat (bytes-byte 8) (u16be 16) (u16be 16) (bytes-of '(3 1 34 0 2 17 0 3 17 0)))))
+  (let* ((sof (jpg-seg 194 (cat (bytes-byte 8) (u16be 16) (u16be 16) (bytes-of '(3 1 34 0 2 17 0 3 17 0)))))
          (dc-sos (jpg-seg 218 (bytes-of '(3 1 0 2 0 3 0 0 0 0))))
          (ffs (bytes-from-tvec (u8-vec-make ff-n 255) 0 ff-n))
-         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 256 (fx* 20 (fx+ ff-n 12))))
-                                          (cat (bytes-of '(255 216)) dqt dht-dc dht-ac sof dc-sos (bytes-byte 0))))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 256 (fx* 20 (fx+ ff-n 12)))) (cat (jpg-std-hdr t) sof dc-sos (bytes-byte 0))))
          ((sb1 !strbuf) (push-ac-scans! 1 20 ffs sb0)))
     (strbuf-to-str (strbuf-push-str! sb1 (bytes-of '(255 217))))))
 
 ;; Builds a 32x16 progressive 4:2:0 DRI=1 JPEG with pad-n bytes of pad-b before RST0 in the DC scan (or AC scan if ac?).
 (def- build-prog420-dri-junk ((pad-n i64) (pad-b i64) (ac? bool)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-of '(16 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dri (jpg-seg 221 (u16be 1)))
+  (let* ((dri (jpg-seg 221 (u16be 1)))
          (sof (jpg-seg 194 (cat (bytes-byte 8) (u16be 16) (u16be 32) (bytes-of '(3 1 34 0 2 17 0 3 17 0)))))
          (dc-sos (jpg-seg 218 (bytes-of '(3 1 0 2 0 3 0 0 0 0))))
          (pad (bytes-from-tvec (u8-vec-make pad-n pad-b) 0 pad-n)))
     (if ac?
       (let* ((ac-sos (jpg-seg 218 (bytes-of '(1 1 0 1 63 0))))
              (ac-ent (cat (bytes-byte 0) pad (bytes-of '(255 208 0 255 209 0 255 210 0 255 211 0 255 212 0 255 213 0 255 214 0)))))
-        (cat (bytes-of '(255 216)) dqt dht-dc dht-ac dri sof dc-sos (bytes-of '(0 255 208 0)) ac-sos ac-ent (bytes-of '(255 217))))
-      (cat (bytes-of '(255 216)) dqt dht-dc dri sof dc-sos (bytes-byte 0) pad (bytes-of '(255 208 0 255 217))))))
+        (cat (jpg-std-hdr t) dri sof dc-sos (bytes-of '(0 255 208 0)) ac-sos ac-ent (bytes-of '(255 217))))
+      (cat (jpg-std-hdr nil) dri sof dc-sos (bytes-byte 0) pad (bytes-of '(255 208 0 255 217))))))
 
 ;; Builds a 32x8 baseline 4:2:2 DRI=1 JPEG (interleaved if multi?, else 3 separate 1-comp scans) with junk-n 0s before RST0.
 (def- build-base422-dri-junk ((junk-n i64) (multi? bool)) -> str
-  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (jpg-seg 196 (cat (bytes-of '(0 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (jpg-seg 196 (cat (bytes-of '(16 1)) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dri (jpg-seg 221 (u16be 1)))
+  (let* ((dri (jpg-seg 221 (u16be 1)))
          (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 32) (bytes-of '(3 1 33 0 2 17 0 3 17 0)))))
          (junk (bytes-from-tvec (u8-vec-make junk-n 0) 0 junk-n)))
     (if multi?
       (let ((sos (jpg-seg 218 (bytes-of '(3 1 0 2 0 3 0 0 63 0)))))
-        (cat (bytes-of '(255 216)) dqt dht-dc dht-ac dri sof sos (bytes-byte 0) junk (bytes-of '(255 208 0 255 217))))
+        (cat (jpg-std-hdr t) dri sof sos (bytes-byte 0) junk (bytes-of '(255 208 0 255 217))))
       (let ((s1 (jpg-seg 218 (bytes-of '(1 1 0 0 63 0))))
             (s2 (jpg-seg 218 (bytes-of '(1 2 0 0 63 0))))
             (s3 (jpg-seg 218 (bytes-of '(1 3 0 0 63 0)))))
-        (cat (bytes-of '(255 216)) dqt dht-dc dht-ac dri sof
-             s1 (bytes-byte 0) junk (bytes-of '(255 208 0 255 209 0 255 210 0))
+        (cat (jpg-std-hdr t) dri sof s1 (bytes-byte 0) junk (bytes-of '(255 208 0 255 209 0 255 210 0))
              s2 (bytes-of '(0 255 208 0)) s3 (bytes-of '(0 255 208 0 255 217)))))))
 
 ;; Seals Wave M1C 3-LLM audit findings: non-8 prog-r5 budget bypass (#1), marker-loop DRI bypass (#2), and DC 2B double-charge (#4).
@@ -1879,18 +1796,10 @@
     (check-work-err-one ac20-ff ac20-clean 4 lim 25000 500000 "audit1b 20ac-ff")
     (if (jcol/prog-idct-r5-hw-ok?)
       (progn
-        (match (jpg/jpeg-decode-prog-scaled-r5 dc42-ff 2 lim 25000)
-          ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "audit1a direct s2 work err, got: " e)))
-          ((res/Ok _) (error "FAIL: audit1a direct s2 @25000 must fail")))
-        (match (jpg/jpeg-decode-prog-scaled-r5 dc42-ff 4 lim 25000)
-          ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "audit1a direct s4 work err, got: " e)))
-          ((res/Ok _) (error "FAIL: audit1a direct s4 @25000 must fail")))
-        (match (jpg/jpeg-decode-prog-scaled-r5 ac20-ff 2 lim 25000)
-          ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "audit1b direct s2 work err, got: " e)))
-          ((res/Ok _) (error "FAIL: audit1b direct s2 @25000 must fail")))
-        (match (jpg/jpeg-decode-prog-scaled-r5 ac20-ff 4 lim 25000)
-          ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "audit1b direct s4 work err, got: " e)))
-          ((res/Ok _) (error "FAIL: audit1b direct s4 @25000 must fail"))))
+        (check-work-err (jpg/jpeg-decode-prog-scaled-r5 dc42-ff 2 lim 25000) "audit1a direct s2 @25000")
+        (check-work-err (jpg/jpeg-decode-prog-scaled-r5 dc42-ff 4 lim 25000) "audit1a direct s4 @25000")
+        (check-work-err (jpg/jpeg-decode-prog-scaled-r5 ac20-ff 2 lim 25000) "audit1b direct s2 @25000")
+        (check-work-err (jpg/jpeg-decode-prog-scaled-r5 ac20-ff 4 lim 25000) "audit1b direct s4 @25000"))
       0)
     ;; Finding #2a: prog 4:2:0 DRI=1 with 200k 0xFF or 0x00 before RST0 fails with work-budget error at scale 8 @5000.
     (check-work-err-one p420-dri-ff p420-dri-clean 8 lim 5000 500000 "audit2a p420-dri-ff")
@@ -1905,14 +1814,10 @@
       (check (and (fx= (img/image-byte-at (car pr-ok) 0) 158) (fx= (img/image-byte-at (car pr-ok) 1) 130)
                   (fx= (img/image-byte-at (car pr-ok) 2) 148) (fx= (img/image-byte-at (car pr-ok) 3) 128))
              "audit4 dcref-gray @5884 exact pixels"))
-    (match (jpg/jpeg-decode-prog-scaled-r5 jg0 8 lim 5883)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "audit4 dcref-gray @5883 work err, got: " e)))
-      ((res/Ok _) (error "FAIL: audit4 dcref-gray @5883 must fail")))
+    (check-work-err (jpg/jpeg-decode-prog-scaled-r5 jg0 8 lim 5883) "audit4 dcref-gray @5883")
     (let ((pr-sc (unwrap-ok (jth/jpeg-decode-scaled-work jg0 8 lim 6018) "audit4 dcref-gray scaled @6018")))
       (check (fx= (cdr pr-sc) 0) "audit4 dcref-gray scaled @6018 rem-work == 0"))
-    (match (jth/jpeg-decode-scaled-work jg0 8 lim 6017)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "audit4 dcref-gray scaled @6017 work err, got: " e)))
-      ((res/Ok _) (error "FAIL: audit4 dcref-gray scaled @6017 must fail"))))
+    (check-work-err (jth/jpeg-decode-scaled-work jg0 8 lim 6017) "audit4 dcref-gray scaled @6017"))
   0)
 
 ;; Fills a minimal 1-bit EOB AC Huffman table for bounded scanctx-end unit tests.
@@ -1944,35 +1849,31 @@
            (cat "try-base-fast must debit r5-direct-cost, not trailing MPF bytes: mpf=" (str u-mpf) " pad=" (str u-pad))))
   0)
 
-;; Checks strict rejection + lenient byte-exact parity across scales 1, 2, 4, 8 for a missing-EOI / trailing-marker variant.
+;; Checks strict rejection + lenient byte-exact parity at one scale for a missing-EOI / trailing-marker variant.
 (def- check-scaled-lenient-one ((full str) (variant str) (scale i64) (lim img/ImageLimits) (tag str)) -> i64 (!io)
   (let ((ref (unwrap-ok (jth/jpeg-decode-scaled full scale lim) (cat tag " ref"))))
-    (match (jth/jpeg-decode-scaled variant scale lim)
-      ((res/Ok _) (error (cat "FAIL: strict scaled must reject " tag)))
-      ((res/Err _) 0))
+    (check-err (jth/jpeg-decode-scaled variant scale lim) (cat "strict scaled " tag))
     (let ((got (unwrap-ok (jth/jpeg-decode-scaled-lenient variant scale lim) (cat tag " lenient"))))
-      (check (and (fx= (img/image-width got) (img/image-width ref))
-                  (fx= (img/image-height got) (img/image-height ref))
-                  (equal (img/image-bytes got) (img/image-bytes ref)))
-             (cat tag " lenient == ref pixels"))))
+      (check (and (fx= (img/image-width got) (img/image-width ref)) (fx= (img/image-height got) (img/image-height ref))
+                  (equal (img/image-bytes got) (img/image-bytes ref))) (cat tag " lenient == ref pixels"))))
+  0)
+
+;; Checks strict rejection + lenient parity across all four scales 1, 2, 4, and 8.
+(def- check-scaled-lenient-all4 ((full str) (variant str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+  (check-scaled-lenient-one full variant 1 lim (cat tag " s1"))
+  (check-scaled-lenient-one full variant 2 lim (cat tag " s2"))
+  (check-scaled-lenient-one full variant 4 lim (cat tag " s4"))
+  (check-scaled-lenient-one full variant 8 lim (cat tag " s8"))
   0)
 
 ;; Tests opt-in lenient missing-EOI / trailing-marker scaled decode across baseline (4:2:0, 4:4:4, gray) and progressive.
 (def- test-m1e-scaled-lenient-eoi () -> i64 (!io)
   (let* ((lim (img/image-default-limits))
-         (j420 (make-test-jpeg 32 32 3 'y420))
-         (j444 (make-test-jpeg 32 32 3 'y444))
-         (jgray (make-test-jpeg 32 32 1 'gray))
-         (j420-no (sub j420 0 (fx- (len j420) 2)))
-         (j444-no (sub j444 0 (fx- (len j444) 2)))
-         (jgray-no (sub jgray 0 (fx- (len jgray) 2)))
-         (mk42 (bytes-of '(255 66)))
-         (pad00 (bytes-of '(255 0 255 0)))
-         (tcom (bytes-of '(255 254 0 20))))
-    (check-scaled-lenient-one j420 j420-no 1 lim "b420-eof s1")
-    (check-scaled-lenient-one j420 j420-no 2 lim "b420-eof s2")
-    (check-scaled-lenient-one j420 j420-no 4 lim "b420-eof s4")
-    (check-scaled-lenient-one j420 j420-no 8 lim "b420-eof s8")
+         (j420 (make-test-jpeg 32 32 3 'y420)) (j444 (make-test-jpeg 32 32 3 'y444)) (jgray (make-test-jpeg 32 32 1 'gray))
+         (j420-no (sub j420 0 (fx- (len j420) 2))) (j444-no (sub j444 0 (fx- (len j444) 2))) (jgray-no (sub jgray 0 (fx- (len jgray) 2)))
+         (mk42 (bytes-of '(255 66))) (pad00 (bytes-of '(255 0 255 0))) (tcom (bytes-of '(255 254 0 20)))
+         (jp (fx-jpg-prog-420)) (jp-no (sub jp 0 (fx- (len jp) 2))))
+    (check-scaled-lenient-all4 j420 j420-no lim "b420-eof")
     (check-scaled-lenient-one j420 (cat j420-no mk42) 4 lim "b420-ff42 s4")
     (check-scaled-lenient-one j420 (cat j420-no pad00) 8 lim "b420-ff00 s8")
     (check-scaled-lenient-one j420 (cat j420-no tcom) 2 lim "b420-tcom s2")
@@ -1980,33 +1881,21 @@
     (check-scaled-lenient-one j444 (cat j444-no mk42) 8 lim "b444-ff42 s8")
     (check-scaled-lenient-one jgray jgray-no 4 lim "gray-eof s4")
     (check-scaled-lenient-one jgray (cat jgray-no mk42) 8 lim "gray-ff42 s8")
-    ;; Progressive 4:2:0 missing EOI & trailing 0xFF 0x42 at scales 1, 2, 4, 8
-    (let* ((jp (fx-jpg-prog-420))
-           (jp-no (sub jp 0 (fx- (len jp) 2))))
-      (check-scaled-lenient-one jp jp-no 1 lim "prog420-eof s1")
-      (check-scaled-lenient-one jp jp-no 2 lim "prog420-eof s2")
-      (check-scaled-lenient-one jp jp-no 4 lim "prog420-eof s4")
-      (check-scaled-lenient-one jp jp-no 8 lim "prog420-eof s8")
-      (check-scaled-lenient-one jp (cat jp-no mk42) 4 lim "prog420-ff42 s4")
-      (check-scaled-lenient-one jp (cat jp-no mk42) 8 lim "prog420-ff42 s8"))
+    (check-scaled-lenient-all4 jp jp-no lim "prog420-eof")
+    (check-scaled-lenient-one jp (cat jp-no mk42) 4 lim "prog420-ff42 s4")
+    (check-scaled-lenient-one jp (cat jp-no mk42) 8 lim "prog420-ff42 s8")
     ;; Genuinely truncated scan, duplicate SOI after scan, and tight work budget MUST STILL FAIL in lenient mode:
-    (match (jth/jpeg-decode-scaled-lenient (sub j420 0 (fx- (len j420) 20)) 4 lim)
-      ((res/Ok _) (error "FAIL: truncated scan must fail leniently"))
-      ((res/Err _) 0))
-    (match (jth/jpeg-decode-scaled-lenient (cat j420-no (bytes-of '(255 216))) 4 lim)
-      ((res/Ok _) (error "FAIL: duplicate SOI after scan must fail leniently"))
-      ((res/Err _) 0))
-    (match (jth/jpeg-decode-scaled-work-lenient j420-no 4 lim 16 t)
-      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat "lenient tiny budget: " e)))
-      ((res/Ok _) (error "FAIL: tiny work budget must fail leniently"))))
+    (check-err (jth/jpeg-decode-scaled-lenient (sub j420 0 (fx- (len j420) 20)) 4 lim) "truncated scan lenient")
+    (check-err (jth/jpeg-decode-scaled-lenient (cat j420-no (bytes-of '(255 216))) 4 lim) "duplicate SOI lenient")
+    (check-work-err (jth/jpeg-decode-scaled-work-lenient j420-no 4 lim 16 t) "lenient tiny budget"))
   0)
 
 ;; Asserts lenient scaled decode rejects variant at all scales 1, 2, 4, and 8.
 (def- check-scaled-lenient-err-all ((variant str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
-  (match (jth/jpeg-decode-scaled-lenient variant 1 lim) ((res/Ok _) (error (cat "FAIL: s1 must fail " tag))) ((res/Err _) 0))
-  (match (jth/jpeg-decode-scaled-lenient variant 2 lim) ((res/Ok _) (error (cat "FAIL: s2 must fail " tag))) ((res/Err _) 0))
-  (match (jth/jpeg-decode-scaled-lenient variant 4 lim) ((res/Ok _) (error (cat "FAIL: s4 must fail " tag))) ((res/Err _) 0))
-  (match (jth/jpeg-decode-scaled-lenient variant 8 lim) ((res/Ok _) (error (cat "FAIL: s8 must fail " tag))) ((res/Err _) 0))
+  (check-err (jth/jpeg-decode-scaled-lenient variant 1 lim) (cat "s1 " tag))
+  (check-err (jth/jpeg-decode-scaled-lenient variant 2 lim) (cat "s2 " tag))
+  (check-err (jth/jpeg-decode-scaled-lenient variant 4 lim) (cat "s4 " tag))
+  (check-err (jth/jpeg-decode-scaled-lenient variant 8 lim) (cat "s8 " tag))
   0)
 
 ;; Audit regressions: progressive completeness, R5 MPF trailer budget parity, 0xC8 & malformed post-scan tables, work debit.
