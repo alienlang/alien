@@ -168,20 +168,20 @@ fn xa_air_rt_w2p_lock_g_1() -> Val {
                             vec![sym("u>"), vec![sym("+"), sym("p"), 32768], sym("pend")],
                             vec![
                                 sym("let"),
-                                vec![vec![sym("slab_sz"), sym("i64"), 8388608]],
+                                vec![vec![sym("hp_i"), sym("i64"), 0], vec![sym("slab_sz"), sym("i64"), 8388608]],
                                 vec![
                                     sym("impl"),
                                     vec![sym("static"), vec![sym("progn")]],
                                     vec![
                                         sym("portable"),
                                         vec![
-                                            sym("if"),
+                                            sym("progn"),
+                                            vec![sym("set!"), sym("hp_i"), vec![sym("sym-addr"), "rt_perm_chunk_head"]],
                                             vec![
-                                                sym("=="),
-                                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_perm_chunk_head"]], 0],
-                                                0
-                                            ],
-                                            vec![sym("set!"), sym("slab_sz"), 65536]
+                                                sym("if"),
+                                                vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("hp_i")], 0], 0],
+                                                vec![sym("set!"), sym("slab_sz"), 65536]
+                                            ]
                                         ]
                                     ]
                                 ],
@@ -212,7 +212,7 @@ fn xa_air_rt_w2p_lock_g_1() -> Val {
                                             sym("portable"),
                                             vec![
                                                 sym("let"),
-                                                vec![vec![sym("hp_addr"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                                vec![vec![sym("hp_addr"), sym("ptr"), vec![sym("i64->ptr"), sym("hp_i")]]],
                                                 vec![
                                                     sym("$x3"),
                                                     vec![sym("i64->ptr"), sym("m")],
