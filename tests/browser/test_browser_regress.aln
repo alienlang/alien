@@ -4866,6 +4866,461 @@
                    "rx-replace-preserve-missing-group-refs" p)))
     p))
 
+;; Build a k-var CSS custom-property chain `--v0 -> ... -> --v{n-1}` terminating at tail.
+(def- mk-var-chain-map ((i i64) (n i64) (tail str) (acc (map str str))) -> (map str str)
+  (if (fx>= i n)
+    acc
+    (mk-var-chain-map (fx+ i 1) n tail
+      (put acc (cat "--v" (str i)) (if (fx= i (fx- n 1)) tail (cat "var(--v" (str (fx+ i 1)) ")"))))))
+
+;; Build a wide custom property `--hub` referencing n variables in its fallback, with `--w{n-1}` set to tail.
+(def- mk-wide-var-map ((i i64) (n i64) (tail str) (m (map str str)) (sb !strbuf)) -> (map str str)
+  (if (fx>= i n)
+    (put m "--hub" (cat "var(--ok, " (strbuf-to-str sb) ")"))
+    (mk-wide-var-map (fx+ i 1) n tail
+      (put m (cat "--w" (str i)) (if (fx= i (fx- n 1)) tail "1"))
+      (strbuf-push-str! (if (fx> i 0) (strbuf-push-byte! sb 32) sb) (cat "var(--w" (str i) ")")))))
+
+;; First WebBox fg-rgba whose text equals txt, or -1.
+(def- box-fg-by-text ((bs (vec we/WebBox)) (i i64) (n i64) (txt str)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((b (at bs i)))
+      (if (equal (we/webbox-text b) txt) (we/webbox-fg-rgba b) (box-fg-by-text bs (fx+ i 1) n txt)))))
+
+;; First WebBox x coordinate whose text equals txt, or -1.
+(def- box-x-by-text ((bs (vec we/WebBox)) (i i64) (n i64) (txt str)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((b (at bs i)))
+      (if (equal (we/webbox-text b) txt) (we/webbox-x b) (box-x-by-text bs (fx+ i 1) n txt)))))
+
+;; Regressions for standalone CSS var() cycle invalidation, binary keys, and form-feed string endings.
+(def- test-css-var-cycle-seals ((p0 i64)) -> i64 !io
+  (let* ((cv1 (map "--a" "var(--a, red)"))
+         (cv2 (map "--a" "var(--b, green)" "--b" "var(--a, blue)"))
+         (cv3 (map "--a" "var(--b, 1)" "--b" "var(--c, 2)" "--c" "var(--a, 3)"))
+         (cv4 (map "--a" "var(--ok, var(--a))" "--ok" "red" "--x" "var(--u, var(--y))" "--y" "var(--x, blue)"))
+         (cv5 (map "--a" "var(--b, green)" "--b" "var(--a, blue)" "--c" "var(--a, outer)" "--d" "var(--a)"))
+         (dag (map "--a" "var(--b) var(--c)" "--b" "var(--d)" "--c" "var(--d)" "--d" "10px"
+                   "--f" "var(--g, var(--h))" "--g" "var(--k)" "--h" "var(--k)" "--k" "4px"
+                   "--m" "var(--u1, var(--n, bad))" "--n" "var(--u2, cyan)" "--q" "\"var(--q)\""))
+         (base (put (put (map) "--ok" "green") "--a" "var(--ok, var(--v0))"))
+         (nc300 (mk-var-chain-map 0 300 "10px" base))
+         (cy300 (mk-var-chain-map 0 300 "var(--a)" base))
+         (w-nc (mk-wide-var-map 0 280 "1" (put (map) "--ok" "blue") (strbuf-new 2800)))
+         (w-cy (mk-wide-var-map 0 280 "var(--hub)" (put (map) "--ok" "blue") (strbuf-new 2800)))
+         (ff (bytes-byte 12))
+         (m-ff (map "--p" (cat "var(--q" ff ", X)") "--q" (cat "var(--p" ff ")")))
+         (s-ff (cat "'abc" ff " var(--a)"))
+         (m-xv (map "--c" "xvar(--d)" "--d" "var(--c)" "--a" "xvar(--a)"))
+         (s01 (bytes-byte 1))
+         (s00 (bytes-byte 0))
+         (kb1 (cat "--q" s01))
+         (kb2 (cat "--k:12:" s01 s00 ":end"))
+         (m-bin (put (put (map) kb1 (cat "var(" kb2 ")")) kb2 (cat "var(" kb1 ")")))
+         (p (check (and (equal (cssc/css-resolve-var "var(--a)" cv1) "")
+                        (equal (cssc/css-resolve-var "var(--a, green)" cv1) "green")
+                        (equal (cssc/css-resolve-var "var(--a)" cv2) "")
+                        (equal (cssc/css-resolve-var "var(--a, OUT)" cv2) "OUT")
+                        (equal (cssc/css-resolve-var "var(--b, OUT)" cv2) "OUT")
+                        (equal (cssc/css-resolve-var "var(--a)" cv3) "")
+                        (equal (cssc/css-resolve-var "var(--c, Q)" cv3) "Q")
+                        (equal (cssc/css-resolve-var "var(--a)" cv4) "")
+                        (equal (cssc/css-resolve-var "var(--x, OUT)" cv4) "OUT")
+                        (equal (cssc/css-resolve-var "var(--c)" cv5) "outer")
+                        (equal (cssc/css-resolve-var "var(--d, Z)" cv5) "Z")
+                        (equal (cssc/css-resolve-var "var(--a)" dag) "10px 10px")
+                        (equal (cssc/css-resolve-var "var(--f)" dag) "4px")
+                        (equal (cssc/css-resolve-var "var(--m)" dag) "cyan")
+                        (equal (cssc/css-resolve-var "var(--q)" dag) "\"var(--q)\"")
+                        (equal (cssc/css-resolve-var "var(--a)" nc300) "green")
+                        (equal (cssc/css-resolve-var "var(--a, FALLBACK)" cy300) "FALLBACK")
+                        (equal (cssc/css-resolve-var "var(--hub)" w-nc) "blue")
+                        (equal (cssc/css-resolve-var "var(--hub, WFB)" w-cy) "WFB")
+                        (equal (cssc/css-resolve-var "var(--p, OUT)" m-ff) "OUT")
+                        (fx= (w17/v17-css-string-end s-ff 1 (len s-ff) 39) 4)
+                        (equal (cssc/css-resolve-var-computed s-ff (map "--a" "ok")) (cat "'abc" ff " ok"))
+                        (equal (cssc/css-resolve-var "var(--d, OUT)" m-xv) "xvar(--d)")
+                        (equal (cssc/css-resolve-var (cat "var(" kb1 ", BIN)") m-bin) "BIN")
+                        (equal (cssc/css-resolve-var "var(--bc, ok)" (map "--bc" "1px var(--missing)")) "ok"))
+                   "css-var-standalone-cycles-ff-ident-binary" p0)))
+    p))
+
+;; Build n legacy custom-property definitions (`use? = nil`) or `color:var(--p<i>);` uses (`use? = t`).
+(def- mk-legacy-props-css ((i i64) (n i64) (use? bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (mk-legacy-props-css (fx+ i 1) n use?
+      (strbuf-push-str! sb (if use? (cat "color:var(--p" (str i) ");") (cat "--p" (str i) ":#00aa00;"))))))
+
+;; Regressions for W3C CSS Custom Properties Level 1 computed-value inheritance, cycle isolation, keywords & legacy parser.
+(def- test-css-var-computed-inheritance-seals ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (ff (bytes-byte 12))
+         (h-w3c (cat "<!doctype html><style>"
+                     ":root{--a:#00aa00;--b:var(--a);--c:var(--d);--x:var(--y,#f00);--y:var(--x);--ok:#f00;--fc:var(--ok,var(--fc));"
+                     "--q:'var(--a)';--p:#f00;--k1:#00aa00;--k2:#f00;--imp-base:#00aa00;--sa:#f00;--sb:#f00;--emp: ;"
+                     "--gv:var;--gar:(--gcols);--gcols:200px 200px}"
+                     ".ch{--a:#f00;color:var(--b)}"
+                     ".ch2{--a:#00aa00;color:var(--a)}"
+                     ".brk{--y:#f00;color:var(--x,#00aa00)}"
+                     ".brk2{--y:#00aa00;color:var(--y,#f00)}"
+                     ".und{--d:var(--c);color:var(--c,#00aa00)}"
+                     ".sc{--sa:var(--sa,#00f);color:var(--sa,#00aa00)}"
+                     ".sc2{--sb:var(--emp,#00f) var(--sb);color:var(--sb,#00aa00)}"
+                     ".mc{--a:var(--b,#f00);--b:var(--a,#00f);color:var(--a,#00aa00)}"
+                     ".fc{color:var(--fc,#00aa00)}"
+                     ".kw-i{--p:initial;color:var(--p,#00aa00)}"
+                     ".kw-h{--k1:inherit;color:var(--k1,#f00)}"
+                     ".kw-u{--k1:unset;color:var(--k1,#f00)}"
+                     ".dup1{--z:var(--z);--z:#00aa00;color:var(--z,#f00)}"
+                     ".dup2{--z:#f00;--z:var(--z);color:var(--z,#00aa00)}"
+                     ".fwd{--f1:var(--f2);--f2:#00aa00;color:var(--f1,#f00)}"
+                     ".badc{--bc:1px var(--missing);color:var(--bc,#00aa00)}"
+                     ".ff{--p1:var(--q1" ff ",#f00);--q1:var(--p1" ff ");color:var(--p1,#00aa00)}"
+                     ".imp{--q:40px !important}"
+                     ".gtp{display:grid;grid-template-columns:var(--gv)var(--gar)}"
+                     "</style>"
+                     "<p class='ch'>CH</p><p class='ch2'>CH2</p><p class='brk'>BRK</p><p class='brk2'>BRK2</p>"
+                     "<p class='und'>UND</p><p class='sc'>SC</p><p class='sc2'>SC2</p>"
+                     "<div class='mc'><p style='color:var(--a,#00aa00)'>MC</p></div>"
+                     "<p class='fc'>FC</p><p class='kw-i'>KWI</p><p class='kw-h'>KWH</p><p class='kw-u'>KWU</p>"
+                     "<p class='dup1'>D1</p><p class='dup2'>D2</p><p class='fwd'>FWD</p><p class='badc'>BC</p><p class='ff'>FF</p>"
+                     "<p class='imp' style='--q:10px;position:fixed;left:var(--q);color:var(--imp-base)'>IMP</p>"
+                     "<p style='--ix:120px;position:fixed;left:var(--ix)'>INLX</p>"
+                     "<div class='gtp'><p>GA</p><p>GB</p></div>"
+                     "<div style='display:grid;grid-template-columns:var(--gv)var(--gar)'><p>GIA</p><p>GIB</p></div>"))
+         (pg (we/web-load-page "https://w3c.test/" h-w3c 800 600 nil nil nil nil nil nil nil lims))
+         (bs (we/webpage-boxes pg))
+         (n (len bs))
+         (g 11141375)
+         (p (check (and (fx= (box-fg-by-text bs 0 n "CH") g)
+                        (fx= (box-fg-by-text bs 0 n "CH2") g)
+                        (fx= (box-fg-by-text bs 0 n "BRK") g)
+                        (fx= (box-fg-by-text bs 0 n "BRK2") g)
+                        (fx= (box-fg-by-text bs 0 n "UND") g)
+                        (fx= (box-fg-by-text bs 0 n "SC") g)
+                        (fx= (box-fg-by-text bs 0 n "SC2") g)
+                        (fx= (box-fg-by-text bs 0 n "MC") g)
+                        (fx= (box-fg-by-text bs 0 n "FC") g)
+                        (fx= (box-fg-by-text bs 0 n "KWI") g)
+                        (fx= (box-fg-by-text bs 0 n "KWH") g)
+                        (fx= (box-fg-by-text bs 0 n "KWU") g)
+                        (fx= (box-fg-by-text bs 0 n "D1") g)
+                        (fx= (box-fg-by-text bs 0 n "D2") g)
+                        (fx= (box-fg-by-text bs 0 n "FWD") g)
+                        (fx= (box-fg-by-text bs 0 n "BC") g)
+                        (fx= (box-fg-by-text bs 0 n "FF") g)
+                        (fx= (box-x-by-text bs 0 n "IMP") 40)
+                        (fx= (box-fg-by-text bs 0 n "IMP") g)
+                        (fx= (box-x-by-text bs 0 n "INLX") 120)
+                        (fx= (box-x-by-text bs 0 n "GA") (box-x-by-text bs 0 n "GB"))
+                        (fx= (box-x-by-text bs 0 n "GIA") (box-x-by-text bs 0 n "GIB")))
+                   "css-var-w3c-computed-value-inheritance" p0))
+         ;; Direct v11-apply-extra-style inline-var & k=1 self-ref continuation seals (kills M17, M18, M19).
+         (st-ex (sty-vars-set (ws/root-style nil) (map "--x" "77px" "--z" "9" "--cols" "120px 180px")))
+         (nd-ex (lh/make-legacynode "div" (map "style" "left:var(--x);z-index:var(--z);grid-template-columns:var(--cols)") "" nil -1))
+         (ex-r (cdr (wgt/v11-apply-extra-style st-ex nd-ex 800)))
+         (m-self (cssc/css-apply-custom-props (map "--sa" "#f00" "--ok" "")
+                   (list (cssc/make-cssdecl "--sa" "var(--ok, #00f) var(--sa)" nil))))
+         (p (check (and (fx= (wgt/v11extra-fixed-left ex-r) 77)
+                        (fx= (wgt/v11extra-z-index ex-r) 9)
+                        (equal (wgt/v11extra-grid-tpl ex-r) "120px 180px")
+                        (not (has m-self "--sa"))
+                        (equal (cssc/css-resolve-var-computed "var(--sa, #00aa00)" m-self) "#00aa00"))
+                   "css-var-extra-style-and-self-ref-after-fallback" p))
+         ;; Quoted literal `'var(--a)'`, token-pasted `var(--a)`, and empty valid `--e: ;` vs invalid `--inv: var(--missing)`.
+         (p0v (cssc/css-apply-custom-props (map)
+                (list (cssc/make-cssdecl "--a" "#0a0" nil) (cssc/make-cssdecl "--q" "'var(--a)'" nil)
+                      (cssc/make-cssdecl "--pv" "var" nil) (cssc/make-cssdecl "--tp" "var(--pv)(--a)" nil)
+                      (cssc/make-cssdecl "--e" "" nil) (cssc/make-cssdecl "--inv" "var(--missing)" nil))))
+         (c0v (cssc/css-apply-custom-props p0v
+                (list (cssc/make-cssdecl "--a" "#f00" nil) (cssc/make-cssdecl "--r" "var(--q)" nil)
+                      (cssc/make-cssdecl "--rt" "var(--tp)" nil))))
+         (p (check (and (equal (cssc/css-resolve-var-computed "var(--r)" c0v) "'var(--a)'")
+                        (equal (cssc/css-resolve-var-computed "var(--rt)" c0v) "var(--a)")
+                        (equal (cssc/css-resolve-var-computed "var(--e, fb)" c0v) "")
+                        (equal (cssc/css-resolve-var-computed "var(--inv, fb)" c0v) "fb")
+                        (equal (cssc/css-resolve-var-computed "var(--undef, )" c0v) ""))
+                   "css-var-quoted-empty-and-invalid-computed" p))
+         ;; Legacy css_parse linear timing & exact color on 2000+2000 and 50 x (1000+1000).
+         (sh-2k (match (css/css-parse-stylesheet
+                         (cat "p{" (mk-legacy-props-css 0 2000 nil (strbuf-new 36000))
+                              (mk-legacy-props-css 0 2000 t (strbuf-new 36000)) "}")
+                         800 nil lims)
+                  ((res/Ok s) s) ((res/Err e) (error e))))
+         (st-2k (match (css/css-resolve-style-for-elem sh-2k "p" "" nil nil lims)
+                  ((res/Ok r) (car r)) ((res/Err e) (error e))))
+         (h-leg (cat "<!doctype html><style>p{" (mk-legacy-props-css 0 1000 nil (strbuf-new 18000))
+                     (mk-legacy-props-css 0 1000 t (strbuf-new 18000)) "}</style>"
+                     (str-rep-go "<p>L</p>" 50 (strbuf-new 512))))
+         (ld-leg (match (lh/legacy-parse-html h-leg lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (p (check (and (fx= (ast/computedstyle-fg-rgba st-2k) g)
+                        (res/ok-p (lh/legacy-lower-to-aml-doc ld-leg 800 nil lims)))
+                   "css-var-legacy-parse-linear" p)))
+    p))
+
+;; Build n flat design tokens `--t0:#00aa00;--t1:var(--t0);...`.
+(def- mk-flat-toks-css ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-flat-toks-css (fx+ i 1) n
+      (strbuf-push-str! sb (if (fx= i 0) "--t0:#00aa00;" (cat "--t" (str i) ":var(--t0);"))))))
+
+;; Build n linear chain tokens `--t0:#00aa00;--t1:var(--t0);...;--t{n-1}:var(--t{n-2});`.
+(def- mk-chain-toks-css ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-chain-toks-css (fx+ i 1) n
+      (strbuf-push-str! sb (if (fx= i 0) "--t0:#00aa00;" (cat "--t" (str i) ":var(--t" (str (fx- i 1)) ");"))))))
+
+;; Build n realistic `<button>` elements with 1 custom-property override and 8 `var()` consumers.
+(def- mk-btn-html ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-btn-html (fx+ i 1) n
+      (strbuf-push-str! sb
+        (cat "<button style=\"--b:var(--t" (str (fxmod i 1999))
+             ");color:var(--b);background:var(--t1);border-color:var(--t2);padding:var(--p,4px);margin:var(--m,2px);font-size:var(--f,14px);width:var(--w,80px);height:var(--h,32px)\">B</button>")))))
+
+;; Build n `<div>` elements with 1 override and 8 `<span>` children.
+(def- mk-flat-div-html ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-flat-div-html (fx+ i 1) n
+      (strbuf-push-str! sb
+        (cat "<div style=\"--d:var(--t" (str (fxmod i 7999))
+             ")\"><span style=\"color:var(--d)\">a</span><span style=\"color:var(--d)\">b</span>"
+             "<span style=\"color:var(--d)\">c</span><span style=\"color:var(--d)\">d</span>"
+             "<span style=\"color:var(--d)\">e</span><span style=\"color:var(--d)\">f</span>"
+             "<span style=\"color:var(--d)\">g</span><span style=\"color:var(--d)\">h</span></div>")))))
+
+;; Build a 2*n-rung 2-ref cross-chain fallback ladder `--x0/#00aa00; --x_i:var(--x_{i-1},var(--y_{i-1})); ...`.
+(def- mk-2ref-ladder-css ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-2ref-ladder-css (fx+ i 1) n
+      (strbuf-push-str! sb
+        (if (fx= i 0) "--x0:#00aa00;--y0:#00aa00;"
+          (cat "--x" (str i) ":var(--x" (str (fx- i 1)) ",var(--y" (str (fx- i 1)) "));"
+               "--y" (str i) ":var(--y" (str (fx- i 1)) ",var(--x" (str (fx- i 1)) "));"))))))
+
+;; Adversarial scale regressions: 2k-tok x 1k buttons, 8k-tok x 800x8 divs, 16k ladder x 3200 sibs, and 8k-chain C/D/E/F.
+(def- test-css-var-scale-perf-seals ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (g 11141375)
+         (h-btn (cat "<!doctype html><style>:root{" (mk-flat-toks-css 0 2000 (strbuf-new 65536)) "}</style>"
+                     (mk-btn-html 0 1000 (strbuf-new 262144))))
+         (pg-btn (we/web-load-page "https://btn.test/" h-btn 800 600 nil nil nil nil nil nil nil lims))
+         (bb (we/webpage-boxes pg-btn))
+         (h-flt (cat "<!doctype html><style>:root{" (mk-flat-toks-css 0 8000 (strbuf-new 200000)) "}</style>"
+                     (mk-flat-div-html 0 800 (strbuf-new 262144))))
+         (pg-flt (we/web-load-page "https://flt.test/" h-flt 800 600 nil nil nil nil nil nil nil lims))
+         (bf (we/webpage-boxes pg-flt))
+         (h-lad (cat "<!doctype html><style>:root{" (mk-2ref-ladder-css 0 8000 (strbuf-new 600000)) "}</style>"
+                     (str-rep-go "<p style=\"--x0:var(--x7999);color:var(--x7999)\">S</p>" 3200 (strbuf-new 200000))))
+         (pg-lad (we/web-load-page "https://lad.test/" h-lad 800 600 nil nil nil nil nil nil nil lims))
+         (bl (we/webpage-boxes pg-lad))
+         (c8k (mk-chain-toks-css 0 8000 (strbuf-new 200000)))
+         (pg-c (we/web-load-page "https://cc.test/"
+                 (cat "<!doctype html><style>:root{" c8k "}</style>"
+                      (str-rep-go "<p style=\"--t0:var(--t7999);color:var(--t0,#f00)\">C</p>" 800 (strbuf-new 56000)))
+                 800 600 nil nil nil nil nil nil nil lims))
+         (pg-d (we/web-load-page "https://cd.test/"
+                 (cat "<!doctype html><style>:root{" c8k "}</style>"
+                      (str-rep-go "<p style=\"--a:var(--b);--b:var(--a);color:var(--a,#00aa00)\">D</p>" 800 (strbuf-new 64000)))
+                 800 600 nil nil nil nil nil nil nil lims))
+         (pg-e (we/web-load-page "https://ce.test/"
+                 (cat "<!doctype html><style>:root{" c8k "}</style>"
+                      (str-rep-go "<p style=\"--t4000:#f00;color:var(--t7999)\">E</p>" 800 (strbuf-new 52000)))
+                 800 600 nil nil nil nil nil nil nil lims))
+         (pg-f (we/web-load-page "https://cf.test/"
+                 (cat "<!doctype html><style>:root{" c8k "}</style>"
+                      (str-rep-go "<p style=\"--x:var(--t7999);color:var(--x)\">F</p>" 800 (strbuf-new 52000)))
+                 800 600 nil nil nil nil nil nil nil lims))
+         (bc (we/webpage-boxes pg-c)) (bd (we/webpage-boxes pg-d))
+         (be (we/webpage-boxes pg-e)) (bf2 (we/webpage-boxes pg-f))
+         (p (check (and (fx>= (len bb) 1000) (fx= (box-fg-by-text bb 0 (len bb) "B") g)
+                        (fx>= (len bf) 800)
+                        (fx>= (len bl) 3200) (fx= (box-fg-by-text bl 0 (len bl) "S") g)
+                        (fx>= (len bc) 800) (fx= (box-fg-by-text bc 0 (len bc) "C") g)
+                        (fx>= (len bd) 800) (fx= (box-fg-by-text bd 0 (len bd) "D") g)
+                        (fx>= (len be) 800) (fx= (box-fg-by-text be 0 (len be) "E") g)
+                        (fx>= (len bf2) 800) (fx= (box-fg-by-text bf2 0 (len bf2) "F") g))
+                   "css-var-scale-button-flat-ladder-cdef" p0)))
+    p))
+
+;; Build n amplification custom properties `--c<i>:var(--b0) var(--b0) var(--b0) var(--b0);`.
+(def- mk-amp-vars-css ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-amp-vars-css (fx+ i 1) n
+      (strbuf-push-str! sb (cat "--c" (str i) ":var(--b0) var(--b0) var(--b0) var(--b0);")))))
+
+;; Build n `<p style="--id:<i>">S</p>` elements with distinct inline custom properties.
+(def- mk-distinct-p-html ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-distinct-p-html (fx+ i 1) n
+      (strbuf-push-str! sb (cat "<p style=\"--id:" (str i) "\">S</p>")))))
+
+;; Regression for custom-property byte budget, sibling style-sharing, distinct-override cap, and O(1) grid templates.
+(def- test-css-var-budget-and-grid-seals ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (g 11141375)
+         (b4k (str-rep-go "a" 4000 (strbuf-new 4096)))
+         (h-amp (cat "<!doctype html><style>p{--b0:" b4k ";" (mk-amp-vars-css 0 200 (strbuf-new 10000))
+                     "--ok:#00aa00;color:var(--ok)}</style>" (str-rep-go "<p>S</p>" 200 (strbuf-new 2048))))
+         (pg-amp (we/web-load-page "https://amp.test/" h-amp 800 600 nil nil nil nil nil nil nil lims))
+         (ba (we/webpage-boxes pg-amp))
+         (h-dist (cat "<!doctype html><style>p{--b0:" b4k ";" (mk-amp-vars-css 0 100 (strbuf-new 5000))
+                      "--ok:#00aa00;color:var(--ok)}</style>" (mk-distinct-p-html 0 200 (strbuf-new 6000))))
+         (pg-dist (we/web-load-page "https://dist.test/" h-dist 800 600 nil nil nil nil nil nil nil lims))
+         (bd (we/webpage-boxes pg-dist))
+         (h-grd (cat "<!doctype html><style>:root{--gv:var;--gar:(--cols);--cols:200px 200px;"
+                     (mk-flat-toks-css 0 1000 (strbuf-new 24000))
+                     "}.g{display:grid;grid-template-columns:var(--gv)var(--gar)}</style>"
+                     (str-rep-go "<div class='g'><p>A</p><p>B</p></div>" 100 (strbuf-new 4096))))
+         (pg-grd (we/web-load-page "https://grd.test/" h-grd 800 600 nil nil nil nil nil nil nil lims))
+         (bg (we/webpage-boxes pg-grd))
+         (p (check (and (fx>= (len ba) 200) (fx= (box-fg-by-text ba 0 (len ba) "S") g)
+                        (fx>= (len bd) 200) (fx= (box-fg-by-text bd 0 (len bd) "S") g)
+                        (fx>= (len bg) 200)
+                        (fx= (box-x-by-text bg 0 (len bg) "A") (box-x-by-text bg 0 (len bg) "B")))
+                   "css-var-budget-sharing-distinct-and-grid-o1" p0)))
+    p))
+
+;; Build n amplification CssDecl entries `--c<i>: var(--b) var(--b)` (reversed).
+(def- mk-amp-decls ((i i64) (n i64) (acc (list cssc/CssDecl))) -> (list cssc/CssDecl)
+  (if (fx>= i n) acc
+    (mk-amp-decls (fx+ i 1) n (cons (cssc/make-cssdecl (cat "--c" (str i)) "var(--b) var(--b)" nil) acc))))
+
+;; Count how many `--c0..--c{n-1}` keys survived in map m.
+(def- count-kept-c ((m (map str str)) (i i64) (n i64) (k i64)) -> i64
+  (if (fx>= i n) k (count-kept-c m (fx+ i 1) n (if (has m (cat "--c" (str i))) (fx+ k 1) k))))
+
+;; Build n distinct `.c<i>{--z<i>:1}` rules or `<p class="c<i>">L</p>` nodes for legacy cascade pins.
+(def- mk-leg-distinct ((i i64) (n i64) (html? bool) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-leg-distinct (fx+ i 1) n html?
+      (strbuf-push-str! sb (if html? (cat "<p class=\"c" (str i) "\">L</p>") (cat ".c" (str i) "{--z" (str i) ":1}"))))))
+
+;; Regression pins for sibling inline-key isolation, invalid-var parent drop (k=1 and k>=2), !important inline order,
+;; uppercase CSS-wide keywords, element/ordinary-prop byte budgets, DOM-size scaling, bounded var() scan, and legacy speed.
+(def- test-css-var-cascade-budget-and-legacy-pins ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (g 11141375)
+         (red 2852126975)
+         (h (cat "<!doctype html><style>:root{--tok:1}.par{--a:#aa0000;--k1:#00aa00;--k2:#aa0000}"
+                 ".ch{--a:var(--missing);--b:var(--a,#00aa00);color:var(--b)}"
+                 ".ch1{--a:var(--missing);color:var(--a,#00aa00)}"
+                 ".imp2{color:#aa0000 !important}"
+                 ".kwu{--k1:INHERIT;color:var(--k1,#f00)}.kwi{--k2:INITIAL;color:var(--k2,#00aa00)}</style>"
+                 "<div><p style=\"--c:#00aa00;color:var(--c)\">X1</p>"
+                 "<p style=\"--c:#aa0000;color:var(--c)\">X2</p>"
+                 "<p style=\"--c:#00aa00;color:var(--c)\">X3</p></div>"
+                 "<div class=\"par\"><p class=\"ch\">M17</p><p class=\"ch1\">M18</p>"
+                 "<p class=\"imp2\" style=\"color:#00aa00 !important\">C2</p>"
+                 "<p class=\"kwu\">M13</p><p class=\"kwi\">M13I</p></div>"))
+         (bs (we/webpage-boxes (we/web-load-page "https://pin.test/" h 800 600 nil nil nil nil nil nil nil lims)))
+         (n (len bs))
+         (b4k (str-rep-go "a" 4000 (strbuf-new 4096)))
+         (m-bud (cssc/css-apply-custom-props-b (map "--b" b4k) (reverse (mk-amp-decls 0 10 nil)) 10000))
+         (h-ord (cat "<!doctype html><style>:root{--b0:" b4k "}p{grid-template-areas:var(--b0) var(--b0) var(--b0) var(--b0);"
+                     "box-shadow:var(--b0) var(--b0) var(--b0) var(--b0);object-fit:var(--b0) var(--b0) var(--b0) var(--b0);"
+                     "color:#00aa00}</style>" (str-rep-go "<p>O</p>" 200 (strbuf-new 2048))))
+         (bo (we/webpage-boxes (we/web-load-page "https://ord.test/" h-ord 800 600 nil nil nil nil nil nil nil lims)))
+         (vd (str-rep-go "var(--a) " 250 (strbuf-new 2500)))
+         (vdr (cssc/css-resolve-var-computed vd (map "--a" "1px")))
+         (hl (cat "<!doctype html><style>p{" (mk-legacy-props-css 0 1000 nil (strbuf-new 20000))
+                  (mk-legacy-props-css 0 1000 t (strbuf-new 20000)) "}"
+                  (mk-leg-distinct 0 400 nil (strbuf-new 8000)) "</style>"
+                  (mk-leg-distinct 0 400 t (strbuf-new 12000))))
+         (t0 (sys-time-ns))
+         (ld (match (lh/legacy-parse-html hl lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (ok-leg (res/ok-p (lh/legacy-lower-to-aml-doc ld 800 nil lims)))
+         (leg-ms (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (fx= (box-fg-by-text bs 0 n "X1") g)
+                        (fx= (box-fg-by-text bs 0 n "X2") red)
+                        (fx= (box-fg-by-text bs 0 n "X3") g)
+                        (fx= (box-fg-by-text bs 0 n "M17") g)
+                        (fx= (box-fg-by-text bs 0 n "M18") g)
+                        (fx= (box-fg-by-text bs 0 n "C2") g)
+                        (fx= (box-fg-by-text bs 0 n "M13") g)
+                        (fx= (box-fg-by-text bs 0 n "M13I") g)
+                        (fx<= (count-kept-c m-bud 0 10 0) 1)
+                        (equal (w17/v17-css-resolve-var-computed-b "var(--b) var(--b)" (map "--b" b4k) 256) "")
+                        (equal (w17/v17-css-resolve-var-computed-b "var(--s) var(--s)" (map "--s" "1px") 256) "1px 1px")
+                        (fx= (len bo) 200)
+                        (fx= (box-fg-by-text bo 0 (len bo) "O") g)
+                        (fx= (w17/v17-elem-var-budget 2 100000) 256)
+                        (fx= (w17/v17-elem-var-budget 2 128) 32768)
+                        (fx= (w17/v17-elem-var-budget 1 100000) 65536)
+                        (fx= (len vdr) 999)
+                        (equal (cssc/css-resolve-var-computed "var(--u, red) var(--a)" (map "--a" "ok")) "red ok")
+                        ok-leg
+                        (< leg-ms 2500))
+                   "css-var-cascade-budget-and-legacy-pins" p0)))
+    p))
+
+;; First WebBox font-px whose text equals txt, or -1.
+(def- box-font-by-text ((bs (vec we/WebBox)) (i i64) (n i64) (txt str)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((b (at bs i)))
+      (if (equal (we/webbox-text b) txt) (we/webbox-font-px b) (box-font-by-text bs (fx+ i 1) n txt)))))
+
+;; Build a depth-nested `var(--u,...var(--u,tail)...)` fallback chain.
+(def- mk-nested-var-fb ((depth i64) (tail str)) -> str
+  (cat (str-rep-go "var(--u," depth (strbuf-new (fx* depth 8))) tail
+       (str-rep-go ")" depth (strbuf-new depth))))
+
+;; Regressions for O(N) nested var() edge extraction, deep fallback cycles, quoted/unbalanced var(),
+;; display:contents sibling cache isolation, dir=rtl sibling cache exclusion, and phase-1 font var() budget cap.
+(def- test-css-var-nested-scan-and-cache-pins ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (g 11141375)
+         (red 2852126975)
+         (v4k (mk-nested-var-fb 4000 "#00aa00"))
+         (h-nest (cat "<!doctype html><style>p{--a:" v4k ";color:var(--a,#00aa00)}</style>"
+                      (str-rep-go "<div><p>N</p></div>" 20 (strbuf-new 512))))
+         (t0 (sys-time-ns))
+         (bn (we/webpage-boxes (we/web-load-page "https://nest.test/" h-nest 800 600 nil nil nil nil nil nil nil lims)))
+         (nest-ms (/ (- (sys-time-ns) t0) 1000000))
+         (d12-a (mk-nested-var-fb 12 "var(--a)"))
+         (d12-b (mk-nested-var-fb 12 "var(--b)"))
+         (h-sem (cat "<!doctype html><style>"
+                     ".dc1{--ok:#aa0000;--a:var(--ok," d12-a ");color:var(--a,#00aa00)}"
+                     ".dc2{--a:" d12-b ";--b:var(--a);color:var(--a,#00aa00)}"
+                     ".dq{--ok:#00aa00;--a:var(--ok,\"var(--a)\");--b:var(--ok,'var(--b)');color:var(--a,#aa0000)}"
+                     ".y{--d:var(--c,#00aa00);color:var(--d)}"
+                     ".x{--c:1;display:flex}</style>"
+                     "<p class=dc1>DC1</p><p class=dc2>DC2</p><p class=dq>DQ</p>"
+                     "<p class=y>CA</p><section style=\"display:contents;--c:#aa0000\"><p class=y>CB</p></section><p class=y>CC</p>"
+                     "<div class=x><span>L1</span><span>L2</span></div><div class=x dir=rtl><span>R1</span><span>R2</span></div>"
+                     "<div class=x dir=rtl><span>R3</span><span>R4</span></div><div class=x><span>L3</span><span>L4</span></div>"))
+         (bs (we/webpage-boxes (we/web-load-page "https://sem.test/" h-sem 800 600 nil nil nil nil nil nil nil lims)))
+         (ns (len bs))
+         (cyc-q (w17/v17-css-var-cycles (map "--a" "\"var(--a)\"" "--b" "'var(--b)'" "--c" "var(--ok, var(--c)")))
+         (cyc-d (w17/v17-css-var-cycles (map "--ok" "#aa0000" "--a" (cat "var(--ok," d12-a ")"))))
+         (pad (str-rep-go "a" 3995 (strbuf-new 4096)))
+         (h-fp (cat "<!doctype html><style>:root{--b0:40px " pad "}p{font:var(--b0) var(--b0) var(--b0) var(--b0)}</style>"
+                    (str-rep-go "<p>FP</p>" 200 (strbuf-new 2048))))
+         (bf (we/webpage-boxes (we/web-load-page "https://fp.test/" h-fp 800 600 nil nil nil nil nil nil nil lims)))
+         (p (check (and (fx= (len bn) 20)
+                        (fx= (box-fg-by-text bn 0 (len bn) "N") g)
+                        (< nest-ms 800)
+                        (fx= (box-fg-by-text bs 0 ns "DC1") g)
+                        (fx= (box-fg-by-text bs 0 ns "DC2") g)
+                        (fx= (box-fg-by-text bs 0 ns "DQ") g)
+                        (not (has cyc-q "--a")) (not (has cyc-q "--b")) (not (has cyc-q "--c"))
+                        (has cyc-d "--a")
+                        (fx= (box-fg-by-text bs 0 ns "CA") g)
+                        (fx= (box-fg-by-text bs 0 ns "CB") red)
+                        (fx= (box-fg-by-text bs 0 ns "CC") g)
+                        (fx< (box-x-by-text bs 0 ns "L1") (box-x-by-text bs 0 ns "L2"))
+                        (fx> (box-x-by-text bs 0 ns "R1") (box-x-by-text bs 0 ns "R2"))
+                        (fx> (box-x-by-text bs 0 ns "R3") (box-x-by-text bs 0 ns "R4"))
+                        (fx< (box-x-by-text bs 0 ns "L3") (box-x-by-text bs 0 ns "L4"))
+                        (fx= (len bf) 200)
+                        (fx= (box-font-by-text bf 0 (len bf) "FP") 16))
+                   "css-var-nested-scan-and-cache-pins" p0)))
+    p))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -4889,7 +5344,7 @@
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
          (p23 (test-css-sel-grid-fx-canvas-seals (test-js-num-math-parse-seals (test-cors-cache-chunk-rx-session-seals (test-quirks-paint-budget-patch-seals (test-paint-glyph-rich-bridge-seals (test-aml-dom-grid-audio-seals (test-es6-for-of-and-forged-struct-seals (test-linear-vec-and-a11y-o1-stack-seals (test-js-media-dos-and-wasm-stack-seals (test-deep-wasm-stack-and-i61-seals (test-css-nest-url-mq4-grid-seals (test-webkit-parity-swarm (test-r730-browser-seals (test-r677-browser-seals (test-r627-browser-seals (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))))))))))))))))))
-         (p24 (test-v15-pad-qsa-and-rx-ranges (test-js-vm-coercion-and-cmp (test-v15-url-port-dotseg-and-ipv6 (test-es6-desugar-ternary-crlf-and-params (test-sel-root-compound-and-grid-span (test-parseint-radix-and-toint32 (test-js-regex-ws-escape-pins p23)))))))))
+         (p24 (test-css-var-nested-scan-and-cache-pins (test-css-var-cascade-budget-and-legacy-pins (test-css-var-budget-and-grid-seals (test-css-var-scale-perf-seals (test-css-var-computed-inheritance-seals (test-css-var-cycle-seals (test-v15-pad-qsa-and-rx-ranges (test-js-vm-coercion-and-cmp (test-v15-url-port-dotseg-and-ipv6 (test-es6-desugar-ternary-crlf-and-params (test-sel-root-compound-and-grid-span (test-parseint-radix-and-toint32 (test-js-regex-ws-escape-pins p23)))))))))))))))
     (if (< p24 0)
       (error "FAIL: test_browser_regress failed")
       (progn (print (cat "[PASS] test_browser_regress: " (str p24) "/" (str p24) " regression checks PASSED\n")) 0))))

@@ -8,9 +8,11 @@
           CssSheet make-csssheet csssheet-p csssheet-rules csssheet-urls-found csssheet-index
           css-parse-stylesheet css-parse-stylesheet-forgiving css-parse-inline-decls css-parse-decls-fast css-specificity-of
           css-color-rgba css-rgb-rgba css-hsl-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var
+          css-resolve-var-computed css-has-custom-decl? css-apply-custom-props-b css-apply-custom-props
           css-rule-bucket-key css-index-rules css-cascade-decls-for-elem
           css-selector-matches-elem? css-ws? css-strip-comments css-trim-l css-trim-r css-trim css-side-idx
           css-milli css-opacity-q8 css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls
+          css-flatten-rules-decls css-rules-vkey
           css-elem-candidates css-collect-matched-rules)
 
   (import result :as res)
@@ -55,22 +57,10 @@
   ;; True for a newline byte (LF, CR or FF): it ends a CSS string and cannot be escaped outside one.
   (def- nl-byte? ((b i64)) -> bool (or (fx= b 10) (fx= b 12) (fx= b 13)))
 
-  ;; Index of the quote q closing the CSS string that opens at i - 1, or of the newline or end of input that ends it
-  ;; as a bad string (CSS Syntax 3: a backslash escapes the next byte and backslash + CRLF is one escaped newline).
-  (def- css-string-end ((s str) (i i64) (n i64) (q i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte s i) q) i)
-      ((nl-byte? (byte s i)) i)
-      ((and (fx= (byte s i) 92) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10))
-       (css-string-end s (fx+ i 3) n q))
-      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (css-string-end s (fx+ i 2) n q))
-      (t (css-string-end s (fx+ i 1) n q))))
-
   ;; Index just past the CSS string whose opening quote q sits at i - 1 (its closing quote included), so quoted text is
   ;; one atomic token.
   (def- skip-css-string ((s str) (i i64) (n i64) (q i64)) -> i64
-    (let ((e (css-string-end s i n q)))
+    (let ((e (w17/v17-css-string-end s i n q)))
       (if (and (fx< e n) (fx= (byte s e) q)) (fx+ e 1) e)))
 
   ;; True for an ASCII hex digit.
@@ -285,7 +275,7 @@
       (let ((ch (byte s i)))
         (cond
           ((or (fx= ch 34) (fx= ch 39))
-           (spec-l4-arm s (fx+ (css-string-end s (fx+ i 1) end ch) 1) end a b c in-where dep))
+           (spec-l4-arm s (fx+ (w17/v17-css-string-end s (fx+ i 1) end ch) 1) end a b c in-where dep))
           ((fx= ch 91)
            (let ((rb (find-close-br s (fx+ i 1) end)))
              (spec-l4-arm s (if (fx< rb 0) end (fx+ rb 1)) end a (if in-where b (fx+ b 1)) c in-where dep)))
@@ -366,7 +356,7 @@
         (t (spec-l4-list tr 0 n 0 0)))))
 
   (def- string-body ((s str) (j i64) (n i64)) -> str
-    (sub s (fx+ j 1) (css-string-end s (fx+ j 1) n (byte s j))))
+    (sub s (fx+ j 1) (w17/v17-css-string-end s (fx+ j 1) n (byte s j))))
 
   ;; acc with URL u (escape-decoded) added unless it is empty.
   (def- cons-url ((u str) (acc (list str))) -> (list str)
@@ -1122,118 +1112,85 @@
               (cons (cond ((fx< k 1) 1) ((fx> k 24) 24) (t k)) 0))))
         (let ((k (len (value-tokens s 0 n 0 0 nil)))) (cons (if (fx> k 24) 24 k) 0)))))
 
-  ;; Resolve every var(--name[, fallback]) in a value against inherited custom properties (depth <= 8).
   ;; Zero-alloc trim when s has no leading or trailing CSS whitespace.
   (def- fast-trim ((s str)) -> str
     (let ((n (len s)))
       (if (or (fx= n 0) (and (not (css-ws? (byte s 0))) (not (css-ws? (byte s (fx- n 1)))))) s (css-trim s))))
 
-  ;; First index >= i of an unprefixed ASCII case-insensitive `var(` call outside quoted strings in s, or -1.
-  (def- find-var-call ((s str) (i i64) (n i64)) -> i64
-    (if (fx> (fx+ i 4) n)
-      -1
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 39)) (find-var-call s (skip-css-string s (fx+ i 1) n b) n))
-          ((and (or (fx= b 118) (fx= b 86))
-                (or (fx= (byte s (fx+ i 1)) 97) (fx= (byte s (fx+ i 1)) 65))
-                (or (fx= (byte s (fx+ i 2)) 114) (fx= (byte s (fx+ i 2)) 82))
-                (fx= (byte s (fx+ i 3)) 40)
-                (or (fx= i 0) (not (_cu/ident-byte? (byte s (fx- i 1))))))
-           i)
-          (t (find-var-call s (fx+ i 1) n))))))
-
-  ;; True when some `(` in s at or after i follows an ASCII case-insensitive `var` (native scan). Every find-var-call
-  ;; match is such a candidate, so a nil here proves s has no var() call without the per-byte string-aware scan.
-  (def- var-candidate? ((s str) (i i64)) -> bool
-    (let ((lp (bytes-find-byte s i 40)))
-      (cond
-        ((fx< lp 0) nil)
-        ((and (fx>= lp 3)
-              (or (fx= (byte s (fx- lp 3)) 118) (fx= (byte s (fx- lp 3)) 86))
-              (or (fx= (byte s (fx- lp 2)) 97) (fx= (byte s (fx- lp 2)) 65))
-              (or (fx= (byte s (fx- lp 1)) 114) (fx= (byte s (fx- lp 1)) 82)))
-         t)
-        (t (var-candidate? s (fx+ lp 1))))))
-
-  ;; Index of the `)` matching a `var(` opened before i, respecting nested parens and strings, or -1 when unclosed.
-  (def- match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
-    (if (fx>= i n)
-      -1
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 34) (fx= b 39)) (match-var-rparen s (skip-css-string s (fx+ i 1) n b) n d))
-          ((fx= b 40) (match-var-rparen s (fx+ i 1) n (fx+ d 1)))
-          ((fx= b 41) (if (fx= d 0) i (match-var-rparen s (fx+ i 1) n (fx- d 1))))
-          (t (match-var-rparen s (fx+ i 1) n d))))))
-
-  ;; Resolve one `var(inner)` body (inside `(` and `)`), charging 1 + len(val)/64 against bud and tracking seen for defined vars.
-  (def- resolve-one-var ((s str) (a i64) (b i64) (vars (map str str)) (depth i64)
-                         (bud i64) (seen (list str))) -> (pair str i64)
-    (let* ((inner (fast-trim (sub s a b)))
-           (comma (bytes-find-byte inner 0 44))
-           (vname (if (fx< comma 0) inner (fast-trim (sub inner 0 comma))))
-           (fb (if (fx< comma 0) "" (fast-trim (sub inner (fx+ comma 1) (len inner)))))
-           (has-v (has vars vname)))
-      (cond
-        ((not has-v)
-         (if (fx= (len fb) 0) (cons "" (fx- bud 1))
-           (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen)))
-        ((not (null (member vname seen)))
-         (if (fx= (len fb) 0) (cons "" (fx- bud 1))
-           (resolve-css-var-b fb vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len fb) 6))) seen)))
-        (t
-         (let* ((sv (get vars vname))
-                (r (resolve-css-var-b sv vars (fx+ depth 1) (fx- bud (fx+ 1 (fxshr (len sv) 6))) (cons vname seen))))
-           (if (and (fx= (len (car r)) 0) (fx> (len fb) 0))
-             (resolve-css-var-b fb vars (fx+ depth 1) (cdr r) seen)
-             r))))))
-
-  ;; Substitute var(--name[, fallback]) calls in s[i, n) starting with first call at vp (depth <= 8, output <= 16 KiB,
-  ;; weighted budget bud where each substitution costs 1 + len(val)/64, cycles yield ""); returns (text . rem-budget).
-  (def- resolve-vars-scan ((s str) (i i64) (n i64) (vp i64) (vars (map str str)) (depth i64) (sb !strbuf)
-                           (bud i64) (seen (list str))) -> (pair str i64)
-    (if (or (fx<= bud 0) (fx< vp 0))
-      (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) bud)
-      (let ((rp (match-var-rparen s (fx+ vp 4) n 0)))
-        (if (fx< rp 0)
-          (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) bud)
-          (let* ((rr (resolve-one-var s (fx+ vp 4) rp vars depth bud seen))
-                 (nb (cdr rr))
-                 ((s1 !strbuf) (if (fx> vp i) (strbuf-push-slice! sb s i vp) sb))
-                 ((s2 !strbuf) (strbuf-push-str! s1 (car rr)))
-                 (ni (fx+ rp 1)))
-            (if (or (fx> (strbuf-len s2) 16384) (fx<= nb 0))
-              (cons "" 0)
-              (resolve-vars-scan s ni n (find-var-call s ni n) vars depth s2 nb seen)))))))
-
-  ;; `resolve-css-var` with native `var(` candidate pre-check, single-var zero-strbuf fast path, weighted budget, and cycle stack.
-  (def- resolve-css-var-b ((val str) (vars (map str str)) (depth i64) (bud i64) (seen (list str))) -> (pair str i64)
-    (cond
-      ((fx<= bud 0) (cons "" 0))
-      ((or (fx< (len val) 6) (and (fx> depth 0) (not (var-candidate? val 0)))) (cons (fast-trim val) bud))
-      (t
-       (let* ((s (fast-trim val)) (n (len s)) (vp (find-var-call s 0 n)))
-         (cond
-           ((fx< vp 0) (cons s bud))
-           ((or (fx>= depth 8) (fx> n 4096)) (cons "" 0))
-           (t
-            (let ((rp (if (fx= vp 0) (match-var-rparen s 4 n 0) -1)))
-              (if (fx= rp (fx- n 1))
-                (let* ((rr (resolve-one-var s 4 rp vars depth bud seen)) (out (car rr)))
-                  (if (or (fx<= (cdr rr) 0) (fx> (len out) 16384)) (cons "" 0) rr))
-                (let* ((rr (resolve-vars-scan s 0 n vp vars depth (strbuf-new (fx+ n 16)) bud seen)) (out (car rr)))
-                  (if (or (fx<= (cdr rr) 0) (fx> (len out) 16384)) (cons "" 0) (cons (fast-trim out) (cdr rr))))))))))))
-
-  ;; Resolve all var(--name[, fallback]) calls in val with cycle detection, depth cap <= 8, 16 KiB output cap, and
-  ;; a 256-unit weighted budget (1 + len/64 per substitution); invalidates to "" on cap/budget exhaustion so raw var() never leaks.
-  (def- resolve-css-var ((val str) (vars (map str str)) (depth i64)) -> str
-    (if (or (fx< (len val) 6) (not (var-candidate? val 0)))
-      val
-      (let ((r (resolve-css-var-b val vars depth 256 nil))) (if (fx<= (cdr r) 0) "" (car r)))))
-
+  ;; Resolve all var(--name[, fallback]) calls in val against a raw vars map (O(V + E) cycle detection, depth <= 8).
   (def css-resolve-var ((val str) (vars (map str str))) -> str
-    (resolve-css-var val vars 0))
+    (w17/v17-css-resolve-var-raw val vars))
+
+  ;; Resolve all var(--name[, fallback]) calls in val against ALREADY-COMPUTED element custom properties (O(1) per lookup).
+  (def css-resolve-var-computed ((val str) (vars (map str str))) -> str
+    (w17/v17-css-resolve-var-computed val vars))
+
+  ;; True when p is a valid `--*` custom property name prefix.
+  (def- cprop? ((p str)) -> bool (and (fx>= (len p) 3) (fx= (byte p 0) 45) (fx= (byte p 1) 45)))
+
+  ;; True when ds contains at least one valid `--*` custom property declaration (zero-alloc fast check).
+  (def css-has-custom-decl? ((ds (list CssDecl))) -> bool
+    (cond
+      ((null ds) nil)
+      ((cprop? (cssdecl-prop (car ds))) t)
+      (t (css-has-custom-decl? (cdr ds)))))
+
+  ;; Collect winning `--*` declarations from ds into own and flag if any needs var()/keyword/size resolution.
+  (def- collect-own-vars ((ds (list CssDecl)) (own (map str str)) (spec? bool)) -> (pair (map str str) bool)
+    (if (null ds)
+      (cons own spec?)
+      (let* ((d (car ds)) (p (cssdecl-prop d)))
+        (if (cprop? p)
+          (let* ((v (fast-trim (cssdecl-val d)))
+                 (sp (or spec? (fx> (len v) 16384)
+                         (and (fx>= (len v) 6) (w17/v17-var-candidate? v 0))
+                         (not (fx= (w17/v17-css-wide-kw v) 0)))))
+            (collect-own-vars (cdr ds) (put own p v) sp))
+          (collect-own-vars (cdr ds) own spec?)))))
+
+  ;; Compute W3C CSS Custom Properties Level 1 values for one element with explicit newly-allocated byte budget ebud.
+  (def css-apply-custom-props-b ((parent-vars (map str str)) (ds (list CssDecl)) (ebud i64)) -> (map str str)
+    (if (not (css-has-custom-decl? ds))
+      parent-vars
+      (let ((pr (collect-own-vars ds (map) nil)))
+        (w17/v17-css-compute-vars-b parent-vars (car pr) (cdr pr) ebud))))
+
+  ;; Compute W3C CSS Custom Properties Level 1 values for one element in O(k + E_local) given inherited computed vars.
+  (def css-apply-custom-props ((parent-vars (map str str)) (ds (list CssDecl))) -> (map str str)
+    (css-apply-custom-props-b parent-vars ds 65536))
+
+  ;; Flatten sorted matched rules and inline declarations in cascade order (normal rules -> normal inline -> !important).
+  (def css-flatten-rules-decls ((sorted (list CssRule)) (idecls (list CssDecl))) -> (list CssDecl)
+    (if (null sorted)
+      (if (null idecls)
+        nil
+        (let ((isp (css-split-imp-rev idecls nil nil)))
+          (if (null (cdr isp)) (reverse (car isp)) (append (reverse (car isp)) (reverse (cdr isp))))))
+      (let* ((pr (css-flatten-rule-decls sorted nil nil))
+             (rn (car pr))
+             (ri (cdr pr)))
+        (if (null idecls)
+          (if (null ri) rn (append rn ri))
+          (let* ((isp (css-split-imp-rev idecls nil nil))
+                 (in (reverse (car isp)))
+                 (ii (reverse (cdr isp)))
+                 (t1
+                   (cond
+                     ((null ri) ii)
+                     ((null ii) ri)
+                     (t (append ri ii))))
+                 (t2
+                   (cond
+                     ((null t1) in)
+                     ((null in) t1)
+                     (t (append in t1)))))
+            (if (null rn) t2 (append rn t2)))))))
+
+  ;; Compact sibling-cache key for `(sorted-matched-rules, inline-style)` under one parent's computed custom properties.
+  (def css-rules-vkey ((ms (list CssRule)) (inl str) (sb !strbuf)) -> str
+    (if (null ms)
+      (strbuf-to-str (if (fx= (len inl) 0) sb (strbuf-push-str! (strbuf-push-byte! sb 0) inl)))
+      (css-rules-vkey (cdr ms) inl (strbuf-push-byte! (strbuf-push-str! sb (lim/lim-i64->str (cssrule-order (car ms)))) 59))))
 
   ;; Packed 0xRRGGBBAA of a named CSS color via O(1) first-byte jump table, or -1.
   (def- named-color ((s str)) -> i64
@@ -1428,14 +1385,12 @@
 
   (def css-cascade-decls-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
                                    (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)
-    (if (null (csssheet-rules sheet))
-      (if (null inline-decls) nil
-        (let ((isp (split-imp inline-decls))) (if (null (cdr isp)) (car isp) (append (car isp) (cdr isp)))))
-      (let* ((l (lim/browser-clamp-limits limits)) (cands (elem-candidates sheet tag id-val classes))
-             (sorted (match (collect-matched-rules cands tag id-val classes 0 (lim/browserlimits-max-selector-work l) nil)
-                       ((res/Ok xs) xs) ((res/Err _) nil)))
-             (pr (flatten-rule-decls sorted nil nil)) (isp (split-imp inline-decls)))
-        (append (car pr) (append (car isp) (append (cdr pr) (cdr isp)))))))
+    (let ((sorted (if (null (csssheet-rules sheet)) nil
+                    (let ((l (lim/browser-clamp-limits limits)))
+                      (match (collect-matched-rules (elem-candidates sheet tag id-val classes) tag id-val classes 0
+                                                    (lim/browserlimits-max-selector-work l) nil)
+                        ((res/Ok xs) xs) ((res/Err _) nil))))))
+      (css-flatten-rules-decls sorted inline-decls)))
   ;; Expose bucket candidate lookup and rule matcher for non-cold browser.css_parse facade.
   (def css-elem-candidates ((sheet CssSheet) (tag str) (id-val str) (classes (list str))) -> (list CssRule)
     (elem-candidates sheet tag id-val classes))
