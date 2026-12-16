@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 50 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8801,6 +8801,26 @@ function xaAirRtPalFfiBufVecs() {
       ]
     ]
   ])]);
+}
+
+/**
+ * Return OS/PAL syscall-bridge, threading, and --lib lifecycle routines (eagerly expanded, excluding foreign-memory
+ * FFI/mut-bytes helpers whose AIR references core/w1d data and routines).
+ */
+function xaAirRtPalSysRoutines() {
+  return xaAirRtPalConcat([
+    xaAirRtW1nExpandList(xaAirRtPalVdsoResolver(), null, xaAirRtW1nStmpl(), null),
+    xaAirRtW1nExpandList(xaAirRtPalVdsoClock(), null, xaAirRtW1nStmpl(), null),
+    xaAirRtPalCoreRoutines(),
+    xaAirRtPalFsRoutines(),
+    xaAirRtPalSyncNetRoutines(),
+    xaAirRtPalCompatRoutines(),
+    xaAirRtPalDarwinReuseRoutines(),
+    xaAirRtW1nExpandList(xaAirRtPalLibTrimRoutines(), null, xaAirRtW1nStmpl(), null),
+    xaAirRtW1nExpandList(xaAirRtPalLibExitTrimRoutines(), null, xaAirRtW1nStmpl(), null),
+    xaAirRtW1nExpandList(xaAirRtPalLibFastRoutines(), null, xaAirRtW1nStmpl(), null),
+    xaAirRtPalLibRoutines()
+  ]);
 }
 
 /** Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines (eagerly expanded). */

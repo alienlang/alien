@@ -1103,12 +1103,12 @@ def xa_acr_a64_st_expect_cfg_err_jt(label, fn_name, ir, jm, needle):
     else:
         raise RuntimeError(("acr-a64-selftest: expected CFG reject containing \"" + needle + "\" for " + label + ": " + format_sexp(r)))
 
-# Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+# Lower optional ACR routines for target td and verify AIR together with PAL syscall-bridge routines when td uses PAL bridges.
 # local
 def xa_acr_a64_lower_and_verify_opt(man, opt_data, opt_rforms, merged_sigs, td):
     opt_fns0 = xa_air_rt_lower_routines(opt_rforms, td, merged_sigs)
     pal_fns = (
-        xa_air_rt_lower_routines(xa_air_rt_pal_routines(), td, merged_sigs)
+        xa_air_rt_lower_routines(xa_air_rt_pal_sys_routines(), td, merged_sigs)
         if al_truthy(xa_air_rt_target_pal_sys_p(td))
         else None
     )

@@ -884,11 +884,11 @@
       (error (cat "acr-a64-selftest: expected CFG reject containing \"" needle "\" for " label ": "
                (format-sexp r))))))
 
-;; Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+;; Lower optional ACR routines for target td and verify AIR together with PAL syscall-bridge routines when td uses PAL bridges.
 (def- xa-acr-a64-lower-and-verify-opt (man opt-data opt-rforms merged-sigs td)
   (let* ((opt-fns0 (xa-air-rt-lower-routines opt-rforms td merged-sigs))
          (pal-fns (if (xa-air-rt-target-pal-sys-p td)
-                    (xa-air-rt-lower-routines (xa-air-rt-pal-routines) td merged-sigs)
+                    (xa-air-rt-lower-routines (xa-air-rt-pal-sys-routines) td merged-sigs)
                     nil))
          (all-fns (xa-air-l-fix-effects-opts (xa-append-fast opt-fns0 pal-fns) t))
          (opt-fns (xa-xao-take-n all-fns (xa-list-len opt-fns0) nil))

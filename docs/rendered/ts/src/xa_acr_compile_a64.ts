@@ -1261,13 +1261,13 @@ function xaAcrA64StExpectCfgErrJt(label: unknown, fnName: unknown, ir: unknown, 
   }
 }
 
-/** Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges. */
+/** Lower optional ACR routines for target td and verify AIR together with PAL syscall-bridge routines when td uses PAL bridges. */
 // local
 function xaAcrA64LowerAndVerifyOpt(man: unknown, optData: unknown, optRforms: unknown, mergedSigs: unknown, td: unknown): unknown {
   const optFns0 = xaAirRtLowerRoutines(optRforms, td, mergedSigs);
   const palFns = (
     al_truthy(xaAirRtTargetPalSysP(td))
-      ? xaAirRtLowerRoutines(xaAirRtPalRoutines(), td, mergedSigs)
+      ? xaAirRtLowerRoutines(xaAirRtPalSysRoutines(), td, mergedSigs)
       : null
   );
   const allFns = xaAirLFixEffectsOpts(xaAppendFast(optFns0, palFns), true);
