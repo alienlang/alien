@@ -741,17 +741,12 @@
              ((equal p "overflow-wrap") (sp st "wbrk" (w14/v14-parse-word-break v)))
              ((or (equal p "overflow") (equal p "overflow-x") (equal p "overflow-y"))
               (let* ((ws (words-go v 0 (len v) nil))
-                     (fw (if (null ws) "" (car ws)))
-                     (oc (cond ((equal fw "visible") 0) ((or (equal fw "hidden") (equal fw "clip")) 1)
-                               ((equal fw "scroll") 2) ((equal fw "auto") 3) (t -1))))
+                     (oc (ovf-code (if (null ws) "" (car ws)))))
                 (cond
                   ((fx< oc 0) st)
                   ((equal p "overflow")
-                   (let* ((sw (if (and (not (null ws)) (not (null (cdr ws)))) (car (cdr ws)) ""))
-                          (oc2 (cond ((equal sw "visible") 0) ((or (equal sw "hidden") (equal sw "clip")) 1)
-                                     ((equal sw "scroll") 2) ((equal sw "auto") 3) (t -1)))
-                          (oy (if (fx>= oc2 0) oc2 oc)))
-                     (sp (sp st "ovfx" oc) "ovfy" oy)))
+                   (let* ((oc2 (ovf-code (if (and (not (null ws)) (not (null (cdr ws)))) (car (cdr ws)) ""))))
+                     (sp (sp st "ovfx" oc) "ovfy" (if (fx>= oc2 0) oc2 oc))))
                   ((equal p "overflow-x") (sp st "ovfx" oc))
                   (t (sp st "ovfy" oc)))))
              (t st)))
@@ -798,42 +793,57 @@
                       ((or (equal p "background") (equal p "background-color")) "imp:bg") ((equal p "border-color") "imp:bc") (t ""))))
          (if (fx= (len k) 0) st (sp st k 1))))))
 
-  ;; Phase 1a: collect custom properties `--*` first so `font-size: var(--sz); --sz: 24px;` resolves cleanly.
-  (def- apply-decls-vars ((st Sty) (ds (list css/CssDecl))) -> Sty
+  ;; Collect `--*` custom properties into vs, returning `(vs . mod-keys)` with all keys whose values changed.
+  (def- apply-vars-go ((vs (map str str)) (ds (list css/CssDecl)) (mks (list str))) -> (pair (map str str) (list str))
     (if (null ds)
-      st
+      (cons vs mks)
       (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
         (if (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
-          (apply-decls-vars (set-vars st (put (sty-vars st) p dv)) (cdr ds))
-          (apply-decls-vars st (cdr ds))))))
+          (if (and (has vs p) (equal (get vs p) dv))
+            (apply-vars-go vs (cdr ds) mks)
+            (apply-vars-go (put vs p dv) (cdr ds) (cons p mks)))
+          (apply-vars-go vs (cdr ds) mks)))))
+
+  ;; Phase 1a: collect custom properties `--*` first and refresh cached cycle/topo/chain metadata once per table change.
+  (def- apply-decls-vars ((st Sty) (ds (list css/CssDecl))) -> Sty
+    (let* ((vs0 (sty-vars st)) (pr (apply-vars-go vs0 ds nil)) (vs (car pr)))
+      (if (eq vs vs0) st (set-vars st (w17/v17-css-var-cache-update vs (cdr pr))))))
 
   ;; Phase 1b: resolve `font-size` / `font` against immutable parent-fs and actual vw.
-  (def- apply-decls-p1 ((st Sty) (ds (list css/CssDecl)) (parent-fs i64) (vw i64)) -> Sty
+  (def- apply-decls-p1 ((st Sty) (ds (list css/CssDecl)) (parent-fs i64) (vw i64) (cyc (map str i64))) -> Sty
     (if (null ds)
       st
       (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
         (if (or (equal p "font-size") (equal p "font"))
-          (let ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var dv (sty-vars st)))))
-            (apply-decls-p1 (apply-font-vp st p rv parent-fs vw) (cdr ds) parent-fs vw))
-          (apply-decls-p1 st (cdr ds) parent-fs vw)))))
+          (let ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var-cyc dv (sty-vars st) cyc))))
+            (apply-decls-p1 (apply-font-vp st p rv parent-fs vw) (cdr ds) parent-fs vw cyc))
+          (apply-decls-p1 st (cdr ds) parent-fs vw cyc)))))
 
   ;; Phase 2 of two-phase cascade: apply all non-var, non-font-size layout/visual declarations against finalized font-size.
-  (def- apply-decls-p2 ((st Sty) (ds (list css/CssDecl)) (vw i64)) -> Sty
+  (def- apply-decls-p2 ((st Sty) (ds (list css/CssDecl)) (vw i64) (cyc (map str i64))) -> Sty
     (if (null ds)
       st
       (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
         (if (or (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45)) (equal p "font-size"))
-          (apply-decls-p2 st (cdr ds) vw)
-          (let* ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var dv (sty-vars st))))
+          (apply-decls-p2 st (cdr ds) vw cyc)
+          (let* ((rv (if (fx< (bytes-find-byte dv 0 40) 0) dv (css/css-resolve-var-cyc dv (sty-vars st) cyc)))
                  (st1 (apply-decl st p rv vw))
                  (st2 (if (and (css/cssdecl-important d) (not (eq st1 st))) (mark-imp-dim st1 p t) st1)))
-            (apply-decls-p2 st2 (cdr ds) vw))))))
+            (apply-decls-p2 st2 (cdr ds) vw cyc))))))
+
+  ;; Overflow keyword code: 0 visible, 1 hidden/clip, 2 scroll, 3 auto, -1 invalid.
+  (def- ovf-code ((w str)) -> i64
+    (cond ((equal w "visible") 0) ((or (equal w "hidden") (equal w "clip")) 1)
+          ((equal w "scroll") 2) ((equal w "auto") 3) (t -1)))
 
   (def- res-cc ((st Sty) (ks (list str)) (fg i64)) -> Sty
     (if (null ks) st (res-cc (if (fx= (sg st (car ks) 0) -2) (sp st (car ks) fg) st) (cdr ks) fg)))
   (def apply-decls ((st Sty) (ds (list css/CssDecl)) (vw i64)) -> Sty
     (if (null ds) st
-      (let* ((st2 (apply-decls-p2 (apply-decls-p1 (apply-decls-vars st ds) ds (sty-fs st) vw) ds vw)))
+      (let* ((st0 (apply-decls-vars st ds))
+             (vs0 (sty-vars st0))
+             (cyc (if (has vs0 " __cyc") (css/css-var-cyc-for vs0) (map)))
+             (st2 (apply-decls-p2 (apply-decls-p1 st0 ds (sty-fs st) vw cyc) ds vw cyc)))
         (if (sty-has-box st2) (res-cc st2 (list "bg" "bc" "blc" "brc" "btc" "bbc") (sty-fg st2)) st2))))
 
   ;; camelCase -> kebab-case loop.

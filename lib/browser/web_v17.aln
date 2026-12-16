@@ -23,7 +23,10 @@
           inputeditres-sel0 inputeditres-sel1 inputeditres-copy-ok
           v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit?
           v17-find-admit? v17-find-step-idx
-          v17-live-fx-budget-ok? v17-gif-meta-ok?)
+          v17-live-fx-budget-ok? v17-gif-meta-ok?
+          v17-var-candidate? v17-var-at? v17-css-string-end
+          v17-css-var-cycles v17-css-var-cycles-str v17-css-var-cycles-dec
+          v17-css-var-acyclic-inc? v17-css-var-is-cyclic? v17-css-var-cache-update)
 
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
@@ -673,4 +676,399 @@
             (fx< frames 20) (fx> frames 256) (fx< delay-cs 2) (fx> delay-cs 300)
             (fx< tbytes 32) (fx> tbytes 1572864))
       nil
-      (fx= (vs/sec-gif-showcase-v17-ok w h frames delay-cs tbytes) 1))))
+      (fx= (vs/sec-gif-showcase-v17-ok w h frames delay-cs tbytes) 1)))
+
+  ;; --- 7. Linear-Time CSS var() Dependency Cycle Analysis (O(V + E) Tarjan SCC) ---
+
+  ;; True when s[i..i+3) is ASCII case-insensitive `var`.
+  (def- vc-var-prefix? ((s str) (i i64)) -> bool
+    (and (fx= (fxor (byte s i) 32) 118)
+         (fx= (fxor (byte s (fx+ i 1)) 32) 97)
+         (fx= (fxor (byte s (fx+ i 2)) 32) 114)))
+
+  ;; True when some `(` in s at or after i follows ASCII case-insensitive `var`.
+  (def v17-var-candidate? ((s str) (i i64)) -> bool
+    (let ((lp (bytes-find-byte s i 40)))
+      (cond
+        ((fx< lp 0) nil)
+        ((and (fx>= lp 3) (vc-var-prefix? s (fx- lp 3))) t)
+        (t (v17-var-candidate? s (fx+ lp 1))))))
+
+  ;; Index of the quote q closing a CSS string opened at i - 1, or of a bad-string newline / end of input.
+  (def v17-css-string-end ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) q) i)
+      ((let ((b (byte s i))) (or (fx= b 10) (fx= b 12) (fx= b 13))) i)
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10))
+       (v17-css-string-end s (fx+ i 3) n q))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (v17-css-string-end s (fx+ i 2) n q))
+      (t (v17-css-string-end s (fx+ i 1) n q))))
+
+  ;; First index >= i in s[i, n) holding `,`, `)`, `(`, `"`, or `'`, or n when absent.
+  (def- vc-name-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (fx= b 44) (fx= b 41) (fx= b 40) (fx= b 34) (fx= b 39)) i (vc-name-end s (fx+ i 1) n)))))
+
+  ;; True when an unprefixed ASCII case-insensitive `var(` call begins at s[i].
+  (def v17-var-at? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= (fx+ i 4) n)
+         (vc-var-prefix? s i)
+         (fx= (byte s (fx+ i 3)) 40)
+         (or (fx= i 0) (not (_cu/ident-byte? (byte s (fx- i 1)))))))
+
+  ;; True when nm is a non-internal custom property in vars whose value may contain `var(`.
+  (def- vc-active-target? ((vars (map str str)) (nm str)) -> bool
+    (if (and (fx> (len nm) 0) (not (fx= (byte nm 0) 32)) (has vars nm))
+      (let ((sv (get vars nm))) (and (fx>= (len sv) 6) (v17-var-candidate? sv 0)))
+      nil))
+
+  ;; Prepend every string of xs onto acc in reverse order.
+  (def- vc-rev-prepend-str ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (vc-rev-prepend-str (cdr xs) (cons (car xs) acc))))
+
+  ;; Single-pass O(len(s)) extraction of closed var() target names (including fallbacks) from s[i, len(s)).
+  (def- vc-scan-names ((s str) (i i64) (vars (map str str)) (d i64)
+                       (pend (list (pair i64 str))) (cur (list str)) (acc (list str)) (all? bool)) -> (list str)
+    (let ((n (len s)))
+      (if (fx>= i n)
+        acc
+        (let ((b (byte s i)))
+          (cond
+            ((v17-var-at? s i n)
+             (let* ((a (fx+ i 4)) (k (vc-name-end s a n)))
+               (if (fx>= k n)
+                 acc
+                 (let ((bk (byte s k)))
+                   (if (or (fx= bk 41) (fx= bk 44))
+                     (let* ((t0 (skip-ws s a k)) (t1 (trim-r s k t0))
+                            (nm (if (fx>= t0 t1) "" (sub s t0 t1)))
+                            (ok (if all? (and (fx> (len nm) 0) (not (fx= (byte nm 0) 32))) (vc-active-target? vars nm))))
+                       (if (fx= bk 41)
+                         (let ((np (null pend)))
+                           (vc-scan-names s (fx+ k 1) vars d pend
+                                          (if np nil (if ok (cons nm cur) cur))
+                                          (if (and np ok) (cons nm acc) acc) all?))
+                         (vc-scan-names s (fx+ k 1) vars (fx+ d 1) (cons (cons d (if ok nm "")) pend) cur acc all?)))
+                     (vc-scan-names s k vars (fx+ d 1) (cons (cons d "") pend) cur acc all?))))))
+            ((and (fx= b 41) (fx> d 0))
+             (let* ((d1 (fx- d 1))
+                    (pop (and (not (null pend)) (fx= (car (car pend)) d1)))
+                    (nm (if pop (cdr (car pend)) ""))
+                    (p1 (if pop (cdr pend) pend))
+                    (c1 (if (and pop (fx> (len nm) 0)) (cons nm cur) cur))
+                    (flush (and pop (null p1))))
+               (vc-scan-names s (fx+ i 1) vars d1 p1 (if flush nil c1)
+                              (if flush (vc-rev-prepend-str c1 acc) acc) all?)))
+            (t
+             (let ((ni (if (or (fx= b 34) (fx= b 39))
+                         (let ((e (v17-css-string-end s (fx+ i 1) n b)))
+                           (if (and (fx< e n) (fx= (byte s e) b)) (fx+ e 1) e))
+                         (fx+ i 1))))
+               (vc-scan-names s ni vars (if (fx= b 40) (fx+ d 1) d) pend cur acc all?))))))))
+
+  ;; Tarjan SCC DFS frame holding vertex name, discovery time, current lowlink, and remaining outgoing edges.
+  (struct VcFrame (u str) (du i64) (lu i64) (es (list str)))
+
+  ;; Extract closed var() target names from vars[u] (all non-internal refs when all?, else active targets in vars).
+  (def- vc-refs ((vars (map str str)) (u str) (all? bool)) -> (list str)
+    (let ((sv (get-or vars u "")))
+      (if (and (fx>= (len sv) 6) (v17-var-candidate? sv 0))
+        (vc-scan-names sv 0 vars 0 nil nil nil all?)
+        nil)))
+
+  ;; Lookup generation-tagged metadata in `" r<nm>"`: rank (`chain? = nil`, `-1` if absent) or packed `(cid<<16)|pos` (`chain? = t`, `0` if absent).
+  (def- vc-meta ((vars (map str str)) (pfx str) (nm str) (chain? bool)) -> i64
+    (let ((rv (get-or vars (cat " r" nm) "")) (plen (len pfx)))
+      (if (not (and (fx> (len rv) plen) (string-eq-at rv 0 pfx)))
+        (if chain? 0 -1)
+        (let ((col (bytes-find-byte rv plen 58)))
+          (if chain?
+            (if (fx< col 0) 0 (vc-parse-len rv (fx+ col 1) (len rv) 0))
+            (vc-parse-len rv plen (if (fx< col 0) (len rv) col) 0))))))
+
+  ;; Highest stop-point in mods on chain cid strictly below pos, or the chain exit when none intervenes.
+  (def- vc-chain-jump ((vars (map str str)) (pfx str) (cid i64) (pos i64)
+                       (mods (list str)) (best-p i64) (best-nm str)) -> str
+    (if (null mods)
+      (if (fx>= best-p 0) best-nm (get-or vars (cat " c" pfx (str cid)) ""))
+      (let* ((k (car mods))
+             (pk (if (fx> (len k) 0) (vc-meta vars pfx k t) 0))
+             (kp (fxand pk 65535))
+             (hit (and (fx= (fxshr pk 16) cid) (fx< kp pos) (fx> kp best-p))))
+        (vc-chain-jump vars pfx cid pos (cdr mods) (if hit kp best-p) (if hit k best-nm)))))
+
+  ;; O(|vks| * outdeg) acyclicity proof: true when every overridden/added key strictly decreases parent topological rank.
+  (def- vc-topo-ok? ((vars (map str str)) (pfx str) (vks (list str)) (ru i64) (ws (list str))) -> bool
+    (cond
+      ((not (null ws))
+       (let ((rv (vc-meta vars pfx (car ws) nil)))
+         (if (and (fx>= rv 0) (or (fx< ru 0) (fx> ru rv)))
+           (vc-topo-ok? vars pfx vks ru (cdr ws))
+           nil)))
+      ((null vks) t)
+      (t (let ((u (car vks))) (vc-topo-ok? vars pfx (cdr vks) (vc-meta vars pfx u nil) (vc-refs vars u t))))))
+
+  ;; Minimum finite parent rank among keys in ks (active-only when act? is true; `1000000000000` when none are ranked).
+  (def- vc-min-rank ((vars (map str str)) (pfx str) (ks (list str)) (act? bool) (best i64)) -> i64
+    (if (null ks)
+      best
+      (let ((u (car ks)))
+        (if (or (fx= (len u) 0) (and act? (not (vc-active-target? vars u))))
+          (vc-min-rank vars pfx (cdr ks) act? best)
+          (let ((r (vc-meta vars pfx u nil)))
+            (vc-min-rank vars pfx (cdr ks) act? (if (and (fx>= r 0) (fx< r best)) r best)))))))
+
+  ;; Bounded iterative 3-color DFS over stack frames (col: 1 = on-stack, 2 = acyclic); nil on cycle or budget hit.
+  ;; When min-r > 0, parent-ranked vertices with rank < min-r cannot reach any changed key and are pruned in O(1).
+  (def- vc-inc-dfs ((vars (map str str)) (col (map str i64)) (stk (list (pair str (list str))))
+                    (bud i64) (pfx str) (min-r i64)) -> bool
+    (cond
+      ((fx< bud 0) nil)
+      ((null stk) t)
+      (t
+       (let* ((fr (car stk)) (u (car fr)) (es (cdr fr)) (rest (cdr stk)))
+         (if (null es)
+           (vc-inc-dfs vars (if (fx= (len u) 0) col (put col u 2)) rest bud pfx min-r)
+           (let* ((w (car es)) (c1 (cons (cons u (cdr es)) rest)) (cw (get-or col w 0)))
+             (cond
+               ((fx= cw 1) nil)
+               ((fx= cw 2) (vc-inc-dfs vars col c1 (fx- bud 1) pfx min-r))
+               ((or (not (vc-active-target? vars w))
+                    (and (fx> min-r 0) (let ((rw (vc-meta vars pfx w nil))) (and (fx>= rw 0) (fx< rw min-r)))))
+                (vc-inc-dfs vars (put col w 2) c1 (fx- bud 1) pfx min-r))
+               (t
+                (let ((cost (fx+ 1 (fxshr (len (get vars w)) 8))))
+                  (if (fx> cost bud)
+                    nil
+                    (vc-inc-dfs vars (put col w 1) (cons (cons w (vc-refs vars w nil)) c1)
+                                (fx- bud cost) pfx min-r)))))))))))
+
+  ;; Bounded incremental acyclicity check when adding or overriding roots on an already-acyclic custom-property table.
+  (def v17-css-var-acyclic-inc? ((vars (map str str)) (roots (list str)) (bud i64)) -> bool
+    (vc-inc-dfs vars (map) (list (cons "" roots)) bud "" 0))
+
+  ;; Iterative flat-worklist reachability DFS checking if target can reach target via >= 1 active edge.
+  ;; Starts with `vis = (map)` and `stk = (list target)`; after step 0 (`vis` gains `""`), reaching `target` proves a cycle.
+  (def- vc-reach-dfs ((vars (map str str)) (target str) (vis (map str i64)) (stk (list str))
+                      (pfx str) (mod-set (map str i64)) (mods (list str)) (min-r i64)) -> bool
+    (if (null stk)
+      nil
+      (let ((w (car stk)) (rest (cdr stk)) (started (fx> (len vis) 0)))
+        (cond
+          ((and started (equal w target)) t)
+          ((has vis w) (vc-reach-dfs vars target vis rest pfx mod-set mods min-r))
+          ((and started
+                (or (not (vc-active-target? vars w))
+                    (and (fx>= min-r 0) (not (has mod-set w))
+                         (let ((rw (vc-meta vars pfx w nil))) (and (fx>= rw 0) (fx< rw min-r))))))
+           (vc-reach-dfs vars target (put vis w 1) rest pfx mod-set mods min-r))
+          (t
+           (let* ((pk (if (and (fx> (len pfx) 0) (not (has mod-set w))) (vc-meta vars pfx w t) 0))
+                  (we (if (fx> pk 0)
+                        (let ((j (vc-chain-jump vars pfx (fxshr pk 16) (fxand pk 65535) mods -1 "")))
+                          (if (fx> (len j) 0) (list j) nil))
+                        (vc-refs vars w nil))))
+             (vc-reach-dfs vars target (put vis (if started w "") 1) (vc-rev-prepend-str we rest)
+                           pfx mod-set mods min-r)))))))
+
+  ;; Extract generation prefix `"<g>:"` from `" __cgen"` (`"+<g>"`, `"<g>"`, or `"-<g>"`), or `""` when absent.
+  (def- vc-cg-pfx ((cg str)) -> str
+    (let ((n (len cg)))
+      (if (fx= n 0) ""
+        (let ((b0 (byte cg 0)))
+          (cat (if (or (fx= b0 43) (fx= b0 45)) (sub cg 1 n) cg) ":")))))
+
+  ;; Exact on-demand cycle test for a single CSS custom property target (O(1) on compressed unary parent chains).
+  (def v17-css-var-is-cyclic? ((vars (map str str)) (target str)) -> bool
+    (if (not (vc-active-target? vars target))
+      nil
+      (let* ((cg (get-or vars " __cgen" ""))
+             (pfx (vc-cg-pfx cg))
+             (has-cg (fx> (len pfx) 0))
+             (rvalid? (and has-cg (not (fx= (byte cg 0) 45))))
+             (mod-set (if has-cg (v17-css-var-cycles-dec (get-or vars " __mod" "")) (map)))
+             (mods (if has-cg (cons target (map-keys mod-set)) nil))
+             (min-r (if rvalid? (vc-min-rank vars pfx mods nil 1000000000000) -1)))
+        (vc-reach-dfs vars target (map) (list target) pfx mod-set mods min-r))))
+
+  ;; Pop Tarjan stack down to u, marking each vertex closed (-1 in disc) and cyclic in cyc when multi is true.
+  (def- vc-tarjan-pop ((u str) (tarj (list str)) (disc (map str i64)) (cyc (map str i64)) (multi bool))
+      -> (pair (list str) (pair (map str i64) (map str i64)))
+    (if (null tarj)
+      (cons nil (cons disc cyc))
+      (let* ((x (car tarj)) (d1 (put disc x -1)) (c1 (if multi (put cyc x 1) cyc)))
+        (if (equal x u) (cons (cdr tarj) (cons d1 c1)) (vc-tarjan-pop u (cdr tarj) d1 c1 multi)))))
+
+  ;; Iterative self-tail-recursive O(V + E) Tarjan SCC over custom-property names (`disc`: >0 on-stk, -1 done).
+  ;; When pfx is non-empty (`"<gen>:"`), writes generation-tagged ranks directly into vars and records singleton pop order.
+  (def- vc-tarjan ((vars (map str str)) (disc (map str i64)) (cyc (map str i64)) (ord (list str))
+                   (tarj (list str)) (call (list VcFrame)) (timer i64) (topo i64) (pfx str))
+      -> (pair (map str str) (pair (map str i64) (list str)))
+    (if (null call)
+      (cons vars (cons cyc ord))
+      (let* ((fr (car call))
+             (u (vcframe-u fr))
+             (du (vcframe-du fr))
+             (lu (vcframe-lu fr))
+             (es (vcframe-es fr))
+             (rest (cdr call))
+             (wr (fx> (len pfx) 0)))
+        (cond
+          ((not (null es))
+           (let* ((w (car es)) (c1 (cons (make-vcframe u du lu (cdr es)) rest)) (dw (get-or disc w 0)))
+             (cond
+               ((and (fx= du 0) (or (not (fx= dw 0)) (not (vc-active-target? vars w))))
+                (vc-tarjan vars disc cyc ord tarj c1 timer topo pfx))
+               ((and (not (fx= du 0)) wr (not (vc-active-target? vars w)))
+                (vc-tarjan (put vars (cat " r" w) (cat pfx "0")) disc cyc ord tarj c1 timer topo pfx))
+               ((fx= dw 0)
+                (vc-tarjan vars (put disc w timer) cyc ord (cons w tarj)
+                           (cons (make-vcframe w timer timer (vc-refs vars w wr)) c1) (fx+ timer 1) topo pfx))
+               ((equal w u) (vc-tarjan vars disc (put cyc u 1) ord tarj c1 timer topo pfx))
+               ((fx> dw 0)
+                (vc-tarjan vars disc cyc ord tarj
+                           (if (fx< dw lu) (cons (make-vcframe u du dw (cdr es)) rest) c1) timer topo pfx))
+               (t (vc-tarjan vars disc cyc ord tarj c1 timer topo pfx)))))
+          ((fx= du 0) (cons vars (cons cyc ord)))
+          ((fx= lu du)
+           (let* ((multi (and (not (null tarj)) (not (equal (car tarj) u))))
+                  (pr (vc-tarjan-pop u tarj disc cyc multi))
+                  (c2 (cdr (cdr pr)))
+                  (sing (and wr (not multi) (not (has c2 u))))
+                  (t1 (if sing (fx+ topo 1) topo))
+                  (v1 (if sing (put vars (cat " r" u) (cat pfx (str (fx+ topo 1)))) vars)))
+             (vc-tarjan v1 (car (cdr pr)) c2 (if sing (cons u ord) ord) (car pr) rest timer t1 pfx)))
+          ((null rest) (cons vars (cons cyc ord)))
+          (t
+           (let* ((pf (car rest)) (lp (vcframe-lu pf))
+                  (r1 (if (fx< lu lp)
+                        (cons (make-vcframe (vcframe-u pf) (vcframe-du pf) lu (vcframe-es pf)) (cdr rest))
+                        rest)))
+             (vc-tarjan vars disc cyc ord tarj r1 timer topo pfx)))))))
+
+  ;; Exact set of CSS custom properties in vars participating in any dependency cycle (O(V + E)), tagged with `"" -> 1`.
+  (def v17-css-var-cycles ((vars (map str str))) -> (map str i64)
+    (car (cdr (vc-tarjan vars (map) (map "" 1) nil nil (list (make-vcframe "" 0 0 (map-keys vars))) 1 1 ""))))
+
+  ;; Single bottom-up O(V) pass over reverse-topological singleton order packing `(cid<<16)|pos` unary chains into `" r<u>"`.
+  (def- vc-build-chains ((vars (map str str)) (pfx str) (ord (list str)) (head (map str i64)) (ncid i64)) -> (map str str)
+    (if (null ord)
+      vars
+      (let* ((u (car ord))
+             (refs (vc-refs vars u t))
+             (w (if (and (not (null refs)) (null (cdr refs))) (car refs) "")))
+        (if (and (fx> (len w) 0) (not (equal w u)) (vc-active-target? vars w))
+          (let* ((wp (get-or head w 0))
+                 (ext (and (fx> wp 0) (fx< (fxand wp 65535) 65530))))
+            (if (or ext (fx< ncid 15000))
+              (let* ((cid (if ext 0 (fx+ ncid 1)))
+                     (up (if ext (fx+ wp 1) (fxshl cid 16)))
+                     (v1 (if ext vars (put vars (cat " c" pfx (str cid)) w)))
+                     (rk (cat " r" u))
+                     (v2 (put v1 rk (cat (get v1 rk) ":" (str up))))
+                     (h1 (put (if ext (put head w 0) head) u up)))
+                (vc-build-chains v2 pfx (cdr ord) h1 (if ext ncid cid)))
+              (vc-build-chains vars pfx (cdr ord) head ncid)))
+          (vc-build-chains vars pfx (cdr ord) head ncid)))))
+
+  ;; Run full O(V + E) Tarjan SCC on vs, storing cycles, generation-tagged ranks, and compressed unary chains.
+  (def- vc-full-refresh ((vs (map str str))) -> (map str str)
+    (let* ((ks (map-keys vs))
+           (g0 (get-or vs " __tgen" "0"))
+           (gn (vc-parse-len g0 0 (len g0) 0))
+           (gs (str (if (fx< gn 0) 1 (fx+ gn 1))))
+           (pfx (cat gs ":"))
+           (res (vc-tarjan vs (map) (map "" 1) nil nil (list (make-vcframe "" 0 0 ks)) 1 0 pfx))
+           (v0 (car res))
+           (cstr (v17-css-var-cycles-str (car (cdr res))))
+           (ord (vc-rev-prepend-str (cdr (cdr res)) nil))
+           (cyc? (fx> (len cstr) 0))
+           (v1 (put (put (put (put v0 " __cyc" cstr) " __tgen" gs) " __mod" "") " __cgen" (cat (if cyc? "-" "+") gs))))
+      (vc-build-chains v1 pfx ord (map) 0)))
+
+  ;; Filter mks to active keys (when pfx is empty) or keys active / on a compressed chain in pfx.
+  (def- vc-filter-keys ((vs (map str str)) (pfx str) (mks (list str)) (acc (list str))) -> (list str)
+    (if (null mks)
+      acc
+      (let ((k (car mks)))
+        (if (or (vc-active-target? vs k) (and (fx> (len pfx) 0) (fx> (vc-meta vs pfx k t) 0)))
+          (vc-filter-keys vs pfx (cdr mks) (cons k acc))
+          (vc-filter-keys vs pfx (cdr mks) acc)))))
+
+  ;; Refresh cycle, topological-rank, and compressed-chain metadata after custom properties `mks` changed in `vs`.
+  ;; Uses `" __cyc" = "?"` to defer full cycle materialization to O(1) on-demand queries on uphill/cyclic child edits.
+  (def v17-css-var-cache-update ((vs (map str str)) (mks (list str))) -> (map str str)
+    (let* ((vks (vc-filter-keys vs "" mks nil))
+           (new-var (not (null vks))))
+      (cond
+        ((and (not (has vs " __cyc")) (not new-var)) (put vs " __cyc" ""))
+        ((or (not (has vs " __cyc")) (fx> (len mks) 64)) (vc-full-refresh vs))
+        (t
+         (let* ((cpfx (vc-cg-pfx (get-or vs " __cgen" "")))
+                (rel (if (fx> (len cpfx) 0) (vc-filter-keys vs cpfx mks nil) nil))
+                (vs2 (if (null rel)
+                       vs
+                       (let* ((m0 (get-or vs " __mod" ""))
+                              ((sb !strbuf) (strbuf-new (fx+ (len m0) 32)))
+                              (m1 (vc-enc-go rel (if (fx> (len m0) 0) (strbuf-push-str! sb m0) (strbuf-push-byte! sb 1)))))
+                         (if (fx> (len m1) 1024) (put (put vs " __cgen" "") " __mod" "") (put vs " __mod" m1)))))
+                (cstr (get-or vs2 " __cyc" ""))
+                (cg (get-or vs2 " __cgen" ""))
+                (has-t (and (fx> (len cg) 1) (fx= (byte cg 0) 43)))
+                (vdrop (if has-t (put vs2 " __cgen" (sub cg 1 (len cg))) vs2)))
+           (cond
+             ((and (fx= (len cstr) 0) (not new-var)) vs2)
+             ((fx= (len cstr) 0)
+              (let ((pfx (if has-t (vc-cg-pfx cg) "")))
+                (cond
+                  ((and has-t (vc-topo-ok? vs2 pfx vks -1 nil)) vs2)
+                  ((vc-inc-dfs vs2 (map) (list (cons "" vks)) 16 pfx
+                               (if has-t (vc-min-rank vs2 pfx vks t 1000000000000) 0))
+                   vdrop)
+                  (t (put vdrop " __cyc" "?")))))
+             (t (put vdrop " __cyc" "?"))))))))
+
+  ;; Encode cyclic keys as leading byte 1 followed by `<decimal len>:<bytes>` entries (injective over all byte strings).
+  (def- vc-enc-go ((ks (list str)) (sb !strbuf)) -> str
+    (cond
+      ((null ks) (strbuf-to-str sb))
+      ((fx= (len (car ks)) 0) (vc-enc-go (cdr ks) sb))
+      (t
+       (let* ((k (car ks))
+              ((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb (str (len k))) 58) k)))
+         (vc-enc-go (cdr ks) s1)))))
+
+  ;; Serialize a cycle map into a compact injective cache string (`""` when acyclic, `\x01<len>:<key>...` when cyclic).
+  (def v17-css-var-cycles-str ((cyc (map str i64))) -> str
+    (if (or (fx= (len cyc) 0) (and (fx= (len cyc) 1) (has cyc "")))
+      ""
+      (vc-enc-go (map-keys cyc) (strbuf-push-byte! (strbuf-new 64) 1))))
+
+  ;; Parse unsigned decimal integer in s[i, end), returning -1 on non-digit or overflow past 10^9.
+  (def- vc-parse-len ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57) (fx<= acc 100000000))
+          (vc-parse-len s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))
+          -1))))
+
+  ;; Decode length-prefixed cyclic variable names from s[i, n) back into a sentinel-tagged cycle map.
+  (def- vc-dec-go ((s str) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
+    (if (fx>= i n)
+      acc
+      (let ((col (bytes-find-byte s i 58)))
+        (if (fx<= col i)
+          acc
+          (let ((klen (vc-parse-len s i col 0)) (j (fx+ col 1)))
+            (if (or (fx< klen 0) (fx> klen (fx- n j)))
+              acc
+              (let ((e (fx+ j klen)))
+                (vc-dec-go s e n (if (fx> klen 0) (put acc (sub s j e) 1) acc)))))))))
+
+  ;; Reconstruct a sentinel-tagged cycle map from v17-css-var-cycles-str output (`""` -> empty in O(1)).
+  (def v17-css-var-cycles-dec ((enc str)) -> (map str i64)
+    (if (or (fx= (len enc) 0) (not (fx= (byte enc 0) 1))) (map "" 1) (vc-dec-go enc 1 (len enc) (map "" 1)))))
