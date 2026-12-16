@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -318,23 +318,24 @@ func xaAirRtPalExtNamesLoop(stk any, acc any) any {
 // Return the deduplicated libc/libSystem symbols the runtime itself imports (every PAL call-ext target): the
 // complete set of legitimate non-user external references of a relocatable object, also reserved from export-c.
 // Pure foreign-memory FFI/scan routines contain no `call-ext` forms and are omitted here to avoid redundant expansion.
+// Raw compact PAL forms are scanned directly here because no `$x*` shorthand introduces `call-ext`/`call-ext-raw`.
 func xaAirRtPalImportNames() any {
 	return xaAirRtPalExtNamesLoop(
 		xaAirRtPalConcat(
 			[]any{
 				xaAirRtPalVdsoResolver(),
 				xaAirRtPalVdsoClock(),
-				xaAirRtPalCoreRoutines(),
-				xaAirRtPalFsRoutines(),
-				xaAirRtPalSyncNetRoutines(),
-				xaAirRtPalCompatRoutines(),
+				xaAirRtPalCoreRaw(),
+				xaAirRtPalFsRaw(),
+				xaAirRtPalSyncNetRaw(),
+				xaAirRtPalCompatRaw(),
 				xaAirRtPalMutBytesCore(),
 				xaAirRtPalMutBytesWrite(),
 				xaAirRtPalDarwinReuseRoutines(),
 				xaAirRtPalLibTrimRoutines(),
 				xaAirRtPalLibExitTrimRoutines(),
 				xaAirRtPalLibFastRoutines(),
-				xaAirRtPalLibRoutines(),
+				xaAirRtPalLibRaw(),
 			},
 		),
 		nil,
@@ -981,22 +982,14 @@ func xaAirRtPalCoreMemory() any {
 			alSym("routine"),
 			"rt_pal_mmap_anon",
 			[]any{[]any{alSym("sz"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("m"),
-								alSym("i64"),
-								[]any{alSym("call-ext-raw"), "mmap", 0, 0, alSym("sz"), 3, 4098, -1, 0},
-							},
-						},
+						alSym("$x9"),
+						[]any{alSym("m"), []any{alSym("call-ext-raw"), "mmap", 0, 0, alSym("sz"), 3, 4098, -1, 0}},
 						[]any{
 							alSym("if"),
 							[]any{alSym("=="), alSym("m"), -1},
@@ -1033,19 +1026,9 @@ func xaAirRtPalCoreMemory() any {
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("m"),
-								alSym("i64"),
-								[]any{alSym("call-ext-raw"), "mmap", 0, 0, alSym("sz"), 3, 4098, -1, 0},
-							},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("=="), alSym("m"), -1},
-							[]any{alSym("tailcall"), "rt_pal_neg_errno_raw"},
-						},
+						alSym("$x9"),
+						[]any{alSym("m"), []any{alSym("call-ext-raw"), "mmap", 0, 0, alSym("sz"), 3, 4098, -1, 0}},
+						[]any{alSym("$x16"), []any{alSym("=="), alSym("m"), -1}, "rt_pal_neg_errno_raw"},
 						[]any{alSym("ret"), alSym("m")},
 					},
 				},
@@ -1068,28 +1051,23 @@ func xaAirRtPalCoreMemory() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_munmap",
-			[]any{[]any{alSym("addr"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("sz")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "munmap", 0, alSym("addr"), alSym("sz")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "munmap", 0, alSym("addr"), alSym("sz")},
 								},
 							},
 						},
@@ -1110,7 +1088,7 @@ func xaAirRtPalCoreMemory() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_munmap_raw",
-			[]any{[]any{alSym("addr"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("sz")}},
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
@@ -1119,27 +1097,20 @@ func xaAirRtPalCoreMemory() any {
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "munmap", 0, alSym("addr"), alSym("sz")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "munmap", 0, alSym("addr"), alSym("sz")},
 								},
 							},
 						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("<"), alSym("rc"), 0},
-							[]any{alSym("tailcall"), "rt_pal_neg_errno_raw"},
-						},
+						[]any{alSym("$x16"), []any{alSym("<"), alSym("rc"), 0}, "rt_pal_neg_errno_raw"},
 						[]any{alSym("ret"), 0},
 					},
 				},
@@ -1152,32 +1123,23 @@ func xaAirRtPalCoreMemory() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_mprotect",
-			[]any{
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("sz"), alSym("i64")},
-				[]any{alSym("prot"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("sz"), alSym("prot")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "mprotect", 0, alSym("addr"), alSym("sz"), alSym("prot")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "mprotect", 0, alSym("addr"), alSym("sz"), alSym("prot")},
 								},
 							},
 						},
@@ -1201,14 +1163,8 @@ func xaAirRtPalCoreMemory() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_madvise",
-			[]any{
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("sz"), alSym("i64")},
-				[]any{alSym("advice"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("sz"), alSym("advice")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{alSym("apple"), []any{alSym("ret"), 0}},
@@ -1225,10 +1181,8 @@ func xaAirRtPalCoreMemory() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_mlock",
-			[]any{[]any{alSym("addr"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("sz")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{alSym("apple"), []any{alSym("ret"), -38}},
@@ -1242,23 +1196,15 @@ func xaAirRtPalCoreMemory() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_mmap_file_ro",
-			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("sz")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("m"),
-								alSym("i64"),
-								[]any{alSym("call-ext-raw"), "mmap", 0, 0, alSym("sz"), 1, 2, alSym("fd"), 0},
-							},
-						},
+						alSym("$x9"),
+						[]any{alSym("m"), []any{alSym("call-ext-raw"), "mmap", 0, 0, alSym("sz"), 1, 2, alSym("fd"), 0}},
 						[]any{
 							alSym("if"),
 							[]any{alSym("=="), alSym("m"), -1},
@@ -1285,14 +1231,8 @@ func xaAirRtPalCoreMemory() any {
 				[]any{
 					alSym("darwin"),
 					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("prot_on"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("!="), alSym("write_p"), 0}, 0, 1},
-							},
-						},
+						alSym("$x9"),
+						[]any{alSym("prot_on"), []any{alSym("$x12"), alSym("write_p"), 0, 1}},
 						[]any{alSym("call-ext-raw-void"), "pthread_jit_write_protect_np", 0, alSym("prot_on")},
 					},
 				},
@@ -1305,22 +1245,14 @@ func xaAirRtPalCoreMemory() any {
 			alSym("routine"),
 			"rt_pal_jit_alloc",
 			[]any{[]any{alSym("sz"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("darwin"),
 					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("m"),
-								alSym("i64"),
-								[]any{alSym("call-ext-raw"), "mmap", 0, 0, alSym("sz"), 7, 6146, -1, 0},
-							},
-						},
+						alSym("$x9"),
+						[]any{alSym("m"), []any{alSym("call-ext-raw"), "mmap", 0, 0, alSym("sz"), 7, 6146, -1, 0}},
 						[]any{
 							alSym("if"),
 							[]any{alSym("=="), alSym("m"), -1},
@@ -1349,14 +1281,8 @@ func xaAirRtPalCoreMemory() any {
 				[]any{
 					alSym("darwin"),
 					[]any{
-						alSym("let"),
-						[]any{
-							[]any{
-								alSym("prot_on"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("!="), alSym("write_p"), 0}, 0, 1},
-							},
-						},
+						alSym("$x9"),
+						[]any{alSym("prot_on"), []any{alSym("$x12"), alSym("write_p"), 0, 1}},
 						[]any{alSym("call-ext-raw-void"), "pthread_jit_write_protect_np", 0, alSym("prot_on")},
 					},
 				},
@@ -1368,7 +1294,7 @@ func xaAirRtPalCoreMemory() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_jit_icache_invalidate",
-			[]any{[]any{alSym("addr"), alSym("i64")}, []any{alSym("sz"), alSym("i64")}},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("sz")}},
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
@@ -1387,10 +1313,16 @@ func xaAirRtPalCoreMemory() any {
 }
 
 // Return PAL flag translation, 4-class error normalization, and memory management routines.
-func xaAirRtPalCoreRoutines() any {
+// Raw compact PAL core memory, errno, and open-flag routines.
+// local
+func xaAirRtPalCoreRaw() any {
 	__th_1 := xaAirRtPalCoreMemory()
 	__th_2 := xaAppendFast(xaAirRtPalCoreErrno(), __th_1)
 	return xaAppendFast(xaAirRtPalCoreOpenFlags(), __th_2)
+}
+
+func xaAirRtPalCoreRoutines() any {
+	return xaAirRtW1nExpandList(xaAirRtPalCoreRaw(), nil, xaAirRtW1nStmpl(), nil)
 }
 
 // Provide basic thread creation, handle lookup, and joins.
@@ -1400,50 +1332,38 @@ func xaAirRtPalSyncNetThreads() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_thread_spawn",
-			[]any{
-				[]any{alSym("fn_ptr"), alSym("i64")},
-				[]any{alSym("arg"), alSym("i64")},
-				[]any{alSym("out_tid"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fn_ptr"), alSym("arg"), alSym("out_tid")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
+									alSym("trunc"),
+									alSym("i32"),
 									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{
-											alSym("call-ext-raw"),
-											"pthread_create",
-											0,
-											alSym("out_tid"),
-											0,
-											alSym("fn_ptr"),
-											alSym("arg"),
-										},
+										alSym("call-ext-raw"),
+										"pthread_create",
+										0,
+										alSym("out_tid"),
+										0,
+										alSym("fn_ptr"),
+										alSym("arg"),
 									},
 								},
 							},
 						},
 						[]any{
-							alSym("if"),
+							alSym("$x14"),
 							[]any{alSym("!="), alSym("rc"), 0},
-							[]any{
-								alSym("ret"),
-								[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("rc")}},
-							},
+							[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("rc")}},
 						},
 						[]any{alSym("ret"), 0},
 					},
@@ -1451,13 +1371,10 @@ func xaAirRtPalSyncNetThreads() any {
 				[]any{
 					alSym("portable"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
-							[]any{
-								alSym("rc"),
-								alSym("i64"),
-								[]any{alSym("call"), "rt_clone_thread", alSym("fn_ptr"), alSym("arg"), alSym("out_tid"), 0},
-							},
+							alSym("rc"),
+							[]any{alSym("call"), "rt_clone_thread", alSym("fn_ptr"), alSym("arg"), alSym("out_tid"), 0},
 						},
 						[]any{alSym("if"), []any{alSym("<"), alSym("rc"), 0}, []any{alSym("ret"), alSym("rc")}},
 						[]any{alSym("ret"), 0},
@@ -1469,16 +1386,17 @@ func xaAirRtPalSyncNetThreads() any {
 			alSym("routine"),
 			"rt_pal_spawn_thread",
 			[]any{
-				[]any{alSym("entry"), alSym("i64")},
-				[]any{alSym("arg"), alSym("i64")},
-				[]any{alSym("sbase"), alSym("i64")},
-				[]any{alSym("ssz"), alSym("i64")},
-				[]any{alSym("tc"), alSym("i64")},
-				[]any{alSym("counted"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("entry"),
+					alSym("arg"),
+					alSym("sbase"),
+					alSym("ssz"),
+					alSym("tc"),
+					alSym("counted"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
@@ -1503,40 +1421,44 @@ func xaAirRtPalSyncNetThreads() any {
 								[]any{alSym("+"), alSym("sbase"), []any{alSym("-"), alSym("ssz"), 64}},
 							},
 							[]any{alSym("dp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("desc")}},
-							[]any{alSym("attr_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 128}}},
-							[]any{alSym("hout_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+							[]any{
+								alSym("$x2"),
+								alSym("attr_i"),
+								[]any{alSym("ptr->i64"), []any{alSym("alloca"), 128}},
+								alSym("hout_i"),
+								[]any{alSym("ptr->i64"), []any{alSym("alloca"), 16}},
+							},
 						},
-						[]any{alSym("store"), alSym("i64"), alSym("dp"), 0, alSym("entry")},
-						[]any{alSym("store"), alSym("i64"), alSym("dp"), 8, alSym("arg")},
-						[]any{alSym("store"), alSym("i64"), alSym("dp"), 16, alSym("tc")},
 						[]any{
-							alSym("store"),
-							alSym("i64"),
+							alSym("$x3"),
 							alSym("dp"),
+							0,
+							alSym("entry"),
+							8,
+							alSym("arg"),
+							16,
+							alSym("tc"),
 							24,
 							[]any{alSym("tc-load"), alSym("ffi-host-gs")},
 						},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hout_i")}, 0, 0},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("arc"),
 								[]any{
-									alSym("arc"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{alSym("call-ext-raw"), "pthread_attr_init", 0, alSym("attr_i")},
-										},
+										alSym("trunc"),
+										alSym("i32"),
+										[]any{alSym("call-ext-raw"), "pthread_attr_init", 0, alSym("attr_i")},
 									},
 								},
 							},
 							[]any{
-								alSym("if"),
-								[]any{alSym("!="), alSym("arc"), 0},
+								alSym("$x12"),
+								alSym("arc"),
 								[]any{
 									alSym("ret"),
 									[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("arc")}},
@@ -1544,45 +1466,39 @@ func xaAirRtPalSyncNetThreads() any {
 							},
 						},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("src"),
 								[]any{
-									alSym("src"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
+										alSym("trunc"),
+										alSym("i32"),
 										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{
-												alSym("call-ext-raw"),
-												"pthread_attr_setstack",
-												0,
-												alSym("attr_i"),
-												[]any{alSym("+"), alSym("sbase"), 4096},
-												[]any{alSym("-"), alSym("ssz"), 4160},
-											},
+											alSym("call-ext-raw"),
+											"pthread_attr_setstack",
+											0,
+											alSym("attr_i"),
+											[]any{alSym("+"), alSym("sbase"), 4096},
+											[]any{alSym("-"), alSym("ssz"), 4160},
 										},
 									},
 								},
 							},
 							[]any{
-								alSym("if"),
+								alSym("$x11"),
 								[]any{alSym("!="), alSym("src"), 0},
+								[]any{alSym("call-ext-raw-void"), "pthread_attr_destroy", 0, alSym("attr_i")},
 								[]any{
-									alSym("progn"),
-									[]any{alSym("call-ext-raw-void"), "pthread_attr_destroy", 0, alSym("attr_i")},
-									[]any{
-										alSym("ret"),
-										[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("src")}},
-									},
+									alSym("ret"),
+									[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("src")}},
 								},
 							},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("counted"), 0},
+							alSym("$x12"),
+							alSym("counted"),
 							[]any{
 								alSym("xadd"),
 								alSym("i64"),
@@ -1592,39 +1508,36 @@ func xaAirRtPalSyncNetThreads() any {
 							},
 						},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("crc"),
 								[]any{
-									alSym("crc"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
+										alSym("trunc"),
+										alSym("i32"),
 										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{
-												alSym("call-ext-raw"),
-												"pthread_create",
-												0,
-												alSym("hout_i"),
-												alSym("attr_i"),
-												[]any{alSym("sym-addr"), "rt_thr_pthread_start"},
-												alSym("desc"),
-											},
+											alSym("call-ext-raw"),
+											"pthread_create",
+											0,
+											alSym("hout_i"),
+											alSym("attr_i"),
+											[]any{alSym("sym-addr"), "rt_thr_pthread_start"},
+											alSym("desc"),
 										},
 									},
 								},
 							},
 							[]any{alSym("call-ext-raw-void"), "pthread_attr_destroy", 0, alSym("attr_i")},
 							[]any{
-								alSym("if"),
-								[]any{alSym("!="), alSym("crc"), 0},
+								alSym("$x12"),
+								alSym("crc"),
 								[]any{
 									alSym("progn"),
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), alSym("counted"), 0},
+										alSym("$x12"),
+										alSym("counted"),
 										[]any{
 											alSym("xadd"),
 											alSym("i64"),
@@ -1639,43 +1552,39 @@ func xaAirRtPalSyncNetThreads() any {
 									},
 								},
 							},
-							[]any{
-								alSym("ret"),
-								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hout_i")}, 0},
-							},
+							[]any{alSym("ret"), []any{alSym("$x6"), alSym("hout_i"), 0}},
 						},
 					},
 				},
 				[]any{
 					alSym("android"),
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
-							[]any{alSym("hout_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+							alSym("hout_i"),
+							[]any{alSym("ptr->i64"), []any{alSym("alloca"), 16}},
+							alSym("lib_p"),
 							[]any{
-								alSym("lib_p"),
-								alSym("i64"),
+								alSym("if"),
 								[]any{
-									alSym("if"),
+									alSym("and"),
+									[]any{alSym("!="), alSym("counted"), 0},
 									[]any{
-										alSym("and"),
-										[]any{alSym("!="), alSym("counted"), 0},
+										alSym("!="),
 										[]any{
-											alSym("!="),
-											[]any{
-												alSym("load-acq"),
-												alSym("i64"),
-												[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
-												0,
-											},
+											alSym("load-acq"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
 											0,
 										},
+										0,
 									},
-									1,
-									0,
 								},
+								1,
+								0,
 							},
-							[]any{alSym("rc"), alSym("i64"), 0},
+							alSym("rc"),
+							0,
 						},
 						[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hout_i")}, 0, 0},
 						[]any{
@@ -1693,10 +1602,7 @@ func xaAirRtPalSyncNetThreads() any {
 							},
 						},
 						[]any{alSym("if"), []any{alSym("<"), alSym("rc"), 0}, []any{alSym("ret"), alSym("rc")}},
-						[]any{
-							alSym("ret"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("hout_i")}, 0},
-						},
+						[]any{alSym("ret"), []any{alSym("$x6"), alSym("hout_i"), 0}},
 					},
 				},
 				[]any{
@@ -1716,9 +1622,7 @@ func xaAirRtPalSyncNetThreads() any {
 			alSym("routine"),
 			"rt_pal_thread_handle",
 			nil,
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{alSym("static"), []any{alSym("ret"), []any{alSym("sys"), alSym("gettid")}}},
@@ -1726,7 +1630,7 @@ func xaAirRtPalSyncNetThreads() any {
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("if"),
+						alSym("$x14"),
 						[]any{
 							alSym("!="),
 							[]any{
@@ -1737,17 +1641,14 @@ func xaAirRtPalSyncNetThreads() any {
 							},
 							0,
 						},
-						[]any{
-							alSym("ret"),
-							[]any{alSym("or"), []any{alSym("call-ext-raw"), "pthread_self", 0}, []any{alSym("shl"), 1, 63}},
-						},
+						[]any{alSym("or"), []any{alSym("call-ext-raw"), "pthread_self", 0}, []any{alSym("shl"), 1, 63}},
 					},
 					[]any{alSym("ret"), 0},
 				},
 				[]any{
 					alSym("android"),
 					[]any{
-						alSym("if"),
+						alSym("$x14"),
 						[]any{
 							alSym("!="),
 							[]any{
@@ -1758,10 +1659,7 @@ func xaAirRtPalSyncNetThreads() any {
 							},
 							0,
 						},
-						[]any{
-							alSym("ret"),
-							[]any{alSym("or"), []any{alSym("call-ext-raw"), "pthread_self", 0}, []any{alSym("shl"), 1, 63}},
-						},
+						[]any{alSym("or"), []any{alSym("call-ext-raw"), "pthread_self", 0}, []any{alSym("shl"), 1, 63}},
 					},
 					[]any{alSym("ret"), 0},
 				},
@@ -1772,28 +1670,22 @@ func xaAirRtPalSyncNetThreads() any {
 			alSym("routine"),
 			"rt_pal_thread_tryjoin",
 			[]any{[]any{alSym("h"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{alSym("static"), []any{alSym("ret"), 0}},
 				[]any{
 					alSym("linux"),
 					[]any{
-						alSym("if"),
+						alSym("$x13"),
 						[]any{
-							alSym("=="),
+							alSym("sext"),
+							alSym("i64"),
 							[]any{
-								alSym("sext"),
-								alSym("i64"),
-								[]any{
-									alSym("trunc"),
-									alSym("i32"),
-									[]any{alSym("call-ext-raw"), "pthread_tryjoin_np", 0, alSym("h"), 0},
-								},
+								alSym("trunc"),
+								alSym("i32"),
+								[]any{alSym("call-ext-raw"), "pthread_tryjoin_np", 0, alSym("h"), 0},
 							},
-							0,
 						},
 						[]any{alSym("ret"), 1},
 					},
@@ -1824,19 +1716,16 @@ func xaAirRtPalSyncNetThreads() any {
 				[]any{
 					alSym("android"),
 					[]any{
-						alSym("if"),
+						alSym("$x11"),
 						[]any{alSym("<"), alSym("h"), 0},
 						[]any{
-							alSym("progn"),
-							[]any{
-								alSym("call-ext-raw-void"),
-								"pthread_join",
-								0,
-								[]any{alSym("and"), alSym("h"), 9223372036854775807},
-								0,
-							},
-							[]any{alSym("ret")},
+							alSym("call-ext-raw-void"),
+							"pthread_join",
+							0,
+							[]any{alSym("and"), alSym("h"), 9223372036854775807},
+							0,
 						},
+						[]any{alSym("ret")},
 					},
 					[]any{
 						alSym("if"),
@@ -2296,14 +2185,14 @@ func xaAirRtPalSyncNetSpawnTc() any {
 // Cache OS page size and initial main-stack VMA end from auxv once per process (never reset on shutdown).
 // local
 func xaAirRtPalSyncNetAuxv() any {
-	return []any{[]any{alSym("routine"), "rt_pal_auxv_query", []any{[]any{alSym("want_top"), alSym("i64")}, []any{alSym("fp"), alSym("i64")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard"), alSym("no-tc")}, []any{
+	return []any{[]any{alSym("routine"), "rt_pal_auxv_query", []any{[]any{alSym("$x7"), alSym("want_top"), alSym("fp")}}, alSym("->"), []any{alSym("i64")}, []any{alSym("attrs"), alSym("noguard"), alSym("no-tc")}, []any{
 		alSym("impl"),
 		[]any{alSym("static"), []any{alSym("ret"), 0}},
 		[]any{alSym("apple"), []any{alSym("ret"), 0}},
 		[]any{alSym("windows"), []any{alSym("ret"), 0}},
 		[]any{
 			alSym("x86-64-linux"),
-			[]any{alSym("if"), []any{alSym("=="), alSym("want_top"), 0}, []any{alSym("ret"), 4096}},
+			[]any{alSym("$x13"), alSym("want_top"), []any{alSym("ret"), 4096}},
 			[]any{
 				alSym("let*"),
 				[]any{
@@ -2318,20 +2207,20 @@ func xaAirRtPalSyncNetAuxv() any {
 					[]any{alSym("ctop"), alSym("i64"), []any{alSym("load-acq"), alSym("i64"), alSym("tp"), 0}},
 				},
 				[]any{
-					alSym("if"),
+					alSym("$x14"),
 					[]any{
 						alSym("or"),
 						[]any{alSym("!="), alSym("ctop"), 0},
 						[]any{alSym("=="), alSym("want_top"), 2},
 					},
-					[]any{alSym("ret"), alSym("ctop")},
+					alSym("ctop"),
 				},
 				[]any{
-					alSym("let"),
-					[]any{[]any{alSym("execfn"), alSym("i64"), []any{alSym("call-ext-raw"), "getauxval", 0, 31}}},
+					alSym("$x9"),
+					[]any{alSym("execfn"), []any{alSym("call-ext-raw"), "getauxval", 0, 31}},
 					[]any{
-						alSym("if"),
-						[]any{alSym("=="), alSym("execfn"), 0},
+						alSym("$x13"),
+						alSym("execfn"),
 						[]any{
 							alSym("progn"),
 							[]any{alSym("store-rel"), alSym("i64"), alSym("tp"), 0, 1},
@@ -2346,8 +2235,8 @@ func xaAirRtPalSyncNetAuxv() any {
 							[]any{alSym("u<"), []any{alSym("-"), alSym("execfn"), alSym("fp")}, 67108864},
 						},
 						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("p"), alSym("i64"), alSym("execfn")}, []any{alSym("n"), alSym("i64"), 0}},
+							alSym("$x9"),
+							[]any{alSym("p"), alSym("execfn"), alSym("n"), 0},
 							[]any{
 								alSym("while"),
 								[]any{
@@ -2370,28 +2259,19 @@ func xaAirRtPalSyncNetAuxv() any {
 								alSym("if"),
 								[]any{alSym("<"), alSym("n"), 4096},
 								[]any{
-									alSym("let"),
-									[]any{[]any{alSym("end"), alSym("i64"), []any{alSym("+"), alSym("p"), 1}}},
+									alSym("$x9"),
+									[]any{alSym("end"), []any{alSym("+"), alSym("p"), 1}},
 									[]any{
 										alSym("if"),
 										[]any{alSym("u<="), alSym("end"), -4096},
 										[]any{
-											alSym("let"),
+											alSym("$x9"),
+											[]any{alSym("top"), []any{alSym("and"), []any{alSym("+"), alSym("end"), 4095}, -4096}},
 											[]any{
-												[]any{
-													alSym("top"),
-													alSym("i64"),
-													[]any{alSym("and"), []any{alSym("+"), alSym("end"), 4095}, -4096},
-												},
-											},
-											[]any{
-												alSym("if"),
+												alSym("$x11"),
 												[]any{alSym("u>"), alSym("top"), alSym("fp")},
-												[]any{
-													alSym("progn"),
-													[]any{alSym("store-rel"), alSym("i64"), alSym("tp"), 0, alSym("top")},
-													[]any{alSym("ret"), alSym("top")},
-												},
+												[]any{alSym("store-rel"), alSym("i64"), alSym("tp"), 0, alSym("top")},
+												[]any{alSym("ret"), alSym("top")},
 											},
 										},
 									},
@@ -2415,24 +2295,24 @@ func xaAirRtPalSyncNetAuxv() any {
 					},
 				},
 				[]any{
-					alSym("if"),
-					[]any{alSym("=="), alSym("want_top"), 0},
+					alSym("$x13"),
+					alSym("want_top"),
 					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("cpg"), alSym("i64"), []any{alSym("load-acq"), alSym("i64"), alSym("cp"), 0}}},
-						[]any{alSym("if"), []any{alSym("!="), alSym("cpg"), 0}, []any{alSym("ret"), alSym("cpg")}},
+						alSym("$x9"),
+						[]any{alSym("cpg"), []any{alSym("load-acq"), alSym("i64"), alSym("cp"), 0}},
+						[]any{alSym("$x12"), alSym("cpg"), []any{alSym("ret"), alSym("cpg")}},
 					},
 					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("ctop"), alSym("i64"), []any{alSym("load-acq"), alSym("i64"), alSym("cp"), 8}}},
+						alSym("$x9"),
+						[]any{alSym("ctop"), []any{alSym("load-acq"), alSym("i64"), alSym("cp"), 8}},
 						[]any{
-							alSym("if"),
+							alSym("$x14"),
 							[]any{
 								alSym("or"),
 								[]any{alSym("!="), alSym("ctop"), 0},
 								[]any{alSym("=="), alSym("want_top"), 2},
 							},
-							[]any{alSym("ret"), alSym("ctop")},
+							alSym("ctop"),
 						},
 					},
 				},
@@ -2441,11 +2321,19 @@ func xaAirRtPalSyncNetAuxv() any {
 					[]any{
 						[]any{alSym("pth"), alSym("ptr"), []any{alSym("alloca"), 16}},
 						[]any{alSym("buf"), alSym("ptr"), []any{alSym("alloca"), 512}},
-						[]any{alSym("afd"), alSym("i64"), -4},
-						[]any{alSym("have"), alSym("i64"), 0},
-						[]any{alSym("pg"), alSym("i64"), 4096},
-						[]any{alSym("execfn"), alSym("i64"), 0},
-						[]any{alSym("done"), alSym("i64"), 0},
+						[]any{
+							alSym("$x2"),
+							alSym("afd"),
+							-4,
+							alSym("have"),
+							0,
+							alSym("pg"),
+							4096,
+							alSym("execfn"),
+							0,
+							alSym("done"),
+							0,
+						},
 					},
 					[]any{
 						alSym("store"),
@@ -2485,52 +2373,43 @@ func xaAirRtPalSyncNetAuxv() any {
 						},
 					},
 					[]any{
-						alSym("if"),
+						alSym("$x11"),
 						[]any{alSym("<"), alSym("afd"), 0},
 						[]any{
-							alSym("progn"),
+							alSym("$x11"),
 							[]any{
-								alSym("if"),
-								[]any{
-									alSym("and"),
-									[]any{alSym("!="), alSym("afd"), -24},
-									[]any{alSym("!="), alSym("afd"), -23},
-									[]any{alSym("!="), alSym("afd"), -12},
-								},
-								[]any{
-									alSym("progn"),
-									[]any{alSym("store-rel"), alSym("i64"), alSym("cp"), 0, 4096},
-									[]any{
-										alSym("if"),
-										[]any{alSym("!="), alSym("want_top"), 0},
-										[]any{alSym("store-rel"), alSym("i64"), alSym("cp"), 8, 1},
-									},
-								},
+								alSym("and"),
+								[]any{alSym("!="), alSym("afd"), -24},
+								[]any{alSym("!="), alSym("afd"), -23},
+								[]any{alSym("!="), alSym("afd"), -12},
 							},
-							[]any{alSym("ret"), []any{alSym("if"), []any{alSym("=="), alSym("want_top"), 0}, 4096, 0}},
+							[]any{alSym("store-rel"), alSym("i64"), alSym("cp"), 0, 4096},
+							[]any{
+								alSym("$x12"),
+								alSym("want_top"),
+								[]any{alSym("store-rel"), alSym("i64"), alSym("cp"), 8, 1},
+							},
 						},
+						[]any{alSym("ret"), []any{alSym("$x13"), alSym("want_top"), 4096, 0}},
 					},
 					[]any{
 						alSym("while"),
 						[]any{alSym("=="), alSym("done"), 0},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("nr"),
 								[]any{
-									alSym("nr"),
-									alSym("i64"),
-									[]any{
-										alSym("sys"),
-										alSym("read"),
-										alSym("afd"),
-										[]any{alSym("+"), []any{alSym("ptr->i64"), alSym("buf")}, alSym("have")},
-										[]any{alSym("-"), 512, alSym("have")},
-									},
+									alSym("sys"),
+									alSym("read"),
+									alSym("afd"),
+									[]any{alSym("+"), []any{alSym("ptr->i64"), alSym("buf")}, alSym("have")},
+									[]any{alSym("-"), 512, alSym("have")},
 								},
 							},
 							[]any{alSym("if"), []any{alSym("=="), alSym("nr"), -4}, []any{alSym("continue")}},
 							[]any{alSym("if"), []any{alSym("<="), alSym("nr"), 0}, []any{alSym("break")}},
-							[]any{alSym("set!"), alSym("have"), []any{alSym("+"), alSym("have"), alSym("nr")}},
+							[]any{alSym("$x23"), alSym("have"), alSym("nr")},
 							[]any{
 								alSym("let"),
 								[]any{[]any{alSym("off"), alSym("i64"), 0}},
@@ -2548,33 +2427,31 @@ func xaAirRtPalSyncNetAuxv() any {
 													[]any{alSym("+"), []any{alSym("ptr->i64"), alSym("buf")}, alSym("off")},
 												},
 											},
-											[]any{alSym("at"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ep"), 0}},
-											[]any{alSym("av"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ep"), 8}},
+											[]any{
+												alSym("$x2"),
+												alSym("at"),
+												[]any{alSym("load"), alSym("i64"), alSym("ep"), 0},
+												alSym("av"),
+												[]any{alSym("load"), alSym("i64"), alSym("ep"), 8},
+											},
 										},
+										[]any{alSym("$x15"), []any{alSym("=="), alSym("at"), 6}, alSym("pg"), alSym("av")},
+										[]any{alSym("$x15"), []any{alSym("=="), alSym("at"), 31}, alSym("execfn"), alSym("av")},
 										[]any{
-											alSym("if"),
-											[]any{alSym("=="), alSym("at"), 6},
-											[]any{alSym("set!"), alSym("pg"), alSym("av")},
-										},
-										[]any{
-											alSym("if"),
-											[]any{alSym("=="), alSym("at"), 31},
-											[]any{alSym("set!"), alSym("execfn"), alSym("av")},
-										},
-										[]any{
-											alSym("if"),
+											alSym("$x11"),
 											[]any{alSym("=="), alSym("at"), 0},
-											[]any{alSym("progn"), []any{alSym("set!"), alSym("done"), 1}, []any{alSym("break")}},
+											[]any{alSym("set!"), alSym("done"), 1},
+											[]any{alSym("break")},
 										},
 									},
 									[]any{alSym("set!"), alSym("off"), []any{alSym("+"), alSym("off"), 16}},
 								},
 								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("done"), 0},
+									alSym("$x13"),
+									alSym("done"),
 									[]any{
-										alSym("let"),
-										[]any{[]any{alSym("rem"), alSym("i64"), []any{alSym("-"), alSym("have"), alSym("off")}}},
+										alSym("$x9"),
+										[]any{alSym("rem"), []any{alSym("-"), alSym("have"), alSym("off")}},
 										[]any{
 											alSym("if"),
 											[]any{alSym("and"), []any{alSym(">"), alSym("rem"), 0}, []any{alSym(">"), alSym("off"), 0}},
@@ -2596,20 +2473,21 @@ func xaAirRtPalSyncNetAuxv() any {
 					},
 					[]any{alSym("sys-void"), alSym("close"), alSym("afd")},
 					[]any{
-						alSym("if"),
+						alSym("$x15"),
 						[]any{
 							alSym("or"),
 							[]any{alSym("<"), alSym("pg"), 4096},
 							[]any{alSym(">"), alSym("pg"), 65536},
 							[]any{alSym("!="), []any{alSym("and"), alSym("pg"), []any{alSym("-"), alSym("pg"), 1}}, 0},
 						},
-						[]any{alSym("set!"), alSym("pg"), 4096},
+						alSym("pg"),
+						4096,
 					},
 					[]any{alSym("store-rel"), alSym("i64"), alSym("cp"), 0, alSym("pg")},
-					[]any{alSym("if"), []any{alSym("=="), alSym("want_top"), 0}, []any{alSym("ret"), alSym("pg")}},
+					[]any{alSym("$x13"), alSym("want_top"), []any{alSym("ret"), alSym("pg")}},
 					[]any{
-						alSym("if"),
-						[]any{alSym("=="), alSym("execfn"), 0},
+						alSym("$x13"),
+						alSym("execfn"),
 						[]any{
 							alSym("progn"),
 							[]any{alSym("store-rel"), alSym("i64"), alSym("cp"), 8, 1},
@@ -2624,8 +2502,8 @@ func xaAirRtPalSyncNetAuxv() any {
 							[]any{alSym("u<"), []any{alSym("-"), alSym("execfn"), alSym("fp")}, 67108864},
 						},
 						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("p"), alSym("i64"), alSym("execfn")}, []any{alSym("n"), alSym("i64"), 0}},
+							alSym("$x9"),
+							[]any{alSym("p"), alSym("execfn"), alSym("n"), 0},
 							[]any{
 								alSym("while"),
 								[]any{
@@ -2648,35 +2526,31 @@ func xaAirRtPalSyncNetAuxv() any {
 								alSym("if"),
 								[]any{alSym("<"), alSym("n"), 4096},
 								[]any{
-									alSym("let*"),
+									alSym("$x8"),
 									[]any{
-										[]any{alSym("end"), alSym("i64"), []any{alSym("+"), alSym("p"), 1}},
-										[]any{alSym("pm"), alSym("i64"), []any{alSym("-"), alSym("pg"), 1}},
+										alSym("end"),
+										[]any{alSym("+"), alSym("p"), 1},
+										alSym("pm"),
+										[]any{alSym("-"), alSym("pg"), 1},
 									},
 									[]any{
 										alSym("if"),
 										[]any{alSym("u<="), alSym("end"), []any{alSym("-"), -1, alSym("pm")}},
 										[]any{
-											alSym("let"),
+											alSym("$x9"),
 											[]any{
+												alSym("top"),
 												[]any{
-													alSym("top"),
-													alSym("i64"),
-													[]any{
-														alSym("and"),
-														[]any{alSym("+"), alSym("end"), alSym("pm")},
-														[]any{alSym("xor"), alSym("pm"), -1},
-													},
+													alSym("and"),
+													[]any{alSym("+"), alSym("end"), alSym("pm")},
+													[]any{alSym("xor"), alSym("pm"), -1},
 												},
 											},
 											[]any{
-												alSym("if"),
+												alSym("$x11"),
 												[]any{alSym("u>"), alSym("top"), alSym("fp")},
-												[]any{
-													alSym("progn"),
-													[]any{alSym("store-rel"), alSym("i64"), alSym("cp"), 8, alSym("top")},
-													[]any{alSym("ret"), alSym("top")},
-												},
+												[]any{alSym("store-rel"), alSym("i64"), alSym("cp"), 8, alSym("top")},
+												[]any{alSym("ret"), alSym("top")},
 											},
 										},
 									},
@@ -2694,24 +2568,22 @@ func xaAirRtPalSyncNetAuxv() any {
 // Expose thread identity, stack bounds, and scheduler yield.
 // local
 func xaAirRtPalSyncNetStackAndYield() any {
-	return []any{[]any{
-		alSym("routine"),
-		"rt_pal_tid",
-		nil,
-		alSym("->"),
-		[]any{alSym("i64")},
-		[]any{alSym("attrs"), alSym("noguard")},
+	return []any{
 		[]any{
-			alSym("impl"),
+			alSym("routine"),
+			"rt_pal_tid",
+			nil,
+			alSym("i64"),
 			[]any{
-				alSym("apple"),
+				alSym("impl"),
 				[]any{
-					alSym("let*"),
+					alSym("apple"),
 					[]any{
-						[]any{alSym("tid_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 8}}},
+						alSym("$x8"),
 						[]any{
+							alSym("tid_i"),
+							[]any{alSym("ptr->i64"), []any{alSym("alloca"), 8}},
 							alSym("_rc"),
-							alSym("i64"),
 							[]any{
 								alSym("sext"),
 								alSym("i64"),
@@ -2722,232 +2594,188 @@ func xaAirRtPalSyncNetStackAndYield() any {
 								},
 							},
 						},
-					},
-					[]any{
-						alSym("ret"),
-						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tid_i")}, 0},
+						[]any{alSym("ret"), []any{alSym("$x6"), alSym("tid_i"), 0}},
 					},
 				},
+				[]any{alSym("portable"), []any{alSym("ret"), []any{alSym("sys"), alSym("gettid")}}},
 			},
-			[]any{alSym("portable"), []any{alSym("ret"), []any{alSym("sys"), alSym("gettid")}}},
 		},
-	}, []any{
-		alSym("routine"),
-		"rt_pal_stack_limit",
-		nil,
-		alSym("->"),
-		[]any{alSym("i64")},
-		[]any{alSym("attrs"), alSym("noguard")},
 		[]any{
-			alSym("impl"),
+			alSym("routine"),
+			"rt_pal_stack_limit",
+			nil,
+			alSym("i64"),
 			[]any{
-				alSym("apple"),
+				alSym("impl"),
 				[]any{
-					alSym("let*"),
+					alSym("apple"),
 					[]any{
-						[]any{alSym("self"), alSym("i64"), []any{alSym("call-ext-raw"), "pthread_self", 0}},
+						alSym("$x8"),
 						[]any{
+							alSym("self"),
+							[]any{alSym("call-ext-raw"), "pthread_self", 0},
 							alSym("top"),
-							alSym("i64"),
 							[]any{alSym("call-ext-raw"), "pthread_get_stackaddr_np", 0, alSym("self")},
-						},
-						[]any{
 							alSym("sz"),
-							alSym("i64"),
 							[]any{alSym("call-ext-raw"), "pthread_get_stacksize_np", 0, alSym("self")},
 						},
-					},
-					[]any{
-						alSym("if"),
 						[]any{
-							alSym("and"),
-							[]any{alSym("u>"), alSym("top"), alSym("sz")},
-							[]any{alSym("u>="), alSym("sz"), 131072},
-						},
-						[]any{alSym("ret"), []any{alSym("+"), []any{alSym("-"), alSym("top"), alSym("sz")}, 65536}},
-					},
-					[]any{
-						alSym("if"),
-						[]any{
-							alSym("and"),
-							[]any{alSym("u>"), alSym("top"), alSym("sz")},
-							[]any{alSym("u>="), alSym("sz"), 16384},
+							alSym("$x14"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("u>"), alSym("top"), alSym("sz")},
+								[]any{alSym("u>="), alSym("sz"), 131072},
+							},
+							[]any{alSym("+"), []any{alSym("-"), alSym("top"), alSym("sz")}, 65536},
 						},
 						[]any{
-							alSym("ret"),
+							alSym("$x14"),
+							[]any{
+								alSym("and"),
+								[]any{alSym("u>"), alSym("top"), alSym("sz")},
+								[]any{alSym("u>="), alSym("sz"), 16384},
+							},
 							[]any{
 								alSym("+"),
 								[]any{alSym("-"), alSym("top"), alSym("sz")},
 								[]any{alSym("shr"), alSym("sz"), 1},
 							},
 						},
+						[]any{alSym("ret"), []any{alSym("-"), []any{alSym("fp-get")}, 524288}},
 					},
-					[]any{alSym("ret"), []any{alSym("-"), []any{alSym("fp-get")}, 524288}},
 				},
-			},
-			[]any{
-				alSym("portable"),
 				[]any{
-					alSym("let"),
+					alSym("portable"),
 					[]any{
-						[]any{
-							alSym("lim"),
-							alSym("i64"),
-							[]any{
-								alSym("load"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_main_stk_limit"}},
-								0,
-							},
-						},
+						alSym("$x9"),
+						[]any{alSym("lim"), []any{alSym("$x6"), []any{alSym("sym-addr"), "rt_main_stk_limit"}, 0}},
+						[]any{alSym("$x12"), alSym("lim"), []any{alSym("ret"), alSym("lim")}},
+						[]any{alSym("ret"), []any{alSym("-"), []any{alSym("fp-get")}, 6291456}},
 					},
-					[]any{alSym("if"), []any{alSym("!="), alSym("lim"), 0}, []any{alSym("ret"), alSym("lim")}},
-					[]any{alSym("ret"), []any{alSym("-"), []any{alSym("fp-get")}, 6291456}},
 				},
 			},
 		},
-	}, []any{
-		alSym("routine"),
-		"rt_pal_stack_limit_raw",
-		nil,
-		alSym("->"),
-		[]any{alSym("i64")},
-		[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 		[]any{
-			alSym("impl"),
+			alSym("routine"),
+			"rt_pal_stack_limit_raw",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 			[]any{
-				alSym("static"),
+				alSym("impl"),
 				[]any{
-					alSym("let"),
+					alSym("static"),
 					[]any{
-						[]any{
-							alSym("lim"),
-							alSym("i64"),
-							[]any{
-								alSym("load"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_main_stk_limit"}},
-								0,
-							},
-						},
+						alSym("$x9"),
+						[]any{alSym("lim"), []any{alSym("$x6"), []any{alSym("sym-addr"), "rt_main_stk_limit"}, 0}},
+						[]any{alSym("$x12"), alSym("lim"), []any{alSym("ret"), alSym("lim")}},
+						[]any{alSym("ret"), []any{alSym("-"), []any{alSym("fp-get")}, 524288}},
 					},
-					[]any{alSym("if"), []any{alSym("!="), alSym("lim"), 0}, []any{alSym("ret"), alSym("lim")}},
-					[]any{alSym("ret"), []any{alSym("-"), []any{alSym("fp-get")}, 524288}},
 				},
-			},
-			[]any{
-				alSym("apple"),
 				[]any{
-					alSym("let*"),
+					alSym("apple"),
 					[]any{
-						[]any{alSym("fp"), alSym("i64"), []any{alSym("fp-get")}},
-						[]any{alSym("self"), alSym("i64"), []any{alSym("call-ext-raw"), "pthread_self", 0}},
+						alSym("$x8"),
 						[]any{
+							alSym("fp"),
+							[]any{alSym("fp-get")},
+							alSym("self"),
+							[]any{alSym("call-ext-raw"), "pthread_self", 0},
 							alSym("top"),
-							alSym("i64"),
 							[]any{alSym("call-ext-raw"), "pthread_get_stackaddr_np", 0, alSym("self")},
-						},
-						[]any{
 							alSym("sz"),
-							alSym("i64"),
 							[]any{alSym("call-ext-raw"), "pthread_get_stacksize_np", 0, alSym("self")},
-						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{
-							alSym("and"),
-							[]any{alSym("u>"), alSym("top"), alSym("sz")},
-							[]any{alSym("!="), alSym("sz"), 0},
-						},
-						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("base"), alSym("i64"), []any{alSym("-"), alSym("top"), alSym("sz")}}},
-							[]any{
-								alSym("if"),
-								[]any{
-									alSym("and"),
-									[]any{alSym("u>"), alSym("fp"), alSym("base")},
-									[]any{alSym("u<"), alSym("fp"), alSym("top")},
-								},
-								[]any{
-									alSym("progn"),
-									[]any{
-										alSym("if"),
-										[]any{alSym("u>="), alSym("sz"), 131072},
-										[]any{alSym("ret"), []any{alSym("+"), alSym("base"), 65536}},
-									},
-									[]any{
-										alSym("if"),
-										[]any{alSym("u>="), alSym("sz"), 16384},
-										[]any{alSym("ret"), []any{alSym("+"), alSym("base"), []any{alSym("shr"), alSym("sz"), 1}}},
-									},
-								},
-							},
-							[]any{alSym("ret"), -1},
-						},
-					},
-					[]any{alSym("ret"), []any{alSym("-"), alSym("fp"), 524288}},
-				},
-			},
-			[]any{
-				alSym("portable"),
-				[]any{
-					alSym("let*"),
-					[]any{
-						[]any{alSym("fp"), alSym("i64"), []any{alSym("fp-get")}},
-						[]any{alSym("ptop"), alSym("i64"), []any{alSym("call"), "rt_pal_auxv_query", 2, 0}},
-					},
-					[]any{
-						alSym("if"),
-						[]any{
-							alSym("or"),
-							[]any{alSym("=="), alSym("ptop"), 0},
-							[]any{
-								alSym("and"),
-								[]any{alSym("u>"), alSym("ptop"), 1},
-								[]any{alSym("u<"), alSym("fp"), alSym("ptop")},
-								[]any{alSym("u<"), []any{alSym("-"), alSym("ptop"), alSym("fp")}, 67108864},
-							},
 						},
 						[]any{
 							alSym("if"),
-							[]any{alSym("=="), []any{alSym("sys"), alSym("gettid")}, []any{alSym("sys"), alSym("getpid")}},
 							[]any{
-								alSym("let*"),
+								alSym("and"),
+								[]any{alSym("u>"), alSym("top"), alSym("sz")},
+								[]any{alSym("!="), alSym("sz"), 0},
+							},
+							[]any{
+								alSym("$x9"),
+								[]any{alSym("base"), []any{alSym("-"), alSym("top"), alSym("sz")}},
 								[]any{
-									[]any{alSym("rlim"), alSym("ptr"), []any{alSym("alloca"), 16}},
+									alSym("$x11"),
 									[]any{
-										alSym("rrc"),
-										alSym("i64"),
-										[]any{alSym("sys"), alSym("prlimit64"), 0, 3, 0, []any{alSym("ptr->i64"), alSym("rlim")}},
+										alSym("and"),
+										[]any{alSym("u>"), alSym("fp"), alSym("base")},
+										[]any{alSym("u<"), alSym("fp"), alSym("top")},
+									},
+									[]any{
+										alSym("$x14"),
+										[]any{alSym("u>="), alSym("sz"), 131072},
+										[]any{alSym("+"), alSym("base"), 65536},
+									},
+									[]any{
+										alSym("$x14"),
+										[]any{alSym("u>="), alSym("sz"), 16384},
+										[]any{alSym("+"), alSym("base"), []any{alSym("shr"), alSym("sz"), 1}},
 									},
 								},
+								[]any{alSym("ret"), -1},
+							},
+						},
+						[]any{alSym("ret"), []any{alSym("-"), alSym("fp"), 524288}},
+					},
+				},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("$x8"),
+						[]any{
+							alSym("fp"),
+							[]any{alSym("fp-get")},
+							alSym("ptop"),
+							[]any{alSym("call"), "rt_pal_auxv_query", 2, 0},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("or"),
+								[]any{alSym("=="), alSym("ptop"), 0},
 								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("rrc"), 0},
+									alSym("and"),
+									[]any{alSym("u>"), alSym("ptop"), 1},
+									[]any{alSym("u<"), alSym("fp"), alSym("ptop")},
+									[]any{alSym("u<"), []any{alSym("-"), alSym("ptop"), alSym("fp")}, 67108864},
+								},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), []any{alSym("sys"), alSym("gettid")}, []any{alSym("sys"), alSym("getpid")}},
+								[]any{
+									alSym("let*"),
 									[]any{
-										alSym("let"),
+										[]any{alSym("rlim"), alSym("ptr"), []any{alSym("alloca"), 16}},
 										[]any{
+											alSym("rrc"),
+											alSym("i64"),
+											[]any{alSym("sys"), alSym("prlimit64"), 0, 3, 0, []any{alSym("ptr->i64"), alSym("rlim")}},
+										},
+									},
+									[]any{
+										alSym("$x13"),
+										alSym("rrc"),
+										[]any{
+											alSym("$x9"),
 											[]any{
 												alSym("slim"),
-												alSym("i64"),
 												[]any{alSym("and"), []any{alSym("load"), alSym("i64"), alSym("rlim"), 0}, -4096},
 											},
-										},
-										[]any{
-											alSym("if"),
 											[]any{
-												alSym("and"),
-												[]any{alSym("u>="), alSym("slim"), 16384},
-												[]any{alSym("u<="), alSym("slim"), 67108864},
-											},
-											[]any{
-												alSym("let"),
+												alSym("if"),
 												[]any{
+													alSym("and"),
+													[]any{alSym("u>="), alSym("slim"), 16384},
+													[]any{alSym("u<="), alSym("slim"), 67108864},
+												},
+												[]any{
+													alSym("$x9"),
 													[]any{
 														alSym("top"),
-														alSym("i64"),
 														[]any{
 															alSym("if"),
 															[]any{alSym("u>"), alSym("ptop"), 1},
@@ -2955,27 +2783,28 @@ func xaAirRtPalSyncNetStackAndYield() any {
 															[]any{alSym("call"), "rt_pal_auxv_query", 1, alSym("fp")},
 														},
 													},
-												},
-												[]any{
-													alSym("if"),
 													[]any{
-														alSym("and"),
-														[]any{alSym("u>"), alSym("top"), 1},
-														[]any{alSym("u>"), alSym("top"), alSym("slim")},
-													},
-													[]any{
-														alSym("let"),
-														[]any{[]any{alSym("bot"), alSym("i64"), []any{alSym("-"), alSym("top"), alSym("slim")}}},
+														alSym("if"),
 														[]any{
-															alSym("if"),
+															alSym("and"),
+															[]any{alSym("u>"), alSym("top"), 1},
+															[]any{alSym("u>"), alSym("top"), alSym("slim")},
+														},
+														[]any{
+															alSym("let"),
+															[]any{[]any{alSym("bot"), alSym("i64"), []any{alSym("-"), alSym("top"), alSym("slim")}}},
 															[]any{
-																alSym("and"),
-																[]any{alSym("u<"), alSym("fp"), alSym("top")},
-																[]any{alSym("u>"), alSym("fp"), alSym("bot")},
-															},
-															[]any{
-																alSym("ret"),
-																[]any{alSym("+"), alSym("bot"), []any{alSym("if"), []any{alSym("u>="), alSym("slim"), 131072}, 65536, []any{alSym("shr"), alSym("slim"), 1}}},
+																alSym("$x14"),
+																[]any{
+																	alSym("and"),
+																	[]any{alSym("u<"), alSym("fp"), alSym("top")},
+																	[]any{alSym("u>"), alSym("fp"), alSym("bot")},
+																},
+																[]any{
+																	alSym("+"),
+																	alSym("bot"),
+																	[]any{alSym("if"), []any{alSym("u>="), alSym("slim"), 131072}, 65536, []any{alSym("shr"), alSym("slim"), 1}},
+																},
 															},
 														},
 													},
@@ -2986,17 +2815,18 @@ func xaAirRtPalSyncNetStackAndYield() any {
 								},
 							},
 						},
-					},
-					[]any{
-						alSym("let*"),
 						[]any{
-							[]any{alSym("attr_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 64}}},
-							[]any{alSym("addr_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 8}}},
-							[]any{alSym("sz_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 8}}},
-							[]any{alSym("self"), alSym("i64"), []any{alSym("call-ext-raw"), "pthread_self", 0}},
+							alSym("$x8"),
 							[]any{
+								alSym("attr_i"),
+								[]any{alSym("ptr->i64"), []any{alSym("alloca"), 64}},
+								alSym("addr_i"),
+								[]any{alSym("ptr->i64"), []any{alSym("alloca"), 8}},
+								alSym("sz_i"),
+								[]any{alSym("ptr->i64"), []any{alSym("alloca"), 8}},
+								alSym("self"),
+								[]any{alSym("call-ext-raw"), "pthread_self", 0},
 								alSym("rc1"),
-								alSym("i64"),
 								[]any{
 									alSym("sext"),
 									alSym("i64"),
@@ -3007,16 +2837,13 @@ func xaAirRtPalSyncNetStackAndYield() any {
 									},
 								},
 							},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("=="), alSym("rc1"), 0},
 							[]any{
-								alSym("let"),
+								alSym("$x13"),
+								alSym("rc1"),
 								[]any{
+									alSym("$x9"),
 									[]any{
 										alSym("rc2"),
-										alSym("i64"),
 										[]any{
 											alSym("sext"),
 											alSym("i64"),
@@ -3034,39 +2861,31 @@ func xaAirRtPalSyncNetStackAndYield() any {
 											},
 										},
 									},
-								},
-								[]any{alSym("call-ext-raw-void"), "pthread_attr_destroy", 0, alSym("attr_i")},
-								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("rc2"), 0},
+									[]any{alSym("call-ext-raw-void"), "pthread_attr_destroy", 0, alSym("attr_i")},
 									[]any{
-										alSym("let"),
+										alSym("$x13"),
+										alSym("rc2"),
 										[]any{
+											alSym("$x9"),
 											[]any{
 												alSym("base"),
-												alSym("i64"),
-												[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("addr_i")}, 0},
-											},
-											[]any{
+												[]any{alSym("$x6"), alSym("addr_i"), 0},
 												alSym("sz"),
-												alSym("i64"),
-												[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sz_i")}, 0},
-											},
-										},
-										[]any{
-											alSym("if"),
-											[]any{
-												alSym("and"),
-												[]any{alSym("!="), alSym("base"), 0},
-												[]any{alSym("u<="), alSym("base"), []any{alSym("-"), -1, alSym("sz")}},
+												[]any{alSym("$x6"), alSym("sz_i"), 0},
 											},
 											[]any{
-												alSym("let*"),
+												alSym("if"),
 												[]any{
-													[]any{alSym("end"), alSym("i64"), []any{alSym("+"), alSym("base"), alSym("sz")}},
+													alSym("and"),
+													[]any{alSym("!="), alSym("base"), 0},
+													[]any{alSym("u<="), alSym("base"), []any{alSym("-"), -1, alSym("sz")}},
+												},
+												[]any{
+													alSym("$x8"),
 													[]any{
+														alSym("end"),
+														[]any{alSym("+"), alSym("base"), alSym("sz")},
 														alSym("hi"),
-														alSym("i64"),
 														[]any{
 															alSym("if"),
 															[]any{alSym("u<="), alSym("end"), -4097},
@@ -3074,53 +2893,51 @@ func xaAirRtPalSyncNetStackAndYield() any {
 															-1,
 														},
 													},
-												},
-												[]any{
-													alSym("if"),
 													[]any{
-														alSym("and"),
-														[]any{alSym("u>"), alSym("fp"), alSym("base")},
-														[]any{alSym("u<"), alSym("fp"), alSym("hi")},
-													},
-													[]any{
-														alSym("progn"),
+														alSym("$x11"),
 														[]any{
-															alSym("if"),
-															[]any{alSym("u>="), alSym("sz"), 131072},
-															[]any{alSym("ret"), []any{alSym("+"), alSym("base"), 65536}},
+															alSym("and"),
+															[]any{alSym("u>"), alSym("fp"), alSym("base")},
+															[]any{alSym("u<"), alSym("fp"), alSym("hi")},
 														},
 														[]any{
-															alSym("if"),
+															alSym("$x14"),
+															[]any{alSym("u>="), alSym("sz"), 131072},
+															[]any{alSym("+"), alSym("base"), 65536},
+														},
+														[]any{
+															alSym("$x14"),
 															[]any{alSym("u>="), alSym("sz"), 16384},
-															[]any{alSym("ret"), []any{alSym("+"), alSym("base"), []any{alSym("shr"), alSym("sz"), 1}}},
+															[]any{alSym("+"), alSym("base"), []any{alSym("shr"), alSym("sz"), 1}},
 														},
 													},
 												},
 											},
+											[]any{alSym("ret"), -1},
 										},
-										[]any{alSym("ret"), -1},
 									},
 								},
 							},
+							[]any{alSym("ret"), []any{alSym("-"), alSym("fp"), 524288}},
 						},
-						[]any{alSym("ret"), []any{alSym("-"), alSym("fp"), 524288}},
 					},
 				},
 			},
 		},
-	}, []any{
-		alSym("routine"),
-		"rt_pal_sched_yield",
-		nil,
-		alSym("->"),
-		nil,
-		[]any{alSym("attrs"), alSym("noguard")},
 		[]any{
-			alSym("impl"),
-			[]any{alSym("apple"), []any{alSym("call-ext-raw-void"), "sched_yield", 0}},
-			[]any{alSym("portable"), []any{alSym("sys-void"), alSym("sched_yield")}},
+			alSym("routine"),
+			"rt_pal_sched_yield",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{alSym("apple"), []any{alSym("call-ext-raw-void"), "sched_yield", 0}},
+				[]any{alSym("portable"), []any{alSym("sys-void"), alSym("sched_yield")}},
+			},
 		},
-	}}
+	}
 }
 
 // Provide futex setup, teardown, wait, and wake across native ABIs.
@@ -3139,56 +2956,41 @@ func xaAirRtPalSyncNetFutex() any {
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
-						[]any{
-							[]any{alSym("base"), alSym("i64"), []any{alSym("sym-addr"), "rt_pal_futex_table"}},
-							[]any{alSym("i"), alSym("i64"), 0},
-						},
+						alSym("$x9"),
+						[]any{alSym("base"), []any{alSym("sym-addr"), "rt_pal_futex_table"}, alSym("i"), 0},
 						[]any{
 							alSym("while"),
 							[]any{alSym("<"), alSym("i"), 64},
 							[]any{
-								alSym("let*"),
+								alSym("$x8"),
 								[]any{
+									alSym("b"),
+									[]any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("i"), 7}},
+									alSym("rc1"),
 									[]any{
-										alSym("b"),
-										alSym("i64"),
-										[]any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("i"), 7}},
-									},
-									[]any{
-										alSym("rc1"),
+										alSym("sext"),
 										alSym("i64"),
 										[]any{
-											alSym("sext"),
-											alSym("i64"),
-											[]any{
-												alSym("trunc"),
-												alSym("i32"),
-												[]any{alSym("call-ext-raw"), "pthread_mutex_init", 0, alSym("b"), 0},
-											},
+											alSym("trunc"),
+											alSym("i32"),
+											[]any{alSym("call-ext-raw"), "pthread_mutex_init", 0, alSym("b"), 0},
 										},
 									},
 								},
 								[]any{
-									alSym("if"),
-									[]any{alSym("!="), alSym("rc1"), 0},
+									alSym("$x12"),
+									alSym("rc1"),
 									[]any{
 										alSym("progn"),
 										[]any{
-											alSym("let"),
-											[]any{[]any{alSym("j"), alSym("i64"), []any{alSym("-"), alSym("i"), 1}}},
+											alSym("$x9"),
+											[]any{alSym("j"), []any{alSym("-"), alSym("i"), 1}},
 											[]any{
 												alSym("while"),
 												[]any{alSym(">="), alSym("j"), 0},
 												[]any{
-													alSym("let"),
-													[]any{
-														[]any{
-															alSym("bj"),
-															alSym("i64"),
-															[]any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("j"), 7}},
-														},
-													},
+													alSym("$x9"),
+													[]any{alSym("bj"), []any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("j"), 7}}},
 													[]any{alSym("call-ext-raw-void"), "pthread_cond_destroy", 0, []any{alSym("+"), alSym("bj"), 64}},
 													[]any{alSym("call-ext-raw-void"), "pthread_mutex_destroy", 0, alSym("bj")},
 													[]any{
@@ -3209,43 +3011,34 @@ func xaAirRtPalSyncNetFutex() any {
 									},
 								},
 								[]any{
-									alSym("let"),
+									alSym("$x9"),
 									[]any{
+										alSym("rc2"),
 										[]any{
-											alSym("rc2"),
+											alSym("sext"),
 											alSym("i64"),
 											[]any{
-												alSym("sext"),
-												alSym("i64"),
-												[]any{
-													alSym("trunc"),
-													alSym("i32"),
-													[]any{alSym("call-ext-raw"), "pthread_cond_init", 0, []any{alSym("+"), alSym("b"), 64}, 0},
-												},
+												alSym("trunc"),
+												alSym("i32"),
+												[]any{alSym("call-ext-raw"), "pthread_cond_init", 0, []any{alSym("+"), alSym("b"), 64}, 0},
 											},
 										},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), alSym("rc2"), 0},
+										alSym("$x12"),
+										alSym("rc2"),
 										[]any{
 											alSym("progn"),
 											[]any{alSym("call-ext-raw-void"), "pthread_mutex_destroy", 0, alSym("b")},
 											[]any{
-												alSym("let"),
-												[]any{[]any{alSym("j"), alSym("i64"), []any{alSym("-"), alSym("i"), 1}}},
+												alSym("$x9"),
+												[]any{alSym("j"), []any{alSym("-"), alSym("i"), 1}},
 												[]any{
 													alSym("while"),
 													[]any{alSym(">="), alSym("j"), 0},
 													[]any{
-														alSym("let"),
-														[]any{
-															[]any{
-																alSym("bj"),
-																alSym("i64"),
-																[]any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("j"), 7}},
-															},
-														},
+														alSym("$x9"),
+														[]any{alSym("bj"), []any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("j"), 7}}},
 														[]any{alSym("call-ext-raw-void"), "pthread_cond_destroy", 0, []any{alSym("+"), alSym("bj"), 64}},
 														[]any{alSym("call-ext-raw-void"), "pthread_mutex_destroy", 0, alSym("bj")},
 														[]any{
@@ -3294,35 +3087,17 @@ func xaAirRtPalSyncNetFutex() any {
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
-						[]any{
-							[]any{alSym("base"), alSym("i64"), []any{alSym("sym-addr"), "rt_pal_futex_table"}},
-							[]any{alSym("i"), alSym("i64"), 0},
-						},
+						alSym("$x9"),
+						[]any{alSym("base"), []any{alSym("sym-addr"), "rt_pal_futex_table"}, alSym("i"), 0},
 						[]any{
 							alSym("while"),
 							[]any{alSym("<"), alSym("i"), 64},
 							[]any{
-								alSym("let"),
+								alSym("$x9"),
+								[]any{alSym("b"), []any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("i"), 7}}},
 								[]any{
-									[]any{
-										alSym("b"),
-										alSym("i64"),
-										[]any{alSym("+"), alSym("base"), []any{alSym("shl"), alSym("i"), 7}},
-									},
-								},
-								[]any{
-									alSym("if"),
-									[]any{
-										alSym("!="),
-										[]any{
-											alSym("load"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("b"), 112}},
-											0,
-										},
-										0,
-									},
+									alSym("$x12"),
+									[]any{alSym("$x6"), []any{alSym("+"), alSym("b"), 112}, 0},
 									[]any{
 										alSym("progn"),
 										[]any{alSym("call-ext-raw-void"), "pthread_cond_destroy", 0, []any{alSym("+"), alSym("b"), 64}},
@@ -3347,97 +3122,70 @@ func xaAirRtPalSyncNetFutex() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_futex_wait",
-			[]any{
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("expected"), alSym("i64")},
-				[]any{alSym("timeout_ns"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("expected"), alSym("timeout_ns")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
+							alSym("idx"),
+							[]any{alSym("and"), []any{alSym("shr"), alSym("addr"), 3}, 63},
+							alSym("b"),
 							[]any{
-								alSym("idx"),
-								alSym("i64"),
-								[]any{alSym("and"), []any{alSym("shr"), alSym("addr"), 3}, 63},
+								alSym("+"),
+								[]any{alSym("sym-addr"), "rt_pal_futex_table"},
+								[]any{alSym("shl"), alSym("idx"), 7},
 							},
+							alSym("rc_lk"),
 							[]any{
-								alSym("b"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("+"),
-									[]any{alSym("sym-addr"), "rt_pal_futex_table"},
-									[]any{alSym("shl"), alSym("idx"), 7},
-								},
-							},
-							[]any{
-								alSym("rc_lk"),
-								alSym("i64"),
-								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "pthread_mutex_lock", 0, alSym("b")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "pthread_mutex_lock", 0, alSym("b")},
 								},
 							},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("rc_lk"), 0},
+							alSym("$x12"),
+							alSym("rc_lk"),
 							[]any{
 								alSym("ret"),
 								[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("rc_lk")}},
 							},
 						},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("cur"),
 								[]any{
-									alSym("cur"),
+									alSym("sext"),
 									alSym("i64"),
-									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{alSym("load-acq"), alSym("i32"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
-									},
+									[]any{alSym("load-acq"), alSym("i32"), []any{alSym("i64->ptr"), alSym("addr")}, 0},
 								},
-								[]any{
-									alSym("exp32"),
-									alSym("i64"),
-									[]any{alSym("sext"), alSym("i64"), []any{alSym("trunc"), alSym("i32"), alSym("expected")}},
-								},
+								alSym("exp32"),
+								[]any{alSym("sext"), alSym("i64"), []any{alSym("trunc"), alSym("i32"), alSym("expected")}},
 							},
 							[]any{
-								alSym("if"),
+								alSym("$x11"),
 								[]any{alSym("!="), alSym("cur"), alSym("exp32")},
-								[]any{
-									alSym("progn"),
-									[]any{alSym("call-ext-raw-void"), "pthread_mutex_unlock", 0, alSym("b")},
-									[]any{alSym("ret"), -11},
-								},
-							},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("<"), alSym("timeout_ns"), -1},
-							[]any{
-								alSym("progn"),
 								[]any{alSym("call-ext-raw-void"), "pthread_mutex_unlock", 0, alSym("b")},
-								[]any{alSym("ret"), -22},
+								[]any{alSym("ret"), -11},
 							},
 						},
 						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("rc_w"), alSym("i64"), 0}},
+							alSym("$x11"),
+							[]any{alSym("<"), alSym("timeout_ns"), -1},
+							[]any{alSym("call-ext-raw-void"), "pthread_mutex_unlock", 0, alSym("b")},
+							[]any{alSym("ret"), -22},
+						},
+						[]any{
+							alSym("$x9"),
+							[]any{alSym("rc_w"), 0},
 							[]any{
 								alSym("if"),
 								[]any{alSym("=="), alSym("timeout_ns"), -1},
@@ -3467,16 +3215,10 @@ func xaAirRtPalSyncNetFutex() any {
 										[]any{alSym("ts"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("ts_i")}},
 									},
 									[]any{
-										alSym("store"),
-										alSym("i64"),
+										alSym("$x3"),
 										alSym("ts"),
 										0,
 										[]any{alSym("sdiv"), alSym("timeout_ns"), 1000000000},
-									},
-									[]any{
-										alSym("store"),
-										alSym("i64"),
-										alSym("ts"),
 										8,
 										[]any{alSym("srem"), alSym("timeout_ns"), 1000000000},
 									},
@@ -3503,7 +3245,7 @@ func xaAirRtPalSyncNetFutex() any {
 								},
 							},
 							[]any{alSym("call-ext-raw-void"), "pthread_mutex_unlock", 0, alSym("b")},
-							[]any{alSym("if"), []any{alSym("=="), alSym("rc_w"), 0}, []any{alSym("ret"), 0}},
+							[]any{alSym("$x13"), alSym("rc_w"), []any{alSym("ret"), 0}},
 							[]any{
 								alSym("ret"),
 								[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("rc_w")}},
@@ -3525,16 +3267,10 @@ func xaAirRtPalSyncNetFutex() any {
 							alSym("let*"),
 							[]any{[]any{alSym("ts"), alSym("ptr"), []any{alSym("alloca"), 16}}},
 							[]any{
-								alSym("store"),
-								alSym("i64"),
+								alSym("$x3"),
 								alSym("ts"),
 								0,
 								[]any{alSym("sdiv"), alSym("timeout_ns"), 1000000000},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("ts"),
 								8,
 								[]any{alSym("srem"), alSym("timeout_ns"), 1000000000},
 							},
@@ -3559,72 +3295,58 @@ func xaAirRtPalSyncNetFutex() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_futex_wake",
-			[]any{[]any{alSym("addr"), alSym("i64")}, []any{alSym("count"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("count")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
+							alSym("idx"),
+							[]any{alSym("and"), []any{alSym("shr"), alSym("addr"), 3}, 63},
+							alSym("b"),
 							[]any{
-								alSym("idx"),
-								alSym("i64"),
-								[]any{alSym("and"), []any{alSym("shr"), alSym("addr"), 3}, 63},
+								alSym("+"),
+								[]any{alSym("sym-addr"), "rt_pal_futex_table"},
+								[]any{alSym("shl"), alSym("idx"), 7},
 							},
+							alSym("rc_lk"),
 							[]any{
-								alSym("b"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("+"),
-									[]any{alSym("sym-addr"), "rt_pal_futex_table"},
-									[]any{alSym("shl"), alSym("idx"), 7},
-								},
-							},
-							[]any{
-								alSym("rc_lk"),
-								alSym("i64"),
-								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "pthread_mutex_lock", 0, alSym("b")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "pthread_mutex_lock", 0, alSym("b")},
 								},
 							},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("rc_lk"), 0},
+							alSym("$x12"),
+							alSym("rc_lk"),
 							[]any{
 								alSym("ret"),
 								[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("rc_lk")}},
 							},
 						},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("rc_w"),
 								[]any{
-									alSym("rc_w"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{alSym("call-ext-raw"), "pthread_cond_broadcast", 0, []any{alSym("+"), alSym("b"), 64}},
-										},
+										alSym("trunc"),
+										alSym("i32"),
+										[]any{alSym("call-ext-raw"), "pthread_cond_broadcast", 0, []any{alSym("+"), alSym("b"), 64}},
 									},
 								},
 							},
 							[]any{alSym("call-ext-raw-void"), "pthread_mutex_unlock", 0, alSym("b")},
-							[]any{alSym("if"), []any{alSym("=="), alSym("rc_w"), 0}, []any{alSym("ret"), 0}},
+							[]any{alSym("$x13"), alSym("rc_w"), []any{alSym("ret"), 0}},
 							[]any{
 								alSym("ret"),
 								[]any{alSym("-"), 0, []any{alSym("call"), "rt_pal_map_os_errno", alSym("rc_w")}},
@@ -3651,23 +3373,17 @@ func xaAirRtPalSyncNetSockaddr() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sockaddr_to_darwin",
+			[]any{[]any{alSym("$x7"), alSym("src"), alSym("slen"), alSym("dst")}},
+			alSym("i64"),
 			[]any{
-				[]any{alSym("src"), alSym("i64")},
-				[]any{alSym("slen"), alSym("i64")},
-				[]any{alSym("dst"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("if"),
+				alSym("$x14"),
 				[]any{
 					alSym("or"),
 					[]any{alSym("=="), alSym("src"), 0},
 					[]any{alSym("<"), alSym("slen"), 2},
 					[]any{alSym(">"), alSym("slen"), 128},
 				},
-				[]any{alSym("ret"), alSym("src")},
+				alSym("src"),
 			},
 			[]any{
 				alSym("memcpy"),
@@ -3676,79 +3392,39 @@ func xaAirRtPalSyncNetSockaddr() any {
 				alSym("slen"),
 			},
 			[]any{
-				alSym("let"),
+				alSym("$x9"),
 				[]any{
-					[]any{
-						alSym("b0"),
-						alSym("i64"),
-						[]any{
-							alSym("zext"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("dst")}, 0},
-						},
-					},
-					[]any{
-						alSym("b1"),
-						alSym("i64"),
-						[]any{
-							alSym("zext"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("dst")}, 1},
-						},
-					},
+					alSym("b0"),
+					[]any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("dst")}, 0},
+					alSym("b1"),
+					[]any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("dst")}, 1},
 				},
 				[]any{
-					alSym("if"),
-					[]any{alSym("=="), alSym("b1"), 0},
+					alSym("$x13"),
+					alSym("b1"),
 					[]any{
 						alSym("if"),
 						[]any{alSym("or"), []any{alSym("=="), alSym("b0"), 1}, []any{alSym("=="), alSym("b0"), 2}},
 						[]any{
 							alSym("progn"),
 							[]any{
-								alSym("store"),
-								alSym("i8"),
+								alSym("$x4"),
 								[]any{alSym("i64->ptr"), alSym("dst")},
 								0,
 								[]any{
-									alSym("trunc"),
-									alSym("i8"),
-									[]any{
-										alSym("if"),
-										[]any{alSym("and"), []any{alSym("=="), alSym("b0"), 1}, []any{alSym(">"), alSym("slen"), 106}},
-										106,
-										alSym("slen"),
-									},
+									alSym("if"),
+									[]any{alSym("and"), []any{alSym("=="), alSym("b0"), 1}, []any{alSym(">"), alSym("slen"), 106}},
+									106,
+									alSym("slen"),
 								},
 							},
-							[]any{
-								alSym("store"),
-								alSym("i8"),
-								[]any{alSym("i64->ptr"), alSym("dst")},
-								1,
-								[]any{alSym("trunc"), alSym("i8"), alSym("b0")},
-							},
+							[]any{alSym("$x4"), []any{alSym("i64->ptr"), alSym("dst")}, 1, alSym("b0")},
 						},
 						[]any{
-							alSym("if"),
+							alSym("$x11"),
 							[]any{alSym("=="), alSym("b0"), 10},
-							[]any{
-								alSym("progn"),
-								[]any{
-									alSym("store"),
-									alSym("i8"),
-									[]any{alSym("i64->ptr"), alSym("dst")},
-									0,
-									[]any{alSym("trunc"), alSym("i8"), alSym("slen")},
-								},
-								[]any{
-									alSym("store"),
-									alSym("i8"),
-									[]any{alSym("i64->ptr"), alSym("dst")},
-									1,
-									[]any{alSym("trunc"), alSym("i8"), 30},
-								},
-							},
+							[]any{alSym("$x4"), []any{alSym("i64->ptr"), alSym("dst")}, 0, alSym("slen")},
+							[]any{alSym("$x4"), []any{alSym("i64->ptr"), alSym("dst")}, 1, 30},
 						},
 					},
 				},
@@ -3758,7 +3434,7 @@ func xaAirRtPalSyncNetSockaddr() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sun_path_too_long",
-			[]any{[]any{alSym("sa"), alSym("i64")}, []any{alSym("slen"), alSym("i64")}},
+			[]any{[]any{alSym("$x7"), alSym("sa"), alSym("slen")}},
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
@@ -3781,30 +3457,14 @@ func xaAirRtPalSyncNetSockaddr() any {
 				[]any{alSym("ret"), 0},
 			},
 			[]any{
-				alSym("let"),
-				[]any{
-					[]any{alSym("n"), alSym("i64"), 0},
-					[]any{alSym("lim"), alSym("i64"), []any{alSym("-"), alSym("slen"), 2}},
-				},
+				alSym("$x9"),
+				[]any{alSym("n"), 0, alSym("lim"), []any{alSym("-"), alSym("slen"), 2}},
 				[]any{
 					alSym("while"),
 					[]any{alSym("<"), alSym("n"), alSym("lim")},
 					[]any{
-						alSym("if"),
-						[]any{
-							alSym("=="),
-							[]any{
-								alSym("zext"),
-								alSym("i64"),
-								[]any{
-									alSym("load"),
-									alSym("i8"),
-									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("sa"), 2}},
-									alSym("n"),
-								},
-							},
-							0,
-						},
+						alSym("$x13"),
+						[]any{alSym("$x5"), []any{alSym("i64->ptr"), []any{alSym("+"), alSym("sa"), 2}}, alSym("n")},
 						[]any{alSym("break")},
 					},
 					[]any{alSym("set!"), alSym("n"), []any{alSym("+"), alSym("n"), 1}},
@@ -3815,38 +3475,28 @@ func xaAirRtPalSyncNetSockaddr() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sockaddr_len_darwin",
-			[]any{[]any{alSym("sa"), alSym("i64")}, []any{alSym("slen"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("sa"), alSym("slen")}},
+			alSym("i64"),
 			[]any{
 				alSym("if"),
 				[]any{alSym("or"), []any{alSym("=="), alSym("sa"), 0}, []any{alSym("<"), alSym("slen"), 2}},
 				[]any{alSym("ret"), alSym("slen")},
 			},
 			[]any{
-				alSym("if"),
+				alSym("$x14"),
 				[]any{
 					alSym("and"),
-					[]any{
-						alSym("=="),
-						[]any{
-							alSym("zext"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("sa")}, 1},
-						},
-						1,
-					},
+					[]any{alSym("=="), []any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("sa")}, 1}, 1},
 					[]any{alSym(">"), alSym("slen"), 106},
 				},
-				[]any{alSym("ret"), 106},
+				106,
 			},
 			[]any{alSym("ret"), alSym("slen")},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sockaddr_from_darwin",
-			[]any{[]any{alSym("addr"), alSym("i64")}, []any{alSym("addrlen_ptr"), alSym("i64")}},
+			[]any{[]any{alSym("$x7"), alSym("addr"), alSym("addrlen_ptr")}},
 			alSym("->"),
 			nil,
 			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
@@ -3856,32 +3506,14 @@ func xaAirRtPalSyncNetSockaddr() any {
 				[]any{
 					alSym("and"),
 					[]any{alSym("!="), alSym("addrlen_ptr"), 0},
-					[]any{
-						alSym("<"),
-						[]any{
-							alSym("zext"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("addrlen_ptr")}, 0},
-						},
-						2,
-					},
+					[]any{alSym("<"), []any{alSym("$x29"), []any{alSym("i64->ptr"), alSym("addrlen_ptr")}, 0}, 2},
 				},
 				[]any{alSym("ret")},
 			},
 			[]any{
-				alSym("let"),
-				[]any{
-					[]any{
-						alSym("fam"),
-						alSym("i64"),
-						[]any{
-							alSym("zext"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("addr")}, 1},
-						},
-					},
-				},
-				[]any{alSym("if"), []any{alSym("=="), alSym("fam"), 30}, []any{alSym("set!"), alSym("fam"), 10}},
+				alSym("$x9"),
+				[]any{alSym("fam"), []any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("addr")}, 1}},
+				[]any{alSym("$x15"), []any{alSym("=="), alSym("fam"), 30}, alSym("fam"), 10},
 				[]any{
 					alSym("store"),
 					alSym("i16"),
@@ -3902,14 +3534,8 @@ func xaAirRtPalSyncNetConnections() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_socket",
-			[]any{
-				[]any{alSym("domain"), alSym("i64")},
-				[]any{alSym("stype"), alSym("i64")},
-				[]any{alSym("proto"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("domain"), alSym("stype"), alSym("proto")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
@@ -3918,11 +3544,12 @@ func xaAirRtPalSyncNetConnections() any {
 						alSym("let*"),
 						[]any{
 							[]any{
+								alSym("$x2"),
 								alSym("ddom"),
-								alSym("i64"),
 								[]any{alSym("if"), []any{alSym("=="), alSym("domain"), 10}, 30, alSym("domain")},
+								alSym("base_ty"),
+								[]any{alSym("and"), alSym("stype"), 255},
 							},
-							[]any{alSym("base_ty"), alSym("i64"), []any{alSym("and"), alSym("stype"), 255}},
 							[]any{
 								alSym("want_nb"),
 								alSym("b1"),
@@ -3989,59 +3616,44 @@ func xaAirRtPalSyncNetConnections() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_bind",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("addrlen"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("addr"), alSym("addrlen")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("if"),
-						[]any{
-							alSym("!="),
-							[]any{alSym("call"), "rt_pal_sun_path_too_long", alSym("addr"), alSym("addrlen")},
-							0,
-						},
+						alSym("$x12"),
+						[]any{alSym("call"), "rt_pal_sun_path_too_long", alSym("addr"), alSym("addrlen")},
 						[]any{alSym("ret"), -36},
 					},
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
-							[]any{alSym("sa_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 128}}},
+							alSym("sa_i"),
+							[]any{alSym("ptr->i64"), []any{alSym("alloca"), 128}},
+							alSym("p"),
 							[]any{
-								alSym("p"),
-								alSym("i64"),
-								[]any{
-									alSym("call"),
-									"rt_pal_sockaddr_to_darwin",
-									alSym("addr"),
-									alSym("addrlen"),
-									alSym("sa_i"),
-								},
+								alSym("call"),
+								"rt_pal_sockaddr_to_darwin",
+								alSym("addr"),
+								alSym("addrlen"),
+								alSym("sa_i"),
 							},
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
+									alSym("trunc"),
+									alSym("i32"),
 									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{
-											alSym("call-ext-raw"),
-											"bind",
-											0,
-											alSym("fd"),
-											alSym("p"),
-											[]any{alSym("call"), "rt_pal_sockaddr_len_darwin", alSym("p"), alSym("addrlen")},
-										},
+										alSym("call-ext-raw"),
+										"bind",
+										0,
+										alSym("fd"),
+										alSym("p"),
+										[]any{alSym("call"), "rt_pal_sockaddr_len_darwin", alSym("p"), alSym("addrlen")},
 									},
 								},
 							},
@@ -4066,28 +3678,23 @@ func xaAirRtPalSyncNetConnections() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_listen",
-			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("backlog"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("backlog")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "listen", 0, alSym("fd"), alSym("backlog")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "listen", 0, alSym("fd"), alSym("backlog")},
 								},
 							},
 						},
@@ -4108,33 +3715,23 @@ func xaAirRtPalSyncNetConnections() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_accept",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("addrlen_ptr"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("addr"), alSym("addrlen_ptr"), alSym("flags")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("cfd"),
 							[]any{
-								alSym("cfd"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "accept", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "accept", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
 								},
 							},
 						},
@@ -4149,7 +3746,7 @@ func xaAirRtPalSyncNetConnections() any {
 							alSym("call-void"),
 							"rt_pal_fcntl_nonblock",
 							alSym("cfd"),
-							[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("flags"), 2048}, 0}, 1, 0},
+							[]any{alSym("$x12"), []any{alSym("and"), alSym("flags"), 2048}, 1, 0},
 						},
 						[]any{alSym("ret"), alSym("cfd")},
 					},
@@ -4173,59 +3770,44 @@ func xaAirRtPalSyncNetConnections() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_connect",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("addrlen"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("addr"), alSym("addrlen")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("if"),
-						[]any{
-							alSym("!="),
-							[]any{alSym("call"), "rt_pal_sun_path_too_long", alSym("addr"), alSym("addrlen")},
-							0,
-						},
+						alSym("$x12"),
+						[]any{alSym("call"), "rt_pal_sun_path_too_long", alSym("addr"), alSym("addrlen")},
 						[]any{alSym("ret"), -36},
 					},
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
-							[]any{alSym("sa_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 128}}},
+							alSym("sa_i"),
+							[]any{alSym("ptr->i64"), []any{alSym("alloca"), 128}},
+							alSym("p"),
 							[]any{
-								alSym("p"),
-								alSym("i64"),
-								[]any{
-									alSym("call"),
-									"rt_pal_sockaddr_to_darwin",
-									alSym("addr"),
-									alSym("addrlen"),
-									alSym("sa_i"),
-								},
+								alSym("call"),
+								"rt_pal_sockaddr_to_darwin",
+								alSym("addr"),
+								alSym("addrlen"),
+								alSym("sa_i"),
 							},
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
+									alSym("trunc"),
+									alSym("i32"),
 									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{
-											alSym("call-ext-raw"),
-											"connect",
-											0,
-											alSym("fd"),
-											alSym("p"),
-											[]any{alSym("call"), "rt_pal_sockaddr_len_darwin", alSym("p"), alSym("addrlen")},
-										},
+										alSym("call-ext-raw"),
+										"connect",
+										0,
+										alSym("fd"),
+										alSym("p"),
+										[]any{alSym("call"), "rt_pal_sockaddr_len_darwin", alSym("p"), alSym("addrlen")},
 									},
 								},
 							},
@@ -4258,84 +3840,71 @@ func xaAirRtPalSyncNetMessages() any {
 			alSym("routine"),
 			"rt_pal_sendto",
 			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("buf"), alSym("i64")},
-				[]any{alSym("n"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("addrlen"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("fd"),
+					alSym("buf"),
+					alSym("n"),
+					alSym("flags"),
+					alSym("addr"),
+					alSym("addrlen"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("if"),
-						[]any{
-							alSym("!="),
-							[]any{alSym("call"), "rt_pal_sun_path_too_long", alSym("addr"), alSym("addrlen")},
-							0,
-						},
+						alSym("$x12"),
+						[]any{alSym("call"), "rt_pal_sun_path_too_long", alSym("addr"), alSym("addrlen")},
 						[]any{alSym("ret"), -36},
 					},
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
-							[]any{alSym("sa_i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 128}}},
+							alSym("sa_i"),
+							[]any{alSym("ptr->i64"), []any{alSym("alloca"), 128}},
+							alSym("p"),
 							[]any{
-								alSym("p"),
-								alSym("i64"),
+								alSym("if"),
+								[]any{alSym("!="), alSym("addr"), 0},
 								[]any{
-									alSym("if"),
-									[]any{alSym("!="), alSym("addr"), 0},
-									[]any{
-										alSym("call"),
-										"rt_pal_sockaddr_to_darwin",
-										alSym("addr"),
-										alSym("addrlen"),
-										alSym("sa_i"),
-									},
-									0,
+									alSym("call"),
+									"rt_pal_sockaddr_to_darwin",
+									alSym("addr"),
+									alSym("addrlen"),
+									alSym("sa_i"),
 								},
+								0,
 							},
-							[]any{alSym("dfl0"), alSym("i64"), []any{alSym("and"), alSym("flags"), -16449}},
+							alSym("dfl0"),
+							[]any{alSym("and"), alSym("flags"), -16449},
+							alSym("dfl"),
 							[]any{
+								alSym("if"),
+								[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 64}, 0},
+								[]any{alSym("or"), alSym("dfl0"), 128},
+								alSym("dfl0"),
+							},
+							alSym("dlen"),
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("p"), 0},
+								[]any{alSym("call"), "rt_pal_sockaddr_len_darwin", alSym("p"), alSym("addrlen")},
+								0,
+							},
+							alSym("rc"),
+							[]any{
+								alSym("call-ext-raw"),
+								"sendto",
+								0,
+								alSym("fd"),
+								alSym("buf"),
+								alSym("n"),
 								alSym("dfl"),
-								alSym("i64"),
-								[]any{
-									alSym("if"),
-									[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 64}, 0},
-									[]any{alSym("or"), alSym("dfl0"), 128},
-									alSym("dfl0"),
-								},
-							},
-							[]any{
+								alSym("p"),
 								alSym("dlen"),
-								alSym("i64"),
-								[]any{
-									alSym("if"),
-									[]any{alSym("!="), alSym("p"), 0},
-									[]any{alSym("call"), "rt_pal_sockaddr_len_darwin", alSym("p"), alSym("addrlen")},
-									0,
-								},
-							},
-							[]any{
-								alSym("rc"),
-								alSym("i64"),
-								[]any{
-									alSym("call-ext-raw"),
-									"sendto",
-									0,
-									alSym("fd"),
-									alSym("buf"),
-									alSym("n"),
-									alSym("dfl"),
-									alSym("p"),
-									alSym("dlen"),
-								},
 							},
 						},
 						[]any{
@@ -4367,37 +3936,26 @@ func xaAirRtPalSyncNetMessages() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sendmsg",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("mh"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("mh"), alSym("flags")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
-							[]any{alSym("dfl0"), alSym("i64"), []any{alSym("and"), alSym("flags"), -16449}},
+							alSym("dfl0"),
+							[]any{alSym("and"), alSym("flags"), -16449},
+							alSym("dfl"),
 							[]any{
-								alSym("dfl"),
-								alSym("i64"),
-								[]any{
-									alSym("if"),
-									[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 64}, 0},
-									[]any{alSym("or"), alSym("dfl0"), 128},
-									alSym("dfl0"),
-								},
+								alSym("if"),
+								[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 64}, 0},
+								[]any{alSym("or"), alSym("dfl0"), 128},
+								alSym("dfl0"),
 							},
-							[]any{
-								alSym("rc"),
-								alSym("i64"),
-								[]any{alSym("call-ext-raw"), "sendmsg", 0, alSym("fd"), alSym("mh"), alSym("dfl")},
-							},
+							alSym("rc"),
+							[]any{alSym("call-ext-raw"), "sendmsg", 0, alSym("fd"), alSym("mh"), alSym("dfl")},
 						},
 						[]any{
 							alSym("if"),
@@ -4414,48 +3972,44 @@ func xaAirRtPalSyncNetMessages() any {
 			alSym("routine"),
 			"rt_pal_recvfrom",
 			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("buf"), alSym("i64")},
-				[]any{alSym("n"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("addrlen_ptr"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("fd"),
+					alSym("buf"),
+					alSym("n"),
+					alSym("flags"),
+					alSym("addr"),
+					alSym("addrlen_ptr"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
-							[]any{alSym("dfl0"), alSym("i64"), []any{alSym("and"), alSym("flags"), -65}},
+							alSym("dfl0"),
+							[]any{alSym("and"), alSym("flags"), -65},
+							alSym("dfl"),
 							[]any{
-								alSym("dfl"),
-								alSym("i64"),
-								[]any{
-									alSym("if"),
-									[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 64}, 0},
-									[]any{alSym("or"), alSym("dfl0"), 128},
-									alSym("dfl0"),
-								},
+								alSym("if"),
+								[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 64}, 0},
+								[]any{alSym("or"), alSym("dfl0"), 128},
+								alSym("dfl0"),
 							},
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
-								alSym("i64"),
-								[]any{
-									alSym("call-ext-raw"),
-									"recvfrom",
-									0,
-									alSym("fd"),
-									alSym("buf"),
-									alSym("n"),
-									alSym("dfl"),
-									alSym("addr"),
-									alSym("addrlen_ptr"),
-								},
+								alSym("call-ext-raw"),
+								"recvfrom",
+								0,
+								alSym("fd"),
+								alSym("buf"),
+								alSym("n"),
+								alSym("dfl"),
+								alSym("addr"),
+								alSym("addrlen_ptr"),
 							},
 						},
 						[]any{
@@ -4502,10 +4056,10 @@ func xaAirRtPalSyncNetMessages() any {
 			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 8}, []any{alSym("ret"), 4098}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 9}, []any{alSym("ret"), 8}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 10}, []any{alSym("ret"), 256}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 13}, []any{alSym("ret"), 4224}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 15}, []any{alSym("ret"), 512}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 18}, []any{alSym("ret"), 4100}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 19}, []any{alSym("ret"), 4099}},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("optname"), 13}, 4224},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("optname"), 15}, 512},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("optname"), 18}, 4100},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("optname"), 19}, 4099},
 			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 20}, []any{alSym("ret"), 4102}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("optname"), 21}, []any{alSym("ret"), 4101}},
 			[]any{alSym("ret"), -1},
@@ -4521,70 +4075,63 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 			alSym("routine"),
 			"rt_pal_setsockopt",
 			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("level"), alSym("i64")},
-				[]any{alSym("optname"), alSym("i64")},
-				[]any{alSym("optval"), alSym("i64")},
-				[]any{alSym("optlen"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("fd"),
+					alSym("level"),
+					alSym("optname"),
+					alSym("optval"),
+					alSym("optlen"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("dlvl"),
+							[]any{alSym("if"), []any{alSym("=="), alSym("level"), 1}, 65535, alSym("level")},
+							alSym("dopt"),
 							[]any{
-								alSym("dlvl"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("=="), alSym("level"), 1}, 65535, alSym("level")},
-							},
-							[]any{
-								alSym("dopt"),
-								alSym("i64"),
-								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("level"), 1},
-									[]any{alSym("call"), "rt_pal_darwin_so_opt", alSym("optname")},
-									alSym("optname"),
-								},
+								alSym("if"),
+								[]any{alSym("=="), alSym("level"), 1},
+								[]any{alSym("call"), "rt_pal_darwin_so_opt", alSym("optname")},
+								alSym("optname"),
 							},
 						},
 						[]any{alSym("if"), []any{alSym("<"), alSym("dopt"), 0}, []any{alSym("ret"), -92}},
 						[]any{
-							alSym("if"),
+							alSym("$x15"),
 							[]any{
 								alSym("and"),
 								[]any{alSym("=="), alSym("level"), 41},
 								[]any{alSym("=="), alSym("optname"), 26},
 							},
-							[]any{alSym("set!"), alSym("dopt"), 27},
+							alSym("dopt"),
+							27,
 						},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("rc"),
 								[]any{
-									alSym("rc"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
+										alSym("trunc"),
+										alSym("i32"),
 										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{
-												alSym("call-ext-raw"),
-												"setsockopt",
-												0,
-												alSym("fd"),
-												alSym("dlvl"),
-												alSym("dopt"),
-												alSym("optval"),
-												alSym("optlen"),
-											},
+											alSym("call-ext-raw"),
+											"setsockopt",
+											0,
+											alSym("fd"),
+											alSym("dlvl"),
+											alSym("dopt"),
+											alSym("optval"),
+											alSym("optlen"),
 										},
 									},
 								},
@@ -4619,70 +4166,63 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 			alSym("routine"),
 			"rt_pal_getsockopt",
 			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("level"), alSym("i64")},
-				[]any{alSym("optname"), alSym("i64")},
-				[]any{alSym("optval"), alSym("i64")},
-				[]any{alSym("optlen_ptr"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("fd"),
+					alSym("level"),
+					alSym("optname"),
+					alSym("optval"),
+					alSym("optlen_ptr"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("dlvl"),
+							[]any{alSym("if"), []any{alSym("=="), alSym("level"), 1}, 65535, alSym("level")},
+							alSym("dopt"),
 							[]any{
-								alSym("dlvl"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("=="), alSym("level"), 1}, 65535, alSym("level")},
-							},
-							[]any{
-								alSym("dopt"),
-								alSym("i64"),
-								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("level"), 1},
-									[]any{alSym("call"), "rt_pal_darwin_so_opt", alSym("optname")},
-									alSym("optname"),
-								},
+								alSym("if"),
+								[]any{alSym("=="), alSym("level"), 1},
+								[]any{alSym("call"), "rt_pal_darwin_so_opt", alSym("optname")},
+								alSym("optname"),
 							},
 						},
 						[]any{alSym("if"), []any{alSym("<"), alSym("dopt"), 0}, []any{alSym("ret"), -92}},
 						[]any{
-							alSym("if"),
+							alSym("$x15"),
 							[]any{
 								alSym("and"),
 								[]any{alSym("=="), alSym("level"), 41},
 								[]any{alSym("=="), alSym("optname"), 26},
 							},
-							[]any{alSym("set!"), alSym("dopt"), 27},
+							alSym("dopt"),
+							27,
 						},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("rc"),
 								[]any{
-									alSym("rc"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
+										alSym("trunc"),
+										alSym("i32"),
 										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{
-												alSym("call-ext-raw"),
-												"getsockopt",
-												0,
-												alSym("fd"),
-												alSym("dlvl"),
-												alSym("dopt"),
-												alSym("optval"),
-												alSym("optlen_ptr"),
-											},
+											alSym("call-ext-raw"),
+											"getsockopt",
+											0,
+											alSym("fd"),
+											alSym("dlvl"),
+											alSym("dopt"),
+											alSym("optval"),
+											alSym("optlen_ptr"),
 										},
 									},
 								},
@@ -4716,33 +4256,24 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_getsockname",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("addrlen_ptr"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("addr"), alSym("addrlen_ptr")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{alSym("static"), []any{alSym("ret"), -38}},
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "getsockname", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "getsockname", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
 								},
 							},
 						},
@@ -4758,19 +4289,16 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 				[]any{
 					alSym("portable"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "getsockname", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "getsockname", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
 								},
 							},
 						},
@@ -4787,33 +4315,24 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_getpeername",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("addrlen_ptr"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("addr"), alSym("addrlen_ptr")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{alSym("static"), []any{alSym("ret"), -38}},
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "getpeername", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "getpeername", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
 								},
 							},
 						},
@@ -4829,19 +4348,16 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 				[]any{
 					alSym("portable"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "getpeername", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "getpeername", 0, alSym("fd"), alSym("addr"), alSym("addrlen_ptr")},
 								},
 							},
 						},
@@ -4858,28 +4374,23 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_shutdown",
-			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("how"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("how")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "shutdown", 0, alSym("fd"), alSym("how")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "shutdown", 0, alSym("fd"), alSym("how")},
 								},
 							},
 						},
@@ -4900,32 +4411,23 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_poll",
-			[]any{
-				[]any{alSym("fds"), alSym("i64")},
-				[]any{alSym("nfds"), alSym("i64")},
-				[]any{alSym("timeout_ms"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fds"), alSym("nfds"), alSym("timeout_ms")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "poll", 0, alSym("fds"), alSym("nfds"), alSym("timeout_ms")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "poll", 0, alSym("fds"), alSym("nfds"), alSym("timeout_ms")},
 								},
 							},
 						},
@@ -4947,16 +4449,10 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 							alSym("let"),
 							[]any{[]any{alSym("ts"), alSym("ptr"), []any{alSym("alloca"), 16}}},
 							[]any{
-								alSym("store"),
-								alSym("i64"),
+								alSym("$x3"),
 								alSym("ts"),
 								0,
 								[]any{alSym("sdiv"), alSym("timeout_ms"), 1000},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("ts"),
 								8,
 								[]any{alSym("*"), []any{alSym("srem"), alSym("timeout_ms"), 1000}, 1000000},
 							},
@@ -4981,7 +4477,9 @@ func xaAirRtPalSyncNetOptionsAndPoll() any {
 }
 
 // Return PAL threading, stack bounds, Darwin 64-bucket futex parking table, and socket routines.
-func xaAirRtPalSyncNetRoutines() any {
+// Raw compact PAL sync, thread, and network routines.
+// local
+func xaAirRtPalSyncNetRaw() any {
 	__th_1 := xaAirRtPalSyncNetOptionsAndPoll()
 	__th_2 := xaAppendFast(xaAirRtPalSyncNetMessages(), __th_1)
 	__th_3 := xaAppendFast(xaAirRtPalSyncNetConnections(), __th_2)
@@ -4994,6 +4492,10 @@ func xaAirRtPalSyncNetRoutines() any {
 	return xaAppendFast(xaAirRtPalSyncNetThreads(), __th_9)
 }
 
+func xaAirRtPalSyncNetRoutines() any {
+	return xaAirRtW1nExpandList(xaAirRtPalSyncNetRaw(), nil, xaAirRtW1nStmpl(), nil)
+}
+
 // Emit the cold stock Linux ELF64 vDSO resolver. Other targets never call these helpers.
 // local
 func xaAirRtPalVdsoResolver() any {
@@ -5002,21 +4504,16 @@ func xaAirRtPalVdsoResolver() any {
 			alSym("routine"),
 			"rt_pal_vdso_ehdr",
 			nil,
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
-				alSym("let"),
+				alSym("$x9"),
 				[]any{
+					alSym("p"),
 					[]any{
-						alSym("p"),
+						alSym("load"),
 						alSym("i64"),
-						[]any{
-							alSym("load"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_cli_envp"}},
-							0,
-						},
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_cli_envp"}},
+						0,
 					},
 				},
 				[]any{alSym("if"), []any{alSym("=="), alSym("p"), 0}, []any{alSym("ret"), 0}},
@@ -5037,19 +4534,13 @@ func xaAirRtPalVdsoResolver() any {
 						alSym("while"),
 						[]any{alSym("<"), alSym("i"), 64},
 						[]any{
-							alSym("let"),
-							[]any{
-								[]any{
-									alSym("tag"),
-									alSym("i64"),
-									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0},
-								},
-							},
+							alSym("$x9"),
+							[]any{alSym("tag"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 0}},
 							[]any{alSym("if"), []any{alSym("=="), alSym("tag"), 0}, []any{alSym("ret"), 0}},
 							[]any{
-								alSym("if"),
+								alSym("$x14"),
 								[]any{alSym("=="), alSym("tag"), 33},
-								[]any{alSym("ret"), []any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 8}},
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("p")}, 8},
 							},
 						},
 						[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
@@ -5062,53 +4553,35 @@ func xaAirRtPalVdsoResolver() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_vdso_copy",
-			[]any{
-				[]any{alSym("dst"), alSym("i64")},
-				[]any{alSym("src"), alSym("i64")},
-				[]any{alSym("n"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("dst"), alSym("src"), alSym("n")}},
+			alSym("i64"),
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("fds"), alSym("ptr"), []any{alSym("alloca"), 8}}},
 				[]any{
-					alSym("if"),
-					[]any{
-						alSym("!="),
-						[]any{alSym("sys"), alSym("pipe2"), []any{alSym("ptr->i64"), alSym("fds")}, 524288},
-						0,
-					},
+					alSym("$x12"),
+					[]any{alSym("sys"), alSym("pipe2"), []any{alSym("ptr->i64"), alSym("fds")}, 524288},
 					[]any{alSym("ret"), 0},
 				},
 				[]any{
-					alSym("let"),
+					alSym("$x9"),
 					[]any{
-						[]any{
-							alSym("rd"),
-							alSym("i64"),
-							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("fds"), 0}},
-						},
-						[]any{
-							alSym("wr"),
-							alSym("i64"),
-							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("fds"), 4}},
-						},
-						[]any{alSym("got"), alSym("i64"), 0},
+						alSym("rd"),
+						[]any{alSym("$x29"), alSym("fds"), 0},
+						alSym("wr"),
+						[]any{alSym("$x29"), alSym("fds"), 4},
+						alSym("got"),
+						0,
 					},
 					[]any{
-						alSym("if"),
+						alSym("$x15"),
 						[]any{
 							alSym("=="),
 							[]any{alSym("sys"), alSym("write"), alSym("wr"), alSym("src"), alSym("n")},
 							alSym("n"),
 						},
-						[]any{
-							alSym("set!"),
-							alSym("got"),
-							[]any{alSym("sys"), alSym("read"), alSym("rd"), alSym("dst"), alSym("n")},
-						},
+						alSym("got"),
+						[]any{alSym("sys"), alSym("read"), alSym("rd"), alSym("dst"), alSym("n")},
 					},
 					[]any{alSym("sys-void"), alSym("close"), alSym("wr")},
 					[]any{alSym("sys-void"), alSym("close"), alSym("rd")},
@@ -5120,29 +4593,35 @@ func xaAirRtPalVdsoResolver() any {
 			alSym("routine"),
 			"rt_pal_vdso_symbol",
 			[]any{
-				[]any{alSym("page"), alSym("i64")},
-				[]any{alSym("dyn"), alSym("i64")},
-				[]any{alSym("dynsz"), alSym("i64")},
-				[]any{alSym("loadva"), alSym("i64")},
-				[]any{alSym("filesz"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("page"),
+					alSym("dyn"),
+					alSym("dynsz"),
+					alSym("loadva"),
+					alSym("filesz"),
+				},
 			},
 			alSym("->"),
 			[]any{alSym("i64"), alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
-				alSym("let"),
+				alSym("$x9"),
 				[]any{
-					[]any{alSym("hash"), alSym("i64"), -1},
-					[]any{alSym("symtab"), alSym("i64"), -1},
-					[]any{alSym("strtab"), alSym("i64"), -1},
-					[]any{alSym("strsz"), alSym("i64"), 0},
-					[]any{alSym("syment"), alSym("i64"), 0},
-					[]any{alSym("i"), alSym("i64"), 0},
-					[]any{
-						alSym("limit"),
-						alSym("i64"),
-						[]any{alSym("if"), []any{alSym("<"), alSym("filesz"), 4096}, alSym("filesz"), 4096},
-					},
+					alSym("hash"),
+					-1,
+					alSym("symtab"),
+					-1,
+					alSym("strtab"),
+					-1,
+					alSym("strsz"),
+					0,
+					alSym("syment"),
+					0,
+					alSym("i"),
+					0,
+					alSym("limit"),
+					[]any{alSym("if"), []any{alSym("<"), alSym("filesz"), 4096}, alSym("filesz"), 4096},
 				},
 				[]any{
 					alSym("while"),
@@ -5153,16 +4632,15 @@ func xaAirRtPalVdsoResolver() any {
 							[]any{
 								alSym("ent"),
 								alSym("ptr"),
-								[]any{
-									alSym("i64->ptr"),
-									[]any{alSym("+"), []any{alSym("+"), alSym("page"), alSym("dyn")}, alSym("i")},
-								},
+								[]any{alSym("i64->ptr"), []any{alSym("$x40"), alSym("page"), alSym("dyn"), alSym("i")}},
 							},
-							[]any{alSym("tag"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ent"), 0}},
-							[]any{alSym("v"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ent"), 8}},
 							[]any{
+								alSym("$x2"),
+								alSym("tag"),
+								[]any{alSym("load"), alSym("i64"), alSym("ent"), 0},
+								alSym("v"),
+								[]any{alSym("load"), alSym("i64"), alSym("ent"), 8},
 								alSym("off"),
-								alSym("i64"),
 								[]any{
 									alSym("if"),
 									[]any{alSym("u>="), alSym("v"), alSym("loadva")},
@@ -5172,31 +4650,11 @@ func xaAirRtPalVdsoResolver() any {
 							},
 						},
 						[]any{alSym("if"), []any{alSym("=="), alSym("tag"), 0}, []any{alSym("break")}},
-						[]any{
-							alSym("if"),
-							[]any{alSym("=="), alSym("tag"), 4},
-							[]any{alSym("set!"), alSym("hash"), alSym("off")},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("=="), alSym("tag"), 5},
-							[]any{alSym("set!"), alSym("strtab"), alSym("off")},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("=="), alSym("tag"), 6},
-							[]any{alSym("set!"), alSym("symtab"), alSym("off")},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("=="), alSym("tag"), 10},
-							[]any{alSym("set!"), alSym("strsz"), alSym("v")},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("=="), alSym("tag"), 11},
-							[]any{alSym("set!"), alSym("syment"), alSym("v")},
-						},
+						[]any{alSym("$x15"), []any{alSym("=="), alSym("tag"), 4}, alSym("hash"), alSym("off")},
+						[]any{alSym("$x15"), []any{alSym("=="), alSym("tag"), 5}, alSym("strtab"), alSym("off")},
+						[]any{alSym("$x15"), []any{alSym("=="), alSym("tag"), 6}, alSym("symtab"), alSym("off")},
+						[]any{alSym("$x15"), []any{alSym("=="), alSym("tag"), 10}, alSym("strsz"), alSym("v")},
+						[]any{alSym("$x15"), []any{alSym("=="), alSym("tag"), 11}, alSym("syment"), alSym("v")},
 					},
 					[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 16}},
 				},
@@ -5226,19 +4684,14 @@ func xaAirRtPalVdsoResolver() any {
 							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("page"), alSym("hash")}},
 						},
 						[]any{
+							alSym("$x2"),
 							alSym("buckets"),
-							alSym("i64"),
-							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("h"), 0}},
-						},
-						[]any{
+							[]any{alSym("$x29"), alSym("h"), 0},
 							alSym("n"),
-							alSym("i64"),
-							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("h"), 4}},
-						},
-						[]any{alSym("arm"), alSym("i64"), []any{alSym("arch-id")}},
-						[]any{
+							[]any{alSym("$x29"), alSym("h"), 4},
+							alSym("arm"),
+							[]any{alSym("arch-id")},
 							alSym("name"),
-							alSym("i64"),
 							[]any{
 								alSym("if"),
 								[]any{alSym("=="), alSym("arm"), 1},
@@ -5278,33 +4731,22 @@ func xaAirRtPalVdsoResolver() any {
 									alSym("ptr"),
 									[]any{
 										alSym("i64->ptr"),
-										[]any{
-											alSym("+"),
-											[]any{alSym("+"), alSym("page"), alSym("symtab")},
-											[]any{alSym("*"), alSym("i"), 24},
-										},
+										[]any{alSym("$x40"), alSym("page"), alSym("symtab"), []any{alSym("*"), alSym("i"), 24}},
 									},
 								},
 								[]any{
+									alSym("$x2"),
 									alSym("noff"),
-									alSym("i64"),
-									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("s"), 0}},
-								},
-								[]any{
+									[]any{alSym("$x29"), alSym("s"), 0},
 									alSym("info"),
-									alSym("i64"),
-									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("s"), 4}},
-								},
-								[]any{
+									[]any{alSym("$x5"), alSym("s"), 4},
 									alSym("shndx"),
-									alSym("i64"),
 									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i16"), alSym("s"), 6}},
-								},
-								[]any{alSym("va"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("s"), 8}},
-								[]any{alSym("sz"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("s"), 16}},
-								[]any{
+									alSym("va"),
+									[]any{alSym("load"), alSym("i64"), alSym("s"), 8},
+									alSym("sz"),
+									[]any{alSym("load"), alSym("i64"), alSym("s"), 16},
 									alSym("off"),
-									alSym("i64"),
 									[]any{
 										alSym("if"),
 										[]any{alSym("u>="), alSym("va"), alSym("loadva")},
@@ -5332,14 +4774,12 @@ func xaAirRtPalVdsoResolver() any {
 									[]any{alSym("<"), alSym("noff"), alSym("strsz")},
 								},
 								[]any{
-									alSym("let"),
+									alSym("$x9"),
 									[]any{
-										[]any{
-											alSym("ns"),
-											alSym("i64"),
-											[]any{alSym("+"), []any{alSym("+"), alSym("page"), alSym("strtab")}, alSym("noff")},
-										},
-										[]any{alSym("j"), alSym("i64"), 0},
+										alSym("ns"),
+										[]any{alSym("$x40"), alSym("page"), alSym("strtab"), alSym("noff")},
+										alSym("j"),
+										0,
 									},
 									[]any{
 										alSym("while"),
@@ -5349,26 +4789,12 @@ func xaAirRtPalVdsoResolver() any {
 											[]any{alSym("<"), alSym("j"), 24},
 										},
 										[]any{
-											alSym("let"),
+											alSym("$x9"),
 											[]any{
-												[]any{
-													alSym("a"),
-													alSym("i64"),
-													[]any{
-														alSym("zext"),
-														alSym("i64"),
-														[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("ns")}, alSym("j")},
-													},
-												},
-												[]any{
-													alSym("b"),
-													alSym("i64"),
-													[]any{
-														alSym("zext"),
-														alSym("i64"),
-														[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("name")}, alSym("j")},
-													},
-												},
+												alSym("a"),
+												[]any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("ns")}, alSym("j")},
+												alSym("b"),
+												[]any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("name")}, alSym("j")},
 											},
 											[]any{alSym("if"), []any{alSym("!="), alSym("a"), alSym("b")}, []any{alSym("break")}},
 											[]any{
@@ -5392,9 +4818,7 @@ func xaAirRtPalVdsoResolver() any {
 			alSym("routine"),
 			"rt_pal_vdso_lookup",
 			[]any{[]any{alSym("base"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("if"),
 				[]any{
@@ -5412,16 +4836,12 @@ func xaAirRtPalVdsoResolver() any {
 					[]any{alSym("page"), alSym("i64"), []any{alSym("ptr->i64"), alSym("bp")}},
 				},
 				[]any{
-					alSym("if"),
-					[]any{
-						alSym("=="),
-						[]any{alSym("call"), "rt_pal_vdso_copy", alSym("page"), alSym("base"), 4096},
-						0,
-					},
+					alSym("$x13"),
+					[]any{alSym("call"), "rt_pal_vdso_copy", alSym("page"), alSym("base"), 4096},
 					[]any{alSym("ret"), 0},
 				},
 				[]any{
-					alSym("if"),
+					alSym("$x14"),
 					[]any{
 						alSym("or"),
 						[]any{
@@ -5434,11 +4854,7 @@ func xaAirRtPalVdsoResolver() any {
 							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i16"), alSym("bp"), 4}},
 							258,
 						},
-						[]any{
-							alSym("!="),
-							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("bp"), 6}},
-							1,
-						},
+						[]any{alSym("!="), []any{alSym("$x5"), alSym("bp"), 6}, 1},
 						[]any{
 							alSym("!="),
 							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i16"), alSym("bp"), 16}},
@@ -5465,33 +4881,37 @@ func xaAirRtPalVdsoResolver() any {
 							56,
 						},
 					},
-					[]any{alSym("ret"), 0},
+					0,
 				},
 				[]any{
-					alSym("let"),
+					alSym("$x9"),
 					[]any{
-						[]any{alSym("phoff"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("bp"), 32}},
-						[]any{
-							alSym("n"),
-							alSym("i64"),
-							[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i16"), alSym("bp"), 56}},
-						},
-						[]any{alSym("loadva"), alSym("i64"), 0},
-						[]any{alSym("filesz"), alSym("i64"), 0},
-						[]any{alSym("dyn"), alSym("i64"), -1},
-						[]any{alSym("dynva"), alSym("i64"), 0},
-						[]any{alSym("dynsz"), alSym("i64"), 0},
-						[]any{alSym("i"), alSym("i64"), 0},
+						alSym("phoff"),
+						[]any{alSym("load"), alSym("i64"), alSym("bp"), 32},
+						alSym("n"),
+						[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i16"), alSym("bp"), 56}},
+						alSym("loadva"),
+						0,
+						alSym("filesz"),
+						0,
+						alSym("dyn"),
+						-1,
+						alSym("dynva"),
+						0,
+						alSym("dynsz"),
+						0,
+						alSym("i"),
+						0,
 					},
 					[]any{
-						alSym("if"),
+						alSym("$x14"),
 						[]any{
 							alSym("or"),
 							[]any{alSym("<"), alSym("phoff"), 64},
 							[]any{alSym("<="), alSym("n"), 0},
-							[]any{alSym(">"), alSym("phoff"), []any{alSym("-"), 4096, []any{alSym("*"), alSym("n"), 56}}},
+							[]any{alSym(">"), alSym("phoff"), []any{alSym("$x18"), 4096, alSym("n"), 56}},
 						},
-						[]any{alSym("ret"), 0},
+						0,
 					},
 					[]any{
 						alSym("while"),
@@ -5504,85 +4924,76 @@ func xaAirRtPalVdsoResolver() any {
 									alSym("ptr"),
 									[]any{
 										alSym("i64->ptr"),
-										[]any{
-											alSym("+"),
-											[]any{alSym("+"), alSym("page"), alSym("phoff")},
-											[]any{alSym("*"), alSym("i"), 56},
-										},
+										[]any{alSym("$x40"), alSym("page"), alSym("phoff"), []any{alSym("*"), alSym("i"), 56}},
 									},
 								},
 								[]any{
+									alSym("$x2"),
 									alSym("tag"),
-									alSym("i64"),
 									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("p"), 0}},
+									alSym("off"),
+									[]any{alSym("load"), alSym("i64"), alSym("p"), 8},
+									alSym("va"),
+									[]any{alSym("load"), alSym("i64"), alSym("p"), 16},
+									alSym("sz"),
+									[]any{alSym("load"), alSym("i64"), alSym("p"), 32},
 								},
-								[]any{alSym("off"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("p"), 8}},
-								[]any{alSym("va"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("p"), 16}},
-								[]any{alSym("sz"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("p"), 32}},
 							},
 							[]any{
-								alSym("if"),
+								alSym("$x11"),
 								[]any{alSym("=="), alSym("tag"), 1},
 								[]any{
-									alSym("progn"),
+									alSym("$x14"),
 									[]any{
-										alSym("if"),
+										alSym("or"),
+										[]any{alSym("!="), alSym("filesz"), 0},
+										[]any{alSym("!="), alSym("off"), 0},
+										[]any{alSym("<"), alSym("va"), 0},
 										[]any{
-											alSym("or"),
-											[]any{alSym("!="), alSym("filesz"), 0},
-											[]any{alSym("!="), alSym("off"), 0},
-											[]any{alSym("<"), alSym("va"), 0},
-											[]any{
-												alSym("<"),
-												alSym("sz"),
-												[]any{alSym("+"), alSym("phoff"), []any{alSym("*"), alSym("n"), 56}},
-											},
-											[]any{alSym(">"), alSym("sz"), 65536},
-											[]any{alSym("<"), []any{alSym("load"), alSym("i64"), alSym("p"), 40}, alSym("sz")},
-											[]any{
-												alSym("!="),
-												[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("p"), 4}},
-												5,
-											},
+											alSym("<"),
+											alSym("sz"),
+											[]any{alSym("+"), alSym("phoff"), []any{alSym("*"), alSym("n"), 56}},
 										},
-										[]any{alSym("ret"), 0},
+										[]any{alSym(">"), alSym("sz"), 65536},
+										[]any{alSym("<"), []any{alSym("load"), alSym("i64"), alSym("p"), 40}, alSym("sz")},
+										[]any{alSym("!="), []any{alSym("$x29"), alSym("p"), 4}, 5},
 									},
-									[]any{alSym("set!"), alSym("loadva"), alSym("va")},
-									[]any{alSym("set!"), alSym("filesz"), alSym("sz")},
+									0,
 								},
+								[]any{alSym("$x10"), alSym("loadva"), alSym("va"), alSym("filesz"), alSym("sz")},
 							},
 							[]any{
-								alSym("if"),
+								alSym("$x11"),
 								[]any{alSym("=="), alSym("tag"), 2},
 								[]any{
-									alSym("progn"),
+									alSym("if"),
 									[]any{
-										alSym("if"),
-										[]any{
-											alSym("or"),
-											[]any{alSym("!="), alSym("dyn"), -1},
-											[]any{alSym("<"), alSym("off"), 64},
-											[]any{alSym("<="), alSym("sz"), 0},
-											[]any{alSym("!="), []any{alSym("and"), alSym("sz"), 15}, 0},
-										},
-										[]any{alSym("ret"), 0},
+										alSym("or"),
+										[]any{alSym("!="), alSym("dyn"), -1},
+										[]any{alSym("<"), alSym("off"), 64},
+										[]any{alSym("<="), alSym("sz"), 0},
+										[]any{alSym("!="), []any{alSym("and"), alSym("sz"), 15}, 0},
 									},
-									[]any{alSym("set!"), alSym("dyn"), alSym("off")},
-									[]any{alSym("set!"), alSym("dynva"), alSym("va")},
-									[]any{alSym("set!"), alSym("dynsz"), alSym("sz")},
+									[]any{alSym("ret"), 0},
+								},
+								[]any{
+									alSym("$x10"),
+									alSym("dyn"),
+									alSym("off"),
+									alSym("dynva"),
+									alSym("va"),
+									alSym("dynsz"),
+									alSym("sz"),
 								},
 							},
 						},
 						[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
 					},
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
-							[]any{
-								alSym("limit"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("<"), alSym("filesz"), 4096}, alSym("filesz"), 4096},
-							},
+							alSym("limit"),
+							[]any{alSym("if"), []any{alSym("<"), alSym("filesz"), 4096}, alSym("filesz"), 4096},
 						},
 						[]any{
 							alSym("if"),
@@ -5611,34 +5022,27 @@ func xaAirRtPalVdsoResolver() any {
 						},
 						[]any{alSym("if"), []any{alSym("=="), alSym("off"), 0}, []any{alSym("ret"), 0}},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("p"),
 								[]any{
-									alSym("p"),
-									alSym("i64"),
-									[]any{
-										alSym("if"),
-										[]any{alSym("<"), alSym("off"), 4096},
-										4096,
-										[]any{alSym("and"), alSym("off"), -4096},
-									},
+									alSym("if"),
+									[]any{alSym("<"), alSym("off"), 4096},
+									4096,
+									[]any{alSym("and"), alSym("off"), -4096},
 								},
 							},
 							[]any{
 								alSym("while"),
 								[]any{alSym("<"), alSym("p"), []any{alSym("+"), alSym("off"), alSym("size")}},
 								[]any{
-									alSym("if"),
+									alSym("$x13"),
 									[]any{
-										alSym("=="),
-										[]any{
-											alSym("call"),
-											"rt_pal_vdso_copy",
-											alSym("page"),
-											[]any{alSym("+"), alSym("base"), alSym("p")},
-											1,
-										},
-										0,
+										alSym("call"),
+										"rt_pal_vdso_copy",
+										alSym("page"),
+										[]any{alSym("+"), alSym("base"), alSym("p")},
+										1,
 									},
 									[]any{alSym("ret"), 0},
 								},
@@ -5661,9 +5065,7 @@ func xaAirRtPalVdsoClock() any {
 			alSym("routine"),
 			"rt_pal_vdso_probe",
 			[]any{[]any{alSym("entry"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("if"),
 				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
@@ -5675,20 +5077,17 @@ func xaAirRtPalVdsoClock() any {
 				[]any{alSym("cas"), alSym("i64"), []any{alSym("i64->ptr"), alSym("entry")}, 0, 0, -1},
 				[]any{alSym("if"), []any{alSym("not"), alSym("won")}, []any{alSym("ret"), alSym("old")}},
 				[]any{
-					alSym("let"),
+					alSym("$x9"),
 					[]any{
-						[]any{
-							alSym("fn"),
-							alSym("i64"),
-							[]any{alSym("call"), "rt_pal_vdso_lookup", []any{alSym("call"), "rt_pal_vdso_ehdr"}},
-						},
+						alSym("fn"),
+						[]any{alSym("call"), "rt_pal_vdso_lookup", []any{alSym("call"), "rt_pal_vdso_ehdr"}},
 					},
 					[]any{
 						alSym("store-rel"),
 						alSym("i64"),
 						[]any{alSym("i64->ptr"), alSym("entry")},
 						0,
-						[]any{alSym("if"), []any{alSym("=="), alSym("fn"), 0}, -2, alSym("fn")},
+						[]any{alSym("$x13"), alSym("fn"), -2, alSym("fn")},
 					},
 					[]any{alSym("ret"), alSym("fn")},
 				},
@@ -5697,10 +5096,8 @@ func xaAirRtPalVdsoClock() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_vdso_gettime",
-			[]any{[]any{alSym("clk"), alSym("i64")}, []any{alSym("ts_i"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("clk"), alSym("ts_i")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
@@ -5710,19 +5107,15 @@ func xaAirRtPalVdsoClock() any {
 				[]any{
 					alSym("linux-glibc"),
 					[]any{
-						alSym("if"),
+						alSym("$x13"),
 						[]any{
-							alSym("=="),
+							alSym("sext"),
+							alSym("i64"),
 							[]any{
-								alSym("sext"),
-								alSym("i64"),
-								[]any{
-									alSym("trunc"),
-									alSym("i32"),
-									[]any{alSym("call-ext-raw"), "clock_gettime", 0, alSym("clk"), alSym("ts_i")},
-								},
+								alSym("trunc"),
+								alSym("i32"),
+								[]any{alSym("call-ext-raw"), "clock_gettime", 0, alSym("clk"), alSym("ts_i")},
 							},
-							0,
 						},
 						[]any{alSym("ret"), 0},
 					},
@@ -5741,32 +5134,25 @@ func xaAirRtPalVdsoClock() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_vdso_gettime_raw",
-			[]any{[]any{alSym("clk"), alSym("i64")}, []any{alSym("ts_i"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("clk"), alSym("ts_i")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("linux"),
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
-							[]any{
-								alSym("clo"),
-								alSym("i64"),
-								[]any{alSym("val->i64"), []any{alSym("data"), "rt_vdso_clock_clo"}},
-							},
-							[]any{alSym("entry"), alSym("i64"), []any{alSym("+"), alSym("clo"), 8}},
-							[]any{
-								alSym("fn"),
-								alSym("i64"),
-								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("entry")}, 0},
-							},
+							alSym("clo"),
+							[]any{alSym("val->i64"), []any{alSym("data"), "rt_vdso_clock_clo"}},
+							alSym("entry"),
+							[]any{alSym("+"), alSym("clo"), 8},
+							alSym("fn"),
+							[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("entry")}, 0},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("=="), alSym("fn"), 0},
+							alSym("$x13"),
+							alSym("fn"),
 							[]any{alSym("set!"), alSym("fn"), []any{alSym("call"), "rt_pal_vdso_probe", alSym("entry")}},
 						},
 						[]any{
@@ -5826,26 +5212,20 @@ func xaAirRtPalVdsoClock() any {
 					[]any{
 						alSym("linux"),
 						[]any{
-							alSym("let"),
-							[]any{[]any{alSym("ts-i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}}},
+							alSym("$x9"),
+							[]any{alSym("ts-i"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
 							[]any{
-								alSym("if"),
-								[]any{alSym("!="), []any{alSym("call"), "rt_pal_vdso_gettime", 1, alSym("ts-i")}, 0},
+								alSym("$x12"),
+								[]any{alSym("call"), "rt_pal_vdso_gettime", 1, alSym("ts-i")},
 								[]any{alSym("ret"), []any{alSym("fix-word"), 0}},
 							},
 							[]any{
-								alSym("let"),
+								alSym("$x9"),
 								[]any{
-									[]any{
-										alSym("sec"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 0},
-									},
-									[]any{
-										alSym("ns"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 8},
-									},
+									alSym("sec"),
+									[]any{alSym("$x6"), alSym("ts-i"), 0},
+									alSym("ns"),
+									[]any{alSym("$x6"), alSym("ts-i"), 8},
 								},
 								[]any{
 									alSym("if"),
@@ -5918,24 +5298,17 @@ func xaAirRtPalVdsoClock() any {
 			[]any{alSym("val")},
 			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
 			[]any{
-				alSym("let"),
-				[]any{[]any{alSym("ts-i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}}},
-				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 0, 0},
-				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 8, 0},
+				alSym("$x9"),
+				[]any{alSym("ts-i"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+				[]any{alSym("$x3"), []any{alSym("i64->ptr"), alSym("ts-i")}, 0, 0, 8, 0},
 				[]any{
 					alSym("if"),
 					[]any{alSym("<"), []any{alSym("call"), "rt_pal_vdso_gettime", 0, alSym("ts-i")}, 0},
 					[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
 				},
 				[]any{
-					alSym("let"),
-					[]any{
-						[]any{
-							alSym("sec"),
-							alSym("i64"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 0},
-						},
-					},
+					alSym("$x9"),
+					[]any{alSym("sec"), []any{alSym("$x6"), alSym("ts-i"), 0}},
 					[]any{
 						alSym("if"),
 						[]any{
@@ -5960,56 +5333,52 @@ func xaAirRtPalCompatMemoryAndTime() any {
 			alSym("routine"),
 			"rt_pal_sys_mmap",
 			[]any{
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("sz"), alSym("i64")},
-				[]any{alSym("prot"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("off"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("addr"),
+					alSym("sz"),
+					alSym("prot"),
+					alSym("flags"),
+					alSym("fd"),
+					alSym("off"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
-							[]any{
-								alSym("dfl"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("flags"), 1}, 0}, 1, 2},
-							},
+							alSym("dfl"),
+							[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("flags"), 1}, 0}, 1, 2},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 16}, 0},
+							alSym("$x12"),
+							[]any{alSym("and"), alSym("flags"), 16},
 							[]any{alSym("set!"), alSym("dfl"), []any{alSym("or"), alSym("dfl"), 16}},
 						},
 						[]any{
-							alSym("if"),
+							alSym("$x15"),
 							[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 32}, 0},
-							[]any{alSym("set!"), alSym("dfl"), []any{alSym("or"), alSym("dfl"), 4096}},
+							alSym("dfl"),
+							[]any{alSym("or"), alSym("dfl"), 4096},
 						},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("m"),
 								[]any{
-									alSym("m"),
-									alSym("i64"),
-									[]any{
-										alSym("call-ext-raw"),
-										"mmap",
-										0,
-										alSym("addr"),
-										alSym("sz"),
-										alSym("prot"),
-										alSym("dfl"),
-										alSym("fd"),
-										alSym("off"),
-									},
+									alSym("call-ext-raw"),
+									"mmap",
+									0,
+									alSym("addr"),
+									alSym("sz"),
+									alSym("prot"),
+									alSym("dfl"),
+									alSym("fd"),
+									alSym("off"),
 								},
 							},
 							[]any{
@@ -6042,94 +5411,85 @@ func xaAirRtPalCompatMemoryAndTime() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_openat",
-			[]any{
-				[]any{alSym("dirfd"), alSym("i64")},
-				[]any{alSym("path"), alSym("i64")},
-				[]any{alSym("lfl"), alSym("i64")},
-				[]any{alSym("mode"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("dirfd"), alSym("path"), alSym("lfl"), alSym("mode")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("pfl"), alSym("i64"), []any{alSym("and"), alSym("lfl"), 3}}},
+						alSym("$x9"),
+						[]any{alSym("pfl"), []any{alSym("and"), alSym("lfl"), 3}},
 						[]any{
-							alSym("if"),
+							alSym("$x15"),
 							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 64}, 0},
-							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 4}},
+							alSym("pfl"),
+							[]any{alSym("or"), alSym("pfl"), 4},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 128}, 0},
+							alSym("$x12"),
+							[]any{alSym("and"), alSym("lfl"), 128},
 							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 512}},
 						},
 						[]any{
-							alSym("if"),
+							alSym("$x15"),
 							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 512}, 0},
-							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 8}},
+							alSym("pfl"),
+							[]any{alSym("or"), alSym("pfl"), 8},
 						},
 						[]any{
-							alSym("if"),
+							alSym("$x15"),
 							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 1024}, 0},
-							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 16}},
+							alSym("pfl"),
+							[]any{alSym("or"), alSym("pfl"), 16},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 2048}, 0},
+							alSym("$x12"),
+							[]any{alSym("and"), alSym("lfl"), 2048},
 							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 32}},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 524288}, 0},
+							alSym("$x12"),
+							[]any{alSym("and"), alSym("lfl"), 524288},
 							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 64}},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 32768}, 0},
+							alSym("$x12"),
+							[]any{alSym("and"), alSym("lfl"), 32768},
 							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 128}},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 16384}, 0},
+							alSym("$x12"),
+							[]any{alSym("and"), alSym("lfl"), 16384},
 							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 256}},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), []any{alSym("and"), alSym("lfl"), 256}, 0},
+							alSym("$x12"),
+							[]any{alSym("and"), alSym("lfl"), 256},
 							[]any{alSym("set!"), alSym("pfl"), []any{alSym("or"), alSym("pfl"), 1024}},
 						},
 						[]any{
-							alSym("let*"),
+							alSym("$x8"),
 							[]any{
+								alSym("dfd"),
+								[]any{alSym("if"), []any{alSym("=="), alSym("dirfd"), -100}, -2, alSym("dirfd")},
+								alSym("os_fl"),
+								[]any{alSym("call"), "rt_pal_map_open_flags", alSym("pfl")},
+								alSym("fd"),
 								[]any{
-									alSym("dfd"),
-									alSym("i64"),
-									[]any{alSym("if"), []any{alSym("=="), alSym("dirfd"), -100}, -2, alSym("dirfd")},
-								},
-								[]any{alSym("os_fl"), alSym("i64"), []any{alSym("call"), "rt_pal_map_open_flags", alSym("pfl")}},
-								[]any{
-									alSym("fd"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
+										alSym("trunc"),
+										alSym("i32"),
 										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{
-												alSym("call-ext-raw"),
-												"openat",
-												3,
-												alSym("dfd"),
-												alSym("path"),
-												alSym("os_fl"),
-												alSym("mode"),
-											},
+											alSym("call-ext-raw"),
+											"openat",
+											3,
+											alSym("dfd"),
+											alSym("path"),
+											alSym("os_fl"),
+											alSym("mode"),
 										},
 									},
 								},
@@ -6155,46 +5515,32 @@ func xaAirRtPalCompatMemoryAndTime() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_getrandom",
-			[]any{
-				[]any{alSym("buf"), alSym("i64")},
-				[]any{alSym("n"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("buf"), alSym("n"), alSym("flags")}},
+			alSym("i64"),
 			[]any{alSym("tailcall"), "rt_pal_getrandom", alSym("buf"), alSym("n")},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_clock_gettime",
-			[]any{[]any{alSym("clk"), alSym("i64")}, []any{alSym("ts_i"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("clk"), alSym("ts_i")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
+							alSym("dclk"),
+							[]any{alSym("if"), []any{alSym("=="), alSym("clk"), 1}, 6, alSym("clk")},
+							alSym("rc"),
 							[]any{
-								alSym("dclk"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("=="), alSym("clk"), 1}, 6, alSym("clk")},
-							},
-							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "clock_gettime", 0, alSym("dclk"), alSym("ts_i")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "clock_gettime", 0, alSym("dclk"), alSym("ts_i")},
 								},
 							},
 						},
@@ -6215,28 +5561,23 @@ func xaAirRtPalCompatMemoryAndTime() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_nanosleep",
-			[]any{[]any{alSym("req"), alSym("i64")}, []any{alSym("rem"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("req"), alSym("rem")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "nanosleep", 0, alSym("req"), alSym("rem")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "nanosleep", 0, alSym("req"), alSym("rem")},
 								},
 							},
 						},
@@ -6258,16 +5599,17 @@ func xaAirRtPalCompatMemoryAndTime() any {
 			alSym("routine"),
 			"rt_pal_sys_futex",
 			[]any{
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("op"), alSym("i64")},
-				[]any{alSym("val"), alSym("i64")},
-				[]any{alSym("ts_i"), alSym("i64")},
-				[]any{alSym("u2"), alSym("i64")},
-				[]any{alSym("v3"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("addr"),
+					alSym("op"),
+					alSym("val"),
+					alSym("ts_i"),
+					alSym("u2"),
+					alSym("v3"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("cmd"), alSym("i64"), []any{alSym("and"), alSym("op"), 127}}},
@@ -6275,15 +5617,20 @@ func xaAirRtPalCompatMemoryAndTime() any {
 					alSym("if"),
 					[]any{alSym("or"), []any{alSym("=="), alSym("cmd"), 0}, []any{alSym("=="), alSym("cmd"), 9}},
 					[]any{
-						alSym("if"),
-						[]any{alSym("=="), alSym("ts_i"), 0},
+						alSym("$x13"),
+						alSym("ts_i"),
 						[]any{alSym("tailcall"), "rt_pal_futex_wait", alSym("addr"), alSym("val"), -1},
 						[]any{
 							alSym("let*"),
 							[]any{
 								[]any{alSym("tp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("ts_i")}},
-								[]any{alSym("sec"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("tp"), 0}},
-								[]any{alSym("nsec"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("tp"), 8}},
+								[]any{
+									alSym("$x2"),
+									alSym("sec"),
+									[]any{alSym("load"), alSym("i64"), alSym("tp"), 0},
+									alSym("nsec"),
+									[]any{alSym("load"), alSym("i64"), alSym("tp"), 8},
+								},
 							},
 							[]any{
 								alSym("if"),
@@ -6296,61 +5643,50 @@ func xaAirRtPalCompatMemoryAndTime() any {
 								[]any{alSym("ret"), -22},
 							},
 							[]any{
-								alSym("let"),
+								alSym("$x9"),
 								[]any{
+									alSym("ns"),
 									[]any{
-										alSym("ns"),
-										alSym("i64"),
+										alSym("if"),
 										[]any{
-											alSym("if"),
+											alSym("or"),
+											[]any{alSym(">"), alSym("sec"), 9223372036},
 											[]any{
-												alSym("or"),
-												[]any{alSym(">"), alSym("sec"), 9223372036},
-												[]any{
-													alSym("and"),
-													[]any{alSym("=="), alSym("sec"), 9223372036},
-													[]any{alSym(">"), alSym("nsec"), 854775807},
-												},
+												alSym("and"),
+												[]any{alSym("=="), alSym("sec"), 9223372036},
+												[]any{alSym(">"), alSym("nsec"), 854775807},
 											},
-											9223372036854775807,
-											[]any{alSym("+"), []any{alSym("*"), alSym("sec"), 1000000000}, alSym("nsec")},
 										},
+										9223372036854775807,
+										[]any{alSym("+"), []any{alSym("*"), alSym("sec"), 1000000000}, alSym("nsec")},
 									},
 								},
 								[]any{
 									alSym("if"),
 									[]any{alSym("=="), alSym("cmd"), 9},
 									[]any{
-										alSym("let*"),
+										alSym("$x8"),
 										[]any{
-											[]any{alSym("now_ts"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
+											alSym("now_ts"),
+											[]any{alSym("ptr->i64"), []any{alSym("alloca"), 16}},
+											alSym("crc"),
 											[]any{
-												alSym("crc"),
-												alSym("i64"),
-												[]any{
-													alSym("call"),
-													"rt_pal_sys_clock_gettime",
-													[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("op"), 256}, 0}, 0, 1},
-													alSym("now_ts"),
-												},
+												alSym("call"),
+												"rt_pal_sys_clock_gettime",
+												[]any{alSym("$x12"), []any{alSym("and"), alSym("op"), 256}, 0, 1},
+												alSym("now_ts"),
 											},
 										},
 										[]any{alSym("if"), []any{alSym("<"), alSym("crc"), 0}, []any{alSym("ret"), alSym("crc")}},
 										[]any{
-											alSym("let"),
+											alSym("$x9"),
 											[]any{
+												alSym("now"),
 												[]any{
-													alSym("now"),
-													alSym("i64"),
-													[]any{
-														alSym("+"),
-														[]any{
-															alSym("*"),
-															[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("now_ts")}, 0},
-															1000000000,
-														},
-														[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("now_ts")}, 8},
-													},
+													alSym("$x22"),
+													[]any{alSym("$x6"), alSym("now_ts"), 0},
+													1000000000,
+													[]any{alSym("$x6"), alSym("now_ts"), 8},
 												},
 											},
 											[]any{
@@ -6372,9 +5708,11 @@ func xaAirRtPalCompatMemoryAndTime() any {
 					},
 				},
 				[]any{
-					alSym("if"),
+					alSym("$x16"),
 					[]any{alSym("or"), []any{alSym("=="), alSym("cmd"), 1}, []any{alSym("=="), alSym("cmd"), 10}},
-					[]any{alSym("tailcall"), "rt_pal_futex_wake", alSym("addr"), alSym("val")},
+					"rt_pal_futex_wake",
+					alSym("addr"),
+					alSym("val"),
 				},
 				[]any{alSym("ret"), -38},
 			},
@@ -6389,34 +5727,25 @@ func xaAirRtPalCompatFdAndPaths() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_fcntl",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("cmd"), alSym("i64")},
-				[]any{alSym("arg"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("cmd"), alSym("arg")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("dcmd"),
 							[]any{
-								alSym("dcmd"),
-								alSym("i64"),
+								alSym("if"),
+								[]any{alSym("=="), alSym("cmd"), 1030},
+								67,
 								[]any{
 									alSym("if"),
-									[]any{alSym("=="), alSym("cmd"), 1030},
-									67,
-									[]any{
-										alSym("if"),
-										[]any{alSym("or"), []any{alSym("=="), alSym("cmd"), 0}, []any{alSym("=="), alSym("cmd"), 1}},
-										alSym("cmd"),
-										-1,
-									},
+									[]any{alSym("or"), []any{alSym("=="), alSym("cmd"), 0}, []any{alSym("=="), alSym("cmd"), 1}},
+									alSym("cmd"),
+									-1,
 								},
 							},
 						},
@@ -6424,19 +5753,16 @@ func xaAirRtPalCompatFdAndPaths() any {
 							alSym("if"),
 							[]any{alSym(">="), alSym("dcmd"), 0},
 							[]any{
-								alSym("let"),
+								alSym("$x9"),
 								[]any{
+									alSym("rc"),
 									[]any{
-										alSym("rc"),
+										alSym("sext"),
 										alSym("i64"),
 										[]any{
-											alSym("sext"),
-											alSym("i64"),
-											[]any{
-												alSym("trunc"),
-												alSym("i32"),
-												[]any{alSym("call-ext-raw"), "fcntl", 2, alSym("fd"), alSym("dcmd"), alSym("arg")},
-											},
+											alSym("trunc"),
+											alSym("i32"),
+											[]any{alSym("call-ext-raw"), "fcntl", 2, alSym("fd"), alSym("dcmd"), alSym("arg")},
 										},
 									},
 								},
@@ -6453,19 +5779,16 @@ func xaAirRtPalCompatFdAndPaths() any {
 						alSym("if"),
 						[]any{alSym("=="), alSym("cmd"), 2},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("rc"),
 								[]any{
-									alSym("rc"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{alSym("call-ext-raw"), "fcntl", 2, alSym("fd"), 2, []any{alSym("and"), alSym("arg"), 1}},
-										},
+										alSym("trunc"),
+										alSym("i32"),
+										[]any{alSym("call-ext-raw"), "fcntl", 2, alSym("fd"), 2, []any{alSym("and"), alSym("arg"), 1}},
 									},
 								},
 							},
@@ -6481,16 +5804,13 @@ func xaAirRtPalCompatFdAndPaths() any {
 						alSym("if"),
 						[]any{alSym("or"), []any{alSym("=="), alSym("cmd"), 3}, []any{alSym("=="), alSym("cmd"), 4}},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("fl"),
 								[]any{
-									alSym("fl"),
+									alSym("sext"),
 									alSym("i64"),
-									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{alSym("trunc"), alSym("i32"), []any{alSym("call-ext-raw"), "fcntl", 2, alSym("fd"), 3}},
-									},
+									[]any{alSym("trunc"), alSym("i32"), []any{alSym("call-ext-raw"), "fcntl", 2, alSym("fd"), 3}},
 								},
 							},
 							[]any{
@@ -6499,48 +5819,39 @@ func xaAirRtPalCompatFdAndPaths() any {
 								[]any{alSym("tailcall"), "rt_pal_neg_errno"},
 							},
 							[]any{
-								alSym("if"),
+								alSym("$x14"),
 								[]any{alSym("=="), alSym("cmd"), 3},
 								[]any{
-									alSym("ret"),
+									alSym("or"),
+									[]any{alSym("and"), alSym("fl"), 3},
 									[]any{
 										alSym("or"),
-										[]any{alSym("and"), alSym("fl"), 3},
-										[]any{
-											alSym("or"),
-											[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("fl"), 4}, 0}, 2048, 0},
-											[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("fl"), 8}, 0}, 1024, 0},
-										},
+										[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("fl"), 4}, 0}, 2048, 0},
+										[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("fl"), 8}, 0}, 1024, 0},
 									},
 								},
 							},
 							[]any{
-								alSym("let*"),
+								alSym("$x8"),
 								[]any{
+									alSym("nfl"),
 									[]any{
-										alSym("nfl"),
-										alSym("i64"),
+										alSym("or"),
+										[]any{alSym("and"), alSym("fl"), -13},
 										[]any{
 											alSym("or"),
-											[]any{alSym("and"), alSym("fl"), -13},
-											[]any{
-												alSym("or"),
-												[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("arg"), 2048}, 0}, 4, 0},
-												[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("arg"), 1024}, 0}, 8, 0},
-											},
+											[]any{alSym("$x12"), []any{alSym("and"), alSym("arg"), 2048}, 4, 0},
+											[]any{alSym("$x12"), []any{alSym("and"), alSym("arg"), 1024}, 8, 0},
 										},
 									},
+									alSym("rc"),
 									[]any{
-										alSym("rc"),
+										alSym("sext"),
 										alSym("i64"),
 										[]any{
-											alSym("sext"),
-											alSym("i64"),
-											[]any{
-												alSym("trunc"),
-												alSym("i32"),
-												[]any{alSym("call-ext-raw"), "fcntl", 2, alSym("fd"), 4, alSym("nfl")},
-											},
+											alSym("trunc"),
+											alSym("i32"),
+											[]any{alSym("call-ext-raw"), "fcntl", 2, alSym("fd"), 4, alSym("nfl")},
 										},
 									},
 								},
@@ -6567,15 +5878,8 @@ func xaAirRtPalCompatFdAndPaths() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_accept4",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("addr"), alSym("i64")},
-				[]any{alSym("addrlen"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("addr"), alSym("addrlen"), alSym("flags")}},
+			alSym("i64"),
 			[]any{
 				alSym("tailcall"),
 				"rt_pal_accept",
@@ -6588,19 +5892,11 @@ func xaAirRtPalCompatFdAndPaths() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_ppoll",
+			[]any{[]any{alSym("$x7"), alSym("fds"), alSym("nfds"), alSym("ts_i"), alSym("sm"), alSym("ssz")}},
+			alSym("i64"),
 			[]any{
-				[]any{alSym("fds"), alSym("i64")},
-				[]any{alSym("nfds"), alSym("i64")},
-				[]any{alSym("ts_i"), alSym("i64")},
-				[]any{alSym("sm"), alSym("i64")},
-				[]any{alSym("ssz"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("if"),
-				[]any{alSym("=="), alSym("ts_i"), 0},
+				alSym("$x13"),
+				alSym("ts_i"),
 				[]any{alSym("tailcall"), "rt_pal_poll", alSym("fds"), alSym("nfds"), -1},
 				[]any{
 					alSym("let*"),
@@ -6623,25 +5919,20 @@ func xaAirRtPalCompatFdAndPaths() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_pipe2",
-			[]any{[]any{alSym("fds"), alSym("i64")}, []any{alSym("flags"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fds"), alSym("flags")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
-								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{alSym("trunc"), alSym("i32"), []any{alSym("call-ext-raw"), "pipe", 0, alSym("fds")}},
-								},
+								[]any{alSym("trunc"), alSym("i32"), []any{alSym("call-ext-raw"), "pipe", 0, alSym("fds")}},
 							},
 						},
 						[]any{
@@ -6650,75 +5941,62 @@ func xaAirRtPalCompatFdAndPaths() any {
 							[]any{alSym("tailcall"), "rt_pal_neg_errno"},
 						},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("rfd"),
 								[]any{
-									alSym("rfd"),
+									alSym("sext"),
 									alSym("i64"),
-									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("fds")}, 0},
-									},
+									[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("fds")}, 0},
 								},
+								alSym("wfd"),
 								[]any{
-									alSym("wfd"),
+									alSym("sext"),
 									alSym("i64"),
-									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("fds")}, 4},
-									},
+									[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("fds")}, 4},
 								},
-								[]any{alSym("err"), alSym("i64"), 0},
+								alSym("err"),
+								0,
 							},
 							[]any{
-								alSym("if"),
-								[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 524288}, 0},
+								alSym("$x12"),
+								[]any{alSym("and"), alSym("flags"), 524288},
 								[]any{
 									alSym("progn"),
 									[]any{alSym("set!"), alSym("err"), []any{alSym("call"), "rt_pal_fcntl_cloexec", alSym("rfd")}},
 									[]any{
-										alSym("if"),
+										alSym("$x15"),
 										[]any{alSym("=="), alSym("err"), 0},
-										[]any{alSym("set!"), alSym("err"), []any{alSym("call"), "rt_pal_fcntl_cloexec", alSym("wfd")}},
+										alSym("err"),
+										[]any{alSym("call"), "rt_pal_fcntl_cloexec", alSym("wfd")},
 									},
 								},
 							},
 							[]any{
-								alSym("if"),
+								alSym("$x11"),
 								[]any{
 									alSym("and"),
 									[]any{alSym("=="), alSym("err"), 0},
 									[]any{alSym("!="), []any{alSym("and"), alSym("flags"), 2048}, 0},
 								},
 								[]any{
-									alSym("progn"),
-									[]any{
-										alSym("set!"),
-										alSym("err"),
-										[]any{alSym("call"), "rt_pal_fcntl_nonblock", alSym("rfd"), 1},
-									},
-									[]any{
-										alSym("if"),
-										[]any{alSym("=="), alSym("err"), 0},
-										[]any{
-											alSym("set!"),
-											alSym("err"),
-											[]any{alSym("call"), "rt_pal_fcntl_nonblock", alSym("wfd"), 1},
-										},
-									},
+									alSym("set!"),
+									alSym("err"),
+									[]any{alSym("call"), "rt_pal_fcntl_nonblock", alSym("rfd"), 1},
+								},
+								[]any{
+									alSym("$x15"),
+									[]any{alSym("=="), alSym("err"), 0},
+									alSym("err"),
+									[]any{alSym("call"), "rt_pal_fcntl_nonblock", alSym("wfd"), 1},
 								},
 							},
 							[]any{
-								alSym("if"),
+								alSym("$x11"),
 								[]any{alSym("!="), alSym("err"), 0},
-								[]any{
-									alSym("progn"),
-									[]any{alSym("call-void"), "rt_pal_close", alSym("rfd")},
-									[]any{alSym("call-void"), "rt_pal_close", alSym("wfd")},
-									[]any{alSym("ret"), alSym("err")},
-								},
+								[]any{alSym("call-void"), "rt_pal_close", alSym("rfd")},
+								[]any{alSym("call-void"), "rt_pal_close", alSym("wfd")},
+								[]any{alSym("ret"), alSym("err")},
 							},
 							[]any{alSym("ret"), 0},
 						},
@@ -6733,55 +6011,34 @@ func xaAirRtPalCompatFdAndPaths() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_mkdirat",
-			[]any{
-				[]any{alSym("dirfd"), alSym("i64")},
-				[]any{alSym("path"), alSym("i64")},
-				[]any{alSym("mode"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("dirfd"), alSym("path"), alSym("mode")}},
+			alSym("i64"),
 			[]any{alSym("tailcall"), "rt_pal_mkdir", alSym("path"), alSym("mode")},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_unlinkat",
-			[]any{
-				[]any{alSym("dirfd"), alSym("i64")},
-				[]any{alSym("path"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("dirfd"), alSym("path"), alSym("flags")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let*"),
+						alSym("$x8"),
 						[]any{
+							alSym("dfd"),
+							[]any{alSym("if"), []any{alSym("=="), alSym("dirfd"), -100}, -2, alSym("dirfd")},
+							alSym("dfl"),
+							[]any{alSym("$x12"), []any{alSym("and"), alSym("flags"), 512}, 128, 0},
+							alSym("rc"),
 							[]any{
-								alSym("dfd"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("=="), alSym("dirfd"), -100}, -2, alSym("dirfd")},
-							},
-							[]any{
-								alSym("dfl"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("flags"), 512}, 0}, 128, 0},
-							},
-							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "unlinkat", 0, alSym("dfd"), alSym("path"), alSym("dfl")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "unlinkat", 0, alSym("dfd"), alSym("path"), alSym("dfl")},
 								},
 							},
 						},
@@ -6805,56 +6062,37 @@ func xaAirRtPalCompatFdAndPaths() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_renameat",
-			[]any{
-				[]any{alSym("d1"), alSym("i64")},
-				[]any{alSym("src"), alSym("i64")},
-				[]any{alSym("d2"), alSym("i64")},
-				[]any{alSym("dst"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("d1"), alSym("src"), alSym("d2"), alSym("dst")}},
+			alSym("i64"),
 			[]any{alSym("tailcall"), "rt_pal_rename", alSym("src"), alSym("dst")},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_readlinkat",
-			[]any{
-				[]any{alSym("dirfd"), alSym("i64")},
-				[]any{alSym("path"), alSym("i64")},
-				[]any{alSym("buf"), alSym("i64")},
-				[]any{alSym("buflen"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("dirfd"), alSym("path"), alSym("buf"), alSym("buflen")}},
+			alSym("i64"),
 			[]any{alSym("tailcall"), "rt_pal_readlink", alSym("path"), alSym("buf"), alSym("buflen")},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_fchmod",
-			[]any{[]any{alSym("fd"), alSym("i64")}, []any{alSym("mode"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("mode")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "fchmod", 0, alSym("fd"), alSym("mode")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "fchmod", 0, alSym("fd"), alSym("mode")},
 								},
 							},
 						},
@@ -6875,15 +6113,8 @@ func xaAirRtPalCompatFdAndPaths() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_fchmodat",
-			[]any{
-				[]any{alSym("dirfd"), alSym("i64")},
-				[]any{alSym("path"), alSym("i64")},
-				[]any{alSym("mode"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("dirfd"), alSym("path"), alSym("mode"), alSym("flags")}},
+			alSym("i64"),
 			[]any{alSym("tailcall"), "rt_pal_chmod", alSym("path"), alSym("mode")},
 		},
 	}
@@ -6896,33 +6127,23 @@ func xaAirRtPalCompatProcess() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_wait4",
-			[]any{
-				[]any{alSym("pid"), alSym("i64")},
-				[]any{alSym("st_ptr"), alSym("i64")},
-				[]any{alSym("opts"), alSym("i64")},
-				[]any{alSym("ru"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("pid"), alSym("st_ptr"), alSym("opts"), alSym("ru")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "waitpid", 0, alSym("pid"), alSym("st_ptr"), alSym("opts")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "waitpid", 0, alSym("pid"), alSym("st_ptr"), alSym("opts")},
 								},
 							},
 						},
@@ -6935,33 +6156,24 @@ func xaAirRtPalCompatProcess() any {
 							alSym("if"),
 							[]any{alSym("and"), []any{alSym(">"), alSym("rc"), 0}, []any{alSym("!="), alSym("st_ptr"), 0}},
 							[]any{
-								alSym("let*"),
+								alSym("$x8"),
 								[]any{
-									[]any{
-										alSym("ws"),
-										alSym("i64"),
-										[]any{
-											alSym("zext"),
-											alSym("i64"),
-											[]any{alSym("load"), alSym("i32"), []any{alSym("i64->ptr"), alSym("st_ptr")}, 0},
-										},
-									},
-									[]any{alSym("lo"), alSym("i64"), []any{alSym("and"), alSym("ws"), 127}},
+									alSym("ws"),
+									[]any{alSym("$x29"), []any{alSym("i64->ptr"), alSym("st_ptr")}, 0},
+									alSym("lo"),
+									[]any{alSym("and"), alSym("ws"), 127},
 								},
 								[]any{
 									alSym("if"),
 									[]any{alSym("=="), alSym("lo"), 127},
 									[]any{
-										alSym("let"),
+										alSym("$x9"),
 										[]any{
+											alSym("ls"),
 											[]any{
-												alSym("ls"),
-												alSym("i64"),
-												[]any{
-													alSym("call"),
-													"rt_pal_unmap_sig",
-													[]any{alSym("and"), []any{alSym("shr"), alSym("ws"), 8}, 255},
-												},
+												alSym("call"),
+												"rt_pal_unmap_sig",
+												[]any{alSym("and"), []any{alSym("shr"), alSym("ws"), 8}, 255},
 											},
 										},
 										[]any{
@@ -6975,21 +6187,17 @@ func xaAirRtPalCompatProcess() any {
 												[]any{
 													alSym("trunc"),
 													alSym("i32"),
-													[]any{
-														alSym("or"),
-														[]any{alSym("and"), alSym("ws"), -65281},
-														[]any{alSym("shl"), alSym("ls"), 8},
-													},
+													[]any{alSym("$x20"), []any{alSym("and"), alSym("ws"), -65281}, alSym("ls"), 8},
 												},
 											},
 										},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), alSym("lo"), 0},
+										alSym("$x12"),
+										alSym("lo"),
 										[]any{
-											alSym("let"),
-											[]any{[]any{alSym("ls"), alSym("i64"), []any{alSym("call"), "rt_pal_unmap_sig", alSym("lo")}}},
+											alSym("$x9"),
+											[]any{alSym("ls"), []any{alSym("call"), "rt_pal_unmap_sig", alSym("lo")}},
 											[]any{
 												alSym("if"),
 												[]any{alSym(">"), alSym("ls"), 0},
@@ -7025,28 +6233,23 @@ func xaAirRtPalCompatProcess() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_waitid_exited_nowait",
-			[]any{[]any{alSym("pid"), alSym("i64")}, []any{alSym("si"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("pid"), alSym("si")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "waitid", 0, 1, alSym("pid"), alSym("si"), 36},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "waitid", 0, 1, alSym("pid"), alSym("si"), 36},
 								},
 							},
 						},
@@ -7064,28 +6267,23 @@ func xaAirRtPalCompatProcess() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_waitid_exited_nowait_nohang",
-			[]any{[]any{alSym("pid"), alSym("i64")}, []any{alSym("si"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("pid"), alSym("si")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "waitid", 0, 1, alSym("pid"), alSym("si"), 37},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "waitid", 0, 1, alSym("pid"), alSym("si"), 37},
 								},
 							},
 						},
@@ -7103,43 +6301,35 @@ func xaAirRtPalCompatProcess() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_kill",
-			[]any{[]any{alSym("pid"), alSym("i64")}, []any{alSym("sig"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("pid"), alSym("sig")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("dsig"),
 							[]any{
-								alSym("dsig"),
-								alSym("i64"),
-								[]any{
-									alSym("if"),
-									[]any{alSym("=="), alSym("sig"), 0},
-									0,
-									[]any{alSym("call"), "rt_pal_map_sig", alSym("sig")},
-								},
+								alSym("if"),
+								[]any{alSym("=="), alSym("sig"), 0},
+								0,
+								[]any{alSym("call"), "rt_pal_map_sig", alSym("sig")},
 							},
 						},
 						[]any{alSym("if"), []any{alSym("<"), alSym("dsig"), 0}, []any{alSym("ret"), -22}},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("rc"),
 								[]any{
-									alSym("rc"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{alSym("call-ext-raw"), "kill", 0, alSym("pid"), alSym("dsig")},
-										},
+										alSym("trunc"),
+										alSym("i32"),
+										[]any{alSym("call-ext-raw"), "kill", 0, alSym("pid"), alSym("dsig")},
 									},
 								},
 							},
@@ -7161,32 +6351,23 @@ func xaAirRtPalCompatProcess() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_dup3",
-			[]any{
-				[]any{alSym("oldfd"), alSym("i64")},
-				[]any{alSym("newfd"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("oldfd"), alSym("newfd"), alSym("flags")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "dup2", 0, alSym("oldfd"), alSym("newfd")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "dup2", 0, alSym("oldfd"), alSym("newfd")},
 								},
 							},
 						},
@@ -7210,32 +6391,23 @@ func xaAirRtPalCompatProcess() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_ioctl",
-			[]any{
-				[]any{alSym("fd"), alSym("i64")},
-				[]any{alSym("req"), alSym("i64")},
-				[]any{alSym("arg"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("fd"), alSym("req"), alSym("arg")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
+						alSym("$x9"),
 						[]any{
+							alSym("rc"),
 							[]any{
-								alSym("rc"),
+								alSym("sext"),
 								alSym("i64"),
 								[]any{
-									alSym("sext"),
-									alSym("i64"),
-									[]any{
-										alSym("trunc"),
-										alSym("i32"),
-										[]any{alSym("call-ext-raw"), "ioctl", 2, alSym("fd"), alSym("req"), alSym("arg")},
-									},
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "ioctl", 2, alSym("fd"), alSym("req"), alSym("arg")},
 								},
 							},
 						},
@@ -7256,89 +6428,57 @@ func xaAirRtPalCompatProcess() any {
 				},
 			},
 		},
-		[]any{
-			alSym("routine"),
-			"rt_pal_sys_enosys0",
-			nil,
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{alSym("ret"), -38},
-		},
+		[]any{alSym("routine"), "rt_pal_sys_enosys0", nil, alSym("i64"), []any{alSym("ret"), -38}},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_enosys1",
 			[]any{[]any{alSym("a0"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{alSym("ret"), -38},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_enosys2",
-			[]any{[]any{alSym("a0"), alSym("i64")}, []any{alSym("a1"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("a0"), alSym("a1")}},
+			alSym("i64"),
 			[]any{alSym("ret"), -38},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_enosys3",
-			[]any{
-				[]any{alSym("a0"), alSym("i64")},
-				[]any{alSym("a1"), alSym("i64")},
-				[]any{alSym("a2"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("a0"), alSym("a1"), alSym("a2")}},
+			alSym("i64"),
 			[]any{alSym("ret"), -38},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_enosys4",
-			[]any{
-				[]any{alSym("a0"), alSym("i64")},
-				[]any{alSym("a1"), alSym("i64")},
-				[]any{alSym("a2"), alSym("i64")},
-				[]any{alSym("a3"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("a0"), alSym("a1"), alSym("a2"), alSym("a3")}},
+			alSym("i64"),
 			[]any{alSym("ret"), -38},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_enosys5",
-			[]any{
-				[]any{alSym("a0"), alSym("i64")},
-				[]any{alSym("a1"), alSym("i64")},
-				[]any{alSym("a2"), alSym("i64")},
-				[]any{alSym("a3"), alSym("i64")},
-				[]any{alSym("a4"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("a0"), alSym("a1"), alSym("a2"), alSym("a3"), alSym("a4")}},
+			alSym("i64"),
 			[]any{alSym("ret"), -38},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_enosys6",
 			[]any{
-				[]any{alSym("a0"), alSym("i64")},
-				[]any{alSym("a1"), alSym("i64")},
-				[]any{alSym("a2"), alSym("i64")},
-				[]any{alSym("a3"), alSym("i64")},
-				[]any{alSym("a4"), alSym("i64")},
-				[]any{alSym("a5"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("a0"),
+					alSym("a1"),
+					alSym("a2"),
+					alSym("a3"),
+					alSym("a4"),
+					alSym("a5"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{alSym("ret"), -38},
 		},
 	}
@@ -7352,9 +6492,7 @@ func xaAirRtPalCompatSignalLayout() any {
 			alSym("routine"),
 			"rt_pal_map_rlimit_res",
 			[]any{[]any{alSym("res"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{alSym("if"), []any{alSym("=="), alSym("res"), 0}, []any{alSym("ret"), 0}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("res"), 1}, []any{alSym("ret"), 1}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("res"), 2}, []any{alSym("ret"), 2}},
@@ -7371,24 +6509,22 @@ func xaAirRtPalCompatSignalLayout() any {
 			alSym("routine"),
 			"rt_pal_map_sig",
 			[]any{[]any{alSym("sig"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("if"),
 				[]any{alSym("or"), []any{alSym("<"), alSym("sig"), 1}, []any{alSym(">"), alSym("sig"), 31}},
 				[]any{alSym("ret"), -1},
 			},
 			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 7}, []any{alSym("ret"), 10}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 10}, []any{alSym("ret"), 30}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 12}, []any{alSym("ret"), 31}},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("sig"), 10}, 30},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("sig"), 12}, 31},
 			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 16}, []any{alSym("ret"), -1}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 17}, []any{alSym("ret"), 20}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 18}, []any{alSym("ret"), 19}},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("sig"), 18}, 19},
 			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 19}, []any{alSym("ret"), 17}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 20}, []any{alSym("ret"), 18}},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("sig"), 20}, 18},
 			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 23}, []any{alSym("ret"), 16}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 29}, []any{alSym("ret"), 23}},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("sig"), 29}, 23},
 			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 30}, []any{alSym("ret"), -1}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("sig"), 31}, []any{alSym("ret"), 12}},
 			[]any{alSym("ret"), alSym("sig")},
@@ -7397,9 +6533,7 @@ func xaAirRtPalCompatSignalLayout() any {
 			alSym("routine"),
 			"rt_pal_unmap_sig",
 			[]any{[]any{alSym("dsig"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("if"),
 				[]any{alSym("or"), []any{alSym("<"), alSym("dsig"), 1}, []any{alSym(">"), alSym("dsig"), 31}},
@@ -7407,13 +6541,13 @@ func xaAirRtPalCompatSignalLayout() any {
 			},
 			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 7}, []any{alSym("ret"), -1}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 10}, []any{alSym("ret"), 7}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 12}, []any{alSym("ret"), 31}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 16}, []any{alSym("ret"), 23}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 17}, []any{alSym("ret"), 19}},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("dsig"), 12}, 31},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("dsig"), 16}, 23},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("dsig"), 17}, 19},
 			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 18}, []any{alSym("ret"), 20}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 19}, []any{alSym("ret"), 18}},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("dsig"), 19}, 18},
 			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 20}, []any{alSym("ret"), 17}},
-			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 23}, []any{alSym("ret"), 29}},
+			[]any{alSym("$x14"), []any{alSym("=="), alSym("dsig"), 23}, 29},
 			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 29}, []any{alSym("ret"), -1}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 30}, []any{alSym("ret"), 10}},
 			[]any{alSym("if"), []any{alSym("=="), alSym("dsig"), 31}, []any{alSym("ret"), 12}},
@@ -7422,45 +6556,33 @@ func xaAirRtPalCompatSignalLayout() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_xlate_sigmask",
-			[]any{[]any{alSym("m"), alSym("i64")}, []any{alSym("dir"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("m"), alSym("dir")}},
+			alSym("i64"),
 			[]any{
-				alSym("let"),
-				[]any{[]any{alSym("out"), alSym("i64"), 0}, []any{alSym("n"), alSym("i64"), 1}},
+				alSym("$x9"),
+				[]any{alSym("out"), 0, alSym("n"), 1},
 				[]any{
 					alSym("while"),
 					[]any{alSym("<="), alSym("n"), 31},
 					[]any{
-						alSym("if"),
+						alSym("$x12"),
+						[]any{alSym("and"), alSym("m"), []any{alSym("shl"), 1, []any{alSym("-"), alSym("n"), 1}}},
 						[]any{
-							alSym("!="),
-							[]any{alSym("and"), alSym("m"), []any{alSym("shl"), 1, []any{alSym("-"), alSym("n"), 1}}},
-							0,
-						},
-						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("t2"),
 								[]any{
-									alSym("t2"),
-									alSym("i64"),
-									[]any{
-										alSym("if"),
-										[]any{alSym("=="), alSym("dir"), 0},
-										[]any{alSym("call"), "rt_pal_map_sig", alSym("n")},
-										[]any{alSym("call"), "rt_pal_unmap_sig", alSym("n")},
-									},
+									alSym("if"),
+									[]any{alSym("=="), alSym("dir"), 0},
+									[]any{alSym("call"), "rt_pal_map_sig", alSym("n")},
+									[]any{alSym("call"), "rt_pal_unmap_sig", alSym("n")},
 								},
 							},
 							[]any{
-								alSym("if"),
+								alSym("$x15"),
 								[]any{alSym(">"), alSym("t2"), 0},
-								[]any{
-									alSym("set!"),
-									alSym("out"),
-									[]any{alSym("or"), alSym("out"), []any{alSym("shl"), 1, []any{alSym("-"), alSym("t2"), 1}}},
-								},
+								alSym("out"),
+								[]any{alSym("$x20"), alSym("out"), 1, []any{alSym("-"), alSym("t2"), 1}},
 							},
 						},
 					},
@@ -7472,76 +6594,75 @@ func xaAirRtPalCompatSignalLayout() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_sigaction",
-			[]any{
-				[]any{alSym("sig"), alSym("i64")},
-				[]any{alSym("act"), alSym("i64")},
-				[]any{alSym("oldact"), alSym("i64")},
-				[]any{alSym("sigsetsize"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("sig"), alSym("act"), alSym("oldact"), alSym("sigsetsize")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("dsig"), alSym("i64"), []any{alSym("call"), "rt_pal_map_sig", alSym("sig")}}},
+						alSym("$x9"),
+						[]any{alSym("dsig"), []any{alSym("call"), "rt_pal_map_sig", alSym("sig")}},
 						[]any{alSym("if"), []any{alSym("<"), alSym("dsig"), 0}, []any{alSym("ret"), -22}},
 						[]any{
 							alSym("let"),
 							[]any{
-								[]any{alSym("dact_i"), alSym("i64"), 0},
-								[]any{alSym("dold_i"), alSym("i64"), 0},
+								[]any{alSym("$x2"), alSym("dact_i"), 0, alSym("dold_i"), 0},
 								[]any{alSym("dact_buf"), alSym("ptr"), []any{alSym("alloca"), 16}},
 								[]any{alSym("dold_buf"), alSym("ptr"), []any{alSym("alloca"), 16}},
 							},
 							[]any{
-								alSym("if"),
-								[]any{alSym("!="), alSym("act"), 0},
+								alSym("$x12"),
+								alSym("act"),
 								[]any{
 									alSym("let*"),
 									[]any{
 										[]any{alSym("ap"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("act")}},
-										[]any{alSym("h"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ap"), 0}},
-										[]any{alSym("lf"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ap"), 8}},
-										[]any{alSym("lm"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ap"), 24}},
-										[]any{alSym("df"), alSym("i64"), 0},
+										[]any{
+											alSym("$x2"),
+											alSym("h"),
+											[]any{alSym("load"), alSym("i64"), alSym("ap"), 0},
+											alSym("lf"),
+											[]any{alSym("load"), alSym("i64"), alSym("ap"), 8},
+											alSym("lm"),
+											[]any{alSym("load"), alSym("i64"), alSym("ap"), 24},
+											alSym("df"),
+											0,
+										},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), []any{alSym("and"), alSym("lf"), 1}, 0},
+										alSym("$x12"),
+										[]any{alSym("and"), alSym("lf"), 1},
 										[]any{alSym("set!"), alSym("df"), []any{alSym("or"), alSym("df"), 8}},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), []any{alSym("and"), alSym("lf"), 2}, 0},
+										alSym("$x12"),
+										[]any{alSym("and"), alSym("lf"), 2},
 										[]any{alSym("set!"), alSym("df"), []any{alSym("or"), alSym("df"), 32}},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), []any{alSym("and"), alSym("lf"), 4}, 0},
+										alSym("$x12"),
+										[]any{alSym("and"), alSym("lf"), 4},
 										[]any{alSym("set!"), alSym("df"), []any{alSym("or"), alSym("df"), 64}},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), []any{alSym("and"), alSym("lf"), 134217728}, 0},
+										alSym("$x12"),
+										[]any{alSym("and"), alSym("lf"), 134217728},
 										[]any{alSym("set!"), alSym("df"), []any{alSym("or"), alSym("df"), 1}},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), []any{alSym("and"), alSym("lf"), 268435456}, 0},
+										alSym("$x12"),
+										[]any{alSym("and"), alSym("lf"), 268435456},
 										[]any{alSym("set!"), alSym("df"), []any{alSym("or"), alSym("df"), 2}},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), []any{alSym("and"), alSym("lf"), 2147483648}, 0},
+										alSym("$x12"),
+										[]any{alSym("and"), alSym("lf"), 2147483648},
 										[]any{alSym("set!"), alSym("df"), []any{alSym("or"), alSym("df"), 4}},
 									},
 									[]any{
-										alSym("if"),
-										[]any{alSym("!="), []any{alSym("and"), alSym("lf"), 1073741824}, 0},
+										alSym("$x12"),
+										[]any{alSym("and"), alSym("lf"), 1073741824},
 										[]any{alSym("set!"), alSym("df"), []any{alSym("or"), alSym("df"), 16}},
 									},
 									[]any{alSym("store"), alSym("i64"), alSym("dact_buf"), 0, alSym("h")},
@@ -7567,8 +6688,8 @@ func xaAirRtPalCompatSignalLayout() any {
 								},
 							},
 							[]any{
-								alSym("if"),
-								[]any{alSym("!="), alSym("oldact"), 0},
+								alSym("$x12"),
+								alSym("oldact"),
 								[]any{
 									alSym("progn"),
 									[]any{alSym("memset"), alSym("dold_buf"), []any{alSym("trunc"), alSym("i8"), 0}, 16},
@@ -7576,19 +6697,16 @@ func xaAirRtPalCompatSignalLayout() any {
 								},
 							},
 							[]any{
-								alSym("let"),
+								alSym("$x9"),
 								[]any{
+									alSym("rc"),
 									[]any{
-										alSym("rc"),
+										alSym("sext"),
 										alSym("i64"),
 										[]any{
-											alSym("sext"),
-											alSym("i64"),
-											[]any{
-												alSym("trunc"),
-												alSym("i32"),
-												[]any{alSym("call-ext-raw"), "sigaction", 0, alSym("dsig"), alSym("dact_i"), alSym("dold_i")},
-											},
+											alSym("trunc"),
+											alSym("i32"),
+											[]any{alSym("call-ext-raw"), "sigaction", 0, alSym("dsig"), alSym("dact_i"), alSym("dold_i")},
 										},
 									},
 								},
@@ -7598,18 +6716,13 @@ func xaAirRtPalCompatSignalLayout() any {
 									[]any{alSym("tailcall"), "rt_pal_neg_errno"},
 								},
 								[]any{
-									alSym("if"),
-									[]any{alSym("!="), alSym("oldact"), 0},
+									alSym("$x12"),
+									alSym("oldact"),
 									[]any{
 										alSym("let*"),
 										[]any{
 											[]any{alSym("op"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("oldact")}},
-											[]any{
-												alSym("df"),
-												alSym("i64"),
-												[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("dold_buf"), 12}},
-											},
-											[]any{alSym("lf"), alSym("i64"), 0},
+											[]any{alSym("$x2"), alSym("df"), []any{alSym("$x29"), alSym("dold_buf"), 12}, alSym("lf"), 0},
 										},
 										[]any{alSym("memset"), alSym("op"), []any{alSym("trunc"), alSym("i8"), 0}, 32},
 										[]any{
@@ -7620,52 +6733,47 @@ func xaAirRtPalCompatSignalLayout() any {
 											[]any{alSym("load"), alSym("i64"), alSym("dold_buf"), 0},
 										},
 										[]any{
-											alSym("if"),
-											[]any{alSym("!="), []any{alSym("and"), alSym("df"), 8}, 0},
+											alSym("$x12"),
+											[]any{alSym("and"), alSym("df"), 8},
 											[]any{alSym("set!"), alSym("lf"), []any{alSym("or"), alSym("lf"), 1}},
 										},
 										[]any{
-											alSym("if"),
-											[]any{alSym("!="), []any{alSym("and"), alSym("df"), 32}, 0},
+											alSym("$x12"),
+											[]any{alSym("and"), alSym("df"), 32},
 											[]any{alSym("set!"), alSym("lf"), []any{alSym("or"), alSym("lf"), 2}},
 										},
 										[]any{
-											alSym("if"),
-											[]any{alSym("!="), []any{alSym("and"), alSym("df"), 64}, 0},
+											alSym("$x12"),
+											[]any{alSym("and"), alSym("df"), 64},
 											[]any{alSym("set!"), alSym("lf"), []any{alSym("or"), alSym("lf"), 4}},
 										},
 										[]any{
-											alSym("if"),
-											[]any{alSym("!="), []any{alSym("and"), alSym("df"), 1}, 0},
+											alSym("$x12"),
+											[]any{alSym("and"), alSym("df"), 1},
 											[]any{alSym("set!"), alSym("lf"), []any{alSym("or"), alSym("lf"), 134217728}},
 										},
 										[]any{
-											alSym("if"),
-											[]any{alSym("!="), []any{alSym("and"), alSym("df"), 2}, 0},
+											alSym("$x12"),
+											[]any{alSym("and"), alSym("df"), 2},
 											[]any{alSym("set!"), alSym("lf"), []any{alSym("or"), alSym("lf"), 268435456}},
 										},
 										[]any{
-											alSym("if"),
-											[]any{alSym("!="), []any{alSym("and"), alSym("df"), 4}, 0},
+											alSym("$x12"),
+											[]any{alSym("and"), alSym("df"), 4},
 											[]any{alSym("set!"), alSym("lf"), []any{alSym("or"), alSym("lf"), 2147483648}},
 										},
 										[]any{
-											alSym("if"),
-											[]any{alSym("!="), []any{alSym("and"), alSym("df"), 16}, 0},
+											alSym("$x12"),
+											[]any{alSym("and"), alSym("df"), 16},
 											[]any{alSym("set!"), alSym("lf"), []any{alSym("or"), alSym("lf"), 1073741824}},
 										},
-										[]any{alSym("store"), alSym("i64"), alSym("op"), 8, alSym("lf")},
 										[]any{
-											alSym("store"),
-											alSym("i64"),
+											alSym("$x3"),
 											alSym("op"),
+											8,
+											alSym("lf"),
 											24,
-											[]any{
-												alSym("call"),
-												"rt_pal_xlate_sigmask",
-												[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("dold_buf"), 8}},
-												1,
-											},
+											[]any{alSym("call"), "rt_pal_xlate_sigmask", []any{alSym("$x29"), alSym("dold_buf"), 8}, 1},
 										},
 									},
 								},
@@ -7700,32 +6808,27 @@ func xaAirRtPalCompatLimitsAndStat() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_getrlimit",
-			[]any{[]any{alSym("res"), alSym("i64")}, []any{alSym("rlim"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("res"), alSym("rlim")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
 					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("dres"), alSym("i64"), []any{alSym("call"), "rt_pal_map_rlimit_res", alSym("res")}}},
+						alSym("$x9"),
+						[]any{alSym("dres"), []any{alSym("call"), "rt_pal_map_rlimit_res", alSym("res")}},
 						[]any{alSym("if"), []any{alSym("<"), alSym("dres"), 0}, []any{alSym("ret"), -22}},
 						[]any{
-							alSym("let"),
+							alSym("$x9"),
 							[]any{
+								alSym("rc"),
 								[]any{
-									alSym("rc"),
+									alSym("sext"),
 									alSym("i64"),
 									[]any{
-										alSym("sext"),
-										alSym("i64"),
-										[]any{
-											alSym("trunc"),
-											alSym("i32"),
-											[]any{alSym("call-ext-raw"), "getrlimit", 0, alSym("dres"), alSym("rlim")},
-										},
+										alSym("trunc"),
+										alSym("i32"),
+										[]any{alSym("call-ext-raw"), "getrlimit", 0, alSym("dres"), alSym("rlim")},
 									},
 								},
 							},
@@ -7738,8 +6841,13 @@ func xaAirRtPalCompatLimitsAndStat() any {
 								alSym("let*"),
 								[]any{
 									[]any{alSym("rp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("rlim")}},
-									[]any{alSym("cur"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("rp"), 0}},
-									[]any{alSym("mx"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("rp"), 8}},
+									[]any{
+										alSym("$x2"),
+										alSym("cur"),
+										[]any{alSym("load"), alSym("i64"), alSym("rp"), 0},
+										alSym("mx"),
+										[]any{alSym("load"), alSym("i64"), alSym("rp"), 8},
+									},
 								},
 								[]any{
 									alSym("if"),
@@ -7765,83 +6873,66 @@ func xaAirRtPalCompatLimitsAndStat() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_prlimit64",
-			[]any{
-				[]any{alSym("pid"), alSym("i64")},
-				[]any{alSym("res"), alSym("i64")},
-				[]any{alSym("newlim"), alSym("i64")},
-				[]any{alSym("oldlim"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("pid"), alSym("res"), alSym("newlim"), alSym("oldlim")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
 					alSym("apple"),
-					[]any{alSym("if"), []any{alSym("!="), alSym("pid"), 0}, []any{alSym("ret"), -38}},
+					[]any{alSym("$x12"), alSym("pid"), []any{alSym("ret"), -38}},
 					[]any{
-						alSym("let"),
-						[]any{[]any{alSym("dres"), alSym("i64"), []any{alSym("call"), "rt_pal_map_rlimit_res", alSym("res")}}},
+						alSym("$x9"),
+						[]any{alSym("dres"), []any{alSym("call"), "rt_pal_map_rlimit_res", alSym("res")}},
 						[]any{alSym("if"), []any{alSym("<"), alSym("dres"), 0}, []any{alSym("ret"), -22}},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("oldlim"), 0},
+							alSym("$x12"),
+							alSym("oldlim"),
 							[]any{
-								alSym("let"),
-								[]any{
-									[]any{
-										alSym("rc1"),
-										alSym("i64"),
-										[]any{alSym("call"), "rt_pal_sys_getrlimit", alSym("res"), alSym("oldlim")},
-									},
-								},
-								[]any{alSym("if"), []any{alSym("<"), alSym("rc1"), 0}, []any{alSym("ret"), alSym("rc1")}},
+								alSym("$x9"),
+								[]any{alSym("rc1"), []any{alSym("call"), "rt_pal_sys_getrlimit", alSym("res"), alSym("oldlim")}},
+								[]any{alSym("$x14"), []any{alSym("<"), alSym("rc1"), 0}, alSym("rc1")},
 							},
 						},
 						[]any{
-							alSym("if"),
-							[]any{alSym("!="), alSym("newlim"), 0},
+							alSym("$x12"),
+							alSym("newlim"),
 							[]any{
 								alSym("let*"),
 								[]any{
 									[]any{alSym("np"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("newlim")}},
 									[]any{alSym("dnew"), alSym("ptr"), []any{alSym("alloca"), 16}},
-									[]any{alSym("cur"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("np"), 0}},
-									[]any{alSym("mx"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("np"), 8}},
+									[]any{
+										alSym("$x2"),
+										alSym("cur"),
+										[]any{alSym("load"), alSym("i64"), alSym("np"), 0},
+										alSym("mx"),
+										[]any{alSym("load"), alSym("i64"), alSym("np"), 8},
+									},
 								},
 								[]any{
-									alSym("store"),
-									alSym("i64"),
+									alSym("$x3"),
 									alSym("dnew"),
 									0,
 									[]any{alSym("if"), []any{alSym("=="), alSym("cur"), -1}, 9223372036854775807, alSym("cur")},
-								},
-								[]any{
-									alSym("store"),
-									alSym("i64"),
-									alSym("dnew"),
 									8,
 									[]any{alSym("if"), []any{alSym("=="), alSym("mx"), -1}, 9223372036854775807, alSym("mx")},
 								},
 								[]any{
-									alSym("let"),
+									alSym("$x9"),
 									[]any{
+										alSym("rc2"),
 										[]any{
-											alSym("rc2"),
+											alSym("sext"),
 											alSym("i64"),
 											[]any{
-												alSym("sext"),
-												alSym("i64"),
+												alSym("trunc"),
+												alSym("i32"),
 												[]any{
-													alSym("trunc"),
-													alSym("i32"),
-													[]any{
-														alSym("call-ext-raw"),
-														"setrlimit",
-														0,
-														alSym("dres"),
-														[]any{alSym("ptr->i64"), alSym("dnew")},
-													},
+													alSym("call-ext-raw"),
+													"setrlimit",
+													0,
+													alSym("dres"),
+													[]any{alSym("ptr->i64"), alSym("dnew")},
 												},
 											},
 										},
@@ -7876,15 +6967,8 @@ func xaAirRtPalCompatLimitsAndStat() any {
 		[]any{
 			alSym("routine"),
 			"rt_pal_sys_fstatat",
-			[]any{
-				[]any{alSym("dirfd"), alSym("i64")},
-				[]any{alSym("path"), alSym("i64")},
-				[]any{alSym("out_buf"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{[]any{alSym("$x7"), alSym("dirfd"), alSym("path"), alSym("out_buf"), alSym("flags")}},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
@@ -7893,14 +6977,11 @@ func xaAirRtPalCompatLimitsAndStat() any {
 						alSym("let*"),
 						[]any{
 							[]any{
+								alSym("$x2"),
 								alSym("ddirfd"),
-								alSym("i64"),
 								[]any{alSym("if"), []any{alSym("=="), alSym("dirfd"), -100}, -2, alSym("dirfd")},
-							},
-							[]any{
 								alSym("dflags"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("flags"), 256}, 0}, 32, 0},
+								[]any{alSym("$x12"), []any{alSym("and"), alSym("flags"), 256}, 32, 0},
 							},
 							[]any{alSym("sb"), alSym("ptr"), []any{alSym("alloca"), 160}},
 							[]any{alSym("sb_i"), alSym("i64"), []any{alSym("ptr->i64"), alSym("sb")}},
@@ -7913,15 +6994,7 @@ func xaAirRtPalCompatLimitsAndStat() any {
 									[]any{
 										alSym("or"),
 										[]any{alSym("=="), alSym("path"), 0},
-										[]any{
-											alSym("=="),
-											[]any{
-												alSym("zext"),
-												alSym("i64"),
-												[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("path")}, 0},
-											},
-											0,
-										},
+										[]any{alSym("=="), []any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("path")}, 0}, 0},
 									},
 								},
 							},
@@ -7970,16 +7043,10 @@ func xaAirRtPalCompatLimitsAndStat() any {
 							[]any{[]any{alSym("out"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("out_buf")}}},
 							[]any{alSym("memset"), alSym("out"), []any{alSym("trunc"), alSym("i8"), 0}, 128},
 							[]any{
-								alSym("store"),
-								alSym("i64"),
+								alSym("$x3"),
 								alSym("out"),
 								0,
-								[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("sb"), 0}},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
+								[]any{alSym("$x29"), alSym("sb"), 0},
 								8,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 8},
 							},
@@ -8012,51 +7079,20 @@ func xaAirRtPalCompatLimitsAndStat() any {
 								[]any{alSym("load"), alSym("i32"), alSym("sb"), 20},
 							},
 							[]any{
-								alSym("store"),
-								alSym("i64"),
+								alSym("$x3"),
 								alSym("out"),
 								48,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 96},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
 								72,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 32},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
 								80,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 40},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
 								88,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 48},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
 								96,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 56},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
 								104,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 64},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
 								112,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 72},
 							},
@@ -8084,15 +7120,16 @@ func xaAirRtPalCompatLimitsAndStat() any {
 			alSym("routine"),
 			"rt_pal_sys_statx",
 			[]any{
-				[]any{alSym("dirfd"), alSym("i64")},
-				[]any{alSym("path"), alSym("i64")},
-				[]any{alSym("flags"), alSym("i64")},
-				[]any{alSym("mask"), alSym("i64")},
-				[]any{alSym("out_buf"), alSym("i64")},
+				[]any{
+					alSym("$x7"),
+					alSym("dirfd"),
+					alSym("path"),
+					alSym("flags"),
+					alSym("mask"),
+					alSym("out_buf"),
+				},
 			},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("i64"),
 			[]any{
 				alSym("impl"),
 				[]any{
@@ -8101,14 +7138,11 @@ func xaAirRtPalCompatLimitsAndStat() any {
 						alSym("let*"),
 						[]any{
 							[]any{
+								alSym("$x2"),
 								alSym("ddirfd"),
-								alSym("i64"),
 								[]any{alSym("if"), []any{alSym("=="), alSym("dirfd"), -100}, -2, alSym("dirfd")},
-							},
-							[]any{
 								alSym("dflags"),
-								alSym("i64"),
-								[]any{alSym("if"), []any{alSym("!="), []any{alSym("and"), alSym("flags"), 256}, 0}, 32, 0},
+								[]any{alSym("$x12"), []any{alSym("and"), alSym("flags"), 256}, 32, 0},
 							},
 							[]any{alSym("sb"), alSym("ptr"), []any{alSym("alloca"), 160}},
 							[]any{alSym("sb_i"), alSym("i64"), []any{alSym("ptr->i64"), alSym("sb")}},
@@ -8121,15 +7155,7 @@ func xaAirRtPalCompatLimitsAndStat() any {
 									[]any{
 										alSym("or"),
 										[]any{alSym("=="), alSym("path"), 0},
-										[]any{
-											alSym("=="),
-											[]any{
-												alSym("zext"),
-												alSym("i64"),
-												[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("path")}, 0},
-											},
-											0,
-										},
+										[]any{alSym("=="), []any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("path")}, 0}, 0},
 									},
 								},
 							},
@@ -8177,11 +7203,7 @@ func xaAirRtPalCompatLimitsAndStat() any {
 							alSym("let*"),
 							[]any{
 								[]any{alSym("out"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("out_buf")}},
-								[]any{
-									alSym("sdev"),
-									alSym("i64"),
-									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("sb"), 0}},
-								},
+								[]any{alSym("sdev"), alSym("i64"), []any{alSym("$x29"), alSym("sb"), 0}},
 							},
 							[]any{alSym("memset"), alSym("out"), []any{alSym("trunc"), alSym("i8"), 0}, 256},
 							[]any{alSym("store"), alSym("i32"), alSym("out"), 0, []any{alSym("trunc"), alSym("i32"), 2047}},
@@ -8214,23 +7236,12 @@ func xaAirRtPalCompatLimitsAndStat() any {
 								[]any{alSym("load"), alSym("i16"), alSym("sb"), 4},
 							},
 							[]any{
-								alSym("store"),
-								alSym("i64"),
+								alSym("$x3"),
 								alSym("out"),
 								32,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 8},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
 								40,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 96},
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								alSym("out"),
 								64,
 								[]any{alSym("load"), alSym("i64"), alSym("sb"), 32},
 							},
@@ -8288,11 +7299,7 @@ func xaAirRtPalCompatLimitsAndStat() any {
 								alSym("i32"),
 								alSym("out"),
 								136,
-								[]any{
-									alSym("trunc"),
-									alSym("i32"),
-									[]any{alSym("and"), []any{alSym("shr"), alSym("sdev"), 24}, 255},
-								},
+								[]any{alSym("trunc"), alSym("i32"), []any{alSym("$x21"), alSym("sdev"), 24, 255}},
 							},
 							[]any{
 								alSym("store"),
@@ -8326,12 +7333,18 @@ func xaAirRtPalCompatLimitsAndStat() any {
 }
 
 // Return Apple syscall compatibility bridges used when legacy Linux (sys ...) forms lower on Darwin/iOS.
-func xaAirRtPalCompatRoutines() any {
+// Raw compact PAL compatibility routines.
+// local
+func xaAirRtPalCompatRaw() any {
 	__th_1 := xaAirRtPalCompatLimitsAndStat()
 	__th_2 := xaAppendFast(xaAirRtPalCompatSignalLayout(), __th_1)
 	__th_3 := xaAppendFast(xaAirRtPalCompatProcess(), __th_2)
 	__th_4 := xaAppendFast(xaAirRtPalCompatFdAndPaths(), __th_3)
 	return xaAppendFast(xaAirRtPalCompatMemoryAndTime(), __th_4)
+}
+
+func xaAirRtPalCompatRoutines() any {
+	return xaAirRtW1nExpandList(xaAirRtPalCompatRaw(), nil, xaAirRtW1nStmpl(), nil)
 }
 
 // Return the Apple AArch64 machine-level pthread start routine rt_pal_pthread_trampoline (C ABI, x0 = start
@@ -9454,11 +8467,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 	return []any{[]any{
 		alSym("routine"),
 		"rt_lib_drop_idle_if_ten",
-		[]any{
-			[]any{alSym("tc"), alSym("i64")},
-			[]any{alSym("prev"), alSym("i64")},
-			[]any{alSym("v"), alSym("i64")},
-		},
+		[]any{[]any{alSym("$x7"), alSym("tc"), alSym("prev"), alSym("v")}},
 		alSym("->"),
 		nil,
 		[]any{alSym("attrs"), alSym("noguard")},
@@ -9485,22 +8494,21 @@ func xaAirRtPalLibExitTrimRoutines() any {
 			alSym("let*"),
 			[]any{
 				[]any{
+					alSym("$x2"),
 					alSym("obj"),
-					alSym("i64"),
 					[]any{alSym("-"), alSym("prev"), []any{alSym("and"), alSym("prev"), 7}},
-				},
-				[]any{
 					alSym("hdr"),
-					alSym("i64"),
 					[]any{
-						alSym("if"),
-						[]any{alSym("!="), alSym("obj"), 0},
+						alSym("$x12"),
+						alSym("obj"),
 						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 0},
 						0,
 					},
+					alSym("os"),
+					[]any{alSym("tc-load"), alSym("old-start")},
+					alSym("oe"),
+					[]any{alSym("tc-load"), alSym("old-end")},
 				},
-				[]any{alSym("os"), alSym("i64"), []any{alSym("tc-load"), alSym("old-start")}},
-				[]any{alSym("oe"), alSym("i64"), []any{alSym("tc-load"), alSym("old-end")}},
 				[]any{
 					alSym("in_old"),
 					alSym("b1"),
@@ -9516,7 +8524,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 				},
 			},
 			[]any{
-				alSym("if"),
+				alSym("$x11"),
 				[]any{
 					alSym("or"),
 					[]any{alSym("!="), []any{alSym("and"), alSym("hdr"), 4}, 0},
@@ -9527,46 +8535,43 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					},
 				},
 				[]any{
-					alSym("progn"),
-					[]any{
-						alSym("store"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73800}},
-						0,
-						0,
-					},
-					[]any{
-						alSym("store"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
-						0,
-						0,
-					},
-					[]any{alSym("ret")},
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73800}},
+					0,
+					0,
 				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
+					0,
+					0,
+				},
+				[]any{alSym("ret")},
 			},
 			[]any{
 				alSym("if"),
 				alSym("in_old"),
 				[]any{
-					alSym("let*"),
+					alSym("$x8"),
 					[]any{
-						[]any{alSym("vtg"), alSym("i64"), []any{alSym("and"), alSym("v"), 7}},
+						alSym("vtg"),
+						[]any{alSym("and"), alSym("v"), 7},
+						alSym("vo"),
 						[]any{
-							alSym("vo"),
-							alSym("i64"),
-							[]any{
-								alSym("if"),
-								[]any{alSym("u<"), []any{alSym("-"), alSym("vtg"), 1}, 6},
-								[]any{alSym("-"), alSym("v"), alSym("vtg")},
-								0,
-							},
+							alSym("if"),
+							[]any{alSym("u<"), []any{alSym("-"), alSym("vtg"), 1}, 6},
+							[]any{alSym("-"), alSym("v"), alSym("vtg")},
+							0,
 						},
-						[]any{alSym("ns"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}},
-						[]any{alSym("ne"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-end")}},
+						alSym("ns"),
+						[]any{alSym("tc-load"), alSym("nursery-start")},
+						alSym("ne"),
+						[]any{alSym("tc-load"), alSym("nursery-end")},
 					},
 					[]any{
-						alSym("if"),
+						alSym("$x11"),
 						[]any{
 							alSym("or"),
 							[]any{alSym("=="), alSym("vo"), 0},
@@ -9590,33 +8595,22 @@ func xaAirRtPalLibExitTrimRoutines() any {
 										[]any{alSym("-"), alSym("oe"), alSym("os")},
 									},
 								},
-								[]any{
-									alSym("=="),
-									[]any{
-										alSym("and"),
-										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("vo")}, 0},
-										4,
-									},
-									0,
-								},
+								[]any{alSym("=="), []any{alSym("and"), []any{alSym("$x6"), alSym("vo"), 0}, 4}, 0},
 							},
 						},
 						[]any{
-							alSym("progn"),
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73800}},
-								0,
-								0,
-							},
-							[]any{
-								alSym("store"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
-								0,
-								0,
-							},
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73800}},
+							0,
+							0,
+						},
+						[]any{
+							alSym("store"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
+							0,
+							0,
 						},
 					},
 				},
@@ -9625,22 +8619,27 @@ func xaAirRtPalLibExitTrimRoutines() any {
 	}, []any{alSym("routine"), "rt_lib_exit_maybe_trim_slow", nil, alSym("->"), nil, []any{alSym("attrs"), alSym("noguard")}, []any{alSym("impl"), []any{alSym("static"), []any{alSym("ret")}}, []any{alSym("windows"), []any{alSym("ret")}}, []any{alSym("wasm32"), []any{alSym("ret")}}, []any{alSym("portable"), []any{
 		alSym("let*"),
 		[]any{
-			[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
-			[]any{alSym("hp"), alSym("i64"), []any{alSym("hp-get")}},
-			[]any{alSym("ns"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}},
-			[]any{alSym("ne"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-end")}},
-			[]any{alSym("os"), alSym("i64"), []any{alSym("tc-load"), alSym("old-start")}},
-			[]any{alSym("oe"), alSym("i64"), []any{alSym("tc-load"), alSym("old-end")}},
-			[]any{alSym("ob"), alSym("i64"), []any{alSym("tc-load"), alSym("old-bump")}},
 			[]any{
+				alSym("$x2"),
+				alSym("tc"),
+				[]any{alSym("tc-load"), alSym("base")},
+				alSym("hp"),
+				[]any{alSym("hp-get")},
+				alSym("ns"),
+				[]any{alSym("tc-load"), alSym("nursery-start")},
+				alSym("ne"),
+				[]any{alSym("tc-load"), alSym("nursery-end")},
+				alSym("os"),
+				[]any{alSym("tc-load"), alSym("old-start")},
+				alSym("oe"),
+				[]any{alSym("tc-load"), alSym("old-end")},
+				alSym("ob"),
+				[]any{alSym("tc-load"), alSym("old-bump")},
 				alSym("as"),
-				alSym("i64"),
 				[]any{alSym("and"), []any{alSym("tc-load"), alSym("old-alt-start")}, -2},
-			},
-			[]any{alSym("ae"), alSym("i64"), []any{alSym("tc-load"), alSym("old-alt-end")}},
-			[]any{
+				alSym("ae"),
+				[]any{alSym("tc-load"), alSym("old-alt-end")},
 				alSym("u_nur"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{
@@ -9652,10 +8651,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					[]any{alSym("-"), alSym("hp"), alSym("ns")},
 					0,
 				},
-			},
-			[]any{
 				alSym("u_old"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{
@@ -9667,21 +8663,16 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					[]any{alSym("-"), alSym("ob"), alSym("os")},
 					0,
 				},
-			},
-			[]any{alSym("u_los"), alSym("i64"), []any{alSym("call"), "rt_lib_tc_los_bytes", alSym("tc")}},
-			[]any{
+				alSym("u_los"),
+				[]any{alSym("call"), "rt_lib_tc_los_bytes", alSym("tc")},
 				alSym("u_ten"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{alSym("u>"), alSym("u_old"), []any{alSym("-"), 9223372036854775807, alSym("u_los")}},
 					9223372036854775807,
 					[]any{alSym("+"), alSym("u_old"), alSym("u_los")},
 				},
-			},
-			[]any{
 				alSym("f_nur"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{
@@ -9693,10 +8684,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					[]any{alSym("-"), alSym("ne"), alSym("hp")},
 					0,
 				},
-			},
-			[]any{
 				alSym("f_old"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{
@@ -9708,10 +8696,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					[]any{alSym("-"), alSym("oe"), alSym("ob")},
 					0,
 				},
-			},
-			[]any{
 				alSym("f_alt"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{
@@ -9722,10 +8707,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					[]any{alSym("-"), alSym("ae"), alSym("as")},
 					0,
 				},
-			},
-			[]any{
 				alSym("nsz_cur"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{
@@ -9736,60 +8718,42 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					[]any{alSym("-"), alSym("ne"), alSym("ns")},
 					0,
 				},
-			},
-			[]any{
 				alSym("base_thr"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{alSym("u<="), alSym("nsz_cur"), 4194304},
 					4194304,
 					[]any{alSym("if"), []any{alSym("u>"), alSym("nsz_cur"), 8388608}, 8388608, alSym("nsz_cur")},
 				},
-			},
-			[]any{
 				alSym("idle0"),
-				alSym("i64"),
 				[]any{
 					alSym("load"),
 					alSym("i64"),
 					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73800}},
 					0,
 				},
-			},
-			[]any{
 				alSym("idle_live"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{alSym("u<"), alSym("u_ten"), alSym("idle0")},
 					alSym("u_ten"),
 					alSym("idle0"),
 				},
-			},
-			[]any{
 				alSym("thr0"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{alSym("u>"), alSym("idle_live"), 4611686018427387903},
 					4611686018427387903,
 					[]any{alSym("shl"), alSym("idle_live"), 1},
 				},
-			},
-			[]any{
 				alSym("thr"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{alSym("u>"), alSym("thr0"), alSym("base_thr")},
 					alSym("thr0"),
 					alSym("base_thr"),
 				},
-			},
-			[]any{
 				alSym("delta_ten"),
-				alSym("i64"),
 				[]any{
 					alSym("if"),
 					[]any{alSym("u>"), alSym("u_ten"), alSym("idle_live")},
@@ -9810,9 +8774,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					},
 				},
 			},
-			[]any{alSym("pool_b"), alSym("i64"), 0},
-			[]any{alSym("nf"), alSym("i64"), 8388608},
-			[]any{alSym("nf_loc"), alSym("i64"), 8388608},
+			[]any{alSym("$x2"), alSym("pool_b"), 0, alSym("nf"), 8388608, alSym("nf_loc"), 8388608},
 		},
 		[]any{
 			alSym("if"),
@@ -9845,11 +8807,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 			alSym("impl"),
 			[]any{
 				alSym("apple"),
-				[]any{
-					alSym("progn"),
-					[]any{alSym("set!"), alSym("nf"), 2097152},
-					[]any{alSym("set!"), alSym("nf_loc"), 4194304},
-				},
+				[]any{alSym("progn"), []any{alSym("$x10"), alSym("nf"), 2097152, alSym("nf_loc"), 4194304}},
 			},
 		},
 		[]any{
@@ -9882,16 +8840,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 					alSym("b1"),
 					[]any{
 						alSym("and"),
-						[]any{
-							alSym("!="),
-							alSym("ep"),
-							[]any{
-								alSym("load"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
-								0,
-							},
-						},
+						[]any{alSym("!="), alSym("ep"), []any{alSym("$x6"), []any{alSym("+"), alSym("tc"), 70136}, 0}},
 						[]any{
 							alSym("or"),
 							[]any{alSym("u>"), alSym("f_old"), 4194304},
@@ -9902,113 +8851,102 @@ func xaAirRtPalLibExitTrimRoutines() any {
 				},
 			},
 			[]any{
-				alSym("if"),
+				alSym("$x11"),
 				[]any{
 					alSym("and"),
 					[]any{alSym("not"), alSym("need_gc")},
 					[]any{alSym("not"), alSym("loc_trim")},
 				},
 				[]any{
-					alSym("progn"),
+					alSym("if"),
+					[]any{alSym("u>"), alSym("pool_b"), 0},
 					[]any{
-						alSym("if"),
-						[]any{alSym("u>"), alSym("pool_b"), 0},
-						[]any{
-							alSym("impl"),
-							[]any{alSym("linux-kernel"), []any{alSym("call"), "rt_w1s_slab_pool_op", 2, 0, 0}},
-						},
+						alSym("impl"),
+						[]any{alSym("linux-kernel"), []any{alSym("call"), "rt_w1s_slab_pool_op", 2, 0, 0}},
 					},
-					[]any{
-						alSym("store"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
-						0,
-						alSym("ep"),
-					},
-					[]any{alSym("ret")},
 				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
+					0,
+					alSym("ep"),
+				},
+				[]any{alSym("ret")},
 			},
 		},
 		[]any{
-			alSym("if"),
+			alSym("$x11"),
 			alSym("need_gc"),
+			[]any{alSym("tc-store"), alSym("is-major"), 1},
+			[]any{alSym("call-void"), "rt_gc_run"},
 			[]any{
-				alSym("progn"),
-				[]any{alSym("tc-store"), alSym("is-major"), 1},
-				[]any{alSym("call-void"), "rt_gc_run"},
+				alSym("$x8"),
 				[]any{
-					alSym("let*"),
+					alSym("l1"),
+					[]any{alSym("tc-load"), alSym("gc-bytes-live")},
+					alSym("l2"),
+					[]any{alSym("call"), "rt_lib_tc_los_bytes", alSym("tc")},
+				},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73800}},
+					0,
 					[]any{
-						[]any{alSym("l1"), alSym("i64"), []any{alSym("tc-load"), alSym("gc-bytes-live")}},
-						[]any{alSym("l2"), alSym("i64"), []any{alSym("call"), "rt_lib_tc_los_bytes", alSym("tc")}},
-					},
-					[]any{
-						alSym("store"),
-						alSym("i64"),
-						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 73800}},
-						0,
-						[]any{
-							alSym("if"),
-							[]any{alSym("u>"), alSym("l1"), []any{alSym("-"), 9223372036854775807, alSym("l2")}},
-							9223372036854775807,
-							[]any{alSym("+"), alSym("l1"), alSym("l2")},
-						},
+						alSym("if"),
+						[]any{alSym("u>"), alSym("l1"), []any{alSym("-"), 9223372036854775807, alSym("l2")}},
+						9223372036854775807,
+						[]any{alSym("+"), alSym("l1"), alSym("l2")},
 					},
 				},
 			},
 		},
 		[]any{
-			alSym("let*"),
+			alSym("$x8"),
 			[]any{
+				alSym("_n"),
 				[]any{
-					alSym("_n"),
-					alSym("i64"),
-					[]any{
-						alSym("call"),
-						"rt_lib_trim_tc_unused",
-						alSym("tc"),
-						[]any{alSym("hp-get")},
-						2097152,
-						alSym("nf"),
-					},
+					alSym("call"),
+					"rt_lib_trim_tc_unused",
+					alSym("tc"),
+					[]any{alSym("hp-get")},
+					2097152,
+					alSym("nf"),
 				},
-				[]any{alSym("ns2"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}},
-				[]any{alSym("ne2"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-end")}},
+				alSym("ns2"),
+				[]any{alSym("tc-load"), alSym("nursery-start")},
+				alSym("ne2"),
+				[]any{alSym("tc-load"), alSym("nursery-end")},
+				alSym("nsz2"),
 				[]any{
-					alSym("nsz2"),
-					alSym("i64"),
+					alSym("if"),
 					[]any{
-						alSym("if"),
-						[]any{
-							alSym("and"),
-							[]any{alSym("!="), alSym("ns2"), 0},
-							[]any{alSym("u>"), alSym("ne2"), alSym("ns2")},
-						},
-						[]any{alSym("-"), alSym("ne2"), alSym("ns2")},
-						0,
+						alSym("and"),
+						[]any{alSym("!="), alSym("ns2"), 0},
+						[]any{alSym("u>"), alSym("ne2"), alSym("ns2")},
 					},
+					[]any{alSym("-"), alSym("ne2"), alSym("ns2")},
+					0,
 				},
+				alSym("ep2"),
 				[]any{
-					alSym("ep2"),
-					alSym("i64"),
+					alSym("if"),
+					[]any{alSym("u>"), alSym("nsz2"), alSym("nf_loc")},
 					[]any{
-						alSym("if"),
-						[]any{alSym("u>"), alSym("nsz2"), alSym("nf_loc")},
+						alSym("or"),
 						[]any{
-							alSym("or"),
+							alSym("+"),
 							[]any{
 								alSym("+"),
-								[]any{
-									alSym("+"),
-									[]any{alSym("tc-load"), alSym("gc-minor-cnt")},
-									[]any{alSym("tc-load"), alSym("gc-major-cnt")},
-								},
-								1,
+								[]any{alSym("tc-load"), alSym("gc-minor-cnt")},
+								[]any{alSym("tc-load"), alSym("gc-major-cnt")},
 							},
-							4611686018427387904,
+							1,
 						},
-						[]any{alSym("+"), []any{alSym("tc-load"), alSym("gc-major-cnt")}, 1},
+						4611686018427387904,
 					},
+					[]any{alSym("+"), []any{alSym("tc-load"), alSym("gc-major-cnt")}, 1},
 				},
 			},
 			[]any{
@@ -10066,32 +9004,28 @@ func xaAirRtPalLibExitTrimRoutines() any {
 			[]any{
 				alSym("portable"),
 				[]any{
-					alSym("let*"),
+					alSym("$x8"),
 					[]any{
-						[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
+						alSym("tc"),
+						[]any{alSym("tc-load"), alSym("base")},
+						alSym("ep"),
+						[]any{alSym("+"), []any{alSym("tc-load"), alSym("gc-major-cnt")}, 1},
+						alSym("pool_b"),
+						0,
+						alSym("ns"),
+						[]any{alSym("tc-load"), alSym("nursery-start")},
+						alSym("nsz"),
+						[]any{alSym("-"), []any{alSym("tc-load"), alSym("nursery-end")}, alSym("ns")},
+						alSym("u_nur"),
+						[]any{alSym("-"), []any{alSym("hp-get")}, alSym("ns")},
+						alSym("u_old"),
 						[]any{
-							alSym("ep"),
-							alSym("i64"),
-							[]any{alSym("+"), []any{alSym("tc-load"), alSym("gc-major-cnt")}, 1},
+							alSym("-"),
+							[]any{alSym("tc-load"), alSym("old-bump")},
+							[]any{alSym("tc-load"), alSym("old-start")},
 						},
-						[]any{alSym("pool_b"), alSym("i64"), 0},
-						[]any{alSym("ns"), alSym("i64"), []any{alSym("tc-load"), alSym("nursery-start")}},
-						[]any{
-							alSym("nsz"),
-							alSym("i64"),
-							[]any{alSym("-"), []any{alSym("tc-load"), alSym("nursery-end")}, alSym("ns")},
-						},
-						[]any{alSym("u_nur"), alSym("i64"), []any{alSym("-"), []any{alSym("hp-get")}, alSym("ns")}},
-						[]any{
-							alSym("u_old"),
-							alSym("i64"),
-							[]any{
-								alSym("-"),
-								[]any{alSym("tc-load"), alSym("old-bump")},
-								[]any{alSym("tc-load"), alSym("old-start")},
-							},
-						},
-						[]any{alSym("nf_loc"), alSym("i64"), 8388608},
+						alSym("nf_loc"),
+						8388608,
 					},
 					[]any{
 						alSym("impl"),
@@ -10114,16 +9048,7 @@ func xaAirRtPalLibExitTrimRoutines() any {
 						alSym("if"),
 						[]any{
 							alSym("and"),
-							[]any{
-								alSym("=="),
-								alSym("ep"),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70136}},
-									0,
-								},
-							},
+							[]any{alSym("=="), alSym("ep"), []any{alSym("$x6"), []any{alSym("+"), alSym("tc"), 70136}, 0}},
 							[]any{
 								alSym("=="),
 								[]any{
@@ -10164,15 +9089,19 @@ func xaAirRtPalLibFastRoutines() any {
 		[]any{alSym("val")},
 		[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 		[]any{
-			alSym("let"),
+			alSym("$x9"),
 			[]any{
-				[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
-				[]any{alSym("wo"), alSym("i64"), []any{alSym("val->i64"), alSym("ov")}},
-				[]any{alSym("we"), alSym("i64"), []any{alSym("val->i64"), alSym("ev")}},
-				[]any{alSym("wc"), alSym("i64"), []any{alSym("val->i64"), alSym("cv")}},
+				alSym("wp"),
+				[]any{alSym("val->i64"), alSym("pv")},
+				alSym("wo"),
+				[]any{alSym("val->i64"), alSym("ov")},
+				alSym("we"),
+				[]any{alSym("val->i64"), alSym("ev")},
+				alSym("wc"),
+				[]any{alSym("val->i64"), alSym("cv")},
 			},
 			[]any{
-				alSym("if"),
+				alSym("$x14"),
 				[]any{
 					alSym("or"),
 					[]any{
@@ -10194,20 +9123,26 @@ func xaAirRtPalLibFastRoutines() any {
 					[]any{alSym("u>"), alSym("we"), 2147483648},
 					[]any{alSym("u>"), alSym("wc"), 2040},
 				},
-				[]any{alSym("ret"), []any{alSym("i64->val"), 15}},
+				[]any{alSym("i64->val"), 15},
 			},
 			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("sp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("shr"), alSym("wp"), 3}}},
-					[]any{alSym("pos"), alSym("i64"), []any{alSym("shr"), alSym("wo"), 3}},
-					[]any{alSym("slen"), alSym("i64"), []any{alSym("shr"), alSym("we"), 3}},
-					[]any{alSym("target"), alSym("i64"), []any{alSym("shr"), alSym("wc"), 3}},
+					[]any{
+						alSym("$x2"),
+						alSym("pos"),
+						[]any{alSym("shr"), alSym("wo"), 3},
+						alSym("slen"),
+						[]any{alSym("shr"), alSym("we"), 3},
+						alSym("target"),
+						[]any{alSym("shr"), alSym("wc"), 3},
+					},
 				},
 				[]any{
-					alSym("if"),
+					alSym("$x14"),
 					[]any{alSym(">"), []any{alSym("-"), alSym("slen"), alSym("pos")}, 1024},
-					[]any{alSym("ret"), []any{alSym("i64->val"), 15}},
+					[]any{alSym("i64->val"), 15},
 				},
 				[]any{
 					alSym("impl"),
@@ -10292,18 +9227,15 @@ func xaAirRtPalLibFastRoutines() any {
 									alSym("if"),
 									[]any{alSym("<="), []any{alSym("+"), alSym("pos"), 16}, alSym("slen")},
 									[]any{
-										alSym("let"),
+										alSym("$x9"),
 										[]any{
+											alSym("m"),
 											[]any{
-												alSym("m"),
-												alSym("i64"),
+												alSym("vmask"),
 												[]any{
-													alSym("vmask"),
-													[]any{
-														alSym("veq"),
-														[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), alSym("pos")},
-														alSym("vt"),
-													},
+													alSym("veq"),
+													[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), alSym("pos")},
+													alSym("vt"),
 												},
 											},
 										},
@@ -10351,34 +9283,33 @@ func xaAirRtPalLibFastRoutines() any {
 		[]any{alSym("val")},
 		[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 		[]any{
-			alSym("let"),
+			alSym("$x9"),
 			[]any{
-				[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
-				[]any{alSym("wn"), alSym("i64"), []any{alSym("val->i64"), alSym("nv")}},
+				alSym("wp"),
+				[]any{alSym("val->i64"), alSym("pv")},
+				alSym("wn"),
+				[]any{alSym("val->i64"), alSym("nv")},
 			},
 			[]any{
-				alSym("if"),
+				alSym("$x14"),
 				[]any{
 					alSym("or"),
 					[]any{alSym("!="), []any{alSym("and"), []any{alSym("or"), alSym("wp"), alSym("wn")}, 7}, 0},
 					[]any{alSym("<="), alSym("wp"), 0},
 					[]any{alSym("u>"), alSym("wn"), 2147483648},
 				},
-				[]any{alSym("ret"), []any{alSym("i64->val"), 15}},
+				[]any{alSym("i64->val"), 15},
 			},
 			[]any{
-				alSym("let"),
+				alSym("$x9"),
 				[]any{
+					alSym("c"),
 					[]any{
-						alSym("c"),
-						alSym("i64"),
-						[]any{
-							alSym("call"),
-							"rt_crc32c_raw",
-							0,
-							[]any{alSym("shr"), alSym("wp"), 3},
-							[]any{alSym("shr"), alSym("wn"), 3},
-						},
+						alSym("call"),
+						"rt_crc32c_raw",
+						0,
+						[]any{alSym("shr"), alSym("wp"), 3},
+						[]any{alSym("shr"), alSym("wn"), 3},
 					},
 				},
 				[]any{
@@ -10401,16 +9332,21 @@ func xaAirRtPalLibFastRoutines() any {
 		[]any{alSym("val")},
 		[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 		[]any{
-			alSym("let"),
+			alSym("$x9"),
 			[]any{
-				[]any{alSym("wp1"), alSym("i64"), []any{alSym("val->i64"), alSym("p1v")}},
-				[]any{alSym("wo1"), alSym("i64"), []any{alSym("val->i64"), alSym("o1v")}},
-				[]any{alSym("wp2"), alSym("i64"), []any{alSym("val->i64"), alSym("p2v")}},
-				[]any{alSym("wo2"), alSym("i64"), []any{alSym("val->i64"), alSym("o2v")}},
-				[]any{alSym("wn"), alSym("i64"), []any{alSym("val->i64"), alSym("nv")}},
+				alSym("wp1"),
+				[]any{alSym("val->i64"), alSym("p1v")},
+				alSym("wo1"),
+				[]any{alSym("val->i64"), alSym("o1v")},
+				alSym("wp2"),
+				[]any{alSym("val->i64"), alSym("p2v")},
+				alSym("wo2"),
+				[]any{alSym("val->i64"), alSym("o2v")},
+				alSym("wn"),
+				[]any{alSym("val->i64"), alSym("nv")},
 			},
 			[]any{
-				alSym("if"),
+				alSym("$x14"),
 				[]any{
 					alSym("or"),
 					[]any{
@@ -10432,22 +9368,17 @@ func xaAirRtPalLibFastRoutines() any {
 					[]any{alSym("<="), alSym("wo2"), []any{alSym("-"), 0, alSym("wp2")}},
 					[]any{alSym("u>"), alSym("wn"), 2147483648},
 				},
-				[]any{alSym("ret"), []any{alSym("i64->val"), 15}},
+				[]any{alSym("i64->val"), 15},
 			},
 			[]any{
-				alSym("let*"),
+				alSym("$x8"),
 				[]any{
-					[]any{alSym("n"), alSym("i64"), []any{alSym("shr"), alSym("wn"), 3}},
-					[]any{
-						alSym("a1"),
-						alSym("i64"),
-						[]any{alSym("+"), []any{alSym("shr"), alSym("wp1"), 3}, []any{alSym("sar"), alSym("wo1"), 3}},
-					},
-					[]any{
-						alSym("a2"),
-						alSym("i64"),
-						[]any{alSym("+"), []any{alSym("shr"), alSym("wp2"), 3}, []any{alSym("sar"), alSym("wo2"), 3}},
-					},
+					alSym("n"),
+					[]any{alSym("shr"), alSym("wn"), 3},
+					alSym("a1"),
+					[]any{alSym("+"), []any{alSym("shr"), alSym("wp1"), 3}, []any{alSym("sar"), alSym("wo1"), 3}},
+					alSym("a2"),
+					[]any{alSym("+"), []any{alSym("shr"), alSym("wp2"), 3}, []any{alSym("sar"), alSym("wo2"), 3}},
 				},
 				[]any{
 					alSym("if"),
@@ -10466,11 +9397,7 @@ func xaAirRtPalLibFastRoutines() any {
 						},
 					},
 				},
-				[]any{
-					alSym("if"),
-					[]any{alSym(">"), alSym("n"), 1024},
-					[]any{alSym("ret"), []any{alSym("i64->val"), 15}},
-				},
+				[]any{alSym("$x14"), []any{alSym(">"), alSym("n"), 1024}, []any{alSym("i64->val"), 15}},
 				[]any{
 					alSym("let"),
 					[]any{
@@ -10550,119 +9477,170 @@ func xaAirRtPalLibFastRoutines() any {
 		[]any{alSym("dstv"), alSym("val")},
 		[]any{alSym("srcv"), alSym("val")},
 		[]any{alSym("nv"), alSym("val")},
-	}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard"), alSym("no-tc")}, []any{alSym("let"), []any{
-		[]any{alSym("wd"), alSym("i64"), []any{alSym("val->i64"), alSym("dstv")}},
-		[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("srcv")}},
-		[]any{alSym("wn"), alSym("i64"), []any{alSym("val->i64"), alSym("nv")}},
-	}, []any{
-		alSym("if"),
+	}, alSym("->"), []any{alSym("val")}, []any{alSym("attrs"), alSym("noguard"), alSym("no-tc")}, []any{
+		alSym("$x9"),
 		[]any{
-			alSym("or"),
-			[]any{
-				alSym("!="),
-				[]any{
-					alSym("and"),
-					[]any{alSym("or"), []any{alSym("or"), alSym("wd"), alSym("ws")}, alSym("wn")},
-					7,
-				},
-				0,
-			},
-			[]any{alSym("<="), alSym("wd"), 0},
-			[]any{alSym("<="), alSym("ws"), 0},
-			[]any{alSym("u>"), alSym("wn"), 8192},
+			alSym("wd"),
+			[]any{alSym("val->i64"), alSym("dstv")},
+			alSym("ws"),
+			[]any{alSym("val->i64"), alSym("srcv")},
+			alSym("wn"),
+			[]any{alSym("val->i64"), alSym("nv")},
 		},
-		[]any{alSym("ret"), []any{alSym("i64->val"), 15}},
-	}, []any{
-		alSym("let"),
 		[]any{
-			[]any{alSym("d"), alSym("i64"), []any{alSym("shr"), alSym("wd"), 3}},
-			[]any{alSym("s"), alSym("i64"), []any{alSym("shr"), alSym("ws"), 3}},
-			[]any{alSym("n"), alSym("i64"), []any{alSym("shr"), alSym("wn"), 3}},
-		},
-		[]any{alSym("if"), []any{alSym("=="), alSym("n"), 0}, []any{alSym("ret"), alSym("nv")}},
-		[]any{
-			alSym("let"),
+			alSym("$x14"),
 			[]any{
-				[]any{alSym("dp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("d")}},
-				[]any{alSym("sp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("s")}},
-			},
-			[]any{
-				alSym("if"),
-				[]any{alSym("u<="), alSym("n"), 64},
+				alSym("or"),
 				[]any{
-					alSym("progn"),
+					alSym("!="),
 					[]any{
-						alSym("if"),
-						[]any{alSym("u<="), alSym("n"), 8},
+						alSym("and"),
+						[]any{alSym("or"), []any{alSym("or"), alSym("wd"), alSym("ws")}, alSym("wn")},
+						7,
+					},
+					0,
+				},
+				[]any{alSym("<="), alSym("wd"), 0},
+				[]any{alSym("<="), alSym("ws"), 0},
+				[]any{alSym("u>"), alSym("wn"), 8192},
+			},
+			[]any{alSym("i64->val"), 15},
+		},
+		[]any{
+			alSym("$x9"),
+			[]any{
+				alSym("d"),
+				[]any{alSym("shr"), alSym("wd"), 3},
+				alSym("s"),
+				[]any{alSym("shr"), alSym("ws"), 3},
+				alSym("n"),
+				[]any{alSym("shr"), alSym("wn"), 3},
+			},
+			[]any{alSym("if"), []any{alSym("=="), alSym("n"), 0}, []any{alSym("ret"), alSym("nv")}},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("dp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("d")}},
+					[]any{alSym("sp"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("s")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("u<="), alSym("n"), 64},
+					[]any{
+						alSym("progn"),
 						[]any{
 							alSym("if"),
-							[]any{alSym("u>="), alSym("n"), 4},
-							[]any{
-								alSym("let"),
-								[]any{
-									[]any{alSym("a0"), alSym("i32"), []any{alSym("load"), alSym("i32"), alSym("sp"), 0}},
-									[]any{
-										alSym("a1"),
-										alSym("i32"),
-										[]any{alSym("load"), alSym("i32"), alSym("sp"), []any{alSym("-"), alSym("n"), 4}},
-									},
-								},
-								[]any{alSym("store"), alSym("i32"), alSym("dp"), 0, alSym("a0")},
-								[]any{alSym("store"), alSym("i32"), alSym("dp"), []any{alSym("-"), alSym("n"), 4}, alSym("a1")},
-								[]any{alSym("ret"), alSym("nv")},
-							},
+							[]any{alSym("u<="), alSym("n"), 8},
 							[]any{
 								alSym("if"),
-								[]any{alSym("u>="), alSym("n"), 2},
+								[]any{alSym("u>="), alSym("n"), 4},
 								[]any{
 									alSym("let"),
 									[]any{
-										[]any{alSym("a0"), alSym("i16"), []any{alSym("load"), alSym("i16"), alSym("sp"), 0}},
+										[]any{alSym("a0"), alSym("i32"), []any{alSym("load"), alSym("i32"), alSym("sp"), 0}},
 										[]any{
 											alSym("a1"),
-											alSym("i16"),
-											[]any{alSym("load"), alSym("i16"), alSym("sp"), []any{alSym("-"), alSym("n"), 2}},
+											alSym("i32"),
+											[]any{alSym("load"), alSym("i32"), alSym("sp"), []any{alSym("-"), alSym("n"), 4}},
 										},
 									},
-									[]any{alSym("store"), alSym("i16"), alSym("dp"), 0, alSym("a0")},
-									[]any{alSym("store"), alSym("i16"), alSym("dp"), []any{alSym("-"), alSym("n"), 2}, alSym("a1")},
+									[]any{alSym("store"), alSym("i32"), alSym("dp"), 0, alSym("a0")},
+									[]any{alSym("store"), alSym("i32"), alSym("dp"), []any{alSym("-"), alSym("n"), 4}, alSym("a1")},
 									[]any{alSym("ret"), alSym("nv")},
 								},
 								[]any{
-									alSym("progn"),
+									alSym("if"),
+									[]any{alSym("u>="), alSym("n"), 2},
 									[]any{
-										alSym("store"),
-										alSym("i8"),
-										alSym("dp"),
-										0,
-										[]any{alSym("load"), alSym("i8"), alSym("sp"), 0},
+										alSym("let"),
+										[]any{
+											[]any{alSym("a0"), alSym("i16"), []any{alSym("load"), alSym("i16"), alSym("sp"), 0}},
+											[]any{
+												alSym("a1"),
+												alSym("i16"),
+												[]any{alSym("load"), alSym("i16"), alSym("sp"), []any{alSym("-"), alSym("n"), 2}},
+											},
+										},
+										[]any{alSym("store"), alSym("i16"), alSym("dp"), 0, alSym("a0")},
+										[]any{alSym("store"), alSym("i16"), alSym("dp"), []any{alSym("-"), alSym("n"), 2}, alSym("a1")},
+										[]any{alSym("ret"), alSym("nv")},
 									},
-									[]any{alSym("ret"), alSym("nv")},
+									[]any{
+										alSym("progn"),
+										[]any{
+											alSym("store"),
+											alSym("i8"),
+											alSym("dp"),
+											0,
+											[]any{alSym("load"), alSym("i8"), alSym("sp"), 0},
+										},
+										[]any{alSym("ret"), alSym("nv")},
+									},
 								},
 							},
 						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("u<="), alSym("n"), 16},
 						[]any{
-							alSym("let"),
+							alSym("if"),
+							[]any{alSym("u<="), alSym("n"), 16},
 							[]any{
-								[]any{alSym("b0"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("sp"), 0}},
+								alSym("$x9"),
 								[]any{
+									alSym("b0"),
+									[]any{alSym("load"), alSym("i64"), alSym("sp"), 0},
 									alSym("b1"),
-									alSym("i64"),
 									[]any{alSym("load"), alSym("i64"), alSym("sp"), []any{alSym("-"), alSym("n"), 8}},
 								},
+								[]any{alSym("$x3"), alSym("dp"), 0, alSym("b0"), []any{alSym("-"), alSym("n"), 8}, alSym("b1")},
+								[]any{alSym("ret"), alSym("nv")},
 							},
-							[]any{alSym("store"), alSym("i64"), alSym("dp"), 0, alSym("b0")},
-							[]any{alSym("store"), alSym("i64"), alSym("dp"), []any{alSym("-"), alSym("n"), 8}, alSym("b1")},
-							[]any{alSym("ret"), alSym("nv")},
 						},
-					},
-					[]any{
-						alSym("if"),
-						[]any{alSym("u<="), alSym("n"), 32},
+						[]any{
+							alSym("if"),
+							[]any{alSym("u<="), alSym("n"), 32},
+							[]any{
+								alSym("impl"),
+								[]any{
+									alSym("x86-64"),
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("v0"),
+												[]any{alSym("vec"), alSym("i8"), 16},
+												[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), 0},
+											},
+											[]any{
+												alSym("v1"),
+												[]any{alSym("vec"), alSym("i8"), 16},
+												[]any{
+													alSym("vload"),
+													[]any{alSym("vec"), alSym("i8"), 16},
+													alSym("sp"),
+													[]any{alSym("-"), alSym("n"), 16},
+												},
+											},
+										},
+										[]any{alSym("vstore"), []any{alSym("vec"), alSym("i8"), 16}, alSym("dp"), 0, alSym("v0")},
+										[]any{
+											alSym("vstore"),
+											[]any{alSym("vec"), alSym("i8"), 16},
+											alSym("dp"),
+											[]any{alSym("-"), alSym("n"), 16},
+											alSym("v1"),
+										},
+										[]any{alSym("ret"), alSym("nv")},
+									},
+								},
+								[]any{
+									alSym("portable"),
+									[]any{
+										alSym("progn"),
+										[]any{alSym("memcpy"), alSym("dp"), alSym("sp"), alSym("n")},
+										[]any{alSym("ret"), alSym("nv")},
+									},
+								},
+							},
+						},
 						[]any{
 							alSym("impl"),
 							[]any{
@@ -10678,6 +9656,21 @@ func xaAirRtPalLibFastRoutines() any {
 										[]any{
 											alSym("v1"),
 											[]any{alSym("vec"), alSym("i8"), 16},
+											[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), 16},
+										},
+										[]any{
+											alSym("v2"),
+											[]any{alSym("vec"), alSym("i8"), 16},
+											[]any{
+												alSym("vload"),
+												[]any{alSym("vec"), alSym("i8"), 16},
+												alSym("sp"),
+												[]any{alSym("-"), alSym("n"), 32},
+											},
+										},
+										[]any{
+											alSym("v3"),
+											[]any{alSym("vec"), alSym("i8"), 16},
 											[]any{
 												alSym("vload"),
 												[]any{alSym("vec"), alSym("i8"), 16},
@@ -10687,12 +9680,20 @@ func xaAirRtPalLibFastRoutines() any {
 										},
 									},
 									[]any{alSym("vstore"), []any{alSym("vec"), alSym("i8"), 16}, alSym("dp"), 0, alSym("v0")},
+									[]any{alSym("vstore"), []any{alSym("vec"), alSym("i8"), 16}, alSym("dp"), 16, alSym("v1")},
+									[]any{
+										alSym("vstore"),
+										[]any{alSym("vec"), alSym("i8"), 16},
+										alSym("dp"),
+										[]any{alSym("-"), alSym("n"), 32},
+										alSym("v2"),
+									},
 									[]any{
 										alSym("vstore"),
 										[]any{alSym("vec"), alSym("i8"), 16},
 										alSym("dp"),
 										[]any{alSym("-"), alSym("n"), 16},
-										alSym("v1"),
+										alSym("v3"),
 									},
 									[]any{alSym("ret"), alSym("nv")},
 								},
@@ -10707,170 +9708,104 @@ func xaAirRtPalLibFastRoutines() any {
 							},
 						},
 					},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("i"), alSym("i64"), 0}},
 					[]any{
 						alSym("impl"),
 						[]any{
 							alSym("x86-64"),
 							[]any{
-								alSym("let"),
+								alSym("while"),
+								[]any{alSym("<="), []any{alSym("+"), alSym("i"), 32}, alSym("n")},
 								[]any{
+									alSym("let"),
 									[]any{
+										[]any{
+											alSym("v0"),
+											[]any{alSym("vec"), alSym("i8"), 16},
+											[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), alSym("i")},
+										},
+										[]any{
+											alSym("v1"),
+											[]any{alSym("vec"), alSym("i8"), 16},
+											[]any{
+												alSym("vload"),
+												[]any{alSym("vec"), alSym("i8"), 16},
+												alSym("sp"),
+												[]any{alSym("+"), alSym("i"), 16},
+											},
+										},
+									},
+									[]any{
+										alSym("vstore"),
+										[]any{alSym("vec"), alSym("i8"), 16},
+										alSym("dp"),
+										alSym("i"),
 										alSym("v0"),
-										[]any{alSym("vec"), alSym("i8"), 16},
-										[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), 0},
 									},
 									[]any{
+										alSym("vstore"),
+										[]any{alSym("vec"), alSym("i8"), 16},
+										alSym("dp"),
+										[]any{alSym("+"), alSym("i"), 16},
 										alSym("v1"),
-										[]any{alSym("vec"), alSym("i8"), 16},
-										[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), 16},
 									},
+								},
+								[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 32}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("<"), alSym("i"), alSym("n")},
+								[]any{
+									alSym("let"),
 									[]any{
-										alSym("v2"),
-										[]any{alSym("vec"), alSym("i8"), 16},
 										[]any{
-											alSym("vload"),
+											alSym("t0"),
 											[]any{alSym("vec"), alSym("i8"), 16},
-											alSym("sp"),
-											[]any{alSym("-"), alSym("n"), 32},
+											[]any{
+												alSym("vload"),
+												[]any{alSym("vec"), alSym("i8"), 16},
+												alSym("sp"),
+												[]any{alSym("-"), alSym("n"), 32},
+											},
+										},
+										[]any{
+											alSym("t1"),
+											[]any{alSym("vec"), alSym("i8"), 16},
+											[]any{
+												alSym("vload"),
+												[]any{alSym("vec"), alSym("i8"), 16},
+												alSym("sp"),
+												[]any{alSym("-"), alSym("n"), 16},
+											},
 										},
 									},
 									[]any{
-										alSym("v3"),
+										alSym("vstore"),
 										[]any{alSym("vec"), alSym("i8"), 16},
-										[]any{
-											alSym("vload"),
-											[]any{alSym("vec"), alSym("i8"), 16},
-											alSym("sp"),
-											[]any{alSym("-"), alSym("n"), 16},
-										},
-									},
-								},
-								[]any{alSym("vstore"), []any{alSym("vec"), alSym("i8"), 16}, alSym("dp"), 0, alSym("v0")},
-								[]any{alSym("vstore"), []any{alSym("vec"), alSym("i8"), 16}, alSym("dp"), 16, alSym("v1")},
-								[]any{
-									alSym("vstore"),
-									[]any{alSym("vec"), alSym("i8"), 16},
-									alSym("dp"),
-									[]any{alSym("-"), alSym("n"), 32},
-									alSym("v2"),
-								},
-								[]any{
-									alSym("vstore"),
-									[]any{alSym("vec"), alSym("i8"), 16},
-									alSym("dp"),
-									[]any{alSym("-"), alSym("n"), 16},
-									alSym("v3"),
-								},
-								[]any{alSym("ret"), alSym("nv")},
-							},
-						},
-						[]any{
-							alSym("portable"),
-							[]any{
-								alSym("progn"),
-								[]any{alSym("memcpy"), alSym("dp"), alSym("sp"), alSym("n")},
-								[]any{alSym("ret"), alSym("nv")},
-							},
-						},
-					},
-				},
-			},
-			[]any{
-				alSym("let"),
-				[]any{[]any{alSym("i"), alSym("i64"), 0}},
-				[]any{
-					alSym("impl"),
-					[]any{
-						alSym("x86-64"),
-						[]any{
-							alSym("while"),
-							[]any{alSym("<="), []any{alSym("+"), alSym("i"), 32}, alSym("n")},
-							[]any{
-								alSym("let"),
-								[]any{
-									[]any{
-										alSym("v0"),
-										[]any{alSym("vec"), alSym("i8"), 16},
-										[]any{alSym("vload"), []any{alSym("vec"), alSym("i8"), 16}, alSym("sp"), alSym("i")},
-									},
-									[]any{
-										alSym("v1"),
-										[]any{alSym("vec"), alSym("i8"), 16},
-										[]any{
-											alSym("vload"),
-											[]any{alSym("vec"), alSym("i8"), 16},
-											alSym("sp"),
-											[]any{alSym("+"), alSym("i"), 16},
-										},
-									},
-								},
-								[]any{
-									alSym("vstore"),
-									[]any{alSym("vec"), alSym("i8"), 16},
-									alSym("dp"),
-									alSym("i"),
-									alSym("v0"),
-								},
-								[]any{
-									alSym("vstore"),
-									[]any{alSym("vec"), alSym("i8"), 16},
-									alSym("dp"),
-									[]any{alSym("+"), alSym("i"), 16},
-									alSym("v1"),
-								},
-							},
-							[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 32}},
-						},
-						[]any{
-							alSym("if"),
-							[]any{alSym("<"), alSym("i"), alSym("n")},
-							[]any{
-								alSym("let"),
-								[]any{
-									[]any{
+										alSym("dp"),
+										[]any{alSym("-"), alSym("n"), 32},
 										alSym("t0"),
-										[]any{alSym("vec"), alSym("i8"), 16},
-										[]any{
-											alSym("vload"),
-											[]any{alSym("vec"), alSym("i8"), 16},
-											alSym("sp"),
-											[]any{alSym("-"), alSym("n"), 32},
-										},
 									},
 									[]any{
-										alSym("t1"),
+										alSym("vstore"),
 										[]any{alSym("vec"), alSym("i8"), 16},
-										[]any{
-											alSym("vload"),
-											[]any{alSym("vec"), alSym("i8"), 16},
-											alSym("sp"),
-											[]any{alSym("-"), alSym("n"), 16},
-										},
+										alSym("dp"),
+										[]any{alSym("-"), alSym("n"), 16},
+										alSym("t1"),
 									},
-								},
-								[]any{
-									alSym("vstore"),
-									[]any{alSym("vec"), alSym("i8"), 16},
-									alSym("dp"),
-									[]any{alSym("-"), alSym("n"), 32},
-									alSym("t0"),
-								},
-								[]any{
-									alSym("vstore"),
-									[]any{alSym("vec"), alSym("i8"), 16},
-									alSym("dp"),
-									[]any{alSym("-"), alSym("n"), 16},
-									alSym("t1"),
 								},
 							},
 						},
+						[]any{alSym("portable"), []any{alSym("memcpy"), alSym("dp"), alSym("sp"), alSym("n")}},
 					},
-					[]any{alSym("portable"), []any{alSym("memcpy"), alSym("dp"), alSym("sp"), alSym("n")}},
+					[]any{alSym("ret"), alSym("nv")},
 				},
-				[]any{alSym("ret"), alSym("nv")},
 			},
 		},
-	}}}, []any{
+	}}, []any{
 		alSym("routine"),
 		"rt_lib_ffi_memset",
 		[]any{
@@ -10882,14 +9817,17 @@ func xaAirRtPalLibFastRoutines() any {
 		[]any{alSym("val")},
 		[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
 		[]any{
-			alSym("let"),
+			alSym("$x9"),
 			[]any{
-				[]any{alSym("wd"), alSym("i64"), []any{alSym("val->i64"), alSym("dstv")}},
-				[]any{alSym("wb"), alSym("i64"), []any{alSym("val->i64"), alSym("bv")}},
-				[]any{alSym("wn"), alSym("i64"), []any{alSym("val->i64"), alSym("nv")}},
+				alSym("wd"),
+				[]any{alSym("val->i64"), alSym("dstv")},
+				alSym("wb"),
+				[]any{alSym("val->i64"), alSym("bv")},
+				alSym("wn"),
+				[]any{alSym("val->i64"), alSym("nv")},
 			},
 			[]any{
-				alSym("if"),
+				alSym("$x14"),
 				[]any{
 					alSym("or"),
 					[]any{
@@ -10905,14 +9843,19 @@ func xaAirRtPalLibFastRoutines() any {
 					[]any{alSym("u>"), alSym("wb"), 2040},
 					[]any{alSym("u>"), alSym("wn"), 8192},
 				},
-				[]any{alSym("ret"), []any{alSym("i64->val"), 15}},
+				[]any{alSym("i64->val"), 15},
 			},
 			[]any{
 				alSym("let"),
 				[]any{
 					[]any{alSym("dp"), alSym("ptr"), []any{alSym("i64->ptr"), []any{alSym("shr"), alSym("wd"), 3}}},
-					[]any{alSym("b"), alSym("i64"), []any{alSym("shr"), alSym("wb"), 3}},
-					[]any{alSym("n"), alSym("i64"), []any{alSym("shr"), alSym("wn"), 3}},
+					[]any{
+						alSym("$x2"),
+						alSym("b"),
+						[]any{alSym("shr"), alSym("wb"), 3},
+						alSym("n"),
+						[]any{alSym("shr"), alSym("wn"), 3},
+					},
 				},
 				[]any{alSym("if"), []any{alSym("=="), alSym("n"), 0}, []any{alSym("ret"), alSym("nv")}},
 				[]any{
@@ -10952,19 +9895,16 @@ func xaAirRtPalLibFastRoutines() any {
 									[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 32}},
 								},
 								[]any{
-									alSym("if"),
+									alSym("$x11"),
 									[]any{alSym("<="), []any{alSym("+"), alSym("i"), 16}, alSym("n")},
 									[]any{
-										alSym("progn"),
-										[]any{
-											alSym("vstore"),
-											[]any{alSym("vec"), alSym("i8"), 16},
-											alSym("dp"),
-											alSym("i"),
-											alSym("vt"),
-										},
-										[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 16}},
+										alSym("vstore"),
+										[]any{alSym("vec"), alSym("i8"), 16},
+										alSym("dp"),
+										alSym("i"),
+										alSym("vt"),
 									},
+									[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 16}},
 								},
 								[]any{
 									alSym("if"),
@@ -10991,17 +9931,13 @@ func xaAirRtPalLibFastRoutines() any {
 					},
 				},
 				[]any{
-					alSym("let"),
-					[]any{[]any{alSym("w"), alSym("i64"), []any{alSym("*"), alSym("b"), 72340172838076673}}},
+					alSym("$x9"),
+					[]any{alSym("w"), []any{alSym("*"), alSym("b"), 72340172838076673}},
 					[]any{
-						alSym("if"),
+						alSym("$x11"),
 						[]any{alSym("u>="), alSym("n"), 8},
-						[]any{
-							alSym("progn"),
-							[]any{alSym("store"), alSym("i64"), alSym("dp"), 0, alSym("w")},
-							[]any{alSym("store"), alSym("i64"), alSym("dp"), []any{alSym("-"), alSym("n"), 8}, alSym("w")},
-							[]any{alSym("ret"), alSym("nv")},
-						},
+						[]any{alSym("$x3"), alSym("dp"), 0, alSym("w"), []any{alSym("-"), alSym("n"), 8}, alSym("w")},
+						[]any{alSym("ret"), alSym("nv")},
 					},
 					[]any{
 						alSym("if"),
@@ -12221,12 +11157,12 @@ func xaAirRtPalFfiBufVecs() any {
 	})})
 }
 
-// Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines.
+// Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines (eagerly expanded).
 func xaAirRtPalRoutines() any {
 	return xaAirRtPalConcat(
 		[]any{
-			xaAirRtPalVdsoResolver(),
-			xaAirRtPalVdsoClock(),
+			xaAirRtW1nExpandList(xaAirRtPalVdsoResolver(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtW1nExpandList(xaAirRtPalVdsoClock(), nil, xaAirRtW1nStmpl(), nil),
 			xaAirRtPalCoreRoutines(),
 			xaAirRtPalFsRoutines(),
 			xaAirRtPalSyncNetRoutines(),
@@ -12238,10 +11174,35 @@ func xaAirRtPalRoutines() any {
 			xaAirRtPalMutBytesCore(),
 			xaAirRtPalMutBytesWrite(),
 			xaAirRtPalDarwinReuseRoutines(),
-			xaAirRtPalLibTrimRoutines(),
-			xaAirRtPalLibExitTrimRoutines(),
-			xaAirRtPalLibFastRoutines(),
+			xaAirRtW1nExpandList(xaAirRtPalLibTrimRoutines(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtW1nExpandList(xaAirRtPalLibExitTrimRoutines(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtW1nExpandList(xaAirRtPalLibFastRoutines(), nil, xaAirRtW1nStmpl(), nil),
 			xaAirRtPalLibRoutines(),
+		},
+	)
+}
+
+// Lazy PAL runtime routine aggregator keeping compacted PAL and --lib bodies unexpanded until reachable.
+func xaAirRtPalRoutinesLazy() any {
+	return xaAirRtPalConcat(
+		[]any{
+			xaAirRtW1nLazyList(xaAirRtPalVdsoResolver(), alSym("w2p"), nil, nil),
+			xaAirRtW1nLazyList(xaAirRtPalVdsoClock(), alSym("w2p"), nil, nil),
+			xaAirRtW1nLazyList(xaAirRtPalCoreRaw(), alSym("w2p"), nil, nil),
+			xaAirRtPalFsRoutinesLazy(),
+			xaAirRtW1nLazyList(xaAirRtPalSyncNetRaw(), alSym("w2p"), nil, nil),
+			xaAirRtW1nLazyList(xaAirRtPalCompatRaw(), alSym("w2p"), nil, nil),
+			xaAirRtPalFfiRoutines(),
+			xaAirRtPalFfiScanRoutines(),
+			xaAirRtPalFfiBufScan(),
+			xaAirRtPalFfiBufVecs(),
+			xaAirRtPalMutBytesCore(),
+			xaAirRtPalMutBytesWrite(),
+			xaAirRtPalDarwinReuseRoutines(),
+			xaAirRtW1nLazyList(xaAirRtPalLibTrimRoutines(), alSym("w2p"), nil, nil),
+			xaAirRtW1nLazyList(xaAirRtPalLibExitTrimRoutines(), alSym("w2p"), nil, nil),
+			xaAirRtW1nLazyList(xaAirRtPalLibFastRoutines(), alSym("w2p"), nil, nil),
+			xaAirRtPalLibRoutinesLazy(),
 		},
 	)
 }

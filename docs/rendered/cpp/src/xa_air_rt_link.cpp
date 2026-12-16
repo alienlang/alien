@@ -566,9 +566,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p routine lists (eager or lazy).
+/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
 // local
-[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto w1n_rs, auto w1d_rs, auto w2s_rs, auto w2p_rs) {
+[[nodiscard]] AlVal xa_air_rt_full_merged_forms_with(auto w1n_rs, auto w1d_rs, auto w2s_rs, auto w2p_rs, auto pal_rs) {
   const auto dlist = xa_air_rt_full_data_forms();
   const auto routine_lists = al_list(
     xa_air_rt_core_routines(),
@@ -579,7 +579,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     xa_air_rt_w1u_routines(),
     w2s_rs,
     w2p_rs,
-    xa_air_rt_pal_routines()
+    pal_rs
   );
   const auto routines = xa_air_rt_merge_routine_groups(routine_lists, nullptr);
   return xa_append_fast(dlist, routines);
@@ -591,17 +591,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     xa_air_rt_w1n_routines(),
     xa_air_rt_w1d_routines(),
     xa_air_rt_w2s_routines(),
-    xa_air_rt_w2p_routines()
+    xa_air_rt_w2p_routines(),
+    xa_air_rt_pal_routines()
   );
 }
 
-/// Lazy variant keeping w1_num, w1_data_bytes, w2_sb, and w2_par compact routine bodies unexpanded until actually reachable.
+/// Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 [[nodiscard]] AlVal xa_air_rt_full_merged_forms_lazy() {
   return xa_air_rt_full_merged_forms_with(
     xa_air_rt_w1n_routines_lazy(),
     xa_air_rt_w1d_routines_lazy(),
     xa_air_rt_w2s_routines_lazy(),
-    xa_air_rt_w2p_routines_lazy()
+    xa_air_rt_w2p_routines_lazy(),
+    xa_air_rt_pal_routines_lazy()
   );
 }
 
@@ -684,7 +686,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       xa_air_rt_w1u_routines(),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w2s_routines_lazy(); }, [&]() { return xa_air_rt_w2s_routines(); }),
       al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_w2p_routines_lazy(); }, [&]() { return xa_air_rt_w2p_routines(); }),
-      xa_air_rt_pal_routines(),
+      al_if(al_truthy(lazy_p), [&]() { return xa_air_rt_pal_routines_lazy(); }, [&]() { return xa_air_rt_pal_routines(); }),
       xa_air_rt_pal_ffi_bmi2_nonx64_stubs(),
       xa_air_rt_pal_win_routines()
     );

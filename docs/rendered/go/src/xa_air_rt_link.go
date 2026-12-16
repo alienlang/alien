@@ -274,9 +274,9 @@ func xaAirRtFullDataFormsPal(pal any) any {
 	)
 }
 
-// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p routine lists (eager or lazy).
+// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w2s/w2p/pal routine lists (eager or lazy).
 // local
-func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w2sRs any, w2pRs any) any {
+func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w2sRs any, w2pRs any, palRs any) any {
 	dlist := xaAirRtFullDataForms()
 	routineLists := []any{
 		xaAirRtCoreRoutines(),
@@ -287,7 +287,7 @@ func xaAirRtFullMergedFormsWith(w1nRs any, w1dRs any, w2sRs any, w2pRs any) any 
 		xaAirRtW1uRoutines(),
 		w2sRs,
 		w2pRs,
-		xaAirRtPalRoutines(),
+		palRs,
 	}
 	routines := xaAirRtMergeRoutineGroups(routineLists, nil)
 	return xaAppendFast(dlist, routines)
@@ -300,16 +300,18 @@ func xaAirRtFullMergedForms() any {
 		xaAirRtW1dRoutines(),
 		xaAirRtW2sRoutines(),
 		xaAirRtW2pRoutines(),
+		xaAirRtPalRoutines(),
 	)
 }
 
-// Lazy variant keeping w1_num, w1_data_bytes, w2_sb, and w2_par compact routine bodies unexpanded until actually reachable.
+// Lazy variant keeping w1_num, w1_data_{bytes,aead}, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 func xaAirRtFullMergedFormsLazy() any {
 	return xaAirRtFullMergedFormsWith(
 		xaAirRtW1nRoutinesLazy(),
 		xaAirRtW1dRoutinesLazy(),
 		xaAirRtW2sRoutinesLazy(),
 		xaAirRtW2pRoutinesLazy(),
+		xaAirRtPalRoutinesLazy(),
 	)
 }
 
@@ -386,7 +388,7 @@ func xaAirRtFullMergedFormsForOpt(target any, lazyP any) any {
 			xaAirRtW1uRoutines(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW2sRoutinesLazy() }; return xaAirRtW2sRoutines() }(),
 			func() any { if alTruthy(lazyP) { return xaAirRtW2pRoutinesLazy() }; return xaAirRtW2pRoutines() }(),
-			xaAirRtPalRoutines(),
+			func() any { if alTruthy(lazyP) { return xaAirRtPalRoutinesLazy() }; return xaAirRtPalRoutines() }(),
 			xaAirRtPalFfiBmi2Nonx64Stubs(),
 			xaAirRtPalWinRoutines(),
 		}

@@ -5747,8 +5747,8 @@ private func xaAirRtW1dBeam() -> Any? {
     )
 }
 
-/// Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
-private func xaAirRtW1dRoutinesWith(_ bytesRs: Any?) -> Any? {
+/// Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
+private func xaAirRtW1dRoutinesWith(_ bytesRs: Any?, _ aeadRs: Any?) -> Any? {
     let __th_1 = xaAirRtW1dHelperRoutines()
     let __th_2 = xaAppendFast(xaAirRtW1dMapRoutines(), __th_1)
     let __th_3 = xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2)
@@ -5763,7 +5763,7 @@ private func xaAirRtW1dRoutinesWith(_ bytesRs: Any?) -> Any? {
     let __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11)
     let __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12)
     let __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13)
-    let __th_15 = xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14)
+    let __th_15 = xaAppendFast(aeadRs, __th_14)
     return xaAppendFast(
         xaAppendFast(
             xaAirRtW1dBlake2bRoutines(),
@@ -5785,11 +5785,11 @@ private func xaAirRtW1dRoutinesWith(_ bytesRs: Any?) -> Any? {
 
 /// Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 func xaAirRtW1dRoutines() -> Any? {
-    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines())
+    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines(), xaAirRtW1dAeadRoutines())
 }
 
-/// Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+/// Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
 func xaAirRtW1dRoutinesLazy() -> Any? {
-    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy())
+    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy())
 }
 
