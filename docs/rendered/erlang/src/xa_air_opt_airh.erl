@@ -2651,48 +2651,17 @@ xa_air_opt_h_inline_data_ok_p(Args, DataKinds) ->
 %% closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
 %% leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
 xa_air_opt_h_inline_leaf_rt_p(RtName) ->
-    case (not is_list(RtName)) of
-        true -> nil;
-        false ->
-            ((RtName =:= "rt_ffi_find_json_special") orelse
-                (RtName =:= "rt_ffi_skip_json_ws") orelse
-                (RtName =:= "rt_ffi_span_eq") orelse
-                (RtName =:= "rt_ffi_memeq") orelse
-                (RtName =:= "rt_ffi_copy_at") orelse
-                (RtName =:= "rt_ffi_memcpy") orelse
-                (RtName =:= "rt_ffi_memset") orelse
-                (RtName =:= "rt_ffi_read_u8") orelse
-                (RtName =:= "rt_ffi_write_u8") orelse
-                (RtName =:= "rt_ffi_read_i64_fx") orelse
-                (RtName =:= "rt_ffi_read_i32") orelse
-                (RtName =:= "rt_ffi_read_u32") orelse
-                (RtName =:= "rt_ffi_write_i32") orelse
-                (RtName =:= "rt_ffi_read_u32_be") orelse
-                (RtName =:= "rt_ffi_write_u32_be") orelse
-                (RtName =:= "rt_ffi_read_u64_be") orelse
-                (RtName =:= "rt_ffi_write_u64_be") orelse
-                (RtName =:= "rt_ffi_write_i64") orelse
-                (RtName =:= "rt_ffi_read_f64") orelse
-                (RtName =:= "rt_ffi_write_f64") orelse
-                (RtName =:= "rt_ffi_read_f32") orelse
-                (RtName =:= "rt_ffi_write_f32") orelse
-                (RtName =:= "rt_ffi_f64_dot_ptr") orelse
-                (RtName =:= "rt_ffi_scan_copy_json_str") orelse
-                (RtName =:= "rt_ffi_parse_i64_to") orelse
-                (RtName =:= "rt_ffi_read_leb128_to") orelse
-                (RtName =:= "rt_ffi_read_zigzag_to") orelse
-                (RtName =:= "rt_ffi_read_zigzag_array") orelse
-                (RtName =:= "rt_ffi_parse_f64_to") orelse
-                (RtName =:= "rt_ffi_write_leb128") orelse
-                (RtName =:= "rt_ffi_write_zigzag") orelse
-                (RtName =:= "rt_ffi_write_zigzag_from") orelse
-                (RtName =:= "rt_ffi_write_zigzag_array") orelse
-                (RtName =:= "rt_ffi_write_bytes") orelse
-                (RtName =:= "rt_ffi_write_i64_dec") orelse
-                (RtName =:= "rt_ffi_crc32c") orelse
-                (RtName =:= "rt_ffi_xxh64") orelse
-                (RtName =:= "rt_ffi_find_byte") orelse
-                (RtName =:= "rt_ffi_write_i32_vec"))
+    case is_list(RtName) of
+        true ->
+            case al_truthy(string_eq_at(RtName, 0, "rt_ffi_")) of
+                true ->
+                    xa_set_has(
+                        RtName,
+                        " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_parse_f64_to rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
+                    );
+                false -> nil
+            end;
+        false -> nil
     end.
 
 %% True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.

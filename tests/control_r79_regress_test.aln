@@ -931,7 +931,72 @@
          (check (ok-one r-t2 1.0e-140) "sda-iter8 tiny SPD Q=R=1e-140*I preserves scale-invariant DARE")
          (check (ok-one r-big 1.0e153) "sda-iter8 huge SPD Q=R=1e153*I preserves scale-invariant DARE"))))
 
-;; Executes all R79/R81/R83/R85/R86/R88/R104/R410/R635/R821/Swing164/Swing183/Swing209/Swing227 control regressions across native modes and AArch64.
+;; Max lane error |x - y| / max(1, |y|) over [i, n), used by the Swing247 batched Bode and n=8 ZOH pins.
+(def- sw247-max-rel ((x f64-vec) (y f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let* ((yv (f64-vec-ref y i))
+           (e (f64/ (cn/ctrl-abs (f64- (f64-vec-ref x i) yv)) (cn/ctrl-max-f 1.0 (cn/ctrl-abs yv)))))
+      (sw247-max-rel x
+        y
+        (fx+ i 1)
+        n
+        (cond
+          ((f64> e mx) e)
+          ((f64= e e) mx)
+          (t e))))))
+
+;; Compares each batched sweep point's mag-dB and phase lanes with a single-frequency (unbatched) evaluation.
+(def- sw247-bode-err ((sys ss/StateSpace) (pts (vec ss/BodePoint)) (om f64-vec) (l ss/ControlLimits) (k i64) (mx f64)) -> f64
+  (if (fx>= k (f64-vec-len om)) mx
+    (let* ((pt (at pts k)) (one (must (ss/ctrl-bode-point sys (f64-vec-ref om k) l)))
+           (n (f64-vec-len (ss/bodepoint-mag-db one)))
+           (e1 (sw247-max-rel (ss/bodepoint-mag-db pt) (ss/bodepoint-mag-db one) 0 n mx))
+           (e2 (sw247-max-rel (ss/bodepoint-phase-deg pt) (ss/bodepoint-phase-deg one) 0 n e1)))
+      (sw247-bode-err sys pts om l (fx+ k 1) e2))))
+
+;; Builds the 11x11 augmented ZOH matrix [[A*dt, B*dt], [0, 0]] for an 8-state, 3-input system.
+(def- sw247-aug ((a f64-vec) (b f64-vec) (dt f64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i 88) out
+    (let* ((r (fx/ i 11)) (c (fxmod i 11)))
+      (sw247-aug a b dt (f64-vec-set out i (if (fx< r 8) (if (fx< c 8) (f64* dt (f64-vec-ref a (fx+ (fx* r 8) c)))
+                                                          (f64* dt (f64-vec-ref b (fx+ (fx* r 3) (fx- c 8))))) 0.0))
+        (fx+ i 1)))))
+
+;; Max error of ctrl-c2d's 8-state ZOH (Ad, Bd) against blocks of the generic 11x11 expm of the augmented matrix.
+(def- sw247-zoh-err ((sys ss/StateSpace) (a f64-vec) (b f64-vec) (dt f64) (l ss/ControlLimits)) -> f64
+  (let* ((ds (must (ss/ctrl-c2d sys dt l)))
+         (ad (ss/statespace-a ds))
+         (bd (ss/statespace-b ds))
+         (e (must (ss/ctrl-expm (sw247-aug a b dt (f64-vec-make 121 0.0) 0) 11 l)))
+         ((ea !f64-vec) (f64-vec-make 64 0.0))
+         ((eb !f64-vec) (f64-vec-make 24 0.0))
+         (ea1 (sw247-blk e ea 0 8 8 0))
+         (eb1 (sw247-blk e eb 0 8 3 8)))
+    (cn/ctrl-max-f (sw247-max-rel ad ea1 0 64 0.0) (sw247-max-rel bd eb1 0 24 0.0))))
+
+;; Copies rows [0, 8) and columns [c0, c0 + w) of an 11x11 matrix into a dense 8 x w block.
+(def- sw247-blk ((e f64-vec) (out !f64-vec) (i i64) (h i64) (w i64) (c0 i64)) -> f64-vec
+  (if (fx>= i (fx* h w)) out
+    (sw247-blk e (f64-vec-set out i (f64-vec-ref e (fx+ (fx* (fx/ i w) 11) (fx+ c0 (fxmod i w))))) (fx+ i 1) h w c0)))
+
+;; Swing247 review seal: the AVX2 batched Bode mag-dB/phase (>= 4 points) must match unbatched single-point evaluation, and
+;; the unrolled 8-state ZOH c2d must match the generic augmented expm (pins both new control_num kernels by value).
+(def- test-swing247-batched-bode-zoh8 () -> bool
+  (let* ((l (ss/ctrl-default-limits))
+         (a (f64-vec-from-list (list 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 -2.25 -0.54 0.6 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 -13.690000000000001 -1.776 0.6 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 -34.81 -3.54 0.6 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 -65.61000000000003 -5.832000000000001)))
+         (b (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.3 0.0 0.0 0.0 0.0 0.0 1.0 0.3 0.0 0.0 0.0 0.3 0.0 1.0 0.0 0.0 0.0 1.0 0.3 0.0)))
+         (c (f64-vec-from-list (list 1.0 0.0 0.4 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.4 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 0.4 0.0)))
+         (sys (must (ss/ctrl-ss-new a b c (f64-vec-make 9 0.0) 8 3 3 l)))
+         (om (f64-vec-from-list (list 0.1 0.18478497974222907 0.34145488738336016 0.6309573444801932 1.1659144011798317 2.1544346900318834 3.981071705534973 7.3564225445964135 13.593563908785255 25.118864315095795 46.41588833612777 85.76958985908936 158.48931924611142 292.8644564625237 541.1695265464638 1000.0)))
+         (pts (must (ss/ctrl-bode sys om l)))
+         (eb (sw247-bode-err sys pts om l 0 0.0)))
+    (and (check (f64< eb 1.0e-13) "swing247 batched Bode mag-dB/phase match single-point evaluation")
+         (check (f64< (sw247-zoh-err sys a b 0.01 l) 1.0e-13) "swing247 8-state ZOH c2d dt=0.01 matches augmented expm")
+         (check (f64< (sw247-zoh-err sys a b 0.1 l) 1.0e-13) "swing247 8-state ZOH c2d dt=0.1 matches augmented expm")
+         (check (f64< (sw247-zoh-err sys a b 1.0 l) 1.0e-12) "swing247 8-state ZOH c2d dt=1.0 matches augmented expm"))))
+
+;; Executes all R79/R81/R83/R85/R86/R88/R104/R410/R635/R821/Swing164/Swing183/Swing209/Swing227/Swing247 control regressions across native modes and AArch64.
 (def main () -> str
   (test-psd-and-riccati-indef)
   (test-r84-l1-psd-monotonicity)
@@ -957,4 +1022,5 @@
   (test-swing209-dare-schur-cancel)
   (test-swing227-subnormal-r)
   (test-swing227-sda8-inplace-scale-regress)
+  (test-swing247-batched-bode-zoh8)
   "CONTROL_R79_REGRESS_OK")

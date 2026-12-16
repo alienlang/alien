@@ -831,52 +831,12 @@ export function xaAirLUniqFreshBase(bn: unknown, argc: unknown): unknown {
  * diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
  */
 export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
-  if (((argc === 8n) && al_equal(bn, "f32-vec-dot-batch"))) {
-    return 7n;
-  } else if (((argc === 9n) && al_equal(bn, "ext-bytes-f32-dot-batch"))) {
-    return 8n;
-  } else if (((argc === 4n) && al_equal(bn, "ext-bytes-f32-beam-search"))) {
-    return 3n;
-  } else if (((argc === 9n) && al_equal(bn, "u8-vec-png-unfilter-row"))) {
-    return 2n;
-  } else if ((((argc === 8n) && al_equal(bn, "u8-vec-byte-op")) ||
-    ((argc === 6n) && (al_equal(bn, "i32-vec-vp8l-xform") || al_equal(bn, "u8-vec-vp8-lpf"))) ||
-    ((argc === 5n) && al_equal(bn, "i32-vec-simd-batch")))) {
-    return 1n;
-  } else if ((((argc === 8n) &&
-      (al_equal(bn, "u8-vec-blit-2d") ||
-        al_equal(bn, "u8-vec-macc-u8") ||
-        al_equal(bn, "u8-vec-resample-h") ||
-        al_equal(bn, "u8-vec-resample-v16") ||
-        al_equal(bn, "secret-slot-quic-1rtt-seal-into"))) ||
-    ((argc === 7n) &&
-      (al_equal(bn, "u8-vec-deinterleave") ||
-        al_equal(bn, "u8-vec-interleave") ||
-        al_equal(bn, "secret-slot-aead-seal-into") ||
-        al_equal(bn, "secret-slot-aead-open-into") ||
-        al_equal(bn, "secret-slot-quic-1rtt-open-into") ||
-        al_equal(bn, "i32-vec-argon2-fill-block") ||
-        al_equal(bn, "i64-vec-jpeg-fdct8x8"))) ||
-    ((argc === 6n) && (al_equal(bn, "u8-vec-lut256") || al_equal(bn, "u8-vec-swizzle4"))) ||
-    ((argc === 5n) &&
-      (al_equal(bn, "u8-vec-copy") ||
-        al_equal(bn, "i32-vec-jpeg-idct8x8") ||
-        al_equal(bn, "i32-vec-cms3-add"))))) {
-    return 0n;
-  } else if (((argc === 7n) && al_equal(bn, "f32-vec-dot-rows"))) {
-    return 6n;
-  } else if (((argc === 6n) && (al_equal(bn, "u8-vec-hamming-rows") || al_equal(bn, "u8-vec-adc-rows")))) {
-    return 5n;
-  } else if ((((argc === 4n) && al_equal(bn, "f64-beam-reset")) ||
-    ((argc === 7n) && al_equal(bn, "f64-beam-merge")) ||
-    ((argc === 2n) && al_equal(bn, "f64-beam-pop")) ||
-    ((argc === 3n) && al_equal(bn, "f64-beam-sort")) ||
-    ((argc === 10n) && al_equal(bn, "f32-vec-rng-select")) ||
-    ((argc === 10n) && al_equal(bn, "f32-beam-step")) ||
-    ((argc === 10n) && al_equal(bn, "f32-beam-search")) ||
-    ((argc === 4n) &&
-      (al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul") || al_equal(bn, "i64-vec-ecc"))))) {
-    return 0n;
+  const code = xaKvUint(
+    bn,
+    " f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 "
+  );
+  if (((code >= 0n) && (argc === (code >> 4n)))) {
+    return (code & 15n);
   } else {
     return -1n;
   }

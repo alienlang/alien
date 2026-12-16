@@ -2409,49 +2409,12 @@ fun xaAirOptHInlineDataOkP(args: Any?, dataKinds: Any?): Any? {
 // closures. Added so small `!ffi` helpers (streaming parsers, scanners) that call just one of these
 // leaves can be inlined at AIR-H, letting GVN eliminate repeated `rdi` / `sandbox` checks across calls.
 fun xaAirOptHInlineLeafRtP(rtName: Any?): Any? {
-    if (!stringp(rtName)) {
-        return null
-    } else {
-        return (rtName == "rt_ffi_find_json_special" ||
-            rtName == "rt_ffi_skip_json_ws" ||
-            rtName == "rt_ffi_span_eq" ||
-            rtName == "rt_ffi_memeq" ||
-            rtName == "rt_ffi_copy_at" ||
-            rtName == "rt_ffi_memcpy" ||
-            rtName == "rt_ffi_memset" ||
-            rtName == "rt_ffi_read_u8" ||
-            rtName == "rt_ffi_write_u8" ||
-            rtName == "rt_ffi_read_i64_fx" ||
-            rtName == "rt_ffi_read_i32" ||
-            rtName == "rt_ffi_read_u32" ||
-            rtName == "rt_ffi_write_i32" ||
-            rtName == "rt_ffi_read_u32_be" ||
-            rtName == "rt_ffi_write_u32_be" ||
-            rtName == "rt_ffi_read_u64_be" ||
-            rtName == "rt_ffi_write_u64_be" ||
-            rtName == "rt_ffi_write_i64" ||
-            rtName == "rt_ffi_read_f64" ||
-            rtName == "rt_ffi_write_f64" ||
-            rtName == "rt_ffi_read_f32" ||
-            rtName == "rt_ffi_write_f32" ||
-            rtName == "rt_ffi_f64_dot_ptr" ||
-            rtName == "rt_ffi_scan_copy_json_str" ||
-            rtName == "rt_ffi_parse_i64_to" ||
-            rtName == "rt_ffi_read_leb128_to" ||
-            rtName == "rt_ffi_read_zigzag_to" ||
-            rtName == "rt_ffi_read_zigzag_array" ||
-            rtName == "rt_ffi_parse_f64_to" ||
-            rtName == "rt_ffi_write_leb128" ||
-            rtName == "rt_ffi_write_zigzag" ||
-            rtName == "rt_ffi_write_zigzag_from" ||
-            rtName == "rt_ffi_write_zigzag_array" ||
-            rtName == "rt_ffi_write_bytes" ||
-            rtName == "rt_ffi_write_i64_dec" ||
-            rtName == "rt_ffi_crc32c" ||
-            rtName == "rt_ffi_xxh64" ||
-            rtName == "rt_ffi_find_byte" ||
-            rtName == "rt_ffi_write_i32_vec")
-    }
+    return (stringp(rtName) &&
+        (stringEqAt(rtName, 0L, "rt_ffi_")) != null &&
+        (xaSetHas(
+            rtName,
+            " rt_ffi_find_json_special rt_ffi_skip_json_ws rt_ffi_span_eq rt_ffi_memeq rt_ffi_copy_at rt_ffi_memcpy rt_ffi_memset rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64_fx rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_write_i64 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_f64_dot_ptr rt_ffi_scan_copy_json_str rt_ffi_parse_i64_to rt_ffi_read_leb128_to rt_ffi_read_zigzag_to rt_ffi_read_zigzag_array rt_ffi_parse_f64_to rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_zigzag_from rt_ffi_write_zigzag_array rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec "
+        )) != null)
 }
 
 // True when a direct `call`/`call.u` inside a candidate acyclic callee is safe to clone during AIR-H inlining.

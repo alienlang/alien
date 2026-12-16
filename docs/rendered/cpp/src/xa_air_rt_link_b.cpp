@@ -513,44 +513,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Allowlist of user runtime calls proven not to allocate compound values or need generic formatting/symbol interning.
 // local
 [[nodiscard]] AlVal xa_air_rt_cli_min_u_ref_ok_p(auto nm) {
-  return ((!al_is_str(nm)) ||
-    al_equal(nm, "rt_b_print_str") ||
-    al_equal(nm, "rt_b_print_err_str") ||
-    al_equal(nm, "rt_b_write_stdout") ||
-    al_equal(nm, "rt_b_null") ||
-    al_equal(nm, "rt_b_not") ||
-    al_equal(nm, "rt_b_eq") ||
-    al_equal(nm, "rt_div_zero") ||
-    al_equal(nm, "rt_prim_oob") ||
-    al_equal(nm, "rt_sb_stack_err") ||
-    al_equal(nm, "rt_err_type") ||
-    al_equal(nm, "rt_err_i64_val") ||
-    al_equal(nm, "rt_err_not_num") ||
-    al_equal(nm, "rt_err_pair") ||
-    al_equal(nm, "rt_err_arity") ||
-    al_equal(nm, "rt_err_notfn") ||
-    al_equal(nm, "rt_b_fx_add") ||
-    al_equal(nm, "rt_b_fx_sub") ||
-    al_equal(nm, "rt_b_fx_mul") ||
-    al_equal(nm, "rt_b_fx_div") ||
-    al_equal(nm, "rt_b_fx_mod") ||
-    al_equal(nm, "rt_b_fx_lt") ||
-    al_equal(nm, "rt_b_fx_gt") ||
-    al_equal(nm, "rt_b_fx_le") ||
-    al_equal(nm, "rt_b_fx_ge") ||
-    al_equal(nm, "rt_b_fx_eq") ||
-    al_equal(nm, "rt_b_fxand") ||
-    al_equal(nm, "rt_b_fxor") ||
-    al_equal(nm, "rt_b_fxxor") ||
-    al_equal(nm, "rt_b_fxshl") ||
-    al_equal(nm, "rt_b_fxshr") ||
-    al_equal(nm, "rt_b_string_length") ||
-    al_equal(nm, "rt_b_char_code_at") ||
-    al_equal(nm, "rt_b_string_eq_at") ||
-    al_equal(nm, "rt_b_str_eq") ||
-    al_equal(nm, "rt_b_string_find") ||
-    al_equal(nm, "rt_write_all") ||
-    al_equal(nm, "rt_write_cstr"));
+  return al_or(
+    (!al_is_str(nm)),
+    [&]() -> AlVal {
+      return xa_set_has(
+        nm,
+        " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
+      );
+    }
+  );
 }
 
 /// True when every symbol in `u-refs` belongs to the minimal custom-CLI allowlist.
