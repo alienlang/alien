@@ -288,81 +288,94 @@
   ;; 4x4 subblock intra prediction (all 10 modes in libwebp enum order 0..9)
   ;; ---------------------------------------------------------------------------
 
-  ;; Inline 4x4 subblock writer using 4 u32 stores (zero 19-arg function call / stack spills).
-  (defmacro put4x4! (pl off st
-                     r00 r01 r02 r03
-                     r10 r11 r12 r13
-                     r20 r21 r22 r23
-                     r30 r31 r32 r33)
-    `(let* ((o0# ,off)
-            (s# ,st)
-            (o1# (fx+ o0# s#))
-            (o2# (fx+ o1# s#))
-            (o3# (fx+ o2# s#))
-            ((p0# !u8-vec) (u8-vec-set-u32 ,pl o0# (pack4-inl ,r00 ,r01 ,r02 ,r03)))
-            ((p1# !u8-vec) (u8-vec-set-u32 p0# o1# (pack4-inl ,r10 ,r11 ,r12 ,r13)))
-            ((p2# !u8-vec) (u8-vec-set-u32 p1# o2# (pack4-inl ,r20 ,r21 ,r22 ,r23))))
-       (u8-vec-set-u32 p2# o3# (pack4-inl ,r30 ,r31 ,r32 ,r33))))
+  ;; Writes 4 packed little-endian u32 rows into a 4x4 subblock at pl[off..] with row stride st.
+  (def- put4-w! ((pl !u8-vec) (off i64) (st i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !u8-vec
+    (let* ((o1 (fx+ off st))
+           (o2 (fx+ o1 st))
+           ((p0 !u8-vec) (u8-vec-set-u32 pl off w0))
+           ((p1 !u8-vec) (u8-vec-set-u32 p0 o1 w1))
+           ((p2 !u8-vec) (u8-vec-set-u32 p1 o2 w2)))
+      (u8-vec-set-u32 p2 (fx+ o2 st) w3)))
 
-  ;; B_RD_PRED (4): diagonal down-right 4x4 prediction.
-  (def- pred-4x4-rd! ((pl !u8-vec) (off i64) (st i64)
-                      (x i64) (a i64) (b i64) (c i64) (d i64)
-                      (i i64) (j i64) (k i64) (l i64)) -> !u8-vec
-    (let ((d0 (avg3-inl j k l)) (d1 (avg3-inl i j k)) (d2 (avg3-inl x i j)) (d3 (avg3-inl a x i))
-          (d4 (avg3-inl b a x)) (d5 (avg3-inl c b a)) (d6 (avg3-inl d c b)))
-      (put4x4! pl off st d3 d4 d5 d6 d2 d3 d4 d5 d1 d2 d3 d4 d0 d1 d2 d3)))
+  ;; Packs 4 bytes into a little-endian u32 word.
+  (def- pack4-b ((v0 i64) (v1 i64) (v2 i64) (v3 i64)) -> i64
+    (pack4-inl v0 v1 v2 v3))
+
+  ;; Packs 4 consecutive 2-tap averages avg2(p0,p1)..avg2(p3,p4) into a little-endian u32 word.
+  (def- pack4-avg2 ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64)) -> i64
+    (pack4-inl (avg2-inl p0 p1) (avg2-inl p1 p2) (avg2-inl p2 p3) (avg2-inl p3 p4)))
+
+  ;; Packs 4 consecutive 3-tap averages avg3(p0,p1,p2)..avg3(p3,p4,p5) into a little-endian u32 word.
+  (def- pack4-avg3 ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64)) -> i64
+    (pack4-inl (avg3-inl p0 p1 p2) (avg3-inl p1 p2 p3) (avg3-inl p2 p3 p4) (avg3-inl p3 p4 p5)))
+
+  ;; Computes one 4-pixel TrueMotion row pack4(clamp(a+bias), clamp(b+bias), clamp(c+bias), clamp(d+bias)).
+  (def- tm-row4 ((a i64) (b i64) (c i64) (d i64) (bias i64)) -> i64
+    (pack4-inl (u8-inl (fx+ a bias)) (u8-inl (fx+ b bias))
+               (u8-inl (fx+ c bias)) (u8-inl (fx+ d bias))))
+
+  ;; Loads packed above-right 4 bytes (e | f<<8 | g<<16 | h<<24) for 4x4 modes 2, 6, 7.
+  (def- load-ar4 ((pl &u8-vec) (off i64) (st i64) (top-off i64) (has-top bool)
+                  (mb-x i64) (mb-y i64) (mb-w i64) (sub-x i64) (sub-y i64)) -> i64
+    (let ((ar-ok (if (fx< sub-x 3) has-top (fx> mb-y 0))))
+      (cond
+        ((not ar-ok) 2139062143)
+        ((fx< sub-x 3) (u8-vec-u32-at pl (fx+ top-off 4)))
+        (t (let ((ar-row (fx- (fx- off (fx* (fxshl sub-y 2) st)) st)))
+             (if (fx< (fx+ mb-x 1) mb-w)
+               (u8-vec-u32-at pl (fx+ ar-row 4))
+               (fx* (u8-vec-ref pl (fx+ ar-row 3)) 16843009)))))))
+
+  ;; Shared diagonal 4x4 predictor for B_LD_PRED (rev=nil) and B_RD_PRED (rev=t) over 9 ordered border pixels.
+  (def- pred-4x4-diag! ((pl !u8-vec) (off i64) (st i64) (rev bool)
+                        (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64)
+                        (p5 i64) (p6 i64) (p7 i64) (p8 i64)) -> !u8-vec
+    (let* ((w0 (pack4-avg3 p0 p1 p2 p3 p4 p5))
+           (w1 (fxor (fxshr w0 8) (fxshl (avg3-inl p4 p5 p6) 24)))
+           (w2 (fxor (fxshr w1 8) (fxshl (avg3-inl p5 p6 p7) 24)))
+           (w3 (fxor (fxshr w2 8) (fxshl (avg3-inl p6 p7 p8) 24))))
+      (if rev
+        (put4-w! pl off st w3 w2 w1 w0)
+        (put4-w! pl off st w0 w1 w2 w3))))
 
   ;; B_VR_PRED (5): vertical-right 4x4 prediction.
   (def- pred-4x4-vr! ((pl !u8-vec) (off i64) (st i64)
                       (x i64) (a i64) (b i64) (c i64) (d i64)
                       (i i64) (j i64) (k i64)) -> !u8-vec
-    (let ((v0 (avg2-inl x a)) (v1 (avg2-inl a b)) (v2 (avg2-inl b c)) (v3 (avg2-inl c d))
-          (w0 (avg3-inl i x a)) (w1 (avg3-inl x a b)) (w2 (avg3-inl a b c)) (w3 (avg3-inl b c d)))
-      (put4x4! pl off st v0 v1 v2 v3 w0 w1 w2 w3 (avg3-inl j i x) v0 v1 v2 (avg3-inl k j i) w0 w1 w2)))
-
-  ;; B_LD_PRED (6): diagonal down-left 4x4 prediction.
-  (def- pred-4x4-ld! ((pl !u8-vec) (off i64) (st i64)
-                      (a i64) (b i64) (c i64) (d i64)
-                      (e i64) (f i64) (g i64) (h i64)) -> !u8-vec
-    (let ((d0 (avg3-inl a b c)) (d1 (avg3-inl b c d)) (d2 (avg3-inl c d e)) (d3 (avg3-inl d e f))
-          (d4 (avg3-inl e f g)) (d5 (avg3-inl f g h)) (d6 (avg3-inl g h h)))
-      (put4x4! pl off st d0 d1 d2 d3 d1 d2 d3 d4 d2 d3 d4 d5 d3 d4 d5 d6)))
+    (let ((w0 (pack4-avg2 x a b c d))
+          (w1 (pack4-avg3 i x a b c d)))
+      (put4-w! pl off st w0 w1
+               (fxor (avg3-inl j i x) (fxshl (fxand w0 16777215) 8))
+               (fxor (avg3-inl k j i) (fxshl (fxand w1 16777215) 8)))))
 
   ;; B_VL_PRED (7): vertical-left 4x4 prediction.
   (def- pred-4x4-vl! ((pl !u8-vec) (off i64) (st i64)
                       (a i64) (b i64) (c i64) (d i64)
                       (e i64) (f i64) (g i64) (h i64)) -> !u8-vec
-    (let ((v1 (avg2-inl b c)) (v2 (avg2-inl c d)) (v3 (avg2-inl d e))
-          (w1 (avg3-inl b c d)) (w2 (avg3-inl c d e)) (w3 (avg3-inl d e f)))
-      (put4x4! pl off st (avg2-inl a b) v1 v2 v3 (avg3-inl a b c) w1 w2 w3
-               v1 v2 v3 (avg3-inl e f g) w1 w2 w3 (avg3-inl f g h))))
+    (let ((w0 (pack4-avg2 a b c d e))
+          (w1 (pack4-avg3 a b c d e f)))
+      (put4-w! pl off st w0 w1
+               (fxor (fxshr w0 8) (fxshl (avg3-inl e f g) 24))
+               (fxor (fxshr w1 8) (fxshl (avg3-inl f g h) 24)))))
 
   ;; B_HD_PRED (8): horizontal-down 4x4 prediction.
   (def- pred-4x4-hd! ((pl !u8-vec) (off i64) (st i64)
                       (x i64) (a i64) (b i64) (c i64)
                       (i i64) (j i64) (k i64) (l i64)) -> !u8-vec
-    (let ((v0 (avg2-inl i x)) (v1 (avg2-inl j i)) (v2 (avg2-inl k j))
-          (w0 (avg3-inl i x a)) (w1 (avg3-inl j i x)) (w2 (avg3-inl k j i)))
-      (put4x4! pl off st v0 w0 (avg3-inl x a b) (avg3-inl a b c) v1 w1 v0 w0
-               v2 w2 v1 w1 (avg2-inl l k) (avg3-inl l k j) v2 w2)))
+    (let* ((w0 (pack4-b (avg2-inl i x) (avg3-inl i x a) (avg3-inl x a b) (avg3-inl a b c)))
+           (w1 (fxor (avg2-inl j i) (fxor (fxshl (avg3-inl j i x) 8) (fxshl (fxand w0 65535) 16))))
+           (w2 (fxor (avg2-inl k j) (fxor (fxshl (avg3-inl k j i) 8) (fxshl (fxand w1 65535) 16))))
+           (w3 (fxor (avg2-inl l k) (fxor (fxshl (avg3-inl l k j) 8) (fxshl (fxand w2 65535) 16)))))
+      (put4-w! pl off st w0 w1 w2 w3)))
 
   ;; B_HU_PRED (9): horizontal-up 4x4 prediction.
   (def- pred-4x4-hu! ((pl !u8-vec) (off i64) (st i64)
                       (i i64) (j i64) (k i64) (l i64)) -> !u8-vec
-    (let ((v1 (avg2-inl j k)) (v2 (avg2-inl k l)) (w1 (avg3-inl j k l)) (w2 (avg3-inl k l l)))
-      (put4x4! pl off st (avg2-inl i j) (avg3-inl i j k) v1 w1 v1 w1 v2 w2 v2 w2 l l l l l l)))
-
-  ;; Inline loader for packed above-right 4 bytes (e | f<<8 | g<<16 | h<<24) for modes 2, 6, 7.
-  (defmacro load-ar4-inl (pl off st top-off has-top mb-x mb-y mb-w sub-x sub-y)
-    `(let ((ar-ok# (if (fx< ,sub-x 3) ,has-top (fx> ,mb-y 0))))
-       (cond
-         ((not ar-ok#) 2139062143)
-         ((fx< ,sub-x 3) (u8-vec-u32-at ,pl (fx+ ,top-off 4)))
-         (t (let ((ar-row# (fx- (fx- ,off (fx* (fxshl ,sub-y 2) ,st)) ,st)))
-              (if (fx< (fx+ ,mb-x 1) ,mb-w)
-                (u8-vec-u32-at ,pl (fx+ ar-row# 4))
-                (let ((v# (u8-vec-ref ,pl (fx+ ar-row# 3))))
-                  (pack4-inl v# v# v# v#))))))))
+    (let* ((w3 (fx* l 16843009))
+           (w2 (fxor (avg2-inl k l) (fxor (fxshl (avg3-inl k l l) 8) (fxshl (fxand w3 65535) 16))))
+           (w1 (fxor (avg2-inl j k) (fxor (fxshl (avg3-inl j k l) 8) (fxshl (fxand w2 65535) 16))))
+           (w0 (fxor (avg2-inl i j) (fxor (fxshl (avg3-inl i j k) 8) (fxshl (fxand w1 65535) 16)))))
+      (put4-w! pl off st w0 w1 w2 w3)))
 
   ;; Dispatches 4x4 subblock intra prediction for modes 0..9 using exact RFC 6386 Section 12.3 borders.
   (def vp8-pred-4x4! ((pl !u8-vec) (off i64) (st i64) (mode i64)
@@ -380,41 +393,24 @@
            (l (if has-left (u8-vec-ref pl (fx+ l0 (fx* 3 st))) 129))
            (x (cond ((and has-top has-left) (u8-vec-ref pl (fx- top-off 1)))
                     (has-top 129)
-                    (t 127))))
+                    (t 127)))
+           (ar (if (or (fx= mode 2) (fx= mode 6) (fx= mode 7))
+                 (load-ar4 pl off st top-off has-top mb-x mb-y mb-w sub-x sub-y)
+                 0))
+           (e (fxand ar 255)) (f (fxand (fxshr ar 8) 255))
+           (g (fxand (fxshr ar 16) 255)) (h (fxshr ar 24)))
       (case mode
-        (0 (let* ((dc (fxshr (fx+ (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ i j) (fx+ k l))) 4) 3))
-                  (dw (pack4-inl dc dc dc dc))
-                  (o1 (fx+ off st)) (o2 (fx+ o1 st)) (o3 (fx+ o2 st))
-                  ((p0 !u8-vec) (u8-vec-set-u32 pl off dw))
-                  ((p1 !u8-vec) (u8-vec-set-u32 p0 o1 dw))
-                  ((p2 !u8-vec) (u8-vec-set-u32 p1 o2 dw)))
-             (u8-vec-set-u32 p2 o3 dw)))
-        (1 (put4x4! pl off st
-                    (u8-inl (fx- (fx+ i a) x)) (u8-inl (fx- (fx+ i b) x))
-                    (u8-inl (fx- (fx+ i c) x)) (u8-inl (fx- (fx+ i d) x))
-                    (u8-inl (fx- (fx+ j a) x)) (u8-inl (fx- (fx+ j b) x))
-                    (u8-inl (fx- (fx+ j c) x)) (u8-inl (fx- (fx+ j d) x))
-                    (u8-inl (fx- (fx+ k a) x)) (u8-inl (fx- (fx+ k b) x))
-                    (u8-inl (fx- (fx+ k c) x)) (u8-inl (fx- (fx+ k d) x))
-                    (u8-inl (fx- (fx+ l a) x)) (u8-inl (fx- (fx+ l b) x))
-                    (u8-inl (fx- (fx+ l c) x)) (u8-inl (fx- (fx+ l d) x))))
-        (2 (let* ((ar (load-ar4-inl pl off st top-off has-top mb-x mb-y mb-w sub-x sub-y))
-                  (e (fxand ar 255))
-                  (vw (pack4-inl (avg3-inl x a b) (avg3-inl a b c) (avg3-inl b c d) (avg3-inl c d e)))
-                  (o1 (fx+ off st)) (o2 (fx+ o1 st)) (o3 (fx+ o2 st))
-                  ((p0 !u8-vec) (u8-vec-set-u32 pl off vw))
-                  ((p1 !u8-vec) (u8-vec-set-u32 p0 o1 vw))
-                  ((p2 !u8-vec) (u8-vec-set-u32 p1 o2 vw)))
-             (u8-vec-set-u32 p2 o3 vw)))
-        (3 (let ((h0 (avg3-inl x i j)) (h1 (avg3-inl i j k)) (h2 (avg3-inl j k l)) (h3 (avg3-inl k l l)))
-             (put4x4! pl off st h0 h0 h0 h0 h1 h1 h1 h1 h2 h2 h2 h2 h3 h3 h3 h3)))
-        (4 (pred-4x4-rd! pl off st x a b c d i j k l))
+        (0 (let ((dw (fx* (fxshr (fx+ (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ i j) (fx+ k l))) 4) 3) 16843009)))
+             (put4-w! pl off st dw dw dw dw)))
+        (1 (put4-w! pl off st (tm-row4 a b c d (fx- i x)) (tm-row4 a b c d (fx- j x))
+                    (tm-row4 a b c d (fx- k x)) (tm-row4 a b c d (fx- l x))))
+        (2 (let ((vw (pack4-avg3 x a b c d e)))
+             (put4-w! pl off st vw vw vw vw)))
+        (3 (put4-w! pl off st (fx* (avg3-inl x i j) 16843009) (fx* (avg3-inl i j k) 16843009)
+                    (fx* (avg3-inl j k l) 16843009) (fx* (avg3-inl k l l) 16843009)))
+        (4 (pred-4x4-diag! pl off st t l k j i x a b c d))
         (5 (pred-4x4-vr! pl off st x a b c d i j k))
-        (6 (let ((ar (load-ar4-inl pl off st top-off has-top mb-x mb-y mb-w sub-x sub-y)))
-             (pred-4x4-ld! pl off st a b c d (fxand ar 255) (fxand (fxshr ar 8) 255)
-                           (fxand (fxshr ar 16) 255) (fxshr ar 24))))
-        (7 (let ((ar (load-ar4-inl pl off st top-off has-top mb-x mb-y mb-w sub-x sub-y)))
-             (pred-4x4-vl! pl off st a b c d (fxand ar 255) (fxand (fxshr ar 8) 255)
-                           (fxand (fxshr ar 16) 255) (fxshr ar 24))))
+        (6 (pred-4x4-diag! pl off st nil a b c d e f g h h))
+        (7 (pred-4x4-vl! pl off st a b c d e f g h))
         (8 (pred-4x4-hd! pl off st x a b c i j k l))
         (else (pred-4x4-hu! pl off st i j k l))))))
