@@ -87,6 +87,7 @@
     (slot-stride i64)
     (accum-v4s (map str bool))
     (use-r15 bool)
+    (kconst-i32 (map str (pair i64 i64)))
     (cse (pair (map str (pair i64 i64)) (pair (map str i64) (map str i64)))))
 
   (type StepCtx StepCtxRec)
@@ -98,7 +99,7 @@
                      (blk-rns (list str)) (delay-idx-map (map str i64))) -> StepCtx
     (make-StepCtxRec prog eval-base loc-base out-base in-wires hist-off hist-hw hist-slot-reg
                      out-slot-base reg-remap out-slot-map blk-rns delay-idx-map (map) t (map) nil (map) (map) (map)
-                     nil 16 (map) nil (cons (map) (cons (map) (map)))))
+                     nil 16 (map) nil (fold/build-kconst-i32-map prog) (cons (map) (cons (map) (map)))))
 
   ;; Rebuild `ctx` replacing its tail state fields.
   (def- ctx-upd ((ctx StepCtx) (vc (map i64 i64)) (pin bool) (dm (map str i64)) (acc bool)
@@ -108,7 +109,8 @@
     (make-StepCtxRec (StepCtxRec-prog ctx) (StepCtxRec-eval-base ctx) (StepCtxRec-loc-base ctx) (StepCtxRec-out-base ctx)
                      (StepCtxRec-in-wires ctx) (StepCtxRec-hist-off ctx) (StepCtxRec-hist-hw ctx) (StepCtxRec-hist-slot-reg ctx)
                      (StepCtxRec-out-slot-base ctx) (StepCtxRec-reg-remap ctx) (StepCtxRec-out-slot-map ctx)
-                     (StepCtxRec-blk-rns ctx) (StepCtxRec-delay-idx-map ctx) vc pin dm acc u32 nn tw ym st av u15 cse))
+                     (StepCtxRec-blk-rns ctx) (StepCtxRec-delay-idx-map ctx) vc pin dm acc u32 nn tw ym st av u15
+                     (StepCtxRec-kconst-i32 ctx) cse))
 
   ;; Return `ctx` updated with pinned `TF32x4` constant map `vc`.
   (def stepctx-with-vconsts ((ctx StepCtx) (vc (map i64 i64))) -> StepCtx
@@ -1286,9 +1288,11 @@
       ((ir/XInsert ty lane a v)
        (if-some (p4 (if (StepCtxRec-ymm-mode ctx) nil (ops/match-pack4-load (ctx-ib ctx) e)))
          (emit-xload b ctx env (ir/TF32x4) (car p4) (cdr p4) dst depth)
-         (let* ((sty (if (fx= lane 4) ty (ir/ty-scalar ty)))
-                (pr (eval-bin-ops b ctx lp env nn wrote a v ty sty depth)))
-           (ops/emit-insert (car pr) ty lane dst (car (cdr pr)) (cdr (cdr pr))))))
+         (if-some (sh (if (StepCtxRec-ymm-mode ctx) nil (fold/try-emit-pack4-shuf b env e dst)))
+           sh
+           (let* ((sty (if (fx= lane 4) ty (ir/ty-scalar ty)))
+                  (pr (eval-bin-ops b ctx lp env nn wrote a v ty sty depth)))
+             (ops/emit-insert (car pr) ty lane dst (car (cdr pr)) (cdr (cdr pr)))))))
       ((ir/XHadd ty a)
        (let* ((ra0 (direct-reg ctx env a))
               (b1 (if (fx>= ra0 0) b (eval-expr-to b ctx lp env nn wrote a (EV-V0) depth)))
@@ -1727,7 +1731,9 @@
         (cons (car rb) (cons (ra/lp-reset-to lp (car (cdr rb))) (cons env (cons (StepCtxRec-init-nn ctx) (cons (cdr (cdr (cdr rb))) pf))))))
       (if-some (bg (if (or (StepCtxRec-ymm-mode ctx) (fx> (len (StepCtxRec-reg-remap ctx)) 0))
                      nil
-                     (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) (StepCtxRec-blk-rns ctx) env vn n body
+                     (gemv/try-emit-gemv-for b (StepCtxRec-prog ctx) (StepCtxRec-blk-rns ctx) env
+                       (StepCtxRec-loc-base ctx) (StepCtxRec-slot-stride ctx) (StepCtxRec-pin-safe32 ctx)
+                       (ra/lp-used-v-mask lp) vn n body
                        (lambda ((bx enc/X64Buf) (ix ir/IExpr) (d i64)) -> enc/X64Buf
                          (eval-iexpr-to bx ctx env ix d 0)))))
         (cons bg (cons lp (cons env (cons (StepCtxRec-init-nn ctx) (cons wrote pf)))))
@@ -1738,7 +1744,7 @@
                        (let* ((b1 (cdr wp))
                               (pkv (car (ra/stmts-peak-regs b1)))
                               (fv (ra/lp-free-vregs-cap lp (stepctx-vcap ctx))))
-                         (if (and (fx>= fv (fx+ pkv 4)) (fx<= (stmts-eval-depth b1 1) 12)) wp nil))
+                         (if (and (fx>= fv pkv) (fx<= (stmts-eval-depth b1 1) 12)) wp nil))
                        nil)
                      nil))
                (use-w8 (not (null w8)))
@@ -1906,7 +1912,10 @@
              (ctx-next
                (match st
                  ((ir/SLet nm ty e)
-                   (let* ((bd (if (equal ty (ir/TI32)) (ops/expr-i32-bounds (ctx-ib ctx) e) nil))
+                   (let* ((bd (if (equal ty (ir/TI32))
+                                (or (ops/expr-i32-bounds (ctx-ib ctx) e)
+                                    (fold/lookup-kconst-i32-bounds (StepCtxRec-kconst-i32 ctx) e))
+                                nil))
                           (fb (if (equal ty (ir/TF32)) (fold/expr-f32-i32-bounds nn e) nil))
                           (nn-u32 (and (not (null bd)) (fx>= (car bd) 0)))
                           (u32n (if nn-u32 (map-put (StepCtxRec-u32-vars ctx) nm t)
