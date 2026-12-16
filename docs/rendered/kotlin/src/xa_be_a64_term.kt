@@ -431,83 +431,14 @@ fun xaBeA64RetguardCode(attrs: Any?): Any? {
     if (a == null) {
         return null
     } else {
-        val k = a.second
-        when {
-            k == "any" -> {
-                return 0L
-            }
-            k == "fix" -> {
-                return 1L
-            }
-            k == "f64" -> {
-                return 2L
-            }
-            (k == "string" || k == "str") -> {
-                return 3L
-            }
-            (k == "symbol" || k == "sym") -> {
-                return 4L
-            }
-            k == "pair" -> {
-                return 5L
-            }
-            k == "list" -> {
-                return 6L
-            }
-            k == "vec" -> {
-                return 7L
-            }
-            k == "map" -> {
-                return 8L
-            }
-            (k == "closure" || k == "clo" || k == "fn") -> {
-                return 9L
-            }
-            k == "slice" -> {
-                return 10L
-            }
-            k == "pid" -> {
-                return 11L
-            }
-            k == "i64-vec" -> {
-                return 12L
-            }
-            k == "f64-vec" -> {
-                return 13L
-            }
-            k == "f32-vec" -> {
-                return 14L
-            }
-            k == "i32-vec" -> {
-                return 15L
-            }
-            k == "u8-vec" -> {
-                return 16L
-            }
-            k == "number" -> {
-                return 17L
-            }
-            k == "bigint" -> {
-                return 18L
-            }
-            k == "future" -> {
-                return 19L
-            }
-            k == "raw-f64-struct" -> {
-                return 20L
-            }
-            k == "raw-i64-struct" -> {
-                return 21L
-            }
-            k == "ext-bytes" -> {
-                return 22L
-            }
-            k == "mut-bytes" -> {
-                return 23L
-            }
-            else -> {
-                return null
-            }
+        val n = xaKvUint(
+            a.second,
+            " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 "
+        )
+        if (n < 0L) {
+            return null
+        } else {
+            return n
         }
     }
 }
@@ -3361,35 +3292,7 @@ fun xaBeA64ChkGpr30P(r: Any?): Any? {
 
 // Validate that a condition code string is a legal ARMv8 condition mnemonic.
 fun xaBeA64ChkCcP(cc: Any?): Any? {
-    return (stringp(cc) &&
-        (cc == "eq" ||
-            cc == "e" ||
-            cc == "ne" ||
-            cc == "cs" ||
-            cc == "hs" ||
-            cc == "ae" ||
-            cc == "cc" ||
-            cc == "lo" ||
-            cc == "b" ||
-            cc == "mi" ||
-            cc == "s" ||
-            cc == "pl" ||
-            cc == "ns" ||
-            cc == "vs" ||
-            cc == "o" ||
-            cc == "vc" ||
-            cc == "no" ||
-            cc == "hi" ||
-            cc == "a" ||
-            cc == "ls" ||
-            cc == "be" ||
-            cc == "ge" ||
-            cc == "lt" ||
-            cc == "l" ||
-            cc == "gt" ||
-            cc == "g" ||
-            cc == "le" ||
-            cc == "al"))
+    return xaSetHas(cc, " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al ")
 }
 
 // Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,

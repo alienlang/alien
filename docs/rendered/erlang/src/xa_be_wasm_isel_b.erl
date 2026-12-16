@@ -3490,32 +3490,10 @@ end, al_cdr(R1));
 
 %% SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 xa_be_wasm_simd_op_p(Op) ->
-    ((Op =:= "v.add") orelse
-        (Op =:= "v.sub") orelse
-        (Op =:= "v.mul") orelse
-        (Op =:= "v.min") orelse
-        (Op =:= "v.max") orelse
-        (Op =:= "v.and") orelse
-        (Op =:= "v.or") orelse
-        (Op =:= "v.xor") orelse
-        (Op =:= "v.cmpeq") orelse
-        (Op =:= "v.cmpgt") orelse
-        (Op =:= "v.fma") orelse
-        (Op =:= "v.umulhs") orelse
-        (Op =:= "v.shr") orelse
-        (Op =:= "v.shl") orelse
-        (Op =:= "v.sdot") orelse
-        (Op =:= "v.broadcast") orelse
-        (Op =:= "v.pack") orelse
-        (Op =:= "v.packh") orelse
-        (Op =:= "v.extract") orelse
-        (Op =:= "v.movemask") orelse
-        (Op =:= "v.widen") orelse
-        (Op =:= "v.reduce") orelse
-        (Op =:= "v.div") orelse
-        (Op =:= "v.sqrt") orelse
-        (Op =:= "v.f16.widen") orelse
-        (Op =:= "v.f16.narrow")).
+    xa_set_has(
+        Op,
+        " v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow "
+    ).
 
 %% Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).
 xa_be_wasm_vop_p(Op) ->

@@ -3274,32 +3274,10 @@ func xaBeWasmEmitVreduce(ins any, fx any, mc any, acc any) any {
 
 // SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
 func xaBeWasmSimdOpP(op any) any {
-	return (alEqual(op, "v.add") ||
-		alEqual(op, "v.sub") ||
-		alEqual(op, "v.mul") ||
-		alEqual(op, "v.min") ||
-		alEqual(op, "v.max") ||
-		alEqual(op, "v.and") ||
-		alEqual(op, "v.or") ||
-		alEqual(op, "v.xor") ||
-		alEqual(op, "v.cmpeq") ||
-		alEqual(op, "v.cmpgt") ||
-		alEqual(op, "v.fma") ||
-		alEqual(op, "v.umulhs") ||
-		alEqual(op, "v.shr") ||
-		alEqual(op, "v.shl") ||
-		alEqual(op, "v.sdot") ||
-		alEqual(op, "v.broadcast") ||
-		alEqual(op, "v.pack") ||
-		alEqual(op, "v.packh") ||
-		alEqual(op, "v.extract") ||
-		alEqual(op, "v.movemask") ||
-		alEqual(op, "v.widen") ||
-		alEqual(op, "v.reduce") ||
-		alEqual(op, "v.div") ||
-		alEqual(op, "v.sqrt") ||
-		alEqual(op, "v.f16.widen") ||
-		alEqual(op, "v.f16.narrow"))
+	return xaSetHas(
+		op,
+		" v.add v.sub v.mul v.min v.max v.and v.or v.xor v.cmpeq v.cmpgt v.fma v.umulhs v.shr v.shl v.sdot v.broadcast v.pack v.packh v.extract v.movemask v.widen v.reduce v.div v.sqrt v.f16.widen v.f16.narrow ",
+	)
 }
 
 // Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).

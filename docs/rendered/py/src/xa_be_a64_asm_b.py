@@ -2902,56 +2902,15 @@ def xa_be_a64_peep_noreturn_trap_p(lbl):
 # Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.
 # local
 def xa_be_a64_peep_rt_arity_mask(lbl):
-    if (not (stringp(lbl) and
+    if (stringp(lbl) and
         (al_len(lbl) >= 7) and
         al_num_eq(al_at(lbl, 0), 114) and
         al_num_eq(al_at(lbl, 1), 116) and
-        al_num_eq(al_at(lbl, 2), 95))):
-        return -1
-    elif al_equal(lbl, "rt_f64_box"):
-        return 0
-    elif (al_equal(lbl, "rt_alloc") or
-        al_equal(lbl, "rt_w1d_vec_writable") or
-        al_equal(lbl, "rt_w1d_in_nursery") or
-        al_equal(lbl, "rt_f64_unbox") or
-        al_equal(lbl, "rt_f64_from_i64_u") or
-        al_equal(lbl, "rt_b_string_length") or
-        al_equal(lbl, "rt_b_vec_len") or
-        al_equal(lbl, "rt_b_i64_vec_len") or
-        al_equal(lbl, "rt_b_f64_vec_len") or
-        al_equal(lbl, "rt_b_f32_vec_len") or
-        al_equal(lbl, "rt_b_i32_vec_len") or
-        al_equal(lbl, "rt_b_u8_vec_len")):
-        return 1
-    elif (al_equal(lbl, "rt_rem_slot") or
-        al_equal(lbl, "rt_add2") or
-        al_equal(lbl, "rt_sub2") or
-        al_equal(lbl, "rt_mul2") or
-        al_equal(lbl, "rt_div2") or
-        al_equal(lbl, "rt_mod2") or
-        al_equal(lbl, "rt_equal_bool") or
-        al_equal(lbl, "rt_b_char_code_at") or
-        al_equal(lbl, "rt_str_append2") or
-        al_equal(lbl, "rt_b_string_ref") or
-        al_equal(lbl, "rt_b_vec_ref") or
-        al_equal(lbl, "rt_b_i64_vec_ref") or
-        al_equal(lbl, "rt_b_f64_vec_ref") or
-        al_equal(lbl, "rt_b_f32_vec_ref") or
-        al_equal(lbl, "rt_b_i32_vec_ref") or
-        al_equal(lbl, "rt_b_u8_vec_ref")):
-        return 3
-    elif (al_equal(lbl, "rt_b_vec_set") or
-        al_equal(lbl, "rt_b_i64_vec_set") or
-        al_equal(lbl, "rt_fbip_i64_vec_set") or
-        al_equal(lbl, "rt_b_f64_vec_set") or
-        al_equal(lbl, "rt_fbip_f64_vec_set") or
-        al_equal(lbl, "rt_b_f32_vec_set") or
-        al_equal(lbl, "rt_fbip_f32_vec_set") or
-        al_equal(lbl, "rt_b_i32_vec_set") or
-        al_equal(lbl, "rt_fbip_i32_vec_set") or
-        al_equal(lbl, "rt_b_u8_vec_set") or
-        al_equal(lbl, "rt_fbip_u8_vec_set")):
-        return 7
+        al_num_eq(al_at(lbl, 2), 95)):
+        return xa_kv_uint(
+            lbl,
+            " rt_f64_box:0 rt_alloc:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_b_string_length:1 rt_b_vec_len:1 rt_b_i64_vec_len:1 rt_b_f64_vec_len:1 rt_b_f32_vec_len:1 rt_b_i32_vec_len:1 rt_b_u8_vec_len:1 rt_rem_slot:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_equal_bool:3 rt_b_char_code_at:3 rt_str_append2:3 rt_b_string_ref:3 rt_b_vec_ref:3 rt_b_i64_vec_ref:3 rt_b_f64_vec_ref:3 rt_b_f32_vec_ref:3 rt_b_i32_vec_ref:3 rt_b_u8_vec_ref:3 rt_b_vec_set:7 rt_b_i64_vec_set:7 rt_fbip_i64_vec_set:7 rt_b_f64_vec_set:7 rt_fbip_f64_vec_set:7 rt_b_f32_vec_set:7 rt_fbip_f32_vec_set:7 rt_b_i32_vec_set:7 rt_fbip_i32_vec_set:7 rt_b_u8_vec_set:7 rt_fbip_u8_vec_set:7 "
+        )
     else:
         return -1
 

@@ -1025,57 +1025,14 @@ inline std::string al_string_downcase(std::string s) {
   if (al_is_null(a)) {
     return nullptr;
   } else {
-    const auto k = al_tail(a);
-    if (al_equal(k, "any")) {
-      return int64_t{0};
-    } else if (al_equal(k, "fix")) {
-      return int64_t{1};
-    } else if (al_equal(k, "f64")) {
-      return int64_t{2};
-    } else if (al_equal(k, "string") || al_equal(k, "str")) {
-      return int64_t{3};
-    } else if (al_equal(k, "symbol") || al_equal(k, "sym")) {
-      return int64_t{4};
-    } else if (al_equal(k, "pair")) {
-      return int64_t{5};
-    } else if (al_equal(k, "list")) {
-      return int64_t{6};
-    } else if (al_equal(k, "vec")) {
-      return int64_t{7};
-    } else if (al_equal(k, "map")) {
-      return int64_t{8};
-    } else if (al_equal(k, "closure") || al_equal(k, "clo") || al_equal(k, "fn")) {
-      return int64_t{9};
-    } else if (al_equal(k, "slice")) {
-      return int64_t{10};
-    } else if (al_equal(k, "pid")) {
-      return int64_t{11};
-    } else if (al_equal(k, "i64-vec")) {
-      return int64_t{12};
-    } else if (al_equal(k, "f64-vec")) {
-      return int64_t{13};
-    } else if (al_equal(k, "f32-vec")) {
-      return int64_t{14};
-    } else if (al_equal(k, "i32-vec")) {
-      return int64_t{15};
-    } else if (al_equal(k, "u8-vec")) {
-      return int64_t{16};
-    } else if (al_equal(k, "number")) {
-      return int64_t{17};
-    } else if (al_equal(k, "bigint")) {
-      return int64_t{18};
-    } else if (al_equal(k, "future")) {
-      return int64_t{19};
-    } else if (al_equal(k, "raw-f64-struct")) {
-      return int64_t{20};
-    } else if (al_equal(k, "raw-i64-struct")) {
-      return int64_t{21};
-    } else if (al_equal(k, "ext-bytes")) {
-      return int64_t{22};
-    } else if (al_equal(k, "mut-bytes")) {
-      return int64_t{23};
-    } else {
+    const auto n = xa_kv_uint(
+      al_tail(a),
+      " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 "
+    );
+    if (n < int64_t{0}) {
       return nullptr;
+    } else {
+      return n;
     }
   }
 }
@@ -4419,35 +4376,10 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Validate that a condition code string is a legal ARMv8 condition mnemonic.
 [[nodiscard]] AlVal xa_be_a64_chk_cc_p(auto cc) {
-  return (al_is_str(cc) &&
-    (al_equal(cc, "eq") ||
-      al_equal(cc, "e") ||
-      al_equal(cc, "ne") ||
-      al_equal(cc, "cs") ||
-      al_equal(cc, "hs") ||
-      al_equal(cc, "ae") ||
-      al_equal(cc, "cc") ||
-      al_equal(cc, "lo") ||
-      al_equal(cc, "b") ||
-      al_equal(cc, "mi") ||
-      al_equal(cc, "s") ||
-      al_equal(cc, "pl") ||
-      al_equal(cc, "ns") ||
-      al_equal(cc, "vs") ||
-      al_equal(cc, "o") ||
-      al_equal(cc, "vc") ||
-      al_equal(cc, "no") ||
-      al_equal(cc, "hi") ||
-      al_equal(cc, "a") ||
-      al_equal(cc, "ls") ||
-      al_equal(cc, "be") ||
-      al_equal(cc, "ge") ||
-      al_equal(cc, "lt") ||
-      al_equal(cc, "l") ||
-      al_equal(cc, "gt") ||
-      al_equal(cc, "g") ||
-      al_equal(cc, "le") ||
-      al_equal(cc, "al")));
+  return xa_set_has(
+    cc,
+    " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al "
+  );
 }
 
 /// Validate one emitted AArch64 IR instruction's mnemonic, register ranges, immediate widths,

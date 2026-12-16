@@ -681,94 +681,30 @@ pub fn xa_be_a64_peep_sibling_tco(ir: Val, fr: Val, has_fp_get_p: Val, sv_m: Val
 
 /// Identify cold slow-path runtime helpers eligible for cold-call frameless hot-path shrink-wrapping.
 pub fn xa_be_a64_ccsw_cold_callee_p(lbl: Val) -> Val {
-    (
-        stringp(lbl) &&
-        (
-            (lbl.len() >= 6) &&
-            (
-                (al_at(lbl, 0) == 114) &&
-                (
-                    (al_at(lbl, 1) == 116) &&
-                    (
-                        (al_at(lbl, 2) == 95) &&
-                        (
-                            (lbl == "rt_b_char_code_at") ||
-                            (
-                                (lbl == "rt_b_vec_ref") ||
-                                (
-                                    (lbl == "rt_b_string_ref") ||
-                                    (
-                                        (lbl == "rt_alloc") ||
-                                        (
-                                            (lbl == "rt_alloc_slow") ||
-                                            (
-                                                (lbl == "rt_alloc_big") ||
-                                                (
-                                                    (lbl == "rt_add2") ||
-                                                    (
-                                                        (lbl == "rt_sub2") ||
-                                                        (
-                                                            (lbl == "rt_mul2") ||
-                                                            (
-                                                                (lbl == "rt_div2") ||
-                                                                (
-                                                                    (lbl == "rt_add2_fold") ||
-                                                                    (
-                                                                        (lbl == "rt_sub2_fold") ||
-                                                                        (
-                                                                            (lbl == "rt_mul2_fold") ||
-                                                                            (
-                                                                                (lbl == "rt_mod2") ||
-                                                                                (
-                                                                                    (lbl == "rt_neg") ||
-                                                                                    (
-                                                                                        (lbl == "rt_cmp") ||
-                                                                                        (
-                                                                                            (lbl == "rt_b_lt") ||
-                                                                                            (
-                                                                                                (lbl == "rt_b_gt") ||
-                                                                                                (
-                                                                                                    (lbl == "rt_b_le") ||
-                                                                                                    (
-                                                                                                        (lbl == "rt_b_ge") ||
-                                                                                                        (
-                                                                                                            (lbl == "rt_b_num_eq") ||
-                                                                                                            (
-                                                                                                                (lbl == "rt_b_at") ||
-                                                                                                                (
-                                                                                                                    (lbl == "rt_rem_slot") ||
-                                                                                                                    (
-                                                                                                                        (lbl == "rt_b_bytes_skip_ws") ||
-                                                                                                                        ((lbl == "rt_b_bytes_scan_atom") || ((lbl == "rt_b_bytes_find_byte") || (lbl == "rt_b_error")))
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            )
-                                                                                                        )
-                                                                                                    )
-                                                                                                )
-                                                                                            )
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+    if stringp(lbl) {
+        if (lbl.len() >= 6) {
+            if (al_at(lbl, 0) == 114) {
+                if (al_at(lbl, 1) == 116) {
+                    if (al_at(lbl, 2) == 95) {
+                        xa_set_has(
+                            lbl,
+                            " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error "
                         )
-                    )
-                )
-            )
-        )
-    )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// True if `ins` reads NZCV flags (delegates to shared `xa-be-a64-peep-flag-reader-p`).

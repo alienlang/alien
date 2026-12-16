@@ -209,38 +209,12 @@ def xa_be_a64_vec_to_list(v):
 
 # Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15.
 def xa_be_a64_cc_code(cc):
-    if (al_equal(cc, "eq") or al_equal(cc, "e")):
-        return 0
-    elif al_equal(cc, "ne"):
-        return 1
-    elif (al_equal(cc, "cs") or al_equal(cc, "hs") or al_equal(cc, "ae")):
-        return 2
-    elif (al_equal(cc, "cc") or al_equal(cc, "lo") or al_equal(cc, "b")):
-        return 3
-    elif (al_equal(cc, "mi") or al_equal(cc, "s")):
-        return 4
-    elif (al_equal(cc, "pl") or al_equal(cc, "ns")):
-        return 5
-    elif (al_equal(cc, "vs") or al_equal(cc, "o")):
-        return 6
-    elif (al_equal(cc, "vc") or al_equal(cc, "no")):
-        return 7
-    elif (al_equal(cc, "hi") or al_equal(cc, "a")):
-        return 8
-    elif (al_equal(cc, "ls") or al_equal(cc, "be")):
-        return 9
-    elif al_equal(cc, "ge"):
-        return 10
-    elif (al_equal(cc, "lt") or al_equal(cc, "l")):
-        return 11
-    elif (al_equal(cc, "gt") or al_equal(cc, "g")):
-        return 12
-    elif al_equal(cc, "le"):
-        return 13
-    elif al_equal(cc, "al"):
-        return 14
-    elif al_equal(cc, "nv"):
-        return 15
+    n = xa_kv_uint(
+        cc,
+        " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 "
+    )
+    if (n >= 0):
+        return n
     elif numberp(cc):
         return (cc & 15)
     else:

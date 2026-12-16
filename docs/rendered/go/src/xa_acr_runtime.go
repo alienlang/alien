@@ -833,6 +833,7 @@ func xaAcrX64ClearIr() any {
 			xaAcrX64ZeroQwords(63392, 4),
 			xaAcrX64ZeroQwords(65472, 8),
 			xaAcrX64ZeroQwords(69632, 21),
+			xaAcrX64ZeroQwords(69968, 4),
 			xaAcrX64ZeroQwords(122880, 16),
 			ret(),
 		),

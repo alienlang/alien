@@ -771,6 +771,7 @@ private fun xaAcrX64ClearIr(): Any? {
             xaAcrX64ZeroQwords(63392L, 4L),
             xaAcrX64ZeroQwords(65472L, 8L),
             xaAcrX64ZeroQwords(69632L, 21L),
+            xaAcrX64ZeroQwords(69968L, 4L),
             xaAcrX64ZeroQwords(122880L, 16L),
             ret()
         )

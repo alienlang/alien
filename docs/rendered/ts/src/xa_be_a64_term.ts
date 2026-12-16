@@ -431,57 +431,14 @@ export function xaBeA64RetguardCode(attrs: unknown): unknown {
   if ((a === null)) {
     return null;
   } else {
-    const k = tail(a);
-    if (al_equal(k, "any")) {
-      return 0n;
-    } else if (al_equal(k, "fix")) {
-      return 1n;
-    } else if (al_equal(k, "f64")) {
-      return 2n;
-    } else if ((al_equal(k, "string") || al_equal(k, "str"))) {
-      return 3n;
-    } else if ((al_equal(k, "symbol") || al_equal(k, "sym"))) {
-      return 4n;
-    } else if (al_equal(k, "pair")) {
-      return 5n;
-    } else if (al_equal(k, "list")) {
-      return 6n;
-    } else if (al_equal(k, "vec")) {
-      return 7n;
-    } else if (al_equal(k, "map")) {
-      return 8n;
-    } else if ((al_equal(k, "closure") || al_equal(k, "clo") || al_equal(k, "fn"))) {
-      return 9n;
-    } else if (al_equal(k, "slice")) {
-      return 10n;
-    } else if (al_equal(k, "pid")) {
-      return 11n;
-    } else if (al_equal(k, "i64-vec")) {
-      return 12n;
-    } else if (al_equal(k, "f64-vec")) {
-      return 13n;
-    } else if (al_equal(k, "f32-vec")) {
-      return 14n;
-    } else if (al_equal(k, "i32-vec")) {
-      return 15n;
-    } else if (al_equal(k, "u8-vec")) {
-      return 16n;
-    } else if (al_equal(k, "number")) {
-      return 17n;
-    } else if (al_equal(k, "bigint")) {
-      return 18n;
-    } else if (al_equal(k, "future")) {
-      return 19n;
-    } else if (al_equal(k, "raw-f64-struct")) {
-      return 20n;
-    } else if (al_equal(k, "raw-i64-struct")) {
-      return 21n;
-    } else if (al_equal(k, "ext-bytes")) {
-      return 22n;
-    } else if (al_equal(k, "mut-bytes")) {
-      return 23n;
-    } else {
+    const n = xaKvUint(
+      tail(a),
+      " any:0 fix:1 f64:2 string:3 str:3 symbol:4 sym:4 pair:5 list:6 vec:7 map:8 closure:9 clo:9 fn:9 slice:10 pid:11 i64-vec:12 f64-vec:13 f32-vec:14 i32-vec:15 u8-vec:16 number:17 bigint:18 future:19 raw-f64-struct:20 raw-i64-struct:21 ext-bytes:22 mut-bytes:23 "
+    );
+    if ((n < 0n)) {
       return null;
+    } else {
+      return n;
     }
   }
 }
@@ -3098,82 +3055,7 @@ export function xaBeA64ChkGpr30P(r: unknown): unknown {
 
 /** Validate that a condition code string is a legal ARMv8 condition mnemonic. */
 export function xaBeA64ChkCcP(cc: unknown): unknown {
-  return (
-    stringp(cc) &&
-    (
-      al_equal(cc, "eq") ||
-      (
-        al_equal(cc, "e") ||
-        (
-          al_equal(cc, "ne") ||
-          (
-            al_equal(cc, "cs") ||
-            (
-              al_equal(cc, "hs") ||
-              (
-                al_equal(cc, "ae") ||
-                (
-                  al_equal(cc, "cc") ||
-                  (
-                    al_equal(cc, "lo") ||
-                    (
-                      al_equal(cc, "b") ||
-                      (
-                        al_equal(cc, "mi") ||
-                        (
-                          al_equal(cc, "s") ||
-                          (
-                            al_equal(cc, "pl") ||
-                            (
-                              al_equal(cc, "ns") ||
-                              (
-                                al_equal(cc, "vs") ||
-                                (
-                                  al_equal(cc, "o") ||
-                                  (
-                                    al_equal(cc, "vc") ||
-                                    (
-                                      al_equal(cc, "no") ||
-                                      (
-                                        al_equal(cc, "hi") ||
-                                        (
-                                          al_equal(cc, "a") ||
-                                          (
-                                            al_equal(cc, "ls") ||
-                                            (
-                                              al_equal(cc, "be") ||
-                                              (
-                                                al_equal(cc, "ge") ||
-                                                (
-                                                  al_equal(cc, "lt") ||
-                                                  (
-                                                    al_equal(cc, "l") ||
-                                                    (al_equal(cc, "gt") || (al_equal(cc, "g") || (al_equal(cc, "le") || al_equal(cc, "al"))))
-                                                  )
-                                                )
-                                              )
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return xaSetHas(cc, " eq e ne cs hs ae cc lo b mi s pl ns vs o vc no hi a ls be ge lt l gt g le al ");
 }
 
 /**

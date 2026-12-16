@@ -218,54 +218,13 @@ fun xaBeA64VecToList(v: Any?): Any? {
 
 // Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15.
 fun xaBeA64CcCode(cc: Any?): Any? {
+    val n = xaKvUint(
+        cc,
+        " eq:0 e:0 ne:1 cs:2 hs:2 ae:2 cc:3 lo:3 b:3 mi:4 s:4 pl:5 ns:5 vs:6 o:6 vc:7 no:7 hi:8 a:8 ls:9 be:9 ge:10 lt:11 l:11 gt:12 g:12 le:13 al:14 nv:15 "
+    )
     when {
-        (cc == "eq" || cc == "e") -> {
-            return 0L
-        }
-        cc == "ne" -> {
-            return 1L
-        }
-        (cc == "cs" || cc == "hs" || cc == "ae") -> {
-            return 2L
-        }
-        (cc == "cc" || cc == "lo" || cc == "b") -> {
-            return 3L
-        }
-        (cc == "mi" || cc == "s") -> {
-            return 4L
-        }
-        (cc == "pl" || cc == "ns") -> {
-            return 5L
-        }
-        (cc == "vs" || cc == "o") -> {
-            return 6L
-        }
-        (cc == "vc" || cc == "no") -> {
-            return 7L
-        }
-        (cc == "hi" || cc == "a") -> {
-            return 8L
-        }
-        (cc == "ls" || cc == "be") -> {
-            return 9L
-        }
-        cc == "ge" -> {
-            return 10L
-        }
-        (cc == "lt" || cc == "l") -> {
-            return 11L
-        }
-        (cc == "gt" || cc == "g") -> {
-            return 12L
-        }
-        cc == "le" -> {
-            return 13L
-        }
-        cc == "al" -> {
-            return 14L
-        }
-        cc == "nv" -> {
-            return 15L
+        n >= 0L -> {
+            return n
         }
         numberp(cc) -> {
             return cc and 15L

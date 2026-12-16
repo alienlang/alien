@@ -2364,65 +2364,84 @@ pub fn xa_air_m4b_rt_data_scalars(acc: Val) -> Val {
 
 /// Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 pub fn xa_air_m4b_rt_data_cstrs(acc: Val) -> Val {
-    let __th_1 = acc;
-    let __th_2 = xa_rt_data_packed_cstr("m4b_str_t_raw", "t", __th_1);
-    let __th_3 = xa_rt_data_packed_cstr("m4b_str_ok_raw", "ok", __th_2);
-    let __th_4 = xa_rt_data_packed_cstr("m4b_str_err_raw", "err", __th_3);
-    let __th_5 = xa_rt_data_packed_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4);
-    let __th_6 = xa_rt_data_packed_cstr(
-        "m4b_msg_init_oom",
-        "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
-        __th_5
-    );
-    let __th_7 = xa_rt_data_packed_cstr("m4b_fl_dashdash", "--", __th_6);
-    let __th_8 = xa_rt_data_packed_cstr("m4b_fl_gcsize", "--gc-size", __th_7);
-    let __th_9 = xa_rt_data_packed_cstr("m4b_fl_gcthresh", "--gc-thresh", __th_8);
-    let __th_10 = xa_rt_data_packed_cstr("m4b_fl_gcs", "-s", __th_9);
-    let __th_11 = xa_rt_data_packed_cstr("m4b_fl_sbworker", "--sandbox-worker", __th_10);
-    let __th_12 = xa_rt_data_packed_cstr("m4b_fl_call", "--call", __th_11);
-    let __th_13 = xa_rt_data_packed_cstr("m4b_fl_arg", "--arg", __th_12);
-    let __th_14 = xa_rt_data_packed_cstr("m4b_fl_intarg", "--int-arg", __th_13);
-    let __th_15 = xa_rt_data_packed_cstr("m4b_fl_args", "--args", __th_14);
-    let __th_16 = xa_rt_data_packed_cstr("m4b_fl_filearg", "--file-arg", __th_15);
-    let __th_17 = xa_rt_data_packed_cstr("m4b_fl_filearg2", "--file-arg2", __th_16);
-    let __th_18 = xa_rt_data_packed_cstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17);
-    let __th_19 = xa_rt_data_packed_cstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18);
-    let __th_20 = xa_rt_data_packed_cstr("m4b_fl_out", "--out", __th_19);
-    let __th_21 = xa_rt_data_packed_cstr("m4b_fl_outelf", "--out-elf", __th_20);
-    let __th_22 = xa_rt_data_packed_cstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21);
-    let __th_23 = xa_rt_data_packed_cstr("m4b_fl_jitaln", "--jit-aln", __th_22);
-    let __th_24 = xa_rt_data_packed_cstr("m4b_fl_bench", "--bench", __th_23);
-    let __th_25 = xa_rt_data_packed_cstr("m4b_fl_gcstats", "--gc-stats", __th_24);
-    let __th_26 = xa_rt_data_packed_cstr("m4b_fl_raw", "--raw", __th_25);
-    let __th_27 = xa_rt_data_packed_cstr("m4b_fl_fmtprog", "--format-program", __th_26);
-    let __th_28 = xa_rt_data_packed_cstr("m4b_fl_profile", "--profile", __th_27);
-    let __th_29 = xa_rt_data_packed_cstr("m4b_fl_profjson", "--profile-json", __th_28);
-    let __th_30 = xa_rt_data_packed_cstr("m4b_fl_compd", "--compile-daemon", __th_29);
-    let __th_31 = xa_rt_data_packed_cstr("m4b_fl_rinit", "--repl-init", __th_30);
-    let __th_32 = xa_rt_data_packed_cstr("m4b_fl_rstep", "--repl-step", __th_31);
-    let __th_33 = xa_rt_data_packed_cstr("m4b_fl_rreply", "--repl-reply", __th_32);
-    let __th_34 = xa_rt_data_packed_cstr("m4b_fl_tsep", "--turn-sep", __th_33);
-    let __th_35 = xa_rt_data_packed_cstr("m4b_fl_sfile", "--script-file", __th_34);
-    let __th_36 = xa_rt_data_packed_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35);
-    let __th_37 = xa_rt_data_packed_cstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", __th_36);
-    let __th_38 = xa_rt_data_packed_cstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", __th_37);
-    let __th_39 = xa_rt_data_packed_cstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", __th_38);
-    let __th_40 = xa_rt_data_packed_cstr("m4b_env_no_sse41", "ALIEN_NO_SSE41=1", __th_39);
-    let __th_41 = xa_rt_data_packed_cstr("m4b_env_no_avx512", "ALIEN_NO_AVX512=1", __th_40);
-    let __th_42 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_41);
-    let __th_43 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_42);
-    let __th_44 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_43);
-    let __th_45 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_44);
-    let __th_46 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_45);
-    let __th_47 = xa_air_m4b_data_tstr("m4b_msg_nl", "\n", __th_46);
-    let __th_48 = xa_air_m4b_data_tstr("m4b_msg_dot", ".", __th_47);
-    let __th_49 = xa_air_m4b_data_tstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_48);
-    let __th_50 = xa_air_m4b_data_tstr("m4b_msg_gc_pfx", "GC_COLLECTIONS=", __th_49);
-    let __th_51 = xa_air_m4b_data_tstr("m4b_msg_gc_peak", " PEAK_LIVE=", __th_50);
-    let __th_52 = xa_air_m4b_data_tstr("m4b_msg_gc_alloc", " ALLOC_BYTES=", __th_51);
-    let __th_53 = xa_air_m4b_data_tstr("m4b_msg_gc_minor", " MINOR=", __th_52);
-    let __th_54 = xa_air_m4b_data_tstr("m4b_msg_gc_major", " MAJOR=", __th_53);
-    xa_air_m4b_data_tstr("m4b_msg_gc_wswept", " WEAK_SWEPT=", __th_54)
+    xa_asm(
+        {
+            let __th_1 = acc;
+            let __th_2 = xa_rt_data_packed_cstr("m4b_str_t_raw", "t", __th_1);
+            let __th_3 = xa_rt_data_packed_cstr("m4b_str_ok_raw", "ok", __th_2);
+            let __th_4 = xa_rt_data_packed_cstr("m4b_str_err_raw", "err", __th_3);
+            let __th_5 = xa_rt_data_packed_cstr("m4b_cstr_xa_cli_main", "xa-cli-main", __th_4);
+            let __th_6 = xa_rt_data_packed_cstr(
+                "m4b_msg_init_oom",
+                "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
+                __th_5
+            );
+            let __th_7 = xa_rt_data_packed_cstr("m4b_fl_dashdash", "--", __th_6);
+            let __th_8 = xa_rt_data_packed_cstr("m4b_fl_gcsize", "--gc-size", __th_7);
+            let __th_9 = xa_rt_data_packed_cstr("m4b_fl_gcthresh", "--gc-thresh", __th_8);
+            let __th_10 = xa_rt_data_packed_cstr("m4b_fl_gcs", "-s", __th_9);
+            let __th_11 = xa_rt_data_packed_cstr("m4b_fl_sbworker", "--sandbox-worker", __th_10);
+            let __th_12 = xa_rt_data_packed_cstr("m4b_fl_call", "--call", __th_11);
+            let __th_13 = xa_rt_data_packed_cstr("m4b_fl_arg", "--arg", __th_12);
+            let __th_14 = xa_rt_data_packed_cstr("m4b_fl_intarg", "--int-arg", __th_13);
+            let __th_15 = xa_rt_data_packed_cstr("m4b_fl_args", "--args", __th_14);
+            let __th_16 = xa_rt_data_packed_cstr("m4b_fl_filearg", "--file-arg", __th_15);
+            let __th_17 = xa_rt_data_packed_cstr("m4b_fl_filearg2", "--file-arg2", __th_16);
+            let __th_18 = xa_rt_data_packed_cstr("m4b_fl_alnfilearg", "--aln-file-arg", __th_17);
+            let __th_19 = xa_rt_data_packed_cstr("m4b_fl_alnmanifest", "--aln-manifest", __th_18);
+            let __th_20 = xa_rt_data_packed_cstr("m4b_fl_out", "--out", __th_19);
+            let __th_21 = xa_rt_data_packed_cstr("m4b_fl_outelf", "--out-elf", __th_20);
+            let __th_22 = xa_rt_data_packed_cstr("m4b_fl_outelfhex", "--out-elf-hex", __th_21);
+            let __th_23 = xa_rt_data_packed_cstr("m4b_fl_jitaln", "--jit-aln", __th_22);
+            let __th_24 = xa_rt_data_packed_cstr("m4b_fl_bench", "--bench", __th_23);
+            let __th_25 = xa_rt_data_packed_cstr("m4b_fl_gcstats", "--gc-stats", __th_24);
+            let __th_26 = xa_rt_data_packed_cstr("m4b_fl_raw", "--raw", __th_25);
+            let __th_27 = xa_rt_data_packed_cstr("m4b_fl_fmtprog", "--format-program", __th_26);
+            let __th_28 = xa_rt_data_packed_cstr("m4b_fl_profile", "--profile", __th_27);
+            let __th_29 = xa_rt_data_packed_cstr("m4b_fl_profjson", "--profile-json", __th_28);
+            let __th_30 = xa_rt_data_packed_cstr("m4b_fl_compd", "--compile-daemon", __th_29);
+            let __th_31 = xa_rt_data_packed_cstr("m4b_fl_rinit", "--repl-init", __th_30);
+            let __th_32 = xa_rt_data_packed_cstr("m4b_fl_rstep", "--repl-step", __th_31);
+            let __th_33 = xa_rt_data_packed_cstr("m4b_fl_rreply", "--repl-reply", __th_32);
+            let __th_34 = xa_rt_data_packed_cstr("m4b_fl_tsep", "--turn-sep", __th_33);
+            let __th_35 = xa_rt_data_packed_cstr("m4b_fl_sfile", "--script-file", __th_34);
+            let __th_36 = xa_rt_data_packed_cstr("m4b_env_no_shani", "ALIEN_NO_SHA_NI=", __th_35);
+            let __th_37 = xa_rt_data_packed_cstr("m4b_env_force_no_fma3", "ALIEN_FORCE_NO_FMA3=1", __th_36);
+            let __th_38 = xa_rt_data_packed_cstr("m4b_env_force_no_f16c", "ALIEN_FORCE_NO_F16C=1", __th_37);
+            let __th_39 = xa_rt_data_packed_cstr("m4b_env_no_avx2", "ALIEN_NO_AVX2=1", __th_38);
+            let __th_40 = xa_rt_data_packed_cstr("m4b_env_no_sse41", "ALIEN_NO_SSE41=1", __th_39);
+            let __th_41 = xa_rt_data_packed_cstr("m4b_env_no_avx512", "ALIEN_NO_AVX512=1", __th_40);
+            let __th_42 = xa_air_m4b_data_tstr("m4b_msg_bad_try", "xa-try expects a 0-arg function\n", __th_41);
+            let __th_43 = xa_air_m4b_data_tstr("m4b_msg_sb_try", "xa-try is not available inside a sandbox", __th_42);
+            let __th_44 = xa_air_m4b_data_tstr("m4b_msg_bad_ret", "return-val outside catch-return\n", __th_43);
+            let __th_45 = xa_air_m4b_data_tstr("m4b_msg_bad_call", "Unknown exported function\n", __th_44);
+            let __th_46 = xa_air_m4b_data_tstr("m4b_msg_bad_cli", "Invalid CLI option\n", __th_45);
+            let __th_47 = xa_air_m4b_data_tstr("m4b_msg_nl", "\n", __th_46);
+            let __th_48 = xa_air_m4b_data_tstr("m4b_msg_dot", ".", __th_47);
+            xa_air_m4b_data_tstr("m4b_msg_bench_pfx", "BENCH_MS=", __th_48)
+        },
+        label("m4b_msg_gc_all"),
+        ascii("GC_COLLECTIONS="),
+        zero_bytes(1),
+        ascii(" PEAK_LIVE="),
+        zero_bytes(1),
+        ascii(" ALLOC_BYTES="),
+        zero_bytes(1),
+        ascii(" MINOR="),
+        zero_bytes(1),
+        ascii(" MAJOR="),
+        zero_bytes(1),
+        ascii(" WEAK_SWEPT="),
+        zero_bytes(1),
+        ascii(" TRUE_PEAK_LIVE="),
+        zero_bytes(1),
+        ascii(" PEAK_LOS="),
+        zero_bytes(1),
+        ascii(" ARENA_PEAK="),
+        zero_bytes(1),
+        ascii("\n"),
+        align8()
+    )
 }
 
 /// Reserve adjacent, independently addressable, file-backed feature flag words.

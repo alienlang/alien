@@ -1933,7 +1933,7 @@ def xa_air_rt_core_gc_part_1():
 # Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 # local
 def xa_air_rt_core_gc_part_2():
-    return [[sym("routine"), "rt_gc_run", None, sym("->"), None, [sym("attrs"), sym("noguard")], [
+    return xa_air_rt_subst(sym("_"), xa_air_rt_gc_form(2, [sym("-"), sym("new_hp"), sym("to_s")], None), [[sym("routine"), "rt_gc_run", None, sym("->"), None, [sym("attrs"), sym("noguard")], [
         sym("impl"),
         [
             sym("apple"),
@@ -2175,7 +2175,7 @@ def xa_air_rt_core_gc_part_2():
             [sym("tc-store"), sym("old-alt-start"), sym("from_s")],
             [sym("tc-store"), sym("old-alt-end"), sym("from_e")],
             [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1]],
-            [sym("tc-store"), sym("gc-bytes-live"), [sym("-"), sym("new_hp"), sym("to_s")]],
+            sym("_"),
             [sym("hp-set"), sym("new_hp")],
             [sym("hl-set"), sym("to_e")]
         ]
@@ -2281,7 +2281,7 @@ def xa_air_rt_core_gc_part_2():
                 ]
             ]
         ]
-    ]]
+    ]])
 
 # Returns M4a core noguard copying-GC routines (rt_alloc, rt_alloc_slow, copy, scan, sweep, run, grow_for).
 def xa_air_rt_core_gc_routines():
