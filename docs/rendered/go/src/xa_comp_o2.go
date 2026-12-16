@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -60,6 +60,34 @@ func alEqual(a, b any) bool { // structural equality
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -132,6 +160,24 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // Checks whether a variable name appears in a binder symbol list (`mv-let`/`lambda`) so shadowing stops search.
 func xaEuvSymInListP(syms any, vname any) any {
@@ -158,21 +204,6 @@ func xaEuvBndsHasP(bnds any, vname any) any {
 	}
 }
 
-// Queues `let*` initializer RHSs and body onto the variable-use stack, stopping once a binding shadows `vname`.
-func xaEuvPushLetstar(bnds any, body any, stk any, vname any) any {
-	if (bnds == nil) {
-		return xaRevPrepend(body, stk)
-	} else {
-		b := alHead(bnds)
-		s1 := alCons(nth(1, b), stk)
-		if (pairp(b) && alEqual(alStr(xaMacBndVar(b)), vname)) {
-			return s1
-		} else {
-			return xaEuvPushLetstar(alTail(bnds), body, s1, vname)
-		}
-	}
-}
-
 // Lexical-scope-aware explicit-stack scan testing whether `vname` occurs free in any queued expression.
 func xaEuvLoop(stk any, vname any) any {
 	if (stk == nil) {
@@ -185,6 +216,20 @@ func xaEuvLoop(stk any, vname any) any {
 				return true
 			} else {
 				return xaEuvLoop(rem, vname)
+			}
+		} else if (vecp(expr) && (alLen(expr) == 3) && alEq(alVecRef(expr, 0), alSym("xa-euv-ls"))) {
+			bnds := alVecRef(expr, 1)
+			body := alVecRef(expr, 2)
+			if (bnds == nil) {
+				return xaEuvLoop(xaRevPrepend(body, rem), vname)
+			} else {
+				b := alHead(bnds)
+				rhs := nth(1, b)
+				if (pairp(b) && alEqual(alStr(xaMacBndVar(b)), vname)) {
+					return xaEuvLoop(alCons(rhs, rem), vname)
+				} else {
+					return xaEuvLoop(alCons(rhs, alCons([]any{alSym("xa-euv-ls"), alTail(bnds), body}, rem)), vname)
+				}
 			}
 		} else if (pairp(expr) == nil) {
 			return xaEuvLoop(rem, vname)
@@ -206,7 +251,7 @@ func xaEuvLoop(stk any, vname any) any {
 						return xaEuvLoop(xaRevPrepend(alTail(args), s1), vname)
 					}
 				} else if alEqual(hn, "let*") {
-					return xaEuvLoop(xaEuvPushLetstar(alHead(args), alTail(args), rem, vname), vname)
+					return xaEuvLoop(alCons([]any{alSym("xa-euv-ls"), alHead(args), alTail(args)}, rem), vname)
 				} else if alEqual(hn, "mv-let") {
 					s1 := alCons(nth(1, args), rem)
 					if alTruthy(xaEuvSymInListP(alHead(args), vname)) {
@@ -4022,6 +4067,773 @@ func xaO2TryCseIn(vname any, rhs any, scope any, allb any, idx any, isstar any, 
 				}
 			}
 		}
+	}
+}
+
+// Prepends canonical prefix-free key segments for atomic or `(quote atom)` arg `a` onto reversed `acc`, or nil if non-flat.
+// local
+func xaO2CseArgPush(a any, acc any) any {
+	if (a == nil) {
+		return alCons(" n", acc)
+	} else if symbolp(a) {
+		s := alStr(a)
+		return alCons(s, alCons(":", alCons(alStr(alLen(s)), alCons(" s", acc))))
+	} else if stringp(a) {
+		return alCons(a, alCons(":", alCons(alStr(alLen(a)), alCons(" q", acc))))
+	} else if alTruthy(xaO2FixnumLitP(a)) {
+		return alCons(alStr(a), alCons(" i", acc))
+	} else if (pairp(a) &&
+		symbolp(alHead(a)) &&
+		alEqual(alStr(alHead(a)), "quote") &&
+		pairp(alTail(a)) &&
+		(alTail(alTail(a)) == nil)) {
+		qv := nth(1, a)
+		if (qv == nil) {
+			return alCons(" Qn", acc)
+		} else if symbolp(qv) {
+			s := alStr(qv)
+			return alCons(s, alCons(":", alCons(alStr(alLen(s)), alCons(" Qs", acc))))
+		} else if stringp(qv) {
+			return alCons(qv, alCons(":", alCons(alStr(alLen(qv)), alCons(" Qq", acc))))
+		} else if alTruthy(xaO2FixnumLitP(qv)) {
+			return alCons(alStr(qv), alCons(" Qi", acc))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Collects canonical key segments for flat CSE arguments `args` in reverse onto `acc`, joining once via `bytes-concat`.
+// local
+func xaO2CseArgsKey(args any, acc any) any {
+	if (args == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		na := xaO2CseArgPush(alHead(args), acc)
+		if (na == nil) {
+			return nil
+		} else {
+			return xaO2CseArgsKey(alTail(args), na)
+		}
+	}
+}
+
+// Returns an injective canonical key string when `expr` is a flat CSE-shaped call `(op atom...)`, else nil.
+func xaO2CseFlatKey(expr any) any {
+	if ((pairp(expr) == nil) || (symbolp(alHead(expr)) == nil)) {
+		return nil
+	} else {
+		hn := alStr(alHead(expr))
+		if (alTruthy(xaO2SpecialHeadP(hn)) || alTruthy(xaO2NoncallHeadP(hn))) {
+			return nil
+		} else {
+			return xaO2CseArgsKey(alTail(expr), []any{hn, ":", alStr(alLen(hn))})
+		}
+	}
+}
+
+// Explicit-stack lexical free-variable collector matching `xa-euv-loop`, updating `!map` `fvs` in place.
+// !unique: fvs: !map, -> !map
+func xaO2FvAdd(stk any, fvs map[any]any) map[any]any {
+	if (stk == nil) {
+		return fvs
+	} else {
+		top := alHead(stk)
+		rem := alTail(stk)
+		expr := alHead(top)
+		shad := alTail(top)
+		if symbolp(expr) {
+			nm := alStr(expr)
+			return xaO2FvAdd(
+				rem,
+				func() any { if (!(xaSbHasP(nm, shad) == nil)) { return fvs }; return alPut(fvs, nm, true) }(),
+			)
+		} else if (pairp(expr) == nil) {
+			return xaO2FvAdd(rem, fvs)
+		} else {
+			hd := alHead(expr)
+			args := alTail(expr)
+			if (symbolp(hd) == nil) {
+				return xaO2FvAdd(xaPushExprsWith(shad, rem, expr), fvs)
+			} else {
+				hn := alStr(hd)
+				if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+					return xaO2FvAdd(rem, fvs)
+				} else if alEqual(hn, "let") {
+					bnds := alHead(args)
+					nshad := xaSymSetAddList(xaCapLetNames(bnds, nil), shad)
+					return xaO2FvAdd(xaPushLetRhss(bnds, shad, xaPushExprsWith(nshad, rem, alTail(args))), fvs)
+				} else if alEqual(hn, "let*") {
+					p := xaO2OrdPushLetstar(alHead(args), shad, rem)
+					return xaO2FvAdd(xaPushExprsWith(alHead(p), alTail(p), alTail(args)), fvs)
+				} else if alEqual(hn, "mv-let") {
+					nshad := xaSymSetAddList(alHead(args), shad)
+					return xaO2FvAdd(
+						alCons(alCons(nth(1, args), shad), xaPushExprsWith(nshad, rem, alTail(alTail(args)))),
+						fvs,
+					)
+				} else if alEqual(hn, "lambda") {
+					return xaO2FvAdd(xaPushExprsWith(xaSymSetAddList(alHead(args), shad), rem, alTail(args)), fvs)
+				} else if alEqual(hn, "case") {
+					return xaO2FvAdd(alCons(alCons(alHead(args), shad), xaPushCaseClauses(alTail(args), shad, rem)), fvs)
+				} else if alEqual(hn, "cond") {
+					return xaO2FvAdd(xaPushCondClauses(args, shad, rem), fvs)
+				} else if alEqual(hn, "__xa_setq") {
+					tn := alStr(alHead(args))
+					var f1 map[any]any = func() any { if (!(xaSbHasP(tn, shad) == nil)) { return fvs }; return alPut(fvs, tn, true) }() // !unique
+					return xaO2FvAdd(alCons(alCons(nth(1, args), shad), rem), f1)
+				} else if alEqual(hn, "__xa_uniq") {
+					return xaO2FvAdd(
+						func() any { if pairp(alTail(args)) { return alCons(alCons(nth(1, args), shad), rem) }; return rem }(),
+						fvs,
+					)
+				} else if (alEqual(hn, "if") ||
+					alEqual(hn, "and") ||
+					alEqual(hn, "or") ||
+					alEqual(hn, "progn") ||
+					alEqual(hn, "__xa_while") ||
+					alEqual(hn, "catch-return") ||
+					alEqual(hn, "return-val") ||
+					alEqual(hn, "values") ||
+					alEqual(hn, "with-arena")) {
+					return xaO2FvAdd(xaPushExprsWith(shad, rem, args), fvs)
+				} else {
+					return xaO2FvAdd(
+						xaPushExprsWith(shad, rem, args),
+						func() any { if (!(xaSbHasP(hn, shad) == nil)) { return fvs }; return alPut(fvs, hn, true) }(),
+					)
+				}
+			}
+		}
+	}
+}
+
+// Explicit-stack collector of flat CSE keys (`track-dups=nil` returns `seen`; `track-dups=t` returns `dups`).
+// !unique: seen: !map, dups: !map, -> !map
+func xaO2CexScan(stk any, seen map[any]any, dups map[any]any, trackDups any) map[any]any {
+	if (stk == nil) {
+		if alTruthy(trackDups) {
+			return dups
+		} else {
+			return seen
+		}
+	} else {
+		expr := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(expr) == nil) {
+			return xaO2CexScan(rem, seen, dups, trackDups)
+		} else {
+			hd := alHead(expr)
+			args := alTail(expr)
+			if (symbolp(hd) == nil) {
+				return xaO2CexScan(xaRevPrepend(expr, rem), seen, dups, trackDups)
+			} else {
+				__xar_case_k := hd
+				switch __xar_case_k {
+				case alSym("quote"):
+					return xaO2CexScan(rem, seen, dups, trackDups)
+				case alSym("let"), alSym("let*"):
+					return xaO2CexScan(xaPushMcRhss(alHead(args), xaRevPrepend(alTail(args), rem)), seen, dups, trackDups)
+				case alSym("mv-let"):
+					return xaO2CexScan(
+						alCons(nth(1, args), xaRevPrepend(alTail(alTail(args)), rem)),
+						seen,
+						dups,
+						trackDups,
+					)
+				case alSym("lambda"):
+					return xaO2CexScan(xaRevPrepend(alTail(args), rem), seen, dups, trackDups)
+				case alSym("case"):
+					return xaO2CexScan(alCons(alHead(args), xaRefScanPushCase(alTail(args), rem)), seen, dups, trackDups)
+				case alSym("cond"):
+					return xaO2CexScan(xaLeafCondPush(args, rem), seen, dups, trackDups)
+				default:
+					hn := alStr(hd)
+					if alEqual(hn, "__xa_vec_lit") {
+						return xaO2CexScan(rem, seen, dups, trackDups)
+					} else if alEqual(hn, "__xa_setq") {
+						return xaO2CexScan(
+							func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(),
+							seen,
+							dups,
+							trackDups,
+						)
+					} else {
+						k := xaO2CseFlatKey(expr)
+						if (k == nil) {
+							return xaO2CexScan(xaRevPrepend(args, rem), seen, dups, trackDups)
+						} else if (alTruthy(trackDups) && alHas(seen, k)) {
+							return xaO2CexScan(rem, seen, alPut(dups, k, true), trackDups)
+						} else {
+							return xaO2CexScan(rem, alPut(seen, k, true), dups, trackDups)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Returns the current scope-local binding version of `nm` in `vers` (0 when unshadowed).
+// local
+func xaO2CseTdVer(vers any, nm any) any {
+	v := alGet(vers, nm)
+	if (v == nil) {
+		return 0
+	} else {
+		return v
+	}
+}
+
+// Increments the scope-local binding version of variable name `nm` in `vers` in O(1).
+// local
+func xaO2CseTdBump1(nm any, vers any) any {
+	return alPut(vers, nm, alWrap((xaO2CseTdVer(vers, nm) + 1)))
+}
+
+// Increments scope-local binding versions for every symbol or string name in `xs`.
+// local
+func xaO2CseTdBumpXs(xs any, vers any) any {
+	if (xs == nil) {
+		return vers
+	} else {
+		x := alHead(xs)
+		return xaO2CseTdBumpXs(
+			alTail(xs),
+			xaO2CseTdBump1(func() any { if symbolp(x) { return alStr(x) }; return x }(), vers),
+		)
+	}
+}
+
+// Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`.
+// local
+func xaO2CseTdSnap(watched any, vers any, acc any) any {
+	if (watched == nil) {
+		return acc
+	} else {
+		nm := alHead(watched)
+		return xaO2CseTdSnap(alTail(watched), vers, alCons(alCons(nm, xaO2CseTdVer(vers, nm)), acc))
+	}
+}
+
+// True when every `(nm . ver)` pair in `wvers` still matches its current binding version in `vers`.
+// local
+func xaO2CseTdWversOkP(wvers any, vers any) any {
+	if (wvers == nil) {
+		return true
+	} else {
+		p := alHead(wvers)
+		return alAnd(
+			(xaO2CseTdVer(vers, alHead(p)) == alTail(p)),
+			func() any {
+				return xaO2CseTdWversOkP(alTail(wvers), vers)
+			},
+		)
+	}
+}
+
+// Looks up a live capture-safe copy-prop replacement for `nm` in `cpenv`, returning `(t . repl)` or nil.
+// local
+func xaO2CseTdCpHit(nm any, cpenv any, vers any) any {
+	hit := alGet(cpenv, nm)
+	if ((!(hit == nil)) &&
+		(xaO2CseTdVer(vers, nm) == alVecRef(hit, 1)) &&
+		alTruthy(func() any {
+			rnm := alVecRef(hit, 2)
+			return ((rnm == nil) || (xaO2CseTdVer(vers, rnm) == alVecRef(hit, 3)))
+		}())) {
+		return alCons(true, alVecRef(hit, 0))
+	} else {
+		return nil
+	}
+}
+
+// Looks up a live CSE replacement for flat call `expr` with key `k` in `avail` under `vers`, else returns `expr`.
+// local
+func xaO2CseTdAvailHit(k any, expr any, avail any, vers any) any {
+	hit := func() any { if (k == nil) { return nil }; return alGet(avail, k) }()
+	if ((!(hit == nil)) &&
+		alTruthy(xaO2CseTdWversOkP(nth(2, hit), vers)) &&
+		alTruthy(xaAstEqualP(expr, nth(1, hit)))) {
+		return alSym(nth(0, hit))
+	} else {
+		return expr
+	}
+}
+
+// Explicit-stack list driver for top-down versioned CSE and copy-prop substitution.
+// local
+func xaO2CseTdList(xs any, avail any, cpenv any, vers any, kstk any) any {
+	if (xs == nil) {
+		return xaO2CseTdCont(nil, kstk)
+	} else if ((alLen(avail) == 0) && (alLen(cpenv) == 0)) {
+		return xaO2CseTdCont(xs, kstk)
+	} else {
+		return xaO2CseTdEval(
+			alHead(xs),
+			avail,
+			cpenv,
+			vers,
+			alCons([]any{0, nil, alTail(xs), avail, cpenv, vers}, kstk),
+		)
+	}
+}
+
+// Explicit-stack `case` clause rewriter for top-down versioned CSE and copy-prop substitution.
+// local
+func xaO2CseTdClauses(cls any, avail any, cpenv any, vers any, kstk any) any {
+	if (cls == nil) {
+		return xaO2CseTdCont(nil, kstk)
+	} else {
+		return xaO2CseTdList(
+			alTail(alHead(cls)),
+			avail,
+			cpenv,
+			vers,
+			alCons([]any{4, nil, alTail(cls), alHead(alHead(cls)), avail, cpenv, vers}, kstk),
+		)
+	}
+}
+
+// Explicit-stack top-down versioned CSE and copy-prop expression rewriter respecting lexical shadowing.
+// local
+func xaO2CseTdEval(expr any, avail any, cpenv any, vers any, kstk any) any {
+	if ((alLen(avail) == 0) && (alLen(cpenv) == 0)) {
+		return xaO2CseTdCont(expr, kstk)
+	} else if symbolp(expr) {
+		cp := func() any { if (alLen(cpenv) == 0) { return nil }; return xaO2CseTdCpHit(alStr(expr), cpenv, vers) }()
+		return xaO2CseTdCont(func() any { if (cp == nil) { return expr }; return alTail(cp) }(), kstk)
+	} else if (pairp(expr) == nil) {
+		return xaO2CseTdCont(expr, kstk)
+	} else {
+		hd := alHead(expr)
+		args := alTail(expr)
+		if (symbolp(hd) == nil) {
+			return xaO2CseTdList(expr, avail, cpenv, vers, kstk)
+		} else {
+			__xar_case_k := hd
+			switch __xar_case_k {
+			case alSym("quote"):
+				return xaO2CseTdCont(expr, kstk)
+			case alSym("let"), alSym("let*"):
+				bnds := alHead(args)
+				if (bnds == nil) {
+					return xaO2CseTdList(alTail(args), avail, cpenv, vers, alCons([]any{1, []any{hd, nil}}, kstk))
+				} else {
+					b0 := alHead(bnds)
+					return xaO2CseTdEval(
+						nth(1, b0),
+						avail,
+						cpenv,
+						vers,
+						alCons([]any{
+							2,
+							hd,
+							nil,
+							alTail(bnds),
+							alTail(args),
+							alHead(b0),
+							avail,
+							cpenv,
+							vers,
+							alEq(hd, alSym("let*")),
+						}, kstk),
+					)
+				}
+			case alSym("cond"):
+				if (args == nil) {
+					return xaO2CseTdCont(expr, kstk)
+				} else {
+					return xaO2CseTdList(
+						alHead(args),
+						avail,
+						cpenv,
+						vers,
+						alCons([]any{3, nil, alTail(args), avail, cpenv, vers}, alCons([]any{1, []any{hd}}, kstk)),
+					)
+				}
+			case alSym("case"):
+				return xaO2CseTdEval(
+					alHead(args),
+					avail,
+					cpenv,
+					vers,
+					alCons([]any{5, hd, alTail(args), avail, cpenv, vers}, kstk),
+				)
+			case alSym("mv-let"):
+				return xaO2CseTdEval(
+					nth(1, args),
+					avail,
+					cpenv,
+					vers,
+					alCons([]any{6, alHead(args), alTail(alTail(args)), avail, cpenv, vers}, kstk),
+				)
+			case alSym("lambda"):
+				return xaO2CseTdList(
+					alTail(args),
+					avail,
+					cpenv,
+					xaO2CseTdBumpXs(alHead(args), vers),
+					alCons([]any{1, []any{hd, alHead(args)}}, kstk),
+				)
+			default:
+				hn := alStr(hd)
+				if alEqual(hn, "__xa_vec_lit") {
+					return xaO2CseTdCont(expr, kstk)
+				} else if alEqual(hn, "__xa_setq") {
+					return xaO2CseTdList(alTail(args), avail, cpenv, vers, alCons([]any{1, []any{hd, alHead(args)}}, kstk))
+				} else if (alLen(cpenv) == 0) {
+					k := xaO2CseFlatKey(expr)
+					if (!(k == nil)) {
+						return xaO2CseTdCont(xaO2CseTdAvailHit(k, expr, avail, vers), kstk)
+					} else {
+						return xaO2CseTdList(args, avail, cpenv, vers, alCons([]any{1, []any{hd}}, kstk))
+					}
+				} else {
+					spec := alOr(xaO2SpecialHeadP(hn), func() any { return xaO2NoncallHeadP(hn) })
+					hcp := func() any { if alTruthy(spec) { return nil }; return xaO2CseTdCpHit(hn, cpenv, vers) }()
+					op := func() any { if (hcp == nil) { return hd }; return []any{alSym("progn"), alTail(hcp)} }()
+					return xaO2CseTdList(
+						args,
+						avail,
+						cpenv,
+						vers,
+						alCons(func() any { if ((hcp == nil) && (!alTruthy(spec)) && (alLen(avail) > 0)) { return []any{7, op, avail, vers} }; return []any{1, []any{op}} }(), kstk),
+					)
+				}
+			}
+		}
+	}
+}
+
+// Continuation machine rebuilding ASTs during top-down versioned CSE and copy-prop substitution.
+// local
+func xaO2CseTdCont(val any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		kind := alVecRef(fr, 0)
+		__xar_case_k := kind
+		switch __xar_case_k {
+		case 0:
+			ndone := alCons(val, alVecRef(fr, 1))
+			todo := alVecRef(fr, 2)
+			if (todo == nil) {
+				return xaO2CseTdCont(reverse(ndone), rem)
+			} else {
+				return xaO2CseTdEval(
+					alHead(todo),
+					alVecRef(fr, 3),
+					alVecRef(fr, 4),
+					alVecRef(fr, 5),
+					alCons([]any{0, ndone, alTail(todo), alVecRef(fr, 3), alVecRef(fr, 4), alVecRef(fr, 5)}, rem),
+				)
+			}
+		case 1:
+			return xaO2CseTdCont(xaAppendFast(alVecRef(fr, 1), val), rem)
+		case 2:
+			hd := alVecRef(fr, 1)
+			vsym := alVecRef(fr, 5)
+			ndone := alCons([]any{vsym, val}, alVecRef(fr, 2))
+			btodo := alVecRef(fr, 3)
+			body := alVecRef(fr, 4)
+			av := alVecRef(fr, 6)
+			cp := alVecRef(fr, 7)
+			vs := alVecRef(fr, 8)
+			if alTruthy(alVecRef(fr, 9)) {
+				vs1 := xaO2CseTdBump1(alStr(xaMacBndVar([]any{vsym, nil})), vs)
+				if (btodo == nil) {
+					return xaO2CseTdList(body, av, cp, vs1, alCons([]any{1, []any{hd, reverse(ndone)}}, rem))
+				} else {
+					bn := alHead(btodo)
+					return xaO2CseTdEval(
+						nth(1, bn),
+						av,
+						cp,
+						vs1,
+						alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), av, cp, vs1, true}, rem),
+					)
+				}
+			} else if (btodo == nil) {
+				rbnds := reverse(ndone)
+				vs1 := xaO2CseTdBumpXs(xaCapLetNames(rbnds, nil), vs)
+				return xaO2CseTdList(body, av, cp, vs1, alCons([]any{1, []any{hd, rbnds}}, rem))
+			} else {
+				bn := alHead(btodo)
+				return xaO2CseTdEval(
+					nth(1, bn),
+					av,
+					cp,
+					vs,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, alHead(bn), av, cp, vs, nil}, rem),
+				)
+			}
+		case 3:
+			ndone := alCons(val, alVecRef(fr, 1))
+			todo := alVecRef(fr, 2)
+			if (todo == nil) {
+				return xaO2CseTdCont(reverse(ndone), rem)
+			} else {
+				return xaO2CseTdList(
+					alHead(todo),
+					alVecRef(fr, 3),
+					alVecRef(fr, 4),
+					alVecRef(fr, 5),
+					alCons([]any{3, ndone, alTail(todo), alVecRef(fr, 3), alVecRef(fr, 4), alVecRef(fr, 5)}, rem),
+				)
+			}
+		case 4:
+			ndone := alCons(alCons(alVecRef(fr, 3), val), alVecRef(fr, 1))
+			todo := alVecRef(fr, 2)
+			if (todo == nil) {
+				return xaO2CseTdCont(reverse(ndone), rem)
+			} else {
+				nxt := alHead(todo)
+				return xaO2CseTdList(
+					alTail(nxt),
+					alVecRef(fr, 4),
+					alVecRef(fr, 5),
+					alVecRef(fr, 6),
+					alCons([]any{4, ndone, alTail(todo), alHead(nxt), alVecRef(fr, 4), alVecRef(fr, 5), alVecRef(fr, 6)}, rem),
+				)
+			}
+		case 5:
+			return xaO2CseTdClauses(
+				alVecRef(fr, 2),
+				alVecRef(fr, 3),
+				alVecRef(fr, 4),
+				alVecRef(fr, 5),
+				alCons([]any{1, []any{alVecRef(fr, 1), val}}, rem),
+			)
+		case 7:
+			call := alCons(alVecRef(fr, 1), val)
+			return xaO2CseTdCont(
+				xaO2CseTdAvailHit(xaO2CseFlatKey(call), call, alVecRef(fr, 2), alVecRef(fr, 3)),
+				rem,
+			)
+		default:
+			vars := alVecRef(fr, 1)
+			return xaO2CseTdList(
+				alVecRef(fr, 2),
+				alVecRef(fr, 3),
+				alVecRef(fr, 4),
+				xaO2CseTdBumpXs(vars, alVecRef(fr, 5)),
+				alCons([]any{1, []any{alSym("mv-let"), vars, val}}, rem),
+			)
+		}
+	}
+}
+
+// True when any untyped binding in `rbnds` has an atomic or quoted-symbol RHS eligible for top-down copy-prop.
+// local
+func xaO2LetstarHasCpP(rbnds any) any {
+	if (rbnds == nil) {
+		return nil
+	} else {
+		b := alHead(rbnds)
+		rhs := nth(1, b)
+		return alOr(
+			alAnd(
+				(pairp(alHead(b)) == nil),
+				func() any {
+					return alOr(
+						(rhs == nil),
+						func() any {
+							return alOr(
+								symbolp(rhs),
+								func() any {
+									return alOr(
+										xaO2FixnumLitP(rhs),
+										func() any {
+											return (pairp(rhs) &&
+												symbolp(alHead(rhs)) &&
+												alEqual(alStr(alHead(rhs)), "quote") &&
+												pairp(alTail(rhs)) &&
+												(alTail(alTail(rhs)) == nil) &&
+												symbolp(nth(1, rhs)))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			),
+			func() any {
+				return xaO2LetstarHasCpP(alTail(rbnds))
+			},
+		)
+	}
+}
+
+// Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls).
+// local
+func xaO2LetstarSuffixFfi(rbnds any, curFfi any, funs any, ctxinfo any, acc any) any {
+	if (rbnds == nil) {
+		return acc
+	} else {
+		return xaO2LetstarSuffixFfi(
+			alTail(rbnds),
+			alOr(
+				curFfi,
+				func() any {
+					return xaO2CseScopeHasFfiP([]any{nth(1, alHead(rbnds))}, funs, ctxinfo)
+				},
+			),
+			funs,
+			ctxinfo,
+			alCons(curFfi, acc),
+		)
+	}
+}
+
+// Updates `cpenv` for binding `bnm -> rhs` under version map `vers1`, storing live capture versions when `cp-ok`.
+// local
+func xaO2LetstarTdCpenv(cpOk any, bnm any, rhs any, cpenv any, vers1 any) any {
+	if alTruthy(cpOk) {
+		rnm := xaO2CopyPropSymName(rhs)
+		return alPut(cpenv, bnm, []any{
+			rhs,
+			xaO2CseTdVer(vers1, bnm),
+			rnm,
+			func() any { if (rnm == nil) { return 0 }; return xaO2CseTdVer(vers1, rnm) }(),
+		})
+	} else if alHas(cpenv, bnm) {
+		return alDel(cpenv, bnm)
+	} else {
+		return cpenv
+	}
+}
+
+// Single-pass top-down versioned copy-prop and duplicate-gated CSE over `let*` bindings and body.
+// local
+func xaO2LetstarTdLoop(bnds any, envs any, sffi any, dups any, avail any, cpenv any, vers any, outRbnds any, curbody any, mset any, globs any, ctxinfo any) any {
+	if (bnds == nil) {
+		return alCons(outRbnds, func() any { if ((alLen(avail) == 0) && (alLen(cpenv) == 0)) { return curbody }; return xaO2CseTdList(curbody, avail, cpenv, vers, nil) }())
+	} else {
+		b := alHead(bnds)
+		env := alHead(envs)
+		rhs0 := nth(1, b)
+		rhs := func() any {
+			if (((alLen(avail) == 0) && (alLen(cpenv) == 0)) ||
+				((pairp(rhs0) == nil) && (symbolp(rhs0) == nil))) {
+				return rhs0
+			} else {
+				return xaO2CseTdEval(rhs0, avail, cpenv, vers, nil)
+			}
+		}()
+		bnm := alStr(xaMacBndVar(b))
+		typed := pairp(alHead(b))
+		oshad := nth(0, env)
+		vers1 := xaO2CseTdBump1(bnm, vers)
+		cpOk := alAnd(
+			(typed == nil),
+			func() any {
+				return alAnd(
+					(xaO2UniqSymP(rhs, ctxinfo) == nil),
+					func() any {
+						return alAnd(
+							(xaSbHasP(bnm, mset) == nil),
+							func() any {
+								return xaO2CopyPropRhsP(rhs, bnm, mset, globs, xaSbHasP("t", oshad), oshad)
+							},
+						)
+					},
+				)
+			},
+		)
+		ck := func() any { if (alTruthy(typed) || alTruthy(cpOk) || (alLen(dups) == 0)) { return nil }; return xaO2CseFlatKey(rhs) }()
+		dupHit := alAnd(
+			(!(ck == nil)),
+			func() any {
+				return alOr(
+					alHas(dups, ck),
+					func() any {
+						return alAnd(
+							(!(alEq(rhs, rhs0))),
+							func() any {
+								return func() any {
+									k0 := xaO2CseFlatKey(rhs0)
+									return ((!(k0 == nil)) && alHas(dups, k0))
+								}()
+							},
+						)
+					},
+				)
+			},
+		)
+		watched := func() any {
+			if ((!alTruthy(dupHit)) ||
+				alEqual(bnm, "nil") ||
+				alEqual(bnm, "t") ||
+				(!(xaSbHasP(bnm, mset) == nil)) ||
+				(!(xaSbGet(stringDowncase(bnm), globs) == nil))) {
+				return nil
+			} else {
+				rtenv := nth(1, env)
+				opname := alStr(alHead(rhs))
+				args := alTail(rhs)
+				argc := xaListLen(args)
+				if (alEqual(opname, bnm) ||
+					(xaO2CseOpOkP(opname, args, argc, oshad, rtenv, mset, ctxinfo) == nil) ||
+					((!(ctxinfo == nil)) &&
+						(!(xaSbGetVal(opname, nth(1, ctxinfo)) == nil)) &&
+						((sffi == nil) || alTruthy(alHead(sffi))))) {
+					return nil
+				} else {
+					ai := xaO2CseArgsInfo(args, bnm, rtenv, oshad, mset, globs, []any{bnm, opname})
+					if (ai == nil) {
+						return nil
+					} else {
+						return alTail(ai)
+					}
+				}
+			}
+		}()
+		return xaO2LetstarTdLoop(
+			alTail(bnds),
+			alTail(envs),
+			func() any { if (sffi == nil) { return nil }; return alTail(sffi) }(),
+			dups,
+			func() any { if (watched == nil) { return avail }; return alPut(avail, ck, []any{bnm, rhs, xaO2CseTdSnap(watched, vers1, nil)}) }(),
+			xaO2LetstarTdCpenv(cpOk, bnm, rhs, cpenv, vers1),
+			vers1,
+			alCons([]any{alHead(b), rhs}, outRbnds),
+			curbody,
+			mset,
+			globs,
+			ctxinfo,
+		)
+	}
+}
+
+// Single-pass top-down versioned copy-prop and duplicate-gated scoped CSE for large `let*` blocks.
+func xaO2LetstarTdCse(rbnds any, renvs any, curbody any, mset any, globs any, ctxinfo any) any {
+	dups := xaO2CexScan(xaPushMcRhss(rbnds, curbody), map[any]any{}, map[any]any{}, true)
+	hasDups := (alLen(dups) > 0)
+	if ((!alTruthy(hasDups)) && (xaO2LetstarHasCpP(rbnds) == nil)) {
+		return alCons(rbnds, curbody)
+	} else {
+		funs := func() any { if (ctxinfo == nil) { return nil }; return nth(1, ctxinfo) }()
+		sffi := func() any { if (alTruthy(hasDups) && (!(funs == nil))) { return xaO2LetstarSuffixFfi(rbnds, xaO2CseScopeHasFfiP(curbody, funs, ctxinfo), funs, ctxinfo, nil) }; return nil }()
+		return xaO2LetstarTdLoop(
+			reverse(rbnds),
+			reverse(renvs),
+			sffi,
+			dups,
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			nil,
+			curbody,
+			mset,
+			globs,
+			ctxinfo,
+		)
 	}
 }
 

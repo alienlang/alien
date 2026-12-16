@@ -4346,19 +4346,18 @@ xa_air_opt_l_post_dce_cascade(Blks, Blkidx, Chg, HasHnd, HasHcase, Rem) ->
             end
     end.
 
-%% Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+%% Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`.
 % local
-xa_be_x64_ovf_del_overlap(Keys, Off, M) ->
-    case (Keys =:= nil orelse Keys =:= []) of
+% -spec xa_be_x64_ovf_del_overlap(integer(), integer(), any()) -> any().
+xa_be_x64_ovf_del_overlap(Cur, End, M) ->
+    case (Cur > End) of
         true -> M;
         false ->
-            K = al_car(Keys),
-            D = al_wrap((K - Off)),
             xa_be_x64_ovf_del_overlap(
-                al_cdr(Keys),
-                Off,
-                case ((D > -8) andalso (D < 8)) of
-                    true -> maps:remove(K, M);
+                al_wrap((Cur + 1)),
+                End,
+                case maps:is_key(Cur, M) of
+                    true -> maps:remove(Cur, M);
                     false -> M
                 end
             )
@@ -4531,7 +4530,7 @@ xa_be_x64_ovf_slot_safe_p(Op, Ins) ->
 
 %% Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
 % local
-xa_be_x64_fwd_imm_ovf_loop(Xs, SafeSlotMin, Defs, RegM, SlotM, Acc, Chg) ->
+xa_be_x64_fwd_imm_ovf_loop(Xs, SafeSlotMin, Defs, RegM, SlotM, Unal, Acc, Chg) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
             al_cons(case al_truthy(Chg) of
@@ -4558,6 +4557,7 @@ end, Chg);
                             Defs,
                             maps:remove(11, RegM),
                             SlotM,
+                            Unal,
                             xa_be_x64_ovf_emit_imm150s(lists:reverse(Offs), Imm, Acc),
                             true
                         );
@@ -4568,6 +4568,7 @@ end, Chg);
                             Defs,
                             al_put(RegM, 11, Imm),
                             SlotM,
+                            Unal,
                             al_cons(Ins, Acc),
                             Chg
                         )
@@ -4578,24 +4579,80 @@ end, Chg);
                     (al_nth(2, Ins) >= SafeSlotMin)) of
                     true -> Off = al_nth(2, Ins),
                     Imm_1 = al_nth(3, Ins),
-                    Sm0 = xa_be_x64_ovf_del_overlap(maps:keys(SlotM), Off, SlotM),
-                    Sm1 = case al_truthy(xa_air_rt_s_small_p(Imm_1)) of
+                    OffU = (not ((Off band 7) =:= 0)),
+                    Small = xa_air_rt_s_small_p(Imm_1),
+                    Sm0 = case (al_len(SlotM) =:= 0) of
+                        true -> SlotM;
+                        false -> case ((not al_truthy(Unal)) andalso (not al_truthy(OffU))) of
+                            true -> case al_truthy(Small) of
+                                true -> SlotM;
+                                false -> maps:remove(Off, SlotM)
+                            end;
+                            false -> xa_be_x64_ovf_del_overlap(al_wrap((Off - 7)), al_wrap((Off + 7)), SlotM)
+                        end
+                    end,
+                    Sm1 = case al_truthy(Small) of
                         true -> al_put(Sm0, Off, Imm_1);
                         false -> Sm0
                     end,
-                    xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, RegM, Sm1, al_cons(Ins, Acc), Chg);
+                    xa_be_x64_fwd_imm_ovf_loop(
+                        R1,
+                        SafeSlotMin,
+                        Defs,
+                        RegM,
+                        Sm1,
+                        case (al_len(Sm1) > 0) of
+                            true ->
+                                case Unal of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        case al_truthy(OffU) of true -> Small; false -> nil end
+                                end;
+                            false -> nil
+                        end,
+                        al_cons(Ins, Acc),
+                        Chg
+                    );
                     false -> case ((Op =:= 3) andalso
                         (al_nth(1, Ins) =:= 5) andalso
                         (al_nth(2, Ins) < 0) andalso
                         (al_nth(2, Ins) >= SafeSlotMin)) of
                         true -> Off_1 = al_nth(2, Ins),
                         Src = al_nth(3, Ins),
-                        Sm0_1 = xa_be_x64_ovf_del_overlap(maps:keys(SlotM), Off_1, SlotM),
-                        Sm1_1 = case maps:is_key(Src, RegM) of
+                        OffU_1 = (not ((Off_1 band 7) =:= 0)),
+                        Hit = maps:is_key(Src, RegM),
+                        Sm0_1 = case (al_len(SlotM) =:= 0) of
+                            true -> SlotM;
+                            false -> case ((not al_truthy(Unal)) andalso (not al_truthy(OffU_1))) of
+                                true -> case al_truthy(Hit) of
+                                    true -> SlotM;
+                                    false -> maps:remove(Off_1, SlotM)
+                                end;
+                                false -> xa_be_x64_ovf_del_overlap(al_wrap((Off_1 - 7)), al_wrap((Off_1 + 7)), SlotM)
+                            end
+                        end,
+                        Sm1_1 = case al_truthy(Hit) of
                             true -> al_put(Sm0_1, Off_1, maps:get(Src, RegM, nil));
                             false -> Sm0_1
                         end,
-                        xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, RegM, Sm1_1, al_cons(Ins, Acc), Chg);
+                        xa_be_x64_fwd_imm_ovf_loop(
+                            R1,
+                            SafeSlotMin,
+                            Defs,
+                            RegM,
+                            Sm1_1,
+                            case (al_len(Sm1_1) > 0) of
+                                true ->
+                                    case Unal of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            case al_truthy(OffU_1) of true -> Hit; false -> nil end
+                                    end;
+                                false -> nil
+                            end,
+                            al_cons(Ins, Acc),
+                            Chg
+                        );
                         false -> case ((Op =:= 4) andalso (not (al_nth(1, Ins) =:= 4)) andalso (not (al_nth(1, Ins) =:= 5))) of
                             true -> R = al_nth(1, Ins),
                             Imm_2 = al_nth(2, Ins),
@@ -4603,7 +4660,7 @@ end, Chg);
                                 true -> al_put(RegM, R, Imm_2);
                                 false -> maps:remove(R, RegM)
                             end,
-                            xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, Rm1, SlotM, al_cons(Ins, Acc), Chg);
+                            xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, Rm1, SlotM, Unal, al_cons(Ins, Acc), Chg);
                             false -> case ((Op =:= 163) andalso
                                 (al_nth(1, Ins) =:= al_nth(2, Ins)) andalso
                                 (not (al_nth(1, Ins) =:= 4)) andalso
@@ -4614,16 +4671,17 @@ end, Chg);
                                     Defs,
                                     al_put(RegM, al_nth(1, Ins), 0),
                                     SlotM,
+                                    Unal,
                                     al_cons(Ins, Acc),
                                     Chg
                                 );
                                 false -> case ((Op =:= 71) orelse
                                     (Op =:= 150) orelse
                                     (((Op =:= 3) orelse (Op =:= 142)) andalso (not (al_nth(1, Ins) =:= 5)))) of
-                                    true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, RegM, SlotM, al_cons(Ins, Acc), Chg);
+                                    true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, RegM, SlotM, Unal, al_cons(Ins, Acc), Chg);
                                     false -> case al_truthy(xa_be_x64_ovf_slot_safe_p(Op, Ins)) of
-                                        true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, #{}, SlotM, al_cons(Ins, Acc), Chg);
-                                        false -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, #{}, #{}, al_cons(Ins, Acc), Chg)
+                                        true -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, #{}, SlotM, Unal, al_cons(Ins, Acc), Chg);
+                                        false -> xa_be_x64_fwd_imm_ovf_loop(R1, SafeSlotMin, Defs, #{}, #{}, nil, al_cons(Ins, Acc), Chg)
                                     end
                                 end
                             end
@@ -4688,7 +4746,7 @@ xa_be_x64_fwd_imm_ovf_stores(Ir, SafeSlotMin) ->
         true -> Ir;
         false ->
             Defs = xa_be_x64_ovf_collect_defs(Ir, #{}),
-            R = xa_be_x64_fwd_imm_ovf_loop(Ir, SafeSlotMin, Defs, #{}, #{}, nil, nil),
+            R = xa_be_x64_fwd_imm_ovf_loop(Ir, SafeSlotMin, Defs, #{}, #{}, nil, nil, nil),
             case al_truthy(al_cdr(R)) of
                 true -> al_car(R);
                 false -> Ir

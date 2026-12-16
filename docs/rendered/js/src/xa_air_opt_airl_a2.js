@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1159,12 +1159,60 @@ function xaAirOptLSbposNthVarName(args, k) {
   }
 }
 
+/** Empty delete-safe LCA persistent-log boolean set `(vec map log depth)`. */
+// local
+function xaAirOptLSbposSetEmpty() {
+  return [new Map(), null, 0n];
+}
+
+/** Tests membership of `k` in either a plain map or a persistent-log set. */
+// local
+function xaAirOptLSbposSetHasP(ps, k) {
+  return al_bool((mapp(ps) ? ps : al_vec_ref(ps, 0n)).has(k));
+}
+
+/** Adds `k -> t` to a plain map or persistent-log set, preserving identity when already present. */
+// local
+function xaAirOptLSbposSetPut(ps, k) {
+  if (mapp(ps)) {
+    return mapPut(ps, k, true);
+  } else {
+    const m = al_vec_ref(ps, 0n);
+    if (m.has(k)) {
+      return ps;
+    } else {
+      const nm = mapPut(m, k, true);
+      return [nm, [k, nm, al_vec_ref(ps, 1n)], al_wrap((al_vec_ref(ps, 2n) + 1n))];
+    }
+  }
+}
+
+/** Removes `k` from a persistent-log set (or plain map), recording a log step for delete-safe LCA meets. */
+// local
+function xaAirOptLSbposSetDel(ps, k) {
+  if (mapp(ps)) {
+    if (ps.has(k)) {
+      return mapDel(ps, k);
+    } else {
+      return ps;
+    }
+  } else {
+    const m = al_vec_ref(ps, 0n);
+    if ((!m.has(k))) {
+      return ps;
+    } else {
+      const nm = mapDel(m, k);
+      return [nm, [k, nm, al_vec_ref(ps, 1n)], al_wrap((al_vec_ref(ps, 2n) + 1n))];
+    }
+  }
+}
+
 /** Puts `v` into `m` when `v` is non-nil; returns `m` unchanged otherwise. */
 function xaAirOptLSbposMaybePut(m, v) {
   if ((v === null)) {
     return m;
   } else {
-    return mapPut(m, v, true);
+    return xaAirOptLSbposSetPut(m, v);
   }
 }
 
@@ -1178,41 +1226,28 @@ function xaAirOptLSbposRtNzArgs(rtn, args, zeroM, nzM) {
     al_equal(rtn, "rt_ffi_skip_json_ws") ||
     al_equal(rtn, "rt_ffi_span_eq") ||
     al_equal(rtn, "rt_ffi_memset"))) {
-    return mapPut(nzM, p1, true);
+    return xaAirOptLSbposSetPut(nzM, p1);
   } else if (al_equal(rtn, "rt_ffi_memcpy")) {
-    const m1 = mapPut(nzM, p1, true);
-    const a2 = (pairp(tail(tail(args))) ? nth(2n, args) : null);
-    if (((!(a2 === null)) && al_eq(xaAirVOpTag(a2), sym("var")))) {
-      return mapPut(m1, xaAirVOpArg1(a2), true);
-    } else {
-      return m1;
-    }
+    return xaAirOptLSbposMaybePut(xaAirOptLSbposSetPut(nzM, p1), xaAirOptLSbposNthVarName(args, 2n));
   } else if ((al_equal(rtn, "rt_ffi_copy_at") ||
     al_equal(rtn, "rt_ffi_memeq") ||
     al_equal(rtn, "rt_ffi_write_zigzag_from") ||
     al_equal(rtn, "rt_ffi_write_zigzag_array"))) {
-    const m1 = mapPut(nzM, p1, true);
-    const a3 = ((pairp(tail(tail(args))) && pairp(tail(tail(tail(args))))) ? nth(3n, args) : null);
-    if (((!(a3 === null)) && al_eq(xaAirVOpTag(a3), sym("var")))) {
-      return mapPut(m1, xaAirVOpArg1(a3), true);
-    } else {
-      return m1;
-    }
+    return xaAirOptLSbposMaybePut(xaAirOptLSbposSetPut(nzM, p1), xaAirOptLSbposNthVarName(args, 3n));
   } else if ((al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
     al_equal(rtn, "rt_ffi_parse_i64_to") ||
     al_equal(rtn, "rt_ffi_parse_f64_to") ||
     al_equal(rtn, "rt_ffi_read_leb128_to") ||
     al_equal(rtn, "rt_ffi_read_zigzag_to") ||
     al_equal(rtn, "rt_ffi_read_zigzag_array"))) {
-    const m1 = mapPut(nzM, p1, true);
-    return xaAirOptLSbposMaybePut(m1, xaAirOptLSbposNthVarName(args, 4n));
+    return xaAirOptLSbposMaybePut(xaAirOptLSbposSetPut(nzM, p1), xaAirOptLSbposNthVarName(args, 4n));
   } else if ((stringp(rtn) &&
     al_truthy(stringEqAt(rtn, 0n, "rt_ffi_")) &&
     al_truthy(xaSetHas(
       rtn,
       " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
     )))) {
-    return mapPut(nzM, p1, true);
+    return xaAirOptLSbposSetPut(nzM, p1);
   } else {
     return nzM;
   }
@@ -1239,7 +1274,7 @@ function xaAirOptLSbposRtFixRetP(rtn) {
  * treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
  */
 function xaAirOptLSbposOpIsFixP(opnd, ptype, fixV) {
-  return (al_eq(xaAirVOpTag(opnd), sym("var")) && al_bool(fixV.has(xaAirVOpArg1(opnd))));
+  return (al_eq(xaAirVOpTag(opnd), sym("var")) ? xaAirOptLSbposSetHasP(fixV, xaAirVOpArg1(opnd)) : null);
 }
 
 /**
@@ -1283,8 +1318,13 @@ function xaAirOptLSbposDefAddsFixP(op, ins, fixV) {
   } else if ((al_equal(op, "h.refine") || al_equal(op, "h.copy") || al_equal(op, "l.copy"))) {
     const args = xaAirInstArgs(ins);
     return (
-      pairp(args) &&
-      (al_eq(xaAirVOpTag(head(args)), sym("var")) && al_bool(fixV.has(xaAirVOpArg1(head(args)))))
+      pairp(args)
+        ? (
+          al_eq(xaAirVOpTag(head(args)), sym("var"))
+            ? xaAirOptLSbposSetHasP(fixV, xaAirVOpArg1(head(args)))
+            : null
+        )
+        : null
     );
   } else if (al_equal(op, "l.select")) {
     const dsts = xaAirInstDsts(ins);
@@ -1349,7 +1389,7 @@ function xaAirOptLSbposInitFixVParams(params, acc) {
     const p = head(params);
     return xaAirOptLSbposInitFixVParams(tail(params), (
       al_truthy(xaAirVHasFactP(xaAirVParamFacts(p), "fix"))
-        ? mapPut(acc, xaAirVParamName(p), true)
+        ? xaAirOptLSbposSetPut(acc, xaAirVParamName(p))
         : acc
     ));
   }
@@ -1447,48 +1487,132 @@ function xaAirOptLSbposPrescanRpo(rpo, blocks, hasCand, zeroM, vbM, a7M, fixM, n
   return xaAirOptLSbposPrescanU(rpo, blocks, null, 0n, 0n, hasCand, null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map());
 }
 
-/**
- * Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
- * Unordered `map-fold` intersection of two boolean fact maps (order-independent, zero `map-keys` sort).
- */
+/** Applies `k1s` delta keys since LCA onto `acc`, keeping `k` iff present in both `m1` and `m2`. */
+// local
+function xaAirOptLSbposInterK1(ks, m1, m2, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaAirOptLSbposInterK1(tail(ks), m1, m2, ((m1.has(k) && m2.has(k)) ? xaAirOptLSbposSetPut(acc, k) : xaAirOptLSbposSetDel(acc, k)));
+  }
+}
+
+/** Applies `k2s` delta deletions since LCA onto `acc` for keys absent in `m2`. */
+// local
+function xaAirOptLSbposInterK2(ks, m2, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaAirOptLSbposInterK2(tail(ks), m2, (m2.has(head(ks)) ? acc : xaAirOptLSbposSetDel(acc, head(ks))));
+  }
+}
+
+/** Unordered `map-fold` intersection fallback when LCA step cap is exceeded. */
 // local
 function xaAirOptLSbposMapInterFold(m1, other) {
   return al_map_fold(((acc, k, _v) => {
     if (other.has(k)) {
-      return mapPut(acc, k, true);
+      return xaAirOptLSbposSetPut(acc, k);
     } else {
       return acc;
     }
-  }), new Map(), m1);
+  }), xaAirOptLSbposSetEmpty(), m1);
 }
 
-/**
- * Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
- * the result as is; otherwise the smaller map's keys are folded.
- */
-function xaAirOptLSbposMapInter(m1, m2) {
-  const n1 = al_len(m1);
-  const n2 = al_len(m2);
-  if (al_eq(m1, m2)) {
-    return m1;
-  } else if (((n1 === 0n) || (n2 === 0n))) {
-    return new Map();
-  } else if ((n1 <= n2)) {
-    if (al_truthy(xaAirVSetKeysSubP(m1, m2))) {
-      return m1;
-    } else {
-      return xaAirOptLSbposMapInterFold(m1, m2);
-    }
-  } else if (al_truthy(xaAirVSetKeysSubP(m2, m1))) {
-    return m2;
+/** Computes the key intersection of two persistent-log boolean fact sets in O(delta) via LCA walk. */
+function xaAirOptLSbposMapInter(ps1, ps2) {
+  if (al_eq(ps1, ps2)) {
+    return ps1;
   } else {
-    return xaAirOptLSbposMapInterFold(m2, m1);
+    const m1 = al_vec_ref(ps1, 0n);
+    const m2 = al_vec_ref(ps2, 0n);
+    const n1 = al_len(m1);
+    const n2 = al_len(m2);
+    if (((n1 === 0n) || (n2 === 0n))) {
+      return xaAirOptLSbposSetEmpty();
+    } else if (al_eq(m1, m2)) {
+      return ps1;
+    } else {
+      const lca = xaAirOptLcaWalk(
+        al_vec_ref(ps1, 1n),
+        al_vec_ref(ps1, 2n),
+        al_vec_ref(ps2, 1n),
+        al_vec_ref(ps2, 2n),
+        null,
+        null,
+        0n
+      );
+      if (al_truthy(nth(0n, lca))) {
+        const blog = nth(1n, lca);
+        const bd = nth(2n, lca);
+        const k1s = nth(3n, lca);
+        const k2s = nth(4n, lca);
+        const base = (((k1s === null) && al_eq(blog, al_vec_ref(ps1, 1n))) ? ps1 : (((k2s === null) && al_eq(blog, al_vec_ref(ps2, 1n))) ? ps2 : ((blog === null) ? xaAirOptLSbposSetEmpty() : [al_vec_ref(blog, 1n), blog, bd])));
+        return xaAirOptLSbposInterK2(k2s, m2, xaAirOptLSbposInterK1(k1s, m1, m2, base));
+      } else if ((n1 <= n2)) {
+        if (al_truthy(xaAirVSetKeysSubP(m1, m2))) {
+          return ps1;
+        } else {
+          return xaAirOptLSbposMapInterFold(m1, m2);
+        }
+      } else if (al_truthy(xaAirVSetKeysSubP(m2, m1))) {
+        return ps2;
+      } else {
+        return xaAirOptLSbposMapInterFold(m2, m1);
+      }
+    }
   }
 }
 
-/** True when two boolean fact maps contain the exact same key set. */
-function xaAirOptLSbposMapEqP(m1, m2) {
-  return ((al_len(m1) === al_len(m2)) ? xaAirVSetKeysSubP(m1, m2) : null);
+/** True when every key in `ks` has identical membership in maps `m1` and `m2`. */
+// local
+function xaAirOptLSbposEqKsP(ks, m1, m2) {
+  if ((ks === null)) {
+    return true;
+  } else if ((!(al_eq(al_bool(m1.has(head(ks))), al_bool(m2.has(head(ks))))))) {
+    return null;
+  } else {
+    return xaAirOptLSbposEqKsP(tail(ks), m1, m2);
+  }
+}
+
+/** True when two persistent-log boolean fact sets contain the exact same key set (O(delta) via LCA). */
+function xaAirOptLSbposMapEqP(ps1, ps2) {
+  return (
+    al_eq(ps1, ps2)
+      ? true
+      : (() => {
+        const m1 = al_vec_ref(ps1, 0n);
+        const m2 = al_vec_ref(ps2, 0n);
+        if (al_eq(m1, m2)) {
+          return true;
+        } else if ((!(al_len(m1) === al_len(m2)))) {
+          return null;
+        } else if ((al_len(m1) === 0n)) {
+          return true;
+        } else {
+          const lca = xaAirOptLcaWalk(
+            al_vec_ref(ps1, 1n),
+            al_vec_ref(ps1, 2n),
+            al_vec_ref(ps2, 1n),
+            al_vec_ref(ps2, 2n),
+            null,
+            null,
+            0n
+          );
+          if (al_truthy(nth(0n, lca))) {
+            return (
+              al_truthy(xaAirOptLSbposEqKsP(nth(3n, lca), m1, m2))
+                ? xaAirOptLSbposEqKsP(nth(4n, lca), m1, m2)
+                : null
+            );
+          } else {
+            return xaAirVSetKeysSubP(m1, m2);
+          }
+        }
+      })()
+  );
 }
 
 /** Lattice meet of two dataflow states (`'top` is the identity element). */
@@ -1549,7 +1673,7 @@ function xaAirOptLSbposXferInsts(insts, i, n, sb, posM, posV, nzV, fixV, sbLoads
     const attrs = xaAirInstAttrs(ins);
     const fixV_2 = (
       ((!(d0 === null)) && al_truthy(xaAirOptLSbposDefAddsFixP(op, ins, fixV)))
-        ? mapPut(fixV, d0, true)
+        ? xaAirOptLSbposSetPut(fixV, d0)
         : fixV
     );
     if (((!(d0 === null)) &&
@@ -1584,8 +1708,7 @@ function xaAirOptLSbposDelParams(params, fixV) {
   if ((params === null)) {
     return fixV;
   } else {
-    const pn = xaAirVParamName(head(params));
-    return xaAirOptLSbposDelParams(tail(params), (fixV.has(pn) ? mapDel(fixV, pn) : fixV));
+    return xaAirOptLSbposDelParams(tail(params), xaAirOptLSbposSetDel(fixV, xaAirVParamName(head(params))));
   }
 }
 
@@ -1604,7 +1727,7 @@ function xaAirOptLSbposBindParamsLoop(params, eargs, oldFix, curFix) {
       xaAirVHasFactP(xaAirVParamFacts(p), "fix"),
       () => xaAirOptLSbposOpIsFixP(head(eargs), pt, oldFix)
     );
-    const nf = (al_truthy(ok) ? mapPut(curFix, pn, true) : (curFix.has(pn) ? mapDel(curFix, pn) : curFix));
+    const nf = (al_truthy(ok) ? xaAirOptLSbposSetPut(curFix, pn) : xaAirOptLSbposSetDel(curFix, pn));
     return xaAirOptLSbposBindParamsLoop(tail(params), tail(eargs), oldFix, nf);
   }
 }
@@ -1658,11 +1781,11 @@ function xaAirOptLSbposBrArmState(outPair, cOp, isTrueP, bt, bf, info) {
     } else {
       const gv = (gt0M.get(cn) ?? null);
       const gp = ((gv === null) ? null : (vbM.get(gv) ?? null));
-      const pos1 = ((gv === null) ? posM : mapPut(posM, gv, true));
-      const pv1 = ((gp === null) ? posV : mapPut(posV, gp, true));
-      const nz1 = ((gp === null) ? nzV : mapPut(nzV, gp, true));
+      const pos1 = ((gv === null) ? posM : xaAirOptLSbposSetPut(posM, gv));
+      const pv1 = ((gp === null) ? posV : xaAirOptLSbposSetPut(posV, gp));
+      const nz1 = ((gp === null) ? nzV : xaAirOptLSbposSetPut(nzV, gp));
       const fp = (fixM.get(cn) ?? null);
-      const fx1 = ((fp === null) ? fixV : mapPut(fixV, fp, true));
+      const fx1 = ((fp === null) ? fixV : xaAirOptLSbposSetPut(fixV, fp));
       return [sb, pos1, pv1, nz1, fx1];
     }
   }
@@ -1754,7 +1877,8 @@ function xaAirOptLSbposMeetPreds(ps, dstB, bparams, blocks, outM, blkidx, info, 
  * immutable parameter facts hold on every reachable block including handlers.
  */
 function xaAirOptLSbposBotInit(initFixV) {
-  return [null, new Map(), new Map(), new Map(), initFixV];
+  const e = xaAirOptLSbposSetEmpty();
+  return [null, e, e, e, initFixV];
 }
 
 /** Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs). */
@@ -1772,12 +1896,24 @@ function xaAirOptLSbposXferFixOnly(insts, i, n, fixV) {
     } else {
       const op0 = xaAirInstOp(ins);
       const op = (stringp(op0) ? op0 : al_str(op0));
-      return xaAirOptLSbposXferFixOnly(insts, al_wrap((i + 1n)), n, (al_truthy(xaAirOptLSbposDefAddsFixP(op, ins, fixV)) ? mapPut(fixV, d0, true) : fixV));
+      return xaAirOptLSbposXferFixOnly(insts, al_wrap((i + 1n)), n, (al_truthy(xaAirOptLSbposDefAddsFixP(op, ins, fixV)) ? xaAirOptLSbposSetPut(fixV, d0) : fixV));
     }
   }
 }
 
-/** Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps). */
+/** True when any predecessor in `ps` has no computed exit state in `out-m` yet (backedge/cycle on first sweep). */
+// local
+function xaAirOptLSbposPredsMissP(ps, outM) {
+  if ((ps === null)) {
+    return null;
+  } else if (((outM.get(head(ps)) ?? null) === null)) {
+    return true;
+  } else {
+    return xaAirOptLSbposPredsMissP(tail(ps), outM);
+  }
+}
+
+/** Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps; 1 sweep on acyclic CFGs). */
 // local
 /** @param {ReadonlyMap<unknown, unknown>} inM @unique inM: !map */
 function xaAirOptLSbposFixU(iter, maxIter, fullRpo, rpo, blocks, preds, blkidx, info, initBot, inM, outM, chg) {
@@ -1793,14 +1929,24 @@ function xaAirOptLSbposFixU(iter, maxIter, fullRpo, rpo, blocks, preds, blkidx, 
     const b = head(rpo);
     const ps = (preds.get(b) ?? null);
     const bparams = ((b === 0n) ? null : xaAirBlkParams(al_vec_ref(blocks, b)));
-    const stIn0 = (((b === 0n) || al_eq(ps, sym("handler")) || (ps === null)) ? initBot : (() => {
-      const m = xaAirOptLSbposMeetPreds(ps, b, bparams, blocks, outM, blkidx, info, sym("top"));
-      if (al_eq(m, sym("top"))) {
-        return initBot;
-      } else {
-        return m;
-      }
-    })());
+    const isRoot = (al_bool((b === 0n)) || (al_eq(ps, sym("handler")) || al_bool((ps === null))));
+    const miss0 = (
+      (iter === 0n)
+        ? ((!al_truthy(chg)) ? ((!al_truthy(isRoot)) ? xaAirOptLSbposPredsMissP(ps, outM) : null) : null)
+        : null
+    );
+    const stIn0 = (
+      al_truthy(isRoot)
+        ? initBot
+        : (() => {
+          const m = xaAirOptLSbposMeetPreds(ps, b, bparams, blocks, outM, blkidx, info, sym("top"));
+          if (al_eq(m, sym("top"))) {
+            return initBot;
+          } else {
+            return m;
+          }
+        })()
+    );
     const stIn = (
       (bparams === null)
         ? stIn0
@@ -1831,7 +1977,7 @@ function xaAirOptLSbposFixU(iter, maxIter, fullRpo, rpo, blocks, preds, blkidx, 
         )
         : (outM.get(b) ?? null)
     );
-    return xaAirOptLSbposFixU(iter, maxIter, fullRpo, tail(rpo), blocks, preds, blkidx, info, initBot, (al_truthy(bchg) ? mapPut(inM, b, stIn) : inM), (al_truthy(bchg) ? mapPut(outM, b, outPair) : outM), (al_truthy(chg) ? chg : bchg));
+    return xaAirOptLSbposFixU(iter, maxIter, fullRpo, tail(rpo), blocks, preds, blkidx, info, initBot, (al_truthy(bchg) ? mapPut(inM, b, stIn) : inM), (al_truthy(bchg) ? mapPut(outM, b, outPair) : outM), (al_truthy(chg) ? chg : ((iter === 0n) ? miss0 : bchg)));
   }
 }
 
@@ -1941,7 +2087,7 @@ function xaAirOptLSbposRwRpo(rpo, blocks, inM, info, foldedB1, blksM) {
     const blk = al_vec_ref(blocks, b);
     const st = (inM.get(b) ?? null);
     const insts = xaAirBlkInsts(blk);
-    const rr = xaAirOptLSbposRwInsts(insts, 0n, al_len(insts), nth(0n, st), nth(1n, st), nth(2n, st), nth(3n, st), nth(4n, st), new Map(), info, foldedB1, null, null);
+    const rr = xaAirOptLSbposRwInsts(insts, 0n, al_len(insts), nth(0n, st), al_vec_ref(nth(1n, st), 0n), al_vec_ref(nth(2n, st), 0n), al_vec_ref(nth(3n, st), 0n), al_vec_ref(nth(4n, st), 0n), new Map(), info, foldedB1, null, null);
     const ninsts = nth(0n, rr);
     const fb1 = nth(1n, rr);
     const ichg = nth(2n, rr);
@@ -2398,7 +2544,7 @@ function xaAirOptLSbPosCore(blocks, blkidx, rrOpt, hasHnd, hasHcase) {
       if ((preds === null)) {
         return cons(blocks, null);
       } else {
-        const initFixV = xaAirOptLSbposInitFixVParams(xaAirBlkParams(al_vec_ref(blocks, 0n)), new Map());
+        const initFixV = xaAirOptLSbposInitFixVParams(xaAirBlkParams(al_vec_ref(blocks, 0n)), xaAirOptLSbposSetEmpty());
         const initBot = xaAirOptLSbposBotInit(initFixV);
         const fxp = xaAirOptLSbposFixpoint(0n, 12n, rpo, blocks, preds, blkidx, info, initBot, new Map(), new Map());
         if ((fxp === null)) {

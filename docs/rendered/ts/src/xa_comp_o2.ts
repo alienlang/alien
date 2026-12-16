@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 178 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -38,6 +41,11 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Checks whether a variable name appears in a binder symbol list (`mv-let`/`lambda`) so shadowing stops search. */
@@ -65,21 +73,6 @@ export function xaEuvBndsHasP(bnds: unknown, vname: unknown): unknown {
   }
 }
 
-/** Queues `let*` initializer RHSs and body onto the variable-use stack, stopping once a binding shadows `vname`. */
-export function xaEuvPushLetstar(bnds: unknown, body: unknown, stk: unknown, vname: unknown): unknown {
-  if ((bnds === null)) {
-    return xaRevPrepend(body, stk);
-  } else {
-    const b = head(bnds);
-    const s1 = cons(nth(1n, b), stk);
-    if ((pairp(b) && al_equal(al_str(xaMacBndVar(b)), vname))) {
-      return s1;
-    } else {
-      return xaEuvPushLetstar(tail(bnds), body, s1, vname);
-    }
-  }
-}
-
 /** Lexical-scope-aware explicit-stack scan testing whether `vname` occurs free in any queued expression. */
 export function xaEuvLoop(stk: unknown, vname: unknown): unknown {
   if ((stk === null)) {
@@ -92,6 +85,20 @@ export function xaEuvLoop(stk: unknown, vname: unknown): unknown {
         return true;
       } else {
         return xaEuvLoop(rem, vname);
+      }
+    } else if ((vecp(expr) && (al_len(expr) === 3n) && al_eq(al_vec_ref(expr, 0n), sym("xa-euv-ls")))) {
+      const bnds = al_vec_ref(expr, 1n);
+      const body = al_vec_ref(expr, 2n);
+      if ((bnds === null)) {
+        return xaEuvLoop(xaRevPrepend(body, rem), vname);
+      } else {
+        const b = head(bnds);
+        const rhs = nth(1n, b);
+        if ((pairp(b) && al_equal(al_str(xaMacBndVar(b)), vname))) {
+          return xaEuvLoop(cons(rhs, rem), vname);
+        } else {
+          return xaEuvLoop(cons(rhs, cons([sym("xa-euv-ls"), tail(bnds), body], rem)), vname);
+        }
       }
     } else if ((pairp(expr) === null)) {
       return xaEuvLoop(rem, vname);
@@ -113,7 +120,7 @@ export function xaEuvLoop(stk: unknown, vname: unknown): unknown {
             return xaEuvLoop(xaRevPrepend(tail(args), s1), vname);
           }
         } else if (al_equal(hn, "let*")) {
-          return xaEuvLoop(xaEuvPushLetstar(head(args), tail(args), rem, vname), vname);
+          return xaEuvLoop(cons([sym("xa-euv-ls"), head(args), tail(args)], rem), vname);
         } else if (al_equal(hn, "mv-let")) {
           const s1 = cons(nth(1n, args), rem);
           if (al_truthy(xaEuvSymInListP(head(args), vname))) {
@@ -3227,6 +3234,657 @@ export function xaO2TryCseIn(vname: unknown, rhs: unknown, scope: unknown, allb:
         }
       }
     }
+  }
+}
+
+/** Prepends canonical prefix-free key segments for atomic or `(quote atom)` arg `a` onto reversed `acc`, or nil if non-flat. */
+// local
+function xaO2CseArgPush(a: unknown, acc: unknown): unknown {
+  if ((a === null)) {
+    return cons(" n", acc);
+  } else if (symbolp(a)) {
+    const s = al_str(a);
+    return cons(s, cons(":", cons(al_str(al_len(s)), cons(" s", acc))));
+  } else if (stringp(a)) {
+    return cons(a, cons(":", cons(al_str(al_len(a)), cons(" q", acc))));
+  } else if (al_truthy(xaO2FixnumLitP(a))) {
+    return cons(al_str(a), cons(" i", acc));
+  } else if ((pairp(a) &&
+    symbolp(head(a)) &&
+    al_equal(al_str(head(a)), "quote") &&
+    pairp(tail(a)) &&
+    (tail(tail(a)) === null))) {
+    const qv = nth(1n, a);
+    if ((qv === null)) {
+      return cons(" Qn", acc);
+    } else if (symbolp(qv)) {
+      const s = al_str(qv);
+      return cons(s, cons(":", cons(al_str(al_len(s)), cons(" Qs", acc))));
+    } else if (stringp(qv)) {
+      return cons(qv, cons(":", cons(al_str(al_len(qv)), cons(" Qq", acc))));
+    } else if (al_truthy(xaO2FixnumLitP(qv))) {
+      return cons(al_str(qv), cons(" Qi", acc));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Collects canonical key segments for flat CSE arguments `args` in reverse onto `acc`, joining once via `bytes-concat`. */
+// local
+function xaO2CseArgsKey(args: unknown, acc: unknown): unknown {
+  if ((args === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const na = xaO2CseArgPush(head(args), acc);
+    if ((na === null)) {
+      return null;
+    } else {
+      return xaO2CseArgsKey(tail(args), na);
+    }
+  }
+}
+
+/** Returns an injective canonical key string when `expr` is a flat CSE-shaped call `(op atom...)`, else nil. */
+export function xaO2CseFlatKey(expr: unknown): unknown {
+  if (((pairp(expr) === null) || (symbolp(head(expr)) === null))) {
+    return null;
+  } else {
+    const hn = al_str(head(expr));
+    if ((al_truthy(xaO2SpecialHeadP(hn)) || al_truthy(xaO2NoncallHeadP(hn)))) {
+      return null;
+    } else {
+      return xaO2CseArgsKey(tail(expr), [hn, ":", al_str(al_len(hn))]);
+    }
+  }
+}
+
+/** Explicit-stack lexical free-variable collector matching `xa-euv-loop`, updating `!map` `fvs` in place. */
+/** @unique fvs: !map, -> !map */
+export function xaO2FvAdd(stk: unknown, fvs: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((stk === null)) {
+    return fvs;
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    const expr = head(top);
+    const shad = tail(top);
+    if (symbolp(expr)) {
+      const nm = al_str(expr);
+      return xaO2FvAdd(rem, ((!(xaSbHasP(nm, shad) === null)) ? fvs : mapPut(fvs, nm, true)));
+    } else if ((pairp(expr) === null)) {
+      return xaO2FvAdd(rem, fvs);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2FvAdd(xaPushExprsWith(shad, rem, expr), fvs);
+      } else {
+        const hn = al_str(hd);
+        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2FvAdd(rem, fvs);
+        } else if (al_equal(hn, "let")) {
+          const bnds = head(args);
+          const nshad = xaSymSetAddList(xaCapLetNames(bnds, null), shad);
+          return xaO2FvAdd(xaPushLetRhss(bnds, shad, xaPushExprsWith(nshad, rem, tail(args))), fvs);
+        } else if (al_equal(hn, "let*")) {
+          const p = xaO2OrdPushLetstar(head(args), shad, rem);
+          return xaO2FvAdd(xaPushExprsWith(head(p), tail(p), tail(args)), fvs);
+        } else if (al_equal(hn, "mv-let")) {
+          const nshad = xaSymSetAddList(head(args), shad);
+          return xaO2FvAdd(cons(cons(nth(1n, args), shad), xaPushExprsWith(nshad, rem, tail(tail(args)))), fvs);
+        } else if (al_equal(hn, "lambda")) {
+          return xaO2FvAdd(xaPushExprsWith(xaSymSetAddList(head(args), shad), rem, tail(args)), fvs);
+        } else if (al_equal(hn, "case")) {
+          return xaO2FvAdd(cons(cons(head(args), shad), xaPushCaseClauses(tail(args), shad, rem)), fvs);
+        } else if (al_equal(hn, "cond")) {
+          return xaO2FvAdd(xaPushCondClauses(args, shad, rem), fvs);
+        } else if (al_equal(hn, "__xa_setq")) {
+          const tn = al_str(head(args));
+          const f1: ReadonlyMap<unknown, unknown> = ((!(xaSbHasP(tn, shad) === null)) ? fvs : mapPut(fvs, tn, true)); // !unique
+          return xaO2FvAdd(cons(cons(nth(1n, args), shad), rem), f1);
+        } else if (al_equal(hn, "__xa_uniq")) {
+          return xaO2FvAdd((pairp(tail(args)) ? cons(cons(nth(1n, args), shad), rem) : rem), fvs);
+        } else if ((al_equal(hn, "if") ||
+          al_equal(hn, "and") ||
+          al_equal(hn, "or") ||
+          al_equal(hn, "progn") ||
+          al_equal(hn, "__xa_while") ||
+          al_equal(hn, "catch-return") ||
+          al_equal(hn, "return-val") ||
+          al_equal(hn, "values") ||
+          al_equal(hn, "with-arena"))) {
+          return xaO2FvAdd(xaPushExprsWith(shad, rem, args), fvs);
+        } else {
+          return xaO2FvAdd(xaPushExprsWith(shad, rem, args), ((!(xaSbHasP(hn, shad) === null)) ? fvs : mapPut(fvs, hn, true)));
+        }
+      }
+    }
+  }
+}
+
+/** Explicit-stack collector of flat CSE keys (`track-dups=nil` returns `seen`; `track-dups=t` returns `dups`). */
+/** @unique seen: !map, dups: !map, -> !map */
+export function xaO2CexScan(stk: unknown, seen: ReadonlyMap<unknown, unknown>, dups: ReadonlyMap<unknown, unknown>, trackDups: unknown): ReadonlyMap<unknown, unknown> {
+  if ((stk === null)) {
+    if (al_truthy(trackDups)) {
+      return dups;
+    } else {
+      return seen;
+    }
+  } else {
+    const expr = head(stk);
+    const rem = tail(stk);
+    if ((pairp(expr) === null)) {
+      return xaO2CexScan(rem, seen, dups, trackDups);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2CexScan(xaRevPrepend(expr, rem), seen, dups, trackDups);
+      } else {
+        switch (hd) {
+          case sym("quote"):
+          {
+            return xaO2CexScan(rem, seen, dups, trackDups);
+          }
+          case sym("let"):
+          case sym("let*"):
+          {
+            return xaO2CexScan(xaPushMcRhss(head(args), xaRevPrepend(tail(args), rem)), seen, dups, trackDups);
+          }
+          case sym("mv-let"):
+          {
+            return xaO2CexScan(cons(nth(1n, args), xaRevPrepend(tail(tail(args)), rem)), seen, dups, trackDups);
+          }
+          case sym("lambda"):
+          {
+            return xaO2CexScan(xaRevPrepend(tail(args), rem), seen, dups, trackDups);
+          }
+          case sym("case"):
+          {
+            return xaO2CexScan(cons(head(args), xaRefScanPushCase(tail(args), rem)), seen, dups, trackDups);
+          }
+          case sym("cond"):
+          {
+            return xaO2CexScan(xaLeafCondPush(args, rem), seen, dups, trackDups);
+          }
+          default:
+          {
+            const hn = al_str(hd);
+            if (al_equal(hn, "__xa_vec_lit")) {
+              return xaO2CexScan(rem, seen, dups, trackDups);
+            } else if (al_equal(hn, "__xa_setq")) {
+              return xaO2CexScan((pairp(tail(args)) ? cons(nth(1n, args), rem) : rem), seen, dups, trackDups);
+            } else {
+              const k = xaO2CseFlatKey(expr);
+              if ((k === null)) {
+                return xaO2CexScan(xaRevPrepend(args, rem), seen, dups, trackDups);
+              } else if ((al_truthy(trackDups) && seen.has(k))) {
+                return xaO2CexScan(rem, seen, mapPut(dups, k, true), trackDups);
+              } else {
+                return xaO2CexScan(rem, mapPut(seen, k, true), dups, trackDups);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Returns the current scope-local binding version of `nm` in `vers` (0 when unshadowed). */
+// local
+function xaO2CseTdVer(vers: unknown, nm: unknown): unknown {
+  const v = (vers.get(nm) ?? null);
+  if ((v === null)) {
+    return 0n;
+  } else {
+    return v;
+  }
+}
+
+/** Increments the scope-local binding version of variable name `nm` in `vers` in O(1). */
+// local
+function xaO2CseTdBump1(nm: unknown, vers: unknown): unknown {
+  return mapPut(vers, nm, al_wrap((xaO2CseTdVer(vers, nm) + 1n)));
+}
+
+/** Increments scope-local binding versions for every symbol or string name in `xs`. */
+// local
+function xaO2CseTdBumpXs(xs: unknown, vers: unknown): unknown {
+  if ((xs === null)) {
+    return vers;
+  } else {
+    const x = head(xs);
+    return xaO2CseTdBumpXs(tail(xs), xaO2CseTdBump1((symbolp(x) ? al_str(x) : x), vers));
+  }
+}
+
+/** Snapshots `(nm . ver)` pairs for every watched name in `watched` against current `vers`. */
+// local
+function xaO2CseTdSnap(watched: unknown, vers: unknown, acc: unknown): unknown {
+  if ((watched === null)) {
+    return acc;
+  } else {
+    const nm = head(watched);
+    return xaO2CseTdSnap(tail(watched), vers, cons(cons(nm, xaO2CseTdVer(vers, nm)), acc));
+  }
+}
+
+/** True when every `(nm . ver)` pair in `wvers` still matches its current binding version in `vers`. */
+// local
+function xaO2CseTdWversOkP(wvers: unknown, vers: unknown): unknown {
+  if ((wvers === null)) {
+    return true;
+  } else {
+    const p = head(wvers);
+    return ((xaO2CseTdVer(vers, head(p)) === tail(p)) ? xaO2CseTdWversOkP(tail(wvers), vers) : null);
+  }
+}
+
+/** Looks up a live capture-safe copy-prop replacement for `nm` in `cpenv`, returning `(t . repl)` or nil. */
+// local
+function xaO2CseTdCpHit(nm: unknown, cpenv: unknown, vers: unknown): unknown {
+  const hit = (cpenv.get(nm) ?? null);
+  if (((!(hit === null)) &&
+    (xaO2CseTdVer(vers, nm) === al_vec_ref(hit, 1n)) &&
+    al_truthy((() => {
+      const rnm = al_vec_ref(hit, 2n);
+      return (al_bool((rnm === null)) || al_bool((xaO2CseTdVer(vers, rnm) === al_vec_ref(hit, 3n))));
+    })()))) {
+    return cons(true, al_vec_ref(hit, 0n));
+  } else {
+    return null;
+  }
+}
+
+/** Looks up a live CSE replacement for flat call `expr` with key `k` in `avail` under `vers`, else returns `expr`. */
+// local
+function xaO2CseTdAvailHit(k: unknown, expr: unknown, avail: unknown, vers: unknown): unknown {
+  const hit = ((k === null) ? null : (avail.get(k) ?? null));
+  if (((!(hit === null)) &&
+    al_truthy(xaO2CseTdWversOkP(nth(2n, hit), vers)) &&
+    al_truthy(xaAstEqualP(expr, nth(1n, hit))))) {
+    return stringToSymbol(nth(0n, hit));
+  } else {
+    return expr;
+  }
+}
+
+/** Explicit-stack list driver for top-down versioned CSE and copy-prop substitution. */
+// local
+function xaO2CseTdList(xs: unknown, avail: unknown, cpenv: unknown, vers: unknown, kstk: unknown): unknown {
+  if ((xs === null)) {
+    return xaO2CseTdCont(null, kstk);
+  } else if (((al_len(avail) === 0n) && (al_len(cpenv) === 0n))) {
+    return xaO2CseTdCont(xs, kstk);
+  } else {
+    return xaO2CseTdEval(head(xs), avail, cpenv, vers, cons([0n, null, tail(xs), avail, cpenv, vers], kstk));
+  }
+}
+
+/** Explicit-stack `case` clause rewriter for top-down versioned CSE and copy-prop substitution. */
+// local
+function xaO2CseTdClauses(cls: unknown, avail: unknown, cpenv: unknown, vers: unknown, kstk: unknown): unknown {
+  if ((cls === null)) {
+    return xaO2CseTdCont(null, kstk);
+  } else {
+    return xaO2CseTdList(tail(head(cls)), avail, cpenv, vers, cons([4n, null, tail(cls), head(head(cls)), avail, cpenv, vers], kstk));
+  }
+}
+
+/** Explicit-stack top-down versioned CSE and copy-prop expression rewriter respecting lexical shadowing. */
+// local
+function xaO2CseTdEval(expr: unknown, avail: unknown, cpenv: unknown, vers: unknown, kstk: unknown): unknown {
+  if (((al_len(avail) === 0n) && (al_len(cpenv) === 0n))) {
+    return xaO2CseTdCont(expr, kstk);
+  } else if (symbolp(expr)) {
+    const cp = ((al_len(cpenv) === 0n) ? null : xaO2CseTdCpHit(al_str(expr), cpenv, vers));
+    return xaO2CseTdCont(((cp === null) ? expr : tail(cp)), kstk);
+  } else if ((pairp(expr) === null)) {
+    return xaO2CseTdCont(expr, kstk);
+  } else {
+    const hd = head(expr);
+    const args = tail(expr);
+    if ((symbolp(hd) === null)) {
+      return xaO2CseTdList(expr, avail, cpenv, vers, kstk);
+    } else {
+      switch (hd) {
+        case sym("quote"):
+        {
+          return xaO2CseTdCont(expr, kstk);
+        }
+        case sym("let"):
+        case sym("let*"):
+        {
+          const bnds = head(args);
+          if ((bnds === null)) {
+            return xaO2CseTdList(tail(args), avail, cpenv, vers, cons([1n, [hd, null]], kstk));
+          } else {
+            const b0 = head(bnds);
+            return xaO2CseTdEval(nth(1n, b0), avail, cpenv, vers, cons(
+              [2n, hd, null, tail(bnds), tail(args), head(b0), avail, cpenv, vers, al_eq(hd, sym("let*"))],
+              kstk
+            ));
+          }
+        }
+        case sym("cond"):
+        {
+          if ((args === null)) {
+            return xaO2CseTdCont(expr, kstk);
+          } else {
+            return xaO2CseTdList(head(args), avail, cpenv, vers, cons([3n, null, tail(args), avail, cpenv, vers], cons([1n, [hd]], kstk)));
+          }
+        }
+        case sym("case"):
+        {
+          return xaO2CseTdEval(head(args), avail, cpenv, vers, cons([5n, hd, tail(args), avail, cpenv, vers], kstk));
+        }
+        case sym("mv-let"):
+        {
+          return xaO2CseTdEval(nth(1n, args), avail, cpenv, vers, cons([6n, head(args), tail(tail(args)), avail, cpenv, vers], kstk));
+        }
+        case sym("lambda"):
+        {
+          return xaO2CseTdList(tail(args), avail, cpenv, xaO2CseTdBumpXs(head(args), vers), cons([1n, [hd, head(args)]], kstk));
+        }
+        default:
+        {
+          const hn = al_str(hd);
+          if (al_equal(hn, "__xa_vec_lit")) {
+            return xaO2CseTdCont(expr, kstk);
+          } else if (al_equal(hn, "__xa_setq")) {
+            return xaO2CseTdList(tail(args), avail, cpenv, vers, cons([1n, [hd, head(args)]], kstk));
+          } else if ((al_len(cpenv) === 0n)) {
+            const k = xaO2CseFlatKey(expr);
+            if ((!(k === null))) {
+              return xaO2CseTdCont(xaO2CseTdAvailHit(k, expr, avail, vers), kstk);
+            } else {
+              return xaO2CseTdList(args, avail, cpenv, vers, cons([1n, [hd]], kstk));
+            }
+          } else {
+            const spec = al_or(xaO2SpecialHeadP(hn), () => xaO2NoncallHeadP(hn));
+            const hcp = (al_truthy(spec) ? null : xaO2CseTdCpHit(hn, cpenv, vers));
+            const op = ((hcp === null) ? hd : [sym("progn"), tail(hcp)]);
+            return xaO2CseTdList(args, avail, cpenv, vers, cons(
+              (
+                ((hcp === null) && (!al_truthy(spec)) && (al_len(avail) > 0n))
+                  ? [7n, op, avail, vers]
+                  : [1n, [op]]
+              ),
+              kstk
+            ));
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Continuation machine rebuilding ASTs during top-down versioned CSE and copy-prop substitution. */
+// local
+function xaO2CseTdCont(val: unknown, kstk: unknown): unknown {
+  if ((kstk === null)) {
+    return val;
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const kind = al_vec_ref(fr, 0n);
+    switch (kind) {
+      case 0n:
+      {
+        const ndone = cons(val, al_vec_ref(fr, 1n));
+        const todo = al_vec_ref(fr, 2n);
+        if ((todo === null)) {
+          return xaO2CseTdCont(reverse(ndone), rem);
+        } else {
+          return xaO2CseTdEval(head(todo), al_vec_ref(fr, 3n), al_vec_ref(fr, 4n), al_vec_ref(fr, 5n), cons([0n, ndone, tail(todo), al_vec_ref(fr, 3n), al_vec_ref(fr, 4n), al_vec_ref(fr, 5n)], rem));
+        }
+      }
+      case 1n:
+      {
+        return xaO2CseTdCont(xaAppendFast(al_vec_ref(fr, 1n), val), rem);
+      }
+      case 2n:
+      {
+        const hd = al_vec_ref(fr, 1n);
+        const vsym = al_vec_ref(fr, 5n);
+        const ndone = cons([vsym, val], al_vec_ref(fr, 2n));
+        const btodo = al_vec_ref(fr, 3n);
+        const body = al_vec_ref(fr, 4n);
+        const av = al_vec_ref(fr, 6n);
+        const cp = al_vec_ref(fr, 7n);
+        const vs = al_vec_ref(fr, 8n);
+        if (al_truthy(al_vec_ref(fr, 9n))) {
+          const vs1 = xaO2CseTdBump1(al_str(xaMacBndVar([vsym, null])), vs);
+          if ((btodo === null)) {
+            return xaO2CseTdList(body, av, cp, vs1, cons([1n, [hd, reverse(ndone)]], rem));
+          } else {
+            const bn = head(btodo);
+            return xaO2CseTdEval(nth(1n, bn), av, cp, vs1, cons([2n, hd, ndone, tail(btodo), body, head(bn), av, cp, vs1, true], rem));
+          }
+        } else if ((btodo === null)) {
+          const rbnds = reverse(ndone);
+          const vs1 = xaO2CseTdBumpXs(xaCapLetNames(rbnds, null), vs);
+          return xaO2CseTdList(body, av, cp, vs1, cons([1n, [hd, rbnds]], rem));
+        } else {
+          const bn = head(btodo);
+          return xaO2CseTdEval(nth(1n, bn), av, cp, vs, cons([2n, hd, ndone, tail(btodo), body, head(bn), av, cp, vs, null], rem));
+        }
+      }
+      case 3n:
+      {
+        const ndone = cons(val, al_vec_ref(fr, 1n));
+        const todo = al_vec_ref(fr, 2n);
+        if ((todo === null)) {
+          return xaO2CseTdCont(reverse(ndone), rem);
+        } else {
+          return xaO2CseTdList(head(todo), al_vec_ref(fr, 3n), al_vec_ref(fr, 4n), al_vec_ref(fr, 5n), cons([3n, ndone, tail(todo), al_vec_ref(fr, 3n), al_vec_ref(fr, 4n), al_vec_ref(fr, 5n)], rem));
+        }
+      }
+      case 4n:
+      {
+        const ndone = cons(cons(al_vec_ref(fr, 3n), val), al_vec_ref(fr, 1n));
+        const todo = al_vec_ref(fr, 2n);
+        if ((todo === null)) {
+          return xaO2CseTdCont(reverse(ndone), rem);
+        } else {
+          const nxt = head(todo);
+          return xaO2CseTdList(tail(nxt), al_vec_ref(fr, 4n), al_vec_ref(fr, 5n), al_vec_ref(fr, 6n), cons(
+            [4n, ndone, tail(todo), head(nxt), al_vec_ref(fr, 4n), al_vec_ref(fr, 5n), al_vec_ref(fr, 6n)],
+            rem
+          ));
+        }
+      }
+      case 5n:
+      {
+        return xaO2CseTdClauses(al_vec_ref(fr, 2n), al_vec_ref(fr, 3n), al_vec_ref(fr, 4n), al_vec_ref(fr, 5n), cons([1n, [al_vec_ref(fr, 1n), val]], rem));
+      }
+      case 7n:
+      {
+        const call = cons(al_vec_ref(fr, 1n), val);
+        return xaO2CseTdCont(xaO2CseTdAvailHit(xaO2CseFlatKey(call), call, al_vec_ref(fr, 2n), al_vec_ref(fr, 3n)), rem);
+      }
+      default:
+      {
+        const vars = al_vec_ref(fr, 1n);
+        return xaO2CseTdList(al_vec_ref(fr, 2n), al_vec_ref(fr, 3n), al_vec_ref(fr, 4n), xaO2CseTdBumpXs(vars, al_vec_ref(fr, 5n)), cons([1n, [sym("mv-let"), vars, val]], rem));
+      }
+    }
+  }
+}
+
+/** True when any untyped binding in `rbnds` has an atomic or quoted-symbol RHS eligible for top-down copy-prop. */
+// local
+function xaO2LetstarHasCpP(rbnds: unknown): unknown {
+  if ((rbnds === null)) {
+    return null;
+  } else {
+    const b = head(rbnds);
+    const rhs = nth(1n, b);
+    return al_or(
+      (
+        (pairp(head(b)) === null)
+          ? (
+            (rhs === null)
+              ? true
+              : (
+                symbolp(rhs)
+                  ? true
+                  : al_or(
+                    xaO2FixnumLitP(rhs),
+                    () => (
+                      pairp(rhs) &&
+                      (
+                        symbolp(head(rhs)) &&
+                        (
+                          al_equal(al_str(head(rhs)), "quote") &&
+                          (pairp(tail(rhs)) && (al_bool((tail(tail(rhs)) === null)) && symbolp(nth(1n, rhs))))
+                        )
+                      )
+                    )
+                  )
+              )
+          )
+          : null
+      ),
+      () => xaO2LetstarHasCpP(tail(rbnds))
+    );
+  }
+}
+
+/** Builds forward list of booleans `suffix-has-ffi[k]` (true when any later binding RHS or `curbody` has FFI/impure calls). */
+// local
+function xaO2LetstarSuffixFfi(rbnds: unknown, curFfi: unknown, funs: unknown, ctxinfo: unknown, acc: unknown): unknown {
+  if ((rbnds === null)) {
+    return acc;
+  } else {
+    return xaO2LetstarSuffixFfi(tail(rbnds), (al_truthy(curFfi) ? curFfi : xaO2CseScopeHasFfiP([nth(1n, head(rbnds))], funs, ctxinfo)), funs, ctxinfo, cons(curFfi, acc));
+  }
+}
+
+/** Updates `cpenv` for binding `bnm -> rhs` under version map `vers1`, storing live capture versions when `cp-ok`. */
+// local
+function xaO2LetstarTdCpenv(cpOk: unknown, bnm: unknown, rhs: unknown, cpenv: unknown, vers1: unknown): unknown {
+  if (al_truthy(cpOk)) {
+    const rnm = xaO2CopyPropSymName(rhs);
+    return mapPut(cpenv, bnm, [rhs, xaO2CseTdVer(vers1, bnm), rnm, ((rnm === null) ? 0n : xaO2CseTdVer(vers1, rnm))]);
+  } else if (cpenv.has(bnm)) {
+    return mapDel(cpenv, bnm);
+  } else {
+    return cpenv;
+  }
+}
+
+/** Single-pass top-down versioned copy-prop and duplicate-gated CSE over `let*` bindings and body. */
+// local
+function xaO2LetstarTdLoop(bnds: unknown, envs: unknown, sffi: unknown, dups: unknown, avail: unknown, cpenv: unknown, vers: unknown, outRbnds: unknown, curbody: unknown, mset: unknown, globs: unknown, ctxinfo: unknown): unknown {
+  if ((bnds === null)) {
+    return cons(
+      outRbnds,
+      (
+        ((al_len(avail) === 0n) && (al_len(cpenv) === 0n))
+          ? curbody
+          : xaO2CseTdList(curbody, avail, cpenv, vers, null)
+      )
+    );
+  } else {
+    const b = head(bnds);
+    const env = head(envs);
+    const rhs0 = nth(1n, b);
+    const rhs = (
+      (((al_len(avail) === 0n) && (al_len(cpenv) === 0n)) ||
+        ((pairp(rhs0) === null) && (symbolp(rhs0) === null)))
+        ? rhs0
+        : xaO2CseTdEval(rhs0, avail, cpenv, vers, null)
+    );
+    const bnm = al_str(xaMacBndVar(b));
+    const typed = pairp(head(b));
+    const oshad = nth(0n, env);
+    const vers1 = xaO2CseTdBump1(bnm, vers);
+    const cpOk = (
+      (typed === null)
+        ? (
+          (xaO2UniqSymP(rhs, ctxinfo) === null)
+            ? (
+              (xaSbHasP(bnm, mset) === null)
+                ? xaO2CopyPropRhsP(rhs, bnm, mset, globs, xaSbHasP("t", oshad), oshad)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const ck = ((al_truthy(typed) || al_truthy(cpOk) || (al_len(dups) === 0n)) ? null : xaO2CseFlatKey(rhs));
+    const dupHit = (
+      (!(ck === null))
+        ? (
+          dups.has(ck)
+            ? true
+            : (
+              (!(al_eq(rhs, rhs0)))
+                ? (() => {
+                  const k0 = xaO2CseFlatKey(rhs0);
+                  return (al_bool((!(k0 === null))) && al_bool(dups.has(k0)));
+                })()
+                : null
+            )
+        )
+        : null
+    );
+    const watched = (
+      ((!al_truthy(dupHit)) ||
+        al_equal(bnm, "nil") ||
+        al_equal(bnm, "t") ||
+        (!(xaSbHasP(bnm, mset) === null)) ||
+        (!(xaSbGet(stringDowncase(bnm), globs) === null)))
+        ? null
+        : (() => {
+          const rtenv = nth(1n, env);
+          const opname = al_str(head(rhs));
+          const args = tail(rhs);
+          const argc = xaListLen(args);
+          if ((al_equal(opname, bnm) ||
+            (xaO2CseOpOkP(opname, args, argc, oshad, rtenv, mset, ctxinfo) === null) ||
+            ((!(ctxinfo === null)) &&
+              (!(xaSbGetVal(opname, nth(1n, ctxinfo)) === null)) &&
+              ((sffi === null) || al_truthy(head(sffi)))))) {
+            return null;
+          } else {
+            const ai = xaO2CseArgsInfo(args, bnm, rtenv, oshad, mset, globs, [bnm, opname]);
+            if ((ai === null)) {
+              return null;
+            } else {
+              return tail(ai);
+            }
+          }
+        })()
+    );
+    return xaO2LetstarTdLoop(tail(bnds), tail(envs), ((sffi === null) ? null : tail(sffi)), dups, (
+      (watched === null)
+        ? avail
+        : mapPut(avail, ck, [bnm, rhs, xaO2CseTdSnap(watched, vers1, null)])
+    ), xaO2LetstarTdCpenv(cpOk, bnm, rhs, cpenv, vers1), vers1, cons([head(b), rhs], outRbnds), curbody, mset, globs, ctxinfo);
+  }
+}
+
+/** Single-pass top-down versioned copy-prop and duplicate-gated scoped CSE for large `let*` blocks. */
+export function xaO2LetstarTdCse(rbnds: unknown, renvs: unknown, curbody: unknown, mset: unknown, globs: unknown, ctxinfo: unknown): unknown {
+  const dups = xaO2CexScan(xaPushMcRhss(rbnds, curbody), new Map(), new Map(), true);
+  const hasDups = al_bool((al_len(dups) > 0n));
+  if (((!al_truthy(hasDups)) && (xaO2LetstarHasCpP(rbnds) === null))) {
+    return cons(rbnds, curbody);
+  } else {
+    const funs = ((ctxinfo === null) ? null : nth(1n, ctxinfo));
+    const sffi = (
+      (al_truthy(hasDups) && (!(funs === null)))
+        ? xaO2LetstarSuffixFfi(rbnds, xaO2CseScopeHasFfiP(curbody, funs, ctxinfo), funs, ctxinfo, null)
+        : null
+    );
+    return xaO2LetstarTdLoop(reverse(rbnds), reverse(renvs), sffi, dups, new Map(), new Map(), new Map(), null, curbody, mset, globs, ctxinfo);
   }
 }
 

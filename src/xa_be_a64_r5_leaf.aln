@@ -1288,62 +1288,125 @@
                      (else (xa-be-a64-lh-jmp-tgt ins)))))
           (xa-be-a64-pp-ref-lbls (cdr xs) (if (null tgt) m (put m tgt t))))))))
 
-;; Remove all `[x29, off] -> reg` entries whose mapped reg is in bitmask `def-m`.
-(def- xa-be-a64-fp-kill-mask (ks def-m m)
+;; Delete every `[x29, off]` entry in `fm` whose current mapped register equals `r`.
+(def- xa-be-a64-fp-kill-offs (offs (r i64) fm)
+  (if (null offs)
+    fm
+    (let* ((o (car offs))
+           (cur (get fm o)))
+      (xa-be-a64-fp-kill-offs (cdr offs) r
+        (if (and (numberp cur) (fx= cur r)) (del fm o) fm)))))
+
+;; Remove all `[x29, off] -> r` entries from state `st` (`st[0..28]` reverse lists, `st[29]` forward map) in O(k).
+(def- xa-be-a64-fp-kill-reg ((r i64) (st !vec)) -> !vec
+  (let ((offs (vec-ref st r)))
+    (if (null offs)
+      st
+      (let ((fm1 (xa-be-a64-fp-kill-offs offs r (vec-ref st 29))))
+        (vec-set (vec-set st r nil) 29 fm1)))))
+
+;; Kill all `[x29, off] -> reg` entries whose reg bit is set in `mask`, clearing only matching reverse buckets.
+(def- xa-be-a64-fp-kill-mask ((mask i64) (r i64) (st !vec)) -> !vec
   (cond
-    ((null ks) m)
-    ((let ((r (get m (car ks)))) (and (numberp r) (not (fx= (fxand def-m (fxshl 1 r)) 0))))
-     (xa-be-a64-fp-kill-mask (cdr ks) def-m (del m (car ks))))
-    (t (xa-be-a64-fp-kill-mask (cdr ks) def-m m))))
+    ((fx= mask 0) st)
+    ((fx= (fxand mask 1) 0) (xa-be-a64-fp-kill-mask (fxshr mask 1) (fx+ r 1) st))
+    (t (xa-be-a64-fp-kill-mask (fxshr mask 1) (fx+ r 1) (xa-be-a64-fp-kill-reg r st)))))
+
+;; Reset active reverse-index buckets indicated by `mask` and clear forward map `st[29]` in place.
+(def- xa-be-a64-fp-clear-st ((mask i64) (r i64) (st !vec)) -> !vec
+  (cond
+    ((fx= mask 0) (if (fx= (map-len (vec-ref st 29)) 0) st (vec-set st 29 (map))))
+    ((fx= (fxand mask 1) 0) (xa-be-a64-fp-clear-st (fxshr mask 1) (fx+ r 1) st))
+    (t (xa-be-a64-fp-clear-st (fxshr mask 1) (fx+ r 1) (vec-set st r nil)))))
+
+;; Record `[x29, off] -> r` in forward map `st[29]` and reverse bucket `st[r]` unless already mapped to `r`.
+(def- xa-be-a64-fp-put ((off i64) (r i64) (st !vec)) -> !vec
+  (let* ((fm (vec-ref st 29))
+         (cur (get fm off)))
+    (if (and (numberp cur) (fx= cur r))
+      st
+      (let ((offs (vec-ref st r)))
+        (vec-set (vec-set st r (cons off offs)) 29 (put fm off r))))))
+
+;; Delete `[x29, off]` from forward map `st[29]` (stale reverse entries self-clean on register kill).
+(def- xa-be-a64-fp-del ((off i64) (st !vec)) -> !vec
+  (let ((fm (vec-ref st 29)))
+    (if (has fm off) (vec-set st 29 (del fm off)) st)))
 
 ;; Intra-block `[x29, off]` spill/root slot reload forwarding across conditional branches and unreferenced labels (`safe-min <= off < -8`).
-(def- xa-be-a64-pp-fwd-fp-loop (xs refl safe-min fm acc chg)
+(def- xa-be-a64-pp-fwd-fp-loop (xs refl safe-min (st !vec) (rm-mask i64) acc chg)
   (if (null xs)
     (if chg (reverse acc) nil)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
         ((and (eq op 'lbl) (not (null refl)) (not (has refl (cadr ins))))
-         (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm (cons ins acc) chg))
+         (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st rm-mask (cons ins acc) chg))
         ((or (eq op 'lbl) (eq op 'bl) (eq op 'blr) (eq op 'svc) (eq op 'b) (eq op 'b-far)
              (eq op 'ret) (eq op 'br) (eq op 'brk))
-         (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min (map) (cons ins acc) chg))
+         (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min (xa-be-a64-fp-clear-st rm-mask 0 st) 0 (cons ins acc) chg))
         ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (fx= (nth 2 ins) 29)
               (fx>= (nth 3 ins) safe-min) (fx< (nth 3 ins) -8) (fx< (nth 1 ins) 29))
          (let* ((rd (nth 1 ins)) (off (nth 3 ins))
+                (fm (vec-ref st 29))
                 (hit (if (has fm off) (get fm off) -1)))
            (cond
-             ((fx= hit rd) (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm acc t))
+             ((fx= hit rd) (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st rm-mask acc t))
              ((fx>= hit 0)
-              (let ((fm1 (xa-be-a64-fp-kill-mask (map-keys fm) (fxshl 1 rd) fm)))
-                (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min (put fm1 off hit) (cons (list 'mov-rr rd hit) acc) t)))
-             (t (let ((fm1 (xa-be-a64-fp-kill-mask (map-keys fm) (fxshl 1 rd) fm)))
-                  (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min
-                    (if (or (fx= rd 16) (fx= rd 17)) fm1 (put fm1 off rd))
-                    (cons ins acc) chg))))))
+              (let* ((bit (fxshl 1 rd))
+                     ((st1 !vec) (if (fx= (fxand rm-mask bit) 0) st (xa-be-a64-fp-kill-reg rd st)))
+                     (rm1 (fxand rm-mask (fxxor -1 bit))))
+                (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st1 rm1 (cons (list 'mov-rr rd hit) acc) t)))
+             (t
+              (let* ((bit (fxshl 1 rd))
+                     ((st1 !vec) (if (fx= (fxand rm-mask bit) 0) st (xa-be-a64-fp-kill-reg rd st)))
+                     (rm1 (fxand rm-mask (fxxor -1 bit)))
+                     (keep (and (not (fx= rd 16)) (not (fx= rd 17)))))
+                (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min
+                  (if keep (xa-be-a64-fp-put off rd st1) st1)
+                  (if keep (fxor rm1 bit) rm1)
+                  (cons ins acc) chg))))))
         ((and (or (eq op 'stur-x) (eq op 'str-x)) (fx= (nth 2 ins) 29))
-         (let* ((rv (nth 1 ins)) (off (nth 3 ins))
-                (fm1 (if (not (fx= (fxand off 7) 0)) (map) (del fm off)))
-                (fm2 (if (and (fx= (fxand off 7) 0) (fx>= off safe-min) (fx< off -8)
-                              (fx< rv 29) (not (fx= rv 16)) (not (fx= rv 17)))
-                       (put fm1 off rv) fm1)))
-           (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm2 (cons ins acc) chg)))
+         (let* ((rv (nth 1 ins)) (off (nth 3 ins)))
+           (if (not (fx= (fxand off 7) 0))
+             (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min (xa-be-a64-fp-clear-st rm-mask 0 st) 0 (cons ins acc) chg)
+             (let* (((st1 !vec) (xa-be-a64-fp-del off st))
+                    (ok (and (fx>= off safe-min) (fx< off -8) (fx< rv 29) (not (fx= rv 16)) (not (fx= rv 17)))))
+               (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min
+                 (if ok (xa-be-a64-fp-put off rv st1) st1)
+                 (if ok (fxor rm-mask (fxshl 1 rv)) rm-mask)
+                 (cons ins acc) chg)))))
         ((and (eq op 'stp-off) (fx= (nth 3 ins) 29))
          (let* ((rt1 (nth 1 ins)) (rt2 (nth 2 ins)) (o1 (fx* (nth 4 ins) 8)) (o2 (fx+ o1 8))
-                (fm1 (del (del fm o1) o2))
-                (fm2 (if (and (fx>= o1 safe-min) (fx< o1 -8) (fx< rt1 29) (not (fx= rt1 16)) (not (fx= rt1 17)))
-                       (put fm1 o1 rt1) fm1))
-                (fm3 (if (and (fx>= o2 safe-min) (fx< o2 -8) (fx< rt2 29) (not (fx= rt2 16)) (not (fx= rt2 17)))
-                       (put fm2 o2 rt2) fm2)))
-           (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm3 (cons ins acc) chg)))
+                ((st1 !vec) (xa-be-a64-fp-del o2 (xa-be-a64-fp-del o1 st)))
+                (ok1 (and (fx>= o1 safe-min) (fx< o1 -8) (fx< rt1 29) (not (fx= rt1 16)) (not (fx= rt1 17))))
+                (ok2 (and (fx>= o2 safe-min) (fx< o2 -8) (fx< rt2 29) (not (fx= rt2 16)) (not (fx= rt2 17))))
+                ((st2 !vec) (if ok1 (xa-be-a64-fp-put o1 rt1 st1) st1))
+                (rm2 (if ok1 (fxor rm-mask (fxshl 1 rt1)) rm-mask)))
+           (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min
+             (if ok2 (xa-be-a64-fp-put o2 rt2 st2) st2)
+             (if ok2 (fxor rm2 (fxshl 1 rt2)) rm2)
+             (cons ins acc) chg)))
         ((and (eq op 'ldp-off) (fx= (nth 3 ins) 29))
          (let* ((rt1 (nth 1 ins)) (rt2 (nth 2 ins)) (o1 (fx* (nth 4 ins) 8)) (o2 (fx+ o1 8))
                 (dm (fxor (if (fx< rt1 29) (fxshl 1 rt1) 0) (if (fx< rt2 29) (fxshl 1 rt2) 0)))
-                (fm1 (if (or (fx= rt1 29) (fx= rt2 29)) (map) (xa-be-a64-fp-kill-mask (map-keys fm) dm fm)))
-                (fm2 (if (and (fx>= o1 safe-min) (fx< o1 -8) (fx< rt1 29) (not (fx= rt1 16)) (not (fx= rt1 17)))
-                       (put fm1 o1 rt1) fm1))
-                (fm3 (if (and (fx>= o2 safe-min) (fx< o2 -8) (fx< rt2 29) (not (fx= rt2 16)) (not (fx= rt2 17)))
-                       (put fm2 o2 rt2) fm2)))
-           (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm3 (cons ins acc) chg)))
+                (clr (or (fx= rt1 29) (fx= rt2 29)))
+                (hit (if clr 0 (fxand rm-mask dm)))
+                ((st1 !vec) (cond
+                              (clr (xa-be-a64-fp-clear-st rm-mask 0 st))
+                              ((fx= hit 0) st)
+                              (t (xa-be-a64-fp-kill-mask hit 0 st))))
+                (rm1 (if clr 0 (fxand rm-mask (fxxor -1 hit))))
+                (ok1 (and (fx>= o1 safe-min) (fx< o1 -8) (fx< rt1 29) (not (fx= rt1 16)) (not (fx= rt1 17))))
+                (ok2 (and (fx>= o2 safe-min) (fx< o2 -8) (fx< rt2 29) (not (fx= rt2 16)) (not (fx= rt2 17))))
+                ((st2 !vec) (if ok1 (xa-be-a64-fp-put o1 rt1 st1) st1))
+                (rm2 (if ok1 (fxor rm1 (fxshl 1 rt1)) rm1)))
+           (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min
+             (if ok2 (xa-be-a64-fp-put o2 rt2 st2) st2)
+             (if ok2 (fxor rm2 (fxshl 1 rt2)) rm2)
+             (cons ins acc) chg)))
+        ;; When no `[x29, off]` slot is tracked (`rm-mask == 0`), non-FP instructions cannot hit or kill anything.
+        ((fx= rm-mask 0)
+         (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st 0 (cons ins acc) chg))
         ;; Any other store to `x29` or `sp` (`31`), atomic/exclusive store, unknown opcode, or write to `x29` clears `fm`.
         ((or (and (case op ((stur-x str-x stur-w str-w stur-h str-h stur-b str-b stur-d str-d stur-s str-s stur-q str-q
                              str-rx str-rw str-rh str-rb str-rd str-rs str-rq stlr-x stlr-w stlr-h stlr-b) t) (else nil))
@@ -1353,22 +1416,26 @@
              (case op ((stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
                         ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
                         ldsetal-x ldsetal-w ldclral-x ldclral-w adr-str-x) t) (else nil)))
-         (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min (map) (cons ins acc) chg))
+         (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min (xa-be-a64-fp-clear-st rm-mask 0 st) 0 (cons ins acc) chg))
         (t (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
                   (dm0 (fxshr ud 29))
                   (dm (if (and (eq op 'movk) (fx< (nth 1 ins) 29)) (fxor dm0 (fxshl 1 (nth 1 ins))) dm0))
-                  (fm1 (cond
-                         ((fx= ud 536870911) (map))
-                         ((and (or (eq op 'movk) (xa-be-a64-peep-single-gpr-def-p op)) (equal (nth 1 ins) 29)) (map))
-                         ((fx= dm 0) fm)
-                         (t (xa-be-a64-fp-kill-mask (map-keys fm) dm fm)))))
-             (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min fm1 (cons ins acc) chg)))))))
+                  (clr (or (fx= ud 536870911)
+                           (and (or (eq op 'movk) (xa-be-a64-peep-single-gpr-def-p op)) (equal (nth 1 ins) 29))))
+                  (hit (if clr 0 (fxand rm-mask dm)))
+                  ((st1 !vec) (cond
+                                (clr (xa-be-a64-fp-clear-st rm-mask 0 st))
+                                ((fx= hit 0) st)
+                                (t (xa-be-a64-fp-kill-mask hit 0 st))))
+                  (rm1 (if clr 0 (fxand rm-mask (fxxor -1 hit)))))
+             (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st1 rm1 (cons ins acc) chg)))))))
 
 ;; Run intra-block `[x29, off]` frame reload forwarding when `safe-min < -8` (returns `xs` eq-identical if unchanged).
 (def xa-be-a64-pp-fwd-fp-reloads (xs safe-min)
   (if (fx>= safe-min -8)
     xs
-    (let ((r (xa-be-a64-pp-fwd-fp-loop xs (xa-be-a64-pp-ref-lbls xs (map)) safe-min (map) nil nil)))
+    (let ((r (xa-be-a64-pp-fwd-fp-loop xs (xa-be-a64-pp-ref-lbls xs (map)) safe-min
+               (vec-set (xa-air-mk-vec-fill 30 nil) 29 (map)) 0 nil nil)))
       (if (null r) xs r))))
 
 ;; True when `op` is an AArch64 register-offset load or store `(op rt rn rm sbit)`.

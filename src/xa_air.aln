@@ -1275,9 +1275,13 @@
     ((or (null m2) (fx= (map-len m2) 0) (eq m1 m2)) m1)
     (t (map-merge m2 m1))))
 
-;; True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
+;; True when every key of map `m1` is a key of map `m2` (zero-alloc scan with cardinality fast-reject).
 (def xa-air-v-set-keys-sub-p (m1 m2)
-  (or (eq m1 m2) (fx= (map-len (map-merge m2 m1)) (map-len m2))))
+  (cond
+    ((eq m1 m2) t)
+    ((or (null m1) (fx= (map-len m1) 0)) t)
+    ((or (null m2) (fx> (map-len m1) (map-len m2))) nil)
+    (t (map-fold (lambda (ok k _v) (and ok (has m2 k))) t m1))))
 
 ;; Retains keys present in both maps while keeping values from the first map.
 (def xa-air-v-set-inter-loop (keys m1 m2 acc)
@@ -2251,11 +2255,55 @@
       (car res)
       (xa-air-v-compute-idom-loop rpo preds-m (car res) rpo-num))))
 
-;; Tests whether block a dominates block b by walking idom links toward the entry block.
+;; Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom`.
+(def- xa-air-v-dom-kids (idom (k i64) (nb i64) (kids !vec)) -> !vec
+  (if (fx>= k nb)
+    kids
+    (let ((p (xa-sb-get-val k idom)))
+      (xa-air-v-dom-kids idom (fx+ k 1) nb
+        (if (and (numberp p) (fx>= p 0) (fx< p nb) (not (fx= p k)))
+          (vec-set kids p (cons k (vec-ref kids p)))
+          kids)))))
+
+;; Prepends dominator-tree child block IDs `cs` onto explicit DFS stack `stk`.
+(def- xa-air-v-dom-dfs-push (cs stk)
+  (if (null cs) stk (xa-air-v-dom-dfs-push (cdr cs) (cons (car cs) stk))))
+
+;; Iterative Euler-tour DFS over dominator tree `kids`, filling flat `!i64-vec` entry/exit timestamps `(tin . tout)`.
+(def- xa-air-v-dom-dfs (stk (kids vec) (tin !i64-vec) (tout !i64-vec) (tm i64))
+  (if (null stk)
+    (cons tin tout)
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((fx< x 0)
+         (xa-air-v-dom-dfs rest kids tin (i64-vec-set tout (fx- -1 x) tm) tm))
+        ((fx>= (i64-vec-ref tin x) 0)
+         (xa-air-v-dom-dfs rest kids tin tout tm))
+        (t
+         (xa-air-v-dom-dfs
+           (xa-air-v-dom-dfs-push (vec-ref kids x) (cons (fx- -1 x) rest))
+           kids (i64-vec-set tin x tm) tout (fx+ tm 1)))))))
+
+;; Builds O(1) dominance Euler-tour `(tin . tout)` tables from `idom` for `nb` blocks in O(nb) time.
+(def xa-air-v-dom-euler (idom (nb i64))
+  (let ((kids (xa-air-v-dom-kids idom 1 nb (xa-air-mk-vec-fill nb nil))))
+    (xa-air-v-dom-dfs (list 0) kids (i64-vec-make nb -1) (i64-vec-make nb -1) 0)))
+
+;; Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` links toward entry.
 (def xa-air-v-dom-p (a b idom)
   (cond
     ((fx= a b) t)
     ((fx= b 0) nil)
+    ((pairp idom)
+     (let* ((tin (car idom))
+            (tout (cdr idom))
+            (nb (i64-vec-len tin)))
+       (if (or (fx< a 0) (fx>= a nb) (fx< b 0) (fx>= b nb))
+         nil
+         (let ((ta (i64-vec-ref tin a))
+               (tb (i64-vec-ref tin b)))
+           (and (fx>= ta 0) (fx>= tb 0) (fx<= ta tb) (fx< tb (i64-vec-ref tout a)))))))
     (t
      (let ((p (xa-sb-get-val b idom)))
        (cond
@@ -2296,8 +2344,8 @@
            (e1 (xa-air-v-check-var-dom vars b i reachable-p valtbl idom fn-name blk-name (xa-air-inst-src inst) errs)))
       (xa-air-v-check-dom-insts insts (fx+ i 1) n b reachable-p valtbl idom fn-name blk-name e1))))
 
-;; Checks SSA dominance across all blocks and rejects orphan handler blocks untargeted by reachable h.catch.enter.
-(def xa-air-v-check-dom-blks (blocks b nb rpo-num valtbl idom htargets-m fn-name errs)
+;; Checks SSA dominance across blocks `b..nb-1` using `dom` (Euler `(tin . tout)` or `idom` map) and rejects orphan handlers.
+(def- xa-air-v-check-dom-blks-loop (blocks (b i64) (nb i64) rpo-num valtbl dom htargets-m fn-name errs)
   (if (fx>= b nb)
     errs
     (let* ((blk (xa-air-v-blk-at blocks b))
@@ -2310,13 +2358,18 @@
                  (xa-air-v-push-err errs fn-name bname nil
                    "Orphan handler block not targeted by any reachable h.catch.enter")
                  errs))
-           (e1 (xa-air-v-check-dom-insts insts 0 n b reachable-p valtbl idom fn-name bname e0))
+           (e1 (xa-air-v-check-dom-insts insts 0 n b reachable-p valtbl dom fn-name bname e0))
            (term (xa-air-blk-term blk))
            (e2 (if (null term)
                  e1
-                 (xa-air-v-check-var-dom (xa-air-v-term-vars term) b n reachable-p valtbl idom
+                 (xa-air-v-check-var-dom (xa-air-v-term-vars term) b n reachable-p valtbl dom
                    fn-name bname (xa-air-term-src term) e1))))
-      (xa-air-v-check-dom-blks blocks (fx+ b 1) nb rpo-num valtbl idom htargets-m fn-name e2))))
+      (xa-air-v-check-dom-blks-loop blocks (fx+ b 1) nb rpo-num valtbl dom htargets-m fn-name e2))))
+
+;; Checks SSA dominance across all blocks (precomputing O(1) Euler `(tin . tout)` when `nb > 4`) and rejects orphan handlers.
+(def xa-air-v-check-dom-blks (blocks b nb rpo-num valtbl idom htargets-m fn-name errs)
+  (let ((dom (if (and (fx> nb 4) (mapp idom)) (xa-air-v-dom-euler idom nb) idom)))
+    (xa-air-v-check-dom-blks-loop blocks b nb rpo-num valtbl dom htargets-m fn-name errs)))
 
 ;; Enforces that edges into a unique block param pass a single-use, non-constant unique variable.
 (def xa-air-v-check-unique-edge-params (arg-ops bparams idx valtbl blocks uses-m fn-name blk-name errs)
