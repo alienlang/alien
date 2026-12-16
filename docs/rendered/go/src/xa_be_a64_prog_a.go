@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 66 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,33 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -88,6 +115,16 @@ func alLen(v any) int64 {
 		return n
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -237,64 +274,34 @@ func xaBeA64RtBcloDataLoop(refs any, bcloTbl any, seen any, acc any) any {
 }
 
 // Emit static runtime error messages, CLI flag strings, and benchmark/GC-stats formatting labels.
+// local
+func xaBeA64ParseCstrs(s any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		bar := stringFind(s, "|", i)
+		end := func() any { if (bar < 0) { return n }; return bar }()
+		tb := stringFind(s, "\t", i)
+		return xaBeA64ParseCstrs(
+			s,
+			alWrap((end + 1)),
+			n,
+			xaRevPrepend(xaBeA64RtPackedCstrData(alSub(s, i, tb), alSub(s, alWrap((tb + 1)), end)), acc),
+		)
+	}
+}
+
 func xaBeA64RtDataStrs() any {
-	return reverse(
-		xaAirRtPalConcatRev(
-			[]any{
-				xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
-				xaBeA64RtStrData("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
-				xaBeA64RtStrData("a64_d_msg_bad_ret", "return-val outside catch-return\n"),
-				xaBeA64RtPackedCstrData("a64_fl_sbworker", "--sandbox-worker"),
-				xaBeA64RtPackedCstrData("a64_fl_gcsize", "--gc-size"),
-				xaBeA64RtPackedCstrData("a64_fl_gcthresh", "--gc-thresh"),
-				xaBeA64RtPackedCstrData("a64_fl_call", "--call"),
-				xaBeA64RtPackedCstrData("a64_fl_arg", "--arg"),
-				xaBeA64RtPackedCstrData("a64_fl_intarg", "--int-arg"),
-				xaBeA64RtPackedCstrData("a64_fl_args", "--args"),
-				xaBeA64RtPackedCstrData("a64_fl_filearg", "--file-arg"),
-				xaBeA64RtPackedCstrData("a64_fl_filearg2", "--file-arg2"),
-				xaBeA64RtPackedCstrData("a64_fl_alnfilearg", "--aln-file-arg"),
-				xaBeA64RtPackedCstrData("a64_fl_alnmanifest", "--aln-manifest"),
-				xaBeA64RtPackedCstrData("a64_fl_out", "--out"),
-				xaBeA64RtPackedCstrData("a64_fl_outelf", "--out-elf"),
-				xaBeA64RtPackedCstrData("a64_fl_outelfhex", "--out-elf-hex"),
-				xaBeA64RtPackedCstrData("a64_fl_jitaln", "--jit-aln"),
-				xaBeA64RtPackedCstrData("a64_fl_bench", "--bench"),
-				xaBeA64RtPackedCstrData("a64_fl_gcstats", "--gc-stats"),
-				xaBeA64RtPackedCstrData("a64_fl_raw", "--raw"),
-				xaBeA64RtPackedCstrData("a64_fl_fmtprog", "--format-program"),
-				xaBeA64RtPackedCstrData("a64_fl_profile", "--profile"),
-				xaBeA64RtPackedCstrData("a64_fl_profjson", "--profile-json"),
-				xaBeA64RtPackedCstrData("a64_fl_compd", "--compile-daemon"),
-				xaBeA64RtPackedCstrData("a64_fl_rinit", "--repl-init"),
-				xaBeA64RtPackedCstrData("a64_fl_rstep", "--repl-step"),
-				xaBeA64RtPackedCstrData("a64_fl_rreply", "--repl-reply"),
-				xaBeA64RtPackedCstrData("a64_fl_tsep", "--turn-sep"),
-				xaBeA64RtPackedCstrData("a64_fl_sfile", "--script-file"),
-				xaBeA64RtPackedCstrData("a64_fl_dashdash", "--"),
-				xaBeA64RtPackedCstrData("a64_cstr_xa_cli_main", "xa-cli-main"),
-				xaBeA64RtPackedCstrData("a64_msg_bench_pfx", "BENCH_MS="),
-				xaBeA64RtPackedCstrData("a64_msg_gccoll_pfx", "GC_COLLECTIONS="),
-				xaBeA64RtPackedCstrData("a64_msg_gc_minor", " MINOR="),
-				xaBeA64RtPackedCstrData("a64_msg_gc_major", " MAJOR="),
-				xaBeA64RtPackedCstrData("a64_msg_gc_alloc", " ALLOC_BYTES="),
-				xaBeA64RtPackedCstrData("a64_msg_gc_live", " LIVE_BYTES="),
-				xaBeA64RtPackedCstrData("a64_msg_gc_wswept", " WEAK_SWEPT="),
-				xaBeA64RtPackedCstrData("a64_msg_gc_tpeak", " TRUE_PEAK_LIVE="),
-				xaBeA64RtPackedCstrData("a64_msg_gc_plos", " PEAK_LOS="),
-				xaBeA64RtPackedCstrData("a64_msg_gc_apeak", " ARENA_PEAK="),
-				xaBeA64RtPackedCstrData("a64_msg_dot", "."),
-				xaBeA64RtPackedCstrData("a64_msg_nl", "\n"),
-				xaBeA64RtPackedCstrData("a64_msg_bad_call", "Unknown --call function\n"),
-				xaBeA64RtPackedCstrData(
-					"a64_msg_init_oom",
-					"Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
-				),
-				xaBeA64RtPackedCstrData("a64_msg_bad_cli", "Invalid CLI option\n"),
-			},
-			nil,
-		),
+	acc0 := xaAirRtPalConcatRev(
+		[]any{
+			xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
+			xaBeA64RtStrData("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
+			xaBeA64RtStrData("a64_d_msg_bad_ret", "return-val outside catch-return\n"),
+		},
+		nil,
 	)
+	s := "a64_fl_sbworker\t--sandbox-worker|a64_fl_gcsize\t--gc-size|a64_fl_gcthresh\t--gc-thresh|a64_fl_call\t--call|a64_fl_arg\t--arg|a64_fl_intarg\t--int-arg|a64_fl_args\t--args|a64_fl_filearg\t--file-arg|a64_fl_filearg2\t--file-arg2|a64_fl_alnfilearg\t--aln-file-arg|a64_fl_alnmanifest\t--aln-manifest|a64_fl_out\t--out|a64_fl_outelf\t--out-elf|a64_fl_outelfhex\t--out-elf-hex|a64_fl_jitaln\t--jit-aln|a64_fl_bench\t--bench|a64_fl_gcstats\t--gc-stats|a64_fl_raw\t--raw|a64_fl_fmtprog\t--format-program|a64_fl_profile\t--profile|a64_fl_profjson\t--profile-json|a64_fl_compd\t--compile-daemon|a64_fl_rinit\t--repl-init|a64_fl_rstep\t--repl-step|a64_fl_rreply\t--repl-reply|a64_fl_tsep\t--turn-sep|a64_fl_sfile\t--script-file|a64_fl_dashdash\t--|a64_cstr_xa_cli_main\txa-cli-main|a64_msg_bench_pfx\tBENCH_MS=|a64_msg_gccoll_pfx\tGC_COLLECTIONS=|a64_msg_gc_minor\t MINOR=|a64_msg_gc_major\t MAJOR=|a64_msg_gc_alloc\t ALLOC_BYTES=|a64_msg_gc_live\t LIVE_BYTES=|a64_msg_gc_wswept\t WEAK_SWEPT=|a64_msg_gc_tpeak\t TRUE_PEAK_LIVE=|a64_msg_gc_plos\t PEAK_LOS=|a64_msg_gc_apeak\t ARENA_PEAK=|a64_msg_dot\t.|a64_msg_nl\t\n|a64_msg_bad_call\tUnknown --call function\n|a64_msg_init_oom\tOut of memory: cannot map the GC heap (try a smaller --gc-size)\n|a64_msg_bad_cli\tInvalid CLI option\n|"
+	return reverse(xaBeA64ParseCstrs(s, 0, alLen(s), acc0))
 }
 
 // Pack a list of 32-bit unsigned words into little-endian raw bytes (tail-recursive helper).
@@ -464,226 +471,94 @@ func xaBeA64RtDataGlobalsBaseTgt(tgtDesc any, minos any) any {
 // Emit the core RW runtime data layout: GC-scanned static root slots (`rt_static_roots_start..end`),
 // symbol/actor/peer/unix-fd tables, thread-pool state, and CLI option globals.
 // local
-func xaBeA64RtDataGlobalsBaseCore() any {
-	return []any{
-		[]any{alSym("align8")},
-		[]any{alSym("lbl"), "a64_static_roots_start"},
-		[]any{alSym("lbl"), "rt_static_roots_start"},
-		[]any{alSym("lbl"), "rt_val_t"},
-		[]any{alSym("u64"), 7},
-		[]any{alSym("lbl"), "rt_user_cli_list"},
-		[]any{alSym("u64"), 7},
-		[]any{alSym("lbl"), "rt_cli_call_args"},
-		[]any{alSym("u64"), 7},
-		[]any{alSym("lbl"), "rt_ffi_state_root"},
-		[]any{alSym("u64"), 7},
-		[]any{alSym("lbl"), "rt_static_roots_end"},
-		[]any{alSym("lbl"), "rt_cli_argc"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_cli_argv"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_cli_envp"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_main_stk_limit"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_nur_rsv_base"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_nur_rsv_end"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_arena_epoch_gen"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_const_frozen"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_perm_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_perm_ptr"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_perm_end"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_sym_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_sym_buckets"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_hash_seed"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_semi_size"},
-		[]any{alSym("u64"), 33554432},
-		[]any{alSym("lbl"), "rt_multicore_active"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_weak_swept"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_node_id"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_next_local_id"},
-		[]any{alSym("u64"), 2},
-		[]any{alSym("lbl"), "rt_ffi_handle_next_gen"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_actor_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_actor_buckets"},
-		[]any{alSym("zeros"), 8192},
-		[]any{alSym("lbl"), "rt_mon_fl_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_mon_freelist"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_msg_slab_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_msg_slab_head"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_msg_slab_cnt"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_xf_blk_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_xf_blk_head"},
-		[]any{alSym("zeros"), 40},
-		[]any{alSym("lbl"), "rt_xf_blk_cnt"},
-		[]any{alSym("zeros"), 40},
-		[]any{alSym("lbl"), "rt_dead_thr_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_dead_thr_head"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_inited"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_nworkers"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_wake_seq"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l0_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l0_job"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l0_gen"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l0_done"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l0_scratch"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l0_inline_job"},
-		[]any{alSym("zeros"), 2112},
-		[]any{alSym("lbl"), "rt_pool_l1_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l1_job"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l1_done"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l1_helpers"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_l1_inline_job"},
-		[]any{alSym("zeros"), 320},
-		[]any{alSym("lbl"), "rt_pool_fut_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_fut_ring"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_fut_head"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_pool_fut_tail"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_peer_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_peer_buckets"},
-		[]any{alSym("zeros"), 2048},
-		[]any{alSym("lbl"), "rt_listen_fd"},
-		[]any{alSym("u64"), -1},
-		[]any{alSym("lbl"), "rt_ext_bytes_default_reg"},
-		[]any{alSym("bytes"), "TYBTXE2R"},
-		[]any{alSym("u64"), 549755813889},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("u64"), 1},
-		[]any{alSym("u64"), 1},
-		[]any{alSym("u64"), 536870912},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("zeros"), 24},
-		[]any{alSym("u64"), 1},
-		[]any{alSym("zeros"), 40},
-		[]any{alSym("lbl"), "rt_ext_bytes_reg_ptr"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_ext_bytes_state"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_mut_bytes_gen"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_listen_port"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_tcp_conn_cnt"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_remote_pend"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_cpend_next"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_conn_pend"},
-		[]any{alSym("zeros"), 2048},
-		[]any{alSym("lbl"), "rt_hs_next"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_hs_slots"},
-		[]any{alSym("zeros"), 256},
-		[]any{alSym("lbl"), "rt_ux_fd_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_ux_fd_generation"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_unix_fd_tab"},
-		[]any{alSym("zeros"), 32768},
-		[]any{alSym("lbl"), "rt_shm_generation"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_shm_tab"},
-		[]any{alSym("zeros"), 2048},
-		[]any{alSym("lbl"), "rt_proc_lock"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_proc_generation"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_rl_stdin_poison"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_media_hw_flags"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "rt_proc_tab"},
-		[]any{alSym("zeros"), 2048},
-		[]any{alSym("lbl"), "rt_mmap_tab"},
-		[]any{alSym("zeros"), 8208},
-		[]any{alSym("lbl"), "rt_uring_tab"},
-		[]any{alSym("zeros"), 8208},
-		[]any{alSym("lbl"), "rt_slab_pool"},
-		[]any{alSym("zeros"), 544},
-		[]any{alSym("lbl"), "rt_opt_sbworker"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_call_cstr"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_out_cstr"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_outelf_cstr"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_outelfhex_cstr"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_jit_cstr"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_bench"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_gcstats"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_raw"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_fmtprog"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_profile"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_profjson"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_compd"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_rinit"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_rstep"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_rreply"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_tsep"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_opt_sfile"},
-		[]any{alSym("u64"), 0},
-		[]any{alSym("lbl"), "a64_bench_t0"},
-		[]any{alSym("zeros"), 16},
-		[]any{alSym("lbl"), "a64_bench_t1"},
-		[]any{alSym("zeros"), 16},
+func xaBeA64ParseUint(s any, i int64, end int64, acc int64) any {
+	if (i >= end) {
+		return acc
+	} else {
+		return xaBeA64ParseUint(
+			s,
+			alWrap((i + 1)),
+			end,
+			alWrap((alWrap((acc * 10)) + alWrap((alAt(s, i) - 48)))),
+		)
 	}
+}
+
+// local
+func xaBeA64ParseRtData(s any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		sp := stringFind(s, " ", i)
+		end := func() any { if (sp < 0) { return n }; return sp }()
+		if ((alWrap((end - i)) == 1) && (alAt(s, i) == 65)) {
+			return xaBeA64ParseRtData(s, alWrap((end + 1)), n, alCons([]any{alSym("align8")}, acc))
+		} else {
+			co := stringFind(s, ":", i)
+			nm := alSub(s, i, co)
+			if ((alWrap((co - i)) == 1) && (alAt(s, i) == 66)) {
+				return xaBeA64ParseRtData(
+					s,
+					alWrap((end + 1)),
+					n,
+					alCons([]any{alSym("bytes"), alSub(s, alWrap((co + 1)), end)}, acc),
+				)
+			} else if ((alWrap((co - i)) == 1) && (alAt(s, i) == 85)) {
+				return xaBeA64ParseRtData(
+					s,
+					alWrap((end + 1)),
+					n,
+					alCons([]any{alSym("u64"), xaBeA64ParseUint(s, alWrap((co + 1)), end, 0)}, acc),
+				)
+			} else if ((alWrap((co - i)) == 1) && (alAt(s, i) == 90)) {
+				return xaBeA64ParseRtData(
+					s,
+					alWrap((end + 1)),
+					n,
+					alCons([]any{alSym("zeros"), xaBeA64ParseUint(s, alWrap((co + 1)), end, 0)}, acc),
+				)
+			} else {
+				tag := alAt(s, alWrap((co + 1)))
+				acc1 := alCons([]any{alSym("lbl"), nm}, acc)
+				if (tag == 48) {
+					return xaBeA64ParseRtData(s, alWrap((end + 1)), n, alCons([]any{alSym("u64"), 0}, acc1))
+				} else if (tag == 108) {
+					return xaBeA64ParseRtData(s, alWrap((end + 1)), n, acc1)
+				} else if (tag == 117) {
+					return xaBeA64ParseRtData(
+						s,
+						alWrap((end + 1)),
+						n,
+						alCons([]any{alSym("u64"), xaBeA64ParseUint(s, alWrap((co + 2)), end, 0)}, acc1),
+					)
+				} else if (tag == 109) {
+					return xaBeA64ParseRtData(
+						s,
+						alWrap((end + 1)),
+						n,
+						alCons([]any{alSym("u64"), alWrap((0 - xaBeA64ParseUint(s, alWrap((co + 2)), end, 0)))}, acc1),
+					)
+				} else {
+					return xaBeA64ParseRtData(
+						s,
+						alWrap((end + 1)),
+						n,
+						alCons([]any{alSym("zeros"), xaBeA64ParseUint(s, alWrap((co + 2)), end, 0)}, acc1),
+					)
+				}
+			}
+		}
+	}
+}
+
+// local
+func xaBeA64ParseRtDataStr(s any) any {
+	return xaBeA64ParseRtData(s, 0, alLen(s), nil)
+}
+
+// local
+func xaBeA64RtDataGlobalsBaseCore() any {
+	return xaBeA64ParseRtDataStr("A a64_static_roots_start:l rt_static_roots_start:l rt_val_t:u7 rt_user_cli_list:u7 rt_cli_call_args:u7 rt_ffi_state_root:u7 rt_static_roots_end:l rt_cli_argc:0 rt_cli_argv:0 rt_cli_envp:0 rt_main_stk_limit:0 rt_nur_rsv_base:0 rt_nur_rsv_end:0 rt_arena_epoch_gen:0 rt_const_frozen:0 rt_perm_lock:0 rt_perm_ptr:0 rt_perm_end:0 rt_sym_lock:0 rt_sym_buckets:0 rt_hash_seed:0 rt_semi_size:u33554432 rt_multicore_active:0 rt_weak_swept:0 rt_node_id:0 rt_next_local_id:u2 rt_ffi_handle_next_gen:0 rt_actor_lock:0 rt_actor_buckets:z8192 rt_mon_fl_lock:0 rt_mon_freelist:0 rt_msg_slab_lock:0 rt_msg_slab_head:0 rt_msg_slab_cnt:0 rt_xf_blk_lock:0 rt_xf_blk_head:z40 rt_xf_blk_cnt:z40 rt_dead_thr_lock:0 rt_dead_thr_head:0 rt_pool_lock:0 rt_pool_inited:0 rt_pool_nworkers:0 rt_pool_wake_seq:0 rt_pool_l0_lock:0 rt_pool_l0_job:0 rt_pool_l0_gen:0 rt_pool_l0_done:0 rt_pool_l0_scratch:0 rt_pool_l0_inline_job:z2112 rt_pool_l1_lock:0 rt_pool_l1_job:0 rt_pool_l1_done:0 rt_pool_l1_helpers:0 rt_pool_l1_inline_job:z320 rt_pool_fut_lock:0 rt_pool_fut_ring:0 rt_pool_fut_head:0 rt_pool_fut_tail:0 rt_peer_lock:0 rt_peer_buckets:z2048 rt_listen_fd:m1 rt_ext_bytes_default_reg:l B:TYBTXE2R U:549755813889 U:0 U:1 U:1 U:536870912 U:0 Z:24 U:1 Z:40 rt_ext_bytes_reg_ptr:0 rt_ext_bytes_state:0 rt_mut_bytes_gen:0 rt_listen_port:0 rt_tcp_conn_cnt:0 rt_remote_pend:0 rt_cpend_next:0 rt_conn_pend:z2048 rt_hs_next:0 rt_hs_slots:z256 rt_ux_fd_lock:0 rt_ux_fd_generation:0 rt_unix_fd_tab:z32768 rt_shm_generation:0 rt_shm_tab:z2048 rt_proc_lock:0 rt_proc_generation:0 rt_rl_stdin_poison:0 rt_media_hw_flags:0 rt_proc_tab:z2048 rt_mmap_tab:z8208 rt_uring_tab:z8208 rt_slab_pool:z544 rt_opt_sbworker:0 a64_opt_call_cstr:0 a64_opt_out_cstr:0 a64_opt_outelf_cstr:0 a64_opt_outelfhex_cstr:0 a64_opt_jit_cstr:0 a64_opt_bench:0 a64_opt_gcstats:0 a64_opt_raw:0 a64_opt_fmtprog:0 a64_opt_profile:0 a64_opt_profjson:0 a64_opt_compd:0 a64_opt_rinit:0 a64_opt_rstep:0 a64_opt_rreply:0 a64_opt_tsep:0 a64_opt_sfile:0 a64_bench_t0:z16 a64_bench_t1:z16 ")
 }
 
 // Emit NUL-terminated C string names for every exported symbol in `rt_jit_symtab`.
