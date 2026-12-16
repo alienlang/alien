@@ -13,6 +13,7 @@
           solo-rss-compile-ids split-solo-rss-compiles solo-rss-rep-limit compile-out-path
           baseline-pc-lib-os-compat-p run-and-absorb-solo-rss
           stage2-out-path stage2-rep-count stage2-pin-ready-p stage2-task-spec path-absent-p clean-stage2-files
+          canonical-awfy-files bisect-stage-awfy remap-awfy-path remap-awfy-args
           absorb-stage2-reps
           stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks
           result-field verified-p gc-field gc-lines
@@ -1290,10 +1291,12 @@
   (def- solo-compile-out ((cfg any) (c (vec any)) (rep i64)) -> str
     (compile-out-path (get cfg "work") (at c 0) rep (at c 5) (at c 4)))
 
-  ;; Builds the cold compile argv for catalog entry c writing to out.
+  ;; Builds the cold compile argv for catalog entry c writing to out (honoring read-only --awfy-dir if set).
   (def- solo-compile-argv ((cfg any) (c (vec any)) (out str)) -> (list str)
-    (append (list (get cfg "alien") "--no-macro-cache" "--file" (at c 2) (at c 3) "--target" (at c 4))
-            (append (at c 6) (list (if (equal (at c 5) "elf") "--out-elf" "--out-obj") out))))
+    (let* ((ad (if (stringp (get cfg "awfy-dir")) (get cfg "awfy-dir") ""))
+           (src (remap-awfy-path ad (at c 2))))
+      (append (list (get cfg "alien") "--no-macro-cache" "--file" src (at c 3) "--target" (at c 4))
+              (append (at c 6) (list (if (equal (at c 5) "elf") "--out-elf" "--out-obj") out)))))
 
   ;; Formats integer list xs as comma-separated values (e.g. "84100, 84100, 85428").
   (def- fmt-int-csv-m ((xs (list i64)) (acc str)) -> str
@@ -1413,6 +1416,77 @@
   (def path-absent-p ((p str)) -> bool (!fs-ro !try)
     (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
       (and (eq (at tr 0) 'ok) (null (at tr 1)))))
+
+  ;; True only when sys-lstat confirms path p is a real non-symlink directory (S_IFMT == S_IFDIR).
+  (def- real-dir-p ((p str)) -> bool (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
+      (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (fx= (fxand (nth 2 (at tr 1)) 61440) 16384))))
+
+  ;; True only when sys-lstat confirms path p is a real regular non-symlink file (S_IFMT == S_IFREG).
+  (def- real-file-p ((p str)) -> bool (!fs-ro !try)
+    (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
+      (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (fx= (fxand (nth 2 (at tr 1)) 61440) 32768))))
+
+  ;; Exact canonical list of the 11 vendored AWFY filenames used by Perf-Guard (no prefix-globbing or traversal).
+  (def canonical-awfy-files () -> (list str)
+    (list "Bounce.aln" "DeltaBlue.aln" "List.aln" "Mandelbrot.aln" "NBody.aln" "Permute.aln"
+          "Queens.aln" "Richards.aln" "Sieve.aln" "Storage.aln" "Towers.aln"))
+
+  ;; Copies verified regular non-symlink canonical AWFY files from src-dir into dst-dir checking exact SHA-256.
+  (def- stage-awfy-files-loop ((names (list str)) (src-dir str) (dst-dir str) (exp-shas any)) -> bool (!fs-ro !fs !try)
+    (cond
+      ((null names) t)
+      ((let* ((n (car names))
+              (sp (cat src-dir "/" n))
+              (dp (cat dst-dir "/" n))
+              (want (get exp-shas n)))
+         (and (stringp want) (real-file-p sp)
+              (let ((rt (xa-try (lambda () -> str (read-file sp)))))
+                (and (eq (at rt 0) 'ok)
+                     (equal (s/bytes-to-hex (sha256 (at rt 1))) want)
+                     (let ((wt (xa-try (lambda () -> any (sh/write-atomic dp (at rt 1) nil)))))
+                       (and (eq (at wt 0) 'ok) (not (null (at wt 1)))))))))
+       (stage-awfy-files-loop (cdr names) src-dir dst-dir exp-shas))
+      (t nil)))
+
+  ;; Stages all 11 canonical AWFY files from <root>/bench/perf_guard/awfy into private dst-dir (read-only wrt
+  ;; moving git bisect checkouts), verifying via sys-lstat that parents are real dirs, every file is a real
+  ;; non-symlink regular file, and every SHA-256 matches exp-shas (ignoring any alias/traversal keys).
+  (def bisect-stage-awfy ((root str) (dst-dir str) (exp-shas any)) -> bool (!io !fs-ro !fs !exec !try)
+    (let* ((b-dir (cat root "/bench"))
+           (pg-dir (cat b-dir "/perf_guard"))
+           (src-dir (cat pg-dir "/awfy"))
+           (canon (canonical-awfy-files)))
+      (and (mapp exp-shas)
+           (real-dir-p b-dir) (real-dir-p pg-dir) (real-dir-p src-dir)
+           (let ((mk (xa-try (lambda () -> any (sh/exec-cmd (list "mkdir" dst-dir) "")))))
+             (and (eq (at mk 0) 'ok) (fx= (at (at mk 1) 0) 0)))
+           (stage-awfy-files-loop canon src-dir dst-dir exp-shas))))
+
+  ;; Pure read-only path remap for --awfy-dir: rewrites bench/perf_guard/awfy/<name>,
+  ;; @ROOT@/bench/perf_guard/awfy/<name>, and <root>/bench/perf_guard/awfy/<name> to <awfy-dir>/<name>
+  ;; AFTER placeholder substitution so @REP@/@WORK@/@ROOT@ inside awfy-dir are never expanded.
+  (def remap-awfy-path ((awfy-dir str) (p str)) -> str
+    (cond
+      ((equal awfy-dir "") p)
+      ((s/starts-with p "bench/perf_guard/awfy/")
+       (cat awfy-dir "/" (sub p 22 (len p))))
+      ((s/starts-with p "@ROOT@/bench/perf_guard/awfy/")
+       (cat awfy-dir "/" (sub p 29 (len p))))
+      (t p)))
+
+  ;; Remaps one already-substituted runtime argument against root + awfy-dir (preserving literal @REP@ in awfy-dir).
+  (def- remap-awfy-arg ((awfy-dir str) (root str) (p str)) -> str
+    (let ((rpfx (cat root "/bench/perf_guard/awfy/")))
+      (if (and (not (equal awfy-dir "")) (not (equal root "")) (s/starts-with p rpfx))
+        (cat awfy-dir "/" (sub p (len rpfx) (len p)))
+        (remap-awfy-path awfy-dir p))))
+
+  ;; Maps remap-awfy-arg over an already-substituted runtime tool argument list (e.g. ir_verify_richards).
+  (def remap-awfy-args ((awfy-dir str) (root str) (args (list str))) -> (list str)
+    (if (or (equal awfy-dir "") (null args))
+      args
+      (cons (remap-awfy-arg awfy-dir root (car args)) (remap-awfy-args awfy-dir root (cdr args)))))
 
   ;; Absorbs one completed stage2_self repetition: validates rc, non-empty output, byte-for-byte identity
   ;; vs rep 1, complete PMU telemetry, and strict RSS. Records full PMU+wall+RSS for reps 1..3 and RSS-only
