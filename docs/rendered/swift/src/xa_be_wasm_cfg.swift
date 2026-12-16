@@ -907,8 +907,9 @@ private func xaBeWasmScfgEmitBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ lend: 
         let a1 = (closeB != nil ? xaObjWasmEnd(acc) : acc)
         let isLp = lend[bi] != nil
         let sp = (isLp != nil ? fx_2["mchk-span"] : nil)
+        let fastP = !(fx_2["fn-compact"] != nil)
         let gh = ({
-            if (isLp != nil && sp != nil && !((xaBeWasmO(mc, "compact")) != nil)) {
+            if (isLp != nil && sp != nil && fastP != nil) {
                 let gm = sp["ghoist"]
                 if gm == nil {
                     return nil
@@ -935,7 +936,7 @@ private func xaBeWasmScfgEmitBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ lend: 
             if (isLp != nil &&
                 gh == nil &&
                 hlst == nil &&
-                !((xaBeWasmO(mc, "compact")) != nil) &&
+                fastP != nil &&
                 sp != nil &&
                 inlif[bi] == nil &&
                 (inlif[bi + 1]) == nil &&
@@ -2563,13 +2564,14 @@ func xaBeWasmMchkPlan(_ blks: Any?, _ infos: Any?, _ nb: Any?, _ scfg: Any?, _ n
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 func xaBeWasmInlineMemP(_ bi: Any?, _ fx_2: Any?, _ mc: Any?) -> Any? {
-    return (!((xaBeWasmO(mc, "compact")) != nil) &&
+    return (!(fx_2["fn-compact"] != nil) &&
         !(fx_2["rt-p"] != nil) &&
         (({
                 let ilb = fx_2["in-loop-blks"]
                 return (ilb != nil && ilb[bi] != nil)
             }()) ||
-            (fx_2["use-tlim8"] != nil &&
+            (!((xaBeWasmO(mc, "compact")) != nil) &&
+                fx_2["use-tlim8"] != nil &&
                 ({
                     let scfg = fx_2["scfg"]
                     return (scfg != nil &&
@@ -2840,7 +2842,7 @@ func xaBeWasmEmitStoreOpt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ m
     let skip = fx_2["mchk-skip"]
     if (skip != nil &&
         skip[key] != nil &&
-        !((xaBeWasmO(mc, "compact")) != nil &&
+        !(fx_2["fn-compact"] != nil &&
             xaBeWasmMemVt(mty) == 126 &&
             xaBeWasmMemWidth(mty) == 8 &&
             xaBeWasmSt64OffStub(xaAirVOpArg1(off)) != nil)) {
@@ -2953,9 +2955,9 @@ func xaBeWasmEmitStorexOpt(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ 
     }
 }
 
-/// Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
-/// Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
-func xaBeWasmEmitCallInline(_ ins: Any?, _ bi: Any?, _ fx_2: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
+/// Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+/// Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+func xaBeWasmEmitCallInline(_ ins: Any?, _ bi: Any?, _ ii: Any?, _ fx_2: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     let nm = xaAirVCalleeName(args)
@@ -2967,11 +2969,13 @@ func xaBeWasmEmitCallInline(_ ins: Any?, _ bi: Any?, _ fx_2: Any?, _ mc: Any?, _
         xaListLen(args) == 2 &&
         pairp(ds) &&
         ds.1 == nil &&
-        !((xaBeWasmO(mc, "compact")) != nil) &&
+        !(fx_2["fn-compact"] != nil) &&
         !(fx_2["rt-p"] != nil)) {
         let ta = fx_2["ta"]
         let tb = fx_2["tb"]
         let b0 = xaBeWasmTcBase()
+        let caps = mc["caps"]
+        let noAr = (caps != nil && caps["uses-arena"] == nil)
         let ns = b0 + nth(0, xaAirTcSlotInfo("nursery-start"))
         let ab = b0 + nth(0, xaAirTcSlotInfo("arena-base"))
         let ne = b0 + nth(0, xaAirTcSlotInfo("nursery-end"))
@@ -2979,27 +2983,62 @@ func xaBeWasmEmitCallInline(_ ins: Any?, _ bi: Any?, _ fx_2: Any?, _ mc: Any?, _
         let os = b0 + nth(0, xaAirTcSlotInfo("old-start"))
         let ob = b0 + nth(0, xaAirTcSlotInfo("old-bump"))
         let r0 = xaBeWasmOp(nth(1, args), 126, nil, fx_2, mc, acc)
-        let aNur = xaBeWasmAsm(
-            r0.0,
-            ltee(ta),
-            i32(ns),
-            mem(41, 3, 0),
-            op(90),
-            lget(ta),
-            i32(ab),
-            mem(41, 3, 0),
-            ltee(tb),
-            op(90),
-            op(113),
-            lget(ta),
-            i32(ne),
-            mem(41, 3, 0),
-            op(84),
-            op(113)
-        )
+        let aNur = ({
+            if noAr != nil {
+                return xaBeWasmAsm(
+                    r0.0,
+                    ltee(ta),
+                    i32(ns),
+                    mem(41, 3, 0),
+                    op(90),
+                    lget(ta),
+                    i32(ne),
+                    mem(41, 3, 0),
+                    op(84),
+                    op(113)
+                )
+            } else {
+                return xaBeWasmAsm(
+                    r0.0,
+                    ltee(ta),
+                    i32(ns),
+                    mem(41, 3, 0),
+                    op(90),
+                    lget(ta),
+                    i32(ab),
+                    mem(41, 3, 0),
+                    ltee(tb),
+                    op(90),
+                    op(113),
+                    lget(ta),
+                    i32(ne),
+                    mem(41, 3, 0),
+                    op(84),
+                    op(113)
+                )
+            }
+        }())
         let aRes = ({
             if inP != nil {
                 return xaObjWasmOp(173, aNur)
+            } else if noAr != nil {
+                return xaBeWasmAsm(
+                    aNur,
+                    `if`(126),
+                    i64(1),
+                    `else`(),
+                    lget(ta),
+                    i32(os),
+                    mem(41, 3, 0),
+                    op(90),
+                    lget(ta),
+                    i32(ob),
+                    mem(41, 3, 0),
+                    op(84),
+                    op(113),
+                    op(173),
+                    end()
+                )
             } else {
                 return xaBeWasmAsm(
                     aNur,
@@ -3027,6 +3066,13 @@ func xaBeWasmEmitCallInline(_ ins: Any?, _ bi: Any?, _ fx_2: Any?, _ mc: Any?, _
             }
         }())
         return (xaBeWasmSet(xaAirVDstName(ds.0), 126, fx_2, aRes), r0.1)
+    } else if op == "call.rt" {
+        let fi = xaBeWasmEmitFfiInline(nm, args, ds, bi, ii, fx_2, mc, acc)
+        if fi != nil {
+            return fi
+        } else {
+            return xaBeWasmEmitTvecInline(nm, args, ds, bi, ii, fx_2, mc, acc)
+        }
     } else {
         return nil
     }

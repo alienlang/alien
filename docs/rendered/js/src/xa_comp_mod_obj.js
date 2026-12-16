@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 206 fns, 0 structs | 22 effectful]
+// [Alien pure view (js) | 214 fns, 0 structs | 22 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2993,7 +2993,11 @@ function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, co
   const lr = xaObjLowerCmodPar(cmod0, topFn);
   const hmod0 = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
   const hmod1 = (al_truthy(xaObjWasmNoSimdP(td)) ? xaObjNoLoopVecMod(hmod0) : hmod0);
-  const hmod2 = (al_truthy(xaObjWasmCompactP(td)) ? xaObjAddFnAttrMod(hmod1, "wasm-compact") : hmod1);
+  const hmod2 = (
+    al_truthy(xaObjWasmCompactP(td))
+      ? (al_eq(o2Real, true) ? xaObjWasmCompactO2Mod(hmod1) : xaObjAddFnAttrMod(hmod1, "wasm-compact"))
+      : hmod1
+  );
   const hmod2b = (al_truthy(xaTgtWasmP(td)) ? xaObjAddFnAttrMod(hmod2, "tgt-wasm") : (al_truthy(xaTgtA64P(td)) ? xaObjAddFnAttrMod(hmod2, "tgt-a64") : hmod2));
   const hmod3 = (al_eq(o2Real, sym("size")) ? xaObjAddFnAttrMod(hmod2b, "opt-size") : hmod2b);
   const hmod4 = (
@@ -3026,6 +3030,202 @@ function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, co
   const cmod0b = xaCmodUpd(cmod0, _data, lamDacc);
   const cmod0p = xaAirPreinternDataLoop(xaAirModData(lmod), cmod0b);
   return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts];
+}
+
+/** True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`). */
+// local
+function xaObjWcAppCallP(cn) {
+  return (
+    stringp(cn)
+      ? al_or(
+        stringEqAt(cn, 0n, "rt_b_map_"),
+        () => al_or(
+          stringEqAt(cn, 0n, "rt_b_str"),
+          () => al_or(
+            stringEqAt(cn, 0n, "rt_b_format"),
+            () => al_or(
+              stringEqAt(cn, 0n, "rt_b_parse_"),
+              () => al_or(
+                stringEqAt(cn, 0n, "rt_b_pvec_"),
+                () => al_or(
+                  stringEqAt(cn, 0n, "rt_b_bytes_"),
+                  () => al_or(
+                    stringEqAt(cn, 0n, "rt_b_print"),
+                    () => al_or(
+                      stringEqAt(cn, 0n, "rt_b_hash_"),
+                      () => al_or(
+                        stringEqAt(cn, 0n, "rt_b_sort"),
+                        () => al_or(
+                          stringEqAt(cn, 0n, "rt_b_read_"),
+                          () => al_or(
+                            stringEqAt(cn, 0n, "rt_b_write_"),
+                            () => al_or(
+                              stringEqAt(cn, 0n, "rt_b_file_"),
+                              () => al_or(stringEqAt(cn, 0n, "rt_b_json_"), () => stringEqAt(cn, 0n, "rt_strbuf_"))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/** Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`. */
+// local
+function xaObjWcScanInsts(insts, i, n, fnm, recP, appP) {
+  if ((i >= n)) {
+    return cons(recP, appP);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const cn = (
+      (al_equal(op, "call") ||
+        al_equal(op, "call.u") ||
+        al_equal(op, "call.rt") ||
+        al_equal(op, "h.call"))
+        ? xaAirVCalleeName(args)
+        : null
+    );
+    return xaObjWcScanInsts(insts, al_wrap((i + 1n)), n, fnm, (al_truthy(recP) ? recP : (stringp(cn) && al_equal(cn, fnm))), (al_truthy(appP) ? appP : xaObjWcAppCallP(cn)));
+  }
+}
+
+/** True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge). */
+// local
+function xaObjWcBackEdgeP(xs, bi, blkidx) {
+  if ((xs === null)) {
+    return null;
+  } else if ((pairp(head(xs)) &&
+    al_eq(xaAirVOpTag(head(xs)), sym("lbl")) &&
+    al_truthy((() => {
+      const ti = (blkidx.get(xaAirVOpArg1(head(xs))) ?? null);
+      return (numberp(ti) && al_bool((ti <= bi)));
+    })()))) {
+    return true;
+  } else {
+    return xaObjWcBackEdgeP(tail(xs), bi, blkidx);
+  }
+}
+
+/** Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`. */
+// local
+function xaObjWcScanBlks(blks, bi, nb, fnm, blkidx, ninst, lrP, appP) {
+  if ((bi >= nb)) {
+    return [ninst, lrP, appP];
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const is = xaAirBlkInsts(b);
+    const ni = xaAirVNinsts(is);
+    const ir = xaObjWcScanInsts(is, 0n, ni, fnm, lrP, appP);
+    const tm = xaAirBlkTerm(b);
+    const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+    const ta = ((tm === null) ? null : xaAirTermArgs(tm));
+    const tcn = (
+      (al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt"))
+        ? xaAirVCalleeName(ta)
+        : null
+    );
+    const lr1 = al_or(
+      head(ir),
+      () => ((stringp(tcn) && al_equal(tcn, fnm)) ? true : xaObjWcBackEdgeP(ta, bi, blkidx))
+    );
+    const ap1 = al_or(tail(ir), () => xaObjWcAppCallP(tcn));
+    return xaObjWcScanBlks(blks, al_wrap((bi + 1n)), nb, fnm, blkidx, al_wrap((ninst + ni)), lr1, ap1);
+  }
+}
+
+/** Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection). */
+// local
+function xaObjWcCountBlks(blks, bi, nb, acc) {
+  if ((bi >= nb)) {
+    return acc;
+  } else {
+    return xaObjWcCountBlks(blks, al_wrap((bi + 1n)), nb, al_wrap((acc + xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blks, bi))))));
+  }
+}
+
+/** Count total AIR-H instructions across `fns`, stopping early once `acc > lim`. */
+// local
+function xaObjWcModInsts(fns, lim, acc) {
+  if (((fns === null) || (acc > lim))) {
+    return acc;
+  } else {
+    const blks = xaAirFnBlocks(head(fns));
+    return xaObjWcModInsts(tail(fns), lim, xaObjWcCountBlks(blks, 0n, xaAirVNblks(blks), acc));
+  }
+}
+
+/**
+ * Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
+ * `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+ */
+// local
+function xaObjWcColdOptsizeFns(fns, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    const nb = xaAirVNblks(blks);
+    const at = xaAirFnAttrs(fn);
+    const st = (
+      (nb > 0n)
+        ? xaObjWcScanBlks(blks, 0n, nb, al_str(xaAirFnName(fn)), xaAirFnBlkidx(fn), 0n, null, null)
+        : [0n, null, null]
+    );
+    const coldBig = (
+      al_bool((nth(0n, st) > 100n)) &&
+      (
+        al_bool((!(al_truthy(nth(1n, st))))) &&
+        al_bool((!(al_truthy(xaAirVHasAttrP(at, "opt-size")))))
+      )
+    );
+    const nfn = (
+      al_truthy(coldBig)
+        ? xaAirMkFn(
+          xaAirFnName(fn),
+          xaAirFnParams(fn),
+          xaAirFnRets(fn),
+          xaAirFnEffects(fn),
+          xaAirFnCaps(fn),
+          blks,
+          xaAirFnValtbl(fn),
+          xaAirFnValord(fn),
+          xaAirFnBlkidx(fn),
+          cons("opt-size", at)
+        )
+        : fn
+    );
+    return xaObjWcColdOptsizeFns(tail(fns), cons(nfn, acc));
+  }
+}
+
+/**
+ * Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
+ * `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
+ * applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+ */
+function xaObjWasmCompactO2Mod(mod) {
+  const fns = xaAirModFuncs(mod);
+  if ((xaObjWcModInsts(fns, 2500n, 0n) > 2500n)) {
+    return xaObjAddFnAttrMod(mod, "wasm-compact");
+  } else {
+    return xaAirMkMod(
+      xaAirModName(mod),
+      xaAirModData(mod),
+      xaObjWcColdOptsizeFns(fns, null),
+      xaAirModAttrs(mod)
+    );
+  }
 }
 
 /**
@@ -3593,14 +3793,14 @@ function xaObjCliWasmOpt(a, rest, opts) {
     const n = xaObjCliWasmStackKib(raw, a);
     return xaObjCliParse(tail(rest), mapPut(opts, "wasm", mapPut(wo, "stack-kib", n)));
   } else if (al_equal(k, "embedded")) {
-    return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(wo, "min-pages", (() => {
+    return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(wo, "min-pages", (() => {
       const n = (wo.get("min-pages") ?? null);
       if ((n === null)) {
         return 1n;
       } else {
         return n;
       }
-    })()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true)));
+    })()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true), "embedded", true)));
   } else if ((al_equal(k, "no-eh") ||
     al_equal(k, "no-simd") ||
     al_equal(k, "no-tail-call") ||
@@ -3809,7 +4009,17 @@ function xaCompileAirObjCliOpts(opts) {
       ? xaDwarfObjCliDbg(opts)
       : null
   );
-  const wo1 = ((wdbg === null) ? wo : mapPut(((wo === null) ? new Map() : wo), "dbg", wdbg));
+  const wo0a = (
+    ((!(wo === null)) && al_truthy(xaTgtWasmP(td0b)) && al_eq((opts.get("o2") ?? null), true))
+      ? mapPut(wo, "o2", true)
+      : wo
+  );
+  const wo0 = (
+    ((!(wo0a === null)) && (!((opts.get("gc-size") ?? null) === null)))
+      ? mapPut(wo0a, "gc-explicit", true)
+      : wo0a
+  );
+  const wo1 = ((wdbg === null) ? wo0 : mapPut(((wo0 === null) ? new Map() : wo0), "dbg", wdbg));
   const td = ((!(wo1 === null)) ? xaAppendFast(td0b, [wo1]) : ((!(adbg === null)) ? xaObjLeafTwinTd(xaAppendFast(td0b, [adbg]), opts) : xaObjLeafTwinTd(td0b, opts)));
   const _fchk = (
     ((!al_truthy(fsP)) ||
@@ -3829,6 +4039,11 @@ function xaCompileAirObjCliOpts(opts) {
   const o2 = (al_truthy(fsP) ? cons(sym("fs"), (opts.get("o2") ?? null)) : (opts.get("o2") ?? null));
   const contracts = al_bool((!((opts.get("contracts") ?? null) === null)));
   const tcMode = (opts.get("tc") ?? null);
+  const embDefNur = (
+    ((opts.get("gc-size") ?? null) === null)
+      ? ((!(wo === null)) ? (wo.get("embedded") ?? null) : null)
+      : null
+  );
   const gcsz = (
     (((opts.get("gc-size") ?? null) === null) &&
       (!(wo === null)) &&
@@ -3836,7 +4051,7 @@ function xaCompileAirObjCliOpts(opts) {
       ? "65536"
       : (opts.get("gc-size") ?? null)
   );
-  const nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td);
+  const nurseryBytes = (al_truthy(embDefNur) ? 16384n : xaObjMainNurseryBytesTd(gcsz, td));
   const mcDir = (opts.get("mod-cache") ?? null);
   const mcFp = (opts.get("mod-cache-comp-fp") ?? null);
   const forms = (

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 206 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3611,7 +3611,7 @@ func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, 
 	lr := xaObjLowerCmodPar(cmod0, topFn)
 	hmod0 := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
 	hmod1 := func() any { if alTruthy(xaObjWasmNoSimdP(td)) { return xaObjNoLoopVecMod(hmod0) }; return hmod0 }()
-	hmod2 := func() any { if alTruthy(xaObjWasmCompactP(td)) { return xaObjAddFnAttrMod(hmod1, "wasm-compact") }; return hmod1 }()
+	hmod2 := func() any { if alTruthy(xaObjWasmCompactP(td)) { return func() any { if alEq(o2Real, true) { return xaObjWasmCompactO2Mod(hmod1) }; return xaObjAddFnAttrMod(hmod1, "wasm-compact") }() }; return hmod1 }()
 	hmod2b := func() any {
 		if alTruthy(xaTgtWasmP(td)) {
 			return xaObjAddFnAttrMod(hmod2, "tgt-wasm")
@@ -3656,6 +3656,234 @@ func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, 
 	cmod0b := xaCmodUpd(cmod0, _data, lamDacc)
 	cmod0p := xaAirPreinternDataLoop(xaAirModData(lmod), cmod0b)
 	return []any{cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts}
+}
+
+// True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+// local
+func xaObjWcAppCallP(cn any) any {
+	return alAnd(
+		stringp(cn),
+		func() any {
+			return alOr(
+				stringEqAt(cn, 0, "rt_b_map_"),
+				func() any {
+					return alOr(
+						stringEqAt(cn, 0, "rt_b_str"),
+						func() any {
+							return alOr(
+								stringEqAt(cn, 0, "rt_b_format"),
+								func() any {
+									return alOr(
+										stringEqAt(cn, 0, "rt_b_parse_"),
+										func() any {
+											return alOr(
+												stringEqAt(cn, 0, "rt_b_pvec_"),
+												func() any {
+													return alOr(
+														stringEqAt(cn, 0, "rt_b_bytes_"),
+														func() any {
+															return alOr(
+																stringEqAt(cn, 0, "rt_b_print"),
+																func() any {
+																	return alOr(
+																		stringEqAt(cn, 0, "rt_b_hash_"),
+																		func() any {
+																			return alOr(
+																				stringEqAt(cn, 0, "rt_b_sort"),
+																				func() any {
+																					return alOr(
+																						stringEqAt(cn, 0, "rt_b_read_"),
+																						func() any {
+																							return alOr(
+																								stringEqAt(cn, 0, "rt_b_write_"),
+																								func() any {
+																									return alOr(
+																										stringEqAt(cn, 0, "rt_b_file_"),
+																										func() any {
+																											return alOr(stringEqAt(cn, 0, "rt_b_json_"), func() any { return stringEqAt(cn, 0, "rt_strbuf_") })
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+// local
+func xaObjWcScanInsts(insts any, i any, n any, fnm any, recP any, appP any) any {
+	if (i >= n) {
+		return alCons(recP, appP)
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		cn := func() any {
+			if (alEqual(op, "call") ||
+				alEqual(op, "call.u") ||
+				alEqual(op, "call.rt") ||
+				alEqual(op, "h.call")) {
+				return xaAirVCalleeName(args)
+			} else {
+				return nil
+			}
+		}()
+		return xaObjWcScanInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			fnm,
+			alOr(recP, func() any { return (stringp(cn) && alEqual(cn, fnm)) }),
+			alOr(appP, func() any { return xaObjWcAppCallP(cn) }),
+		)
+	}
+}
+
+// True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+// local
+func xaObjWcBackEdgeP(xs any, bi any, blkidx any) any {
+	if (xs == nil) {
+		return nil
+	} else if (pairp(alHead(xs)) &&
+		alEq(xaAirVOpTag(alHead(xs)), alSym("lbl")) &&
+		alTruthy(func() any {
+			ti := alGet(blkidx, xaAirVOpArg1(alHead(xs)))
+			return (numberp(ti) && (ti <= bi))
+		}())) {
+		return true
+	} else {
+		return xaObjWcBackEdgeP(alTail(xs), bi, blkidx)
+	}
+}
+
+// Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+// local
+func xaObjWcScanBlks(blks any, bi any, nb any, fnm any, blkidx any, ninst any, lrP any, appP any) any {
+	if (bi >= nb) {
+		return []any{ninst, lrP, appP}
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		is := xaAirBlkInsts(b)
+		ni := xaAirVNinsts(is)
+		ir := xaObjWcScanInsts(is, 0, ni, fnm, lrP, appP)
+		tm := xaAirBlkTerm(b)
+		top := func() any { if (tm == nil) { return "" }; return alStr(xaAirTermOp(tm)) }()
+		ta := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		tcn := func() any { if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u") || alEqual(top, "tailcall.rt")) { return xaAirVCalleeName(ta) }; return nil }()
+		lr1 := alOr(
+			alHead(ir),
+			func() any {
+				return alOr(
+					(stringp(tcn) && alEqual(tcn, fnm)),
+					func() any {
+						return xaObjWcBackEdgeP(ta, bi, blkidx)
+					},
+				)
+			},
+		)
+		ap1 := alOr(alTail(ir), func() any { return xaObjWcAppCallP(tcn) })
+		return xaObjWcScanBlks(blks, alWrap((bi + 1)), nb, fnm, blkidx, alWrap((ninst + ni)), lr1, ap1)
+	}
+}
+
+// Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
+// local
+func xaObjWcCountBlks(blks any, bi any, nb any, acc any) any {
+	if (bi >= nb) {
+		return acc
+	} else {
+		return xaObjWcCountBlks(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			alWrap((acc + xaAirVNinsts(xaAirBlkInsts(xaAirVBlkAt(blks, bi))))),
+		)
+	}
+}
+
+// Count total AIR-H instructions across `fns`, stopping early once `acc > lim`.
+// local
+func xaObjWcModInsts(fns any, lim any, acc any) any {
+	if ((fns == nil) || (acc > lim)) {
+		return acc
+	} else {
+		blks := xaAirFnBlocks(alHead(fns))
+		return xaObjWcModInsts(alTail(fns), lim, xaObjWcCountBlks(blks, 0, xaAirVNblks(blks), acc))
+	}
+}
+
+// Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
+// `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+// local
+func xaObjWcColdOptsizeFns(fns any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		nb := xaAirVNblks(blks)
+		at := xaAirFnAttrs(fn)
+		st := func() any { if (nb > 0) { return xaObjWcScanBlks(blks, 0, nb, alStr(xaAirFnName(fn)), xaAirFnBlkidx(fn), 0, nil, nil) }; return []any{0, nil, nil} }()
+		coldBig := ((nth(0, st) > 100) &&
+			(!(alTruthy(nth(1, st)))) &&
+			(!(alTruthy(xaAirVHasAttrP(at, "opt-size")))))
+		nfn := func() any {
+			if alTruthy(coldBig) {
+				return xaAirMkFn(
+					xaAirFnName(fn),
+					xaAirFnParams(fn),
+					xaAirFnRets(fn),
+					xaAirFnEffects(fn),
+					xaAirFnCaps(fn),
+					blks,
+					xaAirFnValtbl(fn),
+					xaAirFnValord(fn),
+					xaAirFnBlkidx(fn),
+					alCons("opt-size", at),
+				)
+			} else {
+				return fn
+			}
+		}()
+		return xaObjWcColdOptsizeFns(alTail(fns), alCons(nfn, acc))
+	}
+}
+
+// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
+// `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
+// applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+func xaObjWasmCompactO2Mod(mod any) any {
+	fns := xaAirModFuncs(mod)
+	if (xaObjWcModInsts(fns, 2500, 0) > 2500) {
+		return xaObjAddFnAttrMod(mod, "wasm-compact")
+	} else {
+		return xaAirMkMod(
+			xaAirModName(mod),
+			xaAirModData(mod),
+			xaObjWcColdOptsizeFns(fns, nil),
+			xaAirModAttrs(mod),
+		)
+	}
 }
 
 // Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
@@ -4312,14 +4540,14 @@ func xaObjCliWasmOpt(a any, rest any, opts any) any {
 	} else if alEqual(k, "embedded") {
 		return xaObjCliParse(
 			rest,
-			alPut(opts, "wasm", alPut(alPut(alPut(alPut(alPut(alPut(wo, "min-pages", func() any {
+			alPut(opts, "wasm", alPut(alPut(alPut(alPut(alPut(alPut(alPut(wo, "min-pages", func() any {
 				n := alGet(wo, "min-pages")
 				if (n == nil) {
 					return 1
 				} else {
 					return n
 				}
-			}()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true)),
+			}()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true), "embedded", true)),
 		)
 	} else if (alEqual(k, "no-eh") ||
 		alEqual(k, "no-simd") ||
@@ -4543,7 +4771,9 @@ func xaCompileAirObjCliOpts(opts any) any {
 		}
 	}()
 	wdbg := func() any { if (alTruthy(xaTgtWasmP(td0b)) && (!(alGet(opts, "debug-comp-dir") == nil))) { return xaDwarfObjCliDbg(opts) }; return nil }()
-	wo1 := func() any { if (wdbg == nil) { return wo }; return alPut(func() any { if (wo == nil) { return map[any]any{} }; return wo }(), "dbg", wdbg) }()
+	wo0a := func() any { if ((!(wo == nil)) && alTruthy(xaTgtWasmP(td0b)) && alEq(alGet(opts, "o2"), true)) { return alPut(wo, "o2", true) }; return wo }()
+	wo0 := func() any { if ((!(wo0a == nil)) && (!(alGet(opts, "gc-size") == nil))) { return alPut(wo0a, "gc-explicit", true) }; return wo0a }()
+	wo1 := func() any { if (wdbg == nil) { return wo0 }; return alPut(func() any { if (wo0 == nil) { return map[any]any{} }; return wo0 }(), "dbg", wdbg) }()
 	td := func() any {
 		if (!(wo1 == nil)) {
 			return xaAppendFast(td0b, []any{wo1})
@@ -4573,8 +4803,14 @@ func xaCompileAirObjCliOpts(opts any) any {
 	o2 := func() any { if alTruthy(fsP) { return alCons(alSym("fs"), alGet(opts, "o2")) }; return alGet(opts, "o2") }()
 	contracts := (!(alGet(opts, "contracts") == nil))
 	tcMode := alGet(opts, "tc")
+	embDefNur := alAnd(
+		(alGet(opts, "gc-size") == nil),
+		func() any {
+			return alAnd((!(wo == nil)), func() any { return alGet(wo, "embedded") })
+		},
+	)
 	gcsz := func() any { if ((alGet(opts, "gc-size") == nil) && (!(wo == nil)) && alTruthy(alGet(wo, "compact"))) { return "65536" }; return alGet(opts, "gc-size") }()
-	nurseryBytes := xaObjMainNurseryBytesTd(gcsz, td)
+	nurseryBytes := func() any { if alTruthy(embDefNur) { return 16384 }; return xaObjMainNurseryBytesTd(gcsz, td) }()
 	mcDir := alGet(opts, "mod-cache")
 	mcFp := alGet(opts, "mod-cache-comp-fp")
 	forms := func() any {

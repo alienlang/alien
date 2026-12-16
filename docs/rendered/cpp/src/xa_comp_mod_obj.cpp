@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 206 fns, 0 structs | 22 effectful]
+// [Alien pure view (cpp) | 214 fns, 0 structs | 22 effectful]
 
 #include <any>
 #include <cstddef>
@@ -487,6 +487,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_obj_init_rt_roots(auto cmod);
 [[nodiscard]] AlVal xa_obj_x64_compile_fns_td_ir(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto ra_tgt, auto td, auto check_p, auto acc);
 [[nodiscard]] AlVal xa_obj_a64_compile_fns_nhr(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto ra_tgt, auto nhr, auto check_p, auto acc);
+[[nodiscard]] AlVal xa_obj_wasm_compact_o2_mod(auto mod);
 [[nodiscard]] AlVal xa_obj_wasm_unspec_print_mod(auto lmod);
 [[nodiscard]] AlVal xa_obj_wasm_no_simd_p(auto td);
 [[nodiscard]] AlVal xa_obj_wasm_compact_p(auto td);
@@ -4504,7 +4505,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   const auto hmod1 = al_if(al_truthy(xa_obj_wasm_no_simd_p(td)), [&]() { return xa_obj_no_loop_vec_mod(hmod0); }, [&]() { return hmod0; });
-  const auto hmod2 = al_if(al_truthy(xa_obj_wasm_compact_p(td)), [&]() { return xa_obj_add_fn_attr_mod(hmod1, "wasm-compact"); }, [&]() { return hmod1; });
+  const auto hmod2 = [&]() -> AlVal {
+    if (al_truthy(xa_obj_wasm_compact_p(td))) {
+      if (al_eq(o2_real, true)) {
+        return xa_obj_wasm_compact_o2_mod(hmod1);
+      } else {
+        return xa_obj_add_fn_attr_mod(hmod1, "wasm-compact");
+      }
+    } else {
+      return hmod1;
+    }
+  }();
   const auto hmod2b = [&]() -> AlVal {
     if (al_truthy(xa_tgt_wasm_p(td))) {
       return xa_obj_add_fn_attr_mod(hmod2, "tgt-wasm");
@@ -4555,6 +4566,215 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto cmod0b = xa_cmod_upd(cmod0, al_sym(":data"), lam_dacc);
   const auto cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod), cmod0b);
   return al_list(cmod0p, lmod, top_fn, fn_lbl_map, data_map, exps, exts);
+}
+
+/// True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+// local
+[[nodiscard]] AlVal xa_obj_wc_app_call_p(auto cn) {
+  return al_and(
+    al_is_str(cn),
+    [&]() -> AlVal {
+      return (al_string_eq_at(cn, int64_t{0}, "rt_b_map_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_str") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_format") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_parse_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_pvec_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_bytes_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_print") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_hash_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_sort") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_read_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_write_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_file_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_b_json_") ||
+        al_string_eq_at(cn, int64_t{0}, "rt_strbuf_"));
+    }
+  );
+}
+
+/// Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+// local
+[[nodiscard]] AlVal xa_obj_wc_scan_insts(auto insts, auto i, auto n, auto fnm, auto rec_p, auto app_p) {
+  if (i >= n) {
+    return al_cons(rec_p, app_p);
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto args = xa_air_inst_args(ins);
+    const auto cn = [&]() -> AlVal {
+      if (al_equal(op, "call") ||
+        al_equal(op, "call.u") ||
+        al_equal(op, "call.rt") ||
+        al_equal(op, "h.call")) {
+        return xa_air_v_callee_name(args);
+      } else {
+        return nullptr;
+      }
+    }();
+    return xa_obj_wc_scan_insts(
+      insts,
+      al_fx_add(i, int64_t{1}),
+      n,
+      fnm,
+      al_or(rec_p, [&]() -> AlVal { return (al_is_str(cn) && al_equal(cn, fnm)); }),
+      al_or(app_p, [&]() -> AlVal { return xa_obj_wc_app_call_p(cn); })
+    );
+  }
+}
+
+/// True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+// local
+[[nodiscard]] AlVal xa_obj_wc_back_edge_p(auto xs, auto bi, auto blkidx) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(xs)) &&
+    al_eq(xa_air_v_op_tag(al_head(xs)), al_sym("lbl")) &&
+    al_truthy([&]() -> AlVal {
+      const auto ti = al_get(blkidx, xa_air_v_op_arg1(al_head(xs)));
+      return (al_is_int(ti) && (ti <= bi));
+    }())) {
+    return true;
+  } else {
+    return xa_obj_wc_back_edge_p(al_tail(xs), bi, blkidx);
+  }
+}
+
+/// Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+// local
+[[nodiscard]] AlVal xa_obj_wc_scan_blks(auto blks, auto bi, auto nb, auto fnm, auto blkidx, auto ninst, auto lr_p, auto app_p) {
+  if (bi >= nb) {
+    return al_list(ninst, lr_p, app_p);
+  } else {
+    const auto b = xa_air_v_blk_at(blks, bi);
+    const auto is = xa_air_blk_insts(b);
+    const auto ni = xa_air_v_ninsts(is);
+    const auto ir = xa_obj_wc_scan_insts(is, int64_t{0}, ni, fnm, lr_p, app_p);
+    const auto tm = xa_air_blk_term(b);
+    const auto top = al_if(al_is_null(tm), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(tm)); });
+    const auto ta = al_if(al_is_null(tm), [&]() { return nullptr; }, [&]() { return xa_air_term_args(tm); });
+    const auto tcn = al_if((al_equal(top, "tailcall") || al_equal(top, "tailcall.u") || al_equal(top, "tailcall.rt")), [&]() { return xa_air_v_callee_name(ta); }, [&]() { return nullptr; });
+    const auto lr1 = al_or(
+      al_head(ir),
+      [&]() -> AlVal {
+        return al_or(
+          (al_is_str(tcn) && al_equal(tcn, fnm)),
+          [&]() -> AlVal {
+            return xa_obj_wc_back_edge_p(ta, bi, blkidx);
+          }
+        );
+      }
+    );
+    const auto ap1 = al_or(al_tail(ir), [&]() -> AlVal { return xa_obj_wc_app_call_p(tcn); });
+    return xa_obj_wc_scan_blks(
+      blks,
+      al_fx_add(bi, int64_t{1}),
+      nb,
+      fnm,
+      blkidx,
+      al_fx_add(ninst, ni),
+      lr1,
+      ap1
+    );
+  }
+}
+
+/// Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
+// local
+[[nodiscard]] AlVal xa_obj_wc_count_blks(auto blks, auto bi, auto nb, auto acc) {
+  if (bi >= nb) {
+    return acc;
+  } else {
+    return xa_obj_wc_count_blks(
+      blks,
+      al_fx_add(bi, int64_t{1}),
+      nb,
+      al_fx_add(acc, xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blks, bi))))
+    );
+  }
+}
+
+/// Count total AIR-H instructions across `fns`, stopping early once `acc > lim`.
+// local
+[[nodiscard]] AlVal xa_obj_wc_mod_insts(auto fns, auto lim, auto acc) {
+  if (al_is_null(fns) || (acc > lim)) {
+    return acc;
+  } else {
+    const auto blks = xa_air_fn_blocks(al_head(fns));
+    return xa_obj_wc_mod_insts(
+      al_tail(fns),
+      lim,
+      xa_obj_wc_count_blks(blks, int64_t{0}, xa_air_v_nblks(blks), acc)
+    );
+  }
+}
+
+/// Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
+/// `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+// local
+[[nodiscard]] AlVal xa_obj_wc_cold_optsize_fns(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return al_reverse(acc);
+  } else {
+    const auto fn = al_head(fns);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nb = xa_air_v_nblks(blks);
+    const auto at = xa_air_fn_attrs(fn);
+    const auto st = [&]() -> AlVal {
+      if (nb > int64_t{0}) {
+        return xa_obj_wc_scan_blks(
+          blks,
+          int64_t{0},
+          nb,
+          al_str(xa_air_fn_name(fn)),
+          xa_air_fn_blkidx(fn),
+          int64_t{0},
+          nullptr,
+          nullptr
+        );
+      } else {
+        return sexp(int64_t{0}, nullptr, nullptr);
+      }
+    }();
+    const auto cold_big = ((al_nth(int64_t{0}, st) > int64_t{100}) &&
+      (!(al_truthy(al_nth(int64_t{1}, st)))) &&
+      (!(al_truthy(xa_air_v_has_attr_p(at, "opt-size")))));
+    const auto nfn = [&]() -> AlVal {
+      if (al_truthy(cold_big)) {
+        return xa_air_mk_fn(
+          xa_air_fn_name(fn),
+          xa_air_fn_params(fn),
+          xa_air_fn_rets(fn),
+          xa_air_fn_effects(fn),
+          xa_air_fn_caps(fn),
+          blks,
+          xa_air_fn_valtbl(fn),
+          xa_air_fn_valord(fn),
+          xa_air_fn_blkidx(fn),
+          al_cons("opt-size", at)
+        );
+      } else {
+        return fn;
+      }
+    }();
+    return xa_obj_wc_cold_optsize_fns(al_tail(fns), al_cons(nfn, acc));
+  }
+}
+
+/// Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
+/// `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
+/// applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+[[nodiscard]] AlVal xa_obj_wasm_compact_o2_mod(auto mod) {
+  const auto fns = xa_air_mod_funcs(mod);
+  if (xa_obj_wc_mod_insts(fns, int64_t{2500}, int64_t{0}) > int64_t{2500}) {
+    return xa_obj_add_fn_attr_mod(mod, "wasm-compact");
+  } else {
+    return xa_air_mk_mod(
+      xa_air_mod_name(mod),
+      xa_air_mod_data(mod),
+      xa_obj_wc_cold_optsize_fns(fns, nullptr),
+      xa_air_mod_attrs(mod)
+    );
+  }
 }
 
 /// Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
@@ -5269,14 +5489,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else if (al_equal(k, "embedded")) {
     return xa_obj_cli_parse(
       rest,
-      al_put(opts, "wasm", al_put(al_put(al_put(al_put(al_put(al_put(wo, "min-pages", [&]() -> AlVal {
+      al_put(opts, "wasm", al_put(al_put(al_put(al_put(al_put(al_put(al_put(wo, "min-pages", [&]() -> AlVal {
         const auto n = al_get(wo, "min-pages");
         if (al_is_null(n)) {
           return int64_t{1};
         } else {
           return n;
         }
-      }()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true))
+      }()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true), "embedded", true))
     );
   } else if (al_equal(k, "no-eh") ||
     al_equal(k, "no-simd") ||
@@ -5535,7 +5755,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   const auto wdbg = al_if((al_truthy(xa_tgt_wasm_p(td0b)) && (!(al_is_null(al_get(opts, "debug-comp-dir"))))), [&]() { return xa_dwarf_obj_cli_dbg(opts); }, [&]() { return nullptr; });
-  const auto wo1 = al_if(al_is_null(wdbg), [&]() { return wo; }, [&]() { return al_put(al_if(al_is_null(wo), [&]() { return AlMap{}; }, [&]() { return wo; }), "dbg", wdbg); });
+  const auto wo0a = al_if(((!al_is_null(wo)) && al_truthy(xa_tgt_wasm_p(td0b)) && al_eq(al_get(opts, "o2"), true)), [&]() { return al_put(wo, "o2", true); }, [&]() { return wo; });
+  const auto wo0 = al_if(((!al_is_null(wo0a)) && (!(al_is_null(al_get(opts, "gc-size"))))), [&]() { return al_put(wo0a, "gc-explicit", true); }, [&]() { return wo0a; });
+  const auto wo1 = al_if(al_is_null(wdbg), [&]() { return wo0; }, [&]() { return al_put(al_if(al_is_null(wo0), [&]() { return AlMap{}; }, [&]() { return wo0; }), "dbg", wdbg); });
   const auto td = [&]() -> AlVal {
     if (!al_is_null(wo1)) {
       return xa_append_fast(td0b, al_list(wo1));
@@ -5565,6 +5787,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto o2 = al_if(al_truthy(fs_p), [&]() { return al_cons(al_sym("fs"), al_get(opts, "o2")); }, [&]() { return al_get(opts, "o2"); });
   const auto contracts = (!(al_is_null(al_get(opts, "contracts"))));
   const auto tc_mode = al_get(opts, "tc");
+  const auto emb_def_nur = al_and(
+    al_is_null(al_get(opts, "gc-size")),
+    [&]() -> AlVal {
+      return al_and((!al_is_null(wo)), [&]() -> AlVal { return al_get(wo, "embedded"); });
+    }
+  );
   const auto gcsz = [&]() -> AlVal {
     if (al_is_null(al_get(opts, "gc-size")) &&
       (!al_is_null(wo)) &&
@@ -5574,7 +5802,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return al_get(opts, "gc-size");
     }
   }();
-  const auto nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td);
+  const auto nursery_bytes = al_if(al_truthy(emb_def_nur), [&]() { return int64_t{16384}; }, [&]() { return xa_obj_main_nursery_bytes_td(gcsz, td); });
   const auto mc_dir = al_get(opts, "mod-cache");
   const auto mc_fp = al_get(opts, "mod-cache-comp-fp");
   const auto forms = [&]() -> AlVal {

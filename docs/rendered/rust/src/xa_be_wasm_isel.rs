@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1076,9 +1076,9 @@ pub fn xa_be_wasm_emit_call_core(nm: Val, cargs: Val, fx: Val, mc: Val, acc: Val
     }
 }
 
-/// Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload.
+/// Lower call / call.u / call.rt: inline hot writable/nursery and primitive FFI probes when eligible, else spill, call, receive, reload.
 pub fn xa_be_wasm_emit_call(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    let inl = xa_be_wasm_emit_call_inline(ins, bi, fx, mc, acc);
+    let inl = xa_be_wasm_emit_call_inline(ins, bi, ii, fx, mc, acc);
     if (!inl.is_none()) {
         inl
     } else {
@@ -1814,6 +1814,13 @@ pub fn xa_be_wasm_emit_tc_load(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
             mc
         )
     } else if ((!al_truthy(&(has_idx))) && (sn == "sandbox")) {
+        cons(xa_be_wasm_set(xa_air_v_dst_name(d), 126, fx, xa_obj_wasm_i64_const(0, acc)), mc)
+    } else if ((!al_truthy(&(has_idx))) &&
+        ((sn == "arena-base") || (sn == "arena-depth")) &&
+        al_truthy(&({
+            let caps = mc.get("caps");
+            ((!caps.is_none()) && caps.get("uses-arena").is_none())
+        }))) {
         cons(xa_be_wasm_set(xa_air_v_dst_name(d), 126, fx, xa_obj_wasm_i64_const(0, acc)), mc)
     } else {
         let r = xa_be_wasm_tc_addr(sn, (if al_truthy(&(has_idx)) { nth(1, rem) } else { None }), fx, mc, acc);
@@ -2593,7 +2600,7 @@ pub fn xa_be_wasm_emit_call_ext(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, ac
             let __th_1 = head(r);
             let __th_2 = xa_be_wasm_host_enter(fx, mc, __th_1);
             let __th_3 = xa_obj_wasm_call(nth(0, imp), __th_2);
-            let __th_4 = xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_return", mc), __th_3);
+            let __th_4 = xa_be_wasm_host_leave(mc, __th_3);
             xa_be_wasm_host_leave_tg(fx, mc, __th_4)
         };
         let rvt = nth(2, imp);
@@ -2629,12 +2636,39 @@ fn xa_be_wasm_host_leave_tg(fx: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
-/// Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
-/// $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
-/// stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
-/// rt_wasm_host_return pops the record once the import returns.
+/// Fast 1-deep global host-import exit: restores `$imp_rec = 0` and `$act = 1` inline when `$act == 0`, memory size is
+/// unchanged, and `$imp_rec == -1`; falls back to `rt_wasm_host_return` on nested depth, host memory.grow, or reentrant traps.
+// local
+fn xa_be_wasm_host_leave(mc: Val, acc: Val) -> Val {
+    if al_truthy(&(xa_be_wasm_has_imp_p(mc))) {
+        xa_be_wasm_asm(
+            acc,
+            gget(xa_be_wasm_g_act()),
+            msize(),
+            gget(xa_be_wasm_g_pages(mc)),
+            op(71),
+            op(114),
+            gget(xa_be_wasm_g_imp_rec()),
+            i64(-1),
+            op(82),
+            op(114),
+            if_(64),
+            call_fn("rt_wasm_host_return", mc),
+            else_(),
+            i64(0),
+            gset(xa_be_wasm_g_imp_rec()),
+            i32(1),
+            gset(xa_be_wasm_g_act()),
+            end()
+        )
+    } else {
+        xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_return", mc), acc)
+    }
+}
+
+/// Publish suspended caller state for a host import call: 1-deep global fast path (`$imp_rec == 0 -> -1`, zero memory
+/// stores) or cold `__wasm_host_enter_nest` shadow-stack record for reentrant depth >= 2. Call arguments stay on stack.
 pub fn xa_be_wasm_host_enter(fx: Val, mc: Val, acc: Val) -> Val {
-    let ta = fx.get("ta");
     let a0 = if al_truthy(&(xa_be_wasm_has_tg_p(mc))) {
         xa_be_wasm_asm(
             acc,
@@ -2646,50 +2680,52 @@ pub fn xa_be_wasm_host_enter(fx: Val, mc: Val, acc: Val) -> Val {
     } else {
         acc
     };
-    xa_be_wasm_asm(
-        a0,
-        gget(xa_be_wasm_g_ssp()),
-        i64(xa_be_wasm_host_rec_size()),
-        op(125),
-        ltee(ta),
-        i64(xa_be_wasm_shadow_soft_mc(mc)),
-        op(83),
-        trap_if("rt_sb_stack_err", mc),
-        lget(ta),
-        gset(xa_be_wasm_g_ssp()),
-        lget(ta),
-        op(167),
-        gget(xa_be_wasm_g_imp_rec()),
-        mem(55, 3, 0),
-        lget(ta),
-        op(167),
-        gget(xa_be_wasm_g_fp()),
-        mem(55, 3, 8),
-        lget(ta),
-        op(167),
-        i32(xa_be_wasm_tc_arena_depth()),
-        mem(41, 3, 0),
-        mem(55, 3, 16),
-        lget(ta),
-        op(167),
-        i32(xa_be_wasm_tc_ffi_top()),
-        mem(41, 3, 0),
-        mem(55, 3, 24),
-        lget(ta),
-        op(167),
-        i32(xa_be_wasm_tc_cstr_top()),
-        mem(41, 3, 0),
-        mem(55, 3, 32),
-        lget(ta),
-        op(167),
-        gget(xa_be_wasm_g_act()),
-        op(173),
-        mem(55, 3, 40),
-        lget(ta),
-        gset(xa_be_wasm_g_imp_rec()),
-        i32(0),
-        gset(xa_be_wasm_g_act())
-    )
+    let caps = mc.get("caps");
+    let cm = xa_be_wasm_compact_mem_p(mc);
+    let save_ad = if ((!al_truthy(&(cm))) && (caps.is_none() || (!caps.get("uses-arena").is_none()))) {
+        xa_be_wasm_asm(
+            None,
+            i32(xa_be_wasm_tc_arena_depth()),
+            mem(41, 3, 0),
+            gset(xa_be_wasm_g_fast_ad(mc))
+        )
+    } else {
+        None
+    };
+    let save_fc = if ((!al_truthy(&(cm))) && (caps.is_none() || (!caps.get("uses-ffi-cleanup").is_none()))) {
+        xa_be_wasm_asm(None, i32(xa_be_wasm_tc_ffi_top()), mem(41, 3, 0), gset(xa_be_wasm_g_fast_fc(mc)))
+    } else {
+        None
+    };
+    let save_cs = if (!al_truthy(&(cm))) {
+        xa_be_wasm_asm(None, i32(xa_be_wasm_tc_cstr_top()), mem(41, 3, 0), gset(xa_be_wasm_g_fast_cs(mc)))
+    } else {
+        None
+    };
+    if al_truthy(&(xa_be_wasm_has_imp_p(mc))) {
+        xa_be_wasm_asm(
+            a0,
+            gget(xa_be_wasm_g_imp_rec()),
+            op(80),
+            if_(64),
+            gget(xa_be_wasm_g_ssp()),
+            gset(xa_be_wasm_g_fast_ssp(mc)),
+            gget(xa_be_wasm_g_fp()),
+            gset(xa_be_wasm_g_fast_fp(mc)),
+            xa_be_wasm_acc_append(save_ad),
+            xa_be_wasm_acc_append(save_fc),
+            xa_be_wasm_acc_append(save_cs),
+            i64(-1),
+            gset(xa_be_wasm_g_imp_rec()),
+            i32(0),
+            gset(xa_be_wasm_g_act()),
+            else_(),
+            call_fn("__wasm_host_enter_nest", mc),
+            end()
+        )
+    } else {
+        xa_be_wasm_asm(a0, call_fn("__wasm_host_enter_nest", mc))
+    }
 }
 
 /// Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.

@@ -1216,8 +1216,9 @@ func xaBeWasmScfgEmitBlks(blks any, bi any, nb any, lend any, nlbl any, stgts an
 		a1 := func() any { if alTruthy(closeB) { return xaObjWasmEnd(acc) }; return acc }()
 		isLp := (!(alGet(lend, bi) == nil))
 		sp := func() any { if alTruthy(isLp) { return alGet(fx_2, "mchk-span") }; return nil }()
+		fastP := (!(alTruthy(alGet(fx_2, "fn-compact"))))
 		gh := func() any {
-			if (alTruthy(isLp) && (!(sp == nil)) && (!(alTruthy(xaBeWasmO(mc, "compact"))))) {
+			if (alTruthy(isLp) && (!(sp == nil)) && alTruthy(fastP)) {
 				gm := alGet(sp, "ghoist")
 				if (gm == nil) {
 					return nil
@@ -1244,7 +1245,7 @@ func xaBeWasmScfgEmitBlks(blks any, bi any, nb any, lend any, nlbl any, stgts an
 			if (alTruthy(isLp) &&
 				(gh == nil) &&
 				(hlst == nil) &&
-				(!(alTruthy(xaBeWasmO(mc, "compact")))) &&
+				alTruthy(fastP) &&
 				(!(sp == nil)) &&
 				(alGet(inlif, bi) == nil) &&
 				(alGet(inlif, alWrap((bi + 1))) == nil) &&
@@ -3035,7 +3036,7 @@ func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any,
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 func xaBeWasmInlineMemP(bi any, fx_2 any, mc any) any {
 	return alAnd(
-		(!(alTruthy(xaBeWasmO(mc, "compact")))),
+		(!(alTruthy(alGet(fx_2, "fn-compact")))),
 		func() any {
 			return alAnd(
 				(!(alTruthy(alGet(fx_2, "rt-p")))),
@@ -3047,13 +3048,18 @@ func xaBeWasmInlineMemP(bi any, fx_2 any, mc any) any {
 						}(),
 						func() any {
 							return alAnd(
-								alGet(fx_2, "use-tlim8"),
+								(!(alTruthy(xaBeWasmO(mc, "compact")))),
 								func() any {
-									return func() any {
-										scfg := alGet(fx_2, "scfg")
-										return ((!(scfg == nil)) &&
-											(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")))))
-									}()
+									return alAnd(
+										alGet(fx_2, "use-tlim8"),
+										func() any {
+											return func() any {
+												scfg := alGet(fx_2, "scfg")
+												return ((!(scfg == nil)) &&
+													(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")))))
+											}()
+										},
+									)
 								},
 							)
 						},
@@ -3338,7 +3344,7 @@ func xaBeWasmEmitStoreOpt(ins any, bi any, ii any, fx_2 any, mc any, acc any) an
 	skip := alGet(fx_2, "mchk-skip")
 	if ((!(skip == nil)) &&
 		(!(alGet(skip, key) == nil)) &&
-		(!(alTruthy(xaBeWasmO(mc, "compact")) &&
+		(!(alTruthy(alGet(fx_2, "fn-compact")) &&
 			(xaBeWasmMemVt(mty) == 126) &&
 			(xaBeWasmMemWidth(mty) == 8) &&
 			(!(xaBeWasmSt64OffStub(xaAirVOpArg1(off)) == nil))))) {
@@ -3457,9 +3463,9 @@ func xaBeWasmEmitStorexOpt(ins any, bi any, ii any, fx_2 any, mc any, acc any) a
 	}
 }
 
-// Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
-// Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
-func xaBeWasmEmitCallInline(ins any, bi any, fx_2 any, mc any, acc any) any {
+// Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+// Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+func xaBeWasmEmitCallInline(ins any, bi any, ii any, fx_2 any, mc any, acc any) any {
 	op := alStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
 	nm := xaAirVCalleeName(args)
@@ -3471,11 +3477,13 @@ func xaBeWasmEmitCallInline(ins any, bi any, fx_2 any, mc any, acc any) any {
 		(xaListLen(args) == 2) &&
 		pairp(ds) &&
 		(alTail(ds) == nil) &&
-		(!(alTruthy(xaBeWasmO(mc, "compact")))) &&
+		(!(alTruthy(alGet(fx_2, "fn-compact")))) &&
 		(!(alTruthy(alGet(fx_2, "rt-p"))))) {
 		ta := alGet(fx_2, "ta")
 		tb := alGet(fx_2, "tb")
 		b0 := xaBeWasmTcBase()
+		caps := alGet(mc, "caps")
+		noAr := ((!(caps == nil)) && (alGet(caps, "uses-arena") == nil))
 		ns := (b0 + nth(0, xaAirTcSlotInfo("nursery-start")))
 		ab := (b0 + nth(0, xaAirTcSlotInfo("arena-base")))
 		ne := (b0 + nth(0, xaAirTcSlotInfo("nursery-end")))
@@ -3483,27 +3491,62 @@ func xaBeWasmEmitCallInline(ins any, bi any, fx_2 any, mc any, acc any) any {
 		os := (b0 + nth(0, xaAirTcSlotInfo("old-start")))
 		ob := (b0 + nth(0, xaAirTcSlotInfo("old-bump")))
 		r0 := xaBeWasmOp(nth(1, args), 126, nil, fx_2, mc, acc)
-		aNur := xaBeWasmAsm(
-			alHead(r0),
-			ltee(ta),
-			i32(ns),
-			mem(41, 3, 0),
-			op(90),
-			lget(ta),
-			i32(ab),
-			mem(41, 3, 0),
-			ltee(tb),
-			op(90),
-			op(113),
-			lget(ta),
-			i32(ne),
-			mem(41, 3, 0),
-			op(84),
-			op(113),
-		)
+		aNur := func() any {
+			if alTruthy(noAr) {
+				return xaBeWasmAsm(
+					alHead(r0),
+					ltee(ta),
+					i32(ns),
+					mem(41, 3, 0),
+					op(90),
+					lget(ta),
+					i32(ne),
+					mem(41, 3, 0),
+					op(84),
+					op(113),
+				)
+			} else {
+				return xaBeWasmAsm(
+					alHead(r0),
+					ltee(ta),
+					i32(ns),
+					mem(41, 3, 0),
+					op(90),
+					lget(ta),
+					i32(ab),
+					mem(41, 3, 0),
+					ltee(tb),
+					op(90),
+					op(113),
+					lget(ta),
+					i32(ne),
+					mem(41, 3, 0),
+					op(84),
+					op(113),
+				)
+			}
+		}()
 		aRes := func() any {
 			if alTruthy(inP) {
 				return xaObjWasmOp(173, aNur)
+			} else if alTruthy(noAr) {
+				return xaBeWasmAsm(
+					aNur,
+					if_(126),
+					i64(1),
+					else_(),
+					lget(ta),
+					i32(os),
+					mem(41, 3, 0),
+					op(90),
+					lget(ta),
+					i32(ob),
+					mem(41, 3, 0),
+					op(84),
+					op(113),
+					op(173),
+					end(),
+				)
 			} else {
 				return xaBeWasmAsm(
 					aNur,
@@ -3531,6 +3574,13 @@ func xaBeWasmEmitCallInline(ins any, bi any, fx_2 any, mc any, acc any) any {
 			}
 		}()
 		return alCons(xaBeWasmSet(xaAirVDstName(alHead(ds)), 126, fx_2, aRes), alTail(r0))
+	} else if alEqual(op, "call.rt") {
+		fi := xaBeWasmEmitFfiInline(nm, args, ds, bi, ii, fx_2, mc, acc)
+		if (!(fi == nil)) {
+			return fi
+		} else {
+			return xaBeWasmEmitTvecInline(nm, args, ds, bi, ii, fx_2, mc, acc)
+		}
 	} else {
 		return nil
 	}

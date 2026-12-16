@@ -1,11 +1,19 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_find_fn/2, xa_be_wasm_build_rt_mode/11, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_map_inter/3, xa_be_wasm_spec_str_fn/1, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
+-export([xa_be_wasm_find_fn/2, xa_be_wasm_build_rt_mode/12, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_map_inter/3, xa_be_wasm_spec_str_fn/1, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
 %% Compact Wasm32 no-op Linux/multicore GC hook overrides, tight MCU old-gen sizing, and 2-gen weak-symbol sweeper.
 %% Preserves the portable 2-generation GC so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match.
 % local
-xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP) ->
+xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP, EmbP) ->
+    SbBytes = case al_truthy(EmbP) of
+        true -> 4096;
+        false -> 131072
+    end,
+    OldMin = case al_truthy(EmbP) of
+        true -> 16384;
+        false -> 131072
+    end,
     H0 = [
         case al_truthy(UsesSyms) of
             true ->
@@ -16,94 +24,7 @@ xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP) ->
                     '->',
                     nil,
                     [attrs, noguard],
-                    [
-                        'let',
-                        [[dirty, i64, ['tc-load', 'weak-sym-dirty']]],
-                        [
-                            'if',
-                            ['==', is_maj, 0],
-                            ['if', ['==', ['and', dirty, 1], 0], [ret]],
-                            ['if', ['==', ['and', dirty, 3], 0], [ret]]
-                        ],
-                        [
-                            'let',
-                            [[bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]]],
-                            ['if', ['==', bkts, 0], [ret]],
-                            [
-                                'let*',
-                                [
-                                    [nsz, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]],
-                                    [osz, i64, ['if', ['and', ['!=', is_maj, 0], ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]],
-                                    [bp, i64, bkts],
-                                    [bend, i64, ['+', bkts, 131072]],
-                                    [any_surv, i64, 0]
-                                ],
-                                [
-                                    while,
-                                    ['u<', bp, bend],
-                                    [
-                                        'let',
-                                        [[cur, i64, [load, i64, ['i64->ptr', bp], 0]]],
-                                        [
-                                            'if',
-                                            ['!=', cur, 0],
-                                            [
-                                                'let',
-                                                [[pa, i64, bp]],
-                                                [
-                                                    while,
-                                                    ['!=', cur, 0],
-                                                    [
-                                                        'let',
-                                                        [[nxt, i64, [load, i64, ['i64->ptr', cur], 24]]],
-                                                        [
-                                                            'if',
-                                                            ['or', ['u<', ['-', cur, ns], nsz], ['u<', ['-', cur, os], osz]],
-                                                            [
-                                                                'let',
-                                                                [[hdr, i64, [load, i64, ['i64->ptr', cur], 0]]],
-                                                                [
-                                                                    'if',
-                                                                    ['!=', ['and', hdr, 1], 0],
-                                                                    [
-                                                                        'let',
-                                                                        [[mv, i64, ['-', hdr, 1]]],
-                                                                        [store, i64, ['i64->ptr', pa], 0, mv],
-                                                                        [store, i64, ['i64->ptr', mv], 24, nxt],
-                                                                        ['set!', pa, ['+', mv, 24]],
-                                                                        ['set!', any_surv, 1]
-                                                                    ],
-                                                                    [store, i64, ['i64->ptr', pa], 0, nxt]
-                                                                ]
-                                                            ],
-                                                            ['set!', pa, ['+', cur, 24]]
-                                                        ],
-                                                        ['set!', cur, nxt]
-                                                    ]
-                                                ]
-                                            ]
-                                        ]
-                                    ],
-                                    ['set!', bp, ['+', bp, 8]]
-                                ],
-                                [
-                                    'if',
-                                    ['!=', is_maj, 0],
-                                    ['tc-store', 'weak-sym-dirty', ['if', ['!=', any_surv, 0], 2, 0]],
-                                    [
-                                        'if',
-                                        ['==', ['tc-load', 'old-start'], 0],
-                                        ['tc-store', 'weak-sym-dirty', ['if', ['!=', any_surv, 0], 1, 0]],
-                                        [
-                                            'tc-store',
-                                            'weak-sym-dirty',
-                                            ['if', ['or', ['!=', any_surv, 0], ['!=', ['and', dirty, 2], 0]], 2, 0]
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
+                    ['let', [[dirty, i64, ['tc-load', 'weak-sym-dirty']]], ['if', ['==', is_maj, 0], ['if', ['==', ['and', dirty, 1], 0], [ret]], ['if', ['==', ['and', dirty, 3], 0], [ret]]], ['let', [[bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]]], ['if', ['==', bkts, 0], [ret]], ['let*', [[nsz, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]], [osz, i64, ['if', ['and', ['!=', is_maj, 0], ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]], [bp, i64, bkts], [bend, i64, ['+', bkts, SbBytes]], [any_surv, i64, 0]], [while, ['u<', bp, bend], ['let', [[cur, i64, [load, i64, ['i64->ptr', bp], 0]]], ['if', ['!=', cur, 0], ['let', [[pa, i64, bp]], [while, ['!=', cur, 0], ['let', [[nxt, i64, [load, i64, ['i64->ptr', cur], 24]]], ['if', ['or', ['u<', ['-', cur, ns], nsz], ['u<', ['-', cur, os], osz]], ['let', [[hdr, i64, [load, i64, ['i64->ptr', cur], 0]]], ['if', ['!=', ['and', hdr, 1], 0], ['let', [[mv, i64, ['-', hdr, 1]]], [store, i64, ['i64->ptr', pa], 0, mv], [store, i64, ['i64->ptr', mv], 24, nxt], ['set!', pa, ['+', mv, 24]], ['set!', any_surv, 1]], [store, i64, ['i64->ptr', pa], 0, nxt]]], ['set!', pa, ['+', cur, 24]]], ['set!', cur, nxt]]]]]], ['set!', bp, ['+', bp, 8]]], ['if', ['!=', is_maj, 0], ['tc-store', 'weak-sym-dirty', ['if', ['!=', any_surv, 0], 2, 0]], ['if', ['==', ['tc-load', 'old-start'], 0], ['tc-store', 'weak-sym-dirty', ['if', ['!=', any_surv, 0], 1, 0]], ['tc-store', 'weak-sym-dirty', ['if', ['or', ['!=', any_surv, 0], ['!=', ['and', dirty, 2], 0]], 2, 0]]]]]]]
                 ];
             false ->
                 [
@@ -222,23 +143,10 @@ xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP) ->
         ],
         case al_truthy(CompactP) of
             true ->
-                [
-                    routine,
-                    "rt_w1s_old_init_sz",
-                    [[sz, i64], [nsz, i64]],
-                    '->',
-                    [i64],
-                    [attrs, noguard],
-                    [
-                        'let*',
-                        [
-                            [need_sz, i64, ['and', ['+', sz, 4095], -4096]],
-                            [b0, i64, [shl, nsz, 1]],
-                            [base_sz, i64, ['if', ['u>', b0, 131072], b0, 131072]]
-                        ],
-                        [ret, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]]
-                    ]
-                ];
+                [routine, "rt_w1s_old_init_sz", [[sz, i64], [nsz, i64]], '->', [i64], [attrs, noguard], ['let*', [[need_sz, i64, ['and', ['+', sz, 4095], -4096]], [b0, i64, case al_truthy(EmbP) of
+            true -> nsz;
+            false -> [shl, nsz, 1]
+        end], [base_sz, i64, ['if', ['u>', b0, OldMin], b0, OldMin]]], [ret, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]]]];
             false ->
                 [
                     routine,
@@ -300,219 +208,16 @@ xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP) ->
 
 %% Compact single-threaded Wasm32 symbol interner core routines (hash, hit probe, arena-safe old-gen alloc, `rt_intern_buf*`).
 % local
-xa_be_wasm_diet_sym_core() ->
-    [
-        [
-            routine,
-            "rt_wasm_sym_hash",
-            [[buf, i64], [n, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [
-                'let',
-                [[h, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]], [i, i64, 0]],
-                [
-                    while,
-                    ['<', i, n],
-                    [
-                        'let*',
-                        [
-                            [c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]],
-                            [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
-                        ],
-                        ['set!', h, ['*', ['xor', h, c], 1099511628211]],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ],
-                [ret, ['xor', h, [shr, h, 33]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_wasm_intern_hit",
-            [[buf, i64], [n, i64], [h, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let*',
-                [
-                    [bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]],
-                    [cur, i64, [load, i64, ['i64->ptr', ['+', bkts, [shl, ['and', h, 16383], 3]]], 0]]
-                ],
-                [
-                    while,
-                    ['!=', cur, 0],
-                    [
-                        'if',
-                        ['==', [load, i64, ['i64->ptr', cur], 16], h],
-                        [
-                            'let*',
-                            [
-                                [nm, i64, ['-', [load, i64, ['i64->ptr', cur], 8], 2]],
-                                [nlen, i64, [load, i64, ['i64->ptr', nm], 8]]
-                            ],
-                            [
-                                'if',
-                                ['==', nlen, n],
-                                [
-                                    'let',
-                                    [[k, i64, 0], [eqp, i64, 1]],
-                                    [
-                                        while,
-                                        ['<', k, n],
-                                        [
-                                            'let*',
-                                            [
-                                                [c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], k]]],
-                                                [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
-                                            ],
-                                            [
-                                                'if',
-                                                ['!=', c, [zext, i64, [load, i8, ['i64->ptr', ['+', nm, 16]], k]]],
-                                                [progn, ['set!', eqp, 0], [break]]
-                                            ]
-                                        ],
-                                        ['set!', k, ['+', k, 1]]
-                                    ],
-                                    ['if', ['!=', eqp, 0], [ret, ['i64->val', ['or', cur, 3]]]]
-                                ]
-                            ]
-                        ]
-                    ],
-                    ['set!', cur, [load, i64, ['i64->ptr', cur], 24]]
-                ],
-                [ret, [nil]]
-            ]
-        ],
-        [
-            routine,
-            "rt_intern_str_wasm",
-            [[n, i64]],
-            '->',
-            [val],
-            ['if', ['==', ['tc-load', 'arena-depth'], 0], [tailcall, "rt_str_alloc", n]],
-            [
-                'let*',
-                [
-                    [sz, i64, ['and', ['+', n, 24], -8]],
-                    [p, i64, [call, "rt_old_alloc", sz]],
-                    [pp, ptr, ['i64->ptr', p]]
-                ],
-                [store, i64, pp, 0, ['or', [shl, sz, 8], 16]],
-                [store, i64, pp, 8, n],
-                [store, i64, pp, ['-', sz, 8], 0],
-                [ret, ['i64->val', ['or', p, 2]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_intern_link_wasm",
-            [[nm, val], [h, i64]],
-            '->',
-            [val],
-            [
-                'let*',
-                [
-                    [in_ar, i64, ['if', ['!=', ['tc-load', 'arena-depth'], 0], 1, 0]],
-                    [p, i64, ['if', ['!=', in_ar, 0], [call, "rt_old_alloc", 32], [call, "rt_alloc", 32]]],
-                    [pp, ptr, ['i64->ptr', p]],
-                    [
-                        slot_a,
-                        i64,
-                        ['+', [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0], [shl, ['and', h, 16383], 3]]
-                    ],
-                    [head, i64, [load, i64, ['i64->ptr', slot_a], 0]]
-                ],
-                [store, i64, pp, 0, 8216],
-                [store, val, pp, 8, nm],
-                [store, i64, pp, 16, h],
-                [store, i64, pp, 24, head],
-                [store, i64, ['i64->ptr', slot_a], 0, p],
-                [
-                    'tc-store',
-                    'weak-sym-dirty',
-                    ['or', ['tc-load', 'weak-sym-dirty'], ['if', ['!=', in_ar, 0], 2, 1]]
-                ],
-                [ret, ['i64->val', ['or', p, 3]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_intern_buf_ptr",
-            [[buf, i64], [n, i64]],
-            '->',
-            [val],
-            [
-                'let*',
-                [[h, i64, [call, "rt_wasm_sym_hash", buf, n]], [hit, val, [call, "rt_wasm_intern_hit", buf, n, h]]],
-                ['if', ['!=', ['val->i64', hit], 7], [ret, hit]],
-                [
-                    'if',
-                    ['==', n, 0],
-                    [tailcall, "rt_intern_link_wasm", [load, val, ['i64->ptr', ['sym-addr', "rt_val_empty_str"]], 0], h]
-                ],
-                [
-                    'if',
-                    ['<=', n, 512],
-                    [
-                        'let',
-                        [[tmp, ptr, [alloca, 512]], [i, i64, 0]],
-                        [
-                            while,
-                            ['<', i, n],
-                            [
-                                'let*',
-                                [
-                                    [c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]],
-                                    [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
-                                ],
-                                [store, i8, tmp, i, [trunc, i8, c]],
-                                ['set!', i, ['+', i, 1]]
-                            ]
-                        ],
-                        [
-                            'let',
-                            [[nm, val, [call, "rt_intern_str_wasm", n]]],
-                            [memcpy, ['i64->ptr', ['+', ['-', ['val->i64', nm], 2], 16]], tmp, n],
-                            [tailcall, "rt_intern_link_wasm", nm, h]
-                        ]
-                    ]
-                ],
-                [
-                    'let',
-                    [[nm, val, [call, "rt_intern_str_wasm", n]], [i, i64, 0]],
-                    [
-                        while,
-                        ['<', i, n],
-                        [
-                            'let*',
-                            [
-                                [c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]],
-                                [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]
-                            ],
-                            [store, i8, ['i64->ptr', ['+', ['-', ['val->i64', nm], 2], 16]], i, [trunc, i8, c]],
-                            ['set!', i, ['+', i, 1]]
-                        ]
-                    ],
-                    [tailcall, "rt_intern_link_wasm", nm, h]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_intern_buf",
-            [[buf, i64], [n, i64]],
-            '->',
-            [val],
-            [tailcall, "rt_intern_buf_ptr", buf, n]
-        ]
-    ].
+xa_be_wasm_diet_sym_core(EmbP) ->
+    Bmask = case al_truthy(EmbP) of
+        true -> 511;
+        false -> 16383
+    end,
+    [[routine, "rt_wasm_sym_hash", [[buf, i64], [n, i64]], '->', [i64], [attrs, noguard], ['let', [[h, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0]], [i, i64, 0]], [while, ['<', i, n], ['let*', [[c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]], [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]], ['set!', h, ['*', ['xor', h, c], 1099511628211]], ['set!', i, ['+', i, 1]]]], [ret, ['xor', h, [shr, h, 33]]]]], [routine, "rt_wasm_intern_hit", [[buf, i64], [n, i64], [h, i64]], '->', [val], [attrs, noguard], ['let*', [[bkts, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]], [cur, i64, [load, i64, ['i64->ptr', ['+', bkts, [shl, ['and', h, Bmask], 3]]], 0]]], [while, ['!=', cur, 0], ['if', ['==', [load, i64, ['i64->ptr', cur], 16], h], ['let*', [[nm, i64, ['-', [load, i64, ['i64->ptr', cur], 8], 2]], [nlen, i64, [load, i64, ['i64->ptr', nm], 8]]], ['if', ['==', nlen, n], ['let', [[k, i64, 0], [eqp, i64, 1]], [while, ['<', k, n], ['let*', [[c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], k]]], [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]], ['if', ['!=', c, [zext, i64, [load, i8, ['i64->ptr', ['+', nm, 16]], k]]], [progn, ['set!', eqp, 0], [break]]]], ['set!', k, ['+', k, 1]]], ['if', ['!=', eqp, 0], [ret, ['i64->val', ['or', cur, 3]]]]]]]], ['set!', cur, [load, i64, ['i64->ptr', cur], 24]]], [ret, [nil]]]], [routine, "rt_intern_str_wasm", [[n, i64]], '->', [val], ['if', ['==', ['tc-load', 'arena-depth'], 0], [tailcall, "rt_str_alloc", n]], ['let*', [[sz, i64, ['and', ['+', n, 24], -8]], [p, i64, [call, "rt_old_alloc", sz]], [pp, ptr, ['i64->ptr', p]]], [store, i64, pp, 0, ['or', [shl, sz, 8], 16]], [store, i64, pp, 8, n], [store, i64, pp, ['-', sz, 8], 0], [ret, ['i64->val', ['or', p, 2]]]]], [routine, "rt_intern_link_wasm", [[nm, val], [h, i64]], '->', [val], ['let*', [[in_ar, i64, ['if', ['!=', ['tc-load', 'arena-depth'], 0], 1, 0]], [p, i64, ['if', ['!=', in_ar, 0], [call, "rt_old_alloc", 32], [call, "rt_alloc", 32]]], [pp, ptr, ['i64->ptr', p]], [slot_a, i64, ['+', [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0], [shl, ['and', h, Bmask], 3]]], [head, i64, [load, i64, ['i64->ptr', slot_a], 0]]], [store, i64, pp, 0, 8216], [store, val, pp, 8, nm], [store, i64, pp, 16, h], [store, i64, pp, 24, head], [store, i64, ['i64->ptr', slot_a], 0, p], ['tc-store', 'weak-sym-dirty', ['or', ['tc-load', 'weak-sym-dirty'], ['if', ['!=', in_ar, 0], 2, 1]]], [ret, ['i64->val', ['or', p, 3]]]]], [routine, "rt_intern_buf_ptr", [[buf, i64], [n, i64]], '->', [val], ['let*', [[h, i64, [call, "rt_wasm_sym_hash", buf, n]], [hit, val, [call, "rt_wasm_intern_hit", buf, n, h]]], ['if', ['!=', ['val->i64', hit], 7], [ret, hit]], ['if', ['==', n, 0], [tailcall, "rt_intern_link_wasm", [load, val, ['i64->ptr', ['sym-addr', "rt_val_empty_str"]], 0], h]], ['if', ['<=', n, 512], ['let', [[tmp, ptr, [alloca, 512]], [i, i64, 0]], [while, ['<', i, n], ['let*', [[c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]], [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]], [store, i8, tmp, i, [trunc, i8, c]], ['set!', i, ['+', i, 1]]]], ['let', [[nm, val, [call, "rt_intern_str_wasm", n]]], [memcpy, ['i64->ptr', ['+', ['-', ['val->i64', nm], 2], 16]], tmp, n], [tailcall, "rt_intern_link_wasm", nm, h]]]], ['let', [[nm, val, [call, "rt_intern_str_wasm", n]], [i, i64, 0]], [while, ['<', i, n], ['let*', [[c0, i64, [zext, i64, [load, i8, ['i64->ptr', buf], i]]], [c, i64, ['if', ['and', ['>=', c0, 65], ['<=', c0, 90]], ['+', c0, 32], c0]]], [store, i8, ['i64->ptr', ['+', ['-', ['val->i64', nm], 2], 16]], i, [trunc, i8, c]], ['set!', i, ['+', i, 1]]]], [tailcall, "rt_intern_link_wasm", nm, h]]]], [routine, "rt_intern_buf", [[buf, i64], [n, i64]], '->', [val], [tailcall, "rt_intern_buf_ptr", buf, n]]].
 
 %% Compact single-threaded Wasm32 symbol string/range entrypoints and startup blob initializers.
 % local
-xa_be_wasm_diet_sym_routines(HasCstrNum) ->
+xa_be_wasm_diet_sym_routines(HasCstrNum, EmbP) ->
     Tail = [
         [
             routine,
@@ -666,7 +371,7 @@ xa_be_wasm_diet_sym_routines(HasCstrNum) ->
         ]
     ],
     xa_append_fast(
-        xa_be_wasm_diet_sym_core(),
+        xa_be_wasm_diet_sym_core(EmbP),
         case al_truthy(HasCstrNum) of
             true ->
                 al_cons([
@@ -699,9 +404,13 @@ xa_be_wasm_diet_sym_routines(HasCstrNum) ->
     ).
 
 %% Compact Wasm32 `rt_init_main_tc` routine: skips `rt_sym_buckets`/`rt_intern_buf` when `uses-syms` is nil,
-%% skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in 1-page MCU mode.
+%% skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in compact-TC / MCU mode.
 % local
-xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, McuP) ->
+xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, CmemP, EmbP) ->
+    SbSz = case al_truthy(EmbP) of
+        true -> 4096;
+        false -> 135168
+    end,
     xa_append_fast(
         [
             routine,
@@ -712,24 +421,36 @@ xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, McuP) ->
             [attrs, noguard],
             case al_truthy(UsesHeap) of
                 true ->
-                    [
-                        'let',
-                        [[nur, i64, [call, "rt_pal_mmap_anon_raw", nursery_bytes]]],
-                        ['if', ['or', ['<=', nur, 0], ['u>', nur, -4096]], ['call-void', "rt_pal_exit", 1]],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes],
+                    xa_append_fast(
                         [
                             'let',
-                            [['end', i64, ['+', nur, nursery_bytes]]],
-                            ['tc-store', 'nursery-start', nur],
-                            ['tc-store', 'nursery-end', 'end'],
-                            ['tc-store', 'nursery-size', nursery_bytes],
-                            ['tc-store', 'semi-size', nursery_bytes],
-                            ['tc-store', 'ffi-saved-hp', nur],
-                            ['tc-store', 'ffi-saved-hl', 'end'],
-                            ['hp-set', nur],
-                            ['hl-set', 'end']
+                            [[nur, i64, [call, "rt_pal_mmap_anon_raw", nursery_bytes]]],
+                            ['if', ['or', ['<=', nur, 0], ['u>', nur, -4096]], ['call-void', "rt_pal_exit", 1]],
+                            [store, i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes]
+                        ],
+                        [
+                            xa_append_fast(
+                                [
+                                    'let',
+                                    [['end', i64, ['+', nur, nursery_bytes]]],
+                                    ['tc-store', 'nursery-start', nur],
+                                    ['tc-store', 'nursery-end', 'end'],
+                                    ['tc-store', 'nursery-size', nursery_bytes],
+                                    ['tc-store', 'semi-size', nursery_bytes]
+                                ],
+                                case al_truthy(CmemP) of
+                                    true -> [['hp-set', nur], ['hl-set', 'end']];
+                                    false ->
+                                        [
+                                            ['tc-store', 'ffi-saved-hp', nur],
+                                            ['tc-store', 'ffi-saved-hl', 'end'],
+                                            ['hp-set', nur],
+                                            ['hl-set', 'end']
+                                        ]
+                                end
+                            )
                         ]
-                    ];
+                    );
                 false -> [store, i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes]
             end,
             [store, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0, -7046029254386353131],
@@ -741,21 +462,7 @@ xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, McuP) ->
                 ['+', ['sym-addr', "rt_str_empty"], 2]
             ],
             case al_truthy(UsesSyms) of
-                true ->
-                    [
-                        progn,
-                        [
-                            'let',
-                            [[tab, i64, [call, "rt_pal_mmap_anon_raw", 135168]]],
-                            ['if', ['or', ['<=', tab, 0], ['u>', tab, -4096]], ['call-void', "rt_pal_exit", 1]],
-                            [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab]
-                        ],
-                        [
-                            'let',
-                            [[tv, val, [call, "rt_intern_buf_ptr", ['+', ['sym-addr', "rt_wasm_static_str_t"], 16], 1]]],
-                            [store, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0, tv]
-                        ]
-                    ];
+                true -> [progn, ['let', [[tab, i64, [call, "rt_pal_mmap_anon_raw", SbSz]]], ['if', ['or', ['<=', tab, 0], ['u>', tab, -4096]], ['call-void', "rt_pal_exit", 1]], [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab]], ['let', [[tv, val, [call, "rt_intern_buf_ptr", ['+', ['sym-addr', "rt_wasm_static_str_t"], 16], 1]]], [store, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0, tv]]];
                 false ->
                     [
                         progn,
@@ -776,7 +483,7 @@ xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, McuP) ->
                     ]
             end
         ],
-        case al_truthy(McuP) of
+        case al_truthy(CmemP) of
             true -> nil;
             false ->
                 [
@@ -3625,7 +3332,89 @@ xa_be_wasm_diet_compact_fbip_beam_routines() ->
 %% Compact deduplicated 2-gen Wasm32 GC scanners under `--wasm-compact`: replaces 6 unrolled SIMD copy ladders,
 %% duplicate minor/major root/frame/remset walkers, and dead Linux JIT root chains while keeping exact 2-gen GC semantics.
 % local
-xa_be_wasm_diet_compact_gc_loops() ->
+xa_be_wasm_diet_compact_gc_loops(CtcP) ->
+    HiRoots = case al_truthy(CtcP) of
+        true -> nil;
+        false ->
+            [
+                [
+                    'let',
+                    [[seg, i64, ['tc-load', 'ffi-saved-fp']]],
+                    [
+                        while,
+                        ['and', ['!=', seg, 0], ['==', ['and', seg, 7], 0]],
+                        [
+                            'call-void',
+                            "rt_wasm_gc_scan_fp",
+                            [load, i64, ['i64->ptr', seg], 8],
+                            ns,
+                            ne,
+                            os,
+                            oe,
+                            to_slot,
+                            is_maj
+                        ],
+                        ['set!', seg, [load, i64, ['i64->ptr', seg], 0]]
+                    ]
+                ],
+                [
+                    'call-void',
+                    "rt_w1s_gc_scan_range_2gen",
+                    ['+', tc, 65480],
+                    ['+', tc, 65488],
+                    ns,
+                    ne,
+                    os,
+                    oe,
+                    to_slot,
+                    is_maj
+                ],
+                [
+                    'call-void',
+                    "rt_w1s_gc_scan_range_2gen",
+                    ['+', tc, 69744],
+                    ['+', tc, 69800],
+                    ns,
+                    ne,
+                    os,
+                    oe,
+                    to_slot,
+                    is_maj
+                ]
+            ]
+    end,
+    HndRoots = case al_truthy(CtcP) of
+        true -> nil;
+        false ->
+            [
+                [
+                    'let',
+                    [[hmask, i64, [load, i64, ['i64->ptr', ['+', tc, 73696]], 0]]],
+                    [
+                        'if',
+                        ['!=', hmask, 0],
+                        [
+                            'let',
+                            [[hi, i64, 0]],
+                            [
+                                while,
+                                ['<', hi, 62],
+                                [
+                                    'if',
+                                    ['!=', ['and', [shr, hmask, hi], 1], 0],
+                                    [
+                                        'let',
+                                        [[hs, i64, ['+', ['+', tc, 72704], [shl, hi, 4]]]],
+                                        ['call-void', "rt_w1s_gc_scan_range_2gen", hs, ['+', hs, 8], ns, ne, os, oe, to_slot, is_maj]
+                                    ]
+                                ],
+                                ['set!', hi, ['+', hi, 1]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+    end,
     [
         [
             routine,
@@ -3729,200 +3518,140 @@ xa_be_wasm_diet_compact_gc_loops() ->
                 ]
             ]
         ],
-        [
-            routine,
-            "rt_w1s_gc_scan_all_roots",
+        xa_append_fast(
             [
-                [tc, i64],
-                [ns, i64],
-                [ne, i64],
-                [os, i64],
-                [oe, i64],
-                [to_slot, i64],
-                [is_maj, i64],
-                [scan_rem, i64]
-            ],
-            '->',
-            nil,
-            [attrs, noguard],
-            ['call-void', "rt_wasm_gc_scan_fp", ['fp-get'], ns, ne, os, oe, to_slot, is_maj],
-            [
-                'let',
-                [[seg, i64, ['tc-load', 'ffi-saved-fp']]],
+                routine,
+                "rt_w1s_gc_scan_all_roots",
                 [
-                    while,
-                    ['and', ['!=', seg, 0], ['==', ['and', seg, 7], 0]],
-                    [
-                        'call-void',
-                        "rt_wasm_gc_scan_fp",
-                        [load, i64, ['i64->ptr', seg], 8],
-                        ns,
-                        ne,
-                        os,
-                        oe,
-                        to_slot,
-                        is_maj
-                    ],
-                    ['set!', seg, [load, i64, ['i64->ptr', seg], 0]]
-                ]
-            ],
-            [
-                'call-void',
-                "rt_w1s_gc_scan_range_2gen",
-                ['+', tc, 232],
-                ['+', tc, 264],
-                ns,
-                ne,
-                os,
-                oe,
-                to_slot,
-                is_maj
-            ],
-            [
-                'call-void',
-                "rt_w1s_gc_scan_range_2gen",
-                ['+', tc, 65480],
-                ['+', tc, 65488],
-                ns,
-                ne,
-                os,
-                oe,
-                to_slot,
-                is_maj
-            ],
-            [
-                'call-void',
-                "rt_w1s_gc_scan_range_2gen",
-                ['+', tc, 69744],
-                ['+', tc, 69800],
-                ns,
-                ne,
-                os,
-                oe,
-                to_slot,
-                is_maj
-            ],
-            [
-                'let',
-                [[eargc, i64, ['tc-load', 'extra-argc']]],
-                [
-                    'if',
-                    ['>', eargc, 0],
-                    [
-                        'call-void',
-                        "rt_w1s_gc_scan_range_2gen",
-                        ['+', tc, 512],
-                        ['+', tc, ['+', 512, [shl, eargc, 3]]],
-                        ns,
-                        ne,
-                        os,
-                        oe,
-                        to_slot,
-                        is_maj
-                    ]
-                ]
-            ],
-            [
-                'let',
-                [
-                    [sr_s, i64, ['sym-addr', "rt_static_roots_start"]],
-                    [sr_e, i64, ['sym-addr', "rt_static_roots_end"]],
-                    [mg_s, i64, ['sym-addr', "xa_mut_globals_start"]],
-                    [mg_e, i64, ['sym-addr', "xa_mut_globals_end"]]
+                    [tc, i64],
+                    [ns, i64],
+                    [ne, i64],
+                    [os, i64],
+                    [oe, i64],
+                    [to_slot, i64],
+                    [is_maj, i64],
+                    [scan_rem, i64]
                 ],
+                '->',
+                nil,
+                [attrs, noguard],
+                ['call-void', "rt_wasm_gc_scan_fp", ['fp-get'], ns, ne, os, oe, to_slot, is_maj],
                 [
-                    'if',
-                    ['u<', sr_s, sr_e],
-                    ['call-void', "rt_w1s_gc_scan_range_2gen", sr_s, sr_e, ns, ne, os, oe, to_slot, is_maj]
-                ],
-                [
-                    'if',
-                    ['u<', mg_s, mg_e],
-                    ['call-void', "rt_w1s_gc_scan_range_2gen", mg_s, mg_e, ns, ne, os, oe, to_slot, is_maj]
+                    'call-void',
+                    "rt_w1s_gc_scan_range_2gen",
+                    ['+', tc, 232],
+                    ['+', tc, 264],
+                    ns,
+                    ne,
+                    os,
+                    oe,
+                    to_slot,
+                    is_maj
                 ]
             ],
-            [
-                'if',
-                ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0], 0],
-                [
-                    'let',
+            xa_append_fast(
+                HiRoots,
+                xa_append_fast(
                     [
-                        [cg_s, i64, ['sym-addr', "xa_const_globals_start"]],
-                        [cg_e, i64, ['sym-addr', "xa_const_globals_end"]]
-                    ],
-                    [
-                        'if',
-                        ['u<', cg_s, cg_e],
-                        ['call-void', "rt_w1s_gc_scan_range_2gen", cg_s, cg_e, ns, ne, os, oe, to_slot, is_maj]
-                    ]
-                ]
-            ],
-            [
-                'if',
-                ['!=', scan_rem, 0],
-                [
-                    'let',
-                    [[rcnt, i64, ['tc-load', 'remset-count']], [rbuf, i64, ['tc-load', 'remset-buf']], [ri, i64, 0]],
-                    [
-                        'if',
-                        ['and', ['!=', rbuf, 0], ['>', rcnt, 0]],
                         [
-                            while,
-                            ['<', ri, rcnt],
-                            [
-                                'let',
-                                [[sa, i64, [loadx, i64, ['i64->ptr', rbuf], ri, 8, 0]]],
-                                [
-                                    'if',
-                                    ['!=', ['and', sa, 1], 0],
-                                    [
-                                        'let',
-                                        [[wob, i64, ['-', sa, 1]]],
-                                        [
-                                            'if',
-                                            ['and', ['==', is_maj, 0], ['==', ['and', [load, i64, ['i64->ptr', wob], 0], 1], 0]],
-                                            [
-                                                'let',
-                                                [['_nx', i64, [call, "rt_w1s_gc_scan_obj_2gen", wob, ns, ne, os, oe, to_slot, is_maj]]],
-                                                ['set!', '_nx', 0]
-                                            ]
-                                        ]
-                                    ],
-                                    ['call-void', "rt_w1s_gc_scan_range_2gen", sa, ['+', sa, 8], ns, ne, os, oe, to_slot, is_maj]
-                                ]
-                            ],
-                            ['set!', ri, ['+', ri, 1]]
-                        ]
-                    ]
-                ]
-            ],
-            [
-                'let',
-                [[hmask, i64, [load, i64, ['i64->ptr', ['+', tc, 73696]], 0]]],
-                [
-                    'if',
-                    ['!=', hmask, 0],
-                    [
-                        'let',
-                        [[hi, i64, 0]],
-                        [
-                            while,
-                            ['<', hi, 62],
+                            'let',
+                            [[eargc, i64, ['tc-load', 'extra-argc']]],
                             [
                                 'if',
-                                ['!=', ['and', [shr, hmask, hi], 1], 0],
+                                ['>', eargc, 0],
                                 [
-                                    'let',
-                                    [[hs, i64, ['+', ['+', tc, 72704], [shl, hi, 4]]]],
-                                    ['call-void', "rt_w1s_gc_scan_range_2gen", hs, ['+', hs, 8], ns, ne, os, oe, to_slot, is_maj]
+                                    'call-void',
+                                    "rt_w1s_gc_scan_range_2gen",
+                                    ['+', tc, 512],
+                                    ['+', tc, ['+', 512, [shl, eargc, 3]]],
+                                    ns,
+                                    ne,
+                                    os,
+                                    oe,
+                                    to_slot,
+                                    is_maj
                                 ]
+                            ]
+                        ],
+                        [
+                            'let',
+                            [
+                                [sr_s, i64, ['sym-addr', "rt_static_roots_start"]],
+                                [sr_e, i64, ['sym-addr', "rt_static_roots_end"]],
+                                [mg_s, i64, ['sym-addr', "xa_mut_globals_start"]],
+                                [mg_e, i64, ['sym-addr', "xa_mut_globals_end"]]
                             ],
-                            ['set!', hi, ['+', hi, 1]]
+                            [
+                                'if',
+                                ['u<', sr_s, sr_e],
+                                ['call-void', "rt_w1s_gc_scan_range_2gen", sr_s, sr_e, ns, ne, os, oe, to_slot, is_maj]
+                            ],
+                            [
+                                'if',
+                                ['u<', mg_s, mg_e],
+                                ['call-void', "rt_w1s_gc_scan_range_2gen", mg_s, mg_e, ns, ne, os, oe, to_slot, is_maj]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0], 0],
+                            [
+                                'let',
+                                [
+                                    [cg_s, i64, ['sym-addr', "xa_const_globals_start"]],
+                                    [cg_e, i64, ['sym-addr', "xa_const_globals_end"]]
+                                ],
+                                [
+                                    'if',
+                                    ['u<', cg_s, cg_e],
+                                    ['call-void', "rt_w1s_gc_scan_range_2gen", cg_s, cg_e, ns, ne, os, oe, to_slot, is_maj]
+                                ]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['!=', scan_rem, 0],
+                            [
+                                'let',
+                                [[rcnt, i64, ['tc-load', 'remset-count']], [rbuf, i64, ['tc-load', 'remset-buf']], [ri, i64, 0]],
+                                [
+                                    'if',
+                                    ['and', ['!=', rbuf, 0], ['>', rcnt, 0]],
+                                    [
+                                        while,
+                                        ['<', ri, rcnt],
+                                        [
+                                            'let',
+                                            [[sa, i64, [loadx, i64, ['i64->ptr', rbuf], ri, 8, 0]]],
+                                            [
+                                                'if',
+                                                ['!=', ['and', sa, 1], 0],
+                                                [
+                                                    'let',
+                                                    [[wob, i64, ['-', sa, 1]]],
+                                                    [
+                                                        'if',
+                                                        ['and', ['==', is_maj, 0], ['==', ['and', [load, i64, ['i64->ptr', wob], 0], 1], 0]],
+                                                        [
+                                                            'let',
+                                                            [['_nx', i64, [call, "rt_w1s_gc_scan_obj_2gen", wob, ns, ne, os, oe, to_slot, is_maj]]],
+                                                            ['set!', '_nx', 0]
+                                                        ]
+                                                    ]
+                                                ],
+                                                ['call-void', "rt_w1s_gc_scan_range_2gen", sa, ['+', sa, 8], ns, ne, os, oe, to_slot, is_maj]
+                                            ]
+                                        ],
+                                        ['set!', ri, ['+', ri, 1]]
+                                    ]
+                                ]
+                            ]
                         ]
-                    ]
-                ]
-            ]
-        ],
+                    ],
+                    HndRoots
+                )
+            )
+        ),
         [
             routine,
             "rt_w1s_gc_scan_all_roots_minor",
@@ -4490,254 +4219,208 @@ xa_be_wasm_diet_eq_routines(Caps, HasFlt, CompactP) ->
         false -> Base
     end.
 
-%% Compact Wasm32 2-gen `rt_gc_run` under `--wasm-compact`: drops dead Linux sandbox/ring/THP/sbin/AArch64 branches while
-%% preserving exact 2-gen minor promotion, major compaction, staged nursery swap, weak-sym sweep, and tight MCU sizing.
+%% Compact Wasm32 `rt_alloc_slow` override: drops dead Linux sandbox/auto-scale high-TC (`TC+122888..123000`) paths
+%% while preserving exact arena-grow, large-old-gen, GC-entry, nursery-grow, and OOM semantics (unlocks 4 KiB compact TC).
+%% Also omits the arena-stack flag write (`TC+63424`) in `rt_w2s_alloc_old_large` when `uses-arena` is nil.
 % local
-xa_be_wasm_diet_compact_gc_run() ->
-    [[routine, "rt_gc_run", nil, '->', nil, [attrs, noguard], [
-        'let*',
+xa_be_wasm_diet_alloc_slow_routines(UsesArena) ->
+    Base = [
         [
-            [tc, i64, ['tc-load', base]],
-            [ns, i64, ['tc-load', 'nursery-start']],
-            [ne, i64, ['tc-load', 'nursery-end']],
-            [sz0, i64, ['tc-load', 'nursery-size']],
-            [nsz, i64, ['if', ['==', sz0, 0], ['if', ['u>', ne, ns], ['-', ne, ns], 65536], sz0]],
-            [cur_hp, i64, ['hp-get']],
-            [used_n, i64, ['if', ['and', ['!=', ns, 0], ['u>=', cur_hp, ns]], ['-', cur_hp, ns], 0]],
-            [os, i64, ['tc-load', 'old-start']],
-            [oe, i64, ['tc-load', 'old-end']],
-            [ob, i64, ['tc-load', 'old-bump']],
-            [alt_s, i64, ['tc-load', 'old-alt-start']],
-            [alt_e, i64, ['tc-load', 'old-alt-end']],
-            [maj_req, i64, ['tc-load', 'is-major']]
-        ],
-        ['tc-store', 'is-major', 0],
-        ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], used_n]],
-        [
-            'if',
-            ['and', ['==', os, 0], ['!=', ns, 0], ['==', maj_req, 0]],
+            routine,
+            "rt_alloc_slow",
+            [[nbytes, i64]],
+            '->',
+            [i64],
+            ['if', ['u>', nbytes, 536870912], [progn, ['call-void', "rt_prim_oob"], [ret, 0]]],
             [
                 'let*',
-                [[isz, i64, ['if', ['u<', nsz, 65536], 65536, nsz]], [m, i64, [sys, mmap, 0, isz, 3, 34, -1, 0]]],
-                ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]],
-                ['tc-store', 'old-start', m],
-                ['tc-store', 'old-bump', m],
-                ['tc-store', 'old-end', ['+', m, isz]],
-                ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', isz]],
-                ['set!', os, m],
-                ['set!', ob, m],
-                ['set!', oe, ['+', m, isz]]
-            ]
-        ],
-        [
-            'if',
-            ['and', ['==', os, 0], ['==', ns, 0]],
-            [
-                'let',
-                [[to_s, i64, alt_s], [to_e, i64, alt_e]],
+                [
+                    [sz, i64, ['if', ['<=', nbytes, 0], 8, ['and', ['+', nbytes, 7], -8]]],
+                    [c0, i64, ['hp-get']],
+                    [l0, i64, ['hl-get']],
+                    [n0, i64, ['+', c0, sz]]
+                ],
                 [
                     'if',
-                    ['or', ['==', to_s, 0], ['u<', ['-', to_e, to_s], nsz]],
+                    [
+                        'and',
+                        ['not', ['and', ['u>=', n0, c0], ['u<=', n0, l0]]],
+                        ['or', ['u<', n0, c0], ['==', [call, "rt_w1s_arena_grow", n0], 0]]
+                    ],
                     [
                         progn,
-                        ['tc-store', 'old-alt-start', 0],
-                        ['tc-store', 'old-alt-end', 0],
-                        ['if', ['and', ['!=', to_s, 0], ['u>', to_e, to_s]], ['sys-void', munmap, to_s, ['-', to_e, to_s]]],
+                        ['if', ['!=', [call, "rt_w2s_large_old_p", sz], 0], [ret, [call, "rt_w2s_alloc_old_large", sz]]],
+                        ['call-void', "rt_gc_entry"],
                         [
-                            'let',
-                            [[m, i64, [sys, mmap, 0, nsz, 3, 34, -1, 0]]],
-                            ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]],
-                            ['set!', to_s, m],
-                            ['set!', to_e, ['+', m, nsz]]
+                            'let*',
+                            [[c1, i64, ['hp-get']], [l1, i64, ['hl-get']], [n1, i64, ['+', c1, sz]]],
+                            [
+                                'if',
+                                ['not', ['and', ['u>=', n1, c1], ['u<=', n1, l1]]],
+                                [
+                                    progn,
+                                    ['call-void', "rt_gc_grow_for", sz],
+                                    [
+                                        'let*',
+                                        [[c2, i64, ['hp-get']], [l2, i64, ['hl-get']], [n2, i64, ['+', c2, sz]]],
+                                        [
+                                            'if',
+                                            ['not', ['and', ['u>=', n2, c2], ['u<=', n2, l2]]],
+                                            [progn, ['call-void', "rt_gc_oom"], [ret, 0]]
+                                        ],
+                                        ['hp-set', n2],
+                                        [ret, c2]
+                                    ]
+                                ]
+                            ],
+                            ['hp-set', n1],
+                            [ret, c1]
                         ]
                     ]
                 ],
-                ['tc-store', 'nursery-start', to_s],
-                ['tc-store', 'nursery-end', to_e],
-                ['tc-store', 'nursery-size', ['-', to_e, to_s]],
-                ['tc-store', 'old-alt-start', 0],
-                ['tc-store', 'old-alt-end', 0],
-                ['tc-store', 'old-bump', 0],
-                ['tc-store', 'remset-count', 0],
-                ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]],
-                ['tc-store', 'gc-bytes-live', 0],
-                ['hp-set', to_s],
-                ['hl-set', to_e],
-                ['call-void', "rt_w1s_sync_arenas", tc, to_s],
-                [ret]
+                ['hp-set', n0],
+                [ret, c0]
             ]
         ],
         [
-            'if',
-            ['and', ['==', maj_req, 0], ['!=', ns, 0], ['!=', os, 0], ['u<=', ['+', ob, used_n], oe]],
+            routine,
+            "rt_w2s_large_old_p",
+            [[sz, i64]],
+            '->',
+            [i64],
+            [
+                'let',
+                [[nsz, i64, ['tc-load', 'nursery-size']]],
+                ['if', ['or', ['==', nsz, 0], ['==', ['tc-load', 'nursery-start'], 0]], [ret, 0]],
+                ['if', ['u<=', sz, [shr, nsz, 1]], [ret, 0]],
+                [ret, ['if', ['or', ['u<', nsz, 4194304], ['u>', sz, [shl, nsz, 2]]], 1, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_wasm_fbip_f64_vec_set_slow",
+            [[v, val], [idx, val], [x, f64]],
+            '->',
+            [val],
+            [
+                'let*',
+                [[p, i64, [call, "rt_alloc", 16]], [pp, ptr, ['i64->ptr', p]]],
+                [store, i64, pp, 0, 4312],
+                [store, f64, pp, 8, x],
+                [tailcall, "rt_fbip_f64_vec_set", v, idx, ['i64->val', ['or', p, 5]]]
+            ]
+        ]
+    ],
+    case al_truthy(UsesArena) of
+        true -> Base;
+        false ->
+            [[
+    routine,
+    "rt_rem_slot",
+    [[slot_addr, i64], [vw, i64]],
+    '->',
+    nil,
+    [attrs, noguard],
+    [store, i64, ['i64->ptr', slot_addr], 0, vw],
+    [
+        'let',
+        [[tg, i64, ['and', vw, 7]]],
+        ['if', ['u>=', ['-', tg, 1], 6], [ret]],
+        [
+            'let*',
+            [[ns, i64, ['tc-load', 'nursery-start']], [nsz, i64, ['-', ['tc-load', 'nursery-end'], ns]]],
+            ['if', ['u<', ['-', slot_addr, ns], nsz], [ret]],
+            ['if', ['u>=', ['-', ['-', vw, tg], ns], nsz], [ret]],
             [
                 'let',
                 [
-                    [to_slot, i64, ['+', tc, 56]],
-                    [scan_s, i64, ob],
-                    [nsz_cur, i64, ['if', ['u>', ne, ns], ['-', ne, ns], 0]]
+                    [cnt, i64, ['tc-load', 'remset-count']],
+                    [cap, i64, ['tc-load', 'remset-cap']],
+                    [buf, i64, ['tc-load', 'remset-buf']]
                 ],
-                ['call-void', "rt_w1s_gc_scan_all_roots", tc, ns, ne, 0, 0, to_slot, 0, 1],
                 [
-                    'let',
+                    'if',
                     [
-                        [
-                            new_ob,
-                            i64,
-                            [
-                                call,
-                                "rt_w1s_gc_scan_major_loop",
-                                scan_s,
-                                [load, i64, ['i64->ptr', to_slot], 0],
-                                ns,
-                                nsz_cur,
-                                0,
-                                0
-                            ]
-                        ]
+                        'and',
+                        ['!=', buf, 0],
+                        ['>', cnt, 0],
+                        ['==', [loadx, i64, ['i64->ptr', buf], ['-', cnt, 1], 8, 0], slot_addr]
                     ],
-                    [store, i64, ['i64->ptr', to_slot], 0, new_ob],
-                    ['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, 0, 0, 0],
-                    ['tc-store', 'remset-count', 0],
-                    ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]],
-                    ['tc-store', 'gc-bytes-live', ['-', new_ob, os]],
-                    [
-                        'if',
-                        ['and', ['!=', alt_s, 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]],
-                        [
-                            progn,
-                            [
-                                'if',
-                                ['u>', ['-', alt_e, alt_s], nsz],
-                                [
-                                    progn,
-                                    ['sys-void', munmap, ns, ['-', ne, ns]],
-                                    ['set!', ns, alt_s],
-                                    ['set!', ne, alt_e],
-                                    ['tc-store', 'nursery-start', alt_s],
-                                    ['tc-store', 'nursery-end', alt_e],
-                                    ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]
-                                ],
-                                ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]
-                            ],
-                            ['tc-store', 'old-alt-start', 0],
-                            ['tc-store', 'old-alt-end', 0]
-                        ]
-                    ],
-                    ['hp-set', ns],
-                    ['hl-set', ne],
-                    ['call-void', "rt_w1s_sync_arenas", tc, ns],
                     [ret]
-                ]
-            ]
-        ],
-        [
-            'let*',
-            [
-                [old_used, i64, ['if', ['u>=', ob, os], ['-', ob, os], 0]],
-                [extra_need, i64, ['if', ['>', maj_req, 1], maj_req, 0]],
-                [need, i64, ['+', ['+', ['+', old_used, used_n], extra_need], 4096]],
-                [min_sz, i64, ['and', ['+', need, 4095], -4096]],
-                [s0, i64, ['+', ['tc-load', 'semi-size'], nsz]],
-                [new_sz, i64, ['if', ['u<', s0, 65536], 65536, s0]],
-                [new_old, i64, 0]
-            ],
-            [
-                while,
-                ['and', ['u<', new_sz, min_sz], ['u<', new_sz, 1073741824]],
-                ['set!', new_sz, [shl, new_sz, 1]]
-            ],
-            ['if', ['u<', new_sz, min_sz], ['set!', new_sz, min_sz]],
-            [
-                'if',
-                ['and', ['>', extra_need, 0], ['u>', new_sz, ['+', min_sz, nsz]]],
-                ['set!', new_sz, ['and', ['+', ['+', min_sz, nsz], 4095], -4096]]
-            ],
-            ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]],
-            [
-                'if',
-                ['and', ['or', ['<=', new_old, 0], ['u>', new_old, -4096]], ['u<', min_sz, new_sz]],
-                [progn, ['set!', new_sz, min_sz], ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]]]
-            ],
-            [
-                'if',
-                ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
-                [progn, ['call-void', "rt_gc_oom"], [ret]]
-            ],
-            [
-                'let*',
-                [
-                    [tmp, ptr, [alloca, 8]],
-                    [to_slot, i64, ['ptr->i64', tmp]],
-                    [nsz_cur, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]],
-                    [osz_cur, i64, ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]]
                 ],
-                [store, i64, tmp, 0, new_old],
-                ['call-void', "rt_w1s_gc_scan_all_roots", tc, ns, ne, os, oe, to_slot, 1, 0],
-                [
-                    'let*',
-                    [
-                        [
-                            final_to,
-                            i64,
-                            [call, "rt_w1s_gc_scan_major_loop", new_old, [load, i64, tmp, 0], ns, nsz_cur, os, osz_cur]
-                        ],
-                        [live_o, i64, ['-', final_to, new_old]],
-                        [s_need, i64, [shl, live_o, 1]],
-                        [s_cur, i64, ['if', ['u<', nsz, 65536], 65536, nsz]]
-                    ],
-                    ['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, os, oe, 1],
-                    ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['sys-void', munmap, os, ['-', oe, os]]],
-                    ['tc-store', 'old-start', new_old],
-                    ['tc-store', 'old-end', ['+', new_old, new_sz]],
-                    ['tc-store', 'old-bump', final_to],
-                    [
-                        while,
-                        ['and', ['u<=', s_cur, s_need], ['u<', s_cur, 1073741824]],
-                        ['set!', s_cur, [shl, s_cur, 1]]
-                    ],
-                    ['tc-store', 'semi-size', s_cur],
-                    ['tc-store', 'gc-bytes-live', live_o],
-                    ['tc-store', 'remset-count', 0],
-                    ['tc-store', 'gc-major-cnt', ['+', ['tc-load', 'gc-major-cnt'], 1]],
-                    [
-                        'if',
-                        ['and', ['!=', alt_s, 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]],
-                        [
-                            'if',
-                            ['and', ['!=', ns, 0], ['u>', ['-', alt_e, alt_s], nsz]],
-                            [
-                                progn,
-                                ['sys-void', munmap, ns, ['-', ne, ns]],
-                                ['set!', ns, alt_s],
-                                ['set!', ne, alt_e],
-                                ['tc-store', 'nursery-start', alt_s],
-                                ['tc-store', 'nursery-end', alt_e],
-                                ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]
-                            ],
-                            ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]
-                        ]
-                    ],
-                    ['tc-store', 'old-alt-start', 0],
-                    ['tc-store', 'old-alt-end', 0],
-                    [
-                        'if',
-                        ['!=', ns, 0],
-                        [progn, ['hp-set', ns], ['hl-set', ne], ['call-void', "rt_w1s_sync_arenas", tc, ns]]
-                    ],
-                    [
-                        'call-void',
-                        "rt_w1s_old_trim",
-                        new_old,
-                        new_sz,
-                        live_o,
-                        extra_need,
-                        ['if', ['!=', ns, 0], ['-', ne, ns], 0]
-                    ]
-                ]
+                ['if', ['or', ['==', buf, 0], ['>=', cnt, cap]], [tailcall, "rt_w1s_rem_grow_and_push", slot_addr]],
+                [storex, i64, ['i64->ptr', buf], cnt, 8, 0, slot_addr],
+                ['tc-store', 'remset-count', ['+', cnt, 1]]
             ]
         ]
-    ]]].
+    ]
+] | al_cons([
+    routine,
+    "rt_w2s_alloc_old_large",
+    [[sz, i64]],
+    '->',
+    [i64],
+    [
+        'let',
+        [[p, i64, [call, "rt_old_alloc", sz]]],
+        ['if', ['==', p, 0], [ret, 0]],
+        [store, i64, ['i64->ptr', p], 0, ['or', [shl, sz, 8], 16]],
+        ['call-void', "rt_w2s_rem_push_obj", p],
+        [ret, p]
+    ]
+], Base)]
+    end.
+
+%% Compact Wasm32 2-gen `rt_gc_run` under `--wasm-compact`: drops dead Linux sandbox/ring/THP/sbin/AArch64 branches while
+%% preserving exact 2-gen minor promotion, major compaction, staged nursery swap, weak-sym sweep, and tight MCU sizing.
+%% When `adapt-p` is true (no explicit `--gc-size`), smoothly scales a tiny initial nursery once major-GC live heap >= 128 KiB.
+% local
+xa_be_wasm_diet_compact_gc_run(EmbP, AdaptP) ->
+    MinG = case al_truthy(EmbP) of
+        true -> 16384;
+        false -> 65536
+    end,
+    S0Expr = case al_truthy(EmbP) of
+        true -> ['tc-load', 'semi-size'];
+        false -> ['+', ['tc-load', 'semi-size'], nsz]
+    end,
+    AdaptNur = case al_truthy(AdaptP) of
+        true ->
+            [
+                [
+                    'if',
+                    ['and', ['!=', ns, 0], ['u>=', live_o, 131072], ['u<', ['-', ne, ns], 2097152]],
+                    [
+                        'let',
+                        [[tn, i64, ['and', ['+', [shl, live_o, 2], 65535], -65536]]],
+                        ['if', ['u>', tn, 2097152], ['set!', tn, 2097152]],
+                        [
+                            'if',
+                            ['u>', tn, ['-', ne, ns]],
+                            [
+                                'let',
+                                [[mn, i64, [sys, mmap, 0, tn, 3, 34, -1, 0]]],
+                                [
+                                    'if',
+                                    ['and', ['>', mn, 0], ['u<=', mn, -4096]],
+                                    [
+                                        progn,
+                                        ['sys-void', munmap, ns, ['-', ne, ns]],
+                                        ['set!', ns, mn],
+                                        ['set!', ne, ['+', mn, tn]],
+                                        ['tc-store', 'nursery-start', mn],
+                                        ['tc-store', 'nursery-end', ['+', mn, tn]],
+                                        ['tc-store', 'nursery-size', tn]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ];
+        false -> nil
+    end,
+    [[routine, "rt_gc_run", nil, '->', nil, [attrs, noguard], ['let*', [[tc, i64, ['tc-load', base]], [ns, i64, ['tc-load', 'nursery-start']], [ne, i64, ['tc-load', 'nursery-end']], [sz0, i64, ['tc-load', 'nursery-size']], [nsz, i64, ['if', ['==', sz0, 0], ['if', ['u>', ne, ns], ['-', ne, ns], MinG], sz0]], [cur_hp, i64, ['hp-get']], [used_n, i64, ['if', ['and', ['!=', ns, 0], ['u>=', cur_hp, ns]], ['-', cur_hp, ns], 0]], [os, i64, ['tc-load', 'old-start']], [oe, i64, ['tc-load', 'old-end']], [ob, i64, ['tc-load', 'old-bump']], [alt_s, i64, ['tc-load', 'old-alt-start']], [alt_e, i64, ['tc-load', 'old-alt-end']], [maj_req, i64, ['tc-load', 'is-major']]], ['tc-store', 'is-major', 0], ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], used_n]], ['if', ['and', ['==', os, 0], ['!=', ns, 0], ['==', maj_req, 0]], ['let*', [[isz, i64, ['if', ['u<', nsz, MinG], MinG, nsz]], [m, i64, [sys, mmap, 0, isz, 3, 34, -1, 0]]], ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]], ['tc-store', 'old-start', m], ['tc-store', 'old-bump', m], ['tc-store', 'old-end', ['+', m, isz]], ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', isz]], ['set!', os, m], ['set!', ob, m], ['set!', oe, ['+', m, isz]]]], ['if', ['and', ['==', os, 0], ['==', ns, 0]], ['let', [[to_s, i64, alt_s], [to_e, i64, alt_e]], ['if', ['or', ['==', to_s, 0], ['u<', ['-', to_e, to_s], nsz]], [progn, ['tc-store', 'old-alt-start', 0], ['tc-store', 'old-alt-end', 0], ['if', ['and', ['!=', to_s, 0], ['u>', to_e, to_s]], ['sys-void', munmap, to_s, ['-', to_e, to_s]]], ['let', [[m, i64, [sys, mmap, 0, nsz, 3, 34, -1, 0]]], ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]], ['set!', to_s, m], ['set!', to_e, ['+', m, nsz]]]]], ['tc-store', 'nursery-start', to_s], ['tc-store', 'nursery-end', to_e], ['tc-store', 'nursery-size', ['-', to_e, to_s]], ['tc-store', 'old-alt-start', 0], ['tc-store', 'old-alt-end', 0], ['tc-store', 'old-bump', 0], ['tc-store', 'remset-count', 0], ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]], ['tc-store', 'gc-bytes-live', 0], ['hp-set', to_s], ['hl-set', to_e], ['call-void', "rt_w1s_sync_arenas", tc, to_s], [ret]]], ['if', ['and', ['==', maj_req, 0], ['!=', ns, 0], ['!=', os, 0], ['u<=', ['+', ob, used_n], oe]], ['let', [[to_slot, i64, ['+', tc, 56]], [scan_s, i64, ob], [nsz_cur, i64, ['if', ['u>', ne, ns], ['-', ne, ns], 0]]], ['call-void', "rt_w1s_gc_scan_all_roots", tc, ns, ne, 0, 0, to_slot, 0, 1], ['let', [[new_ob, i64, [call, "rt_w1s_gc_scan_major_loop", scan_s, [load, i64, ['i64->ptr', to_slot], 0], ns, nsz_cur, 0, 0]]], [store, i64, ['i64->ptr', to_slot], 0, new_ob], ['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, 0, 0, 0], ['tc-store', 'remset-count', 0], ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]], ['tc-store', 'gc-bytes-live', ['-', new_ob, os]], ['if', ['and', ['!=', alt_s, 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]], [progn, ['if', ['u>', ['-', alt_e, alt_s], nsz], [progn, ['sys-void', munmap, ns, ['-', ne, ns]], ['set!', ns, alt_s], ['set!', ne, alt_e], ['tc-store', 'nursery-start', alt_s], ['tc-store', 'nursery-end', alt_e], ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]], ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]], ['tc-store', 'old-alt-start', 0], ['tc-store', 'old-alt-end', 0]]], ['hp-set', ns], ['hl-set', ne], ['call-void', "rt_w1s_sync_arenas", tc, ns], [ret]]]], ['let*', [[old_used, i64, ['if', ['u>=', ob, os], ['-', ob, os], 0]], [extra_need, i64, ['if', ['>', maj_req, 1], maj_req, 0]], [need, i64, ['+', ['+', ['+', old_used, used_n], extra_need], 4096]], [min_sz, i64, ['and', ['+', need, 4095], -4096]], [s0, i64, S0Expr], [new_sz, i64, ['if', ['u<', s0, MinG], MinG, s0]], [new_old, i64, 0]], [while, ['and', ['u<', new_sz, min_sz], ['u<', new_sz, 1073741824]], ['set!', new_sz, [shl, new_sz, 1]]], ['if', ['u<', new_sz, min_sz], ['set!', new_sz, min_sz]], ['if', ['and', ['>', extra_need, 0], ['u>', new_sz, ['+', min_sz, nsz]]], ['set!', new_sz, ['and', ['+', ['+', min_sz, nsz], 4095], -4096]]], ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]], ['if', ['and', ['or', ['<=', new_old, 0], ['u>', new_old, -4096]], ['u<', min_sz, new_sz]], [progn, ['set!', new_sz, min_sz], ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]]]], ['if', ['or', ['<=', new_old, 0], ['u>', new_old, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]], ['let*', [[tmp, ptr, [alloca, 8]], [to_slot, i64, ['ptr->i64', tmp]], [nsz_cur, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]], [osz_cur, i64, ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]]], [store, i64, tmp, 0, new_old], ['call-void', "rt_w1s_gc_scan_all_roots", tc, ns, ne, os, oe, to_slot, 1, 0], (['let*'] ++ [[[final_to, i64, [call, "rt_w1s_gc_scan_major_loop", new_old, [load, i64, tmp, 0], ns, nsz_cur, os, osz_cur]], [live_o, i64, ['-', final_to, new_old]], [s_need, i64, [shl, live_o, 1]], [s_cur, i64, ['if', ['u<', nsz, MinG], MinG, nsz]]]] ++ [['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, os, oe, 1]] ++ [['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['sys-void', munmap, os, ['-', oe, os]]]] ++ [['tc-store', 'old-start', new_old]] ++ [['tc-store', 'old-end', ['+', new_old, new_sz]]] ++ [['tc-store', 'old-bump', final_to]] ++ [[while, ['and', ['u<=', s_cur, s_need], ['u<', s_cur, 1073741824]], ['set!', s_cur, [shl, s_cur, 1]]]] ++ [['tc-store', 'semi-size', s_cur]] ++ [['tc-store', 'gc-bytes-live', live_o]] ++ [['tc-store', 'remset-count', 0]] ++ [['tc-store', 'gc-major-cnt', ['+', ['tc-load', 'gc-major-cnt'], 1]]] ++ [['if', ['and', ['!=', alt_s, 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]], ['if', ['and', ['!=', ns, 0], ['u>', ['-', alt_e, alt_s], nsz]], [progn, ['sys-void', munmap, ns, ['-', ne, ns]], ['set!', ns, alt_s], ['set!', ne, alt_e], ['tc-store', 'nursery-start', alt_s], ['tc-store', 'nursery-end', alt_e], ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]], ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]]]] ++ [['tc-store', 'old-alt-start', 0]] ++ [['tc-store', 'old-alt-end', 0]] ++ AdaptNur ++ [['if', ['!=', ns, 0], [progn, ['hp-set', ns], ['hl-set', ne], ['call-void', "rt_w1s_sync_arenas", tc, ns]]]] ++ [['call-void', "rt_w1s_old_trim", new_old, new_sz, live_o, extra_need, ['if', ['!=', ns, 0], ['-', ne, ns], 0]]])]]]]].
 
 %% Compact no-BigInt `rt_w1n_f64_unbox_slow` and `rt_w1d_val_to_f32_bits` when BigInts are provably unconstructible.
 % local
@@ -4892,23 +4575,52 @@ xa_be_wasm_diet_ffi_fix_routines() ->
         ]
     ].
 
+%% Compact-memory stack-limit overrides (`12288`, matching `shadow-soft` under compact-TC / MCU mode).
+% local
+xa_be_wasm_diet_cmem_stk_routines() ->
+    [
+        [routine, "rt_pal_stack_limit_raw", nil, '->', [i64], [attrs, noguard, 'no-tc'], [ret, 12288]],
+        [routine, "rt_pal_stack_limit", nil, '->', [i64], [attrs, noguard], [ret, 12288]],
+        [
+            routine,
+            "rt_init_main_stk",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [store, i64, ['i64->ptr', ['sym-addr', "rt_main_stk_limit"]], 0, 12288],
+            ['tc-store', 'stack-limit', 12288],
+            [ret]
+        ]
+    ].
+
 %% Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 % local
-xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP, McuP) ->
+xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP, McuP, CtcP, EmbP, AdaptP) ->
     UsesSyms = (not al_null(maps:get("uses-syms", Caps, nil))),
     UsesHeap = (not al_null(maps:get("uses-heap", Caps, nil))),
     HasBig = (not al_null(maps:get("has-big", Caps, nil))),
+    CmemP = case McuP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> CtcP end,
     HasFlt = ((not al_null(maps:get("has-f64", Caps, nil))) orelse
         (not al_null(maps:get("has-f64v", Caps, nil))) orelse
         (not al_null(maps:get("has-f32v", Caps, nil))) orelse
         (not al_null(maps:get("has-f64s", Caps, nil)))),
-    R0 = [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons(xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, McuP), xa_append_fast(
-    xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP),
+    R0 = [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons(xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap, CmemP, EmbP), xa_append_fast(
+    xa_be_wasm_diet_alloc_slow_routines((not al_null(maps:get("uses-arena", Caps, nil)))),
     xa_append_fast(
-        xa_be_wasm_diet_eq_routines(Caps, HasFlt, CompactP),
+        case al_truthy(CmemP) of
+            true -> xa_be_wasm_diet_cmem_stk_routines();
+            false -> nil
+        end,
         xa_append_fast(
-            xa_be_wasm_diet_hamt_routines(RtSet),
-            xa_append_fast(xa_be_wasm_diet_f32_dot_routines(), xa_be_wasm_diet_sym_routines(true))
+            xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP, EmbP),
+            xa_append_fast(
+                xa_be_wasm_diet_eq_routines(Caps, HasFlt, CompactP),
+                xa_append_fast(
+                    xa_be_wasm_diet_hamt_routines(RtSet),
+                    xa_append_fast(xa_be_wasm_diet_f32_dot_routines(), xa_be_wasm_diet_sym_routines(true, EmbP))
+                )
+            )
         )
     )
 ))],
@@ -4924,9 +4636,9 @@ xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP, McuP) ->
             )
     end,
     R0b0 = xa_append_fast(
-        xa_be_wasm_diet_compact_gc_loops(),
+        xa_be_wasm_diet_compact_gc_loops(CmemP),
         xa_append_fast(
-            xa_be_wasm_diet_compact_gc_run(),
+            xa_be_wasm_diet_compact_gc_run(EmbP, AdaptP),
             xa_append_fast(
                 xa_be_wasm_diet_compact_heap_routines(),
                 xa_append_fast(
@@ -5826,7 +5538,7 @@ xa_be_wasm_eb_zb_loop(Nms, BaseFmap, Ovrmap, StripEb, StripMb, Acc) ->
 
 %% Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 % local
-xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, BcloTbl, CompactP, EbFmap, FfiFixP, McuP) ->
+xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, BcloTbl, CompactP, EbFmap, FfiFixP, McuP, CtcP, EmbP, AdaptP) ->
     Ovrs0 = xa_append_fast(
         OwnBase,
         xa_append_fast(
@@ -5835,7 +5547,7 @@ xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, B
                 xa_be_wasm_bulk_rt_overrides(),
                 xa_append_fast(
                     xa_be_wasm_r5_png_overrides(),
-                    xa_be_wasm_rt_diet_overrides_for(Caps, RtFullSet, CompactP, FfiFixP, McuP)
+                    xa_be_wasm_rt_diet_overrides_for(Caps, RtFullSet, CompactP, FfiFixP, McuP, CtcP, EmbP, AdaptP)
                 )
             )
         )
@@ -5868,7 +5580,10 @@ xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, B
                 CompactP,
                 EbFmap,
                 FfiFixP,
-                McuP
+                McuP,
+                CtcP,
+                EmbP,
+                AdaptP
             )
         end
     end.
@@ -6089,8 +5804,8 @@ xa_be_wasm_find_fn(Nm, Fns) ->
         end
     end.
 
-%% Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI shaking (`allow-mcu`).
-xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0, LibP, AllowMcu) ->
+%% Build and tree-shake the Wasm runtime with optional MCU zero-pointer-FFI (`allow-mcu`) and compact-TC (`allow-ctc`) shaking.
+xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0, LibP, AllowMcu, AllowCtc) ->
     BcloTbl = xa_air_rt_bclo_table(),
     Ufns = xa_air_mod_funcs(Lmod),
     FfiFixP = case (is_list(Exps) andalso Exps =/= []) of
@@ -6107,6 +5822,17 @@ xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, C
             xa_be_wasm_mcu_cand_p(Td, LibP, CapsIn, Exps, Exts, BcloFlbls, Ufns);
         false -> nil
     end,
+    CtcP = case McuP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(AllowCtc) of
+                true ->
+                    xa_be_wasm_compact_tc_cand_p(Td, CapsIn, Ufns);
+                false -> nil
+            end
+    end,
+    Wo = al_nth(8, Td),
+    EmbP = ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("embedded", Wo, nil)))),
     SeedRt = case al_truthy(McuP) of
         true -> ["rt_init_main_tc"];
         false -> ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"]
@@ -6120,15 +5846,18 @@ xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, C
         true -> xa_be_wasm_exp_roots(Exps, R1);
         false -> R1
     end,
-    R3a = case ((is_list(Exts) andalso Exts =/= []) orelse
-        al_truthy(maps:get("uses-ffi-cleanup", CapsIn, nil))) of
+    R3a = case al_truthy(maps:get("uses-ffi-cleanup", CapsIn, nil)) of
         true -> al_cons("rt_ffi_cleanup_unwind", R2);
         false -> R2
     end,
+    R3b = case al_truthy(xa_tgt_impl_has_p(R0, "rt_fbip_f64_vec_set")) of
+        true -> al_cons("rt_wasm_fbip_f64_vec_set_slow", R3a);
+        false -> R3a
+    end,
     R3 = case (al_truthy(xa_tgt_impl_has_p(R0, "rt_ffi_handle_take")) orelse
         al_truthy(xa_tgt_impl_has_p(R0, "rt_ffi_handle_new"))) of
-        true -> al_cons("rt_ffi_handle_poison_busy", R3a);
-        false -> R3a
+        true -> al_cons("rt_ffi_handle_poison_busy", R3b);
+        false -> R3b
     end,
     R4 = case al_truthy(maps:get("uses-arena", CapsIn, nil)) of
         true ->
@@ -6165,7 +5894,7 @@ xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, C
         (BcloFlbls =:= nil orelse BcloFlbls =:= [])),
     FastForms = case al_truthy(FastTry) of
         true ->
-            [xa_be_wasm_diet_init_tc_routine(nil, nil, nil) | [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons([
+            [xa_be_wasm_diet_init_tc_routine(nil, nil, CtcP, EmbP) | [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons([
     routine,
     "rt_sb_stack_err",
     nil,
@@ -6195,15 +5924,33 @@ xa_be_wasm_build_rt_mode(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, C
         true ->
             Ofrms = xa_be_wasm_pick_own(maps:keys(al_nth(5, Fst)), Fvis, al_nth(4, Fst), #{}, nil),
             Ofns = xa_air_rt_lower_routines(Ofrms, Td, al_nth(2, Fst)),
-            [nil, Ofns, #{}, #{}, nil, CapsIn, BcloRefs0, nil];
-        false -> xa_be_wasm_build_rt_general(Td, Cmod, R6, OwnBase, BcloRefs0, BcloTbl, CapsIn, FfiFixP, McuP)
+            [nil, Ofns, #{}, #{}, nil, CapsIn, BcloRefs0, nil, CtcP];
+        false ->
+            xa_be_wasm_build_rt_general(
+                Td,
+                Cmod,
+                R6,
+                OwnBase,
+                BcloRefs0,
+                BcloTbl,
+                CapsIn,
+                FfiFixP,
+                McuP,
+                CtcP,
+                EmbP
+            )
     end.
 
 %% General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 % local
-xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0, FfiFixP, McuP) ->
+xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0, FfiFixP, McuP, CtcP, EmbP) ->
     Wo = al_nth(8, Td),
     CompactP = ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("compact", Wo, nil)))),
+    AdaptP = case al_truthy(EmbP) of
+        true ->
+            ((Wo =:= nil orelse Wo =:= []) orelse al_null(maps:get("gc-explicit", Wo, nil)));
+        false -> nil
+    end,
     Forms = xa_air_rt_full_merged_forms_for_lazy(Td),
     Maps = xa_air_rt_raw_build_maps_and_lbls(
         Forms,
@@ -6243,7 +5990,10 @@ xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0,
         CompactP,
         EbFmap,
         FfiFixP,
-        McuP
+        McuP,
+        CtcP,
+        EmbP,
+        AdaptP
     ),
     Caps = al_nth(0, Fp),
     Vis = al_nth(1, Fp),
@@ -6258,7 +6008,7 @@ xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0,
     BcloRefs1 = xa_air_m4b_merge_bclos(BcloRefs0, xa_air_rt_collect_bclo_refs(RtMod, Cmod)),
     RtDm = xa_air_build_data_map_loop(RtModData, #{}),
     RtLblMap = xa_air_rt_add_tramp_lbls(al_nth(3, St)),
-    [Rfns, OwnFns, RtDm, RtLblMap, RtModData, Caps, BcloRefs1, McuP].
+    [Rfns, OwnFns, RtDm, RtLblMap, RtModData, Caps, BcloRefs1, McuP, CtcP].
 
 %% Return the first missing runtime dependency name for stub `nm` in `mc`, or nil when all required helpers exist.
 xa_be_wasm_stub_missing_dep(Nm, Mc) ->
@@ -8068,16 +7818,21 @@ xa_be_wasm_spec_f64_mod(Lmod, Cmod, Td) ->
         false -> al_nth(8, Td)
     end,
     DbgP = ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("dbg", Wo, nil)))),
+    O2P = ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("o2", Wo, nil)))),
+    M1b = case al_truthy(O2P) of
+        true -> xa_be_wasm_fuse_f64v_set_mod(M1);
+        false -> M1
+    end,
     case ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("compact", Wo, nil)))) of
         true ->
             M2 = xa_air_mk_mod(
-                xa_air_mod_name(M1),
-                xa_air_mod_data(M1),
-                xa_be_wasm_diet_diamonds_fns(xa_air_mod_funcs(M1), nil),
-                xa_air_mod_attrs(M1)
+                xa_air_mod_name(M1b),
+                xa_air_mod_data(M1b),
+                xa_be_wasm_diet_diamonds_fns(xa_air_mod_funcs(M1b), nil),
+                xa_air_mod_attrs(M1b)
             ),
             xa_be_wasm_diet_guards_mod(M2, xa_air_build_data_map_loop(xa_air_mod_data(M2), #{}), DbgP);
-        false -> M1
+        false -> M1b
     end.
 
 %% Alien semantics helpers
