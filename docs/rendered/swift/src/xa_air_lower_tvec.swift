@@ -555,7 +555,7 @@ func xaAirH2lEmitPackedSet(_ ek: Any?, _ args: Any?, _ knownV: Any?, _ knownI: A
             let bx = xaAirH2lBoxF64To(uvX, nil, nil, nil, s9)
             return xaAirH2lEmitFresh("val", "call.rt", [nth(0, args), v, idx, ["var", bx.0]], bx.1)
         } else if u64X != nil {
-            let bx = xaAirH2lEmitFresh("val", "call.rt", [["imm-sym", "rt_w1d_i64_to_val"], ["var", u64X]], s9)
+            let bx = xaAirH2lEmitFresh("val", "call.rt", [["imm-sym", "rt_i64_to_val"], ["var", u64X]], s9)
             return xaAirH2lEmitFresh("val", "call.rt", [nth(0, args), v, idx, ["var", bx.0]], bx.1)
         } else {
             return xaAirH2lEmitFresh("val", "call.rt", args, s9)

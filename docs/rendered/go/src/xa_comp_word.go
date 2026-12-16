@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 196 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4420,6 +4420,132 @@ func xaWordU64EdgeFix(blocks any, nb any, emap any, subst any, defBlk any, canon
 	}
 }
 
+// True when edge list `edges` passes at least one real 64-bit value (BigInt `'big` constant, `canon-set` producer,
+// or an already-seeded param in `real`) at parameter index `j`.
+// local
+func xaWordU64EdgesRealP(edges any, j any, subst any, canonSet any, real_2 any, valtbl any, blocks any, dkmap any) any {
+	if (edges == nil) {
+		return nil
+	} else {
+		a := nth(j, alTail(alHead(edges)))
+		cc := xaWordU64ConstCanon(a, valtbl, blocks, dkmap)
+		if alEq(cc, alSym("big")) {
+			return true
+		} else if (alEq(xaAirVOpTag(a), alSym("var")) &&
+			alTruthy(func() any {
+				rv := xaAirH2lResolveVar(xaAirVOpArg1(a), subst, 0)
+				return alOr(xaSbHasP(rv, canonSet), func() any { return xaSbHasP(rv, real_2) })
+			}())) {
+			return true
+		} else {
+			return xaWordU64EdgesRealP(alTail(edges), j, subst, canonSet, real_2, valtbl, blocks, dkmap)
+		}
+	}
+}
+
+// One least-fixpoint pass adding `ucands` params fed by a real 64-bit producer or seeded param into `real`.
+// local
+func xaWordU64RealStepPs(ps any, j any, edges any, subst any, canonSet any, ucands any, real_2 any, valtbl any, blocks any, dkmap any, chg any) any {
+	if (ps == nil) {
+		return alCons(real_2, chg)
+	} else {
+		pnm := nth(0, alHead(ps))
+		if (alTruthy(xaSbHasP(pnm, ucands)) &&
+			(!(alTruthy(xaSbHasP(pnm, real_2)))) &&
+			alTruthy(xaWordU64EdgesRealP(edges, j, subst, canonSet, real_2, valtbl, blocks, dkmap))) {
+			return xaWordU64RealStepPs(
+				alTail(ps),
+				alWrap((j + 1)),
+				edges,
+				subst,
+				canonSet,
+				ucands,
+				xaSbPut(pnm, true, real_2),
+				valtbl,
+				blocks,
+				dkmap,
+				true,
+			)
+		} else {
+			return xaWordU64RealStepPs(
+				alTail(ps),
+				alWrap((j + 1)),
+				edges,
+				subst,
+				canonSet,
+				ucands,
+				real_2,
+				valtbl,
+				blocks,
+				dkmap,
+				chg,
+			)
+		}
+	}
+}
+
+// Walk blocks `b..nb-1` for one least-fixpoint pass of real-u64 parameter reachability.
+// local
+func xaWordU64RealStep(blocks any, b any, nb any, emap any, subst any, canonSet any, ucands any, real_2 any, valtbl any, dkmap any, chg any) any {
+	if (b >= nb) {
+		return alCons(real_2, chg)
+	} else {
+		blk := alVecRef(blocks, b)
+		ps := xaAirBlkParams(blk)
+		edges := xaSbGetVal(xaAirBlkName(blk), emap)
+		r := func() any { if (pairp(ps) && pairp(edges)) { return xaWordU64RealStepPs(ps, 0, edges, subst, canonSet, ucands, real_2, valtbl, blocks, dkmap, chg) }; return alCons(real_2, chg) }()
+		return xaWordU64RealStep(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			emap,
+			subst,
+			canonSet,
+			ucands,
+			alHead(r),
+			valtbl,
+			dkmap,
+			alTail(r),
+		)
+	}
+}
+
+// Least-fixpoint set of `ucands` params transitively fed by a `'big` constant or `canon-set` producer.
+// local
+func xaWordU64RealFix(blocks any, nb any, emap any, subst any, canonSet any, ucands any, real_2 any, valtbl any, dkmap any) any {
+	r := xaWordU64RealStep(blocks, 1, nb, emap, subst, canonSet, ucands, real_2, valtbl, dkmap, nil)
+	if alTruthy(alTail(r)) {
+		return xaWordU64RealFix(blocks, nb, emap, subst, canonSet, ucands, alHead(r), valtbl, dkmap)
+	} else {
+		return alHead(r)
+	}
+}
+
+// Partition `u0` keys `ks` into `(uc1 . fixp)`: params in `real` keep their block id in `uc1`, others enter `fixp`.
+// local
+func xaWordU64SplitReal(ks any, u0 any, real_2 any, uc1 any, fixp any) any {
+	if (ks == nil) {
+		return alCons(uc1, fixp)
+	} else {
+		k := alHead(ks)
+		if alTruthy(xaSbHasP(k, real_2)) {
+			return xaWordU64SplitReal(alTail(ks), u0, real_2, xaSbPut(k, xaSbGetVal(k, u0), uc1), fixp)
+		} else {
+			return xaWordU64SplitReal(alTail(ks), u0, real_2, uc1, xaSbPut(k, true, fixp))
+		}
+	}
+}
+
+// Record proven non-negative constant-only fixnum block params `ks` as `"fix"` in `kmap`.
+// local
+func xaWordU64MarkFixp(ks any, kmap any) any {
+	if (ks == nil) {
+		return kmap
+	} else {
+		return xaWordU64MarkFixp(alTail(ks), xaSbPut(alHead(ks), "fix", kmap))
+	}
+}
+
 // Collect every candidate param in `ucands` used boxed in `stk` into `acc` (either `bad` outside `er` or per-block `bm`).
 func xaWordU64MarkBox(stk any, subst any, ucands any, acc any) any {
 	if (stk == nil) {
@@ -4621,10 +4747,8 @@ func xaWordU64FilterNames(ps any, kset any, acc any) any {
 	}
 }
 
-// True when edge argument `a` entering a box-reaching parameter (`need`) preserves `eq` identity without a memo:
-// fixnum constant (`< 2^60`, immediate), another kept param, or an elided canonical producer (not in `mb`).
-// Rejects `>= 2^60` static BigInt constants and non-elided producers whose pre-existing heap box could be `eq`-compared.
-func xaWordU64EqEdgeOkP(a any, subst any, canonSet any, kset any, mb any, valtbl any, blocks any, dkmap any) any {
+// True when edge arg `a` entering a box-reaching param preserves `eq` identity (`'fix`, `fixp`, `kset`, or elided prod).
+func xaWordU64EqEdgeOkP(a any, subst any, canonSet any, kset any, fixp any, mb any, valtbl any, blocks any, dkmap any) any {
 	cc := xaWordU64ConstCanon(a, valtbl, blocks, dkmap)
 	if alEq(cc, alSym("fix")) {
 		return true
@@ -4637,14 +4761,19 @@ func xaWordU64EqEdgeOkP(a any, subst any, canonSet any, kset any, mb any, valtbl
 		return alOr(
 			xaSbHasP(rv, kset),
 			func() any {
-				return alAnd(xaSbHasP(rv, canonSet), func() any { return (!(alTruthy(xaSbHasP(rv, mb)))) })
+				return alOr(
+					xaSbHasP(rv, fixp),
+					func() any {
+						return alAnd(xaSbHasP(rv, canonSet), func() any { return (!(alTruthy(xaSbHasP(rv, mb)))) })
+					},
+				)
 			},
 		)
 	}
 }
 
 // True when every incoming edge at param index `j` passes an `eq`-safe argument.
-func xaWordU64EqEdgesOk(edges any, j any, subst any, canonSet any, kset any, mb any, valtbl any, blocks any, dkmap any) any {
+func xaWordU64EqEdgesOk(edges any, j any, subst any, canonSet any, kset any, fixp any, mb any, valtbl any, blocks any, dkmap any) any {
 	if (edges == nil) {
 		return true
 	} else if alTruthy(xaWordU64EqEdgeOkP(
@@ -4652,26 +4781,47 @@ func xaWordU64EqEdgesOk(edges any, j any, subst any, canonSet any, kset any, mb 
 		subst,
 		canonSet,
 		kset,
+		fixp,
 		mb,
 		valtbl,
 		blocks,
 		dkmap,
 	)) {
-		return xaWordU64EqEdgesOk(alTail(edges), j, subst, canonSet, kset, mb, valtbl, blocks, dkmap)
+		return xaWordU64EqEdgesOk(alTail(edges), j, subst, canonSet, kset, fixp, mb, valtbl, blocks, dkmap)
 	} else {
 		return nil
 	}
 }
 
 // Prune any parameter in `need` (kept params reaching a box event) that receives an edge violating `eq`-identity.
-func xaWordU64EqPruneBlks(blocks any, b any, nb any, emap any, subst any, canonSet any, need any, kset any, mb any, valtbl any, dkmap any, chg any) any {
+func xaWordU64EqPruneBlks(blocks any, b any, nb any, emap any, subst any, canonSet any, need any, kset any, fixp any, mb any, valtbl any, dkmap any, chg any) any {
 	if (b >= nb) {
 		return alCons(kset, chg)
 	} else {
 		blk := alVecRef(blocks, b)
 		ps := xaAirBlkParams(blk)
 		edges := xaSbGetVal(xaAirBlkName(blk), emap)
-		r := func() any { if (pairp(ps) && pairp(edges)) { return xaWordU64EqPrunePs(ps, 0, edges, subst, canonSet, need, kset, mb, valtbl, blocks, dkmap, chg) }; return alCons(kset, chg) }()
+		r := func() any {
+			if (pairp(ps) && pairp(edges)) {
+				return xaWordU64EqPrunePs(
+					ps,
+					0,
+					edges,
+					subst,
+					canonSet,
+					need,
+					kset,
+					fixp,
+					mb,
+					valtbl,
+					blocks,
+					dkmap,
+					chg,
+				)
+			} else {
+				return alCons(kset, chg)
+			}
+		}()
 		return xaWordU64EqPruneBlks(
 			blocks,
 			alWrap((b + 1)),
@@ -4681,6 +4831,7 @@ func xaWordU64EqPruneBlks(blocks any, b any, nb any, emap any, subst any, canonS
 			canonSet,
 			need,
 			alHead(r),
+			fixp,
 			mb,
 			valtbl,
 			dkmap,
@@ -4690,14 +4841,14 @@ func xaWordU64EqPruneBlks(blocks any, b any, nb any, emap any, subst any, canonS
 }
 
 // Check parameters of one block against `need` and `eq`-safety.
-func xaWordU64EqPrunePs(ps any, j any, edges any, subst any, canonSet any, need any, kset any, mb any, valtbl any, blocks any, dkmap any, chg any) any {
+func xaWordU64EqPrunePs(ps any, j any, edges any, subst any, canonSet any, need any, kset any, fixp any, mb any, valtbl any, blocks any, dkmap any, chg any) any {
 	if (ps == nil) {
 		return alCons(kset, chg)
 	} else {
 		pnm := nth(0, alHead(ps))
 		if ((!(alTruthy(xaSbHasP(pnm, need)))) ||
 			(!(alTruthy(xaSbHasP(pnm, kset)))) ||
-			alTruthy(xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, mb, valtbl, blocks, dkmap))) {
+			alTruthy(xaWordU64EqEdgesOk(edges, j, subst, canonSet, kset, fixp, mb, valtbl, blocks, dkmap))) {
 			return xaWordU64EqPrunePs(
 				alTail(ps),
 				alWrap((j + 1)),
@@ -4706,6 +4857,7 @@ func xaWordU64EqPrunePs(ps any, j any, edges any, subst any, canonSet any, need 
 				canonSet,
 				need,
 				kset,
+				fixp,
 				mb,
 				valtbl,
 				blocks,
@@ -4721,6 +4873,7 @@ func xaWordU64EqPrunePs(ps any, j any, edges any, subst any, canonSet any, need 
 				canonSet,
 				need,
 				alDel(kset, pnm),
+				fixp,
 				mb,
 				valtbl,
 				blocks,
@@ -4732,7 +4885,7 @@ func xaWordU64EqPrunePs(ps any, j any, edges any, subst any, canonSet any, need 
 }
 
 // Iterate `must-box` + `eq`-identity pruning to fixpoint; returns `(kset . mb)`.
-func xaWordU64EqFix(blocks any, nb any, emap any, subst any, defBlk any, canonSet any, signedSet any, kmap any, bpm any, valtbl any, dkmap any, deps any, rets any, mat any, mbox any, kset any) any {
+func xaWordU64EqFix(blocks any, nb any, emap any, subst any, defBlk any, canonSet any, signedSet any, kmap any, bpm any, valtbl any, dkmap any, deps any, rets any, mat any, mbox any, kset any, fixp any) any {
 	mb := xaWordU64ScanElide(
 		blocks,
 		0,
@@ -4760,7 +4913,27 @@ func xaWordU64EqFix(blocks any, nb any, emap any, subst any, defBlk any, canonSe
 			)
 		}
 	}()
-	pr := func() any { if (alLen(need) == 0) { return alCons(kset, nil) }; return xaWordU64EqPruneBlks(blocks, 1, nb, emap, subst, canonSet, need, kset, mb, valtbl, dkmap, nil) }()
+	pr := func() any {
+		if (alLen(need) == 0) {
+			return alCons(kset, nil)
+		} else {
+			return xaWordU64EqPruneBlks(
+				blocks,
+				1,
+				nb,
+				emap,
+				subst,
+				canonSet,
+				need,
+				kset,
+				fixp,
+				mb,
+				valtbl,
+				dkmap,
+				nil,
+			)
+		}
+	}()
 	if alTruthy(alTail(pr)) {
 		return xaWordU64EqFix(
 			blocks,
@@ -4779,6 +4952,7 @@ func xaWordU64EqFix(blocks any, nb any, emap any, subst any, defBlk any, canonSe
 			mat,
 			mbox,
 			xaAirH2lFpPruneFix(deps, alHead(pr)),
+			fixp,
 		)
 	} else {
 		return alCons(kset, mb)
@@ -5009,7 +5183,23 @@ func xaWordU64Init(blocks any, nb any, blkidx any, escan any, kmap any, subst an
 		signedSet := nth(3, pi)
 		bpm := xaAirH2lFpBparams(blocks, 0, nb, map[any]any{})
 		uc0 := func() any { if alTruthy(hasReg) { return map[any]any{} }; return xaWordU64ParamCands(blocks, 1, nb, alHead(escan), alTail(escan), fpConv, map[any]any{}) }()
-		uc1 := func() any { if (alLen(uc0) == 0) { return uc0 }; return xaWordU64EdgeFix(blocks, nb, alHead(escan), subst, defBlk, canonSet, uc0, valtbl, dkmap) }()
+		u0 := func() any { if (alLen(uc0) == 0) { return uc0 }; return xaWordU64EdgeFix(blocks, nb, alHead(escan), subst, defBlk, canonSet, uc0, valtbl, dkmap) }()
+		sp := func() any {
+			if (alLen(u0) == 0) {
+				return alCons(u0, map[any]any{})
+			} else {
+				return xaWordU64SplitReal(
+					mapKeys(u0),
+					u0,
+					xaWordU64RealFix(blocks, nb, alHead(escan), subst, canonSet, u0, map[any]any{}, valtbl, dkmap),
+					map[any]any{},
+					map[any]any{},
+				)
+			}
+		}()
+		uc1 := alHead(sp)
+		fixp := alTail(sp)
+		kmap1 := func() any { if (alLen(fixp) == 0) { return kmap }; return xaWordU64MarkFixp(mapKeys(fixp), kmap) }()
 		sr := func() any {
 			if (alLen(uc1) == 0) {
 				return []any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}}
@@ -5022,7 +5212,7 @@ func xaWordU64Init(blocks any, nb any, blkidx any, escan any, kmap any, subst an
 					subst,
 					valtbl,
 					uc1,
-					kmap,
+					kmap1,
 					bpm,
 					er,
 					map[any]any{},
@@ -5050,7 +5240,7 @@ func xaWordU64Init(blocks any, nb any, blkidx any, escan any, kmap any, subst an
 			defBlk,
 			canonSet,
 			signedSet,
-			kmap,
+			kmap1,
 			bpm,
 			valtbl,
 			dkmap,
@@ -5059,12 +5249,14 @@ func xaWordU64Init(blocks any, nb any, blkidx any, escan any, kmap any, subst an
 			nth(3, sr),
 			nth(4, sr),
 			nth(0, sr),
+			fixp,
 		)
 		kset := alHead(eqr)
 		mb := alTail(eqr)
 		umat := func() any { if (alLen(kset) == 0) { return map[any]any{} }; return xaWordU64FilterUmat(mapKeys(nth(3, sr)), nth(3, sr), kset, map[any]any{}) }()
 		elide := xaAirH2lBuildElideSet(cands, mb, map[any]any{})
-		st1 := xaAirH2lStSetElideu64(st, elide)
+		st0k := func() any { if (alLen(fixp) == 0) { return st }; return xaAirH2lStSetKinds(st, kmap1, xaAirH2lStDkmap(st)) }()
+		st1 := xaAirH2lStSetElideu64(st0k, elide)
 		if (alLen(kset) == 0) {
 			return alCons(nil, st1)
 		} else {

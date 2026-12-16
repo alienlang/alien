@@ -1802,7 +1802,7 @@ function xaAirH2lEmitPackedSetDirect(ek, args, dst, st) {
     const bx = xaAirH2lBoxF64To(uvX, null, null, null, st);
     return xaAirH2lEmitDst(dst, "val", "call.rt", [nth(0n, args), v, idx, [sym("var"), head(bx)]], null, tail(bx));
   } else if ((!(u64X === null))) {
-    const bx = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_w1d_i64_to_val"], [sym("var"), u64X]], st);
+    const bx = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), u64X]], st);
     return xaAirH2lEmitDst(dst, "val", "call.rt", [nth(0n, args), v, idx, [sym("var"), head(bx)]], null, tail(bx));
   } else {
     return xaAirH2lEmitDst(dst, "val", "call.rt", args, null, st);

@@ -697,7 +697,7 @@
            (list (nth 0 args) v idx (list 'var (car bx))) nil (cdr bx))))
       ((not (null u64-x))
        (let ((bx (xa-air-h2l-emit-fresh "val" "call.rt"
-                   (list (list 'imm-sym "rt_w1d_i64_to_val") (list 'var u64-x)) st)))
+                   (list (list 'imm-sym "rt_i64_to_val") (list 'var u64-x)) st)))
          (xa-air-h2l-emit-dst dst "val" "call.rt"
            (list (nth 0 args) v idx (list 'var (car bx))) nil (cdr bx))))
       (t (xa-air-h2l-emit-dst dst "val" "call.rt" args nil st)))))

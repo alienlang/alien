@@ -742,7 +742,7 @@ def xa_air_h2l_emit_packed_set(ek, args, known_v, known_i, known_x, dst, st):
     )(xa_air_h2l_emit_fresh(
             "val",
             "call.rt",
-            [[sym("imm-sym"), "rt_w1d_i64_to_val"], [sym("var"), u64_x]],
+            [[sym("imm-sym"), "rt_i64_to_val"], [sym("var"), u64_x]],
             s9
         )) if (not (u64_x is None)) else xa_air_h2l_emit_fresh("val", "call.rt", args, s9)))
     s10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
