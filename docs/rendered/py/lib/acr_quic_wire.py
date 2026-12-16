@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 13 structs | 2 effectful]
+# [Alien pure view (python) | 157 fns, 13 structs | 2 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -78,12 +78,17 @@ def acr_quic_wire__rd24(s: str, i: int) -> int:
     else:
         return (al_wrap((al_at(s, i) << 16)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 8)) | al_at(s, al_wrap((i + 2)))))
 
+# Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4).
+# local
+def acr_quic_wire__rd32_raw(s: str, i: int) -> int:
+    return (al_wrap((al_at(s, i) << 24)) | (al_wrap((al_at(s, al_wrap((i + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((i + 2))) << 8)) | al_at(s, al_wrap((i + 3))))))
+
 # Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
 def acr_quic_wire__rd32(s: str, i: int) -> int:
     if ((i < 0) or (i > al_wrap((al_len(s) - 4)))):
         return 0
     else:
-        return (al_wrap((acr_quic_wire__rd24(s, i) << 8)) | al_at(s, al_wrap((i + 3))))
+        return acr_quic_wire__rd32_raw(s, i)
 
 # Inner loop folding validated big-endian byte span s[i..end) into acc.
 # local
@@ -288,42 +293,67 @@ def acr_quic_wire__vlq_size_at(s: str, off: int) -> int:
     else:
         return al_wrap((1 << ((al_at(s, off) >> 6) & 63)))
 
+# Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked).
+# local
+def acr_quic_wire__vlq_read(s: str, off: int, b0: int) -> int:
+    tag = (b0 >> 6)
+    if al_num_eq(tag, 0):
+        return (b0 & 63)
+    elif al_num_eq(tag, 1):
+        return (al_wrap(((b0 & 63) << 8)) | al_at(s, al_wrap((off + 1))))
+    elif al_num_eq(tag, 2):
+        return (acr_quic_wire__rd32_raw(s, off) & 1073741823)
+    else:
+        return (al_wrap(((acr_quic_wire__rd32_raw(s, off) & 268435455) << 32)) | acr_quic_wire__rd32_raw(s, al_wrap((off + 4))))
+
 # True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
 def acr_quic_wire__vlq_ok(s: str, off: int, end: int) -> bool:
     lim = acr_quic_wire__imin(end, al_len(s))
-    return (
-        al_bool((off >= 0)) and
-        (
-            al_bool((off < lim)) and
-            (
-                al_bool((al_wrap((off + acr_quic_wire__vlq_size_at(s, off))) <= lim)) and
-                (al_bool((al_at(s, off) < 192)) or al_bool(((al_at(s, off) & 63) < 16)))
-            )
-        )
-    )
+    if ((off < 0) or (off >= lim)):
+        return None
+    else:
+        b0 = al_at(s, off)
+        return (al_bool((al_wrap((1 << ((b0 >> 6) & 63))) <= al_wrap((lim - off)))) and al_bool((b0 < 208)))
 
 # Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
 def acr_quic_wire__vlq_at(s: str, off: int) -> int:
-    if (not al_truthy(acr_quic_wire__vlq_ok(s, off, al_len(s)))):
+    n = al_len(s)
+    if ((off < 0) or (off >= n)):
         return 0
     else:
-        return acr_quic_wire__be_int(s, al_wrap((off + 1)), al_wrap((off + acr_quic_wire__vlq_size_at(s, off))), (al_at(s, off) & 63))
+        b0 = al_at(s, off)
+        if ((al_wrap((1 << ((b0 >> 6) & 63))) <= al_wrap((n - off))) and (b0 < 208)):
+            return acr_quic_wire__vlq_read(s, off, b0)
+        else:
+            return 0
 
 # Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 def acr_quic_wire__vlq_decode(s: str, off: int) -> tuple[int, int] | None:
-    if al_truthy(acr_quic_wire__vlq_ok(s, off, al_len(s))):
-        return cons(acr_quic_wire__vlq_at(s, off), al_wrap((off + acr_quic_wire__vlq_size_at(s, off))))
-    else:
+    n = al_len(s)
+    if ((off < 0) or (off >= n)):
         return None
+    else:
+        b0 = al_at(s, off)
+        sz = al_wrap((1 << ((b0 >> 6) & 63)))
+        if ((sz <= al_wrap((n - off))) and (b0 < 208)):
+            return cons(acr_quic_wire__vlq_read(s, off, b0), al_wrap((off + sz)))
+        else:
+            return None
 
 # Read n consecutive varints before end as (values . next-offset), or nil when malformed.
 def acr_quic_wire__vlqs(s: str, off: int, end: int, n: int, acc: list[int]) -> tuple[list[int], int] | None:
+    lim = acr_quic_wire__imin(end, al_len(s))
     if (n <= 0):
         return cons(reverse(acc), off)
-    elif al_truthy(acr_quic_wire__vlq_ok(s, off, end)):
-        return acr_quic_wire__vlqs(s, al_wrap((off + acr_quic_wire__vlq_size_at(s, off))), end, al_wrap((n - 1)), cons(acr_quic_wire__vlq_at(s, off), acc))
-    else:
+    elif ((off < 0) or (off >= lim)):
         return None
+    else:
+        b0 = al_at(s, off)
+        sz = al_wrap((1 << ((b0 >> 6) & 63)))
+        if ((sz <= al_wrap((lim - off))) and (b0 < 208)):
+            return acr_quic_wire__vlqs(s, al_wrap((off + sz)), lim, al_wrap((n - 1)), cons(acr_quic_wire__vlq_read(s, off, b0), acc))
+        else:
+            return None
 
 # Low n bytes of pn (clamped to 0..4), big-endian (fast paths for common 1- and 2-byte packet numbers).
 def acr_quic_wire__pn_bytes(pn: int, n: int) -> str:
@@ -1635,11 +1665,20 @@ def acr_quic_wire__vlq_len(v: int) -> int:
 
 # Decode a minimally encoded varint at off as (value . next-offset), or nil.
 def acr_quic_wire__vlq_decode_min(s: str, off: int) -> tuple[int, int] | None:
-    if (al_truthy(acr_quic_wire__vlq_ok(s, off, al_len(s))) and
-        al_num_eq(acr_quic_wire__vlq_size_at(s, off), acr_quic_wire__vlq_len(acr_quic_wire__vlq_at(s, off)))):
-        return cons(acr_quic_wire__vlq_at(s, off), al_wrap((off + acr_quic_wire__vlq_size_at(s, off))))
-    else:
+    n = al_len(s)
+    if ((off < 0) or (off >= n)):
         return None
+    else:
+        b0 = al_at(s, off)
+        sz = al_wrap((1 << ((b0 >> 6) & 63)))
+        if ((sz <= al_wrap((n - off))) and (b0 < 208)):
+            v = acr_quic_wire__vlq_read(s, off, b0)
+            if al_num_eq(sz, acr_quic_wire__vlq_len(v)):
+                return cons(v, al_wrap((off + sz)))
+            else:
+                return None
+        else:
+            return None
 
 # Bytes needed to encode pn so the peer can recover it given our largest acknowledged packet.
 def acr_quic_wire__pn_encode_len(pn: int, largest_acked: int) -> int:

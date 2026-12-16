@@ -86,11 +86,17 @@
       0
       (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2))))))
 
+  ;; Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4).
+  (def- rd32-raw ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 24)
+      (fxor (fxshl (byte s (fx+ i 1)) 16)
+        (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
   ;; Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
   (def rd32 ((s str) (i i64)) -> i64
     (if (or (fx< i 0) (fx> i (fx- (len s) 4)))
       0
-      (fxor (fxshl (rd24 s i) 8) (byte s (fx+ i 3)))))
+      (rd32-raw s i)))
 
   ;; Inner loop folding validated big-endian byte span s[i..end) into acc.
   (def- be-int-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
@@ -223,28 +229,55 @@
   (def vlq-size-at ((s str) (off i64)) -> i64
     (if (or (fx< off 0) (fx>= off (len s))) 0 (fxshl 1 (fxshr (byte s off) 6))))
 
+  ;; Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked).
+  (def- vlq-read ((s str) (off i64) (b0 i64)) -> i64
+    (let ((tag (fxshr b0 6)))
+      (cond
+        ((fx= tag 0) (fxand b0 63))
+        ((fx= tag 1) (fxor (fxshl (fxand b0 63) 8) (byte s (fx+ off 1))))
+        ((fx= tag 2) (fxand (rd32-raw s off) 1073741823))
+        (t (fxor (fxshl (fxand (rd32-raw s off) 268435455) 32) (rd32-raw s (fx+ off 4)))))))
+
   ;; True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
   (def vlq-ok ((s str) (off i64) (end i64)) -> bool
     (let ((lim (imin end (len s))))
-      (and (fx>= off 0) (fx< off lim) (fx<= (fx+ off (vlq-size-at s off)) lim)
-           (or (fx< (byte s off) 192) (fx< (fxand (byte s off) 63) 16)))))
+      (if (or (fx< off 0) (fx>= off lim))
+        nil
+        (let ((b0 (byte s off)))
+          (and (fx<= (fxshl 1 (fxshr b0 6)) (fx- lim off)) (fx< b0 208))))))
 
   ;; Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
   (def vlq-at ((s str) (off i64)) -> i64
-    (if (not (vlq-ok s off (len s)))
-      0
-      (be-int s (fx+ off 1) (fx+ off (vlq-size-at s off)) (fxand (byte s off) 63))))
+    (let ((n (len s)))
+      (if (or (fx< off 0) (fx>= off n))
+        0
+        (let ((b0 (byte s off)))
+          (if (and (fx<= (fxshl 1 (fxshr b0 6)) (fx- n off)) (fx< b0 208))
+            (vlq-read s off b0)
+            0)))))
 
   ;; Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
   (def vlq-decode ((s str) (off i64)) -> (? (pair i64 i64))
-    (if (vlq-ok s off (len s)) (cons (vlq-at s off) (fx+ off (vlq-size-at s off))) nil))
+    (let ((n (len s)))
+      (if (or (fx< off 0) (fx>= off n))
+        nil
+        (let* ((b0 (byte s off))
+               (sz (fxshl 1 (fxshr b0 6))))
+          (if (and (fx<= sz (fx- n off)) (fx< b0 208))
+            (cons (vlq-read s off b0) (fx+ off sz))
+            nil)))))
 
   ;; Read n consecutive varints before end as (values . next-offset), or nil when malformed.
   (def vlqs ((s str) (off i64) (end i64) (n i64) (acc (list i64))) -> (? (pair (list i64) i64))
-    (cond
-      ((fx<= n 0) (cons (reverse acc) off))
-      ((vlq-ok s off end) (vlqs s (fx+ off (vlq-size-at s off)) end (fx- n 1) (cons (vlq-at s off) acc)))
-      (t nil)))
+    (let ((lim (imin end (len s))))
+      (cond
+        ((fx<= n 0) (cons (reverse acc) off))
+        ((or (fx< off 0) (fx>= off lim)) nil)
+        (t (let* ((b0 (byte s off))
+                  (sz (fxshl 1 (fxshr b0 6))))
+             (if (and (fx<= sz (fx- lim off)) (fx< b0 208))
+               (vlqs s (fx+ off sz) lim (fx- n 1) (cons (vlq-read s off b0) acc))
+               nil))))))
 
   ;; ==========================================================================
   ;; 3. Packet number encoding
@@ -1040,9 +1073,15 @@
 
   ;; Decode a minimally encoded varint at off as (value . next-offset), or nil.
   (def vlq-decode-min ((s str) (off i64)) -> (? (pair i64 i64))
-    (if (and (vlq-ok s off (len s)) (fx= (vlq-size-at s off) (vlq-len (vlq-at s off))))
-      (cons (vlq-at s off) (fx+ off (vlq-size-at s off)))
-      nil))
+    (let ((n (len s)))
+      (if (or (fx< off 0) (fx>= off n))
+        nil
+        (let* ((b0 (byte s off))
+               (sz (fxshl 1 (fxshr b0 6))))
+          (if (and (fx<= sz (fx- n off)) (fx< b0 208))
+            (let ((v (vlq-read s off b0)))
+              (if (fx= sz (vlq-len v)) (cons v (fx+ off sz)) nil))
+            nil)))))
 
   ;; Bytes needed to encode pn so the peer can recover it given our largest acknowledged packet.
   (def pn-encode-len ((pn i64) (largest-acked i64)) -> i64

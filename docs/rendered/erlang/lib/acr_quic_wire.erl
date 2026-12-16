@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 155 fns, 13 structs | 2 effectful]
+% [Alien pure view (erlang) | 157 fns, 13 structs | 2 effectful]
 -module(acr_quic_wire).
 -export([b1/1, be32/1, rd24/2, rd32/2, be_int/4, zeros/1, xor_bytes/2, ct_eq/2, imin/2, imax/2, fx_sat_add/2, fx_sat_sub/2, fx_sat_mul_pos/2, hex_loop/3, unhex/1, hexc/1, vlq_ceiling/0, vlq_encode/1, vlq/1, vlq_size_at/2, vlq_ok/3, vlq_at/2, vlq_decode/2, vlqs/5, pn_bytes/2, enc_ack/2, max_stream_count/0, zero_run/3, stream_count_at/3, dec_ack_ranges/6, dec_lenbytes/3, pn_nonce/2, hp_mask/2, pad_min/2, pad_short_1200/4, reserved_set/2, new_stream/3, seed_bytes/2, random_seed/0, sent_bytes/2, take_ranges/3, ranges_add_loop/3, drop_ranges/2, ranges_has/2, stream_chunk_cap/0, crypto_chunk_cap/0, ck_count/1, ck_bytes/1, reasm_insert/5, chunks_len/2, rev_onto/2, tp_int/2, tp_bytes/2, decode_tp/3, peer_tp_flow/5, hs_wrap/2, hs_secrets/2, ap_secrets/2, finished_mac/2, cv_content/1, alpn_bytes/1, sn_count/1, sn_tmax/1, sn_put/2, sn_get/2, sn_min/1, sn_drop_min/1, sn_del/2, sn_del_acked/2, sn_range_desc/4, sn_all/2, loss_delay/1, pto_period/2, rtt_update/2, cc_on_ack/2, cc_on_loss/3, acked_packets/2, lost_packets/4, loss_deadline_loop/3, dl_min/2, uni_sid/1, stream_sendable/1, stream_tx_done/1, drop_sid/3, max_path_resps/0, pn_sum/2, max_pkt/0, deadline_after/2, max_server_conns/0, dgram_dcid/1, call_tag/0, vlq_len/1, vlq_decode_min/2, pn_encode_len/2, pn_decode/3, pn_window_add/3, pn_window_dup/3, parse_hdr_raw/2, map_keys_for/4, list_drop_eq/3, map_del_keys/2, map_put_val/3, dec_ack_raw/4, dec_stream_raw/4, dec_close_raw/4, dec_new_cid_raw/3, stream_totals_map/5, window_end/2, encode_tp_raw/8, stream_rx_step/5, stream_reset_step/4, flow_credit_streams/3, flow_open_stream/4, flow_consume_credit/5]).
 
@@ -89,12 +89,18 @@ rd24(S, I) ->
         false -> (al_wrap((al_at(S, I) bsl 16)) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 8)) bor al_at(S, al_wrap((I + 2)))))
     end.
 
+%% Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4).
+% local
+% -spec rd32_raw(string(), integer()) -> integer().
+rd32_raw(S, I) ->
+    (al_wrap((al_at(S, I) bsl 24)) bor (al_wrap((al_at(S, al_wrap((I + 1))) bsl 16)) bor (al_wrap((al_at(S, al_wrap((I + 2))) bsl 8)) bor al_at(S, al_wrap((I + 3)))))).
+
 %% Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
 % -spec rd32(string(), integer()) -> integer().
 rd32(S, I) ->
     case ((I < 0) orelse (I > al_wrap((al_len(S) - 4)))) of
         true -> 0;
-        false -> (al_wrap((rd24(S, I) bsl 8)) bor al_at(S, al_wrap((I + 3))))
+        false -> rd32_raw(S, I)
     end.
 
 %% Inner loop folding validated big-endian byte span s[i..end) into acc.
@@ -344,39 +350,76 @@ vlq_size_at(S, Off) ->
         false -> al_wrap((1 bsl ((al_at(S, Off) bsr 6) band 63)))
     end.
 
+%% Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked).
+% local
+% -spec vlq_read(string(), integer(), integer()) -> integer().
+vlq_read(S, Off, B0) ->
+    Tag = (B0 bsr 6),
+    case (Tag =:= 0) of
+        true -> (B0 band 63);
+        false -> case (Tag =:= 1) of
+            true -> (al_wrap(((B0 band 63) bsl 8)) bor al_at(S, al_wrap((Off + 1))));
+            false -> case (Tag =:= 2) of
+                true -> (rd32_raw(S, Off) band 1073741823);
+                false -> (al_wrap(((rd32_raw(S, Off) band 268435455) bsl 32)) bor rd32_raw(S, al_wrap((Off + 4))))
+            end
+        end
+    end.
+
 %% True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
 % -spec vlq_ok(string(), integer(), integer()) -> boolean().
 vlq_ok(S, Off, End) ->
     Lim = imin(End, al_len(S)),
-    ((Off >= 0) andalso
-        (Off < Lim) andalso
-        (al_wrap((Off + vlq_size_at(S, Off))) =< Lim) andalso
-        ((al_at(S, Off) < 192) orelse ((al_at(S, Off) band 63) < 16))).
+    case ((Off < 0) orelse (Off >= Lim)) of
+        true -> nil;
+        false ->
+            B0 = al_at(S, Off),
+            ((al_wrap((1 bsl ((B0 bsr 6) band 63))) =< al_wrap((Lim - Off))) andalso (B0 < 208))
+    end.
 
 %% Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
 % -spec vlq_at(string(), integer()) -> integer().
 vlq_at(S, Off) ->
-    case (not al_truthy(vlq_ok(S, Off, al_len(S)))) of
+    N = al_len(S),
+    case ((Off < 0) orelse (Off >= N)) of
         true -> 0;
-        false -> be_int(S, al_wrap((Off + 1)), al_wrap((Off + vlq_size_at(S, Off))), (al_at(S, Off) band 63))
+        false ->
+            B0 = al_at(S, Off),
+            case ((al_wrap((1 bsl ((B0 bsr 6) band 63))) =< al_wrap((N - Off))) andalso (B0 < 208)) of
+                true -> vlq_read(S, Off, B0);
+                false -> 0
+            end
     end.
 
 %% Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 % -spec vlq_decode(string(), integer()) -> {integer(), integer()} | nil.
 vlq_decode(S, Off) ->
-    case al_truthy(vlq_ok(S, Off, al_len(S))) of
-        true -> al_cons(vlq_at(S, Off), al_wrap((Off + vlq_size_at(S, Off))));
-        false -> nil
+    N = al_len(S),
+    case ((Off < 0) orelse (Off >= N)) of
+        true -> nil;
+        false ->
+            B0 = al_at(S, Off),
+            Sz = al_wrap((1 bsl ((B0 bsr 6) band 63))),
+            case ((Sz =< al_wrap((N - Off))) andalso (B0 < 208)) of
+                true -> al_cons(vlq_read(S, Off, B0), al_wrap((Off + Sz)));
+                false -> nil
+            end
     end.
 
 %% Read n consecutive varints before end as (values . next-offset), or nil when malformed.
 % -spec vlqs(string(), integer(), integer(), integer(), list(integer())) -> {list(integer()), integer()} | nil.
 vlqs(S, Off, End, N, Acc) ->
+    Lim = imin(End, al_len(S)),
     case (N =< 0) of
         true -> al_cons(lists:reverse(Acc), Off);
-        false -> case al_truthy(vlq_ok(S, Off, End)) of
-            true -> vlqs(S, al_wrap((Off + vlq_size_at(S, Off))), End, al_wrap((N - 1)), al_cons(vlq_at(S, Off), Acc));
-            false -> nil
+        false -> case ((Off < 0) orelse (Off >= Lim)) of
+            true -> nil;
+            false -> B0 = al_at(S, Off),
+            Sz = al_wrap((1 bsl ((B0 bsr 6) band 63))),
+            case ((Sz =< al_wrap((Lim - Off))) andalso (B0 < 208)) of
+                true -> vlqs(S, al_wrap((Off + Sz)), Lim, al_wrap((N - 1)), al_cons(vlq_read(S, Off, B0), Acc));
+                false -> nil
+            end
         end
     end.
 
@@ -1914,9 +1957,21 @@ vlq_len(V) ->
 %% Decode a minimally encoded varint at off as (value . next-offset), or nil.
 % -spec vlq_decode_min(string(), integer()) -> {integer(), integer()} | nil.
 vlq_decode_min(S, Off) ->
-    case (al_truthy(vlq_ok(S, Off, al_len(S))) andalso (vlq_size_at(S, Off) =:= vlq_len(vlq_at(S, Off)))) of
-        true -> al_cons(vlq_at(S, Off), al_wrap((Off + vlq_size_at(S, Off))));
-        false -> nil
+    N = al_len(S),
+    case ((Off < 0) orelse (Off >= N)) of
+        true -> nil;
+        false ->
+            B0 = al_at(S, Off),
+            Sz = al_wrap((1 bsl ((B0 bsr 6) band 63))),
+            case ((Sz =< al_wrap((N - Off))) andalso (B0 < 208)) of
+                true ->
+                    V = vlq_read(S, Off, B0),
+                    case (Sz =:= vlq_len(V)) of
+                        true -> al_cons(V, al_wrap((Off + Sz)));
+                        false -> nil
+                    end;
+                false -> nil
+            end
     end.
 
 %% Bytes needed to encode pn so the peer can recover it given our largest acknowledged packet.

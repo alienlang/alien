@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 155 fns, 13 structs | 2 effectful]
+// [Alien pure view (cpp) | 157 fns, 13 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -828,12 +828,18 @@ struct CreditRes;
   }
 }
 
+/// Read a big-endian 32-bit integer at validated offset i (0 <= i <= len s - 4).
+// local
+[[nodiscard]] int64_t rd32_raw(std::string s, int64_t i) {
+  return (al_shl(al_at(s, i), int64_t{24}) | (al_shl(al_at(s, al_fx_add(i, int64_t{1})), int64_t{16}) | (al_shl(al_at(s, al_fx_add(i, int64_t{2})), int64_t{8}) | al_at(s, al_fx_add(i, int64_t{3})))));
+}
+
 /// Read a big-endian 32-bit integer at offset i (returns 0 if out of range).
 [[nodiscard]] int64_t rd32(std::string s, int64_t i) {
   if ((i < int64_t{0}) || (i > al_fx_sub(al_len(s), int64_t{4}))) {
     return int64_t{0};
   } else {
-    return (al_shl(rd24(s, i), int64_t{8}) | al_at(s, al_fx_add(i, int64_t{3})));
+    return rd32_raw(s, i);
   }
 }
 
@@ -1097,52 +1103,84 @@ struct CreditRes;
   }
 }
 
+/// Decode a validated varint at off with known first byte b0 (bounds and 2^60 ceiling already checked).
+// local
+[[nodiscard]] int64_t vlq_read(std::string s, int64_t off, int64_t b0) {
+  const auto tag = al_shr(b0, int64_t{6});
+  if (tag == int64_t{0}) {
+    return (b0 & int64_t{63});
+  } else if (tag == int64_t{1}) {
+    return (al_shl((b0 & int64_t{63}), int64_t{8}) | al_at(s, al_fx_add(off, int64_t{1})));
+  } else if (tag == int64_t{2}) {
+    return (rd32_raw(s, off) & int64_t{1073741823});
+  } else {
+    return (al_shl((rd32_raw(s, off) & int64_t{268435455}), int64_t{32}) | rd32_raw(s, al_fx_add(off, int64_t{4})));
+  }
+}
+
 /// True when a complete varint fits before min(end, len s) and its value stays within the fixnum ceiling.
 [[nodiscard]] bool vlq_ok(std::string s, int64_t off, int64_t end) {
   const auto lim = imin(end, al_len(s));
-  return ((off >= int64_t{0}) &&
-    (off < lim) &&
-    (al_fx_add(off, vlq_size_at(s, off)) <= lim) &&
-    ((al_at(s, off) < int64_t{192}) || ((al_at(s, off) & int64_t{63}) < int64_t{16})));
+  if ((off < int64_t{0}) || (off >= lim)) {
+    return false;
+  } else {
+    const auto b0 = al_at(s, off);
+    return ((al_shl(int64_t{1}, al_shr(b0, int64_t{6})) <= al_fx_sub(lim, off)) && (b0 < int64_t{208}));
+  }
 }
 
 /// Value of the varint at off (returns 0 if off is out of bounds or truncated/overflowing).
 [[nodiscard]] int64_t vlq_at(std::string s, int64_t off) {
-  if (!(vlq_ok(s, off, al_len(s)))) {
+  const auto n = al_len(s);
+  if ((off < int64_t{0}) || (off >= n)) {
     return int64_t{0};
   } else {
-    return be_int(
-      s,
-      al_fx_add(off, int64_t{1}),
-      al_fx_add(off, vlq_size_at(s, off)),
-      (al_at(s, off) & int64_t{63})
-    );
+    const auto b0 = al_at(s, off);
+    if ((al_shl(int64_t{1}, al_shr(b0, int64_t{6})) <= al_fx_sub(n, off)) && (b0 < int64_t{208})) {
+      return vlq_read(s, off, b0);
+    } else {
+      return int64_t{0};
+    }
   }
 }
 
 /// Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 [[nodiscard]] std::optional<std::pair<int64_t, int64_t>> vlq_decode(std::string s, int64_t off) {
-  if (vlq_ok(s, off, al_len(s))) {
-    return al_cons(vlq_at(s, off), al_fx_add(off, vlq_size_at(s, off)));
-  } else {
+  const auto n = al_len(s);
+  if ((off < int64_t{0}) || (off >= n)) {
     return std::nullopt;
+  } else {
+    const auto b0 = al_at(s, off);
+    const auto sz = al_shl(int64_t{1}, al_shr(b0, int64_t{6}));
+    if ((sz <= al_fx_sub(n, off)) && (b0 < int64_t{208})) {
+      return al_cons(vlq_read(s, off, b0), al_fx_add(off, sz));
+    } else {
+      return std::nullopt;
+    }
   }
 }
 
 /// Read n consecutive varints before end as (values . next-offset), or nil when malformed.
 [[nodiscard]] std::optional<std::pair<std::vector<int64_t>, int64_t>> vlqs(std::string s, int64_t off, int64_t end, int64_t n, std::vector<int64_t> acc) {
+  const auto lim = imin(end, al_len(s));
   if (n <= int64_t{0}) {
     return al_cons(al_reverse(acc), off);
-  } else if (vlq_ok(s, off, end)) {
-    return vlqs(
-      s,
-      al_fx_add(off, vlq_size_at(s, off)),
-      end,
-      al_fx_sub(n, int64_t{1}),
-      al_cons(vlq_at(s, off), acc)
-    );
-  } else {
+  } else if ((off < int64_t{0}) || (off >= lim)) {
     return std::nullopt;
+  } else {
+    const auto b0 = al_at(s, off);
+    const auto sz = al_shl(int64_t{1}, al_shr(b0, int64_t{6}));
+    if ((sz <= al_fx_sub(lim, off)) && (b0 < int64_t{208})) {
+      return vlqs(
+        s,
+        al_fx_add(off, sz),
+        lim,
+        al_fx_sub(n, int64_t{1}),
+        al_cons(vlq_read(s, off, b0), acc)
+      );
+    } else {
+      return std::nullopt;
+    }
   }
 }
 
@@ -2614,10 +2652,22 @@ template <typename F = AlVal>
 
 /// Decode a minimally encoded varint at off as (value . next-offset), or nil.
 [[nodiscard]] std::optional<std::pair<int64_t, int64_t>> vlq_decode_min(std::string s, int64_t off) {
-  if (vlq_ok(s, off, al_len(s)) && (vlq_size_at(s, off) == vlq_len(vlq_at(s, off)))) {
-    return al_cons(vlq_at(s, off), al_fx_add(off, vlq_size_at(s, off)));
-  } else {
+  const auto n = al_len(s);
+  if ((off < int64_t{0}) || (off >= n)) {
     return std::nullopt;
+  } else {
+    const auto b0 = al_at(s, off);
+    const auto sz = al_shl(int64_t{1}, al_shr(b0, int64_t{6}));
+    if ((sz <= al_fx_sub(n, off)) && (b0 < int64_t{208})) {
+      const auto v = vlq_read(s, off, b0);
+      if (sz == vlq_len(v)) {
+        return al_cons(v, al_fx_add(off, sz));
+      } else {
+        return std::nullopt;
+      }
+    } else {
+      return std::nullopt;
+    }
   }
 }
 
