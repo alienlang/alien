@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 38 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_routines/0]).
+-export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_expand_one/2, xa_air_rt_w1f_tmpls/0, xa_air_rt_w1f_routines/0, xa_air_rt_w1f_routines_lazy/0]).
 
 %% Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
 %% and 8 KiB native slicing-by-8 IEEE CRC-32 table.
@@ -7057,33 +7057,89 @@ xa_air_rt_w1f_part_16() ->
         ]
     ], [routine, "rt_b_u8_vec_byte_op", 4, 0], [routine, "rt_fbip_u8_vec_byte_op", 4, 1], [routine, "rt_b_u8_vec_lut256", 5, lut, "rt_w1f_u8_lut256", 0], [routine, "rt_fbip_u8_vec_lut256", 5, lut, "rt_w1f_u8_lut256", 1], [routine, "rt_b_u8_vec_swizzle4", 5, perm, "rt_w1f_u8_swizzle4", 0], [routine, "rt_fbip_u8_vec_swizzle4", 5, perm, "rt_w1f_u8_swizzle4", 1], [routine, "rt_b_u8_vec_deinterleave", 6, dstr, src, soff, "rt_w1f_u8_deinterleave", 0], [routine, "rt_fbip_u8_vec_deinterleave", 6, dstr, src, soff, "rt_w1f_u8_deinterleave", 1], [routine, "rt_b_u8_vec_interleave", 6, src, soff, sstr, "rt_w1f_u8_interleave", 0], [routine, "rt_fbip_u8_vec_interleave", 6, src, soff, sstr, "rt_w1f_u8_interleave", 1], [routine, "rt_b_u8_vec_macc_u8", 7, 0], [routine, "rt_fbip_u8_vec_macc_u8", 7, 1], [routine, "rt_b_u8_vec_resample_h", 8, dst16, src, soff, "rt_w1f_resample_h", 0], [routine, "rt_fbip_u8_vec_resample_h", 8, dst16, src, soff, "rt_w1f_resample_h", 1], [routine, "rt_b_u8_vec_resample_v16", 8, dst, hbuf, hstr, "rt_w1f_resample_v16", 0], [routine, "rt_fbip_u8_vec_resample_v16", 8, dst, hbuf, hstr, "rt_w1f_resample_v16", 1]].
 
+%% Expand a single `w1_fd` routine item `it` on demand using `tmpls` (called by `'w1f` lazy tag expansion).
+xa_air_rt_w1f_expand_one(It, Tmpls) ->
+    R = case (al_nth(3, It) =:= '->') of
+        true -> It;
+        false ->
+            E = xa_air_rt_w1f_find(al_nth(2, It), Tmpls),
+            al_car(xa_air_rt_sub_rows(
+    al_nth(2, E),
+    al_nth(1, E),
+    [al_cons(al_nth(1, It), al_cdr(al_cdr(al_cdr(It))))],
+    nil
+))
+    end,
+    xa_air_rt_w1f_walk(R, nil, nil, Tmpls).
+
+%% Public accessor returning the combined `w1_fd` template table for on-demand `'w1f` lazy expansion.
+xa_air_rt_w1f_tmpls() ->
+    xa_append_fast(xa_air_rt_w1f_tmpls_1(), xa_air_rt_w1f_tmpls_2()).
+
+%% Zero-body-walk lazy wrapper for `w1_fd` part lists: verbatim `(routine ... -> ...)` headers are wrapped with
+%% `(xa-lazy-rt w1f it)` without walking bodies; template-headed items expand only their 1-line routine header.
+% local
+xa_air_rt_w1f_lazy_expand(Parts, Items, Tmpls, Acc) ->
+    case (not (Items =:= nil orelse Items =:= [])) of
+        true -> It = al_car(Items),
+        R = case (al_nth(3, It) =:= '->') of
+            true ->
+                R5 = al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(It))))),
+                At = case ((is_list(R5) andalso R5 =/= []) andalso
+                    al_pairp(al_car(R5)) andalso
+                    (al_car(al_car(R5)) =:= attrs)) of
+                    true -> al_car(R5);
+                    false -> nil
+                end,
+                Ltag = ['xa-lazy-rt', w1f, It],
+                case (At =:= nil orelse At =:= []) of
+                    true -> [routine, al_nth(1, It), al_nth(2, It), '->', al_nth(4, It), Ltag];
+                    false -> [routine, al_nth(1, It), al_nth(2, It), '->', al_nth(4, It), At, Ltag]
+                end;
+            false -> xa_air_rt_w1f_expand_one(It, Tmpls)
+        end,
+        xa_air_rt_w1f_lazy_expand(Parts, al_cdr(Items), Tmpls, al_cons(R, Acc));
+        false -> case (Parts =:= nil orelse Parts =:= []) of
+            true -> lists:reverse(Acc);
+            false -> xa_air_rt_w1f_lazy_expand(al_cdr(Parts), al_car(Parts), Tmpls, Acc)
+        end
+    end.
+
+%% Returns the 16 `w1_fd` part lists in canonical order.
+% local
+xa_air_rt_w1f_parts() ->
+    [
+        xa_air_rt_w1f_part_01(),
+        xa_air_rt_w1f_part_02(),
+        xa_air_rt_w1f_part_03(),
+        xa_air_rt_w1f_part_04(),
+        xa_air_rt_w1f_part_05(),
+        xa_air_rt_w1f_part_06(),
+        xa_air_rt_w1f_part_07(),
+        xa_air_rt_w1f_part_08(),
+        xa_air_rt_w1f_part_09(),
+        xa_air_rt_w1f_part_10(),
+        xa_air_rt_w1f_part_11(),
+        xa_air_rt_w1f_part_12(),
+        xa_air_rt_w1f_part_13(),
+        xa_air_rt_w1f_part_14(),
+        xa_air_rt_w1f_part_15(),
+        xa_air_rt_w1f_part_16()
+    ].
+
 %% Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, u8-vec word/copy/fill, and R4 byte-lane routines into one flat list.
 xa_air_rt_w1f_routines() ->
-    Tmpls = xa_append_fast(xa_air_rt_w1f_tmpls_1(), xa_air_rt_w1f_tmpls_2()),
+    Tmpls = xa_air_rt_w1f_tmpls(),
     xa_append_fast(
-        xa_air_rt_w1f_expand(
-            [
-                xa_air_rt_w1f_part_01(),
-                xa_air_rt_w1f_part_02(),
-                xa_air_rt_w1f_part_03(),
-                xa_air_rt_w1f_part_04(),
-                xa_air_rt_w1f_part_05(),
-                xa_air_rt_w1f_part_06(),
-                xa_air_rt_w1f_part_07(),
-                xa_air_rt_w1f_part_08(),
-                xa_air_rt_w1f_part_09(),
-                xa_air_rt_w1f_part_10(),
-                xa_air_rt_w1f_part_11(),
-                xa_air_rt_w1f_part_12(),
-                xa_air_rt_w1f_part_13(),
-                xa_air_rt_w1f_part_14(),
-                xa_air_rt_w1f_part_15(),
-                xa_air_rt_w1f_part_16()
-            ],
-            nil,
-            Tmpls,
-            nil
-        ),
+        xa_air_rt_w1f_expand(xa_air_rt_w1f_parts(), nil, Tmpls, nil),
+        xa_air_rt_w1r5_routines()
+    ).
+
+%% Lazy variant keeping verbatim `w1_fd` routine bodies unwalked until actually reachable.
+xa_air_rt_w1f_routines_lazy() ->
+    Tmpls = xa_air_rt_w1f_tmpls(),
+    xa_append_fast(
+        xa_air_rt_w1f_lazy_expand(xa_air_rt_w1f_parts(), nil, Tmpls, nil),
         xa_air_rt_w1r5_routines()
     ).
 

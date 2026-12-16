@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 67 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -438,7 +438,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_rt_ref_uses_par_p(auto nm);
 [[nodiscard]] AlVal xa_air_rt_refs_use_par_p(auto refs);
 [[nodiscard]] AlVal xa_air_rt_jit_drop_fpre(auto names, auto p, auto rev);
-[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index);
+[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed_exp(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index);
 [[nodiscard]] AlVal xa_air_rt_raw_live_data(auto data, auto visited, auto acc);
 [[nodiscard]] AlVal xa_air_rt_index_forms_by_name(auto forms, auto m);
 [[nodiscard]] AlVal xa_air_rt_names_to_forms(auto names, auto m, auto acc);
@@ -1439,8 +1439,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }();
   const auto alias_m = al_if(al_is_null(alts), [&]() { return alias_m0; }, [&]() { return al_tail(xa_air_rt_standalone_jit_aliases(alts, nullptr, alias_m0)); });
   const auto bclo_tbl = xa_air_rt_bclo_table();
-  const auto visited = al_if(al_truthy(link_mode), [&]() { return xa_air_rt_raw_worklist_indexed(wl0, AlMap{}, alias_m, body_m, target, bclo_tbl, index); }, [&]() { return xa_air_rt_raw_worklist(wl0, AlMap{}, alias_m, body_m, target, bclo_tbl); });
-  const auto kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, nullptr);
+  const auto vis_pr = [&]() -> AlVal {
+    if (al_truthy(link_mode)) {
+      return xa_air_rt_raw_worklist_indexed_exp(
+        wl0,
+        AlMap{},
+        alias_m,
+        body_m,
+        target,
+        bclo_tbl,
+        index
+      );
+    } else {
+      return al_cons(xa_air_rt_raw_worklist(wl0, AlMap{}, alias_m, body_m, target, bclo_tbl), al_cons(nullptr, nullptr));
+    }
+  }();
+  const auto visited = al_head(vis_pr);
+  const auto exp_m = al_head(al_tail(vis_pr));
+  const auto exp_cache = al_tail(al_tail(vis_pr));
+  const auto kept_forms0 = xa_air_rt_raw_filter_forms_cached(forms, visited, exp_m, exp_cache, nullptr);
   const auto kept_forms = [&]() -> AlVal {
     if (al_truthy(xa_air_rt_static_target_p(target))) {
       return xa_air_rt_drop_pal_data(
@@ -2136,9 +2153,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
 /// Tail worklist helper threading the lazy-expansion table cache across indexed raw routines.
 // local
-[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed_loop(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index, auto cache) {
+[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed_loop(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index, auto cache, auto exp_m) {
   if (al_is_null(wl)) {
-    return visited;
+    return al_cons(visited, al_cons(exp_m, cache));
   } else {
     const auto sym = al_head(wl);
     const auto rest = al_tail(wl);
@@ -2153,7 +2170,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         target,
         bclo_tbl,
         index,
-        cache
+        cache,
+        exp_m
       );
     } else {
       const auto visited1 = xa_sb_put(key, true, visited);
@@ -2169,7 +2187,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           target,
           bclo_tbl,
           index,
-          cache
+          cache,
+          exp_m
         );
       } else if (al_truthy(deps)) {
         return xa_air_rt_raw_worklist_indexed_loop(
@@ -2180,28 +2199,50 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           target,
           bclo_tbl,
           index,
-          cache
+          cache,
+          exp_m
         );
       } else {
-        const auto bc = xa_air_rt_w1n_expand_lazy_body_cached(xa_sb_get_val(canon, body_m), cache);
-        const auto next = xa_air_rt_raw_scan_body(al_head(bc), target, bclo_tbl, rest);
-        return xa_air_rt_raw_worklist_indexed_loop(
-          next,
-          visited1,
-          alias_m,
-          body_m,
-          target,
-          bclo_tbl,
-          index,
-          al_tail(bc)
-        );
+        const auto raw_body = xa_sb_get_val(canon, body_m);
+        const auto b0 = al_if(al_is_pair(raw_body), [&]() { return al_head(raw_body); }, [&]() { return nullptr; });
+        if (al_is_pair(b0) && al_eq(al_head(b0), al_sym("xa-lazy-rt"))) {
+          const auto ec = xa_air_rt_w1n_expand_lazy_tag_cached(b0, cache);
+          const auto ef = al_head(ec);
+          const auto r5 = al_tail(al_tail(al_tail(al_tail(al_tail(ef)))));
+          const auto eb = al_if((al_is_pair(r5) && al_is_pair(al_head(r5)) && al_eq(al_head(al_head(r5)), al_sym("attrs"))), [&]() { return al_tail(r5); }, [&]() { return r5; });
+          const auto next = xa_air_rt_raw_scan_body(eb, target, bclo_tbl, rest);
+          return xa_air_rt_raw_worklist_indexed_loop(
+            next,
+            visited1,
+            alias_m,
+            body_m,
+            target,
+            bclo_tbl,
+            index,
+            al_tail(ec),
+            al_if(al_is_null(exp_m), [&]() { return nullptr; }, [&]() { return xa_sb_put(canon, ef, exp_m); })
+          );
+        } else {
+          const auto next = xa_air_rt_raw_scan_body(raw_body, target, bclo_tbl, rest);
+          return xa_air_rt_raw_worklist_indexed_loop(
+            next,
+            visited1,
+            alias_m,
+            body_m,
+            target,
+            bclo_tbl,
+            index,
+            cache,
+            exp_m
+          );
+        }
       }
     }
   }
 }
 
-/// Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
-[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index) {
+/// Indexed worklist returning `(visited . (exp-m . cache))` so kept lazy routines are never expanded twice.
+[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed_exp(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index) {
   return xa_air_rt_raw_worklist_indexed_loop(
     wl,
     visited,
@@ -2210,8 +2251,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     target,
     bclo_tbl,
     index,
-    nullptr
+    nullptr,
+    AlMap{}
   );
+}
+
+/// Indexed variant of `xa-air-rt-raw-worklist`: uses template deps when available and scans raw bodies otherwise.
+[[nodiscard]] AlVal xa_air_rt_raw_worklist_indexed(auto wl, auto visited, auto alias_m, auto body_m, auto target, auto bclo_tbl, auto index) {
+  return al_head(xa_air_rt_raw_worklist_indexed_loop(
+    wl,
+    visited,
+    alias_m,
+    body_m,
+    target,
+    bclo_tbl,
+    index,
+    nullptr,
+    nullptr
+  ));
 }
 
 /// Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.

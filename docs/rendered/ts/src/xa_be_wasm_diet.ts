@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 133 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -29,6 +29,13 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -7724,26 +7731,33 @@ function xaBeWasmGenericF64HubP(nm: unknown): unknown {
   );
 }
 
-/** True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box`. */
+/** True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box` (threading a shared lazy cache). */
 // local
-function xaBeWasmRawHasF64ProdP(ks: unknown, bodyM: unknown, td: unknown, bcloTbl: unknown): unknown {
+function xaBeWasmRawHasF64ProdLoop(ks: unknown, bodyM: unknown, td: unknown, bcloTbl: unknown, cache: unknown): unknown {
   if ((ks === null)) {
     return null;
   } else {
     const nm = head(ks);
     const bh = (al_truthy(xaBeWasmGenericF64HubP(nm)) ? null : xaSbGet(nm, bodyM));
-    const refs = (
-      (bh === null)
-        ? null
-        : xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(tail(bh)), td, bcloTbl, null)
-    );
-    if ((al_truthy(xaAirVInListP("rt_f64_box", refs)) ||
-      al_truthy(xaAirVInListP("rt_w1d_f64_box", refs)))) {
-      return true;
+    if ((bh === null)) {
+      return xaBeWasmRawHasF64ProdLoop(tail(ks), bodyM, td, bcloTbl, cache);
     } else {
-      return xaBeWasmRawHasF64ProdP(tail(ks), bodyM, td, bcloTbl);
+      const bc = xaAirRtW1nExpandLazyBodyCached(tail(bh), cache);
+      const refs = xaAirRtRawScanBody(head(bc), td, bcloTbl, null);
+      if ((al_truthy(xaAirVInListP("rt_f64_box", refs)) ||
+        al_truthy(xaAirVInListP("rt_w1d_f64_box", refs)))) {
+        return true;
+      } else {
+        return xaBeWasmRawHasF64ProdLoop(tail(ks), bodyM, td, bcloTbl, tail(bc));
+      }
     }
   }
+}
+
+/** Wrapper calling `xa-be-wasm-raw-has-f64-prod-loop` with an empty initial lazy-expansion cache. */
+// local
+function xaBeWasmRawHasF64ProdP(ks: unknown, bodyM: unknown, td: unknown, bcloTbl: unknown): unknown {
+  return xaBeWasmRawHasF64ProdLoop(ks, bodyM, td, bcloTbl, null);
 }
 
 /** Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`. */
@@ -7868,7 +7882,9 @@ function xaBeWasmRefineCapsRaw(caps0: unknown, visited: unknown, bodyM: unknown,
               : (
                 ((!((visited.get("rt_f64_box") ?? null) === null)) ||
                   (!((visited.get("rt_w1d_f64_box") ?? null) === null)))
-                  ? xaBeWasmRawHasF64ProdP(mapKeys(visited), bodyM, td, bcloTbl)
+                  ? xaBeWasmRawHasF64ProdP(al_map_fold(((acc, k, _v) => {
+                    return cons(k, acc);
+                  }), null, visited), bodyM, td, bcloTbl)
                   : null
               )
           )
@@ -8081,7 +8097,7 @@ function xaBeWasmAllFastOkP(ks: unknown, ownAlias: unknown): unknown {
 
 /** Filter routine forms in `forms` to those visited in `vis` and matching `want-ovr` membership in `ovr-set`. */
 // local
-function xaBeWasmPickForms(forms: unknown, vis: unknown, ovrSet: unknown, wantOvr: unknown, acc: unknown): unknown {
+function xaBeWasmPickFormsLoop(forms: unknown, vis: unknown, ovrSet: unknown, wantOvr: unknown, cache: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -8092,33 +8108,61 @@ function xaBeWasmPickForms(forms: unknown, vis: unknown, ovrSet: unknown, wantOv
         al_bool((!((vis.get(nm) ?? null) === null))) &&
         al_eq(al_bool((!((ovrSet.get(nm) ?? null) === null))), wantOvr)
       );
-      return xaBeWasmPickForms(tail(forms), vis, ovrSet, wantOvr, (al_truthy(keep) ? cons(xaAirRtW1nExpandIfLazy(f), acc) : acc));
+      if (al_truthy(keep)) {
+        const ec = xaAirRtW1nExpandIfLazyCached(f, cache);
+        return xaBeWasmPickFormsLoop(tail(forms), vis, ovrSet, wantOvr, tail(ec), cons(head(ec), acc));
+      } else {
+        return xaBeWasmPickFormsLoop(tail(forms), vis, ovrSet, wantOvr, cache, acc);
+      }
     } else {
-      return xaBeWasmPickForms(tail(forms), vis, ovrSet, wantOvr, acc);
+      return xaBeWasmPickFormsLoop(tail(forms), vis, ovrSet, wantOvr, cache, acc);
     }
   }
 }
 
+/** Pick visited non-override or override routine forms with a shared lazy-expansion cache. */
+// local
+function xaBeWasmPickForms(forms: unknown, vis: unknown, ovrSet: unknown, wantOvr: unknown, acc: unknown): unknown {
+  return xaBeWasmPickFormsLoop(forms, vis, ovrSet, wantOvr, null, acc);
+}
+
 /** Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`). */
 // local
-function xaBeWasmPickOwn(names: unknown, vis: unknown, formM: unknown, seen: unknown, acc: unknown): unknown {
+function xaBeWasmPickOwnLoop(names: unknown, vis: unknown, formM: unknown, seen: unknown, cache: unknown, acc: unknown): unknown {
   if ((names === null)) {
     return reverse(acc);
   } else {
     const nm = head(names);
     if ((((vis.get(nm) ?? null) === null) || (!((seen.get(nm) ?? null) === null)))) {
-      return xaBeWasmPickOwn(tail(names), vis, formM, seen, acc);
+      return xaBeWasmPickOwnLoop(tail(names), vis, formM, seen, cache, acc);
     } else {
       const f = (formM.get(nm) ?? null);
-      return xaBeWasmPickOwn(tail(names), vis, formM, mapPut(seen, nm, true), ((f === null) ? acc : cons(xaAirRtW1nExpandIfLazy(f), acc)));
+      if ((f === null)) {
+        return xaBeWasmPickOwnLoop(tail(names), vis, formM, mapPut(seen, nm, true), cache, acc);
+      } else {
+        const ec = xaAirRtW1nExpandIfLazyCached(f, cache);
+        return xaBeWasmPickOwnLoop(tail(names), vis, formM, mapPut(seen, nm, true), tail(ec), cons(head(ec), acc));
+      }
     }
   }
 }
 
-/** True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence). */
+/** Wrapper calling `xa-be-wasm-pick-own-loop` with an empty initial lazy-expansion cache. */
+// local
+function xaBeWasmPickOwn(names: unknown, vis: unknown, formM: unknown, seen: unknown, acc: unknown): unknown {
+  return xaBeWasmPickOwnLoop(names, vis, formM, seen, null, acc);
+}
+
+/** True when maps `m1` and `m2` contain the exact same key set (expected O(K) unordered `map-fold`, zero `map-keys` sort). */
 // local
 function xaBeWasmMapEqP(m1: unknown, m2: unknown): unknown {
-  return ((al_len(m1) === al_len(m2)) ? xaBeWasmNfAllInP(mapKeys(m1), m2) : null);
+  return (
+    (al_len(m1) === al_len(m2))
+      ? al_map_fold(((ok, k, _v) => {
+        return (al_truthy(ok) ? al_bool((!((m2.get(k) ?? null) === null))) : null);
+      }), true, m1)
+      : null
+  );
 }
 
 /** Compute exact raw-shaking roots for one fixpoint iteration given base `roots`, current `caps`, and previous `vis`. */

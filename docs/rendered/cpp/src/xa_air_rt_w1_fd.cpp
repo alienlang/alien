@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 38 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -17034,33 +17034,109 @@ template <typename C> inline auto al_reverse(const C& xs) {
   ));
 }
 
+/// Expand a single `w1_fd` routine item `it` on demand using `tmpls` (called by `'w1f` lazy tag expansion).
+[[nodiscard]] AlVal xa_air_rt_w1f_expand_one(auto it, auto tmpls) {
+  const auto r = [&]() -> AlVal {
+    if (al_eq(al_nth(int64_t{3}, it), al_sym("->"))) {
+      return it;
+    } else {
+      const auto e = xa_air_rt_w1f_find(al_nth(int64_t{2}, it), tmpls);
+      return al_head(xa_air_rt_sub_rows(
+        al_nth(int64_t{2}, e),
+        al_nth(int64_t{1}, e),
+        al_list(al_cons(al_nth(int64_t{1}, it), al_tail(al_tail(al_tail(it))))),
+        nullptr
+      ));
+    }
+  }();
+  return xa_air_rt_w1f_walk(r, nullptr, nullptr, tmpls);
+}
+
+/// Public accessor returning the combined `w1_fd` template table for on-demand `'w1f` lazy expansion.
+[[nodiscard]] AlVal xa_air_rt_w1f_tmpls() {
+  return xa_append_fast(xa_air_rt_w1f_tmpls_1(), xa_air_rt_w1f_tmpls_2());
+}
+
+/// Zero-body-walk lazy wrapper for `w1_fd` part lists: verbatim `(routine ... -> ...)` headers are wrapped with
+/// `(xa-lazy-rt w1f it)` without walking bodies; template-headed items expand only their 1-line routine header.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1f_lazy_expand(auto parts, auto items, auto tmpls, auto acc) {
+  if (!al_is_null(items)) {
+    const auto it = al_head(items);
+    const auto r = [&]() -> AlVal {
+      if (al_eq(al_nth(int64_t{3}, it), al_sym("->"))) {
+        const auto r5 = al_tail(al_tail(al_tail(al_tail(al_tail(it)))));
+        const auto at = al_if((al_is_pair(r5) && al_is_pair(al_head(r5)) && al_eq(al_head(al_head(r5)), al_sym("attrs"))), [&]() { return al_head(r5); }, [&]() { return nullptr; });
+        const auto ltag = al_list(al_sym("xa-lazy-rt"), al_sym("w1f"), it);
+        if (al_is_null(at)) {
+          return al_list(
+            al_sym("routine"),
+            al_nth(int64_t{1}, it),
+            al_nth(int64_t{2}, it),
+            al_sym("->"),
+            al_nth(int64_t{4}, it),
+            ltag
+          );
+        } else {
+          return al_list(
+            al_sym("routine"),
+            al_nth(int64_t{1}, it),
+            al_nth(int64_t{2}, it),
+            al_sym("->"),
+            al_nth(int64_t{4}, it),
+            at,
+            ltag
+          );
+        }
+      } else {
+        return xa_air_rt_w1f_expand_one(it, tmpls);
+      }
+    }();
+    return xa_air_rt_w1f_lazy_expand(parts, al_tail(items), tmpls, al_cons(r, acc));
+  } else if (al_is_null(parts)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_rt_w1f_lazy_expand(al_tail(parts), al_head(parts), tmpls, acc);
+  }
+}
+
+/// Returns the 16 `w1_fd` part lists in canonical order.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1f_parts() {
+  return al_list(
+    xa_air_rt_w1f_part_01(),
+    xa_air_rt_w1f_part_02(),
+    xa_air_rt_w1f_part_03(),
+    xa_air_rt_w1f_part_04(),
+    xa_air_rt_w1f_part_05(),
+    xa_air_rt_w1f_part_06(),
+    xa_air_rt_w1f_part_07(),
+    xa_air_rt_w1f_part_08(),
+    xa_air_rt_w1f_part_09(),
+    xa_air_rt_w1f_part_10(),
+    xa_air_rt_w1f_part_11(),
+    xa_air_rt_w1f_part_12(),
+    xa_air_rt_w1f_part_13(),
+    xa_air_rt_w1f_part_14(),
+    xa_air_rt_w1f_part_15(),
+    xa_air_rt_w1f_part_16()
+  );
+}
+
 /// Assembles all fd I/O, CRC32C, IEEE CRC-32, Adler-32, u8-vec word/copy/fill, and R4 byte-lane routines into one flat list.
 [[nodiscard]] AlVal xa_air_rt_w1f_routines() {
-  const auto tmpls = xa_append_fast(xa_air_rt_w1f_tmpls_1(), xa_air_rt_w1f_tmpls_2());
+  const auto tmpls = xa_air_rt_w1f_tmpls();
   return xa_append_fast(
-    xa_air_rt_w1f_expand(
-      al_list(
-        xa_air_rt_w1f_part_01(),
-        xa_air_rt_w1f_part_02(),
-        xa_air_rt_w1f_part_03(),
-        xa_air_rt_w1f_part_04(),
-        xa_air_rt_w1f_part_05(),
-        xa_air_rt_w1f_part_06(),
-        xa_air_rt_w1f_part_07(),
-        xa_air_rt_w1f_part_08(),
-        xa_air_rt_w1f_part_09(),
-        xa_air_rt_w1f_part_10(),
-        xa_air_rt_w1f_part_11(),
-        xa_air_rt_w1f_part_12(),
-        xa_air_rt_w1f_part_13(),
-        xa_air_rt_w1f_part_14(),
-        xa_air_rt_w1f_part_15(),
-        xa_air_rt_w1f_part_16()
-      ),
-      nullptr,
-      tmpls,
-      nullptr
-    ),
+    xa_air_rt_w1f_expand(xa_air_rt_w1f_parts(), nullptr, tmpls, nullptr),
+    xa_air_rt_w1r5_routines()
+  );
+}
+
+/// Lazy variant keeping verbatim `w1_fd` routine bodies unwalked until actually reachable.
+[[nodiscard]] AlVal xa_air_rt_w1f_routines_lazy() {
+  const auto tmpls = xa_air_rt_w1f_tmpls();
+  return xa_append_fast(
+    xa_air_rt_w1f_lazy_expand(xa_air_rt_w1f_parts(), nullptr, tmpls, nullptr),
     xa_air_rt_w1r5_routines()
   );
 }

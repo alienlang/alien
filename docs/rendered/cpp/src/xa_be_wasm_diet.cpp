@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 133 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -441,6 +441,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
@@ -11820,33 +11830,33 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box`.
+/// True when any non-hub surviving raw routine in `ks` calls `rt_f64_box` or `rt_w1d_f64_box` (threading a shared lazy cache).
 // local
-[[nodiscard]] AlVal xa_be_wasm_raw_has_f64_prod_p(auto ks, auto body_m, auto td, auto bclo_tbl) {
+[[nodiscard]] AlVal xa_be_wasm_raw_has_f64_prod_loop(auto ks, auto body_m, auto td, auto bclo_tbl, auto cache) {
   if (al_is_null(ks)) {
     return nullptr;
   } else {
     const auto nm = al_head(ks);
     const auto bh = al_if(al_truthy(xa_be_wasm_generic_f64_hub_p(nm)), [&]() { return nullptr; }, [&]() { return xa_sb_get(nm, body_m); });
-    const auto refs = [&]() -> AlVal {
-      if (al_is_null(bh)) {
-        return nullptr;
-      } else {
-        return xa_air_rt_raw_scan_body(
-          xa_air_rt_w1n_expand_lazy_body(al_tail(bh)),
-          td,
-          bclo_tbl,
-          nullptr
-        );
-      }
-    }();
-    if (al_truthy(xa_air_v_in_list_p("rt_f64_box", refs)) ||
-      al_truthy(xa_air_v_in_list_p("rt_w1d_f64_box", refs))) {
-      return true;
+    if (al_is_null(bh)) {
+      return xa_be_wasm_raw_has_f64_prod_loop(al_tail(ks), body_m, td, bclo_tbl, cache);
     } else {
-      return xa_be_wasm_raw_has_f64_prod_p(al_tail(ks), body_m, td, bclo_tbl);
+      const auto bc = xa_air_rt_w1n_expand_lazy_body_cached(al_tail(bh), cache);
+      const auto refs = xa_air_rt_raw_scan_body(al_head(bc), td, bclo_tbl, nullptr);
+      if (al_truthy(xa_air_v_in_list_p("rt_f64_box", refs)) ||
+        al_truthy(xa_air_v_in_list_p("rt_w1d_f64_box", refs))) {
+        return true;
+      } else {
+        return xa_be_wasm_raw_has_f64_prod_loop(al_tail(ks), body_m, td, bclo_tbl, al_tail(bc));
+      }
     }
   }
+}
+
+/// Wrapper calling `xa-be-wasm-raw-has-f64-prod-loop` with an empty initial lazy-expansion cache.
+// local
+[[nodiscard]] AlVal xa_be_wasm_raw_has_f64_prod_p(auto ks, auto body_m, auto td, auto bclo_tbl) {
+  return xa_be_wasm_raw_has_f64_prod_loop(ks, body_m, td, bclo_tbl, nullptr);
 }
 
 /// Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
@@ -12035,7 +12045,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 ((!(al_is_null(al_get(visited, "rt_f64_box")))) ||
                   (!(al_is_null(al_get(visited, "rt_w1d_f64_box"))))),
                 [&]() -> AlVal {
-                  return xa_be_wasm_raw_has_f64_prod_p(al_map_keys(visited), body_m, td, bclo_tbl);
+                  return xa_be_wasm_raw_has_f64_prod_p(
+                    al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
+                      return al_cons(k, acc);
+                    }, nullptr, visited),
+                    body_m,
+                    td,
+                    bclo_tbl
+                  );
                 }
               );
             }
@@ -12285,7 +12302,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Filter routine forms in `forms` to those visited in `vis` and matching `want-ovr` membership in `ovr-set`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_pick_forms(auto forms, auto vis, auto ovr_set, auto want_ovr, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_pick_forms_loop(auto forms, auto vis, auto ovr_set, auto want_ovr, auto cache, auto acc) {
   if (al_is_null(forms)) {
     return al_reverse(acc);
   } else {
@@ -12293,48 +12310,81 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if (al_is_pair(f) && al_equal(xa_air_rt_kw_str(al_head(f)), "routine")) {
       const auto nm = xa_air_rt_routine_name(f);
       const auto keep = ((!(al_is_null(al_get(vis, nm)))) && al_eq((!(al_is_null(al_get(ovr_set, nm)))), want_ovr));
-      return xa_be_wasm_pick_forms(
-        al_tail(forms),
-        vis,
-        ovr_set,
-        want_ovr,
-        al_if(al_truthy(keep), [&]() { return al_cons(xa_air_rt_w1n_expand_if_lazy(f), acc); }, [&]() { return acc; })
-      );
+      if (al_truthy(keep)) {
+        const auto ec = xa_air_rt_w1n_expand_if_lazy_cached(f, cache);
+        return xa_be_wasm_pick_forms_loop(
+          al_tail(forms),
+          vis,
+          ovr_set,
+          want_ovr,
+          al_tail(ec),
+          al_cons(al_head(ec), acc)
+        );
+      } else {
+        return xa_be_wasm_pick_forms_loop(al_tail(forms), vis, ovr_set, want_ovr, cache, acc);
+      }
     } else {
-      return xa_be_wasm_pick_forms(al_tail(forms), vis, ovr_set, want_ovr, acc);
+      return xa_be_wasm_pick_forms_loop(al_tail(forms), vis, ovr_set, want_ovr, cache, acc);
     }
   }
 }
 
+/// Pick visited non-override or override routine forms with a shared lazy-expansion cache.
+// local
+[[nodiscard]] AlVal xa_be_wasm_pick_forms(auto forms, auto vis, auto ovr_set, auto want_ovr, auto acc) {
+  return xa_be_wasm_pick_forms_loop(forms, vis, ovr_set, want_ovr, nullptr, acc);
+}
+
 /// Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`).
 // local
-[[nodiscard]] AlVal xa_be_wasm_pick_own(auto names, auto vis, auto form_m, auto seen, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_pick_own_loop(auto names, auto vis, auto form_m, auto seen, auto cache, auto acc) {
   if (al_is_null(names)) {
     return al_reverse(acc);
   } else {
     const auto nm = al_head(names);
     if (al_is_null(al_get(vis, nm)) || (!(al_is_null(al_get(seen, nm))))) {
-      return xa_be_wasm_pick_own(al_tail(names), vis, form_m, seen, acc);
+      return xa_be_wasm_pick_own_loop(al_tail(names), vis, form_m, seen, cache, acc);
     } else {
       const auto f = al_get(form_m, nm);
-      return xa_be_wasm_pick_own(
-        al_tail(names),
-        vis,
-        form_m,
-        al_put(seen, nm, true),
-        al_if(al_is_null(f), [&]() { return acc; }, [&]() { return al_cons(xa_air_rt_w1n_expand_if_lazy(f), acc); })
-      );
+      if (al_is_null(f)) {
+        return xa_be_wasm_pick_own_loop(
+          al_tail(names),
+          vis,
+          form_m,
+          al_put(seen, nm, true),
+          cache,
+          acc
+        );
+      } else {
+        const auto ec = xa_air_rt_w1n_expand_if_lazy_cached(f, cache);
+        return xa_be_wasm_pick_own_loop(
+          al_tail(names),
+          vis,
+          form_m,
+          al_put(seen, nm, true),
+          al_tail(ec),
+          al_cons(al_head(ec), acc)
+        );
+      }
     }
   }
 }
 
-/// True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
+/// Wrapper calling `xa-be-wasm-pick-own-loop` with an empty initial lazy-expansion cache.
+// local
+[[nodiscard]] AlVal xa_be_wasm_pick_own(auto names, auto vis, auto form_m, auto seen, auto acc) {
+  return xa_be_wasm_pick_own_loop(names, vis, form_m, seen, nullptr, acc);
+}
+
+/// True when maps `m1` and `m2` contain the exact same key set (expected O(K) unordered `map-fold`, zero `map-keys` sort).
 // local
 [[nodiscard]] AlVal xa_be_wasm_map_eq_p(auto m1, auto m2) {
   return al_and(
     (al_len(m1) == al_len(m2)),
     [&]() -> AlVal {
-      return xa_be_wasm_nf_all_in_p(al_map_keys(m1), m2);
+      return al_map_fold([=](auto ok, auto k, [[maybe_unused]] auto _v) -> AlVal {
+        return al_and(ok, [&]() -> AlVal { return (!(al_is_null(al_get(m2, k)))); });
+      }, true, m1);
     }
   );
 }
