@@ -2893,67 +2893,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   const auto s1 = xa_comp_rt_live_from_forms(
-    [&]() -> AlVal {
-      const auto da0 = al_cons(sexp(
-        al_sym("data"),
-        "rt_d_aead_hw_flags",
-        "raw",
-        sexp(
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0}
-        )
-      ), nullptr);
-      const auto ds1 = "rt_d_aead_no_hw\tALIEN_NO_HW_AEAD|rt_d_a64_sha2\tALIEN_A64_SHA2|";
-      const auto da1 = xa_air_rt_parse_str_data_rev(ds1, int64_t{0}, al_len(ds1), da0);
-      const auto da2 = al_cons(sexp(
-        al_sym("data"),
-        "rt_d_sha_hw_probed",
-        "raw",
-        sexp(
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0}
-        )
-      ), da1);
-      const auto ds3 = "rt_d_aead_bad_key\tAEAD: invalid key length\n|rt_d_aead_bad_nonce\tAEAD: invalid nonce length\n|rt_d_aead_bad_blk\tAES-128-ECB: block must be 16 bytes\n|rt_d_aes256_ecb_bad_key\tAES-256-ECB: key must be 32 bytes\n|rt_d_aes256_ecb_bad_blk\tAES-256-ECB: block must be 16 bytes\n|rt_d_aes128_dec_bad_key\tAES-128-ECB-decrypt: key must be 16 bytes\n|rt_d_aes128_dec_bad_blk\tAES-128-ECB-decrypt: block must be 16 bytes\n|rt_d_aes256_dec_bad_key\tAES-256-ECB-decrypt: key must be 32 bytes\n|rt_d_aes256_dec_bad_blk\tAES-256-ECB-decrypt: block must be 16 bytes\n|rt_d_aes128_cbc_bad_key\tAES-128-CBC-MAC: key must be 16 bytes\n|rt_d_aes128_cbc_bad_iv\tAES-128-CBC-MAC: iv must be 16 bytes\n|rt_d_aes128_cbc_bad_blks\tAES-128-CBC-MAC: blocks length must be a multiple of 16 bytes\n|rt_d_aes128_ctr_bad_key\tAES-128-CTR32BE: key must be 16 bytes\n|rt_d_aes128_ctr_bad_iv\tAES-128-CTR32BE: iv must be 16 bytes\n|rt_d_aead_too_long\tAEAD: plaintext exceeds the per-nonce length limit\n|";
-      [[maybe_unused]] const auto _x_th_1 = da2;
-      [[maybe_unused]] const auto _x_th_2 = xa_air_rt_parse_str_data_rev(ds3, int64_t{0}, al_len(ds3), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = al_cons(sexp(
-        al_sym("data"),
-        "rt_d_aes_rcon",
-        "raw",
-        sexp(
-          int64_t{1},
-          int64_t{2},
-          int64_t{4},
-          int64_t{8},
-          int64_t{16},
-          int64_t{32},
-          int64_t{64},
-          int64_t{128},
-          int64_t{27},
-          int64_t{54},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0},
-          int64_t{0}
-        )
-      ), _x_th_2);
-      return al_reverse(_x_th_3);
-    }(),
+    xa_air_rt_w1d_aead_base_data(),
     nullptr,
     visited,
     nullptr,
@@ -3062,7 +3002,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_has(visited, "rt_d_cc_bad_key") ||
       al_has(visited, "rt_d_cc_bad_nonce") ||
       al_has(visited, "rt_d_cc_bad_ctr") ||
-      al_has(visited, "rt_d_cc_ctr_ovf")) {
+      al_has(visited, "rt_d_cc_ctr_ovf") ||
+      al_has(visited, "rt_d_hkdf_bad_arg")) {
       return xa_comp_rt_live_from_forms(
         xa_air_rt_w1d_hmac_data(),
         nullptr,
@@ -3108,17 +3049,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_comp_rt_live_w1d(auto visited, auto acc, auto em) {
   const auto s0 = xa_comp_rt_live_w1d_raws(visited, acc, em);
   const auto s1 = xa_comp_rt_live_from_forms(
-    [&]() -> AlVal {
-      const auto ds0 = "rt_d_msg_not_map\tExpected map\n|rt_d_msg_not_slice\tExpected slice\n|rt_d_msg_depth\tMaximum recursion depth exceeded\n|rt_d_msg_i32_rng\ti32 element out of range (expected -2147483648..2147483647)\n|rt_d_msg_u8_rng\tu8 element out of range (expected 0..255)\n|rt_d_msg_f32add_len\tf32-vec-add length mismatch\n|rt_d_msg_i32add_len\ti32-vec-add length mismatch\n|rt_d_msg_nul\tPath contains interior NUL byte\n|rt_d_msg_map_odd\tmap expects even number of key/value arguments\n|rt_d_fmt_map_pfx\t#<map:|rt_d_fmt_pid_pfx\t#<pid:|rt_d_fmt_fut\t#<future>|rt_d_fmt_f64v_pfx\t#<f64-vec:|rt_d_fmt_i64v_pfx\t#<i64-vec:|rt_d_fmt_f32v_pfx\t#<f32-vec:|rt_d_fmt_i32v_pfx\t#<i32-vec:|rt_d_fmt_u8v_pfx\t#<u8-vec:|rt_d_ef_strbuf\tstrbuf: expected builder, got |rt_d_fmt_gt\t>|rt_d_fmt_squote\t'|rt_d_fmt_dotch\t.|";
-      const auto da0 = xa_air_rt_parse_str_data_rev(ds0, int64_t{0}, al_len(ds0), nullptr);
-      const auto da1 = al_cons(sexp(al_sym("data"), "rt_d_fmt_bar", "string", "|"), da0);
-      const auto ds2 = "rt_d_fmt_esc_nl\t\\n|";
-      const auto da2 = xa_air_rt_parse_str_data_rev(ds2, int64_t{0}, al_len(ds2), da1);
-      const auto da3 = al_cons(sexp(al_sym("data"), "rt_d_fmt_esc_tab", "string", "\\t"), da2);
-      const auto ds4 = "rt_d_fmt_esc_cr\t\\r|rt_d_w1d_io\tFile I/O error\n|";
-      const auto da4 = xa_air_rt_parse_str_data_rev(ds4, int64_t{0}, al_len(ds4), da3);
-      return al_reverse(da4);
-    }(),
+    xa_air_rt_w1d_msg_data(),
     nullptr,
     visited,
     nullptr,

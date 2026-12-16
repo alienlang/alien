@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 235 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 234 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3105,62 +3105,14 @@ pub fn xcb_rt_self_check(c: XaiCfgMap, st: Val, name: String, idx: i64) -> XaiCf
     }
 }
 
-/// Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
-/// transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
-pub fn xcb_rt_write_av(name: String, args: Vec<Val>) -> Val {
-    let kind = xct_rt_kind(name);
-    if (kind == "vset") {
-        xct_arg(args, 2)
-    } else if (kind == "sbpush") {
-        xct_arg(args, 1)
-    } else if (al_truthy(&(xav_str_starts_with_p(name, "rt_fbip_"))) &&
-        ((kind == "vntt") ||
-            (kind == "vpqmul") ||
-            (kind == "vecc") ||
-            (kind == "sbstr") ||
-            (kind == "sbpush-str") ||
-            (kind == "sbpush-slice") ||
-            (kind == "argon2-fill") ||
-            (kind == "sslot-seal-into") ||
-            (kind == "sslot-open-into") ||
-            (kind == "sslot-quic-seal") ||
-            (kind == "sslot-quic-open"))) {
-        xct_sec()
-    } else {
-        None
-    }
-}
-
-/// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds
-/// (`hash`/`cc7`/`cc9`/`aead`): restores AArch64 LR only on proven-disjoint ZC spans, else sets `unkwr`/`unkptr`/`unkst`.
+/// Record conservative stack/TCB write effects for `xcb-rt-write-av` helpers and all `rt_ffi_zc_*` kinds:
+/// preserves active stack slots on proven-disjoint ZC spans, else runs `xcb-unk-store` (invalidating `tcself` too).
 pub fn xcb_rt_unk_write(c: XaiCfgMap, st: Val, name: String, args: Vec<Val>, where_: String) -> Val {
     let kind = xct_rt_kind(name);
     let v = xcb_rt_write_av(name, args);
     let a0 = xct_arg(args, 0);
-    if ((kind == "zc-ffi-hash") ||
-        (kind == "zc-ffi-cc7") ||
-        (kind == "zc-ffi-cc9") ||
-        (kind == "zc-ffi-aead")) {
-        let d = xct_mk(true, 0, 0, None, None, xct_unk_rs(), None);
-        let sp = xcb_cur_sp(c, st);
-        let has_tc = xav_list_any_p(
-            (|a| -> bool {
-                xca_tc_p(a)
-            }),
-            args
-        );
-        let disj = (if (!al_truthy(&(has_tc))) { xcb_zc_ffi_disjoint_p(c, name, args) } else { None });
-        let st2 = xcb_restore_a64_lr(c, st, xcb_drop_sv(xcb_taint_slots(st, sp, d)), sp, disj);
-        let c1 = if al_truthy(&(disj)) {
-            xcb_sticky(xcb_sticky(c, "unkptr", true), "unkstk", true)
-        } else {
-            xcb_sticky(xcb_sticky(xcb_sticky(c, "unkwr", true), "unkptr", true), "unkst", true)
-        };
-        if al_truthy(&(has_tc)) {
-            xcb_unk_store(xcb_tc_store_check(c1, None, 8, d, where_), st2, d)
-        } else {
-            (c1, st2)
-        }
+    if (kind == "zc-ffi") {
+        xcb_rt_zc_ffi_unk_write(c, st, name, args, where_)
     } else if v.is_none() {
         (c, st)
     } else if al_truthy(&(xca_tc_p(a0))) {
@@ -5636,7 +5588,7 @@ pub fn xcb_secret_desc(idxs: Vec<Val>, ovr: XctAmap) -> String {
                     (|acc: XaiStrList, i: i64| -> XaiStrList {
                         let k = ovr.get(i);
                         cons(
-                            concat("#", i.to_string(), ":", (if k.is_none() { "auto" } else { (if stringp(k) { k } else { (if (pairp(k) && al_eq(head(k), sym("span"))) { concat(nth(1, k), "=", (nth(2, k)).to_string()) } else { "struct" }) }) })),
+                            concat("#", i.to_string(), ":", (if k.is_none() { "auto" } else { (if stringp(k) { k } else { (if (pairp(k) && al_eq(head(k), sym("span"))) { concat(nth(1, k), "=", (nth(2, k)).to_string()) } else { (if (pairp(k) && al_eq(head(k), sym("fspan"))) { concat(nth(1, k), "@", (nth(2, k)).to_string()) } else { "struct" }) }) }) })),
                             acc
                         )
                     }),

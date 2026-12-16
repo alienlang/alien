@@ -2316,38 +2316,34 @@ func xaBeX64RmwOp(ins any, w any) any {
 // store or call, so delaying the load past them changes nothing.
 // local
 func xaBeX64RmwPureP(ins any) any {
-	return xaAirRtInListP(
-		alStr(xaAirInstOp(ins)),
-		[]any{
-			"l.add",
-			"l.sub",
-			"l.mul",
-			"l.and",
-			"l.or",
-			"l.xor",
-			"l.shl",
-			"l.shr",
-			"l.sar",
-			"l.not",
-			"l.neg",
-			"l.ctz",
-			"l.clz",
-			"l.popcnt",
-			"l.eq",
-			"l.ne",
-			"l.lt",
-			"l.le",
-			"l.gt",
-			"l.ge",
-			"l.ult",
-			"l.ule",
-			"l.ugt",
-			"l.uge",
-			"l.zext",
-			"l.sext",
-			"l.trunc",
-		},
-	)
+	op := alStr(xaAirInstOp(ins))
+	return (alEqual(op, "l.add") ||
+		alEqual(op, "l.sub") ||
+		alEqual(op, "l.mul") ||
+		alEqual(op, "l.and") ||
+		alEqual(op, "l.or") ||
+		alEqual(op, "l.xor") ||
+		alEqual(op, "l.shl") ||
+		alEqual(op, "l.shr") ||
+		alEqual(op, "l.sar") ||
+		alEqual(op, "l.not") ||
+		alEqual(op, "l.neg") ||
+		alEqual(op, "l.ctz") ||
+		alEqual(op, "l.clz") ||
+		alEqual(op, "l.popcnt") ||
+		alEqual(op, "l.eq") ||
+		alEqual(op, "l.ne") ||
+		alEqual(op, "l.lt") ||
+		alEqual(op, "l.le") ||
+		alEqual(op, "l.gt") ||
+		alEqual(op, "l.ge") ||
+		alEqual(op, "l.ult") ||
+		alEqual(op, "l.ule") ||
+		alEqual(op, "l.ugt") ||
+		alEqual(op, "l.uge") ||
+		alEqual(op, "l.zext") ||
+		alEqual(op, "l.sext") ||
+		alEqual(op, "l.trunc"))
 }
 
 // Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.

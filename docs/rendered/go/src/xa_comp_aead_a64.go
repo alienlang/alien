@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -553,8 +553,8 @@ func xaA64aeGcmPrologue(acc any, nr any, p any) any {
 		__th_1 := xaA64aeReduce(xaA64aeMul(alCons([]any{alSym("v-mov"), 0, 13}, a4), 0, 11, true), 14)
 		__th_2 := xaA64C4(alSym("ldr-x"), 11, 15, 88, __th_1)
 		__th_3 := xaA64C4(alSym("ldr-x"), 12, 15, 96, __th_2)
-		__th_4 := xaA64C3(alSym("cmp-i"), 12, 1, __th_3)
-		return xaA64C3(alSym("bcond"), "ne", alCat(p, "_kdone"), __th_4)
+		__th_4 := xaA64C4(alSym("tst-bm"), 12, 0, 0, __th_3)
+		return xaA64C3(alSym("bcond"), "eq", alCat(p, "_kdone"), __th_4)
 	}()
 	a6 := func() any {
 		__th_1 := xaA64aeStoreKeysBase(a5, 11, 64, 0, nr)
@@ -562,7 +562,11 @@ func xaA64aeGcmPrologue(acc any, nr any, p any) any {
 		__th_3 := xaA64C4(alSym("str-q"), 12, 11, 320, __th_2)
 		__th_4 := xaA64C4(alSym("str-q"), 13, 11, 336, __th_3)
 		__th_5 := xaA64C4(alSym("str-q"), 14, 11, 352, __th_4)
-		return xaA64C2(alSym("lbl"), alCat(p, "_kdone"), __th_5)
+		__th_6 := xaA64C3(alSym("cmp-i"), 12, 3, __th_5)
+		__th_7 := xaA64C3(alSym("bcond"), "ne", alCat(p, "_kdone"), __th_6)
+		__th_8 := xaA64aeZeroGprs([]any{1, 2, 3, 4, 5, 6, 7, 8, 9}, __th_7)
+		__th_9 := xaA64C2(alSym("b"), alCat(p, "_ok"), __th_8)
+		return xaA64C2(alSym("lbl"), alCat(p, "_kdone"), __th_9)
 	}()
 	return a6
 }
@@ -1134,37 +1138,90 @@ func xaA64aeCtrIr(lbl any) any {
 	)
 }
 
-// Emit `rt_aead_aes128_ecb_hw(x0 = ctx {key, in, out}) -> 0`, wiping the scalar and vector schedule and its frame.
+// Emit `rt_aead_aes{128,256}_ecb_hw(x0 = ctx {key, in, out, cache_ptr, cache_mode}) -> 0` for `nr` = 10 or 14.
+// cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
 // local
-func xaA64aeEcbIr(lbl any) any {
-	a0 := xaA64aeExpand(
-		func() any {
-			__th_1 := []any{[]any{alSym("lbl"), lbl}}
-			__th_2 := xaA64C4(alSym("sub-i"), 31, 31, 176, __th_1)
-			return xaA64C4(alSym("ldr-x"), 11, 0, 0, __th_2)
-		}(),
-		10,
-	)
+func xaA64aeEcbNrIr(lbl any, nr any, p any) any {
+	fsz := func() any { if (nr == 14) { return 240 }; return 176 }()
+	vlist := func() any { if (nr == 14) { return []any{0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30} }; return []any{0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26} }()
+	glist := func() any { if (nr == 14) { return []any{1, 2, 3, 4, 5, 6, 7, 8, 9, 14} }; return []any{1, 2, 3, 4, 9, 14} }()
+	a0 := func() any {
+		__th_1 := []any{[]any{alSym("lbl"), lbl}}
+		__th_2 := xaA64C4(alSym("ldr-x"), 12, 0, 32, __th_1)
+		__th_3 := xaA64C3(alSym("cmp-i"), 12, 2, __th_2)
+		__th_4 := xaA64C3(alSym("bcond"), "eq", alCat(p, "_hit"), __th_3)
+		__th_5 := xaA64C3(alSym("cmp-i"), 12, 6, __th_4)
+		__th_6 := xaA64C3(alSym("bcond"), "ne", alCat(p, "_slow"), __th_5)
+		__th_7 := xaA64C2(alSym("lbl"), alCat(p, "_hit"), __th_6)
+		__th_8 := xaA64C4(alSym("ldr-x"), 11, 0, 24, __th_7)
+		__th_9 := xaA64C4(alSym("ldr-x"), 13, 0, 8, __th_8)
+		return xaA64C4(alSym("ldr-q"), 0, 13, 0, __th_9)
+	}()
+	a1 := func() any {
+		__th_1 := xaA64aeZeroVregs(
+			func() any {
+				__th_1 := xaA64aeEnc1(xaA64aeLoadKeysBase(a0, 11, 64, 0, nr), 0, nr)
+				__th_2 := xaA64C4(alSym("ldr-x"), 13, 0, 16, __th_1)
+				__th_3 := xaA64C3(alSym("cmp-i"), 12, 6, __th_2)
+				__th_4 := xaA64C3(alSym("bcond"), "eq", alCat(p, "_hp5"), __th_3)
+				__th_5 := xaA64C4(alSym("str-q"), 0, 13, 0, __th_4)
+				__th_6 := xaA64C2(alSym("b"), alCat(p, "_hret"), __th_5)
+				__th_7 := xaA64C2(alSym("lbl"), alCat(p, "_hp5"), __th_6)
+				__th_8 := xaA64C4(alSym("v-umov-d"), 14, 0, 0, __th_7)
+				__th_9 := xaA64C4(alSym("str-w"), 14, 13, 0, __th_8)
+				__th_10 := xaA64C5(alSym("ubfm"), 14, 14, 32, 39, __th_9)
+				__th_11 := xaA64C4(alSym("str-b"), 14, 13, 4, __th_10)
+				__th_12 := xaA64C4(alSym("movz"), 14, 0, 0, __th_11)
+				return xaA64C2(alSym("lbl"), alCat(p, "_hret"), __th_12)
+			}(),
+			vlist,
+		)
+		__th_2 := xaA64C4(alSym("movz"), 0, 0, 0, __th_1)
+		__th_3 := xaA64C1(alSym("ret"), __th_2)
+		__th_4 := xaA64C2(alSym("lbl"), alCat(p, "_slow"), __th_3)
+		__th_5 := xaA64C4(alSym("sub-i"), 31, 31, fsz, __th_4)
+		return xaA64C4(alSym("ldr-x"), 11, 0, 0, __th_5)
+	}()
+	a2 := func() any {
+		__th_1 := xaA64aeExpand(a1, nr)
+		__th_2 := xaA64C4(alSym("ldr-x"), 12, 0, 32, __th_1)
+		__th_3 := xaA64C4(alSym("tst-bm"), 12, 0, 0, __th_2)
+		__th_4 := xaA64C3(alSym("bcond"), "eq", alCat(p, "_enc"), __th_3)
+		return xaA64C4(alSym("ldr-x"), 11, 0, 24, __th_4)
+	}()
+	a3 := func() any {
+		__th_1 := xaA64aeStoreKeysBase(a2, 11, 64, 0, nr)
+		__th_2 := xaA64C3(alSym("cmp-i"), 12, 3, __th_1)
+		__th_3 := xaA64C3(alSym("bcond"), "eq", alCat(p, "_wipe"), __th_2)
+		__th_4 := xaA64C2(alSym("lbl"), alCat(p, "_enc"), __th_3)
+		__th_5 := xaA64C4(alSym("ldr-x"), 12, 0, 8, __th_4)
+		return xaA64C4(alSym("ldr-q"), 0, 12, 0, __th_5)
+	}()
 	return reverse(
 		func() any {
-			__th_1 := xaA64aeEnc1(
-				func() any {
-					__th_1 := a0
-					__th_2 := xaA64C4(alSym("ldr-x"), 12, 0, 8, __th_1)
-					return xaA64C4(alSym("ldr-q"), 0, 12, 0, __th_2)
-				}(),
-				0,
-				10,
-			)
+			__th_1 := xaA64aeEnc1(a3, 0, nr)
 			__th_2 := xaA64C4(alSym("ldr-x"), 13, 0, 16, __th_1)
 			__th_3 := xaA64C4(alSym("str-q"), 0, 13, 0, __th_2)
-			__th_4 := xaA64aeWipeTail(176, __th_3)
-			__th_5 := xaA64aeZeroGprs([]any{1, 2, 3, 4, 9}, __th_4)
-			__th_6 := xaA64C4(alSym("add-i"), 31, 31, 176, __th_5)
-			__th_7 := xaA64C4(alSym("movz"), 0, 0, 0, __th_6)
-			return xaA64C1(alSym("ret"), __th_7)
+			__th_4 := xaA64C2(alSym("lbl"), alCat(p, "_wipe"), __th_3)
+			__th_5 := xaA64aeWipeTail(fsz, __th_4)
+			__th_6 := xaA64aeZeroGprs(glist, __th_5)
+			__th_7 := xaA64C4(alSym("add-i"), 31, 31, fsz, __th_6)
+			__th_8 := xaA64C4(alSym("movz"), 0, 0, 0, __th_7)
+			return xaA64C1(alSym("ret"), __th_8)
 		}(),
 	)
+}
+
+// Emit `rt_aead_aes128_ecb_hw(x0 = ctx)` (10 rounds, cache_mode 0/1/2/3).
+// local
+func xaA64aeEcbIr(lbl any) any {
+	return xaA64aeEcbNrIr(lbl, 10, ".La_e128")
+}
+
+// Emit `rt_aead_aes256_ecb_hw(x0 = ctx)` (14 rounds, cache_mode 0/1/2/3).
+// local
+func xaA64aeEcb256Ir(lbl any) any {
+	return xaA64aeEcbNrIr(lbl, 14, ".La_e256")
 }
 
 // Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end.
@@ -2870,6 +2927,8 @@ func xaA64AeadLeafIr(fname any, lbl any) any {
 		return xaA64aeCapProbe(lbl, "ALIEN_NO_HW_AEAD=1", []any{[]any{1, 65}, []any{3, 65}, []any{4, 67}})
 	} else if alEqual(fname, "rt_aead_aes128_ecb_hw") {
 		return xaA64aeEcbIr(lbl)
+	} else if alEqual(fname, "rt_aead_aes256_ecb_hw") {
+		return xaA64aeEcb256Ir(lbl)
 	} else if alEqual(fname, "rt_aead_aes_ecb_hw") {
 		return xaA64aeEcbGenIr(lbl)
 	} else if alEqual(fname, "rt_aead_aes128_cbcmac_hw") {

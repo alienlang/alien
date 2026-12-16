@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 167 fns, 3 structs | 72 effectful]
+% [Alien pure view (erlang) | 171 fns, 3 structs | 72 effectful]
 % effects: spawn=3
 -module(acr_tls).
--export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_write_deadline/3, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_dir_slots/1, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
+-export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, aes128_gcm_slot_seal/4, aes128_gcm_slot_open/4, aes256_gcm_slot_seal/4, aes256_gcm_slot_open/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_write_deadline/3, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_dir_slots/1, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
 
 %% Per-connection metadata: KeyUpdate owed, negotiated suite, ALPN, peer leaf DER, read-ahead buffer/offset,
 %% single-owner epoch/lane, and PSK resumption state (resumed flag, resumption_master_secret, latest ticket,
@@ -317,6 +317,26 @@ aes128_gcm_decrypt(Key, Nonce, Aad, CiphertextTag) ->
         true -> nil;
         false -> bytes_aes128_gcm_open(Key, Nonce, Aad, CiphertextTag)
     end.
+
+%% Pre-expanded SecretSlot AES-128-GCM seal returning `ct || tag(16)` with zero GC key copy.
+% -spec aes128_gcm_slot_seal(integer(), string(), string(), string()) -> string().
+aes128_gcm_slot_seal(KeySlot, Nonce, Aad, Plaintext) ->
+    secret_slot_aead_seal(1, KeySlot, Nonce, Aad, Plaintext).
+
+%% Pre-expanded SecretSlot AES-128-GCM open returning plaintext or nil on auth failure.
+% -spec aes128_gcm_slot_open(integer(), string(), string(), string()) -> string() | nil.
+aes128_gcm_slot_open(KeySlot, Nonce, Aad, CtTag) ->
+    secret_slot_aead_open(1, KeySlot, Nonce, Aad, CtTag).
+
+%% Pre-expanded SecretSlot AES-256-GCM seal returning `ct || tag(16)` with zero GC key copy.
+% -spec aes256_gcm_slot_seal(integer(), string(), string(), string()) -> string().
+aes256_gcm_slot_seal(KeySlot, Nonce, Aad, Plaintext) ->
+    secret_slot_aead_seal(2, KeySlot, Nonce, Aad, Plaintext).
+
+%% Pre-expanded SecretSlot AES-256-GCM open returning plaintext or nil on auth failure.
+% -spec aes256_gcm_slot_open(integer(), string(), string(), string()) -> string() | nil.
+aes256_gcm_slot_open(KeySlot, Nonce, Aad, CtTag) ->
+    secret_slot_aead_open(2, KeySlot, Nonce, Aad, CtTag).
 
 %% Record protection by negotiated suite: 16-byte keys are AES-128-GCM, 32-byte keys ChaCha20-Poly1305 and
 %% 33-byte (suite-tagged) keys AES-256-GCM.

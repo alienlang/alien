@@ -689,13 +689,15 @@ struct P256Point;
   }
 }
 
-/// Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
+/// Expand up to 255 hash blocks as required by RFC 5869 (stack-only native path for SHA-256, CT strbuf for SHA-384).
 // local
 [[nodiscard]] std::string hkdf_expand_h(int64_t hl, std::string prk, std::string info, int64_t length) {
   if (!((hl == int64_t{32}) || (hl == int64_t{48}))) {
     throw std::runtime_error(al_str("Invalid HKDF hash length"));
   } else if ((length < int64_t{0}) || (length > al_fx_mul(int64_t{255}, hl))) {
     throw std::runtime_error(al_str("Invalid HKDF output length"));
+  } else if (hl == int64_t{32}) {
+    return bytes_hkdf_sha256_expand(prk, info, length);
   } else {
     return hkdf_expand_loop(
       hl,
@@ -711,39 +713,51 @@ struct P256Point;
   }
 }
 
-/// Expand up to 255 SHA-256 blocks as required by RFC 5869.
+/// Expand up to 255 SHA-256 blocks as required by RFC 5869 (stack-only native kernel).
 [[nodiscard]] std::string hkdf_expand_impl(std::string prk, std::string info, int64_t length) {
-  return hkdf_expand_h(int64_t{32}, prk, info, length);
+  if ((length < int64_t{0}) || (length > int64_t{8160})) {
+    throw std::runtime_error(al_str("Invalid HKDF output length"));
+  } else {
+    return bytes_hkdf_sha256_expand(prk, info, length);
+  }
 }
 
 /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
 [[nodiscard]] std::string hkdf_expand_label_h(int64_t hl, std::string secret, std::string label, std::string context, int64_t length) {
   if (!((hl == int64_t{32}) || (hl == int64_t{48}))) {
     throw std::runtime_error(al_str("Invalid HKDF hash length"));
+  } else if (al_equal(label, "") ||
+    (al_len(label) > int64_t{249}) ||
+    (al_len(context) > int64_t{255}) ||
+    (length < int64_t{0}) ||
+    (length > al_fx_mul(int64_t{255}, hl))) {
+    throw std::runtime_error(al_str("Invalid TLS HKDF label or length"));
+  } else if (hl == int64_t{32}) {
+    return bytes_hkdf_sha256_expand_label(secret, label, context, length);
   } else {
     const auto tls_label = al_cat("tls13 ", label);
-    if (al_equal(label, "") ||
-      (al_len(tls_label) > int64_t{255}) ||
-      (al_len(context) > int64_t{255}) ||
-      (length < int64_t{0}) ||
-      (length > al_fx_mul(int64_t{255}, hl))) {
-      throw std::runtime_error(al_str("Invalid TLS HKDF label or length"));
-    } else {
-      const Strbuf ib = strbuf_new(al_fx_add(int64_t{4}, al_fx_add(al_len(tls_label), al_len(context)))); // !unique
-      const Strbuf ib_2 = strbuf_push_byte_bang(ib, (al_shr(length, int64_t{8}) & int64_t{255})); // !unique
-      const Strbuf ib_3 = strbuf_push_byte_bang(ib_2, (length & int64_t{255})); // !unique
-      const Strbuf ib_4 = strbuf_push_byte_bang(ib_3, al_len(tls_label)); // !unique
-      const Strbuf ib_5 = strbuf_push_str_bang(ib_4, tls_label); // !unique
-      const Strbuf ib_6 = strbuf_push_byte_bang(ib_5, al_len(context)); // !unique
-      const Strbuf ib_7 = strbuf_push_str_bang(ib_6, context); // !unique
-      return hkdf_expand_h(hl, secret, strbuf_to_str(ib_7), length);
-    }
+    const Strbuf ib = strbuf_new(al_fx_add(int64_t{4}, al_fx_add(al_len(tls_label), al_len(context)))); // !unique
+    const Strbuf ib_2 = strbuf_push_byte_bang(ib, (al_shr(length, int64_t{8}) & int64_t{255})); // !unique
+    const Strbuf ib_3 = strbuf_push_byte_bang(ib_2, (length & int64_t{255})); // !unique
+    const Strbuf ib_4 = strbuf_push_byte_bang(ib_3, al_len(tls_label)); // !unique
+    const Strbuf ib_5 = strbuf_push_str_bang(ib_4, tls_label); // !unique
+    const Strbuf ib_6 = strbuf_push_byte_bang(ib_5, al_len(context)); // !unique
+    const Strbuf ib_7 = strbuf_push_str_bang(ib_6, context); // !unique
+    return hkdf_expand_h(hl, secret, strbuf_to_str(ib_7), length);
   }
 }
 
-/// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+/// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256, zero intermediate allocs).
 [[nodiscard]] std::string hkdf_expand_label_impl(std::string secret, std::string label, std::string context, int64_t length) {
-  return hkdf_expand_label_h(int64_t{32}, secret, label, context, length);
+  if (al_equal(label, "") ||
+    (al_len(label) > int64_t{249}) ||
+    (al_len(context) > int64_t{255}) ||
+    (length < int64_t{0}) ||
+    (length > int64_t{8160})) {
+    throw std::runtime_error(al_str("Invalid TLS HKDF label or length"));
+  } else {
+    return bytes_hkdf_sha256_expand_label(secret, label, context, length);
+  }
 }
 
 /// Derive-Secret(secret, label, messages) for the hl-byte hash.

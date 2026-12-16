@@ -202,45 +202,40 @@ func xaBeX64LeafInP(x any, xs any) any {
 // Report whether an AIR-L opcode may appear in a leaf body: constants, pinned refinements, tag/untag, select,
 // integer ALU, bit counts and compares (no memory, TC, allocation, call, division, overflow branch or check).
 func xaBeX64LeafAirOpOkP(op any) any {
-	return xaBeX64LeafInP(
-		op,
-		[]any{
-			"h.const",
-			"h.refine",
-			"l.val.bits",
-			"l.fix.word",
-			"l.select",
-			"l.add",
-			"l.sub",
-			"l.mul",
-			"l.and",
-			"l.or",
-			"l.xor",
-			"l.shl",
-			"l.shr",
-			"l.sar",
-			"l.neg",
-			"l.not",
-			"l.clz",
-			"l.ctz",
-			"l.popcnt",
-			"l.bswap",
-			"l.rotr32",
-			"l.eq",
-			"l.ne",
-			"l.lt",
-			"l.le",
-			"l.gt",
-			"l.ge",
-			"l.ult",
-			"l.ule",
-			"l.ugt",
-			"l.uge",
-			"l.zext",
-			"l.sext",
-			"l.trunc",
-		},
-	)
+	return (alEqual(op, "h.const") ||
+		alEqual(op, "h.refine") ||
+		alEqual(op, "l.val.bits") ||
+		alEqual(op, "l.fix.word") ||
+		alEqual(op, "l.select") ||
+		alEqual(op, "l.add") ||
+		alEqual(op, "l.sub") ||
+		alEqual(op, "l.mul") ||
+		alEqual(op, "l.and") ||
+		alEqual(op, "l.or") ||
+		alEqual(op, "l.xor") ||
+		alEqual(op, "l.shl") ||
+		alEqual(op, "l.shr") ||
+		alEqual(op, "l.sar") ||
+		alEqual(op, "l.neg") ||
+		alEqual(op, "l.not") ||
+		alEqual(op, "l.clz") ||
+		alEqual(op, "l.ctz") ||
+		alEqual(op, "l.popcnt") ||
+		alEqual(op, "l.bswap") ||
+		alEqual(op, "l.rotr32") ||
+		alEqual(op, "l.eq") ||
+		alEqual(op, "l.ne") ||
+		alEqual(op, "l.lt") ||
+		alEqual(op, "l.le") ||
+		alEqual(op, "l.gt") ||
+		alEqual(op, "l.ge") ||
+		alEqual(op, "l.ult") ||
+		alEqual(op, "l.ule") ||
+		alEqual(op, "l.ugt") ||
+		alEqual(op, "l.uge") ||
+		alEqual(op, "l.zext") ||
+		alEqual(op, "l.sext") ||
+		alEqual(op, "l.trunc"))
 }
 
 // Add every SSA name defined by dsts (instruction destinations or block parameters) to defs, returning 'fail when a

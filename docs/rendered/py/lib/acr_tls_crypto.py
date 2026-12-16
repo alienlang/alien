@@ -256,45 +256,58 @@ def acr_tls_crypto__hkdf_expand_loop(hl: int, bsz: int, prk: str, info: str, n: 
             sb1: Strbuf = strbuf_push_slice_bang(sb, block, 0, rem)  # !unique
             return strbuf_to_str(sb1)
 
-# Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
+# Expand up to 255 hash blocks as required by RFC 5869 (stack-only native path for SHA-256, CT strbuf for SHA-384).
 # local
 def acr_tls_crypto__hkdf_expand_h(hl: int, prk: str, info: str, length: int) -> str:
     if (not (al_num_eq(hl, 32) or al_num_eq(hl, 48))):
         raise RuntimeError("Invalid HKDF hash length")
     elif ((length < 0) or (length > al_wrap((255 * hl)))):
         raise RuntimeError("Invalid HKDF output length")
+    elif al_num_eq(hl, 32):
+        return bytes_hkdf_sha256_expand(prk, info, length)
     else:
         return acr_tls_crypto__hkdf_expand_loop(hl, hl, prk, info, length, 0, 1, "", strbuf_new(length))
 
-# Expand up to 255 SHA-256 blocks as required by RFC 5869.
+# Expand up to 255 SHA-256 blocks as required by RFC 5869 (stack-only native kernel).
 def acr_tls_crypto__hkdf_expand_impl(prk: str, info: str, length: int) -> str:
-    return acr_tls_crypto__hkdf_expand_h(32, prk, info, length)
+    if ((length < 0) or (length > 8160)):
+        raise RuntimeError("Invalid HKDF output length")
+    else:
+        return bytes_hkdf_sha256_expand(prk, info, length)
 
 # Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
 def acr_tls_crypto__hkdf_expand_label_h(hl: int, secret: str, label: str, context: str, length: int) -> str:
     if (not (al_num_eq(hl, 32) or al_num_eq(hl, 48))):
         raise RuntimeError("Invalid HKDF hash length")
+    elif (al_equal(label, "") or
+        (al_len(label) > 249) or
+        (al_len(context) > 255) or
+        (length < 0) or
+        (length > al_wrap((255 * hl)))):
+        raise RuntimeError("Invalid TLS HKDF label or length")
+    elif al_num_eq(hl, 32):
+        return bytes_hkdf_sha256_expand_label(secret, label, context, length)
     else:
         tls_label = ("tls13 " + label)
-        if (al_equal(label, "") or
-            (al_len(tls_label) > 255) or
-            (al_len(context) > 255) or
-            (length < 0) or
-            (length > al_wrap((255 * hl)))):
-            raise RuntimeError("Invalid TLS HKDF label or length")
-        else:
-            ib: Strbuf = strbuf_new(al_wrap((4 + al_wrap((al_len(tls_label) + al_len(context))))))  # !unique
-            ib_2: Strbuf = strbuf_push_byte_bang(ib, ((length >> 8) & 255))  # !unique
-            ib_3: Strbuf = strbuf_push_byte_bang(ib_2, (length & 255))  # !unique
-            ib_4: Strbuf = strbuf_push_byte_bang(ib_3, al_len(tls_label))  # !unique
-            ib_5: Strbuf = strbuf_push_str_bang(ib_4, tls_label)  # !unique
-            ib_6: Strbuf = strbuf_push_byte_bang(ib_5, al_len(context))  # !unique
-            ib_7: Strbuf = strbuf_push_str_bang(ib_6, context)  # !unique
-            return acr_tls_crypto__hkdf_expand_h(hl, secret, strbuf_to_str(ib_7), length)
+        ib: Strbuf = strbuf_new(al_wrap((4 + al_wrap((al_len(tls_label) + al_len(context))))))  # !unique
+        ib_2: Strbuf = strbuf_push_byte_bang(ib, ((length >> 8) & 255))  # !unique
+        ib_3: Strbuf = strbuf_push_byte_bang(ib_2, (length & 255))  # !unique
+        ib_4: Strbuf = strbuf_push_byte_bang(ib_3, al_len(tls_label))  # !unique
+        ib_5: Strbuf = strbuf_push_str_bang(ib_4, tls_label)  # !unique
+        ib_6: Strbuf = strbuf_push_byte_bang(ib_5, al_len(context))  # !unique
+        ib_7: Strbuf = strbuf_push_str_bang(ib_6, context)  # !unique
+        return acr_tls_crypto__hkdf_expand_h(hl, secret, strbuf_to_str(ib_7), length)
 
-# Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+# Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256, zero intermediate allocs).
 def acr_tls_crypto__hkdf_expand_label_impl(secret: str, label: str, context: str, length: int) -> str:
-    return acr_tls_crypto__hkdf_expand_label_h(32, secret, label, context, length)
+    if (al_equal(label, "") or
+        (al_len(label) > 249) or
+        (al_len(context) > 255) or
+        (length < 0) or
+        (length > 8160)):
+        raise RuntimeError("Invalid TLS HKDF label or length")
+    else:
+        return bytes_hkdf_sha256_expand_label(secret, label, context, length)
 
 # Derive-Secret(secret, label, messages) for the hl-byte hash.
 def acr_tls_crypto__derive_secret_h(hl: int, secret: str, label: str, messages: str) -> str:

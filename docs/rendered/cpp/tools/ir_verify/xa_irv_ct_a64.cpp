@@ -1819,7 +1819,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
 /// value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
 /// as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
 /// and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xca_st(XaiCfgMap c, auto st, int64_t idx, int64_t b, int64_t ix, int64_t sc, int64_t disp, int64_t w, auto v) {
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xca_st(XaiCfgMap c, auto st, int64_t idx, int64_t b, int64_t ix, int64_t sc, int64_t disp, int64_t w, auto v, auto vn) {
   const auto base = xcb_reg(st, b);
   const auto tco = al_if((ix < int64_t{0}), [&]() { return xca_tc_off(base, disp); }, [&]() { return nullptr; });
   const auto tc_p = al_or(
@@ -1833,7 +1833,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
     const auto c2 = xcb_addr_check(c1, st, b, ix, idx);
     return std::make_tuple(xcb_tc_gs_store(c2, tco, w, v), xcb_tc_store_path(st, tco, w, v), int64_t{0}, nullptr);
   } else {
-    const auto [c2, st2] = xcb_store_sc(c1, st, b, ix, sc, disp, w, v, idx);
+    const auto [c2, st2] = xcb_store_vn_sc(c1, st, b, ix, sc, disp, w, v, vn, idx);
     return std::make_tuple(c2, al_if(al_truthy(tc_p), [&]() { return xcb_drop_tc(st2); }, [&]() { return st2; }), int64_t{0}, nullptr);
   }
 }
@@ -1957,7 +1957,18 @@ template <typename M> inline auto al_map_keys(const M& m) {
       );
       return std::make_tuple(c2, al_if(al_is_null(jtlbl), [&]() { return st2; }, [&]() { return xcb_mark_jtt(st2, rt, jtlbl); }), ctl, tgt);
     } else {
-      return xca_st(c, st, idx, b, ix, sc, disp, w, xca_st_val(st, rt, al_truthy(vec_p)));
+      return xca_st(
+        c,
+        st,
+        idx,
+        b,
+        ix,
+        sc,
+        disp,
+        w,
+        xca_st_val(st, rt, al_truthy(vec_p)),
+        al_if((al_truthy(vec_p) || (rt == int64_t{31})), [&]() { return nullptr; }, [&]() { return xcb_vn(st, rt); })
+      );
     }
   }
 }
@@ -2035,8 +2046,30 @@ template <typename M> inline auto al_map_keys(const M& m) {
         return std::make_tuple(xct_viol(c, al_cat(xcb_where(c, idx), ": stp-pre stack offset overflow (fail closed)")), xcb_drop_sv(st), int64_t{3}, nullptr);
       } else {
         const auto st1 = xcb_set(st, b, nbv);
-        const auto [c1, st2, k1, t1] = xca_st(c, st1, idx, b, int64_t{-1}, int64_t{1}, int64_t{0}, int64_t{8}, xca_rz(st, r1));
-        const auto [c2, st3, k2, t2] = xca_st(c1, st2, idx, b, int64_t{-1}, int64_t{1}, int64_t{8}, int64_t{8}, xca_rz(st, r2));
+        const auto [c1, st2, k1, t1] = xca_st(
+          c,
+          st1,
+          idx,
+          b,
+          int64_t{-1},
+          int64_t{1},
+          int64_t{0},
+          int64_t{8},
+          xca_rz(st, r1),
+          al_if((r1 == int64_t{31}), [&]() { return nullptr; }, [&]() { return xcb_vn(st, r1); })
+        );
+        const auto [c2, st3, k2, t2] = xca_st(
+          c1,
+          st2,
+          idx,
+          b,
+          int64_t{-1},
+          int64_t{1},
+          int64_t{8},
+          int64_t{8},
+          xca_rz(st, r2),
+          al_if((r2 == int64_t{31}), [&]() { return nullptr; }, [&]() { return xcb_vn(st, r2); })
+        );
         return std::make_tuple(c2, al_if(al_truthy(lr_save), [&]() { return xcb_a64_mark_lr_slot(st3); }, [&]() { return st3; }), k2, t2);
       }
     } else if (al_eq(op, al_sym("ldp-post"))) {
@@ -2061,7 +2094,8 @@ template <typename M> inline auto al_map_keys(const M& m) {
         int64_t{1},
         off,
         w,
-        xca_st_val(st, r1, al_truthy(vec_p))
+        xca_st_val(st, r1, al_truthy(vec_p)),
+        al_if((al_truthy(vec_p) || (r1 == int64_t{31})), [&]() { return nullptr; }, [&]() { return xcb_vn(st, r1); })
       );
       return xca_st(
         c1,
@@ -2072,7 +2106,8 @@ template <typename M> inline auto al_map_keys(const M& m) {
         int64_t{1},
         al_fx_add(off, w),
         w,
-        xca_st_val(st, r2, al_truthy(vec_p))
+        xca_st_val(st, r2, al_truthy(vec_p)),
+        al_if((al_truthy(vec_p) || (r2 == int64_t{31})), [&]() { return nullptr; }, [&]() { return xcb_vn(st, r2); })
       );
     } else {
       const auto [c1, st1] = xca_ld_pair(
@@ -2809,21 +2844,23 @@ template <typename M> inline auto al_map_keys(const M& m) {
         return al_and(
           tb,
           [&]() -> AlVal {
-            return ((al_nth(int64_t{2}, ins) == int64_t{63}) &&
-              (!(al_is_null(xcb_vn(st, al_nth(int64_t{1}, ins))))));
+            return ((al_nth(int64_t{2}, ins) == int64_t{63}) && (!(al_nth(int64_t{1}, ins) == int64_t{31})));
           }
         );
       }
     );
+    const auto sgn_r = al_if(al_truthy(sg), [&]() { return al_nth(int64_t{1}, ins); }, [&]() { return int64_t{-1}; });
+    const auto sgn_vn = al_if(al_truthy(sg), [&]() { return al_or(xcb_vn(st, sgn_r), [&]() -> AlVal { return xcb_fresh(idx); }); }, [&]() { return nullptr; });
+    const auto st_sg = al_if((al_truthy(sg) && al_is_null(xcb_vn(st, sgn_r))), [&]() { return xcb_set_vn(st, sgn_r, v, sgn_vn); }, [&]() { return st; });
     const auto rvn = al_if((al_truthy(bc) || al_truthy(tb) || al_truthy(secret)), [&]() { return nullptr; }, [&]() { return xcb_vn(st, al_nth(int64_t{1}, ins)); });
     const auto sp = xca_sp(st);
     const auto sts = [&]() -> AlVal {
       if (al_truthy(bc)) {
         return xcb_edge_states(st, sp, xca_cc(al_nth(int64_t{1}, ins)), fl);
       } else if (al_truthy(sg) && al_eq(op, al_sym("tbnz"))) {
-        return al_cons(xcb_sgn_refine(st, sp, xcb_vn(st, al_nth(int64_t{1}, ins))), st);
+        return al_cons(xcb_sgn_refine(st_sg, sp, sgn_vn), st);
       } else if (al_truthy(sg)) {
-        return al_cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, al_nth(int64_t{1}, ins))));
+        return al_cons(st, xcb_sgn_refine(st_sg, sp, sgn_vn));
       } else if (al_eq(op, al_sym("cbz")) && (!al_is_null(rvn))) {
         return al_cons(st, xcb_apply_diz(st, sp, rvn));
       } else if (al_eq(op, al_sym("cbnz")) && (!al_is_null(rvn))) {

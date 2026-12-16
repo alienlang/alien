@@ -16,8 +16,9 @@
     quic-next-app-secret quic-aead-conf-limit quic-aead-integ-limit quic-hkdf-label quic-suite-for-key
     quic-secret-len-ok quic-transcript-hash unprotect-raw-any-for
     QSlotKeys make-qslotkeys qslotkeys-cipher qslotkeys-sec-slot qslotkeys-key-slot qslotkeys-iv qslotkeys-hp-slot
-    quic-slot-keys-from-secret quic-slot-ku-next! quic-slot-aead-seal quic-slot-aead-open quic-slot-aes128-hp
-    quic-slot-keys-wipe!
+    quic-slot-keys-from-secret quic-slot-ku-next! quic-slot-aead-seal quic-slot-aead-open
+    quic-slot-aes128-hp quic-slot-aes256-hp quic-slot-aes128-hp-into quic-slot-aes256-hp-into
+    quic-slot-aes128-hp-mask5 quic-slot-keys-wipe!
     UnmaskedShort make-unmaskedshort unmaskedshort-pn unmaskedshort-hdr unmaskedshort-ct-off unmaskedshort-b0
     unmask-short-cipher open-short-unmasked
     unmask-short-slot-cipher open-short-slot-unmasked protect-short-slot-cipher
@@ -241,6 +242,22 @@
   (def quic-slot-aes128-hp ((sk QSlotKeys) (sample str)) -> str
     (sub (secret-slot-aes128-ecb (qslotkeys-hp-slot sk) sample) 0 5))
 
+  ;; Compute 5-byte AES-256-ECB QUIC header protection mask directly from QSlotKeys hp-slot.
+  (def quic-slot-aes256-hp ((sk QSlotKeys) (sample str)) -> str
+    (sub (secret-slot-aes256-ecb (qslotkeys-hp-slot sk) sample) 0 5))
+
+  ;; Zero-allocation 40-bit QUIC header protection mask fixnum from `pkt[off..off+16)` via AES-128-ECB hp-slot.
+  (def quic-slot-aes128-hp-mask5 ((sk QSlotKeys) (pkt str) (off i64)) -> i64
+    (secret-slot-aes128-hp-mask5 (qslotkeys-hp-slot sk) pkt off))
+
+  ;; Zero-allocation FBIP 5-byte AES-128-ECB QUIC header protection mask into `dst[0..5)`.
+  (def quic-slot-aes128-hp-into ((sk QSlotKeys) (dst !u8-vec) (sample u8-vec)) -> !u8-vec
+    (secret-slot-aes128-ecb-into dst (qslotkeys-hp-slot sk) sample 5))
+
+  ;; Zero-allocation FBIP 5-byte AES-256-ECB QUIC header protection mask into `dst[0..5)`.
+  (def quic-slot-aes256-hp-into ((sk QSlotKeys) (dst !u8-vec) (sample u8-vec)) -> !u8-vec
+    (secret-slot-aes256-ecb-into dst (qslotkeys-hp-slot sk) sample 5))
+
   ;; Deterministically zeroize (store-rel + fence) all SecretSlots in QSlotKeys.
   (def quic-slot-keys-wipe! ((sk QSlotKeys)) -> bool
     (let ((_1 (if (fx> (qslotkeys-key-slot sk) 0) (secret-slot-wipe! (qslotkeys-key-slot sk)) nil))
@@ -309,26 +326,51 @@
     (cond
       ((and (fx= cipher (cipher-aes-128-gcm)) (fx> hp-slot 0) (secret-slot-live-p hp-slot))
        (sub (secret-slot-aes128-ecb hp-slot sample) 0 5))
+      ((and (fx= cipher (cipher-aes-256-gcm)) (fx> hp-slot 0) (secret-slot-live-p hp-slot))
+       (sub (secret-slot-aes256-ecb hp-slot sample) 0 5))
       ((fx= (len hp) (quic-key-len cipher))
        (quic-hp-mask-for cipher hp sample))
       (t nil)))
 
-  ;; Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128) or hp bytes.
+  ;; Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128/256) or hp bytes.
   (def unmask-short-slot-cipher ((cipher i64) (pkt str) (pnoff i64) (end i64)
                                  (hp-slot i64) (hp str) (largest i64)) -> (? UnmaskedShort)
-    (if (or (not (or (fx= cipher (cipher-aes-128-gcm)) (fx= cipher (cipher-aes-256-gcm))
-                     (fx= cipher (cipher-chacha20-poly1305))))
-            (fx< pnoff 1) (fx> (fx+ pnoff 20) end) (fx> end (len pkt))
-            (not (fx= (fxand (byte pkt 0) 128) 0)))
-      nil
-      (let ((mask (hp-mask-slot-or-bytes cipher hp-slot hp (sub pkt (fx+ pnoff 4) (fx+ pnoff 20)))))
-        (if (null mask) nil
-          (let* ((b0 (fxxor (byte pkt 0) (fxand (byte mask 0) 31)))
-                 (pnlen (fx+ (fxand b0 3) 1))
-                 (pnraw (w/xor-bytes (sub pkt pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen))))
-                 (pn (w/pn-decode largest (w/be-int pnraw 0 (len pnraw) 0) (fx* 8 pnlen)))
-                 (hdr (cat (w/b1 b0) (sub pkt 1 pnoff) pnraw)))
-            (make-unmaskedshort pn hdr (fx+ pnoff pnlen) b0))))))
+    (cond
+      ((or (not (or (fx= cipher (cipher-aes-128-gcm)) (fx= cipher (cipher-aes-256-gcm))
+                    (fx= cipher (cipher-chacha20-poly1305))))
+           (fx< pnoff 1) (fx> (fx+ pnoff 20) end) (fx> end (len pkt))
+           (not (fx= (fxand (byte pkt 0) 128) 0)))
+       nil)
+      ((and (fx= cipher (cipher-aes-128-gcm)) (fx> hp-slot 0) (secret-slot-live-p hp-slot))
+       (let* ((m5 (secret-slot-aes128-hp-mask5 hp-slot pkt (fx+ pnoff 4)))
+              (b0 (fxxor (byte pkt 0) (fxand m5 31)))
+              (pnlen (fx+ (fxand b0 3) 1))
+              (p0 (fxxor (byte pkt pnoff) (fxand (fxshr m5 8) 255)))
+              (p1 (if (fx>= pnlen 2) (fxxor (byte pkt (fx+ pnoff 1)) (fxand (fxshr m5 16) 255)) 0))
+              (p2 (if (fx>= pnlen 3) (fxxor (byte pkt (fx+ pnoff 2)) (fxand (fxshr m5 24) 255)) 0))
+              (p3 (if (fx>= pnlen 4) (fxxor (byte pkt (fx+ pnoff 3)) (fxand (fxshr m5 32) 255)) 0))
+              (pnraw (cond
+                       ((fx= pnlen 1) (w/b1 p0))
+                       ((fx= pnlen 2) (cat (w/b1 p0) (w/b1 p1)))
+                       ((fx= pnlen 3) (cat (w/b1 p0) (w/b1 p1) (w/b1 p2)))
+                       (t (cat (w/b1 p0) (w/b1 p1) (w/b1 p2) (w/b1 p3)))))
+              (pn-be (cond
+                       ((fx= pnlen 1) p0)
+                       ((fx= pnlen 2) (fxor (fxshl p0 8) p1))
+                       ((fx= pnlen 3) (fxor (fxshl p0 16) (fxor (fxshl p1 8) p2)))
+                       (t (fxor (fxshl p0 24) (fxor (fxshl p1 16) (fxor (fxshl p2 8) p3))))))
+              (pn (w/pn-decode largest pn-be (fx* 8 pnlen)))
+              (hdr (cat (w/b1 b0) (sub pkt 1 pnoff) pnraw)))
+         (make-unmaskedshort pn hdr (fx+ pnoff pnlen) b0)))
+      (t
+       (let ((mask (hp-mask-slot-or-bytes cipher hp-slot hp (sub pkt (fx+ pnoff 4) (fx+ pnoff 20)))))
+         (if (null mask) nil
+           (let* ((b0 (fxxor (byte pkt 0) (fxand (byte mask 0) 31)))
+                  (pnlen (fx+ (fxand b0 3) 1))
+                  (pnraw (w/xor-bytes (sub pkt pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen))))
+                  (pn (w/pn-decode largest (w/be-int pnraw 0 (len pnraw) 0) (fx* 8 pnlen)))
+                  (hdr (cat (w/b1 b0) (sub pkt 1 pnoff) pnraw)))
+             (make-unmaskedshort pn hdr (fx+ pnoff pnlen) b0)))))))
 
   ;; Authenticate and decrypt a previously unmasked 1-RTT packet reading the AEAD key directly from key-slot.
   (def open-short-slot-unmasked ((cipher i64) (pkt str) (u UnmaskedShort) (end i64)

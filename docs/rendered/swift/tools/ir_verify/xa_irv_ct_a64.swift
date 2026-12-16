@@ -1063,7 +1063,7 @@ func xcaTcP(_ b: Any?) -> Bool {
 /// value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
 /// as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
 /// and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
-func xcaSt(_ c: XaiCfgMap, _ st: Any?, _ idx: Int64, _ b: Int64, _ ix: Int64, _ sc: Int64, _ disp: Int64, _ w: Int64, _ v: Any?) -> Any? {
+func xcaSt(_ c: XaiCfgMap, _ st: Any?, _ idx: Int64, _ b: Int64, _ ix: Int64, _ sc: Int64, _ disp: Int64, _ w: Int64, _ v: Any?, _ vn: Any?) -> Any? {
     let base = xcbReg(st, b)
     let tco = (ix < 0 ? xcaTcOff(base, disp) : nil)
     let tcP = (xcaTcP(base) || (ix >= 0 && xcaTcP(xcbReg(st, ix))))
@@ -1072,7 +1072,7 @@ func xcaSt(_ c: XaiCfgMap, _ st: Any?, _ idx: Int64, _ b: Int64, _ ix: Int64, _ 
         let c2 = xcbAddrCheck(c1, st, b, ix, idx)
         return (xcbTcGsStore(c2, tco, w, v), xcbTcStorePath(st, tco, w, v), 0, nil)
     } else {
-        let (c2, st2) = xcbStoreSc(c1, st, b, ix, sc, disp, w, v, idx)
+        let (c2, st2) = xcbStoreVnSc(c1, st, b, ix, sc, disp, w, v, vn, idx)
         return (c2, (tcP != nil ? xcbDropTc(st2) : st2), 0, nil)
     }
 }
@@ -1156,7 +1156,18 @@ func xcaStepMem(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
             let (c2, st2, ctl, tgt) = xcaLd(c, st, idx, xcaRtKey(rt, vecP), b, ix, sc, disp, w, nth(1, sh), xcbFresh(idx))
             return (c2, (jtlbl == nil ? st2 : xcbMarkJtt(st2, rt, jtlbl)), ctl, tgt)
         } else {
-            return xcaSt(c, st, idx, b, ix, sc, disp, w, xcaStVal(st, rt, vecP))
+            return xcaSt(
+                c,
+                st,
+                idx,
+                b,
+                ix,
+                sc,
+                disp,
+                w,
+                xcaStVal(st, rt, vecP),
+                ((vecP != nil || rt == 31) ? nil : xcbVn(st, rt))
+            )
         }
     }
 }
@@ -1206,8 +1217,8 @@ func xcaStepPair(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
                 return (xctViol(c, xcbWhere(c, idx) + ": stp-pre stack offset overflow (fail closed)"), xcbDropSv(st), 3, nil)
             } else {
                 let st1 = xcbSet(st, b, nbv)
-                let (c1, st2, k1, t1) = xcaSt(c, st1, idx, b, -1, 1, 0, 8, xcaRz(st, r1))
-                let (c2, st3, k2, t2) = xcaSt(c1, st2, idx, b, -1, 1, 8, 8, xcaRz(st, r2))
+                let (c1, st2, k1, t1) = xcaSt(c, st1, idx, b, -1, 1, 0, 8, xcaRz(st, r1), (r1 == 31 ? nil : xcbVn(st, r1)))
+                let (c2, st3, k2, t2) = xcaSt(c1, st2, idx, b, -1, 1, 8, 8, xcaRz(st, r2), (r2 == 31 ? nil : xcbVn(st, r2)))
                 return (c2, (lrSave != nil ? xcbA64MarkLrSlot(st3) : st3), k2, t2)
             }
         } else if op == "ldp-post" {
@@ -1220,8 +1231,30 @@ func xcaStepPair(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
                 return (c1, xcbSet(st1, b, nbv), 0, nil)
             }
         } else if (xavStrStartsWithP(s, "stp")) != nil {
-            let (c1, st1, k1, t1) = xcaSt(c, st, idx, b, -1, 1, off, w, xcaStVal(st, r1, vecP))
-            return xcaSt(c1, st1, idx, b, -1, 1, off + w, w, xcaStVal(st, r2, vecP))
+            let (c1, st1, k1, t1) = xcaSt(
+                c,
+                st,
+                idx,
+                b,
+                -1,
+                1,
+                off,
+                w,
+                xcaStVal(st, r1, vecP),
+                ((vecP != nil || r1 == 31) ? nil : xcbVn(st, r1))
+            )
+            return xcaSt(
+                c1,
+                st1,
+                idx,
+                b,
+                -1,
+                1,
+                off + w,
+                w,
+                xcaStVal(st, r2, vecP),
+                ((vecP != nil || r2 == 31) ? nil : xcbVn(st, r2))
+            )
         } else {
             let (c1, st1) = xcaLdPair(c, st, idx, xcaRtKey(r1, vecP), xcaRtKey(r2, vecP), b, off, w)
             return (c1, st1, 0, nil)
@@ -1763,16 +1796,19 @@ func xcaStepCond(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? 
                 )
             }
         }())
-        let sg = (!(secret != nil) && tb != nil && nth(2, ins) == 63 && (xcbVn(st, nth(1, ins))) != nil)
+        let sg = (!(secret != nil) && tb != nil && nth(2, ins) == 63 && !(nth(1, ins) == 31))
+        let sgnR = (sg != nil ? nth(1, ins) : -1)
+        let sgnVn = (sg != nil ? ((xcbVn(st, sgnR)) != nil || xcbFresh(idx) != nil) : nil)
+        let stSg = ((sg != nil && (xcbVn(st, sgnR)) == nil) ? xcbSetVn(st, sgnR, v, sgnVn) : st)
         let rvn = ((bc != nil || tb != nil || secret != nil) ? nil : xcbVn(st, nth(1, ins)))
         let sp = xcaSp(st)
         let sts = ({
             if bc != nil {
                 return xcbEdgeStates(st, sp, xcaCc(nth(1, ins)), fl)
             } else if (sg != nil && op == "tbnz") {
-                return (xcbSgnRefine(st, sp, xcbVn(st, nth(1, ins))), st)
+                return (xcbSgnRefine(stSg, sp, sgnVn), st)
             } else if sg != nil {
-                return (st, xcbSgnRefine(st, sp, xcbVn(st, nth(1, ins))))
+                return (st, xcbSgnRefine(stSg, sp, sgnVn))
             } else if (op == "cbz" && rvn != nil) {
                 return (st, xcbApplyDiz(st, sp, rvn))
             } else if (op == "cbnz" && rvn != nil) {

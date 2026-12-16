@@ -2174,38 +2174,34 @@ xa_be_x64_rmw_op(Ins, W) ->
 %% store or call, so delaying the load past them changes nothing.
 % local
 xa_be_x64_rmw_pure_p(Ins) ->
-    xa_air_rt_in_list_p(
-        al_str(xa_air_inst_op(Ins)),
-        [
-            "l.add",
-            "l.sub",
-            "l.mul",
-            "l.and",
-            "l.or",
-            "l.xor",
-            "l.shl",
-            "l.shr",
-            "l.sar",
-            "l.not",
-            "l.neg",
-            "l.ctz",
-            "l.clz",
-            "l.popcnt",
-            "l.eq",
-            "l.ne",
-            "l.lt",
-            "l.le",
-            "l.gt",
-            "l.ge",
-            "l.ult",
-            "l.ule",
-            "l.ugt",
-            "l.uge",
-            "l.zext",
-            "l.sext",
-            "l.trunc"
-        ]
-    ).
+    Op = al_str(xa_air_inst_op(Ins)),
+    ((Op =:= "l.add") orelse
+        (Op =:= "l.sub") orelse
+        (Op =:= "l.mul") orelse
+        (Op =:= "l.and") orelse
+        (Op =:= "l.or") orelse
+        (Op =:= "l.xor") orelse
+        (Op =:= "l.shl") orelse
+        (Op =:= "l.shr") orelse
+        (Op =:= "l.sar") orelse
+        (Op =:= "l.not") orelse
+        (Op =:= "l.neg") orelse
+        (Op =:= "l.ctz") orelse
+        (Op =:= "l.clz") orelse
+        (Op =:= "l.popcnt") orelse
+        (Op =:= "l.eq") orelse
+        (Op =:= "l.ne") orelse
+        (Op =:= "l.lt") orelse
+        (Op =:= "l.le") orelse
+        (Op =:= "l.gt") orelse
+        (Op =:= "l.ge") orelse
+        (Op =:= "l.ult") orelse
+        (Op =:= "l.ule") orelse
+        (Op =:= "l.ugt") orelse
+        (Op =:= "l.uge") orelse
+        (Op =:= "l.zext") orelse
+        (Op =:= "l.sext") orelse
+        (Op =:= "l.trunc")).
 
 %% Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.
 % local

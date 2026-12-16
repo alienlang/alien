@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_make_rt_tables_image/0, xav_rt_image_fpx_p/1, xav_rt_allow_priv_isa_p/1, xav_rt_with_allow_priv_isa/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_check_mask_regs/10, xav_amir_vec_scratch_size/1, xav_amir_vec_scratch_err/5, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_bsx_nz_p/2, xav_amir_nz_step/6, xav_amir_nz_step_call/3, xav_nz_guard_edge/6, xav_amir_mark_nz_edges/4, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_amir_isr_epi_tail_p/3, xav_amir_cs_pro_saves_p/4, xav_amir_cs_pro_hdr/4, xav_amir_cs_no_other_hdr_p/4, xav_amir_cs_rbp_disjoint_p/2, xav_amir_transfer_adr_err/8, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/7, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
+-export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_make_rt_tables_image/0, xav_rt_image_fpx_p/1, xav_rt_allow_priv_isa_p/1, xav_rt_with_allow_priv_isa/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_rt_ffi_zc_public_p/1, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_check_mask_regs/10, xav_amir_vec_scratch_size/1, xav_amir_vec_scratch_err/5, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_bsx_nz_p/2, xav_amir_nz_step/6, xav_amir_nz_step_call/3, xav_nz_guard_edge/6, xav_amir_mark_nz_edges/4, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_amir_isr_epi_tail_p/3, xav_amir_cs_pro_saves_p/4, xav_amir_cs_pro_hdr/4, xav_amir_cs_no_other_hdr_p/4, xav_amir_cs_rbp_disjoint_p/2, xav_amir_transfer_adr_err/8, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/7, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
 
 %% Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
 % -spec xav_rt_strict_unpriv_p(any()) -> boolean().
@@ -597,6 +597,48 @@ xav_amir_rt_core_allow_p(Lbl) ->
 xav_amir_rt_acr_allow_p(Lbl) ->
     (xav_amir_rt_arity_acr(Lbl) >= 0).
 
+%% Exact allowlist of the 38 public boxed `rt_ffi_zc_*` zero-copy crypto wrappers (excludes internal helpers).
+% -spec xav_rt_ffi_zc_public_p(string()) -> boolean().
+xav_rt_ffi_zc_public_p(Nm) ->
+    ((Nm =:= "rt_ffi_zc_sha256") orelse
+        (Nm =:= "rt_ffi_zc_hmac_sha256") orelse
+        (Nm =:= "rt_ffi_zc_hmac_sha256_trunc") orelse
+        (Nm =:= "rt_ffi_zc_aes128_ecb_block") orelse
+        (Nm =:= "rt_ffi_zc_aes256_ecb_block") orelse
+        (Nm =:= "rt_ffi_zc_chacha20_block") orelse
+        (Nm =:= "rt_ffi_zc_chacha20_hp_mask") orelse
+        (Nm =:= "rt_ffi_zc_chacha20_xor") orelse
+        (Nm =:= "rt_ffi_zc_aes128_gcm_seal") orelse
+        (Nm =:= "rt_ffi_zc_aes128_gcm_open") orelse
+        (Nm =:= "rt_ffi_zc_aes128_gcm_open_noclobb") orelse
+        (Nm =:= "rt_ffi_zc_aes256_gcm_seal") orelse
+        (Nm =:= "rt_ffi_zc_aes256_gcm_open") orelse
+        (Nm =:= "rt_ffi_zc_aes256_gcm_open_noclobb") orelse
+        (Nm =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
+        (Nm =:= "rt_ffi_zc_chacha20_poly1305_open") orelse
+        (Nm =:= "rt_ffi_zc_chacha20_poly1305_open_noclobb") orelse
+        (Nm =:= "rt_ffi_zc_aes128_ecb_ctx_init") orelse
+        (Nm =:= "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") orelse
+        (Nm =:= "rt_ffi_zc_aes128_ecb_ctx_hp_mask") orelse
+        (Nm =:= "rt_ffi_zc_aes128_ecb_ctx_wipe") orelse
+        (Nm =:= "rt_ffi_zc_aes256_ecb_ctx_init") orelse
+        (Nm =:= "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") orelse
+        (Nm =:= "rt_ffi_zc_aes256_ecb_ctx_hp_mask") orelse
+        (Nm =:= "rt_ffi_zc_aes256_ecb_ctx_wipe") orelse
+        (Nm =:= "rt_ffi_zc_aes128_gcm_ctx_init") orelse
+        (Nm =:= "rt_ffi_zc_aes128_gcm_ctx_seal") orelse
+        (Nm =:= "rt_ffi_zc_aes128_gcm_ctx_open") orelse
+        (Nm =:= "rt_ffi_zc_aes128_gcm_ctx_open_noclobb") orelse
+        (Nm =:= "rt_ffi_zc_aes128_gcm_ctx_wipe") orelse
+        (Nm =:= "rt_ffi_zc_aes256_gcm_ctx_init") orelse
+        (Nm =:= "rt_ffi_zc_aes256_gcm_ctx_seal") orelse
+        (Nm =:= "rt_ffi_zc_aes256_gcm_ctx_open") orelse
+        (Nm =:= "rt_ffi_zc_aes256_gcm_ctx_open_noclobb") orelse
+        (Nm =:= "rt_ffi_zc_aes256_gcm_ctx_wipe") orelse
+        (Nm =:= "rt_ffi_zc_hkdf_sha256_extract") orelse
+        (Nm =:= "rt_ffi_zc_hkdf_sha256_expand") orelse
+        (Nm =:= "rt_ffi_zc_hkdf_sha256_expand_label")).
+
 %% Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
 %% src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
 %% `*_slow`, cleanup, trap or sandbox-cap routines) is never user-callable by accident.
@@ -693,18 +735,11 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_write_zigzag_array") orelse
                     (Lbl =:= "rt_ffi_write_zigzag_from"));
                 120 -> (Lbl =:= "rt_ffi_xxh64");
-                122 -> ((Lbl =:= "rt_ffi_zeroize") orelse
-                    (Lbl =:= "rt_ffi_zc_aes128_gcm_seal") orelse
-                    (Lbl =:= "rt_ffi_zc_aes128_gcm_open") orelse
-                    (Lbl =:= "rt_ffi_zc_aes256_gcm_seal") orelse
-                    (Lbl =:= "rt_ffi_zc_aes256_gcm_open") orelse
-                    (Lbl =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
-                    (Lbl =:= "rt_ffi_zc_chacha20_poly1305_open") orelse
-                    (Lbl =:= "rt_ffi_zc_sha256") orelse
-                    (Lbl =:= "rt_ffi_zc_hmac_sha256") orelse
-                    (Lbl =:= "rt_ffi_zc_chacha20_block") orelse
-                    (Lbl =:= "rt_ffi_zc_chacha20_hp_mask") orelse
-                    (Lbl =:= "rt_ffi_zc_chacha20_xor"));
+                122 -> case (Lbl =:= "rt_ffi_zeroize") of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xav_rt_ffi_zc_public_p(Lbl)
+                end;
                 _ -> nil
             end
     end.
@@ -1310,6 +1345,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     (Nm =:= "rt_b_bytes_aes128_cbc_mac") orelse
                     (Nm =:= "rt_b_bytes_aes128_ctr32be") orelse
                     (Nm =:= "rt_b_bytes_chacha20_block") orelse
+                    (Nm =:= "rt_b_bytes_hkdf_sha256_expand") orelse
                     (Nm =:= "rt_b_bytes_modexp_ct")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_bytes_find_byte_in") orelse
@@ -1331,7 +1367,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_aes256_gcm_siv_open") orelse
                         (Nm =:= "rt_b_bytes_keccak_sponge") orelse
                         (Nm =:= "rt_b_bytes_keccak_xof4x") orelse
-                        (Nm =:= "rt_b_bytes_sha256_slice")) of
+                        (Nm =:= "rt_b_bytes_sha256_slice") orelse
+                        (Nm =:= "rt_b_bytes_hkdf_sha256_expand_label")) of
                         true -> 4;
                         false -> case ((Nm =:= "rt_b_bytes_blake2b_param") orelse (Nm =:= "rt_b_bytes_sha256_from_midstate")) of
                             true -> 5;
@@ -1654,7 +1691,9 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                     true -> 5;
                     false -> case ((Nm =:= "rt_b_sys_fd_write_bytes") orelse
                         (Nm =:= "rt_b_secret_slot_hkdf_expand") orelse
-                        (Nm =:= "rt_b_secret_slot_tls13_open")) of
+                        (Nm =:= "rt_b_secret_slot_tls13_open") orelse
+                        (Nm =:= "rt_b_secret_slot_aes128_ecb_into") orelse
+                        (Nm =:= "rt_b_secret_slot_aes256_ecb_into")) of
                         true -> 4;
                         false -> case (Nm =:= "rt_b_strbuf_push_slice") of
                             true -> 4;
@@ -1669,7 +1708,9 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                 (Nm =:= "rt_b_strbuf_push_backref") orelse
                                 (Nm =:= "rt_b_secret_slot_hmac_into") orelse
                                 (Nm =:= "rt_b_secret_slot_hkdf_iv12") orelse
-                                (Nm =:= "rt_b_secret_slot_slice")) of
+                                (Nm =:= "rt_b_secret_slot_slice") orelse
+                                (Nm =:= "rt_b_secret_slot_aes128_ecb_u64") orelse
+                                (Nm =:= "rt_b_secret_slot_aes128_hp_mask5")) of
                                 true -> 3;
                                 false -> case ((Nm =:= "rt_b_string_ref") orelse
                                     (Nm =:= "rt_b_string_join") orelse
@@ -1682,6 +1723,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                     (Nm =:= "rt_b_slice_eq") orelse
                                     (Nm =:= "rt_b_str_eq") orelse
                                     (Nm =:= "rt_b_secret_slot_aes128_ecb") orelse
+                                    (Nm =:= "rt_b_secret_slot_aes256_ecb") orelse
                                     (Nm =:= "rt_b_secret_slot_ct_eq") orelse
                                     (Nm =:= "rt_b_secret_slot_concat") orelse
                                     (Nm =:= "rt_b_secret_slot_from_ffi") orelse
@@ -2028,20 +2070,29 @@ xav_amir_rt_arity_ffi(Nm) ->
                 end;
                 122 -> case (Nm =:= "rt_ffi_zeroize") of
                     true -> 2;
-                    false -> case (Nm =:= "rt_ffi_zc_sha256") of
-                        true -> 4;
-                        false -> case ((Nm =:= "rt_ffi_zc_hmac_sha256") orelse
-                            (Nm =:= "rt_ffi_zc_chacha20_block") orelse
-                            (Nm =:= "rt_ffi_zc_chacha20_hp_mask") orelse
-                            (Nm =:= "rt_ffi_zc_chacha20_xor") orelse
-                            (Nm =:= "rt_ffi_zc_aes128_gcm_seal") orelse
-                            (Nm =:= "rt_ffi_zc_aes128_gcm_open") orelse
-                            (Nm =:= "rt_ffi_zc_aes256_gcm_seal") orelse
-                            (Nm =:= "rt_ffi_zc_aes256_gcm_open") orelse
-                            (Nm =:= "rt_ffi_zc_chacha20_poly1305_seal") orelse
-                            (Nm =:= "rt_ffi_zc_chacha20_poly1305_open")) of
-                            true -> 6;
-                            false -> -1
+                    false -> case ((Nm =:= "rt_ffi_zc_aes128_ecb_ctx_wipe") orelse
+                        (Nm =:= "rt_ffi_zc_aes256_ecb_ctx_wipe") orelse
+                        (Nm =:= "rt_ffi_zc_aes128_gcm_ctx_wipe") orelse
+                        (Nm =:= "rt_ffi_zc_aes256_gcm_ctx_wipe")) of
+                        true -> 1;
+                        false -> case ((Nm =:= "rt_ffi_zc_aes128_ecb_ctx_init") orelse
+                            (Nm =:= "rt_ffi_zc_aes256_ecb_ctx_init") orelse
+                            (Nm =:= "rt_ffi_zc_aes128_gcm_ctx_init") orelse
+                            (Nm =:= "rt_ffi_zc_aes256_gcm_ctx_init")) of
+                            true -> 3;
+                            false -> case (Nm =:= "rt_ffi_zc_sha256") of
+                                true -> 4;
+                                false -> case ((Nm =:= "rt_ffi_zc_aes128_ecb_ctx_encrypt_block") orelse
+                                    (Nm =:= "rt_ffi_zc_aes128_ecb_ctx_hp_mask") orelse
+                                    (Nm =:= "rt_ffi_zc_aes256_ecb_ctx_encrypt_block") orelse
+                                    (Nm =:= "rt_ffi_zc_aes256_ecb_ctx_hp_mask")) of
+                                    true -> 5;
+                                    false -> case al_truthy(xav_rt_ffi_zc_public_p(Nm)) of
+                                        true -> 6;
+                                        false -> -1
+                                    end
+                                end
+                            end
                         end
                     end
                 end;

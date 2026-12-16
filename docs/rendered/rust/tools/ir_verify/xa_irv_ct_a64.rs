@@ -1077,7 +1077,7 @@ pub fn xca_tc_p(b: Val) -> bool {
 /// value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
 /// as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
 /// and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
-pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, sc: i64, disp: i64, w: i64, v: Val) -> Val {
+pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, sc: i64, disp: i64, w: i64, v: Val, vn: Val) -> Val {
     let base = xcb_reg(st, b);
     let tco = (if (ix < 0) { xca_tc_off(base, disp) } else { None });
     let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(xcb_reg(st, ix)) } else { None }));
@@ -1086,7 +1086,7 @@ pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, sc: i64, disp: i
         let c2 = xcb_addr_check(c1, st, b, ix, idx);
         (xcb_tc_gs_store(c2, tco, w, v), xcb_tc_store_path(st, tco, w, v), 0, None)
     } else {
-        let (c2, st2) = xcb_store_sc(c1, st, b, ix, sc, disp, w, v, idx);
+        let (c2, st2) = xcb_store_vn_sc(c1, st, b, ix, sc, disp, w, v, vn, idx);
         (c2, (if al_truthy(&(tc_p)) { xcb_drop_tc(st2) } else { st2 }), 0, None)
     }
 }
@@ -1179,7 +1179,7 @@ pub fn xca_step_mem(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             let (c2, st2, ctl, tgt) = xca_ld(c, st, idx, xca_rt_key(rt, vec_p), b, ix, sc, disp, w, nth(1, sh), xcb_fresh(idx));
             (c2, (if jtlbl.is_none() { st2 } else { xcb_mark_jtt(st2, rt, jtlbl) }), ctl, tgt)
         } else {
-            xca_st(c, st, idx, b, ix, sc, disp, w, xca_st_val(st, rt, vec_p))
+            xca_st(c, st, idx, b, ix, sc, disp, w, xca_st_val(st, rt, vec_p), (if (al_truthy(&(vec_p)) || (rt == 31)) { None } else { xcb_vn(st, rt) }))
         }
     }
 }
@@ -1240,8 +1240,8 @@ pub fn xca_step_pair(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
                 (xct_viol(c, concat(xcb_where(c, idx), ": stp-pre stack offset overflow (fail closed)")), xcb_drop_sv(st), 3, None)
             } else {
                 let st1 = xcb_set(st, b, nbv);
-                let (c1, st2, k1, t1) = xca_st(c, st1, idx, b, -1, 1, 0, 8, xca_rz(st, r1));
-                let (c2, st3, k2, t2) = xca_st(c1, st2, idx, b, -1, 1, 8, 8, xca_rz(st, r2));
+                let (c1, st2, k1, t1) = xca_st(c, st1, idx, b, -1, 1, 0, 8, xca_rz(st, r1), (if (r1 == 31) { None } else { xcb_vn(st, r1) }));
+                let (c2, st3, k2, t2) = xca_st(c1, st2, idx, b, -1, 1, 8, 8, xca_rz(st, r2), (if (r2 == 31) { None } else { xcb_vn(st, r2) }));
                 (c2, (if al_truthy(&(lr_save)) { xcb_a64_mark_lr_slot(st3) } else { st3 }), k2, t2)
             }
         } else if al_eq(op, sym("ldp-post")) {
@@ -1254,8 +1254,8 @@ pub fn xca_step_pair(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
                 (c1, xcb_set(st1, b, nbv), 0, None)
             }
         } else if al_truthy(&(xav_str_starts_with_p(s, "stp"))) {
-            let (c1, st1, k1, t1) = xca_st(c, st, idx, b, -1, 1, off, w, xca_st_val(st, r1, vec_p));
-            xca_st(c1, st1, idx, b, -1, 1, al_wrap((off + w)), w, xca_st_val(st, r2, vec_p))
+            let (c1, st1, k1, t1) = xca_st(c, st, idx, b, -1, 1, off, w, xca_st_val(st, r1, vec_p), (if (al_truthy(&(vec_p)) || (r1 == 31)) { None } else { xcb_vn(st, r1) }));
+            xca_st(c1, st1, idx, b, -1, 1, al_wrap((off + w)), w, xca_st_val(st, r2, vec_p), (if (al_truthy(&(vec_p)) || (r2 == 31)) { None } else { xcb_vn(st, r2) }))
         } else {
             let (c1, st1) = xca_ld_pair(c, st, idx, xca_rt_key(r1, vec_p), xca_rt_key(r2, vec_p), b, off, w);
             (c1, st1, 0, None)
@@ -1953,13 +1953,16 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             concat(xcb_where(c, idx), ": ", op.to_string(), " on secret register x", (nth(1, ins)).to_string(), " (secret branch)")
         ) }) });
         let sg = if (!al_truthy(&(secret))) {
-            if al_truthy(&(tb)) {
-                ((nth(2, ins) == 63) && (!((xcb_vn(st, nth(1, ins))).is_none())))
-            } else {
-                None
-            }
+            (if al_truthy(&(tb)) { ((nth(2, ins) == 63) && (!(nth(1, ins) == 31))) } else { None })
         } else {
             None
+        };
+        let sgn_r = (if al_truthy(&(sg)) { nth(1, ins) } else { -1 });
+        let sgn_vn = (if al_truthy(&(sg)) { al_or(xcb_vn(st, sgn_r), || xcb_fresh(idx)) } else { None });
+        let st_sg = if (al_truthy(&(sg)) && (xcb_vn(st, sgn_r)).is_none()) {
+            xcb_set_vn(st, sgn_r, v, sgn_vn)
+        } else {
+            st
         };
         let rvn = if (al_truthy(&(bc)) || al_truthy(&(tb)) || al_truthy(&(secret))) {
             None
@@ -1967,7 +1970,7 @@ pub fn xca_step_cond(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             xcb_vn(st, nth(1, ins))
         };
         let sp = xca_sp(st);
-        let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) } else { (if (al_truthy(&(sg)) && al_eq(op, sym("tbnz"))) { cons(xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins))), st) } else { (if al_truthy(&(sg)) { cons(st, xcb_sgn_refine(st, sp, xcb_vn(st, nth(1, ins)))) } else { (if (al_eq(op, sym("cbz")) && (!rvn.is_none())) { cons(st, xcb_apply_diz(st, sp, rvn)) } else { (if (al_eq(op, sym("cbnz")) && (!rvn.is_none())) { cons(xcb_apply_diz(st, sp, rvn), st) } else { cons(st, st) }) }) }) }) });
+        let sts = (if al_truthy(&(bc)) { xcb_edge_states(st, sp, xca_cc(nth(1, ins)), fl) } else { (if (al_truthy(&(sg)) && al_eq(op, sym("tbnz"))) { cons(xcb_sgn_refine(st_sg, sp, sgn_vn), st) } else { (if al_truthy(&(sg)) { cons(st, xcb_sgn_refine(st_sg, sp, sgn_vn)) } else { (if (al_eq(op, sym("cbz")) && (!rvn.is_none())) { cons(st, xcb_apply_diz(st, sp, rvn)) } else { (if (al_eq(op, sym("cbnz")) && (!rvn.is_none())) { cons(xcb_apply_diz(st, sp, rvn), st) } else { cons(st, st) }) }) }) }) });
         xca_cond_out(c1, sts, idx, dec, tgt)
     }
 }

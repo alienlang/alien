@@ -30,19 +30,46 @@
 ;;;                          strict entry write-set confinement.
 ;;; ============================================================================
 
-;; Table of the 11 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
+;; Table of all 38 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 (def xcl-shim-ops ()
   '(("alien_aes128_gcm_seal" "rt_zc_aes128_gcm_seal_ctx" "crypto_cabi/alien-aes128-gcm-seal" 12)
     ("alien_aes128_gcm_open" "rt_zc_aes128_gcm_open_ctx" "crypto_cabi/alien-aes128-gcm-open" 12)
+    ("alien_aes128_gcm_open_noclobb" "rt_zc_aes128_gcm_open_noclobb_ctx" "crypto_cabi/alien-aes128-gcm-open-noclobb" 12)
     ("alien_aes256_gcm_seal" "rt_zc_aes256_gcm_seal_ctx" "crypto_cabi/alien-aes256-gcm-seal" 12)
     ("alien_aes256_gcm_open" "rt_zc_aes256_gcm_open_ctx" "crypto_cabi/alien-aes256-gcm-open" 12)
+    ("alien_aes256_gcm_open_noclobb" "rt_zc_aes256_gcm_open_noclobb_ctx" "crypto_cabi/alien-aes256-gcm-open-noclobb" 12)
     ("alien_chacha20_poly1305_seal" "rt_zc_chacha20_poly1305_seal_ctx" "crypto_cabi/alien-chacha20-poly1305-seal" 12)
     ("alien_chacha20_poly1305_open" "rt_zc_chacha20_poly1305_open_ctx" "crypto_cabi/alien-chacha20-poly1305-open" 12)
+    ("alien_chacha20_poly1305_open_noclobb" "rt_zc_chacha20_poly1305_open_noclobb_ctx" "crypto_cabi/alien-chacha20-poly1305-open-noclobb" 12)
     ("alien_sha256" "rt_zc_sha256_raw" "crypto_cabi/alien-sha256" 4)
     ("alien_hmac_sha256" "rt_zc_hmac_sha256_raw" "crypto_cabi/alien-hmac-sha256" 6)
+    ("alien_hmac_sha256_trunc" "rt_zc_hmac_sha256_trunc_raw" "crypto_cabi/alien-hmac-sha256-trunc" 6)
+    ("alien_aes128_ecb_block" "rt_zc_aes128_ecb_block_raw" "crypto_cabi/alien-aes128-ecb-block" 6)
+    ("alien_aes256_ecb_block" "rt_zc_aes256_ecb_block_raw" "crypto_cabi/alien-aes256-ecb-block" 6)
     ("alien_chacha20_block" "rt_zc_chacha20_block_raw" "crypto_cabi/alien-chacha20-block" 7)
     ("alien_chacha20_hp_mask" "rt_zc_chacha20_hp_mask_raw" "crypto_cabi/alien-chacha20-hp-mask" 6)
-    ("alien_chacha20_xor" "rt_zc_chacha20_xor_raw" "crypto_cabi/alien-chacha20-xor" 9)))
+    ("alien_chacha20_xor" "rt_zc_chacha20_xor_raw" "crypto_cabi/alien-chacha20-xor" 9)
+    ("alien_aes128_ecb_ctx_init" "rt_zc_aes128_ecb_ctx_init" "crypto_cabi/alien-aes128-ecb-ctx-init" 3)
+    ("alien_aes128_ecb_ctx_encrypt_block" "rt_zc_aes128_ecb_ctx_encrypt_block" "crypto_cabi/alien-aes128-ecb-ctx-encrypt-block" 5)
+    ("alien_aes128_ecb_ctx_hp_mask" "rt_zc_aes128_ecb_ctx_hp_mask" "crypto_cabi/alien-aes128-ecb-ctx-hp-mask" 5)
+    ("alien_aes128_ecb_ctx_wipe" "rt_zc_aes128_ecb_ctx_wipe" "crypto_cabi/alien-aes128-ecb-ctx-wipe" 1)
+    ("alien_aes256_ecb_ctx_init" "rt_zc_aes256_ecb_ctx_init" "crypto_cabi/alien-aes256-ecb-ctx-init" 3)
+    ("alien_aes256_ecb_ctx_encrypt_block" "rt_zc_aes256_ecb_ctx_encrypt_block" "crypto_cabi/alien-aes256-ecb-ctx-encrypt-block" 5)
+    ("alien_aes256_ecb_ctx_hp_mask" "rt_zc_aes256_ecb_ctx_hp_mask" "crypto_cabi/alien-aes256-ecb-ctx-hp-mask" 5)
+    ("alien_aes256_ecb_ctx_wipe" "rt_zc_aes256_ecb_ctx_wipe" "crypto_cabi/alien-aes256-ecb-ctx-wipe" 1)
+    ("alien_aes128_gcm_ctx_init" "rt_zc_aes128_gcm_ctx_init" "crypto_cabi/alien-aes128-gcm-ctx-init" 3)
+    ("alien_aes128_gcm_ctx_seal" "rt_zc_aes128_gcm_ctx_seal_ctx" "crypto_cabi/alien-aes128-gcm-ctx-seal" 11)
+    ("alien_aes128_gcm_ctx_open" "rt_zc_aes128_gcm_ctx_open_ctx" "crypto_cabi/alien-aes128-gcm-ctx-open" 11)
+    ("alien_aes128_gcm_ctx_open_noclobb" "rt_zc_aes128_gcm_ctx_open_noclobb_ctx" "crypto_cabi/alien-aes128-gcm-ctx-open-noclobb" 11)
+    ("alien_aes128_gcm_ctx_wipe" "rt_zc_aes128_gcm_ctx_wipe" "crypto_cabi/alien-aes128-gcm-ctx-wipe" 1)
+    ("alien_aes256_gcm_ctx_init" "rt_zc_aes256_gcm_ctx_init" "crypto_cabi/alien-aes256-gcm-ctx-init" 3)
+    ("alien_aes256_gcm_ctx_seal" "rt_zc_aes256_gcm_ctx_seal_ctx" "crypto_cabi/alien-aes256-gcm-ctx-seal" 11)
+    ("alien_aes256_gcm_ctx_open" "rt_zc_aes256_gcm_ctx_open_ctx" "crypto_cabi/alien-aes256-gcm-ctx-open" 11)
+    ("alien_aes256_gcm_ctx_open_noclobb" "rt_zc_aes256_gcm_ctx_open_noclobb_ctx" "crypto_cabi/alien-aes256-gcm-ctx-open-noclobb" 11)
+    ("alien_aes256_gcm_ctx_wipe" "rt_zc_aes256_gcm_ctx_wipe" "crypto_cabi/alien-aes256-gcm-ctx-wipe" 1)
+    ("alien_hkdf_sha256_extract" "rt_zc_hkdf_sha256_extract_raw" "crypto_cabi/alien-hkdf-sha256-extract" 6)
+    ("alien_hkdf_sha256_expand" "rt_zc_hkdf_sha256_expand_raw" "crypto_cabi/alien-hkdf-sha256-expand" 6)
+    ("alien_hkdf_sha256_expand_label" "rt_zc_hkdf_sha256_expand_label_raw" "crypto_cabi/alien-hkdf-sha256-expand-label" 8)))
 
 ;; Look up an entry in `xcl-shim-ops` by base C symbol name, or nil.
 (def- xcl-shim-op-find (tbl (base str))
@@ -566,7 +593,7 @@
                      (cons (cat "+0x" (xcl-hex rel-off) ": unallowlisted .text relocation target 0x" (xcl-hex tgt)) errs))))))
              (t (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm leaders errs)))))))))
 
-;; Arity (`nargs` in {4, 6, 7, 9, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+;; Arity (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
 (def xcl-shim-nargs (pol) -> i64
   (let ((pk (at pol 0)))
     (if (and (or (fx= pk 5) (fx= pk 6)) (fx> (len pol) 2) (not (null (at pol 2))))
@@ -628,7 +655,7 @@
       ((or (equal tnm "rt_ffi_u64_to_val") (equal tnm "rt_ffi_i64_to_val")) 'ffi-box)
       ((equal tnm "rt_ffi_val_to_i64") 'ffi-unbox)
       ((and (not (null row)) (equal tnm (nth 2 row)))
-       (if (xav-str-ends-with-p tnm "-open") 'export-open 'export))
+       (if (or (xav-str-ends-with-p tnm "-open") (xav-str-ends-with-p tnm "-open-noclobb")) 'export-open 'export))
       ((equal tnm "rt_ffi_set_last_err_val") 'cleanup-err)
       ((equal tnm "rt_arena_unwind_to_depth") 'cleanup-arena)
       ((equal tnm "rt_ffi_cleanup_unwind") 'cleanup-unw)
@@ -713,11 +740,14 @@
                 cm (map-keys cm))))
     (vec (at st 0) cm1)))
 
-;; Exact argument register keys read by a C-ABI export (`nargs` in {4, 6, 7, 9, 12} -> 4/6/7/8 AArch64 or 4/6 x64 reg args).
+;; Exact argument register keys read by a C-ABI export (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}).
 (def- xcl-shim-export-arg-regs ((a64 bool) pol)
   (let ((na (xcl-shim-nargs pol)))
     (cond
+      ((fx= na 1) (if a64 '(0) '(7)))
+      ((fx= na 3) (if a64 '(0 1 2) '(7 6 2)))
       ((fx= na 4) (if a64 '(0 1 2 3) '(7 6 2 1)))
+      ((fx= na 5) (if a64 '(0 1 2 3 4) '(7 6 2 1 8)))
       ((fx= na 6) (if a64 '(0 1 2 3 4 5) '(7 6 2 1 8 9)))
       ((fx= na 7) (if a64 '(0 1 2 3 4 5 6) '(7 6 2 1 8 9)))
       (t (if a64 '(0 1 2 3 4 5 6 7) '(7 6 2 1 8 9))))))
@@ -783,12 +813,15 @@
               (av (xcl-rv st argk))
               (lo (if (fx= (xcl-k av) 5) (xcl-splo av) 1))
               (csz (fx* 8 (xcl-shim-nargs pol)))
+              ;; Every byte of the packed ctx `[lo, lo+csz)` must be a pure public scalar (`k == 1`), strictly rejecting
+              ;; stack/frame pointers (`k == 4/5`, `7`), TCB/global pointers (`0/3`), secrets (`2`), undef (`15`), and verdicts.
               (ctx-ok (and (fx> csz 0) (fx= (xcl-k av) 5) (fx= (xcl-splo av) (xcl-sphi av))
                            sp-ok (fx>= lo sp-off) (fx<= (fx+ lo csz) 0) (fx= (fxand lo 3) 0)
-                           (let ((cj (xcl-cjoin-range st-k (xcl-ckey lo) (xcl-ckey (fx+ lo (fx- csz 1))) 1)))
-                             (and (not (fx= cj 2)) (not (fx= cj 15)) (not (xcl-verdict-p cj))))))
-              (e1 (if ctx-ok e0 (cons (cat "untracked, out-of-frame, or uninitialized/secret " (str csz) "B ctx passed to rt_zc_*") e0)))
-              (rv (if (and (fx> (len pol) 2) (not (null (at pol 2))) (xav-str-ends-with-p (nth 2 (at pol 2)) "-open")) 22 1))
+                           (fx= (xcl-k (xcl-cjoin-range st-k (xcl-ckey lo) (xcl-ckey (fx+ lo (fx- csz 1))) 1)) 1)))
+              (e1 (if ctx-ok e0 (cons (cat "untracked, out-of-frame, frame-aliasing, or uninitialized/secret " (str csz) "B ctx passed to rt_zc_*") e0)))
+              (rv (if (and (fx> (len pol) 2) (not (null (at pol 2)))
+                           (or (xav-str-ends-with-p (nth 2 (at pol 2)) "-open")
+                               (xav-str-ends-with-p (nth 2 (at pol 2)) "-open-noclobb"))) 22 1))
               (st1 (xcl-set (xcl-set (xcl-shim-clobber st-k clob) 0 rv) 87 1)))
          (cons (xcl-set st1 81 -1) e1)))
       ((eq ck 'tc-init)

@@ -4870,7 +4870,7 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7 (64B), 9 (80B), 12 (96B).
+/// Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 // local
 [[nodiscard]] AlVal xa_be_a64_leaf_zc_fast_body(auto c_sym, auto rt_zc_sym, auto nparams) {
   if (nparams <= int64_t{6}) {
@@ -4880,7 +4880,7 @@ inline std::string al_string_downcase(std::string s) {
     );
   } else {
     const auto fsz = [&]() -> AlVal {
-      if (nparams == int64_t{7}) {
+      if ((nparams == int64_t{7}) || (nparams == int64_t{8})) {
         return int64_t{64};
       } else if (nparams == int64_t{9}) {
         return int64_t{80};
@@ -4897,6 +4897,13 @@ inline std::string al_string_downcase(std::string s) {
           sexp(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
           sexp(al_sym("str-x"), int64_t{6}, int64_t{31}, int64_t{48})
         );
+      } else if (nparams == int64_t{8}) {
+        return sexp(
+          sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
+          sexp(al_sym("stp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6})
+        );
       } else if (nparams == int64_t{9}) {
         return sexp(
           sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
@@ -4905,6 +4912,17 @@ inline std::string al_string_downcase(std::string s) {
           sexp(al_sym("stp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6}),
           sexp(al_sym("ldr-x"), int64_t{9}, int64_t{29}, int64_t{16}),
           sexp(al_sym("str-x"), int64_t{9}, int64_t{31}, int64_t{64})
+        );
+      } else if (nparams == int64_t{11}) {
+        return sexp(
+          sexp(al_sym("stp-off"), int64_t{0}, int64_t{1}, int64_t{31}, int64_t{0}),
+          sexp(al_sym("stp-off"), int64_t{2}, int64_t{3}, int64_t{31}, int64_t{2}),
+          sexp(al_sym("stp-off"), int64_t{4}, int64_t{5}, int64_t{31}, int64_t{4}),
+          sexp(al_sym("stp-off"), int64_t{6}, int64_t{7}, int64_t{31}, int64_t{6}),
+          sexp(al_sym("ldp-off"), int64_t{9}, int64_t{10}, int64_t{29}, int64_t{2}),
+          sexp(al_sym("ldr-x"), int64_t{11}, int64_t{29}, int64_t{32}),
+          sexp(al_sym("stp-off"), int64_t{9}, int64_t{10}, int64_t{31}, int64_t{8}),
+          sexp(al_sym("stp-off"), int64_t{11}, int64_t{31}, int64_t{31}, int64_t{10})
         );
       } else {
         return sexp(

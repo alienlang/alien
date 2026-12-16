@@ -397,7 +397,6 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
-template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { return nullptr; }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -412,6 +411,21 @@ template <typename C> inline int64_t al_len(const C& c) {
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
+}
+template <typename C, typename I1, typename I2> inline auto al_sub(const C& c, const I1& a, const I2& b) {
+  using D = std::decay_t<C>;
+  const int64_t lo0 = al_int(a), hi0 = al_int(b);
+  if constexpr (std::is_same_v<D, std::string>) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return c.substr(static_cast<std::size_t>(lo), static_cast<std::size_t>(hi - lo));
+  } else if constexpr (requires { c.begin(); c.size(); }) {
+    const int64_t n = static_cast<int64_t>(c.size());
+    const int64_t lo = lo0 < 0 ? 0 : (lo0 > n ? n : lo0);
+    const int64_t hi = hi0 < lo ? lo : (hi0 > n ? n : hi0);
+    return D(c.begin() + lo, c.begin() + hi);
+  } else { (void)c; (void)lo0; (void)hi0; return AlVal{}; }
 }
 template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
@@ -5619,23 +5633,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Map boxed `!ffi` zero-copy crypto runtime label `rtn` (with exact arity `n`) to its `no-tc` kernel label, or nil.
 [[nodiscard]] AlVal xa_be_leaf_zc_rt_target(auto rtn, auto n) {
-  const auto hit = al_assoc(rtn, sexp(
-    al_cons("rt_ffi_zc_sha256", al_cons(int64_t{4}, "rt_zc_sha256_raw")),
-    al_cons("rt_ffi_zc_hmac_sha256", al_cons(int64_t{6}, "rt_zc_hmac_sha256_raw")),
-    al_cons("rt_ffi_zc_chacha20_hp_mask", al_cons(int64_t{6}, "rt_zc_chacha20_hp_mask_raw")),
-    al_cons("rt_ffi_zc_chacha20_block", al_cons(int64_t{7}, "rt_zc_chacha20_block_raw")),
-    al_cons("rt_ffi_zc_chacha20_xor", al_cons(int64_t{9}, "rt_zc_chacha20_xor_raw")),
-    al_cons("rt_ffi_zc_aes128_gcm_seal", al_cons(int64_t{12}, "rt_zc_aes128_gcm_seal_ctx")),
-    al_cons("rt_ffi_zc_aes128_gcm_open", al_cons(int64_t{12}, "rt_zc_aes128_gcm_open_ctx")),
-    al_cons("rt_ffi_zc_aes256_gcm_seal", al_cons(int64_t{12}, "rt_zc_aes256_gcm_seal_ctx")),
-    al_cons("rt_ffi_zc_aes256_gcm_open", al_cons(int64_t{12}, "rt_zc_aes256_gcm_open_ctx")),
-    al_cons("rt_ffi_zc_chacha20_poly1305_seal", al_cons(int64_t{12}, "rt_zc_chacha20_poly1305_seal_ctx")),
-    al_cons("rt_ffi_zc_chacha20_poly1305_open", al_cons(int64_t{12}, "rt_zc_chacha20_poly1305_open_ctx"))
-  ));
-  if (al_is_pair(hit) && (al_head(al_tail(hit)) == n)) {
-    return al_tail(al_tail(hit));
-  } else {
+  if ((!al_is_str(rtn)) ||
+    (al_len(rtn) < int64_t{16}) ||
+    (!(al_string_eq_at(rtn, int64_t{0}, "rt_ffi_zc_")))) {
     return nullptr;
+  } else {
+    const auto stem = al_sub(rtn, int64_t{10}, al_len(rtn));
+    const auto c = xa_kv_code(
+      stem,
+      " sha256:4 hmac_sha256:6 hmac_sha256_trunc:6 aes128_ecb_block:6 aes256_ecb_block:6 chacha20_hp_mask:6 chacha20_block:7 chacha20_xor:9 hkdf_sha256_extract:6 hkdf_sha256_expand:6 hkdf_sha256_expand_label:8 aes128_gcm_seal:< aes128_gcm_open:< aes128_gcm_open_noclobb:< aes256_gcm_seal:< aes256_gcm_open:< aes256_gcm_open_noclobb:< chacha20_poly1305_seal:< chacha20_poly1305_open:< chacha20_poly1305_open_noclobb:< aes128_gcm_ctx_seal:; aes128_gcm_ctx_open:; aes128_gcm_ctx_open_noclobb:; aes256_gcm_ctx_seal:; aes256_gcm_ctx_open:; aes256_gcm_ctx_open_noclobb:; aes128_ecb_ctx_init:3 aes128_ecb_ctx_encrypt_block:5 aes128_ecb_ctx_hp_mask:5 aes128_ecb_ctx_wipe:1 aes256_ecb_ctx_init:3 aes256_ecb_ctx_encrypt_block:5 aes256_ecb_ctx_hp_mask:5 aes256_ecb_ctx_wipe:1 aes128_gcm_ctx_init:3 aes128_gcm_ctx_wipe:1 aes256_gcm_ctx_init:3 aes256_gcm_ctx_wipe:1 "
+    );
+    if ((c == int64_t{0}) || (!(al_fx_sub(c, int64_t{48}) == n))) {
+      return nullptr;
+    } else if ((n == int64_t{11}) || (n == int64_t{12})) {
+      return al_cat("rt_zc_", stem, "_ctx");
+    } else if ((n == int64_t{1}) || (n == int64_t{3}) || (n == int64_t{5})) {
+      return al_cat("rt_zc_", stem);
+    } else {
+      return al_cat("rt_zc_", stem, "_raw");
+    }
   }
 }
 
@@ -5653,7 +5669,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+/// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/8/12 pairs, 1/3/5/11 ctx+pairs, or 7/9 counter).
 // local
 [[nodiscard]] AlVal xa_be_leaf_zc_params_ok_p(auto params, auto nparams) {
   if ((nparams == int64_t{7}) || (nparams == int64_t{9})) {
@@ -5684,6 +5700,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 );
               }
             );
+          }
+        );
+      }
+    );
+  } else if ((nparams & int64_t{1}) == int64_t{1}) {
+    return al_and(
+      al_is_pair(params),
+      [&]() -> AlVal {
+        return al_and(
+          al_equal(xa_be_x64_param_fty(al_head(params)), "c-ptr"),
+          [&]() -> AlVal {
+            return xa_be_leaf_zc_pairs_ok_p(al_tail(params));
           }
         );
       }
@@ -5963,11 +5991,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto nparams = xa_list_len(params);
   const auto ret_ty = al_str(xa_ffi_exp_ret(d));
   if (!(al_is_pair(hit) &&
-    ((nparams == int64_t{4}) ||
-      (nparams == int64_t{6}) ||
-      (nparams == int64_t{7}) ||
-      (nparams == int64_t{9}) ||
-      (nparams == int64_t{12})) &&
+    al_truthy(xa_be_x64_leaf_in_p(
+      nparams,
+      sexp(
+        int64_t{1},
+        int64_t{3},
+        int64_t{4},
+        int64_t{5},
+        int64_t{6},
+        int64_t{7},
+        int64_t{8},
+        int64_t{9},
+        int64_t{11},
+        int64_t{12}
+      )
+    )) &&
     (al_equal(ret_ty, "i64") || al_equal(ret_ty, "int")) &&
     al_truthy(xa_be_leaf_zc_params_ok_p(params, nparams)) &&
     al_equal(al_string_downcase(al_str(xa_air_fn_name(al_head(hit)))), al_string_downcase(al_str(xa_ffi_exp_alien_fn(d)))))) {
@@ -5998,14 +6036,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
+/// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 // local
 [[nodiscard]] AlVal xa_be_x64_leaf_zc_fast_body(auto c_sym, auto rt_zc_sym, auto nparams) {
   if (nparams <= int64_t{6}) {
     return al_list(al_list(int64_t{0}, xa_be_leaf_fast_lbl(c_sym)), al_list(int64_t{7}, rt_zc_sym));
   } else {
     const auto fsz = [&]() -> AlVal {
-      if (nparams == int64_t{7}) {
+      if ((nparams == int64_t{7}) || (nparams == int64_t{8})) {
         return int64_t{64};
       } else if (nparams == int64_t{9}) {
         return int64_t{80};
@@ -6029,6 +6067,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{16}),
           sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0})
         );
+      } else if (nparams == int64_t{8}) {
+        return sexp(
+          sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{16}),
+          sexp(int64_t{2}, int64_t{10}, int64_t{5}, int64_t{24}),
+          sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+          sexp(int64_t{3}, int64_t{5}, int64_t{-8}, int64_t{10})
+        );
       } else if (nparams == int64_t{9}) {
         return sexp(
           sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{16}),
@@ -6037,6 +6082,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{10}),
           sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{32}),
           sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0})
+        );
+      } else if (nparams == int64_t{11}) {
+        return sexp(
+          sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{16}),
+          sexp(int64_t{2}, int64_t{10}, int64_t{5}, int64_t{24}),
+          sexp(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{0}),
+          sexp(int64_t{3}, int64_t{5}, int64_t{-40}, int64_t{10}),
+          sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{32}),
+          sexp(int64_t{2}, int64_t{10}, int64_t{5}, int64_t{40}),
+          sexp(int64_t{3}, int64_t{5}, int64_t{-32}, int64_t{0}),
+          sexp(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{10}),
+          sexp(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{48}),
+          sexp(int64_t{27}, int64_t{10}, int64_t{10}),
+          sexp(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+          sexp(int64_t{3}, int64_t{5}, int64_t{-8}, int64_t{10})
         );
       } else {
         return sexp(

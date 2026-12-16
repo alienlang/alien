@@ -2307,11 +2307,7 @@ def xa_air_m4b_tail_callees(stk, m):
 def xa_air_m4b_safe_tail_bi_p(nm: str, rt_m) -> bool:
     bi = xa_air_l_rt_builtin(nm)
     return al_or(
-        (
-            (lambda rtn: al_or(xa_be_x64_peep_rt_sv_p(rtn), lambda: al_bool((rtn in rt_m))))(nth(2, bi))
-            if pairp(bi)
-            else None
-        ),
+        (xa_air_ipa_svnm_x64_rt_ok_p(nth(2, bi), rt_m) if pairp(bi) else None),
         lambda: xa_set_has(
             nm,
             " cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref "

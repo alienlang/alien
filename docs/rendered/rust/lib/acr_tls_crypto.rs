@@ -357,51 +357,65 @@ pub mod acr_tls_crypto {
         }
     }
 
-    /// Expand up to 255 hash blocks as required by RFC 5869 (SHA-256 hl=32 or SHA-384 hl=48).
+    /// Expand up to 255 hash blocks as required by RFC 5869 (stack-only native path for SHA-256, CT strbuf for SHA-384).
     // local
     fn hkdf_expand_h(hl: i64, prk: String, info: String, length: i64) -> String {
         if (!((hl == 32) || (hl == 48))) {
             panic!("{}", "Invalid HKDF hash length");
         } else if ((length < 0) || (length > al_wrap((255 * hl)))) {
             panic!("{}", "Invalid HKDF output length");
+        } else if (hl == 32) {
+            bytes_hkdf_sha256_expand(prk, info, length)
         } else {
             hkdf_expand_loop(hl, hl, prk, info, length, 0, 1, "", strbuf_new(length))
         }
     }
 
-    /// Expand up to 255 SHA-256 blocks as required by RFC 5869.
+    /// Expand up to 255 SHA-256 blocks as required by RFC 5869 (stack-only native kernel).
     pub fn hkdf_expand_impl(prk: String, info: String, length: i64) -> String {
-        hkdf_expand_h(32, prk, info, length)
+        if ((length < 0) || (length > 8160)) {
+            panic!("{}", "Invalid HKDF output length");
+        } else {
+            bytes_hkdf_sha256_expand(prk, info, length)
+        }
     }
 
     /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding, with the hl-byte hash.
     pub fn hkdf_expand_label_h(hl: i64, secret: String, label: String, context: String, length: i64) -> String {
         if (!((hl == 32) || (hl == 48))) {
             panic!("{}", "Invalid HKDF hash length");
+        } else if ((label == "") ||
+            (label.len() > 249) ||
+            (context.len() > 255) ||
+            (length < 0) ||
+            (length > al_wrap((255 * hl)))) {
+            panic!("{}", "Invalid TLS HKDF label or length");
+        } else if (hl == 32) {
+            bytes_hkdf_sha256_expand_label(secret, label, context, length)
         } else {
             let tls_label = concat("tls13 ", label);
-            if ((label == "") ||
-                (tls_label.len() > 255) ||
-                (context.len() > 255) ||
-                (length < 0) ||
-                (length > al_wrap((255 * hl)))) {
-                panic!("{}", "Invalid TLS HKDF label or length");
-            } else {
-                let ib: Strbuf = strbuf_new(al_wrap((4 + al_wrap((tls_label.len() + context.len()))))); // !unique
-                let ib_2: Strbuf = strbuf_push_byte_bang(ib, ((length >> 8) & 255)); // !unique
-                let ib_3: Strbuf = strbuf_push_byte_bang(ib_2, (length & 255)); // !unique
-                let ib_4: Strbuf = strbuf_push_byte_bang(ib_3, tls_label.len()); // !unique
-                let ib_5: Strbuf = strbuf_push_str_bang(ib_4, tls_label); // !unique
-                let ib_6: Strbuf = strbuf_push_byte_bang(ib_5, context.len()); // !unique
-                let ib_7: Strbuf = strbuf_push_str_bang(ib_6, context); // !unique
-                hkdf_expand_h(hl, secret, strbuf_to_str(ib_7), length)
-            }
+            let ib: Strbuf = strbuf_new(al_wrap((4 + al_wrap((tls_label.len() + context.len()))))); // !unique
+            let ib_2: Strbuf = strbuf_push_byte_bang(ib, ((length >> 8) & 255)); // !unique
+            let ib_3: Strbuf = strbuf_push_byte_bang(ib_2, (length & 255)); // !unique
+            let ib_4: Strbuf = strbuf_push_byte_bang(ib_3, tls_label.len()); // !unique
+            let ib_5: Strbuf = strbuf_push_str_bang(ib_4, tls_label); // !unique
+            let ib_6: Strbuf = strbuf_push_byte_bang(ib_5, context.len()); // !unique
+            let ib_7: Strbuf = strbuf_push_str_bang(ib_6, context); // !unique
+            hkdf_expand_h(hl, secret, strbuf_to_str(ib_7), length)
         }
     }
 
-    /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256).
+    /// Apply the TLS 1.3 namespace using the bounded HkdfLabel encoding (SHA-256, zero intermediate allocs).
     pub fn hkdf_expand_label_impl(secret: String, label: String, context: String, length: i64) -> String {
-        hkdf_expand_label_h(32, secret, label, context, length)
+        if ((label == "") ||
+            (label.len() > 249) ||
+            (context.len() > 255) ||
+            (length < 0) ||
+            (length > 8160)) {
+            panic!("{}", "Invalid TLS HKDF label or length");
+        } else {
+            bytes_hkdf_sha256_expand_label(secret, label, context, length)
+        }
     }
 
     /// Derive-Secret(secret, label, messages) for the hl-byte hash.

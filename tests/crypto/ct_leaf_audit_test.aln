@@ -65,6 +65,8 @@
        "         (o3 (bytes-chacha20-poly1305-open k2 n \"aad\" c3))\n"
        "         (cc (cat (bytes-chacha20-block k2 1 n) (bytes-chacha20-xor k2 1 n \"hello world\")))\n"
        "         (e (cat (bytes-aes128-ecb-block k k) (bytes-aes256-ecb-block k2 k) (bytes-aes128-ecb-decrypt-block k k) (bytes-aes256-ecb-decrypt-block k2 k) (bytes-aes128-cbc-mac k k k) (bytes-aes128-ctr32be k k \"hello\")))\n"
+       "         (hs1 (secret-slot-from-bytes k)) (hs2 (secret-slot-from-bytes k2))\n"
+       "         (es (cat (secret-slot-aes128-ecb hs1 k) (secret-slot-aes256-ecb hs2 k) (secret-slot-aead-seal 1 hs1 n \"a\" \"hi\") (secret-slot-aead-seal 2 hs2 n \"a\" \"hi\")))\n"
        "         (h (cat (bytes-sha512 \"x\") (bytes-sha384 \"y\") (bytes-sha1 \"z\")))\n"
        "         (st (cat k2 k2 k2 k2 k2 k2 (sub k2 0 8)))\n"
        "         (kk (cat (bytes-keccak-f1600 st) (bytes-keccak-f1600-4x (cat st st st st))))\n"
@@ -72,13 +74,13 @@
        "         (w (i64-vec-pqmul (i64-vec-make 256 0) (i64-vec-make 256 1) (i64-vec-make 256 2) 4))\n"
        "         (ecc (i64-vec-ecc (i64-vec-make 4 0) \"\" 0 0))\n"
        "         (me (bytes-modexp-ct \"a\" \"b\" \"c\")))\n"
-       "    (fx+ (len ecc) (len (cat c1 c2 c3 cc e h kk me (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
+       "    (fx+ (len ecc) (len (cat c1 c2 c3 cc e es h kk me (if (null o1) \"\" o1) (if (null o2) \"\" o2) (if (null o3) \"\" o3))))))\n"))
 
 ;; Every hand-emitted crypto leaf symbol of the x86-64 fixture.
 (def- x64-leaves () -> (list str)
-  (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
+  (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw" "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
         "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
-        "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
+        "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_aes128_gcm_fast_hw" "rt_aead_aes256_gcm_fast_hw"
         "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
         "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
         "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
@@ -92,7 +94,7 @@
 
 ;; Every hand-emitted crypto leaf symbol of the AArch64 fixture.
 (def- a64-leaves () -> (list str)
-  (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
+  (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw" "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw"
         "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
         "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
         "rt_aead_chacha20_avx2" "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_pqc_hw_probe" "rt_keccak1x_hw"
@@ -362,7 +364,23 @@
           "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_chacha20_hp_mask")
     (list "x64 cc20-hp-mask fast shim forbidden r15 access rejected"
           "498907 c3"
-          "F" "TC-free shim must not read or write r15" "xa_lf_fast_alien_chacha20_hp_mask")))
+          "F" "TC-free shim must not read or write r15" "xa_lf_fast_alien_chacha20_hp_mask")
+    ;; Pre-expanded AES ECB/GCM ctx & HKDF-Expand-Label negative mutants on x86-64.
+    (list "x64 aes256_ecb_hw unzeroized xmm3 rejected"
+          "488b7708 f30f6f1e c3"
+          "F" "secret left in xmm3" "rt_aead_aes256_ecb_hw")
+    (list "x64 aes128_gcm_fast_hw secret jnz loop rejected"
+          "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4c09c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3"
+          "F" "verdict branch inside a loop" "rt_aead_aes128_gcm_fast_hw")
+    (list "x64 hkdf_expand_label 8-arg stack read past [8,24) rejected"
+          "488b442418 c3"
+          "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_hkdf_sha256_expand_label")
+    (list "x64 aes128_gcm_ctx_seal 11-arg stack read past [8,48) rejected"
+          "488b442430 c3"
+          "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_aes128_gcm_ctx_seal")
+    (list "x64 aes128_ecb_ctx_encrypt_block r15 read rejected"
+          "4c89f8 c3"
+          "F" "TC-free shim must not read or write r15" "xa_lf_fast_alien_aes128_ecb_ctx_encrypt_block")))
 
 ;; Synthetic AArch64 machine-code cases (label hex expect-pass needle [leaf policy]).
 (def- a64-cases () -> (list (list str))
@@ -525,7 +543,20 @@
           "F" "stack access outside the allocated frame" "xa_lf_fast_alien_chacha20_block")
     (list "a64 cc20-xor fast shim stack-arg OOB [sp+8] rejected"
           "e10740f9 c0035fd6"
-          "F" "stack access outside the allocated frame" "xa_lf_fast_alien_chacha20_xor")))
+          "F" "stack access outside the allocated frame" "xa_lf_fast_alien_chacha20_xor")
+    ;; Pre-expanded AES ECB/GCM ctx & HKDF-Expand-Label negative mutants on AArch64.
+    (list "a64 aes256_ecb_hw secret left in x14 rejected"
+          "0b0040f9 6e0140f9 c0035fd6"
+          "F" "secret left in x14" "rt_aead_aes256_ecb_hw")
+    (list "a64 aes128_gcm_ctx_seal 11-arg stack read past [0,24) rejected"
+          "e10f40f9 c0035fd6"
+          "F" "stack access outside the allocated frame" "xa_lf_fast_alien_aes128_gcm_ctx_seal")
+    (list "a64 hkdf_expand_label 8-arg fast shim stack-arg read rejected"
+          "e10340f9 c0035fd6"
+          "F" "stack access outside the allocated frame" "xa_lf_fast_alien_hkdf_sha256_expand_label")
+    (list "a64 aes128_ecb_ctx_encrypt_block forbidden x28 write rejected"
+          "1c0080d2 c0035fd6"
+          "F" "TC-free shim must not read or write x28/x18" "xa_lf_fast_alien_aes128_ecb_ctx_encrypt_block")))
 
 ;; ChaCha20 HW leaf seal regressions on x86-64: GPR/flags wipe, EXACT1 return, outp-only store, 40B/56B ctx bounds.
 (def- x64-cc20-seal-cases () -> (list (list str))
@@ -631,20 +662,33 @@
          (r (run (list compiler "--jit-aln" src "--call" "run"))))
     (cons (chk (and (fx= (cdr r) 0) (str-has (car r) "ecc-fuel-ok")) (cat "ECC sandbox fuel: " (car r)) nil) 1)))
 
-;; All 33 C-ABI crypto shim symbols (plus the 2 AArch64 TC trampoline helpers when `a64-p`).
+;; Expand base C-ABI crypto export names into `(name xa_lf_fast_<name> xa_lf_slow_<name>)`.
+(def- expand-shim3 ((bases (list str)) (acc (list str))) -> (list str)
+  (if (null bases)
+    (reverse acc)
+    (let ((b (car bases)))
+      (expand-shim3 (cdr bases) (cons (cat "xa_lf_slow_" b) (cons (cat "xa_lf_fast_" b) (cons b acc)))))))
+
+;; All 114 C-ABI crypto shim symbols (38 exports x 3, plus the AArch64 TC trampoline helpers when `a64-p`).
 (def- cabi-shim-names ((a64-p bool)) -> (list str)
   (append
-    (list "alien_aes128_gcm_seal" "xa_lf_fast_alien_aes128_gcm_seal" "xa_lf_slow_alien_aes128_gcm_seal"
-          "alien_aes128_gcm_open" "xa_lf_fast_alien_aes128_gcm_open" "xa_lf_slow_alien_aes128_gcm_open"
-          "alien_aes256_gcm_seal" "xa_lf_fast_alien_aes256_gcm_seal" "xa_lf_slow_alien_aes256_gcm_seal"
-          "alien_aes256_gcm_open" "xa_lf_fast_alien_aes256_gcm_open" "xa_lf_slow_alien_aes256_gcm_open"
-          "alien_chacha20_poly1305_seal" "xa_lf_fast_alien_chacha20_poly1305_seal" "xa_lf_slow_alien_chacha20_poly1305_seal"
-          "alien_chacha20_poly1305_open" "xa_lf_fast_alien_chacha20_poly1305_open" "xa_lf_slow_alien_chacha20_poly1305_open"
-          "alien_sha256" "xa_lf_fast_alien_sha256" "xa_lf_slow_alien_sha256"
-          "alien_hmac_sha256" "xa_lf_fast_alien_hmac_sha256" "xa_lf_slow_alien_hmac_sha256"
-          "alien_chacha20_block" "xa_lf_fast_alien_chacha20_block" "xa_lf_slow_alien_chacha20_block"
-          "alien_chacha20_hp_mask" "xa_lf_fast_alien_chacha20_hp_mask" "xa_lf_slow_alien_chacha20_hp_mask"
-          "alien_chacha20_xor" "xa_lf_fast_alien_chacha20_xor" "xa_lf_slow_alien_chacha20_xor")
+    (expand-shim3
+      (list "alien_aes128_gcm_seal" "alien_aes128_gcm_open" "alien_aes128_gcm_open_noclobb"
+            "alien_aes256_gcm_seal" "alien_aes256_gcm_open" "alien_aes256_gcm_open_noclobb"
+            "alien_chacha20_poly1305_seal" "alien_chacha20_poly1305_open" "alien_chacha20_poly1305_open_noclobb"
+            "alien_sha256" "alien_hmac_sha256" "alien_hmac_sha256_trunc"
+            "alien_aes128_ecb_block" "alien_aes256_ecb_block"
+            "alien_chacha20_block" "alien_chacha20_hp_mask" "alien_chacha20_xor"
+            "alien_aes128_ecb_ctx_init" "alien_aes128_ecb_ctx_encrypt_block"
+            "alien_aes128_ecb_ctx_hp_mask" "alien_aes128_ecb_ctx_wipe"
+            "alien_aes256_ecb_ctx_init" "alien_aes256_ecb_ctx_encrypt_block"
+            "alien_aes256_ecb_ctx_hp_mask" "alien_aes256_ecb_ctx_wipe"
+            "alien_aes128_gcm_ctx_init" "alien_aes128_gcm_ctx_seal"
+            "alien_aes128_gcm_ctx_open" "alien_aes128_gcm_ctx_open_noclobb" "alien_aes128_gcm_ctx_wipe"
+            "alien_aes256_gcm_ctx_init" "alien_aes256_gcm_ctx_seal"
+            "alien_aes256_gcm_ctx_open" "alien_aes256_gcm_ctx_open_noclobb" "alien_aes256_gcm_ctx_wipe"
+            "alien_hkdf_sha256_extract" "alien_hkdf_sha256_expand" "alien_hkdf_sha256_expand_label")
+      nil)
     (if a64-p
       (list "__xa_a64_tramp_entry" "__xa_a64_tramp_exit" "__xa_a64_tramp_catch_f" "__xa_a64_tramp_catch_r"
             "__xa_a64_tramp_tc_rest")
@@ -989,19 +1033,32 @@
                       (r (run (list ivf "--ct-leaf" p5 "--leaf" "xa_lf_slow_alien_aes128_gcm_open"))))
                  (chk (and (fx= (cdr r) 1) (str-has (car r) "conditional branch on secret verdict"))
                    (cat "S9 slow open verdict branch rejected: " (car r)) f3))))
+         ;; Codex B-H3: fast HKDF shim storing `rsp` (`48 89 65 c0`, frame-aliasing pointer) into its packed 64B ctx
+         ;; before `call rt_zc_hkdf_sha256_expand_label_raw` must be rejected by `xcl-shim-step-call`.
+         (fh (find-elf-sym src shoff shnum shstr-off "xa_lf_fast_alien_hkdf_sha256_expand_label"))
+         (hpat (cat (bytes-byte 72) (bytes-byte 137) (bytes-byte 125) (bytes-byte 192)))
+         (hpos (if (fx>= (car fh) 0) (string-find (sub src (car fh) (fx+ (car fh) (cdr fh))) hpat 0) -1))
+         (f4b (if (fx< hpos 0) (cons "hkdf-frame-alias setup failed" f4)
+                (let* ((p5b (cat dir "/cabi_gs_hkdf_alias.o"))
+                       (atp (fx+ (car fh) hpos))
+                       (pat (cat (bytes-byte 72) (bytes-byte 137) (bytes-byte 101) (bytes-byte 192)))
+                       (_w (write-file p5b (cat (sub src 0 atp) pat (sub src (fx+ atp 4) (len src)))))
+                       (r (run (list ivf "--ct-leaf" p5b "--leaf" "xa_lf_fast_alien_hkdf_sha256_expand_label"))))
+                  (chk (and (fx= (cdr r) 1) (str-has (car r) "frame-aliasing"))
+                    (cat "B-H3 frame-aliasing ctx pointer passed to rt_zc_* rejected: " (car r)) f4))))
          ;; AArch64 slow shim calling fake empty `ret` `__xa_a64_tramp_tc_rest` rejected transitively via `__xa_a64_tramp_exit`
          (asrc (read-file (cat dir "/cabi_a64.o")))
          (asho (bytes-u64-at asrc 40)) (ashn (bytes-u16-at asrc 60)) (ashi (bytes-u16-at asrc 62))
          (ashs (bytes-u64-at asrc (fx+ (fx+ asho (fx* ashi 64)) 24)))
          (th (find-elf-sym asrc asho ashn ashs "__xa_a64_tramp_tc_rest"))
-         (f5 (if (or (fx< (car th) 0) (fx< (cdr th) 4)) (cons "a64 tc-rest setup failed" f4)
+         (f5 (if (or (fx< (car th) 0) (fx< (cdr th) 4)) (cons "a64 tc-rest setup failed" f4b)
                (let* ((p6 (cat dir "/cabi_a64_fakerest.o"))
                       (retw (cat (bytes-byte 192) (bytes-byte 3) (bytes-byte 95) (bytes-byte 214)))
                       (_w (write-file p6 (cat (sub asrc 0 (car th)) retw (sub asrc (fx+ (car th) 4) (len asrc)))))
                       (r (run (list ivf "--ct-leaf" p6 "--leaf" "xa_lf_slow_alien_sha256"))))
                  (chk (and (fx= (cdr r) 1) (str-has (car r) "nested helper of __xa_a64_tramp_exit failed verification"))
-                   (cat "S10 fake ret __xa_a64_tramp_tc_rest rejected transitively via slow shim audit: " (car r)) f4)))))
-    (cons f5 6)))
+                   (cat "S10 fake ret __xa_a64_tramp_tc_rest rejected transitively via slow shim audit: " (car r)) f4b)))))
+    (cons f5 7)))
 
 ;; Run every group inside a private temporary directory: (pair fails count).
 (def- run-all ((repo str) (alien str) (ivf str) (compiler str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)

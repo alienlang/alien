@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 67 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -536,13 +536,35 @@ pub fn xa_air_m4b_tmpl_data_ins(lut: Val, s: Val, i: Val, j: Val, dict_2: Val, l
     }
 }
 
+/// Emit consecutive 8-byte little-endian signed i64 words from raw byte string `b[p..n)` as `(46 v)` data items.
+// local
+fn xa_air_m4b_tmpl_emit_qs(b: Val, p: Val, n: Val, mod_: Val) -> Val {
+    if (p >= n) {
+        mod_
+    } else {
+        let lo = (al_at(b, p) + (256 * (al_at(b, al_wrap((p + 1))) + (256 * (al_at(b, al_wrap((p + 2))) + (256 * al_at(b, al_wrap((p + 3)))))))));
+        let b7 = al_at(b, al_wrap((p + 7)));
+        let hi = (al_at(b, al_wrap((p + 4))) + (256 * (al_at(b, al_wrap((p + 5))) + (256 * (al_at(b, al_wrap((p + 6))) + (256 * (if (b7 >= 128) { al_wrap((b7 - 256)) } else { b7 })))))));
+        xa_air_m4b_tmpl_emit_qs(b, al_wrap((p + 8)), n, xa_cmod_emit_data(vec![46, (lo + (hi * 4294967296))], mod_))
+    }
+}
+
 /// Append a record's static data items to the module in order, as the live compile does. Returns (i . mod).
 pub fn xa_air_m4b_tmpl_data(lut: Val, s: Val, i: Val, end: Val, dict_2: Val, labels: Val, mod_: Val) -> Val {
     if ((i >= end) || (!(al_at(s, i) == 46))) {
         cons(i, mod_)
     } else {
         let j = xa_air_m4b_tmpl_tok_end(s, i, end);
-        xa_air_m4b_tmpl_data(lut, s, al_wrap((j + 1)), end, dict_2, labels, xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(lut, s, i, j, dict_2, labels), mod_))
+        if ((al_wrap((i + 1)) < j) && (al_at(s, al_wrap((i + 1))) == 81)) {
+            let b = xa_air_m4b_tmpl_bytes(lut, s, al_wrap((i + 2)), j);
+            if (!((b.len() & 7) == 0)) {
+                xa_air_m4b_tmpl_corrupt()
+            } else {
+                xa_air_m4b_tmpl_data(lut, s, al_wrap((j + 1)), end, dict_2, labels, xa_air_m4b_tmpl_emit_qs(b, 0, b.len(), mod_))
+            }
+        } else {
+            xa_air_m4b_tmpl_data(lut, s, al_wrap((j + 1)), end, dict_2, labels, xa_cmod_emit_data(xa_air_m4b_tmpl_data_ins(lut, s, i, j, dict_2, labels), mod_))
+        }
     }
 }
 

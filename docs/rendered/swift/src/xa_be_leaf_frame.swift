@@ -3570,26 +3570,23 @@ func xaBeX64LeafEpiPopsP(_ code: Any?, _ p: Any?, _ pushes: Any?, _ alloc: Any?)
 
 /// Map boxed `!ffi` zero-copy crypto runtime label `rtn` (with exact arity `n`) to its `no-tc` kernel label, or nil.
 func xaBeLeafZcRtTarget(_ rtn: Any?, _ n: Any?) -> Any? {
-    let hit = assoc(
-        rtn,
-        [
-            ("rt_ffi_zc_sha256", (4, "rt_zc_sha256_raw")),
-            ("rt_ffi_zc_hmac_sha256", (6, "rt_zc_hmac_sha256_raw")),
-            ("rt_ffi_zc_chacha20_hp_mask", (6, "rt_zc_chacha20_hp_mask_raw")),
-            ("rt_ffi_zc_chacha20_block", (7, "rt_zc_chacha20_block_raw")),
-            ("rt_ffi_zc_chacha20_xor", (9, "rt_zc_chacha20_xor_raw")),
-            ("rt_ffi_zc_aes128_gcm_seal", (12, "rt_zc_aes128_gcm_seal_ctx")),
-            ("rt_ffi_zc_aes128_gcm_open", (12, "rt_zc_aes128_gcm_open_ctx")),
-            ("rt_ffi_zc_aes256_gcm_seal", (12, "rt_zc_aes256_gcm_seal_ctx")),
-            ("rt_ffi_zc_aes256_gcm_open", (12, "rt_zc_aes256_gcm_open_ctx")),
-            ("rt_ffi_zc_chacha20_poly1305_seal", (12, "rt_zc_chacha20_poly1305_seal_ctx")),
-            ("rt_ffi_zc_chacha20_poly1305_open", (12, "rt_zc_chacha20_poly1305_open_ctx"))
-        ]
-    )
-    if (pairp(hit) && hit.1.0 == n) {
-        return hit.1.1
-    } else {
+    if (!stringp(rtn) || Int64(rtn.count) < 16 || !((stringEqAt(rtn, 0, "rt_ffi_zc_")) != nil)) {
         return nil
+    } else {
+        let stem = sub(rtn, 10, Int64(rtn.count))
+        let c = xaKvCode(
+            stem,
+            " sha256:4 hmac_sha256:6 hmac_sha256_trunc:6 aes128_ecb_block:6 aes256_ecb_block:6 chacha20_hp_mask:6 chacha20_block:7 chacha20_xor:9 hkdf_sha256_extract:6 hkdf_sha256_expand:6 hkdf_sha256_expand_label:8 aes128_gcm_seal:< aes128_gcm_open:< aes128_gcm_open_noclobb:< aes256_gcm_seal:< aes256_gcm_open:< aes256_gcm_open_noclobb:< chacha20_poly1305_seal:< chacha20_poly1305_open:< chacha20_poly1305_open_noclobb:< aes128_gcm_ctx_seal:; aes128_gcm_ctx_open:; aes128_gcm_ctx_open_noclobb:; aes256_gcm_ctx_seal:; aes256_gcm_ctx_open:; aes256_gcm_ctx_open_noclobb:; aes128_ecb_ctx_init:3 aes128_ecb_ctx_encrypt_block:5 aes128_ecb_ctx_hp_mask:5 aes128_ecb_ctx_wipe:1 aes256_ecb_ctx_init:3 aes256_ecb_ctx_encrypt_block:5 aes256_ecb_ctx_hp_mask:5 aes256_ecb_ctx_wipe:1 aes128_gcm_ctx_init:3 aes128_gcm_ctx_wipe:1 aes256_gcm_ctx_init:3 aes256_gcm_ctx_wipe:1 "
+        )
+        if (c == 0 || !((c - 48) == n)) {
+            return nil
+        } else if (n == 11 || n == 12) {
+            return "rt_zc_" + stem + "_ctx"
+        } else if (n == 1 || n == 3 || n == 5) {
+            return "rt_zc_" + stem
+        } else {
+            return "rt_zc_" + stem + "_raw"
+        }
     }
 }
 
@@ -3606,7 +3603,7 @@ private func xaBeLeafZcPairsOkP(_ params: Any?) -> Any? {
     }
 }
 
-/// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/12 pairs, or 7/9 with counter).
+/// True when `params` matches the exact zero-copy C-ABI parameter layout for `nparams` (4/6/8/12 pairs, 1/3/5/11 ctx+pairs, or 7/9 counter).
 private func xaBeLeafZcParamsOkP(_ params: Any?, _ nparams: Any?) -> Any? {
     if (nparams == 7 || nparams == 9) {
         return (pairp(params) &&
@@ -3616,6 +3613,8 @@ private func xaBeLeafZcParamsOkP(_ params: Any?, _ nparams: Any?) -> Any? {
             xaBeX64ParamFty(cadr(params)) == "i64" &&
             xaBeX64ParamFty(nth(2, params)) == "i64" &&
             xaBeLeafZcPairsOkP(cddr(params).1) != nil)
+    } else if (nparams & 1) == 1 {
+        return (pairp(params) && xaBeX64ParamFty(params.0) == "c-ptr" && xaBeLeafZcPairsOkP(params.1) != nil)
     } else {
         return xaBeLeafZcPairsOkP(params)
     }
@@ -3859,7 +3858,7 @@ func xaBeLeafZcCryptoMatch(_ d: Any?, _ flbl: Any?, _ idx: Any?) -> Any? {
     let nparams = xaListLen(params)
     let retTy = String(xaFfiExpRet(d))
     if !(pairp(hit) &&
-        (nparams == 4 || nparams == 6 || nparams == 7 || nparams == 9 || nparams == 12) &&
+        (xaBeX64LeafInP(nparams, [1, 3, 4, 5, 6, 7, 8, 9, 11, 12])) != nil &&
         (retTy == "i64" || retTy == "int") &&
         (xaBeLeafZcParamsOkP(params, nparams)) != nil &&
         stringDowncase(String(xaAirFnName(hit.0))) == stringDowncase(String(xaFfiExpAlienFn(d)))) {
@@ -3878,13 +3877,13 @@ func xaBeLeafZcCryptoMatch(_ d: Any?, _ flbl: Any?, _ idx: Any?) -> Any? {
     }
 }
 
-/// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7 (64B), 9 (80B), 12 (96B).
+/// Build SysV x86-64 `xa_lf_fast_<c-sym>` MIR: tail jump (<= 6 args) or framed stack packer for 7/8 (64B), 9 (80B), 11/12 (96B).
 private func xaBeX64LeafZcFastBody(_ cSym: Any?, _ rtZcSym: Any?, _ nparams: Any?) -> Any? {
     if nparams <= 6 {
         return [[0, xaBeLeafFastLbl(cSym)], [7, rtZcSym]]
     } else {
         let fsz = ({
-            if nparams == 7 {
+            if (nparams == 7 || nparams == 8) {
                 return 64
             } else if nparams == 9 {
                 return 80
@@ -3905,8 +3904,25 @@ private func xaBeX64LeafZcFastBody(_ cSym: Any?, _ rtZcSym: Any?, _ nparams: Any
         let packStk = ({
             if nparams == 7 {
                 return [[2, 0, 5, 16], [3, 5, -16, 0]]
+            } else if nparams == 8 {
+                return [[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -16, 0], [3, 5, -8, 10]]
             } else if nparams == 9 {
                 return [[2, 0, 5, 16], [2, 10, 5, 24], [3, 5, -32, 0], [3, 5, -24, 10], [2, 0, 5, 32], [3, 5, -16, 0]]
+            } else if nparams == 11 {
+                return [
+                    [2, 0, 5, 16],
+                    [2, 10, 5, 24],
+                    [3, 5, -48, 0],
+                    [3, 5, -40, 10],
+                    [2, 0, 5, 32],
+                    [2, 10, 5, 40],
+                    [3, 5, -32, 0],
+                    [3, 5, -24, 10],
+                    [2, 0, 5, 48],
+                    [27, 10, 10],
+                    [3, 5, -16, 0],
+                    [3, 5, -8, 10]
+                ]
             } else {
                 return [
                     [2, 0, 5, 16],

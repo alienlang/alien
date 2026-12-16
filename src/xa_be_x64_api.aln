@@ -1165,9 +1165,12 @@
 ;; True for the AIR-L ops that may sit between the fused load and its combine: register-only and unable to trap,
 ;; store or call, so delaying the load past them changes nothing.
 (def- xa-be-x64-rmw-pure-p (ins)
-  (xa-air-rt-in-list-p (str (xa-air-inst-op ins))
-    '("l.add" "l.sub" "l.mul" "l.and" "l.or" "l.xor" "l.shl" "l.shr" "l.sar" "l.not" "l.neg" "l.ctz" "l.clz"
-      "l.popcnt" "l.eq" "l.ne" "l.lt" "l.le" "l.gt" "l.ge" "l.ult" "l.ule" "l.ugt" "l.uge" "l.zext" "l.sext" "l.trunc")))
+  (let ((op (str (xa-air-inst-op ins))))
+    (or (equal op "l.add") (equal op "l.sub") (equal op "l.mul") (equal op "l.and") (equal op "l.or") (equal op "l.xor")
+        (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.not") (equal op "l.neg") (equal op "l.ctz")
+        (equal op "l.clz") (equal op "l.popcnt") (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
+        (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")
+        (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc"))))
 
 ;; Index of the combine using w within the next `fuel` instructions after i (all pure until then), or -1.
 (def- xa-be-x64-rmw-find-op (insts k n w fuel)

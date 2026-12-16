@@ -2690,14 +2690,7 @@ fn xa_air_m4b_tail_callees(stk: Val, m: Val) -> Val {
 fn xa_air_m4b_safe_tail_bi_p(nm: String, rt_m: Val) -> bool {
     let bi = xa_air_l_rt_builtin(nm);
     al_or(
-        if pairp(bi) {
-            {
-                let rtn = nth(2, bi);
-                al_or(xa_be_x64_peep_rt_sv_p(rtn), || rt_m.contains_key(rtn))
-            }
-        } else {
-            None
-        },
+        (if pairp(bi) { xa_air_ipa_svnm_x64_rt_ok_p(nth(2, bi), rt_m) } else { None }),
         || xa_set_has(
             nm,
             " cons car cdr list vec null not eq equal error + - * / mod = < > <= >= fx+ fx- fx* fx/ fxmod fx= fx< fx> fx<= fx>= f64 f64+ f64- f64* f64/ f64= f64< f64> f64<= f64>= f64p pairp symbolp stringp numberp vecp int str sym sub cat len at put get has nth reverse string-join string-append string-ref char-code-at vec-ref vec-len vec-set i64-vec-ref i32-vec-ref u8-vec-ref f64-vec-ref f32-vec-ref "

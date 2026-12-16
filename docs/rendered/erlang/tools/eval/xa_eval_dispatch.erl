@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 22 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 24 fns, 0 structs | 7 effectful]
 % effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 -module(alien_mod).
--export([xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_unwrap_guard_mv/1, xae_dispatch_leaf/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_strip_trailing_nl/1, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1]).
+-export([xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_unwrap_guard_mv/1, xae_dispatch_leaf/3, xae_dispatch_builtin/3, xae_lazy_pure_bi_p/1, xae_lazy_ffi_bi_p/1, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_strip_trailing_nl/1, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1]).
 
 %% Finish pure dispatch with scalar floats, persistent vectors, aliases, and foreign-operation diagnostics.
 % local
@@ -61,7 +61,7 @@ xae_dispatch_pure_tail(Bname, ArgVals, Genv) ->
         0;
         'ffi-ptr-null?' -> P = xae_expect_int(xae_arity1(ArgVals, "ffi-ptr-null?"), "ffi-ptr-null?"),
         (P == 0);
-        AlCase_2 when AlCase_2 =:= 'ffi-ptr-add'; AlCase_2 =:= 'ffi-read-bytes'; AlCase_2 =:= 'ffi-write-bytes'; AlCase_2 =:= 'ffi-read-str'; AlCase_2 =:= 'ffi-read-cstr'; AlCase_2 =:= 'ffi-read-i64'; AlCase_2 =:= 'ffi-read-i64-fx'; AlCase_2 =:= 'ffi-write-i64'; AlCase_2 =:= 'ffi-read-i32'; AlCase_2 =:= 'ffi-read-u32'; AlCase_2 =:= 'ffi-write-i32'; AlCase_2 =:= 'ffi-read-f64'; AlCase_2 =:= 'ffi-write-f64'; AlCase_2 =:= 'ffi-read-f32'; AlCase_2 =:= 'ffi-write-f32'; AlCase_2 =:= 'ffi-read-u32-be'; AlCase_2 =:= 'ffi-write-u32-be'; AlCase_2 =:= 'ffi-read-u64-be'; AlCase_2 =:= 'ffi-write-u64-be'; AlCase_2 =:= 'ffi-find-json-special'; AlCase_2 =:= 'ffi-skip-json-ws'; AlCase_2 =:= 'ffi-read-u8'; AlCase_2 =:= 'ffi-write-u8'; AlCase_2 =:= 'ffi-memcpy'; AlCase_2 =:= 'ffi-memset'; AlCase_2 =:= 'ffi-span-eq'; AlCase_2 =:= 'ffi-memeq'; AlCase_2 =:= 'ffi-copy-at'; AlCase_2 =:= 'ffi-scan-copy-json-str'; AlCase_2 =:= 'ffi-parse-i64-to'; AlCase_2 =:= 'ffi-parse-f64-to'; AlCase_2 =:= 'ffi-read-leb128-to'; AlCase_2 =:= 'ffi-read-zigzag-to'; AlCase_2 =:= 'ffi-read-zigzag-array'; AlCase_2 =:= 'ffi-write-leb128'; AlCase_2 =:= 'ffi-write-zigzag'; AlCase_2 =:= 'ffi-write-zigzag-from'; AlCase_2 =:= 'ffi-write-zigzag-array'; AlCase_2 =:= 'ffi-write-i64-dec'; AlCase_2 =:= 'ffi-read-f64-vec'; AlCase_2 =:= 'ffi-read-f64-vec-into!'; AlCase_2 =:= 'ffi-write-f64-vec'; AlCase_2 =:= 'ffi-read-i64-vec'; AlCase_2 =:= 'ffi-write-i64-vec'; AlCase_2 =:= 'ffi-read-i32-vec'; AlCase_2 =:= 'ffi-read-i32-vec-into!'; AlCase_2 =:= 'ffi-write-i32-vec'; AlCase_2 =:= 'ffi-read-bytes-into!'; AlCase_2 =:= 'ffi-crc32'; AlCase_2 =:= 'ffi-crc32c'; AlCase_2 =:= 'ffi-xxh64'; AlCase_2 =:= 'ffi-find-byte'; AlCase_2 =:= 'ffi-f64-dot-ptr'; AlCase_2 =:= 'ffi-f64-dot-norm-ptr'; AlCase_2 =:= 'ffi-alloc-buf'; AlCase_2 =:= 'ffi-free-buf'; AlCase_2 =:= 'ffi-state-get'; AlCase_2 =:= 'ffi-state-set'; AlCase_2 =:= 'ffi-secret-alloc'; AlCase_2 =:= 'ffi-zeroize!'; AlCase_2 =:= 'secret-slot-from-ffi'; AlCase_2 =:= 'ffi-aes128-gcm-seal'; AlCase_2 =:= 'ffi-aes128-gcm-open'; AlCase_2 =:= 'ffi-aes256-gcm-seal'; AlCase_2 =:= 'ffi-aes256-gcm-open'; AlCase_2 =:= 'ffi-chacha20-poly1305-seal'; AlCase_2 =:= 'ffi-chacha20-poly1305-open'; AlCase_2 =:= 'ffi-sha256'; AlCase_2 =:= 'ffi-hmac-sha256'; AlCase_2 =:= 'ffi-chacha20-block'; AlCase_2 =:= 'ffi-chacha20-hp-mask'; AlCase_2 =:= 'ffi-chacha20-xor' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
+        AlCase_2 when AlCase_2 =:= 'ffi-ptr-add'; AlCase_2 =:= 'ffi-read-bytes'; AlCase_2 =:= 'ffi-write-bytes'; AlCase_2 =:= 'ffi-read-str'; AlCase_2 =:= 'ffi-read-cstr'; AlCase_2 =:= 'ffi-read-i64'; AlCase_2 =:= 'ffi-read-i64-fx'; AlCase_2 =:= 'ffi-write-i64'; AlCase_2 =:= 'ffi-read-i32'; AlCase_2 =:= 'ffi-read-u32'; AlCase_2 =:= 'ffi-write-i32'; AlCase_2 =:= 'ffi-read-f64'; AlCase_2 =:= 'ffi-write-f64'; AlCase_2 =:= 'ffi-read-f32'; AlCase_2 =:= 'ffi-write-f32'; AlCase_2 =:= 'ffi-read-u32-be'; AlCase_2 =:= 'ffi-write-u32-be'; AlCase_2 =:= 'ffi-read-u64-be'; AlCase_2 =:= 'ffi-write-u64-be'; AlCase_2 =:= 'ffi-find-json-special'; AlCase_2 =:= 'ffi-skip-json-ws'; AlCase_2 =:= 'ffi-read-u8'; AlCase_2 =:= 'ffi-write-u8'; AlCase_2 =:= 'ffi-memcpy'; AlCase_2 =:= 'ffi-memset'; AlCase_2 =:= 'ffi-span-eq'; AlCase_2 =:= 'ffi-memeq'; AlCase_2 =:= 'ffi-copy-at'; AlCase_2 =:= 'ffi-scan-copy-json-str'; AlCase_2 =:= 'ffi-parse-i64-to'; AlCase_2 =:= 'ffi-parse-f64-to'; AlCase_2 =:= 'ffi-read-leb128-to'; AlCase_2 =:= 'ffi-read-zigzag-to'; AlCase_2 =:= 'ffi-read-zigzag-array'; AlCase_2 =:= 'ffi-write-leb128'; AlCase_2 =:= 'ffi-write-zigzag'; AlCase_2 =:= 'ffi-write-zigzag-from'; AlCase_2 =:= 'ffi-write-zigzag-array'; AlCase_2 =:= 'ffi-write-i64-dec'; AlCase_2 =:= 'ffi-read-f64-vec'; AlCase_2 =:= 'ffi-read-f64-vec-into!'; AlCase_2 =:= 'ffi-write-f64-vec'; AlCase_2 =:= 'ffi-read-i64-vec'; AlCase_2 =:= 'ffi-write-i64-vec'; AlCase_2 =:= 'ffi-read-i32-vec'; AlCase_2 =:= 'ffi-read-i32-vec-into!'; AlCase_2 =:= 'ffi-write-i32-vec'; AlCase_2 =:= 'ffi-read-bytes-into!'; AlCase_2 =:= 'ffi-crc32'; AlCase_2 =:= 'ffi-crc32c'; AlCase_2 =:= 'ffi-xxh64'; AlCase_2 =:= 'ffi-find-byte'; AlCase_2 =:= 'ffi-f64-dot-ptr'; AlCase_2 =:= 'ffi-f64-dot-norm-ptr'; AlCase_2 =:= 'ffi-alloc-buf'; AlCase_2 =:= 'ffi-free-buf'; AlCase_2 =:= 'ffi-state-get'; AlCase_2 =:= 'ffi-state-set'; AlCase_2 =:= 'ffi-secret-alloc'; AlCase_2 =:= 'ffi-zeroize!'; AlCase_2 =:= 'secret-slot-from-ffi'; AlCase_2 =:= 'ffi-aes128-gcm-seal'; AlCase_2 =:= 'ffi-aes128-gcm-open'; AlCase_2 =:= 'ffi-aes128-gcm-open-noclobb'; AlCase_2 =:= 'ffi-aes256-gcm-seal'; AlCase_2 =:= 'ffi-aes256-gcm-open'; AlCase_2 =:= 'ffi-aes256-gcm-open-noclobb'; AlCase_2 =:= 'ffi-chacha20-poly1305-seal'; AlCase_2 =:= 'ffi-chacha20-poly1305-open'; AlCase_2 =:= 'ffi-chacha20-poly1305-open-noclobb'; AlCase_2 =:= 'ffi-sha256'; AlCase_2 =:= 'ffi-hmac-sha256'; AlCase_2 =:= 'ffi-hmac-sha256-trunc'; AlCase_2 =:= 'ffi-aes128-ecb-block'; AlCase_2 =:= 'ffi-aes256-ecb-block'; AlCase_2 =:= 'ffi-chacha20-block'; AlCase_2 =:= 'ffi-chacha20-hp-mask'; AlCase_2 =:= 'ffi-chacha20-xor'; AlCase_2 =:= 'ffi-aes128-ecb-ctx-init'; AlCase_2 =:= 'ffi-aes128-ecb-ctx-encrypt-block'; AlCase_2 =:= 'ffi-aes128-ecb-ctx-hp-mask'; AlCase_2 =:= 'ffi-aes128-ecb-ctx-wipe'; AlCase_2 =:= 'ffi-aes256-ecb-ctx-init'; AlCase_2 =:= 'ffi-aes256-ecb-ctx-encrypt-block'; AlCase_2 =:= 'ffi-aes256-ecb-ctx-hp-mask'; AlCase_2 =:= 'ffi-aes256-ecb-ctx-wipe'; AlCase_2 =:= 'ffi-aes128-gcm-ctx-init'; AlCase_2 =:= 'ffi-aes128-gcm-ctx-seal'; AlCase_2 =:= 'ffi-aes128-gcm-ctx-open'; AlCase_2 =:= 'ffi-aes128-gcm-ctx-open-noclobb'; AlCase_2 =:= 'ffi-aes128-gcm-ctx-wipe'; AlCase_2 =:= 'ffi-aes256-gcm-ctx-init'; AlCase_2 =:= 'ffi-aes256-gcm-ctx-seal'; AlCase_2 =:= 'ffi-aes256-gcm-ctx-open'; AlCase_2 =:= 'ffi-aes256-gcm-ctx-open-noclobb'; AlCase_2 =:= 'ffi-aes256-gcm-ctx-wipe'; AlCase_2 =:= 'ffi-hkdf-sha256-extract'; AlCase_2 =:= 'ffi-hkdf-sha256-expand'; AlCase_2 =:= 'ffi-hkdf-sha256-expand-label' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         AlCase_3 when AlCase_3 =:= 'sys-fd-read-ptr'; AlCase_3 =:= 'sys-fd-read-exact-ptr'; AlCase_3 =:= 'sys-fd-write-ptr'; AlCase_3 =:= 'sys-fd-read-bytes'; AlCase_3 =:= 'sys-fd-write-bytes' -> xae_raise(("IO error: cannot execute raw-fd I/O builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         _ -> xae_dispatch_word(Bname, ArgVals, Genv)
     end.
@@ -215,6 +215,18 @@ xae_dispatch_pure_1(Bname, ArgVals, Genv) ->
         'bytes-sha256-slice' -> xae_b_bytes_sha256_slice(ArgVals, Genv);
         'bytes-chacha20-block' -> xae_b_bytes_chacha20_block(ArgVals, Genv);
         'bytes-chacha20-xor' -> xae_b_bytes_chacha20_xor(ArgVals, Genv);
+        'bytes-hkdf-sha256-expand' -> xae_b_bytes_hkdf_sha256_expand(ArgVals, Genv);
+        'bytes-hkdf-sha256-expand-label' -> xae_b_bytes_hkdf_sha256_expand_label(ArgVals, Genv);
+        'secret-slot-from-bytes' -> xae_b_secret_slot_from_bytes(ArgVals, Genv);
+        'secret-slot-len' -> xae_b_secret_slot_len(ArgVals, Genv);
+        'secret-slot-live-p' -> xae_b_secret_slot_live_p(ArgVals, Genv);
+        'secret-slot-wipe!' -> xae_b_secret_slot_wipe(ArgVals, Genv);
+        'secret-slot-aes128-ecb' -> xae_b_secret_slot_aes128_ecb(ArgVals, Genv);
+        'secret-slot-aes256-ecb' -> xae_b_secret_slot_aes256_ecb(ArgVals, Genv);
+        'secret-slot-aes128-ecb-into' -> xae_b_secret_slot_aes128_ecb_into(ArgVals, Genv);
+        'secret-slot-aes256-ecb-into' -> xae_b_secret_slot_aes256_ecb_into(ArgVals, Genv);
+        'secret-slot-aes128-ecb-u64' -> xae_b_secret_slot_aes128_ecb_u64(ArgVals, Genv);
+        'secret-slot-aes128-hp-mask5' -> xae_b_secret_slot_aes128_hp_mask5(ArgVals, Genv);
         'char-code' -> xae_b_char_code(ArgVals, Genv);
         'string-to-symbol' -> xae_b_string_to_symbol(ArgVals, Genv);
         'symbol-to-string' -> xae_b_symbol_to_string(ArgVals, Genv);
@@ -381,7 +393,7 @@ end};
         'map-fold' -> xae_b_map_fold(ArgVals, Genv);
         force -> xae_b_force(ArgVals, Genv);
         AlCase_1 when AlCase_1 =:= 'strbuf-new'; AlCase_1 =:= 'strbuf-len'; AlCase_1 =:= 'strbuf-push-byte!'; AlCase_1 =:= 'strbuf-push-str!'; AlCase_1 =:= 'strbuf-push-slice!'; AlCase_1 =:= 'strbuf-push-i64!'; AlCase_1 =:= 'strbuf-push-backref!'; AlCase_1 =:= 'strbuf-to-str'; AlCase_1 =:= 'strbuf-clear!'; AlCase_1 =:= 'strbuf-push-u16!'; AlCase_1 =:= 'strbuf-push-u32!'; AlCase_1 =:= 'strbuf-push-u56!'; AlCase_1 =:= 'strbuf-push-u64!'; AlCase_1 =:= 'strbuf-push-f64!'; AlCase_1 =:= 'strbuf-push-f32!' -> xae_dispatch_strbuf(Bname, ArgVals, Genv);
-        AlCase_2 when AlCase_2 =:= 'read-file'; AlCase_2 =:= 'mmap-file'; AlCase_2 =:= 'write-file'; AlCase_2 =:= 'write-stdout'; AlCase_2 =:= 'append-file'; AlCase_2 =:= 'read-line'; AlCase_2 =:= 'bytes-write-file'; AlCase_2 =:= spawn; AlCase_2 =:= 'make-pid'; AlCase_2 =:= send; AlCase_2 =:= recv; AlCase_2 =:= 'recv-timeout'; AlCase_2 =:= monitor; AlCase_2 =:= 'node-listen'; AlCase_2 =:= 'node-connect'; AlCase_2 =:= 'sys-stat'; AlCase_2 =:= 'sys-lstat'; AlCase_2 =:= 'sys-readlink'; AlCase_2 =:= 'sys-getcwd'; AlCase_2 =:= 'sys-mkdir'; AlCase_2 =:= 'sys-rename'; AlCase_2 =:= 'sys-unlink'; AlCase_2 =:= 'sys-readdir'; AlCase_2 =:= 'sys-exec'; AlCase_2 =:= 'proc-spawn'; AlCase_2 =:= 'proc-write'; AlCase_2 =:= 'proc-read-line'; AlCase_2 =:= 'proc-wait'; AlCase_2 =:= f64; AlCase_2 =:= 'f64->int'; AlCase_2 =:= int; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= 'f64->str'; AlCase_2 =:= f64sqrt; AlCase_2 =:= 'f64-floor'; AlCase_2 =:= 'f64-ceil'; AlCase_2 =:= 'f64-trunc'; AlCase_2 =:= 'f64-fma'; AlCase_2 =:= 'f32-fma'; AlCase_2 =:= 'f16-bits->f32'; AlCase_2 =:= 'f32->f16-bits'; AlCase_2 =:= 'f64-vec-from-list'; AlCase_2 =:= 'f64-vec-dot'; AlCase_2 =:= 'f64-vec-add'; AlCase_2 =:= 'f64-vec-mul'; AlCase_2 =:= 'f64-vec-scale'; AlCase_2 =:= 'f64-vec-axpy'; AlCase_2 =:= 'i64-vec-make'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-make'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-dot'; AlCase_2 =:= 'f32-vec-add'; AlCase_2 =:= 'f32-vec-scale'; AlCase_2 =:= 'i32-vec-make'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'i32-vec-simd-batch'; AlCase_2 =:= 'i32-vec-cms3-add'; AlCase_2 =:= 'i32-vec-cms3-sum'; AlCase_2 =:= 'u8-vec-make'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'bytes-byte'; AlCase_2 =:= 'bytes-u32'; AlCase_2 =:= 'bytes-u64'; AlCase_2 =:= 'bytes-concat'; AlCase_2 =:= 'bytes-patch-u32'; AlCase_2 =:= 'bytes-u32-at'; AlCase_2 =:= 'bytes-u64-at'; AlCase_2 =:= 'bytes-i64-at'; AlCase_2 =:= 'bytes-xxh32'; AlCase_2 =:= 'bytes-xxh64'; AlCase_2 =:= 'bytes-xxh64-low'; AlCase_2 =:= 'f64-vec-make'; AlCase_2 =:= 'vec-make'; AlCase_2 =:= 'f64->bits'; AlCase_2 =:= 'bits->f64'; AlCase_2 =:= 'i64-popcnt'; AlCase_2 =:= 'i64-ctz'; AlCase_2 =:= 'i64-clz'; AlCase_2 =:= 'crc32-ieee-str'; AlCase_2 =:= 'crc32-ieee-u8-vec'; AlCase_2 =:= 'adler32-update'; AlCase_2 =:= 'adler32-combine'; AlCase_2 =:= 'u8-vec-u16-at'; AlCase_2 =:= 'u8-vec-u32-at'; AlCase_2 =:= 'u8-vec-u56-at'; AlCase_2 =:= 'u8-vec-set-u16'; AlCase_2 =:= 'u8-vec-set-u32'; AlCase_2 =:= 'u8-vec-set-u56'; AlCase_2 =:= 'u8-vec-copy'; AlCase_2 =:= 'u8-vec-fill'; AlCase_2 =:= 'u8-vec-eq-range'; AlCase_2 =:= u64; AlCase_2 =:= 'u64->i64'; AlCase_2 =:= 'u64-not'; AlCase_2 =:= 'u64-bswap'; AlCase_2 =:= 'u64+'; AlCase_2 =:= 'u64-'; AlCase_2 =:= 'u64*'; AlCase_2 =:= 'u64-mulhi'; AlCase_2 =:= 'u64-div'; AlCase_2 =:= 'u64-rem'; AlCase_2 =:= 'u64-add-carry'; AlCase_2 =:= 'u64-sub-borrow'; AlCase_2 =:= 'u64-and'; AlCase_2 =:= 'u64-or'; AlCase_2 =:= 'u64-xor'; AlCase_2 =:= 'u64-shl'; AlCase_2 =:= 'u64-shr'; AlCase_2 =:= 'u64-sar'; AlCase_2 =:= 'u64-rotl'; AlCase_2 =:= 'u64-rotr'; AlCase_2 =:= 'u64='; AlCase_2 =:= 'u64<'; AlCase_2 =:= 'u64<='; AlCase_2 =:= 'u64>'; AlCase_2 =:= 'u64>='; AlCase_2 =:= sha256; AlCase_2 =:= 'hmac-sha256'; AlCase_2 =:= 'bytes-sha256-slice'; AlCase_2 =:= 'bytes-chacha20-block'; AlCase_2 =:= 'bytes-chacha20-xor' -> case (xae_genv_try_depth(Genv) > 0) of
+        AlCase_2 when AlCase_2 =:= 'read-file'; AlCase_2 =:= 'mmap-file'; AlCase_2 =:= 'write-file'; AlCase_2 =:= 'write-stdout'; AlCase_2 =:= 'append-file'; AlCase_2 =:= 'read-line'; AlCase_2 =:= 'bytes-write-file'; AlCase_2 =:= spawn; AlCase_2 =:= 'make-pid'; AlCase_2 =:= send; AlCase_2 =:= recv; AlCase_2 =:= 'recv-timeout'; AlCase_2 =:= monitor; AlCase_2 =:= 'node-listen'; AlCase_2 =:= 'node-connect'; AlCase_2 =:= 'sys-stat'; AlCase_2 =:= 'sys-lstat'; AlCase_2 =:= 'sys-readlink'; AlCase_2 =:= 'sys-getcwd'; AlCase_2 =:= 'sys-mkdir'; AlCase_2 =:= 'sys-rename'; AlCase_2 =:= 'sys-unlink'; AlCase_2 =:= 'sys-readdir'; AlCase_2 =:= 'sys-exec'; AlCase_2 =:= 'proc-spawn'; AlCase_2 =:= 'proc-write'; AlCase_2 =:= 'proc-read-line'; AlCase_2 =:= 'proc-wait'; AlCase_2 =:= f64; AlCase_2 =:= 'f64->int'; AlCase_2 =:= int; AlCase_2 =:= 'string-to-number'; AlCase_2 =:= 'f64->str'; AlCase_2 =:= f64sqrt; AlCase_2 =:= 'f64-floor'; AlCase_2 =:= 'f64-ceil'; AlCase_2 =:= 'f64-trunc'; AlCase_2 =:= 'f64-fma'; AlCase_2 =:= 'f32-fma'; AlCase_2 =:= 'f16-bits->f32'; AlCase_2 =:= 'f32->f16-bits'; AlCase_2 =:= 'f64-vec-from-list'; AlCase_2 =:= 'f64-vec-dot'; AlCase_2 =:= 'f64-vec-add'; AlCase_2 =:= 'f64-vec-mul'; AlCase_2 =:= 'f64-vec-scale'; AlCase_2 =:= 'f64-vec-axpy'; AlCase_2 =:= 'i64-vec-make'; AlCase_2 =:= 'i64-vec-from-list'; AlCase_2 =:= 'i64-vec-sum'; AlCase_2 =:= 'f32-vec-make'; AlCase_2 =:= 'f32-vec-from-list'; AlCase_2 =:= 'f32-vec-dot'; AlCase_2 =:= 'f32-vec-add'; AlCase_2 =:= 'f32-vec-scale'; AlCase_2 =:= 'i32-vec-make'; AlCase_2 =:= 'i32-vec-from-list'; AlCase_2 =:= 'i32-vec-sum'; AlCase_2 =:= 'i32-vec-simd-batch'; AlCase_2 =:= 'i32-vec-cms3-add'; AlCase_2 =:= 'i32-vec-cms3-sum'; AlCase_2 =:= 'u8-vec-make'; AlCase_2 =:= 'u8-vec-from-list'; AlCase_2 =:= 'u8-vec-sum'; AlCase_2 =:= 'bytes-byte'; AlCase_2 =:= 'bytes-u32'; AlCase_2 =:= 'bytes-u64'; AlCase_2 =:= 'bytes-concat'; AlCase_2 =:= 'bytes-patch-u32'; AlCase_2 =:= 'bytes-u32-at'; AlCase_2 =:= 'bytes-u64-at'; AlCase_2 =:= 'bytes-i64-at'; AlCase_2 =:= 'bytes-xxh32'; AlCase_2 =:= 'bytes-xxh64'; AlCase_2 =:= 'bytes-xxh64-low'; AlCase_2 =:= 'f64-vec-make'; AlCase_2 =:= 'vec-make'; AlCase_2 =:= 'f64->bits'; AlCase_2 =:= 'bits->f64'; AlCase_2 =:= 'i64-popcnt'; AlCase_2 =:= 'i64-ctz'; AlCase_2 =:= 'i64-clz'; AlCase_2 =:= 'crc32-ieee-str'; AlCase_2 =:= 'crc32-ieee-u8-vec'; AlCase_2 =:= 'adler32-update'; AlCase_2 =:= 'adler32-combine'; AlCase_2 =:= 'u8-vec-u16-at'; AlCase_2 =:= 'u8-vec-u32-at'; AlCase_2 =:= 'u8-vec-u56-at'; AlCase_2 =:= 'u8-vec-set-u16'; AlCase_2 =:= 'u8-vec-set-u32'; AlCase_2 =:= 'u8-vec-set-u56'; AlCase_2 =:= 'u8-vec-copy'; AlCase_2 =:= 'u8-vec-fill'; AlCase_2 =:= 'u8-vec-eq-range'; AlCase_2 =:= u64; AlCase_2 =:= 'u64->i64'; AlCase_2 =:= 'u64-not'; AlCase_2 =:= 'u64-bswap'; AlCase_2 =:= 'u64+'; AlCase_2 =:= 'u64-'; AlCase_2 =:= 'u64*'; AlCase_2 =:= 'u64-mulhi'; AlCase_2 =:= 'u64-div'; AlCase_2 =:= 'u64-rem'; AlCase_2 =:= 'u64-add-carry'; AlCase_2 =:= 'u64-sub-borrow'; AlCase_2 =:= 'u64-and'; AlCase_2 =:= 'u64-or'; AlCase_2 =:= 'u64-xor'; AlCase_2 =:= 'u64-shl'; AlCase_2 =:= 'u64-shr'; AlCase_2 =:= 'u64-sar'; AlCase_2 =:= 'u64-rotl'; AlCase_2 =:= 'u64-rotr'; AlCase_2 =:= 'u64='; AlCase_2 =:= 'u64<'; AlCase_2 =:= 'u64<='; AlCase_2 =:= 'u64>'; AlCase_2 =:= 'u64>='; AlCase_2 =:= sha256; AlCase_2 =:= 'hmac-sha256'; AlCase_2 =:= 'bytes-sha256-slice'; AlCase_2 =:= 'bytes-chacha20-block'; AlCase_2 =:= 'bytes-chacha20-xor'; AlCase_2 =:= 'bytes-hkdf-sha256-expand'; AlCase_2 =:= 'bytes-hkdf-sha256-expand-label'; AlCase_2 =:= 'secret-slot-from-bytes'; AlCase_2 =:= 'secret-slot-len'; AlCase_2 =:= 'secret-slot-live-p'; AlCase_2 =:= 'secret-slot-wipe!'; AlCase_2 =:= 'secret-slot-aes128-ecb'; AlCase_2 =:= 'secret-slot-aes256-ecb'; AlCase_2 =:= 'secret-slot-aes128-ecb-into'; AlCase_2 =:= 'secret-slot-aes256-ecb-into'; AlCase_2 =:= 'secret-slot-aes128-ecb-u64'; AlCase_2 =:= 'secret-slot-aes128-hp-mask5' -> case (xae_genv_try_depth(Genv) > 0) of
             true -> xae_dispatch_leaf(Bname, ArgVals, Genv);
             false ->
                 xae_unwrap_guard_mv(
@@ -394,6 +406,22 @@ end};
                 )
         end;
         _ -> {values, xae_dispatch_pure_1(Bname, ArgVals, Genv), Genv}
+    end.
+
+%% Pure crypto/SecretSlot builtins resolved lazily on first lookup so `alien-eval` startup pays zero map-insert cost.
+% -spec xae_lazy_pure_bi_p(atom()) -> boolean().
+xae_lazy_pure_bi_p(Sym) ->
+    case Sym of
+        AlCase_1 when AlCase_1 =:= 'bytes-hkdf-sha256-expand'; AlCase_1 =:= 'bytes-hkdf-sha256-expand-label'; AlCase_1 =:= 'secret-slot-from-bytes'; AlCase_1 =:= 'secret-slot-len'; AlCase_1 =:= 'secret-slot-live-p'; AlCase_1 =:= 'secret-slot-wipe!'; AlCase_1 =:= 'secret-slot-aes128-ecb'; AlCase_1 =:= 'secret-slot-aes256-ecb'; AlCase_1 =:= 'secret-slot-aes128-ecb-into'; AlCase_1 =:= 'secret-slot-aes256-ecb-into'; AlCase_1 =:= 'secret-slot-aes128-ecb-u64'; AlCase_1 =:= 'secret-slot-aes128-hp-mask5' -> true;
+        _ -> nil
+    end.
+
+%% Impure `!ffi` builtins resolved lazily on lookup miss (outside `--pure`), raising the FFI error on call.
+% -spec xae_lazy_ffi_bi_p(atom()) -> boolean().
+xae_lazy_ffi_bi_p(Sym) ->
+    case Sym of
+        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-find-json-special'; AlCase_1 =:= 'ffi-skip-json-ws'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-read-i64-fx'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-i32'; AlCase_1 =:= 'ffi-read-u32'; AlCase_1 =:= 'ffi-write-i32'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64'; AlCase_1 =:= 'ffi-read-f32'; AlCase_1 =:= 'ffi-write-f32'; AlCase_1 =:= 'ffi-read-u32-be'; AlCase_1 =:= 'ffi-write-u32-be'; AlCase_1 =:= 'ffi-read-u64-be'; AlCase_1 =:= 'ffi-write-u64-be'; AlCase_1 =:= 'ffi-span-eq'; AlCase_1 =:= 'ffi-memeq'; AlCase_1 =:= 'ffi-copy-at'; AlCase_1 =:= 'ffi-scan-copy-json-str'; AlCase_1 =:= 'ffi-parse-i64-to'; AlCase_1 =:= 'ffi-parse-f64-to'; AlCase_1 =:= 'ffi-read-leb128-to'; AlCase_1 =:= 'ffi-read-zigzag-to'; AlCase_1 =:= 'ffi-read-zigzag-array'; AlCase_1 =:= 'ffi-write-leb128'; AlCase_1 =:= 'ffi-write-zigzag'; AlCase_1 =:= 'ffi-write-zigzag-from'; AlCase_1 =:= 'ffi-write-zigzag-array'; AlCase_1 =:= 'ffi-write-i64-dec'; AlCase_1 =:= 'ffi-read-u8'; AlCase_1 =:= 'ffi-write-u8'; AlCase_1 =:= 'ffi-memcpy'; AlCase_1 =:= 'ffi-memset'; AlCase_1 =:= 'ffi-read-f64-vec'; AlCase_1 =:= 'ffi-read-f64-vec-into!'; AlCase_1 =:= 'ffi-write-f64-vec'; AlCase_1 =:= 'ffi-read-i64-vec'; AlCase_1 =:= 'ffi-write-i64-vec'; AlCase_1 =:= 'ffi-read-i32-vec'; AlCase_1 =:= 'ffi-read-i32-vec-into!'; AlCase_1 =:= 'ffi-write-i32-vec'; AlCase_1 =:= 'ffi-read-bytes-into!'; AlCase_1 =:= 'ffi-crc32'; AlCase_1 =:= 'ffi-crc32c'; AlCase_1 =:= 'ffi-xxh64'; AlCase_1 =:= 'ffi-find-byte'; AlCase_1 =:= 'ffi-f64-dot-ptr'; AlCase_1 =:= 'ffi-f64-dot-norm-ptr'; AlCase_1 =:= 'ffi-alloc-buf'; AlCase_1 =:= 'ffi-free-buf'; AlCase_1 =:= 'ffi-state-get'; AlCase_1 =:= 'ffi-state-set'; AlCase_1 =:= 'ffi-secret-alloc'; AlCase_1 =:= 'ffi-zeroize!'; AlCase_1 =:= 'secret-slot-from-ffi'; AlCase_1 =:= 'ffi-aes128-gcm-seal'; AlCase_1 =:= 'ffi-aes128-gcm-open'; AlCase_1 =:= 'ffi-aes128-gcm-open-noclobb'; AlCase_1 =:= 'ffi-aes256-gcm-seal'; AlCase_1 =:= 'ffi-aes256-gcm-open'; AlCase_1 =:= 'ffi-aes256-gcm-open-noclobb'; AlCase_1 =:= 'ffi-chacha20-poly1305-seal'; AlCase_1 =:= 'ffi-chacha20-poly1305-open'; AlCase_1 =:= 'ffi-chacha20-poly1305-open-noclobb'; AlCase_1 =:= 'ffi-sha256'; AlCase_1 =:= 'ffi-hmac-sha256'; AlCase_1 =:= 'ffi-hmac-sha256-trunc'; AlCase_1 =:= 'ffi-aes128-ecb-block'; AlCase_1 =:= 'ffi-aes256-ecb-block'; AlCase_1 =:= 'ffi-chacha20-block'; AlCase_1 =:= 'ffi-chacha20-hp-mask'; AlCase_1 =:= 'ffi-chacha20-xor'; AlCase_1 =:= 'ffi-aes128-ecb-ctx-init'; AlCase_1 =:= 'ffi-aes128-ecb-ctx-encrypt-block'; AlCase_1 =:= 'ffi-aes128-ecb-ctx-hp-mask'; AlCase_1 =:= 'ffi-aes128-ecb-ctx-wipe'; AlCase_1 =:= 'ffi-aes256-ecb-ctx-init'; AlCase_1 =:= 'ffi-aes256-ecb-ctx-encrypt-block'; AlCase_1 =:= 'ffi-aes256-ecb-ctx-hp-mask'; AlCase_1 =:= 'ffi-aes256-ecb-ctx-wipe'; AlCase_1 =:= 'ffi-aes128-gcm-ctx-init'; AlCase_1 =:= 'ffi-aes128-gcm-ctx-seal'; AlCase_1 =:= 'ffi-aes128-gcm-ctx-open'; AlCase_1 =:= 'ffi-aes128-gcm-ctx-open-noclobb'; AlCase_1 =:= 'ffi-aes128-gcm-ctx-wipe'; AlCase_1 =:= 'ffi-aes256-gcm-ctx-init'; AlCase_1 =:= 'ffi-aes256-gcm-ctx-seal'; AlCase_1 =:= 'ffi-aes256-gcm-ctx-open'; AlCase_1 =:= 'ffi-aes256-gcm-ctx-open-noclobb'; AlCase_1 =:= 'ffi-aes256-gcm-ctx-wipe'; AlCase_1 =:= 'ffi-hkdf-sha256-extract'; AlCase_1 =:= 'ffi-hkdf-sha256-expand'; AlCase_1 =:= 'ffi-hkdf-sha256-expand-label' -> true;
+        _ -> nil
     end.
 
 %% Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup.
@@ -758,78 +786,6 @@ xae_make_env_ex(IsChild) ->
             'try-parse-lisp',
             'ffi-null-ptr',
             'ffi-ptr-null?',
-            'ffi-ptr-add',
-            'ffi-read-bytes',
-            'ffi-write-bytes',
-            'ffi-find-json-special',
-            'ffi-skip-json-ws',
-            'ffi-read-str',
-            'ffi-read-cstr',
-            'ffi-read-i64',
-            'ffi-read-i64-fx',
-            'ffi-write-i64',
-            'ffi-read-i32',
-            'ffi-read-u32',
-            'ffi-write-i32',
-            'ffi-read-f64',
-            'ffi-write-f64',
-            'ffi-read-f32',
-            'ffi-write-f32',
-            'ffi-read-u32-be',
-            'ffi-write-u32-be',
-            'ffi-read-u64-be',
-            'ffi-write-u64-be',
-            'ffi-span-eq',
-            'ffi-memeq',
-            'ffi-copy-at',
-            'ffi-scan-copy-json-str',
-            'ffi-parse-i64-to',
-            'ffi-parse-f64-to',
-            'ffi-read-leb128-to',
-            'ffi-read-zigzag-to',
-            'ffi-read-zigzag-array',
-            'ffi-write-leb128',
-            'ffi-write-zigzag',
-            'ffi-write-zigzag-from',
-            'ffi-write-zigzag-array',
-            'ffi-write-i64-dec',
-            'ffi-read-u8',
-            'ffi-write-u8',
-            'ffi-memcpy',
-            'ffi-memset',
-            'ffi-read-f64-vec',
-            'ffi-read-f64-vec-into!',
-            'ffi-write-f64-vec',
-            'ffi-read-i64-vec',
-            'ffi-write-i64-vec',
-            'ffi-read-i32-vec',
-            'ffi-read-i32-vec-into!',
-            'ffi-write-i32-vec',
-            'ffi-read-bytes-into!',
-            'ffi-crc32',
-            'ffi-crc32c',
-            'ffi-xxh64',
-            'ffi-find-byte',
-            'ffi-f64-dot-ptr',
-            'ffi-f64-dot-norm-ptr',
-            'ffi-alloc-buf',
-            'ffi-free-buf',
-            'ffi-state-get',
-            'ffi-state-set',
-            'ffi-secret-alloc',
-            'ffi-zeroize!',
-            'secret-slot-from-ffi',
-            'ffi-aes128-gcm-seal',
-            'ffi-aes128-gcm-open',
-            'ffi-aes256-gcm-seal',
-            'ffi-aes256-gcm-open',
-            'ffi-chacha20-poly1305-seal',
-            'ffi-chacha20-poly1305-open',
-            'ffi-sha256',
-            'ffi-hmac-sha256',
-            'ffi-chacha20-block',
-            'ffi-chacha20-hp-mask',
-            'ffi-chacha20-xor',
             'sys-fd-read-ptr',
             'sys-fd-read-exact-ptr',
             'sys-fd-write-ptr',
@@ -912,78 +868,6 @@ xae_make_pure_env() ->
             'proc-read-line',
             'proc-wait',
             'xa-try',
-            'ffi-ptr-add',
-            'ffi-read-bytes',
-            'ffi-write-bytes',
-            'ffi-read-str',
-            'ffi-read-cstr',
-            'ffi-find-json-special',
-            'ffi-skip-json-ws',
-            'ffi-read-i64',
-            'ffi-read-i64-fx',
-            'ffi-write-i64',
-            'ffi-read-i32',
-            'ffi-read-u32',
-            'ffi-write-i32',
-            'ffi-read-f64',
-            'ffi-write-f64',
-            'ffi-read-f32',
-            'ffi-write-f32',
-            'ffi-read-u32-be',
-            'ffi-write-u32-be',
-            'ffi-read-u64-be',
-            'ffi-write-u64-be',
-            'ffi-span-eq',
-            'ffi-memeq',
-            'ffi-copy-at',
-            'ffi-scan-copy-json-str',
-            'ffi-parse-i64-to',
-            'ffi-parse-f64-to',
-            'ffi-read-leb128-to',
-            'ffi-read-zigzag-to',
-            'ffi-read-zigzag-array',
-            'ffi-write-leb128',
-            'ffi-write-zigzag',
-            'ffi-write-zigzag-from',
-            'ffi-write-zigzag-array',
-            'ffi-write-i64-dec',
-            'ffi-read-u8',
-            'ffi-write-u8',
-            'ffi-memcpy',
-            'ffi-memset',
-            'ffi-read-f64-vec',
-            'ffi-read-f64-vec-into!',
-            'ffi-write-f64-vec',
-            'ffi-read-i64-vec',
-            'ffi-write-i64-vec',
-            'ffi-read-i32-vec',
-            'ffi-read-i32-vec-into!',
-            'ffi-write-i32-vec',
-            'ffi-read-bytes-into!',
-            'ffi-crc32',
-            'ffi-crc32c',
-            'ffi-xxh64',
-            'ffi-find-byte',
-            'ffi-f64-dot-ptr',
-            'ffi-f64-dot-norm-ptr',
-            'ffi-alloc-buf',
-            'ffi-free-buf',
-            'ffi-state-get',
-            'ffi-state-set',
-            'ffi-secret-alloc',
-            'ffi-zeroize!',
-            'secret-slot-from-ffi',
-            'ffi-aes128-gcm-seal',
-            'ffi-aes128-gcm-open',
-            'ffi-aes256-gcm-seal',
-            'ffi-aes256-gcm-open',
-            'ffi-chacha20-poly1305-seal',
-            'ffi-chacha20-poly1305-open',
-            'ffi-sha256',
-            'ffi-hmac-sha256',
-            'ffi-chacha20-block',
-            'ffi-chacha20-hp-mask',
-            'ffi-chacha20-xor',
             'sys-fd-read-ptr',
             'sys-fd-read-exact-ptr',
             'sys-fd-write-ptr',
