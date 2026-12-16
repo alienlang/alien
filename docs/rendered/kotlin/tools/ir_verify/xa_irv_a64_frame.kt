@@ -3240,7 +3240,7 @@ fun xavA64SaShMovk(d: Any?, soOut: Any?, p0: Long, p1: Long, p2: Long, p3: Long,
 
 // Mark every 8-byte aligned frame word in `[w..hi)` (`w < 0`, `w >= -1000`) as shifted in `so` (`8000+w -> 1`).
 private fun xavA64SaShMarkSpan(so: Any?, w: Long, hi: Long): Any? {
-    if (w >= hi || w >= 0L) {
+    if (w >= hi || w >= 0L || w < -1000L) {
         return so
     } else {
         return xavA64SaShMarkSpan((so + (8000L + w to 1L)), w + 8L, hi)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3949,8 +3949,10 @@ def xav_a64_bcs_sw_pro(imap: list[Any], ecut: int, n: int, idx: int, lmap: XaiSt
         else:
             tg = xav_a64_bcs_br_tgt(ins)
             ti = (-1 if (tg is None) else al_map_get_or(lmap, tg, -1))
-            if ((ti < 1) or
+            if ((ti < 2) or
+                (al_wrap((ti - 1)) <= ecut) or
                 (tg is None) or
+                (not al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("br")) or al_equal(__xar_k, sym("brk")) else None))(head(al_at(imap, al_wrap((ti - 2))))))) or
                 (not al_num_eq(xav_a64_bcs_sole_br(imap, 0, n, tg, -1, l2b, ind_blks), ecut))):
                 return (None, -1, -1, -1)
             else:
@@ -4369,9 +4371,10 @@ def xav_a64_bcs_neg_idx_merge(imap: list[Any], k: int, l2b: XaiStrIntMap, ind_bl
                 return (-1, -1, -1, -1, -1)
             else:
                 si = xav_a64_bcs_find_lbl(imap, 0, n, sk)
-                if ((si >= 0) and
+                if ((si >= 1) and
                     (si < pj) and
                     (al_wrap((pj - si)) <= 8) and
+                    al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("br")) or al_equal(__xar_k, sym("brk")) else None))(head(al_at(imap, al_wrap((si - 1)))))) and
                     al_num_eq(xav_a64_bcs_sole_br(imap, 0, n, sk, -1, l2b, ind_blks), bi) and
                     al_truthy(xav_a64_bcs_straight_p(imap, al_wrap((si + 1)), pj))):
                     return (didx, rlen, si, pj, ck)
@@ -4959,6 +4962,34 @@ def xav_a64_sa_str_pay_ld_k(op: str, ins: list[Any], imap: list[Any], i: int, sp
     else:
         return 0
 
+# Intersect `sp` and `lm` across both exclusive shrink-wrapped prologue copies `[sw-ti..sw-te)` and `[ecut+1..sw-fe)`.
+# local
+def xav_a64_bcs_sw_merge(imap: list[Any], ecut: int, sw_ti: int, sw_te: int, sw_fe: int, fm: int, sp0: XaiIntIntMap, lm0: XaiIntIntMap) -> tuple[XaiIntIntMap, XaiIntIntMap]:
+    sp_a, lm_a = xav_a64_bcs_scan_len(imap, sw_ti, sw_te, sp0, lm0, True, fm)
+    sp_b, lm_b = xav_a64_bcs_scan_len(imap, al_wrap((ecut + 1)), sw_fe, sp0, lm0, True, fm)
+    return (xav_a64_bcs_map_inter(map_keys(sp_a), sp_a, sp_b, {}), xav_a64_bcs_map_inter(map_keys(lm_a), lm_a, lm_b, {}))
+
+# True when function entry label `ek` (`imap[0]`) can be re-entered by any local branch or indirect jump in `imap[k..n)`.
+# local
+def xav_a64_bcs_entry_reentered_p(imap: list[Any], k: int, n: int, ek: str, has_br: bool, l2b: XaiStrIntMap, ind_blks: tuple[Any, Any]) -> bool:
+    if (al_num_eq(k, 1) and
+        al_truthy(has_br) and
+        al_truthy(xav_a64_bcs_ind_hit_p(imap, ek, l2b, ind_blks))):
+        return True
+    elif (k >= n):
+        return None
+    else:
+        ins = al_at(imap, k)
+        op = head(ins)
+        tg = xav_a64_bcs_br_tgt(ins)
+        if (((not (tg is None)) and al_equal(tg, ek)) or
+            (al_truthy(has_br) and
+                al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("adr-lbl")) or al_equal(__xar_k, sym("adr-lbl-add")) else None))(op)) and
+                al_equal(xav_lbl_key(xav_i2(ins)), ek))):
+            return True
+        else:
+            return xav_a64_bcs_entry_reentered_p(imap, al_wrap((k + 1)), n, ek, has_br, l2b, ind_blks)
+
 # Build `(values ok lm lm-ent sp-ent)` for `xav-a64-sa-bc-str-read-p`, proving `base-src` holds the tracked entry string `sp0`
 # right at `base-at` (intersecting both copies when `sw-ok` marks a dual shrink-wrapped prologue, or advancing across an
 # acyclic forward-only post-entry specialization diamond `(lbl pd-m)` that strictly dominates `idx`).
@@ -4972,7 +5003,12 @@ def xav_a64_bcs_build_lm(imap: list[Any], n: int, idx: int, ecut: int, bstart: i
         if (not (base_src in sp_b)):
             return (None, {}, {}, {})
         else:
-            sp1, lm0 = xav_a64_bcs_scan_len(imap, base_at, elim, sp_b, lm_b, True, fm)
+            sp1a, lm0a = xav_a64_bcs_scan_len(imap, base_at, elim, sp_b, lm_b, True, fm)
+            sp1, lm0 = (
+    xav_a64_bcs_sw_merge(imap, ecut, sw_ti, sw_te, sw_fe, fm, sp1a, lm0a)
+    if al_truthy(sw_ok)
+    else (sp1a, lm0a)
+)
             lm1 = (lm0 if (idx < ecut) else xav_a64_bcs_kill_after(imap, k0, n, es, reach, sw_ti, sw_te, fm, lm0))
             sp2 = (sp1 if (idx < ecut) else xav_a64_bcs_kill_after(imap, k0, n, es, reach, sw_ti, sw_te, fm, sp1))
             if (bstart >= ecut):
@@ -5002,13 +5038,7 @@ def xav_a64_bcs_build_lm(imap: list[Any], n: int, idx: int, ecut: int, bstart: i
             )
     )((al_wrap((ecut + 48)) if (al_wrap((ecut + 48)) < bstart) else al_wrap((bstart - 1))))
 )
-        sp1, lm0 = ((
-    lambda sp_a, lm_a:
-        (
-            lambda sp_b2, lm_b2:
-                (xav_a64_bcs_map_inter(map_keys(sp_a), sp_a, sp_b2, {}), xav_a64_bcs_map_inter(map_keys(lm_a), lm_a, lm_b2, {}))
-        )(*(xav_a64_bcs_scan_len(imap, al_wrap((ecut + 1)), sw_fe, sp_p, lm_p, True, fm)))
-)(*(xav_a64_bcs_scan_len(imap, sw_ti, sw_te, sp_p, lm_p, True, fm))) if al_truthy(sw_ok) else ((
+        sp1, lm0 = (xav_a64_bcs_sw_merge(imap, ecut, sw_ti, sw_te, sw_fe, fm, sp_p, lm_p) if al_truthy(sw_ok) else ((
     lambda sp_m, lm_m:
         xav_a64_bcs_scan_len(imap, al_wrap((pd_m + 1)), pd_e, sp_m, lm_m, True, fm)
 )(xav_a64_bcs_kill_after(imap, ecut, pd_m, xav_a64_bcs_blk_start(imap, ecut), None, -1, -1, fm, sp_p), xav_a64_bcs_kill_after(imap, ecut, pd_m, xav_a64_bcs_blk_start(imap, ecut), None, -1, -1, fm, lm_p)) if (pd_m > 0) else (sp_p, lm_p)))
@@ -5048,52 +5078,58 @@ def xav_a64_sa_bc_str_read_p(imap: list[Any], idx: int, base: int, didx: int, w:
         return None
     else:
         n = al_len(imap)
-        bstart = xav_a64_bcs_blk_start(imap, idx)
-        fm = xav_a64_bcs_fa_mask(imap, n, 2684354560, 8)
-        lmap, reach = xav_a64_bcs_reach_info(imap, n, bstart)
-        ecut = xav_a64_bcs_entry_cut(imap, 1, n, lmap, reach)
-        sw_ok, sw_ti, sw_te, sw_fe = xav_a64_bcs_sw_pro(imap, ecut, n, idx, lmap, reach, l2b, ind_blks)
-        jb, rstr, off = xav_a64_bcs_find_base(imap, idx, ecut, bstart, reach, base, w, l2b, ind_blks)
-        if ((jb < 1) or
-            ((not al_num_eq(rstr, base)) and al_truthy(xav_a64_sa_reg_shifted_p(sp_off, rstr))) or
-            ((not al_num_eq((vbase & 1024), 0)) and
-                al_truthy((
-                    lambda bb, br:
-                        al_bool((not ((xav_a64_xstr_pay_rem(bb) > 0) or
-                            ((not al_num_eq(rstr, base)) and al_truthy(xav_a64_sa_str_base_mark_p(br))))))
-                )((0 if (sp_off is None) else al_map_get_or(sp_off, al_wrap((300 + base)), 0)), (0 if (sp_off is None) else al_map_get_or(sp_off, al_wrap((300 + rstr)), 0)))))):
+        e0 = al_at(imap, 0)
+        ek = (xav_lbl_key(xav_i1(e0)) if al_eq(head(e0), sym("lbl")) else None)
+        if (stringp(ek) and
+            al_truthy(xav_a64_bcs_entry_reentered_p(imap, 1, n, ek, xav_a64_bcs_has_br_p(imap, 0, n), l2b, ind_blks))):
             return None
         else:
-            req = (6 if al_num_eq(off, 13) else al_wrap((w - 1)))
-            slim = (
-                lambda s0:
-                    (s0 if (s0 > bstart) else bstart)
-            )((al_wrap((jb - 8)) if (al_wrap((jb - 8)) > 1) else 1))
-            base_at, ssl = xav_a64_bcs_find_ssl(imap, al_wrap((jb - 1)), slim, jb, rstr)
-            base_src = (al_wrap((1000 - ssl)) if (ssl < 0) else rstr)
-            elim = (ecut if (ecut < idx) else idx)
-            olim = (base_at if (base_at < elim) else elim)
-            oreg = xav_a64_bcs_resolve_oreg(imap, olim, ecut, rstr, ssl, fm, sw_ok, sw_ti, sw_te, sw_fe)
-            rstr_ok = (al_bool((oreg >= 0)) or (al_bool(al_num_eq(ssl, 0)) and al_bool((rstr < 8))))
-            if (not al_truthy(rstr_ok)):
+            bstart = xav_a64_bcs_blk_start(imap, idx)
+            fm = xav_a64_bcs_fa_mask(imap, n, 2684354560, 8)
+            lmap, reach = xav_a64_bcs_reach_info(imap, n, bstart)
+            ecut = xav_a64_bcs_entry_cut(imap, 1, n, lmap, reach)
+            sw_ok, sw_ti, sw_te, sw_fe = xav_a64_bcs_sw_pro(imap, ecut, n, idx, lmap, reach, l2b, ind_blks)
+            jb, rstr, off = xav_a64_bcs_find_base(imap, idx, ecut, bstart, reach, base, w, l2b, ind_blks)
+            if ((jb < 1) or
+                ((not al_num_eq(rstr, base)) and al_truthy(xav_a64_sa_reg_shifted_p(sp_off, rstr))) or
+                ((not al_num_eq((vbase & 1024), 0)) and
+                    al_truthy((
+                        lambda bb, br:
+                            al_bool((not ((xav_a64_xstr_pay_rem(bb) > 0) or
+                                ((not al_num_eq(rstr, base)) and al_truthy(xav_a64_sa_str_base_mark_p(br))))))
+                    )((0 if (sp_off is None) else al_map_get_or(sp_off, al_wrap((300 + base)), 0)), (0 if (sp_off is None) else al_map_get_or(sp_off, al_wrap((300 + rstr)), 0)))))):
                 return None
             else:
-                sp0 = (map_put({}, oreg, 1) if (oreg >= 0) else map_put({}, rstr, 1))
-                lm_ok, lm, lm_ent, sp_ent = xav_a64_bcs_build_lm(imap, n, idx, ecut, bstart, jb, base_at, base_src, lmap, reach, sw_ok, sw_ti, sw_te, sw_fe, fm, sp0, l2b, ind_blks)
-                if ((not al_truthy(lm_ok)) or (al_num_eq(al_len(lm), 0) and al_num_eq(al_len(sp_ent), 0))):
+                req = (6 if al_num_eq(off, 13) else al_wrap((w - 1)))
+                slim = (
+                    lambda s0:
+                        (s0 if (s0 > bstart) else bstart)
+                )((al_wrap((jb - 8)) if (al_wrap((jb - 8)) > 1) else 1))
+                base_at, ssl = xav_a64_bcs_find_ssl(imap, al_wrap((jb - 1)), slim, jb, rstr)
+                base_src = (al_wrap((1000 - ssl)) if (ssl < 0) else rstr)
+                elim = (ecut if (ecut < idx) else idx)
+                olim = (base_at if (base_at < elim) else elim)
+                oreg = xav_a64_bcs_resolve_oreg(imap, olim, ecut, rstr, ssl, fm, sw_ok, sw_ti, sw_te, sw_fe)
+                rstr_ok = (al_bool((oreg >= 0)) or (al_bool(al_num_eq(ssl, 0)) and al_bool((rstr < 8))))
+                if (not al_truthy(rstr_ok)):
                     return None
                 else:
-                    return al_or(
-                        (
-                            lambda lim, rfix:
-                                xav_a64_bcs_find_chk(imap, al_wrap((idx - 1)), lim, idx, ecut, didx, rfix, req, fm, lm, lm_ent, sp_ent, None, -1, True, l2b, ind_blks)
-                        )((al_wrap((idx - 16)) if (al_wrap((idx - 16)) > 0) else 0), xav_a64_bcs_fix_src(imap, al_wrap((idx - 1)), (al_wrap((idx - 16)) if (al_wrap((idx - 16)) > bstart) else bstart), didx)),
-                        lambda: (
-                            xav_a64_bcs_bce_loop_p(imap, idx, jb, didx, rstr, oreg, ssl, l2b, ind_blks)
-                            if al_num_eq(req, 0)
-                            else None
+                    sp0 = (map_put({}, oreg, 1) if (oreg >= 0) else map_put({}, rstr, 1))
+                    lm_ok, lm, lm_ent, sp_ent = xav_a64_bcs_build_lm(imap, n, idx, ecut, bstart, jb, base_at, base_src, lmap, reach, sw_ok, sw_ti, sw_te, sw_fe, fm, sp0, l2b, ind_blks)
+                    if ((not al_truthy(lm_ok)) or (al_num_eq(al_len(lm), 0) and al_num_eq(al_len(sp_ent), 0))):
+                        return None
+                    else:
+                        return al_or(
+                            (
+                                lambda lim, rfix:
+                                    xav_a64_bcs_find_chk(imap, al_wrap((idx - 1)), lim, idx, ecut, didx, rfix, req, fm, lm, lm_ent, sp_ent, None, -1, True, l2b, ind_blks)
+                            )((al_wrap((idx - 16)) if (al_wrap((idx - 16)) > 0) else 0), xav_a64_bcs_fix_src(imap, al_wrap((idx - 1)), (al_wrap((idx - 16)) if (al_wrap((idx - 16)) > bstart) else bstart), didx)),
+                            lambda: (
+                                xav_a64_bcs_bce_loop_p(imap, idx, jb, didx, rstr, oreg, ssl, l2b, ind_blks)
+                                if al_num_eq(req, 0)
+                                else None
+                            )
                         )
-                    )
 
 # True when an `N=0` AArch64 logical bitmask immediate `(immr, imms)` clears all low 3 bits `(w & 7) == 0`.
 def xav_a64_gc_bm0_fix_p(immr: int, imms: int) -> bool:
