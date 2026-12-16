@@ -1580,6 +1580,100 @@
          "m1g tight max-output-bytes on partial-bottom"))
   0)
 
+;; Copies one template row across all h scanlines to build a deterministic >64 MiB RGB8 u8-vec quickly.
+(def- m1h-tile-rows! ((dst !u8-vec) (row &u8-vec) (rb i64) (y i64) (h i64)) -> u8-vec
+  (if (fx>= y h)
+    dst
+    (m1h-tile-rows! (u8-vec-copy dst (fx* y rb) row 0 rb) row rb (fx+ y 1) h)))
+
+;; Scans JPEG markers to verify SOI, EOI, and SOF0 frame dimensions (w, h, ncomp) without full raster allocation.
+(def- m1h-chk-sof0 ((bs str) (pos i64) (w i64) (h i64) (nc i64) (tag str)) -> i64
+  (let ((n (len bs)))
+    (cond
+      ((fx>= (fx+ pos 9) n) (error (cat tag ": missing SOF0 marker")))
+      ((not (fx= (byte bs pos) 255)) (error (cat tag ": expected 0xFF marker prefix")))
+      (t (let ((m (byte bs (fx+ pos 1))))
+           (cond
+             ((fx= m 192)
+              (let ((sh (fxor (fxshl (byte bs (fx+ pos 5)) 8) (byte bs (fx+ pos 6))))
+                    (sw (fxor (fxshl (byte bs (fx+ pos 7)) 8) (byte bs (fx+ pos 8))))
+                    (sc (byte bs (fx+ pos 9))))
+                (chk (and (fx= sw w) (fx= sh h) (fx= sc nc))
+                     (cat tag ": SOF0 mismatch got " (str sw) "x" (str sh) " ch=" (str sc)))))
+             ((or (fx= m 216) (fx= m 217) (and (fx>= m 208) (fx<= m 215)))
+              (m1h-chk-sof0 bs (fx+ pos 2) w h nc tag))
+             (t
+              (let ((seg (fxor (fxshl (byte bs (fx+ pos 2)) 8) (byte bs (fx+ pos 3)))))
+                (m1h-chk-sof0 bs (fx+ pos (fx+ 2 seg)) w h nc tag)))))))))
+
+;; Verifies bit-exact parity of jpeg-encode-*-u8 against jpeg-encode* for one image geometry.
+(def- m1h-chk-u8-parity ((w i64) (h i64) (ch i64) (q i64) (tag str)) -> i64
+  (let* ((im (make-rand-img w h ch (fx+ (fx* w 97) (fx+ (fx* h 13) ch))))
+         (buf (img/image-bytes im))
+         (ef (match (je/jpeg-encode-fast im q) ((res/Ok s) s) ((res/Err e) (error e))))
+         (eo (match (je/jpeg-encode im q) ((res/Ok s) s) ((res/Err e) (error e))))
+         (uf (match (je/jpeg-encode-fast-u8 buf w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+         (uo (match (je/jpeg-encode-u8 buf w h ch q) ((res/Ok s) s) ((res/Err e) (error e))))
+         (sub (if (fx= ch 1) 'gray 'y444))
+         (opts (je/jpeg-enc-opts q sub t 3 67108864))
+         (eop (match (je/jpeg-encode-opts im opts) ((res/Ok s) s) ((res/Err e) (error e))))
+         (uop (match (je/jpeg-encode-u8-opts buf w h ch opts) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk (equal uf ef) (cat tag " fast-u8 == fast"))
+    (chk (equal uo eo) (cat tag " opt-u8 == opt"))
+    (chk (equal uop eop) (cat tag " u8-opts == opts"))
+    0))
+
+;; Verifies Wave M1H zero-copy u8-vec JPEG encode entrypoints, negative guards, and 24 MP (72 MiB > 64 MiB str cap) RGB8 encode.
+(def- test-m1h-u8-vec-highres () -> i64
+  ;; 1) Bit-exact parity across aligned, partial-bottom, odd, and grayscale images.
+  (m1h-chk-u8-parity 64 48 3 75 "m1h rgb 64x48")
+  (m1h-chk-u8-parity 64 56 3 82 "m1h rgb 64x56 partial-bottom")
+  (m1h-chk-u8-parity 37 29 3 80 "m1h rgb 37x29 odd")
+  (m1h-chk-u8-parity 64 48 1 75 "m1h gray 64x48")
+  (m1h-chk-u8-parity 19 13 1 85 "m1h gray 19x13 odd")
+  ;; 2) Negative contract checks (alpha, bad channels, bad dims, length mismatch, bad options, tight output cap).
+  (let ((b4 (u8-vec-make 4 128))
+        (b3 (u8-vec-make 3 128))
+        (d (je/jpeg-enc-default-opts)))
+    (chk-err (je/jpeg-encode-u8 b4 1 1 4 75)
+             "jpeg: alpha channel unsupported in JPEG; convert to RGB8 first" "m1h u8 ch=4")
+    (chk-err (je/jpeg-encode-u8 b4 2 1 2 75)
+             "jpeg: unsupported colorspace or channel count" "m1h u8 ch=2")
+    (chk-err (je/jpeg-encode-u8 b3 0 1 3 75)
+             "jpeg: image dimensions out of range" "m1h u8 w=0")
+    (chk-err (je/jpeg-encode-u8 b3 65536 1 3 75)
+             "jpeg: image dimensions out of range" "m1h u8 w=65536")
+    (chk-err (je/jpeg-encode-fast-u8 b3 2 2 3 75)
+             "jpeg: image buffer length does not match dimensions" "m1h u8 short len")
+    (chk-err (je/jpeg-encode-u8 b3 1 1 3 0)
+             "jpeg: quality out of range (1..100)" "m1h u8 q=0")
+    (chk-err (je/jpeg-encode-u8-opts b3 1 1 3 (je/jpegencopts-with-subsampling d 'gray))
+             "jpeg: subsampling incompatible with image channels" "m1h u8 rgb+gray")
+    (let ((hi (img/image-bytes (make-rand-img 64 64 3 1215))))
+      (chk-err (je/jpeg-encode-u8-opts hi 64 64 3 (je/jpeg-enc-opts 95 'y444 nil 0 1024))
+               "jpeg: encoded output exceeds max-output-bytes" "m1h u8 tight cap")))
+  ;; 3) 24 MP (6000x4000x3 = 72,000,000 B > 64 MiB str ceiling) RGB8 encode via fast-u8, opt-u8, and y444 u8-opts!
+  (let* ((w 6000) (h 4000) (rb (fx* w 3))
+         (row (m1g-fill-stress (u8-vec-make rb 0) 0 rb w 3))
+         (buf (m1h-tile-rows! (u8-vec-make (fx* rb h) 0) row rb 0 h))
+         (jf (match (je/jpeg-encode-fast-u8 buf w h 3 75) ((res/Ok s) s) ((res/Err e) (error (cat "m1h 24mp fast: " e)))))
+         (jo (match (je/jpeg-encode-u8 buf w h 3 75) ((res/Ok s) s) ((res/Err e) (error (cat "m1h 24mp opt: " e)))))
+         (j4 (match (je/jpeg-encode-u8-opts buf w h 3 (je/jpeg-enc-opts 80 'y444 nil 0 67108864))
+               ((res/Ok s) s) ((res/Err e) (error (cat "m1h 24mp y444: " e))))))
+    (chk (and (fx>= (len jf) 100) (fx= (byte jf 0) 255) (fx= (byte jf 1) 216)
+              (fx= (byte jf (fx- (len jf) 2)) 255) (fx= (byte jf (fx- (len jf) 1)) 217))
+         "m1h 24mp fast SOI/EOI")
+    (chk (and (fx>= (len jo) 100) (fx< (len jo) (len jf)) (fx= (byte jo 0) 255) (fx= (byte jo 1) 216)
+              (fx= (byte jo (fx- (len jo) 2)) 255) (fx= (byte jo (fx- (len jo) 1)) 217))
+         "m1h 24mp opt smaller + SOI/EOI")
+    (chk (and (fx>= (len j4) 100) (fx= (byte j4 0) 255) (fx= (byte j4 1) 216)
+              (fx= (byte j4 (fx- (len j4) 2)) 255) (fx= (byte j4 (fx- (len j4) 1)) 217))
+         "m1h 24mp y444 SOI/EOI")
+    (m1h-chk-sof0 jf 0 w h 3 "m1h 24mp fast")
+    (m1h-chk-sof0 jo 0 w h 3 "m1h 24mp opt")
+    (m1h-chk-sof0 j4 0 w h 3 "m1h 24mp y444"))
+  0)
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -1601,6 +1695,7 @@
   (test-large-direct-r5-parity)
   (test-m1e-raw-zero-copy-opt)
   (test-m1g-fast-enc-regressions)
+  (test-m1h-u8-vec-highres)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
