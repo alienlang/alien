@@ -2543,7 +2543,8 @@ fun xaAirOptBwTidy(fn: Any?): Any? {
     val blocks0 = xaAirFnBlocks(fn)
     val valtbl0 = xaAirFnValtbl(fn)
     val blkidx0 = xaAirFnBlkidx(fn)
-    val sr = xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, null)
+    val wasmP = xaAirOptWasmDivP(fn)
+    val sr = xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, null, wasmP)
     val hc = nth(3L, sr)
     val tr = xaAirOptLJumpThreadCoreOpt(nth(0L, sr), hc)
     val sc = xaAirOptLSimpCfgCore(

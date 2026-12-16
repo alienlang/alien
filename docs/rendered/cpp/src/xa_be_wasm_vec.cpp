@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 204 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -515,7 +515,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 [[nodiscard]] AlVal xa_be_wasm_peel_rebuild(auto ord, auto idx, auto blks, auto body_bid, auto fps, auto al_i, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_g_leaf_err();
 [[nodiscard]] AlVal xa_be_wasm_gen_export_leaf(auto csym, auto pvts, auto rvt, auto ps, auto wle, auto ret, auto mc);
-[[nodiscard]] AlVal xa_be_wasm_shake_own_data(auto xs, auto ref_final, auto has_thunks, auto acc);
+[[nodiscard]] AlVal xa_be_wasm_shake_own_data(auto xs, auto ref_final, auto has_thunks, auto diet_p, auto acc);
 
 /// Select the exact fused helper at the AIR precision; subtraction is a distinct operation, not a negation.
 // local
@@ -1740,18 +1740,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto tail_rev = xa_be_wasm_build_tail_rev(mod, ref_final);
   const auto rtdata = xa_be_wasm_flatten_live_blks(rt_blks, ref_final, nullptr);
   const auto raw_kept = xa_be_wasm_flatten_live_blks(raw_blks, ref_final, nullptr);
-  const auto own_kept = [&]() -> AlVal {
-    if (al_truthy(al_get(mc3b, "mcu-nogc")) || al_truthy(xa_be_wasm_o(mc3b, "compact"))) {
-      return xa_be_wasm_shake_own_data(
-        owndata,
-        ref_final,
-        al_is_pair(al_get(mc3b, "thunk-ord")),
-        nullptr
-      );
-    } else {
-      return owndata;
-    }
-  }();
+  const auto own_kept = xa_be_wasm_shake_own_data(
+    owndata,
+    ref_final,
+    al_is_pair(al_get(mc3b, "thunk-ord")),
+    al_or(al_get(mc3b, "mcu-nogc"), [&]() -> AlVal { return xa_be_wasm_o(mc3b, "compact"); }),
+    nullptr
+  );
   const auto udata = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = d7;
     [[maybe_unused]] const auto _x_th_2 = xa_emit_data_strs(al_nth(int64_t{2}, jf), mod, _x_th_1);
@@ -2157,6 +2152,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         al_equal(nm, "rt_b_sym") ||
         al_equal(nm, "rt_str_range_to_sym") ||
         al_equal(nm, "rt_b_slice_to_symbol") ||
+        al_equal(nm, "rt_b_xa_try") ||
         al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) ||
         al_equal(nm, "rt_b_format_program") ||
         al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec"))) {
@@ -2257,6 +2253,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto m12 = [&]() -> AlVal {
       if (al_truthy(xa_be_wasm_str_has_p(nm, "_vec")) ||
         al_truthy(xa_be_wasm_str_has_p(nm, "vecx")) ||
+        al_equal(nm, "rt_b_xa_try") ||
         al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) ||
         al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec"))) {
         return al_put(m11, "has-vec", true);
@@ -2264,7 +2261,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         return m11;
       }
     }();
-    const auto m12b = al_if((al_equal(nm, "rt_b_spawn") || al_equal(nm, "rt_b_self") || al_equal(nm, "rt_b_make_pid")), [&]() { return al_put(m12, "has-pid", true); }, [&]() { return m12; });
+    const auto m12a = al_if(al_equal(nm, "rt_b_xa_try"), [&]() { return al_put(m12, "uses-try", true); }, [&]() { return m12; });
+    const auto m12b = al_if((al_equal(nm, "rt_b_spawn") || al_equal(nm, "rt_b_self") || al_equal(nm, "rt_b_make_pid")), [&]() { return al_put(m12a, "has-pid", true); }, [&]() { return m12a; });
     const auto m13 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")), [&]() { return xa_be_wasm_caps_all_subtypes(m12b); }, [&]() { return m12b; });
     if (al_truthy(xa_be_wasm_str_has_p(nm, "big")) ||
       al_truthy(xa_be_wasm_str_has_p(nm, "rt_b_u64")) ||
@@ -2858,7 +2856,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     return mc;
   } else {
     const auto cnt_m = xa_be_wasm_promo_scan_recs(recs, AlMap{});
-    const auto gbase = al_fx_add((al_truthy(xa_be_wasm_has_tg_p(mc)) ? int64_t{30} : int64_t{28}), (al_truthy(xa_be_wasm_has_imp_p(mc)) ? int64_t{6} : int64_t{0}));
+    const auto gbase = al_fx_add((al_truthy(xa_be_wasm_has_tg_p(mc)) ? int64_t{30} : int64_t{28}), (al_truthy(xa_be_wasm_has_imp_p(mc)) ? int64_t{1} : int64_t{0}));
     const auto has_t = [&]() -> AlVal {
       const auto c = al_get(cnt_m, "rt_val_t");
       return ((!al_is_null(c)) && (c >= int64_t{2}));
@@ -5782,33 +5780,63 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Drop unreferenced large static buffers (`rt_wasm_crc32c_tab` 4 KiB, `rt_wasm_tail_argv` 8 KiB, `rt_wasm_msg_i64ovf`) from `owndata`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_shake_own_data(auto xs, auto ref_final, auto has_thunks, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_shake_own_data(auto xs, auto ref_final, auto has_thunks, auto diet_p, auto acc) {
   if (al_is_null(xs)) {
     return al_reverse(acc);
   } else {
     const auto x = al_head(xs);
-    if (al_is_pair(x) &&
+    if (al_truthy(diet_p) &&
+      al_is_pair(x) &&
       (al_head(x) == int64_t{0}) &&
       al_equal(al_nth(int64_t{1}, x), "rt_wasm_crc32c_tab") &&
       (!(al_has(ref_final, "rt_wasm_crc32c_tab"))) &&
       al_is_pair(al_tail(xs))) {
-      return xa_be_wasm_shake_own_data(al_tail(al_tail(xs)), ref_final, has_thunks, acc);
-    } else if (al_is_pair(x) &&
+      return xa_be_wasm_shake_own_data(al_tail(al_tail(xs)), ref_final, has_thunks, diet_p, acc);
+    } else if (al_truthy(diet_p) &&
+      al_is_pair(x) &&
       (al_head(x) == int64_t{0}) &&
       al_equal(al_nth(int64_t{1}, x), "rt_wasm_tail_argv") &&
       (!al_truthy(has_thunks)) &&
       (!(al_has(ref_final, "rt_wasm_tail_argv"))) &&
       al_is_pair(al_tail(xs))) {
-      return xa_be_wasm_shake_own_data(al_tail(al_tail(xs)), ref_final, has_thunks, acc);
-    } else if (al_is_pair(x) &&
+      return xa_be_wasm_shake_own_data(al_tail(al_tail(xs)), ref_final, has_thunks, diet_p, acc);
+    } else if (al_truthy(diet_p) &&
+      al_is_pair(x) &&
       (al_head(x) == int64_t{0}) &&
       al_equal(al_nth(int64_t{1}, x), "rt_wasm_msg_i64ovf") &&
       (!(al_has(ref_final, "rt_wasm_msg_i64ovf"))) &&
       al_is_pair(al_tail(xs)) &&
       al_is_pair(al_tail(al_tail(xs)))) {
-      return xa_be_wasm_shake_own_data(al_tail(al_tail(al_tail(xs))), ref_final, has_thunks, acc);
+      return xa_be_wasm_shake_own_data(
+        al_tail(al_tail(al_tail(xs))),
+        ref_final,
+        has_thunks,
+        diet_p,
+        acc
+      );
+    } else if (al_is_pair(x) &&
+      (al_head(x) == int64_t{0}) &&
+      al_equal(al_nth(int64_t{1}, x), "rt_wasm_try_syms") &&
+      (!(al_has(ref_final, "rt_wasm_try_syms"))) &&
+      al_is_pair(al_tail(xs)) &&
+      al_is_pair(al_tail(al_tail(xs)))) {
+      return xa_be_wasm_shake_own_data(
+        al_tail(al_tail(al_tail(xs))),
+        ref_final,
+        has_thunks,
+        diet_p,
+        acc
+      );
+    } else if (al_is_pair(x) &&
+      (al_head(x) == int64_t{0}) &&
+      (al_equal(al_nth(int64_t{1}, x), "rt_wasm_ok") ||
+        al_equal(al_nth(int64_t{1}, x), "rt_wasm_err") ||
+        al_equal(al_nth(int64_t{1}, x), "rt_wasm_msg_bad_try")) &&
+      (!(al_has(ref_final, al_nth(int64_t{1}, x)))) &&
+      al_is_pair(al_tail(xs))) {
+      return xa_be_wasm_shake_own_data(al_tail(al_tail(xs)), ref_final, has_thunks, diet_p, acc);
     } else {
-      return xa_be_wasm_shake_own_data(al_tail(xs), ref_final, has_thunks, al_cons(x, acc));
+      return xa_be_wasm_shake_own_data(al_tail(xs), ref_final, has_thunks, diet_p, al_cons(x, acc));
     }
   }
 }
@@ -5874,6 +5902,105 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       lset(al_fx_add(sv, int64_t{5}))
     );
   }
+}
+
+/// Body of rt_wasm_host_return(target_rec: i64): cold recovery when a host import returns with `$act != 2` or
+/// `$imp_rec != target_rec` (a re-entered export trapped or unwound through a nested host JS exception). Walks the
+/// `$imp_rec` chain to the outermost abandoned record above `target_rec`, restores its saved state, poisons busy
+/// handles, and sets `$act = 1`.
+[[nodiscard]] AlVal xa_be_wasm_host_return_body(auto mc) {
+  const auto tg_p = xa_be_wasm_has_tg_p(mc);
+  const auto try_p = xa_be_wasm_uses_try_p(mc);
+  const auto scr56 = (xa_be_wasm_scratch(mc) + int64_t{56});
+  const auto scr60 = (xa_be_wasm_scratch(mc) + int64_t{60});
+  const auto scr72 = (xa_be_wasm_scratch(mc) + int64_t{72});
+  return xa_be_wasm_asm(
+    nullptr,
+    call_fn("rt_wasm_sync_memlim", mc),
+    gget(xa_be_wasm_g_imp_rec()),
+    ltee(int64_t{3}),
+    i64(int64_t{0}),
+    op(int64_t{82}),
+    lget(int64_t{3}),
+    lget(int64_t{0}),
+    op(int64_t{82}),
+    op(int64_t{113}),
+    if_(int64_t{64}),
+    xa_obj_wasm_block(int64_t{64}),
+    xa_obj_wasm_loop(int64_t{64}),
+    lget(int64_t{3}),
+    op(int64_t{167}),
+    mem(int64_t{41}, int64_t{3}, int64_t{0}),
+    ltee(int64_t{4}),
+    lget(int64_t{0}),
+    op(int64_t{81}),
+    lget(int64_t{4}),
+    op(int64_t{80}),
+    op(int64_t{114}),
+    xa_obj_wasm_br_if(int64_t{1}),
+    lget(int64_t{4}),
+    lset(int64_t{3}),
+    br(int64_t{0}),
+    end(),
+    end(),
+    lget(int64_t{3}),
+    gset(xa_be_wasm_g_imp_rec()),
+    xa_be_wasm_restore_imp_rec_at(int64_t{1}, int64_t{2}, mc),
+    xa_be_wasm_poison_busy_handles(mc),
+    xa_be_wasm_acc_append(
+      [&]() -> AlVal {
+        if (al_truthy(try_p)) {
+          return xa_be_wasm_asm(
+            nullptr,
+            i32(scr56),
+            lget(int64_t{1}),
+            mem(int64_t{40}, int64_t{2}, int64_t{40}),
+            mem(int64_t{54}, int64_t{2}, int64_t{0}),
+            i32(scr60),
+            lget(int64_t{1}),
+            mem(int64_t{40}, int64_t{2}, int64_t{44}),
+            mem(int64_t{54}, int64_t{2}, int64_t{0}),
+            i32(scr72),
+            lget(int64_t{1}),
+            mem(int64_t{41}, int64_t{3}, int64_t{64}),
+            mem(int64_t{55}, int64_t{3}, int64_t{0})
+          );
+        } else {
+          return nullptr;
+        }
+      }()
+    ),
+    xa_be_wasm_acc_append(
+      [&]() -> AlVal {
+        if (al_truthy(tg_p)) {
+          return xa_be_wasm_asm(
+            nullptr,
+            lget(int64_t{1}),
+            mem(int64_t{41}, int64_t{3}, int64_t{48}),
+            gset(xa_be_wasm_g_tg_ssp()),
+            lget(int64_t{1}),
+            mem(int64_t{41}, int64_t{3}, int64_t{56}),
+            gset(xa_be_wasm_g_tg_state())
+          );
+        } else {
+          return nullptr;
+        }
+      }()
+    ),
+    lget(int64_t{1}),
+    mem(int64_t{41}, int64_t{3}, int64_t{0}),
+    gset(xa_be_wasm_g_imp_rec()),
+    lget(int64_t{1}),
+    op(int64_t{173}),
+    i64(xa_be_wasm_host_rec_size()),
+    op(int64_t{124}),
+    gset(xa_be_wasm_g_ssp()),
+    else_(),
+    xa_be_wasm_poison_busy_handles(mc),
+    end(),
+    i32(int64_t{1}),
+    gset(xa_be_wasm_g_act())
+  );
 }
 
 /// True when `cn` is a Wasm-owned compact-TC-safe runtime GC helper allowed to receive `tc` (`(tc-load base)`).
@@ -6276,6 +6403,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     al_equal(nm, "rt_wasm_wall_ns") ||
     al_equal(nm, "rt_wasm_oob_trap") ||
     al_equal(nm, "rt_wasm_stack_trap") ||
+    al_equal(nm, "rt_wasm_bad_try_trap") ||
     al_equal(nm, "rt_w1d_vec_writable") ||
     al_equal(nm, "rt_w1d_in_nursery") ||
     al_equal(nm, "rt_w1d_hash_seed"));
@@ -6425,6 +6553,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     fns,
     xa_be_wasm_gc_close(al_head(sm), al_tail(sm), AlMap{}),
     AlMap{}
+  );
+}
+
+/// Compact Wasm32 `rt_b_error`, `rt_wasm_error_str`, and outlined guard helpers (parsed via `xa-std-parse-lisp`
+/// for 0 B quote-init `.text` overhead; includes untruncated `xa-try` error stashing when `try-p`).
+[[nodiscard]] AlVal xa_be_wasm_diet_error_routines(auto try_p, auto arena_p) {
+  return xa_append_fast(
+    al_if(al_truthy(try_p), [&]() { return xa_be_wasm_diet_try_stash_routines(arena_p); }, [&]() { return nullptr; }),
+    xa_std_parse_lisp(al_cat("(routine \"rt_wasm_error_str\" ((msg val)) -> () (attrs noguard noreturn)", (al_truthy(try_p) ? " (if (!= (call \"rt_try_stash_str\" msg) 0) (progn (sys-void exit_group 1) (ret)))" : ""), " (call-void \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 msg) (call-void \"rt_fatal_nl\" msg) (sys-void exit_group 1) (ret)) (routine \"rt_err_val\" ((a val)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (let ((s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a))))", (al_truthy(try_p) ? " (if (!= (call \"rt_try_stash_str\" s) 0) (progn (sys-void exit_group 1) (ret)))" : ""), " (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 s)) (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret)) (routine \"rt_b_error\" ((argc i64) (argv ptr)) -> () (attrs noguard noreturn)", (al_truthy(try_p) ? " (if (== argc 1) (tailcall \"rt_err_val\" (load val argv 0)))" : ""), " (let ((av i64 (ptr->i64 argv)) (i i64 0)) (call-void \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (if (<= argc 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_msg_error\"))) (while (< i argc) (if (> i 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_sp\"))) (let* ((a val (loadx val (i64->ptr av) i 8 0)) (s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a)))) (call-void \"rt_write_cstr\" 2 s)) (set! i (+ i 1)))", (al_truthy(try_p) ? " (call-void \"rt_try_stash_argv\" argc av)" : ""), " (call-void \"rt_write_cstr\" -3 (data \"rt_d_nl\")) (sys-void exit_group 1) (ret))) (routine \"rt_wasm_chk_tag2\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 2) (call-void \"rt_err_type\")) (ret)) (routine \"rt_wasm_chk_pair\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 1) (call-void \"rt_err_pair\")) (ret)) (routine \"rt_wasm_chk_sub\" ((v val) (sub i64)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (or (!= (and w 7) 5) (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) sub)) (call-void \"rt_err_type\"))) (ret)) (routine \"rt_wasm_vref0\" ((v val)) -> (val) (attrs noguard) (let ((p ptr (i64->ptr (- (val->i64 v) 5)))) (if (== (and (load i64 p 0) 248) 104) (ret (load val p 16)) (ret (load val p 8))))) (routine \"rt_wasm_vref1\" ((v val)) -> (val) (attrs noguard) (tailcall \"rt_b_vec_ref\" v (i64->val 8))) (routine \"rt_wasm_match_adt2\" ((v val) (vlen val) (t0 i64) (t1 i64) (ma val) (mf val)) -> (i64) (attrs noguard) (let ((lf i64 (val->i64 vlen))) (if (< lf 8) (call-void \"rt_wasm_error_str\" mf)) (let ((tg i64 (val->i64 (call \"rt_wasm_vref0\" v)))) (if (== tg t0) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 1))) (if (== tg t1) (progn (if (!= lf 16) (call-void \"rt_wasm_error_str\" ma)) (ret 0))) (call-void \"rt_wasm_error_str\" mf) (ret 0)))) (routine \"rt_wasm_chk_i64\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_i64_val\" v)) (ret)) (routine \"rt_wasm_chk_int\" ((v val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) 0) (call-void \"rt_err_not_num\")) (ret)) (routine \"rt_wasm_chk_tag_msg\" ((v val) (tg i64) (msg val)) -> () (attrs noguard) (if (!= (and (val->i64 v) 7) tg) (call-void \"rt_wasm_error_str\" msg)) (ret)) (routine \"rt_wasm_chk_struct\" ((v val) (len_fx i64) (sym val)) -> () (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104) (== (shl (load i64 (i64->ptr (- w 5)) 8) 3) len_fx) (== (val->i64 (load val (i64->ptr (- w 5)) 16)) (val->i64 sym))) (ret)) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret))) (routine \"rt_wasm_chk_adt\" ((v val) (lo_w i64) (hi_w i64)) -> (i64) (attrs noguard) (let ((w i64 (val->i64 v))) (if (and (== (and w 7) 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 104)) (let ((lfx i64 (shl (load i64 (i64->ptr (- w 5)) 8) 3))) (if (>= lfx 8) (let ((t0 i64 (val->i64 (load val (i64->ptr (- w 5)) 16)))) (if (and (== (and t0 7) 0) (>= t0 lo_w) (< t0 hi_w)) (ret lfx)))))) (call-void \"rt_wasm_error_str\" (data \"rt_d_msg_type\")) (ret 0))) (routine \"rt_wasm_f64_from_num\" ((x val)) -> (val) (attrs noguard) (let* ((w i64 (val->i64 x)) (tg i64 (and w 7))) (if (== tg 0) (tailcall \"rt_f64_box\" (i64->f64 (sar w 3)))) (if (== tg 5) (progn (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (progn (call-void \"rt_err_not_num\") (ret (nil)))) (ret x))) (if (== tg 6) (let ((f f64 (call \"rt_f64_unbox\" x))) (tailcall \"rt_f64_box\" f))) (call-void \"rt_err_not_num\") (ret (nil)))) (routine \"rt_b_error_str\" ((msg val)) -> () (attrs noguard noreturn) (if (== (and (val->i64 msg) 7) 2) (tailcall \"rt_wasm_error_str\" msg)) (tailcall \"rt_wasm_error_str\" (data \"rt_d_msg_error\"))) (routine \"rt_err_vsz\" ((mx i64)) -> () (attrs noguard noreturn) (call-void \"rt_restore_heap_regs\") (if (not (or (== mx 33554432) (== mx 134217724) (== mx 268435456))) (tailcall \"rt_prim_oob\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz1\")) (let ((buf ptr (alloca 16)) (idx i64 16) (u i64 mx)) (while (!= u 0) (set! idx (- idx 1)) (store i8 buf idx (trunc i8 (+ (urem u 10) 48))) (set! u (udiv u 10))) (call-void \"rt_write_all\" 2 (+ (ptr->i64 buf) idx) (- 16 idx))) (call-void \"rt_write_cstr\" 2 (data \"rt_d_ef_vsz2\")) (sys-void exit_group 1) (ret))"))
   );
 }
 

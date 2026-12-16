@@ -3892,7 +3892,9 @@ func xaAirLExtMarshalOne(_ v: Any?, _ ty: Any?, _ st: Any?) -> Any? {
     } else if ty == "f32" {
         return xaAirLEmit1("fa", "f32", "call.rt", [["imm-sym", "rt_ffi_val_to_f32"], ["var", v]], st)
     } else if ty == "bool" {
-        return xaAirLEmit1("fa", "i64", "call.rt", [["imm-sym", "rt_ffi_val_to_bool"], ["var", v]], st)
+        let r1 = xaAirLEmit1("vb", "i64", "l.val.bits", [["var", v]], st)
+        let r2 = xaAirLEmit1("bc", "b1", "l.ne", [["var", r1.0], ["imm-i", 7]], r1.1)
+        return xaAirLEmit1("fa", "i64", "l.zext", [["imm-type", "i64"], ["var", r2.0]], r2.1)
     } else if ty == "c-str" {
         return xaAirLEmit1("fa", "i64", "call.rt", [["imm-sym", "rt_ffi_val_to_cstr_buf"], ["var", v]], st)
     } else if xaFfiCFnTyP(ty) != nil {
@@ -3992,10 +3994,12 @@ func xaAirLExtUnmarshalRet(_ rty: Any?, _ rawV: Any?, _ st: Any?) -> Any? {
     } else if rty == "i32" {
         let r1 = xaAirLEmit1("s1", "i64", "l.shl", [["var", rawV], ["imm-i", 32]], st)
         let r2 = xaAirLEmit1("s2", "i64", "l.sar", [["var", r1.0], ["imm-i", 32]], r1.1)
-        return xaAirLEmit1("rv", "val", "call.rt", [["imm-sym", "rt_ffi_i64_to_val"], ["var", r2.0]], r2.1)
+        let r3 = xaAirLEmit1("s3", "i64", "l.shl", [["var", r2.0], ["imm-i", 3]], r2.1)
+        return xaAirLEmit1("rv", "val", "l.fix.word", [["var", r3.0]], r3.1)
     } else if rty == "u32" {
         let r1 = xaAirLEmit1("u1", "i64", "l.and", [["var", rawV], ["imm-i", 4294967295]], st)
-        return xaAirLEmit1("rv", "val", "call.rt", [["imm-sym", "rt_ffi_u64_to_val"], ["var", r1.0]], r1.1)
+        let r2 = xaAirLEmit1("u2", "i64", "l.shl", [["var", r1.0], ["imm-i", 3]], r1.1)
+        return xaAirLEmit1("rv", "val", "l.fix.word", [["var", r2.0]], r2.1)
     } else if rty == "f64" {
         return xaAirLEmit1("rv", "val", "call.rt", [["imm-sym", "rt_ffi_box_f64"], ["var", rawV]], st)
     } else if rty == "f32" {

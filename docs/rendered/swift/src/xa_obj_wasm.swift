@@ -1328,8 +1328,12 @@ func xaObjWasmPpBodyRw(_ body: Any?, _ np: Any?, _ locals: Any?, _ rv: Any?, _ t
     if w == 0 {
         return r
     } else {
+        let noehTry = trapFn < 0
+        let tfn = (noehTry != nil ? -1 - trapFn : trapFn)
         let tail = (w == 2 ? xaObjWasmEnd(xaObjWasmReturn(xaObjWasmEnd(r.0))) : xaObjWasmEnd(r.0))
-        return (xaObjWasmUnreachable((["call", 16, trapFn], tail)), (trapFn, r.1))
+        let a1 = (["call", 16, tfn], tail)
+        let a2 = (noehTry != nil ? xaObjWasmReturn(xaBeWasmPushZeroRets(rv, a1)) : xaObjWasmUnreachable(a1))
+        return (a2, (tfn, r.1))
     }
 }
 

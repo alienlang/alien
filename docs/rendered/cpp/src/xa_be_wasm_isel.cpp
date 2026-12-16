@@ -476,7 +476,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_emit_call_ext(auto ins, auto bi, auto ii, auto fx, auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_ext_args(auto ops, auto vts, auto fx, auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_host_leave_tg(auto fx, auto mc, auto acc);
-[[nodiscard]] AlVal xa_be_wasm_host_leave(auto mc, auto acc);
+[[nodiscard]] AlVal xa_be_wasm_host_leave(auto fx, auto mc, auto acc);
 [[nodiscard]] AlVal xa_be_wasm_host_enter(auto fx, auto mc, auto acc);
 
 /// Local index of an SSA value in the current function (error when unknown).
@@ -944,7 +944,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes. Calls the low-index
 /// outlined `__wasm_chkN` helper when present, falling back to inline checking for custom widths or unit fixtures.
 [[nodiscard]] AlVal xa_be_wasm_chk_addr(auto nb, auto fx, auto mc, auto acc) {
-  const auto snm = xa_be_wasm_chk_stub(nb);
+  const auto snm = al_if(al_truthy(xa_be_wasm_try_noeh_p(mc)), [&]() { return nullptr; }, [&]() { return xa_be_wasm_chk_stub(nb); });
   const auto info = al_if(al_is_null(snm), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info(snm, mc); });
   if (!al_is_null(info)) {
     return xa_obj_wasm_call(al_nth(int64_t{0}, info), acc);
@@ -1048,7 +1048,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Fold 1..4096 into a SIMD memarg: a passing biased check proves base did not wrap and fits wasm32.
 [[nodiscard]] AlVal xa_be_wasm_vmem_addr(auto base, auto off, auto fx, auto mc, auto acc) {
   const auto k = al_if(al_eq(xa_air_v_op_tag(off), al_sym("imm-i")), [&]() { return xa_air_v_op_arg1(off); }, [&]() { return int64_t{0}; });
-  const auto info = xa_be_wasm_fn_info("__wasm_chk16_off", mc);
+  const auto info = al_if(al_truthy(xa_be_wasm_try_noeh_p(mc)), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info("__wasm_chk16_off", mc); });
   if ((!al_is_null(info)) && (int64_t{1} <= k) && (k <= int64_t{4096})) {
     const auto r = xa_be_wasm_op(base, int64_t{126}, nullptr, fx, mc, acc);
     return al_list(
@@ -1673,7 +1673,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_wasm_emit_call(auto ins, auto bi, auto ii, auto fx, auto mc, auto acc) {
   const auto inl = xa_be_wasm_emit_call_inline(ins, bi, ii, fx, mc, acc);
   if (!al_is_null(inl)) {
-    return inl;
+    return al_cons(xa_be_wasm_try_chk(fx, al_tail(inl), al_head(inl)), al_tail(inl));
   } else {
     const auto args = xa_air_inst_args(ins);
     const auto nm = xa_air_v_callee_name(args);
@@ -1716,7 +1716,8 @@ inline std::string al_string_downcase(std::string s) {
         return xa_be_wasm_recv(ds, al_nth(int64_t{2}, cr), nullptr, fx, al_nth(int64_t{0}, cr));
       }
     }();
-    return al_cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a1), al_nth(int64_t{1}, cr));
+    const auto a2 = xa_be_wasm_try_chk(fx, al_nth(int64_t{1}, cr), a1);
+    return al_cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a2), al_nth(int64_t{1}, cr));
   }
 }
 
@@ -1733,7 +1734,7 @@ inline std::string al_string_downcase(std::string s) {
     op(int64_t{82}),
     if_(int64_t{64}),
     call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_err_notfn", mc))),
-    unreach(),
+    xa_be_wasm_acc_append(al_if(al_truthy(xa_be_wasm_try_noeh_p(mc)), [&]() { return xa_be_wasm_try_ret(fx, mc, nullptr); }, [&]() { return xa_obj_wasm_unreachable(nullptr); })),
     end(),
     lget(ta),
     xa_be_wasm_clo_argv(tail_p, fx),
@@ -1775,7 +1776,7 @@ inline std::string al_string_downcase(std::string s) {
     xa_obj_wasm_call_indirect(xa_be_wasm_clo_type(), al_head(r2))
   );
   const auto a4 = al_if((!al_is_null(dsk)), [&]() { return xa_be_wasm_set_pre(xa_air_v_dst_name(al_head(ds)), dsk, int64_t{126}, fx, a3); }, [&]() { return xa_be_wasm_recv(ds, int64_t{126}, nullptr, fx, a3); });
-  return al_cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a4), al_tail(r2));
+  return al_cons(xa_be_wasm_reload_at(bi, ii, xs, fx, xa_be_wasm_try_chk(fx, al_tail(r2), a4)), al_tail(r2));
 }
 
 /// Lower l.alloc: outlined bump fast path via `__wasm_alloc_hdr` (empty live-set) or `__wasm_try_alloc`, storing hdr.
@@ -1808,12 +1809,16 @@ inline std::string al_string_downcase(std::string s) {
       mc,
       xa_obj_wasm_i64_const(sz, xa_be_wasm_slot_pre(sk, fx, acc))
     );
-    return al_cons(xa_be_wasm_set_pre(
-      dn,
-      sk,
-      int64_t{126},
+    return al_cons(xa_be_wasm_try_chk(
       fx,
-      xa_obj_wasm_call(al_nth(int64_t{0}, hdr_info), al_head(r1))
+      al_tail(r1),
+      xa_be_wasm_set_pre(
+        dn,
+        sk,
+        int64_t{126},
+        fx,
+        xa_obj_wasm_call(al_nth(int64_t{0}, hdr_info), al_head(r1))
+      )
     ), al_tail(r1));
   } else {
     const auto r0 = [&]() -> AlVal {
@@ -1831,6 +1836,7 @@ inline std::string al_string_downcase(std::string s) {
             i64(sz),
             call(slow_idx),
             lset(dl),
+            xa_be_wasm_try_chk(fx, mc),
             xa_be_wasm_reload_at(bi, ii, xs, fx),
             end(),
             lget(dl),
@@ -1856,6 +1862,7 @@ inline std::string al_string_downcase(std::string s) {
             xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx),
             i64(sz),
             call(slow_idx),
+            xa_be_wasm_try_chk(fx, mc),
             xa_be_wasm_reload_at(bi, ii, xs, fx),
             end(),
             ltee(dl),
@@ -1871,7 +1878,11 @@ inline std::string al_string_downcase(std::string s) {
             ii,
             xs,
             fx,
-            xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_alloc", mc)), al_head(r))
+            xa_be_wasm_try_chk(
+              fx,
+              al_tail(r),
+              xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_alloc", mc)), al_head(r))
+            )
           ),
           ltee(dl),
           op(int64_t{167})
@@ -1911,9 +1922,11 @@ inline std::string al_string_downcase(std::string s) {
   const auto a2 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = al_head(r1);
     [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_alloc", mc)), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_reload_at(bi, ii, xs, fx, _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_local_tee(tb, _x_th_3);
-    return xa_obj_wasm_op(int64_t{167}, _x_th_4);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_local_set(tb, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_try_chk(fx, mc, _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_be_wasm_reload_at(bi, ii, xs, fx, _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_obj_wasm_local_get(tb, _x_th_5);
+    return xa_obj_wasm_op(int64_t{167}, _x_th_6);
   }();
   const auto r2 = xa_be_wasm_op(op_h, int64_t{126}, nullptr, fx, al_tail(r1), a2);
   const auto a3 = xa_obj_wasm_local_get(
@@ -1926,10 +1939,11 @@ inline std::string al_string_downcase(std::string s) {
     [[maybe_unused]] const auto _x_th_1 = al_head(r4);
     [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i64_const(wbs, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_i64_const((al_truthy(vfill) ? int64_t{1} : int64_t{0}), _x_th_2);
-    return xa_obj_wasm_call(
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_call(
       al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_wasm_alloc_fill", al_tail(r4))),
       _x_th_3
     );
+    return xa_be_wasm_try_chk(fx, al_tail(r4), _x_th_4);
   }();
   return al_cons(xa_be_wasm_set_from_local(xa_air_v_dst_name(al_head(xa_air_inst_dsts(ins))), tb, fx, a5), al_tail(r4));
 }
@@ -1970,8 +1984,9 @@ inline std::string al_string_downcase(std::string s) {
       [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_i64_const(nenv, _x_th_4);
       [[maybe_unused]] const auto _x_th_6 = xa_obj_wasm_i64_const(int64_t{7}, _x_th_5);
       [[maybe_unused]] const auto _x_th_7 = xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_alloc_clo", mc)), _x_th_6);
-      [[maybe_unused]] const auto _x_th_8 = xa_be_wasm_reload_at(bi, ii, xs, fx, _x_th_7);
-      return xa_obj_wasm_local_set(tb, _x_th_8);
+      [[maybe_unused]] const auto _x_th_8 = xa_obj_wasm_local_set(tb, _x_th_7);
+      [[maybe_unused]] const auto _x_th_9 = xa_be_wasm_try_chk(fx, mc, _x_th_8);
+      return xa_be_wasm_reload_at(bi, ii, xs, fx, _x_th_9);
     }();
     const auto r = xa_be_wasm_clo_fill(envs, int64_t{0}, fx, mc, a1);
     return al_cons(xa_be_wasm_set_from_local(dname, tb, fx, al_head(r)), al_tail(r));
@@ -1992,7 +2007,11 @@ inline std::string al_string_downcase(std::string s) {
       return xa_obj_wasm_op(int64_t{124}, _x_th_3);
     }();
     const auto r = xa_be_wasm_op(al_head(envs), int64_t{126}, nullptr, fx, mc, a0);
-    const auto a2 = xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_rem_slot", mc)), al_head(r));
+    const auto a2 = xa_be_wasm_try_chk(
+      fx,
+      al_tail(r),
+      xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_rem_slot", mc)), al_head(r))
+    );
     return xa_be_wasm_clo_fill(al_tail(envs), al_fx_add(i, int64_t{1}), fx, al_tail(r), a2);
   }
 }
@@ -2117,7 +2136,7 @@ inline std::string al_string_downcase(std::string s) {
     op(int64_t{80}),
     if_(int64_t{64}),
     call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_div_zero", mc))),
-    unreach(),
+    xa_be_wasm_acc_append(al_if(al_truthy(xa_be_wasm_try_noeh_p(mc)), [&]() { return xa_be_wasm_try_ret(fx, mc, nullptr); }, [&]() { return xa_obj_wasm_unreachable(nullptr); })),
     end()
   );
   const auto a3 = xa_be_wasm_str_case(
@@ -2446,9 +2465,13 @@ inline std::string al_string_downcase(std::string s) {
     }
   }();
   const auto r2 = xa_be_wasm_op(v, int64_t{126}, nullptr, fx, al_tail(r1), al_head(r1));
-  return al_cons(xa_obj_wasm_call(
-    al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_rem_slot", al_tail(r2))),
-    al_head(r2)
+  return al_cons(xa_be_wasm_try_chk(
+    fx,
+    al_tail(r2),
+    xa_obj_wasm_call(
+      al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_rem_slot", al_tail(r2))),
+      al_head(r2)
+    )
   ), al_tail(r2));
 }
 
@@ -2578,7 +2601,11 @@ inline std::string al_string_downcase(std::string s) {
       al_tail(r1),
       al_head(r1)
     );
-    return al_cons(xa_obj_wasm_call(al_nth(int64_t{0}, sinfo), al_head(r2)), al_tail(r2));
+    return al_cons(xa_be_wasm_try_chk(
+      fx,
+      al_tail(r2),
+      xa_obj_wasm_call(al_nth(int64_t{0}, sinfo), al_head(r2))
+    ), al_tail(r2));
   } else {
     const auto tc = al_get(fx, "tc");
     const auto r0 = xa_be_wasm_op(al_nth(int64_t{2}, args), int64_t{126}, nullptr, fx, mc, acc);
@@ -2879,7 +2906,11 @@ inline std::string al_string_downcase(std::string s) {
       [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_local_get(al_get(fx, "ta"), _x_th_3);
       return xa_obj_wasm_call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_arena_exit", mc)), _x_th_4);
     }();
-    const auto a2 = al_if(al_is_pair(dsts), [&]() { return xa_be_wasm_set(xa_air_v_dst_name(al_head(dsts)), int64_t{126}, fx, a1); }, [&]() { return xa_obj_wasm_drop(a1); });
+    const auto a2 = xa_be_wasm_try_chk(
+      fx,
+      al_tail(r),
+      al_if(al_is_pair(dsts), [&]() { return xa_be_wasm_set(xa_air_v_dst_name(al_head(dsts)), int64_t{126}, fx, a1); }, [&]() { return xa_obj_wasm_drop(a1); })
+    );
     return al_cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a2), al_tail(r));
   } else {
     const auto r = xa_be_wasm_stage(args, int64_t{0}, fx, mc, a0);
@@ -2887,10 +2918,11 @@ inline std::string al_string_downcase(std::string s) {
     const auto a1 = [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = al_head(r);
       [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_scrub_loop(int64_t{0}, al_get(fx, "N"), keep, fx, _x_th_1);
-      return xa_obj_wasm_call(
+      [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_call(
         al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_arena_exit_mv", mc)),
         _x_th_2
       );
+      return xa_be_wasm_try_chk(fx, al_tail(r), _x_th_3);
     }();
     const auto a2 = xa_be_wasm_clear_stage(
       xa_list_len(args),
@@ -3411,6 +3443,7 @@ inline std::string al_string_downcase(std::string s) {
         acc,
         xa_be_wasm_spill(xa_be_wasm_unsynced(bi, ii, xs, fx), fx),
         call(al_nth(int64_t{0}, xa_be_wasm_fn_info("rt_arena_enter", mc))),
+        xa_be_wasm_try_chk(fx, mc),
         xa_be_wasm_reload_at(bi, ii, xs, fx)
       ), mc);
     }()),
@@ -3467,7 +3500,7 @@ inline std::string al_string_downcase(std::string s) {
       [[maybe_unused]] const auto _x_th_1 = al_head(r);
       [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_host_enter(fx, mc, _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_call(al_nth(int64_t{0}, imp), _x_th_2);
-      [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_host_leave(mc, _x_th_3);
+      [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_host_leave(fx, mc, _x_th_3);
       return xa_be_wasm_host_leave_tg(fx, mc, _x_th_4);
     }();
     const auto rvt = al_nth(int64_t{2}, imp);
@@ -3497,14 +3530,22 @@ inline std::string al_string_downcase(std::string s) {
         return xa_be_wasm_set(xa_air_v_dst_name(al_head(dsts)), rvt, fx, a1);
       }
     }();
-    return al_cons(xa_be_wasm_reload_at(bi, ii, xs, fx, a2), al_tail(r));
+    return al_cons(xa_be_wasm_reload_at(bi, ii, xs, fx, xa_be_wasm_try_chk(fx, al_tail(r), a2)), al_tail(r));
   }
 }
 
-/// Push extern-call arguments converted to their host valtypes (i64 raw words wrap to i32 where needed).
+/// Push extern-call arguments converted to their host valtypes (folding constant i32 directly without i64+wrap).
 [[nodiscard]] AlVal xa_be_wasm_ext_args(auto ops, auto vts, auto fx, auto mc, auto acc) {
   if (al_is_null(ops) || al_is_null(vts)) {
     return al_cons(acc, mc);
+  } else if ((al_head(vts) == int64_t{127}) && al_eq(xa_air_v_op_tag(al_head(ops)), al_sym("imm-i"))) {
+    return xa_be_wasm_ext_args(
+      al_tail(ops),
+      al_tail(vts),
+      fx,
+      mc,
+      xa_obj_wasm_i32_const(xa_air_v_op_arg1(al_head(ops)), acc)
+    );
   } else {
     const auto r = xa_be_wasm_op(
       al_head(ops),
@@ -3540,38 +3581,60 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Fast 1-deep global host-import exit: restores `$imp_rec = 0` and `$act = 1` inline when `$act == 0`, memory size is
-/// unchanged, and `$imp_rec == -1`; falls back to `rt_wasm_host_return` on nested depth, host memory.grow, or reentrant traps.
+/// Lazy `$act == 2` host-import exit: 0 calls and 0 memory accesses on non-reentrant calls when memory.size is unchanged;
+/// resyncs memlim on host memory.grow and calls `rt_wasm_host_return(saved_imp_rec)` if a re-entered export trapped
+/// (`$act != 2`) or unwound through a nested host JS exception (`$imp_rec != saved_imp_rec`).
 // local
-[[nodiscard]] AlVal xa_be_wasm_host_leave(auto mc, auto acc) {
-  if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
+[[nodiscard]] AlVal xa_be_wasm_host_leave(auto fx, auto mc, auto acc) {
+  const auto ta = al_get(fx, "ta");
+  const auto a0 = xa_be_wasm_asm(
+    acc,
+    msize(),
+    gget(xa_be_wasm_g_pages(mc)),
+    op(int64_t{71}),
+    if_(int64_t{64}),
+    call_fn("rt_wasm_sync_memlim", mc),
+    end(),
+    gget(xa_be_wasm_g_act()),
+    i32(int64_t{2}),
+    op(int64_t{71}),
+    gget(xa_be_wasm_g_imp_rec()),
+    lget(ta),
+    op(int64_t{82}),
+    op(int64_t{114}),
+    if_(int64_t{64}),
+    lget(ta),
+    call_fn("rt_wasm_host_return", mc),
+    end(),
+    i32(int64_t{1}),
+    gset(xa_be_wasm_g_act())
+  );
+  if (al_truthy(xa_be_wasm_uses_try_p(mc))) {
+    const auto scr = xa_be_wasm_scratch(mc);
+    const auto le = xa_be_wasm_lasterr(mc);
     return xa_be_wasm_asm(
-      acc,
-      gget(xa_be_wasm_g_act()),
-      msize(),
-      gget(xa_be_wasm_g_pages(mc)),
-      op(int64_t{71}),
-      op(int64_t{114}),
-      gget(xa_be_wasm_g_imp_rec()),
-      i64(int64_t{-1}),
-      op(int64_t{82}),
-      op(int64_t{114}),
+      a0,
+      i32((scr + int64_t{56})),
+      mem(int64_t{40}, int64_t{2}, int64_t{0}),
       if_(int64_t{64}),
-      call_fn("rt_wasm_host_return", mc),
-      else_(),
+      i32((scr + int64_t{24})),
+      i32(int64_t{0}),
+      mem(int64_t{54}, int64_t{2}, int64_t{0}),
+      i32((scr + int64_t{72})),
       i64(int64_t{0}),
-      gset(xa_be_wasm_g_imp_rec()),
-      i32(int64_t{1}),
-      gset(xa_be_wasm_g_act()),
+      mem(int64_t{55}, int64_t{3}, int64_t{0}),
+      i32(le),
+      i32(int64_t{0}),
+      mem(int64_t{58}, int64_t{0}, int64_t{0}),
       end()
     );
   } else {
-    return xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_host_return", mc), acc);
+    return a0;
   }
 }
 
-/// Publish suspended caller state for a host import call: 1-deep global fast path (`$imp_rec == 0 -> -1`, zero memory
-/// stores) or cold `__wasm_host_enter_nest` shadow-stack record for reentrant depth >= 2. Call arguments stay on stack.
+/// Lazy host-import entry: save `$imp_rec` in `ta` and set `$act = 2` (0 memory traffic); re-entering exports snapshot
+/// state lazily via `rt_wasm_reenter_push`. Call arguments remain on the operand stack.
 [[nodiscard]] AlVal xa_be_wasm_host_enter(auto fx, auto mc, auto acc) {
   const auto a0 = [&]() -> AlVal {
     if (al_truthy(xa_be_wasm_has_tg_p(mc))) {
@@ -3586,69 +3649,13 @@ inline std::string al_string_downcase(std::string s) {
       return acc;
     }
   }();
-  const auto caps = al_get(mc, "caps");
-  const auto cm = xa_be_wasm_compact_mem_p(mc);
-  const auto save_ad = [&]() -> AlVal {
-    if ((!al_truthy(cm)) && (al_is_null(caps) || (!(al_is_null(al_get(caps, "uses-arena")))))) {
-      return xa_be_wasm_asm(
-        nullptr,
-        i32(xa_be_wasm_tc_arena_depth()),
-        mem(int64_t{41}, int64_t{3}, int64_t{0}),
-        gset(xa_be_wasm_g_fast_ad(mc))
-      );
-    } else {
-      return nullptr;
-    }
-  }();
-  const auto save_fc = [&]() -> AlVal {
-    if ((!al_truthy(cm)) &&
-      (al_is_null(caps) || (!(al_is_null(al_get(caps, "uses-ffi-cleanup")))))) {
-      return xa_be_wasm_asm(
-        nullptr,
-        i32(xa_be_wasm_tc_ffi_top()),
-        mem(int64_t{41}, int64_t{3}, int64_t{0}),
-        gset(xa_be_wasm_g_fast_fc(mc))
-      );
-    } else {
-      return nullptr;
-    }
-  }();
-  const auto save_cs = [&]() -> AlVal {
-    if (!al_truthy(cm)) {
-      return xa_be_wasm_asm(
-        nullptr,
-        i32(xa_be_wasm_tc_cstr_top()),
-        mem(int64_t{41}, int64_t{3}, int64_t{0}),
-        gset(xa_be_wasm_g_fast_cs(mc))
-      );
-    } else {
-      return nullptr;
-    }
-  }();
-  if (al_truthy(xa_be_wasm_has_imp_p(mc))) {
-    return xa_be_wasm_asm(
-      a0,
-      gget(xa_be_wasm_g_imp_rec()),
-      op(int64_t{80}),
-      if_(int64_t{64}),
-      gget(xa_be_wasm_g_ssp()),
-      gset(xa_be_wasm_g_fast_ssp(mc)),
-      gget(xa_be_wasm_g_fp()),
-      gset(xa_be_wasm_g_fast_fp(mc)),
-      xa_be_wasm_acc_append(save_ad),
-      xa_be_wasm_acc_append(save_fc),
-      xa_be_wasm_acc_append(save_cs),
-      i64(int64_t{-1}),
-      gset(xa_be_wasm_g_imp_rec()),
-      i32(int64_t{0}),
-      gset(xa_be_wasm_g_act()),
-      else_(),
-      call_fn("__wasm_host_enter_nest", mc),
-      end()
-    );
-  } else {
-    return xa_be_wasm_asm(a0, call_fn("__wasm_host_enter_nest", mc));
-  }
+  return xa_be_wasm_asm(
+    a0,
+    gget(xa_be_wasm_g_imp_rec()),
+    lset(al_get(fx, "ta")),
+    i32(int64_t{2}),
+    gset(xa_be_wasm_g_act())
+  );
 }
 
 /// Return the `__wasm_w<sk>` stub index when slot `sk` has an outlined compact store stub outside hot loop blocks.

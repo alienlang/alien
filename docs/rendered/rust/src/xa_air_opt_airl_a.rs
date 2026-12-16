@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 175 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1677,6 +1677,21 @@ fn xa_air_opt_l_sr_unsigned_divrem(insts: Vec<Val>, i: i64, n: i64, valtbl: Val,
             let cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
             xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), vec![nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
         }
+    } else if (al_truthy(&(tag0_m.get("?tgt-wasm"))) && (xa_air_opt_u64_pow2_exp(d) < 1)) {
+        let hz = xa_air_opt_tags_has_p(attrs, "nz");
+        if (al_truthy(&(hz)) && al_eq(xa_air_v_op_tag(a1), sym("imm-i")) && (xa_air_v_op_arg1(a1) == d)) {
+            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
+        } else {
+            let nins = xa_air_mk_inst(
+                dsts,
+                opstr,
+                vec![a0, vec![sym("imm-i"), d]],
+                facts,
+                isrc,
+                (if al_truthy(&(hz)) { attrs } else { xa_air_opt_attrs_set(attrs, "nz", true) })
+            );
+            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
+        }
     } else {
         let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
         let sr = xa_air_opt_l_emit_udivrem_sr(is_rem, dsts, a0, d, facts, isrc, attrs, valtbl, tmp_id, acc0);
@@ -1731,6 +1746,21 @@ fn xa_air_opt_l_sr_signed_divrem(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, b
             let nins = xa_air_mk_inst(dsts, "l.add", vec![a0, vec![sym("imm-i"), 0]], facts, isrc, attrs);
             let cr = xa_air_opt_l_copy_to_op(d0, a0, "i64", valtbl, tag0_m, ci64_m, def_m, fit61_m, subst);
             xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), vec![nth(4, cr), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
+        }
+    } else if (al_truthy(&(tag0_m.get("?tgt-wasm"))) && (xa_air_opt_u64_pow2_exp(d) < 1)) {
+        let hz = xa_air_opt_tags_has_p(attrs, "nz");
+        if (al_truthy(&(hz)) && al_eq(xa_air_v_op_tag(a1), sym("imm-i")) && (xa_air_v_op_arg1(a1) == d)) {
+            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
+        } else {
+            let nins = xa_air_mk_inst(
+                dsts,
+                opstr,
+                vec![a0, vec![sym("imm-i"), d]],
+                facts,
+                isrc,
+                (if al_truthy(&(hz)) { attrs } else { xa_air_opt_attrs_set(attrs, "nz", true) })
+            );
+            xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
         }
     } else {
         let acc0 = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
@@ -2440,9 +2470,8 @@ pub fn xa_air_opt_l_sr_rpo_loop(rpo: Val, blocks: Val, valtbl: Val, tag0_m: Val,
     }
 }
 
-/// Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
-/// Returns (blocks changed rpo-pair has-hcase).
-pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_hnd: Val) -> Val {
+/// Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
+pub fn xa_air_opt_l_sr_with_rpo_opt_tgt(blocks: Val, valtbl: Val, blkidx: Val, has_hnd: Val, wasm_p: Val) -> Val {
     let nb = blocks.len();
     if (nb <= 0) {
         vec![blocks, None, None, None]
@@ -2452,8 +2481,7 @@ pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_h
         } else {
             xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd)
         };
-        let rpo = head(rpo_pair);
-        let rr = xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), 0, HashMap::new(), None, None);
+        let rr = xa_air_opt_l_sr_rpo_loop(head(rpo_pair), blocks, valtbl, (if al_truthy(&(wasm_p)) { map_put(HashMap::new(), "?tgt-wasm", true) } else { HashMap::new() }), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), 0, HashMap::new(), None, None);
         let subst = nth(0, rr);
         let blks_m = nth(1, rr);
         let cfg_chg = nth(2, rr);
@@ -2466,8 +2494,7 @@ pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_h
             } else {
                 xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None)
             };
-            let all_vis = (xa_air_opt_rn_count(tail(rpo_pair)) == nb);
-            let blks1 = if ((subst.len() == 0) || al_truthy(&(all_vis))) {
+            let blks1 = if ((subst.len() == 0) || (xa_air_opt_rn_count(tail(rpo_pair)) == nb)) {
                 blks0
             } else {
                 xa_air_opt_apply_subst_blks(blks0, 0, blks0.len(), subst, None)
@@ -2477,25 +2504,46 @@ pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_h
     }
 }
 
-/// Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
+pub fn xa_air_opt_l_sr_with_rpo_opt(blocks: Val, valtbl: Val, blkidx: Val, has_hnd: Val) -> Val {
+    xa_air_opt_l_sr_with_rpo_opt_tgt(blocks, valtbl, blkidx, has_hnd, None)
+}
+
 pub fn xa_air_opt_l_sr_with_rpo(blocks: Val, valtbl: Val, blkidx: Val) -> Val {
     let nb = blocks.len();
     xa_air_opt_l_sr_with_rpo_opt(blocks, valtbl, blkidx, (if (nb <= 1) { None } else { xa_air_opt_has_handler_p(blocks, 0, nb) }))
 }
 
-/// Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 pub fn xa_air_opt_l_sr_core(blocks: Val, valtbl: Val, blkidx: Val) -> Val {
     let sr = xa_air_opt_l_sr_with_rpo(blocks, valtbl, blkidx);
     cons(nth(0, sr), nth(1, sr))
 }
 
-/// Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
+pub fn xa_air_opt_wasm_div_p(fn_: Val) -> Val {
+    let at = xa_air_fn_attrs(fn_);
+    if al_truthy(&(xa_air_v_has_attr_p(at, "tgt-wasm"))) {
+        al_or(
+            xa_air_v_has_attr_p(at, "no-loop-vec"),
+            || al_or(
+                xa_air_v_has_attr_p(at, "opt-size"),
+                || al_or(
+                    xa_air_v_has_attr_p(at, "wasm-compact"),
+                    || (!(al_truthy(&(xa_air_v_has_attr_p(at, "loop-opt")))))
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
 pub fn xa_air_opt_l_sr(fn_: Val) -> Val {
-    let sr = xa_air_opt_l_sr_core(xa_air_fn_blocks(fn_), xa_air_fn_valtbl(fn_), xa_air_fn_blkidx(fn_));
-    if tail(sr).is_none() {
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = blks.len();
+    let sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blks, xa_air_fn_valtbl(fn_), xa_air_fn_blkidx(fn_), (if (nb <= 1) { None } else { xa_air_opt_has_handler_p(blks, 0, nb) }), xa_air_opt_wasm_div_p(fn_));
+    if (nth(1, sr)).is_none() {
         fn_
     } else {
-        xa_air_opt_rebuild_fn(fn_, head(sr))
+        xa_air_opt_rebuild_fn(fn_, nth(0, sr))
     }
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 212 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4550,13 +4550,13 @@ def xa_air_ipa_svnm_promote_loop(fns, clean_m, acc):
 
 # Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
 # after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
-def xa_air_opt_l_sc_sr_cascade(blks, blkidx, valtbl, rr, has_hnd, has_hcase, chg, rem):
+def xa_air_opt_l_sc_sr_cascade_tgt(blks, blkidx, valtbl, rr, has_hnd, has_hcase, chg, rem, wasm_p):
     if ((rem <= 0) or (al_len(blks) <= 1)):
         return [blks, blkidx, chg, rr]
     else:
         vr0 = xa_air_opt_rebuild_vt_loop(blks, 0, al_len(blks), {}, None, 0)
         vt0 = (valtbl if (vr0 is None) else nth(0, vr0))
-        sr = xa_air_opt_l_sr_with_rpo_opt(blks, vt0, blkidx, has_hnd)
+        sr = xa_air_opt_l_sr_with_rpo_opt_tgt(blks, vt0, blkidx, has_hnd, wasm_p)
         sr_blks = nth(0, sr)
         sr_chg = nth(1, sr)
         if (not al_truthy(sr_chg)):
@@ -4577,9 +4577,12 @@ def xa_air_opt_l_sc_sr_cascade(blks, blkidx, valtbl, rr, has_hnd, has_hcase, chg
             sc_chg = nth(2, sc)
             sc_rr = nth(3, sc)
             if (al_truthy(tail(tr)) or al_truthy(sc_chg)):
-                return xa_air_opt_l_sc_sr_cascade(sc_blks, sc_bi, vt0, sc_rr, has_hnd, has_hcase, True, al_wrap((rem - 1)))
+                return xa_air_opt_l_sc_sr_cascade_tgt(sc_blks, sc_bi, vt0, sc_rr, has_hnd, has_hcase, True, al_wrap((rem - 1)), wasm_p)
             else:
                 return [sc_blks, sc_bi, True, sc_rr]
+
+def xa_air_opt_l_sc_sr_cascade(blks, blkidx, valtbl, rr, has_hnd, has_hcase, chg, rem):
+    return xa_air_opt_l_sc_sr_cascade_tgt(blks, blkidx, valtbl, rr, has_hnd, has_hcase, chg, rem, None)
 
 # Collects vars consumed outside `(l.eq|l.ne X 0)` (car) and outside `(l.and X 7)` (cdr) across all blocks.
 def xa_air_r2u64_tq_blks(blocks: list[Any], b: int, nb: int, zq, aq):

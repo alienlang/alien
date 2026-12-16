@@ -2582,3 +2582,346 @@
     ((= f64-bits 4602678819172646912) 1056964608)
     ((= f64-bits 4611686018427387904) 1073741824)
     (t nil)))
+
+;; True when this module reaches `rt_b_xa_try` (`!try`).
+(def xa-be-wasm-uses-try-p (mc)
+  (let ((c (get mc "caps"))) (and (not (null c)) (not (null (get c "uses-try"))))))
+
+;; True when `xa-try` runs in `--wasm-no-eh` mode (error-flag unwinding, zero Wasm EH opcodes).
+(def xa-be-wasm-try-noeh-p (mc)
+  (and (xa-be-wasm-uses-try-p mc) (not (null (xa-be-wasm-o mc "no-eh")))))
+
+;; Push zero default return value(s) matching `rvts` during `--wasm-no-eh` `xa-try` unwinding.
+(def xa-be-wasm-push-zero-rets (rvts acc)
+  (if (null rvts)
+    acc
+    (let ((vt (car rvts)))
+      (xa-be-wasm-push-zero-rets (cdr rvts)
+        (cond
+          ((fx= vt 126) (xa-obj-wasm-i64-const 0 acc))
+          ((fx= vt 127) (xa-obj-wasm-i32-const 0 acc))
+          ((fx= vt 124) (xa-obj-wasm-f64-const-bits 0 acc))
+          ((fx= vt 125) (xa-obj-wasm-f32-const-bits 0 acc))
+          ((fx= vt 123) (xa-r4w-vzero acc))
+          (t (xa-obj-wasm-i64-const 0 acc)))))))
+
+;; Tail emitted inside `trap-if-r`: returns zero defaults matching `rv` under `--wasm-no-eh` `xa-try`, else `unreachable`.
+(def xa-be-wasm-trap-tail (rv mc acc)
+  (if (xa-be-wasm-try-noeh-p mc)
+    (xa-obj-wasm-return (xa-be-wasm-push-zero-rets rv acc))
+    (xa-obj-wasm-unreachable acc)))
+
+;; Pop `fx`'s shadow frame and return zero default value(s) during `--wasm-no-eh` `xa-try` unwinding.
+(def xa-be-wasm-try-ret (fx mc acc)
+  (xa-obj-wasm-return (xa-be-wasm-epi fx mc (xa-be-wasm-push-zero-rets (get fx "res") acc))))
+
+;; Emit an error-flag unwind check after a potentially-trapping call in `--wasm-no-eh` `xa-try` modules (no-op otherwise).
+(def xa-be-wasm-try-chk (fx mc acc)
+  (if (not (xa-be-wasm-try-noeh-p mc))
+    acc
+    (let ((fnm (get fx "name")))
+      (if (or (equal fnm "rt_b_xa_try") (equal fnm "rt_wasm_try_msg"))
+        acc
+        (xa-be-wasm-asm acc
+          (i32 (+ (xa-be-wasm-scratch mc) 60)) (mem 40 2 0)
+          (if 64) (xa-be-wasm-try-ret fx mc) (end))))))
+
+;; Materialize the caught error string: returns any untruncated user string stashed at `scr+72` directly (clearing
+;; `scr+72`/`lasterr`), else copies the `lasterr` buffer (stripping leading `"LispError: "` while preserving exact
+;; native newline semantics) into an Alien string (falling back to `rt_val_empty_str` on OOM).
+(def xa-be-wasm-try-msg-body (mc)
+  (if (not (xa-be-wasm-uses-try-p mc))
+    (list nil (xa-obj-wasm-i64-const 7 nil))
+    (let* ((le (xa-be-wasm-lasterr mc))
+           (scr (xa-be-wasm-scratch mc))
+           (scr24 (+ scr 24))
+           (scr60 (+ scr 60))
+           (scr72 (+ scr 72))
+           (noeh (not (null (xa-be-wasm-o mc "no-eh"))))
+           (alloc-str (if noeh
+                        (xa-be-wasm-asm nil (lget 0) (op 173) (call-fn "rt_str_alloc" mc))
+                        (xa-be-wasm-asm nil
+                          (gget (xa-be-wasm-g-ssp)) (lset 3)
+                          (gget (xa-be-wasm-g-fp)) (lset 4)
+                          (gget (xa-be-wasm-g-tsb)) (lset 5)
+                          (try 126) (lget 0) (op 173) (call-fn "rt_str_alloc" mc)
+                          (catch (xa-be-wasm-exit-tag))
+                          (lget 3) (gset (xa-be-wasm-g-ssp))
+                          (lget 4) (gset (xa-be-wasm-g-fp))
+                          (lget 5) (gset (xa-be-wasm-g-tsb))
+                          (i64 0) (end)))))
+      (list (if noeh (list 127 127 126) (list 127 127 126 126 126 127))
+        (xa-be-wasm-asm nil
+          (i32 scr72) (mem 41 3 0) (ltee 2) (i64 0) (op 82)
+          (if 126)
+          (i32 scr72) (i64 0) (mem 55 3 0)
+          (i32 scr24) (i32 0) (mem 54 2 0)
+          (i32 le) (i32 0) (mem 58 0 0)
+          (lget 2)
+          (else)
+          (i32 scr24) (mem 40 2 0) (lset 0)
+          (i32 le) (lset 1)
+          (lget 0) (i32 11) (op 78)
+          (if 64)
+          (lget 1) (mem 40 0 0) (i32 1886611788) (op 70)
+          (lget 1) (mem 40 0 4) (i32 1869771333) (op 70) (op 113)
+          (lget 1) (mem 45 0 8) (i32 114) (op 70) (op 113)
+          (lget 1) (mem 45 0 9) (i32 58) (op 70) (op 113)
+          (lget 1) (mem 45 0 10) (i32 32) (op 70) (op 113)
+          (if 64)
+          (lget 1) (i32 11) (op 106) (lset 1)
+          (lget 0) (i32 11) (op 107) (lset 0)
+          (end) (end)
+          (xa-be-wasm-acc-append alloc-str) (ltee 2)
+          (op 80)
+          (if 126)
+          (i32 scr60) (i32 0) (mem 54 2 0)
+          (i32 scr24) (i32 0) (mem 54 2 0)
+          (i32 le) (i32 0) (mem 58 0 0)
+          (xa-be-wasm-addr32 "rt_val_empty_str" 0) (mem 41 3 0)
+          (else)
+          (lget 2) (op 167) (i32 14) (op 106) (lget 1) (lget 0) (mcopy)
+          (i32 scr24) (i32 0) (mem 54 2 0)
+          (i32 le) (i32 0) (mem 58 0 0)
+          (lget 2) (end) (end))))))
+
+;; Push GC-rooted O(1) cached `'ok` or `'err` symbol from `rt_wasm_try_syms + off` (interning lazily once if 0).
+(def- xa-be-wasm-try-sym (off lbl nlen mc)
+  (xa-be-wasm-asm nil
+    (xa-be-wasm-addr32 "rt_wasm_try_syms" off) (mem 41 3 0) (ltee 1) (op 80)
+    (if 126)
+    (xa-be-wasm-addr32 "rt_wasm_try_syms" off)
+    (xa-be-wasm-addr64 lbl 0) (i64 nlen) (call-fn "rt_intern_buf" mc) (ltee 1)
+    (mem 55 3 0) (lget 1)
+    (else) (lget 1) (end)))
+
+;; Body of `rt_b_xa_try(clo: val) -> #(ok res) | #(err msg)`: catches every Alien runtime error under BOTH Wasm EH
+;; (`try/catch`, with `catch_all` restoring `try_depth` and outer tail-guard globals on host exceptions) and no-EH
+;; `--wasm-no-eh` (`scr+56`/`scr+60`). Preserves outer `$tg_ssp`/`$tg_state`, caches `'ok`/`'err` in GC-rooted O(1)
+;; `rt_wasm_try_syms`, and never poisons outer busy handles.
+(def xa-be-wasm-xa-try-body (mc)
+  (if (not (xa-be-wasm-uses-try-p mc))
+    (list nil (xa-obj-wasm-i64-const 7 nil))
+    (let* ((fx (put (put (xa-be-wasm-gen-fx 1 2) "has-hnd" t) "res" (list 126)))
+           (sv 14) (tg-s 20) (tg-v 21)
+           (tg-p (xa-be-wasm-has-tg-p mc))
+           (scr (xa-be-wasm-scratch mc))
+           (le (xa-be-wasm-lasterr mc))
+           (scr24 (+ scr 24)) (scr56 (+ scr 56)) (scr60 (+ scr 60)) (scr72 (+ scr 72))
+           (noeh (not (null (xa-be-wasm-o mc "no-eh"))))
+           (tg-save (if tg-p
+                      (xa-be-wasm-asm nil
+                        (gget (xa-be-wasm-g-tg-ssp)) (lset tg-s) (gget (xa-be-wasm-g-tg-state)) (lset tg-v)
+                        (i64 0) (gset (xa-be-wasm-g-tg-ssp)) (i64 0) (gset (xa-be-wasm-g-tg-state)))
+                      nil))
+           (tg-rest (if tg-p
+                      (xa-be-wasm-asm nil
+                        (lget tg-s) (gset (xa-be-wasm-g-tg-ssp)) (lget tg-v) (gset (xa-be-wasm-g-tg-state)))
+                      nil))
+           (dec-d (xa-be-wasm-asm nil (i32 scr56) (i32 scr56) (mem 40 2 0) (i32 1) (op 107) (mem 54 2 0)))
+           (mk-vec (if noeh
+                     (xa-be-wasm-asm nil (i32 scr60) (mem 40 2 0) (if 126) (i64 7) (else) (i64 2) (lget (get fx "tsb")) (op 173) (call-fn "rt_b_vec" mc) (end))
+                     (xa-be-wasm-asm nil (i64 2) (lget (get fx "tsb")) (op 173) (call-fn "rt_b_vec" mc))))
+           (ok-vec (xa-be-wasm-asm nil
+                     (xa-be-wasm-acc-append tg-rest)
+                     (xa-be-wasm-slot-put 0 (xa-be-wasm-try-sym 0 "rt_wasm_ok" 2 mc) fx)
+                     (xa-be-wasm-acc-append mk-vec)))
+           (err-vec (xa-be-wasm-asm nil
+                      (xa-be-wasm-restore-state sv mc)
+                      (xa-be-wasm-acc-append tg-rest)
+                      (xa-be-wasm-slot-put 1 (xa-be-wasm-asm nil (call-fn "rt_wasm_try_msg" mc)) fx)
+                      (xa-be-wasm-acc-append dec-d)
+                      (xa-be-wasm-slot-put 0 (xa-be-wasm-try-sym 8 "rt_wasm_err" 3 mc) fx)
+                      (xa-be-wasm-acc-append mk-vec)))
+           (core (if noeh
+                   (xa-be-wasm-asm nil
+                     (i32 scr60) (i32 0) (mem 54 2 0)
+                     (xa-be-wasm-slot-put 1 (xa-be-wasm-asm nil (xa-be-wasm-slot-get 0 fx) (i64 0) (i64 0) (call-fn "rt_call_clo" mc)) fx)
+                     (i32 scr60) (mem 40 2 0)
+                     (if 126)
+                     (i32 scr60) (i32 0) (mem 54 2 0)
+                     (xa-be-wasm-acc-append err-vec)
+                     (else)
+                     (xa-be-wasm-acc-append dec-d)
+                     (xa-be-wasm-acc-append ok-vec)
+                     (end))
+                   (xa-be-wasm-asm nil
+                     (try 127)
+                     (xa-be-wasm-slot-put 1 (xa-be-wasm-asm nil (xa-be-wasm-slot-get 0 fx) (i64 0) (i64 0) (call-fn "rt_call_clo" mc)) fx)
+                     (i32 0)
+                     (catch (xa-be-wasm-exit-tag))
+                     (i32 1)
+                     (catch-all)
+                     (i32 scr72) (i64 0) (mem 55 3 0)
+                     (xa-be-wasm-acc-append dec-d)
+                     (xa-be-wasm-restore-state sv mc)
+                     (xa-be-wasm-acc-append tg-rest)
+                     (rethrow 0)
+                     (end)
+                     (if 126)
+                     (xa-be-wasm-acc-append err-vec)
+                     (else)
+                     (xa-be-wasm-acc-append dec-d)
+                     (xa-be-wasm-acc-append ok-vec)
+                     (end)))))
+      (list (xa-append-fast (xa-be-wasm-gen-locals) (xa-append-fast (xa-be-wasm-state-locals) (list 126 126)))
+        (xa-be-wasm-asm nil
+          (lget 0) (i64 7) (op 131) (i64 4) (op 82)
+          (xa-be-wasm-acc-append
+            (if noeh
+              (xa-be-wasm-asm nil (if 64) (call-fn "rt_wasm_bad_try_trap" mc) (i64 7) (ret) (end))
+              (xa-be-wasm-asm nil (trap-if "rt_wasm_bad_try_trap" mc))))
+          (xa-be-wasm-pro fx mc)
+          (xa-be-wasm-slot-put 0 (xa-obj-wasm-local-get 0 nil) fx)
+          (xa-be-wasm-slot-put 1 (xa-obj-wasm-i64-const 7 nil) fx)
+          (xa-be-wasm-save-state sv mc)
+          (xa-be-wasm-acc-append tg-save)
+          (i32 scr24) (i32 0) (mem 54 2 0)
+          (i32 scr72) (i64 0) (mem 55 3 0)
+          (i32 le) (i32 0) (mem 58 0 0)
+          (i32 scr56) (i32 scr56) (mem 40 2 0) (i32 1) (op 106) (mem 54 2 0)
+          (xa-be-wasm-acc-append core)
+          (xa-be-wasm-epi fx mc))))))
+
+;; Body of `alien_gc_stats(out_ptr: i32) -> i32`: bounds-checks `[out_ptr, out_ptr + 40)` against `[4096, memory.size*64KiB)`
+;; and writes `{bytes_alloc, bytes_live, bytes_peak, minor_cnt, major_cnt}` (5 x i64). Guards `nur_used` against arena `$hp`,
+;; includes live direct old-space bump usage `old_bump - old_start`, and maintains monotonic `bytes_peak >= bytes_live`
+;; in `scr+64` across both compact-TC and full-TC modules.
+(def xa-be-wasm-gc-stats-body (mc)
+  (let* ((tc (xa-be-wasm-tc-base))
+         (scr64 (+ (xa-be-wasm-scratch mc) 64))
+         (cm (xa-be-wasm-compact-mem-p mc))
+         (los-add (if cm nil (xa-be-wasm-asm nil (i32 (+ tc 69992)) (mem 41 3 0) (op 124))))
+         (pk-tc (if cm
+                  nil
+                  (xa-be-wasm-asm nil
+                    (i32 (+ tc 69968)) (mem 41 3 0) (ltee 4) (lget 2) (op 86)
+                    (if 64) (lget 4) (lset 2) (end)))))
+    ;; locals: param 0 = out_ptr (i32), 1 = nur_used (i64), 2 = peak (i64), 3 = cur_live/tmp (i64), 4 = pk_tmp/ob (i64)
+    (list (list 126 126 126 126)
+      (xa-be-wasm-asm nil
+        ;; Wrap-safe bounds check: out_ptr < 4096 || (u64)out_ptr + 40 > (u64)memory.size << 16 -> -1.
+        (lget 0) (i32 4096) (op 73)
+        (lget 0) (op 173) (i64 40) (op 124) (msize) (op 173) (i64 16) (op 134) (op 86)
+        (op 114)
+        (if 64) (i32 -1) (ret) (end)
+        ;; Arena-safe nur_used = (ns != 0 && $hp >=u ns && $hp <=u ne) ? ($hp - ns) : 0.
+        (i32 (+ tc 16)) (mem 41 3 0) (ltee 3) (i64 0) (op 82)
+        (gget (xa-be-wasm-g-hp)) (lget 3) (op 90) (op 113)
+        (gget (xa-be-wasm-g-hp)) (i32 (+ tc 24)) (mem 41 3 0) (op 88) (op 113)
+        (if 126) (gget (xa-be-wasm-g-hp)) (lget 3) (op 125) (else) (i64 0) (end)
+        (lset 1)
+        ;; out[0] = bytes_alloc = tc[160] + nur_used.
+        (lget 0) (i32 (+ tc 160)) (mem 41 3 0) (lget 1) (op 124) (mem 55 3 0)
+        ;; old_used = (os != 0 && ob >=u os && ob <=u oe) ? (ob - os) : 0.
+        (i32 (+ tc 40)) (mem 41 3 0) (ltee 3) (i64 0) (op 82)
+        (i32 (+ tc 56)) (mem 41 3 0) (ltee 4) (lget 3) (op 90) (op 113)
+        (lget 4) (i32 (+ tc 48)) (mem 41 3 0) (op 88) (op 113)
+        (if 126) (lget 4) (lget 3) (op 125) (else) (i64 0) (end)
+        (ltee 4)
+        ;; out[8] = bytes_live = max(tc[168], old_used) + nur_used (+ tc[69992] when full TC).
+        (i32 (+ tc 168)) (mem 41 3 0) (ltee 3) (op 86)
+        (if 126) (lget 4) (else) (lget 3) (end)
+        (lget 1) (op 124) (xa-be-wasm-acc-append los-add) (lset 3)
+        (lget 0) (lget 3) (mem 55 3 8)
+        ;; out[16] = bytes_peak = max(scr[64], tc[69968], cur_live); write back monotonic peak to scr[64].
+        (i32 scr64) (mem 41 3 0) (lset 2)
+        (xa-be-wasm-acc-append pk-tc)
+        (lget 3) (lget 2) (op 86)
+        (if 64) (lget 3) (lset 2) (i32 scr64) (lget 2) (mem 55 3 0) (end)
+        (lget 0) (lget 2) (mem 55 3 16)
+        ;; out[24] = minor_cnt = tc[144]; out[32] = major_cnt = tc[152].
+        (lget 0) (i32 (+ tc 144)) (mem 41 3 0) (mem 55 3 24)
+        (lget 0) (i32 (+ tc 152)) (mem 41 3 0) (mem 55 3 32)
+        (i32 0)))))
+
+;; Body of `rt_wasm_reenter_push`: called lazily ONLY when an export/helper re-enters Wasm while `$act == 2`.
+;; Pushes an 80-byte recovery record onto the shadow stack saving `{prev_imp_rec, $fp, arena_depth, ffi_top, cstr_top,
+;; try_depth|err_flag, $tg_ssp, $tg_state, try_err_val}`, clears try/tg cells, sets `$imp_rec = rec`, `$act = 1`.
+(def xa-be-wasm-reenter-push-body (mc)
+  (let* ((cm (xa-be-wasm-compact-mem-p mc))
+         (tg-p (xa-be-wasm-has-tg-p mc))
+         (try-p (xa-be-wasm-uses-try-p mc))
+         (scr (xa-be-wasm-scratch mc))
+         (scr56 (+ scr 56))
+         (scr60 (+ scr 60))
+         (scr72 (+ scr 72))
+         (st-fn (if (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc)) "rt_wasm_stack_trap" "rt_sb_stack_err"))
+         (ad-fr (if cm (xa-obj-wasm-i64-const 0 nil) (xa-be-wasm-asm nil (i32 (xa-be-wasm-tc-arena-depth)) (mem 41 3 0))))
+         (fc-fr (if cm (xa-obj-wasm-i64-const 0 nil) (xa-be-wasm-asm nil (i32 (xa-be-wasm-tc-ffi-top)) (mem 41 3 0))))
+         (cs-fr (if cm (xa-obj-wasm-i64-const 0 nil) (xa-be-wasm-asm nil (i32 (xa-be-wasm-tc-cstr-top)) (mem 41 3 0)))))
+    (xa-be-wasm-asm nil
+      (gget (xa-be-wasm-g-ssp)) (i64 (xa-be-wasm-host-rec-size)) (op 125) (ltee 0)
+      (i64 (xa-be-wasm-shadow-soft-mc mc)) (op 83)
+      (if 64) (call-fn st-fn mc)
+      (xa-be-wasm-acc-append (if (xa-be-wasm-try-noeh-p mc) (xa-be-wasm-asm nil (i32 scr60) (i32 0) (mem 54 2 0)) nil))
+      (unreach) (end)
+      (lget 0) (gset (xa-be-wasm-g-ssp))
+      (lget 0) (op 167) (gget (xa-be-wasm-g-imp-rec)) (mem 55 3 0)
+      (lget 0) (op 167) (gget (xa-be-wasm-g-fp)) (mem 55 3 8)
+      (lget 0) (op 167) (xa-be-wasm-acc-append ad-fr) (mem 55 3 16)
+      (lget 0) (op 167) (xa-be-wasm-acc-append fc-fr) (mem 55 3 24)
+      (lget 0) (op 167) (xa-be-wasm-acc-append cs-fr) (mem 55 3 32)
+      (xa-be-wasm-acc-append
+        (if try-p
+          (xa-be-wasm-asm nil
+            (lget 0) (op 167) (i32 scr56) (mem 40 2 0) (mem 54 2 40)
+            (lget 0) (op 167) (i32 scr60) (mem 40 2 0) (mem 54 2 44)
+            (lget 0) (op 167) (i32 scr72) (mem 41 3 0) (mem 55 3 64)
+            (i32 scr56) (i32 0) (mem 54 2 0)
+            (i32 scr60) (i32 0) (mem 54 2 0)
+            (i32 scr72) (i64 0) (mem 55 3 0))
+          nil))
+      (xa-be-wasm-acc-append
+        (if tg-p
+          (xa-be-wasm-asm nil
+            (lget 0) (op 167) (gget (xa-be-wasm-g-tg-ssp)) (mem 55 3 48)
+            (lget 0) (op 167) (gget (xa-be-wasm-g-tg-state)) (mem 55 3 56)
+            (i64 0) (gset (xa-be-wasm-g-tg-ssp))
+            (i64 0) (gset (xa-be-wasm-g-tg-state)))
+          nil))
+      (lget 0) (gset (xa-be-wasm-g-imp-rec))
+      (i32 1) (gset (xa-be-wasm-g-act)))))
+
+;; Body of `rt_wasm_reenter_pop`: called on export/helper exit when `$imp_rec != 0`, restoring the suspended outer
+;; host-import caller's `$ssp`, `$fp`, arenas, FFI, c-str, `try_depth`/`err_flag`/`try_err_val`, `$tg_*`, `$imp_rec`, and `$act = 2`.
+(def xa-be-wasm-reenter-pop-body (mc)
+  (let* ((tg-p (xa-be-wasm-has-tg-p mc))
+         (try-p (xa-be-wasm-uses-try-p mc))
+         (scr (xa-be-wasm-scratch mc))
+         (scr56 (+ scr 56))
+         (scr60 (+ scr 60))
+         (scr72 (+ scr 72)))
+    (xa-be-wasm-asm nil
+      (xa-be-wasm-restore-imp-rec mc)
+      (xa-be-wasm-acc-append
+        (if try-p
+          (xa-be-wasm-asm nil
+            (i32 scr56) (lget 0) (mem 40 2 40) (mem 54 2 0)
+            (i32 scr60) (lget 0) (mem 40 2 44) (mem 54 2 0)
+            (i32 scr72) (lget 0) (mem 41 3 64) (mem 55 3 0))
+          nil))
+      (xa-be-wasm-acc-append
+        (if tg-p
+          (xa-be-wasm-asm nil
+            (lget 0) (mem 41 3 48) (gset (xa-be-wasm-g-tg-ssp))
+            (lget 0) (mem 41 3 56) (gset (xa-be-wasm-g-tg-state)))
+          nil))
+      (i32 2) (gset (xa-be-wasm-g-act))
+      (lget 0) (mem 41 3 0) (gset (xa-be-wasm-g-imp-rec))
+      (lget 0) (op 173) (i64 (xa-be-wasm-host-rec-size)) (op 124) (gset (xa-be-wasm-g-ssp)))))
+
+;; Extra `xa-try` string-stashing helpers (`rt_try_stash_str`, `rt_try_stash_argv`) preserving untruncated caught
+;; `(error ...)` messages of any length (parsed from compact source via `xa-std-parse-lisp`: 0 B quote-init `.text`).
+(def xa-be-wasm-diet-try-stash-routines (arena-p)
+  (xa-std-parse-lisp
+    (cat
+      "(routine \"rt_try_stash_str\" ((s val)) -> (i64) (attrs noguard) (let ((sc i64 (sym-addr \"rt_wasm_scratch_cells\"))) (if (or (== (zext i64 (load i32 (i64->ptr (+ sc 56)) 0)) 0) (!= (and (val->i64 s) 7) 2)) (ret 0)) "
+      (if arena-p
+        "(if (!= (tc-load arena-depth) 0) (let ((n i64 (load i64 (i64->ptr (- (val->i64 s) 2)) 8))) (if (<= n 4084) (ret 0)) (let* ((sz i64 (and (+ n 24) -8)) (p i64 (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 n) (store i64 pp (- sz 8) 0) (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ (- (val->i64 s) 2) 16)) n) (store i64 (i64->ptr (+ sc 72)) 0 (or p 2)) (ret 1)))) "
+        "")
+      "(store i64 (i64->ptr (+ sc 72)) 0 (val->i64 s)) (ret 1))) (routine \"rt_try_stash_argv\" ((argc i64) (av i64)) -> () (attrs noguard) (let ((sc i64 (sym-addr \"rt_wasm_scratch_cells\"))) (if (or (== (zext i64 (load i32 (i64->ptr (+ sc 56)) 0)) 0) (< (zext i64 (load i32 (i64->ptr (+ sc 24)) 0)) 4095) (<= argc 1) (u> argc 67108862)) (ret)) (let* ((vsz i64 (+ 16 (shl argc 3))) (vp i64 (call \"rt_alloc\" vsz)) (vpp ptr (i64->ptr vp)) (vv val (i64->val (or vp 5))) (i i64 0) (tot i64 (- argc 1))) (store i64 vpp 0 (or (shl vsz 8) 104)) (store i64 vpp 8 argc) (while (< i argc) (storex val vpp i 8 16 (nil)) (set! i (+ i 1))) (set! i 0) (while (< i argc) (let* ((a val (loadx val (i64->ptr av) i 8 0)) (s val (if (== (and (val->i64 a) 7) 2) a (call \"rt_b_format_sexp\" a)))) (set! tot (+ tot (load i64 (i64->ptr (- (val->i64 s) 2)) 8))) (if (u> tot 536870880) (ret)) (call-void \"rt_rem_slot\" (+ (- (val->i64 vv) 5) (+ 16 (shl i 3))) (val->i64 s))) (set! i (+ i 1))) (let ((out val (nil)) (dst i64 0) (pos i64 0)) "
+      (if arena-p
+        "(if (!= (tc-load arena-depth) 0) (let* ((sz i64 (and (+ tot 24) -8)) (p i64 (call \"rt_old_alloc\" sz)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl sz 8) 16)) (store i64 pp 8 tot) (store i64 pp (- sz 8) 0) (set! out (i64->val (or p 2)))) (set! out (call \"rt_str_alloc\" tot))) "
+        "(set! out (call \"rt_str_alloc\" tot)) ")
+      "(set! dst (+ (- (val->i64 out) 2) 16)) (set! i 0) (while (< i argc) (if (> i 0) (progn (store i8 (i64->ptr dst) pos (trunc i8 32)) (set! pos (+ pos 1)))) (let* ((s val (loadx val (i64->ptr (- (val->i64 vv) 5)) i 8 16)) (so i64 (- (val->i64 s) 2)) (sl i64 (load i64 (i64->ptr so) 8))) (memcpy (i64->ptr (+ dst pos)) (i64->ptr (+ so 16)) sl) (set! pos (+ pos sl))) (set! i (+ i 1))) (store i64 (i64->ptr (+ sc 72)) 0 (val->i64 out))))))")))

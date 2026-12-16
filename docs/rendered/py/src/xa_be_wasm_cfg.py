@@ -2083,30 +2083,33 @@ def xa_be_wasm_mchk_plan(blks, infos, nb, scfg, ng, valtbl, vp_pos):
 
 # True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 def xa_be_wasm_inline_mem_p(bi, fx, mc):
-    return (
-        (
-            al_or(
-                (
-                    lambda ilb:
-                        (al_bool((not (ilb is None))) and al_bool((not (ilb.get(bi) is None))))
-                )(fx.get("in-loop-blks")),
-                lambda: (
+    return al_or(
+        xa_be_wasm_try_noeh_p(mc),
+        lambda: (
+            (
+                al_or(
                     (
-                        lambda scfg:
-                            (
-                                al_bool((not (scfg is None))) and
-                                al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold"))))
-                            )
-                    )(fx.get("scfg"))
-                    if al_truthy(fx.get("use-tlim8"))
-                    else None
+                        lambda ilb:
+                            (al_bool((not (ilb is None))) and al_bool((not (ilb.get(bi) is None))))
+                    )(fx.get("in-loop-blks")),
+                    lambda: (
+                        (
+                            lambda scfg:
+                                (
+                                    al_bool((not (scfg is None))) and
+                                    al_bool((not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold"))))
+                                )
+                        )(fx.get("scfg"))
+                        if al_truthy(fx.get("use-tlim8"))
+                        else None
+                    )
                 )
+                if (not al_truthy(fx.get("rt-p")))
+                else None
             )
-            if (not al_truthy(fx.get("rt-p")))
+            if (not al_truthy(fx.get("fn-compact")))
             else None
         )
-        if (not al_truthy(fx.get("fn-compact")))
-        else None
     )
 
 # Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -3936,12 +3939,14 @@ def xa_be_wasm_finish_funcs_live_par(recs, idx, thunk_base, live_seen, amap, mc)
     live_cnt = nth(3, prep)
     total = nth(4, prep)
     thunks = mc2.get("thunks")
-    trap_fn = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2)
+    trap_fn0 = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2)
+    trap_fn = (al_wrap((-1 - trap_fn0)) if al_truthy(xa_be_wasm_try_noeh_p(mc2)) else trap_fn0)
+    stub_m1 = (None if al_truthy(xa_be_wasm_try_noeh_p(mc2)) else stub_m)
     promo_m = mc2.get("promo-m")
     compact_p = xa_be_wasm_o(mc2, "compact")
     nw = xa_be_wasm_choose_workers(live_cnt, mc2)
     live_pairs = (
-        xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(witems, None), amap, thunks, trap_fn, stub_m, promo_m, compact_p, None)
+        xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(witems, None), amap, thunks, trap_fn, stub_m1, promo_m, compact_p, None)
         if ((live_cnt < 16) or (nw <= 1))
         else (
             lambda buckets:
@@ -3951,7 +3956,7 @@ def xa_be_wasm_finish_funcs_live_par(recs, idx, thunk_base, live_seen, amap, mc)
                             lambda res_vec:
                                 xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(res_vec, 0, al_len(res_vec), None))
                         )(pmap_vec(xa_be_wasm_finish_chunk, tasks))
-                )(xa_air_opt_par_mk_tasks(buckets, [amap, thunks, trap_fn, stub_m, promo_m, compact_p], None))
+                )(xa_air_opt_par_mk_tasks(buckets, [amap, thunks, trap_fn, stub_m1, promo_m, compact_p], None))
         )(xa_air_opt_par_lpt_buckets(witems, nw))
     )
     return [xa_be_wasm_finish_assemble(0, total, live_pairs, None), mc2, names]

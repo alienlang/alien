@@ -1298,7 +1298,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nullptr,
         lget(int64_t{1}),
         op(int64_t{80}),
-        trap_if("rt_div_zero", mc),
+        trap_if_r("rt_div_zero", al_list(int64_t{126}), mc),
         lget(int64_t{0}),
         lget(int64_t{1}),
         op(int64_t{128})
@@ -1310,7 +1310,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nullptr,
         lget(int64_t{1}),
         op(int64_t{80}),
-        trap_if("rt_div_zero", mc),
+        trap_if_r("rt_div_zero", al_list(int64_t{126}), mc),
         lget(int64_t{0}),
         lget(int64_t{1}),
         op(int64_t{130})
@@ -1322,7 +1322,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nullptr,
         lget(int64_t{1}),
         op(int64_t{80}),
-        trap_if("rt_div_zero", mc),
+        trap_if_r("rt_div_zero", al_list(int64_t{126}), mc),
         lget(int64_t{1}),
         i64(int64_t{-1}),
         op(int64_t{81}),
@@ -1343,7 +1343,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         nullptr,
         lget(int64_t{1}),
         op(int64_t{80}),
-        trap_if("rt_div_zero", mc),
+        trap_if_r("rt_div_zero", al_list(int64_t{126}), mc),
         lget(int64_t{1}),
         i64(int64_t{-1}),
         op(int64_t{81}),
@@ -1390,7 +1390,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         lget(int64_t{2}),
         gget(xa_be_wasm_g_memlim()),
         op(int64_t{86}),
-        trap_if("rt_wasm_oob_trap", mc),
+        trap_if_r("rt_wasm_oob_trap", nullptr, mc),
         gget(xa_be_wasm_g_memlim()),
         lget(int64_t{2}),
         op(int64_t{125}),
@@ -1399,13 +1399,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         i64(int64_t{4096}),
         op(int64_t{125}),
         op(int64_t{84}),
-        trap_if("rt_wasm_oob_trap", mc),
+        trap_if_r("rt_wasm_oob_trap", nullptr, mc),
         lget(int64_t{1}),
         i64(int64_t{4096}),
         op(int64_t{125}),
         lget(int64_t{3}),
         op(int64_t{86}),
-        trap_if("rt_wasm_oob_trap", mc),
+        trap_if_r("rt_wasm_oob_trap", nullptr, mc),
         lget(int64_t{0}),
         op(int64_t{167}),
         lget(int64_t{1}),
@@ -1427,7 +1427,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         lget(int64_t{2}),
         gget(xa_be_wasm_g_memlim()),
         op(int64_t{86}),
-        trap_if("rt_wasm_oob_trap", mc),
+        trap_if_r("rt_wasm_oob_trap", nullptr, mc),
         lget(int64_t{0}),
         i64(int64_t{4096}),
         op(int64_t{125}),
@@ -1435,7 +1435,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         lget(int64_t{2}),
         op(int64_t{125}),
         op(int64_t{86}),
-        trap_if("rt_wasm_oob_trap", mc),
+        trap_if_r("rt_wasm_oob_trap", nullptr, mc),
         lget(int64_t{0}),
         op(int64_t{167}),
         lget(int64_t{1}),
@@ -1456,7 +1456,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         i64(int64_t{16}),
         op(int64_t{125}),
         op(int64_t{86}),
-        trap_if("rt_wasm_oob_trap", mc),
+        trap_if_r("rt_wasm_oob_trap", al_list(int64_t{127}), mc),
         lget(int64_t{0}),
         op(int64_t{167})
       )
@@ -1472,7 +1472,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         i64(int64_t{16}),
         op(int64_t{125}),
         op(int64_t{86}),
-        trap_if("rt_wasm_oob_trap", mc),
+        trap_if_r("rt_wasm_oob_trap", al_list(int64_t{127}), mc),
         lget(int64_t{0}),
         op(int64_t{167})
       )
@@ -1548,11 +1548,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (!al_is_null(stub_info)) {
     const auto r1 = xa_be_wasm_op(bop, int64_t{126}, nullptr, fx, al_tail(r0), a0);
     const auto a1 = xa_be_wasm_divrem_norm(unsigned_, dt, zm, al_head(r1));
-    return al_cons(xa_be_wasm_set(
-      xa_air_v_dst_name(d),
-      int64_t{126},
+    return al_cons(xa_be_wasm_try_chk(
       fx,
-      xa_be_wasm_wrap(dt, xa_obj_wasm_call(al_nth(int64_t{0}, stub_info), a1))
+      al_tail(r1),
+      xa_be_wasm_set(
+        xa_air_v_dst_name(d),
+        int64_t{126},
+        fx,
+        xa_be_wasm_wrap(dt, xa_obj_wasm_call(al_nth(int64_t{0}, stub_info), a1))
+      )
     ), al_tail(r1));
   } else {
     return xa_be_wasm_divrem_fallback(ins, kind, fx, mc, acc);
@@ -2118,8 +2122,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] AlVal xa_be_wasm_vmem_addr32(auto base, auto off, auto fx, auto mc, auto acc) {
   const auto k = al_if(al_eq(xa_air_v_op_tag(off), al_sym("imm-i")), [&]() { return xa_air_v_op_arg1(off); }, [&]() { return int64_t{0}; });
-  const auto ioff = xa_be_wasm_fn_info("__wasm_chk32_off", mc);
-  const auto ichk = xa_be_wasm_fn_info("__wasm_chk32", mc);
+  const auto noeh = xa_be_wasm_try_noeh_p(mc);
+  const auto ioff = al_if(al_truthy(noeh), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info("__wasm_chk32_off", mc); });
+  const auto ichk = al_if(al_truthy(noeh), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info("__wasm_chk32", mc); });
   if ((!al_is_null(ioff)) && (int64_t{1} <= k) && (k <= int64_t{4080})) {
     const auto r = xa_be_wasm_op(base, int64_t{126}, nullptr, fx, mc, acc);
     return al_list(

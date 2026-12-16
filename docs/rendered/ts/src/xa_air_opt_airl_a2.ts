@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 212 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -5151,13 +5151,13 @@ function xaAirIpaSvnmPromoteLoop(fns: unknown, cleanM: unknown, acc: unknown): u
  * Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
  * after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
  */
-export function xaAirOptLScSrCascade(blks: unknown, blkidx: unknown, valtbl: unknown, rr: unknown, hasHnd: unknown, hasHcase: unknown, chg: unknown, rem: unknown): unknown {
+export function xaAirOptLScSrCascadeTgt(blks: unknown, blkidx: unknown, valtbl: unknown, rr: unknown, hasHnd: unknown, hasHcase: unknown, chg: unknown, rem: unknown, wasmP: unknown): unknown {
   if (((rem <= 0n) || (al_len(blks) <= 1n))) {
     return [blks, blkidx, chg, rr];
   } else {
     const vr0 = xaAirOptRebuildVtLoop(blks, 0n, al_len(blks), new Map(), null, 0n);
     const vt0 = ((vr0 === null) ? valtbl : nth(0n, vr0));
-    const sr = xaAirOptLSrWithRpoOpt(blks, vt0, blkidx, hasHnd);
+    const sr = xaAirOptLSrWithRpoOptTgt(blks, vt0, blkidx, hasHnd, wasmP);
     const srBlks = nth(0n, sr);
     const srChg = nth(1n, sr);
     if ((!al_truthy(srChg))) {
@@ -5178,12 +5178,16 @@ export function xaAirOptLScSrCascade(blks: unknown, blkidx: unknown, valtbl: unk
       const scChg = nth(2n, sc);
       const scRr = nth(3n, sc);
       if ((al_truthy(tail(tr)) || al_truthy(scChg))) {
-        return xaAirOptLScSrCascade(scBlks, scBi, vt0, scRr, hasHnd, hasHcase, true, al_wrap((rem - 1n)));
+        return xaAirOptLScSrCascadeTgt(scBlks, scBi, vt0, scRr, hasHnd, hasHcase, true, al_wrap((rem - 1n)), wasmP);
       } else {
         return [scBlks, scBi, true, scRr];
       }
     }
   }
+}
+
+export function xaAirOptLScSrCascade(blks: unknown, blkidx: unknown, valtbl: unknown, rr: unknown, hasHnd: unknown, hasHcase: unknown, chg: unknown, rem: unknown): unknown {
+  return xaAirOptLScSrCascadeTgt(blks, blkidx, valtbl, rr, hasHnd, hasHcase, chg, rem, null);
 }
 
 /** Collects vars consumed outside `(l.eq|l.ne X 0)` (car) and outside `(l.and X 7)` (cdr) across all blocks. */

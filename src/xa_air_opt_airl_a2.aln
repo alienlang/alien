@@ -2753,12 +2753,12 @@
               acc)))))
 ;; Re-runs strength reduction, jump threading, and CFG/param simplification up to `rem` rounds on `-O2` functions
 ;; after `sc` merges single-pred blocks and exposes new local constant folds (such as `l.val.bits (h.const ...)`).
-(def xa-air-opt-l-sc-sr-cascade (blks blkidx valtbl rr has-hnd has-hcase chg rem)
+(def xa-air-opt-l-sc-sr-cascade-tgt (blks blkidx valtbl rr has-hnd has-hcase chg rem wasm-p)
   (if (or (fx<= rem 0) (fx<= (vec-len blks) 1))
     (list blks blkidx chg rr)
     (let* ((vr0 (xa-air-opt-rebuild-vt-loop blks 0 (vec-len blks) (map) nil 0))
            (vt0 (if (null vr0) valtbl (nth 0 vr0)))
-           (sr (xa-air-opt-l-sr-with-rpo-opt blks vt0 blkidx has-hnd))
+           (sr (xa-air-opt-l-sr-with-rpo-opt-tgt blks vt0 blkidx has-hnd wasm-p))
            (sr-blks (nth 0 sr))
            (sr-chg (nth 1 sr)))
       (if (not sr-chg)
@@ -2770,8 +2770,10 @@
                (sc-chg (nth 2 sc))
                (sc-rr (nth 3 sc)))
           (if (or (cdr tr) sc-chg)
-            (xa-air-opt-l-sc-sr-cascade sc-blks sc-bi vt0 sc-rr has-hnd has-hcase t (fx- rem 1))
+            (xa-air-opt-l-sc-sr-cascade-tgt sc-blks sc-bi vt0 sc-rr has-hnd has-hcase t (fx- rem 1) wasm-p)
             (list sc-blks sc-bi t sc-rr)))))))
+(def xa-air-opt-l-sc-sr-cascade (blks blkidx valtbl rr has-hnd has-hcase chg rem)
+  (xa-air-opt-l-sc-sr-cascade-tgt blks blkidx valtbl rr has-hnd has-hcase chg rem nil))
 ;; Collects vars consumed outside `(l.eq|l.ne X 0)` (car) and outside `(l.and X 7)` (cdr) across all blocks.
 (def xa-air-r2u64-tq-blks ((blocks vec) (b i64) (nb i64) zq aq)
   (if (fx>= b nb) (cons zq aq)

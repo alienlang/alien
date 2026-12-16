@@ -2689,7 +2689,8 @@ func xaAirOptBwTidy(fn any) any {
 	blocks0 := xaAirFnBlocks(fn)
 	valtbl0 := xaAirFnValtbl(fn)
 	blkidx0 := xaAirFnBlkidx(fn)
-	sr := xaAirOptLSrWithRpoOpt(blocks0, valtbl0, blkidx0, nil)
+	wasmP := xaAirOptWasmDivP(fn)
+	sr := xaAirOptLSrWithRpoOptTgt(blocks0, valtbl0, blkidx0, nil, wasmP)
 	hc := nth(3, sr)
 	tr := xaAirOptLJumpThreadCoreOpt(nth(0, sr), hc)
 	sc := xaAirOptLSimpCfgCore(

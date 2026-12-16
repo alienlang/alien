@@ -2356,30 +2356,33 @@ function xaBeWasmMchkPlan(blks, infos, nb, scfg, ng, valtbl, vpPos) {
 
 /** True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls. */
 function xaBeWasmInlineMemP(bi, fx_2, mc) {
-  return (
-    (!(al_truthy((fx_2.get("fn-compact") ?? null))))
-      ? (
-        (!(al_truthy((fx_2.get("rt-p") ?? null))))
-          ? al_or(
-            (() => {
-              const ilb = (fx_2.get("in-loop-blks") ?? null);
-              return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
-            })(),
-            () => (
-              al_truthy((fx_2.get("use-tlim8") ?? null))
-                ? (() => {
-                  const scfg = (fx_2.get("scfg") ?? null);
-                  return (
-                    al_bool((!(scfg === null))) &&
-                    al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0n, scfg), bi)), "cold")))))
-                  );
-                })()
-                : null
+  return al_or(
+    xaBeWasmTryNoehP(mc),
+    () => (
+      (!(al_truthy((fx_2.get("fn-compact") ?? null))))
+        ? (
+          (!(al_truthy((fx_2.get("rt-p") ?? null))))
+            ? al_or(
+              (() => {
+                const ilb = (fx_2.get("in-loop-blks") ?? null);
+                return (al_bool((!(ilb === null))) && al_bool((!((ilb.get(bi) ?? null) === null))));
+              })(),
+              () => (
+                al_truthy((fx_2.get("use-tlim8") ?? null))
+                  ? (() => {
+                    const scfg = (fx_2.get("scfg") ?? null);
+                    return (
+                      al_bool((!(scfg === null))) &&
+                      al_bool((!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0n, scfg), bi)), "cold")))))
+                    );
+                  })()
+                  : null
+              )
             )
-          )
-          : null
-      )
-      : null
+            : null
+        )
+        : null
+    )
   );
 }
 
@@ -4267,16 +4270,18 @@ function xaBeWasmFinishFuncsLivePar(recs, idx, thunkBase, liveSeen, amap, mc) {
   const liveCnt = nth(3n, prep);
   const total = nth(4n, prep);
   const thunks = (mc2.get("thunks") ?? null);
-  const trapFn = xaBeWasmFidx("rt_wasm_oob_trap", mc2);
+  const trapFn0 = xaBeWasmFidx("rt_wasm_oob_trap", mc2);
+  const trapFn = (al_truthy(xaBeWasmTryNoehP(mc2)) ? al_wrap((-1n - trapFn0)) : trapFn0);
+  const stubM1 = (al_truthy(xaBeWasmTryNoehP(mc2)) ? null : stubM);
   const promoM = (mc2.get("promo-m") ?? null);
   const compactP = xaBeWasmO(mc2, "compact");
   const nw = xaBeWasmChooseWorkers(liveCnt, mc2);
   const livePairs = (
     ((liveCnt < 16n) || (nw <= 1n))
-      ? xaBeWasmFinishLoop(xaAirOptParStripIdx(witems, null), amap, thunks, trapFn, stubM, promoM, compactP, null)
+      ? xaBeWasmFinishLoop(xaAirOptParStripIdx(witems, null), amap, thunks, trapFn, stubM1, promoM, compactP, null)
       : (() => {
         const buckets = xaAirOptParLptBuckets(witems, nw);
-        const tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM, promoM, compactP], null);
+        const tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM1, promoM, compactP], null);
         const resVec = pmapVec(xaBeWasmFinishChunk, tasks);
         return xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0n, al_len(resVec), null));
       })()

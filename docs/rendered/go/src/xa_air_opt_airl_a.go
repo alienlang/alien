@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2763,6 +2763,53 @@ func xaAirOptLSrUnsignedDivrem(insts []any, i int64, n int64, valtbl any, blocks
 				true,
 			)
 		}
+	} else if (alTruthy(alGet(tag0M, "?tgt-wasm")) && (xaAirOptU64Pow2Exp(d) < 1)) {
+		hz := xaAirOptTagsHasP(attrs, "nz")
+		if (alTruthy(hz) && alEq(xaAirVOpTag(a1), alSym("imm-i")) && (xaAirVOpArg1(a1) == d)) {
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				tag0M,
+				ci64M,
+				cb1M,
+				notB1M,
+				defM,
+				subst,
+				ext1,
+				tmpId,
+				accKeep,
+				nchgKeep,
+			)
+		} else {
+			nins := xaAirMkInst(
+				dsts,
+				opstr,
+				[]any{a0, []any{alSym("imm-i"), d}},
+				facts,
+				isrc,
+				func() any { if alTruthy(hz) { return attrs }; return xaAirOptAttrsSet(attrs, "nz", true) }(),
+			)
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				tag0M,
+				ci64M,
+				cb1M,
+				notB1M,
+				defM,
+				subst,
+				ext1,
+				tmpId,
+				xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+				true,
+			)
+		}
 	} else {
 		acc0 := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
 		sr := xaAirOptLEmitUdivremSr(isRem, dsts, a0, d, facts, isrc, attrs, valtbl, tmpId, acc0)
@@ -2893,6 +2940,53 @@ func xaAirOptLSrSignedDivrem(insts []any, i int64, n int64, valtbl any, blocks a
 				nth(3, cr),
 				nth(0, cr),
 				[]any{nth(4, cr), allocM, fstore1},
+				tmpId,
+				xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+				true,
+			)
+		}
+	} else if (alTruthy(alGet(tag0M, "?tgt-wasm")) && (xaAirOptU64Pow2Exp(d) < 1)) {
+		hz := xaAirOptTagsHasP(attrs, "nz")
+		if (alTruthy(hz) && alEq(xaAirVOpTag(a1), alSym("imm-i")) && (xaAirVOpArg1(a1) == d)) {
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				tag0M,
+				ci64M,
+				cb1M,
+				notB1M,
+				defM,
+				subst,
+				ext1,
+				tmpId,
+				accKeep,
+				nchgKeep,
+			)
+		} else {
+			nins := xaAirMkInst(
+				dsts,
+				opstr,
+				[]any{a0, []any{alSym("imm-i"), d}},
+				facts,
+				isrc,
+				func() any { if alTruthy(hz) { return attrs }; return xaAirOptAttrsSet(attrs, "nz", true) }(),
+			)
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				tag0M,
+				ci64M,
+				cb1M,
+				notB1M,
+				defM,
+				subst,
+				ext1,
 				tmpId,
 				xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
 				true,
@@ -4282,20 +4376,18 @@ func xaAirOptLSrRpoLoop(rpo any, blocks any, valtbl any, tag0M any, ci64M any, c
 	}
 }
 
-// Runs AIR-L strength reduction with a precomputed has-hnd flag so RPO avoids re-scanning handler attrs.
-// Returns (blocks changed rpo-pair has-hcase).
-func xaAirOptLSrWithRpoOpt(blocks any, valtbl any, blkidx any, hasHnd any) any {
+// Runs AIR-L strength reduction with a precomputed has-hnd flag and optional `wasm-p` target flag.
+func xaAirOptLSrWithRpoOptTgt(blocks any, valtbl any, blkidx any, hasHnd any, wasmP any) any {
 	nb := alLen(blocks)
 	if (nb <= 0) {
 		return []any{blocks, nil, nil, nil}
 	} else {
 		rpoPair := func() any { if (nb == 1) { return alCons([]any{0}, alPut(map[any]any{}, 0, 0)) }; return xaAirOptBlksRpoOpt(blocks, blkidx, hasHnd) }()
-		rpo := alHead(rpoPair)
 		rr := xaAirOptLSrRpoLoop(
-			rpo,
+			alHead(rpoPair),
 			blocks,
 			valtbl,
-			map[any]any{},
+			func() any { if alTruthy(wasmP) { return alPut(map[any]any{}, "?tgt-wasm", true) }; return map[any]any{} }(),
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},
@@ -4315,8 +4407,7 @@ func xaAirOptLSrWithRpoOpt(blocks any, valtbl any, blkidx any, hasHnd any) any {
 			return []any{blocks, nil, rpoPair, hasHcase}
 		} else {
 			blks0 := func() any { if (alLen(blksM) == 0) { return blocks }; return xaAirOptHMergeBlks(blocks, 0, nb, blksM, nil) }()
-			allVis := (xaAirOptRnCount(alTail(rpoPair)) == nb)
-			blks1 := func() any { if ((alLen(subst) == 0) || alTruthy(allVis)) { return blks0 }; return xaAirOptApplySubstBlks(blks0, 0, alLen(blks0), subst, nil) }()
+			blks1 := func() any { if ((alLen(subst) == 0) || (xaAirOptRnCount(alTail(rpoPair)) == nb)) { return blks0 }; return xaAirOptApplySubstBlks(blks0, 0, alLen(blks0), subst, nil) }()
 			return []any{
 				blks1,
 				true,
@@ -4327,7 +4418,10 @@ func xaAirOptLSrWithRpoOpt(blocks any, valtbl any, blkidx any, hasHnd any) any {
 	}
 }
 
-// Runs AIR-L strength reduction over a block vector, merges edited blocks, and applies deferred substitutions.
+func xaAirOptLSrWithRpoOpt(blocks any, valtbl any, blkidx any, hasHnd any) any {
+	return xaAirOptLSrWithRpoOptTgt(blocks, valtbl, blkidx, hasHnd, nil)
+}
+
 func xaAirOptLSrWithRpo(blocks any, valtbl any, blkidx any) any {
 	nb := alLen(blocks)
 	return xaAirOptLSrWithRpoOpt(
@@ -4338,19 +4432,50 @@ func xaAirOptLSrWithRpo(blocks any, valtbl any, blkidx any) any {
 	)
 }
 
-// Runs AIR-L strength reduction and algebraic simplification over raw block arrays, returning `(blocks . changed-p)`.
 func xaAirOptLSrCore(blocks any, valtbl any, blkidx any) any {
 	sr := xaAirOptLSrWithRpo(blocks, valtbl, blkidx)
 	return alCons(nth(0, sr), nth(1, sr))
 }
 
-// Standalone AIR-L strength-reduction and algebraic-simplification pass on a function.
+func xaAirOptWasmDivP(fn any) any {
+	at := xaAirFnAttrs(fn)
+	return alAnd(
+		xaAirVHasAttrP(at, "tgt-wasm"),
+		func() any {
+			return alOr(
+				xaAirVHasAttrP(at, "no-loop-vec"),
+				func() any {
+					return alOr(
+						xaAirVHasAttrP(at, "opt-size"),
+						func() any {
+							return alOr(
+								xaAirVHasAttrP(at, "wasm-compact"),
+								func() any {
+									return (!(alTruthy(xaAirVHasAttrP(at, "loop-opt"))))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 func xaAirOptLSr(fn any) any {
-	sr := xaAirOptLSrCore(xaAirFnBlocks(fn), xaAirFnValtbl(fn), xaAirFnBlkidx(fn))
-	if (alTail(sr) == nil) {
+	blks := xaAirFnBlocks(fn)
+	nb := alLen(blks)
+	sr := xaAirOptLSrWithRpoOptTgt(
+		blks,
+		xaAirFnValtbl(fn),
+		xaAirFnBlkidx(fn),
+		func() any { if (nb <= 1) { return nil }; return xaAirOptHasHandlerP(blks, 0, nb) }(),
+		xaAirOptWasmDivP(fn),
+	)
+	if (nth(1, sr) == nil) {
 		return fn
 	} else {
-		return xaAirOptRebuildFn(fn, alHead(sr))
+		return xaAirOptRebuildFn(fn, nth(0, sr))
 	}
 }
 
