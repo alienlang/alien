@@ -280,7 +280,15 @@ fun xaAirRtCompactElfAltsExt(uRefs: Any?, uAll: Any?, extraRoots: Any?, daemonP:
     val cliArgsP = ((xaAirRtInListP("rt_b_cli_args", uBoth)) != null ||
         (xaAirRtInListP("rt_clo_cli_args", uBoth)) != null)
     val allZeroEff = (allZeroP != null && !((xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots)) != null))
-    val a0 = Pair(Pair("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xaAirRtStandaloneJitAlts())
+    val a0 = Pair(Pair("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), run {
+        if ((xaAirRtInListP("rt_ffi_alloc_buf", uBoth)) != null ||
+            (xaAirRtInListP("rt_clo_ffi_alloc_buf", uBoth)) != null ||
+            (xaAirRtInListP("rt_ffi_alloc_buf", extraRoots)) != null) {
+            xaAirRtStandaloneJitAlts()
+        } else {
+            Pair(Pair("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), Pair(Pair("rt_ffi_slab_free", "rt_ffi_slab_free_none"), xaAirRtStandaloneJitAlts()))
+        }
+    })
     val a1 = run {
         if (parP != null) {
             a0
@@ -514,7 +522,16 @@ fun xaAirRtCompactObjAltsExt(uRefs: Any?, extraRoots: Any?, libP: Any?, hasFfi: 
         cmod != null &&
         (xaAirRtInListP("xa-daemon-prefix", xaCmodXcmfunord(cmod))) != null &&
         (xaAirRtInListP("xa-daemon-compile", xaCmodXcmfunord(cmod))) != null)
-    val a1b = if (daemonObjP != null) a1a else Pair(Pair("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a)
+    val a1b0 = if (daemonObjP != null) a1a else Pair(Pair("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a)
+    val a1b = run {
+        if ((xaAirRtInListP("rt_ffi_alloc_buf", uRefs)) != null ||
+            (xaAirRtInListP("rt_clo_ffi_alloc_buf", uRefs)) != null ||
+            (xaAirRtInListP("rt_ffi_alloc_buf", extraRoots)) != null) {
+            a1b0
+        } else {
+            Pair(Pair("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), Pair(Pair("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0))
+        }
+    }
     val a1 = run {
         if (!(libP != null)) {
             a1b

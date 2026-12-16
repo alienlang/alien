@@ -420,7 +420,15 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			return (!(alTruthy(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots))))
 		},
 	)
-	a0 := alCons(alCons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xaAirRtStandaloneJitAlts())
+	a0 := alCons(alCons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), func() any {
+		if (alTruthy(xaAirRtInListP("rt_ffi_alloc_buf", uBoth)) ||
+			alTruthy(xaAirRtInListP("rt_clo_ffi_alloc_buf", uBoth)) ||
+			alTruthy(xaAirRtInListP("rt_ffi_alloc_buf", extraRoots))) {
+			return xaAirRtStandaloneJitAlts()
+		} else {
+			return alCons(alCons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), xaAirRtStandaloneJitAlts()))
+		}
+	}())
 	a1 := func() any {
 		if alTruthy(parP) {
 			return a0
@@ -703,7 +711,16 @@ func xaAirRtCompactObjAltsExt(uRefs any, extraRoots any, libP any, hasFfi any, a
 			)
 		},
 	)
-	a1b := func() any { if alTruthy(daemonObjP) { return a1a }; return alCons(alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a) }()
+	a1b0 := func() any { if alTruthy(daemonObjP) { return a1a }; return alCons(alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a) }()
+	a1b := func() any {
+		if (alTruthy(xaAirRtInListP("rt_ffi_alloc_buf", uRefs)) ||
+			alTruthy(xaAirRtInListP("rt_clo_ffi_alloc_buf", uRefs)) ||
+			alTruthy(xaAirRtInListP("rt_ffi_alloc_buf", extraRoots))) {
+			return a1b0
+		} else {
+			return alCons(alCons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"), alCons(alCons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0))
+		}
+	}()
 	a1 := func() any {
 		if (!alTruthy(libP)) {
 			return a1b

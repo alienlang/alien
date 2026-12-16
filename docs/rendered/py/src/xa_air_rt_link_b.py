@@ -496,7 +496,19 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
         if al_truthy(all_zero_p)
         else None
     )
-    a0 = cons(cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"), xa_air_rt_standalone_jit_alts())
+    a0 = cons(
+        cons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"),
+        (
+            xa_air_rt_standalone_jit_alts()
+            if (al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", u_both)) or
+                al_truthy(xa_air_rt_in_list_p("rt_clo_ffi_alloc_buf", u_both)) or
+                al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", extra_roots)))
+            else cons(
+                cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"),
+                cons(cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), xa_air_rt_standalone_jit_alts())
+            )
+        )
+    )
     a1 = (
         a0
         if al_truthy(par_p)
@@ -833,10 +845,20 @@ def xa_air_rt_compact_obj_alts_ext(u_refs, extra_roots, lib_p, has_ffi, all_val_
         if (not al_truthy(lib_p))
         else None
     )
-    a1b = (
+    a1b0 = (
         a1a
         if al_truthy(daemon_obj_p)
         else cons(cons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"), a1a)
+    )
+    a1b = (
+        a1b0
+        if (al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", u_refs)) or
+            al_truthy(xa_air_rt_in_list_p("rt_clo_ffi_alloc_buf", u_refs)) or
+            al_truthy(xa_air_rt_in_list_p("rt_ffi_alloc_buf", extra_roots)))
+        else cons(
+            cons("rt_ffi_slab_shutdown", "rt_lib_stop_threads_nopar"),
+            cons(cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0)
+        )
     )
     a1 = (
         a1b
