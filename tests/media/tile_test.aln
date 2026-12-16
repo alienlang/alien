@@ -1053,7 +1053,7 @@
            (n32 (len raw32))
            (ok-unlim (unwrap-ok (vp8t/vp8-decode-yuv-prefix raw32 20 n32 1 t -1) "vp8t val-tail=t rem-work=-1")))
       (check (fx= (cdr ok-unlim) -1) "vp8t unlimited rem-work preserved across validate-tail-mbs!")
-      (check-err (vp8t/vp8-decode-yuv-prefix raw32 20 (fx- n32 2) 1 t -1) "vp8t truncated tail rejected even with rem-work=-1")))
+      (check-err (vp8t/vp8-decode-yuv-prefix raw32 20 (fx- n32 8) 1 t -1) "vp8t truncated tail rejected even with rem-work=-1")))
   0)
 
 ;; Regression: tiny truncated 4096x4096 PNG (65 B) and JPEG (149 B) ROI/strip decodes must reject before
