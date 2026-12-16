@@ -1007,21 +1007,22 @@ func xavA64SaStepStore(ins []any, imap any, idx int64, p0 int64, p1 int64, p2 in
 	dbase := xavA64DynStoreBase(ins)
 	if (dbase >= 0) {
 		didx := xavA64DynIndex(ins)
-		stB := func() any {
-			if ((dbase == 31) ||
-				(dbase == 29) ||
-				(dbase == 28) ||
-				(!(((spm | tcm) & xavA64RegBit(dbase, nil)) == 0))) {
-				return 0
-			} else {
-				return xavA64PGet(dbase, p0, p1, p2, p3, p4, p5)
-			}
-		}()
-		stI := func() any { if ((didx >= 0) && (didx < 30)) { return xavA64PGet(didx, p0, p1, p2, p3, p4, p5) }; return 0 }()
-		stM := (stB | stI)
-		dp := func() any { if alTruthy(xavA64FpStoreOpP(op)) { return xavA64FpGet(xavI1(ins), fp0, fp1, fph) }; return xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5) }()
 		isSp := ((dbase == 31) || (dbase == 29) || (!((spm & xavA64RegBit(dbase, nil)) == 0)))
 		isTc := ((dbase == 28) || (!((tcm & xavA64RegBit(dbase, nil)) == 0)))
+		stB := func() any { if (alTruthy(isSp) || alTruthy(isTc)) { return 0 }; return xavA64PGet(dbase, p0, p1, p2, p3, p4, p5) }()
+		stI0 := func() any { if ((didx >= 0) && (didx < 30)) { return xavA64PGet(didx, p0, p1, p2, p3, p4, p5) }; return 0 }()
+		stI := func() any {
+			if ((!alTruthy(isSp)) &&
+				(!alTruthy(isTc)) &&
+				(!(spOff == nil)) &&
+				alHas(spOff, alWrap((550 + didx)))) {
+				return (stI0 & 1024)
+			} else {
+				return stI0
+			}
+		}()
+		stM := (stB | stI)
+		dp := func() any { if alTruthy(xavA64FpStoreOpP(op)) { return xavA64FpGet(xavI1(ins), fp0, fp1, fph) }; return xavA64PGet(xavI1(ins), p0, p1, p2, p3, p4, p5) }()
 		return spSa, func() any { if alTruthy(isSp) { return (spUnk | dp) }; return spUnk }(), func() any { if alTruthy(isTc) { return xavA64SaTcOrUnk(tc, dp) }; return tc }(), (stM & 3071)
 	} else {
 		isSt, base, lo, _ := xavA64StoreSpan(ins)
@@ -1141,7 +1142,14 @@ func xavA64SaStepGeneric(ins []any, p0 int64, p1 int64, p2 int64, p3 int64, p4 i
 		b := func() any { if (alEq(op, alSym("ldp-off")) || alEq(op, alSym("ldp-post"))) { return xavI3(ins) }; return xavI2(ins) }()
 		if (di >= 0) {
 			tcP := ((b == 28) || (!((tcm & xavA64RegBit(b, nil)) == 0)) || (!((tcm & xavA64RegBit(di, nil)) == 0)))
-			return alValues((func() any { if ((b == 31) || (!((spm & xavA64RegBit(b, nil)) == 0)) || (!((spm & xavA64RegBit(di, nil)) == 0))) { return xavA64SaStkAll(spSa, spUnk) }; return 0 }() | (func() any { if alTruthy(tcP) { return (512 | xavA64SaTcOut(tc)) }; return 0 }() | (func() any { if alTruthy(xstrB) { return 0 }; return xavA64PGet(b, p0, p1, p2, p3, p4, p5) }() | xavA64PGet(di, p0, p1, p2, p3, p4, p5)))), func() any { if alTruthy(tcP) { return 4294967296 }; return 0 }())
+			return alValues((func() any { if ((b == 31) || (!((spm & xavA64RegBit(b, nil)) == 0)) || (!((spm & xavA64RegBit(di, nil)) == 0))) { return xavA64SaStkAll(spSa, spUnk) }; return 0 }() | (func() any { if alTruthy(tcP) { return (512 | xavA64SaTcOut(tc)) }; return 0 }() | (func() any { if alTruthy(xstrB) { return 0 }; return xavA64PGet(b, p0, p1, p2, p3, p4, p5) }() | func() any {
+				dp0 := xavA64PGet(di, p0, p1, p2, p3, p4, p5)
+				if ((!(spOff == nil)) && alHas(spOff, alWrap((550 + di)))) {
+					return (dp0 & 1024)
+				} else {
+					return dp0
+				}
+			}()))), func() any { if alTruthy(tcP) { return 4294967296 }; return 0 }())
 		} else {
 			return xavA64SaLoadw(
 				b,
@@ -2135,7 +2143,12 @@ func xavA64SaBlkStep(fctx []any, s int64, i int64, e int64, p0 int64, p1 int64, 
 					return so1a
 				}
 			}()
-			so1b := func() any { if (alEq(op, alSym("mov-rr")) && alEqual(d, 1)) { return xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r) }; return so1r }()
+			so1b := xavA64SaStepU8idx(
+				op,
+				ins,
+				spOff,
+				func() any { if (alEq(op, alSym("mov-rr")) && alEqual(d, 1)) { return xavA64SaAlu1Spoff(op, imap, i, d, sr, so1r) }; return so1r }(),
+			)
 			so1 := func() any { if alTruthy(isRo) { return xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1b) }; return so1b }()
 			if (alTruthy(fixnump(d)) && (d >= 0) && (d < 30)) {
 				db := xavBit(d)
@@ -2253,7 +2266,12 @@ func xavA64SaBlkStep(fctx []any, s int64, i int64, e int64, p0 int64, p1 int64, 
 				tcm1a := (((tcm & 1073741823) & k) | (268435456 | (tcm & 576460751229681664)))
 				xk1 := func() any { if (d == 0) { return -281474976710657 }; return x0k }()
 				so1a, spm1, tcm1 := xavA64SaLdSpoff(op, ins, d, off, spOff, spm1a, tcm1a, hasWr)
-				so1 := func() any { if alTruthy(isRo) { return xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) }; return so1a }()
+				so1 := xavA64SaStepU8idx(
+					op,
+					ins,
+					spOff,
+					func() any { if alTruthy(isRo) { return xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) }; return so1a }(),
+				)
 				v0, tr := xavA64SaLoadw(
 	xavI2(ins),
 	off,
@@ -2378,7 +2396,12 @@ func xavA64SaBlkStep(fctx []any, s int64, i int64, e int64, p0 int64, p1 int64, 
 			stM := ((st1 & 1023) | func() any { if ((st1 & 2048) == 0) { return 0 }; return 512 }())
 			acc0 := func() any { if (stM == 0) { return acc }; return alPut(acc, 5, (alAt(acc, 5) | stM)) }()
 			acc1 := func() any { if ((st1 & 2048) == 0) { return acc0 }; return alPut(acc0, 7, (alAt(acc0, 7) | 4294967296)) }()
-			so1 := xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5)
+			so1 := xavA64SaSpoffUbStore(
+				op,
+				ins,
+				spOff,
+				xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5),
+			)
 			return xavA64SaBlkStep(
 				fctx,
 				s,
@@ -2847,13 +2870,18 @@ func xavA64SaBlkStep(fctx []any, s int64, i int64, e int64, p0 int64, p1 int64, 
 	spRel,
 	spOff,
 	alAt(fctx, 6),
-	xavA64SaStrPayLdP(op, ins, imap, i, spOff, alAt(fctx, 8)),
+	xavA64SaStrPayLdP(op, ins, imap, i, spOff, alAt(fctx, 8), alAt(fctx, 1), alAt(fctx, 10)),
 )
 			stM := ((st1 & 1023) | func() any { if ((st1 & 2048) == 0) { return 0 }; return 512 }())
 			trM := func() any { if ((st1 & 2048) == 0) { return tr1 }; return (tr1 | 4294967296) }()
 			acc0 := func() any { if (stM == 0) { return acc }; return alPut(acc, 5, (alAt(acc, 5) | stM)) }()
 			acc1 := func() any { if (trM == 0) { return acc0 }; return alPut(acc0, 7, xavA64SaTrOr(alAt(acc0, 7), trM)) }()
-			so1 := func() any { if alTruthy(isRo) { return xavA64SaStepRoUbnd(op, ins, imap, i, spOff, alAt(nv, 15)) }; return alAt(nv, 15) }()
+			so1 := xavA64SaStepU8idx(
+				op,
+				ins,
+				spOff,
+				func() any { if alTruthy(isRo) { return xavA64SaStepRoUbnd(op, ins, imap, i, spOff, alAt(nv, 15)) }; return alAt(nv, 15) }(),
+			)
 			xk1 := func() any { if ((xavA64GprWriteMask(ins) & 1) == 0) { return x0k }; return -281474976710657 }()
 			return xavA64SaBlkStep(
 				fctx,
@@ -3365,7 +3393,15 @@ func xavA64SaSolve(inq []any, inM map[any]any, cfg []any, fctx []any, acc []any,
 							return f1
 						}
 					}()
-					f2b := func() any { if (alTruthy(isBc) && alTruthy(hasGen) && alEqual(bcc, "ne")) { return xavA64SaEqSmallClear(f2a, imap, alHead(br), alWrap((alTail(br) - 1)), true) }; return f2a }()
+					f2b := func() any {
+						if (alTruthy(isBc) && alTruthy(hasGen) && alEqual(bcc, "ne")) {
+							return xavA64SaEqSmallClear(f2a, imap, alHead(br), alWrap((alTail(br) - 1)), true)
+						} else if (alTruthy(isBc) && alTruthy(member(bcc, []any{"cs", "hs", "ae", "hi", "a"}))) {
+							return xavA64SaUltSmallClear(f2a, imap, alHead(br), alWrap((alTail(br) - 1)))
+						} else {
+							return f2a
+						}
+					}()
 					f2 := func() any { if (alTruthy(isBc) && alTruthy(hasGen) && alEqual(bcc, "ne")) { return xavA64SaMarkNt5(f2b, imap, alHead(br), alWrap((alTail(br) - 1)), true) }; return f2b }()
 					if (alEq(lop, alSym("cbnz")) && alEqual(xavI1(lastIns), 0) && ((alAt(f2, 9) & 2147483648) == 0)) {
 						return alPut(f2, 9, (alAt(f2, 9) | 2147483648))
@@ -3403,7 +3439,15 @@ func xavA64SaSolve(inq []any, inM map[any]any, cfg []any, fctx []any, acc []any,
 						return stTk0
 					}
 				}()
-				stTk2 := func() any { if (alTruthy(isBc) && alTruthy(hasGen) && alEqual(bcc, "eq")) { return xavA64SaEqSmallClear(stTk1, imap, alHead(br), alWrap((alTail(br) - 1)), true) }; return stTk1 }()
+				stTk2 := func() any {
+					if (alTruthy(isBc) && alTruthy(hasGen) && alEqual(bcc, "eq")) {
+						return xavA64SaEqSmallClear(stTk1, imap, alHead(br), alWrap((alTail(br) - 1)), true)
+					} else if (alTruthy(isBc) && alTruthy(member(bcc, []any{"cc", "lo", "b", "ls", "be"}))) {
+						return xavA64SaUltSmallClear(stTk1, imap, alHead(br), alWrap((alTail(br) - 1)))
+					} else {
+						return stTk1
+					}
+				}()
 				stTk3 := func() any { if (alTruthy(isBc) && alTruthy(hasGen) && alEqual(bcc, "eq")) { return xavA64SaMarkNt5(stTk2, imap, alHead(br), alWrap((alTail(br) - 1)), true) }; return stTk2 }()
 				stTk := func() any { if alTruthy(isRo) { return xavA64SaRefineRoUbnd(stTk3, imap, alHead(br), alWrap((alTail(br) - 1)), true) }; return stTk3 }()
 				if (((!(alEq(stFt, stOut))) || (!(alEq(stTk, stOut)))) && (ft < nth(2, cfg))) {
@@ -3441,7 +3485,19 @@ func xavA64SaEvalFn(cfg []any, sums map[any]any, cloGen int64, cloStin int64, cl
 		fp1 := func() any { if alTruthy(hasFp) { return 17596482060544 }; return 0 }()
 		fph := func() any { if alTruthy(hasFp) { return 4294901760 }; return 0 }()
 		spm0 := xavA64SpmPack(536870912, 0, 31, 0, 31)
-		fctx := []any{nth(0, cfg), nth(3, cfg), sums, cloGen, retM, cloStin, 0, cloAstin, xlens, fnFl}
+		fctx := []any{
+			nth(0, cfg),
+			nth(3, cfg),
+			sums,
+			cloGen,
+			retM,
+			cloStin,
+			0,
+			cloAstin,
+			xlens,
+			fnFl,
+			alCons(nth(4, cfg), alAt(nth(5, cfg), 0)),
+		}
 		acc0 := []any{0, 0, 0, 0, 0, 0, -281474976710658, 0}
 		tcm0 := 576460751498117120
 		res := func() any {
@@ -3493,7 +3549,19 @@ func xavA64SaEvalFn(cfg []any, sums map[any]any, cloGen int64, cloStin int64, cl
 					(((alAt(res, 1) | (alAt(res, 2) | (alAt(res, 3) | alAt(res, 4)))) & 550293209600) == 0)) {
 					return (thi | ((tr0 & 8589934336) | 2199023255552))
 				} else {
-					fctx2 := []any{nth(0, cfg), nth(3, cfg), sums, cloGen, retM, cloStin, 1, cloAstin, xlens, fnFl}
+					fctx2 := []any{
+						nth(0, cfg),
+						nth(3, cfg),
+						sums,
+						cloGen,
+						retM,
+						cloStin,
+						1,
+						cloAstin,
+						xlens,
+						fnFl,
+						alCons(nth(4, cfg), alAt(nth(5, cfg), 0)),
+					}
 					acc2 := []any{0, 0, 0, 0, 0, 0, -281474976710658, 0}
 					pr := func() any {
 						if (nth(2, cfg) == 1) {
@@ -3549,7 +3617,19 @@ func xavA64SaEvalFn(cfg []any, sums map[any]any, cloGen int64, cloStin int64, cl
 				if ((alAt(res, 5) & 512) == 0) {
 					return (tr1 | 1125899906842624)
 				} else {
-					fctx3 := []any{nth(0, cfg), nth(3, cfg), sums, cloGen, retM, cloStin, 2, cloAstin, xlens, fnFl}
+					fctx3 := []any{
+						nth(0, cfg),
+						nth(3, cfg),
+						sums,
+						cloGen,
+						retM,
+						cloStin,
+						2,
+						cloAstin,
+						xlens,
+						fnFl,
+						alCons(nth(4, cfg), alAt(nth(5, cfg), 0)),
+					}
 					acc3 := []any{0, 0, 0, 0, 0, 0, -281474976710658, 0}
 					prh := func() any {
 						if (nth(2, cfg) == 1) {

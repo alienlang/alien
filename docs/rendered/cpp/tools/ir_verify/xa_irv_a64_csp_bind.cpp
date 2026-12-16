@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 191 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6123,13 +6123,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto o2 = al_fx_add(o1, int64_t{8});
     const auto k1 = al_fx_add(int64_t{4000}, o1);
     const auto k2 = al_fx_add(int64_t{4000}, o2);
+    const auto u1 = al_fx_add(int64_t{7000}, o1);
+    const auto u2 = al_fx_add(int64_t{7000}, o2);
     const auto r1 = xav_i1(ins);
     const auto r2 = xav_i2(ins);
     const auto s1 = al_if((al_truthy(fixnump(r1)) && (r1 >= int64_t{0}) && (r1 < int64_t{30}) && al_has(sp_off, k1)), [&]() { return al_put(al_if(al_is_null(so0), [&]() { return AlMap{}; }, [&]() { return so0; }), al_fx_add(int64_t{300}, r1), al_get(sp_off, k1)); }, [&]() { return so0; });
-    if (al_truthy(fixnump(r2)) && (r2 >= int64_t{0}) && (r2 < int64_t{30}) && al_has(sp_off, k2)) {
-      return al_put(al_if(al_is_null(s1), [&]() { return AlMap{}; }, [&]() { return s1; }), al_fx_add(int64_t{300}, r2), al_get(sp_off, k2));
+    const auto s2 = al_if((al_truthy(fixnump(r2)) && (r2 >= int64_t{0}) && (r2 < int64_t{30}) && al_has(sp_off, k2)), [&]() { return al_put(al_if(al_is_null(s1), [&]() { return AlMap{}; }, [&]() { return s1; }), al_fx_add(int64_t{300}, r2), al_get(sp_off, k2)); }, [&]() { return s1; });
+    const auto s3 = al_if((al_truthy(fixnump(r1)) && (r1 >= int64_t{0}) && (r1 < int64_t{30}) && al_has(sp_off, u1)), [&]() { return al_put(al_if(al_is_null(s2), [&]() { return AlMap{}; }, [&]() { return s2; }), al_fx_add(int64_t{500}, r1), al_get(sp_off, u1)); }, [&]() { return s2; });
+    if (al_truthy(fixnump(r2)) && (r2 >= int64_t{0}) && (r2 < int64_t{30}) && al_has(sp_off, u2)) {
+      return al_put(al_if(al_is_null(s3), [&]() { return AlMap{}; }, [&]() { return s3; }), al_fx_add(int64_t{500}, r2), al_get(sp_off, u2));
     } else {
-      return s1;
+      return s3;
     }
   } else {
     return so0;
@@ -6143,7 +6147,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_equal(xav_i2(ins), int64_t{29}));
   const auto so0 = al_if(al_is_null(sp_off), [&]() { return nullptr; }, [&]() { return xav_a64_spoff_del(sp_off, d); });
   const auto so1a = al_if((has_wr && al_truthy(is_x) && (d < int64_t{19}) && (off < int64_t{0})), [&]() { return al_put(al_if(al_is_null(so0), [&]() { return AlMap{}; }, [&]() { return so0; }), al_fx_add(int64_t{100}, d), off); }, [&]() { return so0; });
-  const auto so1 = [&]() -> AlVal {
+  const auto so1b = [&]() -> AlVal {
     if (al_truthy(is_x) &&
       (off < int64_t{0}) &&
       (off >= int64_t{-1000}) &&
@@ -6152,6 +6156,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return al_put(al_if(al_is_null(so1a), [&]() { return AlMap{}; }, [&]() { return so1a; }), al_fx_add(int64_t{300}, d), al_get(sp_off, al_fx_add(int64_t{4000}, off)));
     } else {
       return so1a;
+    }
+  }();
+  const auto so1 = [&]() -> AlVal {
+    if (al_truthy(is_x) &&
+      (off < int64_t{0}) &&
+      (off >= int64_t{-1000}) &&
+      (!al_is_null(sp_off)) &&
+      al_has(sp_off, al_fx_add(int64_t{7000}, off))) {
+      return al_put(al_if(al_is_null(so1b), [&]() { return AlMap{}; }, [&]() { return so1b; }), al_fx_add(int64_t{500}, d), al_get(sp_off, al_fx_add(int64_t{7000}, off)));
+    } else {
+      return so1b;
     }
   }();
   const auto hit380 = al_and(
@@ -6292,7 +6307,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return nullptr;
   } else {
     const auto s0a = al_if(al_has(so, al_fx_add(int64_t{300}, r)), [&]() { return al_del(so, al_fx_add(int64_t{300}, r)); }, [&]() { return so; });
-    const auto s0b0 = al_if(al_has(s0a, al_fx_add(int64_t{500}, r)), [&]() { return al_del(s0a, al_fx_add(int64_t{500}, r)); }, [&]() { return s0a; });
+    const auto s0b0a = al_if(al_has(s0a, al_fx_add(int64_t{500}, r)), [&]() { return al_del(s0a, al_fx_add(int64_t{500}, r)); }, [&]() { return s0a; });
+    const auto s0b0 = al_if(al_has(s0b0a, al_fx_add(int64_t{550}, r)), [&]() { return al_del(s0b0a, al_fx_add(int64_t{550}, r)); }, [&]() { return s0b0a; });
     const auto s0b1 = [&]() -> AlVal {
       if (!(al_has(s0b0, int64_t{5030}))) {
         return s0b0;
@@ -6374,6 +6390,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
         (k < int64_t{4000}) &&
         (drop_all || ((al_fx_sub(k, int64_t{4000}) < hi) && (al_fx_sub(k, int64_t{3992}) > lo)))) {
         return al_del(m, k);
+      } else if ((k >= int64_t{6000}) &&
+        (k < int64_t{7000}) &&
+        (drop_all || ((al_fx_sub(k, int64_t{7000}) < hi) && (al_fx_sub(k, int64_t{6992}) > lo)))) {
+        return al_del(m, k);
       } else if ((k >= int64_t{100}) &&
         (k < int64_t{210}) &&
         (v < int64_t{0}) &&
@@ -6417,6 +6437,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return al_put(acc, k, v);
         } else if ((k >= int64_t{500}) &&
           (k < int64_t{530}) &&
+          (v < int64_t{2147483648LL}) &&
+          (vb < int64_t{2147483648LL})) {
+          return al_put(acc, k, al_if((v > vb), [&]() { return v; }, [&]() { return vb; }));
+        } else if ((k >= int64_t{6000}) &&
+          (k < int64_t{7000}) &&
           (v < int64_t{2147483648LL}) &&
           (vb < int64_t{2147483648LL})) {
           return al_put(acc, k, al_if((v > vb), [&]() { return v; }, [&]() { return vb; }));
@@ -6480,6 +6505,70 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }
   } else {
     return sp_off;
+  }
+}
+
+/// Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
+/// (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.
+[[nodiscard]] std::vector<AlVal> xav_a64_sa_ult_small_clear(std::vector<AlVal> st, std::vector<AlVal> imap, int64_t s, int64_t i0) {
+  if (i0 < al_fx_add(s, int64_t{1})) {
+    return st;
+  } else {
+    const auto p1 = al_at(imap, al_fx_sub(i0, int64_t{1}));
+    if (al_eq(al_head(p1), al_sym("cmp-i")) &&
+      al_truthy(fixnump(xav_i1(p1))) &&
+      (xav_i1(p1) >= int64_t{0}) &&
+      (xav_i1(p1) < int64_t{30}) &&
+      al_truthy(fixnump(xav_i2(p1))) &&
+      (xav_i2(p1) >= int64_t{0}) &&
+      (xav_i2(p1) < int64_t{4096})) {
+      const auto r = xav_i1(p1);
+      const auto ov = xav_a64_p_get(
+        r,
+        al_at_c<0>(st),
+        al_at_c<1>(st),
+        al_at_c<2>(st),
+        al_at_c<3>(st),
+        al_at_c<4>(st),
+        al_at_c<5>(st)
+      );
+      const auto nv = (ov & int64_t{1024});
+      if (nv == ov) {
+        return st;
+      } else {
+        const auto [q0, q1, q2, q3, q4, q5] = xav_a64_p_set(
+          r,
+          nv,
+          al_at_c<0>(st),
+          al_at_c<1>(st),
+          al_at_c<2>(st),
+          al_at_c<3>(st),
+          al_at_c<4>(st),
+          al_at_c<5>(st)
+        );
+        return std::vector<AlVal>{
+          q0,
+          q1,
+          q2,
+          q3,
+          q4,
+          q5,
+          al_at_c<6>(st),
+          al_at_c<7>(st),
+          al_at_c<8>(st),
+          al_at_c<9>(st),
+          al_at_c<10>(st),
+          al_at_c<11>(st),
+          al_at_c<12>(st),
+          al_at_c<13>(st),
+          al_at_c<14>(st),
+          al_at_c<15>(st),
+          al_at_c<16>(st),
+        };
+      }
+    } else {
+      return st;
+    }
   }
 }
 
