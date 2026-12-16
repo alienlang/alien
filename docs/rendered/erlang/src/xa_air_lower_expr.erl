@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 156 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/10, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/9, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_refine_own_copy/4, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_ro_upd_idx/2, xa_air_l_ro_upd_base/1, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_apply_vec_p/4, xa_air_l_uniq_call_base/2, xa_air_l_st_inherit_uret/2, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_seed_param_used/2, xa_air_l_lower_def/2, xa_air_l_def_fn_attrs/2, xa_air_l_lower_defs_loop/3, xa_air_l_s1_err_p/1, xa_air_l_s1_push_binds/2, xa_air_l_s1_pure_p/1, xa_air_l_s1_mentions_p/2, xa_air_l_s1_peel/2, xa_air_l_s1_wrap/2, xa_air_l_s1_mask/3, xa_air_l_s1_pick/3, xa_air_l_s1_names/2, xa_air_l_s1_col/3, xa_air_l_s1_plan/7, xa_air_l_s1_env_vals/3, xa_air_l_s1_specs/4, xa_air_l_s1_km_copy/3, xa_air_l_s1_own_copy/4, xa_air_l_s1_open/6, xa_air_l_s1_pick_set/3, xa_air_l_s1_verbatim_p/3, xa_air_l_s1_self_jump/4, xa_air_l_s1_mark_hdr/2, xa_air_l_s1_mark_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5]).
+-export([xa_air_l_wide_call_form/2, xa_air_l_eval_call/6, xa_air_l_eval_call_literal/10, xa_air_l_eval_call_control/10, xa_air_l_eval_call_region/9, xa_air_l_eval_call_planned/10, xa_air_l_send_move_kind/3, xa_air_l_fbip_var_p/4, xa_air_l_nth_or_nil/2, xa_air_l_st_set_fbip_at/3, xa_air_l_uniq_key/2, xa_air_l_uniq_pend/3, xa_air_l_uniq_bind/3, xa_air_l_refine_own_copy/4, xa_air_l_uniq_sym_base/3, xa_air_l_uniq_fresh_base/2, xa_air_l_ro_upd_idx/2, xa_air_l_ro_upd_base/1, xa_air_l_uniq_upd_idx/2, xa_air_l_uniq_expr_base/3, xa_air_l_apply_vec_p/4, xa_air_l_uniq_call_base/2, xa_air_l_st_inherit_uret/2, xa_air_l_fbip_upd_lbl/4, xa_air_l_fbip_bind_map/3, xa_air_l_cmod_fbip_pnames_loop/5, xa_air_l_ap_sym/2, xa_air_l_ap_names/4, xa_air_l_ap_binds/3, xa_air_l_ap_tail_expr/2, xa_air_l_ap_elems/4, xa_air_l_ap_pairs/4, xa_air_l_ap_clause/4, xa_air_l_ap_clauses/6, xa_air_l_apply_dispatch/3, xa_air_l_apply_spread_p/3, xa_air_l_apply_spread_args/2, xa_air_l_fnsigs_retmap_keys/3, xa_air_l_fnsigs_to_retmap/1, xa_air_l_builtin_sym_p/1, xa_air_l_eval/6, xa_air_l_cont_term_pass_p/1, xa_air_l_emit_plain_vec_p/5, xa_air_l_emit_raw_struct_p/8, xa_air_l_cont/3, xa_air_l_params_add_nil_facts/2, xa_air_l_build_blks_loop/9, xa_air_l_seed_param_env/3, xa_air_l_has_nonnil_p/1, xa_air_l_emit_param_guards_loop/4, xa_air_l_params_have_facts_p/1, xa_air_l_copy_param_facts/3, xa_air_l_rcc_param_specs/3, xa_air_l_rcc_bp_specs/3, xa_air_l_rcc_box_names/4, xa_air_l_rcc_emit_boxes/4, xa_air_l_rcc_conv_args/4, xa_air_l_rcc_cur_rty/1, xa_air_l_seed_param_used/2, xa_air_l_lower_def/2, xa_air_l_def_fn_attrs/2, xa_air_l_lower_defs_loop/3, xa_air_l_s1_err_p/1, xa_air_l_s1_push_binds/2, xa_air_l_s1_pure_p/1, xa_air_l_s1_mentions_p/2, xa_air_l_s1_peel/2, xa_air_l_s1_wrap/2, xa_air_l_s1_mask/3, xa_air_l_s1_pick/3, xa_air_l_s1_names/2, xa_air_l_s1_col/3, xa_air_l_s1_plan/7, xa_air_l_s1_env_vals/3, xa_air_l_s1_specs/4, xa_air_l_s1_km_copy/3, xa_air_l_s1_own_copy/4, xa_air_l_s1_open/6, xa_air_l_s1_pick_set/3, xa_air_l_s1_verbatim_p/3, xa_air_l_s1_self_jump/4, xa_air_l_s1_mark_hdr/2, xa_air_l_s1_mark_loop/3, xa_air_l_op_local_eff/8, xa_air_l_scan_insts_eff/8, xa_air_l_scan_blks_eff/8, xa_air_l_term_succs/3, xa_air_l_catch_succs/5, xa_air_l_blk_succs/2, xa_air_l_has_back_edge_dfs/5, xa_air_l_has_back_edge_fast_p/2, xa_air_l_fn_local_info/3, xa_air_l_build_fn_map/2, xa_air_l_collect_local_infos/4, xa_air_l_build_leff_adj/3, xa_air_l_has_str_p/2, xa_air_l_tarjan_pop_scc/4, xa_air_l_scc_callees_eff/3, xa_air_l_scc_compute_eff/5, xa_air_l_scc_store_eff/3, xa_air_l_tarjan_dfs/9, xa_air_l_tarjan_outer/9, xa_air_l_apply_effs/3, xa_air_l_fix_effects_opts/2, xa_air_l_ext_marshal_one/3, xa_air_l_lower_ffi_cb/5, xa_air_l_seed_cb_tbl/3, xa_air_l_cb_data_tbl/1, xa_air_l_ext_marshal_args/5, xa_air_l_ext_emit_call/4, xa_air_l_ext_emit_cleanups/2, xa_air_l_ext_unmarshal_ret/3, xa_air_l_has_extern_c_sigs_loop/2, xa_air_l_has_extern_c_sigs_p/1, xa_air_l_cmod_add_externs/2, xa_air_lower_mod_forms_ext/5, xa_air_l_dual_name_set/2, xa_air_l_dual_cnt_get/2, xa_air_l_dual_cnt_inc/2, xa_air_l_dual_count_safe_args/5, xa_air_l_dual_count_all_args/3, xa_air_l_dual_collect_binders/2]).
 
 %% Rewrite a closure call with more than 1030 arguments (past the register + 1024-qword call ABI) into
 %% `(apply f (list a...))`, spelled with the shadow-proof `__xa_b_` builtin aliases.
@@ -5027,6 +5027,140 @@ xa_air_lower_mod_forms_ext(ModName, Forms0, TopFnName, PureCloVerified, ExtSigs)
                             xa_air_ok(xa_air_mk_mod(Mn, Data, Fns, Mattrs))
                     end
             end
+    end.
+
+%% Build hash set of all string names in `names` in O(|names|).
+xa_air_l_dual_name_set(Names, Acc) ->
+    case (not (is_list(Names) andalso Names =/= [])) of
+        true -> Acc;
+        false ->
+            xa_air_l_dual_name_set(
+                al_cdr(Names),
+                case is_list(al_car(Names)) of
+                    true -> xa_sb_put(al_car(Names), true, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Read integer counter for key `k` from map `m` (0 when absent).
+xa_air_l_dual_cnt_get(M, K) ->
+    V = xa_sb_get_val(K, M),
+    case (V =:= nil orelse V =:= []) of
+        true -> 0;
+        false -> V
+    end.
+
+%% Increment integer counter for key `k` in map `m` by 1.
+xa_air_l_dual_cnt_inc(M, K) ->
+    xa_sb_put(K, al_wrap((xa_air_l_dual_cnt_get(M, K) + 1)), M).
+
+%% Increment `safe` counters for arguments in `xs` (from index `i`) that are target symbols at indices in map `ps` (O(1) per arg).
+xa_air_l_dual_count_safe_args(Xs, Targets, Ps, I, Safe) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> Safe;
+        false ->
+            A = al_car(Xs),
+            Nm = case (is_atom(A) andalso (not (A =:= nil orelse A =:= []))) of
+                true -> al_str(A);
+                false -> nil
+            end,
+            Ns = case (is_list(Nm) andalso al_truthy(xa_sb_has_p(Nm, Targets)) andalso maps:is_key(I, Ps)) of
+                true -> xa_air_l_dual_cnt_inc(Safe, Nm);
+                false -> Safe
+            end,
+            xa_air_l_dual_count_safe_args(al_cdr(Xs), Targets, Ps, al_wrap((I + 1)), Ns)
+    end.
+
+%% Increment `m` counters for every argument in `xs` that is a symbol in `targets`.
+xa_air_l_dual_count_all_args(Xs, Targets, M) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> M;
+        false ->
+            A = al_car(Xs),
+            Nm = case (is_atom(A) andalso (not (A =:= nil orelse A =:= []))) of
+                true -> al_str(A);
+                false -> nil
+            end,
+            xa_air_l_dual_count_all_args(
+                al_cdr(Xs),
+                Targets,
+                case (is_list(Nm) andalso al_truthy(xa_sb_has_p(Nm, Targets))) of
+                    true -> xa_air_l_dual_cnt_inc(M, Nm);
+                    false -> M
+                end
+            )
+    end.
+
+%% Collect pattern variable names from `match` clauses `cs` into `acc`.
+% local
+xa_air_l_dual_match_binders(Cs, Acc) ->
+    case (not (is_list(Cs) andalso Cs =/= [])) of
+        true -> Acc;
+        false ->
+            C = al_car(Cs),
+            xa_air_l_dual_match_binders(
+                al_cdr(Cs),
+                case (is_list(C) andalso C =/= []) of
+                    true -> xa_air_l_dual_pat_binders([al_car(C)], Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect identifier symbols appearing in `match` pattern worklist `stk` into `acc`.
+% local
+xa_air_l_dual_pat_binders(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false -> case al_pairp(al_car(Stk)) of
+            true -> P = al_car(Stk),
+            xa_air_l_dual_pat_binders(
+                case (is_atom(al_car(P)) andalso (al_str(al_car(P)) =:= "quote")) of
+                    true -> al_cdr(Stk);
+                    false -> xa_air_l_rcc_push_all(al_cdr(P), al_cdr(Stk))
+                end,
+                Acc
+            );
+            false -> case (is_atom(al_car(Stk)) andalso (not al_null(al_car(Stk)))) of
+                true -> S = al_str(al_car(Stk)),
+                xa_air_l_dual_pat_binders(
+                    al_cdr(Stk),
+                    case (S =:= "_") of
+                        true -> Acc;
+                        false -> xa_sb_put(S, true, Acc)
+                    end
+                );
+                false -> xa_air_l_dual_pat_binders(al_cdr(Stk), Acc)
+            end
+        end
+    end.
+
+%% Collect every name bound by `let`/`let*`/`mv-let`/`bind`/`lambda`/`match` anywhere in `stk` into `acc` in O(|stk|).
+xa_air_l_dual_collect_binders(Stk, Acc) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Acc;
+        false -> case (not al_pairp(al_car(Stk))) of
+            true -> xa_air_l_dual_collect_binders(al_cdr(Stk), Acc);
+            false -> E = al_car(Stk),
+            H = case (is_atom(al_car(E)) andalso (not al_null(al_car(E)))) of
+                true -> al_str(al_car(E));
+                false -> ""
+            end,
+            Acc1 = case (((H =:= "let") orelse
+                    (H =:= "let*") orelse
+                    (H =:= "mv-let") orelse
+                    (H =:= "bind") orelse
+                    (H =:= "lambda")) andalso
+                al_pairp(al_cdr(E))) of
+                true -> xa_air_l_dual_bind_names(al_nth(1, E), Acc);
+                false -> case ((H =:= "match") andalso al_pairp(al_cdr(E))) of
+                    true -> xa_air_l_dual_match_binders(al_cdr(al_cdr(E)), Acc);
+                    false -> Acc
+                end
+            end,
+            xa_air_l_dual_collect_binders(xa_air_l_rcc_push_all(E, al_cdr(Stk)), Acc1)
+        end
     end.
 
 %% Alien semantics helpers

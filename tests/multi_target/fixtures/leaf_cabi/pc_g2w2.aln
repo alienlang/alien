@@ -10,19 +10,20 @@
 ;; 1. R3 dynamic offset `(ffi-read-i64 p (fx- n 8))` -> Tier 1.
 (def g2w2-r3-dyn-off-fn ((p int) (n int)) -> int (!ffi)
   (if (and (fixnump p) (fixnump n) (fx> p 0) (fx>= n 8) (fx<= n 4096))
-    (let ((w (u64 (ffi-read-i64 p (fx- n 8)))))
-      (let ((r (u64-and w 4294967295))) (if (fixnump r) r 0)))
+    (let* ((w (u64 (ffi-read-i64 p (fx- n 8))))
+           (r (u64-and w 4294967295)))
+      (if (fixnump r) r 0))
     -1))
 
 ;; 2. R3 2-load 64-bit streaming loop through O2 loop-versioning (`disp = 8`) -> Tier 1.
 (def- g2w2-loop2 ((p int) (i i64) (end i64) (v1 int) (v2 int)) -> i64 (!ffi)
-  (if (or (fx< i 0) (fx> i end) (fx> end 1048576))
-    0
-    (if (fx<= (fx+ i 16) end)
-      (let ((n1 (u64* (u64-rotl (u64+ v1 (u64* (u64 (ffi-read-i64 p i)) 14029467366897019727)) 31) 11400714785074694791))
-            (n2 (u64* (u64-rotl (u64+ v2 (u64* (u64 (ffi-read-i64 p (fx+ i 8))) 14029467366897019727)) 31) 11400714785074694791)))
-        (g2w2-loop2 p (fx+ i 16) end n1 n2))
-      (let ((r (u64-and (u64-xor v1 v2) 4294967295))) (if (fixnump r) r 0)))))
+  (cond
+    ((or (fx< i 0) (fx> i end) (fx> end 1048576)) 0)
+    ((fx<= (fx+ i 16) end)
+     (let ((n1 (u64* (u64-rotl (u64+ v1 (u64* (u64 (ffi-read-i64 p i)) 14029467366897019727)) 31) 11400714785074694791))
+           (n2 (u64* (u64-rotl (u64+ v2 (u64* (u64 (ffi-read-i64 p (fx+ i 8))) 14029467366897019727)) 31) 11400714785074694791)))
+       (g2w2-loop2 p (fx+ i 16) end n1 n2)))
+    (t (let ((r (u64-and (u64-xor v1 v2) 4294967295))) (if (fixnump r) r 0)))))
 
 (def g2w2-r3-loop2-fn ((p int) (n int)) -> int (!ffi)
   (if (and (fixnump p) (fixnump n) (fx> p 0) (fx>= n 0) (fx<= n 1048576))
@@ -31,15 +32,16 @@
 
 ;; 3. R3 4-lane 64-bit streaming loop (`i`, `i+8`, `i+16`, `i+24`) -> Tier 1.
 (def- g2w2-loop4 ((p int) (i i64) (end i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> i64 (!ffi)
-  (if (or (fx< i 0) (fx> i end) (fx> end 1048576))
-    0
-    (if (fx<= (fx+ i 32) end)
-      (let ((n1 (u64* (u64-rotl (u64+ v1 (u64* (u64 (ffi-read-i64 p i)) 14029467366897019727)) 31) 11400714785074694791))
-            (n2 (u64* (u64-rotl (u64+ v2 (u64* (u64 (ffi-read-i64 p (fx+ i 8))) 14029467366897019727)) 31) 11400714785074694791))
-            (n3 (u64* (u64-rotl (u64+ v3 (u64* (u64 (ffi-read-i64 p (fx+ i 16))) 14029467366897019727)) 31) 11400714785074694791))
-            (n4 (u64* (u64-rotl (u64+ v4 (u64* (u64 (ffi-read-i64 p (fx+ i 24))) 14029467366897019727)) 31) 11400714785074694791)))
-        (g2w2-loop4 p (fx+ i 32) end n1 n2 n3 n4))
-      (let ((r (u64-and (u64-xor (u64-xor v1 v2) (u64-xor v3 v4)) 4294967295))) (if (fixnump r) r 0)))))
+  (cond
+    ((or (fx< i 0) (fx> i end) (fx> end 1048576)) 0)
+    ((fx<= (fx+ i 32) end)
+     (let ((n1 (u64* (u64-rotl (u64+ v1 (u64* (u64 (ffi-read-i64 p i)) 14029467366897019727)) 31) 11400714785074694791))
+           (n2 (u64* (u64-rotl (u64+ v2 (u64* (u64 (ffi-read-i64 p (fx+ i 8))) 14029467366897019727)) 31) 11400714785074694791))
+           (n3 (u64* (u64-rotl (u64+ v3 (u64* (u64 (ffi-read-i64 p (fx+ i 16))) 14029467366897019727)) 31) 11400714785074694791))
+           (n4 (u64* (u64-rotl (u64+ v4 (u64* (u64 (ffi-read-i64 p (fx+ i 24))) 14029467366897019727)) 31) 11400714785074694791)))
+       (g2w2-loop4 p (fx+ i 32) end n1 n2 n3 n4)))
+    (t
+     (let ((r (u64-and (u64-xor (u64-xor v1 v2) (u64-xor v3 v4)) 4294967295))) (if (fixnump r) r 0)))))
 
 (def g2w2-r3-loop4-fn ((p int) (n int)) -> int (!ffi)
   (if (and (fixnump p) (fixnump n) (fx> p 0) (fx>= n 0) (fx<= n 1048576))
@@ -145,10 +147,10 @@
       (if (fx= s 777) (g2w2-slow-len p n) s))
     -1))
 
-;; 13. Negative control 1: scalar FFI fallback after load (`ffi-read-i64-fx`) MUST stay Tier 0.
+;; 13. Negative control 1: scalar FFI fallback after load (`ffi-read-u64-be`) MUST stay Tier 0.
 (def g2w2-neg-scalar-ffi-fb-fn ((p int)) -> int (!ffi)
   (if (and (fixnump p) (fx> p 0))
-    (ffi-read-i64-fx p 0)
+    (if (= (ffi-read-u64-be p 0) -1) -1 (ffi-read-u8 p 0))
     -1))
 
 ;; 14. Negative control 2: dead load followed by unconditional bail (`can-ret-p` rejects) MUST stay Tier 0.
@@ -187,12 +189,13 @@
 (export-c "g2w2_neg_scalar_ffi_fb"    g2w2-neg-scalar-ffi-fb-fn   ((p c-ptr)) -> int :on-error -77)
 (export-c "g2w2_neg_dead_load_bail"   g2w2-neg-dead-load-bail-fn  ((p c-ptr) (x u64) (out c-ptr)) -> int :on-error -77)
 (export-c "g2w2_neg_write_then_bail"  g2w2-neg-write-then-bail-fn ((p c-ptr) (n int)) -> int :on-error -77)
-;; 17. Negative control 5: header read followed by dominating `ffi-read-i64-fx` cold fallback MUST stay Tier 0.
+;; 17. Negative control 5: header read followed by dominating `ffi-read-u64-be` cold fallback MUST stay Tier 0.
 (def g2w2-neg-hdr-dom-ffi-fn ((p int)) -> int (!ffi)
   (if (and (fixnump p) (fx> p 0))
-    (if (fx= (ffi-read-u8 p 0) 0)
-      -1
-      (ffi-read-i64-fx p 8))
+    (cond
+      ((fx= (ffi-read-u8 p 0) 0) -1)
+      ((= (ffi-read-u64-be p 8) -1) -1)
+      (t (ffi-read-u8 p 8)))
     -1))
 
 (export-c "g2w2_neg_r5a_u32_oob"      g2w2-neg-r5a-u32-oob-fn     ((k i32)) -> int :on-error -77)

@@ -1512,25 +1512,33 @@ pub fn xav_rt_i64_unbox_p(tgt: Val) -> Val {
                                                                                                                                             if (tgt == "rt_ffi_f64_dot_ptr_u") {
                                                                                                                                                 true
                                                                                                                                             } else {
-                                                                                                                                                if (tgt == "rt_ffi_cleanup_pop_one") {
+                                                                                                                                                if (tgt == "rt_ffi_read_f64_u") {
                                                                                                                                                     true
                                                                                                                                                 } else {
-                                                                                                                                                    if (tgt == "rt_ffi_cleanup_unwind") {
+                                                                                                                                                    if (tgt == "rt_ffi_read_f32_u") {
                                                                                                                                                         true
                                                                                                                                                     } else {
-                                                                                                                                                        if (tgt == "rt_ffi_set_last_err") {
+                                                                                                                                                        if (tgt == "rt_ffi_cleanup_pop_one") {
                                                                                                                                                             true
                                                                                                                                                         } else {
-                                                                                                                                                            if (tgt == "rt_ffi_clear_last_err") {
+                                                                                                                                                            if (tgt == "rt_ffi_cleanup_unwind") {
                                                                                                                                                                 true
                                                                                                                                                             } else {
-                                                                                                                                                                if (tgt == "rt_ffi_set_last_err_val") {
+                                                                                                                                                                if (tgt == "rt_ffi_set_last_err") {
                                                                                                                                                                     true
                                                                                                                                                                 } else {
-                                                                                                                                                                    al_or(
-                                                                                                                                                                        (if stringp(tgt) { string_eq_at(tgt, 0, "rt_ffi_val_to_") } else { None }),
-                                                                                                                                                                        || (xav_amir_vec_scratch_size(tgt) > 0)
-                                                                                                                                                                    )
+                                                                                                                                                                    if (tgt == "rt_ffi_clear_last_err") {
+                                                                                                                                                                        true
+                                                                                                                                                                    } else {
+                                                                                                                                                                        if (tgt == "rt_ffi_set_last_err_val") {
+                                                                                                                                                                            true
+                                                                                                                                                                        } else {
+                                                                                                                                                                            al_or(
+                                                                                                                                                                                (if stringp(tgt) { string_eq_at(tgt, 0, "rt_ffi_val_to_") } else { None }),
+                                                                                                                                                                                || (xav_amir_vec_scratch_size(tgt) > 0)
+                                                                                                                                                                            )
+                                                                                                                                                                        }
+                                                                                                                                                                    }
                                                                                                                                                                 }
                                                                                                                                                             }
                                                                                                                                                         }
@@ -1760,6 +1768,11 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_ffi_write_i64",
         "rt_ffi_write_f64",
         "rt_ffi_write_f32",
+        "rt_ffi_read_f64_u",
+        "rt_ffi_read_f32_u",
+        "rt_ffi_write_f64_u",
+        "rt_ffi_write_f32_u",
+        "rt_ffi_err_int_ovf",
         "rt_ffi_read_u32_be",
         "rt_ffi_write_u32_be",
         "rt_ffi_write_u64_be",

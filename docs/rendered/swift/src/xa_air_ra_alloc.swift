@@ -955,13 +955,15 @@ private func xaAirRaLxFitsClassP(_ occ: Any?, _ rs: Any?, _ s: Any?, _ cls: Any?
     }
 }
 
-/// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-/// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+/// True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+/// (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 private func xaAirRaLxCopyFitsP(_ occ: Any?, _ iv: Any?, _ rs: Any?, _ s: Any?) -> Any? {
     let r = xaAirRaIvCroot(iv)
+    let xp = xaAirRaIvXp(iv)
     return (r != nil &&
         iv[4] == nil &&
-        !(xaAirRaIvXp(iv) == "csp") &&
+        !(xp == "csp") &&
+        !pairp(xp) &&
         (xaAirRaLxFitsClassP(occ, rs, s, r)) != nil)
 }
 
@@ -1183,13 +1185,17 @@ private func xaAirRaSbAlloc(_ bk: Any?, _ iv: Any?, _ rs: Any?, _ s: Int64, _ e:
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
-/// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+/// (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+/// `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+/// a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 private func xaAirRaSpillCcKey(_ iv: Any?, _ allowGcP: Any?) -> Any? {
     let rk = xaAirRaRepKind(iv[1])
+    let xp = xaAirRaIvXp(iv)
     if (rk == "simd" || Int64(iv.count) < 6) {
         return nil
-    } else if (iv[4] != nil || xaAirRaIvXp(iv) == "csp") {
+    } else if (iv[4] != nil || xp == "csp" || pairp(xp)) {
+        return nil
+    } else if (allowGcP != nil && rk == "val" && Int64(iv.count) > 8 && iv[8] != nil) {
         return nil
     } else {
         return (xaAirRaIvClass(iv), ((allowGcP != nil && rk == "val") ? "gc" : "raw"))

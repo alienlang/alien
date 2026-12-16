@@ -1223,11 +1223,12 @@ func xaAirRaLxFitsClassP(occ any, rs any, s any, cls any) any {
 	}
 }
 
-// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
-// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+// True when pure copy `iv` may take its source's register (`occ`): crosses no call, safepoint, `'csp`, or list `xp`
+// (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 // local
 func xaAirRaLxCopyFitsP(occ any, iv any, rs any, s any) any {
 	r := xaAirRaIvCroot(iv)
+	xp := xaAirRaIvXp(iv)
 	return alAnd(
 		(!(r == nil)),
 		func() any {
@@ -1235,9 +1236,9 @@ func xaAirRaLxCopyFitsP(occ any, iv any, rs any, s any) any {
 				(alVecRef(iv, 4) == nil),
 				func() any {
 					return alAnd(
-						(!(alEq(xaAirRaIvXp(iv), alSym("csp")))),
+						(!(alEq(xp, alSym("csp")))),
 						func() any {
-							return xaAirRaLxFitsClassP(occ, rs, s, r)
+							return alAnd((!pairp(xp)), func() any { return xaAirRaLxFitsClassP(occ, rs, s, r) })
 						},
 					)
 				},
@@ -1499,14 +1500,18 @@ func xaAirRaSbAlloc(bk any, iv any, rs any, s int64, e int64, gcP any, locs any,
 }
 
 // Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-// (unconditionally skips intervals crossing any safepoint or `'csp` to satisfy `xa-air-ra-chk-coloc` in both GC
-// and `nogc` functions, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
+// (unconditionally skips intervals crossing any safepoint, `'csp`, or non-compact position list to satisfy
+// `xa-air-ra-chk-coloc` in both GC and `nogc` functions, skips arena-born GC intervals so they never inherit
+// a non-arena copy's hole-reused slot, and separates `'gc`/`'raw` banks when `allow-gc-p` is set).
 // local
 func xaAirRaSpillCcKey(iv any, allowGcP any) any {
 	rk := xaAirRaRepKind(alVecRef(iv, 1))
+	xp := xaAirRaIvXp(iv)
 	if (alEq(rk, alSym("simd")) || (alLen(iv) < 6)) {
 		return nil
-	} else if (alTruthy(alVecRef(iv, 4)) || alEq(xaAirRaIvXp(iv), alSym("csp"))) {
+	} else if (alTruthy(alVecRef(iv, 4)) || alEq(xp, alSym("csp")) || pairp(xp)) {
+		return nil
+	} else if (alTruthy(allowGcP) && alEq(rk, alSym("val")) && (alLen(iv) > 8) && (!(alVecRef(iv, 8) == nil))) {
 		return nil
 	} else {
 		return alCons(xaAirRaIvClass(iv), func() any { if (alTruthy(allowGcP) && alEq(rk, alSym("val"))) { return alSym("gc") }; return alSym("raw") }())

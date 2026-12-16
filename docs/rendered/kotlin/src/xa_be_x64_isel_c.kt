@@ -491,7 +491,14 @@ fun xaBeX64LowerInstOpLb(ins: Any?, ipos: Any?, airFn: Any?, ctx: Any?, st: Any?
                     (xaAirVOpTag(srcOp) == "imm-i" || xaAirVOpTag(srcOp) == "imm-f")) -> {
                     val a1 = xaAirVOpArg1(srcOp)
                     val bits = if (xaAirVOpTag(srcOp) == "imm-f") xaBeA64ImmFBits(a1) else a1
-                    return xaBeX64EmitF64BitsXmm(bits, xaBeX64OpXmmId(d0Xloc), st)
+                    val dx = xaBeX64OpXmmId(d0Xloc)
+                    if (!(bits == 0L) && mapp(dataMap) && dataMap.containsKey("xa-leaf-clone-ctx")) {
+                        val __th_1 = st
+                        val __th_2 = xaBeX64Emit(listOf(4L, 11L, bits), __th_1)
+                        return xaBeX64Emit(listOf(79L, dx, 11L), __th_2)
+                    } else {
+                        return xaBeX64EmitF64BitsXmm(bits, dx, st)
+                    }
                 }
                 (dty == "f32" && xaAirVOpTag(srcOp) == "imm-f") -> {
                     val dx = xaBeX64OpXmmId(d0Xloc)
@@ -2547,34 +2554,33 @@ fun xaBeX64BtTestInfo(prev2: Any?, prev1: Any?, lastIns: Any?, useCntM: Any?, lo
             val p1a = xaAirInstArgs(prev1)
             val p2a = xaAirInstArgs(prev2)
             val mi = run {
-                if (!(xaBeX64UseCnt(useCntM, sn) == 1L)) {
-                    null
-                } else {
-                    when {
-                        (p2op == "l.shr" &&
-                            ((xaAirVOpTag(nth(0L, p1a)) == "var" &&
-                                    xaAirVOpArg1(nth(0L, p1a)) == sn &&
-                                    nth(1L, p1a) == listOf("imm-i", 1L)) ||
-                                (xaAirVOpTag(nth(1L, p1a)) == "var" &&
-                                    xaAirVOpArg1(nth(1L, p1a)) == sn &&
-                                    nth(0L, p1a) == listOf("imm-i", 1L)))) -> {
-                            Pair(nth(0L, p2a), nth(1L, p2a))
-                        }
-                        (p2op == "l.shl" &&
-                            nth(0L, p2a) == listOf("imm-i", 1L) &&
-                            xaAirVOpTag(nth(0L, p1a)) == "var" &&
-                            xaAirVOpArg1(nth(0L, p1a)) == sn) -> {
-                            Pair(nth(1L, p1a), nth(1L, p2a))
-                        }
-                        (p2op == "l.shl" &&
-                            nth(0L, p2a) == listOf("imm-i", 1L) &&
-                            xaAirVOpTag(nth(1L, p1a)) == "var" &&
-                            xaAirVOpArg1(nth(1L, p1a)) == sn) -> {
-                            Pair(nth(0L, p1a), nth(1L, p2a))
-                        }
-                        else -> {
-                            null
-                        }
+                when {
+                    !(xaBeX64UseCnt(useCntM, sn) == 1L) -> {
+                        null
+                    }
+                    (p2op == "l.shr" &&
+                        ((xaAirVOpTag(nth(0L, p1a)) == "var" &&
+                                xaAirVOpArg1(nth(0L, p1a)) == sn &&
+                                nth(1L, p1a) == listOf("imm-i", 1L)) ||
+                            (xaAirVOpTag(nth(1L, p1a)) == "var" &&
+                                xaAirVOpArg1(nth(1L, p1a)) == sn &&
+                                nth(0L, p1a) == listOf("imm-i", 1L)))) -> {
+                        Pair(nth(0L, p2a), nth(1L, p2a))
+                    }
+                    (p2op == "l.shl" &&
+                        nth(0L, p2a) == listOf("imm-i", 1L) &&
+                        xaAirVOpTag(nth(0L, p1a)) == "var" &&
+                        xaAirVOpArg1(nth(0L, p1a)) == sn) -> {
+                        Pair(nth(1L, p1a), nth(1L, p2a))
+                    }
+                    (p2op == "l.shl" &&
+                        nth(0L, p2a) == listOf("imm-i", 1L) &&
+                        xaAirVOpTag(nth(1L, p1a)) == "var" &&
+                        xaAirVOpArg1(nth(1L, p1a)) == sn) -> {
+                        Pair(nth(0L, p1a), nth(1L, p2a))
+                    }
+                    else -> {
+                        null
                     }
                 }
             }

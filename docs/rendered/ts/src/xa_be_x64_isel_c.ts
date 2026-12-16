@@ -528,7 +528,14 @@ export function xaBeX64LowerInstOpLb(ins: unknown, ipos: unknown, airFn: unknown
       (al_eq(xaAirVOpTag(srcOp), sym("imm-i")) || al_eq(xaAirVOpTag(srcOp), sym("imm-f"))))) {
       const a1 = xaAirVOpArg1(srcOp);
       const bits = (al_eq(xaAirVOpTag(srcOp), sym("imm-f")) ? xaBeA64ImmFBits(a1) : a1);
-      return xaBeX64EmitF64BitsXmm(bits, xaBeX64OpXmmId(d0Xloc), st);
+      const dx = xaBeX64OpXmmId(d0Xloc);
+      if (((!(al_equal(bits, 0n))) && mapp(dataMap) && dataMap.has(sym("xa-leaf-clone-ctx")))) {
+        const __th_1 = st;
+        const __th_2 = xaBeX64Emit([4n, 11n, bits], __th_1);
+        return xaBeX64Emit([79n, dx, 11n], __th_2);
+      } else {
+        return xaBeX64EmitF64BitsXmm(bits, dx, st);
+      }
     } else if ((al_equal(dty, "f32") && al_eq(xaAirVOpTag(srcOp), sym("imm-f")))) {
       const dx = xaBeX64OpXmmId(d0Xloc);
       const tx = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(fr, null));
@@ -2320,23 +2327,19 @@ export function xaBeX64BtTestInfo(prev2: unknown, prev1: unknown, lastIns: unkno
       const sn = xaAirVDstName(head(p2d));
       const p1a = xaAirInstArgs(prev1);
       const p2a = xaAirInstArgs(prev2);
-      const mi = (
-        (!(al_equal(xaBeX64UseCnt(useCntM, sn), 1n)))
-          ? null
-          : ((al_equal(p2op, "l.shr") &&
-            ((al_eq(xaAirVOpTag(nth(0n, p1a)), sym("var")) &&
-                al_equal(xaAirVOpArg1(nth(0n, p1a)), sn) &&
-                al_equal(nth(1n, p1a), [sym("imm-i"), 1n])) ||
-              (al_eq(xaAirVOpTag(nth(1n, p1a)), sym("var")) &&
-                al_equal(xaAirVOpArg1(nth(1n, p1a)), sn) &&
-                al_equal(nth(0n, p1a), [sym("imm-i"), 1n])))) ? cons(nth(0n, p2a), nth(1n, p2a)) : ((al_equal(p2op, "l.shl") &&
-            al_equal(nth(0n, p2a), [sym("imm-i"), 1n]) &&
-            al_eq(xaAirVOpTag(nth(0n, p1a)), sym("var")) &&
-            al_equal(xaAirVOpArg1(nth(0n, p1a)), sn)) ? cons(nth(1n, p1a), nth(1n, p2a)) : ((al_equal(p2op, "l.shl") &&
-            al_equal(nth(0n, p2a), [sym("imm-i"), 1n]) &&
-            al_eq(xaAirVOpTag(nth(1n, p1a)), sym("var")) &&
-            al_equal(xaAirVOpArg1(nth(1n, p1a)), sn)) ? cons(nth(0n, p1a), nth(1n, p2a)) : null)))
-      );
+      const mi = ((!(al_equal(xaBeX64UseCnt(useCntM, sn), 1n))) ? null : ((al_equal(p2op, "l.shr") &&
+        ((al_eq(xaAirVOpTag(nth(0n, p1a)), sym("var")) &&
+            al_equal(xaAirVOpArg1(nth(0n, p1a)), sn) &&
+            al_equal(nth(1n, p1a), [sym("imm-i"), 1n])) ||
+          (al_eq(xaAirVOpTag(nth(1n, p1a)), sym("var")) &&
+            al_equal(xaAirVOpArg1(nth(1n, p1a)), sn) &&
+            al_equal(nth(0n, p1a), [sym("imm-i"), 1n])))) ? cons(nth(0n, p2a), nth(1n, p2a)) : ((al_equal(p2op, "l.shl") &&
+        al_equal(nth(0n, p2a), [sym("imm-i"), 1n]) &&
+        al_eq(xaAirVOpTag(nth(0n, p1a)), sym("var")) &&
+        al_equal(xaAirVOpArg1(nth(0n, p1a)), sn)) ? cons(nth(1n, p1a), nth(1n, p2a)) : ((al_equal(p2op, "l.shl") &&
+        al_equal(nth(0n, p2a), [sym("imm-i"), 1n]) &&
+        al_eq(xaAirVOpTag(nth(1n, p1a)), sym("var")) &&
+        al_equal(xaAirVOpArg1(nth(1n, p1a)), sn)) ? cons(nth(0n, p1a), nth(1n, p2a)) : null))));
       if (((mi === null) || (!(al_eq(xaAirVOpTag(tail(mi)), sym("var")))))) {
         return null;
       } else {

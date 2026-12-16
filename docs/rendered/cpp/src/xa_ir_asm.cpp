@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 226 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -435,6 +435,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   else { (void)b; }
   return a;
 }
+template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { return nullptr; }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -1841,6 +1842,30 @@ template <typename A = AlVal>
 /// Record a label's address/entry in the assembler label map, lazily creating the map if nil.
 [[nodiscard]] AlVal xa_lbl_put(auto lbl, auto v, auto ltbl) {
   return al_put(al_if(al_is_null(ltbl), [&]() { return AlMap{}; }, [&]() { return ltbl; }), lbl, v);
+}
+
+/// Insert `lbl -> v` into map `ltbl`, failing closed on duplicate label definitions instead of silently overwriting.
+[[nodiscard]] AlVal xa_lbl_put_strict(auto lbl, auto v, auto ltbl) {
+  if ((!al_is_null(ltbl)) && al_has(ltbl, lbl)) {
+    throw std::runtime_error(al_str(al_cat("xa-asm: duplicate label definition: ", al_str(lbl))));
+  } else {
+    return al_put(al_if(al_is_null(ltbl), [&]() { return AlMap{}; }, [&]() { return ltbl; }), lbl, v);
+  }
+}
+
+/// Insert local numeric label `lbl -> v` into a map (`usemap`) or short alist (`<=8` labels), rejecting duplicates.
+[[nodiscard]] AlVal xa_lbl_local_put_strict(auto lbl, auto v, auto usemap, auto ltbl) {
+  if (al_truthy(usemap)) {
+    if (al_has(ltbl, lbl)) {
+      throw std::runtime_error(al_str(al_cat("xa-asm: duplicate label definition: ", al_str(lbl))));
+    } else {
+      return al_put(ltbl, lbl, v);
+    }
+  } else if (!(al_is_null(al_assoc(lbl, ltbl)))) {
+    throw std::runtime_error(al_str(al_cat("xa-asm: duplicate label definition: ", al_str(lbl))));
+  } else {
+    return al_cons(al_cons(lbl, v), ltbl);
+  }
 }
 
 /// Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).

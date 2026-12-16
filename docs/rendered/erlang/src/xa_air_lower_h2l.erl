@@ -1842,62 +1842,69 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                     true -> "vec";
                                     false -> case (Op =:= "h.f64.box") of
                                         true -> "f64";
-                                        false -> case ((Op =:= "h.map.put") orelse (Op =:= "h.map.put.reuse")) of
-                                            true -> "map";
-                                            false -> case ((al_truthy(string_eq_at(Op, 0, "h.fx.")) andalso
-                                                    ((not al_null(xa_air_h2l_fx_bin_l_op(Op))) orelse
-                                                        (Op =:= "h.fx.mul") orelse
-                                                        (Op =:= "h.fx.shl") orelse
-                                                        (Op =:= "h.fx.shr") orelse
-                                                        (Op =:= "h.fx.div") orelse
-                                                        (Op =:= "h.fx.mod"))) orelse
-                                                (Op =:= "h.vec.len") orelse
-                                                (Op =:= "h.str.len") orelse
-                                                (Op =:= "h.str.byte")) of
-                                                true -> "fix";
-                                                false -> case (Op =:= "call.rt") of
-                                                    true -> Rtn = case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-sym')) of
-                                                        true -> al_str(xa_air_v_op_arg1(al_nth(0, Args)));
-                                                        false -> nil
-                                                    end,
-                                                    C = xa_kv_code(
-                                                        Rtn,
-                                                        " rt_b_f64_add:0 rt_b_f64_sub:0 rt_b_f64_mul:0 rt_b_f64_div:0 rt_b_f64_fma:0 rt_b_f32_fma:0 rt_b_f64_sqrt:0 rt_b_f64_floor:0 rt_b_f64_ceil:0 rt_b_f64_trunc:0 rt_b_f64:0 rt_b_f64_i64:0 rt_b_make_map:1 rt_b_map_put:1 rt_fbip_map_put:1 rt_b_map_from_pairs:1 rt_b_map_merge:1 rt_b_map_del:1 rt_b_sym:2 rt_b_string_to_symbol:2 rt_str_range_to_sym:2 rt_b_f64_to_str:3 rt_b_str:3 rt_str_append2:3 rt_b_string_append:3 rt_b_number_to_string:3 rt_b_symbol_to_string:3 rt_b_mmap_file:3 rt_b_read_file:3 rt_b_bytes_concat:3 rt_b_strbuf_to_str:3 rt_b_print_str:3 rt_b_print_err_str:3 rt_b_vec:4 rt_b_vec_set:4 rt_fbip_vec_set:4 rt_b_f64_vec_ref:0 rt_b_f32_vec_ref:0 rt_ext_bytes_f32_dot_at:0 rt_ext_bytes_f32_l2_at:0 rt_ffi_read_f64:0 rt_ffi_read_f32:0 rt_ffi_f64_dot_ptr:0 rt_b_i64_vec_make:5 rt_b_i64_vec_from_list:5 rt_b_i64_vec_set:5 rt_fbip_i64_vec_set:5 rt_b_fd_mmap_read_i64_vec:5 rt_b_bytes_to_i64_vec:5 rt_b_i32_vec_hist:5 rt_b_f64_vec_from_list:6 rt_b_f64_vec_set:6 rt_fbip_f64_vec_set:6 rt_b_fd_mmap_read_f64_vec:6 rt_b_bytes_to_f64_vec:6 rt_b_f64_vec_scatter_add:6 rt_b_f64_vec_mul_add1:6 rt_b_i32_vec_make:7 rt_b_i32_vec_from_list:7 rt_b_i32_vec_set:7 rt_fbip_i32_vec_set:7 rt_b_fd_mmap_read_i32_vec:7 rt_b_bytes_to_i32_vec:7 rt_b_i32_vec_filter_range:7 rt_b_f64_vec_filter_sel:7 rt_b_i32_vec_pack_cond:7 rt_b_i32_vec_filter_sel:7 rt_b_f32_vec_make:8 rt_b_f32_vec_from_list:8 rt_b_f32_vec_set:8 rt_fbip_f32_vec_set:8 rt_b_fd_mmap_read_f32_vec:8 rt_b_bytes_to_f32_vec:8 rt_b_u8_vec_make:9 rt_b_u8_vec_from_list:9 rt_b_u8_vec_set:9 rt_fbip_u8_vec_set:9 rt_b_fd_mmap_read_u8:9 rt_b_i32_vec_mask_range:9 rt_b_f64_vec_mask_filter:9 rt_ext_bytes_from_str:a rt_ext_bytes_slice:a rt_ffi_ext_bytes_wrap:a rt_mut_bytes_set_u8:b rt_mut_bytes_set_u16:b rt_mut_bytes_set_u32:b rt_mut_bytes_set_i64:b rt_mut_bytes_fill:b rt_mut_bytes_copy_from:b rt_mut_bytes_swizzle4:b rt_mut_bytes_color_conv:b rt_mut_bytes_png_unfilter:b rt_mut_bytes_yuv420_to_rgba:b rt_ext_bytes_to_str:3 rt_ext_bytes_len:c rt_ext_bytes_u8_at:c rt_ext_bytes_u16_at:c rt_ext_bytes_u32_at:c rt_ext_bytes_crc32c:c rt_ext_bytes_cmp_str_range:c rt_mut_bytes_len:c rt_mut_bytes_u8_at:c rt_mut_bytes_u16_at:c rt_mut_bytes_u32_at:c rt_b_i64_vec_ref:d rt_i64_to_val:d rt_u64_to_val:d rt_b_f64_to_int:d rt_b_int:d rt_ffi_i64_to_val:d rt_ffi_u64_to_val:d rt_ffi_read_i64:d rt_ffi_read_i32:d rt_ffi_read_u32:d rt_ffi_read_u16:d rt_ffi_read_u64:d rt_ffi_read_u8:d rt_ffi_read_u32_be:d rt_ffi_read_u64_be:d rt_add2:e rt_sub2:e rt_mul2:e rt_div2:e rt_mod2:e rt_neg:e rt_b_future:f rt_b_len:c rt_b_length:c rt_b_i64_vec_len:c rt_b_f64_vec_len:c rt_b_i32_vec_len:c rt_b_f32_vec_len:c rt_b_u8_vec_len:c rt_b_i32_vec_ref:c rt_b_u8_vec_ref:c rt_b_vec_len:c rt_b_string_length:c rt_b_bytes_skip_ws:c rt_b_bytes_scan_atom:c rt_b_bytes_find_byte:c rt_b_bytes_crc32c:c rt_b_i64_vec_count_distinct_sel:c rt_b_bytes_find_byte_in:c rt_b_bytes_find_json_special:c rt_b_bytes_find_html_special:c rt_b_bytes_skip_json_ws:c rt_b_strbuf_len:c "
-                                                    ),
-                                                    case (C > 0) of
-                                                        true -> case C of
-                                                            48 -> "f64";
-                                                            49 -> "map";
-                                                            50 -> "symbol";
-                                                            51 -> "string";
-                                                            52 -> "vec";
-                                                            53 -> "i64-vec";
-                                                            54 -> "f64-vec";
-                                                            55 -> "i32-vec";
-                                                            56 -> "f32-vec";
-                                                            57 -> "u8-vec";
-                                                            97 -> "ext-bytes";
-                                                            98 -> "mut-bytes";
-                                                            99 -> "fix";
-                                                            100 -> "int";
-                                                            101 -> "number";
-                                                            _ -> "future"
-                                                        end;
-                                                        false -> case ((Rtn =:= "rt_b_at") andalso
-                                                            (xa_list_len(Args) =:= 3) andalso
-                                                            (al_truthy(xa_air_h2l_op_is_kind_p(al_nth(1, Args), KindMap, "f64-vec")) orelse
-                                                                al_truthy(xa_air_h2l_op_is_kind_p(al_nth(1, Args), KindMap, "f32-vec")))) of
-                                                            true -> "f64";
-                                                            false -> case al_truthy(xa_word_ntt_rt_p(Rtn)) of
-                                                                true -> "i64-vec";
-                                                                false -> case (al_truthy(xa_word_rt_fix_p(Rtn)) orelse al_truthy(xa_air_h2l_at_fix_p(Rtn, Args, KindMap))) of
-                                                                    true -> "fix";
-                                                                    false -> xa_word_rt_kind(Rtn)
+                                        false -> case ((not al_null(xa_air_h2l_gen_f64_lop(Op))) andalso
+                                            (is_list(Args) andalso Args =/= []) andalso
+                                            al_pairp(al_cdr(Args)) andalso
+                                            al_truthy(xa_air_h2l_op_is_kind_p(al_nth(0, Args), KindMap, "f64")) andalso
+                                            al_truthy(xa_air_h2l_op_is_kind_p(al_nth(1, Args), KindMap, "f64"))) of
+                                            true -> "f64";
+                                            false -> case ((Op =:= "h.map.put") orelse (Op =:= "h.map.put.reuse")) of
+                                                true -> "map";
+                                                false -> case ((al_truthy(string_eq_at(Op, 0, "h.fx.")) andalso
+                                                        ((not al_null(xa_air_h2l_fx_bin_l_op(Op))) orelse
+                                                            (Op =:= "h.fx.mul") orelse
+                                                            (Op =:= "h.fx.shl") orelse
+                                                            (Op =:= "h.fx.shr") orelse
+                                                            (Op =:= "h.fx.div") orelse
+                                                            (Op =:= "h.fx.mod"))) orelse
+                                                    (Op =:= "h.vec.len") orelse
+                                                    (Op =:= "h.str.len") orelse
+                                                    (Op =:= "h.str.byte")) of
+                                                    true -> "fix";
+                                                    false -> case (Op =:= "call.rt") of
+                                                        true -> Rtn = case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-sym')) of
+                                                            true -> al_str(xa_air_v_op_arg1(al_nth(0, Args)));
+                                                            false -> nil
+                                                        end,
+                                                        C = xa_kv_code(
+                                                            Rtn,
+                                                            " rt_b_f64_add:0 rt_b_f64_sub:0 rt_b_f64_mul:0 rt_b_f64_div:0 rt_b_f64_fma:0 rt_b_f32_fma:0 rt_b_f64_sqrt:0 rt_b_f64_floor:0 rt_b_f64_ceil:0 rt_b_f64_trunc:0 rt_b_f64:0 rt_b_f64_i64:0 rt_b_make_map:1 rt_b_map_put:1 rt_fbip_map_put:1 rt_b_map_from_pairs:1 rt_b_map_merge:1 rt_b_map_del:1 rt_b_sym:2 rt_b_string_to_symbol:2 rt_str_range_to_sym:2 rt_b_f64_to_str:3 rt_b_str:3 rt_str_append2:3 rt_b_string_append:3 rt_b_number_to_string:3 rt_b_symbol_to_string:3 rt_b_mmap_file:3 rt_b_read_file:3 rt_b_bytes_concat:3 rt_b_strbuf_to_str:3 rt_b_print_str:3 rt_b_print_err_str:3 rt_b_vec:4 rt_b_vec_set:4 rt_fbip_vec_set:4 rt_b_f64_vec_ref:0 rt_b_f32_vec_ref:0 rt_ext_bytes_f32_dot_at:0 rt_ext_bytes_f32_l2_at:0 rt_ffi_read_f64:0 rt_ffi_read_f32:0 rt_ffi_f64_dot_ptr:0 rt_b_i64_vec_make:5 rt_b_i64_vec_from_list:5 rt_b_i64_vec_set:5 rt_fbip_i64_vec_set:5 rt_b_fd_mmap_read_i64_vec:5 rt_b_bytes_to_i64_vec:5 rt_b_i32_vec_hist:5 rt_b_f64_vec_from_list:6 rt_b_f64_vec_set:6 rt_fbip_f64_vec_set:6 rt_b_fd_mmap_read_f64_vec:6 rt_b_bytes_to_f64_vec:6 rt_b_f64_vec_scatter_add:6 rt_b_f64_vec_mul_add1:6 rt_b_i32_vec_make:7 rt_b_i32_vec_from_list:7 rt_b_i32_vec_set:7 rt_fbip_i32_vec_set:7 rt_b_fd_mmap_read_i32_vec:7 rt_b_bytes_to_i32_vec:7 rt_b_i32_vec_filter_range:7 rt_b_f64_vec_filter_sel:7 rt_b_i32_vec_pack_cond:7 rt_b_i32_vec_filter_sel:7 rt_b_f32_vec_make:8 rt_b_f32_vec_from_list:8 rt_b_f32_vec_set:8 rt_fbip_f32_vec_set:8 rt_b_fd_mmap_read_f32_vec:8 rt_b_bytes_to_f32_vec:8 rt_b_u8_vec_make:9 rt_b_u8_vec_from_list:9 rt_b_u8_vec_set:9 rt_fbip_u8_vec_set:9 rt_b_fd_mmap_read_u8:9 rt_b_i32_vec_mask_range:9 rt_b_f64_vec_mask_filter:9 rt_ext_bytes_from_str:a rt_ext_bytes_slice:a rt_ffi_ext_bytes_wrap:a rt_mut_bytes_set_u8:b rt_mut_bytes_set_u16:b rt_mut_bytes_set_u32:b rt_mut_bytes_set_i64:b rt_mut_bytes_fill:b rt_mut_bytes_copy_from:b rt_mut_bytes_swizzle4:b rt_mut_bytes_color_conv:b rt_mut_bytes_png_unfilter:b rt_mut_bytes_yuv420_to_rgba:b rt_ext_bytes_to_str:3 rt_ext_bytes_len:c rt_ext_bytes_u8_at:c rt_ext_bytes_u16_at:c rt_ext_bytes_u32_at:c rt_ext_bytes_crc32c:c rt_ext_bytes_cmp_str_range:c rt_mut_bytes_len:c rt_mut_bytes_u8_at:c rt_mut_bytes_u16_at:c rt_mut_bytes_u32_at:c rt_b_i64_vec_ref:d rt_i64_to_val:d rt_u64_to_val:d rt_b_f64_to_int:d rt_b_int:d rt_ffi_i64_to_val:d rt_ffi_u64_to_val:d rt_ffi_read_i64:d rt_ffi_read_i32:d rt_ffi_read_u32:d rt_ffi_read_u16:d rt_ffi_read_u64:d rt_ffi_read_u8:d rt_ffi_read_u32_be:d rt_ffi_read_u64_be:d rt_add2:e rt_sub2:e rt_mul2:e rt_div2:e rt_mod2:e rt_neg:e rt_b_future:f rt_b_len:c rt_b_length:c rt_b_i64_vec_len:c rt_b_f64_vec_len:c rt_b_i32_vec_len:c rt_b_f32_vec_len:c rt_b_u8_vec_len:c rt_b_i32_vec_ref:c rt_b_u8_vec_ref:c rt_b_vec_len:c rt_b_string_length:c rt_b_bytes_skip_ws:c rt_b_bytes_scan_atom:c rt_b_bytes_find_byte:c rt_b_bytes_crc32c:c rt_b_i64_vec_count_distinct_sel:c rt_b_bytes_find_byte_in:c rt_b_bytes_find_json_special:c rt_b_bytes_find_html_special:c rt_b_bytes_skip_json_ws:c rt_b_strbuf_len:c "
+                                                        ),
+                                                        case (C > 0) of
+                                                            true -> case C of
+                                                                48 -> "f64";
+                                                                49 -> "map";
+                                                                50 -> "symbol";
+                                                                51 -> "string";
+                                                                52 -> "vec";
+                                                                53 -> "i64-vec";
+                                                                54 -> "f64-vec";
+                                                                55 -> "i32-vec";
+                                                                56 -> "f32-vec";
+                                                                57 -> "u8-vec";
+                                                                97 -> "ext-bytes";
+                                                                98 -> "mut-bytes";
+                                                                99 -> "fix";
+                                                                100 -> "int";
+                                                                101 -> "number";
+                                                                _ -> "future"
+                                                            end;
+                                                            false -> case ((Rtn =:= "rt_b_at") andalso
+                                                                (xa_list_len(Args) =:= 3) andalso
+                                                                (al_truthy(xa_air_h2l_op_is_kind_p(al_nth(1, Args), KindMap, "f64-vec")) orelse
+                                                                    al_truthy(xa_air_h2l_op_is_kind_p(al_nth(1, Args), KindMap, "f32-vec")))) of
+                                                                true -> "f64";
+                                                                false -> case al_truthy(xa_word_ntt_rt_p(Rtn)) of
+                                                                    true -> "i64-vec";
+                                                                    false -> case (al_truthy(xa_word_rt_fix_p(Rtn)) orelse al_truthy(xa_air_h2l_at_fix_p(Rtn, Args, KindMap))) of
+                                                                        true -> "fix";
+                                                                        false -> xa_word_rt_kind(Rtn)
+                                                                    end
                                                                 end
                                                             end
-                                                        end
-                                                    end;
-                                                    false -> nil
+                                                        end;
+                                                        false -> nil
+                                                    end
                                                 end
                                             end
                                         end
@@ -2072,11 +2079,12 @@ xa_air_h2l_emit_is(Kind, XOp, DstOpt, St) ->
             true -> xa_air_h2l_emit_fresh("b1", "l.eq", [['imm-i', 0], ['imm-i', 1]], St);
             false -> al_cons(DstOpt, xa_air_h2l_emit_dst(DstOpt, "b1", "l.eq", [['imm-i', 0], ['imm-i', 1]], nil, St))
         end;
-        false -> case ((al_car(Spec) =:= number) andalso
-            ((Known =:= "fix") orelse
-                (Known =:= "bigint") orelse
-                (Known =:= "f64") orelse
-                (Known =:= "number"))) of
+        false -> case ((Known =:= Kind) orelse
+            ((al_car(Spec) =:= number) andalso
+                ((Known =:= "fix") orelse
+                    (Known =:= "bigint") orelse
+                    (Known =:= "f64") orelse
+                    (Known =:= "number")))) of
             true -> case (DstOpt =:= nil orelse DstOpt =:= []) of
                 true -> xa_air_h2l_emit_fresh("b1", "l.eq", [['imm-i', 0], ['imm-i', 0]], St);
                 false -> al_cons(DstOpt, xa_air_h2l_emit_dst(DstOpt, "b1", "l.eq", [['imm-i', 0], ['imm-i', 0]], nil, St))

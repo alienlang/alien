@@ -3773,7 +3773,17 @@ pub fn xav_amir_raw_load_p(ins: Vec<Val>, st: XaiAmirSt, rc_frame: bool, aux1: i
 /// Runtime helpers proven to always return a tagged 61-bit fixnum (low 3 bits == 0, never nil, pointer, or BigInt),
 /// so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
 pub fn xav_rt_fx_ret_p(tgt: Val) -> bool {
-    if (!(stringp(tgt) && (tgt.len() >= 8) && al_truthy(&(string_eq_at(tgt, 0, "rt_b_"))))) {
+    if (!(stringp(tgt) && (tgt.len() >= 8))) {
+        None
+    } else if al_truthy(&(string_eq_at(tgt, 0, "rt_ffi_"))) {
+        (
+            (tgt == "rt_ffi_read_i64_fx") ||
+            (
+                (tgt == "rt_ffi_read_u8") ||
+                ((tgt == "rt_ffi_read_i32") || ((tgt == "rt_ffi_read_u32") || (tgt == "rt_ffi_read_u32_be")))
+            )
+        )
+    } else if (!(al_truthy(&(string_eq_at(tgt, 0, "rt_b_"))))) {
         None
     } else {
         match al_at(tgt, 5) {

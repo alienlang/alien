@@ -3028,6 +3028,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return "vec";
   } else if (al_equal(op, "h.f64.box")) {
     return "f64";
+  } else if ((!al_is_null(xa_air_h2l_gen_f64_lop(op))) &&
+    al_is_pair(args) &&
+    al_is_pair(al_tail(args)) &&
+    al_truthy(xa_air_h2l_op_is_kind_p(al_nth(int64_t{0}, args), kind_map, "f64")) &&
+    al_truthy(xa_air_h2l_op_is_kind_p(al_nth(int64_t{1}, args), kind_map, "f64"))) {
+    return "f64";
   } else if (al_equal(op, "h.map.put") || al_equal(op, "h.map.put.reuse")) {
     return "map";
   } else if ((al_string_eq_at(op, int64_t{0}, "h.fx.") &&
@@ -3295,11 +3301,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         st
       ));
     }
-  } else if (al_eq(al_head(spec), al_sym("number")) &&
-    (al_equal(known, "fix") ||
-      al_equal(known, "bigint") ||
-      al_equal(known, "f64") ||
-      al_equal(known, "number"))) {
+  } else if (al_equal(known, kind) ||
+    (al_eq(al_head(spec), al_sym("number")) &&
+      (al_equal(known, "fix") ||
+        al_equal(known, "bigint") ||
+        al_equal(known, "f64") ||
+        al_equal(known, "number")))) {
     if (al_is_null(dst_opt)) {
       return xa_air_h2l_emit_fresh(
         "b1",

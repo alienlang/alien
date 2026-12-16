@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 164 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -494,6 +494,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
 template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -545,6 +554,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_l_s1_mark_hdr(auto raw_blks, auto plan);
 [[nodiscard]] AlVal xa_air_l_s1_mark_loop(auto bs, auto nm, auto acc);
 [[nodiscard]] AlVal xa_air_l_lower_ffi_cb(auto expr, auto in_tail, auto want_mv, auto kstk, auto st);
+[[nodiscard]] AlVal xa_air_l_dual_pat_binders(auto stk, auto acc);
 
 /// Rewrite a closure call with more than 1030 arguments (past the register + 1024-qword call ABI) into
 /// `(apply f (list a...))`, spelled with the shadow-proof `__xa_b_` builtin aliases.
@@ -6369,6 +6379,123 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs));
       }
     }
+  }
+}
+
+/// Build hash set of all string names in `names` in O(|names|).
+[[nodiscard]] AlVal xa_air_l_dual_name_set(auto names, auto acc) {
+  if (!al_is_pair(names)) {
+    return acc;
+  } else {
+    return xa_air_l_dual_name_set(
+      al_tail(names),
+      al_if(al_is_str(al_head(names)), [&]() { return xa_sb_put(al_head(names), true, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Read integer counter for key `k` from map `m` (0 when absent).
+[[nodiscard]] AlVal xa_air_l_dual_cnt_get(auto m, auto k) {
+  const auto v = xa_sb_get_val(k, m);
+  if (al_is_null(v)) {
+    return int64_t{0};
+  } else {
+    return v;
+  }
+}
+
+/// Increment integer counter for key `k` in map `m` by 1.
+[[nodiscard]] AlVal xa_air_l_dual_cnt_inc(auto m, auto k) {
+  return xa_sb_put(k, al_fx_add(xa_air_l_dual_cnt_get(m, k), int64_t{1}), m);
+}
+
+/// Increment `safe` counters for arguments in `xs` (from index `i`) that are target symbols at indices in map `ps` (O(1) per arg).
+[[nodiscard]] AlVal xa_air_l_dual_count_safe_args(auto xs, auto targets, auto ps, auto i, auto safe) {
+  if (!al_is_pair(xs)) {
+    return safe;
+  } else {
+    const auto a = al_head(xs);
+    const auto nm = al_if((al_is_sym(a) && (!al_is_null(a))), [&]() { return al_str(a); }, [&]() { return nullptr; });
+    const auto ns = al_if((al_is_str(nm) && al_truthy(xa_sb_has_p(nm, targets)) && al_has(ps, i)), [&]() { return xa_air_l_dual_cnt_inc(safe, nm); }, [&]() { return safe; });
+    return xa_air_l_dual_count_safe_args(al_tail(xs), targets, ps, al_fx_add(i, int64_t{1}), ns);
+  }
+}
+
+/// Increment `m` counters for every argument in `xs` that is a symbol in `targets`.
+[[nodiscard]] AlVal xa_air_l_dual_count_all_args(auto xs, auto targets, auto m) {
+  if (!al_is_pair(xs)) {
+    return m;
+  } else {
+    const auto a = al_head(xs);
+    const auto nm = al_if((al_is_sym(a) && (!al_is_null(a))), [&]() { return al_str(a); }, [&]() { return nullptr; });
+    return xa_air_l_dual_count_all_args(
+      al_tail(xs),
+      targets,
+      al_if((al_is_str(nm) && al_truthy(xa_sb_has_p(nm, targets))), [&]() { return xa_air_l_dual_cnt_inc(m, nm); }, [&]() { return m; })
+    );
+  }
+}
+
+/// Collect pattern variable names from `match` clauses `cs` into `acc`.
+// local
+[[nodiscard]] AlVal xa_air_l_dual_match_binders(auto cs, auto acc) {
+  if (!al_is_pair(cs)) {
+    return acc;
+  } else {
+    const auto c = al_head(cs);
+    return xa_air_l_dual_match_binders(
+      al_tail(cs),
+      al_if(al_is_pair(c), [&]() { return xa_air_l_dual_pat_binders(al_list(al_head(c)), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Collect identifier symbols appearing in `match` pattern worklist `stk` into `acc`.
+// local
+[[nodiscard]] AlVal xa_air_l_dual_pat_binders(auto stk, auto acc) {
+  if (al_is_null(stk)) {
+    return acc;
+  } else if (al_is_pair(al_head(stk))) {
+    const auto p = al_head(stk);
+    return xa_air_l_dual_pat_binders(
+      al_if((al_is_sym(al_head(p)) && al_equal(al_str(al_head(p)), "quote")), [&]() { return al_tail(stk); }, [&]() { return xa_air_l_rcc_push_all(al_tail(p), al_tail(stk)); }),
+      acc
+    );
+  } else if (al_is_sym(al_head(stk)) && (!al_is_null(al_head(stk)))) {
+    const auto s = al_str(al_head(stk));
+    return xa_air_l_dual_pat_binders(
+      al_tail(stk),
+      al_if(al_equal(s, "_"), [&]() { return acc; }, [&]() { return xa_sb_put(s, true, acc); })
+    );
+  } else {
+    return xa_air_l_dual_pat_binders(al_tail(stk), acc);
+  }
+}
+
+/// Collect every name bound by `let`/`let*`/`mv-let`/`bind`/`lambda`/`match` anywhere in `stk` into `acc` in O(|stk|).
+[[nodiscard]] AlVal xa_air_l_dual_collect_binders(auto stk, auto acc) {
+  if (al_is_null(stk)) {
+    return acc;
+  } else if (!al_is_pair(al_head(stk))) {
+    return xa_air_l_dual_collect_binders(al_tail(stk), acc);
+  } else {
+    const auto e = al_head(stk);
+    const auto h = al_if((al_is_sym(al_head(e)) && (!al_is_null(al_head(e)))), [&]() { return al_str(al_head(e)); }, [&]() { return ""; });
+    const auto acc1 = [&]() -> AlVal {
+      if ((al_equal(h, "let") ||
+          al_equal(h, "let*") ||
+          al_equal(h, "mv-let") ||
+          al_equal(h, "bind") ||
+          al_equal(h, "lambda")) &&
+        al_is_pair(al_tail(e))) {
+        return xa_air_l_dual_bind_names(al_nth(int64_t{1}, e), acc);
+      } else if (al_equal(h, "match") && al_is_pair(al_tail(e))) {
+        return xa_air_l_dual_match_binders(al_tail(al_tail(e)), acc);
+      } else {
+        return acc;
+      }
+    }();
+    return xa_air_l_dual_collect_binders(xa_air_l_rcc_push_all(e, al_tail(stk)), acc1);
   }
 }
 

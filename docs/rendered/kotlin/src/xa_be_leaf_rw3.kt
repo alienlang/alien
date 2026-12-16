@@ -16,7 +16,10 @@ fun xaBeLeafRwAv(an: Any?, bn: Any?, o: Any?): Any? {
 fun xaBeLeafRwR3ColdCall(ref: Any?, cb: Any?): Any? {
     val ci = if (cb != null && xaBeLeafRwColdP(cb) != null) xaBeLeafRbInsts(cb) else null
     when {
-        (pairp(ci) && ci.second == null && xaListLen(xaAirInstArgs(ci.first)) == 3L) -> {
+        (pairp(ci) &&
+            ci.second == null &&
+            (xaListLen(xaAirInstArgs(ci.first)) == 3L ||
+                (xaListLen(xaAirInstArgs(ci.first)) == 2L && xaBeLeafRwRtSym(ci.first) == "rt_i64_to_val"))) -> {
             return ci.first
         }
         (pairp(ci) && pairp(ci.second) && ci.second.second == null) -> {
@@ -95,7 +98,7 @@ fun xaBeLeafRwR3Match(ref: Any?, jn: Any?): Any? {
     val ln = if (pairp(crs) && crs.second == null && nth(1L, crs.first) == 2L) nth(0L, crs.first) else null
     if (ln != null &&
         call != null &&
-        (sym == "rt_ffi_read_i64" || sym == "rt_ffi_read_u64_be") &&
+        (sym == "rt_ffi_read_i64" || sym == "rt_ffi_read_u64_be" || sym == "rt_i64_to_val") &&
         (xaBeLeafRwSingleEntryP(ref, on, ln, 1L)) != null &&
         (xaBeLeafRwSingleEntryP(ref, cn, ln, 2L)) != null &&
         xaBeLeafRwJumpTgt(xaBeLeafRbTerm(cb), xaBeLeafRwD0(call)) == jn) {
@@ -107,7 +110,8 @@ fun xaBeLeafRwR3Match(ref: Any?, jn: Any?): Any? {
 
 // Match the load block ln, the exact pure `ffok_` arm on, the fits test and the load/address/endian flow.
 fun xaBeLeafRwR3MatchLoad(ref: Any?, jn: Any?, ln: Any?, on: Any?, cn: Any?, sym: Any?, call: Any?): Any? {
-    val signedP = sym == "rt_ffi_read_i64"
+    val boxP = sym == "rt_i64_to_val"
+    val signedP = (boxP != null || sym == "rt_ffi_read_i64")
     val lb = xaBeLeafRwBlk(ref, ln)
     val lta = xaAirTermArgs(xaBeLeafRbTerm(lb))
     val fits = if (xaBeLeafRwTop(lb) == "br") xaBeLeafRwVname(lta.first) else null
@@ -150,16 +154,28 @@ fun xaBeLeafRwR3MatchLoad(ref: Any?, jn: Any?, ln: Any?, on: Any?, cn: Any?, sym
             }
         }
     }
+    val boxOk = (!(boxP != null) || (w != null && (xaBeLeafRwVarP(xaBeLeafRwArg(call, 1L), w)) != null))
     val u64ArmOk = (signedP != null || (x != null && (xaBeLeafRwVarP(xaBeLeafRwArg(oi.first, 0L), w)) != null))
     if (x != null &&
         w != null &&
         ld != null &&
+        boxOk != null &&
         u64ArmOk != null &&
         (xaBeLeafRwJumpTgt(xaBeLeafRbTerm(ob), x)) != null &&
         xaBeLeafRwJumpTgt(xaBeLeafRbTerm(ob), x) == jn &&
         (nth(2L, nth(1L, lta))) == null &&
         (nth(2L, nth(2L, lta))) == null) {
-        return listOf(ln, on, cn, sym, w, ld, fits, xaBeLeafRwArg(call, 1L), xaBeLeafRwArg(call, 2L))
+        return listOf(
+            ln,
+            on,
+            cn,
+            if (boxP != null) "rt_ffi_read_i64" else sym,
+            w,
+            ld,
+            fits,
+            if (boxP != null) "raw-box" else xaBeLeafRwArg(call, 1L),
+            if (boxP != null) null else xaBeLeafRwArg(call, 2L)
+        )
     } else {
         return null
     }
@@ -342,11 +358,18 @@ fun xaBeLeafRwAddrSafeP(ref: Any?, an: Any?, lbn: Any?, ad: Any?, pv: Any?, ov: 
                 )) != null)))
 }
 
-// Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1).
+// Nontrapping-read proof (N1)-(N3) at the load block (N0 is Invariant I1). When the cold arm is a pure
+// `rt_i64_to_val(w)` boxing of the already-loaded word (`'raw-box`), no memory re-read occurs and verifying the
+// FFI load provenance is sufficient.
 fun xaBeLeafRwR3SafeP(ref: Any?, an: Any?, m: Any?): Any? {
     val ld = nth(5L, m)
-    val lbn = (xaBeLeafRwDef(ref, ld)).first
-    return xaBeLeafRwAddrSafeP(ref, an, lbn, xaBeLeafRwLoadAddr(ref, ld), nth(7L, m), nth(8L, m))
+    val ad = xaBeLeafRwLoadAddr(ref, ld)
+    if (nth(7L, m) == "raw-box") {
+        return ad != null
+    } else {
+        val lbn = (xaBeLeafRwDef(ref, ld)).first
+        return xaBeLeafRwAddrSafeP(ref, an, lbn, ad, nth(7L, m), nth(8L, m))
+    }
 }
 
 // True when some `(= s (l.add a b))` with a congruent to the base word and b congruent to the offset word (or the

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4235,4 +4235,109 @@ def xa_air_opt_l_sl_fix_guard(blk, blks, blkidx):
                 return None
         else:
             return None
+
+# Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
+# also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
+def xa_air_opt_l_sbpos_bind_set_loop(params, eargs, old_s, cur_s, fix_fact_p):
+    if (params is None):
+        return cur_s
+    else:
+        p = head(params)
+        pn = xa_air_v_param_name(p)
+        pt = xa_air_v_param_type(p)
+        ok = al_or(
+            (xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix") if al_truthy(fix_fact_p) else None),
+            lambda: xa_air_opt_l_sbpos_op_is_fix_p(head(eargs), pt, old_s)
+        )
+        ns = (
+            xa_air_opt_l_sbpos_set_put(cur_s, pn)
+            if al_truthy(ok)
+            else xa_air_opt_l_sbpos_set_del(cur_s, pn)
+        )
+        return xa_air_opt_l_sbpos_bind_set_loop(tail(params), tail(eargs), old_s, ns, fix_fact_p)
+
+# Applies incoming edge argument list `eargs` to target block parameters `bparams` on 7-slot state `st`.
+def xa_air_opt_l_sbpos_with_edge_params(st, bparams, eargs):
+    if (bparams is None):
+        return st
+    else:
+        same = al_bool(al_num_eq(xa_list_len(bparams), xa_list_len(eargs)))
+        o4 = nth(4, st)
+        o5 = nth(5, st)
+        o6 = nth(6, st)
+        n4 = (
+            xa_air_opt_l_sbpos_bind_set_loop(bparams, eargs, o4, o4, True)
+            if al_truthy(same)
+            else xa_air_opt_l_sbpos_del_params(bparams, o4)
+        )
+        n5 = (
+            xa_air_opt_l_sbpos_bind_set_loop(bparams, eargs, o5, o5, True)
+            if al_truthy(same)
+            else xa_air_opt_l_sbpos_del_params(bparams, o5)
+        )
+        n6 = (
+            xa_air_opt_l_sbpos_bind_set_loop(bparams, eargs, o6, o6, None)
+            if al_truthy(same)
+            else xa_air_opt_l_sbpos_del_params(bparams, o6)
+        )
+        return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), n4, n5, n6]
+
+# Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`, propagating
+# `sandbox != 2`, positive pointer facts, `fix`, `int` (`fix || bigint`), and deduced `bigint` (`int && !fix`).
+def xa_air_opt_l_sbpos_br_arm_state(out_pair, c_op, is_true_p, bt, bf, info):
+    st = head(out_pair)
+    sb_eq2s = tail(out_pair)
+    if ((not al_eq(xa_air_v_op_tag(c_op), sym("var"))) or
+        (bt is None) or
+        (bf is None) or
+        al_num_eq(bt, bf)):
+        return st
+    else:
+        cn = xa_air_v_op_arg1(c_op)
+        sb = nth(0, st)
+        pos_m = nth(1, st)
+        pos_v = nth(2, st)
+        nz_v = nth(3, st)
+        fix_v = nth(4, st)
+        int_v = nth(5, st)
+        bg_v = nth(6, st)
+        vb_m = nth(2, info)
+        fix_m = nth(3, info)
+        nfix_m = nth(4, info)
+        gt0_m = nth(5, info)
+        bg_m = nth(7, info)
+        if (not al_truthy(is_true_p)):
+            sb1 = (True if (cn in sb_eq2s) else sb)
+            fp = fix_m.get(cn)
+            nfp = nfix_m.get(cn)
+            fx1 = (fix_v if (nfp is None) else xa_air_opt_l_sbpos_set_put(fix_v, nfp))
+            in1 = (int_v if (nfp is None) else xa_air_opt_l_sbpos_set_put(int_v, nfp))
+            bg1 = (
+                xa_air_opt_l_sbpos_set_put(bg_v, fp)
+                if ((not (fp is None)) and al_truthy(xa_air_opt_l_sbpos_set_has_p(int_v, fp)))
+                else bg_v
+            )
+            if (al_eq(sb1, sb) and al_eq(fx1, fix_v) and al_eq(in1, int_v) and al_eq(bg1, bg_v)):
+                return st
+            else:
+                return [sb1, pos_m, pos_v, nz_v, fx1, in1, bg1]
+        else:
+            gv = gt0_m.get(cn)
+            gp = (None if (gv is None) else vb_m.get(gv))
+            pos1 = (pos_m if (gv is None) else xa_air_opt_l_sbpos_set_put(pos_m, gv))
+            pv1 = (pos_v if (gp is None) else xa_air_opt_l_sbpos_set_put(pos_v, gp))
+            nz1 = (nz_v if (gp is None) else xa_air_opt_l_sbpos_set_put(nz_v, gp))
+            fp = fix_m.get(cn)
+            bp = bg_m.get(cn)
+            nfp = nfix_m.get(cn)
+            fx1 = (fix_v if (fp is None) else xa_air_opt_l_sbpos_set_put(fix_v, fp))
+            in0 = (int_v if (fp is None) else xa_air_opt_l_sbpos_set_put(int_v, fp))
+            in1 = (in0 if (bp is None) else xa_air_opt_l_sbpos_set_put(in0, bp))
+            bg0 = (bg_v if (bp is None) else xa_air_opt_l_sbpos_set_put(bg_v, bp))
+            bg1 = (
+                xa_air_opt_l_sbpos_set_put(bg0, nfp)
+                if ((not (nfp is None)) and al_truthy(xa_air_opt_l_sbpos_set_has_p(int_v, nfp)))
+                else bg0
+            )
+            return [sb, pos1, pv1, nz1, fx1, in1, bg1]
 

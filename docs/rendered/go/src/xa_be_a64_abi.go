@@ -707,7 +707,9 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_i32_vec_make") ||
 			alEqual(rtName, "rt_b_i64_vec_make") ||
 			alEqual(rtName, "rt_ffi_handle_set") ||
-			alEqual(rtName, "rt_ffi_handle_put")) {
+			alEqual(rtName, "rt_ffi_handle_put") ||
+			alEqual(rtName, "rt_ffi_read_f64_u") ||
+			alEqual(rtName, "rt_ffi_read_f32_u")) {
 			return 2
 		} else if (alEqual(rtName, "rt_b_f64_vec_axpy") ||
 			alEqual(rtName, "rt_b_node_connect") ||
@@ -717,7 +719,9 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return -1
 		}
 	case 18:
-		if (alEqual(rtName, "rt_b_print_err_str") ||
+		if alEqual(rtName, "rt_ffi_err_int_ovf") {
+			return 0
+		} else if (alEqual(rtName, "rt_b_print_err_str") ||
 			alEqual(rtName, "rt_b_recv_deadline") ||
 			alEqual(rtName, "rt_b_recv_mbox_raw") ||
 			alEqual(rtName, "rt_b_string_length") ||
@@ -730,7 +734,9 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_f32_vec_scale") ||
 			alEqual(rtName, "rt_b_f64_vec_scale") ||
 			alEqual(rtName, "rt_b_write_elf_raw") ||
-			alEqual(rtName, "rt_b_f64_vec_dot_u")) {
+			alEqual(rtName, "rt_b_f64_vec_dot_u") ||
+			alEqual(rtName, "rt_ffi_write_f64_u") ||
+			alEqual(rtName, "rt_ffi_write_f32_u")) {
 			return 2
 		} else if alEqual(rtName, "rt_b_shm_ring_call") {
 			return 3

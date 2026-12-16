@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 227 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -45,52 +45,6 @@ def xa_air_h2l_reserve_params(ps, used):
     else:
         name = head(head(ps))
         return xa_air_h2l_reserve_params(tail(ps), (used if (name in used) else xa_sb_put(name, True, used)))
-
-# Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
-def xa_air_h2l_f64_site_p(op, args):
-    return (
-        True
-        if al_equal(op, "h.f64.box")
-        else (
-            (
-                (
-                    (
-                        lambda callee:
-                            (
-                                True
-                                if al_equal(callee, "rt_b_at")
-                                else (
-                                    True
-                                    if al_equal(callee, "rt_b_f32_vec_ref")
-                                    else al_or(
-                                        string_eq_at(callee, 0, "rt_b_f64"),
-                                        lambda: (
-                                            True
-                                            if al_equal(callee, "rt_b_bits_to_f64")
-                                            else (
-                                                True
-                                                if al_equal(callee, "rt_ffi_read_f64")
-                                                else (
-                                                    True
-                                                    if al_equal(callee, "rt_ffi_read_f32")
-                                                    else (True if al_equal(callee, "rt_ffi_f64_dot_ptr") else xa_word_rt_f64_p(callee))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                    )(str(xa_air_v_op_arg1(head(args))))
-                    if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
-                    else None
-                )
-                if pairp(args)
-                else None
-            )
-            if al_equal(op, "call.rt")
-            else None
-        )
-    )
 
 # Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
 # arguments to target block parameters.
@@ -409,7 +363,12 @@ def xa_air_h2l_prop_multi_pred(blocks, nb, sc, kind_map):
         return kind_map
     else:
         pk = xa_air_h2l_mp_fix(cands, kind_map, cset, {}, al_wrap((al_wrap((4 * al_len(cset))) + 4)))
-        return xa_air_h2l_mp_merge(map_keys(pk), pk, kind_map)
+        pks = map_keys(pk)
+        km1 = xa_air_h2l_mp_merge(pks, pk, kind_map)
+        if ((not al_eq(km1, kind_map)) and al_truthy(xa_air_h2l_mp_has_f64_p(pks, pk))):
+            return xa_air_h2l_prop_gen_f64_blks(blocks, 0, nb, km1)
+        else:
+            return km1
 
 # Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,
 # `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
@@ -423,6 +382,19 @@ def xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, attrs, valtbl):
         al_equal(xa_air_v_op_type(nth(0, args), valtbl), "val") and
         al_equal(xa_air_v_param_type(head(dsts)), "f64")):
         return sym("unbox")
+    elif (al_num_eq(xa_list_len(args), 2) and
+        pairp(dsts) and
+        (tail(dsts) is None) and
+        al_equal(xa_air_v_op_type(nth(0, args), valtbl), "val") and
+        al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+        (((not (xa_air_h2l_gen_f64_lop(op) is None)) and
+                al_truthy((
+                    lambda d0ty:
+                        (al_bool((d0ty is None)) or al_equal(d0ty, "val"))
+                )(xa_air_v_param_type(head(dsts))))) or
+            ((not (xa_air_h2l_gen_f64_cpred(op) is None)) and
+                al_equal(xa_air_v_param_type(head(dsts)), "b1")))):
+        return sym("gbin")
     elif (al_equal(op, "call.rt") and
         pairp(dsts) and
         (tail(dsts) is None) and
@@ -493,6 +465,22 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
             ((d0ty is None) or al_equal(d0ty, "val")) and
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("var"))):
             return True
+        elif ((not (xa_air_h2l_gen_f64_lop(op) is None)) and
+            al_num_eq(xa_list_len(args), 2) and
+            ((d0ty is None) or al_equal(d0ty, "val")) and
+            al_equal(xa_air_v_op_type(nth(0, args), valtbl), "val") and
+            al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
+            return (
+                al_or(
+                    xa_air_h2l_op_is_kind_p(nth(1, orig_args), kmap, "f64"),
+                    lambda: xa_air_h2l_op_is_kind_p(nth(1, args), kmap, "f64")
+                )
+                if al_truthy(al_or(
+                    xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "f64"),
+                    lambda: xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "f64")
+                ))
+                else None
+            )
         elif (al_equal(op, "call.rt") and
             ((d0ty is None) or al_equal(d0ty, "val")) and
             pairp(args) and
@@ -545,22 +533,6 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
                 return None
         else:
             return None
-
-# Boxes of raw f64 parameters may unbox from their dominating parameter in every block.
-# local
-def xa_air_h2l_pbox_add(op, dst, args, valtbl, pbox):
-    if (al_equal(op, "h.f64.box") and
-        pairp(args) and
-        (tail(args) is None) and
-        al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
-        name = xa_air_v_op_arg1(head(args))
-        ve = xa_air_v_val_entry(name, valtbl)
-        if ((not (ve is None)) and al_equal(str(nth(1, ve)), "f64") and al_equal(str(nth(5, ve)), "param")):
-            return map_put(pbox, dst, name)
-        else:
-            return pbox
-    else:
-        return pbox
 
 # Confirm post-propagation box-elision candidates and collect raw parameter boxes from the same shortlist.
 # local
@@ -655,7 +627,10 @@ def xa_air_h2l_scan_f64_uses_insts(insts, i, n, b, valtbl, subst, def_blk, kmap,
         )(xa_air_h2l_f64v_sc_idx(ckind)) if (al_eq(ckind, sym("f64-sc1")) or al_eq(ckind, sym("f64-sc2"))) else (xa_air_h2l_mark_fma_args(tail(args), tail(orig_args), b, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("fma")) else ((
             lambda mb1:
                 xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), True, def_blk, kmap, pbox, mb1)
-        )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("bin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box))))))))))
+        )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("bin")) else ((
+            lambda mb1:
+                xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(0, args), nth(0, orig_args), True, def_blk, kmap, pbox, mb1)
+        )(xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, nth(1, args), nth(1, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("gbin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box)))))))))))
         return xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
 
 # Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
@@ -946,11 +921,14 @@ def xa_air_h2l_fp_scan_insts(insts, i, n, subst, valtbl, cands, kmap, bad):
         orig_args = xa_air_inst_args(ins)
         args = xa_air_h2l_subst_ops(orig_args, subst)
         ck = (sym("skip") if (al_equal(op, "h.check") and
-            al_truthy(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap))) else (xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) if (not al_equal(op, "h.refine")) else (None if al_truthy(xa_air_h2l_refine_narrows_p(orig_args, kmap)) else sym("skip"))))
+            al_truthy(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap))) else (sym("skip") if (al_equal(op, "call.rt") and
+            pairp(xa_air_inst_dsts(ins)) and
+            (xa_air_v_get_attr(xa_air_inst_attrs(ins), "cap") is None) and
+            al_truthy(xa_air_h2l_fma_inline_p(xa_air_v_callee_name(args), args, orig_args, kmap))) else (xa_air_h2l_is_f64_consumer_op_p(op, args, xa_air_inst_dsts(ins), xa_air_inst_attrs(ins), valtbl) if (not al_equal(op, "h.refine")) else (None if al_truthy(xa_air_h2l_refine_narrows_p(orig_args, kmap)) else sym("skip")))))
         nbad = (bad if (al_eq(ck, sym("skip")) or
             al_eq(ck, sym("unbox")) or
             al_eq(ck, sym("sqrt")) or
-            al_eq(ck, sym("f64-to-str"))) else (xa_air_h2l_fp_bad_ops([nth(1, args), nth(2, args)], cands, bad) if al_eq(ck, sym("f64-set")) else (xa_air_h2l_fp_bad_ops(xa_air_h2l_f64v_sc_rest(ck, args), cands, bad) if (al_eq(ck, sym("f64-sc1")) or al_eq(ck, sym("f64-sc2"))) else (xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) if al_eq(ck, sym("bin")) else xa_air_h2l_fp_bad_ops(args, cands, bad)))))
+            al_eq(ck, sym("f64-to-str"))) else (xa_air_h2l_fp_bad_ops([nth(1, args), nth(2, args)], cands, bad) if al_eq(ck, sym("f64-set")) else (xa_air_h2l_fp_bad_ops([nth(1, args)], cands, bad) if al_eq(ck, sym("f64-push")) else (xa_air_h2l_fp_bad_ops(xa_air_h2l_f64v_sc_rest(ck, args), cands, bad) if (al_eq(ck, sym("f64-sc1")) or al_eq(ck, sym("f64-sc2"))) else (xa_air_h2l_fp_bin_opnd(nth(2, args), nth(1, args), nth(1, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(1, args), nth(2, args), nth(2, orig_args), cands, kmap, bad)) if al_eq(ck, sym("bin")) else (xa_air_h2l_fp_bin_opnd(nth(1, args), nth(0, args), nth(0, orig_args), cands, kmap, xa_air_h2l_fp_bin_opnd(nth(0, args), nth(1, args), nth(1, orig_args), cands, kmap, bad)) if al_eq(ck, sym("gbin")) else xa_air_h2l_fp_bad_ops(args, cands, bad)))))))
         return xa_air_h2l_fp_scan_insts(insts, al_wrap((i + 1)), n, subst, valtbl, cands, kmap, nbad)
 
 # Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything

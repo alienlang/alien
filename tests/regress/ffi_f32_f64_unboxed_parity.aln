@@ -1,0 +1,381 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Inline unboxed ffi-read/write-{f32,f64}, generic numeric specialization on proven f64, cross-module !ffi
+;; dual-entry _f64 workers (with non-escaping helper and shadow guard), 64x4 ffi-read-i64 + BigInt > 2^61 parity,
+;; and NULL/overflow/Tier-1 sandbox (sb == 2) trap fidelity across -O1, -O2, GC64K, and AArch64.
+
+(module ffim
+  (export rf wf fin? step-body shadow-param shadow-let shadow-lam)
+  ;; Read one f32 element at index i through the raw-f64 dual-entry worker.
+  (def rf ((buf int) (i i64)) -> f64 !ffi
+    (ffi-read-f32 buf (fx* i 4)))
+  ;; Write one f32 element at index i through the raw-f64 dual-entry worker.
+  (def wf ((buf int) (i i64) (v f64)) -> any !ffi
+    (ffi-write-f32 buf (fx* i 4) v))
+  ;; Pure finiteness predicate whose parameter only feeds unboxed f64 builtins.
+  (def fin? ((x f64)) -> bool
+    (let ((d (f64- x x)))
+      (f64= d 0.0)))
+  ;; Cross-module !ffi f64 step combining rf, f64-fma, fin?, ffi-write-f32, and a fresh fallback return.
+  (def step-body ((buf int) (out int) (base i64) (dt f64)) -> f64 !ffi
+    (let* ((px (rf buf base))
+           (py (rf buf (fx+ base 1)))
+           (vx (rf buf (fx+ base 2)))
+           (vy (rf buf (fx+ base 3)))
+           (npx (f64-fma vx dt px))
+           (npy (f64-fma vy dt py))
+           (ke (f64* 0.5 (f64+ (f64* vx vx) (f64* vy vy)))))
+      (if (and (fin? npx) (fin? npy) (fin? ke))
+        (progn
+          (wf out base npx)
+          (wf out (fx+ base 1) npy)
+          ke)
+        (f64 0))))
+  ;; Direct-head parameter shadowing guard: calling shadowed `(fin? ke)` must preserve exact `eq` identity.
+  (def shadow-param ((fin? any) (x f64)) -> f64 (!ffi !dyn)
+    (let ((ke (f64+ x 1.0)))
+      (fin? ke)
+      ke))
+  ;; Direct-head `let` shadowing guard: locally binding `fin?` must preserve exact `eq` identity.
+  (def shadow-let ((cb any) (x f64)) -> f64 (!ffi !dyn)
+    (let* ((ke (f64+ x 2.0))
+           (fin? cb))
+      (fin? ke)
+      ke))
+  ;; Direct-head `lambda` shadowing guard: inner lambda parameter `fin?` must preserve exact `eq` identity.
+  (def shadow-lam ((cb any) (x f64)) -> f64 (!ffi !dyn)
+    (let ((ke (f64+ x 3.0)))
+      ((lambda (fin?) (fin? ke) ke) cb))))
+
+(import ffim :as fm)
+
+;; Build minimal x86-64 Tier-1 sandbox trampoline jumping to runtime function fn-addr.
+(def- mk-x64-sb-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list (bytes-byte 195)
+                         (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                         (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                         (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                         (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                         (bytes-byte 255) (bytes-byte 224))))
+         (doff 65536)
+         (pad (- 0 (- doff (len tbytes))))
+         (dva (+ jitvbase doff))
+         (dbytes (bytes-concat
+                   (list "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                         (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                         (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                         (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ doff (len dbytes)) doff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build minimal AArch64 Tier-1 sandbox trampoline jumping to runtime function fn-addr.
+(def- mk-a64-sb-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list (bytes-u32 3596551104) (bytes-u32 3573751839) (bytes-u32 3573751839) (bytes-u32 3573751839)
+                         (bytes-u32 (+ 3531603984 (fxshl w0 5)))
+                         (bytes-u32 (+ 4070572048 (fxshl w1 5)))
+                         (bytes-u32 (+ 4072669200 (fxshl w2 5)))
+                         (bytes-u32 (+ 4074766352 (fxshl w3 5)))
+                         (bytes-u32 3592356352))))
+         (doff 65536)
+         (pad (- 0 (- doff (len tbytes))))
+         (dva (+ jitvbase doff))
+         (dbytes (bytes-concat
+                   (list "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                         (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                         (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                         (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ doff (len dbytes)) doff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Compiler callback used by xa-jit-sandbox to package rt_apply_list for x86-64 or AArch64.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let ((hit (assoc (car forms) symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " (car forms))))
+      ((not (null (assoc "__xa_arch_a64" symalist))) (mk-a64-sb-pkg (cdr hit) (cadr forms) jitvbase))
+      (t (mk-x64-sb-pkg (cdr hit) (cadr forms) jitvbase)))))
+
+;; True when calling thunk under xa-try returns an error message containing needle.
+(def- trap-has? (thunk (needle str)) -> bool (!try !dyn)
+  (let ((r (xa-try thunk)))
+    (and (eq (at r 0) 'err) (stringp (at r 1)) (fx>= (string-find (at r 1) needle 0) 0))))
+
+;; Run host closure f inside a caps "none" Tier-1 sandbox and return true iff Capability violation traps.
+(def- sb2-traps? (f args) -> bool (!jit !dyn)
+  (let ((r (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list f args) "none" 1048576 100000)))
+    (and (eq (at r 0) 'err) (stringp (at r 1)) (fx>= (string-find (at r 1) "Capability violation" 0) 0))))
+
+;; Verify IEEE-754 special values, unaligned/negative offsets, nil write return, and generic f64 ops.
+(def- test-ieee-and-generic () -> bool (!ffi !try !dyn)
+  (let* ((buf (ffi-alloc-buf 128))
+         (mid (ffi-ptr-add buf 64))
+         (nan (f64/ 0.0 0.0))
+         (neg0 (f64* -1.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (sub (bits->f64 1))
+         (third (/ 1.0 3.0))
+         (w1 (ffi-write-f64 buf 0 neg0))
+         (w2 (ffi-write-f32 buf 8 neg0))
+         (w3 (ffi-write-f64 buf 16 nan))
+         (w4 (ffi-write-f32 buf 24 nan))
+         (w5 (ffi-write-f64 buf 32 pinf))
+         (w6 (ffi-write-f64 buf 40 ninf))
+         (w7 (ffi-write-f64 buf 48 sub))
+         (w8 (ffi-write-f32 buf 56 third))
+         (w9 (ffi-write-f64 (ffi-ptr-add mid 8) -8 7.5))
+         (w10 (ffi-write-f32 buf 73 1.25))
+         (r-neg0-64 (ffi-read-f64 buf 0))
+         (r-neg0-32 (ffi-read-f32 buf 8))
+         (r-nan-64 (ffi-read-f64 buf 16))
+         (r-nan-32 (ffi-read-f32 buf 24))
+         (r-pinf (ffi-read-f64 buf 32))
+         (r-ninf (ffi-read-f64 buf 40))
+         (r-sub (ffi-read-f64 buf 48))
+         (r-f32-third (ffi-read-f32 buf 56))
+         (r-negoff (ffi-read-f64 (ffi-ptr-add mid 8) -8))
+         (r-unalign (ffi-read-f32 buf 73))
+         (gen-sum (+ (- (* r-negoff 2.0) 1.0) (/ r-unalign 0.5)))
+         (df32 (- r-f32-third third))
+         (adf32 (if (< df32 0.0) (- 0.0 df32) df32))
+         (le-err (trap-has? (lambda () (<= r-negoff 10.0)) "Expected integer"))
+         (ge-err (trap-has? (lambda () (>= r-negoff 1.0)) "Expected integer"))
+         (ok (and (null w1) (null w2) (null w3) (null w4) (null w5) (null w6) (null w7) (null w8) (null w9) (null w10)
+                  (= (f64->bits r-neg0-64) 9223372036854775808)
+                  (= (f64->bits r-neg0-32) 9223372036854775808)
+                  (not (= r-nan-64 r-nan-64))
+                  (not (= r-nan-32 r-nan-32))
+                  (not (< r-nan-64 0.0))
+                  (not (> r-nan-64 0.0))
+                  (> r-pinf 1e300)
+                  (< r-ninf -1e300)
+                  (= (f64->bits r-sub) 1)
+                  (< adf32 1e-7)
+                  (> adf32 1e-10)
+                  (= r-negoff 7.5)
+                  (= r-unalign 1.25)
+                  (= gen-sum 16.5)
+                  le-err ge-err)))
+    (ffi-free-buf buf 128)
+    ok))
+
+;; Host FFI callbacks used by Tier-1 sandbox (sb == 2) capability violation tests.
+(def- sb-rd-f64 ((p int)) -> f64 !ffi (ffi-read-f64 p 0))
+;; Host FFI callback reading f32 for Tier-1 sandbox testing.
+(def- sb-rd-f32 ((p int)) -> f64 !ffi (ffi-read-f32 p 8))
+;; Host FFI callback writing f64 for Tier-1 sandbox testing.
+(def- sb-wr-f64 ((p int) (v f64)) -> any !ffi (ffi-write-f64 p 0 v))
+;; Host FFI callback writing f32 for Tier-1 sandbox testing.
+(def- sb-wr-f32 ((p int) (v f64)) -> any !ffi (ffi-write-f32 p 8 v))
+;; Host FFI callback reading i64-fx for Tier-1 sandbox testing.
+(def- sb-rd-i64fx ((p int)) -> i64 !ffi (ffi-read-i64-fx p 0))
+
+;; Verify NULL pointer traps across all inline scalar FFI read/write ops and Tier-1 sandbox traps.
+(def- test-null-and-sb2 () -> bool (!ffi !jit !try !dyn)
+  (let* ((buf (ffi-alloc-buf 64))
+         (_ (ffi-write-f64 buf 0 3.25))
+         (_ (ffi-write-f32 buf 8 2.5))
+         (n1 (trap-has? (lambda () (ffi-read-f64 0 0)) "null pointer"))
+         (n2 (trap-has? (lambda () (ffi-read-f32 0 0)) "null pointer"))
+         (n3 (trap-has? (lambda () (ffi-write-f64 0 0 1.0)) "null pointer"))
+         (n4 (trap-has? (lambda () (ffi-write-f32 0 0 1.0)) "null pointer"))
+         (n5 (trap-has? (lambda () (ffi-read-i64 0 0)) "null pointer"))
+         (n6 (trap-has? (lambda () (ffi-read-i64-fx 0 0)) "null pointer"))
+         (s1 (sb2-traps? sb-rd-f64 (list buf)))
+         (s2 (sb2-traps? sb-rd-f32 (list buf)))
+         (s3 (sb2-traps? sb-wr-f64 (list buf 1.5)))
+         (s4 (sb2-traps? sb-wr-f32 (list buf 1.5)))
+         (s5 (sb2-traps? sb-rd-i64fx (list buf))))
+    (ffi-free-buf buf 64)
+    (and n1 n2 n3 n4 n5 n6 s1 s2 s3 s4 s5)))
+
+;; Erase static type for dynamic wrapper tests.
+(def- dyn-any (x) x)
+
+;; Verify cross-module !ffi f64 workers, direct + indirect calls, wrong-type traps, and shadowing.
+(def- test-crossmod () -> bool (!ffi !try !dyn)
+  (let* ((buf (ffi-alloc-buf 64))
+         (out (ffi-alloc-buf 64))
+         (_ (fm/wf buf 0 1.0))
+         (_ (fm/wf buf 1 2.0))
+         (_ (fm/wf buf 2 3.0))
+         (_ (fm/wf buf 3 4.0))
+         (ke (fm/step-body buf out 0 0.5))
+         (nx (fm/rf out 0))
+         (ny (fm/rf out 1))
+         (ind (funcall (dyn-any fm/rf) out 0))
+         (bad (trap-has? (lambda () (funcall (dyn-any fm/fin?) (dyn-any 42))) "Runtime type error"))
+         (h1 (ffi-handle-new nil))
+         (h2 (ffi-handle-new nil))
+         (h3 (ffi-handle-new nil))
+         (r1 (fm/shadow-param (lambda (x) (ffi-handle-set h1 x) t) 2.0))
+         (r2 (fm/shadow-let (lambda (x) (ffi-handle-set h2 x) t) 2.0))
+         (r3 (fm/shadow-lam (lambda (x) (ffi-handle-set h3 x) t) 2.0))
+         (eq1 (eq (ffi-handle-get h1) r1))
+         (eq2 (eq (ffi-handle-get h2) r2))
+         (eq3 (eq (ffi-handle-get h3) r3))
+         (ok (and (= ke 12.5) (= nx 2.5) (= ny 4.0) (= ind 2.5) bad
+                  (= r1 3.0) (= r2 4.0) (= r3 5.0) eq1 eq2 eq3)))
+    (ffi-handle-free h1)
+    (ffi-handle-free h2)
+    (ffi-handle-free h3)
+    (ffi-free-buf buf 64)
+    (ffi-free-buf out 64)
+    ok))
+
+;; Opaque cons helper keeping a value live across GC allocation for MIR verifier R1 coverage.
+(def- opaque-pair ((x any)) -> any
+  (cons x nil))
+
+;; Keep `ffi-write-f64` val return live across allocation (regression for `xav-rt-i64-unbox-p` R1 check).
+(def- keep-write-f64 ((flag bool) (buf any) (off any) (x f64)) -> any !ffi
+  (let ((w (if flag (ffi-write-f64 buf off x) (opaque-pair 9))))
+    (cons (opaque-pair 1) (cons w (opaque-pair 2)))))
+
+;; Keep `ffi-write-f32` val return live across allocation (regression for `xav-rt-i64-unbox-p` R1 check).
+(def- keep-write-f32 ((flag bool) (buf any) (off any) (x f64)) -> any !ffi
+  (let ((w (if flag (ffi-write-f32 buf off x) (opaque-pair 9))))
+    (cons (opaque-pair 1) (cons w (opaque-pair 2)))))
+
+;; Accumulate `ffi-read-i64-fx` into a typed `int` loop (regression for AArch64 `xav-a64-gc-rt-fix-ret-p` R1 check).
+(def- sum-i64fx-int-loop ((p int) (n int) (i int) (acc int)) -> int !ffi
+  (if (>= i n)
+    acc
+    (sum-i64fx-int-loop p n (+ i 1) (+ acc (ffi-read-i64-fx p (* i 8))))))
+
+;; Verify `sbpos` `integerp`/`fixnump` BigInt deduction and R1 MIR-verifier write/i64-fx live-across-GC paths.
+(def- test-irv-and-sbpos () -> bool !ffi
+  (let* ((buf (ffi-alloc-buf 64))
+         (_ (ffi-write-i64 buf 0 10))
+         (_ (ffi-write-i64 buf 8 20))
+         (_ (ffi-write-i64 buf 16 30))
+         (r1 (keep-write-f64 t buf 24 1.5))
+         (r2 (keep-write-f32 t buf 32 2.5))
+         (s3 (sum-i64fx-int-loop buf 3 0 0))
+         (xbig (dyn-any 4611686018427387904))
+         (xfix (dyn-any 5))
+         (xf64 (dyn-any 1.5))
+         (bg1 (and (integerp xbig) (not (fixnump xbig)) (integerp xbig)))
+         (bg2 (and (integerp xfix) (fixnump xfix) (integerp xfix)))
+         (bg3 (and (not (integerp xf64)) (not (fixnump xf64))))
+         (ok (and (pairp r1) (null (car (cdr r1))) (pairp r2) (null (car (cdr r2)))
+                  (= s3 60) bg1 bg2 bg3)))
+    (ffi-free-buf buf 64)
+    ok))
+
+;; Populate a 64x4 batch of i64 values and sum them via ffi-read-i64 and ffi-read-i64-fx.
+(def- fill-i64-batch ((buf int) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-i64 buf (fx* i 8) (fx+ (fx* i 100) 7))
+      (fill-i64-batch buf (fx+ i 1) n))))
+
+;; Sum 64x4 i64 lanes via ffi-read-i64.
+(def- sum4-i64 ((buf int) (i i64) (n i64) (acc int)) -> int !ffi
+  (if (fx>= i n)
+    acc
+    (let* ((b (fx* i 32))
+           (s (+ (+ (ffi-read-i64 buf b) (ffi-read-i64 buf (fx+ b 8)))
+                 (+ (ffi-read-i64 buf (fx+ b 16)) (ffi-read-i64 buf (fx+ b 24))))))
+      (sum4-i64 buf (fx+ i 1) n (+ acc s)))))
+
+;; Sum 64x4 i64 lanes via ffi-read-i64-fx.
+(def- sum4-i64-fx ((buf int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (let* ((b (fx* i 32))
+           (s (fx+ (fx+ (ffi-read-i64-fx buf b) (ffi-read-i64-fx buf (fx+ b 8)))
+                   (fx+ (ffi-read-i64-fx buf (fx+ b 16)) (ffi-read-i64-fx buf (fx+ b 24))))))
+      (sum4-i64-fx buf (fx+ i 1) n (fx+ acc s)))))
+
+;; Verify 64x4 ffi-read-i64 / ffi-read-i64-fx batch parity and BigInt > 2^61 boundary parity + overflow traps.
+(def- test-i64-bigint () -> bool (!ffi !try !dyn)
+  (let* ((buf (ffi-alloc-buf 2048))
+         (_ (fill-i64-batch buf 0 256))
+         (s1 (sum4-i64 buf 0 64 0))
+         (s2 (sum4-i64-fx buf 0 64 0))
+         (big-pos (+ 4611686018427387904 12345))
+         (big-neg (- -4611686018427387904 99))
+         (i64-max 9223372036854775807)
+         (i64-min -9223372036854775808)
+         (_ (ffi-write-i64 buf 0 big-pos))
+         (_ (ffi-write-i64 buf 8 big-neg))
+         (_ (ffi-write-i64 buf 16 i64-max))
+         (_ (ffi-write-i64 buf 24 i64-min))
+         (r0 (ffi-read-i64 buf 0))
+         (r1 (ffi-read-i64 buf 8))
+         (r2 (ffi-read-i64 buf 16))
+         (r3 (ffi-read-i64 buf 24))
+         (ov0 (trap-has? (lambda () (ffi-read-i64-fx buf 0)) "out of range"))
+         (ov1 (trap-has? (lambda () (ffi-read-i64-fx buf 8)) "out of range"))
+         (ov2 (trap-has? (lambda () (ffi-read-i64-fx buf 16)) "out of range"))
+         (ov3 (trap-has? (lambda () (ffi-read-i64-fx buf 24)) "out of range"))
+         (ok (and (= s1 3265792) (= s2 3265792)
+                  (= r0 big-pos) (= r1 big-neg) (= r2 i64-max) (= r3 i64-min)
+                  ov0 ov1 ov2 ov3)))
+    (ffi-free-buf buf 2048)
+    ok))
+
+;; Top-level pure finiteness predicate for main-program non-!dyn shadowing regressions.
+(def top-fin? ((x f64)) -> bool
+  (f64= (f64- x x) 0.0))
+
+;; Shadow top-fin? in the same let* as x (non-!dyn dual-entry candidate) and verify exact eq identity.
+(def top-shadow-own ((h int) (a f64)) -> f64 !ffi
+  (let* ((x (f64+ a 1.0))
+         (top-fin? (lambda (z) (ffi-handle-set h z) t)))
+    (top-fin? x)
+    x))
+
+;; Shadow top-fin? in an outer let around let* binding x (non-!dyn dual-entry candidate).
+(def top-shadow-outer ((h int) (a f64)) -> f64 !ffi
+  (let* ((top-fin? (lambda (z) (ffi-handle-set h z) t))
+         (x (f64+ a 2.0)))
+    (top-fin? x)
+    x))
+
+;; Shadow top-fin? in an inner let inside let* binding x (non-!dyn dual-entry candidate).
+(def top-shadow-inner ((h int) (a f64)) -> f64 !ffi
+  (let* ((x (f64+ a 3.0)))
+    (let ((top-fin? (lambda (z) (ffi-handle-set h z) t)))
+      (top-fin? x))
+    x))
+
+;; Shadow top-fin? as a plain value alias of x (zero lambdas, zero !dyn) and store it into handle h.
+(def top-shadow-alias ((h int) (a f64)) -> f64 !ffi
+  (let* ((x (f64+ a 4.0))
+         (top-fin? x))
+    (ffi-handle-set h top-fin?)
+    x))
+
+;; Verify main-program non-!dyn shadowing preserves exact eq identity and return values across all four forms.
+(def- test-top-shadow () -> bool !ffi
+  (let* ((h1 (ffi-handle-new nil))
+         (h2 (ffi-handle-new nil))
+         (h3 (ffi-handle-new nil))
+         (h4 (ffi-handle-new nil))
+         (r1 (top-shadow-own h1 2.0))
+         (r2 (top-shadow-outer h2 2.0))
+         (r3 (top-shadow-inner h3 2.0))
+         (r4 (top-shadow-alias h4 2.0))
+         (eq1 (eq (ffi-handle-get h1) r1))
+         (eq2 (eq (ffi-handle-get h2) r2))
+         (eq3 (eq (ffi-handle-get h3) r3))
+         (eq4 (eq (ffi-handle-get h4) r4))
+         (ok (and (top-fin? 1.5)
+                  (= r1 3.0) (= r2 4.0) (= r3 5.0) (= r4 6.0)
+                  eq1 eq2 eq3 eq4)))
+    (ffi-handle-free h1)
+    (ffi-handle-free h2)
+    (ffi-handle-free h3)
+    (ffi-handle-free h4)
+    ok))
+
+;; Run all inline FFI f32/f64, cross-module, i64/BigInt, IRV/sbpos, and top-level shadow parity checks.
+(def main () -> list (!ffi !jit !try !dyn)
+  (list (test-ieee-and-generic) (test-null-and-sb2) (test-crossmod)
+        (test-i64-bigint) (test-irv-and-sbpos) (test-top-shadow)))

@@ -267,10 +267,10 @@ fun xaBeLeafUbDeferIsP(ref: Any?, `is`: Any?, hasBigs: Any?): Any? {
             val rs = xaBeLeafRwRtSym(i)
             val a0 = if (op == "h.const") xaBeLeafRwArg(i, 0L) else null
             (op == "l.alloc" ||
-                (rs == "rt_b_u8_vec_make" ||
-                    rs == "rt_b_i32_vec_make" ||
-                    rs == "rt_b_i64_vec_make" ||
-                    rs == "rt_b_f64_vec_make") ||
+                rs == "rt_b_u8_vec_make" ||
+                rs == "rt_b_i32_vec_make" ||
+                rs == "rt_b_i64_vec_make" ||
+                rs == "rt_b_f64_vec_make" ||
                 xaBeLeafRwR17SymP(rs) != null ||
                 (hasBigs != null &&
                     ((pairp(a0) &&
@@ -387,7 +387,11 @@ fun xaBeLeafUbIsRtsymP(`is`: Any?, syms: Any?): Any? {
 }
 
 fun xaBeLeafUbR3Cands(ref: Any?): Any? {
-    if (!((xaBeLeafUbHasRtsymP(ref, ref["order"], listOf("rt_ffi_read_i64", "rt_ffi_read_u64_be"))) != null)) {
+    if (!((xaBeLeafUbHasRtsymP(
+        ref,
+        ref["order"],
+        listOf("rt_ffi_read_i64", "rt_ffi_read_u64_be", "rt_i64_to_val")
+    )) != null)) {
         return null
     } else {
         return xaBeLeafUbR3CandsAcc(ref, ref["order"], xaBeLeafRwPredCounts(ref), null)
@@ -948,7 +952,12 @@ fun xaBeLeafUbRound(s: Any?, r: Any?): Any? {
         xaBeLeafUbDeadParams(nth(0L, s6), ((nth(0L, s6))["order"]).second, null)
     )
     val s8 = if (hasSa != null && (nth(2L, s7)) != null) s7 else xaBeLeafUbBailStep(s7, r)
-    return s8
+    if ((r == 1L || (nth(2L, s8)) != null) &&
+        pairp(xaBeLeafRwPendingF64(nth(0L, s8), (nth(0L, s8))["params"]))) {
+        return xaBeLeafUbTry(s8, listOf(r, "r11f"))
+    } else {
+        return s8
+    }
 }
 
 // Candidate jump blocks whose target has incoming pred-count == 1 (bottom-up over block order).

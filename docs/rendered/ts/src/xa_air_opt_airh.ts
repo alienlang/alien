@@ -570,15 +570,20 @@ function xaAirOptHFactsCheckSource(xvar: unknown, kf: unknown, carcdrM: unknown,
   }
 }
 
-/** Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow. */
+/**
+ * Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+ * and fixnum add/sub when range evidence rules out overflow.
+ */
 // local
-function xaAirOptHFactsResult(singleDst: unknown, opstr: unknown, args: unknown, cintM: unknown, shr1M: unknown): unknown {
+function xaAirOptHFactsResult(singleDst: unknown, opstr: unknown, args: unknown, cintM: unknown, shr1M: unknown, fm: unknown): unknown {
   const pf0 = (al_truthy(singleDst) ? xaAirOptHDefProvenFact(opstr, args) : null);
-  if (((pf0 === null) &&
-    al_truthy(singleDst) &&
-    (al_equal(opstr, "h.add") || al_equal(opstr, "h.sub")) &&
-    pairp(args) &&
-    pairp(tail(args)))) {
+  if (((!(pf0 === null)) || (!al_truthy(singleDst)) || (!pairp(args)) || (!pairp(tail(args))))) {
+    return pf0;
+  } else if (((!(xaAirH2lGenF64Lop(opstr) === null)) &&
+    al_truthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0n, args), fm), "f64")) &&
+    al_truthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1n, args), fm), "f64")))) {
+    return ["kind", "f64"];
+  } else if ((al_equal(opstr, "h.add") || al_equal(opstr, "h.sub"))) {
     const a0 = nth(0n, args);
     const a1 = nth(1n, args);
     if (((al_truthy(xaAirOptHOpSmallConstP(a0, cintM)) && al_truthy(xaAirOptHOpShr1P(a1, shr1M))) ||
@@ -588,7 +593,7 @@ function xaAirOptHFactsResult(singleDst: unknown, opstr: unknown, args: unknown,
       return null;
     }
   } else {
-    return pf0;
+    return null;
   }
 }
 
@@ -765,7 +770,7 @@ function xaAirOptHFactsInsts(insts: readonly unknown[], i: bigint, n: bigint, fm
       }
     } else {
       const singleDst = (pairp(dsts) && al_bool((tail(dsts) === null)));
-      const pf = xaAirOptHFactsResult(singleDst, opstr, args, cintM, shr1M);
+      const pf = xaAirOptHFactsResult(singleDst, opstr, args, cintM, shr1M, fm);
       const nfacts = ((pf === null) ? facts0 : xaAirOptFactsAdd(facts0, pf));
       const er = xaAirOptHEnrichConsumer(opstr, args, attrs, fm);
       const nattrs = ((er === null) ? attrs : head(er));

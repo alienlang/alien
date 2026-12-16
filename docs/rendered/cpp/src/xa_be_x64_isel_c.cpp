@@ -337,6 +337,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -1421,7 +1426,16 @@ inline std::string al_string_downcase(std::string s) {
         al_eq(xa_air_v_op_tag(src_op), al_sym("imm-f")))) {
       const auto a1 = xa_air_v_op_arg1(src_op);
       const auto bits = al_if(al_eq(xa_air_v_op_tag(src_op), al_sym("imm-f")), [&]() { return xa_be_a64_imm_f_bits(a1); }, [&]() { return a1; });
-      return xa_be_x64_emit_f64_bits_xmm(bits, xa_be_x64_op_xmm_id(d0_xloc), st);
+      const auto dx = xa_be_x64_op_xmm_id(d0_xloc);
+      if ((!(al_equal(bits, int64_t{0}))) &&
+        al_is_map(data_map) &&
+        al_has(data_map, al_sym("xa-leaf-clone-ctx"))) {
+        [[maybe_unused]] const auto _x_th_1 = st;
+        [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{4}, int64_t{11}, bits), _x_th_1);
+        return xa_be_x64_emit(al_list(int64_t{79}, dx, int64_t{11}), _x_th_2);
+      } else {
+        return xa_be_x64_emit_f64_bits_xmm(bits, dx, st);
+      }
     } else if (al_equal(dty, "f32") && al_eq(xa_air_v_op_tag(src_op), al_sym("imm-f"))) {
       const auto dx = xa_be_x64_op_xmm_id(d0_xloc);
       const auto tx = al_if((dx >= int64_t{0}), [&]() { return dx; }, [&]() { return xa_be_x64_pick_xmm_temp(fr, nullptr); });
@@ -3646,28 +3660,26 @@ inline std::string al_string_downcase(std::string s) {
       const auto mi = [&]() -> AlVal {
         if (!(al_equal(xa_be_x64_use_cnt(use_cnt_m, sn), int64_t{1}))) {
           return nullptr;
+        } else if (al_equal(p2op, "l.shr") &&
+          ((al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, p1a)), al_sym("var")) &&
+              al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, p1a)), sn) &&
+              al_equal(al_nth(int64_t{1}, p1a), sexp(al_sym("imm-i"), int64_t{1}))) ||
+            (al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, p1a)), al_sym("var")) &&
+              al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, p1a)), sn) &&
+              al_equal(al_nth(int64_t{0}, p1a), sexp(al_sym("imm-i"), int64_t{1}))))) {
+          return al_cons(al_nth(int64_t{0}, p2a), al_nth(int64_t{1}, p2a));
+        } else if (al_equal(p2op, "l.shl") &&
+          al_equal(al_nth(int64_t{0}, p2a), sexp(al_sym("imm-i"), int64_t{1})) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, p1a)), al_sym("var")) &&
+          al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, p1a)), sn)) {
+          return al_cons(al_nth(int64_t{1}, p1a), al_nth(int64_t{1}, p2a));
+        } else if (al_equal(p2op, "l.shl") &&
+          al_equal(al_nth(int64_t{0}, p2a), sexp(al_sym("imm-i"), int64_t{1})) &&
+          al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, p1a)), al_sym("var")) &&
+          al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, p1a)), sn)) {
+          return al_cons(al_nth(int64_t{0}, p1a), al_nth(int64_t{1}, p2a));
         } else {
-          if (al_equal(p2op, "l.shr") &&
-            ((al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, p1a)), al_sym("var")) &&
-                al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, p1a)), sn) &&
-                al_equal(al_nth(int64_t{1}, p1a), sexp(al_sym("imm-i"), int64_t{1}))) ||
-              (al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, p1a)), al_sym("var")) &&
-                al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, p1a)), sn) &&
-                al_equal(al_nth(int64_t{0}, p1a), sexp(al_sym("imm-i"), int64_t{1}))))) {
-            return al_cons(al_nth(int64_t{0}, p2a), al_nth(int64_t{1}, p2a));
-          } else if (al_equal(p2op, "l.shl") &&
-            al_equal(al_nth(int64_t{0}, p2a), sexp(al_sym("imm-i"), int64_t{1})) &&
-            al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, p1a)), al_sym("var")) &&
-            al_equal(xa_air_v_op_arg1(al_nth(int64_t{0}, p1a)), sn)) {
-            return al_cons(al_nth(int64_t{1}, p1a), al_nth(int64_t{1}, p2a));
-          } else if (al_equal(p2op, "l.shl") &&
-            al_equal(al_nth(int64_t{0}, p2a), sexp(al_sym("imm-i"), int64_t{1})) &&
-            al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, p1a)), al_sym("var")) &&
-            al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, p1a)), sn)) {
-            return al_cons(al_nth(int64_t{0}, p1a), al_nth(int64_t{1}, p2a));
-          } else {
-            return nullptr;
-          }
+          return nullptr;
         }
       }();
       if (al_is_null(mi) || (!(al_eq(xa_air_v_op_tag(al_tail(mi)), al_sym("var"))))) {

@@ -1856,7 +1856,7 @@ func xaBeX64LeafPureDefP(ins any, r any) any {
 		return nil
 	} else if alTruthy(xaBeX64LeafInP(op, []any{4, 16, 80})) {
 		return true
-	} else if alTruthy(xaBeX64LeafInP(op, []any{1, 2, 14, 38, 56, 77, 135, 143, 245})) {
+	} else if alTruthy(xaBeX64LeafInP(op, []any{1, 2, 14, 38, 56, 77, 135, 143, 245, 261})) {
 		return (!(alEqual(nth(2, ins), r)))
 	} else if alTruthy(xaBeX64LeafInP(op, []any{40, 42, 44, 120, 148, 187, 246, 247})) {
 		return ((!(alEqual(nth(2, ins), r))) && (!(alEqual(nth(3, ins), r))))

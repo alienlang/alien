@@ -243,49 +243,58 @@ xa_be_leaf_ub_defer_is_p(Ref, Is, HasBigs) ->
             case (Op =:= "l.alloc") of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    case ((Rs =:= "rt_b_u8_vec_make") orelse
-                        (Rs =:= "rt_b_i32_vec_make") orelse
-                        (Rs =:= "rt_b_i64_vec_make") orelse
-                        (Rs =:= "rt_b_f64_vec_make")) of
+                    case (Rs =:= "rt_b_u8_vec_make") of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case xa_be_leaf_rw_r17_sym_p(Rs) of
+                            case (Rs =:= "rt_b_i32_vec_make") of
                                 AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                 _ ->
-                                    case al_truthy(HasBigs) of
-                                        true ->
-                                            case case (is_list(A0) andalso A0 =/= []) of
-                                                true ->
-                                                    case (al_car(A0) =:= 'imm-data') of
-                                                        true ->
-                                                            begin
-                                                                Bv = maps:get(al_str(al_nth(1, A0)), maps:get("bigs", Ref, nil), nil),
-                                                                (is_number(Bv) andalso (Bv >= -9223372036854775808) andalso (Bv =< 18446744073709551615))
-                                                            end;
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end of
-                                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                    case (Rs =:= "rt_b_i64_vec_make") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (Rs =:= "rt_b_f64_vec_make") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                                 _ ->
-                                                    case ((Rs =:= "rt_div2") orelse
-                                                        (Rs =:= "rt_sub2") orelse
-                                                        (Rs =:= "rt_mul2") orelse
-                                                        (Rs =:= "rt_add2")) of
-                                                        true ->
-                                                            case (xa_list_len(xa_air_inst_args(I)) =:= 3) of
+                                                    case xa_be_leaf_rw_r17_sym_p(Rs) of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case al_truthy(HasBigs) of
                                                                 true ->
-                                                                    case xa_be_leaf_rw_r5u64a_big(Ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(I, 1))) of
-                                                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                                    case case (is_list(A0) andalso A0 =/= []) of
+                                                                        true ->
+                                                                            case (al_car(A0) =:= 'imm-data') of
+                                                                                true ->
+                                                                                    begin
+                                                                                        Bv = maps:get(al_str(al_nth(1, A0)), maps:get("bigs", Ref, nil), nil),
+                                                                                        (is_number(Bv) andalso (Bv >= -9223372036854775808) andalso (Bv =< 18446744073709551615))
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end of
+                                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                                         _ ->
-                                                                            xa_be_leaf_rw_r5u64a_big(Ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(I, 2)))
+                                                                            case ((Rs =:= "rt_div2") orelse
+                                                                                (Rs =:= "rt_sub2") orelse
+                                                                                (Rs =:= "rt_mul2") orelse
+                                                                                (Rs =:= "rt_add2")) of
+                                                                                true ->
+                                                                                    case (xa_list_len(xa_air_inst_args(I)) =:= 3) of
+                                                                                        true ->
+                                                                                            case xa_be_leaf_rw_r5u64a_big(Ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(I, 1))) of
+                                                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                                                _ ->
+                                                                                                    xa_be_leaf_rw_r5u64a_big(Ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(I, 2)))
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end
                                                                     end;
                                                                 false -> nil
-                                                            end;
-                                                        false -> nil
+                                                            end
                                                     end
-                                            end;
-                                        false -> nil
+                                            end
                                     end
                             end
                     end
@@ -401,7 +410,7 @@ xa_be_leaf_ub_r3_cands(Ref) ->
     case (not al_truthy(xa_be_leaf_ub_has_rtsym_p(
         Ref,
         maps:get("order", Ref, nil),
-        ["rt_ffi_read_i64", "rt_ffi_read_u64_be"]
+        ["rt_ffi_read_i64", "rt_ffi_read_u64_be", "rt_i64_to_val"]
     ))) of
         true -> nil;
         false -> xa_be_leaf_ub_r3_cands_acc(Ref, maps:get("order", Ref, nil), xa_be_leaf_rw_pred_counts(Ref), nil)
@@ -1017,7 +1026,11 @@ xa_be_leaf_ub_round(S, R) ->
         true -> S7;
         false -> xa_be_leaf_ub_bail_step(S7, R)
     end,
-    S8.
+    case (((R =:= 1) orelse al_truthy(al_nth(2, S8))) andalso
+        al_pairp(xa_be_leaf_rw_pending_f64(al_nth(0, S8), maps:get("params", al_nth(0, S8), nil)))) of
+        true -> xa_be_leaf_ub_try(S8, [R, r11f]);
+        false -> S8
+    end.
 
 %% Candidate jump blocks whose target has incoming pred-count == 1 (bottom-up over block order).
 xa_be_leaf_ub_merge_cands(Ref) ->

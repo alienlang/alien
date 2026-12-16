@@ -1253,74 +1253,7 @@ fun xaAirLEmitFfiScalar(rtName: Any?, vnames: Any?, st: Any?): Any? {
             return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
         }
         (rtName == "rt_ffi_read_i64" || rtName == "rt_ffi_read_i64_fx") -> {
-            val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
-            val bo = xaAirLEmitFfiBaseOff(nth(1L, gr), nth(2L, gr), nth(3L, gr))
-            val raw = xaAirLEmit1(
-                "ffv",
-                "i64",
-                "l.loadx",
-                listOf(
-                    listOf("imm-type", "i64"),
-                    listOf("var", nth(0L, bo)),
-                    listOf("var", nth(1L, bo)),
-                    listOf("imm-i", 1L),
-                    listOf("imm-i", 0L)
-                ),
-                nth(2L, bo)
-            )
-            val sh = xaAirLEmit1(
-                "ffh",
-                "i64",
-                "l.shl",
-                listOf(listOf("var", raw.first), listOf("imm-i", 3L)),
-                raw.second
-            )
-            val chk = xaAirLEmit1(
-                "ffk",
-                "i64",
-                "l.sar",
-                listOf(listOf("var", sh.first), listOf("imm-i", 3L)),
-                sh.second
-            )
-            val fits = xaAirLEmit1(
-                "ffq",
-                "b1",
-                "l.eq",
-                listOf(listOf("var", chk.first), listOf("var", raw.first)),
-                chk.second
-            )
-            val bok = xaAirLFreshBlk("ffok_", fits.second)
-            val st1 = xaAirLCloseBlk(
-                xaAirMkTerm(
-                    "br",
-                    listOf(
-                        listOf("var", fits.first),
-                        listOf("blk-ref", bok.first, null),
-                        listOf("blk-ref", bCold, null)
-                    ),
-                    null,
-                    null
-                ),
-                bok.second
-            )
-            val fwr = xaAirLEmit1Attrs(
-                "ffx",
-                "val",
-                "l.fix.word",
-                listOf(listOf("var", sh.first)),
-                listOf(listOf("tag0", true)),
-                xaAirLOpenBlk(bok.first, null, null, st1)
-            )
-            val stf = xaAirLCloseBlk(
-                xaAirMkTerm(
-                    "jump",
-                    listOf(listOf("blk-ref", bJoin, listOf(listOf("var", fwr.first)))),
-                    null,
-                    null
-                ),
-                fwr.second
-            )
-            return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
+            return xaAirLEmitFfiI64Read(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
         }
         rtName == "rt_ffi_write_i64" -> {
             val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)

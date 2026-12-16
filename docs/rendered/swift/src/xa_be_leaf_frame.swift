@@ -993,7 +993,7 @@ func xaBeX64LeafStkP(_ ins: Any?, _ mo: Any?, _ win64P: Any?) -> Any? {
 func xaBeX64LeafMirMemRegs(_ ins: Any?, _ op: Any?, _ rmask: Any?, _ win64P: Any?, _ memP: Any?) -> Any? {
     let roOnly = xaBeLeafMmRoOnlyP(memP)
     switch op {
-    case 2, 38, 135, 143, 245:
+    case 2, 38, 135, 143, 245, 261:
         if (xaBeX64LeafI32P(nth(3, ins))) != nil {
             return xaBeX64LeafRbits(ins, [1, 2], rmask, 0)
         } else {
@@ -1474,7 +1474,7 @@ func xaBeLeafPromoStep(_ ins: Any?, _ isa: Any?, _ scratch: Any?) -> Any? {
                     } else {
                         return "keep"
                     }
-                case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 266:
+                case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 261, 266:
                     if nth(1, ins) == scratch {
                         return "kill"
                     } else {
@@ -1912,7 +1912,7 @@ func xaBeLeafX64MemSz(_ op: Any?) -> Any? {
         return 1
     case 143, 144, 245, 246:
         return 2
-    case 135, 136, 42, 43, 120, 247, 248, 114, 115, 197:
+    case 135, 136, 42, 43, 120, 247, 248, 114, 115, 197, 261:
         return 4
     case 2, 3, 142, 44, 45, 187, 188, 95, 96, 196:
         return 8
@@ -2009,7 +2009,7 @@ func xaBeLeafProvStepX64(_ ins: Any?, _ pt: Any?, _ ffiP: Any?, _ alSz: Any?, _ 
         )
     } else {
         switch op {
-        case 2, 38, 135, 143, 245, 95, 114:
+        case 2, 38, 135, 143, 245, 261, 95, 114:
             if (xaBeLeafProvMemOkP(pt, pt[nth(2, ins)], nth(3, ins), xaBeLeafX64MemSz(op), nil, ffiP)) != nil {
                 return xaBeLeafProvKillWs(pt, xaBeLeafX64Gw(ins), nil)
             } else {

@@ -1069,47 +1069,7 @@ function xaAirLEmitFfiScalar(rtName, vnames, st) {
     );
     return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf);
   } else if ((al_equal(rtName, "rt_ffi_read_i64") || al_equal(rtName, "rt_ffi_read_i64_fx"))) {
-    const gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0);
-    const bo = xaAirLEmitFfiBaseOff(nth(1n, gr), nth(2n, gr), nth(3n, gr));
-    const raw = xaAirLEmit1(
-      "ffv",
-      "i64",
-      "l.loadx",
-      [
-        [sym("imm-type"), "i64"],
-        [sym("var"), nth(0n, bo)],
-        [sym("var"), nth(1n, bo)],
-        [sym("imm-i"), 1n],
-        [sym("imm-i"), 0n]
-      ],
-      nth(2n, bo)
-    );
-    const sh = xaAirLEmit1("ffh", "i64", "l.shl", [[sym("var"), head(raw)], [sym("imm-i"), 3n]], tail(raw));
-    const chk = xaAirLEmit1("ffk", "i64", "l.sar", [[sym("var"), head(sh)], [sym("imm-i"), 3n]], tail(sh));
-    const fits = xaAirLEmit1("ffq", "b1", "l.eq", [[sym("var"), head(chk)], [sym("var"), head(raw)]], tail(chk));
-    const bok = xaAirLFreshBlk("ffok_", tail(fits));
-    const st1 = xaAirLCloseBlk(
-      xaAirMkTerm(
-        "br",
-        [[sym("var"), head(fits)], [sym("blk-ref"), head(bok), null], [sym("blk-ref"), bCold, null]],
-        null,
-        null
-      ),
-      tail(bok)
-    );
-    const fwr = xaAirLEmit1Attrs(
-      "ffx",
-      "val",
-      "l.fix.word",
-      [[sym("var"), head(sh)]],
-      [["tag0", true]],
-      xaAirLOpenBlk(head(bok), null, null, st1)
-    );
-    const stf = xaAirLCloseBlk(
-      xaAirMkTerm("jump", [[sym("blk-ref"), bJoin, [[sym("var"), head(fwr)]]]], null, null),
-      tail(fwr)
-    );
-    return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf);
+    return xaAirLEmitFfiI64Read(rtName, wp, base, offv, vnames, bCold, bJoin, st0);
   } else if (al_equal(rtName, "rt_ffi_write_i64")) {
     const gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0);
     const vr = xaAirLEmitFfiValGuard(nth(2n, vnames), null, bCold, nth(3n, gr));

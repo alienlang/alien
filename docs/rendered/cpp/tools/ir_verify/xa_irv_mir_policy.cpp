@@ -1321,7 +1321,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         case int64_t{101}:
         {
-          return al_equal(lbl, "rt_ffi_ext_bytes_wrap");
+          return (al_equal(lbl, "rt_ffi_err_int_ovf") || al_equal(lbl, "rt_ffi_ext_bytes_wrap"));
         }
         case int64_t{102}:
         {
@@ -1370,7 +1370,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(lbl, "rt_ffi_read_bytes_into") ||
             al_equal(lbl, "rt_ffi_read_cstr") ||
             al_equal(lbl, "rt_ffi_read_f32") ||
+            al_equal(lbl, "rt_ffi_read_f32_u") ||
             al_equal(lbl, "rt_ffi_read_f64") ||
+            al_equal(lbl, "rt_ffi_read_f64_u") ||
             al_equal(lbl, "rt_ffi_read_f64_vec") ||
             al_equal(lbl, "rt_ffi_read_f64_vec_into") ||
             al_equal(lbl, "rt_ffi_read_i32") ||
@@ -1420,7 +1422,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         {
           return (al_equal(lbl, "rt_ffi_write_bytes") ||
             al_equal(lbl, "rt_ffi_write_f32") ||
+            al_equal(lbl, "rt_ffi_write_f32_u") ||
             al_equal(lbl, "rt_ffi_write_f64") ||
+            al_equal(lbl, "rt_ffi_write_f64_u") ||
             al_equal(lbl, "rt_ffi_write_f64_vec") ||
             al_equal(lbl, "rt_ffi_write_i32") ||
             al_equal(lbl, "rt_ffi_write_i32_vec") ||
@@ -2713,7 +2717,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         case int64_t{101}:
         {
-          if (al_equal(nm, "rt_ffi_ext_bytes_wrap")) {
+          if (al_equal(nm, "rt_ffi_err_int_ovf")) {
+            return int64_t{0};
+          } else if (al_equal(nm, "rt_ffi_ext_bytes_wrap")) {
             return int64_t{1};
           } else {
             return int64_t{-1};
@@ -2800,7 +2806,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           if (al_equal(nm, "rt_ffi_read_bytes") ||
             al_equal(nm, "rt_ffi_read_cstr") ||
             al_equal(nm, "rt_ffi_read_f32") ||
+            al_equal(nm, "rt_ffi_read_f32_u") ||
             al_equal(nm, "rt_ffi_read_f64") ||
+            al_equal(nm, "rt_ffi_read_f64_u") ||
             al_equal(nm, "rt_ffi_read_f64_vec") ||
             al_equal(nm, "rt_ffi_read_i32") ||
             al_equal(nm, "rt_ffi_read_i32_vec") ||
@@ -2870,7 +2878,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         case int64_t{119}:
         {
-          if (al_equal(nm, "rt_ffi_write_bytes") ||
+          if (al_equal(nm, "rt_ffi_write_f32_u") || al_equal(nm, "rt_ffi_write_f64_u")) {
+            return int64_t{2};
+          } else if (al_equal(nm, "rt_ffi_write_bytes") ||
             al_equal(nm, "rt_ffi_write_f32") ||
             al_equal(nm, "rt_ffi_write_f64") ||
             al_equal(nm, "rt_ffi_write_f64_vec") ||
