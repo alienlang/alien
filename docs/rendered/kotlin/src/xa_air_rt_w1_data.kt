@@ -7244,8 +7244,8 @@ private fun xaAirRtW1dBeam(): Any? {
     )
 }
 
-// Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
-private fun xaAirRtW1dRoutinesWith(bytesRs: Any?): Any? {
+// Internal helper assembling Wave 1 Data routines with caller-supplied bytes and AEAD groups (eager or lazy).
+private fun xaAirRtW1dRoutinesWith(bytesRs: Any?, aeadRs: Any?): Any? {
     val __th_1 = xaAirRtW1dHelperRoutines()
     val __th_2 = xaAppendFast(xaAirRtW1dMapRoutines(), __th_1)
     val __th_3 = xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2)
@@ -7260,7 +7260,7 @@ private fun xaAirRtW1dRoutinesWith(bytesRs: Any?): Any? {
     val __th_12 = xaAppendFast(xaAirRtW1dRng(), __th_11)
     val __th_13 = xaAppendFast(xaAirRtW1dCryptoRoutines(), __th_12)
     val __th_14 = xaAppendFast(xaAirRtW1dPolyRoutines(), __th_13)
-    val __th_15 = xaAppendFast(xaAirRtW1dAeadRoutines(), __th_14)
+    val __th_15 = xaAppendFast(aeadRs, __th_14)
     return xaAppendFast(
         xaAppendFast(
             xaAirRtW1dBlake2bRoutines(),
@@ -7287,11 +7287,11 @@ private fun xaAirRtW1dRoutinesWith(bytesRs: Any?): Any? {
 
 // Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 fun xaAirRtW1dRoutines(): Any? {
-    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines())
+    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines(), xaAirRtW1dAeadRoutines())
 }
 
-// Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+// Lazy Wave 1 Data routines keeping Group E bytes and AEAD routine bodies unexpanded until actually reachable.
 fun xaAirRtW1dRoutinesLazy(): Any? {
-    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy())
+    return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy(), xaAirRtW1dAeadRoutinesLazy())
 }
 
