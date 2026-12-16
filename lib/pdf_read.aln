@@ -620,11 +620,11 @@
                 (stream-data-cost-cap d o (fx- (po/limits-max-total (doc-limits d)) used))
             (match res
               ((r/Ok data)
-               (let ((count (po/dict-int o "N" 0)) (first (po/dict-int o "First" 0)) (used2 (fx+ used w)))
+               (let ((count (po/dict-int o "N" 0)) (first (po/dict-int o "First" 0)) (dlen (len data)) (used2 (fx+ used w)))
                  (cond
                    ((fx> used2 (po/limits-max-total (doc-limits d))) m)
-                   ((or (fx< count 0) (fx> count 1000000) (fx< first 0)) (los-loop d (cdr stms) m used2))
-                   (t (los-loop d (cdr stms) (objstm-objects d (car stms) data first (objstm-pairs data 0 (len data) 0 count -1 nil) m) used2)))))
+                   ((or (fx< count 0) (fx> count 1000000) (fx< first 0) (fx> first dlen)) (los-loop d (cdr stms) m used2))
+                   (t (los-loop d (cdr stms) (objstm-objects d (car stms) data first (objstm-pairs data 0 first 0 count -1 nil) m) used2)))))
               ((r/Err _) (los-loop d (cdr stms) m (fx+ used w)))))))))
 
   ;; Object streams found by the repair scan (stream objects with /Type /ObjStm).
