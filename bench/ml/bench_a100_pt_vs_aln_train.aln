@@ -31,7 +31,7 @@
 ;;; Usage: bench_a100_pt_vs_aln_train --call main -- --data DIR --cell CELL|all [--rt PATH]
 ;;;        [--xent auto|fused|legacy] [--attn auto|flash|flash-ieee|bmm|bmm-stripe|flash-tf32x3-ablation]
 ;;;        [--flash-bwd fused|legacy] [--bf16-wgrad 1|0] [--splitk-dgrad 1|0] [--splitk-n N]
-;;;        [--sparse-embed-grad 1|0] [--f32-dgrad-msplit 2]
+;;;        [--sparse-embed-grad 1|0] [--f32-dgrad-msplit 2] [--vit-gemm 1|0]
 ;;;        [--stripe 128] [--pad-vocab 1|0] [--full-parity 0|1]
 ;;;        [--matched-bf16-grad 1|0] [--round-attn-grad 0|1] [--round-weight-grad 0|1]
 ;;;        [--matched-step5 auto|1|0] [--trials 5] [--reps 20] [--device 0]
@@ -251,9 +251,27 @@
             (ta bool) (tb bool)) -> any (!io !net !try)
   (must (xf/xf-gemm! sess a b c 1 m n k ta tb -1 -1 -1 -1 -1 -1 1.0 0.0) "gemm"))
 
-;; Input-gradient GEMM C[M, N] = A[M, K] @ B[K, N] (no transposes). Strict-FP32 cells with even M issue it as
-;; a 2-way strided batch over the row halves of A and C sharing B (B stride 0): on A100 the SGEMM kernels
-;; for M/2 rows ran 6-10% faster than the full-M kernels on these N = D shapes (no gain measured for BF16).
+;; True iff an f32 handle or "id+off" token is 256-byte aligned (handles from cudaMalloc are 256B aligned;
+;; f32 element offsets must be multiples of 64).
+(def aligned256-f32-tok? ((x any)) -> bool
+  (if (not (stringp x)) t
+    (let ((at (s/index-of x "+")))
+      (if (fx< at 0) t
+        (let ((off (s/parse-int-strict (sub x (fx+ at 1) (len x)))))
+          (and (not (null off)) (fx= (fxmod off 64) 0)))))))
+
+;; Shape-tuned strict-IEEE cuBLASLt GEMM (VIT_GEMM epilogue=none) when enabled for FP32 cells and all
+;; VIT_GEMM preconditions hold (N % 8 == 0 and 256-byte aligned operands), else falls back to XFORM_GEMM.
+(def vgemm! ((sess rt/RtSession) (ctx (map str any)) (a any) (b any) (c any) (m i64) (n i64) (k i64)
+             (ta bool) (tb bool)) -> any (!io !net !try)
+  (let ((ws (gi ctx "vws")))
+    (if (and (fx> ws 0) (fx= (fxmod n 8) 0)
+             (aligned256-f32-tok? a) (aligned256-f32-tok? b) (aligned256-f32-tok? c))
+      (must (xf/xf-call! sess "VIT_GEMM"
+                         (list (xf/xf-tok a) (xf/xf-tok b) (xf/xf-tok c) "0" "0" (xf-tok-h ws)
+                               (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0") "none")) "vgemm")
+      (gemm! sess a b c m n k ta tb))))
+
 ;; K chunks for a split-K activation-gradient GEMM C[m, n] = A[m, k] B[k, n]: 4 (or 2) when the output is at most
 ;; 8M elements and the reduction is long (k >= 16384 and k >= 4 max(m, n)), so short output grids still fill the
 ;; GPU; 1 otherwise. Each chunk stays a multiple of 64.
@@ -271,8 +289,9 @@
     (must (xf/xf-call! sess "OPTIM_TRAIN_SPLITK_REDUCE"
                        (list (xf-tok-h parts) (str s) (str (fx* m n)) (xf/xf-tok c))) "splitk-reduce")))
 
-;; Activation-gradient GEMM C[m, n] = A[m, k] B[k, n]: split-K for short bf16 outputs with long k, an M-split
-;; strided batch (--f32-dgrad-msplit) for even-m f32 cells, a plain GEMM otherwise.
+;; Activation-gradient GEMM C[m, n] = A[m, k] B[k, n]: split-K for short bf16 outputs with long k, shape-tuned
+;; strict-IEEE VIT_GEMM for f32 cells when --vit-gemm 1 (default) and preconditions hold, an M-split strided
+;; batch (--f32-dgrad-msplit) for even-m f32 cells when --vit-gemm 0, and a plain XFORM_GEMM otherwise.
 (def dx-gemm! ((sess rt/RtSession) (ctx (map str any)) (a any) (b any) (c any) (m i64) (n i64) (k i64))
   -> any (!io !net !try)
   (let* ((bf (get ctx "bf16"))
@@ -280,6 +299,9 @@
          (want (gi ctx "splitk_n"))
          (s (if (and (fx> s0 1) (fx> want 0) (fx= (fxmod k (fx* 64 want)) 0)) want s0)))
     (cond ((fx> s 1) (splitk-gemm! sess ctx a b c m n k s))
+          ((and (fx> (gi ctx "vws") 0) (fx= (fxmod n 8) 0)
+                (aligned256-f32-tok? a) (aligned256-f32-tok? b) (aligned256-f32-tok? c))
+           (vgemm! sess ctx a b c m n k nil nil))
           ((or bf (fx<= (gi ctx "msplit") 1) (not (fx= (fxmod m (gi ctx "msplit")) 0))) (gemm! sess a b c m n k nil nil))
           (t (let* ((ms (gi ctx "msplit")) (h (fx/ m ms)))
                (must (xf/xf-gemm! sess a b c ms h n k nil nil k n n (fx* h k) 0 (fx* h n) 1.0 0.0) "dx-gemm"))))))
@@ -534,7 +556,8 @@
                      (cons "dkb" (if (get c "rattn") (alloc! sess "bf16" (kv-elems c)) 0))
                      (cons "dvb" (if (get c "rattn") (alloc! sess "bf16" (kv-elems c)) 0))
                      (cons "xsc" (if (get c "xfused") (alloc! sess "f32" (xent-scratch-n m (gi c "Vp"))) 0))
-                     (cons "skp" (if (and bf (get c "splitk")) (alloc! sess "f32" (fx* 8 md)) 0))))))
+                     (cons "skp" (if (and bf (get c "splitk")) (alloc! sess "f32" (fx* 8 md)) 0))
+                     (cons "vws" (if (and (not bf) (get c "vgemm")) (alloc! sess "f32" 8388608) 0))))))
 
 ;; Elements of the fused cross-entropy scratch for nrows rows of width v: 2*N*ceil(v/1024) + 3*N + 1.
 (def xent-scratch-n ((nrows i64) (v i64)) -> i64
@@ -745,13 +768,13 @@
          (b (gi ctx "B")) (s-len (gi ctx "S")) (qn (gi ctx "qn"))
          (p (gi ctx "P")) (qkv (gi ctx "qkv"))
          (scale (f64/ 1.0 (f64sqrt (f64 dh)))))
-    (gemm! sess (get cur "h1") (weight-at ctx (off-wqkv ctx l)) qkv m qn d nil t)
+    (vgemm! sess ctx (get cur "h1") (weight-at ctx (off-wqkv ctx l)) qkv m qn d nil t)
     (qkv-rope-fwd! sess ctx cur)
     (attn-core-fwd! sess ctx cur scale)
     (if (get ctx "bshd") nil
       (must (xf/xf-rope-fwd! sess (list (get cur "o") nil nil) (list (get cur "merged") nil nil) nil nil
                              b s-len h dh 0 1 0 0 d nil 0) "merge-heads"))
-    (gemm! sess (get cur "merged") (weight-at ctx (off-wo ctx l)) (get ctx "ao") m d d nil t)
+    (vgemm! sess ctx (get cur "merged") (weight-at ctx (off-wo ctx l)) (get ctx "ao") m d d nil t)
     (must (xf/xf-residual-rmsnorm-fwd! sess (get cur "x") (get ctx "ao") nil (xat p (off-norm2 ctx l))
                                        (get cur "x1") (get cur "h2") (get cur "inv2") m d 0.00001) "rrms2")))
 
@@ -759,12 +782,12 @@
 ;; into the next block input and its fused RMSNorm (nxt keys x, h, inv, w).
 (def mlp-fwd! ((sess rt/RtSession) (ctx (map str any)) (l i64) (cur (map str i64)) (nxt any)) -> any (!io !net !try)
   (let* ((m (gi ctx "M")) (d (gi ctx "D")) (ff (gi ctx "FF")) (gu (get cur "gu")))
-    (gemm! sess (get cur "h2") (weight-at ctx (off-wgu ctx l)) gu m (fx* 2 ff) d nil t)
+    (vgemm! sess ctx (get cur "h2") (weight-at ctx (off-wgu ctx l)) gu m (fx* 2 ff) d nil t)
     (must (xf/xf-swiglu-fwd! sess gu (xat gu ff) (get cur "a") m ff (fx* 2 ff)) "swiglu")
     ;; The down-projection output is not needed during checkpoint recompute.
     (if (null nxt) nil
       (progn
-        (gemm! sess (get cur "a") (weight-at ctx (off-wdown ctx l)) (get ctx "mo") m d ff nil t)
+        (vgemm! sess ctx (get cur "a") (weight-at ctx (off-wdown ctx l)) (get ctx "mo") m d ff nil t)
         (must (xf/xf-residual-rmsnorm-fwd! sess (get cur "x1") (get ctx "mo") nil (get nxt "w") (get nxt "x")
                                            (get nxt "h") (get nxt "inv") m d 0.00001) "rrms1")))))
 
@@ -798,7 +821,7 @@
       (let ((wgs (gi ctx "wgs")))
         (gemm! sess dy x wgs rows cols k t nil)
         (must (xf/xf-cast! sess wgs dst (fx* rows cols)) "cast-weight-grad"))
-      (gemm! sess dy x dst rows cols k t nil))))
+      (vgemm! sess ctx dy x dst rows cols k t nil))))
 
 ;; SwiGLU backward through the training verb CUDA_SWIGLU_BWD (the XFORM_SWIGLU_BWD kernel and argument
 ;; order: gate up dy dgate dup M F ld_in ld_out).
@@ -821,7 +844,7 @@
   (let* ((m (gi ctx "M")) (d (gi ctx "D")) (ff (gi ctx "FF"))
          (p (gi ctx "P"))
          (dx (gi ctx "dx")) (dxl (gi ctx "dxl")) (dgu (gi ctx "dgu")) (da (gi ctx "da")) (gu (get cur "gu")))
-    (gemm! sess dxl (weight-at ctx (off-wdown ctx l)) da m ff d nil nil)
+    (vgemm! sess ctx dxl (weight-at ctx (off-wdown ctx l)) da m ff d nil nil)
     (wgrad! sess ctx dxl (get cur "a") (off-wdown ctx l) d ff m)
     (must (swiglu-bwd! sess gu (xat gu ff) da dgu (xat dgu ff) m ff (fx* 2 ff) (fx* 2 ff)) "swiglu-bwd")
     (dx-gemm! sess ctx dgu (weight-at ctx (off-wgu ctx l)) (get ctx "dhid") m d (fx* 2 ff))
@@ -863,7 +886,7 @@
          (p (gi ctx "P"))
          (dx (gi ctx "dx")) (dxl (gi ctx "dxl")) (dm (gi ctx "dmerged")) (d-o (gi ctx "dO"))
          (dqkv (gi ctx "qkv")) (scale (f64/ 1.0 (f64sqrt (f64 dh)))))
-    (gemm! sess dxl (weight-at ctx (off-wo ctx l)) dm m d d nil nil)
+    (vgemm! sess ctx dxl (weight-at ctx (off-wo ctx l)) dm m d d nil nil)
     (wgrad! sess ctx dxl (get cur "merged") (off-wo ctx l) d d m)
     (if (get ctx "bshd") nil
       (must (xf/xf-rope-fwd! sess (list dm nil nil) (list d-o nil nil) nil nil b s-len h dh 0 0 d 1 0 nil 0) "split-do"))
@@ -910,7 +933,7 @@
 (def head-fwd-bwd! ((sess rt/RtSession) (ctx (map str any))) -> any (!io !net !try)
   (let* ((m (gi ctx "M")) (d (gi ctx "D")) (v (gi ctx "Vp"))
          (p (gi ctx "P")) (head (weight-at ctx (off-lm ctx))) (dlog (gi ctx "dlog")))
-    (gemm! sess (get ctx "hf") head (get ctx "logits") m v d nil t)
+    (vgemm! sess ctx (get ctx "hf") head (get ctx "logits") m v d nil t)
     (xent! sess ctx)
     (dx-gemm! sess ctx dlog head (get ctx "dhid") m d v)
     (wgrad! sess ctx dlog (get ctx "hf") (off-lm ctx) v d m)
@@ -1062,6 +1085,7 @@
        ",\"cuda_graph_captured\":true,\"attention\":\"" (get c "attention") "\",\"attn_stripe\":" (str (gi c "stripe"))
        ",\"adamw\":\"span-fused\",\"bf16_weight_grads\":" (if (get c "bwg") "true" "false")
        ",\"splitk_dgrad\":" (if (get c "splitk") "true" "false")
+       ",\"vit_gemm\":" (if (fx> (gi c "vws") 0) "true" "false")
        ",\"sparse_embed_grad\":" (if (get c "seg") "true" "false")
        ",\"matched_bf16_grad\":"
        (if (and (get c "bf16") (get c "matched")) "true" "false")
@@ -1184,6 +1208,7 @@
                                 (cons "splitk_n" (get opts "splitk_n"))
                                 (cons "seg" (get opts "seg"))
                                 (cons "msplit" (get opts "msplit"))
+                                (cons "vgemm" (and (not (get cfg "bf16")) (get opts "vgemm")))
                                 (cons "rwgrad" (and (get cfg "bf16") (get opts "rwgrad"))))))
          (xc (setup-xent! sess mc (get opts "xent") (get opts "pad")))
          (st (put (pack-spans! sess (alloc-state! sess xc dir)) "batches" (reverse (load-batches! sess dir 1 nil))))
@@ -1234,6 +1259,7 @@
                        (cons "splitk_n" (argv-int "--splitk-n" 0))
                        (cons "seg" (not (equal (argv-opt "--sparse-embed-grad" "1") "0")))
                        (cons "msplit" (argv-int "--f32-dgrad-msplit" 2))
+                       (cons "vgemm" (not (equal (argv-opt "--vit-gemm" "1") "0")))
                        (cons "mstep5" (argv-opt "--matched-step5" "auto")))))
 
 ;; Entry point.

@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "script_sha256": {
-    "bench_a100_pt_vs_aln_train.aln": "a1a43aec2aa022e52297d365f85e2023cf31b7c513f1ca4c7b8b974a99fd1b6b",
+    "bench_a100_pt_vs_aln_train.aln": "a83e8621cfe5fdb09bfef80ab4cceefe2b729969b73c979e1aeb81f20ce62ff8",
     "bench_a100_pt_vs_aln_train.py": "a81ae31faf70e9c244e8f18e3f3803618462eabb037d3d232683f9887b69f304"
   },
   "device": "NVIDIA A100-80GB",
@@ -48,42 +48,42 @@
       },
       "model_flops_per_step": 2050341470208,
       "alien": {
-        "ms_per_step": 126.47548830000001,
+        "ms_per_step": 123.55360105,
         "ms_range": [
-          126.33674315,
-          126.898584
+          122.663916,
+          123.75440675
         ],
         "process_medians_ms": [
-          126.33674315,
-          126.47548830000001,
-          126.898584
+          122.663916,
+          123.75440675,
+          123.55360105
         ],
         "cuda_event_trials_ms": [
           [
-            125.62277830000001,
-            125.70512695,
-            126.33674315,
-            126.58843995,
-            126.67993165
+            122.36152345,
+            122.663916,
+            122.65809325000001,
+            122.7589966,
+            122.8821289
           ],
           [
-            125.85786135000001,
-            126.47548830000001,
-            126.43553465,
-            126.5817749,
-            126.74781494999999
+            123.42901609999998,
+            123.7307129,
+            123.75440675,
+            123.86151124999999,
+            123.84592285000001
           ],
           [
-            126.61207275,
-            126.86820070000002,
-            126.898584,
-            127.0260376,
-            127.07213134999999
+            123.30809325,
+            123.54003904999999,
+            123.55557859999999,
+            123.55360105,
+            123.79680175000001
           ]
         ],
-        "tok_per_s": 32385.72196917938,
-        "mfu_pct": 83.13525239888168,
-        "max_peak_mem_bytes": 4280826164,
+        "tok_per_s": 33151.60355660067,
+        "mfu_pct": 85.10129654446285,
+        "max_peak_mem_bytes": 4314380596,
         "padded_vocab": [
           50304,
           50304,
@@ -118,49 +118,49 @@
         "sparse_embed_grad": true
       },
       "pytorch": {
-        "ms_per_step": 127.64056396484375,
+        "ms_per_step": 130.052734375,
         "ms_range": [
-          127.284619140625,
-          128.2717529296875
+          129.57459716796876,
+          130.7234130859375
         ],
         "process_medians_ms": [
-          127.284619140625,
-          127.64056396484375,
-          128.2717529296875
+          130.052734375,
+          129.57459716796876,
+          130.7234130859375
         ],
         "cuda_event_trials_ms": [
           [
-            127.02301025390625,
-            127.210498046875,
-            127.284619140625,
-            127.462060546875,
-            127.4128173828125
+            129.46171875,
+            129.7658935546875,
+            130.11337890625,
+            130.052734375,
+            130.266796875
           ],
           [
-            127.03314208984375,
-            127.52862548828125,
-            127.64056396484375,
-            127.69451904296875,
-            127.8713134765625
+            129.3080810546875,
+            129.50947265625,
+            129.57459716796876,
+            129.7522705078125,
+            129.79632568359375
           ],
           [
-            127.827783203125,
-            128.1279052734375,
-            128.2717529296875,
-            128.42213134765626,
-            128.48492431640625
+            130.123583984375,
+            130.5146728515625,
+            130.7234130859375,
+            130.77008056640625,
+            130.9622802734375
           ]
         ],
-        "tok_per_s": 32090.11205190356,
-        "mfu_pct": 82.3764116632104,
-        "max_peak_mem_bytes": 3816587776,
+        "tok_per_s": 31494.916425128027,
+        "mfu_pct": 80.84852419768515,
+        "max_peak_mem_bytes": 3860235776,
         "padded_vocab": [
           50304,
           50304,
           50304
         ],
-        "torch_version": "2.15.0+cu132",
-        "cuda_version": "13.2",
+        "torch_version": "2.8.0+cu128",
+        "cuda_version": "12.8",
         "compile_mode": "max-autotune-no-cudagraphs",
         "sdpa_backend": [
           "EFFICIENT_ATTENTION",
@@ -183,7 +183,7 @@
         {
           "parity_version": 2,
           "script_sha256": {
-            "bench_a100_pt_vs_aln_train.aln": "a1a43aec2aa022e52297d365f85e2023cf31b7c513f1ca4c7b8b974a99fd1b6b",
+            "bench_a100_pt_vs_aln_train.aln": "a83e8621cfe5fdb09bfef80ab4cceefe2b729969b73c979e1aeb81f20ce62ff8",
             "bench_a100_pt_vs_aln_train.py": "a81ae31faf70e9c244e8f18e3f3803618462eabb037d3d232683f9887b69f304"
           },
           "thresholds": {
@@ -206,56 +206,56 @@
           "steps": 5,
           "ref_losses": [
             10.971606254577637,
-            10.967397689819336,
-            10.978724479675293,
+            10.96739673614502,
+            10.97872543334961,
             10.985626220703125,
             10.993732452392578
           ],
           "alien_losses": [
-            10.97160530090332,
-            10.96739673614502,
-            10.978724479675293,
-            10.985626220703125,
-            10.993732452392578
+            10.971606254577637,
+            10.967397689819336,
+            10.97872543334961,
+            10.985628128051758,
+            10.993731498718262
           ],
-          "loss_max_abs_diff": 9.5367431640625e-07,
-          "loss_max_rel_diff": 8.695538753842342e-08,
-          "loss_rel_l2_diff": 5.493518911369377e-08,
+          "loss_max_abs_diff": 1.9073486328125e-06,
+          "loss_max_rel_diff": 1.7362220364078817e-07,
+          "loss_rel_l2_diff": 9.515053866661688e-08,
           "loss_rtol": 1e-05,
           "loss_ok": true,
           "ref_gnorms": [
             3.981281280517578,
-            3.7918689250946045,
-            3.617129325866699,
-            3.645460844039917,
-            3.3413569927215576
+            3.791867256164551,
+            3.6171340942382812,
+            3.6454579830169678,
+            3.3413517475128174
           ],
           "alien_gnorms": [
-            3.9812815189361572,
-            3.791867733001709,
-            3.6171469688415527,
-            3.645456552505493,
-            3.3413727283477783
+            3.981281042098999,
+            3.791869640350342,
+            3.6171398162841797,
+            3.645458936691284,
+            3.341348886489868
           ],
-          "gnorm_max_abs_diff": 1.7642974853515625e-05,
-          "gnorm_max_rel_diff": 4.877617929596199e-06,
-          "gnorm_rel_l2_diff": 2.922462619888868e-06,
+          "gnorm_max_abs_diff": 5.7220458984375e-06,
+          "gnorm_max_rel_diff": 1.581928053912108e-06,
+          "gnorm_rel_l2_diff": 8.379059160973931e-07,
           "gnorm_step1_rel_diff": 5.98848868750533e-08,
           "gnorm_rtol": 0.0001,
           "gnorm_ok": true,
           "ref_pnorm": 230.54136657714844,
-          "alien_pnorm": 230.54139709472656,
-          "pnorm_abs_diff": 3.0517578125e-05,
-          "pnorm_rel_diff": 1.3237354570286017e-07,
+          "alien_pnorm": 230.5414581298828,
+          "pnorm_abs_diff": 9.1552734375e-05,
+          "pnorm_rel_diff": 3.9712063710858055e-07,
           "pnorm_rtol": 1e-05,
           "pnorm_ok": true,
           "tensor_gnorms": {
             "n_tensors": 39,
-            "max_abs_diff": 7.152557373046875e-07,
-            "max_rel_diff": 8.257713323572716e-07,
-            "worst_tensor": "blocks.1.norm2_w",
-            "worst_ref": 0.007894749753177166,
-            "worst_alien": 0.007894743233919144,
+            "max_abs_diff": 8.344650268554688e-07,
+            "max_rel_diff": 7.483331347132472e-07,
+            "worst_tensor": "blocks.0.wgu.weight",
+            "worst_ref": 0.6371990442276001,
+            "worst_alien": 0.6371985673904419,
             "rtol": 0.0001,
             "ok": true
           },
@@ -271,48 +271,48 @@
           },
           "step1_grads": {
             "n_elems": 119672064,
-            "max_abs_diff": 6.309710443019867e-08,
-            "max_rel_diff": 4.050446260532356e-06,
-            "rel_l2_diff": 4.244168597300243e-06,
-            "cosine": 0.9999999999910075,
+            "max_abs_diff": 4.470348358154297e-08,
+            "max_rel_diff": 2.8696902360702846e-06,
+            "rel_l2_diff": 2.9281524955766875e-06,
+            "cosine": 0.9999999999957246,
             "rtol": 0.0001,
             "min_cosine": 0.9999,
             "ok": true
           },
           "step1_gnorm_self": {
-            "recomputed_gnorm": 3.9812806919948325,
-            "reported_gnorm": 3.9812815189361572,
-            "rel_diff": 2.0770736572591562e-07,
+            "recomputed_gnorm": 3.9812807086384283,
+            "reported_gnorm": 3.981281042098999,
+            "rel_diff": 8.375711111958973e-08,
             "rtol": 0.0001,
             "ok": true
           },
           "step5_grads": {
             "n_elems": 119672064,
-            "max_abs_diff": 1.5106634236872196e-06,
-            "max_rel_diff": 8.909733921213962e-05,
-            "rel_l2_diff": 7.959806406433038e-05,
-            "cosine": 0.9999999968431036,
+            "max_abs_diff": 1.1527445167303085e-06,
+            "max_rel_diff": 6.798776324625736e-05,
+            "rel_l2_diff": 4.660868525137519e-05,
+            "cosine": 0.9999999989141414,
             "rtol": 0.0001,
             "min_cosine": 0.9999,
             "ok": true
           },
           "step5_gnorm_self": {
-            "recomputed_gnorm": 3.341372827196957,
-            "reported_gnorm": 3.3413727283477783,
-            "rel_diff": 2.9583402910223948e-08,
+            "recomputed_gnorm": 3.3413490715050465,
+            "reported_gnorm": 3.341348886489868,
+            "rel_diff": 5.537140069164136e-08,
             "rtol": 0.0001,
             "ok": true
           },
           "step5_params": {
             "n_elems": 119672064,
-            "max_abs_diff": 0.0005377009510993958,
-            "max_rel_diff": 0.0003821475556281536,
-            "rel_l2_diff": 1.645666170723789e-05,
-            "cosine": 0.9999999998645945,
-            "update_rel_l2_diff": 0.0005129068936303603,
-            "update_cosine": 0.9999998684635071,
-            "ref_update_l2": 7.396939540692767,
-            "alien_update_l2": 7.3969438617215975,
+            "max_abs_diff": 0.00029618898406624794,
+            "max_rel_diff": 0.00021050343324384346,
+            "rel_l2_diff": 1.0045437487520321e-05,
+            "cosine": 0.9999999999495499,
+            "update_rel_l2_diff": 0.00031308734206361434,
+            "update_cosine": 0.9999999509882846,
+            "ref_update_l2": 7.396941936700931,
+            "alien_update_l2": 7.396945310641494,
             "rtol": 0.0005,
             "min_cosine": 0.9999,
             "update_rtol": 0.001,
@@ -322,14 +322,14 @@
           "ok": true,
           "arm": "alien",
           "timing_digests": {
-            "alien": "8bbe7aa952de8e98f0eff826d9da677a7be993e9cf62a578215f131f1af61b88",
-            "pytorch": "278a302279002f4d1691605997a4d3a2d35de65940b677a5bdb77cc4f0ae9cb2"
+            "alien": "5ec65ba5297ee84e00854a1deb1cd8af56c491cfe468cfad02305f928772e3ee",
+            "pytorch": "b8cf65b747c3c40b472e76128163ddb88b993f4706f8e841889d8ed1f9a8a846"
           }
         },
         {
           "parity_version": 2,
           "script_sha256": {
-            "bench_a100_pt_vs_aln_train.aln": "a1a43aec2aa022e52297d365f85e2023cf31b7c513f1ca4c7b8b974a99fd1b6b",
+            "bench_a100_pt_vs_aln_train.aln": "a83e8621cfe5fdb09bfef80ab4cceefe2b729969b73c979e1aeb81f20ce62ff8",
             "bench_a100_pt_vs_aln_train.py": "a81ae31faf70e9c244e8f18e3f3803618462eabb037d3d232683f9887b69f304"
           },
           "thresholds": {
@@ -352,187 +352,187 @@
           "steps": 5,
           "ref_losses": [
             10.971606254577637,
-            10.967397689819336,
-            10.978724479675293,
-            10.985626220703125,
-            10.993731498718262
-          ],
-          "alien_losses": [
-            10.97160530090332,
-            10.96739673614502,
-            10.978724479675293,
-            10.985626220703125,
-            10.993732452392578
-          ],
-          "loss_max_abs_diff": 9.5367431640625e-07,
-          "loss_max_rel_diff": 8.695538753842342e-08,
-          "loss_rel_l2_diff": 6.728159229626491e-08,
-          "loss_rtol": 1e-05,
-          "loss_ok": true,
-          "ref_gnorms": [
-            3.981281280517578,
-            3.7918689250946045,
-            3.6171295642852783,
-            3.645461082458496,
-            3.3413589000701904
-          ],
-          "alien_gnorms": [
-            3.98128080368042,
-            3.7918670177459717,
-            3.6171493530273438,
-            3.645458936691284,
-            3.3413734436035156
-          ],
-          "gnorm_max_abs_diff": 1.9788742065429688e-05,
-          "gnorm_max_rel_diff": 5.470841371240683e-06,
-          "gnorm_rel_l2_diff": 3.0041272202677253e-06,
-          "gnorm_step1_rel_diff": 1.197697737501066e-07,
-          "gnorm_rtol": 0.0001,
-          "gnorm_ok": true,
-          "ref_pnorm": 230.54136657714844,
-          "alien_pnorm": 230.54144287109375,
-          "pnorm_abs_diff": 7.62939453125e-05,
-          "pnorm_rel_diff": 3.309338642571504e-07,
-          "pnorm_rtol": 1e-05,
-          "pnorm_ok": true,
-          "tensor_gnorms": {
-            "n_tensors": 39,
-            "max_abs_diff": 9.5367431640625e-07,
-            "max_rel_diff": 8.257713323572716e-07,
-            "worst_tensor": "blocks.1.norm2_w",
-            "worst_ref": 0.007894749753177166,
-            "worst_alien": 0.007894743233919144,
-            "rtol": 0.0001,
-            "ok": true
-          },
-          "tensor_pnorms": {
-            "n_tensors": 39,
-            "max_abs_diff": 2.288818359375e-05,
-            "max_rel_diff": 3.2643719524639547e-07,
-            "worst_tensor": "blocks.1.w_down.weight",
-            "worst_ref": 7.303658485412598,
-            "worst_alien": 7.303660869598389,
-            "rtol": 1e-05,
-            "ok": true
-          },
-          "step1_grads": {
-            "n_elems": 119672064,
-            "max_abs_diff": 6.402842700481415e-08,
-            "max_rel_diff": 4.1102314451896605e-06,
-            "rel_l2_diff": 4.244279380039303e-06,
-            "cosine": 0.9999999999910074,
-            "rtol": 0.0001,
-            "min_cosine": 0.9999,
-            "ok": true
-          },
-          "step1_gnorm_self": {
-            "recomputed_gnorm": 3.981280719576993,
-            "reported_gnorm": 3.98128080368042,
-            "rel_diff": 2.1124716595820995e-08,
-            "rtol": 0.0001,
-            "ok": true
-          },
-          "step5_grads": {
-            "n_elems": 119672064,
-            "max_abs_diff": 1.4938414096832275e-06,
-            "max_rel_diff": 8.81049138373491e-05,
-            "rel_l2_diff": 8.22862443486682e-05,
-            "cosine": 0.9999999966244328,
-            "rtol": 0.0001,
-            "min_cosine": 0.9999,
-            "ok": true
-          },
-          "step5_gnorm_self": {
-            "recomputed_gnorm": 3.3413737471449454,
-            "reported_gnorm": 3.3413734436035156,
-            "rel_diff": 9.08433036048558e-08,
-            "rtol": 0.0001,
-            "ok": true
-          },
-          "step5_params": {
-            "n_elems": 119672064,
-            "max_abs_diff": 0.0005146046169102192,
-            "max_rel_diff": 0.0003657328410245835,
-            "rel_l2_diff": 1.6942643614663472e-05,
-            "cosine": 0.9999999998564782,
-            "update_rel_l2_diff": 0.0005280535302106105,
-            "update_cosine": 0.9999998605799495,
-            "ref_update_l2": 7.396939875646241,
-            "alien_update_l2": 7.396943793776675,
-            "rtol": 0.0005,
-            "min_cosine": 0.9999,
-            "update_rtol": 0.001,
-            "min_update_cosine": 0.9999,
-            "ok": true
-          },
-          "ok": true,
-          "arm": "alien",
-          "timing_digests": {
-            "alien": "38521c313386c5a35d3e203ca61e5ddd596f5fbdf074535258cb7f7eb5066748",
-            "pytorch": "1ec527578b8f57643dd139b37187e8869e7ec8f12c2dbd040a7f783f0d25c115"
-          }
-        },
-        {
-          "parity_version": 2,
-          "script_sha256": {
-            "bench_a100_pt_vs_aln_train.aln": "a1a43aec2aa022e52297d365f85e2023cf31b7c513f1ca4c7b8b974a99fd1b6b",
-            "bench_a100_pt_vs_aln_train.py": "a81ae31faf70e9c244e8f18e3f3803618462eabb037d3d232683f9887b69f304"
-          },
-          "thresholds": {
-            "version": 2,
-            "loss_rtol": 1e-05,
-            "gnorm_rtol": 0.0001,
-            "tensor_gnorm_rtol": 0.0001,
-            "pnorm_rtol": 1e-05,
-            "grad_rtol": 0.0001,
-            "min_grad_cosine": 0.9999,
-            "weight_rtol": 0.0005,
-            "min_weight_cosine": 0.9999,
-            "update_rtol": 0.001,
-            "min_update_cosine": 0.9999,
-            "grad_norm_self_rtol": 0.0001,
-            "closed_loop_step5_grads_gated": true
-          },
-          "cell": "gpt-f32",
-          "dtype": "f32",
-          "steps": 5,
-          "ref_losses": [
-            10.971606254577637,
-            10.967397689819336,
+            10.967395782470703,
             10.97872543334961,
             10.985626220703125,
             10.993732452392578
           ],
           "alien_losses": [
-            10.97160530090332,
+            10.971606254577637,
             10.96739673614502,
-            10.978724479675293,
-            10.985626220703125,
+            10.97872543334961,
+            10.985627174377441,
             10.993732452392578
           ],
           "loss_max_abs_diff": 9.5367431640625e-07,
-          "loss_max_rel_diff": 8.695538753842342e-08,
-          "loss_rel_l2_diff": 6.728158995717971e-08,
+          "loss_max_rel_diff": 8.695540266090488e-08,
+          "loss_rel_l2_diff": 5.493519006599981e-08,
           "loss_rtol": 1e-05,
           "loss_ok": true,
           "ref_gnorms": [
             3.981281280517578,
-            3.7918691635131836,
-            3.6171278953552246,
-            3.6454596519470215,
-            3.3413548469543457
+            3.791869640350342,
+            3.6171350479125977,
+            3.6454522609710693,
+            3.341356039047241
           ],
           "alien_gnorms": [
             3.981281280517578,
-            3.7918684482574463,
-            3.6171486377716064,
-            3.645456314086914,
-            3.341377019882202
+            3.7918686866760254,
+            3.617140769958496,
+            3.6454689502716064,
+            3.341339588165283
           ],
-          "gnorm_max_abs_diff": 2.2172927856445312e-05,
-          "gnorm_max_rel_diff": 6.6359093457721194e-06,
-          "gnorm_rel_l2_diff": 3.7115794905331027e-06,
+          "gnorm_max_abs_diff": 1.6689300537109375e-05,
+          "gnorm_max_rel_diff": 4.923414854855946e-06,
+          "gnorm_rel_l2_diff": 2.932634694820201e-06,
           "gnorm_step1_rel_diff": 0.0,
+          "gnorm_rtol": 0.0001,
+          "gnorm_ok": true,
+          "ref_pnorm": 230.54136657714844,
+          "alien_pnorm": 230.5413818359375,
+          "pnorm_abs_diff": 1.52587890625e-05,
+          "pnorm_rel_diff": 6.618677285143008e-08,
+          "pnorm_rtol": 1e-05,
+          "pnorm_ok": true,
+          "tensor_gnorms": {
+            "n_tensors": 39,
+            "max_abs_diff": 7.152557373046875e-07,
+            "max_rel_diff": 8.040266727808429e-07,
+            "worst_tensor": "blocks.5.norm2_w",
+            "worst_ref": 0.0034749689511954784,
+            "worst_alien": 0.0034749661572277546,
+            "rtol": 0.0001,
+            "ok": true
+          },
+          "tensor_pnorms": {
+            "n_tensors": 39,
+            "max_abs_diff": 3.0517578125e-05,
+            "max_rel_diff": 3.9155070131298697e-07,
+            "worst_tensor": "blocks.4.w_down.weight",
+            "worst_ref": 7.306902885437012,
+            "worst_alien": 7.306905746459961,
+            "rtol": 1e-05,
+            "ok": true
+          },
+          "step1_grads": {
+            "n_elems": 119672064,
+            "max_abs_diff": 5.494803190231323e-08,
+            "max_rel_diff": 3.527325262135568e-06,
+            "rel_l2_diff": 3.10284743732736e-06,
+            "cosine": 0.9999999999951982,
+            "rtol": 0.0001,
+            "min_cosine": 0.9999,
+            "ok": true
+          },
+          "step1_gnorm_self": {
+            "recomputed_gnorm": 3.9812807816107356,
+            "reported_gnorm": 3.981281280517578,
+            "rel_diff": 1.2531315168973678e-07,
+            "rtol": 0.0001,
+            "ok": true
+          },
+          "step5_grads": {
+            "n_elems": 119672064,
+            "max_abs_diff": 1.1198862921446562e-06,
+            "max_rel_diff": 6.604972968068011e-05,
+            "rel_l2_diff": 5.8024080169416074e-05,
+            "cosine": 0.9999999983283654,
+            "rtol": 0.0001,
+            "min_cosine": 0.9999,
+            "ok": true
+          },
+          "step5_gnorm_self": {
+            "recomputed_gnorm": 3.3413396466815932,
+            "reported_gnorm": 3.341339588165283,
+            "rel_diff": 1.751282904683313e-08,
+            "rtol": 0.0001,
+            "ok": true
+          },
+          "step5_params": {
+            "n_elems": 119672064,
+            "max_abs_diff": 0.0004893527366220951,
+            "max_rel_diff": 0.00034778616581898663,
+            "rel_l2_diff": 1.1916895229186406e-05,
+            "cosine": 0.9999999999289989,
+            "update_rel_l2_diff": 0.0003714152950486966,
+            "update_cosine": 0.9999999310253396,
+            "ref_update_l2": 7.396941787103583,
+            "alien_update_l2": 7.39694078495727,
+            "rtol": 0.0005,
+            "min_cosine": 0.9999,
+            "update_rtol": 0.001,
+            "min_update_cosine": 0.9999,
+            "ok": true
+          },
+          "ok": true,
+          "arm": "alien",
+          "timing_digests": {
+            "alien": "2ac4c72494e6c45b8338bd1ac3f3e0c13627407711a076ae014ca6976bb6fc3e",
+            "pytorch": "c64bf3eaa39444af4bcd13b8deb6915a97a6ef500dbad168b46eaebec957d081"
+          }
+        },
+        {
+          "parity_version": 2,
+          "script_sha256": {
+            "bench_a100_pt_vs_aln_train.aln": "a83e8621cfe5fdb09bfef80ab4cceefe2b729969b73c979e1aeb81f20ce62ff8",
+            "bench_a100_pt_vs_aln_train.py": "a81ae31faf70e9c244e8f18e3f3803618462eabb037d3d232683f9887b69f304"
+          },
+          "thresholds": {
+            "version": 2,
+            "loss_rtol": 1e-05,
+            "gnorm_rtol": 0.0001,
+            "tensor_gnorm_rtol": 0.0001,
+            "pnorm_rtol": 1e-05,
+            "grad_rtol": 0.0001,
+            "min_grad_cosine": 0.9999,
+            "weight_rtol": 0.0005,
+            "min_weight_cosine": 0.9999,
+            "update_rtol": 0.001,
+            "min_update_cosine": 0.9999,
+            "grad_norm_self_rtol": 0.0001,
+            "closed_loop_step5_grads_gated": true
+          },
+          "cell": "gpt-f32",
+          "dtype": "f32",
+          "steps": 5,
+          "ref_losses": [
+            10.971606254577637,
+            10.96739673614502,
+            10.97872543334961,
+            10.985626220703125,
+            10.993730545043945
+          ],
+          "alien_losses": [
+            10.971606254577637,
+            10.96739673614502,
+            10.97872543334961,
+            10.985627174377441,
+            10.993732452392578
+          ],
+          "loss_max_abs_diff": 1.9073486328125e-06,
+          "loss_max_rel_diff": 1.7349421336075468e-07,
+          "loss_rel_l2_diff": 8.686016366593117e-08,
+          "loss_rtol": 1e-05,
+          "loss_ok": true,
+          "ref_gnorms": [
+            3.981281280517578,
+            3.7918689250946045,
+            3.6171300411224365,
+            3.6454572677612305,
+            3.341353416442871
+          ],
+          "alien_gnorms": [
+            3.981281042098999,
+            3.7918701171875,
+            3.6171398162841797,
+            3.645465612411499,
+            3.3413407802581787
+          ],
+          "gnorm_max_abs_diff": 1.2636184692382812e-05,
+          "gnorm_max_rel_diff": 3.7817564075083704e-06,
+          "gnorm_rel_l2_diff": 2.1944532621963325e-06,
+          "gnorm_step1_rel_diff": 5.98848868750533e-08,
           "gnorm_rtol": 0.0001,
           "gnorm_ok": true,
           "ref_pnorm": 230.54136657714844,
@@ -543,68 +543,68 @@
           "pnorm_ok": true,
           "tensor_gnorms": {
             "n_tensors": 39,
-            "max_abs_diff": 7.152557373046875e-07,
-            "max_rel_diff": 8.257713323572716e-07,
-            "worst_tensor": "blocks.1.norm2_w",
-            "worst_ref": 0.007894749753177166,
-            "worst_alien": 0.007894743233919144,
+            "max_abs_diff": 8.344650268554688e-07,
+            "max_rel_diff": 8.040266727808429e-07,
+            "worst_tensor": "blocks.5.norm2_w",
+            "worst_ref": 0.0034749689511954784,
+            "worst_alien": 0.0034749661572277546,
             "rtol": 0.0001,
             "ok": true
           },
           "tensor_pnorms": {
             "n_tensors": 39,
-            "max_abs_diff": 1.52587890625e-05,
-            "max_rel_diff": 2.6114975619711637e-07,
-            "worst_tensor": "blocks.1.w_down.weight",
-            "worst_ref": 7.303658485412598,
-            "worst_alien": 7.3036603927612305,
+            "max_abs_diff": 3.0517578125e-05,
+            "max_rel_diff": 3.2245873495568774e-07,
+            "worst_tensor": "blocks.4.wgu.weight",
+            "worst_ref": 35.49009704589844,
+            "worst_alien": 35.490108489990234,
             "rtol": 1e-05,
             "ok": true
           },
           "step1_grads": {
             "n_elems": 119672064,
-            "max_abs_diff": 6.30388967692852e-08,
-            "max_rel_diff": 4.046709686491274e-06,
-            "rel_l2_diff": 4.2530709378134785e-06,
-            "cosine": 0.9999999999909696,
+            "max_abs_diff": 4.831235855817795e-08,
+            "max_rel_diff": 3.1013570103432573e-06,
+            "rel_l2_diff": 3.0557086002536128e-06,
+            "cosine": 0.9999999999953405,
             "rtol": 0.0001,
             "min_cosine": 0.9999,
             "ok": true
           },
           "step1_gnorm_self": {
-            "recomputed_gnorm": 3.9812807276332216,
-            "reported_gnorm": 3.981281280517578,
-            "rel_diff": 1.388709800547356e-07,
+            "recomputed_gnorm": 3.9812807798893703,
+            "reported_gnorm": 3.981281042098999,
+            "rel_diff": 6.586062203924439e-08,
             "rtol": 0.0001,
             "ok": true
           },
           "step5_grads": {
             "n_elems": 119672064,
-            "max_abs_diff": 1.5292898751795292e-06,
-            "max_rel_diff": 9.019573927590408e-05,
-            "rel_l2_diff": 8.324457848092655e-05,
-            "cosine": 0.9999999965575632,
+            "max_abs_diff": 1.0400544852018356e-06,
+            "max_rel_diff": 6.134129223897942e-05,
+            "rel_l2_diff": 5.154557479065539e-05,
+            "cosine": 0.9999999986798092,
             "rtol": 0.0001,
             "min_cosine": 0.9999,
             "ok": true
           },
           "step5_gnorm_self": {
-            "recomputed_gnorm": 3.341377178216008,
-            "reported_gnorm": 3.341377019882202,
-            "rel_diff": 4.738579263019931e-08,
+            "recomputed_gnorm": 3.34133984233919,
+            "reported_gnorm": 3.3413407802581787,
+            "rel_diff": 2.807014649669673e-07,
             "rtol": 0.0001,
             "ok": true
           },
           "step5_params": {
             "n_elems": 119672064,
-            "max_abs_diff": 0.000501665286719799,
-            "max_rel_diff": 0.00035653677508193544,
-            "rel_l2_diff": 1.680775885053248e-05,
-            "cosine": 0.9999999998587551,
-            "update_rel_l2_diff": 0.0005238495642624568,
-            "update_cosine": 0.9999998627911219,
-            "ref_update_l2": 7.396939813467331,
-            "alien_update_l2": 7.3969446582289216,
+            "max_abs_diff": 0.0003754040226340294,
+            "max_rel_diff": 0.000266802075259955,
+            "rel_l2_diff": 1.0919193067767304e-05,
+            "cosine": 0.9999999999403903,
+            "update_rel_l2_diff": 0.00034031972883156845,
+            "update_cosine": 0.9999999420912399,
+            "ref_update_l2": 7.396943184451478,
+            "alien_update_l2": 7.396942939457024,
             "rtol": 0.0005,
             "min_cosine": 0.9999,
             "update_rtol": 0.001,
@@ -614,8 +614,8 @@
           "ok": true,
           "arm": "alien",
           "timing_digests": {
-            "alien": "c358c5f51c232c6fe950fceb46d1c449580654cd303cad0585d86a769e1ff48c",
-            "pytorch": "6adee5abc57dc6296c9e03459685f062a33ba7a65d16726691b906717d30d59b"
+            "alien": "781d487c63ad5ad97eb3ddbc36796aaa8c8eb002862d824fbc79d6acd2c9c3f8",
+            "pytorch": "86fdd4fa57bb8847bcef986a8ac12b9cb87232f7f5aa45b4700c154c695cabbb"
           }
         }
       ],
@@ -627,10 +627,10 @@
       "device": "NVIDIA A100-80GB",
       "vocab_pad_match": true,
       "status": "win",
-      "alien_speedup": 1.0092118692760463,
+      "alien_speedup": 1.052601731311497,
       "status_vs_jax": "incomplete",
       "alien_speedup_vs_jax": null,
-      "timing_only_pytorch_over_alien": 1.0092118692760463,
+      "timing_only_pytorch_over_alien": 1.052601731311497,
       "ranking": [
         "alien",
         "pytorch"
@@ -6726,16 +6726,16 @@
       "dtype": "f32",
       "status": "win",
       "alien": {
-        "ms_per_step": 126.47548830000001,
-        "tokens_per_sec": 32385.72196917938,
-        "mfu_pct": 83.13525239888168
+        "ms_per_step": 123.55360105,
+        "tokens_per_sec": 33151.60355660067,
+        "mfu_pct": 85.10129654446285
       },
       "pytorch": {
-        "ms_per_step": 127.64056396484375,
-        "tokens_per_sec": 32090.11205190356,
-        "mfu_pct": 82.3764116632104
+        "ms_per_step": 130.052734375,
+        "tokens_per_sec": 31494.916425128027,
+        "mfu_pct": 80.84852419768515
       },
-      "alien_over_pytorch": 1.0092118692760463,
+      "alien_over_pytorch": 1.052601731311497,
       "ranking": [
         "alien",
         "pytorch"
@@ -6886,9 +6886,95 @@
   "measurement_provenance": {
     "gpu": "One physical NVIDIA A100-80GB GPU; a per-GPU flock serialized every scored process, and PyTorch and Alien ran back to back in fresh processes across three independent repetitions of all 8 cells (5 trials x 20 CUDA-Graph replays per process).",
     "cuda_driver_version": "580.126.09",
-    "pytorch": "2.15.0+cu132 (CUDA 13.2 wheels, cuBLAS 13.4.1, cuDNN 9.26.0), torch.compile max-autotune-no-cudagraphs (fullgraph), explicit verified CUDA Graph, AdamW(fused=True, capturable=True), FlashAttention-2 for BF16 and fastest strict-FP32 SDPA backend (EFFICIENT_ATTENTION) for gpt-f32 (allow_tf32=False).",
-    "alien": "cuBLAS(Lt) 13.4.1 (matched to the PyTorch wheel's library); BF16 cells use FLASH_ATTN_TRAIN_FWD / FLASH_ATTN_TRAIN_BWD (with BN=128/BM=64 v2 backward on D=128 cells 8b-block and 8b-4layer) on token-major BSHD Q/K/V/O, BF16 weight-matrix grads, split-K activation-gradient GEMMs, row-sparse embedding grad, and span-table AdamW; gpt-f32 uses strict IEEE FFMA FLASH_ATTN_IEEE_FWD/BWD.",
-    "jax_note": "JAX was not installed in this A100-80GB host environment; this scorecard records the two-arm Alien vs PyTorch comparison across all 8 cells (24/24 fresh process pairs), while JAX arm code support remains intact in bench_a100_pt_vs_aln_train.py."
+    "pytorch": "Mixed-capture stack: gpt-f32 uses same-host PyTorch 2.8.0+cu128 (CUDA 12.8, cuBLAS 12.8.4 [120804], cuDNN 9.10.2 [91002], driver 580.126.09), torch.compile max-autotune-no-cudagraphs (fullgraph), explicit verified CUDA Graph, AdamW(fused=True, capturable=True), and EFFICIENT_ATTENTION SDPA (allow_tf32=False; FlashAttention-2 does not support FP32); the 7 retained BF16 cells use PyTorch 2.15.0+cu132 (CUDA 13.2, cuBLAS 13.4.1, cuDNN 9.26.0) with FlashAttention-2.",
+    "alien": "Mixed-capture stack: gpt-f32 uses cuBLAS(Lt) 12.8.4 [120804] (matched to PyTorch 2.8.0+cu128), shape-tuned strict-IEEE VIT_GEMM (COMPUTE_32F, epilogue=none, single 32 MiB workspace) across all 15 FP32 linear GEMMs, strict-IEEE FFMA FLASH_ATTN_IEEE_FWD/BWD, 128-thread float4 CUDA_CROSS_ENTROPY_FWD_BWD, row-sparse embedding grad, and span-table AdamW; the 7 retained BF16 cells use cuBLAS(Lt) 13.4.1 (matched to PyTorch 2.15.0+cu132) with FLASH_ATTN_TRAIN_FWD/BWD (BSHD), BF16 weight grads, and split-K activation-gradient GEMMs.",
+    "jax_note": "JAX was not installed in this A100-80GB host environment; this scorecard records the two-arm Alien vs PyTorch comparison across all 8 cells (24/24 fresh process pairs), while JAX arm code support remains intact in bench_a100_pt_vs_aln_train.py.",
+    "retained_bf16_cells_note": "The 7 BF16 cells (gpt-bf16, 350m-b4, 350m-b8, 1b-v32k, 1b-v128k, 8b-block, 8b-4layer; 21/21 fresh process pairs) are retained verbatim from base_commit (8de2429774, originally captured at base_commit a74e770502 on PyTorch 2.15.0+cu132 / cuBLAS 13.4.1 / cuDNN 9.26.0 / driver 580.126.09); same-host gpt-bf16 A/B confirms an additional +1.58% speedup (16.290 -> 16.032 ms) from the shared 128-thread CE tile kernel.",
+    "gpt_f32_rerun": {
+      "date_utc": "2026-12-16T18:28:00Z",
+      "base_commit": "8de24297741c9b3c39c880c247ede8303257e447",
+      "capture_commit": "6af20c2572e4e8b6059d545319956dd795cf32f4",
+      "validation_commit": "6af20c2572e4e8b6059d545319956dd795cf32f4",
+      "clean_archive_build": true,
+      "compiler": "clang 21.1.0 (-std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror, ML_RT_PACK_PTX=1); gcc 11.5.0 -Wall -Wextra -Werror syntax check PASS",
+      "packed_images": 111,
+      "driver_version": "580.126.09",
+      "cublas_version": "12.8.4 (120804)",
+      "cudnn_version": "9.10.2 (91002)",
+      "hardware_note": "NVIDIA A100-SXM4-80GB (330 W board power cap; dense FP32 SGEMMs sustain ~1335 MHz SM clock under 330 W).",
+      "methodology": "Mixed-capture update: retains the 7 unchanged BF16 cells (21/21 fresh process pairs vs PyTorch 2.15.0+cu132) from base_retained_train.json (git show 8de24297741c9b3c39c880c247ede8303257e447:bench/ml/results_a100_train.json), and replaces cells[0] and scorecard[0] (gpt-f32) verbatim from bench/ml/bench_a100_pt_vs_aln_train.py --collect over 3 fresh alternating interleaved process pairs (r1 Alien->PyTorch, r2 PyTorch->Alien, r3 Alien->PyTorch) against same-host PyTorch 2.8.0+cu128 (CUDA 12.8, cuBLAS 12.8.4, cuDNN 9.10.2, torch.compile max-autotune-no-cudagraphs, explicit CUDA Graph, EFFICIENT_ATTENTION, allow_tf32=False), plus 3/3 5-step --check parity and rep-1 --diag-step1 FP64 gold diagnostics.",
+      "change": "128-thread float4 (LDG.128/STG.128) FP32 + 4-word bf16x2 fast paths in CUDA_CROSS_ENTROPY_FWD_BWD (ext/ml/rt_cuda_train_fused.h, standard CUDA libdevice expf/logf, exact scalar-matching (expf(x - wm) * inv_sum - (c == tgt ? 1.0f : 0.0f)) * gscale grad order, .version 7.0, 0 used_bytes_mask, 0 manual .approx) plus shape-tuned strict-IEEE cuBLASLt VIT_GEMM sweep (COMPUTE_32F, epilogue=none, single reusable 32 MiB workspace, guarded by N % 8 == 0 and 256B operand alignment with XFORM_GEMM fallback) across all 15 FP32 linear GEMMs in bench/ml/bench_a100_pt_vs_aln_train.aln.",
+      "trial_order": [
+        "r1: alien -> pytorch",
+        "r2: pytorch -> alien",
+        "r3: alien -> pytorch"
+      ],
+      "ce_standalone_microbench": {
+        "shape": "N=4096, V=50257, ld=50304, FP32 in-place, full 4-kernel CUDA_CROSS_ENTROPY_FWD_BWD (10 replays after 2 warmups, 2 interleaved passes)",
+        "before_ms": [
+          2.72158,
+          2.7224
+        ],
+        "after_ms": [
+          1.72957,
+          1.72943
+        ],
+        "speedup": 1.5739,
+        "after_eff_gbs": 1429.6,
+        "before_eff_gbs": 908.4
+      },
+      "vs_retained_pytorch_2_15": {
+        "alien_ms": 123.5536,
+        "retained_pytorch_2_15_ms": 127.64056,
+        "speedup_vs_retained_2_15": 1.0331,
+        "previous_alien_ms": 126.47549
+      },
+      "same_host_ab": {
+        "before_commit": "8de24297741c9b3c39c880c247ede8303257e447",
+        "after_commit": "6af20c2572e4e8b6059d545319956dd795cf32f4",
+        "before_rt_bin_sha256": "85db590c123a136be587c133ae7da3afa8c25d47d6823d38a6552a931d692bbd",
+        "after_rt_bin_sha256": "b357d2d8701cc1d16ae41412475118a6c80761af106208a2f9067f583f8efa31",
+        "gpt_f32": {
+          "before_ms": 128.81251,
+          "after_ms": 124.36263,
+          "delta_ms": -4.44988,
+          "pct_faster": 3.45,
+          "before_trials_ms": [
+            127.98872,
+            128.81251,
+            129.53059
+          ],
+          "after_trials_ms": [
+            123.67024,
+            124.36263,
+            124.52711
+          ]
+        },
+        "gpt_bf16_non_regression": {
+          "before_ms": 16.28965,
+          "after_ms": 16.03237,
+          "delta_ms": -0.25728,
+          "pct_faster": 1.58
+        }
+      },
+      "ext_ml_manifest_cmd": "LC_ALL=C find ext/ml -maxdepth 1 -type f \\( -name '*.c' -o -name '*.h' \\) | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}'",
+      "ext_ml_manifest_sha256": "22c4ade12326605e7262877687f1a3ec50cb14de599e2344fb1b4cdab446c72b",
+      "alien_ml_rt_sha256": "b357d2d8701cc1d16ae41412475118a6c80761af106208a2f9067f583f8efa31",
+      "base_alien_ml_rt_sha256": "85db590c123a136be587c133ae7da3afa8c25d47d6823d38a6552a931d692bbd",
+      "libalien_ml_rt_so_sha256": "c3aadef3ba8a5282b133cb2238f2836257435de784963f7adb96517cd8340273",
+      "certification": {
+        "ptxas_4arch": "PASS (sm_80, sm_86, sm_90, sm_100; .version 7.0, 0 used_bytes_mask, 32 ViT + 4 cross-entropy = 36 kernels x 4 archs = 144/144; 0 bytes stack, 0 spill stores, 0 spill loads, 0 warnings)",
+        "m14_gap5_a100_train_parity_test": "M14_GAP5_A100_TRAIN_PARITY_PASSED (full CE matrix incl. FP32 float4 out-of-place & in-place V=2048 lanes 0..3 / ignore / invalid / grad_scale=0, non-mult4 V=2050 fallback, wide padded V=1025 ld=2048 full extra NaN tile -> 0, +Inf in warps 2-3, +4 B misaligned +1 scalar fallback, tight BF16 loss <= 1e-4, and live 64-bit BF16 + FP32 float4 in-place N=3 V=2^30 row2=2^31)",
+        "cli_fallback_tests": "PASS (--pad-vocab 0 and --xent legacy both succeed on GPU 0 with default --vit-gemm 1 via N%8 & 256B alignment guard)",
+        "compute_sanitizer": {
+          "ce_train_parity_memcheck_incl_64bit_bf16_and_f32_float4": 0,
+          "ce_train_parity_synccheck_incl_64bit_bf16_and_f32_float4": 0,
+          "ce_train_parity_racecheck_kns_alien_train_xent_skip64bit": 0
+        },
+        "gnorm_self_consistency_max": 2.807014649669673e-07,
+        "fp64_gold_step1": "alien~fp64_gold rel_l2=2.0862e-06 (cos=0.999999999998) vs pytorch_compiled~fp64_gold rel_l2=2.7780e-06 (1.33x closer to FP64 gold than PyTorch compiled)"
+      }
+    }
   },
   "reproducibility_controls": {
     "gates": "FP32 (gpt-f32) enforces exact 5-step closed-loop parity (loss <= 1e-5, gnorm <= 1e-4, grad-norm self-consistency <= 1e-4 at steps 1 and 5, pnorm <= 1e-5, step-1 & step-5 full grads <= 1e-4 & cos >= 0.9999, step-5 params <= 5e-4, update <= 1e-3 & cos >= 0.9999). BF16 enforces a strict 2-pillar 5-step contract across all 21 reps: (1) full 5-step closed-loop losses (<= 2%), step-1 gnorm (<= 1%), step-1 grad-norm self-consistency (<= 1e-4), per-tensor grad/param norms (<= 5% / <= 2%), step-1 full grads (<= 5%, cos >= 0.99875) plus exact FP64-gold step-1 dominance (arm rel-L2 vs FP64 <= 1.05x PyTorch rel-L2 vs FP64), closed-loop step-5 grads on the stable cells (gpt-bf16 and 8b-block, <= 5%, cos >= 0.99875), and step-5 closed-loop params/updates (weight <= 1%, cos >= 0.9999, update <= 20%, update_cos >= 0.98); plus (2) matched-state step-5 full training-step parity replaying the captured CUDA Graph on batch 5 from PyTorch's exact step-4 (params, exp_avg, exp_avg_sq, t=4) state with live unzeroed sparse-embedding carry-over state intact (relative loss diff <= 0.5%, gnorm <= 5%, grad-norm self-consistency <= 1e-4, full grads <= 5% or exact step-5 FP64 gold dominance <= 1.05x PyTorch, params <= 0.1% & cos >= 0.99999, single-step t=5 AdamW update <= 5% & cos >= 0.998, and exact FP64 AdamW self-consistency <= 1e-5 params and <= 1e-4 update).",
@@ -6936,18 +7022,18 @@
           "fp64_gold": 10.97160592267865
         },
         "step1_cosine": {
-          "alien~pytorch_compiled": 0.9999999999910066,
-          "pytorch_eager~pytorch_compiled": 0.9999999999977304,
-          "alien~fp64_gold": 0.9999999999892474,
-          "pytorch_compiled~fp64_gold": 0.9999999999956133,
-          "pytorch_eager~fp64_gold": 0.9999999999964019
+          "alien~pytorch_compiled": 0.9999999999957233,
+          "pytorch_eager~pytorch_compiled": 0.9999999999982837,
+          "alien~fp64_gold": 0.9999999999978243,
+          "pytorch_compiled~fp64_gold": 0.9999999999961467,
+          "pytorch_eager~fp64_gold": 0.9999999999964075
         },
         "step1_rel_l2": {
-          "alien~pytorch_compiled": 4.244168597300241e-06,
-          "pytorch_eager~pytorch_compiled": 2.132489145876813e-06,
-          "alien~fp64_gold": 4.637546912603801e-06,
-          "pytorch_compiled~fp64_gold": 2.964367673425417e-06,
-          "pytorch_eager~fp64_gold": 2.682791316663779e-06
+          "alien~pytorch_compiled": 2.9281524955766866e-06,
+          "pytorch_eager~pytorch_compiled": 1.8630962182197803e-06,
+          "alien~fp64_gold": 2.086179035765918e-06,
+          "pytorch_compiled~fp64_gold": 2.77796728896525e-06,
+          "pytorch_eager~fp64_gold": 2.6820823928184047e-06
         }
       },
       {
