@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 219 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3416,11 +3416,31 @@ def xa_be_wasm_mvn_seed_data(ins, l2n, seeds):
         hit = (l2n.get(nth(1, x)) if (pairp(x) and al_num_eq(head(x), 47) and stringp(nth(1, x))) else None)
         return xa_be_wasm_mvn_seed_data(tail(ins), l2n, (seeds if (hit is None) else map_put(seeds, hit, True)))
 
+# Map `(entry ...)` aliases `aliases` of AIR function `nm` to `nm` in `m`.
+# local
+def xa_be_wasm_mvn_alias_put(aliases, nm, m):
+    if (aliases is None):
+        return m
+    else:
+        return xa_be_wasm_mvn_alias_put(tail(aliases), nm, map_put(m, head(aliases), nm))
+
+# Map `(entry ...)` aliases of every AIR function in `fns` to its canonical name in `m`.
+# local
+def xa_be_wasm_mvn_alias_map(fns, m):
+    if (fns is None):
+        return m
+    else:
+        f = head(fns)
+        nm = xa_air_fn_name(f)
+        aliases = xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), None)
+        return xa_be_wasm_mvn_alias_map(tail(fns), xa_be_wasm_mvn_alias_put(aliases, nm, m))
+
 # Compute closed-world set of AIR functions whose `$mvn` global can ever be read (`var-results`, thunks, tail-callees).
 def xa_be_wasm_mvn_obs_set(fns, bclo_flbls, cmod, flm, rlm):
     l0 = xa_be_wasm_mvn_fn_ids(fns, {})
     l1 = (xa_be_wasm_mvn_flm_map(map_keys(flm), flm, l0) if mapp(flm) else l0)
-    l2n = (xa_be_wasm_mvn_rlm_map(map_keys(rlm), rlm, l1) if mapp(rlm) else l1)
+    l2 = (xa_be_wasm_mvn_rlm_map(map_keys(rlm), rlm, l1) if mapp(rlm) else l1)
+    l2n = xa_be_wasm_mvn_alias_map(fns, l2)
     sc = xa_be_wasm_mvn_scan_fns(fns, l2n, {}, {})
     s1 = xa_be_wasm_mvn_seed_lbls(bclo_flbls, l2n, head(sc))
     s2 = (

@@ -5373,15 +5373,31 @@ xa_be_wasm_v_shadow_one(F, MaxSlots, AvailBytes, Mc) ->
     case ((Nv =< MaxSlots) andalso ((AvailBytes =< 0) orelse (WorstTot =< AvailBytes))) of
         true -> nil;
         false ->
-            Cfg = xa_be_wasm_cfg_info(Blks, Vt),
+            Kcs = xa_be_wasm_kconst_map(
+                Blks,
+                Nb,
+                case (Al =:= nil orelse Al =:= []) of
+                    true -> #{};
+                    false -> al_nth(1, Al)
+                end,
+                case (Mc =:= nil orelse Mc =:= []) of
+                    true -> nil;
+                    false -> maps:get("dm", Mc, nil)
+                end
+            ),
+            Kc = al_car(Kcs),
+            Lvtbl = case (al_len(al_cdr(Kcs)) =:= 0) of
+                true -> Vt;
+                false -> xa_be_wasm_kconst_valtbl(maps:keys(al_cdr(Kcs)), Vt)
+            end,
+            Cfg = xa_be_wasm_cfg_info(Blks, Lvtbl),
             Livein = xa_be_wasm_live_fix(al_nth(2, Cfg), #{}, Nb),
-            Across = xa_be_wasm_across_all(Blks, al_nth(2, Cfg), Livein, 0, Nb, Vt, Nogc, #{}),
+            Across = xa_be_wasm_across_all(Blks, al_nth(2, Cfg), Livein, 0, Nb, Lvtbl, Nogc, #{}),
             Sl = xa_be_wasm_assign_slots(maps:keys(Across), Across, #{}, 0),
             K = al_cdr(Sl),
             NatEst = case (not al_truthy(HasCall)) of
                 true -> 0;
                 false ->
-                    Kc = al_car(xa_be_wasm_kconst_map(Blks, Nb, al_nth(1, Al), nil)),
                     _Th1 = xa_be_wasm_build_trees(Blks, Nb, Kc, #{}, al_car(Sl)),
                     _Th2 = xa_be_wasm_est_nlocals(NlocRaw, Kc, #{}, _Th1),
                     _Th3 = al_wrap((Ntemp + _Th2)),

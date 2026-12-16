@@ -4848,7 +4848,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_equal(cn, "rt_b_xa_try") ||
       al_equal(cn, "rt_b_pmap") ||
       al_equal(cn, "rt_b_pmap_vec") ||
-      al_equal(cn, "rt_b_pfold")));
+      al_equal(cn, "rt_b_pfold") ||
+      al_equal(cn, "rt_b_par_run") ||
+      al_equal(cn, "rt_b_force")));
 }
 
 /// Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
@@ -4895,6 +4897,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
     } else if (al_equal(op, "call.clo") ||
       al_equal(op, "h.call.clo") ||
+      al_equal(op, "h.mv.call") ||
       (al_equal(op, "call.rt") && al_truthy(xa_obj_wc_rt_hof_p(xa_air_v_callee_name(args))))) {
       return xa_obj_wc_scan_insts(
         insts,

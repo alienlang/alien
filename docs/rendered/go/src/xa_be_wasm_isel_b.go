@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4166,11 +4166,35 @@ func xaBeWasmMvnSeedData(ins any, l2n any, seeds any) any {
 	}
 }
 
+// Map `(entry ...)` aliases `aliases` of AIR function `nm` to `nm` in `m`.
+// local
+func xaBeWasmMvnAliasPut(aliases any, nm any, m any) any {
+	if (aliases == nil) {
+		return m
+	} else {
+		return xaBeWasmMvnAliasPut(alTail(aliases), nm, alPut(m, alHead(aliases), nm))
+	}
+}
+
+// Map `(entry ...)` aliases of every AIR function in `fns` to its canonical name in `m`.
+// local
+func xaBeWasmMvnAliasMap(fns any, m any) any {
+	if (fns == nil) {
+		return m
+	} else {
+		f := alHead(fns)
+		nm := xaAirFnName(f)
+		aliases := xaBeX64FnEntryAliases(xaAirFnAttrs(f), nil)
+		return xaBeWasmMvnAliasMap(alTail(fns), xaBeWasmMvnAliasPut(aliases, nm, m))
+	}
+}
+
 // Compute closed-world set of AIR functions whose `$mvn` global can ever be read (`var-results`, thunks, tail-callees).
 func xaBeWasmMvnObsSet(fns any, bcloFlbls any, cmod any, flm any, rlm any) any {
 	l0 := xaBeWasmMvnFnIds(fns, map[any]any{})
 	l1 := func() any { if mapp(flm) { return xaBeWasmMvnFlmMap(mapKeys(flm), flm, l0) }; return l0 }()
-	l2n := func() any { if mapp(rlm) { return xaBeWasmMvnRlmMap(mapKeys(rlm), rlm, l1) }; return l1 }()
+	l2 := func() any { if mapp(rlm) { return xaBeWasmMvnRlmMap(mapKeys(rlm), rlm, l1) }; return l1 }()
+	l2n := xaBeWasmMvnAliasMap(fns, l2)
 	sc := xaBeWasmMvnScanFns(fns, l2n, map[any]any{}, map[any]any{})
 	s1 := xaBeWasmMvnSeedLbls(bcloFlbls, l2n, alHead(sc))
 	s2 := func() any { if (cmod == nil) { return s1 }; return xaBeWasmMvnSeedData(xaNormInsts(xaCmodXcmdata(cmod)), l2n, s1) }()

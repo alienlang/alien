@@ -1241,9 +1241,11 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
+/// Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil.
 [[nodiscard]] AlVal xa_be_wasm_code_lbl_name(auto lbl, auto mc) {
-  const auto nm = al_get(al_get(mc, "lbl2name"), lbl);
+  const auto ea = al_get(mc, "entry-alias");
+  const auto ca = al_if(al_is_null(ea), [&]() { return nullptr; }, [&]() { return al_get(ea, lbl); });
+  const auto nm = al_if((!al_is_null(ca)), [&]() { return ca; }, [&]() { return al_get(al_get(mc, "lbl2name"), lbl); });
   if (!al_is_null(nm)) {
     return nm;
   } else if (!(al_is_null(xa_be_wasm_fn_info(lbl, mc)))) {

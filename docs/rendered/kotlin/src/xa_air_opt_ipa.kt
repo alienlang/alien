@@ -1387,11 +1387,12 @@ private fun xaAirIpaAnyHotLoopOptP(fns: Any?): Any? {
     }
 }
 
-// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
+// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`, `"opt-size"`, and `"wasm-compact"`.
 fun xaAirIpaHofCaller(fn: Any?, st: Any?): Any? {
     if (!(xaAirIpaLoopOptP(fn) != null) ||
         xaAirIpaTopInitP(fn) != null ||
         (xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")) != null ||
+        (xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")) != null ||
         !((xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0L, xaAirFnBlocks(fn).size)) != null)) {
         return Pair(fn, st)
     } else {

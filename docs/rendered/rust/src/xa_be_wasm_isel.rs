@@ -734,9 +734,11 @@ pub fn xa_be_wasm_thunk_slot(name: Val, mc: Val) -> Val {
     }
 }
 
-/// Resolve a code label (xfn_N / runtime routine label) to its AIR function name, or nil for data labels.
+/// Resolve a code label (xfn_N / runtime routine label / `(entry ...)` alias) to its canonical AIR function name, or nil.
 pub fn xa_be_wasm_code_lbl_name(lbl: Val, mc: Val) -> Val {
-    let nm = mc.get("lbl2name").get(lbl);
+    let ea = mc.get("entry-alias");
+    let ca = (if ea.is_none() { None } else { ea.get(lbl) });
+    let nm = (if (!ca.is_none()) { ca } else { mc.get("lbl2name").get(lbl) });
     if (!nm.is_none()) {
         nm
     } else if (!((xa_be_wasm_fn_info(lbl, mc)).is_none())) {

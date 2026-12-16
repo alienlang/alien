@@ -5022,16 +5022,23 @@ function xaBeWasmVShadowOne(f, maxSlots, availBytes, mc) {
   if (((nv <= maxSlots) && ((availBytes <= 0n) || (worstTot <= availBytes)))) {
     return null;
   } else {
-    const cfg = xaBeWasmCfgInfo(blks, vt);
+    const kcs = xaBeWasmKconstMap(
+      blks,
+      nb,
+      ((al === null) ? new Map() : nth(1n, al)),
+      ((mc === null) ? null : (mc.get("dm") ?? null))
+    );
+    const kc = head(kcs);
+    const lvtbl = ((al_len(tail(kcs)) === 0n) ? vt : xaBeWasmKconstValtbl(mapKeys(tail(kcs)), vt));
+    const cfg = xaBeWasmCfgInfo(blks, lvtbl);
     const livein = xaBeWasmLiveFix(nth(2n, cfg), new Map(), nb);
-    const across = xaBeWasmAcrossAll(blks, nth(2n, cfg), livein, 0n, nb, vt, nogc, new Map());
+    const across = xaBeWasmAcrossAll(blks, nth(2n, cfg), livein, 0n, nb, lvtbl, nogc, new Map());
     const sl = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
     const k = tail(sl);
     const natEst = (
       (!al_truthy(hasCall))
         ? 0n
         : (() => {
-          const kc = head(xaBeWasmKconstMap(blks, nb, nth(1n, al), null));
           const __th_1 = xaBeWasmBuildTrees(blks, nb, kc, new Map(), head(sl));
           const __th_2 = xaBeWasmEstNlocals(nlocRaw, kc, new Map(), __th_1);
           const __th_3 = al_wrap((ntemp + __th_2));
