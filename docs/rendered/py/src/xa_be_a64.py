@@ -2030,7 +2030,7 @@ def xa_be_a64_layout_code_fixpoint(forms, start_pos, vbase):
             return [head(lay), tail(lay), forms]
 
 # Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
-# Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+# Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
 def xa_be_a64_encode_loop_ex(forms, pos, vbase, lbls, code_p, acc):
     if (forms is None):
         return acc
@@ -2044,7 +2044,7 @@ def xa_be_a64_encode_loop_ex(forms, pos, vbase, lbls, code_p, acc):
             pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
             return xa_be_a64_encode_loop_ex(tail(forms), (pos + pad), vbase, lbls, code_p, (
                 xa_be_a64_push_nops_enc((pad >> 2), acc)
-                if (al_truthy(code_p) and al_eq(op, sym("align32")) and al_num_eq((pad & 3), 0))
+                if (al_truthy(code_p) and al_num_eq((pad & 3), 0))
                 else xa_push_zeros_raw(pad, acc)
             ))
         elif al_equal(__xar_case_k, sym("zeros")):
@@ -2345,7 +2345,7 @@ def xa_be_a64_obj_encode_code_loop(forms, pos, oenv, bytes_acc, trels_acc, ext_s
                 pad = xa_be_a64_align_pad(pos, (32 if al_eq(op, sym("align32")) else (16 if al_eq(op, sym("align16")) else 8)))
                 return xa_be_a64_obj_encode_code_loop(tail(forms), al_wrap((pos + pad)), oenv, (
                     xa_be_a64_push_nops_enc((pad >> 2), bytes_acc)
-                    if (al_eq(op, sym("align32")) and al_num_eq((pad & 3), 0))
+                    if al_num_eq((pad & 3), 0)
                     else xa_push_zeros_raw(pad, bytes_acc)
                 ), trels_acc, ext_st)
             elif al_equal(__xar_case_k, sym("zeros")):

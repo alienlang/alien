@@ -2065,6 +2065,43 @@ private func xaAirRtW1dPolyPart04a() -> Any? {
                     [
                         "let",
                         [["tbl", "i64", ["call", "rt_str_cache_ensure"]]],
+                        [
+                            "if",
+                            ["==", "tbl", 0],
+                            [
+                                "let",
+                                [["s", "val", ["call", "rt_str_alloc", 1]]],
+                                ["store", "i8", ["i64->ptr", ["-", ["val->i64", "s"], 2]], 16, ["trunc", "i8", "b"]],
+                                ["ret", "s"]
+                            ]
+                        ],
+                        ["ret", ["i64->val", ["or", ["+", ["+", "tbl", 2400], ["*", "b", 24]], 2]]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "routine",
+            "rt_w1d_byte_str_init_ng",
+            [["b", "i64"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            [
+                "impl",
+                [
+                    "wasm32",
+                    [
+                        "ret",
+                        ["i64->val", ["or", ["+", ["val->i64", ["data", "rt_d_byte_strs"]], ["*", "b", 24]], 2]]
+                    ]
+                ],
+                [
+                    "portable",
+                    [
+                        "let",
+                        [["tbl", "i64", ["call", "rt_str_cache_ensure"]]],
+                        ["if", ["==", "tbl", 0], ["progn", ["call-void", "rt_gc_oom"], ["ret", [nil]]]],
                         ["ret", ["i64->val", ["or", ["+", ["+", "tbl", 2400], ["*", "b", 24]], 2]]]
                     ]
                 ]
@@ -3534,7 +3571,6 @@ private func xaAirRtW1dJoinDriver(_ nm: Any?, _ params: Any?, _ binds: Any?, _ p
 /// Part 9 of the Group G polymorphic routine bundle assembled by xa-air-rt-w1d-poly-routines:
 /// `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 private func xaAirRtW1dPolyPart09() -> Any? {
-    let sep1Let = ["let", [["sep1", "val", ["call", "rt_w1d_byte_str_init_get", "sepb"]]], "__tc__"]
     return [
         xaAirRtPalFfiSub(
             [
@@ -3595,22 +3631,16 @@ private func xaAirRtW1dPolyPart09() -> Any? {
         ),
         xaAirRtW1dJoinDriver(
             "rt_w1d_join_sep1",
-            [["lst", "val"], ["sepb", "i64"]],
-            [["lw", "i64", ["val->i64", "lst"]]],
+            [["lst", "val"], ["sep", "val"], ["sepb", "i64"]],
+            [["lw", "i64", ["val->i64", "lst"]], ["wsep", "i64", ["val->i64", "sep"]]],
             nil,
             -1,
             ["+", ["+", "tot", "elen"], 1],
             "u>",
             nil,
-            xaAirRtPalFfiSub(
-                sep1Let,
-                [["__tc__", "tailcall", "rt_w1d_string_join_slow", ["i64->val", "lw"], "sep1", "tot"]]
-            ),
+            ["tailcall", "rt_w1d_string_join_slow", ["i64->val", "lw"], ["i64->val", "wsep"], "tot"],
             ["or", ["!=", "big", 0], ["u>", "tot", 1024]],
-            xaAirRtPalFfiSub(
-                sep1Let,
-                [["__tc__", "tailcall", "rt_w1d_join_copy_long", "cur", ["i64->val", "lw"], "sep1", 1]]
-            ),
+            ["tailcall", "rt_w1d_join_copy_long", "cur", ["i64->val", "lw"], ["i64->val", "wsep"], 1],
             ["tailcall", "rt_w1d_join_fill_sep1", "cur", "lw", "sepb"]
         ),
         xaAirRtW1dJoinFillSep(
@@ -3687,6 +3717,7 @@ private func xaAirRtW1dPolyPart09() -> Any? {
                             "tailcall",
                             "rt_w1d_join_sep1",
                             "lst",
+                            "sep",
                             ["zext", "i64", ["load", "i8", ["i64->ptr", "wsep"], 14]]
                         ]
                     ],

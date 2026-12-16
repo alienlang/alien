@@ -3357,6 +3357,11 @@ def xa_air_rt_w1n_big_part_10():
                     [
                         sym("let"),
                         [[sym("tbl"), sym("i64"), [sym("call"), "rt_str_cache_ensure"]]],
+                        [
+                            sym("if"),
+                            [sym("=="), sym("tbl"), 0],
+                            [sym("tailcall"), "rt_w1n_fmt_u64", [sym("shr"), sym("w"), 3], 0]
+                        ],
                         [sym("ret"), [sym("i64->val"), [sym("or"), [sym("+"), sym("tbl"), [sym("*"), sym("w"), 3]], 2]]]
                     ]
                 ]

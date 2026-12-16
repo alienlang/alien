@@ -5661,10 +5661,14 @@ fun xavAirMirPosNilm(): List<Any?> {
                 listOf(
                     "xfn_nilm_pos_2",
                     0L,
-                    0L,
+                    16L,
                     true,
                     listOf(
                         listOf(0L, "xfn_nilm_pos_2"),
+                        listOf(18L, 5L),
+                        listOf(1L, 5L, 4L),
+                        listOf(20L, 0L),
+                        listOf(12L, 4L, 8L),
                         listOf(1L, 0L, 2L),
                         listOf(36L, 7L, 3L),
                         listOf(4L, 6L, 7L),
@@ -5687,6 +5691,8 @@ fun xavAirMirPosNilm(): List<Any?> {
                         listOf(11L, 7L, 2L),
                         listOf(1L, 6L, 0L),
                         listOf(9L, "rt_b_string_ref"),
+                        listOf(1L, 4L, 5L),
+                        listOf(19L, 5L),
                         listOf(21L)
                     )
                 )

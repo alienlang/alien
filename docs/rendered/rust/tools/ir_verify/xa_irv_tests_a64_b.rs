@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 63 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 68 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -8022,80 +8022,575 @@ fn xav_a64_gfp_run_real(comp: String, td: String, rt_a: Vec<Val>) -> Val {
     }
 }
 
+/// Build an A-CSP dump exercising chained `l.select` with CSE-shared `h.const t`/`h.const nil` registers (`mode`: `'ok`,
+/// `'wrong-const`, or `'wrong-outer`).
+// local
+fn xav_a64_csp_lsel_cse_dump(fname: String, mode: Symbol) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-lsel-cse",
+        None,
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![
+                sym("func"),
+                string_to_symbol(fname),
+                vec![vec![sym("a"), sym("val")], vec![sym("x"), sym("i64")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("a"), sym("val")], vec![sym("x"), sym("i64")]],
+                    vec![sym("="), vec![sym("vt1"), sym("val")], vec![sym("h.const"), true]],
+                    vec![sym("="), vec![sym("vn1"), sym("val")], vec![sym("h.const"), None]],
+                    vec![sym("="), vec![sym("vz"), sym("val")], vec![sym("h.const"), vec![sym("i"), 0]]],
+                    vec![sym("="), vec![sym("vt2"), sym("val")], vec![sym("h.const"), true]],
+                    vec![sym("="), vec![sym("vn2"), sym("val")], vec![sym("h.const"), None]],
+                    vec![sym("="), vec![sym("c1"), sym("b1")], vec![sym("l.eq"), sym("x"), vec![sym("i"), 8]]],
+                    vec![
+                        sym("="),
+                        vec![sym("s1"), sym("val")],
+                        vec![sym("l.select"), sym("c1"), sym("vt1"), sym("vn2")]
+                    ],
+                    vec![sym("="), vec![sym("c2"), sym("b1")], vec![sym("l.eq"), sym("x"), vec![sym("i"), 16]]],
+                    vec![
+                        sym("="),
+                        vec![sym("s2"), sym("val")],
+                        vec![sym("l.select"), sym("c2"), sym("vt2"), sym("vn2")]
+                    ],
+                    vec![sym("="), vec![sym("c3"), sym("b1")], vec![sym("l.eq"), sym("x"), vec![sym("i"), 24]]],
+                    vec![sym("="), vec![sym("s3"), sym("val")], vec![sym("l.select"), sym("c3"), sym("s1"), sym("s2")]],
+                    vec![sym("ret"), sym("s3")]
+                ]
+            ]
+        ],
+        vec![
+            vec![
+                fname,
+                0,
+                0,
+                None,
+                vec![
+                    vec![sym("lbl"), fname],
+                    vec![sym("adr-ldr-x"), 2, "rt_val_t"],
+                    vec![sym("movz"), 4, 7, 0],
+                    vec![sym("movz"), 5, 0, 0],
+                    vec![sym("cmp-i"), 1, 8],
+                    if al_eq(mode, sym("wrong-const")) {
+                        vec![sym("csel"), 0, 2, 5, "eq"]
+                    } else {
+                        vec![sym("csel"), 0, 2, 4, "eq"]
+                    },
+                    vec![sym("cmp-i"), 1, 16],
+                    if al_eq(mode, sym("wrong-const")) {
+                        vec![sym("csel"), 3, 2, 5, "eq"]
+                    } else {
+                        vec![sym("csel"), 3, 2, 4, "eq"]
+                    },
+                    vec![sym("cmp-i"), 1, 24],
+                    if al_eq(mode, sym("wrong-outer")) {
+                        vec![sym("csel"), 0, 0, 2, "eq"]
+                    } else {
+                        vec![sym("csel"), 0, 0, 3, "eq"]
+                    },
+                    vec![sym("cmp-i"), 0, 7],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), fname],
+                            vec![0, 0, sym("main"), 1, 2],
+                            vec![0, 1, sym("main"), 2, 3],
+                            vec![0, 2, sym("main"), 3, 4],
+                            vec![0, 3, sym("main"), 4, 4],
+                            vec![0, 4, sym("main"), 4, 4],
+                            vec![0, 5, sym("main"), 4, 5],
+                            vec![0, 6, sym("main"), 5, 6],
+                            vec![0, 7, sym("main"), 6, 7],
+                            vec![0, 8, sym("main"), 7, 8],
+                            vec![0, 9, sym("main"), 8, 9],
+                            vec![0, 10, sym("main"), 9, 10],
+                            vec![0, 11, sym("main"), 10, 12]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["vt1", vec![vec![sym("main"), 1, 0]], "x2"],
+                            vec!["vn1", vec![vec![sym("main"), 2, 0]], "x4"],
+                            vec!["vz", vec![vec![sym("main"), 3, 0]], "x5"],
+                            vec!["s1", vec![vec![sym("main"), 5, 0]], "x0"],
+                            vec!["s2", vec![vec![sym("main"), 7, 0]], "x3"],
+                            vec!["s3", vec![vec![sym("main"), 9, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    vec![sym("air-fn"), fname],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![
+                            sym("sig"),
+                            vec![sym("params"), sym("val"), sym("i64")],
+                            vec![sym("rets"), sym("val")],
+                            sym("legacy")
+                        ],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("i64"), sym("gpr"), 1]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Build an A-CSP dump exercising a `dup` anchor on a fused `l.mul.ovf`+`br` terminator (`mode`: `'ok`, `'non-ovf`,
+/// or `'unfused`).
+// local
+fn xav_a64_csp_ovf_dup_dump(fname: String, mode: Symbol) -> Vec<Val> {
+    let air_op = (if al_eq(mode, sym("non-ovf")) { sym("l.add") } else { sym("l.mul.ovf") });
+    let unf = al_eq(mode, sym("unfused"));
+    let s0 = (if al_eq(mode, sym("unfused")) { 15 } else { 12 });
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-ovf-dup",
+        None,
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![
+                sym("func"),
+                string_to_symbol(fname),
+                vec![vec![sym("a"), sym("val")], vec![sym("x"), sym("i64")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("a"), sym("val")], vec![sym("x"), sym("i64")]],
+                    if al_eq(mode, sym("non-ovf")) {
+                        vec![sym("="), vec![sym("m"), sym("i64")], vec![sym("l.add"), sym("x"), vec![sym("i"), 8]]]
+                    } else {
+                        vec![
+                            sym("="),
+                            vec![vec![sym("m"), sym("i64")], vec![sym("ov"), sym("b1")]],
+                            vec![air_op, sym("x"), vec![sym("i"), 8]]
+                        ]
+                    },
+                    if al_eq(mode, sym("non-ovf")) {
+                        vec![sym("jump"), sym("b2")]
+                    } else {
+                        vec![sym("br"), sym("ov"), sym("b1"), sym("b2")]
+                    }
+                ],
+                vec![sym("block"), sym("b1"), None, vec![sym("attrs"), sym("cold")], vec![sym("ret"), sym("a")]],
+                vec![
+                    sym("block"),
+                    sym("b2"),
+                    None,
+                    vec![sym("attrs"), sym("cold")],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("a"), sym("a")]
+                    ],
+                    vec![sym("="), vec![sym("sh"), sym("i64")], vec![sym("l.sub"), sym("m"), vec![sym("i"), 8]]],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("l.fix.word"), sym("sh")],
+                        vec![sym("attr"), sym("tag0"), true]
+                    ],
+                    vec![sym("ret"), sym("fv")]
+                ]
+            ]
+        ],
+        vec![
+            vec![
+                fname,
+                2,
+                48,
+                true,
+                vec![
+                    vec![sym("lbl"), fname],
+                    vec![sym("ubfm"), 16, 1, 61, 60],
+                    vec![sym("cmp-r-asr"), 1, 16, 3],
+                    vec![sym("mov-rr"), 8, 16],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 48],
+                    vec![sym("movz"), 16, 2, 0],
+                    vec![sym("stp-off"), 19, 16, 29, -2],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("stur-x"), 16, 29, -24],
+                    vec![sym("b"), ".Lb2"],
+                    vec![sym("lbl"), ".Lm"],
+                    vec![sym("ubfm"), 16, 1, 61, 60],
+                    vec![sym("cmp-r-asr"), 1, 16, 3],
+                    vec![sym("mov-rr"), 8, 16],
+                    vec![sym("bcond"), "ne", ".Lb1"],
+                    vec![sym("lbl"), ".Lb2"],
+                    vec![sym("stur-x"), 8, 29, -32],
+                    vec![sym("stur-x"), 0, 29, -24],
+                    vec![sym("mov-rr"), 1, 0],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("ldur-x"), 8, 29, -32],
+                    vec![sym("ldur-x"), 0, 29, -24],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("stur-x"), 16, 29, -24],
+                    vec![sym("sub-i"), 0, 8, 8],
+                    vec![sym("ldur-x"), 19, 29, -16],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")],
+                    vec![sym("lbl"), ".Lb1"],
+                    vec![sym("ldur-x"), 19, 29, -16],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        2,
+                        10,
+                        append(
+                            vec![sym("imap"), vec![sym("fn"), fname]],
+                            if al_truthy(&(unf)) {
+                                vec![vec![0, 0, vec![sym("dup"), 1], 1, 3], vec![0, 1, vec![sym("dup"), 1], 3, 4]]
+                            } else {
+                                vec![vec![0, 1, vec![sym("dup"), 1], 1, 4]]
+                            },
+                            vec![
+                                vec![-1, -1, vec![sym("pro")], 4, 12],
+                                vec![0, 0, sym("main"), 12, s0],
+                                vec![0, 1, sym("main"), s0, 17],
+                                vec![2, 0, sym("main"), 17, 26],
+                                vec![2, 1, sym("main"), 26, 27],
+                                vec![2, 2, sym("main"), 27, 27],
+                                vec![2, 3, sym("main"), 27, 31],
+                                vec![1, 0, sym("main"), 31, 36]
+                            ]
+                        ),
+                        vec![
+                            sym("def"),
+                            vec![
+                                "m",
+                                vec![vec![sym("dup"), 3, 0, "x8"], vec![sym("main"), (if al_truthy(&(unf)) { 13 } else { 15 }), 0]],
+                                (if al_truthy(&(unf)) { "x16" } else { "x8" })
+                            ],
+                            vec!["r", vec![vec![sym("main"), 21, 0]], "x0"],
+                            vec!["sh", vec![vec![sym("main"), 26, 0]], "x0"],
+                            vec!["fv", vec![vec![sym("main"), -1, 0]], "=sh"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![21, vec![sym("air"), 2, 0, sym("main")], 1]],
+                        vec![sym("site"), 21, vec![sym("plan"), vec!["x0", sym("val"), -24], vec!["x8", sym("raw"), -32]]]
+                    ],
+                    vec![sym("air-fn"), fname],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![
+                            sym("sig"),
+                            vec![sym("params"), sym("val"), sym("i64")],
+                            vec![sym("rets"), sym("val")],
+                            sym("legacy")
+                        ],
+                        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("i64"), sym("gpr"), 1]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Build an A-CSP dump for fused `l.shl`+`l.add` spilling its result to a raw slot before `l.fix.word (attr tag0 t)`
+/// spills it into a GC slot across a cold call (`good-p` anchors `sum`; `nil` mis-anchors the fused shift `sh`).
+// local
+fn xav_a64_csp_fused_spill_dump(fname: String, good_p: bool) -> Vec<Val> {
+    vec![
+        sym("xa-air-a64-mir-dump-v2"),
+        "a64-fused-spill",
+        None,
+        vec![
+            sym("air-module"),
+            sym("m"),
+            vec![
+                sym("func"),
+                string_to_symbol(fname),
+                vec![vec![sym("x"), sym("i64")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("entry"),
+                    vec![vec![sym("x"), sym("i64")]],
+                    vec![sym("="), vec![sym("bv"), sym("val")], vec![sym("h.const"), vec![sym("i"), 2]]],
+                    vec![sym("="), vec![sym("b"), sym("i64")], vec![sym("l.val.bits"), sym("bv")]],
+                    vec![sym("jump"), sym("b0"), vec![sym("i"), 0]]
+                ],
+                vec![
+                    sym("block"),
+                    sym("b0"),
+                    vec![vec![sym("k"), sym("i64")]],
+                    vec![sym("="), vec![sym("sh"), sym("i64")], vec![sym("l.shl"), sym("k"), vec![sym("i"), 2]]],
+                    vec![sym("="), vec![sym("sum"), sym("i64")], vec![sym("l.add"), sym("b"), sym("sh")]],
+                    vec![sym("="), vec![sym("k2"), sym("i64")], vec![sym("l.add"), sym("k"), vec![sym("i"), 8]]],
+                    vec![sym("="), vec![sym("done"), sym("b1")], vec![sym("l.eq"), sym("x"), vec![sym("i"), 0]]],
+                    vec![sym("br"), sym("done"), sym("b1"), vec![sym("b0"), sym("k2")]]
+                ],
+                vec![
+                    sym("block"),
+                    sym("b1"),
+                    None,
+                    vec![sym("attrs"), sym("cold")],
+                    vec![
+                        sym("="),
+                        vec![sym("fv"), sym("val")],
+                        vec![sym("l.fix.word"), sym("sum")],
+                        vec![sym("attr"), sym("tag0"), true]
+                    ],
+                    vec![
+                        sym("="),
+                        vec![sym("r"), sym("val")],
+                        vec![sym("call.rt"), vec![sym("sym"), sym("rt_b_cons")], sym("fv"), sym("fv")]
+                    ],
+                    vec![sym("ret"), sym("fv")]
+                ]
+            ]
+        ],
+        vec![
+            vec![
+                fname,
+                2,
+                48,
+                true,
+                vec![
+                    vec![sym("lbl"), fname],
+                    vec![sym("stp-pre"), 29, 30, 31, -2],
+                    vec![sym("mov-rr"), 29, 31],
+                    vec![sym("sub-i"), 31, 31, 48],
+                    vec![sym("movz"), 16, 2, 0],
+                    vec![sym("stp-off"), 19, 16, 29, -2],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("stur-x"), 16, 29, -24],
+                    vec![sym("movz"), 2, 16, 0],
+                    vec![sym("movz"), 3, 0, 0],
+                    vec![sym("lbl"), ".Lb0"],
+                    vec![sym("add-r-lsl"), 16, 2, 3, 2],
+                    vec![sym("stur-x"), 16, 29, -32],
+                    vec![sym("add-i"), 3, 3, 8],
+                    vec![sym("cbnz"), 0, ".Lb0"],
+                    vec![sym("lbl"), ".Lb1"],
+                    vec![sym("ldur-x"), 1, 29, -32],
+                    vec![sym("stur-x"), 1, 29, -24],
+                    vec![sym("mov-rr"), 0, 1],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("ldur-x"), 1, 29, -24],
+                    vec![sym("movz"), 16, 7, 0],
+                    vec![sym("stur-x"), 16, 29, -24],
+                    vec![sym("mov-rr"), 0, 1],
+                    vec![sym("ldur-x"), 19, 29, -16],
+                    vec![sym("mov-rr"), 31, 29],
+                    vec![sym("ldp-post"), 29, 30, 31, 2],
+                    vec![sym("ret")]
+                ],
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        2,
+                        7,
+                        vec![
+                            sym("imap"),
+                            vec![sym("fn"), fname],
+                            vec![-1, -1, vec![sym("pro")], 1, 8],
+                            vec![0, 0, sym("main"), 8, 9],
+                            vec![0, 1, sym("main"), 9, 9],
+                            vec![0, 2, sym("main"), 9, 10],
+                            vec![1, 0, sym("main"), 10, 13],
+                            vec![1, 1, sym("main"), 13, 13],
+                            vec![1, 2, sym("main"), 13, 14],
+                            vec![1, 3, sym("main"), 14, 14],
+                            vec![1, 4, sym("main"), 14, 15],
+                            vec![2, 0, sym("main"), 15, 17],
+                            vec![2, 1, sym("main"), 17, 23],
+                            vec![2, 2, sym("main"), 23, 28]
+                        ],
+                        vec![
+                            sym("def"),
+                            vec!["k", vec![vec![sym("main"), -2, 0]], "x3"],
+                            vec!["bv", vec![vec![sym("main"), 8, 0]], "x2"],
+                            vec!["b", vec![vec![sym("main"), -1, 0]], "=bv"],
+                            vec![(if al_truthy(&(good_p)) { "sum" } else { "sh" }), vec![vec![sym("main"), 11, 0]], "x16"],
+                            vec!["k2", vec![vec![sym("main"), 13, 0]], "x3"],
+                            vec!["fv", vec![vec![sym("main"), 16, 0]], "x1"],
+                            vec!["r", vec![vec![sym("main"), 19, 0]], "x0"]
+                        ],
+                        vec![sym("use")],
+                        vec![sym("calls"), vec![19, vec![sym("air"), 2, 1, sym("main")], 1]],
+                        vec![sym("site"), 19, vec![sym("plan"), vec!["x1", sym("val"), -24]]]
+                    ],
+                    vec![sym("air-fn"), fname],
+                    vec![
+                        sym("tier2-v1"),
+                        vec![sym("sig"), vec![sym("params"), sym("i64")], vec![sym("rets"), sym("val")], sym("legacy")],
+                        vec![sym("layout"), vec![0, sym("i64"), sym("gpr"), 0]],
+                        0,
+                        0,
+                        vec![sym("entry-copy"), 0, 0],
+                        vec![sym("calls")]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Positive fixtures for CSE-shared `l.select` constant chains, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion.
+// local
+fn xav_a64_csp_pos_lsel_ovf_cases() -> Vec<Val> {
+    vec![
+        vec!["a64-csp-pos-lsel-cse-const-chain", None, xav_a64_csp_lsel_cse_dump("xfn_lcse_p1", sym("ok"))],
+        vec!["a64-csp-pos-ovf-br-dup-anchor", None, xav_a64_csp_ovf_dup_dump("xfn_ovfd_p1", sym("ok"))],
+        vec!["a64-csp-pos-fused-spill-tag0-gc-slot", None, xav_a64_csp_fused_spill_dump("xfn_fsp_p1", true)]
+    ]
+}
+
+/// Negative fixtures sealing CSE-shared `l.select` constants, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion.
+// local
+fn xav_a64_csp_neg_lsel_ovf_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-csp-neg-lsel-cse-wrong-const",
+            None,
+            xav_a64_csp_lsel_cse_dump("xfn_lcse_n1", sym("wrong-const")),
+            "x0 read after a call clobbered it"
+        ],
+        vec![
+            "a64-csp-neg-lsel-cse-wrong-outer-op",
+            None,
+            xav_a64_csp_lsel_cse_dump("xfn_lcse_n2", sym("wrong-outer")),
+            "x0 read after a call clobbered it"
+        ],
+        vec![
+            "a64-csp-neg-non-ovf-term-dup-anchor",
+            None,
+            xav_a64_csp_ovf_dup_dump("xfn_ovfd_n1", sym("non-ovf")),
+            "duplicate def anchor of m lies outside the duplicates of its AIR instruction"
+        ],
+        vec![
+            "a64-csp-neg-unfused-ovf-term-dup-anchor",
+            None,
+            xav_a64_csp_ovf_dup_dump("xfn_ovfd_n2", sym("unfused")),
+            "duplicate def anchor of m lies outside the duplicates of its AIR instruction"
+        ],
+        vec![
+            "a64-csp-neg-fused-spill-wrong-anchor",
+            None,
+            xav_a64_csp_fused_spill_dump("xfn_fsp_n1", None),
+            "stur-x stores the raw i64 value sh into a GC slot"
+        ]
+    ]
+}
+
 /// Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 /// Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
 pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: Val) -> Vec<Val> {
     let rt_b = xav_make_rt_tables_opts(true);
-    let negs = xav_a64_acr_neg(xav_pol_acr_internal(), append(xav_a64_neg_priv_cases(), append(xav_a64_neg_frame_cases(), append(xav_a64_neg_policy_cases(), append(xav_a64_neg_hardening_cases(), append(xav_a64_neg_round2_cases(), append(xav_a64_neg_b4_cases_a(), append(xav_a64_neg_b4_cases_b(), append(xav_a64_neg_w6_a7_cases_a(), append(xav_a64_neg_w6_a7_cases_b(), append(xav_a64_neg_w6_a6_cases(), append(xav_a64_neg_w6_b_cases(), append(xav_a64_neg_w6_catch_cases(), append(xav_a64_neg_w6_review_cases(), append(xav_a64_neg_vec_cases(), append(xav_a64_neg_w7_fuel_cases(), append(xav_a64_neg_w7_env_cases(), append(xav_a64_neg_w8_cases(), append(xav_a64_neg_w8r2_cases(), append(xav_a64_neg_w87_cases(), append(
-        xav_a64_neg_r85b_cases(),
+    let negs = xav_a64_acr_neg(xav_pol_acr_internal(), append(xav_a64_neg_priv_cases(), append(xav_a64_neg_frame_cases(), append(xav_a64_neg_policy_cases(), append(xav_a64_neg_hardening_cases(), append(xav_a64_neg_round2_cases(), append(xav_a64_neg_b4_cases_a(), append(xav_a64_neg_b4_cases_b(), append(xav_a64_neg_w6_a7_cases_a(), append(xav_a64_neg_w6_a7_cases_b(), append(xav_a64_neg_w6_a6_cases(), append(xav_a64_neg_w6_b_cases(), append(xav_a64_neg_w6_catch_cases(), append(xav_a64_neg_w6_review_cases(), append(xav_a64_neg_vec_cases(), append(xav_a64_neg_w7_fuel_cases(), append(xav_a64_neg_w7_env_cases(), append(xav_a64_neg_w8_cases(), append(xav_a64_neg_w8r2_cases(), append(xav_a64_neg_w87_cases(), append(xav_a64_neg_r85b_cases(), append(xav_a64_neg_w93_entry_cases(), append(
+        xav_a64_neg_w93_alloc_cases(),
         append(
-            xav_a64_neg_w93_entry_cases(),
+            xav_a64_isr_x9_neg_cases(),
             append(
-                xav_a64_neg_w93_alloc_cases(),
+                xav_a64_neg_frame_link_cases(),
                 append(
-                    xav_a64_isr_x9_neg_cases(),
+                    xav_a64_neg_tc_link_cases(),
                     append(
-                        xav_a64_neg_frame_link_cases(),
+                        xav_a64_neg_r141c_cases(),
                         append(
-                            xav_a64_neg_tc_link_cases(),
+                            xav_a64_neg_vscr_cases(),
                             append(
-                                xav_a64_neg_r141c_cases(),
+                                xav_a64_neg_r159_cases(),
                                 append(
-                                    xav_a64_neg_vscr_cases(),
+                                    xav_a64_neg_r159_cases_b(),
                                     append(
-                                        xav_a64_neg_r159_cases(),
+                                        xav_a64_neg_r159b_cases(),
                                         append(
-                                            xav_a64_neg_r159_cases_b(),
+                                            xav_a64_neg_r159b_cases_b(),
                                             append(
-                                                xav_a64_neg_r159b_cases(),
+                                                xav_a64_neg_r159c_cases(),
                                                 append(
-                                                    xav_a64_neg_r159b_cases_b(),
+                                                    xav_a64_neg_r159c_cases_b(),
                                                     append(
-                                                        xav_a64_neg_r159c_cases(),
+                                                        xav_a64_neg_r181b_cases(),
                                                         append(
-                                                            xav_a64_neg_r159c_cases_b(),
+                                                            xav_a64_w2_d4a_neg_cases(),
                                                             append(
-                                                                xav_a64_neg_r181b_cases(),
+                                                                xav_a64_neg_r191_staged_cases(),
                                                                 append(
-                                                                    xav_a64_w2_d4a_neg_cases(),
+                                                                    xav_a64_neg_r191_unwritten_cases(),
                                                                     append(
-                                                                        xav_a64_neg_r191_staged_cases(),
+                                                                        xav_a64_neg_r191b_cd_cases(),
                                                                         append(
-                                                                            xav_a64_neg_r191_unwritten_cases(),
+                                                                            xav_a64_neg_r191c_cases_a(),
                                                                             append(
-                                                                                xav_a64_neg_r191b_cd_cases(),
+                                                                                xav_a64_neg_r191c_cases_b(),
                                                                                 append(
-                                                                                    xav_a64_neg_r191c_cases_a(),
+                                                                                    xav_a64_neg_r191d_cases_a(),
                                                                                     append(
-                                                                                        xav_a64_neg_r191c_cases_b(),
+                                                                                        xav_a64_neg_r191d_cases_b(),
                                                                                         append(
-                                                                                            xav_a64_neg_r191d_cases_a(),
+                                                                                            xav_a64_neg_r191e_cases_a(),
                                                                                             append(
-                                                                                                xav_a64_neg_r191d_cases_b(),
+                                                                                                xav_a64_neg_r191e_cases_b(),
                                                                                                 append(
-                                                                                                    xav_a64_neg_r191e_cases_a(),
+                                                                                                    xav_a64_neg_r191f_cases_a(),
                                                                                                     append(
-                                                                                                        xav_a64_neg_r191e_cases_b(),
+                                                                                                        xav_a64_neg_r191f_cases_b(),
                                                                                                         append(
-                                                                                                            xav_a64_neg_r191f_cases_a(),
+                                                                                                            xav_a64_neg_r191g_cases_a(),
                                                                                                             append(
-                                                                                                                xav_a64_neg_r191f_cases_b(),
+                                                                                                                xav_a64_neg_r191g_cases_b(),
                                                                                                                 append(
-                                                                                                                    xav_a64_neg_r191g_cases_a(),
+                                                                                                                    xav_a64_neg_r191h_cases_a(),
                                                                                                                     append(
-                                                                                                                        xav_a64_neg_r191g_cases_b(),
+                                                                                                                        xav_a64_neg_r191h_cases_b(),
                                                                                                                         append(
-                                                                                                                            xav_a64_neg_r191h_cases_a(),
+                                                                                                                            xav_a64_neg_r191h_cases_c(),
                                                                                                                             append(
-                                                                                                                                xav_a64_neg_r191h_cases_b(),
+                                                                                                                                xav_a64_neg_r191i_cases(),
                                                                                                                                 append(
-                                                                                                                                    xav_a64_neg_r191h_cases_c(),
+                                                                                                                                    xav_a64_neg_m8_interproc_cases(),
                                                                                                                                     append(
-                                                                                                                                        xav_a64_neg_r191i_cases(),
+                                                                                                                                        xav_a64_neg_r1074_cases(),
                                                                                                                                         append(
-                                                                                                                                            xav_a64_neg_m8_interproc_cases(),
-                                                                                                                                            append(xav_a64_neg_r1074_cases(), append(xav_a64_neg_gfp_guard_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                            xav_a64_neg_gfp_guard_cases(),
+                                                                                                                                            append(xav_a64_csp_neg_lsel_ovf_cases(), xav_a64_neg_csp_cases())
                                                                                                                                         )
                                                                                                                                     )
                                                                                                                                 )
@@ -8129,7 +8624,7 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                 )
             )
         )
-    )))))))))))))))))))));
+    )))))))))))))))))))))));
     let poss = xav_a64_acr_pos(
         xav_pol_acr_public(),
         append(
@@ -8176,7 +8671,13 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                                             xav_a64_r191g_pos_cases(),
                                                                                             append(
                                                                                                 xav_a64_r191h_pos_cases(),
-                                                                                                append(xav_a64_pos_r1074_cases(), append(xav_a64_pos_gfp_guard_cases(), xav_a64_csp_pos_cases()))
+                                                                                                append(
+                                                                                                    xav_a64_pos_r1074_cases(),
+                                                                                                    append(
+                                                                                                        xav_a64_pos_gfp_guard_cases(),
+                                                                                                        append(xav_a64_csp_pos_lsel_ovf_cases(), xav_a64_csp_pos_cases())
+                                                                                                    )
+                                                                                                )
                                                                                             )
                                                                                         )
                                                                                     )

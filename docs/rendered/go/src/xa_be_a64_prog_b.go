@@ -2204,6 +2204,7 @@ func xaBeA64EncTextXaoTbzFar(isNz any, rt any, bit any, sym any, pos any, tbl an
 }
 
 // Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
 func xaBeA64EncTextXaoLoop(forms any, pos any, tbl any, chs any, defs any, rels any) any {
 	if (forms == nil) {
 		return []any{pos, reverse(chs), reverse(defs), reverse(rels)}
@@ -2218,9 +2219,41 @@ func xaBeA64EncTextXaoLoop(forms any, pos any, tbl any, chs any, defs any, rels 
 				pos,
 				tbl,
 				chs,
-				func() any { if stringp(nm) { return alCons(alCons(nm, pos), defs) }; return defs }(),
+				func() any {
+					if stringp(nm) {
+						info := alGet(tbl, nm)
+						return alCons(alCons(nm, func() any { if pairp(info) { return alHead(info) }; return pos }()), defs)
+					} else {
+						return defs
+					}
+				}(),
 				rels,
 			)
+		} else if (alEq(op, alSym("align8")) || alEq(op, alSym("align16")) || alEq(op, alSym("align32"))) {
+			pad := xaBeA64AlignPad(
+				pos,
+				func() any {
+					if alEq(op, alSym("align32")) {
+						return 32
+					} else if alEq(op, alSym("align16")) {
+						return 16
+					} else {
+						return 8
+					}
+				}(),
+			)
+			if (!((pad & 3) == 0)) {
+				panic(alCat("Unaligned AArch64 XAO1 code alignment pad: ", alStr(pad)))
+			} else {
+				return xaBeA64EncTextXaoLoop(
+					rem,
+					alWrap((pos + pad)),
+					tbl,
+					xaBeA64PushNopsEnc(alShr(pad, 2), chs),
+					defs,
+					rels,
+				)
+			}
 		} else if (alEq(op, alSym("bl")) && (!(alHas(tbl, nth(1, ins))))) {
 			return xaBeA64EncTextXaoLoop(
 				rem,
@@ -3181,11 +3214,11 @@ func xaBeA64TrampShCatchO2(acc any) any {
 // Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path).
 func xaBeA64TrampSharedHelpersO2(libP any, tgtDesc any, lseP any) any {
 	specs := xaBeA64TrampTcSpecs()
-	a0 := xaBeA64TrampRestTcX9(specs, []any{[]any{alSym("lbl"), "__xa_a64_tramp_tc_rest"}})
-	a1 := xaBeA64TrampShEntryO2(specs, libP, tgtDesc, lseP, a0)
-	a2 := xaBeA64TrampShExitO2(libP, lseP, a1)
-	a3 := xaBeA64TrampShCatchO2(a2)
-	return reverse(a3)
+	__th_1 := xaBeA64TrampRestTcX9(specs, []any{[]any{alSym("lbl"), "__xa_a64_tramp_tc_rest"}})
+	__th_2 := xaBeA64TrampShEntryO2(specs, libP, tgtDesc, lseP, __th_1)
+	__th_3 := xaBeA64TrampShExitO2(libP, lseP, __th_2)
+	__th_4 := xaBeA64TrampShCatchO2(__th_3)
+	return reverse(__th_4)
 }
 
 // Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.

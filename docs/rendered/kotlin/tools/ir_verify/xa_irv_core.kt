@@ -1653,7 +1653,6 @@ fun xavRtStrictNoallocSet(): XaiStrSet {
             "rt_b_length",
             "rt_b_char_code",
             "rt_b_char_code_at",
-            "rt_b_string_ref",
             "rt_b_eq",
             "rt_b_equal",
             "rt_equal_bool",
@@ -1963,7 +1962,6 @@ fun xavRtXmmPreserveSet(): XaiStrSet {
             "rt_b_u8_vec_sum",
             "rt_b_char_code",
             "rt_b_char_code_at",
-            "rt_b_string_ref",
             "rt_b_slice_ref",
             "rt_b_symbol_to_string",
             "rt_b_bytes_byte",
@@ -2017,21 +2015,22 @@ fun xavRtXmmPreserveSet(): XaiStrSet {
 // fails closed to 65535.
 fun xavRtXmmPartialMap(): XaiStrIntMap {
     val __th_1 = emptyMap()
-    val __th_2 = xavBuildMaskMapLoop(
+    val __th_2 = xavBuildMaskMapLoop(listOf("rt_b_string_ref"), 1L, __th_1)
+    val __th_3 = xavBuildMaskMapLoop(
         listOf("rt_cmp", "rt_cmp_i", "rt_b_lt", "rt_b_gt", "rt_b_le", "rt_b_ge", "rt_b_num_eq"),
         3L,
-        __th_1
+        __th_2
     )
-    val __th_3 = xavBuildMaskMapLoop(
+    val __th_4 = xavBuildMaskMapLoop(
         listOf(
             "rt_b_f64_i64", "rt_b_f64_sqrt", "rt_b_f64_to_int", "rt_b_f64_to_str",
             "rt_b_f64_vec_from_list", "rt_b_print", "rt_b_print_err", "rt_b_at",
             "rt_b_format_sexp"
         ),
         15L,
-        __th_2
+        __th_3
     )
-    val __th_4 = xavBuildMaskMapLoop(
+    val __th_5 = xavBuildMaskMapLoop(
         listOf(
             "rt_b_f64", "rt_b_f64_add", "rt_b_f64_sub", "rt_b_f64_mul", "rt_b_f64_div",
             "rt_b_f64_floor", "rt_b_f64_ceil", "rt_b_f64_trunc", "rt_b_f64_eq",
@@ -2039,12 +2038,12 @@ fun xavRtXmmPartialMap(): XaiStrIntMap {
             "rt_fbip_f64_vec_set"
         ),
         32783L,
-        __th_3
+        __th_4
     )
     return xavBuildMaskMapLoop(
         listOf("rt_b_sha256", "rt_b_hmac_sha256", "rt_b_node_connect"),
         32767L,
-        __th_4
+        __th_5
     )
 }
 

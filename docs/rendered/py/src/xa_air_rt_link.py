@@ -901,7 +901,7 @@ def xa_air_rt_qval_push_map(ks, m, slot, stk):
 
 # Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
 # 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
-# 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+# 8=wide-vec (`rt_w2p_alloc_vec_nil`, `rt_rem_slot`), 16=cons (`rt_b_cons`).
 # local
 def xa_air_rt_scan_qval_loop(stk, flags):
     if (stk is None):
@@ -961,7 +961,11 @@ def xa_air_rt_qflags_to_roots(flags, f64_p, acc):
     )
     a1 = (cons("rt_cstr_to_num", a0) if (not al_num_eq((flags & 2), 0)) else a0)
     a2 = (cons("rt_b_map_from_pairs", a1) if (not al_num_eq((flags & 4), 0)) else a1)
-    a3 = (cons("rt_w2p_alloc_vec_nil", a2) if (not al_num_eq((flags & 8), 0)) else a2)
+    a3 = (
+        cons("rt_w2p_alloc_vec_nil", cons("rt_rem_slot", a2))
+        if (not al_num_eq((flags & 8), 0))
+        else a2
+    )
     a4 = (cons("rt_b_vec", a3) if (not al_num_eq((flags & 64), 0)) else a3)
     a5 = (cons("rt_intern_buf", a4) if (not al_num_eq((flags & 128), 0)) else a4)
     if (not al_num_eq((flags & 16), 0)):

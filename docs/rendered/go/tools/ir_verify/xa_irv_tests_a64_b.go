@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 63 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 68 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -8749,6 +8749,561 @@ func xavA64GfpRunReal(comp string, td string, rtA []any) any {
 	}
 }
 
+// Build an A-CSP dump exercising chained `l.select` with CSE-shared `h.const t`/`h.const nil` registers (`mode`: `'ok`,
+// `'wrong-const`, or `'wrong-outer`).
+// local
+func xavA64CspLselCseDump(fname string, mode AlSym) []any {
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"a64-lsel-cse",
+		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("x"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("x"), alSym("i64")}},
+					[]any{alSym("="), []any{alSym("vt1"), alSym("val")}, []any{alSym("h.const"), true}},
+					[]any{alSym("="), []any{alSym("vn1"), alSym("val")}, []any{alSym("h.const"), nil}},
+					[]any{
+						alSym("="),
+						[]any{alSym("vz"), alSym("val")},
+						[]any{alSym("h.const"), []any{alSym("i"), 0}},
+					},
+					[]any{alSym("="), []any{alSym("vt2"), alSym("val")}, []any{alSym("h.const"), true}},
+					[]any{alSym("="), []any{alSym("vn2"), alSym("val")}, []any{alSym("h.const"), nil}},
+					[]any{
+						alSym("="),
+						[]any{alSym("c1"), alSym("b1")},
+						[]any{alSym("l.eq"), alSym("x"), []any{alSym("i"), 8}},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("s1"), alSym("val")},
+						[]any{alSym("l.select"), alSym("c1"), alSym("vt1"), alSym("vn2")},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("c2"), alSym("b1")},
+						[]any{alSym("l.eq"), alSym("x"), []any{alSym("i"), 16}},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("s2"), alSym("val")},
+						[]any{alSym("l.select"), alSym("c2"), alSym("vt2"), alSym("vn2")},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("c3"), alSym("b1")},
+						[]any{alSym("l.eq"), alSym("x"), []any{alSym("i"), 24}},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("s3"), alSym("val")},
+						[]any{alSym("l.select"), alSym("c3"), alSym("s1"), alSym("s2")},
+					},
+					[]any{alSym("ret"), alSym("s3")},
+				},
+			},
+		},
+		[]any{
+			[]any{
+				fname,
+				0,
+				0,
+				nil,
+				[]any{
+					[]any{alSym("lbl"), fname},
+					[]any{alSym("adr-ldr-x"), 2, "rt_val_t"},
+					[]any{alSym("movz"), 4, 7, 0},
+					[]any{alSym("movz"), 5, 0, 0},
+					[]any{alSym("cmp-i"), 1, 8},
+					func() any { if alEq(mode, alSym("wrong-const")) { return []any{alSym("csel"), 0, 2, 5, "eq"} }; return []any{alSym("csel"), 0, 2, 4, "eq"} }(),
+					[]any{alSym("cmp-i"), 1, 16},
+					func() any { if alEq(mode, alSym("wrong-const")) { return []any{alSym("csel"), 3, 2, 5, "eq"} }; return []any{alSym("csel"), 3, 2, 4, "eq"} }(),
+					[]any{alSym("cmp-i"), 1, 24},
+					func() any { if alEq(mode, alSym("wrong-outer")) { return []any{alSym("csel"), 0, 0, 2, "eq"} }; return []any{alSym("csel"), 0, 0, 3, "eq"} }(),
+					[]any{alSym("cmp-i"), 0, 7},
+					[]any{alSym("ret")},
+				},
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						0,
+						-1,
+						[]any{
+							alSym("imap"),
+							[]any{alSym("fn"), fname},
+							[]any{0, 0, alSym("main"), 1, 2},
+							[]any{0, 1, alSym("main"), 2, 3},
+							[]any{0, 2, alSym("main"), 3, 4},
+							[]any{0, 3, alSym("main"), 4, 4},
+							[]any{0, 4, alSym("main"), 4, 4},
+							[]any{0, 5, alSym("main"), 4, 5},
+							[]any{0, 6, alSym("main"), 5, 6},
+							[]any{0, 7, alSym("main"), 6, 7},
+							[]any{0, 8, alSym("main"), 7, 8},
+							[]any{0, 9, alSym("main"), 8, 9},
+							[]any{0, 10, alSym("main"), 9, 10},
+							[]any{0, 11, alSym("main"), 10, 12},
+						},
+						[]any{
+							alSym("def"),
+							[]any{"vt1", []any{[]any{alSym("main"), 1, 0}}, "x2"},
+							[]any{"vn1", []any{[]any{alSym("main"), 2, 0}}, "x4"},
+							[]any{"vz", []any{[]any{alSym("main"), 3, 0}}, "x5"},
+							[]any{"s1", []any{[]any{alSym("main"), 5, 0}}, "x0"},
+							[]any{"s2", []any{[]any{alSym("main"), 7, 0}}, "x3"},
+							[]any{"s3", []any{[]any{alSym("main"), 9, 0}}, "x0"},
+						},
+						[]any{alSym("use")},
+						[]any{alSym("calls")},
+					},
+					[]any{alSym("air-fn"), fname},
+					[]any{
+						alSym("tier2-v1"),
+						[]any{
+							alSym("sig"),
+							[]any{alSym("params"), alSym("val"), alSym("i64")},
+							[]any{alSym("rets"), alSym("val")},
+							alSym("legacy"),
+						},
+						[]any{
+							alSym("layout"),
+							[]any{0, alSym("val"), alSym("gpr"), 0},
+							[]any{1, alSym("i64"), alSym("gpr"), 1},
+						},
+						0,
+						0,
+						[]any{alSym("entry-copy"), 0, 0},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Build an A-CSP dump exercising a `dup` anchor on a fused `l.mul.ovf`+`br` terminator (`mode`: `'ok`, `'non-ovf`,
+// or `'unfused`).
+// local
+func xavA64CspOvfDupDump(fname string, mode AlSym) []any {
+	airOp := func() any { if alEq(mode, alSym("non-ovf")) { return alSym("l.add") }; return alSym("l.mul.ovf") }()
+	unf := alEq(mode, alSym("unfused"))
+	s0 := func() any { if alEq(mode, alSym("unfused")) { return 15 }; return 12 }()
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"a64-ovf-dup",
+		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("x"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("x"), alSym("i64")}},
+					func() any {
+						if alEq(mode, alSym("non-ovf")) {
+							return []any{
+								alSym("="),
+								[]any{alSym("m"), alSym("i64")},
+								[]any{alSym("l.add"), alSym("x"), []any{alSym("i"), 8}},
+							}
+						} else {
+							return []any{
+								alSym("="),
+								[]any{[]any{alSym("m"), alSym("i64")}, []any{alSym("ov"), alSym("b1")}},
+								[]any{airOp, alSym("x"), []any{alSym("i"), 8}},
+							}
+						}
+					}(),
+					func() any { if alEq(mode, alSym("non-ovf")) { return []any{alSym("jump"), alSym("b2")} }; return []any{alSym("br"), alSym("ov"), alSym("b1"), alSym("b2")} }(),
+				},
+				[]any{
+					alSym("block"),
+					alSym("b1"),
+					nil,
+					[]any{alSym("attrs"), alSym("cold")},
+					[]any{alSym("ret"), alSym("a")},
+				},
+				[]any{
+					alSym("block"),
+					alSym("b2"),
+					nil,
+					[]any{alSym("attrs"), alSym("cold")},
+					[]any{
+						alSym("="),
+						[]any{alSym("r"), alSym("val")},
+						[]any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("a"), alSym("a")},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("sh"), alSym("i64")},
+						[]any{alSym("l.sub"), alSym("m"), []any{alSym("i"), 8}},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("fv"), alSym("val")},
+						[]any{alSym("l.fix.word"), alSym("sh")},
+						[]any{alSym("attr"), alSym("tag0"), true},
+					},
+					[]any{alSym("ret"), alSym("fv")},
+				},
+			},
+		},
+		[]any{
+			[]any{
+				fname,
+				2,
+				48,
+				true,
+				[]any{
+					[]any{alSym("lbl"), fname},
+					[]any{alSym("ubfm"), 16, 1, 61, 60},
+					[]any{alSym("cmp-r-asr"), 1, 16, 3},
+					[]any{alSym("mov-rr"), 8, 16},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 48},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("b"), ".Lb2"},
+					[]any{alSym("lbl"), ".Lm"},
+					[]any{alSym("ubfm"), 16, 1, 61, 60},
+					[]any{alSym("cmp-r-asr"), 1, 16, 3},
+					[]any{alSym("mov-rr"), 8, 16},
+					[]any{alSym("bcond"), "ne", ".Lb1"},
+					[]any{alSym("lbl"), ".Lb2"},
+					[]any{alSym("stur-x"), 8, 29, -32},
+					[]any{alSym("stur-x"), 0, 29, -24},
+					[]any{alSym("mov-rr"), 1, 0},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 8, 29, -32},
+					[]any{alSym("ldur-x"), 0, 29, -24},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("sub-i"), 0, 8, 8},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+					[]any{alSym("lbl"), ".Lb1"},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						2,
+						10,
+						append(
+							[]any{alSym("imap"), []any{alSym("fn"), fname}},
+							func() any { if alTruthy(unf) { return []any{[]any{0, 0, []any{alSym("dup"), 1}, 1, 3}, []any{0, 1, []any{alSym("dup"), 1}, 3, 4}} }; return []any{[]any{0, 1, []any{alSym("dup"), 1}, 1, 4}} }(),
+							[]any{
+								[]any{-1, -1, []any{alSym("pro")}, 4, 12},
+								[]any{0, 0, alSym("main"), 12, s0},
+								[]any{0, 1, alSym("main"), s0, 17},
+								[]any{2, 0, alSym("main"), 17, 26},
+								[]any{2, 1, alSym("main"), 26, 27},
+								[]any{2, 2, alSym("main"), 27, 27},
+								[]any{2, 3, alSym("main"), 27, 31},
+								[]any{1, 0, alSym("main"), 31, 36},
+							},
+						),
+						[]any{
+							alSym("def"),
+							[]any{
+								"m",
+								[]any{
+									[]any{alSym("dup"), 3, 0, "x8"},
+									[]any{alSym("main"), func() any { if alTruthy(unf) { return 13 }; return 15 }(), 0},
+								},
+								func() any { if alTruthy(unf) { return "x16" }; return "x8" }(),
+							},
+							[]any{"r", []any{[]any{alSym("main"), 21, 0}}, "x0"},
+							[]any{"sh", []any{[]any{alSym("main"), 26, 0}}, "x0"},
+							[]any{"fv", []any{[]any{alSym("main"), -1, 0}}, "=sh"},
+						},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{21, []any{alSym("air"), 2, 0, alSym("main")}, 1}},
+						[]any{
+							alSym("site"),
+							21,
+							[]any{alSym("plan"), []any{"x0", alSym("val"), -24}, []any{"x8", alSym("raw"), -32}},
+						},
+					},
+					[]any{alSym("air-fn"), fname},
+					[]any{
+						alSym("tier2-v1"),
+						[]any{
+							alSym("sig"),
+							[]any{alSym("params"), alSym("val"), alSym("i64")},
+							[]any{alSym("rets"), alSym("val")},
+							alSym("legacy"),
+						},
+						[]any{
+							alSym("layout"),
+							[]any{0, alSym("val"), alSym("gpr"), 0},
+							[]any{1, alSym("i64"), alSym("gpr"), 1},
+						},
+						0,
+						0,
+						[]any{alSym("entry-copy"), 0, 0},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Build an A-CSP dump for fused `l.shl`+`l.add` spilling its result to a raw slot before `l.fix.word (attr tag0 t)`
+// spills it into a GC slot across a cold call (`good-p` anchors `sum`; `nil` mis-anchors the fused shift `sh`).
+// local
+func xavA64CspFusedSpillDump(fname string, goodP bool) []any {
+	return []any{
+		alSym("xa-air-a64-mir-dump-v2"),
+		"a64-fused-spill",
+		nil,
+		[]any{
+			alSym("air-module"),
+			alSym("m"),
+			[]any{
+				alSym("func"),
+				alSym(fname),
+				[]any{[]any{alSym("x"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs")},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("x"), alSym("i64")}},
+					[]any{
+						alSym("="),
+						[]any{alSym("bv"), alSym("val")},
+						[]any{alSym("h.const"), []any{alSym("i"), 2}},
+					},
+					[]any{alSym("="), []any{alSym("b"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("bv")}},
+					[]any{alSym("jump"), alSym("b0"), []any{alSym("i"), 0}},
+				},
+				[]any{
+					alSym("block"),
+					alSym("b0"),
+					[]any{[]any{alSym("k"), alSym("i64")}},
+					[]any{
+						alSym("="),
+						[]any{alSym("sh"), alSym("i64")},
+						[]any{alSym("l.shl"), alSym("k"), []any{alSym("i"), 2}},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("sum"), alSym("i64")},
+						[]any{alSym("l.add"), alSym("b"), alSym("sh")},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("k2"), alSym("i64")},
+						[]any{alSym("l.add"), alSym("k"), []any{alSym("i"), 8}},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("done"), alSym("b1")},
+						[]any{alSym("l.eq"), alSym("x"), []any{alSym("i"), 0}},
+					},
+					[]any{alSym("br"), alSym("done"), alSym("b1"), []any{alSym("b0"), alSym("k2")}},
+				},
+				[]any{
+					alSym("block"),
+					alSym("b1"),
+					nil,
+					[]any{alSym("attrs"), alSym("cold")},
+					[]any{
+						alSym("="),
+						[]any{alSym("fv"), alSym("val")},
+						[]any{alSym("l.fix.word"), alSym("sum")},
+						[]any{alSym("attr"), alSym("tag0"), true},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("r"), alSym("val")},
+						[]any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_b_cons")}, alSym("fv"), alSym("fv")},
+					},
+					[]any{alSym("ret"), alSym("fv")},
+				},
+			},
+		},
+		[]any{
+			[]any{
+				fname,
+				2,
+				48,
+				true,
+				[]any{
+					[]any{alSym("lbl"), fname},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("sub-i"), 31, 31, 48},
+					[]any{alSym("movz"), 16, 2, 0},
+					[]any{alSym("stp-off"), 19, 16, 29, -2},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("movz"), 2, 16, 0},
+					[]any{alSym("movz"), 3, 0, 0},
+					[]any{alSym("lbl"), ".Lb0"},
+					[]any{alSym("add-r-lsl"), 16, 2, 3, 2},
+					[]any{alSym("stur-x"), 16, 29, -32},
+					[]any{alSym("add-i"), 3, 3, 8},
+					[]any{alSym("cbnz"), 0, ".Lb0"},
+					[]any{alSym("lbl"), ".Lb1"},
+					[]any{alSym("ldur-x"), 1, 29, -32},
+					[]any{alSym("stur-x"), 1, 29, -24},
+					[]any{alSym("mov-rr"), 0, 1},
+					[]any{alSym("bl"), "rt_b_cons"},
+					[]any{alSym("ldur-x"), 1, 29, -24},
+					[]any{alSym("movz"), 16, 7, 0},
+					[]any{alSym("stur-x"), 16, 29, -24},
+					[]any{alSym("mov-rr"), 0, 1},
+					[]any{alSym("ldur-x"), 19, 29, -16},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+				nil,
+				[]any{
+					alSym("ev"),
+					1,
+					[]any{
+						alSym("csp-v1"),
+						2,
+						7,
+						[]any{
+							alSym("imap"),
+							[]any{alSym("fn"), fname},
+							[]any{-1, -1, []any{alSym("pro")}, 1, 8},
+							[]any{0, 0, alSym("main"), 8, 9},
+							[]any{0, 1, alSym("main"), 9, 9},
+							[]any{0, 2, alSym("main"), 9, 10},
+							[]any{1, 0, alSym("main"), 10, 13},
+							[]any{1, 1, alSym("main"), 13, 13},
+							[]any{1, 2, alSym("main"), 13, 14},
+							[]any{1, 3, alSym("main"), 14, 14},
+							[]any{1, 4, alSym("main"), 14, 15},
+							[]any{2, 0, alSym("main"), 15, 17},
+							[]any{2, 1, alSym("main"), 17, 23},
+							[]any{2, 2, alSym("main"), 23, 28},
+						},
+						[]any{
+							alSym("def"),
+							[]any{"k", []any{[]any{alSym("main"), -2, 0}}, "x3"},
+							[]any{"bv", []any{[]any{alSym("main"), 8, 0}}, "x2"},
+							[]any{"b", []any{[]any{alSym("main"), -1, 0}}, "=bv"},
+							[]any{
+								func() any { if alTruthy(goodP) { return "sum" }; return "sh" }(),
+								[]any{[]any{alSym("main"), 11, 0}},
+								"x16",
+							},
+							[]any{"k2", []any{[]any{alSym("main"), 13, 0}}, "x3"},
+							[]any{"fv", []any{[]any{alSym("main"), 16, 0}}, "x1"},
+							[]any{"r", []any{[]any{alSym("main"), 19, 0}}, "x0"},
+						},
+						[]any{alSym("use")},
+						[]any{alSym("calls"), []any{19, []any{alSym("air"), 2, 1, alSym("main")}, 1}},
+						[]any{alSym("site"), 19, []any{alSym("plan"), []any{"x1", alSym("val"), -24}}},
+					},
+					[]any{alSym("air-fn"), fname},
+					[]any{
+						alSym("tier2-v1"),
+						[]any{
+							alSym("sig"),
+							[]any{alSym("params"), alSym("i64")},
+							[]any{alSym("rets"), alSym("val")},
+							alSym("legacy"),
+						},
+						[]any{alSym("layout"), []any{0, alSym("i64"), alSym("gpr"), 0}},
+						0,
+						0,
+						[]any{alSym("entry-copy"), 0, 0},
+						[]any{alSym("calls")},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Positive fixtures for CSE-shared `l.select` constant chains, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion.
+// local
+func xavA64CspPosLselOvfCases() []any {
+	return []any{
+		[]any{"a64-csp-pos-lsel-cse-const-chain", nil, xavA64CspLselCseDump("xfn_lcse_p1", alSym("ok"))},
+		[]any{"a64-csp-pos-ovf-br-dup-anchor", nil, xavA64CspOvfDupDump("xfn_ovfd_p1", alSym("ok"))},
+		[]any{"a64-csp-pos-fused-spill-tag0-gc-slot", nil, xavA64CspFusedSpillDump("xfn_fsp_p1", true)},
+	}
+}
+
+// Negative fixtures sealing CSE-shared `l.select` constants, fused `l.*.ovf`+`br` dup anchors, and spilled 2-op fusion.
+// local
+func xavA64CspNegLselOvfCases() []any {
+	return []any{
+		[]any{
+			"a64-csp-neg-lsel-cse-wrong-const",
+			nil,
+			xavA64CspLselCseDump("xfn_lcse_n1", alSym("wrong-const")),
+			"x0 read after a call clobbered it",
+		},
+		[]any{
+			"a64-csp-neg-lsel-cse-wrong-outer-op",
+			nil,
+			xavA64CspLselCseDump("xfn_lcse_n2", alSym("wrong-outer")),
+			"x0 read after a call clobbered it",
+		},
+		[]any{
+			"a64-csp-neg-non-ovf-term-dup-anchor",
+			nil,
+			xavA64CspOvfDupDump("xfn_ovfd_n1", alSym("non-ovf")),
+			"duplicate def anchor of m lies outside the duplicates of its AIR instruction",
+		},
+		[]any{
+			"a64-csp-neg-unfused-ovf-term-dup-anchor",
+			nil,
+			xavA64CspOvfDupDump("xfn_ovfd_n2", alSym("unfused")),
+			"duplicate def anchor of m lies outside the duplicates of its AIR instruction",
+		},
+		[]any{
+			"a64-csp-neg-fused-spill-wrong-anchor",
+			nil,
+			xavA64CspFusedSpillDump("xfn_fsp_n1", nil),
+			"stur-x stores the raw i64 value sh into a GC slot",
+		},
+	}
+}
+
 // Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 // Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 // !caps: (!fs !exec !try)
@@ -8862,7 +9417,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																																																						xavA64NegR191iCases(),
 																																																						append(
 																																																							xavA64NegM8InterprocCases(),
-																																																							append(xavA64NegR1074Cases(), append(xavA64NegGfpGuardCases(), xavA64NegCspCases())),
+																																																							append(
+																																																								xavA64NegR1074Cases(),
+																																																								append(xavA64NegGfpGuardCases(), append(xavA64CspNegLselOvfCases(), xavA64NegCspCases())),
+																																																							),
 																																																						),
 																																																					),
 																																																				),
@@ -8963,7 +9521,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																							xavA64R191gPosCases(),
 																							append(
 																								xavA64R191hPosCases(),
-																								append(xavA64PosR1074Cases(), append(xavA64PosGfpGuardCases(), xavA64CspPosCases())),
+																								append(
+																									xavA64PosR1074Cases(),
+																									append(xavA64PosGfpGuardCases(), append(xavA64CspPosLselOvfCases(), xavA64CspPosCases())),
+																								),
 																							),
 																						),
 																					),

@@ -2931,7 +2931,7 @@ fun xaBeA64LayoutCodeFixpoint(forms: Any?, startPos: Any?, vbase: Any?): Any? {
 }
 
 // Pass-2 encoder converting laid-out code (`code-p = t`) or data (`code-p = nil`) forms into little-endian chunks.
-// Emits AArch64 `nop` (`0xd503201f`) padding for `align32` in code, and zero bytes in data.
+// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` in code, and zero bytes in data.
 fun xaBeA64EncodeLoopEx(forms: Any?, pos: Any?, vbase: Any?, lbls: Any?, codeP: Any?, acc: Any?): Any? {
     if (forms == null) {
         return acc
@@ -2965,7 +2965,7 @@ fun xaBeA64EncodeLoopEx(forms: Any?, pos: Any?, vbase: Any?, lbls: Any?, codeP: 
                     vbase,
                     lbls,
                     codeP,
-                    if (codeP != null && op == "align32" && (pad and 3L) == 0L) xaBeA64PushNopsEnc(pad shr 2L, acc) else xaPushZerosRaw(pad, acc)
+                    if (codeP != null && (pad and 3L) == 0L) xaBeA64PushNopsEnc(pad shr 2L, acc) else xaPushZerosRaw(pad, acc)
                 )
             }
             "zeros" -> {
@@ -3288,32 +3288,36 @@ private fun xaBeA64HasA32P(forms: Any?): Any? {
 
 // Sum exact payload bytes following a label up to an explicit `lbl`/`align8`/`align16` terminator; unknown forms fail closed to 0.
 private fun xaBeA64DataPayloadSz(forms: Any?, acc: Any?): Any? {
-    if (forms == null) {
-        return acc
-    } else if (!pairp(forms.first)) {
-        return 0L
-    } else {
-        val f = forms.first
-        when (f.first) {
-            "lbl", "align8", "align16" -> {
-                return acc
-            }
-            "u64", "u64-lbl", "addr" -> {
-                return xaBeA64DataPayloadSz(forms.second, acc + 8L)
-            }
-            "bytes" -> {
-                return xaBeA64DataPayloadSz(forms.second, acc + (nth(1L, f)).size)
-            }
-            "zeros" -> {
-                val n = nth(1L, f)
-                if (numberp(n) && !f64p(n) && n >= 0L) {
-                    return xaBeA64DataPayloadSz(forms.second, acc + n)
-                } else {
+    when {
+        forms == null -> {
+            return acc
+        }
+        !pairp(forms.first) -> {
+            return 0L
+        }
+        else -> {
+            val f = forms.first
+            when (f.first) {
+                "lbl", "align8", "align16" -> {
+                    return acc
+                }
+                "u64", "u64-lbl", "addr" -> {
+                    return xaBeA64DataPayloadSz(forms.second, acc + 8L)
+                }
+                "bytes" -> {
+                    return xaBeA64DataPayloadSz(forms.second, acc + (nth(1L, f)).size)
+                }
+                "zeros" -> {
+                    val n = nth(1L, f)
+                    if (numberp(n) && !f64p(n) && n >= 0L) {
+                        return xaBeA64DataPayloadSz(forms.second, acc + n)
+                    } else {
+                        return 0L
+                    }
+                }
+                else -> {
                     return 0L
                 }
-            }
-            else -> {
-                return 0L
             }
         }
     }
@@ -3338,29 +3342,33 @@ fun xaBeA64ObjDataDefs(forms: Any?, lbls: Any?, seen: Any?, grp: Any?, acc: Any?
         return reverse(if (grp == null) acc else xaBeA64ObjFlushDgrp(reverse(grp), 0L, acc))
     } else {
         val form = forms.first
-        if (pairp(form) && form.first == "lbl") {
-            val nm = nth(1L, form)
-            if (!stringp(nm) || seen.containsKey(nm)) {
-                return xaBeA64ObjDataDefs(forms.second, lbls, seen, grp, acc)
-            } else {
-                val info = lbls[nm]
-                val off = if (pairp(info)) info.first else info
-                if (!numberp(off)) {
-                    error("xa-be-a64-obj-data-defs: undefined data label: " + nm)
+        when {
+            (pairp(form) && form.first == "lbl") -> {
+                val nm = nth(1L, form)
+                if (!stringp(nm) || seen.containsKey(nm)) {
+                    return xaBeA64ObjDataDefs(forms.second, lbls, seen, grp, acc)
                 } else {
-                    return xaBeA64ObjDataDefs(forms.second, lbls, (seen + (nm to true)), Pair(Pair(nm, off), grp), acc)
+                    val info = lbls[nm]
+                    val off = if (pairp(info)) info.first else info
+                    if (!numberp(off)) {
+                        error("xa-be-a64-obj-data-defs: undefined data label: " + nm)
+                    } else {
+                        return xaBeA64ObjDataDefs(forms.second, lbls, (seen + (nm to true)), Pair(Pair(nm, off), grp), acc)
+                    }
                 }
             }
-        } else if (grp == null) {
-            return xaBeA64ObjDataDefs(forms.second, lbls, seen, null, acc)
-        } else {
-            return xaBeA64ObjDataDefs(
-                forms.second,
-                lbls,
-                seen,
-                null,
-                xaBeA64ObjFlushDgrp(reverse(grp), xaBeA64DataPayloadSz(forms, 0L), acc)
-            )
+            grp == null -> {
+                return xaBeA64ObjDataDefs(forms.second, lbls, seen, null, acc)
+            }
+            else -> {
+                return xaBeA64ObjDataDefs(
+                    forms.second,
+                    lbls,
+                    seen,
+                    null,
+                    xaBeA64ObjFlushDgrp(reverse(grp), xaBeA64DataPayloadSz(forms, 0L), acc)
+                )
+            }
         }
     }
 }
@@ -3492,7 +3500,7 @@ private fun xaBeA64ObjEncodeCodeLoop(forms: Any?, pos: Any?, oenv: Any?, bytesAc
                         forms.second,
                         pos + pad,
                         oenv,
-                        if (op == "align32" && (pad and 3L) == 0L) xaBeA64PushNopsEnc(pad shr 2L, bytesAcc) else xaPushZerosRaw(pad, bytesAcc),
+                        if ((pad and 3L) == 0L) xaBeA64PushNopsEnc(pad shr 2L, bytesAcc) else xaPushZerosRaw(pad, bytesAcc),
                         trelsAcc,
                         extSt
                     )

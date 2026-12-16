@@ -3741,6 +3741,74 @@ func xaAirRtW1dPolyPart04a() any {
 						alSym("let"),
 						[]any{[]any{alSym("tbl"), alSym("i64"), []any{alSym("call"), "rt_str_cache_ensure"}}},
 						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("tbl"), 0},
+							[]any{
+								alSym("let"),
+								[]any{[]any{alSym("s"), alSym("val"), []any{alSym("call"), "rt_str_alloc", 1}}},
+								[]any{
+									alSym("store"),
+									alSym("i8"),
+									[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("s")}, 2}},
+									16,
+									[]any{alSym("trunc"), alSym("i8"), alSym("b")},
+								},
+								[]any{alSym("ret"), alSym("s")},
+							},
+						},
+						[]any{
+							alSym("ret"),
+							[]any{
+								alSym("i64->val"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("+"), []any{alSym("+"), alSym("tbl"), 2400}, []any{alSym("*"), alSym("b"), 24}},
+									2,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w1d_byte_str_init_ng",
+			[]any{[]any{alSym("b"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("wasm32"),
+					[]any{
+						alSym("ret"),
+						[]any{
+							alSym("i64->val"),
+							[]any{
+								alSym("or"),
+								[]any{
+									alSym("+"),
+									[]any{alSym("val->i64"), []any{alSym("data"), "rt_d_byte_strs"}},
+									[]any{alSym("*"), alSym("b"), 24},
+								},
+								2,
+							},
+						},
+					},
+				},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("tbl"), alSym("i64"), []any{alSym("call"), "rt_str_cache_ensure"}}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("tbl"), 0},
+							[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret"), []any{nil}}},
+						},
+						[]any{
 							alSym("ret"),
 							[]any{
 								alSym("i64->val"),
@@ -6721,17 +6789,6 @@ func xaAirRtW1dJoinDriver(nm any, params any, binds any, preForms any, totInit a
 // `rt_w1d_join_fill_nosep` .. `rt_b_string_join` (7 routines), verbatim in template order.
 // local
 func xaAirRtW1dPolyPart09() any {
-	sep1Let := []any{
-		alSym("let"),
-		[]any{
-			[]any{
-				alSym("sep1"),
-				alSym("val"),
-				[]any{alSym("call"), "rt_w1d_byte_str_init_get", alSym("sepb")},
-			},
-		},
-		alSym("__tc__"),
-	}
 	return []any{
 		xaAirRtPalFfiSub(
 			[]any{
@@ -6845,41 +6902,36 @@ func xaAirRtW1dPolyPart09() any {
 		),
 		xaAirRtW1dJoinDriver(
 			"rt_w1d_join_sep1",
-			[]any{[]any{alSym("lst"), alSym("val")}, []any{alSym("sepb"), alSym("i64")}},
-			[]any{[]any{alSym("lw"), alSym("i64"), []any{alSym("val->i64"), alSym("lst")}}},
+			[]any{
+				[]any{alSym("lst"), alSym("val")},
+				[]any{alSym("sep"), alSym("val")},
+				[]any{alSym("sepb"), alSym("i64")},
+			},
+			[]any{
+				[]any{alSym("lw"), alSym("i64"), []any{alSym("val->i64"), alSym("lst")}},
+				[]any{alSym("wsep"), alSym("i64"), []any{alSym("val->i64"), alSym("sep")}},
+			},
 			nil,
 			-1,
 			[]any{alSym("+"), []any{alSym("+"), alSym("tot"), alSym("elen")}, 1},
 			alSym("u>"),
 			nil,
-			xaAirRtPalFfiSub(
-				sep1Let,
-				[]any{
-					[]any{
-						alSym("__tc__"),
-						alSym("tailcall"),
-						"rt_w1d_string_join_slow",
-						[]any{alSym("i64->val"), alSym("lw")},
-						alSym("sep1"),
-						alSym("tot"),
-					},
-				},
-			),
+			[]any{
+				alSym("tailcall"),
+				"rt_w1d_string_join_slow",
+				[]any{alSym("i64->val"), alSym("lw")},
+				[]any{alSym("i64->val"), alSym("wsep")},
+				alSym("tot"),
+			},
 			[]any{alSym("or"), []any{alSym("!="), alSym("big"), 0}, []any{alSym("u>"), alSym("tot"), 1024}},
-			xaAirRtPalFfiSub(
-				sep1Let,
-				[]any{
-					[]any{
-						alSym("__tc__"),
-						alSym("tailcall"),
-						"rt_w1d_join_copy_long",
-						alSym("cur"),
-						[]any{alSym("i64->val"), alSym("lw")},
-						alSym("sep1"),
-						1,
-					},
-				},
-			),
+			[]any{
+				alSym("tailcall"),
+				"rt_w1d_join_copy_long",
+				alSym("cur"),
+				[]any{alSym("i64->val"), alSym("lw")},
+				[]any{alSym("i64->val"), alSym("wsep")},
+				1,
+			},
 			[]any{alSym("tailcall"), "rt_w1d_join_fill_sep1", alSym("cur"), alSym("lw"), alSym("sepb")},
 		),
 		xaAirRtW1dJoinFillSep(
@@ -7069,6 +7121,7 @@ func xaAirRtW1dPolyPart09() any {
 							alSym("tailcall"),
 							"rt_w1d_join_sep1",
 							alSym("lst"),
+							alSym("sep"),
 							[]any{
 								alSym("zext"),
 								alSym("i64"),

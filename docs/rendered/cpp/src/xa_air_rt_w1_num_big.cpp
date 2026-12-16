@@ -6517,6 +6517,16 @@ inline AlVal al_unquote(AlVal x) { return x; }
             al_sym("let"),
             sexp(sexp(al_sym("tbl"), al_sym("i64"), sexp(al_sym("call"), "rt_str_cache_ensure"))),
             sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), al_sym("tbl"), int64_t{0}),
+              sexp(
+                al_sym("tailcall"),
+                "rt_w1n_fmt_u64",
+                sexp(al_sym("shr"), al_sym("w"), int64_t{3}),
+                int64_t{0}
+              )
+            ),
+            sexp(
               al_sym("ret"),
               sexp(
                 al_sym("i64->val"),

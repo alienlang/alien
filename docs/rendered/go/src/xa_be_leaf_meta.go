@@ -229,21 +229,16 @@ func xaBeLeafGmNopwP(text any, p any, b any) any {
 	}
 }
 
-// True when words [p, b) are exactly an AArch64 alignment fill for position p: `align32` `nop` words, or
-// `align8` / `align16` zero words. A zero-length gap is fill.
+// True when words [p, b) are exactly an AArch64 alignment fill for position p: `align8`/`align16`/`align32`
+// `nop` words. A zero-length gap is fill.
 func xaBeLeafGmA64FillP(text any, p any, b any) any {
 	return alOr(
 		(p == b),
 		func() any {
-			return alOr(
-				alAnd((xaBeLeafGmUp(p, 32) == b), func() any { return xaBeLeafGmNopwP(text, p, b) }),
+			return alAnd(
+				((xaBeLeafGmUp(p, 8) == b) || (xaBeLeafGmUp(p, 16) == b) || (xaBeLeafGmUp(p, 32) == b)),
 				func() any {
-					return alAnd(
-						((xaBeLeafGmUp(p, 8) == b) || (xaBeLeafGmUp(p, 16) == b)),
-						func() any {
-							return xaBeLeafGmZerosP(text, p, b)
-						},
-					)
+					return xaBeLeafGmNopwP(text, p, b)
 				},
 			)
 		},

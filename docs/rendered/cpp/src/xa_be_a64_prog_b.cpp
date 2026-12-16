@@ -3099,6 +3099,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode AArch64 code forms into XAO1 `.text` chunks, collecting string symbol defs and CALL26/JUMP26/ADR21 relocs.
+/// Emits AArch64 `nop` (`0xd503201f`) padding for `align8`/`align16`/`align32` matching Pass-1 layout offsets.
 [[nodiscard]] AlVal xa_be_a64_enc_text_xao_loop(auto forms, auto pos, auto tbl, auto chs, auto defs, auto rels) {
   if (al_is_null(forms)) {
     return al_list(pos, al_reverse(chs), al_reverse(defs), al_reverse(rels));
@@ -3113,9 +3114,43 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         pos,
         tbl,
         chs,
-        al_if(al_is_str(nm), [&]() { return al_cons(al_cons(nm, pos), defs); }, [&]() { return defs; }),
+        [&]() -> AlVal {
+          if (al_is_str(nm)) {
+            const auto info = al_get(tbl, nm);
+            return al_cons(al_cons(nm, al_if(al_is_pair(info), [&]() { return al_head(info); }, [&]() { return pos; })), defs);
+          } else {
+            return defs;
+          }
+        }(),
         rels
       );
+    } else if (al_eq(op, al_sym("align8")) ||
+      al_eq(op, al_sym("align16")) ||
+      al_eq(op, al_sym("align32"))) {
+      const auto pad = xa_be_a64_align_pad(
+        pos,
+        [&]() -> AlVal {
+          if (al_eq(op, al_sym("align32"))) {
+            return int64_t{32};
+          } else if (al_eq(op, al_sym("align16"))) {
+            return int64_t{16};
+          } else {
+            return int64_t{8};
+          }
+        }()
+      );
+      if (!((pad & int64_t{3}) == int64_t{0})) {
+        throw std::runtime_error(al_str(al_cat("Unaligned AArch64 XAO1 code alignment pad: ", al_str(pad))));
+      } else {
+        return xa_be_a64_enc_text_xao_loop(
+          rem,
+          al_fx_add(pos, pad),
+          tbl,
+          xa_be_a64_push_nops_enc(al_shr(pad, int64_t{2}), chs),
+          defs,
+          rels
+        );
+      }
     } else if (al_eq(op, al_sym("bl")) && (!(al_has(tbl, al_nth(int64_t{1}, ins))))) {
       return xa_be_a64_enc_text_xao_loop(
         rem,
@@ -4980,11 +5015,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Emit once-per-object `-O1`/`-O2` shared AArch64 export-c helpers (preserving fast 4-slot non-reentrant host path).
 [[nodiscard]] AlVal xa_be_a64_tramp_shared_helpers_o2(auto lib_p, auto tgt_desc, auto lse_p) {
   const auto specs = xa_be_a64_tramp_tc_specs();
-  const auto a0 = xa_be_a64_tramp_rest_tc_x9(specs, sexp(sexp(al_sym("lbl"), "__xa_a64_tramp_tc_rest")));
-  const auto a1 = xa_be_a64_tramp_sh_entry_o2(specs, lib_p, tgt_desc, lse_p, a0);
-  const auto a2 = xa_be_a64_tramp_sh_exit_o2(lib_p, lse_p, a1);
-  const auto a3 = xa_be_a64_tramp_sh_catch_o2(a2);
-  return al_reverse(a3);
+  [[maybe_unused]] const auto _x_th_1 = xa_be_a64_tramp_rest_tc_x9(specs, sexp(sexp(al_sym("lbl"), "__xa_a64_tramp_tc_rest")));
+  [[maybe_unused]] const auto _x_th_2 = xa_be_a64_tramp_sh_entry_o2(specs, lib_p, tgt_desc, lse_p, _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_a64_tramp_sh_exit_o2(lib_p, lse_p, _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_be_a64_tramp_sh_catch_o2(_x_th_3);
+  return al_reverse(_x_th_4);
 }
 
 /// Emit AArch64 fast (4-slot, TC[70040]==TC[70072]==TC[70064]==0) vs reentrant (15-slot) TC entry and catch barrier.

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 215 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 216 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_recognize/4, xav_a64_csp_check_ev/4, xav_a64_csp_check/4, xav_t2_phi_base_p/1, xav_t2_phi_has_p/2, xav_t2_phi_meet/2, xav_t2_val_key_p/1, xav_t2_phi_can_mint_p/3, xav_t2_drop_tok_sub/3, xav_t2_drop_hclean/1, xav_t2_us_meet/2, xav_t2_air_us_fix/3, xav_t2_us_key_p/1, xav_t2_tmap_meet_us2/4, xav_t2_air_pc_fix/6, xav_a64_csp_entry_fix_ptw/3, xav_a64_sa_may_use_cs_p/5, xav_a64_sa_pack_cs/2, xav_a64_sa_call_cs/12, xav_a64_sa_cs_bad_store_word/2, xav_a64_sa_cs_bad_store/2, xav_a64_sa_cs_pack_word/3, xav_a64_sa_cs_pack/3]).
 
@@ -2014,16 +2014,16 @@ xav_a64_csp_def_sites(Af) ->
 % -spec xav_a64_csp_anchor_err(list(), list(), list(), map(), list(), string(), list(), list(), string(), map(), map()) -> string() | nil.
 xav_a64_csp_anchor_err(Af, V, Ov, Bound, Sp, Nm, Ds, A, Loc, Hm, Cm) ->
     case al_truthy(xav_a64_csp_dup_anchor_p(A)) of
-        true -> xav_a64_csp_dup_anchor_err(Af, V, Ov, Nm, Ds, A);
+        true -> xav_a64_csp_dup_anchor_err(Af, V, Ov, Nm, Ds, A, Hm);
         false -> xav_a64_csp_main_anchor_err(Af, V, Ov, Bound, Sp, Nm, Ds, A, Loc, Hm, Cm)
     end.
 
 %% Diagnostic for a duplicate-range anchor `(dup J POS LOC)` of value `nm` at `(bid idx pos)`, or nil: index J lies in
-%% a duplicate range of the value's AIR instruction, which is no call or identity copy, result position 0, and writes
-%% register LOC.
+%% a duplicate range of the value's AIR instruction (or of the immediately following block terminator when `pi` is an
+%% `l.*.ovf`/`l.*.c` fused into it), which is no call or identity copy, result position 0, and writes register LOC.
 % local
-% -spec xav_a64_csp_dup_anchor_err(list(), list(), list(), string(), list(), list()) -> string() | nil.
-xav_a64_csp_dup_anchor_err(Af, V, Ov, Nm, Ds, A) ->
+% -spec xav_a64_csp_dup_anchor_err(list(), list(), list(), string(), list(), list(), map()) -> string() | nil.
+xav_a64_csp_dup_anchor_err(Af, V, Ov, Nm, Ds, A, Hm) ->
     J = al_nth(1, A),
     Ow = case ((J >= 0) andalso (J < al_len(V))) of
         true -> al_at(Ov, J);
@@ -2034,7 +2034,12 @@ xav_a64_csp_dup_anchor_err(Af, V, Ov, Nm, Ds, A) ->
     case (not ((is_tuple(Ow) andalso element(1, Ow) =:= al_vec) andalso
         (al_at(Ow, 2) =:= "dup") andalso
         (al_at(Ow, 0) =:= al_nth(0, Ds)) andalso
-        (al_at(Ow, 1) =:= al_nth(1, Ds)))) of
+        ((al_at(Ow, 1) =:= al_nth(1, Ds)) orelse
+            ((is_list(Pi) andalso Pi =/= []) andalso
+                al_truthy(member(al_nth(1, Pi), ["l.add.ovf", "l.sub.ovf", "l.mul.ovf", "l.add.c", "l.sub.c"])) andalso
+                (al_at(Ow, 1) =:= al_wrap((al_nth(1, Ds) + 1))) andalso
+                (al_at(Ow, 1) =:= al_len(al_at(al_at(al_at(Af, 10), al_nth(0, Ds)), 6))) andalso
+                al_truthy(xav_a64_csp_fused_into_p(Hm, V, al_nth(0, Ds), al_nth(1, Ds), al_at(Ow, 1))))))) of
         true -> ("duplicate def anchor of " ++ Nm ++ " lies outside the duplicates of its AIR instruction");
         false -> case ((Pi =:= nil orelse Pi =:= []) orelse
             al_truthy(xav_a64_csp_call_op_p(al_nth(1, Pi))) orelse
@@ -2860,14 +2865,30 @@ xav_a64_csp_raw_roots(Af, Cm, Ov, Eqv, Gcs) ->
         false -> M
     end end, #{}, Cm).
 
-%% Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or `'skip` for non-scalar constants.
+%% Group scalar constant values in `consts` (`nm -> fixnum-word`) by exact machine word `cw -> ((v . root) ...)`
+%% so CSE-shared identical `h.const` registers (`nil`, `t`, fixnum) match equivalent constant `l.select` arms.
 % local
-% -spec xav_a64_csp_lsel_arm_specs(any(), map(), map()) -> any().
-xav_a64_csp_lsel_arm_specs(Arg, Eqv, Consts) ->
+% -spec xav_a64_csp_const_groups(map(), map()) -> map().
+xav_a64_csp_const_groups(Consts, Eqv) ->
+    al_map_fold(fun(M, Nm, Cw) -> case al_truthy(fixnump(Cw)) of
+        true ->
+            It = al_cons(v, xav_a64_csp_root(Eqv, Nm, 16)),
+            Cur = al_map_get_or(M, Cw, nil),
+            case al_truthy(member(It, Cur)) of
+                true -> M;
+                false -> al_put(M, Cw, al_cons(It, Cur))
+            end;
+        false -> M
+    end end, #{}, Consts).
+
+%% Spec list `((v . root) ...)` / `((k . word) ...)` for one `l.select` arm `arg`, or nil for non-scalar constants.
+% local
+% -spec xav_a64_csp_lsel_arm_specs(any(), map(), map(), map()) -> list().
+xav_a64_csp_lsel_arm_specs(Arg, Eqv, Consts, Cgrp) ->
     case (Arg =:= nil orelse Arg =:= []) of
-        true -> [al_cons(k, 7)];
+        true -> al_cons(al_cons(k, 7), al_map_get_or(Cgrp, 7, nil));
         false -> case (Arg =:= true) of
-            true -> [al_cons(k, 15)];
+            true -> al_cons(al_cons(k, 15), al_map_get_or(Cgrp, 15, nil));
             false -> case is_atom(Arg) of
                 true -> V = xav_a64_csp_atom(Arg),
                 R = xav_a64_csp_root(Eqv, V, 16),
@@ -2875,8 +2896,8 @@ xav_a64_csp_lsel_arm_specs(Arg, Eqv, Consts) ->
                     true ->
                         Cw = maps:get(V, Consts, nil),
                         case al_truthy(fixnump(Cw)) of
-                            true -> [al_cons(v, R), al_cons(k, Cw)];
-                            false -> skip
+                            true -> al_cons(al_cons(k, Cw), al_map_get_or(Cgrp, Cw, [al_cons(v, R)]));
+                            false -> nil
                         end;
                     false -> [al_cons(v, R)]
                 end;
@@ -2885,8 +2906,9 @@ xav_a64_csp_lsel_arm_specs(Arg, Eqv, Consts) ->
                     al_truthy(fixnump(al_nth(1, Arg))) andalso
                     (al_nth(1, Arg) >= -35184372088832) andalso
                     (al_nth(1, Arg) =< 35184372088831)) of
-                    true -> [al_cons(k, al_wrap((al_nth(1, Arg) bsl 3)))];
-                    false -> skip
+                    true -> Cw_1 = al_wrap((al_nth(1, Arg) bsl 3)),
+                    al_cons(al_cons(k, Cw_1), al_map_get_or(Cgrp, Cw_1, nil));
+                    false -> nil
                 end
             end
         end
@@ -2896,6 +2918,7 @@ xav_a64_csp_lsel_arm_specs(Arg, Eqv, Consts) ->
 % local
 % -spec xav_a64_csp_lsel_map(list(), map(), map(), map()) -> map().
 xav_a64_csp_lsel_map(Af, Eqv, Gcs, Consts) ->
+    Cgrp = xav_a64_csp_const_groups(Consts, Eqv),
     xav_list_fold(
         fun(M, B) -> xav_list_fold(
                 fun(M2, Pi) -> Ds = al_nth(0, Pi),
@@ -2909,9 +2932,9 @@ xav_a64_csp_lsel_map(Af, Eqv, Gcs, Consts) ->
                             case (not al_truthy(member(al_map_get_or(Gcs, Rt, nil), [true, tag0]))) of
                                 true -> M2;
                                 false ->
-                                    S1 = xav_a64_csp_lsel_arm_specs(al_nth(1, Args), Eqv, Consts),
-                                    S2 = xav_a64_csp_lsel_arm_specs(al_nth(2, Args), Eqv, Consts),
-                                    case ((S1 =:= skip) orelse (S2 =:= skip)) of
+                                    S1 = xav_a64_csp_lsel_arm_specs(al_nth(1, Args), Eqv, Consts, Cgrp),
+                                    S2 = xav_a64_csp_lsel_arm_specs(al_nth(2, Args), Eqv, Consts, Cgrp),
+                                    case ((S1 =:= nil orelse S1 =:= []) orelse (S2 =:= nil orelse S2 =:= [])) of
                                         true -> M2;
                                         false -> al_put(M2, Rt, (S1 ++ S2))
                                     end

@@ -1523,7 +1523,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Walk quote-root worklist `stk` of `(slot . datum)` pairs, accumulating a 5-bit requirement bitmask:
 /// 1=f64 (`rt_b_f64`), 2=bigint (`rt_cstr_to_num`), 4=map (`rt_b_map_from_pairs`),
-/// 8=wide-vec (`rt_w2p_alloc_vec_nil`), 16=cons (`rt_b_cons`).
+/// 8=wide-vec (`rt_w2p_alloc_vec_nil`, `rt_rem_slot`), 16=cons (`rt_b_cons`).
 // local
 [[nodiscard]] AlVal xa_air_rt_scan_qval_loop(auto stk, auto flags) {
   if (al_is_null(stk)) {
@@ -1615,7 +1615,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto a0 = al_if((!((flags & int64_t{1}) == int64_t{0})), [&]() { return al_cons((al_truthy(f64_p) ? "rt_b_f64" : "rt_f64_box"), a00); }, [&]() { return a00; });
   const auto a1 = al_if((!((flags & int64_t{2}) == int64_t{0})), [&]() { return al_cons("rt_cstr_to_num", a0); }, [&]() { return a0; });
   const auto a2 = al_if((!((flags & int64_t{4}) == int64_t{0})), [&]() { return al_cons("rt_b_map_from_pairs", a1); }, [&]() { return a1; });
-  const auto a3 = al_if((!((flags & int64_t{8}) == int64_t{0})), [&]() { return al_cons("rt_w2p_alloc_vec_nil", a2); }, [&]() { return a2; });
+  const auto a3 = al_if((!((flags & int64_t{8}) == int64_t{0})), [&]() { return al_cons("rt_w2p_alloc_vec_nil", al_cons("rt_rem_slot", a2)); }, [&]() { return a2; });
   const auto a4 = al_if((!((flags & int64_t{64}) == int64_t{0})), [&]() { return al_cons("rt_b_vec", a3); }, [&]() { return a3; });
   const auto a5 = al_if((!((flags & int64_t{128}) == int64_t{0})), [&]() { return al_cons("rt_intern_buf", a4); }, [&]() { return a4; });
   if (!((flags & int64_t{16}) == int64_t{0})) {

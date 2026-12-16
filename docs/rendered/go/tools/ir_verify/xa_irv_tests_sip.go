@@ -1264,7 +1264,7 @@ func xavRunRtClobUnitTests() (bool, *string) {
 			[]any{"rt_b_f64_vec_len", 4038, 0},
 			[]any{"rt_b_slice_len", 4038, 0},
 			[]any{"rt_sandbox_tick", 4038, 0},
-			[]any{"rt_b_string_ref", 4038, 0},
+			[]any{"rt_b_string_ref", 4038, 1},
 			[]any{"rt_b_car", 0, 0},
 			[]any{"rt_b_char_code_at", 70, 0},
 			[]any{"rt_b_f64_sqrt", 4038, 15},
