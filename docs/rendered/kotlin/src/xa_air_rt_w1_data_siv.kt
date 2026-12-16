@@ -1550,49 +1550,48 @@ private fun xaAirRtW1dSslotBuiltins(): Any? {
                                 listOf(
                                     "ctbl",
                                     listOf("load-acq", "i64", "hdr", 32L),
-                                    "smask",
-                                    listOf("load-acq", "i64", "hdr", 40L)
+                                    "m",
+                                    listOf("and", listOf("load-acq", "i64", "hdr", 40L), 65535L)
                                 ),
                                 listOf(
                                     "if",
-                                    listOf("and", listOf("!=", "ctbl", 0L), listOf("!=", "smask", 0L)),
+                                    listOf("and", listOf("!=", "ctbl", 0L), listOf("!=", "m", 0L)),
                                     listOf(
-                                        "\$x9",
-                                        listOf("sh", 0L),
+                                        "while",
+                                        listOf("!=", "m", 0L),
                                         listOf(
-                                            "while",
-                                            listOf("<", "sh", 16L),
+                                            "\$x8",
                                             listOf(
-                                                "\$x12",
-                                                listOf("and", "smask", listOf("shl", 1L, "sh")),
-                                                listOf(
-                                                    "\$x9",
-                                                    listOf("sbase", listOf("+", "ctbl", listOf("shl", "sh", 15L)), "k", 0L),
-                                                    listOf(
-                                                        "while",
-                                                        listOf("<", "k", 16L),
-                                                        listOf(
-                                                            "let",
-                                                            listOf(listOf("ep", "ptr", listOf("i64->ptr", listOf("+", "sbase", listOf("shl", "k", 11L))))),
-                                                            listOf("call-void", "rt_w1d_sslot_ent_lock", "ep"),
-                                                            listOf(
-                                                                "\$x11",
-                                                                listOf("==", listOf("load", "i64", "ep", 0L), "h"),
-                                                                listOf("store-rel", "i64", "ep", 0L, 0L),
-                                                                listOf("store-rel", "i64", "ep", 16L, 0L),
-                                                                listOf(
-                                                                    "\$x13",
-                                                                    listOf("load", "i64", "ep", 32L),
-                                                                    listOf("call-void", "rt_w1d_sslot_ent_zero", "ep")
-                                                                )
-                                                            ),
-                                                            listOf("call-void", "rt_w1d_sslot_ent_unlock", "ep")
-                                                        ),
-                                                        listOf("\$x23", "k", 1L)
-                                                    )
-                                                )
+                                                "sh",
+                                                listOf("ctz", "m"),
+                                                "sbase",
+                                                listOf("+", "ctbl", listOf("shl", "sh", 15L)),
+                                                "k",
+                                                0L
                                             ),
-                                            listOf("\$x23", "sh", 1L)
+                                            listOf(
+                                                "while",
+                                                listOf("<", "k", 16L),
+                                                listOf(
+                                                    "let",
+                                                    listOf(listOf("ep", "ptr", listOf("i64->ptr", listOf("+", "sbase", listOf("shl", "k", 11L))))),
+                                                    listOf("call-void", "rt_w1d_sslot_ent_lock", "ep"),
+                                                    listOf(
+                                                        "\$x11",
+                                                        listOf("==", listOf("load", "i64", "ep", 0L), "h"),
+                                                        listOf("store-rel", "i64", "ep", 0L, 0L),
+                                                        listOf("store-rel", "i64", "ep", 16L, 0L),
+                                                        listOf(
+                                                            "\$x13",
+                                                            listOf("load", "i64", "ep", 32L),
+                                                            listOf("call-void", "rt_w1d_sslot_ent_zero", "ep")
+                                                        )
+                                                    ),
+                                                    listOf("call-void", "rt_w1d_sslot_ent_unlock", "ep")
+                                                ),
+                                                listOf("\$x23", "k", 1L)
+                                            ),
+                                            listOf("set!", "m", listOf("and", "m", listOf("-", "m", 1L)))
                                         )
                                     )
                                 )

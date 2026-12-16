@@ -942,6 +942,10 @@ fun xalImpureOpP(sym: Any?): Any? {
             s == "ffi-hkdf-sha256-extract" ||
             s == "ffi-hkdf-sha256-expand" ||
             s == "ffi-hkdf-sha256-expand-label" ||
+            s == "bytes-hmac-sha384-init" ||
+            s == "bytes-hmac-sha384-mac" ||
+            s == "bytes-aes128-ccm-star-seal" ||
+            s == "bytes-aes128-ccm-star-open" ||
             s == "sys-fd-read-ptr" ||
             s == "sys-fd-read-exact-ptr" ||
             s == "sys-fd-write-ptr" ||

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 192 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 196 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -1049,6 +1049,38 @@ pub fn xae_b_bytes_hkdf_sha256_expand_label(args: Val, genv: Val) -> Val {
         xae_raise("bytes-hkdf-sha256-expand-label expects 4 arguments");
     }
     bytes_hkdf_sha256_expand_label(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+/// Builtin handler for RFC 2104 bytes-hmac-sha384-init(key) -> 128-byte midstate.
+pub fn xae_b_bytes_hmac_sha384_init(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 1)) {
+        xae_raise("bytes-hmac-sha384-init expects 1 argument");
+    }
+    bytes_hmac_sha384_init(nth(0, args))
+}
+
+/// Builtin handler for RFC 2104 bytes-hmac-sha384-mac(state128, msg) -> 48-byte MAC.
+pub fn xae_b_bytes_hmac_sha384_mac(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 2)) {
+        xae_raise("bytes-hmac-sha384-mac expects 2 arguments");
+    }
+    bytes_hmac_sha384_mac(nth(0, args), nth(1, args))
+}
+
+/// Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-seal(key, nonce, aad, pt, tag-len).
+pub fn xae_b_bytes_aes128_ccm_star_seal(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 5)) {
+        xae_raise("bytes-aes128-ccm-star-seal expects 5 arguments");
+    }
+    bytes_aes128_ccm_star_seal(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+}
+
+/// Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-open(key, nonce, aad, ct, tag-len).
+pub fn xae_b_bytes_aes128_ccm_star_open(args: Val, genv: Val) -> Val {
+    if (!(args.len() == 5)) {
+        xae_raise("bytes-aes128-ccm-star-open expects 5 arguments");
+    }
+    bytes_aes128_ccm_star_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
 }
 
 /// Builtin handler for secret-slot-from-bytes(bytes).

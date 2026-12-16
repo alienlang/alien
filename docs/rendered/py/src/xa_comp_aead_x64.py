@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 260 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 279 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3187,11 +3187,19 @@ def xa_rt_aead_needed_p(rt_names):
                                                                                                                                             if (not (xa_sb_has_p("rt_b_bytes_sha384", rt_names) is None))
                                                                                                                                             else (
                                                                                                                                                 True
-                                                                                                                                                if (not (xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names) is None))
+                                                                                                                                                if (not (xa_sb_has_p("rt_b_bytes_hmac_sha384_init", rt_names) is None))
                                                                                                                                                 else (
                                                                                                                                                     True
-                                                                                                                                                    if (not (xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names) is None))
-                                                                                                                                                    else xa_rt_aead_simd_needed_p(rt_names)
+                                                                                                                                                    if (not (xa_sb_has_p("rt_b_bytes_hmac_sha384_mac", rt_names) is None))
+                                                                                                                                                    else (
+                                                                                                                                                        True
+                                                                                                                                                        if (not (xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names) is None))
+                                                                                                                                                        else (
+                                                                                                                                                            True
+                                                                                                                                                            if (not (xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names) is None))
+                                                                                                                                                            else xa_rt_aead_simd_needed_p(rt_names)
+                                                                                                                                                        )
+                                                                                                                                                    )
                                                                                                                                                 )
                                                                                                                                             )
                                                                                                                                         )
@@ -3355,40 +3363,70 @@ def xa_ecc_red25519(acc):
     )
     return xa_ecc_store4(a5, 8)
 
-# One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
-# deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3): zero adc0 tail.
+# One `T_lo`-only Montgomery step on `r8..r11` with `mulx p3` (`rsi = p3`): rotates `(t0,t1,t2,t3)` with zero
+# dependency on `r12..r15` and zero overflow in `adc $0, t0` (`hi(m*p3) <= 2^64 - 2^32`). 9 instructions per step.
 # local
-def xa_ecc_pstep(acc, i):
-    t = (8 + i)
-    c = (3 if al_num_eq(i, 3) else t)
-    a0 = xa_asm(xa_aead_mulx(xa_asm(acc, mov_rr(2, t)), 5, 1, 6), mov_rr(0, t), shl_ri(0, 32), shr_ri(2, 32))
-    a1 = (a0 if al_num_eq(i, 3) else xa_asm(a0, xor_rr(t, t)))
-    return xa_aead_adc_ri8(xa_asm(a1, add_rr((t + 1), 0), adc_rr((t + 2), 2), adc_rr((t + 3), 1), adc_rr((t + 4), 5)), c, 0)
+def xa_ecc_pstep_tlom(acc, t0, t1, t2, t3):
+    a0 = xa_aead_mulx(xa_asm(acc, mov_rr(2, t0)), t0, 1, 6)
+    a1 = xa_asm(a0, mov_rr(0, 2), shl_ri(0, 32), shr_ri(2, 32))
+    return xa_aead_adc_ri8(xa_asm(a1, add_rr(t1, 0), adc_rr(t2, 2), adc_rr(t3, 1)), t0, 0)
 
-# Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` (four deferred-carry steps, 4-op fold, cmovc sub p).
+# One 0-`mulx` `T_lo`-only Montgomery step on `r8..r11`: uses shifts + `sub/sbb` so reduction runs on ALU ports
+# in parallel with `a^2` `mulx` instructions with zero multiply-port contention. 10 instructions per step.
+# local
+def xa_ecc_pstep_tlo0(acc, t0, t1, t2, t3):
+    a0 = xa_asm(
+        acc,
+        mov_rr(0, t0),
+        shl_ri(0, 32),
+        mov_rr(2, t0),
+        shr_ri(2, 32),
+        mov_rr(1, t0),
+        sub_rr(1, 0),
+        sbb_rr(t0, 2)
+    )
+    return xa_aead_adc_ri8(xa_asm(a0, add_rr(t1, 0), adc_rr(t2, 2), adc_rr(t3, 1)), t0, 0)
+
+# Canonical conditional subtraction `r12..r15 -= p` (top carry in rbx, rsi = p[3]): returns canonical `[0, p-1]` in `r12..r15`.
+# local
+def xa_ecc_p256_csub_fin(acc):
+    a0 = xa_asm(acc, mov_rr(8, 12), mov_rr(9, 13), mov_rr(10, 14), mov_rr(11, 15), mov_ri(0, 4294967295))
+    a1 = xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(a0, 5, 12, -1), sbb_rr(13, 0)), 3, 14, 0)
+    a2 = xa_ecc_grp1_i8(xa_asm(a1, sbb_rr(15, 6)), 3, 3, 0)
+    return xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(a2, 12, 8), 13, 9), 14, 10), 15, 11)
+
+# Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` using `T_lo`-only reduction (`mulx` for mul, 0-`mulx` for sqr).
+# local
+def xa_ecc_redp256_reg_k(acc, sqr_p):
+    a0 = (
+        xa_ecc_pstep_tlo0(xa_ecc_pstep_tlo0(xa_ecc_pstep_tlo0(xa_ecc_pstep_tlo0(acc, 8, 9, 10, 11), 9, 10, 11, 8), 10, 11, 8, 9), 11, 8, 9, 10)
+        if al_truthy(sqr_p)
+        else (
+            lambda s0:
+                xa_ecc_pstep_tlom(xa_ecc_pstep_tlom(xa_ecc_pstep_tlom(xa_ecc_pstep_tlom(s0, 8, 9, 10, 11), 9, 10, 11, 8), 10, 11, 8, 9), 11, 8, 9, 10)
+        )(xa_asm(acc, mov_ri(6, -4294967295)))
+    )
+    a1 = xa_aead_adc_ri8(xa_asm(a0, xor_rr(3, 3), add_rr(12, 8), adc_rr(13, 9), adc_rr(14, 10), adc_rr(15, 11)), 3, 0)
+    a2 = (xa_asm(a1, mov_ri(6, -4294967295)) if al_truthy(sqr_p) else a1)
+    return xa_ecc_p256_csub_fin(a2)
+
+# Default `mul` P-256 reduction (`mulx` `T_lo`).
 # local
 def xa_ecc_redp256_reg(acc):
-    a0 = xa_asm(acc, mov_ri(6, -4294967295), xor_rr(3, 3))
-    a1 = xa_ecc_pstep(xa_ecc_pstep(xa_ecc_pstep(xa_ecc_pstep(a0, 0), 1), 2), 3)
-    a2 = xa_asm(
-        xa_aead_adc_ri8(xa_asm(a1, add_rr(13, 8), adc_rr(14, 9), adc_rr(15, 10)), 3, 0),
-        mov_rr(8, 12),
-        mov_rr(9, 13),
-        mov_rr(10, 14),
-        mov_rr(11, 15),
-        mov_ri(0, 4294967295)
-    )
-    a3 = xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(a2, 5, 12, -1), sbb_rr(13, 0)), 3, 14, 0)
-    a4 = xa_ecc_grp1_i8(xa_asm(a3, sbb_rr(15, 6)), 3, 3, 0)
-    return xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(a4, 12, 8), 13, 9), 14, 10), 15, 11)
+    return xa_ecc_redp256_reg_k(acc, None)
+
+# Reduction for field f (0 = 2^255 - 19, 1 = P-256), choosing `sqr-p` variant for P-256.
+# local
+def xa_ecc_red_k(acc, f, sqr_p):
+    if al_num_eq(f, 0):
+        return xa_ecc_red25519(acc)
+    else:
+        return xa_ecc_store4(xa_ecc_redp256_reg_k(acc, sqr_p), 12)
 
 # Reduction for field f (0 = 2^255 - 19, 1 = P-256).
 # local
 def xa_ecc_red(acc, f):
-    if al_num_eq(f, 0):
-        return xa_ecc_red25519(acc)
-    else:
-        return xa_ecc_store4(xa_ecc_redp256_reg(acc), 12)
+    return xa_ecc_red_k(acc, f, None)
 
 # Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1.
 # local
@@ -3418,24 +3456,404 @@ def xa_rt_ecc_mul_onto(acc, lbl, f):
     a0 = xa_asm(acc, label(lbl), push(3), push(5), push(12), push(13), push(14), push(15), mov_rr(3, 2))
     return xa_ecc_exit(xa_ecc_red(xa_ecc_prod(a0, 3), f))
 
+# Emit `imul r64` (`REX.W F7 /5`): signed 64x64 -> 128-bit `rdx:rax = rax * r64`.
+# local
+def xa_ecc_imul_r(acc, r):
+    return xa_aead_emit_bytes(acc, [(72 + (1 if (r >= 8) else 0)), 247, (232 + (r % 8))])
+
+# Signed 128-bit arithmetic shift right by 59 of `(hi:lo)` in registers `(rh:rl)` using scratch `rcx`.
+# local
+def xa_ecc_inv_sar59(acc, rl, rh):
+    return xa_asm(acc, shr_ri(rl, 59), mov_rr(1, rh), shl_ri(1, 5), or_rr(rl, 1), sar_ri(rh, 59))
+
+# Emit one unrolled limb `i` (0..4) of `(f, g) = ((u*f + v*g) >> 59, (q*f + r*g) >> 59)` with static `[rsp+disp]`.
+# local
+def xa_ecc_inv_fg_limb(acc, i):
+    fo = (8 * i)
+    go = (40 + fo)
+    a0 = xa_ecc_imul_r(xa_asm(acc, mov_rm(3, 4, fo), mov_rm(6, 4, go), mov_rr(0, 8)), 3)
+    a1 = (
+        xa_asm(a0, mov_rr(12, 0), mov_rr(13, 2))
+        if al_num_eq(i, 0)
+        else xa_asm(a0, add_rr(12, 0), adc_rr(13, 2))
+    )
+    a2 = xa_asm(xa_ecc_imul_r(xa_asm(a1, mov_rr(0, 9)), 6), add_rr(12, 0), adc_rr(13, 2))
+    a3 = (a2 if al_num_eq(i, 0) else xa_asm(a2, mov_rr(1, 12), and_rr(1, 7), mov_mr(4, (fo - 8), 1)))
+    a4 = xa_ecc_inv_sar59(a3, 12, 13)
+    a5 = xa_ecc_imul_r(xa_asm(a4, mov_rr(0, 10)), 3)
+    a6 = (
+        xa_asm(a5, mov_rr(14, 0), mov_rr(15, 2))
+        if al_num_eq(i, 0)
+        else xa_asm(a5, add_rr(14, 0), adc_rr(15, 2))
+    )
+    a7 = xa_asm(xa_ecc_imul_r(xa_asm(a6, mov_rr(0, 11)), 6), add_rr(14, 0), adc_rr(15, 2))
+    a8 = (a7 if al_num_eq(i, 0) else xa_asm(a7, mov_rr(1, 14), and_rr(1, 7), mov_mr(4, (go - 8), 1)))
+    return xa_ecc_inv_sar59(a8, 14, 15)
+
+# Emit one unrolled limb `i` (1..4) of `(d, e) = ((u*d + v*e + md*P) >> 59, (q*d + r*e + me*P) >> 59)`; `p_off` = -1 skips P[2]=0.
+# local
+def xa_ecc_inv_de_limb(acc, i, p_off):
+    do = (80 + (8 * i))
+    eo = (120 + (8 * i))
+    a0 = xa_asm(
+        xa_ecc_imul_r(xa_asm(acc, mov_rm(3, 4, do), mov_rm(6, 4, eo), mov_rr(0, 8)), 3),
+        add_rr(12, 0),
+        adc_rr(13, 2)
+    )
+    a1 = xa_asm(xa_ecc_imul_r(xa_asm(a0, mov_rr(0, 9)), 6), add_rr(12, 0), adc_rr(13, 2))
+    a2 = (
+        a1
+        if (p_off < 0)
+        else xa_asm(
+            xa_ecc_imul_r(xa_asm(a1, mov_rm(1, 4, p_off), mov_rm(0, 4, 224)), 1),
+            add_rr(12, 0),
+            adc_rr(13, 2)
+        )
+    )
+    a3 = xa_ecc_inv_sar59(xa_asm(a2, mov_rr(1, 12), and_rr(1, 7), mov_mr(4, (do - 8), 1)), 12, 13)
+    a4 = xa_asm(xa_ecc_imul_r(xa_asm(a3, mov_rr(0, 10)), 3), add_rr(14, 0), adc_rr(15, 2))
+    a5 = xa_asm(xa_ecc_imul_r(xa_asm(a4, mov_rr(0, 11)), 6), add_rr(14, 0), adc_rr(15, 2))
+    a6 = (
+        a5
+        if (p_off < 0)
+        else xa_asm(
+            xa_ecc_imul_r(xa_asm(a5, mov_rm(1, 4, p_off), mov_rm(0, 4, 232)), 1),
+            add_rr(14, 0),
+            adc_rr(15, 2)
+        )
+    )
+    return xa_ecc_inv_sar59(xa_asm(a6, mov_rr(1, 14), and_rr(1, 7), mov_mr(4, (eo - 8), 1)), 14, 15)
+
+# Unrolled 5-limb normalization helpers over static `[rsp+80..112]` (d), `[rsp+160..192]` (t), `[rsp+240..264]` (P59).
+# local
+def xa_ecc_inv_neg5(acc, i):
+    if al_num_eq(i, 5):
+        return acc
+    else:
+        o = (80 + (8 * i))
+        return xa_ecc_inv_neg5(xa_asm(
+            acc,
+            mov_rm(0, 4, o),
+            xor_rr(0, 8),
+            sub_rr(0, 8),
+            add_rr(9, 0),
+            mov_rr(1, 9),
+            and_rr(1, 7),
+            mov_mr(4, o, 1),
+            sar_ri(9, 59)
+        ), (i + 1))
+
+# Conditionally add `P59` (mask in `r8`, carry in `r9`) onto 5-limb `[rsp+80..112]` (`p_off < 0` skips P[2] = 0).
+# local
+def xa_ecc_inv_addp5(acc, i, p_offs):
+    if (p_offs is None):
+        return acc
+    else:
+        o = (80 + (8 * i))
+        po = head(p_offs)
+        a0 = (
+            xa_asm(acc, mov_rm(0, 4, o))
+            if (po < 0)
+            else xa_asm(acc, mov_rm(0, 4, po), and_rr(0, 8), add_rr(0, 9), mov_rr(9, 0), mov_rm(0, 4, o))
+        )
+        return xa_ecc_inv_addp5(xa_asm(a0, add_rr(9, 0), mov_rr(1, 9), and_rr(1, 7), mov_mr(4, o, 1), sar_ri(9, 59)), (i + 1), tail(p_offs))
+
+# Compute 5-limb `t[0..4] = d[0..4] - P59` into `[rsp+160..192]` with signed borrow in `r9` (`p_off < 0` skips P[2] = 0).
+# local
+def xa_ecc_inv_subp5(acc, i, p_offs):
+    if (p_offs is None):
+        return acc
+    else:
+        do = (80 + (8 * i))
+        to = (160 + (8 * i))
+        po = head(p_offs)
+        a0 = (
+            xa_asm(acc, mov_rm(0, 4, do))
+            if (po < 0)
+            else xa_asm(acc, mov_rm(0, 4, do), mov_rm(1, 4, po), sub_rr(0, 1))
+        )
+        return xa_ecc_inv_subp5(xa_asm(a0, add_rr(9, 0), mov_rr(1, 9), and_rr(1, 7), mov_mr(4, to, 1), sar_ri(9, 59)), (i + 1), tail(p_offs))
+
+# Branchlessly select `d[i] = (r8 == 0) ? t[i] : d[i]` across all 5 limbs `[rsp+80..112]` / `[rsp+160..192]`.
+# local
+def xa_ecc_inv_sel5(acc, i):
+    if al_num_eq(i, 5):
+        return acc
+    else:
+        do = (80 + (8 * i))
+        to = (160 + (8 * i))
+        return xa_ecc_inv_sel5(xa_asm(acc, mov_rm(0, 4, do), mov_rm(1, 4, to), test_rr(8, 8), cmovcc("e", 0, 1), mov_mr(4, do, 0)), (i + 1))
+
+# Emit native x86-64 constant-time Bernstein-Yang half-delta safegcd 5x59 Montgomery inverse mod P-256 (entered from
+# `rt_p256_mont_sq_hw` when public `rdx == 0`): 10x59=590 half-delta divsteps, static stack offsets, full 288-B wipe.
+# local
+def xa_rt_p256_inv_onto(acc):
+    lb = ".Lp256_inv_b"
+    ls = ".Lp256_inv_s"
+    la = ".Lp256_inv_a"
+    cn = "ne"
+    a0 = xa_asm(
+        acc,
+        label(".Lp256_inv"),
+        sub_ri(4, 288),
+        mov_mr(4, 200, 7),
+        mov_rm(8, 6, 0),
+        mov_rm(9, 6, 8),
+        mov_rm(10, 6, 16),
+        mov_rm(11, 6, 24),
+        mov_rr(0, 8),
+        mov_rr(1, 9),
+        mov_rr(2, 10),
+        mov_rr(3, 11),
+        xor_rr(14, 14),
+        mov_ri(12, -1),
+        sub_rr(0, 12),
+        mov_ri(12, 4294967295),
+        sbb_rr(1, 12),
+        sbb_rr(2, 14),
+        mov_ri(12, -4294967295),
+        sbb_rr(3, 12),
+        cmovcc("ae", 8, 0),
+        cmovcc("ae", 9, 1),
+        cmovcc("ae", 10, 2),
+        cmovcc("ae", 11, 3),
+        mov_ri(15, 576460752303423487),
+        mov_ri(0, 137438953471),
+        mov_ri(1, 576320014815100928),
+        mov_ri(2, 1048575),
+        mov_mr(4, 0, 15),
+        mov_mr(4, 8, 0),
+        xor_rr(3, 3),
+        mov_mr(4, 16, 3),
+        mov_mr(4, 24, 1),
+        mov_mr(4, 32, 2),
+        mov_mr(4, 264, 15),
+        mov_mr(4, 240, 0),
+        mov_mr(4, 248, 1),
+        mov_mr(4, 256, 2),
+        mov_rr(0, 8),
+        and_rr(0, 15),
+        mov_mr(4, 40, 0),
+        shr_ri(8, 59),
+        mov_rr(0, 9),
+        shl_ri(0, 5),
+        or_rr(0, 8),
+        and_rr(0, 15),
+        mov_mr(4, 48, 0),
+        shr_ri(9, 54),
+        mov_rr(0, 10),
+        shl_ri(0, 10),
+        or_rr(0, 9),
+        and_rr(0, 15),
+        mov_mr(4, 56, 0),
+        shr_ri(10, 49),
+        mov_rr(0, 11),
+        shl_ri(0, 15),
+        or_rr(0, 10),
+        and_rr(0, 15),
+        mov_mr(4, 64, 0),
+        shr_ri(11, 44),
+        mov_mr(4, 72, 11),
+        mov_mr(4, 80, 3),
+        mov_mr(4, 88, 3),
+        mov_mr(4, 96, 3),
+        mov_mr(4, 104, 3),
+        mov_mr(4, 112, 3),
+        mov_ri(0, 3),
+        mov_mr(4, 120, 0),
+        mov_ri(0, 576460202547609568),
+        mov_mr(4, 128, 0),
+        mov_ri(0, 576460752303422463),
+        mov_mr(4, 136, 0),
+        mov_ri(0, 703687441711103),
+        mov_mr(4, 144, 0),
+        mov_mr(4, 152, 3),
+        mov_ri(0, -1),
+        mov_mr(4, 208, 0),
+        mov_ri(0, 10),
+        mov_mr(4, 216, 0),
+        label(lb),
+        mov_ri(8, 1),
+        xor_rr(9, 9),
+        xor_rr(10, 10),
+        mov_ri(11, 1),
+        mov_rm(7, 4, 264),
+        mov_rm(12, 4, 0),
+        and_rr(12, 7),
+        mov_rm(13, 4, 40),
+        and_rr(13, 7),
+        mov_rm(14, 4, 208),
+        mov_ri(15, 59),
+        label(ls),
+        mov_rr(0, 13),
+        and_ri(0, 1),
+        neg_r(0),
+        mov_rr(6, 14),
+        sar_ri(6, 63),
+        and_rr(6, 0),
+        mov_rr(1, 12),
+        neg_r(1),
+        mov_rr(2, 8),
+        neg_r(2),
+        mov_rr(3, 9),
+        neg_r(3),
+        mov_rr(5, 14),
+        not_r(5),
+        test_rr(6, 6),
+        cmovcc(cn, 14, 5),
+        cmovcc(cn, 12, 13),
+        cmovcc(cn, 13, 1),
+        cmovcc(cn, 8, 10),
+        cmovcc(cn, 10, 2),
+        cmovcc(cn, 9, 11),
+        cmovcc(cn, 11, 3),
+        sub_ri(14, 1),
+        mov_rr(1, 12),
+        and_rr(1, 0),
+        add_rr(13, 1),
+        sar_ri(13, 1),
+        mov_rr(2, 8),
+        and_rr(2, 0),
+        add_rr(10, 2),
+        shl_ri(8, 1),
+        mov_rr(3, 9),
+        and_rr(3, 0),
+        add_rr(11, 3),
+        shl_ri(9, 1),
+        sub_ri(15, 1),
+        jcc(cn, ls),
+        mov_mr(4, 208, 14)
+    )
+    a1 = xa_asm(
+        xa_ecc_inv_fg_limb(xa_ecc_inv_fg_limb(xa_ecc_inv_fg_limb(xa_ecc_inv_fg_limb(xa_ecc_inv_fg_limb(a0, 0), 1), 2), 3), 4),
+        mov_mr(4, 32, 12),
+        mov_mr(4, 72, 14),
+        mov_rm(1, 4, 112),
+        sar_ri(1, 63),
+        mov_rm(6, 4, 152),
+        sar_ri(6, 63),
+        mov_rr(0, 8),
+        and_rr(0, 1),
+        mov_rr(3, 9),
+        and_rr(3, 6),
+        add_rr(0, 3),
+        mov_mr(4, 224, 0),
+        mov_rr(0, 10),
+        and_rr(0, 1),
+        mov_rr(3, 11),
+        and_rr(3, 6),
+        add_rr(0, 3),
+        mov_mr(4, 232, 0),
+        mov_rm(3, 4, 80),
+        mov_rm(6, 4, 120),
+        mov_rr(0, 8)
+    )
+    a2 = xa_asm(xa_ecc_imul_r(a1, 3), mov_rr(12, 0), mov_rr(13, 2), mov_rr(0, 9))
+    a3 = xa_asm(xa_ecc_imul_r(a2, 6), add_rr(12, 0), adc_rr(13, 2), mov_rr(0, 10))
+    a4 = xa_asm(xa_ecc_imul_r(a3, 3), mov_rr(14, 0), mov_rr(15, 2), mov_rr(0, 11))
+    a5 = xa_asm(
+        xa_ecc_imul_r(a4, 6),
+        add_rr(14, 0),
+        adc_rr(15, 2),
+        mov_rm(0, 4, 224),
+        mov_rr(1, 0),
+        sub_rr(1, 12),
+        and_rr(1, 7),
+        sub_rr(0, 1),
+        mov_mr(4, 224, 0)
+    )
+    a6 = xa_ecc_inv_sar59(xa_asm(xa_ecc_imul_r(a5, 7), add_rr(12, 0), adc_rr(13, 2)), 12, 13)
+    a7 = xa_asm(
+        a6,
+        mov_rm(0, 4, 232),
+        mov_rr(1, 0),
+        sub_rr(1, 14),
+        and_rr(1, 7),
+        sub_rr(0, 1),
+        mov_mr(4, 232, 0)
+    )
+    a8 = xa_ecc_inv_sar59(xa_asm(xa_ecc_imul_r(a7, 7), add_rr(14, 0), adc_rr(15, 2)), 14, 15)
+    a9 = xa_asm(
+        xa_ecc_inv_de_limb(xa_ecc_inv_de_limb(xa_ecc_inv_de_limb(xa_ecc_inv_de_limb(a8, 1, 240), 2, -1), 3, 248), 4, 256),
+        mov_mr(4, 112, 12),
+        mov_mr(4, 152, 14),
+        mov_rm(0, 4, 216),
+        sub_ri(0, 1),
+        mov_mr(4, 216, 0),
+        jcc(cn, lb),
+        mov_rm(8, 4, 32),
+        sar_ri(8, 63),
+        xor_rr(9, 9)
+    )
+    a10 = xa_asm(
+        xa_ecc_inv_neg5(a9, 0),
+        shl_ri(9, 59),
+        mov_rm(0, 4, 112),
+        add_rr(0, 9),
+        mov_mr(4, 112, 0),
+        mov_ri(10, 2),
+        label(la),
+        mov_rm(8, 4, 112),
+        sar_ri(8, 63),
+        xor_rr(9, 9)
+    )
+    a11 = xa_asm(
+        xa_ecc_inv_addp5(a10, 0, [264, 240, -1, 248, 256]),
+        shl_ri(9, 59),
+        mov_rm(0, 4, 112),
+        add_rr(0, 9),
+        mov_mr(4, 112, 0),
+        sub_ri(10, 1),
+        jcc(cn, la),
+        xor_rr(9, 9)
+    )
+    a12 = xa_asm(
+        xa_ecc_inv_subp5(a11, 0, [264, 240, -1, 248, 256]),
+        shl_ri(9, 59),
+        mov_rm(0, 4, 192),
+        add_rr(0, 9),
+        mov_mr(4, 192, 0),
+        mov_rr(8, 0),
+        sar_ri(8, 63)
+    )
+    a13 = xa_asm(
+        xa_ecc_inv_sel5(a12, 0),
+        mov_rm(7, 4, 200),
+        mov_rm(8, 4, 80),
+        mov_rm(9, 4, 88),
+        mov_rm(10, 4, 96),
+        mov_rm(11, 4, 104),
+        mov_rm(12, 4, 112),
+        mov_rr(0, 9),
+        shl_ri(0, 59),
+        or_rr(0, 8),
+        mov_mr(7, 0, 0),
+        shr_ri(9, 5),
+        mov_rr(0, 10),
+        shl_ri(0, 54),
+        or_rr(0, 9),
+        mov_mr(7, 8, 0),
+        shr_ri(10, 10),
+        mov_rr(0, 11),
+        shl_ri(0, 49),
+        or_rr(0, 10),
+        mov_mr(7, 16, 0),
+        shr_ri(11, 15),
+        shl_ri(12, 44),
+        or_rr(12, 11),
+        mov_mr(7, 24, 12)
+    )
+    return xa_ecc_fused_exit(a13, 288, 9)
+
 # Emit `lbl(rdi = d, rsi = a, rdx = n)`: d = a^(2^n) in field f (n >= 1 squarings; the public count lives at [rsp]).
+# For P-256 (`f = 1`), public `n == 0` dispatches to native constant-time safegcd Montgomery inversion `a^-1 mod P`.
 # local
 def xa_rt_ecc_sq_onto(acc, lbl, f):
     lp = (".L" + lbl + "_lp")
-    a0 = xa_asm(
-        acc,
-        label(lbl),
-        push(3),
-        push(5),
-        push(12),
-        push(13),
-        push(14),
-        push(15),
-        push(2),
-        label(lp)
-    )
-    a1 = xa_ecc_red(xa_ecc_sqr(a0), f)
-    return xa_ecc_exit(xa_asm(
+    a0 = xa_asm(acc, label(lbl), push(3), push(5), push(12), push(13), push(14), push(15))
+    a0b = (xa_asm(a0, cmp_ri(2, 0), jcc("e", ".Lp256_inv")) if al_num_eq(f, 1) else a0)
+    a1 = xa_ecc_red_k(xa_ecc_sqr(xa_asm(a0b, push(2), label(lp))), f, True)
+    a2 = xa_ecc_exit(xa_asm(
         a1,
         mov_rr(6, 7),
         mov_rm(0, 4, 0),
@@ -3445,6 +3863,10 @@ def xa_rt_ecc_sq_onto(acc, lbl, f):
         pop(0),
         xor_rr(0, 0)
     ))
+    if al_num_eq(f, 1):
+        return xa_rt_p256_inv_onto(a2)
+    else:
+        return a2
 
 # Load [rsi] into r8..r11 and add (sub-p nil) or subtract [rdx] with the carry chain.
 # local
@@ -3544,17 +3966,118 @@ def xa_ecc_p256_csub(acc):
         sbb_rr(11, 2)
     ), 3, 0, 0))
 
-# Double `r8..r11` modulo P-256 in registers (zero memory traffic; preserves r12..r15).
+# Fast cmovc conditional subtraction of P-256 `r8..r11 -= p` (carry in CF, clobbers rax, rcx, rdx, r12..r15).
+# local
+def xa_ecc_p256_csub_fast(acc):
+    a0 = xa_asm(
+        acc,
+        adc_rr(0, 0),
+        mov_rr(12, 8),
+        mov_rr(13, 9),
+        mov_rr(14, 10),
+        mov_rr(15, 11),
+        mov_ri(1, 4294967295),
+        mov_ri(2, -4294967295)
+    )
+    a1 = xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(a0, 5, 8, -1), sbb_rr(9, 1)), 3, 10, 0)
+    a2 = xa_ecc_grp1_i8(xa_asm(a1, sbb_rr(11, 2)), 3, 0, 0)
+    return xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(a2, 8, 12), 9, 13), 10, 14), 11, 15)
+
+# Double `r8..r11` modulo P-256 in registers using cmovc (clobbers r12..r15).
+# local
+def xa_ecc_p256_dbl_fast(acc):
+    return xa_ecc_p256_csub_fast(xa_asm(acc, xor_rr(0, 0), add_rr(8, 8), adc_rr(9, 9), adc_rr(10, 10), adc_rr(11, 11)))
+
+# Double `r8..r11` modulo P-256 in registers (preserves r12..r15 for mul-mul3).
 # local
 def xa_ecc_p256_dbl_reg(acc):
     return xa_ecc_p256_csub(xa_asm(acc, xor_rr(0, 0), add_rr(8, 8), adc_rr(9, 9), adc_rr(10, 10), adc_rr(11, 11)))
+
+# Fast P-256 add/sub `[rdi] = [rsi] +- [rdx]` using cmovc (clobbers r12..r15; for fused point leaves only).
+# local
+def xa_ecc_p256_addsub_fast(acc, sub_p):
+    a1 = xa_ecc_load_op(xa_asm(acc, xor_rr(0, 0)), sub_p)
+    if al_truthy(sub_p):
+        a2 = xa_asm(
+            a1,
+            sbb_rr(0, 0),
+            mov_rr(12, 8),
+            mov_rr(13, 9),
+            mov_rr(14, 10),
+            mov_rr(15, 11),
+            mov_ri(1, 4294967295),
+            mov_ri(2, -4294967295)
+        )
+        a3 = xa_asm(
+            xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(a2, 0, 12, -1), adc_rr(13, 1)), 2, 14, 0),
+            adc_rr(15, 2),
+            add_rr(0, 0)
+        )
+        return xa_ecc_store4(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(a3, 8, 12), 9, 13), 10, 14), 11, 15), 8)
+    else:
+        return xa_ecc_store4(xa_ecc_p256_csub_fast(a1), 8)
 
 # Copy `r12..r15` into `r8..r11` (zero-latency mov-elimination on Zen 4).
 # local
 def xa_ecc_mv12_8(acc):
     return xa_asm(acc, mov_rr(8, 12), mov_rr(9, 13), mov_rr(10, 14), mov_rr(11, 15))
 
-# Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / sqr-dbl3 / mul-dbl48 / mul-mul3).
+# Subtract `[rdx]` from `r12..r15` modulo P-256 in registers using cmovc (clobbers rax, rcx, rdx, r8..r11).
+# local
+def xa_ecc_p256_subm_r12(acc):
+    a0 = xa_asm(
+        xa_aead_gm(xa_aead_gm(xa_aead_gm(xa_aead_gm(acc, [43], 12, 2, 0, None), [27], 13, 2, 8, None), [27], 14, 2, 16, None), [27], 15, 2, 24, None),
+        sbb_rr(0, 0),
+        mov_rr(8, 12),
+        mov_rr(9, 13),
+        mov_rr(10, 14),
+        mov_rr(11, 15),
+        mov_ri(1, 4294967295),
+        mov_ri(2, -4294967295)
+    )
+    a1 = xa_asm(
+        xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(a0, 0, 8, -1), adc_rr(9, 1)), 2, 10, 0),
+        adc_rr(11, 2),
+        add_rr(0, 0)
+    )
+    return xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(a1, 12, 8), 13, 9), 14, 10), 15, 11)
+
+# Constant-time divide `r12..r15` by 2 modulo P-256: adds `p` if odd, then shifts right 1 bit across 257 bits.
+# local
+def xa_ecc_p256_half_r12(acc):
+    return xa_asm(
+        acc,
+        mov_rr(0, 12),
+        and_ri(0, 1),
+        neg_r(0),
+        mov_ri(1, 4294967295),
+        mov_ri(2, -4294967295),
+        and_rr(1, 0),
+        and_rr(2, 0),
+        xor_rr(8, 8),
+        add_rr(12, 0),
+        adc_rr(13, 1),
+        adc_rr(14, 8),
+        adc_rr(15, 2),
+        adc_rr(8, 8),
+        shr_ri(12, 1),
+        mov_rr(0, 13),
+        shl_ri(0, 63),
+        or_rr(12, 0),
+        shr_ri(13, 1),
+        mov_rr(0, 14),
+        shl_ri(0, 63),
+        or_rr(13, 0),
+        shr_ri(14, 1),
+        mov_rr(0, 15),
+        shl_ri(0, 63),
+        or_rr(14, 0),
+        shr_ri(15, 1),
+        shl_ri(8, 63),
+        or_rr(15, 8)
+    )
+
+# Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / mul-sdbl / sqr-half / sqr-sub / mul-sub / mul-mul3).
 # local
 def xa_ecc_emit_op(acc, f, po, qo, ins):
     k = head(ins)
@@ -3565,35 +4088,44 @@ def xa_ecc_emit_op(acc, f, po, qo, ins):
         return xa_ecc_red(xa_ecc_prod(a0, 3), f)
     elif al_eq(k, sym("sqr")):
         a0 = xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo)
-        return xa_ecc_red(xa_ecc_sqr(a0), f)
+        return xa_ecc_red_k(xa_ecc_sqr(a0), f, True)
     elif al_eq(k, sym("copy")):
         a0 = xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo)
         return xa_ecc_store4(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(a0, 8, 6, 0), 9, 6, 8), 10, 6, 16), 11, 6, 24), 8)
     elif al_eq(k, sym("dbl")):
         a0 = xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo)
         a1 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(a0, 8, 6, 0), 9, 6, 8), 10, 6, 16), 11, 6, 24)
-        return xa_ecc_store4(xa_ecc_p256_dbl_reg(a1), 8)
+        return xa_ecc_store4(xa_ecc_p256_dbl_fast(a1), 8)
     elif al_eq(k, sym("mul-dbl")):
         a0 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
         a1 = xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_prod(a0, 3)))
-        return xa_ecc_store4(xa_ecc_p256_dbl_reg(a1), 8)
-    elif al_eq(k, sym("sqr-dbl3")):
-        a0 = xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo)
-        a1 = xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_sqr(a0)))
-        return xa_ecc_store4(xa_ecc_p256_dbl_reg(xa_ecc_p256_dbl_reg(xa_ecc_p256_dbl_reg(a1))), 8)
-    elif al_eq(k, sym("mul-dbl48")):
+        return xa_ecc_store4(xa_ecc_p256_dbl_fast(a1), 8)
+    elif al_eq(k, sym("mul-sdbl")):
         a0 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
-        a1 = xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_prod(a0, 3)))
-        a2 = xa_ecc_store4(xa_ecc_p256_dbl_reg(xa_ecc_p256_dbl_reg(a1)), 8)
-        return xa_ecc_store4(xa_ecc_addr(xa_ecc_p256_dbl_reg(a2), 7, nth(4, ins), po, qo), 8)
+        a1 = xa_ecc_store4(xa_ecc_redp256_reg(xa_ecc_prod(a0, 3)), 12)
+        return xa_ecc_store4(xa_ecc_addr(xa_ecc_p256_dbl_fast(xa_ecc_mv12_8(a1)), 7, nth(4, ins), po, qo), 8)
+    elif al_eq(k, sym("sqr-half")):
+        a0 = xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo)
+        return xa_ecc_store4(xa_ecc_p256_half_r12(xa_ecc_redp256_reg_k(xa_ecc_sqr(a0), True)), 12)
+    elif al_eq(k, sym("sqr-sub")):
+        a0 = xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo)
+        a1 = xa_ecc_addr(xa_ecc_redp256_reg_k(xa_ecc_sqr(a0), True), 2, nth(3, ins), po, qo)
+        return xa_ecc_store4(xa_ecc_p256_subm_r12(a1), 12)
+    elif al_eq(k, sym("mul-sub")):
+        a0 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
+        a1 = xa_ecc_addr(xa_ecc_redp256_reg(xa_ecc_prod(a0, 3)), 2, nth(4, ins), po, qo)
+        return xa_ecc_store4(xa_ecc_p256_subm_r12(a1), 12)
     elif al_eq(k, sym("mul-mul3")):
         a0 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo), 3, nth(3, ins), po, qo)
         a1 = xa_ecc_p256_dbl_reg(xa_ecc_mv12_8(xa_ecc_redp256_reg(xa_ecc_prod(a0, 3))))
-        a2 = xa_ecc_p256_csub(xa_asm(a1, xor_rr(0, 0), add_rr(8, 12), adc_rr(9, 13), adc_rr(10, 14), adc_rr(11, 15)))
+        a2 = xa_ecc_p256_csub_fast(xa_asm(a1, xor_rr(0, 0), add_rr(8, 12), adc_rr(9, 13), adc_rr(10, 14), adc_rr(11, 15)))
         return xa_ecc_store4(a2, 8)
     else:
         a0 = xa_ecc_addr(xa_ecc_addr(xa_ecc_addr(acc, 7, d, po, qo), 6, a, po, qo), 2, nth(3, ins), po, qo)
-        return xa_ecc_addsub_body(a0, f, al_eq(k, sym("sub")))
+        if al_num_eq(f, 1):
+            return xa_ecc_p256_addsub_fast(a0, al_eq(k, sym("sub")))
+        else:
+            return xa_ecc_addsub_body(a0, f, al_eq(k, sym("sub")))
 
 # Emit a sequence of fused field operations in field `f`.
 # local
@@ -3624,7 +4156,8 @@ def xa_ecc_cswap4(acc, oa, ob, k):
 def xa_ecc_fused_exit(acc, fsz, ny):
     return xa_ecc_exit(xa_asm(xa_aead_wipe16(xa_asm(acc, pxor_xx(1, 1)), 0, (ny * 2)), add_ri(4, fsz)))
 
-# Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z).
+# Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z),
+# staging `(X, Y, Z)` at fixed stack slots `[rsp+0..95]` with zero-stall op schedule, `Y2 = 2Y`, `half(16Y^4)`.
 # local
 def xa_rt_p256_dbl_onto(acc):
     a0 = xa_asm(
@@ -3636,31 +4169,48 @@ def xa_rt_p256_dbl_onto(acc):
         push(13),
         push(14),
         push(15),
-        sub_ri(4, 256),
-        mov_mr(4, 224, 7),
-        mov_mr(4, 232, 6),
+        sub_ri(4, 320),
+        mov_mr(4, 288, 7),
+        mov_mr(4, 296, 6)
+    )
+    a1 = xa_asm(
+        xa_ecc_run_seq(a0, 1, 288, 288, [
+            [sym("copy"), 0, cons(sym("p"), 0)],
+            [sym("copy"), 32, cons(sym("p"), 32)],
+            [sym("copy"), 64, cons(sym("p"), 64)]
+        ]),
         label(".Lpdbl_lp")
     )
     ops = [
-        [sym("sqr"), 0, cons(sym("p"), 64)],
-        [sym("sqr"), 32, cons(sym("p"), 32)],
-        [sym("mul-dbl48"), 128, cons(sym("p"), 0), 32, 160],
-        [sym("sub"), 96, cons(sym("p"), 0), 0],
-        [sym("add"), 64, cons(sym("p"), 0), 0],
-        [sym("mul-mul3"), 96, 96, 64],
-        [sym("sqr"), 192, 96],
-        [sym("sub"), cons(sym("p"), 0), 192, 160],
-        [sym("mul-dbl"), cons(sym("p"), 64), cons(sym("p"), 32), cons(sym("p"), 64)],
-        [sym("sub"), 160, 128, cons(sym("p"), 0)],
-        [sym("mul"), 160, 96, 160],
-        [sym("sqr-dbl3"), 192, 32],
-        [sym("sub"), cons(sym("p"), 32), 160, 192]
+        [sym("sqr"), 96, 64],
+        [sym("dbl"), 128, 32],
+        [sym("sub"), 224, 0, 96],
+        [sym("mul"), 64, 128, 64],
+        [sym("add"), 96, 0, 96],
+        [sym("sqr"), 128, 128],
+        [sym("mul-mul3"), 224, 224, 96],
+        [sym("mul-sdbl"), 160, 0, 128, 192],
+        [sym("sqr-half"), 256, 128],
+        [sym("sqr-sub"), 0, 224, 192],
+        [sym("sub"), 160, 160, 0],
+        [sym("mul-sub"), 32, 224, 160, 256]
     ]
-    a1 = xa_ecc_run_seq(a0, 1, 224, 224, ops)
-    return xa_ecc_fused_exit(xa_asm(a1, mov_rm(0, 4, 232), sub_ri(0, 1), mov_mr(4, 232, 0), jcc("ne", ".Lpdbl_lp")), 256, 8)
+    a2 = xa_asm(
+        xa_ecc_run_seq(a1, 1, 288, 288, ops),
+        mov_rm(0, 4, 296),
+        sub_ri(0, 1),
+        mov_mr(4, 296, 0),
+        jcc("ne", ".Lpdbl_lp")
+    )
+    a3 = xa_ecc_run_seq(a2, 1, 288, 288, [
+        [sym("copy"), cons(sym("p"), 0), 0],
+        [sym("copy"), cons(sym("p"), 32), 32],
+        [sym("copy"), cons(sym("p"), 64), 64]
+    ])
+    return xa_ecc_fused_exit(a3, 320, 10)
 
-# Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q,
-# storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (constant-time conditional negate, zero secret branches).
+# Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q
+# (Q affine 64 B), storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (compact ~5.8 KB, zero L1i thrash).
 # local
 def xa_rt_p256_madd_onto(acc):
     a0 = xa_asm(
@@ -3713,10 +4263,8 @@ def xa_rt_p256_madd_onto(acc):
     a4 = xa_asm(
         xa_ecc_run_seq(a3, 1, 256, 264, [
             [sym("mul"), 96, 0, 128],
-            [sym("sqr"), 160, 32],
-            [sym("mul"), 64, cons(sym("p"), 0), 128],
-            [sym("sub"), 160, 160, 96],
-            [sym("dbl"), 192, 64],
+            [sym("sqr-sub"), 160, 32, 96],
+            [sym("mul-sdbl"), 64, cons(sym("p"), 0), 128, 192],
             [sym("mul"), 128, cons(sym("p"), 32), 96],
             [sym("sub"), cons(sym("p"), 0), 160, 192],
             [sym("sub"), 160, 64, cons(sym("p"), 0)],
@@ -3728,7 +4276,7 @@ def xa_rt_p256_madd_onto(acc):
         mov_mr(4, 280, 12)
     )
     a5 = xa_asm(
-        xa_ecc_run_seq(a4, 1, 256, 264, [[sym("mul"), 160, 32, 160], [sym("sub"), cons(sym("p"), 32), 160, 128]]),
+        xa_ecc_run_seq(a4, 1, 256, 264, [[sym("mul-sub"), cons(sym("p"), 32), 32, 160, 128]]),
         mov_rm(8, 4, 280),
         mov_rr(9, 8),
         neg_r(9),
@@ -3909,6 +4457,11 @@ def xa_ecc_lkp_exit(acc):
         ret()
     )
 
+# Broadcast clamped index `r8` (`< n`, else `n`) into `ymm7`, zero `ymm8`, set `ymm9 = 1`, `ymm6 = 2` for unrolled AVX2 lookup.
+# local
+def xa_ecc_lkp_bcast(acc, n):
+    return xa_aead_vx(xa_aead_vex256(xa_aead_vx(xa_aead_vx(xa_aead_vx(xa_ecc_vmovq(xa_asm(acc, mov_ri(10, n), cmp_ri(8, n), cmovcc("b", 10, 8)), 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1), 1, 1, 1, 8, 118, 9, 8, -1), 1, 9, 114, 2, 9, 31), 1, 1, 1, 9, 254, 6, 9, -1)
+
 # Emit `rt_ecc_lookup_hw(rdi = dp, rsi = tp, rdx = c, rcx = e, r8 = k)`: constant-time AVX2 masked table lookup
 # for `c = 2` (P-256) or `c = 3` (Ed25519) 32-byte slots across `e` entries; caller-saved registers only.
 # local
@@ -3918,15 +4471,16 @@ def xa_rt_ecc_lookup_onto(acc):
         label("rt_ecc_lookup_hw"),
         cmp_ri(2, 3),
         jcc("e", ".Llkp_c3"),
+        cmp_ri(1, 16),
+        jcc("e", ".Llkp_e16"),
         cmp_ri(1, 8),
-        jcc("ne", ".Llkp_c2"),
-        mov_ri(10, 8),
-        cmp_ri(8, 8),
-        cmovcc("b", 10, 8)
+        jcc("ne", ".Llkp_c2")
     )
-    a1 = xa_aead_vx(xa_aead_vex256(xa_aead_vx(xa_aead_vx(xa_aead_vx(xa_ecc_vmovq(a0, 7, 10), 1, 1, 2, 0, 88, 7, 7, -1), 1, 1, 1, 8, 239, 8, 8, -1), 1, 1, 1, 8, 118, 9, 8, -1), 1, 9, 114, 2, 9, 31), 1, 1, 1, 9, 254, 6, 9, -1)
+    a1 = xa_ecc_lkp_bcast(a0, 8)
+    a1b = xa_asm(xa_ecc_lkp_exit(xa_ecc_lkp_c2e(a1, 0, 4)), label(".Llkp_e16"))
+    a1c = xa_ecc_lkp_bcast(a1b, 16)
     a2 = xa_asm(
-        xa_aead_vzeroall(xa_asm(xa_ecc_lkp_exit(xa_ecc_lkp_c2e8(a1, 0)), label(".Llkp_c2"))),
+        xa_aead_vzeroall(xa_asm(xa_ecc_lkp_exit(xa_ecc_lkp_c2e(a1c, 0, 8)), label(".Llkp_c2"))),
         xor_rr(9, 9),
         cmp_ri(1, 0),
         jcc("e", ".Llkp_st")

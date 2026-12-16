@@ -822,9 +822,10 @@ private func xaA64aeCbcmacIr(_ lbl: Any?) -> Any? {
         let __th_4 = xaA64C4("ldr-x", 12, 15, 16, __th_3)
         let __th_5 = xaA64C4("ldr-x", 13, 15, 24, __th_4)
         let __th_6 = xaA64C2("lbl", ".La_cm_lp", __th_5)
-        let __th_7 = xaA64C3("cbz", 13, ".La_cm_dn", __th_6)
-        let __th_8 = xaA64C4("ldr-q", 1, 12, 0, __th_7)
-        return xaA64C4("v-eor", 0, 0, 1, __th_8)
+        let __th_7 = xaA64C3("cmp-i", 13, 0, __th_6)
+        let __th_8 = xaA64C3("bcond", "le", ".La_cm_dn", __th_7)
+        let __th_9 = xaA64C4("ldr-q", 1, 12, 0, __th_8)
+        return xaA64C4("v-eor", 0, 0, 1, __th_9)
     }())
     return reverse(
         ({

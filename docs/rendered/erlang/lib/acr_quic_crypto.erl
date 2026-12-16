@@ -461,8 +461,9 @@ unmask_short_cipher(Cipher, Pkt, Pnoff, End, Hp, Largest) ->
             (Cipher =:= cipher_chacha20_poly1305()))) orelse
         (not (al_len(Hp) =:= Klen)) orelse
         (Pnoff < 1) orelse
-        (al_wrap((Pnoff + 20)) > End) orelse
         (End > al_len(Pkt)) orelse
+        (End < 20) orelse
+        (Pnoff > al_wrap((End - 20))) orelse
         (not ((al_at(Pkt, 0) band 128) =:= 0))) of
         true -> nil;
         false ->
@@ -524,8 +525,9 @@ unmask_short_slot_cipher(Cipher, Pkt, Pnoff, End, HpSlot, Hp, Largest) ->
             (Cipher =:= cipher_aes_256_gcm()) orelse
             (Cipher =:= cipher_chacha20_poly1305()))) orelse
         (Pnoff < 1) orelse
-        (al_wrap((Pnoff + 20)) > End) orelse
         (End > al_len(Pkt)) orelse
+        (End < 20) orelse
+        (Pnoff > al_wrap((End - 20))) orelse
         (not ((al_at(Pkt, 0) band 128) =:= 0))) of
         true -> nil;
         false -> case ((Cipher =:= cipher_aes_128_gcm()) andalso
@@ -714,8 +716,9 @@ unprotect_args_ok(Cipher, Pkt, Pnoff, End, Long, Key, Iv, Hp) ->
         (al_len(Hp) =:= Klen) andalso
         (al_len(Iv) =:= 12) andalso
         (Pnoff >= 1) andalso
-        (al_wrap((Pnoff + 20)) =< End) andalso
         (End =< al_len(Pkt)) andalso
+        (End >= 20) andalso
+        (Pnoff =< al_wrap((End - 20))) andalso
         (Long =:= (not ((al_at(Pkt, 0) band 128) =:= 0)))).
 
 %% Remove header protection and authenticate pkt for an explicit suite as (pn . (plaintext . first-byte)), or

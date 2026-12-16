@@ -2050,6 +2050,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_sha384") ||
         al_equal(nm, "rt_b_bytes_sha1") ||
         al_equal(nm, "rt_b_bytes_hmac_sha256_init") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha384_init") ||
         al_equal(nm, "rt_b_bytes_sha256_midstate") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600_4x")) {
         return int64_t{1};
@@ -2072,7 +2073,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_aes128_ecb_decrypt_block") ||
         al_equal(nm, "rt_b_bytes_aes256_ecb_decrypt_block") ||
         al_equal(nm, "rt_b_bytes_hmac_sha1") ||
-        al_equal(nm, "rt_b_bytes_hmac_sha256_mac")) {
+        al_equal(nm, "rt_b_bytes_hmac_sha256_mac") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha384_mac")) {
         return int64_t{2};
       } else if (al_equal(nm, "rt_b_bytes_patch_u32") ||
         al_equal(nm, "rt_b_bytes_write_file") ||
@@ -2116,7 +2118,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_hkdf_sha256_expand_label")) {
         return int64_t{4};
       } else if (al_equal(nm, "rt_b_bytes_blake2b_param") ||
-        al_equal(nm, "rt_b_bytes_sha256_from_midstate")) {
+        al_equal(nm, "rt_b_bytes_sha256_from_midstate") ||
+        al_equal(nm, "rt_b_bytes_aes128_ccm_star_seal") ||
+        al_equal(nm, "rt_b_bytes_aes128_ccm_star_open")) {
         return int64_t{5};
       } else {
         return int64_t{-1};

@@ -2151,6 +2151,8 @@
       (not (null (xa-sb-has-p "rt_b_secret_slot_hkdf_expand" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_sha512" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_sha384" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_hmac_sha384_init" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_hmac_sha384_mac" rt-names)))
       (not (null (xa-sb-has-p "rt_b_i32_vec_argon2_fill_block" rt-names)))
       (not (null (xa-sb-has-p "rt_fbip_i32_vec_argon2_fill_block" rt-names)))
       (xa-rt-aead-simd-needed-p rt-names)))
@@ -2178,7 +2180,7 @@
 ;;; 9. BMI2 + ADX field multiply leaves for the `i64-vec-ecc` VM (GF(2^255 - 19) and Montgomery P-256)
 ;;; ----------------------------------------------------------------------------
 ;;; `rt_fe25519_mul_hw` / `rt_p256_mont_mul_hw(rdi = d, rsi = a, rdx = b)` and `rt_fe25519_sq_hw` /
-;;; `rt_p256_mont_sq_hw(rdi = d, rsi = a, rdx = n >= 1)` (n squarings) on 4 x 64-bit little-endian slots: a mulx
+;;; `rt_p256_mont_sq_hw(rdi = d, rsi = a, rdx = n)` (n >= 1 squarings; n == 0 runs native CT safegcd inversion mod P) on 4 x 64-bit little-endian slots: a mulx
 ;;; schoolbook product with the two adcx / adox carry chains into r8..r15, then the fold by 38 (result below 2^256)
 ;;; or the word-serial Montgomery reduction (m = t[i] since -p^-1 = 1 mod 2^64, result canonical below p via cmovc).
 ;;; Straight-line code: no secret branch or address, no stack data but the public squaring count; rax..rdx, rsi and
@@ -2244,27 +2246,45 @@
                (sbb-rr 1 1) (and-ri 1 38) (add-rr 8 1))))
     (xa-ecc-store4 a5 8)))
 
-;; One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]),
-;; deferring the carry out of t[i+4] into dead register r(8+i) (for i < 3) or rbx (i = 3): zero adc0 tail.
-(def- xa-ecc-pstep (acc i)
-  (let* ((t (+ 8 i))
-         (c (if (= i 3) 3 t))
-         (a0 (xa-asm (xa-aead-mulx (xa-asm acc (mov-rr 2 t)) 5 1 6) (mov-rr 0 t) (shl-ri 0 32) (shr-ri 2 32)))
-         (a1 (if (= i 3) a0 (xa-asm a0 (xor-rr t t)))))
-    (xa-aead-adc-ri8 (xa-asm a1 (add-rr (+ t 1) 0) (adc-rr (+ t 2) 2) (adc-rr (+ t 3) 1) (adc-rr (+ t 4) 5)) c 0)))
+;; One `T_lo`-only Montgomery step on `r8..r11` with `mulx p3` (`rsi = p3`): rotates `(t0,t1,t2,t3)` with zero
+;; dependency on `r12..r15` and zero overflow in `adc $0, t0` (`hi(m*p3) <= 2^64 - 2^32`). 9 instructions per step.
+(def- xa-ecc-pstep-tlom (acc t0 t1 t2 t3)
+  (let* ((a0 (xa-aead-mulx (xa-asm acc (mov-rr 2 t0)) t0 1 6))
+         (a1 (xa-asm a0 (mov-rr 0 2) (shl-ri 0 32) (shr-ri 2 32))))
+    (xa-aead-adc-ri8 (xa-asm a1 (add-rr t1 0) (adc-rr t2 2) (adc-rr t3 1)) t0 0)))
 
-;; Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` (four deferred-carry steps, 4-op fold, cmovc sub p).
-(def- xa-ecc-redp256-reg (acc)
-  (let* ((a0 (xa-asm acc (mov-ri 6 -4294967295) (xor-rr 3 3)))
-         (a1 (xa-ecc-pstep (xa-ecc-pstep (xa-ecc-pstep (xa-ecc-pstep a0 0) 1) 2) 3))
-         (a2 (xa-asm (xa-aead-adc-ri8 (xa-asm a1 (add-rr 13 8) (adc-rr 14 9) (adc-rr 15 10)) 3 0)
-               (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15) (mov-ri 0 4294967295)))
-         (a3 (xa-ecc-grp1-i8 (xa-asm (xa-ecc-grp1-i8 a2 5 12 -1) (sbb-rr 13 0)) 3 14 0))
-         (a4 (xa-ecc-grp1-i8 (xa-asm a3 (sbb-rr 15 6)) 3 3 0)))
-    (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc a4 12 8) 13 9) 14 10) 15 11)))
+;; One 0-`mulx` `T_lo`-only Montgomery step on `r8..r11`: uses shifts + `sub/sbb` so reduction runs on ALU ports
+;; in parallel with `a^2` `mulx` instructions with zero multiply-port contention. 10 instructions per step.
+(def- xa-ecc-pstep-tlo0 (acc t0 t1 t2 t3)
+  (let ((a0 (xa-asm acc (mov-rr 0 t0) (shl-ri 0 32) (mov-rr 2 t0) (shr-ri 2 32)
+              (mov-rr 1 t0) (sub-rr 1 0) (sbb-rr t0 2))))
+    (xa-aead-adc-ri8 (xa-asm a0 (add-rr t1 0) (adc-rr t2 2) (adc-rr t3 1)) t0 0)))
+
+;; Canonical conditional subtraction `r12..r15 -= p` (top carry in rbx, rsi = p[3]): returns canonical `[0, p-1]` in `r12..r15`.
+(def- xa-ecc-p256-csub-fin (acc)
+  (let* ((a0 (xa-asm acc (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15) (mov-ri 0 4294967295)))
+         (a1 (xa-ecc-grp1-i8 (xa-asm (xa-ecc-grp1-i8 a0 5 12 -1) (sbb-rr 13 0)) 3 14 0))
+         (a2 (xa-ecc-grp1-i8 (xa-asm a1 (sbb-rr 15 6)) 3 3 0)))
+    (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc a2 12 8) 13 9) 14 10) 15 11)))
+
+;; Reduce `r8..r15 * 2^-256 mod p` into canonical `r12..r15` using `T_lo`-only reduction (`mulx` for mul, 0-`mulx` for sqr).
+(def- xa-ecc-redp256-reg-k (acc sqr-p)
+  (let* ((a0 (if sqr-p
+               (xa-ecc-pstep-tlo0 (xa-ecc-pstep-tlo0 (xa-ecc-pstep-tlo0 (xa-ecc-pstep-tlo0 acc 8 9 10 11) 9 10 11 8) 10 11 8 9) 11 8 9 10)
+               (let ((s0 (xa-asm acc (mov-ri 6 -4294967295))))
+                 (xa-ecc-pstep-tlom (xa-ecc-pstep-tlom (xa-ecc-pstep-tlom (xa-ecc-pstep-tlom s0 8 9 10 11) 9 10 11 8) 10 11 8 9) 11 8 9 10))))
+         (a1 (xa-aead-adc-ri8 (xa-asm a0 (xor-rr 3 3) (add-rr 12 8) (adc-rr 13 9) (adc-rr 14 10) (adc-rr 15 11)) 3 0))
+         (a2 (if sqr-p (xa-asm a1 (mov-ri 6 -4294967295)) a1)))
+    (xa-ecc-p256-csub-fin a2)))
+
+;; Default `mul` P-256 reduction (`mulx` `T_lo`).
+(def- xa-ecc-redp256-reg (acc) (xa-ecc-redp256-reg-k acc nil))
+
+;; Reduction for field f (0 = 2^255 - 19, 1 = P-256), choosing `sqr-p` variant for P-256.
+(def- xa-ecc-red-k (acc f sqr-p) (if (= f 0) (xa-ecc-red25519 acc) (xa-ecc-store4 (xa-ecc-redp256-reg-k acc sqr-p) 12)))
 
 ;; Reduction for field f (0 = 2^255 - 19, 1 = P-256).
-(def- xa-ecc-red (acc f) (if (= f 0) (xa-ecc-red25519 acc) (xa-ecc-store4 (xa-ecc-redp256-reg acc) 12)))
+(def- xa-ecc-red (acc f) (xa-ecc-red-k acc f nil))
 
 ;; Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1.
 (def- xa-ecc-exit (acc)
@@ -2276,12 +2296,177 @@
   (let ((a0 (xa-asm acc (label lbl) (push 3) (push 5) (push 12) (push 13) (push 14) (push 15) (mov-rr 3 2))))
     (xa-ecc-exit (xa-ecc-red (xa-ecc-prod a0 3) f))))
 
+;; Emit `imul r64` (`REX.W F7 /5`): signed 64x64 -> 128-bit `rdx:rax = rax * r64`.
+(def- xa-ecc-imul-r (acc r)
+  (xa-aead-emit-bytes acc (list (+ 72 (if (>= r 8) 1 0)) 247 (+ 232 (mod r 8)))))
+
+;; Signed 128-bit arithmetic shift right by 59 of `(hi:lo)` in registers `(rh:rl)` using scratch `rcx`.
+(def- xa-ecc-inv-sar59 (acc rl rh)
+  (xa-asm acc (shr-ri rl 59) (mov-rr 1 rh) (shl-ri 1 5) (or-rr rl 1) (sar-ri rh 59)))
+
+;; Emit one unrolled limb `i` (0..4) of `(f, g) = ((u*f + v*g) >> 59, (q*f + r*g) >> 59)` with static `[rsp+disp]`.
+(def- xa-ecc-inv-fg-limb (acc i)
+  (let* ((fo (* 8 i)) (go (+ 40 fo))
+         (a0 (xa-ecc-imul-r (xa-asm acc (mov-rm 3 4 fo) (mov-rm 6 4 go) (mov-rr 0 8)) 3))
+         (a1 (if (= i 0) (xa-asm a0 (mov-rr 12 0) (mov-rr 13 2)) (xa-asm a0 (add-rr 12 0) (adc-rr 13 2))))
+         (a2 (xa-asm (xa-ecc-imul-r (xa-asm a1 (mov-rr 0 9)) 6) (add-rr 12 0) (adc-rr 13 2)))
+         (a3 (if (= i 0) a2 (xa-asm a2 (mov-rr 1 12) (and-rr 1 7) (mov-mr 4 (- fo 8) 1))))
+         (a4 (xa-ecc-inv-sar59 a3 12 13))
+         (a5 (xa-ecc-imul-r (xa-asm a4 (mov-rr 0 10)) 3))
+         (a6 (if (= i 0) (xa-asm a5 (mov-rr 14 0) (mov-rr 15 2)) (xa-asm a5 (add-rr 14 0) (adc-rr 15 2))))
+         (a7 (xa-asm (xa-ecc-imul-r (xa-asm a6 (mov-rr 0 11)) 6) (add-rr 14 0) (adc-rr 15 2)))
+         (a8 (if (= i 0) a7 (xa-asm a7 (mov-rr 1 14) (and-rr 1 7) (mov-mr 4 (- go 8) 1)))))
+    (xa-ecc-inv-sar59 a8 14 15)))
+
+;; Emit one unrolled limb `i` (1..4) of `(d, e) = ((u*d + v*e + md*P) >> 59, (q*d + r*e + me*P) >> 59)`; `p_off` = -1 skips P[2]=0.
+(def- xa-ecc-inv-de-limb (acc i p-off)
+  (let* ((do (+ 80 (* 8 i))) (eo (+ 120 (* 8 i)))
+         (a0 (xa-asm (xa-ecc-imul-r (xa-asm acc (mov-rm 3 4 do) (mov-rm 6 4 eo) (mov-rr 0 8)) 3) (add-rr 12 0) (adc-rr 13 2)))
+         (a1 (xa-asm (xa-ecc-imul-r (xa-asm a0 (mov-rr 0 9)) 6) (add-rr 12 0) (adc-rr 13 2)))
+         (a2 (if (< p-off 0) a1
+               (xa-asm (xa-ecc-imul-r (xa-asm a1 (mov-rm 1 4 p-off) (mov-rm 0 4 224)) 1) (add-rr 12 0) (adc-rr 13 2))))
+         (a3 (xa-ecc-inv-sar59 (xa-asm a2 (mov-rr 1 12) (and-rr 1 7) (mov-mr 4 (- do 8) 1)) 12 13))
+         (a4 (xa-asm (xa-ecc-imul-r (xa-asm a3 (mov-rr 0 10)) 3) (add-rr 14 0) (adc-rr 15 2)))
+         (a5 (xa-asm (xa-ecc-imul-r (xa-asm a4 (mov-rr 0 11)) 6) (add-rr 14 0) (adc-rr 15 2)))
+         (a6 (if (< p-off 0) a5
+               (xa-asm (xa-ecc-imul-r (xa-asm a5 (mov-rm 1 4 p-off) (mov-rm 0 4 232)) 1) (add-rr 14 0) (adc-rr 15 2)))))
+    (xa-ecc-inv-sar59 (xa-asm a6 (mov-rr 1 14) (and-rr 1 7) (mov-mr 4 (- eo 8) 1)) 14 15)))
+
+;; Unrolled 5-limb normalization helpers over static `[rsp+80..112]` (d), `[rsp+160..192]` (t), `[rsp+240..264]` (P59).
+(def- xa-ecc-inv-neg5 (acc i)
+  (if (= i 5) acc
+    (let ((o (+ 80 (* 8 i))))
+      (xa-ecc-inv-neg5
+        (xa-asm acc (mov-rm 0 4 o) (xor-rr 0 8) (sub-rr 0 8) (add-rr 9 0)
+          (mov-rr 1 9) (and-rr 1 7) (mov-mr 4 o 1) (sar-ri 9 59))
+        (+ i 1)))))
+
+;; Conditionally add `P59` (mask in `r8`, carry in `r9`) onto 5-limb `[rsp+80..112]` (`p_off < 0` skips P[2] = 0).
+(def- xa-ecc-inv-addp5 (acc i p-offs)
+  (if (null p-offs) acc
+    (let* ((o (+ 80 (* 8 i))) (po (car p-offs))
+           (a0 (if (< po 0) (xa-asm acc (mov-rm 0 4 o))
+                 (xa-asm acc (mov-rm 0 4 po) (and-rr 0 8) (add-rr 0 9) (mov-rr 9 0) (mov-rm 0 4 o)))))
+      (xa-ecc-inv-addp5
+        (xa-asm a0 (add-rr 9 0) (mov-rr 1 9) (and-rr 1 7) (mov-mr 4 o 1) (sar-ri 9 59))
+        (+ i 1) (cdr p-offs)))))
+
+;; Compute 5-limb `t[0..4] = d[0..4] - P59` into `[rsp+160..192]` with signed borrow in `r9` (`p_off < 0` skips P[2] = 0).
+(def- xa-ecc-inv-subp5 (acc i p-offs)
+  (if (null p-offs) acc
+    (let* ((do (+ 80 (* 8 i))) (to (+ 160 (* 8 i))) (po (car p-offs))
+           (a0 (if (< po 0) (xa-asm acc (mov-rm 0 4 do))
+                 (xa-asm acc (mov-rm 0 4 do) (mov-rm 1 4 po) (sub-rr 0 1)))))
+      (xa-ecc-inv-subp5
+        (xa-asm a0 (add-rr 9 0) (mov-rr 1 9) (and-rr 1 7) (mov-mr 4 to 1) (sar-ri 9 59))
+        (+ i 1) (cdr p-offs)))))
+
+;; Branchlessly select `d[i] = (r8 == 0) ? t[i] : d[i]` across all 5 limbs `[rsp+80..112]` / `[rsp+160..192]`.
+(def- xa-ecc-inv-sel5 (acc i)
+  (if (= i 5) acc
+    (let ((do (+ 80 (* 8 i))) (to (+ 160 (* 8 i))))
+      (xa-ecc-inv-sel5
+        (xa-asm acc (mov-rm 0 4 do) (mov-rm 1 4 to) (test-rr 8 8) (cmovcc "e" 0 1) (mov-mr 4 do 0))
+        (+ i 1)))))
+
+;; Emit native x86-64 constant-time Bernstein-Yang half-delta safegcd 5x59 Montgomery inverse mod P-256 (entered from
+;; `rt_p256_mont_sq_hw` when public `rdx == 0`): 10x59=590 half-delta divsteps, static stack offsets, full 288-B wipe.
+(def- xa-rt-p256-inv-onto (acc)
+  (let* ((lb ".Lp256_inv_b") (ls ".Lp256_inv_s") (la ".Lp256_inv_a") (cn "ne")
+         (a0 (xa-asm acc (label ".Lp256_inv") (sub-ri 4 288) (mov-mr 4 200 7)
+               ;; Load in[0..3] into r8..r11 and branchlessly reduce mod P-256 once so [p, 2^256) matches portable Fermat.
+               (mov-rm 8 6 0) (mov-rm 9 6 8) (mov-rm 10 6 16) (mov-rm 11 6 24)
+               (mov-rr 0 8) (mov-rr 1 9) (mov-rr 2 10) (mov-rr 3 11) (xor-rr 14 14)
+               (mov-ri 12 -1) (sub-rr 0 12)
+               (mov-ri 12 4294967295) (sbb-rr 1 12)
+               (sbb-rr 2 14)
+               (mov-ri 12 -4294967295) (sbb-rr 3 12)
+               (cmovcc "ae" 8 0) (cmovcc "ae" 9 1) (cmovcc "ae" 10 2) (cmovcc "ae" 11 3)
+               (mov-ri 15 576460752303423487) (mov-ri 0 137438953471)
+               (mov-ri 1 576320014815100928) (mov-ri 2 1048575)
+               (mov-mr 4 0 15) (mov-mr 4 8 0) (xor-rr 3 3) (mov-mr 4 16 3) (mov-mr 4 24 1) (mov-mr 4 32 2)
+               (mov-mr 4 264 15) (mov-mr 4 240 0) (mov-mr 4 248 1) (mov-mr 4 256 2)
+               ;; Unpack reduced r8..r11 -> g[0..4]
+               (mov-rr 0 8) (and-rr 0 15) (mov-mr 4 40 0)
+               (shr-ri 8 59) (mov-rr 0 9) (shl-ri 0 5) (or-rr 0 8) (and-rr 0 15) (mov-mr 4 48 0)
+               (shr-ri 9 54) (mov-rr 0 10) (shl-ri 0 10) (or-rr 0 9) (and-rr 0 15) (mov-mr 4 56 0)
+               (shr-ri 10 49) (mov-rr 0 11) (shl-ri 0 15) (or-rr 0 10) (and-rr 0 15) (mov-mr 4 64 0)
+               (shr-ri 11 44) (mov-mr 4 72 11)
+               ;; Init d = 0, e = R2_59, zeta = -1, batch = 10
+               (mov-mr 4 80 3) (mov-mr 4 88 3) (mov-mr 4 96 3) (mov-mr 4 104 3) (mov-mr 4 112 3)
+               (mov-ri 0 3) (mov-mr 4 120 0)
+               (mov-ri 0 576460202547609568) (mov-mr 4 128 0)
+               (mov-ri 0 576460752303422463) (mov-mr 4 136 0)
+               (mov-ri 0 703687441711103) (mov-mr 4 144 0) (mov-mr 4 152 3)
+               (mov-ri 0 -1) (mov-mr 4 208 0) (mov-ri 0 10) (mov-mr 4 216 0)
+               ;; Outer batch loop (10 iterations)
+               (label lb)
+               (mov-ri 8 1) (xor-rr 9 9) (xor-rr 10 10) (mov-ri 11 1)
+               (mov-rm 7 4 264) (mov-rm 12 4 0) (and-rr 12 7) (mov-rm 13 4 40) (and-rr 13 7)
+               (mov-rm 14 4 208) (mov-ri 15 59)
+               ;; Inner 59 constant-time half-delta divsteps in registers (swap: zeta' = (~zeta) - 1 = -zeta - 2)
+               (label ls)
+               (mov-rr 0 13) (and-ri 0 1) (neg-r 0)
+               (mov-rr 6 14) (sar-ri 6 63) (and-rr 6 0)
+               (mov-rr 1 12) (neg-r 1) (mov-rr 2 8) (neg-r 2) (mov-rr 3 9) (neg-r 3) (mov-rr 5 14) (not-r 5)
+               (test-rr 6 6)
+               (cmovcc cn 14 5) (cmovcc cn 12 13) (cmovcc cn 13 1)
+               (cmovcc cn 8 10) (cmovcc cn 10 2) (cmovcc cn 9 11) (cmovcc cn 11 3)
+               (sub-ri 14 1)
+               (mov-rr 1 12) (and-rr 1 0) (add-rr 13 1) (sar-ri 13 1)
+               (mov-rr 2 8) (and-rr 2 0) (add-rr 10 2) (shl-ri 8 1)
+               (mov-rr 3 9) (and-rr 3 0) (add-rr 11 3) (shl-ri 9 1)
+               (sub-ri 15 1) (jcc cn ls)
+               (mov-mr 4 208 14)))
+         ;; Unrolled update (f, g)
+         (a1 (xa-asm (xa-ecc-inv-fg-limb (xa-ecc-inv-fg-limb (xa-ecc-inv-fg-limb (xa-ecc-inv-fg-limb (xa-ecc-inv-fg-limb a0 0) 1) 2) 3) 4)
+               (mov-mr 4 32 12) (mov-mr 4 72 14)
+               ;; Compute sd, se, md0, me0
+               (mov-rm 1 4 112) (sar-ri 1 63) (mov-rm 6 4 152) (sar-ri 6 63)
+               (mov-rr 0 8) (and-rr 0 1) (mov-rr 3 9) (and-rr 3 6) (add-rr 0 3) (mov-mr 4 224 0)
+               (mov-rr 0 10) (and-rr 0 1) (mov-rr 3 11) (and-rr 3 6) (add-rr 0 3) (mov-mr 4 232 0)
+               ;; i = 0 of (d, e)
+               (mov-rm 3 4 80) (mov-rm 6 4 120) (mov-rr 0 8)))
+         (a2 (xa-asm (xa-ecc-imul-r a1 3) (mov-rr 12 0) (mov-rr 13 2) (mov-rr 0 9)))
+         (a3 (xa-asm (xa-ecc-imul-r a2 6) (add-rr 12 0) (adc-rr 13 2) (mov-rr 0 10)))
+         (a4 (xa-asm (xa-ecc-imul-r a3 3) (mov-rr 14 0) (mov-rr 15 2) (mov-rr 0 11)))
+         (a5 (xa-asm (xa-ecc-imul-r a4 6) (add-rr 14 0) (adc-rr 15 2)
+               (mov-rm 0 4 224) (mov-rr 1 0) (sub-rr 1 12) (and-rr 1 7) (sub-rr 0 1) (mov-mr 4 224 0)))
+         (a6 (xa-ecc-inv-sar59 (xa-asm (xa-ecc-imul-r a5 7) (add-rr 12 0) (adc-rr 13 2)) 12 13))
+         (a7 (xa-asm a6 (mov-rm 0 4 232) (mov-rr 1 0) (sub-rr 1 14) (and-rr 1 7) (sub-rr 0 1) (mov-mr 4 232 0)))
+         (a8 (xa-ecc-inv-sar59 (xa-asm (xa-ecc-imul-r a7 7) (add-rr 14 0) (adc-rr 15 2)) 14 15))
+         ;; Unrolled i = 1, 2 (p2=0 skipped!), 3, 4 of (d, e)
+         (a9 (xa-asm (xa-ecc-inv-de-limb (xa-ecc-inv-de-limb (xa-ecc-inv-de-limb (xa-ecc-inv-de-limb a8 1 240) 2 -1) 3 248) 4 256)
+               (mov-mr 4 112 12) (mov-mr 4 152 14)
+               (mov-rm 0 4 216) (sub-ri 0 1) (mov-mr 4 216 0) (jcc cn lb)
+               ;; Normalize d: negate if f[4] < 0
+               (mov-rm 8 4 32) (sar-ri 8 63) (xor-rr 9 9)))
+         (a10 (xa-asm (xa-ecc-inv-neg5 a9 0) (shl-ri 9 59) (mov-rm 0 4 112) (add-rr 0 9) (mov-mr 4 112 0)
+                (mov-ri 10 2) (label la) (mov-rm 8 4 112) (sar-ri 8 63) (xor-rr 9 9)))
+         (a11 (xa-asm (xa-ecc-inv-addp5 a10 0 '(264 240 -1 248 256))
+                (shl-ri 9 59) (mov-rm 0 4 112) (add-rr 0 9) (mov-mr 4 112 0)
+                (sub-ri 10 1) (jcc cn la) (xor-rr 9 9)))
+         (a12 (xa-asm (xa-ecc-inv-subp5 a11 0 '(264 240 -1 248 256))
+                (shl-ri 9 59) (mov-rm 0 4 192) (add-rr 0 9) (mov-mr 4 192 0) (mov-rr 8 0) (sar-ri 8 63)))
+         (a13 (xa-asm (xa-ecc-inv-sel5 a12 0)
+                ;; Pack d[0..4] -> out32
+                (mov-rm 7 4 200)
+                (mov-rm 8 4 80) (mov-rm 9 4 88) (mov-rm 10 4 96) (mov-rm 11 4 104) (mov-rm 12 4 112)
+                (mov-rr 0 9) (shl-ri 0 59) (or-rr 0 8) (mov-mr 7 0 0)
+                (shr-ri 9 5) (mov-rr 0 10) (shl-ri 0 54) (or-rr 0 9) (mov-mr 7 8 0)
+                (shr-ri 10 10) (mov-rr 0 11) (shl-ri 0 49) (or-rr 0 10) (mov-mr 7 16 0)
+                (shr-ri 11 15) (shl-ri 12 44) (or-rr 12 11) (mov-mr 7 24 12))))
+    (xa-ecc-fused-exit a13 288 9)))
+
 ;; Emit `lbl(rdi = d, rsi = a, rdx = n)`: d = a^(2^n) in field f (n >= 1 squarings; the public count lives at [rsp]).
+;; For P-256 (`f = 1`), public `n == 0` dispatches to native constant-time safegcd Montgomery inversion `a^-1 mod P`.
 (def- xa-rt-ecc-sq-onto (acc lbl f)
   (let* ((lp (cat ".L" lbl "_lp"))
-         (a0 (xa-asm acc (label lbl) (push 3) (push 5) (push 12) (push 13) (push 14) (push 15) (push 2) (label lp)))
-         (a1 (xa-ecc-red (xa-ecc-sqr a0) f)))
-    (xa-ecc-exit (xa-asm a1 (mov-rr 6 7) (mov-rm 0 4 0) (sub-ri 0 1) (mov-mr 4 0 0) (jcc "ne" lp) (pop 0) (xor-rr 0 0)))))
+         (a0 (xa-asm acc (label lbl) (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)))
+         (a0b (if (= f 1) (xa-asm a0 (cmp-ri 2 0) (jcc "e" ".Lp256_inv")) a0))
+         (a1 (xa-ecc-red-k (xa-ecc-sqr (xa-asm a0b (push 2) (label lp))) f t))
+         (a2 (xa-ecc-exit (xa-asm a1 (mov-rr 6 7) (mov-rm 0 4 0) (sub-ri 0 1) (mov-mr 4 0 0) (jcc "ne" lp) (pop 0) (xor-rr 0 0)))))
+    (if (= f 1) (xa-rt-p256-inv-onto a2) a2)))
 
 ;; Load [rsi] into r8..r11 and add (sub-p nil) or subtract [rdx] with the carry chain.
 (def- xa-ecc-load-op (acc sub-p)
@@ -2347,15 +2532,57 @@
         (sbb-rr 9 1) (sbb-rr 10 6) (sbb-rr 11 2))
       3 0 0)))
 
-;; Double `r8..r11` modulo P-256 in registers (zero memory traffic; preserves r12..r15).
+;; Fast cmovc conditional subtraction of P-256 `r8..r11 -= p` (carry in CF, clobbers rax, rcx, rdx, r12..r15).
+(def- xa-ecc-p256-csub-fast (acc)
+  (let* ((a0 (xa-asm acc (adc-rr 0 0) (mov-rr 12 8) (mov-rr 13 9) (mov-rr 14 10) (mov-rr 15 11)
+               (mov-ri 1 4294967295) (mov-ri 2 -4294967295)))
+         (a1 (xa-ecc-grp1-i8 (xa-asm (xa-ecc-grp1-i8 a0 5 8 -1) (sbb-rr 9 1)) 3 10 0))
+         (a2 (xa-ecc-grp1-i8 (xa-asm a1 (sbb-rr 11 2)) 3 0 0)))
+    (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc a2 8 12) 9 13) 10 14) 11 15)))
+
+;; Double `r8..r11` modulo P-256 in registers using cmovc (clobbers r12..r15).
+(def- xa-ecc-p256-dbl-fast (acc)
+  (xa-ecc-p256-csub-fast (xa-asm acc (xor-rr 0 0) (add-rr 8 8) (adc-rr 9 9) (adc-rr 10 10) (adc-rr 11 11))))
+
+;; Double `r8..r11` modulo P-256 in registers (preserves r12..r15 for mul-mul3).
 (def- xa-ecc-p256-dbl-reg (acc)
   (xa-ecc-p256-csub (xa-asm acc (xor-rr 0 0) (add-rr 8 8) (adc-rr 9 9) (adc-rr 10 10) (adc-rr 11 11))))
+
+;; Fast P-256 add/sub `[rdi] = [rsi] +- [rdx]` using cmovc (clobbers r12..r15; for fused point leaves only).
+(def- xa-ecc-p256-addsub-fast (acc sub-p)
+  (let ((a1 (xa-ecc-load-op (xa-asm acc (xor-rr 0 0)) sub-p)))
+    (if sub-p
+      (let* ((a2 (xa-asm a1 (sbb-rr 0 0) (mov-rr 12 8) (mov-rr 13 9) (mov-rr 14 10) (mov-rr 15 11)
+                   (mov-ri 1 4294967295) (mov-ri 2 -4294967295)))
+             (a3 (xa-asm (xa-ecc-grp1-i8 (xa-asm (xa-ecc-grp1-i8 a2 0 12 -1) (adc-rr 13 1)) 2 14 0) (adc-rr 15 2) (add-rr 0 0))))
+        (xa-ecc-store4 (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc a3 8 12) 9 13) 10 14) 11 15) 8))
+      (xa-ecc-store4 (xa-ecc-p256-csub-fast a1) 8))))
 
 ;; Copy `r12..r15` into `r8..r11` (zero-latency mov-elimination on Zen 4).
 (def- xa-ecc-mv12-8 (acc)
   (xa-asm acc (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15)))
 
-;; Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / sqr-dbl3 / mul-dbl48 / mul-mul3).
+;; Subtract `[rdx]` from `r12..r15` modulo P-256 in registers using cmovc (clobbers rax, rcx, rdx, r8..r11).
+(def- xa-ecc-p256-subm-r12 (acc)
+  (let* ((a0 (xa-asm
+               (xa-aead-gm (xa-aead-gm (xa-aead-gm (xa-aead-gm acc '(43) 12 2 0 nil) '(27) 13 2 8 nil) '(27) 14 2 16 nil) '(27) 15 2 24 nil)
+               (sbb-rr 0 0) (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15)
+               (mov-ri 1 4294967295) (mov-ri 2 -4294967295)))
+         (a1 (xa-asm (xa-ecc-grp1-i8 (xa-asm (xa-ecc-grp1-i8 a0 0 8 -1) (adc-rr 9 1)) 2 10 0) (adc-rr 11 2) (add-rr 0 0))))
+    (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc (xa-ecc-cmovc a1 12 8) 13 9) 14 10) 15 11)))
+
+;; Constant-time divide `r12..r15` by 2 modulo P-256: adds `p` if odd, then shifts right 1 bit across 257 bits.
+(def- xa-ecc-p256-half-r12 (acc)
+  (xa-asm acc
+    (mov-rr 0 12) (and-ri 0 1) (neg-r 0)
+    (mov-ri 1 4294967295) (mov-ri 2 -4294967295) (and-rr 1 0) (and-rr 2 0) (xor-rr 8 8)
+    (add-rr 12 0) (adc-rr 13 1) (adc-rr 14 8) (adc-rr 15 2) (adc-rr 8 8)
+    (shr-ri 12 1) (mov-rr 0 13) (shl-ri 0 63) (or-rr 12 0)
+    (shr-ri 13 1) (mov-rr 0 14) (shl-ri 0 63) (or-rr 13 0)
+    (shr-ri 14 1) (mov-rr 0 15) (shl-ri 0 63) (or-rr 14 0)
+    (shr-ri 15 1) (shl-ri 8 63) (or-rr 15 8)))
+
+;; Emit one fused field operation (mul / sqr / add / sub / copy / dbl / mul-dbl / mul-sdbl / sqr-half / sqr-sub / mul-sub / mul-mul3).
 (def- xa-ecc-emit-op (acc f po qo ins)
   (let ((k (car ins)) (d (nth 1 ins)) (a (nth 2 ins)))
     (cond
@@ -2364,35 +2591,41 @@
          (xa-ecc-red (xa-ecc-prod a0 3) f)))
       ((eq k 'sqr)
        (let ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo)))
-         (xa-ecc-red (xa-ecc-sqr a0) f)))
+         (xa-ecc-red-k (xa-ecc-sqr a0) f t)))
       ((eq k 'copy)
        (let ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo)))
          (xa-ecc-store4 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq a0 8 6 0) 9 6 8) 10 6 16) 11 6 24) 8)))
       ((eq k 'dbl)
        (let* ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo))
               (a1 (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq (xa-aead-ldq a0 8 6 0) 9 6 8) 10 6 16) 11 6 24)))
-         (xa-ecc-store4 (xa-ecc-p256-dbl-reg a1) 8)))
+         (xa-ecc-store4 (xa-ecc-p256-dbl-fast a1) 8)))
       ((eq k 'mul-dbl)
        (let* ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 3 (nth 3 ins) po qo))
               (a1 (xa-ecc-mv12-8 (xa-ecc-redp256-reg (xa-ecc-prod a0 3)))))
-         (xa-ecc-store4 (xa-ecc-p256-dbl-reg a1) 8)))
-      ((eq k 'sqr-dbl3)
-       (let* ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo))
-              (a1 (xa-ecc-mv12-8 (xa-ecc-redp256-reg (xa-ecc-sqr a0)))))
-         (xa-ecc-store4 (xa-ecc-p256-dbl-reg (xa-ecc-p256-dbl-reg (xa-ecc-p256-dbl-reg a1))) 8)))
-      ((eq k 'mul-dbl48)
+         (xa-ecc-store4 (xa-ecc-p256-dbl-fast a1) 8)))
+      ((eq k 'mul-sdbl)
        (let* ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 3 (nth 3 ins) po qo))
-              (a1 (xa-ecc-mv12-8 (xa-ecc-redp256-reg (xa-ecc-prod a0 3))))
-              (a2 (xa-ecc-store4 (xa-ecc-p256-dbl-reg (xa-ecc-p256-dbl-reg a1)) 8)))
-         (xa-ecc-store4 (xa-ecc-addr (xa-ecc-p256-dbl-reg a2) 7 (nth 4 ins) po qo) 8)))
+              (a1 (xa-ecc-store4 (xa-ecc-redp256-reg (xa-ecc-prod a0 3)) 12)))
+         (xa-ecc-store4 (xa-ecc-addr (xa-ecc-p256-dbl-fast (xa-ecc-mv12-8 a1)) 7 (nth 4 ins) po qo) 8)))
+      ((eq k 'sqr-half)
+       (let ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo)))
+         (xa-ecc-store4 (xa-ecc-p256-half-r12 (xa-ecc-redp256-reg-k (xa-ecc-sqr a0) t)) 12)))
+      ((eq k 'sqr-sub)
+       (let* ((a0 (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo))
+              (a1 (xa-ecc-addr (xa-ecc-redp256-reg-k (xa-ecc-sqr a0) t) 2 (nth 3 ins) po qo)))
+         (xa-ecc-store4 (xa-ecc-p256-subm-r12 a1) 12)))
+      ((eq k 'mul-sub)
+       (let* ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 3 (nth 3 ins) po qo))
+              (a1 (xa-ecc-addr (xa-ecc-redp256-reg (xa-ecc-prod a0 3)) 2 (nth 4 ins) po qo)))
+         (xa-ecc-store4 (xa-ecc-p256-subm-r12 a1) 12)))
       ((eq k 'mul-mul3)
        (let* ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 3 (nth 3 ins) po qo))
               (a1 (xa-ecc-p256-dbl-reg (xa-ecc-mv12-8 (xa-ecc-redp256-reg (xa-ecc-prod a0 3)))))
-              (a2 (xa-ecc-p256-csub (xa-asm a1 (xor-rr 0 0) (add-rr 8 12) (adc-rr 9 13) (adc-rr 10 14) (adc-rr 11 15)))))
+              (a2 (xa-ecc-p256-csub-fast (xa-asm a1 (xor-rr 0 0) (add-rr 8 12) (adc-rr 9 13) (adc-rr 10 14) (adc-rr 11 15)))))
          (xa-ecc-store4 a2 8)))
       (t
        (let ((a0 (xa-ecc-addr (xa-ecc-addr (xa-ecc-addr acc 7 d po qo) 6 a po qo) 2 (nth 3 ins) po qo)))
-         (xa-ecc-addsub-body a0 f (eq k 'sub)))))))
+         (if (= f 1) (xa-ecc-p256-addsub-fast a0 (eq k 'sub)) (xa-ecc-addsub-body a0 f (eq k 'sub))))))))
 
 ;; Emit a sequence of fused field operations in field `f`.
 (def- xa-ecc-run-seq (acc f po qo ops)
@@ -2415,19 +2648,23 @@
 (def- xa-ecc-fused-exit (acc fsz ny)
   (xa-ecc-exit (xa-asm (xa-aead-wipe16 (xa-asm acc (pxor-xx 1 1)) 0 (* ny 2)) (add-ri 4 fsz))))
 
-;; Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z).
+;; Emit `rt_p256_dbl_hw(rdi = P, rsi = count)`: `count >= 1` Jacobian a = -3 doublings of P = (x, y, z),
+;; staging `(X, Y, Z)` at fixed stack slots `[rsp+0..95]` with zero-stall op schedule, `Y2 = 2Y`, `half(16Y^4)`.
 (def- xa-rt-p256-dbl-onto (acc)
   (let* ((a0 (xa-asm acc (label "rt_p256_dbl_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
-               (sub-ri 4 256) (mov-mr 4 224 7) (mov-mr 4 232 6) (label ".Lpdbl_lp")))
-         (ops '((sqr 0 (p . 64)) (sqr 32 (p . 32)) (mul-dbl48 128 (p . 0) 32 160)
-                (sub 96 (p . 0) 0) (add 64 (p . 0) 0) (mul-mul3 96 96 64)
-                (sqr 192 96) (sub (p . 0) 192 160) (mul-dbl (p . 64) (p . 32) (p . 64))
-                (sub 160 128 (p . 0)) (mul 160 96 160) (sqr-dbl3 192 32) (sub (p . 32) 160 192)))
-         (a1 (xa-ecc-run-seq a0 1 224 224 ops)))
-    (xa-ecc-fused-exit (xa-asm a1 (mov-rm 0 4 232) (sub-ri 0 1) (mov-mr 4 232 0) (jcc "ne" ".Lpdbl_lp")) 256 8)))
+               (sub-ri 4 320) (mov-mr 4 288 7) (mov-mr 4 296 6)))
+         (a1 (xa-asm (xa-ecc-run-seq a0 1 288 288 '((copy 0 (p . 0)) (copy 32 (p . 32)) (copy 64 (p . 64))))
+               (label ".Lpdbl_lp")))
+         (ops '((sqr 96 64) (dbl 128 32) (sub 224 0 96) (mul 64 128 64) (add 96 0 96) (sqr 128 128)
+                (mul-mul3 224 224 96) (mul-sdbl 160 0 128 192) (sqr-half 256 128)
+                (sqr-sub 0 224 192) (sub 160 160 0) (mul-sub 32 224 160 256)))
+         (a2 (xa-asm (xa-ecc-run-seq a1 1 288 288 ops)
+               (mov-rm 0 4 296) (sub-ri 0 1) (mov-mr 4 296 0) (jcc "ne" ".Lpdbl_lp")))
+         (a3 (xa-ecc-run-seq a2 1 288 288 '((copy (p . 0) 0) (copy (p . 32) 32) (copy (p . 64) 64)))))
+    (xa-ecc-fused-exit a3 320 10)))
 
-;; Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q,
-;; storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (constant-time conditional negate, zero secret branches).
+;; Emit `rt_p256_madd_hw(rdi = P, rsi = Q, rdx = neg, rcx = out_st)`: incomplete Jacobian mixed add P += +-Q
+;; (Q affine 64 B), storing fixnum status `(z==0) | ((R==0) << 1)` at `[out_st]` (compact ~5.8 KB, zero L1i thrash).
 (def- xa-rt-p256-madd-onto (acc)
   (let* ((a0 (xa-asm acc (label "rt_p256_madd_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
                (sub-ri 4 320) (mov-mr 4 256 7) (mov-mr 4 264 6) (mov-mr 4 272 1) (mov-rr 5 2)))
@@ -2444,11 +2681,11 @@
                          (mul 64 224 64) (sqr 128 0) (sub 32 64 (p . 32))))
                (or-rr 8 9) (or-rr 10 11) (or-rr 8 10) (mov-mr 4 288 8)))
          (a4 (xa-asm (xa-ecc-run-seq a3 1 256 264
-                       '((mul 96 0 128) (sqr 160 32) (mul 64 (p . 0) 128) (sub 160 160 96)
-                         (dbl 192 64) (mul 128 (p . 32) 96) (sub (p . 0) 160 192) (sub 160 64 (p . 0))
+                       '((mul 96 0 128) (sqr-sub 160 32 96) (mul-sdbl 64 (p . 0) 128 192)
+                         (mul 128 (p . 32) 96) (sub (p . 0) 160 192) (sub 160 64 (p . 0))
                          (mul (p . 64) (p . 64) 0)))
                (or-rr 12 13) (or-rr 14 15) (or-rr 12 14) (mov-mr 4 280 12)))
-         (a5 (xa-asm (xa-ecc-run-seq a4 1 256 264 '((mul 160 32 160) (sub (p . 32) 160 128)))
+         (a5 (xa-asm (xa-ecc-run-seq a4 1 256 264 '((mul-sub (p . 32) 32 160 128)))
                (mov-rm 8 4 280) (mov-rr 9 8) (neg-r 9) (or-rr 8 9) (shr-ri 8 63) (xor-ri 8 1)
                (mov-rm 10 4 288) (mov-rr 11 10) (neg-r 11) (or-rr 10 11) (shr-ri 10 63) (xor-ri 10 1)
                (shl-ri 10 1) (or-rr 8 10) (mov-rm 7 4 272) (mov-mr 7 0 8))))
@@ -2502,14 +2739,22 @@
   (xa-asm (xa-aead-vzeroall acc) (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10)
     (xor-rr 11 11) (mov-ri 0 1) (ret)))
 
+;; Broadcast clamped index `r8` (`< n`, else `n`) into `ymm7`, zero `ymm8`, set `ymm9 = 1`, `ymm6 = 2` for unrolled AVX2 lookup.
+(def- xa-ecc-lkp-bcast (acc n)
+  (xa-aead-vx (xa-aead-vex256 (xa-aead-vx (xa-aead-vx (xa-aead-vx
+    (xa-ecc-vmovq (xa-asm acc (mov-ri 10 n) (cmp-ri 8 n) (cmovcc "b" 10 8)) 7 10)
+    1 1 2 0 88 7 7 -1) 1 1 1 8 239 8 8 -1) 1 1 1 8 118 9 8 -1) 1 9 114 2 9 31) 1 1 1 9 254 6 9 -1))
+
 ;; Emit `rt_ecc_lookup_hw(rdi = dp, rsi = tp, rdx = c, rcx = e, r8 = k)`: constant-time AVX2 masked table lookup
 ;; for `c = 2` (P-256) or `c = 3` (Ed25519) 32-byte slots across `e` entries; caller-saved registers only.
 (def- xa-rt-ecc-lookup-onto (acc)
   (let* ((a0 (xa-asm acc (label "rt_ecc_lookup_hw") (cmp-ri 2 3) (jcc "e" ".Llkp_c3")
-               (cmp-ri 1 8) (jcc "ne" ".Llkp_c2") (mov-ri 10 8) (cmp-ri 8 8) (cmovcc "b" 10 8)))
-         (a1 (xa-aead-vx (xa-aead-vex256 (xa-aead-vx (xa-aead-vx (xa-aead-vx (xa-ecc-vmovq a0 7 10)
-               1 1 2 0 88 7 7 -1) 1 1 1 8 239 8 8 -1) 1 1 1 8 118 9 8 -1) 1 9 114 2 9 31) 1 1 1 9 254 6 9 -1))
-         (a2 (xa-asm (xa-aead-vzeroall (xa-asm (xa-ecc-lkp-exit (xa-ecc-lkp-c2e8 a1 0)) (label ".Llkp_c2")))
+               (cmp-ri 1 16) (jcc "e" ".Llkp_e16")
+               (cmp-ri 1 8) (jcc "ne" ".Llkp_c2")))
+         (a1 (xa-ecc-lkp-bcast a0 8))
+         (a1b (xa-asm (xa-ecc-lkp-exit (xa-ecc-lkp-c2e a1 0 4)) (label ".Llkp_e16")))
+         (a1c (xa-ecc-lkp-bcast a1b 16))
+         (a2 (xa-asm (xa-aead-vzeroall (xa-asm (xa-ecc-lkp-exit (xa-ecc-lkp-c2e a1c 0 8)) (label ".Llkp_c2")))
                (xor-rr 9 9) (cmp-ri 1 0) (jcc "e" ".Llkp_st")))
          (a3 (xa-asm (xa-aead-vzeroall (xa-asm (xa-ecc-lkp-body a2 2 ".Llkp_2") (jmp ".Llkp_st") (label ".Llkp_c3")))
                (xor-rr 9 9) (cmp-ri 1 0) (jcc "e" ".Llkp_st")))

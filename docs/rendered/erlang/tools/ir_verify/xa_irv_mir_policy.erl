@@ -1313,6 +1313,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_sha384") orelse
             (Nm =:= "rt_b_bytes_sha1") orelse
             (Nm =:= "rt_b_bytes_hmac_sha256_init") orelse
+            (Nm =:= "rt_b_bytes_hmac_sha384_init") orelse
             (Nm =:= "rt_b_bytes_sha256_midstate") orelse
             (Nm =:= "rt_b_bytes_keccak_f1600_4x")) of
             true -> 1;
@@ -1335,7 +1336,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 (Nm =:= "rt_b_bytes_aes128_ecb_decrypt_block") orelse
                 (Nm =:= "rt_b_bytes_aes256_ecb_decrypt_block") orelse
                 (Nm =:= "rt_b_bytes_hmac_sha1") orelse
-                (Nm =:= "rt_b_bytes_hmac_sha256_mac")) of
+                (Nm =:= "rt_b_bytes_hmac_sha256_mac") orelse
+                (Nm =:= "rt_b_bytes_hmac_sha384_mac")) of
                 true -> 2;
                 false -> case ((Nm =:= "rt_b_bytes_patch_u32") orelse
                     (Nm =:= "rt_b_bytes_write_file") orelse
@@ -1378,7 +1380,10 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_sha256_slice") orelse
                         (Nm =:= "rt_b_bytes_hkdf_sha256_expand_label")) of
                         true -> 4;
-                        false -> case ((Nm =:= "rt_b_bytes_blake2b_param") orelse (Nm =:= "rt_b_bytes_sha256_from_midstate")) of
+                        false -> case ((Nm =:= "rt_b_bytes_blake2b_param") orelse
+                            (Nm =:= "rt_b_bytes_sha256_from_midstate") orelse
+                            (Nm =:= "rt_b_bytes_aes128_ccm_star_seal") orelse
+                            (Nm =:= "rt_b_bytes_aes128_ccm_star_open")) of
                             true -> 5;
                             false -> -1
                         end
