@@ -4361,25 +4361,26 @@ func xaAirOptLoopWfConds(wf any, am any, ms any, terms any, fx any) any {
 		[]any{alHead(sb), []any{alSym("imm-i"), 2}},
 		fx,
 	)
-	return xaAirOptLoopWrConds(nth(1, wf), am, alTail(cs), append(terms, []any{alHead(cs)}), fx)
+	r := xaAirOptLoopWrCondsRec(nth(1, wf), am, alTail(cs), []any{alHead(cs)}, nil, fx)
+	return alCons(xaAppendFast(terms, reverse(alHead(r))), alTail(r))
 }
 
-// Emit pairwise `vw != prev` disjointness terms so `lv-wdisp` never enters an unchecked multi-container clone on aliases.
+// Emit pairwise `vw != prev` disjointness terms onto reversed `rterms` in O(N) (zero quadratic `append`).
 // local
-func xaAirOptLoopWrDisj(vw any, prevs any, ms any, terms any, fx any) any {
+func xaAirOptLoopWrDisj(vw any, prevs any, ms any, rterms any, fx any) any {
 	if (prevs == nil) {
-		return alCons(terms, ms)
+		return alCons(rterms, ms)
 	} else {
 		dj := xaAirOptLoopEmit(ms, "lv_wdj", "b1", "l.ne", []any{vw, alHead(prevs)}, fx)
-		return xaAirOptLoopWrDisj(vw, alTail(prevs), alTail(dj), append(terms, []any{alHead(dj)}), fx)
+		return xaAirOptLoopWrDisj(vw, alTail(prevs), alTail(dj), alCons(alHead(dj), rterms), fx)
 	}
 }
 
-// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps`.
+// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps` onto reversed `rterms`.
 // local
-func xaAirOptLoopWrCondsRec(hps any, am any, ms any, terms any, prevs any, fx any) any {
+func xaAirOptLoopWrCondsRec(hps any, am any, ms any, rterms any, prevs any, fx any) any {
 	if (hps == nil) {
-		return alCons(terms, ms)
+		return alCons(rterms, ms)
 	} else {
 		vw := xaAirOptLoopEmit(ms, "lv_vw", "i64", "l.val.bits", []any{alGet(am, alHead(hps))}, fx)
 		ob := xaAirOptLoopEmit(
@@ -4406,14 +4407,15 @@ func xaAirOptLoopWrCondsRec(hps any, am any, ms any, terms any, prevs any, fx an
 			[]any{alHead(ow), []any{alSym("imm-i"), 0}},
 			fx,
 		)
-		dj := xaAirOptLoopWrDisj(alHead(vw), prevs, alTail(cw), append(terms, []any{alHead(cw)}), fx)
+		dj := xaAirOptLoopWrDisj(alHead(vw), prevs, alTail(cw), alCons(alHead(cw), rterms), fx)
 		return xaAirOptLoopWrCondsRec(alTail(hps), am, alTail(dj), alHead(dj), alCons(alHead(vw), prevs), fx)
 	}
 }
 
 // Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
 func xaAirOptLoopWrConds(hps any, am any, ms any, terms any, fx any) any {
-	return xaAirOptLoopWrCondsRec(hps, am, ms, terms, nil, fx)
+	r := xaAirOptLoopWrCondsRec(hps, am, ms, nil, nil, fx)
+	return alCons(xaAppendFast(terms, reverse(alHead(r))), alTail(r))
 }
 
 // Build `(hmap . wmap)` indexing cloned check-block drop counts and probe-block names for O(N) `wf-force`.

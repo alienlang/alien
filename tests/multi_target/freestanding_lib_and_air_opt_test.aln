@@ -2751,6 +2751,19 @@
 (def- objdump-user-has-bt-p ((dis str)) -> bool
   (objdump-user-has-bt-loop (s/split-lines dis) nil))
 
+;; Direct positive and negative verifier checks for x86-64 MIR opcodes 277 (`vpcmpgtq`) and 278 (`vpblendvb`).
+(def- run-awfy-r17-op277-278-tests () -> bool (!fs-ro !exec)
+  (let* ((v4 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((277 0 1 2) 0 nil)") ""))
+         (v5 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((277 0 1) 0 nil)") ""))
+         (v5r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((277 0 1 16) 0 nil)") ""))
+         (v6 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((278 0 1 2 3) 0 nil)") ""))
+         (v7 (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" "((278 0 1 2 16) 0 nil)") "")))
+    (and (fx= (at v4 0) 0) (equal (s/trim (at v4 1)) "nil")
+         (fx= (at v5 0) 0) (s/contains (at v5 1) "invalid AVX2 int operand")
+         (fx= (at v5r 0) 0) (s/contains (at v5r 1) "invalid AVX2 int operand")
+         (fx= (at v6 0) 0) (equal (s/trim (at v6 1)) "nil")
+         (fx= (at v7 0) 0) (s/contains (at v7 1) "invalid AVX2 int operand"))))
+
 (def- run-awfy-r17-soundness-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
   ;; Exercises all AWFY R17 general-purpose passes end-to-end across x86-64, Wasm32, and AArch64 plus direct AIR-L & MIR tests:
   ;;   1) R17-1: region-based loop constant-offset `i32` slot scalar promotion + `xa-try` caught-trap writeback soundness,
@@ -3066,7 +3079,7 @@
                   (fx= (at ub5 0) 0) (not (s/contains (at ub5 1) "(1 8 6)")) (s/contains (at ub5 1) "(10 6 -1)")
                   (fx= (at ubv1 0) 0) (s/contains (at ubv1 1) "invalid reg")
                   (fx= (at ubv2 0) 0) (s/contains (at ubv2 1) "invalid reg")
-                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..278")
+                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..278") (run-awfy-r17-op277-278-tests)
                   (fx= (at uenc1 0) 0) (equal (s/trim (at uenc1 1)) "(288230379400400712)")
                   (fx= (at uenc2 0) 0) (equal (s/trim (at uenc2 1)) "(288230379668836173)")
                   (fx= (at ufdef 0) 0) (equal (s/trim (at ufdef 1)) "(\"cf\" \"of\" \"sf\" \"af\" \"pf\")")

@@ -346,40 +346,119 @@
               (s3 (p8-check s2 "aarch64-apple-darwin --lib Mach-O hits TC-free leaf fastpath + int range check" ok-dar "missing leaf/sbfx")))
          s3)))))
 
+;; Read a little-endian 32-bit unsigned integer from raw binary string `s` at byte offset `off`.
+(def- p8-u32-at ((s str) (off i64)) -> i64
+  (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
+        (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
+
 ;; Read a little-endian 64-bit integer from raw binary string `s` at byte offset `off`.
 (def- p8-u64-at ((s str) (off i64)) -> i64
-  (let* ((b0 (byte s off))
-         (b1 (byte s (fx+ off 1)))
-         (b2 (byte s (fx+ off 2)))
-         (b3 (byte s (fx+ off 3)))
-         (b4 (byte s (fx+ off 4)))
-         (b5 (byte s (fx+ off 5)))
-         (b6 (byte s (fx+ off 6)))
-         (b7 (byte s (fx+ off 7))))
-    (fxor (fxor (fxor b0 (fxshl b1 8)) (fxor (fxshl b2 16) (fxshl b3 24)))
-          (fxor (fxor (fxshl b4 32) (fxshl b5 40)) (fxor (fxshl b6 48) (fxshl b7 56))))))
+  (fxor (p8-u32-at s off) (fxshl (p8-u32-at s (fx+ off 4)) 32)))
 
-;; Locate the byte offset of `a64_sha256_k64` (first two SHA-256 K words: 0x428a2f98, 0x71374491) in `s`, or -1.
-(def- p8-find-k64-loop ((s str) (i i64) (lim i64)) -> i64
-  (cond
-    ((fx> i lim) -1)
-    ((and (fx= (byte s i) 152) (fx= (byte s (fx+ i 1)) 47)
-          (fx= (byte s (fx+ i 2)) 138) (fx= (byte s (fx+ i 3)) 66)
-          (fx= (byte s (fx+ i 4)) 145) (fx= (byte s (fx+ i 5)) 68)
-          (fx= (byte s (fx+ i 6)) 55) (fx= (byte s (fx+ i 7)) 113))
-     i)
-    (t (p8-find-k64-loop s (fx+ i 1) lim))))
+;; True when fixed 16-byte Mach-O name field at `off` in `s` equals NUL-padded `name`.
+(def- p8-macho-name-eq-p ((s str) (off i64) (name str)) -> bool
+  (let ((n (len name)))
+    (and (fx<= n 16)
+         (equal (sub s off (fx+ off n)) name)
+         (or (fx= n 16) (fx= (byte s (fx+ off n)) 0)))))
 
-;; Extract `(rt_has_sha_ni rt_has_sse42)` immediately preceding `a64_sha256_k64` (accounting for optional 8B align16 pad).
-(def- p8-read-hw-flags ((path str)) -> any !fs-ro
-  (let* ((bs (read-file path))
-         (koff (p8-find-k64-loop bs 32 (fx- (len bs) 8))))
-    (if (fx< koff 32)
+;; Scan `nsects` 80-byte Mach-O `section_64` records starting at `pos` (1-based `ord`) for `__TEXT,__text` and `__DATA,__data`.
+(def- p8-macho-scan-sects ((bs str) (pos i64) (rem i64) (ord i64) (txt (list i64)) (dat (list i64))) -> (list (list i64))
+  (if (fx<= rem 0)
+    (list txt dat)
+    (let* ((is-txt (and (p8-macho-name-eq-p bs pos "__text") (p8-macho-name-eq-p bs (fx+ pos 16) "__TEXT")))
+           (is-dat (and (p8-macho-name-eq-p bs pos "__data") (p8-macho-name-eq-p bs (fx+ pos 16) "__DATA")))
+           (txt1 (if is-txt
+                   (list (p8-u64-at bs (fx+ pos 32)) (p8-u64-at bs (fx+ pos 40))
+                         (p8-u32-at bs (fx+ pos 48)) (p8-u32-at bs (fx+ pos 56)) (p8-u32-at bs (fx+ pos 60)))
+                   txt))
+           (dat1 (if is-dat
+                   (list ord (p8-u64-at bs (fx+ pos 32)) (p8-u64-at bs (fx+ pos 40)) (p8-u32-at bs (fx+ pos 48)))
+                   dat)))
+      (p8-macho-scan-sects bs (fx+ pos 80) (fx- rem 1) (fx+ ord 1) txt1 dat1))))
+
+;; Scan Mach-O 64-bit load commands starting at `pos` for `LC_SEGMENT_64` (`0x19`) and `LC_SYMTAB` (`0x02`).
+(def- p8-macho-scan-lcmds ((bs str) (pos i64) (rem i64) (txt (list i64)) (dat (list i64)) (sym (list i64)))
+    -> (list (list i64))
+  (if (fx<= rem 0)
+    (list txt dat sym)
+    (let ((cmd (p8-u32-at bs pos))
+          (cmdsz (p8-u32-at bs (fx+ pos 4))))
+      (cond
+        ((fx= cmd 25)
+         (let ((res (p8-macho-scan-sects bs (fx+ pos 72) (p8-u32-at bs (fx+ pos 64)) 1 txt dat)))
+           (p8-macho-scan-lcmds bs (fx+ pos cmdsz) (fx- rem 1) (nth 0 res) (nth 1 res) sym)))
+        ((fx= cmd 2)
+         (p8-macho-scan-lcmds bs (fx+ pos cmdsz) (fx- rem 1) txt dat
+           (list (p8-u32-at bs (fx+ pos 8)) (p8-u32-at bs (fx+ pos 12)))))
+        (t (p8-macho-scan-lcmds bs (fx+ pos cmdsz) (fx- rem 1) txt dat sym))))))
+
+;; Scan `__TEXT,__text` instructions in one `O(N)` pass for the `rt_has_sha_ni` and `rt_has_sse42` `adrp` sites.
+(def- p8-macho-find-hw-pcs ((bs str) (foff i64) (pc i64) (lim i64) (sha-pc i64) (sse-pc i64)) -> (list i64)
+  (if (or (fx> pc lim) (and (fx>= sha-pc 0) (fx>= sse-pc 0)))
+    (list sha-pc sse-pc)
+    (let* ((w0 (p8-u32-at bs (fx+ foff pc)))
+           (w1 (p8-u32-at bs (fx+ foff (fx+ pc 4))))
+           (w2 (p8-u32-at bs (fx+ foff (fx+ pc 8))))
+           (w3 (p8-u32-at bs (fx+ foff (fx+ pc 12))))
+           (hit-sse (and (fx< sse-pc 0) (fx<= (fx+ pc 20) lim)
+                         (fx= (fxand w0 2667577375) 2415919120)
+                         (fx= w2 4181721600)
+                         (fx= (fxand w3 4278190111) 3036676096)
+                         (fx= (p8-u32-at bs (fx+ foff (fx+ pc 16))) 3531604032)
+                         (fx= (p8-u32-at bs (fx+ foff (fx+ pc 20))) 4177527296)))
+           (hit-sha (and (fx< sha-pc 0)
+                         (fx= (fxand w0 2667577375) 2415919128)
+                         (fx= (fxand w1 4290774015) 2432697112)
+                         (fx= w2 2853635056)
+                         (fx= w3 3370122752))))
+      (p8-macho-find-hw-pcs bs foff (fx+ pc 4) lim (if hit-sha pc sha-pc) (if hit-sse pc sse-pc)))))
+
+;; Resolve `ARM64_RELOC_PAGE21` (`r_type == 3`, `r_extern == 1`) symbol indices at `sha-pc` and `sse-pc`.
+(def- p8-macho-find-reloc-syms ((bs str) (pos i64) (rem i64) (sha-pc i64) (sse-pc i64) (sha-s i64) (sse-s i64))
+    -> (list i64)
+  (if (fx<= rem 0)
+    (list sha-s sse-s)
+    (let* ((addr (p8-u32-at bs pos))
+           (info (p8-u32-at bs (fx+ pos 4)))
+           (rtype (fxand (fxshr info 28) 15))
+           (rext (fxand (fxshr info 27) 1))
+           (sidx (fxand info 16777215))
+           (ok (and (fx= rtype 3) (fx= rext 1))))
+      (p8-macho-find-reloc-syms bs (fx+ pos 8) (fx- rem 1) sha-pc sse-pc
+        (if (and ok (fx= addr sha-pc)) sidx sha-s)
+        (if (and ok (fx= addr sse-pc)) sidx sse-s)))))
+
+;; Read a `u64` initializer from `__DATA,__data` for `nlist_64` symbol index `sidx`, failing closed with `-1`.
+(def- p8-macho-read-data-sym ((bs str) (symoff i64) (nsyms i64) (dat (list i64)) (sidx i64)) -> i64
+  (if (or (fx< sidx 0) (fx>= sidx nsyms))
+    -1
+    (let* ((ent (fx+ symoff (fx* sidx 16)))
+           (nsect (byte bs (fx+ ent 5)))
+           (vma (p8-u64-at bs (fx+ ent 8)))
+           (dord (nth 0 dat))
+           (dvma (nth 1 dat))
+           (dsz (nth 2 dat))
+           (dfoff (nth 3 dat)))
+      (if (and (fx= nsect dord) (fx>= vma dvma) (fx<= (fx+ (fx- vma dvma) 8) dsz))
+        (p8-u64-at bs (fx+ dfoff (fx- vma dvma)))
+        -1))))
+
+;; Structurally resolve `(rt_has_sha_ni rt_has_sse42)` in Mach-O `__DATA,__data` via `__TEXT,__text` `PAGE21` relocations.
+(def- p8-read-hw-flags ((path str)) -> (list i64) !fs-ro
+  (let ((bs (read-file path)))
+    (if (or (fx< (len bs) 32) (not (fx= (p8-u32-at bs 0) 4277009103)))
       (list -1 -1)
-      (let ((w-8 (p8-u64-at bs (fx- koff 8))))
-        (if (fx= w-8 0)
-          (list (p8-u64-at bs (fx- koff 24)) (p8-u64-at bs (fx- koff 16)))
-          (list (p8-u64-at bs (fx- koff 16)) w-8))))))
+      (let* ((lc (p8-macho-scan-lcmds bs 32 (p8-u32-at bs 16) nil nil nil))
+             (txt (nth 0 lc))
+             (dat (nth 1 lc))
+             (sym (nth 2 lc)))
+        (if (or (null txt) (null dat) (null sym))
+          (list -1 -1)
+          (let* ((pcs (p8-macho-find-hw-pcs bs (nth 2 txt) 0 (fx- (nth 1 txt) 16) -1 -1))
+                 (syms (p8-macho-find-reloc-syms bs (nth 3 txt) (nth 4 txt) (nth 0 pcs) (nth 1 pcs) -1 -1)))
+            (list (p8-macho-read-data-sym bs (nth 0 sym) (nth 1 sym) dat (nth 0 syms))
+                  (p8-macho-read-data-sym bs (nth 0 sym) (nth 1 sym) dat (nth 1 syms)))))))))
 
 ;; Pillar 5: Verify iOS --minos < 16 gates rt_has_sse42=2 (A7/A8/A9 lack optional ARMv8.0 CRC32) while --minos >= 16 sets 1.
 (def- p8-test-ios-minos-crc32 ((st any) (tmp str)) -> any (!io !fs !exec)

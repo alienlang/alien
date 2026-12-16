@@ -441,14 +441,14 @@ function xaAirOptLoopLsrUdMap(rbids, blocks, acc) {
   }
 }
 
-/** Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc`. */
+/** Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc` via unordered `map-fold` (zero `map-keys` sort). */
 // local
 function xaAirOptLoopLsrSuccsIn(ss, lin, defs, acc) {
   if ((ss === null)) {
     return acc;
   } else {
     const li = (lin.get(head(ss)) ?? null);
-    return xaAirOptLoopLsrSuccsIn(tail(ss), lin, defs, ((li === null) ? acc : xaAirOptLicmLvUnion(mapKeys(li), li, defs, acc)));
+    return xaAirOptLoopLsrSuccsIn(tail(ss), lin, defs, ((li === null) ? acc : xaAirOptLicmLvFoldDiff(li, defs, acc)));
   }
 }
 

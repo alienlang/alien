@@ -8,7 +8,7 @@
 (extern-c c-actor-cb "w4b_a64_actor_cb" ((id i64)) -> i64)
 
 (def leaf-read ((p int)) -> int (!ffi)
-  (if (> p 0) (ffi-read-u8 p 0) -1))
+  (if (eq p 0) -1 (ffi-read-u8 p 0)))
 
 (def leaf-write ((p int) (v int)) -> int (!ffi)
   (progn (ffi-write-i32 p 0 v) 1))

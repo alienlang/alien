@@ -2753,10 +2753,10 @@ xa_air_ra_rpo_dfs_loop(Stk, Blks, ColdV, Heads, Nblks, Vis, Rpo) ->
             end
     end.
 
-%% Appends RPO traversals of any unreachable blocks after reachable blocks so every block gets a linear span.
-xa_air_ra_rpo_unreached_loop(I, Nblks, Blks, ColdV, Heads, Vis, Acc) ->
+%% Appends RPO traversals of any unreachable blocks onto reversed accumulator `acc-rev`, returning linear-time order.
+xa_air_ra_rpo_unreached_loop(I, Nblks, Blks, ColdV, Heads, Vis, AccRev) ->
     case (I >= Nblks) of
-        true -> Acc;
+        true -> lists:reverse(AccRev);
         false -> case (not al_truthy(xa_air_ra_bset_has(Vis, I))) of
             true -> Ssuccs = xa_air_ra_rpo_order_succs(I, Blks, ColdV, Heads, Nblks),
             Res = xa_air_ra_rpo_dfs_loop(
@@ -2775,9 +2775,9 @@ xa_air_ra_rpo_unreached_loop(I, Nblks, Blks, ColdV, Heads, Vis, Acc) ->
                 ColdV,
                 Heads,
                 al_car(Res),
-                xa_append_fast(Acc, al_cdr(Res))
+                xa_rev_prepend(al_cdr(Res), AccRev)
             );
-            false -> xa_air_ra_rpo_unreached_loop(al_wrap((I + 1)), Nblks, Blks, ColdV, Heads, Vis, Acc)
+            false -> xa_air_ra_rpo_unreached_loop(al_wrap((I + 1)), Nblks, Blks, ColdV, Heads, Vis, AccRev)
         end
     end.
 
@@ -2840,20 +2840,19 @@ xa_air_ra_rpo_heads_loop_u(Stk, Blks, Nblks, Vis, Onstk, Heads) ->
     end.
 
 %% xa-air-ra-rpo-dfs-loop then xa-air-ra-rpo-unreached-loop over an in-place visited set `vis` (more than 60 blocks):
-%% a finished traversal `rpo` is appended to `acc`, then the next unvisited block from `i` on starts another; returns
-%% the whole order.
+%% each finished traversal `rpo` is rev-prepended onto `acc-rev`, then reversed once at the end in strictly O(B) time.
 % local
 % !unique: Vis: !i64-vec
 % -spec xa_air_ra_rpo_dfs_all_u(any(), any(), any(), any(), any(), any(), list(integer()), any(), any()) -> any().
-xa_air_ra_rpo_dfs_all_u(Stk, I, Blks, ColdV, Heads, Nblks, Vis, Rpo, Acc) ->
+xa_air_ra_rpo_dfs_all_u(Stk, I, Blks, ColdV, Heads, Nblks, Vis, Rpo, AccRev) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true ->
             Acc1 = case (Rpo =:= nil orelse Rpo =:= []) of
-                true -> Acc;
-                false -> xa_append_fast(Acc, Rpo)
+                true -> AccRev;
+                false -> xa_rev_prepend(Rpo, AccRev)
             end,
             case (I >= Nblks) of
-                true -> Acc1;
+                true -> lists:reverse(Acc1);
                 false -> case ((al_at(Vis, (I bsr 5)) band al_wrap((1 bsl ((I band 31) band 63)))) =:= 0) of
                     true -> xa_air_ra_rpo_dfs_all_u(
                         [al_cons(I, xa_air_ra_rpo_order_succs(I, Blks, ColdV, Heads, Nblks))],
@@ -2875,7 +2874,7 @@ xa_air_ra_rpo_dfs_all_u(Stk, I, Blks, ColdV, Heads, Nblks, Vis, Rpo, Acc) ->
             Bid = al_car(Top),
             RemSuccs = al_cdr(Top),
             case (RemSuccs =:= nil orelse RemSuccs =:= []) of
-                true -> xa_air_ra_rpo_dfs_all_u(RemStk, I, Blks, ColdV, Heads, Nblks, Vis, al_cons(Bid, Rpo), Acc);
+                true -> xa_air_ra_rpo_dfs_all_u(RemStk, I, Blks, ColdV, Heads, Nblks, Vis, al_cons(Bid, Rpo), AccRev);
                 false ->
                     S = al_car(RemSuccs),
                     Nstk = al_cons(al_cons(Bid, al_cdr(RemSuccs)), RemStk),
@@ -2892,9 +2891,9 @@ xa_air_ra_rpo_dfs_all_u(Stk, I, Blks, ColdV, Heads, Nblks, Vis, Rpo, Acc) ->
                                 Nblks,
                                 i64_vec_set(Vis, (S bsr 5), (al_at(Vis, (S bsr 5)) bor al_wrap((1 bsl ((S band 31) band 63))))),
                                 Rpo,
-                                Acc
+                                AccRev
                             );
-                        false -> xa_air_ra_rpo_dfs_all_u(Nstk, I, Blks, ColdV, Heads, Nblks, Vis, Rpo, Acc)
+                        false -> xa_air_ra_rpo_dfs_all_u(Nstk, I, Blks, ColdV, Heads, Nblks, Vis, Rpo, AccRev)
                     end
             end
     end.
@@ -2932,7 +2931,7 @@ xa_air_ra_rpo_order_cv(Mfn, ColdV) ->
             S0_1 = xa_air_ra_rpo_order_succs(0, Blks, ColdV, Heads_1, Nblks),
             Res0 = xa_air_ra_rpo_dfs_loop([al_cons(0, S0_1)], Blks, ColdV, Heads_1, Nblks, S00, nil),
             ReachRpo = al_cdr(Res0),
-            AllRpo = xa_air_ra_rpo_unreached_loop(1, Nblks, Blks, ColdV, Heads_1, al_car(Res0), ReachRpo),
+            AllRpo = xa_air_ra_rpo_unreached_loop(1, Nblks, Blks, ColdV, Heads_1, al_car(Res0), lists:reverse(ReachRpo)),
             AllRpo
         end
     end.

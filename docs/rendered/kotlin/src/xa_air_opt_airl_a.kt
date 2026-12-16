@@ -1126,18 +1126,37 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
         val dsts = xaAirInstDsts(ins)
         val iop = xaAirInstOp(ins)
         val iargs = xaAirInstArgs(ins)
-        val ifacts = xaAirInstFacts(ins)
-        val isrc = xaAirInstSrc(ins)
-        val iattrs = xaAirInstAttrs(ins)
         val d0 = if (pairp(dsts)) xaAirVDstName(dsts.first) else null
         val fit61M = nth(0L, ext)
         val allocM = nth(1L, ext)
         val fstoreM = nth(2L, ext)
         if (!stringp(d0)) {
             return xaAirOptLSrVoidInst(
-                insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext,
-                tmpId, acc, chg, iop, iargs, ifacts, isrc, iattrs, ins, subChg, fit61M,
-                allocM, fstoreM
+                insts,
+                i,
+                n,
+                valtbl,
+                blocks,
+                tag0M,
+                ci64M,
+                cb1M,
+                notB1M,
+                defM,
+                subst,
+                ext,
+                tmpId,
+                acc,
+                chg,
+                iop,
+                iargs,
+                xaAirInstFacts(ins),
+                xaAirInstSrc(ins),
+                xaAirInstAttrs(ins),
+                ins,
+                subChg,
+                fit61M,
+                allocM,
+                fstoreM
             )
         } else {
             val op = iop
@@ -1149,23 +1168,58 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
             val count0 = if (c0 == 108L && c2 == 115L && (opstr == "l.shl" || opstr == "l.shr" || opstr == "l.sar")) nth(1L, args0) else null
             val count1 = if (count0 == null) null else xaAirOptLUnmaskShiftCount(count0, valtbl, blocks)
             val args = if (count0 == count1) args0 else listOf(args0.first, xaAirOptSubstOp(count1, subst))
-            val facts = ifacts
-            val attrs = iattrs
             val subChg_2 = (subChg != null || !(args == args0))
-            val ins_2 = if (args == args0) ins else xaAirMkInst(dsts, op, args, facts, isrc, attrs)
+            val ins_2 = if (args == args0) ins else xaAirMkInst(dsts, op, args, xaAirInstFacts(ins), xaAirInstSrc(ins), xaAirInstAttrs(ins))
             val fstore1 = if (fstoreM != null && xaAirOptLSrKillsMemP(ins_2) != null) null else fstoreM
             val ext1 = if (fstore1 == fstoreM) ext else listOf(fit61M, allocM, fstore1)
-            val accKeep = xaAirOptLSrAcc(insts, i, ins_2, acc, chg, subChg_2)
+            val accKeep = run {
+                when {
+                    chg != null -> {
+                        Pair(ins_2, acc)
+                    }
+                    subChg_2 != null -> {
+                        Pair(ins_2, xaAirOptGvnPrefix(insts, 0L, i, null))
+                    }
+                    else -> {
+                        null
+                    }
+                }
+            }
             val nchgKeep = (chg != null || subChg_2 != null)
-            val dty0 = if (c0 == 108L) xaAirVParamType(dsts.first) else ""
-            val dty = if (stringp(dty0)) dty0 else dty0.toString()
-            val isI64 = dty == "i64"
             when {
                 c0 == 104L -> {
                     return xaAirOptLSrHigh(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, op, opstr, c2, args, facts,
-                        isrc, attrs, ins_2, subChg_2, fit61M, allocM, fstore1
+                        insts,
+                        i,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        ext1,
+                        tmpId,
+                        acc,
+                        chg,
+                        accKeep,
+                        nchgKeep,
+                        d0,
+                        dsts,
+                        op,
+                        opstr,
+                        c2,
+                        args,
+                        xaAirInstFacts(ins_2),
+                        xaAirInstSrc(ins_2),
+                        xaAirInstAttrs(ins_2),
+                        ins_2,
+                        subChg_2,
+                        fit61M,
+                        allocM,
+                        fstore1
                     )
                 }
                 (c0 == 99L && opstr == "call.rt" && pairp(args) && xaAirVOpTag(args.first) == "imm-sym") -> {
@@ -1220,256 +1274,455 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                         nchgKeep
                     )
                 }
-                (c2 == 118L && opstr == "l.val.bits" && pairp(args)) -> {
-                    return xaAirOptLSrValBits(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, args, facts, isrc, attrs,
-                        ins_2, fit61M, allocM, fstore1
-                    )
-                }
-                (c2 == 102L && opstr == "l.fix.word" && pairp(args)) -> {
-                    return xaAirOptLSrFixWord(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, op, args, facts, isrc, attrs,
-                        ins_2, subChg_2, fit61M
-                    )
-                }
-                (c2 == 98L && opstr == "l.bitcast" && pairp(args) && pairp(args.second)) -> {
-                    return xaAirOptLSrBitcast(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, dty, args, facts, isrc, attrs,
-                        ins_2, fit61M, allocM, fstore1
-                    )
-                }
-                (c2 == 97L && opstr == "l.alloc") -> {
-                    return xaAirOptLSrInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        valtbl,
-                        blocks,
-                        tag0M,
-                        ci64M,
-                        cb1M,
-                        notB1M,
-                        defM,
-                        subst,
-                        listOf(fit61M, ((if (allocM == null) emptyMap() else allocM) + (d0 to true)), fstore1),
-                        tmpId,
-                        accKeep,
-                        nchgKeep
-                    )
-                }
-                (c2 == 116L &&
-                    opstr == "l.tag" &&
-                    pairp(args) &&
-                    pairp(args.second) &&
-                    xaAirVOpTag(nth(1L, args)) == "imm-i") -> {
-                    return xaAirOptLSrInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        valtbl,
-                        blocks,
-                        tag0M,
-                        ci64M,
-                        cb1M,
-                        notB1M,
-                        (defM + (d0 to listOf("tag", nth(0L, args), xaAirVOpArg1(nth(1L, args))))),
-                        subst,
-                        ext1,
-                        tmpId,
-                        accKeep,
-                        nchgKeep
-                    )
-                }
-                (c2 == 108L && opstr == "l.load" && fstore1 != null && dty == "f64" && pairp(args)) -> {
-                    return xaAirOptLSrF64Load(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, args, ins_2, fit61M, fstore1
-                    )
-                }
-                (c2 == 108L &&
-                    isI64 != null &&
-                    opstr == "l.load" &&
-                    pairp(cddr(args)) &&
-                    (xaAirOptLSrLenLoadFit61P(args, valtbl)) != null) -> {
-                    return xaAirOptLSrInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        valtbl,
-                        blocks,
-                        tag0M,
-                        ci64M,
-                        cb1M,
-                        notB1M,
-                        defM,
-                        subst,
-                        listOf((fit61M + (d0 to true)), allocM, fstore1),
-                        tmpId,
-                        accKeep,
-                        nchgKeep
-                    )
-                }
-                (c2 == 108L && opstr == "l.loadx" && pairp(args)) -> {
-                    val lxf0 = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
-                    val lxf = if (lxf0 == null) xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) else lxf0
-                    return xaAirOptLSrInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        valtbl,
-                        blocks,
-                        tag0M,
-                        ci64M,
-                        cb1M,
-                        notB1M,
-                        defM,
-                        subst,
-                        ext1,
-                        tmpId,
-                        if (lxf == null) accKeep else xaAirOptLSrAcc(insts, i, lxf, acc, chg, true),
-                        (nchgKeep != null || lxf != null)
-                    )
-                }
-                (c2 == 117L &&
-                    isI64 != null &&
-                    (opstr == "l.udiv" || opstr == "l.urem" || opstr == "l.umulh") &&
-                    pairp(args) &&
-                    pairp(args.second) &&
-                    (xaAirVTypeIsP(xaAirVOpType(nth(0L, args), valtbl), "i64")) != null) -> {
-                    return xaAirOptLSrUnsignedDivrem(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc,
-                        attrs, fit61M, allocM, fstore1
-                    )
-                }
-                (c2 == 115L &&
-                    isI64 != null &&
-                    (opstr == "l.sdiv" || opstr == "l.srem") &&
-                    pairp(args) &&
-                    pairp(args.second) &&
-                    (xaAirVTypeIsP(xaAirVOpType(nth(0L, args), valtbl), "i64")) != null) -> {
-                    return xaAirOptLSrSignedDivrem(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc,
-                        attrs, fit61M, allocM, fstore1
-                    )
-                }
-                (isI64 != null && pairp(args) && pairp(args.second) && xaAirOptLBinOpP(opstr) != null) -> {
-                    return xaAirOptLSrBinop(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, facts, isrc,
-                        attrs, ins_2, fit61M, allocM, fstore1
-                    )
-                }
-                (olen == 9L &&
-                    (c2 == 97L || c2 == 115L || c2 == 109L) &&
-                    (opstr == "l.add.ovf" || opstr == "l.sub.ovf" || opstr == "l.mul.ovf") &&
-                    pairp(args) &&
-                    pairp(args.second)) -> {
-                    return xaAirOptLSrOverflow(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, opstr, args, d0, dsts, ins_2, fit61M,
-                        allocM, fstore1
-                    )
-                }
-                (pairp(args) && pairp(args.second) && xaAirOptLCmpOpP(opstr) != null) -> {
-                    return xaAirOptLSrCompare(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, opstr, args, isrc, attrs,
-                        ins_2, fit61M
-                    )
-                }
-                (c2 == 115L && opstr == "l.select" && pairp(args) && pairp(args.second) && pairp(cddr(args))) -> {
-                    return xaAirOptLSrSelect(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, args, ins_2, fit61M, allocM,
-                        fstore1
-                    )
-                }
-                (c2 == 122L && isI64 != null && opstr == "l.zext" && pairp(args)) -> {
-                    return xaAirOptLSrZext(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, args, facts, isrc, attrs,
-                        fit61M, allocM, fstore1
-                    )
-                }
-                (c2 == 115L && isI64 != null && opstr == "l.sext" && pairp(args)) -> {
-                    return xaAirOptLSrSext(
-                        insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
-                        tmpId, accKeep, nchgKeep, d0, args, fit61M, allocM, fstore1
-                    )
-                }
-                (c2 == 116L &&
-                    opstr == "l.trunc" &&
-                    pairp(args) &&
-                    pairp(args.second) &&
-                    xaAirVOpTag(nth(1L, args)) == "var" &&
-                    defM.containsKey(xaAirVOpArg1(nth(1L, args))) &&
-                    run {
-                        val zd = defM[xaAirVOpArg1(nth(1L, args))]
-                        (pairp(zd) &&
-                            zd.first == "zext-narrow" &&
-                            nth(1L, zd) == xaAirVParamType(dsts.first).toString())
-                    }) -> {
-                    val orig_2 = nth(2L, defM[xaAirVOpArg1(nth(1L, args))])
-                    return xaAirOptLSrInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        valtbl,
-                        blocks,
-                        tag0M,
-                        ci64M,
-                        cb1M,
-                        notB1M,
-                        defM,
-                        (subst + (d0 to orig_2)),
-                        ext1,
-                        tmpId,
-                        if (chg != null) acc else xaAirOptGvnPrefix(insts, 0L, i, null),
-                        true
-                    )
-                }
-                (olen == 5L && isI64 != null && pairp(args) && (opstr == "l.ctz" || opstr == "l.not")) -> {
-                    return xaAirOptLSrInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        valtbl,
-                        blocks,
-                        tag0M,
-                        ci64M,
-                        cb1M,
-                        notB1M,
-                        (defM + (d0 to listOf(if (c2 == 99L) "ctz" else "not", nth(0L, args)))),
-                        subst,
-                        ext1,
-                        tmpId,
-                        accKeep,
-                        nchgKeep
-                    )
-                }
                 else -> {
-                    return xaAirOptLSrInsts(
-                        insts,
-                        i + 1L,
-                        n,
-                        valtbl,
-                        blocks,
-                        tag0M,
-                        ci64M,
-                        cb1M,
-                        notB1M,
-                        defM,
-                        subst,
-                        ext1,
-                        tmpId,
-                        accKeep,
-                        nchgKeep
-                    )
+                    val dty0 = xaAirVParamType(dsts.first)
+                    val dty = if (stringp(dty0)) dty0 else dty0.toString()
+                    val isI64 = dty == "i64"
+                    when {
+                        (c2 == 118L && opstr == "l.val.bits" && pairp(args)) -> {
+                            return xaAirOptLSrValBits(
+                                insts,
+                                i,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                acc,
+                                chg,
+                                accKeep,
+                                nchgKeep,
+                                d0,
+                                dsts,
+                                args,
+                                xaAirInstFacts(ins_2),
+                                xaAirInstSrc(ins_2),
+                                xaAirInstAttrs(ins_2),
+                                ins_2,
+                                fit61M,
+                                allocM,
+                                fstore1
+                            )
+                        }
+                        (c2 == 102L && opstr == "l.fix.word" && pairp(args)) -> {
+                            return xaAirOptLSrFixWord(
+                                insts,
+                                i,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                acc,
+                                chg,
+                                accKeep,
+                                nchgKeep,
+                                d0,
+                                dsts,
+                                op,
+                                args,
+                                xaAirInstFacts(ins_2),
+                                xaAirInstSrc(ins_2),
+                                xaAirInstAttrs(ins_2),
+                                ins_2,
+                                subChg_2,
+                                fit61M
+                            )
+                        }
+                        (c2 == 98L && opstr == "l.bitcast" && pairp(args) && pairp(args.second)) -> {
+                            return xaAirOptLSrBitcast(
+                                insts,
+                                i,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                acc,
+                                chg,
+                                accKeep,
+                                nchgKeep,
+                                d0,
+                                dsts,
+                                dty,
+                                args,
+                                xaAirInstFacts(ins_2),
+                                xaAirInstSrc(ins_2),
+                                xaAirInstAttrs(ins_2),
+                                ins_2,
+                                fit61M,
+                                allocM,
+                                fstore1
+                            )
+                        }
+                        (c2 == 97L && opstr == "l.alloc") -> {
+                            return xaAirOptLSrInsts(
+                                insts,
+                                i + 1L,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                listOf(fit61M, ((if (allocM == null) emptyMap() else allocM) + (d0 to true)), fstore1),
+                                tmpId,
+                                accKeep,
+                                nchgKeep
+                            )
+                        }
+                        (c2 == 116L &&
+                            opstr == "l.tag" &&
+                            pairp(args) &&
+                            pairp(args.second) &&
+                            xaAirVOpTag(nth(1L, args)) == "imm-i") -> {
+                            return xaAirOptLSrInsts(
+                                insts,
+                                i + 1L,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                (defM + (d0 to listOf("tag", nth(0L, args), xaAirVOpArg1(nth(1L, args))))),
+                                subst,
+                                ext1,
+                                tmpId,
+                                accKeep,
+                                nchgKeep
+                            )
+                        }
+                        (c2 == 108L && opstr == "l.load" && fstore1 != null && dty == "f64" && pairp(args)) -> {
+                            return xaAirOptLSrF64Load(
+                                insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
+                                tmpId, acc, chg, accKeep, nchgKeep, d0, args, ins_2, fit61M, fstore1
+                            )
+                        }
+                        (c2 == 108L &&
+                            isI64 != null &&
+                            opstr == "l.load" &&
+                            pairp(cddr(args)) &&
+                            (xaAirOptLSrLenLoadFit61P(args, valtbl)) != null) -> {
+                            return xaAirOptLSrInsts(
+                                insts,
+                                i + 1L,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                listOf((fit61M + (d0 to true)), allocM, fstore1),
+                                tmpId,
+                                accKeep,
+                                nchgKeep
+                            )
+                        }
+                        (c2 == 108L && opstr == "l.loadx" && pairp(args)) -> {
+                            val facts = xaAirInstFacts(ins_2)
+                            val isrc = xaAirInstSrc(ins_2)
+                            val attrs = xaAirInstAttrs(ins_2)
+                            val lxf0 = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+                            val lxf = if (lxf0 == null) xaWordLFoldLoadxAdd(dsts, args, facts, isrc, attrs, defM) else lxf0
+                            return xaAirOptLSrInsts(
+                                insts,
+                                i + 1L,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                if (lxf == null) accKeep else xaAirOptLSrAcc(insts, i, lxf, acc, chg, true),
+                                (nchgKeep != null || lxf != null)
+                            )
+                        }
+                        (c2 == 117L &&
+                            isI64 != null &&
+                            (opstr == "l.udiv" || opstr == "l.urem" || opstr == "l.umulh") &&
+                            pairp(args) &&
+                            pairp(args.second) &&
+                            (xaAirVTypeIsP(xaAirVOpType(nth(0L, args), valtbl), "i64")) != null) -> {
+                            return xaAirOptLSrUnsignedDivrem(
+                                insts,
+                                i,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                acc,
+                                chg,
+                                accKeep,
+                                nchgKeep,
+                                d0,
+                                dsts,
+                                opstr,
+                                args,
+                                xaAirInstFacts(ins_2),
+                                xaAirInstSrc(ins_2),
+                                xaAirInstAttrs(ins_2),
+                                fit61M,
+                                allocM,
+                                fstore1
+                            )
+                        }
+                        (c2 == 115L &&
+                            isI64 != null &&
+                            (opstr == "l.sdiv" || opstr == "l.srem") &&
+                            pairp(args) &&
+                            pairp(args.second) &&
+                            (xaAirVTypeIsP(xaAirVOpType(nth(0L, args), valtbl), "i64")) != null) -> {
+                            return xaAirOptLSrSignedDivrem(
+                                insts,
+                                i,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                acc,
+                                chg,
+                                accKeep,
+                                nchgKeep,
+                                d0,
+                                dsts,
+                                opstr,
+                                args,
+                                xaAirInstFacts(ins_2),
+                                xaAirInstSrc(ins_2),
+                                xaAirInstAttrs(ins_2),
+                                fit61M,
+                                allocM,
+                                fstore1
+                            )
+                        }
+                        (isI64 != null && pairp(args) && pairp(args.second) && xaAirOptLBinOpP(opstr) != null) -> {
+                            return xaAirOptLSrBinop(
+                                insts,
+                                i,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                acc,
+                                chg,
+                                accKeep,
+                                nchgKeep,
+                                d0,
+                                dsts,
+                                opstr,
+                                args,
+                                xaAirInstFacts(ins_2),
+                                xaAirInstSrc(ins_2),
+                                xaAirInstAttrs(ins_2),
+                                ins_2,
+                                fit61M,
+                                allocM,
+                                fstore1
+                            )
+                        }
+                        (olen == 9L &&
+                            (c2 == 97L || c2 == 115L || c2 == 109L) &&
+                            (opstr == "l.add.ovf" || opstr == "l.sub.ovf" || opstr == "l.mul.ovf") &&
+                            pairp(args) &&
+                            pairp(args.second)) -> {
+                            return xaAirOptLSrOverflow(
+                                insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
+                                tmpId, acc, chg, accKeep, nchgKeep, opstr, args, d0, dsts, ins_2, fit61M,
+                                allocM, fstore1
+                            )
+                        }
+                        (pairp(args) && pairp(args.second) && xaAirOptLCmpOpP(opstr) != null) -> {
+                            return xaAirOptLSrCompare(
+                                insts,
+                                i,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                acc,
+                                chg,
+                                accKeep,
+                                nchgKeep,
+                                d0,
+                                dsts,
+                                opstr,
+                                args,
+                                xaAirInstSrc(ins_2),
+                                xaAirInstAttrs(ins_2),
+                                ins_2,
+                                fit61M
+                            )
+                        }
+                        (c2 == 115L && opstr == "l.select" && pairp(args) && pairp(args.second) && pairp(cddr(args))) -> {
+                            return xaAirOptLSrSelect(
+                                insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
+                                tmpId, acc, chg, accKeep, nchgKeep, d0, dsts, args, ins_2, fit61M, allocM,
+                                fstore1
+                            )
+                        }
+                        (c2 == 122L && isI64 != null && opstr == "l.zext" && pairp(args)) -> {
+                            return xaAirOptLSrZext(
+                                insts,
+                                i,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                acc,
+                                chg,
+                                accKeep,
+                                nchgKeep,
+                                d0,
+                                dsts,
+                                args,
+                                xaAirInstFacts(ins_2),
+                                xaAirInstSrc(ins_2),
+                                xaAirInstAttrs(ins_2),
+                                fit61M,
+                                allocM,
+                                fstore1
+                            )
+                        }
+                        (c2 == 115L && isI64 != null && opstr == "l.sext" && pairp(args)) -> {
+                            return xaAirOptLSrSext(
+                                insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext1,
+                                tmpId, accKeep, nchgKeep, d0, args, fit61M, allocM, fstore1
+                            )
+                        }
+                        (c2 == 116L &&
+                            opstr == "l.trunc" &&
+                            pairp(args) &&
+                            pairp(args.second) &&
+                            xaAirVOpTag(nth(1L, args)) == "var" &&
+                            defM.containsKey(xaAirVOpArg1(nth(1L, args))) &&
+                            run {
+                                val zd = defM[xaAirVOpArg1(nth(1L, args))]
+                                (pairp(zd) && zd.first == "zext-narrow" && nth(1L, zd) == dty)
+                            }) -> {
+                            val orig_2 = nth(2L, defM[xaAirVOpArg1(nth(1L, args))])
+                            return xaAirOptLSrInsts(
+                                insts,
+                                i + 1L,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                (subst + (d0 to orig_2)),
+                                ext1,
+                                tmpId,
+                                if (chg != null) acc else xaAirOptGvnPrefix(insts, 0L, i, null),
+                                true
+                            )
+                        }
+                        (olen == 5L && isI64 != null && pairp(args) && (opstr == "l.ctz" || opstr == "l.not")) -> {
+                            return xaAirOptLSrInsts(
+                                insts,
+                                i + 1L,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                (defM + (d0 to listOf(if (c2 == 99L) "ctz" else "not", nth(0L, args)))),
+                                subst,
+                                ext1,
+                                tmpId,
+                                accKeep,
+                                nchgKeep
+                            )
+                        }
+                        else -> {
+                            return xaAirOptLSrInsts(
+                                insts,
+                                i + 1L,
+                                n,
+                                valtbl,
+                                blocks,
+                                tag0M,
+                                ci64M,
+                                cb1M,
+                                notB1M,
+                                defM,
+                                subst,
+                                ext1,
+                                tmpId,
+                                accKeep,
+                                nchgKeep
+                            )
+                        }
+                    }
                 }
             }
         }

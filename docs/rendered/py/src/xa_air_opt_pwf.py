@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 266 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 267 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -38,6 +38,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Container kind of an inline FBIP slow-path routine (the cold callee of a fused update site), else nil.
@@ -2798,23 +2804,37 @@ def xa_air_pwf_gc_ubdb(insts: list[Any], i: int, n: int, term, tm, ub, db):
         ins = al_vec_ref(insts, i)
         return xa_air_pwf_gc_ubdb(insts, al_wrap((i + 1)), n, term, tm, xa_air_pwf_gc_exposed_ops(xa_air_inst_args(ins), tm, db, ub), xa_air_pwf_gc_def_dsts(xa_air_inst_dsts(ins), db))
 
-# Union of the live-in sets lin of the blocks of the successor list ss, added to acc.
+# Union of the live-in sets lin of the blocks of the successor list ss, added to acc (O(K) unordered `map-fold`).
 def xa_air_pwf_gc_out(ss, lin, acc):
     if (ss is None):
         return acc
     else:
         s = lin.get(head(ss))
-        return xa_air_pwf_gc_out(tail(ss), lin, (acc if (s is None) else xa_air_opt_licm_optional_loop(map_keys(s), {}, acc)))
+        return xa_air_pwf_gc_out(tail(ss), lin, (
+            acc
+            if ((s is None) or al_num_eq(al_len(s), 0))
+            else al_map_fold((lambda d, k, _v: (d if (k in d) else map_put(d, k, True))), acc, s)
+        ))
 
 # Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
 # not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
 def xa_air_pwf_gc_top(b: int, blocks: list[Any], blkidx, ubdm, lin):
     ud = ubdm.get(b)
-    return xa_air_opt_licm_optional_loop(
-        map_keys(xa_air_pwf_gc_out(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), lin, {})),
-        tail(ud),
-        head(ud)
-    )
+    out = xa_air_pwf_gc_out(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, None), lin, {})
+    db = tail(ud)
+    if al_num_eq(al_len(out), 0):
+        return head(ud)
+    else:
+        return al_map_fold((lambda d, k, _v: (d if ((k in db) or (k in d)) else map_put(d, k, True))), head(ud), out)
+
+# Removes block parameters `ps` from live set `m` in O(|ps|) without copying or sorting `m`.
+# local
+def xa_air_pwf_gc_del_params(ps, m):
+    if ((ps is None) or al_num_eq(al_len(m), 0)):
+        return m
+    else:
+        nm = xa_air_v_param_name(head(ps))
+        return xa_air_pwf_gc_del_params(tail(ps), (map_del(m, nm) if (nm in m) else m))
 
 # One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
 # set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
@@ -2824,11 +2844,7 @@ def xa_air_pwf_gc_live_round(ord, blocks: list[Any], blkidx, ubdm, lin, changed)
     else:
         b = head(ord)
         top = xa_air_pwf_gc_top(b, blocks, blkidx, ubdm, lin)
-        in_ = xa_air_opt_licm_optional_loop(
-            map_keys(top),
-            xa_be_leaf_nnz_pmap(xa_air_blk_params(al_vec_ref(blocks, b)), {}),
-            {}
-        )
+        in_ = xa_air_pwf_gc_del_params(xa_air_blk_params(al_vec_ref(blocks, b)), top)
         old = lin.get(b)
         if (al_len(in_) > (0 if (old is None) else al_len(old))):
             return xa_air_pwf_gc_live_round(tail(ord), blocks, blkidx, ubdm, map_put(lin, b, in_), True)

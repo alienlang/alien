@@ -1308,10 +1308,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// `(l.zext (type i64) x)` is in [0, 2^w - 1] and `(l.sext (type i64) x)` in [-2^(w-1), 2^(w-1) - 1] for the
-/// width w of x's type.
+/// `(l.zext (type i64) x)` (or 1-arg `(l.zext x)`) is in `[0, 2^w - 1]` and `(l.sext ... x)` in `[-2^(w-1), 2^(w-1) - 1]`.
 [[nodiscard]] AlVal xa_air_opt_kb_ext(auto zext_p, auto args, auto valtbl) {
-  const auto w = xa_air_opt_kb_width(xa_air_v_op_type(al_nth(int64_t{1}, args), valtbl));
+  const auto has_ty = (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-type")));
+  const auto src = [&]() -> AlVal {
+    if (al_truthy(has_ty)) {
+      if (al_is_pair(al_tail(args))) {
+        return al_nth(int64_t{1}, args);
+      } else {
+        return nullptr;
+      }
+    } else if (al_is_pair(args)) {
+      return al_head(args);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto w = al_if(al_is_null(src), [&]() { return int64_t{0}; }, [&]() { return xa_air_opt_kb_width(xa_air_v_op_type(src, valtbl)); });
   if (w == int64_t{0}) {
     return nullptr;
   } else if (al_truthy(zext_p)) {

@@ -2960,7 +2960,7 @@ function xaAirRaAeExactLiveLocs(blks, bid, iAe, liveIn, cstkIn, locMap, vrepM) {
       ? xaAirRaOpndsAddDefs(al_vec_ref(al_vec_ref(minsts, iAe), 2n), new Map())
       : new Map()
   );
-  return xaAirRaChkAeLiveLocs(mapKeys(liveAfter), dset, locMap, vrepM, new Map());
+  return xaAirRaChkAeLiveLocsMap(liveAfter, dset, locMap, vrepM);
 }
 
 /** True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present). */

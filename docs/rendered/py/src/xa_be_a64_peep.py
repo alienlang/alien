@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 239 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2144,7 +2144,7 @@ def xa_be_a64_ev_sw_loop(v, os, ev, evo, j, pp, c, acc):
             return xa_be_a64_ev_sw_loop(v, tail(os), ev, evo, al_wrap((j + 1)), pp, al_wrap((k + 1)), cons(al_at(evo, k), acc))
 
 # Index of the first AIR-owned emitted instruction of ev[lo, hi) matching `ins` (exact operands after the first, or
-# for immediate-bearing ops, identical immediate tail after dst/src so shrink-wrap register renames match in order), or -1.
+# for immediate-/tail-bearing ops, identical non-register tail so shrink-wrap register renames match in order), or -1.
 def xa_be_a64_ev_same_op(ins, ev, evo, lo, hi):
     if (lo >= hi):
         return -1
@@ -2153,43 +2153,110 @@ def xa_be_a64_ev_same_op(ins, ev, evo, lo, hi):
         al_num_eq(xa_list_len(al_at(ev, lo)), xa_list_len(ins)) and
         ((xa_list_len(ins) < 3) or
             al_equal(tail(tail(al_at(ev, lo))), tail(tail(ins))) or
+            (al_num_eq(xa_list_len(ins), 3) and
+                al_truthy(member(head(ins), [sym("mvn-r"), sym("neg-r"), sym("clz"), sym("rbit"), sym("rev"), sym("rev32")]))) or
             (al_num_eq(xa_list_len(ins), 4) and
-                al_truthy(member(
-                    head(ins),
-                    [
-                        sym("add-r"),
-                        sym("sub-r"),
-                        sym("adds-r"),
-                        sym("subs-r"),
-                        sym("mul"),
-                        sym("and-r"),
-                        sym("orr-r"),
-                        sym("eor-r")
-                    ]
-                ))) or
+                (al_truthy(member(
+                        head(ins),
+                        [
+                            sym("add-r"),
+                            sym("sub-r"),
+                            sym("adds-r"),
+                            sym("subs-r"),
+                            sym("mul"),
+                            sym("and-r"),
+                            sym("bic-r"),
+                            sym("orr-r"),
+                            sym("eor-r"),
+                            sym("orn-r")
+                        ]
+                    )) or
+                    (al_truthy(member(
+                            head(ins),
+                            [
+                                sym("cmp-r-lsl"),
+                                sym("cmp-r-lsr"),
+                                sym("cmp-r-asr"),
+                                sym("tst-r-lsl"),
+                                sym("tst-r-lsr"),
+                                sym("tst-r-asr")
+                            ]
+                        )) and
+                        al_equal(nth(3, al_at(ev, lo)), nth(3, ins))))) or
             ((xa_list_len(ins) >= 4) and
                 al_truthy(member(
                     head(ins),
                     [
                         sym("add-i"),
                         sym("sub-i"),
+                        sym("add-i12"),
+                        sym("sub-i12"),
                         sym("adds-i"),
                         sym("subs-i"),
+                        sym("adds-i12"),
+                        sym("subs-i12"),
+                        sym("ror-i32"),
+                        sym("ror-i64"),
                         sym("ldur-x"),
                         sym("ldr-x"),
                         sym("ldur-w"),
                         sym("ldr-w"),
+                        sym("ldursw-x"),
+                        sym("ldrsw-x"),
+                        sym("ldur-h"),
+                        sym("ldr-h"),
+                        sym("ldursh-x"),
+                        sym("ldrsh-x"),
+                        sym("ldur-b"),
+                        sym("ldr-b"),
+                        sym("ldursb-x"),
+                        sym("ldrsb-x"),
                         sym("ldur-d"),
                         sym("ldr-d"),
                         sym("ubfm"),
                         sym("sbfm"),
                         sym("and-bm"),
+                        sym("and-bm0"),
                         sym("orr-bm"),
+                        sym("orr-bm0"),
                         sym("eor-bm"),
-                        sym("tst-bm")
+                        sym("eor-bm0"),
+                        sym("tst-bm"),
+                        sym("tst-bm0")
                     ]
                 )) and
-                al_equal(tail(tail(tail(al_at(ev, lo)))), tail(tail(tail(ins))))))):
+                al_equal(tail(tail(tail(al_at(ev, lo)))), tail(tail(tail(ins))))) or
+            (al_num_eq(xa_list_len(ins), 5) and
+                (al_truthy(member(head(ins), [sym("csel"), sym("csinc"), sym("csinv"), sym("csneg")])) or
+                    (al_truthy(member(
+                            head(ins),
+                            [
+                                sym("add-r-lsl"),
+                                sym("add-r-lsr"),
+                                sym("add-r-asr"),
+                                sym("sub-r-lsl"),
+                                sym("sub-r-lsr"),
+                                sym("sub-r-asr"),
+                                sym("and-r-lsl"),
+                                sym("and-r-lsr"),
+                                sym("and-r-asr"),
+                                sym("orr-r-lsl"),
+                                sym("orr-r-lsr"),
+                                sym("orr-r-asr"),
+                                sym("eor-r-lsl"),
+                                sym("eor-r-lsr"),
+                                sym("eor-r-asr"),
+                                sym("ldr-rx"),
+                                sym("ldr-rw"),
+                                sym("ldrsw-rx"),
+                                sym("ldr-rh"),
+                                sym("ldrsh-rx"),
+                                sym("ldr-rb"),
+                                sym("ldrsb-rx"),
+                                sym("ldp-off")
+                            ]
+                        )) and
+                        al_equal(nth(4, al_at(ev, lo)), nth(4, ins))))))):
         return lo
     else:
         return xa_be_a64_ev_same_op(ins, ev, evo, al_wrap((lo + 1)), hi)
@@ -3765,16 +3832,34 @@ def xa_be_a64_ev_anchor(v, h, hs, loc, afn, bind):
         else None
     )
     nrl = ("" if (nx is None) else xa_be_a64_ev_owner_reg(afn, bind, nth(0, nx)))
-    jn = (
-        -1
-        if ((nx is None) or
-            al_equal(loc, "") or
-            al_equal(nrl, loc) or
-            al_truthy(xa_be_a64_ev_has_call_p(v, nth(1, nx), nth(2, nx))) or
-            (al_truthy(xa_be_a64_ev_fused_next_p(afn, hs, bind, nth(0, nx), nrl, v, nx)) and
-                al_equal(xa_be_a64_ev_owner_reg(afn, bind, [al_at(nth(0, nx), 0), al_wrap((al_at(nth(0, nx), 1) + 1)), al_at(nth(0, nx), 2)]), loc)))
-        else xa_be_a64_ev_first_def(v, nth(1, nx), nth(2, nx), loc)
+    ovf_sp = (
+        (
+            lambda oi:
+                (
+                    lambda od:
+                        (
+                            lambda soff:
+                                (
+                                    xa_be_a64_ev_slot_spill_def(v, nth(1, nx), nth(2, nx), soff, al_at(bind, 12))
+                                    if (soff <= -16)
+                                    else -1
+                                )
+                        )((xa_be_a64_ev_ra_slot_off(bind, xa_air_v_dst_name(head(od))) if pairp(od) else 0))
+                )((None if (oi is None) else xa_air_inst_dsts(oi)))
+        )(xa_be_a64_ev_air_ins(afn, al_at(nth(0, h), 0), al_at(nth(0, h), 1)))
+        if ((not al_truthy(code_p)) and
+            (not (nx is None)) and
+            al_equal(loc, "") and
+            (not al_truthy(xa_be_a64_ev_has_call_p(v, nth(1, nx), nth(2, nx)))) and
+            al_truthy(xa_be_a64_ev_ovf_br_fused_p(afn, hs, v, al_at(nth(0, h), 0), al_at(nth(0, h), 1))))
+        else -1
     )
+    jn = (ovf_sp if (ovf_sp >= 0) else (-1 if ((nx is None) or
+        al_equal(loc, "") or
+        al_equal(nrl, loc) or
+        al_truthy(xa_be_a64_ev_has_call_p(v, nth(1, nx), nth(2, nx))) or
+        (al_truthy(xa_be_a64_ev_fused_next_p(afn, hs, bind, nth(0, nx), nrl, v, nx)) and
+            al_equal(xa_be_a64_ev_owner_reg(afn, bind, [al_at(nth(0, nx), 0), al_wrap((al_at(nth(0, nx), 1) + 1)), al_at(nth(0, nx), 2)]), loc))) else xa_be_a64_ev_first_def(v, nth(1, nx), nth(2, nx), loc)))
     jp = (
         -1
         if ((pv is None) or
@@ -3795,6 +3880,12 @@ def xa_be_a64_ev_anchor(v, h, hs, loc, afn, bind):
         return jp
     elif (jn >= 0):
         return jn
+    elif ((jp >= 0) and
+        al_truthy((
+            lambda pi:
+                (al_bool((not (pi is None))) and al_bool((not (xa_be_a64_ev_copy_src(pi) is None))))
+        )(xa_be_a64_ev_air_ins(afn, al_at(nth(0, pv), 0), al_at(nth(0, pv), 1))))):
+        return -1
     else:
         return jp
 
@@ -3818,6 +3909,26 @@ def xa_be_a64_ev_spill_def(v, s, e):
         return j
     else:
         return xa_be_a64_ev_last_dup_loop(v, s, e, -1)
+
+# Index of the last store in v[s, e) writing frame slot `soff <= -16`, or -1.
+# local
+def xa_be_a64_ev_last_slot_store(v, s, e, soff, fr):
+    if (e <= s):
+        return -1
+    elif al_truthy(xa_be_a64_ev_store_to_slot_p(v, s, al_wrap((e - 1)), soff, fr)):
+        return al_wrap((e - 1))
+    else:
+        return xa_be_a64_ev_last_slot_store(v, s, al_wrap((e - 1)), soff, fr)
+
+# Def anchor of a value spilled to frame slot `soff <= -16` inside v[s, e): the last write of the register stored to
+# `soff` before that store, or -1.
+def xa_be_a64_ev_slot_spill_def(v, s, e, soff, fr):
+    k = xa_be_a64_ev_last_slot_store(v, s, e, soff, fr)
+    r = ("" if (k < 0) else xa_be_a64_ev_anchor_reg([sym("ldur-x"), nth(1, al_at(v, k))], ""))
+    if al_equal(r, ""):
+        return -1
+    else:
+        return xa_be_a64_ev_last_def_bl(v, s, k, r)
 
 # Index of the last non-nil-scrub 8-byte X or D store of v[s, e), or -1.
 def xa_be_a64_ev_last_store(v, s, e):
@@ -4131,7 +4242,7 @@ def xa_be_a64_ev_defs_loop(hr, hs, v, afn, bound, acc, bind, claimed, pass_):
                 al_truthy(xa_be_a64_ev_call_op_p(op)) or
                 (not (xa_be_a64_ev_copy_src(ins) is None)) or
                 (al_num_eq(pass_, 1) and
-                    (not al_truthy(xa_be_a64_ev_ovf_br_fused_p(afn, hs, al_at(o, 0), al_at(o, 1))))))
+                    (not al_truthy(xa_be_a64_ev_ovf_br_fused_p(afn, hs, v, al_at(o, 0), al_at(o, 1))))))
             else (lambda x: (None if (x is None) else x))((al_at(bind, 11)).get(cons(al_at(o, 0), al_at(o, 1))))
         )
         anch0 = (None if (d0 is None) else (xa_be_a64_ev_call_anchors(bound, al_at(o, 0), al_at(o, 1), None) if al_truthy(xa_be_a64_ev_call_op_p(op)) else ([(" (main " + (str(j) + " 0)"))] if (j >= 0) else ([" (main -1 0)"] if (not (src is None)) else None))))
@@ -4174,7 +4285,7 @@ def xa_be_a64_ev_dup_anchors(v, own, afn, hs, bind, j, n, m):
             idx = al_at(o, 1)
             term_p = xa_be_a64_ev_term_p(afn, bid, idx)
             ovf_p = (
-                (xa_be_a64_ev_ovf_br_fused_p(afn, hs, bid, al_wrap((idx - 1))) if (idx > 0) else None)
+                (xa_be_a64_ev_ovf_br_fused_p(afn, hs, v, bid, al_wrap((idx - 1))) if (idx > 0) else None)
                 if al_truthy(term_p)
                 else None
             )
@@ -4191,12 +4302,20 @@ def xa_be_a64_ev_dup_anchors(v, own, afn, hs, bind, j, n, m):
                 if (al_truthy(ovf_p) and pairp(ds))
                 else ""
             )
-            ja = (-1 if (not pairp(ds)) else (xa_be_a64_ev_first_def(v, j, e, prl) if (al_truthy(ovf_p) and (not al_equal(prl, ""))) else xa_be_a64_ev_last_dup_loop(v, j, e, -1)))
+            psoff = (
+                xa_be_a64_ev_ra_slot_off(bind, xa_air_v_dst_name(head(ds)))
+                if (al_truthy(ovf_p) and pairp(ds) and al_equal(prl, ""))
+                else 0
+            )
+            ovf_sp_p = (al_bool((psoff <= -16)) if al_truthy(ovf_p) else None)
+            ja = (-1 if (not pairp(ds)) else (xa_be_a64_ev_first_def(v, j, e, prl) if (al_truthy(ovf_p) and (not al_equal(prl, ""))) else (xa_be_a64_ev_slot_spill_def(v, j, e, psoff, al_at(bind, 12)) if al_truthy(ovf_sp_p) else xa_be_a64_ev_last_dup_loop(v, j, e, -1))))
             r = (xa_be_a64_ev_anchor_reg(al_at(v, ja), prl) if (ja >= 0) else "")
             k = cons(bid, (al_wrap((idx - 1)) if al_truthy(ovf_p) else idx))
             return xa_be_a64_ev_dup_anchors(v, own, afn, hs, bind, e, n, (
                 m
-                if ((ja < 0) or al_equal(r, "") or al_truthy(member(r, ["x16", "x17"])))
+                if ((ja < 0) or
+                    al_equal(r, "") or
+                    ((not al_truthy(ovf_sp_p)) and al_truthy(member(r, ["x16", "x17"]))))
                 else map_put(m, k, cons(cons(ja, r), (m.get(k) if (k in m) else None)))
             ))
         else:
@@ -4442,14 +4561,14 @@ def xa_be_a64_ev_ovf_op_p(op):
         )
     )
 
-# True when `(bid, idx)` is an empty-range `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
-def xa_be_a64_ev_ovf_br_fused_p(afn, hs, bid, idx):
+# True when `(bid, idx)` is a codeless (empty or labels-only) `l.*.ovf`/`l.*.c` fused forwards into the non-empty block terminator `(bid, idx+1)`.
+def xa_be_a64_ev_ovf_br_fused_p(afn, hs, v, bid, idx):
     ins = xa_be_a64_ev_air_ins(afn, bid, idx)
     r = (None if (ins is None) else xa_be_a64_ev_run_at(hs, bid, idx))
     tr = (
         xa_be_a64_ev_run_at(hs, bid, al_wrap((idx + 1)))
         if (pairp(r) and
-            (nth(1, r) >= nth(2, r)) and
+            al_truthy(xa_be_a64_ev_lbls_only_p(v, nth(1, r), nth(2, r))) and
             al_truthy(xa_be_a64_ev_term_p(afn, bid, al_wrap((idx + 1)))))
         else None
     )
@@ -4496,74 +4615,82 @@ def xa_be_a64_ev_fused_next_p(afn, hs, bind, o, rloc, v, h):
                         (
                             (
                                 (
-                                    True
-                                    if ((not al_equal(rn, "")) and al_equal(rn, rloc))
-                                    else (
-                                        True
-                                        if ((not al_equal(rn, "")) and
-                                            (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rn) > (-1 if al_equal(rloc, "") else xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc))))
-                                        else al_or(
+                                    (
+                                        (
                                             (
                                                 (
-                                                    (
-                                                        (
+                                                    True
+                                                    if ((not al_equal(rn, "")) and al_equal(rn, rloc))
+                                                    else (
+                                                        True
+                                                        if ((not al_equal(rn, "")) and
+                                                            (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rn) > (-1 if al_equal(rloc, "") else xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc))))
+                                                        else al_or(
                                                             (
                                                                 (
                                                                     (
-                                                                        al_bool((xa_be_a64_ev_spill_def(v, nth(1, h), nth(2, h)) >= 0))
-                                                                        if al_truthy(xa_be_a64_ev_store_to_slot_p(v, nth(1, h), xa_be_a64_ev_last_store(v, nth(1, h), nth(2, h)), soff, al_at(bind, 12)))
+                                                                        (
+                                                                            (
+                                                                                al_bool((xa_be_a64_ev_spill_def(v, nth(1, h), nth(2, h)) >= 0))
+                                                                                if al_truthy(xa_be_a64_ev_store_to_slot_p(v, nth(1, h), xa_be_a64_ev_last_store(v, nth(1, h), nth(2, h)), soff, al_at(bind, 12)))
+                                                                                else None
+                                                                            )
+                                                                            if (not al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(cur)))))
+                                                                            else None
+                                                                        )
+                                                                        if (not al_truthy(xa_be_a64_ev_has_call_p(v, nth(1, h), nth(2, h))))
                                                                         else None
                                                                     )
-                                                                    if (not al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(cur)))))
+                                                                    if (al_equal(rloc, "") or (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) < 0))
                                                                     else None
                                                                 )
-                                                                if (not al_truthy(xa_be_a64_ev_has_call_p(v, nth(1, h), nth(2, h))))
+                                                                if (soff <= -16)
                                                                 else None
-                                                            )
-                                                            if (al_equal(rloc, "") or (xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) < 0))
-                                                            else None
-                                                        )
-                                                        if al_truthy(xa_be_a64_ev_args_var_p(xa_air_inst_args(nx), xa_air_v_dst_name(head(cds))))
-                                                        else None
-                                                    )
-                                                    if pairp(cds)
-                                                    else None
-                                                )
-                                                if (soff <= -16)
-                                                else None
-                                            ),
-                                            lambda: (
-                                                lambda jw:
-                                                    (
-                                                        al_bool((not al_equal(rloc, ""))) and
-                                                        (
-                                                            al_bool((xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) < 0)) and
-                                                            (
-                                                                al_bool((jw >= 0)) and
-                                                                (
-                                                                    al_bool(al_num_eq(jw, al_wrap((nth(2, h) - 1)))) and
+                                                            ),
+                                                            lambda: (
+                                                                lambda jw:
                                                                     (
-                                                                        al_bool((not al_truthy(member(xa_be_a64_ev_anchor_reg(al_at(v, jw), ""), ["x16", "x17"])))) and
+                                                                        al_bool((not al_equal(rloc, ""))) and
                                                                         (
-                                                                            al_bool((not al_truthy(xa_be_a64_ev_has_call_p(v, nth(1, h), nth(2, h))))) and
-                                                                            al_bool((not al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(cur))))))
+                                                                            al_bool((xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), rloc) < 0)) and
+                                                                            (
+                                                                                al_bool((jw >= 0)) and
+                                                                                (
+                                                                                    al_bool(al_num_eq(jw, al_wrap((nth(2, h) - 1)))) and
+                                                                                    (
+                                                                                        al_bool((not al_truthy(member(xa_be_a64_ev_anchor_reg(al_at(v, jw), ""), ["x16", "x17"])))) and
+                                                                                        (
+                                                                                            al_bool((not al_truthy(xa_be_a64_ev_has_call_p(v, nth(1, h), nth(2, h))))) and
+                                                                                            al_bool((not al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(cur))))))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
                                                                         )
                                                                     )
-                                                                )
-                                                            )
+                                                            )(xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), ""))
                                                         )
                                                     )
-                                            )(xa_be_a64_ev_last_def(v, nth(1, h), nth(2, h), ""))
+                                                )
+                                                if (not al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(nx)))))
+                                                else None
+                                            )
+                                            if (not al_equal(str(xa_air_v_param_type(head(ds))), "b1"))
+                                            else None
                                         )
+                                        if (not al_truthy(xa_be_a64_ev_ovf_br_fused_p(afn, hs, v, al_at(o, 0), al_wrap((al_at(o, 1) + 1)))))
+                                        else None
                                     )
+                                    if al_truthy(xa_be_a64_ev_args_var_p(xa_air_inst_args(nx), xa_air_v_dst_name(head(cds))))
+                                    else None
                                 )
-                                if (not al_truthy(xa_be_a64_ev_call_op_p(xa_be_a64_op_str(xa_air_inst_op(nx)))))
+                                if pairp(cds)
                                 else None
                             )
-                            if (not al_equal(str(xa_air_v_param_type(head(ds))), "b1"))
+                            if (xa_be_a64_ev_copy_src(cur) is None)
                             else None
                         )
-                        if (not al_truthy(xa_be_a64_ev_ovf_br_fused_p(afn, hs, al_at(o, 0), al_wrap((al_at(o, 1) + 1)))))
+                        if (not (cur is None))
                         else None
                     )
                     if (xa_be_a64_ev_copy_src(nx) is None)

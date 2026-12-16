@@ -627,20 +627,25 @@
 (def xa-trxu-iface-inh (forms ifm defs)
   (xa-trxu-inh-walk forms forms ifm defs))
 
-;; Walk of `xa-trxu-iface-inh`.
-(def xa-trxu-inh-walk (fs forms ifm acc)
+;; Linear O(N) collector for `xa-trxu-inh-walk` accumulating inherited stubs in reverse before one append.
+(def- xa-trxu-inh-walk-rev (fs forms ifm add-rev)
   (if (null (pairp fs))
-    acc
+    add-rev
     (let* ((f (car fs))
            (ok (and (xa-trm-impl-form-p f) (null (xa-trmp-pimpl-form-p f))))
            (h (if ok (xa-trmp-impl-hdr f) nil))
            (tlow (if (and (pairp h) (symbolp (car h)) (not (null (car h))) (pairp (cdr h))) (string-downcase (str (car h))) nil))
            (tf (if (null tlow) nil (xa-trmp-find-trait-form tlow forms))))
-      (xa-trxu-inh-walk (cdr fs) forms ifm
+      (xa-trxu-inh-walk-rev (cdr fs) forms ifm
         (cond
-          ((null tlow) acc)
-          (tf (if (xa-trmp-iface-mp-impl-p f) acc (xa-append-fast acc (xa-trmp-inh-stubs f h tf))))
-          (t (xa-append-fast acc (xa-trxu-xinh-stubs f h tlow ifm))))))))
+          ((null tlow) add-rev)
+          (tf (if (xa-trmp-iface-mp-impl-p f) add-rev (xa-rev-prepend (xa-trmp-inh-stubs f h tf) add-rev)))
+          (t (xa-rev-prepend (xa-trxu-xinh-stubs f h tlow ifm) add-rev)))))))
+
+;; Walk of `xa-trxu-iface-inh` (O(N), zero quadratic copying of `acc`).
+(def xa-trxu-inh-walk (fs forms ifm acc)
+  (let ((add-rev (xa-trxu-inh-walk-rev fs forms ifm nil)))
+    (if (null add-rev) acc (xa-append-fast acc (reverse add-rev)))))
 
 ;; The sibling trait record of `tlow` among interface metas, or nil.
 (def xa-trxu-find-trait-meta (tlow ifm)
@@ -779,12 +784,17 @@
       (sub mg 0 (- (len mg) (len m)))
       nil)))
 
-;; Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name.
-(def xa-trxu-add-inh (dms ms pfx acc)
+;; Linear O(N) collector for `xa-trxu-add-inh`.
+(def- xa-trxu-add-inh-rev (dms ms pfx add-rev)
   (cond
-    ((null dms) acc)
-    ((xa-trmp-ms-has-p (car dms) ms) (xa-trxu-add-inh (cdr dms) ms pfx acc))
-    (t (xa-trxu-add-inh (cdr dms) ms pfx (xa-append-fast acc (list (list (car dms) (cat pfx (xa-tr-zenc (car dms))))))))))
+    ((null dms) add-rev)
+    ((xa-trmp-ms-has-p (car dms) ms) (xa-trxu-add-inh-rev (cdr dms) ms pfx add-rev))
+    (t (xa-trxu-add-inh-rev (cdr dms) ms pfx (cons (list (car dms) (cat pfx (xa-tr-zenc (car dms)))) add-rev)))))
+
+;; Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name in O(N).
+(def xa-trxu-add-inh (dms ms pfx acc)
+  (let ((add-rev (xa-trxu-add-inh-rev dms ms pfx nil)))
+    (if (null add-rev) acc (xa-append-fast acc (reverse add-rev)))))
 
 ;;; ---- recursive generated groups (Section 3.6 item 3) -------------------------------------------
 

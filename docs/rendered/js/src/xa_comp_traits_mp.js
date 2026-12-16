@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 231 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3046,14 +3046,25 @@ function xaTrmpIfaceInhMethods(ms, tlow, comp, pimpl, ctx) {
   }
 }
 
-/** Appends `(name helper)` for each defaulted method name the method list lacks. */
-function xaTrmpInhLoop(dfs, ms, tlow, comp, acc) {
+/** Collects `(name helper)` for each defaulted method the method list lacks in reverse, appending once in O(N). */
+// local
+function xaTrmpInhLoopRev(dfs, ms, tlow, comp, addRev) {
   if ((pairp(dfs) === null)) {
-    return acc;
+    return addRev;
   } else if (al_truthy(xaTrmpMsHasP(xaTrBaseName(head(dfs)), ms))) {
-    return xaTrmpInhLoop(tail(dfs), ms, tlow, comp, acc);
+    return xaTrmpInhLoopRev(tail(dfs), ms, tlow, comp, addRev);
   } else {
-    return xaTrmpInhLoop(tail(dfs), ms, tlow, comp, xaAppendFast(acc, [[xaTrBaseName(head(dfs)), xaTrImplNameC(tlow, comp, xaTrBaseName(head(dfs)))]]));
+    return xaTrmpInhLoopRev(tail(dfs), ms, tlow, comp, cons([xaTrBaseName(head(dfs)), xaTrImplNameC(tlow, comp, xaTrBaseName(head(dfs)))], addRev));
+  }
+}
+
+/** Appends `(name helper)` for each defaulted method name the method list lacks in O(N). */
+function xaTrmpInhLoop(dfs, ms, tlow, comp, acc) {
+  const addRev = xaTrmpInhLoopRev(dfs, ms, tlow, comp, null);
+  if ((addRev === null)) {
+    return acc;
+  } else {
+    return xaAppendFast(acc, reverse(addRev));
   }
 }
 
@@ -3077,10 +3088,11 @@ function xaTrmpIfaceAddInherited(forms, defs) {
   return xaTrmpInhDefs(forms, forms, defs);
 }
 
-/** Walk of `xa-trmp-iface-add-inherited`. */
-function xaTrmpInhDefs(fs, forms, acc) {
+/** Linear O(N) collector for `xa-trmp-inh-defs` accumulating inherited stubs in reverse before one append. */
+// local
+function xaTrmpInhDefsRev(fs, forms, addRev) {
   if ((pairp(fs) === null)) {
-    return acc;
+    return addRev;
   } else {
     const f = head(fs);
     const ok = (
@@ -3094,7 +3106,17 @@ function xaTrmpInhDefs(fs, forms, acc) {
         ? xaTrmpFindTraitForm(stringDowncase(al_str(head(h))), forms)
         : null
     );
-    return xaTrmpInhDefs(tail(fs), forms, ((tf === null) ? acc : xaAppendFast(acc, xaTrmpInhStubs(f, h, tf))));
+    return xaTrmpInhDefsRev(tail(fs), forms, ((tf === null) ? addRev : xaRevPrepend(xaTrmpInhStubs(f, h, tf), addRev)));
+  }
+}
+
+/** Walk of `xa-trmp-iface-add-inherited` (O(N), zero quadratic copying of `acc`). */
+function xaTrmpInhDefs(fs, forms, acc) {
+  const addRev = xaTrmpInhDefsRev(fs, forms, null);
+  if ((addRev === null)) {
+    return acc;
+  } else {
+    return xaAppendFast(acc, reverse(addRev));
   }
 }
 

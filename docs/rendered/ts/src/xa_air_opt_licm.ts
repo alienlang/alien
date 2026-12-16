@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 249 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 250 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -48,6 +48,13 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -1765,14 +1772,18 @@ export function xaAirOptLicmLvExits(es: unknown, bm: unknown, blocks: unknown, b
   }
 }
 
-/** Adds every key of `src` to the set `dst` unless `minus` holds it. */
-export function xaAirOptLicmLvUnion(ks: unknown, src: unknown, minus: unknown, dst: unknown): unknown {
-  if ((ks === null)) {
+/** Unions every key of `src` not in `minus` into `dst` via expected-O(|src|) unordered `map-fold` (zero `map-keys` sort). */
+export function xaAirOptLicmLvFoldDiff(src: unknown, minus: unknown, dst: unknown): unknown {
+  if (((src === null) || (al_len(src) === 0n))) {
     return dst;
-  } else if ((minus.has(head(ks)) || dst.has(head(ks)))) {
-    return xaAirOptLicmLvUnion(tail(ks), src, minus, dst);
   } else {
-    return xaAirOptLicmLvUnion(tail(ks), src, minus, mapPut(dst, head(ks), true));
+    return al_map_fold(((d, k, _v) => {
+      if ((minus.has(k) || d.has(k))) {
+        return d;
+      } else {
+        return mapPut(d, k, true);
+      }
+    }), dst, src);
   }
 }
 
@@ -1780,10 +1791,10 @@ export function xaAirOptLicmLvUnion(ks: unknown, src: unknown, minus: unknown, d
 export function xaAirOptLicmLvOut(succs: unknown, exits: unknown, sums: unknown, lin: unknown, acc: unknown): unknown {
   if ((!(succs === null))) {
     const li = (lin.get(head(succs)) ?? null);
-    return xaAirOptLicmLvOut(tail(succs), exits, sums, lin, ((li === null) ? acc : xaAirOptLicmLvUnion(mapKeys(li), li, new Map(), acc)));
+    return xaAirOptLicmLvOut(tail(succs), exits, sums, lin, ((li === null) ? acc : xaAirOptLicmLvFoldDiff(li, new Map(), acc)));
   } else if ((!(exits === null))) {
     const eu = (sums.get(al_wrap((-1n - head(exits)))) ?? null);
-    return xaAirOptLicmLvOut(null, tail(exits), sums, lin, ((eu === null) ? acc : xaAirOptLicmLvUnion(mapKeys(eu), eu, new Map(), acc)));
+    return xaAirOptLicmLvOut(null, tail(exits), sums, lin, ((eu === null) ? acc : xaAirOptLicmLvFoldDiff(eu, new Map(), acc)));
   } else {
     return acc;
   }
@@ -1801,7 +1812,7 @@ export function xaAirOptLicmLvPass(rbids: unknown, sums: unknown, lin: unknown, 
     const s = (sums.get(b) ?? null);
     const old = (lin.get(b) ?? null);
     const out = xaAirOptLicmLvOut(al_vec_ref(s, 2n), al_vec_ref(s, 3n), sums, lin, new Map());
-    const li = xaAirOptLicmLvUnion(mapKeys(out), out, al_vec_ref(s, 1n), xaAirOptLicmLvUnion(mapKeys(al_vec_ref(s, 0n)), al_vec_ref(s, 0n), new Map(), new Map()));
+    const li = xaAirOptLicmLvFoldDiff(out, al_vec_ref(s, 1n), al_vec_ref(s, 0n));
     const grew = (al_bool((old === null)) || al_bool((!(al_len(li) === al_len(old)))));
     return xaAirOptLicmLvPass(tail(rbids), sums, mapPut(lin, b, li), (al_truthy(chg) ? chg : grew));
   }
@@ -1887,6 +1898,29 @@ export function xaAirOptLicmPkBack(insts: unknown, i: bigint, hs: unknown, msub:
   }
 }
 
+/** Adds every live-out key of map `out` directly into pressure counters `pk` via unordered `map-fold` (zero `map-keys` sort). */
+// local
+function xaAirOptLicmPkAddMap(out: unknown, valtbl: unknown, pk: unknown): unknown {
+  if (((out === null) || (al_len(out) === 0n))) {
+    return pk;
+  } else {
+    return al_map_fold(((cur, v, _val) => {
+      if ((al_vec_ref(cur, 0n)).has(v)) {
+        return cur;
+      } else {
+        const c = xaAirOptLicmRclass(xaAirOptLicmTypeOf(v, valtbl));
+        return [
+          mapPut(al_vec_ref(cur, 0n), v, true),
+          (al_eq(c, sym("gp")) ? al_wrap((al_vec_ref(cur, 1n) + 1n)) : al_vec_ref(cur, 1n)),
+          (al_eq(c, sym("fp")) ? al_wrap((al_vec_ref(cur, 2n) + 1n)) : al_vec_ref(cur, 2n)),
+          al_vec_ref(cur, 3n),
+          al_vec_ref(cur, 4n)
+        ];
+      }
+    }), pk, out);
+  }
+}
+
 /** Peak GP/FP live counts `(gp . fp)` over the non-cold body blocks, from each block's live-out set backwards. */
 export function xaAirOptLicmPkBlks(bids: unknown, bm: unknown, blocks: unknown, sums: unknown, lin: unknown, hs: unknown, msub: unknown, valtbl: unknown, gpk: bigint, fpk: bigint): unknown {
   if ((bids === null)) {
@@ -1900,7 +1934,7 @@ export function xaAirOptLicmPkBlks(bids: unknown, bm: unknown, blocks: unknown, 
       const s = (sums.get(b) ?? null);
       const out = xaAirOptLicmLvOut(al_vec_ref(s, 2n), al_vec_ref(s, 3n), sums, lin, new Map());
       const term = xaAirBlkTerm(blk);
-      const pk0 = xaAirOptLicmPkMark(xaAirOptLicmPkAdd(mapKeys(out), new Map(), valtbl, xaAirOptLicmPkAdd(((term === null) ? null : xaAirOptLicmTermVars(xaAirTermArgs(term), null)), msub, valtbl, [new Map(), 0n, 0n, 0n, 0n])));
+      const pk0 = xaAirOptLicmPkMark(xaAirOptLicmPkAddMap(out, valtbl, xaAirOptLicmPkAdd(((term === null) ? null : xaAirOptLicmTermVars(xaAirTermArgs(term), null)), msub, valtbl, [new Map(), 0n, 0n, 0n, 0n])));
       const insts = (bm.get(b) ?? null);
       const pk = xaAirOptLicmPkBack(insts, al_wrap((al_len(insts) - 1n)), hs, msub, valtbl, pk0);
       return xaAirOptLicmPkBlks(tail(bids), bm, blocks, sums, lin, hs, msub, valtbl, ((al_vec_ref(pk, 3n) > gpk) ? al_vec_ref(pk, 3n) : gpk), ((al_vec_ref(pk, 4n) > fpk) ? al_vec_ref(pk, 4n) : fpk));

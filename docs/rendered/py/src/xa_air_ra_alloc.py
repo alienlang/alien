@@ -2452,7 +2452,7 @@ def xa_air_ra_ae_exact_live_locs(blks, bid, i_ae, live_in, cstk_in, loc_map, vre
         if ((i_ae >= 0) and (i_ae < n))
         else {}
     )
-    return xa_air_ra_chk_ae_live_locs(map_keys(live_after), dset, loc_map, vrep_m, {})
+    return xa_air_ra_chk_ae_live_locs_map(live_after, dset, loc_map, vrep_m)
 
 # True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
 def xa_air_ra_ae_any_abn_p(ae_list, blks, ord_rem, blk_spans):

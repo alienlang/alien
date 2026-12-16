@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 267 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -49,6 +49,13 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -3351,13 +3358,23 @@ function xaAirPwfGcUbdb(insts, i, n, term, tm, ub, db) {
   }
 }
 
-/** Union of the live-in sets lin of the blocks of the successor list ss, added to acc. */
+/** Union of the live-in sets lin of the blocks of the successor list ss, added to acc (O(K) unordered `map-fold`). */
 function xaAirPwfGcOut(ss, lin, acc) {
   if ((ss === null)) {
     return acc;
   } else {
     const s = (lin.get(head(ss)) ?? null);
-    return xaAirPwfGcOut(tail(ss), lin, ((s === null) ? acc : xaAirOptLicmOptionalLoop(mapKeys(s), new Map(), acc)));
+    return xaAirPwfGcOut(tail(ss), lin, (
+      ((s === null) || (al_len(s) === 0n))
+        ? acc
+        : al_map_fold(((d, k, _v) => {
+          if (d.has(k)) {
+            return d;
+          } else {
+            return mapPut(d, k, true);
+          }
+        }), acc, s)
+    ));
   }
 }
 
@@ -3368,11 +3385,30 @@ function xaAirPwfGcOut(ss, lin, acc) {
 /** @param {bigint} b @param {readonly unknown[]} blocks */
 function xaAirPwfGcTop(b, blocks, blkidx, ubdm, lin) {
   const ud = (ubdm.get(b) ?? null);
-  return xaAirOptLicmOptionalLoop(
-    mapKeys(xaAirPwfGcOut(xaAirOptBlkSuccsOpt(al_vec_ref(blocks, b), blkidx, null), lin, new Map())),
-    tail(ud),
-    head(ud)
-  );
+  const out = xaAirPwfGcOut(xaAirOptBlkSuccsOpt(al_vec_ref(blocks, b), blkidx, null), lin, new Map());
+  const db = tail(ud);
+  if ((al_len(out) === 0n)) {
+    return head(ud);
+  } else {
+    return al_map_fold(((d, k, _v) => {
+      if ((db.has(k) || d.has(k))) {
+        return d;
+      } else {
+        return mapPut(d, k, true);
+      }
+    }), head(ud), out);
+  }
+}
+
+/** Removes block parameters `ps` from live set `m` in O(|ps|) without copying or sorting `m`. */
+// local
+function xaAirPwfGcDelParams(ps, m) {
+  if (((ps === null) || (al_len(m) === 0n))) {
+    return m;
+  } else {
+    const nm = xaAirVParamName(head(ps));
+    return xaAirPwfGcDelParams(tail(ps), (m.has(nm) ? mapDel(m, nm) : m));
+  }
 }
 
 /**
@@ -3386,11 +3422,7 @@ function xaAirPwfGcLiveRound(ord, blocks, blkidx, ubdm, lin, changed) {
   } else {
     const b = head(ord);
     const top = xaAirPwfGcTop(b, blocks, blkidx, ubdm, lin);
-    const in_ = xaAirOptLicmOptionalLoop(
-      mapKeys(top),
-      xaBeLeafNnzPmap(xaAirBlkParams(al_vec_ref(blocks, b)), new Map()),
-      new Map()
-    );
+    const in_ = xaAirPwfGcDelParams(xaAirBlkParams(al_vec_ref(blocks, b)), top);
     const old = (lin.get(b) ?? null);
     if ((al_len(in_) > ((old === null) ? 0n : al_len(old)))) {
       return xaAirPwfGcLiveRound(tail(ord), blocks, blkidx, ubdm, mapPut(lin, b, in_), true);

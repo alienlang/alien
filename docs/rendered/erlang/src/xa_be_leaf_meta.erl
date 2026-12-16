@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 38 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 39 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_leaf_gm_nops/1, xa_be_leaf_gm_unpack/2, xa_be_leaf_gm_up/2, xa_be_leaf_gm_zeros_p/3, xa_be_leaf_gm_x64_fill_p/3, xa_be_leaf_gm_w/2, xa_be_leaf_gm_nopw_p/3, xa_be_leaf_gm_a64_fill_p/3, xa_be_leaf_gm_bounds/5, xa_be_leaf_gm_end/4, xa_be_leaf_gm_first_fill/4, xa_be_leaf_gm_goff/2, xa_be_leaf_gm_tier/3, xa_be_leaf_gm_record/6, xa_be_leaf_gm_records/7, xa_be_leaf_gm_sort/1, xa_be_leaf_gm_sort_loop/2, xa_be_leaf_gm_ins/3, xa_be_leaf_gm_exports/3, xa_be_leaf_gm_minus/3, xa_be_leaf_gm_in_p/2, xa_be_leaf_gm_encode/1, xa_be_leaf_gm_enc_recs/3, xa_be_leaf_gm_enc_strs/2, xa_be_leaf_gm_payload/4, xa_obj_b_leaf_unw/1, xa_be_leaf_gm_set/3, xa_be_leaf_gm_nils/2, xa_obj_leaf_twin_td/2, xa_obj_leaf_short_catch_p/1, xa_obj_leaf_twin_mode/1, xa_obj_leaf_apple_emit/2, xa_obj_leaf_twin_bytes_p/1, xa_obj_leaf_manifest/1, xa_obj_leaf_mf_q/1, xa_obj_leaf_mf_syms/2, xa_obj_leaf_mf_strs/2, xa_obj_leaf_mf_rels/2]).
+-export([xa_be_leaf_gm_nops/1, xa_be_leaf_gm_unpack/2, xa_be_leaf_gm_up/2, xa_be_leaf_gm_zeros_p/3, xa_be_leaf_gm_x64_fill_p/3, xa_be_leaf_gm_w/2, xa_be_leaf_gm_nopw_p/3, xa_be_leaf_gm_a64_fill_p/3, xa_be_leaf_gm_bounds/5, xa_be_leaf_gm_end/4, xa_be_leaf_gm_first_fill/4, xa_be_leaf_gm_goff/2, xa_be_leaf_gm_tier/3, xa_be_leaf_gm_record/6, xa_be_leaf_gm_records/7, xa_be_leaf_gm_sort/1, xa_be_leaf_gm_sort_loop/2, xa_be_leaf_gm_ins/3, xa_be_leaf_gm_exports/3, xa_be_leaf_gm_minus/3, xa_be_leaf_gm_in_p/2, xa_be_leaf_gm_encode/1, xa_be_leaf_gm_enc_recs/3, xa_be_leaf_gm_enc_strs/2, xa_be_leaf_gm_payload/4, xa_obj_b_leaf_unw/1, xa_be_leaf_gm_set/3, xa_be_leaf_gm_nils/2, xa_obj_leaf_twin_td/2, xa_obj_leaf_short_catch_p/1, xa_obj_leaf_twin_mode/1, xa_obj_leaf_apple_emit/2, xa_obj_leaf_twin_bytes_p/1, xa_obj_leaf_manifest/1, xa_obj_leaf_mf_pads/3, xa_obj_leaf_mf_q/1, xa_obj_leaf_mf_syms/2, xa_obj_leaf_mf_strs/2, xa_obj_leaf_mf_rels/2]).
 
 %% Bytes of the x86-64 `xa-push-nops-raw` fill of length n as a string (packed entries: count in bits 56..63, bytes
 %% little-endian below).
@@ -388,9 +388,11 @@ xa_obj_leaf_twin_bytes_p(B) ->
         (al_len(B) >= 4) andalso
         ((al_sub(B, 0, 4) =:= xa_dwc_bytes([70, 76, 69, 127])) orelse (al_sub(B, 0, 4) =:= "(ali"))).
 
-%% Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...))`, each
-%% symbol `("name" sec off kind)` and each relocation `(off kind skind "name" addend)`.
+%% Manifest text of bundle b: `(alien-leaf-manifest 1 (locals ...) (globals ...) (exts ...) (trelocs ...) [(pad-ends ...)])`,
+%% each symbol `("name" sec off kind)`, each relocation `(off kind skind "name" addend)`, and each compiler-proven
+%% dead inter-function `(align16-pad)` entry `(entry_off pad_bytes)` sorted by `entry_off` (omitted when empty).
 xa_obj_leaf_manifest(B) ->
+    Pe = xa_obj_b_pad_ends(B),
     bytes_concat(
         [
             "(alien-leaf-manifest 1\n (locals",
@@ -401,9 +403,25 @@ xa_obj_leaf_manifest(B) ->
             xa_obj_leaf_mf_strs(xa_obj_b_exts(B), nil),
             ")\n (trelocs",
             xa_obj_leaf_mf_rels(xa_obj_b_trelocs(B), nil),
-            "))\n"
+            ")",
+            case ((Pe =:= nil orelse Pe =:= []) orelse (al_len(Pe) =:= 0)) of
+                true -> "";
+                false -> ("\n (pad-ends" ++ xa_obj_leaf_mf_pads(xa_macho_sort_ints_asc(maps:keys(Pe)), Pe, nil) ++ ")")
+            end,
+            ")\n"
         ]
     ).
+
+xa_obj_leaf_mf_pads(Ks, Pe, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false ->
+            xa_obj_leaf_mf_pads(
+                al_cdr(Ks),
+                Pe,
+                al_cons(("\n  (" ++ al_str(al_car(Ks)) ++ " " ++ al_str(maps:get(al_car(Ks), Pe, nil)) ++ ")"), Acc)
+            )
+    end.
 
 xa_obj_leaf_mf_q(S) ->
     ("\"" ++ al_str(S) ++ "\"").

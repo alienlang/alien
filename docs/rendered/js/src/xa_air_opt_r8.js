@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 211 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3643,7 +3643,7 @@ function xaR8mlSczApply(fn, blocks, alI, viI, czI) {
       xaAirBlkTerm(al),
       xaAirBlkAttrs(al)
     );
-    const nvis = xaR8mlSczMergeVi(vis, 0n, al_wrap((nv - 2n)), zis, 0n, nz, ldH, stH, new Map(), null);
+    const nvis = xaR8mlSczMergeVi(vis, 0n, al_wrap((nv - 2n)), zis, 0n, nz, ldH, stH, new Map(), xaAirFnValtbl(fn), new Map(), null);
     const __th_1 = xaAirMkBlk(
       xaAirBlkId(vi),
       xaAirBlkName(vi),
@@ -3658,18 +3658,48 @@ function xaR8mlSczApply(fn, blocks, alI, viI, czI) {
   }
 }
 
+/** Allocate a fresh SSA name `(cat pfx (str tag))` absent from `vt` and `taken`; returns `(list nm next-tag taken1)`. */
+// local
+/** @param {string} pfx @param {bigint} tag */
+function xaR8FreshVar(pfx, tag, vt, taken) {
+  const cand = (pfx + al_str(tag));
+  if (((mapp(vt) && vt.has(cand)) || taken.has(cand))) {
+    return xaR8FreshVar(pfx, al_wrap((tag + 1n)), vt, taken);
+  } else {
+    return [cand, al_wrap((tag + 1n)), mapPut(taken, cand, true)];
+  }
+}
+
+/** Pick the smallest `tag >= tag0` whose `mlc<tag>_` and `mlz<tag>_` prefixes are absent from `vt` and `bidx`. */
+// local
+/** @param {bigint} tag @returns {bigint} */
+function xaR8mlPickTag(tag, vt, bidx) {
+  const s = al_str(tag);
+  const pc = ("mlc" + (s + "_"));
+  const pz = ("mlz" + (s + "_"));
+  if ((((!mapp(vt)) ||
+      (al_truthy(xaAirOptBwPfxFreeM(vt, pc)) && al_truthy(xaAirOptBwPfxFreeM(vt, pz)))) &&
+    ((!mapp(bidx)) ||
+      (al_truthy(xaAirOptBwPfxFreeM(bidx, pc)) && al_truthy(xaAirOptBwPfxFreeM(bidx, pz)))))) {
+    return tag;
+  } else {
+    return xaR8mlPickTag(al_wrap((tag + 1n)), vt, bidx);
+  }
+}
+
 /** Splice `vis[0..nv2)`, then freshly-named copy of `zis[0..nz)`, then `ld-h`, `st-h` into one instruction vector. */
 // local
 /** @param {readonly unknown[]} vis @param {bigint} i @param {bigint} nv2 @param {readonly unknown[]} zis @param {bigint} j @param {bigint} nz */
-function xaR8mlSczMergeVi(vis, i, nv2, zis, j, nz, ldH, stH, rmap, acc) {
+function xaR8mlSczMergeVi(vis, i, nv2, zis, j, nz, ldH, stH, rmap, vt, taken, acc) {
   if ((i < nv2)) {
-    return xaR8mlSczMergeVi(vis, al_wrap((i + 1n)), nv2, zis, j, nz, ldH, stH, rmap, cons(al_vec_ref(vis, i), acc));
+    return xaR8mlSczMergeVi(vis, al_wrap((i + 1n)), nv2, zis, j, nz, ldH, stH, rmap, vt, taken, cons(al_vec_ref(vis, i), acc));
   } else if ((j < nz)) {
     const zi = xaAirOptSubstInst(al_vec_ref(zis, j), rmap);
     const ds = xaAirInstDsts(zi);
     if ((pairp(ds) && (tail(ds) === null))) {
       const old = xaAirVDstName(head(ds));
-      const nw = ("scz_" + old);
+      const fr = xaR8FreshVar(("scz_" + (old + "_")), 0n, vt, taken);
+      const nw = nth(0n, fr);
       const nzi = xaAirMkInst(
         [[nw, xaAirVParamType(head(ds))]],
         xaAirInstOp(zi),
@@ -3678,9 +3708,9 @@ function xaR8mlSczMergeVi(vis, i, nv2, zis, j, nz, ldH, stH, rmap, acc) {
         xaAirInstSrc(zi),
         xaAirInstAttrs(zi)
       );
-      return xaR8mlSczMergeVi(vis, i, nv2, zis, al_wrap((j + 1n)), nz, ldH, stH, mapPut(rmap, old, [sym("var"), nw]), cons(nzi, acc));
+      return xaR8mlSczMergeVi(vis, i, nv2, zis, al_wrap((j + 1n)), nz, ldH, stH, mapPut(rmap, old, [sym("var"), nw]), vt, nth(2n, fr), cons(nzi, acc));
     } else {
-      return xaR8mlSczMergeVi(vis, i, nv2, zis, al_wrap((j + 1n)), nz, ldH, stH, rmap, cons(zi, acc));
+      return xaR8mlSczMergeVi(vis, i, nv2, zis, al_wrap((j + 1n)), nz, ldH, stH, rmap, vt, taken, cons(zi, acc));
     }
   } else {
     return xaAirListToVec(reverse(cons(stH, cons(ldH, acc))));
@@ -3701,7 +3731,8 @@ function xaR8mlRounds(fn, tag, rem, chg) {
     const blocks = xaAirFnBlocks(fn);
     const nb = al_len(blocks);
     const sc = xaR8mlScanBlks(blocks, 0n, nb, new Map(), new Map());
-    const nf = xaR8mlScanRound(fn, 0n, tag, head(sc), tail(sc));
+    const tag1 = xaR8mlPickTag(tag, xaAirFnValtbl(fn), xaAirFnBlkidx(fn));
+    const nf = xaR8mlScanRound(fn, 0n, tag1, head(sc), tail(sc));
     if ((nf === null)) {
       if (al_truthy(chg)) {
         return xaAirOptLFnCore(xaAirOptDceFn(xaR8mlSchedCopyZero(fn)));
@@ -3709,7 +3740,7 @@ function xaR8mlRounds(fn, tag, rem, chg) {
         return fn;
       }
     } else {
-      return xaR8mlRounds(nf, al_wrap((tag + 1n)), al_wrap((rem - 1n)), true);
+      return xaR8mlRounds(nf, al_wrap((tag1 + 1n)), al_wrap((rem - 1n)), true);
     }
   }
 }
@@ -4440,15 +4471,21 @@ function xaR8seUsesInsts(insts, i, n, vn, c) {
   }
 }
 
-/** Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`. */
+/**
+ * Prepend freshly-renamed copies of `(i-shr i-and)` into exclusive single-pred child `ub`, rewrite uses, and mark `cold`.
+ * Returns `(list blocks1 next-tag taken1)` with SSA names proven absent from `vt` and `taken`.
+ */
 // local
-/** @param {readonly unknown[]} blocks @param {bigint} ub */
-function xaR8seSpliceInto(blocks, ub, iShr, iAnd, shrNm, andNm, tag) {
+/** @param {readonly unknown[]} blocks @param {bigint} ub @param {bigint} tag */
+function xaR8seSpliceInto(blocks, ub, iShr, iAnd, shrNm, andNm, tag, vt, taken) {
   const blk = al_vec_ref(blocks, ub);
   const iv = xaAirBlkInsts(blk);
   const tm = xaAirBlkTerm(blk);
-  const ns = (shrNm + ("_sk" + al_str(tag)));
-  const na = (andNm + ("_sk" + al_str(tag)));
+  const fs = xaR8FreshVar((shrNm + "_sk"), tag, vt, taken);
+  const ns = nth(0n, fs);
+  const fa = xaR8FreshVar((andNm + "_sk"), tag, vt, nth(2n, fs));
+  const na = nth(0n, fa);
+  const nt = ((nth(1n, fs) > nth(1n, fa)) ? nth(1n, fs) : nth(1n, fa));
   const i1 = xaAirMkInst([[ns, "i64"]], "l.shr", xaAirInstArgs(iShr), null, null, null);
   const i2 = xaAirMkInst(
     [[na, "i64"]],
@@ -4463,11 +4500,15 @@ function xaR8seSpliceInto(blocks, ub, iShr, iAnd, shrNm, andNm, tag) {
   const ntm = ((tm === null) ? null : xaAirOptSubstTerm(tm, sm));
   const at = xaAirBlkAttrs(blk);
   const nat = (al_truthy(xaAirVHasAttrP(at, "cold")) ? at : cons("cold", at));
-  return vecSet(
-    blocks,
-    ub,
-    xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), niv, ntm, nat)
-  );
+  return [
+    vecSet(
+      blocks,
+      ub,
+      xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), xaAirBlkParams(blk), niv, ntm, nat)
+    ),
+    nt,
+    nth(2n, fa)
+  ];
 }
 
 /** Substitute `sm` across `insts[i..n)` onto reversed prefix `acc`. */
@@ -4481,13 +4522,14 @@ function xaR8seRwInsts(insts, i, n, sm, acc) {
   }
 }
 
-/** True when every block in `ubs` is a single-pred non-loop block distinct from `src-b` (and not a loop-header). */
+/** True when every block in `ubs` is a non-entry single-pred non-loop block distinct from `src-b`. */
 // local
 /** @param {bigint} srcB @param {readonly unknown[]} blocks */
 function xaR8seUbsOkP(ubs, srcB, blocks, pcM) {
   if ((ubs === null)) {
     return true;
-  } else if (((head(ubs) === srcB) ||
+  } else if (((head(ubs) <= 0n) ||
+    (head(ubs) === srcB) ||
     al_truthy((() => {
       const b = al_vec_ref(blocks, head(ubs));
       return al_or(xaR8mlLhP(b), () => al_bool((!(xaR8mlPc(pcM, xaAirBlkName(b)) === 1n))));
@@ -4582,23 +4624,24 @@ function xaR8seScan(fn, blocks, b, nb, pcM, tag) {
               xaAirBlkAttrs(blk)
             )
           );
-          const b1 = xaR8seSpliceAll(ubs, b0, i0, i1, sn, an, tag);
-          const nfn = xaAirOptRebuildFn(fn, b1);
-          return xaR8seScan(nfn, xaAirFnBlocks(nfn), al_wrap((b + 1n)), nb, pcM, al_wrap((tag + 2n)));
+          const sr = xaR8seSpliceAll(ubs, b0, i0, i1, sn, an, tag, xaAirFnValtbl(fn), new Map());
+          const nfn = xaAirOptRebuildFn(fn, nth(0n, sr));
+          return xaR8seScan(nfn, xaAirFnBlocks(nfn), al_wrap((b + 1n)), nb, pcM, nth(1n, sr));
         }
       }
     }
   }
 }
 
-/** Splice `(i0, i1)` into each target block in `ubs`. */
+/** Splice `(i0, i1)` into each target block in `ubs`; returns `(list blocks1 next-tag taken1)`. */
 // local
 /** @param {readonly unknown[]} blocks @param {bigint} tag */
-function xaR8seSpliceAll(ubs, blocks, i0, i1, sn, an, tag) {
+function xaR8seSpliceAll(ubs, blocks, i0, i1, sn, an, tag, vt, taken) {
   if ((ubs === null)) {
-    return blocks;
+    return [blocks, tag, taken];
   } else {
-    return xaR8seSpliceAll(tail(ubs), xaR8seSpliceInto(blocks, head(ubs), i0, i1, sn, an, tag), i0, i1, sn, an, al_wrap((tag + 1n)));
+    const r = xaR8seSpliceInto(blocks, head(ubs), i0, i1, sn, an, tag, vt, taken);
+    return xaR8seSpliceAll(tail(ubs), nth(0n, r), i0, i1, sn, an, nth(1n, r), vt, nth(2n, r));
   }
 }
 
@@ -4847,7 +4890,7 @@ function xaR8icMatchArm(incBlk, jref) {
 /** Scan blocks rewriting `(br cmp (blk-ref B_inc nil) (blk-ref B_join args-f))` into branchless `l.zext` + `l.add`. */
 // local
 /** @param {bigint} i @param {bigint} n @param {bigint} tag */
-function xaR8icScan(blocks, i, n, bidx, pcM, dropM, tag, acc, chg) {
+function xaR8icScan(blocks, i, n, bidx, pcM, vt, dropM, tag, taken, acc, chg) {
   if ((i >= n)) {
     if (al_truthy(chg)) {
       return cons(xaR8icPrune(reverse(acc), dropM, 0n, null), true);
@@ -4859,7 +4902,7 @@ function xaR8icScan(blocks, i, n, bidx, pcM, dropM, tag, acc, chg) {
     const bn = xaAirBlkName(blk);
     const tm = xaAirBlkTerm(blk);
     if ((dropM.has(bn) || (tm === null) || (!(al_equal(al_str(xaAirTermOp(tm)), "br"))))) {
-      return xaR8icScan(blocks, al_wrap((i + 1n)), n, bidx, pcM, dropM, tag, cons(blk, acc), chg);
+      return xaR8icScan(blocks, al_wrap((i + 1n)), n, bidx, pcM, vt, dropM, tag, taken, cons(blk, acc), chg);
     } else {
       const tas = xaAirTermArgs(tm);
       const cOp = nth(0n, tas);
@@ -4875,15 +4918,16 @@ function xaR8icScan(blocks, i, n, bidx, pcM, dropM, tag, acc, chg) {
           ? (bidx.get(tnm) ?? null)
           : -1n
       );
-      const m = ((tid >= 0n) ? xaR8icMatchArm(al_vec_ref(blocks, tid), fref) : null);
+      const m = ((tid > 0n) ? xaR8icMatchArm(al_vec_ref(blocks, tid), fref) : null);
       if ((m === null)) {
-        return xaR8icScan(blocks, al_wrap((i + 1n)), n, bidx, pcM, dropM, tag, cons(blk, acc), chg);
+        return xaR8icScan(blocks, al_wrap((i + 1n)), n, bidx, pcM, vt, dropM, tag, taken, cons(blk, acc), chg);
       } else {
         const v1 = nth(0n, m);
         const vOp = nth(1n, m);
         const argsT = nth(2n, m);
-        const vz = ("_r8ic_" + al_str(tag));
-        const iZ = xaAirMkInst([[vz, "i64"]], "l.zext", [cOp], null, null, null);
+        const fr = xaR8FreshVar("_r8ic_", tag, vt, taken);
+        const vz = nth(0n, fr);
+        const iZ = xaAirMkInst([[vz, "i64"]], "l.zext", [[sym("imm-type"), "i64"], cOp], null, null, null);
         const iA = xaAirMkInst([[v1, "i64"]], "l.add", [vOp, [sym("var"), vz]], null, null, null);
         const iv = xaAirBlkInsts(blk);
         const niv = xaAirOptLicmVecAppend(iv, 0n, al_len(iv), [iZ, iA], null);
@@ -4894,7 +4938,7 @@ function xaR8icScan(blocks, i, n, bidx, pcM, dropM, tag, acc, chg) {
           xaAirTermAttrs(tm)
         );
         const nblk = xaAirMkBlk(xaAirBlkId(blk), bn, xaAirBlkParams(blk), niv, ntm, xaAirBlkAttrs(blk));
-        return xaR8icScan(blocks, al_wrap((i + 1n)), n, bidx, pcM, mapPut(dropM, tnm, true), al_wrap((tag + 1n)), cons(nblk, acc), true);
+        return xaR8icScan(blocks, al_wrap((i + 1n)), n, bidx, pcM, vt, mapPut(dropM, tnm, true), nth(1n, fr), nth(2n, fr), cons(nblk, acc), true);
       }
     }
   }
@@ -4940,7 +4984,7 @@ function xaAirOptR8IfconvIncFn(fn) {
     return fn;
   } else {
     const pcM = tail(xaR8mlScanBlks(blocks, 0n, nb, new Map(), new Map()));
-    const r = xaR8icScan(blocks, 0n, nb, bidx, pcM, new Map(), 0n, null, null);
+    const r = xaR8icScan(blocks, 0n, nb, bidx, pcM, xaAirFnValtbl(fn), new Map(), 0n, new Map(), null, null);
     if (al_truthy(tail(r))) {
       return xaAirOptRebuildFn(fn, head(r));
     } else {

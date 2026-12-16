@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 91 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/6, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/5, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_gc_csp_p/2, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_chk_a64_csp_blks/6, xa_air_ra_chk_a64_csp_insts/4, xa_air_ra_chk_plan_has_gc_p/1, xa_air_ra_chk_ents_have_gc_p/1, xa_air_ra_lx_recoal_loop/5, xa_air_ra_compute_weights_impl/4]).
+-export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/6, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/5, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs_map/4, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_gc_csp_p/2, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_chk_a64_csp_blks/6, xa_air_ra_chk_a64_csp_insts/4, xa_air_ra_chk_plan_has_gc_p/1, xa_air_ra_chk_ents_have_gc_p/1, xa_air_ra_lx_recoal_loop/5, xa_air_ra_compute_weights_impl/4]).
 
 %% Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
 xa_air_ra_fast_mark_ecs(Ecs, CrossM) ->
@@ -1519,68 +1519,53 @@ xa_air_ra_chk_plan_has_p(Ents, Loc, Rk) ->
         end
     end.
 
-%% Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
-%% or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
-%% caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
-xa_air_ra_chk_precise_vids(Vids, Defs, SpP, CallP, CspP, Clobs, Ents, LocMap, VrepM, Target, CountedP, Ipos, Errs) ->
-    case (Vids =:= nil orelse Vids =:= []) of
+%% Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+%% across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+%% cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+%% may hold them.
+xa_air_ra_chk_precise_vids(Live, Defs, SpP, CallP, CspP, Clobs, Ents, LocMap, VrepM, Target, CountedP, Ipos, Errs) ->
+    case ((Live =:= nil orelse Live =:= []) orelse (al_len(Live) =:= 0)) of
         true -> Errs;
         false ->
-            Vid = al_car(Vids),
-            Loc = maps:get(Vid, LocMap, nil),
-            Rk = xa_air_ra_rep_kind(maps:get(Vid, VrepM, nil)),
-            CsaveP = case al_truthy(CspP) of
+            al_map_fold(fun(Es, Vid, _V) -> Loc = maps:get(Vid, LocMap, nil),
+    Rk = xa_air_ra_rep_kind(maps:get(Vid, VrepM, nil)),
+    CsaveP = case al_truthy(CspP) of
+        true ->
+            case is_list(Loc) of
                 true ->
-                    case is_list(Loc) of
-                        true ->
-                            case xa_air_ra_tgt_is_scratch_p(Target, Loc) of
-                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                _ ->
-                                    xa_air_ra_tgt_is_fp_p(Target, Loc)
-                            end;
-                        false -> nil
+                    case xa_air_ra_tgt_is_scratch_p(Target, Loc) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xa_air_ra_tgt_is_fp_p(Target, Loc)
                     end;
                 false -> nil
-            end,
-            Errs1 = case ((Loc =:= nil orelse Loc =:= []) orelse maps:is_key(Vid, Defs)) of
-                true -> Errs;
-                false -> case ((al_truthy(SpP) orelse
-                        al_truthy(CallP) orelse
-                        (al_truthy(CspP) andalso (not al_truthy(CsaveP)))) andalso
-                    (not al_truthy(xa_air_ra_chk_loc_allowed_p(
-                        Rk,
-                        case SpP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> CspP end,
-                        CallP,
-                        CountedP,
-                        Loc,
-                        Target
-                    )))) of
-                    true -> al_cons(("live-across violation on vreg " ++ (al_str(Vid) ++ (" loc=" ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))))), Errs);
-                    false -> case (is_list(Loc) andalso al_truthy(xa_air_ra_in_list_p(Loc, Clobs))) of
-                        true -> al_cons(("live-across clobber of vreg " ++ (al_str(Vid) ++ (" reg=" ++ (Loc ++ (" at pos " ++ al_str(Ipos)))))), Errs);
-                        false -> case (al_truthy(CsaveP) andalso
-                            ((Rk =:= simd) orelse (not al_truthy(xa_air_ra_chk_plan_has_p(Ents, Loc, Rk))))) of
-                            true -> al_cons(("cold-safepoint save missing for vreg " ++ (al_str(Vid) ++ (" reg=" ++ (Loc ++ (" at pos " ++ al_str(Ipos)))))), Errs);
-                            false -> Errs
-                        end
-                    end
-                end
-            end,
-            xa_air_ra_chk_precise_vids(
-                al_cdr(Vids),
-                Defs,
-                SpP,
+            end;
+        false -> nil
+    end,
+    case ((Loc =:= nil orelse Loc =:= []) orelse maps:is_key(Vid, Defs)) of
+        true -> Es;
+        false -> case ((al_truthy(SpP) orelse
+                al_truthy(CallP) orelse
+                (al_truthy(CspP) andalso (not al_truthy(CsaveP)))) andalso
+            (not al_truthy(xa_air_ra_chk_loc_allowed_p(
+                Rk,
+                case SpP of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> CspP end,
                 CallP,
-                CspP,
-                Clobs,
-                Ents,
-                LocMap,
-                VrepM,
-                Target,
                 CountedP,
-                Ipos,
-                Errs1
-            )
+                Loc,
+                Target
+            )))) of
+            true -> al_cons(("live-across violation on vreg " ++ (al_str(Vid) ++ (" loc=" ++ (format_sexp(Loc) ++ (" at pos " ++ al_str(Ipos)))))), Es);
+            false -> case (is_list(Loc) andalso al_truthy(xa_air_ra_in_list_p(Loc, Clobs))) of
+                true -> al_cons(("live-across clobber of vreg " ++ (al_str(Vid) ++ (" reg=" ++ (Loc ++ (" at pos " ++ al_str(Ipos)))))), Es);
+                false -> case (al_truthy(CsaveP) andalso
+                    ((Rk =:= simd) orelse (not al_truthy(xa_air_ra_chk_plan_has_p(Ents, Loc, Rk))))) of
+                    true -> al_cons(("cold-safepoint save missing for vreg " ++ (al_str(Vid) ++ (" reg=" ++ (Loc ++ (" at pos " ++ al_str(Ipos)))))), Es);
+                    false -> Es
+                end
+            end
+        end
+    end end, Errs, Live)
     end.
 
 %% Removes the vregs of `opnds` from the live set map.
@@ -1937,24 +1922,18 @@ xa_air_ra_chk_param_interf(Params, Live, Occ, LocMap, Ccm, Seen, Bstart, Errs) -
     end.
 
 %% Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
-%% clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
-xa_air_ra_chk_coloc(Vids, Live, Occ, LocMap, Ipos, Errs) ->
-    case (Vids =:= nil orelse Vids =:= []) of
+%% clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+%% updates assume one vreg per location.
+xa_air_ra_chk_coloc(Live, LiveAfter, Occ, LocMap, Ipos, Errs) ->
+    case ((Live =:= nil orelse Live =:= []) orelse (al_len(Live) =:= 0)) of
         true -> Errs;
         false ->
-            Loc = maps:get(al_car(Vids), LocMap, nil),
-            xa_air_ra_chk_coloc(
-                al_cdr(Vids),
-                Live,
-                Occ,
-                LocMap,
-                Ipos,
-                case ((not (Loc =:= nil orelse Loc =:= [])) andalso
-                    (xa_air_ra_chk_live_count(maps:get(Loc, Occ, nil), Live, 0) > 1)) of
-                    true -> al_cons(("interference: co-located copies live across pos " ++ (al_str(Ipos) ++ (" in " ++ format_sexp(Loc)))), Errs);
-                    false -> Errs
-                end
-            )
+            al_map_fold(fun(Es, Vid, _V) -> Loc = maps:get(Vid, LocMap, nil),
+    case ((not (Loc =:= nil orelse Loc =:= [])) andalso
+        (xa_air_ra_chk_live_count(maps:get(Loc, Occ, nil), LiveAfter, 0) > 1)) of
+        true -> al_cons(("interference: co-located copies live across pos " ++ (al_str(Ipos) ++ (" in " ++ format_sexp(Loc)))), Es);
+        false -> Es
+    end end, Errs, Live)
     end.
 
 %% Checks one cold safepoint's save entries `((reg save-loc rk) ...)`: each register saved once and holding exactly one
@@ -1998,25 +1977,18 @@ xa_air_ra_chk_plan_ents(Ents, Dset, Live, Occ, VrepM, Seen, Ipos, Errs) ->
             )
     end.
 
-%% Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit).
-xa_air_ra_chk_ae_live_locs(Vids, Dset, LocMap, VrepM, M) ->
-    case (Vids =:= nil orelse Vids =:= []) of
-        true -> M;
+%% Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort).
+xa_air_ra_chk_ae_live_locs_map(Live, Dset, LocMap, VrepM) ->
+    case ((Live =:= nil orelse Live =:= []) orelse (al_len(Live) =:= 0)) of
+        true -> #{};
         false ->
-            V = al_car(Vids),
-            Loc = maps:get(V, LocMap, nil),
-            xa_air_ra_chk_ae_live_locs(
-                al_cdr(Vids),
-                Dset,
-                LocMap,
-                VrepM,
-                case ((not (Loc =:= nil orelse Loc =:= [])) andalso
-                    (not maps:is_key(V, Dset)) andalso
-                    (xa_air_ra_rep_kind(maps:get(V, VrepM, nil)) =:= val)) of
-                    true -> al_put(M, Loc, true);
-                    false -> M
-                end
-            )
+            al_map_fold(fun(M, V, _Val) -> Loc = maps:get(V, LocMap, nil),
+    case ((not (Loc =:= nil orelse Loc =:= [])) andalso
+        (not maps:is_key(V, Dset)) andalso
+        (xa_air_ra_rep_kind(maps:get(V, VrepM, nil)) =:= val)) of
+        true -> al_put(M, Loc, true);
+        false -> M
+    end end, #{}, Live)
     end.
 
 %% Backward per-instruction liveness over one block from its live-out set, checking every vreg live across each
@@ -2046,6 +2018,7 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
             Defs = al_at(Mi, 2),
             Uses = al_at(Mi, 1),
             Dset = xa_air_ra_opnds_add_defs(Defs, #{}),
+            Live1 = xa_air_ra_chk_live_kill(Defs, Live),
             SpecialP = case (not (Clobs =:= nil orelse Clobs =:= [])) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
@@ -2076,7 +2049,7 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
                 true -> Errs;
                 false ->
                     xa_air_ra_chk_precise_vids(
-                        maps:keys(Live),
+                        Live,
                         Dset,
                         SpP,
                         CallP,
@@ -2096,7 +2069,7 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
             end,
             Errs1 = case (not al_truthy(ColocP)) of
                 true -> Errs1a;
-                false -> xa_air_ra_chk_coloc(maps:keys(Live), xa_air_ra_chk_live_kill(Defs, Live), Occ, LocMap, Ipos, Errs1a)
+                false -> xa_air_ra_chk_coloc(Live, Live1, Occ, LocMap, Ipos, Errs1a)
             end,
             Errs2 = begin
                 _Th1 = Errs1,
@@ -2121,10 +2094,9 @@ xa_air_ra_chk_precise_insts(Minsts, I, BlkStart, Live, Occ, LocMap, VrepM, Targe
             LocMap,
             VrepM
         );
-    false -> xa_air_ra_chk_ae_live_locs(maps:keys(Live), Dset, LocMap, VrepM, #{})
+    false -> xa_air_ra_chk_ae_live_locs_map(Live, Dset, LocMap, VrepM)
 end)
             end,
-            Live1 = xa_air_ra_chk_live_kill(Defs, Live),
             Live2 = xa_air_ra_opnds_add_defs(Uses, Live1),
             Og = xa_air_ra_chk_occ_gen(
                 xa_air_ra_liv_opnds_vids(Uses, nil),
@@ -3000,6 +2972,10 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

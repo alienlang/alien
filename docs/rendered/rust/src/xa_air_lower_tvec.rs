@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 282 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4961,14 +4961,29 @@ pub fn xa_air_wproof_atoms_sub_p(as_: Val, bs: Val) -> Val {
     }
 }
 
-/// `acc` with every atom of `as` it lacks appended.
+/// `acc` with every atom of `as` it lacks appended once in expected O(|acc| + |as|) using a seen-map (order preserved).
+// local
+fn xa_air_wproof_atoms_union_rev(acc: Val, seed: Val, as_: Val, seen: Val, add_rev: Val) -> Val {
+    if (!seed.is_none()) {
+        xa_air_wproof_atoms_union_rev(acc, tail(seed), as_, map_put(seen, head(seed), true), add_rev)
+    } else if as_.is_none() {
+        if add_rev.is_none() {
+            acc
+        } else {
+            xa_append_fast(acc, reverse(add_rev))
+        }
+    } else if seen.contains_key(head(as_)) {
+        xa_air_wproof_atoms_union_rev(acc, None, tail(as_), seen, add_rev)
+    } else {
+        xa_air_wproof_atoms_union_rev(acc, None, tail(as_), map_put(seen, head(as_), true), cons(head(as_), add_rev))
+    }
+}
+
 pub fn xa_air_wproof_atoms_union(acc: Val, as_: Val) -> Val {
     if as_.is_none() {
         acc
-    } else if al_truthy(&(xa_air_h2l_bce_mem_p(head(as_), acc))) {
-        xa_air_wproof_atoms_union(acc, tail(as_))
     } else {
-        xa_air_wproof_atoms_union(xa_append_fast(acc, vec![head(as_)]), tail(as_))
+        xa_air_wproof_atoms_union_rev(acc, acc, as_, HashMap::new(), None)
     }
 }
 

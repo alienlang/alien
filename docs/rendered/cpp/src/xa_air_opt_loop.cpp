@@ -572,7 +572,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_opt_loop_ref_ids(auto refs, auto blkidx, auto wl);
 [[nodiscard]] AlVal xa_air_opt_loop_wf_plan(auto fx, auto lp, auto iv, auto cks, auto fcks);
 [[nodiscard]] AlVal xa_air_opt_loop_wf_conds(auto wf, auto am, auto ms, auto terms, auto fx);
-[[nodiscard]] AlVal xa_air_opt_loop_wr_conds(auto hps, auto am, auto ms, auto terms, auto fx);
+[[nodiscard]] AlVal xa_air_opt_loop_wr_conds_rec(auto hps, auto am, auto ms, auto rterms, auto prevs, auto fx);
 [[nodiscard]] AlVal xa_air_opt_loop_wf_force(auto sites, auto cblks, auto blocks, auto bmap, auto hdrop);
 [[nodiscard]] AlVal xa_air_opt_loop_mark_fh(auto cblks, auto fh);
 [[nodiscard]] AlVal xa_air_opt_loop_sr_mul(auto x, auto k, auto lp, auto iv, auto fx);
@@ -5546,37 +5546,39 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list(al_head(sb), al_list(al_sym("imm-i"), int64_t{2})),
     fx
   );
-  return xa_air_opt_loop_wr_conds(
+  const auto r = xa_air_opt_loop_wr_conds_rec(
     al_nth(int64_t{1}, wf),
     am,
     al_tail(cs),
-    al_append(terms, al_list(al_head(cs))),
+    al_list(al_head(cs)),
+    nullptr,
     fx
   );
+  return al_cons(xa_append_fast(terms, al_reverse(al_head(r))), al_tail(r));
 }
 
-/// Emit pairwise `vw != prev` disjointness terms so `lv-wdisp` never enters an unchecked multi-container clone on aliases.
+/// Emit pairwise `vw != prev` disjointness terms onto reversed `rterms` in O(N) (zero quadratic `append`).
 // local
-[[nodiscard]] AlVal xa_air_opt_loop_wr_disj(auto vw, auto prevs, auto ms, auto terms, auto fx) {
+[[nodiscard]] AlVal xa_air_opt_loop_wr_disj(auto vw, auto prevs, auto ms, auto rterms, auto fx) {
   if (al_is_null(prevs)) {
-    return al_cons(terms, ms);
+    return al_cons(rterms, ms);
   } else {
     const auto dj = xa_air_opt_loop_emit(ms, "lv_wdj", "b1", "l.ne", al_list(vw, al_head(prevs)), fx);
     return xa_air_opt_loop_wr_disj(
       vw,
       al_tail(prevs),
       al_tail(dj),
-      al_append(terms, al_list(al_head(dj))),
+      al_cons(al_head(dj), rterms),
       fx
     );
   }
 }
 
-/// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps`.
+/// Per-parameter ownership and pairwise disjointness probes over container parameter names `hps` onto reversed `rterms`.
 // local
-[[nodiscard]] AlVal xa_air_opt_loop_wr_conds_rec(auto hps, auto am, auto ms, auto terms, auto prevs, auto fx) {
+[[nodiscard]] AlVal xa_air_opt_loop_wr_conds_rec(auto hps, auto am, auto ms, auto rterms, auto prevs, auto fx) {
   if (al_is_null(hps)) {
-    return al_cons(terms, ms);
+    return al_cons(rterms, ms);
   } else {
     const auto vw = xa_air_opt_loop_emit(
       ms,
@@ -5614,7 +5616,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_head(vw),
       prevs,
       al_tail(cw),
-      al_append(terms, al_list(al_head(cw))),
+      al_cons(al_head(cw), rterms),
       fx
     );
     return xa_air_opt_loop_wr_conds_rec(
@@ -5630,7 +5632,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
 [[nodiscard]] AlVal xa_air_opt_loop_wr_conds(auto hps, auto am, auto ms, auto terms, auto fx) {
-  return xa_air_opt_loop_wr_conds_rec(hps, am, ms, terms, nullptr, fx);
+  const auto r = xa_air_opt_loop_wr_conds_rec(hps, am, ms, nullptr, nullptr, fx);
+  return al_cons(xa_append_fast(terms, al_reverse(al_head(r))), al_tail(r));
 }
 
 /// Build `(hmap . wmap)` indexing cloned check-block drop counts and probe-block names for O(N) `wf-force`.

@@ -4030,6 +4030,7 @@ xa_ffi_cstr_verify_one(Fn, BsMask, StrMask, FixMask, FnLblMap, Idx, RawOkP, MutO
     case ((Sm =:= fail) orelse
         (Bsm =:= fail) orelse
         (FmLocal =:= fail) orelse
+        al_null(al_nth(8, St)) orelse
         (not al_truthy(xa_be_x64_leaf_all_fix_p(al_nth(5, St), Sm)))) of
         true -> fail;
         false ->

@@ -478,6 +478,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
 }
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -2021,35 +2031,35 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Checks the vregs live across one checker-visited instruction (independent of the interval builder): across a call
-/// or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a cold safepoint a
-/// caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register may hold them.
-[[nodiscard]] AlVal xa_air_ra_chk_precise_vids(auto vids, auto defs, auto sp_p, auto call_p, auto csp_p, auto clobs, auto ents, auto loc_map, auto vrep_m, auto target, auto counted_p, auto ipos, auto errs) {
-  if (al_is_null(vids)) {
+/// Checks the vregs live across one checker-visited instruction via unordered `map-fold` (zero `map-keys` sort):
+/// across a call or safepoint they need a location legal there (R1/R2 rules with both crossing flags set); across a
+/// cold safepoint a caller-saved register must be saved by the plan (never a SIMD value); and no clobbered register
+/// may hold them.
+[[nodiscard]] AlVal xa_air_ra_chk_precise_vids(auto live, auto defs, auto sp_p, auto call_p, auto csp_p, auto clobs, auto ents, auto loc_map, auto vrep_m, auto target, auto counted_p, auto ipos, auto errs) {
+  if (al_is_null(live) || (al_len(live) == int64_t{0})) {
     return errs;
   } else {
-    const auto vid = al_head(vids);
-    const auto loc = al_get(loc_map, vid);
-    const auto rk = xa_air_ra_rep_kind(al_get(vrep_m, vid));
-    const auto csave_p = al_and(
-      csp_p,
-      [&]() -> AlVal {
-        return al_and(
-          al_is_str(loc),
-          [&]() -> AlVal {
-            return al_or(
-              xa_air_ra_tgt_is_scratch_p(target, loc),
-              [&]() -> AlVal {
-                return xa_air_ra_tgt_is_fp_p(target, loc);
-              }
-            );
-          }
-        );
-      }
-    );
-    const auto errs1 = [&]() -> AlVal {
+    return al_map_fold([=](auto es, auto vid, [[maybe_unused]] auto _v) -> AlVal {
+      const auto loc = al_get(loc_map, vid);
+      const auto rk = xa_air_ra_rep_kind(al_get(vrep_m, vid));
+      const auto csave_p = al_and(
+        csp_p,
+        [&]() -> AlVal {
+          return al_and(
+            al_is_str(loc),
+            [&]() -> AlVal {
+              return al_or(
+                xa_air_ra_tgt_is_scratch_p(target, loc),
+                [&]() -> AlVal {
+                  return xa_air_ra_tgt_is_fp_p(target, loc);
+                }
+              );
+            }
+          );
+        }
+      );
       if (al_is_null(loc) || al_has(defs, vid)) {
-        return errs;
+        return es;
       } else if ((al_truthy(sp_p) || al_truthy(call_p) || (al_truthy(csp_p) && (!al_truthy(csave_p)))) &&
         (!(al_truthy(xa_air_ra_chk_loc_allowed_p(
           rk,
@@ -2059,31 +2069,16 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           loc,
           target
         ))))) {
-        return al_cons(al_cat("live-across violation on vreg ", al_cat(al_str(vid), al_cat(" loc=", al_cat(al_format_sexp(loc), al_cat(" at pos ", al_str(ipos)))))), errs);
+        return al_cons(al_cat("live-across violation on vreg ", al_cat(al_str(vid), al_cat(" loc=", al_cat(al_format_sexp(loc), al_cat(" at pos ", al_str(ipos)))))), es);
       } else if (al_is_str(loc) && al_truthy(xa_air_ra_in_list_p(loc, clobs))) {
-        return al_cons(al_cat("live-across clobber of vreg ", al_cat(al_str(vid), al_cat(" reg=", al_cat(loc, al_cat(" at pos ", al_str(ipos)))))), errs);
+        return al_cons(al_cat("live-across clobber of vreg ", al_cat(al_str(vid), al_cat(" reg=", al_cat(loc, al_cat(" at pos ", al_str(ipos)))))), es);
       } else if (al_truthy(csave_p) &&
         (al_eq(rk, al_sym("simd")) || (!(al_truthy(xa_air_ra_chk_plan_has_p(ents, loc, rk)))))) {
-        return al_cons(al_cat("cold-safepoint save missing for vreg ", al_cat(al_str(vid), al_cat(" reg=", al_cat(loc, al_cat(" at pos ", al_str(ipos)))))), errs);
+        return al_cons(al_cat("cold-safepoint save missing for vreg ", al_cat(al_str(vid), al_cat(" reg=", al_cat(loc, al_cat(" at pos ", al_str(ipos)))))), es);
       } else {
-        return errs;
+        return es;
       }
-    }();
-    return xa_air_ra_chk_precise_vids(
-      al_tail(vids),
-      defs,
-      sp_p,
-      call_p,
-      csp_p,
-      clobs,
-      ents,
-      loc_map,
-      vrep_m,
-      target,
-      counted_p,
-      ipos,
-      errs1
-    );
+    }, errs, live);
   }
 }
 
@@ -2439,27 +2434,21 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Reports locations holding two live vregs (pure copies of one value) across a call, safepoint, cold safepoint or
-/// clobbering instruction, where save plans, scrubs and GC root updates assume one vreg per location.
-[[nodiscard]] AlVal xa_air_ra_chk_coloc(auto vids, auto live, auto occ, auto loc_map, auto ipos, auto errs) {
-  if (al_is_null(vids)) {
+/// clobbering instruction via unordered `map-fold` (zero `map-keys` sort), where save plans, scrubs and GC root
+/// updates assume one vreg per location.
+[[nodiscard]] AlVal xa_air_ra_chk_coloc(auto live, auto live_after, auto occ, auto loc_map, auto ipos, auto errs) {
+  if (al_is_null(live) || (al_len(live) == int64_t{0})) {
     return errs;
   } else {
-    const auto loc = al_get(loc_map, al_head(vids));
-    return xa_air_ra_chk_coloc(
-      al_tail(vids),
-      live,
-      occ,
-      loc_map,
-      ipos,
-      [&]() -> AlVal {
-        if ((!al_is_null(loc)) &&
-          (xa_air_ra_chk_live_count(al_get(occ, loc), live, int64_t{0}) > int64_t{1})) {
-          return al_cons(al_cat("interference: co-located copies live across pos ", al_cat(al_str(ipos), al_cat(" in ", al_format_sexp(loc)))), errs);
-        } else {
-          return errs;
-        }
-      }()
-    );
+    return al_map_fold([=](auto es, auto vid, [[maybe_unused]] auto _v) -> AlVal {
+      const auto loc = al_get(loc_map, vid);
+      if ((!al_is_null(loc)) &&
+        (xa_air_ra_chk_live_count(al_get(occ, loc), live_after, int64_t{0}) > int64_t{1})) {
+        return al_cons(al_cat("interference: co-located copies live across pos ", al_cat(al_str(ipos), al_cat(" in ", al_format_sexp(loc)))), es);
+      } else {
+        return es;
+      }
+    }, errs, live);
   }
 }
 
@@ -2497,28 +2486,21 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Locations of the `val` vregs among `vids` that are not defined by the instruction (live across an arena exit).
-[[nodiscard]] AlVal xa_air_ra_chk_ae_live_locs(auto vids, auto dset, auto loc_map, auto vrep_m, auto m) {
-  if (al_is_null(vids)) {
-    return m;
+/// Collects live `val` locations directly from `live` map via O(K) unordered `map-fold` (zero `map-keys` sort).
+[[nodiscard]] AlVal xa_air_ra_chk_ae_live_locs_map(auto live, auto dset, auto loc_map, auto vrep_m) {
+  if (al_is_null(live) || (al_len(live) == int64_t{0})) {
+    return AlMap{};
   } else {
-    const auto v = al_head(vids);
-    const auto loc = al_get(loc_map, v);
-    return xa_air_ra_chk_ae_live_locs(
-      al_tail(vids),
-      dset,
-      loc_map,
-      vrep_m,
-      [&]() -> AlVal {
-        if ((!al_is_null(loc)) &&
-          (!(al_has(dset, v))) &&
-          al_eq(xa_air_ra_rep_kind(al_get(vrep_m, v)), al_sym("val"))) {
-          return al_put(m, loc, true);
-        } else {
-          return m;
-        }
-      }()
-    );
+    return al_map_fold([=](auto m, auto v, [[maybe_unused]] auto _val) -> AlVal {
+      const auto loc = al_get(loc_map, v);
+      if ((!al_is_null(loc)) &&
+        (!(al_has(dset, v))) &&
+        al_eq(xa_air_ra_rep_kind(al_get(vrep_m, v)), al_sym("val"))) {
+        return al_put(m, loc, true);
+      } else {
+        return m;
+      }
+    }, AlMap{}, live);
   }
 }
 
@@ -2543,6 +2525,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto defs = al_at_c<2>(mi);
     const auto uses = al_at_c<1>(mi);
     const auto dset = xa_air_ra_opnds_add_defs(defs, AlMap{});
+    const auto live1 = xa_air_ra_chk_live_kill(defs, live);
     const auto special_p = al_or(
       (!al_is_null(clobs)),
       [&]() -> AlVal {
@@ -2570,7 +2553,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         return errs;
       } else {
         return xa_air_ra_chk_precise_vids(
-          al_map_keys(live),
+          live,
           dset,
           sp_p,
           call_p,
@@ -2586,20 +2569,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         );
       }
     }();
-    const auto errs1 = [&]() -> AlVal {
-      if (!al_truthy(coloc_p)) {
-        return errs1a;
-      } else {
-        return xa_air_ra_chk_coloc(
-          al_map_keys(live),
-          xa_air_ra_chk_live_kill(defs, live),
-          occ,
-          loc_map,
-          ipos,
-          errs1a
-        );
-      }
-    }();
+    const auto errs1 = al_if((!al_truthy(coloc_p)), [&]() { return errs1a; }, [&]() { return xa_air_ra_chk_coloc(live, live1, occ, loc_map, ipos, errs1a); });
     const auto errs2 = [&]() -> AlVal {
       [[maybe_unused]] const auto _x_th_1 = errs1;
       [[maybe_unused]] const auto _x_th_2 = xa_air_ra_chk_def_interf(defs, dset, live, occ, loc_map, ccm, AlMap{}, ipos, _x_th_1);
@@ -2637,12 +2607,11 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
               vrep_m
             );
           } else {
-            return xa_air_ra_chk_ae_live_locs(al_map_keys(live), dset, loc_map, vrep_m, AlMap{});
+            return xa_air_ra_chk_ae_live_locs_map(live, dset, loc_map, vrep_m);
           }
         }());
       }
     }();
-    const auto live1 = xa_air_ra_chk_live_kill(defs, live);
     const auto live2 = xa_air_ra_opnds_add_defs(uses, live1);
     const auto og = xa_air_ra_chk_occ_gen(
       xa_air_ra_liv_opnds_vids(uses, nullptr),

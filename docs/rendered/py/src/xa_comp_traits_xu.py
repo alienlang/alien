@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 114 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -931,10 +931,11 @@ def xa_trxu_meth_p(s):
 def xa_trxu_iface_inh(forms, ifm, defs):
     return xa_trxu_inh_walk(forms, forms, ifm, defs)
 
-# Walk of `xa-trxu-iface-inh`.
-def xa_trxu_inh_walk(fs, forms, ifm, acc):
+# Linear O(N) collector for `xa-trxu-inh-walk` accumulating inherited stubs in reverse before one append.
+# local
+def xa_trxu_inh_walk_rev(fs, forms, ifm, add_rev):
     if (pairp(fs) is None):
-        return acc
+        return add_rev
     else:
         f = head(fs)
         ok = (al_bool((xa_trmp_pimpl_form_p(f) is None)) if al_truthy(xa_trm_impl_form_p(f)) else None)
@@ -945,11 +946,19 @@ def xa_trxu_inh_walk(fs, forms, ifm, acc):
             else None
         )
         tf = (None if (tlow is None) else xa_trmp_find_trait_form(tlow, forms))
-        return xa_trxu_inh_walk(tail(fs), forms, ifm, (acc if (tlow is None) else ((
-            acc
+        return xa_trxu_inh_walk_rev(tail(fs), forms, ifm, (add_rev if (tlow is None) else ((
+            add_rev
             if al_truthy(xa_trmp_iface_mp_impl_p(f))
-            else xa_append_fast(acc, xa_trmp_inh_stubs(f, h, tf))
-        ) if al_truthy(tf) else xa_append_fast(acc, xa_trxu_xinh_stubs(f, h, tlow, ifm)))))
+            else xa_rev_prepend(xa_trmp_inh_stubs(f, h, tf), add_rev)
+        ) if al_truthy(tf) else xa_rev_prepend(xa_trxu_xinh_stubs(f, h, tlow, ifm), add_rev))))
+
+# Walk of `xa-trxu-iface-inh` (O(N), zero quadratic copying of `acc`).
+def xa_trxu_inh_walk(fs, forms, ifm, acc):
+    add_rev = xa_trxu_inh_walk_rev(fs, forms, ifm, None)
+    if (add_rev is None):
+        return acc
+    else:
+        return xa_append_fast(acc, reverse(add_rev))
 
 # The sibling trait record of `tlow` among interface metas, or nil.
 def xa_trxu_find_trait_meta(tlow, ifm):
@@ -1140,14 +1149,23 @@ def xa_trxu_mangled_pfx(e):
     else:
         return None
 
-# Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name.
-def xa_trxu_add_inh(dms, ms, pfx, acc):
+# Linear O(N) collector for `xa-trxu-add-inh`.
+# local
+def xa_trxu_add_inh_rev(dms, ms, pfx, add_rev):
     if (dms is None):
-        return acc
+        return add_rev
     elif al_truthy(xa_trmp_ms_has_p(head(dms), ms)):
-        return xa_trxu_add_inh(tail(dms), ms, pfx, acc)
+        return xa_trxu_add_inh_rev(tail(dms), ms, pfx, add_rev)
     else:
-        return xa_trxu_add_inh(tail(dms), ms, pfx, xa_append_fast(acc, [[head(dms), (pfx + xa_tr_zenc(head(dms)))]]))
+        return xa_trxu_add_inh_rev(tail(dms), ms, pfx, cons([head(dms), (pfx + xa_tr_zenc(head(dms)))], add_rev))
+
+# Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name in O(N).
+def xa_trxu_add_inh(dms, ms, pfx, acc):
+    add_rev = xa_trxu_add_inh_rev(dms, ms, pfx, None)
+    if (add_rev is None):
+        return acc
+    else:
+        return xa_append_fast(acc, reverse(add_rev))
 
 # Identity context of a unit's generated functions, `(sigs . table)`: `table` maps the lowercase name of every
 # member of a self- or mutually recursive group of generated (`__xat_`) functions to its group identity; any other

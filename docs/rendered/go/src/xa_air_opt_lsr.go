@@ -583,7 +583,7 @@ func xaAirOptLoopLsrUdMap(rbids any, blocks any, acc any) any {
 	}
 }
 
-// Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc`.
+// Unions `lin[s] \ defs` for every successor `s` in `ss` into `acc` via unordered `map-fold` (zero `map-keys` sort).
 // local
 func xaAirOptLoopLsrSuccsIn(ss any, lin any, defs any, acc any) any {
 	if (ss == nil) {
@@ -594,7 +594,7 @@ func xaAirOptLoopLsrSuccsIn(ss any, lin any, defs any, acc any) any {
 			alTail(ss),
 			lin,
 			defs,
-			func() any { if (li == nil) { return acc }; return xaAirOptLicmLvUnion(mapKeys(li), li, defs, acc) }(),
+			func() any { if (li == nil) { return acc }; return xaAirOptLicmLvFoldDiff(li, defs, acc) }(),
 		)
 	}
 }

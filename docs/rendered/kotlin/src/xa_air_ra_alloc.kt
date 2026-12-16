@@ -3424,7 +3424,7 @@ fun xaAirRaAeExactLiveLocs(blks: Any?, bid: Any?, iAe: Any?, liveIn: Any?, cstkI
     val lo1 = xaAirRaAeAddEcs(blk[6], psM, lo0)
     val liveAfter = xaAirRaAeBwdScan(minsts, n - 1L, i0, lo1)
     val dset = if (iAe >= 0L && iAe < n) xaAirRaOpndsAddDefs(minsts[iAe.toInt()][2], emptyMap()) else emptyMap()
-    return xaAirRaChkAeLiveLocs(mapKeys(liveAfter), dset, locMap, vrepM, emptyMap())
+    return xaAirRaChkAeLiveLocsMap(liveAfter, dset, locMap, vrepM)
 }
 
 // True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).

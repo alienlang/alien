@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 116 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1099,10 +1099,11 @@ function xaTrxuIfaceInh(forms, ifm, defs) {
   return xaTrxuInhWalk(forms, forms, ifm, defs);
 }
 
-/** Walk of `xa-trxu-iface-inh`. */
-function xaTrxuInhWalk(fs, forms, ifm, acc) {
+/** Linear O(N) collector for `xa-trxu-inh-walk` accumulating inherited stubs in reverse before one append. */
+// local
+function xaTrxuInhWalkRev(fs, forms, ifm, addRev) {
   if ((pairp(fs) === null)) {
-    return acc;
+    return addRev;
   } else {
     const f = head(fs);
     const ok = (al_truthy(xaTrmImplFormP(f)) ? al_bool((xaTrmpPimplFormP(f) === null)) : null);
@@ -1113,7 +1114,17 @@ function xaTrxuInhWalk(fs, forms, ifm, acc) {
         : null
     );
     const tf = ((tlow === null) ? null : xaTrmpFindTraitForm(tlow, forms));
-    return xaTrxuInhWalk(tail(fs), forms, ifm, ((tlow === null) ? acc : (al_truthy(tf) ? (al_truthy(xaTrmpIfaceMpImplP(f)) ? acc : xaAppendFast(acc, xaTrmpInhStubs(f, h, tf))) : xaAppendFast(acc, xaTrxuXinhStubs(f, h, tlow, ifm)))));
+    return xaTrxuInhWalkRev(tail(fs), forms, ifm, ((tlow === null) ? addRev : (al_truthy(tf) ? (al_truthy(xaTrmpIfaceMpImplP(f)) ? addRev : xaRevPrepend(xaTrmpInhStubs(f, h, tf), addRev)) : xaRevPrepend(xaTrxuXinhStubs(f, h, tlow, ifm), addRev))));
+  }
+}
+
+/** Walk of `xa-trxu-iface-inh` (O(N), zero quadratic copying of `acc`). */
+function xaTrxuInhWalk(fs, forms, ifm, acc) {
+  const addRev = xaTrxuInhWalkRev(fs, forms, ifm, null);
+  if ((addRev === null)) {
+    return acc;
+  } else {
+    return xaAppendFast(acc, reverse(addRev));
   }
 }
 
@@ -1347,14 +1358,25 @@ function xaTrxuMangledPfx(e) {
   }
 }
 
-/** Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name. */
-function xaTrxuAddInh(dms, ms, pfx, acc) {
+/** Linear O(N) collector for `xa-trxu-add-inh`. */
+// local
+function xaTrxuAddInhRev(dms, ms, pfx, addRev) {
   if ((dms === null)) {
-    return acc;
+    return addRev;
   } else if (al_truthy(xaTrmpMsHasP(head(dms), ms))) {
-    return xaTrxuAddInh(tail(dms), ms, pfx, acc);
+    return xaTrxuAddInhRev(tail(dms), ms, pfx, addRev);
   } else {
-    return xaTrxuAddInh(tail(dms), ms, pfx, xaAppendFast(acc, [[head(dms), (pfx + xaTrZenc(head(dms)))]]));
+    return xaTrxuAddInhRev(tail(dms), ms, pfx, cons([head(dms), (pfx + xaTrZenc(head(dms)))], addRev));
+  }
+}
+
+/** Appends `("<m>" "<prefix><m>")` for each defaulted method the list does not name in O(N). */
+function xaTrxuAddInh(dms, ms, pfx, acc) {
+  const addRev = xaTrxuAddInhRev(dms, ms, pfx, null);
+  if ((addRev === null)) {
+    return acc;
+  } else {
+    return xaAppendFast(acc, reverse(addRev));
   }
 }
 

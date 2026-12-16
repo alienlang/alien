@@ -3092,6 +3092,7 @@ def xa_ffi_cstr_verify_one(fn, bs_mask, str_mask, fix_mask, fn_lbl_map, idx, raw
     if (al_eq(sm, sym("fail")) or
         al_eq(bsm, sym("fail")) or
         al_eq(fm_local, sym("fail")) or
+        (nth(8, st) is None) or
         (not al_truthy(xa_be_x64_leaf_all_fix_p(nth(5, st), sm)))):
         return sym("fail")
     else:

@@ -806,10 +806,27 @@ fun xaAirOptKbWidth(ty: Any?): Long {
     }
 }
 
-// `(l.zext (type i64) x)` is in [0, 2^w - 1] and `(l.sext (type i64) x)` in [-2^(w-1), 2^(w-1) - 1] for the
-// width w of x's type.
+// `(l.zext (type i64) x)` (or 1-arg `(l.zext x)`) is in `[0, 2^w - 1]` and `(l.sext ... x)` in `[-2^(w-1), 2^(w-1) - 1]`.
 fun xaAirOptKbExt(zextP: Any?, args: Any?, valtbl: Any?): Any? {
-    val w = xaAirOptKbWidth(xaAirVOpType(nth(1L, args), valtbl))
+    val hasTy = (pairp(args) && xaAirVOpTag(args.first) == "imm-type")
+    val src = run {
+        when {
+            hasTy != null -> {
+                if (pairp(args.second)) {
+                    nth(1L, args)
+                } else {
+                    null
+                }
+            }
+            pairp(args) -> {
+                args.first
+            }
+            else -> {
+                null
+            }
+        }
+    }
+    val w = if (src == null) 0L else xaAirOptKbWidth(xaAirVOpType(src, valtbl))
     when {
         w == 0L -> {
             return null

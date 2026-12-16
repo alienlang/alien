@@ -1422,14 +1422,14 @@
 ;; any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 (def xa-dwl-resolve-shadows (raws seen done)
   (if (null raws)
-    done
+    (reverse done)
     (let* ((it (car raws))
            (nm (at it 0)))
       (if (has seen nm)
         (let ((done1 (xa-dwl-clip-outer done nm (at it 4) (at it 5) nil))
               (nit (vec (at it 0) (at it 1) (at it 2) (at it 3) (at it 4) (at it 5) (at it 6) t)))
-          (xa-dwl-resolve-shadows (cdr raws) seen (append done1 (list nit))))
-        (xa-dwl-resolve-shadows (cdr raws) (put seen nm t) (append done (list it)))))))
+          (xa-dwl-resolve-shadows (cdr raws) seen (cons nit done1)))
+        (xa-dwl-resolve-shadows (cdr raws) (put seen nm t) (cons it done))))))
 
 ;; Emit `.debug_loc` entries for shadow-resolved local records, producing
 ;; `#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`: `(entries pos loc rels)`.
