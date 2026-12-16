@@ -400,7 +400,7 @@ private fun xaAirRtW1sRtGcRunInitOldStmt(acrPoolP: Any?): Any? {
                         listOf(
                             "if",
                             listOf("and", listOf("!=", listOf("tc-load", "sandbox"), 2L), listOf("u>=", "nsz", 1048576L)),
-                            listOf("shl", "nsz", 1L),
+                            listOf("if", listOf("u>", "nsz", 4194304L), 8388608L, listOf("shl", "nsz", 1L)),
                             listOf("if", listOf("u<", "nsz", 65536L), 65536L, "nsz")
                         )
                     ),
@@ -5071,7 +5071,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart09(): Any? {
                             "if",
                             listOf("and", listOf("!=", "cur_s", 0L), listOf("u>", "cur_e", "cur_s")),
                             listOf("-", "cur_e", "cur_s"),
-                            65536L
+                            4194304L
                         )
                     ),
                     listOf("mcap", "i64", listOf("call", "rt_w1s_max_heap_cap")),
@@ -5143,13 +5143,18 @@ private fun xaAirRtW1sGcArenaRoutinesBPart09(): Any? {
                         listOf("==", "cur_s", 0L),
                         listOf(
                             "progn",
+                            listOf(
+                                "impl",
+                                listOf("linux-kernel", listOf("sys-void", "madvise", "m", "new_sz", 15L)),
+                                listOf("portable", listOf("progn"))
+                            ),
                             listOf("tc-store", "nursery-start", "m"),
                             listOf("tc-store", "nursery-end", listOf("+", "m", "new_sz")),
                             listOf("tc-store", "nursery-size", "new_sz"),
                             listOf(
                                 "if",
                                 listOf("==", listOf("tc-load", "semi-size"), 0L),
-                                listOf("tc-store", "semi-size", "new_sz")
+                                listOf("tc-store", "semi-size", 4194304L)
                             ),
                             listOf("hp-set", "m"),
                             listOf("hl-set", listOf("+", "m", "new_sz")),
@@ -5239,73 +5244,17 @@ private fun xaAirRtW1sGcArenaRoutinesBPart10(): Any? {
                         "if",
                         listOf("u>", listOf("+", "p", "sz"), "pend"),
                         listOf(
-                            "let*",
-                            listOf(listOf("need", "i64", listOf("+", "sz", 16L)), listOf("min_slab", "i64", 8388608L)),
+                            "let-mv",
+                            listOf(listOf("m_p", "i64"), listOf("err", "i64")),
+                            listOf("call", "rt_w1s_perm_alloc_grow_try_nolock", "sz"),
+                            listOf("store", "i64", "lkp", 0L, listOf("and", listOf("load", "i64", "lkp", 0L), -2L)),
+                            listOf("store-rel", "i64", "lp", 0L, 0L),
                             listOf(
-                                "impl",
-                                listOf("static", listOf("progn")),
-                                listOf(
-                                    "portable",
-                                    listOf(
-                                        "if",
-                                        listOf(
-                                            "==",
-                                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")), 0L),
-                                            0L
-                                        ),
-                                        listOf("set!", "min_slab", 65536L)
-                                    )
-                                )
+                                "if",
+                                listOf("!=", "err", 0L),
+                                listOf("progn", listOf("call-void", "rt_gc_oom"), listOf("ret", 0L))
                             ),
-                            listOf(
-                                "let*",
-                                listOf(
-                                    listOf(
-                                        "chunk",
-                                        "i64",
-                                        listOf(
-                                            "if",
-                                            listOf("u<", "need", "min_slab"),
-                                            "min_slab",
-                                            listOf("and", listOf("+", "need", 4095L), -4096L)
-                                        )
-                                    ),
-                                    listOf("m", "i64", listOf("sys", "mmap", 0L, "chunk", 3L, 34L, -1L, 0L))
-                                ),
-                                listOf(
-                                    "if",
-                                    listOf("or", listOf("<=", "m", 0L), listOf("u>", "m", -4096L)),
-                                    listOf(
-                                        "progn",
-                                        listOf("store", "i64", "lkp", 0L, listOf("and", listOf("load", "i64", "lkp", 0L), -2L)),
-                                        listOf("store-rel", "i64", "lp", 0L, 0L),
-                                        listOf("call-void", "rt_gc_oom"),
-                                        listOf("ret", 0L)
-                                    )
-                                ),
-                                listOf(
-                                    "impl",
-                                    listOf(
-                                        "static",
-                                        listOf("set!", "p", "m"),
-                                        listOf("set!", "pend", listOf("+", "m", "chunk")),
-                                        listOf("store", "i64", "pe_addr", 0L, "pend")
-                                    ),
-                                    listOf(
-                                        "portable",
-                                        listOf(
-                                            "let",
-                                            listOf(listOf("hp_addr", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")))),
-                                            listOf("store", "i64", listOf("i64->ptr", "m"), 0L, listOf("load", "i64", "hp_addr", 0L)),
-                                            listOf("store", "i64", listOf("i64->ptr", "m"), 8L, "chunk"),
-                                            listOf("store", "i64", "hp_addr", 0L, "m")
-                                        ),
-                                        listOf("set!", "p", listOf("+", "m", 16L)),
-                                        listOf("set!", "pend", listOf("+", "m", "chunk")),
-                                        listOf("store", "i64", "pe_addr", 0L, "pend")
-                                    )
-                                )
-                            )
+                            listOf("ret", "m_p")
                         )
                     ),
                     listOf("store", "i64", "pp_addr", 0L, listOf("+", "p", "sz")),
@@ -5332,6 +5281,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart10(): Any? {
                         listOf("if", listOf("<=", "nbytes", 0L), 8L, listOf("and", listOf("+", "nbytes", 7L), -8L))
                     ),
                     listOf("need", "i64", listOf("+", "sz", 16L)),
+                    listOf("hp_i", "i64", 0L),
                     listOf("min_slab", "i64", 8388608L)
                 ),
                 listOf(
@@ -5340,13 +5290,13 @@ private fun xaAirRtW1sGcArenaRoutinesBPart10(): Any? {
                     listOf(
                         "portable",
                         listOf(
-                            "if",
+                            "progn",
+                            listOf("set!", "hp_i", listOf("sym-addr", "rt_perm_chunk_head")),
                             listOf(
-                                "==",
-                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")), 0L),
-                                0L
-                            ),
-                            listOf("set!", "min_slab", 65536L)
+                                "if",
+                                listOf("==", listOf("load", "i64", listOf("i64->ptr", "hp_i"), 0L), 0L),
+                                listOf("set!", "min_slab", 65536L)
+                            )
                         )
                     )
                 ),
@@ -5394,7 +5344,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart10(): Any? {
                             "portable",
                             listOf(
                                 "let",
-                                listOf(listOf("hp_addr", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_perm_chunk_head")))),
+                                listOf(listOf("hp_addr", "ptr", listOf("i64->ptr", "hp_i"))),
                                 listOf("store", "i64", listOf("i64->ptr", "m"), 0L, listOf("load", "i64", "hp_addr", 0L)),
                                 listOf("store", "i64", listOf("i64->ptr", "m"), 8L, "chunk"),
                                 listOf("store", "i64", "hp_addr", 0L, "m")

@@ -4682,7 +4682,11 @@ def xa_air_rt_w1s_slab_pool():
                             [sym("u<"), [sym("-"), sym("sb"), 1], 2],
                             [sym(">"), [sym("call"), "rt_w1s_max_heap_cap"], 0],
                             [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888]], 0], 0],
-                            [sym("u<"), [sym("tc-load"), sym("nursery-size")], 1048576],
+                            [
+                                sym("and"),
+                                [sym("!="), [sym("tc-load"), sym("nursery-size")], 0],
+                                [sym("u<"), [sym("tc-load"), sym("nursery-size")], 1048576]
+                            ],
                             [
                                 sym("u>="),
                                 [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704]], 0],

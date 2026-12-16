@@ -407,25 +407,32 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
               sexp(al_sym("u>"), sexp(al_sym("+"), al_sym("p"), int64_t{32768}), al_sym("pend")),
               sexp(
                 al_sym("let"),
-                sexp(sexp(al_sym("slab_sz"), al_sym("i64"), int64_t{8388608})),
+                sexp(
+                  sexp(al_sym("hp_i"), al_sym("i64"), int64_t{0}),
+                  sexp(al_sym("slab_sz"), al_sym("i64"), int64_t{8388608})
+                ),
                 sexp(
                   al_sym("impl"),
                   sexp(al_sym("static"), sexp(al_sym("progn"))),
                   sexp(
                     al_sym("portable"),
                     sexp(
-                      al_sym("if"),
+                      al_sym("progn"),
+                      sexp(al_sym("set!"), al_sym("hp_i"), sexp(al_sym("sym-addr"), "rt_perm_chunk_head")),
                       sexp(
-                        al_sym("=="),
+                        al_sym("if"),
                         sexp(
-                          al_sym("load"),
-                          al_sym("i64"),
-                          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_perm_chunk_head")),
+                          al_sym("=="),
+                          sexp(
+                            al_sym("load"),
+                            al_sym("i64"),
+                            sexp(al_sym("i64->ptr"), al_sym("hp_i")),
+                            int64_t{0}
+                          ),
                           int64_t{0}
                         ),
-                        int64_t{0}
-                      ),
-                      sexp(al_sym("set!"), al_sym("slab_sz"), int64_t{65536})
+                        sexp(al_sym("set!"), al_sym("slab_sz"), int64_t{65536})
+                      )
                     )
                   )
                 ),
@@ -482,13 +489,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                       al_sym("portable"),
                       sexp(
                         al_sym("let"),
-                        sexp(
-                          sexp(
-                            al_sym("hp_addr"),
-                            al_sym("ptr"),
-                            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_perm_chunk_head"))
-                          )
-                        ),
+                        sexp(sexp(al_sym("hp_addr"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("hp_i")))),
                         sexp(
                           al_sym("$x3"),
                           sexp(al_sym("i64->ptr"), al_sym("m")),

@@ -4514,7 +4514,11 @@ private fun xaAirRtW1sSlabPool(): Any? {
                             listOf("u<", listOf("-", "sb", 1L), 2L),
                             listOf(">", listOf("call", "rt_w1s_max_heap_cap"), 0L),
                             listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L), 0L),
-                            listOf("u<", listOf("tc-load", "nursery-size"), 1048576L),
+                            listOf(
+                                "and",
+                                listOf("!=", listOf("tc-load", "nursery-size"), 0L),
+                                listOf("u<", listOf("tc-load", "nursery-size"), 1048576L)
+                            ),
                             listOf(
                                 "u>=",
                                 listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L),
