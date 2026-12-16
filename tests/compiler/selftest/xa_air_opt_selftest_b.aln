@@ -1445,8 +1445,12 @@
               (xa-air-opt-licm-st-check (and f-neg (fx= (xa-air-opt-st-count-op f-neg "l.ugt") 1)) "scan-iv-neg-kept")
               (xa-air-opt-licm-st-check (and f-ctz (fx= (xa-air-opt-st-count-op f-ctz "l.lt") 0)) "scan-iv-ctz-nn-folded")
               (xa-air-opt-licm-st-check (and f-gjt (fx= (xa-air-opt-st-count-op f-gjt "l.le") 1)) "scan-iv-gvn-le-jt")
-              (xa-air-opt-licm-st-check (and f-u4 (fx= (xa-air-opt-st-count-op f-u4 "l.load") 10)) "scan-iv-unroll4")
-              (xa-air-opt-licm-st-check (and f-vol (fx= (xa-air-opt-st-count-op f-vol "l.load") 1)) "scan-iv-vol-kept")
+              (xa-air-opt-licm-st-check
+                (and f-u4 (fx= (fx+ (xa-air-opt-st-count-op f-u4 "l.load") (xa-air-opt-st-count-op f-u4 "l.loadx")) 10))
+                "scan-iv-unroll4")
+              (xa-air-opt-licm-st-check
+                (and f-vol (fx= (xa-air-opt-st-count-op f-vol "l.load") 1) (fx= (xa-air-opt-st-count-op f-vol "l.loadx") 0))
+                "scan-iv-vol-kept")
               (xa-air-opt-licm-st-check (and f-irr (fx= (xa-air-opt-st-count-op f-irr "l.ugt") 1)) "scan-iv-irred-kept")
               (xa-air-opt-licm-st-check (and f-same (fx= (xa-air-opt-st-count-op f-same "l.lt") 1)) "scan-iv-same-tgt-kept")
               (xa-air-opt-licm-st-check (and f-attr (fx= (xa-air-opt-st-count-op f-attr "l.le") 2)) "scan-iv-gvn-attr-kept")

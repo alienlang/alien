@@ -1278,6 +1278,10 @@
        "    (block hit () (= (r1 i64) (l.add iv (i 1))) (jump (dn r1)))\n"
        "    (block dn ((r i64)) (ret r))))\n"))
 
+;; Total scalar + indexed loads (`l.load` + `l.loadx`, after `xa-air-opt-r8-fold-idx-mem-fn`) in function `nm` of `m`.
+(def- xa-air-opt-su-st-loads (m nm)
+  (fx+ (xa-air-opt-loop-st-n m nm "l.load") (xa-air-opt-loop-st-n m nm "l.loadx")))
+
 ;; Unit & IR checks for scan-loop unrolling (body var `g`/`ge` hygiene, 2x fallback, inverted `l.gt`, `l.alloca` reject).
 (def xa-air-opt-su-selftest ()
   (let ((pr (xa-air-parse-str (xa-air-opt-su-st-src))))
@@ -1296,10 +1300,10 @@
           (list
             (xa-air-opt-licm-st-check (not (null (car v0))) "su-in-verify")
             (xa-air-opt-licm-st-check (not (null (car v1))) "su-out-verify")
-            (xa-air-opt-licm-st-check (and f-cl (fx= (xa-air-opt-loop-st-n m "su_name_clash" "l.load") 5)) "su-name-clash-u4")
-            (xa-air-opt-licm-st-check (and f-u2 (fx= (xa-air-opt-loop-st-n m "su_u2_fb" "l.load") 3)) "su-u2-fallback")
-            (xa-air-opt-licm-st-check (and f-inv (fx= (xa-air-opt-loop-st-n m "su_inv_gt" "l.load") 5)) "su-inv-gt-u4")
-            (xa-air-opt-licm-st-check (and f-al (fx= (xa-air-opt-loop-st-n m "su_alloca_keep" "l.load") 1)) "su-alloca-kept"))
+            (xa-air-opt-licm-st-check (and f-cl (fx= (xa-air-opt-su-st-loads m "su_name_clash") 5)) "su-name-clash-u4")
+            (xa-air-opt-licm-st-check (and f-u2 (fx= (xa-air-opt-su-st-loads m "su_u2_fb") 3)) "su-u2-fallback")
+            (xa-air-opt-licm-st-check (and f-inv (fx= (xa-air-opt-su-st-loads m "su_inv_gt") 5)) "su-inv-gt-u4")
+            (xa-air-opt-licm-st-check (and f-al (fx= (xa-air-opt-su-st-loads m "su_alloca_keep") 1)) "su-alloca-kept"))
           nil)))))
 
 ;; Source shift of an abstract value.
