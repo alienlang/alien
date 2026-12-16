@@ -918,25 +918,36 @@
     (if (fx>= i n) sums
       (let ((sl (fx- (i64-vec-ref gd i) min0)))
         (d1h-sum-i64-i32 gd ad min0 (fx+ i 1) n (i64-vec-set sums sl (fx+ (i64-vec-ref sums sl) (i32-vec-ref ad i)))))))
+  ;; In-place generic Direct1 SUM or COUNT(*) accumulator for SelVec or non-i32 chunks (zero COW).
   (def- d1h-sum-gen ((gcol c/DwColChunk) (acol c/DwColChunk) (is-cnt bool) (idx (? i32-vec)) (min0 i64)
-                     (i i64) (n i64) (sums i64-vec) (cnts u8-vec)) -> (pair i64-vec u8-vec)
-    (if (fx>= i n) (cons sums cnts)
+                     (i i64) (n i64) (sums !i64-vec)) -> !i64-vec
+    (if (fx>= i n) sums
       (let* ((r (if (null idx) i (i32-vec-ref idx i)))
              (sl (fx- (c/dw-col-i64-at gcol r) min0))
              (v (if is-cnt 1 (c/dw-col-i64-at acol r))))
         (d1h-sum-gen gcol acol is-cnt idx min0 (fx+ i 1) n
-                     (i64-vec-set sums sl (fx+ (i64-vec-ref sums sl) v))
-                     (if (fx= (u8-vec-ref cnts sl) 0) (u8-vec-set cnts sl 1) cnts)))))
+                     (i64-vec-set sums sl (fx+ (i64-vec-ref sums sl) v))))))
 
+  ;; In-place generic Direct1 presence bitmap marker for SelVec or non-i32 chunks (zero COW).
+  (def- d1h-mark-gen ((gcol c/DwColChunk) (idx (? i32-vec)) (min0 i64) (i i64) (n i64) (cnts !u8-vec)) -> !u8-vec
+    (if (fx>= i n) cnts
+      (let* ((r (if (null idx) i (i32-vec-ref idx i)))
+             (sl (fx- (c/dw-col-i64-at gcol r) min0)))
+        (d1h-mark-gen gcol idx min0 (fx+ i 1) n (if (fx= (u8-vec-ref cnts sl) 0) (u8-vec-set cnts sl 1) cnts)))))
+
+  ;; In-place Direct1 presence bitmap marker for dense i32 group key chunks.
   (def- d1h-mark-i32 ((gd i32-vec) (min0 i64) (i i64) (n i64) (cnts !u8-vec)) -> !u8-vec
     (if (fx>= i n) cnts
       (let ((sl (fx- (i32-vec-ref gd i) min0)))
         (d1h-mark-i32 gd min0 (fx+ i 1) n (if (fx= (u8-vec-ref cnts sl) 0) (u8-vec-set cnts sl 1) cnts)))))
+
+  ;; In-place Direct1 presence bitmap marker for dense i64 group key chunks.
   (def- d1h-mark-i64 ((gd i64-vec) (min0 i64) (i i64) (n i64) (cnts !u8-vec)) -> !u8-vec
     (if (fx>= i n) cnts
       (let ((sl (fx- (i64-vec-ref gd i) min0)))
         (d1h-mark-i64 gd min0 (fx+ i 1) n (if (fx= (u8-vec-ref cnts sl) 0) (u8-vec-set cnts sl 1) cnts)))))
 
+  ;; Accumulate Direct1 sums and presence marks across chunk slice [lo..hi) keeping both vectors affine.
   (def- d1h-slice-lp ((pl DwDirect1HavingPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
                       (lo i64) (hi i64) (sums !i64-vec) (cnts !u8-vec)) -> (pair i64-vec u8-vec)
     (if (fx>= lo hi) (cons sums cnts)
@@ -944,38 +955,34 @@
              (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
              (idx (if (null sel) nil (c/dwselvec-idx sel)))
              (cols (c/dwchunk-cols ch)) (gcol (pvec-ref cols (dwdirect1havingplan-gcol pl)))
-             (min0 (dwdirect1havingplan-min0 pl)) (is-cnt (dwdirect1havingplan-is-cnt pl)))
-        (if (and (null idx) (not is-cnt))
-          (let ((acol (pvec-ref cols (dwdirect1havingplan-acol pl))))
-            (match gcol
-              ((c/ChunkI32 gd _)
-               (match acol
-                 ((c/ChunkI32 ad _)
-                  (d1h-slice-lp pl items (fx+ lo 1) hi
-                                (d1h-sum-i32-i32 gd ad min0 0 n sums)
-                                (d1h-mark-i32 gd min0 0 n cnts)))
-                 (_ (d1h-slice-lp-gen pl items lo hi sums cnts))))
-              ((c/ChunkI64 gd _)
-               (match acol
-                 ((c/ChunkI32 ad _)
-                  (d1h-slice-lp pl items (fx+ lo 1) hi
-                                (d1h-sum-i64-i32 gd ad min0 0 n sums)
-                                (d1h-mark-i64 gd min0 0 n cnts)))
-                 (_ (d1h-slice-lp-gen pl items lo hi sums cnts))))
-              (_ (d1h-slice-lp-gen pl items lo hi sums cnts))))
-          (d1h-slice-lp-gen pl items lo hi sums cnts)))))
-
-  (def- d1h-slice-lp-gen ((pl DwDirect1HavingPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
-                          (lo i64) (hi i64) (sums i64-vec) (cnts u8-vec)) -> (pair i64-vec u8-vec)
-    (if (fx>= lo hi) (cons sums cnts)
-      (let* ((it (pvec-ref items lo)) (ch (car it)) (sel (cdr it))
-             (n (if (null sel) (c/dwchunk-rows ch) (c/dwselvec-len sel)))
-             (idx (if (null sel) nil (c/dwselvec-idx sel)))
-             (cols (c/dwchunk-cols ch)) (gcol (pvec-ref cols (dwdirect1havingplan-gcol pl)))
              (min0 (dwdirect1havingplan-min0 pl)) (is-cnt (dwdirect1havingplan-is-cnt pl))
-             (acol (if is-cnt gcol (pvec-ref cols (dwdirect1havingplan-acol pl))))
-             (pr (d1h-sum-gen gcol acol is-cnt idx min0 0 n sums cnts)))
-        (d1h-slice-lp-gen pl items (fx+ lo 1) hi (car pr) (cdr pr)))))
+             (acol (if is-cnt gcol (pvec-ref cols (dwdirect1havingplan-acol pl)))))
+        (if (and (null idx) (not is-cnt))
+          (match gcol
+            ((c/ChunkI32 gd _)
+             (match acol
+               ((c/ChunkI32 ad _)
+                (d1h-slice-lp pl items (fx+ lo 1) hi
+                              (d1h-sum-i32-i32 gd ad min0 0 n sums)
+                              (d1h-mark-i32 gd min0 0 n cnts)))
+               (_ (d1h-slice-lp pl items (fx+ lo 1) hi
+                                (d1h-sum-gen gcol acol is-cnt idx min0 0 n sums)
+                                (d1h-mark-gen gcol idx min0 0 n cnts)))))
+            ((c/ChunkI64 gd _)
+             (match acol
+               ((c/ChunkI32 ad _)
+                (d1h-slice-lp pl items (fx+ lo 1) hi
+                              (d1h-sum-i64-i32 gd ad min0 0 n sums)
+                              (d1h-mark-i64 gd min0 0 n cnts)))
+               (_ (d1h-slice-lp pl items (fx+ lo 1) hi
+                                (d1h-sum-gen gcol acol is-cnt idx min0 0 n sums)
+                                (d1h-mark-gen gcol idx min0 0 n cnts)))))
+            (_ (d1h-slice-lp pl items (fx+ lo 1) hi
+                             (d1h-sum-gen gcol acol is-cnt idx min0 0 n sums)
+                             (d1h-mark-gen gcol idx min0 0 n cnts))))
+          (d1h-slice-lp pl items (fx+ lo 1) hi
+                        (d1h-sum-gen gcol acol is-cnt idx min0 0 n sums)
+                        (d1h-mark-gen gcol idx min0 0 n cnts))))))
 
   (def dw-ext-direct1-sum-slice ((pl DwDirect1HavingPlan) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
                                  (lo i64) (hi i64)) -> (pair i64-vec u8-vec)
@@ -1037,16 +1044,7 @@
          (st-emit-having pl smin span sums cnts (fx+ sl 1) (cons row acc))))
       (t (st-emit-having pl smin span sums cnts (fx+ sl 1) acc))))
 
-  (def- st-chunks-d1h-gen ((pl DwDirect1HavingPlan) (chs (pvec c/DwChunk)) (ci i64) (nc i64) (smin i64)
-                           (sums i64-vec) (cnts u8-vec)) -> (pair i64-vec u8-vec)
-    (if (fx>= ci nc) (cons sums cnts)
-      (let* ((ch (pvec-ref chs ci)) (n (c/dwchunk-rows ch)) (cols (c/dwchunk-cols ch))
-             (gcol (pvec-ref cols (dwdirect1havingplan-gcol pl)))
-             (is-cnt (dwdirect1havingplan-is-cnt pl))
-             (acol (if is-cnt gcol (pvec-ref cols (dwdirect1havingplan-acol pl))))
-             (pr (d1h-sum-gen gcol acol is-cnt nil smin 0 n sums cnts)))
-        (st-chunks-d1h-gen pl chs (fx+ ci 1) nc smin (car pr) (cdr pr)))))
-
+  ;; Accumulate stripe-local Direct1 sums and presence marks across chunks [ci..nc) keeping both vectors affine.
   (def- st-chunks-d1h ((pl DwDirect1HavingPlan) (chs (pvec c/DwChunk)) (ci i64) (nc i64) (smin i64)
                        (sums !i64-vec) (cnts !u8-vec)) -> (pair i64-vec u8-vec)
     (if (fx>= ci nc) (cons sums cnts)
@@ -1060,14 +1058,22 @@
              (match acol
                ((c/ChunkI32 ad _)
                 (st-chunks-d1h pl chs (fx+ ci 1) nc smin (d1h-sum-i64-i32 gd ad smin 0 n sums) (d1h-mark-i64 gd smin 0 n cnts)))
-               (_ (st-chunks-d1h-gen pl chs ci nc smin sums cnts))))
+               (_ (st-chunks-d1h pl chs (fx+ ci 1) nc smin
+                                 (d1h-sum-gen gcol acol is-cnt nil smin 0 n sums)
+                                 (d1h-mark-gen gcol nil smin 0 n cnts)))))
             ((c/ChunkI32 gd _)
              (match acol
                ((c/ChunkI32 ad _)
                 (st-chunks-d1h pl chs (fx+ ci 1) nc smin (d1h-sum-i32-i32 gd ad smin 0 n sums) (d1h-mark-i32 gd smin 0 n cnts)))
-               (_ (st-chunks-d1h-gen pl chs ci nc smin sums cnts))))
-            (_ (st-chunks-d1h-gen pl chs ci nc smin sums cnts)))
-          (st-chunks-d1h-gen pl chs ci nc smin sums cnts)))))
+               (_ (st-chunks-d1h pl chs (fx+ ci 1) nc smin
+                                 (d1h-sum-gen gcol acol is-cnt nil smin 0 n sums)
+                                 (d1h-mark-gen gcol nil smin 0 n cnts)))))
+            (_ (st-chunks-d1h pl chs (fx+ ci 1) nc smin
+                              (d1h-sum-gen gcol acol is-cnt nil smin 0 n sums)
+                              (d1h-mark-gen gcol nil smin 0 n cnts))))
+          (st-chunks-d1h pl chs (fx+ ci 1) nc smin
+                         (d1h-sum-gen gcol acol is-cnt nil smin 0 n sums)
+                         (d1h-mark-gen gcol nil smin 0 n cnts))))))
 
   (def- st-range-having-lp ((pl DwDirect1HavingPlan) (sts (pvec c/DwStripe)) (lo i64) (hi i64)
                             (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
