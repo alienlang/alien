@@ -371,8 +371,10 @@ func xaAirOptLFmmDef(_ insts: Any?, _ i: Int64, _ c: Any?) -> Any? {
     } else {
         let ins = insts[Int(i)]
         let ds = xaAirInstDsts(ins)
-        if (pairp(ds) && String(ds.0.0) == String(c)) {
-            if String(xaAirInstOp(ins)) == "l.fcmp" {
+        let d0 = (pairp(ds) ? ds.0.0 : nil)
+        if (d0 != nil && ((stringp(d0) ? d0 : String(d0))) == ((stringp(c) ? c : String(c)))) {
+            let op = xaAirInstOp(ins)
+            if ((stringp(op) ? op : String(op))) == "l.fcmp" {
                 return ins
             } else {
                 return nil
@@ -1116,24 +1118,24 @@ func xaAirOptLFmmMemCarriedP(_ blocks: Any?, _ blkidx: Any?, _ valtbl: Any?, _ d
 func xaAirOptLFmmMatch(_ blk: Any?, _ blocks: Any?, _ blkidx: Any?, _ valtbl: Any?) -> Any? {
     let term = xaAirBlkTerm(blk)
     let targs = ((term != nil && String(xaAirTermOp(term)) == "br") ? xaAirTermArgs(term) : nil)
-    let shp = ({
+    let insts = ({
         if (pairp(targs) &&
             xaListLen(targs) == 3 &&
             xaAirVOpTag(nth(0, targs)) == "var" &&
             xaAirVOpTag(nth(1, targs)) == "blk-ref" &&
             xaAirVOpTag(nth(2, targs)) == "blk-ref") {
-            return xaAirOptLFmmShape(nth(1, targs), nth(2, targs), term, blocks, blkidx)
+            return xaAirBlkInsts(blk)
         } else {
             return nil
         }
     }())
-    let insts = xaAirBlkInsts(blk)
-    let ci = (shp == nil ? nil : xaAirOptLFmmDef(insts, Int64(insts.count) - 1, xaAirVOpArg1(nth(0, targs))))
+    let ci = (insts == nil ? nil : xaAirOptLFmmDef(insts, Int64(insts.count) - 1, xaAirVOpArg1(nth(0, targs))))
     let cargs = (ci == nil ? nil : xaAirInstArgs(ci))
     let pred = ((ci == nil || !(xaListLen(cargs) == 3)) ? nil : xaAirOptLFmmPred(cargs))
-    let tv = (pred == nil ? nil : xaAirOptLFmmAt(nth(3, shp), nth(5, shp)))
-    let fv = (pred == nil ? nil : xaAirOptLFmmAt(nth(4, shp), nth(5, shp)))
-    if (pred != nil &&
+    let shp = (pred == nil ? nil : xaAirOptLFmmShape(nth(1, targs), nth(2, targs), term, blocks, blkidx))
+    let tv = (shp == nil ? nil : xaAirOptLFmmAt(nth(3, shp), nth(5, shp)))
+    let fv = (shp == nil ? nil : xaAirOptLFmmAt(nth(4, shp), nth(5, shp)))
+    if (shp != nil &&
         xaAirVOpTag(tv) == "var" &&
         xaAirVOpTag(fv) == "var" &&
         (xaAirVTypeIsP(xaAirVOpType(tv, valtbl), "f64")) != nil &&
@@ -1203,17 +1205,27 @@ func xaAirOptLFmmFresh(_ n: Int64, _ valtbl: Any?, _ blkidx: Any?) -> Any? {
     }
 }
 
-/// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+/// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)` (zero-alloc when unchanged).
 func xaAirOptLFmmScan(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ valtbl: Any?, _ blkidx: Any?, _ n: Int64, _ acc: Any?, _ changed: Any?) -> Any? {
     if b >= nb {
-        return (reverse(acc), changed)
+        return ((changed != nil ? reverse(acc) : nil), changed)
     } else {
         let blk = blocks[Int(b)]
         let m = xaAirOptLFmmMatch(blk, blocks, blkidx, valtbl)
         if m == nil {
-            return xaAirOptLFmmScan(blocks, b + 1, nb, valtbl, blkidx, n, (blk, acc), changed)
+            return xaAirOptLFmmScan(
+                blocks,
+                b + 1,
+                nb,
+                valtbl,
+                blkidx,
+                n,
+                (changed != nil ? (blk, acc) : acc),
+                changed
+            )
         } else {
             let nr = xaAirOptLFmmFresh(n, valtbl, blkidx)
+            let pfx = (changed != nil ? acc : xaAirOptCi64BlkPfx(blocks, 0, b, nil))
             return xaAirOptLFmmScan(
                 blocks,
                 b + 1,
@@ -1221,7 +1233,7 @@ func xaAirOptLFmmScan(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ valtbl: Any?, _
                 valtbl,
                 blkidx,
                 nr.1 + 1,
-                (xaAirOptLFmmRewrite(blk, m, nr.0), acc),
+                (xaAirOptLFmmRewrite(blk, m, nr.0), pfx),
                 true
             )
         }

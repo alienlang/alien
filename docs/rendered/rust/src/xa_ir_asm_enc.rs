@@ -282,7 +282,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 | 132 | 133 | 161 | 162 => {
             5
         }
-        112 | 253 | 254 | 255 | 257 | 258 | 264 | 270 | 274 | 275 | 276 => {
+        112 | 253 | 254 | 255 | 257 | 258 | 264 | 270 | 274 | 275 | 276 | 278 => {
             6
         }
         265 => {
@@ -338,7 +338,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 8
             }
         }
-        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 | 212 | 213 | 214 | 249 | 250 | 251 | 252 | 256 | 259 | 260 | 268 | 269 | 271 | 272 | 273 => {
+        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 | 212 | 213 | 214 | 249 | 250 | 251 | 252 | 256 | 259 | 260 | 268 | 269 | 271 | 272 | 273 | 277 => {
             5
         }
         169 | 170 | 198 | 200 | 202 => {
@@ -1411,7 +1411,7 @@ pub fn xa_enc_inst_raw(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         xa_enc_inst_raw_low(ins, vaddr, lbls, acc)
     } else if (op < 130) {
         xa_enc_inst_raw_mid(ins, vaddr, lbls, acc)
-    } else if (((op >= 249) && (op <= 260)) || (op == 264) || (op == 265) || ((op >= 268) && (op <= 276))) {
+    } else if (((op >= 249) && (op <= 260)) || (op == 264) || (op == 265) || ((op >= 268) && (op <= 278))) {
         xa_enc_avx2_int_raw(op, ins, acc)
     } else {
         xa_enc_inst_raw_high(ins, vaddr, lbls, acc)
@@ -1428,7 +1428,7 @@ fn xa_chk_u1(n: Val, what: Val) -> Val {
     }
 }
 
-/// Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276.
+/// Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278.
 pub fn xa_enc_avx2_int_raw(op: Val, ins: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(nth(1, ins), "avx2-int");
     let s = xa_chk_reg16(nth(2, ins), "avx2-int");
@@ -1585,18 +1585,36 @@ pub fn xa_enc_avx2_int_raw(op: Val, ins: Val, acc: Val) -> Val {
                 acc
             )
         }
+        277 => {
+            xa_enc_vex_yyy_pp_raw(2, 1, 0, 55, d, s, xa_chk_reg16(nth(3, ins), "vpcmpgtq"), acc)
+        }
+        278 => {
+            let s2 = xa_chk_reg16(nth(3, ins), "vpblendvb");
+            let m = xa_chk_reg16(nth(4, ins), "vpblendvb");
+            cons(
+                xa_pk6(
+                    196,
+                    xa_vex_b1(xa_reg_hi(d), xa_reg_hi(s2), 3),
+                    xa_vex_b2_pp(0, s, 1, 1),
+                    76,
+                    xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s2)),
+                    al_wrap((m << 4))
+                ),
+                acc
+            )
+        }
         _ => {
             xa_x64_mir_unknown_err(op)
         }
     }
 }
 
-/// Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276 in Intel-syntax GAS.
+/// Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278 in Intel-syntax GAS.
 pub fn xa_gas_avx2_int(op: Val, ins: Val) -> Val {
     let d = xa_chk_reg16(nth(1, ins), "avx2-int");
     let s = xa_chk_reg16(nth(2, ins), "avx2-int");
     match op {
-        249 | 250 | 251 | 252 | 264 | 268 | 269 | 273 => {
+        249 | 250 | 251 | 252 | 264 | 268 | 269 | 273 | 277 => {
             xa_gas_yyy(
                 {
                     match op {
@@ -1620,6 +1638,9 @@ pub fn xa_gas_avx2_int(op: Val, ins: Val) -> Val {
                         }
                         273 => {
                             "  vpsubd "
+                        }
+                        277 => {
+                            "  vpcmpgtq "
                         }
                         _ => {
                             "  vpunpcklqdq "
@@ -1728,6 +1749,21 @@ pub fn xa_gas_avx2_int(op: Val, ins: Val) -> Val {
                     xa_ymm_name(xa_chk_reg16(nth(3, ins), "vpblendd")),
                     ", ",
                     (xa_chk_u8(nth(4, ins), "vpblendd")).to_string(),
+                    "\n"
+                )
+            )
+        }
+        278 => {
+            xa_cat5(
+                "  vpblendvb ",
+                xa_ymm_name(d),
+                ", ",
+                xa_ymm_name(s),
+                xa_cat5(
+                    ", ",
+                    xa_ymm_name(xa_chk_reg16(nth(3, ins), "vpblendvb")),
+                    ", ",
+                    xa_ymm_name(xa_chk_reg16(nth(4, ins), "vpblendvb")),
                     "\n"
                 )
             )

@@ -3317,13 +3317,13 @@ private func xaBeA64FnLayoutLoopExt(_ forms: Any?, _ pos: Any?, _ vbase: Any?, _
                 fnVaddr,
                 gtblIn
             )
-        } else if (op == "align8" || op == "align16" || op == "align32") {
+        } else if (op == "align8" || op == "align16" || op == "align16-pad" || op == "align32") {
             let pad = xaBeA64AlignPad(
                 pos,
                 ({
                     if op == "align32" {
                         return 32
-                    } else if op == "align16" {
+                    } else if (op == "align16" || op == "align16-pad") {
                         return 16
                     } else {
                         return 8
@@ -3447,13 +3447,13 @@ func xaBeA64FnLayoutLoop(_ forms: Any?, _ pos: Any?, _ vbase: Any?, _ pending: A
         let op = form.0
         if op == "lbl" {
             return xaBeA64FnLayoutLoop(forms.1, pos, vbase, (nth(1, form), pending), ltbl, fnGtbl, sdefs)
-        } else if (op == "align8" || op == "align16" || op == "align32") {
+        } else if (op == "align8" || op == "align16" || op == "align16-pad" || op == "align32") {
             let pad = xaBeA64AlignPad(
                 pos,
                 ({
                     if op == "align32" {
                         return 32
-                    } else if op == "align16" {
+                    } else if (op == "align16" || op == "align16-pad") {
                         return 16
                     } else {
                         return 8
@@ -3720,13 +3720,13 @@ private func xaBeA64FnEncodeLoopEnv(_ forms: Any?, _ pos: Any?, _ fenv: Any?, _ 
         switch op {
         case "lbl":
             return xaBeA64FnEncodeLoopEnv(forms.1, pos, fenv, acc, rels, widx, venGtbl)
-        case "align8", "align16", "align32":
+        case "align8", "align16", "align16-pad", "align32":
             let pad = xaBeA64AlignPad(
                 pos,
                 ({
                     if op == "align32" {
                         return 32
-                    } else if op == "align16" {
+                    } else if (op == "align16" || op == "align16-pad") {
                         return 16
                     } else {
                         return 8

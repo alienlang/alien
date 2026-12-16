@@ -6047,7 +6047,19 @@ fn xa_air_h2l_lower_arith_or_rt(ins: Val, op: Val, dsts: Val, orig_args: Val, ar
         } else if (!gai.is_none()) {
             xa_air_h2l_emit_gen_arith(gai, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
         } else if (!gci.is_none()) {
-            xa_air_h2l_emit_gen_cmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
+            xa_air_h2l_emit_gen_cmp(
+                gci,
+                nth(0, args),
+                nth(1, args),
+                dst,
+                kfix0,
+                kfix1,
+                a_const,
+                b_const,
+                valtbl,
+                blocks,
+                st0
+            )
         } else if ((op == "h.div") || (op == "h.mod")) {
             xa_air_h2l_emit_gen_divmod(
                 (op == "h.div"),

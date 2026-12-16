@@ -878,7 +878,7 @@ pub fn xa_air_l_r1w_blks(blocks: Val, b: Val, nb: Val, tm: Val, acc: Val, chg: V
     }
 }
 
-/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
+/// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `(l.sar _ 3)`.
 // local
 fn xa_air_l_r1w_need_insts(insts: Val, i: i64, n: i64, mask: i64) -> i64 {
     if ((i >= n) || (mask == 7)) {
@@ -887,7 +887,16 @@ fn xa_air_l_r1w_need_insts(insts: Val, i: i64, n: i64, mask: i64) -> i64 {
         let ins = al_vec_ref(insts, i);
         let o0 = (if vecp(ins) { ins[2] } else { xa_air_inst_op(ins) });
         let op = (if stringp(o0) { o0 } else { o0.to_string() });
-        let m1 = (if ((op == "l.mul") || (op == "l.mul.ovf")) { (mask | 1) } else { (if (op == "l.fix.word") { (mask | 2) } else { (if (op == "l.sar") { (mask | 4) } else { mask }) }) });
+        let c0 = (if (op.len() >= 5) { al_at(op, 0) } else { 0 });
+        let c2 = (if (c0 == 108) { al_at(op, 2) } else { 0 });
+        let m1 = (if ((c2 == 109) && ((op == "l.mul") || (op == "l.mul.ovf"))) { (mask | 1) } else { (if ((c2 == 102) && (op == "l.fix.word")) { (mask | 2) } else { (if ((c2 == 115) && (op == "l.sar") && ((mask & 4) == 0)) { {
+            let as_ = xa_air_inst_args(ins);
+            if (pairp(as_) && pairp(tail(as_)) && (nth(1, as_) == vec![sym("imm-i"), 3])) {
+                (mask | 4)
+            } else {
+                mask
+            }
+        } } else { mask }) }) });
         xa_air_l_r1w_need_insts(insts, al_wrap((i + 1)), n, m1)
     }
 }
@@ -909,33 +918,40 @@ fn xa_air_l_r1w_needs_mask(blocks: Val, b: i64, nb: i64, mask: i64) -> i64 {
 /// shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
 /// Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 pub fn xa_air_l_r1w_fn(fn_: Val) -> Val {
+    xa_air_l_r1w_fn_ex(fn_, None)
+}
+
+/// Extended R1W legalization (`rt0-p = t` enables runtime-checked `tag0` facts from `(w & 7) == 0` branches on x86-64).
+pub fn xa_air_l_r1w_fn_ex(fn_: Val, rt0_p: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blocks);
     let mask = (if (nb == 0) { 0 } else { xa_air_l_r1w_needs_mask(blocks, 0, nb, 0) });
     if ((!((mask & 3) == 3)) && (!((mask & 5) == 5))) {
         fn_
     } else {
-        let fx_in = xa_air_l_r1w_fx_run(blocks, nb, xa_air_fn_blkidx(fn_));
-        let sm_bs = if ((mask & 4) == 0) {
+        let need_sm = (!((mask & 4) == 0));
+        let sm_r = if (!al_truthy(&(need_sm))) {
             None
         } else {
-            xa_air_l_r1w_sarmul_run(blocks, nb, fx_in, xa_air_fn_blkidx(fn_))
+            xa_air_l_r1w_sarmul_run(blocks, nb, xa_air_fn_blkidx(fn_))
         };
+        let sm_bs = (if pairp(sm_r) { head(sm_r) } else { None });
+        let sm_fx = (if pairp(sm_r) { tail(sm_r) } else { None });
         let fn1 = if sm_bs.is_none() {
             fn_
         } else {
             xa_air_opt_rebuild_fn_bi(fn_, sm_bs, xa_air_fn_blkidx(fn_))
         };
         let bs1 = xa_air_fn_blocks(fn1);
-        let fx_in1 = if (sm_bs.is_none() || (!((mask & 3) == 3))) {
-            fx_in
-        } else {
-            xa_air_l_r1w_fx_run(bs1, nb, xa_air_fn_blkidx(fn1))
-        };
         let tm = if (!((mask & 3) == 3)) {
             HashMap::new()
         } else {
             {
+                let fx_in1 = if ((!al_truthy(&(rt0_p))) && sm_bs.is_none() && (!sm_fx.is_none())) {
+                    sm_fx
+                } else {
+                    xa_air_l_r1w_fx_run_ex(bs1, nb, xa_air_fn_blkidx(fn1), rt0_p)
+                };
                 let preds0: HashMap<Val, Val> = map_put(HashMap::new(), xa_air_blk_name(bs1[0]), cons(1, -1)); // !unique
                 let preds = xa_air_l_r1w_preds(bs1, 0, nb, preds0);
                 xa_air_l_r1w_taint_fix(bs1, nb, fn1, preds, HashMap::new(), fx_in1)
@@ -1830,10 +1846,11 @@ pub fn xa_air_h2l_build_data_kinds(data: Val, acc: Val) -> Val {
                     let u64 = al_mod(nv, 18446744073709551616i128);
                     let i64v = (if (u64 >= 9223372036854775808i128) { (u64 - 18446744073709551616i128) } else { u64 });
                     let acc2 = xa_sb_put(concat("$i:", nth(0, d)), i64v, acc1);
+                    let acc3 = (if (nv < -1152921504606846976) { xa_sb_put("$has-bs", true, xa_sb_put(concat("$bs:", nth(0, d)), -1, acc2)) } else { (if (nv > 1152921504606846975) { xa_sb_put("$has-bs", true, xa_sb_put(concat("$bs:", nth(0, d)), 1, acc2)) } else { acc2 }) });
                     if ((nv >= 0) && (nv < 18446744073709551616i128)) {
-                        xa_sb_put(concat("$u:", nth(0, d)), true, acc2)
+                        xa_sb_put(concat("$u:", nth(0, d)), true, acc3)
                     } else {
-                        acc2
+                        acc3
                     }
                 } else {
                     acc1
@@ -3000,43 +3017,6 @@ pub fn xa_air_h2l_emit_gen_arith(info: Val, a_op: Val, b_op: Val, dst: Val, a_fi
         let st8 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(fvr)], src), tail(fvr)));
         let svr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), rt_lbl], a_op, b_op], st8);
         xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(svr)], src), tail(svr)))
-    }
-}
-
-/// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
-pub fn xa_air_h2l_emit_gen_cmp(info: Val, a_op: Val, b_op: Val, dst: Val, a_fix: Val, b_fix: Val, a_const: Val, b_const: Val, st: Val) -> Val {
-    if (al_truthy(&(xa_air_h2l_st_sz_p(st))) &&
-        (!al_truthy(&(xa_air_h2l_st_sz_wasm_p(st)))) &&
-        (!(al_truthy(&(a_fix)) && al_truthy(&(b_fix))))) {
-        xa_air_h2l_emit_gen_cmp_rt(nth(1, info), a_op, b_op, dst, st)
-    } else {
-        let lcmp = nth(0, info);
-        let rt_lbl = nth(1, info);
-        let src = xa_air_h2l_st_src(st);
-        let ar = xa_air_h2l_fx_unbox(a_op, a_const, st);
-        let wa_op = head(ar);
-        let br = xa_air_h2l_fx_unbox(b_op, b_const, tail(ar));
-        let wb_op = head(br);
-        let cr = xa_air_h2l_fx_tag_cond(wa_op, wb_op, a_fix, b_fix, tail(br));
-        let ok_v = head(cr);
-        let st1 = tail(cr);
-        if ok_v.is_none() {
-            xa_air_h2l_emit_dst(dst, "b1", lcmp, vec![wa_op, wb_op], None, st1)
-        } else {
-            let brf = xa_air_h2l_fresh_blk(st1);
-            let fblk = head(brf);
-            let brs = xa_air_h2l_fresh_blk(tail(brf));
-            let sblk = head(brs);
-            let brj = xa_air_h2l_fresh_blk(tail(brs));
-            let jblk = head(brj);
-            let st3 = xa_air_h2l_open_blk(fblk, None, None, xa_air_h2l_close_blk(xa_air_h2l_br_term(ok_v, fblk, None, sblk, None, src), tail(brj)));
-            let fcr = xa_air_h2l_emit_fresh("b1", lcmp, vec![wa_op, wb_op], st3);
-            let st5 = xa_air_h2l_open_blk(sblk, None, vec!["cold"], xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(fcr)], src), tail(fcr)));
-            let srr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), rt_lbl], a_op, b_op], st5);
-            let swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![vec![sym("var"), head(srr)]], tail(srr));
-            let scr = xa_air_h2l_emit_fresh("b1", "l.ne", vec![vec![sym("var"), head(swr)], vec![sym("imm-i"), 7]], tail(swr));
-            xa_air_h2l_open_blk(jblk, vec![vec![dst, "b1", None]], None, xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(scr)], src), tail(scr)))
-        }
     }
 }
 

@@ -4057,7 +4057,19 @@ private func xaAirH2lLowerArithOrRt(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ ori
         } else if gai != nil {
             return xaAirH2lEmitGenArith(gai, nth(0, args), nth(1, args), dst, kfix0, kfix1, aConst, bConst, st0)
         } else if gci != nil {
-            return xaAirH2lEmitGenCmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, aConst, bConst, st0)
+            return xaAirH2lEmitGenCmp(
+                gci,
+                nth(0, args),
+                nth(1, args),
+                dst,
+                kfix0,
+                kfix1,
+                aConst,
+                bConst,
+                valtbl,
+                blocks,
+                st0
+            )
         } else if (op == "h.div" || op == "h.mod") {
             return xaAirH2lEmitGenDivmod(
                 op == "h.div",

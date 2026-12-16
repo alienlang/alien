@@ -1898,13 +1898,29 @@
         (cond ((equal ety "f64") 109) ((equal ety "f32") 124) ((equal ety "i32") 130) (t nil)))
        ((equal opstr "v.div") (if (equal ety "f64") 213 nil))
        ((equal opstr "v.cmpeq") (cond ((equal ety "i8") 131) ((equal ety "f64") 'vcmpeqpd) (t nil)))
-       ((equal opstr "v.cmpgt") (cond ((equal ety "i8") 268) ((equal ety "i32") 269) ((equal ety "f64") 'vcmpgtpd) (t nil)))
+       ((equal opstr "v.cmpgt") (cond ((equal ety "i8") 268) ((equal ety "i32") 269) ((equal ety "i64") 277) ((equal ety "f64") 'vcmpgtpd) (t nil)))
+       ((equal opstr "v.min") (if (equal ety "i64") 'vpminsq nil))
+       ((equal opstr "v.max") (if (equal ety "i64") 'vpmaxsq nil))
        ((equal opstr "v.or") 174)
        ((equal opstr "v.and") 250)
        ((equal opstr "v.xor") (if (xa-be-x64-v-float-p ety) nil 113))
        (t nil)))
     ((fx= tb 16) (xa-be-x64-v-binop-opc-16 opstr ety))
     (t nil)))
+
+;; Register-resident 32-byte `(vec i64 4)` `v.min`/`v.max` via `vpcmpgtq` (277) + `vpblendvb` (278).
+;; Reuses `dx` as compare mask when distinct from `ax`/`bx`, else picks an allocator-approved temp with 32B save/restore
+;; when live/nonvolatile (preserving Win64 callee-saved `xmm6..xmm15` and leaf volatile-only candidates).
+(def- xa-be-x64-v-fast-i64-minmax (min-p dx ax bx fr st)
+  (let ((ca (if min-p bx ax)) (cb (if min-p ax bx)))
+    (if (and (not (fx= dx ax)) (not (fx= dx bx)))
+      (->> st (xa-be-x64-emit (list 277 dx ca cb)) (xa-be-x64-emit (list 278 dx bx ax dx)))
+      (let* ((t0 (xa-be-x64-pick-xmm-temp fr (list dx ax bx)))
+             (f0 (xa-be-x64-xmm-free-p fr t0))
+             (tmp3 (xa-be-x64-fr-tmp3 fr))
+             (s0 (if f0 st (xa-be-x64-emit (list 128 5 tmp3 t0) st)))
+             (s1 (->> s0 (xa-be-x64-emit (list 277 t0 ca cb)) (xa-be-x64-emit (list 278 dx bx ax t0)))))
+        (if f0 s1 (xa-be-x64-emit (list 127 t0 5 tmp3) s1))))))
 
 ;; Register-resident vector binop: 32-byte forms are 3-operand VEX; 16-byte forms are 2-address SSE, computing
 ;; `a op b` in place when dst = a, after a register copy when dst is distinct, and commuted for integer lanes or the
@@ -1933,6 +1949,8 @@
          ((eq opc 'vcmpeqpd) (xa-be-x64-emit (list 270 dx ax bx 0) st))
          ;; Ordered a > b emitted as swapped vcmpltpd dx, bx, ax (imm=1 LT_OS).
          ((eq opc 'vcmpgtpd) (xa-be-x64-emit (list 270 dx bx ax 1) st))
+         ((eq opc 'vpmaxsq) (xa-be-x64-v-fast-i64-minmax nil dx ax bx fr st))
+         ((eq opc 'vpminsq) (xa-be-x64-v-fast-i64-minmax t dx ax bx fr st))
          (t (xa-be-x64-emit (list opc dx ax bx) st))))
       ((fx= dx ax) (xa-be-x64-emit (list opc dx bx) st))
       ((not (fx= dx bx)) (->> st (xa-be-x64-emit (list 152 dx ax)) (xa-be-x64-emit (list opc dx bx))))

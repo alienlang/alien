@@ -821,7 +821,7 @@ fun xaAirLR1wBlks(blocks: Any?, b: Any?, nb: Any?, tm: Any?, acc: Any?, chg: Any
     }
 }
 
-// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
+// Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `(l.sar _ 3)`.
 private fun xaAirLR1wNeedInsts(insts: Any?, i: Long, n: Long, mask: Long): Long {
     if (i >= n || mask == 7L) {
         return mask
@@ -829,16 +829,23 @@ private fun xaAirLR1wNeedInsts(insts: Any?, i: Long, n: Long, mask: Long): Long 
         val ins = insts[i.toInt()]
         val o0 = if (vecp(ins)) ins[2] else xaAirInstOp(ins)
         val op = if (stringp(o0)) o0 else o0.toString()
+        val c0 = if (op.size >= 5L) charCodeAt(op, 0L) else 0L
+        val c2 = if (c0 == 108L) charCodeAt(op, 2L) else 0L
         val m1 = run {
             when {
-                (op == "l.mul" || op == "l.mul.ovf") -> {
+                (c2 == 109L && (op == "l.mul" || op == "l.mul.ovf")) -> {
                     mask or 1L
                 }
-                op == "l.fix.word" -> {
+                (c2 == 102L && op == "l.fix.word") -> {
                     mask or 2L
                 }
-                op == "l.sar" -> {
-                    mask or 4L
+                (c2 == 115L && op == "l.sar" && (mask and 4L) == 0L) -> {
+                    val `as` = xaAirInstArgs(ins)
+                    if (pairp(`as`) && pairp(`as`.second) && nth(1L, `as`) == listOf("imm-i", 3L)) {
+                        mask or 4L
+                    } else {
+                        mask
+                    }
                 }
                 else -> {
                     mask
@@ -868,21 +875,28 @@ private fun xaAirLR1wNeedsMask(blocks: Any?, b: Long, nb: Long, mask: Long): Lon
 // shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
 // Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
 fun xaAirLR1wFn(fn: Any?): Any? {
+    return xaAirLR1wFnEx(fn, null)
+}
+
+// Extended R1W legalization (`rt0-p = t` enables runtime-checked `tag0` facts from `(w & 7) == 0` branches on x86-64).
+fun xaAirLR1wFnEx(fn: Any?, rt0P: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = xaAirVNblks(blocks)
     val mask = if (nb == 0L) 0L else xaAirLR1wNeedsMask(blocks, 0L, nb, 0L)
     if (!((mask and 3L) == 3L) && !((mask and 5L) == 5L)) {
         return fn
     } else {
-        val fxIn = xaAirLR1wFxRun(blocks, nb, xaAirFnBlkidx(fn))
-        val smBs = if ((mask and 4L) == 0L) null else xaAirLR1wSarmulRun(blocks, nb, fxIn, xaAirFnBlkidx(fn))
+        val needSm = !((mask and 4L) == 0L)
+        val smR = if (!(needSm != null)) null else xaAirLR1wSarmulRun(blocks, nb, xaAirFnBlkidx(fn))
+        val smBs = if (pairp(smR)) smR.first else null
+        val smFx = if (pairp(smR)) smR.second else null
         val fn1 = if (smBs == null) fn else xaAirOptRebuildFnBi(fn, smBs, xaAirFnBlkidx(fn))
         val bs1 = xaAirFnBlocks(fn1)
-        val fxIn1 = if (smBs == null || !((mask and 3L) == 3L)) fxIn else xaAirLR1wFxRun(bs1, nb, xaAirFnBlkidx(fn1))
         val tm = run {
             if (!((mask and 3L) == 3L)) {
                 emptyMap()
             } else {
+                val fxIn1 = if (!(rt0P != null) && smBs == null && smFx != null) smFx else xaAirLR1wFxRunEx(bs1, nb, xaAirFnBlkidx(fn1), rt0P)
                 val preds0: Map<Any?, Any?> = (emptyMap() + (xaAirBlkName(bs1[0]) to Pair(1L, -1L))) // !unique
                 val preds = xaAirLR1wPreds(bs1, 0L, nb, preds0)
                 xaAirLR1wTaintFix(bs1, nb, fn1, preds, emptyMap(), fxIn1)
@@ -1813,10 +1827,23 @@ fun xaAirH2lBuildDataKinds(data: Any?, acc: Any?): Any? {
                             val u64 = nv % java.math.BigInteger("18446744073709551616")
                             val i64v = if (u64 >= java.math.BigInteger("9223372036854775808")) u64 - java.math.BigInteger("18446744073709551616") else u64
                             val acc2 = xaSbPut("\$i:" + nth(0L, d), i64v, acc1)
+                            val acc3 = run {
+                                when {
+                                    nv < -1152921504606846976L -> {
+                                        xaSbPut("\$has-bs", true, xaSbPut("\$bs:" + nth(0L, d), -1L, acc2))
+                                    }
+                                    nv > 1152921504606846975L -> {
+                                        xaSbPut("\$has-bs", true, xaSbPut("\$bs:" + nth(0L, d), 1L, acc2))
+                                    }
+                                    else -> {
+                                        acc2
+                                    }
+                                }
+                            }
                             if (nv >= 0L && nv < java.math.BigInteger("18446744073709551616")) {
-                                xaSbPut("\$u:" + nth(0L, d), true, acc2)
+                                xaSbPut("\$u:" + nth(0L, d), true, acc3)
                             } else {
-                                acc2
+                                acc3
                             }
                         }
                         else -> {
@@ -3338,63 +3365,6 @@ fun xaAirH2lEmitGenArith(info: Any?, aOp: Any?, bOp: Any?, dst: Any?, aFix: Any?
             null,
             xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(svr.first), src), svr.second)
         )
-    }
-}
-
-// Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
-fun xaAirH2lEmitGenCmp(info: Any?, aOp: Any?, bOp: Any?, dst: Any?, aFix: Any?, bFix: Any?, aConst: Any?, bConst: Any?, st: Any?): Any? {
-    if (xaAirH2lStSzP(st) != null &&
-        !(xaAirH2lStSzWasmP(st) != null) &&
-        !(aFix != null && bFix != null)) {
-        return xaAirH2lEmitGenCmpRt(nth(1L, info), aOp, bOp, dst, st)
-    } else {
-        val lcmp = nth(0L, info)
-        val rtLbl = nth(1L, info)
-        val src = xaAirH2lStSrc(st)
-        val ar = xaAirH2lFxUnbox(aOp, aConst, st)
-        val waOp = ar.first
-        val br = xaAirH2lFxUnbox(bOp, bConst, ar.second)
-        val wbOp = br.first
-        val cr = xaAirH2lFxTagCond(waOp, wbOp, aFix, bFix, br.second)
-        val okV = cr.first
-        val st1 = cr.second
-        if (okV == null) {
-            return xaAirH2lEmitDst(dst, "b1", lcmp, listOf(waOp, wbOp), null, st1)
-        } else {
-            val brf = xaAirH2lFreshBlk(st1)
-            val fblk = brf.first
-            val brs = xaAirH2lFreshBlk(brf.second)
-            val sblk = brs.first
-            val brj = xaAirH2lFreshBlk(brs.second)
-            val jblk = brj.first
-            val st3 = xaAirH2lOpenBlk(
-                fblk,
-                null,
-                null,
-                xaAirH2lCloseBlk(xaAirH2lBrTerm(okV, fblk, null, sblk, null, src), brj.second)
-            )
-            val fcr = xaAirH2lEmitFresh("b1", lcmp, listOf(waOp, wbOp), st3)
-            val st5 = xaAirH2lOpenBlk(
-                sblk,
-                null,
-                listOf("cold"),
-                xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(fcr.first), src), fcr.second)
-            )
-            val srr = xaAirH2lEmitFresh("val", "call.rt", listOf(listOf("imm-sym", rtLbl), aOp, bOp), st5)
-            val swr = xaAirH2lEmitFresh("i64", "l.val.bits", listOf(listOf("var", srr.first)), srr.second)
-            val scr = xaAirH2lEmitFresh(
-                "b1",
-                "l.ne",
-                listOf(listOf("var", swr.first), listOf("imm-i", 7L)),
-                swr.second
-            )
-            return xaAirH2lOpenBlk(
-                jblk,
-                listOf(listOf(dst, "b1", null)),
-                null,
-                xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, listOf(scr.first), src), scr.second)
-            )
-        }
     }
 }
 

@@ -465,7 +465,7 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                             rtName == "rt_ffi_crc32c") -> {
                             return 2L
                         }
-                        (rtName == "rt_b_map_fold" || rtName == "rt_ryu_format") -> {
+                        (rtName == "rt_b_map_fold" || rtName == "rt_ryu_format" || rtName == "rt_ffi_crc32") -> {
                             return 3L
                         }
                         else -> {

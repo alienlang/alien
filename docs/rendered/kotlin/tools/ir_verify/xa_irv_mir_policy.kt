@@ -686,6 +686,7 @@ private fun xavAmirRtFfiAllowP(lbl: String): Boolean {
                     lbl == "rt_ffi_cleanup_unwind" ||
                     lbl == "rt_ffi_clear_last_err" ||
                     lbl == "rt_ffi_copy_at" ||
+                    lbl == "rt_ffi_crc32" ||
                     lbl == "rt_ffi_crc32c" ||
                     lbl == "rt_ffi_cstr_to_val")
             }
@@ -2039,6 +2040,9 @@ private fun xavAmirRtArityFfi(nm: String): Long {
                     }
                     (nm == "rt_ffi_cleanup_unwind" || nm == "rt_ffi_cstr_to_val") -> {
                         return 1L
+                    }
+                    nm == "rt_ffi_crc32" -> {
+                        return 3L
                     }
                     nm == "rt_ffi_crc32c" -> {
                         return 2L

@@ -1137,6 +1137,16 @@ function xavAmirCheckAvx2Lane(ins: unknown, fnName: string, idx: bigint, op: big
     } else {
       return (fnName + "@" + al_str(idx) + ": invalid vpblendd operand in op 276");
     }
+  } else if ((op === 278n)) {
+    if (((alen === 5n) &&
+      al_truthy(xavRegOkP(xavI1(ins))) &&
+      al_truthy(xavRegOkP(xavI2(ins))) &&
+      al_truthy(xavRegOkP(xavI3(ins))) &&
+      al_truthy(xavRegOkP(xavI4(ins))))) {
+      return null;
+    } else {
+      return (fnName + "@" + al_str(idx) + ": invalid vpblendvb operand in op 278");
+    }
   } else if (((alen === 4n) &&
     al_truthy(xavRegOkP(xavI1(ins))) &&
     al_truthy(xavRegOkP(xavI2(ins))) &&
@@ -1163,12 +1173,12 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 276n) ||
+      (op > 278n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..276: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..278: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1268,6 +1278,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 268n:
         case 269n:
         case 273n:
+        case 277n:
         {
           if (((alen === 4n) &&
             al_truthy(xavRegOkP(xavI1(ins))) &&
@@ -1516,6 +1527,7 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
         case 258n:
         case 270n:
         case 276n:
+        case 278n:
         {
           return xavAmirCheckAvx2Lane(ins, fnName, idx, op, alen);
         }
@@ -1815,8 +1827,8 @@ export function xavAmirCheckBoundsLoop<V>(insts: readonly unknown[], idx: bigint
 }
 
 /**
- * True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
- * SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
+ * True when `insts` contains any FMA3/AVX2 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`, `277`, `278`),
+ * F16C (`225`, `226`), SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
  */
 // local
 function xavAmirHasFpxOpP(insts: readonly unknown[]): boolean {
@@ -1844,7 +1856,13 @@ function xavAmirHasFpxOpP(insts: readonly unknown[]): boolean {
                       al_bool((op === 225n)) ||
                       (
                         al_bool((op === 226n)) ||
-                        (al_bool((op === 262n)) || (al_bool((op === 264n)) || al_bool((op === 265n))))
+                        (
+                          al_bool((op === 262n)) ||
+                          (
+                            al_bool((op === 264n)) ||
+                            (al_bool((op === 265n)) || (al_bool((op === 277n)) || al_bool((op === 278n))))
+                          )
+                        )
                       )
                     )
                   )
@@ -1953,6 +1971,8 @@ function xavFpxKeepFlagsP(op: bigint): boolean {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return true;
     }
@@ -2054,6 +2074,8 @@ function xavFpxKeepSmP(op: bigint): boolean {
     case 274n:
     case 275n:
     case 276n:
+    case 277n:
+    case 278n:
     {
       return true;
     }
@@ -2277,8 +2299,8 @@ function xavAmirFpxWl(wl: readonly unknown[], iv: readonly unknown[], n: bigint,
 }
 
 /**
- * Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
- * and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
+ * Scan `iv[i..n)` verifying that every FMA3/AVX2 (`110/125/161/162/175/176/215/216/277/278`), F16C (`225/226`),
+ * SSE4.1 (`262`), and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
  */
 // local
 function xavAmirFpxCheckSites(iv: readonly unknown[], states: readonly unknown[], i: bigint, n: bigint, fnName: string): string | null {
@@ -2293,7 +2315,9 @@ function xavAmirFpxCheckSites(iv: readonly unknown[], states: readonly unknown[]
       (op === 175n) ||
       (op === 176n) ||
       (op === 215n) ||
-      (op === 216n)) ? 1n : (((op === 225n) || (op === 226n)) ? 2n : ((op === 262n) ? 4n : (((op === 264n) || (op === 265n)) ? 8n : 0n))));
+      (op === 216n) ||
+      (op === 277n) ||
+      (op === 278n)) ? 1n : (((op === 225n) || (op === 226n)) ? 2n : ((op === 262n) ? 4n : (((op === 264n) || (op === 265n)) ? 8n : 0n))));
     if ((need === 0n)) {
       return xavAmirFpxCheckSites(iv, states, al_wrap((i + 1n)), n, fnName);
     } else {
@@ -3379,7 +3403,7 @@ function xavAmirNhrScanInsts(insts: readonly unknown[], idx: bigint, blkStart: b
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 276n) ||
+      (op > 278n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||

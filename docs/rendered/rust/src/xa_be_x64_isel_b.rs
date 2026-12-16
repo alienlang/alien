@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2847,8 +2847,22 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
                 268
             } else if (ety == "i32") {
                 269
+            } else if (ety == "i64") {
+                277
             } else if (ety == "f64") {
                 sym("vcmpgtpd")
+            } else {
+                None
+            }
+        } else if (opstr == "v.min") {
+            if (ety == "i64") {
+                sym("vpminsq")
+            } else {
+                None
+            }
+        } else if (opstr == "v.max") {
+            if (ety == "i64") {
+                sym("vpmaxsq")
             } else {
                 None
             }
@@ -2869,6 +2883,35 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
         xa_be_x64_v_binop_opc_16(opstr, ety)
     } else {
         None
+    }
+}
+
+/// Register-resident 32-byte `(vec i64 4)` `v.min`/`v.max` via `vpcmpgtq` (277) + `vpblendvb` (278).
+/// Reuses `dx` as compare mask when distinct from `ax`/`bx`, else picks an allocator-approved temp with 32B save/restore
+/// when live/nonvolatile (preserving Win64 callee-saved `xmm6..xmm15` and leaf volatile-only candidates).
+// local
+fn xa_be_x64_v_fast_i64_minmax(min_p: Val, dx: Val, ax: Val, bx: Val, fr: Val, st: Val) -> Val {
+    let ca = (if al_truthy(&(min_p)) { bx } else { ax });
+    let cb = (if al_truthy(&(min_p)) { ax } else { bx });
+    if ((!(dx == ax)) && (!(dx == bx))) {
+        let __th_1 = st;
+        let __th_2 = xa_be_x64_emit(vec![277, dx, ca, cb], __th_1);
+        xa_be_x64_emit(vec![278, dx, bx, ax, dx], __th_2)
+    } else {
+        let t0 = xa_be_x64_pick_xmm_temp(fr, vec![dx, ax, bx]);
+        let f0 = xa_be_x64_xmm_free_p(fr, t0);
+        let tmp3 = xa_be_x64_fr_tmp3(fr);
+        let s0 = (if al_truthy(&(f0)) { st } else { xa_be_x64_emit(vec![128, 5, tmp3, t0], st) });
+        let s1 = {
+            let __th_1 = s0;
+            let __th_2 = xa_be_x64_emit(vec![277, t0, ca, cb], __th_1);
+            xa_be_x64_emit(vec![278, dx, bx, ax, t0], __th_2)
+        };
+        if al_truthy(&(f0)) {
+            s1
+        } else {
+            xa_be_x64_emit(vec![127, t0, 5, tmp3], s1)
+        }
     }
 }
 
@@ -2900,6 +2943,10 @@ pub fn xa_be_x64_v_fast_binop(opstr: Val, args: Val, d0_xloc: Val, d0_ty: Val, v
             xa_be_x64_emit(vec![270, dx, ax, bx, 0], st)
         } else if al_eq(opc, sym("vcmpgtpd")) {
             xa_be_x64_emit(vec![270, dx, bx, ax, 1], st)
+        } else if al_eq(opc, sym("vpmaxsq")) {
+            xa_be_x64_v_fast_i64_minmax(None, dx, ax, bx, fr, st)
+        } else if al_eq(opc, sym("vpminsq")) {
+            xa_be_x64_v_fast_i64_minmax(true, dx, ax, bx, fr, st)
         } else {
             xa_be_x64_emit(vec![opc, dx, ax, bx], st)
         }

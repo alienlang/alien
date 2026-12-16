@@ -645,6 +645,16 @@ private func xavAmirCheckAvx2Lane(_ ins: Any?, _ fnName: String, _ idx: Int64, _
         } else {
             return fnName + "@" + String(idx) + ": invalid vpblendd operand in op 276"
         }
+    } else if op == 278 {
+        if (alen == 5 &&
+            xavRegOkP(xavI1(ins)) != nil &&
+            xavRegOkP(xavI2(ins)) != nil &&
+            xavRegOkP(xavI3(ins)) != nil &&
+            xavRegOkP(xavI4(ins)) != nil) {
+            return nil
+        } else {
+            return fnName + "@" + String(idx) + ": invalid vpblendvb operand in op 278"
+        }
     } else if (alen == 4 &&
         xavRegOkP(xavI1(ins)) != nil &&
         xavRegOkP(xavI2(ins)) != nil &&
@@ -667,8 +677,8 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
     } else {
         let op = ins.0
         let alen = xavListLen(ins)
-        if (!numberp(op) || op < 0 || op > 276 || op == 146 || op == 147 || op == 149 || op == 182) {
-            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..276: " + String(op)
+        if (!numberp(op) || op < 0 || op > 278 || op == 146 || op == 147 || op == 149 || op == 182) {
+            return fnName + "@" + String(idx) + ": MIR opcode out of range 0..278: " + String(op)
         } else {
             switch op {
             case 0, 5, 6, 7, 8, 9, 15, 16, 17, 47, 180:
@@ -706,7 +716,7 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
                 return xavCheckFpxInst(ins, fnName, idx, op, alen)
             case 217, 218, 219, 220, 221, 222, 223, 224:
                 return xavCheckFpxInst(ins, fnName, idx, op, alen)
-            case 172, 174, 175, 176, 212, 213, 249, 250, 251, 252, 264, 268, 269, 273:
+            case 172, 174, 175, 176, 212, 213, 249, 250, 251, 252, 264, 268, 269, 273, 277:
                 if (alen == 4 &&
                     xavRegOkP(xavI1(ins)) != nil &&
                     xavRegOkP(xavI2(ins)) != nil &&
@@ -868,7 +878,7 @@ func xavAmirCheckInstBounds<V>(_ ins: Any?, _ fnName: String, _ idx: Int64, _ lo
                 } else {
                     return fnName + "@" + String(idx) + ": invalid SSE/SSSE3 xxi imm8 operand in op " + String(op)
                 }
-            case 257, 258, 270, 276:
+            case 257, 258, 270, 276, 278:
                 return xavAmirCheckAvx2Lane(ins, fnName, idx, op, alen)
             case 161, 162:
                 if (alen == 4 &&
@@ -1104,8 +1114,8 @@ func xavAmirCheckBoundsLoop<V>(_ insts: [Any], _ idx: Int64, _ fnName: String, _
     }
 }
 
-/// True when `insts` contains any FMA3 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`), F16C (`225`, `226`),
-/// SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
+/// True when `insts` contains any FMA3/AVX2 (`110`, `125`, `161`, `162`, `175`, `176`, `215`, `216`, `277`, `278`),
+/// F16C (`225`, `226`), SSE4.1 (`262`), or AVX-512VL+DQ (`264`, `265`) opcode requiring CPU feature guard proof.
 private func xavAmirHasFpxOpP(_ insts: [Any]) -> Bool {
     if insts == nil {
         return nil
@@ -1123,7 +1133,9 @@ private func xavAmirHasFpxOpP(_ insts: [Any]) -> Bool {
             op == 226 ||
             op == 262 ||
             op == 264 ||
-            op == 265)
+            op == 265 ||
+            op == 277 ||
+            op == 278)
     }()) {
         return true
     } else {
@@ -1199,7 +1211,7 @@ private func xavFpxSmKill(_ sm: [AnyHashable: Any], _ ks: [Any], _ wdisp: Int64,
 /// True when MIR opcode `op` never modifies EFLAGS on x86-64.
 private func xavFpxKeepFlagsP(_ op: Int64) -> Bool {
     switch op {
-    case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142, 259, 273, 274, 275, 276:
+    case 0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19, 79, 80, 142, 259, 273, 274, 275, 276, 277, 278:
         return true
     default:
         return nil
@@ -1209,7 +1221,7 @@ private func xavFpxKeepFlagsP(_ op: Int64) -> Bool {
 /// True when MIR opcode `op` writes no stack memory (safe to preserve `[rbp+disp]` spill-slot facts).
 private func xavFpxKeepSmP(_ op: Int64) -> Bool {
     switch op {
-    case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 262, 263, 264, 265, 266, 268, 269, 270, 271, 272, 273, 274, 275, 276:
+    case 0, 1, 2, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 76, 79, 80, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 140, 141, 163, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 249, 250, 251, 252, 253, 254, 255, 256, 257, 258, 259, 260, 262, 263, 264, 265, 266, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278:
         return true
     default:
         return nil
@@ -1414,8 +1426,8 @@ private func xavAmirFpxWl(_ wl: [Any], _ iv: [Any], _ n: Int64, _ l2i: [AnyHasha
     }
 }
 
-/// Scan `iv[i..n)` verifying that every FMA3 (`110/125/161/162/175/176/215/216`), F16C (`225/226`), SSE4.1 (`262`),
-/// and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
+/// Scan `iv[i..n)` verifying that every FMA3/AVX2 (`110/125/161/162/175/176/215/216/277/278`), F16C (`225/226`),
+/// SSE4.1 (`262`), and AVX-512VL+DQ (`264/265`) instruction is dominated by its flag guard.
 private func xavAmirFpxCheckSites(_ iv: [Any], _ states: [Any], _ i: Int64, _ n: Int64, _ fnName: String) -> String? {
     if i >= n {
         return nil
@@ -1429,7 +1441,9 @@ private func xavAmirFpxCheckSites(_ iv: [Any], _ states: [Any], _ i: Int64, _ n:
                 op == 175 ||
                 op == 176 ||
                 op == 215 ||
-                op == 216) {
+                op == 216 ||
+                op == 277 ||
+                op == 278) {
                 return 1
             } else if (op == 225 || op == 226) {
                 return 2
@@ -2206,7 +2220,7 @@ private func xavAmirNhrScanInsts(_ insts: [Any], _ idx: Int64, _ blkStart: Int64
         let ins = insts.0
         let op = ins.0
         let nextBs = ((numberp(op) && (op == 0 || op == 5 || op == 6 || op == 7 || op == 8 || op == 21 || op == 60)) ? idx + 1 : blkStart)
-        if (!numberp(op) || op < 0 || op > 276 || op == 146 || op == 147 || op == 149 || op == 182) {
+        if (!numberp(op) || op < 0 || op > 278 || op == 146 || op == 147 || op == 149 || op == 182) {
             return (nil, 0)
         } else {
             let (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)

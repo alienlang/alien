@@ -3890,13 +3890,16 @@ func xaBeA64FnLayoutLoopExt(forms any, pos any, vbase any, pending any, ltbl any
 				fnVaddr,
 				gtblIn,
 			)
-		} else if (alEq(op, alSym("align8")) || alEq(op, alSym("align16")) || alEq(op, alSym("align32"))) {
+		} else if (alEq(op, alSym("align8")) ||
+			alEq(op, alSym("align16")) ||
+			alEq(op, alSym("align16-pad")) ||
+			alEq(op, alSym("align32"))) {
 			pad := xaBeA64AlignPad(
 				pos,
 				func() any {
 					if alEq(op, alSym("align32")) {
 						return 32
-					} else if alEq(op, alSym("align16")) {
+					} else if (alEq(op, alSym("align16")) || alEq(op, alSym("align16-pad"))) {
 						return 16
 					} else {
 						return 8
@@ -4029,13 +4032,16 @@ func xaBeA64FnLayoutLoop(forms any, pos any, vbase any, pending any, ltbl any, f
 				fnGtbl,
 				sdefs,
 			)
-		} else if (alEq(op, alSym("align8")) || alEq(op, alSym("align16")) || alEq(op, alSym("align32"))) {
+		} else if (alEq(op, alSym("align8")) ||
+			alEq(op, alSym("align16")) ||
+			alEq(op, alSym("align16-pad")) ||
+			alEq(op, alSym("align32"))) {
 			pad := xaBeA64AlignPad(
 				pos,
 				func() any {
 					if alEq(op, alSym("align32")) {
 						return 32
-					} else if alEq(op, alSym("align16")) {
+					} else if (alEq(op, alSym("align16")) || alEq(op, alSym("align16-pad"))) {
 						return 16
 					} else {
 						return 8
@@ -4350,13 +4356,13 @@ func xaBeA64FnEncodeLoopEnv(forms any, pos any, fenv any, acc any, rels any, wid
 		switch __xar_case_k {
 		case alSym("lbl"):
 			return xaBeA64FnEncodeLoopEnv(alTail(forms), pos, fenv, acc, rels, widx, venGtbl)
-		case alSym("align8"), alSym("align16"), alSym("align32"):
+		case alSym("align8"), alSym("align16"), alSym("align16-pad"), alSym("align32"):
 			pad := xaBeA64AlignPad(
 				pos,
 				func() any {
 					if alEq(op, alSym("align32")) {
 						return 32
-					} else if alEq(op, alSym("align16")) {
+					} else if (alEq(op, alSym("align16")) || alEq(op, alSym("align16-pad"))) {
 						return 16
 					} else {
 						return 8

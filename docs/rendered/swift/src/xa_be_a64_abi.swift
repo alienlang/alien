@@ -380,7 +380,7 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
                 rtName == "rt_equal_bool" ||
                 rtName == "rt_ffi_crc32c") {
                 return 2
-            } else if (rtName == "rt_b_map_fold" || rtName == "rt_ryu_format") {
+            } else if (rtName == "rt_b_map_fold" || rtName == "rt_ryu_format" || rtName == "rt_ffi_crc32") {
                 return 3
             } else {
                 return -1

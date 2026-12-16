@@ -2390,28 +2390,26 @@ xa_be_leaf_iv_trunc_id_p(St, Env, Cfg, Se, X) ->
     case (is_tuple(Av) andalso element(1, Av) =:= al_vec) of
         true ->
             case (Sop =:= "l.sext") of
-                true ->
-                    case (Wty =:= "i8") of
-                        true -> ((xa_be_leaf_iv_lo(Av) >= -128) andalso (xa_be_leaf_iv_hi(Av) =< 127));
-                        false -> case (Wty =:= "i16") of
-                            true -> ((xa_be_leaf_iv_lo(Av) >= -32768) andalso (xa_be_leaf_iv_hi(Av) =< 32767));
-                            false -> case (Wty =:= "i32") of
-                                true -> ((xa_be_leaf_iv_lo(Av) >= -2147483648) andalso (xa_be_leaf_iv_hi(Av) =< 2147483647));
-                                false -> nil
-                            end
-                        end
-                    end;
-                false ->
-                    case (Wty =:= "i8") of
-                        true -> (xa_be_leaf_iv_uhi(Av) =< 255);
-                        false -> case (Wty =:= "i16") of
-                            true -> (xa_be_leaf_iv_uhi(Av) =< 65535);
-                            false -> case (Wty =:= "i32") of
-                                true -> (xa_be_leaf_iv_uhi(Av) =< 4294967295);
-                                false -> nil
-                            end
+                true -> case (Wty =:= "i8") of
+                    true -> ((xa_be_leaf_iv_lo(Av) >= -128) andalso (xa_be_leaf_iv_hi(Av) =< 127));
+                    false -> case (Wty =:= "i16") of
+                        true -> ((xa_be_leaf_iv_lo(Av) >= -32768) andalso (xa_be_leaf_iv_hi(Av) =< 32767));
+                        false -> case (Wty =:= "i32") of
+                            true -> ((xa_be_leaf_iv_lo(Av) >= -2147483648) andalso (xa_be_leaf_iv_hi(Av) =< 2147483647));
+                            false -> nil
                         end
                     end
+                end;
+                false -> case (Wty =:= "i8") of
+                    true -> (xa_be_leaf_iv_uhi(Av) =< 255);
+                    false -> case (Wty =:= "i16") of
+                        true -> (xa_be_leaf_iv_uhi(Av) =< 65535);
+                        false -> case (Wty =:= "i32") of
+                            true -> (xa_be_leaf_iv_uhi(Av) =< 4294967295);
+                            false -> nil
+                        end
+                    end
+                end
             end;
         false -> nil
     end.
@@ -2533,7 +2531,7 @@ xa_be_leaf_iv_inst_eval(St, Env, Ins) ->
                                                 (Sym =:= "rt_ffi_write_leb128") orelse
                                                 (Sym =:= "rt_ffi_write_zigzag")) of
                                                 true -> xa_be_leaf_iv_sv(true, -8, 2147483648, true);
-                                                false -> case (Sym =:= "rt_ffi_crc32c") of
+                                                false -> case ((Sym =:= "rt_ffi_crc32") orelse (Sym =:= "rt_ffi_crc32c")) of
                                                     true -> xa_be_leaf_iv_sv(true, 0, 34359738360, true);
                                                     false -> case ((Sym =:= "rt_ffi_memset") orelse
                                                         (Sym =:= "rt_ffi_memcpy") orelse

@@ -1428,24 +1428,16 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(rt_name, "rt_ffi_write_u64_be"));
 }
 
-/// Shared helper: from `(sum wp wo st)` produced by `xa-air-l-emit-ffi-addr-guard`, emit base `ptr`
-/// (`(l.i64.to.ptr (l.shr wp 3))`) and signed byte offset `(l.sar wo 3)` returning `(list ptr off st)`.
+/// Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
 // local
-[[nodiscard]] AlVal xa_air_l_emit_ffi_base_off(auto wp, auto wo, auto st) {
-  const auto base = xa_air_l_emit1(
-    "ffb",
-    "i64",
-    "l.shr",
-    al_list(al_list(al_sym("var"), wp), al_list(al_sym("imm-i"), int64_t{3})),
-    st
-  );
+[[nodiscard]] AlVal xa_air_l_emit_ffi_base_off(auto base, auto wo, auto st) {
   const auto ptr = xa_air_l_emit1_attrs(
     "ffp",
     "ptr",
     "l.i64.to.ptr",
-    al_list(al_list(al_sym("var"), al_head(base))),
+    al_list(al_list(al_sym("var"), base)),
     al_list(al_list("cap", "ffi")),
-    al_tail(base)
+    st
   );
   const auto off = xa_air_l_emit1(
     "ffo",
@@ -1457,17 +1449,15 @@ inline std::string al_string_downcase(std::string s) {
   return al_list(al_head(ptr), al_head(off), al_tail(off));
 }
 
-/// Guard inline scalar FFI base pointer and offset as fixnums with `wp > 0` and non-wrapping sum; branch to
-/// `b-cold` on any edge case and leave the fast block open returning `(list sum wp wo st)`.
-[[nodiscard]] AlVal xa_air_l_emit_ffi_addr_guard(auto pv, auto offv, auto allow_zero_sum_p, auto b_cold, auto st) {
-  const auto wpr = xa_air_l_emit1("fpw", "i64", "l.val.bits", al_list(al_list(al_sym("var"), pv)), st);
-  const auto wp = al_head(wpr);
+/// Guard inline scalar FFI base pointer (already extracted as `wp` with pre-untagged `base` before `sb2`) and offset
+/// as fixnums with `wp > 0` and non-wrapping sum; returns `(list sum base wo st)`.
+[[nodiscard]] AlVal xa_air_l_emit_ffi_addr_guard(auto wp, auto base, auto offv, auto allow_zero_sum_p, auto b_cold, auto st) {
   const auto ptg = xa_air_l_emit1(
     "fpt",
     "i64",
     "l.and",
     al_list(al_list(al_sym("var"), wp), al_list(al_sym("imm-i"), int64_t{7})),
-    al_tail(wpr)
+    st
   );
   const auto pfix = xa_air_l_emit1(
     "fpf",
@@ -1573,7 +1563,7 @@ inline std::string al_string_downcase(std::string s) {
     ),
     al_tail(bfast)
   );
-  return al_list(sum, wp, wo, xa_air_l_open_blk(al_head(bfast), nullptr, nullptr, st4));
+  return al_list(sum, base, wo, xa_air_l_open_blk(al_head(bfast), nullptr, nullptr, st4));
 }
 
 /// Guard an inline FFI write value as a fixnum (and in `[0..255]` when `u8-p` is true), branching to
@@ -1670,10 +1660,10 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
 // local
-[[nodiscard]] AlVal xa_air_l_emit_ffi_i32(auto rt_name, auto pv, auto offv, auto vnames, auto b_cold, auto b_join, auto st0) {
+[[nodiscard]] AlVal xa_air_l_emit_ffi_i32(auto rt_name, auto wp, auto base, auto offv, auto vnames, auto b_cold, auto b_join, auto st0) {
   if (al_equal(rt_name, "rt_ffi_write_i32") || al_equal(rt_name, "rt_ffi_write_u32_be")) {
     const auto be_p = al_equal(rt_name, "rt_ffi_write_u32_be");
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, nullptr, b_cold, st0);
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto vr = xa_air_l_emit_ffi_val_guard(
       al_nth(int64_t{2}, vnames),
       nullptr,
@@ -1786,7 +1776,7 @@ inline std::string al_string_downcase(std::string s) {
     return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf);
   } else {
     const auto be_p = al_equal(rt_name, "rt_ffi_read_u32_be");
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, nullptr, b_cold, st0);
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto bo = xa_air_l_emit_ffi_base_off(
       al_nth(int64_t{1}, gr),
       al_nth(int64_t{2}, gr),
@@ -1856,9 +1846,9 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
 // local
-[[nodiscard]] AlVal xa_air_l_emit_ffi_u64_be(auto rt_name, auto pv, auto offv, auto vnames, auto b_cold, auto b_join, auto st0) {
+[[nodiscard]] AlVal xa_air_l_emit_ffi_u64_be(auto rt_name, auto wp, auto base, auto offv, auto vnames, auto b_cold, auto b_join, auto st0) {
   if (al_equal(rt_name, "rt_ffi_write_u64_be")) {
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, nullptr, b_cold, st0);
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto vr = xa_air_l_emit_ffi_val_guard(
       al_nth(int64_t{2}, vnames),
       nullptr,
@@ -1929,7 +1919,7 @@ inline std::string al_string_downcase(std::string s) {
     );
     return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf);
   } else {
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, nullptr, b_cold, st0);
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto bo = xa_air_l_emit_ffi_base_off(
       al_nth(int64_t{1}, gr),
       al_nth(int64_t{2}, gr),
@@ -2014,19 +2004,42 @@ inline std::string al_string_downcase(std::string s) {
   const auto bj = xa_air_l_fresh_blk("ffjn_", al_tail(bc));
   const auto b_cold = al_head(bc);
   const auto b_join = al_head(bj);
-  const auto st0 = al_if(al_equal(rt_name, "rt_ffi_ptr_add"), [&]() { return al_tail(bj); }, [&]() { return xa_air_l_emit_sb2_br(b_cold, al_tail(bj)); });
   const auto pv = al_nth(int64_t{0}, vnames);
   const auto offv = al_nth(int64_t{1}, vnames);
+  const auto ptr_add_p = al_equal(rt_name, "rt_ffi_ptr_add");
+  const auto wpr = xa_air_l_emit1(
+    "fpw",
+    "i64",
+    "l.val.bits",
+    al_list(al_list(al_sym("var"), pv)),
+    al_tail(bj)
+  );
+  const auto wp = al_head(wpr);
+  const auto bsr = [&]() -> AlVal {
+    if (al_truthy(ptr_add_p)) {
+      return al_cons(nullptr, al_tail(wpr));
+    } else {
+      return xa_air_l_emit1(
+        "ffb",
+        "i64",
+        "l.shr",
+        al_list(al_list(al_sym("var"), wp), al_list(al_sym("imm-i"), int64_t{3})),
+        al_tail(wpr)
+      );
+    }
+  }();
+  const auto base = al_head(bsr);
+  const auto st0 = al_if(al_truthy(ptr_add_p), [&]() { return al_tail(bsr); }, [&]() { return xa_air_l_emit_sb2_br(b_cold, al_tail(bsr)); });
   if (al_equal(rt_name, "rt_ffi_read_i32") ||
     al_equal(rt_name, "rt_ffi_read_u32") ||
     al_equal(rt_name, "rt_ffi_write_i32") ||
     al_equal(rt_name, "rt_ffi_read_u32_be") ||
     al_equal(rt_name, "rt_ffi_write_u32_be")) {
-    return xa_air_l_emit_ffi_i32(rt_name, pv, offv, vnames, b_cold, b_join, st0);
+    return xa_air_l_emit_ffi_i32(rt_name, wp, base, offv, vnames, b_cold, b_join, st0);
   } else if (al_equal(rt_name, "rt_ffi_read_u64_be") || al_equal(rt_name, "rt_ffi_write_u64_be")) {
-    return xa_air_l_emit_ffi_u64_be(rt_name, pv, offv, vnames, b_cold, b_join, st0);
-  } else if (al_equal(rt_name, "rt_ffi_ptr_add")) {
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, true, b_cold, st0);
+    return xa_air_l_emit_ffi_u64_be(rt_name, wp, base, offv, vnames, b_cold, b_join, st0);
+  } else if (al_truthy(ptr_add_p)) {
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, nullptr, offv, true, b_cold, st0);
     const auto fwr = xa_air_l_emit1_attrs(
       "ffx",
       "val",
@@ -2046,7 +2059,7 @@ inline std::string al_string_downcase(std::string s) {
     );
     return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf);
   } else if (al_equal(rt_name, "rt_ffi_read_i64") || al_equal(rt_name, "rt_ffi_read_i64_fx")) {
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, nullptr, b_cold, st0);
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto bo = xa_air_l_emit_ffi_base_off(
       al_nth(int64_t{1}, gr),
       al_nth(int64_t{2}, gr),
@@ -2119,7 +2132,7 @@ inline std::string al_string_downcase(std::string s) {
     );
     return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf);
   } else if (al_equal(rt_name, "rt_ffi_write_i64")) {
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, nullptr, b_cold, st0);
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto vr = xa_air_l_emit_ffi_val_guard(
       al_nth(int64_t{2}, vnames),
       nullptr,
@@ -2158,7 +2171,7 @@ inline std::string al_string_downcase(std::string s) {
     );
     return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf);
   } else if (al_equal(rt_name, "rt_ffi_read_u8")) {
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, nullptr, b_cold, st0);
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto bo = xa_air_l_emit_ffi_base_off(
       al_nth(int64_t{1}, gr),
       al_nth(int64_t{2}, gr),
@@ -2210,7 +2223,7 @@ inline std::string al_string_downcase(std::string s) {
     );
     return xa_air_l_emit_ffi_cold_join(rt_name, vnames, b_cold, b_join, stf);
   } else {
-    const auto gr = xa_air_l_emit_ffi_addr_guard(pv, offv, nullptr, b_cold, st0);
+    const auto gr = xa_air_l_emit_ffi_addr_guard(wp, base, offv, nullptr, b_cold, st0);
     const auto vr = xa_air_l_emit_ffi_val_guard(
       al_nth(int64_t{2}, vnames),
       true,
@@ -7665,16 +7678,17 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Eliminate redundant `(l.sar w 3)` + `(l.mul sr 8*c)` (inline or hoisted `_lhk_`/`_c64_`) on proven-`tag0` `w`.
-[[nodiscard]] AlVal xa_air_l_r1w_sarmul_run(auto blocks, auto nb, auto fx_in, auto blkidx) {
-  if (al_len(fx_in) == int64_t{0}) {
+[[nodiscard]] AlVal xa_air_l_r1w_sarmul_run(auto blocks, auto nb, auto blkidx) {
+  const auto sc = xa_air_l_r1w_sar3_b(blocks, int64_t{0}, nb, AlMap{}, AlMap{});
+  const auto sar3m = al_head(sc);
+  const auto cm = al_tail(sc);
+  if ((al_len(sar3m) == int64_t{0}) ||
+    (!(al_truthy(xa_air_l_r1w_has_sm_b(blocks, int64_t{0}, nb, sar3m))))) {
     return nullptr;
   } else {
-    const auto sc = xa_air_l_r1w_sar3_b(blocks, int64_t{0}, nb, AlMap{}, AlMap{});
-    const auto sar3m = al_head(sc);
-    const auto cm = al_tail(sc);
-    if ((al_len(sar3m) == int64_t{0}) ||
-      (!(al_truthy(xa_air_l_r1w_has_sm_b(blocks, int64_t{0}, nb, sar3m))))) {
-      return nullptr;
+    const auto fx_in = xa_air_l_r1w_fx_run(blocks, nb, blkidx);
+    if (al_len(fx_in) == int64_t{0}) {
+      return al_cons(nullptr, fx_in);
     } else {
       const auto rt0_in = xa_air_l_r1w_fx_run_ex(blocks, nb, blkidx, true);
       const auto nc = xa_air_l_r1w_nc_b(blocks, int64_t{0}, nb, AlMap{});
@@ -7727,11 +7741,11 @@ inline std::string al_string_downcase(std::string s) {
       }();
       const auto rw = al_nth(int64_t{1}, r);
       if (al_len(rw) == int64_t{0}) {
-        return nullptr;
+        return al_cons(nullptr, fx_in);
       } else {
         const auto dead_c = xa_air_l_r1w_sm_mrg(al_map_keys(al_nth(int64_t{2}, r)), rw);
         const auto live = xa_air_l_r1w_cnt_b(al_nth(int64_t{0}, r), int64_t{0}, nb, dead_c, AlMap{});
-        return xa_air_l_r1w_sm_fin(
+        return al_cons(xa_air_l_r1w_sm_fin(
           al_nth(int64_t{0}, r),
           int64_t{0},
           nb,
@@ -7740,7 +7754,7 @@ inline std::string al_string_downcase(std::string s) {
           ok_cm,
           cm,
           nullptr
-        );
+        ), fx_in);
       }
     }
   }

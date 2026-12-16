@@ -2686,7 +2686,14 @@ function xaAirRtW1fPart02(): unknown {
       [[sym("envp"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard"), sym("noinline"), sym("x64-hw-leaf"), sym("a64-media-hw")],
+      [
+        sym("attrs"),
+        sym("noguard"),
+        sym("no-tc"),
+        sym("noinline"),
+        sym("x64-hw-leaf"),
+        sym("a64-media-hw")
+      ],
       [sym("ret"), 1n]
     ],
     [
@@ -2700,7 +2707,14 @@ function xaAirRtW1fPart02(): unknown {
       ],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard"), sym("noinline"), sym("x64-hw-leaf"), sym("a64-media-hw")],
+      [
+        sym("attrs"),
+        sym("noguard"),
+        sym("no-tc"),
+        sym("noinline"),
+        sym("x64-hw-leaf"),
+        sym("a64-media-hw")
+      ],
       [sym("ret"), 0n]
     ],
     [
@@ -2730,7 +2744,7 @@ function xaAirRtW1fPart03(): unknown {
       null,
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("impl"),
         [sym("wasm32"), [sym("ret"), [sym("call"), "rt_media_hw_probe", 0n]]],
@@ -2975,7 +2989,7 @@ function xaAirRtW1fPart03(): unknown {
       [[sym("seed"), sym("i64")], [sym("base"), sym("i64")], [sym("len"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("impl"),
         [
@@ -3210,7 +3224,7 @@ function xaAirRtW1fPart03(): unknown {
       ],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard"), sym("noinline")],
+      [sym("attrs"), sym("noguard"), sym("no-tc"), sym("noinline")],
       [
         sym("if"),
         [sym("=="), sym("f"), 0n],
@@ -3261,7 +3275,7 @@ function xaAirRtW1fPart03(): unknown {
       [[sym("seed"), sym("i64")], [sym("base"), sym("i64")], [sym("len"), sym("i64")]],
       sym("->"),
       [sym("i64")],
-      [sym("attrs"), sym("noguard")],
+      [sym("attrs"), sym("noguard"), sym("no-tc")],
       [
         sym("impl"),
         [sym("wasm32"), [sym("tailcall"), "rt_crc32_ieee_sw", sym("seed"), sym("base"), sym("len")]],
@@ -4245,19 +4259,35 @@ function xaAirRtW1fPart05(): unknown {
                     sym("v2"),
                     [sym("vec"), sym("i8"), 16n],
                     [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 16n]
-                  ],
-                  [
-                    sym("v3"),
-                    [sym("vec"), sym("i8"), 16n],
-                    [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), [sym("-"), sym("n"), 32n]]
                   ]
                 ],
+                [
+                  sym("if"),
+                  [sym("u>"), sym("n"), 48n],
+                  [
+                    sym("let"),
+                    [
+                      [
+                        sym("v3"),
+                        [sym("vec"), sym("i8"), 16n],
+                        [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("sp"), 32n]
+                      ]
+                    ],
+                    [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), [sym("-"), sym("n"), 16n], sym("v1")],
+                    [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), 32n, sym("v3")],
+                    [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), 16n, sym("v2")],
+                    [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), 0n, sym("v0")],
+                    [sym("ret"), sym("dst")]
+                  ]
+                ],
+                [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), [sym("-"), sym("n"), 16n], sym("v1")],
                 [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), 16n, sym("v2")],
-                [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), [sym("-"), sym("n"), 32n], sym("v3")]
+                [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), 0n, sym("v0")],
+                [sym("ret"), sym("dst")]
               ]
             ],
-            [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), 0n, sym("v0")],
             [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), [sym("-"), sym("n"), 16n], sym("v1")],
+            [sym("vstore"), [sym("vec"), sym("i8"), 16n], sym("dp"), 0n, sym("v0")],
             [sym("ret"), sym("dst")]
           ]
         ],

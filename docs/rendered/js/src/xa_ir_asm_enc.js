@@ -506,6 +506,7 @@ function xaInstSize(ins, pos) {
     case 274n:
     case 275n:
     case 276n:
+    case 278n:
     {
       return 6n;
     }
@@ -623,6 +624,7 @@ function xaInstSize(ins, pos) {
     case 271n:
     case 272n:
     case 273n:
+    case 277n:
     {
       return 5n;
     }
@@ -2083,7 +2085,7 @@ function xaEncInstRaw(ins, vaddr, lbls, acc) {
   } else if ((((op >= 249n) && (op <= 260n)) ||
     (op === 264n) ||
     (op === 265n) ||
-    ((op >= 268n) && (op <= 276n)))) {
+    ((op >= 268n) && (op <= 278n)))) {
     return xaEncAvx2IntRaw(op, ins, acc);
   } else {
     return xaEncInstRawHigh(ins, vaddr, lbls, acc);
@@ -2100,7 +2102,7 @@ function xaChkU1(n, what) {
   }
 }
 
-/** Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276. */
+/** Encode first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278. */
 function xaEncAvx2IntRaw(op, ins, acc) {
   const d = xaChkReg16(nth(1n, ins), "avx2-int");
   const s = xaChkReg16(nth(2n, ins), "avx2-int");
@@ -2287,6 +2289,26 @@ function xaEncAvx2IntRaw(op, ins, acc) {
         acc
       );
     }
+    case 277n:
+    {
+      return xaEncVexYyyPpRaw(2n, 1n, 0n, 55n, d, s, xaChkReg16(nth(3n, ins), "vpcmpgtq"), acc);
+    }
+    case 278n:
+    {
+      const s2 = xaChkReg16(nth(3n, ins), "vpblendvb");
+      const m = xaChkReg16(nth(4n, ins), "vpblendvb");
+      return cons(
+        xaPk6(
+          196n,
+          xaVexB1(xaRegHi(d), xaRegHi(s2), 3n),
+          xaVexB2Pp(0n, s, 1n, 1n),
+          76n,
+          xaModrm(3n, xaRegLo(d), xaRegLo(s2)),
+          al_wrap((m << 4n))
+        ),
+        acc
+      );
+    }
     default:
     {
       return xaX64MirUnknownErr(op);
@@ -2294,7 +2316,7 @@ function xaEncAvx2IntRaw(op, ins, acc) {
   }
 }
 
-/** Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..276 in Intel-syntax GAS. */
+/** Render first-class 256-bit AVX/AVX2/AVX-512VL+DQ & VEX.128 vmovq opcodes 249..260, 264..265, 268..278 in Intel-syntax GAS. */
 function xaGasAvx2Int(op, ins) {
   const d = xaChkReg16(nth(1n, ins), "avx2-int");
   const s = xaChkReg16(nth(2n, ins), "avx2-int");
@@ -2307,6 +2329,7 @@ function xaGasAvx2Int(op, ins) {
     case 268n:
     case 269n:
     case 273n:
+    case 277n:
     {
       return xaGasYyy(
         (() => {
@@ -2338,6 +2361,10 @@ function xaGasAvx2Int(op, ins) {
             case 273n:
             {
               return "  vpsubd ";
+            }
+            case 277n:
+            {
+              return "  vpcmpgtq ";
             }
             default:
             {
@@ -2462,6 +2489,22 @@ function xaGasAvx2Int(op, ins) {
           xaYmmName(xaChkReg16(nth(3n, ins), "vpblendd")),
           ", ",
           al_str(xaChkU8(nth(4n, ins), "vpblendd")),
+          "\n"
+        )
+      );
+    }
+    case 278n:
+    {
+      return xaCat5(
+        "  vpblendvb ",
+        xaYmmName(d),
+        ", ",
+        xaYmmName(s),
+        xaCat5(
+          ", ",
+          xaYmmName(xaChkReg16(nth(3n, ins), "vpblendvb")),
+          ", ",
+          xaYmmName(xaChkReg16(nth(4n, ins), "vpblendvb")),
           "\n"
         )
       );

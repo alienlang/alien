@@ -364,8 +364,11 @@ pub fn xa_air_opt_l_fmm_def(insts: Val, i: i64, c: Val) -> Val {
     } else {
         let ins = al_vec_ref(insts, i);
         let ds = xa_air_inst_dsts(ins);
-        if (pairp(ds) && (head(head(ds)).to_string() == c.to_string())) {
-            if (xa_air_inst_op(ins).to_string() == "l.fcmp") {
+        let d0 = (if pairp(ds) { head(head(ds)) } else { None });
+        if ((!d0.is_none()) &&
+            ((if stringp(d0) { d0 } else { d0.to_string() }) == (if stringp(c) { c } else { c.to_string() }))) {
+            let op = xa_air_inst_op(ins);
+            if ((if stringp(op) { op } else { op.to_string() }) == "l.fcmp") {
                 ins
             } else {
                 None
@@ -1048,17 +1051,16 @@ pub fn xa_air_opt_l_fmm_match(blk: Val, blocks: Val, blkidx: Val, valtbl: Val) -
     } else {
         None
     };
-    let shp = if (pairp(targs) &&
+    let insts = if (pairp(targs) &&
             (xa_list_len(targs) == 3) &&
             al_eq(xa_air_v_op_tag(nth(0, targs)), sym("var")) &&
             al_eq(xa_air_v_op_tag(nth(1, targs)), sym("blk-ref")) &&
             al_eq(xa_air_v_op_tag(nth(2, targs)), sym("blk-ref"))) {
-        xa_air_opt_l_fmm_shape(nth(1, targs), nth(2, targs), term, blocks, blkidx)
+        xa_air_blk_insts(blk)
     } else {
         None
     };
-    let insts = xa_air_blk_insts(blk);
-    let ci = if shp.is_none() {
+    let ci = if insts.is_none() {
         None
     } else {
         xa_air_opt_l_fmm_def(insts, al_wrap((insts.len() - 1)), xa_air_v_op_arg1(nth(0, targs)))
@@ -1069,9 +1071,14 @@ pub fn xa_air_opt_l_fmm_match(blk: Val, blocks: Val, blkidx: Val, valtbl: Val) -
     } else {
         xa_air_opt_l_fmm_pred(cargs)
     };
-    let tv = (if pred.is_none() { None } else { xa_air_opt_l_fmm_at(nth(3, shp), nth(5, shp)) });
-    let fv = (if pred.is_none() { None } else { xa_air_opt_l_fmm_at(nth(4, shp), nth(5, shp)) });
-    if ((!pred.is_none()) &&
+    let shp = if pred.is_none() {
+        None
+    } else {
+        xa_air_opt_l_fmm_shape(nth(1, targs), nth(2, targs), term, blocks, blkidx)
+    };
+    let tv = (if shp.is_none() { None } else { xa_air_opt_l_fmm_at(nth(3, shp), nth(5, shp)) });
+    let fv = (if shp.is_none() { None } else { xa_air_opt_l_fmm_at(nth(4, shp), nth(5, shp)) });
+    if ((!shp.is_none()) &&
         al_eq(xa_air_v_op_tag(tv), sym("var")) &&
         al_eq(xa_air_v_op_tag(fv), sym("var")) &&
         al_truthy(&(xa_air_v_type_is_p(xa_air_v_op_type(tv, valtbl), "f64"))) &&
@@ -1137,18 +1144,19 @@ pub fn xa_air_opt_l_fmm_fresh(n: i64, valtbl: Val, blkidx: Val) -> Val {
     }
 }
 
-/// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+/// Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)` (zero-alloc when unchanged).
 pub fn xa_air_opt_l_fmm_scan(blocks: Val, b: i64, nb: i64, valtbl: Val, blkidx: Val, n: i64, acc: Val, changed: Val) -> Val {
     if (b >= nb) {
-        cons(reverse(acc), changed)
+        cons((if al_truthy(&(changed)) { reverse(acc) } else { None }), changed)
     } else {
         let blk = al_vec_ref(blocks, b);
         let m = xa_air_opt_l_fmm_match(blk, blocks, blkidx, valtbl);
         if m.is_none() {
-            xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, n, cons(blk, acc), changed)
+            xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, n, (if al_truthy(&(changed)) { cons(blk, acc) } else { acc }), changed)
         } else {
             let nr = xa_air_opt_l_fmm_fresh(n, valtbl, blkidx);
-            xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, al_wrap((tail(nr) + 1)), cons(xa_air_opt_l_fmm_rewrite(blk, m, head(nr)), acc), true)
+            let pfx = (if al_truthy(&(changed)) { acc } else { xa_air_opt_ci64_blk_pfx(blocks, 0, b, None) });
+            xa_air_opt_l_fmm_scan(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, al_wrap((tail(nr) + 1)), cons(xa_air_opt_l_fmm_rewrite(blk, m, head(nr)), pfx), true)
         }
     }
 }

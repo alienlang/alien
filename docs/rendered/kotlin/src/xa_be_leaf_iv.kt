@@ -2253,35 +2253,34 @@ fun xaBeLeafIvTruncIdP(st: Any?, env: Any?, cfg: Any?, se: Any?, x: Any?): Any? 
     val av = if (wty.length > 0L) xaBeLeafIvOpvEnv(st, env, x) else null
     return (vecp(av) &&
         (run {
-            if (sop == "l.sext") {
-                when {
-                    wty == "i8" -> {
-                        (xaBeLeafIvLo(av) >= -128L && xaBeLeafIvHi(av) <= 127L)
-                    }
-                    wty == "i16" -> {
-                        (xaBeLeafIvLo(av) >= -32768L && xaBeLeafIvHi(av) <= 32767L)
-                    }
-                    wty == "i32" -> {
-                        (xaBeLeafIvLo(av) >= -2147483648L && xaBeLeafIvHi(av) <= 2147483647L)
-                    }
-                    else -> {
-                        null
+            when {
+                sop == "l.sext" -> {
+                    when {
+                        wty == "i8" -> {
+                            (xaBeLeafIvLo(av) >= -128L && xaBeLeafIvHi(av) <= 127L)
+                        }
+                        wty == "i16" -> {
+                            (xaBeLeafIvLo(av) >= -32768L && xaBeLeafIvHi(av) <= 32767L)
+                        }
+                        wty == "i32" -> {
+                            (xaBeLeafIvLo(av) >= -2147483648L && xaBeLeafIvHi(av) <= 2147483647L)
+                        }
+                        else -> {
+                            null
+                        }
                     }
                 }
-            } else {
-                when {
-                    wty == "i8" -> {
-                        xaBeLeafIvUhi(av) <= 255L
-                    }
-                    wty == "i16" -> {
-                        xaBeLeafIvUhi(av) <= 65535L
-                    }
-                    wty == "i32" -> {
-                        xaBeLeafIvUhi(av) <= 4294967295L
-                    }
-                    else -> {
-                        null
-                    }
+                wty == "i8" -> {
+                    xaBeLeafIvUhi(av) <= 255L
+                }
+                wty == "i16" -> {
+                    xaBeLeafIvUhi(av) <= 65535L
+                }
+                wty == "i32" -> {
+                    xaBeLeafIvUhi(av) <= 4294967295L
+                }
+                else -> {
+                    null
                 }
             }
         }) != null)
@@ -2382,7 +2381,7 @@ fun xaBeLeafIvInstEval(st: Any?, env: Any?, ins: Any?): Any? {
                                 sym == "rt_ffi_write_zigzag") -> {
                                 xaBeLeafIvSv(true, -8L, 2147483648L, true)
                             }
-                            sym == "rt_ffi_crc32c" -> {
+                            (sym == "rt_ffi_crc32" || sym == "rt_ffi_crc32c") -> {
                                 xaBeLeafIvSv(true, 0L, 34359738360L, true)
                             }
                             (sym == "rt_ffi_memset" ||

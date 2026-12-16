@@ -5069,6 +5069,38 @@ private fun xavPolNegBsxFpxCases(): List<Any?> {
                 )
             ),
             "xfn_fpx_n13@4: numeric SIMD opcode 265 requires proven rt_has_avx512vl_dq guard or byte-grounded CPU feature evidence"
+        ),
+        listOf(
+            "fpx-neg-unguarded-avx2-vpcmpgtq",
+            null,
+            xavPolDump(
+                "xfn_fpx_n14",
+                0L,
+                listOf(
+                    listOf(0L, "xfn_fpx_n14"),
+                    listOf(277L, 15L, 8L, 12L),
+                    listOf(105L),
+                    listOf(4L, 0L, 7L),
+                    listOf(21L)
+                )
+            ),
+            "xfn_fpx_n14@1: numeric SIMD opcode 277 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+        ),
+        listOf(
+            "fpx-neg-unguarded-avx2-vpblendvb",
+            null,
+            xavPolDump(
+                "xfn_fpx_n15",
+                0L,
+                listOf(
+                    listOf(0L, "xfn_fpx_n15"),
+                    listOf(278L, 0L, 15L, 8L, 12L),
+                    listOf(105L),
+                    listOf(4L, 0L, 7L),
+                    listOf(21L)
+                )
+            ),
+            "xfn_fpx_n15@1: numeric SIMD opcode 278 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
         )
     )
 }
@@ -5311,20 +5343,27 @@ private fun xavPolPosBsxFpxCases(): List<Any?> {
             )
         ),
         listOf(
-            "avx2-pos-i32-sub-shift-blend-273-276",
+            "avx2-pos-i32-sub-shift-blend-273-278",
             true,
             xavPolDump(
                 "xfn_avxc_p2",
                 0L,
                 listOf(
                     listOf(0L, "xfn_avxc_p2"),
+                    listOf(16L, 1L, "rt_has_avx2_fma"),
+                    listOf(28L, 1L, 1L),
+                    listOf(5L, "e", 9107L),
                     listOf(113L, 8L, 8L, 8L),
                     listOf(113L, 12L, 12L, 12L),
                     listOf(273L, 15L, 8L, 12L),
                     listOf(274L, 15L, 15L, 7L),
                     listOf(275L, 0L, 15L, 5L),
                     listOf(276L, 15L, 0L, 12L, 170L),
+                    listOf(277L, 15L, 8L, 12L),
+                    listOf(278L, 0L, 15L, 8L, 12L),
+                    listOf(278L, 15L, 8L, 8L, 15L),
                     listOf(105L),
+                    listOf(0L, 9107L),
                     listOf(4L, 0L, 7L),
                     listOf(21L)
                 )
@@ -6725,6 +6764,41 @@ private fun xavPolNegBsxNzPrespillCases(): List<Any?> {
                 listOf(listOf(0L, "xfn_avxc_n10"), listOf(276L, 0L, 1L, 2L), listOf(4L, 0L, 7L), listOf(21L))
             ),
             "xfn_avxc_n10@1: invalid vpblendd operand in op 276"
+        ),
+        listOf(
+            "avx2-neg-vpcmpgtq-badreg",
+            true,
+            xavPolDump(
+                "xfn_avxc_n11",
+                0L,
+                listOf(listOf(0L, "xfn_avxc_n11"), listOf(277L, 16L, 1L, 2L), listOf(4L, 0L, 7L), listOf(21L))
+            ),
+            "xfn_avxc_n11@1: invalid VEX yyy operand in op 277"
+        ),
+        listOf(
+            "avx2-neg-vpblendvb-badmask",
+            true,
+            xavPolDump(
+                "xfn_avxc_n12",
+                0L,
+                listOf(
+                    listOf(0L, "xfn_avxc_n12"),
+                    listOf(278L, 0L, 1L, 2L, 16L),
+                    listOf(4L, 0L, 7L),
+                    listOf(21L)
+                )
+            ),
+            "xfn_avxc_n12@1: invalid vpblendvb operand in op 278"
+        ),
+        listOf(
+            "avx2-neg-vpblendvb-arity4",
+            true,
+            xavPolDump(
+                "xfn_avxc_n13",
+                0L,
+                listOf(listOf(0L, "xfn_avxc_n13"), listOf(278L, 0L, 1L, 2L), listOf(4L, 0L, 7L), listOf(21L))
+            ),
+            "xfn_avxc_n13@1: invalid vpblendvb operand in op 278"
         )
     )
 }

@@ -4672,6 +4672,7 @@ def xa_air_opt_lv_try_loop(fn, fx, lp, iv):
     step = (8 if al_truthy(iv[2]) else 1)
     s1_p = al_bool(al_num_eq(iv[5], step))
     s2_p = al_bool(al_num_eq(iv[5], al_wrap((2 * step))))
+    s8_p = al_bool(al_num_eq(iv[5], al_wrap((8 * step))))
     hblk = al_vec_ref(fx[0], lp[0])
     closed = xa_air_opt_loop_closed_p(lp[2], lp[0], lp[1], fx[0], fx[1])
     closed_trap = (
@@ -4681,9 +4682,16 @@ def xa_air_opt_lv_try_loop(fn, fx, lp, iv):
     )
     no_map = xa_air_opt_licm_tag_p(xa_air_fn_attrs(fn), "acr-preempt")
     if (not (al_eq(iv[8], sym("add")) and
-        (al_truthy(s1_p) or al_truthy(s2_p)) and
+        (al_truthy(s1_p) or al_truthy(s2_p) or al_truthy(s8_p)) and
         al_truthy(xa_air_opt_lv_pure_blk_p(hblk)))):
         return None
+    elif al_truthy(s8_p):
+        if (al_truthy(closed_trap) and
+            al_truthy(xa_air_cap_allowed_p(xa_air_cap_bit("ffi"), xa_air_fn_caps(fn))) and
+            al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(hblk), "lv-bce-fh"))):
+            return xa_air_opt_lv_try_ffi_i64_red(fn, fx, lp, iv)
+        else:
+            return None
     elif al_truthy(s2_p):
         mm2 = (xa_air_opt_lv_match_flt_mm(lp, iv, fx) if al_truthy(closed) else None)
         if (not (mm2 is None)):

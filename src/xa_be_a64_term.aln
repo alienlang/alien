@@ -2400,7 +2400,7 @@
               (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 32767))
        errs
        (cons (cat "invalid sysreg operand at #" (str idx)) errs)))
-    ((ret nop align8 align16 align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex) errs)
+    ((ret nop align8 align16 align16-pad align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex) errs)
     ((svc hvc smc brk)
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs

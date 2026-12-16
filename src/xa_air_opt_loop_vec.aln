@@ -2524,6 +2524,7 @@
 ;; Attempts SIMD auto-vectorization on one canonical unit-stride or 2x-unrolled loop `lp`: `(new-fn . vhdr-name)` or nil.
 (def xa-air-opt-lv-try-loop (fn fx lp iv)
   (let* ((step (if (vec-ref iv 2) 8 1)) (s1-p (fx= (vec-ref iv 5) step)) (s2-p (fx= (vec-ref iv 5) (fx* 2 step)))
+         (s8-p (fx= (vec-ref iv 5) (fx* 8 step)))
          (hblk (vec-ref (vec-ref fx 0) (vec-ref lp 0)))
          (closed (xa-air-opt-loop-closed-p (vec-ref lp 2) (vec-ref lp 0) (vec-ref lp 1)
                    (vec-ref fx 0) (vec-ref fx 1)))
@@ -2531,7 +2532,12 @@
                                    (vec-ref fx 0) (vec-ref fx 1))))
          (no-map (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "acr-preempt")))
     (cond
-      ((not (and (eq (vec-ref iv 8) 'add) (or s1-p s2-p) (xa-air-opt-lv-pure-blk-p hblk))) nil)
+      ((not (and (eq (vec-ref iv 8) 'add) (or s1-p s2-p s8-p) (xa-air-opt-lv-pure-blk-p hblk))) nil)
+      (s8-p
+       (if (and closed-trap
+                (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (xa-air-fn-caps fn))
+                (xa-air-opt-licm-tag-p (xa-air-blk-attrs hblk) "lv-bce-fh"))
+         (xa-air-opt-lv-try-ffi-i64-red fn fx lp iv) nil))
       (s2-p
        (let ((mm2 (if closed (xa-air-opt-lv-match-flt-mm lp iv fx) nil)))
          (if (not (null mm2))

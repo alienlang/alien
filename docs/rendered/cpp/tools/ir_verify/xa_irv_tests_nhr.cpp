@@ -5811,6 +5811,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
       ),
       "xfn_fpx_n13@4: numeric SIMD opcode 265 requires proven rt_has_avx512vl_dq guard or byte-grounded CPU feature evidence"
     ),
+    al_list(
+      "fpx-neg-unguarded-avx2-vpcmpgtq",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n14",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n14"),
+          sexp(int64_t{277}, int64_t{15}, int64_t{8}, int64_t{12}),
+          sexp(int64_t{105}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n14@1: numeric SIMD opcode 277 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+    ),
+    al_list(
+      "fpx-neg-unguarded-avx2-vpblendvb",
+      nullptr,
+      xav_pol_dump(
+        "xfn_fpx_n15",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_fpx_n15"),
+          sexp(int64_t{278}, int64_t{0}, int64_t{15}, int64_t{8}, int64_t{12}),
+          sexp(int64_t{105}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_fpx_n15@1: numeric SIMD opcode 278 requires proven rt_has_avx2_fma guard or byte-grounded CPU feature evidence"
+    ),
   };
 }
 
@@ -6057,20 +6089,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
       )
     ),
     al_list(
-      "avx2-pos-i32-sub-shift-blend-273-276",
+      "avx2-pos-i32-sub-shift-blend-273-278",
       true,
       xav_pol_dump(
         "xfn_avxc_p2",
         int64_t{0},
         sexp(
           sexp(int64_t{0}, "xfn_avxc_p2"),
+          sexp(int64_t{16}, int64_t{1}, "rt_has_avx2_fma"),
+          sexp(int64_t{28}, int64_t{1}, int64_t{1}),
+          sexp(int64_t{5}, "e", int64_t{9107}),
           sexp(int64_t{113}, int64_t{8}, int64_t{8}, int64_t{8}),
           sexp(int64_t{113}, int64_t{12}, int64_t{12}, int64_t{12}),
           sexp(int64_t{273}, int64_t{15}, int64_t{8}, int64_t{12}),
           sexp(int64_t{274}, int64_t{15}, int64_t{15}, int64_t{7}),
           sexp(int64_t{275}, int64_t{0}, int64_t{15}, int64_t{5}),
           sexp(int64_t{276}, int64_t{15}, int64_t{0}, int64_t{12}, int64_t{170}),
+          sexp(int64_t{277}, int64_t{15}, int64_t{8}, int64_t{12}),
+          sexp(int64_t{278}, int64_t{0}, int64_t{15}, int64_t{8}, int64_t{12}),
+          sexp(int64_t{278}, int64_t{15}, int64_t{8}, int64_t{8}, int64_t{15}),
           sexp(int64_t{105}),
+          sexp(int64_t{0}, int64_t{9107}),
           sexp(int64_t{4}, int64_t{0}, int64_t{7}),
           sexp(int64_t{21})
         )
@@ -7554,6 +7593,51 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       "xfn_avxc_n10@1: invalid vpblendd operand in op 276"
+    ),
+    al_list(
+      "avx2-neg-vpcmpgtq-badreg",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_n11",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_n11"),
+          sexp(int64_t{277}, int64_t{16}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_avxc_n11@1: invalid VEX yyy operand in op 277"
+    ),
+    al_list(
+      "avx2-neg-vpblendvb-badmask",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_n12",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_n12"),
+          sexp(int64_t{278}, int64_t{0}, int64_t{1}, int64_t{2}, int64_t{16}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_avxc_n12@1: invalid vpblendvb operand in op 278"
+    ),
+    al_list(
+      "avx2-neg-vpblendvb-arity4",
+      true,
+      xav_pol_dump(
+        "xfn_avxc_n13",
+        int64_t{0},
+        sexp(
+          sexp(int64_t{0}, "xfn_avxc_n13"),
+          sexp(int64_t{278}, int64_t{0}, int64_t{1}, int64_t{2}),
+          sexp(int64_t{4}, int64_t{0}, int64_t{7}),
+          sexp(int64_t{21})
+        )
+      ),
+      "xfn_avxc_n13@1: invalid vpblendvb operand in op 278"
     ),
   };
 }

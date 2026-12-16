@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2407,7 +2407,7 @@ func xaBeA64FormSize(form any, pos any) any {
 		return 0
 	case alSym("align8"):
 		return xaBeA64AlignPad(pos, 8)
-	case alSym("align16"):
+	case alSym("align16"), alSym("align16-pad"):
 		return xaBeA64AlignPad(pos, 16)
 	case alSym("align32"):
 		return xaBeA64AlignPad(pos, 32)
@@ -2442,13 +2442,13 @@ func xaBeA64LayoutLoop(forms any, pos any, vbase any, pending any, lbls any) any
 		switch __xar_case_k {
 		case alSym("lbl"):
 			return xaBeA64LayoutLoop(alTail(forms), pos, vbase, alCons(alHead(alTail(form)), pending), lbls)
-		case alSym("align8"), alSym("align16"), alSym("align32"):
+		case alSym("align8"), alSym("align16"), alSym("align16-pad"), alSym("align32"):
 			pad := xaBeA64AlignPad(
 				pos,
 				func() any {
 					if alEq(op, alSym("align32")) {
 						return 32
-					} else if alEq(op, alSym("align16")) {
+					} else if (alEq(op, alSym("align16")) || alEq(op, alSym("align16-pad"))) {
 						return 16
 					} else {
 						return 8
@@ -2596,13 +2596,13 @@ func xaBeA64EncodeLoopEx(forms any, pos any, vbase any, lbls any, codeP any, acc
 		switch __xar_case_k {
 		case alSym("lbl"):
 			return xaBeA64EncodeLoopEx(alTail(forms), pos, vbase, lbls, codeP, acc)
-		case alSym("align8"), alSym("align16"), alSym("align32"):
+		case alSym("align8"), alSym("align16"), alSym("align16-pad"), alSym("align32"):
 			pad := xaBeA64AlignPad(
 				pos,
 				func() any {
 					if alEq(op, alSym("align32")) {
 						return 32
-					} else if alEq(op, alSym("align16")) {
+					} else if (alEq(op, alSym("align16")) || alEq(op, alSym("align16-pad"))) {
 						return 16
 					} else {
 						return 8
@@ -3106,13 +3106,13 @@ func xaBeA64ObjEncodeCodeLoop(forms any, pos any, oenv any, bytesAcc any, trelsA
 			switch __xar_case_k {
 			case alSym("lbl"):
 				return xaBeA64ObjEncodeCodeLoop(alTail(forms), pos, oenv, bytesAcc, trelsAcc, extSt)
-			case alSym("align8"), alSym("align16"), alSym("align32"):
+			case alSym("align8"), alSym("align16"), alSym("align16-pad"), alSym("align32"):
 				pad := xaBeA64AlignPad(
 					pos,
 					func() any {
 						if alEq(op, alSym("align32")) {
 							return 32
-						} else if alEq(op, alSym("align16")) {
+						} else if (alEq(op, alSym("align16")) || alEq(op, alSym("align16-pad"))) {
 							return 16
 						} else {
 							return 8
@@ -3721,6 +3721,21 @@ func xaBeA64InitProgramQs(cmod any, sq any, topFn any, fnLblMap any) any {
 	return alCons(mod2, xaAppendFast(alTail(ipr), xaBeA64QsRoutinesIr()))
 }
 
+// Collect exact `{entry_off -> pad_bytes}` provenance for dead inter-function `(align16-pad)` directives on Mach-O.
+// Zero HAMT allocation when no `(align16-pad)` emits non-zero padding.
+// local
+func xaBeA64CollectPadEnds(forms any, pos int64, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		op := alHead(f)
+		sz := xaBeA64FormSize(f, pos)
+		acc1 := func() any { if (alEq(op, alSym("align16-pad")) && (pos > 0) && (sz > 0)) { return alPut(func() any { if (acc == nil) { return map[any]any{} }; return acc }(), alWrap((pos + sz)), sz) }; return acc }()
+		return xaBeA64CollectPadEnds(alTail(forms), alWrap((pos + sz)), acc1)
+	}
+}
+
 // Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 func xaBeA64EmitObjBundle(codeForms0 any, dataForms0 any, bssSize0 any, globalDefs any, extSyms any, tgtDesc any, opts any) any {
 	dsplit := xaRtBssSplit(dataForms0, alSym("lbl"), alSym("zeros"))
@@ -3761,7 +3776,8 @@ func xaBeA64EmitObjBundle(codeForms0 any, dataForms0 any, bssSize0 any, globalDe
 	libPfx := xaBeA64ObjOpt(opts, alSym("lib-pfx"), "")
 	minos := xaBeA64ObjOpt(opts, alSym("minos"), 0)
 	sdk := xaBeA64ObjOpt(opts, alSym("sdk"), 0)
-	return xaObjMkBundle(
+	padEnds := func() any { if alTruthy(appleP) { return xaBeA64CollectPadEnds(wcode, 0, nil) }; return nil }()
+	bundle := xaObjMkBundle(
 		"aarch64",
 		os,
 		objFmt,
@@ -3778,5 +3794,6 @@ func xaBeA64EmitObjBundle(codeForms0 any, dataForms0 any, bssSize0 any, globalDe
 		resolvedGlobals,
 		allExts,
 	)
+	return xaObjSetPadEnds(bundle, padEnds)
 }
 

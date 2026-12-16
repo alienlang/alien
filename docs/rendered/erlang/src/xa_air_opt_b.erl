@@ -401,9 +401,24 @@ xa_air_opt_l_fmm_def(Insts, I, C) ->
         false ->
             Ins = al_at(Insts, I),
             Ds = xa_air_inst_dsts(Ins),
-            case ((is_list(Ds) andalso Ds =/= []) andalso (al_str(al_car(al_car(Ds))) =:= al_str(C))) of
+            D0 = case (is_list(Ds) andalso Ds =/= []) of
+                true -> al_car(al_car(Ds));
+                false -> nil
+            end,
+            case ((not (D0 =:= nil orelse D0 =:= [])) andalso
+                (case is_list(D0) of
+                    true -> D0;
+                    false -> al_str(D0)
+                end =:= case is_list(C) of
+                    true -> C;
+                    false -> al_str(C)
+                end)) of
                 true ->
-                    case (al_str(xa_air_inst_op(Ins)) =:= "l.fcmp") of
+                    Op = xa_air_inst_op(Ins),
+                    case (case is_list(Op) of
+                        true -> Op;
+                        false -> al_str(Op)
+                    end =:= "l.fcmp") of
                         true -> Ins;
                         false -> nil
                     end;
@@ -1336,16 +1351,15 @@ xa_air_opt_l_fmm_match(Blk, Blocks, Blkidx, Valtbl) ->
         true -> xa_air_term_args(Term);
         false -> nil
     end,
-    Shp = case ((is_list(Targs) andalso Targs =/= []) andalso
+    Insts = case ((is_list(Targs) andalso Targs =/= []) andalso
         (xa_list_len(Targs) =:= 3) andalso
         (xa_air_v_op_tag(al_nth(0, Targs)) =:= var) andalso
         (xa_air_v_op_tag(al_nth(1, Targs)) =:= 'blk-ref') andalso
         (xa_air_v_op_tag(al_nth(2, Targs)) =:= 'blk-ref')) of
-        true -> xa_air_opt_l_fmm_shape(al_nth(1, Targs), al_nth(2, Targs), Term, Blocks, Blkidx);
+        true -> xa_air_blk_insts(Blk);
         false -> nil
     end,
-    Insts = xa_air_blk_insts(Blk),
-    Ci = case (Shp =:= nil orelse Shp =:= []) of
+    Ci = case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
         false -> xa_air_opt_l_fmm_def(Insts, al_wrap((al_len(Insts) - 1)), xa_air_v_op_arg1(al_nth(0, Targs)))
     end,
@@ -1357,15 +1371,19 @@ xa_air_opt_l_fmm_match(Blk, Blocks, Blkidx, Valtbl) ->
         true -> nil;
         false -> xa_air_opt_l_fmm_pred(Cargs)
     end,
-    Tv = case (Pred =:= nil orelse Pred =:= []) of
+    Shp = case (Pred =:= nil orelse Pred =:= []) of
+        true -> nil;
+        false -> xa_air_opt_l_fmm_shape(al_nth(1, Targs), al_nth(2, Targs), Term, Blocks, Blkidx)
+    end,
+    Tv = case (Shp =:= nil orelse Shp =:= []) of
         true -> nil;
         false -> xa_air_opt_l_fmm_at(al_nth(3, Shp), al_nth(5, Shp))
     end,
-    Fv = case (Pred =:= nil orelse Pred =:= []) of
+    Fv = case (Shp =:= nil orelse Shp =:= []) of
         true -> nil;
         false -> xa_air_opt_l_fmm_at(al_nth(4, Shp), al_nth(5, Shp))
     end,
-    case ((not (Pred =:= nil orelse Pred =:= [])) andalso
+    case ((not (Shp =:= nil orelse Shp =:= [])) andalso
         (xa_air_v_op_tag(Tv) =:= var) andalso
         (xa_air_v_op_tag(Fv) =:= var) andalso
         al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(Tv, Valtbl), "f64")) andalso
@@ -1436,18 +1454,39 @@ xa_air_opt_l_fmm_fresh(N, Valtbl, Blkidx) ->
         false -> al_cons(Nm, N)
     end.
 
-%% Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)`.
+%% Rewrites every fusable block from index `b` on: `(blocks-in-order . changed)` (zero-alloc when unchanged).
 % -spec xa_air_opt_l_fmm_scan(any(), integer(), integer(), any(), any(), integer(), any(), any()) -> any().
 xa_air_opt_l_fmm_scan(Blocks, B, Nb, Valtbl, Blkidx, N, Acc, Changed) ->
     case (B >= Nb) of
-        true -> al_cons(lists:reverse(Acc), Changed);
+        true ->
+            al_cons(case al_truthy(Changed) of
+    true -> lists:reverse(Acc);
+    false -> nil
+end, Changed);
         false ->
             Blk = al_at(Blocks, B),
             M = xa_air_opt_l_fmm_match(Blk, Blocks, Blkidx, Valtbl),
             case (M =:= nil orelse M =:= []) of
-                true -> xa_air_opt_l_fmm_scan(Blocks, al_wrap((B + 1)), Nb, Valtbl, Blkidx, N, al_cons(Blk, Acc), Changed);
+                true ->
+                    xa_air_opt_l_fmm_scan(
+                        Blocks,
+                        al_wrap((B + 1)),
+                        Nb,
+                        Valtbl,
+                        Blkidx,
+                        N,
+                        case al_truthy(Changed) of
+                            true -> al_cons(Blk, Acc);
+                            false -> Acc
+                        end,
+                        Changed
+                    );
                 false ->
                     Nr = xa_air_opt_l_fmm_fresh(N, Valtbl, Blkidx),
+                    Pfx = case al_truthy(Changed) of
+                        true -> Acc;
+                        false -> xa_air_opt_ci64_blk_pfx(Blocks, 0, B, nil)
+                    end,
                     xa_air_opt_l_fmm_scan(
                         Blocks,
                         al_wrap((B + 1)),
@@ -1455,7 +1494,7 @@ xa_air_opt_l_fmm_scan(Blocks, B, Nb, Valtbl, Blkidx, N, Acc, Changed) ->
                         Valtbl,
                         Blkidx,
                         al_wrap((al_cdr(Nr) + 1)),
-                        al_cons(xa_air_opt_l_fmm_rewrite(Blk, M, al_car(Nr)), Acc),
+                        al_cons(xa_air_opt_l_fmm_rewrite(Blk, M, al_car(Nr)), Pfx),
                         true
                     )
             end

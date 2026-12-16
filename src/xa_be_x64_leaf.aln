@@ -628,10 +628,10 @@
       (xa-be-x64-leaf-index (cdr funcs) (cdr irs) (if (stringp lbl) (put m lbl (cons (car funcs) ir)) m)))))
 
 ;; Tail-recursively emit each export's trampoline, emitting shared cold TC/gs helpers only when at least one declined
-;; export actually references them (`used-out-p`).
+;; export actually references them (`used-out-p`). When `align-p` (`--lib -O2` only), 16B-align each export entry.
 (def xa-be-x64-emit-export-c-tramps-loop-opt (exps lib-pfx td fn-lbl-map idx out-p acc)
-  (xa-be-x64-emit-export-c-tramps-loop-opt2 exps lib-pfx td fn-lbl-map idx out-p nil acc))
-(def xa-be-x64-emit-export-c-tramps-loop-opt2 (exps lib-pfx td fn-lbl-map idx out-p used-out-p acc)
+  (xa-be-x64-emit-export-c-tramps-loop-opt2 exps lib-pfx td fn-lbl-map idx out-p nil nil acc))
+(def xa-be-x64-emit-export-c-tramps-loop-opt2 (exps lib-pfx td fn-lbl-map idx out-p used-out-p align-p acc)
   (if (null exps)
     (let ((base (xa-obj-flatten-irs-rev (reverse acc) nil)))
       (if (and out-p used-out-p)
@@ -640,20 +640,22 @@
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
            (lir (if (null idx) nil (xa-ffi-cstr-leaf-or-scalar d flbl fn-lbl-map idx td)))
-           (tir (if (null lir) (xa-be-x64-emit-export-c-tramp-lbl-td-opt d lib-pfx flbl td out-p) lir)))
-      (xa-be-x64-emit-export-c-tramps-loop-opt2 (cdr exps) lib-pfx td fn-lbl-map idx out-p t (cons tir acc)))))
+           (tir0 (if (null lir) (xa-be-x64-emit-export-c-tramp-lbl-td-opt d lib-pfx flbl td out-p) lir))
+           (tir (if (and align-p (pairp tir0) (not (equal (car tir0) '(51)))) (cons '(51) tir0) tir0)))
+      (xa-be-x64-emit-export-c-tramps-loop-opt2 (cdr exps) lib-pfx td fn-lbl-map idx out-p t align-p (cons tir acc)))))
 
-;; Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-;; qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
-;; outlined cold TC save/restore and `gs:` restore helpers across exports.
-(def xa-be-x64-emit-export-c-tramps-td-data (exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data)
+;; Emit the export-c trampolines of an x86-64 relocatable object for target td, optionally 16B-aligning each export
+;; entry under strict `--lib -O2` (`align-p`).
+(def xa-be-x64-emit-export-c-tramps-td-data-opt (exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data align-p)
   (let* ((out-p (and (pairp exps) (not (and (not (null td)) (xa-tgt-win64-abi-p td)))))
          (idx0 (if (and lib-p (xa-be-x64-leaf-target-p td)) (xa-be-x64-leaf-index funcs irs (map)) nil))
          (md (cond ((or (null idx0) (null mod-data)) nil)
                    ((and (vecp mod-data) (fx>= (vec-len mod-data) 4) (eq (vec-ref mod-data 0) 'leaf-mod-data)) mod-data)
                    (t (xa-be-leaf-mod-data-pack mod-data))))
          (idx (if (and idx0 md) (put idx0 'xa-leaf-mod-data md) idx0)))
-    (xa-be-x64-emit-export-c-tramps-loop-opt exps lib-pfx td fn-lbl-map idx out-p nil)))
+    (xa-be-x64-emit-export-c-tramps-loop-opt2 exps lib-pfx td fn-lbl-map idx out-p nil align-p nil)))
+(def xa-be-x64-emit-export-c-tramps-td-data (exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data)
+  (xa-be-x64-emit-export-c-tramps-td-data-opt exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data nil))
 (def xa-be-x64-emit-export-c-tramps-td (exps lib-pfx td fn-lbl-map lib-p funcs irs)
   (xa-be-x64-emit-export-c-tramps-td-data exps lib-pfx td fn-lbl-map lib-p funcs irs nil))
 
@@ -1016,6 +1018,7 @@
        (or (not (pairp (cdr (cdr rem)))) (fx< (xa-be-x64-ra-op-xmm (nth 2 rem) vmap loc-map) 0)
            (xa-be-x64-wide-mem-bad-p rem (cdr (cdr (cdr rem))) vmap loc-map)))
       ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.div")
+           (equal opstr "v.min") (equal opstr "v.max")
            (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.xor") (equal opstr "v.or")
            (equal opstr "v.and"))
        (or (not (pairp (cdr args))) (fx< (xa-be-x64-ra-op-xmm (nth 0 args) vmap loc-map) 0)

@@ -4834,35 +4834,64 @@ private func xaAirM4bLOpMaskInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ m: I
         return m
     } else {
         let op = String(xaAirInstOp(insts[Int(i)]))
+        let c0 = (Int64(op.count) >= 4 ? charCodeAt(op, 0) : 0)
+        let c2 = (Int64(op.count) >= 4 ? charCodeAt(op, 2) : 0)
         let bit = ({
-            if op == "l.sar" {
-                return 4
-            } else if op == "l.ult" {
-                return 8
-            } else if op == "l.loadx" {
-                return 16
-            } else if op == "l.load" {
-                return 128
-            } else if (op == "l.or" || op == "l.xor" || op == "l.trunc") {
+            if c0 == 104 {
+                if (c2 == 102 && (op == "h.f64.box" || op == "h.f64.unbox")) {
+                    return 32
+                } else {
+                    return 0
+                }
+            } else if !(c0 == 108) {
+                return 0
+            } else if c2 == 115 {
+                if op == "l.sar" {
+                    return 4
+                } else if op == "l.sdiv" {
+                    return 64
+                } else {
+                    return 0
+                }
+            } else if c2 == 117 {
+                if op == "l.ult" {
+                    return 8
+                } else if op == "l.udiv" {
+                    return 64
+                } else {
+                    return 0
+                }
+            } else if c2 == 108 {
+                if op == "l.load" {
+                    return 128
+                } else if op == "l.loadx" {
+                    return 16
+                } else {
+                    return 0
+                }
+            } else if c2 == 102 {
+                if (op == "l.fcmp" ||
+                    op == "l.fmin" ||
+                    op == "l.fmax" ||
+                    op == "l.fsub" ||
+                    op == "l.fneg" ||
+                    op == "l.fabs" ||
+                    op == "l.fadd" ||
+                    op == "l.fmul" ||
+                    op == "l.fdiv" ||
+                    op == "l.fsqrt" ||
+                    op == "l.ffloor" ||
+                    op == "l.fceil" ||
+                    op == "l.ftrunc") {
+                    return 32
+                } else {
+                    return 0
+                }
+            } else if ((c2 == 111 && op == "l.or") ||
+                (c2 == 120 && op == "l.xor") ||
+                (c2 == 116 && op == "l.trunc") ||
+                (c2 == 98 && op == "l.bswap")) {
                 return 256
-            } else if (op == "l.sdiv" || op == "l.udiv") {
-                return 64
-            } else if (op == "l.fcmp" ||
-                op == "l.fmin" ||
-                op == "l.fmax" ||
-                op == "l.fsub" ||
-                op == "l.fneg" ||
-                op == "l.fabs" ||
-                op == "l.fadd" ||
-                op == "l.fmul" ||
-                op == "l.fdiv" ||
-                op == "l.fsqrt" ||
-                op == "l.ffloor" ||
-                op == "l.fceil" ||
-                op == "l.ftrunc" ||
-                op == "h.f64.box" ||
-                op == "h.f64.unbox") {
-                return 32
             } else {
                 return 0
             }

@@ -3131,7 +3131,7 @@ func xaBeA64LeafUTryTdOptU(d any, flbl any, idx any, td any, untagP any, pu any)
 		if (u == nil) {
 			return nil
 		} else {
-			lfn := nth(0, u)
+			lfn := xaBeLeafCseFn(nth(0, u))
 			tags := nth(1, u)
 			wits := nth(2, u)
 			mdata := xaBeLeafIdxModData(idx)

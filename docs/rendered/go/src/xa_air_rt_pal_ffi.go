@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10550,7 +10550,248 @@ func xaAirRtPalFfiBeF32Routines() any {
 }
 
 // Scan routines for foreign-memory JSON parsing, copy-at, memeq, and LEB128/ZigZag codecs.
-// Raw compacted FFI scan/JSON/LEB128 tail routines.
+// Zero-copy hardware-accelerated IEEE CRC32 over foreign buffers (`ffi-crc32`, `rt_ffi_crc32_slow`, `rt_lib_ffi_crc32`).
+// local
+func xaAirRtPalFfiCrc32Routines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_ffi_crc32",
+			[]any{
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("nv"), alSym("val")},
+				[]any{alSym("sv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			alSym("__sb__"),
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("wasm32"),
+					[]any{alSym("tailcall"), "rt_ffi_crc32_slow", alSym("pv"), alSym("nv"), alSym("sv")},
+				},
+				[]any{
+					alSym("portable"),
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+							[]any{alSym("wn"), alSym("i64"), []any{alSym("val->i64"), alSym("nv")}},
+							[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("sv")}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("=="),
+									[]any{
+										alSym("and"),
+										[]any{alSym("or"), []any{alSym("or"), alSym("wp"), alSym("wn")}, alSym("ws")},
+										7,
+									},
+									0,
+								},
+								[]any{alSym(">"), alSym("wp"), 0},
+								[]any{alSym("u<="), alSym("wn"), 2147483648},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("seed"),
+										alSym("i64"),
+										[]any{alSym("and"), []any{alSym("sar"), alSym("ws"), 3}, 4294967295},
+									},
+									[]any{alSym("n"), alSym("i64"), []any{alSym("shr"), alSym("wn"), 3}},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("n"), 0},
+									[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("seed"), 3}}},
+								},
+								[]any{
+									alSym("let"),
+									[]any{
+										[]any{
+											alSym("c"),
+											alSym("i64"),
+											[]any{
+												alSym("call"),
+												"rt_crc32_ieee_raw",
+												alSym("seed"),
+												[]any{alSym("shr"), alSym("wp"), 3},
+												alSym("n"),
+											},
+										},
+									},
+									[]any{
+										alSym("ret"),
+										[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("and"), alSym("c"), 4294967295}, 3}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			[]any{alSym("tailcall"), "rt_ffi_crc32_slow", alSym("pv"), alSym("nv"), alSym("sv")},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_ffi_crc32_slow",
+			[]any{
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("nv"), alSym("val")},
+				[]any{alSym("sv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("p"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_u64", alSym("pv")}},
+					[]any{alSym("n"), alSym("i64"), []any{alSym("call"), "rt_ffi_val_to_i64", alSym("nv")}},
+					[]any{alSym("tk"), alSym("i64"), []any{alSym("and"), []any{alSym("val->i64"), alSym("sv")}, 7}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("and"), []any{alSym("!="), alSym("tk"), 0}, []any{alSym("!="), alSym("tk"), 6}},
+					[]any{alSym("tailcall"), "rt_w1d_err_not_num_val"},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("seed"),
+							alSym("i64"),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), alSym("tk"), 0},
+									[]any{alSym("sar"), []any{alSym("val->i64"), alSym("sv")}, 3},
+									[]any{alSym("call"), "rt_w1d_val_to_low_u64", alSym("sv")},
+								},
+								4294967295,
+							},
+						},
+					},
+					[]any{alSym("if"), []any{alSym("=="), alSym("p"), 0}, alSym("__nul__")},
+					[]any{
+						alSym("if"),
+						[]any{alSym("or"), []any{alSym("<"), alSym("n"), 0}, []any{alSym("u>"), alSym("n"), 268435456}},
+						alSym("__oob__"),
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym(">"), alSym("n"), 0},
+						[]any{alSym("call"), "rt_ffi_ptr_add_raw", alSym("p"), alSym("n")},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("n"), 0},
+						[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("seed"), 3}}},
+					},
+					[]any{
+						alSym("ret"),
+						[]any{
+							alSym("fix-word"),
+							[]any{
+								alSym("shl"),
+								[]any{
+									alSym("and"),
+									[]any{alSym("call"), "rt_crc32_ieee_raw", alSym("seed"), alSym("p"), alSym("n")},
+									4294967295,
+								},
+								3,
+							},
+						},
+					},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_lib_ffi_crc32",
+			[]any{
+				[]any{alSym("pv"), alSym("val")},
+				[]any{alSym("nv"), alSym("val")},
+				[]any{alSym("sv"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("pv")}},
+					[]any{alSym("wn"), alSym("i64"), []any{alSym("val->i64"), alSym("nv")}},
+					[]any{alSym("ws"), alSym("i64"), []any{alSym("val->i64"), alSym("sv")}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{
+							alSym("!="),
+							[]any{
+								alSym("and"),
+								[]any{alSym("or"), []any{alSym("or"), alSym("wp"), alSym("wn")}, alSym("ws")},
+								7,
+							},
+							0,
+						},
+						[]any{alSym("<="), alSym("wp"), 0},
+						[]any{alSym("u>"), alSym("wn"), 2147483648},
+					},
+					[]any{alSym("ret"), []any{alSym("i64->val"), 15}},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("seed"),
+							alSym("i64"),
+							[]any{alSym("and"), []any{alSym("sar"), alSym("ws"), 3}, 4294967295},
+						},
+						[]any{alSym("n"), alSym("i64"), []any{alSym("shr"), alSym("wn"), 3}},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("=="), alSym("n"), 0},
+						[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("seed"), 3}}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{
+							[]any{
+								alSym("c"),
+								alSym("i64"),
+								[]any{
+									alSym("call"),
+									"rt_crc32_ieee_raw",
+									alSym("seed"),
+									[]any{alSym("shr"), alSym("wp"), 3},
+									alSym("n"),
+								},
+							},
+						},
+						[]any{
+							alSym("ret"),
+							[]any{alSym("fix-word"), []any{alSym("shl"), []any{alSym("and"), alSym("c"), 4294967295}, 3}},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Raw compacted FFI scan/JSON/LEB128/CRC32 tail routines.
 // local
 func xaAirRtPalFfiScanTailRaw() any {
 	__th_1 := xaAirRtPalFfiExpand(
@@ -10568,7 +10809,8 @@ func xaAirRtPalFfiScanTailRaw() any {
 	)
 	__th_2 := xaAppendFast(xaAirRtPalFfiJsonLong(), __th_1)
 	__th_3 := xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiJsonEntry()), __th_2)
-	return xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiScanSlowRoutines()), __th_3)
+	__th_4 := xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiScanSlowRoutines()), __th_3)
+	return xaAppendFast(xaAirRtPalFfiExpand(xaAirRtPalFfiCrc32Routines()), __th_4)
 }
 
 // Assemble FFI scan routines with caller-supplied tail (eager or lazy).

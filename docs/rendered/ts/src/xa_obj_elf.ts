@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 167 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 169 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -990,6 +990,29 @@ export function xaObjMarkRoOk(b: unknown): unknown {
   return xaObjSetField(b, 18n, sym("ro-split-ok"), 0n, null);
 }
 
+/** Attach optional compiler-proven dead inter-function alignment padding map `{entry_off -> pad_bytes}` (field 19). */
+export function xaObjSetPadEnds(b: unknown, pm: unknown): unknown {
+  if ((pm === null)) {
+    return b;
+  } else {
+    return xaObjSetField(b, 19n, pm, 0n, null);
+  }
+}
+
+/** Return optional dead inter-function alignment padding map (field 19) of an ObjBundle, or nil. */
+export function xaObjBPadEnds(b: unknown): unknown {
+  if ((xaListLen(b) > 19n)) {
+    const m = nth(19n, b);
+    if (mapp(m)) {
+      return m;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0. */
 // local
 function xaObjX64DataPayloadSz(insts: unknown, acc: unknown): unknown {
@@ -1810,7 +1833,7 @@ export function xaObjSplitRodataBundle(bundle: unknown): unknown {
             const trels1 = xaObjRoRemapTrels(trelocs, roSet, null);
             const drels1 = ((drelocs === null) ? null : xaObjRoRemapDrels(drelocs, keptIvs, al_len(keptIvs), roSet, null));
             const tail0 = xaObjBssDrop(bundle, 15n);
-            const nb = xaAppendFast(
+            const nb0 = xaAppendFast(
               xaObjMkBundle(xaObjBArch(bundle), xaObjBOs(bundle), xaObjBFmt(bundle), xaObjBLibP(bundle), xaObjBLibPfx(bundle), xaObjBMinos(bundle), xaObjBSdk(bundle), xaObjBText(bundle), daStr, xaObjBBss(bundle), trels1, drels1, head(lr), head(gr), xaObjBExts(bundle)),
               (
                 pairp(tail0)
@@ -1825,6 +1848,7 @@ export function xaObjSplitRodataBundle(bundle: unknown): unknown {
                   : null
               )
             );
+            const nb = xaObjSetPadEnds(nb0, xaObjBPadEnds(bundle));
             return cons(roStr, nb);
           }
         }

@@ -5756,35 +5756,64 @@ func xaAirM4bLOpMaskInsts(insts []any, i int64, n int64, m int64) int64 {
 		return m
 	} else {
 		op := alStr(xaAirInstOp(alVecRef(insts, i)))
+		c0 := func() any { if (alLen(op) >= 4) { return alAt(op, 0) }; return 0 }()
+		c2 := func() any { if (alLen(op) >= 4) { return alAt(op, 2) }; return 0 }()
 		bit := func() any {
-			if alEqual(op, "l.sar") {
-				return 4
-			} else if alEqual(op, "l.ult") {
-				return 8
-			} else if alEqual(op, "l.loadx") {
-				return 16
-			} else if alEqual(op, "l.load") {
-				return 128
-			} else if (alEqual(op, "l.or") || alEqual(op, "l.xor") || alEqual(op, "l.trunc")) {
+			if (c0 == 104) {
+				if ((c2 == 102) && (alEqual(op, "h.f64.box") || alEqual(op, "h.f64.unbox"))) {
+					return 32
+				} else {
+					return 0
+				}
+			} else if (!(c0 == 108)) {
+				return 0
+			} else if (c2 == 115) {
+				if alEqual(op, "l.sar") {
+					return 4
+				} else if alEqual(op, "l.sdiv") {
+					return 64
+				} else {
+					return 0
+				}
+			} else if (c2 == 117) {
+				if alEqual(op, "l.ult") {
+					return 8
+				} else if alEqual(op, "l.udiv") {
+					return 64
+				} else {
+					return 0
+				}
+			} else if (c2 == 108) {
+				if alEqual(op, "l.load") {
+					return 128
+				} else if alEqual(op, "l.loadx") {
+					return 16
+				} else {
+					return 0
+				}
+			} else if (c2 == 102) {
+				if (alEqual(op, "l.fcmp") ||
+					alEqual(op, "l.fmin") ||
+					alEqual(op, "l.fmax") ||
+					alEqual(op, "l.fsub") ||
+					alEqual(op, "l.fneg") ||
+					alEqual(op, "l.fabs") ||
+					alEqual(op, "l.fadd") ||
+					alEqual(op, "l.fmul") ||
+					alEqual(op, "l.fdiv") ||
+					alEqual(op, "l.fsqrt") ||
+					alEqual(op, "l.ffloor") ||
+					alEqual(op, "l.fceil") ||
+					alEqual(op, "l.ftrunc")) {
+					return 32
+				} else {
+					return 0
+				}
+			} else if (((c2 == 111) && alEqual(op, "l.or")) ||
+				((c2 == 120) && alEqual(op, "l.xor")) ||
+				((c2 == 116) && alEqual(op, "l.trunc")) ||
+				((c2 == 98) && alEqual(op, "l.bswap"))) {
 				return 256
-			} else if (alEqual(op, "l.sdiv") || alEqual(op, "l.udiv")) {
-				return 64
-			} else if (alEqual(op, "l.fcmp") ||
-				alEqual(op, "l.fmin") ||
-				alEqual(op, "l.fmax") ||
-				alEqual(op, "l.fsub") ||
-				alEqual(op, "l.fneg") ||
-				alEqual(op, "l.fabs") ||
-				alEqual(op, "l.fadd") ||
-				alEqual(op, "l.fmul") ||
-				alEqual(op, "l.fdiv") ||
-				alEqual(op, "l.fsqrt") ||
-				alEqual(op, "l.ffloor") ||
-				alEqual(op, "l.fceil") ||
-				alEqual(op, "l.ftrunc") ||
-				alEqual(op, "h.f64.box") ||
-				alEqual(op, "h.f64.unbox")) {
-				return 32
 			} else {
 				return 0
 			}

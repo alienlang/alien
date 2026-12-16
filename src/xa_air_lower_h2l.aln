@@ -479,17 +479,21 @@
           acc)
         (or chg (not (null ni)))))))
 
-;; Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `l.sar`.
+;; Scan `insts[i..n)` for R1W necessity bitmask: bit 1 `l.mul`/`l.mul.ovf`, bit 2 `l.fix.word`, bit 4 `(l.sar _ 3)`.
 (def- xa-air-l-r1w-need-insts (insts (i i64) (n i64) (mask i64)) -> i64
   (if (or (fx>= i n) (fx= mask 7))
     mask
     (let* ((ins (vec-ref insts i))
            (o0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins)))
            (op (if (stringp o0) o0 (str o0)))
+           (c0 (if (fx>= (len op) 5) (char-code-at op 0) 0))
+           (c2 (if (fx= c0 108) (char-code-at op 2) 0))
            (m1 (cond
-                 ((or (equal op "l.mul") (equal op "l.mul.ovf")) (fxor mask 1))
-                 ((equal op "l.fix.word") (fxor mask 2))
-                 ((equal op "l.sar") (fxor mask 4))
+                 ((and (fx= c2 109) (or (equal op "l.mul") (equal op "l.mul.ovf"))) (fxor mask 1))
+                 ((and (fx= c2 102) (equal op "l.fix.word")) (fxor mask 2))
+                 ((and (fx= c2 115) (equal op "l.sar") (fx= (fxand mask 4) 0))
+                  (let ((as (xa-air-inst-args ins)))
+                    (if (and (pairp as) (pairp (cdr as)) (equal (nth 1 as) '(imm-i 3))) (fxor mask 4) mask)))
                  (t mask))))
       (xa-air-l-r1w-need-insts insts (fx+ i 1) n m1))))
 
@@ -505,20 +509,27 @@
 ;; built factor, xa-air-l-r1w-mul-ok-p) taint every `i64` value computed from them up to a proof-restoring mask or
 ;; shift, through block parameters too; each `l.fix.word` of a tainted value loses `tag0`, so the backend masks it.
 ;; Also folds proven-`tag0` `(l.sar w 3)` + `(l.mul sr (i 8*c))` -> `(l.mul w (i c))` (xa-air-l-r1w-sarmul-run).
-(def xa-air-l-r1w-fn (fn)
+(def xa-air-l-r1w-fn (fn) (xa-air-l-r1w-fn-ex fn nil))
+
+;; Extended R1W legalization (`rt0-p = t` enables runtime-checked `tag0` facts from `(w & 7) == 0` branches on x86-64).
+(def xa-air-l-r1w-fn-ex (fn rt0-p)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks))
          (mask (if (fx= nb 0) 0 (xa-air-l-r1w-needs-mask blocks 0 nb 0))))
     (if (and (not (fx= (fxand mask 3) 3)) (not (fx= (fxand mask 5) 5)))
       fn
-      (let* ((fx-in (xa-air-l-r1w-fx-run blocks nb (xa-air-fn-blkidx fn)))
-             (sm-bs (if (fx= (fxand mask 4) 0) nil (xa-air-l-r1w-sarmul-run blocks nb fx-in (xa-air-fn-blkidx fn))))
+      (let* ((need-sm (not (fx= (fxand mask 4) 0)))
+             (sm-r (if (not need-sm) nil (xa-air-l-r1w-sarmul-run blocks nb (xa-air-fn-blkidx fn))))
+             (sm-bs (if (pairp sm-r) (car sm-r) nil))
+             (sm-fx (if (pairp sm-r) (cdr sm-r) nil))
              (fn1 (if (null sm-bs) fn (xa-air-opt-rebuild-fn-bi fn sm-bs (xa-air-fn-blkidx fn))))
              (bs1 (xa-air-fn-blocks fn1))
-             (fx-in1 (if (or (null sm-bs) (not (fx= (fxand mask 3) 3))) fx-in (xa-air-l-r1w-fx-run bs1 nb (xa-air-fn-blkidx fn1))))
              (tm (if (not (fx= (fxand mask 3) 3))
                    (map)
-                   (let* (((preds0 !map) (put (map) (xa-air-blk-name (vec-ref bs1 0)) (cons 1 -1)))
+                   (let* ((fx-in1 (if (and (not rt0-p) (null sm-bs) (not (null sm-fx)))
+                                    sm-fx
+                                    (xa-air-l-r1w-fx-run-ex bs1 nb (xa-air-fn-blkidx fn1) rt0-p)))
+                          ((preds0 !map) (put (map) (xa-air-blk-name (vec-ref bs1 0)) (cons 1 -1)))
                           (preds (xa-air-l-r1w-preds bs1 0 nb preds0)))
                      (xa-air-l-r1w-taint-fix bs1 nb fn1 preds (map) fx-in1))))
              (tb (if (fx= (map-len tm) 0) nil (xa-air-l-r1w-blks bs1 0 nb tm nil nil))))
@@ -858,10 +869,14 @@
                (let* ((nv (nth 2 d))
                       (u64 (mod nv 18446744073709551616))
                       (i64v (if (>= u64 9223372036854775808) (- u64 18446744073709551616) u64))
-                      (acc2 (xa-sb-put (cat "$i:" (nth 0 d)) i64v acc1)))
+                      (acc2 (xa-sb-put (cat "$i:" (nth 0 d)) i64v acc1))
+                      (acc3 (cond
+                              ((< nv -1152921504606846976) (xa-sb-put "$has-bs" t (xa-sb-put (cat "$bs:" (nth 0 d)) -1 acc2)))
+                              ((> nv 1152921504606846975) (xa-sb-put "$has-bs" t (xa-sb-put (cat "$bs:" (nth 0 d)) 1 acc2)))
+                              (t acc2))))
                  (if (and (>= nv 0) (< nv 18446744073709551616))
-                   (xa-sb-put (cat "$u:" (nth 0 d)) t acc2)
-                   acc2)))
+                   (xa-sb-put (cat "$u:" (nth 0 d)) t acc3)
+                   acc3)))
               (t acc1)))
           acc)))))
 
@@ -1639,27 +1654,7 @@
       (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil
         (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))))
 
-;; Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime fallback.
-(def xa-air-h2l-emit-gen-cmp (info a-op b-op dst a-fix b-fix a-const b-const st)
-  (if (and (xa-air-h2l-st-sz-p st) (not (xa-air-h2l-st-sz-wasm-p st)) (not (and a-fix b-fix)))
-    (xa-air-h2l-emit-gen-cmp-rt (nth 1 info) a-op b-op dst st)
-    (let* ((lcmp (nth 0 info)) (rt-lbl (nth 1 info)) (src (xa-air-h2l-st-src st))
-           (ar (xa-air-h2l-fx-unbox a-op a-const st)) (wa-op (car ar))
-           (br (xa-air-h2l-fx-unbox b-op b-const (cdr ar))) (wb-op (car br))
-           (cr (xa-air-h2l-fx-tag-cond wa-op wb-op a-fix b-fix (cdr br))) (ok-v (car cr)) (st1 (cdr cr)))
-      (if (null ok-v)
-        (xa-air-h2l-emit-dst dst "b1" lcmp (list wa-op wb-op) nil st1)
-        (let* ((brf (xa-air-h2l-fresh-blk st1)) (fblk (car brf))
-               (brs (xa-air-h2l-fresh-blk (cdr brf))) (sblk (car brs))
-               (brj (xa-air-h2l-fresh-blk (cdr brs))) (jblk (car brj))
-               (st3 (xa-air-h2l-open-blk fblk nil nil (xa-air-h2l-close-blk (xa-air-h2l-br-term ok-v fblk nil sblk nil src) (cdr brj))))
-               (fcr (xa-air-h2l-emit-fresh "b1" lcmp (list wa-op wb-op) st3))
-               (st5 (xa-air-h2l-open-blk sblk nil (list "cold") (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fcr)) src) (cdr fcr))))
-               (srr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rt-lbl) a-op b-op) st5))
-               (swr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list (list 'var (car srr))) (cdr srr)))
-               (scr (xa-air-h2l-emit-fresh "b1" "l.ne" (list (list 'var (car swr)) (list 'imm-i 7)) (cdr swr))))
-          (xa-air-h2l-open-blk jblk (list (list dst "b1" nil)) nil
-            (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car scr)) src) (cdr scr))))))))
+;; (xa-air-h2l-emit-gen-cmp and static BigInt comparison folding live in src/xa_air_lower.aln.)
 
 ;; Emit the chained fast-path guards (fixnum tags, non-zero divisor, and `INT_MIN / -1` overflow) routing
 ;; edge cases to the runtime fallback.

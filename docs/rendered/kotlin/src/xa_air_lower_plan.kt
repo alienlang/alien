@@ -743,28 +743,24 @@ fun xaAirLFfiInlineP(rtName: Any?): Any? {
         rtName == "rt_ffi_write_u64_be")
 }
 
-// Shared helper: from `(sum wp wo st)` produced by `xa-air-l-emit-ffi-addr-guard`, emit base `ptr`
-// (`(l.i64.to.ptr (l.shr wp 3))`) and signed byte offset `(l.sar wo 3)` returning `(list ptr off st)`.
-private fun xaAirLEmitFfiBaseOff(wp: Any?, wo: Any?, st: Any?): Any? {
-    val base = xaAirLEmit1("ffb", "i64", "l.shr", listOf(listOf("var", wp), listOf("imm-i", 3L)), st)
+// Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
+private fun xaAirLEmitFfiBaseOff(base: Any?, wo: Any?, st: Any?): Any? {
     val ptr = xaAirLEmit1Attrs(
         "ffp",
         "ptr",
         "l.i64.to.ptr",
-        listOf(listOf("var", base.first)),
+        listOf(listOf("var", base)),
         listOf(listOf("cap", "ffi")),
-        base.second
+        st
     )
     val off = xaAirLEmit1("ffo", "i64", "l.sar", listOf(listOf("var", wo), listOf("imm-i", 3L)), ptr.second)
     return listOf(ptr.first, off.first, off.second)
 }
 
-// Guard inline scalar FFI base pointer and offset as fixnums with `wp > 0` and non-wrapping sum; branch to
-// `b-cold` on any edge case and leave the fast block open returning `(list sum wp wo st)`.
-fun xaAirLEmitFfiAddrGuard(pv: Any?, offv: Any?, allowZeroSumP: Any?, bCold: Any?, st: Any?): Any? {
-    val wpr = xaAirLEmit1("fpw", "i64", "l.val.bits", listOf(listOf("var", pv)), st)
-    val wp = wpr.first
-    val ptg = xaAirLEmit1("fpt", "i64", "l.and", listOf(listOf("var", wp), listOf("imm-i", 7L)), wpr.second)
+// Guard inline scalar FFI base pointer (already extracted as `wp` with pre-untagged `base` before `sb2`) and offset
+// as fixnums with `wp > 0` and non-wrapping sum; returns `(list sum base wo st)`.
+fun xaAirLEmitFfiAddrGuard(wp: Any?, base: Any?, offv: Any?, allowZeroSumP: Any?, bCold: Any?, st: Any?): Any? {
+    val ptg = xaAirLEmit1("fpt", "i64", "l.and", listOf(listOf("var", wp), listOf("imm-i", 7L)), st)
     val pfix = xaAirLEmit1(
         "fpf",
         "b1",
@@ -851,7 +847,7 @@ fun xaAirLEmitFfiAddrGuard(pv: Any?, offv: Any?, allowZeroSumP: Any?, bCold: Any
         ),
         bfast.second
     )
-    return listOf(sum, wp, wo, xaAirLOpenBlk(bfast.first, null, null, st4))
+    return listOf(sum, base, wo, xaAirLOpenBlk(bfast.first, null, null, st4))
 }
 
 // Guard an inline FFI write value as a fixnum (and in `[0..255]` when `u8-p` is true), branching to
@@ -923,10 +919,10 @@ fun xaAirLEmitFfiColdJoin(rtName: Any?, vnames: Any?, bCold: Any?, bJoin: Any?, 
 }
 
 // Lower 32-bit scalar FFI ops (`rt_ffi_read_i32`, `rt_ffi_read_u32`, `rt_ffi_read_u32_be`, `rt_ffi_write_i32`, `rt_ffi_write_u32_be`) to inline AIR-L.
-private fun xaAirLEmitFfiI32(rtName: Any?, pv: Any?, offv: Any?, vnames: Any?, bCold: Any?, bJoin: Any?, st0: Any?): Any? {
+private fun xaAirLEmitFfiI32(rtName: Any?, wp: Any?, base: Any?, offv: Any?, vnames: Any?, bCold: Any?, bJoin: Any?, st0: Any?): Any? {
     if (rtName == "rt_ffi_write_i32" || rtName == "rt_ffi_write_u32_be") {
         val beP = rtName == "rt_ffi_write_u32_be"
-        val gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0)
+        val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
         val vr = xaAirLEmitFfiValGuard(nth(2L, vnames), null, bCold, nth(3L, gr))
         val iv = xaAirLEmit1(
             "ffi",
@@ -1009,7 +1005,7 @@ private fun xaAirLEmitFfiI32(rtName: Any?, pv: Any?, offv: Any?, vnames: Any?, b
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else {
         val beP = rtName == "rt_ffi_read_u32_be"
-        val gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0)
+        val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
         val bo = xaAirLEmitFfiBaseOff(nth(1L, gr), nth(2L, gr), nth(3L, gr))
         val wr0 = xaAirLEmit1(
             "ffw",
@@ -1062,9 +1058,9 @@ private fun xaAirLEmitFfiI32(rtName: Any?, pv: Any?, offv: Any?, vnames: Any?, b
 }
 
 // Lower big-endian 64-bit unsigned FFI ops (`rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L with `l.bswap`.
-private fun xaAirLEmitFfiU64Be(rtName: Any?, pv: Any?, offv: Any?, vnames: Any?, bCold: Any?, bJoin: Any?, st0: Any?): Any? {
+private fun xaAirLEmitFfiU64Be(rtName: Any?, wp: Any?, base: Any?, offv: Any?, vnames: Any?, bCold: Any?, bJoin: Any?, st0: Any?): Any? {
     if (rtName == "rt_ffi_write_u64_be") {
-        val gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0)
+        val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
         val vr = xaAirLEmitFfiValGuard(nth(2L, vnames), null, bCold, nth(3L, gr))
         val ok = xaAirLEmit1(
             "ffq",
@@ -1120,7 +1116,7 @@ private fun xaAirLEmitFfiU64Be(rtName: Any?, pv: Any?, offv: Any?, vnames: Any?,
         )
         return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
     } else {
-        val gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0)
+        val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
         val bo = xaAirLEmitFfiBaseOff(nth(1L, gr), nth(2L, gr), nth(3L, gr))
         val raw0 = xaAirLEmit1(
             "ffv",
@@ -1192,22 +1188,27 @@ fun xaAirLEmitFfiScalar(rtName: Any?, vnames: Any?, st: Any?): Any? {
     val bj = xaAirLFreshBlk("ffjn_", bc.second)
     val bCold = bc.first
     val bJoin = bj.first
-    val st0 = if (rtName == "rt_ffi_ptr_add") bj.second else xaAirLEmitSb2Br(bCold, bj.second)
     val pv = nth(0L, vnames)
     val offv = nth(1L, vnames)
+    val ptrAddP = rtName == "rt_ffi_ptr_add"
+    val wpr = xaAirLEmit1("fpw", "i64", "l.val.bits", listOf(listOf("var", pv)), bj.second)
+    val wp = wpr.first
+    val bsr = if (ptrAddP != null) Pair(null, wpr.second) else xaAirLEmit1("ffb", "i64", "l.shr", listOf(listOf("var", wp), listOf("imm-i", 3L)), wpr.second)
+    val base = bsr.first
+    val st0 = if (ptrAddP != null) bsr.second else xaAirLEmitSb2Br(bCold, bsr.second)
     when {
         (rtName == "rt_ffi_read_i32" ||
             rtName == "rt_ffi_read_u32" ||
             rtName == "rt_ffi_write_i32" ||
             rtName == "rt_ffi_read_u32_be" ||
             rtName == "rt_ffi_write_u32_be") -> {
-            return xaAirLEmitFfiI32(rtName, pv, offv, vnames, bCold, bJoin, st0)
+            return xaAirLEmitFfiI32(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
         }
         (rtName == "rt_ffi_read_u64_be" || rtName == "rt_ffi_write_u64_be") -> {
-            return xaAirLEmitFfiU64Be(rtName, pv, offv, vnames, bCold, bJoin, st0)
+            return xaAirLEmitFfiU64Be(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
         }
-        rtName == "rt_ffi_ptr_add" -> {
-            val gr = xaAirLEmitFfiAddrGuard(pv, offv, true, bCold, st0)
+        ptrAddP != null -> {
+            val gr = xaAirLEmitFfiAddrGuard(wp, null, offv, true, bCold, st0)
             val fwr = xaAirLEmit1Attrs(
                 "ffx",
                 "val",
@@ -1228,7 +1229,7 @@ fun xaAirLEmitFfiScalar(rtName: Any?, vnames: Any?, st: Any?): Any? {
             return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
         }
         (rtName == "rt_ffi_read_i64" || rtName == "rt_ffi_read_i64_fx") -> {
-            val gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0)
+            val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
             val bo = xaAirLEmitFfiBaseOff(nth(1L, gr), nth(2L, gr), nth(3L, gr))
             val raw = xaAirLEmit1(
                 "ffv",
@@ -1298,7 +1299,7 @@ fun xaAirLEmitFfiScalar(rtName: Any?, vnames: Any?, st: Any?): Any? {
             return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
         }
         rtName == "rt_ffi_write_i64" -> {
-            val gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0)
+            val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
             val vr = xaAirLEmitFfiValGuard(nth(2L, vnames), null, bCold, nth(3L, gr))
             val bo = xaAirLEmitFfiBaseOff(nth(1L, gr), nth(2L, gr), vr.second)
             val iv = xaAirLEmit1(
@@ -1333,7 +1334,7 @@ fun xaAirLEmitFfiScalar(rtName: Any?, vnames: Any?, st: Any?): Any? {
             return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
         }
         rtName == "rt_ffi_read_u8" -> {
-            val gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0)
+            val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
             val bo = xaAirLEmitFfiBaseOff(nth(1L, gr), nth(2L, gr), nth(3L, gr))
             val br = xaAirLEmit1(
                 "ffb",
@@ -1382,7 +1383,7 @@ fun xaAirLEmitFfiScalar(rtName: Any?, vnames: Any?, st: Any?): Any? {
             return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
         }
         else -> {
-            val gr = xaAirLEmitFfiAddrGuard(pv, offv, null, bCold, st0)
+            val gr = xaAirLEmitFfiAddrGuard(wp, base, offv, null, bCold, st0)
             val vr = xaAirLEmitFfiValGuard(nth(2L, vnames), true, bCold, nth(3L, gr))
             val bo = xaAirLEmitFfiBaseOff(nth(1L, gr), nth(2L, gr), vr.second)
             val iv = xaAirLEmit1(
@@ -6007,15 +6008,16 @@ private fun xaAirLR1wHasSmB(blocks: Any?, b: Any?, nb: Any?, s: Any?): Any? {
 }
 
 // Eliminate redundant `(l.sar w 3)` + `(l.mul sr 8*c)` (inline or hoisted `_lhk_`/`_c64_`) on proven-`tag0` `w`.
-fun xaAirLR1wSarmulRun(blocks: Any?, nb: Any?, fxIn: Any?, blkidx: Any?): Any? {
-    if (fxIn.size == 0L) {
+fun xaAirLR1wSarmulRun(blocks: Any?, nb: Any?, blkidx: Any?): Any? {
+    val sc = xaAirLR1wSar3B(blocks, 0L, nb, emptyMap(), emptyMap())
+    val sar3m = sc.first
+    val cm = sc.second
+    if (sar3m.size == 0L || !((xaAirLR1wHasSmB(blocks, 0L, nb, sar3m)) != null)) {
         return null
     } else {
-        val sc = xaAirLR1wSar3B(blocks, 0L, nb, emptyMap(), emptyMap())
-        val sar3m = sc.first
-        val cm = sc.second
-        if (sar3m.size == 0L || !((xaAirLR1wHasSmB(blocks, 0L, nb, sar3m)) != null)) {
-            return null
+        val fxIn = xaAirLR1wFxRun(blocks, nb, blkidx)
+        if (fxIn.size == 0L) {
+            return Pair(null, fxIn)
         } else {
             val rt0In = xaAirLR1wFxRunEx(blocks, nb, blkidx, true)
             val nc = xaAirLR1wNcB(blocks, 0L, nb, emptyMap())
@@ -6025,11 +6027,11 @@ fun xaAirLR1wSarmulRun(blocks: Any?, nb: Any?, fxIn: Any?, blkidx: Any?): Any? {
             val r = if (okCm.size == krw0.size) r0 else xaAirLR1wSmB(blocks, 0L, nb, fxIn, rt0In, nc, sar3m, cm, okCm, null, emptyMap(), emptyMap())
             val rw = nth(1L, r)
             if (rw.size == 0L) {
-                return null
+                return Pair(null, fxIn)
             } else {
                 val deadC = xaAirLR1wSmMrg(mapKeys(nth(2L, r)), rw)
                 val live = xaAirLR1wCntB(nth(0L, r), 0L, nb, deadC, emptyMap())
-                return xaAirLR1wSmFin(nth(0L, r), 0L, nb, deadC, live, okCm, cm, null)
+                return Pair(xaAirLR1wSmFin(nth(0L, r), 0L, nb, deadC, live, okCm, cm, null), fxIn)
             }
         }
     }

@@ -3174,13 +3174,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
     } else if (al_eq(op, al_sym("align8")) ||
       al_eq(op, al_sym("align16")) ||
+      al_eq(op, al_sym("align16-pad")) ||
       al_eq(op, al_sym("align32"))) {
       const auto pad = xa_be_a64_align_pad(
         pos,
         [&]() -> AlVal {
           if (al_eq(op, al_sym("align32"))) {
             return int64_t{32};
-          } else if (al_eq(op, al_sym("align16"))) {
+          } else if (al_eq(op, al_sym("align16")) || al_eq(op, al_sym("align16-pad"))) {
             return int64_t{16};
           } else {
             return int64_t{8};
@@ -6969,28 +6970,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           slow,
           acc
         );
+      } else if (al_is_null(first)) {
+        return xa_be_a64_leaf_chk_or_grp(al_tail(ps), al_fx_add(i, int64_t{1}), ptr56_p, i, slow, acc);
+      } else if (al_is_int(first)) {
+        return xa_be_a64_leaf_chk_or_grp(
+          al_tail(ps),
+          al_fx_add(i, int64_t{1}),
+          ptr56_p,
+          al_sym("many"),
+          slow,
+          al_cons(al_list(al_sym("orr-r"), int64_t{9}, first, i), acc)
+        );
       } else {
-        if (al_is_null(first)) {
-          return xa_be_a64_leaf_chk_or_grp(al_tail(ps), al_fx_add(i, int64_t{1}), ptr56_p, i, slow, acc);
-        } else if (al_is_int(first)) {
-          return xa_be_a64_leaf_chk_or_grp(
-            al_tail(ps),
-            al_fx_add(i, int64_t{1}),
-            ptr56_p,
-            al_sym("many"),
-            slow,
-            al_cons(al_list(al_sym("orr-r"), int64_t{9}, first, i), acc)
-          );
-        } else {
-          return xa_be_a64_leaf_chk_or_grp(
-            al_tail(ps),
-            al_fx_add(i, int64_t{1}),
-            ptr56_p,
-            al_sym("many"),
-            slow,
-            al_cons(al_list(al_sym("orr-r"), int64_t{9}, int64_t{9}, i), acc)
-          );
-        }
+        return xa_be_a64_leaf_chk_or_grp(
+          al_tail(ps),
+          al_fx_add(i, int64_t{1}),
+          ptr56_p,
+          al_sym("many"),
+          slow,
+          al_cons(al_list(al_sym("orr-r"), int64_t{9}, int64_t{9}, i), acc)
+        );
       }
     }
   }
@@ -6999,9 +6998,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Reject out-of-range integer/pointer args before touching any incoming C
 /// register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 [[nodiscard]] AlVal xa_be_a64_leaf_check_args(auto ps, auto i, auto slow, auto acc) {
-  const auto a0 = xa_be_a64_leaf_chk_or_grp(ps, i, true, nullptr, slow, acc);
-  const auto a1 = xa_be_a64_leaf_chk_or_grp(ps, i, nullptr, nullptr, slow, a0);
-  return xa_be_a64_leaf_check_i64(ps, i, slow, a1);
+  [[maybe_unused]] const auto _x_th_1 = acc;
+  [[maybe_unused]] const auto _x_th_2 = xa_be_a64_leaf_chk_or_grp(ps, i, true, nullptr, slow, _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_a64_leaf_chk_or_grp(ps, i, nullptr, nullptr, slow, _x_th_2);
+  return xa_be_a64_leaf_check_i64(ps, i, slow, _x_th_3);
 }
 
 // local
@@ -7067,6 +7067,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_sym("align"),
         al_sym("align8"),
         al_sym("align16"),
+        al_sym("align16-pad"),
         al_sym("align32"),
         al_sym("p2align")
       )
@@ -7230,8 +7231,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     [[maybe_unused]] const auto _x_th_31 = al_cons(sexp(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}), _x_th_30);
     [[maybe_unused]] const auto _x_th_32 = al_cons(sexp(al_sym("lbl"), ".La_md_ret"), _x_th_31);
     [[maybe_unused]] const auto _x_th_33 = al_cons(sexp(al_sym("add-i"), int64_t{31}, int64_t{31}, int64_t{32}), _x_th_32);
-    [[maybe_unused]] const auto _x_th_34 = al_cons(sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}), _x_th_33);
-    return al_cons(sexp(al_sym("ret")), _x_th_34);
+    return al_cons(sexp(al_sym("ret")), _x_th_33);
   }());
 }
 
@@ -7385,8 +7385,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     [[maybe_unused]] const auto _x_th_9 = al_cons(sexp(al_sym("ubfm"), int64_t{0}, int64_t{0}, int64_t{32}, int64_t{63}), _x_th_8);
     [[maybe_unused]] const auto _x_th_10 = al_cons(sexp(al_sym("mvn-r"), int64_t{0}, int64_t{0}), _x_th_9);
     [[maybe_unused]] const auto _x_th_11 = al_cons(sexp(al_sym("ubfm"), int64_t{0}, int64_t{0}, int64_t{0}, int64_t{31}), _x_th_10);
-    [[maybe_unused]] const auto _x_th_12 = al_cons(sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}), _x_th_11);
-    return al_cons(sexp(al_sym("ret")), _x_th_12);
+    return al_cons(sexp(al_sym("ret")), _x_th_11);
   }());
 }
 

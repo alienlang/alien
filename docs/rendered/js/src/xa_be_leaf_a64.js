@@ -3030,7 +3030,7 @@ function xaBeA64LeafUTryTdOptU(d, flbl, idx, td, untagP, pu) {
       (u === null)
         ? null
         : (() => {
-          const lfn = nth(0n, u);
+          const lfn = xaBeLeafCseFn(nth(0n, u));
           const tags = nth(1n, u);
           const wits = nth(2n, u);
           const mdata = xaBeLeafIdxModData(idx);

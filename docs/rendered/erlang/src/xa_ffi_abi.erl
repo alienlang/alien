@@ -2955,15 +2955,18 @@ xa_ffi_cstr_rt_map(Nm) ->
                                 true -> "rt_lib_cstr_find_html_special";
                                 false -> case (Nm =:= "rt_ffi_find_byte") of
                                     true -> "rt_lib_ffi_find_byte";
-                                    false -> case (Nm =:= "rt_ffi_crc32c") of
-                                        true -> "rt_lib_ffi_crc32c";
-                                        false -> case (Nm =:= "rt_ffi_memeq") of
-                                            true -> "rt_lib_ffi_memeq";
-                                            false -> case (Nm =:= "rt_ffi_memcpy") of
-                                                true -> "rt_lib_ffi_memcpy";
-                                                false -> case (Nm =:= "rt_ffi_memset") of
-                                                    true -> "rt_lib_ffi_memset";
-                                                    false -> nil
+                                    false -> case (Nm =:= "rt_ffi_crc32") of
+                                        true -> "rt_lib_ffi_crc32";
+                                        false -> case (Nm =:= "rt_ffi_crc32c") of
+                                            true -> "rt_lib_ffi_crc32c";
+                                            false -> case (Nm =:= "rt_ffi_memeq") of
+                                                true -> "rt_lib_ffi_memeq";
+                                                false -> case (Nm =:= "rt_ffi_memcpy") of
+                                                    true -> "rt_lib_ffi_memcpy";
+                                                    false -> case (Nm =:= "rt_ffi_memset") of
+                                                        true -> "rt_lib_ffi_memset";
+                                                        false -> nil
+                                                    end
                                                 end
                                             end
                                         end
@@ -2994,6 +2997,7 @@ xa_ffi_cstr_rt_fix_p(Nm) ->
             "rt_b_bytes_find_json_special",
             "rt_b_bytes_find_html_special",
             "rt_ffi_find_byte",
+            "rt_ffi_crc32",
             "rt_ffi_crc32c",
             "rt_ffi_memcpy",
             "rt_ffi_memset"

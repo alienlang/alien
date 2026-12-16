@@ -2028,8 +2028,8 @@
       (cond
         ((eq op 'lbl)
          (xa-be-a64-fn-layout-loop-ext (cdr forms) pos vbase (cons (cadr form) pending) ltbl fn-gtbl sdefs fn-str-lbls fn-vaddr gtbl-in))
-        ((or (eq op 'align8) (eq op 'align16) (eq op 'align32))
-         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'align16-pad) (eq op 'align32))
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8)))))
            (xa-be-a64-fn-layout-loop-ext (cdr forms) (fx+ pos pad) vbase pending ltbl fn-gtbl sdefs fn-str-lbls fn-vaddr gtbl-in)))
         ((eq op 'zeros)
          (let* ((cnt (cadr form))
@@ -2076,8 +2076,8 @@
       (cond
         ((eq op 'lbl)
          (xa-be-a64-fn-layout-loop (cdr forms) pos vbase (cons (nth 1 form) pending) ltbl fn-gtbl sdefs))
-        ((or (eq op 'align8) (eq op 'align16) (eq op 'align32))
-         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8)))))
+        ((or (eq op 'align8) (eq op 'align16) (eq op 'align16-pad) (eq op 'align32))
+         (let ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8)))))
            (xa-be-a64-fn-layout-loop (cdr forms) (fx+ pos pad) vbase pending ltbl fn-gtbl sdefs)))
         ((eq op 'zeros)
          (let* ((cnt (nth 1 form))
@@ -2240,8 +2240,8 @@
            (op (car form)))
       (case op
         (lbl (xa-be-a64-fn-encode-loop-env (cdr forms) pos fenv acc rels widx ven-gtbl))
-        ((align8 align16 align32)
-         (let* ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((eq op 'align16) 16) (t 8))))
+        ((align8 align16 align16-pad align32)
+         (let* ((pad (xa-be-a64-align-pad pos (cond ((eq op 'align32) 32) ((or (eq op 'align16) (eq op 'align16-pad)) 16) (t 8))))
                 (nw (fxshr pad 2)))
            (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos pad) fenv
              (xa-be-a64-push-nops-enc nw acc) rels (fx+ widx nw) ven-gtbl)))

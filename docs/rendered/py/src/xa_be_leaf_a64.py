@@ -2356,7 +2356,7 @@ def xa_be_a64_leaf_u_try_td_opt_u(d, flbl, idx, td, untag_p, pu):
                                 )(xa_be_leaf_idx_mod_data(idx))
                         )(nth(2, u))
                 )(nth(1, u))
-        )(nth(0, u))
+        )(xa_be_leaf_cse_fn(nth(0, u)))
     ), xa_be_leaf_u_retry(u))
 
 # Build the AArch64 descriptor, remap negative spills, verify caller-stack prefix rules, and check the final stream.

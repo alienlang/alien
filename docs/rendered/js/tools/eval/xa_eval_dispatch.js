@@ -305,6 +305,7 @@ function xaeDispatchPureTail(bname, argVals, genv) {
     case sym("ffi-read-i32-vec-into!"):
     case sym("ffi-write-i32-vec"):
     case sym("ffi-read-bytes-into!"):
+    case sym("ffi-crc32"):
     case sym("ffi-crc32c"):
     case sym("ffi-xxh64"):
     case sym("ffi-find-byte"):
@@ -1915,6 +1916,7 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-read-i32-vec-into!"),
     sym("ffi-write-i32-vec"),
     sym("ffi-read-bytes-into!"),
+    sym("ffi-crc32"),
     sym("ffi-crc32c"),
     sym("ffi-xxh64"),
     sym("ffi-find-byte"),
@@ -2068,6 +2070,7 @@ function xaeMakePureEnv() {
     sym("ffi-read-i32-vec-into!"),
     sym("ffi-write-i32-vec"),
     sym("ffi-read-bytes-into!"),
+    sym("ffi-crc32"),
     sym("ffi-crc32c"),
     sym("ffi-xxh64"),
     sym("ffi-find-byte"),
