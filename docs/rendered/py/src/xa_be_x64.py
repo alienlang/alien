@@ -2675,11 +2675,28 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
     if al_num_eq(c0, 108):
         c2 = (al_at(opstr, 2) if (al_len(opstr) > 2) else 0)
         alloc_p = (al_bool(al_num_eq(c2, 97)) and (al_equal(opstr, "l.alloc") or al_equal(opstr, "l.alloc.fill")))
-        cold_alloc_p = (al_equal(opstr, "l.alloc") if al_truthy(alloc_p) else None)
+        dir_p = (
+            (
+                xa_be_x64_attr_flag_p(xa_air_inst_attrs(ins), "alloc-direct")
+                if al_equal(opstr, "l.alloc")
+                else None
+            )
+            if al_truthy(alloc_p)
+            else None
+        )
+        cold_alloc_p = (
+            (al_equal(opstr, "l.alloc") and al_bool((not al_truthy(dir_p))))
+            if al_truthy(alloc_p)
+            else None
+        )
         flags = (257 if al_truthy(cold_alloc_p) else (1 if al_truthy(alloc_p) else 0))
         con = xa_be_x64_mir_l_constraints(opstr, c2)
         ukind = (con & 7)
-        clobbers = xa_be_x64_mir_l_clobbers_con(opstr, c2, con, raw_args, all_caller_clobs)
+        clobbers = (
+            all_caller_clobs
+            if al_truthy(dir_p)
+            else xa_be_x64_mir_l_clobbers_con(opstr, c2, con, raw_args, all_caller_clobs)
+        )
         uses = (
             (
                 xa_be_x64_mir_add_uses_nofixed_int(raw_args, vmap, None)

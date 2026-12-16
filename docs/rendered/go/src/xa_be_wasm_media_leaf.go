@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 132 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3799,6 +3799,147 @@ func xaBeWasmDmPass2(blks any, bi any, nb any, entry any, bmap any, uc any, inCn
 	}
 }
 
+// True when `opnd` is constant fixnum `1` (literal `imm-i 1` or SSA var mapped to `1` in `icm`).
+// local
+func xaBeWasmDmConst1P(opnd any, icm any) any {
+	return ((alEq(xaAirVOpTag(opnd), alSym("imm-i")) && alEqual(xaAirVOpArg1(opnd), 1)) ||
+		(alEq(xaAirVOpTag(opnd), alSym("var")) && alEqual(alGet(icm, xaAirVOpArg1(opnd)), 1)))
+}
+
+// Rewrite direct `(call.rt rt_b_vec_ref v 1)` instructions in `insts[i..n)` to `(call.rt rt_wasm_vref1 v)`.
+// local
+func xaBeWasmDmVref1Insts(insts any, i any, n any, icm any, acc any, chg any) any {
+	if (i >= n) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return nil
+		}
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		a := xaAirInstArgs(ins)
+		hit := alAnd(
+			alEqual(alStr(xaAirInstOp(ins)), "call.rt"),
+			func() any {
+				return alAnd(
+					(xaListLen(a) == 3),
+					func() any {
+						return alAnd(
+							alEq(xaAirVOpTag(alHead(a)), alSym("imm-sym")),
+							func() any {
+								return alAnd(
+									alEqual(alStr(xaAirVOpArg1(alHead(a))), "rt_b_vec_ref"),
+									func() any {
+										return xaBeWasmDmConst1P(nth(2, a), icm)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xaBeWasmDmVref1Insts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			icm,
+			alCons(func() any {
+				if alTruthy(hit) {
+					return xaAirMkInst(
+						xaAirInstDsts(ins),
+						"call.rt",
+						[]any{[]any{alSym("imm-sym"), "rt_wasm_vref1"}, nth(1, a)},
+						xaAirInstFacts(ins),
+						xaAirInstSrc(ins),
+						xaAirInstAttrs(ins),
+					)
+				} else {
+					return ins
+				}
+			}(), acc),
+			alOr(chg, func() any { return hit }),
+		)
+	}
+}
+
+// Rewrite direct `call.rt`/`tailcall.rt` of `rt_b_vec_ref` with constant index `1` to `rt_wasm_vref1` across `blks`.
+// local
+func xaBeWasmDmFoldVref1Blks(blks any, bi any, nb any, icm any, acc any, chg any) any {
+	if (bi >= nb) {
+		if alTruthy(chg) {
+			return xaAirListToVec(reverse(acc))
+		} else {
+			return blks
+		}
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		is := xaAirBlkInsts(b)
+		nis := xaBeWasmDmVref1Insts(is, 0, xaAirVNinsts(is), icm, nil, nil)
+		tm := xaAirBlkTerm(b)
+		ta := func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }()
+		thit := alAnd(
+			(!(tm == nil)),
+			func() any {
+				return alAnd(
+					alEqual(alStr(xaAirTermOp(tm)), "tailcall.rt"),
+					func() any {
+						return alAnd(
+							(xaListLen(ta) == 3),
+							func() any {
+								return alAnd(
+									alEq(xaAirVOpTag(alHead(ta)), alSym("imm-sym")),
+									func() any {
+										return alAnd(
+											alEqual(alStr(xaAirVOpArg1(alHead(ta))), "rt_b_vec_ref"),
+											func() any {
+												return xaBeWasmDmConst1P(nth(2, ta), icm)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		ntm := func() any {
+			if alTruthy(thit) {
+				return xaAirMkTerm(
+					"tailcall.rt",
+					[]any{[]any{alSym("imm-sym"), "rt_wasm_vref1"}, nth(1, ta)},
+					xaAirTermSrc(tm),
+					xaAirTermAttrs(tm),
+				)
+			} else {
+				return tm
+			}
+		}()
+		return xaBeWasmDmFoldVref1Blks(
+			blks,
+			alWrap((bi + 1)),
+			nb,
+			icm,
+			alCons(func() any {
+				if ((!(nis == nil)) || alTruthy(thit)) {
+					return xaAirMkBlk(
+						xaAirBlkId(b),
+						xaAirBlkName(b),
+						xaAirBlkParams(b),
+						func() any { if (nis == nil) { return is }; return nis }(),
+						ntm,
+						xaAirBlkAttrs(b),
+					)
+				} else {
+					return b
+				}
+			}(), acc),
+			alOr(chg, func() any { return alOr((!(nis == nil)), func() any { return thit }) }),
+		)
+	}
+}
+
 // Apply compact Wasm32 fast/slow diamond outlining across all functions in `fns`.
 func xaBeWasmDietDiamondsFns(fns any, acc any) any {
 	if (fns == nil) {
@@ -3807,65 +3948,93 @@ func xaBeWasmDietDiamondsFns(fns any, acc any) any {
 		fn := alHead(fns)
 		blks0 := xaAirFnBlocks(fn)
 		nb := xaAirVNblks(blks0)
+		wcP := xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
 		return xaBeWasmDietDiamondsFns(
 			alTail(fns),
 			alCons(func() any {
-				if (nb <= 1) {
+				if (nb <= 0) {
 					return fn
 				} else {
-					sc0 := xaBeWasmGdScanBlks(blks0, 0, nb, map[any]any{}, map[any]any{})
-					dm0 := xaBeWasmDmScanBlks(
-						blks0,
-						0,
-						nb,
-						map[any]any{},
-						map[any]any{},
-						map[any]any{},
-						map[any]any{},
-						map[any]any{},
-						map[any]any{},
-						map[any]any{},
-					)
-					vt0 := func() any {
-						v := xaAirFnValtbl(fn)
-						if (v == nil) {
-							return map[any]any{}
+					dm0 := func() any {
+						if (alTruthy(wcP) || (nb > 1)) {
+							return xaBeWasmDmScanBlks(
+								blks0,
+								0,
+								nb,
+								map[any]any{},
+								map[any]any{},
+								map[any]any{},
+								map[any]any{},
+								map[any]any{},
+								map[any]any{},
+								map[any]any{},
+							)
 						} else {
-							return v
+							return nil
 						}
 					}()
-					r1 := xaBeWasmDmPass1(
-						blks0,
-						0,
-						nb,
-						alHead(sc0),
-						alTail(sc0),
-						nth(0, dm0),
-						nth(3, dm0),
-						nth(4, dm0),
-						nth(5, dm0),
-						nth(6, dm0),
-						vt0,
-						0,
-						nil,
-					)
-					blks1 := nth(0, r1)
-					sc1 := xaBeWasmGdScanBlks(blks1, 0, nb, map[any]any{}, map[any]any{})
-					in1 := xaBeWasmGdPredCounts(blks1, 0, nb, map[any]any{})
-					entry := xaAirBlkName(xaAirVBlkAt(blks1, 0))
-					r2 := xaBeWasmDmPass2(blks1, 0, nb, entry, alHead(sc1), alTail(sc1), in1, nth(1, r1), nth(2, r1), nil)
-					return xaAirMkFn(
-						xaAirFnName(fn),
-						xaAirFnParams(fn),
-						xaAirFnRets(fn),
-						xaAirFnEffects(fn),
-						xaAirFnCaps(fn),
-						nth(0, r2),
-						nth(1, r2),
-						xaAirFnValord(fn),
-						xaAirFnBlkidx(fn),
-						xaAirFnAttrs(fn),
-					)
+					icm0 := func() any { if (dm0 == nil) { return nil }; return nth(0, dm0) }()
+					blksA := func() any { if alTruthy(wcP) { return xaBeWasmDmFoldVref1Blks(blks0, 0, nb, icm0, nil, nil) }; return blks0 }()
+					if (nb <= 1) {
+						if alEq(blksA, blks0) {
+							return fn
+						} else {
+							return xaAirMkFn(
+								xaAirFnName(fn),
+								xaAirFnParams(fn),
+								xaAirFnRets(fn),
+								xaAirFnEffects(fn),
+								xaAirFnCaps(fn),
+								blksA,
+								xaAirFnValtbl(fn),
+								xaAirFnValord(fn),
+								xaAirFnBlkidx(fn),
+								xaAirFnAttrs(fn),
+							)
+						}
+					} else {
+						sc0 := xaBeWasmGdScanBlks(blksA, 0, nb, map[any]any{}, map[any]any{})
+						vt0 := func() any {
+							v := xaAirFnValtbl(fn)
+							if (v == nil) {
+								return map[any]any{}
+							} else {
+								return v
+							}
+						}()
+						r1 := xaBeWasmDmPass1(
+							blksA,
+							0,
+							nb,
+							alHead(sc0),
+							alTail(sc0),
+							icm0,
+							nth(3, dm0),
+							nth(4, dm0),
+							nth(5, dm0),
+							nth(6, dm0),
+							vt0,
+							0,
+							nil,
+						)
+						blks1 := nth(0, r1)
+						sc1 := xaBeWasmGdScanBlks(blks1, 0, nb, map[any]any{}, map[any]any{})
+						in1 := xaBeWasmGdPredCounts(blks1, 0, nb, map[any]any{})
+						entry := xaAirBlkName(xaAirVBlkAt(blks1, 0))
+						r2 := xaBeWasmDmPass2(blks1, 0, nb, entry, alHead(sc1), alTail(sc1), in1, nth(1, r1), nth(2, r1), nil)
+						return xaAirMkFn(
+							xaAirFnName(fn),
+							xaAirFnParams(fn),
+							xaAirFnRets(fn),
+							xaAirFnEffects(fn),
+							xaAirFnCaps(fn),
+							nth(0, r2),
+							nth(1, r2),
+							xaAirFnValord(fn),
+							xaAirFnBlkidx(fn),
+							xaAirFnAttrs(fn),
+						)
+					}
 				}
 			}(), acc),
 		)

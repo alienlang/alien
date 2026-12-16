@@ -2582,9 +2582,22 @@ fun xaAirH2lEmitSharedTrapBlks(ents: Any?, st: Any?): Any? {
         return st
     } else {
         val e = ents.first
+        val kind = e.first
         return xaAirH2lEmitSharedTrapBlks(
             ents.second,
-            xaAirH2lEmitTrapBlk(e.second.first, e.first, e.second.second, st)
+            run {
+                if (kind == "no-i64") {
+                    st
+                } else {
+                    val tblk = e.second.first
+                    val rest = e.second.second
+                    if (kind == "i64") {
+                        xaAirH2lEmitTrapBlkParam(tblk, kind, rest.second, rest.first, st)
+                    } else {
+                        xaAirH2lEmitTrapBlk(tblk, kind, rest, st)
+                    }
+                }
+            }
         )
     }
 }
@@ -5519,8 +5532,22 @@ fun xaAirH2lFnCore(fn: Any?, fnBase: Any?, dataMap: Any?): Any? {
     val bpm = nth(2L, fsel)
     val pbox = nth(2L, finfo)
     val elideM = if ((nth(1L, finfo)) == null) em0 else xaAirH2lF64ElideSet(blocks, nb, valtbl, subst0, kmap1, conv0, bpm, finfo, nth(4L, fsel))
-    val o2P = ((xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")) != null &&
-        !((xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")) != null))
+    val fattrs = xaAirFnAttrs(fn)
+    val szP = ((xaAirVHasAttrP(fattrs, "opt-size")) != null ||
+        (xaAirVHasAttrP(fattrs, "wasm-compact")) != null)
+    val o2P = run {
+        when {
+            szP != null -> {
+                "size"
+            }
+            (xaAirVHasAttrP(fattrs, "loop-opt")) != null -> {
+                true
+            }
+            else -> {
+                null
+            }
+        }
+    }
     val uvals0 = if ((nth(6L, sr)) != null) xaAirH2lReserveParams(fparams, valtbl) else null
     val st0a = xaAirH2lStSetO2(
         xaAirH2lStSetElidebox(
@@ -5545,7 +5572,20 @@ fun xaAirH2lFnCore(fn: Any?, fnBase: Any?, dataMap: Any?): Any? {
             )
         }
     }
-    val st0b = if (hasReg != null) xaAirH2lStSetTraptype(st0v, "no-share") else st0v
+    val st0b = run {
+        when {
+            hasReg != null -> {
+                xaAirH2lStSetTraptype(st0v, "no-share")
+            }
+            ((xaAirVHasAttrP(fattrs, "tgt-wasm")) != null ||
+                !((xaAirH2lMultiFixChkP(blocks, 0L, nb, 0L)) != null)) -> {
+                xaAirH2lStSetTraptype(st0v, listOf(Pair("no-i64", null)))
+            }
+            else -> {
+                st0v
+            }
+        }
+    }
     val fpn = if (conv0.size == 0L) null else xaAirH2lFpNames(mapKeys(conv0), nth(1L, fsel), emptyMap(), emptyMap(), st0b)
     val fp = if (fpn == null) null else listOf(fpn.first.first, fpn.first.second, bpm, nth(3L, fsel))
     val st0f = if (fpn == null) st0b else fpn.second

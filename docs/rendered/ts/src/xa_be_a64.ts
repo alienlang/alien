@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 125 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3561,6 +3561,28 @@ export function xaBeA64DataSegLayout(codeEnd: bigint, vbase: bigint): unknown {
 }
 
 /**
+ * Page-aware RW data segment layout: promotes `data-off` to the next 4 KiB page boundary when doing so eliminates
+ * a straddling writable 4 KiB RAM page (`(off & 4095) + ((dmemsz - 1) & 4095) >= 4096`) at <= 0.8% image-size cost.
+ */
+export function xaBeA64DataSegLayoutPg(codeEnd: bigint, vbase: bigint, dmemsz: bigint): unknown {
+  const off0 = xaBeA64AlignUp(codeEnd, 16n);
+  const r = (off0 & 4095n);
+  const pad = ((r === 0n) ? 0n : al_wrap((4096n - r)));
+  const alignP = (
+    al_bool((dmemsz > 0n)) &&
+    (
+      al_bool((pad > 0n)) &&
+      (
+        al_bool((al_wrap((r + (al_wrap((dmemsz - 1n)) & 4095n))) >= 4096n)) &&
+        al_bool((pad <= (al_wrap((codeEnd + dmemsz)) >> 7n)))
+      )
+    )
+  );
+  const off = (al_truthy(alignP) ? al_wrap((off0 + pad)) : off0);
+  return cons(off, ((vbase + xaBeA64AlignUp(codeEnd, 65536n)) + (off & 65535n)));
+}
+
+/**
  * Two-segment static Linux AArch64 ELF64 writer:
  * Segment 0 (RX): ELF header + 2 Phdrs (176B) + 16B zero pad (32B aligned, 0x4000c0) + code-forms
  * Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
@@ -3572,17 +3594,22 @@ export function xaBeA64EmitElf(codeForms: unknown, dataForms: unknown, bssSize: 
   const codeEnd = nth(0n, cinfo);
   const tbl1 = nth(1n, cinfo);
   const wcode = nth(2n, cinfo);
-  const dseg = xaBeA64DataSegLayout(codeEnd, vbase);
+  const dseg0 = xaBeA64DataSegLayout(codeEnd, vbase);
+  const dlay0 = xaBeA64LayoutLoop(dataForms, 0n, tail(dseg0), null, tbl1);
+  const dataSz0 = head(dlay0);
+  const bssPad0 = xaBeA64AlignPad(dataSz0, 8n);
+  const dmemsz0 = ((dataSz0 + bssPad0) + bssSize);
+  const dseg = xaBeA64DataSegLayoutPg(codeEnd, vbase, dmemsz0);
   const dataOff = head(dseg);
   const dataVaddr = tail(dseg);
-  const dlay = xaBeA64LayoutLoop(dataForms, 0n, dataVaddr, null, tbl1);
+  const dlay = ((dataVaddr === tail(dseg0)) ? dlay0 : xaBeA64LayoutLoop(dataForms, 0n, dataVaddr, null, tbl1));
   const dataSz = head(dlay);
   const tbl2 = tail(dlay);
   const bssPad = xaBeA64AlignPad(dataSz, 8n);
   const bssVaddr = ((dataVaddr + dataSz) + bssPad);
+  const dmemsz = ((dataSz + bssPad) + bssSize);
   const tbl3 = mapPut(tbl2, "xa_bss_base", cons(bssVaddr, null));
   const entry = xaBeA64LookupLbl("_start", tbl3, true);
-  const dmemsz = ((dataSz + bssPad) + bssSize);
   const r0 = xaBeA64PushEhdr(entry, 2n, null);
   const r1 = xaBeA64PushPhdr(5n, 0n, vbase, codeEnd, codeEnd, 65536n, r0);
   const r2 = xaBeA64PushPhdr(6n, dataOff, dataVaddr, dataSz, dmemsz, 65536n, r1);

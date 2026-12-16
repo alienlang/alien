@@ -3479,6 +3479,12 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "os-size-opt",
+            "",
+            [repo, needCd, "ossize", xrtAlnScript(repo, "tests/compiler/os_size_opt_test.aln", nil), envS]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "p3-a64-static-quote",
             "",
             [

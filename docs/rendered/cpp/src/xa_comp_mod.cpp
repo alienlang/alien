@@ -1218,7 +1218,6 @@ using XaCompPred = std::function<bool(A)>;
 }
 
 /// True when `symord` uses the compact length-prefixed startup intern loop (`>= 4` symbols, all `<= 255` bytes).
-// local
 [[nodiscard]] bool xa_init_syms_loop_p(auto symord) {
   const auto n = xa_list_len(symord);
   return ((n >= int64_t{4}) &&

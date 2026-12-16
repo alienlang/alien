@@ -379,6 +379,94 @@
       (xa-be-x64-emit (list 4 11 hdr))
       (xa-be-x64-emit (list 3 r-dst 0 11)))))
 
+;; True when `ins` is a non-batched constant-size `l.alloc` eligible for x86-64 `-Os` direct `call rt_alloc`.
+(def- xa-be-x64-os-da-inst-p (ins)
+  (and (equal (str (xa-air-inst-op ins)) "l.alloc")
+       (let ((at (xa-air-inst-attrs ins))
+             (args (xa-air-inst-args ins)))
+         (and (not (xa-be-x64-attr-flag-p at "alloc-batch-member"))
+              (null (xa-air-v-get-attr at "alloc-batch-total"))
+              (not (xa-be-x64-attr-flag-p at "alloc-direct"))
+              (pairp args) (pairp (cdr args))
+              (eq (xa-air-v-op-tag (nth 0 args)) 'imm-i)
+              (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+              (let ((sz (xa-air-v-op-arg1 (nth 0 args))))
+                (and (xa-be-x64-i32-fits sz) (fx> sz 0) (<= sz 536870912) (fx= (fxmod sz 8) 0)))))))
+
+;; True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+(def- xa-be-x64-os-da-irred-s (ss b rb rn idom)
+  (cond ((null ss) nil)
+        ((let ((rs (get rn (car ss)))) (and (not (null rs)) (fx<= rs rb) (not (xa-air-v-dom-p (car ss) b idom)))) t)
+        (t (xa-be-x64-os-da-irred-s (cdr ss) b rb rn idom))))
+
+;; True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
+(def- xa-be-x64-os-da-irred-p (rpo blks blkidx rn idom)
+  (cond ((null rpo) nil)
+        ((xa-be-x64-os-da-irred-s (xa-air-opt-blk-succs-opt (vec-ref blks (car rpo)) blkidx nil) (car rpo) (get rn (car rpo)) rn idom) t)
+        (t (xa-be-x64-os-da-irred-p (cdr rpo) blks blkidx rn idom))))
+
+;; Insert all block indices `ks` into loop-membership map `acc`.
+(def- xa-be-x64-os-da-union (ks acc)
+  (if (null ks) acc (xa-be-x64-os-da-union (cdr ks) (put acc (car ks) t))))
+
+;; Compute the union of all natural loop bodies using a fresh visited map per header.
+(def- xa-be-x64-os-da-loop-set (hdrs hm preds-m rn acc)
+  (if (null hdrs) acc
+    (let ((body (xa-air-opt-licm-body-wl (get hm (car hdrs)) (put (map) (car hdrs) t) preds-m rn)))
+      (xa-be-x64-os-da-loop-set (cdr hdrs) hm preds-m rn (xa-be-x64-os-da-union (map-keys body) acc)))))
+
+;; Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
+(def- xa-be-x64-os-da-rw-iv (iv (i i64) (n i64) acc chg)
+  (if (fx>= i n)
+    (if chg (xa-air-list-to-vec (reverse acc)) nil)
+    (let ((ins (vec-ref iv i)))
+      (if (xa-be-x64-os-da-inst-p ins)
+        (let ((ni (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins)
+                    (xa-air-inst-facts ins) (xa-air-inst-src ins)
+                    (xa-air-opt-attrs-set (xa-air-inst-attrs ins) "alloc-direct" t))))
+          (xa-be-x64-os-da-rw-iv iv (fx+ i 1) n (cons ni acc) t))
+        (xa-be-x64-os-da-rw-iv iv (fx+ i 1) n (cons ins acc) chg)))))
+
+;; Rewrite all non-loop blocks (absent from `lset`); return `nil` if no instruction changed.
+(def- xa-be-x64-os-da-rw-blks (blks (i i64) (nb i64) lset acc chg)
+  (if (fx>= i nb)
+    (if chg (xa-air-list-to-vec (reverse acc)) nil)
+    (let* ((blk (vec-ref blks i))
+           (iv (xa-air-blk-insts blk))
+           (niv (if (has lset i) nil (xa-be-x64-os-da-rw-iv iv 0 (vec-len iv) nil nil)))
+           (nblk (if (null niv)
+                   blk
+                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                     niv (xa-air-blk-term blk) (xa-air-blk-attrs blk)))))
+      (xa-be-x64-os-da-rw-blks blks (fx+ i 1) nb lset (cons nblk acc) (or chg (not (null niv)))))))
+
+;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
+;; (bails on handlers, `h.case`, or irreducible cycles).
+(def xa-be-x64-mark-os-direct-allocs (fn)
+  (let* ((at (xa-air-fn-attrs fn))
+         (blocks (xa-air-fn-blocks fn))
+         (nb (if (vecp blocks) (vec-len blocks) 0))
+         (blkidx (xa-air-fn-blkidx fn)))
+    (if (or (fx<= nb 0) (null blkidx) (not (xa-air-v-has-attr-p at "opt-size")) (xa-air-v-has-attr-p at "isr"))
+      fn
+      (let ((lset (if (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
+                    (map)
+                    (if (or (xa-air-opt-has-handler-p blocks 0 nb)
+                            (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks))
+                      nil
+                      (let* ((pri (xa-air-opt-blks-pri blocks blkidx))
+                             (rpo (nth 1 pri))
+                             (idom (nth 2 pri))
+                             (rn (xa-air-opt-build-rpo-num rpo 0 (map)))
+                             (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
+                        (if (xa-be-x64-os-da-irred-p rpo blocks blkidx rn idom)
+                          nil
+                          (xa-be-x64-os-da-loop-set (map-keys hm) hm (nth 0 pri) rn (map))))))))
+        (if (null lset)
+          fn
+          (let ((nblks (xa-be-x64-os-da-rw-blks blocks 0 nb lset nil nil)))
+            (if (null nblks) fn (xa-air-opt-rebuild-fn fn nblks))))))))
+
 ;; Emit fast bump-pointer allocation (r12/r13) for constant 8B-aligned sizes, supporting
 ;; batched nursery checks (alloc-batch-total / alloc-batch-member) and cold rt_alloc fallback.
 (def xa-be-x64-emit-alloc-const-fast (dst-xloc n ntot hdr batch-member-p saves fr st)
@@ -438,16 +526,22 @@
                             (fx= (fxmod imm-raw-sz 8) 0)
                             (eq (xa-air-v-op-tag op-hdr) 'imm-i))))
     (if const-fast-p
-      (let* ((batch-member-p (xa-be-x64-attr-flag-p attrs "alloc-batch-member"))
-             (bt-h (xa-air-v-get-attr attrs "alloc-batch-total"))
-             (ntot (if (and (not (null bt-h))
-                            (numberp (cdr bt-h))
-                            (fx>= (cdr bt-h) imm-eff-sz)
-                            (fx<= (cdr bt-h) 32768))
-                     (cdr bt-h)
-                     imm-eff-sz)))
-        (xa-be-x64-emit-alloc-const-fast
-          dst-xloc imm-eff-sz ntot (xa-air-v-op-arg1 op-hdr) batch-member-p saves fr st))
+      (if (xa-be-x64-attr-flag-p attrs "alloc-direct")
+        (->> st
+          (xa-be-x64-emit (list 4 7 imm-eff-sz))
+          (xa-be-x64-emit (list 9 "rt_alloc"))
+          (xa-be-x64-emit-alloc-hdr 0 (xa-air-v-op-arg1 op-hdr))
+          (xa-be-x64-store-gpr dst-xloc 0))
+        (let* ((batch-member-p (xa-be-x64-attr-flag-p attrs "alloc-batch-member"))
+               (bt-h (xa-air-v-get-attr attrs "alloc-batch-total"))
+               (ntot (if (and (not (null bt-h))
+                              (numberp (cdr bt-h))
+                              (fx>= (cdr bt-h) imm-eff-sz)
+                              (fx<= (cdr bt-h) 32768))
+                       (cdr bt-h)
+                       imm-eff-sz)))
+          (xa-be-x64-emit-alloc-const-fast
+            dst-xloc imm-eff-sz ntot (xa-air-v-op-arg1 op-hdr) batch-member-p saves fr st)))
       (let* ((op-fill (if fill-p (nth 2 args) nil))
              (val-fill-p
                (and fill-p

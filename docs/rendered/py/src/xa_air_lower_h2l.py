@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 244 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -61,7 +61,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 # 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
 # 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
-# 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
+# 14: opt-mode (`'size` for `-Os`/`--wasm-compact`, `t` for `-O2` non-compact, `nil` otherwise)
 def xa_air_h2l_mk_st(used_vals, used_blks, subst):
     return [
         0,
@@ -210,9 +210,13 @@ def xa_air_h2l_st_set_elideu64(st, m):
 
 # Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 def xa_air_h2l_st_o2_p(st):
-    return st[5][14]
+    return al_eq(st[5][14], True)
 
-# Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+# Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
+def xa_air_h2l_st_sz_p(st):
+    return al_eq(st[5][14], sym("size"))
+
+# Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 def xa_air_h2l_st_set_o2(st, o2_p):
     c = st[5]
     return xa_air_h2l_st_with_cold(st, vec_set(c, 14, o2_p))
@@ -1206,8 +1210,115 @@ def xa_air_h2l_finish_local_trap_blk(kind, tblk, src, st):
     else:
         return st
 
+# Shared per-function parameterized trap block for value-carrying traps (kind `"i64"`).
+# Records `(cons kind (cons tblk (cons src tval)))` in `traptype`; allocates a fresh local block on `'no-share`.
+def xa_air_h2l_ensure_val_trap_blk(kind, src, st):
+    cur = xa_air_h2l_st_traptype(st)
+    ent = (xa_air_h2l_trap_find(kind, cur) if pairp(cur) else None)
+    if pairp(ent):
+        return cons(head(tail(ent)), st)
+    elif al_eq(cur, sym("no-share")):
+        return xa_air_h2l_fresh_blk(st)
+    else:
+        brt = xa_air_h2l_fresh_blk(st)
+        tblk = head(brt)
+        vr = xa_air_h2l_fresh_val(tail(brt))
+        tval = head(vr)
+        return cons(tblk, xa_air_h2l_st_set_traptype(tail(vr), cons(cons(kind, cons(tblk, cons(src, tval))), cur)))
+
+# Emit a shared parameterized cold trap block `bname((tval val)): (trap trap-kind tval)`.
+def xa_air_h2l_emit_trap_blk_param(bname, trap_kind, tval, src, st):
+    __th_1 = st
+    __th_2 = xa_air_h2l_open_blk(bname, [[tval, "val", None]], ["cold"], __th_1)
+    return xa_air_h2l_close_blk(xa_air_mk_term("trap", [[sym("imm-sym"), trap_kind], [sym("var"), tval]], src, None), __th_2)
+
+# True when AIR-H blocks `blocks[b..nb)` contain at least 2 `h.check fix` instructions (counted via `cnt`).
+def xa_air_h2l_multi_fix_chk_p(blocks, b, nb, cnt):
+    if (cnt >= 2):
+        return True
+    elif (b >= nb):
+        return None
+    else:
+        return xa_air_h2l_multi_fix_chk_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, blocks, b, nb, cnt)
+
+# Count `h.check fix` instructions across one block's instruction vector `insts`.
+# local
+def xa_air_h2l_multi_fix_chk_insts(insts, i, blocks, b, nb, cnt):
+    if (cnt >= 2):
+        return True
+    elif (i >= al_len(insts)):
+        return xa_air_h2l_multi_fix_chk_p(blocks, al_wrap((b + 1)), nb, cnt)
+    else:
+        ins = al_vec_ref(insts, i)
+        op = str(xa_air_inst_op(ins))
+        hit = (
+            (
+                lambda as_:
+                    (pairp(as_) and al_equal(xa_air_v_op_arg1(head(as_)), "fix"))
+            )(xa_air_inst_args(ins))
+            if al_equal(op, "h.check")
+            else None
+        )
+        return xa_air_h2l_multi_fix_chk_insts(insts, al_wrap((i + 1)), blocks, b, nb, (al_wrap((cnt + 1)) if al_truthy(hit) else cnt))
+
+# Emit an `h.check fix` branch targeting the shared parameterized `"i64"` trap block when safe, else a local trap.
+def xa_air_h2l_emit_check_i64(cvar, oblk, chk_op, src, st):
+    tt = xa_air_h2l_st_traptype(st)
+    if ((not al_eq(tt, sym("no-share"))) and
+        ((not pairp(tt)) or (xa_air_h2l_trap_find("no-i64", tt) is None)) and
+        al_eq(xa_air_v_op_tag(chk_op), sym("var")) and
+        (xa_air_h2l_lookup_unboxed_f64(chk_op, st) is None) and
+        (xa_word_u64_lookup(chk_op, st) is None)):
+        brt = xa_air_h2l_ensure_val_trap_blk("i64", src, st)
+        tblk = head(brt)
+        __th_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(cvar, oblk, None, tblk, [xa_air_v_op_arg1(chk_op)], src), tail(brt))
+        return xa_air_h2l_open_blk(oblk, None, None, __th_1)
+    else:
+        brt = xa_air_h2l_fresh_blk(st)
+        tblk = head(brt)
+        __th_1 = xa_air_h2l_close_blk(xa_air_h2l_br_term(cvar, oblk, None, tblk, None, src), tail(brt))
+        __th_2 = xa_air_h2l_emit_trap_blk_val(tblk, "i64", chk_op, src, __th_1)
+        return xa_air_h2l_open_blk(oblk, None, None, __th_2)
+
+# Size-compact `-Os`/`--wasm-compact` lowering for `rt_fbip_*_vec_set`: emits a direct `call.rt` instead of
+# expanding the 6-block inline writability/bounds fast path, re-boxing any elided `f64`/`u64` operand first.
+def xa_air_h2l_emit_packed_set_direct(ek, args, dst, st):
+    v = nth(1, args)
+    idx = nth(2, args)
+    x = nth(3, args)
+    uv_x = (xa_air_h2l_lookup_unboxed_f64(x, st) if al_truthy(xa_air_h2l_tvec_float_p(ek)) else None)
+    u64_x = (
+        xa_word_u64_lookup_signed(x, st)
+        if (al_eq(ek, sym("i64")) and
+            al_eq(xa_air_v_op_tag(x), sym("var")) and
+            al_truthy(xa_sb_has_p(xa_air_v_op_arg1(x), xa_air_h2l_st_elideu64(st))))
+        else None
+    )
+    if (not (uv_x is None)):
+        bx = xa_air_h2l_box_f64_to(uv_x, None, None, None, st)
+        return xa_air_h2l_emit_dst(dst, "val", "call.rt", [nth(0, args), v, idx, [sym("var"), head(bx)]], None, tail(bx))
+    elif (not (u64_x is None)):
+        bx = xa_air_h2l_emit_fresh("val", "call.rt", [[sym("imm-sym"), "rt_w1d_i64_to_val"], [sym("var"), u64_x]], st)
+        return xa_air_h2l_emit_dst(dst, "val", "call.rt", [nth(0, args), v, idx, [sym("var"), head(bx)]], None, tail(bx))
+    else:
+        return xa_air_h2l_emit_dst(dst, "val", "call.rt", args, None, st)
+
+# True when a typed-vector read would take the multi-block join-call path and can stay a direct `call.rt` under `sz-p`.
+def xa_air_h2l_tvec_ref_sz_p(ek, rtn, known, attrs, dst, st):
+    return (
+        (
+            al_bool((not (((not al_eq(ek, sym("i64"))) or
+                    (not (xa_air_v_get_attr(attrs, "fxuse") is None)) or
+                    al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st)))) and
+                (al_truthy(known) or (not al_equal(rtn, "rt_b_at")))))) and
+            al_bool((not al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elidebox(st)))))
+        )
+        if al_truthy(xa_air_h2l_st_sz_p(st))
+        else None
+    )
+
 # Trap block carrying the offending value (kind "i64": typed-i64 guard failure needs the value's type for the message).
-# Always emitted locally (the value is only in scope here), right after the branch that targets it.
+# Used when trap sharing is disabled (`'no-share`) or the operand requires B3 boxing inside the local cold block.
 def xa_air_h2l_emit_trap_blk_val(bname, trap_kind, vop, src, st):
     __th_1 = st
     __th_2 = xa_air_h2l_open_blk(bname, None, ["cold"], __th_1)

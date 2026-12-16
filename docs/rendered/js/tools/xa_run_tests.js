@@ -3104,6 +3104,7 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       xrtAlnScript(repo, "tests/compiler/rodata_const_section_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "os-size-opt", "", [repo, needCd, "ossize", xrtAlnScript(repo, "tests/compiler/os_size_opt_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p3-a64-static-quote", "", [
       repo,
       needCd,

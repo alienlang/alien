@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 140 fns, 0 structs | 8 effectful]
 -module(alien_mod).
 -export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_init_qval_cont/4, xa_be_a64_init_qval_eval/6, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_rt_data_keep_lbl_p/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_add_bclo_flbls/3, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_elf_eval/1, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_tramp_shared_helpers_os/3, xa_be_a64_tramp_shared_helpers_o2/3, xa_be_a64_emit_c_tramp_core_lse_err_opt/9, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_2/4, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_fpr_ok_p/1, xa_be_a64_leaf_fread_p/2, xa_be_a64_leaf_freads_p/3, xa_be_a64_leaf_ftransfer/9, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone_fp/7, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_first_lbl/1, xa_be_a64_leaf_index/3, xa_be_a64_leaf_clone_try_tags/3, xa_be_a64_leaf_clone_try/3, xa_be_a64_leaf_tramp_td/5, xa_a64_media_leaf_ir/2]).
 
@@ -193,6 +193,39 @@ xa_be_a64_trampoline_ir_shaken(CliMainP, ShaniP, Crc32cP) ->
 %% Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
 xa_be_a64_trampoline_ir_opts(CliMainP) ->
     xa_be_a64_trampoline_ir_shaken(CliMainP, true, true).
+
+%% Emit a compact GC-safe AArch64 startup loop interning contiguous `xsym_*` globals from packed `xsymp_<id0>`
+%% (uses callee-saved raw `x23` = slot offset and `x24` = packed byte offset, saved/restored by caller).
+% local
+xa_be_a64_init_syms_packed(Symord, Cmod, Acc) ->
+    N = xa_list_len(Symord),
+    Sid0 = al_car(al_car(Symord)),
+    Slbl0 = xa_obj_sym("xsym_", Sid0, Cmod),
+    Plbl0 = xa_obj_sym("xsymp_", Sid0, Cmod),
+    Pfx = xa_cmod_xcmobjpfx(Cmod),
+    LLp = (".Lasi_lp_" ++ Pfx),
+    LDn = (".Lasi_dn_" ++ Pfx),
+    EndOff = al_wrap((N * 8)),
+    _Th1 = Acc,
+    _Th2 = al_cons([movz, 23, 0, 0], _Th1),
+    _Th3 = al_cons([movz, 24, 0, 0], _Th2),
+    _Th4 = al_cons([lbl, LLp], _Th3),
+    _Th5 = xa_be_a64_emit_imm64_onto(16, EndOff, _Th4),
+    _Th6 = al_cons(['cmp-r', 23, 16], _Th5),
+    _Th7 = al_cons([bcond, "cs", LDn], _Th6),
+    _Th8 = al_cons(['adr-lbl', 0, Plbl0], _Th7),
+    _Th9 = al_cons(['add-r', 0, 0, 24], _Th8),
+    _Th10 = al_cons(['ldr-b', 1, 0, 0], _Th9),
+    _Th11 = al_cons(['add-i', 0, 0, 1], _Th10),
+    _Th12 = al_cons(['add-i', 16, 1, 2], _Th11),
+    _Th13 = al_cons(['add-r', 24, 24, 16], _Th12),
+    _Th14 = al_cons([bl, "rt_intern_buf"], _Th13),
+    _Th15 = al_cons(['adr-lbl', 16, Slbl0], _Th14),
+    _Th16 = al_cons(['add-r', 16, 16, 23], _Th15),
+    _Th17 = al_cons(['str-x', 0, 16, 0], _Th16),
+    _Th18 = al_cons(['add-i', 23, 23, 8], _Th17),
+    _Th19 = al_cons([b, LLp], _Th18),
+    al_cons([lbl, LDn], _Th19).
 
 %% Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
 %% Emit startup code interning every static symbol literal via `rt_intern_buf` into its `xsym_*` global.
@@ -595,23 +628,37 @@ xa_be_a64_init_program_core(Initlbl, Allowskip, Cmod, Rquos, TopFn, FnLblMap) ->
     Nq0 = al_nth(0, Qr),
     Cmod1 = al_nth(1, Qr),
     QuocodeRev = al_nth(2, Qr),
+    Rsyms = lists:reverse(xa_cmod_xcmsymord(Cmod1)),
+    SymLp = xa_init_syms_loop_p(Rsyms),
     Nslots = xa_frame_slots_check(
         case (al_mod(al_wrap((1 + Nq0)), 2) =:= 1) of
             true -> al_wrap((Nq0 + 1));
             false -> Nq0
         end
     ),
-    TotBelow = al_wrap((8 * al_wrap((1 + Nslots)))),
+    TotGc = al_wrap((8 * al_wrap((1 + Nslots)))),
+    TotBelow = case al_truthy(SymLp) of
+        true -> al_wrap((TotGc + 16));
+        false -> TotGc
+    end,
+    RawSv = case al_truthy(SymLp) of
+        true ->
+            [
+                al_cons("x23", al_wrap((0 - al_wrap((TotGc + 8))))),
+                al_cons("x24", al_wrap((0 - al_wrap((TotGc + 16)))))
+            ];
+        false -> nil
+    end,
     SbP = xa_cmod_sandbox_p(Cmod1),
     _SbFchk = case (al_truthy(SbP) andalso (TotBelow > 32768)) of
         true -> error("Sandbox frame size limit exceeded");
         false -> true
     end,
-    SymbigRev = begin
-        _Th1 = nil,
-        _Th2 = xa_be_a64_init_syms_loop(lists:reverse(xa_cmod_xcmsymord(Cmod1)), Cmod1, _Th1),
-        xa_be_a64_init_bigs_loop(lists:reverse(xa_cmod_xcmbigord(Cmod1)), Cmod1, _Th2)
+    SymRev = case al_truthy(SymLp) of
+        true -> xa_be_a64_init_syms_packed(Rsyms, Cmod1, nil);
+        false -> xa_be_a64_init_syms_loop(Rsyms, Cmod1, nil)
     end,
+    SymbigRev = xa_be_a64_init_bigs_loop(lists:reverse(xa_cmod_xcmbigord(Cmod1)), Cmod1, SymRev),
     St0 = [nil, nil, Cmod1],
     St0a = xa_be_a64_emit([lbl, Initlbl], St0),
     St0b = case (al_truthy(SbP) orelse (Allowskip =:= nil orelse Allowskip =:= [])) of
@@ -624,14 +671,15 @@ xa_be_a64_init_program_core(Initlbl, Allowskip, Cmod, Rquos, TopFn, FnLblMap) ->
         false -> St0a
     end,
     St1 = begin
-        _Th1_1 = St0b,
-        _Th2_1 = xa_be_a64_emit(['stp-pre', 29, 30, 31, -2], _Th1_1),
-        _Th3 = xa_be_a64_emit(['mov-rr', 29, 31], _Th2_1),
+        _Th1 = St0b,
+        _Th2 = xa_be_a64_emit(['stp-pre', 29, 30, 31, -2], _Th1),
+        _Th3 = xa_be_a64_emit(['mov-rr', 29, 31], _Th2),
         _Th4 = xa_be_a64_sub_sp(TotBelow, _Th3),
         _Th5 = xa_be_a64_emit_imm64(16, Nslots, _Th4),
         _Th6 = xa_be_a64_emit(['stur-x', 16, 29, -8], _Th5),
         _Th7 = xa_be_a64_emit([movz, 16, 7, 0], _Th6),
-        xa_be_a64_init_nil_slots_loop(0, Nslots, _Th7)
+        _Th8 = xa_be_a64_init_nil_slots_loop(0, Nslots, _Th7),
+        xa_be_a64_save_raw_pairs(x, RawSv, _Th8)
     end,
     St2 = [
         xa_rev_prepend(lists:reverse(QuocodeRev), xa_rev_prepend(lists:reverse(SymbigRev), al_nth(0, St1))),
@@ -652,22 +700,23 @@ xa_be_a64_init_program_core(Initlbl, Allowskip, Cmod, Rquos, TopFn, FnLblMap) ->
     St4 = case al_truthy(SplitXao) of
         true ->
             StEnd = begin
-                _Th1_2 = St2,
-                _Th2_2 = xa_be_a64_emit(['mov-rr', 31, 29], _Th1_2),
-                _Th3_1 = xa_be_a64_emit(['ldp-post', 29, 30, 31, 2], _Th2_2),
-                xa_be_a64_emit([ret], _Th3_1)
+                _Th1_1 = St2,
+                _Th2_1 = xa_be_a64_restore_raw_pairs(x, RawSv, _Th1_1),
+                _Th3_1 = xa_be_a64_emit(['mov-rr', 31, 29], _Th2_1),
+                _Th4_1 = xa_be_a64_emit(['ldp-post', 29, 30, 31, 2], _Th3_1),
+                xa_be_a64_emit([ret], _Th4_1)
             end,
             case al_truthy(HasTop) of
                 true ->
-                    _Th1_3 = StEnd,
-                    _Th2_3 = xa_be_a64_emit([lbl, ("xa_top_" ++ xa_cmod_xcmobjpfx(Cmod1))], _Th1_3),
-                    _Th3_2 = xa_be_a64_emit(['stp-pre', 29, 30, 31, -2], _Th2_3),
-                    _Th4_1 = xa_be_a64_emit(['mov-rr', 29, 31], _Th3_2),
-                    _Th5_1 = xa_be_a64_emit(['sub-i', 31, 31, 16], _Th4_1),
+                    _Th1_2 = StEnd,
+                    _Th2_2 = xa_be_a64_emit([lbl, ("xa_top_" ++ xa_cmod_xcmobjpfx(Cmod1))], _Th1_2),
+                    _Th3_2 = xa_be_a64_emit(['stp-pre', 29, 30, 31, -2], _Th2_2),
+                    _Th4_2 = xa_be_a64_emit(['mov-rr', 29, 31], _Th3_2),
+                    _Th5_1 = xa_be_a64_emit(['sub-i', 31, 31, 16], _Th4_2),
                     _Th6_1 = xa_be_a64_emit([movz, 16, 0, 0], _Th5_1),
                     _Th7_1 = xa_be_a64_emit(['stur-x', 16, 29, -8], _Th6_1),
-                    _Th8 = xa_be_a64_emit(['adr-lbl', 16, "rt_opt_sbworker"], _Th7_1),
-                    _Th9 = xa_be_a64_emit(['ldr-x', 16, 16, 0], _Th8),
+                    _Th8_1 = xa_be_a64_emit(['adr-lbl', 16, "rt_opt_sbworker"], _Th7_1),
+                    _Th9 = xa_be_a64_emit(['ldr-x', 16, 16, 0], _Th8_1),
                     _Th10 = xa_be_a64_emit(['cmp-i', 16, 0], _Th9),
                     _Th11 = xa_be_a64_emit([bcond, "ne", SkipLbl], _Th10),
                     _Th12 = xa_be_a64_emit([bl, xa_be_a64_fn_lbl(TopFn, FnLblMap)], _Th11),
@@ -691,21 +740,22 @@ xa_be_a64_init_program_core(Initlbl, Allowskip, Cmod, Rquos, TopFn, FnLblMap) ->
                 true ->
                     case (al_truthy(Allowskip) andalso (SbP =:= nil orelse SbP =:= [])) of
                         true ->
-                            _Th1_4 = St2b,
-                            _Th2_4 = xa_be_a64_emit(['adr-lbl', 16, "rt_opt_sbworker"], _Th1_4),
-                            _Th3_3 = xa_be_a64_emit(['ldr-x', 16, 16, 0], _Th2_4),
-                            _Th4_2 = xa_be_a64_emit(['cmp-i', 16, 0], _Th3_3),
-                            _Th5_2 = xa_be_a64_emit([bcond, "ne", SkipLbl], _Th4_2),
+                            _Th1_3 = St2b,
+                            _Th2_3 = xa_be_a64_emit(['adr-lbl', 16, "rt_opt_sbworker"], _Th1_3),
+                            _Th3_3 = xa_be_a64_emit(['ldr-x', 16, 16, 0], _Th2_3),
+                            _Th4_3 = xa_be_a64_emit(['cmp-i', 16, 0], _Th3_3),
+                            _Th5_2 = xa_be_a64_emit([bcond, "ne", SkipLbl], _Th4_3),
                             _Th6_2 = xa_be_a64_emit([bl, xa_be_a64_fn_lbl(TopFn, FnLblMap)], _Th5_2),
                             xa_be_a64_emit([lbl, SkipLbl], _Th6_2);
                         false -> xa_be_a64_emit([bl, xa_be_a64_fn_lbl(TopFn, FnLblMap)], St2b)
                     end;
                 false -> St2b
             end,
-            _Th1_5 = St3,
-            _Th2_5 = xa_be_a64_emit(['mov-rr', 31, 29], _Th1_5),
-            _Th3_4 = xa_be_a64_emit(['ldp-post', 29, 30, 31, 2], _Th2_5),
-            xa_be_a64_emit([ret], _Th3_4)
+            _Th1_4 = St3,
+            _Th2_4 = xa_be_a64_restore_raw_pairs(x, RawSv, _Th1_4),
+            _Th3_4 = xa_be_a64_emit(['mov-rr', 31, 29], _Th2_4),
+            _Th4_4 = xa_be_a64_emit(['ldp-post', 29, 30, 31, 2], _Th3_4),
+            xa_be_a64_emit([ret], _Th4_4)
     end,
     al_cons(al_nth(2, St4), lists:reverse(al_nth(0, St4))).
 

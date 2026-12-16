@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 139 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 140 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -683,6 +683,40 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_be_a64_trampoline_ir_shaken(cli_main_p, true, true);
 }
 
+/// Emit a compact GC-safe AArch64 startup loop interning contiguous `xsym_*` globals from packed `xsymp_<id0>`
+/// (uses callee-saved raw `x23` = slot offset and `x24` = packed byte offset, saved/restored by caller).
+// local
+[[nodiscard]] AlVal xa_be_a64_init_syms_packed(auto symord, auto cmod, auto acc) {
+  const auto n = xa_list_len(symord);
+  const auto sid0 = al_head(al_head(symord));
+  const auto slbl0 = xa_obj_sym("xsym_", sid0, cmod);
+  const auto plbl0 = xa_obj_sym("xsymp_", sid0, cmod);
+  const auto pfx = xa_cmod_xcmobjpfx(cmod);
+  const auto l_lp = al_cat(".Lasi_lp_", pfx);
+  const auto l_dn = al_cat(".Lasi_dn_", pfx);
+  const auto end_off = al_fx_mul(n, int64_t{8});
+  [[maybe_unused]] const auto _x_th_1 = acc;
+  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{23}, int64_t{0}, int64_t{0}), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("movz"), int64_t{24}, int64_t{0}, int64_t{0}), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("lbl"), l_lp), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit_imm64_onto(int64_t{16}, end_off, _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("cmp-r"), int64_t{23}, int64_t{16}), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("bcond"), "cs", l_dn), _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("adr-lbl"), int64_t{0}, plbl0), _x_th_7);
+  [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{24}), _x_th_8);
+  [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("ldr-b"), int64_t{1}, int64_t{0}, int64_t{0}), _x_th_9);
+  [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{1}), _x_th_10);
+  [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("add-i"), int64_t{16}, int64_t{1}, int64_t{2}), _x_th_11);
+  [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("add-r"), int64_t{24}, int64_t{24}, int64_t{16}), _x_th_12);
+  [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("bl"), "rt_intern_buf"), _x_th_13);
+  [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("adr-lbl"), int64_t{16}, slbl0), _x_th_14);
+  [[maybe_unused]] const auto _x_th_16 = al_cons(al_list(al_sym("add-r"), int64_t{16}, int64_t{16}, int64_t{23}), _x_th_15);
+  [[maybe_unused]] const auto _x_th_17 = al_cons(al_list(al_sym("str-x"), int64_t{0}, int64_t{16}, int64_t{0}), _x_th_16);
+  [[maybe_unused]] const auto _x_th_18 = al_cons(al_list(al_sym("add-i"), int64_t{23}, int64_t{23}, int64_t{8}), _x_th_17);
+  [[maybe_unused]] const auto _x_th_19 = al_cons(al_list(al_sym("b"), l_lp), _x_th_18);
+  return al_cons(al_list(al_sym("lbl"), l_dn), _x_th_19);
+}
+
 /// Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
 /// Emit startup code interning every static symbol literal via `rt_intern_buf` into its `xsym_*` global.
 [[nodiscard]] AlVal xa_be_a64_init_syms_loop(auto symord, auto cmod, auto acc) {
@@ -1203,8 +1237,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto nq0 = al_nth(int64_t{0}, qr);
   const auto cmod1 = al_nth(int64_t{1}, qr);
   const auto quocode_rev = al_nth(int64_t{2}, qr);
+  const auto rsyms = al_reverse(xa_cmod_xcmsymord(cmod1));
+  const auto sym_lp = xa_init_syms_loop_p(rsyms);
   const auto nslots = xa_frame_slots_check(al_if((al_mod(al_fx_add(int64_t{1}, nq0), int64_t{2}) == int64_t{1}), [&]() { return al_fx_add(nq0, int64_t{1}); }, [&]() { return nq0; }));
-  const auto tot_below = al_fx_mul(int64_t{8}, al_fx_add(int64_t{1}, nslots));
+  const auto tot_gc = al_fx_mul(int64_t{8}, al_fx_add(int64_t{1}, nslots));
+  const auto tot_below = al_if(al_truthy(sym_lp), [&]() { return al_fx_add(tot_gc, int64_t{16}); }, [&]() { return tot_gc; });
+  const auto raw_sv = [&]() -> AlVal {
+    if (al_truthy(sym_lp)) {
+      return al_list(
+        al_cons("x23", al_fx_sub(int64_t{0}, al_fx_add(tot_gc, int64_t{8}))),
+        al_cons("x24", al_fx_sub(int64_t{0}, al_fx_add(tot_gc, int64_t{16})))
+      );
+    } else {
+      return nullptr;
+    }
+  }();
   const auto sb_p = xa_cmod_sandbox_p(cmod1);
   [[maybe_unused]] const auto _sb_fchk = [&]() -> AlVal {
     if (al_truthy(sb_p) && (tot_below > int64_t{32768})) {
@@ -1213,11 +1260,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return true;
     }
   }();
-  const auto symbig_rev = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = nullptr;
-    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_init_syms_loop(al_reverse(xa_cmod_xcmsymord(cmod1)), cmod1, _x_th_1);
-    return xa_be_a64_init_bigs_loop(al_reverse(xa_cmod_xcmbigord(cmod1)), cmod1, _x_th_2);
-  }();
+  const auto sym_rev = al_if(al_truthy(sym_lp), [&]() { return xa_be_a64_init_syms_packed(rsyms, cmod1, nullptr); }, [&]() { return xa_be_a64_init_syms_loop(rsyms, cmod1, nullptr); });
+  const auto symbig_rev = xa_be_a64_init_bigs_loop(al_reverse(xa_cmod_xcmbigord(cmod1)), cmod1, sym_rev);
   const auto st0 = al_list(nullptr, nullptr, cmod1);
   const auto st0a = xa_be_a64_emit(al_list(al_sym("lbl"), initlbl), st0);
   const auto st0b = [&]() -> AlVal {
@@ -1246,7 +1290,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       _x_th_5
     );
     [[maybe_unused]] const auto _x_th_7 = xa_be_a64_emit(al_list(al_sym("movz"), int64_t{16}, int64_t{7}, int64_t{0}), _x_th_6);
-    return xa_be_a64_init_nil_slots_loop(int64_t{0}, nslots, _x_th_7);
+    [[maybe_unused]] const auto _x_th_8 = xa_be_a64_init_nil_slots_loop(int64_t{0}, nslots, _x_th_7);
+    return xa_be_a64_save_raw_pairs(al_sym("x"), raw_sv, _x_th_8);
   }();
   const auto st2 = al_list(
     xa_rev_prepend(
@@ -1269,12 +1314,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     if (al_truthy(split_xao)) {
       const auto st_end = [&]() -> AlVal {
         [[maybe_unused]] const auto _x_th_1 = st2;
-        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{31}, int64_t{29}), _x_th_1);
-        [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(
+        [[maybe_unused]] const auto _x_th_2 = xa_be_a64_restore_raw_pairs(al_sym("x"), raw_sv, _x_th_1);
+        [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{31}, int64_t{29}), _x_th_2);
+        [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(
           al_list(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
-          _x_th_2
+          _x_th_3
         );
-        return xa_be_a64_emit(al_list(al_sym("ret")), _x_th_3);
+        return xa_be_a64_emit(al_list(al_sym("ret")), _x_th_4);
       }();
       if (al_truthy(has_top)) {
         [[maybe_unused]] const auto _x_th_1 = st_end;
@@ -1336,12 +1382,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         }
       }();
       [[maybe_unused]] const auto _x_th_1 = st3;
-      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{31}, int64_t{29}), _x_th_1);
-      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_restore_raw_pairs(al_sym("x"), raw_sv, _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{31}, int64_t{29}), _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(
         al_list(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
-        _x_th_2
+        _x_th_3
       );
-      return xa_be_a64_emit(al_list(al_sym("ret")), _x_th_3);
+      return xa_be_a64_emit(al_list(al_sym("ret")), _x_th_4);
     }
   }();
   return al_cons(al_nth(int64_t{2}, st4), al_reverse(al_nth(int64_t{0}, st4)));
