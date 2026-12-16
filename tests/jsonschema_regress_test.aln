@@ -1100,8 +1100,39 @@
         (cv s-mail "idn-email rejects bad digit A-label domain" (jp/JStr "user@xn--0") nil)
         (cv s-mail "idn-email accepts canonical A-label domain" (jp/JStr "user@xn--bcher-kva.example") t)))))
 
+;; Regression: type arrays must be non-empty and unique (Draft 2020-12 / Draft-07), and JBig count keywords use exact values.
+(def case-type-array-and-jbig-nonneg () -> str
+  (let* ((s-union (schema "{'type': ['string', 'null']}"))
+         (s-max3 (match (js/js-compile (jp/JObj (put (map) "maxLength" (jp/JBig "3"))))
+                   ((res/Ok s) s) ((res/Err e) (error e))))
+         (s-min2 (match (js/js-compile (jp/JObj (put (map) "minLength" (jp/JBig "2"))))
+                   ((res/Ok s) s) ((res/Err e) (error e))))
+         (s-neg0 (match (js/js-compile (jp/JObj (put (map) "minLength" (jp/JBig "-0"))))
+                   ((res/Ok s) s) ((res/Err e) (error e))))
+         (s-huge (match (js/js-compile (jp/JObj (put (map) "maxLength" (jp/JBig "99999999999999999999999999"))))
+                   ((res/Ok s) s) ((res/Err e) (error e))))
+         (s-over (match (js/js-compile (jp/JObj (put (map) "maxLength" (jp/JBig "1152921504606846976"))))
+                   ((res/Ok s) s) ((res/Err e) (error e)))))
+    (verdict "type-array-and-jbig-nonneg"
+      (->> nil
+        (ck (err? (js/js-compile-text "{\"type\": []}")) "empty type array must fail to compile")
+        (ck (err? (js/js-compile-text "{\"type\": [\"string\", \"string\"]}")) "duplicate type array must fail to compile")
+        (ck (err? (js/js-compile-text "{\"type\": [\"integer\", \"string\", \"integer\"]}")) "non-adjacent duplicate type must fail")
+        (cv s-union "unique type union accepts string" (jp/JStr "ok") t)
+        (cv s-union "unique type union accepts null" (jp/JNull) t)
+        (cv s-union "unique type union rejects integer" (jp/JInt 1) nil)
+        (cv s-max3 "JBig maxLength 3 accepts 3-char string" (jp/JStr "abc") t)
+        (cv s-max3 "JBig maxLength 3 rejects 5-char string" (jp/JStr "hello") nil)
+        (cv s-min2 "JBig minLength 2 accepts 2-char string" (jp/JStr "ab") t)
+        (cv s-min2 "JBig minLength 2 rejects 1-char string" (jp/JStr "a") nil)
+        (cv s-neg0 "JBig minLength -0 accepts empty string" (jp/JStr "") t)
+        (ck (err? (js/js-compile (jp/JObj (put (map) "minLength" (jp/JBig "-1"))))) "JBig negative minLength must fail")
+        (ck (err? (js/js-compile (jp/JObj (put (map) "maxLength" (jp/JBig "0005"))))) "malformed JBig must fail")
+        (cv s-huge "huge JBig maxLength clamps cleanly" (jp/JStr "hello") t)
+        (cv s-over "2^60 JBig maxLength clamps cleanly" (jp/JStr "hello") t)))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack) (case-fast-plans) (case-review-r112) (case-hardening-fast-paths) (case-canonical-key-jbig) (case-swar-and-disc-fast) (case-fast-review-fixes) (case-disc-bailout-parity) (case-const-enum-unique-step-budget) (case-dfa-forged-bounds) (case-utf8-error-clipping) (case-jmes-raw-escapes) (case-idn-alabel-validation)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391) (case-jmes-depth) (case-wasm-stack) (case-jmes-fusion) (case-jmes-deep-o1-stack) (case-patch-steps) (case-patch-caps-and-wasm-stack) (case-fast-plans) (case-review-r112) (case-hardening-fast-paths) (case-canonical-key-jbig) (case-swar-and-disc-fast) (case-fast-review-fixes) (case-disc-bailout-parity) (case-const-enum-unique-step-budget) (case-dfa-forged-bounds) (case-utf8-error-clipping) (case-jmes-raw-escapes) (case-idn-alabel-validation) (case-type-array-and-jbig-nonneg)
     "ALL_TESTS_PASSED"))
