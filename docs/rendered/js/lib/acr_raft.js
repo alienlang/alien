@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 157 fns, 15 structs | 90 effectful]
+// [Alien pure view (js) | 155 fns, 16 structs | 91 effectful]
 // effects: spawn=11
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -52,12 +52,6 @@ function al_div(a, b) { // integers (BigInt): floored division (rounds toward -i
   }
   if (typeof a === "number" && typeof b === "number") return a / b;
   throw new TypeError("Cannot mix integer and float operands");
-}
-function al_mod(a, b) { // integer floored modulo: result has the sign of b
-  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
-  if (b === 0n) throw new Error("division by zero");
-  const m = a % b;
-  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -188,15 +182,29 @@ function AcrRaft__NodeRestart(replyTo, ref) { return { tag: "AcrRaft__NodeRestar
 /** @returns {AcrRaft__RaftNodeControl} */
 function AcrRaft__NodeStop() { return { tag: "AcrRaft__NodeStop" }; }
 
-/** Both mailbox hops can carry an inline AppendEntries reply unchanged. */
-/** @typedef {(AcrRaft__RaftNodeControl | rw.Packedappend)} AcrRaft__RaftNodeMsg */
+/** Flat single-key client 'put request shared across client -> router -> leader hops without nested wrappers. */
+class AcrRaft__FastPut {
+  constructor(replyTo, ref, target, key, val) {
+    this.replyTo = replyTo;
+    this.ref = ref;
+    this.target = target;
+    this.key = key;
+    this.val = val;
+    Object.freeze(this);
+  }
+}
 
-/** The router holds either format during reordering; this wrapper never goes on the wire. */
-/** @typedef {{ tag: "AcrRaft__TransportRpc", rpc: AcrRaft__RaftRpc } | { tag: "AcrRaft__TransportPacked", packed: rw.Packedappend }} AcrRaft__RaftTransport */
+/** Both mailbox hops can carry an inline AppendEntries reply, flat put AppendEntries, or flat client put unchanged. */
+/** @typedef {(AcrRaft__RaftNodeControl | rw.Packedappend | rw.Fastputappend | AcrRaft__FastPut)} AcrRaft__RaftNodeMsg */
+
+/** The router holds any wire format during reordering; this wrapper never goes on the wire. */
+/** @typedef {{ tag: "AcrRaft__TransportRpc", rpc: AcrRaft__RaftRpc } | { tag: "AcrRaft__TransportPacked", packed: rw.Packedappend } | { tag: "AcrRaft__TransportPut", put: rw.Fastputappend }} AcrRaft__RaftTransport */
 /** @param {AcrRaft__RaftRpc} rpc @returns {AcrRaft__RaftTransport} */
 function AcrRaft__TransportRpc(rpc) { return { tag: "AcrRaft__TransportRpc", rpc }; }
 /** @param {rw.Packedappend} packed @returns {AcrRaft__RaftTransport} */
 function AcrRaft__TransportPacked(packed) { return { tag: "AcrRaft__TransportPacked", packed }; }
+/** @param {rw.Fastputappend} put @returns {AcrRaft__RaftTransport} */
+function AcrRaft__TransportPut(put) { return { tag: "AcrRaft__TransportPut", put }; }
 
 /** Messages accepted by a replica's private heartbeat ticker actor. */
 /** @typedef {{ tag: "AcrRaft__TickStop" }} AcrRaft__RaftTickMsg */
@@ -244,8 +252,8 @@ function AcrRaft__RouterStoreDone(tok, ok) { return { tag: "AcrRaft__RouterStore
 /** @param {Pid<AcrRaft__RaftReplyMsg>} replyTo @param {bigint} ref @returns {AcrRaft__RaftRouterControl} */
 function AcrRaft__RouterStop(replyTo, ref) { return { tag: "AcrRaft__RouterStop", replyTo, ref }; }
 
-/** Packed replies carry the two routing ids alongside the reply itself. */
-/** @typedef {(AcrRaft__RaftRouterControl | rw.Packedappend)} AcrRaft__RaftRouterMsg */
+/** Packed replies, flat put AppendEntries, and flat client puts share both router hops unchanged. */
+/** @typedef {(AcrRaft__RaftRouterControl | rw.Packedappend | rw.Fastputappend | AcrRaft__FastPut)} AcrRaft__RaftRouterMsg */
 
 /** Opaque handle to a running Raft transport router and its replica actors. */
 class AcrRaft__RaftCluster {
@@ -279,7 +287,7 @@ class AcrRaft__RaftPendRead {
 
 /** Actor-private runtime of one replica: Raft state, dynamic voters, storage handle, and pending calls. */
 class AcrRaft__RaftNodeRt {
-  constructor(st, n, router, votes, leaderHint, round, acked, pendW, pendR, down, idle, leaderIdle, ticker, voters, snapVoters, configIndex, store, storeSeq) {
+  constructor(st, n, router, votes, leaderHint, round, acked, pendW, pendIdx, pendOne, pendR, down, idle, leaderIdle, ticker, voters, snapVoters, configIndex, store, storeSeq) {
     this.st = st;
     this.n = n;
     this.router = router;
@@ -288,6 +296,8 @@ class AcrRaft__RaftNodeRt {
     this.round = round;
     this.acked = acked;
     this.pendW = pendW;
+    this.pendIdx = pendIdx;
+    this.pendOne = pendOne;
     this.pendR = pendR;
     this.down = down;
     this.idle = idle;
@@ -302,11 +312,15 @@ class AcrRaft__RaftNodeRt {
   }
 }
 
-/** Transport router state: replica pids, dynamic voters, immutable init-voters, liveness, discovery, storage, chaos. */
+/** Transport router state: replica pids, dense fast-path table, dynamic voters, liveness, discovery, storage, chaos. */
 class AcrRaft__RaftRouterSt {
-  constructor(n, nodes, voters, initVoters, store, groups, alive, terms, roles, cachedLeader, nextRef, dropEvery, dupEvery, reorderEvery, counterOffset, heldFrom, heldTo, held, statFwd, statDrop, statDup, statReord) {
+  constructor(n, nodes, nodeVec, aliveMask, leaderPid, noChaos, voters, initVoters, store, groups, alive, terms, roles, cachedLeader, nextRef, dropEvery, dupEvery, reorderEvery, counterOffset, heldFrom, heldTo, held, statFwd, statDrop, statDup, statReord) {
     this.n = n;
     this.nodes = nodes;
+    this.nodeVec = nodeVec;
+    this.aliveMask = aliveMask;
+    this.leaderPid = leaderPid;
+    this.noChaos = noChaos;
     this.voters = voters;
     this.initVoters = initVoters;
     this.store = store;
@@ -375,17 +389,11 @@ function acr_raft__rcallAs(cluster, msgCtor, args, default_, pat, expr) {
   ];
 }
 
-/**
- * Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term.
- * so replicas rarely split votes.
- */
+/** Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term. */
 // local
 /** @param {AcrRaft__RaftNodeState} st @param {bigint} n @param {boolean} hasStore @returns {bigint} */
 function acr_raft__electionTicks(st, n, hasStore) {
-  const slots = ((n > 0n) ? n : 1n);
-  const r0 = al_mod((acr_raft__raftnodestateId(st) & 1152921504606846975n), slots);
-  const r1 = al_mod((acr_raft__raftnodestateTerm(st) & 1152921504606846975n), slots);
-  return al_wrap((rw.minElectionTicksFor(hasStore) + al_wrap((rw.electionStaggerFor(hasStore) * al_mod(al_wrap((r0 + al_wrap((3n * r1)))), slots)))));
+  return rw.electionTicksCalc(acr_raft__raftnodestateId(st), acr_raft__raftnodestateTerm(st), n, hasStore);
 }
 
 /** Return true when votes form a strict majority of total replicas without 61-bit multiply overflow. */
@@ -609,27 +617,6 @@ function acr_raft__becomeFollower(st) {
   }
 }
 
-/** Apply one replicated key/value command atomically, returning updated map and CAS status. */
-// local
-/** @param {ReadonlyMap<string, string>} kv @param {AcrRaft__RaftCommand} cmd @returns {[ReadonlyMap<string, string>, boolean]} */
-function acr_raft__applyCommandRes(kv, cmd) {
-  const tag = al_at(cmd, 0n);
-  const key = al_at(cmd, 1n);
-  if (al_eq(tag, sym("put"))) {
-    return cons(mapPut(kv, key, al_at(cmd, 2n)), true);
-  } else if (al_eq(tag, sym("del"))) {
-    return cons((kv.has(key) ? mapDel(kv, key) : kv), true);
-  } else if (al_eq(tag, sym("cas"))) {
-    if ((kv.has(key) && al_equal((kv.get(key) ?? null), al_at(cmd, 2n)))) {
-      return cons(mapPut(kv, key, al_at(cmd, 3n)), true);
-    } else {
-      return cons(kv, null);
-    }
-  } else {
-    return cons(kv, true);
-  }
-}
-
 /** Advance the application cursor and its KV image in one state allocation. */
 // local
 /** @param {AcrRaft__RaftNodeState} st @param {bigint} idx @param {ReadonlyMap<string, string>} kv @returns {AcrRaft__RaftNodeState} */
@@ -667,7 +654,7 @@ function acr_raft__applyCollect(st, collect, results) {
   if ((e === null)) {
     return cons(st, results);
   } else {
-    const res = acr_raft__applyCommandRes(acr_raft__raftnodestateKv(st), acr_raft__raftlogentryCmd(e));
+    const res = rw.applyCommandRes(acr_raft__raftnodestateKv(st), acr_raft__raftlogentryCmd(e));
     return acr_raft__applyCollect(acr_raft__stWithApplied(st, idx, head(res)), collect, (al_truthy(collect) ? cons(cons(idx, tail(res)), results) : results));
   }
 }
@@ -730,22 +717,43 @@ function acr_raft__raftHandleVoteReply(st, replyTerm, granted) {
   }
 }
 
+/** Append a prebuilt entry on a leader in one state allocation, updating log, tail, next-index and match-index. */
+// local
+/** @param {AcrRaft__RaftNodeState} st @param {AcrRaft__RaftLogEntry} e @returns {AcrRaft__RaftNodeState} */
+function acr_raft__stLeaderAppend(st, e) {
+  const idx = acr_raft__raftlogentryIndex(e);
+  const id = acr_raft__raftnodestateId(st);
+  return acr_raft__makeRaftnodestate(
+    id,
+    acr_raft__raftnodestateTerm(st),
+    acr_raft__raftnodestateRole(st),
+    acr_raft__raftnodestateVotedFor(st),
+    mapPut(acr_raft__raftnodestateLog(st), idx, e),
+    idx,
+    acr_raft__raftlogentryTerm(e),
+    acr_raft__raftnodestateCommitIndex(st),
+    acr_raft__raftnodestateLastApplied(st),
+    acr_raft__raftnodestateSnapshotIndex(st),
+    acr_raft__raftnodestateSnapshotTerm(st),
+    acr_raft__raftnodestateSnapshotKv(st),
+    acr_raft__raftnodestateKv(st),
+    mapPut(acr_raft__raftnodestateNextIndex(st), id, al_wrap((idx + 1n))),
+    mapPut(acr_raft__raftnodestateMatchIndex(st), id, idx),
+    acr_raft__raftnodestateAlive(st)
+  );
+}
+
 /** Append a client command at last-index + 1 in the leader's current term (O(log n), wrap-safe). */
 /** @param {AcrRaft__RaftNodeState} st @param {AcrRaft__RaftCommand} cmd @returns {AcrRaft__RaftNodeState} */
 function acr_raft__raftClientAppend(st, cmd) {
   if ((acr_raft__raftnodestateLastIndex(st) >= 1152921504606846973n)) {
     return st;
   } else {
-    const idx = al_wrap((acr_raft__raftnodestateLastIndex(st) + 1n));
-    const id = acr_raft__raftnodestateId(st);
-    const st1 = acr_raft__stAppend(st, acr_raft__makeRaftlogentry(acr_raft__raftnodestateTerm(st), idx, cmd));
-    return acr_raft__raftnodestateWithMatchIndex(
-      acr_raft__raftnodestateWithNextIndex(
-        st1,
-        mapPut(acr_raft__raftnodestateNextIndex(st1), id, al_wrap((idx + 1n)))
-      ),
-      mapPut(acr_raft__raftnodestateMatchIndex(st1), id, idx)
-    );
+    return acr_raft__stLeaderAppend(st, acr_raft__makeRaftlogentry(
+      acr_raft__raftnodestateTerm(st),
+      al_wrap((acr_raft__raftnodestateLastIndex(st) + 1n)),
+      cmd
+    ));
   }
 }
 
@@ -954,31 +962,6 @@ function acr_raft__raftReadReady(st) {
   );
 }
 
-/** True when command cmd is a Raft §6 membership configuration entry. */
-// local
-/** @param {AcrRaft__RaftCommand} cmd @returns {boolean} */
-function acr_raft__configCmdP(cmd) {
-  const tag = al_at(cmd, 0n);
-  return (al_eq(tag, sym("cfg-add")) || al_eq(tag, sym("cfg-rem")));
-}
-
-/** Apply one config entry to voter list vs. */
-// local
-/** @param {readonly bigint[]} vs @param {AcrRaft__RaftCommand} cmd @returns {readonly bigint[]} */
-function acr_raft__applyCfgCmd(vs, cmd) {
-  const tag = al_at(cmd, 0n);
-  const nid = rs.parseNodeId(al_at(cmd, 1n));
-  if ((nid < 0n)) {
-    return vs;
-  } else if (al_eq(tag, sym("cfg-add"))) {
-    return rs.votersAdd(vs, nid);
-  } else if (al_eq(tag, sym("cfg-rem"))) {
-    return rs.votersRem(vs, nid);
-  } else {
-    return vs;
-  }
-}
-
 /** Replay configuration changes in chronological order, retaining the latest config index. */
 // local
 /** @param {readonly AcrRaft__RaftLogEntry[]} es @param {readonly bigint[]} vs @param {bigint} cidx @returns {[readonly bigint[], bigint]} */
@@ -988,8 +971,8 @@ function acr_raft__replayConfig(es, vs, cidx) {
   } else {
     const e = head(es);
     const cmd = acr_raft__raftlogentryCmd(e);
-    if (al_truthy(acr_raft__configCmdP(cmd))) {
-      return acr_raft__replayConfig(tail(es), acr_raft__applyCfgCmd(vs, cmd), acr_raft__raftlogentryIndex(e));
+    if (al_truthy(rw.configCmdP(cmd))) {
+      return acr_raft__replayConfig(tail(es), rw.applyCfgCmd(vs, cmd), acr_raft__raftlogentryIndex(e));
     } else {
       return acr_raft__replayConfig(tail(es), vs, cidx);
     }
@@ -1061,54 +1044,6 @@ function acr_raft__storeAwaitForward(back, tok) {
   })();
   send(back, AcrRaft__NodeStoreDone(tok, rep));
   return sym("done");
-}
-
-/** One-shot proxy for StoreInitNode. */
-// local
-/** @param {Pid<rs.Raftstoremsg>} store @param {bigint} nid @param {readonly bigint[]} vs @param {Pid<AcrRaft__RaftNodeMsg>} back @param {bigint} tok @caps !actors @returns {string} */
-function acr_raft__proxyInit(store, nid, vs, back, tok) {
-  send(store, rs.storeinitnode(nid, vs, self()));
-  return acr_raft__storeAwaitForward(back, tok);
-}
-
-/** One-shot proxy for StoreSaveMeta. */
-// local
-/** @param {Pid<rs.Raftstoremsg>} store @param {bigint} nid @param {bigint} term @param {(bigint | null)} vf @param {readonly bigint[]} vs @param {readonly bigint[]} baseVs @param {Pid<AcrRaft__RaftNodeMsg>} back @param {bigint} tok @caps !actors @returns {string} */
-function acr_raft__proxyMeta(store, nid, term, vf, vs, baseVs, back, tok) {
-  send(store, rs.storesavemeta(nid, term, vf, vs, baseVs, self()));
-  return acr_raft__storeAwaitForward(back, tok);
-}
-
-/** One-shot proxy for StoreAppend. */
-// local
-/** @param {Pid<rs.Raftstoremsg>} store @param {bigint} nid @param {readonly rs.Walentry[]} es @param {Pid<AcrRaft__RaftNodeMsg>} back @param {bigint} tok @caps !actors @returns {string} */
-function acr_raft__proxyAppend(store, nid, es, back, tok) {
-  send(store, rs.storeappend(nid, es, self()));
-  return acr_raft__storeAwaitForward(back, tok);
-}
-
-/** One-shot proxy for StoreTruncate. */
-// local
-/** @param {Pid<rs.Raftstoremsg>} store @param {bigint} nid @param {bigint} keep @param {Pid<AcrRaft__RaftNodeMsg>} back @param {bigint} tok @caps !actors @returns {string} */
-function acr_raft__proxyTrunc(store, nid, keep, back, tok) {
-  send(store, rs.storetruncate(nid, keep, self()));
-  return acr_raft__storeAwaitForward(back, tok);
-}
-
-/** One-shot proxy for StoreSaveSnap. */
-// local
-/** @param {Pid<rs.Raftstoremsg>} store @param {bigint} nid @param {bigint} term @param {(bigint | null)} vf @param {readonly bigint[]} vs @param {bigint} sidx @param {bigint} sterm @param {readonly bigint[]} svs @param {ReadonlyMap<string, string>} skv @param {readonly rs.Walentry[]} rem @param {Pid<AcrRaft__RaftNodeMsg>} back @param {bigint} tok @caps !actors @returns {string} */
-function acr_raft__proxySnap(store, nid, term, vf, vs, sidx, sterm, svs, skv, rem, back, tok) {
-  send(store, rs.storesavesnap(nid, term, vf, vs, sidx, sterm, svs, skv, rem, self()));
-  return acr_raft__storeAwaitForward(back, tok);
-}
-
-/** One-shot proxy for StoreCloseNode. */
-// local
-/** @param {Pid<rs.Raftstoremsg>} store @param {bigint} nid @param {Pid<AcrRaft__RaftNodeMsg>} back @param {bigint} tok @caps !actors @returns {string} */
-function acr_raft__proxyClose(store, nid, back, tok) {
-  send(store, rs.storeclosenode(nid, self()));
-  return acr_raft__storeAwaitForward(back, tok);
 }
 
 /** One-shot proxy for StoreShutdown used by the router on cluster stop. */
@@ -1200,18 +1135,18 @@ function acr_raft__persistMeta(rt) {
   } else {
     const st = acr_raft__raftnodertSt(rt);
     const tok = al_wrap((acr_raft__raftnodertStoreSeq(rt) + 1n));
+    const me = self();
+    const nid = acr_raft__raftnodestateId(st);
+    const term = acr_raft__raftnodestateTerm(st);
+    const vf = acr_raft__raftnodestateVotedFor(st);
+    const vs = acr_raft__raftnodertVoters(rt);
+    const svs = acr_raft__raftnodertSnapVoters(rt);
     spawn(
-      acr_raft__proxyMeta,
-      [
-        store,
-        acr_raft__raftnodestateId(st),
-        acr_raft__raftnodestateTerm(st),
-        acr_raft__raftnodestateVotedFor(st),
-        acr_raft__raftnodertVoters(rt),
-        acr_raft__raftnodertSnapVoters(rt),
-        self(),
-        tok
-      ]
+      (() => {
+        send(store, rs.storesavemeta(nid, term, vf, vs, svs, self()));
+        return acr_raft__storeAwaitForward(me, tok);
+      }),
+      null
     );
     return cons(acr_raft__raftnodertWithStoreSeq(rt, tok), acr_raft__storeAckOk(acr_raft__awaitNodeStore(tok)));
   }
@@ -1226,15 +1161,15 @@ function acr_raft__persistAppend(rt, es) {
     return cons(rt, true);
   } else {
     const tok = al_wrap((acr_raft__raftnodertStoreSeq(rt) + 1n));
+    const nid = acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt));
+    const ws = acr_raft__entriesToWal(es, null);
+    const me = self();
     spawn(
-      acr_raft__proxyAppend,
-      [
-        store,
-        acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt)),
-        acr_raft__entriesToWal(es, null),
-        self(),
-        tok
-      ]
+      (() => {
+        send(store, rs.storeappend(nid, ws, self()));
+        return acr_raft__storeAwaitForward(me, tok);
+      }),
+      null
     );
     return cons(acr_raft__raftnodertWithStoreSeq(rt, tok), acr_raft__storeAckOk(acr_raft__awaitNodeStore(tok)));
   }
@@ -1249,9 +1184,14 @@ function acr_raft__persistTruncate(rt, keepIdx) {
     return cons(rt, true);
   } else {
     const tok = al_wrap((acr_raft__raftnodertStoreSeq(rt) + 1n));
+    const nid = acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt));
+    const me = self();
     spawn(
-      acr_raft__proxyTrunc,
-      [store, acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt)), keepIdx, self(), tok]
+      (() => {
+        send(store, rs.storetruncate(nid, keepIdx, self()));
+        return acr_raft__storeAwaitForward(me, tok);
+      }),
+      null
     );
     return cons(acr_raft__raftnodertWithStoreSeq(rt, tok), acr_raft__storeAckOk(acr_raft__awaitNodeStore(tok)));
   }
@@ -1267,23 +1207,22 @@ function acr_raft__persistSnap(rt) {
   } else {
     const st = acr_raft__raftnodertSt(rt);
     const tok = al_wrap((acr_raft__raftnodertStoreSeq(rt) + 1n));
+    const me = self();
+    const nid = acr_raft__raftnodestateId(st);
+    const term = acr_raft__raftnodestateTerm(st);
+    const vf = acr_raft__raftnodestateVotedFor(st);
+    const vs = acr_raft__raftnodertVoters(rt);
+    const sidx = acr_raft__raftnodestateSnapshotIndex(st);
+    const sterm = acr_raft__raftnodestateSnapshotTerm(st);
+    const svs = acr_raft__raftnodertSnapVoters(rt);
+    const skv = acr_raft__raftnodestateSnapshotKv(st);
     const rem = acr_raft__entriesToWal(acr_raft__raftLogEntries(st), null);
     spawn(
-      acr_raft__proxySnap,
-      [
-        store,
-        acr_raft__raftnodestateId(st),
-        acr_raft__raftnodestateTerm(st),
-        acr_raft__raftnodestateVotedFor(st),
-        acr_raft__raftnodertVoters(rt),
-        acr_raft__raftnodestateSnapshotIndex(st),
-        acr_raft__raftnodestateSnapshotTerm(st),
-        acr_raft__raftnodertSnapVoters(rt),
-        acr_raft__raftnodestateSnapshotKv(st),
-        rem,
-        self(),
-        tok
-      ]
+      (() => {
+        send(store, rs.storesavesnap(nid, term, vf, vs, sidx, sterm, svs, skv, rem, self()));
+        return acr_raft__storeAwaitForward(me, tok);
+      }),
+      null
     );
     return cons(acr_raft__raftnodertWithStoreSeq(rt, tok), acr_raft__storeAckOk(acr_raft__awaitNodeStore(tok)));
   }
@@ -1298,9 +1237,14 @@ function acr_raft__persistClose(rt) {
     return rt;
   } else {
     const tok = al_wrap((acr_raft__raftnodertStoreSeq(rt) + 1n));
+    const nid = acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt));
+    const me = self();
     spawn(
-      acr_raft__proxyClose,
-      [store, acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt)), self(), tok]
+      (() => {
+        send(store, rs.storeclosenode(nid, self()));
+        return acr_raft__storeAwaitForward(me, tok);
+      }),
+      null
     );
     acr_raft__awaitNodeStore(tok);
     return acr_raft__raftnodertWithStoreSeq(rt, tok);
@@ -1315,11 +1259,18 @@ function acr_raft__persistRecover(rt) {
   if ((store === null)) {
     return cons(rt, true);
   } else {
-    const st0 = acr_raft__raftnodertSt(rt);
-    const nid = acr_raft__raftnodestateId(st0);
+    const nid = acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt));
     const tok = al_wrap((acr_raft__raftnodertStoreSeq(rt) + 1n));
     const rt0 = acr_raft__raftnodertWithStoreSeq(rt, tok);
-    spawn(acr_raft__proxyInit, [store, nid, acr_raft__raftnodertSnapVoters(rt0), self(), tok]);
+    const svs0 = acr_raft__raftnodertSnapVoters(rt0);
+    const me = self();
+    spawn(
+      (() => {
+        send(store, rs.storeinitnode(nid, svs0, self()));
+        return acr_raft__storeAwaitForward(me, tok);
+      }),
+      null
+    );
     const __xar_m = acr_raft__awaitNodeStore(tok);
     if (false) {
       const entries = acr_raft__walToEntries(rs.raftrecoveredEntries(rec), null);
@@ -1357,19 +1308,6 @@ function acr_raft__persistRecover(rt) {
   }
 }
 
-/** Count voters in vs whose match-index is at least idx (leader counts itself only if in vs). */
-// local
-/** @param {readonly bigint[]} vs @param {bigint} idx @param {bigint} leaderId @param {bigint} leaderLast @param {ReadonlyMap<bigint, bigint>} matchMap @param {bigint} acc @returns {bigint} */
-function acr_raft__countReplicatedVoters(vs, idx, leaderId, leaderLast, matchMap, acc) {
-  if ((vs === null)) {
-    return acc;
-  } else {
-    const id = head(vs);
-    const mi = ((id === leaderId) ? leaderLast : al_map_get_or(matchMap, id, 0n));
-    return acr_raft__countReplicatedVoters(tail(vs), idx, leaderId, leaderLast, matchMap, ((mi >= idx) ? al_wrap((acc + 1n)) : acc));
-  }
-}
-
 /** Scan current-term entries downward from start-idx for the highest majority-replicated index over vs. */
 // local
 /** @param {AcrRaft__RaftNodeState} st @param {readonly bigint[]} vs @param {bigint} curTerm @param {bigint} curCommit @param {bigint} idx @returns {bigint} */
@@ -1378,7 +1316,14 @@ function acr_raft__findFigure8CommitVoters(st, vs, curTerm, curCommit, idx) {
     return curCommit;
   } else if ((!(acr_raft__raftTermAt(st, idx) === curTerm))) {
     return curCommit;
-  } else if (al_truthy(acr_raft__raftMajority(acr_raft__countReplicatedVoters(vs, idx, acr_raft__raftnodestateId(st), acr_raft__raftnodestateLastIndex(st), acr_raft__raftnodestateMatchIndex(st), 0n), al_len(vs)))) {
+  } else if (al_truthy(acr_raft__raftMajority(rw.countReplicatedVoters(
+    vs,
+    idx,
+    acr_raft__raftnodestateId(st),
+    acr_raft__raftnodestateLastIndex(st),
+    acr_raft__raftnodestateMatchIndex(st),
+    0n
+  ), al_len(vs)))) {
     return idx;
   } else {
     return acr_raft__findFigure8CommitVoters(st, vs, curTerm, curCommit, al_wrap((idx - 1n)));
@@ -1402,22 +1347,16 @@ function acr_raft__advanceCommitVoters(st, vs, startIdx) {
   }
 }
 
-/** Initialize leader next-index and match-index maps for every voter in vs. */
-// local
-/** @param {readonly bigint[]} vs @param {bigint} nextVal @param {ReadonlyMap<bigint, bigint>} ni @param {ReadonlyMap<bigint, bigint>} mi @returns {[ReadonlyMap<bigint, bigint>, ReadonlyMap<bigint, bigint>]} */
-function acr_raft__initLeaderMapsVoters(vs, nextVal, ni, mi) {
-  if ((vs === null)) {
-    return cons(ni, mi);
-  } else {
-    return acr_raft__initLeaderMapsVoters(tail(vs), nextVal, mapPut(ni, head(vs), nextVal), mapPut(mi, head(vs), 0n));
-  }
-}
-
 /** Promote candidate to leader over dynamic voter set vs and append current-term no-op. */
 // local
 /** @param {AcrRaft__RaftNodeState} st @param {readonly bigint[]} vs @returns {AcrRaft__RaftNodeState} */
 function acr_raft__becomeLeaderVoters(st, vs) {
-  const maps = acr_raft__initLeaderMapsVoters(vs, al_wrap((acr_raft__raftnodestateLastIndex(st) + 1n)), new Map(), new Map());
+  const maps = rw.initLeaderMapsVoters(
+    vs,
+    al_wrap((acr_raft__raftnodestateLastIndex(st) + 1n)),
+    new Map(),
+    new Map()
+  );
   const st1 = acr_raft__raftnodestateWithMatchIndex(
     acr_raft__raftnodestateWithNextIndex(acr_raft__raftnodestateWithRole(st, sym("leader")), head(maps)),
     tail(maps)
@@ -1425,7 +1364,7 @@ function acr_raft__becomeLeaderVoters(st, vs) {
   return acr_raft__raftClientAppend(st1, [sym("noop"), "", "", ""]);
 }
 
-/** AppendEntriesReply core using dynamic voter set vs. */
+/** AppendEntriesReply core using dynamic voter set vs (single state allocation on the common success path). */
 // local
 /** @param {AcrRaft__RaftNodeState} st @param {bigint} peer @param {bigint} replyTerm @param {boolean} success @param {bigint} matchIdx @param {readonly bigint[]} vs @returns {AcrRaft__RaftNodeState} */
 function acr_raft__appendReplyVoters(st, peer, replyTerm, success, matchIdx, vs) {
@@ -1437,25 +1376,50 @@ function acr_raft__appendReplyVoters(st, peer, replyTerm, success, matchIdx, vs)
     (replyTerm < acr_raft__raftnodestateTerm(st)))) {
     return st;
   } else if (al_truthy(success)) {
-    const oldMatch = al_map_get_or(acr_raft__raftnodestateMatchIndex(st), peer, 0n);
+    const miMap = acr_raft__raftnodestateMatchIndex(st);
+    const oldMatch = al_map_get_or(miMap, peer, 0n);
     const newMatch = ((matchIdx > oldMatch) ? matchIdx : oldMatch);
-    const capped = (
-      (newMatch > acr_raft__raftnodestateLastIndex(st))
-        ? acr_raft__raftnodestateLastIndex(st)
-        : newMatch
+    const last = acr_raft__raftnodestateLastIndex(st);
+    const capped = ((newMatch > last) ? last : newMatch);
+    const ni1 = mapPut(acr_raft__raftnodestateNextIndex(st), peer, al_wrap((capped + 1n)));
+    const mi1 = mapPut(miMap, peer, capped);
+    const curC = acr_raft__raftnodestateCommitIndex(st);
+    const newC = (
+      ((capped > oldMatch) && (capped > curC))
+        ? (() => {
+          const curT = acr_raft__raftnodestateTerm(st);
+          const id = acr_raft__raftnodestateId(st);
+          const nv = al_len(vs);
+          if (((nv === 3n) &&
+            (!(peer === id)) &&
+            (acr_raft__raftTermAt(st, capped) === curT) &&
+            al_truthy(rs.votersHas(vs, id)) &&
+            al_truthy(rs.votersHas(vs, peer)))) {
+            return capped;
+          } else {
+            return acr_raft__findFigure8CommitVoters(acr_raft__raftnodestateWithMatchIndex(st, mi1), vs, curT, curC, capped);
+          }
+        })()
+        : curC
     );
-    const st1 = acr_raft__raftnodestateWithMatchIndex(
-      acr_raft__raftnodestateWithNextIndex(
-        st,
-        mapPut(acr_raft__raftnodestateNextIndex(st), peer, al_wrap((capped + 1n)))
-      ),
-      mapPut(acr_raft__raftnodestateMatchIndex(st), peer, capped)
+    return acr_raft__makeRaftnodestate(
+      acr_raft__raftnodestateId(st),
+      acr_raft__raftnodestateTerm(st),
+      acr_raft__raftnodestateRole(st),
+      acr_raft__raftnodestateVotedFor(st),
+      acr_raft__raftnodestateLog(st),
+      last,
+      acr_raft__raftnodestateLastTerm(st),
+      newC,
+      acr_raft__raftnodestateLastApplied(st),
+      acr_raft__raftnodestateSnapshotIndex(st),
+      acr_raft__raftnodestateSnapshotTerm(st),
+      acr_raft__raftnodestateSnapshotKv(st),
+      acr_raft__raftnodestateKv(st),
+      ni1,
+      mi1,
+      acr_raft__raftnodestateAlive(st)
     );
-    if (((capped > oldMatch) && (capped > acr_raft__raftnodestateCommitIndex(st1)))) {
-      return acr_raft__advanceCommitVoters(st1, vs, capped);
-    } else {
-      return st1;
-    }
   } else {
     const oldNext = al_map_get_or(acr_raft__raftnodestateNextIndex(st), peer, al_wrap((acr_raft__raftnodestateLastIndex(st) + 1n)));
     const floor = al_wrap((al_map_get_or(acr_raft__raftnodestateMatchIndex(st), peer, 0n) + 1n));
@@ -1498,17 +1462,6 @@ function acr_raft__snapshotReplyVoters(st, peer, replyTerm, success, snapIndex, 
     } else {
       return st1;
     }
-  }
-}
-
-/** Count votes granted by members of vs. */
-// local
-/** @param {readonly bigint[]} vs @param {ReadonlyMap<bigint, boolean>} votes @param {bigint} acc @returns {bigint} */
-function acr_raft__countVotesVoters(vs, votes, acc) {
-  if ((vs === null)) {
-    return acc;
-  } else {
-    return acr_raft__countVotesVoters(tail(vs), votes, (al_truthy(al_map_get_or(votes, head(vs), null)) ? al_wrap((acc + 1n)) : acc));
   }
 }
 
@@ -1688,7 +1641,7 @@ function acr_raft__maybeWin(rt) {
   const st = acr_raft__raftnodertSt(rt);
   const vs = acr_raft__raftnodertVoters(rt);
   if ((al_eq(acr_raft__raftnodestateRole(st), sym("candidate")) &&
-    al_truthy(acr_raft__raftMajority(acr_raft__countVotesVoters(vs, acr_raft__raftnodertVotes(rt), 0n), al_len(vs))))) {
+    al_truthy(acr_raft__raftMajority(rw.countVotesVoters(vs, acr_raft__raftnodertVotes(rt), 0n), al_len(vs))))) {
     const st1 = acr_raft__becomeLeaderVoters(st, vs);
     const noopEntries = (
       (acr_raft__raftnodestateLastIndex(st1) > acr_raft__raftnodestateLastIndex(st))
@@ -1753,7 +1706,13 @@ function acr_raft__noteAck(rt, peer, round) {
     return rt1;
   } else {
     const vs = acr_raft__raftnodertVoters(rt1);
-    const cnt = acr_raft__countAckedVoters(vs, acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt1)), acr_raft__raftnodertAcked(rt1), round, 0n);
+    const cnt = rw.countAckedVoters(
+      vs,
+      acr_raft__raftnodestateId(acr_raft__raftnodertSt(rt1)),
+      acr_raft__raftnodertAcked(rt1),
+      round,
+      0n
+    );
     if (al_truthy(acr_raft__raftMajority(cnt, al_len(vs)))) {
       return acr_raft__raftnodertWithLeaderIdle(rt1, 0n);
     } else {
@@ -2124,7 +2083,7 @@ function acr_raft__handleConfigWrite(rt, replyTo, ref, cmd) {
         )
         : st0
     );
-    const vs1 = acr_raft__applyCfgCmd(vs, cmd);
+    const vs1 = rw.applyCfgCmd(vs, cmd);
     const entry = (acr_raft__raftnodestateLog(st1).get(idx) ?? null);
     const pw = acr_raft__makeRaftpendwrite(acr_raft__raftnodestateTerm(st1), replyTo, ref);
     const rt1 = acr_raft__setSt(rt, acr_raft__raftnodertWithSt(st1), acr_raft__raftnodertWithVoters(vs1), acr_raft__raftnodertWithConfigIndex(idx), acr_raft__raftnodertWithN(al_len(vs1)), acr_raft__raftnodertWithPendW(mapPut(acr_raft__raftnodertPendW(rt), idx, pw)));
@@ -2139,6 +2098,203 @@ function acr_raft__handleConfigWrite(rt, replyTo, ref, cmd) {
       send(acr_raft__raftnodertRouter(rt2), AcrRaft__RouterVoters(vs1));
       acr_raft__broadcastAppend(rt2, null);
       return rt2;
+    }
+  }
+}
+
+/** Replicate a freshly appended single 'put entry to caught-up voters using FastPutAppend (fallback to RpcAppendReq). */
+// local
+/** @param {AcrRaft__RaftNodeRt} rt @param {readonly bigint[]} peers @param {bigint} last @param {bigint} prev @param {bigint} prevTerm @param {AcrRaft__RaftLogEntry} entry @param {string} key @param {string} val @caps !actors @returns {boolean} */
+function acr_raft__broadcastPutFast(rt, peers, last, prev, prevTerm, entry, key, val) {
+  if ((peers === null)) {
+    return true;
+  } else {
+    const peer = head(peers);
+    const st = acr_raft__raftnodertSt(rt);
+    const id = acr_raft__raftnodestateId(st);
+    if ((peer === id)) {
+      return acr_raft__broadcastPutFast(rt, tail(peers), last, prev, prevTerm, entry, key, val);
+    } else {
+      const rawNi = al_map_get_or(acr_raft__raftnodestateNextIndex(st), peer, al_wrap((last + 1n)));
+      const ni = ((rawNi > al_wrap((last + 1n))) ? al_wrap((last + 1n)) : rawNi);
+      if ((ni === last)) {
+        const fpa = rw.packPutAppend(
+          id,
+          peer,
+          acr_raft__raftnodestateTerm(st),
+          prev,
+          prevTerm,
+          acr_raft__raftnodestateCommitIndex(st),
+          acr_raft__raftnodertRound(rt),
+          key,
+          val
+        );
+        if ((fpa === null)) {
+          acr_raft__rtSend(rt, peer, AcrRaft__RpcAppendReq(
+            acr_raft__raftnodestateTerm(st),
+            prev,
+            prevTerm,
+            [entry],
+            acr_raft__raftnodestateCommitIndex(st),
+            acr_raft__raftnodertRound(rt)
+          ));
+        } else {
+          send(acr_raft__raftnodertRouter(rt), fpa);
+          true;
+        }
+      } else {
+        true;
+      }
+      return acr_raft__broadcastPutFast(rt, tail(peers), last, prev, prevTerm, entry, key, val);
+    }
+  }
+}
+
+/** Update follower log, tail, commit, last-applied, and kv in one state allocation. */
+// local
+/** @param {AcrRaft__RaftNodeState} st @param {ReadonlyMap<bigint, AcrRaft__RaftLogEntry>} log @param {bigint} idx @param {bigint} term @param {bigint} ci @param {bigint} la @param {ReadonlyMap<string, string>} kv @returns {AcrRaft__RaftNodeState} */
+function acr_raft__stFollowerAppend(st, log, idx, term, ci, la, kv) {
+  return acr_raft__makeRaftnodestate(
+    acr_raft__raftnodestateId(st),
+    term,
+    sym("follower"),
+    acr_raft__raftnodestateVotedFor(st),
+    log,
+    idx,
+    term,
+    ci,
+    la,
+    acr_raft__raftnodestateSnapshotIndex(st),
+    acr_raft__raftnodestateSnapshotTerm(st),
+    acr_raft__raftnodestateSnapshotKv(st),
+    kv,
+    acr_raft__raftnodestateNextIndex(st),
+    acr_raft__raftnodestateMatchIndex(st),
+    acr_raft__raftnodestateAlive(st)
+  );
+}
+
+/** Handle one flat single-entry 'put AppendEntries on a follower, fusing append + single apply on the common path. */
+// local
+/** @param {AcrRaft__RaftNodeRt} rt @param {rw.Fastputappend} fpa @caps !actors @returns {AcrRaft__RaftNodeRt} */
+function acr_raft__nodeHandlePutAppend(rt, fpa) {
+  const a = rw.fastputappendA(fpa);
+  const b = rw.fastputappendB(fpa);
+  const c = rw.fastputappendC(fpa);
+  const from = rw.fpaFrom(a);
+  const term = rw.fpaTerm(a);
+  const prev = rw.fpaPrev(b);
+  const round = rw.fpaRound(b);
+  const lc = rw.fpaCommit(c);
+  const prevTerm = rw.fpaPrevTerm(c);
+  const key = rw.fastputappendKey(fpa);
+  const val = rw.fastputappendVal(fpa);
+  const idx = al_wrap((prev + 1n));
+  const st = acr_raft__raftnodertSt(rt);
+  const entry = acr_raft__makeRaftlogentry(term, idx, [sym("put"), key, val, ""]);
+  if (((acr_raft__raftnodertStore(rt) === null) &&
+    al_eq(acr_raft__raftnodestateRole(st), sym("follower")) &&
+    (term === acr_raft__raftnodestateTerm(st)) &&
+    (prev === acr_raft__raftnodestateLastIndex(st)) &&
+    (prevTerm === acr_raft__raftnodestateLastTerm(st)) &&
+    (prev >= acr_raft__raftnodestateSnapshotIndex(st)) &&
+    (idx < 1152921504606846974n))) {
+    const log1 = mapPut(acr_raft__raftnodestateLog(st), idx, entry);
+    const oldC = acr_raft__raftnodestateCommitIndex(st);
+    const cand = ((lc < idx) ? lc : idx);
+    const newC = ((cand > oldC) ? cand : oldC);
+    const la = acr_raft__raftnodestateLastApplied(st);
+    const st1 = ((newC <= la) ? acr_raft__stFollowerAppend(st, log1, idx, term, newC, la, acr_raft__raftnodestateKv(st)) : ((newC === al_wrap((la + 1n))) ? (() => {
+      const pe = (log1.get(newC) ?? null);
+      const kv1 = (
+        (pe === null)
+          ? acr_raft__raftnodestateKv(st)
+          : head(rw.applyCommandRes(acr_raft__raftnodestateKv(st), acr_raft__raftlogentryCmd(pe)))
+      );
+      return acr_raft__stFollowerAppend(st, log1, idx, term, newC, newC, kv1);
+    })() : acr_raft__raftApplyCommitted(acr_raft__stFollowerAppend(st, log1, idx, term, newC, la, acr_raft__raftnodestateKv(st)))));
+    const rt1 = acr_raft__raftnodertWithSt(rt, st1);
+    acr_raft__sendAppendReply(rt1, from, true, idx, round);
+    return acr_raft__resetLeaderContact(rt1, from);
+  } else {
+    return acr_raft__nodeHandleRpc(rt, from, AcrRaft__RpcAppendReq(term, prev, prevTerm, [entry], lc, round));
+  }
+}
+
+/** Attach a leader pending write to the fast single slot when empty, else spill into the pend-w map. */
+// local
+/** @param {AcrRaft__RaftNodeRt} rt @param {AcrRaft__RaftNodeState} st1 @param {bigint} idx @param {AcrRaft__RaftPendWrite} pw @returns {AcrRaft__RaftNodeRt} */
+function acr_raft__recordPendWrite(rt, st1, idx, pw) {
+  if (((acr_raft__raftnodertPendIdx(rt) === 0n) && (al_len(acr_raft__raftnodertPendW(rt)) === 0n))) {
+    return acr_raft__makeRaftnodert(
+      st1,
+      acr_raft__raftnodertN(rt),
+      acr_raft__raftnodertRouter(rt),
+      acr_raft__raftnodertVotes(rt),
+      acr_raft__raftnodertLeaderHint(rt),
+      acr_raft__raftnodertRound(rt),
+      acr_raft__raftnodertAcked(rt),
+      acr_raft__raftnodertPendW(rt),
+      idx,
+      pw,
+      acr_raft__raftnodertPendR(rt),
+      acr_raft__raftnodertDown(rt),
+      acr_raft__raftnodertIdle(rt),
+      acr_raft__raftnodertLeaderIdle(rt),
+      acr_raft__raftnodertTicker(rt),
+      acr_raft__raftnodertVoters(rt),
+      acr_raft__raftnodertSnapVoters(rt),
+      acr_raft__raftnodertConfigIndex(rt),
+      acr_raft__raftnodertStore(rt),
+      acr_raft__raftnodertStoreSeq(rt)
+    );
+  } else {
+    return acr_raft__raftnodertWithPendW(
+      acr_raft__raftnodertWithSt(rt, st1),
+      mapPut(acr_raft__raftnodertPendW(rt), idx, pw)
+    );
+  }
+}
+
+/** Handle a flat client 'put on the leader without ClientWrite / RaftCommand wrapper overhead. */
+// local
+/** @param {AcrRaft__RaftNodeRt} rt @param {AcrRaft__FastPut} fp @caps !actors @returns {AcrRaft__RaftNodeRt} */
+function acr_raft__nodeHandlePut(rt, fp) {
+  const st = acr_raft__raftnodertSt(rt);
+  const replyTo = acr_raft__fastputReplyTo(fp);
+  const ref_2 = acr_raft__fastputRef(fp);
+  if ((!(al_eq(acr_raft__raftnodestateRole(st), sym("leader"))))) {
+    send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResNotLeader(acr_raft__raftnodertLeaderHint(rt))));
+    return rt;
+  } else if ((!al_truthy(acr_raft__raftReadReady(st)))) {
+    send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResNotReady()));
+    return rt;
+  } else if ((acr_raft__raftnodestateLastIndex(st) >= 1152921504606846973n)) {
+    send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResBool(null)));
+    return rt;
+  } else {
+    const prev = acr_raft__raftnodestateLastIndex(st);
+    const prevTerm = acr_raft__raftnodestateLastTerm(st);
+    const idx = al_wrap((prev + 1n));
+    const term = acr_raft__raftnodestateTerm(st);
+    const key = acr_raft__fastputKey(fp);
+    const val = acr_raft__fastputVal(fp);
+    const entry = acr_raft__makeRaftlogentry(term, idx, [sym("put"), key, val, ""]);
+    const st1 = acr_raft__stLeaderAppend(st, entry);
+    const rt0 = acr_raft__recordPendWrite(rt, st1, idx, acr_raft__makeRaftpendwrite(term, replyTo, ref_2));
+    if ((acr_raft__raftnodertStore(rt) === null)) {
+      acr_raft__broadcastPutFast(rt0, acr_raft__raftnodertVoters(rt0), idx, prev, prevTerm, entry, key, val);
+      return rt0;
+    } else {
+      const pr = acr_raft__persistAppend(rt0, [entry]);
+      if ((!al_truthy(tail(pr)))) {
+        send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResBool(null)));
+        return acr_raft__raftnodertWithStoreSeq(rt, acr_raft__raftnodertStoreSeq(head(pr)));
+      } else {
+        const rt1 = head(pr);
+        acr_raft__broadcastPutFast(rt1, acr_raft__raftnodertVoters(rt1), idx, prev, prevTerm, entry, key, val);
+        return rt1;
+      }
     }
   }
 }
@@ -2161,17 +2317,19 @@ function acr_raft__nodeHandleClient(rt, replyTo, ref, req) {
       } else if ((acr_raft__raftnodestateLastIndex(st) >= 1152921504606846973n)) {
         send(replyTo, AcrRaft__RaftReply(ref, AcrRaft__ResBool(null)));
         return rt;
-      } else if (al_truthy(acr_raft__configCmdP(cmd))) {
+      } else if (al_truthy(rw.configCmdP(cmd))) {
         return acr_raft__handleConfigWrite(rt, replyTo, ref, cmd);
       } else {
-        const st1 = acr_raft__raftClientAppend(st, cmd);
-        const idx = acr_raft__raftnodestateLastIndex(st1);
-        const entry = (acr_raft__raftnodestateLog(st1).get(idx) ?? null);
-        const pw = acr_raft__makeRaftpendwrite(acr_raft__raftnodestateTerm(st1), replyTo, ref);
-        const pr = acr_raft__persistAppend(acr_raft__raftnodertWithPendW(
-          acr_raft__raftnodertWithSt(rt, st1),
-          mapPut(acr_raft__raftnodertPendW(rt), idx, pw)
-        ), [entry]);
+        const idx = al_wrap((acr_raft__raftnodestateLastIndex(st) + 1n));
+        const term = acr_raft__raftnodestateTerm(st);
+        const entry = acr_raft__makeRaftlogentry(term, idx, cmd);
+        const st1 = acr_raft__stLeaderAppend(st, entry);
+        const rt0 = acr_raft__recordPendWrite(rt, st1, idx, acr_raft__makeRaftpendwrite(term, replyTo, ref));
+        const pr = (
+          (acr_raft__raftnodertStore(rt) === null)
+            ? cons(rt0, true)
+            : acr_raft__persistAppend(rt0, [entry])
+        );
         if ((!al_truthy(tail(pr)))) {
           send(replyTo, AcrRaft__RaftReply(ref, AcrRaft__ResBool(null)));
           return acr_raft__raftnodertWithStoreSeq(rt, acr_raft__raftnodertStoreSeq(head(pr)));
@@ -2184,18 +2342,29 @@ function acr_raft__nodeHandleClient(rt, replyTo, ref, req) {
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ClientRead")) {
       const key = __xar_m.key;
-      const round = al_wrap((acr_raft__raftnodertRound(rt) + 1n));
-      const pr = acr_raft__makeRaftpendread(round, replyTo, ref, key);
+      const pr = acr_raft__makeRaftpendread(al_wrap((acr_raft__raftnodertRound(rt) + 1n)), replyTo, ref, key);
       return acr_raft__leaderRound(acr_raft__raftnodertWithPendR(rt, cons(pr, acr_raft__raftnodertPendR(rt))));
     }
     return null;
   }
 }
 
-/**
- * Reply to pending writes whose indices were just applied, confirming only entries whose
- * committed term matches the term in which the client's command was appended.
- */
+/** Answer one pending write if its committed term matches the term in which it was appended. */
+// local
+/** @param {AcrRaft__RaftPendWrite} pw @param {boolean} ok @param {bigint} entryTerm @caps !actors @returns {boolean} */
+function acr_raft__replyPendWrite(pw, ok, entryTerm) {
+  send(
+    acr_raft__raftpendwriteReplyTo(pw),
+    (
+      (al_truthy(ok) && (entryTerm === acr_raft__raftpendwriteTerm(pw)))
+        ? cons(sym("raft-write-ok"), acr_raft__raftpendwriteRef(pw))
+        : AcrRaft__RaftReply(acr_raft__raftpendwriteRef(pw), AcrRaft__ResBool(null))
+    )
+  );
+  return true;
+}
+
+/** Reply to pending writes whose indices were just applied, handling both the fast single slot and pend-w map. */
 // local
 /** @param {AcrRaft__RaftNodeRt} rt @param {readonly [bigint, boolean][]} results @caps !actors @returns {AcrRaft__RaftNodeRt} */
 function acr_raft__answerWrites(rt, results) {
@@ -2204,21 +2373,20 @@ function acr_raft__answerWrites(rt, results) {
   } else {
     const idx = head(head(results));
     const ok = tail(head(results));
-    const pend = acr_raft__raftnodertPendW(rt);
-    const pw = (pend.get(idx) ?? null);
-    if ((pw === null)) {
-      return acr_raft__answerWrites(rt, tail(results));
+    const pidx = acr_raft__raftnodertPendIdx(rt);
+    const pone = acr_raft__raftnodertPendOne(rt);
+    if (((idx === pidx) && (!(pone === null)))) {
+      acr_raft__replyPendWrite(pone, ok, acr_raft__raftTermAt(acr_raft__raftnodertSt(rt), idx));
+      return acr_raft__answerWrites(acr_raft__raftnodertWithPendOne(acr_raft__raftnodertWithPendIdx(rt, 0n), null), tail(results));
     } else {
-      send(
-        acr_raft__raftpendwriteReplyTo(pw),
-        (
-          (al_truthy(ok) &&
-            (acr_raft__raftTermAt(acr_raft__raftnodertSt(rt), idx) === acr_raft__raftpendwriteTerm(pw)))
-            ? cons(sym("raft-write-ok"), acr_raft__raftpendwriteRef(pw))
-            : AcrRaft__RaftReply(acr_raft__raftpendwriteRef(pw), AcrRaft__ResBool(null))
-        )
-      );
-      return acr_raft__answerWrites(acr_raft__raftnodertWithPendW(rt, mapDel(pend, idx)), tail(results));
+      const pend = acr_raft__raftnodertPendW(rt);
+      const pw = (pend.get(idx) ?? null);
+      if ((pw === null)) {
+        return acr_raft__answerWrites(rt, tail(results));
+      } else {
+        acr_raft__replyPendWrite(pw, ok, acr_raft__raftTermAt(acr_raft__raftnodertSt(rt), idx));
+        return acr_raft__answerWrites(acr_raft__raftnodertWithPendW(rt, mapDel(pend, idx)), tail(results));
+      }
     }
   }
 }
@@ -2255,18 +2423,6 @@ function acr_raft__failReads(reads) {
   }
 }
 
-/** Count voters in vs (self included if in vs) that acknowledged a heartbeat round >= round. */
-// local
-/** @param {readonly bigint[]} vs @param {bigint} selfId @param {ReadonlyMap<bigint, bigint>} acked @param {bigint} round @param {bigint} acc @returns {bigint} */
-function acr_raft__countAckedVoters(vs, selfId, acked, round, acc) {
-  if ((vs === null)) {
-    return acc;
-  } else {
-    const id = head(vs);
-    return acr_raft__countAckedVoters(tail(vs), selfId, acked, round, (((id === selfId) || (al_map_get_or(acked, id, 0n) >= round)) ? al_wrap((acc + 1n)) : acc));
-  }
-}
-
 /** Serve every pending read whose heartbeat round reached a quorum once the ReadIndex gate holds. */
 // local
 /** @param {AcrRaft__RaftNodeRt} rt @param {readonly AcrRaft__RaftPendRead[]} reads @param {readonly AcrRaft__RaftPendRead[]} keep @caps !actors @returns {AcrRaft__RaftNodeRt} */
@@ -2279,7 +2435,13 @@ function acr_raft__answerReads(rt, reads, keep) {
     const vs = acr_raft__raftnodertVoters(rt);
     const ready = (
       al_truthy(acr_raft__raftReadReady(st))
-        ? acr_raft__raftMajority(acr_raft__countAckedVoters(vs, acr_raft__raftnodestateId(st), acr_raft__raftnodertAcked(rt), acr_raft__raftpendreadRound(pr), 0n), al_len(vs))
+        ? acr_raft__raftMajority(rw.countAckedVoters(
+          vs,
+          acr_raft__raftnodestateId(st),
+          acr_raft__raftnodertAcked(rt),
+          acr_raft__raftpendreadRound(pr),
+          0n
+        ), acr_raft__raftnodertN(rt))
         : null
     );
     if (al_truthy(ready)) {
@@ -2343,6 +2505,56 @@ function acr_raft__nodeCompactNow(rt) {
   }
 }
 
+/** Apply committed entries and answer pending writes, fast-pathing a single committed entry matching pend-one. */
+// local
+/** @param {AcrRaft__RaftNodeRt} rt @param {AcrRaft__RaftNodeState} st @caps !actors @returns {AcrRaft__RaftNodeRt} */
+function acr_raft__applyAndAnswer(rt, st) {
+  const ci = acr_raft__raftnodestateCommitIndex(st);
+  const la = acr_raft__raftnodestateLastApplied(st);
+  const pidx = acr_raft__raftnodertPendIdx(rt);
+  const pone = acr_raft__raftnodertPendOne(rt);
+  if (((ci === al_wrap((la + 1n))) && (pidx === ci) && (!(pone === null)))) {
+    const e = (acr_raft__raftnodestateLog(st).get(ci) ?? null);
+    if ((e === null)) {
+      return acr_raft__raftnodertWithSt(rt, st);
+    } else {
+      const res = rw.applyCommandRes(acr_raft__raftnodestateKv(st), acr_raft__raftlogentryCmd(e));
+      const st1 = acr_raft__stWithApplied(st, ci, head(res));
+      acr_raft__replyPendWrite(pone, tail(res), acr_raft__raftlogentryTerm(e));
+      return acr_raft__makeRaftnodert(
+        st1,
+        acr_raft__raftnodertN(rt),
+        acr_raft__raftnodertRouter(rt),
+        acr_raft__raftnodertVotes(rt),
+        acr_raft__raftnodertLeaderHint(rt),
+        acr_raft__raftnodertRound(rt),
+        acr_raft__raftnodertAcked(rt),
+        acr_raft__raftnodertPendW(rt),
+        0n,
+        null,
+        acr_raft__raftnodertPendR(rt),
+        acr_raft__raftnodertDown(rt),
+        acr_raft__raftnodertIdle(rt),
+        acr_raft__raftnodertLeaderIdle(rt),
+        acr_raft__raftnodertTicker(rt),
+        acr_raft__raftnodertVoters(rt),
+        acr_raft__raftnodertSnapVoters(rt),
+        acr_raft__raftnodertConfigIndex(rt),
+        acr_raft__raftnodertStore(rt),
+        acr_raft__raftnodertStoreSeq(rt)
+      );
+    }
+  } else {
+    const needRes = (al_bool((!(pone === null))) || al_bool((al_len(acr_raft__raftnodertPendW(rt)) > 0n)));
+    const ap = acr_raft__applyCollect(st, needRes, null);
+    if (al_truthy(needRes)) {
+      return acr_raft__answerWrites(acr_raft__raftnodertWithSt(rt, head(ap)), tail(ap));
+    } else {
+      return acr_raft__raftnodertWithSt(rt, head(ap));
+    }
+  }
+}
+
 /**
  * After each event: commit (for 1-voter clusters), apply commits, step down on self-removal,
  * answer/fail pending calls, auto-compact, and announce term/role changes.
@@ -2353,20 +2565,21 @@ function acr_raft__nodeProgress(old, rt) {
   const st0 = acr_raft__raftnodertSt(rt);
   const vs = acr_raft__raftnodertVoters(rt);
   const st = (
-    ((al_len(vs) === 1n) && al_truthy(rs.votersHas(vs, acr_raft__raftnodestateId(st0))))
+    ((acr_raft__raftnodertN(rt) === 1n) &&
+      al_truthy(rs.votersHas(vs, acr_raft__raftnodestateId(st0))))
       ? acr_raft__advanceCommitVoters(st0, vs, acr_raft__raftnodestateLastIndex(st0))
       : st0
   );
-  const rt1 = ((acr_raft__raftnodestateCommitIndex(st) > acr_raft__raftnodestateLastApplied(st)) ? (() => {
-    const ap = acr_raft__applyCollect(st, al_bool((al_len(acr_raft__raftnodertPendW(rt)) > 0n)), null);
-    return acr_raft__answerWrites(acr_raft__raftnodertWithSt(rt, head(ap)), tail(ap));
-  })() : (al_eq(st, st0) ? rt : acr_raft__raftnodertWithSt(rt, st)));
+  const rt1 = ((acr_raft__raftnodestateCommitIndex(st) > acr_raft__raftnodestateLastApplied(st)) ? acr_raft__applyAndAnswer(rt, st) : (al_eq(st, st0) ? rt : acr_raft__raftnodertWithSt(rt, st)));
   const st1 = acr_raft__raftnodertSt(rt1);
   const selfRemoved = (
-    al_eq(acr_raft__raftnodestateRole(st1), sym("leader")) &&
+    al_bool((acr_raft__raftnodertConfigIndex(rt1) > 0n)) &&
     (
-      al_bool((!(al_truthy(rs.votersHas(acr_raft__raftnodertVoters(rt1), acr_raft__raftnodestateId(st1)))))) &&
-      al_bool((acr_raft__raftnodestateCommitIndex(st1) >= acr_raft__raftnodertConfigIndex(rt1)))
+      al_eq(acr_raft__raftnodestateRole(st1), sym("leader")) &&
+      (
+        al_bool((!(al_truthy(rs.votersHas(acr_raft__raftnodertVoters(rt1), acr_raft__raftnodestateId(st1)))))) &&
+        al_bool((acr_raft__raftnodestateCommitIndex(st1) >= acr_raft__raftnodertConfigIndex(rt1)))
+      )
     )
   );
   const rt1b = (
@@ -2379,10 +2592,21 @@ function acr_raft__nodeProgress(old, rt) {
     (acr_raft__raftnodertPendR(rt1b) === null)
       ? rt1b
       : acr_raft__answerReads(rt1b, acr_raft__raftnodertPendR(rt1b), null)
-  ) : (((al_len(acr_raft__raftnodertPendW(rt1b)) === 0n) && (acr_raft__raftnodertPendR(rt1b) === null)) ? rt1b : (() => {
+  ) : (((acr_raft__raftnodertPendOne(rt1b) === null) &&
+    (al_len(acr_raft__raftnodertPendW(rt1b)) === 0n) &&
+    (acr_raft__raftnodertPendR(rt1b) === null)) ? rt1b : (() => {
+    {
+      const po = acr_raft__raftnodertPendOne(rt1b);
+      if ((!(po === null))) {
+        send(
+          acr_raft__raftpendwriteReplyTo(po),
+          AcrRaft__RaftReply(acr_raft__raftpendwriteRef(po), AcrRaft__ResBool(null))
+        );
+      }
+    }
     acr_raft__failWrites(mapKeys(acr_raft__raftnodertPendW(rt1b)), acr_raft__raftnodertPendW(rt1b));
     acr_raft__failReads(acr_raft__raftnodertPendR(rt1b));
-    return acr_raft__raftnodertWithPendR(acr_raft__raftnodertWithPendW(rt1b, new Map()), null);
+    return acr_raft__setSt(rt1b, acr_raft__raftnodertWithPendIdx(0n), acr_raft__raftnodertWithPendOne(null), acr_raft__raftnodertWithPendW(new Map()), acr_raft__raftnodertWithPendR(null));
   })()));
   const st2 = acr_raft__raftnodertSt(rt2);
   const rt3 = (
@@ -2405,16 +2629,7 @@ function acr_raft__nodeProgress(old, rt) {
 function acr_raft__nodeCrash(rt) {
   const st = acr_raft__raftnodertSt(rt);
   const st1 = acr_raft__raftnodestateWithAlive(acr_raft__raftnodestateWithRole(st, sym("follower")), null);
-  const rt1 = acr_raft__persistClose(acr_raft__raftnodertWithDown(
-    acr_raft__raftnodertWithPendR(
-      acr_raft__raftnodertWithPendW(
-        acr_raft__raftnodertWithVotes(acr_raft__raftnodertWithSt(rt, st1), new Map()),
-        new Map()
-      ),
-      null
-    ),
-    true
-  ));
+  const rt1 = acr_raft__persistClose(acr_raft__setSt(rt, acr_raft__raftnodertWithSt(st1), acr_raft__raftnodertWithVotes(new Map()), acr_raft__raftnodertWithPendIdx(0n), acr_raft__raftnodertWithPendOne(null), acr_raft__raftnodertWithPendW(new Map()), acr_raft__raftnodertWithPendR(null), acr_raft__raftnodertWithDown(true)));
   acr_raft__announce(rt1);
   return rt1;
 }
@@ -2566,21 +2781,6 @@ function acr_raft__nodeDownLoop(rt) {
     send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResBool(null)));
     return acr_raft__nodeDownLoop(rt);
   }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeRpc")) {
-    return acr_raft__nodeDownLoop(rt);
-  }
-  if ((isPair(__xar_msg) && true && true)) {
-    return acr_raft__nodeDownLoop(rt);
-  }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeClient")) {
-    return acr_raft__nodeDownLoop(rt);
-  }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeStoreDone")) {
-    return acr_raft__nodeDownLoop(rt);
-  }
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeTick")) {
-    return acr_raft__nodeDownLoop(rt);
-  }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeCrash")) {
     const replyTo = __xar_msg.replyTo;
     const ref_2 = __xar_msg.ref;
@@ -2590,7 +2790,7 @@ function acr_raft__nodeDownLoop(rt) {
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeStop")) {
     return acr_raft__stopTicker(rt);
   }
-  return null;
+  return acr_raft__nodeDownLoop(rt);
 }
 
 /** Autonomous replica actor loop handling RPCs, client calls, timers, and fault injection. */
@@ -2599,11 +2799,6 @@ function acr_raft__nodeDownLoop(rt) {
 function acr_raft__nodeLoop(rt) {
   const old = acr_raft__raftnodertSt(rt);
   const __xar_msg = recv(); // recv-match
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeRpc")) {
-    const from = __xar_msg.from;
-    const rpc = __xar_msg.rpc;
-    return acr_raft__nodeLoop(acr_raft__nodeProgress(old, acr_raft__nodeHandleRpc(rt, from, rpc)));
-  }
   if ((isPair(__xar_msg) && true && true)) {
     const a = head(__xar_msg);
     const b = tail(__xar_msg);
@@ -2614,6 +2809,26 @@ function acr_raft__nodeLoop(rt) {
     } else {
       return acr_raft__nodeLoop(rt);
     }
+  }
+  if (false) {
+    if ((rw.fpaTo(a) === acr_raft__raftnodestateId(old))) {
+      return acr_raft__nodeLoop(acr_raft__nodeProgress(old, acr_raft__nodeHandlePutAppend(rt, rw.makeFastputappend(a, b, c, k, v))));
+    } else {
+      return acr_raft__nodeLoop(rt);
+    }
+  }
+  if (isStruct(__xar_msg, "AcrRaft__FastPut")) {
+    const r = __xar_msg.replyTo;
+    const ref_2 = __xar_msg.ref;
+    const tgt = __xar_msg.target;
+    const k = __xar_msg.key;
+    const v = __xar_msg.val;
+    return acr_raft__nodeLoop(acr_raft__nodeProgress(old, acr_raft__nodeHandlePut(rt, acr_raft__makeFastput(r, ref_2, tgt, k, v))));
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeRpc")) {
+    const from = __xar_msg.from;
+    const rpc = __xar_msg.rpc;
+    return acr_raft__nodeLoop(acr_raft__nodeProgress(old, acr_raft__nodeHandleRpc(rt, from, rpc)));
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__NodeClient")) {
     const replyTo = __xar_msg.replyTo;
@@ -2682,7 +2897,7 @@ function acr_raft__nodeStart(rt) {
 
 /** Spawn one replica actor bound to router with immutable initial config vs and optional storage. */
 // local
-/** @param {bigint} id @param {readonly bigint[]} vs @param {Pid<AcrRaft__RaftRouterMsg>} router @param {(Pid<rs.Raftstoremsg> | null)} store @caps !actors @ensures (al_truthy(acr_raft__raftnodecontrol) || al_truthy(rw.packedappend)) @returns {Pid} */
+/** @param {bigint} id @param {readonly bigint[]} vs @param {Pid<AcrRaft__RaftRouterMsg>} router @param {(Pid<rs.Raftstoremsg> | null)} store @caps !actors @ensures (al_truthy(acr_raft__raftnodecontrol) ||   al_truthy(rw.packedappend) ||   al_truthy(rw.fastputappend) ||   al_truthy(acr_raft__fastput)) @returns {Pid} */
 function acr_raft__spawnOneNode(id, vs, router, store) {
   const rt = acr_raft__makeRaftnodert(
     acr_raft__initialState(id),
@@ -2693,6 +2908,8 @@ function acr_raft__spawnOneNode(id, vs, router, store) {
     0n,
     new Map(),
     new Map(),
+    0n,
+    null,
     null,
     null,
     0n,
@@ -2785,14 +3002,37 @@ function acr_raft__routerBestLeaderVoters(rs, vs, best, bestTerm) {
   }
 }
 
-/** Recompute and cache the discovered majority-backed leader id after topology/role/voter changes. */
+/** Build a dense pid vector for node ids 0..k-1 (capped at 64) for O(1) router dispatch. */
+// local
+/** @param {ReadonlyMap<bigint, Pid<AcrRaft__RaftNodeMsg>>} nodes @param {bigint} i @param {bigint} k @param {readonly (Pid<AcrRaft__RaftNodeMsg> | null)[]} acc @returns {readonly (Pid<AcrRaft__RaftNodeMsg> | null)[]} */
+function acr_raft__buildNodeVec(nodes, i, k, acc) {
+  if ((i >= k)) {
+    return vec(...reverse(acc));
+  } else {
+    return acr_raft__buildNodeVec(nodes, al_wrap((i + 1n)), k, cons(al_map_get_or(nodes, i, null), acc));
+  }
+}
+
+/** Recompute cached leader id and pid plus zero-chaos fast-path flag after topology/role/voter/chaos changes. */
 // local
 /** @param {AcrRaft__RaftRouterSt} rs @returns {AcrRaft__RaftRouterSt} */
 function acr_raft__routerRefreshLeader(rs) {
-  return acr_raft__raftrouterstWithCachedLeader(
-    rs,
-    acr_raft__routerBestLeaderVoters(rs, acr_raft__raftrouterstVoters(rs), -1n, -1n)
+  const lid = acr_raft__routerBestLeaderVoters(rs, acr_raft__raftrouterstVoters(rs), -1n, -1n);
+  const lpid = ((lid >= 0n) ? al_map_get_or(acr_raft__raftrouterstNodes(rs), lid, null) : null);
+  const nc = (
+    al_bool((acr_raft__raftrouterstDropEvery(rs) === 0n)) &&
+    (
+      al_bool((acr_raft__raftrouterstDupEvery(rs) === 0n)) &&
+      (
+        al_bool((acr_raft__raftrouterstReorderEvery(rs) === 0n)) &&
+        (
+          al_bool((acr_raft__raftrouterstHeld(rs) === null)) &&
+          al_bool((al_len(acr_raft__raftrouterstGroups(rs)) === 0n))
+        )
+      )
+    )
   );
+  return acr_raft__setSt(rs, acr_raft__raftrouterstWithCachedLeader(lid), acr_raft__raftrouterstWithLeaderPid(lpid), acr_raft__raftrouterstWithNoChaos(nc));
 }
 
 /** Send an RPC on a link already checked by the router. */
@@ -2804,6 +3044,9 @@ function acr_raft__deliverRpc(p, from, rpc) {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__TransportPacked")) {
       const packed = __xar_m.packed;
       send(p, packed);
+    } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__TransportPut")) {
+      const fpa = __xar_m.put;
+      send(p, fpa);
     } else if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__TransportRpc")) {
       const full = __xar_m.rpc;
       send(p, AcrRaft__NodeRpc(from, full));
@@ -2917,7 +3160,14 @@ function acr_raft__routerSpawnNode(rs, id) {
     return rs;
   } else {
     const p = acr_raft__spawnOneNode(id, acr_raft__raftrouterstInitVoters(rs), self(), acr_raft__raftrouterstStore(rs));
-    return acr_raft__setSt(rs, acr_raft__raftrouterstWithNodes(mapPut(acr_raft__raftrouterstNodes(rs), id, p)), acr_raft__raftrouterstWithAlive(mapPut(acr_raft__raftrouterstAlive(rs), id, true)));
+    const ns = mapPut(acr_raft__raftrouterstNodes(rs), id, p);
+    const nv = acr_raft__raftrouterstNodeVec(rs);
+    const nv1 = (
+      (id < 64n)
+        ? acr_raft__buildNodeVec(ns, 0n, ((al_wrap((id + 1n)) > al_len(nv)) ? al_wrap((id + 1n)) : al_len(nv)), null)
+        : nv
+    );
+    return acr_raft__setSt(rs, acr_raft__raftrouterstWithNodes(ns), acr_raft__raftrouterstWithNodeVec(nv1), acr_raft__raftrouterstWithAliveMask(rw.aliveMaskSet(acr_raft__raftrouterstAliveMask(rs), id, true)), acr_raft__raftrouterstWithAlive(mapPut(acr_raft__raftrouterstAlive(rs), id, true)));
   }
 }
 
@@ -2943,24 +3193,94 @@ function acr_raft__shutdownStore(store) {
   }
 }
 
-/** Transport router loop: blocks without timers, forwarding peer RPCs and serving controls. */
+/** O(1) dense zero-chaos destination lookup; nil falls back to router-forward. */
 // local
-/** @param {AcrRaft__RaftRouterSt} rs @caps !actors @returns {string} */
-function acr_raft__routerLoop(rs) {
-  const __xar_msg = recv(); // recv-match
-  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterRpc")) {
-    const from = __xar_msg.from;
-    const to = __xar_msg.to;
-    const rpc = __xar_msg.rpc;
-    return acr_raft__routerLoop(acr_raft__routerForward(rs, from, to, AcrRaft__TransportRpc(rpc)));
+/** @param {AcrRaft__RaftRouterSt} rs @param {bigint} from @param {bigint} to @returns {(Pid<AcrRaft__RaftNodeMsg> | null)} */
+function acr_raft__routerFastDest(rs, from, to) {
+  if ((al_truthy(acr_raft__raftrouterstNoChaos(rs)) &&
+    al_truthy(rw.aliveBitP(acr_raft__raftrouterstAliveMask(rs), from)) &&
+    al_truthy(rw.aliveBitP(acr_raft__raftrouterstAliveMask(rs), to)))) {
+    const nv = acr_raft__raftrouterstNodeVec(rs);
+    if (((from < al_len(nv)) && (to < al_len(nv)) && (!(al_at(nv, from) === null)))) {
+      return al_at(nv, to);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
   }
+}
+
+/** Transport router loop: zero-allocation fast paths for FastPut, FastPutAppend and PackedAppend. */
+// local
+/** @param {AcrRaft__RaftRouterSt} rs @param {bigint} fwd @caps !actors @returns {string} */
+function acr_raft__routerLoop(rs, fwd) {
+  const __xar_msg = recv(); // recv-match
   if ((isPair(__xar_msg) && true && true)) {
     const a = head(__xar_msg);
     const b = tail(__xar_msg);
     if ((al_truthy(fixnump(a)) && al_truthy(fixnump(b)))) {
-      return acr_raft__routerLoop(acr_raft__routerForward(rs, rw.packedFrom(a), rw.packedTo(a), AcrRaft__TransportPacked(cons(a, b))));
+      const from = rw.packedFrom(a);
+      const to = rw.packedTo(a);
+      const p = acr_raft__routerFastDest(rs, from, to);
+      if ((!(p === null))) {
+        send(p, cons(a, b));
+        return acr_raft__routerLoop(rs, al_wrap((fwd + 1n)));
+      } else {
+        const rs1 = acr_raft__routerForward(acr_raft__raftrouterstWithStatFwd(rs, fwd), from, to, AcrRaft__TransportPacked(cons(a, b)));
+        return acr_raft__routerLoop(rs1, acr_raft__raftrouterstStatFwd(rs1));
+      }
     } else {
-      return acr_raft__routerLoop(rs);
+      return acr_raft__routerLoop(rs, fwd);
+    }
+  }
+  if (false) {
+    const from = rw.fpaFrom(a);
+    const to = rw.fpaTo(a);
+    const p = acr_raft__routerFastDest(rs, from, to);
+    const fpa = rw.makeFastputappend(a, b, c, k, v);
+    if ((!(p === null))) {
+      send(p, fpa);
+      return acr_raft__routerLoop(rs, al_wrap((fwd + 1n)));
+    } else {
+      const rs1 = acr_raft__routerForward(acr_raft__raftrouterstWithStatFwd(rs, fwd), from, to, AcrRaft__TransportPut(fpa));
+      return acr_raft__routerLoop(rs1, acr_raft__raftrouterstStatFwd(rs1));
+    }
+  }
+  if (isStruct(__xar_msg, "AcrRaft__FastPut")) {
+    const replyTo = __xar_msg.replyTo;
+    const ref_2 = __xar_msg.ref;
+    const target = __xar_msg.target;
+    const k = __xar_msg.key;
+    const v = __xar_msg.val;
+    const fp = acr_raft__makeFastput(replyTo, ref_2, target, k, v);
+    const lp = acr_raft__raftrouterstLeaderPid(rs);
+    if (((target < 0n) && (!(lp === null)))) {
+      send(lp, fp);
+    } else if ((target >= 0n)) {
+      if (al_truthy(acr_raft__routerAliveP(rs, target))) {
+        acr_raft__routerToNode(rs, target, fp, replyTo, ref_2, AcrRaft__ResNotLeader(-1n));
+      } else {
+        send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResNotLeader(-1n)));
+        true;
+      }
+    } else {
+      send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResNotLeader(-1n)));
+      true;
+    }
+    return acr_raft__routerLoop(rs, fwd);
+  }
+  if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterRpc")) {
+    const from = __xar_msg.from;
+    const to = __xar_msg.to;
+    const rpc = __xar_msg.rpc;
+    const p = acr_raft__routerFastDest(rs, from, to);
+    if ((!(p === null))) {
+      send(p, AcrRaft__NodeRpc(from, rpc));
+      return acr_raft__routerLoop(rs, al_wrap((fwd + 1n)));
+    } else {
+      const rs1 = acr_raft__routerForward(acr_raft__raftrouterstWithStatFwd(rs, fwd), from, to, AcrRaft__TransportRpc(rpc));
+      return acr_raft__routerLoop(rs1, acr_raft__raftrouterstStatFwd(rs1));
     }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterRole")) {
@@ -2970,20 +3290,24 @@ function acr_raft__routerLoop(rs) {
     return acr_raft__routerLoop(acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithRoles(
       acr_raft__raftrouterstWithTerms(rs, mapPut(acr_raft__raftrouterstTerms(rs), id, term)),
       mapPut(acr_raft__raftrouterstRoles(rs), id, role)
-    )));
+    )), fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterVoters")) {
     const vs = __xar_msg.voters;
-    return acr_raft__routerLoop(acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithVoters(rs, vs)));
+    return acr_raft__routerLoop(acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithVoters(rs, vs)), fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterAttach")) {
     const nodes = __xar_msg.nodes;
-    return acr_raft__routerLoop(acr_raft__raftrouterstWithNodes(rs, nodes));
+    const k = ((acr_raft__raftrouterstN(rs) > 64n) ? 64n : acr_raft__raftrouterstN(rs));
+    return acr_raft__routerLoop(acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithNodeVec(
+      acr_raft__raftrouterstWithNodes(rs, nodes),
+      acr_raft__buildNodeVec(nodes, 0n, k, null)
+    )), fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterNewRef")) {
     const replyTo = __xar_msg.replyTo;
     send(replyTo, AcrRaft__RaftRefReply(acr_raft__raftrouterstNextRef(rs)));
-    return acr_raft__routerLoop(acr_raft__raftrouterstWithNextRef(rs, al_wrap((acr_raft__raftrouterstNextRef(rs) + 1n))));
+    return acr_raft__routerLoop(acr_raft__raftrouterstWithNextRef(rs, al_wrap((acr_raft__raftrouterstNextRef(rs) + 1n))), fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterClient")) {
     const replyTo = __xar_msg.replyTo;
@@ -2997,27 +3321,27 @@ function acr_raft__routerLoop(rs) {
       send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResNotLeader(-1n)));
       true;
     }
-    return acr_raft__routerLoop(rs);
+    return acr_raft__routerLoop(rs, fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterInspect")) {
     const replyTo = __xar_msg.replyTo;
     const ref_2 = __xar_msg.ref;
     const id = __xar_msg.id;
     acr_raft__routerToNode(rs, id, AcrRaft__NodeInspect(replyTo, ref_2), replyTo, ref_2, AcrRaft__ResState(null));
-    return acr_raft__routerLoop(rs);
+    return acr_raft__routerLoop(rs, fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterNodeVoters")) {
     const replyTo = __xar_msg.replyTo;
     const ref_2 = __xar_msg.ref;
     const id = __xar_msg.id;
     acr_raft__routerToNode(rs, id, AcrRaft__NodeVoters(replyTo, ref_2), replyTo, ref_2, AcrRaft__ResVoters(null));
-    return acr_raft__routerLoop(rs);
+    return acr_raft__routerLoop(rs, fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterGetVoters")) {
     const replyTo = __xar_msg.replyTo;
     const ref_2 = __xar_msg.ref;
     send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResVoters(acr_raft__raftrouterstVoters(rs))));
-    return acr_raft__routerLoop(rs);
+    return acr_raft__routerLoop(rs, fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterSpawnNode")) {
     const replyTo = __xar_msg.replyTo;
@@ -3028,13 +3352,13 @@ function acr_raft__routerLoop(rs) {
       replyTo,
       AcrRaft__RaftReply(ref_2, AcrRaft__ResBool(al_bool(acr_raft__raftrouterstNodes(rs1).has(id))))
     );
-    return acr_raft__routerLoop(rs1);
+    return acr_raft__routerLoop(rs1, fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterLeader")) {
     const replyTo = __xar_msg.replyTo;
     const ref_2 = __xar_msg.ref;
     send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResLeader(acr_raft__raftrouterstCachedLeader(rs))));
-    return acr_raft__routerLoop(rs);
+    return acr_raft__routerLoop(rs, fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterPartition")) {
     const replyTo = __xar_msg.replyTo;
@@ -3044,13 +3368,13 @@ function acr_raft__routerLoop(rs) {
     const nodes = acr_raft__raftrouterstNodes(rs);
     const g = acr_raft__labelGroup(b, 1n, acr_raft__labelGroup(a, 0n, rw.fillGroupsIds(mapKeys(nodes), 2n, new Map()), nodes), nodes);
     send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResBool(true)));
-    return acr_raft__routerLoop(acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithGroups(rs, g)));
+    return acr_raft__routerLoop(acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithGroups(rs, g)), fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterHeal")) {
     const replyTo = __xar_msg.replyTo;
     const ref_2 = __xar_msg.ref;
     send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResBool(true)));
-    return acr_raft__routerLoop(acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithGroups(rs, new Map())));
+    return acr_raft__routerLoop(acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithGroups(rs, new Map())), fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterAlive")) {
     const replyTo = __xar_msg.replyTo;
@@ -3058,23 +3382,25 @@ function acr_raft__routerLoop(rs) {
     const id = __xar_msg.id;
     const alive = __xar_msg.alive;
     if (acr_raft__raftrouterstNodes(rs).has(id)) {
-      const rs1 = acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithAlive(rs, mapPut(acr_raft__raftrouterstAlive(rs), id, alive)));
+      const rs1 = acr_raft__routerRefreshLeader(acr_raft__raftrouterstWithAliveMask(
+        acr_raft__raftrouterstWithAlive(rs, mapPut(acr_raft__raftrouterstAlive(rs), id, alive)),
+        rw.aliveMaskSet(acr_raft__raftrouterstAliveMask(rs), id, alive)
+      ));
       send(
         (acr_raft__raftrouterstNodes(rs1).get(id) ?? null),
         (al_truthy(alive) ? AcrRaft__NodeRestart(replyTo, ref_2) : AcrRaft__NodeCrash(replyTo, ref_2))
       );
-      return acr_raft__routerLoop(rs1);
+      return acr_raft__routerLoop(rs1, fwd);
     } else {
       send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResBool(null)));
-      return acr_raft__routerLoop(rs);
+      return acr_raft__routerLoop(rs, fwd);
     }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterSnapshot")) {
     const replyTo = __xar_msg.replyTo;
     const ref_2 = __xar_msg.ref;
-    const lid = acr_raft__raftrouterstCachedLeader(rs);
-    acr_raft__routerToNode(rs, lid, AcrRaft__NodeCompact(replyTo, ref_2), replyTo, ref_2, AcrRaft__ResBool(null));
-    return acr_raft__routerLoop(rs);
+    acr_raft__routerToNode(rs, acr_raft__raftrouterstCachedLeader(rs), AcrRaft__NodeCompact(replyTo, ref_2), replyTo, ref_2, AcrRaft__ResBool(null));
+    return acr_raft__routerLoop(rs, fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterChaos")) {
     const replyTo = __xar_msg.replyTo;
@@ -3082,10 +3408,10 @@ function acr_raft__routerLoop(rs) {
     const dropEvery = __xar_msg.dropEvery;
     const dupEvery = __xar_msg.dupEvery;
     const reorderEvery = __xar_msg.reorderEvery;
-    const rs1 = acr_raft__setSt(rs, acr_raft__raftrouterstWithDropEvery(dropEvery), acr_raft__raftrouterstWithDupEvery(dupEvery), acr_raft__raftrouterstWithReorderEvery(reorderEvery));
-    const rs2 = ((reorderEvery > 0n) ? rs1 : acr_raft__releaseHeld(rs1));
+    const rs1 = acr_raft__setSt(acr_raft__raftrouterstWithStatFwd(rs, fwd), acr_raft__raftrouterstWithDropEvery(dropEvery), acr_raft__raftrouterstWithDupEvery(dupEvery), acr_raft__raftrouterstWithReorderEvery(reorderEvery));
+    const rs2 = acr_raft__routerRefreshLeader(((reorderEvery > 0n) ? rs1 : acr_raft__releaseHeld(rs1)));
     send(replyTo, AcrRaft__RaftReply(ref_2, AcrRaft__ResBool(true)));
-    return acr_raft__routerLoop(rs2);
+    return acr_raft__routerLoop(rs2, acr_raft__raftrouterstStatFwd(rs2));
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterStats")) {
     const replyTo = __xar_msg.replyTo;
@@ -3095,14 +3421,14 @@ function acr_raft__routerLoop(rs) {
       AcrRaft__RaftReply(
         ref_2,
         AcrRaft__ResStats(
-          acr_raft__raftrouterstStatFwd(rs),
+          fwd,
           acr_raft__raftrouterstStatDrop(rs),
           acr_raft__raftrouterstStatDup(rs),
           acr_raft__raftrouterstStatReord(rs)
         )
       )
     );
-    return acr_raft__routerLoop(rs);
+    return acr_raft__routerLoop(rs, fwd);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrRaft__RouterStop")) {
     const replyTo = __xar_msg.replyTo;
@@ -3124,11 +3450,15 @@ function acr_raft__initialRouterSt(n, store) {
   return acr_raft__makeRaftrouterst(
     n,
     new Map(),
+    [],
+    rw.aliveMaskAll(n),
+    null,
+    true,
     vs,
     vs,
     store,
     new Map(),
-    acr_raft__aliveAll(0n, n, new Map()),
+    rw.aliveAll(0n, n, new Map()),
     new Map(),
     new Map(),
     -1n,
@@ -3145,17 +3475,6 @@ function acr_raft__initialRouterSt(n, store) {
     0n,
     0n
   );
-}
-
-/** Mark node ids [id, n) alive. */
-// local
-/** @param {bigint} id @param {bigint} n @param {ReadonlyMap<bigint, boolean>} acc @returns {ReadonlyMap<bigint, boolean>} */
-function acr_raft__aliveAll(id, n, acc) {
-  if ((id >= n)) {
-    return acc;
-  } else {
-    return acr_raft__aliveAll(al_wrap((id + 1n)), n, mapPut(acc, id, true));
-  }
 }
 
 /** Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p). */
@@ -3223,33 +3542,55 @@ function acr_raft__drainStale(ref) {
   }
 }
 
+/**
+ * Receive one reply matching ref within w ms; on a stale reply (r < ref), drain queued stale replies immediately
+ * and halve the remaining slice wait so total time stays bounded (< 2*w) without requiring !io.
+ */
+// local
+/** @param {bigint} ref @param {bigint} w @caps !actors @returns {(AcrRaft__RaftResult | null)} */
+function acr_raft__awaitReplySlice(ref, w) {
+  const __xar_msg = recvTimeout(w); // recv-match
+  if (__xar_msg === null) {
+    return null;
+  } else {
+    const __xar_m = __xar_msg[1];
+    if ((isPair(__xar_m) && (head(__xar_m) === sym("raft-write-ok")) && true)) {
+      const r = tail(__xar_m);
+      if ((al_truthy(fixnump(r)) && (r === ref))) {
+        return AcrRaft__ResBool(true);
+      }
+    }
+    if ((isPair(__xar_m) && (head(__xar_m) === sym("raft-write-ok")) && true)) {
+      const r = tail(__xar_m);
+      if ((al_truthy(fixnump(r)) && (r < ref))) {
+        acr_raft__drainStale(ref);
+        return acr_raft__awaitReplySlice(ref, (w >> 1n));
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__RaftReply")) {
+      const r = __xar_m.ref;
+      const res = __xar_m.res;
+      if ((r === ref)) {
+        return res;
+      }
+    }
+    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__RaftReply")) {
+      const r = __xar_m.ref;
+      if ((r < ref)) {
+        acr_raft__drainStale(ref);
+        return acr_raft__awaitReplySlice(ref, (w >> 1n));
+      }
+    }
+    return null;
+  }
+}
+
 /** Wait at most rem-ms for the reply carrying ref, probing router liveness on short slices (zero leaked monitors). */
 // local
 /** @param {Pid<AcrRaft__RaftRouterMsg>} router @param {bigint} ref @param {bigint} slice @param {bigint} rem @caps !actors @returns {(AcrRaft__RaftResult | null)} */
 function acr_raft__awaitReply(router, ref, slice, rem) {
   const w = ((rem <= 0n) ? 0n : ((rem < slice) ? rem : slice));
-  const got = (() => {
-    const __xar_msg = recvTimeout(w); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("raft-write-ok")) && true)) {
-        const r = tail(__xar_m);
-        if ((al_truthy(fixnump(r)) && (r === ref))) {
-          return AcrRaft__ResBool(true);
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__RaftReply")) {
-        const r = __xar_m.ref;
-        const res = __xar_m.res;
-        if ((r === ref)) {
-          return res;
-        }
-      }
-      return null;
-    }
-  })();
+  const got = acr_raft__awaitReplySlice(ref, w);
   if ((!(got === null))) {
     return got;
   } else if ((al_wrap((rem - w)) <= 0n)) {
@@ -3257,26 +3598,7 @@ function acr_raft__awaitReply(router, ref, slice, rem) {
   } else if (al_truthy(acr_raft____acr_rt_pid_alive(router))) {
     return acr_raft__awaitReply(router, ref, ((slice < 250n) ? al_wrap((slice * 2n)) : 500n), al_wrap((rem - w)));
   } else {
-    const __xar_msg = recvTimeout(0n); // recv-match
-    if (__xar_msg === null) {
-      return null;
-    } else {
-      const __xar_m = __xar_msg[1];
-      if ((isPair(__xar_m) && (head(__xar_m) === sym("raft-write-ok")) && true)) {
-        const r = tail(__xar_m);
-        if ((al_truthy(fixnump(r)) && (r === ref))) {
-          return AcrRaft__ResBool(true);
-        }
-      }
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__RaftReply")) {
-        const r = __xar_m.ref;
-        const res = __xar_m.res;
-        if ((r === ref)) {
-          return res;
-        }
-      }
-      return null;
-    }
+    return acr_raft__awaitReplySlice(ref, 0n);
   }
 }
 
@@ -3288,7 +3610,6 @@ function acr_raft__routerCall(cluster, ref, msg, timeoutMs) {
   if (((ref < 0n) || (!al_truthy(acr_raft____acr_rt_pid_alive(rt))))) {
     return null;
   } else {
-    acr_raft__drainStale(ref);
     send(rt, msg);
     return acr_raft__awaitReply(rt, ref, 25n, ((timeoutMs > 0n) ? timeoutMs : 0n));
   }
@@ -3318,7 +3639,6 @@ function acr_raft__clientCall(cluster, target, req, budget) {
     if ((ref_2 < 0n)) {
       return null;
     } else {
-      acr_raft__drainStale(ref_2);
       send(rt, AcrRaft__RouterClient(self(), ref_2, target, req));
       const res = acr_raft__awaitReply(rt, ref_2, 25n, ((budget > 0n) ? budget : 0n));
       if ((res === null)) {
@@ -3338,6 +3658,42 @@ function acr_raft__clientCall(cluster, target, req, budget) {
         return acr_raft__clientCall(cluster, target, req, al_wrap((budget - 20n)));
       } else {
         return res;
+      }
+    }
+  }
+}
+
+/** Route one flat client 'put request (target -1 = discovered leader) without ClientWrite/vec allocations. */
+// local
+/** @param {AcrRaft__RaftCluster} cluster @param {bigint} target @param {string} key @param {string} val @param {bigint} budget @caps !actors @returns {boolean} */
+function acr_raft__clientPutCall(cluster, target, key, val, budget) {
+  const rt = acr_raft__raftclusterRouter(cluster);
+  if ((!al_truthy(acr_raft____acr_rt_pid_alive(rt)))) {
+    return null;
+  } else {
+    const ref_2 = acr_raft__newRef(cluster);
+    if ((ref_2 < 0n)) {
+      return null;
+    } else {
+      send(rt, acr_raft__makeFastput(self(), ref_2, target, key, val));
+      const res = acr_raft__awaitReply(rt, ref_2, 25n, ((budget > 0n) ? budget : 0n));
+      if ((res === null)) {
+        return null;
+      } else if (((budget > 20n) &&
+        al_truthy((() => {
+          const __xar_m = res;
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ResNotLeader")) {
+            return al_bool((target < 0n));
+          }
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrRaft__ResNotReady")) {
+            return true;
+          }
+          return null;
+        })()))) {
+        acr_raft__sleepMs(15n);
+        return acr_raft__clientPutCall(cluster, target, key, val, al_wrap((budget - 20n)));
+      } else {
+        return acr_raft__resultBool(res);
       }
     }
   }
@@ -3382,7 +3738,7 @@ function acr_raft__raftClusterStart(n) {
     throw new Error("raft-cluster-start: n must be positive");
   } else {
     const vs = rs.votersInit(n);
-    const router = spawn(acr_raft__routerLoop, [acr_raft__initialRouterSt(n, null)]);
+    const router = spawn(acr_raft__routerLoop, [acr_raft__initialRouterSt(n, null), 0n]);
     const nodes = acr_raft__spawnNodes(0n, n, vs, router, null, new Map());
     const cluster = acr_raft__makeRaftcluster(n, router);
     send(router, AcrRaft__RouterAttach(nodes));
@@ -3402,7 +3758,7 @@ function acr_raft__raftStartPersistent(n, dataDir) {
   } else {
     const vs = rs.votersInit(n);
     const store = rs.raftStoreActorStart(dataDir);
-    const router = spawn(acr_raft__routerLoop, [acr_raft__initialRouterSt(n, store)]);
+    const router = spawn(acr_raft__routerLoop, [acr_raft__initialRouterSt(n, store), 0n]);
     const nodes = acr_raft__spawnNodes(0n, n, vs, router, store, new Map());
     const cluster = acr_raft__makeRaftcluster(n, router);
     send(router, AcrRaft__RouterAttach(nodes));
@@ -3458,13 +3814,13 @@ function acr_raft__raftNodeVoters(cluster, nodeId) {
 /** Linearizable put via the discovered leader; nil means not acknowledged within timeout-ms. */
 /** @param {AcrRaft__RaftCluster} cluster @param {string} key @param {string} val @param {bigint} timeoutMs @caps !actors @returns {boolean} */
 function acr_raft__raftKvPut(cluster, key, val, timeoutMs) {
-  return acr_raft__resultBool(acr_raft__clientCall(cluster, -1n, AcrRaft__ClientWrite([sym("put"), key, val, ""]), timeoutMs));
+  return acr_raft__clientPutCall(cluster, -1n, key, val, timeoutMs);
 }
 
 /** Put submitted directly to one replica (fails on followers, stale or minority leaders). */
 /** @param {AcrRaft__RaftCluster} cluster @param {bigint} nodeId @param {string} key @param {string} val @param {bigint} timeoutMs @caps !actors @returns {boolean} */
 function acr_raft__raftKvPutOn(cluster, nodeId, key, val, timeoutMs) {
-  return acr_raft__resultBool(acr_raft__clientCall(cluster, nodeId, AcrRaft__ClientWrite([sym("put"), key, val, ""]), timeoutMs));
+  return acr_raft__clientPutCall(cluster, nodeId, key, val, timeoutMs);
 }
 
 /** Linearizable ReadIndex get via the discovered leader (nil when absent or unavailable). */

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 115 fns, 17 structs | 70 effectful]
+# [Alien pure view (python) | 120 fns, 17 structs | 71 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -48,6 +48,8 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close, httppoolreqopts, make-httppoolreqopts, httppoolreqopts-p, httppoolreqopts-deadline-ns, httppoolreqopts-max-header-bytes, httppoolreqopts-max-response-bytes, httppoolreqopts-no-reuse, http-pool-req-opts-default, httppoolrespex, make-httppoolrespex, httppoolrespex-p, httppoolrespex-status, httppoolrespex-header-list, httppoolrespex-head-bytes, httppoolrespex-body, httppoolerr, poolerrinvalid, poolerrtrust, poolerrconnect, poolerrtlsorconnect, poolerrreset0, poolerrreset, poolerrtimeout, poolerrheadtoolarge, poolerrbodytoolarge, poolerrprotocol, poolerrbusy, poolerrclosed, http-pool-request-pinned-ex
 
 import result as res
+
+import acr_ref as ref
 
 import acr_net as net
 
@@ -130,12 +132,14 @@ class AcrHttpPool__TokStop:
 
 AcrHttpPool__TokCmd = AcrHttpPool__TokNext | AcrHttpPool__TokStop
 
-# Opaque handle to an actor-supervised connection pool.
+# Opaque handle to an actor-supervised connection pool (base-h1/h2-tail precompute sorted TLS option hashes when 'sni is fixed).
 @dataclass(frozen=True)
 class AcrHttpPool__HttpPool:
     coord: Pid[AcrHttpPool__PoolCmd]
-    tok_gen: Pid[AcrHttpPool__TokCmd]
+    tok_gen: Pid[AcrHttpPool__TokCmd] | None
     opts: AcrHttpPool__HttpPoolOpts
+    base_h1_tail: str
+    base_h2_tail: str
 
 # Default pool configuration: 8 conns/origin, 30 s idle TTL, 10 s request timeout, 100 H2 streams/conn.
 def acr_http_pool__http_pool_default_opts() -> AcrHttpPool__HttpPoolOpts:
@@ -178,19 +182,31 @@ def acr_http_pool__tok_gen_loop(seq: int, coord: Pid[AcrHttpPool__PoolCmd]) -> s
             return sym("stopped")
 
 # Allocate the next globally unique monotonic token for pool, or -1 if the pool is already stopped.
+# Uses ACR's lock-free process-wide reference generator when available, falling back to tok-gen on stock.
 # local
 # !caps: !actors
 def acr_http_pool__next_tok(pool: AcrHttpPool__HttpPool) -> int:
-    me: Pid[AcrHttpPool__TokReply] = self()
-    send(acr_http_pool__httppool_tok_gen(pool), AcrHttpPool__TokNext(me))
-    __xar_msg = recv_timeout(2000)  # recv-match
-    if __xar_msg is None:
+    if (not al_truthy(acr_http_pool____acr_rt_pid_alive(acr_http_pool__httppool_coord(pool)))):
         return -1
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrHttpPool__TokVal(t0):
-                return t0
+        r = ref.acr_make_ref()
+        if (not (r is None)):
+            return r
+        else:
+            tg = acr_http_pool__httppool_tok_gen(pool)
+            if (tg is None):
+                return -1
+            else:
+                me: Pid[AcrHttpPool__TokReply] = self()
+                send(tg, AcrHttpPool__TokNext(me))
+                __xar_msg = recv_timeout(2000)  # recv-match
+                if __xar_msg is None:
+                    return -1
+                else:
+                    __xar_m = __xar_msg[1]
+                    match __xar_m:
+                        case AcrHttpPool__TokVal(t0):
+                            return t0
 
 # Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to the runtime's registration-free liveness probe
 # (no monitor): whether a local pid names a live actor.
@@ -262,6 +278,22 @@ def acr_http_pool__hash_tls_opts_loop(m: dict[str, str], ks: list[tuple[str, str
         v = m.get(k)
         return acr_http_pool__hash_tls_opts_loop(m, tail(ks), cons((sha256(ks0) + sha256(v)), acc))
 
+# Precompute the sorted hashed TLS-option tail when 'sni is already present in topts, else "" (fallback).
+# local
+def acr_http_pool__tls_scope_tail(topts: dict[str, str], alpn: str) -> str:
+    if (not (sym("sni") in topts)):
+        return ""
+    else:
+        insec = (
+            "true"
+            if al_equal(al_map_get_or(topts, sym("insecure-skip-verify"), "false"), "true")
+            else "false"
+        )
+        m0 = map_del(map_del(map_del(topts, sym("session-ticket")), sym("timeout-ms")), sym("ephemeral-seed"))
+        m1 = map_put(map_put(m0, sym("alpn"), alpn), sym("insecure-skip-verify"), insec)
+        sorted = acr_http_pool__sort_sym_keys(map_keys(m1), None)
+        return bytes_concat(acr_http_pool__hash_tls_opts_loop(m1, sorted, None))
+
 # Compute a canonical 32-byte SHA-256 digest binding scheme, host, port, SNI, ALPN, and ALL TLS security
 # options (excluding transient 'session-ticket and 'timeout-ms) so distinct trust scopes never share conns.
 # local
@@ -279,13 +311,23 @@ def acr_http_pool__tls_scope_digest(scheme: str, host: str, port: int, topts: di
     parts = acr_http_pool__hash_tls_opts_loop(m1, sorted, [hdr])
     return sha256(bytes_concat(parts))
 
-# Canonical origin + security scope key; TLS schemes ("https", "h2") include full TLS scope digest.
+# Canonical origin + security scope key using precomputed TLS option tail when available (byte-identical digest).
 # local
-def acr_http_pool__origin_key_for(scheme: str, host: str, port: int, topts: dict[str, str]) -> str:
+def acr_http_pool__origin_key_for_fast(scheme: str, host: str, port: int, topts: dict[str, str], tail_2: str) -> str:
     if al_equal(scheme, "https"):
-        return ("https://" + host + ":" + str(port) + "#" + acr_http_pool__tls_scope_digest("https", host, port, topts, "http/1.1"))
+        d = (
+            sha256(("alien-http-pool-tls-scope-v1" + sha256("https") + sha256(host) + sha256(str(port)) + tail_2))
+            if (al_len(tail_2) > 0)
+            else acr_http_pool__tls_scope_digest("https", host, port, topts, "http/1.1")
+        )
+        return ("https://" + host + ":" + str(port) + "#" + d)
     elif al_equal(scheme, "h2"):
-        return ("h2://" + host + ":" + str(port) + "#" + acr_http_pool__tls_scope_digest("h2", host, port, topts, "h2"))
+        d = (
+            sha256(("alien-http-pool-tls-scope-v1" + sha256("h2") + sha256(host) + sha256(str(port)) + tail_2))
+            if (al_len(tail_2) > 0)
+            else acr_http_pool__tls_scope_digest("h2", host, port, topts, "h2")
+        )
+        return ("h2://" + host + ":" + str(port) + "#" + d)
     else:
         return (scheme + "://" + host + ":" + str(port))
 
@@ -505,7 +547,7 @@ class AcrHttpPool__PoolClose:
 
 AcrHttpPool__PoolCmd = AcrHttpPool__PoolCheckout | AcrHttpPool__PoolWaitCancel | AcrHttpPool__PoolH1Opened | AcrHttpPool__PoolReleaseH1 | AcrHttpPool__PoolH2Register | AcrHttpPool__PoolH2Done | AcrHttpPool__PoolStatsReq | AcrHttpPool__PoolClose
 
-# Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket, and waiters.
+# Per-origin state: HTTP/1.1+HTTPS idle queue, active count, H2 slots, PSK ticket (plus cached wall-clock bounds), and waiters.
 @dataclass(frozen=True)
 class AcrHttpPool__OriginSt:
     idle: list[AcrHttpPool__IdleConn]
@@ -515,8 +557,10 @@ class AcrHttpPool__OriginSt:
     h2_connecting: int
     h2_waiters: list[tuple[Pid[AcrHttpPool__PoolReply], int]]
     ticket: str
+    ticket_recv: int
+    ticket_exp: int
 
-# Complete pool coordinator state including active holder leases, monitored PIDs, and graceful-close drain state.
+# Complete pool coordinator state including active holder leases, monitored PIDs, next idle eviction, and drain state.
 @dataclass(frozen=True)
 class AcrHttpPool__PoolSt:
     opts: AcrHttpPool__HttpPoolOpts
@@ -526,6 +570,7 @@ class AcrHttpPool__PoolSt:
     closing: bool
     close_waiters: list[tuple[Pid[AcrHttpPool__PoolReply], int]]
     next_h2_id: int
+    next_evict: int
     requests: int
     connects: int
     reuses: int
@@ -538,7 +583,47 @@ class AcrHttpPool__PoolSt:
 # Empty per-origin state record.
 # local
 def acr_http_pool__empty_origin() -> AcrHttpPool__OriginSt:
-    return acr_http_pool__make_originst(None, 0, None, None, 0, None, "")
+    return acr_http_pool__make_originst(None, 0, None, None, 0, None, "", 0, 0)
+
+# Parse (received-at . expires-at) unix seconds from a scoped ACT1 ticket header in O(1), or (0 . 0) when invalid.
+# local
+def acr_http_pool__ticket_bounds(ticket: str) -> tuple[int, int]:
+    if ((al_len(ticket) < 94) or
+        (not al_num_eq(al_at(ticket, 32), 65)) or
+        (not al_num_eq(al_at(ticket, 33), 67)) or
+        (not al_num_eq(al_at(ticket, 34), 84)) or
+        (not al_num_eq(al_at(ticket, 35), 49))):
+        return cons(0, 0)
+    else:
+        rhi = bytes_u32be_at(ticket, 38)
+        rlo = bytes_u32be_at(ticket, 42)
+        recv = (al_wrap((rhi << 32)) | rlo)
+        life = bytes_u32be_at(ticket, 46)
+        if ((rhi < 0) or (rhi >= 268435456) or (recv < 0) or (life <= 0) or (life > 604800)):
+            return cons(0, 0)
+        else:
+            return cons(recv, al_wrap((recv + life)))
+
+# Store a validated ticket and its O(1) wall-clock bounds on o.
+# local
+def acr_http_pool__origin_set_ticket(o: AcrHttpPool__OriginSt, ticket: str) -> AcrHttpPool__OriginSt:
+    b = acr_http_pool__ticket_bounds(ticket)
+    if (tail(b) <= 0):
+        return o
+    else:
+        return acr_http_pool__originst_with_ticket_exp(
+            acr_http_pool__originst_with_ticket_recv(acr_http_pool__originst_with_ticket(o, ticket), head(b)),
+            tail(b)
+        )
+
+# Record an earlier idle-connection eviction timestamp on st when exp is positive.
+# local
+def acr_http_pool__note_evict(st: AcrHttpPool__PoolSt, exp: int) -> AcrHttpPool__PoolSt:
+    cur = acr_http_pool__poolst_next_evict(st)
+    if ((exp <= 0) or ((cur > 0) and (cur <= exp))):
+        return st
+    else:
+        return acr_http_pool__poolst_with_next_evict(st, exp)
 
 # True when method is safe for one transparent retry after a 0-byte stale keep-alive EOF/reset.
 # local
@@ -693,24 +778,52 @@ def acr_http_pool__h2_slots_idle_p(xs: list[AcrHttpPool__H2Slot]) -> bool:
 # Evict expired connections and tickets, then drop origins with no remaining state.
 # local
 # !caps: (!io !actors !try)
-def acr_http_pool__prune_all_origins(st: AcrHttpPool__PoolSt, ks: list[str], now: int) -> AcrHttpPool__PoolSt:
+def acr_http_pool__prune_all_origins(st: AcrHttpPool__PoolSt, ks: list[str], now: int, now_sec: int) -> AcrHttpPool__PoolSt:
     if (ks is None):
         return st
     else:
         k = head(ks)
         o = acr_http_pool__poolst_origins(st).get(k)
         idle_ns = al_wrap((acr_http_pool__httppoolopts_max_idle_ms(acr_http_pool__poolst_opts(st)) * 1000000))
-        pr1 = acr_http_pool__prune_idle_list(acr_http_pool__originst_idle(o), now, None, 0)
-        pr2 = acr_http_pool__prune_h2_slots(acr_http_pool__originst_h2_slots(o), now, idle_ns, None, 0)
-        ticket = acr_http_pool__fresh_ticket_or_empty(acr_http_pool__originst_ticket(o))
-        o1 = acr_http_pool__originst_with_ticket(
-            acr_http_pool__originst_with_h2_slots(acr_http_pool__originst_with_idle(o, head(pr1)), head(pr2)),
-            ticket
+        pr1 = (
+            cons(None, 0)
+            if (acr_http_pool__originst_idle(o) is None)
+            else acr_http_pool__prune_idle_list(acr_http_pool__originst_idle(o), now, None, 0)
+        )
+        pr2 = (
+            cons(None, 0)
+            if (acr_http_pool__originst_h2_slots(o) is None)
+            else acr_http_pool__prune_h2_slots(acr_http_pool__originst_h2_slots(o), now, idle_ns, None, 0)
+        )
+        tkt0 = acr_http_pool__originst_ticket(o)
+        t_ok = (
+            al_bool((al_len(tkt0) > 0)) and
+            (
+                al_bool((now_sec >= 0)) and
+                (
+                    al_bool((al_wrap((now_sec + 1)) >= acr_http_pool__originst_ticket_recv(o))) and
+                    al_bool((now_sec < acr_http_pool__originst_ticket_exp(o)))
+                )
+            )
+        )
+        o1 = (
+            acr_http_pool__originst_with_h2_slots(acr_http_pool__originst_with_idle(o, head(pr1)), head(pr2))
+            if al_truthy(t_ok)
+            else acr_http_pool__originst_with_ticket_exp(
+                acr_http_pool__originst_with_ticket_recv(
+                    acr_http_pool__originst_with_ticket(
+                        acr_http_pool__originst_with_h2_slots(acr_http_pool__originst_with_idle(o, head(pr1)), head(pr2)),
+                        ""
+                    ),
+                    0
+                ),
+                0
+            )
         )
         ev = al_wrap((tail(pr1) + tail(pr2)))
         empty = (
             (
-                (acr_http_pool__origin_quiescent_p(o1) if al_equal(ticket, "") else None)
+                (acr_http_pool__origin_quiescent_p(o1) if (not al_truthy(t_ok)) else None)
                 if (head(pr2) is None)
                 else None
             )
@@ -725,7 +838,19 @@ def acr_http_pool__prune_all_origins(st: AcrHttpPool__PoolSt, ks: list[str], now
             ),
             al_wrap((acr_http_pool__poolst_idle_evictions(st) + ev))
         )
-        return acr_http_pool__prune_all_origins(st1, tail(ks), now)
+        return acr_http_pool__prune_all_origins(st1, tail(ks), now, now_sec)
+
+# Run one full prune sweep and refresh PoolSt's cached next-evict deadline.
+# local
+# !caps: (!io !actors !try)
+def acr_http_pool__prune_and_refresh(st: AcrHttpPool__PoolSt, now: int) -> AcrHttpPool__PoolSt:
+    if al_truthy(acr_http_pool__poolst_closing(st)):
+        return st
+    else:
+        st1 = acr_http_pool__prune_all_origins(st, map_keys(acr_http_pool__poolst_origins(st)), now, asn1.x509_now_seconds())
+        idle_ns = al_wrap((acr_http_pool__httppoolopts_max_idle_ms(acr_http_pool__poolst_opts(st1)) * 1000000))
+        nxt = acr_http_pool__next_evict_ns(acr_http_pool__poolst_origins(st1), map_keys(acr_http_pool__poolst_origins(st1)), idle_ns, 0)
+        return acr_http_pool__poolst_with_next_evict(st1, nxt)
 
 # Bound retained origin keys, including those holding only idle sockets or TLS tickets.
 # local
@@ -1002,17 +1127,26 @@ def acr_http_pool__abandon_h1(st: AcrHttpPool__PoolSt, origin: str, holder: Pid[
 # Handle an HTTP/1.1 or HTTPS checkout request for origin.
 # local
 # !caps: (!io !actors !try)
-def acr_http_pool__coord_checkout_h1(st: AcrHttpPool__PoolSt, origin: str, reply_to: Pid[AcrHttpPool__PoolReply], tok: int, now: int) -> AcrHttpPool__PoolSt:
+def acr_http_pool__coord_checkout_h1(st: AcrHttpPool__PoolSt, origin: str, reply_to: Pid[AcrHttpPool__PoolReply], tok: int) -> AcrHttpPool__PoolSt:
     if al_truthy(acr_http_pool__poolst_closing(st)):
         acr_http_pool__safe_send(reply_to, AcrHttpPool__CheckoutDenied(tok, "pool closed"))
         return st
     else:
         o0 = al_map_get_or(acr_http_pool__poolst_origins(st), origin, acr_http_pool__empty_origin())
-        pr = acr_http_pool__prune_idle_list(acr_http_pool__originst_idle(o0), now, None, 0)
-        o = acr_http_pool__originst_with_idle(o0, head(pr))
-        st0 = acr_http_pool__poolst_with_idle_evictions(
-            acr_http_pool__poolst_with_requests(st, al_wrap((acr_http_pool__poolst_requests(st) + 1))),
-            al_wrap((acr_http_pool__poolst_idle_evictions(st) + tail(pr)))
+        idle0 = acr_http_pool__originst_idle(o0)
+        pr = (
+            cons(None, 0)
+            if (idle0 is None)
+            else acr_http_pool__prune_idle_list(idle0, net.acr_monotonic_ns(), None, 0)
+        )
+        o = (o0 if (idle0 is None) else acr_http_pool__originst_with_idle(o0, head(pr)))
+        st0 = (
+            acr_http_pool__poolst_with_requests(st, al_wrap((acr_http_pool__poolst_requests(st) + 1)))
+            if al_num_eq(tail(pr), 0)
+            else acr_http_pool__poolst_with_idle_evictions(
+                acr_http_pool__poolst_with_requests(st, al_wrap((acr_http_pool__poolst_requests(st) + 1))),
+                al_wrap((acr_http_pool__poolst_idle_evictions(st) + tail(pr)))
+            )
         )
         idle = acr_http_pool__originst_idle(o)
         max_c = acr_http_pool__httppoolopts_max_conns_per_origin(acr_http_pool__poolst_opts(st0))
@@ -1195,7 +1329,11 @@ def acr_http_pool__release_h1_core(st: AcrHttpPool__PoolSt, origin: str, conn: A
             else cons(conn, acr_http_pool__originst_idle(o1))
         )
         o2 = acr_http_pool__originst_with_active(acr_http_pool__originst_with_idle(o1, idle1), act)
-        return acr_http_pool__poolst_with_origins(st, map_put(acr_http_pool__poolst_origins(st), origin, o2))
+        st1 = acr_http_pool__poolst_with_origins(st, map_put(acr_http_pool__poolst_origins(st), origin, o2))
+        if (conn is None):
+            return st1
+        else:
+            return acr_http_pool__note_evict(st1, acr_http_pool__idle_expires(conn))
 
 # Handle PoolReleaseH1: untrack holder lease, update stats/ticket, and return/close conn.
 # local
@@ -1209,7 +1347,7 @@ def acr_http_pool__coord_release_h1(st: AcrHttpPool__PoolSt, origin: str, conn: 
         return st0
     else:
         o0 = al_map_get_or(acr_http_pool__poolst_origins(st0), origin, acr_http_pool__empty_origin())
-        o1 = (acr_http_pool__originst_with_ticket(o0, ticket) if (al_len(ticket) > 0) else o0)
+        o1 = (acr_http_pool__origin_set_ticket(o0, ticket) if (al_len(ticket) > 0) else o0)
         st1 = acr_http_pool__poolst_with_psk_resumptions(
             acr_http_pool__poolst_with_stale_retries(
                 acr_http_pool__poolst_with_connects(
@@ -1295,7 +1433,7 @@ def acr_http_pool__coord_h2_register(st: AcrHttpPool__PoolSt, origin: str, clien
     else:
         o0 = al_map_get_or(acr_http_pool__poolst_origins(st0), origin, acr_http_pool__empty_origin())
         o1 = acr_http_pool__originst_with_h2_connecting(
-            (acr_http_pool__originst_with_ticket(o0, ticket) if (al_len(ticket) > 0) else o0),
+            (acr_http_pool__origin_set_ticket(o0, ticket) if (al_len(ticket) > 0) else o0),
             (
                 al_wrap((acr_http_pool__originst_h2_connecting(o0) - 1))
                 if (acr_http_pool__originst_h2_connecting(o0) > 0)
@@ -1328,13 +1466,14 @@ def acr_http_pool__coord_h2_register(st: AcrHttpPool__PoolSt, origin: str, clien
                 ),
                 al_wrap((acr_http_pool__poolst_h2_conns_opened(st0) + 1))
             )
+            idle_ns = al_wrap((acr_http_pool__httppoolopts_max_idle_ms(acr_http_pool__poolst_opts(st_base)) * 1000000))
             st1 = (
                 acr_http_pool__track_lease(acr_http_pool__poolst_with_h2_streams_muxed(
                     st_base,
                     al_wrap((acr_http_pool__poolst_h2_streams_muxed(st_base) + 1))
                 ), reply_to, reg_tok, AcrHttpPool__LeaseH2Stream(origin, sid))
                 if al_truthy(delivered)
-                else st_base
+                else acr_http_pool__note_evict(st_base, al_wrap((now + idle_ns)))
             )
             return acr_http_pool__h2_wake_waiters(st1, origin, o2, now)
 
@@ -1378,9 +1517,14 @@ def acr_http_pool__release_h2_core(st: AcrHttpPool__PoolSt, origin: str, slot_id
     res_2 = acr_http_pool__h2_release_slot(acr_http_pool__originst_h2_slots(o), slot_id, health, acr_http_pool__poolst_closing(st), now, None)
     dead_cli = head(res_2)
     o1 = acr_http_pool__originst_with_h2_slots(o, tail(res_2))
+    idle_ns = al_wrap((acr_http_pool__httppoolopts_max_idle_ms(acr_http_pool__poolst_opts(st)) * 1000000))
+    st1 = acr_http_pool__h2_wake_waiters(st, origin, o1, now)
     if (not (dead_cli is None)):
         acr_http_pool__close_h2_async(dead_cli)
-    return acr_http_pool__h2_wake_waiters(st, origin, o1, now)
+    if (tail(res_2) is None):
+        return st1
+    else:
+        return acr_http_pool__note_evict(st1, al_wrap((now + idle_ns)))
 
 # Handle completion of one H2 multiplexed stream, supporting graceful GOAWAY drain and fatal eviction.
 # local
@@ -1520,7 +1664,14 @@ def acr_http_pool__coord_checkout(st: AcrHttpPool__PoolSt, origin: str, h2_p: bo
     os = acr_http_pool__poolst_origins(st)
     full = (al_bool((not (origin in os))) and al_bool((al_len(os) >= acr_http_pool__max_origins())))
     s = (
-        acr_http_pool__evict_origin(st, map_keys(os))
+        (
+            lambda sp:
+                (
+                    acr_http_pool__evict_origin(sp, map_keys(acr_http_pool__poolst_origins(sp)))
+                    if (al_len(acr_http_pool__poolst_origins(sp)) >= acr_http_pool__max_origins())
+                    else sp
+                )
+        )(acr_http_pool__prune_and_refresh(st, net.acr_monotonic_ns()))
         if (al_truthy(full) and (not al_truthy(acr_http_pool__poolst_closing(st))))
         else st
     )
@@ -1533,9 +1684,9 @@ def acr_http_pool__coord_checkout(st: AcrHttpPool__PoolSt, origin: str, h2_p: bo
     elif al_truthy(h2_p):
         return acr_http_pool__coord_checkout_h2(s, origin, holder, tok, net.acr_monotonic_ns())
     else:
-        return acr_http_pool__coord_checkout_h1(s, origin, holder, tok, net.acr_monotonic_ns())
+        return acr_http_pool__coord_checkout_h1(s, origin, holder, tok)
 
-# Pool coordinator actor loop with automatic idle TTL eviction, holder crash reclamation, and drain-on-close.
+# Pool coordinator actor loop with lazy idle TTL eviction, holder crash reclamation, and drain-on-close.
 # local
 # !caps: (!io !actors !try)
 def acr_http_pool__pool_coord_loop(st: AcrHttpPool__PoolSt) -> str:
@@ -1544,29 +1695,21 @@ def acr_http_pool__pool_coord_loop(st: AcrHttpPool__PoolSt) -> str:
         acr_http_pool__ack_close_waiters(acr_http_pool__poolst_close_waiters(st), True)
         return sym("closed")
     else:
-        now = net.acr_monotonic_ns()
-        idle_ns = al_wrap((acr_http_pool__httppoolopts_max_idle_ms(acr_http_pool__poolst_opts(st)) * 1000000))
-        st0 = (
-            st
-            if al_truthy(acr_http_pool__poolst_closing(st))
-            else acr_http_pool__prune_all_origins(st, map_keys(acr_http_pool__poolst_origins(st)), now)
-        )
-        nxt = (
-            0
-            if al_truthy(acr_http_pool__poolst_closing(st0))
-            else acr_http_pool__next_evict_ns(acr_http_pool__poolst_origins(st0), map_keys(acr_http_pool__poolst_origins(st0)), idle_ns, 0)
-        )
+        nxt0 = (0 if al_truthy(acr_http_pool__poolst_closing(st)) else acr_http_pool__poolst_next_evict(st))
+        now0 = (net.acr_monotonic_ns() if (nxt0 > 0) else 0)
+        st0 = (acr_http_pool__prune_and_refresh(st, now0) if ((nxt0 > 0) and (now0 >= nxt0)) else st)
+        nxt = (0 if al_truthy(acr_http_pool__poolst_closing(st0)) else acr_http_pool__poolst_next_evict(st0))
         wait_ms = (
             60000
             if al_num_eq(nxt, 0)
             else (
                 lambda diff:
                     acr_http_pool__clamp_pos(al_wrap((al_wrap((diff // 1000000)) + 1)), 1, 1, 60000)
-            )(al_wrap((nxt - now)))
+            )(al_wrap((nxt - now0)))
         )
         __xar_msg = recv_timeout(wait_ms)  # recv-match
         if __xar_msg is None:
-            return acr_http_pool__pool_coord_loop(st0)
+            return acr_http_pool__pool_coord_loop(acr_http_pool__prune_and_refresh(st0, net.acr_monotonic_ns()))
         else:
             __xar_m = __xar_msg[1]
             match __xar_m:
@@ -1583,11 +1726,7 @@ def acr_http_pool__pool_coord_loop(st: AcrHttpPool__PoolSt) -> str:
                 case AcrHttpPool__PoolH2Done(origin, slot_id, health, stale_retry, holder, tok):
                     return acr_http_pool__pool_coord_loop(acr_http_pool__coord_h2_done(st0, origin, slot_id, health, stale_retry, holder, tok, net.acr_monotonic_ns()))
                 case AcrHttpPool__PoolStatsReq(reply_to, tok):
-                    st1 = (
-                        st0
-                        if al_truthy(acr_http_pool__poolst_closing(st0))
-                        else acr_http_pool__prune_all_origins(st0, map_keys(acr_http_pool__poolst_origins(st0)), net.acr_monotonic_ns())
-                    )
+                    st1 = acr_http_pool__prune_and_refresh(st0, net.acr_monotonic_ns())
                     acr_http_pool__safe_send(reply_to, AcrHttpPool__PoolStatsRes(tok, acr_http_pool__build_stats(st1)))
                     return acr_http_pool__pool_coord_loop(st1)
                 case AcrHttpPool__PoolClose(reply_to, tok):
@@ -1605,37 +1744,36 @@ def acr_http_pool__ex_join_rev(vs: list[str], sb: Strbuf, first: bool) -> str:
         sb1: Strbuf = (sb if al_truthy(first) else strbuf_push_str_bang(sb, ", "))  # !unique
         return acr_http_pool__ex_join_rev(tail(vs), strbuf_push_str_bang(sb1, head(vs)), None)
 
-# Collect duplicate response header values per lowercase name in reverse order.
+# Finalize only keys that had duplicate response headers, joining wire-order values via !strbuf in O(D).
 # local
-def acr_http_pool__ex_headers_collect(hl: list[tuple[str, str]], acc: dict[str, list[str]]) -> dict[str, list[str]]:
-    if (hl is None):
-        return acc
-    else:
-        k = hp.http_ascii_lower(head(head(hl)))
-        v = tail(head(hl))
-        prev = (acc.get(k) if (k in acc) else None)
-        return acr_http_pool__ex_headers_collect(tail(hl), map_put(acc, k, cons(v, prev)))
-
-# Finalize collected header lists into comma-joined values in wire order.
-# local
-def acr_http_pool__ex_headers_finalize(ks: list[str], raw: dict[str, list[str]], out: dict[str, str]) -> dict[str, str]:
+def acr_http_pool__ex_headers_merge_dups(ks: list[str], dups: dict[str, list[str]], out: dict[str, str]) -> dict[str, str]:
     if (ks is None):
         return out
     else:
         k = head(ks)
-        vs = raw.get(k)
-        joined = (
-            head(vs)
-            if (tail(vs) is None)
-            else acr_http_pool__ex_join_rev(reverse(vs), strbuf_new(64), True)
-        )
-        return acr_http_pool__ex_headers_finalize(tail(ks), raw, map_put(out, k, joined))
+        return acr_http_pool__ex_headers_merge_dups(tail(ks), dups, map_put(out, k, acr_http_pool__ex_join_rev(reverse(dups.get(k)), strbuf_new(64), True)))
+
+# Single-pass header map builder: inserts unique headers directly into acc, spilling duplicates into dups in O(1).
+# local
+def acr_http_pool__ex_headers_pass(hl: list[tuple[str, str]], acc: dict[str, str], dups: dict[str, list[str]]) -> dict[str, str]:
+    if (hl is None):
+        if al_num_eq(al_len(dups), 0):
+            return acc
+        else:
+            return acr_http_pool__ex_headers_merge_dups(map_keys(dups), dups, acc)
+    else:
+        k = hp.http_ascii_lower(head(head(hl)))
+        v = tail(head(hl))
+        if (k in acc):
+            prev = (dups.get(k) if (k in dups) else [acc.get(k)])
+            return acr_http_pool__ex_headers_pass(tail(hl), acc, map_put(dups, k, cons(v, prev)))
+        else:
+            return acr_http_pool__ex_headers_pass(tail(hl), map_put(acc, k, v), dups)
 
 # Fold raw (name . value) response headers into a lowercase map in O(N), joining duplicates with ", ".
 # local
 def acr_http_pool__ex_headers_to_map(hl: list[tuple[str, str]], acc: dict[str, str]) -> dict[str, str]:
-    raw = acr_http_pool__ex_headers_collect(hl, {})
-    return acr_http_pool__ex_headers_finalize(map_keys(raw), raw, acc)
+    return acr_http_pool__ex_headers_pass(hl, acc, {})
 
 # Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
 # local
@@ -1649,23 +1787,16 @@ def acr_http_pool__resp_ex_to_struct(rp: hc.Httprespex, reused: bool, resumed: b
         "http/1.1"
     )
 
-# Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
+# Return ticket when its scoped ACT1 header shows a valid unexpired lifetime (full decode still runs in acr-tls-connect-opts), else "".
 # local
 # !caps: !io
 def acr_http_pool__fresh_ticket_or_empty(ticket: str) -> str:
-    if (al_len(ticket) <= 36):
+    b = acr_http_pool__ticket_bounds(ticket)
+    if (tail(b) <= 0):
         return ""
     else:
         now0 = asn1.x509_now_seconds()
-        body = al_sub(ticket, 32, al_len(ticket))
-        d0 = (None if (now0 < 0) else psk.tls_psk_decode_client_ticket(body, now0))
-        d1 = (
-            psk.tls_psk_decode_client_ticket(body, al_wrap((now0 + 1)))
-            if ((d0 is None) and (now0 >= 0))
-            else d0
-        )
-        if ((not (d1 is None)) and
-            al_truthy(psk.tls_psk_client_fresh_p(d1, (al_wrap((now0 + 1)) if (d0 is None) else now0)))):
+        if ((now0 >= 0) and (al_wrap((now0 + 1)) >= head(b)) and (now0 < tail(b))):
             return ticket
         else:
             return ""
@@ -2242,10 +2373,21 @@ def acr_http_pool__run_h2_on_slot(pool: AcrHttpPool__HttpPool, origin: str, tls_
 # !caps: (!io !actors !try)
 def acr_http_pool__http_pool_new(opts: AcrHttpPool__HttpPoolOpts) -> AcrHttpPool__HttpPool:
     o = acr_http_pool__norm_opts(opts)
-    st = acr_http_pool__make_poolst(o, {}, {}, {}, None, None, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    base = acr_http_pool__httppoolopts_tls_opts(o)
+    st = acr_http_pool__make_poolst(o, {}, {}, {}, None, None, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     coord = spawn(acr_http_pool__pool_coord_loop, [st])
-    tgen = spawn((lambda : (monitor(coord), acr_http_pool__tok_gen_loop(1, coord))[-1]), None)
-    return acr_http_pool__make_httppool(coord, tgen, o)
+    tgen = (
+        None
+        if (not (ref.acr_make_ref() is None))
+        else spawn((lambda : (monitor(coord), acr_http_pool__tok_gen_loop(1, coord))[-1]), None)
+    )
+    return acr_http_pool__make_httppool(
+        coord,
+        tgen,
+        o,
+        acr_http_pool__tls_scope_tail(base, "http/1.1"),
+        acr_http_pool__tls_scope_tail(base, "h2")
+    )
 
 # Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
 # host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
@@ -2289,8 +2431,13 @@ def acr_http_pool__http_pool_request_opts(pool: AcrHttpPool__HttpPool, scheme: s
     if (al_truthy(has_seed) and (al_equal(scheme, "https") or al_equal(scheme, "h2"))):
         return None
     else:
-        topts = acr_http_pool__build_tls_opts(base, tls_override, "", "")
-        return acr_http_pool__pool_dispatch(pool, scheme, acr_http_pool__origin_key_for(scheme, host, port, topts), host, "", port, method, path, headers, body, timeout_ms, topts, 16777216)
+        topts = (
+            map_del(base, sym("ephemeral-seed"))
+            if (tls_override is None)
+            else acr_http_pool__build_tls_opts(base, tls_override, "", "")
+        )
+        tail_2 = ("" if (not (tls_override is None)) else (acr_http_pool__httppool_base_h1_tail(pool) if al_equal(scheme, "https") else (acr_http_pool__httppool_base_h2_tail(pool) if al_equal(scheme, "h2") else "")))
+        return acr_http_pool__pool_dispatch(pool, scheme, acr_http_pool__origin_key_for_fast(scheme, host, port, topts, tail_2), host, "", port, method, path, headers, body, timeout_ms, topts, 16777216)
 
 # Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
 def acr_http_pool__http_pool_dial(dial_ip: str, authority: str, partition_key: str, tls_opts: dict[str, str]) -> AcrHttpPool__HttpPoolDial:
@@ -2430,7 +2577,9 @@ def acr_http_pool__http_pool_close(pool: AcrHttpPool__HttpPool) -> bool:
                     )(__xar_msg[1])
                 )
         )(recv_timeout(10000))
-        send(acr_http_pool__httppool_tok_gen(pool), AcrHttpPool__TokStop())
+        tg = acr_http_pool__httppool_tok_gen(pool)
+        if (not (tg is None)):
+            send(tg, AcrHttpPool__TokStop())
         return ok
 
 # Options of http-pool-request-pinned-ex: absolute monotonic deadline (net/acr-monotonic-ns), wire head cap
@@ -2677,9 +2826,10 @@ def acr_http_pool__reused_ex(coord: Pid[AcrHttpPool__PoolCmd], origin: str, http
 def acr_http_pool__pinned_ex_run(pool: AcrHttpPool__HttpPool, origin: str, https_p: bool, ip: str, port: int, topts: dict[str, str], wire: str, method: str, o: AcrHttpPool__HttpPoolReqOpts, mb: int) -> res.Result[AcrHttpPool__HttpPoolRespEx, AcrHttpPool__HttpPoolErr]:
     coord = acr_http_pool__httppool_coord(pool)
     idle_ns = al_wrap((acr_http_pool__httppoolopts_max_idle_ms(acr_http_pool__httppool_opts(pool)) * 1000000))
+    tg = acr_http_pool__httppool_tok_gen(pool)
     live = (
         acr_http_pool____acr_rt_pid_alive(coord)
-        if al_truthy(acr_http_pool____acr_rt_pid_alive(acr_http_pool__httppool_tok_gen(pool)))
+        if al_truthy((True if (tg is None) else acr_http_pool____acr_rt_pid_alive(tg)))
         else None
     )
     tok = (acr_http_pool__next_tok(pool) if al_truthy(live) else -1)

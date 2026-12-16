@@ -2013,6 +2013,8 @@ fn xa_acr_lib_gate_routines() -> Val {
             vec![sym("$x48"), vec![sym("sym-addr"), "acr_nworkers"], 0, 0],
             vec![sym("$x48"), vec![sym("sym-addr"), "acr_allowed_cpus"], 0, 0],
             vec![sym("$x48"), vec![sym("sym-addr"), "acr_w_asleep"], 0, 0],
+            vec![sym("$x48"), vec![sym("sym-addr"), "acr_main_spin_ns"], 0, 0],
+            vec![sym("$x48"), vec![sym("sym-addr"), "acr_main_spin_streak"], 0, 0],
             vec![sym("$x48"), vec![sym("sym-addr"), "acr_tbl_ptr"], 0, 0],
             vec![sym("$x48"), vec![sym("sym-addr"), "acr_desc_ptr"], 0, 0],
             vec![sym("$x48"), vec![sym("sym-addr"), "acr_desc_end"], 0, 0],
