@@ -867,12 +867,12 @@ fn xa_air_opt_rebuild_u(blocks: Vec<Val>, b: i64, nb: i64, full_p: Val, blk_acc:
         xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, tail(bparams), cur_b, insts, i, ni, None, None, None, map_put(valtbl, head(p), vec![vid, head(tail(p)), nth(2, p), cur_b, -1, "param"]), cons(head(p), valord_rev), al_wrap((vid + 1)), blkidx)
     } else if (i < ni) {
         let ins = al_vec_ref(insts, i);
-        let ds = xa_air_inst_dsts(ins);
+        let ds = (if vecp(ins) { ins[1] } else { nth(1, ins) });
         if ds.is_none() {
             xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, valtbl, valord_rev, vid, blkidx)
         } else {
-            let op = xa_air_inst_op(ins);
-            let facts = xa_air_inst_facts(ins);
+            let op = (if vecp(ins) { ins[2] } else { nth(2, ins) });
+            let facts = (if vecp(ins) { ins[4] } else { nth(4, ins) });
             let d0 = head(ds);
             if tail(ds).is_none() {
                 xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, map_put(valtbl, head(d0), vec![vid, head(tail(d0)), facts, cur_b, i, op]), cons(head(d0), valord_rev), al_wrap((vid + 1)), blkidx)
@@ -888,17 +888,25 @@ fn xa_air_opt_rebuild_u(blocks: Vec<Val>, b: i64, nb: i64, full_p: Val, blk_acc:
         }
     } else {
         let blk0 = al_vec_ref(blocks, b);
-        let bid = xa_air_blk_id(blk0);
+        let bv = vecp(blk0);
+        let bid = (if al_truthy(&(bv)) { blk0[1] } else { nth(1, blk0) });
         if ((!al_truthy(&(full_p))) && (!(bid == b))) {
             None
         } else {
-            let bname = xa_air_blk_name(blk0);
-            let bps = xa_air_blk_params(blk0);
-            let is = xa_air_blk_insts(blk0);
+            let bname = (if al_truthy(&(bv)) { blk0[2] } else { nth(2, blk0) });
+            let bps = (if al_truthy(&(bv)) { blk0[3] } else { nth(3, blk0) });
+            let is = (if al_truthy(&(bv)) { blk0[4] } else { nth(4, blk0) });
             let nblk = if ((!al_truthy(&(full_p))) || (bid == b)) {
                 blk0
             } else {
-                xa_air_mk_blk(b, bname, bps, is, xa_air_blk_term(blk0), xa_air_blk_attrs(blk0))
+                xa_air_mk_blk(
+                    b,
+                    bname,
+                    bps,
+                    is,
+                    (if al_truthy(&(bv)) { blk0[5] } else { nth(5, blk0) }),
+                    (if al_truthy(&(bv)) { blk0[6] } else { nth(6, blk0) })
+                )
             };
             xa_air_opt_rebuild_u(blocks, al_wrap((b + 1)), nb, full_p, (if al_truthy(&(full_p)) { cons(nblk, blk_acc) } else { None }), bps, b, is, 0, is.len(), None, None, None, valtbl, valord_rev, vid, (if al_truthy(&(full_p)) { map_put(blkidx, bname, b) } else { blkidx }))
         }

@@ -636,6 +636,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compute the encoded byte length of ModR/M + optional SIB (rsp/r12) + disp0/8/32 tail.
+// local
 [[nodiscard]] int64_t xa_mem_tail_len(int64_t base, int64_t disp) {
   const auto bl = (base & int64_t{7});
   const auto sib = ((bl == int64_t{4}) ? int64_t{1} : int64_t{0});
@@ -659,6 +660,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compute ModR/M + SIB + disp0/8/32 tail length for indexed SIB instructions (handling rbp/r13 disp0).
+// local
 [[nodiscard]] int64_t xa_idx_disp_tail_len(int64_t base, int64_t disp) {
   const auto bl = (base & int64_t{7});
   if ((disp == int64_t{0}) && (!(bl == int64_t{5}))) {
@@ -691,6 +693,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Padding of an `align32` (191) or `align64` (267): explicit byte count `(op n)` from a relaxer, else pad of pos.
+// local
 [[nodiscard]] int64_t xa_align_op_pad(auto ins, int64_t pos, int64_t mask) {
   if (al_is_pair(al_tail(ins))) {
     return al_nth(int64_t{1}, ins);
@@ -1305,6 +1308,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Return exact byte size of test-ri: compact 8-bit test for 0..127, else 7-byte REX.W test imm32.
+// local
 [[nodiscard]] AlVal xa_testri_size(auto dst, auto imm) {
   if ((imm >= int64_t{0}) && (imm <= int64_t{127})) {
     return xa_testri8_size(dst);
@@ -1314,6 +1318,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Return exact byte size of compact 8-bit test r8, imm8 (2 for al, 3 for cl/dl/bl, 4 with REX).
+// local
 [[nodiscard]] AlVal xa_testri8_size(auto dst) {
   if (dst == int64_t{0}) {
     return int64_t{2};
@@ -1325,6 +1330,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Size immediate encodings with ModR/M and either a sign-extended byte or a full imm32.
+// local
 [[nodiscard]] AlVal xa_imm8_or32_size(auto imm) {
   if (al_truthy(xa_i8_fits(imm))) {
     return int64_t{4};
@@ -1345,6 +1351,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// x86 has an implicit-one immediate shift encoding that omits the count byte.
+// local
 [[nodiscard]] AlVal xa_shiftri_size(auto cnt) {
   if (cnt == int64_t{1}) {
     return int64_t{3};
@@ -1354,6 +1361,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Map register-register ALU/compare/test IR opcodes to their primary x86-64 opcode byte.
+// local
 [[nodiscard]] AlVal xa_alu_rr_opcode(auto op) {
   const auto xar_case_k = op;
   if (al_is_int(xar_case_k)) {
@@ -1401,6 +1409,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Map register-immediate ALU IR opcodes to their ModR/M /reg opcode extension (0..7).
+// local
 [[nodiscard]] AlVal xa_alu_ri_ext(auto op) {
   const auto xar_case_k = op;
   if (al_is_int(xar_case_k)) {
@@ -1432,6 +1441,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Map unary/wide-mul/div IR opcodes (61..66) to their 0xF7 ModR/M /reg extension (2..7).
+// local
 [[nodiscard]] AlVal xa_unary_ext(auto op) {
   const auto xar_case_k = op;
   if (al_is_int(xar_case_k)) {
@@ -1463,6 +1473,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Map shift IR opcodes (shl/shr/sar) to their 0xC1/0xD3 ModR/M /reg extension (4/5/7).
+// local
 [[nodiscard]] AlVal xa_shift_ext(auto op) {
   const auto xar_case_k = op;
   if (al_is_int(xar_case_k)) {
@@ -1482,6 +1493,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Linearly looks up a key in a small `(key . val)` alist (returning `nil` if absent) so small functions avoid hash-map allocation.
+// local
 [[nodiscard]] AlVal xa_alist_get_val(auto k, auto xs) {
   if (al_is_null(xs)) {
     return nullptr;
@@ -1535,11 +1547,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pack a REX.W register-register encoding directly, without dispatching each REX and ModR/M field separately.
+// local
 [[nodiscard]] int64_t xa_enc_rr_word(int64_t opc, int64_t dst, int64_t src) {
   return (int64_t{216172782126366792LL} | (((src >= int64_t{8}) ? int64_t{4} : int64_t{0}) | (((dst >= int64_t{8}) ? int64_t{1} : int64_t{0}) | (al_shl(opc, int64_t{8}) | (al_shl((src & int64_t{7}), int64_t{19}) | al_shl((dst & int64_t{7}), int64_t{16}))))));
 }
 
 /// Encode 64-bit register-to-register mov (REX.W 0x89 ModRM) into a packed 3-byte chunk.
+// local
 [[nodiscard]] AlVal xa_enc_movrr_raw(auto dst, auto src, auto acc) {
   return al_cons(xa_enc_rr_word(int64_t{137}, al_narrow<int64_t>(dst), al_narrow<int64_t>(src)), acc);
 }
@@ -3335,6 +3349,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Encode x86-64 hardware fence opcode 186: 0=lfence (0F AE E8), 1=sfence (0F AE F8), 2=mfence (0F AE F0).
 /// Note: x86-64 sfence orders stores only (not a full release fence on loads); mfence is the full fence.
+// local
 [[nodiscard]] AlVal xa_enc_fence_raw(auto k, auto acc) {
   if (k == int64_t{0}) {
     return al_cons(xa_pk3(int64_t{15}, int64_t{174}, int64_t{232}), acc);
@@ -3832,6 +3847,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode rdgsbase (ext=1: F3 REX.W 0F AE /1) or wrgsbase (ext=3: F3 REX.W 0F AE /3) for 64-bit GPR r.
+// local
 [[nodiscard]] AlVal xa_enc_gsbase_raw(auto ext, auto r, auto acc) {
   return al_cons(xa_pk5(
     int64_t{243},
@@ -3843,6 +3859,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode a 2-byte short unconditional jump (0xEB rel8), failing closed if target exceeds i8.
+// local
 [[nodiscard]] AlVal xa_enc_jmps_raw_to(auto lbl, auto vaddr, auto lbls, auto acc) {
   const auto dst = xa_lookup_label(lbl, lbls);
   const auto nxt = al_fx_add(vaddr, int64_t{2});
@@ -3855,6 +3872,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode a 2-byte short conditional jump (0x70+cc rel8), failing closed if target exceeds i8.
+// local
 [[nodiscard]] AlVal xa_enc_jccs_raw(auto cc, auto lbl, auto vaddr, auto lbls, auto acc) {
   const auto ccnum = xa_cc_code(cc);
   const auto dst = xa_lookup_label(lbl, lbls);
@@ -3869,6 +3887,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encodes a 5-byte PC-relative `jmp`/`call` (`opc` + checked `rel32` from `vaddr+5`) using a pre-resolved target address.
+// local
 [[nodiscard]] AlVal xa_enc_rel5_dst(auto opc, auto lbl, auto dst, auto vaddr, auto acc) {
   const auto nxt = al_fx_add(vaddr, int64_t{5});
   const auto rel = xa_chk_i32_lbl(al_fx_sub(dst, nxt), lbl);
@@ -3881,6 +3900,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encodes a 6-byte near `jcc` (`0F 80+cc` + checked `rel32` from `vaddr+6`) using a pre-resolved target address.
+// local
 [[nodiscard]] AlVal xa_enc_jcc_dst(auto cc, auto lbl, auto dst, auto vaddr, auto acc) {
   const auto ccnum = xa_cc_code(cc);
   const auto nxt = al_fx_add(vaddr, int64_t{6});
@@ -3894,6 +3914,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode a 32-bit zero-extending mov r32, r32 (optional REX 0x89 ModRM; omits REX when both regs < 8).
+// local
 [[nodiscard]] AlVal xa_enc_movrr32_raw(auto dst, auto src, auto acc) {
   const auto r = xa_reg_hi(src);
   const auto b = xa_reg_hi(dst);
@@ -3906,6 +3927,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a 32-bit XOR with only the REX bits needed to address extended registers.
+// local
 [[nodiscard]] AlVal xa_enc_xorrr32_raw(auto dst, auto src, auto acc) {
   const auto r = xa_reg_hi(src);
   const auto b = xa_reg_hi(dst);
@@ -3928,6 +3950,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// 32-bit forms: the REX prefix (0x40|R<<2|B) is emitted only when an extension bit is needed
 /// Encode 32-bit immediate rotate-right (optional REX.B 0xC1 /1 imm8) with range checks.
+// local
 [[nodiscard]] AlVal xa_enc_ror32_raw(auto dst, auto cnt, auto acc) {
   const auto d = xa_chk_reg16(dst, "ror-ri32");
   const auto mrm = xa_modrm(int64_t{3}, int64_t{1}, xa_reg_lo(d));
@@ -3951,6 +3974,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 32-bit byte-swap (optional REX.B 0x0F 0xC8+rd) for big-endian/hash conversions.
+// local
 [[nodiscard]] AlVal xa_enc_bswap32_raw(auto dst, auto acc) {
   const auto d = xa_chk_reg16(dst, "bswap32");
   if (xa_reg_hi(d) == int64_t{1}) {
@@ -3961,6 +3985,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions.
+// local
 [[nodiscard]] AlVal xa_enc_bswap64_raw(auto dst, auto acc) {
   const auto d = xa_chk_reg16(dst, "bswap64");
   return al_cons(xa_pk3(
@@ -3971,6 +3996,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15
+// local
 [[nodiscard]] AlVal xa_enc_memop32_raw(auto opc, auto r, auto base, auto disp, auto acc) {
   const auto rr = xa_chk_reg16(r, "mov r32,[m]");
   const auto bb = xa_chk_reg16(base, "mov r32,[m]");
@@ -3982,6 +4008,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 32-bit memory load/store without a REX prefix when both registers are in rax..rdi.
+// local
 [[nodiscard]] AlVal xa_enc_memop32_nr(auto opc, auto r, auto base, auto disp, auto acc) {
   const auto rl = xa_reg_lo(r);
   const auto bl = xa_reg_lo(base);
@@ -4009,6 +4036,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validate that a 32-bit rotate immediate lies in 0..31 before encoding.
+// local
 [[nodiscard]] AlVal xa_chk_shift(auto n) {
   if ((n >= int64_t{0}) && (n <= int64_t{31})) {
     return n;
@@ -4018,6 +4046,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit variable shift by cl (REX.W 0xD3 /ext).
+// local
 [[nodiscard]] AlVal xa_enc_shiftcl_raw(auto ext, auto dst, auto acc) {
   const auto rex = xa_rex(int64_t{1}, int64_t{0}, int64_t{0}, xa_reg_hi(dst));
   const auto mrm = xa_modrm(int64_t{3}, ext, xa_reg_lo(dst));
@@ -4025,6 +4054,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit push (0x50+rd) or pop (0x58+rd), prepending REX.B (0x41) for r8..r15.
+// local
 [[nodiscard]] AlVal xa_enc_pushpop_raw(auto baseop, auto r, auto acc) {
   const auto opb = al_fx_add(baseop, xa_reg_lo(r));
   if (xa_reg_hi(r) == int64_t{1}) {
@@ -4044,6 +4074,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode indirect register call (0xFF /2) or jmp (0xFF /4) with optional REX.B for r8..r15.
+// local
 [[nodiscard]] AlVal xa_enc_regff_raw(auto ext, auto r, auto acc) {
   const auto mrm = xa_modrm(int64_t{3}, ext, xa_reg_lo(r));
   if (xa_reg_hi(r) == int64_t{1}) {
@@ -4054,6 +4085,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit conditional move (REX.W 0x0F 0x40+cc ModRM).
+// local
 [[nodiscard]] AlVal xa_enc_cmovcc_raw(auto cc, auto dst, auto src, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(dst), int64_t{0}, xa_reg_hi(src));
   const auto opc2 = (int64_t{64} + xa_cc_code(cc));
@@ -4073,6 +4105,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit bit-scan-forward (REX.W 0x0F 0xBC ModRM) for trailing-zero counts.
+// local
 [[nodiscard]] AlVal xa_enc_bsf_raw(auto dst, auto src, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(dst), int64_t{0}, xa_reg_hi(src));
   const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(dst), xa_reg_lo(src));
@@ -4081,6 +4114,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Encode 64-bit tzcnt (F3 REX.W 0x0F 0xBC ModRM). Pre-BMI1 CPUs run it as bsf, which agrees for a nonzero source,
 /// so the backend only selects it for an `l.ctz` operand proven nonzero.
+// local
 [[nodiscard]] AlVal xa_enc_tzcnt_raw(auto dst, auto src, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(dst), int64_t{0}, xa_reg_hi(src));
   const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(dst), xa_reg_lo(src));
@@ -4088,6 +4122,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit bit-scan-reverse (REX.W 0x0F 0xBD ModRM) for highest-set-bit/CLZ.
+// local
 [[nodiscard]] AlVal xa_enc_bsr_raw(auto dst, auto src, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(dst), int64_t{0}, xa_reg_hi(src));
   const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(dst), xa_reg_lo(src));
@@ -4095,6 +4130,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode prefixed REX.W 0x0F XMM/GPR transfer or conversion ops (movq, cvtsi2sd).
+// local
 [[nodiscard]] AlVal xa_enc_pfx_rexw_xr_raw(auto pfx, auto opc2, auto xmm, auto gpr, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(xmm), int64_t{0}, xa_reg_hi(gpr));
   const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(xmm), xa_reg_lo(gpr));
@@ -4114,11 +4150,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode unaligned 128-bit XMM load (0xF3 [REX] 0x0F 0x6F [base+disp]).
+// local
 [[nodiscard]] AlVal xa_enc_movdquxm_raw(auto xmm, auto base, auto disp, auto acc) {
   return xa_enc_pfx_xmem_raw(int64_t{243}, int64_t{111}, xmm, base, disp, acc);
 }
 
 /// Encode prefixed 0x0F XMM-to-XMM SSE2 ops (arithmetic, compare, unpack, move) with optional REX.
+// local
 [[nodiscard]] AlVal xa_enc_xx_raw(auto pfx, auto opc2, auto xdst, auto xsrc, auto acc) {
   const auto d = xa_chk_reg16(xdst, "xx");
   const auto s = xa_chk_reg16(xsrc, "xx");
@@ -4133,6 +4171,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validate an unsigned 8-bit immediate (0..255) for SSE/SSSE3 immediate instructions.
+// local
 [[nodiscard]] AlVal xa_chk_u8(auto n, auto what) {
   if (al_is_int(n) && (!al_is_f64(n)) && (n >= int64_t{0}) && (n <= int64_t{255})) {
     return n;
@@ -4142,6 +4181,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode prefixed 0x0F XMM-to-XMM immediate ops (e.g. pshufd: 0x66 [REX] 0x0F opc2 ModRM imm8).
+// local
 [[nodiscard]] AlVal xa_enc_xxi_raw(auto pfx, auto opc2, auto xdst, auto xsrc, auto imm8, auto acc) {
   const auto d = xa_chk_reg16(xdst, "xxi");
   const auto s = xa_chk_reg16(xsrc, "xxi");
@@ -4157,6 +4197,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode prefixed 3-byte 0x0F 0x38 XMM-to-XMM ops (e.g. pshufb: 0x66 [REX] 0x0F 0x38 opc3 ModRM).
+// local
 [[nodiscard]] AlVal xa_enc_pfx_0f38_xx_raw(auto pfx, auto opc3, auto xdst, auto xsrc, auto acc) {
   const auto d = xa_chk_reg16(xdst, "pfx-0f38");
   const auto s = xa_chk_reg16(xsrc, "pfx-0f38");
@@ -4178,6 +4219,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode prefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate ops (e.g. palignr: 0x66 [REX] 0x0F 0x3A opc3 ModRM imm8).
+// local
 [[nodiscard]] AlVal xa_enc_pfx_0f3a_xxi_raw(auto pfx, auto opc3, auto xdst, auto xsrc, auto imm8, auto acc) {
   const auto d = xa_chk_reg16(xdst, "pfx-0f3a");
   const auto s = xa_chk_reg16(xsrc, "pfx-0f3a");
@@ -4200,6 +4242,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
+// local
 [[nodiscard]] AlVal xa_enc_0f38_xx_raw(auto opc3, auto xdst, auto xsrc, auto acc) {
   const auto d = xa_chk_reg16(xdst, "0f38-xx");
   const auto s = xa_chk_reg16(xsrc, "0f38-xx");
@@ -4214,6 +4257,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+// local
 [[nodiscard]] AlVal xa_enc_0f3a_xxi_raw(auto opc3, auto xdst, auto xsrc, auto imm8, auto acc) {
   const auto d = xa_chk_reg16(xdst, "0f3a-xxi");
   const auto s = xa_chk_reg16(xsrc, "0f3a-xxi");
@@ -4236,6 +4280,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode unprefixed 2-byte 0x0F XMM-to-XMM packed-single SSE ops ([REX] 0x0F opc2 ModRM: addps/mulps).
+// local
 [[nodiscard]] AlVal xa_enc_0f_xx_raw(auto opc2, auto xdst, auto xsrc, auto acc) {
   const auto d = xa_chk_reg16(xdst, "0f-xx");
   const auto s = xa_chk_reg16(xsrc, "0f-xx");
@@ -4250,6 +4295,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode SSE2 pmovmskb r32, xmm (0x66 [REX] 0x0F 0xD7) extracting 16 byte sign bits.
+// local
 [[nodiscard]] AlVal xa_enc_pmovmskb_raw(auto gpr, auto xsrc, auto acc) {
   const auto ghi = xa_reg_hi(gpr);
   const auto xhi = xa_reg_hi(xsrc);
@@ -4268,6 +4314,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode truncating f64-to-i64 conversion (0xF2 REX.W 0x0F 0x2C ModRM).
+// local
 [[nodiscard]] AlVal xa_enc_cvttsd2si_raw(auto gpr, auto xmm, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(gpr), int64_t{0}, xa_reg_hi(xmm));
   const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(gpr), xa_reg_lo(xmm));
@@ -4275,21 +4322,25 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Compose 3-byte VEX byte 1 (~R<<7 | ~X=1<<6 | ~B<<5 | mmmmm) with no SIB index extension.
+// local
 [[nodiscard]] AlVal xa_vex_b1(auto r, auto b, auto m5) {
   return ((al_shl(al_fx_sub(int64_t{1}, r), int64_t{7}) | int64_t{64}) | (al_shl(al_fx_sub(int64_t{1}, b), int64_t{5}) | m5));
 }
 
 /// Compose 3-byte VEX byte 2 (W<<7 | ~vvvv<<3 | L<<2 | pp) for AVX/AVX2/FMA.
+// local
 [[nodiscard]] AlVal xa_vex_b2_pp(auto w, auto vreg, auto l, auto pp) {
   return (al_shl(w, int64_t{7}) | (al_shl(al_fx_sub(int64_t{15}, (vreg & int64_t{15})), int64_t{3}) | (al_shl(l, int64_t{2}) | pp)));
 }
 
 /// Compose 3-byte VEX byte 2 with fixed pp=0x66 (1) for double-precision AVX/FMA ops.
+// local
 [[nodiscard]] AlVal xa_vex_b2(auto w, auto vreg) {
   return xa_vex_b2_pp(w, vreg, int64_t{1}, int64_t{1});
 }
 
 /// Encode a 3-operand VEX register instruction with the selected vector length.
+// local
 [[nodiscard]] AlVal xa_enc_vex_rrr_pp_raw(auto m5, auto pp, auto w, auto l, auto opc, auto dst, auto src1, auto src2, auto acc) {
   const auto b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src2), m5);
   const auto b2 = xa_vex_b2_pp(w, src1, l, pp);
@@ -4298,16 +4349,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode a 3-operand 256-bit VEX register-register instruction (0xC4 b1 b2 opc ModRM).
+// local
 [[nodiscard]] AlVal xa_enc_vex_yyy_pp_raw(auto m5, auto pp, auto w, auto opc, auto ydst, auto ysrc1, auto ysrc2, auto acc) {
   return xa_enc_vex_rrr_pp_raw(m5, pp, w, int64_t{1}, opc, ydst, ysrc1, ysrc2, acc);
 }
 
 /// Encode a 3-operand 256-bit VEX instruction with mandatory 0x66 prefix (pp=1).
+// local
 [[nodiscard]] AlVal xa_enc_vex_yyy_raw(auto m5, auto w, auto opc, auto ydst, auto ysrc1, auto ysrc2, auto acc) {
   return xa_enc_vex_yyy_pp_raw(m5, int64_t{1}, w, opc, ydst, ysrc1, ysrc2, acc);
 }
 
 /// Encode a 256-bit VEX YMM memory load/store/broadcast with base+disp tail.
+// local
 [[nodiscard]] AlVal xa_enc_vex_ymem_pp_raw(auto m5, auto pp, auto opc, auto yreg, auto base, auto disp, auto acc) {
   const auto b1 = xa_vex_b1(xa_reg_hi(yreg), xa_reg_hi(base), m5);
   const auto b2 = xa_vex_b2_pp(int64_t{0}, int64_t{0}, int64_t{1}, pp);
@@ -4316,11 +4370,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode a 256-bit VEX YMM memory op with mandatory 0x66 prefix (pp=1).
+// local
 [[nodiscard]] AlVal xa_enc_vex_ymem_raw(auto m5, auto opc, auto yreg, auto base, auto disp, auto acc) {
   return xa_enc_vex_ymem_pp_raw(m5, int64_t{1}, opc, yreg, base, disp, acc);
 }
 
 /// Encode a 2-operand 256-bit VEX register-register op (vpmovmskb, vpbroadcastb) with vvvv=0.
+// local
 [[nodiscard]] AlVal xa_enc_vex_yy_pp_raw(auto m5, auto pp, auto opc, auto dst, auto src, auto acc) {
   const auto b1 = xa_vex_b1(xa_reg_hi(dst), xa_reg_hi(src), m5);
   const auto b2 = xa_vex_b2_pp(int64_t{0}, int64_t{0}, int64_t{1}, pp);
@@ -4329,6 +4385,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
+// local
 [[nodiscard]] AlVal xa_enc_fpx_raw(auto op, auto ins, auto acc) {
   const auto d = xa_chk_reg16(al_nth(int64_t{1}, ins), "fpx");
   const auto s = al_nth(int64_t{2}, ins);
@@ -4446,6 +4503,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
+// local
 [[nodiscard]] AlVal xa_enc_vextractf128_raw(auto xdst, auto ysrc, auto imm8, auto acc) {
   const auto b1 = xa_vex_b1(xa_reg_hi(ysrc), xa_reg_hi(xdst), int64_t{3});
   const auto b2 = xa_vex_b2(int64_t{0}, int64_t{0});
@@ -4454,12 +4512,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode a register-register ALU/compare/test operation using its opcode and the shared REX.W register fields.
+// local
 [[nodiscard]] AlVal xa_enc_alurr_raw(auto ins, auto op, auto acc) {
   const auto operands = al_tail(ins);
   return al_cons(xa_enc_rr_word(xa_alu_rr_opcode(op), al_head(operands), al_head(al_tail(operands))), acc);
 }
 
 /// Encodes a 7-byte REX.W RIP-relative instruction (`lea`/`mov` from `vaddr+7`) using a pre-resolved target address.
+// local
 [[nodiscard]] AlVal xa_enc_ripop_dst(auto opc, auto r, auto lbl, auto dst, auto vaddr, auto acc) {
   const auto rex = xa_rex_w1(xa_reg_hi(r), int64_t{0});
   const auto mrm = xa_modrm(int64_t{0}, xa_reg_lo(r), int64_t{5});
@@ -4474,6 +4534,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encodes an 8/9-byte RIP-relative 128-bit XMM load (`F3 [44] 0F 6F ModRM(0,xmm&7,5) rel32`) using a resolved target.
+// local
 [[nodiscard]] AlVal xa_enc_movdqu_xrip_dst(auto xmm, auto lbl, auto dst, auto vaddr, auto acc) {
   const auto x = xa_chk_reg16(xmm, "movdqu-xrip");
   const auto hi = xa_reg_hi(x);
@@ -4517,6 +4578,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 5/6-byte mov r32, imm32 which implicitly zero-extends to the full 64-bit GPR.
+// local
 [[nodiscard]] AlVal xa_enc_movri_u32(auto hi, auto dlo, auto imm, auto acc) {
   const auto opb = (int64_t{184} + dlo);
   if (al_equal(hi, int64_t{1})) {
@@ -4527,6 +4589,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode base+disp memory load/store/lea with REX and automatic rsp/r12 SIB and rbp/r13 disp8 handling.
+// local
 [[nodiscard]] AlVal xa_enc_memop_raw(auto w, auto opc, auto r, auto base, auto disp, auto acc) {
   const auto rex = xa_rex(w, xa_reg_hi(r), int64_t{0}, xa_reg_hi(base));
   const auto rl = xa_reg_lo(r);
@@ -4542,6 +4605,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit mod=00 memory encoding bytes with optional 0x24 SIB byte when base is rsp/r12.
+// local
 [[nodiscard]] AlVal xa_enc_mem0_raw(auto rex, auto opc, auto mrm, auto hassib, auto acc) {
   if (al_truthy(hassib)) {
     return al_cons(xa_pk4(rex, opc, mrm, int64_t{36}), acc);
@@ -4551,6 +4615,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit mod=01 disp8 memory encoding bytes with optional 0x24 SIB byte.
+// local
 [[nodiscard]] AlVal xa_enc_mem8_raw(auto rex, auto opc, auto mrm, auto hassib, auto disp, auto acc) {
   if (al_truthy(hassib)) {
     return al_cons(xa_pk5(rex, opc, mrm, int64_t{36}, disp), acc);
@@ -4560,6 +4625,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit mod=10 disp32 memory encoding bytes with optional 0x24 SIB byte.
+// local
 [[nodiscard]] AlVal xa_enc_mem32_raw(auto rex, auto opc, auto mrm, auto hassib, auto disp, auto acc) {
   const auto d32 = xa_chk_i32(disp, "mem32");
   if (al_truthy(hassib)) {
@@ -4570,6 +4636,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit population count (0xF3 REX.W 0x0F 0xB8 ModRM).
+// local
 [[nodiscard]] AlVal xa_enc_popcnt_raw(auto dst, auto src, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(dst), int64_t{0}, xa_reg_hi(src));
   const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(dst), xa_reg_lo(src));
@@ -4577,6 +4644,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 9-byte GS-segment TLS load/store (0x65 REX.W opc ModRM(0,r,4) SIB(0x25) disp32).
+// local
 [[nodiscard]] AlVal xa_enc_gsop_raw(auto opc, auto r, auto off, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(r), int64_t{0}, int64_t{0});
   const auto mrm = xa_modrm(int64_t{0}, xa_reg_lo(r), int64_t{4});
@@ -4585,6 +4653,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit mod=00 ModRM(+SIB) tail bytes after a multi-byte prefix/opcode.
+// local
 [[nodiscard]] AlVal xa_enc_mem_tail0_raw(auto rl, auto bl, auto hassib, auto acc) {
   const auto mrm = xa_modrm(int64_t{0}, rl, bl);
   if (al_truthy(hassib)) {
@@ -4595,6 +4664,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit mod=01 ModRM(+SIB)+disp8 tail bytes after a multi-byte prefix/opcode.
+// local
 [[nodiscard]] AlVal xa_enc_mem_tail8_raw(auto rl, auto bl, auto hassib, auto disp, auto acc) {
   const auto mrm = xa_modrm(int64_t{1}, rl, bl);
   if (al_truthy(hassib)) {
@@ -4605,6 +4675,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit mod=10 ModRM(+SIB)+disp32 tail bytes after a multi-byte prefix/opcode.
+// local
 [[nodiscard]] AlVal xa_enc_mem_tail32_raw(auto rl, auto bl, auto hassib, auto disp, auto acc) {
   const auto d32 = xa_chk_i32(disp, "mem-tail32");
   const auto mrm = xa_modrm(int64_t{2}, rl, bl);
@@ -4616,6 +4687,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit ModRM + optional rsp/r12 SIB + disp0/8/32 tail for SSE, VEX, LOCK, and 16-bit memory ops.
+// local
 [[nodiscard]] AlVal xa_enc_mem_tail_raw(auto rl, auto bl, auto disp, auto acc) {
   const auto hassib = al_equal(bl, int64_t{4});
   if (al_equal(disp, int64_t{0}) && (!(al_equal(bl, int64_t{5})))) {
@@ -4628,6 +4700,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit LOCK 0x0F atomic memory ops (lock xadd 0xC1, lock cmpxchg 0xB1).
+// local
 [[nodiscard]] AlVal xa_enc_lock0f_raw(auto opc2, auto r, auto base, auto disp, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(r), int64_t{0}, xa_reg_hi(base));
   const auto rl = xa_reg_lo(r);
@@ -4637,6 +4710,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit LOCK XCHG [base+disp], r64 (0xF0 REX.W 0x87 + memory tail).
+// local
 [[nodiscard]] AlVal xa_enc_lockxchg_raw(auto r, auto base, auto disp, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(r), int64_t{0}, xa_reg_hi(base));
   const auto rl = xa_reg_lo(r);
@@ -4646,6 +4720,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
+// local
 [[nodiscard]] AlVal xa_enc_movx_rm_raw(auto opc2, auto rd, auto base, auto disp, auto acc) {
   const auto r = xa_chk_reg16(rd, "movx-rm");
   const auto b = xa_chk_reg16(base, "movx-rm");
@@ -4655,6 +4730,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
+// local
 [[nodiscard]] AlVal xa_enc_movzx_idx_disp_raw(auto opc2, auto r, auto base, auto idx, auto disp, auto acc) {
   if (al_equal(idx, int64_t{4})) {
     throw std::runtime_error(al_str("x86-64 SIB index cannot be rsp (reg 4)"));
@@ -4676,6 +4752,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode scaled SIB indexed load/store/lea [base + idx*(1<<sc) + disp], validating index != rsp and scale 0..3.
+// local
 [[nodiscard]] AlVal xa_enc_idxop_disp_raw(auto w, auto opc, auto r, auto base, auto idx, auto sc, auto disp, auto acc) {
   if (al_equal(idx, int64_t{4})) {
     throw std::runtime_error(al_str("x86-64 SIB index cannot be rsp (reg 4)"));
@@ -4706,6 +4783,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
 /// store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
 /// a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
+// local
 [[nodiscard]] AlVal xa_xidx_size(auto ins) {
   return al_fx_add([&]() -> AlVal {
     if (((al_head(ins) >= int64_t{210}) && (al_nth(int64_t{6}, ins) >= int64_t{2})) ||
@@ -4725,6 +4803,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
 /// 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
 /// rsp index is rejected and r12 is a legal index.
+// local
 [[nodiscard]] AlVal xa_enc_pfx_xidx_raw(auto pfx, auto opc2, auto xmm, auto base, auto idx, auto sc, auto disp, auto acc) {
   const auto x = xa_chk_reg16(xmm, "pfx-xidx");
   const auto b = xa_chk_reg16(base, "pfx-xidx");
@@ -4741,6 +4820,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
+// local
 [[nodiscard]] AlVal xa_chk_sib_idx(auto idx, auto sc) {
   const auto i = xa_chk_reg16(idx, "sib-index");
   if (i == int64_t{4}) {
@@ -4754,6 +4834,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
 /// rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
+// local
 [[nodiscard]] AlVal xa_enc_sib_tail_raw(auto rl, auto b, auto i, auto sc, auto disp, auto acc) {
   const auto bl = xa_reg_lo(b);
   const auto sib = al_fx_add(al_fx_add(al_fx_mul(sc, int64_t{64}), al_fx_mul(xa_reg_lo(i), int64_t{8})), xa_reg_lo(b));
@@ -4822,6 +4903,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
+// local
 [[nodiscard]] AlVal xa_enc_setcc_raw(auto cc, auto dst, auto acc) {
   const auto d = xa_chk_reg16(dst, "setcc");
   const auto opc2 = al_fx_add(int64_t{144}, xa_cc_code(cc));
@@ -4836,6 +4918,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode in-place byte-to-64-bit zero-extension movzx r32, r8 with proper REX for regs 4..15.
+// local
 [[nodiscard]] AlVal xa_enc_movzx_rb_raw(auto dst, auto acc) {
   const auto d = xa_chk_reg16(dst, "movzx-rb");
   const auto dl = xa_reg_lo(d);
@@ -4850,6 +4933,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode sign-extended 32-bit immediate store to 64-bit memory (REX.W 0xC7 /0 [base+disp], imm32).
+// local
 [[nodiscard]] AlVal xa_enc_mov_mi64_raw(auto base, auto disp, auto imm, auto acc) {
   const auto b = xa_chk_reg16(base, "mov-mi64");
   const auto i32 = xa_chk_i32(imm, "mov-mi64");
@@ -4861,6 +4945,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
+// local
 [[nodiscard]] AlVal xa_enc_mov_mr16_raw(auto base, auto disp, auto rs, auto acc) {
   const auto b = xa_chk_reg16(base, "mov-mr16");
   const auto r = xa_chk_reg16(rs, "mov-mr16");
@@ -4871,6 +4956,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 8/16/32-to-64-bit sign-extending register move (0x0F 0xBE / 0x0F 0xBF / 0x63).
+// local
 [[nodiscard]] AlVal xa_enc_movsx_rr_raw(auto wty, auto rd, auto rs, auto acc) {
   const auto r = xa_chk_reg16(rd, "movsx-rr");
   const auto s = xa_chk_reg16(rs, "movsx-rr");
@@ -4898,6 +4984,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 13-byte GS-segment 64-bit immediate store (0x65 0x48 0xC7 0x04 0x25 off32 imm32).
+// local
 [[nodiscard]] AlVal xa_enc_mov_gsi64_raw(auto off, auto imm, auto acc) {
   const auto o32 = xa_chk_i32(off, "mov-gsi64-off");
   const auto i32 = xa_chk_i32(imm, "mov-gsi64-imm");
@@ -4908,6 +4995,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 2-operand 64-bit signed multiply (REX.W 0x0F 0xAF ModRM).
+// local
 [[nodiscard]] AlVal xa_enc_imulrr_raw(auto dst, auto src, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(dst), int64_t{0}, xa_reg_hi(src));
   const auto mrm = xa_modrm(int64_t{3}, xa_reg_lo(dst), xa_reg_lo(src));
@@ -4915,6 +5003,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit immediate shift, using 0xD1 with an implicit count of one.
+// local
 [[nodiscard]] AlVal xa_enc_shiftr_raw(auto op, auto dst, auto cnt, auto acc) {
   const auto rex = xa_rex(int64_t{1}, int64_t{0}, int64_t{0}, xa_reg_hi(dst));
   const auto mrm = xa_modrm(int64_t{3}, xa_shift_ext(op), xa_reg_lo(dst));
@@ -4926,6 +5015,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 64-bit 0xF7 unary/wide-mul/div ops (not, neg, mul, imul, div, idiv).
+// local
 [[nodiscard]] AlVal xa_enc_unary_raw(auto op, auto dst, auto acc) {
   const auto rex = xa_rex(int64_t{1}, int64_t{0}, int64_t{0}, xa_reg_hi(dst));
   const auto mrm = xa_modrm(int64_t{3}, xa_unary_ext(op), xa_reg_lo(dst));
@@ -4933,6 +5023,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 32-bit unsigned `div r32` ([REX.B] 0xF7 /6), zero-extending quotient EAX -> RAX.
+// local
 [[nodiscard]] AlVal xa_enc_div32_raw(auto dst, auto acc) {
   const auto mrm = xa_modrm(int64_t{3}, int64_t{6}, xa_reg_lo(dst));
   if (dst >= int64_t{8}) {
@@ -4943,6 +5034,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode test r64, imm using compact 8-bit test for 0..127 or REX.W 0xF7 /0 imm32 otherwise.
+// local
 [[nodiscard]] AlVal xa_enc_testri_raw(auto dst, auto imm, auto acc) {
   if ((imm >= int64_t{0}) && (imm <= int64_t{127})) {
     return xa_enc_testri8_raw(dst, imm, acc);
@@ -4967,6 +5059,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Prefer the sign-extended imm8 form, then the shorter accumulator imm32 form when available.
+// local
 [[nodiscard]] AlVal xa_enc_aluri_raw(auto op, auto dst, auto imm, auto acc) {
   const auto rex = xa_rex(int64_t{1}, int64_t{0}, int64_t{0}, xa_reg_hi(dst));
   const auto ext = xa_alu_ri_ext(op);
@@ -5047,6 +5140,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Use one chunk for common data words. The generic encoder handles arbitrary-precision integers.
+// local
 [[nodiscard]] AlVal xa_push_data_u64_raw(auto n, auto acc) {
   if (al_eq(n, int64_t{0})) {
     return al_cons(int64_t{-8}, acc);
@@ -5131,6 +5225,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Round a byte offset up to the next 4096-byte Linux ELF page boundary.
+// local
 [[nodiscard]] AlVal xa_page_align(auto n) {
   const auto rem = al_mod(n, int64_t{4096});
   if (al_equal(rem, int64_t{0})) {
@@ -5142,6 +5237,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64) declaring `phnum` PHDRs at offset 64.
+// local
 [[nodiscard]] AlVal xa_push_elf_ehdr_phnum_raw(auto entry, auto phnum, auto acc) {
   [[maybe_unused]] const auto _x_th_1 = acc;
   [[maybe_unused]] const auto _x_th_2 = al_cons(xa_pk4(int64_t{127}, int64_t{69}, int64_t{76}, int64_t{70}), _x_th_1);
@@ -5158,6 +5254,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit the 64-byte static Linux x86-64 ELF64 executable header (ET_EXEC, EM_X86_64, 2 PHDRs).
+// local
 [[nodiscard]] AlVal xa_push_elf_ehdr_raw(auto entry, auto acc) {
   return xa_push_elf_ehdr_phnum_raw(entry, int64_t{2}, acc);
 }
@@ -5224,6 +5321,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Return the non-negative magnitude of an integer for branch-relaxation distance bounds.
+// local
 [[nodiscard]] AlVal xa_abs_val(auto n) {
   if (n < int64_t{0}) {
     return (int64_t{0} - n);
@@ -5233,6 +5331,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Pre-relaxation pass recording each label's initial vaddr and cumulative alignment-directive count.
+// local
 [[nodiscard]] AlVal xa_pass1_align_loop(auto insts, auto pos, auto vbase, auto acnt, auto tbl) {
   if (al_is_null(insts)) {
     return al_cons(pos, tbl);
@@ -5297,6 +5396,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Single-pass branch relaxation: shrink qualifying jmp/jcc to 2-byte short forms while recording final label vaddrs.
+// local
 [[nodiscard]] AlVal xa_relax_pass1_loop(auto insts, auto oldp, auto newp, auto vbase, auto acnt, auto tbla, auto tbl1, auto acc) {
   if (al_is_null(insts)) {
     return al_list(newp, tbl1, al_reverse(acc));
@@ -5376,6 +5476,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Track old vs relaxed 16-byte alignment padding deltas during branch relaxation.
+// local
 [[nodiscard]] AlVal xa_relax_p1_align16(auto ins, auto rem, auto oldp, auto newp, auto vbase, auto acnt, auto tbla, auto tbl1, auto acc) {
   const auto osz = xa_align16_pad(al_narrow<int64_t>(oldp));
   const auto nsz = xa_align16_pad(al_narrow<int64_t>(newp));
@@ -5392,6 +5493,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Track old vs relaxed 8-byte alignment padding deltas during branch relaxation.
+// local
 [[nodiscard]] AlVal xa_relax_p1_align8(auto ins, auto rem, auto oldp, auto newp, auto vbase, auto acnt, auto tbla, auto tbl1, auto acc) {
   const auto osz = xa_align8_pad(al_narrow<int64_t>(oldp));
   const auto nsz = xa_align8_pad(al_narrow<int64_t>(newp));
@@ -5523,6 +5625,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a rel32 jmp/call opcode byte plus an unresolved (label . next-vaddr) patch placeholder.
+// local
 [[nodiscard]] AlVal xa_stream_push_rel5(auto opc, auto lbl, auto vaddr, auto acc) {
   const auto pfx = xa_pk1(opc);
   const auto a1 = al_cons(pfx, acc);
@@ -5532,6 +5635,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a resolved rel32 jmp/call immediately if target is known, else emit a streaming patch ref.
+// local
 [[nodiscard]] AlVal xa_stream_enc_rel5(auto opc, auto lbl, auto vaddr, auto lbls, auto acc) {
   const auto dst = xa_lbl_get_val(lbl, lbls);
   if (al_is_null(dst)) {
@@ -5542,6 +5646,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a near jcc 2-byte opcode plus an unresolved (label . next-vaddr) patch placeholder.
+// local
 [[nodiscard]] AlVal xa_stream_push_jcc(auto cc, auto lbl, auto vaddr, auto acc) {
   const auto ccnum = xa_cc_code(cc);
   const auto opc2 = al_fx_add(int64_t{128}, ccnum);
@@ -5553,6 +5658,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a resolved near jcc immediately if target is known, else emit a streaming patch ref.
+// local
 [[nodiscard]] AlVal xa_stream_enc_jcc(auto cc, auto lbl, auto vaddr, auto lbls, auto acc) {
   const auto dst = xa_lbl_get_val(lbl, lbls);
   if (al_is_null(dst)) {
@@ -5563,6 +5669,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a RIP-relative op's REX+opcode+ModRM prefix plus an unresolved (label . next-vaddr) placeholder.
+// local
 [[nodiscard]] AlVal xa_stream_push_ripop(auto opc, auto r, auto lbl, auto vaddr, auto acc) {
   const auto rex = xa_rex_w1(xa_reg_hi(r), int64_t{0});
   const auto mrm = xa_modrm(int64_t{0}, xa_reg_lo(r), int64_t{5});
@@ -5574,6 +5681,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a resolved RIP-relative op immediately if target is known, else emit a streaming patch ref.
+// local
 [[nodiscard]] AlVal xa_stream_enc_ripop(auto opc, auto r, auto lbl, auto vaddr, auto lbls, auto acc) {
   const auto dst = xa_lbl_get_val(lbl, lbls);
   if (al_is_null(dst)) {
@@ -5584,6 +5692,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit a resolved RIP-relative movdqu load if target is known, else emit prefix + streaming rel32 patch ref.
+// local
 [[nodiscard]] AlVal xa_stream_enc_movdqu_xrip(auto xmm, auto lbl, auto vaddr, auto lbls, auto acc) {
   const auto dst = xa_lbl_get_val(lbl, lbls);
   if (al_is_null(dst)) {
@@ -5600,6 +5709,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Packs a pass-1 byte offset and alignment count into one fixnum `(pos << 20) | acnt` (falling back to a
 /// cons pair) for allocation-free short-branch checks.
+// local
 [[nodiscard]] AlVal xa_pack_pos_acnt(auto pos, auto acnt) {
   if ((pos >= int64_t{0}) &&
     (pos < int64_t{1099511627776LL}) &&
@@ -5612,6 +5722,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Apply the same rel8 bound to the compact streaming label table.
+// local
 [[nodiscard]] AlVal xa_can_short_br_pos_p(auto lbl, auto pos, auto acnt, auto tbl, auto near_size) {
   const auto info = xa_lbl_get_val(lbl, tbl);
   if (al_is_null(info)) {
@@ -6064,6 +6175,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Per-function streaming encoder routing numeric local labels to ltbl and named labels to gtbl.
+// local
 [[nodiscard]] AlVal xa_stream_fn_enc_inst(auto ins, auto vaddr, auto gtbl, auto ltbl, auto acc) {
   const auto op = al_head(ins);
   const auto xar_case_k = op;
@@ -6964,6 +7076,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Dispatch pass-2 encoding to the aligned fast path (when `vbase` satisfies `xa-align-req-mask`) or unaligned fallback.
+// local
 [[nodiscard]] AlVal xa_stream_fn_pass2(auto insts, auto pos, auto vbase, auto gtbl, auto ltbl, auto brflags, auto acc) {
   if (((vbase & int64_t{63}) == int64_t{0}) ||
     ((vbase & xa_align_req_mask(insts, int64_t{15})) == int64_t{0})) {
@@ -7042,6 +7155,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Resolves reversed XAO chunk relocations against the final label table into an `i64-vec` of
 /// `(fwd-idx, packed-rel32)` patches, failing on unknown labels or `i32` overflow.
+// local
 [[nodiscard]] AlVal xa_stream_resolve_rels_rev(auto rrels, auto last, auto cvbase, auto tbl, auto acc) {
   if (al_is_null(rrels)) {
     return al_i64_vec_from_list(acc);
@@ -7073,6 +7187,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Resolve deferred relocations for a pre-assembled XAO cache chunk into an i64-vec of (idx, packed-rel32) patches.
+// local
 [[nodiscard]] AlVal xa_stream_resolve_rels(auto rels, auto last, auto cvbase, auto tbl, [[maybe_unused]] auto acc) {
   if (al_is_null(rels)) {
     return al_i64_vec_from_list(nullptr);
@@ -7084,6 +7199,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Produce a patched (pvec rvec) pair for an XAO cached code chunk against the final global label map.
+// local
 [[nodiscard]] AlVal xa_stream_resolve_chunk(auto el, auto tbl) {
   const auto pvec = al_at_c<0>(el);
   const auto plen = al_at_c<1>(el);
@@ -7094,6 +7210,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Resolve one deferred streaming (label . next-vaddr) pair into a packed 4-byte rel32 chunk.
+// local
 [[nodiscard]] AlVal xa_stream_resolve_ref(auto el, auto rem, auto tbl, auto out) {
   const auto lbl = al_head(el);
   const auto dst = xa_lookup_label(lbl, tbl);
@@ -7105,6 +7222,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Worker resolving one `(el . tbl)` chunk-relocation task in parallel. It returns only the patch `i64-vec`: the code
 /// `pvec` stays in the parent heap (the parent pairs them), so the worker result transfer never copies chunk code.
+// local
 [[nodiscard]] AlVal xa_stream_resolve_chunk_task(auto task) {
   const auto el = al_head(task);
   return xa_stream_resolve_rels(
@@ -7117,6 +7235,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Collect all deferred XAO/parallel chunk vectors from `revacc` into a reverse task list for parallel resolution.
+// local
 [[nodiscard]] AlVal xa_stream_collect_vec_tasks(auto revacc, auto tbl, auto cnt, auto acc) {
   if (al_is_null(revacc)) {
     return al_cons(cnt, acc);
@@ -7136,6 +7255,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Convert a list of tasks into a vector for `pmap-vec`.
+// local
 [[nodiscard]] AlVal xa_stream_tasks_to_vec(auto xs) {
   if (al_is_null(xs)) {
     return std::vector<AlVal>{};
@@ -7146,6 +7266,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Reverse the streaming chunk accumulator while pairing each chunk's code with its pre-resolved patch vector and
 /// patching scalar rel32 refs.
+// local
 [[nodiscard]] AlVal xa_stream_resolve_par_loop(auto revacc, auto tbl, auto res_vec, auto vidx, auto out) {
   if (al_is_null(revacc)) {
     return out;
@@ -7173,6 +7294,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Resolve code chunks into the existing forward data tail, parallelizing when at least four vectors exist.
+// local
 [[nodiscard]] AlVal xa_stream_resolve_all(auto revacc, auto tbl, auto out) {
   const auto vc = xa_stream_collect_vec_tasks(revacc, tbl, int64_t{0}, nullptr);
   const auto cnt = al_head(vc);
@@ -7395,6 +7517,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
+// local
 [[nodiscard]] std::string xa_pk_hex_loop(int64_t val, int64_t cnt, XaIrStrList acc) {
   if (cnt <= int64_t{0}) {
     return xa_join_rev(acc);
@@ -7406,6 +7529,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Hex-render an XAO i64-vec chunk while splicing patched relocation words from rvec in index order.
+// local
 [[nodiscard]] std::string xa_pvec_chunk_hex_loop(std::vector<int64_t> pvec, int64_t plen, std::vector<int64_t> rvec, int64_t rlen, int64_t pi, int64_t ri, XaIrStrList acc) {
   if (pi >= plen) {
     return xa_join_rev(acc);
@@ -7427,6 +7551,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Convert any emitted chunk form (string, XAO patch vector, negative zero-run, or packed fixnum) to hex.
+// local
 [[nodiscard]] std::string xa_chunk_to_hex(auto ch) {
   if (al_is_str(ch)) {
     return xa_hex_ascii(ch);
@@ -7461,6 +7586,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Tail-recursively convert packed ELF chunks into hex strings, joining into one string when total hex length fits
 /// within the 64 MiB string limit, else returning the forward list of hex chunk strings for streaming `--out-elf-hex`.
+// local
 [[nodiscard]] AlVal xa_chunks_to_hex_safe_loop(std::vector<AlVal> xs, int64_t tot, XaIrStrList acc) {
   if (al_list_empty(xs)) {
     if (tot <= int64_t{67108864}) {
@@ -7634,6 +7760,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Find the next non-dot label offset in ordered (name . off) pairs, or sec-end if none.
+// local
 [[nodiscard]] AlVal xa_obj_x64_next_nondot_off(auto ord, auto sec_end) {
   if (al_is_null(ord)) {
     return sec_end;
@@ -8117,6 +8244,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Attach optional human-readable display names (6th tuple element) to local symbol definitions for .symtab profiling.
+// local
 [[nodiscard]] AlVal xa_obj_x64_apply_sym_names(auto syms, auto name_m, auto acc) {
   if (al_is_null(syms)) {
     return al_reverse(acc);
@@ -8256,6 +8384,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
+// local
 [[nodiscard]] AlVal xa_enc_r15op_raw(auto opc, auto r, auto off, auto acc) {
   const auto rex = xa_rex(int64_t{1}, xa_reg_hi(r), int64_t{0}, int64_t{1});
   const auto mrm = xa_modrm(int64_t{2}, xa_reg_lo(r), int64_t{7});
@@ -8264,6 +8393,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
+// local
 [[nodiscard]] AlVal xa_enc_mov_r15i64_raw(auto off, auto imm, auto acc) {
   const auto o32 = xa_chk_i32(off, "tc-r15-imm-off");
   const auto i32 = xa_chk_i32(imm, "tc-r15-imm-val");
@@ -8341,6 +8471,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Pass 2 for relocatable .text honoring tc-r15 encoding, Win64 page probes and fail-closed checks (RIP refs to gensym labels
 /// are resolved in place).
+// local
 [[nodiscard]] AlVal xa_obj_x64_pass2_code_opts(auto insts, auto pos, auto text_m, auto data_m, auto bss_m, auto ext_m, auto bytes_acc, auto rels_acc, auto tc_r15_p, auto win64_p) {
   if (al_is_null(insts)) {
     return al_cons(bytes_acc, al_reverse(rels_acc));
@@ -8561,6 +8692,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
+// local
 [[nodiscard]] AlVal xa_obj_x64_win64_nonvol_p(auto r) {
   return ((r == int64_t{3}) ||
     (r == int64_t{5}) ||
@@ -8574,6 +8706,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Return true when an IR instruction outside a frame (before the prologue) leaves rsp and rbp untouched: GPR-destination
 /// ops must not target rsp/rbp, pop is rejected; stores, compares, branches, calls and SSE ops never write them.
+// local
 [[nodiscard]] AlVal xa_obj_x64_unw_pre_ok_p(auto ins) {
   const auto op = al_head(ins);
   const auto xar_case_k = op;
@@ -8686,6 +8819,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Drop the k newest ops of a reversed rbp-frame push list for xa-obj-x64-unw-fp-close; each must be an 8-byte alloc
 /// (an immediate or volatile register push), since a nonvolatile push there would never be restored by the unwinder.
+// local
 [[nodiscard]] AlVal xa_obj_x64_unw_drop_allocs(auto fn, auto ops, auto k) {
   if (k <= int64_t{0}) {
     return ops;
@@ -8699,6 +8833,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Fail closed when the 255-byte PrologSize limit cuts a prologue short: in an rbp frame the remaining run of pushes is
 /// left to the frame register like the pushes past the 30th, so it must hold no nonvolatile register; in an rsp-only
 /// prologue a push, stack allocation, xmm save or frame-register set past the limit could never be described.
+// local
 [[nodiscard]] AlVal xa_obj_x64_unw_chk_cutoff(auto fn, auto mode, auto insts) {
   if (al_eq(mode, al_sym("fppush"))) {
     return xa_obj_x64_unw_chk_tail_pushes(fn, insts);
@@ -8712,6 +8847,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Walk the run of pushes (op 18 register, op 20 immediate) at the head of insts, rejecting any nonvolatile register.
+// local
 [[nodiscard]] AlVal xa_obj_x64_unw_chk_tail_pushes(auto fn, auto insts) {
   if (al_is_null(insts)) {
     return true;
@@ -8728,6 +8864,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// True for a nofp prologue insn or Win64 stack probe before sub rsp (push, probe 182, sub rsp 8k, mov/lea rbp, xmm save).
+// local
 [[nodiscard]] AlVal xa_obj_x64_unw_prolog_op_p(auto ins) {
   const auto op = al_head(ins);
   return ((op == int64_t{18}) ||
@@ -8749,6 +8886,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Finish the reversed op list of the current collection mode (only an open rbp frame needs closing).
+// local
 [[nodiscard]] AlVal xa_obj_x64_unw_final(auto fn, auto mode, auto ops, auto pro, auto nk) {
   if (al_eq(mode, al_sym("fppush"))) {
     return xa_obj_x64_unw_fp_close(fn, ops, pro, nk);
@@ -8773,6 +8911,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Rewrite a reversed op list so every op applies at offset 0 (continuation label reusing preceding frame, e.g. rt_try_catch).
+// local
 [[nodiscard]] AlVal xa_obj_x64_unw_zero_offs(auto ops, auto acc) {
   if (al_is_null(ops)) {
     return al_reverse(acc);
@@ -9182,6 +9321,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit Win64 page probes (op 182 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+// local
 [[nodiscard]] AlVal xa_obj_x64_win64_probes(auto k, auto n, auto acc) {
   if (k > n) {
     if ((n & int64_t{4095}) == int64_t{0}) {

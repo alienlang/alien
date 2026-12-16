@@ -3,7 +3,7 @@
 
 /// Normalized relation (rel . t-on-true) of a header comparison `cop` read as `A rel B` with A its first operand, or
 /// its second when `swapped` (`(l.lt B A)` is `not (A <= B)`); nil for any other opcode.
-func xaAirOptLvURel(_ cop: Any?, _ swapped: Any?) -> Any? {
+private func xaAirOptLvURel(_ cop: Any?, _ swapped: Any?) -> Any? {
     if cop == "l.lt" {
         if swapped != nil {
             return ("le", nil)
@@ -34,7 +34,7 @@ func xaAirOptLvURel(_ cop: Any?, _ swapped: Any?) -> Any? {
 }
 
 /// IV side of a guard operand.
-func xaAirOptLvUXside(_ a: Any?, _ h: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvUXside(_ a: Any?, _ h: Any?, _ fx: Any?) -> Any? {
     let op = xaAirOptLoopDefOp(a, fx)
     let aa = (op == "l.add" ? xaAirOptLoopDefArgs(a, fx) : nil)
     let c0 = (xaListLen(aa) == 2 ? xaAirOptLoopImm(nth(1, aa)) : nil)
@@ -78,7 +78,7 @@ func xaAirOptLvUXside(_ a: Any?, _ h: Any?, _ fx: Any?) -> Any? {
 
 /// Guard of a two-latch header `h`: #(t-ref e-ref pidx pname tagged c rel l-opnd x-opnd) where the main arm T runs
 /// while `X + c REL L` (REL 'lt or 'le) holds and E is the remainder arm, or nil.
-func xaAirOptLvUGuard(_ h: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvUGuard(_ h: Any?, _ fx: Any?) -> Any? {
     let term = xaAirBlkTerm(fx[0][Int(h)])
     let args = (term == nil ? nil : xaAirTermArgs(term))
     let ok = (term != nil &&
@@ -120,7 +120,7 @@ func xaAirOptLvUGuard(_ h: Any?, _ fx: Any?) -> Any? {
 }
 
 /// True when no block of `bids` other than `h` lies in the block-id map `other`.
-func xaAirOptLvUDisjP(_ bids: Any?, _ h: Int64, _ other: Any?) -> Any? {
+private func xaAirOptLvUDisjP(_ bids: Any?, _ h: Int64, _ other: Any?) -> Any? {
     if bids == nil {
         return true
     } else if (!(bids.0 == h) && (other.index(forKey: bids.0) != nil)) {
@@ -131,7 +131,7 @@ func xaAirOptLvUDisjP(_ bids: Any?, _ h: Int64, _ other: Any?) -> Any? {
 }
 
 /// Virtual canonical loop #(h body bids latch pre hname la pa) of the main arm of two-latch header `h` with guard.
-func xaAirOptLvURec(_ h: Any?, _ g: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvURec(_ h: Any?, _ g: Any?, _ fx: Any?) -> Any? {
     let blocks = fx[0]
     let predsM = fx[3]
     let latches = fx[6][h]
@@ -199,7 +199,7 @@ func xaAirOptLvURec(_ h: Any?, _ g: Any?, _ fx: Any?) -> Any? {
 }
 
 /// IV record #(pidx pname pval x l step t-ref e-ref 'add nil nil nil k span) of a two-latch main arm, whose latch.
-func xaAirOptLvUIv(_ lp: Any?, _ g: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvUIv(_ lp: Any?, _ g: Any?, _ fx: Any?) -> Any? {
     let pidx = g[2]
     let pval = g[4]
     let d = xaAirOptLoopPlainStep(nth(pidx, lp[6]), g[3], pval, fx)
@@ -241,7 +241,7 @@ private func xaAirOptLvUConstldP(_ args: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
 }
 
 /// True when `(l.load (type T) V (i off))` reads an immutable packed-vector/string length word or constant float datum.
-func xaAirOptLvULenldP(_ args: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvULenldP(_ args: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
     return ((xaAirOptLvUConstldP(args, pb, fx)) != nil ||
         (xaListLen(args) == 3 &&
             pairp(nth(0, args)) &&
@@ -257,7 +257,7 @@ func xaAirOptLvULenldP(_ args: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Walk class of a main-arm instruction.
-func xaAirOptLvUClass(_ ins: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvUClass(_ ins: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
     let op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     if (xaAirOptLicmOpClass(op) == "pure" && !(op == "l.sym.addr")) {
@@ -291,7 +291,7 @@ func xaAirOptLvUClass(_ ins: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Walk state #(env pb items lds sts chks taken n la lar) with field `i` replaced by `v`.
-func xaAirOptLvUWs(_ ws: Any?, _ i: Int64, _ v: Any?) -> Any? {
+private func xaAirOptLvUWs(_ ws: Any?, _ i: Int64, _ v: Any?) -> Any? {
     return [
         (i == 0 ? v : ws[0]),
         (i == 1 ? v : ws[1]),
@@ -307,7 +307,7 @@ func xaAirOptLvUWs(_ ws: Any?, _ i: Int64, _ v: Any?) -> Any? {
 }
 
 /// Appends main-arm instruction `ins` of class `cls` to the walk state.
-func xaAirOptLvUInst(_ ins: Any?, _ cls: Any?, _ ws: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvUInst(_ ins: Any?, _ cls: Any?, _ ws: Any?, _ fx: Any?) -> Any? {
     let ds = xaAirInstDsts(ins)
     if (cls == "wr" || cls == "sb") {
         if (pairp(ds) && ds.1 == nil) {
@@ -347,7 +347,7 @@ func xaAirOptLvUInst(_ ins: Any?, _ cls: Any?, _ ws: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Appends the instructions.
-func xaAirOptLvUInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ ws: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvUInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ ws: Any?, _ fx: Any?) -> Any? {
     if i >= n {
         return ws
     } else {
@@ -454,7 +454,7 @@ private func xaAirOptLvUPwfInstsP(_ insts: Any?, _ i: Int64, _ n: Int64, _ pb: A
 }
 
 /// Check record of hot-path branch condition `c`.
-func xaAirOptLvUChk(_ c: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvUChk(_ c: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
     let cop = xaAirOptLoopDefOp(c, fx)
     let ca = xaAirOptLoopDefArgs(c, fx)
     let c0 = (xaListLen(ca) == 2 ? nth(0, ca) : nil)
@@ -503,7 +503,7 @@ func xaAirOptLvUChk(_ c: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Hot-path successor of main-arm block `blk`.
-func xaAirOptLvUNext(_ blk: Any?, _ pb: Any?, _ pwfm: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvUNext(_ blk: Any?, _ pb: Any?, _ pwfm: Any?, _ fx: Any?) -> Any? {
     let term = xaAirBlkTerm(blk)
     let op = (term == nil ? "" : xaAirOptLicmOpstr(xaAirTermOp(term)))
     let args = (term == nil ? nil : xaAirTermArgs(term))
@@ -547,7 +547,7 @@ func xaAirOptLvUNext(_ blk: Any?, _ pb: Any?, _ pwfm: Any?, _ fx: Any?) -> Any? 
 
 /// Binds hot-path block parameters `ps` to edge arguments `as`, resolved through the bindings, in both the binding map
 /// and the rename environment: returns the state or nil on an arity mismatch.
-func xaAirOptLvUBind(_ ps: Any?, _ `as`: Any?, _ ws: Any?) -> Any? {
+private func xaAirOptLvUBind(_ ps: Any?, _ `as`: Any?, _ ws: Any?) -> Any? {
     if (ps == nil && `as` == nil) {
         return ws
     } else if (ps == nil || `as` == nil) {
@@ -568,7 +568,7 @@ func xaAirOptLvUBind(_ ps: Any?, _ `as`: Any?, _ ws: Any?) -> Any? {
 }
 
 /// Resolved (through the bindings) or renamed (through the environment) forms of the operands `as`.
-func xaAirOptLvUArgs(_ `as`: Any?, _ ws: Any?, _ ren: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvUArgs(_ `as`: Any?, _ ws: Any?, _ ren: Any?, _ acc: Any?) -> Any? {
     if `as` == nil {
         return reverse(acc)
     } else {
@@ -579,7 +579,7 @@ func xaAirOptLvUArgs(_ `as`: Any?, _ ws: Any?, _ ren: Any?, _ acc: Any?) -> Any?
 
 /// Walks the hot path of the main arm from block `b` up to the main latch's jump to the header (at most 160 blocks and
 /// 400 instructions): returns the final state carrying the resolved and renamed latch arguments, or nil.
-func xaAirOptLvUWalk(_ b: Int64, _ ws: Any?, _ lp: Any?, _ pwfm: Any?, _ fx: Any?, _ steps: Int64) -> Any? {
+private func xaAirOptLvUWalk(_ b: Int64, _ ws: Any?, _ lp: Any?, _ pwfm: Any?, _ fx: Any?, _ steps: Int64) -> Any? {
     if (steps > 160 ||
         ws[7] > 400 ||
         !(lp[1].index(forKey: b) != nil) ||
@@ -623,7 +623,7 @@ func xaAirOptLvUWalk(_ b: Int64, _ ws: Any?, _ lp: Any?, _ pwfm: Any?, _ fx: Any
 
 /// Runs the hot-path walk of the main arm (the header's instructions, then T onwards) with initial rename environment
 /// `env0` and name map `taken`: returns the final walk state or nil.
-func xaAirOptLvURun(_ lp: Any?, _ iv: Any?, _ fx: Any?, _ env0: Any?, _ taken: Any?) -> Any? {
+private func xaAirOptLvURun(_ lp: Any?, _ iv: Any?, _ fx: Any?, _ env0: Any?, _ taken: Any?) -> Any? {
     let hblk = fx[0][Int(lp[0])]
     let pwfm = xaAirOptLvUPwfMap(xaAirBlkParams(hblk), xaAirBlkAttrs(hblk), [:])
     let w0 = [env0, [:], nil, [:], nil, nil, taken, 0, nil, nil]
@@ -650,7 +650,7 @@ private func xaAirOptLvUPwfCnt(_ hps: Any?, _ la: Any?, _ k: Int64, _ pidx: Int6
 }
 
 /// Header-parameter map of the names the resolved main latch arguments `la` pass back unchanged (the IV excluded).
-func xaAirOptLvUHinv(_ hps: Any?, _ la: Any?, _ k: Int64, _ pidx: Int64, _ m: Any?) -> Any? {
+private func xaAirOptLvUHinv(_ hps: Any?, _ la: Any?, _ k: Int64, _ pidx: Int64, _ m: Any?) -> Any? {
     if (hps == nil || la == nil) {
         return m
     } else if (!(k == pidx) && la.0 == ["var", nth(0, hps.0)]) {
@@ -661,7 +661,7 @@ func xaAirOptLvUHinv(_ hps: Any?, _ la: Any?, _ k: Int64, _ pidx: Int64, _ m: An
 }
 
 /// Materializes main-arm operand `a` in the dispatch (context #(lp fx am pb ivname tagged hinv)) with the raw IV.
-func xaAirOptLvEv(_ a: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvEv(_ a: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, _ d: Int64) -> Any? {
     let r = xaAirOptLvURes(a, cx[3], 0)
     let dkey = ((xaAirOptLicmVarP(r) != nil && xv != nil) ? nth(1, r) + "@" + String(xv) : "")
     if !(xaAirOptLicmVarP(r) != nil) {
@@ -679,7 +679,7 @@ func xaAirOptLvEv(_ a: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, 
 
 /// Variable case of xa-air-opt-lv-ev: outside values stay, hot-invariant header parameters read the dispatch copies,
 /// an untagged IV reads `xv`, and main-arm instructions go to xa-air-opt-lv-ev-ins.
-func xaAirOptLvEvVar(_ vn: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvEvVar(_ vn: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, _ d: Int64) -> Any? {
     let lp = cx[0]
     let fx = cx[1]
     let site = xaAirOptLicmSite(vn, fx[2], fx[0])
@@ -705,7 +705,7 @@ func xaAirOptLvEvVar(_ vn: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: An
 }
 
 /// Instruction case of xa-air-opt-lv-ev (one non-pointer, non-`b1` result).
-func xaAirOptLvEvIns(_ ins: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvEvIns(_ ins: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, _ d: Int64) -> Any? {
     let op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     let ds = xaAirInstDsts(ins)
@@ -744,7 +744,7 @@ func xaAirOptLvEvIns(_ ins: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: A
 
 /// Materializes an operand list for xa-air-opt-lv-ev: (list ops ms flags ndep dpos), with ndep the number of
 /// IV-dependent operands and dpos the index of the last one, or nil.
-func xaAirOptLvEvArgs(_ args: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, _ d: Int64, _ acc: Any?, _ k: Int64, _ ndep: Int64, _ dpos: Int64) -> Any? {
+private func xaAirOptLvEvArgs(_ args: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?, _ d: Int64, _ acc: Any?, _ k: Int64, _ ndep: Int64, _ dpos: Int64) -> Any? {
     if args == nil {
         return [reverse(acc), ms, flags, ndep, dpos]
     } else {
@@ -769,7 +769,7 @@ func xaAirOptLvEvArgs(_ args: Any?, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags:
 }
 
 /// Small constant factor (|c| in 1..64) of a `l.mul` with its other operand at `dpos`, or 2^s of `l.shl` by 0 <= s <= 6.
-func xaAirOptLvEvFactor(_ op: Any?, _ ops: Any?, _ dpos: Int64) -> Any? {
+private func xaAirOptLvEvFactor(_ op: Any?, _ ops: Any?, _ dpos: Int64) -> Any? {
     let c = xaAirOptLoopImm(nth((dpos == 0 ? 1 : 0), ops))
     if !numberp(c) {
         return nil
@@ -791,7 +791,7 @@ func xaAirOptLvEvFactor(_ op: Any?, _ ops: Any?, _ dpos: Int64) -> Any? {
 }
 
 /// Emits one evaluated instruction for xa-air-opt-lv-ev.
-func xaAirOptLvEvOp(_ op: Any?, _ dn: Any?, _ dty: Any?, _ ops: Any?, _ ms: Any?, _ flags: Any?, _ ndep: Int64, _ dpos: Int64, _ dkey: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvEvOp(_ op: Any?, _ dn: Any?, _ dty: Any?, _ ops: Any?, _ ms: Any?, _ flags: Any?, _ ndep: Int64, _ dpos: Int64, _ dkey: Any?, _ fx: Any?) -> Any? {
     let fac = (ndep == 1 ? xaAirOptLvEvFactor(op, ops, dpos) : nil)
     let e = ({
         if ndep == 0 {
@@ -846,7 +846,7 @@ func xaAirOptLvUNoflags(_ fs: Any?, _ ms: Any?, _ fx: Any?, _ conds: Any?) -> An
 
 /// Structural key of main-arm operand `a`: immediates as is, outside values and parameters by name, pure ops and
 /// length words of the main arm as (op keys...), anything else by name.
-func xaAirOptLvSk(_ a: Any?, _ cx: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvSk(_ a: Any?, _ cx: Any?, _ d: Int64) -> Any? {
     let r = xaAirOptLvURes(a, cx[3], 0)
     let fx = cx[1]
     let site = (xaAirOptLicmVarP(r) != nil ? xaAirOptLicmSite(nth(1, r), fx[2], fx[0]) : nil)
@@ -865,7 +865,7 @@ func xaAirOptLvSk(_ a: Any?, _ cx: Any?, _ d: Int64) -> Any? {
 }
 
 /// Structural keys of an operand list (xa-air-opt-lv-sk).
-func xaAirOptLvSks(_ `as`: Any?, _ cx: Any?, _ d: Int64, _ acc: Any?) -> Any? {
+private func xaAirOptLvSks(_ `as`: Any?, _ cx: Any?, _ d: Int64, _ acc: Any?) -> Any? {
     if `as` == nil {
         return reverse(acc)
     } else {
@@ -874,7 +874,7 @@ func xaAirOptLvSks(_ `as`: Any?, _ cx: Any?, _ d: Int64, _ acc: Any?) -> Any? {
 }
 
 /// Constant `c` when |c| < 2^20, else nil.
-func xaAirOptLvSmall(_ c: Any?) -> Any? {
+private func xaAirOptLvSmall(_ c: Any?) -> Any? {
     if (numberp(c) && c < 1048576 && c > -1048576) {
         return c
     } else {
@@ -883,7 +883,7 @@ func xaAirOptLvSmall(_ c: Any?) -> Any? {
 }
 
 /// Group record (key base s c n) of bounds check ('b I N).
-func xaAirOptLvUBkey(_ ck: Any?, _ cx: Any?) -> Any? {
+private func xaAirOptLvUBkey(_ ck: Any?, _ cx: Any?) -> Any? {
     let r = xaAirOptLvURes(nth(1, ck), cx[3], 0)
     let fx = cx[1]
     let s = (xaAirOptLoopDefOp(r, fx) == "l.sar" && nth(1, xaAirOptLoopDefArgs(r, fx)) == ["imm-i", 3])
@@ -914,7 +914,7 @@ func xaAirOptLvUBkey(_ ck: Any?, _ cx: Any?) -> Any? {
 
 /// Groups the bounds checks of `chks` by key: returns (groups . keys) with groups mapping a key to (base s n cmin
 /// cmax) and keys in first-seen order.
-func xaAirOptLvUBgroups(_ chks: Any?, _ cx: Any?, _ gm: Any?, _ keys: Any?) -> Any? {
+private func xaAirOptLvUBgroups(_ chks: Any?, _ cx: Any?, _ gm: Any?, _ keys: Any?) -> Any? {
     if chks == nil {
         return (gm, keys)
     } else if !(chks.0.0 == "b") {
@@ -950,7 +950,7 @@ func xaAirOptLvUBgroups(_ chks: Any?, _ cx: Any?, _ gm: Any?, _ keys: Any?) -> A
 
 /// Index `base + c` (a plain wrapping add, as in the trace), untagged when `s`, at IV bits `xv`: returns (list opnd ms
 /// flags dep) or nil. The base itself is evaluated with flag-checked arithmetic.
-func xaAirOptLvUBidx(_ base: Any?, _ s: Any?, _ c: Int64, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?) -> Any? {
+private func xaAirOptLvUBidx(_ base: Any?, _ s: Any?, _ c: Int64, _ cx: Any?, _ xv: Any?, _ ms: Any?, _ flags: Any?) -> Any? {
     let fx = cx[1]
     let rb = xaAirOptLvEv(base, cx, xv, ms, flags, 0)
     let ra = ({
@@ -970,7 +970,7 @@ func xaAirOptLvUBidx(_ base: Any?, _ s: Any?, _ c: Int64, _ cx: Any?, _ xv: Any?
 }
 
 /// Dispatch conditions of the bounds-check groups `keys` of `gm`, each with N invariant and below 2^58.
-func xaAirOptLvUBconds(_ keys: Any?, _ gm: Any?, _ cx: Any?, _ x0: Any?, _ xl: Any?, _ ms: Any?, _ conds: Any?, _ flags: Any?) -> Any? {
+private func xaAirOptLvUBconds(_ keys: Any?, _ gm: Any?, _ cx: Any?, _ x0: Any?, _ xl: Any?, _ ms: Any?, _ conds: Any?, _ flags: Any?) -> Any? {
     if keys == nil {
         return [conds, ms, flags]
     } else {
@@ -1021,7 +1021,7 @@ func xaAirOptLvUBconds(_ keys: Any?, _ gm: Any?, _ cx: Any?, _ x0: Any?, _ xl: A
 }
 
 /// Conditions `(l.ult i n)` for every index operand of `is` (duplicates skipped): returns (conds . ms).
-func xaAirOptLvUUlts(_ `is`: Any?, _ n: Any?, _ ms: Any?, _ fx: Any?, _ conds: Any?) -> Any? {
+private func xaAirOptLvUUlts(_ `is`: Any?, _ n: Any?, _ ms: Any?, _ fx: Any?, _ conds: Any?) -> Any? {
     if `is` == nil {
         return (conds, ms)
     } else if (xaAirDualStrMemP(`is`.0, `is`.1)) != nil {
@@ -1034,7 +1034,7 @@ func xaAirOptLvUUlts(_ `is`: Any?, _ n: Any?, _ ms: Any?, _ fx: Any?, _ conds: A
 
 /// One `rt_w1d_vec_writable` probe per stored vector of the 'w checks in `chks` (keyed in `seen`), emitted before any
 /// raw pointer bits are taken; then one sandbox test when an 's check exists. Returns (conds . ms) or nil.
-func xaAirOptLvUWchks(_ chks: Any?, _ cx: Any?, _ ms: Any?, _ conds: Any?, _ seen: Any?) -> Any? {
+private func xaAirOptLvUWchks(_ chks: Any?, _ cx: Any?, _ ms: Any?, _ conds: Any?, _ seen: Any?) -> Any? {
     if chks == nil {
         if (seen.index(forKey: "s") != nil) {
             let fx = cx[1]
@@ -1224,7 +1224,7 @@ private func xaAirOptLvURchks(_ chks: Any?, _ cx: Any?, _ lds: Any?, _ plan: Any
 }
 
 /// Hoists every recorded check of a trace into dispatch conditions.
-func xaAirOptLvUHoist(_ chks: Any?, _ cx: Any?, _ x0: Any?, _ xl: Any?, _ ms: Any?, _ lds: Any?, _ plan: Any?) -> Any? {
+private func xaAirOptLvUHoist(_ chks: Any?, _ cx: Any?, _ x0: Any?, _ xl: Any?, _ ms: Any?, _ lds: Any?, _ plan: Any?) -> Any? {
     let hw = xaAirOptLvUWchks(chks, cx, ms, nil, [:])
     let hr = (hw == nil ? nil : xaAirOptLvURchks(chks, cx, lds, plan, hw.1, hw.0, [:]))
     let gk = (hr == nil ? nil : xaAirOptLvUBgroups(chks, cx, [:], nil))
@@ -1237,7 +1237,7 @@ func xaAirOptLvUHoist(_ chks: Any?, _ cx: Any?, _ x0: Any?, _ xl: Any?, _ ms: An
 }
 
 /// Canonical index form (root . c) of main-arm integer operand `a`, its value being root + c.
-func xaAirOptLvCn(_ a: Any?, _ cx: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvCn(_ a: Any?, _ cx: Any?, _ d: Int64) -> Any? {
     let r = xaAirOptLvURes(a, cx[3], 0)
     if numberp(xaAirOptLoopImm(r)) {
         return (nil, xaAirOptLoopImm(r))
@@ -1251,7 +1251,7 @@ func xaAirOptLvCn(_ a: Any?, _ cx: Any?, _ d: Int64) -> Any? {
 }
 
 /// Variable case of xa-air-opt-lv-cn.
-func xaAirOptLvCnVar(_ vn: Any?, _ cx: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvCnVar(_ vn: Any?, _ cx: Any?, _ d: Int64) -> Any? {
     let fx = cx[1]
     let site = xaAirOptLicmSite(vn, fx[2], fx[0])
     let ins = (site == nil ? nil : nth(1, site))
@@ -1291,7 +1291,7 @@ func xaAirOptLvCnVar(_ vn: Any?, _ cx: Any?, _ d: Int64) -> Any? {
 }
 
 /// Sum (sgn 1) or difference (sgn -1) of two canonical index forms, or nil.
-func xaAirOptLvCnComb(_ x: Any?, _ y: Any?, _ sgn: Int64) -> Any? {
+private func xaAirOptLvCnComb(_ x: Any?, _ y: Any?, _ sgn: Int64) -> Any? {
     if (x == nil || y == nil) {
         return nil
     } else if y.0 == nil {
@@ -1305,7 +1305,7 @@ func xaAirOptLvCnComb(_ x: Any?, _ y: Any?, _ sgn: Int64) -> Any? {
 
 /// Split of an untagging `(l.sar x 3)` of a canonical form: (('sar r) . c/8) when c is a multiple of 8, since floor((r
 /// + 8k) / 8) = floor(r / 8) + k for the overflow-free indices the dispatch proves; else an opaque root.
-func xaAirOptLvCnSar(_ x: Any?, _ cx: Any?) -> Any? {
+private func xaAirOptLvCnSar(_ x: Any?, _ cx: Any?) -> Any? {
     if x == nil {
         return nil
     } else if (x.1 & 7) == 0 {
@@ -1316,7 +1316,7 @@ func xaAirOptLvCnSar(_ x: Any?, _ cx: Any?) -> Any? {
 }
 
 /// True when every root of the worklist `wl` is a multiple of 8: raw bits of a `fix` value, or sums and differences.
-func xaAirOptLvM8P(_ wl: Any?, _ cx: Any?) -> Any? {
+private func xaAirOptLvM8P(_ wl: Any?, _ cx: Any?) -> Any? {
     if wl == nil {
         return true
     } else {
@@ -1337,7 +1337,7 @@ func xaAirOptLvM8P(_ wl: Any?, _ cx: Any?) -> Any? {
 }
 
 /// Byte position (root . c) of an `l.loadx`/`l.storex` address `base + idx * sc` relative to its base.
-func xaAirOptLvBpos(_ idx: Any?, _ sc: Int64, _ cx: Any?) -> Any? {
+private func xaAirOptLvBpos(_ idx: Any?, _ sc: Int64, _ cx: Any?) -> Any? {
     let x = xaAirOptLvCn(idx, cx, 0)
     if x == nil {
         return nil
@@ -1361,7 +1361,7 @@ func xaAirOptLvBpos(_ idx: Any?, _ sc: Int64, _ cx: Any?) -> Any? {
 }
 
 /// Fields (ety vterm root cb sc off val idx) of a raw packed-vector `l.loadx`/`l.storex`.
-func xaAirOptLvMem(_ ins: Any?, _ cx: Any?) -> Any? {
+private func xaAirOptLvMem(_ ins: Any?, _ cx: Any?) -> Any? {
     let args = xaAirInstArgs(ins)
     let st = xaAirOptLicmOpstr(xaAirInstOp(ins)) == "l.storex"
     let ok = xaListLen(args) == ((st != nil ? 6 : 5))
@@ -1621,7 +1621,7 @@ private func xaAirOptLvVtInt(_ a: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?) ->
 }
 
 /// Value tree of lane operand `a` for SLP matching over element type `ety`.
-func xaAirOptLvVt(_ a: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvVt(_ a: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ d: Int64) -> Any? {
     if ety == "f32" {
         if d == 0 {
             return xaAirOptLvVtF32(a, cx, lds)
@@ -1660,7 +1660,7 @@ func xaAirOptLvVt(_ a: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ d: Int64) -
 }
 
 /// Arithmetic node case of xa-air-opt-lv-vt. A negative product can only feed a store because it is emitted per lane.
-func xaAirOptLvVtOp(_ r: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvVtOp(_ r: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ d: Int64) -> Any? {
     let ins = xaAirOptLoopDef(nth(1, r), cx[1])
     let op = (ins == nil ? "" : xaAirOptLicmOpstr(xaAirInstOp(ins)))
     let args = (ins == nil ? nil : xaAirInstArgs(ins))
@@ -1784,7 +1784,7 @@ func xaAirOptLvVtEq(_ wl: Any?, _ l: Int64, _ eb: Int64) -> Any? {
 }
 
 /// Load leaves ('l ...) and invariant leaves of the value trees/DAGs in worklist `wl`: returns (loads . invs).
-func xaAirOptLvVtLeaves(_ wl: Any?, _ lds: Any?, _ invs: Any?) -> Any? {
+private func xaAirOptLvVtLeaves(_ wl: Any?, _ lds: Any?, _ invs: Any?) -> Any? {
     return xaAirOptLvVtLeavesGo(wl, lds, invs, [:])
 }
 
@@ -1826,7 +1826,7 @@ private func xaAirOptLvVtLeavesGo(_ wl: Any?, _ lds: Any?, _ invs: Any?, _ seen:
 }
 
 /// Store entries `(pos inst ety vterm root cb sc off val idx)` of the trace store records `sts`.
-func xaAirOptLvSlpEnts(_ sts: Any?, _ cx: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvSlpEnts(_ sts: Any?, _ cx: Any?, _ acc: Any?) -> Any? {
     if sts == nil {
         return reverse(acc)
     } else {
@@ -1840,7 +1840,7 @@ func xaAirOptLvSlpEnts(_ sts: Any?, _ cx: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Store entry of `es` with the least byte position (ties keep the earlier one).
-func xaAirOptLvSlpMin(_ es: Any?, _ best: Any?) -> Any? {
+private func xaAirOptLvSlpMin(_ es: Any?, _ best: Any?) -> Any? {
     if es == nil {
         return best
     } else if nth(5, es.0) < nth(5, best) {
@@ -1852,7 +1852,7 @@ func xaAirOptLvSlpMin(_ es: Any?, _ best: Any?) -> Any? {
 
 /// Lane map ((cb - c0) / eb -> store entry) when every entry of `es` shares the element type, vector, root, scale and
 /// displacement of `first` and the byte positions are distinct multiples of `eb` above c0 within g lanes; else nil.
-func xaAirOptLvSlpLanes(_ es: Any?, _ first: Any?, _ c0: Int64, _ g: Int64, _ eb: Int64, _ m: Any?) -> Any? {
+private func xaAirOptLvSlpLanes(_ es: Any?, _ first: Any?, _ c0: Int64, _ g: Int64, _ eb: Int64, _ m: Any?) -> Any? {
     if es == nil {
         return m
     } else {
@@ -1875,7 +1875,7 @@ func xaAirOptLvSlpLanes(_ es: Any?, _ first: Any?, _ c0: Int64, _ g: Int64, _ eb
 }
 
 /// Value trees of lanes l..g-1, each checked against lane 0's tree `t0` advanced by its lane: returns all trees or nil.
-func xaAirOptLvSlpTrees(_ lanes: Any?, _ l: Int64, _ g: Int64, _ eb: Int64, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ t0: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvSlpTrees(_ lanes: Any?, _ l: Int64, _ g: Int64, _ eb: Int64, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ t0: Any?, _ acc: Any?) -> Any? {
     if l >= g {
         return acc
     } else {
@@ -1889,7 +1889,7 @@ func xaAirOptLvSlpTrees(_ lanes: Any?, _ l: Int64, _ g: Int64, _ eb: Int64, _ cx
 }
 
 /// True when no store entry of `es` before trace position `pos` writes byte position `c`.
-func xaAirOptLvSlpUnwrittenP(_ es: Any?, _ pos: Int64, _ c: Int64) -> Any? {
+private func xaAirOptLvSlpUnwrittenP(_ es: Any?, _ pos: Int64, _ c: Int64) -> Any? {
     if es == nil {
         return true
     } else if (nth(0, es.0) < pos && nth(5, es.0) == c) {
@@ -1900,7 +1900,7 @@ func xaAirOptLvSlpUnwrittenP(_ es: Any?, _ pos: Int64, _ c: Int64) -> Any? {
 }
 
 /// Same-vector screen of load leaf `x` against the lane group `gr` (#(g lanes dterm droot trees es c0 early)).
-func xaAirOptLvMsSameP(_ x: Any?, _ gr: Any?, _ mode: Any?, _ u: Int64, _ eb: Int64) -> Any? {
+private func xaAirOptLvMsSameP(_ x: Any?, _ gr: Any?, _ mode: Any?, _ u: Int64, _ eb: Int64) -> Any? {
     let e = gr[5].0
     let dc = gr[6] - nth(3, x)
     let k = dc / eb
@@ -1918,7 +1918,7 @@ func xaAirOptLvMsSameP(_ x: Any?, _ gr: Any?, _ mode: Any?, _ u: Int64, _ eb: In
 }
 
 /// Vector pair list `ps` with the unordered pair (a . b) added unless present.
-func xaAirOptLvPairPlus(_ a: Any?, _ b: Any?, _ ps: Any?) -> Any? {
+private func xaAirOptLvPairPlus(_ a: Any?, _ b: Any?, _ ps: Any?) -> Any? {
     if ((xaAirDualStrMemP((a, b), ps)) != nil || (xaAirDualStrMemP((b, a), ps)) != nil) {
         return ps
     } else {
@@ -1950,7 +1950,7 @@ private func xaAirOptLvMsNoov(_ x: Any?, _ gr: Any?, _ eb: Int64, _ vf: Int64) -
 
 /// Load leaf `x` against the lane groups `gs`: a group whose vector it reads must pass xa-air-opt-lv-ms-same-p (or emit
 /// a `'noov` runtime offset guard on `'s`), every other group's vector is paired for a dispatch inequality test.
-func xaAirOptLvMsX(_ x: Any?, _ gs: Any?, _ mode: Any?, _ u: Int64, _ eb: Int64, _ vf: Int64, _ ps: Any?) -> Any? {
+private func xaAirOptLvMsX(_ x: Any?, _ gs: Any?, _ mode: Any?, _ u: Int64, _ eb: Int64, _ vf: Int64, _ ps: Any?) -> Any? {
     if gs == nil {
         return ps
     } else if nth(1, x) == gs.0[2] {
@@ -1980,7 +1980,7 @@ func xaAirOptLvMsX(_ x: Any?, _ gs: Any?, _ mode: Any?, _ u: Int64, _ eb: Int64,
 }
 
 /// Alias and coverage screen of the load leaves `ls` against the lane groups `gs` (xa-air-opt-lv-ms-x).
-func xaAirOptLvMsAlias(_ ls: Any?, _ gs: Any?, _ mode: Any?, _ cx: Any?, _ c: Int64, _ u: Int64, _ eb: Int64, _ vf: Int64, _ chk: Any?, _ poss: Any?, _ ps: Any?) -> Any? {
+private func xaAirOptLvMsAlias(_ ls: Any?, _ gs: Any?, _ mode: Any?, _ cx: Any?, _ c: Int64, _ u: Int64, _ eb: Int64, _ vf: Int64, _ chk: Any?, _ poss: Any?, _ ps: Any?) -> Any? {
     if ls == nil {
         return (poss, ps)
     } else {
@@ -2017,7 +2017,7 @@ func xaAirOptLvMsAlias(_ ls: Any?, _ gs: Any?, _ mode: Any?, _ cx: Any?, _ c: In
 
 /// Inequality pairs `ps` extended with every pair of lane-group vectors (`rest` the groups after the first of `gs`):
 /// 'no when two groups store the same vector, which a dispatch could not order.
-func xaAirOptLvMsGpairs(_ gs: Any?, _ rest: Any?, _ ps: Any?) -> Any? {
+private func xaAirOptLvMsGpairs(_ gs: Any?, _ rest: Any?, _ ps: Any?) -> Any? {
     if gs == nil {
         return ps
     } else if rest == nil {
@@ -2089,7 +2089,7 @@ func xaAirOptLvMsEarly(_ gs: Any?, _ mode: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`.
-func xaAirOptLvNnScan(_ wl: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvNnScan(_ wl: Any?, _ acc: Any?) -> Any? {
     if wl == nil {
         return acc
     } else if wl.0 == nil {
@@ -2109,7 +2109,7 @@ func xaAirOptLvNnScan(_ wl: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Plan #(ety u groups pairs invs mode nn imeta) of the lane groups `gs` (nil on failure) whose load leaves pass alias.
-func xaAirOptLvMsPlan(_ gs: Any?, _ ety: Any?, _ u: Int64, _ mode: Any?, _ cx: Any?, _ c: Int64, _ chk: Any?, _ lds: Any?) -> Any? {
+private func xaAirOptLvMsPlan(_ gs: Any?, _ ety: Any?, _ u: Int64, _ mode: Any?, _ cx: Any?, _ c: Int64, _ chk: Any?, _ lds: Any?) -> Any? {
     let eb = xaAirOptLvEb(ety)
     let vf = xaAirOptLvVf(ety)
     let ts = ((gs == nil || eb <= 0) ? nil : xaAirOptLvMsTrees(gs, nil))
@@ -2136,7 +2136,7 @@ func xaAirOptLvMsPlan(_ gs: Any?, _ ety: Any?, _ u: Int64, _ mode: Any?, _ cx: A
 }
 
 /// Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`.
-func xaAirOptLvSlpIdxKey(_ op: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvSlpIdxKey(_ op: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
     let da = (xaAirOptLoopDefOp(op, fx) == "l.val.bits" ? xaAirOptLoopDefArgs(op, fx) : nil)
     let v = ((pairp(da) && da.1 == nil) ? xaAirOptLvURes(da.0, pb, 0) : nil)
     if (xaAirOptLicmVarP(v) != nil && (xaAirOptBwNonptrP(nth(1, v), fx)) != nil) {
@@ -2147,7 +2147,7 @@ func xaAirOptLvSlpIdxKey(_ op: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
 }
 
 /// Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`.
-func xaAirOptLvSlpChk(_ chks: Any?, _ pb: Any?, _ fx: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLvSlpChk(_ chks: Any?, _ pb: Any?, _ fx: Any?, _ m: Any?) -> Any? {
     if chks == nil {
         return m
     } else if chks.0.0 == "b" {
@@ -2163,7 +2163,7 @@ func xaAirOptLvSlpChk(_ chks: Any?, _ pb: Any?, _ fx: Any?, _ m: Any?) -> Any? {
 }
 
 /// True when the index of every store entry of `es` is a checked index of `chk`.
-func xaAirOptLvSlpStChkP(_ es: Any?, _ chk: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvSlpStChkP(_ es: Any?, _ chk: Any?, _ pb: Any?, _ fx: Any?) -> Any? {
     if es == nil {
         return true
     } else if (chk.index(forKey: xaAirOptLvSlpIdxKey(nth(9, es.0), pb, fx)) != nil) {
@@ -2175,7 +2175,7 @@ func xaAirOptLvSlpStChkP(_ es: Any?, _ chk: Any?, _ pb: Any?, _ fx: Any?) -> Any
 
 /// Store entries `es` (in trace order) partitioned by element type, vector, root, scale and displacement into
 /// lane-group candidates, in first-seen order (`keys` reversed), entries in trace order.
-func xaAirOptLvSlpPart(_ es: Any?, _ keys: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLvSlpPart(_ es: Any?, _ keys: Any?, _ m: Any?) -> Any? {
     if es == nil {
         return xaAirOptLvSlpPartOut(keys, m, nil)
     } else {
@@ -2190,7 +2190,7 @@ func xaAirOptLvSlpPart(_ es: Any?, _ keys: Any?, _ m: Any?) -> Any? {
 }
 
 /// Partitions of `m` for the reversed key list `rk`, returned in first-seen order with entries in trace order.
-func xaAirOptLvSlpPartOut(_ rk: Any?, _ m: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvSlpPartOut(_ rk: Any?, _ m: Any?, _ acc: Any?) -> Any? {
     if rk == nil {
         return acc
     } else {
@@ -2199,7 +2199,7 @@ func xaAirOptLvSlpPartOut(_ rk: Any?, _ m: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Lane groups #(g lanes dterm droot trees es c0 early) of the store partitions `ps` of a two-latch trace.
-func xaAirOptLvSlpGbuild(_ ps: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvSlpGbuild(_ ps: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -2226,7 +2226,7 @@ func xaAirOptLvSlpGbuild(_ ps: Any?, _ cx: Any?, _ ety: Any?, _ lds: Any?, _ acc
 }
 
 /// SLP plan (xa-air-opt-lv-ms-plan) of a two-latch trace with walk state `ws`.
-func xaAirOptLvSlpPlan(_ ws: Any?, _ cx: Any?) -> Any? {
+private func xaAirOptLvSlpPlan(_ ws: Any?, _ cx: Any?) -> Any? {
     let es = xaAirOptLvSlpEnts(reverse(ws[4]), cx, nil)
     let chk = xaAirOptLvSlpChk(ws[5], ws[1], cx[1], [:])
     let ety = (pairp(es) ? nth(2, es.0) : "")
@@ -2287,7 +2287,7 @@ private func xaAirOptLvSvKc(_ kc: Any?, _ vty: Any?, _ ms: Any?, _ fx: Any?) -> 
 }
 
 /// Vector value of lane operand `a` for the sub-group that starts at its lane.
-func xaAirOptLvSv(_ a: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvSv(_ a: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ d: Int64) -> Any? {
     let r = xaAirOptLvURes(a, cx[3], 0)
     let fx = cx[1]
     let key = String(r)
@@ -2329,7 +2329,7 @@ func xaAirOptLvSv(_ a: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _
 }
 
 /// Unary-, binary-, and ternary-op case of xa-air-opt-lv-sv (evaluates `v.fma` arg 2 first so Horner chains need <= 4 YMMs).
-func xaAirOptLvSvOp(_ r: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvSvOp(_ r: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ d: Int64) -> Any? {
     let ins = xaAirOptLoopDef(nth(1, r), cx[1])
     let args = (ins == nil ? nil : xaAirInstArgs(ins))
     let vop = (ins == nil ? nil : xaAirOptLvMapVop(xaAirOptLicmOpstr(xaAirInstOp(ins)), nth(1, vty)))
@@ -2386,7 +2386,7 @@ func xaAirOptLvSvOp(_ r: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?,
 }
 
 /// Pack the three vector inputs of a store-root FMSUB for ordered, fused lane stores.
-func xaAirOptLvSvFmsub(_ args: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvSvFmsub(_ args: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return (("fmsub", reverse(acc)), ms)
     } else {
@@ -2400,7 +2400,7 @@ func xaAirOptLvSvFmsub(_ args: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds:
 }
 
 /// True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant.
-func xaAirOptLvSvCommP(_ a: Any?, _ vop: Any?, _ cx: Any?, _ bm: Any?, _ vty: Any?) -> Any? {
+private func xaAirOptLvSvCommP(_ a: Any?, _ vop: Any?, _ cx: Any?, _ bm: Any?, _ vty: Any?) -> Any? {
     let key = String(xaAirOptLvURes(a, cx[3], 0))
     return ((bm.index(forKey: "cm") != nil) &&
         (bm.index(forKey: key) != nil) &&
@@ -2511,7 +2511,7 @@ private func xaAirOptLvSvTreeOp(_ node: Any?, _ cx: Any?, _ env: Any?, _ bm: Any
 }
 
 /// In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value.
-func xaAirOptLvSvRebc(_ a: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ vty: Any?, _ ms: Any?) -> Any? {
+private func xaAirOptLvSvRebc(_ a: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ vty: Any?, _ ms: Any?) -> Any? {
     let fx = cx[1]
     let r = xaAirOptLvURes(a, cx[3], 0)
     let nm = (xaAirOptLicmVarP(r) != nil ? nth(1, r) : "")
@@ -2534,7 +2534,7 @@ func xaAirOptLvSvRebc(_ a: Any?, _ cx: Any?, _ env: Any?, _ bm: Any?, _ vty: Any
 }
 
 /// Trace items kept by an SLP body from the item list `items` in trace order.
-func xaAirOptLvSlpKeep(_ items: Any?, _ dropped: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvSlpKeep(_ items: Any?, _ dropped: Any?, _ acc: Any?) -> Any? {
     if items == nil {
         return acc
     } else {
@@ -2711,7 +2711,7 @@ private func xaAirOptLvNoovChk(_ rec: Any?, _ cx: Any?, _ x0: Any?, _ ms: Any?, 
 
 /// SLP dispatch extras after the hoisted checks: vector disjointness / `'noov` offset guards for `pairs`, guarded
 /// materialization + optional `v.broadcast` (`vty` non-nil) per invariant leaf of `invs`, and NaN tests for `nn`.
-func xaAirOptLvSlpPre(_ pairs: Any?, _ invs: Any?, _ nn: Any?, _ cx: Any?, _ vty: Any?, _ x0: Any?, _ ms: Any?, _ conds: Any?, _ bm: Any?) -> Any? {
+private func xaAirOptLvSlpPre(_ pairs: Any?, _ invs: Any?, _ nn: Any?, _ cx: Any?, _ vty: Any?, _ x0: Any?, _ ms: Any?, _ conds: Any?, _ bm: Any?) -> Any? {
     let fx = cx[1]
     if (pairp(pairs) && pairp(pairs.0) && pairs.0.0 == "noov") {
         let nv = xaAirOptLvNoovChk(pairs.0, cx, x0, ms, conds)
@@ -2744,7 +2744,7 @@ func xaAirOptLvSlpPre(_ pairs: Any?, _ invs: Any?, _ nn: Any?, _ cx: Any?, _ vty
 }
 
 /// Sub-group vector values (sub-group index k from 0, w = the lane count of `vty`) of every lane group of the plan.
-func xaAirOptLvSlpGroups(_ plan: Any?, _ k: Int64, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvSlpGroups(_ plan: Any?, _ k: Int64, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ acc: Any?) -> Any? {
     let m0 = (k == 0 ? ms[2] : [:])
     let r = xaAirOptLvSlpGk(plan[2], k, cx, env, bm, lds, vty, [ms[0], ms[1], m0], acc, nil)
     if r == nil {
@@ -2758,7 +2758,7 @@ func xaAirOptLvSlpGroups(_ plan: Any?, _ k: Int64, _ cx: Any?, _ env: Any?, _ bm
 
 /// Sub-group k of each lane group of `gs`: its vector value (xa-air-opt-lv-sv for 8-byte lanes, xa-air-opt-lv-sv-tree
 /// for sub-64-bit lanes), stored at once for an early group or queued in `acc`. Returns (list ms acc any) or nil.
-func xaAirOptLvSlpGk(_ gs: Any?, _ k: Int64, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ acc: Any?, _ any: Any?) -> Any? {
+private func xaAirOptLvSlpGk(_ gs: Any?, _ k: Int64, _ cx: Any?, _ env: Any?, _ bm: Any?, _ lds: Any?, _ vty: Any?, _ ms: Any?, _ acc: Any?, _ any: Any?) -> Any? {
     let w = nth(2, vty)
     let ety = nth(1, vty)
     if gs == nil {
@@ -2800,7 +2800,7 @@ func xaAirOptLvSlpGk(_ gs: Any?, _ k: Int64, _ cx: Any?, _ env: Any?, _ bm: Any?
 }
 
 /// Emits the `v.store` of each (store-entry . vector) pair at its first lane's byte offset: returns ms.
-func xaAirOptLvSlpStores(_ evs: Any?, _ cx: Any?, _ env: Any?, _ vty: Any?, _ ms: Any?) -> Any? {
+private func xaAirOptLvSlpStores(_ evs: Any?, _ cx: Any?, _ env: Any?, _ vty: Any?, _ ms: Any?) -> Any? {
     if evs == nil {
         return ms
     } else {
@@ -2824,7 +2824,7 @@ func xaAirOptLvSlpStores(_ evs: Any?, _ cx: Any?, _ env: Any?, _ vty: Any?, _ ms
 
 /// Constant addend (y . c) of a trace instruction `(l.add y (i c))`, `(l.add (i c) y)` or `(l.sub y (i c))` with an
 /// `i64` result and |c| < 2^20, or nil.
-func xaAirOptLvUAddk(_ ins: Any?) -> Any? {
+private func xaAirOptLvUAddk(_ ins: Any?) -> Any? {
     let op = xaAirOptLicmOpstr(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     let ds = xaAirInstDsts(ins)
@@ -2851,7 +2851,7 @@ func xaAirOptLvUAddk(_ ins: Any?) -> Any? {
 }
 
 /// Index operand `idx` and displacement `off` of an access with scale `sc` after folding the constant addends.
-func xaAirOptLvUFoldIdx(_ idx: Any?, _ sc: Int64, _ off: Int64, _ adds: Any?, _ d: Int64) -> Any? {
+private func xaAirOptLvUFoldIdx(_ idx: Any?, _ sc: Int64, _ off: Int64, _ adds: Any?, _ d: Int64) -> Any? {
     let a = ((xaAirOptLicmVarP(idx) != nil && d < 4) ? adds[nth(1, idx)] : nil)
     if (pairp(a) && (off + (sc * a.1)) < 1073741824 && (off + (sc * a.1)) > -1073741824) {
         return xaAirOptLvUFoldIdx(a.0, sc, off + (sc * a.1), adds, d + 1)
@@ -2862,12 +2862,12 @@ func xaAirOptLvUFoldIdx(_ idx: Any?, _ sc: Int64, _ off: Int64, _ adds: Any?, _ 
 
 /// Instructions of the reversed trace item list `items` in trace order, every `l.loadx`/`l.storex` index's constant
 /// addends folded into its displacement (xa-air-opt-lv-u-fold-idx).
-func xaAirOptLvUItems(_ items: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvUItems(_ items: Any?, _ acc: Any?) -> Any? {
     return xaAirOptLvUFold(reverse(items), [:], nil)
 }
 
 /// Forward fold loop of xa-air-opt-lv-u-items over trace items `its` in order: returns the instruction list.
-func xaAirOptLvUFold(_ its: Any?, _ adds: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvUFold(_ its: Any?, _ adds: Any?, _ acc: Any?) -> Any? {
     if its == nil {
         return reverse(acc)
     } else {
@@ -2902,7 +2902,7 @@ func xaAirOptLvUFold(_ its: Any?, _ adds: Any?, _ acc: Any?) -> Any? {
 
 /// Vector-loop body block (plus optional guarded store block `vb-st` when an `i32` DAG needs a per-chunk input bound).
 /// Returns `(list vb taken vb-st)` or nil.
-func xaAirOptLvUBody(_ vbNm: Any?, _ vh: Any?, _ wc: Any?, _ plan: Any?, _ cx: Any?, _ bm: Any?, _ iv: Any?, _ w: Int64, _ vzNm: Any?) -> Any? {
+private func xaAirOptLvUBody(_ vbNm: Any?, _ vh: Any?, _ wc: Any?, _ plan: Any?, _ cx: Any?, _ bm: Any?, _ iv: Any?, _ w: Int64, _ vzNm: Any?) -> Any? {
     let fx = cx[1]
     let imeta = (plan == nil ? nil : plan[7])
     let bm1 = (imeta == nil ? bm : bm.merging(["ivmap": nth(1, imeta)]) { _, new in new })
@@ -3001,7 +3001,7 @@ func xaAirOptLvUSink(_ insts: Any?, _ jargs: Any?) -> Any? {
 
 /// Backward scan of xa-air-opt-lv-u-sink over the reversed instructions `rv`: `luse` holds the names the latch jump or
 /// a latch-only instruction reads, `nuse` the names any other instruction reads.
-func xaAirOptLvUSinkScan(_ rv: Any?, _ luse: Any?, _ nuse: Any?, _ lat: Any?) -> Any? {
+private func xaAirOptLvUSinkScan(_ rv: Any?, _ luse: Any?, _ nuse: Any?, _ lat: Any?) -> Any? {
     if rv == nil {
         return lat
     } else {
@@ -3027,7 +3027,7 @@ func xaAirOptLvUSinkScan(_ rv: Any?, _ luse: Any?, _ nuse: Any?, _ lat: Any?) ->
 }
 
 /// True for the pure, trap-free integer ops an SLP body may move toward its latch.
-func xaAirOptLvUSinkOpP(_ op: Any?) -> Any? {
+private func xaAirOptLvUSinkOpP(_ op: Any?) -> Any? {
     return (op == "l.add" ||
         op == "l.sub" ||
         op == "l.shl" ||
@@ -3040,7 +3040,7 @@ func xaAirOptLvUSinkOpP(_ op: Any?) -> Any? {
 }
 
 /// Instructions of `insts` in order whose first destination is (`moved` true) or is not (`moved` nil) in `lat`.
-func xaAirOptLvUSinkPick(_ insts: Any?, _ lat: Any?, _ moved: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvUSinkPick(_ insts: Any?, _ lat: Any?, _ moved: Any?, _ acc: Any?) -> Any? {
     if insts == nil {
         return reverse(acc)
     } else {
@@ -3056,7 +3056,7 @@ func xaAirOptLvUSinkPick(_ insts: Any?, _ lat: Any?, _ moved: Any?, _ acc: Any?)
 }
 
 /// First dispatch stage of a trace or SLP rewrite.
-func xaAirOptLvUD1(_ iv: Any?, _ dk: Any?, _ cx: Any?, _ fx: Any?, _ m: Int64) -> Any? {
+private func xaAirOptLvUD1(_ iv: Any?, _ dk: Any?, _ cx: Any?, _ fx: Any?, _ m: Int64) -> Any? {
     let b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(dk[3]), fx)
     let rl = xaAirOptLvEv(iv[4], cx, nil, b0.1, nil, 0)
     let xl = ({
@@ -3102,7 +3102,7 @@ func xaAirOptLvUD1(_ iv: Any?, _ dk: Any?, _ cx: Any?, _ fx: Any?, _ m: Int64) -
 }
 
 /// Adds (name . entry-operand) for the vector operand of trace access `ins` to `acc` (deduplicated) when it resolves.
-func xaAirOptLvURoute(_ ins: Any?, _ cx: Any?, _ hps: Any?, _ dps: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvURoute(_ ins: Any?, _ cx: Any?, _ hps: Any?, _ dps: Any?, _ acc: Any?) -> Any? {
     let fx = cx[1]
     let v = xaAirOptLvURes(nth(1, xaAirInstArgs(ins)), cx[3], 0)
     let nm = (xaAirOptLicmVarP(v) != nil ? nth(1, v) : "")
@@ -3128,7 +3128,7 @@ func xaAirOptLvURoute(_ ins: Any?, _ cx: Any?, _ hps: Any?, _ dps: Any?, _ acc: 
 
 /// Map name -> entry operand of the outside or hot-invariant `val` vectors the trace's loads (keys `ks` of `lds`) and
 /// stores (`sts`) address (for xa-air-opt-lv-u-rsel).
-func xaAirOptLvURoutes(_ ks: Any?, _ lds: Any?, _ sts: Any?, _ cx: Any?, _ hps: Any?, _ dps: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvURoutes(_ ks: Any?, _ lds: Any?, _ sts: Any?, _ cx: Any?, _ hps: Any?, _ dps: Any?, _ acc: Any?) -> Any? {
     if pairp(ks) {
         return xaAirOptLvURoutes(
             ks.1,
@@ -3147,7 +3147,7 @@ func xaAirOptLvURoutes(_ ks: Any?, _ lds: Any?, _ sts: Any?, _ cx: Any?, _ hps: 
 }
 
 /// Rebinds every routed vector (names `ns` of map `rm`) in the dispatch block as `(l.select c v v)`.
-func xaAirOptLvURsel(_ ns: Any?, _ rm: Any?, _ c: Any?, _ hps: Any?, _ ms: Any?, _ fx: Any?, _ env: Any?, _ args: Any?) -> Any? {
+private func xaAirOptLvURsel(_ ns: Any?, _ rm: Any?, _ c: Any?, _ hps: Any?, _ ms: Any?, _ fx: Any?, _ env: Any?, _ args: Any?) -> Any? {
     if ns == nil {
         return [env, args, ms]
     } else {
@@ -3168,7 +3168,7 @@ func xaAirOptLvURsel(_ ns: Any?, _ rm: Any?, _ c: Any?, _ hps: Any?, _ ms: Any?,
 
 /// Shared dispatch prefix of a trace or SLP rewrite: stage D1 (xa-air-opt-lv-u-d1, at least `m` vector iterations) and
 /// the trace checks hoisted into D2 over IV bits [X0, XL + span]. Returns (list d1 hb), hb = (conds . ms), or nil.
-func xaAirOptLvUPfx(_ fx: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ wa: Any?, _ plan: Any?, _ m: Int64) -> Any? {
+private func xaAirOptLvUPfx(_ fx: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ wa: Any?, _ plan: Any?, _ m: Int64) -> Any? {
     let d1 = xaAirOptLvUD1(iv, dk, cx, fx, m)
     let ms1 = (d1 == nil ? nil : nth(3, d1))
     let xs = ({
@@ -3196,7 +3196,7 @@ func xaAirOptLvUPfx(_ fx: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ wa: Any?, 
 }
 
 /// D2 tail shared by the single- and dual-width builds over the D2 conditions `conds` and state `ms`.
-func xaAirOptLvUD2(_ fx: Any?, _ lp: Any?, _ dk: Any?, _ cx: Any?, _ wa: Any?, _ conds: Any?, _ ms: Any?, _ c1: Any?) -> Any? {
+private func xaAirOptLvUD2(_ fx: Any?, _ lp: Any?, _ dk: Any?, _ cx: Any?, _ wa: Any?, _ conds: Any?, _ ms: Any?, _ c1: Any?) -> Any? {
     let a2 = (conds == nil ? nil : xaAirOptLoopAll(conds, ms, fx))
     let ms2a = (a2 == nil ? ms : a2.1)
     let hps = xaAirBlkParams(fx[0][Int(lp[0])])
@@ -3206,7 +3206,7 @@ func xaAirOptLvUD2(_ fx: Any?, _ lp: Any?, _ dk: Any?, _ cx: Any?, _ wa: Any?, _
 }
 
 /// Builds and assembles a trace or SLP rewrite.
-func xaAirOptLvUBuild(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ plan: Any?, _ wa: Any?, _ cm: Any?) -> Any? {
+private func xaAirOptLvUBuild(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ plan: Any?, _ wa: Any?, _ cm: Any?) -> Any? {
     let w128 = (plan == nil ? 2 : xaAirOptLvVf(plan[0]))
     let pf = xaAirOptLvUPfx(
         fx,
@@ -3329,7 +3329,7 @@ func xaAirOptLvUBuild(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?
 
 /// NaN tests of a dual-width SLP dispatch: an ordered self-comparison per plain scalar of `nn` that is an invariant
 /// leaf of `invs`, marked "nn:" in `bm` for xa-air-opt-lv-sv-comm-p (skipping keys already marked).
-func xaAirOptLvSlpNn(_ nn: Any?, _ invs: Any?, _ cx: Any?, _ ms: Any?, _ conds: Any?, _ bm: Any?) -> Any? {
+private func xaAirOptLvSlpNn(_ nn: Any?, _ invs: Any?, _ cx: Any?, _ ms: Any?, _ conds: Any?, _ bm: Any?) -> Any? {
     if nn == nil {
         return [conds, ms, bm]
     } else {
@@ -3365,7 +3365,7 @@ func xaAirOptLvSlpNn(_ nn: Any?, _ invs: Any?, _ cx: Any?, _ ms: Any?, _ conds: 
 }
 
 /// One arm of a dual-width SLP rewrite at `w` lanes per vector.
-func xaAirOptLvUArm(_ fx: Any?, _ lp: Any?, _ iv: Any?, _ cx: Any?, _ plan: Any?, _ w: Int64, _ lim: Any?, _ preNm: Any?, _ vbNm: Any?, _ vzNm: Any?, _ bm0: Any?, _ scmap: Any?, _ rsel: Any?, _ memo: Any?, _ taken: Any?) -> Any? {
+private func xaAirOptLvUArm(_ fx: Any?, _ lp: Any?, _ iv: Any?, _ cx: Any?, _ plan: Any?, _ w: Int64, _ lim: Any?, _ preNm: Any?, _ vbNm: Any?, _ vzNm: Any?, _ bm0: Any?, _ scmap: Any?, _ rsel: Any?, _ memo: Any?, _ taken: Any?) -> Any? {
     let hps = xaAirBlkParams(fx[0][Int(lp[0])])
     let vh = xaAirOptLvMkVhdr(lp, iv, fx, lim, nil, vbNm, nil, taken)
     let bc = xaAirOptLvSlpBcast(plan[4], scmap, ["vec", plan[0], w], [nil, nth(5, vh), memo], bm0, fx)
@@ -3435,7 +3435,7 @@ func xaAirOptLvUDualNames(_ lp: Any?, _ fx: Any?, _ taken: Any?) -> Any? {
 }
 
 /// Dual-width SLP rewrite of `plan` (128-bit, `w128` lanes) and `plan4` (256-bit, `2 * w128` lanes).
-func xaAirOptLvUDual(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ plan: Any?, _ plan4: Any?, _ wa: Any?, _ cm: Any?) -> Any? {
+private func xaAirOptLvUDual(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ plan: Any?, _ plan4: Any?, _ wa: Any?, _ cm: Any?) -> Any? {
     let w128 = xaAirOptLvVf(plan[0])
     let pf = xaAirOptLvUPfx(fx, iv, dk, cx, wa, plan, 2)
     let d1 = pf.0
@@ -3524,7 +3524,7 @@ func xaAirOptLvUDual(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?,
 }
 
 /// Blocks of a dual-width rewrite.
-func xaAirOptLvUDualAsm(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ dk: Any?, _ wa: Any?, _ d1: Any?, _ d2: Any?, _ nm: Any?, _ arm2: Any?, _ arm4: Any?) -> Any? {
+private func xaAirOptLvUDualAsm(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ dk: Any?, _ wa: Any?, _ d1: Any?, _ d2: Any?, _ nm: Any?, _ arm2: Any?, _ arm4: Any?) -> Any? {
     let a2 = nth(0, d2)
     let ms2 = nth(2, nth(1, d2))
     let href = ["blk-ref", lp[5], nth(2, d2)]
@@ -3553,7 +3553,7 @@ func xaAirOptLvUDualAsm(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ dk: Any?, _ wa: An
 }
 
 /// Vector header block `b` with the `lv-wfh` mark added (the fast header ACR revocation must find unreachable).
-func xaAirOptLvMarkWfh(_ b: Any?) -> Any? {
+private func xaAirOptLvMarkWfh(_ b: Any?) -> Any? {
     return xaAirMkBlk(
         xaAirBlkId(b),
         xaAirBlkName(b),
@@ -3566,7 +3566,7 @@ func xaAirOptLvMarkWfh(_ b: Any?) -> Any? {
 
 /// True when the check records `chks` hold a writability probe ('w): the dispatch then proves ownership once for the
 /// whole vector loop, so ACR revocation (xa-air-opt-loop-unforce-fn) must be able to route it to the checked loop.
-func xaAirOptLvUHasWP(_ chks: Any?) -> Any? {
+private func xaAirOptLvUHasWP(_ chks: Any?) -> Any? {
     if chks == nil {
         return nil
     } else if chks.0.0 == "w" {
@@ -3577,7 +3577,7 @@ func xaAirOptLvUHasWP(_ chks: Any?) -> Any? {
 }
 
 /// SLP rewrite of `plan`.
-func xaAirOptLvUSlp(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ plan: Any?, _ wa: Any?, _ plan4: Any?) -> Any? {
+private func xaAirOptLvUSlp(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?, _ cx: Any?, _ plan: Any?, _ wa: Any?, _ plan4: Any?) -> Any? {
     let d0 = (plan4 == nil ? nil : xaAirOptLvUDual(fn, fx, lp, iv, dk, cx, plan, plan4, wa, true))
     let d = ((d0 != nil || plan4 == nil) ? d0 : xaAirOptLvUDual(fn, fx, lp, iv, dk, cx, plan, plan4, wa, nil))
     if d != nil {
@@ -3594,7 +3594,7 @@ func xaAirOptLvUSlp(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?, _ dk: Any?, 
 
 /// The plan of a two-latch trace when it also runs 256-bit vectors (every lane group a multiple of 2*vf lanes and
 /// every value-tree op supported at 256-bit width by xa-air-opt-lv-w4-ety-p), else nil.
-func xaAirOptLvW4Plan(_ plan: Any?) -> Any? {
+private func xaAirOptLvW4Plan(_ plan: Any?) -> Any? {
     if (plan != nil &&
         (xaAirOptLvW4EtyP(plan[0], plan[2])) != nil &&
         (xaAirOptLvW4GsP(plan[2], 2 * xaAirOptLvVf(plan[0]))) != nil) {
@@ -3626,7 +3626,7 @@ func xaAirOptLvW4EtyP(_ ety: Any?, _ gs: Any?) -> Any? {
 }
 
 /// True when every op node of the value trees/DAGs in worklist `wl` is in `allow` (memoizing `'idg` in `seen`).
-func xaAirOptLvW4OpsP(_ wl: Any?, _ allow: Any?, _ seen: Any?) -> Any? {
+private func xaAirOptLvW4OpsP(_ wl: Any?, _ allow: Any?, _ seen: Any?) -> Any? {
     if wl == nil {
         return true
     } else if wl.0 == nil {
@@ -3659,7 +3659,7 @@ func xaAirOptLvW4OpsP(_ wl: Any?, _ allow: Any?, _ seen: Any?) -> Any? {
 }
 
 /// True when every lane group of `gs` holds a multiple of `w256` lanes.
-func xaAirOptLvW4GsP(_ gs: Any?, _ w256: Int64) -> Any? {
+private func xaAirOptLvW4GsP(_ gs: Any?, _ w256: Int64) -> Any? {
     if gs == nil {
         return true
     } else if (w256 > 0 && (gs.0[0] % w256) == 0) {
@@ -3676,7 +3676,7 @@ func xaAirOptLvPressOkP(_ vb: Any?, _ vh: Any?, _ bm: Any?, _ fx: Any?, _ strict
 }
 
 /// Peak register demand (xmm . gpr) of the vector body `vb` (plus optional dominating `chk-blk`) under `vh`.
-func xaAirOptLvPress(_ vb: Any?, _ vh: Any?, _ bm: Any?, _ fx: Any?, _ chkBlk: Any?) -> Any? {
+private func xaAirOptLvPress(_ vb: Any?, _ vh: Any?, _ bm: Any?, _ fx: Any?, _ chkBlk: Any?) -> Any? {
     let hi = xaAirBlkInsts(nth(0, vh))
     let hg = xaAirOptLvPressGvn(hi, 0, Int64(hi.count), [:], [:], nil)
     let cg = ({
@@ -3720,7 +3720,7 @@ func xaAirOptLvPress(_ vb: Any?, _ vh: Any?, _ bm: Any?, _ fx: Any?, _ chkBlk: A
 }
 
 /// Instructions of insts[i..n) (renamed through `cn`) without the repeats of a pure single-result computation (same.
-func xaAirOptLvPressGvn(_ insts: Any?, _ i: Int64, _ n: Int64, _ cn: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvPressGvn(_ insts: Any?, _ i: Int64, _ n: Int64, _ cn: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return [acc, cn, seen]
     } else {
@@ -3754,7 +3754,7 @@ func xaAirOptLvPressGvn(_ insts: Any?, _ i: Int64, _ n: Int64, _ cn: Any?, _ see
 }
 
 /// Backward pressure scan over insts[0..i) from state #(lx lg ox og px.
-func xaAirOptLvPressScan(_ insts: Any?, _ i: Int64, _ bt: Any?, _ pt: Any?, _ bm: Any?, _ fx: Any?, _ s: Any?) -> Any? {
+private func xaAirOptLvPressScan(_ insts: Any?, _ i: Int64, _ bt: Any?, _ pt: Any?, _ bm: Any?, _ fx: Any?, _ s: Any?) -> Any? {
     if i <= 0 {
         return s
     } else {
@@ -3784,7 +3784,7 @@ func xaAirOptLvPressScan(_ insts: Any?, _ i: Int64, _ bt: Any?, _ pt: Any?, _ bm
 }
 
 /// True when a destination operand of `ds` is live in the body sets of scan state `s`.
-func xaAirOptLvPressLiveP(_ ds: Any?, _ s: Any?) -> Any? {
+private func xaAirOptLvPressLiveP(_ ds: Any?, _ s: Any?) -> Any? {
     if ds == nil {
         return nil
     } else if ((s[0].index(forKey: nth(1, ds.0)) != nil) || (s[1].index(forKey: nth(1, ds.0)) != nil)) {
@@ -3796,7 +3796,7 @@ func xaAirOptLvPressLiveP(_ ds: Any?, _ s: Any?) -> Any? {
 
 /// Scan state `s` after the operands `as` are read: body values (typed in `bt`) join the live sets lx (XMM) / lg
 /// (GPR), values from outside the body the whole-loop sets ox / og (classes from xa-air-opt-lv-press-of).
-func xaAirOptLvPressUse(_ `as`: Any?, _ bt: Any?, _ pt: Any?, _ bm: Any?, _ fx: Any?, _ s: Any?) -> Any? {
+private func xaAirOptLvPressUse(_ `as`: Any?, _ bt: Any?, _ pt: Any?, _ bm: Any?, _ fx: Any?, _ s: Any?) -> Any? {
     if `as` == nil {
         return s
     } else if !(xaAirOptLicmVarP(`as`.0) != nil) {
@@ -3829,7 +3829,7 @@ func xaAirOptLvPressUse(_ `as`: Any?, _ bt: Any?, _ pt: Any?, _ bm: Any?, _ fx: 
 }
 
 /// Scan state `s` with the destination operands `ds` removed from the live body sets.
-func xaAirOptLvPressKill(_ ds: Any?, _ s: Any?) -> Any? {
+private func xaAirOptLvPressKill(_ ds: Any?, _ s: Any?) -> Any? {
     if ds == nil {
         return s
     } else {
@@ -3849,7 +3849,7 @@ func xaAirOptLvPressKill(_ ds: Any?, _ s: Any?) -> Any? {
 }
 
 /// Pressure scan state `s` with field j (0..5) replaced by `v`.
-func xaAirOptLvPsSet(_ s: Any?, _ j: Int64, _ v: Any?) -> Any? {
+private func xaAirOptLvPsSet(_ s: Any?, _ j: Int64, _ v: Any?) -> Any? {
     return [
         (j == 0 ? v : s[0]),
         (j == 1 ? v : s[1]),
@@ -3861,7 +3861,7 @@ func xaAirOptLvPsSet(_ s: Any?, _ j: Int64, _ v: Any?) -> Any? {
 }
 
 /// Type map (name -> type) of the destinations.
-func xaAirOptLvPressDefs(_ insts: Any?, _ i: Int64, _ n: Int64, _ m: Any?) -> Any? {
+private func xaAirOptLvPressDefs(_ insts: Any?, _ i: Int64, _ n: Int64, _ m: Any?) -> Any? {
     if i >= n {
         return m
     } else {
@@ -3870,7 +3870,7 @@ func xaAirOptLvPressDefs(_ insts: Any?, _ i: Int64, _ n: Int64, _ m: Any?) -> An
 }
 
 /// Type map `m` extended with the (name type ...) entries of a destination or parameter list.
-func xaAirOptLvPressDs(_ ds: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLvPressDs(_ ds: Any?, _ m: Any?) -> Any? {
     if ds == nil {
         return m
     } else {
@@ -3880,7 +3880,7 @@ func xaAirOptLvPressDs(_ ds: Any?, _ m: Any?) -> Any? {
 
 /// Register class ('x XMM or 'g GPR) of a value the vector body reads: its body type (`bt`), else its vector-header
 /// parameter type (`pt`), a hoisted broadcast (marked "bc:" in `bm`), else its function-wide type.
-func xaAirOptLvPressOf(_ nm: Any?, _ bt: Any?, _ pt: Any?, _ bm: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLvPressOf(_ nm: Any?, _ bt: Any?, _ pt: Any?, _ bm: Any?, _ fx: Any?) -> Any? {
     return xaAirOptLvPressCls(
         ({
             if (bt.index(forKey: nm) != nil) {
@@ -3897,7 +3897,7 @@ func xaAirOptLvPressOf(_ nm: Any?, _ bt: Any?, _ pt: Any?, _ bm: Any?, _ fx: Any
 }
 
 /// Register class of a value type: 'x for vector and floating-point types, else 'g (`b1` results live in GPRs too).
-func xaAirOptLvPressCls(_ ty: Any?) -> Any? {
+private func xaAirOptLvPressCls(_ ty: Any?) -> Any? {
     if pairp(ty) {
         return "x"
     } else if (ty == "f64" || ty == "f32") {
@@ -3908,7 +3908,7 @@ func xaAirOptLvPressCls(_ ty: Any?) -> Any? {
 }
 
 /// Per-iteration change of byte-position root `r` (a canonical form) when the IV's raw bits advance by `c`.
-func xaAirOptLvDv(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
+private func xaAirOptLvDv(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
     if r == nil {
         return 0
     } else if d > 12 {
@@ -3946,7 +3946,7 @@ func xaAirOptLvDv(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
 
 /// Change of an untagging ('sar r) (exact when the inner change is a multiple of 8) or a scaling ('x8 / 'x4 r) for
 /// xa-air-opt-lv-dv.
-func xaAirOptLvDv1(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
+private func xaAirOptLvDv1(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
     let x = xaAirOptLvDv(nth(1, r), cx, c, d + 1)
     if !numberp(x) {
         return nil
@@ -3962,7 +3962,7 @@ func xaAirOptLvDv1(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
 }
 
 /// Change of a sum or difference root for xa-air-opt-lv-dv.
-func xaAirOptLvDv2(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
+private func xaAirOptLvDv2(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
     let x = xaAirOptLvDv(nth(1, r), cx, c, d + 1)
     let y = xaAirOptLvDv(nth(2, r), cx, c, d + 1)
     if (numberp(x) && numberp(y)) {
@@ -3978,7 +3978,7 @@ func xaAirOptLvDv2(_ r: Any?, _ cx: Any?, _ c: Int64, _ d: Int64) -> Any? {
 
 /// One-lane groups #(u lanes dterm droot trees es c0 early) of the single-latch store entries `es`: each stores
 /// element type `ety` at a root advancing `eb` bytes per iteration (IV raw step `c`) and has a value tree.
-func xaAirOptLvSGbuild(_ es: Any?, _ cx: Any?, _ c: Int64, _ u: Int64, _ eb: Int64, _ ety: Any?, _ lds: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvSGbuild(_ es: Any?, _ cx: Any?, _ c: Int64, _ u: Int64, _ eb: Int64, _ ety: Any?, _ lds: Any?, _ acc: Any?) -> Any? {
     if es == nil {
         return reverse(acc)
     } else {
@@ -4002,7 +4002,7 @@ func xaAirOptLvSGbuild(_ es: Any?, _ cx: Any?, _ c: Int64, _ u: Int64, _ eb: Int
 }
 
 /// SLP plan (xa-air-opt-lv-ms-plan) of a single-latch trace whose lanes are `u` consecutive iterations.
-func xaAirOptLvSPlan(_ ws: Any?, _ cx: Any?, _ c: Int64, _ u: Int64) -> Any? {
+private func xaAirOptLvSPlan(_ ws: Any?, _ cx: Any?, _ c: Int64, _ u: Int64) -> Any? {
     let es = xaAirOptLvSlpEnts(reverse(ws[4]), cx, nil)
     let ety = (pairp(es) ? nth(2, es.0) : "")
     let eb = xaAirOptLvEb(ety)
@@ -4134,7 +4134,7 @@ func xaAirOptLvSTry(_ fn: Any?, _ fx: Any?, _ lp: Any?, _ iv: Any?) -> Any? {
 }
 
 /// True when a header parameter other than the IV (index `pidx`) is a loop-carried `f64` (not in `hinv`).
-func xaAirOptLvUFaccP(_ hps: Any?, _ hinv: Any?, _ pidx: Int64, _ k: Int64) -> Any? {
+private func xaAirOptLvUFaccP(_ hps: Any?, _ hinv: Any?, _ pidx: Int64, _ k: Int64) -> Any? {
     if hps == nil {
         return nil
     } else if (!(k == pidx) && nth(1, hps.0) == "f64" && !(hinv.index(forKey: nth(0, hps.0)) != nil)) {
@@ -4197,7 +4197,7 @@ private func xaAirOptLoopFfiHasRtP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any
 }
 
 /// True when block id `bid` is a cold block containing a `call.rt rt_ffi_*`.
-func xaAirOptLoopFfiColdP(_ bid: Any?, _ blocks: Any?) -> Any? {
+private func xaAirOptLoopFfiColdP(_ bid: Any?, _ blocks: Any?) -> Any? {
     if !numberp(bid) {
         return nil
     } else {
@@ -4252,7 +4252,7 @@ private func xaAirOptLoopFfiSumParts(_ a0: Any?, _ a1: Any?, _ lp: Any?, _ iv: A
 
 /// Inspect non-cold body block `b` for an FFI guard branching to a cold `rt_ffi_*` block: returns `(kind bid pass-arm
 /// wp-spec extra)` or nil.
-func xaAirOptLoopFfiCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
+private func xaAirOptLoopFfiCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
     let blocks = fx[0]
     let blkidx = fx[1]
     let term = xaAirBlkTerm(blocks[Int(b)])
@@ -4466,7 +4466,7 @@ func xaAirOptLoopFfiConds(_ fcks: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?, _ am
 
 /// True when `args` forwards `ps` unchanged (`((var p0) ... (var pk))`) and (when `uses` is non-nil) every param has
 /// at most one operand use.
-func xaAirOptLvIdFwdP(_ ps: Any?, _ args: Any?, _ uses: Any?) -> Any? {
+private func xaAirOptLvIdFwdP(_ ps: Any?, _ args: Any?, _ uses: Any?) -> Any? {
     if (ps == nil && args == nil) {
         return true
     } else if (ps == nil || args == nil) {
@@ -4512,7 +4512,7 @@ func xaAirOptLvAnyTrampP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
 }
 
 /// Map of back-edge identity jump trampolines `B -> T`.
-func xaAirOptLvIdTramps(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ idom: Any?, _ irr: Any?, _ uses: Any?, _ blkidx: Any?, _ m: Any?) -> Any? {
+private func xaAirOptLvIdTramps(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ idom: Any?, _ irr: Any?, _ uses: Any?, _ blkidx: Any?, _ m: Any?) -> Any? {
     if b >= nb {
         return m
     } else {
@@ -4560,7 +4560,7 @@ func xaAirOptLvIdTramps(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ idom: Any?, _ i
 }
 
 /// Follows trampoline chains in `tm` from `nm` up to `left` steps; returns nil if a cycle or step cap is hit.
-func xaAirOptLvTrampTgt(_ nm: Any?, _ tm: Any?, _ seen: Any?, _ left: Int64) -> Any? {
+private func xaAirOptLvTrampTgt(_ nm: Any?, _ tm: Any?, _ seen: Any?, _ left: Int64) -> Any? {
     let nx = tm[nm]
     if nx == nil {
         return nm
@@ -4572,7 +4572,7 @@ func xaAirOptLvTrampTgt(_ nm: Any?, _ tm: Any?, _ seen: Any?, _ left: Int64) -> 
 }
 
 /// Resolves every key `ks` of `tm` to its final target, dropping any cycle or self-mapping entry.
-func xaAirOptLvTrampRes(_ ks: Any?, _ tm: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvTrampRes(_ ks: Any?, _ tm: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -4586,7 +4586,7 @@ func xaAirOptLvTrampRes(_ ks: Any?, _ tm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Retargets terminators of `blocks[b..nb-1]` through trampoline map `tm`.
-func xaAirOptLvTrampRw(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tm: Any?, _ acc: Any?) -> Any? {
+private func xaAirOptLvTrampRw(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tm: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {

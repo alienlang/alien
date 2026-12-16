@@ -174,6 +174,7 @@ func xaTrdynNameP(nm any) any {
 
 // Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
 // alias expansion writes for `(type A (dyn T))`), or nil.
+// local
 func xaTrdynTyName(ty any) any {
 	u := xaTrdynUnref(ty)
 	h := func() any {
@@ -194,6 +195,7 @@ func xaTrdynTyName(ty any) any {
 
 // Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
 // dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
+// local
 func xaTrdynUnref(ty any) any {
 	if (alTruthy(xaTrStructRefP(ty)) && alTruthy(xaTrdynNameP(stringDowncase(alStr(nth(1, ty)))))) {
 		return nth(1, ty)
@@ -205,6 +207,7 @@ func xaTrdynUnref(ty any) any {
 // Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
 // byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
 // and a binding list always starts with `(`).
+// local
 func xaTrdynNameTrait(nm any) any {
 	if ((alLen(nm) > 6) && alEqual(alAt(nm, 5), 124)) {
 		c := stringFind(nm, ":", 6)
@@ -241,6 +244,7 @@ func xaTrdynSpecParse(spec any) any {
 
 // `xa-trdyn-spec-parse` with every binding's type expanded through the unit's type aliases, so a binding names
 // one nominal however the alias is spelled.
+// local
 func xaTrdynSpecParseX(spec any, ctx any) any {
 	p := xaTrdynSpecParse(spec)
 	_b := xaTrdynChkNoBorrow([]any{nth(2, p)})
@@ -249,6 +253,7 @@ func xaTrdynSpecParseX(spec any, ctx any) any {
 
 // Fails on a read-only borrow type anywhere inside a dyn spec's bindings (Wave-T18C allows `&` only at the top
 // level of a `def` parameter; a binding would otherwise erase it into the nominal's name).
+// local
 func xaTrdynChkNoBorrow(stk any) any {
 	if (stk == nil) {
 		return true
@@ -262,6 +267,7 @@ func xaTrdynChkNoBorrow(stk any) any {
 }
 
 // Alias-expanded `(name . type)` bindings.
+// local
 func xaTrdynExpBinds(bs any, ctx any, acc any) any {
 	if (bs == nil) {
 		return reverse(acc)
@@ -275,6 +281,7 @@ func xaTrdynExpBinds(bs any, ctx any, acc any) any {
 }
 
 // Argument walk of `xa-trdyn-spec-parse`: `(= (A) Ty)` entries are bindings, everything else an effect argument.
+// local
 func xaTrdynSpecArgs(xs any, tlow any, effs any, binds any) any {
 	if (xs == nil) {
 		return []any{tlow, reverse(effs), reverse(binds)}
@@ -303,11 +310,13 @@ func xaTrdynSpecArgs(xs any, tlow any, effs any, binds any) any {
 }
 
 // Tests whether a raw effect argument names `!dyn`.
+// local
 func xaTrdynHasDynP(x any) any {
 	return xaStrInListP("!dyn", xaTrefNorm(x, nil))
 }
 
 // Normal-form effect sets of a spec's effect arguments, padded with pure sets to the trait's arity.
+// local
 func xaTrdynSpecSets(effs any, n any, tdisp any, acc any) any {
 	if (effs == nil) {
 		return xaTrefPad(reverse(acc), n, nil)
@@ -319,6 +328,7 @@ func xaTrdynSpecSets(effs any, n any, tdisp any, acc any) any {
 }
 
 // Canonical text of a binding list, sorted by associated type name (the struct-name suffix).
+// local
 func xaTrdynBindsKey(binds any) any {
 	if (binds == nil) {
 		return ""
@@ -328,6 +338,7 @@ func xaTrdynBindsKey(binds any) any {
 }
 
 // Sorts `(name . type)` bindings by name.
+// local
 func xaTrdynSortBinds(bs any, acc any) any {
 	if (bs == nil) {
 		return acc
@@ -337,6 +348,7 @@ func xaTrdynSortBinds(bs any, acc any) any {
 }
 
 // Inserts one binding into a name-sorted list.
+// local
 func xaTrdynInsBind(b any, xs any, acc any) any {
 	if (xs == nil) {
 		return xaObjWasmBs(acc, []any{b})
@@ -361,11 +373,13 @@ func xaTrdynNomName(tlow any, binds any) any {
 
 // Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
 // `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+// local
 func xaTrdynPlainTraitP(tlow any) any {
 	return ((alLen(tlow) > 0) && (!(alEqual(alAt(tlow, 0), 124))) && (stringFind(tlow, "|(", 0) < 0))
 }
 
 // The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
+// local
 func xaTrdynNomType(nm any, args any) any {
 	if (args == nil) {
 		return alSym(nm)
@@ -375,6 +389,7 @@ func xaTrdynNomType(nm any, args any) any {
 }
 
 // Rendered clauses of a list of normal-form sets.
+// local
 func xaTrdynRenderAll(sets any, acc any) any {
 	if (sets == nil) {
 		return reverse(acc)
@@ -390,6 +405,7 @@ func xaTrdynSlotOrder(tlow any, ctx any) any {
 }
 
 // Explicit-stack walk of `xa-trdyn-slot-order` (supertraits pushed in reverse so the first is visited next).
+// local
 func xaTrdynOrderLoop(stk any, ctx any, seen any, acc any, n any) any {
 	if ((stk == nil) || (n > xaTrSuperCap())) {
 		return reverse(acc)
@@ -421,11 +437,13 @@ func xaTrdynPushMs(tlow any, recs any, acc any) any {
 }
 
 // Fails with the object-safety diagnostic of Section 4.2.
+// local
 func xaTrdynUnsafe(tdisp any, why any) any {
 	panic(alCat("Trait error: trait ", alCat(tdisp, alCat(" is not object safe: ", why))))
 }
 
 // Tests whether a type mentions the symbol named `tp` at any depth.
+// local
 func xaTrdynMentionsP(stk any, tp any) any {
 	if (stk == nil) {
 		return nil
@@ -441,6 +459,7 @@ func xaTrdynMentionsP(stk any, tp any) any {
 }
 
 // Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
+// local
 func xaTrdynHasNomP(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -499,6 +518,7 @@ func xaTrdynChkSupers(ss any, tdisp any, binds any, ctx any, d any) any {
 }
 
 // Object safety of a supertrait as a boolean: one type parameter and every method passing O2 and O3.
+// local
 func xaTrdynSafeTry(tlow any, binds any, ctx any, d any) any {
 	trec := xaTrmpTrec(tlow, ctx)
 	tps := xaTrmpTrecTps(trec)
@@ -516,6 +536,7 @@ func xaTrdynSafeTry(tlow any, binds any, ctx any, d any) any {
 }
 
 // Boolean form of the O2 / O3 method checks.
+// local
 func xaTrdynMethodsOkP(recs any, tp any, binds any, tlow any, ctx any) any {
 	if (recs == nil) {
 		return true
@@ -527,6 +548,7 @@ func xaTrdynMethodsOkP(recs any, tp any, binds any, tlow any, ctx any) any {
 }
 
 // O2 / O3 with the Section 4.2 reason for each method of a trait.
+// local
 func xaTrdynChkMethods(recs any, tp any, binds any, tlow any, tdisp any, ctx any) any {
 	if (recs == nil) {
 		return true
@@ -541,6 +563,7 @@ func xaTrdynChkMethods(recs any, tp any, binds any, tlow any, tdisp any, ctx any
 }
 
 // Reason one method breaks O2 or O3, or nil.
+// local
 func xaTrdynMethodWhy(r any, tp any, binds any, tlow any, ctx any) any {
 	ps := nth(2, r)
 	p0 := func() any { if pairp(ps) { return alTail(alHead(ps)) }; return nil }()
@@ -560,6 +583,7 @@ func xaTrdynMethodWhy(r any, tp any, binds any, tlow any, ctx any) any {
 }
 
 // Substitutes bound associated type projections `(A self)` in one type (unbound ones are left for the check).
+// local
 func xaTrdynBindTy(ty any, binds any, tp any) any {
 	if (binds == nil) {
 		return ty
@@ -580,11 +604,13 @@ func xaTrdynBindTy(ty any, binds any, tp any) any {
 }
 
 // Indirection keeping `xa-trdyn-bind-ty` free of non-tail direct self-recursion.
+// local
 func xaTrdynBindTy1(ty any, binds any, tp any) any {
 	return xaTrdynBindTy(ty, binds, tp)
 }
 
 // Substitutes bindings in each type of a list.
+// local
 func xaTrdynBindTys(tys any, binds any, tp any, acc any) any {
 	if (tys == nil) {
 		return reverse(acc)
@@ -594,6 +620,7 @@ func xaTrdynBindTys(tys any, binds any, tp any, acc any) any {
 }
 
 // The binding of one associated type name, or nil.
+// local
 func xaTrdynBindOf(nm any, binds any) any {
 	if (binds == nil) {
 		return nil
@@ -606,6 +633,7 @@ func xaTrdynBindOf(nm any, binds any) any {
 
 // First associated type projection over Self that a slot-order method uses and the spec leaves unbound, as
 // `(assoc . method)`, or nil.
+// local
 func xaTrdynUnboundAssoc(order any, binds any, ctx any) any {
 	if (order == nil) {
 		return nil
@@ -628,6 +656,7 @@ func xaTrdynUnboundAssoc(order any, binds any, ctx any) any {
 }
 
 // First projection `(A self)` in a type list naming a declared associated type with no binding, or nil.
+// local
 func xaTrdynProjIn(stk any, tp any, assocs any, binds any) any {
 	if (stk == nil) {
 		return nil
@@ -679,6 +708,7 @@ func xaTrdynProjIn(stk any, tp any, assocs any, binds any) any {
 }
 
 // Tests whether an associated type name is declared by a trait record's assoc list.
+// local
 func xaTrdynAssocDeclaredP(nm any, assocs any) any {
 	if (assocs == nil) {
 		return nil
@@ -690,6 +720,7 @@ func xaTrdynAssocDeclaredP(nm any, assocs any) any {
 }
 
 // Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
+// local
 func xaTrdynTagMode(xs any, mode any, acc any) any {
 	if pairp(xs) {
 		return xaTrdynTagMode(alTail(xs), mode, alCons(alCons(alHead(xs), mode), acc))
@@ -701,6 +732,7 @@ func xaTrdynTagMode(xs any, mode any, acc any) any {
 }
 
 // Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
+// local
 func xaTrdynPushMode(xs any, mode any, rem any) any {
 	if alTruthy(xaAsmProperListP(xs)) {
 		return xaAppendFast(xaTrdynTagMode(xs, mode, nil), rem)
@@ -710,6 +742,7 @@ func xaTrdynPushMode(xs any, mode any, rem any) any {
 }
 
 // Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
+// local
 func xaTrdynColParams(ps any, rem any) any {
 	if (!pairp(ps)) {
 		return rem
@@ -722,6 +755,7 @@ func xaTrdynColParams(ps any, rem any) any {
 
 // Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
 // typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
+// local
 func xaTrdynColBnds(bs any, rem any) any {
 	if (!pairp(bs)) {
 		return rem
@@ -744,6 +778,7 @@ func xaTrdynColBnds(bs any, rem any) any {
 }
 
 // Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
+// local
 func xaTrdynColSome(spec any, rem any) any {
 	if (!pairp(spec)) {
 		return rem
@@ -763,6 +798,7 @@ func xaTrdynColSome(spec any, rem any) any {
 }
 
 // Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
+// local
 func xaTrdynColSigTail(xs any, rem any) any {
 	if (pairp(xs) &&
 		symbolp(alHead(xs)) &&
@@ -776,11 +812,13 @@ func xaTrdynColSigTail(xs any, rem any) any {
 }
 
 // Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
+// local
 func xaTrdynColSfields1(fs any, rem any) any {
 	return xaTrdynColSfields(fs, rem)
 }
 
 // Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
+// local
 func xaTrdynColSfields(fs any, rem any) any {
 	if (!pairp(fs)) {
 		return rem
@@ -802,6 +840,7 @@ func xaTrdynColSfields(fs any, rem any) any {
 }
 
 // Pushes `data` variant specs `(V field...)` onto `rem`.
+// local
 func xaTrdynColDvars(vs any, rem any) any {
 	if (!pairp(vs)) {
 		return rem
@@ -815,6 +854,7 @@ func xaTrdynColDvars(vs any, rem any) any {
 }
 
 // Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
+// local
 func xaTrdynColCaseCls(cls any, rem any) any {
 	if (!pairp(cls)) {
 		return rem
@@ -828,6 +868,7 @@ func xaTrdynColCaseCls(cls any, rem any) any {
 }
 
 // Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
+// local
 func xaTrdynColMcls(cls any, recvP any, rem any) any {
 	if (!pairp(cls)) {
 		return rem
@@ -851,6 +892,7 @@ func xaTrdynColMcls(cls any, recvP any, rem any) any {
 }
 
 // Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
+// local
 func xaTrdynColRecItems(its any, rem any) any {
 	if (!pairp(its)) {
 		return rem
@@ -877,6 +919,7 @@ func xaTrdynColRecItems(its any, rem any) any {
 }
 
 // Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
+// local
 func xaTrdynColImpl(es any, rem any) any {
 	if (!pairp(es)) {
 		return rem
@@ -888,6 +931,7 @@ func xaTrdynColImpl(es any, rem any) any {
 }
 
 // Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
+// local
 func xaTrdynColExprStep(x any, rem any, acc any, ctx any) any {
 	if (!(symbolp(alHead(x)) && (!(alHead(x) == nil)))) {
 		return xaTrdynCollectM(xaTrdynPushMode(x, alSym("expr"), rem), acc, ctx)
@@ -991,6 +1035,7 @@ func xaTrdynColExprStep(x any, rem any, acc any, ctx any) any {
 // Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
 // and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
 // datum lists as dyn types.
+// local
 func xaTrdynCollectM(stk any, acc any, ctx any) any {
 	if (stk == nil) {
 		return acc
@@ -1044,12 +1089,14 @@ func xaTrdynCollect(stk any, acc any, ctx any) any {
 }
 
 // Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
+// local
 func xaTrdynCollectTy(stk any, acc any, ctx any) any {
 	return xaTrdynCollectM(xaTrdynTagMode(stk, alSym("ty"), nil), acc, ctx)
 }
 
 // Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 // `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
+// local
 func xaTrdynDynTyP(x any, ctx any) any {
 	return alAnd(
 		xaTrdynHeadP(x, "dyn"),
@@ -1096,6 +1143,7 @@ func xaTrdynPackFormP(x any) any {
 
 // Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
 // holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+// local
 func xaTrdynQqFormP(x any) any {
 	return alAnd(
 		xaTrdynHeadP(x, "quasiquote"),
@@ -1106,12 +1154,14 @@ func xaTrdynQqFormP(x any) any {
 }
 
 // Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+// local
 func xaTrdynQqHoles(x any, rest any) any {
 	return xaAppendFast(xaChkPushQqUnqRaw([]any{alCons(nth(1, x), 0)}, nil), rest)
 }
 
 // Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 // `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
+// local
 func xaTrdynPushElems(x any, rest any) any {
 	if alTruthy(xaAsmProperListP(x)) {
 		return xaAppendFast(x, rest)
@@ -1142,6 +1192,7 @@ func xaTrdynChkForge(stk any) any {
 }
 
 // Tests whether a name is one Pass B generates for dyn thunks (`__xat_dyn_`) or check-copy stubs (`__xat_stub_`).
+// local
 func xaTrdynGenNameP(nm any) any {
 	return (((alLen(nm) > 10) && alEqual(alSub(nm, 0, 10), "__xat_dyn_")) ||
 		((alLen(nm) > 11) && alEqual(alSub(nm, 0, 11), "__xat_stub_")))
@@ -1175,6 +1226,7 @@ func xaTrdynFormsUseP(forms any) any {
 }
 
 // Nominal type of one dyn spec, validating its trait, effect arguments and bindings.
+// local
 func xaTrdynSpecType(spec any, ctx any) any {
 	p := xaTrdynSpecParseX(spec, ctx)
 	trec := xaTrmpTrec(nth(0, p), ctx)
@@ -1188,6 +1240,7 @@ func xaTrdynSpecType(spec any, ctx any) any {
 
 // One metadata-only struct record per distinct dyn nominal the specs name, after the object-safety and binding
 // checks; returns `(names-avl . metas)`.
+// local
 func xaTrdynMetas(specs any, ctx any, seen any, acc any) any {
 	if (specs == nil) {
 		return alCons(seen, reverse(acc))
@@ -1211,6 +1264,7 @@ func xaTrdynMetas(specs any, ctx any, seen any, acc any) any {
 // The `(__xa_struct_meta " dyn:<t>" ...)` record of one nominal: slot 1 the receiver (`any`), then one field per
 // slot-order method typed `(fn (any A2 ...) R E)`, the trait's effect parameters its own. The thunk's own dyn
 // parameter is written `any` here so it adds no negative occurrence: the effect variance is the trait's.
+// local
 func xaTrdynStructMeta(tlow any, binds any, nm any, ctx any) any {
 	trec := xaTrmpTrec(tlow, ctx)
 	tdisp := xaTrTraitDisp(tlow, ctx)
@@ -1232,6 +1286,7 @@ func xaTrdynStructMeta(tlow any, binds any, nm any, ctx any) any {
 }
 
 // `"fn"` kind strings, one per thunk field.
+// local
 func xaTrdynFnKinds(xs any, acc any) any {
 	if (xs == nil) {
 		return acc
@@ -1241,6 +1296,7 @@ func xaTrdynFnKinds(xs any, acc any) any {
 }
 
 // Thunk field types of the slot-order methods.
+// local
 func xaTrdynFieldTypes(order any, selft any, binds any, ctx any, acc any) any {
 	if (order == nil) {
 		return reverse(acc)
@@ -1257,6 +1313,7 @@ func xaTrdynFieldTypes(order any, selft any, binds any, ctx any, acc any) any {
 
 // Function type of one slot's thunk: the dyn value, then the method's other parameters, its result and clause,
 // all with bound associated types substituted and the effect clause under `sigma` (nil keeps variables).
+// local
 func xaTrdynMethodFty(ent any, selft any, binds any, ctx any, sigma any) any {
 	r := alTail(ent)
 	tp := alHead(xaTrmpTrecTps(xaTrmpTrec(alHead(ent), ctx)))
@@ -1266,6 +1323,7 @@ func xaTrdynMethodFty(ent any, selft any, binds any, ctx any, sigma any) any {
 }
 
 // Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
+// local
 func xaTrdynRwTy(x any, ctx any) any {
 	if (pairp(x) == nil) {
 		return x
@@ -1283,6 +1341,7 @@ func xaTrdynRwTy(x any, ctx any) any {
 }
 
 // Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
+// local
 func xaTrdynRwTyElems(xs any, ctx any, acc any) any {
 	if pairp(xs) {
 		return xaTrdynRwTyElems(alTail(xs), ctx, alCons(xaTrdynRwTy1(alHead(xs), ctx), acc))
@@ -1292,11 +1351,13 @@ func xaTrdynRwTyElems(xs any, ctx any, acc any) any {
 }
 
 // Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
+// local
 func xaTrdynRwTy1(x any, ctx any) any {
 	return xaTrdynRwTy(x, ctx)
 }
 
 // Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
+// local
 func xaTrdynRwParams(ps any, ctx any, acc any) any {
 	if (!pairp(ps)) {
 		return xaRevPrepend(acc, ps)
@@ -1308,6 +1369,7 @@ func xaTrdynRwParams(ps any, ctx any, acc any) any {
 }
 
 // Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
+// local
 func xaTrdynRwBnds(bs any, ctx any, acc any) any {
 	if (!pairp(bs)) {
 		return xaRevPrepend(acc, bs)
@@ -1326,6 +1388,7 @@ func xaTrdynRwBnds(bs any, ctx any, acc any) any {
 }
 
 // Rewrites `if-some`/`when-some` binding spec.
+// local
 func xaTrdynRwSome(spec any, ctx any) any {
 	if (!pairp(spec)) {
 		return spec
@@ -1345,6 +1408,7 @@ func xaTrdynRwSome(spec any, ctx any) any {
 }
 
 // Rewrites `[-> ret] body...` tail of `def`/`lambda`.
+// local
 func xaTrdynRwSigTail(xs any, ctx any) any {
 	if (pairp(xs) &&
 		symbolp(alHead(xs)) &&
@@ -1358,11 +1422,13 @@ func xaTrdynRwSigTail(xs any, ctx any) any {
 }
 
 // Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
+// local
 func xaTrdynRwSfields1(fs any, ctx any) any {
 	return xaTrdynRwSfields(fs, ctx, nil)
 }
 
 // Rewrites `struct`/`defstruct` or `data`-variant field specs.
+// local
 func xaTrdynRwSfields(fs any, ctx any, acc any) any {
 	if (!pairp(fs)) {
 		return xaRevPrepend(acc, fs)
@@ -1384,6 +1450,7 @@ func xaTrdynRwSfields(fs any, ctx any, acc any) any {
 }
 
 // Rewrites `data` variant specs `(V field...)`.
+// local
 func xaTrdynRwDvars(vs any, ctx any, acc any) any {
 	if (!pairp(vs)) {
 		return xaRevPrepend(acc, vs)
@@ -1395,6 +1462,7 @@ func xaTrdynRwDvars(vs any, ctx any, acc any) any {
 }
 
 // Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
+// local
 func xaTrdynRwCaseCls(cls any, ctx any, acc any) any {
 	if (!pairp(cls)) {
 		return xaRevPrepend(acc, cls)
@@ -1406,6 +1474,7 @@ func xaTrdynRwCaseCls(cls any, ctx any, acc any) any {
 }
 
 // Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
+// local
 func xaTrdynRwPat(p any, ctx any) any {
 	if (!pairp(p)) {
 		return p
@@ -1421,11 +1490,13 @@ func xaTrdynRwPat(p any, ctx any) any {
 }
 
 // Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
+// local
 func xaTrdynRwPat1(p any, ctx any) any {
 	return xaTrdynRwPat(p, ctx)
 }
 
 // Rewrites sub-pattern list elements in `'pat` mode.
+// local
 func xaTrdynRwPatElems(xs any, ctx any, acc any) any {
 	if pairp(xs) {
 		return xaTrdynRwPatElems(alTail(xs), ctx, alCons(xaTrdynRwPat1(alHead(xs), ctx), acc))
@@ -1435,6 +1506,7 @@ func xaTrdynRwPatElems(xs any, ctx any, acc any) any {
 }
 
 // Rewrites `(record ...)` pattern field items.
+// local
 func xaTrdynRwRecItems(its any, ctx any, acc any) any {
 	if (!pairp(its)) {
 		return xaRevPrepend(acc, its)
@@ -1461,6 +1533,7 @@ func xaTrdynRwRecItems(its any, ctx any, acc any) any {
 }
 
 // Rewrites `match` / `recv-match` clauses.
+// local
 func xaTrdynRwMcls(cls any, recvP any, ctx any, acc any) any {
 	if (!pairp(cls)) {
 		return xaRevPrepend(acc, cls)
@@ -1479,6 +1552,7 @@ func xaTrdynRwMcls(cls any, recvP any, ctx any, acc any) any {
 }
 
 // Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
+// local
 func xaTrdynRwImpl(es any, ctx any, acc any) any {
 	if (!pairp(es)) {
 		return xaRevPrepend(acc, es)
@@ -1567,6 +1641,7 @@ func xaTrdynRw(x any, ctx any) any {
 }
 
 // Rewrites each element of a list (never its tails as forms), keeping a dotted tail as written.
+// local
 func xaTrdynRwElems(xs any, ctx any, acc any) any {
 	if pairp(xs) {
 		return xaTrdynRwElems(alTail(xs), ctx, alCons(xaTrdynRw1(alHead(xs), ctx), acc))
@@ -1576,12 +1651,14 @@ func xaTrdynRwElems(xs any, ctx any, acc any) any {
 }
 
 // Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
+// local
 func xaTrdynRw1(x any, ctx any) any {
 	return xaTrdynRw(x, ctx)
 }
 
 // Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
 // templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+// local
 func xaTrdynRwQq(x any, depth any, ctx any) any {
 	if (pairp(x) == nil) {
 		return x
@@ -1602,6 +1679,7 @@ func xaTrdynRwQq(x any, depth any, ctx any) any {
 }
 
 // Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+// local
 func xaTrdynRwQqElems(xs any, depth any, ctx any, acc any) any {
 	if pairp(xs) {
 		return xaTrdynRwQqElems(alTail(xs), depth, ctx, alCons(xaTrdynRwQq1(alHead(xs), depth, ctx), acc))
@@ -1611,6 +1689,7 @@ func xaTrdynRwQqElems(xs any, depth any, ctx any, acc any) any {
 }
 
 // Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+// local
 func xaTrdynRwQq1(x any, depth any, ctx any) any {
 	return xaTrdynRwQq(x, depth, ctx)
 }
@@ -1650,6 +1729,7 @@ func xaTrdynPassA(forms0 any, r any) any {
 }
 
 // Lowercase names of the traits a unit declares (its `trait` forms) and seeds (sibling trait records).
+// local
 func xaTrdynTraitNames(forms any, ifm any, acc any) any {
 	if pairp(forms) {
 		f := alHead(forms)
@@ -1690,6 +1770,7 @@ func xaTrdynTraitNames(forms any, ifm any, acc any) any {
 
 // Dyn specs written in the trait records' method signatures (Pass A lowers trait forms into records before
 // the dyn rewrite, so their dyn types need the nominal structs too).
+// local
 func xaTrdynTrecSpecs(tns any, ctx any, acc any) any {
 	if (tns == nil) {
 		return acc
@@ -1704,11 +1785,13 @@ func xaTrdynTrecSpecs(tns any, ctx any, acc any) any {
 
 // Every method parameter and result type of a trait record (slot 2 holds the method records
 // `(_ name ((param . type) ...) ret ...)`).
+// local
 func xaTrdynTrecTypes(trec any) any {
 	return xaTrdynMrecTypes(func() any { if pairp(trec) { return xaNthSafe(2, trec) }; return nil }(), nil)
 }
 
 // Parameter and result types of a list of method records.
+// local
 func xaTrdynMrecTypes(recs any, acc any) any {
 	if (pairp(recs) == nil) {
 		return acc
@@ -1722,6 +1805,7 @@ func xaTrdynMrecTypes(recs any, acc any) any {
 }
 
 // Types of `(param . type)` pairs.
+// local
 func xaTrdynPtypes(ps any, acc any) any {
 	if (pairp(ps) == nil) {
 		return acc
@@ -1734,11 +1818,13 @@ func xaTrdynPtypes(ps any, acc any) any {
 }
 
 // A trait record with the dyn types of its method parameters and results rewritten to nominals.
+// local
 func xaTrdynRwTrec(trec any, ctx any) any {
 	return xaTrefPutNth(trec, 2, xaTrdynRwMrecs(nth(2, trec), ctx, nil), nil)
 }
 
 // Method records with their parameter types and result rewritten.
+// local
 func xaTrdynRwMrecs(recs any, ctx any, acc any) any {
 	if (pairp(recs) == nil) {
 		return reverse(acc)
@@ -1764,6 +1850,7 @@ func xaTrdynRwMrecs(recs any, ctx any, acc any) any {
 }
 
 // `(param . type)` pairs with each type rewritten.
+// local
 func xaTrdynRwPs(ps any, ctx any, acc any) any {
 	if (pairp(ps) == nil) {
 		return reverse(acc)
@@ -1778,6 +1865,7 @@ func xaTrdynRwPs(ps any, ctx any, acc any) any {
 
 // Rewrites the dyn types inside every listed trait record that has one, so trait method signatures compare
 // against the nominal types callers use.
+// local
 func xaTrdynRwTrecs(tns any, ctx0 any, ctx any) any {
 	if (tns == nil) {
 		return ctx
@@ -1793,6 +1881,7 @@ func xaTrdynRwTrecs(tns any, ctx0 any, ctx any) any {
 
 // Collects dyn specs written in local impls' associated-type bindings (`(:type A (dyn T))`), which Pass A lowered
 // into `ctx` before `xa-trdyn-pass-a` ran.
+// local
 func xaTrdynAbSpecs(notes any, ctx any, acc any) any {
 	if (notes == nil) {
 		return acc
@@ -1802,6 +1891,7 @@ func xaTrdynAbSpecs(notes any, ctx any, acc any) any {
 }
 
 // Collects dyn specs from one `(name . type)` associated-type binding list.
+// local
 func xaTrdynAbBindSpecs(bs any, ctx any, acc any) any {
 	if (bs == nil) {
 		return acc
@@ -1811,6 +1901,7 @@ func xaTrdynAbBindSpecs(bs any, ctx any, acc any) any {
 }
 
 // Rewrites `(dyn ...)` inside a `(name . type)` associated-type binding list.
+// local
 func xaTrdynRwAbBinds(bs any, ctx any, acc any) any {
 	if (bs == nil) {
 		return reverse(acc)
@@ -1824,6 +1915,7 @@ func xaTrdynRwAbBinds(bs any, ctx any, acc any) any {
 }
 
 // Rewrites associated-type bindings inside `pp:<trait>` parameterized impl records.
+// local
 func xaTrdynRwPpRecs(recs any, ctx any, acc any) any {
 	if (recs == nil) {
 		return reverse(acc)
@@ -1838,6 +1930,7 @@ func xaTrdynRwPpRecs(recs any, ctx any, acc any) any {
 }
 
 // Rewrites associated-type bindings inside `ab:`, `pp:`, `p:`, and ` ?mpimpls` entries of `ctx`.
+// local
 func xaTrdynRwAbAll(notes any, ctx0 any, ctx any) any {
 	if (notes == nil) {
 		return ctx
@@ -1847,6 +1940,7 @@ func xaTrdynRwAbAll(notes any, ctx0 any, ctx any) any {
 }
 
 // Worker of `xa-trdyn-rw-ab-all` updating concrete `ab:`, parameterized `pp:`/`p:`, and ` ?mpimpls` notes.
+// local
 func xaTrdynRwAbLoop(notes any, ctx0 any, ctx any, ppseen any, nacc any) any {
 	if (notes == nil) {
 		return xaAvlPut(" ?mpimpls", reverse(nacc), ctx)
@@ -1903,6 +1997,7 @@ func xaTrdynRwAbLoop(notes any, ctx0 any, ctx any, ppseen any, nacc any) any {
 }
 
 // Parsed spec `(tlow bindings)` of a dyn nominal name, recorded by Pass A under `dyn:<name>`.
+// local
 func xaTrdynNomInfo(nm any, ctx any) any {
 	h := xaAvlGet(alCat("dyn:", nm), ctx)
 	if (h == nil) {
@@ -1926,6 +2021,7 @@ func xaTrdynNoteNoms(specs any, ctx any) any {
 }
 
 // Effect sets a dyn nominal type carries (its effect arguments in normal form).
+// local
 func xaTrdynTySets(ty any) any {
 	if pairp(ty) {
 		return xaTrefNormSets(alTail(ty), nil, nil)
@@ -1935,12 +2031,14 @@ func xaTrdynTySets(ty any) any {
 }
 
 // Display of a dyn nominal type as its source spec, `(source !fs)`.
+// local
 func xaTrdynShow(ty any, ctx any) any {
 	nm := xaTrdynTyName(ty)
 	return alCat("(", alCat(xaTrTraitDisp(xaTrdynNameTrait(nm), ctx), alCat(xaTrdynShowSets(xaTrdynTySets(ty), ""), alCat(xaTrdynShowBinds(nth(1, xaTrdynNomInfo(nm, ctx)), ""), ")"))))
 }
 
 // Space-led display of `(= (A) T)` bindings.
+// local
 func xaTrdynShowBinds(bs any, acc any) any {
 	if (bs == nil) {
 		return acc
@@ -1953,6 +2051,7 @@ func xaTrdynShowBinds(bs any, acc any) any {
 }
 
 // Space-led display of a list of sets.
+// local
 func xaTrdynShowSets(sets any, acc any) any {
 	if (sets == nil) {
 		return acc
@@ -2018,6 +2117,7 @@ func xaTrdynChkPackEffs(teps any, vars any, eff any, req any, tdisp any, cshow a
 }
 
 // Associated-type equality of a pack (Section 4.4): every binding of the spec equals the impl's own.
+// local
 func xaTrdynChkPackBinds(binds any, tlow any, c any, tdisp any, cshow any, spec any, ctx any) any {
 	if (binds == nil) {
 		return true
@@ -2054,6 +2154,7 @@ func xaTrdynChkPackBinds(binds any, tlow any, c any, tdisp any, cshow any, spec 
 // Binding of an associated type at receiver `c` that no concrete `ab:` record holds directly (a parameterized
 // impl's binding, or one an object-safe supertrait's impl makes): the projection `(A c)` normalized through
 // every impl, as `(name . type)`, or nil when no impl selects it.
+// local
 func xaTrdynProjBind(aname any, c any, ctx any) any {
 	proj := []any{alSym(aname), c}
 	nt := func() any { if alTruthy(xaTratProjP(proj, ctx)) { return xaTratNormalize(proj, ctx, nil) }; return proj }()
@@ -2068,6 +2169,7 @@ func xaTrdynProjBind(aname any, c any, ctx any) any {
 // The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
 // `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
 // `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+// local
 func xaTrdynThunkName(nm any, tlow any, comp any, m any) any {
 	tail := alCat(xaTrZenc(tlow), alCat("_", alCat(xaTrZenc(comp), alCat("_", xaTrZenc(xaTrBaseName(m))))))
 	if alEqual(nm, xaTrdynNomName(tlow, nil)) {
@@ -2078,6 +2180,7 @@ func xaTrdynThunkName(nm any, tlow any, comp any, m any) any {
 }
 
 // Typed thunk parameters `((p1 A1) ...)`.
+// local
 func xaTrdynThunkPs(tys any, i any, acc any) any {
 	if (tys == nil) {
 		return reverse(acc)
@@ -2239,6 +2342,7 @@ func xaTrdynErasableP(c any, binds any, tlow any, tps any, ctx any) any {
 }
 
 // True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
+// local
 func xaTrdynFreeImplsP(tls any, head any, ctx any) any {
 	if (tls == nil) {
 		return true
@@ -2259,6 +2363,7 @@ func xaTrdynFreeImplsP(tls any, head any, ctx any) any {
 }
 
 // True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
+// local
 func xaTrdynCpsFreeP(cps any) any {
 	if (cps == nil) {
 		return true
@@ -2272,11 +2377,13 @@ func xaTrdynCpsFreeP(cps any) any {
 // The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
 // replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
 // own header parameters instead of fixing them, and its name differs from every concrete instance.
+// local
 func xaTrdynMark(c any) any {
 	return alCons(alHead(c), xaTrdynMarks(alTail(c), nil))
 }
 
 // One `__xat_any` marker per element of a list.
+// local
 func xaTrdynMarks(xs any, acc any) any {
 	if (pairp(xs) == nil) {
 		return acc
@@ -2286,11 +2393,13 @@ func xaTrdynMarks(xs any, acc any) any {
 }
 
 // Tests whether a type is the `__xat_any` marker.
+// local
 func xaTrdynMarkP(x any) any {
 	return (symbolp(x) && (!(x == nil)) && alEqual(stringDowncase(alStr(x)), "__xat_any"))
 }
 
 // The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
+// local
 func xaTrdynUnmark(c any) any {
 	if (pairp(c) && alTruthy(xaAsmProperListP(c)) && alTruthy(xaTrdynSomeMarkP(alTail(c)))) {
 		return alCons(alHead(c), xaTrdynUnmarks(alTail(c), nil))
@@ -2300,6 +2409,7 @@ func xaTrdynUnmark(c any) any {
 }
 
 // Tests whether a list holds a `__xat_any` marker.
+// local
 func xaTrdynSomeMarkP(xs any) any {
 	if (pairp(xs) == nil) {
 		return nil
@@ -2311,6 +2421,7 @@ func xaTrdynSomeMarkP(xs any) any {
 }
 
 // Each marker of a list replaced by `any`.
+// local
 func xaTrdynUnmarks(xs any, acc any) any {
 	if (pairp(xs) == nil) {
 		return reverse(acc)
@@ -2375,6 +2486,7 @@ func xaTrdynUnmarkEnv(tvs any, benv any) any {
 }
 
 // The concrete-receiver half of `xa-trdyn-rw-pack`.
+// local
 func xaTrdynRwPackC(nt any, nm any, info any, tlow any, tdisp any, e any, c any, ctx any, st any) any {
 	cshow := xaTrTyShow(xaTrdynUnmark(c))
 	spec := alSub(xaTrdynShow(nt, ctx), 1, (alLen(xaTrdynShow(nt, ctx)) - 1))
@@ -2416,6 +2528,7 @@ func xaTrdynRwPackC(nt any, nm any, info any, tlow any, tdisp any, e any, c any,
 }
 
 // Index of a method in a slot order, or -1.
+// local
 func xaTrdynSlotOf(m any, order any, i any) any {
 	if (order == nil) {
 		return -1
@@ -2443,6 +2556,7 @@ func xaTrdynRecvP(tys any) any {
 
 // The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
 // sibling's transported template still spells in source form.
+// local
 func xaTrdynNominal(x any, ctx any) any {
 	if (!(xaTrdynTyName(x) == nil)) {
 		return xaTrdynUnref(x)
@@ -2560,6 +2674,7 @@ func xaTrdynMspec(args any) any {
 }
 
 // Lowercase kind of a marker spec (`"__xa_dynm"`, ...).
+// local
 func xaTrdynMkind(spec any) any {
 	return stringDowncase(alStr(alHead(spec)))
 }
@@ -2588,6 +2703,7 @@ func xaTrdynRwMarker(hd any, args any, st any) any {
 }
 
 // Checker raw-type evaluation of a quoted type.
+// local
 func xaTrdynRaw(rawt any, state any) any {
 	return xaGtypRawEval(rawt, alVecRef(state, 7), alVecRef(state, 3), nil)
 }
@@ -2651,6 +2767,7 @@ func xaTrdynEvalPack(spec any, rhs any, env any, kstk any, state any, dyn any) a
 // A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
 // variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
 // so a marker on anything else keeps the call's own type and the ordinary checks apply.
+// local
 func xaTrdynEvalNull(spec any, rhs any, env any, kstk any, state any, dyn any) any {
 	r := xaGtypEval(rhs, env, nil, state, dyn)
 	dt := xaTrdynRaw(nth(1, spec), state)
@@ -2719,12 +2836,14 @@ func xaTrdynNullOkP(rhs any, ct any, dt any, env any, state any) any {
 }
 
 // Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
+// local
 func xaTrdynNullXctorP(nm any, tname any, st0 any) any {
 	k := xaSbGetVal(alCat(" ?xnull:", stringDowncase(nm)), st0)
 	return (numberp(k) && alEqual(xaSbGetVal(alCat("datatag:", alStr(k)), st0), alCat("struct:", tname)))
 }
 
 // Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
+// local
 func xaTrdynNullCtorP(frec any, tname any, st0 any) any {
 	b := func() any {
 		if (pairp(frec) &&
@@ -2749,6 +2868,7 @@ func xaTrdynNullCtorP(frec any, tname any, st0 any) any {
 
 // Checks a marker's receiver expression against the type the marker records, like an argument against a
 // parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
+// local
 func xaTrdynChkRecv(e any, exp any, env any, state any, dyn any) any {
 	r := xaGtypEval(e, env, nil, state, dyn)
 	ur := xaGtypUnifyOne(alHead(r), exp, alTail(r))
@@ -2778,6 +2898,7 @@ func xaTrdynCtyName(t0 any) any {
 
 // Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
 // `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
+// local
 func xaTrdynCtyFind(stk any, n any) any {
 	if ((stk == nil) || (n > 256)) {
 		return nil
@@ -2843,6 +2964,7 @@ func xaTrdynBiOpaque(hn any, argVals any, state any, dyn any) any {
 }
 
 // Opacity check of argument positions `i` up to (not including) `lim`.
+// local
 func xaTrdynOpaqueArgs(hn any, vals any, state any, dyn any, i any, lim any) any {
 	if ((pairp(vals) == nil) || (i >= lim)) {
 		return true
@@ -2853,6 +2975,7 @@ func xaTrdynOpaqueArgs(hn any, vals any, state any, dyn any, i any, lim any) any
 }
 
 // Opacity check of the key positions (even indices) of a `map` literal.
+// local
 func xaTrdynOpaqueKeys(hn any, vals any, state any, dyn any) any {
 	if (pairp(vals) == nil) {
 		return true
@@ -2922,6 +3045,7 @@ func xaTrdynStubFix(stub any, ifm any, mod any) any {
 }
 
 // Registers the metadata-only struct of each spec's nominal unless the module's type table already has it.
+// local
 func xaTrdynRegStructs(specs any, ctx any, mod any) any {
 	if (specs == nil) {
 		return mod
@@ -2952,6 +3076,7 @@ func xaTrdynPostAlias(forms any, ctx any) any {
 }
 
 // Names of the dyn metadata structs a form list already declares, as an AVL set.
+// local
 func xaTrdynDeclared(forms any, acc any) any {
 	if (pairp(forms) == nil) {
 		return acc
@@ -2982,6 +3107,7 @@ func xaTrdynCanon(x any) any {
 }
 
 // `xa-trdyn-canon` over each element of a list.
+// local
 func xaTrdynCanonElems(xs any, acc any) any {
 	if pairp(xs) {
 		return xaTrdynCanonElems(alTail(xs), alCons(xaTrdynCanon1(alHead(xs)), acc))
@@ -2991,11 +3117,13 @@ func xaTrdynCanonElems(xs any, acc any) any {
 }
 
 // Indirection keeping `xa-trdyn-canon` free of non-tail direct self-recursion.
+// local
 func xaTrdynCanon1(x any) any {
 	return xaTrdynCanon(x)
 }
 
 // Normal-form effect arguments of a dyn spec (bindings kept as written).
+// local
 func xaTrdynCanonArgs(xs any, acc any) any {
 	if (pairp(xs) == nil) {
 		return reverse(acc)

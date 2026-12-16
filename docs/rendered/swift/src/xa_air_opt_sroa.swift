@@ -41,7 +41,7 @@ func xaAirSroaDst1(_ ins: Any?) -> Any? {
 
 /// True when a field operand of AIR type `ty` can stand in for a read: a variable, or an immediate one instruction
 /// rematerializes (`h.const` for `val`, `l.add k 0` for `i64`).
-func xaAirSroaOpOkP(_ op: Any?, _ ty: Any?) -> Any? {
+private func xaAirSroaOpOkP(_ op: Any?, _ ty: Any?) -> Any? {
     let tag = (pairp(op) ? op.0 : nil)
     if tag == "var" {
         return true
@@ -57,37 +57,37 @@ func xaAirSroaOpOkP(_ op: Any?, _ ty: Any?) -> Any? {
 /// Root record of one candidate: (kind tag hdr slots elems ptr def-key del-keys). `slots` maps a tagged byte offset to
 /// `(type . operand)`, `elems` holds the pair fields `(car cdr)`, `ptr` names the raw allocation (or nil), `def-key`
 /// keys the defining instruction and `del-keys` the allocation and its initializing stores.
-func xaAirSroaMkRoot(_ kind: Any?, _ tag: Any?, _ hdr: Any?, _ slots: Any?, _ elems: Any?, _ ptr: Any?, _ defKey: Any?, _ delKeys: Any?) -> Any? {
+private func xaAirSroaMkRoot(_ kind: Any?, _ tag: Any?, _ hdr: Any?, _ slots: Any?, _ elems: Any?, _ ptr: Any?, _ defKey: Any?, _ delKeys: Any?) -> Any? {
     return [kind, tag, hdr, slots, elems, ptr, defKey, delKeys]
 }
 
 /// Kind name of a root record.
-func xaAirSroaRKind(_ r: Any?) -> Any? {
+private func xaAirSroaRKind(_ r: Any?) -> Any? {
     return nth(0, r)
 }
 
 /// Pointer tag of a root record.
-func xaAirSroaRTag(_ r: Any?) -> Any? {
+private func xaAirSroaRTag(_ r: Any?) -> Any? {
     return nth(1, r)
 }
 
 /// Header word of a root record (nil for a pair).
-func xaAirSroaRHdr(_ r: Any?) -> Any? {
+private func xaAirSroaRHdr(_ r: Any?) -> Any? {
     return nth(2, r)
 }
 
 /// Tagged-offset slot map of a root record.
-func xaAirSroaRSlots(_ r: Any?) -> Any? {
+private func xaAirSroaRSlots(_ r: Any?) -> Any? {
     return nth(3, r)
 }
 
 /// Pair fields `(car cdr)` of a root record.
-func xaAirSroaRElems(_ r: Any?) -> Any? {
+private func xaAirSroaRElems(_ r: Any?) -> Any? {
     return nth(4, r)
 }
 
 /// Header kind name of a scalar-replaceable raw allocation (raw i64/f64 struct or boxed vector), or nil.
-func xaAirSroaHdrKind(_ hdr: Any?) -> Any? {
+private func xaAirSroaHdrKind(_ hdr: Any?) -> Any? {
     let k = hdr & 255
     if k == 152 {
         return "raw-i64-struct"
@@ -103,7 +103,7 @@ func xaAirSroaHdrKind(_ hdr: Any?) -> Any? {
 /// Static result of an `h.is` / `h.check` kind test on a root ('yes, 'no, or nil when undecided), evaluated exactly as
 /// H-to-L lowers the test (`xa-air-h2l-kind-spec`): a pair has pointer tag 1, every other root pointer tag 5 and the
 /// header subtag of its kind (so `vec` also holds for a raw struct), and a fresh record is never nil or a number.
-func xaAirSroaKindTest(_ r: Any?, _ k: Any?) -> Any? {
+private func xaAirSroaKindTest(_ r: Any?, _ k: Any?) -> Any? {
     let spec = xaAirH2lKindSpec(k)
     let tag = xaAirSroaRTag(r)
     let hdr = xaAirSroaRHdr(r)
@@ -138,7 +138,7 @@ func xaAirSroaKindTest(_ r: Any?, _ k: Any?) -> Any? {
 }
 
 /// Static truth of an `h.refine` / `h.check` fact on a root: kind and pointer-tag facts are decided, any other fact is not.
-func xaAirSroaFactTest(_ r: Any?, _ f: Any?) -> Any? {
+private func xaAirSroaFactTest(_ r: Any?, _ f: Any?) -> Any? {
     if (pairp(f) && f.0 == "kind") {
         return xaAirSroaKindTest(r, nth(1, f))
     } else if (pairp(f) && f.0 == "tag") {
@@ -153,7 +153,7 @@ func xaAirSroaFactTest(_ r: Any?, _ f: Any?) -> Any? {
 }
 
 /// Adds one to `cnt[name]` for each `(var name)` of `ops` (block-reference arguments included) that `keys` holds.
-func xaAirSroaCountRefs(_ ops: Any?, _ keys: Any?, _ cnt: Any?) -> Any? {
+private func xaAirSroaCountRefs(_ ops: Any?, _ keys: Any?, _ cnt: Any?) -> Any? {
     if ops == nil {
         return cnt
     } else {
@@ -178,7 +178,7 @@ func xaAirSroaCountRefs(_ ops: Any?, _ keys: Any?, _ cnt: Any?) -> Any? {
 }
 
 /// Pass A over one block: indexes `l.alloc` results as `name -> (blk idx size hdr)`.
-func xaAirSroaScanAllocs(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ allocs: Any?) -> Any? {
+private func xaAirSroaScanAllocs(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ allocs: Any?) -> Any? {
     if i >= n {
         return allocs
     } else {
@@ -202,7 +202,7 @@ func xaAirSroaScanAllocs(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ alloc
 
 /// Pass B over one block: for every `l.alloc` pointer, records its `l.store`s `(b i type off val)` and `l.tag`s
 /// `(b i dst tag)` and counts every reference. Returns `(stores tags refs)`.
-func xaAirSroaScanPtrUses(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ allocs: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaScanPtrUses(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ allocs: Any?, _ st: Any?) -> Any? {
     if i >= n {
         return st
     } else {
@@ -241,7 +241,7 @@ func xaAirSroaScanPtrUses(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ allo
 /// Folds a raw allocation's stores into a tagged-offset slot map plus the keys to delete, or nil when a store is not an
 /// 8-byte aligned in-bounds i64/val/f64 field write between the allocation `ai` and the tag `ti` of block `ab`, writes a
 /// slot twice, or stores a value no read can rematerialize.
-func xaAirSroaStoreSlots(_ sts: Any?, _ ab: Any?, _ ai: Any?, _ ti: Any?, _ size: Any?, _ tag: Any?, _ slots: Any?, _ dels: Any?) -> Any? {
+private func xaAirSroaStoreSlots(_ sts: Any?, _ ab: Any?, _ ai: Any?, _ ti: Any?, _ size: Any?, _ tag: Any?, _ slots: Any?, _ dels: Any?) -> Any? {
     if sts == nil {
         return (slots, dels)
     } else {
@@ -276,7 +276,7 @@ func xaAirSroaStoreSlots(_ sts: Any?, _ ab: Any?, _ ai: Any?, _ ti: Any?, _ size
 
 /// Root record `(name . record)` of one tagged raw allocation, or nil when its tag, header, stores or reference count
 /// (every reference must be one of its own initializing stores or its single `l.tag`) disqualify it.
-func xaAirSroaAllocRoot(_ p: Any?, _ ainfo: Any?, _ stores: Any?, _ tags: Any?, _ refs: Any?) -> Any? {
+private func xaAirSroaAllocRoot(_ p: Any?, _ ainfo: Any?, _ stores: Any?, _ tags: Any?, _ refs: Any?) -> Any? {
     let tg = tags[p]
     let sts = stores[p]
     let nref = refs[p]
@@ -314,7 +314,7 @@ func xaAirSroaAllocRoot(_ p: Any?, _ ainfo: Any?, _ stores: Any?, _ tags: Any?, 
 }
 
 /// Element slots of an `h.vec.new` root (element k at tagged offset 11+8k), or nil when an element cannot be read back.
-func xaAirSroaVecSlots(_ args: Any?, _ k: Any?, _ slots: Any?) -> Any? {
+private func xaAirSroaVecSlots(_ args: Any?, _ k: Any?, _ slots: Any?) -> Any? {
     if args == nil {
         return slots
     } else if !((xaAirSroaOpOkP(args.0, "val")) != nil) {
@@ -329,7 +329,7 @@ func xaAirSroaVecSlots(_ args: Any?, _ k: Any?, _ slots: Any?) -> Any? {
 }
 
 /// Root record of a fresh composite value instruction (`h.vec.new` boxed vector or `h.cons` pair), or nil.
-func xaAirSroaValueRoot(_ op: Any?, _ args: Any?, _ key: Any?) -> Any? {
+private func xaAirSroaValueRoot(_ op: Any?, _ args: Any?, _ key: Any?) -> Any? {
     if (op == "h.cons" &&
         xaListLen(args) == 2 &&
         (xaAirSroaOpOkP(nth(0, args), "val")) != nil &&
@@ -350,7 +350,7 @@ func xaAirSroaValueRoot(_ op: Any?, _ args: Any?, _ key: Any?) -> Any? {
 
 /// Pass C over one block: collects composite value roots, the `h.refine` / `h.check` forwarding pairs `(dst . src)` and
 /// `h.const` integer and symbol constants. Returns `(roots names fwds)`.
-func xaAirSroaScanValues(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaScanValues(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -385,7 +385,7 @@ func xaAirSroaScanValues(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ acc: 
 }
 
 /// Adds the raw allocation roots of `ps` (allocation pointer names) to `(roots names fwds)`.
-func xaAirSroaAddAllocRoots(_ ps: Any?, _ allocs: Any?, _ st: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaAddAllocRoots(_ ps: Any?, _ allocs: Any?, _ st: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return acc
     } else {
@@ -400,7 +400,7 @@ func xaAirSroaAddAllocRoots(_ ps: Any?, _ allocs: Any?, _ st: Any?, _ acc: Any?)
 }
 
 /// Discovery pass C over all blocks: composite value roots and forwarding pairs. Returns `(roots names fwds)`.
-func xaAirSroaValuesLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaValuesLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -415,7 +415,7 @@ func xaAirSroaValuesLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: Any?) -> 
 }
 
 /// Discovery pass B over all blocks (terminators included in the reference counts). Returns `(stores tags refs)`.
-func xaAirSroaPtrLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ allocs: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaPtrLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ allocs: Any?, _ st: Any?) -> Any? {
     if b >= nb {
         return st
     } else {
@@ -428,7 +428,7 @@ func xaAirSroaPtrLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ allocs: Any?, _ s
 }
 
 /// Collects the `l.alloc` pointers of all blocks as `name -> (blk idx size hdr)`.
-func xaAirSroaAllocsLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ allocs: Any?) -> Any? {
+private func xaAirSroaAllocsLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ allocs: Any?) -> Any? {
     if b >= nb {
         return allocs
     } else {
@@ -443,7 +443,7 @@ func xaAirSroaAllocsLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ allocs: Any?) 
 }
 
 /// Runs candidate discovery over a function's blocks. Returns `(roots names fwds)`.
-func xaAirSroaDiscover(_ blocks: Any?, _ nb: Any?) -> Any? {
+private func xaAirSroaDiscover(_ blocks: Any?, _ nb: Any?) -> Any? {
     let acc = xaAirSroaValuesLoop(blocks, 0, nb, [[:], nil, nil])
     let allocs = xaAirSroaAllocsLoop(blocks, 0, nb, [:])
     if Int64(allocs.count) == 0 {
@@ -455,7 +455,7 @@ func xaAirSroaDiscover(_ blocks: Any?, _ nb: Any?) -> Any? {
 }
 
 /// Records every block-reference target of `ops` (and its argument list) into `inc` (name -> list of arg lists).
-func xaAirSroaEdges(_ ops: Any?, _ inc: Any?) -> Any? {
+private func xaAirSroaEdges(_ ops: Any?, _ inc: Any?) -> Any? {
     if ops == nil {
         return inc
     } else {
@@ -475,7 +475,7 @@ func xaAirSroaEdges(_ ops: Any?, _ inc: Any?) -> Any? {
 }
 
 /// Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing.
-func xaAirSroaInstTargets(_ insts: Any?, _ i: Any?, _ n: Any?, _ badt: Any?) -> Any? {
+private func xaAirSroaInstTargets(_ insts: Any?, _ i: Any?, _ n: Any?, _ badt: Any?) -> Any? {
     if i >= n {
         return badt
     } else {
@@ -489,7 +489,7 @@ func xaAirSroaInstTargets(_ insts: Any?, _ i: Any?, _ n: Any?, _ badt: Any?) -> 
 }
 
 /// Adds every block-reference target name of `ops` to the set `badt`.
-func xaAirSroaMarkEdgeTargets(_ ops: Any?, _ badt: Any?) -> Any? {
+private func xaAirSroaMarkEdgeTargets(_ ops: Any?, _ badt: Any?) -> Any? {
     if ops == nil {
         return badt
     } else {
@@ -525,7 +525,7 @@ func xaAirSroaCfgLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ badt
 }
 
 /// Forwards aliases through `h.refine` / `h.check` pairs. Returns `(alias . changed)`.
-func xaAirSroaAliasFwds(_ fwds: Any?, _ alias: Any?, _ chg: Any?) -> Any? {
+private func xaAirSroaAliasFwds(_ fwds: Any?, _ alias: Any?, _ chg: Any?) -> Any? {
     if fwds == nil {
         return (alias, chg)
     } else {
@@ -540,7 +540,7 @@ func xaAirSroaAliasFwds(_ fwds: Any?, _ alias: Any?, _ chg: Any?) -> Any? {
 }
 
 /// Common root of argument `j` over every incoming argument list, or nil when one is missing or not an alias of it.
-func xaAirSroaCommonRoot(_ arglists: Any?, _ j: Any?, _ alias: Any?, _ root: Any?) -> Any? {
+private func xaAirSroaCommonRoot(_ arglists: Any?, _ j: Any?, _ alias: Any?, _ root: Any?) -> Any? {
     if arglists == nil {
         return root
     } else {
@@ -556,7 +556,7 @@ func xaAirSroaCommonRoot(_ arglists: Any?, _ j: Any?, _ alias: Any?, _ root: Any
 
 /// Aliases each parameter of one block whose incoming arguments all alias one root; records it in `pmap`
 /// (name -> (block . index)). Returns `(alias pmap changed)`.
-func xaAirSroaAliasBparams(_ ps: Any?, _ j: Any?, _ bname: Any?, _ arglists: Any?, _ nps: Any?, _ alias: Any?, _ pmap: Any?, _ chg: Any?) -> Any? {
+private func xaAirSroaAliasBparams(_ ps: Any?, _ j: Any?, _ bname: Any?, _ arglists: Any?, _ nps: Any?, _ alias: Any?, _ pmap: Any?, _ chg: Any?) -> Any? {
     if ps == nil {
         return [alias, pmap, chg]
     } else {
@@ -581,7 +581,7 @@ func xaAirSroaAliasBparams(_ ps: Any?, _ j: Any?, _ bname: Any?, _ arglists: Any
 }
 
 /// True when every incoming argument list has exactly `n` entries.
-func xaAirSroaArgLensP(_ arglists: Any?, _ n: Any?) -> Any? {
+private func xaAirSroaArgLensP(_ arglists: Any?, _ n: Any?) -> Any? {
     if arglists == nil {
         return true
     } else if !(xaListLen(arglists.0) == n) {
@@ -592,7 +592,7 @@ func xaAirSroaArgLensP(_ arglists: Any?, _ n: Any?) -> Any? {
 }
 
 /// One parameter-aliasing sweep over all eligible blocks. Returns `(alias pmap changed)`.
-func xaAirSroaAliasBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ badt: Any?, _ alias: Any?, _ pmap: Any?, _ chg: Any?) -> Any? {
+private func xaAirSroaAliasBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ badt: Any?, _ alias: Any?, _ pmap: Any?, _ chg: Any?) -> Any? {
     if b >= nb {
         return [alias, pmap, chg]
     } else {
@@ -610,7 +610,7 @@ func xaAirSroaAliasBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ 
 
 /// Alias fixpoint over forwarding instructions and block parameters (bounded by `fuel` sweeps).
 /// Returns `(alias . pmap)`, `alias` mapping every alias name (roots included) to its root name.
-func xaAirSroaAliasFix(_ blocks: Any?, _ inc: Any?, _ badt: Any?, _ fwds: Any?, _ alias: Any?, _ pmap: Any?, _ fuel: Int64) -> Any? {
+private func xaAirSroaAliasFix(_ blocks: Any?, _ inc: Any?, _ badt: Any?, _ fwds: Any?, _ alias: Any?, _ pmap: Any?, _ fuel: Int64) -> Any? {
     let fr = xaAirSroaAliasFwds(fwds, alias, nil)
     let br = xaAirSroaAliasBlocks(blocks, 0, Int64(blocks.count), inc, badt, fr.0, pmap, nil)
     if (fuel > 0 && (fr.1 != nil || (nth(2, br)) != nil)) {
@@ -630,7 +630,7 @@ func xaAirSroaSeedAlias(_ names: Any?, _ alias: Any?) -> Any? {
 }
 
 /// Active root record of an operand (an alias of a root in `good`), or nil.
-func xaAirSroaOpRoot(_ op: Any?, _ ctx: Any?, _ good: Any?) -> Any? {
+private func xaAirSroaOpRoot(_ op: Any?, _ ctx: Any?, _ good: Any?) -> Any? {
     let nm = xaFfiCstrOpVar(op)
     let rn = (nm == nil ? nil : (nth(1, ctx))[nm])
     if (rn != nil && (good.index(forKey: rn) != nil)) {
@@ -641,7 +641,7 @@ func xaAirSroaOpRoot(_ op: Any?, _ ctx: Any?, _ good: Any?) -> Any? {
 }
 
 /// Known i64 integer of an operand (`imm-i` or a propagated i64 constant), or nil.
-func xaAirSroaCiOf(_ op: Any?, _ ci: Any?) -> Any? {
+private func xaAirSroaCiOf(_ op: Any?, _ ci: Any?) -> Any? {
     let k = xaAirSroaImmInt(op)
     if k != nil {
         return k
@@ -656,7 +656,7 @@ func xaAirSroaCiOf(_ op: Any?, _ ci: Any?) -> Any? {
 }
 
 /// Known val constant of an operand as `(i . k)` or `(s . name)`, or nil.
-func xaAirSroaCvOf(_ op: Any?, _ cv: Any?) -> Any? {
+private func xaAirSroaCvOf(_ op: Any?, _ cv: Any?) -> Any? {
     let tag = (pairp(op) ? op.0 : nil)
     if tag == "imm-i" {
         if xaAirSroaImmInt(op) == nil {
@@ -693,7 +693,7 @@ func xaAirSroaFoldI64(_ op: Any?, _ args: Any?, _ ci: Any?) -> Any? {
 }
 
 /// Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil.
-func xaAirSroaFoldCmp(_ op: Any?, _ args: Any?, _ ci: Any?) -> Any? {
+private func xaAirSroaFoldCmp(_ op: Any?, _ args: Any?, _ ci: Any?) -> Any? {
     let a = xaAirSroaCiOf(nth(0, args), ci)
     let b = xaAirSroaCiOf(nth(1, args), ci)
     if (a == nil || b == nil || a < 0 || b < 0) {
@@ -727,7 +727,7 @@ func xaAirSroaFoldCmp(_ op: Any?, _ args: Any?, _ ci: Any?) -> Any? {
 }
 
 /// Folds a fixnum comparison or identity test of two known val constants to 'true / 'false, or nil.
-func xaAirSroaFoldVcmp(_ op: Any?, _ args: Any?, _ cv: Any?) -> Any? {
+private func xaAirSroaFoldVcmp(_ op: Any?, _ args: Any?, _ cv: Any?) -> Any? {
     let a = xaAirSroaCvOf(nth(0, args), cv)
     let b = xaAirSroaCvOf(nth(1, args), cv)
     if (a == nil || b == nil) {
@@ -777,7 +777,7 @@ func xaAirSroaFoldVcmp(_ op: Any?, _ args: Any?, _ cv: Any?) -> Any? {
 
 /// Field operand a read of root `r` yields, or nil: `l.load` (type `ty`, tagged offset), `h.car` / `h.cdr`, or
 /// `h.vec.ref` with a known non-negative index. A header read is resolved separately.
-func xaAirSroaFieldOp(_ r: Any?, _ op: Any?, _ args: Any?, _ ci: Any?, _ cv: Any?) -> Any? {
+private func xaAirSroaFieldOp(_ r: Any?, _ op: Any?, _ args: Any?, _ ci: Any?, _ cv: Any?) -> Any? {
     if op == "l.load" {
         let ty = xaAirSroaImmType(nth(0, args))
         let off = xaAirSroaImmInt(nth(2, args))
@@ -806,7 +806,7 @@ func xaAirSroaFieldOp(_ r: Any?, _ op: Any?, _ args: Any?, _ ci: Any?, _ cv: Any
 }
 
 /// True when an `l.load` of root `r` reads its header word.
-func xaAirSroaHdrLoadP(_ r: Any?, _ args: Any?) -> Any? {
+private func xaAirSroaHdrLoadP(_ r: Any?, _ args: Any?) -> Any? {
     return (xaAirSroaRHdr(r) != nil &&
         xaListLen(args) == 3 &&
         xaAirSroaImmType(nth(0, args)) == "i64" &&
@@ -814,7 +814,7 @@ func xaAirSroaHdrLoadP(_ r: Any?, _ args: Any?) -> Any? {
 }
 
 /// Vector length of an active vector root, from its length slot, or nil.
-func xaAirSroaVecLen(_ r: Any?) -> Any? {
+private func xaAirSroaVecLen(_ r: Any?) -> Any? {
     let s = xaAirSroaRSlots(r)[3]
     if (xaAirSroaRKind(r) == "vec" && pairp(s) && s.0 == "i64") {
         return xaAirSroaImmInt(s.1)
@@ -825,7 +825,7 @@ func xaAirSroaVecLen(_ r: Any?) -> Any? {
 
 /// Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
 /// vector lengths and the comparisons over them. Returns `(ci cv cb)`.
-func xaAirSroaConstInst(_ ins: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?) -> Any? {
+private func xaAirSroaConstInst(_ ins: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     let d0 = xaAirSroaDst1(ins)
@@ -921,7 +921,7 @@ func xaAirSroaConstInst(_ ins: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?) -> A
 }
 
 /// Constant sweep over one block's instructions.
-func xaAirSroaConstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?) -> Any? {
+private func xaAirSroaConstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?) -> Any? {
     if i >= n {
         return cs
     } else {
@@ -937,7 +937,7 @@ func xaAirSroaConstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ ctx: Any?, _ goo
 }
 
 /// Constant sweeps over all blocks, repeated (bounded by `fuel`) until no new fact appears. Returns `(ci cv cb)`.
-func xaAirSroaConsts(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?, _ fuel: Int64, _ n0: Int64) -> Any? {
+private func xaAirSroaConsts(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?, _ fuel: Int64, _ n0: Int64) -> Any? {
     if b >= nb {
         let n1 = Int64((nth(0, cs)).count) + (Int64((nth(1, cs)).count) + Int64((nth(2, cs)).count))
         if (fuel > 0 && !(n1 == n0)) {
@@ -968,7 +968,7 @@ func xaAirSroaSuccNames(_ blk: Any?, _ cb: Any?) -> Any? {
 }
 
 /// Appends the instruction-level block-reference targets of `insts` to `acc`.
-func xaAirSroaInstSuccs(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaInstSuccs(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -977,7 +977,7 @@ func xaAirSroaInstSuccs(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any
 }
 
 /// Prepends the block-reference target names of `ops` to `acc`.
-func xaAirSroaEdgeNames(_ ops: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaEdgeNames(_ ops: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else {
@@ -994,7 +994,7 @@ func xaAirSroaEdgeNames(_ ops: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Worklist reachability from the entry block over decided edges. Returns the set of reachable block names.
-func xaAirSroaReach(_ work: Any?, _ blocks: Any?, _ blkidx: Any?, _ cb: Any?, _ seen: Any?) -> Any? {
+private func xaAirSroaReach(_ work: Any?, _ blocks: Any?, _ blkidx: Any?, _ cb: Any?, _ seen: Any?) -> Any? {
     if work == nil {
         return seen
     } else {
@@ -1020,7 +1020,7 @@ func xaAirSroaReach(_ work: Any?, _ blocks: Any?, _ blkidx: Any?, _ cb: Any?, _ 
 
 /// Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
 /// a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
-func xaAirSroaAliasArgs(_ args: Any?, _ j: Any?, _ ctx: Any?, _ good: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaAliasArgs(_ args: Any?, _ j: Any?, _ ctx: Any?, _ good: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return acc
     } else {
@@ -1047,7 +1047,7 @@ func xaAirSroaAliasArgs(_ args: Any?, _ j: Any?, _ ctx: Any?, _ good: Any?, _ ac
 }
 
 /// Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1.
-func xaAirSroaAliasNested(_ ops: Any?, _ ctx: Any?, _ good: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaAliasNested(_ ops: Any?, _ ctx: Any?, _ good: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else {
@@ -1079,7 +1079,7 @@ func xaAirSroaMarkBad(_ hits: Any?, _ bad: Any?) -> Any? {
 /// Rewrite action for one use of root `r` at operand `pos` of instruction `ins`, or nil when the use escapes:
 /// 'del (a decided forwarding check whose result `alias` maps to the same root `rn`), `(rep inst)` or
 /// `(val dst type operand)` for a field read.
-func xaAirSroaUseAction(_ r: Any?, _ rn: Any?, _ pos: Any?, _ ins: Any?, _ cs: Any?, _ alias: Any?) -> Any? {
+private func xaAirSroaUseAction(_ r: Any?, _ rn: Any?, _ pos: Any?, _ ins: Any?, _ cs: Any?, _ alias: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     let dsts = xaAirInstDsts(ins)
@@ -1134,7 +1134,7 @@ func xaAirSroaUseAction(_ r: Any?, _ rn: Any?, _ pos: Any?, _ ins: Any?, _ cs: A
 
 /// Classifies the instructions of one reachable block. Returns `(bad acts)`, `acts` mapping a root name to its list of
 /// `(key . action)`.
-func xaAirSroaClassifyInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?, _ bad: Any?, _ acts: Any?) -> Any? {
+private func xaAirSroaClassifyInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?, _ bad: Any?, _ acts: Any?) -> Any? {
     if i >= n {
         return [bad, acts]
     } else {
@@ -1178,7 +1178,7 @@ func xaAirSroaClassifyInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ ct
 
 /// Checks the block-reference arguments of a reachable terminator: an active alias may only flow into a parameter that
 /// aliases the same root. Returns the updated bad set.
-func xaAirSroaClassifyEdge(_ bname: Any?, _ args: Any?, _ j: Any?, _ ctx: Any?, _ good: Any?, _ bad: Any?) -> Any? {
+private func xaAirSroaClassifyEdge(_ bname: Any?, _ args: Any?, _ j: Any?, _ ctx: Any?, _ good: Any?, _ bad: Any?) -> Any? {
     if args == nil {
         return bad
     } else {
@@ -1201,7 +1201,7 @@ func xaAirSroaClassifyEdge(_ bname: Any?, _ args: Any?, _ j: Any?, _ ctx: Any?, 
 }
 
 /// True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group.
-func xaAirSroaGrpEdgeP(_ ctx: Any?, _ good: Any?, _ pn: Any?, _ rn: Any?) -> Any? {
+private func xaAirSroaGrpEdgeP(_ ctx: Any?, _ good: Any?, _ pn: Any?, _ rn: Any?) -> Any? {
     let gid = (pn == nil ? nil : (nth(6, ctx))[pn])
     return (gid != nil &&
         (good.index(forKey: pn) != nil) &&
@@ -1209,7 +1209,7 @@ func xaAirSroaGrpEdgeP(_ ctx: Any?, _ good: Any?, _ pn: Any?, _ rn: Any?) -> Any
 }
 
 /// Name of parameter `j` of block `bname`, or nil.
-func xaAirSroaParamNameAt(_ ctx: Any?, _ bname: Any?, _ j: Any?) -> Any? {
+private func xaAirSroaParamNameAt(_ ctx: Any?, _ bname: Any?, _ j: Any?) -> Any? {
     let bi = (nth(3, ctx))[bname]
     if bi == nil {
         return nil
@@ -1224,7 +1224,7 @@ func xaAirSroaParamNameAt(_ ctx: Any?, _ bname: Any?, _ j: Any?) -> Any? {
 }
 
 /// Checks all operands of a reachable terminator (decided branches folded first): a direct alias operand escapes.
-func xaAirSroaClassifyTerm(_ ops: Any?, _ ctx: Any?, _ good: Any?, _ bad: Any?) -> Any? {
+private func xaAirSroaClassifyTerm(_ ops: Any?, _ ctx: Any?, _ good: Any?, _ bad: Any?) -> Any? {
     if ops == nil {
         return bad
     } else {
@@ -1251,7 +1251,7 @@ func xaAirSroaClassifyTerm(_ ops: Any?, _ ctx: Any?, _ good: Any?, _ bad: Any?) 
 }
 
 /// Classifies every reachable block. Returns `(bad acts)`.
-func xaAirSroaClassify(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?, _ reach: Any?, _ bad: Any?, _ acts: Any?) -> Any? {
+private func xaAirSroaClassify(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ctx: Any?, _ good: Any?, _ cs: Any?, _ reach: Any?, _ bad: Any?, _ acts: Any?) -> Any? {
     if b >= nb {
         return [bad, acts]
     } else {
@@ -1269,7 +1269,7 @@ func xaAirSroaClassify(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ctx: Any?, _ goo
 }
 
 /// Removes the roots of `names` that `bad` holds from the active set. Returns `(good . removed-any)`.
-func xaAirSroaDropBad(_ names: Any?, _ bad: Any?, _ good: Any?, _ chg: Any?) -> Any? {
+private func xaAirSroaDropBad(_ names: Any?, _ bad: Any?, _ good: Any?, _ chg: Any?) -> Any? {
     if names == nil {
         return (good, chg)
     } else if ((bad.index(forKey: names.0) != nil) && (good.index(forKey: names.0) != nil)) {
@@ -1281,7 +1281,7 @@ func xaAirSroaDropBad(_ names: Any?, _ bad: Any?, _ good: Any?, _ chg: Any?) -> 
 
 /// Shrinks the active root set to a fixed point: constant facts and reachability come from the active roots only, and a
 /// root with an escaping use in a reachable block leaves the set. Returns `(good cs reach acts)`.
-func xaAirSroaSolve(_ ctx: Any?, _ good: Any?, _ fuel: Int64) -> Any? {
+private func xaAirSroaSolve(_ ctx: Any?, _ good: Any?, _ fuel: Int64) -> Any? {
     let blocks = nth(2, ctx)
     let nb = Int64(blocks.count)
     let cs = xaAirSroaConsts(blocks, 0, nb, ctx, good, [[:], [:], [:]], 6, 0)
@@ -1299,7 +1299,7 @@ func xaAirSroaSolve(_ ctx: Any?, _ good: Any?, _ fuel: Int64) -> Any? {
 
 /// Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
 /// `(good . removed-any)`.
-func xaAirSroaGrpProp(_ gids: Any?, _ gmem: Any?, _ good: Any?, _ chg: Any?) -> Any? {
+private func xaAirSroaGrpProp(_ gids: Any?, _ gmem: Any?, _ good: Any?, _ chg: Any?) -> Any? {
     if gids == nil {
         return (good, chg)
     } else {
@@ -1326,7 +1326,7 @@ func xaAirSroaAnyInP(_ xs: Any?, _ s: Any?) -> Any? {
 }
 
 /// Removes every name of `xs` from the set `s`.
-func xaAirSroaDelAll(_ xs: Any?, _ s: Any?) -> Any? {
+private func xaAirSroaDelAll(_ xs: Any?, _ s: Any?) -> Any? {
     if xs == nil {
         return s
     } else {
@@ -1336,7 +1336,7 @@ func xaAirSroaDelAll(_ xs: Any?, _ s: Any?) -> Any? {
 
 /// Builds the rewrite tables of the surviving roots: `(act subst dead drop)` with `act` (key -> action), `subst`
 /// (field read dst -> variable), `dead` (alias names) and `drop` (block name -> dropped parameter indices).
-func xaAirSroaPlan(_ names: Any?, _ ctx: Any?, _ good: Any?, _ acts: Any?, _ tbl: Any?) -> Any? {
+private func xaAirSroaPlan(_ names: Any?, _ ctx: Any?, _ good: Any?, _ acts: Any?, _ tbl: Any?) -> Any? {
     if names == nil {
         return tbl
     } else {
@@ -1353,7 +1353,7 @@ func xaAirSroaPlan(_ names: Any?, _ ctx: Any?, _ good: Any?, _ acts: Any?, _ tbl
 }
 
 /// Marks the defining, allocation and store instruction keys of a surviving root for deletion.
-func xaAirSroaPlanDels(_ keys: Any?, _ act: Any?) -> Any? {
+private func xaAirSroaPlanDels(_ keys: Any?, _ act: Any?) -> Any? {
     if keys == nil {
         return act
     } else if keys.0 == nil {
@@ -1364,7 +1364,7 @@ func xaAirSroaPlanDels(_ keys: Any?, _ act: Any?) -> Any? {
 }
 
 /// Adds one root's use actions to `act`, routing variable field reads into `subst`. Returns `(act . subst)`.
-func xaAirSroaPlanActs(_ `as`: Any?, _ act: Any?, _ subst: Any?) -> Any? {
+private func xaAirSroaPlanActs(_ `as`: Any?, _ act: Any?, _ subst: Any?) -> Any? {
     if `as` == nil {
         return (act, subst)
     } else {
@@ -1383,7 +1383,7 @@ func xaAirSroaPlanActs(_ `as`: Any?, _ act: Any?, _ subst: Any?) -> Any? {
 }
 
 /// Collects the dead alias names and dropped block parameters of the surviving roots by walking the alias names.
-func xaAirSroaPlanAliases(_ anames: Any?, _ ctx: Any?, _ good: Any?, _ dead: Any?, _ drop: Any?) -> Any? {
+private func xaAirSroaPlanAliases(_ anames: Any?, _ ctx: Any?, _ good: Any?, _ dead: Any?, _ drop: Any?) -> Any? {
     if anames == nil {
         return (dead, drop)
     } else {
@@ -1441,7 +1441,7 @@ func xaAirSroaSubstOps(_ ops: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted.
-func xaAirSroaSubstBlkRef(_ op: Any?, _ tbl: Any?) -> Any? {
+private func xaAirSroaSubstBlkRef(_ op: Any?, _ tbl: Any?) -> Any? {
     return [
         "blk-ref",
         nth(1, op),
@@ -1450,7 +1450,7 @@ func xaAirSroaSubstBlkRef(_ op: Any?, _ tbl: Any?) -> Any? {
 }
 
 /// Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted.
-func xaAirSroaDropArgs(_ args: Any?, _ j: Any?, _ dj: Any?, _ sp: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaDropArgs(_ args: Any?, _ j: Any?, _ dj: Any?, _ sp: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     let se = (args == nil ? nil : xaAirSroaAssq(j, sp))
     if args == nil {
         return reverse(acc)
@@ -1464,7 +1464,7 @@ func xaAirSroaDropArgs(_ args: Any?, _ j: Any?, _ dj: Any?, _ sp: Any?, _ tbl: A
 }
 
 /// Entry `(j . specs)` of a split list, or nil.
-func xaAirSroaAssq(_ j: Any?, _ sp: Any?) -> Any? {
+private func xaAirSroaAssq(_ j: Any?, _ sp: Any?) -> Any? {
     if sp == nil {
         return nil
     } else if sp.0.0 == j {
@@ -1475,7 +1475,7 @@ func xaAirSroaAssq(_ j: Any?, _ sp: Any?) -> Any? {
 }
 
 /// Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`.
-func xaAirSroaExpand(_ op: Any?, _ specs: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaExpand(_ op: Any?, _ specs: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     if specs == nil {
         return acc
     } else {
@@ -1496,7 +1496,7 @@ func xaAirSroaExpand(_ op: Any?, _ specs: Any?, _ tbl: Any?, _ acc: Any?) -> Any
 }
 
 /// Facts with `len-of` references renamed through `subst` and dropped when they name a dead alias or a non-variable.
-func xaAirSroaFacts(_ facts: Any?, _ subst: Any?, _ dead: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaFacts(_ facts: Any?, _ subst: Any?, _ dead: Any?, _ acc: Any?) -> Any? {
     if facts == nil {
         return reverse(acc)
     } else {
@@ -1516,7 +1516,7 @@ func xaAirSroaFacts(_ facts: Any?, _ subst: Any?, _ dead: Any?, _ acc: Any?) -> 
 }
 
 /// Materializes a non-variable field operand read into `dst` of type `ty` (`h.const` or `l.add k 0`).
-func xaAirSroaRemat(_ dst: Any?, _ ty: Any?, _ op: Any?, _ src: Any?) -> Any? {
+private func xaAirSroaRemat(_ dst: Any?, _ ty: Any?, _ op: Any?, _ src: Any?) -> Any? {
     if ty == "i64" {
         return xaAirMkInst([[dst, "i64"]], "l.add", [op, ["imm-i", 0]], nil, src, nil)
     } else {
@@ -1525,7 +1525,7 @@ func xaAirSroaRemat(_ dst: Any?, _ ty: Any?, _ op: Any?, _ src: Any?) -> Any? {
 }
 
 /// Rewrites one block's instructions under the plan. Returns the new instruction list (reversed in `acc`).
-func xaAirSroaRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return reverse(acc)
     } else {
@@ -1567,7 +1567,7 @@ func xaAirSroaRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ tbl: Any
 
 /// Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
 /// the rest renamed like instruction facts.
-func xaAirSroaRwParams(_ ps: Any?, _ j: Any?, _ dj: Any?, _ sp: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaRwParams(_ ps: Any?, _ j: Any?, _ dj: Any?, _ sp: Any?, _ tbl: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else if (xaAirLDualHasIxP(j, dj)) != nil {
@@ -1634,7 +1634,7 @@ func xaAirSroaBlkidx(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ idx: Any?) -> Any?
 
 /// One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
 /// this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
-func xaAirSroaRound(_ fn: Any?, _ tailsOk: Any?) -> Any? {
+private func xaAirSroaRound(_ fn: Any?, _ tailsOk: Any?) -> Any? {
     let r = xaAirSroaRoundCore(fn)
     if r == fn {
         return xaAirSroaVersionTry(fn, tailsOk)
@@ -1645,7 +1645,7 @@ func xaAirSroaRound(_ fn: Any?, _ tailsOk: Any?) -> Any? {
 
 /// One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
 /// the rewrite. Returns `fn` itself when no root survives.
-func xaAirSroaRoundCore(_ fn: Any?) -> Any? {
+private func xaAirSroaRoundCore(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     let disc = xaAirSroaDiscover(blocks, nb)
@@ -1683,7 +1683,7 @@ func xaAirSroaRoundCore(_ fn: Any?) -> Any? {
 }
 
 /// Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters.
-func xaAirSroaApply(_ fn: Any?, _ blocks: Any?, _ nb: Any?, _ ctx: Any?, _ af: Any?, _ gx: Any?, _ sv: Any?) -> Any? {
+private func xaAirSroaApply(_ fn: Any?, _ blocks: Any?, _ nb: Any?, _ ctx: Any?, _ af: Any?, _ gx: Any?, _ sv: Any?) -> Any? {
     let good = nth(0, sv)
     let t0 = xaAirSroaPlan(nth(5, ctx), ctx, good, nth(3, sv), [[:], [:], [:], [:]])
     let dd = xaAirSroaPlanAliases(mapKeys(af.0), ctx, good, [:], [:])
@@ -1695,7 +1695,7 @@ func xaAirSroaApply(_ fn: Any?, _ blocks: Any?, _ nb: Any?, _ ctx: Any?, _ af: A
 }
 
 /// Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`.
-func xaAirSroaPlanSplit(_ ps: Any?, _ good: Any?, _ spl: Any?) -> Any? {
+private func xaAirSroaPlanSplit(_ ps: Any?, _ good: Any?, _ spl: Any?) -> Any? {
     if ps == nil {
         return spl
     } else {
@@ -1709,7 +1709,7 @@ func xaAirSroaPlanSplit(_ ps: Any?, _ good: Any?, _ spl: Any?) -> Any? {
 }
 
 /// Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`.
-func xaAirSroaSpecParams(_ specs: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaSpecParams(_ specs: Any?, _ acc: Any?) -> Any? {
     if specs == nil {
         return acc
     } else {
@@ -1718,7 +1718,7 @@ func xaAirSroaSpecParams(_ specs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`.
-func xaAirSroaCvInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ cvm: Any?) -> Any? {
+private func xaAirSroaCvInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ cvm: Any?) -> Any? {
     if i >= n {
         return cvm
     } else {
@@ -1745,7 +1745,7 @@ func xaAirSroaCvScan(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cvm: Any?) -> Any?
 }
 
 /// Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil.
-func xaAirSroaOpConst(_ op: Any?, _ cvm: Any?) -> Any? {
+private func xaAirSroaOpConst(_ op: Any?, _ cvm: Any?) -> Any? {
     let tag = (pairp(op) ? op.0 : nil)
     if tag == "var" {
         return cvm[nth(1, op)]
@@ -1793,7 +1793,7 @@ func xaAirSroaDefnames(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ s: Any?) -> Any?
 }
 
 /// Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`.
-func xaAirSroaIncEdges(_ ops: Any?, _ b: Any?, _ inc: Any?) -> Any? {
+private func xaAirSroaIncEdges(_ ops: Any?, _ b: Any?, _ inc: Any?) -> Any? {
     if ops == nil {
         return inc
     } else {
@@ -1825,7 +1825,7 @@ func xaAirSroaIncSrc(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?) -> Any?
 }
 
 /// True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments.
-func xaAirSroaSrcLensP(_ es: Any?, _ n: Any?) -> Any? {
+private func xaAirSroaSrcLensP(_ es: Any?, _ n: Any?) -> Any? {
     if es == nil {
         return true
     } else if !(xaListLen(es.0.1) == n) {
@@ -1836,7 +1836,7 @@ func xaAirSroaSrcLensP(_ es: Any?, _ n: Any?) -> Any? {
 }
 
 /// Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)).
-func xaAirSroaGcParams(_ ps: Any?, _ j: Any?, _ bname: Any?, _ alias: Any?, _ cand: Any?) -> Any? {
+private func xaAirSroaGcParams(_ ps: Any?, _ j: Any?, _ bname: Any?, _ alias: Any?, _ cand: Any?) -> Any? {
     if ps == nil {
         return cand
     } else {
@@ -1852,7 +1852,7 @@ func xaAirSroaGcParams(_ ps: Any?, _ j: Any?, _ bname: Any?, _ alias: Any?, _ ca
 }
 
 /// Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges.
-func xaAirSroaGcBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ badt: Any?, _ alias: Any?, _ cand: Any?) -> Any? {
+private func xaAirSroaGcBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ badt: Any?, _ alias: Any?, _ cand: Any?) -> Any? {
     if b >= nb {
         return cand
     } else {
@@ -1883,7 +1883,7 @@ func xaAirSroaGcBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ bad
 
 /// Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
 /// variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
-func xaAirSroaArgClass(_ op: Any?, _ src: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ extOk: Any?) -> Any? {
+private func xaAirSroaArgClass(_ op: Any?, _ src: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ extOk: Any?) -> Any? {
     let nm = xaFfiCstrOpVar(op)
     if nm == nil {
         return nil
@@ -1899,7 +1899,7 @@ func xaAirSroaArgClass(_ op: Any?, _ src: Any?, _ alias: Any?, _ roots: Any?, _ 
 }
 
 /// True when argument `j` of every incoming edge of `es` classifies.
-func xaAirSroaGcArgsOk(_ es: Any?, _ j: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ extOk: Any?) -> Any? {
+private func xaAirSroaGcArgsOk(_ es: Any?, _ j: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ extOk: Any?) -> Any? {
     if es == nil {
         return true
     } else if (xaAirSroaArgClass(nth(j, es.0.1), es.0.0, alias, roots, cand, extOk)) == nil {
@@ -1910,7 +1910,7 @@ func xaAirSroaGcArgsOk(_ es: Any?, _ j: Any?, _ alias: Any?, _ roots: Any?, _ ca
 }
 
 /// One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed).
-func xaAirSroaGcSweep(_ names: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ extOk: Any?, _ chg: Any?) -> Any? {
+private func xaAirSroaGcSweep(_ names: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ extOk: Any?, _ chg: Any?) -> Any? {
     if names == nil {
         return (cand, chg)
     } else {
@@ -1924,7 +1924,7 @@ func xaAirSroaGcSweep(_ names: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, 
 }
 
 /// Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first.
-func xaAirSroaGcFix(_ names: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ extOk: Any?, _ fuel: Int64) -> Any? {
+private func xaAirSroaGcFix(_ names: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ extOk: Any?, _ fuel: Int64) -> Any? {
     let r = xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, nil)
     if !(r.1 != nil) {
         return r.0
@@ -1936,7 +1936,7 @@ func xaAirSroaGcFix(_ names: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ 
 }
 
 /// Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`.
-func xaAirSroaGcPairsEs(_ es: Any?, _ j: Any?, _ p: Any?, _ cand: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaGcPairsEs(_ es: Any?, _ j: Any?, _ p: Any?, _ cand: Any?, _ acc: Any?) -> Any? {
     if es == nil {
         return acc
     } else {
@@ -1952,7 +1952,7 @@ func xaAirSroaGcPairsEs(_ es: Any?, _ j: Any?, _ p: Any?, _ cand: Any?, _ acc: A
 }
 
 /// Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`.
-func xaAirSroaGcPairs(_ names: Any?, _ inc: Any?, _ cand: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaGcPairs(_ names: Any?, _ inc: Any?, _ cand: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return acc
     } else {
@@ -1976,7 +1976,7 @@ func xaAirSroaLabInit(_ names: Any?, _ k: Int64, _ lab: Any?) -> Any? {
 }
 
 /// One label sweep: both ends of each pair take the smaller label. Returns (lab . changed).
-func xaAirSroaLabSweep(_ pairs: Any?, _ lab: Any?, _ chg: Any?) -> Any? {
+private func xaAirSroaLabSweep(_ pairs: Any?, _ lab: Any?, _ chg: Any?) -> Any? {
     if pairs == nil {
         return (lab, chg)
     } else {
@@ -1995,7 +1995,7 @@ func xaAirSroaLabSweep(_ pairs: Any?, _ lab: Any?, _ chg: Any?) -> Any? {
 }
 
 /// Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups).
-func xaAirSroaLabFix(_ pairs: Any?, _ lab: Any?, _ fuel: Int64) -> Any? {
+private func xaAirSroaLabFix(_ pairs: Any?, _ lab: Any?, _ fuel: Int64) -> Any? {
     let r = xaAirSroaLabSweep(pairs, lab, nil)
     if (r.1 != nil && fuel > 0) {
         return xaAirSroaLabFix(pairs, r.0, fuel - 1)
@@ -2005,7 +2005,7 @@ func xaAirSroaLabFix(_ pairs: Any?, _ lab: Any?, _ fuel: Int64) -> Any? {
 }
 
 /// Surviving candidates grouped by label: label -> list of names.
-func xaAirSroaLabGroups(_ names: Any?, _ lab: Any?, _ cand: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaLabGroups(_ names: Any?, _ lab: Any?, _ cand: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return acc
     } else if !(cand.index(forKey: names.0) != nil) {
@@ -2017,7 +2017,7 @@ func xaAirSroaLabGroups(_ names: Any?, _ lab: Any?, _ cand: Any?, _ acc: Any?) -
 }
 
 /// Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext).
-func xaAirSroaGfEs(_ es: Any?, _ j: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ fs: Any?, _ ext: Any?) -> Any? {
+private func xaAirSroaGfEs(_ es: Any?, _ j: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ fs: Any?, _ ext: Any?) -> Any? {
     if es == nil {
         return (fs, ext)
     } else {
@@ -2036,7 +2036,7 @@ func xaAirSroaGfEs(_ es: Any?, _ j: Any?, _ alias: Any?, _ roots: Any?, _ cand: 
 }
 
 /// Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext).
-func xaAirSroaGf(_ ps: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaGf(_ ps: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return acc
     } else {
@@ -2053,7 +2053,7 @@ func xaAirSroaGf(_ ps: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: 
 }
 
 /// True when every slot of `keys` has the same type in slot maps `a` and `b`.
-func xaAirSroaSlotsMatch(_ keys: Any?, _ a: Any?, _ b: Any?) -> Any? {
+private func xaAirSroaSlotsMatch(_ keys: Any?, _ a: Any?, _ b: Any?) -> Any? {
     if keys == nil {
         return true
     } else if !((b.index(forKey: keys.0) != nil) && a[keys.0].0 == b[keys.0].0) {
@@ -2064,7 +2064,7 @@ func xaAirSroaSlotsMatch(_ keys: Any?, _ a: Any?, _ b: Any?) -> Any? {
 }
 
 /// True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`.
-func xaAirSroaShapesOk(_ fs: Any?, _ roots: Any?, _ r0: Any?) -> Any? {
+private func xaAirSroaShapesOk(_ fs: Any?, _ roots: Any?, _ r0: Any?) -> Any? {
     if fs == nil {
         return true
     } else {
@@ -2079,7 +2079,7 @@ func xaAirSroaShapesOk(_ fs: Any?, _ roots: Any?, _ r0: Any?) -> Any? {
 }
 
 /// Constant of slot `k` agreed on by every feeding root of `fs`, or nil.
-func xaAirSroaSlotConst(_ fs: Any?, _ roots: Any?, _ k: Any?, _ cvm: Any?, _ c: Any?) -> Any? {
+private func xaAirSroaSlotConst(_ fs: Any?, _ roots: Any?, _ k: Any?, _ cvm: Any?, _ c: Any?) -> Any? {
     if fs == nil {
         return c
     } else {
@@ -2094,7 +2094,7 @@ func xaAirSroaSlotConst(_ fs: Any?, _ roots: Any?, _ k: Any?, _ cvm: Any?, _ c: 
 
 /// Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
 /// the varying `(slot . type)` in slot order.
-func xaAirSroaSlotSplit(_ keys: Any?, _ r0: Any?, _ fs: Any?, _ roots: Any?, _ cvm: Any?, _ consts: Any?, _ fields: Any?) -> Any? {
+private func xaAirSroaSlotSplit(_ keys: Any?, _ r0: Any?, _ fs: Any?, _ roots: Any?, _ cvm: Any?, _ consts: Any?, _ fields: Any?) -> Any? {
     if keys == nil {
         return (consts, reverse(fields))
     } else {
@@ -2118,14 +2118,14 @@ func xaAirSroaSlotSplit(_ keys: Any?, _ r0: Any?, _ fs: Any?, _ roots: Any?, _ c
 }
 
 /// True when block `bname` lies on a CFG cycle (it is reachable from one of its successors).
-func xaAirSroaOnCycleP(_ bname: Any?, _ blocks: Any?, _ blkidx: Any?) -> Any? {
+private func xaAirSroaOnCycleP(_ bname: Any?, _ blocks: Any?, _ blkidx: Any?) -> Any? {
     let bi = blkidx[bname]
     return (bi != nil &&
         ((xaAirSroaReach(xaAirSroaSuccNames(blocks[Int(bi)], [:]), blocks, blkidx, [:], [:])).index(forKey: bname) != nil))
 }
 
 /// True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried).
-func xaAirSroaLoopGrpP(_ ps: Any?, _ cand: Any?, _ blocks: Any?, _ blkidx: Any?) -> Any? {
+private func xaAirSroaLoopGrpP(_ ps: Any?, _ cand: Any?, _ blocks: Any?, _ blkidx: Any?) -> Any? {
     if ps == nil {
         return nil
     } else if (xaAirSroaOnCycleP(cand[ps.0].0, blocks, blkidx)) != nil {
@@ -2138,7 +2138,7 @@ func xaAirSroaLoopGrpP(_ ps: Any?, _ cand: Any?, _ blocks: Any?, _ blkidx: Any?)
 /// One phi group `(ps fs fields consts r0 ext)` from a component `ps`, or nil without a uniformly shaped feeding root,
 /// or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
 /// shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
-func xaAirSroaMkGroup(_ ps: Any?, _ bx: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ cvm: Any?, _ extOk: Any?) -> Any? {
+private func xaAirSroaMkGroup(_ ps: Any?, _ bx: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ cvm: Any?, _ extOk: Any?) -> Any? {
     let fe = xaAirSroaGf(ps, inc, alias, roots, cand, ([:], nil))
     let fs = mapKeys(fe.0)
     let r0 = (fs == nil ? nil : roots[fs.0])
@@ -2158,7 +2158,7 @@ func xaAirSroaMkGroup(_ ps: Any?, _ bx: Any?, _ inc: Any?, _ alias: Any?, _ root
 }
 
 /// Builds the groups of every component label of `labs`.
-func xaAirSroaMkGroups(_ labs: Any?, _ gm: Any?, _ bx: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ cvm: Any?, _ extOk: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaMkGroups(_ labs: Any?, _ gm: Any?, _ bx: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ cvm: Any?, _ extOk: Any?, _ acc: Any?) -> Any? {
     if labs == nil {
         return acc
     } else {
@@ -2180,7 +2180,7 @@ func xaAirSroaMkGroups(_ labs: Any?, _ gm: Any?, _ bx: Any?, _ inc: Any?, _ alia
 
 /// Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
 /// (greatest fixed point), split into connected components. Returns `(cand . groups)`.
-func xaAirSroaGroups(_ blocks: Any?, _ nb: Any?, _ inc: Any?, _ badt: Any?, _ alias: Any?, _ roots: Any?, _ cvm: Any?, _ extOk: Any?) -> Any? {
+private func xaAirSroaGroups(_ blocks: Any?, _ nb: Any?, _ inc: Any?, _ badt: Any?, _ alias: Any?, _ roots: Any?, _ cvm: Any?, _ extOk: Any?) -> Any? {
     let cand0 = xaAirSroaGcBlocks(blocks, 0, nb, inc, badt, alias, [:])
     let names = mapKeys(cand0)
     let n = xaListLen(names) + 1
@@ -2207,7 +2207,7 @@ func xaAirSroaGroups(_ blocks: Any?, _ nb: Any?, _ inc: Any?, _ badt: Any?, _ al
 }
 
 /// Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken).
-func xaAirSroaFnames(_ fields: Any?, _ p: Any?, _ vt: Any?, _ taken: Any?, _ k: Int64, _ acc: Any?) -> Any? {
+private func xaAirSroaFnames(_ fields: Any?, _ p: Any?, _ vt: Any?, _ taken: Any?, _ k: Int64, _ acc: Any?) -> Any? {
     if fields == nil {
         return (reverse(acc), taken)
     } else {
@@ -2224,7 +2224,7 @@ func xaAirSroaFnames(_ fields: Any?, _ p: Any?, _ vt: Any?, _ taken: Any?, _ k: 
 }
 
 /// Slot map of a group parameter's root record: the constants plus one field variable per spec.
-func xaAirSroaSpecSlots(_ specs: Any?, _ slots: Any?) -> Any? {
+private func xaAirSroaSpecSlots(_ specs: Any?, _ slots: Any?) -> Any? {
     if specs == nil {
         return slots
     } else {
@@ -2236,7 +2236,7 @@ func xaAirSroaSpecSlots(_ specs: Any?, _ slots: Any?) -> Any? {
 }
 
 /// Root record of a group parameter: the group shape read through its field variables (no defining instruction).
-func xaAirSroaPseudoRoot(_ r0: Any?, _ consts: Any?, _ specs: Any?) -> Any? {
+private func xaAirSroaPseudoRoot(_ r0: Any?, _ consts: Any?, _ specs: Any?) -> Any? {
     if xaAirSroaRKind(r0) == "pair" {
         return xaAirSroaMkRoot(
             "pair",
@@ -2263,7 +2263,7 @@ func xaAirSroaPseudoRoot(_ r0: Any?, _ consts: Any?, _ specs: Any?) -> Any? {
 }
 
 /// Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`.
-func xaAirSroaGxParams(_ ps: Any?, _ g: Any?, _ gid: Any?, _ cand: Any?, _ vt: Any?, _ gx: Any?) -> Any? {
+private func xaAirSroaGxParams(_ ps: Any?, _ g: Any?, _ gid: Any?, _ cand: Any?, _ vt: Any?, _ gx: Any?) -> Any? {
     if ps == nil {
         return gx
     } else {
@@ -2299,7 +2299,7 @@ func xaAirSroaGxFeed(_ fs: Any?, _ gid: Any?, _ gfeed: Any?) -> Any? {
 }
 
 /// Adds every group of `gs` to the extension.
-func xaAirSroaGxLoop(_ gs: Any?, _ gid: Int64, _ cand: Any?, _ vt: Any?, _ gx: Any?) -> Any? {
+private func xaAirSroaGxLoop(_ gs: Any?, _ gid: Int64, _ cand: Any?, _ vt: Any?, _ gx: Any?) -> Any? {
     if gs == nil {
         return gx
     } else {
@@ -2325,7 +2325,7 @@ func xaAirSroaGxLoop(_ gs: Any?, _ gid: Int64, _ cand: Any?, _ vt: Any?, _ gx: A
 
 /// Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
 /// become roots of their own read through fresh field variables.
-func xaAirSroaGx(_ blocks: Any?, _ nb: Any?, _ cfg: Any?, _ alias: Any?, _ disc: Any?) -> Any? {
+private func xaAirSroaGx(_ blocks: Any?, _ nb: Any?, _ cfg: Any?, _ alias: Any?, _ disc: Any?) -> Any? {
     let gr = xaAirSroaGroups(
         blocks,
         nb,
@@ -2345,7 +2345,7 @@ func xaAirSroaGx(_ blocks: Any?, _ nb: Any?, _ cfg: Any?, _ alias: Any?, _ disc:
 }
 
 /// Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not).
-func xaAirSroaEntrySplit(_ fn: Any?) -> Any? {
+private func xaAirSroaEntrySplit(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     let inc = (xaAirSroaCfgLoop(blocks, 0, nb, [:], [:])).0
@@ -2367,7 +2367,7 @@ func xaAirSroaEntrySplit(_ fn: Any?) -> Any? {
 }
 
 /// Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group).
-func xaAirSroaVpMap(_ gs: Any?, _ cand: Any?, _ vp: Any?) -> Any? {
+private func xaAirSroaVpMap(_ gs: Any?, _ cand: Any?, _ vp: Any?) -> Any? {
     if gs == nil {
         return vp
     } else {
@@ -2380,7 +2380,7 @@ func xaAirSroaVpMap(_ gs: Any?, _ cand: Any?, _ vp: Any?) -> Any? {
 }
 
 /// Adds each parameter of group `g` to the versioning map.
-func xaAirSroaVpParams(_ ps: Any?, _ g: Any?, _ cand: Any?, _ vp: Any?) -> Any? {
+private func xaAirSroaVpParams(_ ps: Any?, _ g: Any?, _ cand: Any?, _ vp: Any?) -> Any? {
     if ps == nil {
         return vp
     } else {
@@ -2398,7 +2398,7 @@ func xaAirSroaVpParams(_ ps: Any?, _ g: Any?, _ cand: Any?, _ vp: Any?) -> Any? 
 /// Versioning plan `(vp alias roots tails)` of a function, or nil when no group needs a guard or the function has
 /// handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
 /// tail of an earlier version guard (`tails`: block index -> failure edge).
-func xaAirSroaVplan(_ fn: Any?, _ tailsOk: Any?) -> Any? {
+private func xaAirSroaVplan(_ fn: Any?, _ tailsOk: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     let disc = xaAirSroaDiscover(blocks, nb)
@@ -2437,7 +2437,7 @@ func xaAirSroaVplan(_ fn: Any?, _ tailsOk: Any?) -> Any? {
 }
 
 /// True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain.
-func xaAirSroaVgPureP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any? {
+private func xaAirSroaVgPureP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any? {
     if i >= n {
         return true
     } else {
@@ -2462,7 +2462,7 @@ func xaAirSroaVgPureP(_ insts: Any?, _ i: Int64, _ n: Int64) -> Any? {
 
 /// Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
 /// guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
-func xaAirSroaVgTail(_ blocks: Any?, _ b: Any?, _ inc: Any?) -> Any? {
+private func xaAirSroaVgTail(_ blocks: Any?, _ b: Any?, _ inc: Any?) -> Any? {
     let blk = blocks[Int(b)]
     let bn = xaAirBlkName(blk)
     let es = inc[bn]
@@ -2487,7 +2487,7 @@ func xaAirSroaVgTail(_ blocks: Any?, _ b: Any?, _ inc: Any?) -> Any? {
 }
 
 /// Version guard tails of blocks `b`..: block index -> failure edge.
-func xaAirSroaVgTails(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaVgTails(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -2504,7 +2504,7 @@ func xaAirSroaVgTails(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ inc: Any?, _ acc:
 
 /// Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
 /// value also feeds, kept only when SROA then replaces every guard-built copy.
-func xaAirSroaVersionTry(_ fn: Any?, _ tailsOk: Any?) -> Any? {
+private func xaAirSroaVersionTry(_ fn: Any?, _ tailsOk: Any?) -> Any? {
     let d = xaAirSroaDiscover(xaAirFnBlocks(fn), Int64(xaAirFnBlocks(fn).count))
     if (nth(1, d)) == nil {
         return fn
@@ -2539,7 +2539,7 @@ func xaAirSroaVersionTry(_ fn: Any?, _ tailsOk: Any?) -> Any? {
 }
 
 /// Names an instruction list defines, pushed onto `acc`.
-func xaAirSroaInstsDefs(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaInstsDefs(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -2548,7 +2548,7 @@ func xaAirSroaInstsDefs(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any
 }
 
 /// Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken).
-func xaAirSroaClNames(_ ns: Any?, _ vt: Any?, _ vm: Any?, _ taken: Any?) -> Any? {
+private func xaAirSroaClNames(_ ns: Any?, _ vt: Any?, _ vm: Any?, _ taken: Any?) -> Any? {
     if ns == nil {
         return (vm, taken)
     } else {
@@ -2563,7 +2563,7 @@ func xaAirSroaClNames(_ ns: Any?, _ vt: Any?, _ vm: Any?, _ taken: Any?) -> Any?
 }
 
 /// Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken).
-func xaAirSroaClMaps(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vt: Any?, _ bi: Any?, _ vm: Any?, _ bm: Any?, _ taken: Any?) -> Any? {
+private func xaAirSroaClMaps(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vt: Any?, _ bi: Any?, _ vm: Any?, _ bm: Any?, _ taken: Any?) -> Any? {
     if b >= nb {
         return [vm, bm, bi, taken]
     } else {
@@ -2590,7 +2590,7 @@ func xaAirSroaClMaps(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vt: Any?, _ bi: An
 }
 
 /// Variable operands renamed through `vm`.
-func xaAirSroaClVars(_ ops: Any?, _ vm: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaClVars(_ ops: Any?, _ vm: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return reverse(acc)
     } else {
@@ -2600,13 +2600,13 @@ func xaAirSroaClVars(_ ops: Any?, _ vm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Block reference retargeted through `bm` with renamed arguments.
-func xaAirSroaClRef(_ op: Any?, _ vm: Any?, _ bm: Any?) -> Any? {
+private func xaAirSroaClRef(_ op: Any?, _ vm: Any?, _ bm: Any?) -> Any? {
     let n = bm[nth(1, op)]
     return ["blk-ref", (n == nil ? nth(1, op) : n), xaAirSroaClVars(nth(2, op), vm, nil)]
 }
 
 /// Operands renamed through the clone maps (block references and switch arms included).
-func xaAirSroaClOps(_ ops: Any?, _ vm: Any?, _ bm: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaClOps(_ ops: Any?, _ vm: Any?, _ bm: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return reverse(acc)
     } else {
@@ -2632,7 +2632,7 @@ func xaAirSroaClOps(_ ops: Any?, _ vm: Any?, _ bm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept.
-func xaAirSroaClDsts(_ ds: Any?, _ vm: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaClDsts(_ ds: Any?, _ vm: Any?, _ acc: Any?) -> Any? {
     if ds == nil {
         return reverse(acc)
     } else {
@@ -2644,7 +2644,7 @@ func xaAirSroaClDsts(_ ds: Any?, _ vm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Renamed copy of an instruction vector.
-func xaAirSroaClInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ vm: Any?, _ bm: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaClInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ vm: Any?, _ bm: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -2668,7 +2668,7 @@ func xaAirSroaClInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ vm: Any?, _ bm: Any
 }
 
 /// Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs).
-func xaAirSroaClBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vm: Any?, _ bm: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaClBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vm: Any?, _ bm: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return reverse(acc)
     } else {
@@ -2699,7 +2699,7 @@ func xaAirSroaClBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vm: Any?, _ bm: 
 }
 
 /// Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`.
-func xaAirSroaVgFresh(_ base: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgFresh(_ base: Any?, _ st: Any?) -> Any? {
     let nm = xaAirOptLicmFresh(base, "", nth(3, st), nth(0, st), nth(1, st))
     return (nm, [
         nth(0, st),
@@ -2714,7 +2714,7 @@ func xaAirSroaVgFresh(_ base: Any?, _ st: Any?) -> Any? {
 }
 
 /// Fresh guard block name; returns (name . st).
-func xaAirSroaVgFreshBlk(_ st: Any?) -> Any? {
+private func xaAirSroaVgFreshBlk(_ st: Any?) -> Any? {
     let nm = xaAirOptLicmFreshBlk("sroa_vg", nth(3, st), nth(2, st))
     return (nm, [
         nth(0, st),
@@ -2729,7 +2729,7 @@ func xaAirSroaVgFreshBlk(_ st: Any?) -> Any? {
 }
 
 /// Appends an instruction to the current guard block.
-func xaAirSroaVgEmit(_ ins: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgEmit(_ ins: Any?, _ st: Any?) -> Any? {
     return [
         nth(0, st),
         nth(1, st),
@@ -2743,25 +2743,25 @@ func xaAirSroaVgEmit(_ ins: Any?, _ st: Any?) -> Any? {
 }
 
 /// Emits `(= (<fresh> ty) (op args...))`; returns (var . st).
-func xaAirSroaVgDef(_ base: Any?, _ ty: Any?, _ op: Any?, _ args: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgDef(_ base: Any?, _ ty: Any?, _ op: Any?, _ args: Any?, _ st: Any?) -> Any? {
     let nr = xaAirSroaVgFresh(base, st)
     return (["var", nr.0], xaAirSroaVgEmit(xaAirMkInst([[nr.0, ty]], op, args, nil, nil, nil), nr.1))
 }
 
 /// Ends the current guard block with `term` and opens block `next` (nil for none).
-func xaAirSroaVgClose(_ term: Any?, _ next: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgClose(_ term: Any?, _ next: Any?, _ st: Any?) -> Any? {
     let blk = xaAirMkBlk(-1, nth(6, st), nil, xaAirListToVec(reverse(nth(7, st))), term, nil)
     return [nth(0, st), nth(1, st), nth(2, st), nth(3, st), (blk, nth(4, st)), nth(5, st), next, nil]
 }
 
 /// Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`.
-func xaAirSroaVgBr(_ cnd: Any?, _ fail: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgBr(_ cnd: Any?, _ fail: Any?, _ st: Any?) -> Any? {
     let nr = xaAirSroaVgFreshBlk(st)
     return xaAirSroaVgClose(xaAirMkTerm("br", [cnd, ["blk-ref", nr.0, nil], fail], nil, nil), nr.0, nr.1)
 }
 
 /// Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`.
-func xaAirSroaVgConsts(_ keys: Any?, _ consts: Any?, _ ur: Any?, _ fail: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgConsts(_ keys: Any?, _ consts: Any?, _ ur: Any?, _ fail: Any?, _ st: Any?) -> Any? {
     if keys == nil {
         return st
     } else {
@@ -2781,7 +2781,7 @@ func xaAirSroaVgConsts(_ keys: Any?, _ consts: Any?, _ ur: Any?, _ fail: Any?, _
 }
 
 /// Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st).
-func xaAirSroaVgLoads(_ fields: Any?, _ ur: Any?, _ st: Any?, _ vals: Any?) -> Any? {
+private func xaAirSroaVgLoads(_ fields: Any?, _ ur: Any?, _ st: Any?, _ vals: Any?) -> Any? {
     if fields == nil {
         return (vals, st)
     } else {
@@ -2793,7 +2793,7 @@ func xaAirSroaVgLoads(_ fields: Any?, _ ur: Any?, _ st: Any?, _ vals: Any?) -> A
 }
 
 /// Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate.
-func xaAirSroaVgSlotOp(_ k: Any?, _ vals: Any?, _ consts: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgSlotOp(_ k: Any?, _ vals: Any?, _ consts: Any?, _ st: Any?) -> Any? {
     let v = vals[k]
     let c = consts[k]
     if v != nil {
@@ -2807,7 +2807,7 @@ func xaAirSroaVgSlotOp(_ k: Any?, _ vals: Any?, _ consts: Any?, _ st: Any?) -> A
 }
 
 /// Emits the initializing stores of a raw copy `p` for the slots `keys`.
-func xaAirSroaVgStores(_ keys: Any?, _ p: Any?, _ vals: Any?, _ consts: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgStores(_ keys: Any?, _ p: Any?, _ vals: Any?, _ consts: Any?, _ st: Any?) -> Any? {
     if keys == nil {
         return st
     } else {
@@ -2833,7 +2833,7 @@ func xaAirSroaVgStores(_ keys: Any?, _ p: Any?, _ vals: Any?, _ consts: Any?, _ 
 }
 
 /// Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st).
-func xaAirSroaVgVec(_ n: Any?, _ k: Any?, _ vals: Any?, _ consts: Any?, _ st: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaVgVec(_ n: Any?, _ k: Any?, _ vals: Any?, _ consts: Any?, _ st: Any?, _ acc: Any?) -> Any? {
     if k >= n {
         return xaAirSroaVgDef("sroa_vr", "val", "h.vec.new", reverse(acc), st)
     } else {
@@ -2843,7 +2843,7 @@ func xaAirSroaVgVec(_ n: Any?, _ k: Any?, _ vals: Any?, _ consts: Any?, _ st: An
 }
 
 /// Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st).
-func xaAirSroaVgBuild(_ ur: Any?, _ g: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgBuild(_ ur: Any?, _ g: Any?, _ st: Any?) -> Any? {
     let r0 = nth(4, g)
     let ld = xaAirSroaVgLoads(nth(2, g), ur, st, [:])
     if (nth(5, r0)) == nil {
@@ -2858,7 +2858,7 @@ func xaAirSroaVgBuild(_ ur: Any?, _ g: Any?, _ st: Any?) -> Any? {
 
 /// Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
 /// loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
-func xaAirSroaVgExt(_ u: Any?, _ g: Any?, _ fail: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVgExt(_ u: Any?, _ g: Any?, _ fail: Any?, _ st: Any?) -> Any? {
     let r0 = nth(4, g)
     let k = xaAirSroaRKind(r0)
     let c1 = xaAirSroaVgDef("sroa_vk", "b1", "h.is", [["imm-kind", k], u], st)
@@ -2888,7 +2888,7 @@ func xaAirSroaVgExt(_ u: Any?, _ g: Any?, _ fail: Any?, _ st: Any?) -> Any? {
 }
 
 /// Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root.
-func xaAirSroaVeExts(_ args: Any?, _ j: Int64, _ gm: Any?, _ vx: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaVeExts(_ args: Any?, _ j: Int64, _ gm: Any?, _ vx: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -2903,7 +2903,7 @@ func xaAirSroaVeExts(_ args: Any?, _ j: Int64, _ gm: Any?, _ vx: Any?, _ acc: An
 }
 
 /// Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`.
-func xaAirSroaVgExts(_ ex: Any?, _ args: Any?, _ fail: Any?, _ st: Any?, _ subs: Any?) -> Any? {
+private func xaAirSroaVgExts(_ ex: Any?, _ args: Any?, _ fail: Any?, _ st: Any?, _ subs: Any?) -> Any? {
     if ex == nil {
         return (subs, st)
     } else {
@@ -2942,7 +2942,7 @@ func xaAirSroaVeSubargs(_ args: Any?, _ j: Int64, _ subs: Any?, _ acc: Any?) -> 
 /// Routes one edge through a guard chain when it feeds an unknown value to a versioned parameter: success copies the
 /// value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
 /// Returns (edge . st).
-func xaAirSroaVeEdge(_ ref: Any?, _ vx: Any?, _ bm: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaVeEdge(_ ref: Any?, _ vx: Any?, _ bm: Any?, _ st: Any?) -> Any? {
     let ex = xaAirSroaVeExts(nth(2, ref), 0, (nth(0, vx))[nth(1, ref)], vx, nil)
     if ex == nil {
         return (ref, st)
@@ -2968,7 +2968,7 @@ func xaAirSroaVeEdge(_ ref: Any?, _ vx: Any?, _ bm: Any?, _ st: Any?) -> Any? {
 }
 
 /// Rewrites the entry terminator operands edge by edge. Returns (ops . st).
-func xaAirSroaVeOps(_ ops: Any?, _ vx: Any?, _ bm: Any?, _ st: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaVeOps(_ ops: Any?, _ vx: Any?, _ bm: Any?, _ st: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return (reverse(acc), st)
     } else {
@@ -2987,7 +2987,7 @@ func xaAirSroaVeOps(_ ops: Any?, _ vx: Any?, _ bm: Any?, _ st: Any?, _ acc: Any?
 }
 
 /// True when some edge of `ops` feeds an unknown value to a versioned parameter.
-func xaAirSroaVeAnyP(_ ops: Any?, _ vx: Any?) -> Any? {
+private func xaAirSroaVeAnyP(_ ops: Any?, _ vx: Any?) -> Any? {
     if ops == nil {
         return nil
     } else if (xaAirVOpTag(ops.0) == "blk-ref" &&
@@ -3003,7 +3003,7 @@ func xaAirSroaVeAnyP(_ ops: Any?, _ vx: Any?) -> Any? {
 /// Extends the guard tails of an already versioned function: each tail edge feeding unknown values (fields an earlier
 /// copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
 /// (fn . copy-names).
-func xaAirSroaChainExtend(_ fn: Any?, _ vx: Any?) -> Any? {
+private func xaAirSroaChainExtend(_ fn: Any?, _ vx: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     let st0 = [
@@ -3021,7 +3021,7 @@ func xaAirSroaChainExtend(_ fn: Any?, _ vx: Any?) -> Any? {
 }
 
 /// Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st).
-func xaAirSroaCeBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vx: Any?, _ st: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaCeBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vx: Any?, _ st: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return (reverse(acc), st)
     } else {
@@ -3055,7 +3055,7 @@ func xaAirSroaCeBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ vx: Any?, _ st: 
 
 /// Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
 /// original copy behind every failed guard. Returns (fn . copy-names).
-func xaAirSroaVersion(_ fn: Any?, _ vx: Any?) -> Any? {
+private func xaAirSroaVersion(_ fn: Any?, _ vx: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     let vt = xaAirSroaDefnames(blocks, 0, nb, [:])
@@ -3111,7 +3111,7 @@ func xaAirSroaCloAttrsOk(_ attrs: Any?) -> Any? {
 }
 
 /// True when every parameter spec of `ps` has type `val`.
-func xaAirSroaAllValP(_ ps: Any?) -> Any? {
+private func xaAirSroaAllValP(_ ps: Any?) -> Any? {
     if ps == nil {
         return true
     } else if !(String(xaAirVParamType(ps.0)) == "val") {
@@ -3132,7 +3132,7 @@ func xaAirSroaLamOkP(_ fn: Any?) -> Any? {
 }
 
 /// Collects `l.clo.self` results of one block's instructions into the set `s`.
-func xaAirSroaSelfInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ s: Any?) -> Any? {
+private func xaAirSroaSelfInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ s: Any?) -> Any? {
     if i >= n {
         return s
     } else {
@@ -3148,7 +3148,7 @@ func xaAirSroaSelfInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ s: Any?) -> Any? 
 
 /// Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
 /// loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
-func xaAirSroaEnvInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ selfs: Any?, _ ncaps: Any?, _ cps: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaEnvInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ selfs: Any?, _ ncaps: Any?, _ cps: Any?, _ st: Any?) -> Any? {
     if i >= n {
         return st
     } else {
@@ -3201,7 +3201,7 @@ func xaAirSroaEnvInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ selfs: 
 }
 
 /// Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil.
-func xaAirSroaEnvBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ selfs: Any?, _ ncaps: Any?, _ cps: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaEnvBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ selfs: Any?, _ ncaps: Any?, _ cps: Any?, _ st: Any?) -> Any? {
     if (st == nil || b >= nb) {
         return st
     } else if Int64((xaAirSroaCountRefs(xaAirTermArgs(xaAirBlkTerm(blocks[Int(b)])), selfs, [:])).count) > 0 {
@@ -3221,7 +3221,7 @@ func xaAirSroaEnvBlocks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ selfs: Any?, _ 
 }
 
 /// Instructions of one block without the keys of `dels`.
-func xaAirSroaKeepInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ dels: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaKeepInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ dels: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3237,7 +3237,7 @@ func xaAirSroaKeepInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ dels: 
 }
 
 /// Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters.
-func xaAirSroaEnvRebuild(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ dels: Any?, _ pre: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaEnvRebuild(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ dels: Any?, _ pre: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3278,7 +3278,7 @@ func xaAirSroaCapParams(_ n: Any?, _ k: Int64, _ vt: Any?, _ taken: Any?, _ acc:
 }
 
 /// Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`.
-func xaAirSroaMkLike(_ fn: Any?, _ name: Any?, _ pre: Any?, _ blocks: Any?) -> Any? {
+private func xaAirSroaMkLike(_ fn: Any?, _ name: Any?, _ pre: Any?, _ blocks: Any?) -> Any? {
     return xaAirOptRebuildFn(
         xaAirMkFn(
             name,
@@ -3325,12 +3325,12 @@ func xaAirSroaSelfScan(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ s: Any?) -> Any?
 }
 
 /// Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate.
-func xaAirSroaCloKinds(_ dk: Any?) -> Any? {
+private func xaAirSroaCloKinds(_ dk: Any?) -> Any? {
     return (dk.merging(["rt-ok": true]) { _, new in new }).merging(["trap-ok": true]) { _, new in new }
 }
 
 /// Fresh module-unique name `<base>__sroa_env<k>`.
-func xaAirSroaCloName(_ base: Any?, _ fm: Any?, _ pend: Any?, _ k: Int64) -> Any? {
+private func xaAirSroaCloName(_ base: Any?, _ fm: Any?, _ pend: Any?, _ k: Int64) -> Any? {
     let nm = base + "__sroa_env" + String(k)
     if ((fm.index(forKey: nm) != nil) || (pend.index(forKey: nm) != nil)) {
         return xaAirSroaCloName(base, fm, pend, k + 1)
@@ -3340,7 +3340,7 @@ func xaAirSroaCloName(_ base: Any?, _ fm: Any?, _ pend: Any?, _ k: Int64) -> Any
 }
 
 /// Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda.
-func xaAirSroaCloInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fm: Any?, _ roots: Any?) -> Any? {
+private func xaAirSroaCloInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fm: Any?, _ roots: Any?) -> Any? {
     if i >= n {
         return roots
     } else {
@@ -3372,7 +3372,7 @@ func xaAirSroaCloInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fm: Any?, _ roots:
 }
 
 /// Local closure roots of a function.
-func xaAirSroaCloRoots(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?, _ roots: Any?) -> Any? {
+private func xaAirSroaCloRoots(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?, _ roots: Any?) -> Any? {
     if b >= nb {
         return roots
     } else {
@@ -3388,7 +3388,7 @@ func xaAirSroaCloRoots(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?, _ root
 }
 
 /// Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap).
-func xaAirSroaCloAliasGrps(_ labs: Any?, _ gm: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ pmap: Any?) -> Any? {
+private func xaAirSroaCloAliasGrps(_ labs: Any?, _ gm: Any?, _ inc: Any?, _ alias: Any?, _ roots: Any?, _ cand: Any?, _ pmap: Any?) -> Any? {
     if labs == nil {
         return (alias, pmap)
     } else {
@@ -3422,7 +3422,7 @@ func xaAirSroaCloAliasPs(_ ps: Any?, _ rn: Any?, _ alias: Any?) -> Any? {
 
 /// Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
 /// closure carried unchanged around a loop stays known). Returns (alias . pmap).
-func xaAirSroaCloAlias(_ blocks: Any?, _ nb: Any?, _ badt: Any?, _ roots: Any?) -> Any? {
+private func xaAirSroaCloAlias(_ blocks: Any?, _ nb: Any?, _ badt: Any?, _ roots: Any?) -> Any? {
     let alias = xaAirSroaSeedAlias(mapKeys(roots), [:])
     let inc = xaAirSroaIncSrc(blocks, 0, nb, [:])
     let cand0 = xaAirSroaGcBlocks(blocks, 0, nb, inc, badt, alias, [:])
@@ -3440,7 +3440,7 @@ func xaAirSroaCloAlias(_ blocks: Any?, _ nb: Any?, _ badt: Any?, _ roots: Any?) 
 
 /// Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
 /// (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
-func xaAirSroaCloSite(_ ins: Any?, _ pos: Any?, _ info: Any?, _ fm: Any?, _ fname: Any?) -> Any? {
+private func xaAirSroaCloSite(_ ins: Any?, _ pos: Any?, _ info: Any?, _ fm: Any?, _ fname: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     let dsts = xaAirInstDsts(ins)
@@ -3469,7 +3469,7 @@ func xaAirSroaCloSite(_ ins: Any?, _ pos: Any?, _ info: Any?, _ fm: Any?, _ fnam
 }
 
 /// Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`.
-func xaAirSroaCloClsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ cctx: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaCloClsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ cctx: Any?, _ st: Any?) -> Any? {
     if i >= n {
         return st
     } else {
@@ -3502,7 +3502,7 @@ func xaAirSroaCloClsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ cctx
 
 /// Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
 /// operands escape unless they are edges into a parameter aliasing the same closure.
-func xaAirSroaCloClsTerm(_ term: Any?, _ b: Any?, _ cctx: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaCloClsTerm(_ term: Any?, _ b: Any?, _ cctx: Any?, _ st: Any?) -> Any? {
     let args = xaAirTermArgs(term)
     let good = nth(0, cctx)
     let hits = xaAirSroaAliasArgs(args, 0, nth(4, cctx), good, nil)
@@ -3518,7 +3518,7 @@ func xaAirSroaCloClsTerm(_ term: Any?, _ b: Any?, _ cctx: Any?, _ st: Any?) -> A
 }
 
 /// Classifies the closure uses of every block. Returns `(bad sites)`.
-func xaAirSroaCloCls(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cctx: Any?, _ st: Any?) -> Any? {
+private func xaAirSroaCloCls(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cctx: Any?, _ st: Any?) -> Any? {
     if b >= nb {
         return st
     } else {
@@ -3530,7 +3530,7 @@ func xaAirSroaCloCls(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ cctx: Any?, _ st: 
 }
 
 /// Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`.
-func xaAirSroaCloAnalyze(_ fn: Any?, _ roots: Any?, _ fm: Any?) -> Any? {
+private func xaAirSroaCloAnalyze(_ fn: Any?, _ roots: Any?, _ fm: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     let cfg = xaAirSroaCfgLoop(blocks, 0, nb, [:], [:])
@@ -3541,7 +3541,7 @@ func xaAirSroaCloAnalyze(_ fn: Any?, _ roots: Any?, _ fm: Any?) -> Any? {
 }
 
 /// First closure root of `rns` free of escapes with at least one site, or nil.
-func xaAirSroaCloPick(_ rns: Any?, _ an: Any?) -> Any? {
+private func xaAirSroaCloPick(_ rns: Any?, _ an: Any?) -> Any? {
     if rns == nil {
         return nil
     } else if (!((nth(3, an)).index(forKey: rns.0) != nil) && pairp((nth(4, an))[rns.0])) {
@@ -3552,7 +3552,7 @@ func xaAirSroaCloPick(_ rns: Any?, _ an: Any?) -> Any? {
 }
 
 /// First higher-order site `(key . (hof . name))` among `sites`, or nil.
-func xaAirSroaCloHofSite(_ sites: Any?) -> Any? {
+private func xaAirSroaCloHofSite(_ sites: Any?) -> Any? {
     if sites == nil {
         return nil
     } else if pairp(sites.0.1) {
@@ -3563,7 +3563,7 @@ func xaAirSroaCloHofSite(_ sites: Any?) -> Any? {
 }
 
 /// Instruction at key `key` of a block vector.
-func xaAirSroaInstAt(_ blocks: Any?, _ key: Any?) -> Any? {
+private func xaAirSroaInstAt(_ blocks: Any?, _ key: Any?) -> Any? {
     return (xaAirBlkInsts(blocks[Int(key / 1048576)]))[Int(key % 1048576)]
 }
 
@@ -3588,7 +3588,7 @@ func xaAirSroaParamVars(_ ps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts.
-func xaAirSroaCloCall(_ ins: Any?, _ tgt: Any?, _ caps: Any?, _ rest: Any?) -> Any? {
+private func xaAirSroaCloCall(_ ins: Any?, _ tgt: Any?, _ caps: Any?, _ rest: Any?) -> Any? {
     return xaAirMkInst(
         xaAirInstDsts(ins),
         "call",
@@ -3600,7 +3600,7 @@ func xaAirSroaCloCall(_ ins: Any?, _ tgt: Any?, _ caps: Any?, _ rest: Any?) -> A
 }
 
 /// Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`.
-func xaAirSroaCloReps(_ sites: Any?, _ blocks: Any?, _ tgt: Any?, _ caps: Any?, _ reps: Any?) -> Any? {
+private func xaAirSroaCloReps(_ sites: Any?, _ blocks: Any?, _ tgt: Any?, _ caps: Any?, _ reps: Any?) -> Any? {
     if sites == nil {
         return reps
     } else {
@@ -3628,7 +3628,7 @@ func xaAirSroaCloReps(_ sites: Any?, _ blocks: Any?, _ tgt: Any?, _ caps: Any?, 
 
 /// Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
 /// direct call returning its result. Returns (treps . taken).
-func xaAirSroaCloTreps(_ sites: Any?, _ blocks: Any?, _ tgt: Any?, _ caps: Any?, _ spec: Any?, _ vt: Any?, _ taken: Any?, _ treps: Any?) -> Any? {
+private func xaAirSroaCloTreps(_ sites: Any?, _ blocks: Any?, _ tgt: Any?, _ caps: Any?, _ spec: Any?, _ vt: Any?, _ taken: Any?, _ treps: Any?) -> Any? {
     if sites == nil {
         return (treps, taken)
     } else {
@@ -3660,7 +3660,7 @@ func xaAirSroaCloTreps(_ sites: Any?, _ blocks: Any?, _ tgt: Any?, _ caps: Any?,
 }
 
 /// Dropped alias parameters of closure root `rn`: block name -> indices.
-func xaAirSroaCloDrop(_ ps: Any?, _ alias: Any?, _ pmap: Any?, _ rn: Any?, _ drop: Any?) -> Any? {
+private func xaAirSroaCloDrop(_ ps: Any?, _ alias: Any?, _ pmap: Any?, _ rn: Any?, _ drop: Any?) -> Any? {
     if ps == nil {
         return drop
     } else {
@@ -3676,7 +3676,7 @@ func xaAirSroaCloDrop(_ ps: Any?, _ alias: Any?, _ pmap: Any?, _ rn: Any?, _ dro
 }
 
 /// Instructions of one block under the replacements `reps`, reversed onto `acc`.
-func xaAirSroaCloRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ reps: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaCloRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ reps: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -3687,7 +3687,7 @@ func xaAirSroaCloRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ reps:
 
 /// Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
 /// their edge arguments dropped.
-func xaAirSroaCloRw(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ reps: Any?, _ treps: Any?, _ drop: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaCloRw(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ reps: Any?, _ treps: Any?, _ drop: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3731,7 +3731,7 @@ func xaAirSroaCloRw(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ reps: Any?, _ treps
 
 /// Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
 /// as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
-func xaAirSroaCloApply(_ blocks: Any?, _ an: Any?, _ rn: Any?, _ tgt: Any?, _ caps: Any?, _ spec: Any?, _ drop0: Any?) -> Any? {
+private func xaAirSroaCloApply(_ blocks: Any?, _ an: Any?, _ rn: Any?, _ tgt: Any?, _ caps: Any?, _ spec: Any?, _ drop0: Any?) -> Any? {
     let sites = (nth(4, an))[rn]
     let nb = Int64(blocks.count)
     let tr = xaAirSroaCloTreps(
@@ -3756,7 +3756,7 @@ func xaAirSroaCloApply(_ blocks: Any?, _ an: Any?, _ rn: Any?, _ tgt: Any?, _ ca
 }
 
 /// True when no block of `blocks` ends in a direct or unknown tail call.
-func xaAirSroaNoTailP(_ blocks: Any?, _ b: Int64, _ nb: Int64) -> Any? {
+private func xaAirSroaNoTailP(_ blocks: Any?, _ b: Int64, _ nb: Int64) -> Any? {
     if b >= nb {
         return true
     } else if ({
@@ -3770,7 +3770,7 @@ func xaAirSroaNoTailP(_ blocks: Any?, _ b: Int64, _ nb: Int64) -> Any? {
 }
 
 /// True when a site list holds a tail site.
-func xaAirSroaHasTailP(_ sites: Any?) -> Any? {
+private func xaAirSroaHasTailP(_ sites: Any?) -> Any? {
     if sites == nil {
         return nil
     } else if sites.0.1 == "tail" {
@@ -3782,7 +3782,7 @@ func xaAirSroaHasTailP(_ sites: Any?) -> Any? {
 
 /// Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
 /// leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
-func xaAirSroaHofSpec(_ h: Any?, _ idx: Any?, _ tgt: Any?, _ nparams: Any?, _ ncaps: Any?, _ name: Any?, _ fm: Any?) -> Any? {
+private func xaAirSroaHofSpec(_ h: Any?, _ idx: Any?, _ tgt: Any?, _ nparams: Any?, _ ncaps: Any?, _ name: Any?, _ fm: Any?) -> Any? {
     let blocks = xaAirFnBlocks(h)
     let nb = Int64(blocks.count)
     let e = blocks[0]
@@ -3827,7 +3827,7 @@ func xaAirSroaHofSpec(_ h: Any?, _ idx: Any?, _ tgt: Any?, _ nparams: Any?, _ nc
 }
 
 /// True when an operand list names one of the functions of `pend` by symbol.
-func xaAirSroaNamesPendP(_ ops: Any?, _ pend: Any?) -> Any? {
+private func xaAirSroaNamesPendP(_ ops: Any?, _ pend: Any?) -> Any? {
     if ops == nil {
         return nil
     } else if (xaAirVOpTag(ops.0) == "imm-sym" && (pend.index(forKey: String(nth(1, ops.0))) != nil)) {
@@ -3838,7 +3838,7 @@ func xaAirSroaNamesPendP(_ ops: Any?, _ pend: Any?) -> Any? {
 }
 
 /// True when some instruction of `insts` names a function of `pend`.
-func xaAirSroaInstsPendP(_ insts: Any?, _ i: Int64, _ n: Int64, _ pend: Any?) -> Any? {
+private func xaAirSroaInstsPendP(_ insts: Any?, _ i: Int64, _ n: Int64, _ pend: Any?) -> Any? {
     if i >= n {
         return nil
     } else if (xaAirSroaNamesPendP(xaAirInstArgs(insts[Int(i)]), pend)) != nil {
@@ -3849,7 +3849,7 @@ func xaAirSroaInstsPendP(_ insts: Any?, _ i: Int64, _ n: Int64, _ pend: Any?) ->
 }
 
 /// True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice).
-func xaAirSroaRefsPendP(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ pend: Any?) -> Any? {
+private func xaAirSroaRefsPendP(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ pend: Any?) -> Any? {
     if b >= nb {
         return nil
     } else {
@@ -3861,7 +3861,7 @@ func xaAirSroaRefsPendP(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ pend: Any?) -
 }
 
 /// Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`.
-func xaAirSroaDeadCloInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ names: Any?, _ uses: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaDeadCloInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ names: Any?, _ uses: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3876,7 +3876,7 @@ func xaAirSroaDeadCloInsts(_ insts: Any?, _ i: Int64, _ n: Int64, _ names: Any?,
 }
 
 /// Blocks without the unused allocations of the devirtualized closures.
-func xaAirSroaDeadCloBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ names: Any?, _ uses: Any?, _ acc: Any?) -> Any? {
+private func xaAirSroaDeadCloBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ names: Any?, _ uses: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3901,7 +3901,7 @@ func xaAirSroaDeadCloBlks(_ blocks: Any?, _ b: Int64, _ nb: Int64, _ names: Any?
 
 /// Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
 /// the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
-func xaAirSroaCloHof(_ fn: Any?, _ an: Any?, _ rn: Any?, _ site: Any?, _ ename: Any?, _ fm: Any?, _ dk: Any?, _ pend: Any?) -> Any? {
+private func xaAirSroaCloHof(_ fn: Any?, _ an: Any?, _ rn: Any?, _ site: Any?, _ ename: Any?, _ fm: Any?, _ dk: Any?, _ pend: Any?) -> Any? {
     let info = (nth(0, an))[rn]
     let hname = nth(1, site.1)
     let pos = nth(2, site.1)
@@ -3934,7 +3934,7 @@ func xaAirSroaCloHof(_ fn: Any?, _ an: Any?, _ rn: Any?, _ site: Any?, _ ename: 
 
 /// One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
 /// (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
-func xaAirSroaCloStep(_ fn: Any?, _ an: Any?, _ rn: Any?, _ ef: Any?, _ fm: Any?, _ dk: Any?, _ pend: Any?) -> Any? {
+private func xaAirSroaCloStep(_ fn: Any?, _ an: Any?, _ rn: Any?, _ ef: Any?, _ fm: Any?, _ dk: Any?, _ pend: Any?) -> Any? {
     let sites = (nth(4, an))[rn]
     let hs = xaAirSroaCloHofSite(sites)
     let ename = xaAirFnName(ef)
@@ -3955,7 +3955,7 @@ func xaAirSroaCloStep(_ fn: Any?, _ an: Any?, _ rn: Any?, _ ef: Any?, _ fm: Any?
 
 /// Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
 /// `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
-func xaAirSroaCloIter(_ fn: Any?, _ fm: Any?, _ dk: Any?, _ pend: Any?, _ names: Any?, _ skip: Any?, _ fuel: Int64) -> Any? {
+private func xaAirSroaCloIter(_ fn: Any?, _ fm: Any?, _ dk: Any?, _ pend: Any?, _ names: Any?, _ skip: Any?, _ fuel: Int64) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let roots = xaAirSroaDelAll(mapKeys(skip), xaAirSroaCloRoots(blocks, 0, Int64(blocks.count), fm, [:]))
     let an = (Int64(roots.count) == 0 ? nil : xaAirSroaCloAnalyze(fn, roots, fm))
@@ -3985,7 +3985,7 @@ func xaAirSroaCloIter(_ fn: Any?, _ fm: Any?, _ dk: Any?, _ pend: Any?, _ names:
 
 /// Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
 /// the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
-func xaAirSroaCloFn(_ fn: Any?, _ fm: Any?, _ dk: Any?) -> Any? {
+private func xaAirSroaCloFn(_ fn: Any?, _ fm: Any?, _ dk: Any?) -> Any? {
     if !((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != nil) {
         return fn
     } else {
@@ -4037,7 +4037,7 @@ func xaAirSroaCloFns(_ fns: Any?, _ dk: Any?) -> Any? {
 /// Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 /// `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
 /// function that had none, so no other pass can have retargeted their failure edges.
-func xaAirSroaFnLoop(_ fn: Any?, _ fuel: Int64, _ tailsOk: Any?) -> Any? {
+private func xaAirSroaFnLoop(_ fn: Any?, _ fuel: Int64, _ tailsOk: Any?) -> Any? {
     if fuel <= 0 {
         return fn
     } else {
@@ -4055,13 +4055,13 @@ func xaAirSroaFnLoop(_ fn: Any?, _ fuel: Int64, _ tailsOk: Any?) -> Any? {
 }
 
 /// True when some block of `fn` is a loop-version guard block (`sroa_vg*`).
-func xaAirSroaHasVgP(_ fn: Any?) -> Any? {
+private func xaAirSroaHasVgP(_ fn: Any?) -> Any? {
     let bi = xaAirSroaBlkidx(xaAirFnBlocks(fn), 0, Int64(xaAirFnBlocks(fn).count), [:])
     return xaAirSroaVgNameInP(mapKeys(bi))
 }
 
 /// True when some name of `ns` starts with `sroa_vg`.
-func xaAirSroaVgNameInP(_ ns: Any?) -> Any? {
+private func xaAirSroaVgNameInP(_ ns: Any?) -> Any? {
     if ns == nil {
         return nil
     } else if (Int64(ns.0.count) > 7 && sub(ns.0, 0, 7) == "sroa_vg") {
@@ -4196,7 +4196,7 @@ func xaAirOptSroaInlKinds(_ fn: Any?, _ dataKinds: Any?) -> Any? {
 }
 
 /// True when every block ending in `trap` is marked `cold`.
-func xaAirSroaTrapsColdP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
+private func xaAirSroaTrapsColdP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
     if b >= nb {
         return true
     } else {
@@ -4213,7 +4213,7 @@ func xaAirSroaTrapsColdP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
 }
 
 /// True when some block returns a record it allocates itself (`l.tag`, `h.vec.new` or `h.cons` result).
-func xaAirSroaReturnsFreshP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
+private func xaAirSroaReturnsFreshP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
     if b >= nb {
         return nil
     } else {
@@ -4230,7 +4230,7 @@ func xaAirSroaReturnsFreshP(_ blocks: Any?, _ b: Any?, _ nb: Any?) -> Any? {
 }
 
 /// True when `insts` define `v` by a fresh-record instruction.
-func xaAirSroaDefinedFreshP(_ insts: Any?, _ i: Any?, _ n: Any?, _ v: Any?) -> Any? {
+private func xaAirSroaDefinedFreshP(_ insts: Any?, _ i: Any?, _ n: Any?, _ v: Any?) -> Any? {
     if i >= n {
         return nil
     } else if xaAirSroaDst1(insts[Int(i)]) == v {

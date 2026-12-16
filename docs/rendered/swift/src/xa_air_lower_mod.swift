@@ -13,7 +13,7 @@ func xaAirLCmodInStrListP(_ s: String, _ xs: XaAirLStrList) -> Bool {
 }
 
 /// Convert a compiler-module `struct:<name>` type string into its runtime tag symbol name `__struct_<name>`.
-func xaAirLCmodTagSymName(_ pt: String) -> String {
+private func xaAirLCmodTagSymName(_ pt: String) -> String {
     let low = stringDowncase(pt)
     if (Int64(low.count) >= 7 && sub(low, 0, 7) == "struct:") {
         return "__struct_" + sub(low, 7, Int64(low.count))
@@ -34,7 +34,7 @@ func xaAirLCmodBodyExpr(_ body: [Any]) -> Any? {
 }
 
 /// Tail-recursively parse a non-empty unsigned decimal integer string, returning `nil` on invalid characters.
-func xaAirLParseUintLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirLParseUintLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -48,7 +48,7 @@ func xaAirLParseUintLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Parse a non-empty unsigned decimal string into an integer, or `nil` if empty or non-decimal.
-func xaAirLParseUint(_ s: Any?) -> Any? {
+private func xaAirLParseUint(_ s: Any?) -> Any? {
     if (stringp(s) && Int64(s.count) > 0) {
         return xaAirLParseUintLoop(s, 0, Int64(s.count), 0)
     } else {
@@ -66,13 +66,13 @@ func xaAirLStripOptPfx(_ s: Any?) -> Any? {
 }
 
 /// True when string `s` starts with prefix `p` and carries at least one byte after it.
-func xaAirLVnPfxP(_ s: Any?, _ p: Any?) -> Any? {
+private func xaAirLVnPfxP(_ s: Any?, _ p: Any?) -> Any? {
     return (Int64(s.count) > Int64(p.count) && sub(s, 0, Int64(p.count)) == p)
 }
 
 /// Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 /// when the suffix is not a decimal count.
-func xaAirLVnMk(_ kind: Any?, _ ns: Any?) -> Any? {
+private func xaAirLVnMk(_ kind: Any?, _ ns: Any?) -> Any? {
     if xaVecnSymSuffixP(ns) != nil {
         return (kind, nil)
     } else {
@@ -290,7 +290,7 @@ func xaAirLTyOptP(_ pt: Any?) -> Any? {
 
 /// Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
 /// `(list 'opt inner)` one.
-func xaAirLTyOptInner(_ pt: Any?) -> Any? {
+private func xaAirLTyOptInner(_ pt: Any?) -> Any? {
     let d = pt.1
     if !pairp(d) {
         return d
@@ -306,7 +306,7 @@ func xaAirLTyOptInner(_ pt: Any?) -> Any? {
 /// Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
 /// `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
 /// single `nil` short-circuit, so one guard chain covers the whole type.
-func xaAirLTyFlattenLoop(_ stk: Any?, _ nullable: Any?, _ acc: Any?) -> Any? {
+private func xaAirLTyFlattenLoop(_ stk: Any?, _ nullable: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return (nullable, reverse(acc))
     } else if xaAirLGkOrP(stk.0) != nil {
@@ -347,7 +347,7 @@ func xaAirLCmodMemberGuardExpr(_ varSym: Any?, _ m: Any?, _ cmod: Any?) -> Any? 
 
 /// Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
 /// an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
-func xaAirLCmodOrGuardLoop(_ varSym: Any?, _ ms: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCmodOrGuardLoop(_ varSym: Any?, _ ms: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
     if ms == nil {
         return reverse(acc)
     } else {
@@ -362,7 +362,7 @@ func xaAirLCmodOrGuardLoop(_ varSym: Any?, _ ms: Any?, _ cmod: Any?, _ acc: Any?
 
 /// Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
 /// `tup:<N>`, `pvec`, struct or ADT).
-func xaAirLCmodStrGuardExpr(_ varSym: Any?, _ pt: Any?, _ cmod: Any?) -> Any? {
+private func xaAirLCmodStrGuardExpr(_ varSym: Any?, _ pt: Any?, _ cmod: Any?) -> Any? {
     if (Int64(pt.count) >= 5 && sub(pt, 0, 4) == "opt:") {
         let inner = xaAirLStripOptPfx(pt)
         let ig = ((xaAirLCmodPrimGuardExpr(varSym, inner)) != nil ||
@@ -419,7 +419,7 @@ func xaAirLCmodWrapRetGuard(_ body: Any?, _ rtype: Any?, _ cmod: Any?) -> Any? {
 
 /// Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 /// runtime guard.
-func xaAirLCmodHasStructParamP(_ ptypes: Any?, _ cmod: Any?) -> Any? {
+private func xaAirLCmodHasStructParamP(_ ptypes: Any?, _ cmod: Any?) -> Any? {
     if ptypes == nil {
         return nil
     } else {
@@ -528,7 +528,7 @@ func xaAirLCmodGuardReservedNames() -> XaAirLStrList {
 
 /// Check whether any parameter name collides with the builtins/temporaries referenced by synthesized
 /// struct/ADT guards.
-func xaAirLCmodAnyReservedParamP(_ params: [Any]) -> Bool {
+private func xaAirLCmodAnyReservedParamP(_ params: [Any]) -> Bool {
     if params == nil {
         return nil
     } else if (symbolp(params.0) && xaAirLCmodInStrListP(String(params.0), xaAirLCmodGuardReservedNames())) {
@@ -540,7 +540,7 @@ func xaAirLCmodAnyReservedParamP(_ params: [Any]) -> Bool {
 
 /// Generate fresh `__xa_gp<idx>` alpha-renamed parameter symbols so guard expressions cannot be shadowed
 /// by user parameters.
-func xaAirLCmodGuardFreshParams(_ params: [Any], _ idx: Int64, _ acc: XaAirLSymList) -> XaAirLSymList {
+private func xaAirLCmodGuardFreshParams(_ params: [Any], _ idx: Int64, _ acc: XaAirLSymList) -> XaAirLSymList {
     if params == nil {
         return reverse(acc)
     } else {
@@ -606,7 +606,7 @@ func xaAirLCmodGuardKindStr(_ s: Any?) -> Any? {
 }
 
 /// Validate compiler-module function parameters and pair each name with its scalar AIR guard kind.
-func xaAirLCmodCollectParams(_ ps: Any?, _ ptypes: Any?, _ allowbig: Any?, _ seen: Any?, _ rawsRev: Any?) -> Any? {
+private func xaAirLCmodCollectParams(_ ps: Any?, _ ptypes: Any?, _ allowbig: Any?, _ seen: Any?, _ rawsRev: Any?) -> Any? {
     if ps == nil {
         return xaAirOk((reverse(rawsRev), seen))
     } else {
@@ -631,7 +631,7 @@ func xaAirLCmodCollectParams(_ ps: Any?, _ ptypes: Any?, _ allowbig: Any?, _ see
 }
 
 /// Convert a compiler-module function's list of declared capability strings into an AIR capability bitmask.
-func xaAirLCmodCapsMask(_ dcaps: Any?, _ mask: Any?) -> Any? {
+private func xaAirLCmodCapsMask(_ dcaps: Any?, _ mask: Any?) -> Any? {
     if dcaps == nil {
         return xaAirOk(mask)
     } else {
@@ -704,7 +704,7 @@ func xaAirLCmodStructRetGuardNonopt(_ pt: Any?, _ cmod: Any?) -> Any? {
 
 /// Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
 /// descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
-func xaAirLCmodMemberRetGuard(_ m: Any?, _ cmod: Any?) -> Any? {
+private func xaAirLCmodMemberRetGuard(_ m: Any?, _ cmod: Any?) -> Any? {
     if m == 1 {
         return "fix"
     } else if !stringp(m) {
@@ -716,7 +716,7 @@ func xaAirLCmodMemberRetGuard(_ m: Any?, _ cmod: Any?) -> Any? {
 
 /// Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
 /// unconstrained, so no guard may be emitted for it).
-func xaAirLCmodOrRetGuardLoop(_ ms: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCmodOrRetGuardLoop(_ ms: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
     if ms == nil {
         return reverse(acc)
     } else {
@@ -900,7 +900,7 @@ func xaAirLCmodBuildDef(_ fname: Any?, _ frec: Any?, _ cmod: Any?, _ ftypes: Any
 
 /// FBIP def slot `(rlin-names mlin-names [uret-tbl])`: the `-O2` linear-ownership parameter names, plus the module's
 /// uniqueness table when any definition declares a `!T` signature, so a `!T`-returning call result updates in place.
-func xaAirLCmodFbipSlot(_ fname: Any?, _ pnames: Any?, _ cmod: Any?) -> Any? {
+private func xaAirLCmodFbipSlot(_ fname: Any?, _ pnames: Any?, _ cmod: Any?) -> Any? {
     let pn = (xaCmodO2P(cmod) != nil ? xaAirLCmodFbipPnamesLoop(fname, pnames, cmod, nil, nil) : nil)
     let ut = xaCmodUtbl(cmod)
     let uret = ((ut != nil && (xaSbHasP(" ?has_uniq", ut)) != nil) ? ut : nil)
@@ -915,7 +915,7 @@ func xaAirLCmodFbipSlot(_ fname: Any?, _ pnames: Any?, _ cmod: Any?) -> Any? {
 
 /// Unique (`!T`) parameters `(pname uniq base)` of a definition from the uniqueness table (whose checker guarantees
 /// affine use), for in-place updates (`xa-air-l-fbip-upd-lbl`).
-func xaAirLCmodUniqParams(_ fname: Any?, _ params: Any?, _ cmod: Any?) -> Any? {
+private func xaAirLCmodUniqParams(_ fname: Any?, _ params: Any?, _ cmod: Any?) -> Any? {
     let uhit = xaUqUtblGet(fname, xaCmodUtbl(cmod))
     if (uhit == nil || !pairp(uhit.1)) {
         return nil
@@ -925,7 +925,7 @@ func xaAirLCmodUniqParams(_ fname: Any?, _ params: Any?, _ cmod: Any?) -> Any? {
 }
 
 /// Zip parameter names with their unique container kinds.
-func xaAirLCmodUniqParamsLoop(_ params: Any?, _ puniqs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCmodUniqParamsLoop(_ params: Any?, _ puniqs: Any?, _ acc: Any?) -> Any? {
     if (params == nil || !pairp(puniqs)) {
         return reverse(acc)
     } else {
@@ -939,7 +939,7 @@ func xaAirLCmodUniqParamsLoop(_ params: Any?, _ puniqs: Any?, _ acc: Any?) -> An
 }
 
 /// Struct guard descriptor (`xa-air-l-cmod-struct-ret-guard`) of each parameter's type, nil for the unguarded ones.
-func xaAirLCmodParamDescs(_ params: Any?, _ ptypes: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCmodParamDescs(_ params: Any?, _ ptypes: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
     if params == nil {
         return reverse(acc)
     } else {
@@ -955,7 +955,7 @@ func xaAirLCmodParamDescs(_ params: Any?, _ ptypes: Any?, _ cmod: Any?, _ acc: A
 /// Struct parameters of a definition whose struct guard wraps the whole body: raw f64/i64 ones `(pname sub nf)`, whose
 /// fields can be read unchecked inside it (see `xa-air-l-known-raw-struct-nf`), and boxed ones `(pname 'st (nf . tag))`,
 /// whose -O2 inlined accessor calls skip the shape test (see `xa-air-l-sacc-proven-p`).
-func xaAirLCmodRawStructParams(_ params: Any?, _ ptypes: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCmodRawStructParams(_ params: Any?, _ ptypes: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
     if (params == nil || !pairp(ptypes)) {
         return reverse(acc)
     } else {
@@ -984,7 +984,7 @@ func xaAirLCmodRawStructParams(_ params: Any?, _ ptypes: Any?, _ cmod: Any?, _ a
 
 /// Iterate over a compiler module's ordered function names to build normalized AIR def records and
 /// signature entries.
-func xaAirLCmodScanDefsLoop(_ names: Any?, _ funs: Any?, _ cmod: Any?, _ ftypes: Any?, _ fncaps: Any?, _ tfn: Any?, _ fnSigs: Any?, _ defsRev: Any?) -> Any? {
+private func xaAirLCmodScanDefsLoop(_ names: Any?, _ funs: Any?, _ cmod: Any?, _ ftypes: Any?, _ fncaps: Any?, _ tfn: Any?, _ fnSigs: Any?, _ defsRev: Any?) -> Any? {
     if names == nil {
         return xaAirOk((fnSigs, defsRev))
     } else {
@@ -1008,7 +1008,7 @@ func xaAirLCmodScanDefsLoop(_ names: Any?, _ funs: Any?, _ cmod: Any?, _ ftypes:
 }
 
 /// Parse keyword-style `cmod` lowering options (`mod-name`, `pure-clo`, `ext-sigs`) from a property list.
-func xaAirLCmodParsePlist(_ xs: Any?, _ mn: Any?, _ pc: Any?, _ es: Any?) -> Any? {
+private func xaAirLCmodParsePlist(_ xs: Any?, _ mn: Any?, _ pc: Any?, _ es: Any?) -> Any? {
     if (xs == nil || xs.1 == nil) {
         return [mn, pc, es]
     } else {
@@ -1053,16 +1053,16 @@ func xaAirLCmodParseOpts(_ opts: Any?) -> Any? {
 }
 
 /// True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
-func xaAirLCwListKP(_ k: Any?) -> Any? {
+private func xaAirLCwListKP(_ k: Any?) -> Any? {
     return (k == "pair" || k == "nil" || k == "list" || k == "plist" || k == "ppair")
 }
 
-func xaAirLCwPlistKP(_ k: Any?) -> Any? {
+private func xaAirLCwPlistKP(_ k: Any?) -> Any? {
     return (k == "nil" || k == "plist" || k == "ppair")
 }
 
 /// True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself).
-func xaAirLCwNumKP(_ k: Any?) -> Any? {
+private func xaAirLCwNumKP(_ k: Any?) -> Any? {
     return (k == "fix" || k == "bigint" || k == "int" || k == "f64" || k == "number")
 }
 
@@ -1074,7 +1074,7 @@ func xaAirLCwStP(_ k: Any?) -> Any? {
 }
 
 /// True for an optional nullable kind `(O . inner)`.
-func xaAirLCwOptP(_ k: Any?) -> Any? {
+private func xaAirLCwOptP(_ k: Any?) -> Any? {
     return (pairp(k) && k.0 == "o")
 }
 
@@ -1102,7 +1102,7 @@ func xaAirLCwStPlainLen(_ k: Any?) -> Any? {
 
 /// AIR kind every value of struct/tuple kind `k` has: raw structs and length-indexed typed vectors keep their
 /// own subtag kind, the others are plain vectors.
-func xaAirLCwStBase(_ k: Any?) -> Any? {
+private func xaAirLCwStBase(_ k: Any?) -> Any? {
     if (k.0 == "m" || k.0 == "l") {
         return "map"
     } else if (k.0 == "s" && nth(1, k) == "raw-f64-struct") {
@@ -1119,7 +1119,7 @@ func xaAirLCwStBase(_ k: Any?) -> Any? {
 /// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`,
 /// `tvec`), else `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately
 /// unknown here: no caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
-func xaAirLCwDescKindNonopt(_ d: Any?) -> Any? {
+private func xaAirLCwDescKindNonopt(_ d: Any?) -> Any? {
     if stringp(d) {
         return d
     } else if xaAirLGkOrP(d) != nil {
@@ -1157,7 +1157,7 @@ func xaAirLCwDescKind(_ d: Any?) -> Any? {
 
 /// True when every value of struct/tuple kind `k` passes the guard of struct/tuple kind `g`: equal kinds, an ADT tag
 /// range inside `[base, base + nvars)`, or a plain-vec kind with exact length matching `(S tup n)`.
-func xaAirLCwStSatP(_ k: Any?, _ g: Any?) -> Any? {
+private func xaAirLCwStSatP(_ k: Any?, _ g: Any?) -> Any? {
     if k == g {
         return true
     } else if (pairp(k) && k.0 == "r" && g.0 == "s" && nth(1, g) == "adt") {
@@ -1172,7 +1172,7 @@ func xaAirLCwStSatP(_ k: Any?, _ g: Any?) -> Any? {
 
 /// Join of two struct/tuple kinds: equal kind, hull of two ADT tag ranges (preserving equal length), ADT guard covering
 /// a range, common exact plain-vec length `(S tup n)`, else join of their AIR kinds.
-func xaAirLCwStJoin(_ a: Any?, _ b: Any?) -> Any? {
+private func xaAirLCwStJoin(_ a: Any?, _ b: Any?) -> Any? {
     if a == b {
         return a
     } else if (a.0 == "r" && b.0 == "r") {
@@ -1203,7 +1203,7 @@ func xaAirLCwStJoin(_ a: Any?, _ b: Any?) -> Any? {
 /// True for the members of the AIR `vec` family a `vec` guard accepts (plain vectors, raw f64/i64 structs and the
 /// struct kinds). A length-indexed typed vector (`(S tvec "f64-vec" N)`) is NOT one: `f64-vec` .. `u8-vec` carry
 /// their own header subtags and fail a plain `vec` check.
-func xaAirLCwVecKP(_ k: Any?) -> Any? {
+private func xaAirLCwVecKP(_ k: Any?) -> Any? {
     return (k == "vec" ||
         k == "raw-f64-struct" ||
         k == "raw-i64-struct" ||
@@ -1227,7 +1227,7 @@ func xaAirLCwK1(_ k: Any?) -> Any? {
 }
 
 /// Non-nil projection of a single-value kind (used for short-circuiting non-final `or` operands).
-func xaAirLCwNonnil(_ k: Any?) -> Any? {
+private func xaAirLCwNonnil(_ k: Any?) -> Any? {
     let k1 = xaAirLCwK1(k)
     if k1 == "nil" {
         return "bot"
@@ -1243,7 +1243,7 @@ func xaAirLCwNonnil(_ k: Any?) -> Any? {
 }
 
 /// Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
-func xaAirLCwJoinSlots(_ `as`: Any?, _ bs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwJoinSlots(_ `as`: Any?, _ bs: Any?, _ acc: Any?) -> Any? {
     if (`as` == nil && bs == nil) {
         return ("mv", reverse(acc))
     } else if (`as` == nil || bs == nil) {
@@ -1254,7 +1254,7 @@ func xaAirLCwJoinSlots(_ `as`: Any?, _ bs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Wrap a non-nil joined kind into `(O . j)` unless it is already unknown, multi-value, `nil`, or `list`.
-func xaAirLCwWrapOpt(_ j: Any?) -> Any? {
+private func xaAirLCwWrapOpt(_ j: Any?) -> Any? {
     if (j == "none" || xaAirLCwMvP(j) != nil) {
         return "none"
     } else if j == "bot" {
@@ -1390,7 +1390,7 @@ func xaAirLCwSatP(_ k: Any?, _ g: Any?) -> Any? {
 /// A quoted vector literal reaches the walk as the reader's `(__xa_vec_lit e ...)` marker list, never as a `vecp`,
 /// so it must be classified as a tuple before the `pairp` arm (matching `xa-air-l-emit-quoted`); misreading it as
 /// `"pair"` would elide a `pair` guard on a value that is really a boxed vector.
-func xaAirLCwDatumKind(_ d: Any?) -> Any? {
+private func xaAirLCwDatumKind(_ d: Any?) -> Any? {
     if d == nil {
         return "nil"
     } else if f64p(d) {
@@ -1538,7 +1538,7 @@ func xaAirLCwBiKind(_ bn: Any?, _ argc: Any?, _ kinds: Any?) -> Any? {
 
 /// Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 /// every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
-func xaAirLCwRetKind(_ nm: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwRetKind(_ nm: Any?, _ ctx: Any?) -> Any? {
     return xaAirLCwRetKindRk(xaSbGetVal(nm, ctx[1]), xaSbGetVal(nm, ctx[4]))
 }
 
@@ -1570,7 +1570,7 @@ func xaAirLCwAllSymlitP(_ ms: Any?) -> Any? {
 
 /// xa-air-l-cw-ret-kind for a callee whose signature `sig` and `ret-kinds` entry `rk` (nil when absent) the call site
 /// already read. Signatures are lists and inferred kinds are never nil, so each read decides membership too.
-func xaAirLCwRetKindRk(_ sig: Any?, _ rk: Any?) -> Any? {
+private func xaAirLCwRetKindRk(_ sig: Any?, _ rk: Any?) -> Any? {
     let rg = ((pairp(sig) && pairp(sig.1) && pairp(sig.1.1) && pairp(sig.1.1.1)) ? sig.1.1.1.0 : nil)
     if pairp(rg) {
         if !(rg.1 == nil && nth(1, sig) == 1) {
@@ -1616,7 +1616,7 @@ func xaAirLCwCtxSet(_ ctx: Any?, _ i: Any?, _ v: Any?) -> Any? {
 
 /// Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
 /// mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
-func xaAirLCwEscape(_ nm: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwEscape(_ nm: Any?, _ ctx: Any?) -> Any? {
     if ((xaSbHasP(nm, ctx[0])) != nil || (xaCwhEligP(nm, ctx)) != nil) {
         let lg = ctx[7]
         if lg != nil {
@@ -1633,12 +1633,12 @@ func xaAirLCwEscape(_ nm: Any?, _ ctx: Any?) -> Any? {
 
 /// While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
 /// inferred kind re-queues it.
-func xaAirLCwNoteCall(_ nm: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwNoteCall(_ nm: Any?, _ ctx: Any?) -> Any? {
     return xaAirLCwNoteCallRk(nm, xaSbHasP(nm, ctx[4]), ctx)
 }
 
 /// xa-air-l-cw-note-call given whether `nm` has an inferred kind (`in-rk`).
-func xaAirLCwNoteCallRk(_ nm: Any?, _ inRk: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwNoteCallRk(_ nm: Any?, _ inRk: Any?, _ ctx: Any?) -> Any? {
     let cur = ctx[6]
     if (!stringp(cur) || !(inRk != nil)) {
         return ctx
@@ -1654,14 +1654,14 @@ func xaAirLCwNoteCallRk(_ nm: Any?, _ inRk: Any?, _ ctx: Any?) -> Any? {
 
 /// Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
 /// binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
-func xaAirLCwBind(_ nm: Any?, _ k: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwBind(_ nm: Any?, _ k: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     let sq = env.1
     let vm = env.0
     return (((xaBiAliasP(nm) != nil ? vm : vm.merging([stringToSymbol(nm): ((sq != nil && (xaSbHasP(nm, sq)) != nil) ? "none" : xaAirLCwK1(k))]) { _, new in new }), sq), xaAirLCwEscape(nm, ctx))
 }
 
 /// Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
-func xaAirLCwBindAll(_ names: Any?, _ kinds: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwBindAll(_ names: Any?, _ kinds: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if names == nil {
         return (env, ctx)
     } else {
@@ -1671,7 +1671,7 @@ func xaAirLCwBindAll(_ names: Any?, _ kinds: Any?, _ env: Any?, _ ctx: Any?) -> 
 }
 
 /// Bind `lambda` or `mv-let` names (bare symbols or typed `(x T)` forms) as unknown kinds, returning `(env . ctx)`.
-func xaAirLCwBindUnknown(_ ps: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwBindUnknown(_ ps: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if !pairp(ps) {
         return (env, ctx)
     } else {
@@ -1696,7 +1696,7 @@ func xaAirLCwBindUnknown(_ ps: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
 
 /// Bind `mv-let`/`bind` names to the slots of producer kind `p`: per-slot kinds of a multiple-value kind, a single
 /// value's kind for the first name, `'bot` for all when `p` yields nothing, and unknown otherwise. Returns `(env . ctx)`.
-func xaAirLCwBindMv(_ vars: Any?, _ p: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwBindMv(_ vars: Any?, _ p: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if !pairp(vars) {
         return (env, ctx)
     } else {
@@ -1735,7 +1735,7 @@ func xaAirLCwBindMv(_ vars: Any?, _ p: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
 
 /// Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 /// other captured variable keeps its kind).
-func xaAirLCwForget(_ names: Any?, _ vm: Any?) -> Any? {
+private func xaAirLCwForget(_ names: Any?, _ vm: Any?) -> Any? {
     if names == nil {
         return vm
     } else {
@@ -1749,7 +1749,7 @@ func xaAirLCwForget(_ names: Any?, _ vm: Any?) -> Any? {
 
 /// Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 /// Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
-func xaAirLCwSymKind(_ e: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwSymKind(_ e: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     let vk = env.0[e]
     if vk != nil {
         return (vk, ctx)
@@ -1776,7 +1776,7 @@ func xaAirLCwSymKind(_ e: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
 
 /// Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
 /// re-queues the rest), leaving one kind per expression on the kind stack.
-func xaAirLCwPushArgs(_ exprs: Any?, _ env: Any?, _ ks: Any?) -> Any? {
+private func xaAirLCwPushArgs(_ exprs: Any?, _ env: Any?, _ ks: Any?) -> Any? {
     if pairp(exprs) {
         return (("evs", (exprs, env)), ks)
     } else {
@@ -1786,7 +1786,7 @@ func xaAirLCwPushArgs(_ exprs: Any?, _ env: Any?, _ ks: Any?) -> Any? {
 
 /// Prepend frames evaluating a body sequence (each non-final value popped) so only its last kind remains; an empty
 /// body yields `nil`.
-func xaAirLCwPushSeq(_ body: Any?, _ env: Any?, _ ks: Any?) -> Any? {
+private func xaAirLCwPushSeq(_ body: Any?, _ env: Any?, _ ks: Any?) -> Any? {
     if body == nil {
         return (["push", "nil"], ks)
     } else {
@@ -1795,7 +1795,7 @@ func xaAirLCwPushSeq(_ body: Any?, _ env: Any?, _ ks: Any?) -> Any? {
 }
 
 /// Prepend the frames of a reversed body sequence; `last-p` marks the final expression, whose kind is kept.
-func xaAirLCwPushSeqRev(_ rbody: Any?, _ env: Any?, _ ks: Any?, _ lastP: Any?) -> Any? {
+private func xaAirLCwPushSeqRev(_ rbody: Any?, _ env: Any?, _ ks: Any?, _ lastP: Any?) -> Any? {
     if rbody == nil {
         return ks
     } else {
@@ -1818,7 +1818,7 @@ func xaAirLCwTake(_ vs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Pop `n` kinds and push their join.
-func xaAirLCwPopJoin(_ vs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwPopJoin(_ vs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if (n <= 0 || vs == nil) {
         return (acc, vs)
     } else {
@@ -1827,7 +1827,7 @@ func xaAirLCwPopJoin(_ vs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
-func xaAirLCwBiHead(_ hd: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwBiHead(_ hd: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if (hd == nil || !symbolp(hd)) {
         return nil
     } else if (env.0.index(forKey: hd) != nil) {
@@ -1846,7 +1846,7 @@ func xaAirLCwBiHead(_ hd: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
 
 /// Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
 /// reassigned (`__xa_setq`) or unbound names alone.
-func xaAirLCwNarrow(_ x: Any?, _ k: Any?, _ env: Any?) -> Any? {
+private func xaAirLCwNarrow(_ x: Any?, _ k: Any?, _ env: Any?) -> Any? {
     let vm = env.0
     let cur = vm[x]
     let sq = env.1
@@ -1861,7 +1861,7 @@ func xaAirLCwNarrow(_ x: Any?, _ k: Any?, _ env: Any?) -> Any? {
 
 /// Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 /// `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
-func xaAirLCwRefineAtom(_ tst: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwRefineAtom(_ tst: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if (pairp(tst) &&
         (tst.0 == "__xa_raw_f64_struct_p" || tst.0 == "__xa_raw_i64_struct_p") &&
         xaAirProperListP(tst) != nil &&
@@ -1923,7 +1923,7 @@ func xaAirLCwRefineAtom(_ tst: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Then-scope of an `and` of tests: each atomic conjunct narrows the scope seen by the rest.
-func xaAirLCwRefineAnd(_ conj: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwRefineAnd(_ conj: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     if !pairp(conj) {
         return env
     } else {
@@ -1932,7 +1932,7 @@ func xaAirLCwRefineAnd(_ conj: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Branch scopes of a test: an atomic test, its builtin `null`/`not` negation (scopes swapped), or an `and` form.
-func xaAirLCwRefine(_ tst: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwRefine(_ tst: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
     let bn = ((pairp(tst) && xaAirProperListP(tst) != nil) ? xaAirLCwBiHead(tst.0, env, ctx) : nil)
     if ((bn == "null" || bn == "not") && pairp(tst.1) && tst.1.1 == nil) {
         let r = xaAirLCwRefineAtom(nth(1, tst), env, ctx)
@@ -1945,7 +1945,7 @@ func xaAirLCwRefine(_ tst: Any?, _ env: Any?, _ ctx: Any?) -> Any? {
 }
 
 /// Pair each `and` operand with its scope (narrowed by the atomic tests before it), in reverse order.
-func xaAirLCwAndScopes(_ args: Any?, _ env: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwAndScopes(_ args: Any?, _ env: Any?, _ ctx: Any?, _ acc: Any?) -> Any? {
     if !pairp(args) {
         return acc
     } else {
@@ -1954,7 +1954,7 @@ func xaAirLCwAndScopes(_ args: Any?, _ env: Any?, _ ctx: Any?, _ acc: Any?) -> A
 }
 
 /// Prepend frames for reversed `(expr . scope)` pairs, popping every value but the last.
-func xaAirLCwPushScopedRev(_ rpairs: Any?, _ ks: Any?, _ lastP: Any?) -> Any? {
+private func xaAirLCwPushScopedRev(_ rpairs: Any?, _ ks: Any?, _ lastP: Any?) -> Any? {
     if rpairs == nil {
         return ks
     } else {
@@ -1967,7 +1967,7 @@ func xaAirLCwPushScopedRev(_ rpairs: Any?, _ ks: Any?, _ lastP: Any?) -> Any? {
 }
 
 /// Prepend frames for reversed `or` operands, projecting each non-final result to its non-nil slot-0 kind.
-func xaAirLCwPushOrRev(_ rargs: Any?, _ env: Any?, _ ks: Any?, _ lastP: Any?) -> Any? {
+private func xaAirLCwPushOrRev(_ rargs: Any?, _ env: Any?, _ ks: Any?, _ lastP: Any?) -> Any? {
     if rargs == nil {
         return ks
     } else {
@@ -1981,7 +1981,7 @@ func xaAirLCwPushOrRev(_ rargs: Any?, _ env: Any?, _ ks: Any?, _ lastP: Any?) ->
 }
 
 /// True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
-func xaAirLCwCondHasDef(_ cls: Any?, _ env: Any?, _ fnSigs: Any?) -> Any? {
+private func xaAirLCwCondHasDef(_ cls: Any?, _ env: Any?, _ fnSigs: Any?) -> Any? {
     if cls == nil {
         return nil
     } else if (pairp(cls.0) &&
@@ -1998,7 +1998,7 @@ func xaAirLCwCondHasDef(_ cls: Any?, _ env: Any?, _ fnSigs: Any?) -> Any? {
 
 /// Prepend the frames of reversed `cond` clauses: a default yields its body (or `t`), a 1-element clause its test value,
 /// any other clause its body (in the test's then-scope) after the popped test. Malformed clauses yield `'none`.
-func xaAirLCwPushCondRev(_ rcls: Any?, _ env: Any?, _ ctx: Any?, _ ks: Any?) -> Any? {
+private func xaAirLCwPushCondRev(_ rcls: Any?, _ env: Any?, _ ctx: Any?, _ ks: Any?) -> Any? {
     if rcls == nil {
         return ks
     } else {
@@ -2032,7 +2032,7 @@ func xaAirLCwPushCondRev(_ rcls: Any?, _ env: Any?, _ ctx: Any?, _ ks: Any?) -> 
 }
 
 /// Prepend the frames of reversed `case` clauses (keys are literal data; empty bodies yield `nil`).
-func xaAirLCwPushCaseRev(_ rcls: Any?, _ env: Any?, _ ks: Any?) -> Any? {
+private func xaAirLCwPushCaseRev(_ rcls: Any?, _ env: Any?, _ ks: Any?) -> Any? {
     if rcls == nil {
         return ks
     } else {
@@ -2046,7 +2046,7 @@ func xaAirLCwPushCaseRev(_ rcls: Any?, _ env: Any?, _ ks: Any?) -> Any? {
 }
 
 /// True when some `case` clause is a `t`/`else` default.
-func xaAirLCwCaseHasDef(_ cls: Any?) -> Any? {
+private func xaAirLCwCaseHasDef(_ cls: Any?) -> Any? {
     if cls == nil {
         return nil
     } else if (pairp(cls.0) && xaAirLIsCaseDefaultP(cls.0.0) != nil) {
@@ -2057,7 +2057,7 @@ func xaAirLCwCaseHasDef(_ cls: Any?) -> Any? {
 }
 
 /// Evaluate the next `let*` binding's right-hand side (bound by a `lets` frame), or queue the body once all are bound.
-func xaAirLCwLetsStep(_ bs: Any?, _ body: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwLetsStep(_ bs: Any?, _ body: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
     if bs == nil {
         return xaAirLCwRun(xaAirLCwPushSeq(body, env, ks), vs, ctx)
     } else {
@@ -2112,7 +2112,7 @@ func xaAirLCwThread(_ steps: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: A
 
 /// Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 /// function (a direct call site, or an escape on an arity mismatch), then builtin.
-func xaAirLCwEvCall(_ hd: Any?, _ args: Any?, _ argc: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwEvCall(_ hd: Any?, _ args: Any?, _ argc: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
     if (env.0.index(forKey: hd) != nil) {
         return xaAirLCwRun(xaAirLCwPushArgs(args, env, (["popn", argc, "none"], ks)), vs, ctx)
     } else {
@@ -2163,7 +2163,7 @@ func xaAirLCwPlen(_ xs: Any?, _ n: Int64) -> Int64 {
 
 /// Dispatch a list form, mirroring the special forms of `xa-air-l-eval-call` (anything malformed yields `'none`, since
 /// lowering rejects it anyway). `e` is a pair, so it is a proper list exactly when its argument list is.
-func xaAirLCwEvList(_ e: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwEvList(_ e: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
     return xaAirLCwEvForm(e, xaAirLCwPlen(e.1, 0), env, ks, vs, ctx)
 }
 
@@ -2319,7 +2319,7 @@ func xaAirLCwEvForm(_ e: Any?, _ argc: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?
 }
 
 /// Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
-func xaAirLCwEv(_ e: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwEv(_ e: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
     if e == nil {
         return xaAirLCwRun(ks, ("nil", vs), ctx)
     } else if symbolp(e) {
@@ -2338,7 +2338,7 @@ func xaAirLCwEv(_ e: Any?, _ env: Any?, _ ks: Any?, _ vs: Any?, _ ctx: Any?) -> 
 }
 
 /// Elementwise AND of a candidate's guard proofs with whether each argument kind satisfies its parameter's guard.
-func xaAirLCwAndProofs(_ pg: Any?, _ kinds: Any?, _ old: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwAndProofs(_ pg: Any?, _ kinds: Any?, _ old: Any?, _ acc: Any?) -> Any? {
     if pg == nil {
         return reverse(acc)
     } else {
@@ -2356,7 +2356,7 @@ func xaAirLCwAndProofs(_ pg: Any?, _ kinds: Any?, _ old: Any?, _ acc: Any?) -> A
 
 /// Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
 /// guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
-func xaAirLCwRecord(_ nm: Any?, _ kinds: Any?, _ ctx0: Any?) -> Any? {
+private func xaAirLCwRecord(_ nm: Any?, _ kinds: Any?, _ ctx0: Any?) -> Any? {
     let lg = ctx0[7]
     if lg != nil {
         if ((xaSbHasP(nm, ctx0[0])) != nil || (xaCwhEligP(nm, ctx0)) != nil) {
@@ -2395,7 +2395,7 @@ func xaAirLCwK1All(_ ks: Any?, _ acc: Any?) -> Any? {
 
 /// True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
 /// (`list`, `vec`); every other builtin's result kind depends on its name alone.
-func xaAirLCwBiDepP(_ bn: Any?) -> Any? {
+private func xaAirLCwBiDepP(_ bn: Any?) -> Any? {
     return (bn == "put" ||
         bn == "at" ||
         bn == "list" ||
@@ -2407,7 +2407,7 @@ func xaAirLCwBiDepP(_ bn: Any?) -> Any? {
 
 /// Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 /// nil, so a nil read is a miss). Returns `(kind . ctx)`.
-func xaAirLCwBiMemo(_ bn: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwBiMemo(_ bn: Any?, _ ctx: Any?) -> Any? {
     let hit = xaSbGetVal(bn, ctx[8])
     if hit != nil {
         return (hit, ctx)
@@ -2419,7 +2419,7 @@ func xaAirLCwBiMemo(_ bn: Any?, _ ctx: Any?) -> Any? {
 
 /// Frame interpreter of the closed-world walk over the continuation stack `ks` and kind stack `vs`, returning the final
 /// `(vs . ctx)`; `ctx` is the closed-world context of xa-air-l-cw-ctx-set.
-func xaAirLCwRun(_ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwRun(_ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
     if ks == nil {
         return (vs, ctx)
     } else {
@@ -2536,7 +2536,7 @@ func xaAirLCwRun(_ ks: Any?, _ vs: Any?, _ ctx: Any?) -> Any? {
 
 /// Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
 // !unique: vm: !map, -> !map
-func xaAirLCwParamEnv(_ rnames: Any?, _ pguards: Any?, _ sq: Any?, _ vm: [AnyHashable: Any]) -> [AnyHashable: Any] {
+private func xaAirLCwParamEnv(_ rnames: Any?, _ pguards: Any?, _ sq: Any?, _ vm: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if !pairp(rnames) {
         return vm
     } else {
@@ -2553,7 +2553,7 @@ func xaAirLCwParamEnv(_ rnames: Any?, _ pguards: Any?, _ sq: Any?, _ vm: [AnyHas
 }
 
 /// Mark candidates shadowed by a definition's parameter names as escaped.
-func xaAirLCwMarkNames(_ rnames: Any?, _ ctx: Any?) -> Any? {
+private func xaAirLCwMarkNames(_ rnames: Any?, _ ctx: Any?) -> Any? {
     if !pairp(rnames) {
         return ctx
     } else {
@@ -2597,7 +2597,7 @@ func xaAirLCwScanDefs(_ defs: Any?, _ sqs: Any?, _ ctx: Any?, _ bks: Any?) -> An
 }
 
 /// The setq name set (xa-air-l-scan-setq-names) of every definition body, in definition order.
-func xaAirLCwSetqSets(_ defs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwSetqSets(_ defs: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return reverse(acc)
     } else {
@@ -2646,7 +2646,7 @@ func xaAirLCwBotKinds(_ names: Any?, _ acc: Any?) -> Any? {
 
 /// Push the forms of a body sequence onto the tail-self worklist as `(form . tail-p)` items: the last proper element
 /// with flag `tl`, every other element (an improper tail atom included) non-tail.
-func xaAirLCwTselfSeq(_ forms: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
+private func xaAirLCwTselfSeq(_ forms: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
     if forms == nil {
         return stk
     } else if !pairp(forms) {
@@ -2659,7 +2659,7 @@ func xaAirLCwTselfSeq(_ forms: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
 }
 
 /// Push every element of a (possibly improper) list onto the tail-self worklist as non-tail.
-func xaAirLCwTselfAll(_ xs: Any?, _ stk: Any?) -> Any? {
+private func xaAirLCwTselfAll(_ xs: Any?, _ stk: Any?) -> Any? {
     if xs == nil {
         return stk
     } else if !pairp(xs) {
@@ -2670,7 +2670,7 @@ func xaAirLCwTselfAll(_ xs: Any?, _ stk: Any?) -> Any? {
 }
 
 /// Push the clauses of a `cond` (test non-tail, body tail `tl`; a test-only or malformed clause wholly non-tail).
-func xaAirLCwTselfCond(_ cls: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
+private func xaAirLCwTselfCond(_ cls: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
     if !pairp(cls) {
         return xaAirLCwTselfAll(cls, stk)
     } else {
@@ -2684,7 +2684,7 @@ func xaAirLCwTselfCond(_ cls: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
 }
 
 /// Push the clauses of a `case` (literal keys skipped, body tail `tl`; a malformed clause wholly non-tail).
-func xaAirLCwTselfCase(_ cls: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
+private func xaAirLCwTselfCase(_ cls: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
     if !pairp(cls) {
         return xaAirLCwTselfAll(cls, stk)
     } else {
@@ -2699,7 +2699,7 @@ func xaAirLCwTselfCase(_ cls: Any?, _ tl: Any?, _ stk: Any?) -> Any? {
 
 /// Worklist of xa-air-l-cw-tail-self-p over `(form . tail-p)` items; nil at the first use of `self` that is not the head
 /// of a tail-position call.
-func xaAirLCwTselfLoop(_ stk: Any?, _ `self`: Any?) -> Any? {
+private func xaAirLCwTselfLoop(_ stk: Any?, _ `self`: Any?) -> Any? {
     if stk == nil {
         return true
     } else {
@@ -2749,7 +2749,7 @@ func xaAirLCwTselfLoop(_ stk: Any?, _ `self`: Any?) -> Any? {
 
 /// Push every element of each `let` binding (name, type and right-hand side alike) onto the tail-self worklist as
 /// non-tail, so a binding is never mistaken for a form headed by its name.
-func xaAirLCwTselfBinds(_ bs: Any?, _ stk: Any?) -> Any? {
+private func xaAirLCwTselfBinds(_ bs: Any?, _ stk: Any?) -> Any? {
     if !pairp(bs) {
         if bs == nil {
             return stk
@@ -2881,7 +2881,7 @@ func xaAirLCwGuards(_ d: Any?) -> Any? {
 }
 
 /// Zip scalar parameter guards with struct guard descriptors (a scalar guard wins; there is never both).
-func xaAirLCwGuardsLoop(_ pg: Any?, _ sd: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwGuardsLoop(_ pg: Any?, _ sd: Any?, _ acc: Any?) -> Any? {
     if (pg == nil && sd == nil) {
         return reverse(acc)
     } else {
@@ -2958,7 +2958,7 @@ func xaAirLCwInitProofs(_ names: Any?, _ cands: Any?, _ acc: Any?) -> Any? {
 }
 
 /// One `t` per element of `xs`.
-func xaAirLCwTrues(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwTrues(_ xs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
     } else {
@@ -2968,7 +2968,7 @@ func xaAirLCwTrues(_ xs: Any?, _ acc: Any?) -> Any? {
 
 /// Imported fact for guard kind `g`: `fix`, `(kind K)` for a concrete AIR kind, or nil for the `int`/`list`/`number`
 /// unions, whose values span several kinds (a fixnum-only `fix` fact on an `int` would let a BigInt be read as one).
-func xaAirLCwKindFact(_ g: Any?) -> Any? {
+private func xaAirLCwKindFact(_ g: Any?) -> Any? {
     if g == "fix" {
         return "fix"
     } else if xaAirLGkIntP(g) != nil {
@@ -2983,7 +2983,7 @@ func xaAirLCwKindFact(_ g: Any?) -> Any? {
 /// Drop each proven guard of the guard kinds `cg` (a nil slot in the scalar guards `pg`; a struct/tuple/opt guard is
 /// dropped by `xa-air-l-cw-rewrap-body`) and move its AIR kind onto the parameter spec as a fact (none for nullable `O`);
 /// returns `(params . pguards)`.
-func xaAirLCwRewriteParams(_ ps: Any?, _ cg: Any?, _ pg: Any?, _ proofs: Any?, _ pacc: Any?, _ gacc: Any?) -> Any? {
+private func xaAirLCwRewriteParams(_ ps: Any?, _ cg: Any?, _ pg: Any?, _ proofs: Any?, _ pacc: Any?, _ gacc: Any?) -> Any? {
     if ps == nil {
         return (reverse(pacc), reverse(gacc))
     } else {
@@ -3013,7 +3013,7 @@ func xaAirLCwRewriteParams(_ ps: Any?, _ cg: Any?, _ pg: Any?, _ proofs: Any?, _
 }
 
 /// Per-parameter flags: a struct/tuple/opt guard kind proven at every call site (its body-wrapping guard is dropped).
-func xaAirLCwStDrops(_ cg: Any?, _ proofs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwStDrops(_ cg: Any?, _ proofs: Any?, _ acc: Any?) -> Any? {
     if cg == nil {
         return reverse(acc)
     } else {
@@ -3030,7 +3030,7 @@ func xaAirLCwStDrops(_ cg: Any?, _ proofs: Any?, _ acc: Any?) -> Any? {
 
 /// AIR refinement kind string for the inner type of a dropped `(O . inner)` parameter, or nil for unions
 /// (the `int` union included: no single kind covers both a fixnum and a BigInt).
-func xaAirLCwOptRefineKind(_ inner: Any?) -> Any? {
+private func xaAirLCwOptRefineKind(_ inner: Any?) -> Any? {
     if inner == "fix" {
         return "fix"
     } else if xaAirLGkIntP(inner) != nil {
@@ -3050,7 +3050,7 @@ func xaAirLCwOptRefineKind(_ inner: Any?) -> Any? {
 
 /// Build extra `kst` entries for CW-dropped plain-vec (`(pn 104 len)`, plus `(pn 'st (nf . tag))` for an exact boxed
 /// struct) and optional (`(pn 'opt kind)`) parameters.
-func xaAirLCwDroppedKst(_ rnames: Any?, _ cg: Any?, _ proofs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLCwDroppedKst(_ rnames: Any?, _ cg: Any?, _ proofs: Any?, _ acc: Any?) -> Any? {
     if (rnames == nil || cg == nil) {
         return acc
     } else {
@@ -3081,7 +3081,7 @@ func xaAirLCwRewrapBody(_ sgi: Any?, _ drops: Any?, _ cmod: Any?) -> Any? {
 }
 
 /// True when single return guard list `rg` of a one-value definition is satisfied by its body kind `bk`.
-func xaAirLCwRetProvenP(_ rg: Any?, _ rc: Any?, _ bk: Any?) -> Any? {
+private func xaAirLCwRetProvenP(_ rg: Any?, _ rc: Any?, _ bk: Any?) -> Any? {
     return (pairp(rg) &&
         rg.1 == nil &&
         rc == 1 &&
@@ -3155,7 +3155,7 @@ func xaAirLCwRewriteDefs(_ defs: Any?, _ ctx: Any?, _ bks: Any?, _ cmod: Any?, _
 
 /// True when an AST body contains a form the raw-return lowering does not handle (`catch-return`, `return-val`,
 /// `with-arena`, `__xa_setq`, `__xa_while`) anywhere (worklist walk).
-func xaAirLRccBodyBadP(_ stk: Any?) -> Any? {
+private func xaAirLRccBodyBadP(_ stk: Any?) -> Any? {
     if stk == nil {
         return nil
     } else if !pairp(stk.0) {
@@ -3180,7 +3180,7 @@ func xaAirLRccBodyBadP(_ stk: Any?) -> Any? {
 }
 
 /// Push the last body form of each `cond`/`case` clause (clauses with a body only).
-func xaAirLRccPushClauses(_ cls: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccPushClauses(_ cls: Any?, _ stk: Any?) -> Any? {
     if !pairp(cls) {
         return stk
     } else if (pairp(cls.0) && pairp(cls.0.1)) {
@@ -3248,7 +3248,7 @@ func xaAirLRccTails(_ stk: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Every `lambda` form inside an AST (worklist walk), as a list.
-func xaAirLRccLambdas(_ stk: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccLambdas(_ stk: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else if !pairp(stk.0) {
@@ -3276,7 +3276,7 @@ func xaAirLRccTailMap(_ defs: Any?, _ fnSigs: Any?, _ skip: Any?, _ acc: Any?) -
 }
 
 /// Record each lambda body's tail callees with caller "".
-func xaAirLRccLamTails(_ lams: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccLamTails(_ lams: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
     if lams == nil {
         return acc
     } else {
@@ -3288,7 +3288,7 @@ func xaAirLRccLamTails(_ lams: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Add `caller` to the caller set of every callee in `callees`.
-func xaAirLRccAddCallers(_ callees: Any?, _ caller: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccAddCallers(_ callees: Any?, _ caller: Any?, _ acc: Any?) -> Any? {
     if callees == nil {
         return acc
     } else {
@@ -3302,7 +3302,7 @@ func xaAirLRccAddCallers(_ callees: Any?, _ caller: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when some caller in `callers` other than `self` is outside the raw-return set `rset`.
-func xaAirLRccBadCallerP(_ callers: Any?, _ `self`: Any?, _ rset: Any?) -> Any? {
+private func xaAirLRccBadCallerP(_ callers: Any?, _ `self`: Any?, _ rset: Any?) -> Any? {
     if callers == nil {
         return nil
     } else if (!(callers.0 == `self`) && !((xaSbHasP(callers.0, rset)) != nil)) {
@@ -3313,7 +3313,7 @@ func xaAirLRccBadCallerP(_ callers: Any?, _ `self`: Any?, _ rset: Any?) -> Any? 
 }
 
 /// One pass removing raw-return functions tail-called from outside the set; returns `(rset . changed)`.
-func xaAirLRccRetPass(_ names: Any?, _ tmap: Any?, _ rset: Any?, _ changed: Any?) -> Any? {
+private func xaAirLRccRetPass(_ names: Any?, _ tmap: Any?, _ rset: Any?, _ changed: Any?) -> Any? {
     if names == nil {
         return (rset, changed)
     } else {
@@ -3328,7 +3328,7 @@ func xaAirLRccRetPass(_ names: Any?, _ tmap: Any?, _ rset: Any?, _ changed: Any?
 }
 
 /// Greatest fixpoint of the raw-return set (bounded; on exhaustion no function returns raw).
-func xaAirLRccRetFix(_ tmap: Any?, _ rset: Any?, _ iters: Any?) -> Any? {
+private func xaAirLRccRetFix(_ tmap: Any?, _ rset: Any?, _ iters: Any?) -> Any? {
     if Int64(rset.count) == 0 {
         return rset
     } else if iters <= 0 {
@@ -3345,7 +3345,7 @@ func xaAirLRccRetFix(_ tmap: Any?, _ rset: Any?, _ iters: Any?) -> Any? {
 
 /// Parameter representation list of a live candidate: "f64" where its `f64` guard is proven at every call site and
 /// the body never reassigns the parameter, else "val".
-func xaAirLRccPtys(_ cg: Any?, _ proofs: Any?, _ rnames: Any?, _ sq: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccPtys(_ cg: Any?, _ proofs: Any?, _ rnames: Any?, _ sq: Any?, _ acc: Any?) -> Any? {
     if cg == nil {
         return reverse(acc)
     } else {
@@ -3400,7 +3400,7 @@ func xaAirLRccCapPtys(_ ptys: Any?, _ k: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Applies xa-air-l-rcc-cap-ptys to every entry of a ptys map, dropping entries left with no raw position.
-func xaAirLRccCapMap(_ ks: Any?, _ pm: Any?, _ k: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccCapMap(_ ks: Any?, _ pm: Any?, _ k: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -3412,7 +3412,7 @@ func xaAirLRccCapMap(_ ks: Any?, _ pm: Any?, _ k: Any?, _ acc: Any?) -> Any? {
 /// First pass over the original definitions: parameter representations of live candidates (any parameter count; the
 /// FP register budget is applied afterwards by xa-air-l-rcc-cap-map), and the raw-return seed set (single `f64`
 /// return guard, one result, a body the lowering supports). Returns `(ptys-map . rset)`.
-func xaAirLRccSeed(_ defs: Any?, _ ctx: Any?, _ pm: Any?, _ rset: Any?) -> Any? {
+private func xaAirLRccSeed(_ defs: Any?, _ ctx: Any?, _ pm: Any?, _ rset: Any?) -> Any? {
     if defs == nil {
         return (pm, rset)
     } else {
@@ -3439,7 +3439,7 @@ func xaAirLRccSeed(_ defs: Any?, _ ctx: Any?, _ pm: Any?, _ rset: Any?) -> Any? 
 }
 
 /// Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
-func xaAirLRccHead(_ e: Any?) -> Any? {
+private func xaAirLRccHead(_ e: Any?) -> Any? {
     if (pairp(e) && symbolp(e.0)) {
         return xaBiName(symbolToString(e.0))
     } else {
@@ -3479,7 +3479,7 @@ func xaAirLRccF64OpClass(_ hn: Any?, _ fnSigs: Any?) -> Any? {
 
 /// True when an expression is statically an f64: a literal, a proven-f64 parameter (`fpar`), an f64 builtin result, or
 /// a call to a function with a single `f64` return guard.
-func xaAirLRccKnownF64P(_ e: Any?, _ fpar: Any?, _ fnSigs: Any?) -> Any? {
+private func xaAirLRccKnownF64P(_ e: Any?, _ fpar: Any?, _ fnSigs: Any?) -> Any? {
     if f64p(e) {
         return true
     } else if symbolp(e) {
@@ -3520,7 +3520,7 @@ func xaAirLRccKnownF64P(_ e: Any?, _ fpar: Any?, _ fnSigs: Any?) -> Any? {
 }
 
 /// Push each form of a body under lexical shadow map `shad`: the last with context `ctx`, the others with 'none.
-func xaAirLRccPushBody(_ forms: Any?, _ ctx: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccPushBody(_ forms: Any?, _ ctx: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
     if !pairp(forms) {
         return stk
     } else if !pairp(forms.1) {
@@ -3531,7 +3531,7 @@ func xaAirLRccPushBody(_ forms: Any?, _ ctx: Any?, _ shad: Any?, _ stk: Any?) ->
 }
 
 /// Push every element of a (possibly improper) list with context 'none under `shad`.
-func xaAirLRccPushNone(_ xs: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccPushNone(_ xs: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
     if pairp(xs) {
         return xaAirLRccPushNone(xs.1, shad, ((xs.0, ("none", shad)), stk))
     } else {
@@ -3541,7 +3541,7 @@ func xaAirLRccPushNone(_ xs: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
 
 /// Push the bodies of `cond` clauses (tests 'none, bodies per `xa-air-l-rcc-push-body`), or of `case` clauses when
 /// `case-p` (keys are data), under `shad`.
-func xaAirLRccPushClausesCtx(_ cls: Any?, _ ctx: Any?, _ caseP: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccPushClausesCtx(_ cls: Any?, _ ctx: Any?, _ caseP: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
     if !pairp(cls) {
         return stk
     } else if !pairp(cls.0) {
@@ -3555,7 +3555,7 @@ func xaAirLRccPushClausesCtx(_ cls: Any?, _ ctx: Any?, _ caseP: Any?, _ shad: An
 
 /// True when every value `stk` can produce is statically an f64: the arms of `if`/`cond` and the last form of a
 /// `let`/`let*`/`progn` are followed (worklist walk), each leaf passing `xa-air-l-rcc-known-f64-p`.
-func xaAirLRccKnownF64TailsP(_ stk: Any?, _ fpar: Any?, _ fnSigs: Any?) -> Any? {
+private func xaAirLRccKnownF64TailsP(_ stk: Any?, _ fpar: Any?, _ fnSigs: Any?) -> Any? {
     if stk == nil {
         return true
     } else {
@@ -3577,7 +3577,7 @@ func xaAirLRccKnownF64TailsP(_ stk: Any?, _ fpar: Any?, _ fnSigs: Any?) -> Any? 
 
 /// The last body form of every `cond` clause pushed onto `stk`; a clause without a body or a final clause other than
 /// `t`/`else` makes the `cond` able to yield nil, so it pushes nil (never an f64).
-func xaAirLRccCondTails(_ cls: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccCondTails(_ cls: Any?, _ stk: Any?) -> Any? {
     if !pairp(cls) {
         return (nil, stk)
     } else if !(pairp(cls.0) && pairp(cls.0.1)) {
@@ -3594,7 +3594,7 @@ func xaAirLRccCondTails(_ cls: Any?, _ stk: Any?) -> Any? {
 /// Push the operands of a binary/unary f64 builtin under `shad`: an operand H->L lowering consumes unboxed gets context
 /// 'f64 (a binary operand needs every value of the other operand statically f64, else the cold runtime fallback reads
 /// the box), the others 'none.
-func xaAirLRccPushF64Args(_ args: Any?, _ cls: Any?, _ fpar: Any?, _ fnSigs: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccPushF64Args(_ args: Any?, _ cls: Any?, _ fpar: Any?, _ fnSigs: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
     if (cls == 2 && pairp(args) && pairp(args.1) && args.1.1 == nil) {
         let a = args.0
         let b = args.1.0
@@ -3610,7 +3610,7 @@ func xaAirLRccPushF64Args(_ args: Any?, _ cls: Any?, _ fpar: Any?, _ fnSigs: Any
 
 /// Push the arguments of a raw-convention call under `shad`: one at a raw-`f64` position gets context 'f64 (the caller
 /// unboxes it), the others 'none.
-func xaAirLRccPushCallArgs(_ args: Any?, _ ptys: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccPushCallArgs(_ args: Any?, _ ptys: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
     if !pairp(args) {
         return stk
     } else {
@@ -3657,7 +3657,7 @@ private func xaAirLRccPushLet(_ bs: Any?, _ star: Any?, _ body: Any?, _ tl: Any?
 /// `pm`, an unshadowed packed setter lane, or a tail result of a raw-return function when `rraw`, also through the arms
 /// of an `if`/`cond` and the tail of a `let` in such a position), so H->L lowering never re-boxes `p` and preserves `eq`
 /// object identity. Worklist items are `(expr ctx . shad)`.
-func xaAirLRccUsesOkP(_ stk: Any?, _ p: Any?, _ rraw: Any?, _ fpar: Any?, _ pm: Any?, _ fnSigs: Any?) -> Any? {
+private func xaAirLRccUsesOkP(_ stk: Any?, _ p: Any?, _ rraw: Any?, _ fpar: Any?, _ pm: Any?, _ fnSigs: Any?) -> Any? {
     if stk == nil {
         return true
     } else {
@@ -3748,7 +3748,7 @@ func xaAirLRccUsesOkP(_ stk: Any?, _ p: Any?, _ rraw: Any?, _ fpar: Any?, _ pm: 
 
 /// True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 /// (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
-func xaAirLRccFsetP(_ hn: Any?, _ args: Any?, _ fnSigs: Any?) -> Any? {
+private func xaAirLRccFsetP(_ hn: Any?, _ args: Any?, _ fnSigs: Any?) -> Any? {
     return ((hn == "f64-vec-set" || hn == "f32-vec-set" || hn == "ffi-write-f64" || hn == "ffi-write-f32") &&
         !((xaSbHasP(hn, fnSigs)) != nil) &&
         pairp(args) &&
@@ -3758,12 +3758,12 @@ func xaAirLRccFsetP(_ hn: Any?, _ args: Any?, _ fnSigs: Any?) -> Any? {
 }
 
 /// Push the operands of a packed f64/f32 setter under `shad`: the vector and index with context 'none, the lane value 'f64.
-func xaAirLRccPushSetArgs(_ args: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccPushSetArgs(_ args: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
     return ((nth(2, args), ("f64", shad)), ((args.0, ("none", shad)), ((nth(1, args), ("none", shad)), stk)))
 }
 
 /// Push every element of a list with context `ctx` under `shad` (the branches of an `if`).
-func xaAirLRccPushNoneCtx(_ xs: Any?, _ ctx: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccPushNoneCtx(_ xs: Any?, _ ctx: Any?, _ shad: Any?, _ stk: Any?) -> Any? {
     if pairp(xs) {
         return xaAirLRccPushNoneCtx(xs.1, ctx, shad, ((xs.0, (ctx, shad)), stk))
     } else {
@@ -3772,7 +3772,7 @@ func xaAirLRccPushNoneCtx(_ xs: Any?, _ ctx: Any?, _ shad: Any?, _ stk: Any?) ->
 }
 
 /// Proven-f64 parameter names of a function: the source names at the `f64` positions of `ptys`.
-func xaAirLRccFpar(_ names: Any?, _ ptys: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccFpar(_ names: Any?, _ ptys: Any?, _ acc: Any?) -> Any? {
     if (names == nil || ptys == nil) {
         return acc
     } else {
@@ -3785,7 +3785,7 @@ func xaAirLRccFpar(_ names: Any?, _ ptys: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Re-check each raw position of one function's representation list under parameter shadow map `shad0`; returns the new list.
-func xaAirLRccRecheck(_ names: Any?, _ ptys: Any?, _ body: Any?, _ rraw: Any?, _ fpar: Any?, _ pm: Any?, _ fnSigs: Any?, _ shad0: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccRecheck(_ names: Any?, _ ptys: Any?, _ body: Any?, _ rraw: Any?, _ fpar: Any?, _ pm: Any?, _ fnSigs: Any?, _ shad0: Any?, _ acc: Any?) -> Any? {
     if ptys == nil {
         return reverse(acc)
     } else {
@@ -3806,7 +3806,7 @@ func xaAirLRccRecheck(_ names: Any?, _ ptys: Any?, _ body: Any?, _ rraw: Any?, _
 }
 
 /// One pass of the raw-parameter profitability fixpoint over `defs`; returns `(pm . changed)`.
-func xaAirLRccParamPass(_ defs: Any?, _ pm0: Any?, _ pm: Any?, _ rset: Any?, _ fpars: Any?, _ fnSigs: Any?, _ changed: Any?) -> Any? {
+private func xaAirLRccParamPass(_ defs: Any?, _ pm0: Any?, _ pm: Any?, _ rset: Any?, _ fpars: Any?, _ fnSigs: Any?, _ changed: Any?) -> Any? {
     if defs == nil {
         return (pm, changed)
     } else {
@@ -3850,7 +3850,7 @@ func xaAirLRccParamPass(_ defs: Any?, _ pm0: Any?, _ pm: Any?, _ rset: Any?, _ f
 }
 
 /// Greatest fixpoint of raw parameter positions (bounded; on exhaustion no parameter is raw).
-func xaAirLRccParamFix(_ defs: Any?, _ pm: Any?, _ rset: Any?, _ fpars: Any?, _ fnSigs: Any?, _ iters: Any?) -> Any? {
+private func xaAirLRccParamFix(_ defs: Any?, _ pm: Any?, _ rset: Any?, _ fpars: Any?, _ fnSigs: Any?, _ iters: Any?) -> Any? {
     if Int64(pm.count) == 0 {
         return pm
     } else if iters <= 0 {
@@ -3867,7 +3867,7 @@ func xaAirLRccParamFix(_ defs: Any?, _ pm: Any?, _ rset: Any?, _ fpars: Any?, _ 
 
 /// Statically-f64 name sets of every function in `pm`: its proven-f64 parameters plus the let-bound names
 /// xa-air-l-rcc-let-fpar finds through select chains up to 32 locals deep (a 4-way heap sift-down tournament is 6 deep).
-func xaAirLRccFpars(_ defs: Any?, _ pm: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccFpars(_ defs: Any?, _ pm: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else {
@@ -3887,7 +3887,7 @@ func xaAirLRccFpars(_ defs: Any?, _ pm: Any?, _ fnSigs: Any?, _ acc: Any?) -> An
 /// name already in the set, or an `if` / `cond` / `let` all of whose tails are), so a binary f64 operand paired with
 /// such a local counts as an unboxed use. A bounded fixpoint follows chains of such locals one link per pass, stopping at
 /// a pass that adds nothing; a name bound anywhere to something else stays out. Only profitability depends on it.
-func xaAirLRccLetFpar(_ body: Any?, _ fpar: Any?, _ fnSigs: Any?, _ iters: Int64) -> Any? {
+private func xaAirLRccLetFpar(_ body: Any?, _ fpar: Any?, _ fnSigs: Any?, _ iters: Int64) -> Any? {
     let r = xaAirLRccLetScan([body], fpar, fnSigs, [:], [:])
     let nf = xaAirLRccLetMerge(mapKeys(r.0), r.1, fpar)
     if (iters <= 0 || Int64(nf.count) == Int64(fpar.count)) {
@@ -3898,7 +3898,7 @@ func xaAirLRccLetFpar(_ body: Any?, _ fpar: Any?, _ fnSigs: Any?, _ iters: Int64
 }
 
 /// Adds the names of `ks` absent from `bad` to `fpar`.
-func xaAirLRccLetMerge(_ ks: Any?, _ bad: Any?, _ fpar: Any?) -> Any? {
+private func xaAirLRccLetMerge(_ ks: Any?, _ bad: Any?, _ fpar: Any?) -> Any? {
     if ks == nil {
         return fpar
     } else if (xaSbHasP(ks.0, bad)) != nil {
@@ -3910,7 +3910,7 @@ func xaAirLRccLetMerge(_ ks: Any?, _ bad: Any?, _ fpar: Any?) -> Any? {
 
 /// Worklist walk over expressions `stk` classifying every `let` / `let*` binding name as statically f64 (`good`) or
 /// not (`bad`); returns `(good . bad)`.
-func xaAirLRccLetScan(_ stk: Any?, _ fpar: Any?, _ fnSigs: Any?, _ good: Any?, _ bad: Any?) -> Any? {
+private func xaAirLRccLetScan(_ stk: Any?, _ fpar: Any?, _ fnSigs: Any?, _ good: Any?, _ bad: Any?) -> Any? {
     if stk == nil {
         return (good, bad)
     } else {
@@ -3931,7 +3931,7 @@ func xaAirLRccLetScan(_ stk: Any?, _ fpar: Any?, _ fnSigs: Any?, _ good: Any?, _
 
 /// Classifies the bindings `bs` of one `let` (see xa-air-l-rcc-let-scan), pushing their inits and the body forms `body`
 /// onto `stk`; returns `(good bad stk)`.
-func xaAirLRccLetBinds(_ bs: Any?, _ fpar: Any?, _ fnSigs: Any?, _ good: Any?, _ bad: Any?, _ body: Any?, _ stk: Any?) -> Any? {
+private func xaAirLRccLetBinds(_ bs: Any?, _ fpar: Any?, _ fnSigs: Any?, _ good: Any?, _ bad: Any?, _ body: Any?, _ stk: Any?) -> Any? {
     if !pairp(bs) {
         return [good, bad, xaAirLRccPushAll(body, stk)]
     } else {
@@ -4016,7 +4016,7 @@ func xaAirLRccApply(_ defs: Any?, _ ctx: Any?, _ fcap: Any?, _ fnSigs: Any?) -> 
 }
 
 /// Names of `xs` plus the keys of `m` not already in `xs`.
-func xaAirLRccUnion(_ xs: Any?, _ m: Any?) -> Any? {
+private func xaAirLRccUnion(_ xs: Any?, _ m: Any?) -> Any? {
     return xaAirLRccUnionLoop(mapKeys(m), xaAirLRccNameSet(xs, [:]), xs)
 }
 
@@ -4030,7 +4030,7 @@ func xaAirLRccNameSet(_ xs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Append the names not in `seen`.
-func xaAirLRccUnionLoop(_ ks: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
+private func xaAirLRccUnionLoop(_ ks: Any?, _ seen: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else if (xaSbHasP(ks.0, seen)) != nil {
@@ -4051,7 +4051,7 @@ func xaAirLRccOf(_ nm: Any?, _ fnSigs: Any?) -> Any? {
 }
 
 /// True when at least one non-entry definition carries a single-value return guard eligible for return-guard elision.
-func xaAirLCwAnyRetguardP(_ defs: Any?, _ tfn: Any?) -> Any? {
+private func xaAirLCwAnyRetguardP(_ defs: Any?, _ tfn: Any?) -> Any? {
     if defs == nil {
         return nil
     } else if ({
@@ -4102,7 +4102,7 @@ func xaAirLCwApply(_ sd: Any?, _ cmod: Any?, _ tfn: Any?) -> Any? {
 
 /// True for a single return guard descriptor the inline accessor can test without trapping: none, or one descriptor
 /// `xa-air-l-sacc-gk-ok-p` accepts.
-func xaAirLSaccRgOkP(_ rgs: Any?) -> Any? {
+private func xaAirLSaccRgOkP(_ rgs: Any?) -> Any? {
     if rgs == nil {
         return true
     } else if !pairp(rgs) {
@@ -4118,7 +4118,7 @@ func xaAirLSaccRgOkP(_ rgs: Any?) -> Any? {
 /// (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
 /// or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
 /// nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
-func xaAirLSaccGkOkP(_ gk: Any?) -> Any? {
+private func xaAirLSaccGkOkP(_ gk: Any?) -> Any? {
     if stringp(gk) {
         return (xaAirLGkIntP(gk) != nil || xaAirLKindTestableP(xaAirLGkExpand(gk)) != nil)
     } else if !pairp(gk) {
@@ -4140,7 +4140,7 @@ func xaAirLSaccGkOkP(_ gk: Any?) -> Any? {
 }
 
 /// True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
-func xaAirLSaccGksOkP(_ ms: Any?) -> Any? {
+private func xaAirLSaccGksOkP(_ ms: Any?) -> Any? {
     if ms == nil {
         return true
     } else if !pairp(ms) {
@@ -4154,7 +4154,7 @@ func xaAirLSaccGksOkP(_ ms: Any?) -> Any? {
 
 /// Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
 /// `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
-func xaAirLSaccBodySlot(_ params: Any?, _ body: Any?, _ fnSigs: Any?) -> Any? {
+private func xaAirLSaccBodySlot(_ params: Any?, _ body: Any?, _ fnSigs: Any?) -> Any? {
     if (!pairp(params) || params.1 != nil || !pairp(body) || body.1 != nil) {
         return nil
     } else {
@@ -4213,7 +4213,7 @@ func xaAirLSaccEntry(_ d: Any?, _ fnSigs: Any?, _ cmod: Any?) -> Any? {
 }
 
 /// Mark the signature of every inlinable boxed struct field accessor among `defs` with its descriptor.
-func xaAirLSaccSigs(_ defs: Any?, _ fnSigs: Any?, _ cmod: Any?) -> Any? {
+private func xaAirLSaccSigs(_ defs: Any?, _ fnSigs: Any?, _ cmod: Any?) -> Any? {
     if defs == nil {
         return fnSigs
     } else {
@@ -4240,7 +4240,7 @@ func xaAirLSaccSigs(_ defs: Any?, _ fnSigs: Any?, _ cmod: Any?) -> Any? {
 
 /// Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
 /// instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
-func xaAirLSaccApply(_ sd: Any?, _ cmod: Any?) -> Any? {
+private func xaAirLSaccApply(_ sd: Any?, _ cmod: Any?) -> Any? {
     if (!(xaCmodO2P(cmod) != nil) ||
         xaCmodTyptbl(cmod) == nil ||
         xaCmodTraceFn(cmod) != nil ||
@@ -4268,7 +4268,7 @@ func xaAirLBceApply(_ sd: Any?, _ cmod: Any?) -> Any? {
 }
 
 /// Rebuild every definition record that has a `bcetbl` entry.
-func xaAirLBceDefs(_ defs: Any?, _ bt: Any?, _ acc: Any?) -> Any? {
+private func xaAirLBceDefs(_ defs: Any?, _ bt: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return reverse(acc)
     } else {
@@ -4279,13 +4279,13 @@ func xaAirLBceDefs(_ defs: Any?, _ bt: Any?, _ acc: Any?) -> Any? {
 }
 
 /// One definition record with its parameter specs (slot 1) extended by entry `(ge0s lelens eqls lenks)`.
-func xaAirLBceDef(_ d: Any?, _ ent: Any?) -> Any? {
+private func xaAirLBceDef(_ d: Any?, _ ent: Any?) -> Any? {
     let groups = xaAirLBceClasses(nth(2, ent), nil)
     return (nth(0, d), (xaAirLBceParams(nth(1, d), nth(0, ent), nth(3, ent), groups, nil), d.1.1))
 }
 
 /// Group the parameter names linked by equal-length pairs `prs` into disjoint, transitively closed classes.
-func xaAirLBceClasses(_ prs: Any?, _ groups: Any?) -> Any? {
+private func xaAirLBceClasses(_ prs: Any?, _ groups: Any?) -> Any? {
     if prs == nil {
         return groups
     } else {
@@ -4294,7 +4294,7 @@ func xaAirLBceClasses(_ prs: Any?, _ groups: Any?) -> Any? {
 }
 
 /// Merge the classes of names `a` and `b`.
-func xaAirLBceLink(_ a: Any?, _ b: Any?, _ groups: Any?) -> Any? {
+private func xaAirLBceLink(_ a: Any?, _ b: Any?, _ groups: Any?) -> Any? {
     let ga = xaAirLBceGroupOf(a, groups)
     let gb = xaAirLBceGroupOf(b, groups)
     if (ga != nil && ga == gb) {
@@ -4305,7 +4305,7 @@ func xaAirLBceLink(_ a: Any?, _ b: Any?, _ groups: Any?) -> Any? {
 }
 
 /// The class containing `nm`, else nil.
-func xaAirLBceGroupOf(_ nm: Any?, _ groups: Any?) -> Any? {
+private func xaAirLBceGroupOf(_ nm: Any?, _ groups: Any?) -> Any? {
     if groups == nil {
         return nil
     } else if (xaAirH2lBceMemP(nm, groups.0)) != nil {
@@ -4316,7 +4316,7 @@ func xaAirLBceGroupOf(_ nm: Any?, _ groups: Any?) -> Any? {
 }
 
 /// `groups` without classes `ga` and `gb`.
-func xaAirLBceDropGroups(_ groups: Any?, _ ga: Any?, _ gb: Any?, _ acc: Any?) -> Any? {
+private func xaAirLBceDropGroups(_ groups: Any?, _ ga: Any?, _ gb: Any?, _ acc: Any?) -> Any? {
     if groups == nil {
         return reverse(acc)
     } else if (groups.0 == ga || groups.0 == gb) {
@@ -4327,7 +4327,7 @@ func xaAirLBceDropGroups(_ groups: Any?, _ ga: Any?, _ gb: Any?, _ acc: Any?) ->
 }
 
 /// Index of the class containing `nm` in `groups`, else nil.
-func xaAirLBceGroupIdx(_ nm: Any?, _ groups: Any?, _ i: Any?) -> Any? {
+private func xaAirLBceGroupIdx(_ nm: Any?, _ groups: Any?, _ i: Any?) -> Any? {
     if groups == nil {
         return nil
     } else if (xaAirH2lBceMemP(nm, groups.0)) != nil {
@@ -4349,7 +4349,7 @@ func xaAirLBceAssoc(_ nm: Any?, _ al: Any?) -> Any? {
 }
 
 /// Parameter specs `(name type facts)` with the facts of each name added.
-func xaAirLBceParams(_ ps: Any?, _ ge0s: Any?, _ lenks: Any?, _ groups: Any?, _ acc: Any?) -> Any? {
+private func xaAirLBceParams(_ ps: Any?, _ ge0s: Any?, _ lenks: Any?, _ groups: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -4429,7 +4429,7 @@ func xaAirLScanCmod(_ cmod0: Any?, _ topFn: Any?, _ extSigs: Any?) -> Any? {
 
 /// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 /// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
-func xaAirLLoopOptApply(_ sd: Any?, _ cmod: Any?) -> Any? {
+private func xaAirLLoopOptApply(_ sd: Any?, _ cmod: Any?) -> Any? {
     let lo0 = (xaCmodO2P(cmod) != nil && (xaCmodAcrPreemptP(cmod) != nil ? "acr-preempt" : true) != nil)
     let lo = ((lo0 != nil && xaCmodOptSizeP(cmod) != nil) ? ("size", lo0) : lo0)
     let fast = xaCmodFpContractKey(cmod) == "fp-contract=fast"
@@ -4441,7 +4441,7 @@ func xaAirLLoopOptApply(_ sd: Any?, _ cmod: Any?) -> Any? {
 }
 
 /// Tail-recursive definition loop of xa-air-l-loop-opt-apply.
-func xaAirLLoopOptDefs(_ defs: Any?, _ tag: Any?, _ acc: Any?) -> Any? {
+private func xaAirLLoopOptDefs(_ defs: Any?, _ tag: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return reverse(acc)
     } else {
@@ -4516,7 +4516,7 @@ func xaAirLLowerModCmodOpts(_ cmod: Any?, _ topFn: Any?, _ opts: Any?) -> Any? {
 }
 
 /// Public API: lower module forms to AIR-H with a custom entry function name and pure-closure verification flag.
-func xaAirLowerModFormsOpts(_ modName: Any?, _ forms: Any?, _ topFnName: Any?, _ pureCloVerified: Any?) -> Any? {
+private func xaAirLowerModFormsOpts(_ modName: Any?, _ forms: Any?, _ topFnName: Any?, _ pureCloVerified: Any?) -> Any? {
     return xaAirLowerModFormsExt(modName, forms, topFnName, pureCloVerified, nil)
 }
 
@@ -4526,7 +4526,7 @@ func xaAirLowerModForms(_ modName: Any?, _ forms: Any?, _ topFnName: Any?) -> An
 }
 
 /// Public API: lower module forms to AIR-H using the default `xa_main` entry function name.
-func xaAirLowerForms(_ modName: Any?, _ forms: Any?) -> Any? {
+private func xaAirLowerForms(_ modName: Any?, _ forms: Any?) -> Any? {
     return xaAirLowerModForms(modName, forms, "xa_main")
 }
 

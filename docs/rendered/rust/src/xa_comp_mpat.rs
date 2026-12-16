@@ -30,23 +30,27 @@ pub fn xa_mpat_rec_p(p: Val) -> Val {
 }
 
 /// True for a `(: p T)` type pattern.
-pub fn xa_mpat_ty_p(p: Val) -> Val {
+// local
+fn xa_mpat_ty_p(p: Val) -> Val {
     (xa_mpat_hn(p) == ":")
 }
 
 /// Wraps a compiler-generated pure read so the generic checker types it `any` without typing the read itself:
 /// probe reads may touch keys or slots a member of the scrutinee type lacks, and binder types come from markers.
-pub fn xa_mpat_many(e: Val) -> Val {
+// local
+fn xa_mpat_many(e: Val) -> Val {
     vec![sym("__xa_uniq"), None, e, None, vec![sym("quote"), vec![sym("__xa_many")]]]
 }
 
 /// Builds a 4-slot typing marker `(__xa_uniq nil e nil (quote spec))`.
-pub fn xa_mpat_mark(e: Val, spec: Val) -> Val {
+// local
+fn xa_mpat_mark(e: Val, spec: Val) -> Val {
     vec![sym("__xa_uniq"), None, e, None, vec![sym("quote"), spec]]
 }
 
 /// Splits record pattern items into `(items . open-p)`, rejecting an `&open` that is not the last item.
-pub fn xa_mpat_rec_items(args: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_rec_items(args: Val, acc: Val) -> Val {
     if args.is_none() {
         cons(reverse(acc), None)
     } else if pairp(args).is_none() {
@@ -63,12 +67,14 @@ pub fn xa_mpat_rec_items(args: Val, acc: Val) -> Val {
 }
 
 /// Raises the malformed record field diagnostic for field item `it`.
-pub fn xa_mpat_bad_field(it: Val) -> Val {
+// local
+fn xa_mpat_bad_field(it: Val) -> Val {
     panic!("{}", concat("Match error: malformed record field pattern ", concat(format_sexp(it), ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)")));
 }
 
 /// True for `t` and `nil`, the literal patterns that may never bind.
-pub fn xa_mpat_tnil_p(x: Val) -> Val {
+// local
+fn xa_mpat_tnil_p(x: Val) -> Val {
     if x.is_none() {
         true
     } else {
@@ -81,12 +87,14 @@ pub fn xa_mpat_tnil_p(x: Val) -> Val {
 }
 
 /// Rejects a pun or a defaulted binder that would bind `t` or `nil`.
-pub fn xa_mpat_tnil_err(it: Val, kstr: Val, nm: Val) -> Val {
+// local
+fn xa_mpat_tnil_err(it: Val, kstr: Val, nm: Val) -> Val {
     panic!("{}", concat("Match error: record pattern pun ", concat(format_sexp(it), concat(" cannot bind ", concat(nm, concat("; write (", concat(kstr, " name)")))))));
 }
 
 /// Parses the defaulted field `(:k :opt x dflt)`, whose binder slot must be a variable symbol or `_`.
-pub fn xa_mpat_parse_dflt(it: Val, kstr: Val) -> Val {
+// local
+fn xa_mpat_parse_dflt(it: Val, kstr: Val) -> Val {
     let x = nth(2, it);
     if al_truthy(&(xa_mpat_tnil_p(x))) {
         xa_mpat_tnil_err(it, kstr, (if x.is_none() { "nil" } else { string_downcase(x.to_string()) }))
@@ -99,7 +107,8 @@ pub fn xa_mpat_parse_dflt(it: Val, kstr: Val) -> Val {
 
 /// Parses one record pattern field into `(key mode sub dflt [pun])` with mode "req", "opt" or "dflt"; a pun's
 /// sub-pattern is the binder named after the key, flagged so validation can reject a pun naming a variant.
-pub fn xa_mpat_parse_field(it: Val) -> Val {
+// local
+fn xa_mpat_parse_field(it: Val) -> Val {
     if (pairp(it).is_none() || xa_asm_proper_list_p(it).is_none()) {
         xa_mpat_bad_field(it)
     } else {
@@ -128,7 +137,8 @@ pub fn xa_mpat_parse_field(it: Val) -> Val {
 }
 
 /// Parses field items in written order, rejecting a repeated key.
-pub fn xa_mpat_parse_fields(items: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_parse_fields(items: Val, seen: Val, acc: Val) -> Val {
     if items.is_none() {
         reverse(acc)
     } else {
@@ -149,7 +159,8 @@ pub fn xa_mpat_parse_rec(p: Val) -> Val {
 }
 
 /// Validates a type pattern `(: p T)` and returns `(p . T)`.
-pub fn xa_mpat_parse_ty(p: Val) -> Val {
+// local
+fn xa_mpat_parse_ty(p: Val) -> Val {
     if (al_truthy(&(xa_asm_proper_list_p(p))) && (xa_list_len(p) == 3)) {
         cons(nth(1, p), nth(2, p))
     } else {
@@ -167,7 +178,8 @@ pub fn xa_mpat_field_subs(fs: Val, acc: Val) -> Val {
 }
 
 /// True when a parsed field list holds a defaulted field.
-pub fn xa_mpat_has_dflt_p(fs: Val) -> Val {
+// local
+fn xa_mpat_has_dflt_p(fs: Val) -> Val {
     if fs.is_none() {
         None
     } else if (nth(1, head(fs)) == "dflt") {
@@ -179,7 +191,8 @@ pub fn xa_mpat_has_dflt_p(fs: Val) -> Val {
 
 /// Sub-patterns of a pattern: a record's field patterns (never keys or defaults), a type pattern's inner pattern
 /// (never its type), every argument of another compound pattern, and none for literals.
-pub fn xa_mpat_kids(p: Val) -> Val {
+// local
+fn xa_mpat_kids(p: Val) -> Val {
     let hn = xa_mpat_hn(p);
     if ((hn == "") || (hn == "quote") || (hn == "__xa_vec_lit")) {
         None
@@ -196,7 +209,8 @@ pub fn xa_mpat_kids(p: Val) -> Val {
 
 /// Validates every record and type pattern inside a pattern: shapes, keys, defaults only on binders and never
 /// under an `or`, and no pun or defaulted binder naming a variant. Frames are `(pattern . under-or-p)`.
-pub fn xa_mpat_validate_loop(stk: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_validate_loop(stk: Val, stbl: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -222,7 +236,8 @@ pub fn xa_mpat_validate_loop(stk: Val, stbl: Val) -> Val {
 
 /// Rejects a pun or a defaulted binder whose name is a variant: as a pattern symbol it would test the variant
 /// instead of binding the field.
-pub fn xa_mpat_chk_var_binders(fs: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_chk_var_binders(fs: Val, stbl: Val) -> Val {
     if fs.is_none() {
         true
     } else if al_truthy(&({
@@ -252,7 +267,8 @@ pub fn xa_mpat_chk_var_binders(fs: Val, stbl: Val) -> Val {
 
 /// Explicit-stack scan for a record pattern (`want-rec`) or for any record or type pattern; never parses, so it
 /// is safe on malformed input.
-pub fn xa_mpat_has_loop(stk: Val, want_rec: Val) -> Val {
+// local
+fn xa_mpat_has_loop(stk: Val, want_rec: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -283,14 +299,16 @@ pub fn xa_mpat_rich_p(p: Val) -> Val {
 }
 
 /// True when a pattern contains a record pattern at any depth.
-pub fn xa_mpat_has_rec_p(p: Val) -> Val {
+// local
+fn xa_mpat_has_rec_p(p: Val) -> Val {
     xa_mpat_has_loop(vec![p], true)
 }
 
 /// Explicit-stack rewrite of a pattern for the existing scanners. Mode "dup" keeps binders (a record becomes a
 /// `vec` pattern over its field sub-patterns, a type pattern its inner pattern); mode "mat" replaces every record
 /// and type pattern with a refutable literal, so the ADT matrix never counts them as covering.
-pub fn xa_mpat_view_eval(p: Val, mode: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_view_eval(p: Val, mode: Val, kstk: Val) -> Val {
     let hn = xa_mpat_hn(p);
     if ((hn == "") || (hn == "quote") || (hn == "__xa_vec_lit") || xa_asm_proper_list_p(p).is_none()) {
         xa_mpat_view_cont(p, mode, kstk)
@@ -306,7 +324,8 @@ pub fn xa_mpat_view_eval(p: Val, mode: Val, kstk: Val) -> Val {
 }
 
 /// Starts the rewrite of the items of a compound pattern headed by `hd`.
-pub fn xa_mpat_view_list(hd: Val, items: Val, mode: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_view_list(hd: Val, items: Val, mode: Val, kstk: Val) -> Val {
     if items.is_none() {
         xa_mpat_view_cont(vec![hd], mode, kstk)
     } else {
@@ -315,7 +334,8 @@ pub fn xa_mpat_view_list(hd: Val, items: Val, mode: Val, kstk: Val) -> Val {
 }
 
 /// Continuation of `xa-mpat-view-eval`, rebuilding each compound pattern once its items are rewritten.
-pub fn xa_mpat_view_cont(val: Val, mode: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_view_cont(val: Val, mode: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -331,7 +351,8 @@ pub fn xa_mpat_view_cont(val: Val, mode: Val, kstk: Val) -> Val {
 }
 
 /// Rewrites the pattern of every split clause `(pat hasg guard body)` into its legacy view.
-pub fn xa_mpat_view_scls(scls: Val, mode: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_view_scls(scls: Val, mode: Val, acc: Val) -> Val {
     if scls.is_none() {
         reverse(acc)
     } else {
@@ -341,7 +362,8 @@ pub fn xa_mpat_view_scls(scls: Val, mode: Val, acc: Val) -> Val {
 }
 
 /// Binder symbols of a pattern in a stable order (first `or` alternative), read from its binder-preserving view.
-pub fn xa_mpat_binders(p: Val, allow_adt: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_binders(p: Val, allow_adt: Val, stbl: Val) -> Val {
     let vw = xa_mpat_view_eval(p, "dup", None);
     xa_mac_strs_to_syms(
         reverse(xa_mac_avl_vals_stk(vec![xa_mac_pat_flat_vars_loop(vec![vw], allow_adt, stbl, None)], None)),
@@ -350,7 +372,8 @@ pub fn xa_mpat_binders(p: Val, allow_adt: Val, stbl: Val) -> Val {
 }
 
 /// Rebuilds a record field item around a rewritten sub-pattern `s`.
-pub fn xa_mpat_field_item(f: Val, s: Val) -> Val {
+// local
+fn xa_mpat_field_item(f: Val, s: Val) -> Val {
     let k = string_to_symbol(head(f));
     let mode = nth(1, f);
     if (mode == "req") {
@@ -363,7 +386,8 @@ pub fn xa_mpat_field_item(f: Val, s: Val) -> Val {
 }
 
 /// Rebuilds record field items from parsed fields and rewritten sub-patterns (same order).
-pub fn xa_mpat_field_items(fs: Val, subs: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_field_items(fs: Val, subs: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
     } else {
@@ -372,7 +396,8 @@ pub fn xa_mpat_field_items(fs: Val, subs: Val, acc: Val) -> Val {
 }
 
 /// Splits a compound pattern into `(data . kids)`: data is `("gen" hd)`, `(":" hd T)` or `("rec" hd fields open)`.
-pub fn xa_mpat_decompose(p: Val) -> Val {
+// local
+fn xa_mpat_decompose(p: Val) -> Val {
     let hn = xa_mpat_hn(p);
     if (hn == ":") {
         let pt = xa_mpat_parse_ty(p);
@@ -386,7 +411,8 @@ pub fn xa_mpat_decompose(p: Val) -> Val {
 }
 
 /// Inverse of `xa-mpat-decompose` over rewritten kids.
-pub fn xa_mpat_recompose(data: Val, kids: Val) -> Val {
+// local
+fn xa_mpat_recompose(data: Val, kids: Val) -> Val {
     let kind = head(data);
     if (kind == ":") {
         vec![nth(1, data), head(kids), nth(2, data)]
@@ -402,7 +428,8 @@ pub fn xa_mpat_recompose(data: Val, kids: Val) -> Val {
 }
 
 /// Prepends every alternative of one child to one partial reversed kid list.
-pub fn xa_mpat_cross_one(part: Val, alts: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_cross_one(part: Val, alts: Val, acc: Val) -> Val {
     if alts.is_none() {
         acc
     } else {
@@ -411,7 +438,8 @@ pub fn xa_mpat_cross_one(part: Val, alts: Val, acc: Val) -> Val {
 }
 
 /// Cartesian step: extends every partial kid list with every alternative of the next child (capped at 128).
-pub fn xa_mpat_cross(parts: Val, alts: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_cross(parts: Val, alts: Val, acc: Val) -> Val {
     if (xa_list_len(acc) > 128) {
         panic!("{}", "Match error: or-pattern expansion exceeds 128 branches");
     } else if parts.is_none() {
@@ -422,7 +450,8 @@ pub fn xa_mpat_cross(parts: Val, alts: Val, acc: Val) -> Val {
 }
 
 /// Recomposes every partial kid list into a full pattern.
-pub fn xa_mpat_recompose_all(data: Val, parts: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_recompose_all(data: Val, parts: Val, acc: Val) -> Val {
     if parts.is_none() {
         reverse(acc)
     } else {
@@ -432,7 +461,8 @@ pub fn xa_mpat_recompose_all(data: Val, parts: Val, acc: Val) -> Val {
 
 /// Explicit-stack expansion of a pattern into its `or`-free alternatives, descending only into sub-pattern
 /// positions (never types, keys or defaults).
-pub fn xa_mpat_alts_eval(p: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_alts_eval(p: Val, kstk: Val) -> Val {
     let hn = xa_mpat_hn(p);
     if ((hn == "") || (hn == "quote") || (hn == "__xa_vec_lit") || xa_asm_proper_list_p(p).is_none()) {
         xa_mpat_alts_cont(vec![p], kstk)
@@ -453,7 +483,8 @@ pub fn xa_mpat_alts_eval(p: Val, kstk: Val) -> Val {
 }
 
 /// Continuation of `xa-mpat-alts-eval` combining child alternatives.
-pub fn xa_mpat_alts_cont(val: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_alts_cont(val: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -482,12 +513,14 @@ pub fn xa_mpat_alts_cont(val: Val, kstk: Val) -> Val {
 }
 
 /// Raises the no-runtime-test diagnostic for a raw type (a type parameter, an unknown name, `values`, ...).
-pub fn xa_mpat_untestable(rt: Val) -> Val {
+// local
+fn xa_mpat_untestable(rt: Val) -> Val {
     panic!("{}", concat("Match error: type pattern cannot test ", format_sexp(rt)));
 }
 
 /// Shadow-proof 61-bit fixnum test, the `i64` spelling of `xa-inline-type-guard-base`.
-pub fn xa_mpat_fix_test(v: Val) -> Val {
+// local
+fn xa_mpat_fix_test(v: Val) -> Val {
     vec![
         sym("and"),
         vec![sym("__xa_b_numberp"), v],
@@ -499,7 +532,8 @@ pub fn xa_mpat_fix_test(v: Val) -> Val {
 
 /// Test for a builtin type name (bare containers test their kind only); nil when `nm` is not a builtin. `bool` is
 /// strict everywhere: exactly `t` or `nil`.
-pub fn xa_mpat_tt_prim(nm: Val, v: Val) -> Val {
+// local
+fn xa_mpat_tt_prim(nm: Val, v: Val) -> Val {
     if (nm == "any") {
         true
     } else if al_truthy(&(xa_str_in(nm, "i64", "fixnum"))) {
@@ -554,7 +588,8 @@ pub fn xa_mpat_tt_prim(nm: Val, v: Val) -> Val {
 }
 
 /// Disjunction of the header tests of every variant of a data type record `drec` over symbol `v`.
-pub fn xa_mpat_tt_variants(vmeta: Val, v: Val, stbl: Val, gid: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_tt_variants(vmeta: Val, v: Val, stbl: Val, gid: Val, acc: Val) -> Val {
     if vmeta.is_none() {
         cons(xa_mac_mk_or(reverse(acc)), gid)
     } else {
@@ -575,7 +610,8 @@ pub fn xa_mpat_tt_variants(vmeta: Val, v: Val, stbl: Val, gid: Val, acc: Val) ->
 
 /// Header test of a nominal named `nm` (data type: any variant; struct: its header, including raw unboxed
 /// structs), or nil when `nm` names neither.
-pub fn xa_mpat_tt_nominal(nm: Val, v: Val, stbl: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_tt_nominal(nm: Val, v: Val, stbl: Val, gid: Val) -> Val {
     let drec = xa_sb_get_val(concat("__data_type:", nm), stbl);
     let shit = xa_avl_get(nm, stbl);
     if pairp(drec) {
@@ -598,7 +634,8 @@ pub fn xa_mpat_tt_nominal(nm: Val, v: Val, stbl: Val, gid: Val) -> Val {
 }
 
 /// Test of a type name: a declared nominal shadows only `num` / `number`; otherwise builtins first.
-pub fn xa_mpat_tt_name(rt: Val, v: Val, stbl: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_tt_name(rt: Val, v: Val, stbl: Val, gid: Val) -> Val {
     let nm = string_downcase(rt.to_string());
     let nom = if (xa_builtin_type_name_p(nm).is_none() || al_truthy(&(xa_num_prim_name_p(nm)))) {
         xa_mpat_tt_nominal(nm, v, stbl, gid)
@@ -654,14 +691,16 @@ pub fn xa_mpat_refine_form_p(rt: Val) -> Val {
 }
 
 /// Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`.
-pub fn xa_mpat_tt_rec_start(rt: Val, v: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_tt_rec_start(rt: Val, v: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
     let pr = xa_rec_parse(rt);
     let fr = vec!["rec", v, nth(0, pr), None, None, 0, None, (!(al_truthy(&(nth(1, pr))))), None];
     xa_mpat_tt_rec_next(fr, stbl, gid, kstk)
 }
 
 /// Emits the probes of the next record field and evaluates its type test, or finishes the record test.
-pub fn xa_mpat_tt_rec_next(fr: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_tt_rec_next(fr: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
     let v = nth(1, fr);
     let fields = nth(2, fr);
     if fields.is_none() {
@@ -693,7 +732,8 @@ pub fn xa_mpat_tt_rec_next(fr: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
 }
 
 /// Closes a record test frame into its final expression.
-pub fn xa_mpat_tt_rec_done(fr: Val) -> Val {
+// local
+fn xa_mpat_tt_rec_done(fr: Val) -> Val {
     let v = nth(1, fr);
     let conj = nth(3, fr);
     let cnt = xa_mpat_count_expr(nth(5, fr), nth(6, fr));
@@ -711,7 +751,8 @@ pub fn xa_mpat_tt_rec_done(fr: Val) -> Val {
 }
 
 /// Expected `map-len` of a closed record: `nreq` plus one for each presence flag in `hs` that holds.
-pub fn xa_mpat_count_expr(nreq: Val, hs: Val) -> Val {
+// local
+fn xa_mpat_count_expr(nreq: Val, hs: Val) -> Val {
     if hs.is_none() {
         nreq
     } else {
@@ -720,7 +761,8 @@ pub fn xa_mpat_count_expr(nreq: Val, hs: Val) -> Val {
 }
 
 /// Explicit-stack builder of the runtime test of raw type `rt` over symbol `v`; returns `(expr . gid)`.
-pub fn xa_mpat_tt_eval(rt: Val, v: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_tt_eval(rt: Val, v: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
     if rt.is_none() {
         xa_mpat_tt_cont(vec![sym("__xa_b_null"), v], stbl, gid, kstk)
     } else if (symbolp(rt) && al_truthy(&(xa_trdyn_name_p(string_downcase(rt.to_string()))))) {
@@ -792,7 +834,8 @@ pub fn xa_mpat_tt_eval(rt: Val, v: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
 }
 
 /// Continuation of `xa-mpat-tt-eval`: `or` disjunctions, `?` wrappers and record field conjuncts.
-pub fn xa_mpat_tt_cont(val: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_tt_cont(val: Val, stbl: Val, gid: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         cons(val, gid)
     } else {
@@ -832,18 +875,21 @@ pub fn xa_mpat_type_test(rt: Val, v: Val, stbl: Val, gid: Val) -> Val {
 }
 
 /// True for the wildcard symbol `_`.
-pub fn xa_mpat_wild_p(p: Val) -> Val {
+// local
+fn xa_mpat_wild_p(p: Val) -> Val {
     (symbolp(p) && ((!p.is_none()) && (p.to_string() == "_")))
 }
 
 /// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
-pub fn xa_mpat_fsdx(msdx: Val, kstr: Val, mode: Val, pri: Val, rsum: Val) -> Val {
+// local
+fn xa_mpat_fsdx(msdx: Val, kstr: Val, mode: Val, pri: Val, rsum: Val) -> Val {
     xa_mpat_mark(None, vec![sym("__xa_mfld"), msdx, string_to_symbol(kstr), mode, pri, rsum])
 }
 
 /// Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 /// `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
-pub fn xa_mpat_pc_slots(kids: Val, i: Val, v: Val, sdx: Val, rds: Val, sds: Val, stk: Val, steps: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_pc_slots(kids: Val, i: Val, v: Val, sdx: Val, rds: Val, sds: Val, stk: Val, steps: Val, gid: Val) -> Val {
     if kids.is_none() {
         vec![stk, steps, gid]
     } else {
@@ -859,7 +905,8 @@ pub fn xa_mpat_pc_slots(kids: Val, i: Val, v: Val, sdx: Val, rds: Val, sds: Val,
 }
 
 /// Slot reads `(vec-ref v i)` for i from `i0` over `n` kids, plus their descriptors over `sdx`.
-pub fn xa_mpat_vref_reads(n: Val, i: Val, v: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_vref_reads(n: Val, i: Val, v: Val, acc: Val) -> Val {
     if (n <= 0) {
         reverse(acc)
     } else {
@@ -868,7 +915,8 @@ pub fn xa_mpat_vref_reads(n: Val, i: Val, v: Val, acc: Val) -> Val {
 }
 
 /// Descriptors of variant field reads: `(let ((vs <sdx narrowed to D>)) <typed field read>)` per field.
-pub fn xa_mpat_var_sds(n: Val, i: Val, vs: Val, nsdx: Val, vname: Val, stbl: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_var_sds(n: Val, i: Val, vs: Val, nsdx: Val, vname: Val, stbl: Val, acc: Val) -> Val {
     if (n <= 0) {
         reverse(acc)
     } else {
@@ -880,7 +928,8 @@ pub fn xa_mpat_var_sds(n: Val, i: Val, vs: Val, nsdx: Val, vname: Val, stbl: Val
 /// value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
 /// checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
 /// newtype over the nominal); a struct's fields then read that narrowed value.
-pub fn xa_mpat_pc_nominal(p: Val, v: Val, sdx: Val, apri: Val, rem: Val, steps: Val, gid: Val, ctx: Val) -> Val {
+// local
+fn xa_mpat_pc_nominal(p: Val, v: Val, sdx: Val, apri: Val, rem: Val, steps: Val, gid: Val, ctx: Val) -> Val {
     let stbl = nth(3, ctx);
     let hn = xa_mpat_hn(p);
     let args = tail(p);
@@ -913,7 +962,8 @@ pub fn xa_mpat_pc_nominal(p: Val, v: Val, sdx: Val, apri: Val, rem: Val, steps: 
 }
 
 /// True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
-pub fn xa_mpat_nom_in_stbl_p(nm: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_nom_in_stbl_p(nm: Val, stbl: Val) -> Val {
     let shit = xa_avl_get(nm, stbl);
     (
         pairp(xa_sb_get_val(concat("__data_type:", nm), stbl)) ||
@@ -926,7 +976,8 @@ pub fn xa_mpat_nom_in_stbl_p(nm: Val, stbl: Val) -> Val {
 
 /// Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
 /// (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
-pub fn xa_mpat_rawt_nonnil_loop(stk: Val, stbl: Val, tps: Val) -> Val {
+// local
+fn xa_mpat_rawt_nonnil_loop(stk: Val, stbl: Val, tps: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -1048,13 +1099,15 @@ pub fn xa_mpat_rawt_nonnil_loop(stk: Val, stbl: Val, tps: Val) -> Val {
 }
 
 /// True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
-pub fn xa_mpat_rawt_nonnil_p(rt: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_rawt_nonnil_p(rt: Val, stbl: Val) -> Val {
     xa_mpat_rawt_nonnil_loop(vec![rt], stbl, xa_sb_get_val("__fn_tparams", stbl))
 }
 
 /// True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
 /// `map-has` presence test without changing absent vs present-`nil` behavior.
-pub fn xa_mpat_rejects_nil_p(p: Val, allow_adt: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_rejects_nil_p(p: Val, allow_adt: Val, stbl: Val) -> Val {
     if p.is_none() {
         None
     } else if (al_eq(p, true) || stringp(p) || numberp(p) || f64p(p)) {
@@ -1101,7 +1154,8 @@ pub fn xa_mpat_rejects_nil_p(p: Val, allow_adt: Val, stbl: Val) -> Val {
 
 /// Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
 /// non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
-pub fn xa_mpat_srt_fields_loop(items: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_srt_fields_loop(items: Val, acc: Val) -> Val {
     if items.is_none() {
         reverse(acc)
     } else if (!pairp(items)) {
@@ -1133,7 +1187,8 @@ pub fn xa_mpat_srt_fields_loop(items: Val, acc: Val) -> Val {
 }
 
 /// Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
-pub fn xa_mpat_srt_rec(srt: Val) -> Val {
+// local
+fn xa_mpat_srt_rec(srt: Val) -> Val {
     if (al_truthy(&(xa_rec_type_p(srt))) && al_truthy(&(xa_asm_proper_list_p(srt)))) {
         let fs = xa_mpat_srt_fields_loop(tail(srt), None);
         if ((!fs.is_none()) ||
@@ -1150,7 +1205,8 @@ pub fn xa_mpat_srt_rec(srt: Val) -> Val {
 
 /// Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
 /// `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
-pub fn xa_mpat_field_hkind(f: Val, closed: Val, top: Val, ctx: Val) -> Val {
+// local
+fn xa_mpat_field_hkind(f: Val, closed: Val, top: Val, ctx: Val) -> Val {
     let kstr = head(f);
     let mode = nth(1, f);
     let rinfo = (if al_truthy(&(top)) { nth(4, ctx) } else { None });
@@ -1191,7 +1247,8 @@ pub fn xa_mpat_field_hkind(f: Val, closed: Val, top: Val, ctx: Val) -> Val {
 }
 
 /// Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-pub fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, rsum: Val, ctx: Val, items: Val, hks: Val, nreq: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, rsum: Val, ctx: Val, items: Val, hks: Val, nreq: Val, gid: Val) -> Val {
     if fs.is_none() {
         vec![reverse(items), hks, nreq, gid]
     } else {
@@ -1222,7 +1279,8 @@ pub fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, rsum
 
 /// Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
 /// per-field probe items and the closed count test.
-pub fn xa_mpat_pc_record(p: Val, v: Val, sdx: Val, top: Val, rem: Val, steps: Val, gid: Val, ctx: Val) -> Val {
+// local
+fn xa_mpat_pc_record(p: Val, v: Val, sdx: Val, top: Val, rem: Val, steps: Val, gid: Val, ctx: Val) -> Val {
     let pr = xa_mpat_parse_rec(p);
     let closed = (!(al_truthy(&(nth(1, pr)))));
     let rsum = xa_mpat_summary(p, nth(2, ctx), nth(3, ctx));
@@ -1239,7 +1297,8 @@ pub fn xa_mpat_pc_record(p: Val, v: Val, sdx: Val, top: Val, rem: Val, steps: Va
 
 /// Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
 /// defaulted field probes to Phase 2 so failing arms never touch them.
-pub fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx: Val) -> Val {
+// local
+fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx: Val) -> Val {
     let f = nth(1, it);
     let m = nth(2, it);
     let msdx = nth(3, it);
@@ -1333,7 +1392,8 @@ pub fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx
 }
 
 /// Compiles one pattern item; returns `(stk steps outs gid)`.
-pub fn xa_mpat_pc_pat(it: Val, rem: Val, steps: Val, outs: Val, gid: Val, ctx: Val) -> Val {
+// local
+fn xa_mpat_pc_pat(it: Val, rem: Val, steps: Val, outs: Val, gid: Val, ctx: Val) -> Val {
     let p = nth(1, it);
     let v = nth(2, it);
     let sdx = nth(3, it);
@@ -1399,7 +1459,8 @@ pub fn xa_mpat_pc_pat(it: Val, rem: Val, steps: Val, outs: Val, gid: Val, ctx: V
 }
 
 /// Explicit-stack probe compiler over work items; returns `(steps dflts outs gid)` (steps and dflts newest first).
-pub fn xa_mpat_pc_loop(stk: Val, steps: Val, dflts: Val, outs: Val, gid: Val, ctx: Val) -> Val {
+// local
+fn xa_mpat_pc_loop(stk: Val, steps: Val, dflts: Val, outs: Val, gid: Val, ctx: Val) -> Val {
     if stk.is_none() {
         vec![steps, dflts, outs, gid]
     } else {
@@ -1425,7 +1486,8 @@ pub fn xa_mpat_pc_loop(stk: Val, steps: Val, dflts: Val, outs: Val, gid: Val, ct
 
 /// Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
 /// `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
-pub fn xa_mpat_pc_dflts(ds: Val, binds: Val, outs: Val, gid: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_pc_dflts(ds: Val, binds: Val, outs: Val, gid: Val, stbl: Val) -> Val {
     if ds.is_none() {
         vec![reverse(binds), outs, gid]
     } else {
@@ -1456,7 +1518,8 @@ pub fn xa_mpat_pc_dflts(ds: Val, binds: Val, outs: Val, gid: Val, stbl: Val) -> 
 }
 
 /// Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`.
-pub fn xa_mpat_probe(pat: Val, g: Val, ctx: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_probe(pat: Val, g: Val, ctx: Val, gid: Val) -> Val {
     let r = xa_mpat_pc_loop(vec![vec![0, pat, g, g, true]], None, None, None, gid, ctx);
     let d = xa_mpat_pc_dflts(reverse(nth(1, r)), None, nth(2, r), nth(3, r), nth(3, ctx));
     vec![nth(0, r), nth(0, d), nth(1, d), nth(2, d)]
@@ -1464,7 +1527,8 @@ pub fn xa_mpat_probe(pat: Val, g: Val, ctx: Val, gid: Val) -> Val {
 
 /// Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
 /// (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
-pub fn xa_mpat_fold(steps: Val, acc: Val, fail: Val) -> Val {
+// local
+fn xa_mpat_fold(steps: Val, acc: Val, fail: Val) -> Val {
     if steps.is_none() {
         acc
     } else if al_eq(head(head(steps)), sym("b")) {
@@ -1476,7 +1540,8 @@ pub fn xa_mpat_fold(steps: Val, acc: Val, fail: Val) -> Val {
 }
 
 /// `(tmp sdx)` an alternative recorded for binder `x`, matched case-insensitively.
-pub fn xa_mpat_out_of(x: Val, outs: Val) -> Val {
+// local
+fn xa_mpat_out_of(x: Val, outs: Val) -> Val {
     if outs.is_none() {
         panic!("{}", concat("Match error: or-pattern alternatives must bind identical variables, missing ", x.to_string()));
     } else if (string_downcase(head(head(outs)).to_string()) == string_downcase(x.to_string())) {
@@ -1487,7 +1552,8 @@ pub fn xa_mpat_out_of(x: Val, outs: Val) -> Val {
 }
 
 /// Temporaries (and descriptors) of every binder in `vnames` order: returns `(tmps . sdxs)`.
-pub fn xa_mpat_outs_for(vnames: Val, outs: Val, tmps: Val, sdxs: Val) -> Val {
+// local
+fn xa_mpat_outs_for(vnames: Val, outs: Val, tmps: Val, sdxs: Val) -> Val {
     if vnames.is_none() {
         cons(reverse(tmps), reverse(sdxs))
     } else {
@@ -1497,7 +1563,8 @@ pub fn xa_mpat_outs_for(vnames: Val, outs: Val, tmps: Val, sdxs: Val) -> Val {
 }
 
 /// Success and failure results of an alternative's probe for `nv` binders.
-pub fn xa_mpat_succ(nv: Val, tmps: Val) -> Val {
+// local
+fn xa_mpat_succ(nv: Val, tmps: Val) -> Val {
     if (nv == 0) {
         true
     } else if (nv <= 7) {
@@ -1508,7 +1575,8 @@ pub fn xa_mpat_succ(nv: Val, tmps: Val) -> Val {
 }
 
 /// Failure result matching `xa-mpat-succ`.
-pub fn xa_mpat_fail(nv: Val) -> Val {
+// local
+fn xa_mpat_fail(nv: Val) -> Val {
     if ((nv > 0) && (nv <= 7)) {
         cons(sym("values"), xa_mac_mk_nils((nv + 1), None))
     } else {
@@ -1517,7 +1585,8 @@ pub fn xa_mpat_fail(nv: Val) -> Val {
 }
 
 /// Compiles every alternative into its probe expression; returns `(codes sdx-lists gid)` in order.
-pub fn xa_mpat_alt_codes(alts: Val, vnames: Val, nv: Val, ctx: Val, gid: Val, codes: Val, sdxl: Val) -> Val {
+// local
+fn xa_mpat_alt_codes(alts: Val, vnames: Val, nv: Val, ctx: Val, gid: Val, codes: Val, sdxl: Val) -> Val {
     if alts.is_none() {
         vec![reverse(codes), reverse(sdxl), gid]
     } else {
@@ -1531,7 +1600,8 @@ pub fn xa_mpat_alt_codes(alts: Val, vnames: Val, nv: Val, ctx: Val, gid: Val, co
 }
 
 /// Fresh gensyms, `n` of them; returns `(syms . gid)`.
-pub fn xa_mpat_gensyms(n: Val, gid: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_gensyms(n: Val, gid: Val, acc: Val) -> Val {
     if (n <= 0) {
         cons(reverse(acc), gid)
     } else {
@@ -1541,7 +1611,8 @@ pub fn xa_mpat_gensyms(n: Val, gid: Val, acc: Val) -> Val {
 }
 
 /// Chains alternative probes (reversed list) so the first that matches supplies the binder values.
-pub fn xa_mpat_chain_alts(rcodes: Val, nv: Val, acc: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_chain_alts(rcodes: Val, nv: Val, acc: Val, gid: Val) -> Val {
     if rcodes.is_none() {
         cons(acc, gid)
     } else {
@@ -1566,7 +1637,8 @@ pub fn xa_mpat_chain_alts(rcodes: Val, nv: Val, acc: Val, gid: Val) -> Val {
 }
 
 /// The i-th descriptor of every alternative, de-duplicated, as an `__xa_msrc` spec.
-pub fn xa_mpat_msrc(sdxl: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_msrc(sdxl: Val, i: Val, acc: Val) -> Val {
     if sdxl.is_none() {
         cons(sym("__xa_msrc"), reverse(acc))
     } else {
@@ -1576,7 +1648,8 @@ pub fn xa_mpat_msrc(sdxl: Val, i: Val, acc: Val) -> Val {
 }
 
 /// Binder bindings at the arm site: each binder reads its slot through an `__xa_msrc` typing marker.
-pub fn xa_mpat_site_binds(vnames: Val, slots: Val, sdxl: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_site_binds(vnames: Val, slots: Val, sdxl: Val, i: Val, acc: Val) -> Val {
     if vnames.is_none() {
         reverse(acc)
     } else {
@@ -1585,7 +1658,8 @@ pub fn xa_mpat_site_binds(vnames: Val, slots: Val, sdxl: Val, i: Val, acc: Val) 
 }
 
 /// Slot reads of a packed binder vector `pk` (slot 0 is the success flag).
-pub fn xa_mpat_pk_slots(n: Val, pk: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_pk_slots(n: Val, pk: Val, i: Val, acc: Val) -> Val {
     if (i > n) {
         reverse(acc)
     } else {
@@ -1594,7 +1668,8 @@ pub fn xa_mpat_pk_slots(n: Val, pk: Val, i: Val, acc: Val) -> Val {
 }
 
 /// Symbols occurring in an expression (explicit stack), added to an AVL set.
-pub fn xa_mpat_syms_in(stk: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_syms_in(stk: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else if pairp(head(stk)) {
@@ -1607,7 +1682,8 @@ pub fn xa_mpat_syms_in(stk: Val, acc: Val) -> Val {
 }
 
 /// Keeps the temporaries (newest-first steps) that binders need, transitively; returns binds in order.
-pub fn xa_mpat_needed_binds(steps: Val, need: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_needed_binds(steps: Val, need: Val, acc: Val) -> Val {
     if steps.is_none() {
         acc
     } else if (al_eq(head(head(steps)), sym("b")) &&
@@ -1619,7 +1695,8 @@ pub fn xa_mpat_needed_binds(steps: Val, need: Val, acc: Val) -> Val {
 }
 
 /// Wraps `e` in `let*` over `bnds` when there are any.
-pub fn xa_mpat_let_star_(bnds: Val, e: Val) -> Val {
+// local
+fn xa_mpat_let_star_(bnds: Val, e: Val) -> Val {
     if bnds.is_none() {
         e
     } else {
@@ -1629,7 +1706,8 @@ pub fn xa_mpat_let_star_(bnds: Val, e: Val) -> Val {
 
 /// Record-free single-alternative arm: a pure test, then the binders re-read their positions (pure projections)
 /// inside the accepted branch, exactly like an ordinary pattern arm.
-pub fn xa_mpat_simple_arm(alt: Val, vnames: Val, hasg: Val, guard: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_simple_arm(alt: Val, vnames: Val, hasg: Val, guard: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
     let pr = xa_mpat_probe(alt, nth(0, ctx), ctx, gid);
     let ts = xa_mpat_outs_for(vnames, nth(2, pr), None, None);
     let tst = xa_mpat_fold(nth(0, pr), true, None);
@@ -1646,12 +1724,14 @@ pub fn xa_mpat_simple_arm(alt: Val, vnames: Val, hasg: Val, guard: Val, body: Va
 }
 
 /// True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
-pub fn xa_mpat_trivial_fail_p(e: Val) -> Val {
+// local
+fn xa_mpat_trivial_fail_p(e: Val) -> Val {
     ((!pairp(e)) || (e == vec![sym("__xa_b_error"), "Match failure"]))
 }
 
 /// Number of non-trivial `'t` test steps in `steps`.
-pub fn xa_mpat_count_tests(steps: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_count_tests(steps: Val, acc: Val) -> Val {
     if steps.is_none() {
         acc
     } else if (al_eq(head(head(steps)), true) && (!(al_eq(nth(1, head(steps)), true)))) {
@@ -1662,7 +1742,8 @@ pub fn xa_mpat_count_tests(steps: Val, acc: Val) -> Val {
 }
 
 /// True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
-pub fn xa_mpat_small_expr_loop(stk: Val, n: Val, lim: Val) -> Val {
+// local
+fn xa_mpat_small_expr_loop(stk: Val, n: Val, lim: Val) -> Val {
     if (n > lim) {
         None
     } else if stk.is_none() {
@@ -1675,13 +1756,15 @@ pub fn xa_mpat_small_expr_loop(stk: Val, n: Val, lim: Val) -> Val {
 }
 
 /// True when `e` fits within `lim` AST nodes.
-pub fn xa_mpat_small_expr_p(e: Val, lim: Val) -> Val {
+// local
+fn xa_mpat_small_expr_p(e: Val, lim: Val) -> Val {
     xa_mpat_small_expr_loop(vec![e], 0, lim)
 }
 
 /// Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
 /// defaults and binder bindings without `mv-let` / `values` scaffolding.
-pub fn xa_mpat_direct_rec_arm(alt: Val, vnames: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_direct_rec_arm(alt: Val, vnames: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
     let pr = xa_mpat_probe(alt, nth(0, ctx), ctx, gid);
     let ts = xa_mpat_outs_for(vnames, nth(2, pr), None, None);
     if (xa_mpat_count_tests(nth(0, pr), 0) <= 4) {
@@ -1699,7 +1782,8 @@ pub fn xa_mpat_direct_rec_arm(alt: Val, vnames: Val, body: Val, next: Val, ctx: 
 }
 
 /// Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
-pub fn xa_mpat_mv_wrap(code: Val, sdxl: Val, vnames: Val, nv: Val, hasg: Val, guard: Val, body: Val, next: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_mv_wrap(code: Val, sdxl: Val, vnames: Val, nv: Val, hasg: Val, guard: Val, body: Val, next: Val, gid: Val) -> Val {
     if (nv == 0) {
         cons(
             vec![
@@ -1730,7 +1814,8 @@ pub fn xa_mpat_mv_wrap(code: Val, sdxl: Val, vnames: Val, nv: Val, hasg: Val, gu
 }
 
 /// Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
-pub fn xa_mpat_rich_arm(pat: Val, hasg: Val, guard: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_rich_arm(pat: Val, hasg: Val, guard: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
     let allow_adt = nth(2, ctx);
     let stbl = nth(3, ctx);
     let _v = xa_mpat_validate_loop(vec![cons(pat, None)], stbl);
@@ -1753,7 +1838,8 @@ pub fn xa_mpat_rich_arm(pat: Val, hasg: Val, guard: Val, body: Val, next: Val, c
 
 /// Arm with records or several alternatives: one probe expression yields the success flag and binder values
 /// (`mv-let` up to 7 binders, a packed vector beyond), so nothing is re-probed and no default runs twice.
-pub fn xa_mpat_mv_arm(alts: Val, vnames: Val, nv: Val, hasg: Val, guard: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
+// local
+fn xa_mpat_mv_arm(alts: Val, vnames: Val, nv: Val, hasg: Val, guard: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
     let ac = xa_mpat_alt_codes(alts, vnames, nv, ctx, gid, None, None);
     let rc = reverse(nth(0, ac));
     let ch = xa_mpat_chain_alts(tail(rc), nv, head(rc), nth(2, ac));
@@ -1761,12 +1847,14 @@ pub fn xa_mpat_mv_arm(alts: Val, vnames: Val, nv: Val, hasg: Val, guard: Val, bo
 }
 
 /// True for an irrefutable sub-pattern: a binder or `_`.
-pub fn xa_mpat_irref_p(p: Val, allow_adt: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_irref_p(p: Val, allow_adt: Val, stbl: Val) -> Val {
     al_or(xa_mpat_wild_p(p), || xa_mac_pat_var_sym_p(p, allow_adt, stbl))
 }
 
 /// True when every pattern of `ps` is irrefutable.
-pub fn xa_mpat_all_irref_p(ps: Val, allow_adt: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_all_irref_p(ps: Val, allow_adt: Val, stbl: Val) -> Val {
     if ps.is_none() {
         true
     } else if al_truthy(&(xa_mpat_irref_p(head(ps), allow_adt, stbl))) {
@@ -1777,7 +1865,8 @@ pub fn xa_mpat_all_irref_p(ps: Val, allow_adt: Val, stbl: Val) -> Val {
 }
 
 /// Summary of a literal or quoted atom pattern.
-pub fn xa_mpat_sum_atom(p: Val) -> Val {
+// local
+fn xa_mpat_sum_atom(p: Val) -> Val {
     if p.is_none() {
         vec!["nil"]
     } else if al_eq(p, true) {
@@ -1815,7 +1904,8 @@ pub fn xa_mpat_sum_atom(p: Val) -> Val {
 }
 
 /// Summary of a struct or variant pattern (`args` nil for a nullary variant symbol).
-pub fn xa_mpat_sum_nominal(hn: Val, args: Val, allow_adt: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_sum_nominal(hn: Val, args: Val, allow_adt: Val, stbl: Val) -> Val {
     let shit = xa_avl_get(hn, stbl);
     let vrec = xa_sb_get_val(concat("__data_var:", hn), stbl);
     if (!shit.is_none()) {
@@ -1828,7 +1918,8 @@ pub fn xa_mpat_sum_nominal(hn: Val, args: Val, allow_adt: Val, stbl: Val) -> Val
 }
 
 /// Explicit-stack summary builder (records and `or` recurse through frames).
-pub fn xa_mpat_sum_eval(p: Val, allow_adt: Val, stbl: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_sum_eval(p: Val, allow_adt: Val, stbl: Val, kstk: Val) -> Val {
     let hn = xa_mpat_hn(p);
     if al_truthy(&(xa_mpat_irref_p(p, allow_adt, stbl))) {
         xa_mpat_sum_cont(vec!["w"], allow_adt, stbl, kstk)
@@ -1872,7 +1963,8 @@ pub fn xa_mpat_sum_eval(p: Val, allow_adt: Val, stbl: Val, kstk: Val) -> Val {
 }
 
 /// Continuation of `xa-mpat-sum-eval`.
-pub fn xa_mpat_sum_cont(val: Val, allow_adt: Val, stbl: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_sum_cont(val: Val, allow_adt: Val, stbl: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -1900,17 +1992,20 @@ pub fn xa_mpat_sum_cont(val: Val, allow_adt: Val, stbl: Val, kstk: Val) -> Val {
 }
 
 /// Summary of a top-level arm pattern.
-pub fn xa_mpat_summary(p: Val, allow_adt: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_summary(p: Val, allow_adt: Val, stbl: Val) -> Val {
     xa_mpat_sum_eval(p, allow_adt, stbl, None)
 }
 
 /// Data type of a top-level variant summary (a variant, or an `or` of variants of one data type), else nil.
-pub fn xa_mpat_sum_data(s: Val) -> Val {
+// local
+fn xa_mpat_sum_data(s: Val) -> Val {
     xa_mpat_sum_data_loop(vec![s], None)
 }
 
 /// Worklist of `xa-mpat-sum-data`: every leaf must be a variant summary of the same data type.
-pub fn xa_mpat_sum_data_loop(stk: Val, d: Val) -> Val {
+// local
+fn xa_mpat_sum_data_loop(stk: Val, d: Val) -> Val {
     if stk.is_none() {
         d
     } else if (head(head(stk)) == "var") {
@@ -1927,7 +2022,8 @@ pub fn xa_mpat_sum_data_loop(stk: Val, d: Val) -> Val {
 }
 
 /// Distinct data types of top-level variant summaries.
-pub fn xa_mpat_sum_datas(sums: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_sum_datas(sums: Val, acc: Val) -> Val {
     if sums.is_none() {
         reverse(acc)
     } else {
@@ -1937,7 +2033,8 @@ pub fn xa_mpat_sum_datas(sums: Val, acc: Val) -> Val {
 }
 
 /// Matrix-view clauses whose top-level summary is a variant arm of data type `d`.
-pub fn xa_mpat_data_scls(mscls: Val, sums: Val, d: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_data_scls(mscls: Val, sums: Val, d: Val, acc: Val) -> Val {
     if mscls.is_none() {
         reverse(acc)
     } else {
@@ -1946,7 +2043,8 @@ pub fn xa_mpat_data_scls(mscls: Val, sums: Val, d: Val, acc: Val) -> Val {
 }
 
 /// Variants of `vmeta` that the unguarded variant arms `dscls` do not cover (Maranget matrix per variant).
-pub fn xa_mpat_missing_vars(vmeta: Val, drec: Val, dscls: Val, stbl: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_missing_vars(vmeta: Val, drec: Val, dscls: Val, stbl: Val, acc: Val) -> Val {
     if vmeta.is_none() {
         reverse(acc)
     } else {
@@ -1961,7 +2059,8 @@ pub fn xa_mpat_missing_vars(vmeta: Val, drec: Val, dscls: Val, stbl: Val, acc: V
 }
 
 /// Per data type of the arms: `(data (variants ...) (uncovered-by-variant-arms ...))`.
-pub fn xa_mpat_adt_info(datas: Val, mscls: Val, sums: Val, stbl: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_adt_info(datas: Val, mscls: Val, sums: Val, stbl: Val, acc: Val) -> Val {
     if datas.is_none() {
         reverse(acc)
     } else {
@@ -1977,12 +2076,14 @@ pub fn xa_mpat_adt_info(datas: Val, mscls: Val, sums: Val, stbl: Val, acc: Val) 
 }
 
 /// True for the synthetic wildcard `__xa_msyn` that `if-match` / `when-match` place in their fallback arm.
-pub fn xa_mpat_syn_p(p: Val) -> Val {
+// local
+fn xa_mpat_syn_p(p: Val) -> Val {
     (symbolp(p) && ((!p.is_none()) && (p.to_string() == "__xa_msyn")))
 }
 
 /// Data type of a top-level variant pattern (a variant, a nullary variant symbol or an `or` of them), else nil.
-pub fn xa_mpat_top_data(p: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_top_data(p: Val, stbl: Val) -> Val {
     let hn = (if (symbolp(p) && (!p.is_none()) && (!(al_eq(p, true)))) { string_downcase(p.to_string()) } else { (if al_truthy(&(xa_mpat_rec_p(p))) { "" } else { xa_mpat_hn(p) }) });
     if (hn == "or") {
         if pairp(tail(p)) {
@@ -2003,7 +2104,8 @@ pub fn xa_mpat_top_data(p: Val, stbl: Val) -> Val {
 }
 
 /// Top-level alternatives of a clause pattern: the leaves of nested top-level `or` patterns, else the pattern.
-pub fn xa_mpat_top_alts(stk: Val, acc: Val, n: Val) -> Val {
+// local
+fn xa_mpat_top_alts(stk: Val, acc: Val, n: Val) -> Val {
     if (stk.is_none() || (n > 4096)) {
         reverse(acc)
     } else if ((xa_mpat_hn(head(stk)) == "or") && al_truthy(&(xa_asm_proper_list_p(tail(head(stk)))))) {
@@ -2014,7 +2116,8 @@ pub fn xa_mpat_top_alts(stk: Val, acc: Val, n: Val) -> Val {
 }
 
 /// Scans split clauses for the typed-match triggers; returns `(rich-any rich-top nil-arm datas)`.
-pub fn xa_mpat_scan_scls(scls: Val, stbl: Val, rich: Val, top: Val, nilp: Val, datas: Val) -> Val {
+// local
+fn xa_mpat_scan_scls(scls: Val, stbl: Val, rich: Val, top: Val, nilp: Val, datas: Val) -> Val {
     if scls.is_none() {
         vec![rich, top, nilp, datas]
     } else {
@@ -2024,7 +2127,8 @@ pub fn xa_mpat_scan_scls(scls: Val, stbl: Val, rich: Val, top: Val, nilp: Val, d
 }
 
 /// Folds the top-level alternatives of one clause into the scan state, then continues with the next clause.
-pub fn xa_mpat_scan_alts(scls: Val, stbl: Val, rich: Val, top: Val, nilp: Val, datas: Val, alts: Val) -> Val {
+// local
+fn xa_mpat_scan_alts(scls: Val, stbl: Val, rich: Val, top: Val, nilp: Val, datas: Val, alts: Val) -> Val {
     if alts.is_none() {
         xa_mpat_scan_scls(scls, stbl, rich, top, nilp, datas)
     } else {
@@ -2077,7 +2181,8 @@ pub fn xa_mpat_desyn_clauses(clauses: Val, acc: Val) -> Val {
 }
 
 /// Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
-pub fn xa_mpat_rich_loop(rscls: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_rich_loop(rscls: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, acc: Val) -> Val {
     if rscls.is_none() {
         cons(acc, gid)
     } else {
@@ -2095,7 +2200,8 @@ pub fn xa_mpat_rich_loop(rscls: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: V
 }
 
 /// Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
-pub fn xa_mpat_priors(scls: Val, sums: Val, acc: Val, out: Val) -> Val {
+// local
+fn xa_mpat_priors(scls: Val, sums: Val, acc: Val, out: Val) -> Val {
     if scls.is_none() {
         reverse(out)
     } else {
@@ -2105,7 +2211,8 @@ pub fn xa_mpat_priors(scls: Val, sums: Val, acc: Val, out: Val) -> Val {
 
 /// One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 /// binder arm binds the residual; record and type arms go through the probe compiler.
-pub fn xa_mpat_typed_arm(scl: Val, sum_2: Val, pri: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, next: Val) -> Val {
+// local
+fn xa_mpat_typed_arm(scl: Val, sum_2: Val, pri: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, next: Val) -> Val {
     let pat = nth(0, scl);
     let hasg = nth(1, scl);
     let guard = nth(2, scl);
@@ -2141,7 +2248,8 @@ pub fn xa_mpat_typed_arm(scl: Val, sum_2: Val, pri: Val, g: Val, allow_adt: Val,
 }
 
 /// Typed chain over reversed clauses with their summaries and priors (all reversed).
-pub fn xa_mpat_typed_loop(rscls: Val, rsums: Val, rpris: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_typed_loop(rscls: Val, rsums: Val, rpris: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, acc: Val) -> Val {
     if rscls.is_none() {
         cons(acc, gid)
     } else {
@@ -2152,7 +2260,8 @@ pub fn xa_mpat_typed_loop(rscls: Val, rsums: Val, rpris: Val, g: Val, allow_adt:
 }
 
 /// Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
-pub fn xa_mpat_count_rec_fields(fs: Val, first_p: Val, fset: Val, cnts: Val, order: Val) -> Val {
+// local
+fn xa_mpat_count_rec_fields(fs: Val, first_p: Val, fset: Val, cnts: Val, order: Val) -> Val {
     if fs.is_none() {
         vec![fset, cnts, order]
     } else {
@@ -2166,7 +2275,8 @@ pub fn xa_mpat_count_rec_fields(fs: Val, first_p: Val, fset: Val, cnts: Val, ord
 }
 
 /// Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
-pub fn xa_mpat_run_key_stats(scls: Val, first_p: Val, fset: Val, cnts: Val, order: Val) -> Val {
+// local
+fn xa_mpat_run_key_stats(scls: Val, first_p: Val, fset: Val, cnts: Val, order: Val) -> Val {
     if scls.is_none() {
         vec![fset, cnts, reverse(order)]
     } else {
@@ -2177,7 +2287,8 @@ pub fn xa_mpat_run_key_stats(scls: Val, first_p: Val, fset: Val, cnts: Val, orde
 }
 
 /// Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
-pub fn xa_mpat_select_hoist(order: Val, fset: Val, cnts: Val, lim: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_select_hoist(order: Val, fset: Val, cnts: Val, lim: Val, acc: Val) -> Val {
     if (order.is_none() || (lim <= 0)) {
         reverse(acc)
     } else {
@@ -2192,7 +2303,8 @@ pub fn xa_mpat_select_hoist(order: Val, fset: Val, cnts: Val, lim: Val, acc: Val
 }
 
 /// Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
-pub fn xa_mpat_alloc_fcache(keys: Val, g: Val, mok: Val, gid: Val, fcache: Val, binds: Val) -> Val {
+// local
+fn xa_mpat_alloc_fcache(keys: Val, g: Val, mok: Val, gid: Val, fcache: Val, binds: Val) -> Val {
     if keys.is_none() {
         vec![fcache, reverse(binds), gid]
     } else {
@@ -2207,7 +2319,8 @@ pub fn xa_mpat_alloc_fcache(keys: Val, g: Val, mok: Val, gid: Val, fcache: Val, 
 
 /// Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
 /// top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
-pub fn xa_mpat_chunk_arms(scls: Val, sums: Val, pris: Val, r_scls: Val, r_sums: Val, r_pris: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_chunk_arms(scls: Val, sums: Val, pris: Val, r_scls: Val, r_sums: Val, r_pris: Val, acc: Val) -> Val {
     if scls.is_none() {
         xa_mpat_flush_run(r_scls, r_sums, r_pris, acc)
     } else if al_truthy(&(xa_mpat_rec_p(nth(0, head(scls))))) {
@@ -2227,7 +2340,8 @@ pub fn xa_mpat_chunk_arms(scls: Val, sums: Val, pris: Val, r_scls: Val, r_sums: 
 }
 
 /// Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
-pub fn xa_mpat_flush_run(r_scls: Val, r_sums: Val, r_pris: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_flush_run(r_scls: Val, r_sums: Val, r_pris: Val, acc: Val) -> Val {
     if r_scls.is_none() {
         acc
     } else if tail(r_scls).is_none() {
@@ -2246,7 +2360,8 @@ pub fn xa_mpat_flush_run(r_scls: Val, r_sums: Val, r_pris: Val, acc: Val) -> Val
 }
 
 /// Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
-pub fn xa_mpat_compile_rec_run(ch: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, typed_p: Val, gid: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_compile_rec_run(ch: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, typed_p: Val, gid: Val, acc: Val) -> Val {
     let rscls = nth(1, ch);
     let rsums = nth(2, ch);
     let rpris = nth(3, ch);
@@ -2273,7 +2388,8 @@ pub fn xa_mpat_compile_rec_run(ch: Val, g: Val, allow_adt: Val, stbl: Val, rinfo
 }
 
 /// Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
-pub fn xa_mpat_compile_chunks(rchunks: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, typed_p: Val, gid: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_compile_chunks(rchunks: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, typed_p: Val, gid: Val, acc: Val) -> Val {
     if rchunks.is_none() {
         cons(acc, gid)
     } else {
@@ -2306,7 +2422,8 @@ pub fn xa_mpat_compile_chunks(rchunks: Val, g: Val, allow_adt: Val, stbl: Val, r
 }
 
 /// Summaries of every clause.
-pub fn xa_mpat_summaries(scls: Val, allow_adt: Val, stbl: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_summaries(scls: Val, allow_adt: Val, stbl: Val, acc: Val) -> Val {
     if scls.is_none() {
         reverse(acc)
     } else {
@@ -2315,7 +2432,8 @@ pub fn xa_mpat_summaries(scls: Val, allow_adt: Val, stbl: Val, acc: Val) -> Val 
 }
 
 /// `(pat summary guarded-p synthetic-p)` per arm for the `__xa_mexh` marker.
-pub fn xa_mpat_mexh_arms(scls: Val, sums: Val, synidx: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_mexh_arms(scls: Val, sums: Val, synidx: Val, i: Val, acc: Val) -> Val {
     if scls.is_none() {
         reverse(acc)
     } else {
@@ -2324,7 +2442,8 @@ pub fn xa_mpat_mexh_arms(scls: Val, sums: Val, synidx: Val, i: Val, acc: Val) ->
 }
 
 /// Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`.
-pub fn xa_mpat_syn_split(scls: Val) -> Val {
+// local
+fn xa_mpat_syn_split(scls: Val) -> Val {
     let n = xa_list_len(scls);
     if ((n > 0) && al_truthy(&(xa_mpat_syn_p(head(nth((n - 1), scls)))))) {
         cons((n - 1), xa_mpat_desyn_clauses(scls, None))
@@ -2364,7 +2483,8 @@ pub fn xa_mpat_expand_match(scrut: Val, scls0: Val, stbl0: Val, gid0: Val, kind:
 }
 
 /// Validates the record and type patterns of every clause.
-pub fn xa_mpat_validate_all(scls: Val, stbl: Val) -> Val {
+// local
+fn xa_mpat_validate_all(scls: Val, stbl: Val) -> Val {
     if scls.is_none() {
         true
     } else {
@@ -2379,7 +2499,8 @@ pub fn xa_mpat_bform_name_p(s: Val) -> Val {
 }
 
 /// True for a symbol usable as a binder: not `nil`, `t`, `_`, a keyword, reserved internal name, or empty.
-pub fn xa_mpat_var_ok_p(x: Val) -> Val {
+// local
+fn xa_mpat_var_ok_p(x: Val) -> Val {
     if symbolp(x) {
         if (!x.is_none()) {
             if (!(al_eq(x, true))) {
@@ -2408,7 +2529,8 @@ pub fn xa_mpat_var_ok_p(x: Val) -> Val {
 }
 
 /// True for a binding entry `(x e)` or `((x T) e)`.
-pub fn xa_mpat_bnd_ok_p(b: Val) -> Val {
+// local
+fn xa_mpat_bnd_ok_p(b: Val) -> Val {
     if pairp(b) {
         if al_truthy(&(xa_asm_proper_list_p(b))) {
             if (xa_list_len(b) == 2) {
@@ -2436,7 +2558,8 @@ pub fn xa_mpat_bnd_ok_p(b: Val) -> Val {
 }
 
 /// True when every entry of a binding list is well formed.
-pub fn xa_mpat_bnds_ok_p(bs: Val) -> Val {
+// local
+fn xa_mpat_bnds_ok_p(bs: Val) -> Val {
     if bs.is_none() {
         true
     } else if pairp(bs).is_none() {
@@ -2449,7 +2572,8 @@ pub fn xa_mpat_bnds_ok_p(bs: Val) -> Val {
 }
 
 /// Normalizes the binding spec of `if-some` / `when-some` into a binding list, or raises the shape diagnostic.
-pub fn xa_mpat_some_bnds(nm: Val, spec: Val) -> Val {
+// local
+fn xa_mpat_some_bnds(nm: Val, spec: Val) -> Val {
     if (pairp(spec) && symbolp(head(spec)) && al_truthy(&(xa_mpat_bnd_ok_p(spec)))) {
         vec![spec]
     } else if (pairp(spec) && pairp(head(spec)) && al_truthy(&(xa_mpat_bnds_ok_p(spec)))) {
@@ -2460,13 +2584,15 @@ pub fn xa_mpat_some_bnds(nm: Val, spec: Val) -> Val {
 }
 
 /// Binder of entry `b` as written (`x` or `(x T)`) bound to `e` in a `let` binding.
-pub fn xa_mpat_bnd_as(b: Val, e: Val) -> Val {
+// local
+fn xa_mpat_bnd_as(b: Val, e: Val) -> Val {
     vec![head(b), e]
 }
 
 /// `let` bindings of entries `bs` to gensyms `gs`: every binder reads its gensym through an `__xa_nn` (non-nil)
 /// marker, which both the generic checker and Pass B's local inferencer type as the non-`nil` part.
-pub fn xa_mpat_some_binds(bs: Val, gs: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_some_binds(bs: Val, gs: Val, acc: Val) -> Val {
     if bs.is_none() {
         reverse(acc)
     } else {
@@ -2475,7 +2601,8 @@ pub fn xa_mpat_some_binds(bs: Val, gs: Val, acc: Val) -> Val {
 }
 
 /// The `let*` chain of gensyms: g1 = e1, gi = (if (null g{i-1}) nil (let (<b1..b{i-1}>) ei)).
-pub fn xa_mpat_some_chain(bs: Val, gs: Val, done: Val, dgs: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_some_chain(bs: Val, gs: Val, done: Val, dgs: Val, acc: Val) -> Val {
     if bs.is_none() {
         reverse(acc)
     } else {
@@ -2571,7 +2698,8 @@ pub fn xa_mpat_pslots_p(p: Val) -> Val {
 }
 
 /// Pushes record field items as `(item . "f")` frames, first item on top.
-pub fn xa_mpat_push_items(ritems: Val, rem: Val) -> Val {
+// local
+fn xa_mpat_push_items(ritems: Val, rem: Val) -> Val {
     if ritems.is_none() {
         rem
     } else {
@@ -2581,7 +2709,8 @@ pub fn xa_mpat_push_items(ritems: Val, rem: Val) -> Val {
 
 /// Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
 /// `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
-pub fn xa_mpat_pslot_item(it: Val, rem: Val, full: Val) -> Val {
+// local
+fn xa_mpat_pslot_item(it: Val, rem: Val, full: Val) -> Val {
     if xa_asm_proper_list_p(it).is_none() {
         cons(None, rem)
     } else if (xa_list_len(it) == 4) {
@@ -2608,7 +2737,8 @@ pub fn xa_mpat_pslot_item(it: Val, rem: Val, full: Val) -> Val {
 
 /// Explicit-stack pre-order collection of the type and default slots of a pattern; in `full` mode every maximal
 /// record-and-type-free sub-pattern is a `("P" p)` slot (not descended) and every pun a `("B" sym)` slot.
-pub fn xa_mpat_pslots_loop(stk: Val, acc: Val, full: Val) -> Val {
+// local
+fn xa_mpat_pslots_loop(stk: Val, acc: Val, full: Val) -> Val {
     if stk.is_none() {
         reverse(acc)
     } else {
@@ -2656,7 +2786,8 @@ pub fn xa_mpat_pslots_full(p: Val) -> Val {
 
 /// Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
 /// mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
-pub fn xa_mpat_pfill_item(it: Val, vals: Val, full: Val) -> Val {
+// local
+fn xa_mpat_pfill_item(it: Val, vals: Val, full: Val) -> Val {
     if xa_asm_proper_list_p(it).is_none() {
         cons(it, vals)
     } else if (xa_list_len(it) == 4) {
@@ -2680,7 +2811,8 @@ pub fn xa_mpat_pfill_item(it: Val, vals: Val, full: Val) -> Val {
 }
 
 /// Rebuilds record items in order; returns `(items . vals)`.
-pub fn xa_mpat_pfill_items(items: Val, vals: Val, acc: Val, full: Val) -> Val {
+// local
+fn xa_mpat_pfill_items(items: Val, vals: Val, acc: Val, full: Val) -> Val {
     if items.is_none() {
         cons(reverse(acc), vals)
     } else {
@@ -2690,7 +2822,8 @@ pub fn xa_mpat_pfill_items(items: Val, vals: Val, acc: Val, full: Val) -> Val {
 }
 
 /// Explicit-stack pattern rebuild consuming new slot values in pre-order; returns `(pattern . vals)`.
-pub fn xa_mpat_pfill_eval(p: Val, vals: Val, kstk: Val, full: Val) -> Val {
+// local
+fn xa_mpat_pfill_eval(p: Val, vals: Val, kstk: Val, full: Val) -> Val {
     let hn = xa_mpat_hn(p);
     if (al_truthy(&(full)) && xa_mpat_rich_p(p).is_none()) {
         xa_mpat_pfill_cont(head(vals), tail(vals), kstk, full)
@@ -2721,7 +2854,8 @@ pub fn xa_mpat_pfill_eval(p: Val, vals: Val, kstk: Val, full: Val) -> Val {
 }
 
 /// Continuation of `xa-mpat-pfill-eval`.
-pub fn xa_mpat_pfill_cont(val: Val, vals: Val, kstk: Val, full: Val) -> Val {
+// local
+fn xa_mpat_pfill_cont(val: Val, vals: Val, kstk: Val, full: Val) -> Val {
     if kstk.is_none() {
         cons(val, vals)
     } else {
@@ -2761,7 +2895,8 @@ pub fn xa_mpat_dflt_exprs(p: Val) -> Val {
 }
 
 /// Keeps the values of `("D" e)` slots.
-pub fn xa_mpat_dflt_exprs_loop(slots: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_dflt_exprs_loop(slots: Val, acc: Val) -> Val {
     if slots.is_none() {
         reverse(acc)
     } else if (head(head(slots)) == "D") {
@@ -2773,7 +2908,8 @@ pub fn xa_mpat_dflt_exprs_loop(slots: Val, acc: Val) -> Val {
 
 /// Refined-alias marking for `xa-ref-desugar`: wraps the type of every type pattern that names a refined alias in
 /// `(__xa_refined T)`, since refined aliases are erased to their base type before the checker sees the pattern.
-pub fn xa_mpat_ref_mark_slots(slots: Val, rtab: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_ref_mark_slots(slots: Val, rtab: Val, acc: Val) -> Val {
     if slots.is_none() {
         reverse(acc)
     } else {
@@ -2791,7 +2927,8 @@ pub fn xa_mpat_ref_mark_slots(slots: Val, rtab: Val, acc: Val) -> Val {
 }
 
 /// True when a raw type mentions a refined alias name of `rtab` (outside quotes).
-pub fn xa_mpat_names_refined_p(stk: Val, rtab: Val) -> Val {
+// local
+fn xa_mpat_names_refined_p(stk: Val, rtab: Val) -> Val {
     if stk.is_none() {
         None
     } else if (symbolp(head(stk)) &&
@@ -2808,7 +2945,8 @@ pub fn xa_mpat_names_refined_p(stk: Val, rtab: Val) -> Val {
 }
 
 /// Marks refined-alias pattern types in the clauses of every `match` in `forms` (explicit-stack tree rebuild).
-pub fn xa_mpat_ref_mark_eval(e: Val, rtab: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_ref_mark_eval(e: Val, rtab: Val, kstk: Val) -> Val {
     if pairp(e).is_none() {
         xa_mpat_ref_mark_cont(e, rtab, kstk)
     } else if (xa_mpat_hn(e) == "quote") {
@@ -2840,7 +2978,8 @@ pub fn xa_mpat_ref_mark_eval(e: Val, rtab: Val, kstk: Val) -> Val {
 }
 
 /// Continuation of `xa-mpat-ref-mark-eval`; restores the `match` head after its clauses were marked.
-pub fn xa_mpat_ref_mark_cont(val: Val, rtab: Val, kstk: Val) -> Val {
+// local
+fn xa_mpat_ref_mark_cont(val: Val, rtab: Val, kstk: Val) -> Val {
     if kstk.is_none() {
         val
     } else {
@@ -2857,7 +2996,8 @@ pub fn xa_mpat_ref_mark_cont(val: Val, rtab: Val, kstk: Val) -> Val {
 }
 
 /// Restores the head a marking sentinel stands for.
-pub fn xa_mpat_ref_unsentinel(r: Val) -> Val {
+// local
+fn xa_mpat_ref_unsentinel(r: Val) -> Val {
     if al_eq(head(r), sym("__xa_mrm_match")) {
         cons(sym("match"), tail(r))
     } else if al_eq(head(r), sym("__xa_mrm_if_match")) {
@@ -2870,7 +3010,8 @@ pub fn xa_mpat_ref_unsentinel(r: Val) -> Val {
 }
 
 /// Marks the patterns of match clauses.
-pub fn xa_mpat_ref_mark_cls(cls: Val, rtab: Val, acc: Val) -> Val {
+// local
+fn xa_mpat_ref_mark_cls(cls: Val, rtab: Val, acc: Val) -> Val {
     if pairp(cls).is_none() {
         xa_rev_prepend(acc, cls)
     } else if (pairp(head(cls)) && al_truthy(&(xa_mpat_pslots_p(head(head(cls)))))) {
@@ -2896,7 +3037,8 @@ pub fn xa_mpat_ref_mark(forms: Val, rtab: Val) -> Val {
 
 /// `(name . target)` of every plain or generic `(type Name Target)` / `(type (Name a ...) Target)` alias at top level
 /// or in a module body.
-pub fn xa_mpat_alias_defs(stk: Val, acc: Val, n: Val) -> Val {
+// local
+fn xa_mpat_alias_defs(stk: Val, acc: Val, n: Val) -> Val {
     if (stk.is_none() || (n > 1000000)) {
         acc
     } else {
@@ -2929,7 +3071,8 @@ pub fn xa_mpat_ref_closure(defs: Val, rtab: Val, n: Val) -> Val {
 }
 
 /// One closure pass; returns `(rtab . changed-p)`.
-pub fn xa_mpat_ref_closure_step(defs: Val, rtab: Val, changed: Val) -> Val {
+// local
+fn xa_mpat_ref_closure_step(defs: Val, rtab: Val, changed: Val) -> Val {
     if defs.is_none() {
         cons(rtab, changed)
     } else if ((xa_avl_get(head(head(defs)), rtab)).is_none() &&

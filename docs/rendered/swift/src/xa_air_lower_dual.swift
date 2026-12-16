@@ -493,7 +493,7 @@ func xaAirW13bModeOnP(_ cmod: Any?) -> Any? {
 }
 
 /// Name of the raw worker of dual-entry function `nm`.
-func xaAirLDualWname(_ nm: Any?) -> Any? {
+private func xaAirLDualWname(_ nm: Any?) -> Any? {
     return "__air_lam_" + nm + "_f64"
 }
 
@@ -522,7 +522,7 @@ func xaAirLDualRoot(_ fname: Any?, _ fnSigs: Any?) -> Any? {
 /// a worker name free both as a definition and as a parameter (the wrapper's call of the worker would reach the
 /// parameter), no local binding of an f64 builtin name (xa-air-l-dual-shadow-p), and not an -O2 inlinable struct field
 /// accessor (7c inlines those instead).
-func xaAirLDualCandP(_ d: Any?, _ locals: Any?, _ exports: Any?, _ fnSigs: Any?, _ cmod: Any?, _ tfn: Any?) -> Any? {
+private func xaAirLDualCandP(_ d: Any?, _ locals: Any?, _ exports: Any?, _ fnSigs: Any?, _ cmod: Any?, _ tfn: Any?) -> Any? {
     let nm = nth(0, d)
     let rg = nth(7, d)
     return (stringp(nm) &&
@@ -547,14 +547,14 @@ func xaAirLDualCandP(_ d: Any?, _ locals: Any?, _ exports: Any?, _ fnSigs: Any?,
 /// True when `d` binds the name of an f64 builtin the unboxed convention reads as an unboxed use
 /// (xa-air-l-rcc-f64-op-class) as a parameter, a `let`/`let*`/`bind`/`mv-let`/`lambda` binder or a `match` pattern
 /// variable: a call of that local would get a raw parameter re-boxed, a new object in place of the caller's.
-func xaAirLDualShadowP(_ d: Any?) -> Any? {
+private func xaAirLDualShadowP(_ d: Any?) -> Any? {
     return ((xaAirLDualBindersOpP(nth(9, d))) != nil ||
         (xaAirLDualBindersOpP(nth(1, d))) != nil ||
         (xaAirLDualShadowScan((pairp(nth(4, d)) ? nth(4, d) : nil))) != nil)
 }
 
 /// True when a symbol or string anywhere in the worklist `stk` (a `match` pattern, deep) names an f64 builtin.
-func xaAirLDualOpNamesP(_ stk: Any?) -> Any? {
+private func xaAirLDualOpNamesP(_ stk: Any?) -> Any? {
     if stk == nil {
         return nil
     } else if pairp(stk.0) {
@@ -567,7 +567,7 @@ func xaAirLDualOpNamesP(_ stk: Any?) -> Any? {
 }
 
 /// True when binder `b` (a string or symbol) names an f64 builtin the unboxed convention reads as an unboxed use.
-func xaAirLDualOpNameP(_ b: Any?) -> Any? {
+private func xaAirLDualOpNameP(_ b: Any?) -> Any? {
     let h = ({
         if stringp(b) {
             return xaBiName(b)
@@ -586,7 +586,7 @@ func xaAirLDualOpNameP(_ b: Any?) -> Any? {
 }
 
 /// True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p).
-func xaAirLDualShadowScan(_ stk: Any?) -> Any? {
+private func xaAirLDualShadowScan(_ stk: Any?) -> Any? {
     if stk == nil {
         return nil
     } else if !pairp(stk.0) {
@@ -607,7 +607,7 @@ func xaAirLDualShadowScan(_ stk: Any?) -> Any? {
 }
 
 /// True when a binder list `bs` (names, `(name init)` or `((name type) init)` forms) names an f64 builtin.
-func xaAirLDualBindersOpP(_ bs: Any?) -> Any? {
+private func xaAirLDualBindersOpP(_ bs: Any?) -> Any? {
     if !pairp(bs) {
         return xaAirLDualOpNameP(bs)
     } else if (xaAirLDualOpNameP(
@@ -628,7 +628,7 @@ func xaAirLDualBindersOpP(_ bs: Any?) -> Any? {
 }
 
 /// True when the pattern of a `match` clause of `cls` holds an f64 builtin name (a pattern variable).
-func xaAirLDualPatternsOpP(_ cls: Any?) -> Any? {
+private func xaAirLDualPatternsOpP(_ cls: Any?) -> Any? {
     if !pairp(cls) {
         return nil
     } else if (pairp(cls.0) && xaAirLDualOpNamesP([cls.0.0]) != nil) {
@@ -639,7 +639,7 @@ func xaAirLDualPatternsOpP(_ cls: Any?) -> Any? {
 }
 
 /// True when a guard list holds an `f64` scalar guard.
-func xaAirLDualF64P(_ gs: Any?) -> Any? {
+private func xaAirLDualF64P(_ gs: Any?) -> Any? {
     if !pairp(gs) {
         return nil
     } else if gs.0 == "f64" {
@@ -650,7 +650,7 @@ func xaAirLDualF64P(_ gs: Any?) -> Any? {
 }
 
 /// True when `names` is a list of exactly `n` strings.
-func xaAirLDualNamesP(_ names: Any?, _ n: Any?) -> Any? {
+private func xaAirLDualNamesP(_ names: Any?, _ n: Any?) -> Any? {
     if names == nil {
         return n == 0
     } else if (!pairp(names) || !stringp(names.0)) {
@@ -706,7 +706,7 @@ func xaAirLDualMerge(_ ks: Any?, _ src: Any?, _ m: Any?) -> Any? {
 }
 
 /// Set `acc` plus each key of `ks` that set `b` holds (`in-p` true) or lacks (`in-p` nil).
-func xaAirLDualFilter(_ ks: Any?, _ b: Any?, _ inP: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualFilter(_ ks: Any?, _ b: Any?, _ inP: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -721,7 +721,7 @@ func xaAirLDualFilter(_ ks: Any?, _ b: Any?, _ inP: Any?, _ acc: Any?) -> Any? {
 
 /// Closed-world context `ctx` with escaped set (slot 3) `esc`, boxed-return set (slot 13) `noraw` and set (slot 14)
 /// `skip` of the functions only ever entered from outside (xa-air-l-rcc-tail-map).
-func xaAirLDualCtx(_ ctx: Any?, _ esc: Any?, _ noraw: Any?, _ skip: Any?) -> Any? {
+private func xaAirLDualCtx(_ ctx: Any?, _ esc: Any?, _ noraw: Any?, _ skip: Any?) -> Any? {
     return [
         ctx[0],
         ctx[1],
@@ -756,13 +756,13 @@ func xaAirLDualSkip(_ ctx: Any?) -> Any? {
 }
 
 /// Closed-world W13-B worker name for non-escaped `def-` function `nm` (`_rmv`, `_rmv6` on Win64, or `_cwv2`).
-func xaAirW13bCwWname(_ nm: Any?, _ sfx: Any?) -> Any? {
+private func xaAirW13bCwWname(_ nm: Any?, _ sfx: Any?) -> Any? {
     return "__air_lam_" + nm + sfx
 }
 
 /// Collect closed-world `def-` functions in `cands0` (not in `esc`, not in `duals`, free worker name) eligible for
 /// W13-B `raw-mv` (`2 <= retcnt <= 8`) or `raw-f64-v2` (`> 8` raw f64 params on non-Win64), returning `nm -> wname`.
-func xaAirW13bCwWorkers(_ defs: Any?, _ cands0: Any?, _ esc: Any?, _ duals: Any?, _ fs: Any?, _ win64P: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bCwWorkers(_ defs: Any?, _ cands0: Any?, _ esc: Any?, _ duals: Any?, _ fs: Any?, _ win64P: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else {
@@ -805,7 +805,7 @@ func xaAirW13bCwWorkers(_ defs: Any?, _ cands0: Any?, _ esc: Any?, _ duals: Any?
 }
 
 /// Tag a worker function's `fn-sigs` entry with internal `'w13b-worker` marker and `kind` (never set on user fns).
-func xaAirW13bMarkWorkerSig(_ sig: Any?, _ kind: Any?) -> Any? {
+private func xaAirW13bMarkWorkerSig(_ sig: Any?, _ kind: Any?) -> Any? {
     return [
         nth(0, sig),
         nth(1, sig),
@@ -830,7 +830,7 @@ func xaAirW13bDefAttrs(_ fname: Any?, _ fnsigs: Any?, _ attrs: Any?) -> Any? {
 }
 
 /// Redirect `fn-sigs` entries for closed-world `def-` workers `ks` (`nm -> wn`) via `'dual wn` (no boxed wrapper).
-func xaAirW13bCwSigs(_ ks: Any?, _ cwm: Any?, _ fs: Any?) -> Any? {
+private func xaAirW13bCwSigs(_ ks: Any?, _ cwm: Any?, _ fs: Any?) -> Any? {
     if ks == nil {
         return fs
     } else {
@@ -869,7 +869,7 @@ func xaAirW13bNNils(_ n: Any?, _ acc: Any?) -> Any? {
 
 /// Tiny unreachable stub for a closed-world `def-` redirected to its worker `wn` (keeps `xfn_<fid>` defined for
 /// static `fnclos` entries without calling `wn`).
-func xaAirW13bCwStub(_ d: Any?) -> Any? {
+private func xaAirW13bCwStub(_ d: Any?) -> Any? {
     let rc = nth(2, d)
     let body = ((numberp(rc) && rc >= 2) ? [("values", xaAirW13bNNils(rc, nil))] : [nil])
     return xaDwsDefKeep(
@@ -879,7 +879,7 @@ func xaAirW13bCwStub(_ d: Any?) -> Any? {
 }
 
 /// Emit the unreachable stub + closed-world worker `wn` for every definition in `rdefs` whose name is in `cwm`.
-func xaAirW13bCwRenameDefs(_ rdefs: Any?, _ cwm: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bCwRenameDefs(_ rdefs: Any?, _ cwm: Any?, _ acc: Any?) -> Any? {
     if rdefs == nil {
         return reverse(acc)
     } else {
@@ -942,7 +942,7 @@ func xaAirLDualFinish(_ defs: Any?, _ sqs: Any?, _ sr: Any?, _ dset: Any?, _ fnS
 }
 
 /// Map of each string definition name of `defs` to the set of definitions its body tail-calls (xa-air-l-rcc-tails).
-func xaAirLDualTailCallees(_ defs: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualTailCallees(_ defs: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else {
@@ -957,7 +957,7 @@ func xaAirLDualTailCallees(_ defs: Any?, _ fnSigs: Any?, _ acc: Any?) -> Any? {
 
 /// Set `seen` plus the names of worklist `ks` and, transitively, the definitions they tail-call (`tm`,
 /// xa-air-l-dual-tail-callees).
-func xaAirLDualTailReach(_ ks: Any?, _ tm: Any?, _ seen: Any?) -> Any? {
+private func xaAirLDualTailReach(_ ks: Any?, _ tm: Any?, _ seen: Any?) -> Any? {
     if ks == nil {
         return seen
     } else if (xaSbHasP(ks.0, seen)) != nil {
@@ -973,7 +973,7 @@ func xaAirLDualTailReach(_ ks: Any?, _ tm: Any?, _ seen: Any?) -> Any? {
 }
 
 /// The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
-func xaAirLDualChosen(_ ks: Any?, _ fs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualChosen(_ ks: Any?, _ fs: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -983,7 +983,7 @@ func xaAirLDualChosen(_ ks: Any?, _ fs: Any?, _ acc: Any?) -> Any? {
 
 /// Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
 /// to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
-func xaAirLDualSigsOpts(_ ks: Any?, _ fs: Any?, _ w13bP: Any?) -> Any? {
+private func xaAirLDualSigsOpts(_ ks: Any?, _ fs: Any?, _ w13bP: Any?) -> Any? {
     if ks == nil {
         return fs
     } else {
@@ -1004,7 +1004,7 @@ func xaAirLDualSigsOpts(_ ks: Any?, _ fs: Any?, _ w13bP: Any?) -> Any? {
 
 /// Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
 /// its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
-func xaAirLDualSplit(_ defs: Any?, _ rdefs: Any?, _ duals: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualSplit(_ defs: Any?, _ rdefs: Any?, _ duals: Any?, _ cmod: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return reverse(acc)
     } else {
@@ -1046,7 +1046,7 @@ func xaAirLDualWrapper(_ d: Any?, _ cmod: Any?) -> Any? {
 }
 
 /// Symbols of parameter names, in order.
-func xaAirLDualSyms(_ names: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualSyms(_ names: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return reverse(acc)
     } else {
@@ -1056,7 +1056,7 @@ func xaAirLDualSyms(_ names: Any?, _ acc: Any?) -> Any? {
 
 /// Set of the definitions of `defs` whose result may be an existing object (class not empty): the least fixpoint of the
 /// classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
-func xaAirLDualSharedSet(_ defs: Any?) -> Any? {
+private func xaAirLDualSharedSet(_ defs: Any?) -> Any? {
     let dn = xaAirLDualDefSet(defs, [:])
     let lk = xaAirLDualLeakMap(defs, dn, [:])
     let cls = xaAirLDualClassFix(defs, dn, lk, [:], (2 * xaListLen(defs)) + 4)
@@ -1065,13 +1065,13 @@ func xaAirLDualSharedSet(_ defs: Any?) -> Any? {
 
 /// The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
 /// every definition whose name occurs in their bodies.
-func xaAirLDualRelevant(_ defs: Any?, _ ks: Any?) -> Any? {
+private func xaAirLDualRelevant(_ defs: Any?, _ ks: Any?) -> Any? {
     let dm = xaAirLDualBodyMap(defs, [:])
     return xaAirLDualKeepDefs(defs, xaAirLDualReach(ks, dm, [:]), nil)
 }
 
 /// Map of each string definition name of `defs` to the list of its bodies (a name may be defined twice).
-func xaAirLDualBodyMap(_ defs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualBodyMap(_ defs: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else if stringp(nth(0, defs.0)) {
@@ -1085,7 +1085,7 @@ func xaAirLDualBodyMap(_ defs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Set `seen` plus the names of worklist `ks` and, transitively, every definition name of `dm` in their bodies.
-func xaAirLDualReach(_ ks: Any?, _ dm: Any?, _ seen: Any?) -> Any? {
+private func xaAirLDualReach(_ ks: Any?, _ dm: Any?, _ seen: Any?) -> Any? {
     if ks == nil {
         return seen
     } else if ((xaSbHasP(ks.0, seen)) != nil || !((xaSbHasP(ks.0, dm)) != nil)) {
@@ -1100,7 +1100,7 @@ func xaAirLDualReach(_ ks: Any?, _ dm: Any?, _ seen: Any?) -> Any? {
 }
 
 /// Worklist `ks` plus each definition name of `dm` not yet `seen` that occurs anywhere in the forms of worklist `stk`.
-func xaAirLDualNamesIn(_ stk: Any?, _ dm: Any?, _ seen: Any?, _ ks: Any?) -> Any? {
+private func xaAirLDualNamesIn(_ stk: Any?, _ dm: Any?, _ seen: Any?, _ ks: Any?) -> Any? {
     if stk == nil {
         return ks
     } else if pairp(stk.0) {
@@ -1119,7 +1119,7 @@ func xaAirLDualNamesIn(_ stk: Any?, _ dm: Any?, _ seen: Any?, _ ks: Any?) -> Any
 }
 
 /// The definitions of `defs` named in set `keep`, in order.
-func xaAirLDualKeepDefs(_ defs: Any?, _ keep: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualKeepDefs(_ defs: Any?, _ keep: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return reverse(acc)
     } else if (stringp(nth(0, defs.0)) && (xaSbHasP(nth(0, defs.0), keep)) != nil) {
@@ -1130,7 +1130,7 @@ func xaAirLDualKeepDefs(_ defs: Any?, _ keep: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Set of the string names of `defs`.
-func xaAirLDualDefSet(_ defs: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualDefSet(_ defs: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else if stringp(nth(0, defs.0)) {
@@ -1142,7 +1142,7 @@ func xaAirLDualDefSet(_ defs: Any?, _ acc: Any?) -> Any? {
 
 /// Iterate xa-air-l-dual-class-round over `defs` (names `dn`, leaky parameters `lk`) until no class `cls` (name ->
 /// non-empty index list or `'all`) grows.
-func xaAirLDualClassFix(_ defs: Any?, _ dn: Any?, _ lk: Any?, _ cls: Any?, _ fuel: Any?) -> Any? {
+private func xaAirLDualClassFix(_ defs: Any?, _ dn: Any?, _ lk: Any?, _ cls: Any?, _ fuel: Any?) -> Any? {
     let r = xaAirLDualClassRound(defs, dn, lk, cls, nil)
     if r.1 == nil {
         return r.0
@@ -1154,7 +1154,7 @@ func xaAirLDualClassFix(_ defs: Any?, _ dn: Any?, _ lk: Any?, _ cls: Any?, _ fue
 }
 
 /// Map of every name of `ks` to `'all`.
-func xaAirLDualAllMap(_ ks: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualAllMap(_ ks: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -1164,7 +1164,7 @@ func xaAirLDualAllMap(_ ks: Any?, _ acc: Any?) -> Any? {
 
 /// One round: reclass each definition of `defs` from the classes `cls` (`'all` for one that binds an f64 builtin name,
 /// which the use counts of xa-air-l-dual-clear-p would misread). Returns `(cls . changed)`.
-func xaAirLDualClassRound(_ defs: Any?, _ dn: Any?, _ lk: Any?, _ cls: Any?, _ changed: Any?) -> Any? {
+private func xaAirLDualClassRound(_ defs: Any?, _ dn: Any?, _ lk: Any?, _ cls: Any?, _ changed: Any?) -> Any? {
     if defs == nil {
         return (cls, changed)
     } else {
@@ -1192,7 +1192,7 @@ func xaAirLDualClassRound(_ defs: Any?, _ dn: Any?, _ lk: Any?, _ cls: Any?, _ c
 }
 
 /// Class `c`, or `'all` when it may hand back a parameter of `leaky` (indices, xa-air-l-dual-leak-map).
-func xaAirLDualUnleaked(_ c: Any?, _ leaky: Any?) -> Any? {
+private func xaAirLDualUnleaked(_ c: Any?, _ leaky: Any?) -> Any? {
     if (pairp(c) && (xaAirLDualAnyIxP(c, leaky)) != nil) {
         return "all"
     } else {
@@ -1201,7 +1201,7 @@ func xaAirLDualUnleaked(_ c: Any?, _ leaky: Any?) -> Any? {
 }
 
 /// True when an index of list `xs` is in list `ys`.
-func xaAirLDualAnyIxP(_ xs: Any?, _ ys: Any?) -> Any? {
+private func xaAirLDualAnyIxP(_ xs: Any?, _ ys: Any?) -> Any? {
     if xs == nil {
         return nil
     } else if (xaAirLDualHasIxP(xs.0, ys)) != nil {
@@ -1213,7 +1213,7 @@ func xaAirLDualAnyIxP(_ xs: Any?, _ ys: Any?) -> Any? {
 
 /// Map of each string definition name of `defs` to the indices of the parameters its body may keep or pass on (a use
 /// that is neither a tail result, an unboxed f64 operand nor an argument of a tail call of a definition of `dn`).
-func xaAirLDualLeakMap(_ defs: Any?, _ dn: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualLeakMap(_ defs: Any?, _ dn: Any?, _ acc: Any?) -> Any? {
     if defs == nil {
         return acc
     } else {
@@ -1238,7 +1238,7 @@ func xaAirLDualLeakMap(_ defs: Any?, _ dn: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
-func xaAirLDualLeaky(_ names: Any?, _ body: Any?, _ dn: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualLeaky(_ names: Any?, _ body: Any?, _ dn: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if !pairp(names) {
         return acc
     } else {
@@ -1262,7 +1262,7 @@ func xaAirLDualLeaky(_ names: Any?, _ body: Any?, _ dn: Any?, _ i: Any?, _ acc: 
 /// Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
 /// that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
 /// the argument back only as its callee's class says.
-func xaAirLDualTailargs(_ stk: Any?, _ n: Any?, _ dn: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualTailargs(_ stk: Any?, _ n: Any?, _ dn: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else {
@@ -1298,7 +1298,7 @@ func xaAirLDualTailargs(_ stk: Any?, _ n: Any?, _ dn: Any?, _ acc: Any?) -> Any?
 }
 
 /// Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none).
-func xaAirLDualBodyLasts(_ cls: Any?, _ stk: Any?) -> Any? {
+private func xaAirLDualBodyLasts(_ cls: Any?, _ stk: Any?) -> Any? {
     if !pairp(cls) {
         return stk
     } else if (pairp(cls.0) && pairp(cls.0.1)) {
@@ -1309,7 +1309,7 @@ func xaAirLDualBodyLasts(_ cls: Any?, _ stk: Any?) -> Any? {
 }
 
 /// Worklist `((form . bound))` of definition `d`: its last body form, with each parameter bound to `(index . guard)`.
-func xaAirLDualTailItems(_ d: Any?) -> Any? {
+private func xaAirLDualTailItems(_ d: Any?) -> Any? {
     if pairp(nth(4, d)) {
         return [((reverse(nth(4, d))).0, xaAirLDualParamGuards(nth(9, d), nth(6, d), 0, xaAirLDualBindNames(nth(1, d), [:])))]
     } else {
@@ -1318,7 +1318,7 @@ func xaAirLDualTailItems(_ d: Any?) -> Any? {
 }
 
 /// Map `acc` plus each parameter name of `names` (from index `i`) bound to `(i . guard)` (guard `t` when it has none).
-func xaAirLDualParamGuards(_ names: Any?, _ gs: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualParamGuards(_ names: Any?, _ gs: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if !pairp(names) {
         return acc
     } else {
@@ -1341,7 +1341,7 @@ func xaAirLDualBindNames(_ xs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Map `acc` plus the name binder `b` introduces.
-func xaAirLDualBindOne(_ b: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualBindOne(_ b: Any?, _ acc: Any?) -> Any? {
     if stringp(b) {
         return xaSbPut(b, true, acc)
     } else if (symbolp(b) && b != nil) {
@@ -1357,7 +1357,7 @@ func xaAirLDualBindOne(_ b: Any?, _ acc: Any?) -> Any? {
 /// `'all`), given the definition names `dn` and the classes `cls`; `bound` maps the names in scope (a parameter to
 /// `(index . guard)`, a clear `let` local to `('let init . bound)` (xa-air-l-dual-let-binds), any other binder to `t`),
 /// which also shadow call heads.
-func xaAirLDualClassP(_ stk: Any?, _ dn: Any?, _ cls: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualClassP(_ stk: Any?, _ dn: Any?, _ cls: Any?, _ acc: Any?) -> Any? {
     if (stk == nil || acc == "all") {
         return acc
     } else {
@@ -1406,7 +1406,7 @@ func xaAirLDualClassP(_ stk: Any?, _ dn: Any?, _ cls: Any?, _ acc: Any?) -> Any?
 }
 
 /// Index list `acc` with `i` added.
-func xaAirLDualAddIx(_ i: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualAddIx(_ i: Any?, _ acc: Any?) -> Any? {
     if (xaAirLDualHasIxP(i, acc)) != nil {
         return acc
     } else {
@@ -1426,7 +1426,7 @@ func xaAirLDualHasIxP(_ i: Any?, _ xs: Any?) -> Any? {
 }
 
 /// Worklist `stk` plus an item for each argument of `args` at an index of `ix` (a callee may hand those back).
-func xaAirLDualArgItems(_ ix: Any?, _ args: Any?, _ bd: Any?, _ stk: Any?) -> Any? {
+private func xaAirLDualArgItems(_ ix: Any?, _ args: Any?, _ bd: Any?, _ stk: Any?) -> Any? {
     if ix == nil {
         return stk
     } else {
@@ -1435,7 +1435,7 @@ func xaAirLDualArgItems(_ ix: Any?, _ args: Any?, _ bd: Any?, _ stk: Any?) -> An
 }
 
 /// True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
-func xaAirLDualFreshOpP(_ bn: Any?) -> Any? {
+private func xaAirLDualFreshOpP(_ bn: Any?) -> Any? {
     return (stringp(bn) &&
         (bn == "f64+" ||
             bn == "f64-" ||
@@ -1465,7 +1465,7 @@ func xaAirLDualFreshOpP(_ bn: Any?) -> Any? {
 
 /// True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
 /// parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).
-func xaAirLDualIntP(_ x: Any?, _ bd: Any?, _ dn: Any?) -> Any? {
+private func xaAirLDualIntP(_ x: Any?, _ bd: Any?, _ dn: Any?) -> Any? {
     if numberp(x) {
         return true
     } else if symbolp(x) {
@@ -1485,7 +1485,7 @@ func xaAirLDualIntP(_ x: Any?, _ bd: Any?, _ dn: Any?) -> Any? {
 
 /// Worklist items for the values form `e` (builtin head name `bn`, bound names `bd`, definition names `dn`) may return,
 /// or `'bad` for a form this walk does not follow.
-func xaAirLDualTails(_ e: Any?, _ bn: Any?, _ bd: Any?, _ dn: Any?) -> Any? {
+private func xaAirLDualTails(_ e: Any?, _ bn: Any?, _ bd: Any?, _ dn: Any?) -> Any? {
     if bn == "if" {
         if xaListLen(e) == 4 {
             return [(nth(2, e), bd), (nth(3, e), bd)]
@@ -1522,7 +1522,7 @@ func xaAirLDualTails(_ e: Any?, _ bn: Any?, _ bd: Any?, _ dn: Any?) -> Any? {
 }
 
 /// Items for the last forms of `cond` (`test-p`: a clause without a body yields its test) or `case` clauses `cls`.
-func xaAirLDualClauseTails(_ cls: Any?, _ bd: Any?, _ testP: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualClauseTails(_ cls: Any?, _ bd: Any?, _ testP: Any?, _ acc: Any?) -> Any? {
     if cls == nil {
         return acc
     } else if (!pairp(cls.0) || (!(testP != nil) && !pairp(cls.0.1))) {
@@ -1533,7 +1533,7 @@ func xaAirLDualClauseTails(_ cls: Any?, _ bd: Any?, _ testP: Any?, _ acc: Any?) 
 }
 
 /// One item for the last form of body `forms`, or `'bad` when it is empty.
-func xaAirLDualLast(_ forms: Any?, _ bd: Any?) -> Any? {
+private func xaAirLDualLast(_ forms: Any?, _ bd: Any?) -> Any? {
     if pairp(forms) {
         return [(reverse(forms).0, bd)]
     } else {
@@ -1544,7 +1544,7 @@ func xaAirLDualLast(_ forms: Any?, _ bd: Any?) -> Any? {
 /// Bound map for the body `body` of a `let` (or, with `star`, a `let*`) with binders `bs`, extending `bd` (`bd0` is the
 /// map outside the form): a binder clear in its scope (xa-air-l-dual-clear-p) maps to `('let init . bound)`, so a
 /// result through it is its initial form's, any other to `t`.
-func xaAirLDualLetBinds(_ bs: Any?, _ body: Any?, _ star: Any?, _ bd0: Any?, _ bd: Any?, _ dn: Any?) -> Any? {
+private func xaAirLDualLetBinds(_ bs: Any?, _ body: Any?, _ star: Any?, _ bd0: Any?, _ bd: Any?, _ dn: Any?) -> Any? {
     if !pairp(bs) {
         return bd
     } else {
@@ -1581,12 +1581,12 @@ func xaAirLDualBinderName(_ b: Any?) -> Any? {
 /// True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
 /// tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
 /// other use, a rebinding included, counts against it.
-func xaAirLDualClearP(_ n: Any?, _ scope: Any?, _ body: Any?, _ dn: Any?) -> Any? {
+private func xaAirLDualClearP(_ n: Any?, _ scope: Any?, _ body: Any?, _ dn: Any?) -> Any? {
     return xaAirLDualOcc(scope, n, 0) == (xaAirLDualSafe(scope, n, dn, 0) + xaAirLDualTailc(xaAirLDualPushLast(body, nil), n, 0))
 }
 
 /// Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
-func xaAirLDualOcc(_ stk: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualOcc(_ stk: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else if pairp(stk.0) {
@@ -1600,7 +1600,7 @@ func xaAirLDualOcc(_ stk: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 
 /// Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
 /// unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
-func xaAirLDualSafe(_ stk: Any?, _ n: Any?, _ dn: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualSafe(_ stk: Any?, _ n: Any?, _ dn: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else if !pairp(stk.0) {
@@ -1614,7 +1614,7 @@ func xaAirLDualSafe(_ stk: Any?, _ n: Any?, _ dn: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Elements of `xs` that are the symbol named `n`, onto `acc`.
-func xaAirLDualOccArgs(_ xs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualOccArgs(_ xs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if !pairp(xs) {
         return acc
     } else {
@@ -1623,13 +1623,13 @@ func xaAirLDualOccArgs(_ xs: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when `x` is the symbol named `n`.
-func xaAirLDualSymIsP(_ x: Any?, _ n: Any?) -> Any? {
+private func xaAirLDualSymIsP(_ x: Any?, _ n: Any?) -> Any? {
     return (symbolp(x) && x != nil && symbolToString(x) == n)
 }
 
 /// Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
 /// xa-air-l-dual-tails).
-func xaAirLDualTailc(_ stk: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualTailc(_ stk: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if stk == nil {
         return acc
     } else {
@@ -1666,7 +1666,7 @@ func xaAirLDualTailc(_ stk: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body).
-func xaAirLDualClauseLasts(_ cls: Any?, _ stk: Any?) -> Any? {
+private func xaAirLDualClauseLasts(_ cls: Any?, _ stk: Any?) -> Any? {
     if !pairp(cls) {
         return stk
     } else if pairp(cls.0) {
@@ -1677,7 +1677,7 @@ func xaAirLDualClauseLasts(_ cls: Any?, _ stk: Any?) -> Any? {
 }
 
 /// Worklist `stk` plus the last form of `forms`.
-func xaAirLDualPushLast(_ forms: Any?, _ stk: Any?) -> Any? {
+private func xaAirLDualPushLast(_ forms: Any?, _ stk: Any?) -> Any? {
     if pairp(forms) {
         return (reverse(forms).0, stk)
     } else {
@@ -1697,7 +1697,7 @@ func xaAirLDualFpCap(_ cmod: Any?) -> Any? {
 }
 
 /// Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV.
-func xaAirLDualT1Cap(_ cmod: Any?) -> Any? {
+private func xaAirLDualT1Cap(_ cmod: Any?) -> Any? {
     let td = xaCmodTargetDesc(cmod)
     if xaTgtWin64AbiP(td) != nil {
         return 6
@@ -1762,7 +1762,7 @@ func xaAirLRccPushLast(_ body: Any?, _ stk: Any?) -> Any? {
 }
 
 /// Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`.
-func xaAirLDualDemoteT2Tails(_ defs: Any?, _ fs: Any?, _ t1Cap: Any?) -> Any? {
+private func xaAirLDualDemoteT2Tails(_ defs: Any?, _ fs: Any?, _ t1Cap: Any?) -> Any? {
     let cands = xaAirLDualT2Cands(defs, fs, t1Cap, [:])
     if Int64(cands.count) == 0 {
         return fs
@@ -1774,7 +1774,7 @@ func xaAirLDualDemoteT2Tails(_ defs: Any?, _ fs: Any?, _ t1Cap: Any?) -> Any? {
 }
 
 /// Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`.
-func xaAirLDualDemoteT2Loop(_ ks: Any?, _ tmap: Any?, _ t1Cap: Any?, _ fs: Any?) -> Any? {
+private func xaAirLDualDemoteT2Loop(_ ks: Any?, _ tmap: Any?, _ t1Cap: Any?, _ fs: Any?) -> Any? {
     if ks == nil {
         return fs
     } else {
@@ -1795,7 +1795,7 @@ func xaAirLDualDemoteT2Loop(_ ks: Any?, _ tmap: Any?, _ t1Cap: Any?, _ fs: Any?)
 }
 
 /// True when list `ks` contains a name other than `self`.
-func xaAirLDualHasOtherKeyP(_ ks: Any?, _ `self`: Any?) -> Any? {
+private func xaAirLDualHasOtherKeyP(_ ks: Any?, _ `self`: Any?) -> Any? {
     if ks == nil {
         return nil
     } else if !(ks.0 == `self`) {
@@ -1806,7 +1806,7 @@ func xaAirLDualHasOtherKeyP(_ ks: Any?, _ `self`: Any?) -> Any? {
 }
 
 /// Count `"f64"` entries in representation list `ptys`.
-func xaAirLDualCountF64(_ ptys: Any?, _ acc: Any?) -> Any? {
+private func xaAirLDualCountF64(_ ptys: Any?, _ acc: Any?) -> Any? {
     if ptys == nil {
         return acc
     } else if ptys.0 == "f64" {
@@ -1850,7 +1850,7 @@ func xaAirDualStrMemP(_ s: Any?, _ xs: Any?) -> Any? {
 }
 
 /// True when single convention atom `x` (symbol or string) equals `tag`.
-func xaAirIntConvAtomP(_ x: Any?, _ tag: Any?) -> Any? {
+private func xaAirIntConvAtomP(_ x: Any?, _ tag: Any?) -> Any? {
     if symbolp(x) {
         return symbolToString(x) == tag
     } else if stringp(x) {
@@ -1861,7 +1861,7 @@ func xaAirIntConvAtomP(_ x: Any?, _ tag: Any?) -> Any? {
 }
 
 /// True when convention descriptor `conv` (symbol, string, or list of them) includes `tag`.
-func xaAirIntConvHasP(_ conv: Any?, _ tag: Any?) -> Any? {
+private func xaAirIntConvHasP(_ conv: Any?, _ tag: Any?) -> Any? {
     if conv == nil {
         return nil
     } else if pairp(conv) {
@@ -1876,7 +1876,7 @@ func xaAirIntConvHasP(_ conv: Any?, _ tag: Any?) -> Any? {
 }
 
 /// True when RA target `target` is AArch64.
-func xaAirIntA64P(_ target: Any?) -> Any? {
+private func xaAirIntA64P(_ target: Any?) -> Any? {
     return (vecp(target) && xaAirRaTgtName(target) == "aarch64")
 }
 
@@ -1886,7 +1886,7 @@ func xaAirIntWin64P(_ target: Any?) -> Any? {
 }
 
 /// True when any representation in `reps` is SIMD (disqualifies scalar `raw-f64-v2` layout).
-func xaAirIntHasSimdP(_ reps: Any?) -> Any? {
+private func xaAirIntHasSimdP(_ reps: Any?) -> Any? {
     if reps == nil {
         return nil
     } else if xaAirRaRepKind(xaAirRaNormRep(reps.0)) == "simd" {
@@ -1897,7 +1897,7 @@ func xaAirIntHasSimdP(_ reps: Any?) -> Any? {
 }
 
 /// GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
-func xaAirIntGprArgCount(_ target: Any?) -> Any? {
+private func xaAirIntGprArgCount(_ target: Any?) -> Any? {
     if xaAirIntA64P(target) != nil {
         return 8
     } else {
@@ -1907,7 +1907,7 @@ func xaAirIntGprArgCount(_ target: Any?) -> Any? {
 
 /// FP argument registers the legacy conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
 /// all of them when it has fewer (6 on Win64).
-func xaAirIntFpArgCount(_ target: Any?) -> Any? {
+private func xaAirIntFpArgCount(_ target: Any?) -> Any? {
     let n = xaListLen(xaAirRaTgtFp(target))
     if n < 8 {
         return n
@@ -1918,7 +1918,7 @@ func xaAirIntFpArgCount(_ target: Any?) -> Any? {
 
 /// FP argument register count under `raw-f64-v2`: 16 on AArch64 (`d0..d7, d16..d23`), 15 on x86-64 SysV
 /// (`xmm0..xmm14`), 6 on Win64.
-func xaAirIntFpV2Count(_ target: Any?) -> Any? {
+private func xaAirIntFpV2Count(_ target: Any?) -> Any? {
     if xaAirIntWin64P(target) != nil {
         return 6
     } else if xaAirIntA64P(target) != nil {
@@ -1934,7 +1934,7 @@ func xaAirIntFpV2Count(_ target: Any?) -> Any? {
 }
 
 /// Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps` under legacy conventions.
-func xaAirIntArgEntries(_ reps: Any?, _ target: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?, _ acc: Any?) -> Any? {
+private func xaAirIntArgEntries(_ reps: Any?, _ target: Any?, _ gidx: Any?, _ fidx: Any?, _ eidx: Any?, _ acc: Any?) -> Any? {
     if reps == nil {
         return acc
     } else {
@@ -1967,7 +1967,7 @@ func xaAirIntArgEntries(_ reps: Any?, _ target: Any?, _ gidx: Any?, _ fidx: Any?
 }
 
 /// Argument entries under `raw-f64-v2`: Tier-1 FP regs up to `fcap`, Tier-2 `(tier2 J)` for `fcap..31`, `(boxed)` >= 32.
-func xaAirIntArgEntriesV2(_ reps: Any?, _ target: Any?, _ fcap: Any?, _ gcap: Any?, _ gidx: Any?, _ fidx: Any?, _ t2idx: Any?, _ eidx: Any?, _ acc: Any?) -> Any? {
+private func xaAirIntArgEntriesV2(_ reps: Any?, _ target: Any?, _ fcap: Any?, _ gcap: Any?, _ gidx: Any?, _ fidx: Any?, _ t2idx: Any?, _ eidx: Any?, _ acc: Any?) -> Any? {
     if reps == nil {
         return (acc, t2idx)
     } else {
@@ -2028,7 +2028,7 @@ func xaAirIntArgEntriesV2(_ reps: Any?, _ target: Any?, _ fcap: Any?, _ gcap: An
 }
 
 /// Result entries `(gpr R)`, `(fp REG)`, `(mv-root K)` or overflow markers of ordered result reps `reps`.
-func xaAirIntRetEntriesEx(_ reps: Any?, _ target: Any?, _ rawMvP: Any?, _ fretCap: Any?, _ gidx: Any?, _ fidx: Any?, _ acc: Any?) -> Any? {
+private func xaAirIntRetEntriesEx(_ reps: Any?, _ target: Any?, _ rawMvP: Any?, _ fretCap: Any?, _ gidx: Any?, _ fidx: Any?, _ acc: Any?) -> Any? {
     if reps == nil {
         return acc
     } else {
@@ -2202,7 +2202,7 @@ func xaAirIntParamTypes(_ params: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
-func xaAirIntMfnParamReps(_ vregs: Any?, _ params: Any?, _ acc: Any?) -> Any? {
+private func xaAirIntMfnParamReps(_ vregs: Any?, _ params: Any?, _ acc: Any?) -> Any? {
     if params == nil {
         return acc
     } else {
@@ -2259,7 +2259,7 @@ func xaAirIntTermLayout(_ tm: Any?, _ tmOp: Any?, _ fnLay: Any?, _ target: Any?)
 }
 
 /// Format ordered `(POS REP CLASS LOC)` rows for parameter or result vector `svec` and rep list `reps`.
-func xaAirDualDescRows(_ reps: Any?, _ svec: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
+private func xaAirDualDescRows(_ reps: Any?, _ svec: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
     if (reps == nil || pos >= Int64(svec.count)) {
         return reverse(acc)
     } else {
@@ -2279,7 +2279,7 @@ func xaAirDualDescRows(_ reps: Any?, _ svec: Any?, _ pos: Any?, _ acc: Any?) -> 
 }
 
 /// Stage-0 32-bit FNV-1a hash of string `s` starting from seed `h` (used for deterministic 16-hex worker-sym aliases).
-func xaAirDualFnv32(_ s: Any?, _ i: Any?, _ n: Any?, _ h: Any?) -> Any? {
+private func xaAirDualFnv32(_ s: Any?, _ i: Any?, _ n: Any?, _ h: Any?) -> Any? {
     if i >= n {
         return h
     } else {
@@ -2288,7 +2288,7 @@ func xaAirDualFnv32(_ s: Any?, _ i: Any?, _ n: Any?, _ h: Any?) -> Any? {
 }
 
 /// Format unsigned 32-bit integer `v` as 8 lowercase hex characters.
-func xaAirDualHex8(_ v: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaAirDualHex8(_ v: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if i >= 8 {
         return acc
     } else {
@@ -2299,7 +2299,7 @@ func xaAirDualHex8(_ v: Any?, _ i: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Extract `(dropped-guards ...)` list recorded by `xa-air-l-worker-drop-guards` on `attrs`, or nil if none.
-func xaAirDualDroppedGuards(_ attrs: Any?) -> Any? {
+private func xaAirDualDroppedGuards(_ attrs: Any?) -> Any? {
     if !pairp(attrs) {
         return nil
     } else if (pairp(attrs.0) && String(attrs.0.0) == "dropped-guards") {
@@ -2310,7 +2310,7 @@ func xaAirDualDroppedGuards(_ attrs: Any?) -> Any? {
 }
 
 /// Extract explicit `(worker-sym "...")` attribute from `attrs`, or nil.
-func xaAirDualAttrWsym(_ attrs: Any?) -> Any? {
+private func xaAirDualAttrWsym(_ attrs: Any?) -> Any? {
     if !pairp(attrs) {
         return nil
     } else if (pairp(attrs.0) &&
@@ -2325,7 +2325,7 @@ func xaAirDualAttrWsym(_ attrs: Any?) -> Any? {
 
 /// Derive hidden global worker alias `__air_w_<h16>_<name>` from worker function `fn`, target `tgt`, reps and dropped
 /// guard set (uses explicit `(worker-sym ...)` attr when already attached).
-func xaAirDualWorkerSym(_ fn: Any?, _ target: Any?, _ preps: Any?, _ rreps: Any?, _ dropped: Any?) -> Any? {
+private func xaAirDualWorkerSym(_ fn: Any?, _ target: Any?, _ preps: Any?, _ rreps: Any?, _ dropped: Any?) -> Any? {
     let ex = xaAirDualAttrWsym(xaAirFnAttrs(fn))
     if stringp(ex) {
         return ex
@@ -2352,7 +2352,7 @@ func xaAirDualWorkerSym(_ fn: Any?, _ target: Any?, _ preps: Any?, _ rreps: Any?
 
 /// Build exact Section 7.4 emitter-produced `(abi-desc "<worker-sym>" (params (POS REP CLASS LOC) ...) (rets ...)
 /// (dropped-guards (I FACT) ...))` records for finalized internal `"closed-world"` workers of verified `lmod`.
-func xaAirDualAbiDescRecords(_ fns: Any?, _ target: Any?, _ acc: Any?) -> Any? {
+private func xaAirDualAbiDescRecords(_ fns: Any?, _ target: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return reverse(acc)
     } else {
@@ -2401,7 +2401,7 @@ func xaAirDualAbiDesc(_ cmod: Any?, _ lmod: Any?, _ xao7P: Any?, _ obj: Any?) ->
 }
 
 /// Safe map lookup returning nil when key `k` is absent from map `m`.
-func xaAirW13bMget(_ m: Any?, _ k: Any?) -> Any? {
+private func xaAirW13bMget(_ m: Any?, _ k: Any?) -> Any? {
     if (m != nil && (m.index(forKey: k) != nil)) {
         return m[k]
     } else {
@@ -2410,7 +2410,7 @@ func xaAirW13bMget(_ m: Any?, _ k: Any?) -> Any? {
 }
 
 /// True when function `fn` has an attribute that disqualifies closed-world `raw-mv` / `raw-f64-v2` promotion.
-func xaAirW13bFnEscAttrP(_ fn: Any?) -> Any? {
+private func xaAirW13bFnEscAttrP(_ fn: Any?) -> Any? {
     let attrs = xaAirFnAttrs(fn)
     return ((xaAirVHasAttrP(attrs, "entry")) != nil ||
         (xaAirVHasAttrP(attrs, "ffi-export")) != nil ||
@@ -2586,7 +2586,7 @@ func xaAirW13bScanMod(_ funcs: Any?, _ fm: Any?, _ st: Any?) -> Any? {
 }
 
 /// True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use).
-func xaAirW13bParamOnlyUnboxP(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pname: Any?, _ seen: Any?) -> Any? {
+private func xaAirW13bParamOnlyUnboxP(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pname: Any?, _ seen: Any?) -> Any? {
     if b >= nb {
         return seen
     } else {
@@ -2604,7 +2604,7 @@ func xaAirW13bParamOnlyUnboxP(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pname: Any?
 }
 
 /// Helper for xa-air-w13b-param-only-unbox-p over one block's instructions; returns `'bad`, `t`, or `nil`.
-func xaAirW13bInstsOnlyUnboxP(_ insts: Any?, _ i: Any?, _ n: Any?, _ pname: Any?, _ seen: Any?) -> Any? {
+private func xaAirW13bInstsOnlyUnboxP(_ insts: Any?, _ i: Any?, _ n: Any?, _ pname: Any?, _ seen: Any?) -> Any? {
     if i >= n {
         return seen
     } else {
@@ -2636,7 +2636,7 @@ func xaAirW13bFlatOpsHasVarP(_ ops: Any?, _ vname: Any?) -> Any? {
 }
 
 /// True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
-func xaAirW13bOpsHasVarP(_ ops: Any?, _ vname: Any?) -> Any? {
+private func xaAirW13bOpsHasVarP(_ ops: Any?, _ vname: Any?) -> Any? {
     if ops == nil {
         return nil
     } else {
@@ -2657,14 +2657,14 @@ func xaAirW13bOpsHasVarP(_ ops: Any?, _ vname: Any?) -> Any? {
 }
 
 /// True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
-func xaAirW13bParamF64FactP(_ p: Any?) -> Any? {
+private func xaAirW13bParamF64FactP(_ p: Any?) -> Any? {
     let kf = xaAirVGetFact(xaAirVParamFacts(p), "kind")
     return (pairp(kf) && String(kf.1) == "f64")
 }
 
 /// Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
 /// `(idx-map . total-f64)` where `idx-map` maps promoted param index -> param name.
-func xaAirW13bPickF64Promos(_ params: Any?, _ idx: Any?, _ blks: Any?, _ nb: Any?, _ budget: Any?, _ acc: Any?, _ cnt: Any?) -> Any? {
+private func xaAirW13bPickF64Promos(_ params: Any?, _ idx: Any?, _ blks: Any?, _ nb: Any?, _ budget: Any?, _ acc: Any?, _ cnt: Any?) -> Any? {
     if (params == nil || budget <= 0) {
         return (acc, cnt)
     } else {
@@ -2690,7 +2690,7 @@ func xaAirW13bPickF64Promos(_ params: Any?, _ idx: Any?, _ blks: Any?, _ nb: Any
 }
 
 /// Count GPR (`val`/`i64`) and FP (`f64`) return lanes of `rreps`, returning `(ok ng nf)`.
-func xaAirW13bRetCounts(_ rreps: Any?, _ ng: Any?, _ nf: Any?) -> Any? {
+private func xaAirW13bRetCounts(_ rreps: Any?, _ ng: Any?, _ nf: Any?) -> Any? {
     if rreps == nil {
         return [true, ng, nf]
     } else {
@@ -2714,7 +2714,7 @@ func xaAirW13bEndsWithP(_ nm: Any?, _ sfx: Any?) -> Any? {
 
 /// Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
 /// `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
-func xaAirW13bWorkerKind(_ fn: Any?) -> Any? {
+private func xaAirW13bWorkerKind(_ fn: Any?) -> Any? {
     let attrs = xaAirFnAttrs(fn)
     let ioa = xaAirVGetAttr(attrs, "ipa-owner")
     let io = ((pairp(ioa) && stringp(ioa.1)) ? ioa.1 : nil)
@@ -2745,7 +2745,7 @@ func xaAirW13bWorkerKind(_ fn: Any?) -> Any? {
 }
 
 /// True when fact list `facts` contains a `(fix)` or fixnum-range `(range lo hi)` proof.
-func xaAirW13bFactsFixP(_ facts: Any?) -> Any? {
+private func xaAirW13bFactsFixP(_ facts: Any?) -> Any? {
     if !pairp(facts) {
         return nil
     } else if (pairp(facts.0) &&
@@ -2764,21 +2764,21 @@ func xaAirW13bFactsFixP(_ facts: Any?) -> Any? {
 }
 
 /// True when AIR op `op` produces a proven fixed-width `i64` representation.
-func xaAirW13bI64OpP(_ op: Any?) -> Any? {
+private func xaAirW13bI64OpP(_ op: Any?) -> Any? {
     return ((Int64(op.count) >= 2 && (stringEqAt(op, 0, "l.")) != nil) ||
         op == "h.fix.unbox" ||
         op == "h.i64.unbox")
 }
 
 /// Collect proven `i64` SSA variable names across function `fn` (typed `i64` params, `fix`/`range` facts, or `l.*` ops).
-func xaAirW13bProvenI64Set(_ fn: Any?) -> Any? {
+private func xaAirW13bProvenI64Set(_ fn: Any?) -> Any? {
     let m0 = xaAirW13bProvenI64Params(xaAirFnParams(fn), [:])
     let blks = xaAirFnBlocks(fn)
     return xaAirW13bProvenI64Blks(blks, 0, Int64(blks.count), m0)
 }
 
 /// Seed proven `i64` set from typed `i64` function parameters.
-func xaAirW13bProvenI64Params(_ ps: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bProvenI64Params(_ ps: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return acc
     } else {
@@ -2792,7 +2792,7 @@ func xaAirW13bProvenI64Params(_ ps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Scan blocks of `fn` to record proven `i64` SSA defs.
-func xaAirW13bProvenI64Blks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bProvenI64Blks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -2809,7 +2809,7 @@ func xaAirW13bProvenI64Blks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ acc: Any?) ->
 }
 
 /// Scan one block's instructions for proven `i64` defs (`fix`/`range` fact or fixed-width `l.*` op).
-func xaAirW13bProvenI64Insts(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bProvenI64Insts(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -2827,14 +2827,14 @@ func xaAirW13bProvenI64Insts(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -
 }
 
 /// True when every `ret` in `fn` has proven representations for all `"i64"` lanes (Section 6.1).
-func xaAirW13bRetLanesProvenP(_ fn: Any?, _ rreps: Any?) -> Any? {
+private func xaAirW13bRetLanesProvenP(_ fn: Any?, _ rreps: Any?) -> Any? {
     let pi64 = xaAirW13bProvenI64Set(fn)
     let blks = xaAirFnBlocks(fn)
     return xaAirW13bRetBlksProvenP(blks, 0, Int64(blks.count), rreps, pi64)
 }
 
 /// Check every `ret` terminator in `blks` against `rreps` and proven-`i64` set `pi64`.
-func xaAirW13bRetBlksProvenP(_ blks: Any?, _ b: Any?, _ nb: Any?, _ rreps: Any?, _ pi64: Any?) -> Any? {
+private func xaAirW13bRetBlksProvenP(_ blks: Any?, _ b: Any?, _ nb: Any?, _ rreps: Any?, _ pi64: Any?) -> Any? {
     if b >= nb {
         return true
     } else {
@@ -2849,7 +2849,7 @@ func xaAirW13bRetBlksProvenP(_ blks: Any?, _ b: Any?, _ nb: Any?, _ rreps: Any?,
 }
 
 /// Check that each `"i64"` operand in `ops` is an integer immediate or in `pi64`.
-func xaAirW13bRetOpsProvenP(_ ops: Any?, _ rreps: Any?, _ pi64: Any?) -> Any? {
+private func xaAirW13bRetOpsProvenP(_ ops: Any?, _ rreps: Any?, _ pi64: Any?) -> Any? {
     if (ops == nil && rreps == nil) {
         return true
     } else if (ops == nil || rreps == nil) {
@@ -2871,7 +2871,7 @@ func xaAirW13bRetOpsProvenP(_ ops: Any?, _ rreps: Any?, _ pi64: Any?) -> Any? {
 /// Strictly enforces Section 6.1: only closed-world `def-` workers (`_rmv`, `_rmv6`, `_cwv2`) and dual-entry `_f64`
 /// workers (for `raw-f64-v2` only) are eligible; `closed` is required for `nf64 > 8`; `i64` lanes require proof;
 /// `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
-func xaAirW13bClassifyFns(_ funcs: Any?, _ esc: Any?, _ nstail: Any?, _ badMv: Any?, _ v2m: Any?, _ rmvm: Any?) -> Any? {
+private func xaAirW13bClassifyFns(_ funcs: Any?, _ esc: Any?, _ nstail: Any?, _ badMv: Any?, _ v2m: Any?, _ rmvm: Any?) -> Any? {
     if funcs == nil {
         return (v2m, rmvm)
     } else {
@@ -2928,7 +2928,7 @@ func xaAirW13bClassifyFns(_ funcs: Any?, _ esc: Any?, _ nstail: Any?, _ badMv: A
 
 /// Greatest fixpoint for `raw-mv` tail-edge consistency: demote any function whose tail callee or tail caller is not
 /// `raw-mv` with the exact same return rep vector.
-func xaAirW13bRmvFix(_ rmvm: Any?, _ tedges: Any?, _ fuel: Any?) -> Any? {
+private func xaAirW13bRmvFix(_ rmvm: Any?, _ tedges: Any?, _ fuel: Any?) -> Any? {
     if (fuel <= 0 || Int64(rmvm.count) == 0) {
         return rmvm
     } else {
@@ -2942,7 +2942,7 @@ func xaAirW13bRmvFix(_ rmvm: Any?, _ tedges: Any?, _ fuel: Any?) -> Any? {
 }
 
 /// One pass of xa-air-w13b-rmv-fix over tail-edge callers `ks`.
-func xaAirW13bRmvPass(_ ks: Any?, _ rmv0: Any?, _ tedges: Any?, _ rmvm: Any?, _ chg: Any?) -> Any? {
+private func xaAirW13bRmvPass(_ ks: Any?, _ rmv0: Any?, _ tedges: Any?, _ rmvm: Any?, _ chg: Any?) -> Any? {
     if ks == nil {
         return (rmvm, chg)
     } else {
@@ -2954,7 +2954,7 @@ func xaAirW13bRmvPass(_ ks: Any?, _ rmv0: Any?, _ tedges: Any?, _ rmvm: Any?, _ 
 }
 
 /// Check all tailcall callees of `caller` against `rmvm`, demoting mismatched caller or callee.
-func xaAirW13bRmvCheckEdges(_ caller: Any?, _ callees: Any?, _ rmvm: Any?, _ chg: Any?) -> Any? {
+private func xaAirW13bRmvCheckEdges(_ caller: Any?, _ callees: Any?, _ rmvm: Any?, _ chg: Any?) -> Any? {
     if callees == nil {
         return (rmvm, chg)
     } else {
@@ -2975,7 +2975,7 @@ func xaAirW13bRmvCheckEdges(_ caller: Any?, _ callees: Any?, _ rmvm: Any?, _ chg
 }
 
 /// Replace promoted `"val"` param types with `"f64"` in param list `params` according to index map `pm`.
-func xaAirW13bRewriteParams(_ params: Any?, _ idx: Any?, _ pm: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bRewriteParams(_ params: Any?, _ idx: Any?, _ pm: Any?, _ acc: Any?) -> Any? {
     if params == nil {
         return reverse(acc)
     } else {
@@ -2990,7 +2990,7 @@ func xaAirW13bRewriteParams(_ params: Any?, _ idx: Any?, _ pm: Any?, _ acc: Any?
 }
 
 /// Substitute SSA var names in a flat operand list `ops` using string map `sub`.
-func xaAirW13bSubstFlatOps(_ ops: Any?, _ sub: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bSubstFlatOps(_ ops: Any?, _ sub: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return reverse(acc)
     } else {
@@ -3004,7 +3004,7 @@ func xaAirW13bSubstFlatOps(_ ops: Any?, _ sub: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
-func xaAirW13bSubstOps(_ ops: Any?, _ sub: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bSubstOps(_ ops: Any?, _ sub: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return reverse(acc)
     } else {
@@ -3036,7 +3036,7 @@ func xaAirW13bSubstOps(_ ops: Any?, _ sub: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Collect `unbox-dst -> param-name` substitution map for promoted parameters in `blks`.
-func xaAirW13bCollectUnboxSub(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pset: Any?, _ sub: Any?) -> Any? {
+private func xaAirW13bCollectUnboxSub(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pset: Any?, _ sub: Any?) -> Any? {
     if b >= nb {
         return sub
     } else {
@@ -3052,7 +3052,7 @@ func xaAirW13bCollectUnboxSub(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pset: Any?,
 }
 
 /// Helper for xa-air-w13b-collect-unbox-sub over one block's instructions.
-func xaAirW13bCollectUnboxInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ pset: Any?, _ sub: Any?) -> Any? {
+private func xaAirW13bCollectUnboxInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ pset: Any?, _ sub: Any?) -> Any? {
     if i >= n {
         return sub
     } else {
@@ -3079,7 +3079,7 @@ func xaAirW13bCollectUnboxInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ pset: Any
 }
 
 /// Update or add an attribute `(k v)` in attribute list `attrs`.
-func xaAirW13bPutAttr(_ attrs: Any?, _ k: Any?, _ v: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bPutAttr(_ attrs: Any?, _ k: Any?, _ v: Any?, _ acc: Any?) -> Any? {
     if attrs == nil {
         return reverse(([k, v], acc))
     } else if (pairp(attrs.0) && String(attrs.0.0) == k) {
@@ -3090,7 +3090,7 @@ func xaAirW13bPutAttr(_ attrs: Any?, _ k: Any?, _ v: Any?, _ acc: Any?) -> Any? 
 }
 
 /// Drop any attribute `(k ...)` from attribute list `attrs`.
-func xaAirW13bDropAttr(_ attrs: Any?, _ k: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bDropAttr(_ attrs: Any?, _ k: Any?, _ acc: Any?) -> Any? {
     if attrs == nil {
         return reverse(acc)
     } else if (pairp(attrs.0) && String(attrs.0.0) == k) {
@@ -3101,7 +3101,7 @@ func xaAirW13bDropAttr(_ attrs: Any?, _ k: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Drop bare symbol/string flag `flag` from function attributes `attrs`.
-func xaAirW13bDropFlag(_ attrs: Any?, _ flag: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bDropFlag(_ attrs: Any?, _ flag: Any?, _ acc: Any?) -> Any? {
     if attrs == nil {
         return reverse(acc)
     } else if (!pairp(attrs.0) && String(attrs.0) == flag) {
@@ -3112,7 +3112,7 @@ func xaAirW13bDropFlag(_ attrs: Any?, _ flag: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
-func xaAirW13bAnyTaggedP(_ funcs: Any?) -> Any? {
+private func xaAirW13bAnyTaggedP(_ funcs: Any?) -> Any? {
     if funcs == nil {
         return nil
     } else if ({
@@ -3126,7 +3126,7 @@ func xaAirW13bAnyTaggedP(_ funcs: Any?) -> Any? {
 }
 
 /// Add bare symbol/string flag `flag` to function attributes `attrs` if not already present.
-func xaAirW13bAddFlag(_ attrs: Any?, _ flag: Any?) -> Any? {
+private func xaAirW13bAddFlag(_ attrs: Any?, _ flag: Any?) -> Any? {
     if (xaAirVHasAttrP(attrs, flag)) != nil {
         return attrs
     } else {
@@ -3146,7 +3146,7 @@ func xaAirW13bVerifyAbiMod(_ lmod: Any?) -> Any? {
 }
 
 /// Check every function in `fns` for call-vs-callee `(attr abi ...)` agreement against `fm`.
-func xaAirW13bVerifyAbiFns(_ fns: Any?, _ fm: Any?) -> Any? {
+private func xaAirW13bVerifyAbiFns(_ fns: Any?, _ fm: Any?) -> Any? {
     if fns == nil {
         return nil
     } else {
@@ -3171,7 +3171,7 @@ func xaAirW13bVerifyAbiFns(_ fns: Any?, _ fm: Any?) -> Any? {
 }
 
 /// Check all blocks of one function for `(attr abi ...)` agreement.
-func xaAirW13bVerifyAbiBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?) -> Any? {
+private func xaAirW13bVerifyAbiBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?) -> Any? {
     if b >= nb {
         return nil
     } else {
@@ -3203,7 +3203,7 @@ func xaAirW13bVerifyAbiBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?) -> 
 }
 
 /// Check all instructions of one block for `(attr abi ...)` agreement.
-func xaAirW13bVerifyAbiInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fm: Any?) -> Any? {
+private func xaAirW13bVerifyAbiInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fm: Any?) -> Any? {
     if i >= n {
         return nil
     } else {
@@ -3219,7 +3219,7 @@ func xaAirW13bVerifyAbiInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fm: Any?) ->
 }
 
 /// True when string/symbol rep lists `a` and `b` have identical lengths and element names.
-func xaAirW13bRepsEqP(_ a: Any?, _ b: Any?) -> Any? {
+private func xaAirW13bRepsEqP(_ a: Any?, _ b: Any?) -> Any? {
     if (a == nil && b == nil) {
         return true
     } else if (a == nil || b == nil) {
@@ -3232,7 +3232,7 @@ func xaAirW13bRepsEqP(_ a: Any?, _ b: Any?) -> Any? {
 }
 
 /// Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
-func xaAirW13bVerifyAbiSite(_ site: Any?, _ args: Any?, _ dsts: Any?, _ fm: Any?) -> Any? {
+private func xaAirW13bVerifyAbiSite(_ site: Any?, _ args: Any?, _ dsts: Any?, _ fm: Any?) -> Any? {
     if !(pairp(args) && xaAirVOpTag(args.0) == "imm-sym") {
         return nil
     } else {
@@ -3283,7 +3283,7 @@ func xaAirW13bVerifyAbiSite(_ site: Any?, _ args: Any?, _ dsts: Any?, _ fm: Any?
 }
 
 /// Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
-func xaAirW13bFreshUnbox(_ vt: Any?, _ uid: Any?) -> Any? {
+private func xaAirW13bFreshUnbox(_ vt: Any?, _ uid: Any?) -> Any? {
     let nm = "__w13b_u_" + String(uid)
     if (vt != nil && (vt.index(forKey: nm) != nil)) {
         return xaAirW13bFreshUnbox(vt, uid + 1)
@@ -3294,7 +3294,7 @@ func xaAirW13bFreshUnbox(_ vt: Any?, _ uid: Any?) -> Any? {
 
 /// Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
 /// Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
-func xaAirW13bUnboxCallArgs(_ cargs: Any?, _ idx: Any?, _ pm: Any?, _ pset: Any?, _ vt: Any?, _ uid: Any?, _ pre: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bUnboxCallArgs(_ cargs: Any?, _ idx: Any?, _ pm: Any?, _ pset: Any?, _ vt: Any?, _ uid: Any?, _ pre: Any?, _ acc: Any?) -> Any? {
     if cargs == nil {
         return [pre, reverse(acc), uid]
     } else {
@@ -3318,7 +3318,7 @@ func xaAirW13bUnboxCallArgs(_ cargs: Any?, _ idx: Any?, _ pm: Any?, _ pset: Any?
 
 /// Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
 /// attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
-func xaAirW13bRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ pset: Any?, _ sub: Any?, _ promoM: Any?, _ abiM: Any?, _ vt: Any?, _ uid: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bRwInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ pset: Any?, _ sub: Any?, _ promoM: Any?, _ abiM: Any?, _ vt: Any?, _ uid: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return (xaAirListToVec(reverse(acc)), uid)
     } else {
@@ -3366,7 +3366,7 @@ func xaAirW13bVecToList(_ v: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Rewrite all blocks of function `fn` for W13-B promotion and `(attr abi ...)` call tagging.
-func xaAirW13bRwBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pset: Any?, _ sub: Any?, _ pmSelf: Any?, _ promoM: Any?, _ abiM: Any?, _ vt: Any?, _ uid: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bRwBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pset: Any?, _ sub: Any?, _ pmSelf: Any?, _ promoM: Any?, _ abiM: Any?, _ vt: Any?, _ uid: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3402,7 +3402,7 @@ func xaAirW13bRwBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ pset: Any?, _ sub: A
 }
 
 /// Build `abi-m` (`callee-name -> (convs (params ...) (rets ...))`) from finalized `v2m` and `rmvm`.
-func xaAirW13bBuildAbiMap(_ funcs: Any?, _ v2m: Any?, _ rmvm: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bBuildAbiMap(_ funcs: Any?, _ v2m: Any?, _ rmvm: Any?, _ acc: Any?) -> Any? {
     if funcs == nil {
         return acc
     } else {
@@ -3425,7 +3425,7 @@ func xaAirW13bBuildAbiMap(_ funcs: Any?, _ v2m: Any?, _ rmvm: Any?, _ acc: Any?)
 }
 
 /// Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, and call-site `(attr abi ...)` clauses.
-func xaAirW13bRwFns(_ funcs: Any?, _ v2m: Any?, _ rmvm: Any?, _ abiM: Any?, _ acc: Any?) -> Any? {
+private func xaAirW13bRwFns(_ funcs: Any?, _ v2m: Any?, _ rmvm: Any?, _ abiM: Any?, _ acc: Any?) -> Any? {
     if funcs == nil {
         return reverse(acc)
     } else {

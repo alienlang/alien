@@ -13,7 +13,7 @@ fun xaTrdynNameP(nm: Any?): Any? {
 
 // Name of the dyn nominal a raw type denotes (`| dyn:t|`, `(| dyn:t| E ...)` or the `(struct | dyn:t|)` reference
 // alias expansion writes for `(type A (dyn T))`), or nil.
-fun xaTrdynTyName(ty: Any?): Any? {
+private fun xaTrdynTyName(ty: Any?): Any? {
     val u = xaTrdynUnref(ty)
     val h = run {
         when {
@@ -37,7 +37,7 @@ fun xaTrdynTyName(ty: Any?): Any? {
 
 // Strips the `(struct X)` reference alias expansion wraps around a dyn nominal `X`, so an alias of a dyn type
 // dispatches, packs and stays opaque exactly as the spelled `(dyn T)`; any other type is returned unchanged.
-fun xaTrdynUnref(ty: Any?): Any? {
+private fun xaTrdynUnref(ty: Any?): Any? {
     if (xaTrStructRefP(ty) != null && (xaTrdynNameP(stringDowncase((nth(1L, ty)).toString()))) != null) {
         return nth(1L, ty)
     } else {
@@ -48,7 +48,7 @@ fun xaTrdynUnref(ty: Any?): Any? {
 // Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
 // byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
 // and a binding list always starts with `(`).
-fun xaTrdynNameTrait(nm: Any?): Any? {
+private fun xaTrdynNameTrait(nm: Any?): Any? {
     if (nm.size > 6L && nm[5] == 124L) {
         val c = stringFind(nm, ":", 6L)
         val n = if (c > 6L) xaTrKNum(nm, 6L, c, 0L) else -1L
@@ -85,7 +85,7 @@ fun xaTrdynSpecParse(spec: Any?): Any? {
 
 // `xa-trdyn-spec-parse` with every binding's type expanded through the unit's type aliases, so a binding names
 // one nominal however the alias is spelled.
-fun xaTrdynSpecParseX(spec: Any?, ctx: Any?): Any? {
+private fun xaTrdynSpecParseX(spec: Any?, ctx: Any?): Any? {
     val p = xaTrdynSpecParse(spec)
     val _b = xaTrdynChkNoBorrow(listOf(nth(2L, p)))
     return listOf(nth(0L, p), nth(1L, p), xaTrdynExpBinds(nth(2L, p), ctx, null))
@@ -93,7 +93,7 @@ fun xaTrdynSpecParseX(spec: Any?, ctx: Any?): Any? {
 
 // Fails on a read-only borrow type anywhere inside a dyn spec's bindings (Wave-T18C allows `&` only at the top
 // level of a `def` parameter; a binding would otherwise erase it into the nominal's name).
-fun xaTrdynChkNoBorrow(stk: Any?): Any? {
+private fun xaTrdynChkNoBorrow(stk: Any?): Any? {
     when {
         stk == null -> {
             return true
@@ -111,7 +111,7 @@ fun xaTrdynChkNoBorrow(stk: Any?): Any? {
 }
 
 // Alias-expanded `(name . type)` bindings.
-fun xaTrdynExpBinds(bs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynExpBinds(bs: Any?, ctx: Any?, acc: Any?): Any? {
     if (bs == null) {
         return reverse(acc)
     } else {
@@ -124,7 +124,7 @@ fun xaTrdynExpBinds(bs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Argument walk of `xa-trdyn-spec-parse`: `(= (A) Ty)` entries are bindings, everything else an effect argument.
-fun xaTrdynSpecArgs(xs: Any?, tlow: Any?, effs: Any?, binds: Any?): Any? {
+private fun xaTrdynSpecArgs(xs: Any?, tlow: Any?, effs: Any?, binds: Any?): Any? {
     when {
         xs == null -> {
             return listOf(tlow, reverse(effs), reverse(binds))
@@ -157,12 +157,12 @@ fun xaTrdynSpecArgs(xs: Any?, tlow: Any?, effs: Any?, binds: Any?): Any? {
 }
 
 // Tests whether a raw effect argument names `!dyn`.
-fun xaTrdynHasDynP(x: Any?): Any? {
+private fun xaTrdynHasDynP(x: Any?): Any? {
     return xaStrInListP("!dyn", xaTrefNorm(x, null))
 }
 
 // Normal-form effect sets of a spec's effect arguments, padded with pure sets to the trait's arity.
-fun xaTrdynSpecSets(effs: Any?, n: Any?, tdisp: Any?, acc: Any?): Any? {
+private fun xaTrdynSpecSets(effs: Any?, n: Any?, tdisp: Any?, acc: Any?): Any? {
     when {
         effs == null -> {
             return xaTrefPad(reverse(acc), n, null)
@@ -177,7 +177,7 @@ fun xaTrdynSpecSets(effs: Any?, n: Any?, tdisp: Any?, acc: Any?): Any? {
 }
 
 // Canonical text of a binding list, sorted by associated type name (the struct-name suffix).
-fun xaTrdynBindsKey(binds: Any?): Any? {
+private fun xaTrdynBindsKey(binds: Any?): Any? {
     if (binds == null) {
         return ""
     } else {
@@ -186,7 +186,7 @@ fun xaTrdynBindsKey(binds: Any?): Any? {
 }
 
 // Sorts `(name . type)` bindings by name.
-fun xaTrdynSortBinds(bs: Any?, acc: Any?): Any? {
+private fun xaTrdynSortBinds(bs: Any?, acc: Any?): Any? {
     if (bs == null) {
         return acc
     } else {
@@ -195,7 +195,7 @@ fun xaTrdynSortBinds(bs: Any?, acc: Any?): Any? {
 }
 
 // Inserts one binding into a name-sorted list.
-fun xaTrdynInsBind(b: Any?, xs: Any?, acc: Any?): Any? {
+private fun xaTrdynInsBind(b: Any?, xs: Any?, acc: Any?): Any? {
     when {
         xs == null -> {
             return xaObjWasmBs(acc, listOf(b))
@@ -223,12 +223,12 @@ fun xaTrdynNomName(tlow: Any?, binds: Any?): Any? {
 
 // Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
 // `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
-fun xaTrdynPlainTraitP(tlow: Any?): Any? {
+private fun xaTrdynPlainTraitP(tlow: Any?): Any? {
     return (tlow.size > 0L && !(tlow[0] == 124L) && stringFind(tlow, "|(", 0L) < 0L)
 }
 
 // The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
-fun xaTrdynNomType(nm: Any?, args: Any?): Any? {
+private fun xaTrdynNomType(nm: Any?, args: Any?): Any? {
     if (args == null) {
         return sym(nm)
     } else {
@@ -237,7 +237,7 @@ fun xaTrdynNomType(nm: Any?, args: Any?): Any? {
 }
 
 // Rendered clauses of a list of normal-form sets.
-fun xaTrdynRenderAll(sets: Any?, acc: Any?): Any? {
+private fun xaTrdynRenderAll(sets: Any?, acc: Any?): Any? {
     if (sets == null) {
         return reverse(acc)
     } else {
@@ -252,7 +252,7 @@ fun xaTrdynSlotOrder(tlow: Any?, ctx: Any?): Any? {
 }
 
 // Explicit-stack walk of `xa-trdyn-slot-order` (supertraits pushed in reverse so the first is visited next).
-fun xaTrdynOrderLoop(stk: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any? {
+private fun xaTrdynOrderLoop(stk: Any?, ctx: Any?, seen: Any?, acc: Any?, n: Any?): Any? {
     when {
         (stk == null || n > xaTrSuperCap()) -> {
             return reverse(acc)
@@ -283,12 +283,12 @@ fun xaTrdynPushMs(tlow: Any?, recs: Any?, acc: Any?): Any? {
 }
 
 // Fails with the object-safety diagnostic of Section 4.2.
-fun xaTrdynUnsafe(tdisp: Any?, why: Any?): Any? {
+private fun xaTrdynUnsafe(tdisp: Any?, why: Any?): Any? {
     error("Trait error: trait " + tdisp + " is not object safe: " + why)
 }
 
 // Tests whether a type mentions the symbol named `tp` at any depth.
-fun xaTrdynMentionsP(stk: Any?, tp: Any?): Any? {
+private fun xaTrdynMentionsP(stk: Any?, tp: Any?): Any? {
     when {
         stk == null -> {
             return null
@@ -306,7 +306,7 @@ fun xaTrdynMentionsP(stk: Any?, tp: Any?): Any? {
 }
 
 // Tests whether a type mentions a dyn nominal (`| dyn:t|`) at any depth.
-fun xaTrdynHasNomP(stk: Any?): Any? {
+private fun xaTrdynHasNomP(stk: Any?): Any? {
     when {
         stk == null -> {
             return null
@@ -367,7 +367,7 @@ fun xaTrdynChkSupers(ss: Any?, tdisp: Any?, binds: Any?, ctx: Any?, d: Any?): An
 }
 
 // Object safety of a supertrait as a boolean: one type parameter and every method passing O2 and O3.
-fun xaTrdynSafeTry(tlow: Any?, binds: Any?, ctx: Any?, d: Any?): Any? {
+private fun xaTrdynSafeTry(tlow: Any?, binds: Any?, ctx: Any?, d: Any?): Any? {
     val trec = xaTrmpTrec(tlow, ctx)
     val tps = xaTrmpTrecTps(trec)
     return (trec != null &&
@@ -376,7 +376,7 @@ fun xaTrdynSafeTry(tlow: Any?, binds: Any?, ctx: Any?, d: Any?): Any? {
 }
 
 // Boolean form of the O2 / O3 method checks.
-fun xaTrdynMethodsOkP(recs: Any?, tp: Any?, binds: Any?, tlow: Any?, ctx: Any?): Any? {
+private fun xaTrdynMethodsOkP(recs: Any?, tp: Any?, binds: Any?, tlow: Any?, ctx: Any?): Any? {
     when {
         recs == null -> {
             return true
@@ -391,7 +391,7 @@ fun xaTrdynMethodsOkP(recs: Any?, tp: Any?, binds: Any?, tlow: Any?, ctx: Any?):
 }
 
 // O2 / O3 with the Section 4.2 reason for each method of a trait.
-fun xaTrdynChkMethods(recs: Any?, tp: Any?, binds: Any?, tlow: Any?, tdisp: Any?, ctx: Any?): Any? {
+private fun xaTrdynChkMethods(recs: Any?, tp: Any?, binds: Any?, tlow: Any?, tdisp: Any?, ctx: Any?): Any? {
     if (recs == null) {
         return true
     } else {
@@ -405,7 +405,7 @@ fun xaTrdynChkMethods(recs: Any?, tp: Any?, binds: Any?, tlow: Any?, tdisp: Any?
 }
 
 // Reason one method breaks O2 or O3, or nil.
-fun xaTrdynMethodWhy(r: Any?, tp: Any?, binds: Any?, tlow: Any?, ctx: Any?): Any? {
+private fun xaTrdynMethodWhy(r: Any?, tp: Any?, binds: Any?, tlow: Any?, ctx: Any?): Any? {
     val ps = nth(2L, r)
     val p0 = if (pairp(ps)) ps.first.second else null
     when {
@@ -428,7 +428,7 @@ fun xaTrdynMethodWhy(r: Any?, tp: Any?, binds: Any?, tlow: Any?, ctx: Any?): Any
 }
 
 // Substitutes bound associated type projections `(A self)` in one type (unbound ones are left for the check).
-fun xaTrdynBindTy(ty: Any?, binds: Any?, tp: Any?): Any? {
+private fun xaTrdynBindTy(ty: Any?, binds: Any?, tp: Any?): Any? {
     when {
         binds == null -> {
             return ty
@@ -453,12 +453,12 @@ fun xaTrdynBindTy(ty: Any?, binds: Any?, tp: Any?): Any? {
 }
 
 // Indirection keeping `xa-trdyn-bind-ty` free of non-tail direct self-recursion.
-fun xaTrdynBindTy1(ty: Any?, binds: Any?, tp: Any?): Any? {
+private fun xaTrdynBindTy1(ty: Any?, binds: Any?, tp: Any?): Any? {
     return xaTrdynBindTy(ty, binds, tp)
 }
 
 // Substitutes bindings in each type of a list.
-fun xaTrdynBindTys(tys: Any?, binds: Any?, tp: Any?, acc: Any?): Any? {
+private fun xaTrdynBindTys(tys: Any?, binds: Any?, tp: Any?, acc: Any?): Any? {
     if (tys == null) {
         return reverse(acc)
     } else {
@@ -467,7 +467,7 @@ fun xaTrdynBindTys(tys: Any?, binds: Any?, tp: Any?, acc: Any?): Any? {
 }
 
 // The binding of one associated type name, or nil.
-fun xaTrdynBindOf(nm: Any?, binds: Any?): Any? {
+private fun xaTrdynBindOf(nm: Any?, binds: Any?): Any? {
     when {
         binds == null -> {
             return null
@@ -483,7 +483,7 @@ fun xaTrdynBindOf(nm: Any?, binds: Any?): Any? {
 
 // First associated type projection over Self that a slot-order method uses and the spec leaves unbound, as
 // `(assoc . method)`, or nil.
-fun xaTrdynUnboundAssoc(order: Any?, binds: Any?, ctx: Any?): Any? {
+private fun xaTrdynUnboundAssoc(order: Any?, binds: Any?, ctx: Any?): Any? {
     when {
         order == null -> {
             return null
@@ -508,7 +508,7 @@ fun xaTrdynUnboundAssoc(order: Any?, binds: Any?, ctx: Any?): Any? {
 }
 
 // First projection `(A self)` in a type list naming a declared associated type with no binding, or nil.
-fun xaTrdynProjIn(stk: Any?, tp: Any?, assocs: Any?, binds: Any?): Any? {
+private fun xaTrdynProjIn(stk: Any?, tp: Any?, assocs: Any?, binds: Any?): Any? {
     when {
         stk == null -> {
             return null
@@ -536,7 +536,7 @@ fun xaTrdynProjIn(stk: Any?, tp: Any?, assocs: Any?, binds: Any?): Any? {
 }
 
 // Tests whether an associated type name is declared by a trait record's assoc list.
-fun xaTrdynAssocDeclaredP(nm: Any?, assocs: Any?): Any? {
+private fun xaTrdynAssocDeclaredP(nm: Any?, assocs: Any?): Any? {
     when {
         assocs == null -> {
             return null
@@ -551,7 +551,7 @@ fun xaTrdynAssocDeclaredP(nm: Any?, assocs: Any?): Any? {
 }
 
 // Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
-fun xaTrdynTagMode(xs: Any?, mode: Any?, acc: Any?): Any? {
+private fun xaTrdynTagMode(xs: Any?, mode: Any?, acc: Any?): Any? {
     when {
         pairp(xs) -> {
             return xaTrdynTagMode(xs.second, mode, Pair(Pair(xs.first, mode), acc))
@@ -566,7 +566,7 @@ fun xaTrdynTagMode(xs: Any?, mode: Any?, acc: Any?): Any? {
 }
 
 // Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
-fun xaTrdynPushMode(xs: Any?, mode: Any?, rem: Any?): Any? {
+private fun xaTrdynPushMode(xs: Any?, mode: Any?, rem: Any?): Any? {
     if (xaAsmProperListP(xs) != null) {
         return xaAppendFast(xaTrdynTagMode(xs, mode, null), rem)
     } else {
@@ -575,7 +575,7 @@ fun xaTrdynPushMode(xs: Any?, mode: Any?, rem: Any?): Any? {
 }
 
 // Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
-fun xaTrdynColParams(ps: Any?, rem: Any?): Any? {
+private fun xaTrdynColParams(ps: Any?, rem: Any?): Any? {
     if (!pairp(ps)) {
         return rem
     } else {
@@ -587,7 +587,7 @@ fun xaTrdynColParams(ps: Any?, rem: Any?): Any? {
 
 // Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
 // typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
-fun xaTrdynColBnds(bs: Any?, rem: Any?): Any? {
+private fun xaTrdynColBnds(bs: Any?, rem: Any?): Any? {
     if (!pairp(bs)) {
         return rem
     } else {
@@ -612,7 +612,7 @@ fun xaTrdynColBnds(bs: Any?, rem: Any?): Any? {
 }
 
 // Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
-fun xaTrdynColSome(spec: Any?, rem: Any?): Any? {
+private fun xaTrdynColSome(spec: Any?, rem: Any?): Any? {
     when {
         !pairp(spec) -> {
             return rem
@@ -638,7 +638,7 @@ fun xaTrdynColSome(spec: Any?, rem: Any?): Any? {
 }
 
 // Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
-fun xaTrdynColSigTail(xs: Any?, rem: Any?): Any? {
+private fun xaTrdynColSigTail(xs: Any?, rem: Any?): Any? {
     if (pairp(xs) &&
         symbolp(xs.first) &&
         xs.first != null &&
@@ -651,12 +651,12 @@ fun xaTrdynColSigTail(xs: Any?, rem: Any?): Any? {
 }
 
 // Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
-fun xaTrdynColSfields1(fs: Any?, rem: Any?): Any? {
+private fun xaTrdynColSfields1(fs: Any?, rem: Any?): Any? {
     return xaTrdynColSfields(fs, rem)
 }
 
 // Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
-fun xaTrdynColSfields(fs: Any?, rem: Any?): Any? {
+private fun xaTrdynColSfields(fs: Any?, rem: Any?): Any? {
     if (!pairp(fs)) {
         return rem
     } else {
@@ -682,7 +682,7 @@ fun xaTrdynColSfields(fs: Any?, rem: Any?): Any? {
 }
 
 // Pushes `data` variant specs `(V field...)` onto `rem`.
-fun xaTrdynColDvars(vs: Any?, rem: Any?): Any? {
+private fun xaTrdynColDvars(vs: Any?, rem: Any?): Any? {
     if (!pairp(vs)) {
         return rem
     } else {
@@ -692,7 +692,7 @@ fun xaTrdynColDvars(vs: Any?, rem: Any?): Any? {
 }
 
 // Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
-fun xaTrdynColCaseCls(cls: Any?, rem: Any?): Any? {
+private fun xaTrdynColCaseCls(cls: Any?, rem: Any?): Any? {
     if (!pairp(cls)) {
         return rem
     } else {
@@ -702,7 +702,7 @@ fun xaTrdynColCaseCls(cls: Any?, rem: Any?): Any? {
 }
 
 // Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
-fun xaTrdynColMcls(cls: Any?, recvP: Any?, rem: Any?): Any? {
+private fun xaTrdynColMcls(cls: Any?, recvP: Any?, rem: Any?): Any? {
     if (!pairp(cls)) {
         return rem
     } else {
@@ -725,7 +725,7 @@ fun xaTrdynColMcls(cls: Any?, recvP: Any?, rem: Any?): Any? {
 }
 
 // Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
-fun xaTrdynColRecItems(its: Any?, rem: Any?): Any? {
+private fun xaTrdynColRecItems(its: Any?, rem: Any?): Any? {
     if (!pairp(its)) {
         return rem
     } else {
@@ -756,7 +756,7 @@ fun xaTrdynColRecItems(its: Any?, rem: Any?): Any? {
 }
 
 // Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
-fun xaTrdynColImpl(es: Any?, rem: Any?): Any? {
+private fun xaTrdynColImpl(es: Any?, rem: Any?): Any? {
     if (!pairp(es)) {
         return rem
     } else {
@@ -767,7 +767,7 @@ fun xaTrdynColImpl(es: Any?, rem: Any?): Any? {
 }
 
 // Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
-fun xaTrdynColExprStep(x: Any?, rem: Any?, acc: Any?, ctx: Any?): Any? {
+private fun xaTrdynColExprStep(x: Any?, rem: Any?, acc: Any?, ctx: Any?): Any? {
     if (!(symbolp(x.first) && x.first != null)) {
         return xaTrdynCollectM(xaTrdynPushMode(x, "expr", rem), acc, ctx)
     } else {
@@ -875,7 +875,7 @@ fun xaTrdynColExprStep(x: Any?, rem: Any?, acc: Any?, ctx: Any?): Any? {
 // Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
 // and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
 // datum lists as dyn types.
-fun xaTrdynCollectM(stk: Any?, acc: Any?, ctx: Any?): Any? {
+private fun xaTrdynCollectM(stk: Any?, acc: Any?, ctx: Any?): Any? {
     if (stk == null) {
         return acc
     } else {
@@ -940,13 +940,13 @@ fun xaTrdynCollect(stk: Any?, acc: Any?, ctx: Any?): Any? {
 }
 
 // Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
-fun xaTrdynCollectTy(stk: Any?, acc: Any?, ctx: Any?): Any? {
+private fun xaTrdynCollectTy(stk: Any?, acc: Any?, ctx: Any?): Any? {
     return xaTrdynCollectM(xaTrdynTagMode(stk, "ty", null), acc, ctx)
 }
 
 // Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
 // `all`, any spec). A list headed by a variable named `dyn`, such as the binding `(dyn (if ...))`, names none.
-fun xaTrdynDynTyP(x: Any?, ctx: Any?): Any? {
+private fun xaTrdynDynTyP(x: Any?, ctx: Any?): Any? {
     return ((xaTrdynHeadP(x, "dyn")) != null &&
         pairp(x.second) &&
         x.second.second == null &&
@@ -978,18 +978,18 @@ fun xaTrdynPackFormP(x: Any?): Any? {
 
 // Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
 // holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
-fun xaTrdynQqFormP(x: Any?): Any? {
+private fun xaTrdynQqFormP(x: Any?): Any? {
     return ((xaTrdynHeadP(x, "quasiquote")) != null && pairp(x.second) && x.second.second == null)
 }
 
 // Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
-fun xaTrdynQqHoles(x: Any?, rest: Any?): Any? {
+private fun xaTrdynQqHoles(x: Any?, rest: Any?): Any? {
     return xaAppendFast(xaChkPushQqUnqRaw(listOf(Pair(nth(1L, x), 0L)), null), rest)
 }
 
 // Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 // `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
-fun xaTrdynPushElems(x: Any?, rest: Any?): Any? {
+private fun xaTrdynPushElems(x: Any?, rest: Any?): Any? {
     if (xaAsmProperListP(x) != null) {
         return xaAppendFast(x, rest)
     } else {
@@ -1025,7 +1025,7 @@ fun xaTrdynChkForge(stk: Any?): Any? {
 }
 
 // Tests whether a name is one Pass B generates for dyn thunks (`__xat_dyn_`) or check-copy stubs (`__xat_stub_`).
-fun xaTrdynGenNameP(nm: Any?): Any? {
+private fun xaTrdynGenNameP(nm: Any?): Any? {
     return ((nm.size > 10L && sub(nm, 0L, 10L) == "__xat_dyn_") ||
         (nm.size > 11L && sub(nm, 0L, 11L) == "__xat_stub_"))
 }
@@ -1063,7 +1063,7 @@ fun xaTrdynFormsUseP(forms: Any?): Any? {
 }
 
 // Nominal type of one dyn spec, validating its trait, effect arguments and bindings.
-fun xaTrdynSpecType(spec: Any?, ctx: Any?): Any? {
+private fun xaTrdynSpecType(spec: Any?, ctx: Any?): Any? {
     val p = xaTrdynSpecParseX(spec, ctx)
     val trec = xaTrmpTrec(nth(0L, p), ctx)
     val tdisp = xaTrTraitDisp(nth(0L, p), ctx)
@@ -1076,7 +1076,7 @@ fun xaTrdynSpecType(spec: Any?, ctx: Any?): Any? {
 
 // One metadata-only struct record per distinct dyn nominal the specs name, after the object-safety and binding
 // checks; returns `(names-avl . metas)`.
-fun xaTrdynMetas(specs: Any?, ctx: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaTrdynMetas(specs: Any?, ctx: Any?, seen: Any?, acc: Any?): Any? {
     if (specs == null) {
         return Pair(seen, reverse(acc))
     } else {
@@ -1099,7 +1099,7 @@ fun xaTrdynMetas(specs: Any?, ctx: Any?, seen: Any?, acc: Any?): Any? {
 // The `(__xa_struct_meta " dyn:<t>" ...)` record of one nominal: slot 1 the receiver (`any`), then one field per
 // slot-order method typed `(fn (any A2 ...) R E)`, the trait's effect parameters its own. The thunk's own dyn
 // parameter is written `any` here so it adds no negative occurrence: the effect variance is the trait's.
-fun xaTrdynStructMeta(tlow: Any?, binds: Any?, nm: Any?, ctx: Any?): Any? {
+private fun xaTrdynStructMeta(tlow: Any?, binds: Any?, nm: Any?, ctx: Any?): Any? {
     val trec = xaTrmpTrec(tlow, ctx)
     val tdisp = xaTrTraitDisp(tlow, ctx)
     val order = xaTrdynSlotOrder(tlow, ctx)
@@ -1120,7 +1120,7 @@ fun xaTrdynStructMeta(tlow: Any?, binds: Any?, nm: Any?, ctx: Any?): Any? {
 }
 
 // `"fn"` kind strings, one per thunk field.
-fun xaTrdynFnKinds(xs: Any?, acc: Any?): Any? {
+private fun xaTrdynFnKinds(xs: Any?, acc: Any?): Any? {
     if (xs == null) {
         return acc
     } else {
@@ -1129,7 +1129,7 @@ fun xaTrdynFnKinds(xs: Any?, acc: Any?): Any? {
 }
 
 // Thunk field types of the slot-order methods.
-fun xaTrdynFieldTypes(order: Any?, selft: Any?, binds: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynFieldTypes(order: Any?, selft: Any?, binds: Any?, ctx: Any?, acc: Any?): Any? {
     if (order == null) {
         return reverse(acc)
     } else {
@@ -1145,7 +1145,7 @@ fun xaTrdynFieldTypes(order: Any?, selft: Any?, binds: Any?, ctx: Any?, acc: Any
 
 // Function type of one slot's thunk: the dyn value, then the method's other parameters, its result and clause,
 // all with bound associated types substituted and the effect clause under `sigma` (nil keeps variables).
-fun xaTrdynMethodFty(ent: Any?, selft: Any?, binds: Any?, ctx: Any?, sigma: Any?): Any? {
+private fun xaTrdynMethodFty(ent: Any?, selft: Any?, binds: Any?, ctx: Any?, sigma: Any?): Any? {
     val r = ent.second
     val tp = (xaTrmpTrecTps(xaTrmpTrec(ent.first, ctx))).first
     val ps = xaTrefSubst(xaTrdynBindTys(xaTrmpPairTys((nth(2L, r)).second, null), binds, tp, null), sigma)
@@ -1154,7 +1154,7 @@ fun xaTrdynMethodFty(ent: Any?, selft: Any?, binds: Any?, ctx: Any?, sigma: Any?
 }
 
 // Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
-fun xaTrdynRwTy(x: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwTy(x: Any?, ctx: Any?): Any? {
     when {
         pairp(x) == null -> {
             return x
@@ -1178,7 +1178,7 @@ fun xaTrdynRwTy(x: Any?, ctx: Any?): Any? {
 }
 
 // Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
-fun xaTrdynRwTyElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwTyElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(xs)) {
         return xaTrdynRwTyElems(xs.second, ctx, Pair(xaTrdynRwTy1(xs.first, ctx), acc))
     } else {
@@ -1187,12 +1187,12 @@ fun xaTrdynRwTyElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
-fun xaTrdynRwTy1(x: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwTy1(x: Any?, ctx: Any?): Any? {
     return xaTrdynRwTy(x, ctx)
 }
 
 // Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
-fun xaTrdynRwParams(ps: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwParams(ps: Any?, ctx: Any?, acc: Any?): Any? {
     if (!pairp(ps)) {
         return xaRevPrepend(acc, ps)
     } else {
@@ -1203,7 +1203,7 @@ fun xaTrdynRwParams(ps: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
-fun xaTrdynRwBnds(bs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwBnds(bs: Any?, ctx: Any?, acc: Any?): Any? {
     if (!pairp(bs)) {
         return xaRevPrepend(acc, bs)
     } else {
@@ -1224,7 +1224,7 @@ fun xaTrdynRwBnds(bs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites `if-some`/`when-some` binding spec.
-fun xaTrdynRwSome(spec: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwSome(spec: Any?, ctx: Any?): Any? {
     when {
         !pairp(spec) -> {
             return spec
@@ -1250,7 +1250,7 @@ fun xaTrdynRwSome(spec: Any?, ctx: Any?): Any? {
 }
 
 // Rewrites `[-> ret] body...` tail of `def`/`lambda`.
-fun xaTrdynRwSigTail(xs: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwSigTail(xs: Any?, ctx: Any?): Any? {
     if (pairp(xs) &&
         symbolp(xs.first) &&
         xs.first != null &&
@@ -1263,12 +1263,12 @@ fun xaTrdynRwSigTail(xs: Any?, ctx: Any?): Any? {
 }
 
 // Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
-fun xaTrdynRwSfields1(fs: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwSfields1(fs: Any?, ctx: Any?): Any? {
     return xaTrdynRwSfields(fs, ctx, null)
 }
 
 // Rewrites `struct`/`defstruct` or `data`-variant field specs.
-fun xaTrdynRwSfields(fs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwSfields(fs: Any?, ctx: Any?, acc: Any?): Any? {
     if (!pairp(fs)) {
         return xaRevPrepend(acc, fs)
     } else {
@@ -1294,7 +1294,7 @@ fun xaTrdynRwSfields(fs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites `data` variant specs `(V field...)`.
-fun xaTrdynRwDvars(vs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwDvars(vs: Any?, ctx: Any?, acc: Any?): Any? {
     if (!pairp(vs)) {
         return xaRevPrepend(acc, vs)
     } else {
@@ -1305,7 +1305,7 @@ fun xaTrdynRwDvars(vs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
-fun xaTrdynRwCaseCls(cls: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwCaseCls(cls: Any?, ctx: Any?, acc: Any?): Any? {
     if (!pairp(cls)) {
         return xaRevPrepend(acc, cls)
     } else {
@@ -1316,7 +1316,7 @@ fun xaTrdynRwCaseCls(cls: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
-fun xaTrdynRwPat(p: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwPat(p: Any?, ctx: Any?): Any? {
     when {
         !pairp(p) -> {
             return p
@@ -1337,12 +1337,12 @@ fun xaTrdynRwPat(p: Any?, ctx: Any?): Any? {
 }
 
 // Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
-fun xaTrdynRwPat1(p: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwPat1(p: Any?, ctx: Any?): Any? {
     return xaTrdynRwPat(p, ctx)
 }
 
 // Rewrites sub-pattern list elements in `'pat` mode.
-fun xaTrdynRwPatElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwPatElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(xs)) {
         return xaTrdynRwPatElems(xs.second, ctx, Pair(xaTrdynRwPat1(xs.first, ctx), acc))
     } else {
@@ -1351,7 +1351,7 @@ fun xaTrdynRwPatElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites `(record ...)` pattern field items.
-fun xaTrdynRwRecItems(its: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwRecItems(its: Any?, ctx: Any?, acc: Any?): Any? {
     if (!pairp(its)) {
         return xaRevPrepend(acc, its)
     } else {
@@ -1382,7 +1382,7 @@ fun xaTrdynRwRecItems(its: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites `match` / `recv-match` clauses.
-fun xaTrdynRwMcls(cls: Any?, recvP: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwMcls(cls: Any?, recvP: Any?, ctx: Any?, acc: Any?): Any? {
     if (!pairp(cls)) {
         return xaRevPrepend(acc, cls)
     } else {
@@ -1400,7 +1400,7 @@ fun xaTrdynRwMcls(cls: Any?, recvP: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
-fun xaTrdynRwImpl(es: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwImpl(es: Any?, ctx: Any?, acc: Any?): Any? {
     if (!pairp(es)) {
         return xaRevPrepend(acc, es)
     } else {
@@ -1509,7 +1509,7 @@ fun xaTrdynRw(x: Any?, ctx: Any?): Any? {
 }
 
 // Rewrites each element of a list (never its tails as forms), keeping a dotted tail as written.
-fun xaTrdynRwElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(xs)) {
         return xaTrdynRwElems(xs.second, ctx, Pair(xaTrdynRw1(xs.first, ctx), acc))
     } else {
@@ -1518,13 +1518,13 @@ fun xaTrdynRwElems(xs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
-fun xaTrdynRw1(x: Any?, ctx: Any?): Any? {
+private fun xaTrdynRw1(x: Any?, ctx: Any?): Any? {
     return xaTrdynRw(x, ctx)
 }
 
 // Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
 // templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
-fun xaTrdynRwQq(x: Any?, depth: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwQq(x: Any?, depth: Any?, ctx: Any?): Any? {
     when {
         pairp(x) == null -> {
             return x
@@ -1550,7 +1550,7 @@ fun xaTrdynRwQq(x: Any?, depth: Any?, ctx: Any?): Any? {
 }
 
 // Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
-fun xaTrdynRwQqElems(xs: Any?, depth: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwQqElems(xs: Any?, depth: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(xs)) {
         return xaTrdynRwQqElems(xs.second, depth, ctx, Pair(xaTrdynRwQq1(xs.first, depth, ctx), acc))
     } else {
@@ -1559,7 +1559,7 @@ fun xaTrdynRwQqElems(xs: Any?, depth: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
-fun xaTrdynRwQq1(x: Any?, depth: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwQq1(x: Any?, depth: Any?, ctx: Any?): Any? {
     return xaTrdynRwQq(x, depth, ctx)
 }
 
@@ -1598,7 +1598,7 @@ fun xaTrdynPassA(forms0: Any?, r: Any?): Any? {
 }
 
 // Lowercase names of the traits a unit declares (its `trait` forms) and seeds (sibling trait records).
-fun xaTrdynTraitNames(forms: Any?, ifm: Any?, acc: Any?): Any? {
+private fun xaTrdynTraitNames(forms: Any?, ifm: Any?, acc: Any?): Any? {
     when {
         pairp(forms) -> {
             val f = forms.first
@@ -1646,7 +1646,7 @@ fun xaTrdynTraitNames(forms: Any?, ifm: Any?, acc: Any?): Any? {
 
 // Dyn specs written in the trait records' method signatures (Pass A lowers trait forms into records before
 // the dyn rewrite, so their dyn types need the nominal structs too).
-fun xaTrdynTrecSpecs(tns: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynTrecSpecs(tns: Any?, ctx: Any?, acc: Any?): Any? {
     if (tns == null) {
         return acc
     } else {
@@ -1660,12 +1660,12 @@ fun xaTrdynTrecSpecs(tns: Any?, ctx: Any?, acc: Any?): Any? {
 
 // Every method parameter and result type of a trait record (slot 2 holds the method records
 // `(_ name ((param . type) ...) ret ...)`).
-fun xaTrdynTrecTypes(trec: Any?): Any? {
+private fun xaTrdynTrecTypes(trec: Any?): Any? {
     return xaTrdynMrecTypes(if (pairp(trec)) xaNthSafe(2L, trec) else null, null)
 }
 
 // Parameter and result types of a list of method records.
-fun xaTrdynMrecTypes(recs: Any?, acc: Any?): Any? {
+private fun xaTrdynMrecTypes(recs: Any?, acc: Any?): Any? {
     if (pairp(recs) == null) {
         return acc
     } else {
@@ -1678,7 +1678,7 @@ fun xaTrdynMrecTypes(recs: Any?, acc: Any?): Any? {
 }
 
 // Types of `(param . type)` pairs.
-fun xaTrdynPtypes(ps: Any?, acc: Any?): Any? {
+private fun xaTrdynPtypes(ps: Any?, acc: Any?): Any? {
     if (pairp(ps) == null) {
         return acc
     } else {
@@ -1687,12 +1687,12 @@ fun xaTrdynPtypes(ps: Any?, acc: Any?): Any? {
 }
 
 // A trait record with the dyn types of its method parameters and results rewritten to nominals.
-fun xaTrdynRwTrec(trec: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwTrec(trec: Any?, ctx: Any?): Any? {
     return xaTrefPutNth(trec, 2L, xaTrdynRwMrecs(nth(2L, trec), ctx, null), null)
 }
 
 // Method records with their parameter types and result rewritten.
-fun xaTrdynRwMrecs(recs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwMrecs(recs: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(recs) == null) {
         return reverse(acc)
     } else {
@@ -1717,7 +1717,7 @@ fun xaTrdynRwMrecs(recs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // `(param . type)` pairs with each type rewritten.
-fun xaTrdynRwPs(ps: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwPs(ps: Any?, ctx: Any?, acc: Any?): Any? {
     if (pairp(ps) == null) {
         return reverse(acc)
     } else {
@@ -1731,7 +1731,7 @@ fun xaTrdynRwPs(ps: Any?, ctx: Any?, acc: Any?): Any? {
 
 // Rewrites the dyn types inside every listed trait record that has one, so trait method signatures compare
 // against the nominal types callers use.
-fun xaTrdynRwTrecs(tns: Any?, ctx0: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwTrecs(tns: Any?, ctx0: Any?, ctx: Any?): Any? {
     if (tns == null) {
         return ctx
     } else {
@@ -1746,7 +1746,7 @@ fun xaTrdynRwTrecs(tns: Any?, ctx0: Any?, ctx: Any?): Any? {
 
 // Collects dyn specs written in local impls' associated-type bindings (`(:type A (dyn T))`), which Pass A lowered
 // into `ctx` before `xa-trdyn-pass-a` ran.
-fun xaTrdynAbSpecs(notes: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynAbSpecs(notes: Any?, ctx: Any?, acc: Any?): Any? {
     if (notes == null) {
         return acc
     } else {
@@ -1755,7 +1755,7 @@ fun xaTrdynAbSpecs(notes: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Collects dyn specs from one `(name . type)` associated-type binding list.
-fun xaTrdynAbBindSpecs(bs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynAbBindSpecs(bs: Any?, ctx: Any?, acc: Any?): Any? {
     if (bs == null) {
         return acc
     } else {
@@ -1764,7 +1764,7 @@ fun xaTrdynAbBindSpecs(bs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites `(dyn ...)` inside a `(name . type)` associated-type binding list.
-fun xaTrdynRwAbBinds(bs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwAbBinds(bs: Any?, ctx: Any?, acc: Any?): Any? {
     if (bs == null) {
         return reverse(acc)
     } else {
@@ -1777,7 +1777,7 @@ fun xaTrdynRwAbBinds(bs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites associated-type bindings inside `pp:<trait>` parameterized impl records.
-fun xaTrdynRwPpRecs(recs: Any?, ctx: Any?, acc: Any?): Any? {
+private fun xaTrdynRwPpRecs(recs: Any?, ctx: Any?, acc: Any?): Any? {
     if (recs == null) {
         return reverse(acc)
     } else {
@@ -1791,7 +1791,7 @@ fun xaTrdynRwPpRecs(recs: Any?, ctx: Any?, acc: Any?): Any? {
 }
 
 // Rewrites associated-type bindings inside `ab:`, `pp:`, `p:`, and ` ?mpimpls` entries of `ctx`.
-fun xaTrdynRwAbAll(notes: Any?, ctx0: Any?, ctx: Any?): Any? {
+private fun xaTrdynRwAbAll(notes: Any?, ctx0: Any?, ctx: Any?): Any? {
     if (notes == null) {
         return ctx
     } else {
@@ -1800,7 +1800,7 @@ fun xaTrdynRwAbAll(notes: Any?, ctx0: Any?, ctx: Any?): Any? {
 }
 
 // Worker of `xa-trdyn-rw-ab-all` updating concrete `ab:`, parameterized `pp:`/`p:`, and ` ?mpimpls` notes.
-fun xaTrdynRwAbLoop(notes: Any?, ctx0: Any?, ctx: Any?, ppseen: Any?, nacc: Any?): Any? {
+private fun xaTrdynRwAbLoop(notes: Any?, ctx0: Any?, ctx: Any?, ppseen: Any?, nacc: Any?): Any? {
     if (notes == null) {
         return xaAvlPut(" ?mpimpls", reverse(nacc), ctx)
     } else {
@@ -1856,7 +1856,7 @@ fun xaTrdynRwAbLoop(notes: Any?, ctx0: Any?, ctx: Any?, ppseen: Any?, nacc: Any?
 }
 
 // Parsed spec `(tlow bindings)` of a dyn nominal name, recorded by Pass A under `dyn:<name>`.
-fun xaTrdynNomInfo(nm: Any?, ctx: Any?): Any? {
+private fun xaTrdynNomInfo(nm: Any?, ctx: Any?): Any? {
     val h = xaAvlGet("dyn:" + nm, ctx)
     if (h == null) {
         return listOf(xaTrdynNameTrait(nm), null)
@@ -1879,7 +1879,7 @@ fun xaTrdynNoteNoms(specs: Any?, ctx: Any?): Any? {
 }
 
 // Effect sets a dyn nominal type carries (its effect arguments in normal form).
-fun xaTrdynTySets(ty: Any?): Any? {
+private fun xaTrdynTySets(ty: Any?): Any? {
     if (pairp(ty)) {
         return xaTrefNormSets(ty.second, null, null)
     } else {
@@ -1888,13 +1888,13 @@ fun xaTrdynTySets(ty: Any?): Any? {
 }
 
 // Display of a dyn nominal type as its source spec, `(source !fs)`.
-fun xaTrdynShow(ty: Any?, ctx: Any?): Any? {
+private fun xaTrdynShow(ty: Any?, ctx: Any?): Any? {
     val nm = xaTrdynTyName(ty)
     return "(" + xaTrTraitDisp(xaTrdynNameTrait(nm), ctx) + xaTrdynShowSets(xaTrdynTySets(ty), "") + xaTrdynShowBinds(nth(1L, xaTrdynNomInfo(nm, ctx)), "") + ")"
 }
 
 // Space-led display of `(= (A) T)` bindings.
-fun xaTrdynShowBinds(bs: Any?, acc: Any?): Any? {
+private fun xaTrdynShowBinds(bs: Any?, acc: Any?): Any? {
     if (bs == null) {
         return acc
     } else {
@@ -1906,7 +1906,7 @@ fun xaTrdynShowBinds(bs: Any?, acc: Any?): Any? {
 }
 
 // Space-led display of a list of sets.
-fun xaTrdynShowSets(sets: Any?, acc: Any?): Any? {
+private fun xaTrdynShowSets(sets: Any?, acc: Any?): Any? {
     if (sets == null) {
         return acc
     } else {
@@ -1967,7 +1967,7 @@ fun xaTrdynChkPackEffs(teps: Any?, vars: Any?, eff: Any?, req: Any?, tdisp: Any?
 }
 
 // Associated-type equality of a pack (Section 4.4): every binding of the spec equals the impl's own.
-fun xaTrdynChkPackBinds(binds: Any?, tlow: Any?, c: Any?, tdisp: Any?, cshow: Any?, spec: Any?, ctx: Any?): Any? {
+private fun xaTrdynChkPackBinds(binds: Any?, tlow: Any?, c: Any?, tdisp: Any?, cshow: Any?, spec: Any?, ctx: Any?): Any? {
     if (binds == null) {
         return true
     } else {
@@ -2003,7 +2003,7 @@ fun xaTrdynChkPackBinds(binds: Any?, tlow: Any?, c: Any?, tdisp: Any?, cshow: An
 // Binding of an associated type at receiver `c` that no concrete `ab:` record holds directly (a parameterized
 // impl's binding, or one an object-safe supertrait's impl makes): the projection `(A c)` normalized through
 // every impl, as `(name . type)`, or nil when no impl selects it.
-fun xaTrdynProjBind(aname: Any?, c: Any?, ctx: Any?): Any? {
+private fun xaTrdynProjBind(aname: Any?, c: Any?, ctx: Any?): Any? {
     val proj = listOf(sym(aname), c)
     val nt = if ((xaTratProjP(proj, ctx)) != null) xaTratNormalize(proj, ctx, null) else proj
     if (nt == proj) {
@@ -2017,7 +2017,7 @@ fun xaTrdynProjBind(aname: Any?, c: Any?, ctx: Any?): Any? {
 // The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
 // `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
 // `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
-fun xaTrdynThunkName(nm: Any?, tlow: Any?, comp: Any?, m: Any?): Any? {
+private fun xaTrdynThunkName(nm: Any?, tlow: Any?, comp: Any?, m: Any?): Any? {
     val tail = xaTrZenc(tlow) + "_" + xaTrZenc(comp) + "_" + xaTrZenc(xaTrBaseName(m))
     if (nm == xaTrdynNomName(tlow, null)) {
         return "__xat_dyn_" + tail
@@ -2027,7 +2027,7 @@ fun xaTrdynThunkName(nm: Any?, tlow: Any?, comp: Any?, m: Any?): Any? {
 }
 
 // Typed thunk parameters `((p1 A1) ...)`.
-fun xaTrdynThunkPs(tys: Any?, i: Any?, acc: Any?): Any? {
+private fun xaTrdynThunkPs(tys: Any?, i: Any?, acc: Any?): Any? {
     if (tys == null) {
         return reverse(acc)
     } else {
@@ -2163,7 +2163,7 @@ fun xaTrdynErasableP(c: Any?, binds: Any?, tlow: Any?, tps: Any?, ctx: Any?): An
 }
 
 // True when each trait has a blanket impl for constructor `head` whose element constraints are all empty.
-fun xaTrdynFreeImplsP(tls: Any?, head: Any?, ctx: Any?): Any? {
+private fun xaTrdynFreeImplsP(tls: Any?, head: Any?, ctx: Any?): Any? {
     if (tls == null) {
         return true
     } else {
@@ -2175,7 +2175,7 @@ fun xaTrdynFreeImplsP(tls: Any?, head: Any?, ctx: Any?): Any? {
 }
 
 // True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
-fun xaTrdynCpsFreeP(cps: Any?): Any? {
+private fun xaTrdynCpsFreeP(cps: Any?): Any? {
     when {
         cps == null -> {
             return true
@@ -2192,12 +2192,12 @@ fun xaTrdynCpsFreeP(cps: Any?): Any? {
 // The receiver of a free blanket impl's generic instance: every argument of the constructor application `c`
 // replaced by the marker `__xat_any`, so the instance (`xa-tr-make-spec`) keeps the impl's type variables as its
 // own header parameters instead of fixing them, and its name differs from every concrete instance.
-fun xaTrdynMark(c: Any?): Any? {
+private fun xaTrdynMark(c: Any?): Any? {
     return Pair(c.first, xaTrdynMarks(c.second, null))
 }
 
 // One `__xat_any` marker per element of a list.
-fun xaTrdynMarks(xs: Any?, acc: Any?): Any? {
+private fun xaTrdynMarks(xs: Any?, acc: Any?): Any? {
     if (pairp(xs) == null) {
         return acc
     } else {
@@ -2206,12 +2206,12 @@ fun xaTrdynMarks(xs: Any?, acc: Any?): Any? {
 }
 
 // Tests whether a type is the `__xat_any` marker.
-fun xaTrdynMarkP(x: Any?): Any? {
+private fun xaTrdynMarkP(x: Any?): Any? {
     return (symbolp(x) && x != null && stringDowncase(x.toString()) == "__xat_any")
 }
 
 // The checker's view of a marked receiver: each `__xat_any` argument read as gradual `any` (identity otherwise).
-fun xaTrdynUnmark(c: Any?): Any? {
+private fun xaTrdynUnmark(c: Any?): Any? {
     if (pairp(c) && xaAsmProperListP(c) != null && xaTrdynSomeMarkP(c.second) != null) {
         return Pair(c.first, xaTrdynUnmarks(c.second, null))
     } else {
@@ -2220,7 +2220,7 @@ fun xaTrdynUnmark(c: Any?): Any? {
 }
 
 // Tests whether a list holds a `__xat_any` marker.
-fun xaTrdynSomeMarkP(xs: Any?): Any? {
+private fun xaTrdynSomeMarkP(xs: Any?): Any? {
     when {
         pairp(xs) == null -> {
             return null
@@ -2235,7 +2235,7 @@ fun xaTrdynSomeMarkP(xs: Any?): Any? {
 }
 
 // Each marker of a list replaced by `any`.
-fun xaTrdynUnmarks(xs: Any?, acc: Any?): Any? {
+private fun xaTrdynUnmarks(xs: Any?, acc: Any?): Any? {
     if (pairp(xs) == null) {
         return reverse(acc)
     } else {
@@ -2304,7 +2304,7 @@ fun xaTrdynUnmarkEnv(tvs: Any?, benv: Any?): Any? {
 }
 
 // The concrete-receiver half of `xa-trdyn-rw-pack`.
-fun xaTrdynRwPackC(nt: Any?, nm: Any?, info: Any?, tlow: Any?, tdisp: Any?, e: Any?, c: Any?, ctx: Any?, st: Any?): Any? {
+private fun xaTrdynRwPackC(nt: Any?, nm: Any?, info: Any?, tlow: Any?, tdisp: Any?, e: Any?, c: Any?, ctx: Any?, st: Any?): Any? {
     val cshow = xaTrTyShow(xaTrdynUnmark(c))
     val spec = sub(xaTrdynShow(nt, ctx), 1L, (xaTrdynShow(nt, ctx)).size - 1L)
     val _im = if ((xaTrmpHasImplP(tlow, listOf(c), ctx, 0L)) != null) true else xaTrmpNoImpl(tdisp, listOf(c), ctx)
@@ -2345,7 +2345,7 @@ fun xaTrdynRwPackC(nt: Any?, nm: Any?, info: Any?, tlow: Any?, tdisp: Any?, e: A
 }
 
 // Index of a method in a slot order, or -1.
-fun xaTrdynSlotOf(m: Any?, order: Any?, i: Any?): Any? {
+private fun xaTrdynSlotOf(m: Any?, order: Any?, i: Any?): Any? {
     when {
         order == null -> {
             return -1L
@@ -2366,7 +2366,7 @@ fun xaTrdynRecvP(tys: Any?): Any? {
 
 // The nominal type of a dyn spec or type, accepting both Pass A's nominal and a raw `(dyn spec)` / bare spec a
 // sibling's transported template still spells in source form.
-fun xaTrdynNominal(x: Any?, ctx: Any?): Any? {
+private fun xaTrdynNominal(x: Any?, ctx: Any?): Any? {
     when {
         xaTrdynTyName(x) != null -> {
             return xaTrdynUnref(x)
@@ -2481,7 +2481,7 @@ fun xaTrdynMspec(args: Any?): Any? {
 }
 
 // Lowercase kind of a marker spec (`"__xa_dynm"`, ...).
-fun xaTrdynMkind(spec: Any?): Any? {
+private fun xaTrdynMkind(spec: Any?): Any? {
     return stringDowncase(spec.first.toString())
 }
 
@@ -2514,7 +2514,7 @@ fun xaTrdynRwMarker(hd: Any?, args: Any?, st: Any?): Any? {
 }
 
 // Checker raw-type evaluation of a quoted type.
-fun xaTrdynRaw(rawt: Any?, state: Any?): Any? {
+private fun xaTrdynRaw(rawt: Any?, state: Any?): Any? {
     return xaGtypRawEval(rawt, state[7], state[3], null)
 }
 
@@ -2583,7 +2583,7 @@ fun xaTrdynEvalPack(spec: Any?, rhs: Any?, env: Any?, kstk: Any?, state: Any?, d
 // A `__xa_dynnull` marker in the checker: the call is typed as usual, then re-checked to be an unshadowed nullary
 // variant of the ADT the recorded type applies (`xa-trdyn-null-ok-p`); only then does it take the recorded type,
 // so a marker on anything else keeps the call's own type and the ordinary checks apply.
-fun xaTrdynEvalNull(spec: Any?, rhs: Any?, env: Any?, kstk: Any?, state: Any?, dyn: Any?): Any? {
+private fun xaTrdynEvalNull(spec: Any?, rhs: Any?, env: Any?, kstk: Any?, state: Any?, dyn: Any?): Any? {
     val r = xaGtypEval(rhs, env, null, state, dyn)
     val dt = xaTrdynRaw(nth(1L, spec), state)
     val ct = xaGtypDeref(r.first, r.second.first)
@@ -2622,13 +2622,13 @@ fun xaTrdynNullOkP(rhs: Any?, ct: Any?, dt: Any?, env: Any?, state: Any?): Any? 
 }
 
 // Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
-fun xaTrdynNullXctorP(nm: Any?, tname: Any?, st0: Any?): Any? {
+private fun xaTrdynNullXctorP(nm: Any?, tname: Any?, st0: Any?): Any? {
     val k = xaSbGetVal(" ?xnull:" + stringDowncase(nm), st0)
     return (numberp(k) && xaSbGetVal("datatag:" + k.toString(), st0) == "struct:" + tname)
 }
 
 // Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
-fun xaTrdynNullCtorP(frec: Any?, tname: Any?, st0: Any?): Any? {
+private fun xaTrdynNullCtorP(frec: Any?, tname: Any?, st0: Any?): Any? {
     val b = run {
         if (pairp(frec) &&
             xaListLen(frec) == 4L &&
@@ -2652,7 +2652,7 @@ fun xaTrdynNullCtorP(frec: Any?, tname: Any?, st0: Any?): Any? {
 
 // Checks a marker's receiver expression against the type the marker records, like an argument against a
 // parameter: its static type must unify with the expected one (an unknown type is absorbed). Returns the state.
-fun xaTrdynChkRecv(e: Any?, exp: Any?, env: Any?, state: Any?, dyn: Any?): Any? {
+private fun xaTrdynChkRecv(e: Any?, exp: Any?, env: Any?, state: Any?, dyn: Any?): Any? {
     val r = xaGtypEval(e, env, null, state, dyn)
     val ur = xaGtypUnifyOne(r.first, exp, r.second)
     if (ur.first != null) {
@@ -2682,7 +2682,7 @@ fun xaTrdynCtyName(t0: Any?): Any? {
 
 // Dyn nominal name inside a checker type, looking through closed unions `("or" (m ...))`, join unions
 // `("ja" (m ...))`, two-sided joins `("u" a b)` and optionals `("?" t)` (bounded walk), or nil.
-fun xaTrdynCtyFind(stk: Any?, n: Any?): Any? {
+private fun xaTrdynCtyFind(stk: Any?, n: Any?): Any? {
     when {
         (stk == null || n > 256L) -> {
             return null
@@ -2759,7 +2759,7 @@ fun xaTrdynBiOpaque(hn: Any?, argVals: Any?, state: Any?, dyn: Any?): Any? {
 }
 
 // Opacity check of argument positions `i` up to (not including) `lim`.
-fun xaTrdynOpaqueArgs(hn: Any?, vals: Any?, state: Any?, dyn: Any?, i: Any?, lim: Any?): Any? {
+private fun xaTrdynOpaqueArgs(hn: Any?, vals: Any?, state: Any?, dyn: Any?, i: Any?, lim: Any?): Any? {
     when {
         (pairp(vals) == null || i >= lim) -> {
             return true
@@ -2772,7 +2772,7 @@ fun xaTrdynOpaqueArgs(hn: Any?, vals: Any?, state: Any?, dyn: Any?, i: Any?, lim
 }
 
 // Opacity check of the key positions (even indices) of a `map` literal.
-fun xaTrdynOpaqueKeys(hn: Any?, vals: Any?, state: Any?, dyn: Any?): Any? {
+private fun xaTrdynOpaqueKeys(hn: Any?, vals: Any?, state: Any?, dyn: Any?): Any? {
     when {
         pairp(vals) == null -> {
             return true
@@ -2847,7 +2847,7 @@ fun xaTrdynStubFix(stub: Any?, ifm: Any?, mod: Any?): Any? {
 }
 
 // Registers the metadata-only struct of each spec's nominal unless the module's type table already has it.
-fun xaTrdynRegStructs(specs: Any?, ctx: Any?, mod: Any?): Any? {
+private fun xaTrdynRegStructs(specs: Any?, ctx: Any?, mod: Any?): Any? {
     if (specs == null) {
         return mod
     } else {
@@ -2877,7 +2877,7 @@ fun xaTrdynPostAlias(forms: Any?, ctx: Any?): Any? {
 }
 
 // Names of the dyn metadata structs a form list already declares, as an AVL set.
-fun xaTrdynDeclared(forms: Any?, acc: Any?): Any? {
+private fun xaTrdynDeclared(forms: Any?, acc: Any?): Any? {
     when {
         pairp(forms) == null -> {
             return acc
@@ -2916,7 +2916,7 @@ fun xaTrdynCanon(x: Any?): Any? {
 }
 
 // `xa-trdyn-canon` over each element of a list.
-fun xaTrdynCanonElems(xs: Any?, acc: Any?): Any? {
+private fun xaTrdynCanonElems(xs: Any?, acc: Any?): Any? {
     if (pairp(xs)) {
         return xaTrdynCanonElems(xs.second, Pair(xaTrdynCanon1(xs.first), acc))
     } else {
@@ -2925,12 +2925,12 @@ fun xaTrdynCanonElems(xs: Any?, acc: Any?): Any? {
 }
 
 // Indirection keeping `xa-trdyn-canon` free of non-tail direct self-recursion.
-fun xaTrdynCanon1(x: Any?): Any? {
+private fun xaTrdynCanon1(x: Any?): Any? {
     return xaTrdynCanon(x)
 }
 
 // Normal-form effect arguments of a dyn spec (bindings kept as written).
-fun xaTrdynCanonArgs(xs: Any?, acc: Any?): Any? {
+private fun xaTrdynCanonArgs(xs: Any?, acc: Any?): Any? {
     when {
         pairp(xs) == null -> {
             return reverse(acc)

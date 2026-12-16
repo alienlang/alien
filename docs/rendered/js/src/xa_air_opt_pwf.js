@@ -192,6 +192,7 @@ function xaAirPwfSafeInstP(ins) {
  * Count every `var` use in an operand worklist `stk` into map `m` (nested block-reference arguments, switch arms
  * and any other list form included, so a count is never low).
  */
+// local
 function xaAirPwfUseStk(stk, m) {
   if ((stk === null)) {
     return m;
@@ -208,6 +209,7 @@ function xaAirPwfUseStk(stk, m) {
 }
 
 /** Use counts of the instructions `i..n-1` of one block into map `m`. */
+// local
 function xaAirPwfUseInsts(insts, i, n, m) {
   if ((i >= n)) {
     return m;
@@ -243,6 +245,7 @@ function xaAirPwfDefs(blocks, b, nb, insts, i, m) {
 }
 
 /** Defining instruction of the SSA name in operand `op` when its opcode is `want`, else nil. */
+// local
 function xaAirPwfDefOf(op, want, defs) {
   const n = xaAirPwfVar(op);
   const d = ((n === null) ? null : (defs.get(n) ?? null));
@@ -274,6 +277,7 @@ function xaAirPwfIrrStk(stk, blkidx, m) {
 }
 
 /** Regular `jump`/`br` edges of block `b` as `(target-index arm args)` (arm 0 = jump, 1/2 = br true/false), or nil. */
+// local
 function xaAirPwfEdges(term, b, blkidx) {
   const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
@@ -296,6 +300,7 @@ function xaAirPwfEdges(term, b, blkidx) {
 }
 
 /** Add the regular in-edges of block `b` (`edges`) to predecessor map `pm` (target -> list of `(pred arm args)`). */
+// local
 function xaAirPwfAddPreds(edges, b, pm) {
   if ((edges === null)) {
     return pm;
@@ -316,6 +321,7 @@ function xaAirPwfAddPreds(edges, b, pm) {
  * operand order (arms 3, 4, ..., so a switch edge is never a site's in-place arm 1), or nil when an operand after the
  * scrutinee is not a `sw-arm` or `blk-ref` of a known block.
  */
+// local
 function xaAirPwfSwEdges(term, blkidx) {
   if (((!(term === null)) &&
     al_equal(al_str(xaAirTermOp(term)), "switch") &&
@@ -327,6 +333,7 @@ function xaAirPwfSwEdges(term, blkidx) {
 }
 
 /** Switch edges of the target operands `ops`, numbered from arm `k` (see xa-air-pwf-sw-edges). */
+// local
 function xaAirPwfSwOps(ops, k, blkidx, acc) {
   if ((ops === null)) {
     return reverse(acc);
@@ -347,6 +354,7 @@ function xaAirPwfSwOps(ops, k, blkidx, acc) {
 }
 
 /** True when some in-edge of `es` is a switch edge (arm 3 or more). */
+// local
 function xaAirPwfSwInP(es) {
   if ((es === null)) {
     return null;
@@ -358,6 +366,7 @@ function xaAirPwfSwInP(es) {
 }
 
 /** True when every in-edge of `es` is a switch edge from block `s`. */
+// local
 function xaAirPwfOneSwP(es, s) {
   if ((es === null)) {
     return true;
@@ -373,6 +382,7 @@ function xaAirPwfOneSwP(es, s) {
  * in-edges are switch edges of one block and it has no parameters. Such a target sees only that block's exit state on
  * every in-edge, so its join never makes a flag and the rewrite never has to touch a `switch` terminator.
  */
+// local
 function xaAirPwfSwIrr(ks, pm, blocks, irr) {
   if ((ks === null)) {
     return irr;
@@ -413,6 +423,7 @@ function xaAirPwfCfg(blocks, b, nb, blkidx, pm, irr) {
 }
 
 /** Irregular targets named by the instruction operands `i..n-1` of one block. */
+// local
 function xaAirPwfIrrInsts(insts, i, n, blkidx, irr) {
   if ((i >= n)) {
     return irr;
@@ -435,6 +446,7 @@ function xaAirPwfSolePred(preds, b) {
  * Condition SSA name of block `blk`'s `br` when its true arm and its false arm (to block `fname`) carry no
  * arguments, else nil.
  */
+// local
 function xaAirPwfBrCond(blk, fname) {
   const term = xaAirBlkTerm(blk);
   const targs = ((term === null) ? null : xaAirTermArgs(term));
@@ -453,6 +465,7 @@ function xaAirPwfBrCond(blk, fname) {
 }
 
 /** True when block `blk` ends in the update's `sandbox != 2` check: `br (l.ne (l.tc.load sandbox) 2) _ FAIL`. */
+// local
 function xaAirPwfSbCheckP(blk, fname, defs) {
   const c = xaAirPwfBrCond(blk, fname);
   const ne = ((c === null) ? null : xaAirPwfDefOf([sym("var"), c], "l.ne", defs));
@@ -482,6 +495,7 @@ function xaAirPwfSbCheckP(blk, fname, defs) {
  * True when block `blk` is one of the two subtag guards on `v` of `xa-air-h2l-emit-subtag-guard`, branching to FAIL
  * otherwise: `which` 'tag is `((l.val.bits v) & 7) == 5`, 'sub is `((l.load i64 v -5) & 248) == want`.
  */
+// local
 function xaAirPwfGuardP(blk, fname, v, which, want, defs) {
   const c = xaAirPwfBrCond(blk, fname);
   const eqIns = ((c === null) ? null : xaAirPwfDefOf([sym("var"), c], "l.eq", defs));
@@ -513,6 +527,7 @@ function xaAirPwfGuardP(blk, fname, v, which, want, defs) {
 }
 
 /** Container kind of the update whose cold block `blk` calls an inline FBIP routine on `v`, else nil. */
+// local
 function xaAirPwfFailKind(insts, i, n, v) {
   if ((i >= n)) {
     return null;
@@ -529,6 +544,7 @@ function xaAirPwfFailKind(insts, i, n, v) {
 }
 
 /** Pure guard computations the rewrite may skip (it never skips a store, call or trapping op). */
+// local
 function xaAirPwfSkipOpP(ins) {
   const op = xaAirPwfOp(ins);
   return (
@@ -562,6 +578,7 @@ function xaAirPwfSkipOpP(ins) {
  * True when every instruction `i..n-1` of a skipped block is a pure guard computation whose value is used only
  * inside the skipped blocks (`uses` counts the whole function, `lu` the skipped blocks).
  */
+// local
 function xaAirPwfSkipInstsOkP(insts, i, n, uses, lu) {
   if ((i >= n)) {
     return true;
@@ -597,6 +614,7 @@ function xaAirPwfLocalUses(blocks, bs, m) {
 }
 
 /** True when every block of `bs` passes `xa-air-pwf-skip-insts-ok-p`. */
+// local
 function xaAirPwfSkipOkP(blocks, bs, uses, lu) {
   if ((bs === null)) {
     return true;
@@ -615,6 +633,7 @@ function xaAirPwfSkipOkP(blocks, bs, uses, lu) {
  * `sandbox != 2`: every hop is a sole in-edge on a guard's true arm and every false arm reaches FAIL. Returns the
  * site `(h w p f v kind guards)` when the skipped blocks are clean, else nil.
  */
+// local
 function xaAirPwfSiteH(blocks, w, p, f, v, kind, preds, defs, uses) {
   const fname = xaAirBlkName(al_vec_ref(blocks, f));
   const e1 = xaAirPwfSolePred(preds, w);
@@ -779,6 +798,7 @@ function xaAirPwfAnyProbeP(blocks, b, nb) {
  * call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
  * arena depth, GC state, or any object header/address).
  */
+// local
 function xaAirPwfSafeInstRoP(ins, roFns) {
   const op = xaAirPwfOp(ins);
   if ((al_equal(op, "call") && (!(roFns === null)))) {
@@ -805,6 +825,7 @@ function xaAirPwfRoFns(fns, acc) {
  * Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
  * ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
  */
+// local
 function xaAirPwfXfer(insts, i, n, st, roFns) {
   if ((i >= n)) {
     return st;
@@ -828,6 +849,7 @@ function xaAirPwfKill(st, k) {
  * Proofs on the in-edge `(pred arm args)`: the predecessor's exit proofs, plus the site container proven of its kind
  * on the in-place (true) arm of a site's probe block.
  */
+// local
 function xaAirPwfEdgeSt(e, exits, wsite) {
   const p = nth(0n, e);
   const st = (exits.get(p) ?? null);
@@ -842,6 +864,7 @@ function xaAirPwfEdgeSt(e, exits, wsite) {
 }
 
 /** Edge states of the in-edges `es`, in order. */
+// local
 function xaAirPwfEdgeSts(es, exits, wsite, acc) {
   if ((es === null)) {
     return reverse(acc);
@@ -851,6 +874,7 @@ function xaAirPwfEdgeSts(es, exits, wsite, acc) {
 }
 
 /** True when every edge state of `sts` maps key `k` to proof `pv`. */
+// local
 function xaAirPwfAllSameP(sts, k, pv) {
   if ((sts === null)) {
     return true;
@@ -862,6 +886,7 @@ function xaAirPwfAllSameP(sts, k, pv) {
 }
 
 /** Keys of `ks` whose proof in `st0` is identical in every other edge state `sts`, added to `acc`. */
+// local
 function xaAirPwfMeetKeys(ks, st0, sts, acc) {
   if ((ks === null)) {
     return acc;
@@ -879,6 +904,7 @@ function xaAirPwfMeetKeys(ks, st0, sts, acc) {
  * Proof on in-edge `e` (edge state `st`) of the join value `j`: argument `j` of the edge for a parameter index (only
  * `var` arguments carry one), the value itself for an SSA name that flows into the join unchanged.
  */
+// local
 function xaAirPwfArgProof(e, j, st) {
   if (stringp(j)) {
     return (st.get(j) ?? null);
@@ -896,6 +922,7 @@ function xaAirPwfArgProof(e, j, st) {
  * Mode of a join value (`xa-air-pwf-arg-proof`) from its per-edge proofs: `(yes kind)` when proven of one kind on every edge,
  * `(flag kind)` when proven or flagged of one kind on some edges, else nil.
  */
+// local
 function xaAirPwfParamMode(es, sts, j, kind, allYes, any) {
   if ((es === null)) {
     if ((al_truthy(any) && al_truthy(allYes))) {
@@ -921,6 +948,7 @@ function xaAirPwfParamMode(es, sts, j, kind, allYes, any) {
  * Edge arguments `((edge-key . operand) ...)` of a new flag for join value `j` of kind `kind`: 1 when the edge proves
  * the container, the incoming flag when it flags it, else 0.
  */
+// local
 function xaAirPwfFlagArgs(es, sts, j, kind, acc) {
   if ((es === null)) {
     return acc;
@@ -933,6 +961,7 @@ function xaAirPwfFlagArgs(es, sts, j, kind, acc) {
 }
 
 /** Edge key of arm `arm` (0 jump, 1/2 br true/false) of block `p`. */
+// local
 function xaAirPwfEkey(p, arm) {
   return (al_str(p) + (":" + al_str(arm)));
 }
@@ -955,6 +984,7 @@ function xaAirPwfFresh(pfx, fl) {
  * Mode `mode` of a join value at a cycle header (`hdr`), where every proof becomes a flag: `(yes kind)` turns into
  * `(flag kind)`, so xa-air-pwf-uncarry-fn can always revoke it.
  */
+// local
 function xaAirPwfHdrMode(mode, hdr) {
   if ((al_truthy(hdr) && pairp(mode) && al_eq(head(mode), sym("yes")))) {
     return [sym("flag"), nth(1n, mode)];
@@ -967,6 +997,7 @@ function xaAirPwfHdrMode(mode, hdr) {
  * Proofs of the parameters `params` (from index `j`) of join `b` added to `st`, creating flags as needed: `(st . fl)`.
  * A parameter without a proof on every edge loses any proof of its name (it is bound anew here).
  */
+// local
 function xaAirPwfJoinParams(b, params, j, es, sts, st, fl, hdr) {
   if ((params === null)) {
     return cons(st, fl);
@@ -992,6 +1023,7 @@ function xaAirPwfJoinParams(b, params, j, es, sts, st, fl, hdr) {
  * New flag for join value `j` (parameter index or SSA name) of block `b` in mode `mode`: `(name . fl)`. The name is
  * memoized by block and join value, so both walks name the flag of one join alike.
  */
+// local
 function xaAirPwfNewFlag(b, j, mode, es, sts, fl) {
   const key = (al_str(b) + (stringp(j) ? (" v" + j) : (" p" + al_str(j))));
   const old = ((nth(4n, fl)).get(key) ?? null);
@@ -1015,6 +1047,7 @@ function xaAirPwfNewFlag(b, j, mode, es, sts, fl) {
  * cycle header `hdr`), added to `st`: a value proven or flagged with one kind on some edges gets a fresh flag.
  * Returns `(st . fl)`.
  */
+// local
 function xaAirPwfJoinVals(b, ks, es, sts, st, fl, hdr) {
   if ((ks === null)) {
     return cons(st, fl);
@@ -1030,6 +1063,7 @@ function xaAirPwfJoinVals(b, ks, es, sts, st, fl, hdr) {
 }
 
 /** Keys of the edge states `sts` missing from `base` (the values whose proofs differ between the edges). */
+// local
 function xaAirPwfCandKeys(sts, base, acc) {
   if ((sts === null)) {
     return acc;
@@ -1046,6 +1080,7 @@ function xaAirPwfCandKeys(sts, base, acc) {
  * a value defined in a block that strictly dominates `b` keeps one: a parameter of `b` is bound anew by each edge and
  * a value defined inside the cycle is defined anew on each trip, so their back-edge proofs describe stale values.
  */
+// local
 function xaAirPwfJoin(b, params, es, exits, wsite, fl, hdr) {
   const sts = xaAirPwfEdgeSts(es, exits, wsite, null);
   const st0 = head(sts);
@@ -1059,6 +1094,7 @@ function xaAirPwfJoin(b, params, es, exits, wsite, fl, hdr) {
  * The names of `ks` defined in a block that strictly dominates block `b` (`dom` = `(def-blocks . idom)`), consed onto
  * `acc`.
  */
+// local
 function xaAirPwfOuterKeys(ks, b, dom, acc) {
   if ((ks === null)) {
     return acc;
@@ -1073,6 +1109,7 @@ function xaAirPwfOuterKeys(ks, b, dom, acc) {
 }
 
 /** Map from every SSA name of the blocks `b..nb-1` (block parameters and instruction destinations) to its block. */
+// local
 function xaAirPwfDefBlks(blocks, b, nb, m) {
   if ((b >= nb)) {
     return m;
@@ -1083,6 +1120,7 @@ function xaAirPwfDefBlks(blocks, b, nb, m) {
 }
 
 /** Map `m` with the destination of each instruction of `insts` (from index `i`) mapped to block `b`. */
+// local
 function xaAirPwfDefInsts(insts, i, b, m) {
   if ((i >= xaAirVNinsts(insts))) {
     return m;
@@ -1093,6 +1131,7 @@ function xaAirPwfDefInsts(insts, i, b, m) {
 }
 
 /** Map from block index to the list of its predecessor blocks, from the in-edge map `preds` over the blocks `ks`. */
+// local
 function xaAirPwfPredBlks(ks, preds, m) {
   if ((ks === null)) {
     return m;
@@ -1102,6 +1141,7 @@ function xaAirPwfPredBlks(ks, preds, m) {
 }
 
 /** Dominance data of the second walk: `(def-blocks . idom)` over the reverse post-order `rr` (`(rpo . ranks)`). */
+// local
 function xaAirPwfDomInfo(rr, blocks, nb, preds) {
   return cons(
     xaAirPwfDefBlks(blocks, 0n, nb, new Map()),
@@ -1118,6 +1158,7 @@ function xaAirPwfDomInfo(rr, blocks, nb, preds) {
  * True when some in-edge of `es` comes from a block that is unreachable or not strictly earlier in reverse
  * post-order than the block of rank `rb` (a retreating edge into a cycle header).
  */
+// local
 function xaAirPwfRetreatP(es, rb, rn) {
   if ((es === null)) {
     return null;
@@ -1132,6 +1173,7 @@ function xaAirPwfRetreatP(es, rb, rn) {
 }
 
 /** True when some in-edge of `es` comes from a block with no reverse post-order rank (unreachable from the entry). */
+// local
 function xaAirPwfUnreachP(es, rn) {
   if ((es === null)) {
     return null;
@@ -1146,6 +1188,7 @@ function xaAirPwfUnreachP(es, rn) {
  * Barrier blocks start with no proofs: the entry, exception handlers, targets of unmodelled transfers and blocks
  * with an unreachable predecessor (cycle headers only in the first walk, see xa-air-pwf-walk).
  */
+// local
 function xaAirPwfBarrierP(b, blk, es, irr, rn) {
   return (
     (b === 0n)
@@ -1199,6 +1242,7 @@ function xaAirPwfHasPvecP(ps) {
  * `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
  * while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
  */
+// local
 function xaAirPwfCarryOkP(blk, b, es, blocks, ev) {
   const ps = xaAirBlkParams(blk);
   const np = xaListLen(ps);
@@ -1215,6 +1259,7 @@ function xaAirPwfCarryOkP(blk, b, es, blocks, ev) {
 }
 
 /** Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`. */
+// local
 function xaAirPwfLatches(es, rb, rn, acc) {
   if ((es === null)) {
     return acc;
@@ -1225,6 +1270,7 @@ function xaAirPwfLatches(es, rb, rn, acc) {
 }
 
 /** Successor map (block -> list) of the modelled edges of the predecessor map `preds` over its target blocks `ks`. */
+// local
 function xaAirPwfSuccMap(ks, preds, m) {
   if ((ks === null)) {
     return m;
@@ -1234,6 +1280,7 @@ function xaAirPwfSuccMap(ks, preds, m) {
 }
 
 /** Map `m` with block `tg` added to the successor list of the source of each in-edge of `es`. */
+// local
 function xaAirPwfSuccAdd(es, tg, m) {
   if ((es === null)) {
     return m;
@@ -1247,6 +1294,7 @@ function xaAirPwfSuccAdd(es, tg, m) {
  * True when a walk over `succ` from the worklist `wl` reaches a latch of the set `ls` without passing a site check
  * block of the set `hs` or the header `b`: some trip of `b`'s cycle then runs no update. `seen` holds visited blocks.
  */
+// local
 function xaAirPwfAvoidP(wl, b, hs, ls, succ, seen) {
   if ((wl === null)) {
     return null;
@@ -1265,6 +1313,7 @@ function xaAirPwfAvoidP(wl, b, hs, ls, succ, seen) {
 }
 
 /** True when some in-edge of `es` comes from a writable-versioning dispatch block (`lv-wdisp`). */
+// local
 function xaAirPwfDispInP(es, blocks) {
   if ((es === null)) {
     return null;
@@ -1280,6 +1329,7 @@ function xaAirPwfDispInP(es, blocks) {
  * the forced fast clone (`lv-wfh`) or the original loop its `lv-wdisp` dispatch falls back to. The clone runs without
  * checks, and a flag carried by the rarely run original only adds register pressure to the function it shares.
  */
+// local
 function xaAirPwfVersionedP(blk, es, blocks) {
   return al_or(xaAirVHasAttrP(xaAirBlkAttrs(blk), "lv-wfh"), () => xaAirPwfDispInP(es, blocks));
 }
@@ -1289,6 +1339,7 @@ function xaAirPwfVersionedP(blk, es, blocks) {
  * runs an update site's checks (no path from the header to a latch avoids the check blocks `hs`, xa-air-pwf-avoid-p),
  * added to `acc`.
  */
+// local
 function xaAirPwfEveryHdrs(rpo, blocks, preds, rn, hs, succ, acc) {
   if ((rpo === null)) {
     return acc;
@@ -1318,6 +1369,7 @@ function xaAirPwfEveryHdrs(rpo, blocks, preds, rn, hs, succ, acc) {
  * exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
  * a seeded state).
  */
+// local
 function xaAirPwfWalk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, ev, roFns) {
   if ((rpo === null)) {
     return [exits, fl, hdrs];
@@ -1343,6 +1395,7 @@ function xaAirPwfWalk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs
  * Rewrite decisions `(site . proof)` of the sites whose container is proven of the site's kind at the end of their
  * check block H: proof t (H's checks are redundant) or the flag that proves it.
  */
+// local
 function xaAirPwfDecide(sites, exits, acc) {
   if ((sites === null)) {
     return acc;
@@ -1355,6 +1408,7 @@ function xaAirPwfDecide(sites, exits, acc) {
 }
 
 /** Map from probe block index to its site. */
+// local
 function xaAirPwfWsite(sites, m) {
   if ((sites === null)) {
     return m;
@@ -1364,6 +1418,7 @@ function xaAirPwfWsite(sites, m) {
 }
 
 /** Flag names the decisions test, consed onto `acc`. */
+// local
 function xaAirPwfDecFlags(decs, acc) {
   if ((decs === null)) {
     return acc;
@@ -1375,6 +1430,7 @@ function xaAirPwfDecFlags(decs, acc) {
 }
 
 /** Incoming flags forwarded by the edge arguments `args`, consed onto `acc`. */
+// local
 function xaAirPwfArgFlags(args, acc) {
   if ((args === null)) {
     return acc;
@@ -1385,6 +1441,7 @@ function xaAirPwfArgFlags(args, acc) {
 }
 
 /** Close the flags of `work` over the incoming flags their edge arguments forward: map name -> t. */
+// local
 function xaAirPwfNeed(work, fm, need) {
   if ((work === null)) {
     return need;
@@ -1396,6 +1453,7 @@ function xaAirPwfNeed(work, fm, need) {
 }
 
 /** Needed flag records grouped by their join block: map block -> records (one fixed order for params and arguments). */
+// local
 function xaAirPwfBflags(recs, need, m) {
   if ((recs === null)) {
     return m;
@@ -1409,6 +1467,7 @@ function xaAirPwfBflags(recs, need, m) {
 }
 
 /** Flag arguments of the records `recs` on the edge `key` (0 when the edge was not recorded). */
+// local
 function xaAirPwfRecArgs(recs, key, acc) {
   if ((recs === null)) {
     return reverse(acc);
@@ -1419,6 +1478,7 @@ function xaAirPwfRecArgs(recs, key, acc) {
 }
 
 /** Block reference `ref` (arm `arm` of block `p`) with the flag arguments of its target appended. */
+// local
 function xaAirPwfRefArgs(ref, p, arm, blkidx, bflags) {
   const tg = (blkidx.get(xaAirVOpArg1(ref)) ?? null);
   const recs = ((tg === null) ? null : (bflags.get(tg) ?? null));
@@ -1438,6 +1498,7 @@ function xaAirPwfRefArgs(ref, p, arm, blkidx, bflags) {
  * header of the second walk (`hdrs`) also names each of its flags in a `pwfc-<flag>` attribute for
  * xa-air-pwf-uncarry-fn.
  */
+// local
 function xaAirPwfRwBlock(blk, p, blkidx, bflags, hdrs) {
   const term = xaAirBlkTerm(blk);
   const targs = ((term === null) ? null : xaAirTermArgs(term));
@@ -1473,6 +1534,7 @@ function xaAirPwfRwBlock(blk, p, blkidx, bflags, hdrs) {
 }
 
 /** Block attributes `attrs` with a `pwfc-<flag>` entry for each flag record of `recs`. */
+// local
 function xaAirPwfCarryAttrs(recs, attrs) {
   if ((recs === null)) {
     return attrs;
@@ -1482,6 +1544,7 @@ function xaAirPwfCarryAttrs(recs, attrs) {
 }
 
 /** i64 flag parameters of the records `recs`. */
+// local
 function xaAirPwfFlagParams(recs, acc) {
   if ((recs === null)) {
     return reverse(acc);
@@ -1491,6 +1554,7 @@ function xaAirPwfFlagParams(recs, acc) {
 }
 
 /** Rewrite the blocks `b..nb-1` (`xa-air-pwf-rw-block`) into a list. */
+// local
 function xaAirPwfRwBlocks(blocks, b, nb, blkidx, bflags, hdrs, acc) {
   if ((b >= nb)) {
     return reverse(acc);
@@ -1537,6 +1601,7 @@ function xaAirPwfSbTail(insts, c, uses) {
  * Block `blk` with `"pwf-cold"` prepended to its attributes when not already present (layout-only hint for RA; leaves
  * AIR-L `"cold"` queries in `loop_slp` untouched).
  */
+// local
 function xaAirPwfMarkCold(blk) {
   const at = xaAirBlkAttrs(blk);
   if (al_truthy(xaAirVHasAttrP(at, "pwf-cold"))) {
@@ -1570,6 +1635,7 @@ function xaAirPwfColdIds(bs, bv, hmap) {
  * index `nid`, marked `"pwf-cold"` so RA sinks all rare check diamonds off the hot fall-through) holding H's sandbox
  * check and original terminator, or a plain `jump P` for a proof t. Returns `(fl new-h h2-or-nil)`.
  */
+// local
 function xaAirPwfRwSite(dec, bv, uses, fl, nid) {
   const s = head(dec);
   const h = nth(0n, s);
@@ -1663,6 +1729,7 @@ function xaAirPwfAssemble(bv, i, nb, hmap, extra, acc) {
  * paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
  * instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
  */
+// local
 function xaAirPwfWalks(rr, blocks, preds, irr, wsite, fl0, sites, roFns) {
   const ev = xaAirPwfEveryHdrs(head(rr), blocks, preds, tail(rr), xaAirSroaDefsDsts(sites, new Map()), xaAirPwfSuccMap(mapKeys(preds), preds, new Map()), new Map());
   const w1 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, new Map(), fl0, null, new Map(), ev, roFns);
@@ -1685,6 +1752,7 @@ function xaAirPwfWalks(rr, blocks, preds, irr, wsite, fl0, sites, roFns) {
  * Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
  * first-walk flag that the second walk did not recreate; a 0 always runs the checks).
  */
+// local
 function xaAirPwfSanitize(recs, names, acc) {
   if ((recs === null)) {
     return reverse(acc);
@@ -1695,6 +1763,7 @@ function xaAirPwfSanitize(recs, names, acc) {
 }
 
 /** Edge arguments `args` of one flag record with undefined incoming flags replaced by 0. */
+// local
 function xaAirPwfSanitizeArgs(args, names, acc) {
   if ((args === null)) {
     return reverse(acc);
@@ -1765,6 +1834,7 @@ function xaAirPwfRun(fn, blocks, nb, roFns) {
 }
 
 /** True when some decision is a proof t (a site whose checks the rewrite bypasses entirely). */
+// local
 function xaAirPwfAnyElimP(decs) {
   if ((decs === null)) {
     return null;
@@ -1814,6 +1884,7 @@ function xaAirOptPwfFn(fn) {
 }
 
 /** True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry). */
+// local
 function xaAirPwfEntryLoopP(blocks, b, nb, ename) {
   if ((b >= nb)) {
     return null;
@@ -1852,6 +1923,7 @@ function xaAirPwfNamesBlkP(ops, bname) {
  * `(cm . dead)` over the blocks `b..nb-1`: `cm` maps each block name with `pwfc-` flags to the set of their parameter
  * indices, `dead` is the set of those flag names.
  */
+// local
 function xaAirPwfCarryMap(blocks, b, nb, cm, dead) {
   if ((b >= nb)) {
     return cons(cm, dead);
@@ -1867,6 +1939,7 @@ function xaAirPwfCarryMap(blocks, b, nb, cm, dead) {
 }
 
 /** Set of the flag names that the `pwfc-` attributes of `attrs` name. */
+// local
 function xaAirPwfCarryNames(attrs, acc) {
   if ((attrs === null)) {
     return acc;
@@ -1878,6 +1951,7 @@ function xaAirPwfCarryNames(attrs, acc) {
 }
 
 /** Set of the indices (from `j`) of the parameters of `params` named in `names`. */
+// local
 function xaAirPwfCarryIdx(params, j, names, acc) {
   if ((params === null)) {
     return acc;
@@ -1887,6 +1961,7 @@ function xaAirPwfCarryIdx(params, j, names, acc) {
 }
 
 /** The elements of `xs` (from index `j`) whose indices are not in the set `ix`. */
+// local
 function xaAirPwfDropIdx(xs, j, ix, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -1896,6 +1971,7 @@ function xaAirPwfDropIdx(xs, j, ix, acc) {
 }
 
 /** Terminator operands `targs` with the flag arguments of every edge into a flagged header (`cm`) dropped. */
+// local
 function xaAirPwfUncarryTargs(targs, cm, acc) {
   if ((targs === null)) {
     return reverse(acc);
@@ -1917,6 +1993,7 @@ function xaAirPwfUncarryTargs(targs, cm, acc) {
  * Instructions of a block whose terminator `br c T F` tests `c = (l.eq 0 0)`, a revoked flag's site test: the
  * test's definition dropped when it is `c`'s only use, else unchanged (`(insts . jump-p)`).
  */
+// local
 function xaAirPwfUncarryTest(insts, term, uses) {
   const n = xaAirVNinsts(insts);
   const last = ((n > 0n) ? xaAirVInstAt(insts, al_wrap((n - 1n))) : null);
@@ -1945,6 +2022,7 @@ function xaAirPwfUncarryTest(insts, term, uses) {
  * `cm`, without their in-edge flag arguments, and with each site test on a revoked flag folded to a jump to its
  * check block, as a list.
  */
+// local
 function xaAirPwfUncarryBlocks(bv, b, nb, cm, uses, acc) {
   if ((b >= nb)) {
     return reverse(acc);
@@ -1974,6 +2052,7 @@ function xaAirPwfUncarryBlocks(bv, b, nb, cm, uses, acc) {
 }
 
 /** Substitution map that replaces each flag name of `ns` by the immediate 0. */
+// local
 function xaAirPwfZeroSubst(ns, m) {
   if ((ns === null)) {
     return m;
@@ -2002,6 +2081,7 @@ function xaAirPwfUncarryFn(fn) {
 }
 
 /** True when AIR-H instruction `ins` is a freeze site (a call of `rt_fbip_strbuf_to_str` on one variable). */
+// local
 function xaAirSbfSiteP(ins) {
   const args = xaAirInstArgs(ins);
   return (
@@ -2017,6 +2097,7 @@ function xaAirSbfSiteP(ins) {
 }
 
 /** True when some instruction of the blocks `b..nb-1` (from instruction `i` of block `b`) is a freeze site. */
+// local
 function xaAirSbfAnyP(blocks, b, nb, i) {
   if ((b >= nb)) {
     return null;
@@ -2034,6 +2115,7 @@ function xaAirSbfAnyP(blocks, b, nb, i) {
  * select, and the builder of a builder routine (an append or clear returns its builder when it reuses it in place;
  * `strbuf-new` takes a capacity, not a builder, and always returns a fresh one).
  */
+// local
 function xaAirSbfAliasOps(ins) {
   const op = xaAirPwfOp(ins);
   const args = xaAirInstArgs(ins);
@@ -2050,22 +2132,26 @@ function xaAirSbfAliasOps(ins) {
 }
 
 /** True when the SSA name `m` is a variable operand of `ops` (at any depth). */
+// local
 function xaAirSbfNamesP(m, ops) {
   return xaAirH2lBceMemP(m, xaAirSbfVars(ops, null));
 }
 
 /** Key of parameter `j` of block `b` in the incoming-argument map. */
+// local
 function xaAirSbfPkey(b, j) {
   return (al_str(b) + (" " + al_str(j)));
 }
 
 /** Map `m` with use record `u` added to the list of SSA name `n`. */
+// local
 function xaAirSbfAdd(m, n, u) {
   const old = (m.get(n) ?? null);
   return mapPut(m, n, cons(u, ((old === null) ? null : old)));
 }
 
 /** True when operand worklist `stk` contains a block reference at any depth. */
+// local
 function xaAirSbfBlkrefP(stk) {
   if ((stk === null)) {
     return null;
@@ -2079,6 +2165,7 @@ function xaAirSbfBlkrefP(stk) {
 }
 
 /** Use records `(b pos kind x)` of every `var` (at any depth) of operand worklist `stk` into map `m`. */
+// local
 function xaAirSbfUseStk(stk, b, pos, kind, x, m) {
   if ((stk === null)) {
     return m;
@@ -2095,6 +2182,7 @@ function xaAirSbfUseStk(stk, b, pos, kind, x, m) {
 }
 
 /** Variable names (at any depth) of operand worklist `stk`, consed onto `acc`. */
+// local
 function xaAirSbfVars(stk, acc) {
   if ((stk === null)) {
     return acc;
@@ -2114,6 +2202,7 @@ function xaAirSbfVars(stk, acc) {
  * Scan state `(defs uses pin)` with the arguments `args` (from index `j`) of an edge into block index `tg`: each
  * variable gets an 'arg use `(tg . j)` and joins the incoming list of that parameter.
  */
+// local
 function xaAirSbfArgUses(args, j, tg, b, pos, sc) {
   if ((args === null)) {
     return sc;
@@ -2135,6 +2224,7 @@ function xaAirSbfArgUses(args, j, tg, b, pos, sc) {
  * Scan state with the terminator operands `targs` of block `b`: jump and br targets bind arguments, and any other
  * operand is an opaque use.
  */
+// local
 function xaAirSbfTermUses(targs, b, pos, blkidx, sc) {
   if ((targs === null)) {
     return sc;
@@ -2154,6 +2244,7 @@ function xaAirSbfTermUses(targs, b, pos, blkidx, sc) {
 }
 
 /** Definition records `(b -1 nil j)` of the parameters `ps` (from index `j`) of block `b` into map `m`. */
+// local
 function xaAirSbfParamDefs(ps, j, b, m) {
   if ((ps === null)) {
     return m;
@@ -2166,6 +2257,7 @@ function xaAirSbfParamDefs(ps, j, b, m) {
  * Scan state with the instructions `i..n-1` of block `b`: definitions `(b i ins)` and their operand uses ('inst,
  * or 'opaque for an instruction that names a block).
  */
+// local
 function xaAirSbfScanInsts(insts, i, n, b, sc) {
   if ((i >= n)) {
     return sc;
@@ -2182,6 +2274,7 @@ function xaAirSbfScanInsts(insts, i, n, b, sc) {
 }
 
 /** Scan state `(defs uses pin)` of the blocks `b..nb-1`; terminator uses sit at position `ninsts`. */
+// local
 function xaAirSbfScan(blocks, b, nb, blkidx, sc) {
   if ((b >= nb)) {
     return sc;
@@ -2199,6 +2292,7 @@ function xaAirSbfScan(blocks, b, nb, blkidx, sc) {
  * Names the definition record `d` aliases: the alias operands of its instruction (xa-air-sbf-alias-ops), or every
  * argument passed to a block parameter.
  */
+// local
 function xaAirSbfDefLinks(d, pin) {
   if ((d === null)) {
     return null;
@@ -2213,6 +2307,7 @@ function xaAirSbfDefLinks(d, pin) {
  * Names the use records `us` of the SSA name `m` alias (the destination of an instruction that may return `m`, the
  * parameter a block argument binds), consed onto `acc`.
  */
+// local
 function xaAirSbfUseLinks(m, us, blocks, acc) {
   if ((us === null)) {
     return acc;
@@ -2230,6 +2325,7 @@ function xaAirSbfUseLinks(m, us, blocks, acc) {
 }
 
 /** Class `cls` (name -> t) closed over the worklist `wl` (see xa-air-sbf-def-links and xa-air-sbf-use-links). */
+// local
 function xaAirSbfClass(wl, cls, defs, uses, pin, blocks) {
   if ((wl === null)) {
     return cls;
@@ -2248,6 +2344,7 @@ function xaAirSbfClass(wl, cls, defs, uses, pin, blocks) {
  * True when every occurrence of SSA name `m` among call arguments `xs` (starting at 0-based index `j`) sits in a
  * direct `(var m)` operand whose bit is set in borrow mask `bm` (guaranteed non-escaping by `xa_comp_borrow.aln`).
  */
+// local
 function xaAirSbfBorrowArgsOkP(m, xs, j, bm) {
   if ((xs === null)) {
     return true;
@@ -2279,6 +2376,7 @@ function xaAirSbfBorrowArgsOkP(m, xs, j, bm) {
  * True when `ins` is a direct `call` carrying a verified `(attr bmask B)` and every occurrence of `m` in its
  * operands is lent to a proven `&` borrow slot (never a non-borrowing sibling argument or callee).
  */
+// local
 function xaAirSbfBorrowCallP(m, ins) {
   if ((!(al_equal(xaAirPwfOp(ins), "call")))) {
     return null;
@@ -2314,6 +2412,7 @@ function xaAirSbfBorrowCallP(m, ins) {
  * operand) nor only reads its value (the builder length, predicate, both to-str calls, identity/nil tests, or a
  * verified `&` borrow slot of a direct `call`).
  */
+// local
 function xaAirSbfEscapeP(m, u) {
   const k = nth(2n, u);
   if (al_eq(k, sym("arg"))) {
@@ -2337,6 +2436,7 @@ function xaAirSbfEscapeP(m, u) {
 }
 
 /** True when some use record of `us` (the uses of class member `m`) escapes. */
+// local
 function xaAirSbfAnyEscapeP(m, us) {
   if ((us === null)) {
     return null;
@@ -2348,6 +2448,7 @@ function xaAirSbfAnyEscapeP(m, us) {
 }
 
 /** True when some use record of `us` lies in block `x` after position `pos` (-2: anywhere in the block). */
+// local
 function xaAirSbfUseInP(us, x, pos) {
   if ((us === null)) {
     return null;
@@ -2359,6 +2460,7 @@ function xaAirSbfUseInP(us, x, pos) {
 }
 
 /** Block indices of `xs` not in the set `seen`, consed onto `acc`. */
+// local
 function xaAirSbfUnseen(xs, seen, acc) {
   if ((xs === null)) {
     return acc;
@@ -2373,6 +2475,7 @@ function xaAirSbfUnseen(xs, seen, acc) {
  * True when a use of `us` is reachable along the blocks of worklist `wl` before the path enters block `db` (the
  * value's definition block, nil when unknown); `seen` holds the blocks already queued.
  */
+// local
 function xaAirSbfReachP(wl, db, us, succ, seen) {
   if ((wl === null)) {
     return null;
@@ -2393,6 +2496,7 @@ function xaAirSbfReachP(wl, db, us, succ, seen) {
  * True when class member `m` may be used after the freeze site at instruction `si` of block `sb`: a later use in
  * that block (unless `m` is only defined there after the site), or a use reachable from the block's successors.
  */
+// local
 function xaAirSbfLiveAfterP(m, sb, si, defs, uses, succ) {
   const d = (defs.get(m) ?? null);
   const db = ((d === null) ? null : nth(0n, d));
@@ -2408,6 +2512,7 @@ function xaAirSbfLiveAfterP(m, sb, si, defs, uses, succ) {
 }
 
 /** True when no member of `ms` escapes or is live after the freeze site at instruction `i` of block `b`. */
+// local
 function xaAirSbfMembersOkP(ms, b, i, defs, uses, succ) {
   if ((ms === null)) {
     return true;
@@ -2424,6 +2529,7 @@ function xaAirSbfMembersOkP(ms, b, i, defs, uses, succ) {
  * Successor map (block index -> list) of the blocks `b..nb-1`: every block an instruction or the terminator names,
  * plus each handler block of `hl` (an exception may reach a handler from anywhere).
  */
+// local
 function xaAirSbfSucc(blocks, b, nb, blkidx, hl, m) {
   if ((b >= nb)) {
     return m;
@@ -2438,6 +2544,7 @@ function xaAirSbfSucc(blocks, b, nb, blkidx, hl, m) {
 }
 
 /** Indices of the handler blocks of `b..nb-1`, consed onto `acc`. */
+// local
 function xaAirSbfHandlers(blocks, b, nb, acc) {
   if ((b >= nb)) {
     return acc;
@@ -2452,6 +2559,7 @@ function xaAirSbfHandlers(blocks, b, nb, acc) {
  * Demoted site set ("b i" -> t) of the freeze sites among the instructions of the blocks `b..nb-1` (from
  * instruction `i`) that fail xa-air-sbf-members-ok-p.
  */
+// local
 function xaAirSbfDemote(blocks, b, nb, i, sc, succ, dem) {
   if ((b >= nb)) {
     return dem;
@@ -2472,6 +2580,7 @@ function xaAirSbfDemote(blocks, b, nb, i, sc, succ, dem) {
  * The instructions `i..n-1` of block `b` (list `acc` reversed in front) with every demoted site calling the copying
  * `rt_b_strbuf_to_str`, as a vector.
  */
+// local
 function xaAirSbfRwInsts(insts, i, n, b, dem, acc) {
   if ((i >= n)) {
     return xaAirListToVec(reverse(acc));
@@ -2496,6 +2605,7 @@ function xaAirSbfRwInsts(insts, i, n, b, dem, acc) {
 }
 
 /** The blocks `b..nb-1` with their demoted sites rewritten (xa-air-sbf-rw-insts), as a list. */
+// local
 function xaAirSbfRwBlocks(blocks, b, nb, dem, acc) {
   if ((b >= nb)) {
     return reverse(acc);
@@ -2542,6 +2652,7 @@ function xaAirSbfFn(fn) {
  * Occurrences of the names of want among the edge arguments args of block b into block tgt (from position k),
  * prepended to acc as `(name b (tgt . position))`.
  */
+// local
 /** @param {bigint} b @param {bigint} k */
 function xaAirPwfMemoOccArgs(args, b, tgt, k, want, acc) {
   if ((args === null)) {
@@ -2558,6 +2669,7 @@ function xaAirPwfMemoOccArgs(args, b, tgt, k, want, acc) {
  * the instruction index, `(target . position)` for an edge argument, -1 for another terminator operand and -2 for a
  * parameter fact.
  */
+// local
 /** @param {bigint} b */
 function xaAirPwfMemoOccOps(ops, b, where, want, acc) {
   if ((ops === null)) {
@@ -2579,6 +2691,7 @@ function xaAirPwfMemoOccOps(ops, b, where, want, acc) {
 }
 
 /** xa-air-pwf-memo-occ-ops over the operands and `len-of` facts of insts[i..n) of block b. */
+// local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @param {bigint} b */
 function xaAirPwfMemoOccInsts(insts, i, n, b, want, acc) {
   if ((i >= n)) {
@@ -2590,6 +2703,7 @@ function xaAirPwfMemoOccInsts(insts, i, n, b, want, acc) {
 }
 
 /** Every occurrence (xa-air-pwf-memo-occ-ops) of the names of want in blocks[b..nb), as a name -> list map. */
+// local
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
 function xaAirPwfMemoOcc(blocks, b, nb, want, acc) {
   if ((b >= nb)) {
@@ -2605,6 +2719,7 @@ function xaAirPwfMemoOcc(blocks, b, nb, want, acc) {
 }
 
 /** Groups occurrence records by name. */
+// local
 function xaAirPwfMemoGroup(os, acc) {
   if ((os === null)) {
     return acc;
@@ -2614,6 +2729,7 @@ function xaAirPwfMemoGroup(os, acc) {
 }
 
 /** Position of the parameter named v in the parameter list ps (from k), or -1. */
+// local
 /** @param {bigint} k @returns {bigint} */
 function xaAirPwfMemoPpos(ps, v, k) {
   if ((ps === null)) {
@@ -2626,6 +2742,7 @@ function xaAirPwfMemoPpos(ps, v, k) {
 }
 
 /** True when instruction ins is `(l.val.bits m)`, with m its only operand. */
+// local
 function xaAirPwfMemoBitsOfP(ins, m) {
   const args = xaAirInstArgs(ins);
   return (
@@ -2640,6 +2757,7 @@ function xaAirPwfMemoBitsOfP(ins, m) {
  * of its single nil test `(= (W i64) (l.val.bits m))` (w = its index) and keeps the occurrences outside the test and
  * the self edges (into hn at k); nil when m has a second test or a parameter-fact read.
  */
+// local
 /** @param {bigint} k @param {readonly unknown[]} blocks */
 function xaAirPwfMemoClassify(os, m, hn, k, blocks, st) {
   if ((os === null)) {
@@ -2668,6 +2786,7 @@ function xaAirPwfMemoClassify(os, m, hn, k, blocks, st) {
  * xa-air-pwf-memo-test-pos) and by the not-nil arm of that test, and every edge passing it back into h passes the raw
  * parameter unchanged too (xa-air-pwf-memo-pairs-ok-p).
  */
+// local
 /** @param {bigint} h @param {bigint} k @param {readonly unknown[]} blocks @returns {bigint} */
 function xaAirPwfMemoRawPos(h, k, blocks, blkidx, unsafe) {
   const hb = al_vec_ref(blocks, h);
@@ -2700,6 +2819,7 @@ function xaAirPwfMemoRawPos(h, k, blocks, blkidx, unsafe) {
  * rn at position pr, checked over the terminators of blocks[b..nb): the memo then always boxes the current raw value,
  * or is nil.
  */
+// local
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} k @param {bigint} pr */
 function xaAirPwfMemoPairsOkP(blocks, b, nb, hn, k, pr, m, rn) {
   if ((b >= nb)) {
@@ -2718,6 +2838,7 @@ function xaAirPwfMemoPairsOkP(blocks, b, nb, hn, k, pr, m, rn) {
 }
 
 /** xa-air-pwf-memo-pairs-ok-p over the terminator operands ops (`blk-ref` targets, alone or in a `sw-arm`). */
+// local
 /** @param {bigint} k @param {bigint} pr */
 function xaAirPwfMemoPairsOpsP(ops, hn, k, pr, m, rn) {
   if ((ops === null)) {
@@ -2748,6 +2869,7 @@ function xaAirPwfMemoPairsOpsP(ops, hn, k, pr, m, rn) {
  * nowhere else), x lies off every cycle (it runs at most once per call), and the arms qualify
  * (xa-air-pwf-memo-arms); else -1.
  */
+// local
 /** @param {bigint} x @param {bigint} w @param {readonly unknown[]} blocks @returns {bigint} */
 function xaAirPwfMemoTestPos(x, w, kp, m, ps, blocks, blkidx, unsafe) {
   const xb = al_vec_ref(blocks, x);
@@ -2779,6 +2901,7 @@ function xaAirPwfMemoTestPos(x, w, kp, m, ps, blocks, blkidx, unsafe) {
 }
 
 /** True when the only read of wn (occurrences os) is `(= (C b1) (l.eq wn (i 7)))` in block x, C named cn. */
+// local
 /** @param {readonly unknown[]} insts @param {bigint} x */
 function xaAirPwfMemoEq7P(os, wn, cn, insts, x) {
   const o = ((xaListLen(os) === 1n) ? head(os) : null);
@@ -2815,6 +2938,7 @@ function xaAirPwfMemoEq7P(os, wn, cn, insts, x) {
  * allocation where no raw pointer bits are live (it is not in the set unsafe) and joins the not-nil arm fr like m's
  * other read kp does (xa-air-pwf-memo-join-p); else -1.
  */
+// local
 /** @param {bigint} x @param {readonly unknown[]} blocks @returns {bigint} */
 function xaAirPwfMemoArms(tr, fr, kp, m, ps, x, blocks, blkidx, unsafe) {
   const t0 = (
@@ -2844,6 +2968,7 @@ function xaAirPwfMemoArms(tr, fr, kp, m, ps, x, blocks, blkidx, unsafe) {
  * is m passed at position q of x's edge into fr and tterm jumps to fr with the same arguments but the box r at q, or
  * kp is `ret m`, the whole of fr (entered from x without arguments), and tterm returns r.
  */
+// local
 /** @param {bigint} fi @param {bigint} x @param {readonly unknown[]} blocks */
 function xaAirPwfMemoJoinP(tterm, r, fr, fi, kp, m, x, blocks) {
   const where = nth(2n, kp);
@@ -2884,6 +3009,7 @@ function xaAirPwfMemoJoinP(tterm, r, fr, fi, kp, m, x, blocks) {
  * True when the edge argument lists xs (of the test block) and ys (of the nil arm) agree everywhere but at position
  * q (counting from k), where xs passes m and ys passes r.
  */
+// local
 /** @param {bigint} q @param {bigint} k */
 function xaAirPwfMemoSameArgs(xs, ys, q, k, m, r) {
   if (((xs === null) && (ys === null))) {
@@ -2910,6 +3036,7 @@ function xaAirPwfMemoSameArgs(xs, ys, q, k, m, r) {
 }
 
 /** True when every occurrence among os that lies in block b or s is an edge argument into block hn at position k. */
+// local
 /** @param {bigint} b @param {bigint} s @param {bigint} k */
 function xaAirPwfMemoOnlyP(os, b, s, hn, k) {
   if ((os === null)) {
@@ -2927,6 +3054,7 @@ function xaAirPwfMemoOnlyP(os, b, s, hn, k) {
 }
 
 /** Set of the blocks of the occurrence records os. */
+// local
 function xaAirPwfMemoBlks(os, acc) {
   if ((os === null)) {
     return acc;
@@ -2940,6 +3068,7 @@ function xaAirPwfMemoBlks(os, acc) {
  * defined in b (read in us) is then still live where the walk starts (the header), so a nil memo there could give
  * one value two boxes. A path through b meets a fresh definition of the box instead.
  */
+// local
 /** @param {bigint} b @param {readonly unknown[]} blocks */
 function xaAirPwfMemoLiveP(wl, b, us, seen, blocks, blkidx) {
   if ((wl === null)) {
@@ -2954,6 +3083,7 @@ function xaAirPwfMemoLiveP(wl, b, us, seen, blocks, blkidx) {
 }
 
 /** True when block b is the only predecessor in the list ps. */
+// local
 /** @param {bigint} b */
 function xaAirPwfMemoSolePredP(ps, b) {
   if ((ps === null)) {
@@ -2971,6 +3101,7 @@ function xaAirPwfMemoSolePredP(ps, b) {
  * (cache mc: "h:k" -> pr), when s is r's block or its single successor, r has no other read in either, and r is dead
  * at hn (xa-air-pwf-memo-live-p). Prepended to acc; returns `(acc . mc)`.
  */
+// local
 /** @param {readonly unknown[]} blocks */
 function xaAirPwfMemoCand(c, os, oc, blocks, blkidx, preds, mc, unsafe, acc) {
   if ((os === null)) {
@@ -3016,6 +3147,7 @@ function xaAirPwfMemoCand(c, os, oc, blocks, blkidx, preds, mc, unsafe, acc) {
 }
 
 /** Memo-nil plan over the candidates: block -> list of its edges `(s hn k r xr pr)` (xa-air-pwf-memo-cand). */
+// local
 /** @param {readonly unknown[]} blocks */
 function xaAirPwfMemoPlan(cands, oc, blocks, blkidx, preds, mc, unsafe, acc) {
   if ((cands === null)) {
@@ -3042,6 +3174,7 @@ function xaAirPwfMemoSetNth(args, k, v, i, acc) {
  * Edge arguments args into block hn with each memo-nil edge of es that matches (its box at k, its raw value at pr)
  * passing the nil constant nv at k.
  */
+// local
 function xaAirPwfMemoRwArgs(hn, args, es, nv) {
   if ((es === null)) {
     return args;
@@ -3067,6 +3200,7 @@ function xaAirPwfMemoRwArgs(hn, args, es, nv) {
  * Terminator operand op with the memo-nil edges es applied: a `blk-ref` (alone or as a `sw-arm` target) gets its
  * arguments rewritten (xa-air-pwf-memo-rw-args); any other operand is returned as is.
  */
+// local
 function xaAirPwfMemoRwOp(op, es, nv) {
   if (al_eq(xaAirVOpTag(op), sym("blk-ref"))) {
     return [sym("blk-ref"), nth(1n, op), xaAirPwfMemoRwArgs(nth(1n, op), nth(2n, op), es, nv)];
@@ -3083,6 +3217,7 @@ function xaAirPwfMemoRwOp(op, es, nv) {
 }
 
 /** Terminator operands ops with the memo-nil edges es applied (xa-air-pwf-memo-rw-op). */
+// local
 function xaAirPwfMemoRwOps(ops, es, nv, acc) {
   if ((ops === null)) {
     return reverse(acc);
@@ -3095,6 +3230,7 @@ function xaAirPwfMemoRwOps(ops, es, nv, acc) {
  * Applies the memo-nil plan to blocks[b..nb): each planned block ends with a fresh `(h.const nil)` that its edges pass
  * (names from id, kept clear of valtbl). Returns the new block vector.
  */
+// local
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @param {bigint} id */
 function xaAirPwfMemoApply(blocks, b, nb, plan, valtbl, id, acc) {
   if ((b >= nb)) {
@@ -3150,12 +3286,14 @@ function xaAirPwfMemoRun(blocks, nb, cands, blkidx, valtbl, unsafe) {
  * True when a value of type ty is raw bits that a moving GC does not update: anything but `val` (rooted), `b1` and
  * `ptr` (which never crosses a block, rule P1).
  */
+// local
 function xaAirPwfGcRawTyP(ty) {
   const s = al_str(ty);
   return al_bool((!(al_equal(s, "val") || al_equal(s, "b1") || al_equal(s, "ptr"))));
 }
 
 /** True when an operand is an immediate within the low 3 tag bits (0..7). */
+// local
 function xaAirPwfGcLowImmP(op) {
   return (
     al_eq(xaAirVOpTag(op), sym("imm-i")) &&
@@ -3172,6 +3310,7 @@ function xaAirPwfGcLowImmP(op) {
  * instruction with a tainted operand (set tm), except `(l.and w m)` with 0 <= m <= 7: an object moves to another
  * 8-aligned address, so its tag bits stay.
  */
+// local
 function xaAirPwfGcTaintsP(ins, opstr, tm, np, valtbl) {
   const args = xaAirInstArgs(ins);
   if (al_equal(opstr, "l.val.bits")) {
@@ -3198,6 +3337,7 @@ function xaAirPwfGcTaintsP(ins, opstr, tm, np, valtbl) {
 }
 
 /** tm with every raw-typed destination of ds added. */
+// local
 function xaAirPwfGcTaintDsts(ds, tm) {
   if ((ds === null)) {
     return tm;
@@ -3209,6 +3349,7 @@ function xaAirPwfGcTaintDsts(ds, tm) {
 }
 
 /** Taint of the instructions insts[i..n) (see xa-air-pwf-gc-taints-p), added to tm. */
+// local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
 function xaAirPwfGcTaintInsts(insts, i, n, tm, np, valtbl) {
   if ((i >= n)) {
@@ -3226,6 +3367,7 @@ function xaAirPwfGcTaintInsts(insts, i, n, tm, np, valtbl) {
 }
 
 /** tm with each raw-typed parameter of ps added whose edge argument (args, in order) is tainted. */
+// local
 function xaAirPwfGcTaintParams(ps, args, tm) {
   if (((ps === null) || (args === null))) {
     return tm;
@@ -3238,6 +3380,7 @@ function xaAirPwfGcTaintParams(ps, args, tm) {
 }
 
 /** Taint of the block parameters fed by the edges among terminator operands ops (`blk-ref` and `sw-arm` targets). */
+// local
 /** @param {readonly unknown[]} blocks */
 function xaAirPwfGcTaintEdges(ops, tm, blocks, blkidx) {
   if ((ops === null)) {
@@ -3260,6 +3403,7 @@ function xaAirPwfGcTaintEdges(ops, tm, blocks, blkidx) {
 }
 
 /** Set of the `val`s that non-pointer instructions (xa-air-opt-licm-nonptr-def-p) define in insts[i..n), added to acc. */
+// local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
 function xaAirPwfGcNpInsts(insts, i, n, acc) {
   if ((i >= n)) {
@@ -3288,6 +3432,7 @@ function xaAirPwfGcNpBlks(blocks, b, nb, acc) {
 }
 
 /** One taint round over blocks[b..nb): instructions in order, then the edges into block parameters. */
+// local
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
 function xaAirPwfGcTaintBlks(blocks, b, nb, tm, np, valtbl, blkidx) {
   if ((b >= nb)) {
@@ -3316,6 +3461,7 @@ function xaAirPwfGcTaint(blocks, nb, np, valtbl, blkidx, tm) {
 }
 
 /** Tainted operands among ops (edge arguments included) that the set def does not hold, added to the set acc. */
+// local
 function xaAirPwfGcExposedOps(ops, tm, def, acc) {
   if ((ops === null)) {
     return acc;
@@ -3348,6 +3494,7 @@ function xaAirPwfGcDefDsts(ds, acc) {
  * `(ub . db)` of a block from insts[i..n) and its terminator term: ub the tainted values it reads before any
  * definition in the block (its parameters count as read), db the names its instructions define.
  */
+// local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
 function xaAirPwfGcUbdb(insts, i, n, term, tm, ub, db) {
   if ((i >= n)) {
@@ -3382,6 +3529,7 @@ function xaAirPwfGcOut(ss, lin, acc) {
  * Tainted values live at the top of block b, after its parameters: ub(b) and the values live out of b that b does
  * not define (ubdm: block -> `(ub . db)`, lin: block -> live-in set).
  */
+// local
 /** @param {bigint} b @param {readonly unknown[]} blocks */
 function xaAirPwfGcTop(b, blocks, blkidx, ubdm, lin) {
   const ud = (ubdm.get(b) ?? null);
@@ -3415,6 +3563,7 @@ function xaAirPwfGcDelParams(ps, m) {
  * One backward liveness round over the block list ord; returns `(lin . changed)`. A block's live-in set is its top
  * set (xa-air-pwf-gc-top) without its own parameters; the sets only grow.
  */
+// local
 /** @param {readonly unknown[]} blocks */
 function xaAirPwfGcLiveRound(ord, blocks, blkidx, ubdm, lin, changed) {
   if ((ord === null)) {
@@ -3433,6 +3582,7 @@ function xaAirPwfGcLiveRound(ord, blocks, blkidx, ubdm, lin, changed) {
 }
 
 /** Fixpoint of xa-air-pwf-gc-live-round. */
+// local
 /** @param {readonly unknown[]} blocks */
 function xaAirPwfGcLiveFix(ord, blocks, blkidx, ubdm, lin) {
   const r = xaAirPwfGcLiveRound(ord, blocks, blkidx, ubdm, lin, null);
@@ -3444,6 +3594,7 @@ function xaAirPwfGcLiveFix(ord, blocks, blkidx, ubdm, lin) {
 }
 
 /** Block -> `(ub . db)` map (xa-air-pwf-gc-ubdb) of the blocks of the list ord. */
+// local
 /** @param {readonly unknown[]} blocks */
 function xaAirPwfGcUbdm(ord, blocks, tm, acc) {
   if ((ord === null)) {
@@ -3456,6 +3607,7 @@ function xaAirPwfGcUbdm(ord, blocks, tm, acc) {
 }
 
 /** Set of the blocks of ord whose top (xa-air-pwf-gc-top) holds a live tainted value, added to acc. */
+// local
 /** @param {readonly unknown[]} blocks */
 function xaAirPwfGcUnsafeSet(ord, blocks, blkidx, ubdm, lin, acc) {
   if ((ord === null)) {
@@ -4386,6 +4538,7 @@ function xaAirOptKdEvalCargs(args, cm, acc) {
 }
 
 /** Join two equal-length interval lists elementwise. */
+// local
 function xaAirOptKdJoinTuples(a, b, acc) {
   if (((a === null) || (b === null))) {
     return reverse(acc);
@@ -4402,6 +4555,7 @@ function xaAirOptKdJoinTuples(a, b, acc) {
 }
 
 /** Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`. */
+// local
 function xaAirOptKdAddOne(tgt, tup, seedM) {
   if ((!seedM.has(tgt))) {
     return mapPut(seedM, tgt, tup);
@@ -4449,6 +4603,7 @@ function xaAirOptKdScanCallInsts(insts, i, n, self, cm, escM, seedM) {
 }
 
 /** Scan blocks `b..nb-1` of caller `self` for escapes and direct calls/tailcalls into `mod-local` callees. */
+// local
 /** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
 function xaAirOptKdScanCallBlks(blocks, b, nb, self, cm, escM, seedM) {
   if ((b >= nb)) {
@@ -4993,6 +5148,7 @@ function xaAirKdHop2AnyP(fns, escM, seed0) {
 }
 
 /** Re-scan module functions with invariant round-1 caller seeds to capture 2-hop constants (e.g. `cap`). */
+// local
 function xaAirKdScanFnsHop2(fns, escM, seed0) {
   if (al_truthy(xaAirKdHop2AnyP(fns, escM, seed0))) {
     return xaAirKdHop2Loop(fns, escM, seed0, new Map());
@@ -5002,6 +5158,7 @@ function xaAirKdScanFnsHop2(fns, escM, seed0) {
 }
 
 /** True when `tup` carries at least one tight interval (upper bound below max tagged fixnum or lower bound > 0). */
+// local
 function xaAirKdHasTightSeedP(tup) {
   if ((tup === null)) {
     return null;

@@ -19,7 +19,7 @@ func xaAirH2lTvecKindStr(_ ek: Any?) -> Any? {
 }
 
 /// Packed vector runtime subtag for element kind tag ('f64 'f32 'i64 'i32 'u8).
-func xaAirH2lTvecSubtag(_ ek: Any?) -> Any? {
+private func xaAirH2lTvecSubtag(_ ek: Any?) -> Any? {
     if ek == "f64" {
         return 56
     } else if ek == "f32" {
@@ -36,7 +36,7 @@ func xaAirH2lTvecSubtag(_ ek: Any?) -> Any? {
 }
 
 /// Packed vector element byte stride for element kind tag ('f64 'f32 'i64 'i32 'u8).
-func xaAirH2lTvecScale(_ ek: Any?) -> Any? {
+private func xaAirH2lTvecScale(_ ek: Any?) -> Any? {
     if (ek == "f64" || ek == "i64") {
         return 8
     } else if (ek == "f32" || ek == "i32") {
@@ -47,7 +47,7 @@ func xaAirH2lTvecScale(_ ek: Any?) -> Any? {
 }
 
 /// Packed vector raw AIR element type string for element kind tag ('f64 'f32 'i64 'i32 'u8).
-func xaAirH2lTvecEty(_ ek: Any?) -> Any? {
+private func xaAirH2lTvecEty(_ ek: Any?) -> Any? {
     if ek == "f64" {
         return "f64"
     } else if ek == "f32" {
@@ -148,7 +148,7 @@ func xaAirH2lTvecRefKind(_ cname: Any?, _ args: Any?, _ origArgs: Any?, _ dsts: 
 
 /// True for 8-byte lanes (f64/i64 and boxed `vec` slots): a tagged fixnum index's raw bits (`i << 3`) are already the
 /// lane's byte offset, so the read indexes with scale 1 and needs no untagging `l.sar`.
-func xaAirH2lTvecBitsIdxP(_ ek: Any?) -> Any? {
+private func xaAirH2lTvecBitsIdxP(_ ek: Any?) -> Any? {
     return xaAirH2lTvecScale(ek) == 8
 }
 
@@ -246,7 +246,7 @@ private func xaAirH2lTvecRefFinish(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: 
 
 /// Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 /// `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
-func xaAirH2lEmitTvecRefChk(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _ known: Any?, _ constK: Any?, _ knownFix: Any?, _ inb: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lEmitTvecRefChk(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _ known: Any?, _ constK: Any?, _ knownFix: Any?, _ inb: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
     if (xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st)) != nil {
         return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
     } else {
@@ -268,7 +268,7 @@ private func xaAirH2lTvecTrapP(_ ek: Any?, _ rtn: Any?, _ known: Any?, _ attrs: 
 /// error), a negative one is rebased in a cold block, and a wrong receiver re-runs `rtn` in a never-returning block.
 /// An `inb` of `'var` (a variable index the vector shape facts proved within `[0, count)`) drops only the bounds
 /// comparison: the receiver and fixnum index checks stay.
-func xaAirH2lEmitTvecRefTrap(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _ known: Any?, _ constK: Any?, _ knownFix: Any?, _ inb: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lEmitTvecRefTrap(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _ known: Any?, _ constK: Any?, _ knownFix: Any?, _ inb: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
     let src = xaAirH2lStSrc(st)
     let brg = xaAirH2lFreshBlk(st)
     let gblk = brg.0
@@ -407,7 +407,7 @@ private func xaAirH2lTvecRefFinishTr(_ ek: Any?, _ er: Any?, _ dst: Any?, _ fact
 
 /// Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
 /// failing check calls `rtn` in one cold block that rejoins the fast path's result.
-func xaAirH2lEmitTvecRefJoin(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _ known: Any?, _ constK: Any?, _ knownFix: Any?, _ inb: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
+private func xaAirH2lEmitTvecRefJoin(_ ek: Any?, _ rtn: Any?, _ xOp: Any?, _ iOp: Any?, _ known: Any?, _ constK: Any?, _ knownFix: Any?, _ inb: Any?, _ dst: Any?, _ facts: Any?, _ attrs: Any?, _ st: Any?) -> Any? {
     let src = xaAirH2lStSrc(st)
     let brs = xaAirH2lFreshBlk(st)
     let sblk = brs.0
@@ -605,18 +605,18 @@ func xaAirWproofPartner(_ s: Any?) -> Any? {
 }
 
 /// True when `n` is a canonical constant `K` the schema and the Pillar C arithmetic bound both accept.
-func xaAirWproofKOkP(_ n: Any?) -> Any? {
+private func xaAirWproofKOkP(_ n: Any?) -> Any? {
     return xaAirLinOkP(n)
 }
 
 /// True when `c` is a peer coefficient `1 <= C <= 2^16`.
-func xaAirWproofCOkP(_ c: Any?) -> Any? {
+private func xaAirWproofCOkP(_ c: Any?) -> Any? {
     return (xaAirLinOkP(c) != nil && c >= 1 && c <= 65536)
 }
 
 /// Insert `(k . c)` into the index-sorted term list `ts` (merging an equal index, dropping a zero sum); `acc` holds
 /// the passed smaller terms in reverse.
-func xaAirWproofInsTerm(_ k: Any?, _ c: Any?, _ ts: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofInsTerm(_ k: Any?, _ c: Any?, _ ts: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         return xaRevPrepend(acc, [(k, c)])
     } else if ts.0.0 == k {
@@ -635,7 +635,7 @@ func xaAirWproofInsTerm(_ k: Any?, _ c: Any?, _ ts: Any?, _ acc: Any?) -> Any? {
 
 /// Terms `ts` renamed through `ren` (root -> index; nil keeps indices) and sorted, or 'bad for an unmapped root or a
 /// coefficient outside the Pillar C bound.
-func xaAirWproofCanonLoop(_ ts: Any?, _ ren: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofCanonLoop(_ ts: Any?, _ ren: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         return acc
     } else {
@@ -667,7 +667,7 @@ func xaAirWproofLinCanon(_ e: Any?, _ ren: Any?) -> Any? {
 }
 
 /// Coefficient of `root` in the Pillar C term list `ts`, 0 when absent.
-func xaAirWproofCoef(_ root: Any?, _ ts: Any?) -> Any? {
+private func xaAirWproofCoef(_ root: Any?, _ ts: Any?) -> Any? {
     if ts == nil {
         return 0
     } else if ts.0.0 == root {
@@ -679,7 +679,7 @@ func xaAirWproofCoef(_ root: Any?, _ ts: Any?) -> Any? {
 
 /// Peer terms of `len(r) = sign*(rest)` for the solved position `i`: each other root of `ts` mapped to its argument
 /// position through `pos` with coefficient `sign*c` (which must be a valid peer coefficient), sorted; 'bad otherwise.
-func xaAirWproofSolveTerms(_ ts: Any?, _ r: Any?, _ sign: Any?, _ pos: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofSolveTerms(_ ts: Any?, _ r: Any?, _ sign: Any?, _ pos: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         return acc
     } else if ts.0.0 == r {
@@ -698,7 +698,7 @@ func xaAirWproofSolveTerms(_ ts: Any?, _ r: Any?, _ sign: Any?, _ pos: Any?, _ i
 /// Fact `(i . (K . terms))` the exact relation `d = 0` (a normal form over length roots) gives the parameter at
 /// position `i` whose argument root is `r`, peers mapped through `pos` (root -> first position): solvable only when
 /// `r` has coefficient +-1, every peer coefficient is in `1 .. 2^16`, at most 4 peers, and `K >= 0` without peers.
-func xaAirWproofSolveAt(_ d: Any?, _ r: Any?, _ i: Any?, _ pos: Any?) -> Any? {
+private func xaAirWproofSolveAt(_ d: Any?, _ r: Any?, _ i: Any?, _ pos: Any?) -> Any? {
     let a = xaAirWproofCoef(r, d.1)
     if !(a == 1 || a == -1) {
         return nil
@@ -721,7 +721,7 @@ func xaAirWproofSolveAt(_ d: Any?, _ r: Any?, _ i: Any?, _ pos: Any?) -> Any? {
 }
 
 /// Facts of `a` that `b` also holds, in `a`'s order.
-func xaAirWproofFactsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofFactsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
     if a == nil {
         return reverse(acc)
     } else if (xaAirH2lBceMemP(a.0, b)) != nil {
@@ -743,7 +743,7 @@ func xaAirWproofFactsSubP(_ need: Any?, _ have: Any?) -> Any? {
 }
 
 /// `fs` with each fact of `xs` it lacks appended (at most 16 facts are kept).
-func xaAirWproofFactsUnion(_ fs: Any?, _ xs: Any?) -> Any? {
+private func xaAirWproofFactsUnion(_ fs: Any?, _ xs: Any?) -> Any? {
     if (xs == nil || xaListLen(fs) >= 16) {
         return fs
     } else if (xaAirH2lBceMemP(xs.0, fs)) != nil {
@@ -754,7 +754,7 @@ func xaAirWproofFactsUnion(_ fs: Any?, _ xs: Any?) -> Any? {
 }
 
 /// Map from each argument root of `roots` (a list, position order) to its first position.
-func xaAirWproofPosMap(_ roots: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofPosMap(_ roots: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if roots == nil {
         return acc
     } else if (stringp(roots.0) && !((xaSbHasP(roots.0, acc)) != nil)) {
@@ -765,7 +765,7 @@ func xaAirWproofPosMap(_ roots: Any?, _ i: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Facts the relation `d = 0` gives every argument position `i..` of `rs` (remaining roots), consed onto `acc`.
-func xaAirWproofSolveRel(_ d: Any?, _ rs: Any?, _ i: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofSolveRel(_ d: Any?, _ rs: Any?, _ i: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
     if rs == nil {
         return acc
     } else {
@@ -781,7 +781,7 @@ func xaAirWproofSolveRel(_ d: Any?, _ rs: Any?, _ i: Any?, _ pos: Any?, _ acc: A
 }
 
 /// Facts every relation of `rels` gives the argument roots `roots` of one site.
-func xaAirWproofSolveRels(_ rels: Any?, _ roots: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofSolveRels(_ rels: Any?, _ roots: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
     if rels == nil {
         return reverse(acc)
     } else {
@@ -790,7 +790,7 @@ func xaAirWproofSolveRels(_ rels: Any?, _ roots: Any?, _ pos: Any?, _ acc: Any?)
 }
 
 /// True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
-func xaAirWproofRelEqP(_ d1: Any?, _ d2: Any?) -> Any? {
+private func xaAirWproofRelEqP(_ d1: Any?, _ d2: Any?) -> Any? {
     if (d1 == nil || d2 == nil) {
         return nil
     } else {
@@ -801,7 +801,7 @@ func xaAirWproofRelEqP(_ d1: Any?, _ d2: Any?) -> Any? {
 }
 
 /// Member test of relation `d` in `ds` (as the same equation).
-func xaAirWproofRelMemP(_ d: Any?, _ ds: Any?) -> Any? {
+private func xaAirWproofRelMemP(_ d: Any?, _ ds: Any?) -> Any? {
     if ds == nil {
         return nil
     } else if (xaAirWproofRelEqP(d, ds.0)) != nil {
@@ -812,7 +812,7 @@ func xaAirWproofRelMemP(_ d: Any?, _ ds: Any?) -> Any? {
 }
 
 /// Relations of `a` that `b` also holds.
-func xaAirWproofRelsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofRelsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
     if a == nil {
         return reverse(acc)
     } else if (xaAirWproofRelMemP(a.0, b)) != nil {
@@ -823,7 +823,7 @@ func xaAirWproofRelsAnd(_ a: Any?, _ b: Any?, _ acc: Any?) -> Any? {
 }
 
 /// `a` with each relation of `xs` it lacks appended, keeping at most 16 relations.
-func xaAirWproofRelsUnion(_ a: Any?, _ xs: Any?) -> Any? {
+private func xaAirWproofRelsUnion(_ a: Any?, _ xs: Any?) -> Any? {
     if (xs == nil || xaListLen(a) >= 16) {
         return a
     } else if (xs.0 == nil || xs.0.1 == nil || (xaAirWproofRelMemP(xs.0, a)) != nil) {
@@ -835,7 +835,7 @@ func xaAirWproofRelsUnion(_ a: Any?, _ xs: Any?) -> Any? {
 
 /// Named fact of canonical form `cn`: `("len-lin" K (C peer) ...)`, peers named through parameter list `ps`, or
 /// `("shape" S)` for a `shape` fact.
-func xaAirWproofNamedFact(_ cn: Any?, _ ps: Any?) -> Any? {
+private func xaAirWproofNamedFact(_ cn: Any?, _ ps: Any?) -> Any? {
     if xaAirWproofShapeP(cn) != nil {
         return ["shape", nth(1, cn)]
     } else {
@@ -844,7 +844,7 @@ func xaAirWproofNamedFact(_ cn: Any?, _ ps: Any?) -> Any? {
 }
 
 /// `(C name)` peer terms of canonical terms `ts`, named through parameter list `ps`.
-func xaAirWproofNamedTerms(_ ts: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofNamedTerms(_ ts: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         return reverse(acc)
     } else {
@@ -853,7 +853,7 @@ func xaAirWproofNamedTerms(_ ts: Any?, _ ps: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Refine/check substitution of the instructions `i..n-1` (`h.refine` and `h.check` results map to their source).
-func xaAirWproofSubstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofSubstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -880,7 +880,7 @@ func xaAirWproofSubstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ acc: Any?) -> 
 }
 
 /// Length-read map of the instructions `i..n-1`: result name -> `(root . kind)` by H2L's own read classification.
-func xaAirWproofLenofInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofLenofInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ subst: Any?, _ valtbl: Any?, _ blocks: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -943,7 +943,7 @@ func xaAirWproofHEval(_ fi: Any?, _ op: Any?) -> Any? {
 }
 
 /// True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
-func xaAirWproofSafeRtP(_ cn: Any?) -> Any? {
+private func xaAirWproofSafeRtP(_ cn: Any?) -> Any? {
     return (cn == "rt_b_len" ||
         xaAirH2lVsTlenRtP(cn) != nil ||
         cn == "rt_b_add" ||
@@ -979,7 +979,7 @@ func xaAirWproofMakeRtP(_ cn: Any?) -> Any? {
 
 /// True when AIR-H or AIR-L instruction `ins` cannot invalidate a length relation: no direct, closure or unknown
 /// runtime call, no FBIP reuse, and no heap `write` in its op-table effect mask.
-func xaAirWproofSafeInstP(_ ins: Any?) -> Any? {
+private func xaAirWproofSafeInstP(_ ins: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     let info = xaAirOpInfo(op)
@@ -999,7 +999,7 @@ func xaAirWproofSafeInstP(_ ins: Any?) -> Any? {
 }
 
 /// True when instructions `i..n-1` are all kill-free.
-func xaAirWproofSafeInstsP(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
+private func xaAirWproofSafeInstsP(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return true
     } else if xaAirWproofSafeInstP(insts[Int(i)]) != nil {
@@ -1012,7 +1012,7 @@ func xaAirWproofSafeInstsP(_ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
 /// Relations that `br` condition `c-op` having value `truth` establishes on AIR-H: a true `h.num.eq A B` gives the
 /// exact `eval(A) - eval(B) = 0` when both sides normalize (exact promoting arithmetic only; `h.fx.*`, `h.eq` and
 /// ordered comparisons give none).
-func xaAirWproofHCondRels(_ fi: Any?, _ cOp: Any?, _ truth: Any?) -> Any? {
+private func xaAirWproofHCondRels(_ fi: Any?, _ cOp: Any?, _ truth: Any?) -> Any? {
     let ins = ((truth != nil && xaAirVOpTag(cOp) == "var") ? xaAirH2lVsDefInst(xaAirVOpArg1(cOp), fi[2], fi[1]) : nil)
     if (ins == nil ||
         !(String(xaAirInstOp(ins)) == "h.num.eq") ||
@@ -1053,7 +1053,7 @@ func xaAirWproofEdgeTruth(_ targs: Any?, _ bname: Any?) -> Any? {
 /// Relations the edge from block `p` into block `x` establishes (its `br` condition), read by the AIR-L patterns when
 /// `lvl` is set and by the AIR-H `h.num.eq` reader otherwise; none unless every witness origin of the condition (its
 /// length reads and their operands) reaches the branch kill-free, so a length read before a kill is never current.
-func xaAirWproofEdgeRels(_ fi: Any?, _ p: Any?, _ x: Any?, _ lvl: Any?) -> Any? {
+private func xaAirWproofEdgeRels(_ fi: Any?, _ p: Any?, _ x: Any?, _ lvl: Any?) -> Any? {
     let blocks = fi[1]
     let term = xaAirBlkTerm(blocks[Int(p)])
     let targs = (term == nil ? nil : xaAirTermArgs(term))
@@ -1078,7 +1078,7 @@ func xaAirWproofEdgeRels(_ fi: Any?, _ p: Any?, _ x: Any?, _ lvl: Any?) -> Any? 
 /// blocks already walked; 'none when a predecessor is not walked yet (a back edge), else the intersection over every
 /// predecessor edge of `in(p)` plus the relation its branch establishes, both dropped when `p` holds a kill (the
 /// compared lengths may change before the branch).
-func xaAirWproofPredsRels(_ fi: Any?, _ ps: Any?, _ x: Any?, _ ins: Any?, _ lvl: Any?, _ acc: Any?, _ first: Any?) -> Any? {
+private func xaAirWproofPredsRels(_ fi: Any?, _ ps: Any?, _ x: Any?, _ ins: Any?, _ lvl: Any?, _ acc: Any?, _ first: Any?) -> Any? {
     if ps == nil {
         return acc
     } else {
@@ -1105,7 +1105,7 @@ func xaAirWproofPredsRels(_ fi: Any?, _ ps: Any?, _ x: Any?, _ ins: Any?, _ lvl:
 
 /// Forward dataflow over the reverse postorder `rpo`: entry relations of every reached block (`in`, block -> list);
 /// the entry block and a block entered by an unwalked back edge start with none.
-func xaAirWproofRelsWalk(_ fi: Any?, _ rpo: Any?, _ lvl: Any?, _ ins: Any?) -> Any? {
+private func xaAirWproofRelsWalk(_ fi: Any?, _ rpo: Any?, _ lvl: Any?, _ ins: Any?) -> Any? {
     if rpo == nil {
         return ins
     } else {
@@ -1118,7 +1118,7 @@ func xaAirWproofRelsWalk(_ fi: Any?, _ rpo: Any?, _ lvl: Any?, _ ins: Any?) -> A
 
 /// W1 relation of the value `r` an AIR-H constructor defines: `len(r) = eval(N)` for `*-vec-make N fill`, `len(r) = k`
 /// for a `k`-element `h.vec.new`; nil otherwise.
-func xaAirWproofHCtorRel(_ fi: Any?, _ r: Any?) -> Any? {
+private func xaAirWproofHCtorRel(_ fi: Any?, _ r: Any?) -> Any? {
     let ins = xaAirH2lVsDefInst(r, fi[2], fi[1])
     let op = (ins == nil ? "" : String(xaAirInstOp(ins)))
     let args = (ins == nil ? nil : xaAirInstArgs(ins))
@@ -1141,7 +1141,7 @@ func xaAirWproofHCtorRel(_ fi: Any?, _ r: Any?) -> Any? {
 
 /// W1 relations of every argument root of `roots` whose constructor and length operands reach the site before
 /// instruction `i` of block `b` kill-free.
-func xaAirWproofCtorRels(_ fi: Any?, _ roots: Any?, _ lvl: Any?, _ b: Any?, _ i: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofCtorRels(_ fi: Any?, _ roots: Any?, _ lvl: Any?, _ b: Any?, _ i: Any?, _ acc: Any?) -> Any? {
     if roots == nil {
         return acc
     } else {
@@ -1160,7 +1160,7 @@ func xaAirWproofCtorRels(_ fi: Any?, _ roots: Any?, _ lvl: Any?, _ b: Any?, _ i:
 }
 
 /// Argument roots of call operands `args` (position order): the substituted SSA name of a `var`, else nil.
-func xaAirWproofArgRoots(_ args: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofArgRoots(_ args: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -1188,7 +1188,7 @@ private func xaAirWproofSiteFactsOpt(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: A
 /// W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
 /// -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
 /// `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
-func xaAirWproofSiteFacts(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ ins: Any?, _ lvl: Any?) -> Any? {
+private func xaAirWproofSiteFacts(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ ins: Any?, _ lvl: Any?) -> Any? {
     return xaAirWproofSiteFactsOpt(fi, b, i, args, ins, lvl, true)
 }
 
@@ -1336,7 +1336,7 @@ private func xaAirWproofSitesFactsFl(_ fi: Any?, _ ss: Any?, _ ins: Any?, _ nm: 
 
 /// Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
 /// the site lists `sl` (`(caller . sites)`), into `em` (callee -> facts).
-func xaAirWproofEntryFacts(_ sl: Any?, _ em: Any?) -> Any? {
+private func xaAirWproofEntryFacts(_ sl: Any?, _ em: Any?) -> Any? {
     if sl == nil {
         return em
     } else {
@@ -1345,7 +1345,7 @@ func xaAirWproofEntryFacts(_ sl: Any?, _ em: Any?) -> Any? {
 }
 
 /// Fold the sites `ss` of one caller into the candidate entry-fact map `em`.
-func xaAirWproofEntrySites(_ ss: Any?, _ em: Any?) -> Any? {
+private func xaAirWproofEntrySites(_ ss: Any?, _ em: Any?) -> Any? {
     if ss == nil {
         return em
     } else {
@@ -1370,7 +1370,7 @@ func xaAirWproofEntrySites(_ ss: Any?, _ em: Any?) -> Any? {
 
 /// True when argument `j` of every edge into block 0 (the loop back edges of a self-tail-recursive body) is the
 /// block-0 parameter `pn` itself, so an entry fact on it holds on every iteration.
-func xaAirWproofBackIdP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ bname: Any?, _ j: Any?, _ pn: Any?) -> Any? {
+private func xaAirWproofBackIdP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ bname: Any?, _ j: Any?, _ pn: Any?) -> Any? {
     if b >= nb {
         return true
     } else {
@@ -1385,7 +1385,7 @@ func xaAirWproofBackIdP(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ bname: Any?, _ 
 }
 
 /// Argument lists of the `blk-ref` operands of `ops` (switch arms included) that target the block named `bname`.
-func xaAirWproofEdgesTo(_ ops: Any?, _ bname: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofEdgesTo(_ ops: Any?, _ bname: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else {
@@ -1401,7 +1401,7 @@ func xaAirWproofEdgesTo(_ ops: Any?, _ bname: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when argument `j` of every argument list of `eds` is the variable `pn`.
-func xaAirWproofArgsIdP(_ eds: Any?, _ j: Any?, _ pn: Any?) -> Any? {
+private func xaAirWproofArgsIdP(_ eds: Any?, _ j: Any?, _ pn: Any?) -> Any? {
     if eds == nil {
         return true
     } else if (j < xaListLen(eds.0) &&
@@ -1415,7 +1415,7 @@ func xaAirWproofArgsIdP(_ eds: Any?, _ j: Any?, _ pn: Any?) -> Any? {
 
 /// True when fact `(I . (K . terms))` (or a `shape` fact on `I`) fits callee `fn`: every named position is a `val`
 /// entry parameter that each back edge into block 0 passes unchanged.
-func xaAirWproofFactFitsP(_ f: Any?, _ fn: Any?) -> Any? {
+private func xaAirWproofFactFitsP(_ f: Any?, _ fn: Any?) -> Any? {
     return xaAirWproofIdxsFitP(
         (xaAirWproofShapeP(f.1) != nil ? [f.0] : (f.0, xaAirWproofTermIdxs(f.1.1, nil))),
         fn
@@ -1432,7 +1432,7 @@ func xaAirWproofTermIdxs(_ ts: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when every index of `js` names a `val` block-0 parameter of `fn` that block 0's back edges keep.
-func xaAirWproofIdxsFitP(_ js: Any?, _ fn: Any?) -> Any? {
+private func xaAirWproofIdxsFitP(_ js: Any?, _ fn: Any?) -> Any? {
     if js == nil {
         return true
     } else {
@@ -1451,7 +1451,7 @@ func xaAirWproofIdxsFitP(_ js: Any?, _ fn: Any?) -> Any? {
 }
 
 /// Facts of `fs` that fit callee `fn`.
-func xaAirWproofFitFacts(_ fs: Any?, _ fn: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofFitFacts(_ fs: Any?, _ fn: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
     } else if (xaAirWproofFactFitsP(fs.0, fn)) != nil {
@@ -1463,7 +1463,7 @@ func xaAirWproofFitFacts(_ fs: Any?, _ fn: Any?, _ acc: Any?) -> Any? {
 
 /// Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
 /// entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
-func xaAirWproofMkTwin(_ fn: Any?, _ efs: Any?) -> Any? {
+private func xaAirWproofMkTwin(_ fn: Any?, _ efs: Any?) -> Any? {
     let attrs = xaAirIpaTwinAttrs(xaAirFnAttrs(fn))
     return xaAirMkFn(
         xaAirWproofTwinName(xaAirFnName(fn)),
@@ -1490,12 +1490,12 @@ func xaAirWproofTwinFacts(_ fn: Any?) -> Any? {
 }
 
 /// Total instruction count of a lowered function (the twin trial metric).
-func xaAirWproofNinsts(_ fn: Any?) -> Any? {
+private func xaAirWproofNinsts(_ fn: Any?) -> Any? {
     return xaAirWproofNinstsLoop(xaAirFnBlocks(fn), 0, 0)
 }
 
 /// Instruction count of blocks `b..`.
-func xaAirWproofNinstsLoop(_ blocks: Any?, _ b: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofNinstsLoop(_ blocks: Any?, _ b: Any?, _ acc: Any?) -> Any? {
     if b >= Int64(blocks.count) {
         return acc
     } else {
@@ -1506,7 +1506,7 @@ func xaAirWproofNinstsLoop(_ blocks: Any?, _ b: Any?, _ acc: Any?) -> Any? {
 /// Table entry `(vec role fp facts sites owner)`: `role` 'twin, 'base or 'seen, `fp` the pinned AIR-H text (nil when
 /// nothing relies on the body), `facts` a twin's entry facts, `sites` (`"b:i"` -> `(target wits)`), `owner` the twin
 /// of a base or the base of a twin.
-func xaAirWproofEntry(_ role: Any?, _ fn: Any?, _ facts: Any?, _ sites: Any?, _ owner: Any?) -> Any? {
+private func xaAirWproofEntry(_ role: Any?, _ fn: Any?, _ facts: Any?, _ sites: Any?, _ owner: Any?) -> Any? {
     return [
         role,
         ((role == "twin" || pairp(sites) || stringp(owner)) ? xaAirPrintFn(fn) : nil),
@@ -1518,7 +1518,7 @@ func xaAirWproofEntry(_ role: Any?, _ fn: Any?, _ facts: Any?, _ sites: Any?, _ 
 
 /// True when the guard-free twin of callee `fn` (entry facts `efs`) lowers to fewer AIR-L instructions than `fn` (after
 /// the AIR-L cleanup core when a `shape` fact folds guard branches, whose dead blocks only that cleanup removes).
-func xaAirWproofTrialP(_ fn: Any?, _ efs: Any?, _ dk: Any?) -> Any? {
+private func xaAirWproofTrialP(_ fn: Any?, _ efs: Any?, _ dk: Any?) -> Any? {
     let tw = xaAirWproofMkTwin(fn, efs)
     let tbl = xaSbPut(
         xaAirFnName(tw),
@@ -1539,13 +1539,13 @@ func xaAirWproofTrialP(_ fn: Any?, _ efs: Any?, _ dk: Any?) -> Any? {
 /// True for a twin candidate: an `-O2` (`loop-opt`) function with a loop header or a direct user call (a recursion),
 /// the kernels whose repeated checks a certified entry fact can remove (straight-line leaves and `-O1` code keep a
 /// single checked body).
-func xaAirWproofLoopKernelP(_ fn: Any?) -> Any? {
+private func xaAirWproofLoopKernelP(_ fn: Any?) -> Any? {
     return ((xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) != nil &&
         (xaAirWproofHasLoopP(xaAirFnBlocks(fn), 0)) != nil)
 }
 
 /// True when a block of `blocks` from index `b` carries the `loop-header` attribute or a direct `call`.
-func xaAirWproofHasLoopP(_ blocks: Any?, _ b: Any?) -> Any? {
+private func xaAirWproofHasLoopP(_ blocks: Any?, _ b: Any?) -> Any? {
     if b >= Int64(blocks.count) {
         return nil
     } else if (xaAirVHasAttrP(xaAirBlkAttrs(blocks[Int(b)]), "loop-header")) != nil {
@@ -1558,7 +1558,7 @@ func xaAirWproofHasLoopP(_ blocks: Any?, _ b: Any?) -> Any? {
 }
 
 /// True when an instruction of `insts` from index `i` is a direct `call`.
-func xaAirWproofHasCallP(_ insts: Any?, _ i: Any?) -> Any? {
+private func xaAirWproofHasCallP(_ insts: Any?, _ i: Any?) -> Any? {
     if i >= Int64(insts.count) {
         return nil
     } else if String(xaAirInstOp(insts[Int(i)])) == "call" {
@@ -1570,7 +1570,7 @@ func xaAirWproofHasCallP(_ insts: Any?, _ i: Any?) -> Any? {
 
 /// Twins worth building: callee -> entry facts, for each loop-kernel candidate of `ks` whose fitting facts are
 /// non-empty, whose twin name is free, and whose trial removes code.
-func xaAirWproofPickTwins(_ ks: Any?, _ em: Any?, _ fm: Any?, _ dk: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofPickTwins(_ ks: Any?, _ em: Any?, _ fm: Any?, _ dk: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -1598,7 +1598,7 @@ func xaAirWproofPickTwins(_ ks: Any?, _ em: Any?, _ fm: Any?, _ dk: Any?, _ acc:
 /// W3 facts a twin body with entry facts `gefs` forwards at a site: for each entry fact of a caller parameter passed
 /// unchanged at callee position `I`, the same relation with every caller peer mapped to the callee position that
 /// receives it (`pos`), and a `shape` fact as it is; a fact whose peer reaches no position is not forwarded.
-func xaAirWproofW3Facts(_ gefs: Any?, _ cps: Any?, _ roots: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofW3Facts(_ gefs: Any?, _ cps: Any?, _ roots: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
     if gefs == nil {
         return acc
     } else {
@@ -1628,7 +1628,7 @@ func xaAirWproofW3Facts(_ gefs: Any?, _ cps: Any?, _ roots: Any?, _ pos: Any?, _
 }
 
 /// Peer renaming (caller parameter index -> callee position) of canonical terms `ts`, nil when a peer is not passed.
-func xaAirWproofPeerRen(_ ts: Any?, _ cps: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofPeerRen(_ ts: Any?, _ cps: Any?, _ pos: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         return acc
     } else {
@@ -1643,7 +1643,7 @@ func xaAirWproofPeerRen(_ ts: Any?, _ cps: Any?, _ pos: Any?, _ acc: Any?) -> An
 }
 
 /// True when no term of `ts` names position `i`.
-func xaAirWproofTermIdxFreeP(_ ts: Any?, _ i: Any?) -> Any? {
+private func xaAirWproofTermIdxFreeP(_ ts: Any?, _ i: Any?) -> Any? {
     if ts == nil {
         return true
     } else if ts.0.0 == i {
@@ -1684,7 +1684,7 @@ private func xaAirWproofSitesHitTwP(_ ss: Any?, _ tw: Any?) -> Any? {
 /// (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
 /// `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
 /// twin, a `shape` entry fact by containment of its atoms.
-func xaAirWproofRetarget(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cps: Any?, _ subst: Any?, _ fi: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofRetarget(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cps: Any?, _ subst: Any?, _ fi: Any?, _ acc: Any?) -> Any? {
     return xaAirWproofRetargetFnOpt(ss, tw, gefs, cps, subst, fi, nil, acc)
 }
 
@@ -1720,7 +1720,7 @@ private func xaAirWproofRetargetFnOpt(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cp
 }
 
 /// Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
-func xaAirWproofWits(_ efs: Any?, _ w12: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofWits(_ efs: Any?, _ w12: Any?, _ acc: Any?) -> Any? {
     if efs == nil {
         return reverse(acc)
     } else {
@@ -1734,7 +1734,7 @@ func xaAirWproofWits(_ efs: Any?, _ w12: Any?, _ acc: Any?) -> Any? {
 
 /// Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
 /// no call targeting `tw`.
-func xaAirWproofAllSites(_ sl: Any?, _ fm: Any?, _ tw: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofAllSites(_ sl: Any?, _ fm: Any?, _ tw: Any?, _ acc: Any?) -> Any? {
     if sl == nil {
         return acc
     } else {
@@ -1798,7 +1798,7 @@ func xaAirWproofParamAlias(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ eds: Any?, _
 }
 
 /// Alias the parameters `ps` (position `j` on) whose incoming arguments over edges `es` resolve to one root.
-func xaAirWproofAliasPs(_ ps: Any?, _ j: Any?, _ es: Any?, _ subst: Any?) -> Any? {
+private func xaAirWproofAliasPs(_ ps: Any?, _ j: Any?, _ es: Any?, _ subst: Any?) -> Any? {
     if ps == nil {
         return subst
     } else {
@@ -1809,7 +1809,7 @@ func xaAirWproofAliasPs(_ ps: Any?, _ j: Any?, _ es: Any?, _ subst: Any?) -> Any
 }
 
 /// The one root argument `j` of every edge of `es` resolves to (ignoring edges that pass `pn` itself), else nil.
-func xaAirWproofAliasRoot(_ es: Any?, _ j: Any?, _ pn: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofAliasRoot(_ es: Any?, _ j: Any?, _ pn: Any?, _ subst: Any?, _ acc: Any?) -> Any? {
     if es == nil {
         return acc
     } else {
@@ -1829,7 +1829,7 @@ func xaAirWproofAliasRoot(_ es: Any?, _ j: Any?, _ pn: Any?, _ subst: Any?, _ ac
 }
 
 /// Twins (callee names) that retargeted sites of the bodies `ks` (`sm`: body -> retarget map) enter, added to `acc`.
-func xaAirWproofTargets(_ ks: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofTargets(_ ks: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -1839,7 +1839,7 @@ func xaAirWproofTargets(_ ks: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Twin targets of the retarget map `m` (keys `ks`), added to `acc`.
-func xaAirWproofMapTargets(_ ks: Any?, _ m: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofMapTargets(_ ks: Any?, _ m: Any?, _ acc: Any?) -> Any? {
     if ks == nil {
         return acc
     } else {
@@ -1848,7 +1848,7 @@ func xaAirWproofMapTargets(_ ks: Any?, _ m: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Least set of live twins: those a checked body enters, then those a live twin's body enters, until stable.
-func xaAirWproofLive(_ baseKs: Any?, _ sm: Any?, _ live: Any?) -> Any? {
+private func xaAirWproofLive(_ baseKs: Any?, _ sm: Any?, _ live: Any?) -> Any? {
     let nl = xaAirWproofTargets(xaObjWasmBs(mapKeys(live), nil), sm, xaAirWproofTargets(baseKs, sm, [:]))
     if Int64(nl.count) == Int64(live.count) {
         return live
@@ -1858,7 +1858,7 @@ func xaAirWproofLive(_ baseKs: Any?, _ sm: Any?, _ live: Any?) -> Any? {
 }
 
 /// Output function list (the live twins after every original function) and certificate table over `fns`.
-func xaAirWproofAssemble(_ fns: Any?, _ tw: Any?, _ sm: Any?, _ live: Any?, _ accf: Any?, _ tbl: Any?) -> Any? {
+private func xaAirWproofAssemble(_ fns: Any?, _ tw: Any?, _ sm: Any?, _ live: Any?, _ accf: Any?, _ tbl: Any?) -> Any? {
     if fns == nil {
         return (xaAppendFast(reverse(accf), xaAirWproofTwinsOf(reverse(accf), tw, live, nil)), tbl)
     } else {
@@ -1902,7 +1902,7 @@ func xaAirWproofAssemble(_ fns: Any?, _ tw: Any?, _ sm: Any?, _ live: Any?, _ ac
 
 /// Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
 /// in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
-func xaAirWproofW3Cands(_ sl: Any?, _ fm: Any?, _ tw: Any?, _ em: Any?, _ nm: Any?) -> Any? {
+private func xaAirWproofW3Cands(_ sl: Any?, _ fm: Any?, _ tw: Any?, _ em: Any?, _ nm: Any?) -> Any? {
     if sl == nil {
         return em
     } else {
@@ -1922,7 +1922,7 @@ func xaAirWproofW3Cands(_ sl: Any?, _ fm: Any?, _ tw: Any?, _ em: Any?, _ nm: An
 /// Fold the sites `ss` of one twin body (entry facts `gefs`, parameters `cps`, analysis record `fi`) into the W3
 /// candidate map `em`; W3 counts only at a site the entry reaches kill-free, and `shape` facts are matched against the
 /// callee's needs (`nm`).
-func xaAirWproofW3CandSites(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cps: Any?, _ fi: Any?, _ em: Any?, _ nm: Any?) -> Any? {
+private func xaAirWproofW3CandSites(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cps: Any?, _ fi: Any?, _ em: Any?, _ nm: Any?) -> Any? {
     if ss == nil {
         return em
     } else {
@@ -1955,7 +1955,7 @@ func xaAirWproofW3CandSites(_ ss: Any?, _ tw: Any?, _ gefs: Any?, _ cps: Any?, _
 
 /// Live twins of the bases among `fns`, in module order (appended after every original function, so lifted-lambda
 /// numbering and `-g` names of the original functions do not move).
-func xaAirWproofTwinsOf(_ fns: Any?, _ tw: Any?, _ live: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofTwinsOf(_ fns: Any?, _ tw: Any?, _ live: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return reverse(acc)
     } else if (xaSbHasP(xaAirWproofTwinName(xaAirFnName(fns.0)), live)) != nil {
@@ -1967,7 +1967,7 @@ func xaAirWproofTwinsOf(_ fns: Any?, _ tw: Any?, _ live: Any?, _ acc: Any?) -> A
 
 /// Site lists `(caller . sites-with-facts)` of every function of `fns` (module function names `names`, callee `shape`
 /// needs `nm`).
-func xaAirWproofSiteLists(_ fns: Any?, _ names: Any?, _ nm: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofSiteLists(_ fns: Any?, _ names: Any?, _ nm: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return reverse(acc)
     } else {
@@ -1981,7 +1981,7 @@ func xaAirWproofSiteLists(_ fns: Any?, _ names: Any?, _ nm: Any?, _ acc: Any?) -
 }
 
 /// Mark an optimized AIR-H function final (`h-final`), so the per-function pipeline lowers exactly the certified text.
-func xaAirWproofMarkFinal(_ fn: Any?) -> Any? {
+private func xaAirWproofMarkFinal(_ fn: Any?) -> Any? {
     if (xaAirVHasAttrP(xaAirFnAttrs(fn), "h-final")) != nil {
         return fn
     } else {
@@ -2092,7 +2092,7 @@ func xaAirWproofCertifyFnsOpt(_ fns: Any?, _ dataKinds: Any?) -> Any? {
 }
 
 /// True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
-func xaAirWproofClaimP(_ f: Any?) -> Any? {
+private func xaAirWproofClaimP(_ f: Any?) -> Any? {
     return (pairp(f) &&
         ({
             let h = String(f.0)
@@ -2101,7 +2101,7 @@ func xaAirWproofClaimP(_ f: Any?) -> Any? {
 }
 
 /// True when some parameter of `ps` carries a claim fact.
-func xaAirWproofParamsClaimP(_ ps: Any?) -> Any? {
+private func xaAirWproofParamsClaimP(_ ps: Any?) -> Any? {
     if ps == nil {
         return nil
     } else if xaAirWproofFactsClaimP(xaAirVParamFacts(ps.0)) != nil {
@@ -2123,7 +2123,7 @@ func xaAirWproofFactsClaimP(_ fs: Any?) -> Any? {
 }
 
 /// Fact list `fs` without claim facts.
-func xaAirWproofStripFacts(_ fs: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofStripFacts(_ fs: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
     } else if xaAirWproofClaimP(fs.0) != nil {
@@ -2135,7 +2135,7 @@ func xaAirWproofStripFacts(_ fs: Any?, _ acc: Any?) -> Any? {
 
 /// Parameters `ps` (index `i` on) without claim facts, each `(I . canon)` of `efs` at its index added as a
 /// `("cert" FACT)` wrapper named through the parameter list `all`.
-func xaAirWproofReparam(_ ps: Any?, _ i: Any?, _ efs: Any?, _ all: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofReparam(_ ps: Any?, _ i: Any?, _ efs: Any?, _ all: Any?, _ acc: Any?) -> Any? {
     if ps == nil {
         return reverse(acc)
     } else {
@@ -2153,7 +2153,7 @@ func xaAirWproofReparam(_ ps: Any?, _ i: Any?, _ efs: Any?, _ all: Any?, _ acc: 
 }
 
 /// Fact list `fs` plus the `cert` wrapper of every entry fact of `efs` on parameter index `i`.
-func xaAirWproofCertFacts(_ efs: Any?, _ i: Any?, _ all: Any?, _ fs: Any?) -> Any? {
+private func xaAirWproofCertFacts(_ efs: Any?, _ i: Any?, _ all: Any?, _ fs: Any?) -> Any? {
     if efs == nil {
         return fs
     } else if efs.0.0 == i {
@@ -2169,7 +2169,7 @@ func xaAirWproofCertFacts(_ efs: Any?, _ i: Any?, _ all: Any?, _ fs: Any?) -> An
 }
 
 /// Attribute list `attrs` without the internal `h-final` marker.
-func xaAirWproofDropFinal(_ attrs: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofDropFinal(_ attrs: Any?, _ acc: Any?) -> Any? {
     if attrs == nil {
         return reverse(acc)
     } else if String(attrs.0) == "h-final" {
@@ -2181,7 +2181,7 @@ func xaAirWproofDropFinal(_ attrs: Any?, _ acc: Any?) -> Any? {
 
 /// `fn` with parameter claims removed (and `efs` seeded as `cert` facts on the function and block-0 parameters) and
 /// without `h-final`; `fn` itself when nothing changes.
-func xaAirWproofReshape(_ fn: Any?, _ efs: Any?) -> Any? {
+private func xaAirWproofReshape(_ fn: Any?, _ efs: Any?) -> Any? {
     let attrs = xaAirFnAttrs(fn)
     let hf = xaAirVHasAttrP(attrs, "h-final")
     let blocks = xaAirFnBlocks(fn)
@@ -2245,7 +2245,7 @@ func xaAirWproofStripRaw(_ blks: Any?) -> Any? {
 }
 
 /// True when a raw block of `blks` has a parameter or an instruction with a claim fact.
-func xaAirWproofRawClaimP(_ blks: Any?) -> Any? {
+private func xaAirWproofRawClaimP(_ blks: Any?) -> Any? {
     if blks == nil {
         return nil
     } else if ((xaAirWproofParamsClaimP(nth(1, blks.0))) != nil ||
@@ -2257,7 +2257,7 @@ func xaAirWproofRawClaimP(_ blks: Any?) -> Any? {
 }
 
 /// True when an instruction of the list `xs` carries a claim fact.
-func xaAirWproofInstsClaimP(_ xs: Any?) -> Any? {
+private func xaAirWproofInstsClaimP(_ xs: Any?) -> Any? {
     if !pairp(xs) {
         return nil
     } else if xaAirWproofFactsClaimP(xaAirInstFacts(xs.0)) != nil {
@@ -2268,7 +2268,7 @@ func xaAirWproofInstsClaimP(_ xs: Any?) -> Any? {
 }
 
 /// Instruction list `xs` with claim facts removed from every instruction.
-func xaAirWproofStripInsts(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofStripInsts(_ xs: Any?, _ acc: Any?) -> Any? {
     if !pairp(xs) {
         return reverse(acc)
     } else {
@@ -2294,7 +2294,7 @@ func xaAirWproofStripInsts(_ xs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Strip loop of xa-air-wproof-strip-raw.
-func xaAirWproofStripRawLoop(_ blks: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofStripRawLoop(_ blks: Any?, _ acc: Any?) -> Any? {
     if blks == nil {
         return reverse(acc)
     } else {
@@ -2313,12 +2313,12 @@ func xaAirWproofStripRawLoop(_ blks: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Copy of vector `v` with slot `i` replaced by `x`.
-func xaAirWproofVecWith(_ v: Any?, _ i: Any?, _ x: Any?) -> Any? {
+private func xaAirWproofVecWith(_ v: Any?, _ i: Any?, _ x: Any?) -> Any? {
     return xaAirListToVec(xaAirWproofVecWithLoop(v, Int64(v.count) - 1, i, x, nil))
 }
 
 /// Slots `0..k` of `v` as a list, slot `i` replaced by `x`.
-func xaAirWproofVecWithLoop(_ v: Any?, _ k: Any?, _ i: Any?, _ x: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofVecWithLoop(_ v: Any?, _ k: Any?, _ i: Any?, _ x: Any?, _ acc: Any?) -> Any? {
     if k < 0 {
         return acc
     } else {
@@ -2327,13 +2327,13 @@ func xaAirWproofVecWithLoop(_ v: Any?, _ k: Any?, _ i: Any?, _ x: Any?, _ acc: A
 }
 
 /// True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
-func xaAirWproofRefsCertP(_ fn: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
+private func xaAirWproofRefsCertP(_ fn: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     return xaAirWproofRefsBlks(blocks, 0, Int64(blocks.count), tbl, bases)
 }
 
 /// Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
-func xaAirWproofRefsBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
+private func xaAirWproofRefsBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
     if b >= nb {
         return nil
     } else {
@@ -2348,7 +2348,7 @@ func xaAirWproofRefsBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ tbl: Any?, _ b
 }
 
 /// Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
-func xaAirWproofRefsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
+private func xaAirWproofRefsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
     if i >= n {
         return nil
     } else {
@@ -2367,7 +2367,7 @@ func xaAirWproofRefsInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ tbl: Any?, _ ba
 
 /// True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
 /// function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
-func xaAirWproofCertCalleeP(_ cn: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
+private func xaAirWproofCertCalleeP(_ cn: Any?, _ tbl: Any?, _ bases: Any?) -> Any? {
     if (!stringp(cn) ||
         (bases == nil &&
             !(Int64(cn.count) >= 8 && charCodeAt(cn, 0) == 95 && (stringEqAt(cn, 0, "__air_u_")) != nil))) {
@@ -2429,7 +2429,7 @@ func xaAirWproofRetargetFn(_ fn: Any?, _ sm: Any?) -> Any? {
 }
 
 /// Retargeted copies of blocks `b..nb-1`.
-func xaAirWproofRtBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fname: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofRtBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fname: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return reverse(acc)
     } else {
@@ -2471,7 +2471,7 @@ func xaAirWproofRtBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fname: Any?, _ s
 }
 
 /// Retargeted copies of instructions `i..n-1` of block `b`.
-func xaAirWproofRtInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ fname: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofRtInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ fname: Any?, _ sm: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return reverse(acc)
     } else {
@@ -2504,17 +2504,17 @@ func xaAirWproofRtInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ fname:
 }
 
 /// Call operands `args` with the callee replaced by the twin of site entry `se`.
-func xaAirWproofRtArgs(_ args: Any?, _ se: Any?) -> Any? {
+private func xaAirWproofRtArgs(_ args: Any?, _ se: Any?) -> Any? {
     return ([xaAirVOpTag(args.0), se.0], args.1)
 }
 
 /// The `("wproof" (ID ("ops" V ...) ("wit" (I KIND FACT) ...)))` attribute of a retargeted site.
-func xaAirWproofClause(_ fname: Any?, _ key: Any?, _ args: Any?, _ se: Any?) -> Any? {
+private func xaAirWproofClause(_ fname: Any?, _ key: Any?, _ args: Any?, _ se: Any?) -> Any? {
     return ["wproof", [fname + "@" + key, ("ops", xaAirWproofOpNames(args.1, nil)), ("wit", nth(1, se))]]
 }
 
 /// SSA names of the `var` operands of `args` (nil for any other operand).
-func xaAirWproofOpNames(_ args: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofOpNames(_ args: Any?, _ acc: Any?) -> Any? {
     if args == nil {
         return reverse(acc)
     } else {
@@ -2523,7 +2523,7 @@ func xaAirWproofOpNames(_ args: Any?, _ acc: Any?) -> Any? {
 }
 
 /// `(C name)` peer terms of a named `len-lin` fact as a Pillar C term list over parameter names, starting from `ts`.
-func xaAirWproofSeedTerms(_ xs: Any?, _ ts: Any?) -> Any? {
+private func xaAirWproofSeedTerms(_ xs: Any?, _ ts: Any?) -> Any? {
     if ts == "bad" {
         return "bad"
     } else if xs == nil {
@@ -2593,7 +2593,7 @@ func xaAirWproofLinAddOff(_ op: Any?, _ ins: Any?, _ subst: Any?, _ valtbl: Any?
 }
 
 /// Record `d < len(p)` for each `len(p) >= len(s) + c` (`c >= k`) of every `s` of `bs`.
-func xaAirWproofOffUb(_ d: Any?, _ k: Any?, _ bs: Any?, _ ml: Any?) -> Any? {
+private func xaAirWproofOffUb(_ d: Any?, _ k: Any?, _ bs: Any?, _ ml: Any?) -> Any? {
     if bs == nil {
         return ml
     } else {
@@ -2602,7 +2602,7 @@ func xaAirWproofOffUb(_ d: Any?, _ k: Any?, _ bs: Any?, _ ml: Any?) -> Any? {
 }
 
 /// Record `d < len(p)` for each `(p . c)` of `ents` with `c >= k`.
-func xaAirWproofOffUbOne(_ d: Any?, _ k: Any?, _ ents: Any?, _ ml: Any?) -> Any? {
+private func xaAirWproofOffUbOne(_ d: Any?, _ k: Any?, _ ents: Any?, _ ml: Any?) -> Any? {
     if ents == nil {
         return ml
     } else if ents.0.1 >= k {
@@ -2613,13 +2613,13 @@ func xaAirWproofOffUbOne(_ d: Any?, _ k: Any?, _ ents: Any?, _ ml: Any?) -> Any?
 }
 
 /// Vector-family header subtags (plain vector and the packed families), whose count word sits at +3.
-func xaAirWproofVecSubtagP(_ k: Any?) -> Any? {
+private func xaAirWproofVecSubtagP(_ k: Any?) -> Any? {
     return (numberp(k) && (k == 104 || k == 56 || k == 88 || k == 136 || k == 184 || k == 248))
 }
 
 /// Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`.
 // !unique: acc: !map, -> !map
-func xaAirWproofLPdefs(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
+private func xaAirWproofLPdefs(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if b >= nb {
         return acc
     } else {
@@ -2634,7 +2634,7 @@ func xaAirWproofLPdefs(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: [AnyHashabl
 
 /// Definitions of the parameters `ps` (position `j` on) of block `b`.
 // !unique: acc: !map, -> !map
-func xaAirWproofLPdefPs(_ ps: Any?, _ b: Any?, _ j: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
+private func xaAirWproofLPdefPs(_ ps: Any?, _ b: Any?, _ j: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if ps == nil {
         return acc
     } else {
@@ -2665,7 +2665,7 @@ func xaAirWproofLEdges(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: [AnyHashabl
 
 /// Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`.
 // !unique: acc: !map, -> !map
-func xaAirWproofLEdgeOps(_ ops: Any?, _ b: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
+private func xaAirWproofLEdgeOps(_ ops: Any?, _ b: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if ops == nil {
         return acc
     } else {
@@ -2682,7 +2682,7 @@ func xaAirWproofLEdgeOps(_ ops: Any?, _ b: Any?, _ acc: [AnyHashable: Any]) -> [
 }
 
 /// AIR-L analysis record: as xa-air-wproof-h-info, with slot 4 holding `(pdefs . edges)` instead of a length map.
-func xaAirWproofLInfo(_ fn: Any?) -> Any? {
+private func xaAirWproofLInfo(_ fn: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     let nb = Int64(blocks.count)
     let cr = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
@@ -2718,7 +2718,7 @@ func xaAirWproofLInfo(_ fn: Any?) -> Any? {
 }
 
 /// Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
-func xaAirWproofFiAt(_ fi: Any?, _ b: Any?) -> Any? {
+private func xaAirWproofFiAt(_ fi: Any?, _ b: Any?) -> Any? {
     return [
         fi[0],
         fi[1],
@@ -2736,7 +2736,7 @@ func xaAirWproofFiAt(_ fi: Any?, _ b: Any?) -> Any? {
 }
 
 /// Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
-func xaAirWproofFiWs(_ fi: Any?, _ ws: Any?) -> Any? {
+private func xaAirWproofFiWs(_ fi: Any?, _ ws: Any?) -> Any? {
     return [
         fi[0],
         fi[1],
@@ -2755,7 +2755,7 @@ func xaAirWproofFiWs(_ fi: Any?, _ ws: Any?) -> Any? {
 
 /// True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
 /// through the true edge of `l.eq (l.and W 7) 0` where `W` is `v`'s value word (or an `l.or` of it with another word).
-func xaAirWproofLTag0P(_ fi: Any?, _ v: Any?, _ b: Any?, _ steps: Any?) -> Any? {
+private func xaAirWproofLTag0P(_ fi: Any?, _ v: Any?, _ b: Any?, _ steps: Any?) -> Any? {
     if (!numberp(b) || b < 0 || steps <= 0) {
         return nil
     } else {
@@ -2776,7 +2776,7 @@ func xaAirWproofLTag0P(_ fi: Any?, _ v: Any?, _ b: Any?, _ steps: Any?) -> Any? 
 }
 
 /// True when the edge `p -> b` is the true edge of a fixnum tag test of `v`'s value word.
-func xaAirWproofLTag0EdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ v: Any?) -> Any? {
+private func xaAirWproofLTag0EdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ v: Any?) -> Any? {
     let term = xaAirBlkTerm(fi[1][Int(p)])
     let targs = (term == nil ? nil : xaAirTermArgs(term))
     let tr = ((term != nil && String(xaAirTermOp(term)) == "br") ? xaAirWproofEdgeTruth(targs, xaAirBlkName(fi[1][Int(b)])) : nil)
@@ -2814,7 +2814,7 @@ func xaAirWproofLTag0EdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ v: Any?) -> Any? 
 }
 
 /// True when one of the operands `ops` is the value word of root `vr`.
-func xaAirWproofLBitsOfP(_ fi: Any?, _ ops: Any?, _ vr: Any?) -> Any? {
+private func xaAirWproofLBitsOfP(_ fi: Any?, _ ops: Any?, _ vr: Any?) -> Any? {
     if ops == nil {
         return nil
     } else if ({
@@ -2830,7 +2830,7 @@ func xaAirWproofLBitsOfP(_ fi: Any?, _ ops: Any?, _ vr: Any?) -> Any? {
 }
 
 /// Defining instruction of the root of AIR-L operand `op`, or nil (parameters, immediates).
-func xaAirWproofLDef(_ fi: Any?, _ op: Any?) -> Any? {
+private func xaAirWproofLDef(_ fi: Any?, _ op: Any?) -> Any? {
     let r = xaAirH2lVsRoot(op, fi[3])
     if r == nil {
         return nil
@@ -2840,7 +2840,7 @@ func xaAirWproofLDef(_ fi: Any?, _ op: Any?) -> Any? {
 }
 
 /// Call target of `call.rt` instruction `ins`, else nil.
-func xaAirWproofRtName(_ ins: Any?) -> Any? {
+private func xaAirWproofRtName(_ ins: Any?) -> Any? {
     let args = (ins == nil ? nil : xaAirInstArgs(ins))
     if (ins != nil &&
         String(xaAirInstOp(ins)) == "call.rt" &&
@@ -2853,12 +2853,12 @@ func xaAirWproofRtName(_ ins: Any?) -> Any? {
 }
 
 /// True for an immediate operand `(i k)` with value `k`.
-func xaAirWproofImmP(_ op: Any?, _ k: Any?) -> Any? {
+private func xaAirWproofImmP(_ op: Any?, _ k: Any?) -> Any? {
     return (xaAirVOpTag(op) == "imm-i" && numberp(xaAirVOpArg1(op)) && xaAirVOpArg1(op) == k)
 }
 
 /// Index of the block that defines root `r` of an AIR-L value, else -1.
-func xaAirWproofLDefBlk(_ fi: Any?, _ r: Any?) -> Any? {
+private func xaAirWproofLDefBlk(_ fi: Any?, _ r: Any?) -> Any? {
     let ve = xaAirVValEntry(r, fi[2])
     let vb = (pairp(ve) ? nth(3, ve) : nil)
     if numberp(vb) {
@@ -2870,7 +2870,7 @@ func xaAirWproofLDefBlk(_ fi: Any?, _ r: Any?) -> Any? {
 
 /// True when the value `x` is proven a vector-family object on entry to block `b`: some block on its dominator chain
 /// is entered only through the true edge of `l.eq (l.and (l.load X -5) 248) SUB` with a vector subtag `SUB`.
-func xaAirWproofLVecP(_ fi: Any?, _ x: Any?, _ b: Any?, _ steps: Any?) -> Any? {
+private func xaAirWproofLVecP(_ fi: Any?, _ x: Any?, _ b: Any?, _ steps: Any?) -> Any? {
     if (b < 0 || steps <= 0) {
         return nil
     } else {
@@ -2893,7 +2893,7 @@ func xaAirWproofLVecP(_ fi: Any?, _ x: Any?, _ b: Any?, _ steps: Any?) -> Any? {
 
 /// True when root `x` carries a compiler-proven vector-family kind fact (a parameter or value fact H2L and the
 /// closed-world analysis maintain; no AIR-L pass weakens it), so its count word at +3 is its length.
-func xaAirWproofLVecKindP(_ fi: Any?, _ x: Any?) -> Any? {
+private func xaAirWproofLVecKindP(_ fi: Any?, _ x: Any?) -> Any? {
     let fs = xaAirVValFacts(x, fi[2])
     return ((xaAirH2lBceMemP(["kind", "vec"], fs)) != nil ||
         (xaAirH2lBceMemP(["kind", "f64-vec"], fs)) != nil ||
@@ -2904,7 +2904,7 @@ func xaAirWproofLVecKindP(_ fi: Any?, _ x: Any?) -> Any? {
 }
 
 /// True when the edge `p -> b` is the true edge of a vector subtag test of `x`.
-func xaAirWproofLSubtagEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ x: Any?) -> Any? {
+private func xaAirWproofLSubtagEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ x: Any?) -> Any? {
     let term = xaAirBlkTerm(fi[1][Int(p)])
     let targs = (term == nil ? nil : xaAirTermArgs(term))
     let tr = ((term != nil && String(xaAirTermOp(term)) == "br") ? xaAirWproofEdgeTruth(targs, xaAirBlkName(fi[1][Int(b)])) : nil)
@@ -2939,7 +2939,7 @@ func xaAirWproofLSubtagEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ x: Any?) -> Any
 
 /// True when AIR-L value operand `op` is a fixnum by construction: a length routine result, an integer constant, an
 /// `l.fix.word`, a value H2L tagged `fix`, or a join parameter every incoming argument of which is one of those.
-func xaAirWproofLFixP(_ fi: Any?, _ op: Any?) -> Any? {
+private func xaAirWproofLFixP(_ fi: Any?, _ op: Any?) -> Any? {
     let ins = xaAirWproofLDef(fi, op)
     let r = xaAirH2lVsRoot(op, fi[3])
     if ins != nil {
@@ -2952,7 +2952,7 @@ func xaAirWproofLFixP(_ fi: Any?, _ op: Any?) -> Any? {
 }
 
 /// True when argument `j` of every incoming edge of `eds` has a fixnum-producing definition.
-func xaAirWproofLFixEdsP(_ fi: Any?, _ eds: Any?, _ j: Any?) -> Any? {
+private func xaAirWproofLFixEdsP(_ fi: Any?, _ eds: Any?, _ j: Any?) -> Any? {
     if eds == nil {
         return true
     } else if ({
@@ -2970,7 +2970,7 @@ func xaAirWproofLFixEdsP(_ fi: Any?, _ eds: Any?, _ j: Any?) -> Any? {
 }
 
 /// True when AIR-L instruction `ins` always defines a fixnum (see xa-air-wproof-l-fix-p).
-func xaAirWproofLFixDefP(_ ins: Any?) -> Any? {
+private func xaAirWproofLFixDefP(_ ins: Any?) -> Any? {
     let o = String(xaAirInstOp(ins))
     let cn = xaAirWproofRtName(ins)
     return (o == "l.fix.word" ||
@@ -2981,13 +2981,13 @@ func xaAirWproofLFixDefP(_ ins: Any?) -> Any? {
 
 /// True when block `b` (where the result of the checked `l.{add,sub,mul}.ovf` instruction `ovf` is used) is dominated
 /// by that operation's no-overflow (false) flag edge: some block on `b`'s dominator chain is entered only through it.
-func xaAirWproofLNoovfP(_ fi: Any?, _ ovf: Any?, _ b: Any?) -> Any? {
+private func xaAirWproofLNoovfP(_ fi: Any?, _ ovf: Any?, _ b: Any?) -> Any? {
     let fl = nth(1, xaAirInstDsts(ovf))
     return (pairp(fl) && (xaAirWproofLNoovfAt(fi, fl.0, b, 64)) != nil)
 }
 
 /// Dominator walk of xa-air-wproof-l-noovf-p for flag name `flag` from block `b`.
-func xaAirWproofLNoovfAt(_ fi: Any?, _ flag: Any?, _ b: Any?, _ steps: Any?) -> Any? {
+private func xaAirWproofLNoovfAt(_ fi: Any?, _ flag: Any?, _ b: Any?, _ steps: Any?) -> Any? {
     if (!numberp(b) || b < 0 || steps <= 0) {
         return nil
     } else {
@@ -3008,7 +3008,7 @@ func xaAirWproofLNoovfAt(_ fi: Any?, _ flag: Any?, _ b: Any?, _ steps: Any?) -> 
 }
 
 /// True when the edge `p -> b` is the false edge of a `br` on the variable `flag`.
-func xaAirWproofLFalseEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ flag: Any?) -> Any? {
+private func xaAirWproofLFalseEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ flag: Any?) -> Any? {
     let term = xaAirBlkTerm(fi[1][Int(p)])
     let targs = (term == nil ? nil : xaAirTermArgs(term))
     return (term != nil &&
@@ -3019,7 +3019,7 @@ func xaAirWproofLFalseEdgeP(_ fi: Any?, _ p: Any?, _ b: Any?, _ flag: Any?) -> A
 }
 
 /// Linear sum `ea + s*eb` of two normal forms (`s` = 1 or -1), nil past the Pillar C bound.
-func xaAirWproofNfAdd(_ ea: Any?, _ eb: Any?, _ s: Any?) -> Any? {
+private func xaAirWproofNfAdd(_ ea: Any?, _ eb: Any?, _ s: Any?) -> Any? {
     if (ea == nil || eb == nil) {
         return nil
     } else if s == 1 {
@@ -3030,7 +3030,7 @@ func xaAirWproofNfAdd(_ ea: Any?, _ eb: Any?, _ s: Any?) -> Any? {
 }
 
 /// Normal form `k * e`, nil past the bound.
-func xaAirWproofNfScale(_ e: Any?, _ k: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofNfScale(_ e: Any?, _ k: Any?, _ acc: Any?) -> Any? {
     if e == nil {
         return nil
     } else {
@@ -3039,7 +3039,7 @@ func xaAirWproofNfScale(_ e: Any?, _ k: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Scale loop of xa-air-wproof-nf-scale over terms `ts`.
-func xaAirWproofNfScaleTs(_ ts: Any?, _ k: Any?, _ c0: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofNfScaleTs(_ ts: Any?, _ k: Any?, _ c0: Any?, _ acc: Any?) -> Any? {
     if !(xaAirLinOkP(c0) != nil) {
         return nil
     } else if ts == nil {
@@ -3053,7 +3053,7 @@ func xaAirWproofNfScaleTs(_ ts: Any?, _ k: Any?, _ c0: Any?, _ acc: Any?) -> Any
 
 /// Exact normal form of the AIR-L `val` operand `op` (a fixnum value over length roots), or nil; `fuel` bounds the
 /// definition chain (joins evaluate every incoming argument and must agree).
-func xaAirWproofLEval(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
+private func xaAirWproofLEval(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
     let r = xaAirH2lVsRoot(op, fi[3])
     let ins = ((r == nil || fuel <= 0) ? nil : xaAirH2lVsDefInst(r, fi[2], fi[1]))
     let o = (ins == nil ? "" : String(xaAirInstOp(ins)))
@@ -3101,17 +3101,17 @@ func xaAirWproofLEval(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
 }
 
 /// Sub-evaluation step of xa-air-wproof-l-eval with one unit of fuel spent (keeps the walk tail-call shaped).
-func xaAirWproofLEv(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
+private func xaAirWproofLEv(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
     return xaAirWproofLEval(fi, op, fuel - 1)
 }
 
 /// Sub-evaluation step of xa-air-wproof-l-ieval with one unit of fuel spent.
-func xaAirWproofLIev(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
+private func xaAirWproofLIev(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
     return xaAirWproofLIeval(fi, op, fuel - 1)
 }
 
 /// Normal form of a multiplication by an integer constant (either operand order), or nil.
-func xaAirWproofLEvalMul(_ fi: Any?, _ a: Any?, _ b: Any?, _ fuel: Any?) -> Any? {
+private func xaAirWproofLEvalMul(_ fi: Any?, _ a: Any?, _ b: Any?, _ fuel: Any?) -> Any? {
     let ea = xaAirWproofLEval(fi, a, fuel - 1)
     let eb = xaAirWproofLEval(fi, b, fuel - 1)
     if (ea == nil || eb == nil) {
@@ -3126,7 +3126,7 @@ func xaAirWproofLEvalMul(_ fi: Any?, _ a: Any?, _ b: Any?, _ fuel: Any?) -> Any?
 }
 
 /// Normal form of block parameter `r`: every incoming edge's argument at its position evaluates to one equal form.
-func xaAirWproofLEvalParam(_ fi: Any?, _ r: Any?, _ fuel: Any?) -> Any? {
+private func xaAirWproofLEvalParam(_ fi: Any?, _ r: Any?, _ fuel: Any?) -> Any? {
     let pd = xaSbGetVal(r, fi[4].0)
     let eds = (pd == nil ? nil : xaSbGetVal(xaAirBlkName(fi[1][Int(pd.0)]), fi[4].1))
     if (eds == nil || pd.0 == 0) {
@@ -3137,7 +3137,7 @@ func xaAirWproofLEvalParam(_ fi: Any?, _ r: Any?, _ fuel: Any?) -> Any? {
 }
 
 /// Common normal form of argument `j` over incoming edges `eds`, or nil when one differs or does not evaluate.
-func xaAirWproofLEvalEds(_ fi: Any?, _ eds: Any?, _ j: Any?, _ fuel: Any?, _ acc: Any?, _ first: Any?) -> Any? {
+private func xaAirWproofLEvalEds(_ fi: Any?, _ eds: Any?, _ j: Any?, _ fuel: Any?, _ acc: Any?, _ first: Any?) -> Any? {
     if eds == nil {
         return acc
     } else {
@@ -3161,7 +3161,7 @@ func xaAirWproofLEvalEds(_ fi: Any?, _ eds: Any?, _ j: Any?, _ fuel: Any?, _ acc
 /// `(scale . form)` of the raw AIR-L `i64` operand `op`, whose value is `scale * form` (scale 8 for fixnum value words,
 /// 1 for raw counts), or nil. A checked `*.ovf` result counts only where its no-overflow edge dominates the context
 /// block (slot 8), and `l.shl 3` only over a small form that cannot wrap.
-func xaAirWproofLIeval(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
+private func xaAirWproofLIeval(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
     let ins = (fuel <= 0 ? nil : xaAirWproofLDef(fi, op))
     let o = (ins == nil ? "" : String(xaAirInstOp(ins)))
     let args = (ins == nil ? nil : xaAirInstArgs(ins))
@@ -3215,7 +3215,7 @@ func xaAirWproofLIeval(_ fi: Any?, _ op: Any?, _ fuel: Any?) -> Any? {
 
 /// `(scale . form)` of an AIR-L integer add or subtract: both operands at one scale, or an immediate (either order for
 /// an add) divisible by the scale; a wrapping `l.add` only over small length forms (no `i64` wrap is possible).
-func xaAirWproofLIevalAdd(_ fi: Any?, _ o: Any?, _ args0: Any?, _ fuel: Any?) -> Any? {
+private func xaAirWproofLIevalAdd(_ fi: Any?, _ o: Any?, _ args0: Any?, _ fuel: Any?) -> Any? {
     let args = ((!(o == "l.sub.ovf") && xaAirVOpTag(nth(0, args0)) == "imm-i") ? [nth(1, args0), nth(0, args0)] : args0)
     let ea = xaAirWproofLIeval(fi, nth(0, args), fuel - 1)
     let b = nth(1, args)
@@ -3246,7 +3246,7 @@ func xaAirWproofLIevalAdd(_ fi: Any?, _ o: Any?, _ args0: Any?, _ fuel: Any?) ->
 
 /// `(scale . form)` of a checked AIR-L multiply by an immediate (either order): `m * scale * form`, at scale 8 when that
 /// factor is a multiple of 8, else at scale 1.
-func xaAirWproofLIevalMul(_ fi: Any?, _ args: Any?, _ fuel: Any?) -> Any? {
+private func xaAirWproofLIevalMul(_ fi: Any?, _ args: Any?, _ fuel: Any?) -> Any? {
     let a = nth(0, args)
     let b = nth(1, args)
     let immA = xaAirVOpTag(a) == "imm-i"
@@ -3282,12 +3282,12 @@ func xaAirWproofLIevalMul(_ fi: Any?, _ args: Any?, _ fuel: Any?) -> Any? {
 
 /// True for a normal form whose raw `i64` sum of two or `l.shl 3` scaling cannot wrap: at most 4 terms, coefficient
 /// magnitudes summing to at most 1024, and a Pillar C bounded constant (lengths stay below 2^48, value below 2^59).
-func xaAirWproofSmallNfP(_ e: Any?) -> Any? {
+private func xaAirWproofSmallNfP(_ e: Any?) -> Any? {
     return (xaListLen(e.1) <= 4 && xaAirLinOkP(e.0) != nil && xaAirWproofSmallTsP(e.1, 0) <= 1024)
 }
 
 /// Sum of the coefficient magnitudes of `ts` (from `acc`).
-func xaAirWproofSmallTsP(_ ts: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofSmallTsP(_ ts: Any?, _ acc: Any?) -> Any? {
     if ts == nil {
         return acc
     } else {
@@ -3296,7 +3296,7 @@ func xaAirWproofSmallTsP(_ ts: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Relations the AIR-L condition `c-op` having value `truth` establishes (the H2L lowering patterns of `h.num.eq`).
-func xaAirWproofLCondRels(_ fi: Any?, _ cOp: Any?, _ truth: Any?) -> Any? {
+private func xaAirWproofLCondRels(_ fi: Any?, _ cOp: Any?, _ truth: Any?) -> Any? {
     let ins = xaAirWproofLDef(fi, cOp)
     let r = (ins == nil ? xaAirH2lVsRoot(cOp, fi[3]) : nil)
     if (ins == nil && stringp(r)) {
@@ -3307,7 +3307,7 @@ func xaAirWproofLCondRels(_ fi: Any?, _ cOp: Any?, _ truth: Any?) -> Any? {
 }
 
 /// Relations of a `b1` join parameter `r`: those every incoming argument establishes with value `truth`.
-func xaAirWproofLJoinRels(_ fi: Any?, _ r: Any?, _ truth: Any?) -> Any? {
+private func xaAirWproofLJoinRels(_ fi: Any?, _ r: Any?, _ truth: Any?) -> Any? {
     let pd = xaSbGetVal(r, fi[4].0)
     let eds = (pd == nil ? nil : xaSbGetVal(xaAirBlkName(fi[1][Int(pd.0)]), fi[4].1))
     if eds == nil {
@@ -3318,7 +3318,7 @@ func xaAirWproofLJoinRels(_ fi: Any?, _ r: Any?, _ truth: Any?) -> Any? {
 }
 
 /// Intersection over incoming edges `eds` of the relations their argument `j` establishes.
-func xaAirWproofLJoinEds(_ fi: Any?, _ eds: Any?, _ j: Any?, _ truth: Any?, _ acc: Any?, _ first: Any?) -> Any? {
+private func xaAirWproofLJoinEds(_ fi: Any?, _ eds: Any?, _ j: Any?, _ truth: Any?, _ acc: Any?, _ first: Any?) -> Any? {
     if eds == nil {
         return acc
     } else {
@@ -3340,7 +3340,7 @@ func xaAirWproofLJoinEds(_ fi: Any?, _ eds: Any?, _ j: Any?, _ truth: Any?, _ ac
 }
 
 /// Relations of one AIR-L comparison instruction `ins` with value `truth`.
-func xaAirWproofLCmpRels(_ fi0: Any?, _ ins: Any?, _ truth: Any?) -> Any? {
+private func xaAirWproofLCmpRels(_ fi0: Any?, _ ins: Any?, _ truth: Any?) -> Any? {
     let fi = (ins == nil ? fi0 : xaAirWproofFiAt(fi0, xaAirWproofLDefBlk(fi0, xaAirInstDsts(ins).0.0)))
     let o = (ins == nil ? "" : String(xaAirInstOp(ins)))
     let args = (ins == nil ? nil : xaAirInstArgs(ins))
@@ -3383,7 +3383,7 @@ func xaAirWproofLCmpRels(_ fi0: Any?, _ ins: Any?, _ truth: Any?) -> Any? {
 }
 
 /// `(list ea - eb)` when both forms exist and the difference has a length term, else nil.
-func xaAirWproofLDiffRel(_ ea: Any?, _ eb: Any?) -> Any? {
+private func xaAirWproofLDiffRel(_ ea: Any?, _ eb: Any?) -> Any? {
     let d = ((ea == nil || eb == nil) ? nil : xaAirLinSub(ea, eb, 0))
     if (pairp(d) && pairp(d.1)) {
         return [d]
@@ -3394,7 +3394,7 @@ func xaAirWproofLDiffRel(_ ea: Any?, _ eb: Any?) -> Any? {
 
 /// W1 relation of the AIR-L value `r` defined by a surviving `*-vec-make N fill` (`len(r) = eval(N)`), or by the
 /// lowered `h.vec.new` (a plain vector `l.alloc` with subtag 104 whose count word holds `k`: `len(r) = k`), else nil.
-func xaAirWproofLCtorRel(_ fi: Any?, _ r: Any?) -> Any? {
+private func xaAirWproofLCtorRel(_ fi: Any?, _ r: Any?) -> Any? {
     let ins = xaAirH2lVsDefInst(r, fi[2], fi[1])
     let cn = xaAirWproofRtName(ins)
     let args = (ins == nil ? nil : xaAirInstArgs(ins))
@@ -3430,7 +3430,7 @@ func xaAirWproofDropClause(_ attrs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Entry facts `(I . canon)` that the witness list `wits` (`(I KIND FACT)`) claims.
-func xaAirWproofWitFacts(_ wits: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofWitFacts(_ wits: Any?, _ acc: Any?) -> Any? {
     if wits == nil {
         return reverse(acc)
     } else {
@@ -3447,7 +3447,7 @@ func xaAirWproofWitFacts(_ wits: Any?, _ acc: Any?) -> Any? {
 /// call operands `args` and `wproof` clause `cl`, re-derives every claimed fact from the final AIR-L: W1/W2 relations
 /// through xa-air-wproof-site-facts (a `shape` fact by containment of its atoms), and W3 only from the entry facts of a
 /// `(wproof-body twin ...)` function whose parameters block 0 never rebinds and whose entry reaches the site kill-free.
-func xaAirWproofLSiteOkP(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ cl: Any?, _ ins: Any?) -> Any? {
+private func xaAirWproofLSiteOkP(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ cl: Any?, _ ins: Any?) -> Any? {
     let wits = ((pairp(cl) && pairp(cl.1) && pairp(nth(2, cl))) ? (nth(2, cl)).1 : nil)
     let need = xaAirWproofWitFacts(wits, nil)
     let fn = fi[0]
@@ -3466,7 +3466,7 @@ func xaAirWproofLSiteOkP(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ cl: A
 /// Checked operands, callee and attributes of one AIR-L call site `(callee-op args attrs)`: unchanged when its clause
 /// re-derives (operand names refreshed in `ops`), else demoted to the checked same-rep partner without a clause;
 /// `strict` collects an error instead of demoting. Returns `(vec args attrs err)`.
-func xaAirWproofLSite(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ attrs: Any?, _ ins: Any?, _ strict: Any?) -> Any? {
+private func xaAirWproofLSite(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ attrs: Any?, _ ins: Any?, _ strict: Any?) -> Any? {
     let cn = xaAirVCalleeName(args)
     let cl = xaAirWproofClauseOf(attrs)
     let fname = xaAirFnName(fi[0])
@@ -3496,7 +3496,7 @@ func xaAirWproofLSite(_ fi: Any?, _ b: Any?, _ i: Any?, _ args: Any?, _ attrs: A
 
 /// True when operands `args` of opcode `op` are a direct call of a worker in `ws` (the twins the gate retargeted this
 /// function to, plus every module twin for the backstop); a merely worker-named user function is never a worker.
-func xaAirWproofWorkerCallP(_ op: Any?, _ args: Any?, _ ws: Any?) -> Any? {
+private func xaAirWproofWorkerCallP(_ op: Any?, _ args: Any?, _ ws: Any?) -> Any? {
     return ((op == "call" || op == "call.u" || op == "tailcall" || op == "tailcall.u") &&
         pairp(args) &&
         xaAirVOpTag(args.0) == "imm-sym" &&
@@ -3504,7 +3504,7 @@ func xaAirWproofWorkerCallP(_ op: Any?, _ args: Any?, _ ws: Any?) -> Any? {
 }
 
 /// Worker set of function `fn`: the targets its `wproof-calls` attribute names, added to `acc`.
-func xaAirWproofFnWorkers(_ fn: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofFnWorkers(_ fn: Any?, _ acc: Any?) -> Any? {
     return xaAirWproofNamesSet(xaAirWproofCallsOf(fn), acc)
 }
 
@@ -3514,7 +3514,7 @@ func xaAirWproofCallsOf(_ fn: Any?) -> Any? {
 }
 
 /// Tail (after the key) of the first list attribute `(key ...)` of `attrs`, else nil.
-func xaAirWproofAttrTail(_ attrs: Any?, _ k: Any?) -> Any? {
+private func xaAirWproofAttrTail(_ attrs: Any?, _ k: Any?) -> Any? {
     if attrs == nil {
         return nil
     } else if (pairp(attrs.0) && String(attrs.0.0) == k) {
@@ -3525,7 +3525,7 @@ func xaAirWproofAttrTail(_ attrs: Any?, _ k: Any?) -> Any? {
 }
 
 /// Set `acc` with every string of `xs` added.
-func xaAirWproofNamesSet(_ xs: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofNamesSet(_ xs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
     } else {
@@ -3534,13 +3534,13 @@ func xaAirWproofNamesSet(_ xs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// True when some instruction or terminator of `fn` calls a worker of `ws` or carries a `wproof` clause.
-func xaAirWproofLHasSitesP(_ fn: Any?, _ ws: Any?) -> Any? {
+private func xaAirWproofLHasSitesP(_ fn: Any?, _ ws: Any?) -> Any? {
     let blocks = xaAirFnBlocks(fn)
     return xaAirWproofLHasBlks(blocks, 0, Int64(blocks.count), ws)
 }
 
 /// Scan of blocks `b..nb-1` for xa-air-wproof-l-has-sites-p.
-func xaAirWproofLHasBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ws: Any?) -> Any? {
+private func xaAirWproofLHasBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ws: Any?) -> Any? {
     if b >= nb {
         return nil
     } else {
@@ -3556,7 +3556,7 @@ func xaAirWproofLHasBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ ws: Any?) -> A
 }
 
 /// Scan of instructions `i..n-1` for xa-air-wproof-l-has-sites-p.
-func xaAirWproofLHasInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ ws: Any?) -> Any? {
+private func xaAirWproofLHasInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ ws: Any?) -> Any? {
     if i >= n {
         return nil
     } else if ({
@@ -3571,7 +3571,7 @@ func xaAirWproofLHasInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ ws: Any?) -> An
 }
 
 /// Checked copies of instructions `i..n-1` of block `b`: `(insts . errs)`.
-func xaAirWproofLInsts(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ ins: Any?, _ strict: Any?, _ acc: Any?, _ errs: Any?) -> Any? {
+private func xaAirWproofLInsts(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any?, _ ins: Any?, _ strict: Any?, _ acc: Any?, _ errs: Any?) -> Any? {
     if i >= n {
         return (reverse(acc), errs)
     } else {
@@ -3596,7 +3596,7 @@ func xaAirWproofLInsts(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ b: Any
 }
 
 /// Checked copies of blocks `b..nb-1`: `(blocks . errs)`.
-func xaAirWproofLBlks(_ fi: Any?, _ b: Any?, _ nb: Any?, _ ins: Any?, _ strict: Any?, _ acc: Any?, _ errs: Any?) -> Any? {
+private func xaAirWproofLBlks(_ fi: Any?, _ b: Any?, _ nb: Any?, _ ins: Any?, _ strict: Any?, _ acc: Any?, _ errs: Any?) -> Any? {
     if b >= nb {
         return (reverse(acc), errs)
     } else {
@@ -3631,7 +3631,7 @@ func xaAirWproofLBlks(_ fi: Any?, _ b: Any?, _ nb: Any?, _ ins: Any?, _ strict: 
 
 /// `(fn' . errs)` after re-deriving every `wproof` site of AIR-L function `fn` whose callee is in the worker set `ws`
 /// or that carries a clause (demoting, or with `strict` reporting).
-func xaAirWproofLRun(_ fn: Any?, _ strict: Any?, _ ws: Any?) -> Any? {
+private func xaAirWproofLRun(_ fn: Any?, _ strict: Any?, _ ws: Any?) -> Any? {
     if !((xaAirWproofLHasSitesP(fn, ws)) != nil) {
         return (fn, nil)
     } else {
@@ -3660,7 +3660,7 @@ func xaAirWproofLCheck(_ lfn: Any?) -> Any? {
 }
 
 /// Symbol operands of `ops` naming a worker of `ws` outside the callee position (C-U2), as errors consed onto `acc`.
-func xaAirWproofU2Ops(_ ops: Any?, _ fname: Any?, _ ws: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofU2Ops(_ ops: Any?, _ fname: Any?, _ ws: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return acc
     } else {
@@ -3675,7 +3675,7 @@ func xaAirWproofU2Ops(_ ops: Any?, _ fname: Any?, _ ws: Any?, _ acc: Any?) -> An
 }
 
 /// C-U2 errors of blocks `b..nb-1`: a worker of `ws` named by any operand other than a direct call's callee.
-func xaAirWproofU2Blks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fname: Any?, _ ws: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofU2Blks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fname: Any?, _ ws: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -3705,7 +3705,7 @@ func xaAirWproofU2Blks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ fname: Any?, _ w
 }
 
 /// C-U2 errors of instructions `i..`.
-func xaAirWproofU2Insts(_ insts: Any?, _ i: Any?, _ fname: Any?, _ ws: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofU2Insts(_ insts: Any?, _ i: Any?, _ fname: Any?, _ ws: Any?, _ acc: Any?) -> Any? {
     if i >= Int64(insts.count) {
         return acc
     } else {
@@ -3730,7 +3730,7 @@ func xaAirWproofU2Insts(_ insts: Any?, _ i: Any?, _ fname: Any?, _ ws: Any?, _ a
 /// every call of a worker (a module twin or a target the function's `wproof-calls` names) must re-derive its `wproof`
 /// clause (rejecting instead of demoting), no operand names a worker outside a direct call, and the claim facts obey
 /// xa-air-wproof-fact-errs; errors are consed onto `errs`.
-func xaAirWproofVerifyFns(_ fns: Any?, _ tm: Any?, _ errs: Any?) -> Any? {
+private func xaAirWproofVerifyFns(_ fns: Any?, _ tm: Any?, _ errs: Any?) -> Any? {
     if fns == nil {
         return errs
     } else {
@@ -3747,7 +3747,7 @@ func xaAirWproofVerifyFns(_ fns: Any?, _ tm: Any?, _ errs: Any?) -> Any? {
 }
 
 /// Map of every twin of `fns` (name -> its `wproof-body` entry facts).
-func xaAirWproofTwinMap(_ fns: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofTwinMap(_ fns: Any?, _ acc: Any?) -> Any? {
     if fns == nil {
         return acc
     } else {
@@ -3758,7 +3758,7 @@ func xaAirWproofTwinMap(_ fns: Any?, _ acc: Any?) -> Any? {
 
 /// Errors for the sites among `ops`-carrying instructions `xs` (instructions or terminators as `(op args attrs)`)
 /// whose clause facts differ from the entry list of the twin they enter (`tm`).
-func xaAirWproofXchk(_ xs: Any?, _ tm: Any?, _ fname: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofXchk(_ xs: Any?, _ tm: Any?, _ fname: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
         return acc
     } else {
@@ -3785,7 +3785,7 @@ func xaAirWproofXchk(_ xs: Any?, _ tm: Any?, _ fname: Any?, _ acc: Any?) -> Any?
 }
 
 /// `(op args attrs)` triples of every instruction and terminator of blocks `b..nb-1`.
-func xaAirWproofTriples(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofTriples(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return acc
     } else {
@@ -3818,7 +3818,7 @@ func xaAirWproofVerifyMod(_ fns: Any?, _ errs: Any?) -> Any? {
 }
 
 /// Cross-check loop of xa-air-wproof-verify-mod.
-func xaAirWproofVerifyXmod(_ fns: Any?, _ tm: Any?, _ errs: Any?) -> Any? {
+private func xaAirWproofVerifyXmod(_ fns: Any?, _ tm: Any?, _ errs: Any?) -> Any? {
     if (fns == nil || Int64(tm.count) == 0) {
         return errs
     } else {
@@ -3843,7 +3843,7 @@ func xaAirWproofVerifyXmod(_ fns: Any?, _ tm: Any?, _ errs: Any?) -> Any? {
 }
 
 /// True when a parameter of `ps` carries an internal `cert` wrapper.
-func xaAirWproofCertLeftP(_ ps: Any?) -> Any? {
+private func xaAirWproofCertLeftP(_ ps: Any?) -> Any? {
     if ps == nil {
         return nil
     } else if xaAirWproofCertInP(xaAirVParamFacts(ps.0)) != nil {
@@ -3854,7 +3854,7 @@ func xaAirWproofCertLeftP(_ ps: Any?) -> Any? {
 }
 
 /// True when the fact list `fs` holds a `cert` wrapper.
-func xaAirWproofCertInP(_ fs: Any?) -> Any? {
+private func xaAirWproofCertInP(_ fs: Any?) -> Any? {
     if fs == nil {
         return nil
     } else if (pairp(fs.0) && String(fs.0.0) == "cert") {
@@ -3866,7 +3866,7 @@ func xaAirWproofCertInP(_ fs: Any?) -> Any? {
 
 /// True when instruction `i` of `insts` cannot kill a witness whose operand chain holds the roots of `own`: a safe
 /// instruction (xa-air-wproof-safe-inst-p), or a store into a still-unescaped fresh allocation outside that chain.
-func xaAirWproofKfInstP(_ fi: Any?, _ own: Any?, _ insts: Any?, _ i: Any?) -> Any? {
+private func xaAirWproofKfInstP(_ fi: Any?, _ own: Any?, _ insts: Any?, _ i: Any?) -> Any? {
     let ins = insts[Int(i)]
     let args = xaAirInstArgs(ins)
     let b = ((String(xaAirInstOp(ins)) == "l.store" && pairp(args) && pairp(args.1)) ? xaAirH2lVsRoot(nth(1, args), fi[3]) : nil)
@@ -3883,7 +3883,7 @@ func xaAirWproofKfInstP(_ fi: Any?, _ own: Any?, _ insts: Any?, _ i: Any?) -> An
 
 /// True when instructions `k..i` of `insts` use the allocation `b` only as an `l.store` base: no tag, call, stored
 /// value, address arithmetic or other alias of it exists yet, so a store into it cannot reach a witnessed value.
-func xaAirWproofNoescP(_ fi: Any?, _ b: Any?, _ insts: Any?, _ k: Any?, _ i: Any?) -> Any? {
+private func xaAirWproofNoescP(_ fi: Any?, _ b: Any?, _ insts: Any?, _ k: Any?, _ i: Any?) -> Any? {
     let x = (k > i ? nil : insts[Int(k)])
     let `as` = (x == nil ? nil : xaAirInstArgs(x))
     let st = (x != nil && String(xaAirInstOp(x)) == "l.store" && pairp(`as`) && pairp(`as`.1))
@@ -3897,7 +3897,7 @@ func xaAirWproofNoescP(_ fi: Any?, _ b: Any?, _ insts: Any?, _ k: Any?, _ i: Any
 }
 
 /// True when an operand of `ops` (nested lists included) is a variable whose root is `b`.
-func xaAirWproofEscP(_ ops: Any?, _ b: Any?, _ subst: Any?) -> Any? {
+private func xaAirWproofEscP(_ ops: Any?, _ b: Any?, _ subst: Any?) -> Any? {
     if !pairp(ops) {
         return nil
     } else if (xaAirVOpTag(ops.0) == "var" && xaAirH2lVsRoot(ops.0, subst) == b) {
@@ -3910,7 +3910,7 @@ func xaAirWproofEscP(_ ops: Any?, _ b: Any?, _ subst: Any?) -> Any? {
 }
 
 /// True when instructions `i..n-1` of `insts` are kill-free for the chain `own`.
-func xaAirWproofKfInstsP(_ fi: Any?, _ own: Any?, _ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
+private func xaAirWproofKfInstsP(_ fi: Any?, _ own: Any?, _ insts: Any?, _ i: Any?, _ n: Any?) -> Any? {
     if i >= n {
         return true
     } else if (xaAirWproofKfInstP(fi, own, insts, i)) != nil {
@@ -4046,7 +4046,7 @@ func xaAirWproofKfP(_ fi: Any?, _ own: Any?, _ q: Any?, _ j: Any?, _ p: Any?, _ 
 /// `(positions . own)` of the witness origins in the operand chains of `ops`: the `(b . i)` of every defining
 /// non-`h.const` instruction (through refine/check substitution, operands and AIR-L join arguments), `own` the roots
 /// seen; `l.tag X 5` owns `X` without walking its construction stores. 'bad past `fuel` or for an unknown position.
-func xaAirWproofAnchors(_ fi: Any?, _ lvl: Any?, _ ops: Any?, _ fuel: Any?, _ own: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofAnchors(_ fi: Any?, _ lvl: Any?, _ ops: Any?, _ fuel: Any?, _ own: Any?, _ acc: Any?) -> Any? {
     if ops == nil {
         return (acc, own)
     } else if fuel <= 0 {
@@ -4088,14 +4088,14 @@ func xaAirWproofAnchors(_ fi: Any?, _ lvl: Any?, _ ops: Any?, _ fuel: Any?, _ ow
 }
 
 /// Incoming arguments of AIR-L join parameter `r` over every edge (none for an entry or unknown parameter).
-func xaAirWproofJoinArgs(_ fi: Any?, _ r: Any?) -> Any? {
+private func xaAirWproofJoinArgs(_ fi: Any?, _ r: Any?) -> Any? {
     let pd = xaSbGetVal(r, fi[4].0)
     let eds = ((pd == nil || pd.0 == 0) ? nil : xaSbGetVal(xaAirBlkName(fi[1][Int(pd.0)]), fi[4].1))
     return xaAirWproofNthArgs(eds, pd.1, nil)
 }
 
 /// Argument `j` of each edge `(pred . args)` of `eds`.
-func xaAirWproofNthArgs(_ eds: Any?, _ j: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofNthArgs(_ eds: Any?, _ j: Any?, _ acc: Any?) -> Any? {
     if eds == nil {
         return acc
     } else if j < xaListLen(eds.0.1) {
@@ -4106,7 +4106,7 @@ func xaAirWproofNthArgs(_ eds: Any?, _ j: Any?, _ acc: Any?) -> Any? {
 }
 
 /// `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback).
-func xaAirWproofDefPos(_ fi: Any?, _ r: Any?) -> Any? {
+private func xaAirWproofDefPos(_ fi: Any?, _ r: Any?) -> Any? {
     let ve = xaAirVValEntry(r, fi[2])
     let blocks = fi[1]
     let b = ((pairp(ve) && numberp(nth(3, ve))) ? nth(3, ve) : -1)
@@ -4143,7 +4143,7 @@ func xaAirWproofDstIdx(_ insts: Any?, _ i: Any?, _ r: Any?) -> Any? {
 }
 
 /// True when the destination list `ds` names `r`.
-func xaAirWproofDstsHaveP(_ ds: Any?, _ r: Any?) -> Any? {
+private func xaAirWproofDstsHaveP(_ ds: Any?, _ r: Any?) -> Any? {
     if ds == nil {
         return nil
     } else if (pairp(ds.0) && ds.0.0 == r) {
@@ -4161,7 +4161,7 @@ func xaAirWproofOpsKfP(_ fi: Any?, _ lvl: Any?, _ ops: Any?, _ b: Any?, _ i: Any
 }
 
 /// True when each origin `(q . j)` of `as` reaches the target kill-free.
-func xaAirWproofPossKfP(_ fi: Any?, _ own: Any?, _ `as`: Any?, _ b: Any?, _ i: Any?) -> Any? {
+private func xaAirWproofPossKfP(_ fi: Any?, _ own: Any?, _ `as`: Any?, _ b: Any?, _ i: Any?) -> Any? {
     if `as` == nil {
         return true
     } else if (xaAirWproofKfP(fi, own, `as`.0.0, `as`.0.1, b, i)) != nil {
@@ -4188,7 +4188,7 @@ func xaAirWproofAnyShapeP(_ fs: Any?) -> Any? {
 }
 
 /// Facts of `fs` without the raw `("shape" "*" ...)` site atom sets.
-func xaAirWproofCooked(_ fs: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofCooked(_ fs: Any?, _ acc: Any?) -> Any? {
     if fs == nil {
         return reverse(acc)
     } else if (xaAirWproofShapeP(fs.0.1) != nil && nth(1, fs.0.1) == "*") {
@@ -4199,12 +4199,12 @@ func xaAirWproofCooked(_ fs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Atom `"w:O:K:V"` of the word at tagged offset `o`.
-func xaAirWproofWAtom(_ o: Any?, _ k: Any?, _ v: Any?) -> Any? {
+private func xaAirWproofWAtom(_ o: Any?, _ k: Any?, _ v: Any?) -> Any? {
     return "w:" + String(o) + ":" + k + ":" + v
 }
 
 /// Struct symbol a constant operand names (`h.const (sym S)`, through `l.val.bits` on AIR-L), else nil.
-func xaAirWproofSymOf(_ fi: Any?, _ op: Any?) -> Any? {
+private func xaAirWproofSymOf(_ fi: Any?, _ op: Any?) -> Any? {
     let d = (xaAirVOpTag(op) == "var" ? xaAirWproofLDef(fi, op) : nil)
     let o = (d == nil ? "" : String(xaAirInstOp(d)))
     let a = (d == nil ? nil : xaAirInstArgs(d).0)
@@ -4218,7 +4218,7 @@ func xaAirWproofSymOf(_ fi: Any?, _ op: Any?) -> Any? {
 }
 
 /// Integer a constant operand names (an immediate or `h.const (i K)`), else nil.
-func xaAirWproofIntOf(_ fi: Any?, _ op: Any?) -> Any? {
+private func xaAirWproofIntOf(_ fi: Any?, _ op: Any?) -> Any? {
     let d = (xaAirVOpTag(op) == "var" ? xaAirWproofLDef(fi, op) : nil)
     let a = ((d != nil && String(xaAirInstOp(d)) == "h.const") ? xaAirInstArgs(d).0 : op)
     if (xaAirVOpTag(a) == "imm-i" && numberp(xaAirVOpArg1(a))) {
@@ -4247,7 +4247,7 @@ func xaAirWproofObjAtoms(_ fi: Any?, _ r: Any?) -> Any? {
 
 /// Atoms of the tagged allocation `xop` that `l.tag` defines as `r`: the `l.alloc (i SIZE) (i HDR)` in the same block
 /// and every store into it between the allocation and the tag; nil when the pointer escapes before the tag.
-func xaAirWproofAllocAtoms(_ fi: Any?, _ r: Any?, _ xop: Any?) -> Any? {
+private func xaAirWproofAllocAtoms(_ fi: Any?, _ r: Any?, _ xop: Any?) -> Any? {
     let x = (xaAirVOpTag(xop) == "var" ? xaAirVOpArg1(xop) : nil)
     let ap = (x == nil ? nil : xaAirWproofDefPos(fi, x))
     let tp = xaAirWproofDefPos(fi, r)
@@ -4276,7 +4276,7 @@ func xaAirWproofAllocAtoms(_ fi: Any?, _ r: Any?, _ xop: Any?) -> Any? {
 
 /// Atoms `acc` updated by the instructions `i..n-1` before the tag of allocation `x`: a constant store at a fixed
 /// offset sets that word's atom, any other store there clears it, and any other use of `x` (an escape) gives nil.
-func xaAirWproofStoreAtoms(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ x: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofStoreAtoms(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ x: Any?, _ acc: Any?) -> Any? {
     if i >= n {
         return acc
     } else {
@@ -4310,7 +4310,7 @@ func xaAirWproofStoreAtoms(_ fi: Any?, _ insts: Any?, _ i: Any?, _ n: Any?, _ x:
 }
 
 /// Atoms of `as` that do not start with `pfx`.
-func xaAirWproofDropPfx(_ `as`: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
+private func xaAirWproofDropPfx(_ `as`: Any?, _ pfx: Any?, _ acc: Any?) -> Any? {
     if `as` == nil {
         return reverse(acc)
     } else if (stringEqAt(`as`.0, 0, pfx)) != nil {
@@ -4429,7 +4429,7 @@ func xaAirWproofCondAtoms(_ fi: Any?, _ cOp: Any?, _ r: Any?, _ wit: Any?) -> An
 }
 
 /// Atom of the equality `probe = konst` on root `r` (see xa-air-wproof-cond-atoms), else nil.
-func xaAirWproofEqAtom(_ fi: Any?, _ probe: Any?, _ konst: Any?, _ r: Any?) -> Any? {
+private func xaAirWproofEqAtom(_ fi: Any?, _ probe: Any?, _ konst: Any?, _ r: Any?) -> Any? {
     let pr = xaAirWproofProbe(fi, probe, r)
     let k = (pr == nil ? nil : xaAirWproofIntOf(fi, konst))
     let sy = (pr == nil ? nil : xaAirWproofSymOf(fi, konst))
@@ -4453,7 +4453,7 @@ func xaAirWproofEqAtom(_ fi: Any?, _ probe: Any?, _ konst: Any?, _ r: Any?) -> A
 }
 
 /// Probe shape of operand `op` on root `r`: `("tag")`, `("sub")`, `("hsz")`, `("cnt8")`, `("cnt")` or `("w" O)`.
-func xaAirWproofProbe(_ fi: Any?, _ op: Any?, _ r: Any?) -> Any? {
+private func xaAirWproofProbe(_ fi: Any?, _ op: Any?, _ r: Any?) -> Any? {
     let d = xaAirWproofLDef(fi, op)
     let o = (d == nil ? "" : String(xaAirInstOp(d)))
     let `as` = (d == nil ? nil : xaAirInstArgs(d))
@@ -4807,7 +4807,7 @@ private func xaAirLR1wFxPass(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: An
 }
 
 /// Bounded fixpoint of `xa-air-l-r1w-fx-pass` (skipped when `nb > 384` for bounded compile time on huge functions).
-func xaAirLR1wFxFix(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?, _ rt0P: Any?, _ inM: Any?, _ rem: Any?) -> Any? {
+private func xaAirLR1wFxFix(_ blocks: Any?, _ nb: Any?, _ blkidx: Any?, _ rt0P: Any?, _ inM: Any?, _ rem: Any?) -> Any? {
     if (rem <= 0 || nb > 384) {
         return [:]
     } else {

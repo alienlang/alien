@@ -24,7 +24,8 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Emit the stdlib runtime-bridge hook trampolines (`xfn___xa_*` -> `xfn:xa-std-*`) for an x86-64 AIR XAO unit
 /// when forced (the `std_` module) or when the unit itself defines `xa-std-parse-lisp`.
-pub fn xa_xao_opt_hooks_air_x64(local_set: Val, force_2: Val) -> Val {
+// local
+fn xa_xao_opt_hooks_air_x64(local_set: Val, force_2: Val) -> Val {
     if (!(al_truthy(&(force_2)) || (!((xa_sb_get("xa-std-parse-lisp", local_set)).is_none())))) {
         None
     } else {
@@ -47,7 +48,8 @@ pub fn xa_xao_opt_hooks_air_x64(local_set: Val, force_2: Val) -> Val {
 }
 
 /// Read `-O2` or `--O2` after the compiler's `--` delimiter (nil in Stage-0 where sys-argv is unavailable).
-pub fn xa_cli_o2_loop(av: Val) -> Val {
+// local
+fn xa_cli_o2_loop(av: Val) -> Val {
     if av.is_none() {
         None
     } else if ((head(av) == "-O2") || (head(av) == "--O2")) {
@@ -73,7 +75,8 @@ pub fn xa_cli_o2_p() -> Val {
 }
 
 /// Scan post-`--` driver flags for `--acr` (preemptive) or `--acr-coop` (cooperative), returning `'acr`, `'acr-coop`, or `nil`.
-pub fn xa_cli_acr_loop(av: Val, mode: Val) -> Val {
+// local
+fn xa_cli_acr_loop(av: Val, mode: Val) -> Val {
     if av.is_none() {
         mode
     } else if (head(av) == "--acr-coop") {
@@ -86,8 +89,9 @@ pub fn xa_cli_acr_loop(av: Val, mode: Val) -> Val {
 }
 
 /// Read the opt-in ACR mode (`'acr`, `'acr-coop`, or `nil`) after `--` (nil in Stage-0 where sys-argv is unavailable).
+// local
 // !caps: (!io !try)
-pub fn xa_cli_acr_mode() -> Val {
+fn xa_cli_acr_mode() -> Val {
     let r = xa_try(
         (|| {
             sys_argv()
@@ -101,7 +105,8 @@ pub fn xa_cli_acr_mode() -> Val {
 }
 
 /// Build `n` synthetic `val` parameter specs `((p0 val) ...)` and populate `valtbl`/`valord` for an external AIR stub.
-pub fn xa_xao_acr_stub_params(i: Val, n: Val, ps: Val, vt: Val, vo: Val) -> Val {
+// local
+fn xa_xao_acr_stub_params(i: Val, n: Val, ps: Val, vt: Val, vo: Val) -> Val {
     if (i >= n) {
         vec![reverse(ps), vt, reverse(vo)]
     } else {
@@ -111,7 +116,8 @@ pub fn xa_xao_acr_stub_params(i: Val, n: Val, ps: Val, vt: Val, vo: Val) -> Val 
 }
 
 /// Build `n` `"val"` return type names and matching `(imm-nil)` return operands for an external AIR stub.
-pub fn xa_xao_acr_stub_rets(n: Val, tys: Val, ops: Val) -> Val {
+// local
+fn xa_xao_acr_stub_rets(n: Val, tys: Val, ops: Val) -> Val {
     if (n <= 0) {
         cons(tys, ops)
     } else {
@@ -121,7 +127,8 @@ pub fn xa_xao_acr_stub_rets(n: Val, tys: Val, ops: Val) -> Val {
 
 /// Construct one synthetic 1-block `air-fn` stub matching an `ext-sigs` entry `(arity retcnt capmask)` so
 /// `xa-acr-audit-and-rewrite-mod` can verify sibling calls/closures and validate cross-unit ACR hook stubs.
-pub fn xa_xao_acr_stub_fn(nm: Val, sig: Val) -> Val {
+// local
+fn xa_xao_acr_stub_fn(nm: Val, sig: Val) -> Val {
     let ar = nth(0, sig);
     let rc = nth(1, sig);
     let cmask = nth(2, sig);
@@ -145,7 +152,8 @@ pub fn xa_xao_acr_stub_fn(nm: Val, sig: Val) -> Val {
 }
 
 /// Convert every entry of `ext-sigs` into a temporary trailing stub `air-fn` for ACR auditing/verification.
-pub fn xa_xao_acr_ext_stubs(ks: Val, ext_sigs: Val, acc: Val) -> Val {
+// local
+fn xa_xao_acr_ext_stubs(ks: Val, ext_sigs: Val, acc: Val) -> Val {
     if ks.is_none() {
         reverse(acc)
     } else {
@@ -166,7 +174,8 @@ pub fn xa_xao_take_n(xs: Val, n: Val, acc: Val) -> Val {
 /// Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
 /// module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
 /// call effects afterwards.
-pub fn xa_xao_acr_rewrite_lmod(lmod: Val, cmod0b: Val, ext_sigs: Val, preempt_p: Val) -> Val {
+// local
+fn xa_xao_acr_rewrite_lmod(lmod: Val, cmod0b: Val, ext_sigs: Val, preempt_p: Val) -> Val {
     if al_truthy(&(xa_air_rt_mod_uses_jit_p(lmod))) {
         panic!("{}", "acr-compile: JIT-host compilation is not supported by the ACR runtime");
     } else {
@@ -201,7 +210,8 @@ pub fn xa_xao_acr_rewrite_lmod(lmod: Val, cmod0b: Val, ext_sigs: Val, preempt_p:
 }
 
 /// Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`).
-pub fn xa_xao_acr_frame_bytes(ir_list: Val, acc: Val) -> Val {
+// local
+fn xa_xao_acr_frame_bytes(ir_list: Val, acc: Val) -> Val {
     if ir_list.is_none() {
         acc
     } else {
@@ -234,7 +244,8 @@ pub fn xa_xao_acr_frame_bytes(ir_list: Val, acc: Val) -> Val {
 }
 
 /// Prefix `.Lacr_p_` / `.Lacr_pr_` inline poll labels with `objid` so they stay unit-local and never collide on COMDAT.
-pub fn xa_xao_acr_loc_lbl(s: Val, objid: Val) -> Val {
+// local
+fn xa_xao_acr_loc_lbl(s: Val, objid: Val) -> Val {
     if (!stringp(s)) {
         s
     } else if ((s.len() >= 8) &&
@@ -249,7 +260,8 @@ pub fn xa_xao_acr_loc_lbl(s: Val, objid: Val) -> Val {
 }
 
 /// Rewrite `.Lacr_p_*` / `.Lacr_pr_*` labels inside one compiled x86-64 function IR list to unit-local `objid`-prefixed names.
-pub fn xa_xao_acr_loc_ir(xs: Val, objid: Val, acc: Val) -> Val {
+// local
+fn xa_xao_acr_loc_ir(xs: Val, objid: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -262,7 +274,8 @@ pub fn xa_xao_acr_loc_ir(xs: Val, objid: Val, acc: Val) -> Val {
 
 /// Peephole, optionally inline ACR preemption polls + verify post-RA CFG + localize poll labels, and track max frame bytes.
 /// Returns `(cons flat-rev-acc max-frame)`.
-pub fn xa_air_xao_x64_flatten_irs_acr(irs: Val, fns: Val, mod_: Val, objid: Val, preempt_p: Val, jtbl_map: Val, acc: Val, mf: Val) -> Val {
+// local
+fn xa_air_xao_x64_flatten_irs_acr(irs: Val, fns: Val, mod_: Val, objid: Val, preempt_p: Val, jtbl_map: Val, acc: Val, mf: Val) -> Val {
     if irs.is_none() {
         cons(acc, mf)
     } else {
@@ -289,7 +302,8 @@ pub fn xa_air_xao_x64_flatten_irs_acr(irs: Val, fns: Val, mod_: Val, objid: Val,
 }
 
 /// Emit a startup `acr_max_frame = max(acr_max_frame, unit-mf)` guard when an ACR unit claims more than 4096 bytes.
-pub fn xa_xao_acr_bump_mf_ir(objid: Val, unit_mf: Val, buf: Val) -> Val {
+// local
+fn xa_xao_acr_bump_mf_ir(objid: Val, unit_mf: Val, buf: Val) -> Val {
     if (unit_mf <= 4096) {
         buf
     } else {
@@ -307,7 +321,8 @@ pub fn xa_xao_acr_bump_mf_ir(objid: Val, unit_mf: Val, buf: Val) -> Val {
 }
 
 /// Peephole each per-function x86-64 IR list and prepend it (reversed) onto one flat XAO text accumulator.
-pub fn xa_air_xao_x64_flatten_irs(irs: Val, mod_: Val, acc: Val) -> Val {
+// local
+fn xa_air_xao_x64_flatten_irs(irs: Val, mod_: Val, acc: Val) -> Val {
     if irs.is_none() {
         acc
     } else {
@@ -318,7 +333,8 @@ pub fn xa_air_xao_x64_flatten_irs(irs: Val, mod_: Val, acc: Val) -> Val {
 
 /// Emit pre-interned `(weight qid . datum)` quotes in order as straight-line `xq_*` slot stores onto a reverse IR
 /// accumulator, using M4b's buffer-based quote emitter for AIR XAO7 init.
-pub fn xa_air_xao_x64_quotes_buf(wquos: Val, qenv: Val, acc: Val) -> Val {
+// local
+fn xa_air_xao_x64_quotes_buf(wquos: Val, qenv: Val, acc: Val) -> Val {
     if wquos.is_none() {
         acc
     } else {
@@ -331,7 +347,8 @@ pub fn xa_air_xao_x64_quotes_buf(wquos: Val, qenv: Val, acc: Val) -> Val {
 
 /// Build an XAO unit's `initlbl` routine (symbol/bignum interning, optional ACR `acr_max_frame` bump, and quoted data)
 /// and, when top-level forms exist, a separate `xa_top_<objpfx>` routine calling the synthetic top-level function.
-pub fn xa_air_xao_x64_init_ir_acr(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val, acr_mf: Val) -> Val {
+// local
+fn xa_air_xao_x64_init_ir_acr(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val, acr_mf: Val) -> Val {
     let qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None);
     let pi = xa_init_preintern_quotes(reverse(xa_cmod_xcmquos(qmod0)), 0, 0, 0, None, qmod0);
     let smod2 = nth(3, pi);
@@ -366,13 +383,15 @@ pub fn xa_air_xao_x64_init_ir_acr(initlbl: Val, allowskip: Val, cmod: Val, top_f
 }
 
 /// Standard non-ACR wrapper for `xa-air-xao-x64-init-ir-acr`.
-pub fn xa_air_xao_x64_init_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
+// local
+fn xa_air_xao_x64_init_ir_as(initlbl: Val, allowskip: Val, cmod: Val, top_fn: Val, fn_lbl_map: Val) -> Val {
     xa_air_xao_x64_init_ir_acr(initlbl, allowskip, cmod, top_fn, fn_lbl_map, 0)
 }
 
 /// Parallel XAO codegen worker: compile one slice of AIR-L functions to x86-64 IR lists on a code-reset copy of
 /// the pre-interned module with a disjoint label-id base; returns the `xa-be-x64-compile-mod-loop-opts` result.
-pub fn xa_air_xao_x64_par_chunk(task: Val) -> Val {
+// local
+fn xa_air_xao_x64_par_chunk(task: Val) -> Val {
     let base_id = nth(0, task);
     let chunk_funcs = nth(1, task);
     let cmod = nth(2, task);
@@ -404,7 +423,8 @@ pub fn xa_air_xao_x64_par_chunk(task: Val) -> Val {
 
 /// Merge parallel XAO worker results in chunk order: concatenate IR lists and fold each worker's new
 /// symbol/string/bignum/quote/data interns back into the master module; propagates the first worker error.
-pub fn xa_air_xao_x64_par_merge(res_vec: Val, idx: Val, nchunks: Val, cmod: Val, new_id: Val, irs_rev: Val, syms: Val, symord: Val, strs: Val, strord: Val, bigs: Val, bigord: Val, quos: Val, data: Val) -> Val {
+// local
+fn xa_air_xao_x64_par_merge(res_vec: Val, idx: Val, nchunks: Val, cmod: Val, new_id: Val, irs_rev: Val, syms: Val, symord: Val, strs: Val, strord: Val, bigs: Val, bigord: Val, quos: Val, data: Val) -> Val {
     if (idx >= nchunks) {
         xa_air_ok(
             vec![
@@ -453,7 +473,8 @@ pub fn xa_air_xao_x64_par_merge(res_vec: Val, idx: Val, nchunks: Val, cmod: Val,
 }
 
 /// Compile XAO functions sequentially for checked builds or below 32 functions, otherwise use pre-interned workers.
-pub fn xa_air_xao_x64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, check_p: Val) -> Val {
+// local
+fn xa_air_xao_x64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, check_p: Val) -> Val {
     let nfuncs = xa_list_len(funcs);
     if (al_truthy(&(check_p)) || (nfuncs < 32)) {
         xa_be_x64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, None, check_p, None)
@@ -651,20 +672,23 @@ pub fn xa_compile_xao_air_x64_core_fmt(forms0: Val, objid: Val, extalist: Val, f
 }
 
 /// Compile one x86-64 AIR module into text-format `XAO1`.
+// local
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao_air_x64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
+fn xa_compile_xao_air_x64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, None, None)
 }
 
 /// Compile one x86-64 AIR module into binary `XAO7`.
+// local
 // !caps: (!jit !io !try)
-pub fn xa_compile_xao7_air_x64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
+fn xa_compile_xao7_air_x64_core(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val) -> Val {
     xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, true, None)
 }
 
 /// Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
 /// a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
-pub fn xa_compile_rt_xao_air_x64_fmt(xao7_p: Val) -> Val {
+// local
+fn xa_compile_rt_xao_air_x64_fmt(xao7_p: Val) -> Val {
     let rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64");
     let rt_mod = head(rt_pr);
     let rt_fn_lbl_map = tail(rt_pr);
@@ -749,7 +773,8 @@ pub fn xa_compile_rt_xao7_air_x64() -> Val {
 }
 
 /// Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
-pub fn xa_xao_acr_rt_manifest() -> Val {
+// local
+fn xa_xao_acr_rt_manifest() -> Val {
     let all_forms = xa_append_fast(
         xa_acr_rt_forms(),
         xa_append_fast(xa_acr_dio_forms(), xa_append_fast(xa_acr_reactor_forms(), xa_acr_par_forms()))
@@ -804,7 +829,8 @@ pub fn xa_xao_acr_rt_manifest() -> Val {
 }
 
 /// Route `rt_gc_entry`'s call from stock `rt_gc_run` to ACR's pooled `rt_acr_gc_run` (fails closed if missing).
-pub fn xa_xao_acr_gc_gate(ir: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_xao_acr_gc_gate(ir: Val, seen: Val, acc: Val) -> Val {
     if ir.is_none() {
         if al_truthy(&(seen)) {
             reverse(acc)
@@ -819,7 +845,8 @@ pub fn xa_xao_acr_gc_gate(ir: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Patch the quad after `(label "acr_max_frame")` in normalized ACR `.data` to `mf` (fails closed if absent).
-pub fn xa_xao_acr_patch_max_frame(xs: Val, mf: Val, acc: Val) -> Val {
+// local
+fn xa_xao_acr_patch_max_frame(xs: Val, mf: Val, acc: Val) -> Val {
     if xs.is_none() {
         panic!("{}", "acr-xao: acr_max_frame missing from ACR runtime .data");
     } else if (pairp(head(xs)) && (head(head(xs)) == 0) && (nth(1, head(xs)) == "acr_max_frame")) {
@@ -834,7 +861,8 @@ pub fn xa_xao_acr_patch_max_frame(xs: Val, mf: Val, acc: Val) -> Val {
 }
 
 /// Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation.
-pub fn xa_xao_acr_lower_rt() -> Val {
+// local
+fn xa_xao_acr_lower_rt() -> Val {
     let man = xa_xao_acr_rt_manifest();
     let manifest = xa_acr_prepare_manifest(man);
     let stock_raw = tail(manifest);
@@ -866,7 +894,8 @@ pub fn xa_xao_acr_lower_rt() -> Val {
 
 /// Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
 /// handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
-pub fn xa_compile_rt_acr_xao_air_x64_fmt(xao7_p: Val) -> Val {
+// local
+fn xa_compile_rt_acr_xao_air_x64_fmt(xao7_p: Val) -> Val {
     let rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64");
     let rt_mod = head(rt_pr);
     let rt_fn_lbl_map = tail(rt_pr);
@@ -992,7 +1021,8 @@ pub fn xa_compile_xao7_air_x64(forms: Val, objid: Val, extforms: Val) -> Val {
 
 /// Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
 /// `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
-pub fn xa_trm_hdr_tp(p: Val) -> Val {
+// local
+fn xa_trm_hdr_tp(p: Val) -> Val {
     if (pairp(p) && symbolp(head(p)) && (!head(p).is_none())) {
         head(p)
     } else {
@@ -1001,7 +1031,8 @@ pub fn xa_trm_hdr_tp(p: Val) -> Val {
 }
 
 /// Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order.
-pub fn xa_trm_hdr_bare_tail(ps: Val, acc: Val) -> Val {
+// local
+fn xa_trm_hdr_bare_tail(ps: Val, acc: Val) -> Val {
     if (pairp(ps).is_none() || al_truthy(&(xa_trmp_kw_p(head(ps))))) {
         reverse(acc)
     } else {
@@ -1025,7 +1056,8 @@ pub fn xa_trm_def_head_p(hn: Val) -> Val {
 }
 
 /// Test whether a top-level form is a `(trait ...)` declaration.
-pub fn xa_trm_trait_form_p(f: Val) -> Val {
+// local
+fn xa_trm_trait_form_p(f: Val) -> Val {
     (pairp(f) && (symbolp(head(f)) && (string_downcase(head(f).to_string()) == "trait")))
 }
 
@@ -1103,7 +1135,8 @@ pub fn xa_trm_trait_super_names(ms: Val, acc: Val) -> Val {
 /// through its definition header, never through the `def` keyword itself. A trait body may not use the private
 /// `def-` or `defun-local` heads (`xa-tr-trait-def-head-p`), so such an entry is not read as a default method
 /// here either: the trait validator rejects the whole declaration.
-pub fn xa_trm_trait_member_name(m: Val) -> Val {
+// local
+fn xa_trm_trait_member_name(m: Val) -> Val {
     if pairp(m).is_none() {
         None
     } else if symbolp(head(m)).is_none() {
@@ -1175,7 +1208,8 @@ pub fn xa_trm_impl_head(f: Val) -> Val {
 /// Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
 /// (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
 /// body; a malformed method yields nil so the unit's own compile diagnoses it.
-pub fn xa_trm_lower_method(m: Val, trait_: Val, type_: Val) -> Val {
+// local
+fn xa_trm_lower_method(m: Val, trait_: Val, type_: Val) -> Val {
     if (pairp(m) &&
         symbolp(head(m)) &&
         al_truthy(&(xa_asm_proper_list_p(m))) &&
@@ -1197,7 +1231,8 @@ pub fn xa_trm_lower_method(m: Val, trait_: Val, type_: Val) -> Val {
 }
 
 /// Lower every method of one `(impl ...)` block.
-pub fn xa_trm_lower_impl_methods(ms: Val, trait_: Val, type_: Val, acc: Val) -> Val {
+// local
+fn xa_trm_lower_impl_methods(ms: Val, trait_: Val, type_: Val, acc: Val) -> Val {
     if pairp(ms).is_none() {
         reverse(acc)
     } else {
@@ -1228,13 +1263,15 @@ pub fn xa_trm_lower_impls(forms: Val, acc: Val) -> Val {
 
 /// Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
 /// `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
-pub fn xa_trm_trait_method_names(ms: Val, acc: Val) -> Val {
+// local
+fn xa_trm_trait_method_names(ms: Val, acc: Val) -> Val {
     let mems = xa_trm_trait_members(ms, None);
     xa_trm_trait_method_names_loop(mems, acc)
 }
 
 /// Fold the method names of already `:super`-filtered trait body entries onto `acc`.
-pub fn xa_trm_trait_method_names_loop(ms: Val, acc: Val) -> Val {
+// local
+fn xa_trm_trait_method_names_loop(ms: Val, acc: Val) -> Val {
     if pairp(ms).is_none() {
         acc
     } else {
@@ -1295,7 +1332,8 @@ pub fn xa_trm_keep_impls(mod_: Val) -> Val {
 }
 
 /// Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
-pub fn xa_xif_head_in_p(f: Val, names: Val) -> Val {
+// local
+fn xa_xif_head_in_p(f: Val, names: Val) -> Val {
     if (pairp(f) && symbolp(head(f))) {
         let hn = string_downcase(head(f).to_string());
         xa_air_dual_str_mem_p(hn, names)
@@ -1342,7 +1380,8 @@ pub fn xa_xif_param_count(ps: Val, n: Val) -> Val {
 }
 
 /// Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
-pub fn xa_xif_params_typed_p(ps: Val) -> Val {
+// local
+fn xa_xif_params_typed_p(ps: Val) -> Val {
     if pairp(ps).is_none() {
         None
     } else if pairp(head(ps)) {
@@ -1497,7 +1536,8 @@ pub fn xa_xif_strip_ret_ref(rawret: Val, fntpset: Val) -> Val {
 
 /// True when the second item of a 2-element return spec is a closed union type argument rather than a
 /// refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
-pub fn xa_xif_union_type_arg_p(p0: Val, ment_res: Val) -> Val {
+// local
+fn xa_xif_union_type_arg_p(p0: Val, ment_res: Val) -> Val {
     (
         ment_res.is_none() &&
         (pairp(p0) && (symbolp(head(p0)) && (string_downcase(head(p0).to_string()) == "or")))
@@ -1532,7 +1572,8 @@ pub fn xa_xif_hdr_has_effvar_p(ps: Val) -> Val {
 }
 
 /// Test whether a raw type worklist contains any effect-annotated `(fn (arg...) ret !caps)` form.
-pub fn xa_xif_raw_has_fn_eff_p(stk: Val) -> Val {
+// local
+fn xa_xif_raw_has_fn_eff_p(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else {
@@ -1558,7 +1599,8 @@ pub fn xa_xif_raw_has_fn_eff_p(stk: Val) -> Val {
 }
 
 /// Map backslash, LF, and CR to single-line XIF1 escapes so S-expression payloads never break line framing.
-pub fn xa_xif_esc_line_rep(c: Val) -> Val {
+// local
+fn xa_xif_esc_line_rep(c: Val) -> Val {
     if (c == 92) {
         "\\\\"
     } else if (c == 10) {
@@ -1571,7 +1613,8 @@ pub fn xa_xif_esc_line_rep(c: Val) -> Val {
 }
 
 /// Iteratively escape backslash, LF, and CR bytes in a formatted XIF1 line payload.
-pub fn xa_xif_esc_line_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
+// local
+fn xa_xif_esc_line_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val {
     if (i >= n) {
         xa_join_rev(cons((&s[start..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
     } else {
@@ -1585,12 +1628,14 @@ pub fn xa_xif_esc_line_loop(s: Val, i: Val, n: Val, start: Val, acc: Val) -> Val
 }
 
 /// Escape backslash, LF, and CR in an XIF1 `M` or `S` S-expression payload to preserve single-line framing.
-pub fn xa_xif_esc_line(s: Val) -> Val {
+// local
+fn xa_xif_esc_line(s: Val) -> Val {
     xa_xif_esc_line_loop(s, 0, s.len(), 0, None)
 }
 
 /// Return the last element of a non-empty list, or `nil` if empty.
-pub fn xa_xif_last_form(xs: Val) -> Val {
+// local
+fn xa_xif_last_form(xs: Val) -> Val {
     if pairp(xs).is_none() {
         None
     } else if tail(xs).is_none() {
@@ -1601,7 +1646,8 @@ pub fn xa_xif_last_form(xs: Val) -> Val {
 }
 
 /// Build a list of `n` `'any` type symbols for synthesizing an untyped `(values any ...)` XIF1 return stub.
-pub fn xa_xif_mk_anys(n: Val, acc: Val) -> Val {
+// local
+fn xa_xif_mk_anys(n: Val, acc: Val) -> Val {
     if (n <= 0) {
         acc
     } else {
@@ -1610,7 +1656,8 @@ pub fn xa_xif_mk_anys(n: Val, acc: Val) -> Val {
 }
 
 /// Explicit-stack tail-recursive walker inferring a static multi-value return count (> 1) from tail expressions, or 1.
-pub fn xa_xif_body_mv_count_stk(stk: Val) -> Val {
+// local
+fn xa_xif_body_mv_count_stk(stk: Val) -> Val {
     if stk.is_none() {
         1
     } else {
@@ -1653,7 +1700,8 @@ pub fn xa_xif_body_mv_count_stk(stk: Val) -> Val {
 }
 
 /// Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown.
-pub fn xa_xif_body_mv_count(body: Val) -> Val {
+// local
+fn xa_xif_body_mv_count(body: Val) -> Val {
     let e = xa_xif_last_form(body);
     if e.is_none() {
         1
@@ -1663,7 +1711,8 @@ pub fn xa_xif_body_mv_count(body: Val) -> Val {
 }
 
 /// Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
-pub fn xa_xif_canon_vlin_slot(expr: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_slot(expr: Val) -> Val {
     let slot = xa_vlin_parse(expr);
     let txt = xa_vlin_fmt_user(slot);
     let fs = xa_std_parse_lisp(txt);
@@ -1675,7 +1724,8 @@ pub fn xa_xif_canon_vlin_slot(expr: Val) -> Val {
 }
 
 /// Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
-pub fn xa_xif_canon_vlin_list(xs: Val, acc: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_list(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         reverse(acc)
     } else {
@@ -1684,7 +1734,8 @@ pub fn xa_xif_canon_vlin_list(xs: Val, acc: Val) -> Val {
 }
 
 /// Canonicalizes compound linear lengths in structural record items, rejecting direct compound field lengths with C9.
-pub fn xa_xif_canon_vlin_rec(items: Val, acc: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_rec(items: Val, acc: Val) -> Val {
     if pairp(items).is_none() {
         reverse(acc)
     } else if (symbolp(head(items)) &&
@@ -1720,7 +1771,8 @@ pub fn xa_xif_canon_vlin_rec(items: Val, acc: Val) -> Val {
 }
 
 /// Canonicalizes compound linear lengths inside associated-type RHS items of a `(dyn (Trait ...))` spec.
-pub fn xa_xif_canon_vlin_dyn(items: Val, acc: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_dyn(items: Val, acc: Val) -> Val {
     if pairp(items).is_none() {
         reverse(acc)
     } else if (pairp(head(items)) &&
@@ -1738,7 +1790,8 @@ pub fn xa_xif_canon_vlin_dyn(items: Val, acc: Val) -> Val {
 }
 
 /// Canonicalizes compound linear lengths inside a raw type expression into user-facing grammar-valid AST.
-pub fn xa_xif_canon_vlin_raw(ty: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_raw(ty: Val) -> Val {
     if (if pairp(ty) {
         if al_truthy(&(xa_asm_proper_list_p(ty))) {
             (symbolp(head(ty)) && (!head(ty).is_none()))
@@ -1779,12 +1832,14 @@ pub fn xa_xif_canon_vlin_raw(ty: Val) -> Val {
 }
 
 /// Mutual-recursion indirection for `xa-xif-canon-vlin-raw` to preserve Stage-0 zero direct non-tail recursion.
-pub fn xa_xif_canon_vlin_raw1(ty: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_raw1(ty: Val) -> Val {
     xa_xif_canon_vlin_raw(ty)
 }
 
 /// Canonicalizes compound linear lengths in the type annotations of a stub parameter list.
-pub fn xa_xif_canon_vlin_params(ps: Val, acc: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_params(ps: Val, acc: Val) -> Val {
     if pairp(ps).is_none() {
         reverse(acc)
     } else if (pairp(head(ps)) && pairp(tail(head(ps))) && (!(stringp(nth(1, head(ps)))))) {
@@ -1795,7 +1850,8 @@ pub fn xa_xif_canon_vlin_params(ps: Val, acc: Val) -> Val {
 }
 
 /// Canonicalizes raw variant field types `(vname ft1 ...)` of a `__xa_data_meta` `rawvars` list.
-pub fn xa_xif_canon_vlin_rawvars(rvs: Val, acc: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_rawvars(rvs: Val, acc: Val) -> Val {
     if pairp(rvs).is_none() {
         reverse(acc)
     } else {
@@ -1812,7 +1868,8 @@ pub fn xa_xif_canon_vlin_rawvars(rvs: Val, acc: Val) -> Val {
 }
 
 /// Canonicalizes compound linear lengths in published `__xa_type_meta`, `__xa_struct_meta`, `__xa_data_meta` and `__xa_newtype_meta` records.
-pub fn xa_xif_canon_vlin_metas(ms: Val, acc: Val) -> Val {
+// local
+fn xa_xif_canon_vlin_metas(ms: Val, acc: Val) -> Val {
     if pairp(ms).is_none() {
         reverse(acc)
     } else {
@@ -1865,7 +1922,8 @@ pub fn xa_xif_canon_vlin_metas(ms: Val, acc: Val) -> Val {
 }
 
 /// Checks whether any published metadata record in `ms` carries a Pillar C compound length or `#L:` descriptor.
-pub fn xa_xif_metas_need_t21_p(ms: Val) -> Val {
+// local
+fn xa_xif_metas_need_t21_p(ms: Val) -> Val {
     if pairp(ms).is_none() {
         None
     } else if al_truthy(&(xa_xao_t21_meta_needs_p(head(ms)))) {
@@ -1877,7 +1935,8 @@ pub fn xa_xif_metas_need_t21_p(ms: Val) -> Val {
 
 /// Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as `(cons S-line stub-ast)`
 /// without validating types against incomplete single-file `stypes`, canonicalizing compound linear lengths into user-facing text.
-pub fn xa_xif_sig_line_pair(f0: Val, stypes: Val, isgen: Val) -> Val {
+// local
+fn xa_xif_sig_line_pair(f0: Val, stypes: Val, isgen: Val) -> Val {
     let f = xa_nte_user_spell(f0);
     let hdr = nth(1, f);
     let isgenfn = pairp(hdr);
@@ -1952,7 +2011,8 @@ pub fn xa_xif_sig_line_pair(f0: Val, stypes: Val, isgen: Val) -> Val {
 /// Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
 /// `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
 /// instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
-pub fn xa_xif_null_body(isgen: Val, params: Val, body: Val) -> Val {
+// local
+fn xa_xif_null_body(isgen: Val, params: Val, body: Val) -> Val {
     if (al_truthy(&(isgen)) &&
         params.is_none() &&
         pairp(body) &&
@@ -1965,7 +2025,8 @@ pub fn xa_xif_null_body(isgen: Val, params: Val, body: Val) -> Val {
 }
 
 /// True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
-pub fn xa_xif_null_lit_p(b: Val) -> Val {
+// local
+fn xa_xif_null_lit_p(b: Val) -> Val {
     (
         pairp(b) &&
         (
@@ -1989,7 +2050,8 @@ pub fn xa_xif_sig_line(f: Val, stypes: Val, isgen: Val) -> Val {
 }
 
 /// Emit deduplicated `S` signature lines while tracking whether any emitted stub uses a Pillar C compound length.
-pub fn xa_xif_sig_lines_t21(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: Val, t21p: Val) -> Val {
+// local
+fn xa_xif_sig_lines_t21(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: Val, t21p: Val) -> Val {
     if defs.is_none() {
         vec![acc, seen, t21p]
     } else if xa_xif_def_shape_ok_p(head(defs)).is_none() {
@@ -2013,7 +2075,8 @@ pub fn xa_xif_sig_lines_t21(defs: Val, stypes: Val, isgen: Val, seen: Val, acc: 
 
 /// Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
 /// tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
-pub fn xa_xif_def_shape_ok_p(f: Val) -> Val {
+// local
+fn xa_xif_def_shape_ok_p(f: Val) -> Val {
     if al_truthy(&(xa_asm_proper_list_p(f))) {
         if pairp(tail(f)) {
             (if pairp(tail(tail(f))) { xa_asm_proper_list_p(nth(2, f)) } else { None })
@@ -2026,7 +2089,8 @@ pub fn xa_xif_def_shape_ok_p(f: Val) -> Val {
 }
 
 /// Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
-pub fn xa_xif_variant_names(vmeta: Val, acc: Val) -> Val {
+// local
+fn xa_xif_variant_names(vmeta: Val, acc: Val) -> Val {
     if vmeta.is_none() {
         acc
     } else {
@@ -2035,7 +2099,8 @@ pub fn xa_xif_variant_names(vmeta: Val, acc: Val) -> Val {
 }
 
 /// Collect type and variant trigger names from `__xa_struct_meta`/`__xa_data_meta` forms for XIF1 `T` lines.
-pub fn xa_xif_meta_triggers(metas: Val, acc: Val) -> Val {
+// local
+fn xa_xif_meta_triggers(metas: Val, acc: Val) -> Val {
     if metas.is_none() {
         acc
     } else {
@@ -2051,7 +2116,8 @@ pub fn xa_xif_meta_triggers(metas: Val, acc: Val) -> Val {
 }
 
 /// Collect generated function names (constructors, accessors, predicates) as XIF1 `T` trigger names.
-pub fn xa_xif_def_triggers(defs: Val, acc: Val) -> Val {
+// local
+fn xa_xif_def_triggers(defs: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
@@ -2085,7 +2151,8 @@ pub fn xa_xif_mod_triggers(forms: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Derive `mod:<prefix>` triggers from slash-qualified symbol names when definitions were pre-flattened.
-pub fn xa_xif_slash_mod_triggers(names: Val, seen: Val, acc: Val) -> Val {
+// local
+fn xa_xif_slash_mod_triggers(names: Val, seen: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
@@ -2102,7 +2169,8 @@ pub fn xa_xif_slash_mod_triggers(names: Val, seen: Val, acc: Val) -> Val {
 }
 
 /// Format expanded struct/data metadata forms as `M <meta>` XIF1 lines.
-pub fn xa_xif_meta_lines(metas: Val, acc: Val) -> Val {
+// local
+fn xa_xif_meta_lines(metas: Val, acc: Val) -> Val {
     if metas.is_none() {
         acc
     } else {
@@ -2111,7 +2179,8 @@ pub fn xa_xif_meta_lines(metas: Val, acc: Val) -> Val {
 }
 
 /// Prepend space-separated escaped trigger names onto an accumulator for building the XIF1 `T` line.
-pub fn xa_xif_join_names(ns: XaCompStrList, acc: XaCompStrList) -> XaCompStrList {
+// local
+fn xa_xif_join_names(ns: XaCompStrList, acc: XaCompStrList) -> XaCompStrList {
     if ns.is_none() {
         acc
     } else {
@@ -2121,7 +2190,8 @@ pub fn xa_xif_join_names(ns: XaCompStrList, acc: XaCompStrList) -> XaCompStrList
 
 /// Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
 /// a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
-pub fn xa_xif_strip_forms(forms: Val, acc: Val) -> Val {
+// local
+fn xa_xif_strip_forms(forms: Val, acc: Val) -> Val {
     if forms.is_none() {
         reverse(acc)
     } else if pairp(forms).is_none() {
@@ -2132,7 +2202,8 @@ pub fn xa_xif_strip_forms(forms: Val, acc: Val) -> Val {
 }
 
 /// Replace a `def`/`defun` body with `nil` while preserving its parameter list, return-type arrow, and capability clause for fast XIF extraction.
-pub fn xa_xif_strip_def(f: Val) -> Val {
+// local
+fn xa_xif_strip_def(f: Val) -> Val {
     if (pairp(f) && symbolp(head(f))) {
         let hn = string_downcase(head(f).to_string());
         if ((hn == "def") || (hn == "defun")) {
@@ -2190,13 +2261,15 @@ pub fn xa_xao_iface_with(forms0: Val, extforms: Val) -> Val {
 /// Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
 /// (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
 /// diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
-pub fn xa_xif_expand_mod_forms(forms0: Val, ifm: Val, partial: Val) -> Val {
+// local
+fn xa_xif_expand_mod_forms(forms0: Val, ifm: Val, partial: Val) -> Val {
     let _fe = xa_fe_scan_forms_opts(forms0, None);
     xa_expand_modules_if_opt(xa_xif_strip_forms(forms0, None), ifm, partial)
 }
 
 /// Collects all lowercased symbol names appearing inside a raw type expression tree into an AVL set.
-pub fn xa_xif_collect_type_syms(stk: Val, acc: Val) -> Val {
+// local
+fn xa_xif_collect_type_syms(stk: Val, acc: Val) -> Val {
     if stk.is_none() {
         acc
     } else {
@@ -2213,7 +2286,8 @@ pub fn xa_xif_collect_type_syms(stk: Val, acc: Val) -> Val {
 }
 
 /// Collects all type symbol names referenced in parameter or return annotations of exported `udefs` so opaque private structs/ADTs stay typecheckable.
-pub fn xa_xif_udefs_sig_types(defs: Val, acc: Val) -> Val {
+// local
+fn xa_xif_udefs_sig_types(defs: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
@@ -2228,8 +2302,9 @@ pub fn xa_xif_udefs_sig_types(defs: Val, acc: Val) -> Val {
 
 /// Expand a macro-containing unit for interface derivation, deferring unknown sibling imports during Phase-1 (`partial`)
 /// so module-private `defmacro`s expand cleanly before sibling module metadata arrives.
+// local
 // !caps: !jit
-pub fn xa_xif_expand_mac_forms(forms0: Val, ifm: Val, partial: Val) -> Val {
+fn xa_xif_expand_mac_forms(forms0: Val, ifm: Val, partial: Val) -> Val {
     if partial.is_none() {
         xa_expand_program_if(forms0, ifm)
     } else {
@@ -2439,7 +2514,8 @@ pub fn xa_xif_pick_dbase_pins(items: Val, acc: Val) -> Val {
 }
 
 /// Record an external function's unique-parameter bitmask under `?xu <name>` in the module's globals map.
-pub fn xa_xif_record_xu(name: Val, pu: Val, mod_: Val) -> Val {
+// local
+fn xa_xif_record_xu(name: Val, pu: Val, mod_: Val) -> Val {
     let umask = xa_xao_pu_mask(pu, 0, 0);
     if (umask > 0) {
         let k = concat(" ?xu ", string_downcase(name));
@@ -2500,7 +2576,8 @@ pub fn xa_xif_raw_has_param_p(stk: Val, stypes: Val) -> Val {
 }
 
 /// Record a cross-module function's raw parameterized signature under ` ?gfn:<fname>` and optional ` ?gfntp:<fname>` (enabling ` ?has_gen` when needed).
-pub fn xa_xif_record_gfn(fname: Val, rawptypes: Val, rawret: Val, hasret: Val, fntps: Val, need_gen: Val, mod_: Val) -> Val {
+// local
+fn xa_xif_record_gfn(fname: Val, rawptypes: Val, rawret: Val, hasret: Val, fntps: Val, need_gen: Val, mod_: Val) -> Val {
     let tt = xa_cmod_typtbl(mod_);
     let ft = (if tt.is_none() { None } else { head(tt) });
     let st0 = (if tt.is_none() { None } else { head(tail(tt)) });
@@ -2525,14 +2602,16 @@ pub fn xa_xif_record_gfn(fname: Val, rawptypes: Val, rawret: Val, hasret: Val, f
 
 /// Check whether a raw type expression in a sibling XIF stub references only types known to `stypes` or `fntpset`
 /// (strictly: an unknown bare name is not assumed to be a struct).
-pub fn xa_xif_type_known_p(rawt: Val, stypes: Val, fntpset: Val) -> Val {
+// local
+fn xa_xif_type_known_p(rawt: Val, stypes: Val, fntpset: Val) -> Val {
     xa_is_type_expr_loop(vec![cons(rawt, None)], stypes, true, fntpset, true, true)
 }
 
 /// Fails closed when a sibling XIF stub type is unknown to this unit (its own and every pulled sibling's
 /// struct/data/alias metas are in `stypes` by now), instead of silently erasing it to `any` or misreading
 /// an alias name as a struct.
-pub fn xa_xif_chk_known_type(rawt: Val, stypes: Val, fntpset: Val, name: Val) -> Val {
+// local
+fn xa_xif_chk_known_type(rawt: Val, stypes: Val, fntpset: Val, name: Val) -> Val {
     if al_truthy(&(xa_xif_type_known_p(rawt, stypes, fntpset))) {
         true
     } else {
@@ -2542,7 +2621,8 @@ pub fn xa_xif_chk_known_type(rawt: Val, stypes: Val, fntpset: Val, name: Val) ->
 
 /// Checks every typed parameter of a sibling XIF stub with `xa-xif-chk-known-type`; a string-spelled type
 /// (`(v "!vec")`) is kept only for the uniqueness mask and drops to an untyped parameter, as before.
-pub fn xa_xif_sanitize_params(ps: Val, stypes: Val, fntpset: Val, name: Val, acc: Val) -> Val {
+// local
+fn xa_xif_sanitize_params(ps: Val, stypes: Val, fntpset: Val, name: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else {
@@ -2686,7 +2766,8 @@ pub fn xa_xif_record_xnull(name: Val, sname: Val, rawparams: Val, body: Val, mod
 
 /// Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 /// the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
-pub fn xa_xif_record_rest(name: Val, ridx: Val, mod_: Val) -> Val {
+// local
+fn xa_xif_record_rest(name: Val, ridx: Val, mod_: Val) -> Val {
     let tt = xa_cmod_typtbl(mod_);
     let ft = (if tt.is_none() { None } else { head(tt) });
     let st = (if tt.is_none() { None } else { head(tail(tt)) });
@@ -2698,7 +2779,8 @@ pub fn xa_xif_record_rest(name: Val, ridx: Val, mod_: Val) -> Val {
 }
 
 /// Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
-pub fn xa_xif_put_extft(name: Val, ptypes: Val, rtype: Val, hastyp: Val, mod_: Val) -> Val {
+// local
+fn xa_xif_put_extft(name: Val, ptypes: Val, rtype: Val, hastyp: Val, mod_: Val) -> Val {
     if (al_truthy(&(hastyp)) || (!(rtype == 0))) {
         let tt = xa_cmod_typtbl(mod_);
         let ft = (if tt.is_none() { None } else { head(tt) });
@@ -2722,7 +2804,8 @@ pub fn xa_xif_put_extft(name: Val, ptypes: Val, rtype: Val, hastyp: Val, mod_: V
 
 /// Tail-recursive worker applying all `xif-sig` items with seeded sibling `ifm` type-alias metadata, and marking every
 /// `xif-ustd` name (a sibling's user definition of a stdlib function) ` ?user_std:` like a same-unit override (U4).
-pub fn xa_xif_apply_sigs_loop(items: Val, ifm: Val, mod_: Val) -> Val {
+// local
+fn xa_xif_apply_sigs_loop(items: Val, ifm: Val, mod_: Val) -> Val {
     if items.is_none() {
         mod_
     } else {
@@ -2739,7 +2822,8 @@ pub fn xa_xif_apply_sigs_loop(items: Val, ifm: Val, mod_: Val) -> Val {
 }
 
 /// Raw parameter and return type expressions of an (alias-expanded) `xif-sig` stub, skipping string-spelled types.
-pub fn xa_xif_stub_raw_types(stub: Val) -> Val {
+// local
+fn xa_xif_stub_raw_types(stub: Val) -> Val {
     let ps = (if pairp(tail(tail(stub))) { nth(2, stub) } else { None });
     let sig = xa_split_defun_sig((if pairp(tail(tail(stub))) { tail(tail(tail(stub))) } else { None }));
     let pts = xa_xif_param_raw_types(ps, None);
@@ -2763,7 +2847,8 @@ pub fn xa_xif_param_raw_types(ps: Val, acc: Val) -> Val {
 
 /// Tests whether any sibling `xif-sig` stub is generic or uses a parameterized type known from the sibling metas, i.e.
 /// whether applying the stubs will turn on Wave-2 (`" ?has_gen"`).
-pub fn xa_xif_sigs_need_gen_p(items: Val, ifm: Val, stypes: Val) -> Val {
+// local
+fn xa_xif_sigs_need_gen_p(items: Val, ifm: Val, stypes: Val) -> Val {
     if items.is_none() {
         None
     } else {
@@ -2842,12 +2927,14 @@ pub fn xa_xif_scan_unit(forms: Val, objid: Val, items: Val, ifm: Val, privmap: V
 }
 
 /// Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
-pub fn xa_uxd_ws_p(ch: i64) -> bool {
+// local
+fn xa_uxd_ws_p(ch: i64) -> bool {
     ((ch == 32) || ((ch == 9) || (ch == 13)))
 }
 
 /// Advance an index past leading horizontal whitespace in a daemon manifest line.
-pub fn xa_uxd_skip_ws_l(s: String, i: i64, end: i64) -> i64 {
+// local
+fn xa_uxd_skip_ws_l(s: String, i: i64, end: i64) -> i64 {
     if (i >= end) {
         i
     } else if al_truthy(&(xa_uxd_ws_p(al_at(s, i)))) {
@@ -2858,7 +2945,8 @@ pub fn xa_uxd_skip_ws_l(s: String, i: i64, end: i64) -> i64 {
 }
 
 /// Trim trailing horizontal whitespace from a daemon manifest line.
-pub fn xa_uxd_trim_ws_r(s: String, l0: i64, i: i64) -> i64 {
+// local
+fn xa_uxd_trim_ws_r(s: String, l0: i64, i: i64) -> i64 {
     if (i <= l0) {
         i
     } else if al_truthy(&(xa_uxd_ws_p(al_at(s, (i - 1))))) {
@@ -2869,7 +2957,8 @@ pub fn xa_uxd_trim_ws_r(s: String, l0: i64, i: i64) -> i64 {
 }
 
 /// Join a base directory and relative file path for daemon manifest resolution.
-pub fn xa_uxd_join_path(dir: String, rel: String) -> String {
+// local
+fn xa_uxd_join_path(dir: String, rel: String) -> String {
     if (dir == ".") {
         rel
     } else if (dir == "/") {
@@ -2880,15 +2969,17 @@ pub fn xa_uxd_join_path(dir: String, rel: String) -> String {
 }
 
 /// Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices).
+// local
 // !caps: !fs-ro
-pub fn xa_uxd_regfile_p(p: Val) -> Val {
+fn xa_uxd_regfile_p(p: Val) -> Val {
     let st = sys_stat(p);
     (pairp(st) && ((nth(2, st) & 61440) == 32768))
 }
 
 /// Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
+// local
 // !caps: !fs-ro
-pub fn xa_uxd_man_loop(text: Val, pos: Val, n: Val, mdir: Val, acc: Val) -> Val {
+fn xa_uxd_man_loop(text: Val, pos: Val, n: Val, mdir: Val, acc: Val) -> Val {
     if (pos >= n) {
         cons(true, reverse(acc))
     } else {
@@ -2913,8 +3004,9 @@ pub fn xa_uxd_man_loop(text: Val, pos: Val, n: Val, mdir: Val, acc: Val) -> Val 
 }
 
 /// Load and parse all source files listed in a compiler-daemon manifest file.
+// local
 // !caps: !fs-ro
-pub fn xa_uxd_read_manifest(mpath: Val, cwd: Val) -> Val {
+fn xa_uxd_read_manifest(mpath: Val, cwd: Val) -> Val {
     if xa_uxd_regfile_p(mpath).is_none() {
         cons(None, concat("manifest file not found: ", mpath))
     } else {
@@ -2924,7 +3016,8 @@ pub fn xa_uxd_read_manifest(mpath: Val, cwd: Val) -> Val {
 }
 
 /// Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
-pub fn xa_uxd_one_line_loop(s: String, i: i64, n: i64, acc: XaCompStrList) -> String {
+// local
+fn xa_uxd_one_line_loop(s: String, i: i64, n: i64, acc: XaCompStrList) -> String {
     if (i >= n) {
         xa_join_rev(acc)
     } else {
@@ -2939,24 +3032,28 @@ pub fn xa_uxd_one_line_loop(s: String, i: i64, n: i64, acc: XaCompStrList) -> St
 }
 
 /// Sanitize an arbitrary message string into a single-line daemon response.
-pub fn xa_uxd_one_line(s: String) -> String {
+// local
+fn xa_uxd_one_line(s: String) -> String {
     xa_uxd_one_line_loop(s, 0, s.len(), None)
 }
 
 /// Write a bounded-timeout reply to a client Unix socket fd and close it.
+// local
 // !caps: !net
-pub fn xa_uxd_reply_close(cfd: Val, msg: Val) -> Val {
+fn xa_uxd_reply_close(cfd: Val, msg: Val) -> Val {
     let _ = unix_write_bounded(cfd, msg, 2000);
     unix_close(cfd)
 }
 
 /// Verify a single capability token requested for daemon eval is empty or `none`.
-pub fn xa_uxd_eval_cap_safe_p(c: String) -> bool {
+// local
+fn xa_uxd_eval_cap_safe_p(c: String) -> bool {
     ((c == "") || (c == "none"))
 }
 
 /// Verify every comma-separated capability token in a daemon eval request is safe (`none`).
-pub fn xa_uxd_eval_caps_list_ok_p(xs: XaCompStrList) -> bool {
+// local
+fn xa_uxd_eval_caps_list_ok_p(xs: XaCompStrList) -> bool {
     if xs.is_none() {
         true
     } else if al_truthy(&(xa_uxd_eval_cap_safe_p(head(xs)))) {
@@ -2967,7 +3064,8 @@ pub fn xa_uxd_eval_caps_list_ok_p(xs: XaCompStrList) -> bool {
 }
 
 /// Reject any daemon `(eval ...)` request asking for capabilities beyond `none`.
-pub fn xa_uxd_eval_caps_ok_p(caps: Val) -> Val {
+// local
+fn xa_uxd_eval_caps_ok_p(caps: Val) -> Val {
     if caps.is_none() {
         true
     } else if stringp(caps) {
@@ -2982,14 +3080,16 @@ pub fn xa_uxd_eval_caps_ok_p(caps: Val) -> Val {
 }
 
 /// Check that a daemon compile request path is a non-empty absolute path starting with `/`.
-pub fn xa_uxd_absolute_path_p(path: Val) -> Val {
+// local
+fn xa_uxd_absolute_path_p(path: Val) -> Val {
     (stringp(path) && ((path.len() > 0) && (al_at(path, 0) == 47)))
 }
 
 /// Validate a 13- or 14-element `compile-v2` daemon request (compiler binary fingerprint and absolute paths) and
 /// read/parse its source or manifest.
+// local
 // !caps: !fs
-pub fn xa_uxd_read_compile_req(req: Val, fingerprint: Val) -> Val {
+fn xa_uxd_read_compile_req(req: Val, fingerprint: Val) -> Val {
     let rlen = xa_list_len(req);
     if (((!(rlen == 13)) && (!(rlen == 14))) || (!(nth(11, req) == fingerprint))) {
         cons(None, "bad compile request or compiler identity mismatch")
@@ -3019,8 +3119,9 @@ pub fn xa_uxd_read_compile_req(req: Val, fingerprint: Val) -> Val {
 /// Compile the `(forms . privmap)` of `xa-expand-user-macros-try` for a daemon `compile-v2` request through the AIR
 /// x86-64 pipeline (request caps, shake, -O2, contracts, trace, and `--no-typecheck`/`--strict-types`, as the cold
 /// `alien` build) and write the ELF.
+// local
 // !caps: (!jit !try !fs)
-pub fn xa_uxd_handle_compile_air(fpm: Val, req: Val) -> Val {
+fn xa_uxd_handle_compile_air(fpm: Val, req: Val) -> Val {
     let caps = nth(3, req);
     let trace_fn = nth(8, req);
     let tfn = (if (stringp(trace_fn) && (trace_fn.len() > 0)) { trace_fn } else { None });
@@ -3045,7 +3146,8 @@ pub fn xa_uxd_handle_compile_air(fpm: Val, req: Val) -> Val {
 }
 
 /// Error payload of a failed `xa-try` (or an error message) as text.
-pub fn xa_uxd_err_text(v: Val) -> Val {
+// local
+fn xa_uxd_err_text(v: Val) -> Val {
     if stringp(v) {
         v
     } else {
@@ -3054,13 +3156,15 @@ pub fn xa_uxd_err_text(v: Val) -> Val {
 }
 
 /// Single-line `ERR <msg>` daemon reply for an error payload.
-pub fn xa_uxd_err_line(v: Val) -> Val {
+// local
+fn xa_uxd_err_line(v: Val) -> Val {
     concat("ERR ", concat(xa_uxd_one_line(xa_uxd_err_text(v)), "\n"))
 }
 
 /// Compile a prepared request inside `xa-try` and return its `OK <bytes>` / `ERR <msg>` reply line.
+// local
 // !caps: (!jit !try !fs)
-pub fn xa_uxd_compile_air_reply(req: Val, fpm: Val) -> Val {
+fn xa_uxd_compile_air_reply(req: Val, fpm: Val) -> Val {
     let res = xa_try(
         (|| {
             xa_uxd_handle_compile_air(fpm, req)
@@ -3074,7 +3178,8 @@ pub fn xa_uxd_compile_air_reply(req: Val, fpm: Val) -> Val {
 }
 
 /// Parse and clamp a 7- or 8-element daemon `(eval ...)` request (checking capability safety, mem/step caps, and optional typecheck mode `nil`/`t`/`strict`).
-pub fn xa_uxd_eval_parse(req: Val) -> Val {
+// local
+fn xa_uxd_eval_parse(req: Val) -> Val {
     let rlen = xa_list_len(req);
     if ((!(rlen == 7)) && (!(rlen == 8))) {
         cons(None, "bad eval request")
@@ -3136,8 +3241,9 @@ pub fn xa_uxd_eval_parse(req: Val) -> Val {
 }
 
 /// Worker-side evaluator running a single parsed `(eval ...)` request inside `xa-jit-sandbox` and formatting `OK`/`ERR`.
+// local
 // !caps: !jit
-pub fn xa_uxd_run_eval(line: Val) -> Val {
+fn xa_uxd_run_eval(line: Val) -> Val {
     let parsed = xa_std_parse_lisp(line);
     if (pairp(head(parsed)).is_none() ||
         al_truthy(&(tail(parsed))) ||
@@ -3167,7 +3273,8 @@ pub fn xa_uxd_eval_worker() -> Val {
 }
 
 /// Inspect a raw daemon `(eval ...)` wire line via pure `xa-std-parse-lisp-try` to decode its optional 8th element (`nil`, `t`, or `strict`).
-pub fn xa_uxd_eval_tc_mode(line: String) -> Val {
+// local
+fn xa_uxd_eval_tc_mode(line: String) -> Val {
     let pres = xa_std_parse_lisp_try(line);
     if (!(al_eq(al_at(pres, 0), sym("ok")))) {
         None
@@ -3189,8 +3296,9 @@ pub fn xa_uxd_eval_tc_mode(line: String) -> Val {
 }
 
 /// Spawn a CPU/AS/time-bounded child compiler subprocess to execute a daemon `(eval ...)` request safely.
+// local
 // !caps: (!exec !net)
-pub fn xa_uxd_handle_eval(cfd: Val, line: String) -> Val {
+fn xa_uxd_handle_eval(cfd: Val, line: String) -> Val {
     let tcm = xa_uxd_eval_tc_mode(line);
     let cmd = (if al_eq(tcm, sym("strict")) { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --strict-types --call xa-uxd-eval-worker" } else { (if (!tcm.is_none()) { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --no-typecheck --call xa-uxd-eval-worker" } else { "exec /usr/bin/timeout --kill-after=1s 5s /usr/bin/prlimit --cpu=3:3 --as=536870912:536870912 --core=0:0 -- \"/proc/$PPID/exe\" --raw --call xa-uxd-eval-worker" }) });
     let res = sys_exec(vec!["/bin/sh", "-c", cmd], concat(line, "\n"));
@@ -3204,8 +3312,9 @@ pub fn xa_uxd_handle_eval(cfd: Val, line: String) -> Val {
 
 /// Parse one `(compile-v2 ...)` wire line (pure `xa-std-parse-lisp-try`), validate it under `xa-try`, read its sources
 /// and expand user macros: `(t req forms . privmap)` or `(nil . err-msg)`.
+// local
 // !caps: (!try !fs !jit)
-pub fn xa_uxd_prep_compile(line: String, fingerprint: Val) -> Val {
+fn xa_uxd_prep_compile(line: String, fingerprint: Val) -> Val {
     let pres = xa_std_parse_lisp_try(line);
     if (!(al_eq(al_at(pres, 0), sym("ok")))) {
         cons(None, "parse error")
@@ -3238,8 +3347,9 @@ pub fn xa_uxd_prep_compile(line: String, fingerprint: Val) -> Val {
 
 /// Handle the control commands of one request line (`(ping)`, `(identity)`, `(eval ...)`, oversized and unknown
 /// requests reply and return t; `(quit)` replies and returns nil); a `(compile-v2 ...)` line returns 'compile.
+// local
 // !caps: (!exec !net)
-pub fn xa_uxd_dispatch_control(cfd: Val, line: Val, fingerprint: Val) -> Val {
+fn xa_uxd_dispatch_control(cfd: Val, line: Val, fingerprint: Val) -> Val {
     if (line == "(ping)") {
         let _ = xa_uxd_reply_close(cfd, "PONG\n");
         true
@@ -3264,8 +3374,9 @@ pub fn xa_uxd_dispatch_control(cfd: Val, line: Val, fingerprint: Val) -> Val {
 }
 
 /// Route one daemon request: control and eval commands plus compiles; returns nil after `(quit)`.
+// local
 // !caps: (!exec !net !try !fs !jit)
-pub fn xa_uxd_dispatch_air(cfd: Val, line: Val, fingerprint: Val) -> Val {
+fn xa_uxd_dispatch_air(cfd: Val, line: Val, fingerprint: Val) -> Val {
     let ctl = xa_uxd_dispatch_control(cfd, line, fingerprint);
     if (!(al_eq(ctl, sym("compile")))) {
         ctl
@@ -3281,16 +3392,18 @@ pub fn xa_uxd_dispatch_air(cfd: Val, line: Val, fingerprint: Val) -> Val {
 }
 
 /// Close the daemon's listening socket and unlink its path (after `(quit)` or an accept failure), returning 0.
+// local
 // !caps: (!net !fs)
-pub fn xa_uxd_shutdown(lfd: Val, sock_path: Val) -> Val {
+fn xa_uxd_shutdown(lfd: Val, sock_path: Val) -> Val {
     let _ = unix_close(lfd);
     let _2 = sys_unlink(sock_path);
     0
 }
 
 /// Accept loop of the warm compile daemon: serve one bounded request line per connection until `(quit)`.
+// local
 // !caps: (!exec !net !try !fs !jit)
-pub fn xa_uxd_loop_air(lfd: Val, sock_path: Val, fingerprint: Val) -> Val {
+fn xa_uxd_loop_air(lfd: Val, sock_path: Val, fingerprint: Val) -> Val {
     let cfd = unix_accept(lfd);
     if cfd.is_none() {
         xa_uxd_shutdown(lfd, sock_path)
@@ -3308,8 +3421,9 @@ pub fn xa_uxd_loop_air(lfd: Val, sock_path: Val, fingerprint: Val) -> Val {
 }
 
 /// Fingerprint this daemon's own executable (`stat` of `/proc/$PPID/exe` from a child shell) as `dev:ino:size:mtime`.
+// local
 // !caps: !exec
-pub fn xa_uxd_self_fingerprint() -> Val {
+fn xa_uxd_self_fingerprint() -> Val {
     let identity = sys_exec(vec!["/bin/sh", "-c", "exec /usr/bin/stat -Lc '%d:%i:%s:%Y' -- \"/proc/$PPID/exe\""], "");
     if (!(head(identity) == 0)) {
         panic!("{}", "could not fingerprint running compiler");
@@ -3333,7 +3447,8 @@ pub fn xa_unix_daemon_serve_air(sock_path: Val) -> Val {
 }
 
 /// Format a non-negative integer as a Lean 4 `Nat` literal (defaulting invalid values to `999` to fail closed).
-pub fn xa_lean_nat(n: Val) -> Val {
+// local
+fn xa_lean_nat(n: Val) -> Val {
     if (numberp(n) && (n >= 0)) {
         n.to_string()
     } else {
@@ -3342,7 +3457,8 @@ pub fn xa_lean_nat(n: Val) -> Val {
 }
 
 /// Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel).
-pub fn xa_lean_int(n: Val) -> Val {
+// local
+fn xa_lean_int(n: Val) -> Val {
     if numberp(n).is_none() {
         "18446744073709551616"
     } else if (n < 0) {
@@ -3358,7 +3474,8 @@ pub fn xa_lean_push_invalid(op: Val, acc: Val) -> Val {
 }
 
 /// Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement.
-pub fn xa_lean_push_br(op: Val, lbl: Val, nextva: Val, tbl: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_br(op: Val, lbl: Val, nextva: Val, tbl: Val, acc: Val) -> Val {
     let dst = xa_sb_get_val(lbl, tbl);
     if dst.is_none() {
         xa_lean_push_invalid(op, acc)
@@ -3369,7 +3486,8 @@ pub fn xa_lean_push_br(op: Val, lbl: Val, nextva: Val, tbl: Val, acc: Val) -> Va
 }
 
 /// Emit a `.branchRel8` Lean 4 `RawEncCheck` with the resolved 8-bit short-branch displacement.
-pub fn xa_lean_push_br8(op: Val, lbl: Val, nextva: Val, tbl: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_br8(op: Val, lbl: Val, nextva: Val, tbl: Val, acc: Val) -> Val {
     let dst = xa_sb_get_val(lbl, tbl);
     if dst.is_none() {
         xa_lean_push_invalid(op, acc)
@@ -3380,7 +3498,8 @@ pub fn xa_lean_push_br8(op: Val, lbl: Val, nextva: Val, tbl: Val, acc: Val) -> V
 }
 
 /// Emit a `.regReg` Lean 4 `RawEncCheck` recording opcode and register operand indices.
-pub fn xa_lean_push_regreg(op: Val, dst: Val, src: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_regreg(op: Val, dst: Val, src: Val, acc: Val) -> Val {
     cons(
         xa_cat5(".regReg ", xa_lean_nat(op), " ", xa_lean_nat(dst), concat(" ", xa_lean_nat(src))),
         acc
@@ -3388,51 +3507,59 @@ pub fn xa_lean_push_regreg(op: Val, dst: Val, src: Val, acc: Val) -> Val {
 }
 
 /// Emit a `.regMem` Lean 4 `RawEncCheck` recording opcode, register, base register, and displacement.
-pub fn xa_lean_push_regmem(op: Val, reg: Val, base: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_regmem(op: Val, reg: Val, base: Val, disp: Val, acc: Val) -> Val {
     let p1 = xa_cat5(".regMem ", xa_lean_nat(op), " ", xa_lean_nat(reg), " ");
     cons(xa_cat4(p1, xa_lean_nat(base), " ", xa_lean_int(disp)), acc)
 }
 
 /// Emit a `.memImm32` Lean 4 `RawEncCheck` for a `mov qword [base+disp], imm32` store (opcode 142 `mov-mi64`, e.g. the
 /// `-O2` GC slot-count stores and nil fills of `xa-gcd-rewrite`), recording base register, displacement, and immediate.
-pub fn xa_lean_push_memimm(op: Val, base: Val, disp: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_memimm(op: Val, base: Val, disp: Val, imm: Val, acc: Val) -> Val {
     let p1 = xa_cat5(".memImm32 ", xa_lean_nat(op), " ", xa_lean_nat(base), " ");
     cons(xa_cat4(p1, xa_lean_int(disp), " ", xa_lean_int(imm)), acc)
 }
 
 /// Emit a `.sibOp` Lean 4 `RawEncCheck` recording opcode, register, base, index, scale, and displacement.
-pub fn xa_lean_push_sib(op: Val, reg: Val, base: Val, idx: Val, scale: Val, disp: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_sib(op: Val, reg: Val, base: Val, idx: Val, scale: Val, disp: Val, acc: Val) -> Val {
     let p1 = xa_cat5(".sibOp ", xa_lean_nat(op), " ", xa_lean_nat(reg), " ");
     let p2 = xa_cat5(xa_lean_nat(base), " ", xa_lean_nat(idx), " ", xa_lean_nat(scale));
     cons(xa_cat4(p1, p2, " ", xa_lean_int(disp)), acc)
 }
 
 /// Emit a `.vexOp` Lean 4 `RawEncCheck` recording a 3-register AVX/VEX opcode and operand register indices.
-pub fn xa_lean_push_vex(op: Val, dst: Val, src1: Val, src2: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_vex(op: Val, dst: Val, src1: Val, src2: Val, acc: Val) -> Val {
     let p1 = xa_cat5(".vexOp ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
     cons(xa_cat4(p1, xa_lean_nat(src1), " ", xa_lean_nat(src2)), acc)
 }
 
 /// Emit a `.vexImm` Lean 4 `RawEncCheck` recording a VEX opcode with an 8-bit immediate.
-pub fn xa_lean_push_veximm(op: Val, dst: Val, src: Val, imm8: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_veximm(op: Val, dst: Val, src: Val, imm8: Val, acc: Val) -> Val {
     let p1 = xa_cat5(".vexImm ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
     cons(xa_cat4(p1, xa_lean_nat(src), " ", xa_lean_nat(imm8)), acc)
 }
 
 /// Emit a `.aluImm32` Lean 4 `RawEncCheck` recording an ALU/TLS immediate instruction.
-pub fn xa_lean_push_aluimm(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_aluimm(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
     let p1 = xa_cat5(".aluImm32 ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
     cons(concat(p1, xa_lean_int(imm)), acc)
 }
 
 /// Emit a `.shiftImm` Lean 4 `RawEncCheck` recording a shift-by-immediate instruction.
-pub fn xa_lean_push_shiftimm(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_shiftimm(op: Val, dst: Val, imm: Val, acc: Val) -> Val {
     let p1 = xa_cat5(".shiftImm ", xa_lean_nat(op), " ", xa_lean_nat(dst), " ");
     cons(concat(p1, xa_lean_int(imm)), acc)
 }
 
 /// Emit a `.movImm64` Lean 4 `RawEncCheck` recording a 64-bit immediate move.
-pub fn xa_lean_push_movimm(dst: Val, imm: Val, acc: Val) -> Val {
+// local
+fn xa_lean_push_movimm(dst: Val, imm: Val, acc: Val) -> Val {
     cons(xa_cat4(".movImm64 ", xa_lean_nat(dst), " ", xa_lean_int(imm)), acc)
 }
 
@@ -3611,7 +3738,8 @@ pub fn xa_lean_collect_ir_raw(insts: Val, pos: Val, vbase: Val, tbl: Val, acc: V
 }
 
 /// Format a non-empty list of Lean 4 check terms as an indented `[ ... ]` list literal.
-pub fn xa_lean_fmt_items_loop(items: Val, first: Val, acc: Val) -> Val {
+// local
+fn xa_lean_fmt_items_loop(items: Val, first: Val, acc: Val) -> Val {
     if items.is_none() {
         xa_join_rev(cons("  ]\n", acc))
     } else {
@@ -3621,7 +3749,8 @@ pub fn xa_lean_fmt_items_loop(items: Val, first: Val, acc: Val) -> Val {
 }
 
 /// Format a list of Lean 4 `RawEncCheck` terms (or `[]` when empty).
-pub fn xa_lean_fmt_checks(items: Val) -> Val {
+// local
+fn xa_lean_fmt_checks(items: Val) -> Val {
     if items.is_none() {
         "  []\n"
     } else {
@@ -3638,7 +3767,8 @@ pub fn xa_lean_format_live_ir(items: Val) -> Val {
 }
 
 /// Escape backslashes, quotes, and control characters when serializing IR string operands to S-expressions.
-pub fn xa_ir_sexp_esc_loop(s: Val, i: Val, start: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_ir_sexp_esc_loop(s: Val, i: Val, start: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         if acc.is_none() {
             xa_cat3("\"", s, "\"")
@@ -3694,7 +3824,8 @@ pub fn xa_ir_sexp_esc(s: Val) -> Val {
 }
 
 /// Format a single IR instruction argument (number, string, bool, or symbol) as S-expression text.
-pub fn xa_ir_sexp_arg(v: Val) -> Val {
+// local
+fn xa_ir_sexp_arg(v: Val) -> Val {
     if numberp(v) {
         v.to_string()
     } else if stringp(v) {
@@ -3720,7 +3851,8 @@ pub fn xa_ir_sexp_args_loop(args: Val, acc: Val) -> Val {
 }
 
 /// Format one IR instruction tuple as a single-line S-expression (summarizing opcode 48 ASCII blobs by byte length).
-pub fn xa_ir_sexp_inst(ins: Val) -> Val {
+// local
+fn xa_ir_sexp_inst(ins: Val) -> Val {
     let op = head(ins);
     if (op == 48) {
         let arg = nth(1, ins);
@@ -3755,7 +3887,8 @@ pub fn xa_ir_sexp_inst(ins: Val) -> Val {
 }
 
 /// Serialize a list of IR instructions into an S-expression list body.
-pub fn xa_ir_sexp_list_loop(insts: Val, acc: Val) -> Val {
+// local
+fn xa_ir_sexp_list_loop(insts: Val, acc: Val) -> Val {
     if insts.is_none() {
         xa_join_rev(cons(")", acc))
     } else {
@@ -3786,7 +3919,8 @@ pub fn xa_emit_raw_ir_gas_to(codeinsts: Val, out_path: Val) -> Val {
 }
 
 /// Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word).
-pub fn xa_enc_chunk_len(ch: Val) -> Val {
+// local
+fn xa_enc_chunk_len(ch: Val) -> Val {
     if stringp(ch) {
         ch.len()
     } else if (ch < 0) {
@@ -3806,7 +3940,8 @@ pub fn xa_enc_chunks_len(chs: Val, acc: Val) -> Val {
 }
 
 /// Verify every instruction's `xa-inst-size` prediction matches its actual `xa-enc-inst-raw` byte length and final `codeend`.
-pub fn xa_check_enc_sizes_loop(insts: Val, pos: Val, codeend: Val, tbl: Val, idx: Val) -> Val {
+// local
+fn xa_check_enc_sizes_loop(insts: Val, pos: Val, codeend: Val, tbl: Val, idx: Val) -> Val {
     if insts.is_none() {
         if (!(pos == codeend)) {
             panic!("{}", xa_cat4("enc-size total mismatch: pos=", pos.to_string(), " codeend=", codeend.to_string()));
@@ -3845,7 +3980,8 @@ pub fn xa_check_enc_sizes(codeinsts: Val) -> Val {
 }
 
 /// SHA-256 round constants.
-pub fn xa_xif_sha_k() -> Val {
+// local
+fn xa_xif_sha_k() -> Val {
     vec![
         1116352408,
         1899447441,
@@ -3915,12 +4051,14 @@ pub fn xa_xif_sha_k() -> Val {
 }
 
 /// 32-bit right rotation of `x` by `n`.
-pub fn xa_xif_rotr(x: Val, n: Val) -> Val {
+// local
+fn xa_xif_rotr(x: Val, n: Val) -> Val {
     ((x >> (n & 63)) | al_wrap(((x & al_wrap((al_wrap((1 << (n & 63))) - 1))) << (al_wrap((32 - n)) & 63))))
 }
 
 /// Padded message of `s` as a byte vector (a multiple of 64 bytes).
-pub fn xa_xif_sha_pad(s: Val) -> Val {
+// local
+fn xa_xif_sha_pad(s: Val) -> Val {
     let n = s.len();
     let r0 = cons(128, xa_obj_unpack_str(s, 0, n, None));
     let z = (al_wrap((56 - al_mod(al_wrap((n + 1)), 64))) & 63);
@@ -3929,7 +4067,8 @@ pub fn xa_xif_sha_pad(s: Val) -> Val {
 }
 
 /// Message schedule word `t` of the block at byte offset `off`, from the reversed list `ws` of words `0..t-1`.
-pub fn xa_xif_sha_w(m: Val, off: Val, t: Val, ws: Val) -> Val {
+// local
+fn xa_xif_sha_w(m: Val, off: Val, t: Val, ws: Val) -> Val {
     if (t < 16) {
         (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((4 * t))))) << 24)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 1))))) << 16)) | (al_wrap((al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 2))))) << 8)) | al_vec_ref(m, al_wrap((off + al_wrap((al_wrap((4 * t)) + 3))))))))
     } else {
@@ -3944,7 +4083,8 @@ pub fn xa_xif_sha_w(m: Val, off: Val, t: Val, ws: Val) -> Val {
 }
 
 /// The 64 schedule words of the block at `off`, in reverse order.
-pub fn xa_xif_sha_sched(m: Val, off: Val, t: Val, ws: Val) -> Val {
+// local
+fn xa_xif_sha_sched(m: Val, off: Val, t: Val, ws: Val) -> Val {
     if (t >= 64) {
         ws
     } else {
@@ -3953,7 +4093,8 @@ pub fn xa_xif_sha_sched(m: Val, off: Val, t: Val, ws: Val) -> Val {
 }
 
 /// Compression rounds `t..63` over the working state `st` (`(a b c d e f g h)`) with schedule vector `w`.
-pub fn xa_xif_sha_rounds(st: Val, w: Val, t: Val, k: Val) -> Val {
+// local
+fn xa_xif_sha_rounds(st: Val, w: Val, t: Val, k: Val) -> Val {
     if (t >= 64) {
         st
     } else {
@@ -3976,7 +4117,8 @@ pub fn xa_xif_sha_rounds(st: Val, w: Val, t: Val, k: Val) -> Val {
 }
 
 /// Pairwise 32-bit sums of state lists `xs` and `ys`.
-pub fn xa_xif_sha_add(xs: Val, ys: Val, acc: Val) -> Val {
+// local
+fn xa_xif_sha_add(xs: Val, ys: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -3985,7 +4127,8 @@ pub fn xa_xif_sha_add(xs: Val, ys: Val, acc: Val) -> Val {
 }
 
 /// Hash state after the blocks of padded message `m` from byte offset `off`.
-pub fn xa_xif_sha_blocks(m: Val, off: Val, hs: Val, k: Val) -> Val {
+// local
+fn xa_xif_sha_blocks(m: Val, off: Val, hs: Val, k: Val) -> Val {
     if (off >= m.len()) {
         hs
     } else {
@@ -3995,7 +4138,8 @@ pub fn xa_xif_sha_blocks(m: Val, off: Val, hs: Val, k: Val) -> Val {
 }
 
 /// Eight lowercase hex digits of the 32-bit word `x`, consed onto `acc` for xa-join-rev.
-pub fn xa_xif_sha_hex8(x: Val, i: Val, acc: Val) -> Val {
+// local
+fn xa_xif_sha_hex8(x: Val, i: Val, acc: Val) -> Val {
     if (i < 0) {
         acc
     } else {
@@ -4013,7 +4157,8 @@ pub fn xa_xif_sha256_hex(s: Val) -> Val {
 }
 
 /// Hex digits of every state word of `hs`, consed in order for xa-join-rev.
-pub fn xa_xif_sha_hex_loop(hs: Val, acc: Val) -> Val {
+// local
+fn xa_xif_sha_hex_loop(hs: Val, acc: Val) -> Val {
     if hs.is_none() {
         acc
     } else {
@@ -4027,7 +4172,8 @@ pub fn xa_xif_abi_field_p(f: Val, k: Val) -> Val {
 }
 
 /// Field `(k ...)` of `abi-entry` record `m`, else nil.
-pub fn xa_xif_abi_field(m: Val, k: Val) -> Val {
+// local
+fn xa_xif_abi_field(m: Val, k: Val) -> Val {
     if (!pairp(m)) {
         None
     } else if al_truthy(&(xa_xif_abi_field_p(head(m), k))) {
@@ -4038,12 +4184,14 @@ pub fn xa_xif_abi_field(m: Val, k: Val) -> Val {
 }
 
 /// True for an `(abi-entry ...)` record form.
-pub fn xa_xif_abi_entry_p(m: Val) -> Val {
+// local
+fn xa_xif_abi_entry_p(m: Val) -> Val {
     (pairp(m) && (symbolp(head(m)) && (string_downcase(head(m).to_string()) == "abi-entry")))
 }
 
 /// Record fields of `m` (after the head and the two names) without the `obj` field.
-pub fn xa_xif_abi_no_obj(fs: Val, acc: Val) -> Val {
+// local
+fn xa_xif_abi_no_obj(fs: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
     } else if al_truthy(&(xa_xif_abi_field_p(head(fs), "obj"))) {
@@ -4065,7 +4213,8 @@ pub fn xa_xif_abi_entry_wsym(m: Val) -> Val {
 }
 
 /// True when every element of `xs` is a rep symbol (`val`, `i64`, `f64`).
-pub fn xa_xif_abi_reps_p(xs: Val) -> Val {
+// local
+fn xa_xif_abi_reps_p(xs: Val) -> Val {
     if xs.is_none() {
         true
     } else if (!pairp(xs)) {
@@ -4082,7 +4231,8 @@ pub fn xa_xif_abi_reps_p(xs: Val) -> Val {
 }
 
 /// True when every element of `xs` is a dropped guard `(I FACT)` with a non-negative index.
-pub fn xa_xif_abi_guards_p(xs: Val) -> Val {
+// local
+fn xa_xif_abi_guards_p(xs: Val) -> Val {
     if xs.is_none() {
         true
     } else if (!pairp(xs)) {
@@ -4095,7 +4245,8 @@ pub fn xa_xif_abi_guards_p(xs: Val) -> Val {
 }
 
 /// Count `(ngpr . nfp)` representations in rep list `rs`.
-pub fn xa_xif_abi_cnt_reps(rs: Val, ng: Val, nf: Val) -> Val {
+// local
+fn xa_xif_abi_cnt_reps(rs: Val, ng: Val, nf: Val) -> Val {
     if rs.is_none() {
         cons(ng, nf)
     } else if (head(rs).to_string() == "f64") {
@@ -4106,7 +4257,8 @@ pub fn xa_xif_abi_cnt_reps(rs: Val, ng: Val, nf: Val) -> Val {
 }
 
 /// True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
-pub fn xa_xif_abi_worker_kind_ok_p(k: Val, tgt: Val, ps: Val, rs: Val) -> Val {
+// local
+fn xa_xif_abi_worker_kind_ok_p(k: Val, tgt: Val, ps: Val, rs: Val) -> Val {
     let nrs = xa_list_len(rs);
     let nps = xa_list_len(ps);
     let rc = xa_xif_abi_cnt_reps(rs, 0, 0);
@@ -4262,7 +4414,8 @@ pub fn xa_xif_abi_entry_valid_p(m: Val) -> Val {
 }
 
 /// True for an interface item `(xif-meta (abi-entry ...))`.
-pub fn xa_xif_abi_item_p(it: Val) -> Val {
+// local
+fn xa_xif_abi_item_p(it: Val) -> Val {
     if al_truthy(&(xa_xif_item_kind_p(it, "xif-meta"))) {
         (if pairp(tail(it)) { xa_xif_abi_entry_p(nth(1, it)) } else { None })
     } else {
@@ -4272,7 +4425,8 @@ pub fn xa_xif_abi_item_p(it: Val) -> Val {
 
 /// Items `items` without every stale `abi-entry` record (malformed, another ABI version, or a worker symbol that no
 /// longer matches the record), consed in order onto `acc`.
-pub fn xa_xif_abi_entry_stale_loop(items: Val, acc: Val) -> Val {
+// local
+fn xa_xif_abi_entry_stale_loop(items: Val, acc: Val) -> Val {
     if items.is_none() {
         reverse(acc)
     } else if (al_truthy(&(xa_xif_abi_item_p(head(items)))) &&
@@ -4294,7 +4448,8 @@ pub fn xa_xif_abi_entry_stale_items(items: Val) -> Val {
 }
 
 /// True when some item of `items` is an `abi-entry` record.
-pub fn xa_xif_abi_any_p(items: Val) -> Val {
+// local
+fn xa_xif_abi_any_p(items: Val) -> Val {
     if items.is_none() {
         None
     } else if al_truthy(&(xa_xif_abi_item_p(head(items)))) {
@@ -4305,7 +4460,8 @@ pub fn xa_xif_abi_any_p(items: Val) -> Val {
 }
 
 /// Parse a non-negative decimal integer string into a fixnum (defaults to 0 on empty/non-digit input).
-pub fn xa_xao_parse_uid_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
+// local
+fn xa_xao_parse_uid_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
@@ -4319,7 +4475,8 @@ pub fn xa_xao_parse_uid_loop(s: Val, i: Val, n: Val, acc: Val) -> Val {
 }
 
 /// Convert a unit-index string argument into its non-negative integer unit id.
-pub fn xa_xao_parse_uid(s: Val) -> Val {
+// local
+fn xa_xao_parse_uid(s: Val) -> Val {
     if (stringp(s) && (s.len() > 0)) {
         xa_xao_parse_uid_loop(s, 0, s.len(), 0)
     } else {
@@ -4328,7 +4485,8 @@ pub fn xa_xao_parse_uid(s: Val) -> Val {
 }
 
 /// Tail-recursively walk a worklist of form lists to test whether any `(import ...)` declaration appears.
-pub fn xa_xao_unit_has_import_stk(stk: Val) -> Val {
+// local
+fn xa_xao_unit_has_import_stk(stk: Val) -> Val {
     if stk.is_none() {
         None
     } else if pairp(head(stk)).is_none() {
@@ -4350,12 +4508,14 @@ pub fn xa_xao_unit_has_import_stk(stk: Val) -> Val {
 }
 
 /// Check whether a unit's top-level or module-body forms contain any `(import ...)` declaration.
-pub fn xa_xao_unit_has_import_p(forms: Val) -> Val {
+// local
+fn xa_xao_unit_has_import_p(forms: Val) -> Val {
     xa_xao_unit_has_import_stk(vec![forms])
 }
 
 /// Collect lowercase export names from `(export ...)` forms inside a module body into an AVL set.
-pub fn xa_xao_mod_export_set(body: Val, acc: Val) -> Val {
+// local
+fn xa_xao_mod_export_set(body: Val, acc: Val) -> Val {
     if pairp(body).is_none() {
         acc
     } else {
@@ -4369,7 +4529,8 @@ pub fn xa_xao_mod_export_set(body: Val, acc: Val) -> Val {
 }
 
 /// Insert each symbol in an `(export ...)` tail into `acc`.
-pub fn xa_xao_mod_export_syms(xs: Val, acc: Val) -> Val {
+// local
+fn xa_xao_mod_export_syms(xs: Val, acc: Val) -> Val {
     if pairp(xs).is_none() {
         acc
     } else {
@@ -4383,7 +4544,8 @@ pub fn xa_xao_mod_export_syms(xs: Val, acc: Val) -> Val {
 }
 
 /// Return true if any `defmacro` inside a module body is exported, malformed, reserved, nested, or macro-generating.
-pub fn xa_xao_mod_body_exp_mac_p(body: Val, exps: Val) -> Val {
+// local
+fn xa_xao_mod_body_exp_mac_p(body: Val, exps: Val) -> Val {
     if pairp(body).is_none() {
         None
     } else {
@@ -4411,7 +4573,8 @@ pub fn xa_xao_mod_body_exp_mac_p(body: Val, exps: Val) -> Val {
 }
 
 /// Return true if `forms` contains any top-level, exported-module, nested, malformed, or macro-generating `defmacro`.
-pub fn xa_xao_unit_has_exp_mac_p(forms: Val) -> Val {
+// local
+fn xa_xao_unit_has_exp_mac_p(forms: Val) -> Val {
     if pairp(forms).is_none() {
         None
     } else {
@@ -4460,7 +4623,8 @@ pub fn xa_xao_special_form_p(nm: Val) -> Val {
 
 /// Collect top-level (non-module) public def/struct/data/type/defmacro names defined in a unit into a list of lowercase
 /// strings; macro names let a sibling's macro-time use of this unit's macro force the full prelude.
-pub fn xa_xao_collect_pub_defs(forms: Val, acc: Val) -> Val {
+// local
+fn xa_xao_collect_pub_defs(forms: Val, acc: Val) -> Val {
     if pairp(forms).is_none() {
         if acc.is_none() {
             None
@@ -4510,7 +4674,8 @@ pub fn xa_xao_collect_pub_defs(forms: Val, acc: Val) -> Val {
 }
 
 /// Record every non-local, non-special-form evaluated value/type reference from `todo` into AVL set `acc`.
-pub fn xa_xao_collect_todo_ext_refs(todo: Val, hmap: Val, tmap: Val, mmap: Val, acc: Val) -> Val {
+// local
+fn xa_xao_collect_todo_ext_refs(todo: Val, hmap: Val, tmap: Val, mmap: Val, acc: Val) -> Val {
     if todo.is_none() {
         acc
     } else {

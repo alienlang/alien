@@ -47,6 +47,7 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
 }
 
 /** Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`). */
+// local
 function xaModAlphaP(c) {
   return (
     (al_bool((c >= 65n)) && al_bool((c <= 90n))) ||
@@ -55,11 +56,13 @@ function xaModAlphaP(c) {
 }
 
 /** Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`). */
+// local
 function xaModRestP(c) {
   return al_or(xaModAlphaP(c), () => ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_equal(c, 45n)));
 }
 
 /** Tail-recursive character check over positions `1..n-1` of a single module name or alias segment. */
+// local
 function xaModValidSegLoop(s, i, n) {
   if ((i >= n)) {
     return true;
@@ -71,6 +74,7 @@ function xaModValidSegLoop(s, i, n) {
 }
 
 /** Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`). */
+// local
 function xaModValidSegP(s) {
   return (
     stringp(s)
@@ -88,6 +92,7 @@ function xaModValidSegP(s) {
 }
 
 /** Tail-recursive validator for dotted module names ensuring 1–8 non-empty valid segments separated by `.`. */
+// local
 function xaModValidNameLoop(s, i, n, dotstart, segCnt) {
   if ((i >= n)) {
     return (al_bool((i > dotstart)) && al_bool((segCnt <= 8n)));
@@ -169,6 +174,7 @@ function xaModCheckNoSlashSym(sym_2, what) {
 }
 
 /** Lowercase name of a `(trait (Name a) ...)` declaration inside a module, rejecting a hand-written `/`. */
+// local
 function xaModTraitDeclName(f, mname) {
   const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
   if ((pairp(hdr) && symbolp(head(hdr)))) {
@@ -210,6 +216,7 @@ function xaModTraitDefEntryP(m) {
  * method is exported, kept private and imported exactly as a declared one is. The `:super` clause and its
  * operand name no method and are skipped; a malformed method is left for the trait validator to report.
  */
+// local
 function xaModTraitMethodNames(ms, mname, acc) {
   if ((pairp(ms) === null)) {
     return reverse(acc);
@@ -228,6 +235,7 @@ function xaModTraitMethodNames(ms, mname, acc) {
 }
 
 /** Maps each trait a module declares to its method names, so `(export Ord)` exports the trait's methods with it. */
+// local
 function xaModTraitExpMap(body, mname, acc) {
   if ((body === null)) {
     return acc;
@@ -248,6 +256,7 @@ function xaModTraitExpMap(body, mname, acc) {
  * Extends an export list with the methods of every exported trait: exporting a trait exports the interface it
  * declares, while an unexported trait and its methods stay private to the module.
  */
+// local
 function xaModAddTraitExports(exps, tmap, acc) {
   if ((exps === null)) {
     return reverse(acc);
@@ -279,6 +288,7 @@ function xaModAddStructDefs(nstr, fields, defmap) {
  * Registers generated `<variant>-<field>` accessor names in a module's definition table, stopping at an improper
  * tail so the post-expansion variant validator reports the malformed spec.
  */
+// local
 function xaModAddDataVarDefs(vname, fspecs, defmap) {
   if ((!pairp(fspecs))) {
     return defmap;
@@ -292,6 +302,7 @@ function xaModAddDataVarDefs(vname, fspecs, defmap) {
  * Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
  * rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
  */
+// local
 function xaModAddDataVars(tname, vars, defmap, adtset, mname) {
   if ((!pairp(vars))) {
     return cons(defmap, adtset);
@@ -309,6 +320,7 @@ function xaModAddDataVars(tname, vars, defmap, adtset, mname) {
 }
 
 /** Collects and validates bare symbol names from an `(export ...)` declaration inside a module. */
+// local
 function xaModAddExportsLoop(syms, mname, exps) {
   if ((syms === null)) {
     return exps;
@@ -346,6 +358,7 @@ function xaModPrescanTypes(body, acc) {
  * Rejects a module-level `type`/`struct`/`data` name that is empty, starts with `!`, or is a builtin type name
  * (`i64`, `str`, `t`, `any`, ...): flattening would rebind it to `<mod>/<name>` in every importer's annotations.
  */
+// local
 function xaModChkTypeName(tname, mname) {
   if ((al_equal(al_len(tname), 0n) ||
     al_equal(al_at(tname, 0n), 33n) ||
@@ -357,6 +370,7 @@ function xaModChkTypeName(tname, mname) {
 }
 
 /** Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise. */
+// local
 function xaModSymListLen(xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -368,6 +382,7 @@ function xaModSymListLen(xs, acc) {
 }
 
 /** Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil. */
+// local
 function xaModTryTypeHdr(hdr) {
   if ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true))))) {
     return cons(stringDowncase(al_str(hdr)), 0n);
@@ -384,6 +399,7 @@ function xaModTryTypeHdr(hdr) {
 }
 
 /** Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints. */
+// local
 function xaModPrescanTypesSafe(body, acc) {
   if ((body === null)) {
     return acc;
@@ -411,6 +427,7 @@ function xaModPrescanTypesSafe(body, acc) {
 }
 
 /** Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items. */
+// local
 function xaModPrescanExpSyms(syms, acc) {
   if ((syms === null)) {
     return acc;
@@ -424,6 +441,7 @@ function xaModPrescanExpSyms(syms, acc) {
 }
 
 /** Walks a module body collecting all declared export names into an AVL set. */
+// local
 function xaModPrescanModExports(body, acc) {
   if ((body === null)) {
     return acc;
@@ -480,6 +498,7 @@ function xaModPrescanModExptyps(forms, acc) {
 }
 
 /** Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints. */
+// local
 function xaModScanImpOpts(opts, hasas, hasonly, onlyset) {
   if ((pairp(opts) === null)) {
     return [hasas, hasonly, onlyset];
@@ -509,6 +528,7 @@ function xaModScanImpOpts(opts, hasas, hasonly, onlyset) {
 }
 
 /** Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`. */
+// local
 function xaModPutImpTdecls(ks, typmap, hasonly, onlyset, stbl) {
   if ((ks === null)) {
     return stbl;
@@ -524,6 +544,7 @@ function xaModPutImpTdecls(ks, typmap, hasonly, onlyset, stbl) {
 }
 
 /** Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope. */
+// local
 function xaModScanImpDecls(impform, modExptyps, decls) {
   if ((al_truthy(xaAsmProperListP(impform)) && pairp(tail(impform)) && symbolp(nth(1n, impform)))) {
     const tname = stringDowncase(al_str(nth(1n, impform)));
@@ -670,6 +691,7 @@ function xaModVerifyExports(exps, defmap, mname, acc) {
 }
 
 /** Collects the set of `defmacro` names defined inside a module body for import-clash and hygiene checks. */
+// local
 function xaModMacroNames(body, acc) {
   if ((body === null)) {
     return acc;
@@ -775,6 +797,7 @@ function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt, globalDecls,
 }
 
 /** Validates an `:only (...)` import list against the target module's export table. */
+// local
 function xaModParseOnlyList(syms, tname, expmap, onlyset) {
   if ((syms === null)) {
     return onlyset;
@@ -835,6 +858,7 @@ function xaModParseImpOpts(opts, tname, expmap, alias, onlyset, hasonly) {
  * isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
  * other imports.
  */
+// local
 function xaModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, macset, partial) {
   if ((keys === null)) {
     return unqual;
@@ -957,6 +981,7 @@ function xaModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap,
 }
 
 /** Tests whether a module exports a declared `struct` or `data` type of the given name. */
+// local
 function xaModIsExportedTypeP(tmod, nm, modmap) {
   const mhit = xaAvlGet(tmod, modmap);
   if ((mhit === null)) {
@@ -1000,6 +1025,7 @@ function xaModIsNullaryAdtP(nm, adtset) {
  * Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
  * pattern variable).
  */
+// local
 function xaModIsAdtCtorP(nm, unqual, env) {
   const curmod = nth(0n, env);
   const adtset = nth(3n, env);
@@ -1099,6 +1125,7 @@ function xaModRwSym(s, lex, istype, env) {
 }
 
 /** Explicit-stack helper qualifying all sub-expressions inside a compound type annotation during module rewriting. */
+// local
 function xaModRwTypeList(xs, tpset, env, kstk) {
   if ((xs === null)) {
     return xaModRwTypeCont(null, tpset, env, kstk);
@@ -1111,6 +1138,7 @@ function xaModRwTypeList(xs, tpset, env, kstk) {
  * Qualifies user-defined type names inside a type expression while preserving `!T` unique annotations and
  * type parameters.
  */
+// local
 function xaModRwTypeEval(texpr, tpset, env, kstk) {
   if (symbolp(texpr)) {
     const s = al_str(texpr);
@@ -1136,6 +1164,7 @@ function xaModRwTypeEval(texpr, tpset, env, kstk) {
  * Qualifies a `dyn` spec (Wave-T18): the trait name resolves like an impl header's trait, and the argument
  * types (effect arguments stay as written) through the type scope.
  */
+// local
 function xaModRwDynSpec(spec, tpset, env) {
   if (symbolp(spec)) {
     return xaModRwSym(spec, null, null, env);
@@ -1147,6 +1176,7 @@ function xaModRwDynSpec(spec, tpset, env) {
 }
 
 /** Continuation step of `xa-mod-rw-type-eval` rebuilding rewritten compound type lists. */
+// local
 function xaModRwTypeCont(val, tpset, env, kstk) {
   if ((kstk === null)) {
     return val;
@@ -1220,6 +1250,7 @@ function xaModCtrSpecP(texpr, tpset, env) {
 }
 
 /** Worklist worker of `xa-mod-ctr-spec-p` over the types on `stk`, bounded by a node budget (nil past it). */
+// local
 function xaModSpecLeafP(stk, tpset, env, n) {
   if (((pairp(stk) === null) || (n > 4096n))) {
     return null;
@@ -1242,6 +1273,7 @@ function xaModSpecLeafP(stk, tpset, env, n) {
  * `xa-mod-rw-type-lex`, and every other part (a key, the `:opt` marker, `&open` and its row, a malformed item) as a
  * plain type, as before; an improper tail stays verbatim for the record validator.
  */
+// local
 function xaModRwRecItems(items, tpset, env, lex, acc) {
   if ((pairp(items) === null)) {
     return xaRevPrepend(acc, items);
@@ -1263,6 +1295,7 @@ function xaModRwRecItems(items, tpset, env, lex, acc) {
  * Cheap shape gate for a Wave-T12 refinement spec `(Base binder pred ...)` (a symbol base, a symbol binder and only
  * call-shaped predicates), so ordinary type annotations never pay for the module type-arity map.
  */
+// local
 function xaModRspecShapeP(texpr) {
   return (
     pairp(texpr)
@@ -1328,6 +1361,7 @@ function xaModRspecKind(texpr, tpset, env) {
 }
 
 /** Adds each type arity of `src` that the module map `acc` does not already carry. */
+// local
 function xaModMergeArities(ks, src, acc) {
   if ((ks === null)) {
     return acc;
@@ -1451,6 +1485,7 @@ function xaMtpRecItems(items, tpset, mlex, env, sc, acc) {
  * True for the nullable `(? T)` and multi-value `(values T ...)` type wrappers, through which the desugaring reads a
  * refinement spec (`xa-ref-unwrap-opt`, `xa-ref-rw-values-slots`), as proper lists.
  */
+// local
 function xaModWrapTypeP(texpr) {
   return (
     pairp(texpr)
@@ -1471,6 +1506,7 @@ function xaModWrapTypeP(texpr) {
 }
 
 /** `xa-mod-rw-type-lex` over the elements of a type wrapper (`xa-mod-wrap-type-p`) under the same lexical scope. */
+// local
 function xaModRwWrapTypes(ts, tpset, env, lex, acc) {
   if ((pairp(ts) === null)) {
     return reverse(acc);
@@ -1480,6 +1516,7 @@ function xaModRwWrapTypes(ts, tpset, env, lex, acc) {
 }
 
 /** `xa-mtp-rtype` over the elements of a template type wrapper under the same template scope. */
+// local
 function xaMtpWrapTypes(ts, tpset, mlex, env, sc, acc) {
   if ((pairp(ts) === null)) {
     return reverse(acc);
@@ -1492,6 +1529,7 @@ function xaMtpWrapTypes(ts, tpset, mlex, env, sc, acc) {
  * True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
  * `xa-mtp-type` rewrites as one hole.
  */
+// local
 function xaMtpNoHoleTailP(xs) {
   if ((pairp(xs) === null)) {
     return true;
@@ -1506,6 +1544,7 @@ function xaMtpNoHoleTailP(xs) {
  * Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
  * pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
  */
+// local
 function xaModPatEval(pat, headp, env, pvars, kstk) {
   if (((headp === null) && pairp(pat) && al_truthy(xaMpatRichP(pat)))) {
     return xaModPatRich(pat, env, pvars, kstk);
@@ -1557,12 +1596,14 @@ function xaModPatEval(pat, headp, env, pvars, kstk) {
  * Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
  * as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
  */
+// local
 function xaModPatRich(pat, env, pvars, kstk) {
   const r = xaModPatRichSlots(xaMpatPslotsFull(pat), env, pvars, pvars, null);
   return xaModPatCont(xaMpatPfillFull(pat, head(r)), tail(r), env, kstk);
 }
 
 /** Rewrites the full slots of a rich pattern; returns `(values . pvars)`. */
+// local
 function xaModPatRichSlots(slots, env, lex, pvars, acc) {
   if ((slots === null)) {
     return cons(reverse(acc), pvars);
@@ -1589,6 +1630,7 @@ function xaModPatRichSlots(slots, env, lex, pvars, acc) {
  * Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
  * initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
  */
+// local
 function xaModRwBform(hd, hn, args, lex, env) {
   if (al_truthy(xaStrIn(hn, "if-match", "when-match"))) {
     if ((pairp(args) && pairp(tail(args)))) {
@@ -1611,6 +1653,7 @@ function xaModRwBform(hd, hn, args, lex, env) {
 }
 
 /** First `n` elements of a list. */
+// local
 function xaListHeadN(xs, n) {
   return xaListHeadNAcc(xs, n, null);
 }
@@ -1625,6 +1668,7 @@ function xaListHeadNAcc(xs, n, acc) {
 }
 
 /** Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`. */
+// local
 function xaModRwSomeSpec(spec, lex, env) {
   if ((pairp(spec) && symbolp(head(spec)) && (!(head(spec) === null)))) {
     return cons(
@@ -1637,6 +1681,7 @@ function xaModRwSomeSpec(spec, lex, env) {
 }
 
 /** Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders. */
+// local
 function xaModRwSomeEnts(bs, lex, env, acc) {
   if ((pairp(bs) === null)) {
     return cons(reverse(acc), lex);
@@ -1651,6 +1696,7 @@ function xaModRwSomeEnts(bs, lex, env, acc) {
 }
 
 /** Explicit-stack helper rewriting subpattern lists inside compound `match` patterns during module expansion. */
+// local
 function xaModPatList(xs, env, pvars, kstk) {
   if ((xs === null)) {
     return xaModPatCont(null, pvars, env, kstk);
@@ -1660,6 +1706,7 @@ function xaModPatList(xs, env, pvars, kstk) {
 }
 
 /** Continuation step of `xa-mod-pat-eval` reconstructing rewritten patterns and threading collected pattern variables. */
+// local
 function xaModPatCont(val, pvars, env, kstk) {
   if ((kstk === null)) {
     return cons(val, pvars);
@@ -1706,6 +1753,7 @@ function xaModRwBndPair(b, lex, tpset, env) {
 }
 
 /** Explicit-stack helper rewriting a list of module expressions under the same lexical scope. */
+// local
 function xaModRwExprList(xs, lex, env, kstk) {
   if ((xs === null)) {
     return xaModRwExprCont(null, lex, env, kstk);
@@ -1715,6 +1763,7 @@ function xaModRwExprList(xs, lex, env, kstk) {
 }
 
 /** Extends a module-rewriting lexical scope AVL set with all variables bound by a `let`/`let*` binding list. */
+// local
 function xaModLexAddBnds(bnds, set_2) {
   if ((bnds === null)) {
     return set_2;
@@ -1742,6 +1791,7 @@ function xaModBndsPairListP(xs) {
 }
 
 /** Tests whether `xs` is a proper (nil-terminated) list before module rewriting. */
+// local
 function xaModProperListP(xs) {
   if ((xs === null)) {
     return true;
@@ -1753,6 +1803,7 @@ function xaModProperListP(xs) {
 }
 
 /** Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses). */
+// local
 function xaModAllProperPairsP(xs) {
   if ((xs === null)) {
     return true;
@@ -1777,6 +1828,7 @@ function xaModAllProperPairsP(xs) {
  * Builtins that consume arguments as data (predicates, comparisons, arithmetic, string builders), stopping
  * macro-template flow.
  */
+// local
 function xaMflConsumeP(hn) {
   return (
     al_equal(hn, "equal") ||
@@ -1872,6 +1924,7 @@ function xaMflConsumeP(hn) {
 }
 
 /** results are (parts of) their arguments: the arguments flow when the call's value does */
+// local
 function xaMflDeriveP(hn) {
   return (
     al_equal(hn, "car") ||
@@ -1901,6 +1954,7 @@ function xaMflDeriveP(hn) {
 }
 
 /** Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output. */
+// local
 function xaMflLookupP(hn) {
   return (
     al_equal(hn, "assoc") ||
@@ -1909,6 +1963,7 @@ function xaMflLookupP(hn) {
 }
 
 /** Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis. */
+// local
 function xaMflMemq(x, xs) {
   if ((xs === null)) {
     return null;
@@ -1920,6 +1975,7 @@ function xaMflMemq(x, xs) {
 }
 
 /** Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration. */
+// local
 function xaMflNameInP(v, fv) {
   return (
     symbolp(v) &&
@@ -1928,6 +1984,7 @@ function xaMflNameInP(v, fv) {
 }
 
 /** Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`. */
+// local
 function xaMflNamesInP(vs, fv) {
   if ((pairp(vs) === null)) {
     return null;
@@ -1939,6 +1996,7 @@ function xaMflNamesInP(vs, fv) {
 }
 
 /** Recognizes `(quote ...)` forms during macro-hygiene flow analysis. */
+// local
 function xaMflQuoteFormP(x) {
   return (
     pairp(x) &&
@@ -1947,6 +2005,7 @@ function xaMflQuoteFormP(x) {
 }
 
 /** Recognizes quoted definition heads (`'def`, `'defun`, `'def-`, `'defun-local`, `'defmacro`) in `(list ...)` builders. */
+// local
 function xaMflDefinerQuoteP(x) {
   return (
     al_truthy(xaMflQuoteFormP(x))
@@ -1969,11 +2028,13 @@ function xaMflDefinerQuoteP(x) {
 }
 
 /** Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis. */
+// local
 function xaMflSub(e, fl, fv, acc) {
   return xaMflExpr(e, fl, fv, acc);
 }
 
 /** Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`. */
+// local
 function xaMflList(xs, fl, fv, acc) {
   if (pairp(xs)) {
     return xaMflList(tail(xs), fl, fv, xaMflSub(head(xs), fl, fv, acc));
@@ -1988,11 +2049,13 @@ function xaMflList(xs, fl, fv, acc) {
  * plain probe, so it is not a template and the helpers building it keep their run-time values
  * Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
  */
+// local
 function xaMflCallFormP(x) {
   return (pairp(x) && (symbolp(head(x)) && al_bool((!al_truthy(xaMflQuoteFormP(x))))));
 }
 
 /** Checks whether any argument to a lookup call is a quoted probe literal. */
+// local
 function xaMflAnyQuoteP(xs) {
   if ((!pairp(xs))) {
     return null;
@@ -2007,6 +2070,7 @@ function xaMflAnyQuoteP(xs) {
  * Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
  * probed by quotes.
  */
+// local
 function xaMflLookupArgsIn(xs, fl, qp, fv, acc) {
   if (pairp(xs)) {
     return xaMflLookupArgsIn(tail(xs), fl, qp, fv, xaMflSub(head(xs), (
@@ -2023,11 +2087,13 @@ function xaMflLookupArgsIn(xs, fl, qp, fv, acc) {
 }
 
 /** Entry point propagating macro-hygiene flow across `assoc`/`member`/`map-get`/`get` call arguments. */
+// local
 function xaMflLookupArgs(xs, fl, fv, acc) {
   return xaMflLookupArgsIn(xs, fl, xaMflAnyQuoteP(xs), fv, acc);
 }
 
 /** (list 'def 'name ...) builds a definition: the quoted name belongs to the use site */
+// local
 function xaMflListArgs(xs, fv, acc) {
   if ((pairp(xs) && al_truthy(xaMflDefinerQuoteP(head(xs))) && pairp(tail(xs)))) {
     return xaMflList(tail(tail(xs)), true, fv, xaMflSub(nth(1n, xs), al_bool((!(al_truthy(xaMflQuoteFormP(nth(1n, xs)))))), fv, acc));
@@ -2040,6 +2106,7 @@ function xaMflListArgs(xs, fv, acc) {
  * Explicit-stack walk over a `quasiquote` body propagating macro-hygiene flow to depth-0 unquotes (except
  * quoted `',x` data).
  */
+// local
 function xaMflQqLoop(stk, fl, fv, acc) {
   if ((stk === null)) {
     return acc;
@@ -2085,6 +2152,7 @@ function xaMflQqLoop(stk, fl, fv, acc) {
 }
 
 /** Propagates macro-hygiene flow across `cond` clauses, treating tests as non-flowing data and bodies as flowing. */
+// local
 function xaMflClauses(cls, fl, fv, acc) {
   if ((pairp(cls) === null)) {
     return acc;
@@ -2095,6 +2163,7 @@ function xaMflClauses(cls, fl, fv, acc) {
 }
 
 /** Propagates macro-hygiene flow across `case`/`match`/`recv-match` clause bodies while skipping keys/patterns. */
+// local
 function xaMflBodyClauses(cls, fl, fv, acc) {
   if ((pairp(cls) === null)) {
     return acc;
@@ -2105,6 +2174,7 @@ function xaMflBodyClauses(cls, fl, fv, acc) {
 }
 
 /** Propagates macro-hygiene flow into `let`/`let*` initializers only when their bound variable name is in `fv`. */
+// local
 function xaMflLetBnds(bnds, fv, acc) {
   if ((pairp(bnds) === null)) {
     return acc;
@@ -2122,6 +2192,7 @@ function xaMflLetBnds(bnds, fv, acc) {
  * Records flowing call nodes/callees and dispatches argument flow rules for consumer, derive, lookup,
  * `list`, and general calls.
  */
+// local
 function xaMflCall(e, hd, hn, tl, fl, fv, acc) {
   const acc1 = ((al_truthy(fl) && (!(hd === null))) ? cons(e, cons(hn, acc)) : acc);
   if (al_truthy(xaMflConsumeP(hn))) {
@@ -2148,6 +2219,7 @@ function xaMflCall(e, hd, hn, tl, fl, fv, acc) {
  * Core macro-hygiene flow walker collecting template quasiquotes, flowing quoted symbols, and flowing
  * variable/helper names.
  */
+// local
 function xaMflExpr(e, fl, fv, acc) {
   if (symbolp(e)) {
     if ((al_truthy(fl) && (!(e === null)))) {
@@ -2236,6 +2308,7 @@ function xaMflExpr(e, fl, fv, acc) {
 }
 
 /** Walks a function/macro body sequence so only the final tail expression inherits return flow `t`. */
+// local
 function xaMflBodyLoop(xs, fv, acc) {
   if ((pairp(xs) === null)) {
     return acc;
@@ -2250,6 +2323,7 @@ function xaMflBodyLoop(xs, fv, acc) {
  * the analysable functions of a module: (macro-p name body-forms); macros always return their body's value,
  * helper functions only when some flowing position names them (name in fv)
  */
+// local
 function xaMflSpecs(forms, acc) {
   if ((pairp(forms) === null)) {
     return reverse(acc);
@@ -2284,6 +2358,7 @@ function xaMflSpecs(forms, acc) {
 }
 
 /** Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis. */
+// local
 function xaMflHasMacroP(specs) {
   if ((specs === null)) {
     return null;
@@ -2295,6 +2370,7 @@ function xaMflHasMacroP(specs) {
 }
 
 /** Runs one flow-analysis sweep over all module macros plus any helper functions currently in `fv`. */
+// local
 function xaMflPass(specs, fv, acc) {
   if ((specs === null)) {
     return acc;
@@ -2309,6 +2385,7 @@ function xaMflPass(specs, fv, acc) {
 }
 
 /** Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set. */
+// local
 function xaMflGrow(acc, fv) {
   if ((acc === null)) {
     return fv;
@@ -2320,6 +2397,7 @@ function xaMflGrow(acc, fv) {
 }
 
 /** Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions. */
+// local
 function xaMflNodes(acc, out) {
   if ((acc === null)) {
     return out;
@@ -2331,6 +2409,7 @@ function xaMflNodes(acc, out) {
 }
 
 /** Iterates `xa-mfl-pass` to a fixpoint over `fv`, returning `(flowing-names . template-nodes)` for the module. */
+// local
 function xaMflFix(specs, fv) {
   const acc = xaMflPass(specs, fv, null);
   const nf = xaMflGrow(acc, fv);
@@ -2379,11 +2458,13 @@ function xaMtpHoleP(x) {
 }
 
 /** Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment. */
+// local
 function xaMtpHole(x, mlex, env) {
   return [head(x), xaModRwExpr(nth(1n, x), mlex, env)];
 }
 
 /** template data / unsupported shapes: nothing is renamed, only unquote holes are processed */
+// local
 function xaMtpOpaque(f, mlex, env) {
   return xaModRwQqEval(f, 0n, mlex, env, null);
 }
@@ -2392,6 +2473,7 @@ function xaMtpOpaque(f, mlex, env) {
  * Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
  * symbols untouched.
  */
+// local
 function xaMtpSym(s, sc, env) {
   const nm = stringDowncase(al_str(s));
   const sl = xaModLastSlash(nm, 0n, -1n);
@@ -2403,6 +2485,7 @@ function xaMtpSym(s, sc, env) {
 }
 
 /** Adds a parameter or binder symbol (ignoring `&rest` and holes) to the template walker's local scope set. */
+// local
 function xaMtpBind(x, sc) {
   const s = ((pairp(x) && (xaMtpHoleP(x) === null)) ? head(x) : x);
   if ((symbolp(s) && (!(s === null)) && (!(al_equal(stringDowncase(al_str(s)), "&rest"))))) {
@@ -2413,11 +2496,13 @@ function xaMtpBind(x, sc) {
 }
 
 /** Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set. */
+// local
 function xaMtpSub(f, sc, mlex, env, tpset) {
   return xaMtpExprTp(f, sc, mlex, env, tpset);
 }
 
 /** Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes. */
+// local
 function xaMtpListLoop(xs, sc, mlex, env, tpset, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -2431,6 +2516,7 @@ function xaMtpListLoop(xs, sc, mlex, env, tpset, acc) {
 }
 
 /** Entry point rewriting all elements of a code list inside a macro quasiquote template. */
+// local
 function xaMtpList(xs, sc, mlex, env, tpset) {
   return xaMtpListLoop(xs, sc, mlex, env, tpset, null);
 }
@@ -2439,6 +2525,7 @@ function xaMtpList(xs, sc, mlex, env, tpset) {
  * names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
  * typed pairs (name type [default]) and unquote holes
  */
+// local
 function xaMtpParamsOk(ps) {
   if ((ps === null)) {
     return true;
@@ -2466,6 +2553,7 @@ function xaMtpParamsOk(ps) {
  * Qualifies a non-hole type symbol inside a macro template while keeping `!T` unique annotations, `tpset` type
  * parameters, and unrecognized pre-qualified `other/T` symbols unprefixed.
  */
+// local
 function xaMtpTypeSym(s, tpset, env) {
   const raw = al_str(s);
   if (((al_len(raw) > 0n) && al_equal(al_at(raw, 0n), 33n))) {
@@ -2485,6 +2573,7 @@ function xaMtpTypeSym(s, tpset, env) {
  * Explicit-stack evaluator qualifying compound template type annotations while routing unquote holes at any depth
  * through `xa-mtp-hole` in the macro's lexical environment.
  */
+// local
 function xaMtpTypeEval(texpr, tpset, mlex, env, kstk) {
   if (al_truthy(xaMtpHoleP(texpr))) {
     return xaMtpTypeCont(xaMtpHole(texpr, mlex, env), tpset, mlex, env, kstk);
@@ -2498,6 +2587,7 @@ function xaMtpTypeEval(texpr, tpset, mlex, env, kstk) {
 }
 
 /** Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails. */
+// local
 function xaMtpTypeCont(val, tpset, mlex, env, kstk) {
   if ((kstk === null)) {
     return val;
@@ -2522,11 +2612,13 @@ function xaMtpTypeCont(val, tpset, mlex, env, kstk) {
  * Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
  * environment while non-hole type names are module-qualified with `tpset` left unprefixed.
  */
+// local
 function xaMtpType(texpr, tpset, mlex, env) {
   return xaMtpTypeEval(texpr, tpset, mlex, env, null);
 }
 
 /** Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque. */
+// local
 function xaMtpParamsScope(ps, sc) {
   if (((pairp(ps) === null) || al_truthy(xaMtpHoleP(ps)))) {
     return sc;
@@ -2560,6 +2652,7 @@ function xaMtpParamsLoop(ps, sc, mlex, env, tpset, acc) {
 }
 
 /** Returns the rewritten binder list and its full lexical scope for the template's body and contracts. */
+// local
 function xaMtpParams(ps, sc, mlex, env, tpset) {
   const psc = xaMtpParamsScope(ps, sc);
   return cons(xaMtpParamsLoop(ps, psc, mlex, env, tpset, null), psc);
@@ -2569,6 +2662,7 @@ function xaMtpParams(ps, sc, mlex, env, tpset) {
  * Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
  * opaque on exotic shapes.
  */
+// local
 function xaMtpLambda(f, sc, mlex, env, tpset) {
   if ((pairp(tail(f)) && al_truthy(xaMtpParamsOk(nth(1n, f))))) {
     const pr = xaMtpParams(nth(1n, f), sc, mlex, env, tpset);
@@ -2599,6 +2693,7 @@ function xaMtpLambda(f, sc, mlex, env, tpset) {
  * Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
  * and whose type parameters are plain symbols.
  */
+// local
 function xaMtpDefHdrOk(hdr) {
   if (symbolp(hdr)) {
     return al_bool((!(hdr === null)));
@@ -2629,6 +2724,7 @@ function xaMtpSymsP(xs) {
  * Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
  * quoted data and unquote holes.
  */
+// local
 function xaMtpMentionsResultP(stk) {
   if ((stk === null)) {
     return null;
@@ -2785,6 +2881,7 @@ function xaMtpRet(rawret, sc, mlex, env, tpset) {
  * Rewrites leading `requires`/`ensures`/`decreases` clauses of a template `def` body (putting `result` in scope
  * only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
  */
+// local
 function xaMtpContractsBody(xs, sc, mlex, env, tpset, acc) {
   if ((xs === null)) {
     return reverse(acc);
@@ -2816,6 +2913,7 @@ function xaMtpContractsBody(xs, sc, mlex, env, tpset, acc) {
  * header (a nested `defmacro` keeps its plain body): the name belongs to the use site, params scope contracts and
  * body (`result` only in return refinements and `ensures`), and parameter/return/body types thread `tpset`.
  */
+// local
 function xaMtpDef(f, sc, mlex, env, tpset) {
   const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
   const shapeOk = (
@@ -2873,6 +2971,7 @@ function xaMtpDef(f, sc, mlex, env, tpset) {
  * Validates that a template `let`/`let*`/`par-let` binding list has recognizable binder shapes before
  * scope-aware rewriting.
  */
+// local
 function xaMtpBndsOk(bnds) {
   if ((bnds === null)) {
     return true;
@@ -2903,6 +3002,7 @@ function xaMtpBndsOk(bnds) {
  * rewrite the inits of a let-style binding list; returns (rewritten-bindings . scope-for-body). A typed binder's spec
  * sees the binder itself as well (`xa-mod-rw-bnd-pair`).
  */
+// local
 function xaMtpBndsLoop(bnds, sc, isstar, nsc, mlex, env, tpset, acc) {
   if ((pairp(bnds) === null)) {
     return cons(reverse(acc), nsc);
@@ -2928,6 +3028,7 @@ function xaMtpBndsLoop(bnds, sc, isstar, nsc, mlex, env, tpset, acc) {
  * Rewrites a template `let`/`let*`/`par-let` with proper parallel/sequential scoping, falling back to
  * opaque on exotic shapes.
  */
+// local
 function xaMtpLet(f, sc, mlex, env, tpset) {
   const bnds = nth(1n, f);
   if ((pairp(tail(f)) === null)) {
@@ -2944,6 +3045,7 @@ function xaMtpLet(f, sc, mlex, env, tpset) {
 }
 
 /** Rewrites a template `bind`/`mv-let` form, qualifying the producer in outer scope and body in extended binder scope. */
+// local
 function xaMtpBindForm(f, sc, mlex, env, tpset) {
   if ((pairp(tail(f)) && pairp(tail(tail(f))) && al_truthy(xaMtpParamsOk(nth(1n, f))))) {
     const pr = xaMtpParams(nth(1n, f), sc, mlex, env, tpset);
@@ -2963,6 +3065,7 @@ function xaMtpBindForm(f, sc, mlex, env, tpset) {
 }
 
 /** Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails. */
+// local
 function xaMtpCondCls(cls, sc, mlex, env, tpset, acc) {
   if ((cls === null)) {
     return reverse(acc);
@@ -2980,6 +3083,7 @@ function xaMtpCondCls(cls, sc, mlex, env, tpset, acc) {
 }
 
 /** Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes). */
+// local
 function xaMtpCaseCls(cls, sc, mlex, env, tpset, acc) {
   if ((cls === null)) {
     return reverse(acc);
@@ -2997,6 +3101,7 @@ function xaMtpCaseCls(cls, sc, mlex, env, tpset, acc) {
 }
 
 /** Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes. */
+// local
 function xaMtpPatHasHole(stk) {
   if ((stk === null)) {
     return null;
@@ -3013,6 +3118,7 @@ function xaMtpPatHasHole(stk) {
  * Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)` and
  * `(: pat T)` / `(:k :opt pat [dflt])`) except list heads, quoted data, `_`, `t`, and `nil`.
  */
+// local
 function xaMtpPatSyms(stk, sc) {
   if ((stk === null)) {
     return sc;
@@ -3060,6 +3166,7 @@ function xaMtpPatSyms(stk, sc) {
 }
 
 /** Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings. */
+// local
 function xaMtpMatchCls(cls, isrecv, sc, mlex, env, tpset, acc) {
   if ((cls === null)) {
     return reverse(acc);
@@ -3090,6 +3197,7 @@ function xaMtpMatchCls(cls, isrecv, sc, mlex, env, tpset, acc) {
 }
 
 /** Qualifies a macro-template call head, rewriting unshadowed control/effectful builtins to unshadowable `__xa_b_*` aliases. */
+// local
 function xaMtpCallHead(s, sc, env) {
   const r = xaMtpSym(s, sc, env);
   if ((symbolp(r) && al_eq(r, s) && (!(s === null)))) {
@@ -3105,6 +3213,7 @@ function xaMtpCallHead(s, sc, env) {
 }
 
 /** Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`). */
+// local
 function xaMtpSomeForm(f, isIf, sc, mlex, env, tpset) {
   if ((pairp(tail(f)) === null)) {
     return xaMtpOpaque(f, mlex, env);
@@ -3152,6 +3261,7 @@ function xaMtpSomeForm(f, isIf, sc, mlex, env, tpset) {
 }
 
 /** Rewrites a template `if-match` or `when-match` form, scoping pattern binders over `then`/body only (not `else`). */
+// local
 function xaMtpIfmatchForm(f, isIf, sc, mlex, env, tpset) {
   if (((pairp(tail(f)) === null) || (pairp(tail(tail(f))) === null))) {
     return xaMtpOpaque(f, mlex, env);
@@ -3187,6 +3297,7 @@ function xaMtpIfmatchForm(f, isIf, sc, mlex, env, tpset) {
  * Core scope-aware macro-template walker qualifying free module symbols while threading `tpset` into nested
  * type annotations and leaving binders, quotes, and decls intact.
  */
+// local
 function xaMtpExprTp(f, sc, mlex, env, tpset) {
   if ((pairp(f) === null)) {
     if ((symbolp(f) && (!(f === null)))) {
@@ -3278,11 +3389,13 @@ function xaMtpExprTp(f, sc, mlex, env, tpset) {
 }
 
 /** Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set. */
+// local
 function xaMtpExpr(f, sc, mlex, env) {
   return xaMtpExprTp(f, sc, mlex, env, null);
 }
 
 /** names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site */
+// local
 function xaMtpDefNames(stk, sc) {
   if ((stk === null)) {
     return sc;
@@ -3311,6 +3424,7 @@ function xaMtpDefNames(stk, sc) {
  * Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
  * stay use-site local.
  */
+// local
 function xaModTplRoot(form, mlex, env) {
   return xaMtpExpr(form, xaMtpDefNames([form], null), mlex, env);
 }
@@ -3319,6 +3433,7 @@ function xaModTplRoot(form, mlex, env) {
  * Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
  * inside vectors never hijack the tail spine.
  */
+// local
 function xaModRwQqVec(xs, depth, lex, env, kstk) {
   if ((pairp(xs) === null)) {
     return xaModRwQqCont(xs, lex, env, kstk);
@@ -3331,6 +3446,7 @@ function xaModRwQqVec(xs, depth, lex, env, kstk) {
  * Explicit-stack quasiquote rewriter for non-template data: leaves template structure untouched and
  * qualifies depth-0 unquotes.
  */
+// local
 function xaModRwQqEval(form, depth, lex, env, kstk) {
   if ((pairp(form) === null)) {
     return xaModRwQqCont(form, lex, env, kstk);
@@ -3361,6 +3477,7 @@ function xaModRwQqEval(form, depth, lex, env, kstk) {
 }
 
 /** Continuation step of `xa-mod-rw-qq-eval` rebuilding rewritten quasiquote cons trees and nested unquote wrappers. */
+// local
 function xaModRwQqCont(val, lex, env, kstk) {
   if ((kstk === null)) {
     return val;
@@ -3384,6 +3501,7 @@ function xaModRwQqCont(val, lex, env, kstk) {
  * macro-time code (a defmacro body, a macro-time helper copy) calls a flowing module helper through its
  * macro-time copy `<mod>/__xa_mh_<name>`; the helper's own run-time definition is never altered
  */
+// local
 function xaModRwCsym(s, lex, env, callp) {
   const r = xaModRwSym(s, lex, null, env);
   if ((al_truthy(callp) &&
@@ -3409,6 +3527,7 @@ function xaModRwCsym(s, lex, env, callp) {
  * Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
  * macro-time templates.
  */
+// local
 function xaModRwExprEval(expr, lex, env, kstk) {
   if ((pairp(expr) === null)) {
     if (symbolp(expr)) {
@@ -3524,6 +3643,7 @@ function xaModRwExprEval(expr, lex, env, kstk) {
 }
 
 /** Explicit-stack helper rewriting every test and body expression of a `cond` form during module qualification. */
+// local
 function xaModRwExprCond(cls, lex, env, kstk) {
   if ((cls === null)) {
     return xaModRwExprCont([sym("cond")], lex, env, kstk);
@@ -3533,6 +3653,7 @@ function xaModRwExprCond(cls, lex, env, kstk) {
 }
 
 /** Explicit-stack helper rewriting `case` clause bodies during module qualification while keeping key datums literal. */
+// local
 function xaModRwExprCasecls(cls, lex, env, kstk) {
   if ((cls === null)) {
     return xaModRwExprCont(null, lex, env, kstk);
@@ -3543,6 +3664,7 @@ function xaModRwExprCasecls(cls, lex, env, kstk) {
 }
 
 /** Explicit-stack helper qualifying `match`/`recv-match` patterns, `:after` timeouts, and arm bodies with pattern scope. */
+// local
 function xaModRwExprMatchcls(cls, isrecv, lex, env, kstk) {
   if ((cls === null)) {
     return xaModRwExprCont(null, lex, env, kstk);
@@ -3567,6 +3689,7 @@ function xaModRwExprMatchcls(cls, isrecv, lex, env, kstk) {
  * Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
  * and `match` forms.
  */
+// local
 function xaModRwExprCont(val, lex, env, kstk) {
   if ((kstk === null)) {
     return val;
@@ -3688,6 +3811,7 @@ function xaModRwExprsLoop(xs, lex, env, acc) {
  * Adds all parameter names of a `defun`/`lambda` to the lexical scope AVL set before rewriting predicates and bodies
  * (stopping at a bare-symbol or dotted parameter tail, which the post-expansion shape check rejects).
  */
+// local
 function xaModParamLexLoop(ps, lex) {
   if ((!pairp(ps))) {
     return lex;
@@ -3702,6 +3826,7 @@ function xaModParamLexLoop(ps, lex) {
  * Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
  * a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
  */
+// local
 function xaModRwParamsLoop(ps, lex, env, acc) {
   if ((ps === null)) {
     return [reverse(acc), lex];

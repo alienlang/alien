@@ -2,7 +2,7 @@
 // [Alien pure view (kotlin) | 163 fns, 0 structs | 0 effectful]
 
 // Scans all module functions to detect whether any raw unboxed struct is constructed.
-fun xaO2HasRawStructDefuns(names: Any?, funs: Any?): Any? {
+private fun xaO2HasRawStructDefuns(names: Any?, funs: Any?): Any? {
     if (names == null) {
         return null
     } else {
@@ -24,7 +24,7 @@ fun xaO2ModHasRawStructP(mod: Any?): Any? {
 }
 
 // Unary builtins guaranteed never to allocate heap memory or trigger GC.
-fun xaO2NoallocBuiltin1P(hn: Any?): Any? {
+private fun xaO2NoallocBuiltin1P(hn: Any?): Any? {
     return xaSetHas(
         hn,
         " car cdr cadr cddr caar cdar null not pairp symbolp stringp numberp vecp __xa_plain_vec_p mapp slicep pidp f64p i64-vecp f64-vecp f32-vecp i32-vecp u8-vecp functionp futurep fx- string-length vec-len map-len slice-len i64-vec-len f64-vec-len f32-vec-len i32-vec-len u8-vec-len u8-vec-sum len length char-code "
@@ -33,7 +33,7 @@ fun xaO2NoallocBuiltin1P(hn: Any?): Any? {
 
 // Binary builtins guaranteed never to allocate heap memory (limiting `vec-ref` to slot 0 tag reads where
 // boxing cannot occur).
-fun xaO2NoallocBuiltin2P(hn: Any?, args: Any?, hasraw: Any?): Any? {
+private fun xaO2NoallocBuiltin2P(hn: Any?, args: Any?, hasraw: Any?): Any? {
     if (hn == "vec-ref") {
         return nth(1L, args) == 0L
     } else {
@@ -68,7 +68,7 @@ fun xaO2NoallocBuiltin2P(hn: Any?, args: Any?, hasraw: Any?): Any? {
 }
 
 // Dispatches non-allocating builtin checks by arity (1-arg, 2-arg, and 3-arg byte/u8-vec find).
-fun xaO2NoallocBuiltinP(hn: Any?, args: Any?, hasraw: Any?): Any? {
+private fun xaO2NoallocBuiltinP(hn: Any?, args: Any?, hasraw: Any?): Any? {
     val argc = xaListLen(args)
     when {
         argc == 1L -> {
@@ -88,7 +88,7 @@ fun xaO2NoallocBuiltinP(hn: Any?, args: Any?, hasraw: Any?): Any? {
 }
 
 // Validates and pushes all `cond` test and body expressions onto the `-O2` non-allocating checker stack.
-fun xaO2NoallocPushCond(cls: Any?, shad: Any?, stk: Any?): Any? {
+private fun xaO2NoallocPushCond(cls: Any?, shad: Any?, stk: Any?): Any? {
     if (cls == null) {
         return Pair(true, stk)
     } else {
@@ -102,7 +102,7 @@ fun xaO2NoallocPushCond(cls: Any?, shad: Any?, stk: Any?): Any? {
 }
 
 // Validates and pushes all `case` clause bodies onto the `-O2` non-allocating checker stack.
-fun xaO2NoallocPushCase(cls: Any?, shad: Any?, stk: Any?): Any? {
+private fun xaO2NoallocPushCase(cls: Any?, shad: Any?, stk: Any?): Any? {
     if (cls == null) {
         return Pair(true, stk)
     } else {
@@ -116,7 +116,7 @@ fun xaO2NoallocPushCase(cls: Any?, shad: Any?, stk: Any?): Any? {
 }
 
 // Sequentially pushes `let*` RHSs and extends `shad` for `-O2` non-allocating body analysis.
-fun xaO2NoallocLetstarStep(bnds: Any?, lbody: Any?, shad: Any?, rem: Any?): Any? {
+private fun xaO2NoallocLetstarStep(bnds: Any?, lbody: Any?, shad: Any?, rem: Any?): Any? {
     if (bnds == null) {
         return Pair(true, xaPushExprsWith(shad, rem, lbody))
     } else {
@@ -131,7 +131,7 @@ fun xaO2NoallocLetstarStep(bnds: Any?, lbody: Any?, shad: Any?, rem: Any?): Any?
 }
 
 // Explicit-stack verifier checking that every call in a function body is a non-allocating builtin or in `curset`.
-fun xaO2NoallocBodyLoop(stk: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any? {
+private fun xaO2NoallocBodyLoop(stk: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any? {
     if (stk == null) {
         return true
     } else {
@@ -272,7 +272,7 @@ fun xaO2NoallocBodyLoop(stk: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any?
 }
 
 // Checks whether a function body performs zero heap allocations under the current candidate `noalloc` set.
-fun xaO2NoallocBodyOkP(params: Any?, body: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any? {
+private fun xaO2NoallocBodyOkP(params: Any?, body: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any? {
     val shad0 = xaSymSetAddList(params, null)
     return xaO2NoallocBodyLoop(xaPushExprsWith(shad0, null, body), funs, curset, hasraw)
 }
@@ -295,7 +295,7 @@ fun xaO2MresBuild(names: Any?, funs: Any?, acc: Any?): Any? {
 
 // Optimistically seeds unmutated, uncaptured functions whose bodies use only non-allocating builtins and
 // direct user calls, reusing precomputed `mres-tbl` entries when available.
-fun xaO2NoallocSeedWith(names: Any?, funs: Any?, hasraw: Any?, mresTbl: Any?, cands: Any?, candlist: Any?): Any? {
+private fun xaO2NoallocSeedWith(names: Any?, funs: Any?, hasraw: Any?, mresTbl: Any?, cands: Any?, candlist: Any?): Any? {
     if (names == null) {
         return Pair(cands, candlist)
     } else {
@@ -331,7 +331,7 @@ fun xaO2NoallocSeedWith(names: Any?, funs: Any?, hasraw: Any?, mresTbl: Any?, ca
 }
 
 // Prunes any candidate function that calls a callee no longer in the `noalloc` set, tracking whether the set shrank.
-fun xaO2NoallocFixptStep(todo: Any?, funs: Any?, curset: Any?, hasraw: Any?, nextset: Any?, nextlist: Any?, changed: Any?): Any? {
+private fun xaO2NoallocFixptStep(todo: Any?, funs: Any?, curset: Any?, hasraw: Any?, nextset: Any?, nextlist: Any?, changed: Any?): Any? {
     if (todo == null) {
         if (changed != null) {
             return xaO2NoallocFixpt(nextlist, funs, nextset, hasraw)
@@ -358,7 +358,7 @@ fun xaO2NoallocFixptStep(todo: Any?, funs: Any?, curset: Any?, hasraw: Any?, nex
 }
 
 // Greatest-fixpoint loop converging on the exact set of inter-procedurally non-allocating functions.
-fun xaO2NoallocFixpt(candlist: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any? {
+private fun xaO2NoallocFixpt(candlist: Any?, funs: Any?, curset: Any?, hasraw: Any?): Any? {
     if (candlist == null) {
         return null
     } else {
@@ -367,14 +367,14 @@ fun xaO2NoallocFixpt(candlist: Any?, funs: Any?, curset: Any?, hasraw: Any?): An
 }
 
 // Top-level `-O2` non-allocating function analysis (`noalloc`) reusing precomputed `mres-tbl` entries.
-fun xaO2ComputeNoallocWith(mod: Any?, hasraw: Any?, mresTbl: Any?): Any? {
+private fun xaO2ComputeNoallocWith(mod: Any?, hasraw: Any?, mresTbl: Any?): Any? {
     val sr = xaO2NoallocSeedWith(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), hasraw, mresTbl, null, null)
     return xaO2NoallocFixpt(sr.second, xaCmodXcmfuns(mod), sr.first, hasraw)
 }
 
 // Seeds pure, unmutated, uncaptured functions whose return types match their bodies into the totality worklist,
 // reusing precomputed `mres-tbl` entries when available.
-fun xaO2TotalSeedCandsWith(names: Any?, funs: Any?, fncaps: Any?, globs: Any?, tfn: Any?, ftypes: Any?, stypes: Any?, mresTbl: Any?, acc: Any?): Any? {
+private fun xaO2TotalSeedCandsWith(names: Any?, funs: Any?, fncaps: Any?, globs: Any?, tfn: Any?, ftypes: Any?, stypes: Any?, mresTbl: Any?, acc: Any?): Any? {
     if (names == null) {
         return reverse(acc)
     } else {
@@ -442,7 +442,7 @@ fun xaO2TotalCandsetLoop(cands: Any?, acc: Any?): Any? {
 }
 
 // Test whether one totality candidate is trap-free (and strict-fixnum if returning `i64`) under `tset`.
-fun xaO2TotalCandOkP(it: Any?, tset: Any?, funs: Any?, ftypes: Any?, stypes: Any?, globs: Any?): Any? {
+private fun xaO2TotalCandOkP(it: Any?, tset: Any?, funs: Any?, ftypes: Any?, stypes: Any?, globs: Any?): Any? {
     val fn = nth(0L, it)
     val body = nth(1L, it)
     val lex0 = nth(2L, it)
@@ -466,7 +466,7 @@ fun xaO2TotalCandOkP(it: Any?, tset: Any?, funs: Any?, ftypes: Any?, stypes: Any
 
 // Single-pass monotonic upper-bound pre-filter: excludes self-calls (via `tstate` `curfn`) and drops every
 // permanently-trapping or self-recursive candidate in one walk instead of up to 8 fixpoint rounds.
-fun xaO2TotalPrefilter(cands: Any?, candset: Any?, funs: Any?, ftypes: Any?, stypes: Any?, globs: Any?, acc: Any?): Any? {
+private fun xaO2TotalPrefilter(cands: Any?, candset: Any?, funs: Any?, ftypes: Any?, stypes: Any?, globs: Any?, acc: Any?): Any? {
     if (cands == null) {
         return reverse(acc)
     } else {
@@ -481,7 +481,7 @@ fun xaO2TotalPrefilter(cands: Any?, candset: Any?, funs: Any?, ftypes: Any?, sty
 
 // Promotes candidate functions whose bodies are provably trap-free (and strict-fixnum if returning `i64`)
 // into `totaltbl`.
-fun xaO2TotalRoundStep(todo: Any?, curset: Any?, funs: Any?, ftypes: Any?, stypes: Any?, globs: Any?, nextset: Any?, remcands: Any?, changed: Any?): Any? {
+private fun xaO2TotalRoundStep(todo: Any?, curset: Any?, funs: Any?, ftypes: Any?, stypes: Any?, globs: Any?, nextset: Any?, remcands: Any?, changed: Any?): Any? {
     if (todo == null) {
         return listOf(changed, nextset, reverse(remcands))
     } else {
@@ -516,7 +516,7 @@ fun xaO2TotalRoundStep(todo: Any?, curset: Any?, funs: Any?, ftypes: Any?, stype
 }
 
 // Least-fixpoint loop (up to 8 rounds) growing the set of inter-procedurally total, trap-free pure functions.
-fun xaO2TotalRounds(todo: Any?, curset: Any?, round: Any?, funs: Any?, ftypes: Any?, stypes: Any?, globs: Any?): Any? {
+private fun xaO2TotalRounds(todo: Any?, curset: Any?, round: Any?, funs: Any?, ftypes: Any?, stypes: Any?, globs: Any?): Any? {
     if (todo == null || round >= 8L) {
         return curset
     } else {
@@ -531,7 +531,7 @@ fun xaO2TotalRounds(todo: Any?, curset: Any?, round: Any?, funs: Any?, ftypes: A
 
 // Top-level `-O2` totality analysis (`totaltbl`) using two-pass self-excluding monotonic upper-bound pre-filtering
 // before least-fixpoint rounds.
-fun xaO2ComputeTotaltblWith(mod: Any?, mresTbl: Any?): Any? {
+private fun xaO2ComputeTotaltblWith(mod: Any?, mresTbl: Any?): Any? {
     val names = xaCmodXcmfunord(mod)
     val funs = xaCmodXcmfuns(mod)
     val globs = xaCmodXcmglobs(mod)
@@ -570,7 +570,7 @@ fun xaO2ComputeTotaltblWith(mod: Any?, mresTbl: Any?): Any? {
 
 // True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
 // accepts every value, so the compiled entry checks nothing.
-fun xaO2PtypesGuardFreeP(ptypes: Any?): Any? {
+private fun xaO2PtypesGuardFreeP(ptypes: Any?): Any? {
     when {
         ptypes == null -> {
             return true
@@ -587,7 +587,7 @@ fun xaO2PtypesGuardFreeP(ptypes: Any?): Any? {
 // Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
 // runs without a type table, so it cannot match call arguments against parameter guards that every compiled
 // build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
-fun xaO2TotalGuardFree(names: Any?, totaltbl: Any?, ftypes: Any?, acc: Any?): Any? {
+private fun xaO2TotalGuardFree(names: Any?, totaltbl: Any?, ftypes: Any?, acc: Any?): Any? {
     if (names == null) {
         return acc
     } else {
@@ -606,7 +606,7 @@ fun xaO2TotalGuardFree(names: Any?, totaltbl: Any?, ftypes: Any?, acc: Any?): An
 
 // Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
 // bounds-check elimination.
-fun xaO2BceCtrTypP(tp: Any?): Any? {
+private fun xaO2BceCtrTypP(tp: Any?): Any? {
     return (tp == "str" ||
         tp == "vec" ||
         tp == "i64-vec" ||
@@ -618,7 +618,7 @@ fun xaO2BceCtrTypP(tp: Any?): Any? {
 }
 
 // Maps each length builtin to the container type whose length it returns (`"any"` for polymorphic `len`).
-fun xaO2BceLenOpTyp(hn: Any?): Any? {
+private fun xaO2BceLenOpTyp(hn: Any?): Any? {
     when {
         hn == "len" -> {
             return "any"
@@ -654,12 +654,12 @@ fun xaO2BceLenOpTyp(hn: Any?): Any? {
 }
 
 // Identifies length builtins (`*-len`, `string-length`, `map-len`) whose result is guaranteed `>= 0`.
-fun xaO2BceGe0LenOpP(hn: Any?): Any? {
+private fun xaO2BceGe0LenOpP(hn: Any?): Any? {
     return (xaO2BceLenOpTyp(hn) != null || hn == "map-len")
 }
 
 // Verifies a builtin name is shadowed by neither local binders nor user function definitions during BCE.
-fun xaO2BceUnshadBiP(hn: Any?, shad: Any?, funs: Any?): Any? {
+private fun xaO2BceUnshadBiP(hn: Any?, shad: Any?, funs: Any?): Any? {
     return ((xaSbHasP(hn, shad)) == null && (xaSbHasP(hn, funs)) == null)
 }
 
@@ -669,7 +669,7 @@ fun xaO2BceAvlTrue(nm: Any?, set: Any?): Any? {
 }
 
 // Removes a key from a BCE fact map if present and collapses an empty result back to `nil` to keep empty tables canonical.
-fun xaO2BceDelKey(m: Any?, nm: Any?): Any? {
+private fun xaO2BceDelKey(m: Any?, nm: Any?): Any? {
     when {
         m == null -> {
             return null
@@ -689,43 +689,43 @@ fun xaO2BceDelKey(m: Any?, nm: Any?): Any? {
 }
 
 // Extracts the shadowed-names AVL set from slot 0 of a BCE refinement environment (`benv`).
-fun xaO2BceEnvShad(benv: Any?): Any? {
+private fun xaO2BceEnvShad(benv: Any?): Any? {
     return nth(0L, benv)
 }
 
 // Extracts the local gradual type environment from slot 1 of a BCE environment (`benv`).
-fun xaO2BceEnvTenv(benv: Any?): Any? {
+private fun xaO2BceEnvTenv(benv: Any?): Any? {
     return nth(1L, benv)
 }
 
 // Extracts the proven non-negative (`>= 0`) variable set from slot 2 of a BCE environment (`benv`).
-fun xaO2BceEnvGe0(benv: Any?): Any? {
+private fun xaO2BceEnvGe0(benv: Any?): Any? {
     return nth(2L, benv)
 }
 
 // Extracts the `var <= (len ctr)` relation map from slot 3 of a BCE environment (`benv`).
-fun xaO2BceEnvLelen(benv: Any?): Any? {
+private fun xaO2BceEnvLelen(benv: Any?): Any? {
     return nth(3L, benv)
 }
 
 // Extracts the strict upper-bound (`var < bnd`) map from slot 4 of a BCE environment (`benv`).
-fun xaO2BceEnvLtbnd(benv: Any?): Any? {
+private fun xaO2BceEnvLtbnd(benv: Any?): Any? {
     return nth(4L, benv)
 }
 
 // Extracts the proven constant upper-bound (`var <= k`) map from slot 5 of a BCE environment (`benv`).
-fun xaO2BceEnvMaxk(benv: Any?): Any? {
+private fun xaO2BceEnvMaxk(benv: Any?): Any? {
     return nth(5L, benv)
 }
 
 // Constructs a 6-slot BCE path-refinement environment `(shad tenv ge0 lelen ltbnd maxk)`.
-fun xaO2BceEnvMk(shad: Any?, tenv: Any?, ge0: Any?, lelen: Any?, ltbnd: Any?, maxk: Any?): Any? {
+private fun xaO2BceEnvMk(shad: Any?, tenv: Any?, ge0: Any?, lelen: Any?, ltbnd: Any?, maxk: Any?): Any? {
     return listOf(shad, tenv, ge0, lelen, ltbnd, maxk)
 }
 
 // Maps container type predicates (`stringp`, `vecp`, `*-vecp`, `slicep`) to the container type they refine
 // on true paths.
-fun xaO2BcePredTyp(hn: Any?): Any? {
+private fun xaO2BcePredTyp(hn: Any?): Any? {
     when {
         hn == "stringp" -> {
             return "str"
@@ -761,13 +761,13 @@ fun xaO2BcePredTyp(hn: Any?): Any? {
 }
 
 // Records a strict upper-bound relation `nm < bnd` (`('var . v)` or `('len . ctr)`) in `ltbnd`.
-fun xaO2BceAddLtbnd(nm: Any?, bnd: Any?, ltbnd: Any?): Any? {
+private fun xaO2BceAddLtbnd(nm: Any?, bnd: Any?, ltbnd: Any?): Any? {
     val cur = xaSbGetVal(nm, ltbnd)
     return xaAvlPut(nm, Pair(bnd, cur), ltbnd)
 }
 
 // Records that integer variable `nm <= (len vk)` in `lelen`, deduplicating container names.
-fun xaO2BceAddLelen(nm: Any?, vk: Any?, lelen: Any?): Any? {
+private fun xaO2BceAddLelen(nm: Any?, vk: Any?, lelen: Any?): Any? {
     val cur = xaSbGetVal(nm, lelen)
     if ((xaStrInListP(vk, cur)) != null) {
         return lelen
@@ -777,7 +777,7 @@ fun xaO2BceAddLelen(nm: Any?, vk: Any?, lelen: Any?): Any? {
 }
 
 // Tightens a variable's proven constant upper bound `nm <= k` in `maxk` when `k` is within safe fixnum limits.
-fun xaO2BceAddMaxk(nm: Any?, k: Any?, maxk: Any?): Any? {
+private fun xaO2BceAddMaxk(nm: Any?, k: Any?, maxk: Any?): Any? {
     if (numberp(k) == null || k < -1048576L || k > 1000000000L) {
         return maxk
     } else {
@@ -791,7 +791,7 @@ fun xaO2BceAddMaxk(nm: Any?, k: Any?, maxk: Any?): Any? {
 }
 
 // Normalizes comparison ops (`<`, `<=`, `>`, `>=`, `=`, and `fx*` variants) under branch truth polarity `wt`.
-fun xaO2BceCmpOp(hn: Any?, wt: Any?): Any? {
+private fun xaO2BceCmpOp(hn: Any?, wt: Any?): Any? {
     when {
         (hn == "fx<" || hn == "<") -> {
             if (wt != null) {
@@ -831,18 +831,18 @@ fun xaO2BceCmpOp(hn: Any?, wt: Any?): Any? {
 }
 
 // Tests whether a comparison builtin is a fixnum-only `fx*` comparison (which also refines operands to `i64`).
-fun xaO2BceFxCmpOpP(hn: Any?): Any? {
+private fun xaO2BceFxCmpOpP(hn: Any?): Any? {
     return (hn == "fx<" || hn == "fx<=" || hn == "fx>" || hn == "fx>=" || hn == "fx=")
 }
 
 // Checks whether a variable is already proven to be a fixnum (via `tenv=1` or membership in `ge0`).
-fun xaO2BceKnownFixP(nm: Any?, benv: Any?): Any? {
+private fun xaO2BceKnownFixP(nm: Any?, benv: Any?): Any? {
     return (xaTypEnvGet(nm, xaO2BceEnvTenv(benv)) == 1L ||
         (xaO2BceAvlTrue(nm, xaO2BceEnvGe0(benv))) != null)
 }
 
 // Recognizes an unshadowed `(<len-op> ctr)` call on an unmutated variable and returns `(ctr-type . var-name)`.
-fun xaO2BceLenCallVar(expr: Any?, shad: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceLenCallVar(expr: Any?, shad: Any?, funs: Any?, mset: Any?): Any? {
     if (pairp(expr) && symbolp(expr.first) && pairp(expr.second) && expr.second.second == null) {
         val hn = expr.first.toString()
         val a0 = nth(1L, expr)
@@ -864,7 +864,7 @@ fun xaO2BceLenCallVar(expr: Any?, shad: Any?, funs: Any?, mset: Any?): Any? {
 
 // Path-refines `benv` from an `e1 < e2` or `e1 <= e2` fact (deriving `ge0`, `maxk`, `lelen`, and `ltbnd`
 // including `len - k`).
-fun xaO2BceNarrowCmpLt(cop: Any?, isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceNarrowCmpLt(cop: Any?, isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
     val shad = xaO2BceEnvShad(benv)
     val tenv = xaO2BceEnvTenv(benv)
     val ge0 = xaO2BceEnvGe0(benv)
@@ -965,7 +965,7 @@ fun xaO2BceNarrowCmpLt(cop: Any?, isfx: Any?, e1: Any?, e2: Any?, benv: Any?, fu
 }
 
 // Path-refines `benv` from an `e1 = e2` equality against a non-negative constant or container `(len ctr)`.
-fun xaO2BceNarrowCmpEq(isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceNarrowCmpEq(isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
     val shad = xaO2BceEnvShad(benv)
     val tenv = xaO2BceEnvTenv(benv)
     val ge0 = xaO2BceEnvGe0(benv)
@@ -1055,7 +1055,7 @@ fun xaO2BceNarrowCmpEq(isfx: Any?, e1: Any?, e2: Any?, benv: Any?, funs: Any?, m
 }
 
 // Explicit-stack path-refiner propagating `and`/`or`/`not`, container predicates, and integer comparisons into `benv`.
-fun xaO2BceNarrowLoop(wl: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceNarrowLoop(wl: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
     if (wl == null) {
         return benv
     } else {
@@ -1135,12 +1135,12 @@ fun xaO2BceNarrowLoop(wl: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
 }
 
 // Refines `benv` along the true (`wt=t`) or false (`wt=nil`) branch of a condition expression `tst`.
-fun xaO2BceNarrow(tst: Any?, wt: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceNarrow(tst: Any?, wt: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
     return xaO2BceNarrowLoop(listOf(Pair(tst, wt)), benv, funs, mset)
 }
 
 // Checks whether a variable has an upper bound (`lelen`, `maxk`, or `ltbnd`) preventing `i + k` fixnum overflow.
-fun xaO2BceVarBoundedP(nm: Any?, benv: Any?): Any? {
+private fun xaO2BceVarBoundedP(nm: Any?, benv: Any?): Any? {
     if ((xaO2BceAvlTrue(nm, xaO2BceEnvLelen(benv))) != null ||
         (xaO2BceAvlTrue(nm, xaO2BceEnvMaxk(benv))) != null) {
         return true
@@ -1155,7 +1155,7 @@ fun xaO2BceVarBoundedP(nm: Any?, benv: Any?): Any? {
 }
 
 // Checks whether any `ltbnd` target of a variable is a container length or itself upper-bounded in `lelen`/`maxk`.
-fun xaO2BceLtbndBoundedP(bnds: Any?, benv: Any?): Any? {
+private fun xaO2BceLtbndBoundedP(bnds: Any?, benv: Any?): Any? {
     if (bnds == null) {
         return null
     } else {
@@ -1176,7 +1176,7 @@ fun xaO2BceLtbndBoundedP(bnds: Any?, benv: Any?): Any? {
 
 // Checks whether an operand is bounded above (safe fixnum constant, bounded variable, or length call) so `+
 // k` cannot overflow.
-fun xaO2BceExprBoundedP(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceExprBoundedP(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
     when {
         numberp(expr) -> {
             return (xaFixnumFits(expr) != null && expr <= 1000000000000L)
@@ -1195,7 +1195,7 @@ fun xaO2BceExprBoundedP(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
 }
 
 // Proves `(+ a k) >= 0` without fixnum overflow when `a` is non-negative/bounded and `0 <= k <= 1024`.
-fun xaO2BceAddGe0PairP(a: Any?, k: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceAddGe0PairP(a: Any?, k: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
     when {
         (numberp(k) == null || k < 0L || xaFixnumFits(k) == null) -> {
             return null
@@ -1218,7 +1218,7 @@ fun xaO2BceAddGe0PairP(a: Any?, k: Any?, benv: Any?, funs: Any?, mset: Any?): An
 
 // Proves an argument expression is statically `>= 0` (non-negative constant, `ge0` var, length call, or
 // bounded `a + k`).
-fun xaO2BceArgGe0P(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceArgGe0P(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
     when {
         numberp(expr) -> {
             return (expr >= 0L && xaFixnumFits(expr) != null)
@@ -1253,7 +1253,7 @@ fun xaO2BceArgGe0P(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
 }
 
 // Collects `(ctr-type . ctr-var)` pairs proving `expr <= (len ctr)` (handling `(len v)`, `lelen` vars, and `x - c`).
-fun xaO2BceExprLelenPairs(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceExprLelenPairs(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? {
     val lc = xaO2BceLenCallVar(expr, xaO2BceEnvShad(benv), funs, mset)
     when {
         lc != null -> {
@@ -1304,7 +1304,7 @@ fun xaO2BceExprLelenPairs(expr: Any?, benv: Any?, funs: Any?, mset: Any?): Any? 
 }
 
 // Wraps bare container variable names as `("any" . var)` pairs for uniform `lelen` matching.
-fun xaO2BceWrapAnyVars(vs: Any?, acc: Any?): Any? {
+private fun xaO2BceWrapAnyVars(vs: Any?, acc: Any?): Any? {
     if (vs == null) {
         return acc
     } else {
@@ -1314,7 +1314,7 @@ fun xaO2BceWrapAnyVars(vs: Any?, acc: Any?): Any? {
 
 // Verifies an argument's `lelen` proof matches container argument `vnm` and confirms `vnm` has a valid
 // indexed container type.
-fun xaO2BceLelenMatchVkP(pairs: Any?, vnm: Any?, pt_k: Any?, tenv: Any?): Any? {
+private fun xaO2BceLelenMatchVkP(pairs: Any?, vnm: Any?, pt_k: Any?, tenv: Any?): Any? {
     if (pairs == null) {
         return null
     } else {
@@ -1341,7 +1341,7 @@ fun xaO2BceLelenMatchVkP(pairs: Any?, vnm: Any?, pt_k: Any?, tenv: Any?): Any? {
 }
 
 // Builds an AVL set of shadowed variable names to purge stale relational BCE facts.
-fun xaO2BceNamesToSet(names: Any?, acc: Any?): Any? {
+private fun xaO2BceNamesToSet(names: Any?, acc: Any?): Any? {
     if (names == null || pairp(names) == null) {
         return acc
     } else {
@@ -1364,7 +1364,7 @@ fun xaO2BceNamesToSet(names: Any?, acc: Any?): Any? {
 }
 
 // Removes shadowed container variable names from one variable's `lelen` target list.
-fun xaO2BceFilterLelenVals(vs: Any?, badset: Any?, acc: Any?): Any? {
+private fun xaO2BceFilterLelenVals(vs: Any?, badset: Any?, acc: Any?): Any? {
     if (vs == null) {
         return reverse(acc)
     } else {
@@ -1378,7 +1378,7 @@ fun xaO2BceFilterLelenVals(vs: Any?, badset: Any?, acc: Any?): Any? {
 }
 
 // Removes bounds referencing shadowed variables from one variable's `ltbnd` target list.
-fun xaO2BceFilterLtbndVals(bs: Any?, badset: Any?, acc: Any?): Any? {
+private fun xaO2BceFilterLtbndVals(bs: Any?, badset: Any?, acc: Any?): Any? {
     if (bs == null) {
         return reverse(acc)
     } else {
@@ -1392,7 +1392,7 @@ fun xaO2BceFilterLtbndVals(bs: Any?, badset: Any?, acc: Any?): Any? {
 }
 
 // Prunes invalidated variables from each key's `ltbnd` or `lelen` fact list in a BCE map, dropping keys whose entries empty out.
-fun xaO2BcePurgeKeys(ks: Any?, tr: Any?, islt: Any?, badset: Any?, acc: Any?): Any? {
+private fun xaO2BcePurgeKeys(ks: Any?, tr: Any?, islt: Any?, badset: Any?, acc: Any?): Any? {
     if (ks == null) {
         return acc
     } else {
@@ -1421,7 +1421,7 @@ fun xaO2BcePurgeKeys(ks: Any?, tr: Any?, islt: Any?, badset: Any?, acc: Any?): A
 }
 
 // Purges all relational `lelen`/`ltbnd` facts targeting any variable in `names` when those names are rebound.
-fun xaO2BcePurgeTargetsBenv(names: Any?, benv: Any?): Any? {
+private fun xaO2BcePurgeTargetsBenv(names: Any?, benv: Any?): Any? {
     val olel = xaO2BceEnvLelen(benv)
     val oltb = xaO2BceEnvLtbnd(benv)
     if (olel == null && oltb == null) {
@@ -1450,7 +1450,7 @@ fun xaO2BcePurgeTargetsBenv(names: Any?, benv: Any?): Any? {
 }
 
 // Clears all direct `tenv`/`ge0`/`lelen`/`ltbnd`/`maxk` facts for newly bound/shadowed variable names in `benv`.
-fun xaO2BceClearNamesBenv(names: Any?, benv: Any?): Any? {
+private fun xaO2BceClearNamesBenv(names: Any?, benv: Any?): Any? {
     if (names == null || pairp(names) == null) {
         return benv
     } else {
@@ -1483,13 +1483,13 @@ fun xaO2BceClearNamesBenv(names: Any?, benv: Any?): Any? {
 }
 
 // Soundly updates `benv` on lexical rebinding by clearing direct facts and purging relational bounds on shadowed names.
-fun xaO2BceShadowNamesBenv(names: Any?, mset: Any?, benv: Any?): Any? {
+private fun xaO2BceShadowNamesBenv(names: Any?, mset: Any?, benv: Any?): Any? {
     return xaO2BcePurgeTargetsBenv(names, xaO2BceClearNamesBenv(names, benv))
 }
 
 // Propagates gradual type, `ge0`, `lelen`, `ltbnd`, and `maxk` facts from an unmutated `let`/`let*` RHS
 // into `cur-benv`.
-fun xaO2BceBindOneFact(vn: Any?, rhs: Any?, outerBenv: Any?, curBenv: Any?, tstate: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceBindOneFact(vn: Any?, rhs: Any?, outerBenv: Any?, curBenv: Any?, tstate: Any?, funs: Any?, mset: Any?): Any? {
     if ((xaSbHasP(vn, mset)) != null) {
         return curBenv
     } else {
@@ -1533,7 +1533,7 @@ fun xaO2BceBindOneFact(vn: Any?, rhs: Any?, outerBenv: Any?, curBenv: Any?, tsta
 }
 
 // Inserts every container variable from a list of `lelen` pairs into `vn`'s `lelen` entry.
-fun xaO2BceAddLelenList(vn: Any?, ps: Any?, lelen: Any?): Any? {
+private fun xaO2BceAddLelenList(vn: Any?, ps: Any?, lelen: Any?): Any? {
     if (ps == null) {
         return lelen
     } else {
@@ -1557,7 +1557,7 @@ fun xaO2BceCountBnd(bnds: Any?, nm: Any?, cnt: Any?): Any? {
 }
 
 // Propagates BCE facts across all non-duplicate parallel `let` bindings.
-fun xaO2BceBindLetFacts(bnds: Any?, allb: Any?, outerBenv: Any?, curBenv: Any?, tstate: Any?, funs: Any?, mset: Any?): Any? {
+private fun xaO2BceBindLetFacts(bnds: Any?, allb: Any?, outerBenv: Any?, curBenv: Any?, tstate: Any?, funs: Any?, mset: Any?): Any? {
     if (bnds == null) {
         return curBenv
     } else {
@@ -1574,7 +1574,7 @@ fun xaO2BceBindLetFacts(bnds: Any?, allb: Any?, outerBenv: Any?, curBenv: Any?, 
 
 // Checks that a self-recursive call passes both bound parameter `j` and container parameter `k` unchanged
 // and unshadowed.
-fun xaO2BceSelfPairOkP(args: Any?, pnames: Any?, j: Any?, k: Any?, pshad: Any?): Any? {
+private fun xaO2BceSelfPairOkP(args: Any?, pnames: Any?, j: Any?, k: Any?, pshad: Any?): Any? {
     val pnj = nth(j, pnames)
     val pnk = nth(k, pnames)
     val aj = nth(j, args)
@@ -1588,7 +1588,7 @@ fun xaO2BceSelfPairOkP(args: Any?, pnames: Any?, j: Any?, k: Any?, pshad: Any?):
 }
 
 // Retains only `(j . k)` `lelen` candidate pairs that a self-recursive call preserves unchanged.
-fun xaO2BceSelfFilterLelen(pairs: Any?, args: Any?, pnames: Any?, pshad: Any?, acc: Any?): Any? {
+private fun xaO2BceSelfFilterLelen(pairs: Any?, args: Any?, pnames: Any?, pshad: Any?, acc: Any?): Any? {
     if (pairs == null) {
         return reverse(acc)
     } else {
@@ -1602,7 +1602,7 @@ fun xaO2BceSelfFilterLelen(pairs: Any?, args: Any?, pnames: Any?, pshad: Any?, a
 }
 
 // Filters `(j . k)` `lelen` candidate pairs against an external call site's proven `arg_j <= (len arg_k)` facts.
-fun xaO2BceFilterExtLelen(pairs: Any?, args: Any?, ptypes: Any?, benv: Any?, funs: Any?, mset: Any?, acc: Any?): Any? {
+private fun xaO2BceFilterExtLelen(pairs: Any?, args: Any?, ptypes: Any?, benv: Any?, funs: Any?, mset: Any?, acc: Any?): Any? {
     if (pairs == null) {
         return reverse(acc)
     } else {
@@ -1631,7 +1631,7 @@ fun xaO2BceFilterExtLelen(pairs: Any?, args: Any?, ptypes: Any?, benv: Any?, fun
 }
 
 // Verifies an incremented loop index `i + k` is guarded by `i < (len ctr)` or `i < bound_j` for a proven `lelen` pair.
-fun xaO2BceSelfLelenUbP(ltb: Any?, pshad: Any?, ge0: Any?, lepairs: Any?, pnames: Any?): Any? {
+private fun xaO2BceSelfLelenUbP(ltb: Any?, pshad: Any?, ge0: Any?, lepairs: Any?, pnames: Any?): Any? {
     if (ltb == null) {
         return null
     } else {
@@ -1656,7 +1656,7 @@ fun xaO2BceSelfLelenUbP(ltb: Any?, pshad: Any?, ge0: Any?, lepairs: Any?, pnames
 }
 
 // Checks whether parameter name `pj` is the upper-bound variable of any active `(j . k)` `lelen` pair.
-fun xaO2BceHasPjInPairsP(pj: Any?, pnames: Any?, lepairs: Any?): Any? {
+private fun xaO2BceHasPjInPairsP(pj: Any?, pnames: Any?, lepairs: Any?): Any? {
     if (lepairs == null) {
         return null
     } else {
@@ -1671,7 +1671,7 @@ fun xaO2BceHasPjInPairsP(pj: Any?, pnames: Any?, lepairs: Any?): Any? {
 
 // Proves a self-recursive step `(fx+ i k)` (`1 <= k <= 1024`) stays `>= 0` without overflow because `i` is
 // `ge0` and upper-bounded (by a parameter's length, a bounded parameter, or a constant `maxk`).
-fun xaO2BceSelfStepGe0P(arg: Any?, pn: Any?, pshad: Any?, benv: Any?, lepairs: Any?, funs: Any?, pnames: Any?): Any? {
+private fun xaO2BceSelfStepGe0P(arg: Any?, pn: Any?, pshad: Any?, benv: Any?, lepairs: Any?, funs: Any?, pnames: Any?): Any? {
     if (pairp(arg) == null || symbolp(arg.first) == null) {
         return null
     } else {
@@ -1717,7 +1717,7 @@ fun xaO2BceSelfStepGe0P(arg: Any?, pn: Any?, pshad: Any?, benv: Any?, lepairs: A
 // Intersects `ge0` parameter flags on a self-recursive call, allowing unchanged pass-through, `>= 0` const,
 // or guarded `i + k` steps. `ps` walks the parameter names in step with `flags` and `args`; `pnames` stays the
 // whole list, which the step bound check searches.
-fun xaO2BceMergeSelfGe0(flags: Any?, args: Any?, ps: Any?, pnames: Any?, pshad: Any?, benv: Any?, lepairs: Any?, funs: Any?, acc: Any?): Any? {
+private fun xaO2BceMergeSelfGe0(flags: Any?, args: Any?, ps: Any?, pnames: Any?, pshad: Any?, benv: Any?, lepairs: Any?, funs: Any?, acc: Any?): Any? {
     if (flags == null) {
         return reverse(acc)
     } else {
@@ -1756,7 +1756,7 @@ fun xaO2BceMergeSelfGe0(flags: Any?, args: Any?, ps: Any?, pnames: Any?, pshad: 
 }
 
 // Intersects `ge0` parameter flags on an external call site using `xa-o2-bce-arg-ge0-p`.
-fun xaO2BceMergeExtGe0(flags: Any?, args: Any?, benv: Any?, funs: Any?, mset: Any?, acc: Any?): Any? {
+private fun xaO2BceMergeExtGe0(flags: Any?, args: Any?, benv: Any?, funs: Any?, mset: Any?, acc: Any?): Any? {
     if (flags == null) {
         return reverse(acc)
     } else {
@@ -1779,7 +1779,7 @@ fun xaO2BceMergeExtGe0(flags: Any?, args: Any?, benv: Any?, funs: Any?, mset: An
 
 // Marks a function as escaped (first-class value or arity mismatch) in the BCE table, clearing all its
 // range invariants.
-fun xaO2BceMarkEsc(nm: Any?, tbl: Any?): Any? {
+private fun xaO2BceMarkEsc(nm: Any?, tbl: Any?): Any? {
     val ent = xaSbGetVal(nm, tbl)
     when {
         ent == null -> {
@@ -1795,7 +1795,7 @@ fun xaO2BceMarkEsc(nm: Any?, tbl: Any?): Any? {
 }
 
 // Return true if every flag in a BCE `ge0` flag list is already `0`.
-fun xaO2BceFlagsAllZeroP(fs: Any?): Any? {
+private fun xaO2BceFlagsAllZeroP(fs: Any?): Any? {
     when {
         fs == null -> {
             return true
@@ -1810,7 +1810,7 @@ fun xaO2BceFlagsAllZeroP(fs: Any?): Any? {
 }
 
 // Records a direct call site against the BCE table in `lelen`, `ge0`, or `both` mode for fixpoint convergence.
-fun xaO2BceRecordCall(hn: Any?, args: Any?, curfn: Any?, mode: Any?, benv: Any?, pshad: Any?, mset: Any?, funs: Any?, finfo: Any?, tstate: Any?, tbl: Any?): Any? {
+private fun xaO2BceRecordCall(hn: Any?, args: Any?, curfn: Any?, mode: Any?, benv: Any?, pshad: Any?, mset: Any?, funs: Any?, finfo: Any?, tstate: Any?, tbl: Any?): Any? {
     val ent = xaSbGetVal(hn, tbl)
     when {
         ent == null -> {
@@ -1887,7 +1887,7 @@ fun xaO2BceRecordCall(hn: Any?, args: Any?, curfn: Any?, mode: Any?, benv: Any?,
 }
 
 // Pushes `and`/`or` operands onto the BCE stack, refining `benv` across short-circuiting left-to-right conditions.
-fun xaO2BcePushAndor(args: Any?, isand: Any?, benv: Any?, pshad: Any?, funs: Any?, mset: Any?, stk: Any?): Any? {
+private fun xaO2BcePushAndor(args: Any?, isand: Any?, benv: Any?, pshad: Any?, funs: Any?, mset: Any?, stk: Any?): Any? {
     when {
         args == null -> {
             return stk
@@ -1905,7 +1905,7 @@ fun xaO2BcePushAndor(args: Any?, isand: Any?, benv: Any?, pshad: Any?, funs: Any
 
 // Pushes `cond` clauses onto the BCE stack, refining each body with its test true and later clauses with
 // earlier tests false.
-fun xaO2BcePushCond(cls: Any?, benv: Any?, pshad: Any?, funs: Any?, globs: Any?, mset: Any?, stk: Any?): Any? {
+private fun xaO2BcePushCond(cls: Any?, benv: Any?, pshad: Any?, funs: Any?, globs: Any?, mset: Any?, stk: Any?): Any? {
     if (cls == null) {
         return stk
     } else {
@@ -1937,7 +1937,7 @@ fun xaO2BcePushCase(cls: Any?, benv: Any?, pshad: Any?, stk: Any?): Any? {
 }
 
 // Sequentially pushes `let*` RHSs, shadowing and propagating BCE facts into each subsequent binding and body.
-fun xaO2BcePushLetstar(bnds: Any?, lbody: Any?, benv: Any?, pshad: Any?, tstate: Any?, funs: Any?, mset: Any?, stk: Any?): Any? {
+private fun xaO2BcePushLetstar(bnds: Any?, lbody: Any?, benv: Any?, pshad: Any?, tstate: Any?, funs: Any?, mset: Any?, stk: Any?): Any? {
     if (bnds == null) {
         return xaPurePushItems(lbody, benv, pshad, stk)
     } else {
@@ -1958,7 +1958,7 @@ fun xaO2BcePushLetstar(bnds: Any?, lbody: Any?, benv: Any?, pshad: Any?, tstate:
 }
 
 // Pushes only compound expressions and symbols present in `tbl` onto the BCE call-site scanner stack.
-fun xaO2BcePushListTbl(xs: Any?, benv: Any?, pshad: Any?, tbl: Any?, stk: Any?): Any? {
+private fun xaO2BcePushListTbl(xs: Any?, benv: Any?, pshad: Any?, tbl: Any?, stk: Any?): Any? {
     if (xs == null) {
         return stk
     } else {
@@ -1975,7 +1975,7 @@ fun xaO2BcePushListTbl(xs: Any?, benv: Any?, pshad: Any?, tbl: Any?, stk: Any?):
 
 // Explicit-stack BCE call-site scanner tracking flow-sensitive `>= 0` and `< (len c)` facts across `if`, `cond`,
 // `and`/`or`, `let`/`let*`, and `while`.
-fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, funs: Any?, globs: Any?, mset: Any?, finfo: Any?, tbl: Any?): Any? {
+private fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, funs: Any?, globs: Any?, mset: Any?, finfo: Any?, tbl: Any?): Any? {
     if (stk == null) {
         return tbl
     } else {
@@ -2260,7 +2260,7 @@ fun xaO2BceScanLoop(stk: Any?, curfn: Any?, mode: Any?, tstate: Any?, funs: Any?
 
 // Generates all candidate `(bound-param-idx . ctr-param-idx)` `lelen` pairs for unmutated parameters of a
 // `def-` function.
-fun xaO2BceSeedLelen(pnames: Any?, ptypes: Any?, idx: Any?, allnames: Any?, alltypes: Any?, mset: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaO2BceSeedLelen(pnames: Any?, ptypes: Any?, idx: Any?, allnames: Any?, alltypes: Any?, mset: Any?, seen: Any?, acc: Any?): Any? {
     if (pnames == null) {
         return reverse(acc)
     } else {
@@ -2287,7 +2287,7 @@ fun xaO2BceSeedLelen(pnames: Any?, ptypes: Any?, idx: Any?, allnames: Any?, allt
 }
 
 // Pairs candidate bound parameter `j` with every distinct unmutated container-compatible parameter `k`.
-fun xaO2BceSeedLelenK(j: Any?, pnj: Any?, klist: Any?, ktypes: Any?, k: Any?, mset: Any?, acc: Any?): Any? {
+private fun xaO2BceSeedLelenK(j: Any?, pnj: Any?, klist: Any?, ktypes: Any?, k: Any?, mset: Any?, acc: Any?): Any? {
     if (klist == null) {
         return acc
     } else {
@@ -2312,7 +2312,7 @@ fun xaO2BceSeedLelenK(j: Any?, pnj: Any?, klist: Any?, ktypes: Any?, k: Any?, ms
 }
 
 // Initializes per-parameter `ge0` candidate flags (`1` for unique unmutated `any`/`i64` params, `0` otherwise).
-fun xaO2BceSeedGe0(pnames: Any?, ptypes: Any?, mset: Any?, seen: Any?, acc: Any?): Any? {
+private fun xaO2BceSeedGe0(pnames: Any?, ptypes: Any?, mset: Any?, seen: Any?, acc: Any?): Any? {
     if (pnames == null) {
         return reverse(acc)
     } else {
@@ -2335,12 +2335,12 @@ fun xaO2BceSeedGe0(pnames: Any?, ptypes: Any?, mset: Any?, seen: Any?, acc: Any?
 }
 
 // True for a parameter type that may hold a vector (untyped, an indexed container, or a length-indexed vector).
-fun xaO2BceVecTypP(pt: Any?): Any? {
+private fun xaO2BceVecTypP(pt: Any?): Any? {
     return (pt == 0L || xaO2BceCtrTypP(pt) != null || (stringp(pt) && xaTypIsVecnP(pt) != null))
 }
 
 // Candidate `eql` pairs over the unique, unmutated vector-typed parameters (none past 8 parameters).
-fun xaO2BceSeedEql(pnames: Any?, ptypes: Any?, mset: Any?): Any? {
+private fun xaO2BceSeedEql(pnames: Any?, ptypes: Any?, mset: Any?): Any? {
     if (xaListLen(pnames) > 8L) {
         return null
     } else {
@@ -2349,7 +2349,7 @@ fun xaO2BceSeedEql(pnames: Any?, ptypes: Any?, mset: Any?): Any? {
 }
 
 // Pairs parameter `j` (and each later one) with every later vector-typed parameter.
-fun xaO2BceSeedEqlJ(ps: Any?, pts: Any?, j: Any?, allnames: Any?, alltypes: Any?, mset: Any?, acc: Any?): Any? {
+private fun xaO2BceSeedEqlJ(ps: Any?, pts: Any?, j: Any?, allnames: Any?, alltypes: Any?, mset: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -2366,7 +2366,7 @@ fun xaO2BceSeedEqlJ(ps: Any?, pts: Any?, j: Any?, allnames: Any?, alltypes: Any?
 }
 
 // Adds the pairs `(j . k)` for every eligible parameter `k` of `ps`.
-fun xaO2BceSeedEqlK(ps: Any?, pts: Any?, j: Any?, k: Any?, allnames: Any?, mset: Any?, acc: Any?): Any? {
+private fun xaO2BceSeedEqlK(ps: Any?, pts: Any?, j: Any?, k: Any?, allnames: Any?, mset: Any?, acc: Any?): Any? {
     if (ps == null) {
         return acc
     } else {
@@ -2383,7 +2383,7 @@ fun xaO2BceSeedEqlK(ps: Any?, pts: Any?, j: Any?, k: Any?, allnames: Any?, mset:
 }
 
 // A parameter may carry a length relation: a vector-typed name occurring once and never mutated.
-fun xaO2BceRelParamOkP(pn: Any?, pt: Any?, allnames: Any?, mset: Any?): Any? {
+private fun xaO2BceRelParamOkP(pn: Any?, pt: Any?, allnames: Any?, mset: Any?): Any? {
     return (!(pn == "nil") &&
         !(pn == "t") &&
         (xaSbHasP(pn, mset)) == null &&
@@ -2392,7 +2392,7 @@ fun xaO2BceRelParamOkP(pn: Any?, pt: Any?, allnames: Any?, mset: Any?): Any? {
 }
 
 // Occurrences of name `nm` in a parameter name list.
-fun xaO2BceNameCount(nm: Any?, names: Any?, n: Any?): Any? {
+private fun xaO2BceNameCount(nm: Any?, names: Any?, n: Any?): Any? {
     when {
         names == null -> {
             return n
@@ -2407,7 +2407,7 @@ fun xaO2BceNameCount(nm: Any?, names: Any?, n: Any?): Any? {
 }
 
 // Candidate `lenk` entries `(j . nil)` over the eligible vector-typed parameters.
-fun xaO2BceSeedLenk(ps: Any?, pts: Any?, j: Any?, allnames: Any?, mset: Any?, acc: Any?): Any? {
+private fun xaO2BceSeedLenk(ps: Any?, pts: Any?, j: Any?, allnames: Any?, mset: Any?, acc: Any?): Any? {
     if (ps == null) {
         return reverse(acc)
     } else {
@@ -2423,7 +2423,7 @@ fun xaO2BceSeedLenk(ps: Any?, pts: Any?, j: Any?, allnames: Any?, mset: Any?, ac
 }
 
 // `(pnames . ptypes)` of the calling definition `curfn` (nil at top level or without a type table).
-fun xaO2BceCallerInfo(curfn: Any?, tstate: Any?, funs: Any?): Any? {
+private fun xaO2BceCallerInfo(curfn: Any?, tstate: Any?, funs: Any?): Any? {
     val frec = if (curfn == "") null else xaSbGetVal(curfn, funs)
     val fth = if (frec == null) null else xaSbGetVal(curfn, nth(1L, tstate))
     if (frec == null || fth == null) {
@@ -2435,7 +2435,7 @@ fun xaO2BceCallerInfo(curfn: Any?, tstate: Any?, funs: Any?): Any? {
 
 // Declared type of the caller parameter that argument `arg` names, when the name is a unique caller parameter that
 // no inner binder (`pshad`) or assignment (`mset`) rebinds; else nil.
-fun xaO2BceArgPtype(arg: Any?, pshad: Any?, mset: Any?, cinfo: Any?): Any? {
+private fun xaO2BceArgPtype(arg: Any?, pshad: Any?, mset: Any?, cinfo: Any?): Any? {
     if (cinfo == null || symbolp(arg) == null) {
         return null
     } else {
@@ -2451,7 +2451,7 @@ fun xaO2BceArgPtype(arg: Any?, pshad: Any?, mset: Any?, cinfo: Any?): Any? {
 }
 
 // Type paired with name `nm` in parallel name/type lists.
-fun xaO2BcePtypeOf(nm: Any?, pnames: Any?, ptypes: Any?): Any? {
+private fun xaO2BcePtypeOf(nm: Any?, pnames: Any?, ptypes: Any?): Any? {
     when {
         (pnames == null || !pairp(ptypes)) -> {
             return null
@@ -2466,7 +2466,7 @@ fun xaO2BcePtypeOf(nm: Any?, pnames: Any?, ptypes: Any?): Any? {
 }
 
 // True when two call arguments are the same unmutated variable.
-fun xaO2BceSameVarP(a1: Any?, a2: Any?, mset: Any?): Any? {
+private fun xaO2BceSameVarP(a1: Any?, a2: Any?, mset: Any?): Any? {
     return (symbolp(a1) &&
         symbolp(a2) &&
         a1.toString() == a2.toString() &&
@@ -2476,7 +2476,7 @@ fun xaO2BceSameVarP(a1: Any?, a2: Any?, mset: Any?): Any? {
 }
 
 // True when an outside call's arguments `a1`, `a2` are provably equally long (see the section comment).
-fun xaO2BceExtEqlP(a1: Any?, a2: Any?, pshad: Any?, mset: Any?, cinfo: Any?): Any? {
+private fun xaO2BceExtEqlP(a1: Any?, a2: Any?, pshad: Any?, mset: Any?, cinfo: Any?): Any? {
     return ((xaO2BceSameVarP(a1, a2, mset)) != null ||
         (run {
             val t1 = xaO2BceArgPtype(a1, pshad, mset, cinfo)
@@ -2494,14 +2494,14 @@ fun xaO2BceExtEqlP(a1: Any?, a2: Any?, pshad: Any?, mset: Any?, cinfo: Any?): An
 }
 
 // True when a self call passes parameter `j` through unchanged (its own unrebound name).
-fun xaO2BceSelfPassP(args: Any?, pnames: Any?, j: Any?, pshad: Any?): Any? {
+private fun xaO2BceSelfPassP(args: Any?, pnames: Any?, j: Any?, pshad: Any?): Any? {
     val a = nth(j, args)
     val pn = nth(j, pnames)
     return (symbolp(a) && a.toString() == pn && (xaSbHasP(pn, pshad)) == null)
 }
 
 // `eql` pairs one call keeps.
-fun xaO2BceEqlFilter(prs: Any?, args: Any?, pnames: Any?, self: Any?, pshad: Any?, mset: Any?, cinfo: Any?, acc: Any?): Any? {
+private fun xaO2BceEqlFilter(prs: Any?, args: Any?, pnames: Any?, self: Any?, pshad: Any?, mset: Any?, cinfo: Any?, acc: Any?): Any? {
     if (prs == null) {
         return reverse(acc)
     } else {
@@ -2531,7 +2531,7 @@ fun xaO2BceEqlFilter(prs: Any?, args: Any?, pnames: Any?, self: Any?, pshad: Any
 
 // `lenk` entries one call keeps: a self call must pass the parameter through, and an outside call must pass a caller
 // parameter of literal length `L`, which fixes an unset `K` and must equal a set one.
-fun xaO2BceLenkFilter(ens: Any?, args: Any?, pnames: Any?, self: Any?, pshad: Any?, mset: Any?, cinfo: Any?, acc: Any?): Any? {
+private fun xaO2BceLenkFilter(ens: Any?, args: Any?, pnames: Any?, self: Any?, pshad: Any?, mset: Any?, cinfo: Any?, acc: Any?): Any? {
     if (ens == null) {
         return reverse(acc)
     } else {
@@ -2603,7 +2603,7 @@ fun xaO2BceRelMerge(hn: Any?, args: Any?, curfn: Any?, ent: Any?, pshad: Any?, m
 }
 
 // Maps finalized `eql` index pairs to parameter-name pairs.
-fun xaO2BceCollectEql(pnames: Any?, prs: Any?, acc: Any?): Any? {
+private fun xaO2BceCollectEql(pnames: Any?, prs: Any?, acc: Any?): Any? {
     if (prs == null) {
         return reverse(acc)
     } else {
@@ -2616,7 +2616,7 @@ fun xaO2BceCollectEql(pnames: Any?, prs: Any?, acc: Any?): Any? {
 }
 
 // Maps finalized `lenk` entries with a fixed length to `(param-name . K)`.
-fun xaO2BceCollectLenk(pnames: Any?, ens: Any?, acc: Any?): Any? {
+private fun xaO2BceCollectLenk(pnames: Any?, ens: Any?, acc: Any?): Any? {
     when {
         ens == null -> {
             return reverse(acc)
@@ -2636,7 +2636,7 @@ fun xaO2BceCollectLenk(pnames: Any?, ens: Any?, acc: Any?): Any? {
 
 // Seeds untraced, non-exported `defun-local` functions with initial `lelen` and `ge0` candidate invariants for BCE,
 // skipping functions with no candidate facts and reusing precomputed `mres-tbl` entries when available.
-fun xaO2BceInitCandsWith(names: Any?, mod: Any?, hasexps: Any?, expset: Any?, tfn: Any?, funs: Any?, ftypes: Any?, mresTbl: Any?, finfo: Any?, tbl: Any?): Any? {
+private fun xaO2BceInitCandsWith(names: Any?, mod: Any?, hasexps: Any?, expset: Any?, tfn: Any?, funs: Any?, ftypes: Any?, mresTbl: Any?, finfo: Any?, tbl: Any?): Any? {
     if (names == null) {
         return Pair(finfo, tbl)
     } else {
@@ -2690,7 +2690,7 @@ fun xaO2BceInitCandsWith(names: Any?, mod: Any?, hasexps: Any?, expset: Any?, tf
 }
 
 // Populates a function's entry `benv` `lelen` map from its currently proven `(j . k)` parameter pairs.
-fun xaO2BceSeedFnLelen(pairs: Any?, pnames: Any?, lelen: Any?): Any? {
+private fun xaO2BceSeedFnLelen(pairs: Any?, pnames: Any?, lelen: Any?): Any? {
     if (pairs == null) {
         return lelen
     } else {
@@ -2704,7 +2704,7 @@ fun xaO2BceSeedFnLelen(pairs: Any?, pnames: Any?, lelen: Any?): Any? {
 }
 
 // Populates a function's entry `benv` `ge0` set from its currently proven `ge0` parameter flags.
-fun xaO2BceSeedFnGe0(pnames: Any?, flags: Any?, ge0: Any?): Any? {
+private fun xaO2BceSeedFnGe0(pnames: Any?, flags: Any?, ge0: Any?): Any? {
     when {
         (pnames == null || flags == null) -> {
             return ge0
@@ -2720,7 +2720,7 @@ fun xaO2BceSeedFnGe0(pnames: Any?, flags: Any?, ge0: Any?): Any? {
 
 // Constructs a function's entry BCE environment (`benv`) combining parameter types with current
 // inter-procedural `ge0`/`lelen` proofs.
-fun xaO2BceFnBenv0(fn: Any?, funs: Any?, ftypes: Any?, tbl: Any?, finfo: Any?): Any? {
+private fun xaO2BceFnBenv0(fn: Any?, funs: Any?, ftypes: Any?, tbl: Any?, finfo: Any?): Any? {
     val fi = xaSbGetVal(fn, finfo)
     if (fi != null) {
         val pnames = nth(0L, fi)
@@ -2746,7 +2746,7 @@ fun xaO2BceFnBenv0(fn: Any?, funs: Any?, ftypes: Any?, tbl: Any?, finfo: Any?): 
 }
 
 // Runs one BCE call-site/escape scan sweep across function bodies mentioning any BCE candidate, reusing `mres-tbl`.
-fun xaO2BceScanDefunsWith(names: Any?, mode: Any?, funs: Any?, globs: Any?, ftypes: Any?, stypes: Any?, finfo: Any?, mresTbl: Any?, tbl: Any?): Any? {
+private fun xaO2BceScanDefunsWith(names: Any?, mode: Any?, funs: Any?, globs: Any?, ftypes: Any?, stypes: Any?, finfo: Any?, mresTbl: Any?, tbl: Any?): Any? {
     if (names == null) {
         return tbl
     } else {
@@ -2790,7 +2790,7 @@ fun xaO2BceScanDefunsWith(names: Any?, mode: Any?, funs: Any?, globs: Any?, ftyp
 }
 
 // Executes one full BCE analysis sweep across all module functions and top-level forms with optional `mres-tbl`.
-fun xaO2BceRunPassWith(names: Any?, tops: Any?, mode: Any?, funs: Any?, globs: Any?, ftypes: Any?, stypes: Any?, finfo: Any?, mresTbl: Any?, tbl: Any?): Any? {
+private fun xaO2BceRunPassWith(names: Any?, tops: Any?, mode: Any?, funs: Any?, globs: Any?, ftypes: Any?, stypes: Any?, finfo: Any?, mresTbl: Any?, tbl: Any?): Any? {
     val t1 = xaO2BceScanDefunsWith(names, mode, funs, globs, ftypes, stypes, finfo, mresTbl, tbl)
     if (tops == null || (xaO2BodyMentionsTblLoop(tops, t1)) == null) {
         return t1
@@ -2814,7 +2814,7 @@ fun xaO2BceRunPassWith(names: Any?, tops: Any?, mode: Any?, funs: Any?, globs: A
 
 // Diffs two BCE summary tables over the function list and returns names whose entry-env facts (`esc`, `lelen`, `ge0`)
 // actually changed (ignoring the `called` bit, which does not affect `xa-o2-bce-fn-benv0`).
-fun xaO2BceChangedNames(names: Any?, t1: Any?, t2: Any?, acc: Any?): Any? {
+private fun xaO2BceChangedNames(names: Any?, t1: Any?, t2: Any?, acc: Any?): Any? {
     if (names == null) {
         return reverse(acc)
     } else {
@@ -2837,7 +2837,7 @@ fun xaO2BceChangedNames(names: Any?, t1: Any?, t2: Any?, acc: Any?): Any? {
 }
 
 // Iterates BCE inter-procedural analysis over only the dirty function subset (up to 64 rounds), reusing `mres-tbl`.
-fun xaO2BceFixptDirtyWith(allnames: Any?, dirty: Any?, mode: Any?, round: Any?, funs: Any?, globs: Any?, ftypes: Any?, stypes: Any?, finfo: Any?, mresTbl: Any?, tbl: Any?): Any? {
+private fun xaO2BceFixptDirtyWith(allnames: Any?, dirty: Any?, mode: Any?, round: Any?, funs: Any?, globs: Any?, ftypes: Any?, stypes: Any?, finfo: Any?, mresTbl: Any?, tbl: Any?): Any? {
     if (round >= 64L) {
         return null
     } else {
@@ -2864,7 +2864,7 @@ fun xaO2BceFixptDirtyWith(allnames: Any?, dirty: Any?, mode: Any?, round: Any?, 
 }
 
 // Iterates `xa-o2-bce-run-pass-with` up to 64 rounds until inter-procedural `ge0`/`lelen` invariants stabilize.
-fun xaO2BceFixptWith(names: Any?, tops: Any?, mode: Any?, round: Any?, funs: Any?, globs: Any?, ftypes: Any?, stypes: Any?, finfo: Any?, mresTbl: Any?, tbl: Any?): Any? {
+private fun xaO2BceFixptWith(names: Any?, tops: Any?, mode: Any?, round: Any?, funs: Any?, globs: Any?, ftypes: Any?, stypes: Any?, finfo: Any?, mresTbl: Any?, tbl: Any?): Any? {
     if (round >= 64L) {
         return null
     } else {
@@ -2891,7 +2891,7 @@ fun xaO2BceFixptWith(names: Any?, tops: Any?, mode: Any?, round: Any?, funs: Any
 }
 
 // Extracts parameter names whose finalized BCE `ge0` flag remained `1`.
-fun xaO2BceCollectGe0(pnames: Any?, flags: Any?, acc: Any?): Any? {
+private fun xaO2BceCollectGe0(pnames: Any?, flags: Any?, acc: Any?): Any? {
     if (pnames == null || flags == null) {
         return reverse(acc)
     } else {
@@ -2904,7 +2904,7 @@ fun xaO2BceCollectGe0(pnames: Any?, flags: Any?, acc: Any?): Any? {
 }
 
 // Maps finalized `(bound-idx . ctr-idx)` BCE `lelen` pairs into `(bound-name . ctr-name)` pairs.
-fun xaO2BceCollectLelen(pnames: Any?, pairs: Any?, acc: Any?): Any? {
+private fun xaO2BceCollectLelen(pnames: Any?, pairs: Any?, acc: Any?): Any? {
     if (pairs == null) {
         return reverse(acc)
     } else {
@@ -2918,7 +2918,7 @@ fun xaO2BceCollectLelen(pnames: Any?, pairs: Any?, acc: Any?): Any? {
 }
 
 // Builds the final `bcetbl` mapping called, non-escaped local functions to `(ge0-params lelen-pairs eql-pairs lenk-pairs)`.
-fun xaO2BceFinalize(names: Any?, tbl: Any?, finfo: Any?, out: Any?): Any? {
+private fun xaO2BceFinalize(names: Any?, tbl: Any?, finfo: Any?, out: Any?): Any? {
     if (names == null) {
         return out
     } else {
@@ -2948,7 +2948,7 @@ fun xaO2BceFinalize(names: Any?, tbl: Any?, finfo: Any?, out: Any?): Any? {
 }
 
 // Top-level `-O2` inter-procedural BCE analysis reusing precomputed `expset` and `mres-tbl`.
-fun xaO2ComputeBcetblWith(mod: Any?, hasexps: Any?, expset: Any?, mresTbl: Any?): Any? {
+private fun xaO2ComputeBcetblWith(mod: Any?, hasexps: Any?, expset: Any?, mresTbl: Any?): Any? {
     val names = xaCmodXcmfunord(mod)
     val funs = xaCmodXcmfuns(mod)
     val globs = xaCmodXcmglobs(mod)
@@ -2984,7 +2984,7 @@ fun xaO2ComputeBcetblWith(mod: Any?, hasexps: Any?, expset: Any?, mresTbl: Any?)
 
 // Single-pass bitmask-filtered FBIP candidate seeder populating `cons`, `vec`, `map`, and `rev` candidate tables
 // simultaneously while reusing `fseed` and cached `mres-tbl`.
-fun xaO2FbipSeedAll(names: Any?, mod: Any?, funs: Any?, hasexps: Any?, expset: Any?, fseed: Any?, doC: Any?, doR: Any?, mresTbl: Any?, c0: Any?, v0: Any?, m0: Any?, r0: Any?): Any? {
+private fun xaO2FbipSeedAll(names: Any?, mod: Any?, funs: Any?, hasexps: Any?, expset: Any?, fseed: Any?, doC: Any?, doR: Any?, mresTbl: Any?, c0: Any?, v0: Any?, m0: Any?, r0: Any?): Any? {
     if (names == null) {
         return listOf(c0, v0, m0, r0)
     } else {
@@ -3081,7 +3081,7 @@ fun xaO2FbipSeedAll(names: Any?, mod: Any?, funs: Any?, hasexps: Any?, expset: A
 }
 
 // Build union lookup table of all seeded FBIP candidates (`ccand`, `vcand`, `mcand`, `rcand`) for single-pass caller filtering.
-fun xaO2FbipUnionCands(names: Any?, ccand: Any?, vcand: Any?, mcand: Any?, rcand: Any?, acc: Any?): Any? {
+private fun xaO2FbipUnionCands(names: Any?, ccand: Any?, vcand: Any?, mcand: Any?, rcand: Any?, acc: Any?): Any? {
     if (names == null) {
         return acc
     } else {
@@ -3098,7 +3098,7 @@ fun xaO2FbipUnionCands(names: Any?, ccand: Any?, vcand: Any?, mcand: Any?, rcand
 }
 
 // Pre-filter module functions once to those whose body mentions any FBIP candidate, avoiding up to 4 full-module AST scans.
-fun xaO2FbipFilterCallers(names: Any?, funs: Any?, unionTbl: Any?, acc: Any?): Any? {
+private fun xaO2FbipFilterCallers(names: Any?, funs: Any?, unionTbl: Any?, acc: Any?): Any? {
     if (names == null) {
         return reverse(acc)
     } else {
@@ -3115,7 +3115,7 @@ fun xaO2FbipFilterCallers(names: Any?, funs: Any?, unionTbl: Any?, acc: Any?): A
 
 // FBIP linearity tables `(ctbl vtbl mtbl rtbl)` from unified single-pass seeding and caller pre-filtering, reusing the
 // precomputed `fseed`/`mres-tbl`.
-fun xaO2LintblFbip(mod: Any?, names: Any?, funs: Any?, tops: Any?, hasexps: Any?, expset: Any?, fseed: Any?, mresTbl: Any?): Any? {
+private fun xaO2LintblFbip(mod: Any?, names: Any?, funs: Any?, tops: Any?, hasexps: Any?, expset: Any?, fseed: Any?, mresTbl: Any?): Any? {
     val doC = xaO2LinOpsShadowedP(funs) == null
     val doR = xaO2RlinOpsShadowedP(funs) == null
     val seeds = xaO2FbipSeedAll(
@@ -3180,7 +3180,7 @@ fun xaO2LintblFbip(mod: Any?, names: Any?, funs: Any?, tops: Any?, hasexps: Any?
 
 // `pmap-vec` worker running one independent `-O2` lintbl analysis: the FBIP tables, `noalloc`, `totaltbl`, the
 // bounds-check table, or a no-op filler (`nil`) that keeps the wave at the pool's 4-task minimum.
-fun xaO2LintblTask(task: Any?): Any? {
+private fun xaO2LintblTask(task: Any?): Any? {
     val tag = task.first
     val a = task.second
     when {
@@ -3215,7 +3215,7 @@ fun xaO2LintblTask(task: Any?): Any? {
 // using unified single-pass FBIP seeding and caller pre-filtering, precomputed `fseed`/`hasraw`/`mres-tbl`, and reusing
 // `noalloc`/`totaltbl` when AST rewriting made no changes. The analyses are mutually independent, so non-sandbox
 // modules with >=32 defs run them as one 4-task `pmap-vec` wave (in sequential order, so traps keep their precedence).
-fun xaO2ComputeLintblMres(mod: Any?, reuse: Any?, noalloc0: Any?, totaltbl0: Any?, fseed: Any?, hasraw: Any?, mresTbl: Any?): Any? {
+private fun xaO2ComputeLintblMres(mod: Any?, reuse: Any?, noalloc0: Any?, totaltbl0: Any?, fseed: Any?, hasraw: Any?, mresTbl: Any?): Any? {
     val names = xaCmodXcmfunord(mod)
     val funs = xaCmodXcmfuns(mod)
     val tops = xaCmodXcmtops(mod)
@@ -3284,7 +3284,7 @@ fun xaO2ComputeLintblMres(mod: Any?, reuse: Any?, noalloc0: Any?, totaltbl0: Any
 }
 
 // Push all elements of a vector onto the depth-check worklist at depth `d`.
-fun xaAstDepthPushVec(v: Any?, i: Any?, d: Any?, stk: Any?): Any? {
+private fun xaAstDepthPushVec(v: Any?, i: Any?, d: Any?, stk: Any?): Any? {
     if (i < 0L) {
         return stk
     } else {
@@ -3294,7 +3294,7 @@ fun xaAstDepthPushVec(v: Any?, i: Any?, d: Any?, stk: Any?): Any? {
 
 // Walk a list spine iteratively at depth `d` (matching `rt_msg_encode`/`rt_w2p_enc_val` spine encoding),
 // pushing nested pair/vector elements at depth `d + 1` onto `stk`.
-fun xaAstDepthScanList(xs: Any?, d: Any?, lim: Any?, stk: Any?): Any? {
+private fun xaAstDepthScanList(xs: Any?, d: Any?, lim: Any?, stk: Any?): Any? {
     when {
         pairp(xs) -> {
             val hd = xs.first
@@ -3322,7 +3322,7 @@ fun xaAstDepthScanList(xs: Any?, d: Any?, lim: Any?, stk: Any?): Any? {
 }
 
 // Explicit-stack traversal checking whether an S-expression / vector tree exceeds `lim` IPC nesting depth.
-fun xaAstDepthLoop(stk: Any?, lim: Any?): Any? {
+private fun xaAstDepthLoop(stk: Any?, lim: Any?): Any? {
     if (stk == null) {
         return null
     } else {
@@ -3361,7 +3361,7 @@ fun xaAstExceedsDepthP(x: Any?, lim: Any?): Any? {
 }
 
 // Explicit-stack structural equality step for arbitrarily deep ASTs, avoiding runtime `equal`'s 512-level cap.
-fun xaAstEqualStep(a: Any?, b: Any?, stk: Any?): Any? {
+private fun xaAstEqualStep(a: Any?, b: Any?, stk: Any?): Any? {
     when {
         a == b -> {
             when {
@@ -3455,7 +3455,7 @@ fun xaAstEqualP(a: Any?, b: Any?): Any? {
 
 // Decide whether a function's 1-expression body may be inlined by `xa-o2-try-inline-ctor-acc` or `xa-typ-fn-returns-raw-i64-p`
 // so `stub-funs` retains it verbatim for parallel `-O2` workers while stripping all other function bodies.
-fun xaO2RwKeepFrecP(frec: Any?): Any? {
+private fun xaO2RwKeepFrecP(frec: Any?): Any? {
     val body = nth(3L, frec)
     if (body == null || body.second != null) {
         return null
@@ -3493,7 +3493,7 @@ fun xaO2RwKeepFrecP(frec: Any?): Any? {
 
 // Build a compact stub function table for parallel `-O2` rewrite workers (keeping inlineable ctor/acc/pred bodies,
 // stripping all other AST bodies to `(list 0)` so IPC never ships the full module AST to every worker).
-fun xaO2RwBuildStubs(names: Any?, funs: Any?, acc: Any?): Any? {
+private fun xaO2RwBuildStubs(names: Any?, funs: Any?, acc: Any?): Any? {
     if (names == null) {
         return acc
     } else {
@@ -3509,7 +3509,7 @@ fun xaO2RwBuildStubs(names: Any?, funs: Any?, acc: Any?): Any? {
 }
 
 // Precompute single-return status (`1` vs `2`) for every `noalloc0` function so parallel CSE never needs callee AST bodies.
-fun xaO2PrecomputeNoallocRetcnts(names: Any?, noalloc0: Any?, funs: Any?, globs: Any?, retcnts: Any?): Any? {
+private fun xaO2PrecomputeNoallocRetcnts(names: Any?, noalloc0: Any?, funs: Any?, globs: Any?, retcnts: Any?): Any? {
     if (names == null) {
         return retcnts
     } else {
@@ -3524,7 +3524,7 @@ fun xaO2PrecomputeNoallocRetcnts(names: Any?, noalloc0: Any?, funs: Any?, globs:
 }
 
 // Partition functions into depth-safe `(fn frec mres)` items (<=200) for parallel `-O2` rewriting and `deep` names for sequential fallback.
-fun xaO2RwCollectItems(names: Any?, funs: Any?, mresTbl: Any?, safe: Any?, deep: Any?): Any? {
+private fun xaO2RwCollectItems(names: Any?, funs: Any?, mresTbl: Any?, safe: Any?, deep: Any?): Any? {
     if (names == null) {
         return Pair(reverse(safe), reverse(deep))
     } else {
@@ -3553,7 +3553,7 @@ fun xaO2RwCollectItems(names: Any?, funs: Any?, mresTbl: Any?, safe: Any?, deep:
 
 // Worker running `-O2` AST rewrites over one chunk of `(fn frec mres)` items using compact `stub-funs` and computing
 // updated `mres` in parallel; returns `(fn nfrec nmres)` or `(deep . fn)` for >200-deep rewritten bodies.
-fun xaO2RwChunkLoop(items: Any?, stubs: Any?, globs: Any?, fseed: Any?, tfn: Any?, typtbl: Any?, totaltbl0: Any?, noalloc0: Any?, fncaps: Any?, hasraw: Any?, retcnts: Any?, utbl: Any?, acc: Any?): Any? {
+private fun xaO2RwChunkLoop(items: Any?, stubs: Any?, globs: Any?, fseed: Any?, tfn: Any?, typtbl: Any?, totaltbl0: Any?, noalloc0: Any?, fncaps: Any?, hasraw: Any?, retcnts: Any?, utbl: Any?, acc: Any?): Any? {
     if (items == null) {
         return reverse(acc)
     } else {
@@ -3608,7 +3608,7 @@ fun xaO2RwChunkLoop(items: Any?, stubs: Any?, globs: Any?, fseed: Any?, tfn: Any
 }
 
 // `pmap-vec` worker entry rewriting one slice of functions under `-O2`.
-fun xaO2RwChunkWorker(task: Any?): Any? {
+private fun xaO2RwChunkWorker(task: Any?): Any? {
     return xaO2RwChunkLoop(
         nth(0L, task),
         nth(1L, task),
@@ -3638,7 +3638,7 @@ fun xaO2SplitNamesLoop(names: Any?, remk: Any?, q: Any?, r: Any?, acc: Any?): An
 }
 
 // Build a vector of parallel worker tasks from split `(fn frec mres)` chunks and compact `stub-funs`.
-fun xaO2MkRwTasksLoop(chunks: Any?, stubs: Any?, globs: Any?, fseed: Any?, tfn: Any?, typtbl: Any?, totaltbl0: Any?, noalloc0: Any?, fncaps: Any?, hasraw: Any?, retcnts: Any?, utbl: Any?, acc: Any?): Any? {
+private fun xaO2MkRwTasksLoop(chunks: Any?, stubs: Any?, globs: Any?, fseed: Any?, tfn: Any?, typtbl: Any?, totaltbl0: Any?, noalloc0: Any?, fncaps: Any?, hasraw: Any?, retcnts: Any?, utbl: Any?, acc: Any?): Any? {
     if (chunks == null) {
         return xaAirListToVec(reverse(acc))
     } else {
@@ -3664,7 +3664,7 @@ fun xaO2MkRwTasksLoop(chunks: Any?, stubs: Any?, globs: Any?, fseed: Any?, tfn: 
 }
 
 // Apply one worker's `(fn nfrec nmres)` updates onto `funs` and `mres`, collecting `(deep . fn)` names for sequential fallback.
-fun xaO2ApplyRwUpdatesMres(upds: Any?, funs: Any?, mres: Any?, chg: Any?, deep: Any?): Any? {
+private fun xaO2ApplyRwUpdatesMres(upds: Any?, funs: Any?, mres: Any?, chg: Any?, deep: Any?): Any? {
     if (upds == null) {
         return listOf(funs, chg, deep, mres)
     } else {
@@ -3682,7 +3682,7 @@ fun xaO2ApplyRwUpdatesMres(upds: Any?, funs: Any?, mres: Any?, chg: Any?, deep: 
 }
 
 // Merge all parallel `-O2` worker update lists into `funs` and `mres` in deterministic chunk order.
-fun xaO2MergeRwVecMres(resVec: Any?, idx: Any?, n: Any?, funs: Any?, mres: Any?, chg: Any?, deep: Any?): Any? {
+private fun xaO2MergeRwVecMres(resVec: Any?, idx: Any?, n: Any?, funs: Any?, mres: Any?, chg: Any?, deep: Any?): Any? {
     if (idx >= n) {
         return listOf(funs, chg, reverse(deep), mres)
     } else {
@@ -3695,7 +3695,7 @@ fun xaO2MergeRwVecMres(resVec: Any?, idx: Any?, n: Any?, funs: Any?, mres: Any?,
 // for non-sandbox modules with >=160 defs), reusing and updating `mres-tbl` and returning `(list funs chg mres1)`.
 // The two paths are not interchangeable: the sequential loop lets later functions see earlier rewritten bodies (e.g.
 // generated constructors/accessors), while workers see the original stubs, so moving this threshold changes `-O2` code.
-fun xaO2RwDefunsParMres(names: Any?, funs: Any?, globs: Any?, fseed: Any?, tfn: Any?, typtbl: Any?, totaltbl0: Any?, noalloc0: Any?, fncaps: Any?, hasraw: Any?, retcnts: Any?, mresTbl: Any?, sb: Any?, utbl: Any?): Any? {
+private fun xaO2RwDefunsParMres(names: Any?, funs: Any?, globs: Any?, fseed: Any?, tfn: Any?, typtbl: Any?, totaltbl0: Any?, noalloc0: Any?, fncaps: Any?, hasraw: Any?, retcnts: Any?, mresTbl: Any?, sb: Any?, utbl: Any?): Any? {
     val n = xaListLen(names)
     if (sb == null && n >= 160L) {
         val pr = xaO2RwCollectItems(names, funs, mresTbl, null, null)
@@ -3871,7 +3871,7 @@ fun xaO2ParamRlinP(fname: Any?, pname: Any?, mod: Any?): Any? {
 
 // True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
 // container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
-fun xaO2BorrowRawtP(rawt: Any?): Any? {
+private fun xaO2BorrowRawtP(rawt: Any?): Any? {
     val h = if (pairp(rawt)) rawt.first else rawt
     return (symbolp(h) &&
         h != null &&
@@ -3890,7 +3890,7 @@ fun xaO2BorrowRawtP(rawt: Any?): Any? {
 }
 
 // Element `i` of a list, or nil past its end (or for a non-list).
-fun xaO2NthOrNil(xs: Any?, i: Any?): Any? {
+private fun xaO2NthOrNil(xs: Any?, i: Any?): Any? {
     when {
         pairp(xs) == null -> {
             return null
@@ -3905,7 +3905,7 @@ fun xaO2NthOrNil(xs: Any?, i: Any?): Any? {
 }
 
 // Index of the parameter named `pname` in `params` from `i`, or -1.
-fun xaO2ParamIndex(params: Any?, pname: Any?, i: Any?): Any? {
+private fun xaO2ParamIndex(params: Any?, pname: Any?, i: Any?): Any? {
     when {
         pairp(params) == null -> {
             return -1L
@@ -3921,7 +3921,7 @@ fun xaO2ParamIndex(params: Any?, pname: Any?, i: Any?): Any? {
 
 // True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
 // its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
-fun xaO2ParamBorrowP(fname: Any?, pname: Any?, mod: Any?): Any? {
+private fun xaO2ParamBorrowP(fname: Any?, pname: Any?, mod: Any?): Any? {
     val frec = xaSbGetVal(fname, xaCmodXcmfuns(mod))
     val idx = if (pairp(frec)) xaO2ParamIndex(nth(2L, frec), pname, 0L) else -1L
     val uh = xaUqUtblGet(fname, xaCmodUtbl(mod))
@@ -3936,7 +3936,7 @@ fun xaO2ParamBorrowP(fname: Any?, pname: Any?, mod: Any?): Any? {
 
 // `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
 // linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
-fun xaO2BorrowMset(fname: Any?, params: Any?, mod: Any?, mset: Any?): Any? {
+private fun xaO2BorrowMset(fname: Any?, params: Any?, mod: Any?, mset: Any?): Any? {
     when {
         pairp(params) == null -> {
             return mset
@@ -3951,7 +3951,7 @@ fun xaO2BorrowMset(fname: Any?, params: Any?, mod: Any?, mset: Any?): Any? {
 }
 
 // Enforces static `--caps` permission for a builtin during `-O2` precheck to match `-O1` codegen rejections.
-fun xaO2PreCapGuard(hname: Any?, cspec: Any?): Any? {
+private fun xaO2PreCapGuard(hname: Any?, cspec: Any?): Any? {
     if (cspec == null) {
         return true
     } else {
@@ -3965,7 +3965,7 @@ fun xaO2PreCapGuard(hname: Any?, cspec: Any?): Any? {
 }
 
 // `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`).
-fun xaO2PreCallCapGuard(hname: Any?, args: Any?, cspec: Any?): Any? {
+private fun xaO2PreCallCapGuard(hname: Any?, args: Any?, cspec: Any?): Any? {
     if (cspec == null) {
         return true
     } else {
@@ -3979,7 +3979,7 @@ fun xaO2PreCallCapGuard(hname: Any?, args: Any?, cspec: Any?): Any? {
 }
 
 // Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck.
-fun xaO2PreLetBndsOkP(bnds: Any?): Any? {
+private fun xaO2PreLetBndsOkP(bnds: Any?): Any? {
     when {
         bnds == null -> {
             return true
@@ -4003,7 +4003,7 @@ fun xaO2PreLetBndsOkP(bnds: Any?): Any? {
 }
 
 // Queues `let*` RHSs and body with sequentially extended lexical scope for `-O2` precheck.
-fun xaO2PrePushLetstar(bnds: Any?, body: Any?, lex: Any?, stk: Any?): Any? {
+private fun xaO2PrePushLetstar(bnds: Any?, body: Any?, lex: Any?, stk: Any?): Any? {
     if (bnds == null) {
         return xaPushExprsWith(lex, stk, body)
     } else {
@@ -4014,7 +4014,7 @@ fun xaO2PrePushLetstar(bnds: Any?, body: Any?, lex: Any?, stk: Any?): Any? {
 }
 
 // Validates `cond` clauses and queues expressions up to the first unconditional catch-all (`t`/`else`/`otherwise`).
-fun xaO2PrePushCond(cls: Any?, lex: Any?, funs: Any?, globs: Any?, stk: Any?): Any? {
+private fun xaO2PrePushCond(cls: Any?, lex: Any?, funs: Any?, globs: Any?, stk: Any?): Any? {
     if (cls == null) {
         return stk
     } else {
@@ -4035,7 +4035,7 @@ fun xaO2PrePushCond(cls: Any?, lex: Any?, funs: Any?, globs: Any?, stk: Any?): A
 }
 
 // Validates `case` clauses and queues bodies up to the first default arm (`else`/`t`) during `-O2` precheck.
-fun xaO2PrePushCase(cls: Any?, lex: Any?, stk: Any?): Any? {
+private fun xaO2PrePushCase(cls: Any?, lex: Any?, stk: Any?): Any? {
     if (cls == null) {
         return stk
     } else {
@@ -4054,7 +4054,7 @@ fun xaO2PrePushCase(cls: Any?, lex: Any?, stk: Any?): Any? {
 }
 
 // Whitelist of compiler-synthesized internal range/paren/subtag helpers accepted by `-O2` precheck at fixed arities.
-fun xaO2PreSpecialCallP(hn: Any?, argc: Any?): Any? {
+private fun xaO2PreSpecialCallP(hn: Any?, argc: Any?): Any? {
     return ((hn == "xa-std-lparen" && argc == 0L) ||
         (hn == "xa-std-rparen" && argc == 0L) ||
         (hn == "__xa_plain_vec_p" && argc == 1L) ||

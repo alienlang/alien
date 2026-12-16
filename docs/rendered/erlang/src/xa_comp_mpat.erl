@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 164 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mpat_hn/1, xa_mpat_rec_p/1, xa_mpat_ty_p/1, xa_mpat_many/1, xa_mpat_mark/2, xa_mpat_rec_items/2, xa_mpat_bad_field/1, xa_mpat_tnil_p/1, xa_mpat_tnil_err/3, xa_mpat_parse_dflt/2, xa_mpat_parse_field/1, xa_mpat_parse_fields/3, xa_mpat_parse_rec/1, xa_mpat_parse_ty/1, xa_mpat_field_subs/2, xa_mpat_has_dflt_p/1, xa_mpat_kids/1, xa_mpat_validate_loop/2, xa_mpat_chk_var_binders/2, xa_mpat_has_loop/2, xa_mpat_rich_p/1, xa_mpat_has_rec_p/1, xa_mpat_view_eval/3, xa_mpat_view_list/4, xa_mpat_view_cont/3, xa_mpat_view_scls/3, xa_mpat_binders/3, xa_mpat_field_item/2, xa_mpat_field_items/3, xa_mpat_decompose/1, xa_mpat_recompose/2, xa_mpat_cross_one/3, xa_mpat_cross/3, xa_mpat_recompose_all/3, xa_mpat_alts_eval/2, xa_mpat_alts_cont/2, xa_mpat_untestable/1, xa_mpat_fix_test/1, xa_mpat_tt_prim/2, xa_mpat_tt_variants/5, xa_mpat_tt_nominal/4, xa_mpat_tt_name/4, xa_mpat_refine_form_p/1, xa_mpat_tt_rec_start/5, xa_mpat_tt_rec_next/4, xa_mpat_tt_rec_done/1, xa_mpat_count_expr/2, xa_mpat_tt_eval/5, xa_mpat_tt_cont/4, xa_mpat_type_test/4, xa_mpat_wild_p/1, xa_mpat_fsdx/5, xa_mpat_pc_slots/9, xa_mpat_vref_reads/4, xa_mpat_var_sds/7, xa_mpat_pc_nominal/8, xa_mpat_nom_in_stbl_p/2, xa_mpat_rawt_nonnil_loop/3, xa_mpat_rawt_nonnil_p/2, xa_mpat_rejects_nil_p/3, xa_mpat_srt_fields_loop/2, xa_mpat_srt_rec/1, xa_mpat_field_hkind/4, xa_mpat_pc_fields/11, xa_mpat_pc_record/8, xa_mpat_pc_field/6, xa_mpat_pc_pat/6, xa_mpat_pc_loop/6, xa_mpat_pc_dflts/5, xa_mpat_probe/4, xa_mpat_fold/3, xa_mpat_out_of/2, xa_mpat_outs_for/4, xa_mpat_succ/2, xa_mpat_fail/1, xa_mpat_alt_codes/7, xa_mpat_gensyms/3, xa_mpat_chain_alts/4, xa_mpat_msrc/3, xa_mpat_site_binds/5, xa_mpat_pk_slots/4, xa_mpat_syms_in/2, xa_mpat_needed_binds/3, xa_mpat_let_star_/2, xa_mpat_simple_arm/8, xa_mpat_trivial_fail_p/1, xa_mpat_count_tests/2, xa_mpat_small_expr_loop/3, xa_mpat_small_expr_p/2, xa_mpat_direct_rec_arm/6, xa_mpat_mv_wrap/9, xa_mpat_rich_arm/7, xa_mpat_mv_arm/9, xa_mpat_irref_p/3, xa_mpat_all_irref_p/3, xa_mpat_sum_atom/1, xa_mpat_sum_nominal/4, xa_mpat_sum_eval/4, xa_mpat_sum_cont/4, xa_mpat_summary/3, xa_mpat_sum_data/1, xa_mpat_sum_data_loop/2, xa_mpat_sum_datas/2, xa_mpat_data_scls/4, xa_mpat_missing_vars/5, xa_mpat_adt_info/5, xa_mpat_syn_p/1, xa_mpat_top_data/2, xa_mpat_top_alts/3, xa_mpat_scan_scls/6, xa_mpat_scan_alts/7, xa_mpat_match_kind/2, xa_mpat_desyn_clauses/2, xa_mpat_rich_loop/9, xa_mpat_priors/4, xa_mpat_typed_arm/11, xa_mpat_typed_loop/11, xa_mpat_count_rec_fields/5, xa_mpat_run_key_stats/5, xa_mpat_select_hoist/5, xa_mpat_alloc_fcache/6, xa_mpat_chunk_arms/7, xa_mpat_flush_run/4, xa_mpat_compile_rec_run/8, xa_mpat_compile_chunks/8, xa_mpat_summaries/4, xa_mpat_mexh_arms/5, xa_mpat_syn_split/1, xa_mpat_expand_match/5, xa_mpat_validate_all/2, xa_mpat_bform_name_p/1, xa_mpat_var_ok_p/1, xa_mpat_bnd_ok_p/1, xa_mpat_bnds_ok_p/1, xa_mpat_some_bnds/2, xa_mpat_bnd_as/2, xa_mpat_some_binds/3, xa_mpat_some_chain/5, xa_mpat_if_some/5, xa_mpat_binding_form/3, xa_mpat_pslots_p/1, xa_mpat_push_items/2, xa_mpat_pslot_item/3, xa_mpat_pslots_loop/3, xa_mpat_pslots/1, xa_mpat_pslots_full/1, xa_mpat_pfill_item/3, xa_mpat_pfill_items/4, xa_mpat_pfill_eval/4, xa_mpat_pfill_cont/4, xa_mpat_pfill/2, xa_mpat_pfill_full/2, xa_mpat_dflt_exprs/1, xa_mpat_dflt_exprs_loop/2, xa_mpat_ref_mark_slots/3, xa_mpat_names_refined_p/2, xa_mpat_ref_mark_eval/3, xa_mpat_ref_mark_cont/3, xa_mpat_ref_unsentinel/1, xa_mpat_ref_mark_cls/3, xa_mpat_ref_mark/2, xa_mpat_alias_defs/3, xa_mpat_ref_closure/3, xa_mpat_ref_closure_step/3]).
+-export([xa_mpat_hn/1, xa_mpat_rec_p/1, xa_mpat_parse_rec/1, xa_mpat_field_subs/2, xa_mpat_rich_p/1, xa_mpat_refine_form_p/1, xa_mpat_type_test/4, xa_mpat_match_kind/2, xa_mpat_desyn_clauses/2, xa_mpat_expand_match/5, xa_mpat_bform_name_p/1, xa_mpat_if_some/5, xa_mpat_binding_form/3, xa_mpat_pslots_p/1, xa_mpat_pslots/1, xa_mpat_pslots_full/1, xa_mpat_pfill/2, xa_mpat_pfill_full/2, xa_mpat_dflt_exprs/1, xa_mpat_ref_mark/2, xa_mpat_ref_closure/3]).
 
 %% Lowercased head name of a compound pattern, or "" for an atom or a non-symbol head.
 xa_mpat_hn(P) ->
@@ -14,19 +14,23 @@ xa_mpat_rec_p(P) ->
     (xa_mpat_hn(P) =:= "record").
 
 %% True for a `(: p T)` type pattern.
+% local
 xa_mpat_ty_p(P) ->
     (xa_mpat_hn(P) =:= ":").
 
 %% Wraps a compiler-generated pure read so the generic checker types it `any` without typing the read itself:
 %% probe reads may touch keys or slots a member of the scrutinee type lacks, and binder types come from markers.
+% local
 xa_mpat_many(E) ->
     ['__xa_uniq', nil, E, nil, [quote, ['__xa_many']]].
 
 %% Builds a 4-slot typing marker `(__xa_uniq nil e nil (quote spec))`.
+% local
 xa_mpat_mark(E, Spec) ->
     ['__xa_uniq', nil, E, nil, [quote, Spec]].
 
 %% Splits record pattern items into `(items . open-p)`, rejecting an `&open` that is not the last item.
+% local
 xa_mpat_rec_items(Args, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> [lists:reverse(Acc)];
@@ -43,10 +47,12 @@ xa_mpat_rec_items(Args, Acc) ->
     end.
 
 %% Raises the malformed record field diagnostic for field item `it`.
+% local
 xa_mpat_bad_field(It) ->
     error(("Match error: malformed record field pattern " ++ (format_sexp(It) ++ ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)"))).
 
 %% True for `t` and `nil`, the literal patterns that may never bind.
+% local
 xa_mpat_tnil_p(X) ->
     case (X =:= nil orelse X =:= []) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -59,10 +65,12 @@ xa_mpat_tnil_p(X) ->
     end.
 
 %% Rejects a pun or a defaulted binder that would bind `t` or `nil`.
+% local
 xa_mpat_tnil_err(It, Kstr, Nm) ->
     error(("Match error: record pattern pun " ++ (format_sexp(It) ++ (" cannot bind " ++ (Nm ++ ("; write (" ++ (Kstr ++ " name)"))))))).
 
 %% Parses the defaulted field `(:k :opt x dflt)`, whose binder slot must be a variable symbol or `_`.
+% local
 xa_mpat_parse_dflt(It, Kstr) ->
     X = al_nth(2, It),
     case al_truthy(xa_mpat_tnil_p(X)) of
@@ -82,6 +90,7 @@ xa_mpat_parse_dflt(It, Kstr) ->
 
 %% Parses one record pattern field into `(key mode sub dflt [pun])` with mode "req", "opt" or "dflt"; a pun's
 %% sub-pattern is the binder named after the key, flagged so validation can reject a pun naming a variant.
+% local
 xa_mpat_parse_field(It) ->
     case (al_null((is_list(It) andalso It =/= [])) orelse al_null(xa_asm_proper_list_p(It))) of
         true -> xa_mpat_bad_field(It);
@@ -112,6 +121,7 @@ xa_mpat_parse_field(It) ->
     end.
 
 %% Parses field items in written order, rejecting a repeated key.
+% local
 xa_mpat_parse_fields(Items, Seen, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> lists:reverse(Acc);
@@ -130,6 +140,7 @@ xa_mpat_parse_rec(P) ->
     [xa_mpat_parse_fields(al_car(Ir), nil, nil), al_cdr(Ir)].
 
 %% Validates a type pattern `(: p T)` and returns `(p . T)`.
+% local
 xa_mpat_parse_ty(P) ->
     case (al_truthy(xa_asm_proper_list_p(P)) andalso (xa_list_len(P) =:= 3)) of
         true -> al_cons(al_nth(1, P), al_nth(2, P));
@@ -144,6 +155,7 @@ xa_mpat_field_subs(Fs, Acc) ->
     end.
 
 %% True when a parsed field list holds a defaulted field.
+% local
 xa_mpat_has_dflt_p(Fs) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> nil;
@@ -155,6 +167,7 @@ xa_mpat_has_dflt_p(Fs) ->
 
 %% Sub-patterns of a pattern: a record's field patterns (never keys or defaults), a type pattern's inner pattern
 %% (never its type), every argument of another compound pattern, and none for literals.
+% local
 xa_mpat_kids(P) ->
     Hn = xa_mpat_hn(P),
     case ((Hn =:= "") orelse (Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
@@ -173,6 +186,7 @@ xa_mpat_kids(P) ->
 
 %% Validates every record and type pattern inside a pattern: shapes, keys, defaults only on binders and never
 %% under an `or`, and no pun or defaulted binder naming a variant. Frames are `(pattern . under-or-p)`.
+% local
 xa_mpat_validate_loop(Stk, Stbl) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -207,6 +221,7 @@ xa_mpat_validate_loop(Stk, Stbl) ->
 
 %% Rejects a pun or a defaulted binder whose name is a variant: as a pattern symbol it would test the variant
 %% instead of binding the field.
+% local
 xa_mpat_chk_var_binders(Fs, Stbl) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> true;
@@ -231,6 +246,7 @@ xa_mpat_chk_var_binders(Fs, Stbl) ->
 
 %% Explicit-stack scan for a record pattern (`want-rec`) or for any record or type pattern; never parses, so it
 %% is safe on malformed input.
+% local
 xa_mpat_has_loop(Stk, WantRec) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -268,12 +284,14 @@ xa_mpat_rich_p(P) ->
     xa_mpat_has_loop([P], nil).
 
 %% True when a pattern contains a record pattern at any depth.
+% local
 xa_mpat_has_rec_p(P) ->
     xa_mpat_has_loop([P], true).
 
 %% Explicit-stack rewrite of a pattern for the existing scanners. Mode "dup" keeps binders (a record becomes a
 %% `vec` pattern over its field sub-patterns, a type pattern its inner pattern); mode "mat" replaces every record
 %% and type pattern with a refutable literal, so the ADT matrix never counts them as covering.
+% local
 xa_mpat_view_eval(P, Mode, Kstk) ->
     Hn = xa_mpat_hn(P),
     case ((Hn =:= "") orelse
@@ -294,6 +312,7 @@ xa_mpat_view_eval(P, Mode, Kstk) ->
     end.
 
 %% Starts the rewrite of the items of a compound pattern headed by `hd`.
+% local
 xa_mpat_view_list(Hd, Items, Mode, Kstk) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> xa_mpat_view_cont([Hd], Mode, Kstk);
@@ -301,6 +320,7 @@ xa_mpat_view_list(Hd, Items, Mode, Kstk) ->
     end.
 
 %% Continuation of `xa-mpat-view-eval`, rebuilding each compound pattern once its items are rewritten.
+% local
 xa_mpat_view_cont(Val, Mode, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -315,6 +335,7 @@ xa_mpat_view_cont(Val, Mode, Kstk) ->
     end.
 
 %% Rewrites the pattern of every split clause `(pat hasg guard body)` into its legacy view.
+% local
 xa_mpat_view_scls(Scls, Mode, Acc) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> lists:reverse(Acc);
@@ -328,6 +349,7 @@ xa_mpat_view_scls(Scls, Mode, Acc) ->
     end.
 
 %% Binder symbols of a pattern in a stable order (first `or` alternative), read from its binder-preserving view.
+% local
 xa_mpat_binders(P, AllowAdt, Stbl) ->
     Vw = xa_mpat_view_eval(P, "dup", nil),
     xa_mac_strs_to_syms(
@@ -336,6 +358,7 @@ xa_mpat_binders(P, AllowAdt, Stbl) ->
     ).
 
 %% Rebuilds a record field item around a rewritten sub-pattern `s`.
+% local
 xa_mpat_field_item(F, S) ->
     K = al_sym(al_car(F)),
     Mode = al_nth(1, F),
@@ -348,6 +371,7 @@ xa_mpat_field_item(F, S) ->
     end.
 
 %% Rebuilds record field items from parsed fields and rewritten sub-patterns (same order).
+% local
 xa_mpat_field_items(Fs, Subs, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> lists:reverse(Acc);
@@ -360,6 +384,7 @@ xa_mpat_field_items(Fs, Subs, Acc) ->
     end.
 
 %% Splits a compound pattern into `(data . kids)`: data is `("gen" hd)`, `(":" hd T)` or `("rec" hd fields open)`.
+% local
 xa_mpat_decompose(P) ->
     Hn = xa_mpat_hn(P),
     case (Hn =:= ":") of
@@ -373,6 +398,7 @@ xa_mpat_decompose(P) ->
     end.
 
 %% Inverse of `xa-mpat-decompose` over rewritten kids.
+% local
 xa_mpat_recompose(Data, Kids) ->
     Kind = al_car(Data),
     case (Kind =:= ":") of
@@ -388,6 +414,7 @@ end);
     end.
 
 %% Prepends every alternative of one child to one partial reversed kid list.
+% local
 xa_mpat_cross_one(Part, Alts, Acc) ->
     case (Alts =:= nil orelse Alts =:= []) of
         true -> Acc;
@@ -395,6 +422,7 @@ xa_mpat_cross_one(Part, Alts, Acc) ->
     end.
 
 %% Cartesian step: extends every partial kid list with every alternative of the next child (capped at 128).
+% local
 xa_mpat_cross(Parts, Alts, Acc) ->
     case (xa_list_len(Acc) > 128) of
         true -> error("Match error: or-pattern expansion exceeds 128 branches");
@@ -405,6 +433,7 @@ xa_mpat_cross(Parts, Alts, Acc) ->
     end.
 
 %% Recomposes every partial kid list into a full pattern.
+% local
 xa_mpat_recompose_all(Data, Parts, Acc) ->
     case (Parts =:= nil orelse Parts =:= []) of
         true -> lists:reverse(Acc);
@@ -418,6 +447,7 @@ xa_mpat_recompose_all(Data, Parts, Acc) ->
 
 %% Explicit-stack expansion of a pattern into its `or`-free alternatives, descending only into sub-pattern
 %% positions (never types, keys or defaults).
+% local
 xa_mpat_alts_eval(P, Kstk) ->
     Hn = xa_mpat_hn(P),
     case ((Hn =:= "") orelse
@@ -439,6 +469,7 @@ xa_mpat_alts_eval(P, Kstk) ->
     end.
 
 %% Continuation of `xa-mpat-alts-eval` combining child alternatives.
+% local
 xa_mpat_alts_cont(Val, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -467,10 +498,12 @@ xa_mpat_alts_cont(Val, Kstk) ->
     end.
 
 %% Raises the no-runtime-test diagnostic for a raw type (a type parameter, an unknown name, `values`, ...).
+% local
 xa_mpat_untestable(Rt) ->
     error(("Match error: type pattern cannot test " ++ format_sexp(Rt))).
 
 %% Shadow-proof 61-bit fixnum test, the `i64` spelling of `xa-inline-type-guard-base`.
+% local
 xa_mpat_fix_test(V) ->
     [
         'and',
@@ -482,6 +515,7 @@ xa_mpat_fix_test(V) ->
 
 %% Test for a builtin type name (bare containers test their kind only); nil when `nm` is not a builtin. `bool` is
 %% strict everywhere: exactly `t` or `nil`.
+% local
 xa_mpat_tt_prim(Nm, V) ->
     case (Nm =:= "any") of
         true -> true;
@@ -545,6 +579,7 @@ xa_mpat_tt_prim(Nm, V) ->
     end.
 
 %% Disjunction of the header tests of every variant of a data type record `drec` over symbol `v`.
+% local
 xa_mpat_tt_variants(Vmeta, V, Stbl, Gid, Acc) ->
     case (Vmeta =:= nil orelse Vmeta =:= []) of
         true -> al_cons(xa_mac_mk_or(lists:reverse(Acc)), Gid);
@@ -568,6 +603,7 @@ xa_mpat_tt_variants(Vmeta, V, Stbl, Gid, Acc) ->
 
 %% Header test of a nominal named `nm` (data type: any variant; struct: its header, including raw unboxed
 %% structs), or nil when `nm` names neither.
+% local
 xa_mpat_tt_nominal(Nm, V, Stbl, Gid) ->
     Drec = xa_sb_get_val(("__data_type:" ++ Nm), Stbl),
     Shit = xa_avl_get(Nm, Stbl),
@@ -590,6 +626,7 @@ xa_mpat_tt_nominal(Nm, V, Stbl, Gid) ->
     end.
 
 %% Test of a type name: a declared nominal shadows only `num` / `number`; otherwise builtins first.
+% local
 xa_mpat_tt_name(Rt, V, Stbl, Gid) ->
     Nm = string:lowercase(al_str(Rt)),
     Nom = case (al_null(xa_builtin_type_name_p(Nm)) orelse al_truthy(xa_num_prim_name_p(Nm))) of
@@ -646,12 +683,14 @@ xa_mpat_refine_form_p(Rt) ->
     end.
 
 %% Starts the record type test over symbol `v`: `(and (mapp v) (let* (probes) (and field-tests... count)))`.
+% local
 xa_mpat_tt_rec_start(Rt, V, Stbl, Gid, Kstk) ->
     Pr = xa_rec_parse(Rt),
     Fr = ["rec", V, al_nth(0, Pr), nil, nil, 0, nil, (not al_truthy(al_nth(1, Pr))), nil],
     xa_mpat_tt_rec_next(Fr, Stbl, Gid, Kstk).
 
 %% Emits the probes of the next record field and evaluates its type test, or finishes the record test.
+% local
 xa_mpat_tt_rec_next(Fr, Stbl, Gid, Kstk) ->
     V = al_nth(1, Fr),
     Fields = al_nth(2, Fr),
@@ -680,6 +719,7 @@ xa_mpat_tt_rec_next(Fr, Stbl, Gid, Kstk) ->
     end.
 
 %% Closes a record test frame into its final expression.
+% local
 xa_mpat_tt_rec_done(Fr) ->
     V = al_nth(1, Fr),
     Conj = al_nth(3, Fr),
@@ -695,6 +735,7 @@ xa_mpat_tt_rec_done(Fr) ->
     end.
 
 %% Expected `map-len` of a closed record: `nreq` plus one for each presence flag in `hs` that holds.
+% local
 xa_mpat_count_expr(Nreq, Hs) ->
     case (Hs =:= nil orelse Hs =:= []) of
         true -> Nreq;
@@ -702,6 +743,7 @@ xa_mpat_count_expr(Nreq, Hs) ->
     end.
 
 %% Explicit-stack builder of the runtime test of raw type `rt` over symbol `v`; returns `(expr . gid)`.
+% local
 xa_mpat_tt_eval(Rt, V, Stbl, Gid, Kstk) ->
     case (Rt =:= nil orelse Rt =:= []) of
         true -> xa_mpat_tt_cont(['__xa_b_null', V], Stbl, Gid, Kstk);
@@ -798,6 +840,7 @@ xa_mpat_tt_eval(Rt, V, Stbl, Gid, Kstk) ->
     end.
 
 %% Continuation of `xa-mpat-tt-eval`: `or` disjunctions, `?` wrappers and record field conjuncts.
+% local
 xa_mpat_tt_cont(Val, Stbl, Gid, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> al_cons(Val, Gid);
@@ -861,15 +904,18 @@ xa_mpat_type_test(Rt, V, Stbl, Gid) ->
     xa_mpat_tt_eval(Rt, V, Stbl, Gid, nil).
 
 %% True for the wildcard symbol `_`.
+% local
 xa_mpat_wild_p(P) ->
     (is_atom(P) andalso (not (P =:= nil orelse P =:= [])) andalso (al_str(P) =:= "_")).
 
 %% Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+% local
 xa_mpat_fsdx(Msdx, Kstr, Mode, Pri, Rsum) ->
     xa_mpat_mark(nil, ['__xa_mfld', Msdx, al_sym(Kstr), Mode, Pri, Rsum]).
 
 %% Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 %% `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
+% local
 xa_mpat_pc_slots(Kids, I, V, Sdx, Rds, Sds, Stk, Steps, Gid) ->
     case (Kids =:= nil orelse Kids =:= []) of
         true -> [Stk, Steps, Gid];
@@ -895,6 +941,7 @@ xa_mpat_pc_slots(Kids, I, V, Sdx, Rds, Sds, Stk, Steps, Gid) ->
     end.
 
 %% Slot reads `(vec-ref v i)` for i from `i0` over `n` kids, plus their descriptors over `sdx`.
+% local
 xa_mpat_vref_reads(N, I, V, Acc) ->
     case (N =< 0) of
         true -> lists:reverse(Acc);
@@ -902,6 +949,7 @@ xa_mpat_vref_reads(N, I, V, Acc) ->
     end.
 
 %% Descriptors of variant field reads: `(let ((vs <sdx narrowed to D>)) <typed field read>)` per field.
+% local
 xa_mpat_var_sds(N, I, Vs, Nsdx, Vname, Stbl, Acc) ->
     case (N =< 0) of
         true -> lists:reverse(Acc);
@@ -921,6 +969,7 @@ xa_mpat_var_sds(N, I, Vs, Nsdx, Vname, Stbl, Acc) ->
 %% value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
 %% checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
 %% newtype over the nominal); a struct's fields then read that narrowed value.
+% local
 xa_mpat_pc_nominal(P, V, Sdx, Apri, Rem, Steps, Gid, Ctx) ->
     Stbl = al_nth(3, Ctx),
     Hn = xa_mpat_hn(P),
@@ -973,6 +1022,7 @@ xa_mpat_pc_nominal(P, V, Sdx, Apri, Rem, Steps, Gid, Ctx) ->
     end.
 
 %% True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+% local
 xa_mpat_nom_in_stbl_p(Nm, Stbl) ->
     Shit = xa_avl_get(Nm, Stbl),
     (al_pairp(xa_sb_get_val(("__data_type:" ++ Nm), Stbl)) orelse
@@ -983,6 +1033,7 @@ xa_mpat_nom_in_stbl_p(Nm, Stbl) ->
 
 %% Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
 %% (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+% local
 xa_mpat_rawt_nonnil_loop(Stk, Stbl, Tps) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> true;
@@ -1107,11 +1158,13 @@ xa_mpat_rawt_nonnil_loop(Stk, Stbl, Tps) ->
     end.
 
 %% True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+% local
 xa_mpat_rawt_nonnil_p(Rt, Stbl) ->
     xa_mpat_rawt_nonnil_loop([Rt], Stbl, xa_sb_get_val("__fn_tparams", Stbl)).
 
 %% True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
 %% `map-has` presence test without changing absent vs present-`nil` behavior.
+% local
 xa_mpat_rejects_nil_p(P, AllowAdt, Stbl) ->
     case (P =:= nil orelse P =:= []) of
         true -> nil;
@@ -1159,6 +1212,7 @@ xa_mpat_rejects_nil_p(P, AllowAdt, Stbl) ->
 
 %% Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
 %% non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+% local
 xa_mpat_srt_fields_loop(Items, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> lists:reverse(Acc);
@@ -1192,6 +1246,7 @@ xa_mpat_srt_fields_loop(Items, Acc) ->
     end.
 
 %% Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+% local
 xa_mpat_srt_rec(Srt) ->
     case (al_truthy(xa_rec_type_p(Srt)) andalso al_truthy(xa_asm_proper_list_p(Srt))) of
         true ->
@@ -1207,6 +1262,7 @@ xa_mpat_srt_rec(Srt) ->
 
 %% Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
 %% `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+% local
 xa_mpat_field_hkind(F, Closed, Top, Ctx) ->
     Kstr = al_car(F),
     Mode = al_nth(1, F),
@@ -1254,6 +1310,7 @@ xa_mpat_field_hkind(F, Closed, Top, Ctx) ->
     end.
 
 %% Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
+% local
 xa_mpat_pc_fields(Fs, M, Msdx, Top, Closed, Rsum, Ctx, Items, Hks, Nreq, Gid) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> [lists:reverse(Items), Hks, Nreq, Gid];
@@ -1315,6 +1372,7 @@ xa_mpat_pc_fields(Fs, M, Msdx, Top, Closed, Rsum, Ctx, Items, Hks, Nreq, Gid) ->
 
 %% Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
 %% per-field probe items and the closed count test.
+% local
 xa_mpat_pc_record(P, V, Sdx, Top, Rem, Steps, Gid, Ctx) ->
     Pr = xa_mpat_parse_rec(P),
     Closed = (not al_truthy(al_nth(1, Pr))),
@@ -1339,6 +1397,7 @@ xa_mpat_pc_record(P, V, Sdx, Top, Rem, Steps, Gid, Ctx) ->
 
 %% Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
 %% defaulted field probes to Phase 2 so failing arms never touch them.
+% local
 xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
     F = al_nth(1, It),
     M = al_nth(2, It),
@@ -1429,6 +1488,7 @@ xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
     end.
 
 %% Compiles one pattern item; returns `(stk steps outs gid)`.
+% local
 xa_mpat_pc_pat(It, Rem, Steps, Outs, Gid, Ctx) ->
     P = al_nth(1, It),
     V = al_nth(2, It),
@@ -1534,6 +1594,7 @@ xa_mpat_pc_pat(It, Rem, Steps, Outs, Gid, Ctx) ->
     end.
 
 %% Explicit-stack probe compiler over work items; returns `(steps dflts outs gid)` (steps and dflts newest first).
+% local
 xa_mpat_pc_loop(Stk, Steps, Dflts, Outs, Gid, Ctx) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> [Steps, Dflts, Outs, Gid];
@@ -1559,6 +1620,7 @@ xa_mpat_pc_loop(Stk, Steps, Dflts, Outs, Gid, Ctx) ->
 
 %% Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
 %% `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
+% local
 xa_mpat_pc_dflts(Ds, Binds, Outs, Gid, Stbl) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> [lists:reverse(Binds), Outs, Gid];
@@ -1602,6 +1664,7 @@ xa_mpat_pc_dflts(Ds, Binds, Outs, Gid, Stbl) ->
     end.
 
 %% Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`.
+% local
 xa_mpat_probe(Pat, G, Ctx, Gid) ->
     R = xa_mpat_pc_loop([[0, Pat, G, G, true]], nil, nil, nil, Gid, Ctx),
     D = xa_mpat_pc_dflts(lists:reverse(al_nth(1, R)), nil, al_nth(2, R), al_nth(3, R), al_nth(3, Ctx)),
@@ -1609,6 +1672,7 @@ xa_mpat_probe(Pat, G, Ctx, Gid) ->
 
 %% Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
 %% (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
+% local
 xa_mpat_fold(Steps, Acc, Fail) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> Acc;
@@ -1637,6 +1701,7 @@ xa_mpat_fold(Steps, Acc, Fail) ->
     end.
 
 %% `(tmp sdx)` an alternative recorded for binder `x`, matched case-insensitively.
+% local
 xa_mpat_out_of(X, Outs) ->
     case (Outs =:= nil orelse Outs =:= []) of
         true -> error(("Match error: or-pattern alternatives must bind identical variables, missing " ++ al_str(X)));
@@ -1647,6 +1712,7 @@ xa_mpat_out_of(X, Outs) ->
     end.
 
 %% Temporaries (and descriptors) of every binder in `vnames` order: returns `(tmps . sdxs)`.
+% local
 xa_mpat_outs_for(Vnames, Outs, Tmps, Sdxs) ->
     case (Vnames =:= nil orelse Vnames =:= []) of
         true -> al_cons(lists:reverse(Tmps), lists:reverse(Sdxs));
@@ -1656,6 +1722,7 @@ xa_mpat_outs_for(Vnames, Outs, Tmps, Sdxs) ->
     end.
 
 %% Success and failure results of an alternative's probe for `nv` binders.
+% local
 xa_mpat_succ(Nv, Tmps) ->
     case (Nv =:= 0) of
         true -> true;
@@ -1666,6 +1733,7 @@ xa_mpat_succ(Nv, Tmps) ->
     end.
 
 %% Failure result matching `xa-mpat-succ`.
+% local
 xa_mpat_fail(Nv) ->
     case ((Nv > 0) andalso (Nv =< 7)) of
         true -> al_cons(values, xa_mac_mk_nils((Nv + 1), nil));
@@ -1673,6 +1741,7 @@ xa_mpat_fail(Nv) ->
     end.
 
 %% Compiles every alternative into its probe expression; returns `(codes sdx-lists gid)` in order.
+% local
 xa_mpat_alt_codes(Alts, Vnames, Nv, Ctx, Gid, Codes, Sdxl) ->
     case (Alts =:= nil orelse Alts =:= []) of
         true -> [lists:reverse(Codes), lists:reverse(Sdxl), Gid];
@@ -1697,6 +1766,7 @@ xa_mpat_alt_codes(Alts, Vnames, Nv, Ctx, Gid, Codes, Sdxl) ->
     end.
 
 %% Fresh gensyms, `n` of them; returns `(syms . gid)`.
+% local
 xa_mpat_gensyms(N, Gid, Acc) ->
     case (N =< 0) of
         true -> al_cons(lists:reverse(Acc), Gid);
@@ -1706,6 +1776,7 @@ xa_mpat_gensyms(N, Gid, Acc) ->
     end.
 
 %% Chains alternative probes (reversed list) so the first that matches supplies the binder values.
+% local
 xa_mpat_chain_alts(Rcodes, Nv, Acc, Gid) ->
     case (Rcodes =:= nil orelse Rcodes =:= []) of
         true -> al_cons(Acc, Gid);
@@ -1735,6 +1806,7 @@ xa_mpat_chain_alts(Rcodes, Nv, Acc, Gid) ->
     end.
 
 %% The i-th descriptor of every alternative, de-duplicated, as an `__xa_msrc` spec.
+% local
 xa_mpat_msrc(Sdxl, I, Acc) ->
     case (Sdxl =:= nil orelse Sdxl =:= []) of
         true -> al_cons('__xa_msrc', lists:reverse(Acc));
@@ -1751,6 +1823,7 @@ xa_mpat_msrc(Sdxl, I, Acc) ->
     end.
 
 %% Binder bindings at the arm site: each binder reads its slot through an `__xa_msrc` typing marker.
+% local
 xa_mpat_site_binds(Vnames, Slots, Sdxl, I, Acc) ->
     case (Vnames =:= nil orelse Vnames =:= []) of
         true -> lists:reverse(Acc);
@@ -1765,6 +1838,7 @@ xa_mpat_site_binds(Vnames, Slots, Sdxl, I, Acc) ->
     end.
 
 %% Slot reads of a packed binder vector `pk` (slot 0 is the success flag).
+% local
 xa_mpat_pk_slots(N, Pk, I, Acc) ->
     case (I > N) of
         true -> lists:reverse(Acc);
@@ -1772,6 +1846,7 @@ xa_mpat_pk_slots(N, Pk, I, Acc) ->
     end.
 
 %% Symbols occurring in an expression (explicit stack), added to an AVL set.
+% local
 xa_mpat_syms_in(Stk, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -1785,6 +1860,7 @@ xa_mpat_syms_in(Stk, Acc) ->
     end.
 
 %% Keeps the temporaries (newest-first steps) that binders need, transitively; returns binds in order.
+% local
 xa_mpat_needed_binds(Steps, Need, Acc) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> Acc;
@@ -1800,6 +1876,7 @@ xa_mpat_needed_binds(Steps, Need, Acc) ->
     end.
 
 %% Wraps `e` in `let*` over `bnds` when there are any.
+% local
 xa_mpat_let_star_(Bnds, E) ->
     case (Bnds =:= nil orelse Bnds =:= []) of
         true -> E;
@@ -1808,6 +1885,7 @@ xa_mpat_let_star_(Bnds, E) ->
 
 %% Record-free single-alternative arm: a pure test, then the binders re-read their positions (pure projections)
 %% inside the accepted branch, exactly like an ordinary pattern arm.
+% local
 xa_mpat_simple_arm(Alt, Vnames, Hasg, Guard, Body, Next, Ctx, Gid) ->
     Pr = xa_mpat_probe(Alt, al_nth(0, Ctx), Ctx, Gid),
     Ts = xa_mpat_outs_for(Vnames, al_nth(2, Pr), nil, nil),
@@ -1830,10 +1908,12 @@ xa_mpat_simple_arm(Alt, Vnames, Hasg, Guard, Body, Next, Ctx, Gid) ->
 end, al_nth(3, Pr)).
 
 %% True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+% local
 xa_mpat_trivial_fail_p(E) ->
     ((not (is_list(E) andalso E =/= [])) orelse (E =:= ['__xa_b_error', "Match failure"])).
 
 %% Number of non-trivial `'t` test steps in `steps`.
+% local
 xa_mpat_count_tests(Steps, Acc) ->
     case (Steps =:= nil orelse Steps =:= []) of
         true -> Acc;
@@ -1844,6 +1924,7 @@ xa_mpat_count_tests(Steps, Acc) ->
     end.
 
 %% True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+% local
 xa_mpat_small_expr_loop(Stk, N, Lim) ->
     case (N > Lim) of
         true -> nil;
@@ -1861,11 +1942,13 @@ xa_mpat_small_expr_loop(Stk, N, Lim) ->
     end.
 
 %% True when `e` fits within `lim` AST nodes.
+% local
 xa_mpat_small_expr_p(E, Lim) ->
     xa_mpat_small_expr_loop([E], 0, Lim).
 
 %% Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
 %% defaults and binder bindings without `mv-let` / `values` scaffolding.
+% local
 xa_mpat_direct_rec_arm(Alt, Vnames, Body, Next, Ctx, Gid) ->
     Pr = xa_mpat_probe(Alt, al_nth(0, Ctx), Ctx, Gid),
     Ts = xa_mpat_outs_for(Vnames, al_nth(2, Pr), nil, nil),
@@ -1887,6 +1970,7 @@ xa_mpat_direct_rec_arm(Alt, Vnames, Body, Next, Ctx, Gid) ->
     end.
 
 %% Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+% local
 xa_mpat_mv_wrap(Code, Sdxl, Vnames, Nv, Hasg, Guard, Body, Next, Gid) ->
     case (Nv =:= 0) of
         true -> al_cons([
@@ -1911,6 +1995,7 @@ xa_mpat_mv_wrap(Code, Sdxl, Vnames, Nv, Hasg, Guard, Body, Next, Gid) ->
     end.
 
 %% Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
+% local
 xa_mpat_rich_arm(Pat, Hasg, Guard, Body, Next, Ctx, Gid) ->
     AllowAdt = al_nth(2, Ctx),
     Stbl = al_nth(3, Ctx),
@@ -1934,6 +2019,7 @@ xa_mpat_rich_arm(Pat, Hasg, Guard, Body, Next, Ctx, Gid) ->
 
 %% Arm with records or several alternatives: one probe expression yields the success flag and binder values
 %% (`mv-let` up to 7 binders, a packed vector beyond), so nothing is re-probed and no default runs twice.
+% local
 xa_mpat_mv_arm(Alts, Vnames, Nv, Hasg, Guard, Body, Next, Ctx, Gid) ->
     Ac = xa_mpat_alt_codes(Alts, Vnames, Nv, Ctx, Gid, nil, nil),
     Rc = lists:reverse(al_nth(0, Ac)),
@@ -1941,6 +2027,7 @@ xa_mpat_mv_arm(Alts, Vnames, Nv, Hasg, Guard, Body, Next, Ctx, Gid) ->
     xa_mpat_mv_wrap(al_car(Ch), al_nth(1, Ac), Vnames, Nv, Hasg, Guard, Body, Next, al_cdr(Ch)).
 
 %% True for an irrefutable sub-pattern: a binder or `_`.
+% local
 xa_mpat_irref_p(P, AllowAdt, Stbl) ->
     case xa_mpat_wild_p(P) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1949,6 +2036,7 @@ xa_mpat_irref_p(P, AllowAdt, Stbl) ->
     end.
 
 %% True when every pattern of `ps` is irrefutable.
+% local
 xa_mpat_all_irref_p(Ps, AllowAdt, Stbl) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
@@ -1959,6 +2047,7 @@ xa_mpat_all_irref_p(Ps, AllowAdt, Stbl) ->
     end.
 
 %% Summary of a literal or quoted atom pattern.
+% local
 xa_mpat_sum_atom(P) ->
     case (P =:= nil orelse P =:= []) of
         true -> ["nil"];
@@ -2018,6 +2107,7 @@ xa_mpat_sum_atom(P) ->
     end.
 
 %% Summary of a struct or variant pattern (`args` nil for a nullary variant symbol).
+% local
 xa_mpat_sum_nominal(Hn, Args, AllowAdt, Stbl) ->
     Shit = xa_avl_get(Hn, Stbl),
     Vrec = xa_sb_get_val(("__data_var:" ++ Hn), Stbl),
@@ -2030,6 +2120,7 @@ xa_mpat_sum_nominal(Hn, Args, AllowAdt, Stbl) ->
     end.
 
 %% Explicit-stack summary builder (records and `or` recurse through frames).
+% local
 xa_mpat_sum_eval(P, AllowAdt, Stbl, Kstk) ->
     Hn = xa_mpat_hn(P),
     case al_truthy(xa_mpat_irref_p(P, AllowAdt, Stbl)) of
@@ -2104,6 +2195,7 @@ xa_mpat_sum_eval(P, AllowAdt, Stbl, Kstk) ->
     end.
 
 %% Continuation of `xa-mpat-sum-eval`.
+% local
 xa_mpat_sum_cont(Val, AllowAdt, Stbl, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -2136,14 +2228,17 @@ xa_mpat_sum_cont(Val, AllowAdt, Stbl, Kstk) ->
     end.
 
 %% Summary of a top-level arm pattern.
+% local
 xa_mpat_summary(P, AllowAdt, Stbl) ->
     xa_mpat_sum_eval(P, AllowAdt, Stbl, nil).
 
 %% Data type of a top-level variant summary (a variant, or an `or` of variants of one data type), else nil.
+% local
 xa_mpat_sum_data(S) ->
     xa_mpat_sum_data_loop([S], nil).
 
 %% Worklist of `xa-mpat-sum-data`: every leaf must be a variant summary of the same data type.
+% local
 xa_mpat_sum_data_loop(Stk, D) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> D;
@@ -2160,6 +2255,7 @@ xa_mpat_sum_data_loop(Stk, D) ->
     end.
 
 %% Distinct data types of top-level variant summaries.
+% local
 xa_mpat_sum_datas(Sums, Acc) ->
     case (Sums =:= nil orelse Sums =:= []) of
         true -> lists:reverse(Acc);
@@ -2175,6 +2271,7 @@ xa_mpat_sum_datas(Sums, Acc) ->
     end.
 
 %% Matrix-view clauses whose top-level summary is a variant arm of data type `d`.
+% local
 xa_mpat_data_scls(Mscls, Sums, D, Acc) ->
     case (Mscls =:= nil orelse Mscls =:= []) of
         true -> lists:reverse(Acc);
@@ -2191,6 +2288,7 @@ xa_mpat_data_scls(Mscls, Sums, D, Acc) ->
     end.
 
 %% Variants of `vmeta` that the unguarded variant arms `dscls` do not cover (Maranget matrix per variant).
+% local
 xa_mpat_missing_vars(Vmeta, Drec, Dscls, Stbl, Acc) ->
     case (Vmeta =:= nil orelse Vmeta =:= []) of
         true -> lists:reverse(Acc);
@@ -2218,6 +2316,7 @@ xa_mpat_missing_vars(Vmeta, Drec, Dscls, Stbl, Acc) ->
     end.
 
 %% Per data type of the arms: `(data (variants ...) (uncovered-by-variant-arms ...))`.
+% local
 xa_mpat_adt_info(Datas, Mscls, Sums, Stbl, Acc) ->
     case (Datas =:= nil orelse Datas =:= []) of
         true -> lists:reverse(Acc);
@@ -2239,10 +2338,12 @@ xa_mpat_adt_info(Datas, Mscls, Sums, Stbl, Acc) ->
     end.
 
 %% True for the synthetic wildcard `__xa_msyn` that `if-match` / `when-match` place in their fallback arm.
+% local
 xa_mpat_syn_p(P) ->
     (is_atom(P) andalso (not (P =:= nil orelse P =:= [])) andalso (al_str(P) =:= "__xa_msyn")).
 
 %% Data type of a top-level variant pattern (a variant, a nullary variant symbol or an `or` of them), else nil.
+% local
 xa_mpat_top_data(P, Stbl) ->
     Hn = case (is_atom(P) andalso (not (P =:= nil orelse P =:= [])) andalso (not (P =:= true))) of
         true -> string:lowercase(al_str(P));
@@ -2267,6 +2368,7 @@ xa_mpat_top_data(P, Stbl) ->
     end.
 
 %% Top-level alternatives of a clause pattern: the leaves of nested top-level `or` patterns, else the pattern.
+% local
 xa_mpat_top_alts(Stk, Acc, N) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (N > 4096)) of
         true -> lists:reverse(Acc);
@@ -2278,6 +2380,7 @@ xa_mpat_top_alts(Stk, Acc, N) ->
     end.
 
 %% Scans split clauses for the typed-match triggers; returns `(rich-any rich-top nil-arm datas)`.
+% local
 xa_mpat_scan_scls(Scls, Stbl, Rich, Top, Nilp, Datas) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> [Rich, Top, Nilp, Datas];
@@ -2295,6 +2398,7 @@ xa_mpat_scan_scls(Scls, Stbl, Rich, Top, Nilp, Datas) ->
     end.
 
 %% Folds the top-level alternatives of one clause into the scan state, then continues with the next clause.
+% local
 xa_mpat_scan_alts(Scls, Stbl, Rich, Top, Nilp, Datas, Alts) ->
     case (Alts =:= nil orelse Alts =:= []) of
         true -> xa_mpat_scan_scls(Scls, Stbl, Rich, Top, Nilp, Datas);
@@ -2364,6 +2468,7 @@ xa_mpat_desyn_clauses(Clauses, Acc) ->
     end.
 
 %% Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
+% local
 xa_mpat_rich_loop(Rscls, G, AllowAdt, Stbl, Rinfo, Fcache, Sm, Gid, Acc) ->
     case (Rscls =:= nil orelse Rscls =:= []) of
         true -> al_cons(Acc, Gid);
@@ -2389,6 +2494,7 @@ xa_mpat_rich_loop(Rscls, G, AllowAdt, Stbl, Rinfo, Fcache, Sm, Gid, Acc) ->
     end.
 
 %% Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
+% local
 xa_mpat_priors(Scls, Sums, Acc, Out) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> lists:reverse(Out);
@@ -2406,6 +2512,7 @@ xa_mpat_priors(Scls, Sums, Acc, Out) ->
 
 %% One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 %% binder arm binds the residual; record and type arms go through the probe compiler.
+% local
 xa_mpat_typed_arm(Scl, Sum, Pri, G, AllowAdt, Stbl, Rinfo, Fcache, Sm, Gid, Next) ->
     Pat = al_nth(0, Scl),
     Hasg = al_nth(1, Scl),
@@ -2431,6 +2538,7 @@ end, Gid);
     end.
 
 %% Typed chain over reversed clauses with their summaries and priors (all reversed).
+% local
 xa_mpat_typed_loop(Rscls, Rsums, Rpris, G, AllowAdt, Stbl, Rinfo, Fcache, Sm, Gid, Acc) ->
     case (Rscls =:= nil orelse Rscls =:= []) of
         true -> al_cons(Acc, Gid);
@@ -2465,6 +2573,7 @@ xa_mpat_typed_loop(Rscls, Rsums, Rpris, G, AllowAdt, Stbl, Rinfo, Fcache, Sm, Gi
     end.
 
 %% Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+% local
 xa_mpat_count_rec_fields(Fs, FirstP, Fset, Cnts, Order) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> [Fset, Cnts, Order];
@@ -2487,6 +2596,7 @@ xa_mpat_count_rec_fields(Fs, FirstP, Fset, Cnts, Order) ->
     end.
 
 %% Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+% local
 xa_mpat_run_key_stats(Scls, FirstP, Fset, Cnts, Order) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> [Fset, Cnts, lists:reverse(Order)];
@@ -2497,6 +2607,7 @@ xa_mpat_run_key_stats(Scls, FirstP, Fset, Cnts, Order) ->
     end.
 
 %% Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+% local
 xa_mpat_select_hoist(Order, Fset, Cnts, Lim, Acc) ->
     case ((Order =:= nil orelse Order =:= []) orelse (Lim =< 0)) of
         true -> lists:reverse(Acc);
@@ -2509,6 +2620,7 @@ xa_mpat_select_hoist(Order, Fset, Cnts, Lim, Acc) ->
     end.
 
 %% Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+% local
 xa_mpat_alloc_fcache(Keys, G, Mok, Gid, Fcache, Binds) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> [Fcache, lists:reverse(Binds), Gid];
@@ -2533,6 +2645,7 @@ xa_mpat_alloc_fcache(Keys, G, Mok, Gid, Fcache, Binds) ->
 
 %% Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
 %% top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+% local
 xa_mpat_chunk_arms(Scls, Sums, Pris, RScls, RSums, RPris, Acc) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> xa_mpat_flush_run(RScls, RSums, RPris, Acc);
@@ -2589,6 +2702,7 @@ xa_mpat_chunk_arms(Scls, Sums, Pris, RScls, RSums, RPris, Acc) ->
     end.
 
 %% Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+% local
 xa_mpat_flush_run(RScls, RSums, RPris, Acc) ->
     case (RScls =:= nil orelse RScls =:= []) of
         true -> Acc;
@@ -2610,6 +2724,7 @@ xa_mpat_flush_run(RScls, RSums, RPris, Acc) ->
     end.
 
 %% Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+% local
 xa_mpat_compile_rec_run(Ch, G, AllowAdt, Stbl, Rinfo, TypedP, Gid, Acc) ->
     Rscls = al_nth(1, Ch),
     Rsums = al_nth(2, Ch),
@@ -2656,6 +2771,7 @@ xa_mpat_compile_rec_run(Ch, G, AllowAdt, Stbl, Rinfo, TypedP, Gid, Acc) ->
     al_cons(Wrapped, al_cdr(Inner)).
 
 %% Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+% local
 xa_mpat_compile_chunks(Rchunks, G, AllowAdt, Stbl, Rinfo, TypedP, Gid, Acc) ->
     case (Rchunks =:= nil orelse Rchunks =:= []) of
         true -> al_cons(Acc, Gid);
@@ -2708,6 +2824,7 @@ xa_mpat_compile_chunks(Rchunks, G, AllowAdt, Stbl, Rinfo, TypedP, Gid, Acc) ->
     end.
 
 %% Summaries of every clause.
+% local
 xa_mpat_summaries(Scls, AllowAdt, Stbl, Acc) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> lists:reverse(Acc);
@@ -2721,6 +2838,7 @@ xa_mpat_summaries(Scls, AllowAdt, Stbl, Acc) ->
     end.
 
 %% `(pat summary guarded-p synthetic-p)` per arm for the `__xa_mexh` marker.
+% local
 xa_mpat_mexh_arms(Scls, Sums, Synidx, I, Acc) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> lists:reverse(Acc);
@@ -2735,6 +2853,7 @@ xa_mpat_mexh_arms(Scls, Sums, Synidx, I, Acc) ->
     end.
 
 %% Index of a final synthetic arm, or -1; and the clauses with its head replaced by `_`.
+% local
 xa_mpat_syn_split(Scls) ->
     N = xa_list_len(Scls),
     case ((N > 0) andalso al_truthy(xa_mpat_syn_p(al_car(al_nth((N - 1), Scls))))) of
@@ -2789,6 +2908,7 @@ xa_mpat_expand_match(Scrut, Scls0, Stbl0, Gid0, Kind) ->
     end.
 
 %% Validates the record and type patterns of every clause.
+% local
 xa_mpat_validate_all(Scls, Stbl) ->
     case (Scls =:= nil orelse Scls =:= []) of
         true -> true;
@@ -2802,6 +2922,7 @@ xa_mpat_bform_name_p(S) ->
     xa_str_in(S, "if-some", "when-some", "if-match", "when-match").
 
 %% True for a symbol usable as a binder: not `nil`, `t`, `_`, a keyword, reserved internal name, or empty.
+% local
 xa_mpat_var_ok_p(X) ->
     case is_atom(X) of
         true ->
@@ -2824,6 +2945,7 @@ xa_mpat_var_ok_p(X) ->
     end.
 
 %% True for a binding entry `(x e)` or `((x T) e)`.
+% local
 xa_mpat_bnd_ok_p(B) ->
     case (is_list(B) andalso B =/= []) of
         true ->
@@ -2856,6 +2978,7 @@ xa_mpat_bnd_ok_p(B) ->
     end.
 
 %% True when every entry of a binding list is well formed.
+% local
 xa_mpat_bnds_ok_p(Bs) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> true;
@@ -2869,6 +2992,7 @@ xa_mpat_bnds_ok_p(Bs) ->
     end.
 
 %% Normalizes the binding spec of `if-some` / `when-some` into a binding list, or raises the shape diagnostic.
+% local
 xa_mpat_some_bnds(Nm, Spec) ->
     case ((is_list(Spec) andalso Spec =/= []) andalso
         is_atom(al_car(Spec)) andalso
@@ -2883,11 +3007,13 @@ xa_mpat_some_bnds(Nm, Spec) ->
     end.
 
 %% Binder of entry `b` as written (`x` or `(x T)`) bound to `e` in a `let` binding.
+% local
 xa_mpat_bnd_as(B, E) ->
     [al_car(B), E].
 
 %% `let` bindings of entries `bs` to gensyms `gs`: every binder reads its gensym through an `__xa_nn` (non-nil)
 %% marker, which both the generic checker and Pass B's local inferencer type as the non-`nil` part.
+% local
 xa_mpat_some_binds(Bs, Gs, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> lists:reverse(Acc);
@@ -2899,6 +3025,7 @@ xa_mpat_some_binds(Bs, Gs, Acc) ->
     end.
 
 %% The `let*` chain of gensyms: g1 = e1, gi = (if (null g{i-1}) nil (let (<b1..b{i-1}>) ei)).
+% local
 xa_mpat_some_chain(Bs, Gs, Done, Dgs, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
         true -> lists:reverse(Acc);
@@ -2992,6 +3119,7 @@ xa_mpat_pslots_p(P) ->
     xa_mpat_rich_p(P).
 
 %% Pushes record field items as `(item . "f")` frames, first item on top.
+% local
 xa_mpat_push_items(Ritems, Rem) ->
     case (Ritems =:= nil orelse Ritems =:= []) of
         true -> Rem;
@@ -3000,6 +3128,7 @@ xa_mpat_push_items(Ritems, Rem) ->
 
 %% Slot of one record field item: a default `("D" e)` (also pushing its binder sub-pattern in full mode), a pun
 %% `("B" sym)` in full mode, or nil after pushing the field's sub-pattern; returns `(slot . stk)`.
+% local
 xa_mpat_pslot_item(It, Rem, Full) ->
     case al_null(xa_asm_proper_list_p(It)) of
         true -> al_cons(nil, Rem);
@@ -3023,6 +3152,7 @@ end);
 
 %% Explicit-stack pre-order collection of the type and default slots of a pattern; in `full` mode every maximal
 %% record-and-type-free sub-pattern is a `("P" p)` slot (not descended) and every pun a `("B" sym)` slot.
+% local
 xa_mpat_pslots_loop(Stk, Acc, Full) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> lists:reverse(Acc);
@@ -3084,6 +3214,7 @@ xa_mpat_pslots_full(P) ->
 
 %% Rebuilds a record field item, taking a new default (and its binder sub-pattern in full mode) or a pun slot in full
 %% mode from `vals`, or rebuilding its sub-pattern; returns `(item . vals)`.
+% local
 xa_mpat_pfill_item(It, Vals, Full) ->
     case al_null(xa_asm_proper_list_p(It)) of
         true -> al_cons(It, Vals);
@@ -3110,6 +3241,7 @@ xa_mpat_pfill_item(It, Vals, Full) ->
     end.
 
 %% Rebuilds record items in order; returns `(items . vals)`.
+% local
 xa_mpat_pfill_items(Items, Vals, Acc, Full) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> al_cons(lists:reverse(Acc), Vals);
@@ -3119,6 +3251,7 @@ xa_mpat_pfill_items(Items, Vals, Acc, Full) ->
     end.
 
 %% Explicit-stack pattern rebuild consuming new slot values in pre-order; returns `(pattern . vals)`.
+% local
 xa_mpat_pfill_eval(P, Vals, Kstk, Full) ->
     Hn = xa_mpat_hn(P),
     case (al_truthy(Full) andalso al_null(xa_mpat_rich_p(P))) of
@@ -3168,6 +3301,7 @@ xa_mpat_pfill_eval(P, Vals, Kstk, Full) ->
     end.
 
 %% Continuation of `xa-mpat-pfill-eval`.
+% local
 xa_mpat_pfill_cont(Val, Vals, Kstk, Full) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> al_cons(Val, Vals);
@@ -3202,6 +3336,7 @@ xa_mpat_dflt_exprs(P) ->
     end.
 
 %% Keeps the values of `("D" e)` slots.
+% local
 xa_mpat_dflt_exprs_loop(Slots, Acc) ->
     case (Slots =:= nil orelse Slots =:= []) of
         true -> lists:reverse(Acc);
@@ -3213,6 +3348,7 @@ xa_mpat_dflt_exprs_loop(Slots, Acc) ->
 
 %% Refined-alias marking for `xa-ref-desugar`: wraps the type of every type pattern that names a refined alias in
 %% `(__xa_refined T)`, since refined aliases are erased to their base type before the checker sees the pattern.
+% local
 xa_mpat_ref_mark_slots(Slots, Rtab, Acc) ->
     case (Slots =:= nil orelse Slots =:= []) of
         true -> lists:reverse(Acc);
@@ -3230,6 +3366,7 @@ xa_mpat_ref_mark_slots(Slots, Rtab, Acc) ->
     end.
 
 %% True when a raw type mentions a refined alias name of `rtab` (outside quotes).
+% local
 xa_mpat_names_refined_p(Stk, Rtab) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -3248,6 +3385,7 @@ xa_mpat_names_refined_p(Stk, Rtab) ->
     end.
 
 %% Marks refined-alias pattern types in the clauses of every `match` in `forms` (explicit-stack tree rebuild).
+% local
 xa_mpat_ref_mark_eval(E, Rtab, Kstk) ->
     case al_null((is_list(E) andalso E =/= [])) of
         true -> xa_mpat_ref_mark_cont(E, Rtab, Kstk);
@@ -3283,6 +3421,7 @@ xa_mpat_ref_mark_eval(E, Rtab, Kstk) ->
     end.
 
 %% Continuation of `xa-mpat-ref-mark-eval`; restores the `match` head after its clauses were marked.
+% local
 xa_mpat_ref_mark_cont(Val, Rtab, Kstk) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> Val;
@@ -3298,6 +3437,7 @@ xa_mpat_ref_mark_cont(Val, Rtab, Kstk) ->
     end.
 
 %% Restores the head a marking sentinel stands for.
+% local
 xa_mpat_ref_unsentinel(R) ->
     case (al_car(R) =:= '__xa_mrm_match') of
         true -> al_cons(match, al_cdr(R));
@@ -3311,6 +3451,7 @@ xa_mpat_ref_unsentinel(R) ->
     end.
 
 %% Marks the patterns of match clauses.
+% local
 xa_mpat_ref_mark_cls(Cls, Rtab, Acc) ->
     case al_null((is_list(Cls) andalso Cls =/= [])) of
         true -> xa_rev_prepend(Acc, Cls);
@@ -3335,6 +3476,7 @@ xa_mpat_ref_mark(Forms, Rtab) ->
 
 %% `(name . target)` of every plain or generic `(type Name Target)` / `(type (Name a ...) Target)` alias at top level
 %% or in a module body.
+% local
 xa_mpat_alias_defs(Stk, Acc, N) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (N > 1000000)) of
         true -> Acc;
@@ -3371,6 +3513,7 @@ xa_mpat_ref_closure(Defs, Rtab, N) ->
     end.
 
 %% One closure pass; returns `(rtab . changed-p)`.
+% local
 xa_mpat_ref_closure_step(Defs, Rtab, Changed) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> al_cons(Rtab, Changed);

@@ -85,7 +85,8 @@ export function xaTrmpTrecSmaps(trec: unknown): unknown {
 }
 
 /** Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait. */
-export function xaTrmpIdentSmaps(ss: unknown, acc: unknown): unknown {
+// local
+function xaTrmpIdentSmaps(ss: unknown, acc: unknown): unknown {
   if ((pairp(ss) === null)) {
     return reverse(acc);
   } else {
@@ -125,7 +126,8 @@ export function xaTrmpKwP(x: unknown): unknown {
 }
 
 /** Tests whether a datum is the `:type` keyword that heads an associated type entry. */
-export function xaTrmpTypeKwP(x: unknown): unknown {
+// local
+function xaTrmpTypeKwP(x: unknown): unknown {
   return (symbolp(x) && (al_bool((!(x === null))) && al_equal(stringDowncase(al_str(x)), ":type")));
 }
 
@@ -135,7 +137,8 @@ export function xaTrmpAssocEntryP(e: unknown): unknown {
 }
 
 /** Position of a string in a list, or -1. */
-export function xaTrmpIndexOf(s: unknown, xs: unknown, i: unknown): unknown {
+// local
+function xaTrmpIndexOf(s: unknown, xs: unknown, i: unknown): unknown {
   if ((pairp(xs) === null)) {
     return -1n;
   } else if (al_equal(s, head(xs))) {
@@ -146,7 +149,8 @@ export function xaTrmpIndexOf(s: unknown, xs: unknown, i: unknown): unknown {
 }
 
 /** Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index). */
-export function xaTrmpPick(xs: unknown, is: unknown, acc: unknown): unknown {
+// local
+function xaTrmpPick(xs: unknown, is: unknown, acc: unknown): unknown {
   if ((pairp(is) === null)) {
     return reverse(acc);
   } else {
@@ -280,7 +284,8 @@ export function xaTrmpHasAssocP(xs: unknown): unknown {
 }
 
 /** Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`. */
-export function xaTrmpNonidentSuperP(xs: unknown, tp: unknown): unknown {
+// local
+function xaTrmpNonidentSuperP(xs: unknown, tp: unknown): unknown {
   if (((
     pairp(xs)
       ? (al_truthy(xaTrSuperKwP(head(xs))) ? (pairp(tail(xs)) && pairp(nth(1n, xs))) : null)
@@ -297,7 +302,8 @@ export function xaTrmpNonidentSuperP(xs: unknown, tp: unknown): unknown {
  * Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
  * with its own diagnostics, when the declaring trait has one parameter).
  */
-export function xaTrmpNonidentLoop(es: unknown, tp: unknown): unknown {
+// local
+function xaTrmpNonidentLoop(es: unknown, tp: unknown): unknown {
   if ((pairp(es) === null)) {
     return null;
   } else if ((pairp(head(es)) && pairp(tail(head(es))) && (tail(tail(head(es))) === null))) {
@@ -377,7 +383,8 @@ export function xaTrmpSuperNamesClose(work: unknown, ctx: unknown): unknown {
 }
 
 /** Breadth-first walk of `xa-trmp-super-names-close`. */
-export function xaTrmpSncLoop(work: unknown, ctx: unknown, seen: unknown, acc: unknown, n: unknown): unknown {
+// local
+function xaTrmpSncLoop(work: unknown, ctx: unknown, seen: unknown, acc: unknown, n: unknown): unknown {
   if (((pairp(work) === null) || (n > xaTrSuperCap()))) {
     return reverse(acc);
   } else if (al_truthy(xaSbHasP(head(work), seen))) {
@@ -389,7 +396,8 @@ export function xaTrmpSncLoop(work: unknown, ctx: unknown, seen: unknown, acc: u
 }
 
 /** Validates every supertrait entry of a Wave-T15 trait, dropping an exact repeat. */
-export function xaTrmpSuperEntries(es: unknown, disp: unknown, low: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSuperEntries(es: unknown, disp: unknown, low: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
   if ((pairp(es) === null)) {
     return reverse(acc);
   } else {
@@ -399,7 +407,8 @@ export function xaTrmpSuperEntries(es: unknown, disp: unknown, low: unknown, tps
 }
 
 /** Tests whether an index-mapped supertrait entry is already in a list. */
-export function xaTrmpEntryMemberP(e: unknown, es: unknown): unknown {
+// local
+function xaTrmpEntryMemberP(e: unknown, es: unknown): unknown {
   if ((pairp(es) === null)) {
     return null;
   } else if (al_equal(formatSexp(e), formatSexp(head(es)))) {
@@ -410,7 +419,8 @@ export function xaTrmpEntryMemberP(e: unknown, es: unknown): unknown {
 }
 
 /** Wave-T11 identity supertrait names of a single-parameter trait: entries applying a unary super to index 0. */
-export function xaTrmpIdentNames(sm: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaTrmpIdentNames(sm: unknown, n: unknown, acc: unknown): unknown {
   if (((pairp(sm) === null) || (n > 1n))) {
     return reverse(acc);
   } else if ((al_equal(xaListLen(head(sm)), 2n) && al_equal(nth(1n, head(sm)), 0n))) {
@@ -531,7 +541,8 @@ export function xaTrmpMethodDets(recs: unknown, tps: unknown, disp: unknown, ctx
  * Determinacy entries of one method: the first parameter whose type mentions each trait parameter, nil when only
  * the return type mentions it, and the Section 2.9 diagnostic when neither does.
  */
-export function xaTrmpDetsOf(tps: unknown, ps: unknown, ret: unknown, mdisp: unknown, disp: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpDetsOf(tps: unknown, ps: unknown, ret: unknown, mdisp: unknown, disp: unknown, ctx: unknown, acc: unknown): unknown {
   if ((tps === null)) {
     return reverse(acc);
   } else {
@@ -547,7 +558,8 @@ export function xaTrmpDetsOf(tps: unknown, ps: unknown, ret: unknown, mdisp: unk
 }
 
 /** Index of the first `(name . type)` parameter whose type mentions `tp` outside projections, or -1. */
-export function xaTrmpParamMention(ps: unknown, tp: unknown, i: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpParamMention(ps: unknown, tp: unknown, i: unknown, ctx: unknown): unknown {
   if ((pairp(ps) === null)) {
     return -1n;
   } else if (al_truthy(xaTrmpMentionsP(tail(head(ps)), tp, ctx))) {
@@ -558,12 +570,14 @@ export function xaTrmpParamMention(ps: unknown, tp: unknown, i: unknown, ctx: un
 }
 
 /** Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection. */
-export function xaTrmpMentionsP(ty: unknown, tp: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpMentionsP(ty: unknown, tp: unknown, ctx: unknown): unknown {
   return xaTrmpMentionsLoop([ty], tp, ctx);
 }
 
 /** Explicit-stack walk of `xa-trmp-mentions-p`. */
-export function xaTrmpMentionsLoop(stk: unknown, tp: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpMentionsLoop(stk: unknown, tp: unknown, ctx: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else {
@@ -680,7 +694,8 @@ export function xaTrmpChkRecTargets(f: unknown, ctx: unknown): unknown {
 }
 
 /** Walks the target positions of `xa-trmp-chk-rec-targets`, expanding aliases before the record test. */
-export function xaTrmpChkRecTargetsLoop(tys: unknown, ivs: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkRecTargetsLoop(tys: unknown, ivs: unknown, ctx: unknown): unknown {
   if ((pairp(tys) === null)) {
     return true;
   } else if ((al_truthy(xaRecTypeP(head(tys))) ||
@@ -697,7 +712,8 @@ export function xaTrmpChkRecTargetsLoop(tys: unknown, ivs: unknown, ctx: unknown
  * Lowercase names of a parameterized impl's variables, from `(a (b Trait ...) ...)`; malformed entries are skipped
  * here and reported by the impl's own validation.
  */
-export function xaTrmpRecIvars(xs: unknown, acc: unknown): unknown {
+// local
+function xaTrmpRecIvars(xs: unknown, acc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return reverse(acc);
   } else if ((symbolp(head(xs)) && (!(head(xs) === null)))) {
@@ -769,7 +785,8 @@ export function xaTrmpAllInP(xs: unknown, ys: unknown): unknown {
 }
 
 /** Parses every target position of an impl into patterns. */
-export function xaTrmpParsePatterns(tys: unknown, ivs: unknown, tdisp: unknown, tydisp: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpParsePatterns(tys: unknown, ivs: unknown, tdisp: unknown, tydisp: unknown, ctx: unknown, acc: unknown): unknown {
   if ((pairp(tys) === null)) {
     return reverse(acc);
   } else {
@@ -778,7 +795,8 @@ export function xaTrmpParsePatterns(tys: unknown, ivs: unknown, tdisp: unknown, 
 }
 
 /** Impl variables a list of patterns mentions, in order and with repeats. */
-export function xaTrmpPatternVars(pats: unknown, acc: unknown): unknown {
+// local
+function xaTrmpPatternVars(pats: unknown, acc: unknown): unknown {
   if ((pats === null)) {
     return reverse(acc);
   } else if (al_eq(head(head(pats)), sym("v"))) {
@@ -802,7 +820,8 @@ export function xaTrmpChkLinear(vs: unknown, seen: unknown, tdisp: unknown): unk
 }
 
 /** Every declared impl variable must occur in the target, which is what binds it at an instance. */
-export function xaTrmpChkUsed(ivs: unknown, vs: unknown, tdisp: unknown): unknown {
+// local
+function xaTrmpChkUsed(ivs: unknown, vs: unknown, tdisp: unknown): unknown {
   if ((ivs === null)) {
     return true;
   } else if (al_truthy(xaStrInListP(head(ivs), vs))) {
@@ -824,7 +843,8 @@ export function xaTrmpChkAnchor(pats: unknown, tdisp: unknown): unknown {
 }
 
 /** Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`. */
-export function xaTrmpPatternComp(p: unknown): unknown {
+// local
+function xaTrmpPatternComp(p: unknown): unknown {
   if (al_eq(head(p), sym("c"))) {
     return xaTrTyComp(nth(1n, p));
   } else if (al_eq(head(p), sym("k"))) {
@@ -851,7 +871,8 @@ export function xaTrmpPatternsComp(pats: unknown, acc: unknown): unknown {
  * Tests whether two target patterns unify: a variable unifies with anything, two concrete types iff equal, two
  * constructor patterns iff their heads (and arities) agree; a concrete named type never unifies with one.
  */
-export function xaTrmpPatOverlapP(p: unknown, q: unknown): unknown {
+// local
+function xaTrmpPatOverlapP(p: unknown, q: unknown): unknown {
   if ((al_eq(head(p), sym("v")) || al_eq(head(q), sym("v")))) {
     return true;
   } else if ((al_eq(head(p), sym("c")) && al_eq(head(q), sym("c")))) {
@@ -905,7 +926,8 @@ export function xaTrmpNoteIp(tlow: unknown, pats: unknown, tydisp: unknown, ctx:
  * bound to its target type, plus the `" ?norm"` entry through which `xa-trmp-subst-mode` normalizes the
  * projections the substitution exposes (this impl's own bindings first, then every registered impl).
  */
-export function xaTrmpImplEnv(tps: unknown, targets: unknown, tlow: unknown, pats: unknown, binds: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpImplEnv(tps: unknown, targets: unknown, tlow: unknown, pats: unknown, binds: unknown, ctx: unknown): unknown {
   return xaAvlPut(" ?norm", [ctx, tlow, pats, binds], xaTrBindTyArgs(tps, targets, null));
 }
 
@@ -980,7 +1002,8 @@ export function xaTrmpLowerImpl(f: unknown, ctx: unknown): unknown {
  * `ab:`) or parameterized record (`pp:`, and `p:` for a single-parameter trait so Wave-T11 dispatch finds it),
  * and a note for the supertrait check that runs once the whole top level is lowered.
  */
-export function xaTrmpRegImpl(info: unknown, trec: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpRegImpl(info: unknown, trec: unknown, ctx: unknown): unknown {
   const tlow = nth(0n, info);
   const pats = nth(2n, info);
   const targets = nth(3n, info);
@@ -1038,7 +1061,8 @@ export function xaTrmpNotes(ctx: unknown): unknown {
  * Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
  * resolves its still-undetermined trait calls against.
  */
-export function xaTrmpNoteDc(ds: unknown, cl: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpNoteDc(ds: unknown, cl: unknown, ctx: unknown): unknown {
   if ((ds === null)) {
     return ctx;
   } else {
@@ -1051,12 +1075,14 @@ export function xaTrmpNoteDc(ds: unknown, cl: unknown, ctx: unknown): unknown {
  * Closed constraint set of an impl: its own trait application, the unary bounds of its variables, and the
  * supertrait closure of both, as `((trait-low . args) ...)`.
  */
-export function xaTrmpConsOf(self: unknown, ivars: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpConsOf(self: unknown, ivars: unknown, ctx: unknown): unknown {
   return xaTrmpCloseCons(cons(self, xaTrmpUnaryCons(ivars, null)), ctx);
 }
 
 /** Constraints `(trait-low var)` of `((var Trait ...) ...)` bound declarations. */
-export function xaTrmpUnaryCons(cps: unknown, acc: unknown): unknown {
+// local
+function xaTrmpUnaryCons(cps: unknown, acc: unknown): unknown {
   if ((cps === null)) {
     return reverse(acc);
   } else {
@@ -1065,7 +1091,8 @@ export function xaTrmpUnaryCons(cps: unknown, acc: unknown): unknown {
 }
 
 /** Pushes `(trait-low var)` for each trait of one variable's bound list. */
-export function xaTrmpUnaryCons1(v: unknown, ts: unknown, acc: unknown): unknown {
+// local
+function xaTrmpUnaryCons1(v: unknown, ts: unknown, acc: unknown): unknown {
   if ((ts === null)) {
     return acc;
   } else {
@@ -1077,12 +1104,14 @@ export function xaTrmpUnaryCons1(v: unknown, ts: unknown, acc: unknown): unknown
  * Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
  * bounded by `xa-tr-super-cap`.
  */
-export function xaTrmpCloseCons(cs: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpCloseCons(cs: unknown, ctx: unknown): unknown {
   return xaTrmpCloseLoop(cs, ctx, null, null, 0n);
 }
 
 /** Work-list walk of `xa-trmp-close-cons`. */
-export function xaTrmpCloseLoop(work: unknown, ctx: unknown, seen: unknown, acc: unknown, n: unknown): unknown {
+// local
+function xaTrmpCloseLoop(work: unknown, ctx: unknown, seen: unknown, acc: unknown, n: unknown): unknown {
   if (((work === null) || (n > xaTrSuperCap()))) {
     return reverse(acc);
   } else if (al_truthy(xaSbHasP(xaTrmpConKey(head(work)), seen))) {
@@ -1096,12 +1125,14 @@ export function xaTrmpCloseLoop(work: unknown, ctx: unknown, seen: unknown, acc:
 }
 
 /** Key of one constraint: its trait and the structural keys of its arguments. */
-export function xaTrmpConKey(c: unknown): unknown {
+// local
+function xaTrmpConKey(c: unknown): unknown {
   return xaTrK2(head(c), formatSexp(xaTrmpKeys(tail(c), null)));
 }
 
 /** The supertrait constraints one constraint's arguments induce through a trait's index maps. */
-export function xaTrmpSuperInsts(sm: unknown, args: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSuperInsts(sm: unknown, args: unknown, acc: unknown): unknown {
   if ((sm === null)) {
     return reverse(acc);
   } else {
@@ -1126,7 +1157,8 @@ export function xaTrmpChkSupers(notes: unknown, ctx: unknown): unknown {
  * Section 3.3 item 5: the type an impl binds each associated type to implements every bound the trait declares
  * on it (a bare impl variable through the impl's own constraints), checked once every impl is registered.
  */
-export function xaTrmpChkAssocBounds(assocs: unknown, info: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkAssocBounds(assocs: unknown, info: unknown, ctx: unknown): unknown {
   if ((pairp(assocs) === null)) {
     return true;
   } else {
@@ -1142,7 +1174,8 @@ export function xaTrmpChkAssocBounds(assocs: unknown, info: unknown, ctx: unknow
 }
 
 /** The first trait of `trs` the type `ty` is not known to implement under the impl constraints `cps`, or nil. */
-export function xaTrmpFirstUnmet(trs: unknown, ty: unknown, cps: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpFirstUnmet(trs: unknown, ty: unknown, cps: unknown, ctx: unknown): unknown {
   if ((pairp(trs) === null)) {
     return null;
   } else if (al_truthy(xaTrmpEntailTy([head(trs)], ty, cps, ctx))) {
@@ -1157,7 +1190,8 @@ export function xaTrmpFirstUnmet(trs: unknown, ty: unknown, cps: unknown, ctx: u
  * constraints of a matching parameterized impl included); a parameterized impl needs an impl whose own element
  * constraints its bounds entail (Section 2.4, mirroring `xa-tr-psuper-ok-p`).
  */
-export function xaTrmpSuperOkP(slow: unknown, req: unknown, info: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpSuperOkP(slow: unknown, req: unknown, info: unknown, ctx: unknown): unknown {
   if ((nth(5n, info) === null)) {
     return xaTrmpHasImplP(slow, req, ctx, 0n);
   } else if ((al_truthy(xaTrmpClosedTupleP(req)) &&
@@ -1173,7 +1207,8 @@ export function xaTrmpSuperOkP(slow: unknown, req: unknown, info: unknown, ctx: 
  * Tests that every element constraint `(var trait ...)` of a matched parameterized impl holds for the type its
  * variable is bound to, under the requiring impl's own constraints `cps`.
  */
-export function xaTrmpEntailPcps(scps: unknown, env: unknown, cps: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpEntailPcps(scps: unknown, env: unknown, cps: unknown, ctx: unknown): unknown {
   if ((pairp(scps) === null)) {
     return true;
   } else if (al_truthy(xaTrmpEntailTy(tail(head(scps)), tail(xaAvlGet(head(head(scps)), env)), cps, ctx))) {
@@ -1187,7 +1222,8 @@ export function xaTrmpEntailPcps(scps: unknown, env: unknown, cps: unknown, ctx:
  * Tests that a type implements every trait of `need`: an impl variable through the bounds `cps` declares for it
  * (supertrait closure included), a closed type through a real impl; any other open type entails nothing.
  */
-export function xaTrmpEntailTy(need: unknown, ty: unknown, cps: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpEntailTy(need: unknown, ty: unknown, cps: unknown, ctx: unknown): unknown {
   const nm = ((symbolp(ty) && (!(ty === null))) ? stringDowncase(al_str(ty)) : null);
   if ((ty === null)) {
     return null;
@@ -1201,7 +1237,8 @@ export function xaTrmpEntailTy(need: unknown, ty: unknown, cps: unknown, ctx: un
 }
 
 /** Tests whether a type mentions a variable some constraint entry of `cps` declares. */
-export function xaTrmpMentionsCpsP(ty: unknown, cps: unknown): unknown {
+// local
+function xaTrmpMentionsCpsP(ty: unknown, cps: unknown): unknown {
   if ((pairp(cps) === null)) {
     return null;
   } else if (al_truthy(xaTrmpTyMentionsP([ty], head(head(cps))))) {
@@ -1229,7 +1266,8 @@ export function xaTrmpTyMentionsP(stk: unknown, nm: unknown): unknown {
 }
 
 /** Fails closed when one Wave-T15 impl's target tuple lacks an impl of one of its trait's direct supertraits. */
-export function xaTrmpChkSuperList(sm: unknown, info: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkSuperList(sm: unknown, info: unknown, ctx: unknown): unknown {
   if ((sm === null)) {
     return true;
   } else {
@@ -1302,7 +1340,8 @@ export function xaTrmpMatchPimpl(tys: unknown, pps: unknown): unknown {
 }
 
 /** Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene). */
-export function xaTrmpWild(): unknown {
+// local
+function xaTrmpWild(): unknown {
   return sym("__xat_w");
 }
 
@@ -1334,7 +1373,8 @@ export function xaTrmpWantClear(tps: unknown): unknown {
  * Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
  * variable can never be captured by a callee parameter of the same name.
  */
-export function xaTrmpWantHyg(ty: unknown, tpset: unknown): unknown {
+// local
+function xaTrmpWantHyg(ty: unknown, tpset: unknown): unknown {
   if ((ty === null)) {
     return ty;
   } else if (symbolp(ty)) {
@@ -1351,7 +1391,8 @@ export function xaTrmpWantHyg(ty: unknown, tpset: unknown): unknown {
 }
 
 /** Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion. */
-export function xaTrmpWantHyg1(ty: unknown, tpset: unknown): unknown {
+// local
+function xaTrmpWantHyg1(ty: unknown, tpset: unknown): unknown {
   return xaTrmpWantHyg(ty, tpset);
 }
 
@@ -1359,7 +1400,8 @@ export function xaTrmpWantHyg1(ty: unknown, tpset: unknown): unknown {
  * Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
  * bare container name.
  */
-export function xaTrmpWildP(ty: unknown): unknown {
+// local
+function xaTrmpWildP(ty: unknown): unknown {
   return (
     (ty === null)
       ? true
@@ -1376,7 +1418,8 @@ export function xaTrmpWildP(ty: unknown): unknown {
 }
 
 /** Declared parameter types of a `((x T) ...)` / `(x ...)` binder list, nil for an untyped one. */
-export function xaTrmpPtys(ps: unknown, acc: unknown): unknown {
+// local
+function xaTrmpPtys(ps: unknown, acc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return reverse(acc);
   } else {
@@ -1435,7 +1478,8 @@ export function xaTrmpWantCtor(hn0: unknown, n: unknown, w0: unknown, ctx: unkno
 }
 
 /** Expected types of a `(map k v ...)` literal's arguments: nothing for each key, `v` for each value. */
-export function xaTrmpMapWants(v: unknown, n: unknown, i: unknown, acc: unknown): unknown {
+// local
+function xaTrmpMapWants(v: unknown, n: unknown, i: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return reverse(acc);
   } else {
@@ -1447,7 +1491,8 @@ export function xaTrmpMapWants(v: unknown, n: unknown, i: unknown, acc: unknown)
  * Expected types of the arguments of a struct constructor `make-T` or ADT variant: the declared field types,
  * with the owner's type parameters bound from the expected type and any other left as the wildcard.
  */
-export function xaTrmpWantFields(hn: unknown, w: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpWantFields(hn: unknown, w: unknown, ctx: unknown): unknown {
   const h = al_or(xaAvlGet(("mkf:" + hn), ctx), () => xaAvlGet(("vf:" + hn), ctx));
   if (((h === null) || (xaTrmpWantOwnerP(head(tail(h)), w) === null))) {
     return null;
@@ -1462,7 +1507,8 @@ export function xaTrmpWantFields(hn: unknown, w: unknown, ctx: unknown): unknown
  * Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
  * expected type (a union, another struct) never lends the constructor its arguments.
  */
-export function xaTrmpWantOwnerP(owner: unknown, w: unknown): unknown {
+// local
+function xaTrmpWantOwnerP(owner: unknown, w: unknown): unknown {
   const wh = ((symbolp(w) && (!(w === null))) ? w : ((pairp(w) && symbolp(head(w)) && (!(head(w) === null))) ? head(w) : null));
   return (al_truthy(wh) ? al_equal(stringDowncase(al_str(wh)), owner) : null);
 }
@@ -1477,7 +1523,8 @@ export function xaTrmpUnopt(w: unknown): unknown {
 }
 
 /** Instantiates and sanitizes each declared field type of `xa-trmp-want-fields`. */
-export function xaTrmpWantHygList(tys: unknown, env: unknown, tpset: unknown, acc: unknown): unknown {
+// local
+function xaTrmpWantHygList(tys: unknown, env: unknown, tpset: unknown, acc: unknown): unknown {
   if ((pairp(tys) === null)) {
     return reverse(acc);
   } else {
@@ -1498,7 +1545,8 @@ export function xaTrmpNoteFields(key: unknown, owner: unknown, tvs: unknown, fie
  * Declared types of `(f T)` field entries, after alias expansion; nil for an untyped field. An ADT variant (`adt`)
  * may also list positional types.
  */
-export function xaTrmpFieldTys(fs: unknown, tvs: unknown, adt: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpFieldTys(fs: unknown, tvs: unknown, adt: unknown, ctx: unknown, acc: unknown): unknown {
   if ((pairp(fs) === null)) {
     return reverse(acc);
   } else {
@@ -1519,7 +1567,8 @@ export function xaTrmpFieldTys(fs: unknown, tvs: unknown, adt: unknown, ctx: unk
  * Tests whether the head of a field entry names a type constructor, so `(list i64)` is a positional ADT field type
  * rather than a field named `list`.
  */
-export function xaTrmpFieldTyHeadP(h: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpFieldTyHeadP(h: unknown, ctx: unknown): unknown {
   return (
     symbolp(h)
       ? (
@@ -1555,7 +1604,8 @@ export function xaTrmpRwArgsW(xs: unknown, dts: unknown, tpset: unknown, ienv: u
  * Replaces each callee type variable of `tpset` that `ienv` does not bind yet by the wildcard, before the
  * bound ones are substituted, so a caller variable sharing a callee parameter's name is never wildcarded.
  */
-export function xaTrmpWantHygUnbound(ty: unknown, tpset: unknown, ienv: unknown): unknown {
+// local
+function xaTrmpWantHygUnbound(ty: unknown, tpset: unknown, ienv: unknown): unknown {
   if ((ty === null)) {
     return ty;
   } else if (symbolp(ty)) {
@@ -1573,7 +1623,8 @@ export function xaTrmpWantHygUnbound(ty: unknown, tpset: unknown, ienv: unknown)
 }
 
 /** Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion. */
-export function xaTrmpWantHygUnbound1(ty: unknown, tpset: unknown, ienv: unknown): unknown {
+// local
+function xaTrmpWantHygUnbound1(ty: unknown, tpset: unknown, ienv: unknown): unknown {
   return xaTrmpWantHygUnbound(ty, tpset, ienv);
 }
 
@@ -1629,7 +1680,8 @@ export function xaTrmpMatch(pat: unknown, ty: unknown, tpset: unknown, env: unkn
 }
 
 /** Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs. */
-export function xaTrmpMatchLoop(stk: unknown, tpset: unknown, env: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpMatchLoop(stk: unknown, tpset: unknown, env: unknown, ctx: unknown): unknown {
   if ((stk === null)) {
     return env;
   } else {
@@ -1669,7 +1721,8 @@ export function xaTrmpMatchLoop(stk: unknown, tpset: unknown, env: unknown, ctx:
 }
 
 /** One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name. */
-export function xaTrmpMatchSym(pat: unknown, ty: unknown, rem: unknown, tpset: unknown, env: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpMatchSym(pat: unknown, ty: unknown, rem: unknown, tpset: unknown, env: unknown, ctx: unknown): unknown {
   const s = stringDowncase(al_str(pat));
   const h = (al_truthy(xaSbHasP(s, tpset)) ? xaAvlGet(s, env) : null);
   if ((al_truthy(xaSbHasP(s, tpset)) && (h === null))) {
@@ -1710,7 +1763,8 @@ export function xaTrmpRecPairs(pat: unknown, ty: unknown, strict: unknown): unkn
 }
 
 /** Walk of `xa-trmp-rec-pairs` over the pattern's fields, returning `(matched-count . pairs)` or `('fail . nil)`. */
-export function xaTrmpRecPairsLoop(pfs: unknown, tfs: unknown, strict: unknown, n: unknown, acc: unknown): unknown {
+// local
+function xaTrmpRecPairsLoop(pfs: unknown, tfs: unknown, strict: unknown, n: unknown, acc: unknown): unknown {
   if ((pfs === null)) {
     return cons(n, reverse(acc));
   } else {
@@ -1729,7 +1783,8 @@ export function xaTrmpRecPairsLoop(pfs: unknown, tfs: unknown, strict: unknown, 
  * Matches every argument of a call against its declared parameter type, failing at the first contradiction with
  * the Section 2.9 argument diagnostic; projection-typed parameters are checked afterwards.
  */
-export function xaTrmpMatchArgs(ps: unknown, tys: unknown, tpset: unknown, env: unknown, mdisp: unknown, i: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpMatchArgs(ps: unknown, tys: unknown, tpset: unknown, env: unknown, mdisp: unknown, i: unknown, ctx: unknown): unknown {
   if (((pairp(ps) === null) || (pairp(tys) === null))) {
     return env;
   } else {
@@ -1746,7 +1801,8 @@ export function xaTrmpMatchArgs(ps: unknown, tys: unknown, tpset: unknown, env: 
  * Step 2: binds still-unbound parameters from the expected type against the declared return type; a mismatch
  * binds nothing (the typechecker reports it).
  */
-export function xaTrmpMatchWant(ret: unknown, want: unknown, tpset: unknown, env: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpMatchWant(ret: unknown, want: unknown, tpset: unknown, env: unknown, ctx: unknown): unknown {
   if (((want === null) || (ret === null))) {
     return env;
   } else {
@@ -1761,12 +1817,14 @@ export function xaTrmpMatchWant(ret: unknown, want: unknown, tpset: unknown, env
 }
 
 /** Tests whether a type is a `(? T)` nullable type: its value position expects `T` (Section 2.6 table). */
-export function xaTrmpOptTyP(ty: unknown): unknown {
+// local
+function xaTrmpOptTyP(ty: unknown): unknown {
   return (pairp(ty) && (symbolp(head(ty)) && (al_equal(al_str(head(ty)), "?") && pairp(tail(ty)))));
 }
 
 /** Names of the parameters of `tps` that `env` leaves unbound or bound only to a wildcard, in order. */
-export function xaTrmpUnbound(tps: unknown, env: unknown, acc: unknown): unknown {
+// local
+function xaTrmpUnbound(tps: unknown, env: unknown, acc: unknown): unknown {
   if ((tps === null)) {
     return reverse(acc);
   } else if (al_truthy((() => {
@@ -1798,7 +1856,8 @@ export function xaTrmpScopeResolve(tlow: unknown, ttps: unknown, env: unknown, t
 }
 
 /** Constraints of trait `tlow` whose arguments agree with every bound parameter (distinct by key). */
-export function xaTrmpScopeHits(tlow: unknown, ttps: unknown, env: unknown, cs: unknown, acc: unknown): unknown {
+// local
+function xaTrmpScopeHits(tlow: unknown, ttps: unknown, env: unknown, cs: unknown, acc: unknown): unknown {
   if ((cs === null)) {
     return acc;
   } else if ((al_equal(head(head(cs)), tlow) &&
@@ -1811,7 +1870,8 @@ export function xaTrmpScopeHits(tlow: unknown, ttps: unknown, env: unknown, cs: 
 }
 
 /** Tests whether a constraint (by key) is in a list. */
-export function xaTrmpConInP(c: unknown, cs: unknown): unknown {
+// local
+function xaTrmpConInP(c: unknown, cs: unknown): unknown {
   if ((cs === null)) {
     return null;
   } else if (al_equal(xaTrmpConKey(c), xaTrmpConKey(head(cs)))) {
@@ -1822,7 +1882,8 @@ export function xaTrmpConInP(c: unknown, cs: unknown): unknown {
 }
 
 /** Tests whether every parameter `env` binds agrees with the constraint argument in its position. */
-export function xaTrmpAgreeP(ttps: unknown, args: unknown, env: unknown): unknown {
+// local
+function xaTrmpAgreeP(ttps: unknown, args: unknown, env: unknown): unknown {
   if ((ttps === null)) {
     return true;
   } else if ((pairp(args) === null)) {
@@ -1842,7 +1903,8 @@ export function xaTrmpAgreeP(ttps: unknown, args: unknown, env: unknown): unknow
 }
 
 /** Step 4: the bound tuple of the trait's parameters, or the determinacy diagnostic for the first unbound one. */
-export function xaTrmpTupleOf(ttps: unknown, env: unknown, tdisp: unknown, mdisp: unknown): unknown {
+// local
+function xaTrmpTupleOf(ttps: unknown, env: unknown, tdisp: unknown, mdisp: unknown): unknown {
   const ub = xaTrmpUnbound(ttps, env, null);
   if (pairp(ub)) {
     throw new Error(("Type error: cannot determine type parameter " + (head(ub) + (" of trait " + (tdisp + (" at call to " + (mdisp + "; annotate the expected result type")))))));
@@ -1871,7 +1933,8 @@ export function xaTrmpCurFn(tps: unknown): unknown {
 }
 
 /** Tests whether a type tuple mentions a type variable of the definition being rewritten. */
-export function xaTrmpTupleOpenP(tys: unknown, tps: unknown): unknown {
+// local
+function xaTrmpTupleOpenP(tys: unknown, tps: unknown): unknown {
   if ((tys === null)) {
     return null;
   } else if (al_truthy(xaTrTyOpenP(head(tys), tps))) {
@@ -1882,7 +1945,8 @@ export function xaTrmpTupleOpenP(tys: unknown, tps: unknown): unknown {
 }
 
 /** Display of a constraint `(Trait T ...)`. */
-export function xaTrmpConShow(tdisp: unknown, tys: unknown): unknown {
+// local
+function xaTrmpConShow(tdisp: unknown, tys: unknown): unknown {
   return formatSexp(cons(stringToSymbol(tdisp), tys));
 }
 
@@ -1920,7 +1984,8 @@ export function xaTrmpEntailedP(tlow: unknown, tys: unknown, tps: unknown, ctx: 
 }
 
 /** Each element constraint `(var trait ...)` of a matched parameterized impl, entailed at its bound type. */
-export function xaTrmpEntailTcps(cps: unknown, env: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
+// local
+function xaTrmpEntailTcps(cps: unknown, env: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
   if ((pairp(cps) === null)) {
     return true;
   } else if (al_truthy(xaTrmpEntailTraits(tail(head(cps)), tail(xaAvlGet(head(head(cps)), env)), tps, ctx, d))) {
@@ -1931,7 +1996,8 @@ export function xaTrmpEntailTcps(cps: unknown, env: unknown, tps: unknown, ctx: 
 }
 
 /** Each trait of a list entailed for one type inside a template. */
-export function xaTrmpEntailTraits(trs: unknown, ty: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
+// local
+function xaTrmpEntailTraits(trs: unknown, ty: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
   if ((pairp(trs) === null)) {
     return true;
   } else if (al_truthy(xaTrmpEntailedP1(stringDowncase(head(trs)), [ty], tps, ctx, d))) {
@@ -1942,7 +2008,8 @@ export function xaTrmpEntailTraits(trs: unknown, ty: unknown, tps: unknown, ctx:
 }
 
 /** Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion. */
-export function xaTrmpEntailedP1(tlow: unknown, tys: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
+// local
+function xaTrmpEntailedP1(tlow: unknown, tys: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
   return xaTrmpEntailedP(tlow, tys, tps, ctx, d);
 }
 
@@ -1951,7 +2018,8 @@ export function xaTrmpEntailedP1(tlow: unknown, tys: unknown, tps: unknown, ctx:
  * the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
  * constraints is entailed in turn at the type arguments it binds.
  */
-export function xaTrmpEntailUnary(tlow: unknown, ty: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
+// local
+function xaTrmpEntailUnary(tlow: unknown, ty: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
   const head_2 = ((pairp(ty) && al_truthy(xaAsmProperListP(ty))) ? xaTrTyHead(ty) : null);
   const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + xaTrK2(tlow, head_2)), ctx));
   const pm = ((pr === null) ? xaTrmpMatchPimpl([ty], xaTrmpPpOf(tlow, ctx)) : null);
@@ -1969,7 +2037,8 @@ export function xaTrmpEntailUnary(tlow: unknown, ty: unknown, tps: unknown, ctx:
 }
 
 /** Checks the projection-typed parameters of a resolved call once every trait parameter is bound. */
-export function xaTrmpChkProjArgs(ps: unknown, tys: unknown, env: unknown, tps: unknown, ctx: unknown, mdisp: unknown, i: unknown): unknown {
+// local
+function xaTrmpChkProjArgs(ps: unknown, tys: unknown, env: unknown, tps: unknown, ctx: unknown, mdisp: unknown, i: unknown): unknown {
   if (((pairp(ps) === null) || (pairp(tys) === null))) {
     return true;
   } else {
@@ -1988,7 +2057,8 @@ export function xaTrmpChkProjArgs(ps: unknown, tys: unknown, env: unknown, tps: 
 }
 
 /** Instantiates every declared parameter type of a method at the trait parameter binding `env`, projections fixed. */
-export function xaTrmpInstPtys(ps: unknown, env: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpInstPtys(ps: unknown, env: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return reverse(acc);
   } else {
@@ -2048,7 +2118,8 @@ export function xaTrmpRwMethod(hn: unknown, args: unknown, tys: unknown, tps: un
  * to the unique parameterized impl that covers every instantiation (instantiated with each impl variable bound to
  * an open type erased to `any`), or is rejected at compile time.
  */
-export function xaTrmpRwOpenLive(hn: unknown, args: unknown, tlow: unknown, tdisp: unknown, trec: unknown, tuple_2: unknown, rty: unknown, tps: unknown, ctx: unknown, st: unknown, mdisp: unknown): unknown {
+// local
+function xaTrmpRwOpenLive(hn: unknown, args: unknown, tlow: unknown, tdisp: unknown, trec: unknown, tuple_2: unknown, rty: unknown, tps: unknown, ctx: unknown, st: unknown, mdisp: unknown): unknown {
   const pm = xaTrmpMatchPimpl(tuple_2, xaTrmpPpOf(tlow, ctx));
   const env = (
     (pm === null)
@@ -2067,7 +2138,8 @@ export function xaTrmpRwOpenLive(hn: unknown, args: unknown, tlow: unknown, tdis
  * variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
  * its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
  */
-export function xaTrmpEraseEnv(pats: unknown, ivars: unknown, tys: unknown, env: unknown, tps: unknown): unknown {
+// local
+function xaTrmpEraseEnv(pats: unknown, ivars: unknown, tys: unknown, env: unknown, tps: unknown): unknown {
   if (al_truthy(xaTrmpOpenCP(pats, tys, tps))) {
     return sym("fail");
   } else {
@@ -2076,7 +2148,8 @@ export function xaTrmpEraseEnv(pats: unknown, ivars: unknown, tys: unknown, env:
 }
 
 /** Tests whether some concrete pattern position of a match meets an open type. */
-export function xaTrmpOpenCP(pats: unknown, tys: unknown, tps: unknown): unknown {
+// local
+function xaTrmpOpenCP(pats: unknown, tys: unknown, tps: unknown): unknown {
   if (((pats === null) || (pairp(tys) === null))) {
     return null;
   } else if ((al_eq(head(head(pats)), sym("c")) && al_truthy(xaTrTyOpenP(head(tys), tps)))) {
@@ -2087,7 +2160,8 @@ export function xaTrmpOpenCP(pats: unknown, tys: unknown, tps: unknown): unknown
 }
 
 /** Erases each impl variable bound to an open type to `any`, failing when that variable carries element constraints. */
-export function xaTrmpEraseLoop(ivars: unknown, env: unknown, tps: unknown): unknown {
+// local
+function xaTrmpEraseLoop(ivars: unknown, env: unknown, tps: unknown): unknown {
   if ((ivars === null)) {
     return env;
   } else {
@@ -2104,7 +2178,8 @@ export function xaTrmpEraseLoop(ivars: unknown, env: unknown, tps: unknown): unk
 }
 
 /** Concrete tuple a pattern tuple denotes at an impl-variable binding (constructor heads as lowercase symbols). */
-export function xaTrmpPatsInst(pats: unknown, env: unknown, acc: unknown): unknown {
+// local
+function xaTrmpPatsInst(pats: unknown, env: unknown, acc: unknown): unknown {
   if ((pats === null)) {
     return reverse(acc);
   } else {
@@ -2145,7 +2220,8 @@ export function xaTrmpStubCall(mrec: unknown, ptys: unknown, rty: unknown, args:
  * Concrete resolution of a fully bound tuple: the concrete impl helper, else an instance of the unique matching
  * parameterized impl (element constraints and supertrait obligations checked per instance).
  */
-export function xaTrmpRwConc(hn: unknown, args: unknown, tlow: unknown, tdisp: unknown, trec: unknown, tuple_2: unknown, rty: unknown, ctx: unknown, st: unknown): unknown {
+// local
+function xaTrmpRwConc(hn: unknown, args: unknown, tlow: unknown, tdisp: unknown, trec: unknown, tuple_2: unknown, rty: unknown, ctx: unknown, st: unknown): unknown {
   const ident = xaTrmpTupleIdent(tuple_2);
   const im = ((ident === null) ? null : xaAvlGet(("im:" + xaTrK3(tlow, ident, hn)), ctx));
   const pm = (al_truthy(im) ? null : xaTrmpMatchPimpl(tuple_2, xaTrmpPpOf(tlow, ctx)));
@@ -2208,7 +2284,8 @@ export function xaTrmpHasImplP(tlow: unknown, tys: unknown, ctx: unknown, d: unk
 }
 
 /** Re-checks the supertrait obligations of a trait at the concrete tuple one parameterized impl is instantiated at. */
-export function xaTrmpChkConcSupers(sm: unknown, tuple_2: unknown, tdisp: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkConcSupers(sm: unknown, tuple_2: unknown, tdisp: unknown, ctx: unknown): unknown {
   if ((sm === null)) {
     return true;
   } else {
@@ -2248,7 +2325,8 @@ export function xaTrmpEqConP(c: unknown): unknown {
  * variable (the shorthand's meaning), `multi` every other trait constraint as `(trait-low . args)` and `eqs` the
  * equality constraints as `(projection . type)`.
  */
-export function xaTrmpWhereCons(cs: unknown, fname: unknown, alltp: unknown, ctx: unknown, un: unknown, mu: unknown, eqs: unknown): unknown {
+// local
+function xaTrmpWhereCons(cs: unknown, fname: unknown, alltp: unknown, ctx: unknown, un: unknown, mu: unknown, eqs: unknown): unknown {
   if ((pairp(cs) === null)) {
     return [reverse(un), reverse(mu), reverse(eqs)];
   } else {
@@ -2302,7 +2380,8 @@ export function xaTrmpWhereCons(cs: unknown, fname: unknown, alltp: unknown, ctx
 }
 
 /** Header type variables a constraint list mentions (anywhere in its arguments). */
-export function xaTrmpConsVars(cs: unknown, alltp: unknown, acc: unknown): unknown {
+// local
+function xaTrmpConsVars(cs: unknown, alltp: unknown, acc: unknown): unknown {
   if ((cs === null)) {
     return acc;
   } else {
@@ -2311,7 +2390,8 @@ export function xaTrmpConsVars(cs: unknown, alltp: unknown, acc: unknown): unkno
 }
 
 /** Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates). */
-export function xaTrmpVarsIn(stk: unknown, alltp: unknown, acc: unknown): unknown {
+// local
+function xaTrmpVarsIn(stk: unknown, alltp: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else if (symbolp(head(stk))) {
@@ -2329,7 +2409,8 @@ export function xaTrmpVarsIn(stk: unknown, alltp: unknown, acc: unknown): unknow
  * mention into one `((var trait-disp ...) ...)` list in header declaration order: the constrained parameters a
  * specialization is keyed by.
  */
-export function xaTrmpMergeCps(alltp: unknown, cps0: unknown, un: unknown, mvars: unknown, acc: unknown): unknown {
+// local
+function xaTrmpMergeCps(alltp: unknown, cps0: unknown, un: unknown, mvars: unknown, acc: unknown): unknown {
   if ((alltp === null)) {
     return reverse(acc);
   } else {
@@ -2345,7 +2426,8 @@ export function xaTrmpMergeCps(alltp: unknown, cps0: unknown, un: unknown, mvars
 }
 
 /** Trait names the unary `:where` constraints give one variable. */
-export function xaTrmpUnTraits(v: unknown, un: unknown, acc: unknown): unknown {
+// local
+function xaTrmpUnTraits(v: unknown, un: unknown, acc: unknown): unknown {
   if ((un === null)) {
     return reverse(acc);
   } else if (al_equal(v, head(head(un)))) {
@@ -2374,7 +2456,8 @@ export function xaTrmpChkHdrDetermined(alltp: unknown, ptys: unknown, ret: unkno
  * Projection entailment of a signature: every projection over header variables needs a constraint (with its
  * supertrait closure) of the trait owning the associated type at the same arguments.
  */
-export function xaTrmpChkProjEntail(stk: unknown, cl: unknown, alltp: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkProjEntail(stk: unknown, cl: unknown, alltp: unknown, ctx: unknown): unknown {
   if ((stk === null)) {
     return true;
   } else if ((pairp(head(stk)) === null)) {
@@ -2393,7 +2476,8 @@ export function xaTrmpChkProjEntail(stk: unknown, cl: unknown, alltp: unknown, c
 }
 
 /** Rejects a projection in a signature outside a trait-constrained scope (a plain definition). */
-export function xaTrmpChkNoProj(ptys: unknown, ret: unknown, fname: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkNoProj(ptys: unknown, ret: unknown, fname: unknown, ctx: unknown): unknown {
   const p = xaTrmpFirstProj([ptys, ret], ctx);
   if ((p === null)) {
     return true;
@@ -2403,7 +2487,8 @@ export function xaTrmpChkNoProj(ptys: unknown, ret: unknown, fname: unknown, ctx
 }
 
 /** First projection inside a list of type expressions, or nil. */
-export function xaTrmpFirstProj(stk: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpFirstProj(stk: unknown, ctx: unknown): unknown {
   if ((stk === null)) {
     return null;
   } else if ((pairp(head(stk)) === null)) {
@@ -2430,7 +2515,8 @@ export function xaTrmpGenericCons(hdr: unknown, fname: unknown, alltp: unknown, 
 }
 
 /** Full path of `xa-trmp-generic-cons` for a header with `:where` constraints or a program with associated types. */
-export function xaTrmpGenericCons1(hdr: unknown, fname: unknown, alltp: unknown, cps0: unknown, ps: unknown, ret: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpGenericCons1(hdr: unknown, fname: unknown, alltp: unknown, cps0: unknown, ps: unknown, ret: unknown, ctx: unknown): unknown {
   const wc = xaTrmpWhereCons((pairp(hdr) ? xaTrmpSplitWhere(tail(hdr)) : null), fname, alltp, ctx, null, null, null);
   const mu = nth(1n, wc);
   const eqs = nth(2n, wc);
@@ -2449,7 +2535,8 @@ export function xaTrmpGenericCons1(hdr: unknown, fname: unknown, alltp: unknown,
 }
 
 /** Both sides of every equality constraint, as one list of types. */
-export function xaTrmpEqTypes(eqs: unknown, acc: unknown): unknown {
+// local
+function xaTrmpEqTypes(eqs: unknown, acc: unknown): unknown {
   if ((eqs === null)) {
     return acc;
   } else {
@@ -2479,7 +2566,8 @@ export function xaTrmpValuesWant(bnds: unknown): unknown {
 }
 
 /** Marks each element of a type list `"nil"` when absent, for the all-typed test. */
-export function xaTrmpNilMarks(ts: unknown, acc: unknown): unknown {
+// local
+function xaTrmpNilMarks(ts: unknown, acc: unknown): unknown {
   if ((ts === null)) {
     return acc;
   } else {
@@ -2488,7 +2576,8 @@ export function xaTrmpNilMarks(ts: unknown, acc: unknown): unknown {
 }
 
 /** Rewrites each expression of a list under the same mode map (expected type kept): the branches of an `if`. */
-export function xaTrmpRwKeep(xs: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown, tacc: unknown): unknown {
+// local
+function xaTrmpRwKeep(xs: unknown, env: unknown, tps: unknown, ctx: unknown, st: unknown, acc: unknown, tacc: unknown): unknown {
   if ((pairp(xs) === null)) {
     return [reverse(acc), reverse(tacc), st];
   } else {
@@ -2501,7 +2590,8 @@ export function xaTrmpRwKeep(xs: unknown, env: unknown, tps: unknown, ctx: unkno
  * Checked matching of a constrained generic's arguments (used when it carries `:where` multi-parameter or
  * equality constraints), failing at the first contradiction.
  */
-export function xaTrmpMatchGargs(ps: unknown, tys: unknown, tpset: unknown, env: unknown, fname: unknown, i: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpMatchGargs(ps: unknown, tys: unknown, tpset: unknown, env: unknown, fname: unknown, i: unknown, ctx: unknown): unknown {
   if (((pairp(ps) === null) || (pairp(tys) === null))) {
     return env;
   } else {
@@ -2520,13 +2610,15 @@ export function xaTrmpMatchGargs(ps: unknown, tys: unknown, tpset: unknown, env:
  * inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
  * constraint must hold after projection normalization.
  */
-export function xaTrmpChkGcons(mu: unknown, eqs: unknown, benv: unknown, tps: unknown, ctx: unknown, fname: unknown): unknown {
+// local
+function xaTrmpChkGcons(mu: unknown, eqs: unknown, benv: unknown, tps: unknown, ctx: unknown, fname: unknown): unknown {
   const _m = xaTrmpChkGconsMu(mu, benv, tps, ctx);
   return xaTrmpChkGconsEq(eqs, benv, tps, ctx, fname);
 }
 
 /** Multi-parameter constraint loop of `xa-trmp-chk-gcons`. */
-export function xaTrmpChkGconsMu(mu: unknown, benv: unknown, tps: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkGconsMu(mu: unknown, benv: unknown, tps: unknown, ctx: unknown): unknown {
   if ((mu === null)) {
     return true;
   } else {
@@ -2539,7 +2631,8 @@ export function xaTrmpChkGconsMu(mu: unknown, benv: unknown, tps: unknown, ctx: 
 }
 
 /** Instantiates each type of a list at `benv` and fixes its projections. */
-export function xaTrmpFixList(tys: unknown, benv: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpFixList(tys: unknown, benv: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
   if ((pairp(tys) === null)) {
     return reverse(acc);
   } else {
@@ -2548,7 +2641,8 @@ export function xaTrmpFixList(tys: unknown, benv: unknown, tps: unknown, ctx: un
 }
 
 /** Equality constraint loop of `xa-trmp-chk-gcons`. */
-export function xaTrmpChkGconsEq(eqs: unknown, benv: unknown, tps: unknown, ctx: unknown, fname: unknown): unknown {
+// local
+function xaTrmpChkGconsEq(eqs: unknown, benv: unknown, tps: unknown, ctx: unknown, fname: unknown): unknown {
   if ((eqs === null)) {
     return true;
   } else {
@@ -2564,7 +2658,8 @@ export function xaTrmpChkGconsEq(eqs: unknown, benv: unknown, tps: unknown, ctx:
 }
 
 /** True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`. */
-export function xaTrmpSkolemsBoundP(stk: unknown, tps: unknown): unknown {
+// local
+function xaTrmpSkolemsBoundP(stk: unknown, tps: unknown): unknown {
   if ((stk === null)) {
     return true;
   } else {
@@ -2674,7 +2769,8 @@ export function xaTrmpRwGeneric(hn: unknown, args: unknown, tys: unknown, tps: u
  * Type parameters no parameter type mentions (return-only), as an AVL set: the only ones the expected type may
  * fix for a generic whose constraints are all single-parameter (Section 2.6.1 N = 1 parity).
  */
-export function xaTrmpRetOnlySet(alltp: unknown, ptys: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpRetOnlySet(alltp: unknown, ptys: unknown, ctx: unknown, acc: unknown): unknown {
   if ((alltp === null)) {
     return acc;
   } else if (al_truthy(xaTrmpMentionsP(ptys, head(alltp), ctx))) {
@@ -2688,7 +2784,8 @@ export function xaTrmpRetOnlySet(alltp: unknown, ptys: unknown, ctx: unknown, ac
  * Closed in-scope constraints of a template or default copy: its unary bounds, its multi-parameter constraints
  * and the `dc:` constraints Pass A recorded for an inherited default method, under the supertrait closure.
  */
-export function xaTrmpScopeCons(fnlow: unknown, g: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpScopeCons(fnlow: unknown, g: unknown, ctx: unknown): unknown {
   const dc = xaAvlGet(("dc:" + fnlow), ctx);
   return xaTrmpCloseCons(xaAppendFast(
     ((g === null) ? null : xaAppendFast(xaTrmpUnaryCons(nth(8n, g), null), xaNthSafe(12n, g))),
@@ -2697,7 +2794,8 @@ export function xaTrmpScopeCons(fnlow: unknown, g: unknown, ctx: unknown): unkno
 }
 
 /** Puts one entry into a mode map only when its value is non-nil. */
-export function xaTrmpPutSome(k: unknown, v: unknown, tps: unknown): unknown {
+// local
+function xaTrmpPutSome(k: unknown, v: unknown, tps: unknown): unknown {
   if ((v === null)) {
     return tps;
   } else {
@@ -2715,7 +2813,8 @@ export function xaTrmpDefTps(fnlow: unknown, tps: unknown, ctx: unknown): unknow
 }
 
 /** Equality constraints as `((normalized-projection-key . type) ...)`, the shape `xa-trat-skolemize` reads. */
-export function xaTrmpEqKeys(eqs: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpEqKeys(eqs: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
   if ((eqs === null)) {
     return reverse(acc);
   } else {
@@ -2757,7 +2856,8 @@ export function xaTrmpChkTps(fnlow: unknown, g: unknown, tps0: unknown, ctx: unk
  * check copy declares a synthetic parameter for a projection a called method returns without the template ever
  * writing it.
  */
-export function xaTrmpConsProjs(cs: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpConsProjs(cs: unknown, ctx: unknown, acc: unknown): unknown {
   if ((pairp(cs) === null)) {
     return acc;
   } else {
@@ -2767,7 +2867,8 @@ export function xaTrmpConsProjs(cs: unknown, ctx: unknown, acc: unknown): unknow
 }
 
 /** `(assoc . args)` for each associated type declaration of a list. */
-export function xaTrmpAssocApps(as: unknown, args: unknown, acc: unknown): unknown {
+// local
+function xaTrmpAssocApps(as: unknown, args: unknown, acc: unknown): unknown {
   if ((pairp(as) === null)) {
     return acc;
   } else {
@@ -2776,7 +2877,8 @@ export function xaTrmpAssocApps(as: unknown, args: unknown, acc: unknown): unkno
 }
 
 /** Right-hand sides of equality constraints `((projection . T) ...)`. */
-export function xaTrmpEqRhs(eqs: unknown, acc: unknown): unknown {
+// local
+function xaTrmpEqRhs(eqs: unknown, acc: unknown): unknown {
   if ((pairp(eqs) === null)) {
     return acc;
   } else {
@@ -2785,7 +2887,8 @@ export function xaTrmpEqRhs(eqs: unknown, acc: unknown): unknown {
 }
 
 /** Normalizes each type of a list, the type parameters of `tps` protected (`xa-trmp-norm-prot`). */
-export function xaTrmpNormList(tys: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
+// local
+function xaTrmpNormList(tys: unknown, tps: unknown, ctx: unknown, acc: unknown): unknown {
   if ((tys === null)) {
     return reverse(acc);
   } else {
@@ -2807,7 +2910,8 @@ export function xaTrmpNormProt(ty: unknown, tps: unknown, ctx: unknown): unknown
 }
 
 /** Reserved placeholder prefix of a protected type parameter (`__xat_` names are reserved to the compiler). */
-export function xaTrmpTvPfx(): unknown {
+// local
+function xaTrmpTvPfx(): unknown {
   return "__xat_tv_";
 }
 
@@ -2815,7 +2919,8 @@ export function xaTrmpTvPfx(): unknown {
  * Replaces each type parameter of `tps` inside a type by its placeholder; a `(struct X)` reference names a
  * declared type and is kept.
  */
-export function xaTrmpTvHide(ty: unknown, tps: unknown): unknown {
+// local
+function xaTrmpTvHide(ty: unknown, tps: unknown): unknown {
   if ((ty === null)) {
     return ty;
   } else if (symbolp(ty)) {
@@ -2837,12 +2942,14 @@ export function xaTrmpTvHide(ty: unknown, tps: unknown): unknown {
 }
 
 /** Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion. */
-export function xaTrmpTvHide1(ty: unknown, tps: unknown): unknown {
+// local
+function xaTrmpTvHide1(ty: unknown, tps: unknown): unknown {
   return xaTrmpTvHide(ty, tps);
 }
 
 /** Restores every placeholder of `xa-trmp-tv-hide` to its type parameter. */
-export function xaTrmpTvUnhide(ty: unknown): unknown {
+// local
+function xaTrmpTvUnhide(ty: unknown): unknown {
   if ((ty === null)) {
     return ty;
   } else if (symbolp(ty)) {
@@ -2861,7 +2968,8 @@ export function xaTrmpTvUnhide(ty: unknown): unknown {
 }
 
 /** Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion. */
-export function xaTrmpTvUnhide1(ty: unknown): unknown {
+// local
+function xaTrmpTvUnhide1(ty: unknown): unknown {
   return xaTrmpTvUnhide(ty);
 }
 
@@ -2900,7 +3008,8 @@ export function xaTrmpSpecTps(fnlow: unknown, g: unknown, tyenv: unknown, tps0: 
 }
 
 /** Instantiates the arguments of each constraint of a list at a substitution. */
-export function xaTrmpSubstCons(cs: unknown, env: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSubstCons(cs: unknown, env: unknown, acc: unknown): unknown {
   if ((cs === null)) {
     return reverse(acc);
   } else {
@@ -2909,7 +3018,8 @@ export function xaTrmpSubstCons(cs: unknown, env: unknown, acc: unknown): unknow
 }
 
 /** Substitutes every type of a list. */
-export function xaTrmpSubstAll(tys: unknown, env: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSubstAll(tys: unknown, env: unknown, acc: unknown): unknown {
   if ((pairp(tys) === null)) {
     return reverse(acc);
   } else {
@@ -2935,7 +3045,8 @@ export function xaTrmpMeta2Trait(tlow: unknown, trec: unknown): unknown {
 }
 
 /** Method tuples of a meta2 trait record (the contract slot always present). */
-export function xaTrmpMeta2Methods(recs: unknown, acc: unknown): unknown {
+// local
+function xaTrmpMeta2Methods(recs: unknown, acc: unknown): unknown {
   if ((recs === null)) {
     return reverse(acc);
   } else {
@@ -2945,7 +3056,8 @@ export function xaTrmpMeta2Methods(recs: unknown, acc: unknown): unknown {
 }
 
 /** Associated type tuples `("<assoc>" ("<bound>" ...))` of a meta2 trait record. */
-export function xaTrmpMeta2Assocs(as: unknown, acc: unknown): unknown {
+// local
+function xaTrmpMeta2Assocs(as: unknown, acc: unknown): unknown {
   if ((as === null)) {
     return reverse(acc);
   } else {
@@ -2954,7 +3066,8 @@ export function xaTrmpMeta2Assocs(as: unknown, acc: unknown): unknown {
 }
 
 /** Names of the methods of a trait that carry a default body. */
-export function xaTrmpDefaulted(recs: unknown, acc: unknown): unknown {
+// local
+function xaTrmpDefaulted(recs: unknown, acc: unknown): unknown {
   if ((recs === null)) {
     return reverse(acc);
   } else if ((xaNthSafe(7n, head(recs)) === null)) {
@@ -3037,7 +3150,8 @@ export function xaTrmpMeta2Impl(f: unknown, ctx: unknown): unknown {
  * A concrete impl's published method list extended with the trait's defaulted methods the impl inherits (their
  * helpers are compiled in this unit too); a parameterized impl's inherited methods are per-instance templates.
  */
-export function xaTrmpIfaceInhMethods(ms: unknown, tlow: unknown, comp: unknown, pimpl: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpIfaceInhMethods(ms: unknown, tlow: unknown, comp: unknown, pimpl: unknown, ctx: unknown): unknown {
   const r = (al_truthy(pimpl) ? null : xaTrmpTrec(tlow, ctx));
   if ((r === null)) {
     return ms;
@@ -3157,7 +3271,8 @@ export function xaTrmpInhStubs(f: unknown, h: unknown, tf: unknown): unknown {
 }
 
 /** Adds each `("<assoc>" T)` binding to a substitution under its lowercase name and its unqualified base name. */
-export function xaTrmpBindEnv(bs: unknown, env: unknown): unknown {
+// local
+function xaTrmpBindEnv(bs: unknown, env: unknown): unknown {
   if ((bs === null)) {
     return env;
   } else {
@@ -3170,7 +3285,8 @@ export function xaTrmpBindEnv(bs: unknown, env: unknown): unknown {
 }
 
 /** One `def` per default member of a trait body the impl does not define. */
-export function xaTrmpInhStubLoop(ms: unknown, have: unknown, tlow: unknown, comp: unknown, env: unknown, sg: unknown, acc: unknown): unknown {
+// local
+function xaTrmpInhStubLoop(ms: unknown, have: unknown, tlow: unknown, comp: unknown, env: unknown, sg: unknown, acc: unknown): unknown {
   if ((pairp(ms) === null)) {
     return reverse(acc);
   } else {
@@ -3230,7 +3346,8 @@ export function xaTrmpIfacePats(tys: unknown, ivs: unknown, acc: unknown): unkno
 }
 
 /** Mangled component of published patterns, the parameterized-impl naming contract. */
-export function xaTrmpIfacePcomp(pats: unknown, acc: unknown): unknown {
+// local
+function xaTrmpIfacePcomp(pats: unknown, acc: unknown): unknown {
   if ((pats === null)) {
     return acc;
   } else {
@@ -3336,7 +3453,8 @@ export function xaTrmpSeedTrait2(f: unknown, ctx: unknown): unknown {
 }
 
 /** Method records of a seeded meta2 trait. */
-export function xaTrmpSeedMethods2(ms: unknown, tps: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSeedMethods2(ms: unknown, tps: unknown, acc: unknown): unknown {
   if ((ms === null)) {
     return reverse(acc);
   } else {
@@ -3360,7 +3478,8 @@ export function xaTrmpSeedMethods2(ms: unknown, tps: unknown, acc: unknown): unk
 }
 
 /** Associated type declarations of a seeded meta2 trait. */
-export function xaTrmpSeedAssocs(as: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSeedAssocs(as: unknown, acc: unknown): unknown {
   if ((as === null)) {
     return reverse(acc);
   } else {
@@ -3369,7 +3488,8 @@ export function xaTrmpSeedAssocs(as: unknown, acc: unknown): unknown {
 }
 
 /** Internal pattern of one published pattern. */
-export function xaTrmpUnpubPat(p: unknown): unknown {
+// local
+function xaTrmpUnpubPat(p: unknown): unknown {
   if (stringp(p)) {
     return [sym("c"), stringToSymbol(p)];
   } else if (pairp(p)) {
@@ -3380,7 +3500,8 @@ export function xaTrmpUnpubPat(p: unknown): unknown {
 }
 
 /** Internal patterns of a published pattern list. */
-export function xaTrmpUnpubPats(ps: unknown, acc: unknown): unknown {
+// local
+function xaTrmpUnpubPats(ps: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
   } else {
@@ -3389,7 +3510,8 @@ export function xaTrmpUnpubPats(ps: unknown, acc: unknown): unknown {
 }
 
 /** Target type expression one published pattern stands for (display and component computation). */
-export function xaTrmpPatType(p: unknown): unknown {
+// local
+function xaTrmpPatType(p: unknown): unknown {
   if (stringp(p)) {
     return stringToSymbol(p);
   } else if (pairp(p)) {
@@ -3400,7 +3522,8 @@ export function xaTrmpPatType(p: unknown): unknown {
 }
 
 /** Display tuple of published patterns. */
-export function xaTrmpPatTypes(ps: unknown, acc: unknown): unknown {
+// local
+function xaTrmpPatTypes(ps: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
   } else {
@@ -3458,7 +3581,8 @@ export function xaTrmpSuperSpecNames(sp: unknown, acc: unknown): unknown {
 }
 
 /** Names of each applied header of a supertrait list. */
-export function xaTrmpSuperSpecList(es: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSuperSpecList(es: unknown, acc: unknown): unknown {
   if ((pairp(es) === null)) {
     return acc;
   } else if ((pairp(head(es)) && symbolp(head(head(es))) && (!(head(head(es)) === null)))) {
@@ -3481,7 +3605,8 @@ export function xaTrmpSeedNoteOld(f: unknown, trec: unknown, ctx: unknown): unkn
 }
 
 /** `((var trait-disp ...) ...)` declarations of a seeded parameterized impl. */
-export function xaTrmpSeedIvars(es: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSeedIvars(es: unknown, acc: unknown): unknown {
   if ((es === null)) {
     return reverse(acc);
   } else {
@@ -3490,7 +3615,8 @@ export function xaTrmpSeedIvars(es: unknown, acc: unknown): unknown {
 }
 
 /** `((assoc . type) ...)` bindings of a seeded impl. */
-export function xaTrmpSeedBinds(es: unknown, acc: unknown): unknown {
+// local
+function xaTrmpSeedBinds(es: unknown, acc: unknown): unknown {
   if ((es === null)) {
     return reverse(acc);
   } else {
@@ -3502,7 +3628,8 @@ export function xaTrmpSeedBinds(es: unknown, acc: unknown): unknown {
  * Fails when a call would instantiate a parameterized impl seeded from a sibling unit that published no template
  * (`__xa_pimpl_meta`) for it, with the sibling's refusal reason when it recorded one.
  */
-export function xaTrmpChkNotSeeded(rec: unknown, tdisp: unknown, tlow: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkNotSeeded(rec: unknown, tdisp: unknown, tlow: unknown, ctx: unknown): unknown {
   if ((nth(4n, rec) === null)) {
     const why = xaTrxuPimplRefusal(tlow, xaTrmpPatternsComp(nth(0n, rec), null), ctx);
     if (al_truthy(why)) {
@@ -3519,7 +3646,8 @@ export function xaTrmpChkNotSeeded(rec: unknown, tdisp: unknown, tlow: unknown, 
  * Cross-unit default rule: an impl of a seeded trait defines every defaulted method itself unless the trait's unit
  * published the default (`__xa_tdef_meta`, inherited through `xa-trxu-inherit-x`).
  */
-export function xaTrmpChkSeededDefaults(dl: unknown, seen: unknown, tdisp: unknown, tlow: unknown, ctx: unknown): unknown {
+// local
+function xaTrmpChkSeededDefaults(dl: unknown, seen: unknown, tdisp: unknown, tlow: unknown, ctx: unknown): unknown {
   if ((pairp(dl) === null)) {
     return true;
   } else if ((al_truthy(xaSbHasP(head(dl), seen)) ||

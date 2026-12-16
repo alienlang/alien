@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 242 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_cw_let_split/3, xa_air_l_cw_cond_default_p/3, xa_air_l_cwh_only_dm/3, xa_air_l_cw_fix_loop/6, xa_air_l_cwh_solve_fast/5, xa_air_l_rcc_filter_defs/3, xa_air_l_rcc_attach_direct/4, xa_air_l_dual_on_p/1, xa_air_w13b_mode_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_w13b_cw_wname/2, xa_air_w13b_cw_workers/7, xa_air_w13b_mark_worker_sig/2, xa_air_w13b_def_attrs/3, xa_air_w13b_cw_sigs/3, xa_air_w13b_n_nils/2, xa_air_w13b_cw_stub/1, xa_air_w13b_cw_rename_defs/3, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs_opts/3, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2, xa_air_l_dual_fp_cap/1, xa_air_l_dual_t1_cap/1, xa_air_l_cw_setq_map/3, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_l_dual_demote_t2_tails/3, xa_air_l_dual_demote_t2_loop/4, xa_air_l_dual_has_other_key_p/2, xa_air_l_dual_count_f64/2, xa_air_dual_b3_sinks/0, xa_air_dual_b3_sink_p/1, xa_air_dual_str_mem_p/2, xa_air_int_conv_atom_p/2, xa_air_int_conv_has_p/2, xa_air_int_a64_p/1, xa_air_int_win64_p/1, xa_air_int_has_simd_p/1, xa_air_int_gpr_arg_count/1, xa_air_int_fp_arg_count/1, xa_air_int_fp_v2_count/1, xa_air_int_arg_entries/6, xa_air_int_arg_entries_v2/9, xa_air_int_ret_entries_ex/7, xa_air_int_arg_layout/4, xa_air_int_arg_slot/2, xa_air_int_tier2_count/1, xa_air_int_tier2_bytes/1, xa_air_int_fp_arg_reg_p/2, xa_air_int_fp_ret_reg_p/2, xa_air_int_abi_attr/1, xa_air_int_call_raw_mv_p/1, xa_air_int_fn_raw_mv_p/1, xa_air_int_fn_v2_p/1, xa_air_int_call_layout/2, xa_air_int_param_types/2, xa_air_int_mfn_param_reps/3, xa_air_int_fn_conv/1, xa_air_int_fn_layout/2, xa_air_int_term_layout/4, xa_air_dual_desc_rows/4, xa_air_dual_fnv32/4, xa_air_dual_hex8/3, xa_air_dual_dropped_guards/1, xa_air_dual_attr_wsym/1, xa_air_dual_worker_sym/5, xa_air_dual_abi_desc_records/3, xa_air_dual_abi_desc/4, xa_air_w13b_mget/2, xa_air_w13b_fn_esc_attr_p/1, xa_air_w13b_dsts_match_p/2, xa_air_w13b_scan_mod/3, xa_air_w13b_param_only_unbox_p/5, xa_air_w13b_insts_only_unbox_p/5, xa_air_w13b_flat_ops_has_var_p/2, xa_air_w13b_ops_has_var_p/2, xa_air_w13b_param_f64_fact_p/1, xa_air_w13b_pick_f64_promos/7, xa_air_w13b_ret_counts/3, xa_air_w13b_ends_with_p/2, xa_air_w13b_worker_kind/1, xa_air_w13b_facts_fix_p/1, xa_air_w13b_i64_op_p/1, xa_air_w13b_proven_i64_set/1, xa_air_w13b_proven_i64_params/2, xa_air_w13b_proven_i64_blks/4, xa_air_w13b_proven_i64_insts/4, xa_air_w13b_ret_lanes_proven_p/2, xa_air_w13b_ret_blks_proven_p/5, xa_air_w13b_ret_ops_proven_p/3, xa_air_w13b_classify_fns/6, xa_air_w13b_rmv_fix/3, xa_air_w13b_rmv_pass/5, xa_air_w13b_rmv_check_edges/4, xa_air_w13b_rewrite_params/4, xa_air_w13b_subst_flat_ops/3, xa_air_w13b_subst_ops/3, xa_air_w13b_collect_unbox_sub/5, xa_air_w13b_collect_unbox_insts/5, xa_air_w13b_put_attr/4, xa_air_w13b_drop_attr/3, xa_air_w13b_drop_flag/3, xa_air_w13b_any_tagged_p/1, xa_air_w13b_add_flag/2, xa_air_w13b_verify_abi_mod/1, xa_air_w13b_verify_abi_fns/2, xa_air_w13b_verify_abi_blks/4, xa_air_w13b_verify_abi_insts/4, xa_air_w13b_reps_eq_p/2, xa_air_w13b_verify_abi_site/4, xa_air_w13b_fresh_unbox/2, xa_air_w13b_unbox_call_args/8, xa_air_w13b_rw_insts/10, xa_air_w13b_vec_to_list/4, xa_air_w13b_rw_blks/11, xa_air_w13b_build_abi_map/4, xa_air_w13b_rw_fns/5, xa_air_w13b_promote_mod/2, xa_air_vsum_var/1, xa_air_vsum_imm/1, xa_air_opt_licm_facts_at_pre_p/8, xa_air_vsum_bind_map/3, xa_air_opt_licm_vsum_fn/1, xa_air_opt_loop_hoisted_len_p/5, xa_air_r2u_preds/5, xa_air_r2u_bfs/6, xa_air_r2u_add_exits/8, xa_air_r2u_check_body/9, xa_air_r2u_has_ext_p/2, xa_air_r2u_no_esc_bargs/2, xa_air_r2u_no_esc_ops/2, xa_air_r2u_no_esc/5, xa_air_r2u_part_preds/6, xa_air_r2u_match_iv/10, xa_air_r2u_rounds/2, xa_air_h2l_maybe_error_str_term/5]).
+-export([xa_air_l_cw_let_split/3, xa_air_l_cw_cond_default_p/3, xa_air_l_cwh_only_dm/3, xa_air_l_cw_fix_loop/6, xa_air_l_cwh_solve_fast/5, xa_air_l_rcc_filter_defs/3, xa_air_l_rcc_attach_direct/4, xa_air_l_dual_on_p/1, xa_air_w13b_mode_on_p/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_w13b_def_attrs/3, xa_air_w13b_n_nils/2, xa_air_l_dual_finish/7, xa_air_l_dual_wrapper/2, xa_air_l_dual_bind_names/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_binder_name/1, xa_air_l_dual_fp_cap/1, xa_air_l_cw_setq_map/3, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_dual_b3_sinks/0, xa_air_dual_b3_sink_p/1, xa_air_dual_str_mem_p/2, xa_air_int_win64_p/1, xa_air_int_arg_layout/4, xa_air_int_arg_slot/2, xa_air_int_tier2_count/1, xa_air_int_tier2_bytes/1, xa_air_int_fp_arg_reg_p/2, xa_air_int_fp_ret_reg_p/2, xa_air_int_abi_attr/1, xa_air_int_call_raw_mv_p/1, xa_air_int_fn_raw_mv_p/1, xa_air_int_fn_v2_p/1, xa_air_int_call_layout/2, xa_air_int_param_types/2, xa_air_int_fn_conv/1, xa_air_int_fn_layout/2, xa_air_int_term_layout/4, xa_air_dual_abi_desc/4, xa_air_w13b_dsts_match_p/2, xa_air_w13b_scan_mod/3, xa_air_w13b_flat_ops_has_var_p/2, xa_air_w13b_ends_with_p/2, xa_air_w13b_verify_abi_mod/1, xa_air_w13b_vec_to_list/4, xa_air_w13b_promote_mod/2, xa_air_vsum_var/1, xa_air_vsum_imm/1, xa_air_opt_licm_facts_at_pre_p/8, xa_air_vsum_bind_map/3, xa_air_opt_licm_vsum_fn/1, xa_air_opt_loop_hoisted_len_p/5, xa_air_r2u_preds/5, xa_air_r2u_bfs/6, xa_air_r2u_add_exits/8, xa_air_r2u_check_body/9, xa_air_r2u_has_ext_p/2, xa_air_r2u_no_esc_bargs/2, xa_air_r2u_no_esc_ops/2, xa_air_r2u_no_esc/5, xa_air_r2u_part_preds/6, xa_air_r2u_match_iv/10, xa_air_r2u_rounds/2, xa_air_h2l_maybe_error_str_term/5]).
 
 %% Single-pass `let` binding splitter for `xa-air-l-cw-ev-form`: returns `(names . rhss)` or `'bad` on malformed binding.
 xa_air_l_cw_let_split(Bs, Nacc, Racc) ->
@@ -557,6 +557,7 @@ xa_air_w13b_mode_on_p(Cmod) ->
     end.
 
 %% Name of the raw worker of dual-entry function `nm`.
+% local
 xa_air_l_dual_wname(Nm) ->
     ("__air_lam_" ++ (Nm ++ "_f64")).
 
@@ -584,6 +585,7 @@ xa_air_l_dual_root(Fname, FnSigs) ->
 %% a worker name free both as a definition and as a parameter (the wrapper's call of the worker would reach the
 %% parameter), no local binding of an f64 builtin name (xa-air-l-dual-shadow-p), and not an -O2 inlinable struct field
 %% accessor (7c inlines those instead).
+% local
 xa_air_l_dual_cand_p(D, Locals, Exports, FnSigs, Cmod, Tfn) ->
     Nm = al_nth(0, D),
     Rg = al_nth(7, D),
@@ -632,6 +634,7 @@ xa_air_l_dual_cand_p(D, Locals, Exports, FnSigs, Cmod, Tfn) ->
 %% True when `d` binds the name of an f64 builtin the unboxed convention reads as an unboxed use
 %% (xa-air-l-rcc-f64-op-class) as a parameter, a `let`/`let*`/`bind`/`mv-let`/`lambda` binder or a `match` pattern
 %% variable: a call of that local would get a raw parameter re-boxed, a new object in place of the caller's.
+% local
 xa_air_l_dual_shadow_p(D) ->
     case xa_air_l_dual_binders_op_p(al_nth(9, D)) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -649,6 +652,7 @@ xa_air_l_dual_shadow_p(D) ->
     end.
 
 %% True when a symbol or string anywhere in the worklist `stk` (a `match` pattern, deep) names an f64 builtin.
+% local
 xa_air_l_dual_op_names_p(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -662,6 +666,7 @@ xa_air_l_dual_op_names_p(Stk) ->
     end.
 
 %% True when binder `b` (a string or symbol) names an f64 builtin the unboxed convention reads as an unboxed use.
+% local
 xa_air_l_dual_op_name_p(B) ->
     H = case is_list(B) of
         true -> xa_bi_name(B);
@@ -678,6 +683,7 @@ xa_air_l_dual_op_name_p(B) ->
             (H =:= "ffi-write-f32"))).
 
 %% True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p).
+% local
 xa_air_l_dual_shadow_scan(Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
@@ -711,6 +717,7 @@ xa_air_l_dual_shadow_scan(Stk) ->
     end.
 
 %% True when a binder list `bs` (names, `(name init)` or `((name type) init)` forms) names an f64 builtin.
+% local
 xa_air_l_dual_binders_op_p(Bs) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> xa_air_l_dual_op_name_p(Bs);
@@ -729,6 +736,7 @@ xa_air_l_dual_binders_op_p(Bs) ->
     end.
 
 %% True when the pattern of a `match` clause of `cls` holds an f64 builtin name (a pattern variable).
+% local
 xa_air_l_dual_patterns_op_p(Cls) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> nil;
@@ -739,6 +747,7 @@ xa_air_l_dual_patterns_op_p(Cls) ->
     end.
 
 %% True when a guard list holds an `f64` scalar guard.
+% local
 xa_air_l_dual_f64_p(Gs) ->
     case (not (is_list(Gs) andalso Gs =/= [])) of
         true -> nil;
@@ -749,6 +758,7 @@ xa_air_l_dual_f64_p(Gs) ->
     end.
 
 %% True when `names` is a list of exactly `n` strings.
+% local
 xa_air_l_dual_names_p(Names, N) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> (N =:= 0);
@@ -799,6 +809,7 @@ xa_air_l_dual_merge(Ks, Src, M) ->
     end.
 
 %% Set `acc` plus each key of `ks` that set `b` holds (`in-p` true) or lacks (`in-p` nil).
+% local
 xa_air_l_dual_filter(Ks, B, InP, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -816,6 +827,7 @@ xa_air_l_dual_filter(Ks, B, InP, Acc) ->
 
 %% Closed-world context `ctx` with escaped set (slot 3) `esc`, boxed-return set (slot 13) `noraw` and set (slot 14)
 %% `skip` of the functions only ever entered from outside (xa-air-l-rcc-tail-map).
+% local
 xa_air_l_dual_ctx(Ctx, Esc, Noraw, Skip) ->
     al_vec([
         al_at(Ctx, 0),
@@ -847,11 +859,13 @@ xa_air_l_dual_skip(Ctx) ->
     end.
 
 %% Closed-world W13-B worker name for non-escaped `def-` function `nm` (`_rmv`, `_rmv6` on Win64, or `_cwv2`).
+% local
 xa_air_w13b_cw_wname(Nm, Sfx) ->
     ("__air_lam_" ++ (Nm ++ Sfx)).
 
 %% Collect closed-world `def-` functions in `cands0` (not in `esc`, not in `duals`, free worker name) eligible for
 %% W13-B `raw-mv` (`2 <= retcnt <= 8`) or `raw-f64-v2` (`> 8` raw f64 params on non-Win64), returning `nm -> wname`.
+% local
 xa_air_w13b_cw_workers(Defs, Cands0, Esc, Duals, Fs, Win64P, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> Acc;
@@ -914,6 +928,7 @@ xa_air_w13b_cw_workers(Defs, Cands0, Esc, Duals, Fs, Win64P, Acc) ->
     end.
 
 %% Tag a worker function's `fn-sigs` entry with internal `'w13b-worker` marker and `kind` (never set on user fns).
+% local
 xa_air_w13b_mark_worker_sig(Sig, Kind) ->
     [
         al_nth(0, Sig),
@@ -938,6 +953,7 @@ xa_air_w13b_def_attrs(Fname, Fnsigs, Attrs) ->
     end.
 
 %% Redirect `fn-sigs` entries for closed-world `def-` workers `ks` (`nm -> wn`) via `'dual wn` (no boxed wrapper).
+% local
 xa_air_w13b_cw_sigs(Ks, Cwm, Fs) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Fs;
@@ -972,6 +988,7 @@ xa_air_w13b_n_nils(N, Acc) ->
 
 %% Tiny unreachable stub for a closed-world `def-` redirected to its worker `wn` (keeps `xfn_<fid>` defined for
 %% static `fnclos` entries without calling `wn`).
+% local
 xa_air_w13b_cw_stub(D) ->
     Rc = al_nth(2, D),
     Body = case (is_number(Rc) andalso (Rc >= 2)) of
@@ -984,6 +1001,7 @@ xa_air_w13b_cw_stub(D) ->
     ).
 
 %% Emit the unreachable stub + closed-world worker `wn` for every definition in `rdefs` whose name is in `cwm`.
+% local
 xa_air_w13b_cw_rename_defs(Rdefs, Cwm, Acc) ->
     case (Rdefs =:= nil orelse Rdefs =:= []) of
         true -> lists:reverse(Acc);
@@ -1084,6 +1102,7 @@ xa_air_l_dual_finish(Defs, Sqs, Sr, Dset, FnSigs, Cmod, Tfn) ->
     [Fs2, Defs2].
 
 %% Map of each string definition name of `defs` to the set of definitions its body tail-calls (xa-air-l-rcc-tails).
+% local
 xa_air_l_dual_tail_callees(Defs, FnSigs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> Acc;
@@ -1106,6 +1125,7 @@ xa_air_l_dual_tail_callees(Defs, FnSigs, Acc) ->
 
 %% Set `seen` plus the names of worklist `ks` and, transitively, the definitions they tail-call (`tm`,
 %% xa-air-l-dual-tail-callees).
+% local
 xa_air_l_dual_tail_reach(Ks, Tm, Seen) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Seen;
@@ -1124,6 +1144,7 @@ xa_air_l_dual_tail_reach(Ks, Tm, Seen) ->
     end.
 
 %% The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set.
+% local
 xa_air_l_dual_chosen(Ks, Fs, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -1140,6 +1161,7 @@ xa_air_l_dual_chosen(Ks, Fs, Acc) ->
 
 %% Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
 %% to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
+% local
 xa_air_l_dual_sigs_opts(Ks, Fs, W13bP) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Fs;
@@ -1167,6 +1189,7 @@ xa_air_l_dual_sigs_opts(Ks, Fs, W13bP) ->
 
 %% Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
 %% its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
+% local
 xa_air_l_dual_split(Defs, Rdefs, Duals, Cmod, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
@@ -1221,6 +1244,7 @@ xa_air_l_dual_wrapper(D, Cmod) ->
     ).
 
 %% Symbols of parameter names, in order.
+% local
 xa_air_l_dual_syms(Names, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> lists:reverse(Acc);
@@ -1229,6 +1253,7 @@ xa_air_l_dual_syms(Names, Acc) ->
 
 %% Set of the definitions of `defs` whose result may be an existing object (class not empty): the least fixpoint of the
 %% classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
+% local
 xa_air_l_dual_shared_set(Defs) ->
     Dn = xa_air_l_dual_def_set(Defs, #{}),
     Lk = xa_air_l_dual_leak_map(Defs, Dn, #{}),
@@ -1237,11 +1262,13 @@ xa_air_l_dual_shared_set(Defs) ->
 
 %% The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
 %% every definition whose name occurs in their bodies.
+% local
 xa_air_l_dual_relevant(Defs, Ks) ->
     Dm = xa_air_l_dual_body_map(Defs, #{}),
     xa_air_l_dual_keep_defs(Defs, xa_air_l_dual_reach(Ks, Dm, #{}), nil).
 
 %% Map of each string definition name of `defs` to the list of its bodies (a name may be defined twice).
+% local
 xa_air_l_dual_body_map(Defs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> Acc;
@@ -1259,6 +1286,7 @@ xa_air_l_dual_body_map(Defs, Acc) ->
     end.
 
 %% Set `seen` plus the names of worklist `ks` and, transitively, every definition name of `dm` in their bodies.
+% local
 xa_air_l_dual_reach(Ks, Dm, Seen) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Seen;
@@ -1273,6 +1301,7 @@ xa_air_l_dual_reach(Ks, Dm, Seen) ->
     end.
 
 %% Worklist `ks` plus each definition name of `dm` not yet `seen` that occurs anywhere in the forms of worklist `stk`.
+% local
 xa_air_l_dual_names_in(Stk, Dm, Seen, Ks) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Ks;
@@ -1295,6 +1324,7 @@ xa_air_l_dual_names_in(Stk, Dm, Seen, Ks) ->
     end.
 
 %% The definitions of `defs` named in set `keep`, in order.
+% local
 xa_air_l_dual_keep_defs(Defs, Keep, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
@@ -1305,6 +1335,7 @@ xa_air_l_dual_keep_defs(Defs, Keep, Acc) ->
     end.
 
 %% Set of the string names of `defs`.
+% local
 xa_air_l_dual_def_set(Defs, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> Acc;
@@ -1316,6 +1347,7 @@ xa_air_l_dual_def_set(Defs, Acc) ->
 
 %% Iterate xa-air-l-dual-class-round over `defs` (names `dn`, leaky parameters `lk`) until no class `cls` (name ->
 %% non-empty index list or `'all`) grows.
+% local
 xa_air_l_dual_class_fix(Defs, Dn, Lk, Cls, Fuel) ->
     R = xa_air_l_dual_class_round(Defs, Dn, Lk, Cls, nil),
     case al_null(al_cdr(R)) of
@@ -1327,6 +1359,7 @@ xa_air_l_dual_class_fix(Defs, Dn, Lk, Cls, Fuel) ->
     end.
 
 %% Map of every name of `ks` to `'all`.
+% local
 xa_air_l_dual_all_map(Ks, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -1335,6 +1368,7 @@ xa_air_l_dual_all_map(Ks, Acc) ->
 
 %% One round: reclass each definition of `defs` from the classes `cls` (`'all` for one that binds an f64 builtin name,
 %% which the use counts of xa-air-l-dual-clear-p would misread). Returns `(cls . changed)`.
+% local
 xa_air_l_dual_class_round(Defs, Dn, Lk, Cls, Changed) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> al_cons(Cls, Changed);
@@ -1369,6 +1403,7 @@ xa_air_l_dual_class_round(Defs, Dn, Lk, Cls, Changed) ->
     end.
 
 %% Class `c`, or `'all` when it may hand back a parameter of `leaky` (indices, xa-air-l-dual-leak-map).
+% local
 xa_air_l_dual_unleaked(C, Leaky) ->
     case ((is_list(C) andalso C =/= []) andalso al_truthy(xa_air_l_dual_any_ix_p(C, Leaky))) of
         true -> all;
@@ -1376,6 +1411,7 @@ xa_air_l_dual_unleaked(C, Leaky) ->
     end.
 
 %% True when an index of list `xs` is in list `ys`.
+% local
 xa_air_l_dual_any_ix_p(Xs, Ys) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -1387,6 +1423,7 @@ xa_air_l_dual_any_ix_p(Xs, Ys) ->
 
 %% Map of each string definition name of `defs` to the indices of the parameters its body may keep or pass on (a use
 %% that is neither a tail result, an unboxed f64 operand nor an argument of a tail call of a definition of `dn`).
+% local
 xa_air_l_dual_leak_map(Defs, Dn, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> Acc;
@@ -1418,6 +1455,7 @@ xa_air_l_dual_leak_map(Defs, Dn, Acc) ->
     end.
 
 %% Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
+% local
 xa_air_l_dual_leaky(Names, Body, Dn, I, Acc) ->
     case (not (is_list(Names) andalso Names =/= [])) of
         true -> Acc;
@@ -1438,6 +1476,7 @@ xa_air_l_dual_leaky(Names, Body, Dn, I, Acc) ->
 %% Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
 %% that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
 %% the argument back only as its callee's class says.
+% local
 xa_air_l_dual_tailargs(Stk, N, Dn, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -1524,6 +1563,7 @@ xa_air_l_dual_tailargs(Stk, N, Dn, Acc) ->
     end.
 
 %% Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none).
+% local
 xa_air_l_dual_body_lasts(Cls, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -1534,6 +1574,7 @@ xa_air_l_dual_body_lasts(Cls, Stk) ->
     end.
 
 %% Worklist `((form . bound))` of definition `d`: its last body form, with each parameter bound to `(index . guard)`.
+% local
 xa_air_l_dual_tail_items(D) ->
     case al_pairp(al_nth(4, D)) of
         true ->
@@ -1549,6 +1590,7 @@ xa_air_l_dual_tail_items(D) ->
     end.
 
 %% Map `acc` plus each parameter name of `names` (from index `i`) bound to `(i . guard)` (guard `t` when it has none).
+% local
 xa_air_l_dual_param_guards(Names, Gs, I, Acc) ->
     case (not (is_list(Names) andalso Names =/= [])) of
         true -> Acc;
@@ -1583,6 +1625,7 @@ xa_air_l_dual_bind_names(Xs, Acc) ->
     end.
 
 %% Map `acc` plus the name binder `b` introduces.
+% local
 xa_air_l_dual_bind_one(B, Acc) ->
     case is_list(B) of
         true -> xa_sb_put(B, true, Acc);
@@ -1599,6 +1642,7 @@ xa_air_l_dual_bind_one(B, Acc) ->
 %% `'all`), given the definition names `dn` and the classes `cls`; `bound` maps the names in scope (a parameter to
 %% `(index . guard)`, a clear `let` local to `('let init . bound)` (xa-air-l-dual-let-binds), any other binder to `t`),
 %% which also shadow call heads.
+% local
 xa_air_l_dual_class_p(Stk, Dn, Cls, Acc) ->
     case ((Stk =:= nil orelse Stk =:= []) orelse (Acc =:= all)) of
         true -> Acc;
@@ -1661,6 +1705,7 @@ xa_air_l_dual_class_p(Stk, Dn, Cls, Acc) ->
     end.
 
 %% Index list `acc` with `i` added.
+% local
 xa_air_l_dual_add_ix(I, Acc) ->
     case al_truthy(xa_air_l_dual_has_ix_p(I, Acc)) of
         true -> Acc;
@@ -1678,6 +1723,7 @@ xa_air_l_dual_has_ix_p(I, Xs) ->
     end.
 
 %% Worklist `stk` plus an item for each argument of `args` at an index of `ix` (a callee may hand those back).
+% local
 xa_air_l_dual_arg_items(Ix, Args, Bd, Stk) ->
     case (Ix =:= nil orelse Ix =:= []) of
         true -> Stk;
@@ -1691,6 +1737,7 @@ xa_air_l_dual_arg_items(Ix, Args, Bd, Stk) ->
     end.
 
 %% True for a builtin whose every result is a newly boxed float, or that never returns (`error`).
+% local
 xa_air_l_dual_fresh_op_p(Bn) ->
     (is_list(Bn) andalso
         ((Bn =:= "f64+") orelse
@@ -1720,6 +1767,7 @@ xa_air_l_dual_fresh_op_p(Bn) ->
 
 %% True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
 %% parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).
+% local
 xa_air_l_dual_int_p(X, Bd, Dn) ->
     case is_number(X) of
         true -> true;
@@ -1751,6 +1799,7 @@ xa_air_l_dual_int_p(X, Bd, Dn) ->
 
 %% Worklist items for the values form `e` (builtin head name `bn`, bound names `bd`, definition names `dn`) may return,
 %% or `'bad` for a form this walk does not follow.
+% local
 xa_air_l_dual_tails(E, Bn, Bd, Dn) ->
     case (Bn =:= "if") of
         true -> case (xa_list_len(E) =:= 4) of
@@ -1821,6 +1870,7 @@ xa_air_l_dual_tails(E, Bn, Bd, Dn) ->
     end.
 
 %% Items for the last forms of `cond` (`test-p`: a clause without a body yields its test) or `case` clauses `cls`.
+% local
 xa_air_l_dual_clause_tails(Cls, Bd, TestP, Acc) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> Acc;
@@ -1837,6 +1887,7 @@ xa_air_l_dual_clause_tails(Cls, Bd, TestP, Acc) ->
     end.
 
 %% One item for the last form of body `forms`, or `'bad` when it is empty.
+% local
 xa_air_l_dual_last(Forms, Bd) ->
     case (is_list(Forms) andalso Forms =/= []) of
         true -> [al_cons(al_car(lists:reverse(Forms)), Bd)];
@@ -1846,6 +1897,7 @@ xa_air_l_dual_last(Forms, Bd) ->
 %% Bound map for the body `body` of a `let` (or, with `star`, a `let*`) with binders `bs`, extending `bd` (`bd0` is the
 %% map outside the form): a binder clear in its scope (xa-air-l-dual-clear-p) maps to `('let init . bound)`, so a
 %% result through it is its initial form's, any other to `t`.
+% local
 xa_air_l_dual_let_binds(Bs, Body, Star, Bd0, Bd, Dn) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> Bd;
@@ -1893,10 +1945,12 @@ xa_air_l_dual_binder_name(B) ->
 %% True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
 %% tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
 %% other use, a rebinding included, counts against it.
+% local
 xa_air_l_dual_clear_p(N, Scope, Body, Dn) ->
     (xa_air_l_dual_occ(Scope, N, 0) =:= al_wrap((xa_air_l_dual_safe(Scope, N, Dn, 0) + xa_air_l_dual_tailc(xa_air_l_dual_push_last(Body, nil), N, 0)))).
 
 %% Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
+% local
 xa_air_l_dual_occ(Stk, N, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -1911,6 +1965,7 @@ xa_air_l_dual_occ(Stk, N, Acc) ->
 
 %% Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
 %% unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
+% local
 xa_air_l_dual_safe(Stk, N, Dn, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -1932,6 +1987,7 @@ xa_air_l_dual_safe(Stk, N, Dn, Acc) ->
     end.
 
 %% Elements of `xs` that are the symbol named `n`, onto `acc`.
+% local
 xa_air_l_dual_occ_args(Xs, N, Acc) ->
     case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> Acc;
@@ -1947,11 +2003,13 @@ xa_air_l_dual_occ_args(Xs, N, Acc) ->
     end.
 
 %% True when `x` is the symbol named `n`.
+% local
 xa_air_l_dual_sym_is_p(X, N) ->
     (is_atom(X) andalso (not (X =:= nil orelse X =:= [])) andalso (al_str(X) =:= N)).
 
 %% Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
 %% xa-air-l-dual-tails).
+% local
 xa_air_l_dual_tailc(Stk, N, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
@@ -2044,6 +2102,7 @@ xa_air_l_dual_tailc(Stk, N, Acc) ->
     end.
 
 %% Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body).
+% local
 xa_air_l_dual_clause_lasts(Cls, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
@@ -2054,6 +2113,7 @@ xa_air_l_dual_clause_lasts(Cls, Stk) ->
     end.
 
 %% Worklist `stk` plus the last form of `forms`.
+% local
 xa_air_l_dual_push_last(Forms, Stk) ->
     case (is_list(Forms) andalso Forms =/= []) of
         true -> al_cons(al_car(lists:reverse(Forms)), Stk);
@@ -2071,6 +2131,7 @@ xa_air_l_dual_fp_cap(Cmod) ->
     end.
 
 %% Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV.
+% local
 xa_air_l_dual_t1_cap(Cmod) ->
     Td = xa_cmod_target_desc(Cmod),
     case al_truthy(xa_tgt_win64_abi_p(Td)) of
@@ -2155,6 +2216,7 @@ xa_air_l_rcc_push_last(Body, Stk) ->
     end.
 
 %% Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`.
+% local
 xa_air_l_dual_demote_t2_tails(Defs, Fs, T1Cap) ->
     Cands = xa_air_l_dual_t2_cands(Defs, Fs, T1Cap, #{}),
     case (al_len(Cands) =:= 0) of
@@ -2166,6 +2228,7 @@ xa_air_l_dual_demote_t2_tails(Defs, Fs, T1Cap) ->
     end.
 
 %% Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`.
+% local
 xa_air_l_dual_demote_t2_loop(Ks, Tmap, T1Cap, Fs) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Fs;
@@ -2195,6 +2258,7 @@ xa_air_l_dual_demote_t2_loop(Ks, Tmap, T1Cap, Fs) ->
     end.
 
 %% True when list `ks` contains a name other than `self`.
+% local
 xa_air_l_dual_has_other_key_p(Ks, Self) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> nil;
@@ -2205,6 +2269,7 @@ xa_air_l_dual_has_other_key_p(Ks, Self) ->
     end.
 
 %% Count `"f64"` entries in representation list `ptys`.
+% local
 xa_air_l_dual_count_f64(Ptys, Acc) ->
     case (Ptys =:= nil orelse Ptys =:= []) of
         true -> Acc;
@@ -2245,6 +2310,7 @@ xa_air_dual_str_mem_p(S, Xs) ->
     end.
 
 %% True when single convention atom `x` (symbol or string) equals `tag`.
+% local
 xa_air_int_conv_atom_p(X, Tag) ->
     case is_atom(X) of
         true -> (al_str(X) =:= Tag);
@@ -2255,6 +2321,7 @@ xa_air_int_conv_atom_p(X, Tag) ->
     end.
 
 %% True when convention descriptor `conv` (symbol, string, or list of them) includes `tag`.
+% local
 xa_air_int_conv_has_p(Conv, Tag) ->
     case (Conv =:= nil orelse Conv =:= []) of
         true -> nil;
@@ -2268,6 +2335,7 @@ xa_air_int_conv_has_p(Conv, Tag) ->
     end.
 
 %% True when RA target `target` is AArch64.
+% local
 xa_air_int_a64_p(Target) ->
     ((is_tuple(Target) andalso element(1, Target) =:= al_vec) andalso
         (xa_air_ra_tgt_name(Target) =:= "aarch64")).
@@ -2279,6 +2347,7 @@ xa_air_int_win64_p(Target) ->
         (xa_list_len(xa_air_ra_tgt_fp(Target)) =< 6)).
 
 %% True when any representation in `reps` is SIMD (disqualifies scalar `raw-f64-v2` layout).
+% local
 xa_air_int_has_simd_p(Reps) ->
     case (Reps =:= nil orelse Reps =:= []) of
         true -> nil;
@@ -2289,6 +2358,7 @@ xa_air_int_has_simd_p(Reps) ->
     end.
 
 %% GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
+% local
 xa_air_int_gpr_arg_count(Target) ->
     case al_truthy(xa_air_int_a64_p(Target)) of
         true -> 8;
@@ -2297,6 +2367,7 @@ xa_air_int_gpr_arg_count(Target) ->
 
 %% FP argument registers the legacy conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
 %% all of them when it has fewer (6 on Win64).
+% local
 xa_air_int_fp_arg_count(Target) ->
     N = xa_list_len(xa_air_ra_tgt_fp(Target)),
     case (N < 8) of
@@ -2306,6 +2377,7 @@ xa_air_int_fp_arg_count(Target) ->
 
 %% FP argument register count under `raw-f64-v2`: 16 on AArch64 (`d0..d7, d16..d23`), 15 on x86-64 SysV
 %% (`xmm0..xmm14`), 6 on Win64.
+% local
 xa_air_int_fp_v2_count(Target) ->
     case al_truthy(xa_air_int_win64_p(Target)) of
         true -> 6;
@@ -2320,6 +2392,7 @@ xa_air_int_fp_v2_count(Target) ->
     end.
 
 %% Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps` under legacy conventions.
+% local
 xa_air_int_arg_entries(Reps, Target, Gidx, Fidx, Eidx, Acc) ->
     case (Reps =:= nil orelse Reps =:= []) of
         true -> Acc;
@@ -2370,6 +2443,7 @@ xa_air_int_arg_entries(Reps, Target, Gidx, Fidx, Eidx, Acc) ->
     end.
 
 %% Argument entries under `raw-f64-v2`: Tier-1 FP regs up to `fcap`, Tier-2 `(tier2 J)` for `fcap..31`, `(boxed)` >= 32.
+% local
 xa_air_int_arg_entries_v2(Reps, Target, Fcap, Gcap, Gidx, Fidx, T2idx, Eidx, Acc) ->
     case (Reps =:= nil orelse Reps =:= []) of
         true -> al_cons(Acc, T2idx);
@@ -2442,6 +2516,7 @@ xa_air_int_arg_entries_v2(Reps, Target, Fcap, Gcap, Gidx, Fidx, T2idx, Eidx, Acc
     end.
 
 %% Result entries `(gpr R)`, `(fp REG)`, `(mv-root K)` or overflow markers of ordered result reps `reps`.
+% local
 xa_air_int_ret_entries_ex(Reps, Target, RawMvP, FretCap, Gidx, Fidx, Acc) ->
     case (Reps =:= nil orelse Reps =:= []) of
         true -> Acc;
@@ -2653,6 +2728,7 @@ xa_air_int_param_types(Params, Acc) ->
     end.
 
 %% Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
+% local
 xa_air_int_mfn_param_reps(Vregs, Params, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> Acc;
@@ -2727,6 +2803,7 @@ xa_air_int_term_layout(Tm, TmOp, FnLay, Target) ->
     end.
 
 %% Format ordered `(POS REP CLASS LOC)` rows for parameter or result vector `svec` and rep list `reps`.
+% local
 xa_air_dual_desc_rows(Reps, Svec, Pos, Acc) ->
     case ((Reps =:= nil orelse Reps =:= []) orelse (Pos >= al_len(Svec))) of
         true -> lists:reverse(Acc);
@@ -2749,6 +2826,7 @@ xa_air_dual_desc_rows(Reps, Svec, Pos, Acc) ->
     end.
 
 %% Stage-0 32-bit FNV-1a hash of string `s` starting from seed `h` (used for deterministic 16-hex worker-sym aliases).
+% local
 xa_air_dual_fnv32(S, I, N, H) ->
     case (I >= N) of
         true -> H;
@@ -2756,6 +2834,7 @@ xa_air_dual_fnv32(S, I, N, H) ->
     end.
 
 %% Format unsigned 32-bit integer `v` as 8 lowercase hex characters.
+% local
 xa_air_dual_hex8(V, I, Acc) ->
     case (I >= 8) of
         true -> Acc;
@@ -2766,6 +2845,7 @@ xa_air_dual_hex8(V, I, Acc) ->
     end.
 
 %% Extract `(dropped-guards ...)` list recorded by `xa-air-l-worker-drop-guards` on `attrs`, or nil if none.
+% local
 xa_air_dual_dropped_guards(Attrs) ->
     case (not (is_list(Attrs) andalso Attrs =/= [])) of
         true -> nil;
@@ -2776,6 +2856,7 @@ xa_air_dual_dropped_guards(Attrs) ->
     end.
 
 %% Extract explicit `(worker-sym "...")` attribute from `attrs`, or nil.
+% local
 xa_air_dual_attr_wsym(Attrs) ->
     case (not (is_list(Attrs) andalso Attrs =/= [])) of
         true -> nil;
@@ -2790,6 +2871,7 @@ xa_air_dual_attr_wsym(Attrs) ->
 
 %% Derive hidden global worker alias `__air_w_<h16>_<name>` from worker function `fn`, target `tgt`, reps and dropped
 %% guard set (uses explicit `(worker-sym ...)` attr when already attached).
+% local
 xa_air_dual_worker_sym(Fn, Target, Preps, Rreps, Dropped) ->
     Ex = xa_air_dual_attr_wsym(xa_air_fn_attrs(Fn)),
     case is_list(Ex) of
@@ -2816,6 +2898,7 @@ xa_air_dual_worker_sym(Fn, Target, Preps, Rreps, Dropped) ->
 
 %% Build exact Section 7.4 emitter-produced `(abi-desc "<worker-sym>" (params (POS REP CLASS LOC) ...) (rets ...)
 %% (dropped-guards (I FACT) ...))` records for finalized internal `"closed-world"` workers of verified `lmod`.
+% local
 xa_air_dual_abi_desc_records(Fns, Target, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
@@ -2881,6 +2964,7 @@ xa_air_dual_abi_desc(Cmod, Lmod, Xao7P, Obj) ->
     end.
 
 %% Safe map lookup returning nil when key `k` is absent from map `m`.
+% local
 xa_air_w13b_mget(M, K) ->
     case ((not (M =:= nil orelse M =:= [])) andalso maps:is_key(K, M)) of
         true -> maps:get(K, M, nil);
@@ -2888,6 +2972,7 @@ xa_air_w13b_mget(M, K) ->
     end.
 
 %% True when function `fn` has an attribute that disqualifies closed-world `raw-mv` / `raw-f64-v2` promotion.
+% local
 xa_air_w13b_fn_esc_attr_p(Fn) ->
     Attrs = xa_air_fn_attrs(Fn),
     case xa_air_v_has_attr_p(Attrs, "entry") of
@@ -3191,6 +3276,7 @@ xa_air_w13b_scan_mod(Funcs, Fm, St) ->
     xa_air_w13b_scan_u(Funcs, nil, 0, 0, nil, 0, 0, "", Fm, Esc, Nst, Ted, Bad).
 
 %% True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use).
+% local
 xa_air_w13b_param_only_unbox_p(Blks, B, Nb, Pname, Seen) ->
     case (B >= Nb) of
         true -> Seen;
@@ -3208,6 +3294,7 @@ xa_air_w13b_param_only_unbox_p(Blks, B, Nb, Pname, Seen) ->
     end.
 
 %% Helper for xa-air-w13b-param-only-unbox-p over one block's instructions; returns `'bad`, `t`, or `nil`.
+% local
 xa_air_w13b_insts_only_unbox_p(Insts, I, N, Pname, Seen) ->
     case (I >= N) of
         true -> Seen;
@@ -3238,6 +3325,7 @@ xa_air_w13b_flat_ops_has_var_p(Ops, Vname) ->
     end.
 
 %% True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`.
+% local
 xa_air_w13b_ops_has_var_p(Ops, Vname) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> nil;
@@ -3260,12 +3348,14 @@ xa_air_w13b_ops_has_var_p(Ops, Vname) ->
     end.
 
 %% True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively).
+% local
 xa_air_w13b_param_f64_fact_p(P) ->
     Kf = xa_air_v_get_fact(xa_air_v_param_facts(P), "kind"),
     ((is_list(Kf) andalso Kf =/= []) andalso (al_str(al_cdr(Kf)) =:= "f64")).
 
 %% Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
 %% `(idx-map . total-f64)` where `idx-map` maps promoted param index -> param name.
+% local
 xa_air_w13b_pick_f64_promos(Params, Idx, Blks, Nb, Budget, Acc, Cnt) ->
     case ((Params =:= nil orelse Params =:= []) orelse (Budget =< 0)) of
         true -> al_cons(Acc, Cnt);
@@ -3291,6 +3381,7 @@ xa_air_w13b_pick_f64_promos(Params, Idx, Blks, Nb, Budget, Acc, Cnt) ->
     end.
 
 %% Count GPR (`val`/`i64`) and FP (`f64`) return lanes of `rreps`, returning `(ok ng nf)`.
+% local
 xa_air_w13b_ret_counts(Rreps, Ng, Nf) ->
     case (Rreps =:= nil orelse Rreps =:= []) of
         true -> [true, Ng, Nf];
@@ -3319,6 +3410,7 @@ xa_air_w13b_ends_with_p(Nm, Sfx) ->
 
 %% Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
 %% `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
+% local
 xa_air_w13b_worker_kind(Fn) ->
     Attrs = xa_air_fn_attrs(Fn),
     Ioa = xa_air_v_get_attr(Attrs, "ipa-owner"),
@@ -3354,6 +3446,7 @@ xa_air_w13b_worker_kind(Fn) ->
     end.
 
 %% True when fact list `facts` contains a `(fix)` or fixnum-range `(range lo hi)` proof.
+% local
 xa_air_w13b_facts_fix_p(Facts) ->
     case (not (is_list(Facts) andalso Facts =/= [])) of
         true -> nil;
@@ -3372,6 +3465,7 @@ xa_air_w13b_facts_fix_p(Facts) ->
     end.
 
 %% True when AIR op `op` produces a proven fixed-width `i64` representation.
+% local
 xa_air_w13b_i64_op_p(Op) ->
     case case (al_len(Op) >= 2) of true -> string_eq_at(Op, 0, "l."); false -> nil end of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -3380,12 +3474,14 @@ xa_air_w13b_i64_op_p(Op) ->
     end.
 
 %% Collect proven `i64` SSA variable names across function `fn` (typed `i64` params, `fix`/`range` facts, or `l.*` ops).
+% local
 xa_air_w13b_proven_i64_set(Fn) ->
     M0 = xa_air_w13b_proven_i64_params(xa_air_fn_params(Fn), #{}),
     Blks = xa_air_fn_blocks(Fn),
     xa_air_w13b_proven_i64_blks(Blks, 0, al_len(Blks), M0).
 
 %% Seed proven `i64` set from typed `i64` function parameters.
+% local
 xa_air_w13b_proven_i64_params(Ps, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
@@ -3402,6 +3498,7 @@ xa_air_w13b_proven_i64_params(Ps, Acc) ->
     end.
 
 %% Scan blocks of `fn` to record proven `i64` SSA defs.
+% local
 xa_air_w13b_proven_i64_blks(Blks, B, Nb, Acc) ->
     case (B >= Nb) of
         true -> Acc;
@@ -3418,6 +3515,7 @@ xa_air_w13b_proven_i64_blks(Blks, B, Nb, Acc) ->
     end.
 
 %% Scan one block's instructions for proven `i64` defs (`fix`/`range` fact or fixed-width `l.*` op).
+% local
 xa_air_w13b_proven_i64_insts(Insts, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -3444,12 +3542,14 @@ xa_air_w13b_proven_i64_insts(Insts, I, N, Acc) ->
     end.
 
 %% True when every `ret` in `fn` has proven representations for all `"i64"` lanes (Section 6.1).
+% local
 xa_air_w13b_ret_lanes_proven_p(Fn, Rreps) ->
     Pi64 = xa_air_w13b_proven_i64_set(Fn),
     Blks = xa_air_fn_blocks(Fn),
     xa_air_w13b_ret_blks_proven_p(Blks, 0, al_len(Blks), Rreps, Pi64).
 
 %% Check every `ret` terminator in `blks` against `rreps` and proven-`i64` set `pi64`.
+% local
 xa_air_w13b_ret_blks_proven_p(Blks, B, Nb, Rreps, Pi64) ->
     case (B >= Nb) of
         true -> true;
@@ -3464,6 +3564,7 @@ xa_air_w13b_ret_blks_proven_p(Blks, B, Nb, Rreps, Pi64) ->
     end.
 
 %% Check that each `"i64"` operand in `ops` is an integer immediate or in `pi64`.
+% local
 xa_air_w13b_ret_ops_proven_p(Ops, Rreps, Pi64) ->
     case ((Ops =:= nil orelse Ops =:= []) andalso (Rreps =:= nil orelse Rreps =:= [])) of
         true -> true;
@@ -3485,6 +3586,7 @@ xa_air_w13b_ret_ops_proven_p(Ops, Rreps, Pi64) ->
 %% Strictly enforces Section 6.1: only closed-world `def-` workers (`_rmv`, `_rmv6`, `_cwv2`) and dual-entry `_f64`
 %% workers (for `raw-f64-v2` only) are eligible; `closed` is required for `nf64 > 8`; `i64` lanes require proof;
 %% `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
+% local
 xa_air_w13b_classify_fns(Funcs, Esc, Nstail, BadMv, V2m, Rmvm) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> al_cons(V2m, Rmvm);
@@ -3572,6 +3674,7 @@ xa_air_w13b_classify_fns(Funcs, Esc, Nstail, BadMv, V2m, Rmvm) ->
 
 %% Greatest fixpoint for `raw-mv` tail-edge consistency: demote any function whose tail callee or tail caller is not
 %% `raw-mv` with the exact same return rep vector.
+% local
 xa_air_w13b_rmv_fix(Rmvm, Tedges, Fuel) ->
     case ((Fuel =< 0) orelse (al_len(Rmvm) =:= 0)) of
         true -> Rmvm;
@@ -3584,6 +3687,7 @@ xa_air_w13b_rmv_fix(Rmvm, Tedges, Fuel) ->
     end.
 
 %% One pass of xa-air-w13b-rmv-fix over tail-edge callers `ks`.
+% local
 xa_air_w13b_rmv_pass(Ks, Rmv0, Tedges, Rmvm, Chg) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> al_cons(Rmvm, Chg);
@@ -3595,6 +3699,7 @@ xa_air_w13b_rmv_pass(Ks, Rmv0, Tedges, Rmvm, Chg) ->
     end.
 
 %% Check all tailcall callees of `caller` against `rmvm`, demoting mismatched caller or callee.
+% local
 xa_air_w13b_rmv_check_edges(Caller, Callees, Rmvm, Chg) ->
     case (Callees =:= nil orelse Callees =:= []) of
         true -> al_cons(Rmvm, Chg);
@@ -3629,6 +3734,7 @@ xa_air_w13b_rmv_check_edges(Caller, Callees, Rmvm, Chg) ->
     end.
 
 %% Replace promoted `"val"` param types with `"f64"` in param list `params` according to index map `pm`.
+% local
 xa_air_w13b_rewrite_params(Params, Idx, Pm, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> lists:reverse(Acc);
@@ -3646,6 +3752,7 @@ xa_air_w13b_rewrite_params(Params, Idx, Pm, Acc) ->
     end.
 
 %% Substitute SSA var names in a flat operand list `ops` using string map `sub`.
+% local
 xa_air_w13b_subst_flat_ops(Ops, Sub, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
@@ -3662,6 +3769,7 @@ xa_air_w13b_subst_flat_ops(Ops, Sub, Acc) ->
     end.
 
 %% Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`.
+% local
 xa_air_w13b_subst_ops(Ops, Sub, Acc) ->
     case (Ops =:= nil orelse Ops =:= []) of
         true -> lists:reverse(Acc);
@@ -3698,6 +3806,7 @@ xa_air_w13b_subst_ops(Ops, Sub, Acc) ->
     end.
 
 %% Collect `unbox-dst -> param-name` substitution map for promoted parameters in `blks`.
+% local
 xa_air_w13b_collect_unbox_sub(Blks, B, Nb, Pset, Sub) ->
     case (B >= Nb) of
         true -> Sub;
@@ -3713,6 +3822,7 @@ xa_air_w13b_collect_unbox_sub(Blks, B, Nb, Pset, Sub) ->
     end.
 
 %% Helper for xa-air-w13b-collect-unbox-sub over one block's instructions.
+% local
 xa_air_w13b_collect_unbox_insts(Insts, I, N, Pset, Sub) ->
     case (I >= N) of
         true -> Sub;
@@ -3739,6 +3849,7 @@ xa_air_w13b_collect_unbox_insts(Insts, I, N, Pset, Sub) ->
     end.
 
 %% Update or add an attribute `(k v)` in attribute list `attrs`.
+% local
 xa_air_w13b_put_attr(Attrs, K, V, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> lists:reverse(al_cons([K, V], Acc));
@@ -3749,6 +3860,7 @@ xa_air_w13b_put_attr(Attrs, K, V, Acc) ->
     end.
 
 %% Drop any attribute `(k ...)` from attribute list `attrs`.
+% local
 xa_air_w13b_drop_attr(Attrs, K, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> lists:reverse(Acc);
@@ -3759,6 +3871,7 @@ xa_air_w13b_drop_attr(Attrs, K, Acc) ->
     end.
 
 %% Drop bare symbol/string flag `flag` from function attributes `attrs`.
+% local
 xa_air_w13b_drop_flag(Attrs, Flag, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> lists:reverse(Acc);
@@ -3769,6 +3882,7 @@ xa_air_w13b_drop_flag(Attrs, Flag, Acc) ->
     end.
 
 %% True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags).
+% local
 xa_air_w13b_any_tagged_p(Funcs) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> nil;
@@ -3786,6 +3900,7 @@ xa_air_w13b_any_tagged_p(Funcs) ->
     end.
 
 %% Add bare symbol/string flag `flag` to function attributes `attrs` if not already present.
+% local
 xa_air_w13b_add_flag(Attrs, Flag) ->
     case al_truthy(xa_air_v_has_attr_p(Attrs, Flag)) of
         true -> Attrs;
@@ -3803,6 +3918,7 @@ xa_air_w13b_verify_abi_mod(Lmod) ->
     end.
 
 %% Check every function in `fns` for call-vs-callee `(attr abi ...)` agreement against `fm`.
+% local
 xa_air_w13b_verify_abi_fns(Fns, Fm) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> nil;
@@ -3824,6 +3940,7 @@ xa_air_w13b_verify_abi_fns(Fns, Fm) ->
     end.
 
 %% Check all blocks of one function for `(attr abi ...)` agreement.
+% local
 xa_air_w13b_verify_abi_blks(Blks, B, Nb, Fm) ->
     case (B >= Nb) of
         true -> nil;
@@ -3858,6 +3975,7 @@ xa_air_w13b_verify_abi_blks(Blks, B, Nb, Fm) ->
     end.
 
 %% Check all instructions of one block for `(attr abi ...)` agreement.
+% local
 xa_air_w13b_verify_abi_insts(Insts, I, N, Fm) ->
     case (I >= N) of
         true -> nil;
@@ -3875,6 +3993,7 @@ xa_air_w13b_verify_abi_insts(Insts, I, N, Fm) ->
     end.
 
 %% True when string/symbol rep lists `a` and `b` have identical lengths and element names.
+% local
 xa_air_w13b_reps_eq_p(A, B) ->
     case ((A =:= nil orelse A =:= []) andalso (B =:= nil orelse B =:= [])) of
         true -> true;
@@ -3888,6 +4007,7 @@ xa_air_w13b_reps_eq_p(A, B) ->
     end.
 
 %% Verify one call or tailcall site `site` against its in-module callee's header in `fm`.
+% local
 xa_air_w13b_verify_abi_site(Site, Args, Dsts, Fm) ->
     case (not ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym'))) of
         true -> nil;
@@ -3944,6 +4064,7 @@ xa_air_w13b_verify_abi_site(Site, Args, Dsts, Fm) ->
     end.
 
 %% Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`.
+% local
 xa_air_w13b_fresh_unbox(Vt, Uid) ->
     Nm = ("__w13b_u_" ++ al_str(Uid)),
     case ((not (Vt =:= nil orelse Vt =:= [])) andalso maps:is_key(Nm, Vt)) of
@@ -3953,6 +4074,7 @@ xa_air_w13b_fresh_unbox(Vt, Uid) ->
 
 %% Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
 %% Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+% local
 xa_air_w13b_unbox_call_args(Cargs, Idx, Pm, Pset, Vt, Uid, Pre, Acc) ->
     case (Cargs =:= nil orelse Cargs =:= []) of
         true -> [Pre, lists:reverse(Acc), Uid];
@@ -4005,6 +4127,7 @@ xa_air_w13b_unbox_call_args(Cargs, Idx, Pm, Pset, Vt, Uid, Pre, Acc) ->
 
 %% Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
 %% attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
+% local
 xa_air_w13b_rw_insts(Insts, I, N, Pset, Sub, PromoM, AbiM, Vt, Uid, Acc) ->
     case (I >= N) of
         true -> al_cons(xa_air_list_to_vec(lists:reverse(Acc)), Uid);
@@ -4097,6 +4220,7 @@ xa_air_w13b_vec_to_list(V, I, N, Acc) ->
     end.
 
 %% Rewrite all blocks of function `fn` for W13-B promotion and `(attr abi ...)` call tagging.
+% local
 xa_air_w13b_rw_blks(Blks, B, Nb, Pset, Sub, PmSelf, PromoM, AbiM, Vt, Uid, Acc) ->
     case (B >= Nb) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -4182,6 +4306,7 @@ xa_air_w13b_rw_blks(Blks, B, Nb, Pset, Sub, PmSelf, PromoM, AbiM, Vt, Uid, Acc) 
     end.
 
 %% Build `abi-m` (`callee-name -> (convs (params ...) (rets ...))`) from finalized `v2m` and `rmvm`.
+% local
 xa_air_w13b_build_abi_map(Funcs, V2m, Rmvm, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> Acc;
@@ -4213,6 +4338,7 @@ xa_air_w13b_build_abi_map(Funcs, V2m, Rmvm, Acc) ->
     end.
 
 %% Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, and call-site `(attr abi ...)` clauses.
+% local
 xa_air_w13b_rw_fns(Funcs, V2m, Rmvm, AbiM, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> lists:reverse(Acc);

@@ -581,11 +581,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_digit_p(auto cc) {
   return ((cc >= int64_t{48}) && (cc <= int64_t{57}));
 }
 
 /// Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs).
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_simd_loc_p(auto loc) {
   if (al_is_pair(loc)) {
     return (al_eq(al_head(loc), al_sym("simd-slot")) ||
@@ -620,6 +622,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when the list `xs` has at most `k` elements; walks at most k+1 cells.
+// local
 [[nodiscard]] AlVal xa_air_ra_len_le_p(auto xs, auto k) {
   if (al_is_null(xs)) {
     return true;
@@ -632,6 +635,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// xa-air-ra-parcopy-validate for a short copy list: the destinations seen so far live in a list compared with `equal`,
 /// as the map keys compare, so the verdict and its order are unchanged without hashing every location.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_validate_l(auto copies, auto tmp_reg, auto seen) {
   if (al_is_null(copies)) {
     return nullptr;
@@ -650,6 +654,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_validate(auto copies, auto tmp_reg, auto dsts) {
   if (al_is_null(copies)) {
     return nullptr;
@@ -668,6 +673,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Drops trivial `dst == src` identity moves before parallel-copy scheduling.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_filter_self(auto copies, auto acc) {
   if (al_is_null(copies)) {
     return al_reverse(acc);
@@ -683,6 +689,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 /// names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
 /// first character so general-purpose register names cost one test).
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_fp_simd_p(auto loc) {
   if (al_is_pair(loc)) {
     return xa_air_ra_parcopy_simd_loc_p(loc);
@@ -715,6 +722,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_has_simd_p(auto copies) {
   if (al_is_null(copies)) {
     return nullptr;
@@ -728,6 +736,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
 /// must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_has_ymm_p(auto copies) {
   if (al_is_null(copies)) {
     return nullptr;
@@ -742,6 +751,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_seed(auto copies, auto fp_locs, auto fp_simd_acc, auto gpr_acc) {
   if (al_is_null(copies)) {
     return al_list(fp_locs, fp_simd_acc, al_reverse(gpr_acc));
@@ -763,6 +773,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_expand(auto rem, auto fp_locs, auto fp_simd_acc, auto gpr_acc, auto changed) {
   if (al_is_null(rem)) {
     if (al_truthy(changed)) {
@@ -796,6 +807,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
 /// FP/SIMD move no location can join that partition, so the closure is skipped.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_partition(auto copies) {
   const auto seeded = xa_air_ra_parcopy_seed(copies, AlMap{}, nullptr, nullptr);
   if (al_is_null(al_nth(int64_t{1}, seeded))) {
@@ -812,6 +824,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Counts how many pending parallel copies still read each source location to find safe overwrite targets.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_src_counts(auto rem, auto counts) {
   if (al_is_null(rem)) {
     return counts;
@@ -826,6 +839,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_find_ready(auto rem, auto counts, auto prev_rev) {
   if (al_is_null(rem)) {
     return nullptr;
@@ -842,6 +856,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// xa-air-ra-parcopy-find-ready for a short pending list `all`: a copy is ready when no pending copy reads its
 /// destination (a zero source count), found by scanning instead of building the count map; same pick and order.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_find_ready_l(auto rem, auto all, auto prev_rev) {
   if (al_is_null(rem)) {
     return nullptr;
@@ -856,6 +871,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_find_slot_pair(auto rem) {
   if (al_is_null(rem)) {
     return nullptr;
@@ -867,6 +883,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_rewrite_src(auto rem, auto old_src, auto new_src, auto acc) {
   if (al_is_null(rem)) {
     return al_reverse(acc);
@@ -882,6 +899,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_emit_mov(auto dst, auto src, auto mem_tmp, auto acc) {
   if (al_truthy(xa_air_ra_parcopy_slot_p(dst)) && al_truthy(xa_air_ra_parcopy_slot_p(src))) {
     return al_cons(al_list(al_sym("mov"), dst, mem_tmp), al_cons(al_list(al_sym("mov"), mem_tmp, src), acc));
@@ -891,6 +909,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// The pending copy of `rem` reading location `loc`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_reader(auto rem, auto loc) {
   if (al_is_null(rem)) {
     return nullptr;
@@ -903,6 +922,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
 /// holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_cycle_m2m_p(auto rem, auto p0, auto p, auto k) {
   const auto nx = xa_air_ra_parcopy_reader(rem, al_head(p));
   if (al_is_null(nx) || (k <= int64_t{0})) {
@@ -921,6 +941,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
 /// only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
 /// `m2m` is 'unknown until the cycle is walked; nil when no register may.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_pick_rtmp(auto rem, auto p0, auto rtmps, auto m2m) {
   if (al_is_null(rtmps)) {
     return nullptr;
@@ -941,6 +962,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when a copy of `copies` reads or writes location `loc`.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_touches_p(auto copies, auto loc) {
   if (al_is_null(copies)) {
     return nullptr;
@@ -955,6 +977,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
 /// and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
 /// one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_loop(auto rem, auto cycle_tmp, auto mem_tmp, auto slot_cycle_tmp, auto rtmps, auto steps, auto max_steps, auto acc) {
   if (al_is_null(rem)) {
     return al_reverse(acc);
@@ -1006,6 +1029,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
+// local
 [[nodiscard]] AlVal xa_air_ra_parcopy_run_part(auto part, auto cycle_tmp, auto mem_tmp, auto slot_cycle_tmp, auto rtmps) {
   if (al_is_null(part)) {
     return nullptr;
@@ -1261,6 +1285,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Advances a sorted flag-range cursor past ranges that ended strictly before `pos` for amortized-O(1) queries.
+// local
 [[nodiscard]] AlVal xa_air_ra_advance_fr(auto pos, auto frs) {
   if (al_is_pair(frs) && (al_tail(al_head(frs)) < pos)) {
     return xa_air_ra_advance_fr(pos, al_tail(frs));
@@ -1270,6 +1295,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fast sorted-cursor flag-liveness test (`fstart < pos <= fend`) for pre-instruction moves.
+// local
 [[nodiscard]] AlVal xa_air_ra_in_flag_pre_sorted_p(auto pos, auto frs) {
   if (al_is_null(frs)) {
     return nullptr;
@@ -1286,6 +1312,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fast sorted-cursor flag-liveness test (`fstart < pos < fend`) for post-instruction moves.
+// local
 [[nodiscard]] AlVal xa_air_ra_in_flag_post_sorted_p(auto pos, auto frs) {
   if (al_is_null(frs)) {
     return nullptr;
@@ -1304,6 +1331,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Build compact clobber structure: (vec target call-sp-vec explicit-clob-map)
 /// Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
 /// for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
+// local
 [[nodiscard]] AlVal xa_air_ra_clob_add_regs(auto regs, auto pos, auto cmap) {
   if (al_is_null(regs)) {
     return cmap;
@@ -1315,6 +1343,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers.
+// local
 [[nodiscard]] AlVal xa_air_ra_clob_add_explicit(auto clob_list, auto tgt_all, auto all_ptr, auto all_pos, auto cmap, auto pos_m) {
   if (al_is_null(clob_list)) {
     return al_list(cmap, pos_m, al_reverse(all_pos));
@@ -1354,6 +1383,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Applies default caller-saved clobbers at safepoints that did not declare an explicit clobber list.
+// local
 [[nodiscard]] AlVal xa_air_ra_clob_filter_sps(auto sps, auto explicit_pos_m, auto acc) {
   if (al_is_null(sps)) {
     return al_reverse(acc);
@@ -1368,6 +1398,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks whether an integer list is already strictly ascending after `prev`.
+// local
 [[nodiscard]] AlVal xa_air_ra_strict_asc_loop(auto xs, auto prev) {
   if (al_is_null(xs)) {
     return true;
@@ -1392,6 +1423,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Sorts, deduplicates, and converts each register's clobber positions into a binary-searchable vector.
+// local
 [[nodiscard]] AlVal xa_air_ra_clob_finalize_regs(auto regs, auto cmap, auto out) {
   if (al_is_null(regs)) {
     return out;
@@ -1429,6 +1461,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Groups soft fixed-operand uses `(reg pos . vid)` (latest first) into `reg -> ((pos . vid) ...)` lists in ascending
 /// position order.
+// local
 [[nodiscard]] AlVal xa_air_ra_soft_group(auto evs, auto m) {
   if (al_is_null(evs)) {
     return m;
@@ -1482,6 +1515,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Walks crossed positions `ps`: a call or default safepoint (in `csp-v`) clobbers every scratch/FP register (`all-p`),
 /// an explicit clobber list only the registers indexed in `ev`.
+// local
 [[nodiscard]] AlVal xa_air_ra_reg_clobbered_at_loop(auto ps, auto all_p, auto csp_v, auto ev) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -1495,6 +1529,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when physical register `preg` is clobbered at any of the positions in `ps`.
+// local
 [[nodiscard]] AlVal xa_air_ra_reg_clobbered_at_p(auto preg, auto ps, auto clob_map) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -1547,6 +1582,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when ascending range list `a` intersects single closed range `[lo, hi]`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ranges_meet1_p(auto a, auto lo, auto hi) {
   if (al_is_null(a)) {
     return nullptr;
@@ -1560,6 +1596,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fast-path occupancy fit check for a single closed range `[lo, hi]`.
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_fits1_p(auto occ, auto lo, auto hi) {
   if (al_is_null(occ)) {
     return true;
@@ -1600,6 +1637,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every unexpired occupant of `occ` whose ranges meet `rs` belongs to copy class `cls` (it holds the same bits).
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_fits_class_p(auto occ, auto rs, auto s, auto cls) {
   if (al_is_null(occ)) {
     return true;
@@ -1614,6 +1652,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
 /// safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_copy_fits_p(auto occ, auto iv, auto rs, auto s) {
   const auto r = xa_air_ra_iv_croot(iv);
   return al_and(
@@ -1635,6 +1674,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
+// local
 [[nodiscard]] AlVal xa_air_ra_occ_live(auto occ, auto s, auto acc) {
   if (al_is_null(occ)) {
     return acc;
@@ -2040,12 +2080,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds `delta` to `vid`'s accumulated spill weight in `wm`.
+// local
 [[nodiscard]] AlVal xa_air_ra_w_add(auto vid, auto delta, auto wm) {
   const auto cur = al_get(wm, vid);
   return al_put(wm, vid, al_if(al_is_null(cur), [&]() { return delta; }, [&]() { return al_fx_add(cur, delta); }));
 }
 
 /// Adds `delta` spill weight for every operand vreg in `opnds`.
+// local
 [[nodiscard]] AlVal xa_air_ra_w_opnds(auto opnds, auto delta, auto wm) {
   if (al_is_null(opnds)) {
     return wm;
@@ -2059,6 +2101,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds `delta` spill weight for every vreg ID in `vids`.
+// local
 [[nodiscard]] AlVal xa_air_ra_w_vids(auto vids, auto delta, auto wm) {
   if (al_is_null(vids)) {
     return wm;
@@ -2069,6 +2112,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Adds `delta` spill weight for source and destination vregs of edge-copy pairs; a self-copy (a loop-invariant value
 /// passed back unchanged) emits no move and adds nothing.
+// local
 [[nodiscard]] AlVal xa_air_ra_w_ec_pairs(auto pairs, auto delta, auto wm) {
   if (al_is_null(pairs)) {
     return wm;
@@ -2083,6 +2127,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds `delta` spill weight across all outgoing edge copies of a block.
+// local
 [[nodiscard]] AlVal xa_air_ra_w_ecs(auto ecs, auto delta, auto wm) {
   if (al_is_null(ecs)) {
     return wm;
@@ -2096,6 +2141,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Accumulates per-vreg spill weights across one block's MIR instructions.
+// local
 [[nodiscard]] AlVal xa_air_ra_w_insts(auto minsts, auto i, auto n, auto bw, auto wm) {
   if (i >= n) {
     return wm;
@@ -2368,6 +2414,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`.
+// local
 [[nodiscard]] AlVal xa_air_ra_occ_dropped_max(auto occ, auto s, auto m) {
   if (al_is_null(occ)) {
     return m;
@@ -2605,6 +2652,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
 /// up to the last annotated interval (left counts the preferences still to place).
+// local
 [[nodiscard]] AlVal xa_air_ra_add_prefs(auto ivs, auto pref_m, auto left, auto acc) {
   if (al_is_null(ivs) || (left <= int64_t{0})) {
     return xa_rev_prepend(acc, ivs);
@@ -2625,6 +2673,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
+// local
 [[nodiscard]] AlVal xa_air_ra_prefer_entry_params(auto ivs, auto mfn, auto target) {
   const auto blks = al_at_c<3>(mfn);
   const auto params = al_if((al_len(blks) > int64_t{0}), [&]() { return al_at_c<3>(al_at_c<0>(blks)); }, [&]() { return nullptr; });
@@ -2656,6 +2705,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// clobber mask), its soft fixed-operand uses by register index (nil when none), the scratch-pressure prefix counts
 /// `rp` (xa-air-ra-raw-pressure, nil when the scratch registers never run short inside a loop) and the copy classes of
 /// `ivs` with a raw member (xa-air-ra-lx-raw-copied).
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_context(auto target, auto clob_map, auto allow_gc_p, auto allow_raw_root_p, auto masks_p, auto rp, auto ivs) {
   const auto names = xa_air_ra_tgt_reg_names(target);
   const auto idx_m = xa_air_ra_tgt_reg_idx_map(target);
@@ -2681,6 +2731,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
 /// a member shares its class's register only while the class stays out of the root registers, which raws never use.
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_raw_copied(auto ivs, auto m) {
   if (al_is_null(ivs)) {
     return m;
@@ -2722,6 +2773,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds register bit `bit` at every position of vector `v` from index `k`.
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_pos_masks_v(auto v, auto k, auto bit, auto m) {
   if (k >= al_len(v)) {
     return m;
@@ -2738,6 +2790,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Vector of the soft fixed-operand `(pos . vid)` lists by register index (registers `names[i..n)`).
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_soft_vec(auto i, auto n, auto names, auto soft_m, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -2770,6 +2823,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Clobber mask over ascending crossed positions `xp` (`csp-v`: call/default-safepoint positions clobbering the caller
 /// mask `caller`; `pos-mask`: explicit clobbers by position, or nil).
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_xp_mask(auto xp, auto csp_v, auto pos_mask, auto caller, auto acc) {
   if (al_is_null(xp)) {
     return acc;
@@ -2788,6 +2842,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Span-only clobber mask: bit i is set when xa-air-ra-reg-clobbered-p holds for register `names[i]` over the span.
+// local
 [[nodiscard]] AlVal xa_air_ra_lx_span_mask(auto iv, auto clob_map, auto names, auto i, auto acc) {
   if (i >= al_len(names)) {
     return acc;
@@ -2890,6 +2945,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+// local
 [[nodiscard]] AlVal xa_air_ra_ls_step(auto iv, auto cx, auto st) {
   const auto p0 = al_at_c<5>(st);
   const auto pn = (al_is_vec(p0) ? al_len(p0) : al_len(p0));
@@ -2926,6 +2982,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True when interval `iv` competes for the scratch and rawsave registers: referenced, not must-spill, not a pure copy
 /// (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
 /// safepoint.
+// local
 [[nodiscard]] AlVal xa_air_ra_rp_scratch_iv_p(auto iv) {
   return al_and(
     (al_at_c<2>(iv) >= int64_t{0}),
@@ -3685,6 +3742,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collects the set of all physical registers actually assigned to at least one vreg.
+// local
 [[nodiscard]] XaAirRaStrSet xa_air_ra_collect_used_regs_map(std::vector<AlVal> vregs, int64_t i, int64_t n, AlMap loc_map, XaAirRaStrSet used_m) {
   if (i >= n) {
     return used_m;
@@ -3706,6 +3764,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
+// local
 [[nodiscard]] XaAirRaRegList xa_air_ra_filter_ordered_used(XaAirRaRegList regs, XaAirRaStrSet used_m, XaAirRaRegList acc) {
   if (al_is_null(regs)) {
     return al_reverse(acc);
@@ -3720,6 +3779,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
+// local
 // !unique: acc_m: !map
 [[nodiscard]] AlVal xa_air_ra_offset_gc_loc_map(auto vregs, auto i, auto n, auto k, auto loc_map, AlMap acc_m, auto acc_list) {
   if (i >= n) {
@@ -3746,6 +3806,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// - Pre-inst: (def dvid (tied use-idx)) where loc(dvid) != loc(uvid) -> (ipos, dvid, 'tied-copy, loc(dvid), loc(uvid), in-fl-pre, 'mov-noflags)
 /// - Post-inst: (def dvid (fixed preg)) where loc != preg -> (dpos, dvid, 'fixup-out, loc, preg, in-fl-post, 'mov-noflags)
 /// - Post-inst: (def dvid non-fixed) where loc is a slot -> (dpos, dvid, 'spill, loc, 'scratch-tmp, in-fl-post, 'mov-noflags)
+// local
 [[nodiscard]] AlVal xa_air_ra_lower_uses(auto uses, auto ipos, auto loc_map, auto in_fl_pre, auto acc) {
   if (al_is_null(uses)) {
     return acc;
@@ -3790,6 +3851,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Emits pre-inst `tied-copy` moves and post-inst `fixup-out`/`spill` moves for each instruction's def operands.
+// local
 [[nodiscard]] AlVal xa_air_ra_lower_defs(auto defs, auto uses, auto ipos, auto loc_map, auto fr_cur, auto in_fl_pre, auto acc) {
   if (al_is_null(defs)) {
     return acc;
@@ -3845,6 +3907,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness.
+// local
 [[nodiscard]] AlVal xa_air_ra_lower_insts(auto minsts, auto i, auto n, auto bstart, auto loc_map, auto fr_cur, auto acc) {
   if (i >= n) {
     return al_cons(acc, fr_cur);
@@ -3871,6 +3934,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Runs the post-allocation constraint-lowering pass across all blocks in RPO order.
+// local
 [[nodiscard]] AlVal xa_air_ra_lower_constraints_blks(auto blks, auto ord, auto blk_spans, auto loc_map, auto fr_cur, auto acc) {
   if (al_is_null(ord)) {
     return al_reverse(acc);
@@ -3892,6 +3956,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Segregate 16-byte SIMD slots on 16-byte boundaries before 8-byte scalar slots
+// local
 [[nodiscard]] AlVal xa_air_ra_raw_layout_stats(auto i, auto raw_next, auto raw_sizes, auto n16, auto n8) {
   if (i >= raw_next) {
     return al_cons(n16, n8);
@@ -3919,6 +3984,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Pairs each saved GC root register with its dedicated low GC slot index `0..k-1`.
+// local
 [[nodiscard]] AlVal xa_air_ra_mk_saved_root_slots(auto roots, auto idx, auto acc) {
   if (al_is_null(roots)) {
     return al_reverse(acc);
@@ -3935,6 +4001,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// - live-locs: ONLY locations of vregs truly live ACROSS ae-pos (inside one of their live ranges) (NEVER res-vids!)
 /// - scrub-locs: locations of ALL val vregs born in closing-rid (regardless of linear position!)
 ///               not live across ae-pos.
+// local
 [[nodiscard]] AlVal xa_air_ra_live_across_ae_locs(auto ivs, auto ae_pos, auto loc_map, auto acc_m) {
   if (al_is_null(ivs)) {
     return acc_m;
@@ -4070,6 +4137,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
 /// Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
+// local
 [[nodiscard]] AlVal xa_air_ra_find_pos_blk_rest(auto ord, auto blk_spans, auto pos) {
   if (al_is_null(ord)) {
     return nullptr;
@@ -4084,6 +4152,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_mark_uses(auto opnds, auto pend, auto live) {
   if (al_is_null(opnds)) {
     return std::vector<AlVal>{pend, live};
@@ -4098,6 +4167,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_kill_vids(auto vids, auto pend) {
   if (al_is_null(vids)) {
     return pend;
@@ -4110,6 +4180,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
 /// when nothing is pending; returns `(vec pend live steps)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_mscan(auto minsts, auto i, auto n, auto pend, auto live, auto steps) {
   if ((i >= n) || (al_len(pend) == int64_t{0})) {
     return std::vector<AlVal>{pend, live, steps};
@@ -4132,6 +4203,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_mark_ec_pairs(auto pairs, auto pend, auto live) {
   if (al_is_null(pairs)) {
     return std::vector<AlVal>{pend, live};
@@ -4146,6 +4218,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_mark_ecs(auto ecs, auto pend, auto live) {
   if (al_is_null(ecs)) {
     return std::vector<AlVal>{pend, live};
@@ -4156,6 +4229,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_unseen(auto ks, auto seen_b, auto acc) {
   if (al_is_null(ks)) {
     return acc;
@@ -4167,6 +4241,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_seen_add(auto ks, auto seen_b) {
   if (al_is_null(ks)) {
     return seen_b;
@@ -4181,6 +4256,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
 /// at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
 /// `steps` exceeds `budget` (the caller then falls back to the linear-span check).
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_pass_loop(auto blks, auto wl, auto seen, auto live, auto ncand, auto steps, auto budget) {
   if (al_is_null(wl) || (al_len(live) >= ncand)) {
     return std::vector<AlVal>{live, steps};
@@ -4230,6 +4306,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Steps the active catch stack through `minsts[i..lim-1]` (before an arena exit) and returns `(cstk . ce-rem)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_post_cstk_pre(auto minsts, auto i, auto lim, auto cstk, auto ce_rem) {
   if (i >= lim) {
     return al_cons(cstk, ce_rem);
@@ -4302,6 +4379,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Exact successor list reachable strictly after instruction index `i0 - 1` (`h.arena.exit`) in a block carrying
 /// abnormal catch edges: all normal successors plus handlers active at calls or catches in `minsts[i0..n-1]`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_post_succs(auto blk, auto in_cstk, auto i0) {
   const auto minsts = xa_air_ra_mblk_minsts(blk);
   const auto n = al_len(minsts);
@@ -4331,6 +4409,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds outgoing edge-copy sources for edges targeting any block in `ps-m` into live map `m`.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_add_ecs(auto ecs, auto ps_m, auto m) {
   if (al_is_null(ecs)) {
     return m;
@@ -4345,6 +4424,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Builds the exact live-out map for successors `succs` (excluding each successor's formal block parameters).
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_succs_live_out(auto succs, auto blks, auto nblks, auto live_in, auto m) {
   if (al_is_null(succs)) {
     return m;
@@ -4367,6 +4447,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Backward live-set scan over `minsts[i..stop]` (from block end down to `stop = i_ae + 1`).
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_bwd_scan(auto minsts, auto i, auto stop, auto live) {
   if (i < stop) {
     return live;
@@ -4396,6 +4477,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_any_abn_p(auto ae_list, auto blks, auto ord_rem, auto blk_spans) {
   if (al_is_null(ae_list)) {
     return nullptr;
@@ -4413,6 +4495,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Builds the full-allocator scrub plan when at least one `h.arena.exit` shares a block with abnormal catch edges,
 /// using exact post-exit suffix liveness there so dead arena-born roots are scrubbed after an earlier `h.catch.exit`.
+// local
 [[nodiscard]] AlVal xa_air_ra_build_scrub_plan_abn(auto ae_list, auto blks, auto ord_rem, auto blk_spans, auto ivs, auto loc_map, auto target, auto live_in, auto cstk_in, auto vrep_m, auto acc) {
   if (al_is_null(ae_list)) {
     return al_reverse(acc);
@@ -4468,6 +4551,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
 /// scans the rest of the exit block from the instruction after the exit, then the reachable CFG (filtering abnormal
 /// catch edges that are no longer reachable from the block suffix). Returns `(vec live steps)`, or nil on budget exhaust.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_live_pass(auto blks, auto ae_bid, auto ae_bs, auto ae_pos, auto cands, auto cstk_in, auto steps, auto budget) {
   const auto blk = al_vec_ref(blks, ae_bid);
   const auto minsts = al_at_c<4>(blk);
@@ -4504,6 +4588,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_span_cands(auto ivs, auto ae_pos, auto loc_map, auto cands, auto locs) {
   if (al_is_null(ivs)) {
     return std::vector<AlVal>{cands, locs};
@@ -4531,6 +4616,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
+// local
 [[nodiscard]] AlVal xa_air_ra_ae_count_insts(auto blks, auto i, auto n, auto acc) {
   if (i >= n) {
     return acc;
@@ -4634,6 +4720,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
+// local
 [[nodiscard]] AlVal xa_air_ra_map_ec_pairs(auto pairs, auto loc_map, auto vrep_m, auto acc) {
   if (al_is_null(pairs)) {
     return al_reverse(acc);
@@ -4657,6 +4744,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
+// local
 [[nodiscard]] AlVal xa_air_ra_resolve_blk_ecs(auto ecs, auto bid, auto loc_map, auto vrep_m, auto tmp_reg, auto acc) {
   if (al_is_null(ecs)) {
     return acc;
@@ -4677,6 +4765,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
+// local
 [[nodiscard]] AlVal xa_air_ra_resolve_all_parcopies(auto ord, auto blks, auto loc_map, auto vrep_m, auto tmp_reg, auto acc) {
   if (al_is_null(ord)) {
     return al_reverse(acc);
@@ -4689,6 +4778,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
+// local
 [[nodiscard]] AlVal xa_air_ra_offset_gc_loc_only(auto vregs, auto i, auto n, auto k, auto loc_map) {
   if (i >= n) {
     return loc_map;
@@ -4710,6 +4800,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
+// local
 [[nodiscard]] AlVal xa_air_ra_build_simd_vrep_map(auto vregs, auto i, auto n, auto m) {
   if (i >= n) {
     return m;
@@ -4730,6 +4821,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Returns true if any block in `ord` carries parallel edge copies requiring resolution.
+// local
 [[nodiscard]] AlVal xa_air_ra_has_any_ecs_p(auto ord, auto blks) {
   if (al_is_null(ord)) {
     return nullptr;
@@ -4756,6 +4848,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Cold-safepoint positions strictly inside the linear span (s, e), for span-only (fast allocator) intervals.
+// local
 [[nodiscard]] AlVal xa_air_ra_span_csps_loop(auto v, auto k, auto e, auto acc) {
   if ((k >= al_len(v)) || (al_vec_ref(v, k) >= e)) {
     return al_reverse(acc);
@@ -4765,6 +4858,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Cold-safepoint positions an interval with only a linear span (s, e) may be live across.
+// local
 [[nodiscard]] AlVal xa_air_ra_span_csps(auto csp_v, auto s, auto e) {
   if (s < int64_t{0}) {
     return nullptr;
@@ -4780,6 +4874,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Adds save entry `ent` under every cold-safepoint position of `ps` (`csp-m`: the cold-safepoint position set, or nil
 /// when every position of `ps` is known to be one).
+// local
 [[nodiscard]] AlVal xa_air_ra_save_add(auto ps, auto csp_m, auto ent, auto m) {
   if (al_is_null(ps)) {
     return m;
@@ -4800,6 +4895,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
 /// (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
 /// set `csp-m` of `csps`, built on first use (nil until then).
+// local
 [[nodiscard]] AlVal xa_air_ra_save_group(auto ivs, auto csps, auto csp_m, auto csp_v, auto loc_map, auto target, auto m) {
   if (al_is_null(ivs)) {
     return m;
@@ -4862,6 +4958,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 /// raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 /// never stay in registers across a cold safepoint).
+// local
 [[nodiscard]] AlVal xa_air_ra_save_assign(auto ents, auto counted_p, auto gc_base, auto raw_base, auto kv, auto kr, auto acc) {
   if (al_is_null(ents)) {
     return al_list(al_reverse(acc), kv, kr);
@@ -4897,6 +4994,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 /// `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
+// local
 [[nodiscard]] AlVal xa_air_ra_save_plan_loop(auto poss, auto grp, auto counted_p, auto gc_base, auto raw_base, auto kg, auto kr, auto acc) {
   if (al_is_null(poss)) {
     return al_list(al_reverse(acc), kg, kr);
@@ -4930,6 +5028,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 /// first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
+// local
 [[nodiscard]] AlVal xa_air_ra_build_save_plan(auto csps, auto ivs, auto loc_map, auto target, auto counted_p, auto gc_base, auto raw_base) {
   if (al_is_null(csps)) {
     return al_list(nullptr, int64_t{0}, int64_t{0});
@@ -4961,6 +5060,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
+// local
 [[nodiscard]] AlVal xa_air_ra_filter_mask_used(auto regs, auto idx_m, auto mask, auto acc) {
   if (al_is_null(regs)) {
     return al_reverse(acc);
@@ -4996,6 +5096,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
 /// registers from `loc-map`).
+// local
 [[nodiscard]] AlVal xa_air_ra_finalize_frame_and_res_used(auto mode, auto mfn, auto target, auto order, auto ivinfo, auto ivs, auto loc_map, auto gc_next, auto raw_next, auto raw_sizes, auto skip_parcopy_p, auto need_moves_p, auto used_mask) {
   return xa_air_ra_finalize_frame_and_res_live(
     mode,
@@ -5016,6 +5117,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Frame finalizer with optional `live-in` table for exact post-`h.arena.exit` scrubbing in catch-bearing blocks.
+// local
 [[nodiscard]] AlVal xa_air_ra_finalize_frame_and_res_live(auto mode, auto mfn, auto target, auto order, auto ivinfo, auto ivs, auto loc_map, auto gc_next, auto raw_next, auto raw_sizes, auto skip_parcopy_p, auto need_moves_p, auto used_mask, auto live_in) {
   const auto vregs = al_at_c<2>(mfn);
   const auto nv = al_len(vregs);
@@ -5205,6 +5307,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
+// local
 [[nodiscard]] AlVal xa_air_ra_scan_allocas_insts(auto insts, auto i, auto n, auto tot, auto offs_m) {
   if (i >= n) {
     return al_cons(tot, offs_m);
@@ -5236,6 +5339,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
+// local
 [[nodiscard]] AlVal xa_air_ra_scan_allocas_blks(auto blocks, auto b, auto nb, auto tot, auto offs_m) {
   if (b >= nb) {
     return al_cons(tot, offs_m);
@@ -5266,6 +5370,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
+// local
 [[nodiscard]] AlVal xa_air_ra_single_blk_p(auto mfn) {
   const auto blks = al_at_c<3>(mfn);
   if (!(al_len(blks) == int64_t{1})) {
@@ -5280,6 +5385,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Returns true if a call has any overflow/unfixed use operand requiring backend staging slots.
+// local
 [[nodiscard]] AlVal xa_air_ra_uses_has_unfixed_p(auto uses) {
   if (al_is_null(uses)) {
     return nullptr;
@@ -5294,6 +5400,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks whether any instruction in a block may need backend staging slots (which prevents unlocking root regs for raw ints).
+// local
 [[nodiscard]] AlVal xa_air_ra_insts_may_stage_p(auto minsts, auto i, auto n) {
   if (i >= n) {
     return nullptr;
@@ -5321,6 +5428,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scans all MIR blocks to detect whether any instruction requires backend argument/call staging.
+// local
 [[nodiscard]] AlVal xa_air_ra_blks_may_stage_p(auto blks, auto i, auto n) {
   if (i >= n) {
     return nullptr;
@@ -5335,12 +5443,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Returns true if the MIR function contains ops that may stage through root-reserved areas.
+// local
 [[nodiscard]] AlVal xa_air_ra_mfn_may_stage_p(auto mfn) {
   const auto blks = al_at_c<3>(mfn);
   return xa_air_ra_blks_may_stage_p(blks, int64_t{0}, al_len(blks));
 }
 
 /// True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
+// local
 [[nodiscard]] AlVal xa_air_ra_minsts_no_live_in_p(auto minsts, auto i, auto n, auto defs) {
   if (i >= n) {
     return true;
@@ -5360,6 +5470,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every operand's vreg is in the `defs` set.
+// local
 [[nodiscard]] AlVal xa_air_ra_opnds_defined_p(auto opnds, auto defs) {
   if (al_is_null(opnds)) {
     return true;
@@ -5381,6 +5492,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
 /// never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
+// local
 [[nodiscard]] AlVal xa_air_ra_sinkable_exit_p(auto blk, auto bid, auto cold_v) {
   return al_and(
     (!(bid == int64_t{0})),
@@ -5414,6 +5526,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
+// local
 [[nodiscard]] AlVal xa_air_ra_sink_exits_loop(auto ord, auto blks, auto cold_v, auto keep, auto sink) {
   if (al_is_null(ord)) {
     if (al_is_null(sink)) {
@@ -5468,6 +5581,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Maps each block id of the block set `want` (xa-air-ra-bset-new) to its only predecessor, or -1 when it has several
 /// (from every block's successor list).
+// local
 [[nodiscard]] AlVal xa_air_ra_unique_preds_loop(auto blks, auto i, auto n, auto want, auto m) {
   if (i >= n) {
     return m;
@@ -5484,6 +5598,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Records predecessor `p` for each successor in `succs` that is a block id below `n` in the block set `want` (a second
 /// distinct predecessor turns the entry into -1).
+// local
 [[nodiscard]] AlVal xa_air_ra_unique_preds_succs(auto succs, auto p, auto n, auto want, auto m) {
   if (al_is_null(succs)) {
     return m;
@@ -5514,6 +5629,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// The blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap` exits
 /// without successors, parameters or handler role), consed onto `acc`.
+// local
 [[nodiscard]] AlVal xa_air_ra_trap_cands(auto ord, auto blks, auto cold_v, auto acc) {
   if (al_is_null(ord)) {
     return acc;
@@ -5545,6 +5661,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
 /// no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
+// local
 [[nodiscard]] AlVal xa_air_ra_hoistable_trap_p(auto blk, auto bid, auto preds, auto cold_v) {
   const auto minsts = al_at_c<4>(blk);
   const auto nm = al_len(minsts);
@@ -5592,6 +5709,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
+// local
 [[nodiscard]] AlVal xa_air_ra_minsts_flag_p(auto minsts, auto i, auto n, auto mask) {
   if (i >= n) {
     return nullptr;
@@ -5605,6 +5723,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Hoisted trap blocks of `ord` as `(vec k hs ps pm)`: their count `k`, their block set `hs`, the block set `ps` of the
 /// predecessors to place traps right after and, per such predecessor, the traps (`pm`); only the candidate blocks of the
 /// block set `want` (xa-air-ra-trap-cands) can pass xa-air-ra-hoistable-trap-p.
+// local
 [[nodiscard]] AlVal xa_air_ra_trap_hoist_map(auto ord, auto blks, auto want, auto preds, auto cold_v, auto hs, auto ps, auto pm, auto k) {
   if (al_is_null(ord)) {
     return std::vector<AlVal>{k, hs, ps, pm};
@@ -5632,6 +5751,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Rebuilds the block order without the hoisted traps (block set `hs`), placing each predecessor's traps (`pm`, keyed
 /// by the block set `ps`) right after it.
+// local
 [[nodiscard]] AlVal xa_air_ra_hoist_traps_loop(auto ord, auto hs, auto ps, auto pm, auto acc) {
   if (al_is_null(ord)) {
     return al_reverse(acc);
@@ -5850,6 +5970,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
 /// unsplit (referenced by a fact, pinned `h.refine`, fusible x86-64 `l.mul`+`l.umulh`/`l.mulh` pair, or defined twice).
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_scan_insts(auto insts, int64_t i, int64_t n, auto tname, auto defs, auto bad) {
   if (i >= n) {
     return al_list(defs, bad);
@@ -5933,6 +6054,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Variable names mentioned by `len-of` facts.
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_fact_vars(auto facts, auto acc) {
   if (al_is_null(facts)) {
     return acc;
@@ -5949,6 +6071,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Variable names referenced directly by an operand list.
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_arg_vars(auto args, auto acc) {
   if (al_is_null(args)) {
     return acc;
@@ -5960,6 +6083,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Adds two name lists to the must-not-split set.
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_mark_bad(auto xs, auto ys, auto bad) {
   if (!al_is_null(xs)) {
     return xa_air_ra_remat_mark_bad(al_tail(xs), ys, al_put(bad, al_head(xs), true));
@@ -6009,6 +6133,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name).
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_subst_vars(auto args, auto cm, auto acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
@@ -6023,6 +6148,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites a `blk-ref` operand's edge arguments through the clone map.
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_subst_blkref(auto r, auto cm) {
   if (al_is_pair(r) && al_eq(al_head(r), al_sym("blk-ref"))) {
     return al_list(
@@ -6036,6 +6162,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone).
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_subst_args(auto args, auto cm, auto acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
@@ -6064,6 +6191,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
 /// list) and returns `(acc clone-map taken)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_clones(auto vns, auto split, auto defs, auto valtbl, auto taken, auto acc, auto cm) {
   if (al_is_null(vns)) {
     return al_list(acc, cm, taken);
@@ -6094,6 +6222,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Fresh clone name `vn_rmK` absent from the value table and from names already taken.
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_fresh(auto vn, int64_t k, auto valtbl, auto taken) {
   const auto cand = al_cat(vn, al_cat("_rm", al_str(k)));
   if (al_has(valtbl, cand) || al_has(taken, cand)) {
@@ -6125,6 +6254,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Splits one block: drops the split constants' original definitions and clones them before every use.
 /// Returns `(new-insts-vec new-term taken)`.
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_blk_insts(auto insts, int64_t i, int64_t n, auto term, auto split, auto defs, auto valtbl, auto taken, auto acc) {
   if (i >= n) {
     const auto r = xa_air_ra_remat_clones(
@@ -6211,6 +6341,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Splits every block of a function.
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_blks(auto blocks, int64_t b, int64_t nb, auto split, auto defs, auto valtbl, auto taken, auto acc) {
   if (b >= nb) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -6337,11 +6468,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Cost bound of the spill-driven retry (max vregs per remat slot so large single-spill functions skip doubling RA time).
+// local
 [[nodiscard]] int64_t xa_air_ra_remat_vregs_per_slot() {
   return int64_t{48};
 }
 
 /// True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_any_val_slot_p(auto vregs, int64_t i, int64_t n, auto loc_map) {
   if (i >= n) {
     return nullptr;
@@ -6368,6 +6501,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
 /// root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
 /// `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
+// local
 [[nodiscard]] AlVal xa_air_ra_remat_sp_op_p(auto op) {
   if (al_len(op) < int64_t{4}) {
     return nullptr;

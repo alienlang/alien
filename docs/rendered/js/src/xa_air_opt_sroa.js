@@ -117,6 +117,7 @@ function xaAirSroaDst1(ins) {
  * True when a field operand of AIR type `ty` can stand in for a read: a variable, or an immediate one instruction
  * rematerializes (`h.const` for `val`, `l.add k 0` for `i64`).
  */
+// local
 function xaAirSroaOpOkP(op, ty) {
   const tag = (pairp(op) ? head(op) : null);
   if (al_eq(tag, sym("var"))) {
@@ -138,36 +139,43 @@ function xaAirSroaOpOkP(op, ty) {
  * `(type . operand)`, `elems` holds the pair fields `(car cdr)`, `ptr` names the raw allocation (or nil), `def-key`
  * keys the defining instruction and `del-keys` the allocation and its initializing stores.
  */
+// local
 function xaAirSroaMkRoot(kind, tag, hdr, slots, elems, ptr, defKey, delKeys) {
   return [kind, tag, hdr, slots, elems, ptr, defKey, delKeys];
 }
 
 /** Kind name of a root record. */
+// local
 function xaAirSroaRKind(r) {
   return nth(0n, r);
 }
 
 /** Pointer tag of a root record. */
+// local
 function xaAirSroaRTag(r) {
   return nth(1n, r);
 }
 
 /** Header word of a root record (nil for a pair). */
+// local
 function xaAirSroaRHdr(r) {
   return nth(2n, r);
 }
 
 /** Tagged-offset slot map of a root record. */
+// local
 function xaAirSroaRSlots(r) {
   return nth(3n, r);
 }
 
 /** Pair fields `(car cdr)` of a root record. */
+// local
 function xaAirSroaRElems(r) {
   return nth(4n, r);
 }
 
 /** Header kind name of a scalar-replaceable raw allocation (raw i64/f64 struct or boxed vector), or nil. */
+// local
 function xaAirSroaHdrKind(hdr) {
   const k = (hdr & 255n);
   if ((k === 152n)) {
@@ -186,6 +194,7 @@ function xaAirSroaHdrKind(hdr) {
  * H-to-L lowers the test (`xa-air-h2l-kind-spec`): a pair has pointer tag 1, every other root pointer tag 5 and the
  * header subtag of its kind (so `vec` also holds for a raw struct), and a fresh record is never nil or a number.
  */
+// local
 function xaAirSroaKindTest(r, k) {
   const spec = xaAirH2lKindSpec(k);
   const tag = xaAirSroaRTag(r);
@@ -221,6 +230,7 @@ function xaAirSroaKindTest(r, k) {
 }
 
 /** Static truth of an `h.refine` / `h.check` fact on a root: kind and pointer-tag facts are decided, any other fact is not. */
+// local
 function xaAirSroaFactTest(r, f) {
   if ((pairp(f) && al_equal(head(f), "kind"))) {
     return xaAirSroaKindTest(r, nth(1n, f));
@@ -236,6 +246,7 @@ function xaAirSroaFactTest(r, f) {
 }
 
 /** Adds one to `cnt[name]` for each `(var name)` of `ops` (block-reference arguments included) that `keys` holds. */
+// local
 function xaAirSroaCountRefs(ops, keys, cnt) {
   if ((ops === null)) {
     return cnt;
@@ -257,6 +268,7 @@ function xaAirSroaCountRefs(ops, keys, cnt) {
 }
 
 /** Pass A over one block: indexes `l.alloc` results as `name -> (blk idx size hdr)`. */
+// local
 function xaAirSroaScanAllocs(insts, i, n, b, allocs) {
   if ((i >= n)) {
     return allocs;
@@ -289,6 +301,7 @@ function xaAirSroaScanAllocs(insts, i, n, b, allocs) {
  * Pass B over one block: for every `l.alloc` pointer, records its `l.store`s `(b i type off val)` and `l.tag`s
  * `(b i dst tag)` and counts every reference. Returns `(stores tags refs)`.
  */
+// local
 function xaAirSroaScanPtrUses(insts, i, n, b, allocs, st) {
   if ((i >= n)) {
     return st;
@@ -329,6 +342,7 @@ function xaAirSroaScanPtrUses(insts, i, n, b, allocs, st) {
  * 8-byte aligned in-bounds i64/val/f64 field write between the allocation `ai` and the tag `ti` of block `ab`, writes a
  * slot twice, or stores a value no read can rematerialize.
  */
+// local
 function xaAirSroaStoreSlots(sts, ab, ai, ti, size, tag, slots, dels) {
   if ((sts === null)) {
     return cons(slots, dels);
@@ -357,6 +371,7 @@ function xaAirSroaStoreSlots(sts, ab, ai, ti, size, tag, slots, dels) {
  * Root record `(name . record)` of one tagged raw allocation, or nil when its tag, header, stores or reference count
  * (every reference must be one of its own initializing stores or its single `l.tag`) disqualify it.
  */
+// local
 function xaAirSroaAllocRoot(p, ainfo, stores, tags, refs) {
   const tg = (tags.get(p) ?? null);
   const sts = (stores.get(p) ?? null);
@@ -389,6 +404,7 @@ function xaAirSroaAllocRoot(p, ainfo, stores, tags, refs) {
 }
 
 /** Element slots of an `h.vec.new` root (element k at tagged offset 11+8k), or nil when an element cannot be read back. */
+// local
 function xaAirSroaVecSlots(args, k, slots) {
   if ((args === null)) {
     return slots;
@@ -400,6 +416,7 @@ function xaAirSroaVecSlots(args, k, slots) {
 }
 
 /** Root record of a fresh composite value instruction (`h.vec.new` boxed vector or `h.cons` pair), or nil. */
+// local
 function xaAirSroaValueRoot(op, args, key) {
   if ((al_equal(op, "h.cons") &&
     (xaListLen(args) === 2n) &&
@@ -423,6 +440,7 @@ function xaAirSroaValueRoot(op, args, key) {
  * Pass C over one block: collects composite value roots, the `h.refine` / `h.check` forwarding pairs `(dst . src)` and
  * `h.const` integer and symbol constants. Returns `(roots names fwds)`.
  */
+// local
 function xaAirSroaScanValues(insts, i, n, b, acc) {
   if ((i >= n)) {
     return acc;
@@ -442,6 +460,7 @@ function xaAirSroaScanValues(insts, i, n, b, acc) {
 }
 
 /** Adds the raw allocation roots of `ps` (allocation pointer names) to `(roots names fwds)`. */
+// local
 function xaAirSroaAddAllocRoots(ps, allocs, st, acc) {
   if ((ps === null)) {
     return acc;
@@ -456,6 +475,7 @@ function xaAirSroaAddAllocRoots(ps, allocs, st, acc) {
 }
 
 /** Discovery pass C over all blocks: composite value roots and forwarding pairs. Returns `(roots names fwds)`. */
+// local
 function xaAirSroaValuesLoop(blocks, b, nb, acc) {
   if ((b >= nb)) {
     return acc;
@@ -466,6 +486,7 @@ function xaAirSroaValuesLoop(blocks, b, nb, acc) {
 }
 
 /** Discovery pass B over all blocks (terminators included in the reference counts). Returns `(stores tags refs)`. */
+// local
 function xaAirSroaPtrLoop(blocks, b, nb, allocs, st) {
   if ((b >= nb)) {
     return st;
@@ -479,6 +500,7 @@ function xaAirSroaPtrLoop(blocks, b, nb, allocs, st) {
 }
 
 /** Collects the `l.alloc` pointers of all blocks as `name -> (blk idx size hdr)`. */
+// local
 function xaAirSroaAllocsLoop(blocks, b, nb, allocs) {
   if ((b >= nb)) {
     return allocs;
@@ -489,6 +511,7 @@ function xaAirSroaAllocsLoop(blocks, b, nb, allocs) {
 }
 
 /** Runs candidate discovery over a function's blocks. Returns `(roots names fwds)`. */
+// local
 function xaAirSroaDiscover(blocks, nb) {
   const acc = xaAirSroaValuesLoop(blocks, 0n, nb, [new Map(), null, null]);
   const allocs = xaAirSroaAllocsLoop(blocks, 0n, nb, new Map());
@@ -501,6 +524,7 @@ function xaAirSroaDiscover(blocks, nb) {
 }
 
 /** Records every block-reference target of `ops` (and its argument list) into `inc` (name -> list of arg lists). */
+// local
 function xaAirSroaEdges(ops, inc) {
   if ((ops === null)) {
     return inc;
@@ -518,6 +542,7 @@ function xaAirSroaEdges(ops, inc) {
 }
 
 /** Marks block-reference targets of instruction operands (handlers) as ineligible for parameter aliasing. */
+// local
 function xaAirSroaInstTargets(insts, i, n, badt) {
   if ((i >= n)) {
     return badt;
@@ -527,6 +552,7 @@ function xaAirSroaInstTargets(insts, i, n, badt) {
 }
 
 /** Adds every block-reference target name of `ops` to the set `badt`. */
+// local
 function xaAirSroaMarkEdgeTargets(ops, badt) {
   if ((ops === null)) {
     return badt;
@@ -563,6 +589,7 @@ function xaAirSroaCfgLoop(blocks, b, nb, inc, badt) {
 }
 
 /** Forwards aliases through `h.refine` / `h.check` pairs. Returns `(alias . changed)`. */
+// local
 function xaAirSroaAliasFwds(fwds, alias, chg) {
   if ((fwds === null)) {
     return cons(alias, chg);
@@ -578,6 +605,7 @@ function xaAirSroaAliasFwds(fwds, alias, chg) {
 }
 
 /** Common root of argument `j` over every incoming argument list, or nil when one is missing or not an alias of it. */
+// local
 function xaAirSroaCommonRoot(arglists, j, alias, root) {
   if ((arglists === null)) {
     return root;
@@ -596,6 +624,7 @@ function xaAirSroaCommonRoot(arglists, j, alias, root) {
  * Aliases each parameter of one block whose incoming arguments all alias one root; records it in `pmap`
  * (name -> (block . index)). Returns `(alias pmap changed)`.
  */
+// local
 function xaAirSroaAliasBparams(ps, j, bname, arglists, nps, alias, pmap, chg) {
   if ((ps === null)) {
     return [alias, pmap, chg];
@@ -612,6 +641,7 @@ function xaAirSroaAliasBparams(ps, j, bname, arglists, nps, alias, pmap, chg) {
 }
 
 /** True when every incoming argument list has exactly `n` entries. */
+// local
 function xaAirSroaArgLensP(arglists, n) {
   if ((arglists === null)) {
     return true;
@@ -623,6 +653,7 @@ function xaAirSroaArgLensP(arglists, n) {
 }
 
 /** One parameter-aliasing sweep over all eligible blocks. Returns `(alias pmap changed)`. */
+// local
 function xaAirSroaAliasBlocks(blocks, b, nb, inc, badt, alias, pmap, chg) {
   if ((b >= nb)) {
     return [alias, pmap, chg];
@@ -643,6 +674,7 @@ function xaAirSroaAliasBlocks(blocks, b, nb, inc, badt, alias, pmap, chg) {
  * Alias fixpoint over forwarding instructions and block parameters (bounded by `fuel` sweeps).
  * Returns `(alias . pmap)`, `alias` mapping every alias name (roots included) to its root name.
  */
+// local
 /** @param {bigint} fuel */
 function xaAirSroaAliasFix(blocks, inc, badt, fwds, alias, pmap, fuel) {
   const fr = xaAirSroaAliasFwds(fwds, alias, null);
@@ -664,6 +696,7 @@ function xaAirSroaSeedAlias(names, alias) {
 }
 
 /** Active root record of an operand (an alias of a root in `good`), or nil. */
+// local
 function xaAirSroaOpRoot(op, ctx, good) {
   const nm = xaFfiCstrOpVar(op);
   const rn = ((nm === null) ? null : ((nth(1n, ctx)).get(nm) ?? null));
@@ -675,6 +708,7 @@ function xaAirSroaOpRoot(op, ctx, good) {
 }
 
 /** Known i64 integer of an operand (`imm-i` or a propagated i64 constant), or nil. */
+// local
 function xaAirSroaCiOf(op, ci) {
   const k = xaAirSroaImmInt(op);
   if ((!(k === null))) {
@@ -690,6 +724,7 @@ function xaAirSroaCiOf(op, ci) {
 }
 
 /** Known val constant of an operand as `(i . k)` or `(s . name)`, or nil. */
+// local
 function xaAirSroaCvOf(op, cv) {
   const tag = (pairp(op) ? head(op) : null);
   if (al_eq(tag, sym("imm-i"))) {
@@ -727,6 +762,7 @@ function xaAirSroaFoldI64(op, args, ci) {
 }
 
 /** Folds an integer comparison of two non-negative known i64 operands to 'true / 'false, or nil. */
+// local
 function xaAirSroaFoldCmp(op, args, ci) {
   const a = xaAirSroaCiOf(nth(0n, args), ci);
   const b = xaAirSroaCiOf(nth(1n, args), ci);
@@ -745,6 +781,7 @@ function xaAirSroaFoldCmp(op, args, ci) {
 }
 
 /** Folds a fixnum comparison or identity test of two known val constants to 'true / 'false, or nil. */
+// local
 function xaAirSroaFoldVcmp(op, args, cv) {
   const a = xaAirSroaCvOf(nth(0n, args), cv);
   const b = xaAirSroaCvOf(nth(1n, args), cv);
@@ -797,6 +834,7 @@ function xaAirSroaFoldVcmp(op, args, cv) {
  * Field operand a read of root `r` yields, or nil: `l.load` (type `ty`, tagged offset), `h.car` / `h.cdr`, or
  * `h.vec.ref` with a known non-negative index. A header read is resolved separately.
  */
+// local
 function xaAirSroaFieldOp(r, op, args, ci, cv) {
   if (al_equal(op, "l.load")) {
     const ty = xaAirSroaImmType(nth(0n, args));
@@ -834,6 +872,7 @@ function xaAirSroaFieldOp(r, op, args, ci, cv) {
 }
 
 /** True when an `l.load` of root `r` reads its header word. */
+// local
 function xaAirSroaHdrLoadP(r, args) {
   return (
     al_bool((!(xaAirSroaRHdr(r) === null))) &&
@@ -848,6 +887,7 @@ function xaAirSroaHdrLoadP(r, args) {
 }
 
 /** Vector length of an active vector root, from its length slot, or nil. */
+// local
 function xaAirSroaVecLen(r) {
   const s = (xaAirSroaRSlots(r).get(3n) ?? null);
   if ((al_equal(xaAirSroaRKind(r), "vec") && pairp(s) && al_equal(head(s), "i64"))) {
@@ -861,6 +901,7 @@ function xaAirSroaVecLen(r) {
  * Records the constant facts one instruction defines given the active roots: header and field reads, kind tests,
  * vector lengths and the comparisons over them. Returns `(ci cv cb)`.
  */
+// local
 function xaAirSroaConstInst(ins, ctx, good, cs) {
   const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
@@ -955,6 +996,7 @@ function xaAirSroaConstInst(ins, ctx, good, cs) {
 }
 
 /** Constant sweep over one block's instructions. */
+// local
 function xaAirSroaConstInsts(insts, i, n, ctx, good, cs) {
   if ((i >= n)) {
     return cs;
@@ -964,6 +1006,7 @@ function xaAirSroaConstInsts(insts, i, n, ctx, good, cs) {
 }
 
 /** Constant sweeps over all blocks, repeated (bounded by `fuel`) until no new fact appears. Returns `(ci cv cb)`. */
+// local
 /** @param {bigint} fuel @param {bigint} n0 */
 function xaAirSroaConsts(blocks, b, nb, ctx, good, cs, fuel, n0) {
   if ((b >= nb)) {
@@ -987,6 +1030,7 @@ function xaAirSroaSuccNames(blk, cb) {
 }
 
 /** Appends the instruction-level block-reference targets of `insts` to `acc`. */
+// local
 function xaAirSroaInstSuccs(insts, i, n, acc) {
   if ((i >= n)) {
     return acc;
@@ -996,6 +1040,7 @@ function xaAirSroaInstSuccs(insts, i, n, acc) {
 }
 
 /** Prepends the block-reference target names of `ops` to `acc`. */
+// local
 function xaAirSroaEdgeNames(ops, acc) {
   if ((ops === null)) {
     return acc;
@@ -1013,6 +1058,7 @@ function xaAirSroaEdgeNames(ops, acc) {
 }
 
 /** Worklist reachability from the entry block over decided edges. Returns the set of reachable block names. */
+// local
 function xaAirSroaReach(work, blocks, blkidx, cb, seen) {
   if ((work === null)) {
     return seen;
@@ -1035,6 +1081,7 @@ function xaAirSroaReach(work, blocks, blkidx, cb, seen) {
  * Positions of the operands of `args` that alias an active root, as a list of `(pos . root-name)`. An alias nested in
  * a `blk-ref` or `sw-arm` operand (an `h.case` target argument) gets position -1, which no use action accepts.
  */
+// local
 function xaAirSroaAliasArgs(args, j, ctx, good, acc) {
   if ((args === null)) {
     return acc;
@@ -1048,6 +1095,7 @@ function xaAirSroaAliasArgs(args, j, ctx, good, acc) {
 }
 
 /** Worklist walk of nested `blk-ref` / `sw-arm` operands: every active alias found is recorded at position -1. */
+// local
 function xaAirSroaAliasNested(ops, ctx, good, acc) {
   if ((ops === null)) {
     return acc;
@@ -1082,6 +1130,7 @@ function xaAirSroaMarkBad(hits, bad) {
  * 'del (a decided forwarding check whose result `alias` maps to the same root `rn`), `(rep inst)` or
  * `(val dst type operand)` for a field read.
  */
+// local
 function xaAirSroaUseAction(r, rn, pos, ins, cs, alias) {
   const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
@@ -1143,6 +1192,7 @@ function xaAirSroaUseAction(r, rn, pos, ins, cs, alias) {
  * Classifies the instructions of one reachable block. Returns `(bad acts)`, `acts` mapping a root name to its list of
  * `(key . action)`.
  */
+// local
 function xaAirSroaClassifyInsts(insts, i, n, b, ctx, good, cs, bad, acts) {
   if ((i >= n)) {
     return [bad, acts];
@@ -1169,6 +1219,7 @@ function xaAirSroaClassifyInsts(insts, i, n, b, ctx, good, cs, bad, acts) {
  * Checks the block-reference arguments of a reachable terminator: an active alias may only flow into a parameter that
  * aliases the same root. Returns the updated bad set.
  */
+// local
 function xaAirSroaClassifyEdge(bname, args, j, ctx, good, bad) {
   if ((args === null)) {
     return bad;
@@ -1194,6 +1245,7 @@ function xaAirSroaClassifyEdge(bname, args, j, ctx, good, bad) {
 }
 
 /** True when root `rn` may flow into active phi-group parameter `pn`: a parameter or feeding root of the same group. */
+// local
 function xaAirSroaGrpEdgeP(ctx, good, pn, rn) {
   const gid = ((pn === null) ? null : ((nth(6n, ctx)).get(pn) ?? null));
   return (
@@ -1212,6 +1264,7 @@ function xaAirSroaGrpEdgeP(ctx, good, pn, rn) {
 }
 
 /** Name of parameter `j` of block `bname`, or nil. */
+// local
 function xaAirSroaParamNameAt(ctx, bname, j) {
   const bi = ((nth(3n, ctx)).get(bname) ?? null);
   if ((bi === null)) {
@@ -1227,6 +1280,7 @@ function xaAirSroaParamNameAt(ctx, bname, j) {
 }
 
 /** Checks all operands of a reachable terminator (decided branches folded first): a direct alias operand escapes. */
+// local
 function xaAirSroaClassifyTerm(ops, ctx, good, bad) {
   if ((ops === null)) {
     return bad;
@@ -1244,6 +1298,7 @@ function xaAirSroaClassifyTerm(ops, ctx, good, bad) {
 }
 
 /** Classifies every reachable block. Returns `(bad acts)`. */
+// local
 function xaAirSroaClassify(blocks, b, nb, ctx, good, cs, reach, bad, acts) {
   if ((b >= nb)) {
     return [bad, acts];
@@ -1262,6 +1317,7 @@ function xaAirSroaClassify(blocks, b, nb, ctx, good, cs, reach, bad, acts) {
 }
 
 /** Removes the roots of `names` that `bad` holds from the active set. Returns `(good . removed-any)`. */
+// local
 function xaAirSroaDropBad(names, bad, good, chg) {
   if ((names === null)) {
     return cons(good, chg);
@@ -1276,6 +1332,7 @@ function xaAirSroaDropBad(names, bad, good, chg) {
  * Shrinks the active root set to a fixed point: constant facts and reachability come from the active roots only, and a
  * root with an escaping use in a reachable block leaves the set. Returns `(good cs reach acts)`.
  */
+// local
 /** @param {bigint} fuel */
 function xaAirSroaSolve(ctx, good, fuel) {
   const blocks = nth(2n, ctx);
@@ -1297,6 +1354,7 @@ function xaAirSroaSolve(ctx, good, fuel) {
  * Drops every parameter of a phi group that has a parameter or feeding root outside the active set. Returns
  * `(good . removed-any)`.
  */
+// local
 function xaAirSroaGrpProp(gids, gmem, good, chg) {
   if ((gids === null)) {
     return cons(good, chg);
@@ -1327,6 +1385,7 @@ function xaAirSroaAnyInP(xs, s) {
 }
 
 /** Removes every name of `xs` from the set `s`. */
+// local
 function xaAirSroaDelAll(xs, s) {
   if ((xs === null)) {
     return s;
@@ -1339,6 +1398,7 @@ function xaAirSroaDelAll(xs, s) {
  * Builds the rewrite tables of the surviving roots: `(act subst dead drop)` with `act` (key -> action), `subst`
  * (field read dst -> variable), `dead` (alias names) and `drop` (block name -> dropped parameter indices).
  */
+// local
 function xaAirSroaPlan(names, ctx, good, acts, tbl) {
   if ((names === null)) {
     return tbl;
@@ -1356,6 +1416,7 @@ function xaAirSroaPlan(names, ctx, good, acts, tbl) {
 }
 
 /** Marks the defining, allocation and store instruction keys of a surviving root for deletion. */
+// local
 function xaAirSroaPlanDels(keys, act) {
   if ((keys === null)) {
     return act;
@@ -1367,6 +1428,7 @@ function xaAirSroaPlanDels(keys, act) {
 }
 
 /** Adds one root's use actions to `act`, routing variable field reads into `subst`. Returns `(act . subst)`. */
+// local
 function xaAirSroaPlanActs(as, act, subst) {
   if ((as === null)) {
     return cons(act, subst);
@@ -1382,6 +1444,7 @@ function xaAirSroaPlanActs(as, act, subst) {
 }
 
 /** Collects the dead alias names and dropped block parameters of the surviving roots by walking the alias names. */
+// local
 function xaAirSroaPlanAliases(anames, ctx, good, dead, drop) {
   if ((anames === null)) {
     return cons(dead, drop);
@@ -1424,6 +1487,7 @@ function xaAirSroaSubstOps(ops, tbl, acc) {
 }
 
 /** Block reference with the arguments of its target's removed parameters dropped, split ones expanded, rest substituted. */
+// local
 function xaAirSroaSubstBlkRef(op, tbl) {
   return [
     sym("blk-ref"),
@@ -1433,6 +1497,7 @@ function xaAirSroaSubstBlkRef(op, tbl) {
 }
 
 /** Block-reference argument list without the dropped indices `dj`, split indices `sp` expanded, the rest substituted. */
+// local
 function xaAirSroaDropArgs(args, j, dj, sp, tbl, acc) {
   const se = ((args === null) ? null : xaAirSroaAssq(j, sp));
   if ((args === null)) {
@@ -1447,6 +1512,7 @@ function xaAirSroaDropArgs(args, j, dj, sp, tbl, acc) {
 }
 
 /** Entry `(j . specs)` of a split list, or nil. */
+// local
 function xaAirSroaAssq(j, sp) {
   if ((sp === null)) {
     return null;
@@ -1458,6 +1524,7 @@ function xaAirSroaAssq(j, sp) {
 }
 
 /** Pushes the field operands (spec order) of the root an argument into a split parameter aliases onto `acc`. */
+// local
 function xaAirSroaExpand(op, specs, tbl, acc) {
   if ((specs === null)) {
     return acc;
@@ -1471,6 +1538,7 @@ function xaAirSroaExpand(op, specs, tbl, acc) {
 }
 
 /** Facts with `len-of` references renamed through `subst` and dropped when they name a dead alias or a non-variable. */
+// local
 function xaAirSroaFacts(facts, subst, dead, acc) {
   if ((facts === null)) {
     return reverse(acc);
@@ -1490,6 +1558,7 @@ function xaAirSroaFacts(facts, subst, dead, acc) {
 }
 
 /** Materializes a non-variable field operand read into `dst` of type `ty` (`h.const` or `l.add k 0`). */
+// local
 function xaAirSroaRemat(dst, ty, op, src) {
   if (al_equal(ty, "i64")) {
     return xaAirMkInst([[dst, "i64"]], "l.add", [op, [sym("imm-i"), 0n]], null, src, null);
@@ -1499,6 +1568,7 @@ function xaAirSroaRemat(dst, ty, op, src) {
 }
 
 /** Rewrites one block's instructions under the plan. Returns the new instruction list (reversed in `acc`). */
+// local
 function xaAirSroaRwInsts(insts, i, n, b, tbl, acc) {
   if ((i >= n)) {
     return reverse(acc);
@@ -1535,6 +1605,7 @@ function xaAirSroaRwInsts(insts, i, n, b, tbl, acc) {
  * Block parameters without the dropped indices, split ones replaced by their field parameters, the `len-of` facts of
  * the rest renamed like instruction facts.
  */
+// local
 function xaAirSroaRwParams(ps, j, dj, sp, tbl, acc) {
   if ((ps === null)) {
     return reverse(acc);
@@ -1599,6 +1670,7 @@ function xaAirSroaBlkidx(blocks, b, nb, idx) {
  * One SROA round over a function, retried on a loop-versioned copy when nothing changes (extending the guard tails of
  * this pass invocation only when `tails-ok`). Returns `fn` itself when no root survives.
  */
+// local
 function xaAirSroaRound(fn, tailsOk) {
   const r = xaAirSroaRoundCore(fn);
   if (al_eq(r, fn)) {
@@ -1612,6 +1684,7 @@ function xaAirSroaRound(fn, tailsOk) {
  * One SROA round without loop versioning: discovery, aliasing, loop-carried phi groups, the escape fixed point and
  * the rewrite. Returns `fn` itself when no root survives.
  */
+// local
 function xaAirSroaRoundCore(fn) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -1650,6 +1723,7 @@ function xaAirSroaRoundCore(fn) {
 }
 
 /** Rewrites `fn` under the solved active set `sv`: deletions, field substitutions, dropped and split parameters. */
+// local
 function xaAirSroaApply(fn, blocks, nb, ctx, af, gx, sv) {
   const good = nth(0n, sv);
   const t0 = xaAirSroaPlan(nth(5n, ctx), ctx, good, nth(3n, sv), [new Map(), new Map(), new Map(), new Map()]);
@@ -1669,6 +1743,7 @@ function xaAirSroaApply(fn, blocks, nb, ctx, af, gx, sv) {
 }
 
 /** Split table of the surviving group parameters `(p bname j specs)`: block name -> list of `(j . specs)`. */
+// local
 function xaAirSroaPlanSplit(ps, good, spl) {
   if ((ps === null)) {
     return spl;
@@ -1683,6 +1758,7 @@ function xaAirSroaPlanSplit(ps, good, spl) {
 }
 
 /** Field parameters `(name type)` of one split parameter's specs `((slot type name) ...)`, pushed onto `acc`. */
+// local
 function xaAirSroaSpecParams(specs, acc) {
   if ((specs === null)) {
     return acc;
@@ -1692,6 +1768,7 @@ function xaAirSroaSpecParams(specs, acc) {
 }
 
 /** Records the `h.const` symbol or fixnum operand of each destination of one block's instructions into `cvm`. */
+// local
 function xaAirSroaCvInsts(insts, i, n, cvm) {
   if ((i >= n)) {
     return cvm;
@@ -1722,6 +1799,7 @@ function xaAirSroaCvScan(blocks, b, nb, cvm) {
 }
 
 /** Constant immediate a field operand stands for (a symbol or fixnum immediate, or an `h.const` of one), or nil. */
+// local
 function xaAirSroaOpConst(op, cvm) {
   const tag = (pairp(op) ? head(op) : null);
   if (al_eq(tag, sym("var"))) {
@@ -1765,6 +1843,7 @@ function xaAirSroaDefnames(blocks, b, nb, s) {
 }
 
 /** Adds the terminator edges of `ops` leaving block `b` to `inc` as `(str target) -> list of (b . args)`. */
+// local
 function xaAirSroaIncEdges(ops, b, inc) {
   if ((ops === null)) {
     return inc;
@@ -1792,6 +1871,7 @@ function xaAirSroaIncSrc(blocks, b, nb, inc) {
 }
 
 /** True when every incoming edge `(src . args)` of `es` carries exactly `n` arguments. */
+// local
 function xaAirSroaSrcLensP(es, n) {
   if ((es === null)) {
     return true;
@@ -1803,6 +1883,7 @@ function xaAirSroaSrcLensP(es, n) {
 }
 
 /** Adds the unaliased `val` parameters of one block to the candidates `cand` (name -> (block . index)). */
+// local
 function xaAirSroaGcParams(ps, j, bname, alias, cand) {
   if ((ps === null)) {
     return cand;
@@ -1817,6 +1898,7 @@ function xaAirSroaGcParams(ps, j, bname, alias, cand) {
 }
 
 /** Candidate phi parameters: unaliased `val` parameters of blocks eligible for aliasing with uniform incoming edges. */
+// local
 function xaAirSroaGcBlocks(blocks, b, nb, inc, badt, alias, cand) {
   if ((b >= nb)) {
     return cand;
@@ -1840,6 +1922,7 @@ function xaAirSroaGcBlocks(blocks, b, nb, inc, badt, alias, cand) {
  * Class of an incoming argument of a candidate: 'param (a candidate), 'root (an alias of a discovered root), 'ext (a
  * variable passed by a source block of the set `ext-ok`, or by any block when it is `t`), or nil.
  */
+// local
 function xaAirSroaArgClass(op, src, alias, roots, cand, extOk) {
   const nm = xaFfiCstrOpVar(op);
   if ((nm === null)) {
@@ -1856,6 +1939,7 @@ function xaAirSroaArgClass(op, src, alias, roots, cand, extOk) {
 }
 
 /** True when argument `j` of every incoming edge of `es` classifies. */
+// local
 function xaAirSroaGcArgsOk(es, j, alias, roots, cand, extOk) {
   if ((es === null)) {
     return true;
@@ -1867,6 +1951,7 @@ function xaAirSroaGcArgsOk(es, j, alias, roots, cand, extOk) {
 }
 
 /** One greatest-fixed-point sweep dropping candidates with an unclassifiable incoming argument. Returns (cand . changed). */
+// local
 function xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, chg) {
   if ((names === null)) {
     return cons(cand, chg);
@@ -1882,6 +1967,7 @@ function xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, chg) {
 }
 
 /** Coinductive candidate set: sweeps until stable, or no candidate when `fuel` runs out first. */
+// local
 /** @param {bigint} fuel */
 function xaAirSroaGcFix(names, inc, alias, roots, cand, extOk, fuel) {
   const r = xaAirSroaGcSweep(names, inc, alias, roots, cand, extOk, null);
@@ -1895,6 +1981,7 @@ function xaAirSroaGcFix(names, inc, alias, roots, cand, extOk, fuel) {
 }
 
 /** Appends `(p . q)` for every incoming argument `j` of `es` that names a candidate `q`. */
+// local
 function xaAirSroaGcPairsEs(es, j, p, cand, acc) {
   if ((es === null)) {
     return acc;
@@ -1905,6 +1992,7 @@ function xaAirSroaGcPairsEs(es, j, p, cand, acc) {
 }
 
 /** Parameter flow pairs `(p . q)`: candidate `q` passed into candidate `p`. */
+// local
 function xaAirSroaGcPairs(names, inc, cand, acc) {
   if ((names === null)) {
     return acc;
@@ -1929,6 +2017,7 @@ function xaAirSroaLabInit(names, k, lab) {
 }
 
 /** One label sweep: both ends of each pair take the smaller label. Returns (lab . changed). */
+// local
 function xaAirSroaLabSweep(pairs, lab, chg) {
   if ((pairs === null)) {
     return cons(lab, chg);
@@ -1948,6 +2037,7 @@ function xaAirSroaLabSweep(pairs, lab, chg) {
 }
 
 /** Connected-component labels of the flow pairs (bounded sweeps; an unconverged split only forms smaller groups). */
+// local
 /** @param {bigint} fuel */
 function xaAirSroaLabFix(pairs, lab, fuel) {
   const r = xaAirSroaLabSweep(pairs, lab, null);
@@ -1959,6 +2049,7 @@ function xaAirSroaLabFix(pairs, lab, fuel) {
 }
 
 /** Surviving candidates grouped by label: label -> list of names. */
+// local
 function xaAirSroaLabGroups(names, lab, cand, acc) {
   if ((names === null)) {
     return acc;
@@ -1971,6 +2062,7 @@ function xaAirSroaLabGroups(names, lab, cand, acc) {
 }
 
 /** Feeding roots of argument `j` of the edges `es` (a set) and whether an entry value feeds it. Returns (fs . ext). */
+// local
 function xaAirSroaGfEs(es, j, alias, roots, cand, fs, ext) {
   if ((es === null)) {
     return cons(fs, ext);
@@ -1982,6 +2074,7 @@ function xaAirSroaGfEs(es, j, alias, roots, cand, fs, ext) {
 }
 
 /** Feeding roots and entry-value flag of the parameters `ps` of one group. Returns (fs . ext). */
+// local
 function xaAirSroaGf(ps, inc, alias, roots, cand, acc) {
   if ((ps === null)) {
     return acc;
@@ -1992,6 +2085,7 @@ function xaAirSroaGf(ps, inc, alias, roots, cand, acc) {
 }
 
 /** True when every slot of `keys` has the same type in slot maps `a` and `b`. */
+// local
 function xaAirSroaSlotsMatch(keys, a, b) {
   if ((keys === null)) {
     return true;
@@ -2004,6 +2098,7 @@ function xaAirSroaSlotsMatch(keys, a, b) {
 }
 
 /** True when every feeding root of `fs` has the kind, pointer tag, header and slot layout of `r0`. */
+// local
 function xaAirSroaShapesOk(fs, roots, r0) {
   if ((fs === null)) {
     return true;
@@ -2034,6 +2129,7 @@ function xaAirSroaShapesOk(fs, roots, r0) {
 }
 
 /** Constant of slot `k` agreed on by every feeding root of `fs`, or nil. */
+// local
 function xaAirSroaSlotConst(fs, roots, k, cvm, c) {
   if ((fs === null)) {
     return c;
@@ -2051,6 +2147,7 @@ function xaAirSroaSlotConst(fs, roots, k, cvm, c) {
  * Splits the slots of the group shape into `(consts . fields)`: consts maps a slot to `(type . immediate)`, fields lists
  * the varying `(slot . type)` in slot order.
  */
+// local
 function xaAirSroaSlotSplit(keys, r0, fs, roots, cvm, consts, fields) {
   if ((keys === null)) {
     return cons(consts, reverse(fields));
@@ -2067,6 +2164,7 @@ function xaAirSroaSlotSplit(keys, r0, fs, roots, cvm, consts, fields) {
 }
 
 /** True when block `bname` lies on a CFG cycle (it is reachable from one of its successors). */
+// local
 function xaAirSroaOnCycleP(bname, blocks, blkidx) {
   const bi = (blkidx.get(bname) ?? null);
   return (
@@ -2076,6 +2174,7 @@ function xaAirSroaOnCycleP(bname, blocks, blkidx) {
 }
 
 /** True when some parameter of `ps` belongs to a block on a CFG cycle (the group is loop-carried). */
+// local
 function xaAirSroaLoopGrpP(ps, cand, blocks, blkidx) {
   if ((ps === null)) {
     return null;
@@ -2091,6 +2190,7 @@ function xaAirSroaLoopGrpP(ps, cand, blocks, blkidx) {
  * or with an entry value feeding it unless `ext-ok` and the group is loop-carried (only a loop can version on its
  * shape). A group every edge feeds with fresh roots may be acyclic: an `if` or `match` whose arms each build the record.
  */
+// local
 function xaAirSroaMkGroup(ps, bx, inc, alias, roots, cand, cvm, extOk) {
   const fe = xaAirSroaGf(ps, inc, alias, roots, cand, cons(new Map(), null));
   const fs = mapKeys(head(fe));
@@ -2115,6 +2215,7 @@ function xaAirSroaMkGroup(ps, bx, inc, alias, roots, cand, cvm, extOk) {
 }
 
 /** Builds the groups of every component label of `labs`. */
+// local
 function xaAirSroaMkGroups(labs, gm, bx, inc, alias, roots, cand, cvm, extOk, acc) {
   if ((labs === null)) {
     return acc;
@@ -2128,6 +2229,7 @@ function xaAirSroaMkGroups(labs, gm, bx, inc, alias, roots, cand, cvm, extOk, ac
  * Phi groups of a function: candidate parameters every incoming edge feeds with a root alias or another candidate
  * (greatest fixed point), split into connected components. Returns `(cand . groups)`.
  */
+// local
 function xaAirSroaGroups(blocks, nb, inc, badt, alias, roots, cvm, extOk) {
   const cand0 = xaAirSroaGcBlocks(blocks, 0n, nb, inc, badt, alias, new Map());
   const names = mapKeys(cand0);
@@ -2147,6 +2249,7 @@ function xaAirSroaGroups(blocks, nb, inc, badt, alias, roots, cvm, extOk) {
 }
 
 /** Field specs `((slot type name) ...)` of group parameter `p` with fresh names. Returns (specs . taken). */
+// local
 /** @param {bigint} k */
 function xaAirSroaFnames(fields, p, vt, taken, k, acc) {
   if ((fields === null)) {
@@ -2158,6 +2261,7 @@ function xaAirSroaFnames(fields, p, vt, taken, k, acc) {
 }
 
 /** Slot map of a group parameter's root record: the constants plus one field variable per spec. */
+// local
 function xaAirSroaSpecSlots(specs, slots) {
   if ((specs === null)) {
     return slots;
@@ -2167,6 +2271,7 @@ function xaAirSroaSpecSlots(specs, slots) {
 }
 
 /** Root record of a group parameter: the group shape read through its field variables (no defining instruction). */
+// local
 function xaAirSroaPseudoRoot(r0, consts, specs) {
   if (al_equal(xaAirSroaRKind(r0), "pair")) {
     return xaAirSroaMkRoot("pair", 1n, null, new Map(), [[sym("var"), nth(2n, nth(0n, specs))], [sym("var"), nth(2n, nth(1n, specs))]], null, null, null);
@@ -2176,6 +2281,7 @@ function xaAirSroaPseudoRoot(r0, consts, specs) {
 }
 
 /** Adds the parameters of group `g` (number `gid`) to the extension `(roots names gmap gfeed gmem psplit taken)`. */
+// local
 function xaAirSroaGxParams(ps, g, gid, cand, vt, gx) {
   if ((ps === null)) {
     return gx;
@@ -2205,6 +2311,7 @@ function xaAirSroaGxFeed(fs, gid, gfeed) {
 }
 
 /** Adds every group of `gs` to the extension. */
+// local
 /** @param {bigint} gid */
 function xaAirSroaGxLoop(gs, gid, cand, vt, gx) {
   if ((gs === null)) {
@@ -2228,6 +2335,7 @@ function xaAirSroaGxLoop(gs, gid, cand, vt, gx) {
  * Phi-group extension of the discovered roots: `(roots names gmap gfeed gmem psplit taken)`, where group parameters
  * become roots of their own read through fresh field variables.
  */
+// local
 function xaAirSroaGx(blocks, nb, cfg, alias, disc) {
   const gr = xaAirSroaGroups(blocks, nb, xaAirSroaIncSrc(blocks, 0n, nb, new Map()), tail(cfg), alias, nth(0n, disc), xaAirSroaCvScan(blocks, 0n, nb, new Map()), null);
   const gx0 = [nth(0n, disc), nth(1n, disc), new Map(), new Map(), new Map(), null, new Map()];
@@ -2239,6 +2347,7 @@ function xaAirSroaGx(blocks, nb, cfg, alias, disc) {
 }
 
 /** Gives a function whose entry block is a loop header a fresh parameter-passing entry block (`fn` when it is not). */
+// local
 function xaAirSroaEntrySplit(fn) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -2261,6 +2370,7 @@ function xaAirSroaEntrySplit(fn) {
 }
 
 /** Versioned group parameters of the groups `gs` fed by an entry value: block name -> (index -> group). */
+// local
 function xaAirSroaVpMap(gs, cand, vp) {
   if ((gs === null)) {
     return vp;
@@ -2270,6 +2380,7 @@ function xaAirSroaVpMap(gs, cand, vp) {
 }
 
 /** Adds each parameter of group `g` to the versioning map. */
+// local
 function xaAirSroaVpParams(ps, g, cand, vp) {
   if ((ps === null)) {
     return vp;
@@ -2285,6 +2396,7 @@ function xaAirSroaVpParams(ps, g, cand, vp) {
  * handlers or instruction-level block targets. Unknown values may enter from the entry block or from the
  * tail of an earlier version guard (`tails`: block index -> failure edge).
  */
+// local
 function xaAirSroaVplan(fn, tailsOk) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -2307,6 +2419,7 @@ function xaAirSroaVplan(fn, tailsOk) {
 }
 
 /** True when every instruction of `insts` is a side-effect-free guard or copy operation of a version guard chain. */
+// local
 /** @param {bigint} i @param {bigint} n */
 function xaAirSroaVgPureP(insts, i, n) {
   if ((i >= n)) {
@@ -2338,6 +2451,7 @@ function xaAirSroaVgPureP(insts, i, n) {
  * Failure edge of a version guard tail: block `b` named `sroa_vg*` ending in a jump, with one predecessor ending in a
  * guard `br` to it, both holding only guard and copy instructions. Returns the failure edge or nil.
  */
+// local
 function xaAirSroaVgTail(blocks, b, inc) {
   const blk = al_vec_ref(blocks, b);
   const bn = xaAirBlkName(blk);
@@ -2363,6 +2477,7 @@ function xaAirSroaVgTail(blocks, b, inc) {
 }
 
 /** Version guard tails of blocks `b`..: block index -> failure edge. */
+// local
 function xaAirSroaVgTails(blocks, b, nb, inc, acc) {
   if ((b >= nb)) {
     return acc;
@@ -2376,6 +2491,7 @@ function xaAirSroaVgTails(blocks, b, nb, inc, acc) {
  * Second chance for a function the plain round left unchanged: versions its loops whose phi groups an unknown entry
  * value also feeds, kept only when SROA then replaces every guard-built copy.
  */
+// local
 function xaAirSroaVersionTry(fn, tailsOk) {
   const d = xaAirSroaDiscover(xaAirFnBlocks(fn), al_len(xaAirFnBlocks(fn)));
   if ((nth(1n, d) === null)) {
@@ -2403,6 +2519,7 @@ function xaAirSroaVersionTry(fn, tailsOk) {
 }
 
 /** Names an instruction list defines, pushed onto `acc`. */
+// local
 function xaAirSroaInstsDefs(insts, i, n, acc) {
   if ((i >= n)) {
     return acc;
@@ -2412,6 +2529,7 @@ function xaAirSroaInstsDefs(insts, i, n, acc) {
 }
 
 /** Renaming map entries `name -> (var fresh)` for the names `ns`. Returns (vm . taken). */
+// local
 function xaAirSroaClNames(ns, vt, vm, taken) {
   if ((ns === null)) {
     return cons(vm, taken);
@@ -2422,6 +2540,7 @@ function xaAirSroaClNames(ns, vt, vm, taken) {
 }
 
 /** Clone maps of blocks `b`.. (block and SSA names to fresh `_ov` names). Returns (vm bm bi taken). */
+// local
 function xaAirSroaClMaps(blocks, b, nb, vt, bi, vm, bm, taken) {
   if ((b >= nb)) {
     return [vm, bm, bi, taken];
@@ -2435,6 +2554,7 @@ function xaAirSroaClMaps(blocks, b, nb, vt, bi, vm, bm, taken) {
 }
 
 /** Variable operands renamed through `vm`. */
+// local
 function xaAirSroaClVars(ops, vm, acc) {
   if ((ops === null)) {
     return reverse(acc);
@@ -2445,12 +2565,14 @@ function xaAirSroaClVars(ops, vm, acc) {
 }
 
 /** Block reference retargeted through `bm` with renamed arguments. */
+// local
 function xaAirSroaClRef(op, vm, bm) {
   const n = (bm.get(nth(1n, op)) ?? null);
   return [sym("blk-ref"), ((n === null) ? nth(1n, op) : n), xaAirSroaClVars(nth(2n, op), vm, null)];
 }
 
 /** Operands renamed through the clone maps (block references and switch arms included). */
+// local
 function xaAirSroaClOps(ops, vm, bm, acc) {
   if ((ops === null)) {
     return reverse(acc);
@@ -2465,6 +2587,7 @@ function xaAirSroaClOps(ops, vm, bm, acc) {
 }
 
 /** Renamed destinations or parameters: the name from `vm`, the type and the facts (`len-of` renamed) kept. */
+// local
 function xaAirSroaClDsts(ds, vm, acc) {
   if ((ds === null)) {
     return reverse(acc);
@@ -2481,6 +2604,7 @@ function xaAirSroaClDsts(ds, vm, acc) {
 }
 
 /** Renamed copy of an instruction vector. */
+// local
 function xaAirSroaClInsts(insts, i, n, vm, bm, acc) {
   if ((i >= n)) {
     return xaAirListToVec(reverse(acc));
@@ -2501,6 +2625,7 @@ function xaAirSroaClInsts(insts, i, n, vm, bm, acc) {
 }
 
 /** Renamed copies of blocks `b`.. (the original loop version a failed entry guard runs). */
+// local
 function xaAirSroaClBlocks(blocks, b, nb, vm, bm, acc) {
   if ((b >= nb)) {
     return reverse(acc);
@@ -2528,6 +2653,7 @@ function xaAirSroaClBlocks(blocks, b, nb, vm, bm, acc) {
 }
 
 /** Guard builder state `(vt taken bi cnt blocks records cur-name cur-insts)`: fresh SSA name `<base><n>`. */
+// local
 function xaAirSroaVgFresh(base, st) {
   const nm = xaAirOptLicmFresh(base, "", nth(3n, st), nth(0n, st), nth(1n, st));
   return cons(
@@ -2546,6 +2672,7 @@ function xaAirSroaVgFresh(base, st) {
 }
 
 /** Fresh guard block name; returns (name . st). */
+// local
 function xaAirSroaVgFreshBlk(st) {
   const nm = xaAirOptLicmFreshBlk("sroa_vg", nth(3n, st), nth(2n, st));
   return cons(
@@ -2564,6 +2691,7 @@ function xaAirSroaVgFreshBlk(st) {
 }
 
 /** Appends an instruction to the current guard block. */
+// local
 function xaAirSroaVgEmit(ins, st) {
   return [
     nth(0n, st),
@@ -2578,6 +2706,7 @@ function xaAirSroaVgEmit(ins, st) {
 }
 
 /** Emits `(= (<fresh> ty) (op args...))`; returns (var . st). */
+// local
 function xaAirSroaVgDef(base, ty, op, args, st) {
   const nr = xaAirSroaVgFresh(base, st);
   return cons(
@@ -2587,6 +2716,7 @@ function xaAirSroaVgDef(base, ty, op, args, st) {
 }
 
 /** Ends the current guard block with `term` and opens block `next` (nil for none). */
+// local
 function xaAirSroaVgClose(term, next, st) {
   const blk = xaAirMkBlk(-1n, nth(6n, st), null, xaAirListToVec(reverse(nth(7n, st))), term, null);
   return [
@@ -2602,12 +2732,14 @@ function xaAirSroaVgClose(term, next, st) {
 }
 
 /** Ends the current guard block with `br cnd next fail` and continues in a fresh block `next`. */
+// local
 function xaAirSroaVgBr(cnd, fail, st) {
   const nr = xaAirSroaVgFreshBlk(st);
   return xaAirSroaVgClose(xaAirMkTerm("br", [cnd, [sym("blk-ref"), head(nr), null], fail], null, null), head(nr), tail(nr));
 }
 
 /** Emits one equality check per constant slot of `keys` on the refined entry value `ur`, failing to `fail`. */
+// local
 function xaAirSroaVgConsts(keys, consts, ur, fail, st) {
   if ((keys === null)) {
     return st;
@@ -2628,6 +2760,7 @@ function xaAirSroaVgConsts(keys, consts, ur, fail, st) {
 }
 
 /** Loads the varying fields of the refined entry value `ur`. Returns (slot -> (type . var) . st). */
+// local
 function xaAirSroaVgLoads(fields, ur, st, vals) {
   if ((fields === null)) {
     return cons(vals, st);
@@ -2640,6 +2773,7 @@ function xaAirSroaVgLoads(fields, ur, st, vals) {
 }
 
 /** Operand `(type . op)` of slot `k` for the copy: a loaded field, an `h.const` of a `val` constant or the immediate. */
+// local
 function xaAirSroaVgSlotOp(k, vals, consts, st) {
   const v = (vals.get(k) ?? null);
   const c = (consts.get(k) ?? null);
@@ -2654,6 +2788,7 @@ function xaAirSroaVgSlotOp(k, vals, consts, st) {
 }
 
 /** Emits the initializing stores of a raw copy `p` for the slots `keys`. */
+// local
 function xaAirSroaVgStores(keys, p, vals, consts, st) {
   if ((keys === null)) {
     return st;
@@ -2671,6 +2806,7 @@ function xaAirSroaVgStores(keys, p, vals, consts, st) {
 }
 
 /** Emits the elements `k`.. of a boxed vector copy and the `h.vec.new`. Returns (var . st). */
+// local
 function xaAirSroaVgVec(n, k, vals, consts, st, acc) {
   if ((k >= n)) {
     return xaAirSroaVgDef("sroa_vr", "val", "h.vec.new", reverse(acc), st);
@@ -2681,6 +2817,7 @@ function xaAirSroaVgVec(n, k, vals, consts, st, acc) {
 }
 
 /** Emits a fresh record of group `g`'s shape holding the fields of the refined entry value `ur`. Returns (var . st). */
+// local
 function xaAirSroaVgBuild(ur, g, st) {
   const r0 = nth(4n, g);
   const ld = xaAirSroaVgLoads(nth(2n, g), ur, st, new Map());
@@ -2698,6 +2835,7 @@ function xaAirSroaVgBuild(ur, g, st) {
  * Emits the guard and copy of entry value `u` for group `g`: kind and exact header tests, constant slot checks, field
  * loads and a fresh record of the group shape, any failed test jumping to `fail`. Returns (var . st).
  */
+// local
 function xaAirSroaVgExt(u, g, fail, st) {
   const r0 = nth(4n, g);
   const k = xaAirSroaRKind(r0);
@@ -2716,6 +2854,7 @@ function xaAirSroaVgExt(u, g, fail, st) {
 }
 
 /** Entry-value positions `(j . group)` of one entry edge: versioned parameters fed a variable that aliases no root. */
+// local
 /** @param {bigint} j */
 function xaAirSroaVeExts(args, j, gm, vx, acc) {
   if ((args === null)) {
@@ -2735,6 +2874,7 @@ function xaAirSroaVeExts(args, j, gm, vx, acc) {
 }
 
 /** Guards and copies every entry value of `ex`. Returns (index -> copy var . st), recording the copies in `st`. */
+// local
 function xaAirSroaVgExts(ex, args, fail, st, subs) {
   if ((ex === null)) {
     return cons(subs, st);
@@ -2771,6 +2911,7 @@ function xaAirSroaVeSubargs(args, j, subs, acc) {
  * value and continues into the loop, failure takes `bm` (a fixed edge, or the clone of the target under the map `bm`).
  * Returns (edge . st).
  */
+// local
 function xaAirSroaVeEdge(ref, vx, bm, st) {
   const ex = xaAirSroaVeExts(nth(2n, ref), 0n, ((nth(0n, vx)).get(nth(1n, ref)) ?? null), vx, null);
   if ((ex === null)) {
@@ -2791,6 +2932,7 @@ function xaAirSroaVeEdge(ref, vx, bm, st) {
 }
 
 /** Rewrites the entry terminator operands edge by edge. Returns (ops . st). */
+// local
 function xaAirSroaVeOps(ops, vx, bm, st, acc) {
   if ((ops === null)) {
     return cons(reverse(acc), st);
@@ -2810,6 +2952,7 @@ function xaAirSroaVeOps(ops, vx, bm, st, acc) {
 }
 
 /** True when some edge of `ops` feeds an unknown value to a versioned parameter. */
+// local
 function xaAirSroaVeAnyP(ops, vx) {
   if ((ops === null)) {
     return null;
@@ -2828,6 +2971,7 @@ function xaAirSroaVeAnyP(ops, vx) {
  * copy loaded) to versioned parameters gets its own guard chain failing to the tail's failure edge. Returns
  * (fn . copy-names).
  */
+// local
 function xaAirSroaChainExtend(fn, vx) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -2849,6 +2993,7 @@ function xaAirSroaChainExtend(fn, vx) {
 }
 
 /** Blocks with every guard tail terminator routed through new guard chains. Returns (blocks . st). */
+// local
 function xaAirSroaCeBlocks(blocks, b, nb, vx, st, acc) {
   if ((b >= nb)) {
     return cons(reverse(acc), st);
@@ -2879,6 +3024,7 @@ function xaAirSroaCeBlocks(blocks, b, nb, vx, st, acc) {
  * Loop-versioned copy of `fn` under plan `vx`: the entry block, its guard chains, the blocks to optimize and a renamed
  * original copy behind every failed guard. Returns (fn . copy-names).
  */
+// local
 function xaAirSroaVersion(fn, vx) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -2934,6 +3080,7 @@ function xaAirSroaCloAttrsOk(attrs) {
 }
 
 /** True when every parameter spec of `ps` has type `val`. */
+// local
 function xaAirSroaAllValP(ps) {
   if ((ps === null)) {
     return true;
@@ -2969,6 +3116,7 @@ function xaAirSroaLamOkP(fn) {
 }
 
 /** Collects `l.clo.self` results of one block's instructions into the set `s`. */
+// local
 function xaAirSroaSelfInsts(insts, i, n, s) {
   if ((i >= n)) {
     return s;
@@ -2986,6 +3134,7 @@ function xaAirSroaSelfInsts(insts, i, n, s) {
  * Environment rewrite of one block of a lambda: capture loads become cap parameters (`subst`), `l.clo.self` and those
  * loads are deleted (`dels`). Returns `(subst dels)` or nil when the closure itself is used any other way.
  */
+// local
 function xaAirSroaEnvInsts(insts, i, n, b, selfs, ncaps, cps, st) {
   if ((i >= n)) {
     return st;
@@ -3035,6 +3184,7 @@ function xaAirSroaEnvInsts(insts, i, n, b, selfs, ncaps, cps, st) {
 }
 
 /** Environment rewrite over every block of a lambda (terminators may not use the closure). Returns `(subst dels)` or nil. */
+// local
 function xaAirSroaEnvBlocks(blocks, b, nb, selfs, ncaps, cps, st) {
   if (((st === null) || (b >= nb))) {
     return st;
@@ -3047,6 +3197,7 @@ function xaAirSroaEnvBlocks(blocks, b, nb, selfs, ncaps, cps, st) {
 }
 
 /** Instructions of one block without the keys of `dels`. */
+// local
 function xaAirSroaKeepInsts(insts, i, n, b, dels, acc) {
   if ((i >= n)) {
     return xaAirListToVec(reverse(acc));
@@ -3056,6 +3207,7 @@ function xaAirSroaKeepInsts(insts, i, n, b, dels, acc) {
 }
 
 /** Blocks without the deleted instructions; the entry block gets `pre` prepended to its parameters. */
+// local
 function xaAirSroaEnvRebuild(blocks, b, nb, dels, pre, acc) {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
@@ -3088,6 +3240,7 @@ function xaAirSroaCapParams(n, k, vt, taken, acc) {
 }
 
 /** Builds the function `name` taking `pre` (fresh parameter specs) before the parameters of `fn`, over `blocks`. */
+// local
 function xaAirSroaMkLike(fn, name, pre, blocks) {
   return xaAirOptRebuildFn(
     xaAirMkFn(
@@ -3137,11 +3290,13 @@ function xaAirSroaSelfScan(blocks, b, nb, s) {
 }
 
 /** Data kinds under which an unpacked lambda or specialized higher-order function is checked as an inline candidate. */
+// local
 function xaAirSroaCloKinds(dk) {
   return mapPut(mapPut(dk, sym("rt-ok"), true), sym("trap-ok"), true);
 }
 
 /** Fresh module-unique name `<base>__sroa_env<k>`. */
+// local
 /** @param {bigint} k */
 function xaAirSroaCloName(base, fm, pend, k) {
   const nm = (base + ("__sroa_env" + numberToString(k)));
@@ -3153,6 +3308,7 @@ function xaAirSroaCloName(base, fm, pend, k) {
 }
 
 /** Local closure roots of one block: `name -> (target nparams caps)` for each `h.clo.new` of a known lambda. */
+// local
 function xaAirSroaCloInsts(insts, i, n, fm, roots) {
   if ((i >= n)) {
     return roots;
@@ -3189,6 +3345,7 @@ function xaAirSroaCloInsts(insts, i, n, fm, roots) {
 }
 
 /** Local closure roots of a function. */
+// local
 function xaAirSroaCloRoots(blocks, b, nb, fm, roots) {
   if ((b >= nb)) {
     return roots;
@@ -3199,6 +3356,7 @@ function xaAirSroaCloRoots(blocks, b, nb, fm, roots) {
 }
 
 /** Aliases each parameter of the components `labs` fed by exactly one closure root. Returns (alias . pmap). */
+// local
 function xaAirSroaCloAliasGrps(labs, gm, inc, alias, roots, cand, pmap) {
   if ((labs === null)) {
     return cons(alias, pmap);
@@ -3227,6 +3385,7 @@ function xaAirSroaCloAliasPs(ps, rn, alias) {
  * Aliases of the closure roots through block parameters every edge feeds with one closure (greatest fixed point, so a
  * closure carried unchanged around a loop stays known). Returns (alias . pmap).
  */
+// local
 function xaAirSroaCloAlias(blocks, nb, badt, roots) {
   const alias = xaAirSroaSeedAlias(mapKeys(roots), new Map());
   const inc = xaAirSroaIncSrc(blocks, 0n, nb, new Map());
@@ -3247,6 +3406,7 @@ function xaAirSroaCloAlias(blocks, nb, badt, roots) {
  * Site of a closure use at operand `pos` of instruction `ins`, or nil when it escapes: 'fc (`rt_b_funcall`), 'clo
  * (`call.clo`) with the target's arity, or `(hof . name)` (the closure passed to a known function).
  */
+// local
 function xaAirSroaCloSite(ins, pos, info, fm, fname) {
   const op = al_str(xaAirInstOp(ins));
   const args = xaAirInstArgs(ins);
@@ -3279,6 +3439,7 @@ function xaAirSroaCloSite(ins, pos, info, fm, fname) {
 }
 
 /** Classifies the closure uses of one block's instructions. Returns `(bad sites)`, sites mapping a root to `(key . site)`. */
+// local
 function xaAirSroaCloClsInsts(insts, i, n, b, cctx, st) {
   if ((i >= n)) {
     return st;
@@ -3303,6 +3464,7 @@ function xaAirSroaCloClsInsts(insts, i, n, b, cctx, st) {
  * Classifies a terminator: a `tailcall.clo` of a closure with matching arity is a 'tail site (keyed -1-b); other
  * operands escape unless they are edges into a parameter aliasing the same closure.
  */
+// local
 function xaAirSroaCloClsTerm(term, b, cctx, st) {
   const args = xaAirTermArgs(term);
   const good = nth(0n, cctx);
@@ -3322,6 +3484,7 @@ function xaAirSroaCloClsTerm(term, b, cctx, st) {
 }
 
 /** Classifies the closure uses of every block. Returns `(bad sites)`. */
+// local
 function xaAirSroaCloCls(blocks, b, nb, cctx, st) {
   if ((b >= nb)) {
     return st;
@@ -3334,6 +3497,7 @@ function xaAirSroaCloCls(blocks, b, nb, cctx, st) {
 }
 
 /** Closure analysis of a function: `(roots alias pmap bad sites)` for the closure roots `roots`. */
+// local
 function xaAirSroaCloAnalyze(fn, roots, fm) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -3355,6 +3519,7 @@ function xaAirSroaCloAnalyze(fn, roots, fm) {
 }
 
 /** First closure root of `rns` free of escapes with at least one site, or nil. */
+// local
 function xaAirSroaCloPick(rns, an) {
   if ((rns === null)) {
     return null;
@@ -3366,6 +3531,7 @@ function xaAirSroaCloPick(rns, an) {
 }
 
 /** First higher-order site `(key . (hof . name))` among `sites`, or nil. */
+// local
 function xaAirSroaCloHofSite(sites) {
   if ((sites === null)) {
     return null;
@@ -3377,6 +3543,7 @@ function xaAirSroaCloHofSite(sites) {
 }
 
 /** Instruction at key `key` of a block vector. */
+// local
 function xaAirSroaInstAt(blocks, key) {
   return al_vec_ref(xaAirBlkInsts(al_vec_ref(blocks, al_wrap(al_div(key, 1048576n)))), al_mod(key, 1048576n));
 }
@@ -3403,6 +3570,7 @@ function xaAirSroaParamVars(ps, acc) {
 }
 
 /** Direct call of a devirtualized closure site: `(call (sym tgt) caps... rest...)` with the site's results and facts. */
+// local
 function xaAirSroaCloCall(ins, tgt, caps, rest) {
   return xaAirMkInst(
     xaAirInstDsts(ins),
@@ -3415,6 +3583,7 @@ function xaAirSroaCloCall(ins, tgt, caps, rest) {
 }
 
 /** Instruction replacements of the direct sites `sites` (key -> inst) for target `tgt` and captured operands `caps`. */
+// local
 function xaAirSroaCloReps(sites, blocks, tgt, caps, reps) {
   if ((sites === null)) {
     return reps;
@@ -3431,6 +3600,7 @@ function xaAirSroaCloReps(sites, blocks, tgt, caps, reps) {
  * Terminator replacements of the tail sites (block -> (extra-inst . term)): a direct `tailcall` when `spec`, else a
  * direct call returning its result. Returns (treps . taken).
  */
+// local
 function xaAirSroaCloTreps(sites, blocks, tgt, caps, spec, vt, taken, treps) {
   if ((sites === null)) {
     return cons(treps, taken);
@@ -3449,6 +3619,7 @@ function xaAirSroaCloTreps(sites, blocks, tgt, caps, spec, vt, taken, treps) {
 }
 
 /** Dropped alias parameters of closure root `rn`: block name -> indices. */
+// local
 function xaAirSroaCloDrop(ps, alias, pmap, rn, drop) {
   if ((ps === null)) {
     return drop;
@@ -3463,6 +3634,7 @@ function xaAirSroaCloDrop(ps, alias, pmap, rn, drop) {
 }
 
 /** Instructions of one block under the replacements `reps`, reversed onto `acc`. */
+// local
 function xaAirSroaCloRwInsts(insts, i, n, b, reps, acc) {
   if ((i >= n)) {
     return acc;
@@ -3476,6 +3648,7 @@ function xaAirSroaCloRwInsts(insts, i, n, b, reps, acc) {
  * Rewrites every block for closure devirtualization: replaced instructions and terminators, alias parameters and
  * their edge arguments dropped.
  */
+// local
 function xaAirSroaCloRw(blocks, b, nb, reps, treps, drop, acc) {
   if ((b >= nb)) {
     return xaAirListToVec(reverse(acc));
@@ -3515,6 +3688,7 @@ function xaAirSroaCloRw(blocks, b, nb, reps, treps, drop, acc) {
  * Devirtualized blocks of closure root `rn` under analysis `an`: every site calls `tgt` with `caps` directly (tail sites
  * as a direct tailcall when `spec`), alias parameters dropped, plus the extra dropped parameters `drop0`.
  */
+// local
 function xaAirSroaCloApply(blocks, an, rn, tgt, caps, spec, drop0) {
   const sites = ((nth(4n, an)).get(rn) ?? null);
   const nb = al_len(blocks);
@@ -3523,6 +3697,7 @@ function xaAirSroaCloApply(blocks, an, rn, tgt, caps, spec, drop0) {
 }
 
 /** True when no block of `blocks` ends in a direct or unknown tail call. */
+// local
 /** @param {bigint} b @param {bigint} nb */
 function xaAirSroaNoTailP(blocks, b, nb) {
   if ((b >= nb)) {
@@ -3538,6 +3713,7 @@ function xaAirSroaNoTailP(blocks, b, nb) {
 }
 
 /** True when a site list holds a tail site. */
+// local
 function xaAirSroaHasTailP(sites) {
   if ((sites === null)) {
     return null;
@@ -3552,6 +3728,7 @@ function xaAirSroaHasTailP(sites) {
  * Specialization `name` of higher-order function `h` for a closure passed as its parameter `idx`: the parameter becomes
  * leading capture parameters and every call of it a direct call of `tgt`. Nil when `h` uses the closure otherwise.
  */
+// local
 function xaAirSroaHofSpec(h, idx, tgt, nparams, ncaps, name, fm) {
   const blocks = xaAirFnBlocks(h);
   const nb = al_len(blocks);
@@ -3589,6 +3766,7 @@ function xaAirSroaHofSpec(h, idx, tgt, nparams, ncaps, name, fm) {
 }
 
 /** True when an operand list names one of the functions of `pend` by symbol. */
+// local
 function xaAirSroaNamesPendP(ops, pend) {
   if ((ops === null)) {
     return null;
@@ -3600,6 +3778,7 @@ function xaAirSroaNamesPendP(ops, pend) {
 }
 
 /** True when some instruction of `insts` names a function of `pend`. */
+// local
 /** @param {bigint} i @param {bigint} n */
 function xaAirSroaInstsPendP(insts, i, n, pend) {
   if ((i >= n)) {
@@ -3612,6 +3791,7 @@ function xaAirSroaInstsPendP(insts, i, n, pend) {
 }
 
 /** True when some block still refers to a function of `pend` (an unpacked lambda the inliner did not splice). */
+// local
 /** @param {bigint} b @param {bigint} nb */
 function xaAirSroaRefsPendP(blocks, b, nb, pend) {
   if ((b >= nb)) {
@@ -3629,6 +3809,7 @@ function xaAirSroaRefsPendP(blocks, b, nb, pend) {
 }
 
 /** Instructions of one block without the unused `h.clo.new` of the devirtualized closures `names`. */
+// local
 /** @param {bigint} i @param {bigint} n */
 function xaAirSroaDeadCloInsts(insts, i, n, names, uses, acc) {
   if ((i >= n)) {
@@ -3648,6 +3829,7 @@ function xaAirSroaDeadCloInsts(insts, i, n, names, uses, acc) {
 }
 
 /** Blocks without the unused allocations of the devirtualized closures. */
+// local
 /** @param {bigint} b @param {bigint} nb */
 function xaAirSroaDeadCloBlks(blocks, b, nb, names, uses, acc) {
   if ((b >= nb)) {
@@ -3672,6 +3854,7 @@ function xaAirSroaDeadCloBlks(blocks, b, nb, names, uses, acc) {
  * Devirtualizes the higher-order site `site` of closure `rn` (unpacked lambda `ename`): the callee is specialized for
  * the closure and inlined. Returns the new function, or nil when specialization or inlining fails.
  */
+// local
 function xaAirSroaCloHof(fn, an, rn, site, ename, fm, dk, pend) {
   const info = ((nth(0n, an)).get(rn) ?? null);
   const hname = nth(1n, tail(site));
@@ -3699,6 +3882,7 @@ function xaAirSroaCloHof(fn, an, rn, site, ename, fm, dk, pend) {
  * One devirtualization step for closure `rn`: its unpacked lambda `ef` replaces either one higher-order site
  * (specialized and inlined) or every direct site. Returns the new function, or nil when the step is not possible.
  */
+// local
 function xaAirSroaCloStep(fn, an, rn, ef, fm, dk, pend) {
   const sites = ((nth(4n, an)).get(rn) ?? null);
   const hs = xaAirSroaCloHofSite(sites);
@@ -3722,6 +3906,7 @@ function xaAirSroaCloStep(fn, an, rn, ef, fm, dk, pend) {
  * Devirtualizes the local closures of `fn` one step at a time (bounded by `fuel`; closures in `skip` failed). Returns
  * `(fn pend names)`: the unpacked lambdas still to inline and the devirtualized closure names.
  */
+// local
 /** @param {bigint} fuel */
 function xaAirSroaCloIter(fn, fm, dk, pend, names, skip, fuel) {
   const blocks = xaAirFnBlocks(fn);
@@ -3747,6 +3932,7 @@ function xaAirSroaCloIter(fn, fm, dk, pend, names, skip, fuel) {
  * Devirtualizes the escape-free local closures of one `-O2` (`loop-opt`) function: every unpacked lambda is inlined and
  * the dead closure allocations dropped, or `fn` is returned unchanged when any unpacked call would remain.
  */
+// local
 function xaAirSroaCloFn(fn, fm, dk) {
   if ((!(al_truthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt"))))) {
     return fn;
@@ -3803,6 +3989,7 @@ function xaAirSroaCloFns(fns, dk) {
  * `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a
  * function that had none, so no other pass can have retargeted their failure edges.
  */
+// local
 /** @param {bigint} fuel */
 function xaAirSroaFnLoop(fn, fuel, tailsOk) {
   if ((fuel <= 0n)) {
@@ -3818,12 +4005,14 @@ function xaAirSroaFnLoop(fn, fuel, tailsOk) {
 }
 
 /** True when some block of `fn` is a loop-version guard block (`sroa_vg*`). */
+// local
 function xaAirSroaHasVgP(fn) {
   const bi = xaAirSroaBlkidx(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)), new Map());
   return xaAirSroaVgNameInP(mapKeys(bi));
 }
 
 /** True when some name of `ns` starts with `sroa_vg`. */
+// local
 function xaAirSroaVgNameInP(ns) {
   if ((ns === null)) {
     return null;
@@ -3988,6 +4177,7 @@ function xaAirOptSroaInlKinds(fn, dataKinds) {
 }
 
 /** True when every block ending in `trap` is marked `cold`. */
+// local
 function xaAirSroaTrapsColdP(blocks, b, nb) {
   if ((b >= nb)) {
     return true;
@@ -4005,6 +4195,7 @@ function xaAirSroaTrapsColdP(blocks, b, nb) {
 }
 
 /** True when some block returns a record it allocates itself (`l.tag`, `h.vec.new` or `h.cons` result). */
+// local
 function xaAirSroaReturnsFreshP(blocks, b, nb) {
   if ((b >= nb)) {
     return null;
@@ -4026,6 +4217,7 @@ function xaAirSroaReturnsFreshP(blocks, b, nb) {
 }
 
 /** True when `insts` define `v` by a fresh-record instruction. */
+// local
 function xaAirSroaDefinedFreshP(insts, i, n, v) {
   if ((i >= n)) {
     return null;

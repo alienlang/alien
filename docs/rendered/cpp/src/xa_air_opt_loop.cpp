@@ -693,6 +693,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Number of code-emitting instructions (free re-tags and constants excluded) of the blocks `bids`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ninsts(auto bids, auto blocks, int64_t acc) {
   if (al_is_null(bids)) {
     return acc;
@@ -707,6 +708,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Adds the code-emitting instructions of insts[i..n) to a count.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ncost(auto insts, int64_t i, int64_t n, int64_t acc) {
   if (i >= n) {
     return acc;
@@ -721,6 +723,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Facts of a fact list without `len-of` entries (which would name values of another scope).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_local_facts(auto facts, auto acc) {
   if (al_is_null(facts)) {
     return al_reverse(acc);
@@ -732,6 +735,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Block references of a terminator operand list (`blk-ref` operands and `sw-arm` targets), in order.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_refs(auto args, auto acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
@@ -764,6 +768,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Block references among `refs` that target block `name`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_refs_to(auto refs, auto name, auto acc) {
   if (al_is_null(refs)) {
     return al_reverse(acc);
@@ -786,6 +791,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Rewrites one block reference: its target renamed through `bmap`, and `extra` appended to its arguments when it
 /// targets `ext-name`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_rt_ref(auto r, auto bmap, auto ext_name, auto extra) {
   const auto args = al_if(al_equal(al_nth(int64_t{1}, r), ext_name), [&]() { return al_append(al_nth(int64_t{2}, r), extra); }, [&]() { return al_nth(int64_t{2}, r); });
   return al_list(
@@ -796,6 +802,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Rewrites the block references of a terminator operand list (see xa-air-opt-loop-rt-ref).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_rt_args(auto args, auto bmap, auto ext_name, auto extra, auto acc) {
   if (al_is_null(args)) {
     return al_reverse(acc);
@@ -821,6 +828,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Terminator with its targets renamed through `bmap` and `extra` arguments appended on the edge to `ext-name`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_rt_term(auto term, auto bmap, auto ext_name, auto extra) {
   if (al_is_null(term)) {
     return term;
@@ -835,6 +843,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Block with a replaced instruction vector and terminator.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_with(auto blk, auto insts, auto term) {
   return xa_air_mk_blk(
     xa_air_blk_id(blk),
@@ -878,6 +887,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every block reference targets a body block.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_refs_in_p(auto refs, auto body, auto blkidx) {
   if (al_is_null(refs)) {
     return true;
@@ -966,6 +976,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_join_in_args(auto u, auto lp, auto fx) {
   const auto site = al_if(al_truthy(xa_air_opt_licm_var_p(u)), [&]() { return xa_air_opt_licm_site(al_nth(int64_t{1}, u), al_at_c<2>(fx), al_at_c<0>(fx)); }, [&]() { return nullptr; });
   const auto m = al_if((al_is_pair(site) && al_is_null(al_nth(int64_t{1}, site))), [&]() { return al_nth(int64_t{0}, site); }, [&]() { return nullptr; });
@@ -991,6 +1002,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_inv_wl(auto ws, auto want, auto lp, auto fx, auto seen, int64_t n) {
   if (al_is_null(ws)) {
     return true;
@@ -1019,6 +1031,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
 /// non-header body joins, as xa-air-opt-loop-fwd's merged latch).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_inv_param_p(auto vn, auto lp, auto fx) {
   const auto k = xa_air_opt_loop_param_idx(
     xa_air_blk_params(al_vec_ref(al_at_c<0>(fx), al_at_c<0>(lp))),
@@ -1081,6 +1094,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when `(l.load (type i64) V (i off))` reads the immutable length word of a packed vector (off 3) or string
 /// (off 6) whose kind V's facts prove.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_len_load_p(auto op, auto args, auto fx) {
   return al_and(
     al_equal(op, "l.load"),
@@ -1130,6 +1144,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when a fact list carries `(len-of V)` where V is a proven packed vector or string that is loop invariant.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_len_fact_p(auto facts, auto lp, auto fx) {
   if (al_is_null(facts)) {
     return nullptr;
@@ -1153,6 +1168,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// True when variable operand `n` of loop `lp` is the length word of a loop-invariant or length-stable
 /// (xa-air-opt-loop-lenstable-p) packed vector or string (loaded or carrying a propagated `(len-of V)` fact), or that
 /// word shifted left by 3 (the limit a raw tagged index is checked against).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_len_opnd_p(auto n, auto lp, auto fx, int64_t d) {
   const auto ni = xa_air_opt_loop_def(al_nth(int64_t{1}, n), fx);
   const auto nop = al_if(al_is_null(ni), [&]() { return ""; }, [&]() { return xa_air_opt_licm_opstr(xa_air_inst_op(ni)); });
@@ -1223,6 +1239,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Variable case of xa-air-opt-loop-mat: outside values stay, invariant header parameters map through `am`, and pure
 /// or length-word instructions of the body are re-emitted over materialized operands.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_mat_var(auto vn, auto lp, auto fx, auto am, auto ms, auto d) {
   const auto site = xa_air_opt_licm_site(vn, al_at_c<2>(fx), al_at_c<0>(fx));
   if (al_is_null(site)) {
@@ -1243,6 +1260,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// True unless `(l.val.bits A)` reads a `val` not proven a non-pointer (by a fact or a dominating tag test) in a loop
 /// with a safepoint (or an unknown or region op): the raw bits of a heap pointer taken at the loop entry go stale once
 /// the loop moves the object, the rule LICM follows (xa-air-opt-licm-stable-p).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_bits_ok_p(auto op, auto args, auto lp, auto fx) {
   return al_or(
     (!(al_equal(op, "l.val.bits"))),
@@ -1292,6 +1310,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// true arm: the true block is the header entered from outside only from the branch, or a block other than the entry
 /// (whose implicit function-entry edge no predecessor list shows) that the branch alone enters and that dominates the
 /// header. A then never moves, so its raw bits are stable across safepoints.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_imm_dom_p(auto an, auto lp, auto fx, int64_t b, int64_t n) {
   const auto d = xa_sb_get_val(b, al_at_c<5>(fx));
   const auto term = al_if((al_is_int(d) && (!(d == b))), [&]() { return xa_air_blk_term(al_vec_ref(al_at_c<0>(fx), d)); }, [&]() { return nullptr; });
@@ -1348,6 +1367,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when operand `c` is `(l.eq (l.and (l.val.bits A) 7) k)` with k 0 or 7 and A the `val` named `an`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_tag_test_p(auto c, auto an, auto fx) {
   const auto ca = al_if(al_equal(xa_air_opt_loop_def_op(c, fx), "l.eq"), [&]() { return xa_air_opt_loop_def_args(c, fx); }, [&]() { return nullptr; });
   const auto k = xa_air_opt_loop_imm(al_nth(int64_t{1}, ca));
@@ -1370,6 +1390,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Instruction case of xa-air-opt-loop-mat (single non-`b1`, non-`ptr` result; total pure op or length word; raw
 /// bits only of a proven non-pointer). The length word of a vector length-equal to a length-stable header parameter
 /// reads that parameter's entry operand (xa-air-opt-loop-stable-len-hp). Equal re-emitted instructions are shared.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_mat_ins(auto ins, auto lp, auto fx, auto am, auto ms, auto d) {
   const auto op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
   const auto dsts = xa_air_inst_dsts(ins);
@@ -1416,6 +1437,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Materializes an operand list: (operands . state), or nil when any operand varies.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_mat_args(auto args, auto lp, auto fx, auto am, auto ms, auto d, auto acc) {
   if (al_is_null(args)) {
     return al_cons(al_reverse(acc), ms);
@@ -1450,6 +1472,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Parameter map sending each header parameter to itself (for invariance probes).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_identity_am(auto lp, auto fx) {
   return xa_air_vsum_bind_map(
     xa_air_blk_params(al_vec_ref(al_at_c<0>(fx), al_at_c<0>(lp))),
@@ -1463,6 +1486,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Continue relation ("lt" "le" "gt" "ge" "ne") of a loop that stays on the true arm of a compare `op` (on its false arm
 /// when `inv`), or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_rel(auto op, auto inv) {
   if (al_equal(op, "l.lt")) {
     if (al_truthy(inv)) {
@@ -1506,6 +1530,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// (Y . k) when operand `a` is `(l.add Y (i k))` (either order) with k in 1..2^20, else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_goff(auto a, auto fx) {
   const auto args = al_if(al_equal(xa_air_opt_loop_def_op(a, fx), "l.add"), [&]() { return xa_air_opt_loop_def_args(a, fx); }, [&]() { return nullptr; });
   const auto k0 = xa_air_opt_loop_imm(al_nth(int64_t{1}, args));
@@ -1523,6 +1548,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// (x l incl k eq) of continue relation `rel` over the compare operands (P Q): the loop runs while X + k < L (incl nil)
 /// or X + k <= L (incl t), or while X != L (eq t), L invariant. Mode 0 accepts only the strict k = 0 forms.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_gform(auto rel, auto ca, auto lp, auto fx, int64_t gm) {
   const auto pq = (al_equal(rel, "lt") || al_equal(rel, "le"));
   const auto ne = al_equal(rel, "ne");
@@ -1548,6 +1574,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// satisfy the relation of xa-air-opt-loop-gform. inv-p marks continuing on the false arm: mode 0 accepts `l.lt X L`
 /// or `l.gt L X`, or the inverted `l.ge X L` or `l.le L X` that `(if (>= i n) done ...)` lowers to; mode 1 adds
 /// inclusive, offset (`(fx<= (fx+ i 4) n)`) and `l.eq`/`l.ne` guards. Else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_guard_at(auto b, auto lp, auto fx, int64_t gm) {
   const auto term = xa_air_blk_term(al_vec_ref(al_at_c<0>(fx), b));
   const auto args = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -1596,6 +1623,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Next block of the header's spine after body block `b` of loop `lp`: b ends in a branch with one arm outside the
 /// body and the other entering a non-header block that b alone enters, which is returned; else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_spine_next(auto b, auto lp, auto fx) {
   const auto rs = xa_air_opt_loop_blk_refs(al_vec_ref(al_at_c<0>(fx), b));
   const auto r1 = al_if((xa_list_len(rs) == int64_t{2}), [&]() { return al_get(al_at_c<1>(fx), al_nth(int64_t{1}, al_nth(int64_t{0}, rs))); }, [&]() { return nullptr; });
@@ -1625,6 +1653,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Guard of loop `lp` at block `b` (xa-air-opt-loop-guard-at) or, in mode 2, at a block of the header's spine
 /// (xa-air-opt-loop-spine-next, at most 4 deep), a deeper ordered guard beating the first `l.ne` one (`best`): the body
 /// past the guard is entered only through its continuing arm, and earlier spine exits just leave the loop sooner.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_guard_sp(auto b, auto lp, auto fx, int64_t gm, int64_t n, auto best) {
   const auto g = xa_air_opt_loop_guard_at(b, lp, fx, ((gm > int64_t{1}) ? int64_t{1} : gm));
   const auto nx = al_if(((gm < int64_t{2}) || (n >= int64_t{4})), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_spine_next(b, lp, fx); });
@@ -1660,6 +1689,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Step c of `(l.add X (i c))` or `(l.add (i c) X)` over the IV value of `p`, or nil (c > 0, below 2^20, a
 /// multiple of 8 when p is tagged).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_add_step(auto op, auto args, auto p, auto pval, auto fx) {
   const auto c0 = al_if((xa_list_len(args) == int64_t{2}), [&]() { return xa_air_opt_loop_imm(al_nth(int64_t{1}, args)); }, [&]() { return nullptr; });
   const auto c1 = al_if((xa_list_len(args) == int64_t{2}), [&]() { return xa_air_opt_loop_imm(al_nth(int64_t{0}, args)); }, [&]() { return nullptr; });
@@ -1707,6 +1737,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
 /// operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_join_iv(auto ws, auto p, auto pval, auto lp, auto fx, auto c, auto ovf, auto rs, auto seen, int64_t n) {
   if (al_is_null(ws)) {
     if (al_is_int(c)) {
@@ -1761,6 +1792,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
 /// `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ovf_edge(auto q, auto mname, auto j, auto lp, auto p, auto fx) {
   const auto blocks = al_at_c<0>(fx);
   const auto al = xa_air_opt_loop_edge_args(al_vec_ref(blocks, q), mname);
@@ -1796,6 +1828,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// ('slow r flag) when block r ends in `br flag Q X` whose true arm is block q and false arm another block.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_slow_edge(auto q, auto r, auto blocks) {
   const auto term = xa_air_blk_term(al_vec_ref(blocks, r));
   const auto args = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -1815,6 +1848,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Folds the edge classes of an overflow-merge latch value into (c flag slow-rs), or nil when inconsistent.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ovf_fold(auto qs, auto mname, auto j, auto lp, auto p, auto fx, auto c, auto flag, auto rs) {
   if (al_is_null(qs)) {
     if (al_is_int(c) && (!al_is_null(flag))) {
@@ -1862,6 +1896,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Overflow-merge step (c slow-rs) of a tagged latch value `u` that is a body block parameter, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ovf_step(auto u, auto lp, auto p, auto fx) {
   const auto site = al_if(al_truthy(xa_air_opt_licm_var_p(u)), [&]() { return xa_air_opt_licm_site(al_nth(int64_t{1}, u), al_at_c<2>(fx), al_at_c<0>(fx)); }, [&]() { return nullptr; });
   const auto m = al_if((al_is_pair(site) && al_is_null(al_nth(int64_t{1}, site))), [&]() { return al_nth(int64_t{0}, site); }, [&]() { return nullptr; });
@@ -1898,6 +1933,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Induction record of loop `lp` under guard mode `gm` (xa-air-opt-loop-guard-sp), or nil. A tagged IV must carry the
 /// `fix` fact: its raw bits then never move under a GC, so every `(l.val.bits p)` agrees. inv-p marks an inverted
 /// guard (exit on the true arm), gblk is the guard block; an `l.ne`/`l.eq` guard needs a power-of-two step.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_iv_x(auto lp, auto fx, int64_t gm) {
   const auto g = xa_air_opt_loop_guard_sp(al_at_c<0>(lp), lp, fx, gm, int64_t{0}, nullptr);
   const auto h = al_at_c<0>(lp);
@@ -2027,6 +2063,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Adds fresh names for the destinations of insts[i..n) to the value map: returns (vmap . taken).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_name_insts(auto insts, int64_t i, int64_t n, auto fx, auto vmap, auto taken) {
   if (i >= n) {
     return al_cons(vmap, taken);
@@ -2044,6 +2081,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Fresh block and value names for a clone of `blks` (block records): returns #(bmap vmap taken).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_name_blks(auto blks, auto fx, auto sfx, auto bmap, auto vmap, auto taken) {
   if (al_is_null(blks)) {
     return std::vector<AlVal>{bmap, vmap, taken};
@@ -2111,6 +2149,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Instructions of a cloned block: operands substituted and destinations renamed.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ren_insts(auto insts, int64_t i, int64_t n, auto vmap, auto acc) {
   if (i >= n) {
     return xa_air_list_to_vec(al_reverse(acc));
@@ -2134,6 +2173,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Clone of one block under (bmap vmap): renamed parameters, instructions, edge arguments and in-loop targets.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_clone_blk(auto blk, auto bmap, auto vmap) {
   const auto insts = xa_air_blk_insts(blk);
   return xa_air_mk_blk(
@@ -2163,6 +2203,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Tail-recursive list loop of xa-air-opt-loop-clone.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_clone_list(auto blks, auto bmap, auto vmap, auto acc) {
   if (al_is_null(blks)) {
     return al_reverse(acc);
@@ -2191,6 +2232,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Replaces, in a block list, the block named `name` by the block record `nblk`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_replace_named(auto blks, auto name, auto nblk, auto acc) {
   if (al_is_null(blks)) {
     return al_reverse(acc);
@@ -2330,6 +2372,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Map of every destination name of the instructions `insts`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fold_defs(auto insts, auto m) {
   if (al_is_null(insts)) {
     return m;
@@ -2342,6 +2385,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Map of the variable operands of `cs` that `defs` defines (folded during the walk).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fold_pend(auto cs, auto defs, auto m) {
   if (al_is_null(cs)) {
     return m;
@@ -2359,6 +2403,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
 /// (acc . state), acc nil before the first. Returns the pair.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fold_outs(auto op, auto cs, auto defs, auto seen, auto s, auto fx) {
   if (al_is_null(cs)) {
     return s;
@@ -2379,6 +2424,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fold_one(auto op, auto c, auto acc, auto ms, auto fx) {
   const auto z = xa_air_opt_loop_emit(
     ms,
@@ -2404,6 +2450,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
 /// flag among its destinations is folded once. Returns (acc . state).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fold_walk(auto op, auto insts, auto pend, auto acc, auto ms, auto fx) {
   if (al_is_null(insts)) {
     return al_cons(acc, ms);
@@ -2432,6 +2479,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fold_dsts(auto op, auto ds, auto pend, auto acc, auto ms, auto fx) {
   if (al_is_null(ds)) {
     return std::vector<AlVal>{pend, acc, ms};
@@ -2473,6 +2521,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Common variable name passed at parameter index `k` by all outside predecessors `outs` into `hname`, or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_outs_same_var(auto outs, auto hname, int64_t k, auto blocks, auto cur) {
   if (al_is_null(outs)) {
     return cur;
@@ -2489,6 +2538,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Merges propagatable facts (`fix`, `kind`, and dominating `len-of`) from `src-facts` into `dst-facts`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_merge_facts(auto src_facts, auto dst_facts, auto pty, auto h, auto fx, auto changed) {
   if (al_is_null(src_facts)) {
     return al_cons(dst_facts, changed);
@@ -2523,6 +2573,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Propagates invariant facts into the parameters of one loop header `h`: returns (new-params extra-fm changed-p).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_prop_params(auto ps, int64_t k, auto h, auto hname, auto latches, auto outs, auto fx, auto fm, auto acc, auto changed) {
   if (al_is_null(ps)) {
     return al_list(al_reverse(acc), fm, changed);
@@ -2567,6 +2618,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Walks RPO headers (outer before inner) propagating invariant `kind`, `fix` and `len-of` facts across nested loops.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_prop_hdrs(auto rpo, auto fx, auto rm, auto fm, auto changed) {
   if (al_is_null(rpo)) {
     return al_cons(rm, changed);
@@ -2634,6 +2686,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Propagates invariant vector/string `kind`, `fix`, and dominating `len-of` facts across the nested loop headers of
 /// `fn`, given its already built (non-nil) function context `fx`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_prop_facts_fx(auto fn, auto fx) {
   const auto r = xa_air_opt_loop_prop_hdrs(al_at_c<4>(fx), fx, AlMap{}, AlMap{}, nullptr);
   if (!al_truthy(al_tail(r))) {
@@ -2644,6 +2697,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Rebuilds `fn` from `fx` with replaced blocks `rm`.
+// local
 [[nodiscard]] AlVal xa_air_opt_opt_rebuild_or_noop(auto fn, auto fx, auto rm) {
   return xa_air_opt_rebuild_fn(
     fn,
@@ -2701,6 +2755,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Linear form (s S ts c), S dropped when s = 0, or nil past the small ranges the dispatch assumes (|s|, |k| <= 2^20,
 /// |c| <= 2^32, at most 4 terms).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lin_mk(int64_t s, auto sv, auto ts, int64_t c) {
   if ((s > int64_t{1048576}) ||
     (s < int64_t{-1048576}) ||
@@ -2720,6 +2775,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every term coefficient of `ts` lies in -2^20..2^20.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lin_small_p(auto ts) {
   if (al_is_null(ts)) {
     return true;
@@ -2731,6 +2787,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Term list `ts` with `(k . a)` added: k joins the coefficient of an equal operand (a zero sum drops the term).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lin_t1(auto ts, int64_t k, auto a, auto acc) {
   if (al_is_null(ts)) {
     if (k == int64_t{0}) {
@@ -2749,6 +2806,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Term list `ts` plus every term of `us` scaled by `k`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lin_ts(auto ts, auto us, int64_t k) {
   if (al_is_null(us)) {
     return ts;
@@ -2767,6 +2825,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Linear form l1 + k*l2 (|k| at most 2^20), or nil when either is nil or both scale the base by different strides.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lin_add(auto l1, auto l2, int64_t k) {
   if (al_is_null(l1) ||
     al_is_null(l2) ||
@@ -2785,6 +2844,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Form (s y nil 0) when `l` is a pure multiple (s nil nil 0) of the base and `y` an invariant `i64` operand, else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lin_str(auto l, auto y, auto lp, auto fx) {
   if (al_is_pair(l) &&
     (!(al_nth(int64_t{0}, l) == int64_t{0})) &&
@@ -2801,6 +2861,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
 /// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
 /// disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lin(auto a, auto b, auto lp, auto iv, auto fx, int64_t d) {
   const auto op = xa_air_opt_loop_def_op(a, fx);
   const auto args = xa_air_opt_loop_def_args(a, fx);
@@ -2866,6 +2927,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Linear form (xa-air-opt-loop-lin) of the subexpression `a` one level deeper.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lin1(auto a, auto b, auto lp, auto iv, auto fx, int64_t d) {
   return xa_air_opt_loop_lin(a, b, lp, iv, fx, al_fx_add(d, int64_t{1}));
 }
@@ -2904,6 +2966,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Bounds check `(bid cname n-opnd spec)` of body block `b`: it ends in `br (l.ult I N) ...` defined in b, with I an
 /// index of spec xa-air-opt-loop-idx (not a negative constant, which always wraps from the end) and N an invariant
 /// length operand; else nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_check(auto b, auto lp, auto iv, auto fx) {
   const auto term = xa_air_blk_term(al_vec_ref(al_at_c<0>(fx), b));
   const auto args = al_if(al_is_null(term), [&]() { return nullptr; }, [&]() { return xa_air_term_args(term); });
@@ -2979,6 +3042,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Bounds checks of the non-cold body blocks `bids` past the guard (dominated by its continuing arm, so the IV stays
 /// below its limit there), at most 128. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
 /// they never pollute the fast-path dispatch conjunction.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_checks(auto bids, auto lp, auto iv, auto fx, auto acc) {
   if (al_is_null(bids) || (xa_list_len(acc) >= int64_t{128})) {
     return al_reverse(acc);
@@ -3046,6 +3110,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Adds one term holding when no overflow flag of the state's `bad` list is set: returns the state (nil stays nil).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_nobad(auto st, auto fx) {
   if (al_is_null(st) || al_is_null(al_at_c<1>(st))) {
     return st;
@@ -3066,6 +3131,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Effective exclusive IV limit L': L, else L - k (+ 1 when inclusive), wrapping for the short-trip test; with `ck` it
 /// and L + c are redone overflow-checked, so `X + k` never wraps below L' + c. A constant L' is folded only inside the
 /// fixnum range the compiler computes in. Returns (limit . state), or nil for a BigInt L or an out-of-range constant.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_leff(auto iv, auto l, auto st, auto fx, auto ck) {
   const auto k = al_at_c<14>(iv);
   const auto incl = al_at_c<13>(iv);
@@ -3115,6 +3181,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// `(op a b)` into the dispatch state: overflow-checked (xa-air-opt-loop-ovf) when `ck`, else wrapping.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_op2(auto ck, auto op, auto a, auto b, auto st, auto fx) {
   if (al_truthy(ck)) {
     return xa_air_opt_loop_ovf(al_cat(op, ".ovf"), a, b, st, fx);
@@ -3145,6 +3212,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Group list `gs` of (key cmin cmax) with the constant `c` joined to the group of `key` (a new one when absent).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_gput(auto gs, auto key, int64_t c, auto acc) {
   if (al_is_null(gs)) {
     return al_reverse(al_cons(al_list(key, c, c), acc));
@@ -3165,6 +3233,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Dispatch groups (key cmin cmax) of the checks `cks`: checks of one length N whose indices differ only in c share
 /// the key (N base sar s S terms) of materialized operands. Returns (groups . ms), or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_groups(auto cks, auto lp, auto fx, auto am, auto ms, auto acc) {
   if (al_is_null(cks)) {
     return al_cons(acc, ms);
@@ -3271,6 +3340,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Dispatch terms of group `g` over the IV endpoints `ep` #(b0 xhi ulo uhi): S >= 0 for a stride S, lo = s*Wlo + T +
 /// cmin >= 0 and hi = s*Whi + T + cmax < N (W the endpoints times S, swapped for s < 0; shifted right by 3 under sar),
 /// exactly the conjunction of its checks. Returns the state, or nil for a negative constant endpoint.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_gcond(auto g, auto ep, auto st, auto fx) {
   const auto key = al_nth(int64_t{0}, g);
   const auto s = al_nth(int64_t{3}, key);
@@ -3354,6 +3424,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Dispatch terms of every group: returns the state or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_gconds(auto gs, auto ep, auto st, auto fx) {
   if (al_is_null(gs) || al_is_null(st)) {
     return st;
@@ -3480,6 +3551,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_bce_cond_ex(auto cks, auto fcks, auto wf, auto lp, auto iv, auto fx, auto dk, [[maybe_unused]] auto trap_ok) {
   const auto am = al_at_c<2>(dk);
   const auto pval = al_at_c<2>(iv);
@@ -3812,6 +3884,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Adds to `acc` (a set) the names of `defs` read by the operands, edge arguments or `len-of` facts in `ops`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_uses_ops(auto ops, auto defs, auto acc) {
   if (al_is_null(ops)) {
     return acc;
@@ -3835,6 +3908,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Adds the uses of `defs` by insts[i..n) to a set.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_uses_insts(auto insts, int64_t i, int64_t n, auto defs, auto acc) {
   if (i >= n) {
     return acc;
@@ -3883,6 +3957,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Adds the uses of `defs` by the `len-of` facts of block parameters to a set.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_uses_params(auto ps, auto defs, auto acc) {
   if (al_is_null(ps)) {
     return acc;
@@ -3897,6 +3972,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Exit parameters for the loop values `us` used after the loop: returns (params subst taken) with fresh names, the
 /// values' types and their facts minus `len-of`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_exit_params(auto us, auto fx, auto taken, auto ps, auto subst) {
   if (al_is_null(us)) {
     return al_list(al_reverse(ps), subst, taken);
@@ -3915,6 +3991,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Rewrites every block outside the loop body through `subst`, into the replacement map.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_subst_out(auto blocks, int64_t b, int64_t nb, auto body, auto subst, auto rm) {
   if (b >= nb) {
     return rm;
@@ -3941,6 +4018,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Exit SSA repair for versioning region `rg` = (set . ids): loop values used outside it become new parameters of
 /// dedicated exit blocks entered only from `rg` (single guard-only exit fast path, or disjoint multi-exit LCSSA).
 /// Returns (replacements . taken), or 'no when exits share outside blocks or have outside predecessors.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lcssa(auto lp, auto iv, auto fx, auto rg, auto taken, auto multi_ok) {
   const auto blocks = al_at_c<0>(fx);
   const auto h = al_at_c<12>(iv);
@@ -4238,6 +4316,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when every successor of the region blocks `bids` but the guard block `g` lies in the region `set` or is a
 /// terminal block reading no region value `defs` (a shared trap, which both copies may then enter).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_shut_p(auto bids, int64_t g, auto set, auto blocks, auto blkidx, auto defs) {
   if (al_is_null(bids)) {
     return true;
@@ -4256,6 +4335,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Successor test of xa-air-opt-loop-shut-p over the block references `refs`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_shut_refs_p(auto refs, auto set, auto blocks, auto blkidx, auto defs) {
   const auto s = al_if(al_is_null(refs), [&]() { return nullptr; }, [&]() { return al_get(blkidx, al_nth(int64_t{1}, al_head(refs))); });
   if (al_is_null(refs)) {
@@ -4271,6 +4351,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Variable operands of a name list.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_name_vars(auto ns, auto acc) {
   if (al_is_null(ns)) {
     return al_reverse(acc);
@@ -4283,6 +4364,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every name is defined in a body block of loop `lp` that dominates block `g`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_all_in_p(auto ns, auto g, auto lp, auto fx) {
   const auto d = al_if(al_is_null(ns), [&]() { return nullptr; }, [&]() { return xa_air_opt_loop_dblk(al_head(ns), fx); });
   if (al_is_null(ns)) {
@@ -4363,12 +4445,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Loop BCE versioning of one canonical loop with at least one bounds check.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_bce(auto fn, auto fx, auto lp, auto iv) {
   return xa_air_opt_loop_bce_n(fn, fx, lp, iv, int64_t{1});
 }
 
 /// Loop BCE/FFI/writable versioning of one canonical loop with at least `mn` bounds/FFI/writable guards, or (when
 /// `mn == 1`) any hoistable writable-setter plan (`wf`) even after `(len-is N)` folded away all bounds checks.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_bce_n(auto fn, auto fx, auto lp, auto iv, int64_t mn) {
   const auto cks = xa_air_opt_loop_checks(al_at_c<2>(lp), lp, iv, fx, nullptr);
   const auto fcks = xa_air_opt_loop_ffi_checks(al_at_c<2>(lp), lp, iv, fx, nullptr);
@@ -4445,6 +4529,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Blocks of `rpo` dominated by `h` as (set . ids), or nil above 40 blocks or 400 instructions.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_domtree(auto rpo, auto h, auto fx, auto set, auto rev, int64_t ni) {
   if ((xa_list_len(rev) > int64_t{40}) || (ni > int64_t{400})) {
     return nullptr;
@@ -4465,6 +4550,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Tail-recursive scan of xa-air-opt-loop-region over the body ids.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sinks(auto bids, auto lp, auto fx, auto set, auto rev, int64_t nrev) {
   if (al_is_null(bids)) {
     return al_cons(set, al_reverse(rev));
@@ -4490,6 +4576,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Adds the terminal targets among `refs` whose predecessors all lie in the body to the region: returns `(set rev nrev)`.
 /// A sink also reached from outside the body would stay reachable from the clone through that path.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sinks_refs(auto refs, auto lp, auto fx, auto set, auto rev, int64_t nrev) {
   if (al_is_null(refs)) {
     return al_list(set, rev, nrev);
@@ -5022,6 +5109,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when `rtn` names a packed setter routine (`rt_fbip_*_vec_set`, `rt_b_*_vec_set` of the five packed kinds): it
 /// stores in place and returns its vector, returns a copy of the same length, or raises.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_set_rt_p(auto rtn) {
   return (al_is_str(rtn) &&
     (al_equal(rtn, "rt_fbip_i64_vec_set") ||
@@ -5058,6 +5146,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Operands whose length the value `vn` of loop `lp` has (see xa-air-opt-loop-leneq-p), or 'no.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_leneq_srcs(auto vn, auto lp, auto fx) {
   const auto site = xa_air_opt_licm_site(vn, al_at_c<2>(fx), al_at_c<0>(fx));
   const auto b = al_if(al_is_pair(site), [&]() { return al_nth(int64_t{0}, site); }, [&]() { return nullptr; });
@@ -5093,6 +5182,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// True when every operand of the worklist `ws` has the length of header parameter `pn` on every path of one
 /// iteration: `pn` itself, or a value all of whose sources (xa-air-opt-loop-leneq-srcs) do. `seen` skips values already
 /// expanded; at most 256 values are examined.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_leneq_p(auto ws, auto pn, auto lp, auto fx, auto seen, int64_t n) {
   if (al_is_null(ws)) {
     return true;
@@ -5151,6 +5241,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// the word then materializes from P's entry. V is P or length-equal to it (xa-air-opt-loop-leneq-p), as a setter
 /// chain's later updates are; every such value is a vector of P's packed kind (a setter returns its vector or a copy
 /// of it, or raises), so offset 3 is its length word even when V itself carries no kind fact.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_stable_len_hp(auto op, auto args, auto lp, auto fx, auto am) {
   if (al_equal(op, "l.load") &&
     (xa_list_len(args) == int64_t{3}) &&
@@ -5172,6 +5263,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// First header parameter of `ps` that `am` covers, that is length-stable, and that operand `v` is length-equal to.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_len_hp(auto ps, auto v, auto lp, auto fx, auto am) {
   if (al_is_null(ps)) {
     return nullptr;
@@ -5196,6 +5288,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Forcing map `m` with the check block H and the probe block W of every site forced to their pass arm (1).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fmap_sites(auto sites, auto m) {
   if (al_is_null(sites)) {
     return m;
@@ -5208,6 +5301,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Block ids of the block references `refs` pushed onto the worklist `wl`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ref_ids(auto refs, auto blkidx, auto wl) {
   if (al_is_null(refs)) {
     return wl;
@@ -5222,6 +5316,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Blocks of the body set `body` reachable from the worklist `wl` when each block of the forcing map `fm` follows only
 /// the forced arm of its `br`: a set.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_reach(auto wl, auto fm, auto blocks, auto blkidx, auto body, auto seen) {
   if (al_is_null(wl)) {
     return seen;
@@ -5253,6 +5348,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every instruction of insts[i..n) keeps a pwf proof (xa-air-pwf-safe-inst-p).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_safe_insts_p(auto insts, int64_t i, int64_t n) {
   if (i >= n) {
     return true;
@@ -5264,6 +5360,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every instruction of the blocks `ids` keeps a pwf proof.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_safe_blks_p(auto ids, auto blocks) {
   if (al_is_null(ids)) {
     return true;
@@ -5353,6 +5450,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Header parameter that the value `v` is on every path reachable under the forcing (the set `rs`), or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ident(auto v, auto lp, auto fx, auto rs, int64_t n) {
   (void)(n);
   return xa_air_opt_loop_ident_wl(
@@ -5368,6 +5466,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Distinct container header parameters of `sites` (xa-air-opt-loop-ident under the reachable set `rs`) consed onto
 /// `acc`, or 'no when some container is not one or its latch argument is not that very parameter.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_wf_hps(auto sites, auto lp, auto fx, auto rs, auto acc) {
   if (al_is_null(sites)) {
     return acc;
@@ -5428,6 +5527,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Map from each site's check block H to the length of its trailing single-use sandbox test (xa-air-pwf-sb-tail),
 /// which the forced clone drops.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_hdrop(auto sites, auto blocks, auto uses, auto m) {
   if (al_is_null(sites)) {
     return m;
@@ -5631,6 +5731,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Per-parameter ownership probes of xa-air-opt-loop-wf-conds over the container parameter names `hps`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_wr_conds(auto hps, auto am, auto ms, auto terms, auto fx) {
   const auto r = xa_air_opt_loop_wr_conds_rec(hps, am, ms, nullptr, nullptr, fx);
   return al_cons(xa_append_fast(terms, al_reverse(al_head(r))), al_tail(r));
@@ -5725,6 +5826,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// The blocks `b..nb-1` with every `lv-wdisp` dispatch `br c F S` replaced by an unmarked `jump S` that keeps its
 /// parameters and instructions, as a list: LICM or GVN may have placed values there that the original loop uses.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_unforce_blks(auto blocks, int64_t b, int64_t nb, auto acc) {
   if (b >= nb) {
     return al_reverse(acc);
@@ -5758,6 +5860,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Names of the `lv-wdisp` blocks of `b..nb-1` as a set.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_wdisp_names(auto blocks, int64_t b, int64_t nb, auto m) {
   if (b >= nb) {
     return m;
@@ -5775,6 +5878,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
 /// ownership probe or a CPU-feature query), so it can go once nothing uses that result.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_dead_op_p(auto ins) {
   const auto op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
   const auto k = xa_air_opt_licm_op_class(op);
@@ -5797,6 +5901,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Use counts `uses` with one use of every variable operand of `args` taken back.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_unuse(auto args, auto uses) {
   if (al_is_null(args)) {
     return uses;
@@ -5814,6 +5919,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Instructions insts[0..i] of a revoked dispatch, scanned last to first, minus those whose single result has no use
 /// left and whose op only computes it (xa-air-opt-loop-dead-op-p): the dispatch tests die with its branch, a value
 /// the loop uses stays. Returns (kept instructions in order . uses).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_dce_insts(auto insts, int64_t i, auto uses, auto acc) {
   if (i < int64_t{0}) {
     return al_cons(acc, uses);
@@ -5909,6 +6015,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Strength-reduction spec of `ins` for `mode` ('mul or 'shl), or nil: ('b K) for X*K / X<<s, ('s K) for (l.sar X 3)*K.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sr_spec(auto ins, auto lp, auto iv, auto fx, auto mode) {
   const auto op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
   const auto args = xa_air_inst_args(ins);
@@ -5944,6 +6051,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Multiplier spec of `x * k` (see xa-air-opt-loop-sr-spec), or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sr_mul(auto x, auto k, auto lp, auto iv, auto fx) {
   const auto pn = al_at_c<1>(iv);
   const auto pval = al_at_c<2>(iv);
@@ -5990,6 +6098,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Fused scan of strength-reduction candidates (dst-name spec) over non-cold-dominated blocks of `bids`, up to `lim`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sr_cands(auto bids, auto lp, auto iv, auto fx, int64_t lim, auto mode, int64_t i, auto insts, int64_t ni, auto acc) {
   if (lim <= xa_list_len(acc)) {
     return acc;
@@ -6045,6 +6154,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emits entry value Q0 and step S of one candidate at the dispatch block: returns ((q0 s) . state).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sr_init(auto cand, auto b0, auto lp, auto iv, auto fx, auto am, auto ms) {
   const auto sp = al_nth(int64_t{1}, cand);
   const auto k = al_nth(int64_t{1}, sp);
@@ -6091,6 +6201,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Emits Q0 and S for every candidate: returns (((q0 s) ...) . state).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sr_inits(auto cands, auto b0, auto lp, auto iv, auto fx, auto am, auto ms, auto acc) {
   if (al_is_null(cands)) {
     return al_cons(al_reverse(acc), ms);
@@ -6137,6 +6248,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Removes instructions whose single destination is in `dead` from insts[i..n).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_drop(auto insts, int64_t i, int64_t n, auto dead, auto acc) {
   if (i >= n) {
     return al_reverse(acc);
@@ -6276,6 +6388,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Rewriting half of xa-air-opt-loop-lsr: adds Q header params and latch increments, drops candidates, substitutes uses.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_lsr_apply(auto fn, auto fx, auto lp, auto cands, auto dk, auto ir) {
   const auto blocks = al_at_c<0>(fx);
   const auto h = al_at_c<0>(lp);
@@ -6340,6 +6453,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Entry values Q0 of the candidate inits.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_q0s(auto inits, auto acc) {
   if (al_is_null(inits)) {
     return al_reverse(acc);
@@ -6349,6 +6463,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Set of candidate destination names.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_cand_set(auto cands, auto m) {
   if (al_is_null(cands)) {
     return m;
@@ -6361,6 +6476,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Drops the candidate instructions from every loop block into the replacement map (keeping prior replacements).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_drop_blks(auto bids, auto blocks, auto dead, auto rm) {
   if (al_is_null(bids)) {
     return rm;
@@ -6392,6 +6508,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Unroll factor of a canonical loop with induction record `iv`: 4, 2, or 0 when the loop is not a tiny pure loop.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_factor(auto lp, [[maybe_unused]] auto iv, auto fx) {
   const auto blocks = al_at_c<0>(fx);
   const auto bids = al_at_c<2>(lp);
@@ -6406,6 +6523,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_copies(auto blks, auto fx, int64_t f, auto taken, auto acc) {
   if (f <= int64_t{0}) {
     return al_cons(al_reverse(acc), taken);
@@ -6423,6 +6541,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Rewrites copy j of the unrolled body: its header ends in `br (l.lt X_j Lm) T_j H` for j = 0 and in a jump to T_j
 /// otherwise, and its latch edge enters the header of the next copy (copy 0 after the last).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_unroll_copy(auto cl, auto next_hn, auto lp, auto iv, auto fx, auto lm, auto cu) {
   const auto bmap = al_at_c<1>(cl);
   const auto vmap = al_at_c<2>(cl);
@@ -6469,6 +6588,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Moves the `loop-header` mark of copy 0 from its header `hn` to its guard's true block `tn`: the sandbox fuel tick then runs
 /// once per iteration, and a failing guard reaches the original header (which ticks) without a second tick. A header
 /// without the mark leaves `blks` unchanged.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_move_tick(auto blks, auto hn, auto tn) {
   const auto hb = xa_air_opt_loop_find_named(blks, hn);
   const auto tb = xa_air_opt_loop_find_named(blks, tn);
@@ -6501,6 +6621,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Header of copy 0: appends `(= (cu b1) (l.lt X_0 Lm))` and branches to T_0 or to the original header.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_unroll_head(auto hb, auto tref, auto lp, auto iv, auto vmap, auto lm, auto cu) {
   const auto x = al_at_c<3>(iv);
   const auto x0 = al_if(al_has(vmap, al_nth(int64_t{1}, x)), [&]() { return al_get(vmap, al_nth(int64_t{1}, x)); }, [&]() { return x; });
@@ -6535,6 +6656,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Rewrites every copy (j = 0..f-1, `hs` the headers from copy j on, `h0` the header of copy 0) and concatenates
 /// their blocks.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_unroll_all(auto cls, auto hs, auto h0, auto lp, auto iv, auto fx, auto lm, auto cu, int64_t j, auto acc) {
   if (al_is_null(cls)) {
     return acc;
@@ -6564,6 +6686,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Copy header names of the clone list.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_copy_hns(auto cls, auto hn, auto acc) {
   if (al_is_null(cls)) {
     return al_reverse(acc);
@@ -6577,6 +6700,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Unrolling of one tiny canonical loop: returns (new-fn . header-names) or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_unroll(auto fn, auto fx, auto lp, auto iv) {
   const auto f = xa_air_opt_loop_factor(lp, iv, fx);
   const auto k = al_fx_mul(al_fx_sub(f, int64_t{1}), al_at_c<5>(iv));
@@ -6617,6 +6741,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Rewriting half of xa-air-opt-loop-unroll: builds the copies, chains them, and dispatches on the wrap test.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_unroll_apply(auto fn, auto fx, auto lp, auto iv, auto f, auto dk, auto lm, auto ok) {
   const auto blocks = al_at_c<0>(fx);
   const auto ms = al_tail(ok);
@@ -6658,6 +6783,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// True when operand `a` (a variable, edge reference or switch arm, recursively) only reads values that dominate
 /// position `i` of reachable block `b` (block parameters sit at position -1) and every edge matches its target's arity.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_dom_ops_p(auto ops, auto b, int64_t i, auto fx) {
   if (al_is_null(ops)) {
     return true;
@@ -6683,6 +6809,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when block reference `r` names an existing block and passes one argument of the right type per parameter.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_arity_p(auto r, auto fx) {
   const auto t0 = al_get(al_at_c<1>(fx), al_nth(int64_t{1}, r));
   return al_and(
@@ -6703,6 +6830,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every variable edge argument has its target parameter's type (immediates are not checked).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_arg_types_p(auto args, auto ps, auto fx) {
   if (al_is_null(args) || al_is_null(ps)) {
     return true;
@@ -6715,6 +6843,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when the value-table entry `e` of a used value defines it before position `i` of block `b` or in a dominator.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_dom_use_p(auto e, auto b, int64_t i, auto fx) {
   return al_and(
     al_is_pair(e),
@@ -6735,6 +6864,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when every instruction and the terminator of reachable block `b` read only dominating values.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_dom_insts_p(auto insts, int64_t i, int64_t n, auto b, auto fx) {
   if (i >= n) {
     return true;
@@ -6749,6 +6879,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// SSA safety net over the reachable blocks `rpo` of a rewritten function: every use is dominated by its definition.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ssa_ok_p(auto rpo, auto fx) {
   if (al_is_null(rpo)) {
     return true;
@@ -6795,6 +6926,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Applies transformation `kind` ('bce, 'lsr or 'unroll) to a canonical loop: (new-fn . header-names) or nil.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_apply(auto kind, auto fn, auto fx, auto lp, auto iv) {
   if (al_eq(kind, al_sym("bce"))) {
     return xa_air_opt_loop_bce(fn, fx, lp, iv);
@@ -6806,6 +6938,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Marks `kind` done for every header name.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_mark(auto kind, auto names, auto done) {
   if (al_is_null(names)) {
     return done;
@@ -6834,6 +6967,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Function `fn` with a fresh block O passing its parameters (copies of header h's, facts kept) on to h, entered instead
 /// of h by the predecessors `ps`: the outside ones and all latches but one (that latch alone then closes an inner loop
 /// nested in O's, as LLVM's loop-simplify separates nested loops), or every latch (O then is the only latch).
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fwd(auto fn, auto fx, int64_t h, auto ps) {
   const auto blocks = al_at_c<0>(fx);
   const auto hb = al_vec_ref(blocks, h);
@@ -6870,6 +7004,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Replacement map retargeting, through `bm`, the edges of every block of `ps`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fwd_rm(auto ps, auto blocks, auto bm, auto rm) {
   if (al_is_null(ps)) {
     return rm;
@@ -6884,6 +7019,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_reaches_p(auto wl, int64_t tgt, int64_t s1, int64_t s2, auto fx, auto seen) {
   if (al_is_null(wl)) {
     return nullptr;
@@ -6916,6 +7052,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
 /// inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
 /// `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sep_bce(auto cs, auto fn, auto fx, int64_t h, int64_t mn) {
   if (al_is_null(cs)) {
     return nullptr;
@@ -6954,6 +7091,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
 /// merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_sep_sets(auto ls, auto fx, int64_t h) {
   return al_cons(al_cons(ls, nullptr), [&]() -> AlVal {
     if (al_is_pair(al_tail(al_tail(ls)))) {
@@ -6978,6 +7116,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_by_size(auto ls, auto fx, int64_t h, auto acc) {
   if (al_is_null(ls)) {
     return xa_air_opt_loop_ck_bids(acc, nullptr);
@@ -7002,6 +7141,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// List `ps` of (latch size) with `x` inserted before the first entry of a smaller size.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_ins_desc(auto x, auto ps, auto acc) {
   if (al_is_null(ps) || (al_nth(int64_t{1}, x) > al_nth(int64_t{1}, al_head(ps)))) {
     return xa_rev_prepend(acc, al_cons(x, ps));
@@ -7026,6 +7166,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Tries `kind` on the headers `hdrs` (inner loops first): returns (fn done real-p), or nil when no header is left.
 /// BCE takes loops of up to 128 blocks and guards down the header's spine, 'mbce multi-latch loops (2 to 4 latches),
 /// 'wbce IV-free writable-only loops; strength reduction takes mode-1 guards, unrolling only mode-0 ones.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_try(auto kind, auto hdrs, auto fn, auto fx, auto done) {
   if (al_is_null(hdrs)) {
     return nullptr;
@@ -7135,6 +7276,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 
 /// Outcome of xa-air-opt-loop-try for the rewrite `r` (or nil) of loop `key`: (fn done t) when it keeps SSA dominance
 /// (xa-air-opt-loop-fn-ok-p), else the search goes on past the loop.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_took(auto kind, auto r, auto hdrs, auto fn, auto fx, auto done, auto key) {
   if (al_is_null(r) || (!al_truthy(xa_air_opt_loop_fn_ok_p(al_head(r))))) {
     return xa_air_opt_loop_try(kind, al_tail(hdrs), fn, fx, al_put(done, key, true));
@@ -7150,6 +7292,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Function context of `fn` (xa-air-opt-loop-fcx), reusing `cache` `(fn0 . fx0)` when `fn` is still the very function
 /// `fx0` was built for: a phase that rewrites nothing hands its context on, so a loop-carrying function whose loops no
 /// phase transforms builds its CFG, RPO and dominator tables once instead of once per phase.
+// local
 [[nodiscard]] AlVal xa_air_opt_loop_fcx_c(auto fn, auto cache) {
   if (al_is_pair(cache) && al_eq(al_head(cache), fn)) {
     return al_tail(cache);
@@ -7329,6 +7472,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Unwrap loop-invariant header params and single-predecessor block params to their canonical incoming operand (depth <= 8).
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_mmt_unwrap_inv(auto op, auto lp, auto fx, int64_t d) {
   if ((d >= int64_t{8}) || (!al_truthy(xa_air_opt_licm_var_p(op)))) {
     return op;
@@ -7432,6 +7576,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Whether untagged `i64` operand `u` represents the same value as tagged `val` operand `v`.
+// local
 [[nodiscard]] AlVal xa_air_opt_lv_mmt_val_pair_p(auto u, auto v, auto lp, auto fx) {
   if (al_equal(xa_air_opt_loop_def_op(v, fx), "l.fix.word") &&
     al_truthy(xa_air_opt_lv_mmt_sel_same_p(u, al_head(xa_air_opt_loop_def_args(v, fx)), lp, fx))) {

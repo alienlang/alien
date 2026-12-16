@@ -118,7 +118,8 @@ export function xaAirH2lF64SiteP(op: unknown, args: unknown): unknown {
  * Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
  * arguments to target block parameters.
  */
-export function xaAirH2lPropParamKinds(params: unknown, args: unknown, kindMap: unknown): unknown {
+// local
+function xaAirH2lPropParamKinds(params: unknown, args: unknown, kindMap: unknown): unknown {
   if (((params === null) || (args === null))) {
     return kindMap;
   } else {
@@ -204,7 +205,8 @@ export function xaAirH2lMpEdgesArityP(edges: unknown, np: unknown): unknown {
 }
 
 /** Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing. */
-export function xaAirH2lMpEdgesVecs(edges: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lMpEdgesVecs(edges: unknown, acc: unknown): unknown {
   if ((edges === null)) {
     return reverse(acc);
   } else {
@@ -216,7 +218,8 @@ export function xaAirH2lMpEdgesVecs(edges: unknown, acc: unknown): unknown {
  * Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
  * non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
  */
-export function xaAirH2lMpCands(blocks: unknown, b: unknown, nb: unknown, emap: unknown, irefs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lMpCands(blocks: unknown, b: unknown, nb: unknown, emap: unknown, irefs: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return reverse(acc);
   } else {
@@ -242,7 +245,8 @@ export function xaAirH2lMpCands(blocks: unknown, b: unknown, nb: unknown, emap: 
 }
 
 /** Add the val-typed params of one candidate block that have no kind yet to the candidate set. */
-export function xaAirH2lMpCsetParams(ps: unknown, kindMap: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lMpCsetParams(ps: unknown, kindMap: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
@@ -256,7 +260,8 @@ export function xaAirH2lMpCsetParams(ps: unknown, kindMap: unknown, acc: unknown
 }
 
 /** Set of all not-yet-kinded params of the candidate blocks. */
-export function xaAirH2lMpCset(cands: unknown, kindMap: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lMpCset(cands: unknown, kindMap: unknown, acc: unknown): unknown {
   if ((cands === null)) {
     return acc;
   } else {
@@ -270,7 +275,8 @@ export function xaAirH2lMpCset(cands: unknown, kindMap: unknown, acc: unknown): 
  * else nil. A param every edge feeds a boxed `f64` (an `if`/`cond` join of f64 arms, a loop-carried float) becomes an
  * `f64` param: its consumers take the inline unboxed path and `xa-air-h2l-fp-select` may unbox it entirely.
  */
-export function xaAirH2lMpKind(k: unknown): unknown {
+// local
+function xaAirH2lMpKind(k: unknown): unknown {
   if (al_equal(k, "str")) {
     return "string";
   } else if (al_equal(k, "sym")) {
@@ -303,17 +309,20 @@ export function xaAirH2lMpKind(k: unknown): unknown {
 }
 
 /** True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`). */
-export function xaAirH2lMpNumFamP(k: unknown): unknown {
+// local
+function xaAirH2lMpNumFamP(k: unknown): unknown {
   return al_or(xaAirLIntKindP(k), () => (al_equal(k, "f64") || al_equal(k, "number")));
 }
 
 /** True for the members of the list family (`pair`, `nil`, `list`). */
-export function xaAirH2lMpListFamP(k: unknown): unknown {
+// local
+function xaAirH2lMpListFamP(k: unknown): unknown {
   return (al_equal(k, "pair") || (al_equal(k, "nil") || al_equal(k, "list")));
 }
 
 /** True for the members of the vector family (every one a tag-5 object with subtag 104, 120 or 152). */
-export function xaAirH2lMpVecFamP(k: unknown): unknown {
+// local
+function xaAirH2lMpVecFamP(k: unknown): unknown {
   return (
     al_equal(k, "vec") ||
     (al_equal(k, "struct") || (al_equal(k, "raw-f64-struct") || al_equal(k, "raw-i64-struct")))
@@ -324,7 +333,8 @@ export function xaAirH2lMpVecFamP(k: unknown): unknown {
  * Kind of one edge argument under the current assumption: a propagated kind (`xa-air-h2l-mp-kind`; fixnum literals
  * count as "fix"), 'top (undecided candidate param) or 'none.
  */
-export function xaAirH2lMpArgKind(a: unknown, kindMap: unknown, cset: unknown, pk: unknown): unknown {
+// local
+function xaAirH2lMpArgKind(a: unknown, kindMap: unknown, cset: unknown, pk: unknown): unknown {
   const tg = xaAirVOpTag(a);
   if (al_eq(tg, sym("imm-i"))) {
     if (al_truthy(xaAirLFixnumFits(xaAirVOpArg1(a)))) {
@@ -363,7 +373,8 @@ export function xaAirH2lMpArgKind(a: unknown, kindMap: unknown, cset: unknown, p
  * Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
  * family widen to `list` or `vec`, and any other pair is 'none.
  */
-export function xaAirH2lMpMeet(acc: unknown, k: unknown): unknown {
+// local
+function xaAirH2lMpMeet(acc: unknown, k: unknown): unknown {
   if (al_eq(k, sym("top"))) {
     return acc;
   } else if (al_eq(acc, sym("top"))) {
@@ -386,7 +397,8 @@ export function xaAirH2lMpMeet(acc: unknown, k: unknown): unknown {
 }
 
 /** Meet of argument j over every edge argument vector. */
-export function xaAirH2lMpEdgesMeet(edges: unknown, j: unknown, kindMap: unknown, cset: unknown, pk: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lMpEdgesMeet(edges: unknown, j: unknown, kindMap: unknown, cset: unknown, pk: unknown, acc: unknown): unknown {
   if (((edges === null) || al_eq(acc, sym("none")))) {
     return acc;
   } else {
@@ -398,7 +410,8 @@ export function xaAirH2lMpEdgesMeet(edges: unknown, j: unknown, kindMap: unknown
  * Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
  * kind -> none), so params already at `'none` are skipped immediately.
  */
-export function xaAirH2lMpUpdateParams(ps: unknown, j: unknown, edges: unknown, kindMap: unknown, cset: unknown, pk: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lMpUpdateParams(ps: unknown, j: unknown, edges: unknown, kindMap: unknown, cset: unknown, pk: unknown, changed: unknown): unknown {
   if ((ps === null)) {
     return cons(pk, changed);
   } else {
@@ -423,7 +436,8 @@ export function xaAirH2lMpUpdateParams(ps: unknown, j: unknown, edges: unknown, 
 }
 
 /** One pass over all candidate blocks; returns (pk . changed). */
-export function xaAirH2lMpPass(cands: unknown, kindMap: unknown, cset: unknown, pk: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lMpPass(cands: unknown, kindMap: unknown, cset: unknown, pk: unknown, changed: unknown): unknown {
   if ((cands === null)) {
     return cons(pk, changed);
   } else {
@@ -434,7 +448,8 @@ export function xaAirH2lMpPass(cands: unknown, kindMap: unknown, cset: unknown, 
 }
 
 /** Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing. */
-export function xaAirH2lMpFix(cands: unknown, kindMap: unknown, cset: unknown, pk: unknown, iters: unknown): unknown {
+// local
+function xaAirH2lMpFix(cands: unknown, kindMap: unknown, cset: unknown, pk: unknown, iters: unknown): unknown {
   const r = xaAirH2lMpPass(cands, kindMap, cset, pk, null);
   if ((tail(r) === null)) {
     return head(r);
@@ -446,7 +461,8 @@ export function xaAirH2lMpFix(cands: unknown, kindMap: unknown, cset: unknown, p
 }
 
 /** Copy the params that settled on a concrete kind into the kind map. */
-export function xaAirH2lMpMerge(ks: unknown, pk: unknown, kindMap: unknown): unknown {
+// local
+function xaAirH2lMpMerge(ks: unknown, pk: unknown, kindMap: unknown): unknown {
   if ((ks === null)) {
     return kindMap;
   } else {
@@ -461,7 +477,8 @@ export function xaAirH2lMpMerge(ks: unknown, pk: unknown, kindMap: unknown): unk
  * edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
  * accumulators and lists (a `list` param tested non-nil is a pair).
  */
-export function xaAirH2lPropMultiPred(blocks: unknown, nb: unknown, sc: unknown, kindMap: unknown): unknown {
+// local
+function xaAirH2lPropMultiPred(blocks: unknown, nb: unknown, sc: unknown, kindMap: unknown): unknown {
   const cands = xaAirH2lMpCands(blocks, 1n, nb, head(sc), tail(sc), null);
   const cset = xaAirH2lMpCset(cands, kindMap, new Map());
   if ((al_len(cset) === 0n)) {
@@ -477,7 +494,8 @@ export function xaAirH2lPropMultiPred(blocks: unknown, nb: unknown, sc: unknown,
  * `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
  * `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
  */
-export function xaAirH2lIsF64ConsumerOpP(op: unknown, args: unknown, dsts: unknown, attrs: unknown, valtbl: unknown): unknown {
+// local
+function xaAirH2lIsF64ConsumerOpP(op: unknown, args: unknown, dsts: unknown, attrs: unknown, valtbl: unknown): unknown {
   if ((al_equal(op, "h.f64.unbox") &&
     (xaListLen(args) === 1n) &&
     pairp(dsts) &&
@@ -547,7 +565,8 @@ export function xaAirH2lIsF64ConsumerOpP(op: unknown, args: unknown, dsts: unkno
  * Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
  * typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
  */
-export function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unknown, dsts: unknown, attrs: unknown, valtbl: unknown, blocks: unknown, kmap: unknown): unknown {
+// local
+function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unknown, dsts: unknown, attrs: unknown, valtbl: unknown, blocks: unknown, kmap: unknown): unknown {
   if ((!(pairp(dsts) && (tail(dsts) === null)))) {
     return null;
   } else {
@@ -717,7 +736,8 @@ export function xaAirH2lMarkF64Arg(opnd: unknown, origOpnd: unknown, b: unknown,
  * Scan a block's instructions to mark every SSA value that escapes an intra-block unboxed f64 consumer
  * as `must-box`.
  */
-export function xaAirH2lScanF64UsesInsts(insts: unknown, i: unknown, n: unknown, b: unknown, valtbl: unknown, subst: unknown, defBlk: unknown, kmap: unknown, pbox: unknown, mustBox: unknown): unknown {
+// local
+function xaAirH2lScanF64UsesInsts(insts: unknown, i: unknown, n: unknown, b: unknown, valtbl: unknown, subst: unknown, defBlk: unknown, kmap: unknown, pbox: unknown, mustBox: unknown): unknown {
   if ((i >= n)) {
     return mustBox;
   } else {
@@ -752,7 +772,8 @@ export function xaAirH2lScanF64UsesInsts(insts: unknown, i: unknown, n: unknown,
  * Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
  * an unboxed f64 parameter (`conv`): its raw value is still in the block's `f64-unbox-map` at the terminator.
  */
-export function xaAirH2lFpMarkEdgeArgs(args: unknown, qs: unknown, b: unknown, subst: unknown, defBlk: unknown, conv: unknown, mustBox: unknown): unknown {
+// local
+function xaAirH2lFpMarkEdgeArgs(args: unknown, qs: unknown, b: unknown, subst: unknown, defBlk: unknown, conv: unknown, mustBox: unknown): unknown {
   if ((args === null)) {
     return mustBox;
   } else {
@@ -797,7 +818,8 @@ export function xaAirH2lFpMarkTerm(ops: unknown, b: unknown, subst: unknown, def
  * Scan all instructions and terminators of a function to compute the complete `must-box` set for f64
  * box-elision analysis.
  */
-export function xaAirH2lScanF64UsesBlks(blocks: unknown, b: unknown, nb: unknown, valtbl: unknown, subst: unknown, defBlk: unknown, kmap: unknown, conv: unknown, bpm: unknown, pbox: unknown, mustBox: unknown): unknown {
+// local
+function xaAirH2lScanF64UsesBlks(blocks: unknown, b: unknown, nb: unknown, valtbl: unknown, subst: unknown, defBlk: unknown, kmap: unknown, conv: unknown, bpm: unknown, pbox: unknown, mustBox: unknown): unknown {
   if ((b >= nb)) {
     return mustBox;
   } else {
@@ -855,7 +877,8 @@ function xaAirH2lF64ElideSet(blocks: unknown, nb: unknown, valtbl: unknown, subs
 }
 
 /** Drop candidates used by an instruction or terminator of another block. */
-export function xaAirH2lLocalfPrune(blocks: unknown, b: unknown, nb: unknown, cands: unknown): unknown {
+// local
+function xaAirH2lLocalfPrune(blocks: unknown, b: unknown, nb: unknown, cands: unknown): unknown {
   if ((b >= nb)) {
     return cands;
   } else {
@@ -867,7 +890,8 @@ export function xaAirH2lLocalfPrune(blocks: unknown, b: unknown, nb: unknown, ca
 }
 
 /** Prune over one block's instruction operands. */
-export function xaAirH2lLocalfPruneInsts(insts: unknown, i: unknown, b: unknown, cands: unknown): unknown {
+// local
+function xaAirH2lLocalfPruneInsts(insts: unknown, i: unknown, b: unknown, cands: unknown): unknown {
   if ((i >= al_len(insts))) {
     return cands;
   } else {
@@ -876,7 +900,8 @@ export function xaAirH2lLocalfPruneInsts(insts: unknown, i: unknown, b: unknown,
 }
 
 /** Prune over an operand list (nested `blk-ref`/`sw-arm` arguments included). */
-export function xaAirH2lLocalfPruneOps(ops: unknown, b: unknown, cands: unknown): unknown {
+// local
+function xaAirH2lLocalfPruneOps(ops: unknown, b: unknown, cands: unknown): unknown {
   if ((ops === null)) {
     return cands;
   } else {
@@ -957,7 +982,8 @@ function xaAirH2lFpEdgesOkP(edges: unknown, ps: unknown, blocks: unknown, kmap: 
 }
 
 /** True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable. */
-export function xaAirH2lFpArgsKnownP(args: unknown, ps: unknown, kmap: unknown): unknown {
+// local
+function xaAirH2lFpArgsKnownP(args: unknown, ps: unknown, kmap: unknown): unknown {
   if (((args === null) || (ps === null))) {
     return true;
   } else if ((al_equal(xaSbGetVal(nth(0n, head(ps)), kmap), "f64") &&
@@ -969,7 +995,8 @@ export function xaAirH2lFpArgsKnownP(args: unknown, ps: unknown, kmap: unknown):
 }
 
 /** Add a block's `val` parameters whose kind is `f64` to the candidate set. */
-export function xaAirH2lFpCandParams(ps: unknown, kmap: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpCandParams(ps: unknown, kmap: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
@@ -1019,7 +1046,8 @@ function xaAirH2lFpCands(blocks: unknown, b: unknown, nb: unknown, emap: unknown
 }
 
 /** Mark every candidate variable occurring anywhere in an operand stack (nested `blk-ref`/`sw-arm` included) as bad. */
-export function xaAirH2lFpBadOps(stk: unknown, cands: unknown, bad: unknown): unknown {
+// local
+function xaAirH2lFpBadOps(stk: unknown, cands: unknown, bad: unknown): unknown {
   if ((stk === null)) {
     return bad;
   } else {
@@ -1043,7 +1071,8 @@ export function xaAirH2lFpBadOps(stk: unknown, cands: unknown, bad: unknown): un
  * A candidate operand of a binary f64 op stays raw only when the other operand is known f64 (else the op's cold
  * runtime fallback would need the box).
  */
-export function xaAirH2lFpBinOpnd(opnd: unknown, other: unknown, otherOrig: unknown, cands: unknown, kmap: unknown, bad: unknown): unknown {
+// local
+function xaAirH2lFpBinOpnd(opnd: unknown, other: unknown, otherOrig: unknown, cands: unknown, kmap: unknown, bad: unknown): unknown {
   if ((al_eq(xaAirVOpTag(opnd), sym("var")) &&
     al_truthy(xaSbHasP(xaAirVOpArg1(opnd), cands)) &&
     (!(al_truthy(xaAirH2lOpIsKindP(other, kmap, "f64")) ||
@@ -1058,7 +1087,8 @@ export function xaAirH2lFpBinOpnd(opnd: unknown, other: unknown, otherOrig: unkn
  * Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
  * the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
  */
-export function xaAirH2lFpScanInsts(insts: unknown, i: unknown, n: unknown, subst: unknown, valtbl: unknown, cands: unknown, kmap: unknown, bad: unknown): unknown {
+// local
+function xaAirH2lFpScanInsts(insts: unknown, i: unknown, n: unknown, subst: unknown, valtbl: unknown, cands: unknown, kmap: unknown, bad: unknown): unknown {
   if ((i >= n)) {
     return bad;
   } else {
@@ -1080,7 +1110,8 @@ export function xaAirH2lFpScanInsts(insts: unknown, i: unknown, n: unknown, subs
  * Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
  * else it is bad. Returns `(bad . deps)`.
  */
-export function xaAirH2lFpEdgeUses(args: unknown, qs: unknown, cands: unknown, bad: unknown, deps: unknown): unknown {
+// local
+function xaAirH2lFpEdgeUses(args: unknown, qs: unknown, cands: unknown, bad: unknown, deps: unknown): unknown {
   if ((args === null)) {
     return cons(bad, deps);
   } else {
@@ -1101,7 +1132,8 @@ export function xaAirH2lFpEdgeUses(args: unknown, qs: unknown, cands: unknown, b
  * Scan terminator operands: edges via `xa-air-h2l-fp-edge-uses`, a lone candidate under `ret` is fine, anything else
  * bad. Returns `(bad . deps)`.
  */
-export function xaAirH2lFpScanTerm(ops: unknown, cands: unknown, bpm: unknown, bad: unknown, deps: unknown): unknown {
+// local
+function xaAirH2lFpScanTerm(ops: unknown, cands: unknown, bpm: unknown, bad: unknown, deps: unknown): unknown {
   if ((ops === null)) {
     return cons(bad, deps);
   } else {
@@ -1118,12 +1150,14 @@ export function xaAirH2lFpScanTerm(ops: unknown, cands: unknown, bpm: unknown, b
 }
 
 /** True for a terminator that leaves the function (`ret`, `tailcall`, `trap`). */
-export function xaAirH2lFpExitOpP(top: unknown): unknown {
+// local
+function xaAirH2lFpExitOpP(top: unknown): unknown {
   return (al_equal(top, "ret") || (al_equal(top, "tailcall") || al_equal(top, "trap")));
 }
 
 /** Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`). */
-export function xaAirH2lFpTermSuccs(ops: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpTermSuccs(ops: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return acc;
   } else if ((pairp(head(ops)) && al_eq(head(head(ops)), sym("blk-ref")))) {
@@ -1136,7 +1170,8 @@ export function xaAirH2lFpTermSuccs(ops: unknown, acc: unknown): unknown {
 }
 
 /** Successor names of a block (its terminator's branch targets). */
-export function xaAirH2lFpBlkSuccs(blk: unknown): unknown {
+// local
+function xaAirH2lFpBlkSuccs(blk: unknown): unknown {
   const term = xaAirBlkTerm(blk);
   if ((term === null)) {
     return null;
@@ -1149,7 +1184,8 @@ export function xaAirH2lFpBlkSuccs(blk: unknown): unknown {
  * One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
  * only branches into `er`. Returns `(er . changed)`.
  */
-export function xaAirH2lFpErPass(blocks: unknown, b: unknown, exitsOnly: unknown, er: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lFpErPass(blocks: unknown, b: unknown, exitsOnly: unknown, er: unknown, changed: unknown): unknown {
   if ((b < 0n)) {
     return cons(er, changed);
   } else {
@@ -1196,7 +1232,8 @@ export function xaAirH2lFpEr(blocks: unknown, nb: unknown, irefs: unknown, er: u
 }
 
 /** The final-region blocks reachable from the names of `stk`, as a set. */
-export function xaAirH2lFpErReach(stk: unknown, blocks: unknown, bidx: unknown, er: unknown, seen: unknown): unknown {
+// local
+function xaAirH2lFpErReach(stk: unknown, blocks: unknown, bidx: unknown, er: unknown, seen: unknown): unknown {
   if ((stk === null)) {
     return seen;
   } else if ((al_truthy(xaSbHasP(head(stk), seen)) ||
@@ -1212,7 +1249,8 @@ export function xaAirH2lFpErReach(stk: unknown, blocks: unknown, bidx: unknown, 
  * Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
  * (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
  */
-export function xaAirH2lFpEvs(b: unknown, mat: unknown, r1: unknown): unknown {
+// local
+function xaAirH2lFpEvs(b: unknown, mat: unknown, r1: unknown): unknown {
   const ms = xaSbGetVal(b, mat);
   const rv = xaSbGetVal(b, r1);
   if (((rv === null) || al_truthy(xaAirDualStrMemP(rv, ms)))) {
@@ -1251,7 +1289,8 @@ export function xaAirH2lFpMatBad(us: unknown, mat: unknown, r1: unknown, anc: un
  * Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
  * (`later`, where the same candidate counts too).
  */
-export function xaAirH2lFpPairBad(ps: unknown, evs: unknown, later: unknown, anc: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpPairBad(ps: unknown, evs: unknown, later: unknown, anc: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
   if ((ps === null)) {
     return acc;
   } else {
@@ -1260,7 +1299,8 @@ export function xaAirH2lFpPairBad(ps: unknown, evs: unknown, later: unknown, anc
 }
 
 /** Resolve the events of `p` and of each name of `qs`. */
-export function xaAirH2lFpClashAll(p: unknown, qs: unknown, anc: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpClashAll(p: unknown, qs: unknown, anc: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
   if ((qs === null)) {
     return acc;
   } else {
@@ -1273,7 +1313,8 @@ export function xaAirH2lFpClashAll(p: unknown, qs: unknown, anc: unknown, al: un
  * shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
  * (`xa-air-h2l-fp-resolve`).
  */
-export function xaAirH2lFpClash(p: unknown, q: unknown, anc: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpClash(p: unknown, q: unknown, anc: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
   const pm = xaSbGetVal(p, anc);
   const ap = ((pm === null) ? [p] : mapKeys(pm));
   const aq = ((xaSbGetVal(q, anc) === null) ? xaSbPut(q, true, new Map()) : xaSbGetVal(q, anc));
@@ -1285,7 +1326,8 @@ export function xaAirH2lFpClash(p: unknown, q: unknown, anc: unknown, al: unknow
 }
 
 /** Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`. */
-export function xaAirH2lFpAlClash(us: unknown, vs: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpAlClash(us: unknown, vs: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
   if ((us === null)) {
     return acc;
   } else {
@@ -1294,7 +1336,8 @@ export function xaAirH2lFpAlClash(us: unknown, vs: unknown, al: unknown, cands: 
 }
 
 /** Resolve the origins of each loop-region alias between `u` and a name of `vs`. */
-export function xaAirH2lFpAlClash1(u: unknown, vs: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpAlClash1(u: unknown, vs: unknown, al: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
   if ((vs === null)) {
     return acc;
   } else {
@@ -1308,7 +1351,8 @@ export function xaAirH2lFpAlClash1(u: unknown, vs: unknown, al: unknown, cands: 
  * a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
  * its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
  */
-export function xaAirH2lFpResolve(xs: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpResolve(xs: unknown, cands: unknown, ercs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else if ((!(al_truthy(xaSbHasP(head(xs), cands))))) {
@@ -1321,7 +1365,8 @@ export function xaAirH2lFpResolve(xs: unknown, cands: unknown, ercs: unknown, ac
 }
 
 /** The names of `xs` that set `m` holds, prepended to `acc`. */
-export function xaAirH2lFpInter(xs: unknown, m: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpInter(xs: unknown, m: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else if (al_truthy(xaSbHasP(head(xs), m))) {
@@ -1332,7 +1377,8 @@ export function xaAirH2lFpInter(xs: unknown, m: unknown, acc: unknown): unknown 
 }
 
 /** The names of `xs` other than `p`, prepended to `acc`. */
-export function xaAirH2lFpDropName(p: unknown, xs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpDropName(p: unknown, xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else if (al_equal(p, head(xs))) {
@@ -1354,7 +1400,8 @@ export function xaAirH2lFpAncMap(ps: unknown, rdeps: unknown, acc: unknown): unk
 }
 
 /** The names reachable from the names of `stk` along `rdeps`, as a set. */
-export function xaAirH2lFpAnc(stk: unknown, rdeps: unknown, seen: unknown): unknown {
+// local
+function xaAirH2lFpAnc(stk: unknown, rdeps: unknown, seen: unknown): unknown {
   if ((stk === null)) {
     return seen;
   } else if (al_truthy(xaSbHasP(head(stk), seen))) {
@@ -1383,7 +1430,8 @@ export function xaAirH2lFpEdges(blocks: unknown, b: unknown, nb: unknown, subst:
 }
 
 /** Add the edges of a terminator's `blk-ref`/`sw-arm` operands leaving block `sn`. */
-export function xaAirH2lFpEdgesOps(ops: unknown, sn: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpEdgesOps(ops: unknown, sn: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return acc;
   } else if ((pairp(head(ops)) && al_eq(head(head(ops)), sym("blk-ref")))) {
@@ -1399,7 +1447,8 @@ export function xaAirH2lFpEdgesOps(ops: unknown, sn: unknown, acc: unknown): unk
  * `(param . arg)` pairs of one edge for the target parameters `ps` that are candidates with a variable argument,
  * prepended to `acc`.
  */
-export function xaAirH2lFpEdgePairs(ps: unknown, args: unknown, cands: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpEdgePairs(ps: unknown, args: unknown, cands: unknown, acc: unknown): unknown {
   if (((ps === null) || (args === null))) {
     return acc;
   } else {
@@ -1430,7 +1479,8 @@ export function xaAirH2lFpRdeps(es: unknown, bpm: unknown, er: unknown, cands: u
 }
 
 /** Add the nil-flow `(param . arg)` pairs of one edge (`rb`: the candidates its source block re-boxes). */
-export function xaAirH2lFpRdepsPairs(prs: unknown, ncap: unknown, rb: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFpRdepsPairs(prs: unknown, ncap: unknown, rb: unknown, acc: unknown): unknown {
   if ((prs === null)) {
     return acc;
   } else if ((al_truthy(xaSbHasP(tail(head(prs)), ncap)) &&
@@ -1442,12 +1492,14 @@ export function xaAirH2lFpRdepsPairs(prs: unknown, ncap: unknown, rb: unknown, a
 }
 
 /** Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil. */
-export function xaAirH2lFpAlGet(al: unknown, x: unknown, y: unknown): unknown {
+// local
+function xaAirH2lFpAlGet(al: unknown, x: unknown, y: unknown): unknown {
   return xaSbGetVal(y, xaSbGetVal(x, al));
 }
 
 /** Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`. */
-export function xaAirH2lFpAlAdd(al: unknown, x: unknown, y: unknown, os: unknown): unknown {
+// local
+function xaAirH2lFpAlAdd(al: unknown, x: unknown, y: unknown, os: unknown): unknown {
   const old = xaAirH2lFpAlGet(al, x, y);
   const nw = xaAirLRccNameSet(mapKeys(os), ((old === null) ? new Map() : old));
   if (((!(old === null)) && (al_len(nw) === al_len(old)))) {
@@ -1466,7 +1518,8 @@ export function xaAirH2lFpAlAdd(al: unknown, x: unknown, y: unknown, os: unknown
  * so a parameter shifted into another one (the previous best kept as runner-up) is not an alias. Each fact records
  * the origins of the shared box. Returns `(al . changed)`.
  */
-export function xaAirH2lFpAlPass(es: unknown, bpm: unknown, er: unknown, cands: unknown, ncap: unknown, dmap: unknown, blkidx: unknown, idom: unknown, al: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lFpAlPass(es: unknown, bpm: unknown, er: unknown, cands: unknown, ncap: unknown, dmap: unknown, blkidx: unknown, idom: unknown, al: unknown, changed: unknown): unknown {
   if ((es === null)) {
     return cons(al, changed);
   } else {
@@ -1482,7 +1535,8 @@ export function xaAirH2lFpAlPass(es: unknown, bpm: unknown, er: unknown, cands: 
 }
 
 /** Apply both alias rules to each `(param . arg)` pair of `ps` (`prs`: all pairs of the edge into block index `ti`). */
-export function xaAirH2lFpAlEdge(ps: unknown, prs: unknown, ncap: unknown, dmap: unknown, ti: unknown, idom: unknown, al: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lFpAlEdge(ps: unknown, prs: unknown, ncap: unknown, dmap: unknown, ti: unknown, idom: unknown, al: unknown, changed: unknown): unknown {
   if ((ps === null)) {
     return cons(al, changed);
   } else {
@@ -1497,7 +1551,8 @@ export function xaAirH2lFpAlEdge(ps: unknown, prs: unknown, ncap: unknown, dmap:
 }
 
 /** Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it. */
-export function xaAirH2lFpAlR1(y: unknown, a: unknown, qs: unknown, ncap: unknown, al: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lFpAlR1(y: unknown, a: unknown, qs: unknown, ncap: unknown, al: unknown, changed: unknown): unknown {
   if ((qs === null)) {
     return cons(al, changed);
   } else {
@@ -1512,7 +1567,8 @@ export function xaAirH2lFpAlR1(y: unknown, a: unknown, qs: unknown, ncap: unknow
  * Rule 2: parameter `y` (argument `a`) aliases each value of `zs` (`a` itself, then the values aliasing it) that is
  * live at the target: not one of its parameters (`prs`) and defined in a strict dominator of block index `ti`.
  */
-export function xaAirH2lFpAlR2(y: unknown, a: unknown, zs: unknown, prs: unknown, dmap: unknown, ti: unknown, idom: unknown, al: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lFpAlR2(y: unknown, a: unknown, zs: unknown, prs: unknown, dmap: unknown, ti: unknown, idom: unknown, al: unknown, changed: unknown): unknown {
   if ((zs === null)) {
     return cons(al, changed);
   } else {
@@ -1564,7 +1620,8 @@ export function xaAirH2lFpCandBlks(blocks: unknown, b: unknown, nb: unknown, can
 }
 
 /** Record the candidates among one block's parameters `ps` (block index `b`, final region when `in-er`). */
-export function xaAirH2lFpCandBlkPs(ps: unknown, b: unknown, inEr: unknown, cands: unknown, dmap: unknown, ercs: unknown): unknown {
+// local
+function xaAirH2lFpCandBlkPs(ps: unknown, b: unknown, inEr: unknown, cands: unknown, dmap: unknown, ercs: unknown): unknown {
   if ((ps === null)) {
     return cons(dmap, ercs);
   } else if (al_truthy(xaSbHasP(nth(0n, head(ps)), cands))) {
@@ -1638,7 +1695,8 @@ export function xaAirH2lFpKeep(names: unknown, bad: unknown, deps: unknown, acc:
 }
 
 /** Drop every kept candidate with a dependency outside the kept set; returns `(set . changed)`. */
-export function xaAirH2lFpPrune(names: unknown, deps: unknown, keep: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lFpPrune(names: unknown, deps: unknown, keep: unknown, changed: unknown): unknown {
   if ((names === null)) {
     return cons(keep, changed);
   } else {
@@ -1654,7 +1712,8 @@ export function xaAirH2lFpPrune(names: unknown, deps: unknown, keep: unknown, ch
 }
 
 /** True when every name of a list is in set `m`. */
-export function xaAirH2lFpAllInP(xs: unknown, m: unknown): unknown {
+// local
+function xaAirH2lFpAllInP(xs: unknown, m: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else if (al_truthy(xaSbHasP(head(xs), m))) {
@@ -1685,7 +1744,8 @@ export function xaAirH2lFpMemoFix(names: unknown, deps: unknown, keep: unknown, 
 }
 
 /** One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`. */
-export function xaAirH2lFpMemoPass(names: unknown, deps: unknown, keep: unknown, memo: unknown, changed: unknown): unknown {
+// local
+function xaAirH2lFpMemoPass(names: unknown, deps: unknown, keep: unknown, memo: unknown, changed: unknown): unknown {
   if ((names === null)) {
     return cons(memo, changed);
   } else {
@@ -1762,7 +1822,8 @@ function xaAirH2lFpSelect(blocks: unknown, nb: unknown, blkidx: unknown, escan: 
  * `((conv . seed) . st)` with `conv`: name -> (raw . memo-or-nil) and `seed`: name -> raw (the `f64-unbox-map` every
  * block starts with).
  */
-export function xaAirH2lFpNames(names: unknown, memo: unknown, conv: unknown, seed: unknown, st: unknown): unknown {
+// local
+function xaAirH2lFpNames(names: unknown, memo: unknown, conv: unknown, seed: unknown, st: unknown): unknown {
   if ((names === null)) {
     return cons(cons(conv, seed), st);
   } else {
@@ -1795,7 +1856,8 @@ export function xaAirH2lFpBlockParams(ps: unknown, conv: unknown, pacc: unknown,
  * parameter forwards its own pair; a value with a live unboxed register passes it (memo `nil` when its box was elided,
  * else the box); any other (known f64) value is loaded. Returns `((raw . memo) . st)`.
  */
-export function xaAirH2lFpEdgeArg(a: unknown, conv: unknown, wantMemo: unknown, st: unknown): unknown {
+// local
+function xaAirH2lFpEdgeArg(a: unknown, conv: unknown, wantMemo: unknown, st: unknown): unknown {
   const v = xaAirVOpArg1(a);
   const c = xaSbGetVal(v, conv);
   const uv = xaSbGetVal(v, xaAirH2lStF64map(st));
@@ -1820,7 +1882,8 @@ export function xaAirH2lFpEdgeArg(a: unknown, conv: unknown, wantMemo: unknown, 
  * Rewrite the arguments of one edge into a block with selected parameters (memo arguments appended in order).
  * Returns `(args . st)`.
  */
-export function xaAirH2lFpEdgeArgs(args: unknown, qs: unknown, conv: unknown, racc: unknown, macc: unknown, st: unknown): unknown {
+// local
+function xaAirH2lFpEdgeArgs(args: unknown, qs: unknown, conv: unknown, racc: unknown, macc: unknown, st: unknown): unknown {
   if ((args === null)) {
     return cons(xaAppendFast(reverse(racc), reverse(macc)), st);
   } else {
@@ -1837,7 +1900,8 @@ export function xaAirH2lFpEdgeArgs(args: unknown, qs: unknown, conv: unknown, ra
 }
 
 /** Rewrite the `blk-ref`/`sw-arm` operands of a terminator for targets with selected parameters. Returns `(ops . st)`. */
-export function xaAirH2lFpTermOps(ops: unknown, conv: unknown, bpm: unknown, acc: unknown, st: unknown): unknown {
+// local
+function xaAirH2lFpTermOps(ops: unknown, conv: unknown, bpm: unknown, acc: unknown, st: unknown): unknown {
   if ((ops === null)) {
     return cons(reverse(acc), st);
   } else {
@@ -1911,7 +1975,8 @@ export function xaAirH2lFpMatBlk(ps: unknown, conv: unknown, st: unknown): unkno
  * identity) or else a fresh box. The block's boxed uses of `p` read the box through the substitution map, and f64
  * consumers keep the raw register through `f64-unbox-map`.
  */
-export function xaAirH2lFpMatOne(p: unknown, c: unknown, st: unknown): unknown {
+// local
+function xaAirH2lFpMatOne(p: unknown, c: unknown, st: unknown): unknown {
   const src = xaAirH2lStSrc(st);
   const r = (
     (tail(c) === null)
@@ -1937,7 +2002,8 @@ export function xaAirH2lFpMatOne(p: unknown, c: unknown, st: unknown): unknown {
 }
 
 /** Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L. */
-export function xaAirH2lInstsLoop(insts: unknown, i: unknown, n: unknown, valtbl: unknown, blocks: unknown, st: unknown): unknown {
+// local
+function xaAirH2lInstsLoop(insts: unknown, i: unknown, n: unknown, valtbl: unknown, blocks: unknown, st: unknown): unknown {
   if ((i >= n)) {
     return st;
   } else {
@@ -1999,7 +2065,8 @@ export function xaAirH2lFpMatVt(ps: unknown, subst: unknown, valtbl: unknown): u
  * Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
  * `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
  */
-export function xaAirH2lBlksLoopTerm(blocks: unknown, b: unknown, nb: unknown, valtbl: unknown, bvt: unknown, fp: unknown, up: unknown, seed: unknown, insts: unknown, term: unknown, st1: unknown, st: unknown): unknown {
+// local
+function xaAirH2lBlksLoopTerm(blocks: unknown, b: unknown, nb: unknown, valtbl: unknown, bvt: unknown, fp: unknown, up: unknown, seed: unknown, insts: unknown, term: unknown, st1: unknown, st: unknown): unknown {
   const st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_len(insts), bvt, blocks, st1));
   const sub2 = xaAirH2lStSubst(st2);
   const nterm0 = ((term === null) ? null : ((al_len(sub2) === 0n) ? term : (() => {
@@ -2019,7 +2086,8 @@ export function xaAirH2lBlksLoopTerm(blocks: unknown, b: unknown, nb: unknown, v
 }
 
 /** Append all deferred per-function shared cold trap blocks at the end of the lowered function. */
-export function xaAirH2lEmitSharedTrapBlks(ents: unknown, st: unknown): unknown {
+// local
+function xaAirH2lEmitSharedTrapBlks(ents: unknown, st: unknown): unknown {
   if ((ents === null)) {
     return st;
   } else {
@@ -2051,7 +2119,8 @@ export function xaAirH2lVsRoot(op: unknown, subst: unknown): unknown {
 }
 
 /** Constant non-negative index `k` of an element-read index operand (a raw `i64` immediate or a constant fixnum). */
-export function xaAirH2lVsConstIdx(io: unknown, valtbl: unknown, blocks: unknown): unknown {
+// local
+function xaAirH2lVsConstIdx(io: unknown, valtbl: unknown, blocks: unknown): unknown {
   const isI64 = al_equal(xaAirVOpType(io, valtbl), "i64");
   return xaAirH2lConstNonnegIdx(
     io,
@@ -2087,7 +2156,8 @@ export function xaAirH2lVsTlenRtP(cn: unknown): unknown {
  * vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
  * dominating read produced under one kind never stands in for a read that must still verify a different one.
  */
-export function xaAirH2lVsLenKt(cn: unknown): unknown {
+// local
+function xaAirH2lVsLenKt(cn: unknown): unknown {
   if (al_equal(cn, "rt_b_len")) {
     return "gen";
   } else if (al_equal(cn, "rt_b_vec_len")) {
@@ -2141,7 +2211,8 @@ export function xaAirH2lVsTagKt(tag: unknown): unknown {
  * Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
  * each one was established by a routine that proved its container kind before returning the element/byte count.
  */
-export function xaAirH2lVsKindTags(): unknown {
+// local
+function xaAirH2lVsKindTags(): unknown {
   return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"];
 }
 
@@ -2166,7 +2237,8 @@ export function xaAirH2lVsTrefRtP(cn: unknown): unknown {
  * Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
  * and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
  */
-export function xaAirH2lVsNegIdx(io: unknown, valtbl: unknown, blocks: unknown): unknown {
+// local
+function xaAirH2lVsNegIdx(io: unknown, valtbl: unknown, blocks: unknown): unknown {
   const isI64 = al_equal(xaAirVOpType(io, valtbl), "i64");
   const k = ((al_truthy(isI64) && al_eq(xaAirVOpTag(io), sym("imm-i"))) ? xaAirVOpArg1(io) : (al_truthy(isI64) ? null : (() => {
     const c = xaAirH2lConstFixnum(io, valtbl, blocks);
@@ -2297,7 +2369,8 @@ export function xaAirH2lVsFbipP(op: unknown, args: unknown): unknown {
 }
 
 /** Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads). */
-export function xaAirH2lVsKey(tag: unknown, root: unknown, k: unknown): unknown {
+// local
+function xaAirH2lVsKey(tag: unknown, root: unknown, k: unknown): unknown {
   if ((k === null)) {
     return xaCat3(tag, "|", root);
   } else {
@@ -2328,7 +2401,8 @@ export function xaAirH2lVsDefInst(vn: unknown, valtbl: unknown, blocks: unknown)
 }
 
 /** Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil. */
-export function xaAirH2lVsRel(op: unknown): unknown {
+// local
+function xaAirH2lVsRel(op: unknown): unknown {
   if ((al_equal(op, "h.fx.ge") || al_equal(op, "h.ge"))) {
     return sym("ge");
   } else if ((al_equal(op, "h.fx.gt") || al_equal(op, "h.gt"))) {
@@ -2345,7 +2419,8 @@ export function xaAirH2lVsRel(op: unknown): unknown {
 }
 
 /** Relation with its operands swapped. */
-export function xaAirH2lVsFlip(rel: unknown): unknown {
+// local
+function xaAirH2lVsFlip(rel: unknown): unknown {
   if (al_eq(rel, sym("ge"))) {
     return sym("le");
   } else if (al_eq(rel, sym("gt"))) {
@@ -2375,7 +2450,8 @@ export function xaAirH2lVsRaise(root: unknown, n: unknown, ml: unknown): unknown
  * verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
  * from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
  */
-export function xaAirH2lVsExactKey(root: unknown, kt: unknown): unknown {
+// local
+function xaAirH2lVsExactKey(root: unknown, kt: unknown): unknown {
   return xaCat4("E|", kt, "|", root);
 }
 
@@ -2393,7 +2469,8 @@ export function xaAirH2lVsSetExact(root: unknown, kt: unknown, n: unknown, ml: u
 }
 
 /** Exact length proven for `root` under verified kind `kt`, else nil. */
-export function xaAirH2lVsExactGet(root: unknown, kt: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lVsExactGet(root: unknown, kt: unknown, ml: unknown): unknown {
   if (((root === null) || (kt === null))) {
     return null;
   } else {
@@ -2407,7 +2484,8 @@ export function xaAirH2lVsExactGet(root: unknown, kt: unknown, ml: unknown): unk
  * polymorphic `len` would return, and every negative constant index resolves against that same count once the
  * read's own kind check has passed.
  */
-export function xaAirH2lVsExactAny(root: unknown, kts: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lVsExactAny(root: unknown, kts: unknown, ml: unknown): unknown {
   if (((root === null) || (kts === null))) {
     return null;
   } else {
@@ -2426,7 +2504,8 @@ export function xaAirH2lVsExactAny(root: unknown, kts: unknown, ml: unknown): un
  * element count `len` returns, and a negative constant index resolves against that count once the read's own kind
  * check has passed.
  */
-export function xaAirH2lVsExactAnyKind(root: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lVsExactAnyKind(root: unknown, ml: unknown): unknown {
   const g = xaAirH2lVsExactGet(root, "gen", ml);
   if ((g === null)) {
     return xaAirH2lVsExactAny(root, xaAirH2lVsKindTags(), ml);
@@ -2436,7 +2515,8 @@ export function xaAirH2lVsExactAnyKind(root: unknown, ml: unknown): unknown {
 }
 
 /** Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below). */
-export function xaAirH2lVsBound(rel: unknown, truth: unknown, k: unknown): unknown {
+// local
+function xaAirH2lVsBound(rel: unknown, truth: unknown, k: unknown): unknown {
   if ((al_truthy(truth) && (al_eq(rel, sym("ge")) || al_eq(rel, sym("eq"))))) {
     return k;
   } else if ((al_truthy(truth) && al_eq(rel, sym("gt")))) {
@@ -2456,7 +2536,8 @@ export function xaAirH2lVsBound(rel: unknown, truth: unknown, k: unknown): unkno
  * raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
  * later length reads verifying the same kind, and proves constant indices in bounds).
  */
-export function xaAirH2lVsCondFact(cOp: unknown, truth: unknown, valtbl: unknown, blocks: unknown, lenof: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lVsCondFact(cOp: unknown, truth: unknown, valtbl: unknown, blocks: unknown, lenof: unknown, ml: unknown): unknown {
   const ins = (
     al_eq(xaAirVOpTag(cOp), sym("var"))
       ? xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks)
@@ -2497,7 +2578,8 @@ export function xaAirH2lVsCondFact(cOp: unknown, truth: unknown, valtbl: unknown
  * Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
  * `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
  */
-export function xaAirH2lVsEdgeFact(p: unknown, b: unknown, blocks: unknown, subst: unknown, valtbl: unknown, lenof: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lVsEdgeFact(p: unknown, b: unknown, blocks: unknown, subst: unknown, valtbl: unknown, lenof: unknown, ml: unknown): unknown {
   const term = xaAirBlkTerm(al_vec_ref(blocks, p));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
   if (((term === null) ||
@@ -2525,7 +2607,8 @@ export function xaAirH2lVsEdgeFact(p: unknown, b: unknown, blocks: unknown, subs
  * minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
  * `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
  */
-export function xaAirH2lVsCmpTruth(op: unknown, ins: unknown, valtbl: unknown, blocks: unknown, lenof: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lVsCmpTruth(op: unknown, ins: unknown, valtbl: unknown, blocks: unknown, lenof: unknown, ml: unknown): unknown {
   const rel = xaAirH2lVsRel(op);
   const args = xaAirInstArgs(ins);
   const dsts = xaAirInstDsts(ins);
@@ -2573,7 +2656,8 @@ export function xaAirH2lVsCmpTruth(op: unknown, ins: unknown, valtbl: unknown, b
  * Extract the `var` operand when `c-op` is `l.eq (l.and (l.load i64 v -5) 248) 104`, proving `v` is a plain
  * tag-5 boxed vector (subtag 104); returns its resolved root name or nil.
  */
-export function xaAirH2lVsPlainCondRoot(cOp: unknown, subst: unknown, valtbl: unknown, blocks: unknown): unknown {
+// local
+function xaAirH2lVsPlainCondRoot(cOp: unknown, subst: unknown, valtbl: unknown, blocks: unknown): unknown {
   const cins = (
     al_eq(xaAirVOpTag(cOp), sym("var"))
       ? xaAirH2lVsDefInst(xaAirVOpArg1(cOp), valtbl, blocks)
@@ -2625,7 +2709,8 @@ export function xaAirH2lVsPlainCondRoot(cOp: unknown, subst: unknown, valtbl: un
 }
 
 /** Plain-vector (`subtag 104`) edge facts on entry to block `b` from its single predecessor `p`'s `br` terminator. */
-export function xaAirH2lVsEdgePlain(p: unknown, b: unknown, blocks: unknown, subst: unknown, valtbl: unknown, plain: unknown): unknown {
+// local
+function xaAirH2lVsEdgePlain(p: unknown, b: unknown, blocks: unknown, subst: unknown, valtbl: unknown, plain: unknown): unknown {
   const term = xaAirBlkTerm(al_vec_ref(blocks, p));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
   if (((term === null) ||
@@ -2652,7 +2737,8 @@ export function xaAirH2lVsEdgePlain(p: unknown, b: unknown, blocks: unknown, sub
 }
 
 /** Extract vector root for dynamic-index `h.vec.ref` / `rt_b_at` (for recording plain-vec reads). */
-export function xaAirH2lVsDynVecRoot(ins: unknown, subst: unknown): unknown {
+// local
+function xaAirH2lVsDynVecRoot(ins: unknown, subst: unknown): unknown {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
   const args = xaAirInstArgs(ins);
@@ -2672,7 +2758,8 @@ export function xaAirH2lVsDynVecRoot(ins: unknown, subst: unknown): unknown {
 }
 
 /** Collect resolved SSA variable names of `h.vec.new` arguments (<= 12 elements, all `'var`), or nil. */
-export function xaAirH2lVsVnArgs(args: unknown, subst: unknown, cse: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lVsVnArgs(args: unknown, subst: unknown, cse: unknown, acc: unknown): unknown {
   if ((args === null)) {
     return xaAirListToVec(reverse(acc));
   } else if ((!(al_eq(xaAirVOpTag(head(args)), sym("var"))))) {
@@ -2688,7 +2775,8 @@ export function xaAirH2lVsVnArgs(args: unknown, subst: unknown, cse: unknown, ac
  * Recognize `(l.load (imm-type "val") v (imm-i off))` at a plain-vector element slot (`off = 11 + 8*k`, `k >= 0`),
  * returning `(root . k)` or nil.
  */
-export function xaAirH2lVsVloadSlot(ins: unknown, subst: unknown): unknown {
+// local
+function xaAirH2lVsVloadSlot(ins: unknown, subst: unknown): unknown {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
   const dsts = xaAirInstDsts(ins);
@@ -2714,7 +2802,8 @@ export function xaAirH2lVsVloadSlot(ins: unknown, subst: unknown): unknown {
 }
 
 /** True when a call, raw write, volatile read or fence invalidates heap-vector forwarding. */
-export function xaAirH2lVsCallClobbersP(ins: unknown): unknown {
+// local
+function xaAirH2lVsCallClobbersP(ins: unknown): unknown {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
   if ((al_equal(op, "call") ||
@@ -2749,7 +2838,8 @@ export function xaAirH2lVsCallClobbersP(ins: unknown): unknown {
 }
 
 /** Look up an intra-block forwarded element variable from `vne` (`root -> elem-vec`) for slot `k`, else nil. */
-export function xaAirH2lVsVneGet(root: unknown, k: unknown, vne: unknown): unknown {
+// local
+function xaAirH2lVsVneGet(root: unknown, k: unknown, vne: unknown): unknown {
   if (((al_len(vne) === 0n) || (root === null) || (k === null) || (k < 0n))) {
     return null;
   } else {
@@ -2770,7 +2860,8 @@ export function xaAirH2lVsVneGet(root: unknown, k: unknown, vne: unknown): unkno
  * of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
  * with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
  */
-export function xaAirH2lVsReuseP(tag: unknown, root: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lVsReuseP(tag: unknown, root: unknown, ml: unknown): unknown {
   return (al_equal(tag, "R") && al_bool((!(xaSbGetVal(("P|" + root), ml) === null))));
 }
 
@@ -2779,7 +2870,8 @@ export function xaAirH2lVsReuseP(tag: unknown, root: unknown, ml: unknown): unkn
  * family's read, which verified its kind and returned the same element count `len` would. The reverse never
  * holds, so a typed read only ever reuses its own kind's key.
  */
-export function xaAirH2lVsGenPrev(root: unknown, kts: unknown, avail: unknown): unknown {
+// local
+function xaAirH2lVsGenPrev(root: unknown, kts: unknown, avail: unknown): unknown {
   if ((kts === null)) {
     return null;
   } else {
@@ -2793,7 +2885,8 @@ export function xaAirH2lVsGenPrev(root: unknown, kts: unknown, avail: unknown): 
 }
 
 /** Walk block instructions in order, recording verified vector shapes and redundant reads. */
-export function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: unknown, valtbl: unknown, blocks: unknown, dataMap: unknown, cseOk: unknown, avail: unknown, ml: unknown, plain: unknown, vne: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lVsInsts(insts: unknown, i: unknown, n: unknown, subst: unknown, valtbl: unknown, blocks: unknown, dataMap: unknown, cseOk: unknown, avail: unknown, ml: unknown, plain: unknown, vne: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return cons([avail, ml, plain], acc);
   } else {
@@ -3012,7 +3105,8 @@ export function xaAirH2lBceMemP(s: unknown, xs: unknown): unknown {
 }
 
 /** True when some name of `xs` is a member of `ys`. */
-export function xaAirH2lBceAnyMemP(xs: unknown, ys: unknown): unknown {
+// local
+function xaAirH2lBceAnyMemP(xs: unknown, ys: unknown): unknown {
   if ((xs === null)) {
     return null;
   } else if (al_truthy(xaAirH2lBceMemP(head(xs), ys))) {
@@ -3034,7 +3128,8 @@ export function xaAirH2lBceUnion(xs: unknown, ys: unknown): unknown {
 }
 
 /** Equal-length class of `r`, which always contains `r` itself. */
-export function xaAirH2lBceClass(r: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceClass(r: unknown, ml: unknown): unknown {
   const q = xaSbGetVal(("Q|" + r), ml);
   if ((q === null)) {
     return [r];
@@ -3044,7 +3139,8 @@ export function xaAirH2lBceClass(r: unknown, ml: unknown): unknown {
 }
 
 /** Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric. */
-export function xaAirH2lBcePutClass(ms: unknown, cls: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBcePutClass(ms: unknown, cls: unknown, ml: unknown): unknown {
   if ((ms === null)) {
     return ml;
   } else {
@@ -3067,7 +3163,8 @@ export function xaAirH2lBceEqlen(ra: unknown, rb: unknown, ml: unknown): unknown
 }
 
 /** Largest positive minimum length `ml` proves for a member of `ms`, else `best`. */
-export function xaAirH2lBceMinlenLoop(ms: unknown, ml: unknown, best: unknown): unknown {
+// local
+function xaAirH2lBceMinlenLoop(ms: unknown, ml: unknown, best: unknown): unknown {
   if ((ms === null)) {
     return best;
   } else {
@@ -3077,7 +3174,8 @@ export function xaAirH2lBceMinlenLoop(ms: unknown, ml: unknown, best: unknown): 
 }
 
 /** Proven minimum length of `r` through its equal-length class, or nil when none is positive. */
-export function xaAirH2lBceMinlen(r: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceMinlen(r: unknown, ml: unknown): unknown {
   const m = xaAirH2lBceMinlenLoop(xaAirH2lBceClass(r, ml), ml, 0n);
   if ((m > 0n)) {
     return m;
@@ -3094,7 +3192,8 @@ export function xaAirH2lBceAddUb(i: unknown, r: unknown, ml: unknown): unknown {
 }
 
 /** Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded. */
-export function xaAirH2lBceAddKb(i: unknown, k: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceAddKb(i: unknown, k: unknown, ml: unknown): unknown {
   const cur = xaSbGetVal(("K|" + i), ml);
   if (((k < 1n) || (k > 268435454n) || (numberp(cur) && (cur <= k)))) {
     return ml;
@@ -3104,7 +3203,8 @@ export function xaAirH2lBceAddKb(i: unknown, k: unknown, ml: unknown): unknown {
 }
 
 /** Record `i >= 0`. */
-export function xaAirH2lBceAddGe0(i: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceAddGe0(i: unknown, ml: unknown): unknown {
   if ((i === null)) {
     return ml;
   } else {
@@ -3123,7 +3223,8 @@ export function xaAirH2lBceConst(op: unknown, valtbl: unknown, blocks: unknown):
 }
 
 /** True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact. */
-export function xaAirH2lBceGe0P(op: unknown, subst: unknown, valtbl: unknown, blocks: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceGe0P(op: unknown, subst: unknown, valtbl: unknown, blocks: unknown, ml: unknown): unknown {
   const k = xaAirH2lBceConst(op, valtbl, blocks);
   if ((!(k === null))) {
     return al_bool((k >= 0n));
@@ -3134,7 +3235,8 @@ export function xaAirH2lBceGe0P(op: unknown, subst: unknown, valtbl: unknown, bl
 }
 
 /** True when value `r` is bounded above by a length or a constant. */
-export function xaAirH2lBceBoundedP(r: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceBoundedP(r: unknown, ml: unknown): unknown {
   return (
     al_bool((!(xaSbGetVal(("B|" + r), ml) === null))) ||
     al_bool((!(xaSbGetVal(("K|" + r), ml) === null)))
@@ -3145,7 +3247,8 @@ export function xaAirH2lBceBoundedP(r: unknown, ml: unknown): unknown {
  * Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
  * `truth` implies for `i`, or nil.
  */
-export function xaAirH2lBceCint(rel: unknown, truth: unknown, k: unknown): unknown {
+// local
+function xaAirH2lBceCint(rel: unknown, truth: unknown, k: unknown): unknown {
   if ((al_truthy(truth) && al_eq(rel, sym("lt")))) {
     return cons(null, k);
   } else if ((al_truthy(truth) && al_eq(rel, sym("le")))) {
@@ -3175,7 +3278,8 @@ export function xaAirH2lBceCint(rel: unknown, truth: unknown, k: unknown): unkno
  * Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
  * bound gives `K|i`.
  */
-export function xaAirH2lBceIdxConst(i: unknown, rel: unknown, truth: unknown, k: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceIdxConst(i: unknown, rel: unknown, truth: unknown, k: unknown, ml: unknown): unknown {
   const iv = xaAirH2lBceCint(rel, truth, k);
   if (((i === null) || (iv === null))) {
     return ml;
@@ -3190,7 +3294,8 @@ export function xaAirH2lBceIdxConst(i: unknown, rel: unknown, truth: unknown, k:
 }
 
 /** Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index. */
-export function xaAirH2lBceIdxLen(i: unknown, rel: unknown, truth: unknown, r: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceIdxLen(i: unknown, rel: unknown, truth: unknown, r: unknown, ml: unknown): unknown {
   if (((!(i === null)) &&
     (!(r === null)) &&
     ((al_truthy(truth) && al_eq(rel, sym("lt"))) || ((!al_truthy(truth)) && al_eq(rel, sym("ge")))))) {
@@ -3263,7 +3368,8 @@ export function xaAirH2lBceCmpFact(op: unknown, rel: unknown, truth: unknown, a:
  * `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
  * above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
  */
-export function xaAirH2lBceAddFact(op: unknown, ins: unknown, subst: unknown, valtbl: unknown, blocks: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceAddFact(op: unknown, ins: unknown, subst: unknown, valtbl: unknown, blocks: unknown, ml: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const dsts = xaAirInstDsts(ins);
   if ((!((al_equal(op, "h.fx.add") || al_equal(op, "h.add")) &&
@@ -3311,7 +3417,8 @@ export function xaAirH2lBceVarRead(op: unknown, ins: unknown, subst: unknown, va
 }
 
 /** Roots of a read's vector and `val` index operands, nil for an immediate or constant index. */
-export function xaAirH2lBceVarReadOps(vOp: unknown, iOp: unknown, subst: unknown, valtbl: unknown, blocks: unknown): unknown {
+// local
+function xaAirH2lBceVarReadOps(vOp: unknown, iOp: unknown, subst: unknown, valtbl: unknown, blocks: unknown): unknown {
   const r = xaAirH2lVsRoot(vOp, subst);
   const ir = xaAirH2lVsRoot(iOp, subst);
   if (((r === null) ||
@@ -3328,7 +3435,8 @@ export function xaAirH2lBceVarReadOps(vOp: unknown, iOp: unknown, subst: unknown
  * True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
  * class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
  */
-export function xaAirH2lBceInbP(r: unknown, i: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceInbP(r: unknown, i: unknown, ml: unknown): unknown {
   return (
     (!(xaSbGetVal(("Z|" + i), ml) === null))
       ? (() => {
@@ -3362,7 +3470,8 @@ export function xaAirH2lBceInbP(r: unknown, i: unknown, ml: unknown): unknown {
  * Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
  * relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
  */
-export function xaAirH2lBceInduct(b: unknown, blocks: unknown, predsM: unknown, subst: unknown, valtbl: unknown, ends: unknown, deny: unknown, ml: unknown, obl: unknown): unknown {
+// local
+function xaAirH2lBceInduct(b: unknown, blocks: unknown, predsM: unknown, subst: unknown, valtbl: unknown, ends: unknown, deny: unknown, ml: unknown, obl: unknown): unknown {
   const blk = al_vec_ref(blocks, b);
   const ps = xaAirBlkParams(blk);
   const preds = xaSbGetVal(b, predsM);
@@ -3398,7 +3507,8 @@ export function xaAirH2lBceInductParams(ps: unknown, j: unknown, bname: unknown,
 }
 
 /** Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`. */
-export function xaAirH2lBceInductEdges(preds: unknown, j: unknown, pn: unknown, bname: unknown, blocks: unknown, subst: unknown, valtbl: unknown, ends: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lBceInductEdges(preds: unknown, j: unknown, pn: unknown, bname: unknown, blocks: unknown, subst: unknown, valtbl: unknown, ends: unknown, acc: unknown): unknown {
   if ((preds === null)) {
     return cons(true, acc);
   } else {
@@ -3426,7 +3536,8 @@ export function xaAirH2lBceInductEdges(preds: unknown, j: unknown, pn: unknown, 
  * Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
  * that block is not walked yet): `(ok . obligations)`.
  */
-export function xaAirH2lBceInductArgs(eds: unknown, j: unknown, pn: unknown, pend: unknown, subst: unknown, valtbl: unknown, blocks: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lBceInductArgs(eds: unknown, j: unknown, pn: unknown, pend: unknown, subst: unknown, valtbl: unknown, blocks: unknown, acc: unknown): unknown {
   if ((eds === null)) {
     return cons(true, acc);
   } else {
@@ -3920,7 +4031,8 @@ function xaAirLinInductParam(preds: unknown, j: unknown, pn: unknown, bname: unk
  * length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
  * one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
  */
-export function xaAirH2lBceParamFacts(ps: unknown, cls: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceParamFacts(ps: unknown, cls: unknown, ml: unknown): unknown {
   if ((ps === null)) {
     return ml;
   } else {
@@ -3965,7 +4077,8 @@ export function xaAirH2lBceParamFactList(fs: unknown, pn: unknown, cls: unknown,
  * to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
  * fail. Nil when nothing applies.
  */
-export function xaAirH2lBceLenExact(kt: unknown, root: unknown, ins: unknown, valtbl: unknown, blocks: unknown, ml: unknown): unknown {
+// local
+function xaAirH2lBceLenExact(kt: unknown, root: unknown, ins: unknown, valtbl: unknown, blocks: unknown, ml: unknown): unknown {
   if (al_equal(kt, "gen")) {
     return xaAirH2lVsExactAnyKind(root, ml);
   } else if ((!(xaAirH2lVsExactGet(root, kt, ml) === null))) {
@@ -3978,7 +4091,8 @@ export function xaAirH2lBceLenExact(kt: unknown, root: unknown, ins: unknown, va
 }
 
 /** Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags). */
-export function xaAirH2lBceKtKind(kt: unknown): unknown {
+// local
+function xaAirH2lBceKtKind(kt: unknown): unknown {
   if (al_equal(kt, "f64v")) {
     return "f64-vec";
   } else if (al_equal(kt, "i64v")) {
@@ -3998,7 +4112,8 @@ export function xaAirH2lBceKtKind(kt: unknown): unknown {
  * True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
  * that kind defining it.
  */
-export function xaAirH2lBceKindProvenP(k: unknown, ins: unknown, valtbl: unknown, blocks: unknown): unknown {
+// local
+function xaAirH2lBceKindProvenP(k: unknown, ins: unknown, valtbl: unknown, blocks: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const op = ((stringp(k) && (xaListLen(args) === 2n)) ? nth(1n, args) : null);
   const vn = (((!(op === null)) && al_eq(xaAirVOpTag(op), sym("var"))) ? xaAirVOpArg1(op) : null);
@@ -4031,7 +4146,8 @@ export function xaAirH2lBceKindProvenP(k: unknown, ins: unknown, valtbl: unknown
  * True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
  * `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
  */
-export function xaAirH2lVsDomBelowP(x: unknown, b: unknown, d: unknown, idom: unknown, n: unknown): unknown {
+// local
+function xaAirH2lVsDomBelowP(x: unknown, b: unknown, d: unknown, idom: unknown, n: unknown): unknown {
   if ((x === b)) {
     return true;
   } else if (((x === d) || (n <= 0n))) {
@@ -4052,7 +4168,8 @@ export function xaAirH2lVsDomBelowP(x: unknown, b: unknown, d: unknown, idom: un
  * before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
  * dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
  */
-export function xaAirH2lVsFwdEdgeP(ps: unknown, d: unknown, b: unknown, idom: unknown, seenD: unknown): unknown {
+// local
+function xaAirH2lVsFwdEdgeP(ps: unknown, d: unknown, b: unknown, idom: unknown, seenD: unknown): unknown {
   if ((ps === null)) {
     return seenD;
   } else if ((head(ps) === d)) {
@@ -4098,7 +4215,8 @@ function xaAirH2lVsTwinSeed(efs: unknown, ps: unknown, ml: unknown, plain: unkno
  * plus its single-predecessor edge facts and its loop-header induction facts (entry seeds any certified twin shape).
  * Returns `(acc obligations ends)`.
  */
-export function xaAirH2lVsWalk(rpo: unknown, blocks: unknown, idom: unknown, predsM: unknown, subst: unknown, valtbl: unknown, dataMap: unknown, cseOk: unknown, ends: unknown, acc: unknown, deny: unknown, obl: unknown, twSeed: unknown): unknown {
+// local
+function xaAirH2lVsWalk(rpo: unknown, blocks: unknown, idom: unknown, predsM: unknown, subst: unknown, valtbl: unknown, dataMap: unknown, cseOk: unknown, ends: unknown, acc: unknown, deny: unknown, obl: unknown, twSeed: unknown): unknown {
   if ((rpo === null)) {
     return [acc, obl, ends];
   } else {
@@ -4132,7 +4250,8 @@ export function xaAirH2lVsWalk(rpo: unknown, blocks: unknown, idom: unknown, pre
  * Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
  * failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
  */
-export function xaAirH2lVsFixWalk(rpo: unknown, blocks: unknown, idom: unknown, predsM: unknown, subst: unknown, valtbl: unknown, dataMap: unknown, cseOk: unknown, deny: unknown, round: unknown, twSeed: unknown): unknown {
+// local
+function xaAirH2lVsFixWalk(rpo: unknown, blocks: unknown, idom: unknown, predsM: unknown, subst: unknown, valtbl: unknown, dataMap: unknown, cseOk: unknown, deny: unknown, round: unknown, twSeed: unknown): unknown {
   const w = xaAirH2lVsWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, new Map(), [new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map()], deny, null, twSeed);
   const bad = (
     (nth(1n, w) === null)
@@ -4297,7 +4416,8 @@ export function xaAirH2lVsEnter(b: unknown, st: unknown): unknown {
  * true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
  * dominates that target (`xa-air-h2l-emit-is-br`).
  */
-export function xaAirH2lFuseBlocks(blocks: unknown, nb: unknown, blkidx: unknown, emap: unknown, irefs: unknown): unknown {
+// local
+function xaAirH2lFuseBlocks(blocks: unknown, nb: unknown, blkidx: unknown, emap: unknown, irefs: unknown): unknown {
   const cands = xaAirH2lFuseCands(blocks, 0n, nb, blkidx, emap, irefs, new Map());
   if ((al_len(cands) === 0n)) {
     return cands;
@@ -4309,7 +4429,8 @@ export function xaAirH2lFuseBlocks(blocks: unknown, nb: unknown, blkidx: unknown
 }
 
 /** Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`. */
-export function xaAirH2lFuseCands(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, emap: unknown, irefs: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFuseCands(blocks: unknown, b: unknown, nb: unknown, blkidx: unknown, emap: unknown, irefs: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -4319,7 +4440,8 @@ export function xaAirH2lFuseCands(blocks: unknown, b: unknown, nb: unknown, blki
 }
 
 /** Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil. */
-export function xaAirH2lFuseCand(blk: unknown, blkidx: unknown, emap: unknown, irefs: unknown): unknown {
+// local
+function xaAirH2lFuseCand(blk: unknown, blkidx: unknown, emap: unknown, irefs: unknown): unknown {
   const term = xaAirBlkTerm(blk);
   const insts = xaAirBlkInsts(blk);
   const n = al_len(insts);
@@ -4376,7 +4498,8 @@ export function xaAirH2lFuseCand(blk: unknown, blkidx: unknown, emap: unknown, i
 }
 
 /** Set of the candidates' test result names. */
-export function xaAirH2lFuseCvars(ks: unknown, cands: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFuseCvars(ks: unknown, cands: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else {
@@ -4385,7 +4508,8 @@ export function xaAirH2lFuseCvars(ks: unknown, cands: unknown, acc: unknown): un
 }
 
 /** Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`. */
-export function xaAirH2lFuseUses(blocks: unknown, b: unknown, nb: unknown, cset: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFuseUses(blocks: unknown, b: unknown, nb: unknown, cset: unknown, acc: unknown): unknown {
   if ((b >= nb)) {
     return acc;
   } else {
@@ -4398,7 +4522,8 @@ export function xaAirH2lFuseUses(blocks: unknown, b: unknown, nb: unknown, cset:
 }
 
 /** Count candidate uses in the operands of instructions `i..n-1`. */
-export function xaAirH2lFuseUsesInsts(insts: unknown, i: unknown, n: unknown, cset: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFuseUsesInsts(insts: unknown, i: unknown, n: unknown, cset: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -4407,7 +4532,8 @@ export function xaAirH2lFuseUsesInsts(insts: unknown, i: unknown, n: unknown, cs
 }
 
 /** Count candidate `var` operands, including those inside `blk-ref` argument lists and `sw-arm` groups. */
-export function xaAirH2lFuseCountOps(ops: unknown, cset: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFuseCountOps(ops: unknown, cset: unknown, acc: unknown): unknown {
   if ((ops === null)) {
     return acc;
   } else {
@@ -4432,7 +4558,8 @@ export function xaAirH2lFuseCountOps(ops: unknown, cset: unknown, acc: unknown):
 }
 
 /** Keep the candidates whose test result is used exactly once (by their own `br`). */
-export function xaAirH2lFuseKeep(ks: unknown, cands: unknown, uses: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFuseKeep(ks: unknown, cands: unknown, uses: unknown, acc: unknown): unknown {
   if ((ks === null)) {
     return acc;
   } else {
@@ -4446,7 +4573,8 @@ export function xaAirH2lFuseKeep(ks: unknown, cands: unknown, uses: unknown, acc
  * branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
  * test is: its first vector read reuses the subtag instead of reloading the header.
  */
-export function xaAirH2lEmitIsBr(fz: unknown, st: unknown): unknown {
+// local
+function xaAirH2lEmitIsBr(fz: unknown, st: unknown): unknown {
   const xOp = xaAirH2lSubstOp(nth(1n, fz), xaAirH2lStSubst(st));
   const subtags = nth(2n, fz);
   const tblk = nth(3n, fz);
@@ -4478,7 +4606,8 @@ export function xaAirH2lEmitIsBr(fz: unknown, st: unknown): unknown {
 }
 
 /** Branch on masked subtag `subv`: each listed subtag jumps to `tblk`, and a mismatch of the last one to `fblk`. */
-export function xaAirH2lEmitSubtagBr(subv: unknown, subtags: unknown, tblk: unknown, fblk: unknown, src: unknown, st: unknown): unknown {
+// local
+function xaAirH2lEmitSubtagBr(subv: unknown, subtags: unknown, tblk: unknown, fblk: unknown, src: unknown, st: unknown): unknown {
   const cr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), subv], [sym("imm-i"), head(subtags)]], st);
   if ((tail(subtags) === null)) {
     return xaAirH2lCloseBlk(xaAirH2lBrTerm(head(cr), tblk, null, fblk, null, src), tail(cr));
@@ -4492,7 +4621,8 @@ export function xaAirH2lEmitSubtagBr(subv: unknown, subtags: unknown, tblk: unkn
 }
 
 /** Copy of the 9-slot vector shape state `vs` with slot `i` replaced by `v`. */
-export function xaAirH2lVsWith(vs: unknown, i: unknown, v: unknown): unknown {
+// local
+function xaAirH2lVsWith(vs: unknown, i: unknown, v: unknown): unknown {
   return [
     ((i === 0n) ? v : al_vec_ref(vs, 0n)),
     ((i === 1n) ? v : al_vec_ref(vs, 1n)),
@@ -4509,7 +4639,8 @@ export function xaAirH2lVsWith(vs: unknown, i: unknown, v: unknown): unknown {
 }
 
 /** Finish lowering block `b`: remember its published headers for the blocks it dominates. */
-export function xaAirH2lVsLeave(b: unknown, st: unknown): unknown {
+// local
+function xaAirH2lVsLeave(b: unknown, st: unknown): unknown {
   const vs = xaAirH2lStVs(st);
   if ((vs === null)) {
     return st;
@@ -4660,7 +4791,8 @@ export function xaAirH2lFnCore(fn: unknown, fnBase: unknown, dataMap: unknown): 
 }
 
 /** Legalize every function in a module from AIR-H to AIR-L in order. */
-export function xaAirH2lFnsLoop(fns: unknown, dataMap: unknown, acc: unknown): unknown {
+// local
+function xaAirH2lFnsLoop(fns: unknown, dataMap: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
   } else {

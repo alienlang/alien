@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 249 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_parcopy_digit_p/1, xa_air_ra_parcopy_simd_loc_p/1, xa_air_ra_len_le_p/2, xa_air_ra_parcopy_validate_l/3, xa_air_ra_parcopy_validate/3, xa_air_ra_parcopy_filter_self/2, xa_air_ra_parcopy_fp_simd_p/1, xa_air_ra_parcopy_has_simd_p/1, xa_air_ra_parcopy_has_ymm_p/1, xa_air_ra_parcopy_seed/4, xa_air_ra_parcopy_expand/5, xa_air_ra_parcopy_partition/1, xa_air_ra_parcopy_src_counts/2, xa_air_ra_parcopy_find_ready/3, xa_air_ra_parcopy_find_ready_l/3, xa_air_ra_parcopy_find_slot_pair/1, xa_air_ra_parcopy_rewrite_src/4, xa_air_ra_parcopy_emit_mov/4, xa_air_ra_parcopy_reader/2, xa_air_ra_parcopy_cycle_m2m_p/4, xa_air_ra_parcopy_pick_rtmp/4, xa_air_ra_parcopy_touches_p/2, xa_air_ra_parcopy_loop/8, xa_air_ra_parcopy_run_part/5, xa_air_ra_resolve_parcopy/2, xa_air_ra_resolve_parcopy_fp/3, xa_air_ra_res_mode/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_res_save_plan/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_advance_fr/2, xa_air_ra_in_flag_pre_sorted_p/2, xa_air_ra_in_flag_post_sorted_p/2, xa_air_ra_clob_add_regs/3, xa_air_ra_clob_add_explicit/6, xa_air_ra_clob_filter_sps/3, xa_air_ra_strict_asc_loop/2, xa_air_ra_ensure_iset/1, xa_air_ra_clob_finalize_regs/3, xa_air_ra_build_clob_map/4, xa_air_ra_soft_group/2, xa_air_ra_clob_map_with_soft/2, xa_air_ra_reg_clobbered_p/4, xa_air_ra_reg_clobbered_at_loop/4, xa_air_ra_reg_clobbered_at_p/3, xa_air_ra_iv_clobbered_p/3, xa_air_ra_ranges_meet_p/2, xa_air_ra_ranges_meet1_p/3, xa_air_ra_lx_fits1_p/3, xa_air_ra_lx_fits_p/3, xa_air_ra_lx_fits_class_p/4, xa_air_ra_lx_copy_fits_p/4, xa_air_ra_occ_live/3, xa_air_ra_occ_drop/3, xa_air_ra_soft_hit_p/3, xa_air_ra_lx_free_pass/7, xa_air_ra_lx_pick_free/7, xa_air_ra_pack_spill_slots/9, xa_air_ra_lx_spill_homes_opt/3, xa_air_ra_w_add/3, xa_air_ra_w_opnds/3, xa_air_ra_w_vids/3, xa_air_ra_w_ec_pairs/3, xa_air_ra_w_ecs/3, xa_air_ra_w_insts/5, xa_air_ra_w_blk_bw/3, xa_air_ra_w_blks/4, xa_air_ra_wv_blks/4, xa_air_ra_w_dense_len/4, xa_air_ra_compute_weights_tgt/4, xa_air_ra_wv_depri_pwf/4, xa_air_ra_iv_weight/2, xa_air_ra_occ_dropped_max/3, xa_air_ra_lx_fits_all_p/2, xa_air_ra_lx_reloc_pick/10, xa_air_ra_lx_find_evict/13, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/7, xa_air_ra_add_prefs/4, xa_air_ra_prefer_entry_params/3, xa_air_ra_lx_context/7, xa_air_ra_lx_raw_copied/2, xa_air_ra_lx_pos_masks/4, xa_air_ra_lx_pos_masks_v/4, xa_air_ra_lx_soft_vec/5, xa_air_ra_lx_clob_mask/2, xa_air_ra_lx_xp_mask/5, xa_air_ra_lx_span_mask/5, xa_air_ra_lx_cand_code/2, xa_air_ra_lx_cand_idx/3, xa_air_ra_ls_step/3, xa_air_ra_rp_scratch_iv_p/1, xa_air_ra_raw_pressure_maxp/5, xa_air_ra_raw_hot_p/2, xa_air_ra_collect_used_regs_map/5, xa_air_ra_filter_ordered_used/3, xa_air_ra_offset_gc_loc_map/7, xa_air_ra_lower_uses/5, xa_air_ra_lower_defs/7, xa_air_ra_lower_insts/7, xa_air_ra_lower_constraints_blks/6, xa_air_ra_raw_layout_stats/5, xa_air_ra_mk_saved_root_slots/3, xa_air_ra_live_across_ae_locs/4, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_find_pos_blk_rest/3, xa_air_ra_ae_mark_uses/3, xa_air_ra_ae_kill_vids/2, xa_air_ra_ae_mscan/6, xa_air_ra_ae_mark_ec_pairs/3, xa_air_ra_ae_mark_ecs/3, xa_air_ra_ae_unseen/3, xa_air_ra_ae_seen_add/2, xa_air_ra_ae_pass_loop/7, xa_air_ra_ae_post_cstk_pre/5, xa_air_ra_ae_post_abn_suf/6, xa_air_ra_ae_post_succs/3, xa_air_ra_ae_add_ecs/3, xa_air_ra_ae_succs_live_out/5, xa_air_ra_ae_bwd_scan/4, xa_air_ra_ae_exact_live_locs/7, xa_air_ra_ae_any_abn_p/4, xa_air_ra_build_scrub_plan_abn/11, xa_air_ra_ae_live_pass/8, xa_air_ra_ae_span_cands/5, xa_air_ra_ae_count_insts/4, xa_air_ra_build_scrub_plan_fast_cs/11, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_map_ec_pairs/4, xa_air_ra_resolve_blk_ecs/6, xa_air_ra_resolve_all_parcopies/6, xa_air_ra_offset_gc_loc_only/5, xa_air_ra_build_simd_vrep_map/4, xa_air_ra_has_any_ecs_p/2, xa_air_ra_build_vrep_map/4, xa_air_ra_span_csps_loop/4, xa_air_ra_span_csps/3, xa_air_ra_save_add/4, xa_air_ra_save_group/7, xa_air_ra_ranges_keep_across/3, xa_air_ra_save_assign/7, xa_air_ra_save_plan_loop/8, xa_air_ra_build_save_plan/7, xa_air_ra_filter_mask_used/4, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_finalize_frame_and_res_used/13, xa_air_ra_finalize_frame_and_res_live/14, xa_air_ra_scan_allocas_insts/5, xa_air_ra_scan_allocas_blks/5, xa_air_ra_scan_allocas/1, xa_air_ra_single_blk_p/1, xa_air_ra_uses_has_unfixed_p/1, xa_air_ra_insts_may_stage_p/3, xa_air_ra_blks_may_stage_p/3, xa_air_ra_mfn_may_stage_p/1, xa_air_ra_minsts_no_live_in_p/4, xa_air_ra_opnds_defined_p/2, xa_air_ra_opnds_add_defs/2, xa_air_ra_sinkable_exit_p/3, xa_air_ra_sink_exits_loop/5, xa_air_ra_lin_order/1, xa_air_ra_unique_preds_loop/5, xa_air_ra_unique_preds_succs/5, xa_air_ra_trap_cands/4, xa_air_ra_hoistable_trap_p/4, xa_air_ra_minsts_flag_p/4, xa_air_ra_trap_hoist_map/9, xa_air_ra_hoist_traps_loop/5, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2, xa_air_ra_remat_imm_p/2, xa_air_ra_remat_scan_insts/6, xa_air_ra_remat_fact_vars/2, xa_air_ra_remat_arg_vars/2, xa_air_ra_remat_mark_bad/3, xa_air_ra_remat_scan_blks/6, xa_air_ra_remat_spilled/7, xa_air_ra_remat_subst_vars/3, xa_air_ra_remat_subst_blkref/2, xa_air_ra_remat_subst_args/3, xa_air_ra_remat_clones/7, xa_air_ra_remat_fresh/4, xa_air_ra_remat_all_vars/2, xa_air_ra_remat_blk_insts/9, xa_air_ra_remat_blks/8, xa_air_ra_remat_fn/4, xa_air_ra_remat_vregs_per_slot/0, xa_air_ra_remat_any_val_slot_p/4, xa_air_ra_remat_better_p/2, xa_air_ra_remat_sp_op_p/1, xa_air_ra_remat_presplit/2]).
+-export([xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_resolve_parcopy/2, xa_air_ra_resolve_parcopy_fp/3, xa_air_ra_res_mode/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_res_save_plan/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_ensure_iset/1, xa_air_ra_build_clob_map/4, xa_air_ra_clob_map_with_soft/2, xa_air_ra_reg_clobbered_p/4, xa_air_ra_iv_clobbered_p/3, xa_air_ra_ranges_meet_p/2, xa_air_ra_lx_fits_p/3, xa_air_ra_occ_drop/3, xa_air_ra_soft_hit_p/3, xa_air_ra_lx_free_pass/7, xa_air_ra_lx_pick_free/7, xa_air_ra_pack_spill_slots/9, xa_air_ra_lx_spill_homes_opt/3, xa_air_ra_w_blk_bw/3, xa_air_ra_w_blks/4, xa_air_ra_wv_blks/4, xa_air_ra_w_dense_len/4, xa_air_ra_compute_weights_tgt/4, xa_air_ra_wv_depri_pwf/4, xa_air_ra_iv_weight/2, xa_air_ra_lx_fits_all_p/2, xa_air_ra_lx_reloc_pick/10, xa_air_ra_lx_find_evict/13, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/7, xa_air_ra_lx_pos_masks/4, xa_air_ra_lx_clob_mask/2, xa_air_ra_lx_cand_code/2, xa_air_ra_lx_cand_idx/3, xa_air_ra_raw_pressure_maxp/5, xa_air_ra_raw_hot_p/2, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_ae_post_abn_suf/6, xa_air_ra_ae_exact_live_locs/7, xa_air_ra_build_scrub_plan_fast_cs/11, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_build_vrep_map/4, xa_air_ra_ranges_keep_across/3, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_scan_allocas/1, xa_air_ra_opnds_add_defs/2, xa_air_ra_lin_order/1, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2, xa_air_ra_remat_imm_p/2, xa_air_ra_remat_scan_blks/6, xa_air_ra_remat_spilled/7, xa_air_ra_remat_all_vars/2, xa_air_ra_remat_fn/4, xa_air_ra_remat_better_p/2, xa_air_ra_remat_presplit/2]).
 
 %% Returns true when a parallel-copy location is a stack/memory slot (`gc-slot`, `raw-slot`, `simd-slot`, or `scratch-slot`).
 xa_air_ra_parcopy_slot_p(Loc) ->
@@ -15,10 +15,12 @@ xa_air_ra_parcopy_starts_with_p(S, Pfx) ->
     string_eq_at(S, 0, Pfx).
 
 %% Checks whether an ASCII code point is a decimal digit `'0'..'9'`.
+% local
 xa_air_ra_parcopy_digit_p(Cc) ->
     ((Cc >= 48) andalso (Cc =< 57)).
 
 %% Identifies 128-bit+ SIMD locations (tagged SIMD slots, `ymm*`/`zmm*`, or AArch64 `q*`/`v*` regs).
+% local
 xa_air_ra_parcopy_simd_loc_p(Loc) ->
     case (is_list(Loc) andalso Loc =/= []) of
         true -> ((al_car(Loc) =:= 'simd-slot') orelse
@@ -48,6 +50,7 @@ xa_air_ra_parcopy_simd_loc_p(Loc) ->
     end.
 
 %% True when the list `xs` has at most `k` elements; walks at most k+1 cells.
+% local
 xa_air_ra_len_le_p(Xs, K) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -59,6 +62,7 @@ xa_air_ra_len_le_p(Xs, K) ->
 
 %% xa-air-ra-parcopy-validate for a short copy list: the destinations seen so far live in a list compared with `equal`,
 %% as the map keys compare, so the verdict and its order are unchanged without hashing every location.
+% local
 xa_air_ra_parcopy_validate_l(Copies, TmpReg, Seen) ->
     case (Copies =:= nil orelse Copies =:= []) of
         true -> nil;
@@ -76,6 +80,7 @@ xa_air_ra_parcopy_validate_l(Copies, TmpReg, Seen) ->
     end.
 
 %% Rejects parallel copies that touch the reserved cycle-break temp register or assign the same destination twice.
+% local
 xa_air_ra_parcopy_validate(Copies, TmpReg, Dsts) ->
     case (Copies =:= nil orelse Copies =:= []) of
         true -> nil;
@@ -93,6 +98,7 @@ xa_air_ra_parcopy_validate(Copies, TmpReg, Dsts) ->
     end.
 
 %% Drops trivial `dst == src` identity moves before parallel-copy scheduling.
+% local
 xa_air_ra_parcopy_filter_self(Copies, Acc) ->
     case (Copies =:= nil orelse Copies =:= []) of
         true -> lists:reverse(Acc);
@@ -110,6 +116,7 @@ xa_air_ra_parcopy_filter_self(Copies, Acc) ->
 %% Classifies any location belonging to the unified FP/SIMD register-and-slot partition: SIMD slots and the register
 %% names `xmm*`/`ymm*`/`zmm*` and `d`/`q`/`v` followed by a digit (`simd-loc-p` or `fp-reg-p`, dispatched on the
 %% first character so general-purpose register names cost one test).
+% local
 xa_air_ra_parcopy_fp_simd_p(Loc) ->
     case (is_list(Loc) andalso Loc =/= []) of
         true -> xa_air_ra_parcopy_simd_loc_p(Loc);
@@ -138,6 +145,7 @@ xa_air_ra_parcopy_fp_simd_p(Loc) ->
     end.
 
 %% Checks whether an FP/SIMD copy partition touches any 16-byte SIMD location to select wide scratch temporaries.
+% local
 xa_air_ra_parcopy_has_simd_p(Copies) ->
     case (Copies =:= nil orelse Copies =:= []) of
         true -> nil;
@@ -150,6 +158,7 @@ xa_air_ra_parcopy_has_simd_p(Copies) ->
 
 %% Checks whether a copy partition names a 256-bit "ymm" register (x86-64 edges carrying AVX vectors), whose cycles
 %% must break through the 32-byte `ymm-tmp` rather than a 16-byte temp.
+% local
 xa_air_ra_parcopy_has_ymm_p(Copies) ->
     case (Copies =:= nil orelse Copies =:= []) of
         true -> nil;
@@ -163,6 +172,7 @@ xa_air_ra_parcopy_has_ymm_p(Copies) ->
     end.
 
 %% Splits parallel copies into initial FP/SIMD and GPR buckets while seeding the set of FP/SIMD-touched locations.
+% local
 xa_air_ra_parcopy_seed(Copies, FpLocs, FpSimdAcc, GprAcc) ->
     case (Copies =:= nil orelse Copies =:= []) of
         true -> [FpLocs, FpSimdAcc, lists:reverse(GprAcc)];
@@ -183,6 +193,7 @@ xa_air_ra_parcopy_seed(Copies, FpLocs, FpSimdAcc, GprAcc) ->
     end.
 
 %% Iterates transitive closure over shared slots so any move touching an FP/SIMD-connected slot stays in the FP/SIMD partition.
+% local
 xa_air_ra_parcopy_expand(Rem, FpLocs, FpSimdAcc, GprAcc, Changed) ->
     case (Rem =:= nil orelse Rem =:= []) of
         true ->
@@ -209,6 +220,7 @@ xa_air_ra_parcopy_expand(Rem, FpLocs, FpSimdAcc, GprAcc, Changed) ->
 
 %% Partition GPR vs unified FP/SIMD moves (with transitive slot-closure so shared raw-slots stay together); without an
 %% FP/SIMD move no location can join that partition, so the closure is skipped.
+% local
 xa_air_ra_parcopy_partition(Copies) ->
     Seeded = xa_air_ra_parcopy_seed(Copies, #{}, nil, nil),
     case al_null(al_nth(1, Seeded)) of
@@ -217,6 +229,7 @@ xa_air_ra_parcopy_partition(Copies) ->
     end.
 
 %% Counts how many pending parallel copies still read each source location to find safe overwrite targets.
+% local
 xa_air_ra_parcopy_src_counts(Rem, Counts) ->
     case (Rem =:= nil orelse Rem =:= []) of
         true -> Counts;
@@ -233,6 +246,7 @@ xa_air_ra_parcopy_src_counts(Rem, Counts) ->
     end.
 
 %% Finds a pending copy whose destination has zero remaining readers so it can be emitted without clobbering live inputs.
+% local
 xa_air_ra_parcopy_find_ready(Rem, Counts, PrevRev) ->
     case (Rem =:= nil orelse Rem =:= []) of
         true -> nil;
@@ -250,6 +264,7 @@ xa_air_ra_parcopy_find_ready(Rem, Counts, PrevRev) ->
 
 %% xa-air-ra-parcopy-find-ready for a short pending list `all`: a copy is ready when no pending copy reads its
 %% destination (a zero source count), found by scanning instead of building the count map; same pick and order.
+% local
 xa_air_ra_parcopy_find_ready_l(Rem, All, PrevRev) ->
     case (Rem =:= nil orelse Rem =:= []) of
         true -> nil;
@@ -262,6 +277,7 @@ xa_air_ra_parcopy_find_ready_l(Rem, All, PrevRev) ->
     end.
 
 %% Picks a slot-targeted copy within a cycle so x86-64 can break memory cycles via `scratch-slot` instead of starving `r11`.
+% local
 xa_air_ra_parcopy_find_slot_pair(Rem) ->
     case (Rem =:= nil orelse Rem =:= []) of
         true -> nil;
@@ -272,6 +288,7 @@ xa_air_ra_parcopy_find_slot_pair(Rem) ->
     end.
 
 %% Redirects all pending copies reading `old-src` to read from the cycle-break temporary `new-src`.
+% local
 xa_air_ra_parcopy_rewrite_src(Rem, OldSrc, NewSrc, Acc) ->
     case (Rem =:= nil orelse Rem =:= []) of
         true -> lists:reverse(Acc);
@@ -289,6 +306,7 @@ xa_air_ra_parcopy_rewrite_src(Rem, OldSrc, NewSrc, Acc) ->
     end.
 
 %% Emit move lowering mem-to-mem via `mem-tmp` (never emitting mem-to-mem directly!)
+% local
 xa_air_ra_parcopy_emit_mov(Dst, Src, MemTmp, Acc) ->
     case (al_truthy(xa_air_ra_parcopy_slot_p(Dst)) andalso al_truthy(xa_air_ra_parcopy_slot_p(Src))) of
         true -> [[mov, Dst, MemTmp] | al_cons([mov, MemTmp, Src], Acc)];
@@ -296,6 +314,7 @@ xa_air_ra_parcopy_emit_mov(Dst, Src, MemTmp, Acc) ->
     end.
 
 %% The pending copy of `rem` reading location `loc`, or nil.
+% local
 xa_air_ra_parcopy_reader(Rem, Loc) ->
     case (Rem =:= nil orelse Rem =:= []) of
         true -> nil;
@@ -307,6 +326,7 @@ xa_air_ra_parcopy_reader(Rem, Loc) ->
 
 %% True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
 %% holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
+% local
 xa_air_ra_parcopy_cycle_m2m_p(Rem, P0, P, K) ->
     Nx = xa_air_ra_parcopy_reader(Rem, al_car(P)),
     case ((Nx =:= nil orelse Nx =:= []) orelse (K =< 0)) of
@@ -325,6 +345,7 @@ xa_air_ra_parcopy_cycle_m2m_p(Rem, P0, P, K) ->
 %% copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
 %% only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
 %% `m2m` is 'unknown until the cycle is walked; nil when no register may.
+% local
 xa_air_ra_parcopy_pick_rtmp(Rem, P0, Rtmps, M2m) ->
     case (Rtmps =:= nil orelse Rtmps =:= []) of
         true -> nil;
@@ -346,6 +367,7 @@ xa_air_ra_parcopy_pick_rtmp(Rem, P0, Rtmps, M2m) ->
     end.
 
 %% True when a copy of `copies` reads or writes location `loc`.
+% local
 xa_air_ra_parcopy_touches_p(Copies, Loc) ->
     case (Copies =:= nil orelse Copies =:= []) of
         true -> nil;
@@ -359,6 +381,7 @@ xa_air_ra_parcopy_touches_p(Copies, Loc) ->
 %% steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
 %% and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
 %% one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
+% local
 xa_air_ra_parcopy_loop(Rem, CycleTmp, MemTmp, SlotCycleTmp, Rtmps, Steps, MaxSteps, Acc) ->
     case (Rem =:= nil orelse Rem =:= []) of
         true -> lists:reverse(Acc);
@@ -417,6 +440,7 @@ xa_air_ra_parcopy_loop(Rem, CycleTmp, MemTmp, SlotCycleTmp, Rtmps, Steps, MaxSte
     end.
 
 %% Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
+% local
 xa_air_ra_parcopy_run_part(Part, CycleTmp, MemTmp, SlotCycleTmp, Rtmps) ->
     case (Part =:= nil orelse Part =:= []) of
         true -> nil;
@@ -651,6 +675,7 @@ xa_air_ra_in_flag_post_p(Pos, FlagRanges) ->
     end.
 
 %% Advances a sorted flag-range cursor past ranges that ended strictly before `pos` for amortized-O(1) queries.
+% local
 xa_air_ra_advance_fr(Pos, Frs) ->
     case ((is_list(Frs) andalso Frs =/= []) andalso (al_cdr(al_car(Frs)) < Pos)) of
         true -> xa_air_ra_advance_fr(Pos, al_cdr(Frs));
@@ -658,6 +683,7 @@ xa_air_ra_advance_fr(Pos, Frs) ->
     end.
 
 %% Fast sorted-cursor flag-liveness test (`fstart < pos <= fend`) for pre-instruction moves.
+% local
 xa_air_ra_in_flag_pre_sorted_p(Pos, Frs) ->
     case (Frs =:= nil orelse Frs =:= []) of
         true -> nil;
@@ -673,6 +699,7 @@ xa_air_ra_in_flag_pre_sorted_p(Pos, Frs) ->
     end.
 
 %% Fast sorted-cursor flag-liveness test (`fstart < pos < fend`) for post-instruction moves.
+% local
 xa_air_ra_in_flag_post_sorted_p(Pos, Frs) ->
     case (Frs =:= nil orelse Frs =:= []) of
         true -> nil;
@@ -690,6 +717,7 @@ xa_air_ra_in_flag_post_sorted_p(Pos, Frs) ->
 %% Build compact clobber structure: (vec target call-sp-vec explicit-clob-map)
 %% Calls and default safepoints (safepoints without explicit clobbers) share one sorted vector
 %% for all scratch+fp regs instead of duplicating & sorting 24+ times per function.
+% local
 xa_air_ra_clob_add_regs(Regs, Pos, Cmap) ->
     case (Regs =:= nil orelse Regs =:= []) of
         true -> Cmap;
@@ -700,6 +728,7 @@ xa_air_ra_clob_add_regs(Regs, Pos, Cmap) ->
     end.
 
 %% Records instruction-specific clobber lists and tracks which positions supplied explicit clobbers.
+% local
 xa_air_ra_clob_add_explicit(ClobList, TgtAll, AllPtr, AllPos, Cmap, PosM) ->
     case (ClobList =:= nil orelse ClobList =:= []) of
         true -> [Cmap, PosM, lists:reverse(AllPos)];
@@ -738,6 +767,7 @@ xa_air_ra_clob_add_explicit(ClobList, TgtAll, AllPtr, AllPos, Cmap, PosM) ->
     end.
 
 %% Applies default caller-saved clobbers at safepoints that did not declare an explicit clobber list.
+% local
 xa_air_ra_clob_filter_sps(Sps, ExplicitPosM, Acc) ->
     case (Sps =:= nil orelse Sps =:= []) of
         true -> lists:reverse(Acc);
@@ -750,6 +780,7 @@ xa_air_ra_clob_filter_sps(Sps, ExplicitPosM, Acc) ->
     end.
 
 %% Checks whether an integer list is already strictly ascending after `prev`.
+% local
 xa_air_ra_strict_asc_loop(Xs, Prev) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
@@ -773,6 +804,7 @@ xa_air_ra_ensure_iset(Xs) ->
     end.
 
 %% Sorts, deduplicates, and converts each register's clobber positions into a binary-searchable vector.
+% local
 xa_air_ra_clob_finalize_regs(Regs, Cmap, Out) ->
     case (Regs =:= nil orelse Regs =:= []) of
         true -> Out;
@@ -819,6 +851,7 @@ xa_air_ra_build_clob_map(Target, Safepoints, Calls, ClobList) ->
 
 %% Groups soft fixed-operand uses `(reg pos . vid)` (latest first) into `reg -> ((pos . vid) ...)` lists in ascending
 %% position order.
+% local
 xa_air_ra_soft_group(Evs, M) ->
     case (Evs =:= nil orelse Evs =:= []) of
         true -> M;
@@ -862,6 +895,7 @@ xa_air_ra_reg_clobbered_p(Preg, S, E, ClobMap) ->
 
 %% Walks crossed positions `ps`: a call or default safepoint (in `csp-v`) clobbers every scratch/FP register (`all-p`),
 %% an explicit clobber list only the registers indexed in `ev`.
+% local
 xa_air_ra_reg_clobbered_at_loop(Ps, AllP, CspV, Ev) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> nil;
@@ -875,6 +909,7 @@ xa_air_ra_reg_clobbered_at_loop(Ps, AllP, CspV, Ev) ->
     end.
 
 %% True when physical register `preg` is clobbered at any of the positions in `ps`.
+% local
 xa_air_ra_reg_clobbered_at_p(Preg, Ps, ClobMap) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> nil;
@@ -925,6 +960,7 @@ xa_air_ra_ranges_meet_p(A, B) ->
     end.
 
 %% True when ascending range list `a` intersects single closed range `[lo, hi]`.
+% local
 xa_air_ra_ranges_meet1_p(A, Lo, Hi) ->
     case (A =:= nil orelse A =:= []) of
         true -> nil;
@@ -938,6 +974,7 @@ xa_air_ra_ranges_meet1_p(A, Lo, Hi) ->
     end.
 
 %% Fast-path occupancy fit check for a single closed range `[lo, hi]`.
+% local
 xa_air_ra_lx_fits1_p(Occ, Lo, Hi) ->
     case (Occ =:= nil orelse Occ =:= []) of
         true -> true;
@@ -976,6 +1013,7 @@ xa_air_ra_lx_fits_p(Occ, Rs, S) ->
     end.
 
 %% True when every unexpired occupant of `occ` whose ranges meet `rs` belongs to copy class `cls` (it holds the same bits).
+% local
 xa_air_ra_lx_fits_class_p(Occ, Rs, S, Cls) ->
     case (Occ =:= nil orelse Occ =:= []) of
         true -> true;
@@ -989,6 +1027,7 @@ xa_air_ra_lx_fits_class_p(Occ, Rs, S, Cls) ->
 
 %% True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
 %% safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
+% local
 xa_air_ra_lx_copy_fits_p(Occ, Iv, Rs, S) ->
     R = xa_air_ra_iv_croot(Iv),
     case (not (R =:= nil orelse R =:= [])) of
@@ -1006,6 +1045,7 @@ xa_air_ra_lx_copy_fits_p(Occ, Iv, Rs, S) ->
     end.
 
 %% Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
+% local
 xa_air_ra_occ_live(Occ, S, Acc) ->
     case (Occ =:= nil orelse Occ =:= []) of
         true -> Acc;
@@ -1449,6 +1489,7 @@ xa_air_ra_lx_spill_homes_opt(St, AllowGcP, HoleOk) ->
     end.
 
 %% Adds `delta` to `vid`'s accumulated spill weight in `wm`.
+% local
 xa_air_ra_w_add(Vid, Delta, Wm) ->
     Cur = maps:get(Vid, Wm, nil),
     al_put(Wm, Vid, case (Cur =:= nil orelse Cur =:= []) of
@@ -1457,6 +1498,7 @@ xa_air_ra_w_add(Vid, Delta, Wm) ->
 end).
 
 %% Adds `delta` spill weight for every operand vreg in `opnds`.
+% local
 xa_air_ra_w_opnds(Opnds, Delta, Wm) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> Wm;
@@ -1464,6 +1506,7 @@ xa_air_ra_w_opnds(Opnds, Delta, Wm) ->
     end.
 
 %% Adds `delta` spill weight for every vreg ID in `vids`.
+% local
 xa_air_ra_w_vids(Vids, Delta, Wm) ->
     case (Vids =:= nil orelse Vids =:= []) of
         true -> Wm;
@@ -1472,6 +1515,7 @@ xa_air_ra_w_vids(Vids, Delta, Wm) ->
 
 %% Adds `delta` spill weight for source and destination vregs of edge-copy pairs; a self-copy (a loop-invariant value
 %% passed back unchanged) emits no move and adds nothing.
+% local
 xa_air_ra_w_ec_pairs(Pairs, Delta, Wm) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> Wm;
@@ -1488,6 +1532,7 @@ xa_air_ra_w_ec_pairs(Pairs, Delta, Wm) ->
     end.
 
 %% Adds `delta` spill weight across all outgoing edge copies of a block.
+% local
 xa_air_ra_w_ecs(Ecs, Delta, Wm) ->
     case (Ecs =:= nil orelse Ecs =:= []) of
         true -> Wm;
@@ -1495,6 +1540,7 @@ xa_air_ra_w_ecs(Ecs, Delta, Wm) ->
     end.
 
 %% Accumulates per-vreg spill weights across one block's MIR instructions.
+% local
 xa_air_ra_w_insts(Minsts, I, N, Bw, Wm) ->
     case (I >= N) of
         true -> Wm;
@@ -1771,6 +1817,7 @@ xa_air_ra_iv_weight(Vid, WeightM) ->
     end.
 
 %% Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`.
+% local
 xa_air_ra_occ_dropped_max(Occ, S, M) ->
     case (Occ =:= nil orelse Occ =:= []) of
         true -> M;
@@ -1979,6 +2026,7 @@ xa_air_ra_param_prefs(Params, Vregs, Target, Lay, Gidx, Fidx, M) ->
 
 %% Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
 %% up to the last annotated interval (left counts the preferences still to place).
+% local
 xa_air_ra_add_prefs(Ivs, PrefM, Left, Acc) ->
     case ((Ivs =:= nil orelse Ivs =:= []) orelse (Left =< 0)) of
         true -> xa_rev_prepend(Acc, Ivs);
@@ -1992,6 +2040,7 @@ xa_air_ra_add_prefs(Ivs, PrefM, Left, Acc) ->
     end.
 
 %% Attaches entry-parameter preferences so parameters stay in their incoming registers when those are free.
+% local
 xa_air_ra_prefer_entry_params(Ivs, Mfn, Target) ->
     Blks = al_at(Mfn, 3),
     Params = case (al_len(Blks) > 0) of
@@ -2013,6 +2062,7 @@ xa_air_ra_prefer_entry_params(Ivs, Mfn, Target) ->
 %% clobber mask), its soft fixed-operand uses by register index (nil when none), the scratch-pressure prefix counts
 %% `rp` (xa-air-ra-raw-pressure, nil when the scratch registers never run short inside a loop) and the copy classes of
 %% `ivs` with a raw member (xa-air-ra-lx-raw-copied).
+% local
 xa_air_ra_lx_context(Target, ClobMap, AllowGcP, AllowRawRootP, MasksP, Rp, Ivs) ->
     Names = xa_air_ra_tgt_reg_names(Target),
     IdxM = xa_air_ra_tgt_reg_idx_map(Target),
@@ -2049,6 +2099,7 @@ xa_air_ra_lx_context(Target, ClobMap, AllowGcP, AllowRawRootP, MasksP, Rp, Ivs) 
 
 %% Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
 %% a member shares its class's register only while the class stays out of the root registers, which raws never use.
+% local
 xa_air_ra_lx_raw_copied(Ivs, M) ->
     case (Ivs =:= nil orelse Ivs =:= []) of
         true -> M;
@@ -2083,6 +2134,7 @@ xa_air_ra_lx_pos_masks(Regs, ExpM, IdxM, M) ->
     end.
 
 %% Adds register bit `bit` at every position of vector `v` from index `k`.
+% local
 xa_air_ra_lx_pos_masks_v(V, K, Bit, M) ->
     case (K >= al_len(V)) of
         true -> M;
@@ -2101,6 +2153,7 @@ xa_air_ra_lx_pos_masks_v(V, K, Bit, M) ->
     end.
 
 %% Vector of the soft fixed-operand `(pos . vid)` lists by register index (registers `names[i..n)`).
+% local
 xa_air_ra_lx_soft_vec(I, N, Names, SoftM, Acc) ->
     case (I >= N) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
@@ -2132,6 +2185,7 @@ xa_air_ra_lx_clob_mask(Iv, Cx) ->
 
 %% Clobber mask over ascending crossed positions `xp` (`csp-v`: call/default-safepoint positions clobbering the caller
 %% mask `caller`; `pos-mask`: explicit clobbers by position, or nil).
+% local
 xa_air_ra_lx_xp_mask(Xp, CspV, PosMask, Caller, Acc) ->
     case (Xp =:= nil orelse Xp =:= []) of
         true -> Acc;
@@ -2158,6 +2212,7 @@ xa_air_ra_lx_xp_mask(Xp, CspV, PosMask, Caller, Acc) ->
     end.
 
 %% Span-only clobber mask: bit i is set when xa-air-ra-reg-clobbered-p holds for register `names[i]` over the span.
+% local
 xa_air_ra_lx_span_mask(Iv, ClobMap, Names, I, Acc) ->
     case (I >= al_len(Names)) of
         true -> Acc;
@@ -2258,6 +2313,7 @@ xa_air_ra_copy_ui64v(Src, I, N, Dst) ->
             )
     end.
 
+% local
 xa_air_ra_ls_step(Iv, Cx, St) ->
     P0 = al_at(St, 5),
     Pn = case (is_tuple(P0) andalso element(1, P0) =:= al_vec) of
@@ -2305,6 +2361,7 @@ xa_air_ra_rp_diff_rs(Rs, Dv) ->
 %% True when interval `iv` competes for the scratch and rawsave registers: referenced, not must-spill, not a pure copy
 %% (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
 %% safepoint.
+% local
 xa_air_ra_rp_scratch_iv_p(Iv) ->
     case (al_at(Iv, 2) >= 0) of
         true ->
@@ -3074,6 +3131,7 @@ xa_air_ra_ls_run(SortedIvs, Cx, Target, Wst) ->
     xa_air_ra_lx_refill_spills(OrdIvs, Cx, St).
 
 %% Collects the set of all physical registers actually assigned to at least one vreg.
+% local
 % -spec xa_air_ra_collect_used_regs_map(list(), integer(), integer(), map(), xa_air_ra_str_set()) -> xa_air_ra_str_set().
 xa_air_ra_collect_used_regs_map(Vregs, I, N, LocMap, UsedM) ->
     case (I >= N) of
@@ -3088,6 +3146,7 @@ xa_air_ra_collect_used_regs_map(Vregs, I, N, LocMap, UsedM) ->
     end.
 
 %% Filters a target callee-saved register list down to registers used by the allocation, preserving canonical ABI order.
+% local
 % -spec xa_air_ra_filter_ordered_used(xa_air_ra_reg_list(), xa_air_ra_str_set(), xa_air_ra_reg_list()) -> xa_air_ra_reg_list().
 xa_air_ra_filter_ordered_used(Regs, UsedM, Acc) ->
     case (Regs =:= nil orelse Regs =:= []) of
@@ -3101,6 +3160,7 @@ xa_air_ra_filter_ordered_used(Regs, UsedM, Acc) ->
     end.
 
 %% Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
+% local
 % !unique: AccM: !map
 % -spec xa_air_ra_offset_gc_loc_map(any(), any(), any(), any(), any(), map(), any()) -> any().
 xa_air_ra_offset_gc_loc_map(Vregs, I, N, K, LocMap, AccM, AccList) ->
@@ -3130,6 +3190,7 @@ xa_air_ra_offset_gc_loc_map(Vregs, I, N, K, LocMap, AccM, AccList) ->
 %% - Pre-inst: (def dvid (tied use-idx)) where loc(dvid) != loc(uvid) -> (ipos, dvid, 'tied-copy, loc(dvid), loc(uvid), in-fl-pre, 'mov-noflags)
 %% - Post-inst: (def dvid (fixed preg)) where loc != preg -> (dpos, dvid, 'fixup-out, loc, preg, in-fl-post, 'mov-noflags)
 %% - Post-inst: (def dvid non-fixed) where loc is a slot -> (dpos, dvid, 'spill, loc, 'scratch-tmp, in-fl-post, 'mov-noflags)
+% local
 xa_air_ra_lower_uses(Uses, Ipos, LocMap, InFlPre, Acc) ->
     case (Uses =:= nil orelse Uses =:= []) of
         true -> Acc;
@@ -3165,6 +3226,7 @@ xa_air_ra_lower_uses(Uses, Ipos, LocMap, InFlPre, Acc) ->
     end.
 
 %% Emits pre-inst `tied-copy` moves and post-inst `fixup-out`/`spill` moves for each instruction's def operands.
+% local
 xa_air_ra_lower_defs(Defs, Uses, Ipos, LocMap, FrCur, InFlPre, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> Acc;
@@ -3208,6 +3270,7 @@ xa_air_ra_lower_defs(Defs, Uses, Ipos, LocMap, FrCur, InFlPre, Acc) ->
     end.
 
 %% Walks one block's instructions in order to lower use and def operand constraints while tracking flag liveness.
+% local
 xa_air_ra_lower_insts(Minsts, I, N, Bstart, LocMap, FrCur, Acc) ->
     case (I >= N) of
         true -> al_cons(Acc, FrCur);
@@ -3225,6 +3288,7 @@ xa_air_ra_lower_insts(Minsts, I, N, Bstart, LocMap, FrCur, Acc) ->
     end.
 
 %% Runs the post-allocation constraint-lowering pass across all blocks in RPO order.
+% local
 xa_air_ra_lower_constraints_blks(Blks, Ord, BlkSpans, LocMap, FrCur, Acc) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> lists:reverse(Acc);
@@ -3238,6 +3302,7 @@ xa_air_ra_lower_constraints_blks(Blks, Ord, BlkSpans, LocMap, FrCur, Acc) ->
     end.
 
 %% Segregate 16-byte SIMD slots on 16-byte boundaries before 8-byte scalar slots
+% local
 xa_air_ra_raw_layout_stats(I, RawNext, RawSizes, N16, N8) ->
     case (I >= RawNext) of
         true -> al_cons(N16, N8);
@@ -3254,6 +3319,7 @@ xa_air_ra_raw_layout_stats(I, RawNext, RawSizes, N16, N8) ->
     end.
 
 %% Pairs each saved GC root register with its dedicated low GC slot index `0..k-1`.
+% local
 xa_air_ra_mk_saved_root_slots(Roots, Idx, Acc) ->
     case (Roots =:= nil orelse Roots =:= []) of
         true -> lists:reverse(Acc);
@@ -3269,6 +3335,7 @@ xa_air_ra_mk_saved_root_slots(Roots, Idx, Acc) ->
 %% - live-locs: ONLY locations of vregs truly live ACROSS ae-pos (inside one of their live ranges) (NEVER res-vids!)
 %% - scrub-locs: locations of ALL val vregs born in closing-rid (regardless of linear position!)
 %%               not live across ae-pos.
+% local
 xa_air_ra_live_across_ae_locs(Ivs, AePos, LocMap, AccM) ->
     case (Ivs =:= nil orelse Ivs =:= []) of
         true -> AccM;
@@ -3358,6 +3425,7 @@ xa_air_ra_build_scrub_plan(AeList, Ivs, LocMap, Target, Acc) ->
 
 %% Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
 %% Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
+% local
 xa_air_ra_find_pos_blk_rest(Ord, BlkSpans, Pos) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> nil;
@@ -3370,6 +3438,7 @@ xa_air_ra_find_pos_blk_rest(Ord, BlkSpans, Pos) ->
     end.
 
 %% Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
+% local
 xa_air_ra_ae_mark_uses(Opnds, Pend, Live) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> al_vec([Pend, Live]);
@@ -3382,6 +3451,7 @@ xa_air_ra_ae_mark_uses(Opnds, Pend, Live) ->
     end.
 
 %% Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
+% local
 xa_air_ra_ae_kill_vids(Vids, Pend) ->
     case (Vids =:= nil orelse Vids =:= []) of
         true -> Pend;
@@ -3393,6 +3463,7 @@ xa_air_ra_ae_kill_vids(Vids, Pend) ->
 
 %% Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
 %% when nothing is pending; returns `(vec pend live steps)`.
+% local
 xa_air_ra_ae_mscan(Minsts, I, N, Pend, Live, Steps) ->
     case ((I >= N) orelse (al_len(Pend) =:= 0)) of
         true -> al_vec([Pend, Live, Steps]);
@@ -3404,6 +3475,7 @@ xa_air_ra_ae_mscan(Minsts, I, N, Pend, Live, Steps) ->
     end.
 
 %% Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
+% local
 xa_air_ra_ae_mark_ec_pairs(Pairs, Pend, Live) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> al_vec([Pend, Live]);
@@ -3416,6 +3488,7 @@ xa_air_ra_ae_mark_ec_pairs(Pairs, Pend, Live) ->
     end.
 
 %% Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
+% local
 xa_air_ra_ae_mark_ecs(Ecs, Pend, Live) ->
     case (Ecs =:= nil orelse Ecs =:= []) of
         true -> al_vec([Pend, Live]);
@@ -3425,6 +3498,7 @@ xa_air_ra_ae_mark_ecs(Ecs, Pend, Live) ->
     end.
 
 %% Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
+% local
 xa_air_ra_ae_unseen(Ks, SeenB, Acc) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> Acc;
@@ -3435,6 +3509,7 @@ xa_air_ra_ae_unseen(Ks, SeenB, Acc) ->
     end.
 
 %% Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
+% local
 xa_air_ra_ae_seen_add(Ks, SeenB) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> SeenB;
@@ -3451,6 +3526,7 @@ xa_air_ra_ae_seen_add(Ks, SeenB) ->
 %% Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
 %% at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
 %% `steps` exceeds `budget` (the caller then falls back to the linear-span check).
+% local
 xa_air_ra_ae_pass_loop(Blks, Wl, Seen, Live, Ncand, Steps, Budget) ->
     case ((Wl =:= nil orelse Wl =:= []) orelse (al_len(Live) >= Ncand)) of
         true -> al_vec([Live, Steps]);
@@ -3487,6 +3563,7 @@ xa_air_ra_ae_pass_loop(Blks, Wl, Seen, Live, Ncand, Steps, Budget) ->
     end.
 
 %% Steps the active catch stack through `minsts[i..lim-1]` (before an arena exit) and returns `(cstk . ce-rem)`.
+% local
 xa_air_ra_ae_post_cstk_pre(Minsts, I, Lim, Cstk, CeRem) ->
     case (I >= Lim) of
         true -> al_cons(Cstk, CeRem);
@@ -3557,6 +3634,7 @@ xa_air_ra_ae_post_abn_suf(Minsts, I, N, Cstk, CeRem, AbnAcc) ->
 
 %% Exact successor list reachable strictly after instruction index `i0 - 1` (`h.arena.exit`) in a block carrying
 %% abnormal catch edges: all normal successors plus handlers active at calls or catches in `minsts[i0..n-1]`.
+% local
 xa_air_ra_ae_post_succs(Blk, InCstk, I0) ->
     Minsts = xa_air_ra_mblk_minsts(Blk),
     N = al_len(Minsts),
@@ -3576,6 +3654,7 @@ xa_air_ra_ae_post_succs(Blk, InCstk, I0) ->
     end.
 
 %% Adds outgoing edge-copy sources for edges targeting any block in `ps-m` into live map `m`.
+% local
 xa_air_ra_ae_add_ecs(Ecs, PsM, M) ->
     case (Ecs =:= nil orelse Ecs =:= []) of
         true -> M;
@@ -3592,6 +3671,7 @@ xa_air_ra_ae_add_ecs(Ecs, PsM, M) ->
     end.
 
 %% Builds the exact live-out map for successors `succs` (excluding each successor's formal block parameters).
+% local
 xa_air_ra_ae_succs_live_out(Succs, Blks, Nblks, LiveIn, M) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> M;
@@ -3613,6 +3693,7 @@ xa_air_ra_ae_succs_live_out(Succs, Blks, Nblks, LiveIn, M) ->
     end.
 
 %% Backward live-set scan over `minsts[i..stop]` (from block end down to `stop = i_ae + 1`).
+% local
 xa_air_ra_ae_bwd_scan(Minsts, I, Stop, Live) ->
     case (I < Stop) of
         true -> Live;
@@ -3643,6 +3724,7 @@ xa_air_ra_ae_exact_live_locs(Blks, Bid, IAe, LiveIn, CstkIn, LocMap, VrepM) ->
     xa_air_ra_chk_ae_live_locs_map(LiveAfter, Dset, LocMap, VrepM).
 
 %% True when any `h.arena.exit` in `ae-list` resides in a block carrying abnormal catch edges (slot 9 present).
+% local
 xa_air_ra_ae_any_abn_p(AeList, Blks, OrdRem, BlkSpans) ->
     case (AeList =:= nil orelse AeList =:= []) of
         true -> nil;
@@ -3659,6 +3741,7 @@ xa_air_ra_ae_any_abn_p(AeList, Blks, OrdRem, BlkSpans) ->
 
 %% Builds the full-allocator scrub plan when at least one `h.arena.exit` shares a block with abnormal catch edges,
 %% using exact post-exit suffix liveness there so dead arena-born roots are scrubbed after an earlier `h.catch.exit`.
+% local
 xa_air_ra_build_scrub_plan_abn(AeList, Blks, OrdRem, BlkSpans, Ivs, LocMap, Target, LiveIn, CstkIn, VrepM, Acc) ->
     case (AeList =:= nil orelse AeList =:= []) of
         true -> lists:reverse(Acc);
@@ -3708,6 +3791,7 @@ xa_air_ra_build_scrub_plan_abn(AeList, Blks, OrdRem, BlkSpans, Ivs, LocMap, Targ
 %% One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
 %% scans the rest of the exit block from the instruction after the exit, then the reachable CFG (filtering abnormal
 %% catch edges that are no longer reachable from the block suffix). Returns `(vec live steps)`, or nil on budget exhaust.
+% local
 xa_air_ra_ae_live_pass(Blks, AeBid, AeBs, AePos, Cands, CstkIn, Steps, Budget) ->
     Blk = al_at(Blks, AeBid),
     Minsts = al_at(Blk, 4),
@@ -3749,6 +3833,7 @@ xa_air_ra_ae_live_pass(Blks, AeBid, AeBs, AePos, Cands, CstkIn, Steps, Budget) -
     end.
 
 %% Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
+% local
 xa_air_ra_ae_span_cands(Ivs, AePos, LocMap, Cands, Locs) ->
     case (Ivs =:= nil orelse Ivs =:= []) of
         true -> al_vec([Cands, Locs]);
@@ -3775,6 +3860,7 @@ xa_air_ra_ae_span_cands(Ivs, AePos, LocMap, Cands, Locs) ->
     end.
 
 %% Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
+% local
 xa_air_ra_ae_count_insts(Blks, I, N, Acc) ->
     case (I >= N) of
         true -> Acc;
@@ -3865,6 +3951,7 @@ xa_air_ra_parcopy_tag_loc(Vid, Loc, VrepM) ->
     end.
 
 %% Maps `(dst-vid . src-vid)` edge-copy pairs into allocated physical locations with SIMD slot tagging.
+% local
 xa_air_ra_map_ec_pairs(Pairs, LocMap, VrepM, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> lists:reverse(Acc);
@@ -3887,6 +3974,7 @@ xa_air_ra_map_ec_pairs(Pairs, LocMap, VrepM, Acc) ->
     end.
 
 %% Resolves every outgoing SSA edge-copy list of one block into sequentialized move lists.
+% local
 xa_air_ra_resolve_blk_ecs(Ecs, Bid, LocMap, VrepM, TmpReg, Acc) ->
     case (Ecs =:= nil orelse Ecs =:= []) of
         true -> Acc;
@@ -3899,6 +3987,7 @@ xa_air_ra_resolve_blk_ecs(Ecs, Bid, LocMap, VrepM, TmpReg, Acc) ->
     end.
 
 %% Resolves all CFG edge-copies across the function in RPO order using the target's reserved temp register.
+% local
 xa_air_ra_resolve_all_parcopies(Ord, Blks, LocMap, VrepM, TmpReg, Acc) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> lists:reverse(Acc);
@@ -3910,6 +3999,7 @@ xa_air_ra_resolve_all_parcopies(Ord, Blks, LocMap, VrepM, TmpReg, Acc) ->
     end.
 
 %% Shifts every `gc-slot` index in `loc-map` up by `k` to make room for saved-root GC slots.
+% local
 xa_air_ra_offset_gc_loc_only(Vregs, I, N, K, LocMap) ->
     case (I >= N) of
         true -> LocMap;
@@ -3930,6 +4020,7 @@ xa_air_ra_offset_gc_loc_only(Vregs, I, N, K, LocMap) ->
     end.
 
 %% Builds a sparse vreg-ID map containing only `"simd"` entries for fast edge-copy slot tagging.
+% local
 xa_air_ra_build_simd_vrep_map(Vregs, I, N, M) ->
     case (I >= N) of
         true -> M;
@@ -3943,6 +4034,7 @@ xa_air_ra_build_simd_vrep_map(Vregs, I, N, M) ->
     end.
 
 %% Returns true if any block in `ord` carries parallel edge copies requiring resolution.
+% local
 xa_air_ra_has_any_ecs_p(Ord, Blks) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> nil;
@@ -3962,6 +4054,7 @@ xa_air_ra_build_vrep_map(Vregs, I, N, M) ->
     end.
 
 %% Cold-safepoint positions strictly inside the linear span (s, e), for span-only (fast allocator) intervals.
+% local
 xa_air_ra_span_csps_loop(V, K, E, Acc) ->
     case ((K >= al_len(V)) orelse (al_at(V, K) >= E)) of
         true -> lists:reverse(Acc);
@@ -3969,6 +4062,7 @@ xa_air_ra_span_csps_loop(V, K, E, Acc) ->
     end.
 
 %% Cold-safepoint positions an interval with only a linear span (s, e) may be live across.
+% local
 xa_air_ra_span_csps(CspV, S, E) ->
     case (S < 0) of
         true -> nil;
@@ -3977,6 +4071,7 @@ xa_air_ra_span_csps(CspV, S, E) ->
 
 %% Adds save entry `ent` under every cold-safepoint position of `ps` (`csp-m`: the cold-safepoint position set, or nil
 %% when every position of `ps` is known to be one).
+% local
 xa_air_ra_save_add(Ps, CspM, Ent, M) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> M;
@@ -3996,6 +4091,7 @@ xa_air_ra_save_add(Ps, CspM, Ent, M) ->
 %% through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
 %% (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
 %% set `csp-m` of `csps`, built on first use (nil until then).
+% local
 xa_air_ra_save_group(Ivs, Csps, CspM, CspV, LocMap, Target, M) ->
     case (Ivs =:= nil orelse Ivs =:= []) of
         true -> M;
@@ -4067,6 +4163,7 @@ xa_air_ra_ranges_keep_across(Ps, Rs, Acc) ->
 %% Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 %% raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 %% never stay in registers across a cold safepoint).
+% local
 xa_air_ra_save_assign(Ents, CountedP, GcBase, RawBase, Kv, Kr, Acc) ->
     case (Ents =:= nil orelse Ents =:= []) of
         true -> [lists:reverse(Acc), Kv, Kr];
@@ -4101,6 +4198,7 @@ xa_air_ra_save_assign(Ents, CountedP, GcBase, RawBase, Kv, Kr, Acc) ->
 
 %% Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 %% `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
+% local
 xa_air_ra_save_plan_loop(Poss, Grp, CountedP, GcBase, RawBase, Kg, Kr, Acc) ->
     case (Poss =:= nil orelse Poss =:= []) of
         true -> [lists:reverse(Acc), Kg, Kr];
@@ -4125,6 +4223,7 @@ xa_air_ra_save_plan_loop(Poss, Grp, CountedP, GcBase, RawBase, Kg, Kr, Acc) ->
 
 %% Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 %% first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
+% local
 xa_air_ra_build_save_plan(Csps, Ivs, LocMap, Target, CountedP, GcBase, RawBase) ->
     case (Csps =:= nil orelse Csps =:= []) of
         true -> [nil, 0, 0];
@@ -4137,6 +4236,7 @@ xa_air_ra_build_save_plan(Csps, Ivs, LocMap, Target, CountedP, GcBase, RawBase) 
     end.
 
 %% Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
+% local
 xa_air_ra_filter_mask_used(Regs, IdxM, Mask, Acc) ->
     case (Regs =:= nil orelse Regs =:= []) of
         true -> lists:reverse(Acc);
@@ -4174,6 +4274,7 @@ xa_air_ra_finalize_frame_and_res_opts(Mode, Mfn, Target, Order, Ivinfo, Ivs, Loc
 
 %% xa-air-ra-finalize-frame-and-res-opts with the linear scan's used-register mask `used-mask` (nil: derive the used
 %% registers from `loc-map`).
+% local
 xa_air_ra_finalize_frame_and_res_used(Mode, Mfn, Target, Order, Ivinfo, Ivs, LocMap, GcNext, RawNext, RawSizes, SkipParcopyP, NeedMovesP, UsedMask) ->
     xa_air_ra_finalize_frame_and_res_live(
         Mode,
@@ -4193,6 +4294,7 @@ xa_air_ra_finalize_frame_and_res_used(Mode, Mfn, Target, Order, Ivinfo, Ivs, Loc
     ).
 
 %% Frame finalizer with optional `live-in` table for exact post-`h.arena.exit` scrubbing in catch-bearing blocks.
+% local
 xa_air_ra_finalize_frame_and_res_live(Mode, Mfn, Target, Order, Ivinfo, Ivs, LocMap, GcNext, RawNext, RawSizes, SkipParcopyP, NeedMovesP, UsedMask, LiveIn) ->
     Vregs = al_at(Mfn, 2),
     Nv = al_len(Vregs),
@@ -4374,6 +4476,7 @@ end + al_wrap((xa_list_len(SavedRawsave) + xa_list_len(SavedFpsave))))))),
     ]).
 
 %% Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
+% local
 xa_air_ra_scan_allocas_insts(Insts, I, N, Tot, OffsM) ->
     case (I >= N) of
         true -> al_cons(Tot, OffsM);
@@ -4416,6 +4519,7 @@ xa_air_ra_scan_allocas_insts(Insts, I, N, Tot, OffsM) ->
     end.
 
 %% Scans all AIR blocks to compute total static `l.alloca` bytes and per-destination stack offsets.
+% local
 xa_air_ra_scan_allocas_blks(Blocks, B, Nb, Tot, OffsM) ->
     case (B >= Nb) of
         true -> al_cons(Tot, OffsM);
@@ -4432,6 +4536,7 @@ xa_air_ra_scan_allocas(Fn) ->
     xa_air_ra_scan_allocas_blks(Blocks, 0, xa_air_v_nblks(Blocks), 0, #{}).
 
 %% Detects trivial single-block functions (no edges, edge copies, or catch) that can bypass RPO and liveness.
+% local
 xa_air_ra_single_blk_p(Mfn) ->
     Blks = al_at(Mfn, 3),
     case (not (al_len(Blks) =:= 1)) of
@@ -4445,6 +4550,7 @@ xa_air_ra_single_blk_p(Mfn) ->
     end.
 
 %% Returns true if a call has any overflow/unfixed use operand requiring backend staging slots.
+% local
 xa_air_ra_uses_has_unfixed_p(Uses) ->
     case (Uses =:= nil orelse Uses =:= []) of
         true -> nil;
@@ -4457,6 +4563,7 @@ xa_air_ra_uses_has_unfixed_p(Uses) ->
     end.
 
 %% Checks whether any instruction in a block may need backend staging slots (which prevents unlocking root regs for raw ints).
+% local
 xa_air_ra_insts_may_stage_p(Minsts, I, N) ->
     case (I >= N) of
         true -> nil;
@@ -4481,6 +4588,7 @@ xa_air_ra_insts_may_stage_p(Minsts, I, N) ->
     end.
 
 %% Scans all MIR blocks to detect whether any instruction requires backend argument/call staging.
+% local
 xa_air_ra_blks_may_stage_p(Blks, I, N) ->
     case (I >= N) of
         true -> nil;
@@ -4493,11 +4601,13 @@ xa_air_ra_blks_may_stage_p(Blks, I, N) ->
     end.
 
 %% Returns true if the MIR function contains ops that may stage through root-reserved areas.
+% local
 xa_air_ra_mfn_may_stage_p(Mfn) ->
     Blks = al_at(Mfn, 3),
     xa_air_ra_blks_may_stage_p(Blks, 0, al_len(Blks)).
 
 %% True when no vreg used by minsts[i..n) is live into the block (each use reads a value defined earlier in it).
+% local
 xa_air_ra_minsts_no_live_in_p(Minsts, I, N, Defs) ->
     case (I >= N) of
         true -> true;
@@ -4516,6 +4626,7 @@ xa_air_ra_minsts_no_live_in_p(Minsts, I, N, Defs) ->
     end.
 
 %% True when every operand's vreg is in the `defs` set.
+% local
 xa_air_ra_opnds_defined_p(Opnds, Defs) ->
     case (Opnds =:= nil orelse Opnds =:= []) of
         true -> true;
@@ -4534,6 +4645,7 @@ xa_air_ra_opnds_add_defs(Opnds, Defs) ->
 
 %% A non-entry, non-handler cold block with no successors, parameters or live-in vregs (an error exit such as a
 %% never-returning runtime call then `ret nil`, or a bare `trap`): moving it to the end lengthens no live interval.
+% local
 xa_air_ra_sinkable_exit_p(Blk, Bid, ColdV) ->
     case (not (Bid =:= 0)) of
         true ->
@@ -4561,6 +4673,7 @@ xa_air_ra_sinkable_exit_p(Blk, Bid, ColdV) ->
     end.
 
 %% Stable partition of a block order into the kept blocks followed by the sinkable exit blocks.
+% local
 xa_air_ra_sink_exits_loop(Ord, Blks, ColdV, Keep, Sink) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true ->
@@ -4599,6 +4712,7 @@ xa_air_ra_lin_order(Mfn) ->
 
 %% Maps each block id of the block set `want` (xa-air-ra-bset-new) to its only predecessor, or -1 when it has several
 %% (from every block's successor list).
+% local
 xa_air_ra_unique_preds_loop(Blks, I, N, Want, M) ->
     case (I >= N) of
         true -> M;
@@ -4614,6 +4728,7 @@ xa_air_ra_unique_preds_loop(Blks, I, N, Want, M) ->
 
 %% Records predecessor `p` for each successor in `succs` that is a block id below `n` in the block set `want` (a second
 %% distinct predecessor turns the entry into -1).
+% local
 xa_air_ra_unique_preds_succs(Succs, P, N, Want, M) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> M;
@@ -4641,6 +4756,7 @@ xa_air_ra_unique_preds_succs(Succs, P, N, Want, M) ->
 
 %% The blocks of `ord` passing the predecessor-independent tests of xa-air-ra-hoistable-trap-p (cold `trap` exits
 %% without successors, parameters or handler role), consed onto `acc`.
+% local
 xa_air_ra_trap_cands(Ord, Blks, ColdV, Acc) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> Acc;
@@ -4668,6 +4784,7 @@ xa_air_ra_trap_cands(Ord, Blks, ColdV, Acc) ->
 
 %% A cold `trap` exit reading live-in values, with one predecessor, no successors, parameters or handler role, and
 %% no call/safepoint/arena/catch op (flags 243): moving it after its predecessor makes no interval cross a call.
+% local
 xa_air_ra_hoistable_trap_p(Blk, Bid, Preds, ColdV) ->
     Minsts = al_at(Blk, 4),
     Nm = al_len(Minsts),
@@ -4710,6 +4827,7 @@ xa_air_ra_hoistable_trap_p(Blk, Bid, Preds, ColdV) ->
     end.
 
 %% True when some MIR instruction in minsts[i..n) has a bit of `mask` set in its flags.
+% local
 xa_air_ra_minsts_flag_p(Minsts, I, N, Mask) ->
     case (I >= N) of
         true -> nil;
@@ -4722,6 +4840,7 @@ xa_air_ra_minsts_flag_p(Minsts, I, N, Mask) ->
 %% Hoisted trap blocks of `ord` as `(vec k hs ps pm)`: their count `k`, their block set `hs`, the block set `ps` of the
 %% predecessors to place traps right after and, per such predecessor, the traps (`pm`); only the candidate blocks of the
 %% block set `want` (xa-air-ra-trap-cands) can pass xa-air-ra-hoistable-trap-p.
+% local
 xa_air_ra_trap_hoist_map(Ord, Blks, Want, Preds, ColdV, Hs, Ps, Pm, K) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> al_vec([K, Hs, Ps, Pm]);
@@ -4751,6 +4870,7 @@ xa_air_ra_trap_hoist_map(Ord, Blks, Want, Preds, ColdV, Hs, Ps, Pm, K) ->
 
 %% Rebuilds the block order without the hoisted traps (block set `hs`), placing each predecessor's traps (`pm`, keyed
 %% by the block set `ps`) right after it.
+% local
 xa_air_ra_hoist_traps_loop(Ord, Hs, Ps, Pm, Acc) ->
     case (Ord =:= nil orelse Ord =:= []) of
         true -> lists:reverse(Acc);
@@ -4937,6 +5057,7 @@ xa_air_ra_remat_mul_pair_p(Op, Args, Ins2) ->
 
 %% Scans one block for rematerializable constant definitions (`name -> inst`) and for names that must stay
 %% unsplit (referenced by a fact, pinned `h.refine`, fusible x86-64 `l.mul`+`l.umulh`/`l.mulh` pair, or defined twice).
+% local
 % -spec xa_air_ra_remat_scan_insts(any(), integer(), integer(), any(), any(), any()) -> any().
 xa_air_ra_remat_scan_insts(Insts, I, N, Tname, Defs, Bad) ->
     case (I >= N) of
@@ -5021,6 +5142,7 @@ xa_air_ra_remat_scan_insts(Insts, I, N, Tname, Defs, Bad) ->
     end.
 
 %% Variable names mentioned by `len-of` facts.
+% local
 xa_air_ra_remat_fact_vars(Facts, Acc) ->
     case (Facts =:= nil orelse Facts =:= []) of
         true -> Acc;
@@ -5033,6 +5155,7 @@ xa_air_ra_remat_fact_vars(Facts, Acc) ->
     end.
 
 %% Variable names referenced directly by an operand list.
+% local
 xa_air_ra_remat_arg_vars(Args, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> Acc;
@@ -5043,6 +5166,7 @@ xa_air_ra_remat_arg_vars(Args, Acc) ->
     end.
 
 %% Adds two name lists to the must-not-split set.
+% local
 xa_air_ra_remat_mark_bad(Xs, Ys, Bad) ->
     case (not (Xs =:= nil orelse Xs =:= [])) of
         true -> xa_air_ra_remat_mark_bad(al_cdr(Xs), Ys, al_put(Bad, al_car(Xs), true));
@@ -5089,6 +5213,7 @@ xa_air_ra_remat_spilled(Vregs, I, N, LocMap, Defs, Bad, Acc) ->
     end.
 
 %% Rewrites the variables of an edge-argument list through the clone map `cm` (name -> clone name).
+% local
 xa_air_ra_remat_subst_vars(Args, Cm, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> lists:reverse(Acc);
@@ -5107,6 +5232,7 @@ xa_air_ra_remat_subst_vars(Args, Cm, Acc) ->
     end.
 
 %% Rewrites a `blk-ref` operand's edge arguments through the clone map.
+% local
 xa_air_ra_remat_subst_blkref(R, Cm) ->
     case ((is_list(R) andalso R =/= []) andalso (al_car(R) =:= 'blk-ref')) of
         true -> ['blk-ref', al_nth(1, R), xa_air_ra_remat_subst_vars(al_nth(2, R), Cm, nil)];
@@ -5114,6 +5240,7 @@ xa_air_ra_remat_subst_blkref(R, Cm) ->
     end.
 
 %% Rewrites one operand list, replacing references to split names by the clone names in `cm` (name -> clone).
+% local
 xa_air_ra_remat_subst_args(Args, Cm, Acc) ->
     case (Args =:= nil orelse Args =:= []) of
         true -> lists:reverse(Acc);
@@ -5137,6 +5264,7 @@ xa_air_ra_remat_subst_args(Args, Cm, Acc) ->
 
 %% For the split names referenced by `args`, emits one fresh clone of each constant onto `acc` (reversed instruction
 %% list) and returns `(acc clone-map taken)`.
+% local
 xa_air_ra_remat_clones(Vns, Split, Defs, Valtbl, Taken, Acc, Cm) ->
     case (Vns =:= nil orelse Vns =:= []) of
         true -> [Acc, Cm, Taken];
@@ -5166,6 +5294,7 @@ xa_air_ra_remat_clones(Vns, Split, Defs, Valtbl, Taken, Acc, Cm) ->
     end.
 
 %% Fresh clone name `vn_rmK` absent from the value table and from names already taken.
+% local
 % -spec xa_air_ra_remat_fresh(any(), integer(), any(), any()) -> any().
 xa_air_ra_remat_fresh(Vn, K, Valtbl, Taken) ->
     Cand = (Vn ++ ("_rm" ++ al_str(K))),
@@ -5197,6 +5326,7 @@ xa_air_ra_remat_all_vars(Args, Acc) ->
 
 %% Splits one block: drops the split constants' original definitions and clones them before every use.
 %% Returns `(new-insts-vec new-term taken)`.
+% local
 % -spec xa_air_ra_remat_blk_insts(any(), integer(), integer(), any(), any(), any(), any(), any(), any()) -> any().
 xa_air_ra_remat_blk_insts(Insts, I, N, Term, Split, Defs, Valtbl, Taken, Acc) ->
     case (I >= N) of
@@ -5262,6 +5392,7 @@ xa_air_ra_remat_blk_insts(Insts, I, N, Term, Split, Defs, Valtbl, Taken, Acc) ->
     end.
 
 %% Splits every block of a function.
+% local
 % -spec xa_air_ra_remat_blks(any(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
 xa_air_ra_remat_blks(Blocks, B, Nb, Split, Defs, Valtbl, Taken, Acc) ->
     case (B >= Nb) of
@@ -5368,11 +5499,13 @@ xa_air_ra_remat_fn(AirFn, Mfn, RaRes, Target) ->
     end.
 
 %% Cost bound of the spill-driven retry (max vregs per remat slot so large single-spill functions skip doubling RA time).
+% local
 % -spec xa_air_ra_remat_vregs_per_slot() -> integer().
 xa_air_ra_remat_vregs_per_slot() ->
     48.
 
 %% True when some `val`, `f64`, or `i64` vreg was given a stack slot (the kinds a rematerializable constant can be).
+% local
 % -spec xa_air_ra_remat_any_val_slot_p(any(), integer(), integer(), any()) -> any().
 xa_air_ra_remat_any_val_slot_p(Vregs, I, N, LocMap) ->
     case (I >= N) of
@@ -5397,6 +5530,7 @@ xa_air_ra_remat_better_p(Ra0, Ra1) ->
 %% True for AIR-L calls and the region/safepoint ops that stay `h.*` after lowering, across which a live `val` needs a
 %% root register or a GC slot. A heuristic only: cloning a constant is correct wherever its uses are. The inline
 %% `l.alloc` fast path keeps registers (its slow path saves them through the RA save plan).
+% local
 xa_air_ra_remat_sp_op_p(Op) ->
     case (al_len(Op) < 4) of
         true -> nil;

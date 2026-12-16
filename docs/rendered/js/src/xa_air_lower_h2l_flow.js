@@ -118,6 +118,7 @@ function xaAirH2lF64SiteP(op, args) {
  * Propagate known kinds (fixnum immediates or typed variables) from a single predecessor's branch
  * arguments to target block parameters.
  */
+// local
 function xaAirH2lPropParamKinds(params, args, kindMap) {
   if (((params === null) || (args === null))) {
     return kindMap;
@@ -204,6 +205,7 @@ function xaAirH2lMpEdgesArityP(edges, np) {
 }
 
 /** Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing. */
+// local
 function xaAirH2lMpEdgesVecs(edges, acc) {
   if ((edges === null)) {
     return reverse(acc);
@@ -216,6 +218,7 @@ function xaAirH2lMpEdgesVecs(edges, acc) {
  * Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
  * non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
  */
+// local
 function xaAirH2lMpCands(blocks, b, nb, emap, irefs, acc) {
   if ((b >= nb)) {
     return reverse(acc);
@@ -242,6 +245,7 @@ function xaAirH2lMpCands(blocks, b, nb, emap, irefs, acc) {
 }
 
 /** Add the val-typed params of one candidate block that have no kind yet to the candidate set. */
+// local
 function xaAirH2lMpCsetParams(ps, kindMap, acc) {
   if ((ps === null)) {
     return acc;
@@ -256,6 +260,7 @@ function xaAirH2lMpCsetParams(ps, kindMap, acc) {
 }
 
 /** Set of all not-yet-kinded params of the candidate blocks. */
+// local
 function xaAirH2lMpCset(cands, kindMap, acc) {
   if ((cands === null)) {
     return acc;
@@ -270,6 +275,7 @@ function xaAirH2lMpCset(cands, kindMap, acc) {
  * else nil. A param every edge feeds a boxed `f64` (an `if`/`cond` join of f64 arms, a loop-carried float) becomes an
  * `f64` param: its consumers take the inline unboxed path and `xa-air-h2l-fp-select` may unbox it entirely.
  */
+// local
 function xaAirH2lMpKind(k) {
   if (al_equal(k, "str")) {
     return "string";
@@ -303,16 +309,19 @@ function xaAirH2lMpKind(k) {
 }
 
 /** True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`). */
+// local
 function xaAirH2lMpNumFamP(k) {
   return al_or(xaAirLIntKindP(k), () => (al_equal(k, "f64") || al_equal(k, "number")));
 }
 
 /** True for the members of the list family (`pair`, `nil`, `list`). */
+// local
 function xaAirH2lMpListFamP(k) {
   return (al_equal(k, "pair") || (al_equal(k, "nil") || al_equal(k, "list")));
 }
 
 /** True for the members of the vector family (every one a tag-5 object with subtag 104, 120 or 152). */
+// local
 function xaAirH2lMpVecFamP(k) {
   return (
     al_equal(k, "vec") ||
@@ -324,6 +333,7 @@ function xaAirH2lMpVecFamP(k) {
  * Kind of one edge argument under the current assumption: a propagated kind (`xa-air-h2l-mp-kind`; fixnum literals
  * count as "fix"), 'top (undecided candidate param) or 'none.
  */
+// local
 function xaAirH2lMpArgKind(a, kindMap, cset, pk) {
   const tg = xaAirVOpTag(a);
   if (al_eq(tg, sym("imm-i"))) {
@@ -363,6 +373,7 @@ function xaAirH2lMpArgKind(a, kindMap, cset, pk) {
  * Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
  * family widen to `list` or `vec`, and any other pair is 'none.
  */
+// local
 function xaAirH2lMpMeet(acc, k) {
   if (al_eq(k, sym("top"))) {
     return acc;
@@ -386,6 +397,7 @@ function xaAirH2lMpMeet(acc, k) {
 }
 
 /** Meet of argument j over every edge argument vector. */
+// local
 function xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, acc) {
   if (((edges === null) || al_eq(acc, sym("none")))) {
     return acc;
@@ -398,6 +410,7 @@ function xaAirH2lMpEdgesMeet(edges, j, kindMap, cset, pk, acc) {
  * Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
  * kind -> none), so params already at `'none` are skipped immediately.
  */
+// local
 function xaAirH2lMpUpdateParams(ps, j, edges, kindMap, cset, pk, changed) {
   if ((ps === null)) {
     return cons(pk, changed);
@@ -423,6 +436,7 @@ function xaAirH2lMpUpdateParams(ps, j, edges, kindMap, cset, pk, changed) {
 }
 
 /** One pass over all candidate blocks; returns (pk . changed). */
+// local
 function xaAirH2lMpPass(cands, kindMap, cset, pk, changed) {
   if ((cands === null)) {
     return cons(pk, changed);
@@ -434,6 +448,7 @@ function xaAirH2lMpPass(cands, kindMap, cset, pk, changed) {
 }
 
 /** Iterate passes to the greatest fixpoint; a run that has not converged within `iters` passes infers nothing. */
+// local
 function xaAirH2lMpFix(cands, kindMap, cset, pk, iters) {
   const r = xaAirH2lMpPass(cands, kindMap, cset, pk, null);
   if ((tail(r) === null)) {
@@ -446,6 +461,7 @@ function xaAirH2lMpFix(cands, kindMap, cset, pk, iters) {
 }
 
 /** Copy the params that settled on a concrete kind into the kind map. */
+// local
 function xaAirH2lMpMerge(ks, pk, kindMap) {
   if ((ks === null)) {
     return kindMap;
@@ -461,6 +477,7 @@ function xaAirH2lMpMerge(ks, pk, kindMap) {
  * edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
  * accumulators and lists (a `list` param tested non-nil is a pair).
  */
+// local
 function xaAirH2lPropMultiPred(blocks, nb, sc, kindMap) {
   const cands = xaAirH2lMpCands(blocks, 1n, nb, head(sc), tail(sc), null);
   const cset = xaAirH2lMpCset(cands, kindMap, new Map());
@@ -477,6 +494,7 @@ function xaAirH2lPropMultiPred(blocks, nb, sc, kindMap) {
  * `f64->bits`, `f64->int` or `int`), `'f64-to-str`, `'f64-set`, `'f64-push` (an inline float append), `'bin` or the
  * `f64-vec-axpy` / `f64-vec-scale` scalar kinds of `xa-air-h2l-f64v-sc-site`) that can read `f64-unbox-map` directly.
  */
+// local
 function xaAirH2lIsF64ConsumerOpP(op, args, dsts, attrs, valtbl) {
   if ((al_equal(op, "h.f64.unbox") &&
     (xaListLen(args) === 1n) &&
@@ -547,6 +565,7 @@ function xaAirH2lIsF64ConsumerOpP(op, args, dsts, attrs, valtbl) {
  * Check whether an instruction produces a boxed `f64` (`h.f64.box`, known-f64 `f64` math/sqrt, `rt_b_f64`, a
  * typed `f64-vec` element read, or `f64-vec-sum` / `f64-vec-dot`) eligible for box elision.
  */
+// local
 function xaAirH2lIsF64BoxCandP(op, args, origArgs, dsts, attrs, valtbl, blocks, kmap) {
   if ((!(pairp(dsts) && (tail(dsts) === null)))) {
     return null;
@@ -717,6 +736,7 @@ function xaAirH2lMarkF64Arg(opnd, origOpnd, b, otherOp, otherOrigOp, isBin, defB
  * Scan a block's instructions to mark every SSA value that escapes an intra-block unboxed f64 consumer
  * as `must-box`.
  */
+// local
 function xaAirH2lScanF64UsesInsts(insts, i, n, b, valtbl, subst, defBlk, kmap, pbox, mustBox) {
   if ((i >= n)) {
     return mustBox;
@@ -752,6 +772,7 @@ function xaAirH2lScanF64UsesInsts(insts, i, n, b, valtbl, subst, defBlk, kmap, p
  * Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
  * an unboxed f64 parameter (`conv`): its raw value is still in the block's `f64-unbox-map` at the terminator.
  */
+// local
 function xaAirH2lFpMarkEdgeArgs(args, qs, b, subst, defBlk, conv, mustBox) {
   if ((args === null)) {
     return mustBox;
@@ -797,6 +818,7 @@ function xaAirH2lFpMarkTerm(ops, b, subst, defBlk, conv, bpm, mustBox) {
  * Scan all instructions and terminators of a function to compute the complete `must-box` set for f64
  * box-elision analysis.
  */
+// local
 function xaAirH2lScanF64UsesBlks(blocks, b, nb, valtbl, subst, defBlk, kmap, conv, bpm, pbox, mustBox) {
   if ((b >= nb)) {
     return mustBox;
@@ -856,6 +878,7 @@ function xaAirH2lF64ElideSet(blocks, nb, valtbl, subst, kmap, conv, bpm, info, m
 }
 
 /** Drop candidates used by an instruction or terminator of another block. */
+// local
 function xaAirH2lLocalfPrune(blocks, b, nb, cands) {
   if ((b >= nb)) {
     return cands;
@@ -868,6 +891,7 @@ function xaAirH2lLocalfPrune(blocks, b, nb, cands) {
 }
 
 /** Prune over one block's instruction operands. */
+// local
 function xaAirH2lLocalfPruneInsts(insts, i, b, cands) {
   if ((i >= al_len(insts))) {
     return cands;
@@ -877,6 +901,7 @@ function xaAirH2lLocalfPruneInsts(insts, i, b, cands) {
 }
 
 /** Prune over an operand list (nested `blk-ref`/`sw-arm` arguments included). */
+// local
 function xaAirH2lLocalfPruneOps(ops, b, cands) {
   if ((ops === null)) {
     return cands;
@@ -958,6 +983,7 @@ function xaAirH2lFpEdgesOkP(edges, ps, blocks, kmap) {
 }
 
 /** True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable. */
+// local
 function xaAirH2lFpArgsKnownP(args, ps, kmap) {
   if (((args === null) || (ps === null))) {
     return true;
@@ -970,6 +996,7 @@ function xaAirH2lFpArgsKnownP(args, ps, kmap) {
 }
 
 /** Add a block's `val` parameters whose kind is `f64` to the candidate set. */
+// local
 function xaAirH2lFpCandParams(ps, kmap, acc) {
   if ((ps === null)) {
     return acc;
@@ -1020,6 +1047,7 @@ function xaAirH2lFpCands(blocks, b, nb, emap, irefs, kmap, acc) {
 }
 
 /** Mark every candidate variable occurring anywhere in an operand stack (nested `blk-ref`/`sw-arm` included) as bad. */
+// local
 function xaAirH2lFpBadOps(stk, cands, bad) {
   if ((stk === null)) {
     return bad;
@@ -1044,6 +1072,7 @@ function xaAirH2lFpBadOps(stk, cands, bad) {
  * A candidate operand of a binary f64 op stays raw only when the other operand is known f64 (else the op's cold
  * runtime fallback would need the box).
  */
+// local
 function xaAirH2lFpBinOpnd(opnd, other, otherOrig, cands, kmap, bad) {
   if ((al_eq(xaAirVOpTag(opnd), sym("var")) &&
     al_truthy(xaSbHasP(xaAirVOpArg1(opnd), cands)) &&
@@ -1059,6 +1088,7 @@ function xaAirH2lFpBinOpnd(opnd, other, otherOrig, cands, kmap, bad) {
  * Scan one block's instructions: candidates are fine as inline f64 consumer operands, bad anywhere else (a refinement
  * the H->L substitution collapses is no use; a narrowing one stays an instruction reading the box).
  */
+// local
 function xaAirH2lFpScanInsts(insts, i, n, subst, valtbl, cands, kmap, bad) {
   if ((i >= n)) {
     return bad;
@@ -1081,6 +1111,7 @@ function xaAirH2lFpScanInsts(insts, i, n, subst, valtbl, cands, kmap, bad) {
  * Record the edge uses of one `blk-ref`: a candidate passed to a candidate parameter depends on it, to anything
  * else it is bad. Returns `(bad . deps)`.
  */
+// local
 function xaAirH2lFpEdgeUses(args, qs, cands, bad, deps) {
   if ((args === null)) {
     return cons(bad, deps);
@@ -1102,6 +1133,7 @@ function xaAirH2lFpEdgeUses(args, qs, cands, bad, deps) {
  * Scan terminator operands: edges via `xa-air-h2l-fp-edge-uses`, a lone candidate under `ret` is fine, anything else
  * bad. Returns `(bad . deps)`.
  */
+// local
 function xaAirH2lFpScanTerm(ops, cands, bpm, bad, deps) {
   if ((ops === null)) {
     return cons(bad, deps);
@@ -1119,11 +1151,13 @@ function xaAirH2lFpScanTerm(ops, cands, bpm, bad, deps) {
 }
 
 /** True for a terminator that leaves the function (`ret`, `tailcall`, `trap`). */
+// local
 function xaAirH2lFpExitOpP(top) {
   return (al_equal(top, "ret") || (al_equal(top, "tailcall") || al_equal(top, "trap")));
 }
 
 /** Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`). */
+// local
 function xaAirH2lFpTermSuccs(ops, acc) {
   if ((ops === null)) {
     return acc;
@@ -1137,6 +1171,7 @@ function xaAirH2lFpTermSuccs(ops, acc) {
 }
 
 /** Successor names of a block (its terminator's branch targets). */
+// local
 function xaAirH2lFpBlkSuccs(blk) {
   const term = xaAirBlkTerm(blk);
   if ((term === null)) {
@@ -1150,6 +1185,7 @@ function xaAirH2lFpBlkSuccs(blk) {
  * One backward pass adding to the final region `er` each block that leaves the function or (unless `exits-only`)
  * only branches into `er`. Returns `(er . changed)`.
  */
+// local
 function xaAirH2lFpErPass(blocks, b, exitsOnly, er, changed) {
   if ((b < 0n)) {
     return cons(er, changed);
@@ -1197,6 +1233,7 @@ function xaAirH2lFpEr(blocks, nb, irefs, er) {
 }
 
 /** The final-region blocks reachable from the names of `stk`, as a set. */
+// local
 function xaAirH2lFpErReach(stk, blocks, bidx, er, seen) {
   if ((stk === null)) {
     return seen;
@@ -1213,6 +1250,7 @@ function xaAirH2lFpErReach(stk, blocks, bidx, er, seen) {
  * Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
  * (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
  */
+// local
 function xaAirH2lFpEvs(b, mat, r1) {
   const ms = xaSbGetVal(b, mat);
   const rv = xaSbGetVal(b, r1);
@@ -1252,6 +1290,7 @@ function xaAirH2lFpMatBad(us, mat, r1, anc, al, cands, ercs, blocks, bidx, er, a
  * Resolve each event of `ps` against every other event of its block (`evs`) and every event of a later block
  * (`later`, where the same candidate counts too).
  */
+// local
 function xaAirH2lFpPairBad(ps, evs, later, anc, al, cands, ercs, acc) {
   if ((ps === null)) {
     return acc;
@@ -1261,6 +1300,7 @@ function xaAirH2lFpPairBad(ps, evs, later, anc, al, cands, ercs, acc) {
 }
 
 /** Resolve the events of `p` and of each name of `qs`. */
+// local
 function xaAirH2lFpClashAll(p, qs, anc, al, cands, ercs, acc) {
   if ((qs === null)) {
     return acc;
@@ -1274,6 +1314,7 @@ function xaAirH2lFpClashAll(p, qs, anc, al, cands, ercs, acc) {
  * shared final-region ancestry and the origins of each loop-region alias between an ancestor of each keep their box
  * (`xa-air-h2l-fp-resolve`).
  */
+// local
 function xaAirH2lFpClash(p, q, anc, al, cands, ercs, acc) {
   const pm = xaSbGetVal(p, anc);
   const ap = ((pm === null) ? [p] : mapKeys(pm));
@@ -1286,6 +1327,7 @@ function xaAirH2lFpClash(p, q, anc, al, cands, ercs, acc) {
 }
 
 /** Resolve the origins of each loop-region alias between a name of `us` and a name of `vs`. */
+// local
 function xaAirH2lFpAlClash(us, vs, al, cands, ercs, acc) {
   if ((us === null)) {
     return acc;
@@ -1295,6 +1337,7 @@ function xaAirH2lFpAlClash(us, vs, al, cands, ercs, acc) {
 }
 
 /** Resolve the origins of each loop-region alias between `u` and a name of `vs`. */
+// local
 function xaAirH2lFpAlClash1(u, vs, al, cands, ercs, acc) {
   if ((vs === null)) {
     return acc;
@@ -1309,6 +1352,7 @@ function xaAirH2lFpAlClash1(u, vs, al, cands, ercs, acc) {
  * a candidate defined outside the final region stays boxed (`bad`); a final-region candidate needs nothing, since
  * its own origins are among `xs` and it then carries their box as its memo. `acc` is `(bad . mbox)`.
  */
+// local
 function xaAirH2lFpResolve(xs, cands, ercs, acc) {
   if ((xs === null)) {
     return acc;
@@ -1322,6 +1366,7 @@ function xaAirH2lFpResolve(xs, cands, ercs, acc) {
 }
 
 /** The names of `xs` that set `m` holds, prepended to `acc`. */
+// local
 function xaAirH2lFpInter(xs, m, acc) {
   if ((xs === null)) {
     return acc;
@@ -1333,6 +1378,7 @@ function xaAirH2lFpInter(xs, m, acc) {
 }
 
 /** The names of `xs` other than `p`, prepended to `acc`. */
+// local
 function xaAirH2lFpDropName(p, xs, acc) {
   if ((xs === null)) {
     return acc;
@@ -1355,6 +1401,7 @@ function xaAirH2lFpAncMap(ps, rdeps, acc) {
 }
 
 /** The names reachable from the names of `stk` along `rdeps`, as a set. */
+// local
 function xaAirH2lFpAnc(stk, rdeps, seen) {
   if ((stk === null)) {
     return seen;
@@ -1384,6 +1431,7 @@ function xaAirH2lFpEdges(blocks, b, nb, subst, acc) {
 }
 
 /** Add the edges of a terminator's `blk-ref`/`sw-arm` operands leaving block `sn`. */
+// local
 function xaAirH2lFpEdgesOps(ops, sn, acc) {
   if ((ops === null)) {
     return acc;
@@ -1400,6 +1448,7 @@ function xaAirH2lFpEdgesOps(ops, sn, acc) {
  * `(param . arg)` pairs of one edge for the target parameters `ps` that are candidates with a variable argument,
  * prepended to `acc`.
  */
+// local
 function xaAirH2lFpEdgePairs(ps, args, cands, acc) {
   if (((ps === null) || (args === null))) {
     return acc;
@@ -1431,6 +1480,7 @@ function xaAirH2lFpRdeps(es, bpm, er, cands, ncap, mat, acc) {
 }
 
 /** Add the nil-flow `(param . arg)` pairs of one edge (`rb`: the candidates its source block re-boxes). */
+// local
 function xaAirH2lFpRdepsPairs(prs, ncap, rb, acc) {
   if ((prs === null)) {
     return acc;
@@ -1443,11 +1493,13 @@ function xaAirH2lFpRdepsPairs(prs, ncap, rb, acc) {
 }
 
 /** Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil. */
+// local
 function xaAirH2lFpAlGet(al, x, y) {
   return xaSbGetVal(y, xaSbGetVal(x, al));
 }
 
 /** Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`. */
+// local
 function xaAirH2lFpAlAdd(al, x, y, os) {
   const old = xaAirH2lFpAlGet(al, x, y);
   const nw = xaAirLRccNameSet(mapKeys(os), ((old === null) ? new Map() : old));
@@ -1467,6 +1519,7 @@ function xaAirH2lFpAlAdd(al, x, y, os) {
  * so a parameter shifted into another one (the previous best kept as runner-up) is not an alias. Each fact records
  * the origins of the shared box. Returns `(al . changed)`.
  */
+// local
 function xaAirH2lFpAlPass(es, bpm, er, cands, ncap, dmap, blkidx, idom, al, changed) {
   if ((es === null)) {
     return cons(al, changed);
@@ -1483,6 +1536,7 @@ function xaAirH2lFpAlPass(es, bpm, er, cands, ncap, dmap, blkidx, idom, al, chan
 }
 
 /** Apply both alias rules to each `(param . arg)` pair of `ps` (`prs`: all pairs of the edge into block index `ti`). */
+// local
 function xaAirH2lFpAlEdge(ps, prs, ncap, dmap, ti, idom, al, changed) {
   if ((ps === null)) {
     return cons(al, changed);
@@ -1498,6 +1552,7 @@ function xaAirH2lFpAlEdge(ps, prs, ncap, dmap, ti, idom, al, changed) {
 }
 
 /** Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it. */
+// local
 function xaAirH2lFpAlR1(y, a, qs, ncap, al, changed) {
   if ((qs === null)) {
     return cons(al, changed);
@@ -1513,6 +1568,7 @@ function xaAirH2lFpAlR1(y, a, qs, ncap, al, changed) {
  * Rule 2: parameter `y` (argument `a`) aliases each value of `zs` (`a` itself, then the values aliasing it) that is
  * live at the target: not one of its parameters (`prs`) and defined in a strict dominator of block index `ti`.
  */
+// local
 function xaAirH2lFpAlR2(y, a, zs, prs, dmap, ti, idom, al, changed) {
   if ((zs === null)) {
     return cons(al, changed);
@@ -1565,6 +1621,7 @@ function xaAirH2lFpCandBlks(blocks, b, nb, cands, er, dmap, ercs) {
 }
 
 /** Record the candidates among one block's parameters `ps` (block index `b`, final region when `in-er`). */
+// local
 function xaAirH2lFpCandBlkPs(ps, b, inEr, cands, dmap, ercs) {
   if ((ps === null)) {
     return cons(dmap, ercs);
@@ -1639,6 +1696,7 @@ function xaAirH2lFpKeep(names, bad, deps, acc) {
 }
 
 /** Drop every kept candidate with a dependency outside the kept set; returns `(set . changed)`. */
+// local
 function xaAirH2lFpPrune(names, deps, keep, changed) {
   if ((names === null)) {
     return cons(keep, changed);
@@ -1655,6 +1713,7 @@ function xaAirH2lFpPrune(names, deps, keep, changed) {
 }
 
 /** True when every name of a list is in set `m`. */
+// local
 function xaAirH2lFpAllInP(xs, m) {
   if ((xs === null)) {
     return true;
@@ -1686,6 +1745,7 @@ function xaAirH2lFpMemoFix(names, deps, keep, memo) {
 }
 
 /** One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`. */
+// local
 function xaAirH2lFpMemoPass(names, deps, keep, memo, changed) {
   if ((names === null)) {
     return cons(memo, changed);
@@ -1763,6 +1823,7 @@ function xaAirH2lFpSelect(blocks, nb, blkidx, escan, kmap, subst, valtbl, pdef) 
  * `((conv . seed) . st)` with `conv`: name -> (raw . memo-or-nil) and `seed`: name -> raw (the `f64-unbox-map` every
  * block starts with).
  */
+// local
 function xaAirH2lFpNames(names, memo, conv, seed, st) {
   if ((names === null)) {
     return cons(cons(conv, seed), st);
@@ -1796,6 +1857,7 @@ function xaAirH2lFpBlockParams(ps, conv, pacc, macc) {
  * parameter forwards its own pair; a value with a live unboxed register passes it (memo `nil` when its box was elided,
  * else the box); any other (known f64) value is loaded. Returns `((raw . memo) . st)`.
  */
+// local
 function xaAirH2lFpEdgeArg(a, conv, wantMemo, st) {
   const v = xaAirVOpArg1(a);
   const c = xaSbGetVal(v, conv);
@@ -1821,6 +1883,7 @@ function xaAirH2lFpEdgeArg(a, conv, wantMemo, st) {
  * Rewrite the arguments of one edge into a block with selected parameters (memo arguments appended in order).
  * Returns `(args . st)`.
  */
+// local
 function xaAirH2lFpEdgeArgs(args, qs, conv, racc, macc, st) {
   if ((args === null)) {
     return cons(xaAppendFast(reverse(racc), reverse(macc)), st);
@@ -1838,6 +1901,7 @@ function xaAirH2lFpEdgeArgs(args, qs, conv, racc, macc, st) {
 }
 
 /** Rewrite the `blk-ref`/`sw-arm` operands of a terminator for targets with selected parameters. Returns `(ops . st)`. */
+// local
 function xaAirH2lFpTermOps(ops, conv, bpm, acc, st) {
   if ((ops === null)) {
     return cons(reverse(acc), st);
@@ -1912,6 +1976,7 @@ function xaAirH2lFpMatBlk(ps, conv, st) {
  * identity) or else a fresh box. The block's boxed uses of `p` read the box through the substitution map, and f64
  * consumers keep the raw register through `f64-unbox-map`.
  */
+// local
 function xaAirH2lFpMatOne(p, c, st) {
   const src = xaAirH2lStSrc(st);
   const r = (
@@ -1938,6 +2003,7 @@ function xaAirH2lFpMatOne(p, c, st) {
 }
 
 /** Lower all AIR-H instructions in a block's instruction vector sequentially into AIR-L. */
+// local
 function xaAirH2lInstsLoop(insts, i, n, valtbl, blocks, st) {
   if ((i >= n)) {
     return st;
@@ -2000,6 +2066,7 @@ function xaAirH2lFpMatVt(ps, subst, valtbl) {
  * Lower block `b`'s instructions and its own terminator (the unfused path of `xa-air-h2l-blks-loop`), then continue;
  * `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
  */
+// local
 function xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st) {
   const st2 = xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0n, al_len(insts), bvt, blocks, st1));
   const sub2 = xaAirH2lStSubst(st2);
@@ -2020,6 +2087,7 @@ function xaAirH2lBlksLoopTerm(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, t
 }
 
 /** Append all deferred per-function shared cold trap blocks at the end of the lowered function. */
+// local
 function xaAirH2lEmitSharedTrapBlks(ents, st) {
   if ((ents === null)) {
     return st;
@@ -2052,6 +2120,7 @@ function xaAirH2lVsRoot(op, subst) {
 }
 
 /** Constant non-negative index `k` of an element-read index operand (a raw `i64` immediate or a constant fixnum). */
+// local
 function xaAirH2lVsConstIdx(io, valtbl, blocks) {
   const isI64 = al_equal(xaAirVOpType(io, valtbl), "i64");
   return xaAirH2lConstNonnegIdx(
@@ -2088,6 +2157,7 @@ function xaAirH2lVsTlenRtP(cn) {
  * vector family. Nil for anything that is not a length routine. Keys are partitioned by this tag so a length a
  * dominating read produced under one kind never stands in for a read that must still verify a different one.
  */
+// local
 function xaAirH2lVsLenKt(cn) {
   if (al_equal(cn, "rt_b_len")) {
     return "gen";
@@ -2142,6 +2212,7 @@ function xaAirH2lVsTagKt(tag) {
  * Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
  * each one was established by a routine that proved its container kind before returning the element/byte count.
  */
+// local
 function xaAirH2lVsKindTags() {
   return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"];
 }
@@ -2167,6 +2238,7 @@ function xaAirH2lVsTrefRtP(cn) {
  * Constant negative index `k` (`-1` = last element) of an element-read index operand, else nil. Only `vec-ref`
  * and the typed `*-vec-ref` routines resolve a negative index against the length, so only they use this.
  */
+// local
 function xaAirH2lVsNegIdx(io, valtbl, blocks) {
   const isI64 = al_equal(xaAirVOpType(io, valtbl), "i64");
   const k = ((al_truthy(isI64) && al_eq(xaAirVOpTag(io), sym("imm-i"))) ? xaAirVOpArg1(io) : (al_truthy(isI64) ? null : (() => {
@@ -2298,6 +2370,7 @@ function xaAirH2lVsFbipP(op, args) {
 }
 
 /** Read-key string of descriptor tag `tag` on `root` (with constant index `k` for element reads). */
+// local
 function xaAirH2lVsKey(tag, root, k) {
   if ((k === null)) {
     return xaCat3(tag, "|", root);
@@ -2329,6 +2402,7 @@ function xaAirH2lVsDefInst(vn, valtbl, blocks) {
 }
 
 /** Relation of a comparison opcode on fixnums as 'ge/'gt/'le/'lt/'eq, else nil. */
+// local
 function xaAirH2lVsRel(op) {
   if ((al_equal(op, "h.fx.ge") || al_equal(op, "h.ge"))) {
     return sym("ge");
@@ -2346,6 +2420,7 @@ function xaAirH2lVsRel(op) {
 }
 
 /** Relation with its operands swapped. */
+// local
 function xaAirH2lVsFlip(rel) {
   if (al_eq(rel, sym("ge"))) {
     return sym("le");
@@ -2376,6 +2451,7 @@ function xaAirH2lVsRaise(root, n, ml) {
  * verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
  * from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
  */
+// local
 function xaAirH2lVsExactKey(root, kt) {
   return xaCat4("E|", kt, "|", root);
 }
@@ -2394,6 +2470,7 @@ function xaAirH2lVsSetExact(root, kt, n, ml) {
 }
 
 /** Exact length proven for `root` under verified kind `kt`, else nil. */
+// local
 function xaAirH2lVsExactGet(root, kt, ml) {
   if (((root === null) || (kt === null))) {
     return null;
@@ -2408,6 +2485,7 @@ function xaAirH2lVsExactGet(root, kt, ml) {
  * polymorphic `len` would return, and every negative constant index resolves against that same count once the
  * read's own kind check has passed.
  */
+// local
 function xaAirH2lVsExactAny(root, kts, ml) {
   if (((root === null) || (kts === null))) {
     return null;
@@ -2427,6 +2505,7 @@ function xaAirH2lVsExactAny(root, kts, ml) {
  * element count `len` returns, and a negative constant index resolves against that count once the read's own kind
  * check has passed.
  */
+// local
 function xaAirH2lVsExactAnyKind(root, ml) {
   const g = xaAirH2lVsExactGet(root, "gen", ml);
   if ((g === null)) {
@@ -2437,6 +2516,7 @@ function xaAirH2lVsExactAnyKind(root, ml) {
 }
 
 /** Minimum length implied by `len REL k` having truth value `truth` (nil when it bounds nothing from below). */
+// local
 function xaAirH2lVsBound(rel, truth, k) {
   if ((al_truthy(truth) && (al_eq(rel, sym("ge")) || al_eq(rel, sym("eq"))))) {
     return k;
@@ -2457,6 +2537,7 @@ function xaAirH2lVsBound(rel, truth, k) {
  * raises the minimum length, and a true `len == N` edge also pins the exact length under that kind (which folds
  * later length reads verifying the same kind, and proves constant indices in bounds).
  */
+// local
 function xaAirH2lVsCondFact(cOp, truth, valtbl, blocks, lenof, ml) {
   const ins = (
     al_eq(xaAirVOpTag(cOp), sym("var"))
@@ -2498,6 +2579,7 @@ function xaAirH2lVsCondFact(cOp, truth, valtbl, blocks, lenof, ml) {
  * Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
  * `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
  */
+// local
 function xaAirH2lVsEdgeFact(p, b, blocks, subst, valtbl, lenof, ml) {
   const term = xaAirBlkTerm(al_vec_ref(blocks, p));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
@@ -2526,6 +2608,7 @@ function xaAirH2lVsEdgeFact(p, b, blocks, subst, valtbl, lenof, ml) {
  * minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
  * `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
  */
+// local
 function xaAirH2lVsCmpTruth(op, ins, valtbl, blocks, lenof, ml) {
   const rel = xaAirH2lVsRel(op);
   const args = xaAirInstArgs(ins);
@@ -2574,6 +2657,7 @@ function xaAirH2lVsCmpTruth(op, ins, valtbl, blocks, lenof, ml) {
  * Extract the `var` operand when `c-op` is `l.eq (l.and (l.load i64 v -5) 248) 104`, proving `v` is a plain
  * tag-5 boxed vector (subtag 104); returns its resolved root name or nil.
  */
+// local
 function xaAirH2lVsPlainCondRoot(cOp, subst, valtbl, blocks) {
   const cins = (
     al_eq(xaAirVOpTag(cOp), sym("var"))
@@ -2626,6 +2710,7 @@ function xaAirH2lVsPlainCondRoot(cOp, subst, valtbl, blocks) {
 }
 
 /** Plain-vector (`subtag 104`) edge facts on entry to block `b` from its single predecessor `p`'s `br` terminator. */
+// local
 function xaAirH2lVsEdgePlain(p, b, blocks, subst, valtbl, plain) {
   const term = xaAirBlkTerm(al_vec_ref(blocks, p));
   const targs = ((term === null) ? null : xaAirTermArgs(term));
@@ -2653,6 +2738,7 @@ function xaAirH2lVsEdgePlain(p, b, blocks, subst, valtbl, plain) {
 }
 
 /** Extract vector root for dynamic-index `h.vec.ref` / `rt_b_at` (for recording plain-vec reads). */
+// local
 function xaAirH2lVsDynVecRoot(ins, subst) {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
@@ -2673,6 +2759,7 @@ function xaAirH2lVsDynVecRoot(ins, subst) {
 }
 
 /** Collect resolved SSA variable names of `h.vec.new` arguments (<= 12 elements, all `'var`), or nil. */
+// local
 function xaAirH2lVsVnArgs(args, subst, cse, acc) {
   if ((args === null)) {
     return xaAirListToVec(reverse(acc));
@@ -2689,6 +2776,7 @@ function xaAirH2lVsVnArgs(args, subst, cse, acc) {
  * Recognize `(l.load (imm-type "val") v (imm-i off))` at a plain-vector element slot (`off = 11 + 8*k`, `k >= 0`),
  * returning `(root . k)` or nil.
  */
+// local
 function xaAirH2lVsVloadSlot(ins, subst) {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
@@ -2715,6 +2803,7 @@ function xaAirH2lVsVloadSlot(ins, subst) {
 }
 
 /** True when a call, raw write, volatile read or fence invalidates heap-vector forwarding. */
+// local
 function xaAirH2lVsCallClobbersP(ins) {
   const op0 = xaAirInstOp(ins);
   const op = (stringp(op0) ? op0 : al_str(op0));
@@ -2750,6 +2839,7 @@ function xaAirH2lVsCallClobbersP(ins) {
 }
 
 /** Look up an intra-block forwarded element variable from `vne` (`root -> elem-vec`) for slot `k`, else nil. */
+// local
 function xaAirH2lVsVneGet(root, k, vne) {
   if (((al_len(vne) === 0n) || (root === null) || (k === null) || (k < 0n))) {
     return null;
@@ -2771,6 +2861,7 @@ function xaAirH2lVsVneGet(root, k, vne) {
  * of a packed float or wide i64 element boxes afresh), and for `h.vec.ref` ("R") only on a vector this function built
  * with `h.vec.new` (marked `P|root` in `ml`: its slots hold values, whereas a raw f64 struct field boxes afresh).
  */
+// local
 function xaAirH2lVsReuseP(tag, root, ml) {
   return (al_equal(tag, "R") && al_bool((!(xaSbGetVal(("P|" + root), ml) === null))));
 }
@@ -2780,6 +2871,7 @@ function xaAirH2lVsReuseP(tag, root, ml) {
  * family's read, which verified its kind and returned the same element count `len` would. The reverse never
  * holds, so a typed read only ever reuses its own kind's key.
  */
+// local
 function xaAirH2lVsGenPrev(root, kts, avail) {
   if ((kts === null)) {
     return null;
@@ -2794,6 +2886,7 @@ function xaAirH2lVsGenPrev(root, kts, avail) {
 }
 
 /** Walk block instructions in order, recording verified vector shapes and redundant reads. */
+// local
 function xaAirH2lVsInsts(insts, i, n, subst, valtbl, blocks, dataMap, cseOk, avail, ml, plain, vne, acc) {
   if ((i >= n)) {
     return cons([avail, ml, plain], acc);
@@ -3013,6 +3106,7 @@ function xaAirH2lBceMemP(s, xs) {
 }
 
 /** True when some name of `xs` is a member of `ys`. */
+// local
 function xaAirH2lBceAnyMemP(xs, ys) {
   if ((xs === null)) {
     return null;
@@ -3035,6 +3129,7 @@ function xaAirH2lBceUnion(xs, ys) {
 }
 
 /** Equal-length class of `r`, which always contains `r` itself. */
+// local
 function xaAirH2lBceClass(r, ml) {
   const q = xaSbGetVal(("Q|" + r), ml);
   if ((q === null)) {
@@ -3045,6 +3140,7 @@ function xaAirH2lBceClass(r, ml) {
 }
 
 /** Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric. */
+// local
 function xaAirH2lBcePutClass(ms, cls, ml) {
   if ((ms === null)) {
     return ml;
@@ -3068,6 +3164,7 @@ function xaAirH2lBceEqlen(ra, rb, ml) {
 }
 
 /** Largest positive minimum length `ml` proves for a member of `ms`, else `best`. */
+// local
 function xaAirH2lBceMinlenLoop(ms, ml, best) {
   if ((ms === null)) {
     return best;
@@ -3078,6 +3175,7 @@ function xaAirH2lBceMinlenLoop(ms, ml, best) {
 }
 
 /** Proven minimum length of `r` through its equal-length class, or nil when none is positive. */
+// local
 function xaAirH2lBceMinlen(r, ml) {
   const m = xaAirH2lBceMinlenLoop(xaAirH2lBceClass(r, ml), ml, 0n);
   if ((m > 0n)) {
@@ -3095,6 +3193,7 @@ function xaAirH2lBceAddUb(i, r, ml) {
 }
 
 /** Record `i < k`, keeping the tightest bound; bounds outside `1 .. 2^28` are not recorded. */
+// local
 function xaAirH2lBceAddKb(i, k, ml) {
   const cur = xaSbGetVal(("K|" + i), ml);
   if (((k < 1n) || (k > 268435454n) || (numberp(cur) && (cur <= k)))) {
@@ -3105,6 +3204,7 @@ function xaAirH2lBceAddKb(i, k, ml) {
 }
 
 /** Record `i >= 0`. */
+// local
 function xaAirH2lBceAddGe0(i, ml) {
   if ((i === null)) {
     return ml;
@@ -3124,6 +3224,7 @@ function xaAirH2lBceConst(op, valtbl, blocks) {
 }
 
 /** True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact. */
+// local
 function xaAirH2lBceGe0P(op, subst, valtbl, blocks, ml) {
   const k = xaAirH2lBceConst(op, valtbl, blocks);
   if ((!(k === null))) {
@@ -3135,6 +3236,7 @@ function xaAirH2lBceGe0P(op, subst, valtbl, blocks, ml) {
 }
 
 /** True when value `r` is bounded above by a length or a constant. */
+// local
 function xaAirH2lBceBoundedP(r, ml) {
   return (
     al_bool((!(xaSbGetVal(("B|" + r), ml) === null))) ||
@@ -3146,6 +3248,7 @@ function xaAirH2lBceBoundedP(r, ml) {
  * Interval `(lo . hi)` (inclusive lower and exclusive upper bound, nil when open) that `i REL k` having value
  * `truth` implies for `i`, or nil.
  */
+// local
 function xaAirH2lBceCint(rel, truth, k) {
   if ((al_truthy(truth) && al_eq(rel, sym("lt")))) {
     return cons(null, k);
@@ -3176,6 +3279,7 @@ function xaAirH2lBceCint(rel, truth, k) {
  * Facts of `i REL k` for index root `i` and fixnum constant `k`: a lower bound of at least 0 gives `Z|i`, an upper
  * bound gives `K|i`.
  */
+// local
 function xaAirH2lBceIdxConst(i, rel, truth, k, ml) {
   const iv = xaAirH2lBceCint(rel, truth, k);
   if (((i === null) || (iv === null))) {
@@ -3191,6 +3295,7 @@ function xaAirH2lBceIdxConst(i, rel, truth, k, ml) {
 }
 
 /** Facts of `i REL len r`: only `i < len r` (a true `<` or a false `>=`) bounds an index. */
+// local
 function xaAirH2lBceIdxLen(i, rel, truth, r, ml) {
   if (((!(i === null)) &&
     (!(r === null)) &&
@@ -3264,6 +3369,7 @@ function xaAirH2lBceCmpFact(op, rel, truth, a, b, subst, valtbl, blocks, lenof, 
  * `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
  * above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
  */
+// local
 function xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml) {
   const args = xaAirInstArgs(ins);
   const dsts = xaAirInstDsts(ins);
@@ -3312,6 +3418,7 @@ function xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks) {
 }
 
 /** Roots of a read's vector and `val` index operands, nil for an immediate or constant index. */
+// local
 function xaAirH2lBceVarReadOps(vOp, iOp, subst, valtbl, blocks) {
   const r = xaAirH2lVsRoot(vOp, subst);
   const ir = xaAirH2lVsRoot(iOp, subst);
@@ -3329,6 +3436,7 @@ function xaAirH2lBceVarReadOps(vOp, iOp, subst, valtbl, blocks) {
  * True when index root `i` is proven within `[0, len r)`: non-negative, and below the length of a member of `r`'s
  * class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
  */
+// local
 function xaAirH2lBceInbP(r, i, ml) {
   return (
     (!(xaSbGetVal(("Z|" + i), ml) === null))
@@ -3363,6 +3471,7 @@ function xaAirH2lBceInbP(r, i, ml) {
  * Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
  * relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
  */
+// local
 function xaAirH2lBceInduct(b, blocks, predsM, subst, valtbl, ends, deny, ml, obl) {
   const blk = al_vec_ref(blocks, b);
   const ps = xaAirBlkParams(blk);
@@ -3399,6 +3508,7 @@ function xaAirH2lBceInductParams(ps, j, bname, preds, blocks, subst, valtbl, end
 }
 
 /** Check parameter `j` (`pn`) on every edge into `bname` from the blocks `preds`: `(ok . obligations)`. */
+// local
 function xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends, acc) {
   if ((preds === null)) {
     return cons(true, acc);
@@ -3427,6 +3537,7 @@ function xaAirH2lBceInductEdges(preds, j, pn, bname, blocks, subst, valtbl, ends
  * Check argument `j` on each edge `(pred . args)` of `eds` from one predecessor whose end facts are `pend` (nil when
  * that block is not walked yet): `(ok . obligations)`.
  */
+// local
 function xaAirH2lBceInductArgs(eds, j, pn, pend, subst, valtbl, blocks, acc) {
   if ((eds === null)) {
     return cons(true, acc);
@@ -3921,6 +4032,7 @@ function xaAirLinInductParam(preds, j, pn, bname, blocks, subst, ends, ml, obl) 
  * length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
  * one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
  */
+// local
 function xaAirH2lBceParamFacts(ps, cls, ml) {
   if ((ps === null)) {
     return ml;
@@ -3966,6 +4078,7 @@ function xaAirH2lBceParamFactList(fs, pn, cls, ml) {
  * to be of that family (by an `h.refine` kind fact or a parameter kind fact), so folding drops no check that could
  * fail. Nil when nothing applies.
  */
+// local
 function xaAirH2lBceLenExact(kt, root, ins, valtbl, blocks, ml) {
   if (al_equal(kt, "gen")) {
     return xaAirH2lVsExactAnyKind(root, ml);
@@ -3979,6 +4092,7 @@ function xaAirH2lBceLenExact(kt, root, ins, valtbl, blocks, ml) {
 }
 
 /** Packed vector kind a typed length tag verifies, else nil (the plain-vector tag spans several subtags). */
+// local
 function xaAirH2lBceKtKind(kt) {
   if (al_equal(kt, "f64v")) {
     return "f64-vec";
@@ -3999,6 +4113,7 @@ function xaAirH2lBceKtKind(kt) {
  * True when the operand of length routine call `ins` carries kind `k`: a parameter or value fact, or an `h.refine` of
  * that kind defining it.
  */
+// local
 function xaAirH2lBceKindProvenP(k, ins, valtbl, blocks) {
   const args = xaAirInstArgs(ins);
   const op = ((stringp(k) && (xaListLen(args) === 2n)) ? nth(1n, args) : null);
@@ -4032,6 +4147,7 @@ function xaAirH2lBceKindProvenP(k, ins, valtbl, blocks) {
  * True when block `x`, which `d` (the immediate dominator of `b`) dominates, is dominated by `b`: `b` then lies on the
  * `idom` chain from `x` below `d`, so the walk stops at `d` instead of climbing to the entry (bounded by `n` steps).
  */
+// local
 function xaAirH2lVsDomBelowP(x, b, d, idom, n) {
   if ((x === b)) {
     return true;
@@ -4053,6 +4169,7 @@ function xaAirH2lVsDomBelowP(x, b, d, idom, n) {
  * before `b`, so the edge's facts (about such values) hold throughout `b`, as for a single-predecessor block. `d`
  * dominates every predecessor, so each dominance walk ends at `d` (`xa-air-h2l-vs-dom-below-p`), never at the entry.
  */
+// local
 function xaAirH2lVsFwdEdgeP(ps, d, b, idom, seenD) {
   if ((ps === null)) {
     return seenD;
@@ -4099,6 +4216,7 @@ function xaAirH2lVsTwinSeed(efs, ps, ml, plain) {
  * plus its single-predecessor edge facts and its loop-header induction facts (entry seeds any certified twin shape).
  * Returns `(acc obligations ends)`.
  */
+// local
 function xaAirH2lVsWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, ends, acc, deny, obl, twSeed) {
   if ((rpo === null)) {
     return [acc, obl, ends];
@@ -4133,6 +4251,7 @@ function xaAirH2lVsWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk
  * Walk until every loop-header induction assumption is discharged: a round whose obligations fail reruns with the
  * failing parameters denied, and after 8 rounds induction is switched off altogether. Returns the walk's `acc`.
  */
+// local
 function xaAirH2lVsFixWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, deny, round, twSeed) {
   const w = xaAirH2lVsWalk(rpo, blocks, idom, predsM, subst, valtbl, dataMap, cseOk, new Map(), [new Map(), new Map(), new Map(), new Map(), new Map(), new Map(), new Map()], deny, null, twSeed);
   const bad = (
@@ -4298,6 +4417,7 @@ function xaAirH2lVsEnter(b, st) {
  * true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
  * dominates that target (`xa-air-h2l-emit-is-br`).
  */
+// local
 function xaAirH2lFuseBlocks(blocks, nb, blkidx, emap, irefs) {
   const cands = xaAirH2lFuseCands(blocks, 0n, nb, blkidx, emap, irefs, new Map());
   if ((al_len(cands) === 0n)) {
@@ -4310,6 +4430,7 @@ function xaAirH2lFuseBlocks(blocks, nb, blkidx, emap, irefs) {
 }
 
 /** Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`. */
+// local
 function xaAirH2lFuseCands(blocks, b, nb, blkidx, emap, irefs, acc) {
   if ((b >= nb)) {
     return acc;
@@ -4320,6 +4441,7 @@ function xaAirH2lFuseCands(blocks, b, nb, blkidx, emap, irefs, acc) {
 }
 
 /** Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil. */
+// local
 function xaAirH2lFuseCand(blk, blkidx, emap, irefs) {
   const term = xaAirBlkTerm(blk);
   const insts = xaAirBlkInsts(blk);
@@ -4377,6 +4499,7 @@ function xaAirH2lFuseCand(blk, blkidx, emap, irefs) {
 }
 
 /** Set of the candidates' test result names. */
+// local
 function xaAirH2lFuseCvars(ks, cands, acc) {
   if ((ks === null)) {
     return acc;
@@ -4386,6 +4509,7 @@ function xaAirH2lFuseCvars(ks, cands, acc) {
 }
 
 /** Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`. */
+// local
 function xaAirH2lFuseUses(blocks, b, nb, cset, acc) {
   if ((b >= nb)) {
     return acc;
@@ -4399,6 +4523,7 @@ function xaAirH2lFuseUses(blocks, b, nb, cset, acc) {
 }
 
 /** Count candidate uses in the operands of instructions `i..n-1`. */
+// local
 function xaAirH2lFuseUsesInsts(insts, i, n, cset, acc) {
   if ((i >= n)) {
     return acc;
@@ -4408,6 +4533,7 @@ function xaAirH2lFuseUsesInsts(insts, i, n, cset, acc) {
 }
 
 /** Count candidate `var` operands, including those inside `blk-ref` argument lists and `sw-arm` groups. */
+// local
 function xaAirH2lFuseCountOps(ops, cset, acc) {
   if ((ops === null)) {
     return acc;
@@ -4433,6 +4559,7 @@ function xaAirH2lFuseCountOps(ops, cset, acc) {
 }
 
 /** Keep the candidates whose test result is used exactly once (by their own `br`). */
+// local
 function xaAirH2lFuseKeep(ks, cands, uses, acc) {
   if ((ks === null)) {
     return acc;
@@ -4447,6 +4574,7 @@ function xaAirH2lFuseKeep(ks, cands, uses, acc) {
  * branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
  * test is: its first vector read reuses the subtag instead of reloading the header.
  */
+// local
 function xaAirH2lEmitIsBr(fz, st) {
   const xOp = xaAirH2lSubstOp(nth(1n, fz), xaAirH2lStSubst(st));
   const subtags = nth(2n, fz);
@@ -4479,6 +4607,7 @@ function xaAirH2lEmitIsBr(fz, st) {
 }
 
 /** Branch on masked subtag `subv`: each listed subtag jumps to `tblk`, and a mismatch of the last one to `fblk`. */
+// local
 function xaAirH2lEmitSubtagBr(subv, subtags, tblk, fblk, src, st) {
   const cr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), subv], [sym("imm-i"), head(subtags)]], st);
   if ((tail(subtags) === null)) {
@@ -4493,6 +4622,7 @@ function xaAirH2lEmitSubtagBr(subv, subtags, tblk, fblk, src, st) {
 }
 
 /** Copy of the 9-slot vector shape state `vs` with slot `i` replaced by `v`. */
+// local
 function xaAirH2lVsWith(vs, i, v) {
   return [
     ((i === 0n) ? v : al_vec_ref(vs, 0n)),
@@ -4510,6 +4640,7 @@ function xaAirH2lVsWith(vs, i, v) {
 }
 
 /** Finish lowering block `b`: remember its published headers for the blocks it dominates. */
+// local
 function xaAirH2lVsLeave(b, st) {
   const vs = xaAirH2lStVs(st);
   if ((vs === null)) {
@@ -4661,6 +4792,7 @@ function xaAirH2lFnCore(fn, fnBase, dataMap) {
 }
 
 /** Legalize every function in a module from AIR-H to AIR-L in order. */
+// local
 function xaAirH2lFnsLoop(fns, dataMap, acc) {
   if ((fns === null)) {
     return reverse(acc);
