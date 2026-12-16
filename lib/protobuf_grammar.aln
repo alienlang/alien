@@ -351,33 +351,37 @@
                       ((StepOk k v) (if (tok-is? ts k ";") (StepOk (fx+ k 1) (cat nm "=" v)) (StepErr (serr ts k "expected ;"))))
                       ((StepErr e) (StepErr e)))))))
 
-  ;; Parses a reserved statement into m: number ranges ("a", "a to b", "a to max") or quoted names.
-  (def- p-reserved ((ts Toks) (i i64) (m RMsg)) -> BR
+  ;; Parses a reserved statement into m: number ranges ("a", "a to b", "a to max") or quoted names (mode 0 any, 1 numbers, 2 names).
+  (def- p-reserved ((ts Toks) (i i64) (m RMsg) (mode i64)) -> BR
     (let ((t0 (tok-at ts i)))
       (cond
         ((fx= (tok-kind t0) 2)
-         (match (p-strs ts i (strbuf-new 16))
-           ((StepOk j nm) (let ((m2 (rmsg-with-rnames m (cons nm (rmsg-rnames m)))))
-                            (cond
-                              ((tok-is? ts j ",") (p-reserved ts (fx+ j 1) m2))
-                              ((tok-is? ts j ";") (BOk (fx+ j 1) m2 (make-pstate nil nil "" 0 0)))
-                              (t (BErr (serr ts j "expected , or ; in reserved"))))))
-           ((StepErr e) (BErr e))))
+         (if (fx= mode 1)
+           (BErr (serr ts i "cannot mix field names and numbers in the same reserved statement"))
+           (match (p-strs ts i (strbuf-new 16))
+             ((StepOk j nm) (let ((m2 (rmsg-with-rnames m (cons nm (rmsg-rnames m)))))
+                              (cond
+                                ((tok-is? ts j ",") (p-reserved ts (fx+ j 1) m2 2))
+                                ((tok-is? ts j ";") (BOk (fx+ j 1) m2 (make-pstate nil nil "" 0 0)))
+                                (t (BErr (serr ts j "expected , or ; in reserved"))))))
+             ((StepErr e) (BErr e)))))
         ((fx= (tok-kind t0) 1)
-         (let* ((lo (int-lit (tok-text t0)))
-                (has-to (tok-is? ts (fx+ i 1) "to"))
-                (hi (cond
-                      ((not has-to) lo)
-                      ((tok-is? ts (fx+ i 2) "max") 536870911)
-                      ((fx= (tok-kind (tok-at ts (fx+ i 2))) 1) (int-lit (tok-text (tok-at ts (fx+ i 2)))))
-                      (t -1)))
-                (nx (if has-to (fx+ i 3) (fx+ i 1)))
-                (m2 (rmsg-with-rnums m (cons (cons lo hi) (rmsg-rnums m)))))
-           (cond
-             ((or (fx< lo 1) (fx< hi lo)) (BErr (serr ts i "invalid reserved range")))
-             ((tok-is? ts nx ",") (p-reserved ts (fx+ nx 1) m2))
-             ((tok-is? ts nx ";") (BOk (fx+ nx 1) m2 (make-pstate nil nil "" 0 0)))
-             (t (BErr (serr ts nx "expected , or ; in reserved"))))))
+         (if (fx= mode 2)
+           (BErr (serr ts i "cannot mix field names and numbers in the same reserved statement"))
+           (let* ((lo (int-lit (tok-text t0)))
+                  (has-to (tok-is? ts (fx+ i 1) "to"))
+                  (hi (cond
+                        ((not has-to) lo)
+                        ((tok-is? ts (fx+ i 2) "max") 536870911)
+                        ((fx= (tok-kind (tok-at ts (fx+ i 2))) 1) (int-lit (tok-text (tok-at ts (fx+ i 2)))))
+                        (t -1)))
+                  (nx (if has-to (fx+ i 3) (fx+ i 1)))
+                  (m2 (rmsg-with-rnums m (cons (cons lo hi) (rmsg-rnums m)))))
+             (cond
+               ((or (fx< lo 1) (fx< hi lo) (fx> hi 536870911)) (BErr (serr ts i "invalid reserved range")))
+               ((tok-is? ts nx ",") (p-reserved ts (fx+ nx 1) m2 1))
+               ((tok-is? ts nx ";") (BOk (fx+ nx 1) m2 (make-pstate nil nil "" 0 0)))
+               (t (BErr (serr ts nx "expected , or ; in reserved")))))))
         (t (BErr (serr ts i "expected a reserved number or name"))))))
 
   ;; Parses oneof members until "}" (group index g), adding them to m.
@@ -489,7 +493,7 @@
            ((StepOk j _) (p-body ts j m st nd parents))
            ((StepErr e) (StepErr e))))
         ((and (tok-is? ts i "reserved") (not (tok-is? ts (fx+ i 1) "=")))
-         (match (p-reserved ts (fx+ i 1) m)
+         (match (p-reserved ts (fx+ i 1) m 0)
            ((BOk j m2 _) (p-body ts j m2 st nd parents))
            ((BErr e) (StepErr e))))
         ((or (tok-is? ts i "extensions") (tok-is? ts i "extend"))
