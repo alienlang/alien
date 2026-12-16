@@ -134781,11 +134781,10 @@ gI U2 ^ !gI0 xA8w
     (let ((k (car k1s)))
       (if (or (not (xa-air-opt-lca-has-p k k2)) (has seen k))
         (xa-air-opt-pmap-inter-delta (cdr k1s) k2 seen m1 m2 acc)
-        (let* ((h1 (xa-sb-get k m1))
-               (h2 (xa-sb-get k m2)))
-          (if (and (not (null h1)) (not (null h2)) (equal (cdr h1) (cdr h2)))
+        (let ((v1 (get m1 k)))
+          (if (equal v1 (get m2 k))
             (xa-air-opt-pmap-inter-delta (cdr k1s) k2 (put seen k t) m1 m2
-              (xa-air-opt-pmap-put acc k (cdr h1)))
+              (xa-air-opt-pmap-put acc k v1))
             (xa-air-opt-pmap-inter-delta (cdr k1s) k2 (put seen k t) m1 m2 acc)))))))
 
 ;; Intersects two scalar maps via unordered `map-fold` over `m1` when LCA fallback triggers.
@@ -147864,8 +147863,35 @@ gI U2 ^ !gI0 xA8w
          (xa-be-x64-fwd-imm-ovf-loop r1 safe-slot-min defs (map) (map) (cons ins acc) chg))))))
 
 ;; Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+;; Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
+(def xa-be-x64-xs-post-mask (xs (m i64)) -> i64
+  (if (or (null xs) (fx= m 3))
+    m
+    (let* ((ins (car xs))
+           (op (car ins))
+           (r1 (cdr xs))
+           (m1 (if (and (fx= (fxand m 1) 0) (fx= op 5) (equal (nth 1 ins) "b")
+                        (pairp r1) (fx= (car (car r1)) 5) (equal (nth 1 (car r1)) "e"))
+                 (fxor m 1) m))
+           (m2 (if (and (fx= (fxand m1 2) 0)
+                        (or (fx= op 92) (fx= op 90) (fx= op 116) (fx= op 117)))
+                 (fxor m1 2) m1)))
+      (xa-be-x64-xs-post-mask r1 m2))))
+
+;; Zero-alloc pre-check: true iff `xs` contains an `(op 2, dst=r11, base=rbp)` immediately followed by an
+;; overflow TC-store `(op 71, off>=512, src=r11)`. Sound superset of `xa-be-x64-fwd-imm-ovf-loop` rewrites.
+(def- xa-be-x64-ovf-has-cand-p (xs) -> bool
+  (if (or (null xs) (null (cdr xs)))
+    nil
+    (let ((ins (car xs)))
+      (if (and (fx= (car ins) 2) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 5)
+               (let ((nx (car (cdr xs))))
+                 (and (fx= (car nx) 71) (fx>= (nth 1 nx) 512) (fx= (nth 2 nx) 11))))
+        t
+        (xa-be-x64-ovf-has-cand-p (cdr xs))))))
+
 (def xa-be-x64-fwd-imm-ovf-stores (ir safe-slot-min)
-  (if (or (null ir) (fx>= safe-slot-min 0))
+  (if (or (null ir) (fx>= safe-slot-min 0) (not (xa-be-x64-ovf-has-cand-p ir)))
     ir
     (let* ((defs (xa-be-x64-ovf-collect-defs ir (map)))
            (r (xa-be-x64-fwd-imm-ovf-loop ir safe-slot-min defs (map) (map) nil nil)))
@@ -191186,11 +191212,26 @@ gI U2 ^ !gI0 xA8w
                 (if (fx>= r 0) (list fi ent r) nil)))))))))
 
 ;; Runs post-scan edge-copy recoalescing when eviction did not run, using only already-used registers.
+;; Zero-alloc pre-check: true iff `ivs` has at least one non-fixed, non-croot, register-allocated interval with an edge copy.
+(def- xa-air-ra-recoal-has-cand-p (ivs loc-map) -> bool
+  (if (null ivs)
+    nil
+    (let ((iv (car ivs)))
+      (if (and (or (not (null (xa-air-ra-iv-ein iv))) (not (null (xa-air-ra-iv-eout iv))))
+               (fx>= (vec-ref iv 2) 0) (null (vec-ref iv 6)) (null (xa-air-ra-iv-croot iv))
+               (stringp (get loc-map (vec-ref iv 0))))
+        t
+        (xa-air-ra-recoal-has-cand-p (cdr ivs) loc-map)))))
+
 (def xa-air-ra-lx-recoal-only (sorted-ivs cx st)
-  (let* ((n (vec-len (vec-ref cx 4)))
-         (occ (xa-air-ra-lx-refill-occ sorted-ivs (vec-ref st 0) (vec-ref cx 5) (xa-air-list-to-vec (xa-air-w13b-n-nils n nil))))
-         (lm1 (xa-air-ra-lx-recoal-loop sorted-ivs cx (vec-ref st 0) occ (vec-ref st 4))))
-    (vec lm1 (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5))))
+  (let ((ecw (if (fx> (vec-len cx) 14) (vec-ref cx 14) nil))
+        (lm0 (vec-ref st 0)))
+    (if (or (null ecw) (fx= (map-len ecw) 0) (not (xa-air-ra-recoal-has-cand-p sorted-ivs lm0)))
+      st
+      (let* ((n (vec-len (vec-ref cx 4)))
+             (occ (xa-air-ra-lx-refill-occ sorted-ivs lm0 (vec-ref cx 5) (xa-air-list-to-vec (xa-air-w13b-n-nils n nil))))
+             (lm1 (xa-air-ra-lx-recoal-loop sorted-ivs cx lm0 occ (vec-ref st 4))))
+        (vec lm1 (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5))))))
 
 ;; Prepends the intervals of untried refill pairs to the remaining-spill list `rem`.
 (def xa-air-ra-lx-refill-rest (pairs rem)
@@ -216438,15 +216479,14 @@ gI U2 ^ !gI0 xA8w
 ;; liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
 ;; low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).
 (def xa-be-x64-xs-peep (ir fr has-fp-get-p safe-slot-min)
-  (if (null ir)
-    ir
-    (let ((s1 (if (or (xa-be-x64-fr-has-simd fr) (not (xa-be-x64-xs-scalar-ir-p ir nil)))
-                ir
-                (let ((f (if (or has-fp-get-p (xa-be-x64-fr-frameless-p fr))
-                           ir
-                           (xa-be-x64-xs-fwd ir safe-slot-min nil nil nil))))
-                  (xa-be-x64-xs-bwd (reverse f) 65535 nil nil)))))
-      (xa-be-x64-xs-dep-break (xa-be-x64-fcmp-br-opt s1 nil) nil nil))))
+  (if (null ir) ir
+    (let* ((s1 (if (or (xa-be-x64-fr-has-simd fr) (not (xa-be-x64-xs-scalar-ir-p ir nil))) ir
+                 (let ((f (if (or has-fp-get-p (xa-be-x64-fr-frameless-p fr)) ir
+                            (xa-be-x64-xs-fwd ir safe-slot-min nil nil nil))))
+                   (xa-be-x64-xs-bwd (reverse f) 65535 nil nil))))
+           (pm (xa-be-x64-xs-post-mask s1 0))
+           (s2 (if (fx= (fxand pm 1) 0) s1 (xa-be-x64-fcmp-br-opt s1 nil))))
+      (if (fx= (fxand pm 2) 0) s2 (xa-be-x64-xs-dep-break s2 nil nil)))))
 
 ;;; ============================================================================
 ;;; 8f. General-purpose Hybrid Scalar + 256-bit AVX2 counted-loop codegen (0..260)
@@ -227262,11 +227302,12 @@ gI U2 ^ !gI0 xA8w
                            nil))))))))))))))
 
 ;; Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector.
-(def- xa-be-x64-r1w-all-guards (blocks b nb blkidx pm0 ucm vmap loc-map acc)
+(def- xa-be-x64-r1w-all-guards (blocks b nb blkidx pm0 ucm vmap loc-map acc has-g)
   (if (fx>= b nb)
-    (xa-air-list-to-vec (reverse acc))
-    (xa-be-x64-r1w-all-guards blocks (fx+ b 1) nb blkidx pm0 ucm vmap loc-map
-      (cons (xa-be-x64-r1w-blk-guard (vec-ref blocks b) blocks blkidx pm0 ucm vmap loc-map) acc))))
+    (if has-g (xa-air-list-to-vec (reverse acc)) nil)
+    (let ((g (xa-be-x64-r1w-blk-guard (vec-ref blocks b) blocks blkidx pm0 ucm vmap loc-map)))
+      (xa-be-x64-r1w-all-guards blocks (fx+ b 1) nb blkidx pm0 ucm vmap loc-map (cons g acc)
+        (or has-g (not (null g)))))))
 
 ;; Intersect map `m1` (whose keys are `ks`) with map `m2`.
 (def- xa-be-x64-r1w-map-inter (ks m1 m2 acc)
@@ -227277,12 +227318,9 @@ gI U2 ^ !gI0 xA8w
 
 ;; Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 (def- xa-be-x64-r1w-edge-guards (src dst g-in guards)
-  (let* ((gb0 (get g-in src))
-         (gb (if (null gb0) (map) gb0))
-         (gd (vec-ref guards src)))
-    (if (and (not (null gd)) (fx= dst (car gd)))
-      (xa-obj-x64-str-set (cdr gd) gb)
-      gb)))
+  (if (null guards) (map)
+    (let* ((gb0 (get g-in src)) (gb (if (null gb0) (map) gb0)) (gd (vec-ref guards src)))
+      (if (and (not (null gd)) (fx= dst (car gd))) (xa-obj-x64-str-set (cdr gd) gb) gb))))
 
 ;; Propagate guard facts from block `b` across its terminator target operands `ops` into `g-in`, returning `(g-in . chg)`.
 (def- xa-be-x64-r1w-gf-edges (b ops blocks blkidx guards g-in chg)
@@ -227334,8 +227372,9 @@ gI U2 ^ !gI0 xA8w
 
 ;; Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow.
 (def- xa-be-x64-r1w-guard-flow (blocks nb blkidx guards)
-  (xa-be-x64-r1w-guard-flow-loop blocks nb blkidx guards
-    (xa-be-x64-r1w-gf-seed-handlers blocks 0 nb (put (map) 0 (map)))))
+  (if (null guards) (map)
+    (xa-be-x64-r1w-guard-flow-loop blocks nb blkidx guards
+      (xa-be-x64-r1w-gf-seed-handlers blocks 0 nb (put (map) 0 (map))))))
 
 ;; True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`).
 (def- xa-be-x64-r1w-mul8-p (op args)
@@ -227814,10 +227853,10 @@ gI U2 ^ !gI0 xA8w
 (def xa-be-x64-r1w-param-ra-fn (fn mfn vmap ra fn-lbl-map ipra-m)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (xa-air-v-nblks blocks)))
-    (if (or (fx= nb 0) (not (xa-be-x64-r1w-pneed-p blocks 0 nb 0)))
+    (if (fx= nb 0)
       nil
       (let ((pm0 (xa-be-x64-r1w-fix-params (xa-air-fn-params fn) (map))))
-        (if (fx= (map-len pm0) 0)
+        (if (or (fx= (map-len pm0) 0) (not (xa-be-x64-r1w-pneed-p blocks 0 nb 0)))
           nil
           (let ((tm0 (xa-be-x64-r1w-pt-fix blocks nb fn pm0 (map))))
             (if (fx= (map-len tm0) 0)
@@ -227831,7 +227870,7 @@ gI U2 ^ !gI0 xA8w
                               (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs fn) nil) fn-lbl-map
                               (xa-air-blk-name (vec-ref blocks 0)) (xa-be-x64-r1w-inc-edges blocks 0 nb (map))))
                      (imm-pm0 (if (null (get inc-m (xa-air-blk-name (vec-ref blocks 0)))) pm0 (map)))
-                     (guards (xa-be-x64-r1w-all-guards blocks 0 nb blkidx imm-pm0 ucm vmap loc-map nil))
+                     (guards (xa-be-x64-r1w-all-guards blocks 0 nb blkidx imm-pm0 ucm vmap loc-map nil nil))
                      (g-in (xa-be-x64-r1w-guard-flow blocks nb blkidx guards))
                      (ok-v0 (xa-be-x64-r1w-entry-vk1-vals (xa-air-fn-params fn) 0 (map)))
                      (seed (xa-be-x64-r1w-vk1-seed-blks blocks 0 nb vmap loc-map ipra-m ok-v0 (map)))
