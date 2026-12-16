@@ -870,7 +870,8 @@ fn xa_be_wasm_scfg_emit_blks(blks: Val, bi: Val, nb: Val, lend: Val, nlbl: Val, 
         let a1 = (if al_truthy(&(close_b)) { xa_obj_wasm_end(acc) } else { acc });
         let is_lp = (!lend.get(bi).is_none());
         let sp = (if al_truthy(&(is_lp)) { fx.get("mchk-span") } else { None });
-        let gh = if (al_truthy(&(is_lp)) && (!sp.is_none()) && (!(al_truthy(&(xa_be_wasm_o(mc, "compact")))))) {
+        let fast_p = (!al_truthy(&(fx.get("fn-compact"))));
+        let gh = if (al_truthy(&(is_lp)) && (!sp.is_none()) && al_truthy(&(fast_p))) {
             {
                 let gm = sp.get("ghoist");
                 if gm.is_none() {
@@ -897,7 +898,7 @@ fn xa_be_wasm_scfg_emit_blks(blks: Val, bi: Val, nb: Val, lend: Val, nlbl: Val, 
         let ve = if (al_truthy(&(is_lp)) &&
                 gh.is_none() &&
                 hlst.is_none() &&
-                (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) &&
+                al_truthy(&(fast_p)) &&
                 (!sp.is_none()) &&
                 inlif.get(bi).is_none() &&
                 (inlif.get(al_wrap((bi + 1)))).is_none() &&
@@ -2353,20 +2354,24 @@ pub fn xa_be_wasm_mchk_plan(blks: Val, infos: Val, nb: Val, scfg: Val, ng: Val, 
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 pub fn xa_be_wasm_inline_mem_p(bi: Val, fx: Val, mc: Val) -> Val {
-    if (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) {
+    if (!al_truthy(&(fx.get("fn-compact")))) {
         if (!al_truthy(&(fx.get("rt-p")))) {
             al_or(
                 {
                     let ilb = fx.get("in-loop-blks");
                     ((!ilb.is_none()) && (!ilb.get(bi).is_none()))
                 },
-                || if al_truthy(&(fx.get("use-tlim8"))) {
-                    {
-                        let scfg = fx.get("scfg");
-                        (
-                            (!scfg.is_none()) &&
-                            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold")))))
-                        )
+                || if (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) {
+                    if al_truthy(&(fx.get("use-tlim8"))) {
+                        {
+                            let scfg = fx.get("scfg");
+                            (
+                                (!scfg.is_none()) &&
+                                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold")))))
+                            )
+                        }
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -2650,7 +2655,7 @@ pub fn xa_be_wasm_emit_store_opt(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, a
     let skip = fx.get("mchk-skip");
     if ((!skip.is_none()) &&
         (!skip.get(key).is_none()) &&
-        (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))) &&
+        (!(al_truthy(&(fx.get("fn-compact"))) &&
             (xa_be_wasm_mem_vt(mty) == 126) &&
             (xa_be_wasm_mem_width(mty) == 8) &&
             (!xa_be_wasm_st64_off_stub(xa_air_v_op_arg1(off)).is_none())))) {
@@ -2743,9 +2748,9 @@ pub fn xa_be_wasm_emit_storex_opt(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, 
     }
 }
 
-/// Inline Wasm32 fast path for `call.rt rt_w1d_vec_writable(obj)` and `rt_w1d_in_nursery(obj)` (zero call overhead).
-/// Semantics match `src/xa_air_rt_w1_data.aln` exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
-pub fn xa_be_wasm_emit_call_inline(ins: Val, bi: Val, fx: Val, mc: Val, acc: Val) -> Val {
+/// Inline Wasm32 fast paths for `call.rt rt_w1d_vec_writable` / `rt_w1d_in_nursery` and primitive `rt_ffi_*` marshalers.
+/// Semantics match portable runtime routines exactly (with Wasm32 `tc[sandbox] == 0`); returns `(acc . mc)` or `nil`.
+pub fn xa_be_wasm_emit_call_inline(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     let args = xa_air_inst_args(ins);
     let nm = xa_air_v_callee_name(args);
@@ -2757,11 +2762,13 @@ pub fn xa_be_wasm_emit_call_inline(ins: Val, bi: Val, fx: Val, mc: Val, acc: Val
         (xa_list_len(args) == 2) &&
         pairp(ds) &&
         tail(ds).is_none() &&
-        (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) &&
+        (!al_truthy(&(fx.get("fn-compact")))) &&
         (!al_truthy(&(fx.get("rt-p"))))) {
         let ta = fx.get("ta");
         let tb = fx.get("tb");
         let b0 = xa_be_wasm_tc_base();
+        let caps = mc.get("caps");
+        let no_ar = ((!caps.is_none()) && caps.get("uses-arena").is_none());
         let ns = (b0 + nth(0, xa_air_tc_slot_info("nursery-start")));
         let ab = (b0 + nth(0, xa_air_tc_slot_info("arena-base")));
         let ne = (b0 + nth(0, xa_air_tc_slot_info("nursery-end")));
@@ -2769,52 +2776,86 @@ pub fn xa_be_wasm_emit_call_inline(ins: Val, bi: Val, fx: Val, mc: Val, acc: Val
         let os = (b0 + nth(0, xa_air_tc_slot_info("old-start")));
         let ob = (b0 + nth(0, xa_air_tc_slot_info("old-bump")));
         let r0 = xa_be_wasm_op(nth(1, args), 126, None, fx, mc, acc);
-        let a_nur = xa_be_wasm_asm(
-            head(r0),
-            ltee(ta),
-            i32(ns),
-            mem(41, 3, 0),
-            op(90),
-            lget(ta),
-            i32(ab),
-            mem(41, 3, 0),
-            ltee(tb),
-            op(90),
-            op(113),
-            lget(ta),
-            i32(ne),
-            mem(41, 3, 0),
-            op(84),
-            op(113)
-        );
-        let a_res = if al_truthy(&(in_p)) {
-            xa_obj_wasm_op(173, a_nur)
+        let a_nur = if al_truthy(&(no_ar)) {
+            xa_be_wasm_asm(
+                head(r0),
+                ltee(ta),
+                i32(ns),
+                mem(41, 3, 0),
+                op(90),
+                lget(ta),
+                i32(ne),
+                mem(41, 3, 0),
+                op(84),
+                op(113)
+            )
         } else {
             xa_be_wasm_asm(
-                a_nur,
-                if_(126),
-                i64(1),
-                else_(),
-                lget(tb),
-                i32(ad),
+                head(r0),
+                ltee(ta),
+                i32(ns),
                 mem(41, 3, 0),
-                op(132),
-                op(80),
+                op(90),
                 lget(ta),
-                i32(os),
+                i32(ab),
                 mem(41, 3, 0),
+                ltee(tb),
                 op(90),
                 op(113),
                 lget(ta),
-                i32(ob),
+                i32(ne),
                 mem(41, 3, 0),
                 op(84),
-                op(113),
-                op(173),
-                end()
+                op(113)
             )
         };
+        let a_res = (if al_truthy(&(in_p)) { xa_obj_wasm_op(173, a_nur) } else { (if al_truthy(&(no_ar)) { xa_be_wasm_asm(
+            a_nur,
+            if_(126),
+            i64(1),
+            else_(),
+            lget(ta),
+            i32(os),
+            mem(41, 3, 0),
+            op(90),
+            lget(ta),
+            i32(ob),
+            mem(41, 3, 0),
+            op(84),
+            op(113),
+            op(173),
+            end()
+        ) } else { xa_be_wasm_asm(
+            a_nur,
+            if_(126),
+            i64(1),
+            else_(),
+            lget(tb),
+            i32(ad),
+            mem(41, 3, 0),
+            op(132),
+            op(80),
+            lget(ta),
+            i32(os),
+            mem(41, 3, 0),
+            op(90),
+            op(113),
+            lget(ta),
+            i32(ob),
+            mem(41, 3, 0),
+            op(84),
+            op(113),
+            op(173),
+            end()
+        ) }) });
         cons(xa_be_wasm_set(xa_air_v_dst_name(head(ds)), 126, fx, a_res), tail(r0))
+    } else if (op == "call.rt") {
+        let fi = xa_be_wasm_emit_ffi_inline(nm, args, ds, bi, ii, fx, mc, acc);
+        if (!fi.is_none()) {
+            fi
+        } else {
+            xa_be_wasm_emit_tvec_inline(nm, args, ds, bi, ii, fx, mc, acc)
+        }
     } else {
         None
     }

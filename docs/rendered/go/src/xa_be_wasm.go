@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 234 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 249 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -165,10 +165,15 @@ func xaBeWasmShadowLo() any {
 	return 135168
 }
 
-// One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 192 KiB compact / 1 MiB default.
+// True when the module uses compact 4 KiB TC and 24 KiB usable shadow stack (MCU zero-GC or verified embedded compact-TC).
+func xaBeWasmCompactMemP(mc any) any {
+	return ((!(alGet(mc, "mcu-nogc") == nil)) || (!(alGet(mc, "compact-tc") == nil)))
+}
+
+// One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 36 KiB compact-mem / 192 KiB compact / 1 MiB default.
 func xaBeWasmShadowHi(mc any) any {
 	sk := xaBeWasmO(mc, "stack-kib")
-	if alTruthy(alGet(mc, "mcu-nogc")) {
+	if alTruthy(xaBeWasmCompactMemP(mc)) {
 		return 36864
 	} else if numberp(sk) {
 		return alWrap((xaBeWasmShadowLo() + alWrap((sk * 1024))))
@@ -208,9 +213,9 @@ func xaBeWasmDataBase(mc any) any {
 	return (xaBeWasmScratch(mc) + 4096)
 }
 
-// Initial extent of the non-moving host FFI exchange arena after static data (4 MiB, 64 KiB under --wasm-compact).
+// Initial extent of the non-moving host FFI exchange arena after static data (0 lazy under MCU/--wasm-embedded, 64 KiB compact, 4 MiB default).
 func xaBeWasmFfiSize(mc any) any {
-	if alTruthy(alGet(mc, "mcu-nogc")) {
+	if (alTruthy(alGet(mc, "mcu-nogc")) || alTruthy(xaBeWasmO(mc, "embedded"))) {
 		return 0
 	} else if alTruthy(xaBeWasmO(mc, "compact")) {
 		return 65536
@@ -327,6 +332,61 @@ func xaBeWasmGTgState() any {
 func xaBeWasmHasTgP(mc any) any {
 	fns := func() any { if mapp(mc) { return alGet(mc, "fns") }; return nil }()
 	return (mapp(fns) && (!(alGet(fns, "rt_wasm_retguard_state") == nil)))
+}
+
+// True when the module declares at least one `extern-c` host import and uses the `-O2`/non-compact 1-deep global fast path.
+func xaBeWasmHasImpP(mc any) any {
+	imps := func() any { if mapp(mc) { return alGet(mc, "imports") }; return nil }()
+	return alAnd(
+		mapp(imps),
+		func() any {
+			return alAnd(
+				(alLen(imps) > 0),
+				func() any {
+					return alOr((!(alTruthy(xaBeWasmO(mc, "compact")))), func() any { return xaBeWasmO(mc, "o2") })
+				},
+			)
+		},
+	)
+}
+
+// First global index of the optional 6-global host-import fast-path bank (sits right after optional tail-guard globals).
+func xaBeWasmGImpBase(mc any) any {
+	if alTruthy(xaBeWasmHasTgP(mc)) {
+		return 30
+	} else {
+		return 28
+	}
+}
+
+// Cached linear-memory page count global (`i32`) for zero-call host-return memory-growth checks.
+func xaBeWasmGPages(mc any) any {
+	return xaBeWasmGImpBase(mc)
+}
+
+// 1-deep global host-import saved `$ssp` slot.
+func xaBeWasmGFastSsp(mc any) any {
+	return alWrap((xaBeWasmGImpBase(mc) + 1))
+}
+
+// 1-deep global host-import saved `$fp` slot.
+func xaBeWasmGFastFp(mc any) any {
+	return alWrap((xaBeWasmGImpBase(mc) + 2))
+}
+
+// 1-deep global host-import saved arena-depth slot.
+func xaBeWasmGFastAd(mc any) any {
+	return alWrap((xaBeWasmGImpBase(mc) + 3))
+}
+
+// 1-deep global host-import saved FFI-cleanup-head slot.
+func xaBeWasmGFastFc(mc any) any {
+	return alWrap((xaBeWasmGImpBase(mc) + 4))
+}
+
+// 1-deep global host-import saved c-str-scratch-top slot.
+func xaBeWasmGFastCs(mc any) any {
+	return alWrap((xaBeWasmGImpBase(mc) + 5))
 }
 
 // Lowest shadow-stack address ordinary functions may allocate down to; the 64 KiB red zone below it is reserved for
@@ -2122,10 +2182,32 @@ func xaBeWasmAllocImmP(opN any) any {
 		(xaAirVOpArg1(opN) <= 536870912))
 }
 
-// Sync set after instruction ins at across key k: spilling `xs` invalidates any different variable sharing a slot
-// with `xs` (including on inline `l.alloc` slow branches), adds `xs` on unconditional safepoints, scrubs on arena exit,
-// and kills redefined destinations.
-func xaBeWasmSsyncStep(ins any, k any, s any, across any, slots any) any {
+// True when `call.rt` instruction `ins` may take an inline fast path that spills GC roots only on its cold branch.
+func xaBeWasmColdSpillCallP(ins any, _fnCmp any) any {
+	return alAnd(
+		alEqual(alStr(xaAirInstOp(ins)), "call.rt"),
+		func() any {
+			return func() any {
+				cn := xaAirVCalleeName(xaAirInstArgs(ins))
+				return alAnd(
+					stringp(cn),
+					func() any {
+						return xaSetHas(
+							cn,
+							" rt_ffi_val_to_i64 rt_ffi_val_to_u64 rt_ffi_val_to_i32 rt_ffi_val_to_u32 rt_ffi_val_to_bool rt_ffi_val_to_f64 rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_box_f64 rt_b_cons rt_b_i64_vec_ref rt_fbip_f64_vec_set rt_fbip_i32_vec_set rt_fbip_u8_vec_set rt_fbip_i64_vec_set ",
+						)
+					},
+				)
+			}()
+		},
+	)
+}
+
+// Sync set after instruction ins at across key k with explicit `fn-cmp`: spilling `xs` invalidates any different
+// variable sharing a slot with `xs` (including on inline `l.alloc` / inline-call slow branches), adds `xs` on
+// unconditional safepoints, scrubs on arena exit, and kills redefined destinations.
+// local
+func xaBeWasmSsyncStepM(ins any, k any, s any, across any, slots any, fnCmp any) any {
 	op := alStr(xaAirInstOp(ins))
 	xs := alGet(across, k)
 	s0 := func() any { if ((xs == nil) || (slots == nil) || (alLen(s) == 0)) { return s }; return xaBeWasmSsyncKillClob(mapKeys(s), s, slots, xaBeWasmSsyncOwners(xs, slots, map[any]any{})) }()
@@ -2134,6 +2216,8 @@ func xaBeWasmSsyncStep(ins any, k any, s any, across any, slots any) any {
 			return xaObjX64StrSet(xs, map[any]any{})
 		} else if (alEqual(op, "l.alloc") && alTruthy(xaBeWasmAllocImmP(alHead(xaAirInstArgs(ins))))) {
 			return s0
+		} else if alTruthy(xaBeWasmColdSpillCallP(ins, fnCmp)) {
+			return s0
 		} else {
 			return xaObjX64StrSet(xs, s0)
 		}
@@ -2141,9 +2225,14 @@ func xaBeWasmSsyncStep(ins any, k any, s any, across any, slots any) any {
 	return xaBeWasmSetDelList(xaBeWasmDstNames(xaAirInstDsts(ins), nil), s1)
 }
 
+// Public 5-arg entry to `xa-be-wasm-ssync-step-m` (defaults `fn-cmp` to nil).
+func xaBeWasmSsyncStep(ins any, k any, s any, across any, slots any) any {
+	return xaBeWasmSsyncStepM(ins, k, s, across, slots, nil)
+}
+
 // Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
 // each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
-func xaBeWasmSsyncInsts(insts any, i any, n any, bi any, s any, across any, slots any, skip any) any {
+func xaBeWasmSsyncInsts(insts any, i any, n any, bi any, s any, across any, slots any, skip any, fnCmp any) any {
 	if (i >= n) {
 		return alCons(s, skip)
 	} else {
@@ -2155,10 +2244,11 @@ func xaBeWasmSsyncInsts(insts any, i any, n any, bi any, s any, across any, slot
 			alWrap((i + 1)),
 			n,
 			bi,
-			xaBeWasmSsyncStep(xaAirVInstAt(insts, i), k, s, across, slots),
+			xaBeWasmSsyncStepM(xaAirVInstAt(insts, i), k, s, across, slots, fnCmp),
 			across,
 			slots,
 			skip1,
+			fnCmp,
 		)
 	}
 }
@@ -2224,16 +2314,27 @@ func xaBeWasmSsyncPreds(infos any, i any, n any, m any) any {
 
 // One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
 // Sets only shrink once known, so an unchanged size means an unchanged set.
-func xaBeWasmSsyncSweep(blks any, i any, n any, preds any, bparams any, across any, slots any, outs any, changed any) any {
+func xaBeWasmSsyncSweep(blks any, i any, n any, preds any, bparams any, across any, slots any, outs any, changed any, fnCmp any) any {
 	if (i >= n) {
 		return alCons(changed, outs)
 	} else {
 		s := xaBeWasmSsyncIn(i, preds, outs, bparams)
 		if (s == nil) {
-			return xaBeWasmSsyncSweep(blks, alWrap((i + 1)), n, preds, bparams, across, slots, outs, changed)
+			return xaBeWasmSsyncSweep(
+				blks,
+				alWrap((i + 1)),
+				n,
+				preds,
+				bparams,
+				across,
+				slots,
+				outs,
+				changed,
+				fnCmp,
+			)
 		} else {
 			insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
-			out := alHead(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, slots, nil))
+			out := alHead(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, slots, nil, fnCmp))
 			old := alGet(outs, i)
 			same := ((!(old == nil)) && (alLen(alHead(old)) == alLen(out)))
 			return xaBeWasmSsyncSweep(
@@ -2246,23 +2347,24 @@ func xaBeWasmSsyncSweep(blks any, i any, n any, preds any, bparams any, across a
 				slots,
 				func() any { if alTruthy(same) { return outs }; return alPut(outs, i, []any{out}) }(),
 				alOr(changed, func() any { return (!alTruthy(same)) }),
+				fnCmp,
 			)
 		}
 	}
 }
 
 // Iterate sweeps to the greatest fixed point.
-func xaBeWasmSsyncFix(blks any, n any, preds any, bparams any, across any, slots any, outs any) any {
-	r := xaBeWasmSsyncSweep(blks, 0, n, preds, bparams, across, slots, outs, nil)
+func xaBeWasmSsyncFix(blks any, n any, preds any, bparams any, across any, slots any, outs any, fnCmp any) any {
+	r := xaBeWasmSsyncSweep(blks, 0, n, preds, bparams, across, slots, outs, nil, fnCmp)
 	if alTruthy(alHead(r)) {
-		return xaBeWasmSsyncFix(blks, n, preds, bparams, across, slots, alTail(r))
+		return xaBeWasmSsyncFix(blks, n, preds, bparams, across, slots, alTail(r), fnCmp)
 	} else {
 		return alTail(r)
 	}
 }
 
 // Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
-func xaBeWasmSsyncRecord(blks any, i any, n any, preds any, bparams any, across any, slots any, outs any, skip any) any {
+func xaBeWasmSsyncRecord(blks any, i any, n any, preds any, bparams any, across any, slots any, outs any, skip any, fnCmp any) any {
 	if (i >= n) {
 		return skip
 	} else {
@@ -2281,22 +2383,28 @@ func xaBeWasmSsyncRecord(blks any, i any, n any, preds any, bparams any, across 
 					return skip
 				} else {
 					insts := xaAirBlkInsts(xaAirVBlkAt(blks, i))
-					return alTail(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, slots, skip))
+					return alTail(xaBeWasmSsyncInsts(insts, 0, xaAirVNinsts(insts), i, s, across, slots, skip, fnCmp))
 				}
 			}(),
+			fnCmp,
 		)
+	}
+}
+
+// Map across key -> set of the names whose slot already matches their local at that safepoint, with explicit `fn-cmp`.
+func xaBeWasmSsyncSkipMode(blks any, infos any, n any, across any, bparams any, slots any, fnCmp any) any {
+	if (alLen(across) == 0) {
+		return map[any]any{}
+	} else {
+		preds := xaBeWasmSsyncPreds(infos, 0, n, map[any]any{})
+		outs := xaBeWasmSsyncFix(blks, n, preds, bparams, across, slots, map[any]any{}, fnCmp)
+		return xaBeWasmSsyncRecord(blks, 0, n, preds, bparams, across, slots, outs, map[any]any{}, fnCmp)
 	}
 }
 
 // Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
 func xaBeWasmSsyncSkip(blks any, infos any, n any, across any, bparams any, slots any) any {
-	if (alLen(across) == 0) {
-		return map[any]any{}
-	} else {
-		preds := xaBeWasmSsyncPreds(infos, 0, n, map[any]any{})
-		outs := xaBeWasmSsyncFix(blks, n, preds, bparams, across, slots, map[any]any{})
-		return xaBeWasmSsyncRecord(blks, 0, n, preds, bparams, across, slots, outs, map[any]any{})
-	}
+	return xaBeWasmSsyncSkipMode(blks, infos, n, across, bparams, slots, nil)
 }
 
 // Arithmetic, memory, and non-allocating string-print helpers the lowering calls.
@@ -2433,7 +2541,6 @@ func xaBeWasmRtHelperRoutines() any {
 						},
 					},
 					[]any{alSym("i"), alSym("i64"), 8},
-					[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
 				},
 				[]any{
 					alSym("while"),
@@ -2461,33 +2568,10 @@ func xaBeWasmRtHelperRoutines() any {
 							alSym("or"),
 							[]any{
 								alSym("u>="),
-								[]any{
-									alSym("-"),
-									alSym("p"),
-									[]any{
-										alSym("load"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 16}},
-										0,
-									},
-								},
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 32}},
-									0,
-								},
+								[]any{alSym("-"), alSym("p"), []any{alSym("tc-load"), alSym("nursery-start")}},
+								[]any{alSym("tc-load"), alSym("nursery-size")},
 							},
-							[]any{
-								alSym("!="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 65496}},
-									0,
-								},
-								0,
-							},
+							[]any{alSym("!="), []any{alSym("tc-load"), alSym("arena-depth")}, 0},
 						},
 						[]any{
 							alSym("progn"),
@@ -2652,7 +2736,7 @@ func xaBeWasmCompactSpecs() any {
 func xaBeWasmStubSpecs() any {
 	return xaAppendFast(
 		xaBeWasmCompactSpecs(),
-		xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 "),
+		xaBeWasmParseStubsStr("rt_gc_entry:-:- rt_call_clo:v6p:v rt_call_clo_vec:vv:v rt_sha256_blocks_shani:666:- rt_crc32c_hw:666:6 rt_wasm_memory_size:-:6 rt_wasm_memory_grow:6:6 rt_wasm_host_write:666:6 rt_wasm_host_read:666:6 rt_wasm_host_exit:6:- rt_wasm_clock_ns:6:6 rt_wasm_wall_ns:-:6 rt_sb_longjmp:6:- rt_jit_invoke_tramp:6666666:v rt_clone_thread:6666:6 rt_lib_run_init_on_tc:6:6 rt_wasm_oob_trap:-:- rt_wasm_stack_trap:-:- rt_wasm_reset_state:-:- rt_wasm_restore_state:666666:- rt_wasm_host_return:-:- __wasm_host_enter_nest:-:- rt_wasm_sync_memlim:-:- rt_wasm_leaf_cold:3:- rt_wasm_shadow_avail:-:6 "),
 	)
 }
 
@@ -2820,13 +2904,17 @@ func xaBeWasmWasiFdIo(scr any, wasiFn any, mc any, pre any) any {
 	}
 }
 
-// Refresh the checked-access memory limit global and its per-width limits from the current page count (top of
-// stack: i64 pages).
-func xaBeWasmSyncMemlim(acc any) any {
-	return xaBeWasmSyncLims(
+// Refresh the checked-access memory limit global, per-width limits, and cached page count from the current page count (top of stack: i64 pages).
+func xaBeWasmSyncMemlim(mc any, acc any) any {
+	a0 := xaBeWasmSyncLims(
 		[]any{1, 2, 4, 8, 16},
 		xaBeWasmAsm(acc, i64(16), op(134), i64(4096), op(125), gset(xaBeWasmGMemlim())),
 	)
+	if alTruthy(xaBeWasmHasImpP(mc)) {
+		return xaBeWasmAsm(a0, msize(), gset(xaBeWasmGPages(mc)))
+	} else {
+		return a0
+	}
 }
 
 // Set each per-width limit global of widths nbs to $memlim4k - nb.
@@ -2879,7 +2967,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 		("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([]any{nil, xaObjWasmUnreachable(nil)}),
 		"rt_crc32c_hw"([]any{nil, xaObjWasmI64Const(0, nil)}),
 		"rt_clone_thread"([]any{nil, xaObjWasmI64Const(-38, nil)}),
-		"rt_wasm_memory_size"([]any{[]any{126}, xaBeWasmAsm(nil, msize(), op(173), ltee(0), xaBeWasmSyncMemlim(), lget(0))}),
+		"rt_wasm_memory_size"([]any{[]any{126}, xaBeWasmAsm(nil, msize(), op(173), ltee(0), xaBeWasmSyncMemlim(mc), lget(0))}),
 		"rt_wasm_memory_grow"(
 			[]any{
 				[]any{127},
@@ -2901,7 +2989,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 					if_(64),
 					msize(),
 					op(173),
-					xaBeWasmSyncMemlim(),
+					xaBeWasmSyncMemlim(mc),
 					end(),
 					lget(1),
 					op(172),
@@ -3013,6 +3101,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 		"rt_wasm_reset_state"([]any{[]any{127, 127}, xaBeWasmResetStateBody(mc)}),
 		"rt_wasm_restore_state"([]any{[]any{127}, xaBeWasmRestoreStateBody(mc)}),
 		"rt_wasm_host_return"([]any{[]any{127, 127}, xaBeWasmHostReturnBody(mc)}),
+		"__wasm_host_enter_nest"([]any{[]any{126}, xaBeWasmHostEnterNestBody(mc)}),
 		"rt_wasm_sync_memlim"(
 			[]any{
 				[]any{126},
@@ -3031,6 +3120,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 					lget(0),
 					gset(xaBeWasmGMemlim()),
 					xaBeWasmSyncLims([]any{1, 2, 4, 8, 16}),
+					xaBeWasmSyncPagesG(mc),
 					end(),
 				),
 			},
@@ -3428,9 +3518,9 @@ func xaBeWasmUnwindFfiTo(tgt any, mc any, acc any) any {
 	}
 }
 
-// Store the i64 pushed by the reversed fragment tgt as the c-str scratch arena top (TC[70080]); no-op in MCU mode.
+// Store the i64 pushed by the reversed fragment tgt as the c-str scratch arena top (TC[70080]); no-op in compact-TC mode.
 func xaBeWasmSetCstrTop(tgt any, mc any, acc any) any {
-	if alTruthy(alGet(mc, "mcu-nogc")) {
+	if alTruthy(xaBeWasmCompactMemP(mc)) {
 		return acc
 	} else {
 		__th_1 := acc
@@ -3582,14 +3672,85 @@ func xaBeWasmRestoreImpRec(mc any, acc any) any {
 	)
 }
 
-// Body of rt_wasm_host_return: pop the host import record at $imp_rec once the import returned, restoring the caller's
-// $ssp, $fp and in-wasm flag and unwinding arena or FFI state a nested export left behind if the host caught its trap
-// (the import result stays on the caller's operand stack). $fp is back on the caller's live frame before the unwind
-// routines run (a collection they trigger walks that chain), and the record stays reserved until its fields are read.
-func xaBeWasmHostReturnBody(mc any) any {
+// Update the cached page-count global `$g_pages` when host imports are present.
+func xaBeWasmSyncPagesG(mc any, acc any) any {
+	if alTruthy(xaBeWasmHasImpP(mc)) {
+		return xaBeWasmAsm(acc, msize(), gset(xaBeWasmGPages(mc)))
+	} else {
+		return acc
+	}
+}
+
+// Body of `__wasm_host_enter_nest`: push a 48-byte shadow-stack host import record for reentrant depth >= 2 calls.
+func xaBeWasmHostEnterNestBody(mc any) any {
+	cm := xaBeWasmCompactMemP(mc)
+	stFn := func() any { if (xaBeWasmFnInfo("rt_sb_stack_err", mc) == nil) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }()
+	adFr := func() any { if alTruthy(cm) { return xaObjWasmI64Const(0, nil) }; return xaBeWasmAsm(nil, i32(xaBeWasmTcArenaDepth()), mem(41, 3, 0)) }()
+	fcFr := func() any { if alTruthy(cm) { return xaObjWasmI64Const(0, nil) }; return xaBeWasmAsm(nil, i32(xaBeWasmTcFfiTop()), mem(41, 3, 0)) }()
+	csFr := func() any { if alTruthy(cm) { return xaObjWasmI64Const(0, nil) }; return xaBeWasmAsm(nil, i32(xaBeWasmTcCstrTop()), mem(41, 3, 0)) }()
 	return xaBeWasmAsm(
 		nil,
-		callFn("rt_wasm_sync_memlim", mc),
+		gget(xaBeWasmGSsp()),
+		i64(xaBeWasmHostRecSize()),
+		op(125),
+		ltee(0),
+		i64(xaBeWasmShadowSoftMc(mc)),
+		op(83),
+		trapIf(stFn, mc),
+		lget(0),
+		gset(xaBeWasmGSsp()),
+		lget(0),
+		op(167),
+		gget(xaBeWasmGImpRec()),
+		mem(55, 3, 0),
+		lget(0),
+		op(167),
+		gget(xaBeWasmGFp()),
+		mem(55, 3, 8),
+		lget(0),
+		op(167),
+		xaBeWasmAccAppend(adFr),
+		mem(55, 3, 16),
+		lget(0),
+		op(167),
+		xaBeWasmAccAppend(fcFr),
+		mem(55, 3, 24),
+		lget(0),
+		op(167),
+		xaBeWasmAccAppend(csFr),
+		mem(55, 3, 32),
+		lget(0),
+		op(167),
+		gget(xaBeWasmGAct()),
+		op(173),
+		mem(55, 3, 40),
+		lget(0),
+		gset(xaBeWasmGImpRec()),
+		i32(0),
+		gset(xaBeWasmGAct()),
+	)
+}
+
+// Restore caller state from the 1-deep global host-import fast-path bank (`$imp_rec == -1`).
+func xaBeWasmRestoreFastImpRec(mc any, acc any) any {
+	return xaBeWasmAsm(
+		acc,
+		gget(xaBeWasmGFastSsp(mc)),
+		gset(xaBeWasmGSsp()),
+		gget(xaBeWasmGFastFp(mc)),
+		gset(xaBeWasmGFp()),
+		xaBeWasmSyncTsbFromFp(1),
+		xaBeWasmUnwindArenaTo(xaObjWasmGlobalGet(xaBeWasmGFastAd(mc), nil), mc),
+		xaBeWasmUnwindFfiTo(xaObjWasmGlobalGet(xaBeWasmGFastFc(mc), nil), mc),
+		xaBeWasmSetCstrTop(xaObjWasmGlobalGet(xaBeWasmGFastCs(mc), nil), mc),
+	)
+}
+
+// Body of rt_wasm_host_return: pop the suspended host import state (fast-path `$imp_rec == -1` or memory record),
+// resyncing memory limits and unwinding arena or FFI state left behind by any trapped nested export.
+func xaBeWasmHostReturnBody(mc any) any {
+	memPop := xaBeWasmAsm(
+		nil,
 		xaBeWasmRestoreImpRec(mc),
 		lget(0),
 		mem(41, 3, 40),
@@ -3604,6 +3765,26 @@ func xaBeWasmHostReturnBody(mc any) any {
 		op(124),
 		gset(xaBeWasmGSsp()),
 	)
+	if alTruthy(xaBeWasmHasImpP(mc)) {
+		return xaBeWasmAsm(
+			nil,
+			callFn("rt_wasm_sync_memlim", mc),
+			gget(xaBeWasmGImpRec()),
+			i64(-1),
+			op(81),
+			if_(64),
+			xaBeWasmRestoreFastImpRec(mc),
+			i32(1),
+			gset(xaBeWasmGAct()),
+			i64(0),
+			gset(xaBeWasmGImpRec()),
+			else_(),
+			xaBeWasmAccAppend(memPop),
+			end(),
+		)
+	} else {
+		return xaBeWasmAsm(nil, callFn("rt_wasm_sync_memlim", mc), xaBeWasmAccAppend(memPop))
+	}
 }
 
 // Poison any busy R1 library handles (TC+73704 != 0) when the module links rt_ffi_handle_poison_busy.
@@ -3625,9 +3806,26 @@ func xaBeWasmPoisonBusyHandles(mc any, acc any) any {
 
 // Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
 // previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
-// import record, whose caller may still be live. Poisons any busy R1 handles and clears the flag.
+// import record (`-1` fast bank or shadow-stack record), whose caller may still be live. Poisons busy handles and clears `$act`.
 func xaBeWasmResetStateBody(mc any) any {
 	zero := xaObjWasmI64Const(0, nil)
+	impRoll := func() any {
+		if alTruthy(xaBeWasmHasImpP(mc)) {
+			return xaBeWasmAsm(
+				nil,
+				gget(xaBeWasmGImpRec()),
+				i64(-1),
+				op(81),
+				if_(64),
+				xaBeWasmRestoreFastImpRec(mc),
+				else_(),
+				xaBeWasmRestoreImpRec(mc),
+				end(),
+			)
+		} else {
+			return xaBeWasmRestoreImpRec(mc, nil)
+		}
+	}()
 	return xaBeWasmAsm(
 		nil,
 		gget(xaBeWasmGImpRec()),
@@ -3644,7 +3842,7 @@ func xaBeWasmResetStateBody(mc any) any {
 		xaBeWasmUnwindFfiTo(zero, mc),
 		xaBeWasmSetCstrTop(zero, mc),
 		else_(),
-		xaBeWasmRestoreImpRec(mc),
+		xaBeWasmAccAppend(impRoll),
 		end(),
 		xaBeWasmPoisonBusyHandles(mc),
 		i32(0),
@@ -3817,7 +4015,12 @@ func xaBeWasmRtFfiRoutines() any {
 					[]any{
 						alSym("end"),
 						alSym("i64"),
-						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("extent")}, 8},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("extent"), 0},
+							0,
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("extent")}, 8},
+						},
 					},
 					[]any{alSym("mm"), alSym("i64"), []any{alSym("sym-addr"), "rt_wasm_mm_brk"}},
 					[]any{
@@ -4360,7 +4563,7 @@ func xaBeWasmGenRtInit(mc any) any {
 		i64(tc),
 		mem(55, 3, 0),
 		i32((tc + 504)),
-		i64(func() any { if alTruthy(alGet(mc, "mcu-nogc")) { return 12288 }; return 266240 }()),
+		i64(func() any { if alTruthy(xaBeWasmCompactMemP(mc)) { return 12288 }; return 266240 }()),
 		mem(55, 3, 0),
 		xaBeWasmInitSyncMemlim(mc),
 		xaBeWasmAddr32("rt_wasm_mm_brk", 0),
@@ -4427,9 +4630,23 @@ func xaBeWasmInitCatch(mc any, acc any) any {
 // in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
 // shadow stack, arenas and FFI buffers first; then mark wasm code as running.
 func xaBeWasmEnter(mc any, acc any) any {
+	sync := func() any {
+		if alTruthy(xaBeWasmHasImpP(mc)) {
+			return xaBeWasmAsm(
+				acc,
+				msize(),
+				gget(xaBeWasmGPages(mc)),
+				op(71),
+				if_(64),
+				callFn("rt_wasm_sync_memlim", mc),
+				end(),
+			)
+		} else {
+			return xaBeWasmAsm(acc, callFn("rt_wasm_sync_memlim", mc))
+		}
+	}()
 	return xaBeWasmAsm(
-		acc,
-		callFn("rt_wasm_sync_memlim", mc),
+		sync,
 		gget(xaBeWasmGAct()),
 		if_(64),
 		callFn("rt_wasm_reset_state", mc),
@@ -4640,19 +4857,52 @@ func xaBeWasmGenExport(d any, mc any) any {
 				return xaBeWasmConv(xaBeWasmInfoRvt(info), 126, xaBeWasmCallLegacy(info, a))
 			}
 		}()
+		initFr := func() any {
+			if alTruthy(xaBeWasmO(mc, "o2")) {
+				return xaBeWasmAsm(
+					nil,
+					gget(xaBeWasmGInited()),
+					i32(2),
+					op(71),
+					if_(64),
+					gget(xaBeWasmGInited()),
+					i32(2),
+					op(72),
+					if_(64),
+					callFn("__wasm_rt_init", mc),
+					end(),
+					i32((xaBeWasmScratch(mc) + 24)),
+					i32(0),
+					mem(54, 2, 0),
+					i32(xaBeWasmLasterr(mc)),
+					i32(0),
+					mem(58, 0, 0),
+					i32(2),
+					gset(xaBeWasmGInited()),
+					i64(0),
+					gset(xaBeWasmGLeafErr()),
+					end(),
+				)
+			} else {
+				return xaBeWasmAsm(
+					nil,
+					callFn("__wasm_rt_init", mc),
+					i32((xaBeWasmScratch(mc) + 24)),
+					i32(0),
+					mem(54, 2, 0),
+					i32(xaBeWasmLasterr(mc)),
+					i32(0),
+					mem(58, 0, 0),
+					i32(2),
+					gset(xaBeWasmGInited()),
+					i64(0),
+					gset(xaBeWasmGLeafErr()),
+				)
+			}
+		}()
 		body := xaBeWasmAsm(
 			nil,
-			callFn("__wasm_rt_init", mc),
-			i32((xaBeWasmScratch(mc) + 24)),
-			i32(0),
-			mem(54, 2, 0),
-			i32(xaBeWasmLasterr(mc)),
-			i32(0),
-			mem(58, 0, 0),
-			i32(2),
-			gset(xaBeWasmGInited()),
-			i64(0),
-			gset(xaBeWasmGLeafErr()),
+			xaBeWasmAccAppend(initFr),
 			xaBeWasmPro(fx_2, mc),
 			xaBeWasmExpParams(ps, 0, fx_2, mc),
 			xaBeWasmAccAppend(call),
@@ -5514,8 +5764,9 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	bcloFlbls := func() any { if alTruthy(xaBeWasmExpsHasTyP(exps, "c-mut-bytes")) { return alCons("rt_ffi_cmutbytes_to_val", bcloFlbls1) }; return bcloFlbls1 }()
 	caps0 := xaBeWasmAnalyzeCaps(lmod2, dataMap, exps, exts, bcloFlbls)
 	rtChk := xaBeWasmBuildRtChecked(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0, libP)
-	rtBuilt := alHead(rtChk)
-	mcuOk := alTail(rtChk)
+	rtBuilt := nth(0, rtChk)
+	mcuOk := nth(1, rtChk)
+	ctcOk := nth(2, rtChk)
 	rfns := nth(0, rtBuilt)
 	ownFns := nth(1, rtBuilt)
 	rtDm := nth(2, rtBuilt)
@@ -5557,12 +5808,13 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 		__th_16 := xaBeWasmMput("flm-any", fnLblMap, __th_15)
 		__th_17 := xaBeWasmMput("wo", nth(8, td), __th_16)
 		__th_18 := xaBeWasmMput("mcu-nogc", mcuOk, __th_17)
-		__th_19 := xaBeWasmMput("wleaf-map", alTail(wlPr), __th_18)
-		__th_20 := xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_19)
+		__th_19 := xaBeWasmMput("compact-tc", ctcOk, __th_18)
+		__th_20 := xaBeWasmMput("wleaf-map", alTail(wlPr), __th_19)
+		__th_21 := xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_20)
 		return xaBeWasmMput(
 			"nursery",
 			func() any { if numberp(nurseryBytes) { return nurseryBytes }; return 4194304 }(),
-			__th_20,
+			__th_21,
 		)
 	}()
 	mc0b := func() any {
@@ -5673,7 +5925,7 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	mc5 := nth(1, fin)
 	impR := xaBeWasmImportTypes(imports, mc5, nil)
 	mc6 := alTail(impR)
-	imagePages := alDiv(mmapBase, 65536)
+	imagePages := alDiv(alWrap((mmapBase + 65535)), 65536)
 	mplan := xaBeWasmMemPlan(imagePages, wasi, imports, mc6)
 	initPages := nth(0, mplan)
 	maxPages := nth(1, mplan)
@@ -5810,10 +6062,21 @@ func xaBeWasmGlobals(memlim any, ffiBase any, ffiLimit any, mc any) any {
 		xaBeWasmG32(0),
 		xaBeWasmG64(0),
 	}
-	if alTruthy(xaBeWasmHasTgP(mc)) {
-		return append(base, []any{xaBeWasmG64(0), xaBeWasmG64(0)})
+	g1 := func() any { if alTruthy(xaBeWasmHasTgP(mc)) { return append(base, []any{xaBeWasmG64(0), xaBeWasmG64(0)}) }; return base }()
+	if alTruthy(xaBeWasmHasImpP(mc)) {
+		return append(
+			g1,
+			[]any{
+				xaBeWasmG32(alDiv((memlim + 4096), 65536)),
+				xaBeWasmG64(0),
+				xaBeWasmG64(0),
+				xaBeWasmG64(0),
+				xaBeWasmG64(0),
+				xaBeWasmG64(0),
+			},
+		)
 	} else {
-		return base
+		return g1
 	}
 }
 

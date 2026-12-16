@@ -19,7 +19,7 @@ func xaBeWasmEpi(_ fx: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
     } else if fx["ssp-only"] != nil {
         let nat = fx["nat"]
         let f384 = fx["ssp384"]
-        let cmp = xaBeWasmO(mc, "compact")
+        let cmp = fx["fn-compact"]
         let useOut = (cmp != nil || fx["nb"] > 8)
         let e384 = ((useOut != nil && f384 != nil) ? xaBeWasmFnInfo("__wasm_epi_ssp384", mc) : nil)
         let es = ((cmp != nil && e384 == nil) ? xaBeWasmFnInfo("__wasm_epi_ssp", mc) : nil)
@@ -1646,13 +1646,15 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
     let across = xaBeWasmAcrossAll(blks, infos, livein, 0, nb, lvtbl, mc["nogc"], [:])
     let sl = xaBeWasmAssignSlots(mapKeys(across), across, [:], 0)
     let bparams = xaBeWasmBparams(blks, 0, nb, [:])
-    let ssync0 = xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, sl.0)
+    let fnCmp = ((xaBeWasmO(mc, "compact")) != nil &&
+        (rtP != nil || (xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")) != nil))
+    let ssync0 = xaBeWasmSsyncSkipMode(blks, infos, nb, across, bparams, sl.0, fnCmp)
     let rskip0 = (hasHnd != nil ? [:] : xaBeWasmRskipPlan(blks, nb, across, ssync0))
     let ilb = (scfg == nil ? nil : nth(4, scfg))
-    let srm = xaBeWasmSlotResMapOpt(sl.0, across, rskip0, uses, blks, ilb, xaBeWasmO(mc, "compact"))
+    let srm = xaBeWasmSlotResMapOpt(sl.0, across, rskip0, uses, blks, ilb, fnCmp)
     let vpair = xaBeWasmVpairPlan(blks, nb, nth(1, al), valtbl, uses, srm, sl.0)
     let mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, xaBeWasmMcNogrow(mc), valtbl, vpair.0)
-    let useTlim8 = (!((xaBeWasmO(mc, "compact")) != nil) && !(rtP != nil) && ilb != nil && Int64(ilb.count) > 0)
+    let useTlim8 = (!(fnCmp != nil) && !(rtP != nil) && ilb != nil && Int64(ilb.count) > 0)
     let k = sl.1
     let fnNm = xaAirFnName(fn)
     let rets = xaAirFnRets(fn)
@@ -1758,67 +1760,68 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
     let __th_10 = xaBeWasmMput("scfg", scfg, __th_9)
     let __th_11 = xaBeWasmMput("in-loop-blks", ilb, __th_10)
     let __th_12 = xaBeWasmMput("use-tlim8", useTlim8, __th_11)
-    let __th_13 = xaBeWasmMput("mchk-skip", mchk.0, __th_12)
-    let __th_14 = xaBeWasmMput("mchk-span", mchk.1, __th_13)
-    let __th_15 = xaBeWasmMput("lvtbl", lvtbl, __th_14)
-    let __th_16 = xaBeWasmMput("loc", nth(0, al), __th_15)
-    let __th_17 = xaBeWasmMput("lvt", nth(1, al), __th_16)
-    let __th_18 = xaBeWasmMput("ltypes", xaObjWasmBs(temps, nth(3, al)), __th_17)
-    let __th_19 = xaBeWasmMput("ta", next, __th_18)
-    let __th_20 = xaBeWasmMput("tb", next + 1, __th_19)
-    let __th_21 = xaBeWasmMput("tc", next + 2, __th_20)
-    let __th_22 = xaBeWasmMput("tf", next + 3, __th_21)
-    let __th_23 = xaBeWasmMput("tf2", next + 4, __th_22)
-    let __th_24 = xaBeWasmMput("tg", next + 5, __th_23)
-    let __th_25 = xaBeWasmMput("tg2", next + 6, __th_24)
-    let __th_26 = xaBeWasmMput("ti", next + 7, __th_25)
-    let __th_27 = xaBeWasmMput("ti2", next + 8, __th_26)
-    let __th_28 = xaBeWasmMput("tpc", next + 9, __th_27)
-    let __th_29 = xaBeWasmMput("tsb", next + 10, __th_28)
-    let __th_30 = xaBeWasmMput("tlow", next + 11, __th_29)
-    let __th_31 = xaBeWasmMput("tprev", next + 12, __th_30)
-    let __th_32 = xaBeWasmMput("tlim8", next + 13, __th_31)
-    let __th_33 = xaBeWasmMput("tb32a", next + 14, __th_32)
-    let __th_34 = xaBeWasmMput("tb32b", next + 15, __th_33)
-    let __th_35 = xaBeWasmMput("tiv32", next + 16, __th_34)
-    let __th_36 = xaBeWasmMput("tv0", (hasV128 != nil ? next + 17 : nil), __th_35)
-    let __th_37 = xaBeWasmMput("tv1", (hasV128 != nil ? next + 18 : nil), __th_36)
-    let __th_38 = xaBeWasmMput("tv2", (hasV128 != nil ? next + 19 : nil), __th_37)
-    let __th_39 = xaBeWasmMput("tv3", (hasV128 != nil ? next + 20 : nil), __th_38)
-    let __th_40 = xaBeWasmMput("slots", sl.0, __th_39)
-    let __th_41 = xaBeWasmMput("slot-res", srm1, __th_40)
-    let __th_42 = xaBeWasmMput("K", k, __th_41)
-    let __th_43 = xaBeWasmMput("S", s, __th_42)
-    let __th_44 = xaBeWasmMput("N", k + s, __th_43)
-    let __th_45 = xaBeWasmMput("R", xaBeWasmAlign(r, 16) + nat, __th_44)
-    let __th_46 = xaBeWasmMput("nat", nat, __th_45)
-    let __th_47 = xaBeWasmMput("rb-alloca", xaBeWasmAlign(r, 16), __th_46)
-    let __th_48 = xaBeWasmMput("alloca", nth(2, scan), __th_47)
-    let __th_49 = xaBeWasmMput("framed", framed, __th_48)
-    let __th_50 = xaBeWasmMput("ssp-only", sspOnly, __th_49)
-    let __th_51 = xaBeWasmMput("ssp384", ssp384, __th_50)
-    let __th_52 = xaBeWasmMput("mvn-obs", mvnObs, __th_51)
-    let __th_53 = xaBeWasmMput("cold-wrap", coldWrap, __th_52)
-    let __th_54 = xaBeWasmMput("has-hnd", hasHnd, __th_53)
-    let __th_55 = xaBeWasmMput("noguard", ng, __th_54)
-    let __th_56 = xaBeWasmMput("sv-nomv", xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv"), __th_55)
-    let __th_57 = xaBeWasmMput("across", across, __th_56)
-    let __th_58 = xaBeWasmMput("ssync", (coldWrap != nil ? [:] : ssync0), __th_57)
-    let __th_59 = xaBeWasmMput("rskip", (coldWrap != nil ? [:] : rskip0), __th_58)
-    let __th_60 = xaBeWasmMput("bidx", nth(1, cfg), __th_59)
-    let __th_61 = xaBeWasmMput("bparams", bparams, __th_60)
-    let __th_62 = xaBeWasmMput("nb", nb, __th_61)
-    let __th_63 = xaBeWasmMput("back", Int64(back.count) > 0, __th_62)
-    let __th_64 = xaBeWasmMput("dispatch", dispatch.0, __th_63)
-    let __th_65 = xaBeWasmMput("dispatch-depths", dispatch.1, __th_64)
-    let __th_66 = xaBeWasmMput("label-levels", levels, __th_65)
-    let __th_67 = xaBeWasmMput("nlabels", Int64(layout.0.count), __th_66)
-    let __th_68 = xaBeWasmMput("res", fnRes, __th_67)
-    let __th_69 = xaBeWasmMput("rets", rets, __th_68)
-    let __th_70 = xaBeWasmMput("dm", dm, __th_69)
-    let __th_71 = xaBeWasmMput("flm", flm, __th_70)
-    let __th_72 = xaBeWasmMput("rt-p", rtP, __th_71)
-    let __th_73 = xaBeWasmMput(
+    let __th_13 = xaBeWasmMput("fn-compact", fnCmp, __th_12)
+    let __th_14 = xaBeWasmMput("mchk-skip", mchk.0, __th_13)
+    let __th_15 = xaBeWasmMput("mchk-span", mchk.1, __th_14)
+    let __th_16 = xaBeWasmMput("lvtbl", lvtbl, __th_15)
+    let __th_17 = xaBeWasmMput("loc", nth(0, al), __th_16)
+    let __th_18 = xaBeWasmMput("lvt", nth(1, al), __th_17)
+    let __th_19 = xaBeWasmMput("ltypes", xaObjWasmBs(temps, nth(3, al)), __th_18)
+    let __th_20 = xaBeWasmMput("ta", next, __th_19)
+    let __th_21 = xaBeWasmMput("tb", next + 1, __th_20)
+    let __th_22 = xaBeWasmMput("tc", next + 2, __th_21)
+    let __th_23 = xaBeWasmMput("tf", next + 3, __th_22)
+    let __th_24 = xaBeWasmMput("tf2", next + 4, __th_23)
+    let __th_25 = xaBeWasmMput("tg", next + 5, __th_24)
+    let __th_26 = xaBeWasmMput("tg2", next + 6, __th_25)
+    let __th_27 = xaBeWasmMput("ti", next + 7, __th_26)
+    let __th_28 = xaBeWasmMput("ti2", next + 8, __th_27)
+    let __th_29 = xaBeWasmMput("tpc", next + 9, __th_28)
+    let __th_30 = xaBeWasmMput("tsb", next + 10, __th_29)
+    let __th_31 = xaBeWasmMput("tlow", next + 11, __th_30)
+    let __th_32 = xaBeWasmMput("tprev", next + 12, __th_31)
+    let __th_33 = xaBeWasmMput("tlim8", next + 13, __th_32)
+    let __th_34 = xaBeWasmMput("tb32a", next + 14, __th_33)
+    let __th_35 = xaBeWasmMput("tb32b", next + 15, __th_34)
+    let __th_36 = xaBeWasmMput("tiv32", next + 16, __th_35)
+    let __th_37 = xaBeWasmMput("tv0", (hasV128 != nil ? next + 17 : nil), __th_36)
+    let __th_38 = xaBeWasmMput("tv1", (hasV128 != nil ? next + 18 : nil), __th_37)
+    let __th_39 = xaBeWasmMput("tv2", (hasV128 != nil ? next + 19 : nil), __th_38)
+    let __th_40 = xaBeWasmMput("tv3", (hasV128 != nil ? next + 20 : nil), __th_39)
+    let __th_41 = xaBeWasmMput("slots", sl.0, __th_40)
+    let __th_42 = xaBeWasmMput("slot-res", srm1, __th_41)
+    let __th_43 = xaBeWasmMput("K", k, __th_42)
+    let __th_44 = xaBeWasmMput("S", s, __th_43)
+    let __th_45 = xaBeWasmMput("N", k + s, __th_44)
+    let __th_46 = xaBeWasmMput("R", xaBeWasmAlign(r, 16) + nat, __th_45)
+    let __th_47 = xaBeWasmMput("nat", nat, __th_46)
+    let __th_48 = xaBeWasmMput("rb-alloca", xaBeWasmAlign(r, 16), __th_47)
+    let __th_49 = xaBeWasmMput("alloca", nth(2, scan), __th_48)
+    let __th_50 = xaBeWasmMput("framed", framed, __th_49)
+    let __th_51 = xaBeWasmMput("ssp-only", sspOnly, __th_50)
+    let __th_52 = xaBeWasmMput("ssp384", ssp384, __th_51)
+    let __th_53 = xaBeWasmMput("mvn-obs", mvnObs, __th_52)
+    let __th_54 = xaBeWasmMput("cold-wrap", coldWrap, __th_53)
+    let __th_55 = xaBeWasmMput("has-hnd", hasHnd, __th_54)
+    let __th_56 = xaBeWasmMput("noguard", ng, __th_55)
+    let __th_57 = xaBeWasmMput("sv-nomv", xaAirVHasAttrP(xaAirFnAttrs(fn), "sv-nomv"), __th_56)
+    let __th_58 = xaBeWasmMput("across", across, __th_57)
+    let __th_59 = xaBeWasmMput("ssync", (coldWrap != nil ? [:] : ssync0), __th_58)
+    let __th_60 = xaBeWasmMput("rskip", (coldWrap != nil ? [:] : rskip0), __th_59)
+    let __th_61 = xaBeWasmMput("bidx", nth(1, cfg), __th_60)
+    let __th_62 = xaBeWasmMput("bparams", bparams, __th_61)
+    let __th_63 = xaBeWasmMput("nb", nb, __th_62)
+    let __th_64 = xaBeWasmMput("back", Int64(back.count) > 0, __th_63)
+    let __th_65 = xaBeWasmMput("dispatch", dispatch.0, __th_64)
+    let __th_66 = xaBeWasmMput("dispatch-depths", dispatch.1, __th_65)
+    let __th_67 = xaBeWasmMput("label-levels", levels, __th_66)
+    let __th_68 = xaBeWasmMput("nlabels", Int64(layout.0.count), __th_67)
+    let __th_69 = xaBeWasmMput("res", fnRes, __th_68)
+    let __th_70 = xaBeWasmMput("rets", rets, __th_69)
+    let __th_71 = xaBeWasmMput("dm", dm, __th_70)
+    let __th_72 = xaBeWasmMput("flm", flm, __th_71)
+    let __th_73 = xaBeWasmMput("rt-p", rtP, __th_72)
+    let __th_74 = xaBeWasmMput(
         "rslot-m",
         ({
             let ng_2 = xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard")
@@ -1834,7 +1837,7 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
                 return nil
             }
         }()),
-        __th_72
+        __th_73
     )
     return xaBeWasmMput(
         "wslot-m",
@@ -1852,7 +1855,7 @@ func xaBeWasmMkFx(_ fn: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc: Any?) 
                 return nil
             }
         }()),
-        __th_73
+        __th_74
     )
 }
 
@@ -3577,7 +3580,7 @@ func xaBeWasmNatPatchSpec(_ fx: Any?, _ mc: Any?) -> Any? {
     } else if fx["ssp-only"] != nil {
         let pf = nth(0, xaBeWasmFnInfo((ng != nil ? "__wasm_pro_nat_ng" : "__wasm_pro_nat"), mc))
         let ef = ({
-            if (xaBeWasmO(mc, "compact")) != nil {
+            if fx["fn-compact"] != nil {
                 let ei = xaBeWasmFnInfo("__wasm_epi_ssp", mc)
                 if ei == nil {
                     return nil
@@ -4271,6 +4274,7 @@ private func xaBeWasmRskipUncondP(_ ins: Any?) -> Any? {
     let op = String(xaAirInstOp(ins))
     let args = xaAirInstArgs(ins)
     return (!(op == "l.alloc" && pairp(args) && xaBeWasmAllocImmP(args.0) != nil) &&
+        !((xaBeWasmColdSpillCallP(ins, nil)) != nil) &&
         !(op == "h.clo.new" && pairp(args) && args.1 == nil))
 }
 
@@ -4460,7 +4464,15 @@ private func xaBeWasmSlotResOptLoop(_ names: Any?, _ slots: Any?, _ mult: Any?, 
         let inLp = luses[nm] != nil
         let ok = (mult[sl] == 1 &&
             s >= 1 &&
-            (compactP != nil ? (sl < 16 || (3 * u) <= (7 * s)) : ((!(inLp != nil) || u <= 4) && (3 * u) <= (7 * s))))
+            ({
+                if compactP == "o2-cmp" {
+                    return ((!(inLp != nil) || u <= 4) && (sl < 16 || (3 * u) <= (7 * s)))
+                } else if compactP != nil {
+                    return (sl < 16 || (3 * u) <= (7 * s))
+                } else {
+                    return ((!(inLp != nil) || u <= 4) && (3 * u) <= (7 * s))
+                }
+            }()) != nil)
         return xaBeWasmSlotResOptLoop(
             names.1,
             slots,

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 99 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 115 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_r5_media_leaf_rec/1, xa_be_wasm_fn_has_f64_loadx_p/3, xa_be_wasm_f64x2_match_dist/6, xa_be_wasm_emit_f64x2_dist_preloop/4, xa_be_wasm_fill64_rec/1, xa_be_wasm_bulk_rt_overrides/0, xa_be_wasm_r5_png_overrides/0, xa_be_wasm_relocal_freq/3, xa_be_wasm_hoist_blk_suf/1, xa_be_wasm_rslot2_body/2, xa_be_wasm_rslot3_body/3, xa_be_wasm_wslot2_body/2, xa_be_wasm_wslot3_body/3, xa_be_wasm_stub_peep_map_ext/2, xa_be_wasm_peep_rslot_pair/3, xa_be_wasm_peep_wslot_pair/3, xa_be_wasm_peep_wrap_ext/2, xa_be_wasm_pcp_eqz/3, xa_be_wasm_pcp_sink2/6, xa_be_wasm_br_prefer_inv_p/2, xa_be_wasm_emit_br_select/7, xa_be_wasm_scfg_inlif2_try/7, xa_be_wasm_scfg_emit_inlif2/6]).
+-export([xa_be_wasm_r5_media_leaf_rec/1, xa_be_wasm_fn_has_f64_loadx_p/3, xa_be_wasm_f64x2_match_dist/6, xa_be_wasm_emit_f64x2_dist_preloop/4, xa_be_wasm_fill64_rec/1, xa_be_wasm_bulk_rt_overrides/0, xa_be_wasm_r5_png_overrides/0, xa_be_wasm_relocal_freq/3, xa_be_wasm_hoist_blk_suf/1, xa_be_wasm_rslot2_body/2, xa_be_wasm_rslot3_body/3, xa_be_wasm_wslot2_body/2, xa_be_wasm_wslot3_body/3, xa_be_wasm_stub_peep_map_ext/2, xa_be_wasm_peep_rslot_pair/3, xa_be_wasm_peep_wslot_pair/3, xa_be_wasm_peep_wrap_ext/2, xa_be_wasm_pcp_eqz/3, xa_be_wasm_pcp_sink2/6, xa_be_wasm_br_prefer_inv_p/2, xa_be_wasm_emit_br_select/7, xa_be_wasm_scfg_inlif2_try/7, xa_be_wasm_scfg_emit_inlif2/6, xa_be_wasm_emit_ffi_inline/8, xa_be_wasm_fuse_f64v_set_mod/1, xa_be_wasm_emit_tvec_inline/8]).
 
 %% Emit a 0xFD-prefixed SIMD128 memory instruction with (align, offset) memarg.
 % local
@@ -5162,6 +5162,1133 @@ xa_be_wasm_scfg_emit_inlif2(Blks, Bi, Il, Fx, Mc, Acc) ->
                 al_car(Rb0)
             ),
             al_cons(xa_obj_wasm_end(al_car(Rb1)), al_cdr(Rb1))
+    end.
+
+%% Inline fast path for non-allocating `rt_ffi_val_to_{i64,u64,i32,u32,bool,f64}` calls (falls back to exact runtime routine on slow/error paths).
+% local
+xa_be_wasm_emit_ffi_unbox(Nm, Vop, Dn, Fidx, Fx, Mc, Acc) ->
+    Ta = maps:get("ta", Fx, nil),
+    Tb = maps:get("tb", Fx, nil),
+    case (Nm =:= "rt_ffi_val_to_bool") of
+        true -> R = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+        al_cons(xa_be_wasm_set(Dn, 126, Fx, xa_be_wasm_asm(al_car(R), i64(7), op(82), op(173))), al_cdr(R));
+        false -> case (Nm =:= "rt_ffi_val_to_i64") of
+            true -> R_1 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+            al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R_1),
+        ltee(Ta),
+        i64(7),
+        op(131),
+        op(80),
+        nil,
+        lget(Ta),
+        i64(3),
+        op(135),
+        else_(),
+        lget(Ta),
+        call(Fidx),
+        end_()
+    )
+), al_cdr(R_1));
+            false -> case (Nm =:= "rt_ffi_val_to_u64") of
+                true -> R_2 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+                al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R_2),
+        ltee(Ta),
+        i64(7),
+        op(131),
+        op(80),
+        lget(Ta),
+        i64(0),
+        op(89),
+        op(113),
+        nil,
+        lget(Ta),
+        i64(3),
+        op(135),
+        else_(),
+        lget(Ta),
+        call(Fidx),
+        end_()
+    )
+), al_cdr(R_2));
+                false -> case (Nm =:= "rt_ffi_val_to_i32") of
+                    true -> R_3 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+                    al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R_3),
+        ltee(Ta),
+        i64(7),
+        op(131),
+        op(80),
+        lget(Ta),
+        i64(3),
+        op(135),
+        ltee(Tb),
+        i64(2147483648),
+        op(124),
+        i64(4294967295),
+        op(88),
+        op(113),
+        nil,
+        lget(Tb),
+        else_(),
+        lget(Ta),
+        call(Fidx),
+        end_()
+    )
+), al_cdr(R_3));
+                    false -> case (Nm =:= "rt_ffi_val_to_u32") of
+                        true -> R_4 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+                        al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R_4),
+        ltee(Ta),
+        i64(7),
+        op(131),
+        op(80),
+        lget(Ta),
+        i64(3),
+        op(135),
+        ltee(Tb),
+        i64(4294967295),
+        op(88),
+        op(113),
+        nil,
+        lget(Tb),
+        else_(),
+        lget(Ta),
+        call(Fidx),
+        end_()
+    )
+), al_cdr(R_4));
+                        false -> case (Nm =:= "rt_ffi_val_to_f64") of
+                            true -> Dm = maps:get("dm", Fx, nil),
+                            Flbl = case (xa_air_v_op_tag(Vop) =:= 'imm-data') of
+                                true -> xa_air_v_op_arg1(Vop);
+                                false -> nil
+                            end,
+                            De = case ((not (Flbl =:= nil orelse Flbl =:= [])) andalso (not (Dm =:= nil orelse Dm =:= []))) of
+                                true -> maps:get(Flbl, Dm, nil);
+                                false -> nil
+                            end,
+                            Fbits = case ((is_list(De) andalso De =/= []) andalso (al_car(De) =:= "f64")) of
+                                true ->
+                                    Pl = al_nth(1, De),
+                                    xa_be_a64_imm_f_bits(
+                                        case is_float(Pl) of
+                                            true -> al_str(Pl);
+                                            false -> al_str(Pl)
+                                        end
+                                    );
+                                false -> nil
+                            end,
+                            case (not (Fbits =:= nil orelse Fbits =:= [])) of
+                                true -> al_cons(xa_be_wasm_set(Dn, 124, Fx, xa_obj_wasm_f64_const_bits(Fbits, Acc)), Mc);
+                                false ->
+                                    R_5 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+                                    al_cons(xa_be_wasm_set(
+    Dn,
+    124,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R_5),
+        ltee(Ta),
+        i64(7),
+        op(131),
+        i64(5),
+        op(81),
+        nil,
+        lget(Ta),
+        i64(4101),
+        op(125),
+        ltee(Tb),
+        gget(xa_be_wasm_g_lim(16)),
+        op(88),
+        nil,
+        lget(Tb),
+        op(167),
+        mem(41, 3, 4096),
+        i64(248),
+        op(131),
+        i64(216),
+        op(81),
+        nil,
+        lget(Tb),
+        op(167),
+        mem(43, 3, 4104),
+        else_(),
+        lget(Ta),
+        call(Fidx),
+        end_(),
+        else_(),
+        lget(Ta),
+        call(Fidx),
+        end_(),
+        else_(),
+        lget(Ta),
+        call(Fidx),
+        end_()
+    )
+), al_cdr(R_5))
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Inline fast path for allocating `rt_ffi_{i64_to_val,u64_to_val,box_f64}` calls with cold-only GC spill/reload.
+% local
+xa_be_wasm_emit_ffi_box(Nm, Vop, Dn, Fidx, Bi, Ii, Fx, Mc, Acc) ->
+    Ta = maps:get("ta", Fx, nil),
+    Tb = maps:get("tb", Fx, nil),
+    Tf = maps:get("tf", Fx, nil),
+    Ti = maps:get("ti", Fx, nil),
+    Xs = xa_be_wasm_across(Bi, Ii, Fx),
+    case (Nm =:= "rt_ffi_i64_to_val") of
+        true -> R = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+        al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R),
+        ltee(Ta),
+        i64(1152921504606846976),
+        op(124),
+        i64(61),
+        op(136),
+        op(80),
+        nil,
+        lget(Ta),
+        i64(3),
+        op(134),
+        else_(),
+        xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx),
+        lget(Ta),
+        call(Fidx),
+        xa_be_wasm_reload_at(Bi, Ii, Xs, Fx),
+        end_()
+    )
+), al_cdr(R));
+        false -> case (Nm =:= "rt_ffi_u64_to_val") of
+            true -> R_1 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+            al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R_1),
+        ltee(Ta),
+        i64(60),
+        op(136),
+        op(80),
+        nil,
+        lget(Ta),
+        i64(3),
+        op(134),
+        else_(),
+        xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx),
+        lget(Ta),
+        call(Fidx),
+        xa_be_wasm_reload_at(Bi, Ii, Xs, Fx),
+        end_()
+    )
+), al_cdr(R_1));
+            false -> case (Nm =:= "rt_ffi_box_f64") of
+                true -> R_2 = xa_be_wasm_op(Vop, 124, nil, Fx, Mc, Acc),
+                al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R_2),
+        lset(Tf),
+        gget(xa_be_wasm_g_hp()),
+        i64(16),
+        op(124),
+        ltee(Ta),
+        gget(xa_be_wasm_g_hp()),
+        op(90),
+        lget(Ta),
+        gget(xa_be_wasm_g_hl()),
+        op(88),
+        op(113),
+        gget(xa_be_wasm_g_gc_stress()),
+        op(69),
+        op(113),
+        nil,
+        gget(xa_be_wasm_g_hp()),
+        ltee(Tb),
+        lget(Ta),
+        gset(xa_be_wasm_g_hp()),
+        op(167),
+        ltee(Ti),
+        i64(4312),
+        mem(55, 3, 0),
+        lget(Ti),
+        lget(Tf),
+        mem(57, 3, 8),
+        lget(Tb),
+        i64(5),
+        op(124),
+        else_(),
+        xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx),
+        lget(Tf),
+        call(Fidx),
+        xa_be_wasm_reload_at(Bi, Ii, Xs, Fx),
+        end_()
+    )
+), al_cdr(R_2));
+                false -> nil
+            end
+        end
+    end.
+
+%% Inline primitive `rt_ffi_*` host-import marshalers in user functions (`nil` when not applicable).
+xa_be_wasm_emit_ffi_inline(Nm, Args, Ds, Bi, Ii, Fx, Mc, Acc) ->
+    case (al_truthy(maps:get("rt-p", Fx, nil)) orelse
+        al_truthy(maps:get("fn-compact", Fx, nil)) orelse
+        (not (xa_list_len(Args) =:= 2)) orelse
+        (Ds =:= nil orelse Ds =:= []) orelse
+        al_pairp(al_cdr(Ds)) orelse
+        (al_truthy(xa_be_wasm_o(Mc, "compact")) andalso (not al_truthy(xa_be_wasm_o(Mc, "o2"))))) of
+        true -> nil;
+        false ->
+            Info = xa_be_wasm_fn_info(Nm, Mc),
+            case (Info =:= nil orelse Info =:= []) of
+                true -> nil;
+                false ->
+                    Vop = al_nth(1, Args),
+                    Dn = xa_air_v_dst_name(al_car(Ds)),
+                    Fidx = al_nth(0, Info),
+                    U = xa_be_wasm_emit_ffi_unbox(Nm, Vop, Dn, Fidx, Fx, Mc, Acc),
+                    case (not (U =:= nil orelse U =:= [])) of
+                        true -> U;
+                        false -> xa_be_wasm_emit_ffi_box(Nm, Vop, Dn, Fidx, Bi, Ii, Fx, Mc, Acc)
+                    end
+            end
+    end.
+
+%% True when instruction `ins` is `(= (p ptr) (l.alloc 16 4312))` (boxed f64 allocation).
+% local
+xa_be_wasm_f64box_alloc_dst(Ins) ->
+    Ds = xa_air_inst_dsts(Ins),
+    As = xa_air_inst_args(Ins),
+    case ((al_str(xa_air_inst_op(Ins)) =:= "l.alloc") andalso
+        (is_list(Ds) andalso Ds =/= []) andalso
+        al_null(al_cdr(Ds)) andalso
+        (xa_list_len(As) =:= 2) andalso
+        (xa_air_v_op_tag(al_nth(0, As)) =:= 'imm-i') andalso
+        (xa_air_v_op_arg1(al_nth(0, As)) =:= 16) andalso
+        (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i') andalso
+        (xa_air_v_op_arg1(al_nth(1, As)) =:= 4312)) of
+        true -> xa_air_v_dst_name(al_car(Ds));
+        false -> nil
+    end.
+
+%% If `ins` is `(l.store (type f64) (var p) 8 x)`, return `x`, else nil.
+% local
+xa_be_wasm_f64box_store_x(Ins, P) ->
+    As = xa_air_inst_args(Ins),
+    case ((al_str(xa_air_inst_op(Ins)) =:= "l.store") andalso
+        (xa_list_len(As) =:= 4) andalso
+        al_pairp(al_nth(0, As)) andalso
+        ((al_car(al_nth(0, As)) =:= type) orelse (al_car(al_nth(0, As)) =:= 'imm-type')) andalso
+        (al_str(al_nth(1, al_nth(0, As))) =:= "f64") andalso
+        (xa_air_v_op_tag(al_nth(1, As)) =:= var) andalso
+        (xa_air_v_op_arg1(al_nth(1, As)) =:= P) andalso
+        (xa_air_v_op_tag(al_nth(2, As)) =:= 'imm-i') andalso
+        (xa_air_v_op_arg1(al_nth(2, As)) =:= 8)) of
+        true -> al_nth(3, As);
+        false -> nil
+    end.
+
+%% If `ins` is `(= (bv val) (l.tag (var p) 5))`, return `bv`, else nil.
+% local
+xa_be_wasm_f64box_tag_dst(Ins, P) ->
+    Ds = xa_air_inst_dsts(Ins),
+    As = xa_air_inst_args(Ins),
+    case ((al_str(xa_air_inst_op(Ins)) =:= "l.tag") andalso
+        (is_list(Ds) andalso Ds =/= []) andalso
+        al_null(al_cdr(Ds)) andalso
+        (xa_list_len(As) =:= 2) andalso
+        (xa_air_v_op_tag(al_nth(0, As)) =:= var) andalso
+        (xa_air_v_op_arg1(al_nth(0, As)) =:= P) andalso
+        (xa_air_v_op_tag(al_nth(1, As)) =:= 'imm-i') andalso
+        (xa_air_v_op_arg1(al_nth(1, As)) =:= 5)) of
+        true -> xa_air_v_dst_name(al_car(Ds));
+        false -> nil
+    end.
+
+%% Fuse single-use boxed-f64 `l.alloc`+`l.store`+`l.tag`+`call.rt rt_fbip_f64_vec_set` into unboxed 3rd-arg `call.rt`.
+% local
+xa_be_wasm_fuse_f64v_insts(Insts, I, N, Uses, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            I0 = xa_air_v_inst_at(Insts, I),
+            P = case (al_wrap((I + 4)) =< N) of
+                true -> xa_be_wasm_f64box_alloc_dst(I0);
+                false -> nil
+            end,
+            X = case ((not (P =:= nil orelse P =:= [])) andalso (maps:get(P, Uses, nil) =:= 2)) of
+                true -> xa_be_wasm_f64box_store_x(xa_air_v_inst_at(Insts, al_wrap((I + 1))), P);
+                false -> nil
+            end,
+            Bv = case (not (X =:= nil orelse X =:= [])) of
+                true -> xa_be_wasm_f64box_tag_dst(xa_air_v_inst_at(Insts, al_wrap((I + 2))), P);
+                false -> nil
+            end,
+            I3 = case ((not (Bv =:= nil orelse Bv =:= [])) andalso (maps:get(Bv, Uses, nil) =:= 1)) of
+                true -> xa_air_v_inst_at(Insts, al_wrap((I + 3)));
+                false -> nil
+            end,
+            A3 = case (I3 =:= nil orelse I3 =:= []) of
+                true -> nil;
+                false -> xa_air_inst_args(I3)
+            end,
+            case ((not (I3 =:= nil orelse I3 =:= [])) andalso
+                (al_str(xa_air_inst_op(I3)) =:= "call.rt") andalso
+                (xa_air_v_callee_name(A3) =:= "rt_fbip_f64_vec_set") andalso
+                (xa_list_len(A3) =:= 4) andalso
+                (xa_air_v_op_tag(al_nth(3, A3)) =:= var) andalso
+                (xa_air_v_op_arg1(al_nth(3, A3)) =:= Bv)) of
+                true ->
+                    xa_be_wasm_fuse_f64v_insts(
+                        Insts,
+                        al_wrap((I + 4)),
+                        N,
+                        Uses,
+                        al_cons(xa_air_mk_inst(
+                            xa_air_inst_dsts(I3),
+                            "call.rt",
+                            [al_nth(0, A3), al_nth(1, A3), al_nth(2, A3), X],
+                            xa_air_inst_facts(I3),
+                            xa_air_inst_src(I3),
+                            xa_air_inst_attrs(I3)
+                        ), Acc)
+                    );
+                false -> xa_be_wasm_fuse_f64v_insts(Insts, al_wrap((I + 1)), N, Uses, al_cons(I0, Acc))
+            end
+    end.
+
+%% Apply `xa-be-wasm-fuse-f64v-insts` across blocks `bi..nb-1` of one function.
+% local
+xa_be_wasm_fuse_f64v_blks(Blks, Bi, Nb, Uses, Acc) ->
+    case (Bi >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Is = xa_air_blk_insts(B),
+            Nis = xa_be_wasm_fuse_f64v_insts(Is, 0, xa_air_v_ninsts(Is), Uses, nil),
+            xa_be_wasm_fuse_f64v_blks(
+                Blks,
+                al_wrap((Bi + 1)),
+                Nb,
+                Uses,
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(B),
+                    xa_air_blk_name(B),
+                    xa_air_blk_params(B),
+                    xa_air_list_to_vec(Nis),
+                    xa_air_blk_term(B),
+                    xa_air_blk_attrs(B)
+                ), Acc)
+            )
+    end.
+
+%% Fuse boxed-f64 `rt_fbip_f64_vec_set` sites across function list `fns`.
+% local
+xa_be_wasm_fuse_f64v_fns(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Fn = al_car(Fns),
+            Blks = xa_air_fn_blocks(Fn),
+            Nb = xa_air_v_nblks(Blks),
+            xa_be_wasm_fuse_f64v_fns(
+                al_cdr(Fns),
+                al_cons(case (Nb =< 0) of
+                    true -> Fn;
+                    false ->
+                        Uses = xa_be_wasm_kconst_uses(Blks, 0, Nb, #{}),
+                        xa_air_mk_fn(
+                            xa_air_fn_name(Fn),
+                            xa_air_fn_params(Fn),
+                            xa_air_fn_rets(Fn),
+                            xa_air_fn_effects(Fn),
+                            xa_air_fn_caps(Fn),
+                            xa_be_wasm_fuse_f64v_blks(Blks, 0, Nb, Uses, nil),
+                            xa_air_fn_valtbl(Fn),
+                            xa_air_fn_valord(Fn),
+                            xa_air_fn_blkidx(Fn),
+                            xa_air_fn_attrs(Fn)
+                        )
+                end, Acc)
+            )
+    end.
+
+%% Eliminate redundant f64 heap boxing on `call.rt rt_fbip_f64_vec_set` across AIR-L module `lmod`.
+xa_be_wasm_fuse_f64v_set_mod(Lmod) ->
+    xa_air_mk_mod(
+        xa_air_mod_name(Lmod),
+        xa_air_mod_data(Lmod),
+        xa_be_wasm_fuse_f64v_fns(xa_air_mod_funcs(Lmod), nil),
+        xa_air_mod_attrs(Lmod)
+    ).
+
+%% True when `bi` is a hot loop block under `-O2` eligible for inline typed-vector / cons fast paths.
+% local
+xa_be_wasm_tvec_hot_p(Bi, Fx, Mc) ->
+    case al_truthy(xa_be_wasm_o(Mc, "o2")) of
+        true ->
+            case (not al_truthy(maps:get("fn-compact", Fx, nil))) of
+                true ->
+                    case (not al_truthy(maps:get("rt-p", Fx, nil))) of
+                        true ->
+                            begin
+                                Ilb = maps:get("in-loop-blks", Fx, nil),
+                                ((not (Ilb =:= nil orelse Ilb =:= [])) andalso (not al_null(maps:get(Bi, Ilb, nil))))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Emit inline bounds/type-checked typed integer vector load (`i32`/`u8`/`i64`), falling back to `fidx` on slow/error paths.
+% local
+xa_be_wasm_emit_tvec_ref(Kind, Vop, Iop, Dn, Fidx, Bi, Ii, Fx, Mc, Acc) ->
+    Ta = maps:get("ta", Fx, nil),
+    Tb = maps:get("tb", Fx, nil),
+    Tc = maps:get("tc", Fx, nil),
+    Ti = maps:get("ti", Fx, nil),
+    Sub = case (Kind =:= i32) of
+        true -> 184;
+        false -> case (Kind =:= u8) of
+            true -> 248;
+            false -> 136
+        end
+    end,
+    Sh = case (Kind =:= i32) of
+        true -> 2;
+        false -> case (Kind =:= u8) of
+            true -> 0;
+            false -> 3
+        end
+    end,
+    W = case (Kind =:= i32) of
+        true -> 4;
+        false -> case (Kind =:= u8) of
+            true -> 1;
+            false -> 8
+        end
+    end,
+    R0 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+    R1 = xa_be_wasm_op(Iop, 126, nil, Fx, al_cdr(R0), xa_obj_wasm_local_set(Ta, al_car(R0))),
+    Xs = case (Kind =:= i64) of
+        true -> xa_be_wasm_across(Bi, Ii, Fx);
+        false -> nil
+    end,
+    ShFr = case (Sh =:= 0) of
+        true -> nil;
+        false -> xa_be_wasm_asm(nil, i64(Sh), op(134))
+    end,
+    LdFr = case (Kind =:= i32) of
+        true -> xa_be_wasm_asm(nil, mem(52, 2, 4096), i64(3), op(134), br(1));
+        false -> case (Kind =:= u8) of
+            true -> xa_be_wasm_asm(nil, mem(49, 0, 4096), i64(3), op(134), br(1));
+            false -> xa_be_wasm_asm(
+                nil,
+                mem(41, 3, 4096),
+                ltee(Tc),
+                i64(1152921504606846976),
+                op(124),
+                i64(61),
+                op(136),
+                i64(0),
+                op(82),
+                xa_obj_wasm_br_if(0),
+                lget(Tc),
+                i64(3),
+                op(134),
+                br(1)
+            )
+        end
+    end,
+    SlowFr = case (Kind =:= i64) of
+        true ->
+            xa_be_wasm_asm(
+                nil,
+                xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx),
+                lget(Ta),
+                lget(Tb),
+                call(Fidx),
+                xa_be_wasm_reload_at(Bi, Ii, Xs, Fx)
+            );
+        false -> xa_be_wasm_asm(nil, lget(Ta), lget(Tb), call(Fidx))
+    end,
+    al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R1),
+        lset(Tb),
+        xa_obj_wasm_block(126),
+        xa_obj_wasm_block(64),
+        lget(Ta),
+        i64(7),
+        op(131),
+        i64(5),
+        op(82),
+        xa_obj_wasm_br_if(0),
+        lget(Tb),
+        i64(7),
+        op(131),
+        op(167),
+        xa_obj_wasm_br_if(0),
+        lget(Ta),
+        i64(4101),
+        op(125),
+        ltee(Tc),
+        gget(xa_be_wasm_g_lim(16)),
+        op(86),
+        xa_obj_wasm_br_if(0),
+        lget(Tc),
+        op(167),
+        ltee(Ti),
+        mem(41, 3, 4096),
+        i64(248),
+        op(131),
+        i64(Sub),
+        op(82),
+        xa_obj_wasm_br_if(0),
+        lget(Tb),
+        i64(3),
+        op(135),
+        ltee(Tc),
+        lget(Ti),
+        mem(41, 3, 4104),
+        op(90),
+        xa_obj_wasm_br_if(0),
+        lget(Ti),
+        op(173),
+        i64(16),
+        op(124),
+        lget(Tc),
+        xa_be_wasm_acc_append(ShFr),
+        op(124),
+        ltee(Tc),
+        gget(xa_be_wasm_g_lim(W)),
+        op(86),
+        xa_obj_wasm_br_if(0),
+        lget(Tc),
+        op(167),
+        xa_be_wasm_acc_append(LdFr),
+        end_(),
+        xa_be_wasm_acc_append(SlowFr),
+        end_()
+    )
+), al_cdr(R1)).
+
+%% Emit inline writable/bounds/range-checked `rt_fbip_{i32,u8,i64}_vec_set` (`uses-arena == nil` only).
+% local
+xa_be_wasm_emit_tvec_set(Kind, Vop, Iop, Xop, Dn, Fidx, Bi, Ii, Fx, Mc, Acc) ->
+    Ta = maps:get("ta", Fx, nil),
+    Tb = maps:get("tb", Fx, nil),
+    Tc = maps:get("tc", Fx, nil),
+    Ti = maps:get("ti", Fx, nil),
+    B0 = xa_be_wasm_tc_base(),
+    Ns = (B0 + al_nth(0, xa_air_tc_slot_info("nursery-start"))),
+    Ne = (B0 + al_nth(0, xa_air_tc_slot_info("nursery-end"))),
+    Os = (B0 + al_nth(0, xa_air_tc_slot_info("old-start"))),
+    Ob = (B0 + al_nth(0, xa_air_tc_slot_info("old-bump"))),
+    Sub = case (Kind =:= i32) of
+        true -> 184;
+        false -> case (Kind =:= u8) of
+            true -> 248;
+            false -> 136
+        end
+    end,
+    Sh = case (Kind =:= i32) of
+        true -> 2;
+        false -> case (Kind =:= u8) of
+            true -> 0;
+            false -> 3
+        end
+    end,
+    W = case (Kind =:= i32) of
+        true -> 4;
+        false -> case (Kind =:= u8) of
+            true -> 1;
+            false -> 8
+        end
+    end,
+    R0 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+    R1 = xa_be_wasm_op(Iop, 126, nil, Fx, al_cdr(R0), xa_obj_wasm_local_set(Ta, al_car(R0))),
+    R2 = xa_be_wasm_op(Xop, 126, nil, Fx, al_cdr(R1), xa_obj_wasm_local_set(Tb, al_car(R1))),
+    Xs = xa_be_wasm_across(Bi, Ii, Fx),
+    RngFr = case (Kind =:= i32) of
+        true -> xa_be_wasm_asm(
+            nil,
+            lget(Tc),
+            i64(3),
+            op(135),
+            i64(2147483648),
+            op(124),
+            i64(4294967295),
+            op(86),
+            xa_obj_wasm_br_if(0)
+        );
+        false -> case (Kind =:= u8) of
+            true -> xa_be_wasm_asm(nil, lget(Tc), i64(3), op(135), i64(255), op(86), xa_obj_wasm_br_if(0));
+            false -> nil
+        end
+    end,
+    Sh64Fr = case (Sh =:= 0) of
+        true -> nil;
+        false -> xa_be_wasm_asm(nil, i64(Sh), op(134))
+    end,
+    Sh32Fr = case (Sh =:= 0) of
+        true -> nil;
+        false -> xa_be_wasm_asm(nil, i32(Sh), op(116))
+    end,
+    StFr = case (Kind =:= i32) of
+        true -> xa_be_wasm_asm(nil, mem(62, 2, 4096));
+        false -> case (Kind =:= u8) of
+            true -> xa_be_wasm_asm(nil, mem(60, 0, 4096));
+            false -> xa_be_wasm_asm(nil, mem(55, 3, 4096))
+        end
+    end,
+    al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R2),
+        lset(Tc),
+        xa_obj_wasm_block(126),
+        xa_obj_wasm_block(64),
+        lget(Ta),
+        i64(7),
+        op(131),
+        i64(5),
+        op(82),
+        xa_obj_wasm_br_if(0),
+        lget(Tb),
+        i64(7),
+        op(131),
+        op(167),
+        xa_obj_wasm_br_if(0),
+        lget(Tc),
+        i64(7),
+        op(131),
+        op(167),
+        xa_obj_wasm_br_if(0),
+        xa_be_wasm_acc_append(RngFr),
+        lget(Ta),
+        i64(4101),
+        op(125),
+        gget(xa_be_wasm_g_lim(16)),
+        op(86),
+        xa_obj_wasm_br_if(0),
+        lget(Ta),
+        i64(4101),
+        op(125),
+        op(167),
+        ltee(Ti),
+        mem(41, 3, 4096),
+        i64(248),
+        op(131),
+        i64(Sub),
+        op(82),
+        xa_obj_wasm_br_if(0),
+        lget(Ta),
+        i64(5),
+        op(125),
+        i32(Ns),
+        mem(41, 3, 0),
+        op(90),
+        lget(Ta),
+        i64(5),
+        op(125),
+        i32(Ne),
+        mem(41, 3, 0),
+        op(84),
+        op(113),
+        lget(Ta),
+        i64(5),
+        op(125),
+        i32(Os),
+        mem(41, 3, 0),
+        op(90),
+        lget(Ta),
+        i64(5),
+        op(125),
+        i32(Ob),
+        mem(41, 3, 0),
+        op(84),
+        op(113),
+        op(114),
+        op(69),
+        xa_obj_wasm_br_if(0),
+        lget(Tb),
+        i64(3),
+        op(135),
+        lget(Ti),
+        mem(41, 3, 4104),
+        op(90),
+        xa_obj_wasm_br_if(0),
+        lget(Ti),
+        op(173),
+        i64(16),
+        op(124),
+        lget(Tb),
+        i64(3),
+        op(135),
+        xa_be_wasm_acc_append(Sh64Fr),
+        op(124),
+        gget(xa_be_wasm_g_lim(W)),
+        op(86),
+        xa_obj_wasm_br_if(0),
+        lget(Ti),
+        i32(16),
+        op(106),
+        lget(Tb),
+        i64(3),
+        op(135),
+        op(167),
+        xa_be_wasm_acc_append(Sh32Fr),
+        op(106),
+        lget(Tc),
+        i64(3),
+        op(135),
+        xa_be_wasm_acc_append(StFr),
+        lget(Ta),
+        br(1),
+        end_(),
+        xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx),
+        lget(Ta),
+        lget(Tb),
+        lget(Tc),
+        call(Fidx),
+        xa_be_wasm_reload_at(Bi, Ii, Xs, Fx),
+        end_()
+    )
+), al_cdr(R2)).
+
+%% Emit inline unboxed `rt_fbip_f64_vec_set(v, idx, x_f64)` with zero heap boxing on the writable fast path.
+% local
+xa_be_wasm_emit_f64v_set_u(Vop, Iop, Xop, Dn, Bi, Ii, Fx, Mc, Acc) ->
+    Ta = maps:get("ta", Fx, nil),
+    Tb = maps:get("tb", Fx, nil),
+    Tc = maps:get("tc", Fx, nil),
+    Ti = maps:get("ti", Fx, nil),
+    Tf = maps:get("tf", Fx, nil),
+    Sinfo = xa_be_wasm_fn_info("rt_wasm_fbip_f64_vec_set_slow", Mc),
+    Sfidx = al_nth(0, Sinfo),
+    Caps = maps:get("caps", Mc, nil),
+    NoAr = ((not (Caps =:= nil orelse Caps =:= [])) andalso al_null(maps:get("uses-arena", Caps, nil))),
+    Xs = xa_be_wasm_across(Bi, Ii, Fx),
+    R0 = xa_be_wasm_op(Vop, 126, nil, Fx, Mc, Acc),
+    R1 = xa_be_wasm_op(Iop, 126, nil, Fx, al_cdr(R0), xa_obj_wasm_local_set(Ta, al_car(R0))),
+    R2 = xa_be_wasm_op(Xop, 124, nil, Fx, al_cdr(R1), xa_obj_wasm_local_set(Tb, al_car(R1))),
+    case (not al_truthy(NoAr)) of
+        true ->
+            al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R2),
+        lset(Tf),
+        xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx),
+        lget(Ta),
+        lget(Tb),
+        lget(Tf),
+        call(Sfidx),
+        xa_be_wasm_reload_at(Bi, Ii, Xs, Fx)
+    )
+), al_cdr(R2));
+        false ->
+            B0 = xa_be_wasm_tc_base(),
+            Ns = (B0 + al_nth(0, xa_air_tc_slot_info("nursery-start"))),
+            Ne = (B0 + al_nth(0, xa_air_tc_slot_info("nursery-end"))),
+            Os = (B0 + al_nth(0, xa_air_tc_slot_info("old-start"))),
+            Ob = (B0 + al_nth(0, xa_air_tc_slot_info("old-bump"))),
+            al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R2),
+        lset(Tf),
+        xa_obj_wasm_block(126),
+        xa_obj_wasm_block(64),
+        lget(Ta),
+        i64(7),
+        op(131),
+        i64(5),
+        op(82),
+        xa_obj_wasm_br_if(0),
+        lget(Tb),
+        i64(7),
+        op(131),
+        op(167),
+        xa_obj_wasm_br_if(0),
+        lget(Ta),
+        i64(4101),
+        op(125),
+        ltee(Tc),
+        gget(xa_be_wasm_g_lim(16)),
+        op(86),
+        xa_obj_wasm_br_if(0),
+        lget(Tc),
+        op(167),
+        ltee(Ti),
+        mem(41, 3, 4096),
+        i64(248),
+        op(131),
+        i64(56),
+        op(82),
+        xa_obj_wasm_br_if(0),
+        lget(Ta),
+        i64(5),
+        op(125),
+        ltee(Tc),
+        i32(Ns),
+        mem(41, 3, 0),
+        op(90),
+        lget(Tc),
+        i32(Ne),
+        mem(41, 3, 0),
+        op(84),
+        op(113),
+        lget(Tc),
+        i32(Os),
+        mem(41, 3, 0),
+        op(90),
+        lget(Tc),
+        i32(Ob),
+        mem(41, 3, 0),
+        op(84),
+        op(113),
+        op(114),
+        op(69),
+        xa_obj_wasm_br_if(0),
+        lget(Tb),
+        i64(3),
+        op(135),
+        ltee(Tc),
+        lget(Ti),
+        mem(41, 3, 4104),
+        op(90),
+        xa_obj_wasm_br_if(0),
+        lget(Ti),
+        op(173),
+        i64(16),
+        op(124),
+        lget(Tc),
+        i64(3),
+        op(134),
+        op(124),
+        ltee(Tc),
+        gget(xa_be_wasm_g_lim(8)),
+        op(86),
+        xa_obj_wasm_br_if(0),
+        lget(Tc),
+        op(167),
+        lget(Tf),
+        mem(57, 3, 4096),
+        lget(Ta),
+        br(1),
+        end_(),
+        xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx),
+        lget(Ta),
+        lget(Tb),
+        lget(Tf),
+        call(Sfidx),
+        xa_be_wasm_reload_at(Bi, Ii, Xs, Fx),
+        end_()
+    )
+), al_cdr(R2))
+    end.
+
+%% Emit inline 24-byte bump-alloc fast path for `rt_b_cons(a, b)` with cold-only GC spill/reload.
+% local
+xa_be_wasm_emit_cons_inline(Aop, Bop, Dn, Fidx, Bi, Ii, Fx, Mc, Acc) ->
+    Ta = maps:get("ta", Fx, nil),
+    Tb = maps:get("tb", Fx, nil),
+    Tc = maps:get("tc", Fx, nil),
+    Ti = maps:get("ti", Fx, nil),
+    Xs = xa_be_wasm_across(Bi, Ii, Fx),
+    R0 = xa_be_wasm_op(Aop, 126, nil, Fx, Mc, Acc),
+    R1 = xa_be_wasm_op(Bop, 126, nil, Fx, al_cdr(R0), xa_obj_wasm_local_set(Ta, al_car(R0))),
+    al_cons(xa_be_wasm_set(
+    Dn,
+    126,
+    Fx,
+    xa_be_wasm_asm(
+        al_car(R1),
+        lset(Tb),
+        gget(xa_be_wasm_g_hp()),
+        i64(24),
+        op(124),
+        ltee(Tc),
+        gget(xa_be_wasm_g_hp()),
+        op(90),
+        lget(Tc),
+        gget(xa_be_wasm_g_hl()),
+        op(88),
+        op(113),
+        gget(xa_be_wasm_g_gc_stress()),
+        op(69),
+        op(113),
+        nil,
+        gget(xa_be_wasm_g_hp()),
+        lget(Tc),
+        gset(xa_be_wasm_g_hp()),
+        ltee(Tc),
+        op(167),
+        ltee(Ti),
+        i64(6152),
+        mem(55, 3, 0),
+        lget(Ti),
+        lget(Ta),
+        mem(55, 3, 8),
+        lget(Ti),
+        lget(Tb),
+        mem(55, 3, 16),
+        lget(Tc),
+        i64(1),
+        op(124),
+        else_(),
+        xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx),
+        lget(Ta),
+        lget(Tb),
+        call(Fidx),
+        xa_be_wasm_reload_at(Bi, Ii, Xs, Fx),
+        end_()
+    )
+), al_cdr(R1)).
+
+%% Inline hot `-O2` typed-vector ref/set and `cons` fast paths in user functions (`nil` when not applicable).
+xa_be_wasm_emit_tvec_inline(Nm, Args, Ds, Bi, Ii, Fx, Mc, Acc) ->
+    case (al_truthy(maps:get("rt-p", Fx, nil)) orelse
+        (Ds =:= nil orelse Ds =:= []) orelse
+        al_pairp(al_cdr(Ds))) of
+        true -> nil;
+        false ->
+            Dn = xa_air_v_dst_name(al_car(Ds)),
+            Nargs = xa_list_len(Args),
+            Caps = maps:get("caps", Mc, nil),
+            NoAr = ((not (Caps =:= nil orelse Caps =:= [])) andalso al_null(maps:get("uses-arena", Caps, nil))),
+            case ((Nm =:= "rt_fbip_f64_vec_set") andalso
+                (Nargs =:= 4) andalso
+                al_truthy(begin
+                    Xop = al_nth(3, Args),
+                    ((xa_air_v_op_tag(Xop) =:= 'imm-f') orelse
+                        ((xa_air_v_op_tag(Xop) =:= var) andalso (xa_be_wasm_lvt(xa_air_v_op_arg1(Xop), Fx) =:= 124)))
+                end)) of
+                true -> xa_be_wasm_emit_f64v_set_u(
+                    al_nth(1, Args),
+                    al_nth(2, Args),
+                    al_nth(3, Args),
+                    Dn,
+                    Bi,
+                    Ii,
+                    Fx,
+                    Mc,
+                    Acc
+                );
+                false -> case (not al_truthy(xa_be_wasm_tvec_hot_p(Bi, Fx, Mc))) of
+                    true -> nil;
+                    false -> Info = xa_be_wasm_fn_info(Nm, Mc),
+                    case (Info =:= nil orelse Info =:= []) of
+                        true -> nil;
+                        false ->
+                            Fidx = al_nth(0, Info),
+                            case ((Nm =:= "rt_b_i32_vec_ref") andalso (Nargs =:= 3)) of
+                                true -> xa_be_wasm_emit_tvec_ref(i32, al_nth(1, Args), al_nth(2, Args), Dn, Fidx, Bi, Ii, Fx, Mc, Acc);
+                                false -> case ((Nm =:= "rt_b_u8_vec_ref") andalso (Nargs =:= 3)) of
+                                    true -> xa_be_wasm_emit_tvec_ref(u8, al_nth(1, Args), al_nth(2, Args), Dn, Fidx, Bi, Ii, Fx, Mc, Acc);
+                                    false -> case ((Nm =:= "rt_b_i64_vec_ref") andalso (Nargs =:= 3)) of
+                                        true -> xa_be_wasm_emit_tvec_ref(i64, al_nth(1, Args), al_nth(2, Args), Dn, Fidx, Bi, Ii, Fx, Mc, Acc);
+                                        false -> case (al_truthy(NoAr) andalso (Nm =:= "rt_fbip_i32_vec_set") andalso (Nargs =:= 4)) of
+                                            true -> xa_be_wasm_emit_tvec_set(
+                                                i32,
+                                                al_nth(1, Args),
+                                                al_nth(2, Args),
+                                                al_nth(3, Args),
+                                                Dn,
+                                                Fidx,
+                                                Bi,
+                                                Ii,
+                                                Fx,
+                                                Mc,
+                                                Acc
+                                            );
+                                            false -> case (al_truthy(NoAr) andalso (Nm =:= "rt_fbip_u8_vec_set") andalso (Nargs =:= 4)) of
+                                                true -> xa_be_wasm_emit_tvec_set(
+                                                    u8,
+                                                    al_nth(1, Args),
+                                                    al_nth(2, Args),
+                                                    al_nth(3, Args),
+                                                    Dn,
+                                                    Fidx,
+                                                    Bi,
+                                                    Ii,
+                                                    Fx,
+                                                    Mc,
+                                                    Acc
+                                                );
+                                                false -> case (al_truthy(NoAr) andalso (Nm =:= "rt_fbip_i64_vec_set") andalso (Nargs =:= 4)) of
+                                                    true -> xa_be_wasm_emit_tvec_set(
+                                                        i64,
+                                                        al_nth(1, Args),
+                                                        al_nth(2, Args),
+                                                        al_nth(3, Args),
+                                                        Dn,
+                                                        Fidx,
+                                                        Bi,
+                                                        Ii,
+                                                        Fx,
+                                                        Mc,
+                                                        Acc
+                                                    );
+                                                    false -> case ((Nm =:= "rt_b_cons") andalso (Nargs =:= 3)) of
+                                                        true -> xa_be_wasm_emit_cons_inline(al_nth(1, Args), al_nth(2, Args), Dn, Fidx, Bi, Ii, Fx, Mc, Acc);
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                    end
+                end
+            end
     end.
 
 %% Alien semantics helpers

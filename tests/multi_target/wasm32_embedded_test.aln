@@ -650,10 +650,10 @@
                      "--file" nsrc "--out-obj" (cat dir "/tc1_gc256.wasm"))))
          (img (reject-num (append cw (list "--wasm-max-pages" "1" "--file" nsrc "--out-obj" (cat dir "/tc1_f.wasm")))
                 "static image ("))
-         (need (reject-num (append cw (list "--wasm-max-pages" (str (fx+ img 1)) "--file" nsrc "--out-obj"
+         (need (reject-num (append cw (list "--wasm-max-pages" (str img) "--file" nsrc "--out-obj"
                                             (cat dir "/tc1_f.wasm")))
                  "needs at least "))
-         (_n (if (and (fx> img 0) (fx> need (fx+ img 1)))
+         (_n (if (and (fx> img 0) (fx> need img))
                (print (cat "[PASS] tc1 startup-heap floor reported (image " (str img) " pages, minimum " (str need) ")"))
                (error (cat "tc1 floor: image " (str img) " pages, minimum " (str need)))))
          (r3 (emb-reject "--wasm-max-pages one page below the reported minimum rejected" "plus the runtime startup heap"

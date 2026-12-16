@@ -1806,7 +1806,11 @@
          (lr (xa-obj-lower-cmod-par cmod0 top-fn))
          (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
          (hmod1 (if (xa-obj-wasm-no-simd-p td) (xa-obj-no-loop-vec-mod hmod0) hmod0))
-         (hmod2 (if (xa-obj-wasm-compact-p td) (xa-obj-add-fn-attr-mod hmod1 "wasm-compact") hmod1))
+         (hmod2 (if (xa-obj-wasm-compact-p td)
+                  (if (eq o2-real t)
+                    (xa-obj-wasm-compact-o2-mod hmod1)
+                    (xa-obj-add-fn-attr-mod hmod1 "wasm-compact"))
+                  hmod1))
          (hmod2b (cond ((xa-tgt-wasm-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-wasm"))
                        ((xa-tgt-a64-p td) (xa-obj-add-fn-attr-mod hmod2 "tgt-a64"))
                        (t hmod2)))
@@ -1827,6 +1831,100 @@
          (cmod0b (xa-cmod-upd cmod0 :data lam-dacc))
          (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod) cmod0b)))
     (list cmod0p lmod top-fn fn-lbl-map data-map exps exts)))
+
+;; True when runtime callee `cn` is a heavy app/collection/string/IO helper (keeps caller under `"wasm-compact"`).
+(def- xa-obj-wc-app-call-p (cn)
+  (and (stringp cn)
+       (or (string-eq-at cn 0 "rt_b_map_") (string-eq-at cn 0 "rt_b_str")
+           (string-eq-at cn 0 "rt_b_format") (string-eq-at cn 0 "rt_b_parse_")
+           (string-eq-at cn 0 "rt_b_pvec_") (string-eq-at cn 0 "rt_b_bytes_")
+           (string-eq-at cn 0 "rt_b_print") (string-eq-at cn 0 "rt_b_hash_")
+           (string-eq-at cn 0 "rt_b_sort") (string-eq-at cn 0 "rt_b_read_")
+           (string-eq-at cn 0 "rt_b_write_") (string-eq-at cn 0 "rt_b_file_")
+           (string-eq-at cn 0 "rt_b_json_") (string-eq-at cn 0 "rt_strbuf_"))))
+
+;; Scan AIR-H instructions `i..n-1` of function `fnm`, returning `(rec-p . app-p)`.
+(def- xa-obj-wc-scan-insts (insts i n fnm rec-p app-p)
+  (if (fx>= i n)
+    (cons rec-p app-p)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (cn (if (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "h.call"))
+                 (xa-air-v-callee-name args)
+                 nil)))
+      (xa-obj-wc-scan-insts insts (fx+ i 1) n fnm
+        (or rec-p (and (stringp cn) (equal cn fnm)))
+        (or app-p (xa-obj-wc-app-call-p cn))))))
+
+;; True when any target label in terminator args `xs` maps to block index `<= bi` (loop back-edge).
+(def- xa-obj-wc-back-edge-p (xs bi blkidx)
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (eq (xa-air-v-op-tag (car xs)) 'lbl)
+          (let ((ti (get blkidx (xa-air-v-op-arg1 (car xs)))))
+            (and (numberp ti) (fx<= ti bi))))
+     t)
+    (t (xa-obj-wc-back-edge-p (cdr xs) bi blkidx))))
+
+;; Scan AIR-H blocks `bi..nb-1`, returning `(ninst loop-or-rec-p app-p)`.
+(def- xa-obj-wc-scan-blks (blks bi nb fnm blkidx ninst lr-p app-p)
+  (if (fx>= bi nb)
+    (list ninst lr-p app-p)
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (is (xa-air-blk-insts b))
+           (ni (xa-air-v-ninsts is))
+           (ir (xa-obj-wc-scan-insts is 0 ni fnm lr-p app-p))
+           (tm (xa-air-blk-term b))
+           (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (ta (if (null tm) nil (xa-air-term-args tm)))
+           (tcn (if (or (equal top "tailcall") (equal top "tailcall.u") (equal top "tailcall.rt"))
+                  (xa-air-v-callee-name ta)
+                  nil))
+           (lr1 (or (car ir) (and (stringp tcn) (equal tcn fnm)) (xa-obj-wc-back-edge-p ta bi blkidx)))
+           (ap1 (or (cdr ir) (xa-obj-wc-app-call-p tcn))))
+      (xa-obj-wc-scan-blks blks (fx+ bi 1) nb fnm blkidx (fx+ ninst ni) lr1 ap1))))
+
+;; Count total AIR-H instructions across function list `fns` (bounded stop at `lim` for O(1) large-module rejection).
+(def- xa-obj-wc-count-blks (blks bi nb acc)
+  (if (fx>= bi nb) acc
+    (xa-obj-wc-count-blks blks (fx+ bi 1) nb (fx+ acc (xa-air-v-ninsts (xa-air-blk-insts (xa-air-v-blk-at blks bi)))))))
+
+;; Count total AIR-H instructions across `fns`, stopping early once `acc > lim`.
+(def- xa-obj-wc-mod-insts (fns lim acc)
+  (cond
+    ((or (null fns) (fx> acc lim)) acc)
+    (t (let ((blks (xa-air-fn-blocks (car fns))))
+         (xa-obj-wc-mod-insts (cdr fns) lim (xa-obj-wc-count-blks blks 0 (xa-air-v-nblks blks) acc))))))
+
+;; Stamp `"opt-size"` on large cold non-looping init/setup functions (`ninst > 100` and acyclic) inside a compact
+;; `-O2` Wasm module so cold setup tables stay tiny without triggering `xa-air-opt-h-any-compact-p` on hot kernels.
+(def- xa-obj-wc-cold-optsize-fns (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((fn (car fns))
+           (blks (xa-air-fn-blocks fn))
+           (nb (xa-air-v-nblks blks))
+           (at (xa-air-fn-attrs fn))
+           (st (if (fx> nb 0) (xa-obj-wc-scan-blks blks 0 nb (str (xa-air-fn-name fn)) (xa-air-fn-blkidx fn) 0 nil nil) '(0 nil nil)))
+           (cold-big (and (fx> (nth 0 st) 100) (not (nth 1 st)) (not (xa-air-v-has-attr-p at "opt-size"))))
+           (nfn (if cold-big
+                  (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                    (xa-air-fn-effects fn) (xa-air-fn-caps fn) blks
+                    (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+                    (cons "opt-size" at))
+                  fn)))
+      (xa-obj-wc-cold-optsize-fns (cdr fns) (cons nfn acc)))))
+
+;; Code-size-budgeted `-O2 --wasm-compact` / `--wasm-embedded` gate: compact modules (`<= 2500` AIR-H insts) get full
+;; `-O2` AIR-H/AIR-L optimization (with `"opt-size"` on large acyclic setup functions), while large multi-hundred-function
+;; applications (`> 2500` AIR-H insts) keep `"wasm-compact"` to hold binary size strictly within budget.
+(def xa-obj-wasm-compact-o2-mod (mod)
+  (let ((fns (xa-air-mod-funcs mod)))
+    (if (fx> (xa-obj-wc-mod-insts fns 2500 0) 2500)
+      (xa-obj-add-fn-attr-mod mod "wasm-compact")
+      (xa-air-mk-mod (xa-air-mod-name mod) (xa-air-mod-data mod)
+        (xa-obj-wc-cold-optsize-fns fns nil) (xa-air-mod-attrs mod)))))
 
 ;; Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
 ;; so `xa-be-wasm-spec-print-mod` applies its inline Wasm string-print specialization.
@@ -2136,8 +2234,9 @@
          (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo "stack-kib" n)))))
       ((equal k "embedded")
        (xa-obj-cli-parse rest
-         (put opts "wasm" (put (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))
-                                                   "no-eh" t) "no-simd" t) "no-tail-call" t) "compact" t) "strip" t))))
+         (put opts "wasm" (put (put (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))
+                                                        "no-eh" t) "no-simd" t) "no-tail-call" t) "compact" t) "strip" t)
+                               "embedded" t))))
       ((or (equal k "no-eh") (equal k "no-simd") (equal k "no-tail-call") (equal k "compact") (equal k "strip")
            (equal k "import-memory"))
        (xa-obj-cli-parse rest (put opts "wasm" (put wo k t))))
@@ -2257,7 +2356,11 @@
                   (let ((d0 (xa-dwarf-obj-cli-dbg opts))) (append d0 (list (xa-dws-ctx (nth 1 d0))))))
                  (t nil)))
          (wdbg (if (and (xa-tgt-wasm-p td0b) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
-         (wo1 (if (null wdbg) wo (put (if (null wo) (map) wo) "dbg" wdbg)))
+         (wo0a (if (and (not (null wo)) (xa-tgt-wasm-p td0b) (eq (get opts "o2") t))
+                 (put wo "o2" t) wo))
+         (wo0 (if (and (not (null wo0a)) (not (null (get opts "gc-size"))))
+                (put wo0a "gc-explicit" t) wo0a))
+         (wo1 (if (null wdbg) wo0 (put (if (null wo0) (map) wo0) "dbg" wdbg)))
          (td (cond ((not (null wo1)) (xa-append-fast td0b (list wo1)))
                    ((not (null adbg)) (xa-obj-leaf-twin-td (xa-append-fast td0b (list adbg)) opts))
                    (t (xa-obj-leaf-twin-td td0b opts))))
@@ -2276,9 +2379,11 @@
          (o2 (if fs-p (cons 'fs (get opts "o2")) (get opts "o2")))
          (contracts (not (null (get opts "contracts"))))
          (tc-mode (get opts "tc"))
-         ;; --wasm-compact defaults to the minimum 64 KiB nursery; an explicit --gc-size still wins.
+         ;; --wasm-embedded defaults to a 16 KiB nursery (fits static + 16K nursery + 16K old-from + 36K old-to in 2 pages = 128 KiB);
+         ;; --wasm-compact defaults to 64 KiB; an explicit --gc-size always wins.
+         (emb-def-nur (and (null (get opts "gc-size")) (not (null wo)) (get wo "embedded")))
          (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
-         (nursery-bytes (xa-obj-main-nursery-bytes-td gcsz td))
+         (nursery-bytes (if emb-def-nur 16384 (xa-obj-main-nursery-bytes-td gcsz td)))
          (mc-dir (get opts "mod-cache"))
          (mc-fp (get opts "mod-cache-comp-fp"))
          (forms (if (and (stringp mc-dir) (fx> (len mc-dir) 0)
