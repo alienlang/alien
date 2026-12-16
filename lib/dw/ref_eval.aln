@@ -149,13 +149,38 @@
     (match v
       (s/DwValNull cur)
       ((s/DwValBool _) (s/DwBool))
-      ((s/DwValI32 _) (match cur (s/DwF64 (s/DwF64)) (s/DwI64 (s/DwI64)) (_ (s/DwI64))))
-      ((s/DwValI64 _) (match cur (s/DwF64 (s/DwF64)) (_ (s/DwI64))))
+      ((s/DwValI32 _) (match cur (s/DwF64 (s/DwF64)) ((s/DwDec64 sc) (s/DwDec64 sc)) (_ (s/DwI64))))
+      ((s/DwValI64 _) (match cur (s/DwF64 (s/DwF64)) ((s/DwDec64 sc) (s/DwDec64 sc)) (_ (s/DwI64))))
       ((s/DwValF32 _) (s/DwF64))
       ((s/DwValF64 _) (s/DwF64))
-      ((s/DwValDec64 _ sc) (s/DwDec64 sc))
+      ((s/DwValDec64 _ sc)
+       (match cur
+         (s/DwF64 (s/DwF64))
+         ((s/DwDec64 csc) (s/DwDec64 (if (fx> sc csc) sc csc)))
+         (_ (s/DwDec64 sc))))
       ((s/DwValStr _) (s/DwStrView))
       ((s/DwValBytes _) (s/DwBytes))))
+
+  ;; Rescale integer/Dec64 unscaled value x from scale `from` up to `to`, or nil on overflow/invalid scale.
+  (def- dec-scale-val ((x i64) (from i64) (to i64)) -> (? i64)
+    (cond
+      ((or (fx< from 0) (fx< to 0) (fx> to 9) (fx< to from)) nil)
+      ((fx= from to) (if (s/dw-dec-valid-p x) x nil))
+      (t (let ((scaled (* x (s/dw-dec-scale-pow10 (fx- to from)))))
+           (if (and (fixnump scaled) (s/dw-dec-valid-p scaled)) scaled nil)))))
+
+  ;; True iff every non-null value in column ci fits exact DwDec64 rescaling at target scale sc.
+  (def- col-fits-dec-scale-p ((rows (list (pvec s/DwVal))) (ci i64) (sc i64)) -> bool
+    (if (null rows) t
+      (let* ((r (car rows))
+             (v (if (fx< ci (pvec-len r)) (pvec-ref r ci) (s/DwValNull)))
+             (ok (match v
+                   (s/DwValNull t)
+                   ((s/DwValDec64 x vsc) (not (null (dec-scale-val x vsc sc))))
+                   ((s/DwValI32 x) (not (null (dec-scale-val x 0 sc))))
+                   ((s/DwValI64 x) (not (null (dec-scale-val x 0 sc))))
+                   (_ nil))))
+        (if ok (col-fits-dec-scale-p (cdr rows) ci sc) nil))))
 
   (def- scan-col-type ((rows (list (pvec s/DwVal))) (ci i64) (cur s/DwType) (seen bool)) -> s/DwType
     (if (null rows) cur
@@ -169,8 +194,11 @@
   (def- build-inferred-cols ((rows (list (pvec s/DwVal))) (cns (pvec str)) (i i64) (n i64)
                             (acc (pvec s/DwColDef))) -> (pvec s/DwColDef)
     (if (fx>= i n) acc
-      (let ((nm (if (fx< i (pvec-len cns)) (pvec-ref cns i) (cat "c" (str i))))
-            (ty (scan-col-type rows i (s/DwI64) nil)))
+      (let* ((nm (if (fx< i (pvec-len cns)) (pvec-ref cns i) (cat "c" (str i))))
+             (ty0 (scan-col-type rows i (s/DwI64) nil))
+             (ty (match ty0
+                   ((s/DwDec64 sc) (if (col-fits-dec-scale-p rows i sc) ty0 (s/DwF64)))
+                   (_ ty0))))
         (build-inferred-cols rows cns (fx+ i 1) n (pvec-push acc (s/make-dwcoldef nm ty t))))))
 
   (def- coerce-cell ((ty s/DwType) (v s/DwVal)) -> s/DwVal
@@ -179,6 +207,23 @@
        (match v
          ((s/DwValI32 x) (s/DwValF64 (f64 x)))
          ((s/DwValI64 x) (s/DwValF64 (f64 x)))
+         ((s/DwValF32 x) (s/DwValF64 x))
+         ((s/DwValDec64 m sc)
+          (s/DwValF64 (if (fx< sc 0)
+                        (f64* (f64 m) (dec-pow10-f64 (fx- 0 sc) 1.0))
+                        (f64/ (f64 m) (dec-pow10-f64 sc 1.0)))))
+         (_ v)))
+      ((s/DwDec64 sc)
+       (match v
+         ((s/DwValDec64 m vsc)
+          (let ((sv (dec-scale-val m vsc sc)))
+            (if (null sv) v (s/DwValDec64 sv sc))))
+         ((s/DwValI32 x)
+          (let ((sv (dec-scale-val x 0 sc)))
+            (if (null sv) v (s/DwValDec64 sv sc))))
+         ((s/DwValI64 x)
+          (let ((sv (dec-scale-val x 0 sc)))
+            (if (null sv) v (s/DwValDec64 sv sc))))
          (_ v)))
       (s/DwI64
        (match v
