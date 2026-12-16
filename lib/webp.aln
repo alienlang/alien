@@ -303,127 +303,6 @@
   ;; VP8L pixel packing and ALPH decoding (Section 6.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Scalar tail for alph-green-u8! (single-tail-call FBIP hoisted).
-  (def- alph-green-u8-tail! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (alph-green-u8-tail! src (fx+ i 1) n (u8-vec-set out i (fxand (fxshr (i32-vec-ref src i) 8) 255)))))
-
-  ;; Extracts green channel (alpha) from ARGB i32-vec into !u8-vec (4x unrolled single-tail-call FBIP loop).
-  (def- alph-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx> (fx+ i 4) n)
-      (alph-green-u8-tail! src i n out)
-      (let* ((g0 (fxand (fxshr (i32-vec-ref src i) 8) 255))
-             (g1 (fxand (fxshr (i32-vec-ref src (fx+ i 1)) 8) 255))
-             (g2 (fxand (fxshr (i32-vec-ref src (fx+ i 2)) 8) 255))
-             (g3 (fxand (fxshr (i32-vec-ref src (fx+ i 3)) 8) 255))
-             (w4 (fxor g0 (fxor (fxshl g1 8) (fxor (fxshl g2 16) (fxshl g3 24))))))
-        (alph-green-u8! src (fx+ i 4) n (u8-vec-set-u32 out i w4)))))
-
-  ;; Extracts green channel (alpha) after resolving deferred palette indices into !u8-vec.
-  (def- alph-pal-u8! ((src i32-vec) (pal i32-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (let* ((argb (i32-vec-ref pal (fxand (fxshr (i32-vec-ref src i) 8) 255)))
-             (g (fxand (fxshr argb 8) 255)))
-        (alph-pal-u8! src pal (fx+ i 1) n (u8-vec-set out i g)))))
-
-  ;; Scalar tail for alph-green-from-u8! (byte 4*i+1 of LE32 ARGB u8-vec).
-  (def- alph-green-u8v-tail! ((src u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (alph-green-u8v-tail! src (fx+ i 1) n (u8-vec-set out i (u8-vec-ref src (fx+ (fxshl i 2) 1))))))
-
-  ;; Extracts green channel (alpha) from R5 LE32 ARGB u8-vec into !u8-vec (4x unrolled single-tail-call FBIP loop).
-  (def- alph-green-from-u8! ((src u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx> (fx+ i 4) n)
-      (alph-green-u8v-tail! src i n out)
-      (let* ((o (fxshl i 2))
-             (g0 (u8-vec-ref src (fx+ o 1)))
-             (g1 (u8-vec-ref src (fx+ o 5)))
-             (g2 (u8-vec-ref src (fx+ o 9)))
-             (g3 (u8-vec-ref src (fx+ o 13)))
-             (w4 (fxor g0 (fxor (fxshl g1 8) (fxor (fxshl g2 16) (fxshl g3 24))))))
-        (alph-green-from-u8! src (fx+ i 4) n (u8-vec-set-u32 out i w4)))))
-
-  ;; Pre-extracts 256-byte green channel lookup table from a deferred ARGB palette.
-  (def- pal-green-lut ((pal i32-vec) (i i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i 256)
-      out
-      (pal-green-lut pal (fx+ i 1) (u8-vec-set out i (fxand (fxshr (i32-vec-ref pal i) 8) 255)))))
-
-  ;; Extracts green channel (alpha) from R5 LE32 ARGB u8-vec through 256-byte green palette LUT (single-tail-call FBIP).
-  (def- alph-pal-from-u8! ((src u8-vec) (gpal u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= i n)
-      out
-      (alph-pal-from-u8! src gpal (fx+ i 1) n
-                         (u8-vec-set out i (u8-vec-ref gpal (u8-vec-ref src (fx+ (fxshl i 2) 1)))))))
-
-  ;; Scalar tail for horizontal alpha prefix sum over [i, end).
-  (def- alph-sub-tail! ((buf !u8-vec) (i i64) (end i64) (left i64)) -> !u8-vec
-    (if (fx>= i end)
-      buf
-      (let ((v (fxand (fx+ (u8-vec-ref buf i) left) 255)))
-        (alph-sub-tail! (u8-vec-set buf i v) (fx+ i 1) end v))))
-
-  ;; Reconstructs one horizontal (left-predicted) alpha row over [i, end) via 4-byte packed u32 prefix sum.
-  (def- alph-sub-row! ((buf !u8-vec) (i i64) (end i64) (left i64)) -> !u8-vec
-    (if (fx> (fx+ i 4) end)
-      (alph-sub-tail! buf i end left)
-      (let* ((w (u8-vec-u32-at buf i))
-             (s0 (fxand (fx+ (fxand w 255) left) 255))
-             (s1 (fxand (fx+ (fxand (fxshr w 8) 255) s0) 255))
-             (s2 (fxand (fx+ (fxand (fxshr w 16) 255) s1) 255))
-             (s3 (fxand (fx+ (fxshr w 24) s2) 255))
-             (out (fxor s0 (fxor (fxshl s1 8) (fxor (fxshl s2 16) (fxshl s3 24))))))
-        (alph-sub-row! (u8-vec-set-u32 buf i out) (fx+ i 4) end s3))))
-
-  ;; Scalar tail for gradient-filtered alpha row over [i, end) (RFC 9649 Section 2.7.1.4).
-  (def- alph-grad-tail! ((buf !u8-vec) (w i64) (i i64) (end i64) (left i64) (tl i64)) -> !u8-vec
-    (if (fx>= i end)
-      buf
-      (let* ((top (u8-vec-ref buf (fx- i w)))
-             (p (fx- (fx+ left top) tl))
-             (v (fxand (fx+ (u8-vec-ref buf i) (cond ((fx< p 0) 0) ((fx> p 255) 255) (t p))) 255)))
-        (alph-grad-tail! (u8-vec-set buf i v) w (fx+ i 1) end v top))))
-
-  ;; Reconstructs one gradient-filtered alpha row over [i, end) for y >= 1 (4x unrolled u8, full BCE hoisting).
-  (def- alph-grad-row! ((buf !u8-vec) (w i64) (i i64) (end i64) (left i64) (tl i64)) -> !u8-vec
-    (if (fx> (fx+ i 4) end)
-      (alph-grad-tail! buf w i end left tl)
-      (let* ((t0 (u8-vec-ref buf (fx- i w)))
-             (p0 (fx- (fx+ left t0) tl))
-             (v0 (fxand (fx+ (u8-vec-ref buf i) (cond ((fx< p0 0) 0) ((fx> p0 255) 255) (t p0))) 255))
-             (t1 (u8-vec-ref buf (fx- (fx+ i 1) w)))
-             (p1 (fx- (fx+ v0 t1) t0))
-             (v1 (fxand (fx+ (u8-vec-ref buf (fx+ i 1)) (cond ((fx< p1 0) 0) ((fx> p1 255) 255) (t p1))) 255))
-             (t2 (u8-vec-ref buf (fx- (fx+ i 2) w)))
-             (p2 (fx- (fx+ v1 t2) t1))
-             (v2 (fxand (fx+ (u8-vec-ref buf (fx+ i 2)) (cond ((fx< p2 0) 0) ((fx> p2 255) 255) (t p2))) 255))
-             (t3 (u8-vec-ref buf (fx- (fx+ i 3) w)))
-             (p3 (fx- (fx+ v2 t3) t2))
-             (v3 (fxand (fx+ (u8-vec-ref buf (fx+ i 3)) (cond ((fx< p3 0) 0) ((fx> p3 255) 255) (t p3))) 255))
-             (w4 (fxor v0 (fxor (fxshl v1 8) (fxor (fxshl v2 16) (fxshl v3 24))))))
-        (alph-grad-row! (u8-vec-set-u32 buf i w4) w (fx+ i 4) end v3 t3))))
-
-  ;; Applies the RFC 9649 Section 2.7.1.4 inverse alpha filter (1=horiz, 2=vert, 3=grad) in place, row by row,
-  ;; using R4 AVX2/NEON u8-vec-byte-op for vertical filter and 4-byte packed prefix sum for horizontal (zero PNG R5!).
-  (def- alph-unfilter! ((buf !u8-vec) (w i64) (h i64) (filt i64) (y i64)) -> !u8-vec
-    (if (or (fx= filt 0) (fx>= y h))
-      buf
-      (let* ((o (fx* y w))
-             ((b1 !u8-vec)
-              (cond
-                ((fx= y 0) (let ((v0 (u8-vec-ref buf 0))) (alph-sub-row! buf 1 w v0)))
-                ((fx= filt 2) (u8-vec-byte-op 0 buf o buf o buf (fx- o w) w))
-                (t (let* ((t0 (u8-vec-ref buf (fx- o w)))
-                          (v0 (fxand (fx+ (u8-vec-ref buf o) t0) 255))
-                          ((b0 !u8-vec) (u8-vec-set buf o v0)))
-                     (if (fx= filt 1)
-                       (alph-sub-row! b0 (fx+ o 1) (fx+ o w) v0)
-                       (alph-grad-row! b0 w (fx+ o 1) (fx+ o w) v0 t0)))))))
-        (alph-unfilter! b1 w h filt (fx+ y 1)))))
-
   ;; Decodes an ALPH chunk [as0, ae0) for a frame of size (fw, fh) under dual (rem-lut, rem-work) budgets.
   (def- decode-alph ((s str) (as0 i64) (ae0 i64) (fw i64) (fh i64) (lim c/CodecLimits)
                      (rem-lut i64) (rem-work i64) (r5-ok i64)) -> (res/Result (pair u8-vec (pair i64 i64)) str)
@@ -446,32 +325,19 @@
              (res/Err "webp: invalid raw ALPH length")
              (let* (((z !u8-vec) (u8-vec-make npx 0))
                     ((buf !u8-vec) (u8-vec-byte-op 0 z 0 z 0 s (fx+ as0 1) npx)))
-               (res/Ok (cons (alph-unfilter! buf fw fh filt 0) (cons rem-lut rem-work)))))))
+               (res/Ok (cons (tr/alph-unfilter! buf fw fh filt 0) (cons rem-lut rem-work)))))))
         (t
          (let ((bi (h/make-bitinput s (fxshl ae0 3)))
                (b0 (fxshl (fx+ as0 1) 3))
                (mb (c/codeclimits-max-blocks lim))
-               (mp (c/codeclimits-max-pixels lim))
-               (npx (fx* fw fh)))
-           (match (tr/decode-transforms-u8-hw bi b0 fw fh mb mp rem-lut rem-work r5-ok 0)
+               (mp (c/codeclimits-max-pixels lim)))
+           (match (tr/decode-transforms-u8-hw bi b0 fw fh mb mp rem-lut rem-work r5-ok -1)
              ((res/Err e0) (res/Err e0))
              ((res/Ok rdub)
               (let ((buds (cdr rdub)))
                 (match (car rdub)
-                  ((tr/RgbaU8 rdu)
-                   (let* ((src (tr/rgbareadyu8-data rdu))
-                          (pal (tr/rgbareadyu8-defer-pal rdu))
-                          ((buf !u8-vec) (if (fx> (i32-vec-len pal) 0)
-                                           (alph-pal-from-u8! src (pal-green-lut pal 0 (u8-vec-make 256 0)) 0 npx (u8-vec-make npx 0))
-                                           (alph-green-from-u8! src 0 npx (u8-vec-make npx 0)))))
-                     (res/Ok (cons (alph-unfilter! buf fw fh filt 0) buds))))
-                  ((tr/RgbaI32 rd)
-                   (let* ((src (tr/rgbaready-data rd))
-                          (pal (tr/rgbaready-defer-pal rd))
-                          ((buf !u8-vec) (if (fx> (i32-vec-len pal) 0)
-                                           (alph-pal-u8! src pal 0 npx (u8-vec-make npx 0))
-                                           (alph-green-u8! src 0 npx (u8-vec-make npx 0)))))
-                     (res/Ok (cons (alph-unfilter! buf fw fh filt 0) buds)))))))))))))
+                  ((tr/RgbaU8 rdu) (res/Ok (cons (tr/alph-extract-u8 rdu fw fh filt) buds)))
+                  ((tr/RgbaI32 rd) (res/Ok (cons (tr/alph-extract-i32 rd fw fh filt) buds))))))))))))
 
   ;; Decodes one VP8L chunk [s0, e0), validating expected (ew, eh) when ew > 0, returning (rgba . (alpha-used . (rlut . rwork))).
   ;; When exact-len == 0, R5 u8 rasters are RGBA-packed in place (length >= w*h*4) for zero-alloc animation sub-frames.
@@ -529,14 +395,13 @@
         (vy/vp8-yuv-to-rgba-nearest (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
                                     alpha w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))))
 
-  ;; Decodes the VP8 payload [s0, e0) of a validated (w, h) frame with an already decoded alpha plane (empty = none):
-  ;; the streaming decoder splices alpha into its unique output in place, the YUV-plane path is the exact fallback.
-  (def- decode-vp8-pixels ((s str) (s0 i64) (e0 i64) (alpha u8-vec) (lim c/CodecLimits) (fancy bool))
+  ;; Decodes the VP8 payload [s0, e0) of a validated (w, h) frame with pre-built Vp8Tables and decoded alpha plane.
+  (def- decode-vp8-pixels ((s str) (s0 i64) (e0 i64) (alpha u8-vec) (lim c/CodecLimits) (fancy bool) (t0 vd/Vp8Tables))
                           -> (res/Result u8-vec str)
     (let ((mw (let ((m (c/codeclimits-max-width lim))) (if (fx< m 16383) m 16383)))
           (mh (let ((m (c/codeclimits-max-height lim))) (if (fx< m 16383) m 16383))))
-      (match (vd/vp8-decode-rgba-stream-alpha s s0 e0 mw mh (c/codeclimits-max-pixels lim)
-                                             (c/codeclimits-max-bytes lim) fancy alpha)
+      (match (vd/vp8-decode-rgba-stream-alpha-tbl s s0 e0 mw mh (c/codeclimits-max-pixels lim)
+                                                  (c/codeclimits-max-bytes lim) fancy alpha t0)
         ((res/Ok sr) (res/Ok (car sr)))
         ((res/Err e)
          (if (fx> (len e) 0)
@@ -548,7 +413,7 @@
   ;; Decodes one VP8 chunk [s0, e0) with optional ALPH [as0, ae0) into RGBA u8-vec.
   ;; The ALPH plane is decoded first (after the zero-allocation VP8 header check) so no RGBA copy is ever made.
   (def- decode-vp8-rgba ((s str) (s0 i64) (e0 i64) (as0 i64) (ae0 i64) (ew i64) (eh i64)
-                         (lim c/CodecLimits) (fancy bool) (rem-lut i64) (rem-work i64) (r5-ok i64))
+                         (lim c/CodecLimits) (fancy bool) (rem-lut i64) (rem-work i64) (r5-ok i64) (t0 vd/Vp8Tables))
                          -> (res/Result (pair (pair u8-vec bool) (pair i64 i64)) str)
     (if (and (fx> ew 0) (or (fx> ew 16383) (fx> eh 16383)))
       (res/Err "webp: VP8 dimensions exceed limits")
@@ -563,10 +428,10 @@
                 (match (decode-alph s as0 ae0 (car wh) (cdr wh) lim rem-lut rem-work r5-ok)
                   ((res/Err e) (res/Err e))
                   ((res/Ok ab)
-                   (match (decode-vp8-pixels s s0 e0 (car ab) lim fancy)
+                   (match (decode-vp8-pixels s s0 e0 (car ab) lim fancy t0)
                      ((res/Err e) (res/Err e))
                      ((res/Ok rgba) (res/Ok (cons (cons rgba t) (cdr ab)))))))
-                (match (decode-vp8-pixels s s0 e0 (u8-vec-make 0 0) lim fancy)
+                (match (decode-vp8-pixels s s0 e0 (u8-vec-make 0 0) lim fancy t0)
                   ((res/Err e) (res/Err e))
                   ((res/Ok rgba) (res/Ok (cons (cons rgba nil) (cons rem-lut rem-work)))))))))))))
 
@@ -581,36 +446,42 @@
       (fill-inv-alpha! (fx+ i 1) (i32-vec-set tab i (fx/ 16777216 i)))))
 
   ;; Blends one semi-transparent straight-alpha pixel (1 <= sa <= 254) over dst matching libwebp BlendPixelNonPremult
-  ;; verbatim: bit-exact LUT-free SWAR shift-add when da == 255, L1 reciprocal LUT + 2-lane SWAR otherwise.
+  ;; verbatim: bit-exact SWAR fast paths for da == 0 and da == 255, L1 reciprocal LUT + 2-lane SWAR otherwise.
   (def- blend-semi-u32 ((dst i64) (src i64) (sa i64) (inv-a i32-vec)) -> i64
     (let ((da (fxshr dst 24)))
-      (if (fx= da 255)
-        (let* ((dfa (fx- 255 sa))
-               (rb (fx+ (fx* (fxand src 16711935) sa) (fx* (fxand dst 16711935) dfa)))
-               (gs (fxand (fxshr src 8) 255))
-               (gd (fxand (fxshr dst 8) 255))
-               (g (fx+ (fx- (fxshl gd 8) gd) (fx* (fx- gs gd) sa)))
-               (rbo (fxand (fxshr (fx+ rb (fxand (fxshr rb 8) 16711935)) 8) 16711935))
-               (go (fxand (fx+ g (fxshr g 8)) 65280)))
-          (fxor 4278190080 (fxor rbo go)))
-        (let* ((dfa (fxshr (fx* da (fx- 256 sa)) 8))
-               (ba (fx+ sa dfa))
-               (scale (i32-vec-ref inv-a ba))
-               (rb (fx+ (fx* (fxand src 16711935) sa) (fx* (fxand dst 16711935) dfa)))
-               (g (fx+ (fx* (fxand (fxshr src 8) 255) sa) (fx* (fxand (fxshr dst 8) 255) dfa)))
-               (or0 (fxshr (fx* (fxand rb 65535) scale) 24))
-               (og0 (fxand (fxshr (fx* g scale) 16) 65280))
-               (ob0 (fxand (fxshr (fx* (fxshr rb 16) scale) 8) 16711680)))
-          (fxor or0 (fxor og0 (fxor ob0 (fxshl ba 24))))))))
+      (cond
+        ((fx= da 255)
+         (let* ((dfa (fx- 255 sa))
+                (rb (fx+ (fx* (fxand src 16711935) sa) (fx* (fxand dst 16711935) dfa)))
+                (gs (fxand (fxshr src 8) 255))
+                (gd (fxand (fxshr dst 8) 255))
+                (g (fx+ (fx- (fxshl gd 8) gd) (fx* (fx- gs gd) sa)))
+                (rbo (fxand (fxshr (fx+ rb (fxand (fxshr rb 8) 16711935)) 8) 16711935))
+                (go (fxand (fx+ g (fxshr g 8)) 65280)))
+           (fxor 4278190080 (fxor rbo go))))
+        ((fx= da 0)
+         (if (fx= (fxand sa (fx- sa 1)) 0)
+           src
+           (fx- src (fxshr (fxand (fxor src (fx+ (fxand src 8355711) 8355711)) 8421504) 7))))
+        (t
+         (let* ((dfa (fxshr (fx* da (fx- 256 sa)) 8))
+                (ba (fx+ sa dfa))
+                (scale (i32-vec-ref inv-a ba))
+                (rb (fx+ (fx* (fxand src 16711935) sa) (fx* (fxand dst 16711935) dfa)))
+                (g (fx+ (fx* (fxand (fxshr src 8) 255) sa) (fx* (fxand (fxshr dst 8) 255) dfa)))
+                (or0 (fxshr (fx* (fxand rb 65535) scale) 24))
+                (og0 (fxand (fxshr (fx* g scale) 16) 65280))
+                (ob0 (fxand (fxshr (fx* (fxshr rb 16) scale) 8) 16711680)))
+           (fxor or0 (fxor og0 (fxor ob0 (fxshl ba 24)))))))))
 
-  ;; Scalar 1-pixel tail for scan-const-alpha (separate single-tail-call loop avoids re-running 4px BCE prologue).
-  (def- scan-const-1 ((src u8-vec) (sp i64) (end i64) (mask i64)) -> i64
+  ;; Scalar 1-pixel tail for scan-const-alpha.
+  (def- scan-const-1 ((src &u8-vec) (sp i64) (end i64) (mask i64)) -> i64
     (if (and (fx< sp end) (fx= (fxshr (fxxor (u8-vec-u32-at src sp) mask) 24) 0))
       (scan-const-1 src (fx+ sp 4) end mask)
       sp))
 
-  ;; Advances sp across consecutive constant-alpha pixels in 4-pixel single-tail-call BCE steps + 1px tail.
-  (def- scan-const-alpha ((src u8-vec) (sp i64) (end i64) (mask i64)) -> i64
+  ;; Advances sp across consecutive constant-alpha pixels (mask=0 or 0xff000000) in 4-pixel BCE steps + 1px tail.
+  (def- scan-const-alpha ((src &u8-vec) (sp i64) (end i64) (mask i64)) -> i64
     (if (and (fx<= (fx+ sp 16) end)
              (fx= (fxshr (fxor (fxor (fxxor (u8-vec-u32-at src sp) mask)
                                      (fxxor (u8-vec-u32-at src (fx+ sp 4)) mask))
@@ -619,42 +490,39 @@
       (scan-const-alpha src (fx+ sp 16) end mask)
       (scan-const-1 src sp end mask)))
 
-  ;; Advances sp across consecutive semi-transparent pixels (1 <= a <= 254; ((a+1)&254)==0 iff a==0 or a==255).
-  (def- scan-semi ((src u8-vec) (sp i64) (end i64)) -> i64
-    (if (fx>= sp end)
-      sp
-      (let ((sa (fxshr (u8-vec-u32-at src sp) 24)))
-        (if (fx= (fxand (fx+ sa 1) 254) 0) sp (scan-semi src (fx+ sp 4) end)))))
-
-  ;; Blends a verified semi-transparent span src[sp..end) over canvas[cp..) in place (single-tail-call FBIP + SWAR).
-  (def- blend-semi-span! ((canvas !u8-vec) (src u8-vec) (inv-a i32-vec) (cp i64) (sp i64) (end i64)) -> !u8-vec
+  ;; Blends consecutive semi-transparent pixels (1 <= sa <= 254) directly in one pass, returning to blend-spans! on 0/255.
+  (def- blend-semi-loop! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cp i64) (sp i64) (end i64)) -> !u8-vec
     (if (fx>= sp end)
       canvas
       (let* ((spx (u8-vec-u32-at src sp))
              (sa (fxshr spx 24)))
-        (blend-semi-span! (u8-vec-set-u32 canvas cp (blend-semi-u32 (u8-vec-u32-at canvas cp) spx sa inv-a))
-                          src inv-a (fx+ cp 4) (fx+ sp 4) end))))
+        (if (fx= (fxand (fx+ sa 1) 254) 0)
+          (blend-spans! canvas src inv-a cp sp end)
+          (blend-semi-loop! (u8-vec-set-u32 canvas cp (blend-semi-u32 (u8-vec-u32-at canvas cp) spx sa inv-a))
+                            src inv-a (fx+ cp 4) (fx+ sp 4) end)))))
 
   ;; Alpha-blends byte span src[spos..send) over canvas[cpos..) in place via run-length span dispatch:
-  ;; transparent runs skip 4px/step, opaque runs blit (1px inline, multi-px u8-vec-copy), semi runs use blend-semi-span!.
-  (def- blend-spans! ((canvas !u8-vec) (src u8-vec) (inv-a i32-vec) (cpos i64) (spos i64) (send i64)) -> !u8-vec
+  ;; transparent runs skip 4px/step, opaque runs blit via u8-vec-copy, semi runs blend directly without pre-scanning.
+  (def- blend-spans! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cpos i64) (spos i64) (send i64)) -> !u8-vec
     (if (fx>= spos send)
       canvas
       (let* ((spx0 (u8-vec-u32-at src spos))
-             (a0 (fxshr spx0 24))
-             (sp1 (cond ((fx= a0 0) (scan-const-alpha src (fx+ spos 4) send 0))
-                        ((fx= a0 255) (scan-const-alpha src (fx+ spos 4) send 4278190080))
-                        (t (scan-semi src (fx+ spos 4) send))))
-             (db (fx- sp1 spos))
-             ((c1 !u8-vec)
-              (cond ((fx= a0 0) canvas)
-                    ((fx= a0 255)
-                     (if (fx= db 4) (u8-vec-set-u32 canvas cpos spx0) (u8-vec-copy canvas cpos src spos db)))
-                    (t (blend-semi-span! canvas src inv-a cpos spos sp1)))))
-        (blend-spans! c1 src inv-a (fx+ cpos db) sp1 send))))
+             (a0 (fxshr spx0 24)))
+        (cond
+          ((fx= a0 0)
+           (let ((sp1 (scan-const-alpha src (fx+ spos 4) send 0)))
+             (blend-spans! canvas src inv-a (fx+ cpos (fx- sp1 spos)) sp1 send)))
+          ((fx= a0 255)
+           (let* ((sp1 (scan-const-alpha src (fx+ spos 4) send 4278190080))
+                  (db (fx- sp1 spos))
+                  ((c1 !u8-vec) (if (fx= db 4) (u8-vec-set-u32 canvas cpos spx0) (u8-vec-copy canvas cpos src spos db))))
+             (blend-spans! c1 src inv-a (fx+ cpos db) sp1 send)))
+          (t
+           (blend-semi-loop! (u8-vec-set-u32 canvas cpos (blend-semi-u32 (u8-vec-u32-at canvas cpos) spx0 a0 inv-a))
+                             src inv-a (fx+ cpos 4) (fx+ spos 4) send))))))
 
-  ;; Single-loop straight-alpha row blender for short/narrow sub-frame rows (n < 256: zero span-dispatch overhead).
-  (def- blend-row! ((canvas !u8-vec) (src u8-vec) (inv-a i32-vec) (cp i64) (sp i64) (end i64)) -> !u8-vec
+  ;; Single-loop straight-alpha row blender for very short rows (n < 16: zero span-dispatch overhead).
+  (def- blend-row! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cp i64) (sp i64) (end i64)) -> !u8-vec
     (if (fx>= sp end)
       canvas
       (let* ((spx (u8-vec-u32-at src sp))
@@ -667,14 +535,14 @@
         (blend-row! c1 src inv-a (fx+ cp 4) (fx+ sp 4) end))))
 
   ;; Alpha-blends n straight-alpha source pixels src[spos..] over canvas[cpos..] in place (BlendPixelNonPremult).
-  (def- blend-run! ((canvas !u8-vec) (src u8-vec) (inv-a i32-vec) (cpos i64) (spos i64) (n i64)) -> !u8-vec
+  (def- blend-run! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cpos i64) (spos i64) (n i64)) -> !u8-vec
     (cond
       ((fx<= n 0) canvas)
-      ((fx< n 256) (blend-row! canvas src inv-a cpos spos (fx+ spos (fxshl n 2))))
+      ((fx< n 16) (blend-row! canvas src inv-a cpos spos (fx+ spos (fxshl n 2))))
       (t (blend-spans! canvas src inv-a cpos spos (fx+ spos (fxshl n 2))))))
 
   ;; Composites one sub-frame row: x in [raw0, raw1) is blitted raw (libwebp FindBlendRangeAtRow), the rest blended.
-  (def- comp-row! ((canvas !u8-vec) (src u8-vec) (inv-a i32-vec) (coff i64) (soff i64) (fw i64)
+  (def- comp-row! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (coff i64) (soff i64) (fw i64)
                    (raw0 i64) (raw1 i64)) -> !u8-vec
     (if (fx>= raw0 raw1)
       (blend-run! canvas src inv-a coff soff fw)
@@ -684,7 +552,7 @@
 
   ;; Composites sub-frame rows [y, fh) into affine !u8-vec canvas at (fx, fy) for blend mode, matching libwebp
   ;; FindBlendRangeAtRow: rows crossing a just-disposed previous rect copy that span raw instead of blending.
-  (def- blend-rect! ((canvas !u8-vec) (src u8-vec) (inv-a i32-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64)
+  (def- blend-rect! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64)
                      (has-cleared bool) (pfx i64) (pfy i64) (pfw i64) (pfh i64) (y i64)) -> !u8-vec
     (if (fx>= y fh)
       canvas
@@ -696,13 +564,16 @@
         (blend-rect! c1 src inv-a cw fx fy fw fh has-cleared pfx pfy pfw pfh (fx+ y 1)))))
 
   ;; Composites a sub-frame into the canvas: overwrite or fully cleared-covered frames use one 2D row blit.
-  (def- comp-rect! ((canvas !u8-vec) (src u8-vec) (inv-a i32-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64)
+  (def- comp-rect! ((canvas !u8-vec) (src &u8-vec) (inv-a i32-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64)
                     (overwrite? bool) (has-cleared bool) (pfx i64) (pfy i64) (pfw i64) (pfh i64)) -> !u8-vec
-    (if (or overwrite?
-            (and has-cleared (fx<= pfx fx) (fx<= pfy fy)
-                 (fx>= (fx+ pfx pfw) (fx+ fx fw)) (fx>= (fx+ pfy pfh) (fx+ fy fh))))
-      (u8-vec-blit-2d canvas (fxshl (fx+ (fx* fy cw) fx) 2) (fxshl cw 2) src 0 (fxshl fw 2) (fxshl fw 2) fh)
-      (blend-rect! canvas src inv-a cw fx fy fw fh has-cleared pfx pfy pfw pfh 0)))
+    (cond
+      ((or overwrite?
+           (and has-cleared (fx<= pfx fx) (fx<= pfy fy)
+                (fx>= (fx+ pfx pfw) (fx+ fx fw)) (fx>= (fx+ pfy pfh) (fx+ fy fh))))
+       (u8-vec-blit-2d canvas (fxshl (fx+ (fx* fy cw) fx) 2) (fxshl cw 2) src 0 (fxshl fw 2) (fxshl fw 2) fh))
+      ((and (not has-cleared) (fx= fx 0) (fx= fw cw))
+       (blend-run! canvas src inv-a (fxshl (fx* fy cw) 2) 0 (fx* fw fh)))
+      (t (blend-rect! canvas src inv-a cw fx fy fw fh has-cleared pfx pfy pfw pfh 0))))
 
   ;; Clears affine !u8-vec canvas sub-rect [fx..fx+fw) x [fy..fy+fh) to transparent black in place (one fill when full width).
   (def- clear-rect! ((canvas !u8-vec) (cw i64) (fx i64) (fy i64) (fw i64) (fh i64) (y i64)) -> !u8-vec
@@ -830,115 +701,116 @@
            (cwork (fxshl (fx* cw ch) 2)))
       (fx+ (fx+ 16 (anmfinner-hdr-work inn)) (fx+ pwork (fx+ awork cwork)))))
 
+  ;; Returns true iff the next ANMF span overwrites the entire canvas (blend == 1, full cw x ch), making current canvas dead.
+  (def- next-full-overwrite? ((s str) (next-spans (list (pair i64 i64))) (cw i64) (ch i64)) -> bool
+    (if (null next-spans)
+      nil
+      (let* ((d0 (car (car next-spans)))
+             (fx (fxshl (u24le s d0) 1))
+             (fy (fxshl (u24le s (fx+ d0 3)) 1))
+             (fw (fx+ 1 (u24le s (fx+ d0 6))))
+             (fh (fx+ 1 (u24le s (fx+ d0 9))))
+             (blend (fxand (fxshr (byte s (fx+ d0 15)) 1) 1)))
+        (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch) (fx= blend 1)))))
+
   ;; Decodes and composites animation frames sequentially in O(N) on affine !u8-vec canvas, invoking fold with immutable snapshots.
-  (def- (anim-loop a) ((s str) (ly RiffLayout) (spans (list (pair i64 i64))) (alim WebpAnimLimits)
-                       (fancy bool) (r5-ok i64) (keep i64) (idx i64) (cum-dec i64) (cum-comp i64)
-                       (rem-work i64) (rem-blocks i64)
-                       (canvas !u8-vec) (inv-a i32-vec) (prev-disp i64) (prev-fx i64) (prev-fy i64)
-                       (prev-fw i64) (prev-fh i64) (prev-key bool) (acc a) (fold (fn (a WebpFrame) a)))
-                       -> (res/Result (pair a i64) str)
-    (cond
-      ((or (null spans) (and (fx> keep 0) (fx>= idx keep)))
-       (res/Ok (cons acc (rifflayout-loop-count ly))))
-      ((fx>= idx (webpanimlimits-max-frames alim))
-       (res/Err "webp: animation frame limit exceeded"))
-      (t
-       (let* ((sp (car spans))
-              (d0 (car sp)) (d1 (cdr sp))
-              (fx (fxshl (u24le s d0) 1))
-              (fy (fxshl (u24le s (fx+ d0 3)) 1))
-              (fw (fx+ 1 (u24le s (fx+ d0 6))))
-              (fh (fx+ 1 (u24le s (fx+ d0 9))))
-              (dur (u24le s (fx+ d0 12)))
-              (fl (byte s (fx+ d0 15)))
-              (rsv (fxand fl 252))
-              (blend (fxand (fxshr fl 1) 1))
-              (dispose (fxand fl 1))
-              (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly))
-              (lim (webpanimlimits-codec alim)))
-         (cond
-           ((not (fx= rsv 0)) (res/Err "webp: non-zero ANMF reserved bits"))
-           ((not (mg/anmf-rect-in-canvas? fx fy fw fh cw ch)) (res/Err "webp: ANMF rect out of canvas bounds"))
-           ((fx> (fx+ cum-dec (fx* fw fh)) (webpanimlimits-max-decoded-pixels alim))
-            (res/Err "webp: animation decoded pixel limit exceeded"))
-           ((fx> (fx+ cum-comp (fx* cw ch)) (webpanimlimits-max-composited-pixels alim))
-            (res/Err "webp: animation composited pixel limit exceeded"))
-           (t
-            (match (walk-anmf-inner s (fx+ d0 16) d1 rem-blocks 'none 0 0 0 0 nil 0)
-              ((res/Err e) (res/Err e))
-              ((res/Ok inn)
-               (let ((fwork (frame-base-work inn s fw fh cw ch)))
-                 (if (fx> fwork rem-work)
-                   (res/Err "webp: animation work limit exceeded")
-                   (let* ((rw1 (fx- rem-work fwork))
-                          (is-full (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch)))
-                          (dres (if (eq (anmfinner-img-kind inn) 'vp8)
-                                  (decode-vp8-rgba s (anmfinner-img-start inn) (anmfinner-img-end inn)
-                                                   (anmfinner-alph-start inn) (anmfinner-alph-end inn)
-                                                   fw fh lim fancy 8388608 rw1 r5-ok)
-                                  (decode-vp8l-rgba s (anmfinner-img-start inn) (anmfinner-img-end inn)
-                                                    fw fh nil nil lim 8388608 rw1 r5-ok (if is-full 1 0)))))
-                     (match dres
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok okr)
-                        (let* ((rgba (car (car okr)))
-                               (f-has-alpha (cdr (car okr)))
-                               (rw2 (cdr (cdr okr)))
-                               (cbytes (fxshl (fx* cw ch) 2))
-                               (prev-full (and (fx= prev-fx 0) (fx= prev-fy 0) (fx= prev-fw cw) (fx= prev-fh ch)))
-                               (is-key (or (fx= idx 0)
-                                           (and is-full (or (fx= blend 1) (not f-has-alpha)))
-                                           (and (fx= prev-disp 1) (or prev-full prev-key))))
-                               (opaque-vp8 (and (eq (anmfinner-img-kind inn) 'vp8) (not f-has-alpha)))
-                               (overwrite? (or is-key (fx= blend 1) opaque-vp8))
-                               (last-frame (or (null (cdr spans)) (and (fx> keep 0) (fx>= (fx+ idx 1) keep)))))
-                          (if (and is-full overwrite?)
-                            (match (img/image-make cw ch 4 8 rgba)
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok im)
-                               (let ((acc1 (funcall fold acc (make-webpframe im dur fx fy fw fh dispose blend))))
-                                 (if last-frame
-                                   (res/Ok (cons acc1 (rifflayout-loop-count ly)))
-                                   (let (((c-next !u8-vec)
-                                          (if (fx= dispose 1)
-                                            canvas
-                                            (let (((c0 !u8-vec) (if (fx= (u8-vec-len canvas) 0) (u8-vec-make cbytes 0) canvas)))
-                                              (u8-vec-copy c0 0 rgba 0 cbytes)))))
-                                     (anim-loop s ly (cdr spans) alim fancy r5-ok keep (fx+ idx 1)
-                                                (fx+ cum-dec (fx* fw fh)) (fx+ cum-comp (fx* cw ch)) rw2
-                                                (anmfinner-rem-blocks inn)
-                                                c-next inv-a dispose fx fy fw fh is-key acc1 fold))))))
-                            (let* ((fresh? (fx= (u8-vec-len canvas) 0))
-                                   ((c0 !u8-vec) (if fresh? (u8-vec-make cbytes 0) canvas))
-                                   ((c1 !u8-vec)
-                                    (cond
-                                      (is-key (if (or is-full fresh? (fx= idx 0)) c0 (u8-vec-fill c0 0 cbytes 0)))
-                                      ((fx= prev-disp 1) (clear-rect! c0 cw prev-fx prev-fy prev-fw prev-fh 0))
-                                      (t c0)))
-                                   (has-cleared (and (not is-key) (fx= blend 0) (fx= prev-disp 1)))
-                                   ((c2 !u8-vec) (comp-rect! c1 rgba inv-a cw fx fy fw fh overwrite?
-                                                             has-cleared prev-fx prev-fy prev-fw prev-fh))
-                                   (move-c2? (or last-frame (and (fx= dispose 1) (or is-full is-key)))))
-                              (if move-c2?
-                                (match (img/image-make cw ch 4 8 c2)
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok im)
-                                   (let ((acc1 (funcall fold acc (make-webpframe im dur fx fy fw fh dispose blend))))
-                                     (if last-frame
-                                       (res/Ok (cons acc1 (rifflayout-loop-count ly)))
-                                       (anim-loop s ly (cdr spans) alim fancy r5-ok keep (fx+ idx 1)
+  (def- (anim-loop a)
+    ((s str) (ly RiffLayout) (alim WebpAnimLimits) (opts i64) (t0 vd/Vp8Tables) (inv-a i32-vec)
+     (spans (list (pair i64 i64))) (idx i64) (cum-dec i64) (cum-comp i64)
+     (rem-work i64) (rem-blocks i64) (canvas !u8-vec)
+     (prev-disp i64) (prev-fx i64) (prev-fy i64) (prev-fw i64) (prev-fh i64) (prev-key bool)
+     (acc a) (fold (fn (a WebpFrame) a))) -> (res/Result (pair a i64) str)
+    (let ((fancy (not (fx= (fxand opts 1) 0))) (r5-ok (fxand (fxshr opts 1) 1)) (keep (fxshr opts 2)))
+      (cond
+        ((or (null spans) (and (fx> keep 0) (fx>= idx keep)))
+         (res/Ok (cons acc (rifflayout-loop-count ly))))
+        ((fx>= idx (webpanimlimits-max-frames alim))
+         (res/Err "webp: animation frame limit exceeded"))
+        (t
+         (let* ((sp (car spans)) (d0 (car sp)) (d1 (cdr sp))
+                (fx (fxshl (u24le s d0) 1)) (fy (fxshl (u24le s (fx+ d0 3)) 1))
+                (fw (fx+ 1 (u24le s (fx+ d0 6)))) (fh (fx+ 1 (u24le s (fx+ d0 9))))
+                (dur (u24le s (fx+ d0 12))) (fl (byte s (fx+ d0 15)))
+                (rsv (fxand fl 252)) (blend (fxand (fxshr fl 1) 1)) (dispose (fxand fl 1))
+                (cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)) (lim (webpanimlimits-codec alim)))
+           (cond
+             ((not (fx= rsv 0)) (res/Err "webp: non-zero ANMF reserved bits"))
+             ((not (mg/anmf-rect-in-canvas? fx fy fw fh cw ch)) (res/Err "webp: ANMF rect out of canvas bounds"))
+             ((fx> (fx+ cum-dec (fx* fw fh)) (webpanimlimits-max-decoded-pixels alim))
+              (res/Err "webp: animation decoded pixel limit exceeded"))
+             ((fx> (fx+ cum-comp (fx* cw ch)) (webpanimlimits-max-composited-pixels alim))
+              (res/Err "webp: animation composited pixel limit exceeded"))
+             (t
+              (match (walk-anmf-inner s (fx+ d0 16) d1 rem-blocks 'none 0 0 0 0 nil 0)
+                ((res/Err e) (res/Err e))
+                ((res/Ok inn)
+                 (let ((fwork (frame-base-work inn s fw fh cw ch)))
+                   (if (fx> fwork rem-work)
+                     (res/Err "webp: animation work limit exceeded")
+                     (let* ((rw1 (fx- rem-work fwork))
+                            (is-full (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch)))
+                            (is-vp8 (eq (anmfinner-img-kind inn) 'vp8))
+                            (dres (if is-vp8
+                                    (decode-vp8-rgba s (anmfinner-img-start inn) (anmfinner-img-end inn)
+                                                     (anmfinner-alph-start inn) (anmfinner-alph-end inn)
+                                                     fw fh lim fancy 8388608 rw1 r5-ok t0)
+                                    (decode-vp8l-rgba s (anmfinner-img-start inn) (anmfinner-img-end inn)
+                                                      fw fh nil nil lim 8388608 rw1 r5-ok (if is-full 1 0)))))
+                       (match dres
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok okr)
+                          (let* ((rgba (car (car okr))) (f-has-alpha (cdr (car okr))) (rw2 (cdr (cdr okr)))
+                                 (cbytes (fxshl (fx* cw ch) 2))
+                                 (prev-full (and (fx= prev-fx 0) (fx= prev-fy 0) (fx= prev-fw cw) (fx= prev-fh ch)))
+                                 (is-key (or (fx= idx 0)
+                                             (and is-full (or (fx= blend 1) (not f-has-alpha)))
+                                             (and (fx= prev-disp 1) (or prev-full prev-key))))
+                                 (overwrite? (or is-key (fx= blend 1) (and is-vp8 (not f-has-alpha))))
+                                 (last-frame (or (null (cdr spans)) (and (fx> keep 0) (fx>= (fx+ idx 1) keep))))
+                                 (next-ow (if last-frame nil (next-full-overwrite? s (cdr spans) cw ch))))
+                            (if (and is-full overwrite?)
+                              (match (img/image-make cw ch 4 8 rgba)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok im)
+                                 (let ((acc1 (funcall fold acc (make-webpframe im dur fx fy fw fh dispose blend))))
+                                   (if last-frame
+                                     (res/Ok (cons acc1 (rifflayout-loop-count ly)))
+                                     (let (((c-next !u8-vec)
+                                            (if (or (fx= dispose 1) next-ow)
+                                              canvas
+                                              (let (((c0 !u8-vec) (if (fx= (u8-vec-len canvas) 0) (u8-vec-make cbytes 0) canvas)))
+                                                (u8-vec-copy c0 0 rgba 0 cbytes)))))
+                                       (anim-loop s ly alim opts t0 inv-a (cdr spans) (fx+ idx 1)
                                                   (fx+ cum-dec (fx* fw fh)) (fx+ cum-comp (fx* cw ch)) rw2
-                                                  (anmfinner-rem-blocks inn)
-                                                  (u8-vec-make 0 0) inv-a dispose fx fy fw fh is-key acc1 fold)))))
-                                (let ((snap (vec-take c2 cbytes)))
-                                  (match (img/image-make cw ch 4 8 snap)
+                                                  (anmfinner-rem-blocks inn) c-next dispose fx fy fw fh is-key acc1 fold))))))
+                              (let* ((fresh? (fx= (u8-vec-len canvas) 0))
+                                     ((c0 !u8-vec) (if fresh? (u8-vec-make cbytes 0) canvas))
+                                     ((c1 !u8-vec)
+                                      (cond
+                                        (is-key (if (or is-full fresh? (fx= idx 0)) c0 (u8-vec-fill c0 0 cbytes 0)))
+                                        ((fx= prev-disp 1) (if fresh? c0 (clear-rect! c0 cw prev-fx prev-fy prev-fw prev-fh 0)))
+                                        (t c0)))
+                                     (hc (and (not is-key) (fx= blend 0) (fx= prev-disp 1)))
+                                     ((c2 !u8-vec) (comp-rect! c1 rgba inv-a cw fx fy fw fh overwrite? hc prev-fx prev-fy prev-fw prev-fh))
+                                     (move? (or last-frame next-ow (and (fx= dispose 1) (or is-full is-key)))))
+                                (if move?
+                                  (match (img/image-make cw ch 4 8 c2)
                                     ((res/Err e) (res/Err e))
                                     ((res/Ok im)
                                      (let ((acc1 (funcall fold acc (make-webpframe im dur fx fy fw fh dispose blend))))
-                                       (anim-loop s ly (cdr spans) alim fancy r5-ok keep (fx+ idx 1)
-                                                  (fx+ cum-dec (fx* fw fh)) (fx+ cum-comp (fx* cw ch)) rw2
-                                                  (anmfinner-rem-blocks inn)
-                                                  c2 inv-a dispose fx fy fw fh is-key acc1 fold))))))))))))))))))))))
+                                       (if last-frame
+                                         (res/Ok (cons acc1 (rifflayout-loop-count ly)))
+                                         (anim-loop s ly alim opts t0 inv-a (cdr spans) (fx+ idx 1)
+                                                    (fx+ cum-dec (fx* fw fh)) (fx+ cum-comp (fx* cw ch)) rw2
+                                                    (anmfinner-rem-blocks inn) (u8-vec-make 0 0) dispose fx fy fw fh is-key acc1 fold)))))
+                                  (let ((snap (u8-vec-copy (u8-vec-make cbytes 0) 0 c2 0 cbytes)))
+                                    (match (img/image-make cw ch 4 8 snap)
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok im)
+                                       (let ((acc1 (funcall fold acc (make-webpframe im dur fx fy fw fh dispose blend))))
+                                         (anim-loop s ly alim opts t0 inv-a (cdr spans) (fx+ idx 1)
+                                                    (fx+ cum-dec (fx* fw fh)) (fx+ cum-comp (fx* cw ch)) rw2
+                                                    (anmfinner-rem-blocks inn) c2 dispose fx fy fw fh is-key acc1 fold)))))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public entry points (Section 6.1)
@@ -947,6 +819,10 @@
   ;; Shared list-accumulator fold callback for single-frame and retained animation decoding (avoids duplicate closures).
   (def- cons-frame ((acc (list WebpFrame)) (fr WebpFrame)) -> (list WebpFrame)
     (cons fr acc))
+
+  ;; Packs animation flags (fancy, r5-ok, keep) into one fixnum.
+  (def- anim-opts ((fancy bool) (keep i64)) -> i64
+    (fxor (if fancy 1 0) (fxor (if (p/vp8l-r5-hw-ok?) 2 0) (fxshl keep 2))))
 
   ;; Decodes a single-frame or animated WebP (frame 0 on animated) from an opaque bound ParsedWebpLayout.
   (def webp-decode-with-layout ((pl ParsedWebpLayout) (fancy bool)) -> (res/Result img/Image str)
@@ -965,9 +841,11 @@
                                        (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))
              ((res/Err e) (res/Err e))
              ((res/Ok _)
-              (match (anim-loop s ly (rifflayout-anmf-spans ly) alim fancy (if (p/vp8l-r5-hw-ok?) 1 0) 1 0 0 0
+              (match (anim-loop s ly alim (anim-opts fancy 1) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
+                                (rifflayout-anmf-spans ly) 0 0 0
                                 (fx- 4294967296 (rifflayout-hdr-work ly)) (rifflayout-rem-blocks ly)
-                                (u8-vec-make 0 0) (fill-inv-alpha! 1 (i32-vec-make 256 0)) 0 0 0 0 0 nil empty cons-frame)
+                                (u8-vec-make 0 0)
+                                0 0 0 0 0 nil empty cons-frame)
                 ((res/Err e) (res/Err e))
                 ((res/Ok p)
                  (if (null (car p))
@@ -979,7 +857,7 @@
                                    (rifflayout-alph-start ly) (rifflayout-alph-end ly)
                                    (if (eq (rifflayout-fmt ly) 'vp8x) cw 0)
                                    (if (eq (rifflayout-fmt ly) 'vp8x) ch 0)
-                                   lim fancy 8388608 68719476736 r5-ok)
+                                   lim fancy 8388608 68719476736 r5-ok (vd/vp8-make-tables))
              ((res/Err e) (res/Err e))
              ((res/Ok r) (img/image-make cw ch 4 8 (car (car r)))))))
         (t
@@ -1048,10 +926,11 @@
                                           (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))
                 ((res/Err e) (res/Err e))
                 ((res/Ok _)
-                 (anim-loop s ly (rifflayout-anmf-spans ly) alim t (if (p/vp8l-r5-hw-ok?) 1 0) 0 0 0 0
+                 (anim-loop s ly alim (anim-opts t 0) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
+                            (rifflayout-anmf-spans ly) 0 0 0
                             (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly))
                             (rifflayout-rem-blocks ly)
-                            (u8-vec-make 0 0) (fill-inv-alpha! 1 (i32-vec-make 256 0))
+                            (u8-vec-make 0 0)
                             0 0 0 0 0 nil init fold))))))))))
 
   ;; Decodes an entire animation while cumulative retained bytes fit max-retained-bytes.
@@ -1077,10 +956,11 @@
                 ((res/Err e) (res/Err e))
                 ((res/Ok _)
                  (let (((empty (list WebpFrame)) nil))
-                   (match (anim-loop s ly (rifflayout-anmf-spans ly) alim t (if (p/vp8l-r5-hw-ok?) 1 0) 0 0 0 0
+                   (match (anim-loop s ly alim (anim-opts t 0) (vd/vp8-make-tables) (fill-inv-alpha! 1 (i32-vec-make 256 0))
+                                     (rifflayout-anmf-spans ly) 0 0 0
                                      (fx- (webpanimlimits-max-work alim) (rifflayout-hdr-work ly))
                                      (rifflayout-rem-blocks ly)
-                                     (u8-vec-make 0 0) (fill-inv-alpha! 1 (i32-vec-make 256 0))
+                                     (u8-vec-make 0 0)
                                      0 0 0 0 0 nil empty cons-frame)
                      ((res/Err e) (res/Err e))
                      ((res/Ok p)
