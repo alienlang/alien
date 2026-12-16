@@ -536,19 +536,21 @@
       (values e win used)
       (enc-flush-tail (enc-write-byte-at-end e (fxand win 255)) (fxshr win 8) (fx- used 8))))
 
-  ;; Append `bits` (`1..25`) raw trailing bits at the end of the buffer (`ec_enc_bits`).
+  ;; Append `bits` (`1..25`) raw trailing bits (`0 <= fl < 2^bits`) at the end of the buffer (`ec_enc_bits`).
   (def ec-enc-bits ((e EcEnc) (fl i64) (bits i64)) -> EcEnc
-    (if (fx<= bits 0)
-      e
-      (bind (e1 win1 used1)
-        (if (fx> (fx+ (ecenc-nend-bits e) bits) 32)
-          (enc-flush-tail e (ecenc-end-window e) (ecenc-nend-bits e))
-          (values e (ecenc-end-window e) (ecenc-nend-bits e)))
-        (let* ((nwin (fxand (fxor win1 (fxshl (fxand fl (U32-MASK)) used1)) (U32-MASK)))
-               (nused (fx+ used1 bits)))
-          (make-ecenc (ecenc-storage e1) (ecenc-first-byte e1) (ecenc-front-rev e1) (ecenc-tail-rev e1)
-                      (ecenc-end-offs e1) nwin nused (fx+ (ecenc-nbits-total e1) bits) (ecenc-offs e1)
-                      (ecenc-rng e1) (ecenc-val e1) (ecenc-ext e1) (ecenc-rem e1) (ecenc-error e1))))))
+    (cond
+      ((fx<= bits 0) e)
+      ((or (fx> bits 25) (fx< fl 0) (fx>= fl (fxshl 1 bits))) (enc-set-err e))
+      (t
+       (bind (e1 win1 used1)
+         (if (fx> (fx+ (ecenc-nend-bits e) bits) 32)
+           (enc-flush-tail e (ecenc-end-window e) (ecenc-nend-bits e))
+           (values e (ecenc-end-window e) (ecenc-nend-bits e)))
+         (let* ((nwin (fxand (fxor win1 (fxshl (fxand fl (U32-MASK)) used1)) (U32-MASK)))
+                (nused (fx+ used1 bits)))
+           (make-ecenc (ecenc-storage e1) (ecenc-first-byte e1) (ecenc-front-rev e1) (ecenc-tail-rev e1)
+                       (ecenc-end-offs e1) nwin nused (fx+ (ecenc-nbits-total e1) bits) (ecenc-offs e1)
+                       (ecenc-rng e1) (ecenc-val e1) (ecenc-ext e1) (ecenc-rem e1) (ecenc-error e1)))))))
 
   ;; Encode a uniformly distributed integer `fl` in `[0, ft)` (`ec_enc_uint`, `ft > 1`).
   (def ec-enc-uint ((e EcEnc) (fl i64) (ft-in i64)) -> EcEnc
@@ -934,11 +936,11 @@
        (encf-flush-tail (i64-vec-set st (fx- (fx+ 11 stor) eo) (fxand win 255))
                         stor offs (fx+ eo 1) (fxshr win 8) (fx- used 8)))))
 
-  ;; Fast in-place `ec_enc_bits` on `EcEncFast` (no-op on short malformed state).
+  ;; Fast in-place `ec_enc_bits` on `EcEncFast` (`1..25` bits, `0 <= fl < 2^bits`; no-op on short malformed state).
   (def ec-encf-bits ((st !i64-vec) (fl i64) (bits i64)) -> !i64-vec
     (cond
       ((or (fx< (i64-vec-len st) 12) (fx<= bits 0)) st)
-      ((fx> bits 25) (i64-vec-set st 10 1))
+      ((or (fx> bits 25) (fx< fl 0) (fx>= fl (fxshl 1 bits))) (i64-vec-set st 10 1))
       (t
        (let* ((used0 (i64-vec-ref st 3))
               (max-s (fx- (i64-vec-len st) 12))
@@ -961,7 +963,7 @@
   (def ec-encf-uint ((st !i64-vec) (fl i64) (ft-in i64)) -> !i64-vec
     (cond
       ((fx< (i64-vec-len st) 12) st)
-      ((fx<= ft-in 0) (i64-vec-set st 10 1))
+      ((or (fx<= ft-in 1) (fx< fl 0) (fx>= fl ft-in)) (i64-vec-set st 10 1))
       (t
        (let* ((ft1 (fx- ft-in 1))
               (ftb0 (ec-ilog ft1)))
