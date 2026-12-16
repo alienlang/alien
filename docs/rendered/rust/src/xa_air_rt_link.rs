@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 117 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -134,13 +134,14 @@ pub fn xa_air_rt_full_data_forms_pal(pal: Val) -> Val {
     )
 }
 
-/// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
-pub fn xa_air_rt_full_merged_forms() -> Val {
+/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d routine lists (eager or lazy).
+// local
+fn xa_air_rt_full_merged_forms_with(w1n_rs: Val, w1d_rs: Val) -> Val {
     let dlist = xa_air_rt_full_data_forms();
     let routine_lists = vec![
         xa_air_rt_core_routines(),
-        xa_air_rt_w1n_routines(),
-        xa_air_rt_w1d_routines(),
+        w1n_rs,
+        w1d_rs,
         xa_air_rt_w1s_routines(),
         xa_air_rt_w1f_routines(),
         xa_air_rt_w1u_routines(),
@@ -150,6 +151,16 @@ pub fn xa_air_rt_full_merged_forms() -> Val {
     ];
     let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
     xa_append_fast(dlist, routines)
+}
+
+/// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
+pub fn xa_air_rt_full_merged_forms() -> Val {
+    xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines(), xa_air_rt_w1d_routines())
+}
+
+/// Lazy variant keeping w1_num and w1_data_bytes compact routine bodies unexpanded until actually reachable.
+pub fn xa_air_rt_full_merged_forms_lazy() -> Val {
+    xa_air_rt_full_merged_forms_with(xa_air_rt_w1n_routines_lazy(), xa_air_rt_w1d_routines_lazy())
 }
 
 /// Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
@@ -206,8 +217,9 @@ pub fn xa_air_rt_target_apple_a64_p(target: Val) -> Val {
     }
 }
 
-/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
-pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
+/// Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies).
+// local
+fn xa_air_rt_full_merged_forms_for_opt(target: Val, lazy_p: Val) -> Val {
     if al_truthy(&(xa_air_rt_target_windows_p(target))) {
         let data_list = vec![
             xa_air_rt_core_data(),
@@ -223,8 +235,8 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
         ];
         let routine_lists = vec![
             xa_air_rt_core_routines(),
-            xa_air_rt_w1n_routines(),
-            xa_air_rt_w1d_routines(),
+            (if al_truthy(&(lazy_p)) { xa_air_rt_w1n_routines_lazy() } else { xa_air_rt_w1n_routines() }),
+            (if al_truthy(&(lazy_p)) { xa_air_rt_w1d_routines_lazy() } else { xa_air_rt_w1d_routines() }),
             xa_air_rt_w1d_aead_nonx64_stubs(),
             xa_air_rt_w1d_modexp_nonx64_stubs(),
             xa_air_rt_w1s_routines(),
@@ -240,7 +252,11 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
         let routines = xa_air_rt_merge_routine_groups(routine_lists, None);
         xa_append_fast(dlist, routines)
     } else {
-        let f0 = xa_air_rt_full_merged_forms();
+        let f0 = if al_truthy(&(lazy_p)) {
+            xa_air_rt_full_merged_forms_lazy()
+        } else {
+            xa_air_rt_full_merged_forms()
+        };
         let f1 = (if al_truthy(&(xa_air_rt_target_x64_sysv_p(target))) { f0 } else { (if al_truthy(&(xa_air_rt_target_a64_hw_aead_p(target))) { xa_append_fast(
             xa_append_fast(f0, xa_air_rt_w1d_aead_a64_stubs()),
             xa_air_rt_w1d_modexp_nonx64_stubs()
@@ -257,6 +273,16 @@ pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
             xa_append_fast(f1, xa_air_rt_pal_ffi_bmi2_nonx64_stubs())
         }
     }
+}
+
+/// Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
+pub fn xa_air_rt_full_merged_forms_for(target: Val) -> Val {
+    xa_air_rt_full_merged_forms_for_opt(target, None)
+}
+
+/// Lazy target-specific merged runtime forms keeping compact w1_num/w1_data_bytes bodies unexpanded until reachable.
+pub fn xa_air_rt_full_merged_forms_for_lazy(target: Val) -> Val {
+    xa_air_rt_full_merged_forms_for_opt(target, true)
 }
 
 /// Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
@@ -295,7 +321,7 @@ pub fn xa_air_rt_hdr_lbl_loop(forms: Val, acc: Val) -> Val {
 
 /// Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers.
 pub fn xa_air_rt_full_fn_lbl_map() -> Val {
-    xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(xa_air_rt_full_merged_forms(), HashMap::new()))
+    xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(xa_air_rt_full_merged_forms_lazy(), HashMap::new()))
 }
 
 /// Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors.
@@ -1281,6 +1307,8 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
             xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
         } else if (!pairp(form)) {
             xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
+        } else if al_eq(head(form), sym("xa-lazy-rt")) {
+            xa_air_rt_raw_scan_body(xa_obj_wasm_bs(xa_air_rt_w1n_expand_lazy_body(vec![form]), rem), target, bclo_tbl, acc)
         } else if (!al_truthy(&(xa_air_proper_list_p(form)))) {
             xa_air_rt_raw_scan_body(cons(head(form), cons(tail(form), rem)), target, bclo_tbl, acc)
         } else {
@@ -1410,7 +1438,11 @@ pub fn xa_air_rt_raw_worklist(wl: Val, visited: Val, alias_m: Val, body_m: Val, 
             } else {
                 let visited1 = xa_sb_put(cname, true, visited);
                 let bh = xa_sb_get(cname, body_m);
-                let refs = (if bh.is_none() { None } else { xa_air_rt_raw_scan_body(tail(bh), target, bclo_tbl, None) });
+                let refs = if bh.is_none() {
+                    None
+                } else {
+                    xa_air_rt_raw_scan_body(xa_air_rt_w1n_expand_lazy_body(tail(bh)), target, bclo_tbl, None)
+                };
                 xa_air_rt_raw_worklist(xa_rev_prepend(refs, rest), visited1, alias_m, body_m, target, bclo_tbl)
             }
         }
@@ -1425,7 +1457,11 @@ pub fn xa_air_rt_raw_filter_forms(forms: Val, visited: Val, acc: Val) -> Val {
         let f = head(forms);
         if (pairp(f) && (xa_air_rt_kw_str(head(f)) == "routine")) {
             let nm = xa_air_rt_routine_name(f);
-            xa_air_rt_raw_filter_forms(tail(forms), visited, (if (xa_sb_get(nm, visited)).is_none() { acc } else { cons(f, acc) }))
+            xa_air_rt_raw_filter_forms(tail(forms), visited, if (xa_sb_get(nm, visited)).is_none() {
+                acc
+            } else {
+                cons(xa_air_rt_w1n_expand_if_lazy(f), acc)
+            })
         } else {
             xa_air_rt_raw_filter_forms(tail(forms), visited, cons(f, acc))
         }

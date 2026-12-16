@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 85 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 87 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -10161,8 +10161,9 @@ func xaAirRtW1dBeam() any {
 	)
 }
 
-// Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
-func xaAirRtW1dRoutines() any {
+// Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
+// local
+func xaAirRtW1dRoutinesWith(bytesRs any) any {
 	__th_1 := xaAirRtW1dHelperRoutines()
 	__th_2 := xaAppendFast(xaAirRtW1dMapRoutines(), __th_1)
 	__th_3 := xaAppendFast(xaAirRtW1dSliceRoutines(), __th_2)
@@ -10171,7 +10172,7 @@ func xaAirRtW1dRoutines() any {
 	__th_6 := xaAppendFast(xaAirRtW1dPvecRoutines(), __th_5)
 	__th_7 := xaAppendFast(xaAirRtW1dU82dRoutines(), __th_6)
 	__th_8 := xaAppendFast(xaAirRtW1dX64SimdRoutines(), __th_7)
-	__th_9 := xaAppendFast(xaAirRtW1dBytesRoutines(), __th_8)
+	__th_9 := xaAppendFast(bytesRs, __th_8)
 	__th_10 := xaAppendFast(xaAirRtW1dHtmlScanRoutines(), __th_9)
 	__th_11 := xaAppendFast(xaAirRtW1dBeam(), __th_10)
 	__th_12 := xaAppendFast(xaAirRtW1dRng(), __th_11)
@@ -10200,5 +10201,15 @@ func xaAirRtW1dRoutines() any {
 		),
 		__th_15,
 	)
+}
+
+// Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
+func xaAirRtW1dRoutines() any {
+	return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutines())
+}
+
+// Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+func xaAirRtW1dRoutinesLazy() any {
+	return xaAirRtW1dRoutinesWith(xaAirRtW1dBytesRoutinesLazy())
 }
 

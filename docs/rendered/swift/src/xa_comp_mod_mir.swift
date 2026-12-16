@@ -1296,7 +1296,7 @@ func xaCompRtFullFastLoop(_ forms: Any?, _ dataRev: Any?, _ rformsRev: Any?, _ k
 
 /// Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 func xaCompRtFullFast() -> Any? {
-    let r = xaCompRtFullFastLoop(xaAirRtFullMergedForms(), nil, nil, [:])
+    let r = xaCompRtFullFastLoop(xaAirRtFullMergedFormsLazy(), nil, nil, [:])
     return [nth(0, r), nth(1, r), nil, nth(2, r)]
 }
 
@@ -2136,12 +2136,12 @@ func xaAirParLowerCompileRt(_ rforms: Any?, _ targetS: Any?, _ sigs: Any?, _ bcl
         } else {
             let cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
             let tmplFull = (tmpl == nil ? nil : xaCompTmplMaterializeAll(tmpl))
-            let fullForms = xaAirRtFullMergedForms()
+            let fullForms = xaAirRtFullMergedFormsLazy()
             let sigs1 = (sigs == nil ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs)
             let flm1 = (sigs == nil ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, [:])) : fnLblMap)
             let dm1 = (dataMap == nil ? xaBeX64BuildDataMapLoop(modData, [:]) : dataMap)
             let tasks = xaAirSplitChunksRr(
-                xaAirRtNamedForms(rforms),
+                xaAirRtW1nExpandLazyForms(xaAirRtNamedForms(rforms), nil),
                 nworkers,
                 id0,
                 10000000,
@@ -2182,12 +2182,12 @@ func xaAirParLowerCompileRt(_ rforms: Any?, _ targetS: Any?, _ sigs: Any?, _ bcl
             ]
         }
     } else {
-        let fullForms = (sigs == nil ? xaAirRtFullMergedForms() : nil)
+        let fullForms = (sigs == nil ? xaAirRtFullMergedFormsLazy() : nil)
         let sigs1 = (sigs == nil ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs)
         let flm1 = (sigs == nil ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, [:])) : fnLblMap)
         let dm1 = (dataMap == nil ? xaBeX64BuildDataMapLoop(modData, [:]) : dataMap)
         let res = xaAirParRtLowerCompileLoop(
-            xaAirRtNamedForms(rforms),
+            xaAirRtW1nExpandLazyForms(xaAirRtNamedForms(rforms), nil),
             targetS,
             sigs1,
             bcloTbl,

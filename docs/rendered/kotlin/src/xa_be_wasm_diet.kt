@@ -7087,7 +7087,7 @@ private fun xaBeWasmRawHasF64ProdP(ks: Any?, bodyM: Any?, td: Any?, bcloTbl: Any
     } else {
         val nm = ks.first
         val bh = if (xaBeWasmGenericF64HubP(nm) != null) null else xaSbGet(nm, bodyM)
-        val refs = if (bh == null) null else xaAirRtRawScanBody(bh.second, td, bcloTbl, null)
+        val refs = if (bh == null) null else xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(bh.second), td, bcloTbl, null)
         if ((xaAirVInListP("rt_f64_box", refs)) != null || (xaAirVInListP("rt_w1d_f64_box", refs)) != null) {
             return true
         } else {
@@ -7506,7 +7506,13 @@ private fun xaBeWasmPickForms(forms: Any?, vis: Any?, ovrSet: Any?, wantOvr: Any
         if (pairp(f) && xaAirRtKwStr(f.first) == "routine") {
             val nm = xaAirRtRoutineName(f)
             val keep = (vis[nm] != null && ovrSet[nm] != null == wantOvr)
-            return xaBeWasmPickForms(forms.second, vis, ovrSet, wantOvr, if (keep != null) Pair(f, acc) else acc)
+            return xaBeWasmPickForms(
+                forms.second,
+                vis,
+                ovrSet,
+                wantOvr,
+                if (keep != null) Pair(xaAirRtW1nExpandIfLazy(f), acc) else acc
+            )
         } else {
             return xaBeWasmPickForms(forms.second, vis, ovrSet, wantOvr, acc)
         }
@@ -8077,7 +8083,7 @@ fun xaBeWasmBuildRtMode(td: Any?, lmod: Any?, cmod: Any?, dm: Any?, bcloFlbls: A
 private fun xaBeWasmBuildRtGeneral(td: Any?, cmod: Any?, roots: Any?, ownBase: Any?, bcloRefs0: Any?, bcloTbl: Any?, caps0: Any?, ffiFixP: Any?, mcuP: Any?): Any? {
     val wo = nth(8L, td)
     val compactP = (wo != null && wo["compact"] != null)
-    val forms = xaAirRtFullMergedFormsFor(td)
+    val forms = xaAirRtFullMergedFormsForLazy(td)
     val maps = xaAirRtRawBuildMapsAndLbls(
         forms,
         emptyMap(),

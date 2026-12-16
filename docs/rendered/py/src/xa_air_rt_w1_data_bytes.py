@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 35 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -11007,8 +11007,7 @@ def xa_air_rt_w1d_mgrp_1():
         ]
     ]
 
-# Combined numeric template table for w1_data_bytes routines.
-# local
+# Combined numeric template table for w1_data_bytes routines (exported for lazy on-demand expansion).
 def xa_air_rt_w1d_bytes_ntbl():
     return append(
         xa_air_rt_w1d_bntmpl_1(),
@@ -11018,60 +11017,50 @@ def xa_air_rt_w1d_bytes_ntbl():
         )
     )
 
-# SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
-def xa_air_rt_w1d_simd_mask_f64():
-    return xa_air_rt_w1n_expand_list(
-        xa_air_rt_w1d_mgrp_1(),
-        xa_air_rt_w1d_bytes_ntbl(),
-        xa_air_rt_w1n_stmpl(),
-        None
-    )
-
-# Public export returning the Group E bytes, typed-vector, and SIMD routine bundle.
-def xa_air_rt_w1d_bytes_routines():
-    return xa_air_rt_w1n_expand_list(
+# Raw compact Group E bytes, typed-vector, and SIMD routine list.
+# local
+def xa_air_rt_w1d_bgrp_all():
+    return append(
+        xa_air_rt_w1d_bgrp_1(),
         append(
-            xa_air_rt_w1d_bgrp_1(),
+            xa_air_rt_w1d_bgrp_2(),
             append(
-                xa_air_rt_w1d_bgrp_2(),
+                xa_air_rt_w1d_bgrp_3(),
                 append(
-                    xa_air_rt_w1d_bgrp_3(),
+                    xa_air_rt_w1d_bgrp_4(),
                     append(
-                        xa_air_rt_w1d_bgrp_4(),
+                        xa_air_rt_w1d_bgrp_5(),
                         append(
-                            xa_air_rt_w1d_bgrp_5(),
+                            xa_air_rt_w1d_bgrp_6(),
                             append(
-                                xa_air_rt_w1d_bgrp_6(),
+                                xa_air_rt_w1d_bgrp_7(),
                                 append(
-                                    xa_air_rt_w1d_bgrp_7(),
+                                    xa_air_rt_w1d_bgrp_8(),
                                     append(
-                                        xa_air_rt_w1d_bgrp_8(),
+                                        xa_air_rt_w1d_bgrp_9(),
                                         append(
-                                            xa_air_rt_w1d_bgrp_9(),
+                                            xa_air_rt_w1d_bgrp_10(),
                                             append(
-                                                xa_air_rt_w1d_bgrp_10(),
+                                                xa_air_rt_w1d_bgrp_11(),
                                                 append(
-                                                    xa_air_rt_w1d_bgrp_11(),
+                                                    xa_air_rt_w1d_bgrp_12(),
                                                     append(
-                                                        xa_air_rt_w1d_bgrp_12(),
+                                                        xa_air_rt_w1d_bgrp_13(),
                                                         append(
-                                                            xa_air_rt_w1d_bgrp_13(),
+                                                            xa_air_rt_w1d_bgrp_14(),
                                                             append(
-                                                                xa_air_rt_w1d_bgrp_14(),
+                                                                xa_air_rt_w1d_bgrp_15(),
                                                                 append(
-                                                                    xa_air_rt_w1d_bgrp_15(),
+                                                                    xa_air_rt_w1d_bgrp_16(),
                                                                     append(
-                                                                        xa_air_rt_w1d_bgrp_16(),
+                                                                        xa_air_rt_w1d_bgrp_17(),
                                                                         append(
-                                                                            xa_air_rt_w1d_bgrp_17(),
+                                                                            xa_air_rt_w1d_bgrp_18(),
                                                                             append(
-                                                                                xa_air_rt_w1d_bgrp_18(),
+                                                                                xa_air_rt_w1d_bgrp_19(),
                                                                                 append(
-                                                                                    xa_air_rt_w1d_bgrp_19(),
-                                                                                    append(
-                                                                                        xa_air_rt_w1d_bgrp_20(),
-                                                                                        append(xa_air_rt_w1d_bgrp_21(), append(xa_air_rt_w1d_bgrp_22(), xa_air_rt_w1d_bgrp_23()))
-                                                                                    )
+                                                                                    xa_air_rt_w1d_bgrp_20(),
+                                                                                    append(xa_air_rt_w1d_bgrp_21(), append(xa_air_rt_w1d_bgrp_22(), xa_air_rt_w1d_bgrp_23()))
                                                                                 )
                                                                             )
                                                                         )
@@ -11090,9 +11079,28 @@ def xa_air_rt_w1d_bytes_routines():
                     )
                 )
             )
-        ),
+        )
+    )
+
+# SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
+def xa_air_rt_w1d_simd_mask_f64():
+    return xa_air_rt_w1n_expand_list(
+        xa_air_rt_w1d_mgrp_1(),
         xa_air_rt_w1d_bytes_ntbl(),
         xa_air_rt_w1n_stmpl(),
         None
     )
+
+# Public export returning the Group E bytes, typed-vector, and SIMD routine bundle (eagerly expanded).
+def xa_air_rt_w1d_bytes_routines():
+    return xa_air_rt_w1n_expand_list(
+        xa_air_rt_w1d_bgrp_all(),
+        xa_air_rt_w1d_bytes_ntbl(),
+        xa_air_rt_w1n_stmpl(),
+        None
+    )
+
+# Lazy Group E bytes, typed-vector, and SIMD routines expanded on demand only when reachable.
+def xa_air_rt_w1d_bytes_routines_lazy():
+    return xa_air_rt_w1n_lazy_list(xa_air_rt_w1d_bgrp_all(), sym("w1d"), xa_air_rt_w1d_bytes_ntbl(), None)
 

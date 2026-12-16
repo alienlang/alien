@@ -969,13 +969,13 @@ func xaCompRtParFullWorker(_ task: Any?) -> Any? {
         if starts != nil {
             return xaCompRtTmplChunkLoop(starts, xaCmodXcmid(m0), m0, 0, nil, nil, nil, nil, tmpl)
         } else {
-            let fullForms = xaAirRtFullMergedForms()
+            let fullForms = xaAirRtFullMergedFormsLazy()
             let sigs = xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs())
             let fullLblMap = xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, [:]))
             let rtDm = xaBeX64BuildDataMapLoop(rtData, [:])
             let target = xaAirRaTargetX64()
             return xaAirParRtLowerCompileLoop(
-                rtRforms,
+                xaAirRtW1nExpandLazyForms(rtRforms, nil),
                 "x86-64",
                 sigs,
                 nil,

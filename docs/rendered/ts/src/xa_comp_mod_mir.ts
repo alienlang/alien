@@ -1190,7 +1190,7 @@ export function xaCompRtFullFastLoop(forms: unknown, dataRev: unknown, rformsRev
 
 /** Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy). */
 export function xaCompRtFullFast(): unknown {
-  const r = xaCompRtFullFastLoop(xaAirRtFullMergedForms(), null, null, new Map());
+  const r = xaCompRtFullFastLoop(xaAirRtFullMergedFormsLazy(), null, null, new Map());
   return [nth(0n, r), nth(1n, r), null, nth(2n, r)];
 }
 
@@ -1888,11 +1888,11 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
     } else {
       const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
       const tmplFull = ((tmpl === null) ? null : xaCompTmplMaterializeAll(tmpl));
-      const fullForms = xaAirRtFullMergedForms();
+      const fullForms = xaAirRtFullMergedFormsLazy();
       const sigs1 = ((sigs === null) ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs);
       const flm1 = ((sigs === null) ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map())) : fnLblMap);
       const dm1 = ((dataMap === null) ? xaBeX64BuildDataMapLoop(modData, new Map()) : dataMap);
-      const tasks = xaAirSplitChunksRr(xaAirRtNamedForms(rforms), nworkers, id0, 10000000n, cmodw, flm1, dm1, sigs1, [targetS, bcloTbl, tmplFull, xaAirRtFpreTable()]);
+      const tasks = xaAirSplitChunksRr(xaAirRtW1nExpandLazyForms(xaAirRtNamedForms(rforms), null), nworkers, id0, 10000000n, cmodw, flm1, dm1, sigs1, [targetS, bcloTbl, tmplFull, xaAirRtFpreTable()]);
       const resVec = (
         (nworkers === 1n)
           ? [xaAirParRtLowerCompileChunk(al_at(tasks, 0n))]
@@ -1932,11 +1932,11 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
       ];
     }
   } else {
-    const fullForms = ((sigs === null) ? xaAirRtFullMergedForms() : null);
+    const fullForms = ((sigs === null) ? xaAirRtFullMergedFormsLazy() : null);
     const sigs1 = ((sigs === null) ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs);
     const flm1 = ((sigs === null) ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map())) : fnLblMap);
     const dm1 = ((dataMap === null) ? xaBeX64BuildDataMapLoop(modData, new Map()) : dataMap);
-    const res = xaAirParRtLowerCompileLoop(xaAirRtNamedForms(rforms), targetS, sigs1, bcloTbl, flm1, dm1, cmod, sst0, null, xaAirRaTargetX64(), null, null);
+    const res = xaAirParRtLowerCompileLoop(xaAirRtW1nExpandLazyForms(xaAirRtNamedForms(rforms), null), targetS, sigs1, bcloTbl, flm1, dm1, cmod, sst0, null, xaAirRaTargetX64(), null, null);
     return [head(res), nth(1n, res), nth(3n, res)];
   }
 }

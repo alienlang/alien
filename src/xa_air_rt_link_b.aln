@@ -478,7 +478,7 @@
 ;; alternatives, and `compact-lib` (or `(compact-lib . alts)`) additionally drops unused error/arena/concurrency roots
 ;; for `--lib` objects. Always preserve complete signatures and the original ABI labels.
 (def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots link-mode index)
-  (let* ((forms (xa-air-rt-full-merged-forms-for target))
+  (let* ((forms (xa-air-rt-full-merged-forms-for-lazy target))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
          (alias-m0 (nth 1 maps))
@@ -973,7 +973,7 @@
                                      (xa-sb-get-val key bclo-tbl) nil)))
                           (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
                        (deps (cdr deps))
-                       (t (xa-air-rt-raw-scan-body (xa-sb-get-val canon body-m) target bclo-tbl rest)))))
+                       (t (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (xa-sb-get-val canon body-m)) target bclo-tbl rest)))))
           (xa-air-rt-raw-worklist-indexed next visited1 alias-m body-m target bclo-tbl index))))))
 
 ;; Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.

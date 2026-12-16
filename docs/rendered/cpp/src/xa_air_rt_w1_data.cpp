@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 85 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 87 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -12163,8 +12163,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
-[[nodiscard]] AlVal xa_air_rt_w1d_routines() {
+/// Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_routines_with(auto bytes_rs) {
   [[maybe_unused]] const auto _x_th_1 = xa_air_rt_w1d_helper_routines();
   [[maybe_unused]] const auto _x_th_2 = xa_append_fast(xa_air_rt_w1d_map_routines(), _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_append_fast(xa_air_rt_w1d_slice_routines(), _x_th_2);
@@ -12173,7 +12174,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   [[maybe_unused]] const auto _x_th_6 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), _x_th_5);
   [[maybe_unused]] const auto _x_th_7 = xa_append_fast(xa_air_rt_w1d_u8_2d_routines(), _x_th_6);
   [[maybe_unused]] const auto _x_th_8 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), _x_th_7);
-  [[maybe_unused]] const auto _x_th_9 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), _x_th_8);
+  [[maybe_unused]] const auto _x_th_9 = xa_append_fast(bytes_rs, _x_th_8);
   [[maybe_unused]] const auto _x_th_10 = xa_append_fast(xa_air_rt_w1d_html_scan_routines(), _x_th_9);
   [[maybe_unused]] const auto _x_th_11 = xa_append_fast(xa_air_rt_w1d_beam(), _x_th_10);
   [[maybe_unused]] const auto _x_th_12 = xa_append_fast(xa_air_rt_w1d_rng(), _x_th_11);
@@ -12202,5 +12203,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     _x_th_15
   );
+}
+
+/// Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
+[[nodiscard]] AlVal xa_air_rt_w1d_routines() {
+  return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines());
+}
+
+/// Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+[[nodiscard]] AlVal xa_air_rt_w1d_routines_lazy() {
+  return xa_air_rt_w1d_routines_with(xa_air_rt_w1d_bytes_routines_lazy());
 }
 

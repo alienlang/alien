@@ -11828,7 +11828,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else {
     const auto nm = al_head(ks);
     const auto bh = al_if(al_truthy(xa_be_wasm_generic_f64_hub_p(nm)), [&]() { return nullptr; }, [&]() { return xa_sb_get(nm, body_m); });
-    const auto refs = al_if(al_is_null(bh), [&]() { return nullptr; }, [&]() { return xa_air_rt_raw_scan_body(al_tail(bh), td, bclo_tbl, nullptr); });
+    const auto refs = [&]() -> AlVal {
+      if (al_is_null(bh)) {
+        return nullptr;
+      } else {
+        return xa_air_rt_raw_scan_body(
+          xa_air_rt_w1n_expand_lazy_body(al_tail(bh)),
+          td,
+          bclo_tbl,
+          nullptr
+        );
+      }
+    }();
     if (al_truthy(xa_air_v_in_list_p("rt_f64_box", refs)) ||
       al_truthy(xa_air_v_in_list_p("rt_w1d_f64_box", refs))) {
       return true;
@@ -12287,7 +12298,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         vis,
         ovr_set,
         want_ovr,
-        al_if(al_truthy(keep), [&]() { return al_cons(f, acc); }, [&]() { return acc; })
+        al_if(al_truthy(keep), [&]() { return al_cons(xa_air_rt_w1n_expand_if_lazy(f), acc); }, [&]() { return acc; })
       );
     } else {
       return xa_be_wasm_pick_forms(al_tail(forms), vis, ovr_set, want_ovr, acc);
@@ -13021,7 +13032,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_wasm_build_rt_general(auto td, auto cmod, auto roots, auto own_base, auto bclo_refs0, auto bclo_tbl, auto caps0, auto ffi_fix_p, auto mcu_p) {
   const auto wo = al_nth(int64_t{8}, td);
   const auto compact_p = ((!al_is_null(wo)) && (!(al_is_null(al_get(wo, "compact")))));
-  const auto forms = xa_air_rt_full_merged_forms_for(td);
+  const auto forms = xa_air_rt_full_merged_forms_for_lazy(td);
   const auto maps = xa_air_rt_raw_build_maps_and_lbls(
     forms,
     AlMap{},

@@ -1055,13 +1055,13 @@ pub fn xa_comp_rt_par_full_worker(task: Val) -> Val {
         xa_comp_rt_tmpl_chunk_loop(starts, xa_cmod_xcmid(m0), m0, 0, None, None, None, None, tmpl)
     } else {
         {
-            let full_forms = xa_air_rt_full_merged_forms();
+            let full_forms = xa_air_rt_full_merged_forms_lazy();
             let sigs = xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs());
             let full_lbl_map = xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, HashMap::new()));
             let rt_dm = xa_be_x64_build_data_map_loop(rt_data, HashMap::new());
             let target = xa_air_ra_target_x64();
             xa_air_par_rt_lower_compile_loop(
-                rt_rforms,
+                xa_air_rt_w1n_expand_lazy_forms(rt_rforms, None),
                 "x86-64",
                 sigs,
                 None,

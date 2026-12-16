@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 117 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -167,13 +167,14 @@ function xaAirRtFullDataFormsPal(pal) {
   );
 }
 
-/** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
-function xaAirRtFullMergedForms() {
+/** Internal helper assembling merged runtime forms with caller-supplied w1n/w1d routine lists (eager or lazy). */
+// local
+function xaAirRtFullMergedFormsWith(w1nRs, w1dRs) {
   const dlist = xaAirRtFullDataForms();
   const routineLists = [
     xaAirRtCoreRoutines(),
-    xaAirRtW1nRoutines(),
-    xaAirRtW1dRoutines(),
+    w1nRs,
+    w1dRs,
     xaAirRtW1sRoutines(),
     xaAirRtW1fRoutines(),
     xaAirRtW1uRoutines(),
@@ -183,6 +184,16 @@ function xaAirRtFullMergedForms() {
   ];
   const routines = xaAirRtMergeRoutineGroups(routineLists, null);
   return xaAppendFast(dlist, routines);
+}
+
+/** Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL. */
+function xaAirRtFullMergedForms() {
+  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutines(), xaAirRtW1dRoutines());
+}
+
+/** Lazy variant keeping w1_num and w1_data_bytes compact routine bodies unexpanded until actually reachable. */
+function xaAirRtFullMergedFormsLazy() {
+  return xaAirRtFullMergedFormsWith(xaAirRtW1nRoutinesLazy(), xaAirRtW1dRoutinesLazy());
 }
 
 /** Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map. */
@@ -238,8 +249,9 @@ function xaAirRtTargetAppleA64P(target) {
   return ((!(xaAirRtInListP("aarch64", ch) === null)) ? xaAirRtTargetAppleP(target) : null);
 }
 
-/** Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs. */
-function xaAirRtFullMergedFormsFor(target) {
+/** Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies). */
+// local
+function xaAirRtFullMergedFormsForOpt(target, lazyP) {
   if (al_truthy(xaAirRtTargetWindowsP(target))) {
     const dataList = [
       xaAirRtCoreData(),
@@ -255,8 +267,8 @@ function xaAirRtFullMergedFormsFor(target) {
     ];
     const routineLists = [
       xaAirRtCoreRoutines(),
-      xaAirRtW1nRoutines(),
-      xaAirRtW1dRoutines(),
+      (al_truthy(lazyP) ? xaAirRtW1nRoutinesLazy() : xaAirRtW1nRoutines()),
+      (al_truthy(lazyP) ? xaAirRtW1dRoutinesLazy() : xaAirRtW1dRoutines()),
       xaAirRtW1dAeadNonx64Stubs(),
       xaAirRtW1dModexpNonx64Stubs(),
       xaAirRtW1sRoutines(),
@@ -272,7 +284,7 @@ function xaAirRtFullMergedFormsFor(target) {
     const routines = xaAirRtMergeRoutineGroups(routineLists, null);
     return xaAppendFast(dlist, routines);
   } else {
-    const f0 = xaAirRtFullMergedForms();
+    const f0 = (al_truthy(lazyP) ? xaAirRtFullMergedFormsLazy() : xaAirRtFullMergedForms());
     const f1 = (al_truthy(xaAirRtTargetX64SysvP(target)) ? f0 : (al_truthy(xaAirRtTargetA64HwAeadP(target)) ? xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadA64Stubs()), xaAirRtW1dModexpNonx64Stubs()) : (al_truthy(xaAirRtTargetAppleA64P(target)) ? xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadAppleStubs()), xaAirRtW1dModexpNonx64Stubs()) : xaAppendFast(xaAppendFast(f0, xaAirRtW1dAeadNonx64Stubs()), xaAirRtW1dModexpNonx64Stubs()))));
     if (al_truthy(xaAirRtTargetX64SysvP(target))) {
       return f1;
@@ -280,6 +292,16 @@ function xaAirRtFullMergedFormsFor(target) {
       return xaAppendFast(f1, xaAirRtPalFfiBmi2Nonx64Stubs());
     }
   }
+}
+
+/** Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs. */
+function xaAirRtFullMergedFormsFor(target) {
+  return xaAirRtFullMergedFormsForOpt(target, null);
+}
+
+/** Lazy target-specific merged runtime forms keeping compact w1_num/w1_data_bytes bodies unexpanded until reachable. */
+function xaAirRtFullMergedFormsForLazy(target) {
+  return xaAirRtFullMergedFormsForOpt(target, true);
 }
 
 /** Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target. */
@@ -318,7 +340,7 @@ function xaAirRtHdrLblLoop(forms, acc) {
 
 /** Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers. */
 function xaAirRtFullFnLblMap() {
-  return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(xaAirRtFullMergedForms(), new Map()));
+  return xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(xaAirRtFullMergedFormsLazy(), new Map()));
 }
 
 /** Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors. */
@@ -1310,6 +1332,8 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
       return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
     } else if ((!pairp(form))) {
       return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
+    } else if (al_eq(head(form), sym("xa-lazy-rt"))) {
+      return xaAirRtRawScanBody(xaObjWasmBs(xaAirRtW1nExpandLazyBody([form]), rem), target, bcloTbl, acc);
     } else if ((!al_truthy(xaAirProperListP(form)))) {
       return xaAirRtRawScanBody(cons(head(form), cons(tail(form), rem)), target, bcloTbl, acc);
     } else {
@@ -1437,7 +1461,11 @@ function xaAirRtRawWorklist(wl, visited, aliasM, bodyM, target, bcloTbl) {
       } else {
         const visited1 = xaSbPut(cname, true, visited);
         const bh = xaSbGet(cname, bodyM);
-        const refs = ((bh === null) ? null : xaAirRtRawScanBody(tail(bh), target, bcloTbl, null));
+        const refs = (
+          (bh === null)
+            ? null
+            : xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(tail(bh)), target, bcloTbl, null)
+        );
         return xaAirRtRawWorklist(xaRevPrepend(refs, rest), visited1, aliasM, bodyM, target, bcloTbl);
       }
     }
@@ -1452,7 +1480,7 @@ function xaAirRtRawFilterForms(forms, visited, acc) {
     const f = head(forms);
     if ((pairp(f) && al_equal(xaAirRtKwStr(head(f)), "routine"))) {
       const nm = xaAirRtRoutineName(f);
-      return xaAirRtRawFilterForms(tail(forms), visited, ((xaSbGet(nm, visited) === null) ? acc : cons(f, acc)));
+      return xaAirRtRawFilterForms(tail(forms), visited, ((xaSbGet(nm, visited) === null) ? acc : cons(xaAirRtW1nExpandIfLazy(f), acc)));
     } else {
       return xaAirRtRawFilterForms(tail(forms), visited, cons(f, acc));
     }
