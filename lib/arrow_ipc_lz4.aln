@@ -626,21 +626,25 @@
                       (values -1 0)))))))))))
 
   ;; Zero-sub raw LZ4 block decompression directly into a fresh !u8-vec of capacity cap + 48 (for Parquet LZ4_RAW);
-  ;; returns empty u8-vec on any mismatch or error so callers can cleanly fall back.
+  ;; validates empty-block token and 255x LZ4 expansion bound upfront, returning empty u8-vec on any mismatch or error.
   (def block-decompress-to-u8-cap ((s str) (p i64) (end i64) (raw i64) (cap i64)) -> !u8-vec
     (cond
-      ((or (not (range-ok? s p end)) (fx< raw 0) (fx> raw cap) (fx> cap 16777216)) (u8-vec-make 0 0))
-      ((fx= raw 0) (if (fx= p end) (u8-vec-make cap 0) (u8-vec-make 0 0)))
+      ((or (not (range-ok? s p end)) (fx< raw 0) (fx> raw cap) (fx> cap 16777216) (fx> raw (fx* (fx- end p) 255)))
+       (u8-vec-make 0 0))
+      ((fx= raw 0)
+       (if (and (fx= (fx- end p) 1) (fx= (byte s p) 0)) (u8-vec-make (fx+ cap 48) 0) (u8-vec-make 0 0)))
       (t (let* (((d1 !u8-vec) (dec-block (u8-vec-make (fx+ cap 48) 0) s p end 0 0 raw -1))
                 (st (u8-vec-u32-at d1 (fx- (u8-vec-len d1) 4))))
            (if (fx= st raw) d1 (u8-vec-make 0 0))))))
 
-  ;; Zero-sub raw LZ4 block decompression for s[p..end) into exact raw bytes, falling back to lib/lz4 on edge cases.
+  ;; Zero-sub raw LZ4 block decompression for s[p..end) into exact raw bytes; validates empty-block token and 255x bound.
   (def block-decompress-range ((s str) (p i64) (end i64) (raw i64)) -> (r/Result str str)
     (cond
       ((not (range-ok? s p end)) (r/Err "lz4: input range out of bounds"))
-      ((and (fx= raw 0) (fx= p end)) (r/Ok ""))
-      ((or (fx<= raw 0) (fx> raw 16777216)) (lz4/block-decompress-limit (sub s p end) raw))
+      ((fx= raw 0)
+       (if (and (fx= (fx- end p) 1) (fx= (byte s p) 0)) (r/Ok "") (r/Err "lz4: invalid empty block")))
+      ((or (fx< raw 0) (fx> raw 16777216) (fx> raw (fx* (fx- end p) 255)))
+       (lz4/block-decompress-limit (sub s p end) raw))
       (t (let* (((d1 !u8-vec) (dec-block (u8-vec-make (fx+ raw 48) 0) s p end 0 0 raw -1))
                 (st (u8-vec-u32-at d1 (fx- (u8-vec-len d1) 4))))
            (if (fx= st raw)
