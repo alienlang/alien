@@ -4601,7 +4601,7 @@ private func xaAirRtW1r5JpegProgDcRoutine() -> Any? {
                                         [
                                             "progn",
                                             ["store", "i64", ["i64->ptr", "dp"], ["+", "doff", 56], "roff"],
-                                            ["call-void", "rt_w1r5_jpeg_prog_dc_sw", "dp", "rp", "pp", "doff"]
+                                            ["call-void", "rt_r5_jdec_hw", ["or", 15, ["shl", 9, 4]], "dp", "rp", "pp", "doff"]
                                         ]
                                     ]
                                 ]
@@ -4840,7 +4840,7 @@ private func xaAirRtW1r5JpegProgSafeRoutine() -> Any? {
                                 [
                                     "if",
                                     ["!=", ["and", "fl", 4], 0],
-                                    ["call-void", "rt_w1r5_jpeg_prog_safe_sw", "dp", "rp", "pp", "nblks"]
+                                    ["call-void", "rt_r5_jdec_hw", ["or", 15, ["shl", 10, 4]], "dp", "rp", "pp", "nblks"]
                                 ]
                             ]
                         ],
@@ -5397,7 +5397,11 @@ private func xaAirRtW1r5JpegProgExtRoutine() -> Any? {
                                 [
                                     "if",
                                     ["!=", ["and", "fl", 4], 0],
-                                    ["call-void", "rt_w1r5_jpeg_prog_ac_sw", "mode", "dp", "rp", "pp", "st_off", "send"]
+                                    [
+                                        "let",
+                                        [["fbm", "i64", ["or", 15, ["or", ["shl", ["+", 6, "mode"], 4], ["shl", "send", 12]]]]],
+                                        ["call-void", "rt_r5_jdec_hw", "fbm", "dp", "rp", "pp", "st_off"]
+                                    ]
                                 ]
                             ]
                         ],

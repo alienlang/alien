@@ -6173,7 +6173,15 @@ def xa_air_rt_w1r5_jpeg_prog_dc_routine():
                                         [
                                             sym("progn"),
                                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("dp")], [sym("+"), sym("doff"), 56], sym("roff")],
-                                            [sym("call-void"), "rt_w1r5_jpeg_prog_dc_sw", sym("dp"), sym("rp"), sym("pp"), sym("doff")]
+                                            [
+                                                sym("call-void"),
+                                                "rt_r5_jdec_hw",
+                                                [sym("or"), 15, [sym("shl"), 9, 4]],
+                                                sym("dp"),
+                                                sym("rp"),
+                                                sym("pp"),
+                                                sym("doff")
+                                            ]
                                         ]
                                     ]
                                 ]
@@ -6465,7 +6473,15 @@ def xa_air_rt_w1r5_jpeg_prog_safe_routine():
                                 [
                                     sym("if"),
                                     [sym("!="), [sym("and"), sym("fl"), 4], 0],
-                                    [sym("call-void"), "rt_w1r5_jpeg_prog_safe_sw", sym("dp"), sym("rp"), sym("pp"), sym("nblks")]
+                                    [
+                                        sym("call-void"),
+                                        "rt_r5_jdec_hw",
+                                        [sym("or"), 15, [sym("shl"), 10, 4]],
+                                        sym("dp"),
+                                        sym("rp"),
+                                        sym("pp"),
+                                        sym("nblks")
+                                    ]
                                 ]
                             ]
                         ],
@@ -7251,14 +7267,19 @@ def xa_air_rt_w1r5_jpeg_prog_ext_routine():
                                 sym("if"),
                                 [sym("!="), [sym("and"), sym("fl"), 4], 0],
                                 [
-                                    sym("call-void"),
-                                    "rt_w1r5_jpeg_prog_ac_sw",
-                                    sym("mode"),
-                                    sym("dp"),
-                                    sym("rp"),
-                                    sym("pp"),
-                                    sym("st_off"),
-                                    sym("send")
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("fbm"),
+                                            sym("i64"),
+                                            [
+                                                sym("or"),
+                                                15,
+                                                [sym("or"), [sym("shl"), [sym("+"), 6, sym("mode")], 4], [sym("shl"), sym("send"), 12]]
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("call-void"), "rt_r5_jdec_hw", sym("fbm"), sym("dp"), sym("rp"), sym("pp"), sym("st_off")]
                                 ]
                             ]
                         ]

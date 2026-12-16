@@ -3942,7 +3942,7 @@ xa_air_rt_w1r5_jpeg_prog_dc_routine() ->
                                         [
                                             progn,
                                             [store, i64, ['i64->ptr', dp], ['+', doff, 56], roff],
-                                            ['call-void', "rt_w1r5_jpeg_prog_dc_sw", dp, rp, pp, doff]
+                                            ['call-void', "rt_r5_jdec_hw", ['or', 15, [shl, 9, 4]], dp, rp, pp, doff]
                                         ]
                                     ]
                                 ]
@@ -4140,7 +4140,11 @@ xa_air_rt_w1r5_jpeg_prog_safe_routine() ->
                             [
                                 'let',
                                 [[fl, i64, [call, "rt_w1f_media_hw_flags"]]],
-                                ['if', ['!=', ['and', fl, 4], 0], ['call-void', "rt_w1r5_jpeg_prog_safe_sw", dp, rp, pp, nblks]]
+                                [
+                                    'if',
+                                    ['!=', ['and', fl, 4], 0],
+                                    ['call-void', "rt_r5_jdec_hw", ['or', 15, [shl, 10, 4]], dp, rp, pp, nblks]
+                                ]
                             ]
                         ],
                         [
@@ -4669,7 +4673,11 @@ xa_air_rt_w1r5_jpeg_prog_ext_routine() ->
                                 [
                                     'if',
                                     ['!=', ['and', fl, 4], 0],
-                                    ['call-void', "rt_w1r5_jpeg_prog_ac_sw", mode, dp, rp, pp, st_off, send]
+                                    [
+                                        'let',
+                                        [[fbm, i64, ['or', 15, ['or', [shl, ['+', 6, mode], 4], [shl, send, 12]]]]],
+                                        ['call-void', "rt_r5_jdec_hw", fbm, dp, rp, pp, st_off]
+                                    ]
                                 ]
                             ]
                         ],
