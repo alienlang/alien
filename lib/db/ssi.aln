@@ -61,15 +61,153 @@
     (rw-out (map i64 bool))
     (state SsiState))
 
-  ;; Pure SSI coordinator owning the latest committed DbSnap and retained SIREAD transaction table.
-  (struct SsiMgr
+  ;; Pure SSI coordinator owning the latest committed DbSnap, retained SIREAD table, and secondary conflict indexes.
+  (struct SsiMgrCore
     (snap st/DbSnap)
     (commit-seq i64)
     (next-txn-id i64)
     (txns (map i64 SsiTxn))
     (active-ids (map i64 bool))
     (aborted-count i64)
-    (committed-count i64))
+    (committed-count i64)
+    (write-idx (map str (map i64 bool)))
+    (table-write-idx (map i64 (map i64 bool)))
+    (key-read-idx (map str (map i64 bool)))
+    (pred-read-idx (map i64 (map i64 bool))))
+
+  ;; Public SSI coordinator type alias preserving exact SsiMgr API compatibility.
+  (type SsiMgr SsiMgrCore)
+
+  ;; True when x is an SsiMgr value.
+  (def (ssimgr-p a) ((x a)) -> bool (ssimgrcore-p x))
+
+  ;; Return the latest committed DbSnap owned by mgr.
+  (def ssimgr-snap ((mgr SsiMgr)) -> st/DbSnap (ssimgrcore-snap mgr))
+
+  ;; Return the latest committed version sequence number of mgr.
+  (def ssimgr-commit-seq ((mgr SsiMgr)) -> i64 (ssimgrcore-commit-seq mgr))
+
+  ;; Return the next transaction ID to be allocated by mgr.
+  (def ssimgr-next-txn-id ((mgr SsiMgr)) -> i64 (ssimgrcore-next-txn-id mgr))
+
+  ;; Return the map of retained transaction descriptors in mgr.
+  (def ssimgr-txns ((mgr SsiMgr)) -> (map i64 SsiTxn) (ssimgrcore-txns mgr))
+
+  ;; Return the map of currently active transaction IDs in mgr.
+  (def ssimgr-active-ids ((mgr SsiMgr)) -> (map i64 bool) (ssimgrcore-active-ids mgr))
+
+  ;; Return the cumulative count of aborted transactions recorded by mgr.
+  (def ssimgr-aborted-count ((mgr SsiMgr)) -> i64 (ssimgrcore-aborted-count mgr))
+
+  ;; Return the cumulative count of committed transactions recorded by mgr.
+  (def ssimgr-committed-count ((mgr SsiMgr)) -> i64 (ssimgrcore-committed-count mgr))
+
+  ;; Return the secondary key-str -> writer-txn-ids index of mgr.
+  (def- mgr-write-idx ((mgr SsiMgr)) -> (map str (map i64 bool)) (ssimgrcore-write-idx mgr))
+
+  ;; Return the secondary table-id -> writer-txn-ids index of mgr.
+  (def- mgr-table-write-idx ((mgr SsiMgr)) -> (map i64 (map i64 bool)) (ssimgrcore-table-write-idx mgr))
+
+  ;; Return the secondary key-str -> point-reader-txn-ids index of mgr.
+  (def- mgr-key-read-idx ((mgr SsiMgr)) -> (map str (map i64 bool)) (ssimgrcore-key-read-idx mgr))
+
+  ;; Return the secondary table-id -> range/table-reader-txn-ids index of mgr.
+  (def- mgr-pred-read-idx ((mgr SsiMgr)) -> (map i64 (map i64 bool)) (ssimgrcore-pred-read-idx mgr))
+
+  ;; Insert tid into a string-keyed secondary txn-id index.
+  (def- idx-add-str ((idx (map str (map i64 bool))) (k str) (tid i64)) -> (map str (map i64 bool))
+    (let ((s (get idx k)))
+      (put idx k (put (if (null s) (map) s) tid t))))
+
+  ;; Remove tid from a string-keyed secondary txn-id index, pruning empty buckets.
+  (def- idx-del-str ((idx (map str (map i64 bool))) (k str) (tid i64)) -> (map str (map i64 bool))
+    (let ((s (get idx k)))
+      (if (null s)
+        idx
+        (let ((s1 (del s tid)))
+          (if (fx= (len s1) 0) (del idx k) (put idx k s1))))))
+
+  ;; Insert tid into an i64-keyed secondary txn-id index.
+  (def- idx-add-i64 ((idx (map i64 (map i64 bool))) (k i64) (tid i64)) -> (map i64 (map i64 bool))
+    (let ((s (get idx k)))
+      (put idx k (put (if (null s) (map) s) tid t))))
+
+  ;; Remove tid from an i64-keyed secondary txn-id index, pruning empty buckets.
+  (def- idx-del-i64 ((idx (map i64 (map i64 bool))) (k i64) (tid i64)) -> (map i64 (map i64 bool))
+    (let ((s (get idx k)))
+      (if (null s)
+        idx
+        (let ((s1 (del s tid)))
+          (if (fx= (len s1) 0) (del idx k) (put idx k s1))))))
+
+  ;; Register one PredLock in the key-read and pred-read secondary indexes.
+  (def- idx-add-lock ((kr (map str (map i64 bool))) (pr (map i64 (map i64 bool)))
+                      (pl PredLock) (tid i64)) -> (values (map str (map i64 bool)) (map i64 (map i64 bool)))
+    (match pl
+      ((PredKey t0 k0) (values (idx-add-str kr (key-str t0 k0) tid) pr))
+      ((PredRange t0 _ _) (values kr (idx-add-i64 pr t0 tid)))
+      ((PredTable t0) (values kr (idx-add-i64 pr t0 tid)))))
+
+  ;; Add all read locks of a transaction into the key-read and pred-read secondary indexes.
+  (def- idx-add-locks ((locks (list PredLock)) (tid i64) (kr (map str (map i64 bool)))
+                       (pr (map i64 (map i64 bool)))) -> (values (map str (map i64 bool)) (map i64 (map i64 bool)))
+    (if (null locks)
+      (values kr pr)
+      (bind (kr1 pr1) (idx-add-lock kr pr (car locks) tid)
+        (idx-add-locks (cdr locks) tid kr1 pr1))))
+
+  ;; Remove all read locks of a transaction from the key-read and pred-read secondary indexes.
+  (def- idx-del-locks ((locks (list PredLock)) (tid i64) (kr (map str (map i64 bool)))
+                       (pr (map i64 (map i64 bool)))) -> (values (map str (map i64 bool)) (map i64 (map i64 bool)))
+    (if (null locks)
+      (values kr pr)
+      (match (car locks)
+        ((PredKey t0 k0) (idx-del-locks (cdr locks) tid (idx-del-str kr (key-str t0 k0) tid) pr))
+        ((PredRange t0 _ _) (idx-del-locks (cdr locks) tid kr (idx-del-i64 pr t0 tid)))
+        ((PredTable t0) (idx-del-locks (cdr locks) tid kr (idx-del-i64 pr t0 tid))))))
+
+  ;; Remove all write keys of a transaction from the write-key and table-write secondary indexes.
+  (def- idx-del-writes ((wkeys (map str bool)) (tid i64) (wi (map str (map i64 bool)))
+                        (twi (map i64 (map i64 bool)))) -> (values (map str (map i64 bool)) (map i64 (map i64 bool)))
+    (if (fx= (len wkeys) 0)
+      (values wi twi)
+      (let ((wi1 (map-fold (lambda ((a (map str (map i64 bool))) (ks str) (_v bool)) -> (map str (map i64 bool))
+                             (idx-del-str a ks tid))
+                           wi wkeys))
+            (twi1 (map-fold (lambda ((a (map i64 (map i64 bool))) (ks str) (_v bool)) -> (map i64 (map i64 bool))
+                              (bind (t0 _pk ok) (parse-key-str ks)
+                                (if ok (idx-del-i64 a t0 tid) a)))
+                            twi wkeys)))
+        (values wi1 twi1))))
+
+  ;; Construct an SsiMgr from explicit fields, rebuilding secondary conflict indexes from retained non-aborted txns.
+  (def make-ssimgr ((snap st/DbSnap) (commit-seq i64) (next-txn-id i64) (txns (map i64 SsiTxn))
+                    (active-ids (map i64 bool)) (aborted-count i64) (committed-count i64)) -> SsiMgr
+    (if (fx= (len txns) 0)
+      (make-ssimgrcore snap commit-seq next-txn-id txns active-ids aborted-count committed-count (map) (map) (map) (map))
+      (let* ((wi (map-fold (lambda ((a (map str (map i64 bool))) (tid i64) (tx SsiTxn)) -> (map str (map i64 bool))
+                             (if (aborted-state-p (ssitxn-state tx))
+                               a
+                               (map-fold (lambda ((m (map str (map i64 bool))) (ks str) (_v bool)) -> (map str (map i64 bool))
+                                           (idx-add-str m ks tid))
+                                         a (ssitxn-write-keys tx))))
+                           (map) txns))
+             (twi (map-fold (lambda ((a (map i64 (map i64 bool))) (tid i64) (tx SsiTxn)) -> (map i64 (map i64 bool))
+                              (if (aborted-state-p (ssitxn-state tx))
+                                a
+                                (map-fold (lambda ((m (map i64 (map i64 bool))) (ks str) (_v bool)) -> (map i64 (map i64 bool))
+                                            (bind (t0 _pk ok) (parse-key-str ks)
+                                              (if ok (idx-add-i64 m t0 tid) m)))
+                                          a (ssitxn-write-keys tx))))
+                            (map) txns))
+             (rp (map-fold (lambda ((a (pair (map str (map i64 bool)) (map i64 (map i64 bool)))) (tid i64) (tx SsiTxn))
+                             -> (pair (map str (map i64 bool)) (map i64 (map i64 bool)))
+                             (if (aborted-state-p (ssitxn-state tx))
+                               a
+                               (bind (kr1 pr1) (idx-add-locks (ssitxn-read-locks tx) tid (car a) (cdr a))
+                                 (cons kr1 pr1))))
+                           (cons (map) (map)) txns)))
+        (make-ssimgrcore snap commit-seq next-txn-id txns active-ids aborted-count committed-count wi twi (car rp) (cdr rp)))))
 
   ;; Typed SSI error domain separating serialization failures (SQLSTATE 40001) from storage errors.
   ;; SsiSerializationFailure carries the updated SsiMgr with the failing transaction already aborted.
@@ -107,13 +245,14 @@
   (def- key-str ((tid i64) (pk i64)) -> str
     (cat (str tid) ":" (str pk)))
 
-  ;; Parse a "tid:pk" write-set key into (cons tid pk).
-  (def- parse-key-str ((k str)) -> (pair i64 i64)
+  ;; Parse a "tid:pk" write-set key into (values tid pk ok?), handling negative table IDs cleanly.
+  (def- parse-key-str ((k str)) -> (values i64 i64 bool)
     (let ((sep (string-find k ":" 0)))
       (if (fx< sep 0)
-        (cons -1 -1)
-        (cons (int (sub k 0 sep))
-              (int (sub k (fx+ sep 1) (len k)))))))
+        (values 0 0 nil)
+        (values (int (sub k 0 sep))
+                (int (sub k (fx+ sep 1) (len k)))
+                t))))
 
   ;; True when state is SsiActive.
   (def- active-state-p ((s SsiState)) -> bool
@@ -133,11 +272,11 @@
 
   ;; Construct an empty SsiMgr starting from a fresh DbSnap with the given db-uuid.
   (def ssi-empty-mgr ((db-uuid str)) -> SsiMgr
-    (make-ssimgr (st/db-empty-snap db-uuid) 0 1 (map) (map) 0 0))
+    (make-ssimgrcore (st/db-empty-snap db-uuid) 0 1 (map) (map) 0 0 (map) (map) (map) (map)))
 
   ;; Construct an SsiMgr initialized from an existing committed DbSnap.
   (def ssi-mgr-from-snap ((snap st/DbSnap)) -> SsiMgr
-    (make-ssimgr snap (st/dbsnap-tx-id snap) 1 (map) (map) 0 0))
+    (make-ssimgrcore snap (st/dbsnap-tx-id snap) 1 (map) (map) 0 0 (map) (map) (map) (map)))
 
   ;; Return the current SsiState of txn-id, or SsiAborted if pruned/unknown.
   (def ssi-txn-state ((mgr SsiMgr) (txn-id i64)) -> SsiState
@@ -152,22 +291,20 @@
   (def ssi-retained-count ((mgr SsiMgr)) -> i64
     (len (ssimgr-txns mgr)))
 
-  ;; Compute the minimum snap-ver across active transactions, or commit-seq if none are active.
-  (def- min-snap-loop ((ids (list i64)) (txns (map i64 SsiTxn)) (cur i64)) -> i64
-    (if (null ids)
-      cur
-      (let ((tx (get txns (car ids))))
-        (if (null tx)
-          (min-snap-loop (cdr ids) txns cur)
-          (let ((sv (ssitxn-snap-ver tx)))
-            (min-snap-loop (cdr ids) txns (if (fx< sv cur) sv cur)))))))
-
-  ;; Return the oldest snapshot version pinned by any currently active transaction.
+  ;; Return the oldest snapshot version pinned by any currently active transaction via O(A) map-fold.
   (def ssi-min-active-snap ((mgr SsiMgr)) -> i64
-    (let ((ids (map-keys (ssimgr-active-ids mgr))))
-      (if (null ids)
+    (let ((aids (ssimgr-active-ids mgr)))
+      (if (fx= (len aids) 0)
         (ssimgr-commit-seq mgr)
-        (min-snap-loop ids (ssimgr-txns mgr) (ssimgr-commit-seq mgr)))))
+        (let ((txns (ssimgr-txns mgr)))
+          (map-fold (lambda ((cur i64) (tid i64) (_v bool)) -> i64
+                      (let ((tx (get txns tid)))
+                        (if (null tx)
+                          cur
+                          (let ((sv (ssitxn-snap-ver tx)))
+                            (if (fx< sv cur) sv cur)))))
+                    (ssimgr-commit-seq mgr)
+                    aids)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Predicate Matching & Concurrency Helpers
@@ -187,14 +324,15 @@
       ((pred-matches-key-p (car locks) tid pk) t)
       (t (locks-match-key-p (cdr locks) tid pk))))
 
-  ;; True when predicate lock pl overlaps any key in write-keys list.
-  (def- pred-matches-wkeys-p ((pl PredLock) (wkeys (list str))) -> bool
-    (if (null wkeys)
-      nil
-      (let ((pr (parse-key-str (car wkeys))))
-        (if (pred-matches-key-p pl (car pr) (cdr pr))
-          t
-          (pred-matches-wkeys-p pl (cdr wkeys))))))
+  ;; True when any key in wkeys map lies in (table-id, [lo-pk, hi-pk]) via unordered map-fold.
+  (def- wkeys-match-range-p ((wkeys (map str bool)) (tid i64) (lo-pk i64) (hi-pk i64)) -> bool
+    (map-fold (lambda ((hit bool) (ks str) (_v bool)) -> bool
+                (if hit
+                  t
+                  (bind (t0 p0 ok) (parse-key-str ks)
+                    (and ok (fx= t0 tid) (fx>= p0 lo-pk) (fx<= p0 hi-pk)))))
+              nil
+              wkeys))
 
   ;; True when two transactions t1 and t2 are concurrent (neither committed before the other started).
   (def- txns-concurrent-p ((t1 SsiTxn) (t2 SsiTxn)) -> bool
@@ -207,13 +345,6 @@
              (t1-after-t2 (or (active-state-p (ssitxn-state t1))
                               (fx> (ssitxn-commit-ver t1) (ssitxn-snap-ver t2)))))
          (and t2-after-t1 t1-after-t2)))))
-
-  ;; True when any key in ks1 is also present in map m2.
-  (def- keys-overlap-p ((ks1 (list str)) (m2 (map str bool))) -> bool
-    (cond
-      ((null ks1) nil)
-      ((has m2 (car ks1)) t)
-      (t (keys-overlap-p (cdr ks1) m2))))
 
   ;; Add directed rw-antidependency edge reader-id --rw--> writer-id in txns map.
   (def- add-rw-edge ((txns (map i64 SsiTxn)) (reader-id i64) (writer-id i64)) -> (map i64 SsiTxn)
@@ -255,90 +386,111 @@
                    (ssitxn-read-locks tx) (ssitxn-write-keys tx) (ssitxn-write-ops tx)
                    inc outc gi go ni no (ssitxn-state tx))))
 
-  ;; Remove all rw-edge references to rem-id across a list of neighbor IDs.
-  (def- strip-edges-loop ((ids (list i64)) (txns (map i64 SsiTxn))
-                          (rem-id i64) (is-gc bool)) -> (map i64 SsiTxn)
-    (if (null ids)
+  ;; Remove all rw-edge references to rem-id across a neighbor ID map via O(deg) map-fold.
+  (def- strip-edges-map ((nb (map i64 bool)) (txns (map i64 SsiTxn))
+                         (rem-id i64) (is-gc bool)) -> (map i64 SsiTxn)
+    (if (fx= (len nb) 0)
       txns
-      (let* ((nid (car ids))
-             (ntx (get txns nid)))
-        (if (null ntx)
-          (strip-edges-loop (cdr ids) txns rem-id is-gc)
-          (strip-edges-loop (cdr ids) (put txns nid (strip-edge-from-txn ntx rem-id is-gc))
-                            rem-id is-gc)))))
+      (map-fold (lambda ((acc (map i64 SsiTxn)) (nid i64) (_v bool)) -> (map i64 SsiTxn)
+                  (let ((ntx (get acc nid)))
+                    (if (null ntx) acc (put acc nid (strip-edge-from-txn ntx rem-id is-gc)))))
+                txns
+                nb)))
 
-  ;; Abort active txn-id, release its snapshots and rw-edges from neighbors, and increment aborted-count.
+  ;; Abort active txn-id, release its snapshots, secondary index entries, and rw-edges, and bump aborted-count.
   ;; Committed, aborted or unknown txns are left unchanged: committed writes are already in the DbSnap, so
   ;; dropping their SIREAD locks and rw-edges would hide a live dangerous structure (false commit).
   (def- do-abort-txn ((mgr SsiMgr) (txn-id i64)) -> SsiMgr
     (let ((tx (get (ssimgr-txns mgr) txn-id)))
       (if (or (null tx) (not (active-state-p (ssitxn-state tx))))
         mgr
-        (let* ((t1 (strip-edges-loop (map-keys (ssitxn-rw-in tx)) (ssimgr-txns mgr) txn-id nil))
-               (t2 (strip-edges-loop (map-keys (ssitxn-rw-out tx)) t1 txn-id nil))
+        (let* ((t1 (strip-edges-map (ssitxn-rw-in tx) (ssimgr-txns mgr) txn-id nil))
+               (t2 (strip-edges-map (ssitxn-rw-out tx) t1 txn-id nil))
                (ab (make-ssitxn (ssitxn-id tx) (ssitxn-snap-ver tx) 0
                                 nil nil (ssitxn-read-only tx)
                                 nil (map) nil nil nil nil nil (map) (map) (SsiAborted)))
                (t3 (put t2 txn-id ab)))
-          (make-ssimgr (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
-                       t3 (del (ssimgr-active-ids mgr) txn-id)
-                       (fx+ (ssimgr-aborted-count mgr) 1) (ssimgr-committed-count mgr))))))
+          (bind (wi1 twi1) (idx-del-writes (ssitxn-write-keys tx) txn-id (mgr-write-idx mgr) (mgr-table-write-idx mgr))
+            (bind (kri1 pri1) (idx-del-locks (ssitxn-read-locks tx) txn-id (mgr-key-read-idx mgr) (mgr-pred-read-idx mgr))
+              (make-ssimgrcore (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
+                          t3 (del (ssimgr-active-ids mgr) txn-id)
+                          (fx+ (ssimgr-aborted-count mgr) 1) (ssimgr-committed-count mgr)
+                          wi1 twi1 kri1 pri1)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Dangerous Structure Detection & FCW ww-Conflict Check
   ;; ---------------------------------------------------------------------------
 
-  ;; True when any ID in neighbor list corresponds to a non-aborted transaction in txns.
-  (def- any-live-neighbor-p ((ids (list i64)) (txns (map i64 SsiTxn))) -> bool
-    (if (null ids)
+  ;; True when any ID in neighbor map corresponds to a non-aborted transaction in txns via map-fold.
+  (def- any-live-neighbor-p ((nb (map i64 bool)) (txns (map i64 SsiTxn))) -> bool
+    (if (fx= (len nb) 0)
       nil
-      (let ((ntx (get txns (car ids))))
-        (if (and (not (null ntx)) (not (aborted-state-p (ssitxn-state ntx))))
-          t
-          (any-live-neighbor-p (cdr ids) txns)))))
+      (map-fold (lambda ((hit bool) (nid i64) (_v bool)) -> bool
+                  (if hit
+                    t
+                    (let ((ntx (get txns nid)))
+                      (and (not (null ntx)) (not (aborted-state-p (ssitxn-state ntx)))))))
+                nil
+                nb)))
 
   ;; True when tx is a pivot (has both an in-conflict and an out-conflict, live or GC-summarized).
   (def- is-pivot-p ((tx SsiTxn) (txns (map i64 SsiTxn))) -> bool
     (and (ssitxn-in-conflict tx)
          (ssitxn-out-conflict tx)
-         (or (ssitxn-gc-in-conflict tx) (any-live-neighbor-p (map-keys (ssitxn-rw-in tx)) txns))
-         (or (ssitxn-gc-out-conflict tx) (any-live-neighbor-p (map-keys (ssitxn-rw-out tx)) txns))))
+         (or (ssitxn-gc-in-conflict tx) (any-live-neighbor-p (ssitxn-rw-in tx) txns))
+         (or (ssitxn-gc-out-conflict tx) (any-live-neighbor-p (ssitxn-rw-out tx) txns))))
 
-  ;; True when any committed transaction in ids is already a pivot in txns.
-  (def- any-committed-pivot-p ((ids (list i64)) (txns (map i64 SsiTxn))) -> bool
-    (if (null ids)
+  ;; True when any committed transaction in neighbor map is already a pivot in txns via map-fold.
+  (def- any-committed-pivot-p ((nb (map i64 bool)) (txns (map i64 SsiTxn))) -> bool
+    (if (fx= (len nb) 0)
       nil
-      (let ((ntx (get txns (car ids))))
-        (if (and (not (null ntx))
-                 (committed-state-p (ssitxn-state ntx))
-                 (is-pivot-p ntx txns))
-          t
-          (any-committed-pivot-p (cdr ids) txns)))))
+      (map-fold (lambda ((hit bool) (nid i64) (_v bool)) -> bool
+                  (if hit
+                    t
+                    (let ((ntx (get txns nid)))
+                      (and (not (null ntx))
+                           (committed-state-p (ssitxn-state ntx))
+                           (is-pivot-p ntx txns)))))
+                nil
+                nb)))
 
   ;; True when committing or continuing active txn tx triggers a dangerous structure.
   (def- dangerous-structure-at-op-p ((tx SsiTxn) (txns (map i64 SsiTxn))) -> bool
-    (or (any-committed-pivot-p (map-keys (ssitxn-rw-in tx)) txns)
-        (any-committed-pivot-p (map-keys (ssitxn-rw-out tx)) txns)))
+    (or (any-committed-pivot-p (ssitxn-rw-in tx) txns)
+        (any-committed-pivot-p (ssitxn-rw-out tx) txns)))
 
   ;; True when committing tx would leave tx or any committed neighbor as a pivot (Cahill et al. 2009).
   (def- dangerous-structure-at-commit-p ((tx SsiTxn) (txns (map i64 SsiTxn))) -> bool
     (or (is-pivot-p tx txns)
-        (any-committed-pivot-p (map-keys (ssitxn-rw-in tx)) txns)
-        (any-committed-pivot-p (map-keys (ssitxn-rw-out tx)) txns)))
+        (any-committed-pivot-p (ssitxn-rw-in tx) txns)
+        (any-committed-pivot-p (ssitxn-rw-out tx) txns)))
+
+  ;; True when any committed txn in write-idx[ks] with commit-ver > tx.snap-ver wrote ks (O(|writers of ks|)).
+  (def- ww-conflict-key-p ((widx (map str (map i64 bool))) (txns (map i64 SsiTxn)) (tx SsiTxn) (ks str)) -> bool
+    (let ((ws (get widx ks)))
+      (if (null ws)
+        nil
+        (let ((my-id (ssitxn-id tx))
+              (my-sv (ssitxn-snap-ver tx)))
+          (map-fold (lambda ((hit bool) (oid i64) (_v bool)) -> bool
+                      (if (or hit (fx= oid my-id))
+                        hit
+                        (let ((ot (get txns oid)))
+                          (and (not (null ot))
+                               (committed-state-p (ssitxn-state ot))
+                               (fx> (ssitxn-commit-ver ot) my-sv)))))
+                    nil
+                    ws)))))
 
   ;; True when any committed txn with commit-ver > tx.snap-ver wrote a key overlapping tx.write-keys.
-  (def- ww-conflict-loop ((ids (list i64)) (txns (map i64 SsiTxn)) (tx SsiTxn) (wkeys (list str))) -> bool
-    (if (null ids)
-      nil
-      (let ((ot (get txns (car ids))))
-        (cond
-          ((null ot) (ww-conflict-loop (cdr ids) txns tx wkeys))
-          ((fx= (ssitxn-id ot) (ssitxn-id tx)) (ww-conflict-loop (cdr ids) txns tx wkeys))
-          ((and (committed-state-p (ssitxn-state ot))
-                (fx> (ssitxn-commit-ver ot) (ssitxn-snap-ver tx))
-                (keys-overlap-p wkeys (ssitxn-write-keys ot)))
-           t)
-          (t (ww-conflict-loop (cdr ids) txns tx wkeys))))))
+  (def- ww-conflict-txn-p ((widx (map str (map i64 bool))) (txns (map i64 SsiTxn)) (tx SsiTxn)) -> bool
+    (let ((wkeys (ssitxn-write-keys tx)))
+      (if (fx= (len wkeys) 0)
+        nil
+        (map-fold (lambda ((hit bool) (ks str) (_v bool)) -> bool
+                    (if hit t (ww-conflict-key-p widx txns tx ks)))
+                  nil
+                  wkeys))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Transaction Lifecycle: Begin, Read/Scan, Write/Delete, Commit, Abort
@@ -350,9 +502,11 @@
            (snap (ssimgr-snap mgr))
            (sv (ssimgr-commit-seq mgr))
            (tx (make-ssitxn tid sv 0 snap snap nil nil (map) nil nil nil nil nil (map) (map) (SsiActive)))
-           (mgr2 (make-ssimgr snap sv (fx+ tid 1) (put (ssimgr-txns mgr) tid tx)
-                              (put (ssimgr-active-ids mgr) tid t)
-                              (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr))))
+           (mgr2 (make-ssimgrcore snap sv (fx+ tid 1) (put (ssimgr-txns mgr) tid tx)
+                             (put (ssimgr-active-ids mgr) tid t)
+                             (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr)
+                             (mgr-write-idx mgr) (mgr-table-write-idx mgr)
+                             (mgr-key-read-idx mgr) (mgr-pred-read-idx mgr))))
       (cons mgr2 tid)))
 
   ;; Begin a new read-only SSI transaction pinned to mgr's latest committed snapshot.
@@ -361,23 +515,56 @@
            (snap (ssimgr-snap mgr))
            (sv (ssimgr-commit-seq mgr))
            (tx (make-ssitxn tid sv 0 snap snap t nil (map) nil nil nil nil nil (map) (map) (SsiActive)))
-           (mgr2 (make-ssimgr snap sv (fx+ tid 1) (put (ssimgr-txns mgr) tid tx)
-                              (put (ssimgr-active-ids mgr) tid t)
-                              (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr))))
+           (mgr2 (make-ssimgrcore snap sv (fx+ tid 1) (put (ssimgr-txns mgr) tid tx)
+                             (put (ssimgr-active-ids mgr) tid t)
+                             (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr)
+                             (mgr-write-idx mgr) (mgr-table-write-idx mgr)
+                             (mgr-key-read-idx mgr) (mgr-pred-read-idx mgr))))
       (cons mgr2 tid)))
 
-  ;; Record rw-edges reader-id --rw--> writer-id for all concurrent writers matching lock pl.
-  (def- record-read-conflicts ((ids (list i64)) (txns (map i64 SsiTxn))
+  ;; Record rw-edges reader-id --rw--> writer-id for all concurrent writers matching lock pl via secondary indexes.
+  (def- record-read-conflicts ((mgr SsiMgr) (txns (map i64 SsiTxn))
                                (reader SsiTxn) (pl PredLock)) -> (map i64 SsiTxn)
-    (if (null ids)
-      txns
-      (let* ((oid (car ids))
-             (ot (get txns oid)))
-        (if (and (not (null ot))
-                 (txns-concurrent-p reader ot)
-                 (pred-matches-wkeys-p pl (map-keys (ssitxn-write-keys ot))))
-          (record-read-conflicts (cdr ids) (add-rw-edge txns (ssitxn-id reader) oid) reader pl)
-          (record-read-conflicts (cdr ids) txns reader pl)))))
+    (let ((rid (ssitxn-id reader)))
+      (match pl
+        ((PredKey tid pk)
+         (let* ((ks (key-str tid pk))
+                (ws (get (mgr-write-idx mgr) ks)))
+           (if (null ws)
+             txns
+             (map-fold (lambda ((acc (map i64 SsiTxn)) (oid i64) (_v bool)) -> (map i64 SsiTxn)
+                         (let ((ot (get acc oid)))
+                           (if (and (not (null ot))
+                                    (txns-concurrent-p reader ot)
+                                    (has (ssitxn-write-keys ot) ks))
+                             (add-rw-edge acc rid oid)
+                             acc)))
+                       txns
+                       ws))))
+        ((PredRange tid lo hi)
+         (let ((tw (get (mgr-table-write-idx mgr) tid)))
+           (if (null tw)
+             txns
+             (map-fold (lambda ((acc (map i64 SsiTxn)) (oid i64) (_v bool)) -> (map i64 SsiTxn)
+                         (let ((ot (get acc oid)))
+                           (if (and (not (null ot))
+                                    (txns-concurrent-p reader ot)
+                                    (wkeys-match-range-p (ssitxn-write-keys ot) tid lo hi))
+                             (add-rw-edge acc rid oid)
+                             acc)))
+                       txns
+                       tw))))
+        ((PredTable tid)
+         (let ((tw (get (mgr-table-write-idx mgr) tid)))
+           (if (null tw)
+             txns
+             (map-fold (lambda ((acc (map i64 SsiTxn)) (oid i64) (_v bool)) -> (map i64 SsiTxn)
+                         (let ((ot (get acc oid)))
+                           (if (and (not (null ot)) (txns-concurrent-p reader ot))
+                             (add-rw-edge acc rid oid)
+                             acc)))
+                       txns
+                       tw)))))))
 
   ;; Record a SIREAD predicate lock for active txn-id; marks txn Aborted in SsiMgr on 40001.
   (def- register-read-lock ((mgr SsiMgr) (txn-id i64) (pl PredLock)) -> (res/Result SsiMgr SsiErr)
@@ -391,16 +578,18 @@
                                  (ssitxn-gc-in-conflict tx) (ssitxn-gc-out-conflict tx)
                                  (ssitxn-rw-in tx) (ssitxn-rw-out tx) (ssitxn-state tx)))
                (txns1 (put (ssimgr-txns mgr) txn-id tx2))
-               (txns2 (record-read-conflicts (map-keys txns1) txns1 tx2 pl))
-               (tx3 (get txns2 txn-id))
-               (mgr2 (make-ssimgr (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
-                                  txns2 (ssimgr-active-ids mgr)
-                                  (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr))))
-          (if (dangerous-structure-at-op-p tx3 txns2)
-            (res/Err (SsiSerializationFailure "40001"
-                       "could not serialize access due to read/write dependencies among transactions"
-                       (do-abort-txn mgr2 txn-id)))
-            (res/Ok mgr2))))))
+               (txns2 (record-read-conflicts mgr txns1 tx2 pl))
+               (tx3 (get txns2 txn-id)))
+          (bind (kri1 pri1) (idx-add-lock (mgr-key-read-idx mgr) (mgr-pred-read-idx mgr) pl txn-id)
+            (let ((mgr2 (make-ssimgrcore (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
+                                    txns2 (ssimgr-active-ids mgr)
+                                    (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr)
+                                    (mgr-write-idx mgr) (mgr-table-write-idx mgr) kri1 pri1)))
+              (if (dangerous-structure-at-op-p tx3 txns2)
+                (res/Err (SsiSerializationFailure "40001"
+                           "could not serialize access due to read/write dependencies among transactions"
+                           (do-abort-txn mgr2 txn-id)))
+                (res/Ok mgr2))))))))
 
   ;; Read a single row by PK inside an SSI transaction, acquiring a PredKey SIREAD lock.
   (def ssi-get ((mgr SsiMgr) (txn-id i64) (table-id i64) (pk i64))
@@ -456,44 +645,62 @@
            (res/Ok (cons mgr2 (st/db-snap-all-rows stg table-id))))))))
 
   ;; Record rw-edges reader-id --rw--> writer-id for all concurrent readers whose SIREAD locks match (tid, pk).
-  (def- record-write-conflicts ((ids (list i64)) (txns (map i64 SsiTxn))
-                                (writer SsiTxn) (tid i64) (pk i64)) -> (map i64 SsiTxn)
-    (if (null ids)
-      txns
-      (let* ((oid (car ids))
-             (ot (get txns oid)))
-        (if (and (not (null ot))
-                 (txns-concurrent-p ot writer)
-                 (locks-match-key-p (ssitxn-read-locks ot) tid pk))
-          (record-write-conflicts (cdr ids) (add-rw-edge txns oid (ssitxn-id writer)) writer tid pk)
-          (record-write-conflicts (cdr ids) txns writer tid pk)))))
+  (def- record-write-conflicts ((mgr SsiMgr) (txns (map i64 SsiTxn))
+                                (writer SsiTxn) (tid i64) (pk i64) (ks str)) -> (map i64 SsiTxn)
+    (let* ((wid (ssitxn-id writer))
+           (kr (get (mgr-key-read-idx mgr) ks))
+           (t1 (if (null kr)
+                 txns
+                 (map-fold (lambda ((acc (map i64 SsiTxn)) (oid i64) (_v bool)) -> (map i64 SsiTxn)
+                             (let ((ot (get acc oid)))
+                               (if (and (not (null ot)) (txns-concurrent-p ot writer))
+                                 (add-rw-edge acc oid wid)
+                                 acc)))
+                           txns
+                           kr)))
+           (pr (get (mgr-pred-read-idx mgr) tid)))
+      (if (null pr)
+        t1
+        (map-fold (lambda ((acc (map i64 SsiTxn)) (oid i64) (_v bool)) -> (map i64 SsiTxn)
+                    (let ((ot (get acc oid)))
+                      (if (and (not (null ot))
+                               (txns-concurrent-p ot writer)
+                               (locks-match-key-p (ssitxn-read-locks ot) tid pk))
+                        (add-rw-edge acc oid wid)
+                        acc)))
+                  t1
+                  pr))))
 
   ;; Finalize a staged write op on txn-id; marks txn Aborted in SsiMgr on 40001 conflict.
   (def- finish-write-op ((mgr SsiMgr) (tx SsiTxn) (new-staging st/DbSnap)
                          (tid i64) (pk i64) (op st/TxnOp)) -> (res/Result SsiMgr SsiErr)
-    (let* ((ks (key-str tid pk))
-           (tx2 (make-ssitxn (ssitxn-id tx) (ssitxn-snap-ver tx) (ssitxn-commit-ver tx)
+    (let* ((txid (ssitxn-id tx))
+           (ks (key-str tid pk))
+           (tx2 (make-ssitxn txid (ssitxn-snap-ver tx) (ssitxn-commit-ver tx)
                              (ssitxn-snap tx) new-staging (ssitxn-read-only tx)
                              (ssitxn-read-locks tx) (put (ssitxn-write-keys tx) ks t)
                              (cons op (ssitxn-write-ops tx)) (ssitxn-in-conflict tx)
                              (ssitxn-out-conflict tx) (ssitxn-gc-in-conflict tx)
                              (ssitxn-gc-out-conflict tx) (ssitxn-rw-in tx) (ssitxn-rw-out tx)
                              (ssitxn-state tx)))
-           (txns1 (put (ssimgr-txns mgr) (ssitxn-id tx) tx2))
-           (txns2 (record-write-conflicts (map-keys txns1) txns1 tx2 tid pk))
-           (tx3 (get txns2 (ssitxn-id tx)))
-           (mgr2 (make-ssimgr (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
-                              txns2 (ssimgr-active-ids mgr)
-                              (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr))))
+           (txns1 (put (ssimgr-txns mgr) txid tx2))
+           (txns2 (record-write-conflicts mgr txns1 tx2 tid pk ks))
+           (tx3 (get txns2 txid))
+           (wi1 (idx-add-str (mgr-write-idx mgr) ks txid))
+           (twi1 (idx-add-i64 (mgr-table-write-idx mgr) tid txid))
+           (mgr2 (make-ssimgrcore (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
+                             txns2 (ssimgr-active-ids mgr)
+                             (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr)
+                             wi1 twi1 (mgr-key-read-idx mgr) (mgr-pred-read-idx mgr))))
       (cond
-        ((ww-conflict-loop (map-keys txns2) txns2 tx3 (list ks))
+        ((ww-conflict-key-p wi1 txns2 tx3 ks)
          (res/Err (SsiSerializationFailure "40001"
                     "could not serialize access due to concurrent update (ww-conflict)"
-                    (do-abort-txn mgr2 (ssitxn-id tx)))))
+                    (do-abort-txn mgr2 txid))))
         ((dangerous-structure-at-op-p tx3 txns2)
          (res/Err (SsiSerializationFailure "40001"
                     "could not serialize access due to read/write dependencies among transactions"
-                    (do-abort-txn mgr2 (ssitxn-id tx)))))
+                    (do-abort-txn mgr2 txid))))
         (t (res/Ok mgr2)))))
 
   ;; Stage a row insert/update in an active SSI transaction, updating rw-edges and checking conflicts.
@@ -561,10 +768,9 @@
     (let ((tx (get (ssimgr-txns mgr) txn-id)))
       (if (or (null tx) (not (active-state-p (ssitxn-state tx))))
         (res/Err (SsiTxnNotActive txn-id))
-        (let ((txns (ssimgr-txns mgr))
-              (wkeys (map-keys (ssitxn-write-keys tx))))
+        (let ((txns (ssimgr-txns mgr)))
           (cond
-            ((and (not (null wkeys)) (ww-conflict-loop (map-keys txns) txns tx wkeys))
+            ((ww-conflict-txn-p (mgr-write-idx mgr) txns tx)
              (res/Err (SsiSerializationFailure "40001"
                         "could not serialize access due to concurrent update (ww-conflict)"
                         (do-abort-txn mgr txn-id))))
@@ -588,10 +794,12 @@
                                            (ssitxn-in-conflict tx) (ssitxn-out-conflict tx)
                                            (ssitxn-gc-in-conflict tx) (ssitxn-gc-out-conflict tx)
                                            (ssitxn-rw-in tx) (ssitxn-rw-out tx) (SsiCommitted)))
-                         (mgr2 (make-ssimgr snap3 new-ver (ssimgr-next-txn-id mgr)
-                                            (put txns txn-id ctx) (del (ssimgr-active-ids mgr) txn-id)
-                                            (ssimgr-aborted-count mgr)
-                                            (fx+ (ssimgr-committed-count mgr) 1))))
+                         (mgr2 (make-ssimgrcore snap3 new-ver (ssimgr-next-txn-id mgr)
+                                           (put txns txn-id ctx) (del (ssimgr-active-ids mgr) txn-id)
+                                           (ssimgr-aborted-count mgr)
+                                           (fx+ (ssimgr-committed-count mgr) 1)
+                                           (mgr-write-idx mgr) (mgr-table-write-idx mgr)
+                                           (mgr-key-read-idx mgr) (mgr-pred-read-idx mgr))))
                     (res/Ok mgr2)))))))))))
 
   ;; Explicitly abort an active SSI transaction and release all its SIREAD locks and rw-edges.
@@ -612,24 +820,42 @@
        t)
       (t nil)))
 
-  ;; Prune aborted and obsolete committed transactions while preserving sticky conflict flags on retained txns.
-  (def- gc-loop ((ids (list i64)) (txns (map i64 SsiTxn)) (min-snap i64)) -> (map i64 SsiTxn)
+  ;; Prune selected txn IDs while preserving sticky conflict flags and cleaning secondary conflict indexes.
+  (def- gc-prune-loop ((ids (list i64)) (txns (map i64 SsiTxn))
+                       (wi (map str (map i64 bool))) (twi (map i64 (map i64 bool)))
+                       (kri (map str (map i64 bool))) (pri (map i64 (map i64 bool))))
+      -> (values (map i64 SsiTxn) (map str (map i64 bool)) (map i64 (map i64 bool))
+                 (map str (map i64 bool)) (map i64 (map i64 bool)))
     (if (null ids)
-      txns
+      (values txns wi twi kri pri)
       (let* ((tid (car ids))
              (tx (get txns tid)))
-        (if (or (null tx) (not (gc-prunable-p tx min-snap)))
-          (gc-loop (cdr ids) txns min-snap)
+        (if (null tx)
+          (gc-prune-loop (cdr ids) txns wi twi kri pri)
           (let* ((is-comm (committed-state-p (ssitxn-state tx)))
-                 (t1 (strip-edges-loop (map-keys (ssitxn-rw-in tx)) txns tid is-comm))
-                 (t2 (strip-edges-loop (map-keys (ssitxn-rw-out tx)) t1 tid is-comm))
+                 (t1 (strip-edges-map (ssitxn-rw-in tx) txns tid is-comm))
+                 (t2 (strip-edges-map (ssitxn-rw-out tx) t1 tid is-comm))
                  (t3 (del t2 tid)))
-            (gc-loop (cdr ids) t3 min-snap))))))
+            (if is-comm
+              (bind (wi1 twi1) (idx-del-writes (ssitxn-write-keys tx) tid wi twi)
+                (bind (kri1 pri1) (idx-del-locks (ssitxn-read-locks tx) tid kri pri)
+                  (gc-prune-loop (cdr ids) t3 wi1 twi1 kri1 pri1)))
+              (gc-prune-loop (cdr ids) t3 wi twi kri pri)))))))
 
   ;; Reclaim SIREAD locks and completed transactions older than the oldest active snapshot.
   (def ssi-gc ((mgr SsiMgr)) -> SsiMgr
     (let* ((ms (ssi-min-active-snap mgr))
-           (txns2 (gc-loop (map-keys (ssimgr-txns mgr)) (ssimgr-txns mgr) ms)))
-      (make-ssimgr (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
-                   txns2 (ssimgr-active-ids mgr)
-                   (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr)))))
+           (txns0 (ssimgr-txns mgr))
+           (ids (map-fold (lambda ((acc (list i64)) (tid i64) (tx SsiTxn)) -> (list i64)
+                            (if (gc-prunable-p tx ms) (cons tid acc) acc))
+                          nil
+                          txns0)))
+      (if (null ids)
+        mgr
+        (bind (txns2 wi2 twi2 kri2 pri2)
+              (gc-prune-loop ids txns0 (mgr-write-idx mgr) (mgr-table-write-idx mgr)
+                             (mgr-key-read-idx mgr) (mgr-pred-read-idx mgr))
+          (make-ssimgrcore (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
+                      txns2 (ssimgr-active-ids mgr)
+                      (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr)
+                      wi2 twi2 kri2 pri2))))))

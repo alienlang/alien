@@ -9,8 +9,6 @@
     VecSide make-vecside vecside-n
     dan-toks dan-uniq dan-fts-build dan-fts-dfs dan-fts-topk dan-vec-build dan-vec-topk dan-sort-hits)
 
-  (import db.types :as dbt)
-  (import db.aql :as aq)
   (import db.vector :as vec)
   (import db.fts :as fts)
 
@@ -51,42 +49,118 @@
   (def dan-fts-dfs ((f FtsSide) (terms (list str)) (acc (list i64))) -> (list i64)
     (if (null terms) (reverse acc) (dan-fts-dfs f (cdr terms) (cons (len (get-or (ftsside-post f) (car terms) (map))) acc))))
 
-  ;; Add one term's BM25 contribution (k1 = 1.2, b = 0.75, global idf) to every posting document.
-  (def- bm25-term ((f FtsSide) (pks (list i64)) (pm (map i64 i64)) (w f64) (inv f64) (sc (map i64 f64))) -> (map i64 f64)
-    (if (null pks) sc
-      (let* ((pk (car pks)) (tf (f64 (get pm pk)))
-             (norm (f64* 1.2 (f64+ 0.25 (f64* 0.75 (f64* (f64 (get-or (ftsside-lens f) pk 0)) inv)))))
-             (x (f64/ (f64* w tf) (f64+ tf norm))))
-        (bm25-term f (cdr pks) pm w inv (put sc pk (f64+ (get-or sc pk 0.0) x))))))
+  ;; Add one term's BM25 contribution (k1 = 1.2, b = 0.75, global idf) to every posting document via map-fold.
+  (def- bm25-term ((f FtsSide) (pm (map i64 i64)) (w f64) (inv f64) (sc (map i64 f64))) -> (map i64 f64)
+    (let ((lens (ftsside-lens f)))
+      (map-fold (lambda ((acc (map i64 f64)) (pk i64) (tfi i64)) -> (map i64 f64)
+                  (let* ((tf (f64 tfi))
+                         (norm (f64* 1.2 (f64+ 0.25 (f64* 0.75 (f64* (f64 (get-or lens pk 0)) inv)))))
+                         (x (f64/ (f64* w tf) (f64+ tf norm))))
+                    (put acc pk (f64+ (get-or acc pk 0.0) x))))
+                sc
+                pm)))
 
   ;; Fold bm25-term over the query terms in order with their global document frequencies.
   (def- bm25-all ((f FtsSide) (terms (list str)) (dfs (list i64)) (n i64) (inv f64) (sc (map i64 f64))) -> (map i64 f64)
     (if (or (null terms) (null dfs)) sc
       (let ((pm (get-or (ftsside-post f) (car terms) (map))))
-        (bm25-all f (cdr terms) (cdr dfs) n inv (bm25-term f (map-keys pm) pm (f64* 2.2 (fts/fts-bm25-idf n (car dfs))) inv sc)))))
+        (bm25-all f (cdr terms) (cdr dfs) n inv (bm25-term f pm (f64* 2.2 (fts/fts-bm25-idf n (car dfs))) inv sc)))))
 
-  ;; (score, pk) rows of a score map.
-  (def- score-rows ((m (map i64 f64)) (ks (list i64)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null ks) acc (score-rows m (cdr ks) (cons (vec (dbt/DbReal (get m (car ks))) (dbt/DbInt (car ks))) acc))))
+  ;; IEEE-754 total order matching aql-val-cmp: -0.0 == +0.0, -inf < finite < +inf < NaN, NaN == NaN.
+  (def- real-cmp ((a f64) (b f64)) -> i64
+    (let ((an (not (f64= a a))) (bn (not (f64= b b))))
+      (cond ((and an bn) 0) (an 1) (bn -1) ((f64< a b) -1) ((f64> a b) 1) (t 0))))
 
-  ;; (value, pk) rows back to (pk . value) pairs.
-  (def- hits-of ((rs (list (vec dbt/DbVal))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null rs) (reverse acc)
-      (let ((r (car rs)))
-        (hits-of (cdr rs) (cons (cons (match (at r 1) ((dbt/DbInt n) n) (_ 0)) (match (at r 0) ((dbt/DbReal x) x) (_ 0.0))) acc)))))
+  ;; True when hit (pka, va) strictly beats (pkb, vb) under value DESC/ASC then pk ASC.
+  (def- hit-better-p ((pka i64) (va f64) (pkb i64) (vb f64) (desc bool)) -> bool
+    (let* ((c0 (real-cmp va vb))
+           (c (if desc (fx- 0 c0) c0)))
+      (or (fx< c 0) (and (fx= c 0) (fx< pka pkb)))))
 
-  ;; (value, pk) rows for hits.
-  (def- hit-rows ((hs (list (pair i64 f64))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null hs) acc (hit-rows (cdr hs) (cons (vec (dbt/DbReal (cdr (car hs))) (dbt/DbInt (car (car hs)))) acc))))
+  ;; True when hit (pka, va) is strictly worse than (pkb, vb) under value DESC/ASC then pk ASC.
+  (def- hit-worse-p ((pka i64) (va f64) (pkb i64) (vb f64) (desc bool)) -> bool
+    (let* ((c0 (real-cmp va vb))
+           (c (if desc (fx- 0 c0) c0)))
+      (or (fx> c 0) (and (fx= c 0) (fx> pka pkb)))))
+
+  ;; Bounded length of hit list capped at lim (walks at most lim cons cells so huge k never over-allocates).
+  (def- bounded-len-hits ((hs (list (pair i64 f64))) (lim i64) (acc i64)) -> i64
+    (if (or (null hs) (fx>= acc lim)) acc (bounded-len-hits (cdr hs) lim (fx+ acc 1))))
+
+  ;; Self-tail-recursive affine size-K heap extracting top-k (pk . val) in exact (val DESC/ASC, pk ASC) order.
+  ;; Modes: 0=scan hs, 1=sift-up, 2=sift-down(ret->0), 3=drain, 4=sift-down(ret->3).
+  (def- hits-heap-run ((mode i64) (hs (list (pair i64 f64))) (desc bool)
+                       (hk !i64-vec) (hv !f64-vec) (sz i64) (k i64)
+                       (pos i64) (ck i64) (cv f64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((fx= mode 0)
+       (if (null hs)
+         (hits-heap-run 3 nil desc hk hv sz k 0 0 0.0 acc)
+         (let* ((p (car hs)) (nk (car p)) (nv (cdr p)))
+           (cond
+             ((fx< sz k)
+              (hits-heap-run 1 (cdr hs) desc hk hv (fx+ sz 1) k sz nk nv acc))
+             ((if desc (f64< nv (f64-vec-ref hv 0)) (f64> nv (f64-vec-ref hv 0)))
+              (hits-heap-run 0 (cdr hs) desc hk hv sz k 0 0 0.0 acc))
+             ((hit-better-p nk nv (i64-vec-ref hk 0) (f64-vec-ref hv 0) desc)
+              (hits-heap-run 2 (cdr hs) desc hk hv sz k 0 nk nv acc))
+             (t (hits-heap-run 0 (cdr hs) desc hk hv sz k 0 0 0.0 acc))))))
+      ((fx= mode 1)
+       (if (fx<= pos 0)
+         (hits-heap-run 0 hs desc (i64-vec-set hk 0 ck) (f64-vec-set hv 0 cv) sz k 0 0 0.0 acc)
+         (let* ((par (fxshr (fx- pos 1) 1))
+                (pk (i64-vec-ref hk par))
+                (pv (f64-vec-ref hv par)))
+           (if (hit-worse-p ck cv pk pv desc)
+             (hits-heap-run 1 hs desc (i64-vec-set hk pos pk) (f64-vec-set hv pos pv) sz k par ck cv acc)
+             (hits-heap-run 0 hs desc (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc)))))
+      ((or (fx= mode 2) (fx= mode 4))
+       (let ((l (fx+ (fxshl pos 1) 1))
+             (ret (if (fx= mode 2) 0 3)))
+         (if (fx>= l sz)
+           (hits-heap-run ret hs desc (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc)
+           (let* ((r (fx+ l 1))
+                  (lk (i64-vec-ref hk l))
+                  (lv (f64-vec-ref hv l))
+                  (ch (if (and (fx< r sz) (hit-worse-p (i64-vec-ref hk r) (f64-vec-ref hv r) lk lv desc)) r l))
+                  (chk (i64-vec-ref hk ch))
+                  (chv (f64-vec-ref hv ch)))
+             (if (hit-worse-p chk chv ck cv desc)
+               (hits-heap-run mode hs desc (i64-vec-set hk pos chk) (f64-vec-set hv pos chv) sz k ch ck cv acc)
+               (hits-heap-run ret hs desc (i64-vec-set hk pos ck) (f64-vec-set hv pos cv) sz k 0 0 0.0 acc))))))
+      (t
+       (if (fx<= sz 0)
+         acc
+         (let* ((k0 (i64-vec-ref hk 0))
+                (v0 (f64-vec-ref hv 0))
+                (sz1 (fx- sz 1))
+                (acc1 (cons (cons k0 v0) acc)))
+           (if (fx= sz1 0)
+             acc1
+             (let ((lk (i64-vec-ref hk sz1))
+                   (lv (f64-vec-ref hv sz1)))
+               (hits-heap-run 4 nil desc hk hv sz1 k 0 lk lv acc1))))))))
 
   ;; Deterministic top k of hits: value descending (scores) or ascending (distances), then pk ascending.
   (def dan-sort-hits ((hs (list (pair i64 f64))) (desc bool) (k i64)) -> (list (pair i64 f64))
-    (hits-of (aq/aql-top-k (hit-rows hs nil) (list (cons 0 desc) (cons 1 nil)) k) nil))
+    (if (or (fx<= k 0) (null hs))
+      nil
+      (let ((kk (bounded-len-hits hs k 0)))
+        (hits-heap-run 0 hs desc (i64-vec-make kk 0) (f64-vec-make kk 0.0) 0 kk 0 0 0.0 nil))))
 
   ;; BM25 top k under the given corpus size, average document length and per-term document frequencies.
   (def dan-fts-topk ((f FtsSide) (terms (list str)) (n i64) (avgdl f64) (dfs (list i64)) (k i64)) -> (list (pair i64 f64))
-    (let ((sc (bm25-all f terms dfs n (if (f64> avgdl 0.0) (f64/ 1.0 avgdl) 0.0) (map))))
-      (hits-of (aq/aql-top-k (score-rows sc (map-keys sc) nil) (list (cons 0 t) (cons 1 nil)) k) nil)))
+    (if (fx<= k 0)
+      nil
+      (let* ((sc (bm25-all f terms dfs n (if (f64> avgdl 0.0) (f64/ 1.0 avgdl) 0.0) (map)))
+             (m (len sc)))
+        (if (fx= m 0)
+          nil
+          (let ((pairs (map-fold (lambda ((acc (list (pair i64 f64))) (pk i64) (v f64)) -> (list (pair i64 f64))
+                                   (cons (cons pk v) acc))
+                                 nil sc))
+                (kk (if (fx< k m) k m)))
+            (hits-heap-run 0 pairs t (i64-vec-make kk 0) (f64-vec-make kk 0.0) 0 kk 0 0 0.0 nil))))))
 
   ;; Convert a list to a flat vector in one allocation.
   (def- (to-vec a) ((xs (list a))) -> (vec a) (apply vec xs))
