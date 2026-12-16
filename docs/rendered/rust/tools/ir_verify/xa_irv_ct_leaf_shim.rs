@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 73 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -214,15 +214,36 @@ pub fn xcl_shim_ops() -> Val {
     ]
 }
 
-/// Look up an entry in `xcl-shim-ops` by base C symbol name, or nil.
+/// Build single-source-of-truth HAMT map `base-c-sym -> op-row` directly from `xcl-shim-ops` (O(1) per lookup, zero duplication).
+pub fn xcl_shim_ops_map() -> HashMap<Val, Val> {
+    xav_list_fold(
+        (|m: HashMap<Val, Val>, row| -> HashMap<Val, Val> {
+            map_put(m, head(row), row)
+        }),
+        HashMap::new(),
+        xcl_shim_ops()
+    )
+}
+
+/// Linear fallback lookup for an entry in `xcl-shim-ops` by base C symbol name.
 // local
-fn xcl_shim_op_find(tbl: Val, base: String) -> Val {
-    if tbl.is_none() {
+fn xcl_shim_op_find_in(rows: Val, base: String) -> Val {
+    if rows.is_none() {
         None
-    } else if (caar(tbl) == base) {
-        head(tbl)
+    } else if (caar(rows) == base) {
+        head(rows)
     } else {
-        xcl_shim_op_find(tail(tbl), base)
+        xcl_shim_op_find_in(tail(rows), base)
+    }
+}
+
+/// Resolve `base` against precomputed `xcl-shim-ops-map` `smap` (O(1)) or directly from `xcl-shim-ops` (single source of truth).
+// local
+fn xcl_shim_op_lookup(base: String, smap: Val) -> Val {
+    if mapp(smap) {
+        smap.get(base)
+    } else {
+        xcl_shim_op_find_in(xcl_shim_ops(), base)
     }
 }
 
@@ -526,7 +547,7 @@ pub fn xcl_shim_tc_helper_track(st_pre: Val, st_post: Val, ins: Val, sym_2: Stri
         } else {
             st_post
         }
-    } else if (al_truthy(&(member(16, dsts))) || al_truthy(&(member(16, zd)))) {
+    } else if (al_truthy(&(xcl_int_in_p(16, dsts))) || al_truthy(&(xcl_int_in_p(16, zd)))) {
         xcl_set(st_post, 88, -1)
     } else {
         st_post
@@ -787,7 +808,7 @@ pub fn xcl_shim_p8_track(st_pre: Val, st_post: Val, ins: Val, sub: Val) -> Val {
         } else {
             st_post
         }
-    } else if (al_truthy(&(member(16, dsts))) || al_truthy(&(member(16, zd)))) {
+    } else if (al_truthy(&(xcl_int_in_p(16, dsts))) || al_truthy(&(xcl_int_in_p(16, zd)))) {
         xcl_set(st_post, 88, -1)
     } else {
         st_post
@@ -808,8 +829,8 @@ pub fn xcl_shim_has_call_kind_p(im: Val, i: i64, n: i64, want_ck: Val) -> bool {
     }
 }
 
-/// Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil.
-pub fn xcl_shim_policy(arch: String, name: String) -> Val {
+/// Resolve shim policy (vec pk 0 op-row) using optional precomputed `smap` (`xcl-shim-ops-map`), or nil.
+pub fn xcl_shim_policy_with(arch: String, name: String, smap: Val) -> Val {
     if ((arch == "aarch64") &&
         ((name == "__xa_a64_tramp_tc_save") || (name == "__xa_a64_tramp_tc_rest"))) {
         vec![7, 0, None]
@@ -823,7 +844,7 @@ pub fn xcl_shim_policy(arch: String, name: String) -> Val {
         vec![8, 0, sym("catch-r")]
     } else if ((name.len() > 11) &&
         ((&name[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa_lf_fast_")) {
-        let row = xcl_shim_op_find(xcl_shim_ops(), (&name[11..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        let row = xcl_shim_op_lookup((&name[11..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), smap);
         if row.is_none() {
             None
         } else {
@@ -831,20 +852,25 @@ pub fn xcl_shim_policy(arch: String, name: String) -> Val {
         }
     } else if ((name.len() > 11) &&
         ((&name[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa_lf_slow_")) {
-        let row = xcl_shim_op_find(xcl_shim_ops(), (&name[11..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        let row = xcl_shim_op_lookup((&name[11..name.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), smap);
         if row.is_none() {
             None
         } else {
             vec![6, 0, row]
         }
     } else {
-        let row = xcl_shim_op_find(xcl_shim_ops(), name);
+        let row = xcl_shim_op_lookup(name, smap);
         if row.is_none() {
             None
         } else {
             vec![4, 0, row]
         }
     }
+}
+
+/// Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil.
+pub fn xcl_shim_policy(arch: String, name: String) -> Val {
+    xcl_shim_policy_with(arch, name, None)
 }
 
 /// List of all C-ABI shim symbol names (plus AArch64 TC and outlined trampoline helpers) for default `--ct-leaf` discovery.
@@ -896,32 +922,21 @@ pub fn xcl_global_with_ci(ci: i64) -> i64 {
 /// Build a section-scoped reverse map `(addr -> sym-name | 'dup)` over executable symbols in section `want-shndx`
 /// (or all executable sections when `want-shndx < 0` on linked ELFs). Collisions record `'dup` fail-closed.
 pub fn xcl_addr_sym_map_sec(syms: Val, want_shndx: i64) -> Val {
-    xcl_addr_sym_loop(map_keys(syms), syms, want_shndx, HashMap::new())
+    al_map_fold((|acc, nm, e| {
+        if (vecp(e) && ((want_shndx < 0) || ((e.len() > 3) && (al_at(e, 3) == want_shndx)))) {
+            let a = al_at(e, 1);
+            let prev = acc.get(a);
+            let nv = (if prev.is_none() { nm } else { (if (prev == nm) { nm } else { sym("dup") }) });
+            map_put(acc, a, nv)
+        } else {
+            acc
+        }
+    }), HashMap::new(), syms)
 }
 
 /// Backwards-compatible wrapper over `xcl-addr-sym-map-sec` without section filtering.
 pub fn xcl_addr_sym_map(syms: Val) -> Val {
     xcl_addr_sym_map_sec(syms, -1)
-}
-
-/// Fold helper for `xcl-addr-sym-map-sec`.
-// local
-fn xcl_addr_sym_loop(ks: Val, syms: Val, want_shndx: i64, acc: Val) -> Val {
-    if ks.is_none() {
-        acc
-    } else {
-        let nm = head(ks);
-        let e = syms.get(nm);
-        let ok = (vecp(e) && ((want_shndx < 0) || ((e.len() > 3) && (al_at(e, 3) == want_shndx))));
-        if (!al_truthy(&(ok))) {
-            xcl_addr_sym_loop(tail(ks), syms, want_shndx, acc)
-        } else {
-            let a = al_at(e, 1);
-            let prev = acc.get(a);
-            let nv = (if prev.is_none() { nm } else { (if (prev == nm) { nm } else { sym("dup") }) });
-            xcl_addr_sym_loop(tail(ks), syms, want_shndx, map_put(acc, a, nv))
-        }
-    }
 }
 
 /// Find section index matching `name` in ELF section header string table with strict bounds checking, or -1.
@@ -1051,20 +1066,34 @@ fn xcl_elf_rela_loop(s: String, roff: i64, rn: i64, soff: i64, sn: i64, i: i64, 
     }
 }
 
-/// Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`), or -1.
+/// Binary search `im[lo..hi]` (strictly sorted by byte offset `ins[11]`) for instruction containing `rel-off`, or -1.
 // local
-fn xcl_find_ins_at_off(im: Val, n: i64, rel_off: i64, i: i64) -> i64 {
-    if (i >= n) {
+fn xcl_find_ins_bsearch(im: Val, lo: i64, hi: i64, rel_off: i64) -> i64 {
+    if (lo > hi) {
         -1
     } else {
-        let ins = im.get(i);
+        let mid = (al_wrap((lo + hi)) >> 1);
+        let ins = im.get(mid);
         let ioff = al_at(ins, 11);
         let ilen = al_at(ins, 0);
-        if ((rel_off >= ioff) && (rel_off < al_wrap((ioff + ilen)))) {
-            i
+        if (rel_off < ioff) {
+            xcl_find_ins_bsearch(im, lo, al_wrap((mid - 1)), rel_off)
+        } else if (rel_off >= al_wrap((ioff + ilen))) {
+            xcl_find_ins_bsearch(im, al_wrap((mid + 1)), hi, rel_off)
         } else {
-            xcl_find_ins_at_off(im, n, rel_off, al_wrap((i + 1)))
+            mid
         }
+    }
+}
+
+/// Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`) in O(1) exact / O(log N) interior, or -1.
+// local
+fn xcl_find_ins_at_off(im: Val, om: Val, n: i64, rel_off: i64) -> i64 {
+    let exact = om.get(rel_off);
+    if al_truthy(&(fixnump(exact))) {
+        exact
+    } else {
+        xcl_find_ins_bsearch(im, 0, al_wrap((n - 1)), rel_off)
     }
 }
 
@@ -1094,7 +1123,7 @@ pub fn xcl_shim_check_relas(rel_info: Val, sym_shndx: i64, im: Val, om: Val, n: 
                     vec![": unsupported SHT_REL section targeting shim section (fail closed)"]
                 ]
             } else {
-                xcl_shim_rela_loop(relas, sym_shndx, im, om, n, addr, al_wrap((addr + size)), arch, pk, asym, HashMap::new(), None, None)
+                xcl_shim_rela_loop(relas, sym_shndx, im, om, n, addr, al_wrap((addr + size)), arch, pk, asym, HashMap::new(), HashMap::new(), None, None)
             }
         }
     }
@@ -1186,7 +1215,7 @@ fn xcl_shim_rela_field_ok_p(a64: bool, rt: i64, st_ty: i64, st_sh: i64, text_idx
 
 /// Fold `SHT_RELA` records whose patch span `[roff, roff+pwid)` overlaps `[addr, end)`, validating each relocation.
 // local
-fn xcl_shim_rela_loop(relas: Val, text_idx: i64, im: Val, om: Val, n: i64, addr: i64, end: i64, arch: String, pk: i64, asym: Val, cm: Val, leaders: Val, errs: Val) -> Val {
+fn xcl_shim_rela_loop(relas: Val, text_idx: i64, im: Val, om: Val, n: i64, addr: i64, end: i64, arch: String, pk: i64, asym: Val, cm: Val, lset: Val, leaders: Val, errs: Val) -> Val {
     if relas.is_none() {
         vec![cm, leaders, reverse(errs)]
     } else {
@@ -1200,23 +1229,23 @@ fn xcl_shim_rela_loop(relas: Val, text_idx: i64, im: Val, om: Val, n: i64, addr:
         let pwid = xcl_rela_patch_width(arch, rt);
         let rend = (if (roff < 0) { -1 } else { al_wrap((roff + pwid)) });
         if (roff < 0) {
-            xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(": malformed SHT_RELA entry (out-of-range offset/sym/addend)", errs))
+            xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(": malformed SHT_RELA entry (out-of-range offset/sym/addend)", errs))
         } else if ((pwid <= 0) || (roff >= end) || (rend <= addr)) {
-            xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs)
+            xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, errs)
         } else if ((roff < addr) || (rend > end)) {
-            xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(
+            xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(
                 concat(": SHT_RELA patch span [0x", xcl_hex(roff), "..0x", xcl_hex(rend), ") partially overlaps audited symbol boundary"),
                 errs
             ))
         } else {
             let rel_off = al_wrap((roff - addr));
-            let ii = xcl_find_ins_at_off(im, n, rel_off, 0);
+            let ii = xcl_find_ins_at_off(im, om, n, rel_off);
             let ins = (if (ii >= 0) { im.get(ii) } else { None });
             let op = (if ins.is_none() { -1 } else { al_at(ins, 1) });
             let a64 = (arch == "aarch64");
             let kind_ok = xcl_shim_rela_field_ok_p(a64, rt, st_ty, st_sh, text_idx, rel_off, pwid, ins);
             if (!al_truthy(&(kind_ok))) {
-                xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(
+                xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(
                     concat("+0x", xcl_hex(rel_off), ": forbidden or unmodeled SHT_RELA relocation (type ", rt.to_string(), ", sym-type ", st_ty.to_string(), ") on op ", op.to_string()),
                     errs
                 ))
@@ -1230,19 +1259,20 @@ fn xcl_shim_rela_loop(relas: Val, text_idx: i64, im: Val, om: Val, n: i64, addr:
                 let in_fn = ((tgt > addr) && (tgt < end));
                 let ti = (if al_truthy(&(in_fn)) { om.get(al_wrap((tgt - addr))) } else { None });
                 if (!((pk == 6) || (pk == 8))) {
-                    xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(concat("+0x", xcl_hex(rel_off), ": .text relocation forbidden outside slow shim"), errs))
+                    xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(concat("+0x", xcl_hex(rel_off), ": .text relocation forbidden outside slow shim"), errs))
                 } else if (al_truthy(&(in_fn)) && (!ti.is_none())) {
-                    xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, map_put(cm, ii, ti), (if al_truthy(&(member(ti, leaders))) { leaders } else { cons(ti, leaders) }), errs)
+                    let seen_p = lset.contains_key(ti);
+                    xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, map_put(cm, ii, ti), (if al_truthy(&(seen_p)) { lset } else { map_put(lset, ti, true) }), (if al_truthy(&(seen_p)) { leaders } else { cons(ti, leaders) }), errs)
                 } else if (tnm == "rt_bad_ret") {
-                    xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs)
+                    xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, errs)
                 } else {
-                    xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, leaders, cons(
+                    xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, cons(
                         concat("+0x", xcl_hex(rel_off), ": unallowlisted .text relocation target 0x", xcl_hex(tgt)),
                         errs
                     ))
                 }
             } else {
-                xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, leaders, errs)
+                xcl_shim_rela_loop(tail(relas), text_idx, im, om, n, addr, end, arch, pk, asym, cm, lset, leaders, errs)
             }
         }
     }
@@ -1373,22 +1403,53 @@ pub fn xcl_shim_call_kind(arch: String, pol: Val, tnm: Val) -> Val {
     }
 }
 
+/// Fast integer membership in short register-key list `xs` (zero generic `equal` dispatch).
+pub fn xcl_int_in_p(x: i64, xs: Val) -> bool {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == x) {
+        true
+    } else {
+        xcl_int_in_p(x, tail(xs))
+    }
+}
+
+/// True when any element of `xs` equals `a` or `b`.
+// local
+fn xcl_int_in2_p(a: i64, b: i64, xs: Val) -> bool {
+    if xs.is_none() {
+        None
+    } else if ((head(xs) == a) || (head(xs) == b)) {
+        true
+    } else {
+        xcl_int_in2_p(a, b, tail(xs))
+    }
+}
+
 /// Check TC-free register discipline on `pk in {4, 5}`: forbid ALL reads, writes, or memory references of
-/// `r15` (x86-64) or `x28`/`x18` (AArch64). Invoked centrally in `xcl-walk` for every instruction.
+/// `r15` (x86-64) or `x28`/`x18` (AArch64) with zero temporary list allocation.
 pub fn xcl_shim_tc_reg_err(arch: String, pk: i64, ins: Val) -> Val {
     if (!((pk == 4) || (pk == 5))) {
         None
     } else {
         let mem = al_at(ins, 4);
-        let mregs = (if mem.is_none() { None } else { xcl_mregs(mem) });
-        let all = xav_append_fast(al_at(ins, 2), xav_append_fast(al_at(ins, 3), mregs));
+        let ds = al_at(ins, 2);
+        let ss = al_at(ins, 3);
         if (arch == "aarch64") {
-            if (al_truthy(&(member(28, all))) || al_truthy(&(member(18, all)))) {
+            if (al_truthy(&(xcl_int_in2_p(28, 18, ds))) ||
+                al_truthy(&(xcl_int_in2_p(28, 18, ss))) ||
+                ((!mem.is_none()) &&
+                    ((al_at(mem, 0) == 28) ||
+                        (al_at(mem, 0) == 18) ||
+                        (al_at(mem, 1) == 28) ||
+                        (al_at(mem, 1) == 18)))) {
                 "TC-free shim must not read or write x28/x18"
             } else {
                 None
             }
-        } else if al_truthy(&(member(15, all))) {
+        } else if (al_truthy(&(xcl_int_in_p(15, ds))) ||
+            al_truthy(&(xcl_int_in_p(15, ss))) ||
+            ((!mem.is_none()) && ((al_at(mem, 0) == 15) || (al_at(mem, 1) == 15)))) {
             "TC-free shim must not read or write r15"
         } else {
             None
@@ -1397,29 +1458,56 @@ pub fn xcl_shim_tc_reg_err(arch: String, pk: i64, ins: Val) -> Val {
 }
 
 /// Check register-preservation write-set contract on `pk == 7` (`x16/x17/flags`) and `pk == 8` `'entry`
-/// (`x9..x12/x16/x17/flags`, matching caller `'tramp-entry` clobber summary).
+/// (`x9..x12/x16/x17/flags`, matching caller `'tramp-entry` clobber summary) with zero list allocation.
 pub fn xcl_shim_tc_helper_err(pol: Val, ins: Val) -> Val {
     let pk = al_at(pol, 0);
     let sub = (if (pol.len() > 2) { al_at(pol, 2) } else { None });
-    let ds = xav_append_fast(al_at(ins, 2), (if (al_at(ins, 8)).is_none() { None } else { al_at(ins, 8) }));
+    let ds = al_at(ins, 2);
+    let zd = (if (al_at(ins, 8)).is_none() { None } else { al_at(ins, 8) });
     if (pk == 7) {
-        xcl_shim_dsts_in(ds, vec![16, 17, 80], "TC save/restore helper must only write x16/x17/flags")
+        if (al_truthy(&(xcl_shim_dsts_p7_ok(ds))) && al_truthy(&(xcl_shim_dsts_p7_ok(zd)))) {
+            None
+        } else {
+            "TC save/restore helper must only write x16/x17/flags"
+        }
     } else if ((pk == 8) && al_eq(sub, sym("entry"))) {
-        xcl_shim_dsts_in(ds, vec![9, 10, 11, 12, 16, 17, 80], "outlined tramp entry helper must only write x9..x12/x16/x17/flags")
+        if (al_truthy(&(xcl_shim_dsts_p8e_ok(ds))) && al_truthy(&(xcl_shim_dsts_p8e_ok(zd)))) {
+            None
+        } else {
+            "outlined tramp entry helper must only write x9..x12/x16/x17/flags"
+        }
     } else {
         None
     }
 }
 
-/// Check every destination key in `ds` lies in `allowed`, else return `msg`.
+/// True when every destination key in `ds` is in `{16, 17, 80}`.
 // local
-fn xcl_shim_dsts_in(ds: Val, allowed: Val, msg: String) -> Val {
+fn xcl_shim_dsts_p7_ok(ds: Val) -> bool {
     if ds.is_none() {
-        None
-    } else if al_truthy(&(member(head(ds), allowed))) {
-        xcl_shim_dsts_in(tail(ds), allowed, msg)
+        true
+    } else if al_truthy(&({
+        let k = head(ds);
+        ((k == 16) || ((k == 17) || (k == 80)))
+    })) {
+        xcl_shim_dsts_p7_ok(tail(ds))
     } else {
-        msg
+        None
+    }
+}
+
+/// True when every destination key in `ds` is in `{9, 10, 11, 12, 16, 17, 80}`.
+// local
+fn xcl_shim_dsts_p8e_ok(ds: Val) -> bool {
+    if ds.is_none() {
+        true
+    } else if al_truthy(&({
+        let k = head(ds);
+        (((k >= 9) && (k <= 12)) || ((k == 16) || ((k == 17) || (k == 80))))
+    })) {
+        xcl_shim_dsts_p8e_ok(tail(ds))
+    } else {
+        None
     }
 }
 
@@ -1492,23 +1580,19 @@ fn xcl_shim_call_clob(a64: bool) -> Val {
 // local
 fn xcl_shim_kill_below_sp(st: Val, sp_ok: bool, sp_off: i64) -> Val {
     let cm = al_at(st, 1);
-    let cm1 = xav_list_fold(
-        (|acc, c: i64| {
+    let cm1 = if (cm.len() == 0) {
+        cm
+    } else {
+        al_map_fold((|acc, c: i64, v: i64| {
             if ((c >= 0) && ((!al_truthy(&(sp_ok))) || (xcl_coff(c) < sp_off))) {
                 map_del(acc, c)
-            } else if ((c == -3) &&
-                al_truthy(&({
-                    let v = acc.get(-3);
-                    ((!al_truthy(&(sp_ok))) || ((xcl_k(v) == 5) && (xcl_splo(v) < sp_off)))
-                }))) {
+            } else if ((c == -3) && ((!al_truthy(&(sp_ok))) || ((xcl_k(v) == 5) && (xcl_splo(v) < sp_off)))) {
                 map_del(acc, -3)
             } else {
                 acc
             }
-        }),
-        cm,
-        map_keys(cm)
-    );
+        }), cm, cm)
+    };
     vec![al_at(st, 0), cm1]
 }
 
@@ -1589,18 +1673,18 @@ fn xcl_shim_tramp_exit_ok(st: Val, lo: i64) -> bool {
                 }),
                 vec![16, 24, 80, 96, 128]
             ))) {
-            xav_list_all_p(
-                (|c: i64| -> bool {
+            al_map_fold((|ok: bool, c: i64, v: i64| -> bool {
+                if al_truthy(&(ok)) {
                     if (((c >= xcl_ckey(lo)) && (c <= xcl_ckey(al_wrap((lo + 119))))) ||
-                        ((c >= xcl_ckey(al_wrap((lo + 128)))) && (c <= xcl_ckey(al_wrap((lo + 135)))))) {
-                        let v = (al_at(st, 1)).get(c);
+                            ((c >= xcl_ckey(al_wrap((lo + 128)))) && (c <= xcl_ckey(al_wrap((lo + 135)))))) {
                         ((!(v == 2)) && ((!(v == 15)) && (!al_truthy(&(xcl_verdict_p(v))))))
                     } else {
                         true
                     }
-                }),
-                map_keys(al_at(st, 1))
-            )
+                } else {
+                    None
+                }
+            }), true, al_at(st, 1))
         } else {
             None
         }
@@ -1629,7 +1713,7 @@ pub fn xcl_shim_step_call(st: Val, ins: Val, cx: Val) -> Val {
             ((sp_off <= 0) && ((sp_off & 15) == (if al_truthy(&(a64)) { 0 } else { 8 })))
         )
     );
-    let cs = xcl_sec_keys_c(st, map_keys(al_at(st, 1)), None);
+    let cs = xcl_sec_cells(st);
     let vec_ks = xcl_sec_keys(st, al_at(cx.get("av"), 2), None);
     let gpr_ks = xcl_sec_keys(st, xcl_range(0, (if al_truthy(&(a64)) { 31 } else { 16 }), vec![80]), None);
     let e0 = (if (!al_truthy(&(sp_ok))) { vec!["call with untracked, positive, or misaligned stack pointer"] } else { (if (!cs.is_none()) { vec!["secret left on stack across shim call"] } else { (if (!vec_ks.is_none()) { vec!["secret left in vector register across shim call"] } else { (if (!gpr_ks.is_none()) { vec!["secret left in GPR/flags across shim call"] } else { None }) }) }) });
@@ -1870,18 +1954,14 @@ pub fn xcl_shim_prop_catch(cx: Val, i: i64, ins: Val, st_post: Val) -> Val {
     let ci = xcl_rv(st_post, 86);
     let ci2 = xcl_rv(st_post, 88);
     if (!((pk == 6) &&
-        al_truthy(&(member(
-            ck,
-            vec![
-                sym("ffi-box"),
-                sym("ffi-unbox"),
-                sym("export"),
-                sym("export-open"),
-                sym("cleanup-err"),
-                sym("cleanup-arena"),
-                sym("cleanup-unw")
-            ]
-        ))) &&
+        al_truthy(&({
+            let __xar_case_k = ck;
+            if __xar_case_k == sym("ffi-box") || __xar_case_k == sym("ffi-unbox") || __xar_case_k == sym("export") || __xar_case_k == sym("export-open") || __xar_case_k == sym("cleanup-err") || __xar_case_k == sym("cleanup-arena") || __xar_case_k == sym("cleanup-unw") {
+                true
+            } else {
+                None
+            }
+        })) &&
         (ci >= 0))) {
         cx
     } else {
@@ -1936,7 +2016,7 @@ fn xcl_shim_step_syscall(st: Val, i: i64, cx: Val) -> Val {
             )
         )
     );
-    let cs = xcl_sec_keys_c(st, map_keys(al_at(st, 1)), None);
+    let cs = xcl_sec_cells(st);
     let vs = xcl_sec_keys(st, al_at(cx.get("av"), 2), None);
     let gs = xcl_sec_keys(st, xcl_range(0, 16, vec![80]), None);
     let st1 = xcl_set(xcl_shim_clobber(st, vec![0, 1, 11, 80]), 85, (if al_truthy(&(seq_ok)) { 0 } else { 2 }));

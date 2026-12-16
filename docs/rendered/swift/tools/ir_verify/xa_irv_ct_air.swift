@@ -172,7 +172,7 @@ func xctLnJoin(_ a: Any?, _ b: Any?) -> Any? {
     if (a == nil || b == nil) {
         return nil
     } else {
-        let u = xavListFold({ (acc, k) in acc.merging([k: true]) { _, new in new } }, a, mapKeys(b))
+        let u = ({ let mf_fn = { (acc, k, _v) in acc.merging([k: true]) { _, new in new } }; let mf_init = a; let mf_map = b; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
         if Int64(u.count) > 8 {
             return nil
         } else {
@@ -396,7 +396,7 @@ func xctJoin(_ a: Any?, _ b: Any?) -> Any? {
         return b
     } else if b == nil {
         return a
-    } else if xctSameP(a, b) {
+    } else if (xctSameP(a, b)) != nil {
         return a
     } else {
         let soA = xctSo(a)
@@ -467,11 +467,6 @@ func xctSer(_ v: Any?) -> String {
     } else {
         return ((xctS(v) != nil ? "S" : "P")) + String(xctKz(v)) + "/" + String(xctKo(v)) + ((xctHz(v) != nil ? "h" : "")) + ((xctFx(v) != nil ? "f" : "")) + xctRsSer(xctRs(v)) + ((xctSo(v) == nil ? "" : "@" + String(xctSo(v)))) + ((xctNn(v) != nil ? "n" : "")) + ((xctPo(v) == nil ? "" : "p" + String(xctPo(v)))) + ((xctLn(v) == nil ? "" : "l" + String(mapKeys(xctLn(v))))) + ((xctSm(v) != nil ? "q" : "")) + ((xctLb(v) == nil ? "" : "b" + String(xctLb(v)))) + ((xctUub(v) == nil ? "" : "u" + String(xctUub(v)))) + ((xctZct(v) == nil ? "" : "z" + String(xctZct(v))))
     }
-}
-
-/// True when two abstract values are identical.
-func xctSameP(_ a: Any?, _ b: Any?) -> Bool {
-    return xctSer(a) == xctSer(b)
 }
 
 /// Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
@@ -1009,13 +1004,13 @@ func xctMetaLoadP(_ c: XaiCfgMap, _ base: Any?, _ objrel: Any?, _ w: Int64) -> B
         objrel >= 0 &&
         (objrel & 7) == 0 &&
         xctRs(base) != nil &&
-        (xavListAllP(
-            { (id: String) -> Bool in
-                let k = (xctRgGet(c, id))[3]
-                return (xctMetaKindP(k) && objrel < xctMetaEnd(k))
-            },
-            mapKeys(xctRs(base))
-        )) != nil)
+        ({ let mf_fn = { (ok: Bool, id: String, _v) -> Bool in
+            return (ok != nil &&
+                ({
+                    let k = (xctRgGet(c, id))[3]
+                    return (xctMetaKindP(k) && objrel < xctMetaEnd(k))
+                }()) != nil)
+        }; let mf_init = true; let mf_map = xctRs(base); return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }()) != nil)
 }
 
 /// Tag an untainted aligned metadata word load as non-negative, and as a fixnum length/capacity word when objrel >= 8.
@@ -1027,13 +1022,9 @@ func xctMetaAv(_ v: Any?, _ objrel: Any?) -> Any? {
     }
 }
 
-/// Region ids of a base value; a non-pointer base is unattributed.
+/// Region ids of a base value; a non-pointer base is unattributed (no `map-keys` sort).
 func xctBaseIds(_ base: Any?) -> XaiStrList {
-    if xctRs(base) == nil {
-        return ["unk"]
-    } else {
-        return mapKeys(xctRs(base))
-    }
+    return xctAddBaseIds(base, nil)
 }
 
 /// Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
@@ -1149,7 +1140,10 @@ func xctRgJoinLoop(_ c: XaiCfgMap, _ ids: XaiStrList, _ objrel: Any?, _ s: Any?,
         }())
         let c2 = ({
             if id == "unk" {
-                let cu0 = xctRgWriteAll(c1, mapKeys(c1["store"]), s, fx)
+                let cu0 = ({ let mf_fn = { (acc: XaiCfgMap, sid: String, _r) -> XaiCfgMap in
+                    let sr = xctRgGet(acc, sid)
+                    return xctRgPut(xctFldKill(acc, sid), sid, s, s, fx, sr[3])
+                }; let mf_init = c1; let mf_map = c1["store"]; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
                 let cu = (cu0["unkdhdr"] != nil ? cu0 : (cu0.merging(["unkdhdr": true]) { _, new in new }).merging(["sver": cu0["sver", default: 0] + 1]) { _, new in new })
                 if (s != nil && !(cu["unkst"] != nil)) {
                     return (cu.merging(["unkst": true]) { _, new in new }).merging(["sver": cu["sver", default: 0] + 1]) { _, new in new }
@@ -1171,17 +1165,13 @@ func xctRgJoinLoop(_ c: XaiCfgMap, _ ids: XaiStrList, _ objrel: Any?, _ s: Any?,
 
 /// Join a store through the heap pointer into every inline bump object region, dropping their field slots.
 func xctHpJoinAll(_ c: XaiCfgMap, _ s: Any?, _ fx: Any?) -> XaiCfgMap {
-    return xavListFold(
-        { (acc: XaiCfgMap, id: String) -> XaiCfgMap in
-            if (xavStrStartsWithP(id, "hp@")) != nil {
-                return xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj")
-            } else {
-                return acc
-            }
-        },
-        c,
-        mapKeys(c["store"])
-    )
+    return ({ let mf_fn = { (acc: XaiCfgMap, id: String, _r) -> XaiCfgMap in
+        if (xavStrStartsWithP(id, "hp@")) != nil {
+            return xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj")
+        } else {
+            return acc
+        }
+    }; let mf_init = c; let mf_map = c["store"]; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
 }
 
 /// A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
@@ -1234,7 +1224,7 @@ func xctFldPut(_ c: XaiCfgMap, _ id: String, _ off: Int64, _ v: Any?) -> XaiCfgM
         let m = c["fld"][id]
         let old = m[off]
         let nv = xctJoin(old, v)
-        if (old != nil && xctSameP(old, nv)) {
+        if (old != nil && (xctSameP(old, nv)) != nil) {
             return c
         } else {
             return (c.merging(["fld": c["fld"].merging([id: m.merging([off: nv]) { _, new in new }]) { _, new in new }]) { _, new in new }).merging(["sver": c["sver", default: 0] + 1]) { _, new in new }
@@ -1395,13 +1385,13 @@ func xctReachSecretP(_ c: XaiCfgMap, _ v: Any?) -> Bool {
     } else if xctRs(v) == nil {
         return nil
     } else {
-        return xavListAnyP(
-            { (id: String) -> Bool in
-                let r = xctRgGet(c, id)
-                return (r[0] != nil || r[1] != nil)
-            },
-            mapKeys(xctRs(v))
-        )
+        return ({ let mf_fn = { (hit: Bool, id: String, _v) -> Bool in
+            return (hit != nil ||
+                ({
+                    let r = xctRgGet(c, id)
+                    return (r[0] != nil || r[1] != nil)
+                }()))
+        }; let mf_init = nil; let mf_map = xctRs(v); return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     }
 }
 
@@ -1451,7 +1441,7 @@ func xctHpRegP(_ v: Any?) -> Bool {
     return (!(xctS(v) != nil) &&
         xctRs(v) != nil &&
         (xctRs(v).index(forKey: "hp") != nil) &&
-        Int64(mapKeys(xctRs(v)).count) == 1)
+        Int64(xctRs(v).count) == 1)
 }
 
 /// True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
@@ -1764,13 +1754,15 @@ func xctNeedFixnum(_ c: XaiCfgMap, _ v: Any?, _ name: String, _ `where`: String)
 /// True when every region v may point into has a proven O(1) raw-buffer layout (str, i64vec or sbuf).
 func xctBaseMetaP(_ c: XaiCfgMap, _ v: Any?) -> Bool {
     return (xctRs(v) != nil &&
-        (xavListAllP({ (id: String) -> Bool in xctMetaKindP((xctRgGet(c, id))[3]) }, mapKeys(xctRs(v)))) != nil)
+        ({ let mf_fn = { (ok: Bool, id: String, _v) -> Bool in
+            return (ok != nil && xctMetaKindP((xctRgGet(c, id))[3]))
+        }; let mf_init = true; let mf_map = xctRs(v); return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }()) != nil)
 }
 
 /// True when every region v may point into is proven to be an i64-vec.
 func xctBaseI64vecP(_ c: XaiCfgMap, _ v: Any?) -> Bool {
     return (xctRs(v) != nil &&
-        (xavListAllP({ (id: String) -> Bool in (xctRgGet(c, id))[3] == "i64vec" }, mapKeys(xctRs(v)))) != nil)
+        ({ let mf_fn = { (ok: Bool, id: String, _v) -> Bool in (ok != nil && (xctRgGet(c, id))[3] == "i64vec") }; let mf_init = true; let mf_map = xctRs(v); return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }()) != nil)
 }
 
 /// Apply the CT summary of a reading helper class (len, at, bytes) to args. The O(1) len/at summaries apply only
@@ -2095,7 +2087,7 @@ func xctRtStrcopy(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String,
             )
         }
     }())
-    let ids = xavListFold({ (acc: [Any], v) -> [Any] in append(xctBaseIds(v), acc) }, nil, srcs)
+    let ids = xavListFold({ (acc: [Any], v) -> [Any] in xctAddBaseIds(v, acc) }, nil, srcs)
     let ln = (catP != nil ? xctLnSums(xctLn(xctArg(args, 0)), xctLn(xctArg(args, 1))) : xctSubLens(xctLn(xctArg(args, 0)), xctArg(args, 1), xctArg(args, 2)))
     let (cs, cfx) = xctRgReadLoop(c2, ids, 16, nil, true)
     let ms = xctRgMetaSecP(c2, ids, nil)
@@ -2125,16 +2117,12 @@ func xctLnSums(_ a: Any?, _ b: Any?) -> Any? {
     if (a == nil || b == nil) {
         return nil
     } else {
-        return xavListFold(
-            { (acc, x) in
-                return xctLnJoin(
-                    acc,
-                    xavListFold({ (m, y) in m.merging([x + y: true]) { _, new in new } }, [:], mapKeys(b))
-                )
-            },
-            [:],
-            mapKeys(a)
-        )
+        return ({ let mf_fn = { (acc, x: Int64, _vx) in
+            return xctLnJoin(
+                acc,
+                ({ let mf_fn = { (m, y: Int64, _vy) in m.merging([x + y: true]) { _, new in new } }; let mf_init = [:]; let mf_map = b; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
+            )
+        }; let mf_init = [:]; let mf_map = a; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     }
 }
 
@@ -2150,14 +2138,10 @@ func xctSubLens(_ ln: Any?, _ a1: Any?, _ a2: Any?) -> Any? {
     } else {
         let s = xctKo(a1) >> 3
         let e = xctKo(a2) >> 3
-        return xavListFold(
-            { (m, n: Int64) in
-                let d = ((e < n ? e : n)) - ((s < n ? s : n))
-                return m.merging([(d > 0 ? d : 0): true]) { _, new in new }
-            },
-            [:],
-            mapKeys(ln)
-        )
+        return ({ let mf_fn = { (m, n: Int64, _v) in
+            let d = ((e < n ? e : n)) - ((s < n ? s : n))
+            return m.merging([(d > 0 ? d : 0): true]) { _, new in new }
+        }; let mf_init = [:]; let mf_map = ln; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     }
 }
 
@@ -2210,8 +2194,9 @@ func xctRtPqmul(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _
         `where`
     )
     let (s, fx) = xctRgReadLoop(c2, xctBaseIds(a0), 16, nil, true)
-    let (so, ofx) = xctRgReadLoop(c2, append(xctBaseIds(a1), xctBaseIds(a2)), 16, nil, true)
-    let ms = xctRgMetaSecP(c2, append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2))), nil)
+    let oIds = xctAddBaseIds(a1, xctBaseIds(a2))
+    let (so, ofx) = xctRgReadLoop(c2, oIds, 16, nil, true)
+    let ms = xctRgMetaSecP(c2, xctAddBaseIds(a0, oIds), nil)
     let c3 = (ms != nil ? xctViol(c2, `where` + ": secret vector length or metadata passed to " + name) : c2)
     let taint = (s != nil || so != nil)
     if name == "rt_fbip_i64_vec_pqmul" {
@@ -2243,7 +2228,7 @@ func xctRtEcc(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, _ `
         "range passed to " + name,
         `where`
     )
-    let (ms, mfx) = xctRgReadLoop(c2, append(xctBaseIds(a0), xctBaseIds(a1)), 8, nil, true)
+    let (ms, mfx) = xctRgReadLoop(c2, xctAddBaseIds(a0, xctBaseIds(a1)), 8, nil, true)
     let (ps, pfx) = xctRgReadLoop(c2, xctBaseIds(a1), 16, nil, true)
     let (s, fx) = xctRgReadLoop(c2, xctBaseIds(a0), 16, nil, true)
     let c3 = (ms != nil ? xctViol(c2, `where` + ": secret vector or program length passed to " + name) : c2)
@@ -2408,9 +2393,8 @@ func xctRtBlake2b(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String,
             )
         }
     }())
-    let ids0 = xctBaseIds(a0)
-    let ids2 = xctBaseIds(a2)
-    let ids = (p5 != nil ? append(ids0, append(ids2, append(xctBaseIds(a3), xctBaseIds(a4)))) : append(ids0, ids2))
+    let ids0 = xctAddBaseIds(a0, xctBaseIds(a2))
+    let ids = (p5 != nil ? xctAddBaseIds(a3, xctAddBaseIds(a4, ids0)) : ids0)
     let ln = ((xctKnownP(a1) && (xctKo(a1) & 7) == 0 && (xctKo(a1) >> 3) >= 1 && (xctKo(a1) >> 3) <= 64) ? [:].merging([xctKo(a1) >> 3: true]) { _, new in new } : nil)
     let (ms, mfx) = xctRgReadMeta(c2, ids)
     let (cs, cfx) = xctRgReadLoop(c2, ids, 16, nil, true)
@@ -2458,14 +2442,14 @@ func xctRtAead(_ c: XaiCfgMap, _ kind: String, _ name: String, _ args: [Any], _ 
             )
         }
     }())
-    let ids0 = append(xctBaseIds(a0), xctBaseIds(a1))
+    let ids0 = xctAddBaseIds(a0, xctBaseIds(a1))
     let ids = ({
         if ecb != nil {
             return ids0
         } else if (cbc != nil || ctr != nil) {
-            return append(ids0, xctBaseIds(a2))
+            return xctAddBaseIds(a2, ids0)
         } else {
-            return append(ids0, append(xctBaseIds(a2), xctBaseIds(a3)))
+            return xctAddBaseIds(a2, xctAddBaseIds(a3, ids0))
         }
     }())
     let ln = ({
@@ -2474,11 +2458,7 @@ func xctRtAead(_ c: XaiCfgMap, _ kind: String, _ name: String, _ args: [Any], _ 
         } else if ctr != nil {
             return xctLn(a2)
         } else if (!(opn != nil) && xctLn(a3) != nil) {
-            return xavListFold(
-                { (m, n: Int64) in m.merging([n + 16: true]) { _, new in new } },
-                [:],
-                mapKeys(xctLn(a3))
-            )
+            return ({ let mf_fn = { (m, n: Int64, _v) in m.merging([n + 16: true]) { _, new in new } }; let mf_init = [:]; let mf_map = xctLn(a3); return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
         } else {
             return nil
         }
@@ -2540,9 +2520,8 @@ func xctRtArgon2Fill(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: Stri
         `where`
     )
     let dids = xctBaseIds(a0)
-    let pids = (xctExactNilP(a2) ? nil : xctBaseIds(a2))
-    let rids = (xctExactNilP(a4) ? nil : xctBaseIds(a4))
-    let ids = append(dids, append(pids, rids))
+    let ids1 = (xctExactNilP(a2) ? dids : xctAddBaseIds(a2, dids))
+    let ids = (xctExactNilP(a4) ? ids1 : xctAddBaseIds(a4, ids1))
     let fb = xavStrStartsWithP(name, "rt_fbip_")
     let (s, fx) = xctRgReadLoop(c2, ids, 16, nil, true)
     let ms = xctRgMetaSecP(c2, ids, nil)
@@ -2592,7 +2571,7 @@ func xctRtSslotAeadInto(_ c: XaiCfgMap, _ opn: Bool, _ name: String, _ args: [An
         `where`
     )
     let dids = xctBaseIds(a0)
-    let ids = append(dids, append(xctBaseIds(a3), append(xctBaseIds(a4), xctBaseIds(a5))))
+    let ids = xctAddBaseIds(a3, xctAddBaseIds(a4, xctAddBaseIds(a5, dids)))
     let fb = xavStrStartsWithP(name, "rt_fbip_")
     let ms = xctRgMetaSecP(c2, ids, nil)
     let c3 = (ms != nil ? xctViol(c2, `where` + ": secret length or metadata passed to " + name) : c2)
@@ -2677,8 +2656,7 @@ func xctRtSslotQuic(_ c: XaiCfgMap, _ opn: Bool, _ name: String, _ args: [Any], 
         }
     }())
     let dids = xctBaseIds(a0)
-    let sids = xctBaseIds((opn ? a5 : a6))
-    let ids = append(dids, sids)
+    let ids = xctAddBaseIds((opn ? a5 : a6), dids)
     let fb = xavStrStartsWithP(name, "rt_fbip_")
     let ms = xctRgMetaSecP(c2, ids, nil)
     let c3 = (ms != nil ? xctViol(c2, `where` + ": secret length or metadata passed to " + name) : c2)
@@ -2757,7 +2735,7 @@ func xctRtModexp(_ c: XaiCfgMap, _ name: String, _ args: [Any], _ site: String, 
         "modulus pointer passed to " + name,
         `where`
     )
-    let ids = append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2)))
+    let ids = xctAddBaseIds(a0, xctAddBaseIds(a1, xctBaseIds(a2)))
     let (ms, mfx) = xctRgReadMeta(c1, ids)
     let (cs, cfx) = xctRgReadLoop(c1, ids, 16, nil, true)
     return (xctRgPut(
@@ -2833,7 +2811,7 @@ func xctParseSpec(_ spec: String) -> Any? {
     if k < 1 {
         return (nil, nil, nil, nil, "invalid --ct-check spec (expected <fn>:<i,j,...>): " + spec)
     } else {
-        let r = xctParseIdxList(sub(spec, k + 1, Int64(spec.count)), 0, 0, nil, nil, [:])
+        let r = xctParseIdxList(sub(spec, k + 1, Int64(spec.count)), 0, 0, nil, nil, [:], [:])
         if (r == "bad" || !((xctSpanOvrOkP(r.0, r.1)) != nil)) {
             return (nil, nil, nil, nil, "invalid secret parameter index list in --ct-check spec: " + spec)
         } else {
@@ -2872,12 +2850,11 @@ func xctSuffixKind(_ b: Int64) -> Any? {
     }
 }
 
-/// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-/// (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
-func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out: [Any], _ ovr: XctAmap) -> Any? {
-    let inOut = { (k: Int64) -> Bool in xavListAnyP({ (j: Int64) -> Bool in j == k }, out) }
+/// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed) in O(|s|): returns
+/// (indices . overrides) or 'bad. Rejects any duplicate parameter index (O(1) `seen` map), unknown suffix, or malformed span/struct.
+func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out: [Any], _ seen: XctAmap, _ ovr: XctAmap) -> Any? {
     if i >= Int64(s.count) {
-        if (have && xctSpanEntryP(ovr[acc]) != nil && inOut(acc) != nil) {
+        if (have && (seen.index(forKey: acc) != nil)) {
             return "bad"
         } else if have {
             return (reverse((acc, out)), ovr)
@@ -2887,15 +2864,15 @@ func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out:
             return "bad"
         }
     } else if s[Int(i)] == 44 {
-        if (have && !(xctSpanEntryP(ovr[acc]) != nil && inOut(acc) != nil)) {
-            return xctParseIdxList(s, i + 1, 0, nil, (acc, out), ovr)
+        if (have && !(seen.index(forKey: acc) != nil)) {
+            return xctParseIdxList(s, i + 1, 0, nil, (acc, out), seen.merging([acc: true]) { _, new in new }, ovr)
         } else {
             return "bad"
         }
     } else if (s[Int(i)] >= 48 && s[Int(i)] <= 57 && acc < 100000) {
-        return xctParseIdxList(s, i + 1, (acc * 10) + (s[Int(i)] - 48), true, out, ovr)
+        return xctParseIdxList(s, i + 1, (acc * 10) + (s[Int(i)] - 48), true, out, seen, ovr)
     } else if (have && xctSuffixKind(s[Int(i)]) != nil && ((i + 1) == Int64(s.count) || s[Int(i + 1)] == 44)) {
-        if xctSpanEntryP(ovr[acc]) != nil {
+        if ((ovr.index(forKey: acc) != nil) || (seen.index(forKey: acc) != nil)) {
             return "bad"
         } else {
             return xctParseIdxList(
@@ -2904,6 +2881,7 @@ func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out:
                 acc,
                 have,
                 out,
+                seen,
                 ovr.merging([acc: xctSuffixKind(s[Int(i)])]) { _, new in new }
             )
         }
@@ -2912,15 +2890,18 @@ func xctParseIdxList(_ s: String, _ i: Int64, _ acc: Int64, _ have: Bool, _ out:
         (i + 1) < Int64(s.count) &&
         (s[Int(i + 1)] == 61 || s[Int(i + 1)] == 64)) {
         let r = xctParseSpanCap(s, i, acc)
-        if (pairp(r) && !(ovr.index(forKey: acc) != nil) && !(inOut(acc) != nil)) {
-            return xctParseIdxList(s, r.1, acc, have, out, ovr.merging([acc: r.0]) { _, new in new })
+        if (pairp(r) && !(ovr.index(forKey: acc) != nil) && !(seen.index(forKey: acc) != nil)) {
+            return xctParseIdxList(s, r.1, acc, have, out, seen, ovr.merging([acc: r.0]) { _, new in new })
         } else {
             return "bad"
         }
     } else if (have && xctStructOpenP(s, i)) {
         let r = xctParseStruct(s, i)
-        if (pairp(r) && !(xctSpanEntryP(ovr[acc]) != nil) && (r.1 == Int64(s.count) || s[Int(r.1)] == 44)) {
-            return xctParseIdxList(s, r.1, acc, have, out, ovr.merging([acc: r.0]) { _, new in new })
+        if (pairp(r) &&
+            !(ovr.index(forKey: acc) != nil) &&
+            !(seen.index(forKey: acc) != nil) &&
+            (r.1 == Int64(s.count) || s[Int(r.1)] == 44)) {
+            return xctParseIdxList(s, r.1, acc, have, out, seen, ovr.merging([acc: r.0]) { _, new in new })
         } else {
             return "bad"
         }
@@ -3268,16 +3249,18 @@ func xctParseBlocksLoop(_ bs: [Any], _ acc: [Any], _ bm: XaiCfgMap, _ name: Stri
 /// Returns the first error string, or nil.
 func xctSsaErr(_ blocks: [Any]) -> Any? {
     return xctSsaNamesErr(
-        xavListFold(
-            { (acc: [Any], b) -> [Any] in
-                return xavListFold(
-                    { (l: [Any], ins) -> [Any] in append(xctCars(nth(0, ins), nil), l) },
-                    append(b[1], acc),
-                    b[2]
-                )
-            },
-            nil,
-            blocks
+        reverse(
+            xavListFold(
+                { (acc: [Any], b) -> [Any] in
+                    return xavListFold(
+                        { (l: [Any], ins) -> [Any] in xctCarsPush(nth(0, ins), l) },
+                        xavListFold({ (l: [Any], p) -> [Any] in (p, l) }, acc, b[1]),
+                        b[2]
+                    )
+                },
+                nil,
+                blocks
+            )
         ),
         [:]
     )
@@ -3453,8 +3436,9 @@ func xctVnLocalP(_ c: XaiCfgMap, _ x: Any?) -> Bool {
 /// Join av into SSA value name, flagging a change.
 func xctDef(_ c: XaiCfgMap, _ name: String, _ av: Any?) -> XaiCfgMap {
     let old = c["vals"][name]
-    let nv = xctJoin(old, av)
-    if (old != nil && xctSameP(old, nv)) {
+    let nv0 = xctJoin(old, av)
+    let nv = ((old != nil && c["pass", default: 0] >= 6) ? xctAvWidenPo(old, nv0) : nv0)
+    if (old != nil && (xctSameP(old, nv)) != nil) {
         return c
     } else {
         return (c.merging(["vals": c["vals"].merging([name: nv]) { _, new in new }]) { _, new in new }).merging(["chg": true]) { _, new in new }
@@ -3497,13 +3481,18 @@ func xctOpnds(_ c: XaiCfgMap, _ xs: [Any]) -> [Any] {
     return reverse(xavListFold({ (acc: [Any], x) -> [Any] in (xctOpnd(c, x), acc) }, nil, xs))
 }
 
-/// The cars of a list of pairs, in order.
-func xctCars(_ xs: [Any], _ acc: [Any]) -> [Any] {
+/// Push the first element of each pair in `xs` onto `acc` without reversing `acc` (O(|xs|), avoids Theta(I^2) in folds).
+func xctCarsPush(_ xs: [Any], _ acc: [Any]) -> [Any] {
     if xs == nil {
-        return reverse(acc)
+        return acc
     } else {
-        return xctCars(xs.1, (xs.0.0, acc))
+        return xctCarsPush(xs.1, (xs.0.0, acc))
     }
+}
+
+/// The cars of a list of pairs, in order (O(|xs|)).
+func xctCars(_ xs: [Any], _ acc: [Any]) -> [Any] {
+    return reverse(xctCarsPush(xs, acc))
 }
 
 /// Last element of a list (nil when empty).
@@ -4452,11 +4441,7 @@ func xctDoCall(_ c: XaiCfgMap, _ op: String, _ args: [Any], _ dst: String) -> An
         } else if (xavListAnyP({ (v) -> Bool in xctReachSecretP(c2, v) }, avs)) != nil {
             return (xctViol(c2, `where` + ": call to non-CT-summarized function " + name + " with secret input"), r)
         } else {
-            return (xavListFold(
-                { (acc: XaiCfgMap, id: String) -> XaiCfgMap in xctFldKill(acc, id) },
-                c2,
-                mapKeys(c2["fld"])
-            ), r)
+            return (({ let mf_fn = { (acc: XaiCfgMap, id: String, _v) -> XaiCfgMap in xctFldKill(acc, id) }; let mf_init = c2; let mf_map = c2["fld"]; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }()), r)
         }
     }
 }
@@ -4520,17 +4505,13 @@ func xctParamNn(_ c: XaiCfgMap, _ ps: [Any], _ args: [Any], _ avs: [Any], _ acc:
 /// the edge's extra facts into target bname: the target's entry facts are the intersection over all incoming edges
 /// (absent = not yet reached).
 func xctEdgeFacts(_ c: XaiCfgMap, _ bname: String, _ extra: [Any], _ ps: XctAmap) -> XaiCfgMap {
-    let kept = xavListFold(
-        { (acc: XctAmap, k: String) -> XctAmap in
-            if xctFactRedefP(ps, k) {
-                return acc
-            } else {
-                return acc.merging([k: true]) { _, new in new }
-            }
-        },
-        [:],
-        mapKeys(c["facts"])
-    )
+    let kept = ({ let mf_fn = { (acc: XctAmap, k: String, _v) -> XctAmap in
+        if xctFactRedefP(ps, k) {
+            return acc
+        } else {
+            return acc.merging([k: true]) { _, new in new }
+        }
+    }; let mf_init = [:]; let mf_map = c["facts"]; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     let out = xavListFold(
         { (acc: XctAmap, n) -> XctAmap in acc.merging([n: true]) { _, new in new } },
         kept,
@@ -4541,20 +4522,16 @@ func xctEdgeFacts(_ c: XaiCfgMap, _ bname: String, _ extra: [Any], _ ps: XctAmap
         if old == nil {
             return out
         } else {
-            return xavListFold(
-                { (acc: XctAmap, k) -> XctAmap in
-                    if (out.index(forKey: k) != nil) {
-                        return acc.merging([k: true]) { _, new in new }
-                    } else {
-                        return acc
-                    }
-                },
-                [:],
-                mapKeys(old)
-            )
+            return ({ let mf_fn = { (acc: XctAmap, k, _v) -> XctAmap in
+                if (out.index(forKey: k) != nil) {
+                    return acc.merging([k: true]) { _, new in new }
+                } else {
+                    return acc
+                }
+            }; let mf_init = [:]; let mf_map = old; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
         }
     }())
-    if (old != nil && xavListLen(mapKeys(old)) == xavListLen(mapKeys(nf))) {
+    if (old != nil && Int64(old.count) == Int64(nf.count)) {
         return c
     } else {
         return (c.merging(["bfacts": c["bfacts"].merging([bname: nf]) { _, new in new }]) { _, new in new }).merging(["chg": true]) { _, new in new }
@@ -4747,9 +4724,9 @@ func xctAddRet(_ c: XaiCfgMap, _ r: Any?) -> XaiCfgMap {
         let oldDz = c["ret-diz"]
         let ndz = (mayZ != nil ? xctDiInter(oldDz, xctRetDizFacts(c, di)) : oldDz)
         let chg = (old == nil ||
-            !(xctSameP(old, nv)) ||
-            !(xctDiSer(oldDi) == xctDiSer(ndi)) ||
-            !(xctDiSer(oldDz) == xctDiSer(ndz)))
+            !((xctSameP(old, nv)) != nil) ||
+            !((xctSetEqP(oldDi, ndi)) != nil) ||
+            !((xctSetEqP(oldDz, ndz)) != nil))
         if !(chg != nil) {
             return c
         } else {
@@ -4837,17 +4814,13 @@ func xctRunBlock(_ c: XaiCfgMap, _ b: Any?) -> XaiCfgMap {
         b[2]
     )
     let inf = c["bfacts"][b[0], default: [:]]
-    let facts = xavListFold(
-        { (acc: XctAmap, k: String) -> XctAmap in
-            if xctFactRedefP(defs, k) {
-                return acc
-            } else {
-                return acc.merging([k: true]) { _, new in new }
-            }
-        },
-        [:],
-        mapKeys(inf)
-    )
+    let facts = ({ let mf_fn = { (acc: XctAmap, k: String, _v) -> XctAmap in
+        if xctFactRedefP(defs, k) {
+            return acc
+        } else {
+            return acc.merging([k: true]) { _, new in new }
+        }
+    }; let mf_init = [:]; let mf_map = inf; return mf_map.reduce(mf_init) { mf_acc, mf_kv in mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }())
     let c1 = (((c.merging(["blk": b[0]]) { _, new in new }).merging(["bdefs": defs]) { _, new in new }).merging(["facts": facts]) { _, new in new }).merging(["cdefs": [:]]) { _, new in new }
     return xctEvalTerm(
         xavListFold({ (acc: XaiCfgMap, ins) -> XaiCfgMap in xctEvalInst(acc, ins) }, c1, b[2]),
@@ -4878,7 +4851,7 @@ func xctPass(_ c: XaiCfgMap) -> XaiCfgMap {
 
 /// Iterate passes to the monotone fixpoint (bounded; failing to converge is a violation).
 func xctFixLoop(_ c: XaiCfgMap, _ n: Int64) -> XaiCfgMap {
-    let c1 = xctPass(c)
+    let c1 = xctPass(c.merging(["pass": n]) { _, new in new })
     if !(c1["chg"] != nil) {
         return c1
     } else if n > 400 {
@@ -4909,7 +4882,8 @@ func xctFrameKeys() -> XaiStrList {
         "bfacts",
         "facts",
         "bdefs",
-        "cdefs"
+        "cdefs",
+        "pass"
     ]
 }
 
@@ -4972,11 +4946,6 @@ func xctWiden(_ v: Any?) -> Any? {
     return xctWithPo((xctNn(v) != nil ? xctWithNn(r) : r), ((numberp(p) && p >= 0 && p < 8) ? p : nil))
 }
 
-/// Serialize an argument list into a context key suffix.
-func xctSerList(_ avs: [Any]) -> String {
-    return xavListFold({ (acc: String, v) -> String in acc + "," + xctSer(v) }, "", avs)
-}
-
 /// Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
 func xctCallFn(_ c: XaiCfgMap, _ name: String, _ avs0: [Any], _ dst: String) -> Any? {
     let c0 = xctRecMark(c, name)
@@ -5003,11 +4972,11 @@ func xctCallFn(_ c: XaiCfgMap, _ name: String, _ avs0: [Any], _ dst: String) -> 
                     if (old == nil || sum == nil) {
                         return (old == nil && sum == nil)
                     } else {
-                        return (xctSer(nth(0, old)) == xctSer(nth(0, sum)) &&
-                            xctDiSer(nth(1, old)) == xctDiSer(nth(1, sum)) &&
-                            xctDiSer(nth(2, old)) == xctDiSer(nth(2, sum)))
+                        return ((xctSameP(nth(0, old), nth(0, sum))) != nil &&
+                            (xctSetEqP(nth(1, old), nth(1, sum))) != nil &&
+                            (xctSetEqP(nth(2, old), nth(2, sum))) != nil)
                     }
-                }()))
+                }()) != nil)
             let c3 = (same != nil ? c2 : c2.merging(["mchg": true]) { _, new in new })
             let c4 = (((c3.merging(["memo": c3["memo"].merging([key: sum]) { _, new in new }]) { _, new in new }).merging(["rdone": c3["rdone"].merging([key: true]) { _, new in new }]) { _, new in new }).merging(["inprog": c3["inprog"].filter { $0.key != key }]) { _, new in new }).merging(["act-stack": ostk]) { _, new in new }
             return xctApplyCallSum(c4, sum, dst)
@@ -5029,50 +4998,71 @@ func xctRounds(_ c: XaiCfgMap, _ name: String, _ avs: [Any], _ n: Int64) -> XaiC
     }
 }
 
-/// A struct parameter spec whose field list does not match the struct layout makes the struct's own shape checks
-/// trap on every path, so an entry that never returns under such a spec fails closed instead of passing vacuously.
+/// A parameter kind/struct spec that disagrees with the function's entry guards makes every path trap, so an entry
+/// that never returns under any explicit spec fails closed instead of passing vacuously.
 func xctNoretCheck(_ c: XaiCfgMap, _ who: String, _ r: Any?) -> XaiCfgMap {
     if (c["sspec"] != nil && r == nil) {
         return c.merging(["viol": (who + ": never returns under the struct parameter spec (field list does not match the struct layout?) (fail closed)", c["viol"])]) { _, new in new }
+    } else if (c["kspec"] != nil && r == nil) {
+        return c.merging(["viol": (who + ": never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)", c["viol"])]) { _, new in new }
     } else {
         return c
+    }
+}
+
+/// Level A entry point using pre-indexed `(fns, names, aidx, rec-fns)` from `xcb-prep-dump` (O(1) name lookup).
+func xctCheckAirPre(_ fns: XaiCfgMap, _ names: [Any], _ aidx: Any?, _ recFns: XctAmap, _ want0: Any?, _ idxs: [Any], _ ovr: XctAmap, _ declass: [Any], _ rtMode: Bool) -> Any? {
+    let exactP = pairp(want0)
+    let want = (pairp(want0) ? want0.1 : want0)
+    let (name, rerr) = xctResolveNameIdx(fns, names, aidx, want, exactP)
+    if name == nil {
+        return (nil, rerr, nil, nil)
+    } else {
+        let f = fns[name]
+        let kinds = reverse(xavListFold({ (acc: [Any], p) -> [Any] in (xctParamKind(p), acc) }, nil, nth(2, f)))
+        let arity = xavListLen(kinds)
+        let bad = xavListAnyP({ (i) -> Bool in (i < 0 || i >= arity) }, idxs)
+        let serr = xctSpanBindErr(name, kinds, idxs, ovr)
+        let kerr = ((bad != nil || serr != nil) ? nil : xctSpecCompatErr(name, f, ovr))
+        if bad != nil {
+            return (nil, name + ": secret parameter index out of range (arity " + String(arity) + ")", nil, name)
+        } else if serr != nil {
+            return (nil, serr, nil, name)
+        } else if kerr != nil {
+            return (nil, kerr, nil, name)
+        } else {
+            let (c0, avs) = xctEntryArgsLoop(
+                (((xctNewCtx(declass).merging(["rt-mode": rtMode]) { _, new in new }).merging(["fns": fns]) { _, new in new }).merging(["pfs": [:]]) { _, new in new }).merging(["rec-fns": recFns]) { _, new in new },
+                kinds,
+                0,
+                idxs,
+                ovr,
+                nil
+            )
+            let viols = reverse((xctRounds(c0, name, avs, 0))["viol"])
+            return (viols == nil, (viols == nil ? "OK" : viols.0), viols, name)
+        }
     }
 }
 
 /// Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
 /// `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
 func xctCheckAirOpts(_ lmod: Any?, _ want0: Any?, _ idxs: [Any], _ ovr: XctAmap, _ declass: [Any], _ rtMode: Bool) -> Any? {
-    let exactP = pairp(want0)
-    let want = (pairp(want0) ? want0.1 : want0)
     let (ok, fns, names, err) = xctIndexFuncs((pairp(lmod) ? lmod.1 : nil), [:], nil)
     if ok == nil {
         return (nil, err, nil, nil)
     } else {
-        let (name, rerr) = xctResolveNameEx(names, want, exactP)
-        if name == nil {
-            return (nil, rerr, nil, nil)
-        } else {
-            let f = fns[name]
-            let kinds = reverse(xavListFold({ (acc: [Any], p) -> [Any] in (xctParamKind(p), acc) }, nil, nth(2, f)))
-            let bad = xavListAnyP({ (i) -> Bool in i >= xavListLen(kinds) }, idxs)
-            let serr = xctSpanBindErr(name, kinds, idxs, ovr)
-            if bad != nil {
-                return (nil, name + ": secret parameter index out of range (arity " + String(xavListLen(kinds)) + ")", nil, name)
-            } else if serr != nil {
-                return (nil, serr, nil, name)
-            } else {
-                let (c0, avs) = xctEntryArgsLoop(
-                    (((xctNewCtx(declass).merging(["rt-mode": rtMode]) { _, new in new }).merging(["fns": fns]) { _, new in new }).merging(["pfs": [:]]) { _, new in new }).merging(["rec-fns": xctPrecomputeRecFns(fns, rtMode)]) { _, new in new },
-                    kinds,
-                    0,
-                    idxs,
-                    ovr,
-                    nil
-                )
-                let viols = reverse((xctRounds(c0, name, avs, 0))["viol"])
-                return (viols == nil, (viols == nil ? "OK" : viols.0), viols, name)
-            }
-        }
+        return xctCheckAirPre(
+            fns,
+            names,
+            xctBuildAirIdx(names),
+            xctPrecomputeRecFns(fns, rtMode),
+            want0,
+            idxs,
+            ovr,
+            declass,
+            rtMode
+        )
     }
 }
 

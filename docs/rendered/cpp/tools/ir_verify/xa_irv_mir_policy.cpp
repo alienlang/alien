@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 146 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -187,13 +187,6 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (requires { x.has_value(); }) return !x.has_value();
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
-}
-template <typename T> inline bool al_list_empty(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
-  else if constexpr (!std::is_same_v<D, std::string> &&
-                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
-  else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename R, typename T> inline R al_narrow(T&& x) {
@@ -510,14 +503,6 @@ template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
     return AlMap{};
   } else { (void)m; (void)k; return AlMap{}; }
 }
-template <typename M> inline auto al_map_keys(const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
-}
 template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -544,9 +529,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] int64_t xav_amir_rt_arity_acr(std::string nm);
 [[nodiscard]] int64_t xav_amir_mv_need_mask(int64_t k);
 [[nodiscard]] bool xav_amir_clob_range_p(XaiRslotsMap rslots, int64_t roff, int64_t w);
-[[nodiscard]] AlVal xav_cfm_merge_loop(std::vector<AlVal> ks, auto b, auto o, auto acc);
-[[nodiscard]] AlVal xav_cfm_drop_g(auto m0, std::vector<AlVal> ks, auto m);
-[[nodiscard]] bool xav_cfm_eq_loop(std::vector<AlVal> ks, auto a, auto b);
+[[nodiscard]] AlVal xav_cfm_merge_fold(auto b, auto o, auto acc0);
+[[nodiscard]] AlVal xav_cfm_drop_g(auto m);
 [[nodiscard]] XaiAmirSt xav_amir_st_cfi_of(XaiAmirSt dst, XaiAmirSt src);
 [[nodiscard]] bool xav_cfi_abs_imm_p(auto imm);
 [[nodiscard]] int64_t xav_amir_cfi_tag_a(std::vector<AlVal> ins, auto prev_ins, XaiAmirSt st, int64_t a, int64_t a0, bool dfx, XaiStrSet code_lbls);
@@ -4924,11 +4908,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_eq(a, al_sym("all")) || al_eq(b, al_sym("all"))) {
     return al_sym("all");
   } else if (al_is_null(b)) {
-    return xav_cfm_drop_g(a, al_map_keys(a), a);
+    return xav_cfm_drop_g(a);
   } else if (al_is_null(a)) {
-    return xav_cfm_drop_g(b, al_map_keys(b), b);
+    return xav_cfm_drop_g(b);
   } else {
-    const auto res = xav_cfm_merge_loop(al_map_keys(a), a, b, xav_cfm_merge_loop(al_map_keys(b), b, a, a));
+    const auto res = xav_cfm_merge_fold(a, b, xav_cfm_merge_fold(b, a, a));
     if (al_len(res) == int64_t{0}) {
       return nullptr;
     } else {
@@ -4937,63 +4921,43 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+/// Fold the words of map `b` into `acc0` (xav-cfm-merge against the other side `o`): F/S bits unite and
 /// the guarded-closure bit 4 survives only where both sides carry it.
 // local
-[[nodiscard]] AlVal xav_cfm_merge_loop(std::vector<AlVal> ks, auto b, auto o, auto acc) {
-  if (al_list_empty(ks)) {
-    return acc;
-  } else {
-    const auto k = al_head(ks);
+[[nodiscard]] AlVal xav_cfm_merge_fold(auto b, auto o, auto acc0) {
+  return al_map_fold([=](auto acc, int64_t k, int64_t vb) -> AlVal {
     const auto old = al_map_get_or(acc, k, int64_t{0});
-    const auto vb = al_get(b, k);
     const auto v = (((old | vb) & int64_t{3}) | ((vb & al_map_get_or(o, k, int64_t{0})) & int64_t{4}));
-    return xav_cfm_merge_loop(
-      al_tail(ks),
-      b,
-      o,
-      [&]() -> AlVal {
-        if (v == old) {
-          return acc;
-        } else if (v == int64_t{0}) {
-          return al_del(acc, k);
-        } else {
-          return al_put(acc, k, v);
-        }
-      }()
-    );
-  }
-}
-
-/// Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
-/// none carried it.
-// local
-[[nodiscard]] AlVal xav_cfm_drop_g(auto m0, std::vector<AlVal> ks, auto m) {
-  if (al_list_empty(ks)) {
-    if (al_len(m) == int64_t{0}) {
-      return nullptr;
+    if (v == old) {
+      return acc;
+    } else if (v == int64_t{0}) {
+      return al_del(acc, k);
     } else {
-      return m;
+      return al_put(acc, k, v);
     }
+  }, acc0, b);
+}
+
+/// Map `m` without the guarded-closure bit 4 (a merge with a side that marks nothing), `m` itself when none carried it.
+// local
+[[nodiscard]] AlVal xav_cfm_drop_g(auto m) {
+  const auto res = al_map_fold([=](auto acc, int64_t k, int64_t v) -> AlVal {
+    if ((v & int64_t{4}) == int64_t{0}) {
+      return acc;
+    } else if (v == int64_t{4}) {
+      return al_del(acc, k);
+    } else {
+      return al_put(acc, k, (v & int64_t{3}));
+    }
+  }, m, m);
+  if (al_len(res) == int64_t{0}) {
+    return nullptr;
   } else {
-    const auto v = al_get(m, al_head(ks));
-    return xav_cfm_drop_g(
-      m0,
-      al_tail(ks),
-      [&]() -> AlVal {
-        if ((v & int64_t{4}) == int64_t{0}) {
-          return m;
-        } else if (v == int64_t{4}) {
-          return al_del(m, al_head(ks));
-        } else {
-          return al_put(m, al_head(ks), (v & int64_t{3}));
-        }
-      }()
-    );
+    return res;
   }
 }
 
-/// True when the memory maps `a` and `b` mark the same words with the same bits.
+/// True when the memory maps `a` and `b` mark the same words with the same bits (zero `map-keys` sort).
 [[nodiscard]] bool xav_cfm_eq_p(auto a, auto b) {
   if (al_eq(a, b)) {
     return true;
@@ -5002,19 +4966,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (!(al_len(a) == al_len(b))) {
     return false;
   } else {
-    return xav_cfm_eq_loop(al_map_keys(a), a, b);
-  }
-}
-
-/// True when every key of `ks` maps to the same bits in `a` and `b`.
-// local
-[[nodiscard]] bool xav_cfm_eq_loop(std::vector<AlVal> ks, auto a, auto b) {
-  if (al_list_empty(ks)) {
-    return true;
-  } else if (!(al_get(a, al_head(ks)) == al_map_get_or(b, al_head(ks), int64_t{-1}))) {
-    return false;
-  } else {
-    return xav_cfm_eq_loop(al_tail(ks), a, b);
+    return al_truthy(al_map_fold([=](bool ok, int64_t k, int64_t va) -> bool {
+      return (ok && al_has(b, k) && (va == al_get(b, k)));
+    }, true, a));
   }
 }
 
@@ -5660,7 +5614,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_is_null(m) || al_eq(m, al_sym("all"))) {
     return m;
   } else if ((!framed) || (nslots <= int64_t{0})) {
-    return xav_cfm_drop_g(m, al_map_keys(m), m);
+    return xav_cfm_drop_g(m);
   } else {
     const auto lo = al_fx_mul(int64_t{-8}, al_fx_add(nslots, int64_t{2}));
     const auto res = al_map_fold([=](auto acc, int64_t k, int64_t v) -> AlVal {

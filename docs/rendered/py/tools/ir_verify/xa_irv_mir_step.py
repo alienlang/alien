@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 110 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,12 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Inline fast-path macro for `xav-amir-step-fpm-fast`: uses precomputed `bare` (`xav-fpm-bare-p fpm`) to avoid
@@ -2361,15 +2367,6 @@ def xav_amir_catch_ret_tail_p(imap: XaiInstVec, idx: int, end: int) -> bool:
         else None
     )
 
-# Delete the `'fx` entries among keys `ks` of overflow map `ov`.
-def xav_rslots_drop_fx_loop(ks: XaiIntList, ov: XaiRslotsOv) -> XaiRslotsOv:
-    if (ks is None):
-        return ov
-    elif al_eq(ov.get(head(ks)), sym("fx")):
-        return xav_rslots_drop_fx_loop(tail(ks), map_del(ov, head(ks)))
-    else:
-        return xav_rslots_drop_fx_loop(tail(ks), ov)
-
 # Raw-slot map without its `'fx` proofs (they become clean, i.e. tagged), for the registration edge of a handler.
 def xav_rslots_drop_fx(rslots: XaiRslotsMap) -> XaiRslotsMap:
     if al_eq(rslots, 0):
@@ -2382,7 +2379,11 @@ def xav_rslots_drop_fx(rslots: XaiRslotsMap) -> XaiRslotsMap:
         ov = tail(tail(rslots))
         nw0 = xav_rs_word_drop_fx(w0, w0, 0)
         nw1 = xav_rs_word_drop_fx(w1, w1, 0)
-        nov = (ov if al_num_eq(al_len(ov), 0) else xav_rslots_drop_fx_loop(map_keys(ov), ov))
+        nov = (
+            ov
+            if al_num_eq(al_len(ov), 0)
+            else al_map_fold((lambda acc, k, v: (map_del(acc, k) if al_eq(v, sym("fx")) else acc)), ov, ov)
+        )
         if (al_num_eq(nw1, 0) and al_num_eq(al_len(nov), 0)):
             return nw0
         else:

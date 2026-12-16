@@ -37,7 +37,7 @@
 ;; Exact thread-control-block byte offset of base value b plus disp, or nil when b is not the TCB pointer.
 (def xca-tc-off (b (disp i64))
   (let ((rs (xct-rs b)))
-    (if (and (not (null rs)) (has rs "tcb") (fx= (xav-list-len (map-keys rs)) 1) (numberp (xct-po b)) (null (xct-so b)))
+    (if (and (not (null rs)) (has rs "tcb") (fx= (map-len rs) 1) (numberp (xct-po b)) (null (xct-so b)))
       (xcb-fx-add (xct-po b) disp)
       nil)))
 

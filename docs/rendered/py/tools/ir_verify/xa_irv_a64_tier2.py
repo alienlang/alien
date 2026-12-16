@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 196 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -62,6 +62,12 @@ def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of rang
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Extract the first section tagged `tag` from an `(ev 1 ...)` evidence element, or nil.
@@ -1126,91 +1132,82 @@ def xav_t2_callee_saved_key_p(arch: str, k: str) -> bool:
 # Clear volatile register keys and all `"tc:*"` keys across a call, keeping frame spill slots (`"m:*"`),
 # call counters (`"cc:*"`/`"rcc:*"`), `"sp"`, `"f64clean"`, and ABI callee-saved registers.
 # local
-def xav_t2_keep_call_tokens(arch: str, ks, tmap, acc):
-    if (not pairp(ks)):
-        return acc
-    else:
-        k = head(ks)
-        return xav_t2_keep_call_tokens(arch, tail(ks), tmap, (
-            map_put(acc, k, tmap.get(k))
-            if (stringp(k) and
-                (((al_len(k) >= 2) and al_truthy(string_eq_at(k, 0, "m:"))) or
-                    al_truthy(xav_t2_cc_key_p(k)) or
-                    al_truthy(xav_t2_us_key_p(k)) or
-                    al_equal(k, "sp") or
-                    al_equal(k, "f64clean") or
-                    al_truthy(xav_t2_callee_saved_key_p(arch, k))))
-            else acc
-        ))
+def xav_t2_keep_call_tokens(arch: str, tmap):
+    return al_map_fold((lambda acc, k, v: (
+        map_put(acc, k, v)
+        if (stringp(k) and
+            (((al_len(k) >= 2) and al_truthy(string_eq_at(k, 0, "m:"))) or
+                al_truthy(xav_t2_cc_key_p(k)) or
+                al_truthy(xav_t2_us_key_p(k)) or
+                al_equal(k, "sp") or
+                al_equal(k, "f64clean") or
+                al_truthy(xav_t2_callee_saved_key_p(arch, k))))
+        else acc
+    )), {}, tmap)
 
 # Remove every `<pfx><DISP>` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`.
 # local
-def xav_t2_drop_pfx_overlap(ks, pfx: str, plen: int, lo: int, hi: int, tmap):
-    if (not pairp(ks)):
+def xav_t2_drop_pfx_overlap(pfx: str, plen: int, lo: int, hi: int, tmap):
+    if al_num_eq(al_len(tmap), 0):
         return tmap
     else:
-        k = head(ks)
-        if (stringp(k) and (al_len(k) > plen) and al_truthy(string_eq_at(k, 0, pfx))):
-            d = al_int(al_sub(k, plen, al_len(k)))
-            if ((d < hi) and (lo < al_wrap((d + 8)))):
-                return xav_t2_drop_pfx_overlap(tail(ks), pfx, plen, lo, hi, map_del(tmap, k))
-            else:
-                return xav_t2_drop_pfx_overlap(tail(ks), pfx, plen, lo, hi, tmap)
-        else:
-            return xav_t2_drop_pfx_overlap(tail(ks), pfx, plen, lo, hi, tmap)
+        return al_map_fold((lambda acc, k, _v: (
+            (
+                lambda d:
+                    (map_del(acc, k) if ((d < hi) and (lo < al_wrap((d + 8)))) else acc)
+            )(al_int(al_sub(k, plen, al_len(k))))
+            if (stringp(k) and (al_len(k) > plen) and al_truthy(string_eq_at(k, 0, pfx)))
+            else acc
+        )), tmap, tmap)
 
 # Remove every `"m:DISP"` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`.
 # local
-def xav_t2_drop_mem_overlap(ks, lo: int, hi: int, tmap):
-    return xav_t2_drop_pfx_overlap(ks, "m:", 2, lo, hi, tmap)
+def xav_t2_drop_mem_overlap(lo: int, hi: int, tmap):
+    return xav_t2_drop_pfx_overlap("m:", 2, lo, hi, tmap)
 
 # Remove every `"tc:OFF"` key in `tmap` whose 8-byte interval `[OFF, OFF+8)` overlaps `[lo, hi)`.
 # local
-def xav_t2_drop_tc_overlap(ks, lo: int, hi: int, tmap):
-    return xav_t2_drop_pfx_overlap(ks, "tc:", 3, lo, hi, tmap)
+def xav_t2_drop_tc_overlap(lo: int, hi: int, tmap):
+    return xav_t2_drop_pfx_overlap("tc:", 3, lo, hi, tmap)
 
 # Remove all `"m:*"` keys from `tmap` when an aliased or unknown-base store may clobber frame spill slots.
 # local
-def xav_t2_drop_all_mem(ks, tmap):
-    if (not pairp(ks)):
+def xav_t2_drop_all_mem(tmap):
+    if al_num_eq(al_len(tmap), 0):
         return tmap
     else:
-        k = head(ks)
-        if (stringp(k) and (al_len(k) > 2) and al_truthy(string_eq_at(k, 0, "m:"))):
-            return xav_t2_drop_all_mem(tail(ks), map_del(tmap, k))
-        else:
-            return xav_t2_drop_all_mem(tail(ks), tmap)
+        return al_map_fold((lambda acc, k, _v: (
+            map_del(acc, k)
+            if (stringp(k) and (al_len(k) > 2) and al_truthy(string_eq_at(k, 0, "m:")))
+            else acc
+        )), tmap, tmap)
 
 # Remove all `"tc:*"` keys from `tmap` when a TC-derived store may clobber TC extra-arg slots.
 # local
-def xav_t2_drop_all_tc(ks, tmap):
-    if (not pairp(ks)):
+def xav_t2_drop_all_tc(tmap):
+    if al_num_eq(al_len(tmap), 0):
         return tmap
     else:
-        k = head(ks)
-        if (stringp(k) and (al_len(k) > 3) and al_truthy(string_eq_at(k, 0, "tc:"))):
-            return xav_t2_drop_all_tc(tail(ks), map_del(tmap, k))
-        else:
-            return xav_t2_drop_all_tc(tail(ks), tmap)
+        return al_map_fold((lambda acc, k, _v: (
+            map_del(acc, k)
+            if (stringp(k) and (al_len(k) > 3) and al_truthy(string_eq_at(k, 0, "tc:")))
+            else acc
+        )), tmap, tmap)
 
 # Filter `tmap` across a catch-unwind edge: keep only frame spills (`"m:*"`), `"sp"`, `"f64clean"`, and call counters
 # (`"cc:*"`/`"rcc:*"`); drop all registers, `"tc:*"`, and `"hclean"` (callee may have mutated the heap before unwinding).
 # local
-def xav_t2_catch_keep_tokens(ks, tmap, acc):
-    if (not pairp(ks)):
-        return acc
-    else:
-        k = head(ks)
-        return xav_t2_catch_keep_tokens(tail(ks), tmap, (
-            map_put(acc, k, tmap.get(k))
-            if (stringp(k) and
-                (((al_len(k) >= 2) and al_truthy(string_eq_at(k, 0, "m:"))) or
-                    al_truthy(xav_t2_cc_key_p(k)) or
-                    al_truthy(xav_t2_us_key_p(k)) or
-                    al_equal(k, "sp") or
-                    al_equal(k, "f64clean")))
-            else acc
-        ))
+def xav_t2_catch_keep_tokens(tmap):
+    return al_map_fold((lambda acc, k, v: (
+        map_put(acc, k, v)
+        if (stringp(k) and
+            (((al_len(k) >= 2) and al_truthy(string_eq_at(k, 0, "m:"))) or
+                al_truthy(xav_t2_cc_key_p(k)) or
+                al_truthy(xav_t2_us_key_p(k)) or
+                al_equal(k, "sp") or
+                al_equal(k, "f64clean")))
+        else acc
+    )), {}, tmap)
 
 # Stringify a label operand safely (handles symbols, strings, and numeric local labels without crashing `cat`).
 # local
@@ -1400,7 +1397,7 @@ def xav_t2_step_call_tok(arch: str, tgt, lbl_to_air, idx: int, tmap):
         al_equal(tgt, "rt_x64_wr_slow")):
         return map_put(map_del(tmap, "g:11"), "g:10", ("inst:" + str(idx)))
     else:
-        t1 = xav_t2_keep_call_tokens(arch, map_keys(tmap), tmap, {})
+        t1 = xav_t2_keep_call_tokens(arch, tmap)
         if (not stringp(tgt)):
             return t1
         elif ((not (tgt in lbl_to_air)) and al_equal(tgt, "rt_f64_unbox")):
@@ -1439,7 +1436,7 @@ def xav_t2_step_call_tok(arch: str, tgt, lbl_to_air, idx: int, tmap):
                 return map_put(map_put(map_put(t1u, ck, al_wrap((k + 1))), "f:0", ctok), "g:0", ctok)
             elif (al_truthy(is_air) and al_equal(nu, me)):
                 ctok = ("call:" + cname + "#0")
-                t1b = xav_t2_drop_tok_sub(map_keys(t1u), ctok, t1u)
+                t1b = xav_t2_drop_tok_sub(ctok, t1u)
                 return map_put(map_put(map_put(t1b, ck, "?"), "f:0", ctok), "g:0", ctok)
             else:
                 itok = ("inst:" + str(idx))
@@ -1620,13 +1617,11 @@ def xav_t2_air_bind_bparams(pnames, k: int, jlists, air_toks):
 
 # Propagate unanimous incoming `(jump ...)` tokens into all AIR-L block parameters.
 # local
-def xav_t2_air_prop_bparams(bks, bparams, jmap, air_toks):
-    if (not pairp(bks)):
-        return air_toks
-    else:
-        b = head(bks)
-        jlists = al_map_get_or(jmap, b, None)
-        return xav_t2_air_prop_bparams(tail(bks), bparams, jmap, (xav_t2_air_bind_bparams(bparams.get(b), 0, jlists, air_toks) if pairp(jlists) else air_toks))
+def xav_t2_air_prop_bparams(bparams, jmap, air_toks):
+    return al_map_fold((lambda acc, b, pns: (
+        lambda jlists:
+            (xav_t2_air_bind_bparams(pns, 0, jlists, acc) if pairp(jlists) else acc)
+    )(al_map_get_or(jmap, b, None))), air_toks, bparams)
 
 # Extract successor block names from an AIR-L block terminator (`jump`, `br`, `switch`).
 # local
@@ -1743,27 +1738,14 @@ def xav_t2_air_f64_params(ps, f64v):
             else f64v
         ))
 
-# Poison any callee key in `m2` that is absent from `m1`.
-# local
-def xav_t2_air_ccnt_meet2(ks, m1, acc):
-    if (not pairp(ks)):
-        return acc
-    else:
-        k = head(ks)
-        return xav_t2_air_ccnt_meet2(tail(ks), m1, (acc if (k in m1) else map_put(acc, k, "?")))
-
 # Meet two AIR per-callee call-ordinal maps: keep equal counters, poison any disagreeing or one-sided callee to `"?"`.
 # local
-def xav_t2_air_ccnt_meet(ks, m1, m2, acc):
-    if (not pairp(ks)):
-        return xav_t2_air_ccnt_meet2(map_keys(m2), m1, acc)
+def xav_t2_air_ccnt_meet(m1, m2):
+    if al_eq(m1, m2):
+        return m1
     else:
-        k = head(ks)
-        return xav_t2_air_ccnt_meet(tail(ks), m1, m2, (
-            map_put(acc, k, m1.get(k))
-            if ((k in m2) and al_equal(m1.get(k), m2.get(k)))
-            else map_put(acc, k, "?")
-        ))
+        a1 = al_map_fold((lambda acc, k, v1: map_put(acc, k, (v1 if ((k in m2) and al_equal(v1, m2.get(k))) else "?"))), {}, m1)
+        return al_map_fold((lambda acc, k, _v2: (acc if (k in m1) else map_put(acc, k, "?"))), a1, m2)
 
 # Extract the body statement list from an AIR-L `(block BNM PARAMS [(attrs ...)] ...)` form.
 # local
@@ -1813,7 +1795,7 @@ def xav_t2_air_ccnt_step_body(forms, cc, act, cedges):
             al_equal(op, "call.clo") or
             al_equal(op, "call.ind") or
             al_equal(op, "call.rt")):
-            ce1 = (xav_t2_push_catch_edges(map_keys(act), cc, act, cedges) if (al_len(act) > 0) else cedges)
+            ce1 = (xav_t2_push_catch_edges(cc, act, cedges) if (al_len(act) > 0) else cedges)
             cname = (
                 xav_t2_air_call_name(nth(1, rhs))
                 if ((al_equal(op, "call") or al_equal(op, "call.dir") or al_equal(op, "l.call.dir")) and (n >= 2))
@@ -1839,26 +1821,15 @@ def xav_t2_air_ccnt_meet_succs(succs, out_cc, out_act, in_m, act_m, wl):
     else:
         s = head(succs)
         old_a = al_map_get_or(act_m, s, {})
-        new_a = (
-            old_a
-            if al_num_eq(al_len(out_act), 0)
-            else xav_t2_set_union(map_keys(out_act), out_act, old_a)
-        )
+        new_a = (old_a if al_num_eq(al_len(out_act), 0) else xav_t2_set_union(out_act, old_a))
         a_chg = al_bool((not al_num_eq(al_len(new_a), al_len(old_a))))
         act_m1 = (map_put(act_m, s, new_a) if al_truthy(a_chg) else act_m)
         if (not (s in in_m)):
             return xav_t2_air_ccnt_meet_succs(tail(succs), out_cc, out_act, map_put(in_m, s, out_cc), act_m1, cons(s, wl))
         else:
             old = in_m.get(s)
-            m = xav_t2_air_ccnt_meet(map_keys(old), old, out_cc, {})
-            chg = (
-                a_chg
-                if al_truthy(a_chg)
-                else (
-                    al_bool((not al_num_eq(al_len(m), al_len(old)))) or
-                    al_bool((not al_truthy(xav_t2_tmap_eq_p(map_keys(m), m, old))))
-                )
-            )
+            m = xav_t2_air_ccnt_meet(old, out_cc)
+            chg = (a_chg if al_truthy(a_chg) else al_bool((not al_truthy(xav_t2_tmap_eq_p(m, old)))))
             return xav_t2_air_ccnt_meet_succs(tail(succs), out_cc, out_act, (map_put(in_m, s, m) if al_truthy(chg) else in_m), act_m1, (cons(s, wl) if al_truthy(chg) else wl))
 
 # Propagate collected AIR catch-unwind edges `((hb cc outer-act) ...)` into handler entry maps.
@@ -1908,7 +1879,7 @@ def xav_t2_air_tok_fix(blks, entry, bmap, bparams, jmap, hdirty, in_ccnt, in_us,
     r = xav_t2_air_tok_blks(blks, hdirty, in_ccnt, in_pc, in_us, acc, f64v)
     acc1 = nth(0, r)
     f64v1 = nth(1, r)
-    acc2 = xav_t2_air_prop_bparams(map_keys(bparams), bparams, jmap, acc1)
+    acc2 = xav_t2_air_prop_bparams(bparams, jmap, acc1)
     if ((steps <= 1) or
         (al_num_eq(al_len(acc2), al_len(acc)) and al_num_eq(al_len(f64v1), al_len(f64v)))):
         return acc2
@@ -2319,7 +2290,7 @@ def xav_t2_x64_step_addsub(op: int, dst: int, imm: int, idx: int, tmap):
         else:
             return tmap
     elif al_num_eq(dst, 5):
-        return xav_t2_drop_all_mem(map_keys(tmap), map_del(map_put(tmap, "g:5", ("inst:" + str(idx))), "sp"))
+        return xav_t2_drop_all_mem(map_del(map_put(tmap, "g:5", ("inst:" + str(idx))), "sp"))
     else:
         dk = ("g:" + str(dst))
         cur = al_map_get_or(tmap, dk, None)
@@ -2340,7 +2311,7 @@ def xav_t2_step_store_x64(ins, idx: int, mkind: int, base: int, disp: int, width
     op = head(ins)
     boff = (None if al_num_eq(mkind, 7) else xav_t2_x64_base_fp_off(base, tmap))
     bt = (None if al_num_eq(mkind, 7) else al_map_get_or(tmap, ("g:" + str(base)), None))
-    t1 = (xav_t2_drop_all_tc(map_keys(tmap), tmap) if al_equal(bt, "tc:catch") else ((
+    t1 = (xav_t2_drop_all_tc(tmap) if al_equal(bt, "tc:catch") else ((
         lambda lo:
             (
                 lambda hi:
@@ -2364,9 +2335,9 @@ def xav_t2_step_store_x64(ins, idx: int, mkind: int, base: int, disp: int, width
                                 al_truthy(fixnump(nth(3, ins))) and
                                 (nth(3, ins) >= -2147483648) and
                                 (nth(3, ins) <= 2147483647)) else td)))
-                    )(xav_t2_drop_mem_overlap(map_keys(tmap), lo, hi, tmap))
+                    )(xav_t2_drop_mem_overlap(lo, hi, tmap))
             )(al_wrap((lo + (width if (width > 0) else 8))))
-    )(al_wrap((boff + disp))) if al_truthy(fixnump(boff)) else (xav_t2_drop_all_mem(map_keys(tmap), tmap) if ((not al_num_eq(mkind, 7)) and (al_num_eq(base, 4) or al_num_eq(base, 5))) else ((
+    )(al_wrap((boff + disp))) if al_truthy(fixnump(boff)) else (xav_t2_drop_all_mem(tmap) if ((not al_num_eq(mkind, 7)) and (al_num_eq(base, 4) or al_num_eq(base, 5))) else ((
         lambda t0:
             (
                 lambda ov:
@@ -2376,7 +2347,7 @@ def xav_t2_step_store_x64(ins, idx: int, mkind: int, base: int, disp: int, width
                         else t0
                     )
             )((al_bool((width <= 0)) or (al_bool((disp < 11)) and al_bool((3 < al_wrap((disp + width)))))))
-    )(xav_t2_drop_hclean(tmap)) if ((not al_num_eq(mkind, 7)) and al_truthy(xav_t2_heap_base_tok_p(bt))) else xav_t2_drop_all_mem(map_keys(tmap), map_del(xav_t2_drop_hclean(tmap), "f64clean"))))))
+    )(xav_t2_drop_hclean(tmap)) if ((not al_num_eq(mkind, 7)) and al_truthy(xav_t2_heap_base_tok_p(bt))) else xav_t2_drop_all_mem(map_del(xav_t2_drop_hclean(tmap), "f64clean"))))))
     if al_num_eq(mkind, 4):
         return xav_t2_step_tok_x64_default(ins, idx, t1)
     else:
@@ -2398,7 +2369,7 @@ def xav_t2_step_tok_x64(ins, idx: int, rmap, pro_sp, lbl_to_air, tmap):
         elif ((al_equal(op, 71) or al_equal(op, 150)) and
             (xav_list_len(ins) >= 3) and
             al_truthy(fixnump(nth(1, ins)))):
-            return xav_t2_drop_tc_overlap(map_keys(tmap), nth(1, ins), al_wrap((nth(1, ins) + 8)), tmap)
+            return xav_t2_drop_tc_overlap(nth(1, ins), al_wrap((nth(1, ins) + 8)), tmap)
         elif al_equal(ins, [1, 5, 4]):
             return map_put(map_put(tmap, "sp", "fp:0"), "g:5", "fp:0")
         elif (al_equal(op, 1) and
@@ -2411,7 +2382,7 @@ def xav_t2_step_tok_x64(ins, idx: int, rmap, pro_sp, lbl_to_air, tmap):
             else:
                 return map_del(tmap, "sp")
         elif (al_equal(op, 1) and (xav_list_len(ins) >= 3) and al_equal(nth(1, ins), 5)):
-            return xav_t2_drop_all_mem(map_keys(tmap), map_del(map_put(tmap, "g:5", ("inst:" + str(idx))), "sp"))
+            return xav_t2_drop_all_mem(map_del(map_put(tmap, "g:5", ("inst:" + str(idx))), "sp"))
         elif ((al_equal(op, 12) or al_equal(op, 11)) and
             (xav_list_len(ins) >= 3) and
             al_truthy(fixnump(nth(1, ins))) and
@@ -2421,16 +2392,16 @@ def xav_t2_step_tok_x64(ins, idx: int, rmap, pro_sp, lbl_to_air, tmap):
             so = (xav_t2_parse_fp_off(tmap.get("sp")) if ("sp" in tmap) else None)
             if al_truthy(fixnump(so)):
                 ns = al_wrap((so - 8))
-                return map_put(xav_t2_drop_mem_overlap(map_keys(tmap), ns, so, tmap), "sp", ("fp:" + str(ns)))
+                return map_put(xav_t2_drop_mem_overlap(ns, so, tmap), "sp", ("fp:" + str(ns)))
             else:
-                return xav_t2_drop_all_mem(map_keys(tmap), tmap)
+                return xav_t2_drop_all_mem(tmap)
         elif (al_equal(op, 19) and (xav_list_len(ins) >= 2) and al_truthy(fixnump(nth(1, ins)))):
             dst = nth(1, ins)
             so = (xav_t2_parse_fp_off(tmap.get("sp")) if ("sp" in tmap) else None)
-            t1 = (xav_t2_drop_all_mem(map_keys(tmap), map_del(tmap, "sp")) if al_num_eq(dst, 5) else (map_put(tmap, "sp", ("fp:" + str(al_wrap((so + 8))))) if al_truthy(fixnump(so)) else tmap))
+            t1 = (xav_t2_drop_all_mem(map_del(tmap, "sp")) if al_num_eq(dst, 5) else (map_put(tmap, "sp", ("fp:" + str(al_wrap((so + 8))))) if al_truthy(fixnump(so)) else tmap))
             return map_put(t1, ("g:" + str(dst)), ("inst:" + str(idx)))
         elif (al_equal(op, 54) or al_equal(op, 55) or al_equal(op, 243) or al_equal(op, 244)):
-            return xav_t2_step_tok_x64_default(ins, idx, xav_t2_drop_all_mem(map_keys(tmap), map_del(xav_t2_drop_hclean(tmap), "f64clean")))
+            return xav_t2_step_tok_x64_default(ins, idx, xav_t2_drop_all_mem(map_del(xav_t2_drop_hclean(tmap), "f64clean")))
         elif (al_equal(op, 4) and
             (xav_list_len(ins) >= 3) and
             al_truthy(fixnump(nth(1, ins))) and
@@ -2701,13 +2672,13 @@ def xav_t2_step_store_a64(ins, idx: int, base: int, lo: int, hi: int, tmap):
     boff = xav_t2_a64_base_fp_off(base, tmap)
     bt = al_map_get_or(tmap, ("g:" + str(base)), None)
     if al_eq(boff, sym("tc")):
-        return xav_t2_drop_tc_overlap(map_keys(tmap), lo, hi, tmap)
+        return xav_t2_drop_tc_overlap(lo, hi, tmap)
     elif al_equal(bt, "tc:catch"):
-        return xav_t2_drop_all_tc(map_keys(tmap), tmap)
+        return xav_t2_drop_all_tc(tmap)
     elif al_truthy(fixnump(boff)):
         elo = al_wrap((boff + lo))
         ehi = al_wrap((boff + hi))
-        td = xav_t2_drop_mem_overlap(map_keys(tmap), elo, ehi, tmap)
+        td = xav_t2_drop_mem_overlap(elo, ehi, tmap)
         if ((al_eq(op, sym("str-x")) or
                 al_eq(op, sym("str-d")) or
                 al_eq(op, sym("stur-x")) or
@@ -2727,7 +2698,7 @@ def xav_t2_step_store_a64(ins, idx: int, base: int, lo: int, hi: int, tmap):
         else:
             return td
     elif (al_num_eq(base, 29) or al_num_eq(base, 31)):
-        return xav_t2_drop_all_mem(map_keys(tmap), tmap)
+        return xav_t2_drop_all_mem(tmap)
     elif ((not al_num_eq(base, 28)) and al_truthy(xav_t2_heap_base_tok_p(bt))):
         t0 = xav_t2_drop_hclean(tmap)
         if ((lo < 11) and (3 < hi) and (not al_truthy(xav_t2_fresh_alloc_tok_p(bt)))):
@@ -2735,7 +2706,7 @@ def xav_t2_step_store_a64(ins, idx: int, base: int, lo: int, hi: int, tmap):
         else:
             return t0
     else:
-        return xav_t2_drop_all_mem(map_keys(tmap), map_del(xav_t2_drop_hclean(tmap), "f64clean"))
+        return xav_t2_drop_all_mem(map_del(xav_t2_drop_hclean(tmap), "f64clean"))
 
 # Step AArch64 `sub-i`/`add-i`/`add-i12`: propagate `fp:D±imm` (including `sp` updates) and exact TC catch-stack
 # offsets (`tc:off:D` -> `tc:catch` at `>= 8704`).
@@ -2744,7 +2715,7 @@ def xav_t2_a64_step_addsub_i(op, dst: int, src: int, imm: int, idx: int, tmap):
     delta = (al_wrap((0 - imm)) if al_eq(op, sym("sub-i")) else imm)
     boff = xav_t2_a64_base_fp_off(src, tmap)
     if al_num_eq(dst, 29):
-        return xav_t2_drop_all_mem(map_keys(tmap), map_del(map_put(tmap, "g:29", ("inst:" + str(idx))), "sp"))
+        return xav_t2_drop_all_mem(map_del(map_put(tmap, "g:29", ("inst:" + str(idx))), "sp"))
     elif al_truthy(fixnump(boff)):
         tok = ("fp:" + str(al_wrap((boff + delta))))
         if al_num_eq(dst, 31):
@@ -2762,7 +2733,7 @@ def xav_t2_a64_step_addsub_i(op, dst: int, src: int, imm: int, idx: int, tmap):
 # local
 def xav_t2_a64_step_addsub_r(op, dst: int, s1: int, s2: int, idx: int, tmap):
     if al_num_eq(dst, 29):
-        return xav_t2_drop_all_mem(map_keys(tmap), map_del(map_put(tmap, "g:29", ("inst:" + str(idx))), "sp"))
+        return xav_t2_drop_all_mem(map_del(map_put(tmap, "g:29", ("inst:" + str(idx))), "sp"))
     elif al_num_eq(dst, 31):
         return tmap
     else:
@@ -2977,7 +2948,7 @@ def xav_t2_step_tok_a64(ins, idx: int, rmap, pro_sp, lbl_to_air, tmap):
                     (not al_num_eq(b, 31)) and
                     (not al_num_eq(b, 28)) and
                     al_truthy(xav_t2_heap_base_tok_p(bt)))
-                else xav_t2_drop_all_mem(map_keys(tmap), map_del(xav_t2_drop_hclean(tmap), "f64clean"))
+                else xav_t2_drop_all_mem(map_del(xav_t2_drop_hclean(tmap), "f64clean"))
             )
             return xav_t2_step_tok_a64_default(ins, idx, t1)
         else:
@@ -2999,48 +2970,39 @@ def xav_t2_cc_key_p(k) -> bool:
         else None
     )
 
-# Poison any `"cc:C"` key present in `m2` that is absent from `m1`.
-# local
-def xav_t2_tmap_meet_cc2(ks, m1, acc):
-    if (not pairp(ks)):
-        return acc
-    else:
-        k = head(ks)
-        return xav_t2_tmap_meet_cc2(tail(ks), m1, (map_put(acc, k, "?") if (al_truthy(xav_t2_cc_key_p(k)) and (not (k in m1))) else acc))
-
 # Meet two token maps `m1` and `m2`: keep equal `(k . v)`, join 2-way `(phi A B)` base tokens on value keys (minting
 # `"pc:<phi>"` when neither side carried `phi` dirty), join `"us:*"` single-site call maps, and poison `"cc:C"` to `"?"`.
 # local
-def xav_t2_tmap_meet(ks, m1, m2, acc):
-    if (not pairp(ks)):
-        return xav_t2_tmap_meet_us2(map_keys(m2), m1, m2, xav_t2_tmap_meet_cc2(map_keys(m2), m1, acc))
+def xav_t2_tmap_meet(m1, m2):
+    if al_eq(m1, m2):
+        return m1
     else:
-        k = head(ks)
-        return xav_t2_tmap_meet(tail(ks), m1, m2, (map_put(acc, k, m1.get(k)) if ((k in m2) and al_equal(m1.get(k), m2.get(k))) else (map_put(acc, k, ("!" if (k in m2) else m1.get(k))) if al_truthy(xav_t2_us_key_p(k)) else ((
+        a1 = al_map_fold((lambda acc, k, v1: (map_put(acc, k, v1) if ((k in m2) and al_equal(v1, m2.get(k))) else (map_put(acc, k, ("!" if (k in m2) else v1)) if al_truthy(xav_t2_us_key_p(k)) else ((
             lambda j:
                 (
                     (
-                        lambda a1:
+                        lambda b1:
                             (
-                                map_put(a1, ("pc:" + j), "1")
+                                map_put(b1, ("pc:" + j), "1")
                                 if (al_truthy(xav_str_starts_with_p(j, "(phi ")) and al_truthy(xav_t2_phi_can_mint_p(m1, m2, j)))
-                                else a1
+                                else b1
                             )
                     )(map_put(acc, k, j))
                     if stringp(j)
                     else acc
                 )
-        )(xav_t2_phi_meet(m1.get(k), m2.get(k))) if ((k in m2) and al_truthy(xav_t2_val_key_p(k))) else (map_put(acc, k, "?") if al_truthy(xav_t2_cc_key_p(k)) else acc)))))
+        )(xav_t2_phi_meet(v1, m2.get(k))) if ((k in m2) and al_truthy(xav_t2_val_key_p(k))) else (map_put(acc, k, "?") if al_truthy(xav_t2_cc_key_p(k)) else acc))))), {}, m1)
+        return al_map_fold((lambda acc, k, v2: (acc if (k in m1) else (map_put(acc, k, "?") if al_truthy(xav_t2_cc_key_p(k)) else (map_put(acc, k, v2) if al_truthy(xav_t2_us_key_p(k)) else acc)))), a1, m2)
 
 # True when token maps `m1` and `m2` have identical keys and equal values.
 # local
-def xav_t2_tmap_eq_p(ks, m1, m2) -> bool:
-    if (not pairp(ks)):
+def xav_t2_tmap_eq_p(m1, m2) -> bool:
+    if al_eq(m1, m2):
         return True
-    elif ((head(ks) in m2) and al_equal(m1.get(head(ks)), m2.get(head(ks)))):
-        return xav_t2_tmap_eq_p(tail(ks), m1, m2)
-    else:
+    elif (not al_num_eq(al_len(m1), al_len(m2))):
         return None
+    else:
+        return al_map_fold((lambda ok, k, v1: ((al_bool((k in m2)) and al_equal(v1, m2.get(k))) if al_truthy(ok) else None)), True, m1)
 
 # True when AArch64 opcode `op` terminates a basic block.
 # local
@@ -3178,23 +3140,15 @@ def xav_t2_inst_call_p(arch: str, ins) -> bool:
         else None
     )
 
-# Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `hks`.
+# Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `act1`.
 # local
-def xav_t2_push_catch_edges(hks, ct, act1, acc):
-    if (not pairp(hks)):
-        return acc
-    else:
-        hb = head(hks)
-        return xav_t2_push_catch_edges(tail(hks), ct, act1, cons([hb, ct, map_del(act1, hb)], acc))
+def xav_t2_push_catch_edges(ct, act1, acc):
+    return al_map_fold((lambda a, hb, _v: cons([hb, ct, map_del(act1, hb)], a)), acc, act1)
 
 # Union keys of `m1` into `m2`.
 # local
-def xav_t2_set_union(ks, m1, m2):
-    if (not pairp(ks)):
-        return m2
-    else:
-        k = head(ks)
-        return xav_t2_set_union(tail(ks), m1, (m2 if (k in m2) else map_put(m2, k, True)))
+def xav_t2_set_union(m1, m2):
+    return al_map_fold((lambda acc, k, _v: (acc if (k in acc) else map_put(acc, k, True))), m2, m1)
 
 # Step value tokens through one basic block `[i, end)`, tracking active catch handlers `act`, collecting catch-unwind
 # edges `cedges`, and optionally recording pre-instruction snapshots for `want-idxs`.
@@ -3207,7 +3161,7 @@ def xav_t2_step_blk(arch: str, imap, i: int, end: int, l2b, cdefs, rmap, pro_sp,
         ins = al_vec_ref(imap, i)
         hb = (-1 if al_truthy(snap_p) else xav_t2_inst_addr_blk(arch, ins, l2b))
         act1 = (map_put(act, hb, True) if (hb >= 0) else act)
-        cedges1 = (cedges if al_truthy(snap_p) else (cons([hb, xav_t2_catch_keep_tokens(map_keys(tmap), tmap, {}), map_del(act1, hb)], cedges) if (hb >= 0) else (xav_t2_push_catch_edges(map_keys(act1), xav_t2_catch_keep_tokens(map_keys(tmap), tmap, {}), act1, cedges) if ((al_len(act1) > 0) and al_truthy(xav_t2_inst_call_p(arch, ins))) else cedges)))
+        cedges1 = (cedges if al_truthy(snap_p) else (cons([hb, xav_t2_catch_keep_tokens(tmap), map_del(act1, hb)], cedges) if (hb >= 0) else (xav_t2_push_catch_edges(xav_t2_catch_keep_tokens(tmap), act1, cedges) if ((al_len(act1) > 0) and al_truthy(xav_t2_inst_call_p(arch, ins))) else cedges)))
         t1 = (xav_t2_apply_cdefs(arch, ins, cdefs.get(i), tmap) if (i in cdefs) else (xav_t2_step_tok_a64(ins, i, rmap, pro_sp, lbl_to_air, tmap) if al_equal(arch, "a64") else xav_t2_step_tok_x64(ins, i, rmap, pro_sp, lbl_to_air, tmap)))
         return xav_t2_step_blk(arch, imap, al_wrap((i + 1)), end, l2b, cdefs, rmap, pro_sp, lbl_to_air, want_idxs, snap_p, t1, snaps1, act1, cedges1)
 
@@ -3220,19 +3174,15 @@ def xav_t2_tok_meet_succs(succs, out_t, out_act, in_m, act_m, wl):
     else:
         s = head(succs)
         old_a = al_map_get_or(act_m, s, {})
-        new_a = (
-            old_a
-            if al_num_eq(al_len(out_act), 0)
-            else xav_t2_set_union(map_keys(out_act), out_act, old_a)
-        )
+        new_a = (old_a if al_num_eq(al_len(out_act), 0) else xav_t2_set_union(out_act, old_a))
         a_chg = al_bool((not al_num_eq(al_len(new_a), al_len(old_a))))
         act_m1 = (map_put(act_m, s, new_a) if al_truthy(a_chg) else act_m)
         if (not (s in in_m)):
             return xav_t2_tok_meet_succs(tail(succs), out_t, out_act, map_put(in_m, s, out_t), act_m1, cons(s, wl))
         else:
             old = in_m.get(s)
-            j = xav_t2_tmap_meet(map_keys(old), old, out_t, {})
-            t_chg = al_bool((not (al_num_eq(al_len(j), al_len(old)) and al_truthy(xav_t2_tmap_eq_p(map_keys(j), j, old)))))
+            j = xav_t2_tmap_meet(old, out_t)
+            t_chg = al_bool((not al_truthy(xav_t2_tmap_eq_p(j, old))))
             if (al_truthy(t_chg) or al_truthy(a_chg)):
                 return xav_t2_tok_meet_succs(tail(succs), out_t, out_act, (map_put(in_m, s, j) if al_truthy(t_chg) else in_m), act_m1, cons(s, wl))
             else:
@@ -3809,12 +3759,11 @@ def xav_t2_x64_entry_gpr_mask(preps, gi: int, acc: int) -> int:
 
 # Intersect two frame-slot sets (`disp -> t`).
 # local
-def xav_t2_set_inter(ks, a, b, acc):
-    if (not pairp(ks)):
-        return acc
+def xav_t2_set_inter(a, b):
+    if (al_num_eq(al_len(a), 0) or al_num_eq(al_len(b), 0)):
+        return {}
     else:
-        k = head(ks)
-        return xav_t2_set_inter(tail(ks), a, b, (map_put(acc, k, True) if (k in b) else acc))
+        return al_map_fold((lambda acc, k, _v: (map_put(acc, k, True) if (k in b) else acc)), {}, a)
 
 # Update must-defined GPR bitmask `defs` across x86-64 direct call `(9 tgt)` using `cand`, `mvmin`, and `(rax-only . cca-set)`.
 # local
@@ -3945,7 +3894,7 @@ def xav_t2_cfg_meet_succs(succs, out_defs: int, out_slots, in_m, wl):
             od = head(old)
             os = tail(old)
             nd = (od & out_defs)
-            ns = xav_t2_set_inter(map_keys(os), os, out_slots, {})
+            ns = xav_t2_set_inter(os, out_slots)
             if (al_num_eq(nd, od) and al_num_eq(al_len(ns), al_len(os))):
                 return xav_t2_cfg_meet_succs(tail(succs), out_defs, out_slots, in_m, wl)
             else:
@@ -4068,14 +4017,8 @@ def xav_t2_mvmin_cfg_fix(meta, cand, mvmin, icache, rt_p, steps: int):
 
 # Merge verified `raw-mv` counts from `cand` into `mvmin` (taking max per function).
 # local
-def xav_t2_merge_mvmin(ks, cand, mvmin):
-    if (not pairp(ks)):
-        return mvmin
-    else:
-        k = head(ks)
-        nv = cand.get(k)
-        cur = al_map_get_or(mvmin, k, 0)
-        return xav_t2_merge_mvmin(tail(ks), cand, (map_put(mvmin, k, nv) if (nv > cur) else mvmin))
+def xav_t2_merge_mvmin(cand, mvmin):
+    return al_map_fold((lambda acc, k, nv: (map_put(acc, k, nv) if (nv > al_map_get_or(acc, k, 0)) else acc)), mvmin, cand)
 
 # Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
 # target, or non-jump-table `op 60` as `'indirect`); targets outside `fset` (such as `rt_*` helpers) record `'indirect`.
@@ -4184,7 +4127,7 @@ def xav_t2_seed_raw_mv_mvmin(fents, lmod, mvmin, icache):
         else:
             rt_p = cons(xav_rt_rax_only_set(), xav_rt_cca_preserve_set())
             cand1 = xav_t2_mvmin_cfg_fix(meta, cand0, mvmin, icache, rt_p, al_wrap((2 + al_len(cand0))))
-            m1 = xav_t2_merge_mvmin(map_keys(cand1), cand1, mvmin)
+            m1 = xav_t2_merge_mvmin(cand1, mvmin)
             fset = xav_t2_fn_name_set(fents, {})
             edges = xav_t2_collect_tail_edges(fents, fset, icache, None)
             if (edges is None):

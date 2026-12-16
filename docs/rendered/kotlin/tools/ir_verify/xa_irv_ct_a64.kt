@@ -47,11 +47,7 @@ fun xcaTcAv(): Any? {
 // Exact thread-control-block byte offset of base value b plus disp, or nil when b is not the TCB pointer.
 fun xcaTcOff(b: Any?, disp: Long): Any? {
     val rs = xctRs(b)
-    if (rs != null &&
-        rs.containsKey("tcb") &&
-        xavListLen(mapKeys(rs)) == 1L &&
-        numberp(xctPo(b)) &&
-        xctSo(b) == null) {
+    if (rs != null && rs.containsKey("tcb") && rs.size == 1L && numberp(xctPo(b)) && xctSo(b) == null) {
         return xcbFxAdd(xctPo(b), disp)
     } else {
         return null

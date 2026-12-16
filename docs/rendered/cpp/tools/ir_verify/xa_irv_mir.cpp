@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -511,6 +511,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 inline AlVal al_quasiquote(AlVal x) { return x; }
 inline AlVal al_unquote(AlVal x) { return x; }
@@ -2162,36 +2172,35 @@ template <typename V = AlVal>
 }
 
 /// Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
-// local
-[[nodiscard]] AlMap xav_fpx_sm_meet(AlMap a, AlMap b, std::vector<AlVal> ks, AlMap acc) {
-  if (al_list_empty(ks)) {
-    return acc;
+[[nodiscard]] AlMap xav_fpx_sm_meet(AlMap a, AlMap b) {
+  if (al_eq(a, b)) {
+    return a;
+  } else if ((al_len(a) == int64_t{0}) || (al_len(b) == int64_t{0})) {
+    return {};
   } else {
-    const auto k = al_head(ks);
-    const auto va = al_get(a, k);
-    const auto vb = al_get(b, k);
-    return xav_fpx_sm_meet(
-      a,
-      b,
-      al_tail(ks),
-      al_if(((!al_is_null(va)) && al_equal(va, vb)), [&]() { return al_put(acc, k, va); }, [&]() { return acc; })
-    );
+    return al_map_fold([=](AlMap acc, auto k, auto va) -> AlMap {
+      if ((!al_is_null(va)) && al_has(b, k) && al_equal(va, al_get(b, k))) {
+        return al_put(acc, k, va);
+      } else {
+        return acc;
+      }
+    }, AlMap{}, a);
   }
 }
 
 /// Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
 // local
-[[nodiscard]] AlMap xav_fpx_sm_kill(AlMap sm, std::vector<AlVal> ks, int64_t wdisp, AlMap acc) {
-  if (al_list_empty(ks)) {
-    return acc;
+[[nodiscard]] AlMap xav_fpx_sm_kill(AlMap sm, int64_t wdisp) {
+  if (al_len(sm) == int64_t{0}) {
+    return sm;
   } else {
-    const auto d = al_head(ks);
-    return xav_fpx_sm_kill(
-      sm,
-      al_tail(ks),
-      wdisp,
-      al_if(((d < al_fx_add(wdisp, int64_t{8})) && (al_fx_add(d, int64_t{8}) > wdisp)), [&]() { return acc; }, [&]() { return al_put(acc, d, al_get(sm, d)); })
-    );
+    return al_map_fold([=](AlMap acc, int64_t d, [[maybe_unused]] auto _v) -> AlMap {
+      if ((d < al_fx_add(wdisp, int64_t{8})) && (al_fx_add(d, int64_t{8}) > wdisp)) {
+        return al_del(acc, d);
+      } else {
+        return acc;
+      }
+    }, sm, sm);
   }
 }
 
@@ -2385,7 +2394,7 @@ template <typename V = AlVal>
         const auto s = xav_i3(ins);
         if ((b == int64_t{5}) && al_truthy(fixnump(disp))) {
           const auto v = xav_fpx_rm_get(rm, s);
-          const auto sm0 = al_if((al_len(sm) == int64_t{0}), [&]() { return sm; }, [&]() { return xav_fpx_sm_kill(sm, al_map_keys(sm), disp, {}); });
+          const auto sm0 = al_if((al_len(sm) == int64_t{0}), [&]() { return sm; }, [&]() { return xav_fpx_sm_kill(sm, disp); });
           return std::vector<AlVal>{
             gm,
             rm,
@@ -2452,7 +2461,7 @@ template <typename V = AlVal>
     } else {
       const auto gm = (al_at_c<0>(cur) & al_at_c<0>(st));
       const auto rm = xav_fpx_rm_meet(al_at_c<1>(cur), al_at_c<1>(st), int64_t{0}, int64_t{0});
-      const auto sm = al_if(((al_len(al_at_c<2>(cur)) == int64_t{0}) || (al_len(al_at_c<2>(st)) == int64_t{0})), [&]() { return AlMap{}; }, [&]() { return xav_fpx_sm_meet(al_at_c<2>(cur), al_at_c<2>(st), al_map_keys(al_at_c<2>(cur)), {}); });
+      const auto sm = xav_fpx_sm_meet(al_at_c<2>(cur), al_at_c<2>(st));
       const auto cc = al_if((al_at_c<3>(cur) == al_at_c<3>(st)), [&]() { return al_at_c<3>(cur); }, [&]() { return int64_t{0}; });
       const auto jn = std::vector<AlVal>{gm, rm, sm, cc};
       if (al_equal(jn, cur)) {
@@ -4053,23 +4062,6 @@ template <typename V = AlVal>
   }
 }
 
-/// Check whether any tainted stack offset in overflow map `ov` falls inside the active GC root-slot range.
-[[nodiscard]] bool xav_amir_rslots_has_gc_loop(XaiIntList ks, XaiRslotsOv ov, bool framed, bool has_pushi, int64_t nslots) {
-  if (al_is_null(ks)) {
-    return false;
-  } else if (al_truthy([&]() -> AlVal {
-    const auto v = al_get(ov, al_head(ks));
-    return ((!(al_eq(v, al_sym("nfx")))) &&
-      (!(al_eq(v, al_sym("nfx-nil")))) &&
-      (!(al_eq(v, al_sym("fx")))) &&
-      xav_amir_is_gc_slot_p(framed, has_pushi, nslots, al_head(ks)));
-  }())) {
-    return true;
-  } else {
-    return xav_amir_rslots_has_gc_loop(al_tail(ks), ov, framed, has_pushi, nslots);
-  }
-}
-
 /// Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint.
 [[nodiscard]] bool xav_amir_rslots_has_gc_p(XaiRslotsMap rslots, bool framed, bool has_pushi, int64_t nslots) {
   if ((!framed) || (!has_pushi) || (nslots <= int64_t{0}) || al_eq(rslots, int64_t{0})) {
@@ -4082,8 +4074,18 @@ template <typename V = AlVal>
         al_truthy(xav_rs_word_bad_p(al_head(al_tail(rslots)), int64_t{19}, int64_t{19}, nslots, nslots))) ||
       al_truthy([&]() -> AlVal {
         const auto ov = al_tail(al_tail(rslots));
-        return ((al_len(ov) > int64_t{0}) &&
-          xav_amir_rslots_has_gc_loop(al_map_keys(ov), ov, framed, has_pushi, nslots));
+        return al_and(
+          (al_len(ov) > int64_t{0}),
+          [&]() -> AlVal {
+            return al_map_fold([=](bool hit, int64_t k, auto v) -> bool {
+              return (hit ||
+                ((!(al_eq(v, al_sym("nfx")))) &&
+                  (!(al_eq(v, al_sym("nfx-nil")))) &&
+                  (!(al_eq(v, al_sym("fx")))) &&
+                  xav_amir_is_gc_slot_p(framed, has_pushi, nslots, k)));
+            }, nullptr, ov);
+          }
+        );
       }()));
   }
 }
@@ -4419,37 +4421,7 @@ template <typename V = AlVal>
   }
 }
 
-/// AIR GC-root window check at a GC call on overflow map `ov`.
-[[nodiscard]] AlVal xav_amir_rslots_bad_loop(auto ks, XaiRslotsOv ov, auto framed, auto has_pushi, auto lo, auto hi) {
-  if (al_is_null(ks)) {
-    return nullptr;
-  } else if (al_truthy([&]() -> AlVal {
-    const auto v = al_get(ov, al_head(ks));
-    if (al_eq(v, al_sym("nfx")) || al_eq(v, al_sym("nfx-nil")) || al_eq(v, al_sym("fx"))) {
-      return nullptr;
-    } else if (al_eq(v, al_sym("uninit"))) {
-      return xav_amir_is_gc_slot_p(
-        al_truthy(framed),
-        al_truthy(has_pushi),
-        al_narrow<int64_t>(lo),
-        al_head(ks)
-      );
-    } else {
-      return xav_amir_is_gc_slot_p(
-        al_truthy(framed),
-        al_truthy(has_pushi),
-        al_narrow<int64_t>(hi),
-        al_head(ks)
-      );
-    }
-  }())) {
-    return true;
-  } else {
-    return xav_amir_rslots_bad_loop(al_tail(ks), ov, framed, has_pushi, lo, hi);
-  }
-}
-
-/// True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO.
+/// True when an AIR GC call would scan a bad slot; HI below LO counts as LO.
 [[nodiscard]] AlVal xav_amir_rslots_bad_p(auto rslots, auto framed, auto has_pushi, auto lo, auto hi) {
   const auto h = al_if((hi > lo), [&]() { return hi; }, [&]() { return lo; });
   if ((!al_truthy(framed)) ||
@@ -4476,7 +4448,23 @@ template <typename V = AlVal>
               return al_and(
                 (al_len(ov) > int64_t{0}),
                 [&]() -> AlVal {
-                  return xav_amir_rslots_bad_loop(al_map_keys(ov), ov, framed, has_pushi, lo, h);
+                  return al_map_fold([=](bool hit, int64_t k, auto v) -> bool {
+                    return (hit ||
+                      al_truthy([&]() -> AlVal {
+                        if (al_eq(v, al_sym("nfx")) || al_eq(v, al_sym("nfx-nil")) || al_eq(v, al_sym("fx"))) {
+                          return nullptr;
+                        } else if (al_eq(v, al_sym("uninit"))) {
+                          return xav_amir_is_gc_slot_p(
+                            al_truthy(framed),
+                            al_truthy(has_pushi),
+                            al_narrow<int64_t>(lo),
+                            k
+                          );
+                        } else {
+                          return xav_amir_is_gc_slot_p(al_truthy(framed), al_truthy(has_pushi), h, k);
+                        }
+                      }()));
+                  }, nullptr, ov);
                 }
               );
             }();

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 23 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -148,6 +148,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
 	if !ok {
@@ -1228,22 +1229,204 @@ func xclErrsHas(errs any, needle string) bool {
 	}
 }
 
-// Run the units: (pair ok-p "<passed>/<total>" or the failing unit).
-func xclSelftestLoop(cases any, n int64) any {
+// Run the units using precomputed single-source `(emap, smap)`: (pair ok-p "<passed>/<total>" or the failing unit).
+func xclSelftestLoop(cases any, n int64, emap any, smap any) any {
 	if (cases == nil) {
 		return alCons(true, alCat(alStr(n), "/", alStr(n)))
 	} else {
 		c := alHead(cases)
 		code := xclUnhex(nth(1, c), 0, nil)
-		pol := func() any { if (xavListLen(c) > 4) { return xclPolicy(nth(0, c), nth(4, c)) }; return []any{2, 0} }()
+		pol := func() any { if (xavListLen(c) > 4) { return xclPolicyWith(nth(0, c), nth(4, c), emap, smap) }; return []any{2, 0} }()
 		r := xclAudit(code, 0, alLen(code), 4194304, nth(0, c), "unit", pol)
 		ok := func() any { if alTruthy(nth(2, c)) { return alAt(r, 0) }; return alAnd((!(alTruthy(alAt(r, 0)))), func() any { return xclErrsHas(alAt(r, 1), nth(3, c)) }) }()
 		if alTruthy(ok) {
-			return xclSelftestLoop(alTail(cases), alWrap((n + 1)))
+			return xclSelftestLoop(alTail(cases), alWrap((n + 1)), emap, smap)
 		} else {
 			return alCons(nil, alCat(nth(0, c), " ", nth(1, c)))
 		}
 	}
+}
+
+// Unit regression checks for `xcl-find-ins-at-off` binary search (exact, interior, boundary, and out-of-range offsets)
+// and single-source map coverage for `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
+// local
+func xclBsearchAndMapsOkP(emap any, smap any) bool {
+	i0 := vecSet(xclIns(4, 0, nil, nil, nil, 0, "a"), 11, 0)
+	i1 := vecSet(xclIns(6, 0, nil, nil, nil, 0, "b"), 11, 4)
+	i2 := vecSet(xclIns(5, 0, nil, nil, nil, 0, "c"), 11, 10)
+	im := alPut(alPut(alPut(map[any]any{}, 0, i0), 1, i1), 2, i2)
+	om := alPut(alPut(alPut(map[any]any{}, 0, 0), 4, 1), 10, 2)
+	bsOk := ((xclFindInsAtOff(im, om, 3, 0) == 0) &&
+		(xclFindInsAtOff(im, om, 3, 3) == 0) &&
+		(xclFindInsAtOff(im, om, 3, 4) == 1) &&
+		(xclFindInsAtOff(im, om, 3, 7) == 1) &&
+		(xclFindInsAtOff(im, om, 3, 9) == 1) &&
+		(xclFindInsAtOff(im, om, 3, 10) == 2) &&
+		(xclFindInsAtOff(im, om, 3, 14) == 2) &&
+		(xclFindInsAtOff(im, om, 3, -1) == -1) &&
+		(xclFindInsAtOff(im, om, 3, 15) == -1) &&
+		(xclFindInsAtOff(map[any]any{}, map[any]any{}, 0, 0) == -1))
+	eOk := alAnd(
+		(alLen(emap) == xavListLen(xclX64EccLeaves())),
+		func() any {
+			return xavListFold(
+				func(ok bool, s string) bool {
+					return (alTruthy(ok) && alEqual(xclPolicyWith("x86-64", s, emap, smap), []any{3, 0}))
+				},
+				true,
+				xclX64EccLeaves(),
+			)
+		},
+	)
+	sOk := alAnd(
+		(alLen(smap) == xavListLen(xclShimOps())),
+		func() any {
+			return xavListFold(
+				func(ok bool, row any) bool {
+					return (alTruthy(ok) && alEqual(xclShimPolicyWith("x86-64", alHead(row), smap), []any{4, 0, row}))
+				},
+				true,
+				xclShimOps(),
+			)
+		},
+	)
+	iv := alCons(16, 24)
+	poOk := (alEqual(xctPoJoin(xctPoJoin(0, 8), iv), alCons(0, 24)) &&
+		alEqual(xctPoJoin(0, xctPoJoin(8, iv)), alCons(0, 24)) &&
+		alEqual(xctPoJoin(iv, xctPoJoin(0, 8)), alCons(0, 24)) &&
+		alEqual(xctPoJoin(xctPoJoin(iv, 8), 0), alCons(0, 24)) &&
+		alEqual(xctPoJoin(8, xctPoJoin(iv, 0)), alCons(0, 24)) &&
+		alEqual(xctPoJoin(xctPoJoin(0, iv), 8), alCons(0, 24)) &&
+		alEqual(xctPoJoin(xctPoJoin(9, 10), []any{12}), []any{9}) &&
+		alEqual(xctPoJoin(9, xctPoJoin(10, []any{12})), []any{9}) &&
+		alEqual(xctPoJoin(xctPoJoin(0, 5000), 10), []any{0}) &&
+		alEqual(xctPoJoin(0, xctPoJoin(5000, 10)), []any{0}) &&
+		alEqual(xctPoWiden(alCons(0, 5), alCons(0, 6)), alCons(0, 8)) &&
+		alEqual(xctPoWiden(alCons(0, 8), alCons(0, 9)), alCons(0, 16)) &&
+		alEqual(xctPoWiden(alCons(0, 4096), alCons(0, 4097)), []any{0}) &&
+		alEqual(xctPoWiden(alCons(16, 4096), alCons(15, 4096)), alCons(8, 4096)))
+	rs1 := alPut(map[any]any{}, "r1", true)
+	av5 := xctWithPo(xctMk(nil, 0, 0, nil, nil, rs1, nil), alCons(0, 5))
+	av6 := xctWithPo(xctMk(nil, 0, 0, nil, nil, rs1, nil), 6)
+	ca5 := xctDef(alPut(alPut(map[any]any{}, "vals", alPut(map[any]any{}, "p", av5)), "pass", 5), "p", av6)
+	ca6 := xctDef(alPut(alPut(map[any]any{}, "vals", alPut(map[any]any{}, "p", av5)), "pass", 6), "p", av6)
+	va5 := alGet(alGet(ca5, "vals"), "p")
+	va6 := alGet(alGet(ca6, "vals"), "p")
+	sb5 := []any{alPut(map[any]any{}, 7, av5), []any{nil, nil, nil}, map[any]any{}, map[any]any{}}
+	sb6 := []any{alPut(map[any]any{}, 7, av6), []any{nil, nil, nil}, map[any]any{}, map[any]any{}}
+	cb0 := alPut(alPut(alPut(alPut(alPut(alPut(map[any]any{}, "arch", "x64"), "spreg", 4), "states", alPut(map[any]any{}, 1, sb5)), "leq", alPut(map[any]any{}, 1, map[any]any{})), "work", nil), "lcnt", alPut(map[any]any{}, 1, 5))
+	cb5 := xcbPropagate(cb0, 1, sb6)
+	cb6 := xcbPropagate(alPut(cb0, "lcnt", alPut(map[any]any{}, 1, 6)), 1, sb6)
+	vb5 := alGet(alAt(alGet(alGet(cb5, "states"), 1), 0), 7)
+	vb6 := alGet(alAt(alGet(alGet(cb6, "states"), 1), 0), 7)
+	wdOk := (alEqual(xctPo(va5), alCons(0, 6)) &&
+		alEqual(xctRs(va5), rs1) &&
+		alEqual(xctPo(va6), alCons(0, 8)) &&
+		alEqual(xctRs(va6), rs1) &&
+		alEqual(xctPo(vb5), alCons(0, 6)) &&
+		alEqual(xctRs(vb5), rs1) &&
+		alEqual(xctPo(vb6), alCons(0, 8)) &&
+		alEqual(xctRs(vb6), rs1))
+	egSw := xctEntryGuards(
+		[]any{
+			alSym("func"),
+			alSym("g_sw_entry"),
+			[]any{[]any{alSym("a"), alSym("val")}, []any{alSym("b"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{[]any{alSym("b"), alSym("val")}, []any{alSym("a"), alSym("val")}},
+				[]any{alSym("="), []any{alSym("b0"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("b")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("t0"), alSym("i64")},
+					[]any{alSym("l.and"), alSym("b0"), []any{alSym("i"), 7}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("c0"), alSym("b1")},
+					[]any{alSym("l.ne"), alSym("t0"), []any{alSym("i"), 2}},
+				},
+				[]any{alSym("br"), alSym("c0"), []any{alSym("bad")}, []any{alSym("ok")}},
+			},
+			[]any{
+				alSym("block"),
+				alSym("bad"),
+				nil,
+				[]any{alSym("trap"), []any{alSym("sym"), alSym("type")}},
+			},
+			[]any{
+				alSym("block"),
+				alSym("ok"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("z"), alSym("val")},
+					[]any{alSym("h.const"), []any{alSym("i"), 0}},
+				},
+				[]any{alSym("ret"), alSym("z")},
+			},
+		},
+	)
+	egBare := xctEntryGuards(
+		[]any{
+			alSym("func"),
+			alSym("g_bare"),
+			[]any{alSym("a"), alSym("b")},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{alSym("b"), alSym("a")},
+				[]any{alSym("="), []any{alSym("b0"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("b")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("t0"), alSym("i64")},
+					[]any{alSym("l.and"), alSym("b0"), []any{alSym("i"), 7}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("c0"), alSym("b1")},
+					[]any{alSym("l.ne"), alSym("t0"), []any{alSym("i"), 2}},
+				},
+				[]any{alSym("br"), alSym("c0"), []any{alSym("bad")}, []any{alSym("ok")}},
+			},
+			[]any{
+				alSym("block"),
+				alSym("bad"),
+				nil,
+				[]any{alSym("trap"), []any{alSym("sym"), alSym("type")}},
+			},
+			[]any{
+				alSym("block"),
+				alSym("ok"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("z"), alSym("val")},
+					[]any{alSym("h.const"), []any{alSym("i"), 0}},
+				},
+				[]any{alSym("ret"), alSym("z")},
+			},
+		},
+	)
+	p0 := alPut(alPut(map[any]any{}, "a", "pa"), "b", "pb")
+	pPar := xctGuardBindJargs([]any{"a", "b"}, []any{alSym("b"), alSym("a")}, p0, p0)
+	egOk := (alEqual(alGet(egSw, "a"), alCons(2, -1)) &&
+		(!(alHas(egSw, "b"))) &&
+		alEqual(alGet(egBare, "a"), alCons(2, -1)) &&
+		(!(alHas(egBare, "b"))) &&
+		alEqual(alGet(pPar, "a"), "pb") &&
+		alEqual(alGet(pPar, "b"), "pa"))
+	return (alTruthy(bsOk) &&
+		alTruthy(eOk) &&
+		alTruthy(sOk) &&
+		alTruthy(poOk) &&
+		alTruthy(wdOk) &&
+		alTruthy(egOk))
 }
 
 // Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2).
@@ -1275,6 +1458,8 @@ func xclShimR3SelftestOkP() bool {
 
 // Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`.
 func xclSelftest() any {
+	emap := xclX64EccMap()
+	smap := xclShimOpsMap()
 	jtblOk := (alEqual(xcbDigits("1152921504606846975", 0, 0), 1152921504606846975) &&
 		(xcbDigits("1152921504606846976", 0, 0) == nil) &&
 		(xcbDigits("2305843009213693953", 0, 0) == nil) &&
@@ -1285,8 +1470,10 @@ func xclSelftest() any {
 		return alCons(nil, "xcb 61-bit checked stack-coordinate regression")
 	} else if (!alTruthy(xclShimR3SelftestOkP())) {
 		return alCons(nil, "xcl shim R3 tc-save token / CATCH_REC offset regression")
+	} else if (!(alTruthy(xclBsearchAndMapsOkP(emap, smap)))) {
+		return alCons(nil, "xcl bsearch / single-source map coverage regression")
 	} else {
-		return xclSelftestLoop(xclUnitCases(), 0)
+		return xclSelftestLoop(xclUnitCases(), 0, emap, smap)
 	}
 }
 

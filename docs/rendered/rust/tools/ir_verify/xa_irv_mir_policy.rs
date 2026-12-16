@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -4183,11 +4183,11 @@ pub fn xav_cfm_merge(a: Val, b: Val) -> Val {
     } else if (al_eq(a, sym("all")) || al_eq(b, sym("all"))) {
         sym("all")
     } else if b.is_none() {
-        xav_cfm_drop_g(a, map_keys(a), a)
+        xav_cfm_drop_g(a)
     } else if a.is_none() {
-        xav_cfm_drop_g(b, map_keys(b), b)
+        xav_cfm_drop_g(b)
     } else {
-        let res = xav_cfm_merge_loop(map_keys(a), a, b, xav_cfm_merge_loop(map_keys(b), b, a, a));
+        let res = xav_cfm_merge_fold(a, b, xav_cfm_merge_fold(b, a, a));
         if (res.len() == 0) {
             None
         } else {
@@ -4196,38 +4196,43 @@ pub fn xav_cfm_merge(a: Val, b: Val) -> Val {
     }
 }
 
-/// Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+/// Fold the words of map `b` into `acc0` (xav-cfm-merge against the other side `o`): F/S bits unite and
 /// the guarded-closure bit 4 survives only where both sides carry it.
 // local
-fn xav_cfm_merge_loop(ks: Vec<Val>, b: Val, o: Val, acc: Val) -> Val {
-    if ks.is_none() {
-        acc
-    } else {
-        let k = head(ks);
+fn xav_cfm_merge_fold(b: Val, o: Val, acc0: Val) -> Val {
+    al_map_fold((|acc, k: i64, vb: i64| {
         let old = al_map_get_or(acc, k, 0);
-        let vb = b.get(k);
         let v = (((old | vb) & 3) | ((vb & al_map_get_or(o, k, 0)) & 4));
-        xav_cfm_merge_loop(tail(ks), b, o, (if (v == old) { acc } else { (if (v == 0) { map_del(acc, k) } else { map_put(acc, k, v) }) }))
-    }
-}
-
-/// Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
-/// none carried it.
-// local
-fn xav_cfm_drop_g(m0: Val, ks: Vec<Val>, m: Val) -> Val {
-    if ks.is_none() {
-        if (m.len() == 0) {
-            None
+        if (v == old) {
+            acc
+        } else if (v == 0) {
+            map_del(acc, k)
         } else {
-            m
+            map_put(acc, k, v)
         }
+    }), acc0, b)
+}
+
+/// Map `m` without the guarded-closure bit 4 (a merge with a side that marks nothing), `m` itself when none carried it.
+// local
+fn xav_cfm_drop_g(m: Val) -> Val {
+    let res = al_map_fold((|acc, k: i64, v: i64| {
+        if ((v & 4) == 0) {
+            acc
+        } else if (v == 4) {
+            map_del(acc, k)
+        } else {
+            map_put(acc, k, (v & 3))
+        }
+    }), m, m);
+    if (res.len() == 0) {
+        None
     } else {
-        let v = m.get(head(ks));
-        xav_cfm_drop_g(m0, tail(ks), (if ((v & 4) == 0) { m } else { (if (v == 4) { map_del(m, head(ks)) } else { map_put(m, head(ks), (v & 3)) }) }))
+        res
     }
 }
 
-/// True when the memory maps `a` and `b` mark the same words with the same bits.
+/// True when the memory maps `a` and `b` mark the same words with the same bits (zero `map-keys` sort).
 pub fn xav_cfm_eq_p(a: Val, b: Val) -> bool {
     if al_eq(a, b) {
         true
@@ -4236,19 +4241,9 @@ pub fn xav_cfm_eq_p(a: Val, b: Val) -> bool {
     } else if (!(a.len() == b.len())) {
         None
     } else {
-        xav_cfm_eq_loop(map_keys(a), a, b)
-    }
-}
-
-/// True when every key of `ks` maps to the same bits in `a` and `b`.
-// local
-fn xav_cfm_eq_loop(ks: Vec<Val>, a: Val, b: Val) -> bool {
-    if ks.is_none() {
-        true
-    } else if (!(a.get(head(ks)) == al_map_get_or(b, head(ks), -1))) {
-        None
-    } else {
-        xav_cfm_eq_loop(tail(ks), a, b)
+        al_map_fold((|ok: bool, k: i64, va: i64| -> bool {
+            (if al_truthy(&(ok)) { (b.contains_key(k) && (va == b.get(k))) } else { None })
+        }), true, a)
     }
 }
 
@@ -4733,7 +4728,7 @@ fn xav_cfm_call_drop_g(m: Val, framed: bool, nslots: i64) -> Val {
     if (m.is_none() || al_eq(m, sym("all"))) {
         m
     } else if ((!al_truthy(&(framed))) || (nslots <= 0)) {
-        xav_cfm_drop_g(m, map_keys(m), m)
+        xav_cfm_drop_g(m)
     } else {
         let lo = al_wrap((-8 * al_wrap((nslots + 2))));
         let res = al_map_fold((|acc, k: i64, v: i64| {

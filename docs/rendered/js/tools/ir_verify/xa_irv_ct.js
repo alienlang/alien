@@ -45,6 +45,13 @@ function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
+}
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Register accessor (an absent register is fail-closed top). */
@@ -391,36 +398,29 @@ function xcbSetSlotVn(st, sp, off, av, vn) {
 
 /** Drop every stack slot and block-local slot VN outside the active private frame [sp, 0) (all of them when sp is nil). */
 function xcbKillBelowSp(st, sp) {
-  const slots = (
-    (sp === null)
-      ? new Map()
-      : xavListFold(
-        ((acc, k) => {
-          if ((numberp(k) && al_truthy(xcbActiveSlotP(sp, k)))) {
+  const s2 = al_at(st, 2n);
+  const slots = ((sp === null) ? new Map() : ((al_len(s2) === 0n) ? s2 : al_map_fold(((acc, k, _v) => {
+    if ((numberp(k) && al_truthy(xcbActiveSlotP(sp, k)))) {
+      return acc;
+    } else {
+      return mapDel(acc, k);
+    }
+  }), s2, s2)));
+  const s3 = al_at(st, 3n);
+  const loc = (
+    (al_len(s3) === 0n)
+      ? s3
+      : al_map_fold(((acc, k, e) => {
+        if ((stringp(k) && al_truthy(xavStrStartsWithP(k, "sv")))) {
+          if ((pairp(e) && numberp(head(e)) && al_truthy(xcbActiveSlotP(sp, head(e))))) {
             return acc;
           } else {
             return mapDel(acc, k);
           }
-        }),
-        al_at(st, 2n),
-        mapKeys(al_at(st, 2n))
-      )
-  );
-  const loc = xavListFold(
-    ((acc, k) => {
-      if ((stringp(k) && al_truthy(xavStrStartsWithP(k, "sv")))) {
-        const e = (acc.get(k) ?? null);
-        if ((pairp(e) && numberp(head(e)) && al_truthy(xcbActiveSlotP(sp, head(e))))) {
-          return acc;
         } else {
-          return mapDel(acc, k);
+          return acc;
         }
-      } else {
-        return acc;
-      }
-    }),
-    al_at(st, 3n),
-    mapKeys(al_at(st, 3n))
+      }), s3, s3)
   );
   const rm = (((sp === null) || (sp > -8n)) ? mapDel(al_at(st, 0n), "lr-slot") : al_at(st, 0n));
   return [rm, al_at(st, 1n), slots, loc];
@@ -449,20 +449,21 @@ function xcbSpNorm(c, st0, st1) {
 
 /** Drop every block-local stack-slot value number (used across runtime calls, unattributed writes, and fail-closed stores). */
 function xcbDropSv(st) {
+  const s3 = al_at(st, 3n);
   return [
     al_at(st, 0n),
     al_at(st, 1n),
     al_at(st, 2n),
-    xavListFold(
-      ((acc, k) => {
-        if ((stringp(k) && al_truthy(xavStrStartsWithP(k, "sv")))) {
-          return mapDel(acc, k);
-        } else {
-          return acc;
-        }
-      }),
-      al_at(st, 3n),
-      mapKeys(al_at(st, 3n))
+    (
+      (al_len(s3) === 0n)
+        ? s3
+        : al_map_fold(((acc, k, _v) => {
+          if ((stringp(k) && al_truthy(xavStrStartsWithP(k, "sv")))) {
+            return mapDel(acc, k);
+          } else {
+            return acc;
+          }
+        }), s3, s3)
     )
   ];
 }
@@ -472,31 +473,37 @@ function xcbSetSp(st, off) {
   return xcbSet(st, 4n, xctMk(null, 0n, 0n, null, null, null, off));
 }
 
-/** Join two register/slot maps pointwise; `"di"` and `"diz"` definite-init sets intersect across paths (with `'bot` for r0!=0). */
+/** Join two register/slot maps pointwise via two-pass `map-fold` (zero `map-keys` sorts, zero temporary keysets). */
 /** @param {XctAmap} a @param {XctAmap} b @returns {XctAmap} */
 function xcbJoinMap(a, b) {
-  const ks = mapKeys(xavMapUnion(xcbKeyset(a), xcbKeyset(b)));
-  return xavListFold(
-    ((acc, k) => {
-      const x = (a.get(k) ?? null);
-      const y = (b.get(k) ?? null);
+  if (al_eq(a, b)) {
+    return a;
+  } else {
+    const m1 = al_map_fold(((acc, k, x) => {
       if (al_equal(k, "di")) {
+        const y = (b.get(k) ?? null);
         return mapPut(acc, k, ((mapp(x) && mapp(y)) ? xctDiInter(x, y) : new Map()));
       } else if (al_equal(k, "diz")) {
         return mapPut(acc, k, xcbJoinDiz(a, b));
-      } else {
+      } else if (b.has(k)) {
+        const y = (b.get(k) ?? null);
         return mapPut(acc, k, (((x === null) || (y === null)) ? xctTop() : xctJoin(x, y)));
+      } else {
+        return mapPut(acc, k, xctTop());
       }
-    }),
-    new Map(),
-    ks
-  );
-}
-
-/** The key set of a map as a set map. */
-/** @param {XctAmap} m @returns {XctAmap} */
-function xcbKeyset(m) {
-  return xavBuildSetLoop(mapKeys(m), new Map());
+    }), new Map(), a);
+    return al_map_fold(((acc, k, _y) => {
+      if (a.has(k)) {
+        return acc;
+      } else if (al_equal(k, "di")) {
+        return mapPut(acc, k, new Map());
+      } else if (al_equal(k, "diz")) {
+        return mapPut(acc, k, xcbJoinDiz(a, b));
+      } else {
+        return mapPut(acc, k, xctTop());
+      }
+    }), m1, b);
+  }
 }
 
 /** Join two machine states (nil = unreached), dropping tracked stack slots whenever the joined stack pointer is untracked. */
@@ -535,20 +542,31 @@ function xcbJoin(a, b, spk) {
   }
 }
 
-/** Canonical string of a register map (for change detection and call keys). */
+/** Push ` k=val` entries of sorted keys `ks` from `m` into `!strbuf` `sb` in O(N). */
+// local
+/** @param {readonly unknown[]} ks @param {XctAmap} m @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function xcbSerMapPush(ks, m, sb) {
+  if ((ks === null)) {
+    return strbufToStr(sb);
+  } else {
+    const k = head(ks);
+    const v = (m.get(k) ?? null);
+    const sv = ((al_equal(k, "di") || al_equal(k, "diz")) ? xctDiSer(v) : xctSer(v));
+    return xcbSerMapPush(tail(ks), m, strbufPushStrBang(
+      strbufPushByteBang(strbufPushStrBang(strbufPushByteBang(sb, 32n), al_str(k)), 61n),
+      sv
+    ));
+  }
+}
+
+/** Canonical string of a register map (for call-context memo keys, O(N) via `!strbuf`). */
 /** @param {XctAmap} m @returns {string} */
 function xcbSerMap(m) {
-  return xavListFold(
-    ((acc, k) => {
-      return (acc + " " + al_str(k) + "=" + (
-        (al_equal(k, "di") || al_equal(k, "diz"))
-          ? xctDiSer((m.get(k) ?? null))
-          : xctSer((m.get(k) ?? null))
-      ));
-    }),
-    "",
-    mapKeys(m)
-  );
+  if ((al_len(m) === 0n)) {
+    return "";
+  } else {
+    return xcbSerMapPush(mapKeys(m), m, strbufNew(al_wrap((24n * al_len(m)))));
+  }
 }
 
 /** Canonical string of a state. */
@@ -995,12 +1013,9 @@ function xcbStackLoad(st, sp, off, w, signedP) {
 function xcbRawRegionsP(c, base) {
   return (
     (!(xctRs(base) === null))
-      ? xavListAllP(
-        ((id) => {
-          return xctMetaKindP(al_at(xctRgGet(c, id), 3n));
-        }),
-        mapKeys(xctRs(base))
-      )
+      ? al_map_fold(((ok, id, _v) => {
+        return (al_truthy(ok) ? xctMetaKindP(al_at(xctRgGet(c, id), 3n)) : null);
+      }), true, xctRs(base))
       : null
   );
 }
@@ -1147,13 +1162,9 @@ function xcbSticky(c, k, p) {
 
 /** Join d into every tracked active stack slot of st. */
 function xcbTaintSlots(st, sp, d) {
-  return xavListFold(
-    ((acc, a) => {
-      return xcbSetSlot(acc, sp, a, xctJoin(xcbSlot(acc, sp, a), d));
-    }),
-    st,
-    mapKeys(al_at(st, 2n))
-  );
+  return al_map_fold(((acc, a, _v) => {
+    return xcbSetSlot(acc, sp, a, xctJoin(xcbSlot(acc, sp, a), d));
+  }), st, al_at(st, 2n));
 }
 
 /** Store w bytes of v at frame offset off into every overlapped active slot without a block-local value number. */
@@ -2545,18 +2556,15 @@ function xctTopLikeP(v) {
  * (through an unattributed pointer or a TCB pointer of unknown offset) may rewrite any of them, gs:[0] included.
  */
 function xcbDropTc(st) {
+  const r0 = al_at(st, 0n);
   return [
-    xavListFold(
-      ((acc, k) => {
-        if ((stringp(k) && al_truthy(xavStrStartsWithP(k, "tc")))) {
-          return mapDel(acc, k);
-        } else {
-          return acc;
-        }
-      }),
-      al_at(st, 0n),
-      mapKeys(al_at(st, 0n))
-    ),
+    al_map_fold(((acc, k, _v) => {
+      if ((stringp(k) && al_truthy(xavStrStartsWithP(k, "tc")))) {
+        return mapDel(acc, k);
+      } else {
+        return acc;
+      }
+    }), r0, r0),
     al_at(st, 1n),
     al_at(st, 2n),
     al_at(st, 3n)
@@ -3394,50 +3402,41 @@ function xcbDangleFld(c, ids) {
   if ((ids === null)) {
     return c;
   } else {
-    return xavListFold(
-      ((acc, id) => {
-        if ((!(al_truthy(xctFldLiveP(acc, id))))) {
+    return al_map_fold(((acc, id, _v) => {
+      if ((!(al_truthy(xctFldLiveP(acc, id))))) {
+        return acc;
+      } else {
+        const m = ((acc.get("fld") ?? null).get(id) ?? null);
+        const m2 = xcbDangleMap(m, ids);
+        if (al_truthy(xcbMapEqP(m, m2))) {
           return acc;
         } else {
-          const m = ((acc.get("fld") ?? null).get(id) ?? null);
-          const m2 = xcbDangleMap(m, ids);
-          if (al_equal(xcbSerMap(m), xcbSerMap(m2))) {
-            return acc;
-          } else {
-            return mapPut(mapPut(acc, "fld", mapPut((acc.get("fld") ?? null), id, m2)), "sver", al_wrap((al_map_get_or(acc, "sver", 0n) + 1n)));
-          }
+          return mapPut(mapPut(acc, "fld", mapPut((acc.get("fld") ?? null), id, m2)), "sver", al_wrap((al_map_get_or(acc, "sver", 0n) + 1n)));
         }
-      }),
-      c,
-      mapKeys((c.get("fld") ?? null))
-    );
+      }
+    }), c, (c.get("fld") ?? null));
   }
 }
 
 /** xcb-dangle over one register or slot map ("sbfree", "di", and "diz" themselves are kept); "unk" among ids matches every pointer. */
 /** @param {XctAmap} m @param {XaiStrList} ids @returns {XctAmap} */
 function xcbDangleMap(m, ids) {
-  return xavListFold(
-    ((acc, k) => {
-      const v = (m.get(k) ?? null);
-      if (((!(al_equal(k, "sbfree"))) &&
-        (!(al_equal(k, "di"))) &&
-        (!(al_equal(k, "diz"))) &&
-        (!(xctRs(v) === null)) &&
-        al_truthy(xavListAnyP(
-          ((id) => {
-            return (al_equal(id, "unk") || al_bool(xctRs(v).has(id)));
-          }),
-          ids
-        )))) {
-        return mapPut(acc, k, xctWithRs(v, xctRsAddUnk(xctRs(v)), xctSo(v)));
-      } else {
-        return acc;
-      }
-    }),
-    m,
-    mapKeys(m)
-  );
+  return al_map_fold(((acc, k, v) => {
+    if (((!(al_equal(k, "sbfree"))) &&
+      (!(al_equal(k, "di"))) &&
+      (!(al_equal(k, "diz"))) &&
+      (!(xctRs(v) === null)) &&
+      al_truthy(xavListAnyP(
+        ((id) => {
+          return (al_equal(id, "unk") || al_bool(xctRs(v).has(id)));
+        }),
+        ids
+      )))) {
+      return mapPut(acc, k, xctWithRs(v, xctRsAddUnk(xctRs(v)), xctSo(v)));
+    } else {
+      return acc;
+    }
+  }), m, m);
 }
 
 /**
@@ -3455,17 +3454,13 @@ function xcbSbfreeIds(st) {
   if ((v === null)) {
     return null;
   } else {
-    return xavListFold(
-      ((acc, id) => {
-        if (al_equal(id, "-")) {
-          return acc;
-        } else {
-          return cons(id, acc);
-        }
-      }),
-      null,
-      mapKeys(xctRs(v))
-    );
+    return al_map_fold(((acc, id, _x) => {
+      if (al_equal(id, "-")) {
+        return acc;
+      } else {
+        return cons(id, acc);
+      }
+    }), null, xctRs(v));
   }
 }
 
@@ -3667,10 +3662,7 @@ function xcbAddExit(c, st) {
     const ndz = (((xctKo(r0) === 0n) && mapp(sdz)) ? xctDiInter(oldDz, sdz) : oldDz);
     const chg = (
       al_bool((old === null)) ||
-      (
-        al_bool((!(al_equal(xcbSer(old), xcbSer(nv))))) ||
-        al_bool((!(al_equal(xctDiSer(oldDz), xctDiSer(ndz)))))
-      )
+      (al_bool((!(al_truthy(xcbStEqP(old, nv))))) || al_bool((!(al_truthy(xctSetEqP(oldDz, ndz))))))
     );
     if ((!al_truthy(chg))) {
       return c;
@@ -4383,18 +4375,6 @@ function xcbEqInterLoop(a, b, r, n, seen, out) {
   }
 }
 
-/** Canonical string of a GPR equality map (for fixpoint change detection). */
-/** @param {XctAmap} eq @returns {string} */
-function xcbSerEq(eq) {
-  return xavListFold(
-    ((acc, k) => {
-      return (acc + " " + al_str(k) + "=" + al_str((eq.get(k) ?? null)));
-    }),
-    "",
-    mapKeys(eq)
-  );
-}
-
 /** Join state st into the entry state of the label at instruction index j, queueing it when it changed. */
 /** @param {XaiCfgMap} c @param {bigint} j @returns {XaiCfgMap} */
 function xcbPropagate(c, j, st) {
@@ -4404,13 +4384,14 @@ function xcbPropagate(c, j, st) {
   const eqIn = xcbLocEq(al_at(st, 3n), ngpr, (al_truthy(a64P) ? 31n : 4n), (al_truthy(a64P) ? 27n : 12n));
   const oldEq = al_map_get_or((c.get("leq") ?? null), j, new Map());
   const neq = ((old === null) ? eqIn : xcbEqInter(oldEq, eqIn, ngpr));
-  const nst = xcbJoin(old, [al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), new Map()], al_map_get_or(c, "spreg", 4n));
-  if (((!(old === null)) &&
-    al_equal(xcbSer(old), xcbSer(nst)) &&
-    al_equal(xcbSerEq(oldEq), xcbSerEq(neq)))) {
+  const lc = al_map_get_or(c, "lcnt", new Map());
+  const cnt = al_map_get_or(lc, j, 0n);
+  const nst0 = xcbJoin(old, [al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), new Map()], al_map_get_or(c, "spreg", 4n));
+  const nst = (((!(old === null)) && (cnt >= 6n)) ? xcbWidenPoSt(old, nst0) : nst0);
+  if (((!(old === null)) && al_truthy(xcbStEqP(old, nst)) && al_truthy(xcbEqMapEqP(oldEq, neq)))) {
     return c;
   } else {
-    return mapPut(mapPut(mapPut(mapPut(c, "states", mapPut((c.get("states") ?? null), j, nst)), "leq", mapPut((c.get("leq") ?? null), j, neq)), "work", cons(j, (c.get("work") ?? null))), "chg", true);
+    return mapPut(mapPut(mapPut(mapPut(mapPut(c, "states", mapPut((c.get("states") ?? null), j, nst)), "leq", mapPut((c.get("leq") ?? null), j, neq)), "lcnt", mapPut(lc, j, al_wrap((cnt + 1n)))), "work", cons(j, (c.get("work") ?? null))), "chg", true);
   }
 }
 
@@ -4422,7 +4403,7 @@ function xcbWalk(c, st, i, start) {
     return xctViol(c, ("[B] " + (c.get("fnname") ?? null) + ": control falls off the end of the function"));
   } else if (((i > start) && al_truthy(xcbLblP(al_at(iv, i))))) {
     return xcbPropagate(c, i, st);
-  } else if (((i === start) && (xavListLen(mapKeys(al_at(st, 3n))) === 0n))) {
+  } else if (((i === start) && (al_len(al_at(st, 3n)) === 0n))) {
     return xcbWalk(c, [
       al_at(st, 0n),
       al_at(st, 1n),
@@ -4524,6 +4505,7 @@ function xcbFrameKeys() {
     "jtbls",
     "states",
     "leq",
+    "lcnt",
     "work",
     "exit",
     "exit-diz",
@@ -4552,7 +4534,7 @@ function xcbRunFn(c, lbl, st, spmod) {
   const rmIn0 = xcbRegsDropDiPfx(mapDel(al_at(st, 0n), "lr-slot"), lpfx);
   const rmIn = (al_equal((c.get("arch") ?? null), "a64") ? mapPut(rmIn0, "lr-reg", xctConst(1n)) : rmIn0);
   const stIn = [rmIn, al_at(st, 1n), al_at(st, 2n), al_at(st, 3n)];
-  const c2 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(c1, "jtbls", ((xavListLen(ent) > 5n) ? nth(5n, ent) : null)), "states", mapPut(new Map(), 0n, stIn)), "leq", new Map()), "work", [0n]), "exit", null), "exit-diz", null), "check", null);
+  const c2 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(c1, "jtbls", ((xavListLen(ent) > 5n) ? nth(5n, ent) : null)), "states", mapPut(new Map(), 0n, stIn)), "leq", new Map()), "lcnt", new Map()), "work", [0n]), "exit", null), "exit-diz", null), "check", null);
   const c3 = xcbWorkLoop(c2, 0n);
   const c4 = xcbCheckPass(c3);
   const ex0 = (c4.get("exit") ?? null);
@@ -4573,13 +4555,9 @@ function xcbRunFn(c, lbl, st, spmod) {
 /** Widen a register map for call contexts once a function has many contexts (preserving `"di"` and `"diz"` sets). */
 /** @param {XctAmap} m @returns {XctAmap} */
 function xcbWidenMap(m) {
-  return xavListFold(
-    ((acc, k) => {
-      return mapPut(acc, k, ((al_equal(k, "di") || al_equal(k, "diz")) ? (m.get(k) ?? null) : xctWiden((m.get(k) ?? null))));
-    }),
-    new Map(),
-    mapKeys(m)
-  );
+  return al_map_fold(((acc, k, v) => {
+    return mapPut(acc, k, ((al_equal(k, "di") || al_equal(k, "diz")) ? v : xctWiden(v)));
+  }), new Map(), m);
 }
 
 /** Per-round memo/replay key for MIR function lbl, entry alignment spmod, and entry register map regs. */
@@ -4614,8 +4592,9 @@ function xcbCallFn(c, lbl, st0, spmod0) {
       const old = ((c2.get("memo") ?? null).get(key) ?? null);
       const oldDz = ((al_map_get_or(c2, "memo-diz", new Map())).get(key) ?? null);
       const same = (
-        al_bool((c2.get("memo") ?? null).has(key)) &&
-        (al_equal(xcbSer(old), xcbSer(ex)) && al_equal(xctDiSer(oldDz), xctDiSer(edz)))
+        (c2.get("memo") ?? null).has(key)
+          ? (al_truthy(xcbStEqP(old, ex)) ? xctSetEqP(oldDz, edz) : null)
+          : null
       );
       const c3 = (al_truthy(same) ? c2 : mapPut(c2, "mchg", true));
       return [mapPut(mapPut(mapPut(mapPut(mapPut(c3, "memo", mapPut((c3.get("memo") ?? null), key, ex)), "memo-diz", mapPut(al_map_get_or(c3, "memo-diz", new Map()), key, edz)), "rdone", mapPut((c3.get("rdone") ?? null), key, true)), "inprog", mapDel((c3.get("inprog") ?? null), key)), "act-stack", ostk), ex, edz];
@@ -5232,12 +5211,12 @@ function xcbCoordStepSelftestOkP(c0, stMin, stMax7, fmin) {
 /** @param {XaiCfgMap} c @param {string} lbl @param {bigint} n @returns {XaiCfgMap} */
 function xcbRounds(c, lbl, st, n) {
   const sv = al_map_get_or(c, "sver", 0n);
-  const gs0 = xcbSerMap((c.get("gs") ?? null));
+  const gs0 = (c.get("gs") ?? null);
   const c1 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(c, "viol", null), "vseen", new Map()), "rdone", new Map()), "mchg", null), "inprog", new Map()), "nctx", new Map()), "act-stack", null);
   const [c2, ex, _edz] = xcbCallFn(c1, lbl, st, (c1.get("spmod") ?? null));
   if (((!(al_truthy((c2.get("mchg") ?? null)))) &&
     (sv === al_map_get_or(c2, "sver", 0n)) &&
-    al_equal(gs0, xcbSerMap((c2.get("gs") ?? null))))) {
+    al_truthy(xcbMapEqP(gs0, (c2.get("gs") ?? null))))) {
     return xctNoretCheck(c2, ("[B] " + lbl), ex);
   } else if ((n > 40n)) {
     return mapPut(c2, "viol", cons(
@@ -5421,6 +5400,8 @@ function xcbAdmitSecLblErr(fn, idx, l, arch) {
 function xcbAdmitInstLbls(insts, idx, entryIdx, fn, arch, fnSeen, owners, mlbls) {
   if ((insts === null)) {
     return [true, null, owners, mlbls];
+  } else if ((!pairp(insts))) {
+    return [null, "malformed MIR function entry", owners, mlbls];
   } else {
     const ins = head(insts);
     const x64Lbl = (pairp(ins) && (numberp(head(ins)) && al_bool((head(ins) === 0n))));
@@ -5488,8 +5469,7 @@ function xcbAdmitMirLoop(mir, arch, rtMode, owners, mlbls) {
       (xavListLen(e) >= 5n) &&
       stringp(nth(0n, e)) &&
       (al_len(nth(0n, e)) > 0n) &&
-      pairp(nth(4n, e)) &&
-      (xavListLen(nth(4n, e)) > 0n)))) {
+      pairp(nth(4n, e))))) {
       return [null, "malformed MIR function entry", mlbls];
     } else {
       const fn = nth(0n, e);
@@ -5578,19 +5558,106 @@ function xcbAdmitMirLabels(mir, arch) {
   return xcbAdmitMirLabelsOpts(mir, arch, null);
 }
 
+/** Level B entry point using pre-indexed module tables from `xcb-prep-dump` (O(1) per spec name/label binding). */
+/** @param {boolean} okf @param {XaiCfgMap} fns @param {readonly unknown[]} lnames @param {XaiStrSet} mlbls @param {XaiCfgMap} mfns @param {XaiCfgMap} mnames @param {readonly unknown[]} labels @param {boolean} exactOk @param {XctAmap} recFns @param {bigint} nLn @param {bigint} nLbl @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls @param {string} arch @param {boolean} rtMode */
+function xcbCheckMirPre(okf, fns, lnames, mlbls, mfns, mnames, labels, exactOk, recFns, aidx, midx, nLn, nLbl, want0, idxs, ovr, declass, rtTbls, arch, rtMode) {
+  const exactP = pairp(want0);
+  const want = (pairp(want0) ? tail(want0) : want0);
+  const [byAir, rerr] = (
+  (al_truthy(okf) && (!(lnames === null)))
+    ? xctResolveNameIdx(fns, lnames, aidx, want, exactP)
+    : [null, null]
+);
+  const [lbl, berr] = xcbPickMirLbl(
+  (al_truthy(okf) ? fns : new Map()),
+  mfns,
+  mnames,
+  labels,
+  midx,
+  byAir,
+  want,
+  exactP,
+  exactOk
+);
+  const [f, ferr] = (
+  (al_truthy(okf) && (!(lnames === null)) && (!(lbl === null)))
+    ? xcbMirAirFn(fns, mnames, byAir, (mfns.get(lbl) ?? null), lbl)
+    : [null, null]
+);
+  const kinds = (
+    (f === null)
+      ? xcbRawKinds(idxs)
+      : reverse(
+        xavListFold(
+          ((acc, p) => {
+            return cons(xctParamKind(p), acc);
+          }),
+          null,
+          nth(2n, f)
+        )
+      )
+  );
+  const arity = xavListLen(kinds);
+  const oob = xavListAnyP(
+    ((i) => {
+      return (al_bool((i < 0n)) || al_bool((i >= arity)));
+    }),
+    idxs
+  );
+  const serr = xctSpanBindErr(want, kinds, idxs, ovr);
+  const kerr = (((f === null) || al_truthy(oob) || (!(serr === null))) ? null : xctSpecCompatErr(want, f, ovr));
+  if ((!(berr === null))) {
+    return [null, berr, null];
+  } else if ((!(ferr === null))) {
+    return [null, ferr, null];
+  } else if ((lbl === null)) {
+    return [null, ((rerr === null) ? ("MIR function not found: " + want) : rerr), null];
+  } else if (((!(byAir === null)) &&
+    (xcbMirBindPrio(mfns, mnames, lbl, byAir, exactOk) === 1n) &&
+    (!(nLbl === nLn)))) {
+    return [null, ("AIR-L/MIR function count mismatch (" + al_str(nLn) + " vs " + al_str(nLbl) + "): cannot map " + want + " to its MIR label"), null];
+  } else if ((al_truthy(okf) && (!(lnames === null)) && (f === null))) {
+    return [null, (want + ": cannot bind MIR label " + lbl + " to a validated AIR-L signature"), null];
+  } else if (((!(f === null)) && al_truthy(xcbMixedOverflowP(nth(2n, f), xcbNreg(arch), 0n, 0n)))) {
+    return [null, (want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), null];
+  } else if (((f === null) &&
+    al_truthy(xavListAnyP(
+      ((i) => {
+        return al_bool((i >= xcbNreg(arch)));
+      }),
+      idxs
+    )))) {
+    return [null, (want + ": secret parameter index >= " + al_str(xcbNreg(arch)) + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), null];
+  } else if (al_truthy(oob)) {
+    return [null, (want + ": secret parameter index out of range (arity " + al_str(arity) + ")"), null];
+  } else if ((!(serr === null))) {
+    return [null, serr, null];
+  } else if ((!(kerr === null))) {
+    return [null, kerr, null];
+  } else {
+    const c0 = xctHpInit(xcbArchCtx(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(xctNewCtx(declass), "rt-mode", rtMode), "afns", (al_truthy(okf) ? fns : new Map())), "mfns", mfns), "mnames", mnames), "mlbls", mlbls), "rt", rtTbls), "gs", new Map()), "rec-fns", recFns), arch));
+    const ps = ((f === null) ? null : nth(2n, f));
+    const [c1a, avs] = xctEntryArgsLoop(c0, kinds, 0n, idxs, ovr, null);
+    const gprOvf = ((!(f === null)) ? xcbGprParamsP(ps) : null);
+    const c1 = (al_truthy(gprOvf) ? xcbSeedExtraArgs(c1a, avs, 0n, xcbNreg(arch)) : c1a);
+    const est0 = (al_equal(arch, "a64") ? xcaEntryState(avs, ps) : xcbEntryState(avs, ps));
+    const est = (al_truthy(gprOvf) ? xcbSeedTcArgs(est0, avs, 0n, xcbNreg(arch)) : est0);
+    const viols = reverse(((xcbRounds(c1, lbl, est, 0n)).get("viol") ?? null));
+    return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols];
+  }
+}
+
 /**
  * Level B entry point over a dump's MIR list with explicit `rt-mode`: (values ok-p message violations).
  * lmod (may be nil) supplies AIR-L function names and parameter facts; want0 is `str` or `(exact . str)`.
  */
 /** @param {readonly unknown[]} mir @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls @param {string} arch @param {boolean} rtMode */
 function xcbCheckMirOpts(lmod, mir, want0, idxs, ovr, declass, rtTbls, arch, rtMode) {
-  const exactP = pairp(want0);
-  const want = (pairp(want0) ? tail(want0) : want0);
   const [okl, lerr, mlbls] = xcbAdmitMirLabelsOpts(mir, arch, rtMode);
   if ((okl === null)) {
     return [null, lerr, null];
   } else {
-    const [okf, fns, lnames, errf] = xctIndexFuncs((pairp(lmod) ? tail(lmod) : null), new Map(), null);
+    const [okf, fns, lnames, _errf] = xctIndexFuncs((pairp(lmod) ? tail(lmod) : null), new Map(), null);
     const posLn = ((al_truthy(okf) && al_truthy(xcbMirPosOrderOkP(mir, lnames, fns))) ? lnames : null);
     const exactOk = (
       (!(posLn === null))
@@ -5598,82 +5665,7 @@ function xcbCheckMirOpts(lmod, mir, want0, idxs, ovr, declass, rtTbls, arch, rtM
         : al_bool((!al_truthy(xcbMirHasUntaggedGenP(mir))))
     );
     const [mfns, mnames, labels] = xcbIndexMir(mir, (al_truthy(okf) ? fns : new Map()), posLn, exactOk, new Map(), new Map(), null);
-    const [byAir, rerr] = (
-  (al_truthy(okf) && (!(lnames === null)))
-    ? xctResolveNameEx(lnames, want, exactP)
-    : [null, null]
-);
-    const [lbl, berr] = xcbPickMirLbl(
-  (al_truthy(okf) ? fns : new Map()),
-  mfns,
-  mnames,
-  labels,
-  byAir,
-  want,
-  exactP,
-  exactOk
-);
-    const [f, ferr] = (
-  (al_truthy(okf) && (!(lnames === null)) && (!(lbl === null)))
-    ? xcbMirAirFn(fns, mnames, byAir, (mfns.get(lbl) ?? null), lbl)
-    : [null, null]
-);
-    const kinds = (
-      (f === null)
-        ? xcbRawKinds(idxs)
-        : reverse(
-          xavListFold(
-            ((acc, p) => {
-              return cons(xctParamKind(p), acc);
-            }),
-            null,
-            nth(2n, f)
-          )
-        )
-    );
-    const serr = xctSpanBindErr(want, kinds, idxs, ovr);
-    if ((!(berr === null))) {
-      return [null, berr, null];
-    } else if ((!(ferr === null))) {
-      return [null, ferr, null];
-    } else if ((lbl === null)) {
-      return [null, ((rerr === null) ? ("MIR function not found: " + want) : rerr), null];
-    } else if (((!(byAir === null)) &&
-      (xcbMirBindPrio(mfns, mnames, lbl, byAir, exactOk) === 1n) &&
-      (!(xavListLen(labels) === xavListLen(lnames))))) {
-      return [null, ("AIR-L/MIR function count mismatch (" + al_str(xavListLen(lnames)) + " vs " + al_str(xavListLen(labels)) + "): cannot map " + want + " to its MIR label"), null];
-    } else if ((al_truthy(okf) && (!(lnames === null)) && (f === null))) {
-      return [null, (want + ": cannot bind MIR label " + lbl + " to a validated AIR-L signature"), null];
-    } else if (((!(f === null)) && al_truthy(xcbMixedOverflowP(nth(2n, f), xcbNreg(arch), 0n, 0n)))) {
-      return [null, (want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), null];
-    } else if (((f === null) &&
-      al_truthy(xavListAnyP(
-        ((i) => {
-          return al_bool((i >= xcbNreg(arch)));
-        }),
-        idxs
-      )))) {
-      return [null, (want + ": secret parameter index >= " + al_str(xcbNreg(arch)) + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), null];
-    } else if (al_truthy(xavListAnyP(
-      ((i) => {
-        return al_bool((i >= xavListLen(kinds)));
-      }),
-      idxs
-    ))) {
-      return [null, (want + ": secret parameter index out of range"), null];
-    } else if ((!(serr === null))) {
-      return [null, serr, null];
-    } else {
-      const c0 = xctHpInit(xcbArchCtx(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(xctNewCtx(declass), "rt-mode", rtMode), "afns", (al_truthy(okf) ? fns : new Map())), "mfns", mfns), "mnames", mnames), "mlbls", mlbls), "rt", rtTbls), "gs", new Map()), "rec-fns", xcbPrecomputeRecFns(mfns, al_equal(arch, "a64"))), arch));
-      const ps = ((f === null) ? null : nth(2n, f));
-      const [c1a, avs] = xctEntryArgsLoop(c0, kinds, 0n, idxs, ovr, null);
-      const gprOvf = ((!(f === null)) ? xcbGprParamsP(ps) : null);
-      const c1 = (al_truthy(gprOvf) ? xcbSeedExtraArgs(c1a, avs, 0n, xcbNreg(arch)) : c1a);
-      const est0 = (al_equal(arch, "a64") ? xcaEntryState(avs, ps) : xcbEntryState(avs, ps));
-      const est = (al_truthy(gprOvf) ? xcbSeedTcArgs(est0, avs, 0n, xcbNreg(arch)) : est0);
-      const viols = reverse(((xcbRounds(c1, lbl, est, 0n)).get("viol") ?? null));
-      return [al_bool((viols === null)), ((viols === null) ? "OK" : head(viols)), viols];
-    }
+    return xcbCheckMirPre(okf, fns, lnames, mlbls, mfns, mnames, labels, exactOk, xcbPrecomputeRecFns(mfns, al_equal(arch, "a64")), (al_truthy(okf) ? xctBuildAirIdx(lnames) : null), xcbBuildMirIdx(mfns, mnames, labels, exactOk), (al_truthy(okf) ? xavListLen(lnames) : 0n), xavListLen(labels), want0, idxs, ovr, declass, rtTbls, arch, rtMode);
   }
 }
 
@@ -5833,24 +5825,26 @@ function xcbSplitDump(form) {
   }
 }
 
-/**
- * Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). Runs structural AIR
- * type/dominance verification first whenever an AIR-L module is present (unless already verified by xcb-run-dump).
- */
+/** Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). */
 /** @param {string} tag @param {string} level @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls */
 function xcbCheckForm(form, spec, tag, level, declass, rtTbls) {
-  return xcbCheckFormPre(form, spec, tag, level, declass, rtTbls, null, null, null);
+  return xcbCheckPre(xcbPrepDump(form, level, null), spec, tag, level, declass, rtTbls, null);
 }
 
-/** Core implementation of xcb-check-form; air-verified-p/air-err reuse one xav-air-verify-mod-ex run across specs of one dump. */
-/** @param {string} tag @param {string} level @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls @param {boolean} airVerifiedP @param {boolean} rtMode */
-function xcbCheckFormPre(form, spec0, tag, level, declass, rtTbls, airVerifiedP, airErr, rtMode) {
+/** Check one spec against a pre-indexed dump vector `pre` from `xcb-prep-dump`. */
+/** @param {readonly unknown[]} pre @param {string} tag @param {string} level @param {readonly unknown[]} declass @param {readonly unknown[]} rtTbls @param {boolean} rtMode */
+function xcbCheckPre(pre, spec0, tag, level, declass, rtTbls, rtMode) {
   const exactP = pairp(spec0);
   const spec = (pairp(spec0) ? tail(spec0) : spec0);
   const [oks, fname, idxs, ovr, serr] = xctParseSpec(spec);
   const want = (al_truthy(exactP) ? cons(sym("exact"), fname) : fname);
-  const [okd, lmod, mir, derr, arch] = xcbSplitDump(form);
-  const [okv, verr, _nfv] = (al_truthy(airVerifiedP) ? [al_bool((airErr === null)), ((airErr === null) ? "OK" : airErr), 0n] : ((al_truthy(okd) && (!(lmod === null))) ? xavAirVerifyModEx(lmod, null, rtMode) : [true, "OK", 0n]));
+  const okd = al_at(pre, 0n);
+  const lmod = al_at(pre, 1n);
+  const mir = al_at(pre, 2n);
+  const derr = al_at(pre, 3n);
+  const arch = al_at(pre, 4n);
+  const okv = al_at(pre, 5n);
+  const verr = al_at(pre, 6n);
   if ((oks === null)) {
     return [null, [("CT-CHECK FAIL [" + tag + "] " + spec + " error: " + serr)]];
   } else if ((okd === null)) {
@@ -5860,16 +5854,18 @@ function xcbCheckFormPre(form, spec0, tag, level, declass, rtTbls, airVerifiedP,
   } else if (al_truthy(xcbLevelMissing(level, lmod, mir))) {
     return [null, [("CT-CHECK FAIL [" + tag + "] " + spec + " " + xcbLevelMissing(level, lmod, mir))]];
   } else {
-    const [oka, msga, va, namea] = (
-  ((!(al_equal(level, "b"))) && (!(lmod === null)))
-    ? xctCheckAirOpts(lmod, want, idxs, ovr, declass, rtMode)
-    : [true, "skipped", null, fname]
-);
-    const [okb, msgb, vb] = (
-  ((!(al_equal(level, "a"))) && (!(mir === null)))
-    ? xcbCheckMirOpts(lmod, mir, want, idxs, ovr, declass, rtTbls, arch, rtMode)
-    : [true, "skipped", null]
-);
+    const [oka, msga, va, namea] = ((al_equal(level, "b") || (lmod === null)) ? [true, "skipped", null, fname] : ((!(al_truthy(al_at(pre, 7n)))) ? [null, al_at(pre, 10n), null, null] : xctCheckAirPre(
+  al_at(pre, 8n),
+  al_at(pre, 9n),
+  al_at(pre, 20n),
+  al_at(pre, 11n),
+  want,
+  idxs,
+  ovr,
+  declass,
+  rtMode
+)));
+    const [okb, msgb, vb] = ((al_equal(level, "a") || (mir === null)) ? [true, "skipped", null] : ((!(al_truthy(al_at(pre, 12n)))) ? [null, al_at(pre, 13n), null] : xcbCheckMirPre(al_at(pre, 7n), al_at(pre, 8n), al_at(pre, 9n), al_at(pre, 14n), al_at(pre, 15n), al_at(pre, 16n), al_at(pre, 17n), al_at(pre, 18n), al_at(pre, 19n), al_at(pre, 20n), al_at(pre, 21n), al_at(pre, 22n), al_at(pre, 23n), want, idxs, ovr, declass, rtTbls, arch, rtMode)));
     const ok = (al_truthy(oka) ? okb : null);
     const head_2 = ("CT-CHECK " + (al_truthy(ok) ? "PASS" : "FAIL") + " [" + tag + "] " + spec + " levelA=" + ((!(al_equal(msga, "skipped"))) ? (al_truthy(oka) ? "pass" : "fail") : "skipped") + " levelB=" + ((!(al_equal(msgb, "skipped"))) ? (al_truthy(okb) ? "pass" : "fail") : "skipped") + " isa=" + ((mir === null) ? "none" : (al_equal(arch, "a64") ? "aarch64" : "x86-64")) + " opt=" + xcbOptOf(tag) + " fn=" + (stringp(namea) ? namea : fname) + " secret=" + xcbSecretDesc(idxs, ovr));
     return [ok, cons(
@@ -6026,16 +6022,10 @@ function xcbRunDumpOpts(path, specs, tag, level, declass, rtTbls, rtMode) {
     print(("CT-CHECK FAIL [" + tag + "] " + err));
     return cons(0n, 1n);
   } else {
-    const [okd, lmod, _mir, _derr, _arch] = xcbSplitDump(form);
-    const [okv, verr, _nfv] = (
-  (al_truthy(okd) && (!(lmod === null)))
-    ? xavAirVerifyModEx(lmod, null, rtMode)
-    : [true, "OK", 0n]
-);
-    const aerr = (al_truthy(okv) ? null : verr);
+    const pre = xcbPrepDump(form, level, rtMode);
     return xavListFold(
       ((acc, spec) => {
-        const [okc, lines] = xcbCheckFormPre(form, spec, tag, level, declass, rtTbls, true, aerr, rtMode);
+        const [okc, lines] = xcbCheckPre(pre, spec, tag, level, declass, rtTbls, rtMode);
         xavListFold(
           ((a, l) => {
             print(l);
