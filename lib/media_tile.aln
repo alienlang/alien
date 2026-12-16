@@ -130,13 +130,15 @@
       (values -1 -1)
       (values (fxand (le16 data (fx+ s0 6)) 16383) (fxand (le16 data (fx+ s0 8)) 16383))))
 
-  ;; Parses VP8L header into (w, h, alpha?), returning (0, 0, nil) on invalid signature/length.
+  ;; Parses VP8L header into (w, h, alpha?), returning (0, 0, nil) on invalid signature, version, or length.
   (def- vp8l-parse-dims ((data str) (s0 i64) (e0 i64)) -> (values i64 i64 bool)
     (if (or (fx< (fx- e0 s0) 5) (not (fx= (byte data s0) 47)))
       (values 0 0 nil)
       (let ((bits (le32 data (fx+ s0 1))))
-        (values (fx+ 1 (fxand bits 16383)) (fx+ 1 (fxand (fxshr bits 14) 16383))
-                (not (fx= (fxand (fxshr bits 28) 1) 0))))))
+        (if (not (fx= (fxshr bits 29) 0))
+          (values 0 0 nil)
+          (values (fx+ 1 (fxand bits 16383)) (fx+ 1 (fxand (fxshr bits 14) 16383))
+                  (not (fx= (fxand (fxshr bits 28) 1) 0)))))))
 
   ;; True iff (w, h) fits within TileLimits image dimension bounds [1..max-img-w] x [1..max-img-h].
   (def- dims-in-lim? ((w i64) (h i64) (lim TileLimits)) -> bool
@@ -343,6 +345,9 @@
            (cond
              ((or (fx< clen 0) (fx> nxt riff-end)) (err-r "tile: truncated WebP chunk"))
              ((string-eq-at data pos "VP8X") (err-r "tile: duplicate WebP VP8X chunk"))
+             ((and (string-eq-at data pos "VP8L")
+                   (or (fx< clen 5) (not (fx= (byte data off) 47)) (not (fx= (fxshr (le32 data (fx+ off 1)) 29) 0))))
+              (err-r "tile: invalid WebP VP8L header"))
              (t (let ((f1 (cond
                             ((not (eq img-fmt 'none)) img-fmt)
                             ((string-eq-at data pos "VP8L") 'webp-ll)
@@ -1476,9 +1481,10 @@
          (let* ((hd (le32 data (fx+ s0 1)))
                 (iw (fx+ 1 (fxand hd 16383)))
                 (ih (fx+ 1 (fxand (fxshr hd 14) 16383))))
-           (if (and (fx= iw cw) (fx= ih ch))
-             (res/Ok ck)
-             (res/Err "tile: VP8X canvas dimension mismatch")))))))
+           (cond
+             ((not (fx= (fxshr hd 29) 0)) (res/Err "tile: unsupported VP8L version"))
+             ((and (fx= iw cw) (fx= ih ch)) (res/Ok ck))
+             (t (res/Err "tile: VP8X canvas dimension mismatch"))))))))
 
   ;; Locates the unique still VP8 or VP8L chunk inside a WebP RIFF container (rejecting ALPH, animation, and VP8X dim mismatch).
   (def- webp-locate-still-chunk ((data str) (n i64)) -> (res/Result WebpChunk str)

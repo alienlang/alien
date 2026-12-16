@@ -388,23 +388,36 @@
   (def- push-fixed ((sb !strbuf) (s str) (k i64)) -> !strbuf
     (if (fx>= (len s) k) (strbuf-push-str! sb (sub s 0 k)) (push-zeros (strbuf-push-str! sb s) (fx- k (len s)))))
 
-  ;; Appends cuesheet index points.
-  (def- push-indexes ((sb !strbuf) (xs (list CueIndex))) -> !strbuf
-    (if (null xs) sb
-      (push-indexes (push-zeros (strbuf-push-byte! (push-be64 sb (cueindex-offset (car xs))) (cueindex-number (car xs))) 3) (cdr xs))))
+  ;; Appends up to rem cuesheet index points (bounded to the RFC 9639 8-bit count field).
+  (def- push-indexes ((sb !strbuf) (xs (list CueIndex)) (rem i64)) -> !strbuf
+    (if (or (null xs) (fx<= rem 0)) sb
+      (push-indexes (push-zeros (strbuf-push-byte! (push-be64 sb (cueindex-offset (car xs))) (cueindex-number (car xs))) 3)
+                    (cdr xs) (fx- rem 1))))
 
-  ;; Appends cuesheet tracks with their index points.
-  (def- push-tracks ((sb !strbuf) (ts (list CueTrack))) -> !strbuf
-    (if (null ts) sb
+  ;; Appends up to rem cuesheet tracks with their index points (clamped to RFC 9639 8-bit counts).
+  (def- push-tracks ((sb !strbuf) (ts (list CueTrack)) (rem i64)) -> !strbuf
+    (if (or (null ts) (fx<= rem 0)) sb
       (let* ((tr (car ts))
+             (idxs (cuetrack-indexes tr))
+             (nidx0 (len idxs))
+             (nidx (if (fx> nidx0 255) 255 nidx0))
              ((s1 !strbuf) (push-fixed (strbuf-push-byte! (push-be64 sb (cuetrack-offset tr)) (cuetrack-number tr)) (cuetrack-isrc tr) 12))
              ((s2 !strbuf) (strbuf-push-byte! s1 (fxor (if (cuetrack-audio tr) 0 128) (if (cuetrack-pre-emphasis tr) 64 0))))
-             ((s3 !strbuf) (strbuf-push-byte! (push-zeros s2 13) (len (cuetrack-indexes tr)))))
-        (push-tracks (push-indexes s3 (cuetrack-indexes tr)) (cdr ts)))))
+             ((s3 !strbuf) (strbuf-push-byte! (push-zeros s2 13) nidx)))
+        (push-tracks (push-indexes s3 idxs nidx) (cdr ts) (fx- rem 1)))))
 
-  ;; A CUESHEET block.
+  ;; Returns the first k cuesheet tracks from ts in original order.
+  (def- take-tracks ((ts (list CueTrack)) (k i64) (acc (list CueTrack))) -> (list CueTrack)
+    (if (or (null ts) (fx<= k 0)) (reverse acc)
+      (take-tracks (cdr ts) (fx- k 1) (cons (car ts) acc))))
+
+  ;; A CUESHEET block (track and per-track index counts clamped to RFC 9639 8-bit max 255, preserving lead-out track).
   (def cuesheet-block ((cs CueSheet) (last bool)) -> str
-    (let* (((sb !strbuf) (strbuf-new 512))
+    (let* ((ts0 (cuesheet-tracks cs))
+           (nt0 (len ts0))
+           (ts (if (fx> nt0 255) (append (take-tracks ts0 254 nil) (list (car (reverse ts0)))) ts0))
+           (nt (if (fx> nt0 255) 255 nt0))
+           ((sb !strbuf) (strbuf-new 512))
            ((s1 !strbuf) (push-be64 (push-fixed sb (cuesheet-catalog cs) 128) (cuesheet-lead-in cs)))
            ((s2 !strbuf) (push-zeros (strbuf-push-byte! s1 (if (cuesheet-cd cs) 128 0)) 258)))
-      (meta-block 5 last (strbuf-to-str (push-tracks (strbuf-push-byte! s2 (len (cuesheet-tracks cs))) (cuesheet-tracks cs)))))))
+      (meta-block 5 last (strbuf-to-str (push-tracks (strbuf-push-byte! s2 nt) ts nt))))))

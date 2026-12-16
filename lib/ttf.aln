@@ -142,7 +142,7 @@
                         (t dir))))
             (scan-tables data flen (fx+ i 1) n dir1))))))
 
-  ;; Validates a cmap Format 4 subtable at [sub, sub-end) before accepting it.
+  ;; Validates a cmap Format 4 subtable at [sub, sub-end) before accepting it (clamping slen to cmap-end per FreeType).
   (def- valid-cmap4? ((data str) (sub i64) (cmap-end i64)) -> (values bool i64)
     (if (fx> (fx+ sub 14) cmap-end)
       (values nil 0)
@@ -159,11 +159,13 @@
     (if (fx> (fx+ sub 16) cmap-end)
       (values nil 0)
       (let* ((slen (bytes-u32be-at data (fx+ sub 4)))
-             (ngrp (bytes-u32be-at data (fx+ sub 12)))
-             (send (if (and (fx>= slen 16) (fx<= slen (fx- cmap-end sub))) (fx+ sub slen) cmap-end)))
-        (if (fx> ngrp (fx/ (fx- send (fx+ sub 16)) 12))
+             (ngrp (bytes-u32be-at data (fx+ sub 12))))
+        (if (or (fx< slen 16) (fx> slen (fx- cmap-end sub)))
           (values nil 0)
-          (values t send)))))
+          (let ((send (fx+ sub slen)))
+            (if (fx> ngrp (fx/ (fx- send (fx+ sub 16)) 12))
+              (values nil 0)
+              (values t send)))))))
 
   ;; Selects the highest-priority valid Unicode cmap subtable (preferring Format 12 over Format 4).
   (def- pick-cmap-loop ((data str) (cmap-off i64) (cmap-end i64) (i i64) (n i64)
