@@ -2324,7 +2324,7 @@
          (leaf-alloca-p (and (eq priv-p 'leaf) (equal opstr "l.alloca") (pairp args)
                              (eq (xa-air-v-op-tag (car args)) 'imm-i)
                              (let ((n (xa-air-v-op-arg1 (car args))))
-                               (and (numberp n) (not (f64p n)) (>= n 1) (<= n 256)))))
+                               (and (numberp n) (not (f64p n)) (>= n 1) (<= n 2048)))))
          (e0 (if (and (null full-priv-p) (null ffi-i2p-p) (null leaf-alloca-p) (not (fx= (fxand op-flags 1024) 0)))
                (xa-air-v-push-err errs fn-name blk-name src
                  (cat "Privileged op " (cat opstr " requires privileged module")))
