@@ -196,19 +196,41 @@
   (def- gm-npts ((d i64)) -> i64
     (if (fx= d 1) 15 (fx+ (fx+ (fx+ (fxshl 1 d) (fx* (fx* 2 d) d)) (fx* 2 d)) 1)))
 
+  ;; Exact power-of-two scaling x * 2^e for |x| >= 1 without intermediate overflow/underflow.
+  (def- ldexp2 ((x f64) (e i64)) -> f64
+    (cond ((or (f64= x 0.0) (not (fin x))) x) ((fx> e 1023) (f64* x (f64/ 1.0 0.0))) ((fx< e -2100) 0.0)
+          ((fx< e -1022) (ldexp2 (f64* x (bits->f64 (u64-shl 63 52))) (fx+ e 960)))
+          (t (f64* x (bits->f64 (u64-shl (u64+ e 1023) 52))))))
+  ;; Splits finite non-zero x into (signed mantissa in [1, 2), binary exponent) so x = m * 2^e.
+  (def- split-me ((x f64)) -> (values f64 i64)
+    (let* ((b0 (f64->bits x)) (be0 (fxand (to-fx (u64-shr b0 52)) 2047)) (sub (fx= be0 0))
+           (b (if sub (f64->bits (f64* x 18446744073709551616.0)) b0))
+           (be (if sub (fxand (to-fx (u64-shr b 52)) 2047) be0))
+           (m (bits->f64 (u64-or (u64-shl (fxor (fxand (to-fx (u64-shr b 52)) 2048) 1023) 52) (u64-and b 4503599627370495)))))
+      (values m (fx- be (if sub 1087 1023)))))
+  ;; Accumulates exact signed mantissa and binary exponent of m * 2^e * prod_{i=0}^{d-1} (2 * h[i]).
+  (def- vol-me-loop ((h f64-vec) (i i64) (d i64) (m f64) (e i64)) -> (values f64 i64)
+    (if (fx>= i d) (values m e)
+      (let ((hi (f64-vec-ref h i)))
+        (if (or (f64= hi 0.0) (not (fin hi))) (values (f64* m hi) 0)
+          (bind ((mi f64) (ei i64)) (split-me hi) (vol-me-loop h (fx+ i 1) d (f64* m mi) (fx+ e (fx+ ei 1))))))))
+  ;; Overflow/underflow-safe box volume; returns fast-path v0 unchanged whenever finite and normal.
+  (def- box-vol-safe ((h f64-vec) (d i64) (v0 f64)) -> f64
+    (if (and (fin v0) (fge (ab v0) 2.2250738585072014e-308)) v0 (bind ((m f64) (e i64)) (vol-me-loop h 0 d 1.0 0) (ldexp2 m e))))
+  ;; Fast-path + exact fallback 3D/4D box volumes.
+  (def- vol3-safe ((h0 f64) (h1 f64) (h2 f64) (v0 f64)) -> f64
+    (if (and (fin v0) (fge (ab v0) 2.2250738585072014e-308)) v0 (box-vol-safe (f64-vec-set (f64-vec-set (f64-vec-make 3 h0) 1 h1) 2 h2) 3 0.0)))
+  (def- vol4-safe ((h0 f64) (h1 f64) (h2 f64) (h3 f64) (v0 f64)) -> f64
+    (if (and (fin v0) (fge (ab v0) 2.2250738585072014e-308)) v0 (box-vol-safe (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 h0) 1 h1) 2 h2) 3 h3) 4 0.0)))
   ;; Computes center c[i], half-width h[i], signed volume prod(b[i] - a[i]), and exact zero-axis flag.
-  (def- box-geom-loop ((a f64-vec) (b f64-vec) (i i64) (d i64) (c f64-vec) (h f64-vec) (vol f64) (zax bool))
-    -> (values f64-vec f64-vec f64 bool)
-    (if (fx>= i d) (values c h vol zax)
-      (let* ((ai (f64-vec-ref a i)) (bi (f64-vec-ref b i))
-             (ci (f64+ (f64* 0.5 ai) (f64* 0.5 bi)))
-             (hi (f64- (f64* 0.5 bi) (f64* 0.5 ai))))
-        (box-geom-loop a b (fx+ i 1) d (f64-vec-set c i ci) (f64-vec-set h i hi)
-          (f64* vol (f64- bi ai)) (or zax (f64= ai bi))))))
-
-  ;; Sequentially multiplies val by (2 * h[i]) per axis to avoid premature volume underflow when |f| is huge.
-  (def- scale-by-axes ((h f64-vec) (i i64) (d i64) (val f64)) -> f64
-    (if (fx>= i d) val (scale-by-axes h (fx+ i 1) d (f64* val (f64* 2.0 (f64-vec-ref h i))))))
+  (def- box-geom-loop ((a f64-vec) (b f64-vec) (i i64) (d i64) (c f64-vec) (h f64-vec) (vol f64) (zax bool)) -> (values f64-vec f64-vec f64 bool)
+    (if (fx>= i d) (values c h (if zax 0.0 (box-vol-safe h d vol)) zax)
+      (let* ((ai (f64-vec-ref a i)) (bi (f64-vec-ref b i)) (ci (f64+ (f64* 0.5 ai) (f64* 0.5 bi))) (hi (f64- (f64* 0.5 bi) (f64* 0.5 ai))))
+        (box-geom-loop a b (fx+ i 1) d (f64-vec-set c i ci) (f64-vec-set h i hi) (f64* vol (f64- bi ai)) (or zax (f64= ai bi))))))
+  ;; Scales val by prod_{i=0}^{d-1} (2 * h[i]) via normalized exponent accumulation (zero intermediate overflow/underflow).
+  (def- scale-by-axes ((h f64-vec) (_i i64) (d i64) (val f64)) -> f64
+    (if (or (f64= val 0.0) (not (fin val))) val
+      (bind ((mv f64) (ev i64)) (split-me val) (bind ((m f64) (e i64)) (vol-me-loop h 0 d mv ev) (ldexp2 m e)))))
 
   ;; Returns t iff axis i of (c, h) still has floating-point headroom to bisect cleanly.
   (def- axis-splittable? ((c f64-vec) (h f64-vec) (i i64)) -> bool
@@ -323,7 +345,7 @@
                                              (f64- c2 u2) (f64+ c2 u2))))
                                   (if (not (fin s5))
                                     (values 0.0 0.0 -1 nil)
-                                    (let* ((vol (f64* (f64* (f64* 1.0 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)))
+                                    (let* ((vol (vol3-safe h0 h1 h2 (f64* (f64* (f64* 1.0 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2))))
                                            (inv19683 5.080526342529086e-5)
                                            (w1 (f64* (f64+ (f64- 12824.0 (f64* 9120.0 3.0)) (f64* (f64* 400.0 3.0) 3.0)) inv19683))
                                            (w3 (f64* (f64- 1820.0 (f64* 400.0 3.0)) inv19683))
@@ -334,8 +356,8 @@
                                                            (f64* 0.010161052685058172 s4)) (f64* w5 s5)))
                                            (r5 (f64+ (f64+ (f64+ (f64* wp1 s1) (f64* 0.5041152263374485 s2)) (f64* wp3 s3))
                                                      (f64* 0.03429355281207133 s4)))
-                                           (i7 (if (f64= vol 0.0) (f64* (f64* (f64* r7 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* vol r7)))
-                                           (i5 (if (f64= vol 0.0) (f64* (f64* (f64* r5 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* vol r5)))
+                                           (i7 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes (f64-vec-set (f64-vec-set (f64-vec-make 3 h0) 1 h1) 2 h2) 0 3 r7) (f64* vol r7)))
+                                           (i5 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes (f64-vec-set (f64-vec-set (f64-vec-make 3 h0) 1 h1) 2 h2) 0 3 r5) (f64* vol r5)))
                                            (err (ab (f64- i7 i5))))
                                       (if (and (fin i7) (fin err))
                                         (values i7 err ax t)
@@ -459,7 +481,7 @@
                         (let ((s5 (gm4-s5-half f m0 p0 m1 p1 p2 m2 (f64+ c3 u3) s5a)))
                           (if (not (fin s5))
                             (values 0.0 0.0 -1 nil)
-                            (let* ((vol (f64* (f64* (f64* (f64* 1.0 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)))
+                            (let* ((vol (vol4-safe h0 h1 h2 h3 (f64* (f64* (f64* (f64* 1.0 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3))))
                                    (inv19683 5.080526342529086e-5)
                                    (w1 (f64* (f64+ (f64- 12824.0 (f64* 9120.0 4.0)) (f64* (f64* 400.0 4.0) 4.0)) inv19683))
                                    (w3 (f64* (f64- 1820.0 (f64* 400.0 4.0)) inv19683))
@@ -470,8 +492,8 @@
                                                    (f64* 0.010161052685058172 s4)) (f64* w5 s5)))
                                    (r5 (f64+ (f64+ (f64+ (f64* wp1 s1) (f64* 0.5041152263374485 s2)) (f64* wp3 s3))
                                              (f64* 0.03429355281207133 s4)))
-                                   (i7 (if (f64= vol 0.0) (f64* (f64* (f64* (f64* r7 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)) (f64* vol r7)))
-                                   (i5 (if (f64= vol 0.0) (f64* (f64* (f64* (f64* r5 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)) (f64* vol r5)))
+                                   (i7 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 h0) 1 h1) 2 h2) 3 h3) 0 4 r7) (f64* vol r7)))
+                                   (i5 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 h0) 1 h1) 2 h2) 3 h3) 0 4 r5) (f64* vol r5)))
                                    (err (ab (f64- i7 i5))))
                               (if (and (fin i7) (fin err))
                                 (values i7 err ax t)
@@ -596,16 +618,16 @@
                                                 (f64* w4 s4)) (f64* w5 s5)))
                                 (r5 (f64+ (f64+ (f64+ (f64* wp1 s1) (f64* wp2 s2)) (f64* wp3 s3))
                                           (f64* wp4 s4)))
-                                (i7 (if (f64= vol 0.0) (scale-by-axes h 0 d r7) (f64* vol r7)))
-                                (i5 (if (f64= vol 0.0) (scale-by-axes h 0 d r5) (f64* vol r5)))
+                                (i7 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes h 0 d r7) (f64* vol r7)))
+                                (i5 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes h 0 d r5) (f64* vol r5)))
                                 (err (ab (f64- i7 i5))))
                            (if (and (fin i7) (fin err))
                              (values i7 err ax t)
                              (values 0.0 0.0 -1 nil)))))))))))))))
 
-  ;; Computes signed box volume prod_{i=0}^{d-1} (2 * h[i]).
+  ;; Computes signed box volume prod_{i=0}^{d-1} (2 * h[i]) without premature overflow/underflow.
   (def- box-vol ((h f64-vec) (i i64) (d i64) (acc f64)) -> f64
-    (if (fx>= i d) acc (box-vol h (fx+ i 1) d (f64* acc (f64* 2.0 (f64-vec-ref h i))))))
+    (if (fx>= i d) (box-vol-safe h d acc) (box-vol h (fx+ i 1) d (f64* acc (f64* 2.0 (f64-vec-ref h i))))))
 
   ;; Single-box Genz-Malik degree-7 rule on [a, b] (exact for all degree <= 7 polynomials in d = 2..12).
   (def (quad-gm7 a) ((f QuadNdFn) (a f64-vec) (b f64-vec) (raw-lim a)) -> (r/Result qk/QuadResult str)
@@ -1299,8 +1321,8 @@
              (a4 (f64-vec-ref s4 k)) (a5 (f64-vec-ref s5 k))
              (r7 (f64+ (f64+ (f64+ (f64+ (f64* w1 a1) (f64* w2 a2)) (f64* w3 a3)) (f64* w4 a4)) (f64* w5 a5)))
              (r5 (f64+ (f64+ (f64+ (f64* wp1 a1) (f64* wp2 a2)) (f64* wp3 a3)) (f64* wp4 a4)))
-             (i7 (if (f64= vol 0.0) (scale-by-axes h 0 d r7) (f64* vol r7)))
-             (i5 (if (f64= vol 0.0) (scale-by-axes h 0 d r5) (f64* vol r5)))
+             (i7 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes h 0 d r7) (f64* vol r7)))
+             (i5 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes h 0 d r5) (f64* vol r5)))
              (ek (ab (f64- i7 i5))))
         (if (not (and (fin i7) (fin ek)))
           (values vs es 0.0 nil)
@@ -1647,28 +1669,28 @@
   ;; Combines 3D Genz-Malik orbit sums (s1..s5) into (val, err, ax, ok).
   (def quad-gm7-finish-3d ((s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)
                            (h0 f64) (h1 f64) (h2 f64) (ax i64)) -> (values f64 f64 i64 bool)
-    (let* ((vol (f64* (f64* (f64* 2.0 h0) (f64* 2.0 h1)) (f64* 2.0 h2)))
+    (let* ((vol (vol3-safe h0 h1 h2 (f64* (f64* (f64* 2.0 h0) (f64* 2.0 h1)) (f64* 2.0 h2))))
            (r7 (f64+ (f64+ (f64+ (f64+ (f64* -0.5556063608189808 s1) (f64* 0.14936747447035513 s2))
                                  (f64* 0.03149926332368033 s3))
                            (f64* 0.010161052685058172 s4)) (f64* 0.04355916272925875 s5)))
            (r5 (f64+ (f64+ (f64+ (f64* -2.2921810699588477 s1) (f64* 0.5041152263374485 s2))
                            (f64* -0.02400548696844993 s3)) (f64* 0.03429355281207133 s4)))
-           (i7 (if (f64= vol 0.0) (f64* (f64* (f64* r7 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* vol r7)))
-           (i5 (if (f64= vol 0.0) (f64* (f64* (f64* r5 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* vol r5)))
+           (i7 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes (f64-vec-set (f64-vec-set (f64-vec-make 3 h0) 1 h1) 2 h2) 0 3 r7) (f64* vol r7)))
+           (i5 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes (f64-vec-set (f64-vec-set (f64-vec-make 3 h0) 1 h1) 2 h2) 0 3 r5) (f64* vol r5)))
            (err (ab (f64- i7 i5))))
       (if (and (fin i7) (fin err)) (values i7 err ax t) (values 0.0 0.0 -1 nil))))
 
   ;; Combines 4D Genz-Malik orbit sums (s1..s5) into (val, err, ax, ok).
   (def quad-gm7-finish-4d ((s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)
                            (h0 f64) (h1 f64) (h2 f64) (h3 f64) (ax i64)) -> (values f64 f64 i64 bool)
-    (let* ((vol (f64* (f64* (f64* (f64* 2.0 h0) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)))
+    (let* ((vol (vol4-safe h0 h1 h2 h3 (f64* (f64* (f64* (f64* 2.0 h0) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3))))
            (r7 (f64+ (f64+ (f64+ (f64+ (f64* -0.876695625666819 s1) (f64* 0.14936747447035513 s2))
                                  (f64* 0.011177157953563989 s3))
                            (f64* 0.010161052685058172 s4)) (f64* 0.021779581364629374 s5)))
            (r5 (f64+ (f64+ (f64+ (f64* -3.1152263374485595 s1) (f64* 0.5041152263374485 s2))
                            (f64* -0.09259259259259259 s3)) (f64* 0.03429355281207133 s4)))
-           (i7 (if (f64= vol 0.0) (f64* (f64* (f64* (f64* r7 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)) (f64* vol r7)))
-           (i5 (if (f64= vol 0.0) (f64* (f64* (f64* (f64* r5 (f64* 2.0 h0)) (f64* 2.0 h1)) (f64* 2.0 h2)) (f64* 2.0 h3)) (f64* vol r5)))
+           (i7 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 h0) 1 h1) 2 h2) 3 h3) 0 4 r7) (f64* vol r7)))
+           (i5 (if (f64< (ab vol) 2.2250738585072014e-308) (scale-by-axes (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 h0) 1 h1) 2 h2) 3 h3) 0 4 r5) (f64* vol r5)))
            (err (ab (f64- i7 i5))))
       (if (and (fin i7) (fin err)) (values i7 err ax t) (values 0.0 0.0 -1 nil))))
 
@@ -1769,24 +1791,17 @@
     (match (check-box-pre 3 9 33 a b atol rtol max-subdiv raw-lim)
       ((r/Err e) (r/Err e))
       ((r/Ok pr)
-        (let* ((cap (car pr))
-               (max-ev (cdr pr))
-               (a0 (f64-vec-ref a 0))
-               (b0 (f64-vec-ref b 0))
-               (a1 (f64-vec-ref a 1))
-               (b1 (f64-vec-ref b 1))
-               (a2 (f64-vec-ref a 2))
-               (b2 (f64-vec-ref b 2))
-               (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0)))
-               (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
-               (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1)))
-               (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
-               (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2)))
-               (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
-               (vol (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64- b2 a2))))
+        (let* ((cap (car pr)) (max-ev (cdr pr))
+               (a0 (f64-vec-ref a 0)) (b0 (f64-vec-ref b 0)) (a1 (f64-vec-ref a 1)) (b1 (f64-vec-ref b 1))
+               (a2 (f64-vec-ref a 2)) (b2 (f64-vec-ref b 2))
+               (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0))) (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
+               (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1))) (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
+               (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2))) (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
+               (zax (or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2)))
+               (vol (if zax 0.0 (vol3-safe h0 h1 h2 (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64- b2 a2))))))
           (cond
             ((not (fin vol)) (r/Err "quad-hcubature: box volume overflow"))
-            ((or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2)) (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
+            (zax (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
             (t
              (bind ((v0 f64) (e0 f64) (ax0 i64) (ok0 bool)) (bfn c0 c1 c2 h0 h1 h2)
                (cond
@@ -1804,28 +1819,18 @@
     (match (check-box-pre 4 11 57 a b atol rtol max-subdiv raw-lim)
       ((r/Err e) (r/Err e))
       ((r/Ok pr)
-        (let* ((cap (car pr))
-               (max-ev (cdr pr))
-               (a0 (f64-vec-ref a 0))
-               (b0 (f64-vec-ref b 0))
-               (a1 (f64-vec-ref a 1))
-               (b1 (f64-vec-ref b 1))
-               (a2 (f64-vec-ref a 2))
-               (b2 (f64-vec-ref b 2))
-               (a3 (f64-vec-ref a 3))
-               (b3 (f64-vec-ref b 3))
-               (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0)))
-               (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
-               (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1)))
-               (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
-               (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2)))
-               (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
-               (c3 (f64+ (f64* 0.5 a3) (f64* 0.5 b3)))
-               (h3 (f64- (f64* 0.5 b3) (f64* 0.5 a3)))
-               (vol (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64* (f64- b2 a2) (f64- b3 a3)))))
+        (let* ((cap (car pr)) (max-ev (cdr pr))
+               (a0 (f64-vec-ref a 0)) (b0 (f64-vec-ref b 0)) (a1 (f64-vec-ref a 1)) (b1 (f64-vec-ref b 1))
+               (a2 (f64-vec-ref a 2)) (b2 (f64-vec-ref b 2)) (a3 (f64-vec-ref a 3)) (b3 (f64-vec-ref b 3))
+               (c0 (f64+ (f64* 0.5 a0) (f64* 0.5 b0))) (h0 (f64- (f64* 0.5 b0) (f64* 0.5 a0)))
+               (c1 (f64+ (f64* 0.5 a1) (f64* 0.5 b1))) (h1 (f64- (f64* 0.5 b1) (f64* 0.5 a1)))
+               (c2 (f64+ (f64* 0.5 a2) (f64* 0.5 b2))) (h2 (f64- (f64* 0.5 b2) (f64* 0.5 a2)))
+               (c3 (f64+ (f64* 0.5 a3) (f64* 0.5 b3))) (h3 (f64- (f64* 0.5 b3) (f64* 0.5 a3)))
+               (zax (or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2) (f64= a3 b3)))
+               (vol (if zax 0.0 (vol4-safe h0 h1 h2 h3 (f64* (f64* (f64- b0 a0) (f64- b1 a1)) (f64* (f64- b2 a2) (f64- b3 a3)))))))
           (cond
             ((not (fin vol)) (r/Err "quad-hcubature: box volume overflow"))
-            ((or (f64= a0 b0) (f64= a1 b1) (f64= a2 b2) (f64= a3 b3)) (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
+            (zax (qk/quad-make-result 0.0 0.0 0 0 t 'ok))
             (t
              (bind ((v0 f64) (e0 f64) (ax0 i64) (ok0 bool))
                (bfn c0 c1 c2 c3 h0 h1 h2 h3)
