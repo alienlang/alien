@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -939,6 +939,30 @@ pub fn xa_sb_has_p(s: Val, sb: Val) -> Val {
 /// Record a label's address/entry in the assembler label map, lazily creating the map if nil.
 pub fn xa_lbl_put(lbl: Val, v: Val, ltbl: Val) -> Val {
     map_put((if ltbl.is_none() { HashMap::new() } else { ltbl }), lbl, v)
+}
+
+/// Insert `lbl -> v` into map `ltbl`, failing closed on duplicate label definitions instead of silently overwriting.
+pub fn xa_lbl_put_strict(lbl: Val, v: Val, ltbl: Val) -> Val {
+    if ((!ltbl.is_none()) && ltbl.contains_key(lbl)) {
+        panic!("{}", concat("xa-asm: duplicate label definition: ", lbl.to_string()));
+    } else {
+        map_put((if ltbl.is_none() { HashMap::new() } else { ltbl }), lbl, v)
+    }
+}
+
+/// Insert local numeric label `lbl -> v` into a map (`usemap`) or short alist (`<=8` labels), rejecting duplicates.
+pub fn xa_lbl_local_put_strict(lbl: Val, v: Val, usemap: Val, ltbl: Val) -> Val {
+    if al_truthy(&(usemap)) {
+        if ltbl.contains_key(lbl) {
+            panic!("{}", concat("xa-asm: duplicate label definition: ", lbl.to_string()));
+        } else {
+            map_put(ltbl, lbl, v)
+        }
+    } else if (!((assoc(lbl, ltbl)).is_none())) {
+        panic!("{}", concat("xa-asm: duplicate label definition: ", lbl.to_string()));
+    } else {
+        cons(cons(lbl, v), ltbl)
+    }
 }
 
 /// Map x86-64 GPR number 0..15 to its 64-bit Intel/GAS register name (rax..r15).

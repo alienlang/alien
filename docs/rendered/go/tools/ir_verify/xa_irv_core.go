@@ -1638,24 +1638,34 @@ func xavRtI64UnboxP(tgt any) any {
 																																																																						alEqual(tgt, "rt_ffi_f64_dot_ptr_u"),
 																																																																						func() any {
 																																																																							return alOr(
-																																																																								alEqual(tgt, "rt_ffi_cleanup_pop_one"),
+																																																																								alEqual(tgt, "rt_ffi_read_f64_u"),
 																																																																								func() any {
 																																																																									return alOr(
-																																																																										alEqual(tgt, "rt_ffi_cleanup_unwind"),
+																																																																										alEqual(tgt, "rt_ffi_read_f32_u"),
 																																																																										func() any {
 																																																																											return alOr(
-																																																																												alEqual(tgt, "rt_ffi_set_last_err"),
+																																																																												alEqual(tgt, "rt_ffi_cleanup_pop_one"),
 																																																																												func() any {
 																																																																													return alOr(
-																																																																														alEqual(tgt, "rt_ffi_clear_last_err"),
+																																																																														alEqual(tgt, "rt_ffi_cleanup_unwind"),
 																																																																														func() any {
 																																																																															return alOr(
-																																																																																alEqual(tgt, "rt_ffi_set_last_err_val"),
+																																																																																alEqual(tgt, "rt_ffi_set_last_err"),
 																																																																																func() any {
 																																																																																	return alOr(
-																																																																																		alAnd(stringp(tgt), func() any { return stringEqAt(tgt, 0, "rt_ffi_val_to_") }),
+																																																																																		alEqual(tgt, "rt_ffi_clear_last_err"),
 																																																																																		func() any {
-																																																																																			return (xavAmirVecScratchSize(tgt) > 0)
+																																																																																			return alOr(
+																																																																																				alEqual(tgt, "rt_ffi_set_last_err_val"),
+																																																																																				func() any {
+																																																																																					return alOr(
+																																																																																						alAnd(stringp(tgt), func() any { return stringEqAt(tgt, 0, "rt_ffi_val_to_") }),
+																																																																																						func() any {
+																																																																																							return (xavAmirVecScratchSize(tgt) > 0)
+																																																																																						},
+																																																																																					)
+																																																																																				},
+																																																																																			)
 																																																																																		},
 																																																																																	)
 																																																																																},
@@ -1928,6 +1938,11 @@ func xavRtStrictNoallocSet() XaiStrSet {
 			"rt_ffi_write_i64",
 			"rt_ffi_write_f64",
 			"rt_ffi_write_f32",
+			"rt_ffi_read_f64_u",
+			"rt_ffi_read_f32_u",
+			"rt_ffi_write_f64_u",
+			"rt_ffi_write_f32_u",
+			"rt_ffi_err_int_ovf",
 			"rt_ffi_read_u32_be",
 			"rt_ffi_write_u32_be",
 			"rt_ffi_write_u64_be",

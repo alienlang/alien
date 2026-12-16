@@ -456,15 +456,21 @@ def xa_air_opt_h_facts_check_source(xvar, kf, carcdr_m, fm):
     else:
         return fm
 
-# Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
+# Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+# and fixnum add/sub when range evidence rules out overflow.
 # local
-def xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m):
+def xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m, fm):
     pf0 = (xa_air_opt_h_def_proven_fact(opstr, args) if al_truthy(single_dst) else None)
-    if ((pf0 is None) and
-        al_truthy(single_dst) and
-        (al_equal(opstr, "h.add") or al_equal(opstr, "h.sub")) and
-        pairp(args) and
-        pairp(tail(args))):
+    if ((not (pf0 is None)) or
+        (not al_truthy(single_dst)) or
+        (not pairp(args)) or
+        (not pairp(tail(args)))):
+        return pf0
+    elif ((not (xa_air_h2l_gen_f64_lop(opstr) is None)) and
+        al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(0, args), fm), "f64")) and
+        al_truthy(xa_air_opt_h_facts_satisfy_p(xa_air_opt_h_op_facts(nth(1, args), fm), "f64"))):
+        return ["kind", "f64"]
+    elif (al_equal(opstr, "h.add") or al_equal(opstr, "h.sub")):
         a0 = nth(0, args)
         a1 = nth(1, args)
         if ((al_truthy(xa_air_opt_h_op_small_const_p(a0, cint_m)) and
@@ -475,7 +481,7 @@ def xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m):
         else:
             return None
     else:
-        return pf0
+        return None
 
 # Extends the fact map with result and successful-consumer evidence, then copies source facts through h.refine.
 # local
@@ -642,7 +648,7 @@ def xa_air_opt_h_facts_insts(insts: list[Any], i: int, n: int, fm, chk_m, cond_m
                 return xa_air_opt_h_facts_insts(insts, al_wrap((i + 1)), n, fm, chk_m, map_put(cond_m, d0, [sym("k"), truth]), carcdr_m, cint_m, shr1_m, subst, npre_fm, npre_chk, nhas_ce, (cons(nins, acc) if al_truthy(chg) else cons(nins, xa_air_opt_gvn_prefix(insts, 0, i, None))), True, mv_m)
         else:
             single_dst = (pairp(dsts) and al_bool((tail(dsts) is None)))
-            pf = xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m)
+            pf = xa_air_opt_h_facts_result(single_dst, opstr, args, cint_m, shr1_m, fm)
             nfacts = (facts0 if (pf is None) else xa_air_opt_facts_add(facts0, pf))
             er = xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm)
             nattrs = (attrs if (er is None) else head(er))

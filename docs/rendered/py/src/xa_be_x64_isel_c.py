@@ -470,7 +470,13 @@ def xa_be_x64_lower_inst_op_lb(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             (al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) or al_eq(xa_air_v_op_tag(src_op), sym("imm-f")))):
             a1 = xa_air_v_op_arg1(src_op)
             bits = (xa_be_a64_imm_f_bits(a1) if al_eq(xa_air_v_op_tag(src_op), sym("imm-f")) else a1)
-            return xa_be_x64_emit_f64_bits_xmm(bits, xa_be_x64_op_xmm_id(d0_xloc), st)
+            dx = xa_be_x64_op_xmm_id(d0_xloc)
+            if ((not al_equal(bits, 0)) and mapp(data_map) and (sym("xa-leaf-clone-ctx") in data_map)):
+                __th_1 = st
+                __th_2 = xa_be_x64_emit([4, 11, bits], __th_1)
+                return xa_be_x64_emit([79, dx, 11], __th_2)
+            else:
+                return xa_be_x64_emit_f64_bits_xmm(bits, dx, st)
         elif (al_equal(dty, "f32") and al_eq(xa_air_v_op_tag(src_op), sym("imm-f"))):
             dx = xa_be_x64_op_xmm_id(d0_xloc)
             tx = (dx if (dx >= 0) else xa_be_x64_pick_xmm_temp(fr, None))
@@ -2262,23 +2268,19 @@ def xa_be_x64_bt_test_info(prev2, prev1, last_ins, use_cnt_m, loc_map, vmap, fr)
             sn = xa_air_v_dst_name(head(p2d))
             p1a = xa_air_inst_args(prev1)
             p2a = xa_air_inst_args(prev2)
-            mi = (
-                None
-                if (not al_equal(xa_be_x64_use_cnt(use_cnt_m, sn), 1))
-                else (cons(nth(0, p2a), nth(1, p2a)) if (al_equal(p2op, "l.shr") and
-                    ((al_eq(xa_air_v_op_tag(nth(0, p1a)), sym("var")) and
-                            al_equal(xa_air_v_op_arg1(nth(0, p1a)), sn) and
-                            al_equal(nth(1, p1a), [sym("imm-i"), 1])) or
-                        (al_eq(xa_air_v_op_tag(nth(1, p1a)), sym("var")) and
-                            al_equal(xa_air_v_op_arg1(nth(1, p1a)), sn) and
-                            al_equal(nth(0, p1a), [sym("imm-i"), 1])))) else (cons(nth(1, p1a), nth(1, p2a)) if (al_equal(p2op, "l.shl") and
-                    al_equal(nth(0, p2a), [sym("imm-i"), 1]) and
-                    al_eq(xa_air_v_op_tag(nth(0, p1a)), sym("var")) and
-                    al_equal(xa_air_v_op_arg1(nth(0, p1a)), sn)) else (cons(nth(0, p1a), nth(1, p2a)) if (al_equal(p2op, "l.shl") and
-                    al_equal(nth(0, p2a), [sym("imm-i"), 1]) and
-                    al_eq(xa_air_v_op_tag(nth(1, p1a)), sym("var")) and
-                    al_equal(xa_air_v_op_arg1(nth(1, p1a)), sn)) else None)))
-            )
+            mi = (None if (not al_equal(xa_be_x64_use_cnt(use_cnt_m, sn), 1)) else (cons(nth(0, p2a), nth(1, p2a)) if (al_equal(p2op, "l.shr") and
+                ((al_eq(xa_air_v_op_tag(nth(0, p1a)), sym("var")) and
+                        al_equal(xa_air_v_op_arg1(nth(0, p1a)), sn) and
+                        al_equal(nth(1, p1a), [sym("imm-i"), 1])) or
+                    (al_eq(xa_air_v_op_tag(nth(1, p1a)), sym("var")) and
+                        al_equal(xa_air_v_op_arg1(nth(1, p1a)), sn) and
+                        al_equal(nth(0, p1a), [sym("imm-i"), 1])))) else (cons(nth(1, p1a), nth(1, p2a)) if (al_equal(p2op, "l.shl") and
+                al_equal(nth(0, p2a), [sym("imm-i"), 1]) and
+                al_eq(xa_air_v_op_tag(nth(0, p1a)), sym("var")) and
+                al_equal(xa_air_v_op_arg1(nth(0, p1a)), sn)) else (cons(nth(0, p1a), nth(1, p2a)) if (al_equal(p2op, "l.shl") and
+                al_equal(nth(0, p2a), [sym("imm-i"), 1]) and
+                al_eq(xa_air_v_op_tag(nth(1, p1a)), sym("var")) and
+                al_equal(xa_air_v_op_arg1(nth(1, p1a)), sn)) else None))))
             if ((mi is None) or (not al_eq(xa_air_v_op_tag(tail(mi)), sym("var")))):
                 return None
             else:

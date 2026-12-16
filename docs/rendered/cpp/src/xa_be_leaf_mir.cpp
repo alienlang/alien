@@ -513,6 +513,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           case int64_t{246}:
           case int64_t{247}:
           case int64_t{248}:
+          case int64_t{261}:
           {
             return true;
           }
@@ -1438,7 +1439,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         int64_t{114},
         int64_t{135},
         int64_t{143},
-        int64_t{245}
+        int64_t{245},
+        int64_t{261}
       )
     )) &&
     al_equal(al_nth(int64_t{2}, ins), int64_t{5})) {
@@ -2156,6 +2158,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     case int64_t{135}:
                     case int64_t{143}:
                     case int64_t{245}:
+                    case int64_t{261}:
                     {
                       const auto a = al_get(pt, al_nth(int64_t{2}, ins));
                       return (al_is_pair(a) && al_eq(al_head(a), al_sym("al")));
@@ -2282,6 +2285,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         case int64_t{245}:
                         case int64_t{246}:
                         case int64_t{247}:
+                        case int64_t{261}:
                         {
                           return true;
                         }
@@ -2894,6 +2898,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         case int64_t{245}:
         case int64_t{246}:
         case int64_t{247}:
+        case int64_t{261}:
         case int64_t{266}:
         {
           return al_equal(al_nth(int64_t{1}, ins), r);
@@ -4191,7 +4196,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       int64_t{77},
       int64_t{135},
       int64_t{143},
-      int64_t{245}
+      int64_t{245},
+      int64_t{261}
     )
   ))) {
     return (al_equal(al_nth(int64_t{1}, ins), int64_t{2}) &&

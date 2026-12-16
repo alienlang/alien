@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -170,6 +170,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alDel(m any, k any) map[any]any {
 	mp, ok := m.(map[any]any)
 	if !ok { panic("map-del: expected map") }
@@ -5099,6 +5100,123 @@ func xaAirLowerModFormsExt(modName any, forms0 any, topFnName any, pureCloVerifi
 				return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
 			}
 		}
+	}
+}
+
+// Build hash set of all string names in `names` in O(|names|).
+func xaAirLDualNameSet(names any, acc any) any {
+	if (!pairp(names)) {
+		return acc
+	} else {
+		return xaAirLDualNameSet(
+			alTail(names),
+			func() any { if stringp(alHead(names)) { return xaSbPut(alHead(names), true, acc) }; return acc }(),
+		)
+	}
+}
+
+// Read integer counter for key `k` from map `m` (0 when absent).
+func xaAirLDualCntGet(m any, k any) any {
+	v := xaSbGetVal(k, m)
+	if (v == nil) {
+		return 0
+	} else {
+		return v
+	}
+}
+
+// Increment integer counter for key `k` in map `m` by 1.
+func xaAirLDualCntInc(m any, k any) any {
+	return xaSbPut(k, alWrap((xaAirLDualCntGet(m, k) + 1)), m)
+}
+
+// Increment `safe` counters for arguments in `xs` (from index `i`) that are target symbols at indices in map `ps` (O(1) per arg).
+func xaAirLDualCountSafeArgs(xs any, targets any, ps any, i any, safe any) any {
+	if (!pairp(xs)) {
+		return safe
+	} else {
+		a := alHead(xs)
+		nm := func() any { if (symbolp(a) && (!(a == nil))) { return alStr(a) }; return nil }()
+		ns := func() any { if (stringp(nm) && alTruthy(xaSbHasP(nm, targets)) && alHas(ps, i)) { return xaAirLDualCntInc(safe, nm) }; return safe }()
+		return xaAirLDualCountSafeArgs(alTail(xs), targets, ps, alWrap((i + 1)), ns)
+	}
+}
+
+// Increment `m` counters for every argument in `xs` that is a symbol in `targets`.
+func xaAirLDualCountAllArgs(xs any, targets any, m any) any {
+	if (!pairp(xs)) {
+		return m
+	} else {
+		a := alHead(xs)
+		nm := func() any { if (symbolp(a) && (!(a == nil))) { return alStr(a) }; return nil }()
+		return xaAirLDualCountAllArgs(
+			alTail(xs),
+			targets,
+			func() any { if (stringp(nm) && alTruthy(xaSbHasP(nm, targets))) { return xaAirLDualCntInc(m, nm) }; return m }(),
+		)
+	}
+}
+
+// Collect pattern variable names from `match` clauses `cs` into `acc`.
+// local
+func xaAirLDualMatchBinders(cs any, acc any) any {
+	if (!pairp(cs)) {
+		return acc
+	} else {
+		c := alHead(cs)
+		return xaAirLDualMatchBinders(
+			alTail(cs),
+			func() any { if pairp(c) { return xaAirLDualPatBinders([]any{alHead(c)}, acc) }; return acc }(),
+		)
+	}
+}
+
+// Collect identifier symbols appearing in `match` pattern worklist `stk` into `acc`.
+// local
+func xaAirLDualPatBinders(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if pairp(alHead(stk)) {
+		p := alHead(stk)
+		return xaAirLDualPatBinders(
+			func() any { if (symbolp(alHead(p)) && alEqual(alStr(alHead(p)), "quote")) { return alTail(stk) }; return xaAirLRccPushAll(alTail(p), alTail(stk)) }(),
+			acc,
+		)
+	} else if (symbolp(alHead(stk)) && (!(alHead(stk) == nil))) {
+		s := alStr(alHead(stk))
+		return xaAirLDualPatBinders(
+			alTail(stk),
+			func() any { if alEqual(s, "_") { return acc }; return xaSbPut(s, true, acc) }(),
+		)
+	} else {
+		return xaAirLDualPatBinders(alTail(stk), acc)
+	}
+}
+
+// Collect every name bound by `let`/`let*`/`mv-let`/`bind`/`lambda`/`match` anywhere in `stk` into `acc` in O(|stk|).
+func xaAirLDualCollectBinders(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else if (!pairp(alHead(stk))) {
+		return xaAirLDualCollectBinders(alTail(stk), acc)
+	} else {
+		e := alHead(stk)
+		h := func() any { if (symbolp(alHead(e)) && (!(alHead(e) == nil))) { return alStr(alHead(e)) }; return "" }()
+		acc1 := func() any {
+			if ((alEqual(h, "let") ||
+					alEqual(h, "let*") ||
+					alEqual(h, "mv-let") ||
+					alEqual(h, "bind") ||
+					alEqual(h, "lambda")) &&
+				pairp(alTail(e))) {
+				return xaAirLDualBindNames(nth(1, e), acc)
+			} else if (alEqual(h, "match") && pairp(alTail(e))) {
+				return xaAirLDualMatchBinders(alTail(alTail(e)), acc)
+			} else {
+				return acc
+			}
+		}()
+		return xaAirLDualCollectBinders(xaAirLRccPushAll(e, alTail(stk)), acc1)
 	}
 }
 

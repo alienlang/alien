@@ -639,7 +639,9 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_i32_vec_make" ||
                     rtName == "rt_b_i64_vec_make" ||
                     rtName == "rt_ffi_handle_set" ||
-                    rtName == "rt_ffi_handle_put") -> {
+                    rtName == "rt_ffi_handle_put" ||
+                    rtName == "rt_ffi_read_f64_u" ||
+                    rtName == "rt_ffi_read_f32_u") -> {
                     return 2L
                 }
                 (rtName == "rt_b_f64_vec_axpy" ||
@@ -654,6 +656,9 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
         }
         18L -> {
             when {
+                rtName == "rt_ffi_err_int_ovf" -> {
+                    return 0L
+                }
                 (rtName == "rt_b_print_err_str" ||
                     rtName == "rt_b_recv_deadline" ||
                     rtName == "rt_b_recv_mbox_raw" ||
@@ -668,7 +673,9 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_f32_vec_scale" ||
                     rtName == "rt_b_f64_vec_scale" ||
                     rtName == "rt_b_write_elf_raw" ||
-                    rtName == "rt_b_f64_vec_dot_u") -> {
+                    rtName == "rt_b_f64_vec_dot_u" ||
+                    rtName == "rt_ffi_write_f64_u" ||
+                    rtName == "rt_ffi_write_f32_u") -> {
                     return 2L
                 }
                 rtName == "rt_b_shm_ring_call" -> {

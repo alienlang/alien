@@ -1466,18 +1466,103 @@ func xaAirRtPalFfiExpand(_ forms: Any?) -> Any? {
     }
 }
 
-/// Build scalar FFI read/write routines from a quoted spec table `((r|w name sz fast slow) ...)`.
+/// Build scalar FFI read/write routines from a quoted spec table `((r|w|ru|wu name sz fast slow) ...)`.
 private func xaAirRtPalFfiScalarList(_ specs: Any?, _ acc: Any?) -> Any? {
     if specs == nil {
         return reverse(acc)
     } else {
         let sp = specs.0
+        let kd = sp.0
         let tmpl = ({
-            if sp.0 == "r" {
+            if kd == "r" {
                 return [
                     "routine",
                     "__nm__",
                     [["pv", "val"], ["offv", "val"]],
+                    "->",
+                    ["val"],
+                    ["attrs", "noguard"],
+                    "__sb__",
+                    [
+                        "let",
+                        [["wp", "i64", ["val->i64", "pv"]], ["wo", "i64", ["val->i64", "offv"]]],
+                        [
+                            "if",
+                            ["and", ["==", ["and", ["or", "wp", "wo"], 7], 0], [">", "wp", 0]],
+                            [
+                                "let",
+                                [["sum", "i64", ["+", "wp", "wo"]]],
+                                [
+                                    "if",
+                                    ["and", [">", "sum", 0], ["if", [">=", "wo", 0], [">=", "sum", "wp"], ["<=", "sum", "wp"]]],
+                                    "__fast__"
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        "let*",
+                        [
+                            ["p", "i64", ["call", "rt_ffi_val_to_u64", "pv"]],
+                            ["off", "i64", ["call", "rt_ffi_val_to_i64", "offv"]],
+                            ["addr", "i64", ["call", "rt_ffi_ptr_add_raw", "p", "off"]]
+                        ],
+                        ["if", ["==", "addr", 0], "__nul__"],
+                        ["call", "rt_ffi_ptr_add_raw", "addr", "__sz__"],
+                        "__slow__"
+                    ]
+                ]
+            } else if kd == "ru" {
+                return [
+                    "routine",
+                    "__nm__",
+                    [["pv", "val"], ["offv", "val"]],
+                    "->",
+                    ["f64"],
+                    ["attrs", "noguard"],
+                    [
+                        "if",
+                        ["==", ["tc-load", "sandbox"], 2],
+                        ["progn", ["call-void", "rt_ffi_sb_cap_val"], ["ret", ["f", 0.0]]]
+                    ],
+                    [
+                        "let",
+                        [["wp", "i64", ["val->i64", "pv"]], ["wo", "i64", ["val->i64", "offv"]]],
+                        [
+                            "if",
+                            ["and", ["==", ["and", ["or", "wp", "wo"], 7], 0], [">", "wp", 0]],
+                            [
+                                "let",
+                                [["sum", "i64", ["+", "wp", "wo"]]],
+                                [
+                                    "if",
+                                    ["and", [">", "sum", 0], ["if", [">=", "wo", 0], [">=", "sum", "wp"], ["<=", "sum", "wp"]]],
+                                    "__fast__"
+                                ]
+                            ]
+                        ]
+                    ],
+                    [
+                        "let*",
+                        [
+                            ["p", "i64", ["call", "rt_ffi_val_to_u64", "pv"]],
+                            ["off", "i64", ["call", "rt_ffi_val_to_i64", "offv"]],
+                            ["addr", "i64", ["call", "rt_ffi_ptr_add_raw", "p", "off"]]
+                        ],
+                        [
+                            "if",
+                            ["==", "addr", 0],
+                            ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", ["f", 0.0]]]
+                        ],
+                        ["call", "rt_ffi_ptr_add_raw", "addr", "__sz__"],
+                        "__slow__"
+                    ]
+                ]
+            } else if kd == "wu" {
+                return [
+                    "routine",
+                    "__nm__",
+                    [["pv", "val"], ["offv", "val"], ["x", "f64"]],
                     "->",
                     ["val"],
                     ["attrs", "noguard"],
@@ -1704,15 +1789,18 @@ private func xaAirRtPalFfiWideScalars() -> Any? {
             ]
         ],
         [
-            "r",
-            "rt_ffi_read_f64",
+            "ru",
+            "rt_ffi_read_f64_u",
             8,
-            ["tailcall", "rt_f64_box", ["load", "f64", ["i64->ptr", ["sar", "sum", 3]], 0]],
-            [
-                "let",
-                [["x", "f64", ["load", "f64", ["i64->ptr", "addr"], 0]]],
-                ["tailcall", "rt_f64_box", "x"]
-            ]
+            ["ret", ["load", "f64", ["i64->ptr", ["sar", "sum", 3]], 0]],
+            ["ret", ["load", "f64", ["i64->ptr", "addr"], 0]]
+        ],
+        [
+            "wu",
+            "rt_ffi_write_f64_u",
+            8,
+            ["progn", ["store", "f64", ["i64->ptr", ["sar", "sum", 3]], 0, "x"], ["ret", [nil]]],
+            ["progn", ["store", "f64", ["i64->ptr", "addr"], 0, "x"], ["ret", [nil]]]
         ],
         [
             "w",
@@ -1933,7 +2021,27 @@ private func xaAirRtPalFfiWideScalars() -> Any? {
                 ["ret", [nil]]
             ]
         ]
-    ], nil)
+    ], [
+        [
+            "routine",
+            "rt_ffi_read_f64",
+            [["pv", "val"], ["offv", "val"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            ["tailcall", "rt_f64_box", ["call", "rt_ffi_read_f64_u", "pv", "offv"]]
+        ],
+        [
+            "routine",
+            "rt_ffi_err_int_ovf",
+            nil,
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_int_ovf"]],
+            ["ret", [nil]]
+        ]
+    ])
 }
 
 /// Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
@@ -6438,11 +6546,22 @@ private func xaAirRtPalFfiBeF32Routines() -> Any? {
     return xaAirRtPalFfiScalarList(
         [
             [
-                "r",
-                "rt_ffi_read_f32",
+                "ru",
+                "rt_ffi_read_f32_u",
                 4,
-                ["tailcall", "rt_f64_box", ["f32->f64", ["load", "f32", ["i64->ptr", ["sar", "sum", 3]], 0]]],
-                ["tailcall", "rt_f64_box", ["f32->f64", ["load", "f32", ["i64->ptr", "addr"], 0]]]
+                ["ret", ["f32->f64", ["load", "f32", ["i64->ptr", ["sar", "sum", 3]], 0]]],
+                ["ret", ["f32->f64", ["load", "f32", ["i64->ptr", "addr"], 0]]]
+            ],
+            [
+                "wu",
+                "rt_ffi_write_f32_u",
+                4,
+                [
+                    "progn",
+                    ["store", "f32", ["i64->ptr", ["sar", "sum", 3]], 0, ["f64->f32", "x"]],
+                    ["ret", [nil]]
+                ],
+                ["progn", ["store", "f32", ["i64->ptr", "addr"], 0, ["f64->f32", "x"]], ["ret", [nil]]]
             ],
             [
                 "w",
@@ -6612,7 +6731,17 @@ private func xaAirRtPalFfiBeF32Routines() -> Any? {
                 ]
             ]
         ],
-        nil
+        [
+            [
+                "routine",
+                "rt_ffi_read_f32",
+                [["pv", "val"], ["offv", "val"]],
+                "->",
+                ["val"],
+                ["attrs", "noguard"],
+                ["tailcall", "rt_f64_box", ["call", "rt_ffi_read_f32_u", "pv", "offv"]]
+            ]
+        ]
     )
 }
 

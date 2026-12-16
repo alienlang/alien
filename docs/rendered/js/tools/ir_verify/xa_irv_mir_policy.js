@@ -1007,7 +1007,7 @@ function xavAmirRtFfiAllowP(lbl) {
       }
       case 101n:
       {
-        return al_equal(lbl, "rt_ffi_ext_bytes_wrap");
+        return (al_equal(lbl, "rt_ffi_err_int_ovf") || al_equal(lbl, "rt_ffi_ext_bytes_wrap"));
       }
       case 102n:
       {
@@ -1083,40 +1083,46 @@ function xavAmirRtFfiAllowP(lbl) {
               (
                 al_equal(lbl, "rt_ffi_read_f32") ||
                 (
-                  al_equal(lbl, "rt_ffi_read_f64") ||
+                  al_equal(lbl, "rt_ffi_read_f32_u") ||
                   (
-                    al_equal(lbl, "rt_ffi_read_f64_vec") ||
+                    al_equal(lbl, "rt_ffi_read_f64") ||
                     (
-                      al_equal(lbl, "rt_ffi_read_f64_vec_into") ||
+                      al_equal(lbl, "rt_ffi_read_f64_u") ||
                       (
-                        al_equal(lbl, "rt_ffi_read_i32") ||
+                        al_equal(lbl, "rt_ffi_read_f64_vec") ||
                         (
-                          al_equal(lbl, "rt_ffi_read_i32_vec") ||
+                          al_equal(lbl, "rt_ffi_read_f64_vec_into") ||
                           (
-                            al_equal(lbl, "rt_ffi_read_i32_vec_into") ||
+                            al_equal(lbl, "rt_ffi_read_i32") ||
                             (
-                              al_equal(lbl, "rt_ffi_read_i64") ||
+                              al_equal(lbl, "rt_ffi_read_i32_vec") ||
                               (
-                                al_equal(lbl, "rt_ffi_read_i64_fx") ||
+                                al_equal(lbl, "rt_ffi_read_i32_vec_into") ||
                                 (
-                                  al_equal(lbl, "rt_ffi_read_i64_vec") ||
+                                  al_equal(lbl, "rt_ffi_read_i64") ||
                                   (
-                                    al_equal(lbl, "rt_ffi_read_leb128_to") ||
+                                    al_equal(lbl, "rt_ffi_read_i64_fx") ||
                                     (
-                                      al_equal(lbl, "rt_ffi_read_str") ||
+                                      al_equal(lbl, "rt_ffi_read_i64_vec") ||
                                       (
-                                        al_equal(lbl, "rt_ffi_read_u16") ||
+                                        al_equal(lbl, "rt_ffi_read_leb128_to") ||
                                         (
-                                          al_equal(lbl, "rt_ffi_read_u32") ||
+                                          al_equal(lbl, "rt_ffi_read_str") ||
                                           (
-                                            al_equal(lbl, "rt_ffi_read_u32_be") ||
+                                            al_equal(lbl, "rt_ffi_read_u16") ||
                                             (
-                                              al_equal(lbl, "rt_ffi_read_u64") ||
+                                              al_equal(lbl, "rt_ffi_read_u32") ||
                                               (
-                                                al_equal(lbl, "rt_ffi_read_u64_be") ||
+                                                al_equal(lbl, "rt_ffi_read_u32_be") ||
                                                 (
-                                                  al_equal(lbl, "rt_ffi_read_u8") ||
-                                                  (al_equal(lbl, "rt_ffi_read_zigzag_array") || al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                                  al_equal(lbl, "rt_ffi_read_u64") ||
+                                                  (
+                                                    al_equal(lbl, "rt_ffi_read_u64_be") ||
+                                                    (
+                                                      al_equal(lbl, "rt_ffi_read_u8") ||
+                                                      (al_equal(lbl, "rt_ffi_read_zigzag_array") || al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                                    )
+                                                  )
                                                 )
                                               )
                                             )
@@ -1194,32 +1200,38 @@ function xavAmirRtFfiAllowP(lbl) {
           (
             al_equal(lbl, "rt_ffi_write_f32") ||
             (
-              al_equal(lbl, "rt_ffi_write_f64") ||
+              al_equal(lbl, "rt_ffi_write_f32_u") ||
               (
-                al_equal(lbl, "rt_ffi_write_f64_vec") ||
+                al_equal(lbl, "rt_ffi_write_f64") ||
                 (
-                  al_equal(lbl, "rt_ffi_write_i32") ||
+                  al_equal(lbl, "rt_ffi_write_f64_u") ||
                   (
-                    al_equal(lbl, "rt_ffi_write_i32_vec") ||
+                    al_equal(lbl, "rt_ffi_write_f64_vec") ||
                     (
-                      al_equal(lbl, "rt_ffi_write_i64") ||
+                      al_equal(lbl, "rt_ffi_write_i32") ||
                       (
-                        al_equal(lbl, "rt_ffi_write_i64_dec") ||
+                        al_equal(lbl, "rt_ffi_write_i32_vec") ||
                         (
-                          al_equal(lbl, "rt_ffi_write_i64_vec") ||
+                          al_equal(lbl, "rt_ffi_write_i64") ||
                           (
-                            al_equal(lbl, "rt_ffi_write_leb128") ||
+                            al_equal(lbl, "rt_ffi_write_i64_dec") ||
                             (
-                              al_equal(lbl, "rt_ffi_write_u16") ||
+                              al_equal(lbl, "rt_ffi_write_i64_vec") ||
                               (
-                                al_equal(lbl, "rt_ffi_write_u32_be") ||
+                                al_equal(lbl, "rt_ffi_write_leb128") ||
                                 (
-                                  al_equal(lbl, "rt_ffi_write_u64_be") ||
+                                  al_equal(lbl, "rt_ffi_write_u16") ||
                                   (
-                                    al_equal(lbl, "rt_ffi_write_u8") ||
+                                    al_equal(lbl, "rt_ffi_write_u32_be") ||
                                     (
-                                      al_equal(lbl, "rt_ffi_write_zigzag") ||
-                                      (al_equal(lbl, "rt_ffi_write_zigzag_array") || al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                      al_equal(lbl, "rt_ffi_write_u64_be") ||
+                                      (
+                                        al_equal(lbl, "rt_ffi_write_u8") ||
+                                        (
+                                          al_equal(lbl, "rt_ffi_write_zigzag") ||
+                                          (al_equal(lbl, "rt_ffi_write_zigzag_array") || al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                        )
+                                      )
                                     )
                                   )
                                 )
@@ -2458,7 +2470,9 @@ function xavAmirRtArityFfi(nm) {
       }
       case 101n:
       {
-        if (al_equal(nm, "rt_ffi_ext_bytes_wrap")) {
+        if (al_equal(nm, "rt_ffi_err_int_ovf")) {
+          return 0n;
+        } else if (al_equal(nm, "rt_ffi_ext_bytes_wrap")) {
           return 1n;
         } else {
           return -1n;
@@ -2545,7 +2559,9 @@ function xavAmirRtArityFfi(nm) {
         if ((al_equal(nm, "rt_ffi_read_bytes") ||
           al_equal(nm, "rt_ffi_read_cstr") ||
           al_equal(nm, "rt_ffi_read_f32") ||
+          al_equal(nm, "rt_ffi_read_f32_u") ||
           al_equal(nm, "rt_ffi_read_f64") ||
+          al_equal(nm, "rt_ffi_read_f64_u") ||
           al_equal(nm, "rt_ffi_read_f64_vec") ||
           al_equal(nm, "rt_ffi_read_i32") ||
           al_equal(nm, "rt_ffi_read_i32_vec") ||
@@ -2615,7 +2631,9 @@ function xavAmirRtArityFfi(nm) {
       }
       case 119n:
       {
-        if ((al_equal(nm, "rt_ffi_write_bytes") ||
+        if ((al_equal(nm, "rt_ffi_write_f32_u") || al_equal(nm, "rt_ffi_write_f64_u"))) {
+          return 2n;
+        } else if ((al_equal(nm, "rt_ffi_write_bytes") ||
           al_equal(nm, "rt_ffi_write_f32") ||
           al_equal(nm, "rt_ffi_write_f64") ||
           al_equal(nm, "rt_ffi_write_f64_vec") ||

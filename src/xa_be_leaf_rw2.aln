@@ -963,6 +963,61 @@
               (t ref))
         (cdr ks)))))
 
+;; Build hash set of `qs` and deduplicated set of blocks in `useb` across `qs` in O(Q + sum |useb[q]|).
+(def- xa-be-leaf-rw-f64-cl-prep (useb qs qset bset)
+  (if (null qs)
+    (cons qset bset)
+    (let ((bm (get useb (car qs))))
+      (xa-be-leaf-rw-f64-cl-prep useb (cdr qs) (put qset (car qs) t)
+        (xa-be-leaf-rw-f64-cl-add-blks (if (mapp bm) (map-keys bm) bm) bset)))))
+;; Insert block names `bs` into deduplicated hash set `bset`.
+(def- xa-be-leaf-rw-f64-cl-add-blks (bs bset)
+  (if (null bs) bset (xa-be-leaf-rw-f64-cl-add-blks (cdr bs) (if (has bset (car bs)) bset (put bset (car bs) t)))))
+;; True when operand `op` is a variable present in hash set `qset`.
+(def- xa-be-leaf-rw-f64-op-in-p (op qset)
+  (and (pairp op) (eq (car op) 'var) (has qset (nth 1 op))))
+;; True when any operand in `ops` is a variable present in `qset`.
+(def- xa-be-leaf-rw-f64-any-in-p (ops qset)
+  (cond ((null ops) nil) ((xa-be-leaf-rw-f64-op-in-p (car ops) qset) t) (t (xa-be-leaf-rw-f64-any-in-p (cdr ops) qset))))
+;; True when instruction `i` keeps no forbidden old-`val` read of any carrier in `qset` (admitting raw `f64` value
+;; operands of `l.store`/`l.storex` and `rt_ffi_write_f{32,64}_u`, never base pointers or `l.val.bits`/`h.refine`/`l.load`).
+(def- xa-be-leaf-rw-f64-inst-ok-p (i qset)
+  (let ((o (xa-be-leaf-rw-op i)) (as (xa-air-inst-args i)))
+    (cond
+      ((or (equal o "l.val.bits") (equal o "h.refine") (equal o "l.load") (equal o "l.loadx"))
+       (not (xa-be-leaf-rw-f64-any-in-p as qset)))
+      ((equal o "l.store")
+       (or (not (xa-be-leaf-rw-f64-any-in-p as qset))
+           (and (fx= (xa-list-len as) 4) (xa-be-leaf-op-ty-p (nth 0 as) "f64")
+                (not (xa-be-leaf-rw-f64-op-in-p (nth 1 as) qset)))))
+      ((equal o "l.storex")
+       (or (not (xa-be-leaf-rw-f64-any-in-p as qset))
+           (and (fx= (xa-list-len as) 6) (xa-be-leaf-op-ty-p (nth 0 as) "f64")
+                (not (xa-be-leaf-rw-f64-op-in-p (nth 1 as) qset))
+                (not (xa-be-leaf-rw-f64-op-in-p (nth 2 as) qset)))))
+      ((equal o "call.rt")
+       (or (not (xa-be-leaf-rw-f64-any-in-p as qset))
+           (let ((rs (xa-be-leaf-rw-rt-sym i)))
+             (and (or (equal rs "rt_ffi_write_f64_u") (equal rs "rt_ffi_write_f32_u"))
+                  (fx= (xa-list-len as) 4)
+                  (not (xa-be-leaf-rw-f64-op-in-p (nth 1 as) qset))
+                  (not (xa-be-leaf-rw-f64-op-in-p (nth 2 as) qset))))))
+      (t t))))
+;; Scan instructions `is` of one block once in O(|is|).
+(def- xa-be-leaf-rw-f64-is-ok-p (is qset)
+  (cond ((null is) t) ((not (xa-be-leaf-rw-f64-inst-ok-p (car is) qset)) nil) (t (xa-be-leaf-rw-f64-is-ok-p (cdr is) qset))))
+;; Scan each deduplicated block in `bs` once in O(sum_{b in bs} |insts(b)|).
+(def- xa-be-leaf-rw-f64-bs-ok-p (ref bs qset)
+  (cond ((null bs) t)
+        ((not (xa-be-leaf-rw-f64-is-ok-p (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car bs))) qset)) nil)
+        (t (xa-be-leaf-rw-f64-bs-ok-p ref (cdr bs) qset))))
+;; True when no retyped `raw-f64` carrier in `qs` keeps an old-`val` read, in O(Q + sum_{b in bset} |insts(b)|).
+(def xa-be-leaf-rw-f64-closure-empty-p (ref qs)
+  (if (null qs)
+    t
+    (let ((p (xa-be-leaf-rw-f64-cl-prep (get ref "useb") qs (map) (map))))
+      (xa-be-leaf-rw-f64-bs-ok-p ref (map-keys (cdr p)) (car p)))))
+
 ;; Joint `raw-f64` R11 batch over the pending `f64` parameters FP (or, with FP empty, a pure R5f transaction) together
 ;; with every fresh box and every value they promote: fold the provenance-true checks, remove the false-edge blocks
 ;; under (a), require the whole use closure to be admitted, then apply; all-or-nothing. The admission is recomputed on
@@ -986,7 +1041,7 @@
         (if (or (eq cl 'fail) (fx< (map-len adm1) (map-len adm)) (not (xa-be-leaf-rw-adm-sub-p adm adm1 (map-keys adm))))
           'fail
           (let ((r2 (xa-be-leaf-rw-f64-apply r1 adm1 trues1 (xa-be-leaf-rw-boxes-opt r1 inc-f64s) rule)))
-            (if (or (not (xa-be-leaf-rw-closure-empty-p r2 (xa-be-leaf-rw-f64-live r2 (map-keys adm1))))
+            (if (or (not (xa-be-leaf-rw-f64-closure-empty-p r2 (xa-be-leaf-rw-f64-live r2 (map-keys adm1))))
                     (not (xa-be-leaf-rw-boxes-gone-p r2 boxes)))
               'fail
               (xa-be-leaf-rw-dirty

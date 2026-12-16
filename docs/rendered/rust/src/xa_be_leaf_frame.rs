@@ -1056,7 +1056,7 @@ pub fn xa_be_x64_leaf_stk_p(ins: Val, mo: Val, win64_p: Val) -> Val {
 pub fn xa_be_x64_leaf_mir_mem_regs(ins: Val, op: Val, rmask: Val, win64_p: Val, mem_p: Val) -> Val {
     let ro_only = xa_be_leaf_mm_ro_only_p(mem_p);
     match op {
-        2 | 38 | 135 | 143 | 245 => {
+        2 | 38 | 135 | 143 | 245 | 261 => {
             if al_truthy(&(xa_be_x64_leaf_i32_p(nth(3, ins)))) {
                 xa_be_x64_leaf_rbits(ins, vec![1, 2], rmask, 0)
             } else {
@@ -1590,7 +1590,7 @@ pub fn xa_be_leaf_promo_step(ins: Val, isa: Val, scratch: Val) -> Val {
                             sym("keep")
                         }
                     }
-                    1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 77 | 78 | 80 | 120 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 266 => {
+                    1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 77 | 78 | 80 | 120 | 135 | 137 | 138 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 | 207 | 245 | 246 | 247 | 261 | 266 => {
                         if (nth(1, ins) == scratch) {
                             sym("kill")
                         } else {
@@ -2107,7 +2107,7 @@ pub fn xa_be_leaf_x64_mem_sz(op: Val) -> Val {
         143 | 144 | 245 | 246 => {
             2
         }
-        135 | 136 | 42 | 43 | 120 | 247 | 248 | 114 | 115 | 197 => {
+        135 | 136 | 42 | 43 | 120 | 247 | 248 | 114 | 115 | 197 | 261 => {
             4
         }
         2 | 3 | 142 | 44 | 45 | 187 | 188 | 95 | 96 | 196 => {
@@ -2207,7 +2207,7 @@ pub fn xa_be_leaf_prov_step_x64(ins: Val, pt: Val, ffi_p: Val, al_sz: Val, hi: V
         xa_be_leaf_prov_set(pt, nth(1, ins), xa_be_leaf_prov_comb(pt.get(nth(2, ins)), pt.get(nth(3, ins)), nth(5, ins), al_wrap((1 << (nth(4, ins) & 63)))))
     } else {
         match op {
-            2 | 38 | 135 | 143 | 245 | 95 | 114 => {
+            2 | 38 | 135 | 143 | 245 | 261 | 95 | 114 => {
                 if al_truthy(&(xa_be_leaf_prov_mem_ok_p(pt, pt.get(nth(2, ins)), nth(3, ins), xa_be_leaf_x64_mem_sz(op), None, ffi_p))) {
                     xa_be_leaf_prov_kill_ws(pt, xa_be_leaf_x64_gw(ins), None)
                 } else {

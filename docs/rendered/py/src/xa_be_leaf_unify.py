@@ -234,47 +234,56 @@ def xa_be_leaf_ub_defer_is_p(ref, is_, has_bigs):
                                         if al_equal(op, "l.alloc")
                                         else (
                                             True
-                                            if (al_equal(rs, "rt_b_u8_vec_make") or
-                                                al_equal(rs, "rt_b_i32_vec_make") or
-                                                al_equal(rs, "rt_b_i64_vec_make") or
-                                                al_equal(rs, "rt_b_f64_vec_make"))
-                                            else al_or(
-                                                xa_be_leaf_rw_r17_sym_p(rs),
-                                                lambda: (
-                                                    al_or(
-                                                        (
-                                                            (
-                                                                (
-                                                                    lambda bv:
-                                                                        (
-                                                                            numberp(bv) and
-                                                                            (al_bool((bv >= -9223372036854775808)) and al_bool((bv <= 18446744073709551615)))
-                                                                        )
-                                                                )(ref.get("bigs").get(str(nth(1, a0))))
-                                                                if al_eq(head(a0), sym("imm-data"))
-                                                                else None
-                                                            )
-                                                            if pairp(a0)
-                                                            else None
-                                                        ),
-                                                        lambda: (
-                                                            (
+                                            if al_equal(rs, "rt_b_u8_vec_make")
+                                            else (
+                                                True
+                                                if al_equal(rs, "rt_b_i32_vec_make")
+                                                else (
+                                                    True
+                                                    if al_equal(rs, "rt_b_i64_vec_make")
+                                                    else (
+                                                        True
+                                                        if al_equal(rs, "rt_b_f64_vec_make")
+                                                        else al_or(
+                                                            xa_be_leaf_rw_r17_sym_p(rs),
+                                                            lambda: (
                                                                 al_or(
-                                                                    xa_be_leaf_rw_r5u64a_big(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 1))),
-                                                                    lambda: xa_be_leaf_rw_r5u64a_big(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 2)))
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                lambda bv:
+                                                                                    (
+                                                                                        numberp(bv) and
+                                                                                        (al_bool((bv >= -9223372036854775808)) and al_bool((bv <= 18446744073709551615)))
+                                                                                    )
+                                                                            )(ref.get("bigs").get(str(nth(1, a0))))
+                                                                            if al_eq(head(a0), sym("imm-data"))
+                                                                            else None
+                                                                        )
+                                                                        if pairp(a0)
+                                                                        else None
+                                                                    ),
+                                                                    lambda: (
+                                                                        (
+                                                                            al_or(
+                                                                                xa_be_leaf_rw_r5u64a_big(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 1))),
+                                                                                lambda: xa_be_leaf_rw_r5u64a_big(ref, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 2)))
+                                                                            )
+                                                                            if al_num_eq(xa_list_len(xa_air_inst_args(i)), 3)
+                                                                            else None
+                                                                        )
+                                                                        if (al_equal(rs, "rt_div2") or
+                                                                            al_equal(rs, "rt_sub2") or
+                                                                            al_equal(rs, "rt_mul2") or
+                                                                            al_equal(rs, "rt_add2"))
+                                                                        else None
+                                                                    )
                                                                 )
-                                                                if al_num_eq(xa_list_len(xa_air_inst_args(i)), 3)
+                                                                if al_truthy(has_bigs)
                                                                 else None
                                                             )
-                                                            if (al_equal(rs, "rt_div2") or
-                                                                al_equal(rs, "rt_sub2") or
-                                                                al_equal(rs, "rt_mul2") or
-                                                                al_equal(rs, "rt_add2"))
-                                                            else None
                                                         )
                                                     )
-                                                    if al_truthy(has_bigs)
-                                                    else None
                                                 )
                                             )
                                         )
@@ -370,7 +379,7 @@ def xa_be_leaf_ub_is_rtsym_p(is_, syms):
         return xa_be_leaf_ub_is_rtsym_p(tail(is_), syms)
 
 def xa_be_leaf_ub_r3_cands(ref):
-    if (not al_truthy(xa_be_leaf_ub_has_rtsym_p(ref, ref.get("order"), ["rt_ffi_read_i64", "rt_ffi_read_u64_be"]))):
+    if (not al_truthy(xa_be_leaf_ub_has_rtsym_p(ref, ref.get("order"), ["rt_ffi_read_i64", "rt_ffi_read_u64_be", "rt_i64_to_val"]))):
         return None
     else:
         return xa_be_leaf_ub_r3_cands_acc(ref, ref.get("order"), xa_be_leaf_rw_pred_counts(ref), None)
@@ -774,7 +783,11 @@ def xa_be_leaf_ub_round(s, r):
     s6 = xa_be_leaf_ub_dce(s5, r, 128)
     s7 = xa_be_leaf_ub_try_dps(s6, r, xa_be_leaf_ub_dead_params(nth(0, s6), tail((nth(0, s6)).get("order")), None))
     s8 = (s7 if (al_truthy(has_sa) and al_truthy(nth(2, s7))) else xa_be_leaf_ub_bail_step(s7, r))
-    return s8
+    if ((al_num_eq(r, 1) or al_truthy(nth(2, s8))) and
+        pairp(xa_be_leaf_rw_pending_f64(nth(0, s8), (nth(0, s8)).get("params")))):
+        return xa_be_leaf_ub_try(s8, [r, sym("r11f")])
+    else:
+        return s8
 
 # Candidate jump blocks whose target has incoming pred-count == 1 (bottom-up over block order).
 def xa_be_leaf_ub_merge_cands(ref):

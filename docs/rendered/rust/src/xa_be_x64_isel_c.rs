@@ -469,7 +469,14 @@ pub fn xa_be_x64_lower_inst_op_lb(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st
             (al_eq(xa_air_v_op_tag(src_op), sym("imm-i")) || al_eq(xa_air_v_op_tag(src_op), sym("imm-f")))) {
             let a1 = xa_air_v_op_arg1(src_op);
             let bits = (if al_eq(xa_air_v_op_tag(src_op), sym("imm-f")) { xa_be_a64_imm_f_bits(a1) } else { a1 });
-            xa_be_x64_emit_f64_bits_xmm(bits, xa_be_x64_op_xmm_id(d0_xloc), st)
+            let dx = xa_be_x64_op_xmm_id(d0_xloc);
+            if ((!(bits == 0)) && mapp(data_map) && data_map.contains_key(sym("xa-leaf-clone-ctx"))) {
+                let __th_1 = st;
+                let __th_2 = xa_be_x64_emit(vec![4, 11, bits], __th_1);
+                xa_be_x64_emit(vec![79, dx, 11], __th_2)
+            } else {
+                xa_be_x64_emit_f64_bits_xmm(bits, dx, st)
+            }
         } else if ((dty == "f32") && al_eq(xa_air_v_op_tag(src_op), sym("imm-f"))) {
             let dx = xa_be_x64_op_xmm_id(d0_xloc);
             let tx = (if (dx >= 0) { dx } else { xa_be_x64_pick_xmm_temp(fr, None) });
@@ -2329,23 +2336,19 @@ pub fn xa_be_x64_bt_test_info(prev2: Val, prev1: Val, last_ins: Val, use_cnt_m: 
             let sn = xa_air_v_dst_name(head(p2d));
             let p1a = xa_air_inst_args(prev1);
             let p2a = xa_air_inst_args(prev2);
-            let mi = if (!(xa_be_x64_use_cnt(use_cnt_m, sn) == 1)) {
-                None
-            } else {
-                (if ((p2op == "l.shr") &&
-                    ((al_eq(xa_air_v_op_tag(nth(0, p1a)), sym("var")) &&
-                            (xa_air_v_op_arg1(nth(0, p1a)) == sn) &&
-                            (nth(1, p1a) == vec![sym("imm-i"), 1])) ||
-                        (al_eq(xa_air_v_op_tag(nth(1, p1a)), sym("var")) &&
-                            (xa_air_v_op_arg1(nth(1, p1a)) == sn) &&
-                            (nth(0, p1a) == vec![sym("imm-i"), 1])))) { cons(nth(0, p2a), nth(1, p2a)) } else { (if ((p2op == "l.shl") &&
-                    (nth(0, p2a) == vec![sym("imm-i"), 1]) &&
-                    al_eq(xa_air_v_op_tag(nth(0, p1a)), sym("var")) &&
-                    (xa_air_v_op_arg1(nth(0, p1a)) == sn)) { cons(nth(1, p1a), nth(1, p2a)) } else { (if ((p2op == "l.shl") &&
-                    (nth(0, p2a) == vec![sym("imm-i"), 1]) &&
-                    al_eq(xa_air_v_op_tag(nth(1, p1a)), sym("var")) &&
-                    (xa_air_v_op_arg1(nth(1, p1a)) == sn)) { cons(nth(0, p1a), nth(1, p2a)) } else { None }) }) })
-            };
+            let mi = (if (!(xa_be_x64_use_cnt(use_cnt_m, sn) == 1)) { None } else { (if ((p2op == "l.shr") &&
+                ((al_eq(xa_air_v_op_tag(nth(0, p1a)), sym("var")) &&
+                        (xa_air_v_op_arg1(nth(0, p1a)) == sn) &&
+                        (nth(1, p1a) == vec![sym("imm-i"), 1])) ||
+                    (al_eq(xa_air_v_op_tag(nth(1, p1a)), sym("var")) &&
+                        (xa_air_v_op_arg1(nth(1, p1a)) == sn) &&
+                        (nth(0, p1a) == vec![sym("imm-i"), 1])))) { cons(nth(0, p2a), nth(1, p2a)) } else { (if ((p2op == "l.shl") &&
+                (nth(0, p2a) == vec![sym("imm-i"), 1]) &&
+                al_eq(xa_air_v_op_tag(nth(0, p1a)), sym("var")) &&
+                (xa_air_v_op_arg1(nth(0, p1a)) == sn)) { cons(nth(1, p1a), nth(1, p2a)) } else { (if ((p2op == "l.shl") &&
+                (nth(0, p2a) == vec![sym("imm-i"), 1]) &&
+                al_eq(xa_air_v_op_tag(nth(1, p1a)), sym("var")) &&
+                (xa_air_v_op_arg1(nth(1, p1a)) == sn)) { cons(nth(0, p1a), nth(1, p2a)) } else { None }) }) }) });
             if (mi.is_none() || (!(al_eq(xa_air_v_op_tag(tail(mi)), sym("var"))))) {
                 None
             } else {

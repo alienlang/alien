@@ -1505,74 +1505,7 @@ func xaAirLEmitFfiScalar(rtName any, vnames any, st any) any {
 		)
 		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
 	} else if (alEqual(rtName, "rt_ffi_read_i64") || alEqual(rtName, "rt_ffi_read_i64_fx")) {
-		gr := xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
-		bo := xaAirLEmitFfiBaseOff(nth(1, gr), nth(2, gr), nth(3, gr))
-		raw := xaAirLEmit1(
-			"ffv",
-			"i64",
-			"l.loadx",
-			[]any{
-				[]any{alSym("imm-type"), "i64"},
-				[]any{alSym("var"), nth(0, bo)},
-				[]any{alSym("var"), nth(1, bo)},
-				[]any{alSym("imm-i"), 1},
-				[]any{alSym("imm-i"), 0},
-			},
-			nth(2, bo),
-		)
-		sh := xaAirLEmit1(
-			"ffh",
-			"i64",
-			"l.shl",
-			[]any{[]any{alSym("var"), alHead(raw)}, []any{alSym("imm-i"), 3}},
-			alTail(raw),
-		)
-		chk := xaAirLEmit1(
-			"ffk",
-			"i64",
-			"l.sar",
-			[]any{[]any{alSym("var"), alHead(sh)}, []any{alSym("imm-i"), 3}},
-			alTail(sh),
-		)
-		fits := xaAirLEmit1(
-			"ffq",
-			"b1",
-			"l.eq",
-			[]any{[]any{alSym("var"), alHead(chk)}, []any{alSym("var"), alHead(raw)}},
-			alTail(chk),
-		)
-		bok := xaAirLFreshBlk("ffok_", alTail(fits))
-		st1 := xaAirLCloseBlk(
-			xaAirMkTerm(
-				"br",
-				[]any{
-					[]any{alSym("var"), alHead(fits)},
-					[]any{alSym("blk-ref"), alHead(bok), nil},
-					[]any{alSym("blk-ref"), bCold, nil},
-				},
-				nil,
-				nil,
-			),
-			alTail(bok),
-		)
-		fwr := xaAirLEmit1Attrs(
-			"ffx",
-			"val",
-			"l.fix.word",
-			[]any{[]any{alSym("var"), alHead(sh)}},
-			[]any{[]any{"tag0", true}},
-			xaAirLOpenBlk(alHead(bok), nil, nil, st1),
-		)
-		stf := xaAirLCloseBlk(
-			xaAirMkTerm(
-				"jump",
-				[]any{[]any{alSym("blk-ref"), bJoin, []any{[]any{alSym("var"), alHead(fwr)}}}},
-				nil,
-				nil,
-			),
-			alTail(fwr),
-		)
-		return xaAirLEmitFfiColdJoin(rtName, vnames, bCold, bJoin, stf)
+		return xaAirLEmitFfiI64Read(rtName, wp, base, offv, vnames, bCold, bJoin, st0)
 	} else if alEqual(rtName, "rt_ffi_write_i64") {
 		gr := xaAirLEmitFfiAddrGuard(wp, base, offv, nil, bCold, st0)
 		vr := xaAirLEmitFfiValGuard(nth(2, vnames), nil, bCold, nth(3, gr))

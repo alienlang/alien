@@ -1,0 +1,188 @@
+;; regress: modes=o2,noa64
+;; Zero hot-loop allocation on inline ffi-read/write-{f32,f64} with generic +/*/< and cross-module !ffi _f64
+;; workers (100k vs 200k iterations allocate identical GC bytes), plus --lib / --lib-prefix Tier-2 xa_lf_fast_*
+;; leaf qualification across ffi-read-{f64,f32,i64,i64_fx,i32,u32}, ffi-write-{f64,f32,i64}, and add_from_ptr.
+
+(module ffim2
+  (export rf fin? step-body)
+  ;; Read one f32 element via raw-f64 dual-entry worker.
+  (def rf ((buf int) (i i64)) -> f64 !ffi
+    (ffi-read-f32 buf (fx* i 4)))
+  ;; Pure finiteness predicate whose parameter only feeds unboxed f64 builtins.
+  (def fin? ((x f64)) -> bool
+    (let ((d (f64- x x)))
+      (f64= d 0.0)))
+  ;; Cross-module !ffi f64 step with f64-fma, fin?, ffi-write-f32, and fresh fallback return.
+  (def step-body ((buf int) (out int) (base i64) (dt f64)) -> f64 !ffi
+    (let* ((px (rf buf base))
+           (py (rf buf (fx+ base 1)))
+           (vx (rf buf (fx+ base 2)))
+           (vy (rf buf (fx+ base 3)))
+           (npx (f64-fma vx dt px))
+           (npy (f64-fma vy dt py))
+           (ke (f64* 0.5 (f64+ (f64* vx vx) (f64* vy vy)))))
+      (if (and (fin? npx) (fin? npy) (fin? ke))
+        (progn
+          (ffi-write-f32 out (fx* base 4) npx)
+          (ffi-write-f32 out (fx* (fx+ base 1) 4) npy)
+          ke)
+        (f64 0)))))
+
+(import ffim2 :as fm)
+
+;; Hot loop using generic + - * < directly on ffi-read-f64 and ffi-read-f32 values.
+(def- generic-loop ((buf int) (out int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (let* ((a (ffi-read-f64 buf 0))
+           (b (ffi-read-f64 buf 8))
+           (c (ffi-read-f32 buf 16))
+           (d (ffi-read-f32 buf 20))
+           (tot (+ (* a b) (- c d)))
+           (v (if (< tot 0.0) (- 0.0 tot) tot)))
+      (ffi-write-f64 out 0 v)
+      (ffi-write-f32 out 8 v)
+      (generic-loop buf out (fx+ i 1) n (+ acc (* v 0.0001))))))
+
+;; Hot loop invoking cross-module !ffi _f64 workers.
+(def- xmod-loop ((buf int) (out int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (xmod-loop buf out (fx+ i 1) n (f64+ acc (fm/step-body buf out 0 0.01)))))
+
+;; Entry point invoked under --gc-stats for generic inline ffi-read/write-{f32,f64} allocation measurement.
+(def probe-generic ((n i64)) -> bool !ffi
+  (let* ((buf (ffi-alloc-buf 64))
+         (out (ffi-alloc-buf 64))
+         (_ (ffi-write-f64 buf 0 1.5))
+         (_ (ffi-write-f64 buf 8 2.25))
+         (_ (ffi-write-f32 buf 16 3.5))
+         (_ (ffi-write-f32 buf 20 1.25))
+         (res (generic-loop buf out 0 n 0.0)))
+    (ffi-free-buf buf 64)
+    (ffi-free-buf out 64)
+    (f64> res 0.0)))
+
+;; Entry point invoked under --gc-stats for cross-module !ffi _f64 worker allocation measurement.
+(def probe-xmod ((n i64)) -> bool !ffi
+  (let* ((buf (ffi-alloc-buf 64))
+         (out (ffi-alloc-buf 64))
+         (_ (ffi-write-f32 buf 0 1.0))
+         (_ (ffi-write-f32 buf 4 2.0))
+         (_ (ffi-write-f32 buf 8 3.0))
+         (_ (ffi-write-f32 buf 12 4.0))
+         (res (xmod-loop buf out 0 n 0.0)))
+    (ffi-free-buf buf 64)
+    (ffi-free-buf out 64)
+    (f64> res 0.0)))
+
+;; Parse non-negative decimal integer starting at index i of s.
+(def- parse-dec ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (if (and (fx>= c 48) (fx<= c 57))
+      (parse-dec s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))
+      acc)))
+
+;; Extract ALLOC_BYTES from --gc-stats stderr output, or -1 if absent.
+(def- parse-alloc ((s str)) -> i64
+  (let ((i (string-find s "ALLOC_BYTES=" 0)))
+    (if (fx< i 0) -1 (parse-dec s (fx+ i 12) 0))))
+
+;; Re-run this binary with args and return (rc stdout stderr).
+(def- run-self ((args (list str))) -> (list any) (!exec !io)
+  (sys-exec (cons (car (sys-argv)) args) ""))
+
+;; Source of the --lib C-ABI leaf qualification probe covering add_from_ptr vs add_from_scalar and all FFI ops.
+(def- leaf-probe-src () -> str
+  (cat "(def- pure-helper ((x i64) (y i64)) -> i64 (fx+ (fx* x 3) (fx+ y 1)))\n"
+       "(def add-scalar ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def add-helper ((a i64) (b i64)) -> i64 (pure-helper a b))\n"
+       "(def add-from-ptr-i64 ((p int) (b i64)) -> int !ffi (+ (ffi-read-i64 p 0) b))\n"
+       "(def add-from-ptr-i64-fx ((p int) (b i64)) -> i64 !ffi (fx+ (ffi-read-i64-fx p 0) b))\n"
+       "(def add-from-ptr-i32 ((p int) (b i64)) -> i64 !ffi (fx+ (ffi-read-i32 p 8) b))\n"
+       "(def add-from-ptr-u32 ((p int) (b i64)) -> i64 !ffi (fx+ (ffi-read-u32 p 8) b))\n"
+       "(def add-from-ptr-f64 ((p int) (b f64)) -> f64 !ffi (f64+ (ffi-read-f64 p 8) (f64+ b 1.0)))\n"
+       "(def add-from-ptr-f32 ((p int) (b f64)) -> f64 !ffi (f64+ (ffi-read-f32 p 4) b))\n"
+       "(def write-ptr-i64 ((p int) (v i64)) -> i64 !ffi (ffi-write-i64 p 8 v) 0)\n"
+       "(def write-ptr-f64 ((p int) (v f64)) -> i64 !ffi (ffi-write-f64 p 8 v) 0)\n"
+       "(def write-ptr-f32 ((p int) (v f64)) -> i64 !ffi (ffi-write-f32 p 4 v) 0)\n"
+       "(def q-arith ((a f64) (b f64)) -> f64 (f64/ (f64+ (f64* a b) (f64- a 1.5)) (f64+ b 2.5)))\n"
+       "(def q-cmp ((a f64) (b f64)) -> i64 (cond ((f64< a b) -1) ((f64> a b) 1) ((f64= a b) 0) (t 2)))\n"
+       "(def q-sqrt ((a f64)) -> f64 (f64sqrt (f64+ (f64* a a) 1.0)))\n"
+       "(def q-cvt ((n i64) (a f64)) -> f64 (f64+ (f64 n) a))\n"
+       "(def q-ptr-query ((p int) (n i64) (scale f64)) -> f64 !ffi\n"
+       "  (let* ((x (ffi-read-f64 p 0)) (y (ffi-read-f32 p 8)) (d (f64+ (f64* x scale) y)))\n"
+       "    (if (f64< d 0.0) (f64- 0.0 d) (f64sqrt (f64+ d (f64 n))))))\n"
+       "(def q-gen-arith ((a f64) (b f64)) -> f64\n"
+       "  (let ((s (+ (* a b) (- a 1.5)))) (if (< s 0.0) (- 0.0 s) (/ s (+ b 2.5)))))\n"
+       "(export-c \"c_add_scalar\" add-scalar ((a i32) (b i32)) -> i64)\n"
+       "(export-c \"c_add_helper\" add-helper ((a i32) (b i32)) -> i64)\n"
+       "(export-c \"c_add_ptr_i64\" add-from-ptr-i64 ((p c-ptr) (b i32)) -> i64)\n"
+       "(export-c \"c_add_ptr_i64_fx\" add-from-ptr-i64-fx ((p c-ptr) (b i32)) -> i64)\n"
+       "(export-c \"c_add_ptr_i32\" add-from-ptr-i32 ((p c-ptr) (b i32)) -> i64)\n"
+       "(export-c \"c_add_ptr_u32\" add-from-ptr-u32 ((p c-ptr) (b i32)) -> i64)\n"
+       "(export-c \"c_add_ptr_f64\" add-from-ptr-f64 ((p c-ptr) (b f64)) -> f64)\n"
+       "(export-c \"c_add_ptr_f32\" add-from-ptr-f32 ((p c-ptr) (b f64)) -> f64)\n"
+       "(export-c \"c_write_ptr_i64\" write-ptr-i64 ((p c-ptr) (v i32)) -> i64)\n"
+       "(export-c \"c_write_ptr_f64\" write-ptr-f64 ((p c-ptr) (v f64)) -> i64)\n"
+       "(export-c \"c_write_ptr_f32\" write-ptr-f32 ((p c-ptr) (v f64)) -> i64)\n"
+       "(export-c \"c_q_arith\" q-arith ((a f64) (b f64)) -> f64)\n"
+       "(export-c \"c_q_cmp\" q-cmp ((a f64) (b f64)) -> i64)\n"
+       "(export-c \"c_q_sqrt\" q-sqrt ((a f64)) -> f64)\n"
+       "(export-c \"c_q_cvt\" q-cvt ((n i32) (a f64)) -> f64)\n"
+       "(export-c \"c_q_ptr_query\" q-ptr-query ((p c-ptr) (n i32) (scale f64)) -> f64)\n"
+       "(export-c \"c_q_gen_arith\" q-gen-arith ((a f64) (b f64)) -> f64)\n"))
+
+;; True when every exact NUL-delimited symbol name in syms appears in ELF .strtab bytes.
+(def- has-all-syms? ((bytes str) (syms (list str))) -> bool
+  (cond
+    ((null syms) t)
+    ((fx< (string-find bytes (cat (bytes-byte 0) (car syms) (bytes-byte 0)) 0) 0) nil)
+    (t (has-all-syms? bytes (cdr syms)))))
+
+;; Compile the --lib probe (plain and with --lib-prefix) under --verify-ir and verify all 11 xa_lf_fast_* symbols.
+(def- test-leaf-qualify () -> bool (!exec !fs-ro !fs-rw !try)
+  (let* ((alien (if (sys-stat "build/alien") "build/alien" "../build/alien"))
+         (r (sys-exec (list "mktemp" "-d" "-t" "ffi-leaf-qual.XXXXXXXX") "")))
+    (if (not (fx= (car r) 0))
+      nil
+      (let* ((tmp (nth 1 r))
+             (dir (sub tmp 0 (fx- (len tmp) 1)))
+             (src (cat dir "/probe.aln"))
+             (o1 (cat dir "/p1.o"))
+             (o2 (cat dir "/p2.o"))
+             (syms '("xa_lf_fast_c_add_scalar" "xa_lf_fast_c_add_helper"
+                     "xa_lf_fast_c_add_ptr_i64" "xa_lf_fast_c_add_ptr_i64_fx"
+                     "xa_lf_fast_c_add_ptr_i32" "xa_lf_fast_c_add_ptr_u32"
+                     "xa_lf_fast_c_add_ptr_f64" "xa_lf_fast_c_add_ptr_f32"
+                     "xa_lf_fast_c_write_ptr_i64" "xa_lf_fast_c_write_ptr_f64" "xa_lf_fast_c_write_ptr_f32"
+                     "xa_lf_fast_c_q_arith" "xa_lf_fast_c_q_cmp" "xa_lf_fast_c_q_sqrt"
+                     "xa_lf_fast_c_q_cvt" "xa_lf_fast_c_q_ptr_query" "xa_lf_fast_c_q_gen_arith"))
+             (psym (cons "p271_alien_lib_init" syms))
+             (res (xa-try (lambda ()
+                            (write-file src (leaf-probe-src))
+                            (let* ((c1 (sys-exec (list alien "--file" src "--lib" "--out-obj" o1
+                                                       "--caps" "ffi" "--strict-types" "--strict-c-abi"
+                                                       "-O2" "--verify-ir") ""))
+                                   (c2 (sys-exec (list alien "--file" src "--lib" "--lib-prefix" "p271_"
+                                                       "--out-obj" o2 "--caps" "ffi" "--strict-types"
+                                                       "--strict-c-abi" "-O2" "--verify-ir") "")))
+                              (and (fx= (car c1) 0) (fx= (car c2) 0)
+                                   (has-all-syms? (mmap-file o1) syms)
+                                   (has-all-syms? (mmap-file o2) psym))))))
+             (clean (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (and (fx= (car clean) 0) (eq (at res 0) 'ok) (at res 1))))))
+
+;; Verify zero hot-loop GC allocation and 11/11 Tier-2 xa_lf_fast_* qualification.
+(def main () -> list (!exec !io !fs-ro !fs-rw !try)
+  (let* ((g1 (run-self (list "--gc-stats" "--call" "probe-generic" "--args" "(100000)")))
+         (g2 (run-self (list "--gc-stats" "--call" "probe-generic" "--args" "(200000)")))
+         (a1 (parse-alloc (nth 2 g1)))
+         (a2 (parse-alloc (nth 2 g2)))
+         (x1 (run-self (list "--gc-stats" "--call" "probe-xmod" "--args" "(100000)")))
+         (x2 (run-self (list "--gc-stats" "--call" "probe-xmod" "--args" "(200000)")))
+         (b1 (parse-alloc (nth 2 x1)))
+         (b2 (parse-alloc (nth 2 x2))))
+    (list (and (fx= (nth 0 g1) 0) (fx= (nth 0 g2) 0) (fx> a1 0) (fx= a1 a2))
+          (and (fx= (nth 0 x1) 0) (fx= (nth 0 x2) 0) (fx> b1 0) (fx= b1 b2))
+          (test-leaf-qualify))))

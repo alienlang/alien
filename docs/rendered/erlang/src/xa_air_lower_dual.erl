@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 242 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 245 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_l_cw_let_split/3, xa_air_l_cw_cond_default_p/3, xa_air_l_cwh_only_dm/3, xa_air_l_cw_fix_loop/6, xa_air_l_cwh_solve_fast/5, xa_air_l_rcc_filter_defs/3, xa_air_l_rcc_attach_direct/4, xa_air_l_dual_on_p/1, xa_air_w13b_mode_on_p/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_w13b_def_attrs/3, xa_air_w13b_n_nils/2, xa_air_l_dual_finish/7, xa_air_l_dual_wrapper/2, xa_air_l_dual_bind_names/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_binder_name/1, xa_air_l_dual_fp_cap/1, xa_air_l_cw_setq_map/3, xa_air_l_rcc_push_items/2, xa_air_l_rcc_push_last/2, xa_air_dual_b3_sinks/0, xa_air_dual_b3_sink_p/1, xa_air_dual_str_mem_p/2, xa_air_int_win64_p/1, xa_air_int_arg_layout/4, xa_air_int_arg_slot/2, xa_air_int_tier2_count/1, xa_air_int_tier2_bytes/1, xa_air_int_fp_arg_reg_p/2, xa_air_int_fp_ret_reg_p/2, xa_air_int_abi_attr/1, xa_air_int_call_raw_mv_p/1, xa_air_int_fn_raw_mv_p/1, xa_air_int_fn_v2_p/1, xa_air_int_call_layout/2, xa_air_int_param_types/2, xa_air_int_fn_conv/1, xa_air_int_fn_layout/2, xa_air_int_term_layout/4, xa_air_dual_abi_desc/4, xa_air_w13b_dsts_match_p/2, xa_air_w13b_scan_mod/3, xa_air_w13b_flat_ops_has_var_p/2, xa_air_w13b_ends_with_p/2, xa_air_w13b_verify_abi_mod/1, xa_air_w13b_vec_to_list/4, xa_air_w13b_promote_mod/2, xa_air_vsum_var/1, xa_air_vsum_imm/1, xa_air_opt_licm_facts_at_pre_p/8, xa_air_vsum_bind_map/3, xa_air_opt_licm_vsum_fn/1, xa_air_opt_loop_hoisted_len_p/5, xa_air_r2u_preds/5, xa_air_r2u_bfs/6, xa_air_r2u_add_exits/8, xa_air_r2u_check_body/9, xa_air_r2u_has_ext_p/2, xa_air_r2u_no_esc_bargs/2, xa_air_r2u_no_esc_ops/2, xa_air_r2u_no_esc/5, xa_air_r2u_part_preds/6, xa_air_r2u_match_iv/10, xa_air_r2u_rounds/2, xa_air_h2l_maybe_error_str_term/5]).
 
@@ -534,23 +534,24 @@ xa_air_l_rcc_attach_direct(Names, Pm, Rset, FnSigs) ->
             end
     end.
 
-%% True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
+%% True when dual entries may be built: not for an `.xao` unit (other units call its names directly),
 %% the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
+%% `--lib` and `--lib --lib-prefix` compile one closed unit with local `xfn_*` workers while preserving boxed wrappers.
 xa_air_l_dual_on_p(Cmod) ->
     Op = xa_cmod_xcmobjpfx(Cmod),
-    Lp = xa_cmod_lib_prefix(Cmod),
     (((Op =:= nil orelse Op =:= []) orelse (al_len(Op) =:= 0)) andalso
-        ((Lp =:= nil orelse Lp =:= []) orelse (al_len(Lp) =:= 0)) andalso
         al_null(xa_cmod_xcmprof(Cmod)) andalso
         (not al_truthy(xa_cmod_sandbox_p(Cmod))) andalso
         (not al_truthy(xa_cmod_contracts_p(Cmod)))).
 
-%% True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib`,
+%% True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib-prefix`,
 %% JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts` and sandboxed builds.
 xa_air_w13b_mode_on_p(Cmod) ->
+    Lp = xa_cmod_lib_prefix(Cmod),
     case al_truthy(xa_air_l_dual_on_p(Cmod)) of
         true ->
-            (al_null(xa_cmod_trace_fn(Cmod)) andalso
+            (((Lp =:= nil orelse Lp =:= []) orelse (al_len(Lp) =:= 0)) andalso
+                al_null(xa_cmod_trace_fn(Cmod)) andalso
                 (not al_truthy(xa_cmod_no_typecheck_p(Cmod))) andalso
                 (not al_truthy(xa_air_m4b_pre_jit_p(Cmod))));
         false -> nil
@@ -1255,10 +1256,92 @@ xa_air_l_dual_syms(Names, Acc) ->
 %% classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
 % local
 xa_air_l_dual_shared_set(Defs) ->
-    Dn = xa_air_l_dual_def_set(Defs, #{}),
+    Dn0 = xa_air_l_dual_def_set(Defs, #{}),
+    Dn = xa_air_l_dual_mark_safe_defs(Defs, Dn0, #{}, Dn0),
     Lk = xa_air_l_dual_leak_map(Defs, Dn, #{}),
     Cls = xa_air_l_dual_class_fix(Defs, Dn, Lk, #{}, al_wrap((al_wrap((2 * xa_list_len(Defs))) + 4))),
     xa_air_l_dual_filter(maps:keys(Cls), Cls, true, #{}).
+
+%% Collect parameter indices of `names` as a hash set (`idx -> t`) whose every occurrence in `body` is a direct unboxed
+%% `f64` builtin operand (`occ == safe`, zero escapes, zero tail returns), in a single O(|names| + |body|) pass.
+% local
+xa_air_l_dual_pure_f64_params(Names, Body, Dn0) ->
+    Tmap = xa_air_l_dual_name_set(Names, #{}),
+    case (al_len(Tmap) =:= 0) of
+        true -> nil;
+        false ->
+            Cs = xa_air_l_dual_count_all(Body, Tmap, Dn0, #{}, #{}, #{}, #{}),
+            M = xa_air_l_dual_pure_f64_pick(Names, al_car(Cs), al_cdr(Cs), 0, #{}),
+            case (al_len(M) > 0) of
+                true -> M;
+                false -> nil
+            end
+    end.
+
+%% Pick indices `i` of `names` with `occ[pn] > 0` and `occ[pn] == safe[pn]` into hash map `acc`.
+% local
+xa_air_l_dual_pure_f64_pick(Names, Occ, Safe, I, Acc) ->
+    case (not (is_list(Names) andalso Names =/= [])) of
+        true -> Acc;
+        false ->
+            Pn = al_car(Names),
+            O = case is_list(Pn) of
+                true -> xa_air_l_dual_cnt_get(Occ, Pn);
+                false -> 0
+            end,
+            S = case is_list(Pn) of
+                true -> xa_air_l_dual_cnt_get(Safe, Pn);
+                false -> 0
+            end,
+            xa_air_l_dual_pure_f64_pick(
+                al_cdr(Names),
+                Occ,
+                Safe,
+                al_wrap((I + 1)),
+                case ((O > 0) andalso (O =:= S)) of
+                    true -> al_put(Acc, I, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Enrich `dn` (`name -> t`) with `name -> safe-param-index-map` for unique pure/`!ffi` non-shadowed definitions that
+%% consume those parameters strictly via direct unboxed `f64` builtins (so calls like `(fin? x)` never escape `x`).
+% local
+xa_air_l_dual_mark_safe_defs(Defs, Dn0, Seen, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> Acc;
+        false ->
+            D = al_car(Defs),
+            Nm = al_nth(0, D),
+            case (not is_list(Nm)) of
+                true -> xa_air_l_dual_mark_safe_defs(al_cdr(Defs), Dn0, Seen, Acc);
+                false -> case al_truthy(xa_sb_has_p(Nm, Seen)) of
+                    true -> xa_air_l_dual_mark_safe_defs(al_cdr(Defs), Dn0, Seen, xa_sb_put(Nm, true, Acc));
+                    false -> case (((al_nth(3, D) =:= 0) orelse (al_nth(3, D) =:= xa_air_cap_bit("ffi"))) andalso
+                        (not al_truthy(xa_air_l_dual_shadow_p(D)))) of
+                        true -> Ps = xa_air_l_dual_pure_f64_params(
+                            al_nth(9, D),
+                            case al_pairp(al_nth(4, D)) of
+                                true -> al_nth(4, D);
+                                false -> nil
+                            end,
+                            Dn0
+                        ),
+                        xa_air_l_dual_mark_safe_defs(
+                            al_cdr(Defs),
+                            Dn0,
+                            xa_sb_put(Nm, true, Seen),
+                            case is_map(Ps) of
+                                true -> xa_sb_put(Nm, Ps, Acc);
+                                false -> Acc
+                            end
+                        );
+                        false -> xa_air_l_dual_mark_safe_defs(al_cdr(Defs), Dn0, xa_sb_put(Nm, true, Seen), Acc)
+                    end
+                end
+            end
+    end.
 
 %% The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
 %% every definition whose name occurs in their bodies.
@@ -1381,7 +1464,8 @@ xa_air_l_dual_class_round(Defs, Dn, Lk, Cls, Changed) ->
             end,
             New = case ((not is_list(Nm)) orelse (Old =:= all)) of
                 true -> Old;
-                false -> case ((not (al_nth(3, D) =:= 0)) orelse al_truthy(xa_air_l_dual_shadow_p(D))) of
+                false -> case ((not ((al_nth(3, D) =:= 0) orelse (al_nth(3, D) =:= xa_air_cap_bit("ffi")))) orelse
+                    al_truthy(xa_air_l_dual_shadow_p(D))) of
                     true -> all;
                     false -> xa_air_l_dual_unleaked(
                         xa_air_l_dual_class_p(xa_air_l_dual_tail_items(D), Dn, Cls, Old),
@@ -1454,30 +1538,49 @@ xa_air_l_dual_leak_map(Defs, Dn, Acc) ->
             )
     end.
 
-%% Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`.
+%% Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`,
+%% computing `occ`, `safe`, `tailc`, and `tailargs` for all parameters in O(|names| + |body|).
 % local
 xa_air_l_dual_leaky(Names, Body, Dn, I, Acc) ->
+    Tmap = xa_air_l_dual_name_set(Names, #{}),
+    case (al_len(Tmap) =:= 0) of
+        true -> Acc;
+        false ->
+            Rb = xa_air_l_dual_collect_binders(Body, #{}),
+            Cs = xa_air_l_dual_count_all(Body, Tmap, Dn, Tmap, Rb, #{}, #{}),
+            Tl = xa_air_l_dual_push_last(Body, nil),
+            Tc = xa_air_l_dual_count_tailc(Tl, Tmap, #{}),
+            Ta = xa_air_l_dual_count_tailargs(Tl, Tmap, Dn, #{}),
+            xa_air_l_dual_leaky_pick(Names, al_car(Cs), al_cdr(Cs), Tc, Ta, I, Acc)
+    end.
+
+%% Collect indices from `i` where `occ[nm] != safe[nm] + tailc[nm] + tailargs[nm]`.
+% local
+xa_air_l_dual_leaky_pick(Names, Occ, Safe, Tc, Ta, I, Acc) ->
     case (not (is_list(Names) andalso Names =/= [])) of
         true -> Acc;
         false ->
-            xa_air_l_dual_leaky(
+            Nm = al_car(Names),
+            Leak = (is_list(Nm) andalso
+                (not (xa_air_l_dual_cnt_get(Occ, Nm) =:= al_wrap((xa_air_l_dual_cnt_get(Safe, Nm) + al_wrap((xa_air_l_dual_cnt_get(Tc, Nm) + xa_air_l_dual_cnt_get(Ta, Nm)))))))),
+            xa_air_l_dual_leaky_pick(
                 al_cdr(Names),
-                Body,
-                Dn,
+                Occ,
+                Safe,
+                Tc,
+                Ta,
                 al_wrap((I + 1)),
-                case (is_list(al_car(Names)) andalso
-                    (not (xa_air_l_dual_occ(Body, al_car(Names), 0) =:= al_wrap((xa_air_l_dual_safe(Body, al_car(Names), Dn, 0) + al_wrap((xa_air_l_dual_tailc(xa_air_l_dual_push_last(Body, nil), al_car(Names), 0) + xa_air_l_dual_tailargs(xa_air_l_dual_push_last(Body, nil), al_car(Names), Dn, 0)))))))) of
+                case al_truthy(Leak) of
                     true -> al_cons(I, Acc);
                     false -> Acc
                 end
             )
     end.
 
-%% Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
-%% that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
-%% the argument back only as its callee's class says.
+%% Single-pass O(|tail|) counter for arguments in `targets` of calls to definitions of `dn` in the tail positions of
+%% worklist `stk` that end the function (not a `cond` test or an `and`/`or` operand before the last), onto map `acc`.
 % local
-xa_air_l_dual_tailargs(Stk, N, Dn, Acc) ->
+xa_air_l_dual_count_tailargs(Stk, Targets, Dn, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
         false ->
@@ -1492,9 +1595,9 @@ xa_air_l_dual_tailargs(Stk, N, Dn, Acc) ->
                 false -> nil
             end,
             case (not (is_list(E) andalso E =/= [])) of
-                true -> xa_air_l_dual_tailargs(Rem, N, Dn, Acc);
+                true -> xa_air_l_dual_count_tailargs(Rem, Targets, Dn, Acc);
                 false -> case (H =:= "if") of
-                    true -> xa_air_l_dual_tailargs(
+                    true -> xa_air_l_dual_count_tailargs(
                         xa_air_l_rcc_push_all(
                             case (is_list(Args) andalso Args =/= []) of
                                 true -> al_cdr(Args);
@@ -1502,14 +1605,14 @@ xa_air_l_dual_tailargs(Stk, N, Dn, Acc) ->
                             end,
                             Rem
                         ),
-                        N,
+                        Targets,
                         Dn,
                         Acc
                     );
                     false -> case (H =:= "cond") of
-                        true -> xa_air_l_dual_tailargs(xa_air_l_dual_body_lasts(Args, Rem), N, Dn, Acc);
+                        true -> xa_air_l_dual_count_tailargs(xa_air_l_dual_body_lasts(Args, Rem), Targets, Dn, Acc);
                         false -> case (H =:= "case") of
-                            true -> xa_air_l_dual_tailargs(
+                            true -> xa_air_l_dual_count_tailargs(
                                 xa_air_l_dual_body_lasts(
                                     case (is_list(Args) andalso Args =/= []) of
                                         true -> al_cdr(Args);
@@ -1517,14 +1620,14 @@ xa_air_l_dual_tailargs(Stk, N, Dn, Acc) ->
                                     end,
                                     Rem
                                 ),
-                                N,
+                                Targets,
                                 Dn,
                                 Acc
                             );
                             false -> case ((H =:= "progn") orelse (H =:= "and") orelse (H =:= "or")) of
-                                true -> xa_air_l_dual_tailargs(xa_air_l_dual_push_last(Args, Rem), N, Dn, Acc);
+                                true -> xa_air_l_dual_count_tailargs(xa_air_l_dual_push_last(Args, Rem), Targets, Dn, Acc);
                                 false -> case ((H =:= "when") orelse (H =:= "unless") orelse (H =:= "let") orelse (H =:= "let*")) of
-                                    true -> xa_air_l_dual_tailargs(
+                                    true -> xa_air_l_dual_count_tailargs(
                                         xa_air_l_dual_push_last(
                                             case (is_list(Args) andalso Args =/= []) of
                                                 true -> al_cdr(Args);
@@ -1532,12 +1635,12 @@ xa_air_l_dual_tailargs(Stk, N, Dn, Acc) ->
                                             end,
                                             Rem
                                         ),
-                                        N,
+                                        Targets,
                                         Dn,
                                         Acc
                                     );
                                     false -> case ((H =:= "mv-let") orelse (H =:= "bind")) of
-                                        true -> xa_air_l_dual_tailargs(
+                                        true -> xa_air_l_dual_count_tailargs(
                                             xa_air_l_dual_push_last(
                                                 case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                                     true -> al_cdr(al_cdr(Args));
@@ -1545,13 +1648,13 @@ xa_air_l_dual_tailargs(Stk, N, Dn, Acc) ->
                                                 end,
                                                 Rem
                                             ),
-                                            N,
+                                            Targets,
                                             Dn,
                                             Acc
                                         );
                                         false -> case al_truthy(xa_sb_has_p(H, Dn)) of
-                                            true -> xa_air_l_dual_tailargs(Rem, N, Dn, xa_air_l_dual_occ_args(Args, N, Acc));
-                                            false -> xa_air_l_dual_tailargs(Rem, N, Dn, Acc)
+                                            true -> xa_air_l_dual_count_tailargs(Rem, Targets, Dn, xa_air_l_dual_count_all_args(Args, Targets, Acc));
+                                            false -> xa_air_l_dual_count_tailargs(Rem, Targets, Dn, Acc)
                                         end
                                     end
                                 end
@@ -1745,6 +1848,8 @@ xa_air_l_dual_fresh_op_p(Bn) ->
             (Bn =:= "f64*") orelse
             (Bn =:= "f64/") orelse
             (Bn =:= "f64sqrt") orelse
+            (Bn =:= "f64-fma") orelse
+            (Bn =:= "f32-fma") orelse
             (Bn =:= "f64-floor") orelse
             (Bn =:= "f64-ceil") orelse
             (Bn =:= "f64-trunc") orelse
@@ -1902,13 +2007,66 @@ xa_air_l_dual_let_binds(Bs, Body, Star, Bd0, Bd, Dn) ->
     case (not (is_list(Bs) andalso Bs =/= [])) of
         true -> Bd;
         false ->
-            B = al_car(Bs),
+            Tmap = xa_air_l_dual_let_tmap(Bs, #{}),
+            Rb = xa_air_l_dual_collect_binders(xa_append_fast(Bs, Body), Tmap),
+            Cs0 = xa_air_l_dual_count_all(Body, Tmap, Dn, Bd, Rb, #{}, #{}),
+            Tc0 = xa_air_l_dual_count_tailc(xa_air_l_dual_push_last(Body, nil), Tmap, #{}),
+            Clrs = xa_air_l_dual_let_clear_rev(lists:reverse(Bs), Tmap, Dn, Bd, Rb, al_car(Cs0), al_cdr(Cs0), Tc0, nil),
+            xa_air_l_dual_let_bind_apply(Bs, Clrs, Star, Bd0, Bd)
+    end.
+
+%% Hash set of binder names introduced by `let`/`let*` bindings `bs`.
+% local
+xa_air_l_dual_let_tmap(Bs, Acc) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> Acc;
+        false ->
+            N = xa_air_l_dual_binder_name(al_car(Bs)),
+            xa_air_l_dual_let_tmap(
+                al_cdr(Bs),
+                case is_list(N) of
+                    true -> xa_sb_put(N, true, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Walk reversed `let`/`let*` bindings right-to-left in one O(|bs| + |body|) pass, returning per-binder clear flags.
+% local
+xa_air_l_dual_let_clear_rev(Rbs, Tmap, Dn, Bd, Rb, Occ, Safe, Tc, Acc) ->
+    case (not (is_list(Rbs) andalso Rbs =/= [])) of
+        true -> Acc;
+        false ->
+            B = al_car(Rbs),
             N = xa_air_l_dual_binder_name(B),
-            V = case (is_list(N) andalso
+            Clr = (is_list(N) andalso
                 (is_list(B) andalso B =/= []) andalso
                 al_pairp(al_cdr(B)) andalso
                 al_null(al_cdr(al_cdr(B))) andalso
-                al_truthy(xa_air_l_dual_clear_p(N, xa_append_fast(al_cdr(Bs), Body), Body, Dn))) of
+                (xa_air_l_dual_cnt_get(Occ, N) =:= al_wrap((xa_air_l_dual_cnt_get(Safe, N) + xa_air_l_dual_cnt_get(Tc, N))))),
+            Cs1 = xa_air_l_dual_count_all([B], Tmap, Dn, Bd, Rb, Occ, Safe),
+            xa_air_l_dual_let_clear_rev(
+                al_cdr(Rbs),
+                Tmap,
+                Dn,
+                Bd,
+                Rb,
+                al_car(Cs1),
+                al_cdr(Cs1),
+                Tc,
+                al_cons(Clr, Acc)
+            )
+    end.
+
+%% Apply precomputed per-binder clear flags onto `bd` in original left-to-right binding order.
+% local
+xa_air_l_dual_let_bind_apply(Bs, Clrs, Star, Bd0, Bd) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> Bd;
+        false ->
+            B = al_car(Bs),
+            N = xa_air_l_dual_binder_name(B),
+            V = case al_truthy(al_car(Clrs)) of
                 true ->
                     ['let' | al_cons(al_nth(1, B), case al_truthy(Star) of
     true -> Bd;
@@ -1916,20 +2074,19 @@ xa_air_l_dual_let_binds(Bs, Body, Star, Bd0, Bd, Dn) ->
 end)];
                 false -> true
             end,
-            xa_air_l_dual_let_binds(
+            xa_air_l_dual_let_bind_apply(
                 al_cdr(Bs),
-                Body,
+                al_cdr(Clrs),
                 Star,
                 Bd0,
                 case is_list(N) of
                     true -> xa_sb_put(N, V, Bd);
                     false -> Bd
-                end,
-                Dn
+                end
             )
     end.
 
-%% Name a binder (`name`, `(name init)` or `((name type) init)`) introduces, or nil.
+%% Name a binder (`name`, `(name init)` or `((name type) init)` ) introduces, or nil.
 xa_air_l_dual_binder_name(B) ->
     case is_list(B) of
         true -> B;
@@ -1942,75 +2099,76 @@ xa_air_l_dual_binder_name(B) ->
         end
     end.
 
-%% True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
-%% tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
-%% other use, a rebinding included, counts against it.
+%% Single-pass O(|stk|) counter for all symbol names in `targets`, returning `(occ-map . safe-map)` where `safe-map`
+%% counts direct unboxed `f64` builtin operands and non-escaping `dn` helper arguments (using O(1) shadow/rebind maps).
 % local
-xa_air_l_dual_clear_p(N, Scope, Body, Dn) ->
-    (xa_air_l_dual_occ(Scope, N, 0) =:= al_wrap((xa_air_l_dual_safe(Scope, N, Dn, 0) + xa_air_l_dual_tailc(xa_air_l_dual_push_last(Body, nil), N, 0)))).
-
-%% Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`.
-% local
-xa_air_l_dual_occ(Stk, N, Acc) ->
+xa_air_l_dual_count_all(Stk, Targets, Dn, Bd, Rb, Occ, Safe) ->
     case (Stk =:= nil orelse Stk =:= []) of
-        true -> Acc;
-        false -> case al_pairp(al_car(Stk)) of
-            true -> xa_air_l_dual_occ(xa_air_l_rcc_push_all(al_car(Stk), al_cdr(Stk)), N, Acc);
-            false -> case al_truthy(xa_air_l_dual_sym_is_p(al_car(Stk), N)) of
-                true -> xa_air_l_dual_occ(al_cdr(Stk), N, al_wrap((Acc + 1)));
-                false -> xa_air_l_dual_occ(al_cdr(Stk), N, Acc)
-            end
-        end
-    end.
-
-%% Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
-%% unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
-% local
-xa_air_l_dual_safe(Stk, N, Dn, Acc) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> Acc;
+        true -> al_cons(Occ, Safe);
         false -> case (not al_pairp(al_car(Stk))) of
-            true -> xa_air_l_dual_safe(al_cdr(Stk), N, Dn, Acc);
+            true -> S = al_car(Stk),
+            Nm = case (is_atom(S) andalso (not (S =:= nil orelse S =:= []))) of
+                true -> al_str(S);
+                false -> nil
+            end,
+            xa_air_l_dual_count_all(
+                al_cdr(Stk),
+                Targets,
+                Dn,
+                Bd,
+                Rb,
+                case (is_list(Nm) andalso al_truthy(xa_sb_has_p(Nm, Targets))) of
+                    true -> xa_air_l_dual_cnt_inc(Occ, Nm);
+                    false -> Occ
+                end,
+                Safe
+            );
             false -> E = al_car(Stk),
             Hd = case (is_atom(al_car(E)) andalso (not al_null(al_car(E)))) of
                 true -> al_str(al_car(E));
                 false -> nil
             end,
-            K = case (is_list(Hd) andalso
-                (not al_truthy(xa_sb_has_p(Hd, Dn))) andalso
-                (xa_air_l_rcc_f64_op_class(xa_bi_name(Hd), nil) > 0)) of
-                true -> xa_air_l_dual_occ_args(al_cdr(E), N, 0);
-                false -> 0
+            Dv = case is_list(Hd) of
+                true -> xa_sb_get_val(Hd, Dn);
+                false -> nil
             end,
-            xa_air_l_dual_safe(xa_air_l_rcc_push_all(E, al_cdr(Stk)), N, Dn, al_wrap((Acc + K)))
+            Bn = case (is_list(Hd) andalso (Dv =:= nil orelse Dv =:= [])) of
+                true -> xa_bi_name(Hd);
+                false -> nil
+            end,
+            Nsafe = case (is_map(Dv) andalso
+                (not al_truthy(xa_sb_has_p(Hd, Bd))) andalso
+                (not al_truthy(xa_sb_has_p(Hd, Rb)))) of
+                true -> xa_air_l_dual_count_safe_args(al_cdr(E), Targets, Dv, 0, Safe);
+                false -> case (Bn =:= nil orelse Bn =:= []) of
+                    true -> Safe;
+                    false -> case (xa_air_l_rcc_f64_op_class(Bn, nil) > 0) of
+                        true -> xa_air_l_dual_count_all_args(al_cdr(E), Targets, Safe);
+                        false -> case (((Bn =:= "ffi-write-f64") orelse
+                                (Bn =:= "ffi-write-f32") orelse
+                                (Bn =:= "f64-vec-set") orelse
+                                (Bn =:= "f32-vec-set")) andalso
+                            (xa_list_len(E) =:= 4) andalso
+                            is_atom(al_nth(3, E)) andalso
+                            (not al_null(al_nth(3, E)))) of
+                            true -> An = al_str(al_nth(3, E)),
+                            case al_truthy(xa_sb_has_p(An, Targets)) of
+                                true -> xa_air_l_dual_cnt_inc(Safe, An);
+                                false -> Safe
+                            end;
+                            false -> Safe
+                        end
+                    end
+                end
+            end,
+            xa_air_l_dual_count_all(xa_air_l_rcc_push_all(E, al_cdr(Stk)), Targets, Dn, Bd, Rb, Occ, Nsafe)
         end
     end.
 
-%% Elements of `xs` that are the symbol named `n`, onto `acc`.
+%% Single-pass O(|tail|) counter for tail results of worklist `stk` matching symbols in `targets`, onto map `acc`
+%% (exact tail positions of xa-air-l-dual-tails, including `cond`/`case` test-only clauses, `and`/`or` operands, and `->>`).
 % local
-xa_air_l_dual_occ_args(Xs, N, Acc) ->
-    case (not (is_list(Xs) andalso Xs =/= [])) of
-        true -> Acc;
-        false ->
-            xa_air_l_dual_occ_args(
-                al_cdr(Xs),
-                N,
-                case al_truthy(xa_air_l_dual_sym_is_p(al_car(Xs), N)) of
-                    true -> al_wrap((Acc + 1));
-                    false -> Acc
-                end
-            )
-    end.
-
-%% True when `x` is the symbol named `n`.
-% local
-xa_air_l_dual_sym_is_p(X, N) ->
-    (is_atom(X) andalso (not (X =:= nil orelse X =:= [])) andalso (al_str(X) =:= N)).
-
-%% Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
-%% xa-air-l-dual-tails).
-% local
-xa_air_l_dual_tailc(Stk, N, Acc) ->
+xa_air_l_dual_count_tailc(Stk, Targets, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
         false ->
@@ -2025,16 +2183,20 @@ xa_air_l_dual_tailc(Stk, N, Acc) ->
                 false -> nil
             end,
             case (not (is_list(E) andalso E =/= [])) of
-                true -> xa_air_l_dual_tailc(
+                true -> Nm = case (is_atom(E) andalso (not (E =:= nil orelse E =:= []))) of
+                    true -> al_str(E);
+                    false -> nil
+                end,
+                xa_air_l_dual_count_tailc(
                     Rem,
-                    N,
-                    case al_truthy(xa_air_l_dual_sym_is_p(E, N)) of
-                        true -> al_wrap((Acc + 1));
+                    Targets,
+                    case (is_list(Nm) andalso al_truthy(xa_sb_has_p(Nm, Targets))) of
+                        true -> xa_air_l_dual_cnt_inc(Acc, Nm);
                         false -> Acc
                     end
                 );
                 false -> case (H =:= "if") of
-                    true -> xa_air_l_dual_tailc(
+                    true -> xa_air_l_dual_count_tailc(
                         xa_air_l_rcc_push_all(
                             case (is_list(Args) andalso Args =/= []) of
                                 true -> al_cdr(Args);
@@ -2042,13 +2204,13 @@ xa_air_l_dual_tailc(Stk, N, Acc) ->
                             end,
                             Rem
                         ),
-                        N,
+                        Targets,
                         Acc
                     );
                     false -> case (H =:= "cond") of
-                        true -> xa_air_l_dual_tailc(xa_air_l_dual_clause_lasts(Args, Rem), N, Acc);
+                        true -> xa_air_l_dual_count_tailc(xa_air_l_dual_clause_lasts(Args, Rem), Targets, Acc);
                         false -> case (H =:= "case") of
-                            true -> xa_air_l_dual_tailc(
+                            true -> xa_air_l_dual_count_tailc(
                                 xa_air_l_dual_clause_lasts(
                                     case (is_list(Args) andalso Args =/= []) of
                                         true -> al_cdr(Args);
@@ -2056,13 +2218,13 @@ xa_air_l_dual_tailc(Stk, N, Acc) ->
                                     end,
                                     Rem
                                 ),
-                                N,
+                                Targets,
                                 Acc
                             );
                             false -> case (H =:= "progn") of
-                                true -> xa_air_l_dual_tailc(xa_air_l_dual_push_last(Args, Rem), N, Acc);
+                                true -> xa_air_l_dual_count_tailc(xa_air_l_dual_push_last(Args, Rem), Targets, Acc);
                                 false -> case ((H =:= "when") orelse (H =:= "unless") orelse (H =:= "let") orelse (H =:= "let*")) of
-                                    true -> xa_air_l_dual_tailc(
+                                    true -> xa_air_l_dual_count_tailc(
                                         xa_air_l_dual_push_last(
                                             case (is_list(Args) andalso Args =/= []) of
                                                 true -> al_cdr(Args);
@@ -2070,11 +2232,11 @@ xa_air_l_dual_tailc(Stk, N, Acc) ->
                                             end,
                                             Rem
                                         ),
-                                        N,
+                                        Targets,
                                         Acc
                                     );
                                     false -> case ((H =:= "mv-let") orelse (H =:= "bind")) of
-                                        true -> xa_air_l_dual_tailc(
+                                        true -> xa_air_l_dual_count_tailc(
                                             xa_air_l_dual_push_last(
                                                 case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                                     true -> al_cdr(al_cdr(Args));
@@ -2082,14 +2244,14 @@ xa_air_l_dual_tailc(Stk, N, Acc) ->
                                                 end,
                                                 Rem
                                             ),
-                                            N,
+                                            Targets,
                                             Acc
                                         );
                                         false -> case ((H =:= "and") orelse (H =:= "or")) of
-                                            true -> xa_air_l_dual_tailc(xa_air_l_rcc_push_all(Args, Rem), N, Acc);
+                                            true -> xa_air_l_dual_count_tailc(xa_air_l_rcc_push_all(Args, Rem), Targets, Acc);
                                             false -> case ((H =:= "->>") andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                                                true -> xa_air_l_dual_tailc(al_cons(al_car(Args), Rem), N, Acc);
-                                                false -> xa_air_l_dual_tailc(Rem, N, Acc)
+                                                true -> xa_air_l_dual_count_tailc(al_cons(al_car(Args), Rem), Targets, Acc);
+                                                false -> xa_air_l_dual_count_tailc(Rem, Targets, Acc)
                                             end
                                         end
                                     end

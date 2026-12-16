@@ -3526,7 +3526,15 @@ func xavAmirRawLoadP(ins []any, st XaiAmirSt, rcFrame bool, aux1 int64) bool {
 // Runtime helpers proven to always return a tagged 61-bit fixnum (low 3 bits == 0, never nil, pointer, or BigInt),
 // so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
 func xavRtFxRetP(tgt any) bool {
-	if (!(stringp(tgt) && (alLen(tgt) >= 8) && alTruthy(stringEqAt(tgt, 0, "rt_b_")))) {
+	if (!(stringp(tgt) && (alLen(tgt) >= 8))) {
+		return nil
+	} else if alTruthy(stringEqAt(tgt, 0, "rt_ffi_")) {
+		return (alEqual(tgt, "rt_ffi_read_i64_fx") ||
+			alEqual(tgt, "rt_ffi_read_u8") ||
+			alEqual(tgt, "rt_ffi_read_i32") ||
+			alEqual(tgt, "rt_ffi_read_u32") ||
+			alEqual(tgt, "rt_ffi_read_u32_be"))
+	} else if (!(alTruthy(stringEqAt(tgt, 0, "rt_b_")))) {
 		return nil
 	} else {
 		__xar_case_k := alAt(tgt, 5)

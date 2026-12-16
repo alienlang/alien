@@ -580,24 +580,32 @@ private fun xaAirOptHFactsCheckSource(xvar: Any?, kf: Any?, carcdrM: Any?, fm: A
     }
 }
 
-// Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
-private fun xaAirOptHFactsResult(singleDst: Any?, opstr: Any?, args: Any?, cintM: Any?, shr1M: Any?): Any? {
+// Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+// and fixnum add/sub when range evidence rules out overflow.
+private fun xaAirOptHFactsResult(singleDst: Any?, opstr: Any?, args: Any?, cintM: Any?, shr1M: Any?, fm: Any?): Any? {
     val pf0 = if (singleDst != null) xaAirOptHDefProvenFact(opstr, args) else null
-    if (pf0 == null &&
-        singleDst != null &&
-        (opstr == "h.add" || opstr == "h.sub") &&
-        pairp(args) &&
-        pairp(args.second)) {
-        val a0 = nth(0L, args)
-        val a1 = nth(1L, args)
-        if (((xaAirOptHOpSmallConstP(a0, cintM)) != null && (xaAirOptHOpShr1P(a1, shr1M)) != null) ||
-            ((xaAirOptHOpSmallConstP(a1, cintM)) != null && (xaAirOptHOpShr1P(a0, shr1M)) != null)) {
-            return "fix"
-        } else {
+    when {
+        (pf0 != null || !(singleDst != null) || !pairp(args) || !pairp(args.second)) -> {
+            return pf0
+        }
+        (xaAirH2lGenF64Lop(opstr) != null &&
+            (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0L, args), fm), "f64")) != null &&
+            (xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1L, args), fm), "f64")) != null) -> {
+            return listOf("kind", "f64")
+        }
+        (opstr == "h.add" || opstr == "h.sub") -> {
+            val a0 = nth(0L, args)
+            val a1 = nth(1L, args)
+            if (((xaAirOptHOpSmallConstP(a0, cintM)) != null && (xaAirOptHOpShr1P(a1, shr1M)) != null) ||
+                ((xaAirOptHOpSmallConstP(a1, cintM)) != null && (xaAirOptHOpShr1P(a0, shr1M)) != null)) {
+                return "fix"
+            } else {
+                return null
+            }
+        }
+        else -> {
             return null
         }
-    } else {
-        return pf0
     }
 }
 
@@ -881,7 +889,7 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
             }
             else -> {
                 val singleDst = (pairp(dsts) && dsts.second == null)
-                val pf = xaAirOptHFactsResult(singleDst, opstr, args, cintM, shr1M)
+                val pf = xaAirOptHFactsResult(singleDst, opstr, args, cintM, shr1M, fm)
                 val nfacts = if (pf == null) facts0 else xaAirOptFactsAdd(facts0, pf)
                 val er = xaAirOptHEnrichConsumer(opstr, args, attrs, fm)
                 val nattrs = if (er == null) attrs else er.first

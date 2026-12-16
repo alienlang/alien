@@ -799,7 +799,7 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
                 )
             )
         elif al_equal(__xar_case_k, 101):
-            return al_equal(lbl, "rt_ffi_ext_bytes_wrap")
+            return (al_equal(lbl, "rt_ffi_err_int_ovf") or al_equal(lbl, "rt_ffi_ext_bytes_wrap"))
         elif al_equal(__xar_case_k, 102):
             return (
                 al_equal(lbl, "rt_ffi_f64_dot_norm_ptr") or
@@ -861,40 +861,46 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
                         (
                             al_equal(lbl, "rt_ffi_read_f32") or
                             (
-                                al_equal(lbl, "rt_ffi_read_f64") or
+                                al_equal(lbl, "rt_ffi_read_f32_u") or
                                 (
-                                    al_equal(lbl, "rt_ffi_read_f64_vec") or
+                                    al_equal(lbl, "rt_ffi_read_f64") or
                                     (
-                                        al_equal(lbl, "rt_ffi_read_f64_vec_into") or
+                                        al_equal(lbl, "rt_ffi_read_f64_u") or
                                         (
-                                            al_equal(lbl, "rt_ffi_read_i32") or
+                                            al_equal(lbl, "rt_ffi_read_f64_vec") or
                                             (
-                                                al_equal(lbl, "rt_ffi_read_i32_vec") or
+                                                al_equal(lbl, "rt_ffi_read_f64_vec_into") or
                                                 (
-                                                    al_equal(lbl, "rt_ffi_read_i32_vec_into") or
+                                                    al_equal(lbl, "rt_ffi_read_i32") or
                                                     (
-                                                        al_equal(lbl, "rt_ffi_read_i64") or
+                                                        al_equal(lbl, "rt_ffi_read_i32_vec") or
                                                         (
-                                                            al_equal(lbl, "rt_ffi_read_i64_fx") or
+                                                            al_equal(lbl, "rt_ffi_read_i32_vec_into") or
                                                             (
-                                                                al_equal(lbl, "rt_ffi_read_i64_vec") or
+                                                                al_equal(lbl, "rt_ffi_read_i64") or
                                                                 (
-                                                                    al_equal(lbl, "rt_ffi_read_leb128_to") or
+                                                                    al_equal(lbl, "rt_ffi_read_i64_fx") or
                                                                     (
-                                                                        al_equal(lbl, "rt_ffi_read_str") or
+                                                                        al_equal(lbl, "rt_ffi_read_i64_vec") or
                                                                         (
-                                                                            al_equal(lbl, "rt_ffi_read_u16") or
+                                                                            al_equal(lbl, "rt_ffi_read_leb128_to") or
                                                                             (
-                                                                                al_equal(lbl, "rt_ffi_read_u32") or
+                                                                                al_equal(lbl, "rt_ffi_read_str") or
                                                                                 (
-                                                                                    al_equal(lbl, "rt_ffi_read_u32_be") or
+                                                                                    al_equal(lbl, "rt_ffi_read_u16") or
                                                                                     (
-                                                                                        al_equal(lbl, "rt_ffi_read_u64") or
+                                                                                        al_equal(lbl, "rt_ffi_read_u32") or
                                                                                         (
-                                                                                            al_equal(lbl, "rt_ffi_read_u64_be") or
+                                                                                            al_equal(lbl, "rt_ffi_read_u32_be") or
                                                                                             (
-                                                                                                al_equal(lbl, "rt_ffi_read_u8") or
-                                                                                                (al_equal(lbl, "rt_ffi_read_zigzag_array") or al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                                                                                al_equal(lbl, "rt_ffi_read_u64") or
+                                                                                                (
+                                                                                                    al_equal(lbl, "rt_ffi_read_u64_be") or
+                                                                                                    (
+                                                                                                        al_equal(lbl, "rt_ffi_read_u8") or
+                                                                                                        (al_equal(lbl, "rt_ffi_read_zigzag_array") or al_equal(lbl, "rt_ffi_read_zigzag_to"))
+                                                                                                    )
+                                                                                                )
                                                                                             )
                                                                                         )
                                                                                     )
@@ -964,32 +970,38 @@ def xav_amir_rt_ffi_allow_p(lbl: str) -> bool:
                 (
                     al_equal(lbl, "rt_ffi_write_f32") or
                     (
-                        al_equal(lbl, "rt_ffi_write_f64") or
+                        al_equal(lbl, "rt_ffi_write_f32_u") or
                         (
-                            al_equal(lbl, "rt_ffi_write_f64_vec") or
+                            al_equal(lbl, "rt_ffi_write_f64") or
                             (
-                                al_equal(lbl, "rt_ffi_write_i32") or
+                                al_equal(lbl, "rt_ffi_write_f64_u") or
                                 (
-                                    al_equal(lbl, "rt_ffi_write_i32_vec") or
+                                    al_equal(lbl, "rt_ffi_write_f64_vec") or
                                     (
-                                        al_equal(lbl, "rt_ffi_write_i64") or
+                                        al_equal(lbl, "rt_ffi_write_i32") or
                                         (
-                                            al_equal(lbl, "rt_ffi_write_i64_dec") or
+                                            al_equal(lbl, "rt_ffi_write_i32_vec") or
                                             (
-                                                al_equal(lbl, "rt_ffi_write_i64_vec") or
+                                                al_equal(lbl, "rt_ffi_write_i64") or
                                                 (
-                                                    al_equal(lbl, "rt_ffi_write_leb128") or
+                                                    al_equal(lbl, "rt_ffi_write_i64_dec") or
                                                     (
-                                                        al_equal(lbl, "rt_ffi_write_u16") or
+                                                        al_equal(lbl, "rt_ffi_write_i64_vec") or
                                                         (
-                                                            al_equal(lbl, "rt_ffi_write_u32_be") or
+                                                            al_equal(lbl, "rt_ffi_write_leb128") or
                                                             (
-                                                                al_equal(lbl, "rt_ffi_write_u64_be") or
+                                                                al_equal(lbl, "rt_ffi_write_u16") or
                                                                 (
-                                                                    al_equal(lbl, "rt_ffi_write_u8") or
+                                                                    al_equal(lbl, "rt_ffi_write_u32_be") or
                                                                     (
-                                                                        al_equal(lbl, "rt_ffi_write_zigzag") or
-                                                                        (al_equal(lbl, "rt_ffi_write_zigzag_array") or al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                                                        al_equal(lbl, "rt_ffi_write_u64_be") or
+                                                                        (
+                                                                            al_equal(lbl, "rt_ffi_write_u8") or
+                                                                            (
+                                                                                al_equal(lbl, "rt_ffi_write_zigzag") or
+                                                                                (al_equal(lbl, "rt_ffi_write_zigzag_array") or al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -2026,7 +2038,9 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
             else:
                 return -1
         elif al_equal(__xar_case_k, 101):
-            if al_equal(nm, "rt_ffi_ext_bytes_wrap"):
+            if al_equal(nm, "rt_ffi_err_int_ovf"):
+                return 0
+            elif al_equal(nm, "rt_ffi_ext_bytes_wrap"):
                 return 1
             else:
                 return -1
@@ -2089,7 +2103,9 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
             if (al_equal(nm, "rt_ffi_read_bytes") or
                 al_equal(nm, "rt_ffi_read_cstr") or
                 al_equal(nm, "rt_ffi_read_f32") or
+                al_equal(nm, "rt_ffi_read_f32_u") or
                 al_equal(nm, "rt_ffi_read_f64") or
+                al_equal(nm, "rt_ffi_read_f64_u") or
                 al_equal(nm, "rt_ffi_read_f64_vec") or
                 al_equal(nm, "rt_ffi_read_i32") or
                 al_equal(nm, "rt_ffi_read_i32_vec") or
@@ -2147,7 +2163,9 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
             else:
                 return -1
         elif al_equal(__xar_case_k, 119):
-            if (al_equal(nm, "rt_ffi_write_bytes") or
+            if (al_equal(nm, "rt_ffi_write_f32_u") or al_equal(nm, "rt_ffi_write_f64_u")):
+                return 2
+            elif (al_equal(nm, "rt_ffi_write_bytes") or
                 al_equal(nm, "rt_ffi_write_f32") or
                 al_equal(nm, "rt_ffi_write_f64") or
                 al_equal(nm, "rt_ffi_write_f64_vec") or

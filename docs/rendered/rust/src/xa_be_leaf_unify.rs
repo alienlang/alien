@@ -232,45 +232,54 @@ pub fn xa_be_leaf_ub_defer_is_p(ref_: Val, is: Val, has_bigs: Val) -> Val {
         if (op == "l.alloc") {
             true
         } else {
-            if ((rs == "rt_b_u8_vec_make") ||
-                    (rs == "rt_b_i32_vec_make") ||
-                    (rs == "rt_b_i64_vec_make") ||
-                    (rs == "rt_b_f64_vec_make")) {
+            if (rs == "rt_b_u8_vec_make") {
                 true
             } else {
-                al_or(
-                    xa_be_leaf_rw_r17_sym_p(rs),
-                    || if al_truthy(&(has_bigs)) {
-                        al_or(
-                            if pairp(a0) {
-                                if al_eq(head(a0), sym("imm-data")) {
-                                    {
-                                        let bv = ref_.get("bigs").get((nth(1, a0)).to_string());
-                                        (numberp(bv) && ((bv >= -9223372036854775808) && (bv <= 18446744073709551615i128)))
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            },
-                            || if ((rs == "rt_div2") || (rs == "rt_sub2") || (rs == "rt_mul2") || (rs == "rt_add2")) {
-                                if (xa_list_len(xa_air_inst_args(i)) == 3) {
+                if (rs == "rt_b_i32_vec_make") {
+                    true
+                } else {
+                    if (rs == "rt_b_i64_vec_make") {
+                        true
+                    } else {
+                        if (rs == "rt_b_f64_vec_make") {
+                            true
+                        } else {
+                            al_or(
+                                xa_be_leaf_rw_r17_sym_p(rs),
+                                || if al_truthy(&(has_bigs)) {
                                     al_or(
-                                        xa_be_leaf_rw_r5u64a_big(ref_, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 1))),
-                                        || xa_be_leaf_rw_r5u64a_big(ref_, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 2)))
+                                        if pairp(a0) {
+                                            if al_eq(head(a0), sym("imm-data")) {
+                                                {
+                                                    let bv = ref_.get("bigs").get((nth(1, a0)).to_string());
+                                                    (numberp(bv) && ((bv >= -9223372036854775808) && (bv <= 18446744073709551615i128)))
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        },
+                                        || if ((rs == "rt_div2") || (rs == "rt_sub2") || (rs == "rt_mul2") || (rs == "rt_add2")) {
+                                            if (xa_list_len(xa_air_inst_args(i)) == 3) {
+                                                al_or(
+                                                    xa_be_leaf_rw_r5u64a_big(ref_, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 1))),
+                                                    || xa_be_leaf_rw_r5u64a_big(ref_, xa_be_leaf_rw_vname(xa_be_leaf_rw_arg(i, 2)))
+                                                )
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
                                     )
                                 } else {
                                     None
                                 }
-                            } else {
-                                None
-                            }
-                        )
-                    } else {
-                        None
+                            )
+                        }
                     }
-                )
+                }
             }
         }
     })) {
@@ -376,7 +385,7 @@ pub fn xa_be_leaf_ub_is_rtsym_p(is: Val, syms: Val) -> Val {
 }
 
 pub fn xa_be_leaf_ub_r3_cands(ref_: Val) -> Val {
-    if (!(al_truthy(&(xa_be_leaf_ub_has_rtsym_p(ref_, ref_.get("order"), vec!["rt_ffi_read_i64", "rt_ffi_read_u64_be"]))))) {
+    if (!(al_truthy(&(xa_be_leaf_ub_has_rtsym_p(ref_, ref_.get("order"), vec!["rt_ffi_read_i64", "rt_ffi_read_u64_be", "rt_i64_to_val"]))))) {
         None
     } else {
         xa_be_leaf_ub_r3_cands_acc(ref_, ref_.get("order"), xa_be_leaf_rw_pred_counts(ref_), None)
@@ -852,7 +861,12 @@ pub fn xa_be_leaf_ub_round(s: Val, r: Val) -> Val {
     } else {
         xa_be_leaf_ub_bail_step(s7, r)
     };
-    s8
+    if (((r == 1) || al_truthy(&(nth(2, s8)))) &&
+        pairp(xa_be_leaf_rw_pending_f64(nth(0, s8), (nth(0, s8)).get("params")))) {
+        xa_be_leaf_ub_try(s8, vec![r, sym("r11f")])
+    } else {
+        s8
+    }
 }
 
 /// Candidate jump blocks whose target has incoming pred-count == 1 (bottom-up over block order).

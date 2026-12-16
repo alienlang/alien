@@ -2963,6 +2963,7 @@ xa_be_leaf_rw_r8e_blk_ok_p(Ref, B) ->
                                                     (Rs =:= "rt_prim_oob") orelse
                                                     (Rs =:= "rt_prim_oob_val") orelse
                                                     (Rs =:= "rt_ffi_trap_msg") orelse
+                                                    (Rs =:= "rt_ffi_err_int_ovf") orelse
                                                     (Rs =:= "rt_ffi_sb_cap_val") orelse
                                                     (Rs =:= "rt_ffi_sb_cap_i64") orelse
                                                     (Rs =:= "rt_w1d_err_not_num_val") orelse
@@ -3040,6 +3041,8 @@ xa_be_leaf_rw_scalar_ffi_fb_p(Rs) ->
             (Rs =:= "rt_ffi_read_u64_be") orelse
             (Rs =:= "rt_ffi_read_f32") orelse
             (Rs =:= "rt_ffi_read_f64") orelse
+            (Rs =:= "rt_ffi_read_f32_u") orelse
+            (Rs =:= "rt_ffi_read_f64_u") orelse
             (Rs =:= "rt_ffi_write_u8") orelse
             (Rs =:= "rt_ffi_write_u16") orelse
             (Rs =:= "rt_ffi_write_i32") orelse
@@ -3048,6 +3051,8 @@ xa_be_leaf_rw_scalar_ffi_fb_p(Rs) ->
             (Rs =:= "rt_ffi_write_u64_be") orelse
             (Rs =:= "rt_ffi_write_f32") orelse
             (Rs =:= "rt_ffi_write_f64") orelse
+            (Rs =:= "rt_ffi_write_f32_u") orelse
+            (Rs =:= "rt_ffi_write_f64_u") orelse
             (Rs =:= "rt_ffi_ptr_add"))).
 
 %% True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
@@ -3433,15 +3438,14 @@ xa_be_leaf_rw_r17_eis(P, Env, Ss, Acc) ->
                         end) andalso
                         (xa_list_len(Eas0) =:= 2)) of
                         true -> xa_append_fast(Eas0, [['imm-i', 1], ['imm-i', 0]]);
-                        false ->
-                            case (al_truthy(case So of
-                                    AlCase_5 when AlCase_5 =:= st8; AlCase_5 =:= st64 -> true;
-                                    _ -> nil
-                                end) andalso
-                                (xa_list_len(Eas0) =:= 3)) of
-                                true -> [al_nth(0, Eas0), al_nth(1, Eas0), ['imm-i', 1], ['imm-i', 0], al_nth(2, Eas0)];
-                                false -> Eas0
-                            end
+                        false -> case (al_truthy(case So of
+                                AlCase_5 when AlCase_5 =:= st8; AlCase_5 =:= st64 -> true;
+                                _ -> nil
+                            end) andalso
+                            (xa_list_len(Eas0) =:= 3)) of
+                            true -> [al_nth(0, Eas0), al_nth(1, Eas0), ['imm-i', 1], ['imm-i', 0], al_nth(2, Eas0)];
+                            false -> Eas0
+                        end
                     end,
                     As = case So of
                         AlCase_6 when AlCase_6 =:= z64; AlCase_6 =:= ld64; AlCase_6 =:= st64; AlCase_6 =:= st64m -> al_cons(['imm-type', "i64"], Eas);

@@ -388,46 +388,58 @@ func xaBeLeafUbDeferIsP(ref any, is any, hasBigs any) any {
 			alEqual(op, "l.alloc"),
 			func() any {
 				return alOr(
-					(alEqual(rs, "rt_b_u8_vec_make") ||
-						alEqual(rs, "rt_b_i32_vec_make") ||
-						alEqual(rs, "rt_b_i64_vec_make") ||
-						alEqual(rs, "rt_b_f64_vec_make")),
+					alEqual(rs, "rt_b_u8_vec_make"),
 					func() any {
 						return alOr(
-							xaBeLeafRwR17SymP(rs),
+							alEqual(rs, "rt_b_i32_vec_make"),
 							func() any {
-								return alAnd(
-									hasBigs,
+								return alOr(
+									alEqual(rs, "rt_b_i64_vec_make"),
 									func() any {
 										return alOr(
-											alAnd(
-												pairp(a0),
-												func() any {
-													return alAnd(
-														alEq(alHead(a0), alSym("imm-data")),
-														func() any {
-															return func() any {
-																bv := alGet(alGet(ref, "bigs"), alStr(nth(1, a0)))
-																return (numberp(bv) && (bv >= -9223372036854775808) && (bv <= alBigInt("18446744073709551615")))
-															}()
-														},
-													)
-												},
-											),
+											alEqual(rs, "rt_b_f64_vec_make"),
 											func() any {
-												return alAnd(
-													(alEqual(rs, "rt_div2") ||
-														alEqual(rs, "rt_sub2") ||
-														alEqual(rs, "rt_mul2") ||
-														alEqual(rs, "rt_add2")),
+												return alOr(
+													xaBeLeafRwR17SymP(rs),
 													func() any {
 														return alAnd(
-															(xaListLen(xaAirInstArgs(i)) == 3),
+															hasBigs,
 															func() any {
 																return alOr(
-																	xaBeLeafRwR5u64aBig(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 1))),
+																	alAnd(
+																		pairp(a0),
+																		func() any {
+																			return alAnd(
+																				alEq(alHead(a0), alSym("imm-data")),
+																				func() any {
+																					return func() any {
+																						bv := alGet(alGet(ref, "bigs"), alStr(nth(1, a0)))
+																						return (numberp(bv) && (bv >= -9223372036854775808) && (bv <= alBigInt("18446744073709551615")))
+																					}()
+																				},
+																			)
+																		},
+																	),
 																	func() any {
-																		return xaBeLeafRwR5u64aBig(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 2)))
+																		return alAnd(
+																			(alEqual(rs, "rt_div2") ||
+																				alEqual(rs, "rt_sub2") ||
+																				alEqual(rs, "rt_mul2") ||
+																				alEqual(rs, "rt_add2")),
+																			func() any {
+																				return alAnd(
+																					(xaListLen(xaAirInstArgs(i)) == 3),
+																					func() any {
+																						return alOr(
+																							xaBeLeafRwR5u64aBig(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 1))),
+																							func() any {
+																								return xaBeLeafRwR5u64aBig(ref, xaBeLeafRwVname(xaBeLeafRwArg(i, 2)))
+																							},
+																						)
+																					},
+																				)
+																			},
+																		)
 																	},
 																)
 															},
@@ -544,7 +556,11 @@ func xaBeLeafUbIsRtsymP(is any, syms any) any {
 }
 
 func xaBeLeafUbR3Cands(ref any) any {
-	if (!(alTruthy(xaBeLeafUbHasRtsymP(ref, alGet(ref, "order"), []any{"rt_ffi_read_i64", "rt_ffi_read_u64_be"})))) {
+	if (!(alTruthy(xaBeLeafUbHasRtsymP(
+		ref,
+		alGet(ref, "order"),
+		[]any{"rt_ffi_read_i64", "rt_ffi_read_u64_be", "rt_i64_to_val"},
+	)))) {
 		return nil
 	} else {
 		return xaBeLeafUbR3CandsAcc(ref, alGet(ref, "order"), xaBeLeafRwPredCounts(ref), nil)
@@ -1095,7 +1111,12 @@ func xaBeLeafUbRound(s any, r any) any {
 		xaBeLeafUbDeadParams(nth(0, s6), alTail(alGet(nth(0, s6), "order")), nil),
 	)
 	s8 := func() any { if (alTruthy(hasSa) && alTruthy(nth(2, s7))) { return s7 }; return xaBeLeafUbBailStep(s7, r) }()
-	return s8
+	if (((r == 1) || alTruthy(nth(2, s8))) &&
+		pairp(xaBeLeafRwPendingF64(nth(0, s8), alGet(nth(0, s8), "params")))) {
+		return xaBeLeafUbTry(s8, []any{r, alSym("r11f")})
+	} else {
+		return s8
+	}
 }
 
 // Candidate jump blocks whose target has incoming pred-count == 1 (bottom-up over block order).

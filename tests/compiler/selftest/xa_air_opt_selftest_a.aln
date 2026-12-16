@@ -1914,6 +1914,39 @@
          (fx= (map-len i-dr) 1) (has i-dr "a") (not (has i-dr "b")) (not (has i-dr "c"))
          (fx= (map-len i-both) 2) (has i-both "b") (has i-both "d") (not (has i-both "a")))))
 
+;; S271 regression: `sbpos` `int-v`/`bg-v` branch-arm deduction (`int && !fix => bg`), distinct-value edge-param
+;; propagation (`(jn x0)` from fixnum arm + `(jn x1)` from bigint arm => `y` in `int-v`), and negative control proving
+;; `nz-v` (`l.gt (l.val.bits x) 0`) NEVER taints `int-v`.
+(def- xa-air-opt-st-s271-sbpos-bg-fold-p ()
+  (let* ((src-pos (cat "(air-module s271_bg_pos (func f ((k b1) (x0 val) (x1 val)) -> (i64) (attrs (effects read trap)) "
+                       "(block entry ((k b1) (x0 val) (x1 val)) (br k a0 a1)) "
+                       "(block a0 () (= (b0 i64) (l.val.bits x0)) (= (t0 i64) (l.and b0 (i 7))) "
+                       "(= (c0 b1) (l.eq t0 (i 0))) (br c0 (jn x0) bad)) "
+                       "(block a1 () (= (b1 i64) (l.val.bits x1)) (= (t1 i64) (l.and b1 (i 7))) "
+                       "(= (c6 b1) (l.eq t1 (i 6))) (br c6 (jn x1) bad)) "
+                       "(block jn ((y val)) (= (yb i64) (l.val.bits y)) (= (yt i64) (l.and yb (i 7))) "
+                       "(= (d0 b1) (l.eq yt (i 0))) (br d0 ok notfix)) "
+                       "(block notfix () (= (d6 b1) (l.eq yt (i 6))) (br d6 ok6 bad)) "
+                       "(block ok () (ret (i 1))) (block ok6 () (ret (i 2))) (block bad () (ret (i 0)))))"))
+         (src-neg (cat "(air-module s271_bg_neg (func f ((x val)) -> (i64) (attrs (effects read trap)) "
+                       "(block entry ((x val)) (= (xb i64) (l.val.bits x)) (= (gt b1) (l.gt xb (i 0))) "
+                       "(br gt pos bad)) "
+                       "(block pos () (= (xt i64) (l.and xb (i 7))) (= (c0 b1) (l.eq xt (i 0))) "
+                       "(br c0 ok notfix)) "
+                       "(block notfix () (= (c6 b1) (l.eq xt (i 6))) (br c6 ok6 bad)) "
+                       "(block ok () (ret (i 1))) (block ok6 () (ret (i 2))) (block bad () (ret (i 0)))))"))
+         (p1 (xa-air-parse-str src-pos))
+         (r1 (if (xa-air-err-p p1) p1 (xa-air-opt-l-mod (cdr p1))))
+         (f1 (if (xa-air-err-p r1) nil (xa-air-opt-st-find-fn (cdr r1) "f")))
+         (p2 (xa-air-parse-str src-neg))
+         (r2 (if (xa-air-err-p p2) p2 (xa-air-opt-l-mod (cdr p2))))
+         (f2 (if (xa-air-err-p r2) nil (xa-air-opt-st-find-fn (cdr r2) "f"))))
+    (and f1 f2
+         (fx= (xa-air-opt-st-count-op f1 "l.eq") 3)
+         (fx= (xa-air-opt-st-count-op f2 "l.eq") 2)
+         (car (xa-air-verify-mod-opts (cdr r1) t))
+         (car (xa-air-verify-mod-opts (cdr r2) t)))))
+
 ;; Collect optimizer regressions for correctly classified runtime returns, FFI guards, and multi-value calls.
 (def- xa-air-opt-st-ffi-mv-checks ()
   (list (xa-air-opt-st-check (xa-air-opt-st-ffi-facts-p) "ffi-rt-facts")
@@ -1961,7 +1994,8 @@
         (xa-air-opt-st-check (xa-air-opt-st-w10b-swap-params-p) "w10b-swap-params-kept")
         (xa-air-opt-st-check (null (xa-air-wproof-selftest)) "w13c-wproof")
         (xa-air-opt-st-check (xa-word-loop-post-selftest) "word-loop-post-sound")
-        (xa-air-opt-st-check (xa-air-opt-st-s261-plog-eq-inter-p) "s261-plog-eq-inter")))
+        (xa-air-opt-st-check (xa-air-opt-st-s261-plog-eq-inter-p) "s261-plog-eq-inter")
+        (xa-air-opt-st-check (xa-air-opt-st-s271-sbpos-bg-fold-p) "s271-sbpos-bg-fold")))
 
 ;; Run the AIR-H, AIR-L, and H-to-L optimizer regressions and report the count or failed labels.
 (def xa-air-opt-selftest ()

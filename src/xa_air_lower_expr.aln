@@ -2906,3 +2906,76 @@
                      (fns (xa-air-l-fix-effects-opts fns0 nil))
                      (mattrs (list "target-independent")))
                 (xa-air-ok (xa-air-mk-mod mn data fns mattrs))))))))))
+
+;; Build hash set of all string names in `names` in O(|names|).
+(def xa-air-l-dual-name-set (names acc)
+  (if (not (pairp names))
+    acc
+    (xa-air-l-dual-name-set (cdr names) (if (stringp (car names)) (xa-sb-put (car names) t acc) acc))))
+
+;; Read integer counter for key `k` from map `m` (0 when absent).
+(def xa-air-l-dual-cnt-get (m k)
+  (let ((v (xa-sb-get-val k m))) (if (null v) 0 v)))
+
+;; Increment integer counter for key `k` in map `m` by 1.
+(def xa-air-l-dual-cnt-inc (m k)
+  (xa-sb-put k (fx+ (xa-air-l-dual-cnt-get m k) 1) m))
+
+;; Increment `safe` counters for arguments in `xs` (from index `i`) that are target symbols at indices in map `ps` (O(1) per arg).
+(def xa-air-l-dual-count-safe-args (xs targets ps i safe)
+  (if (not (pairp xs))
+    safe
+    (let* ((a (car xs))
+           (nm (if (and (symbolp a) (not (null a))) (symbol-to-string a) nil))
+           (ns (if (and (stringp nm) (xa-sb-has-p nm targets) (has ps i)) (xa-air-l-dual-cnt-inc safe nm) safe)))
+      (xa-air-l-dual-count-safe-args (cdr xs) targets ps (fx+ i 1) ns))))
+
+;; Increment `m` counters for every argument in `xs` that is a symbol in `targets`.
+(def xa-air-l-dual-count-all-args (xs targets m)
+  (if (not (pairp xs))
+    m
+    (let* ((a (car xs))
+           (nm (if (and (symbolp a) (not (null a))) (symbol-to-string a) nil)))
+      (xa-air-l-dual-count-all-args (cdr xs) targets
+        (if (and (stringp nm) (xa-sb-has-p nm targets)) (xa-air-l-dual-cnt-inc m nm) m)))))
+
+;; Collect pattern variable names from `match` clauses `cs` into `acc`.
+(def- xa-air-l-dual-match-binders (cs acc)
+  (if (not (pairp cs))
+    acc
+    (let ((c (car cs)))
+      (xa-air-l-dual-match-binders (cdr cs)
+        (if (pairp c) (xa-air-l-dual-pat-binders (list (car c)) acc) acc)))))
+
+;; Collect identifier symbols appearing in `match` pattern worklist `stk` into `acc`.
+(def- xa-air-l-dual-pat-binders (stk acc)
+  (cond
+    ((null stk) acc)
+    ((pairp (car stk))
+     (let ((p (car stk)))
+       (xa-air-l-dual-pat-binders
+         (if (and (symbolp (car p)) (equal (symbol-to-string (car p)) "quote"))
+           (cdr stk)
+           (xa-air-l-rcc-push-all (cdr p) (cdr stk)))
+         acc)))
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (let ((s (symbol-to-string (car stk))))
+       (xa-air-l-dual-pat-binders (cdr stk) (if (equal s "_") acc (xa-sb-put s t acc)))))
+    (t (xa-air-l-dual-pat-binders (cdr stk) acc))))
+
+;; Collect every name bound by `let`/`let*`/`mv-let`/`bind`/`lambda`/`match` anywhere in `stk` into `acc` in O(|stk|).
+(def xa-air-l-dual-collect-binders (stk acc)
+  (cond
+    ((null stk) acc)
+    ((not (pairp (car stk))) (xa-air-l-dual-collect-binders (cdr stk) acc))
+    (t
+     (let* ((e (car stk))
+            (h (if (and (symbolp (car e)) (not (null (car e)))) (symbol-to-string (car e)) ""))
+            (acc1 (cond
+                    ((and (or (equal h "let") (equal h "let*") (equal h "mv-let") (equal h "bind") (equal h "lambda"))
+                          (pairp (cdr e)))
+                     (xa-air-l-dual-bind-names (nth 1 e) acc))
+                    ((and (equal h "match") (pairp (cdr e)))
+                     (xa-air-l-dual-match-binders (cdr (cdr e)) acc))
+                    (t acc))))
+       (xa-air-l-dual-collect-binders (xa-air-l-rcc-push-all e (cdr stk)) acc1)))))

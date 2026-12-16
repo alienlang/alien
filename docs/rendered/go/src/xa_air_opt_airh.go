@@ -685,15 +685,18 @@ func xaAirOptHFactsCheckSource(xvar any, kf any, carcdrM any, fm any) any {
 	}
 }
 
-// Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
+// Infers an opcode's result fact, including `(kind f64)` on generic arithmetic over two proven `f64` operands
+// and fixnum add/sub when range evidence rules out overflow.
 // local
-func xaAirOptHFactsResult(singleDst any, opstr any, args any, cintM any, shr1M any) any {
+func xaAirOptHFactsResult(singleDst any, opstr any, args any, cintM any, shr1M any, fm any) any {
 	pf0 := func() any { if alTruthy(singleDst) { return xaAirOptHDefProvenFact(opstr, args) }; return nil }()
-	if ((pf0 == nil) &&
-		alTruthy(singleDst) &&
-		(alEqual(opstr, "h.add") || alEqual(opstr, "h.sub")) &&
-		pairp(args) &&
-		pairp(alTail(args))) {
+	if ((!(pf0 == nil)) || (!alTruthy(singleDst)) || (!pairp(args)) || (!pairp(alTail(args)))) {
+		return pf0
+	} else if ((!(xaAirH2lGenF64Lop(opstr) == nil)) &&
+		alTruthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(0, args), fm), "f64")) &&
+		alTruthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1, args), fm), "f64"))) {
+		return []any{"kind", "f64"}
+	} else if (alEqual(opstr, "h.add") || alEqual(opstr, "h.sub")) {
 		a0 := nth(0, args)
 		a1 := nth(1, args)
 		if ((alTruthy(xaAirOptHOpSmallConstP(a0, cintM)) && alTruthy(xaAirOptHOpShr1P(a1, shr1M))) ||
@@ -703,7 +706,7 @@ func xaAirOptHFactsResult(singleDst any, opstr any, args any, cintM any, shr1M a
 			return nil
 		}
 	} else {
-		return pf0
+		return nil
 	}
 }
 
@@ -980,7 +983,7 @@ func xaAirOptHFactsInsts(insts []any, i int64, n int64, fm any, chkM any, condM 
 			}
 		} else {
 			singleDst := (pairp(dsts) && (alTail(dsts) == nil))
-			pf := xaAirOptHFactsResult(singleDst, opstr, args, cintM, shr1M)
+			pf := xaAirOptHFactsResult(singleDst, opstr, args, cintM, shr1M, fm)
 			nfacts := func() any { if (pf == nil) { return facts0 }; return xaAirOptFactsAdd(facts0, pf) }()
 			er := xaAirOptHEnrichConsumer(opstr, args, attrs, fm)
 			nattrs := func() any { if (er == nil) { return attrs }; return alHead(er) }()

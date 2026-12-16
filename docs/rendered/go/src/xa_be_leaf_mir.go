@@ -145,7 +145,7 @@ func xaBeX64LeafFlagsMayWriteP(ins any) any {
 		alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case 1, 2, 3, 4, 14, 15, 16, 38, 39, 40, 41, 42, 43, 44, 45, 51, 52, 56, 62, 76, 79, 80, 94, 95, 96, 114, 115, 120, 135, 136, 138, 140, 141, 142, 143, 144, 145, 148, 187, 188, 196, 197, 207, 245, 246, 247, 248:
+			case 1, 2, 3, 4, 14, 15, 16, 38, 39, 40, 41, 42, 43, 44, 45, 51, 52, 56, 62, 76, 79, 80, 94, 95, 96, 114, 115, 120, 135, 136, 138, 140, 141, 142, 143, 144, 145, 148, 187, 188, 196, 197, 207, 245, 246, 247, 248, 261:
 				return true
 			default:
 				return nil
@@ -773,7 +773,8 @@ func xaBeLeafX64RbpMem(ins any) any {
 	op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
 	if (!numberp(op)) {
 		return nil
-	} else if (alTruthy(xaBeX64LeafInP(op, []any{2, 38, 95, 114, 135, 143, 245})) && alEqual(nth(2, ins), 5)) {
+	} else if (alTruthy(xaBeX64LeafInP(op, []any{2, 38, 95, 114, 135, 143, 245, 261})) &&
+		alEqual(nth(2, ins), 5)) {
 		return alCons(alSym("load"), nth(3, ins))
 	} else if (alTruthy(xaBeX64LeafInP(op, []any{3, 39, 96, 115, 136, 142, 144})) && alEqual(nth(1, ins), 5)) {
 		return alCons(alSym("store"), nth(2, ins))
@@ -1382,7 +1383,7 @@ func xaBeLeafPreProvMemP(ins any, isa any, pt any) any {
 							return func() any {
 								__xar_case_k := op
 								switch __xar_case_k {
-								case 2, 38, 135, 143, 245:
+								case 2, 38, 135, 143, 245, 261:
 									a := alGet(pt, nth(2, ins))
 									return (pairp(a) && alEq(alHead(a), alSym("al")))
 								case 40, 42, 44, 120, 187, 246, 247:
@@ -1456,7 +1457,7 @@ func xaBeLeafPreRoLoadP(ins any, isa any) any {
 									return func() any {
 										__xar_case_k := alHead(ins)
 										switch __xar_case_k {
-										case 2, 38, 40, 42, 44, 120, 135, 143, 187, 245, 246, 247:
+										case 2, 38, 40, 42, 44, 120, 135, 143, 187, 245, 246, 247, 261:
 											return true
 										default:
 											return nil
@@ -1910,7 +1911,7 @@ func xaBeX64LeafWritesP(ins any, r any) any {
 			return (r == 2)
 		case 76, 140, 145:
 			return alEqual(nth(2, ins), r)
-		case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 266:
+		case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 77, 78, 80, 120, 135, 137, 138, 139, 141, 143, 148, 163, 183, 187, 189, 207, 245, 246, 247, 261, 266:
 			return alEqual(nth(1, ins), r)
 		default:
 			return true
@@ -3035,7 +3036,7 @@ func xaBeX64LeafRdxKillP(ins any) any {
 		return alEqual(nth(1, ins), 2)
 	} else if alTruthy(xaBeX64LeafInP(op, []any{24, 27, 163})) {
 		return (alEqual(nth(1, ins), 2) && alEqual(nth(2, ins), 2))
-	} else if alTruthy(xaBeX64LeafInP(op, []any{1, 2, 14, 38, 56, 69, 77, 135, 143, 245})) {
+	} else if alTruthy(xaBeX64LeafInP(op, []any{1, 2, 14, 38, 56, 69, 77, 135, 143, 245, 261})) {
 		return (alEqual(nth(1, ins), 2) && (!(alEqual(nth(2, ins), 2))))
 	} else if alTruthy(xaBeX64LeafInP(op, []any{40, 42, 44, 120, 148, 187, 246, 247})) {
 		return (alEqual(nth(1, ins), 2) && (!(alEqual(nth(2, ins), 2))) && (!(alEqual(nth(3, ins), 2))))

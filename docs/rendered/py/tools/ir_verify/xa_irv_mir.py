@@ -3399,7 +3399,20 @@ def xav_amir_raw_load_p(ins: list[Any], st: XaiAmirSt, rc_frame: bool, aux1: int
 # Runtime helpers proven to always return a tagged 61-bit fixnum (low 3 bits == 0, never nil, pointer, or BigInt),
 # so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
 def xav_rt_fx_ret_p(tgt) -> bool:
-    if (not (stringp(tgt) and (al_len(tgt) >= 8) and al_truthy(string_eq_at(tgt, 0, "rt_b_")))):
+    if (not (stringp(tgt) and (al_len(tgt) >= 8))):
+        return None
+    elif al_truthy(string_eq_at(tgt, 0, "rt_ffi_")):
+        return (
+            al_equal(tgt, "rt_ffi_read_i64_fx") or
+            (
+                al_equal(tgt, "rt_ffi_read_u8") or
+                (
+                    al_equal(tgt, "rt_ffi_read_i32") or
+                    (al_equal(tgt, "rt_ffi_read_u32") or al_equal(tgt, "rt_ffi_read_u32_be"))
+                )
+            )
+        )
+    elif (not al_truthy(string_eq_at(tgt, 0, "rt_b_"))):
         return None
     else:
         __xar_case_k = al_at(tgt, 5)
