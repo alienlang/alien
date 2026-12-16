@@ -62,6 +62,8 @@ private func xaBeWasmNfFatalRtP(_ nm: Any?) -> Any? {
     return (nm == "rt_err_i64_val" ||
         nm == "rt_err_not_num" ||
         nm == "rt_err_type" ||
+        nm == "rt_err_match_arity" ||
+        nm == "rt_err_match_fail" ||
         nm == "rt_err_pair" ||
         nm == "rt_wasm_error_str" ||
         nm == "rt_b_error_str")
@@ -852,15 +854,20 @@ func xaBeWasmLowerTerm(_ tm: Any?, _ bi: Any?, _ fx: Any?, _ mc: Any?, _ acc: An
         let kind = String(xaAirVOpArg1(args.0))
         if kind == "user" {
             let targs = args.1
-            let r = xaBeWasmStage(targs, 0, fx, mc, acc)
-            return (({
-                let __th_1 = r.0
-                let __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1)
-                let __th_3 = xaBeWasmArgv32(fx, __th_2)
-                let __th_4 = xaObjWasmOp(173, __th_3)
-                let __th_5 = xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_b_error", r.1)), __th_4)
-                return xaObjWasmUnreachable(__th_5)
-            }()), r.1)
+            if xaListLen(targs) == 1 {
+                let r = xaBeWasmOps(targs, [126], fx, mc, acc)
+                return (xaObjWasmUnreachable(xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_val", r.1)), r.0)), r.1)
+            } else {
+                let r = xaBeWasmStage(targs, 0, fx, mc, acc)
+                return (({
+                    let __th_1 = r.0
+                    let __th_2 = xaObjWasmI64Const(xaListLen(targs), __th_1)
+                    let __th_3 = xaBeWasmArgv32(fx, __th_2)
+                    let __th_4 = xaObjWasmOp(173, __th_3)
+                    let __th_5 = xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_b_error", r.1)), __th_4)
+                    return xaObjWasmUnreachable(__th_5)
+                }()), r.1)
+            }
         } else {
             let fnm = xaBeWasmTrapFn(kind)
             let info = xaBeWasmFnInfo(fnm, mc)
@@ -1295,7 +1302,12 @@ func xaBeWasmTermStage(_ tm: Any?, _ mc: Any?) -> Any? {
                 return 0
             }
         } else if (op == "trap" && String(xaAirVOpArg1(args.0)) == "user") {
-            return xaListLen(args) - 1
+            let na = xaListLen(args) - 1
+            if na == 1 {
+                return 0
+            } else {
+                return na
+            }
         } else {
             return 0
         }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 242 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 241 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -125,41 +125,19 @@ export function xaBeX64SvInitLoop(funcs: unknown, fnLblMap: unknown, svM: unknow
   }
 }
 
-/** One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`. */
-export function xaBeX64SvPrunePass(deps: unknown, svM: unknown, keep: unknown, chg: unknown): unknown {
-  if ((deps === null)) {
-    return [svM, keep, chg];
-  } else {
-    const ent = head(deps);
-    const flbl = head(ent);
-    if ((!svM.has(flbl))) {
-      return xaBeX64SvPrunePass(tail(deps), svM, keep, chg);
-    } else if (al_truthy(xaAirPwfRoCsInP(tail(ent), svM))) {
-      return xaBeX64SvPrunePass(tail(deps), svM, cons(ent, keep), chg);
-    } else {
-      return xaBeX64SvPrunePass(tail(deps), mapDel(svM, flbl), keep, true);
-    }
-  }
-}
-
-/** Iterate single-value tailcall pruning to a fixed point. */
+/** Propagate single-value tailcall disqualifications to a fixed point in strict O(V+E) via reverse-edge worklist. */
 export function xaBeX64SvFixpoint(deps: unknown, svM: unknown): unknown {
-  const pr = xaBeX64SvPrunePass(deps, svM, null, null);
-  if (al_truthy(nth(2n, pr))) {
-    return xaBeX64SvFixpoint(nth(1n, pr), nth(0n, pr));
+  if ((deps === null)) {
+    return svM;
   } else {
-    return nth(0n, pr);
+    return xaBeX64SvWorklist(deps, svM);
   }
 }
 
-/** Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0`. */
+/** Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0` in O(V+E). */
 export function xaBeX64ComputeSvLbls(funcs: unknown, fnLblMap: unknown): unknown {
   const ir = xaBeX64SvInitLoop(funcs, fnLblMap, new Map(), null);
-  if ((tail(ir) === null)) {
-    return head(ir);
-  } else {
-    return xaBeX64SvFixpoint(tail(ir), head(ir));
-  }
+  return xaBeX64SvFixpoint(tail(ir), head(ir));
 }
 
 /**
@@ -4005,15 +3983,20 @@ export function xaBeX64EmitJit(uIrs: unknown, initIr: unknown, topIrs: unknown, 
     const __th_4 = xaBeX64JitNeedIrs(topN, localLbls, __th_3);
     return xaBeX64JitNeedLbls(udataN, localLbls, __th_4);
   })();
-  const extTbl = ((al_len(need) === 0n) ? new Map() : xaBeX64JitExtNeed(symalist, need, new Map()));
-  const jc = [localLbls, extTbl, jitvbase];
+  const extTbl0 = ((al_len(need) === 0n) ? new Map() : xaBeX64JitExtNeed(symalist, need, new Map()));
+  const bp = xaBeX64JitBootTrapPatch(topN, udataN, localLbls, need, extTbl0, symalist);
+  const topN_2 = nth(0n, bp);
+  const udataN_2 = nth(1n, bp);
+  const localLbls_2 = nth(2n, bp);
+  const extTbl = nth(3n, bp);
+  const jc = [localLbls_2, extTbl, jitvbase];
   const sst0 = xaStreamNew(0n, extTbl);
   const r1 = xaBeX64JitStreamIrs(uN, jc, 0n, new Map(), null, sst0);
   const r2 = xaBeX64JitStreamIrs([initN], jc, nth(1n, r1), nth(2n, r1), nth(3n, r1), nth(0n, r1));
-  const r3 = xaBeX64JitStreamIrs(topN, jc, nth(1n, r2), nth(2n, r2), nth(3n, r2), nth(0n, r2));
+  const r3 = xaBeX64JitStreamIrs(topN_2, jc, nth(1n, r2), nth(2n, r2), nth(3n, r2), nth(0n, r2));
   const venRev = nth(3n, r3);
   const sst4 = ((venRev === null) ? nth(0n, r3) : xaStreamAddIr(reverse(venRev), jitvbase, nth(0n, r3)));
-  return xaStreamFinishJit(sst4, xaBeX64JitRewriteData(udataN, localLbls, extTbl, null), jitvbase);
+  return xaStreamFinishJit(sst4, xaBeX64JitRewriteData(udataN_2, localLbls_2, extTbl, null), jitvbase);
 }
 
 /**

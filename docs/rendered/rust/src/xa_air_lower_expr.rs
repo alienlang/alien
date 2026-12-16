@@ -458,7 +458,15 @@ pub fn xa_air_l_eval_call_planned(hd: Val, hn: Val, argc: Val, args: Val, env: V
             let plan = tail(pr);
             let tag = nth(0, plan);
             let data = nth(1, plan);
-            if al_eq(tag, sym("call-clo-sym")) {
+            if (al_eq(tag, sym("prim-error")) &&
+                (argc == 1) &&
+                stringp(head(args)) &&
+                (!xa_air_l_const_trap_kind(head(args)).is_none())) {
+                xa_air_l_cont(vec![sym("term")], kstk, xa_air_l_close_blk(
+                    xa_air_mk_term("trap", vec![vec![sym("imm-sym"), xa_air_l_const_trap_kind(head(args))]], None, None),
+                    st
+                ))
+            } else if al_eq(tag, sym("call-clo-sym")) {
                 xa_air_l_eval_args(cons(hd, args), env, sym("call-clo"), data, kstk, st)
             } else if (al_eq(tag, sym("prim-call-rt")) &&
                 (nth(0, data) == "rt_b_funcall") &&

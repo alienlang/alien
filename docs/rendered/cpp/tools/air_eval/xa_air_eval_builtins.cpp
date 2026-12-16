@@ -5162,7 +5162,21 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
         if (al_is_null(ok)) {
           return al_values(nullptr, rvals);
         } else if (al_is_null(rvals)) {
-          return al_values(nullptr, al_list(al_sym("trap"), kind, kind));
+          return al_values(nullptr, al_list(
+            al_sym("trap"),
+            kind,
+            [&]() -> AlVal {
+              if (al_equal(kind, "match_arity")) {
+                return "Match error: corrupted ADT arity";
+              } else if (al_equal(kind, "match_fail")) {
+                return "Match failure";
+              } else if (al_equal(kind, "type")) {
+                return "Runtime type error\n";
+              } else {
+                return kind;
+              }
+            }()
+          ));
         } else {
           const auto [okf, parts] = xaire_fmt_trap_vals(rvals, dgen, mem, nullptr);
           if (al_is_null(okf)) {

@@ -4750,31 +4750,32 @@ private fun xaAirRtW1sLosRoutines(): Any? {
                                             "if",
                                             listOf("!=", "m", 0L),
                                             listOf(
-                                                "if",
-                                                listOf("==", listOf("call", "rt_w1s_los_reg", "tc", "m", "totb", 1L), 0L),
+                                                "let",
+                                                listOf(listOf("mp", "ptr", listOf("i64->ptr", "m"))),
+                                                listOf("store", "i64", "mp", 0L, "bytes"),
                                                 listOf(
-                                                    "impl",
-                                                    listOf("apple", listOf("call-void", "rt_pal_munmap_raw", "m", "bytes")),
-                                                    listOf("portable", listOf("sys-void", "munmap", "m", "bytes"))
-                                                ),
-                                                listOf(
-                                                    "let",
+                                                    "if",
+                                                    listOf("==", listOf("call", "rt_w1s_los_reg", "tc", "m", "totb", 1L), 0L),
                                                     listOf(
-                                                        listOf("mp", "ptr", listOf("i64->ptr", "m")),
-                                                        listOf("nobj", "i64", listOf("+", "m", 16L))
+                                                        "impl",
+                                                        listOf("apple", listOf("call-void", "rt_pal_munmap_raw", "m", "bytes")),
+                                                        listOf("portable", listOf("sys-void", "munmap", "m", "bytes"))
                                                     ),
-                                                    listOf("store", "i64", "mp", 0L, "bytes"),
-                                                    listOf("store", "i64", "mp", 8L, 1L),
-                                                    listOf("store", "i64", "mp", 16L, listOf("or", "chdr", 4L)),
                                                     listOf(
-                                                        "memcpy",
-                                                        listOf("i64->ptr", listOf("+", "m", 24L)),
-                                                        listOf("i64->ptr", listOf("+", "op_i", 8L)),
-                                                        listOf("-", "totb", 8L)
-                                                    ),
-                                                    listOf("store", "i64", "mp", listOf("+", "totb", 16L), 0L),
-                                                    listOf("store", "i64", listOf("i64->ptr", "op_i"), 0L, listOf("or", "nobj", 1L)),
-                                                    listOf("set!", "out", listOf("or", "nobj", "tg"))
+                                                        "let",
+                                                        listOf(listOf("nobj", "i64", listOf("+", "m", 16L))),
+                                                        listOf("store", "i64", "mp", 8L, 1L),
+                                                        listOf("store", "i64", "mp", 16L, listOf("or", "chdr", 4L)),
+                                                        listOf(
+                                                            "memcpy",
+                                                            listOf("i64->ptr", listOf("+", "m", 24L)),
+                                                            listOf("i64->ptr", listOf("+", "op_i", 8L)),
+                                                            listOf("-", "totb", 8L)
+                                                        ),
+                                                        listOf("store", "i64", "mp", listOf("+", "totb", 16L), 0L),
+                                                        listOf("store", "i64", listOf("i64->ptr", "op_i"), 0L, listOf("or", "nobj", 1L)),
+                                                        listOf("set!", "out", listOf("or", "nobj", "tg"))
+                                                    )
                                                 )
                                             )
                                         )
@@ -4818,6 +4819,7 @@ private fun xaAirRtW1sLosRoutines(): Any? {
             listOf("attrs", "noguard", "no-tc"),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69704L)), 0L, 0L),
             listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69712L)), 0L, 0L),
+            listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L, 0L),
             listOf(
                 "let",
                 listOf(listOf("tab", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69648L)), 0L))),

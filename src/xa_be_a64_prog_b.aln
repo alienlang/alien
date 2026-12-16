@@ -1131,10 +1131,11 @@
          (ipr (xa-be-a64-init-program-ir-as "xa_init_program" nil cmod0c top-fn fn-lbl-map))
          (modf (car ipr))
          (init-ir (cdr ipr))
-         (code-forms (reverse (xa-air-rt-pal-concat-rev top-irs (xa-rev-prepend init-ir (xa-air-rt-pal-concat-rev u-irs nil)))))
-         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
-         (ext-tbl (xa-o2-fwd-alist-to-map symalist (map))))
-    (xa-be-a64-emit-jit code-forms udata ext-tbl jitvbase)))
+         (code-forms0 (reverse (xa-air-rt-pal-concat-rev top-irs (xa-rev-prepend init-ir (xa-air-rt-pal-concat-rev u-irs nil)))))
+         (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+         (ext-tbl (xa-o2-fwd-alist-to-map symalist (map)))
+         (bp (xa-be-a64-jit-boot-trap-patch code-forms0 udata0 ext-tbl)))
+    (xa-be-a64-emit-jit (car bp) (cdr bp) ext-tbl jitvbase)))
 
 ;; Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
 ;; The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).

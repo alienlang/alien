@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w2s_guard_routines/0, xa_air_rt_w2s_guard_routines_lazy/0, xa_air_rt_w2s_jev_routines/0, xa_air_rt_w2s_jev_routines_lazy/0, xa_air_rt_w2s_sb_routines/0, xa_air_rt_w2s_sb_routines_lazy/0]).
 
@@ -362,12 +362,7 @@ xa_air_rt_w2s_guard_g_2() ->
                     ]
                 ]
             ],
-            ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
-            ['call-void', "rt_write_cstr", 2, msg],
-            ['call-void', "rt_fatal_nl", msg],
-            ['call-void', "rt_print_backtrace"],
-            ['sys-void', exit_group, 1],
-            [ret]
+            [tailcall, "rt_fatal_str_ex", msg, 0]
         ],
         [
             routine,
@@ -3467,10 +3462,79 @@ xa_air_rt_w2s_sb_g_6() ->
         [tailcall, "rt_w2s_sb_common", argc, argv, 1]
     ]].
 
+%% Single-argument user error trap preserving sandbox `sb == 2` scrubbing, actor catch, and exact newline parity.
+% local
+xa_air_rt_w2s_guard_g_2b() ->
+    [
+        [
+            routine,
+            "rt_err_val",
+            [[msg, val]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
+            [
+                'let',
+                [[sb, i64, ['tc-load', sandbox]]],
+                [
+                    'if',
+                    ['==', sb, 0],
+                    [
+                        progn,
+                        [
+                            '$x9',
+                            [act_catch, ['$x6', ['tc-load', base], 63392]],
+                            ['call-void', "rt_w2s_jev_memo_end"],
+                            [
+                                '$x12',
+                                act_catch,
+                                [
+                                    'let',
+                                    [[emsg, val, [call, "rt_w2s_error_part", msg]], [av, ptr, [alloca, 8]]],
+                                    [store, val, av, 0, emsg],
+                                    [
+                                        'let',
+                                        [['_ign', val, ['call-rt', "rt_jit_invoke_tramp", act_catch, 1, ['ptr->i64', av], 0, 0, 0, 0]]],
+                                        ['sys-void', exit_group, 1],
+                                        [ret]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
+                        [
+                            'if',
+                            ['==', ['and', ['val->i64', msg], 7], 2],
+                            ['call-void', "rt_write_cstr", 2, msg],
+                            ['let', [[s, val, [call, "rt_b_format_sexp", msg]]], ['call-void', "rt_write_cstr", 2, s]]
+                        ],
+                        ['call-void', "rt_write_cstr", 2, [data, "rt_d_nl"]],
+                        ['call-void', "rt_print_backtrace"],
+                        ['sys-void', exit_group, 1],
+                        [ret]
+                    ]
+                ],
+                [
+                    'let',
+                    [[tg, i64, ['and', ['val->i64', msg], 7]]],
+                    ['if', ['==', tg, 2], [tailcall, "rt_fatal_str", msg]],
+                    [
+                        '$x16',
+                        ['and', ['==', sb, 2], ['!=', tg, 0], ['!=', tg, 3], ['!=', tg, 7]],
+                        "rt_fatal_str",
+                        [data, "rt_d_w2s_msg_sb_err"]
+                    ],
+                    [tailcall, "rt_w2s_error_format", msg]
+                ]
+            ]
+        ]
+    ].
+
 %% Raw compact guard routine group for w2_sb_iso.
 % local
 xa_air_rt_w2s_guard_raw() ->
-    (xa_air_rt_w2s_guard_g_1() ++ (xa_air_rt_w2s_guard_g_2() ++ (xa_air_rt_w2s_guard_g_3() ++ xa_air_rt_w2s_guard_g_4()))).
+    (xa_air_rt_w2s_guard_g_1() ++ (xa_air_rt_w2s_guard_g_2() ++ (xa_air_rt_w2s_guard_g_2b() ++ (xa_air_rt_w2s_guard_g_3() ++ xa_air_rt_w2s_guard_g_4())))).
 
 %% Raw compact JEV routine group for w2_sb_iso.
 % local

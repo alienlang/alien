@@ -2553,7 +2553,13 @@ fn xa_be_x64_zero_arg_trap_p(tgt: Val) -> Val {
                                                 (tgt == "rt_err_i64raw_ovf") ||
                                                 (
                                                     (tgt == "rt_sb_cap_err") ||
-                                                    ((tgt == "rt_sb_stack_err") || ((tgt == "rt_sandbox_fuel_err") || (tgt == "rt_gc_oom")))
+                                                    (
+                                                        (tgt == "rt_sb_stack_err") ||
+                                                        (
+                                                            (tgt == "rt_err_match_arity") ||
+                                                            ((tgt == "rt_err_match_fail") || ((tgt == "rt_sandbox_fuel_err") || (tgt == "rt_gc_oom")))
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )

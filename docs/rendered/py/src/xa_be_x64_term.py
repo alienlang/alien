@@ -2015,6 +2015,10 @@ def xa_be_x64_trap_label(kind):
             return "rt_sandbox_fuel_err"
         case "oom":
             return "rt_gc_oom"
+        case "match_arity":
+            return "rt_err_match_arity"
+        case "match_fail":
+            return "rt_err_match_fail"
         case _:
             return "rt_err_type"
 
@@ -2258,28 +2262,7 @@ def xa_be_x64_lower_term_trap(bid, args, air_fn, loc_map, vmap, fr, data_map, st
             st
         )
     elif al_equal(kind, "user"):
-        targs = tail(args)
-        argc = xa_list_len(targs)
-        st1 = xa_be_x64_stage_argv_loop(targs, 0, argc, fr, loc_map, vmap, data_map, st)
-        st2 = (
-            xa_be_x64_emit_nil_gc_range(xa_list_len(xa_be_x64_fr_saved_roots(fr)), xa_be_x64_fr_stage_start(fr), st1)
-            if ((argc > 0) and
-                al_truthy(xa_be_x64_fr_counted_p(fr)) and
-                al_truthy(xa_cmod_o2_p(nth(2, st1))) and
-                (xa_be_x64_fr_n_tot(fr) <= 50) and
-                al_truthy((
-                    lambda fblks:
-                        al_bool((not al_truthy(xa_air_ra_blocks_have_handler_p(fblks, 0, xa_air_v_nblks(fblks)))))
-                )(xa_air_fn_blocks(air_fn))))
-            else st1
-        )
-        __th_1 = st2
-        __th_2 = xa_be_x64_emit([4, 7, argc], __th_1)
-        __th_3 = xa_be_x64_emit(
-            ([4, 6, 0] if al_num_eq(argc, 0) else [14, 6, 5, xa_be_x64_stage_argv_off(fr, argc)]),
-            __th_2
-        )
-        return xa_be_x64_emit_trap_call("rt_b_error", fr, __th_3)
+        return xa_be_x64_lower_term_trap_user(tail(args), air_fn, loc_map, vmap, fr, data_map, st)
     elif (al_equal(kind, "i64") and pairp(tail(args))):
         __th_1 = st
         __th_2 = xa_be_x64_load_op_gpr(nth(1, args), 7, loc_map, vmap, fr, None, data_map, __th_1)

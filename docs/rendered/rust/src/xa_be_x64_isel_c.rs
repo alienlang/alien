@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2884,5 +2884,589 @@ pub fn xa_be_x64_lower_fused_bt_br(bid: Val, prev2: Val, prev1: Val, last_ins: V
         xa_be_x64_emit(vec![263, 11, ig], __th_2)
     } }) });
     xa_be_x64_emit_cc_br(cc, bid, tbref, fbref, next_bid, air_fn, ctx, st1)
+}
+
+/// Lower `(trap (sym user) arg...)`: 1-arg calls register-passing `rt_err_val(rdi=v)`, others stage argv for `rt_b_error`.
+pub fn xa_be_x64_lower_term_trap_user(targs: Val, air_fn: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let argc = xa_list_len(targs);
+    let nil_gc_p = if (argc > 0) {
+        if al_truthy(&(xa_be_x64_fr_counted_p(fr))) {
+            if al_truthy(&(xa_cmod_o2_p(nth(2, st)))) {
+                if (xa_be_x64_fr_n_tot(fr) <= 50) {
+                    {
+                        let fblks = xa_air_fn_blocks(air_fn);
+                        (!(al_truthy(&(xa_air_ra_blocks_have_handler_p(fblks, 0, xa_air_v_nblks(fblks))))))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if (argc == 1) {
+        let st1 = xa_be_x64_load_op_gpr(head(targs), 7, loc_map, vmap, fr, true, data_map, st);
+        let st2 = if al_truthy(&(nil_gc_p)) {
+            xa_be_x64_emit_nil_gc_range(xa_list_len(xa_be_x64_fr_saved_roots(fr)), xa_be_x64_fr_n_tot(fr), st1)
+        } else {
+            st1
+        };
+        xa_be_x64_emit_trap_call("rt_err_val", fr, st2)
+    } else {
+        let st1 = xa_be_x64_stage_argv_loop(targs, 0, argc, fr, loc_map, vmap, data_map, st);
+        let st2 = if al_truthy(&(nil_gc_p)) {
+            xa_be_x64_emit_nil_gc_range(
+                xa_list_len(xa_be_x64_fr_saved_roots(fr)),
+                xa_be_x64_fr_stage_start(fr),
+                st1
+            )
+        } else {
+            st1
+        };
+        let __th_1 = st2;
+        let __th_2 = xa_be_x64_emit(vec![4, 7, argc], __th_1);
+        let __th_3 = xa_be_x64_emit(
+            (if (argc == 0) { vec![4, 6, 0] } else { vec![14, 6, 5, xa_be_x64_stage_argv_off(fr, argc)] }),
+            __th_2
+        );
+        xa_be_x64_emit_trap_call("rt_b_error", fr, __th_3)
+    }
+}
+
+/// Build static Alien string object IR `(align8; label lbl; quad-data hdr; quad-data n; ascii s; zero-bytes pad)` for JIT stubs.
+// local
+fn xa_be_x64_jit_boot_str_ir(lbl: Val, s: Val) -> Val {
+    let n = s.len();
+    let raw = (17 + n);
+    let p8 = xa_align8_pad(raw);
+    let hdr = (((raw + p8) * 256) + 16);
+    xa_norm_insts(
+        vec![
+            vec![sym("align8")],
+            vec![sym("label"), lbl],
+            vec![sym("quad-data"), hdr],
+            vec![sym("quad-data"), n],
+            vec![sym("ascii"), s],
+            vec![sym("zero-bytes"), (1 + p8)]
+        ]
+    )
+}
+
+/// Provide local fallback stubs for Wave S7 trap symbols missing from an older Stage-0 host's `rt_jit_symtab`.
+/// Returns `(list top-n udata-n local-lbls ext-tbl)` untouched when the host already exports all needed traps.
+pub fn xa_be_x64_jit_boot_trap_patch(top_n: Val, udata_n: Val, local_lbls: Val, need: Val, ext_tbl: Val, symalist: Val) -> Val {
+    let m_val = (need.contains_key("rt_err_val") && (!ext_tbl.contains_key("rt_err_val")));
+    let m_ma = (need.contains_key("rt_err_match_arity") && (!ext_tbl.contains_key("rt_err_match_arity")));
+    let m_mf = (need.contains_key("rt_err_match_fail") && (!ext_tbl.contains_key("rt_err_match_fail")));
+    if (!(al_truthy(&(m_val)) || al_truthy(&(m_ma)) || al_truthy(&(m_mf)))) {
+        vec![top_n, udata_n, local_lbls, ext_tbl]
+    } else {
+        let ex_need = {
+            let m0 = (if al_truthy(&(m_val)) { map_put(HashMap::new(), "rt_b_error", true) } else { HashMap::new() });
+            if (al_truthy(&(m_ma)) || al_truthy(&(m_mf))) {
+                map_put(m0, "rt_fatal_str", true)
+            } else {
+                m0
+            }
+        };
+        let ext1 = xa_be_x64_jit_ext_need(symalist, ex_need, ext_tbl);
+        let s_val = if al_truthy(&(m_val)) {
+            vec![
+                vec![0, "rt_err_val"],
+                vec![18, 7],
+                vec![1, 6, 4],
+                vec![4, 7, 1],
+                vec![9, "rt_b_error"],
+                vec![75]
+            ]
+        } else {
+            None
+        };
+        let s_ma = if al_truthy(&(m_ma)) {
+            vec![vec![0, "rt_err_match_arity"], vec![15, 7, ".Ljb_ma"], vec![11, 7, 2], vec![7, "rt_fatal_str"]]
+        } else {
+            None
+        };
+        let s_mf = if al_truthy(&(m_mf)) {
+            vec![vec![0, "rt_err_match_fail"], vec![15, 7, ".Ljb_mf"], vec![11, 7, 2], vec![7, "rt_fatal_str"]]
+        } else {
+            None
+        };
+        let d_ma = if al_truthy(&(m_ma)) {
+            xa_be_x64_jit_boot_str_ir(".Ljb_ma", "Match error: corrupted ADT arity")
+        } else {
+            None
+        };
+        let d_mf = (if al_truthy(&(m_mf)) { xa_be_x64_jit_boot_str_ir(".Ljb_mf", "Match failure") } else { None });
+        let t1 = (if al_truthy(&(m_val)) { cons(s_val, top_n) } else { top_n });
+        let t2 = (if al_truthy(&(m_ma)) { cons(s_ma, t1) } else { t1 });
+        let t3 = (if al_truthy(&(m_mf)) { cons(s_mf, t2) } else { t2 });
+        let ud1 = xa_append_fast(udata_n, xa_append_fast(d_ma, d_mf));
+        let ll1 = (if al_truthy(&(m_val)) { map_put(local_lbls, "rt_err_val", true) } else { local_lbls });
+        let ll2 = if al_truthy(&(m_ma)) {
+            map_put(map_put(ll1, "rt_err_match_arity", true), ".Ljb_ma", true)
+        } else {
+            ll1
+        };
+        let ll3 = if al_truthy(&(m_mf)) {
+            map_put(map_put(ll2, "rt_err_match_fail", true), ".Ljb_mf", true)
+        } else {
+            ll2
+        };
+        vec![t3, ud1, ll3, ext1]
+    }
+}
+
+/// Insert caller `flbl` onto reverse-edge lists of its tail-callees `cs`; return `(cons rev-m bad-p)` where `bad-p` is
+/// true if any callee is already absent from `sv-m`.
+// local
+fn xa_be_x64_sv_add_rev(flbl: Val, cs: Val, sv_m: Val, rev_m: Val) -> Val {
+    if cs.is_none() {
+        cons(rev_m, None)
+    } else {
+        let c = head(cs);
+        if (!sv_m.contains_key(c)) {
+            cons(rev_m, true)
+        } else {
+            let prev = rev_m.get(c);
+            xa_be_x64_sv_add_rev(flbl, tail(cs), sv_m, map_put(rev_m, c, cons(flbl, prev)))
+        }
+    }
+}
+
+/// Build reverse tail-call graph `rev-m` and initial disqualification worklist `q` in one O(V+E) pass over `deps`.
+// local
+fn xa_be_x64_sv_build_rev(deps: Val, sv_m: Val, rev_m: Val, q: Val) -> Val {
+    if deps.is_none() {
+        vec![sv_m, rev_m, q]
+    } else {
+        let ent = head(deps);
+        let flbl = head(ent);
+        if (!sv_m.contains_key(flbl)) {
+            xa_be_x64_sv_build_rev(tail(deps), sv_m, rev_m, q)
+        } else {
+            let r = xa_be_x64_sv_add_rev(flbl, tail(ent), sv_m, rev_m);
+            if al_truthy(&(tail(r))) {
+                xa_be_x64_sv_build_rev(tail(deps), map_del(sv_m, flbl), head(r), cons(flbl, q))
+            } else {
+                xa_be_x64_sv_build_rev(tail(deps), sv_m, head(r), q)
+            }
+        }
+    }
+}
+
+/// Enqueue all surviving callers `us` of a disqualified callee and remove them from `sv-m`.
+// local
+fn xa_be_x64_sv_wl_step(us: Val, sv_m: Val, q: Val) -> Val {
+    if us.is_none() {
+        cons(sv_m, q)
+    } else {
+        let u = head(us);
+        if sv_m.contains_key(u) {
+            xa_be_x64_sv_wl_step(tail(us), map_del(sv_m, u), cons(u, q))
+        } else {
+            xa_be_x64_sv_wl_step(tail(us), sv_m, q)
+        }
+    }
+}
+
+/// Propagate single-value disqualifications backwards over `rev-m` in strict O(V+E) time.
+// local
+fn xa_be_x64_sv_wl(q: Val, rev_m: Val, sv_m: Val) -> Val {
+    if q.is_none() {
+        sv_m
+    } else {
+        let bad = head(q);
+        let us = rev_m.get(bad);
+        if us.is_none() {
+            xa_be_x64_sv_wl(tail(q), rev_m, sv_m)
+        } else {
+            let r = xa_be_x64_sv_wl_step(us, sv_m, tail(q));
+            xa_be_x64_sv_wl(tail(r), rev_m, head(r))
+        }
+    }
+}
+
+/// O(V+E) greatest-fixpoint worklist driver for single-value tail-call analysis.
+pub fn xa_be_x64_sv_worklist(deps: Val, sv_m: Val) -> Val {
+    let br = xa_be_x64_sv_build_rev(deps, sv_m, HashMap::new(), None);
+    xa_be_x64_sv_wl(nth(2, br), nth(1, br), nth(0, br))
+}
+
+/// True when direct call target `tgt` is guaranteed to return with `gs:[224] == 0`.
+// local
+fn xa_be_x64_mv_fwd_sv_p(tgt: Val, sv_m: Val) -> Val {
+    if stringp(tgt) {
+        al_or(
+            xa_be_x64_peep_rt_sv_p(tgt),
+            || ((!sv_m.is_none()) && ((!(al_eq(sv_m, true))) && sv_m.contains_key(tgt)))
+        )
+    } else {
+        None
+    }
+}
+
+/// Zero-alloc prescan for forward MV-known-zero elimination: rejects catch-enter `(71 208 _)` and TC-base loads
+/// `(70 _ 0)`, and requires at least one `(150 224 0)` clear plus either an SV call or a second clear.
+pub fn xa_be_x64_mv_fwd_prescan(xs: Val, sv_m: Val, nclr: Val, has_sv: Val) -> Val {
+    if xs.is_none() {
+        (if (nclr >= 1) { (if al_truthy(&(has_sv)) { has_sv } else { (nclr >= 2) }) } else { None })
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (((op == 71) && (nth(1, ins) == 208)) || ((op == 70) && (nth(2, ins) == 0))) {
+            None
+        } else if ((op == 150) && (nth(1, ins) == 224) && (nth(2, ins) == 0)) {
+            xa_be_x64_mv_fwd_prescan(tail(xs), sv_m, al_wrap((nclr + 1)), has_sv)
+        } else if ((op == 9) && (!al_truthy(&(has_sv))) && al_truthy(&(xa_be_x64_mv_fwd_sv_p(nth(1, ins), sv_m)))) {
+            xa_be_x64_mv_fwd_prescan(tail(xs), sv_m, nclr, true)
+        } else {
+            xa_be_x64_mv_fwd_prescan(tail(xs), sv_m, nclr, has_sv)
+        }
+    }
+}
+
+/// Single-pass CFG split for forward MV-known-zero analysis: `(list rev-blks lbl-m bad-m)` with each block
+/// `(list bid rev-insns succ-lbl ft-p)`. Non-local labels, `ref0` jump-table labels, and address-taken labels enter `bad-m`.
+// local
+fn xa_be_x64_mv_fwd_split(xs: Val, bid: Val, cur_rev: Val, nonlbl: Val, lbl_m: Val, bad_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        let acc1 = (if cur_rev.is_none() { acc } else { cons(vec![bid, cur_rev, None, None], acc) });
+        vec![acc1, lbl_m, bad_m]
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        let op = head(ins);
+        match op {
+            0 => {
+                let l = nth(1, ins);
+                let bm1 = (if al_truthy(&(xa_be_x64_peep_local_lbl_p(l))) { bad_m } else { map_put(bad_m, l, true) });
+                if al_truthy(&(nonlbl)) {
+                    let nbid = al_wrap((bid + 1));
+                    xa_be_x64_mv_fwd_split(r1, nbid, vec![ins], None, map_put(lbl_m, l, nbid), bm1, cons(vec![bid, cur_rev, None, true], acc))
+                } else {
+                    xa_be_x64_mv_fwd_split(r1, bid, cons(ins, cur_rev), None, map_put(lbl_m, l, bid), bm1, acc)
+                }
+            }
+            7 | 8 => {
+                xa_be_x64_mv_fwd_split(r1, al_wrap((bid + 1)), None, None, lbl_m, bad_m, cons(vec![bid, cons(ins, cur_rev), nth(1, ins), None], acc))
+            }
+            5 | 6 => {
+                xa_be_x64_mv_fwd_split(r1, al_wrap((bid + 1)), None, None, lbl_m, bad_m, cons(vec![bid, cons(ins, cur_rev), nth(2, ins), true], acc))
+            }
+            21 | 60 => {
+                xa_be_x64_mv_fwd_split(r1, al_wrap((bid + 1)), None, None, lbl_m, bad_m, cons(vec![bid, cons(ins, cur_rev), None, None], acc))
+            }
+            15 | 16 | 180 => {
+                xa_be_x64_mv_fwd_split(r1, bid, cons(ins, cur_rev), true, lbl_m, map_put(bad_m, nth(2, ins), true), acc)
+            }
+            17 | 47 => {
+                xa_be_x64_mv_fwd_split(r1, bid, cons(ins, cur_rev), true, lbl_m, map_put(bad_m, nth(1, ins), true), acc)
+            }
+            9 => {
+                let tgt = nth(1, ins);
+                let bm1 = (if al_truthy(&(xa_be_x64_peep_local_lbl_p(tgt))) { map_put(bad_m, tgt, true) } else { bad_m });
+                xa_be_x64_mv_fwd_split(r1, bid, cons(ins, cur_rev), true, lbl_m, bm1, acc)
+            }
+            _ => {
+                xa_be_x64_mv_fwd_split(r1, bid, cons(ins, cur_rev), true, lbl_m, bad_m, acc)
+            }
+        }
+    }
+}
+
+/// Summarize one reversed block's forward effect on `gs:[224]`: `(list bad-lbl-p eff has-clr)` where `eff` is
+/// `2` (always zero at exit), `0` (unknown/clobbered at exit), or `1` (identity: preserves entry `mv-zero`).
+// local
+fn xa_be_x64_mv_fwd_rev_sum(rins: Val, bad_m: Val, sv_m: Val, eff: Val, has_clr: Val) -> Val {
+    if rins.is_none() {
+        vec![None, eff, has_clr]
+    } else {
+        let ins = head(rins);
+        let op = head(ins);
+        if (op == 0) {
+            if bad_m.contains_key(nth(1, ins)) {
+                vec![true, eff, has_clr]
+            } else {
+                xa_be_x64_mv_fwd_rev_sum(tail(rins), bad_m, sv_m, eff, has_clr)
+            }
+        } else if ((op == 150) && (nth(1, ins) == 224)) {
+            let is0 = (nth(2, ins) == 0);
+            xa_be_x64_mv_fwd_rev_sum(tail(rins), bad_m, sv_m, (if (eff == 1) { (if al_truthy(&(is0)) { 2 } else { 0 }) } else { eff }), (if al_truthy(&(has_clr)) { has_clr } else { is0 }))
+        } else if (!(eff == 1)) {
+            xa_be_x64_mv_fwd_rev_sum(tail(rins), bad_m, sv_m, eff, has_clr)
+        } else if ((op == 71) && (nth(1, ins) == 224)) {
+            xa_be_x64_mv_fwd_rev_sum(tail(rins), bad_m, sv_m, 0, has_clr)
+        } else if (op == 9) {
+            xa_be_x64_mv_fwd_rev_sum(tail(rins), bad_m, sv_m, (if al_truthy(&(xa_be_x64_mv_fwd_sv_p(nth(1, ins), sv_m))) { 2 } else { 0 }), has_clr)
+        } else if ((op == 59) || (op == 53) || (op == 54) || (op == 178)) {
+            xa_be_x64_mv_fwd_rev_sum(tail(rins), bad_m, sv_m, 0, has_clr)
+        } else {
+            xa_be_x64_mv_fwd_rev_sum(tail(rins), bad_m, sv_m, eff, has_clr)
+        }
+    }
+}
+
+/// Populate dense `eff-v`, `in-v`, `has-pred-v` (length `nb + 1`, slot `nb` is a discard sink), `succs-acc`
+/// (ascending because `cur` is descending `nb-1..0`), and `clr-m` in one pass over `rev-blks`, then hand
+/// ownership of `in-v` directly to the O(B+E) downward worklist solver.
+// local
+// !unique: eff_v: !i64-vec, in_v: !i64-vec, hp_v: !i64-vec
+fn xa_be_x64_mv_fwd_prep(cur: Val, rev_blks: Val, nb: Val, lbl_m: Val, bad_m: Val, sv_m: Val, eff_v: Vec<i64>, in_v: Vec<i64>, hp_v: Vec<i64>, succs_acc: Val, clr_m: Val) -> Val {
+    if cur.is_none() {
+        xa_be_x64_mv_fwd_seed(0, nb, rev_blks, eff_v, in_v, hp_v, xa_air_list_to_vec(succs_acc), clr_m, sv_m, None)
+    } else {
+        let blk = head(cur);
+        let bid = nth(0, blk);
+        let rins = nth(1, blk);
+        let slbl = nth(2, blk);
+        let ft_p = nth(3, blk);
+        let sum_2 = xa_be_x64_mv_fwd_rev_sum(rins, bad_m, sv_m, 1, None);
+        let eff = nth(1, sum_2);
+        let in0 = (if ((bid == 0) || al_truthy(&(nth(0, sum_2)))) { 0 } else { 1 });
+        let cm1 = (if al_truthy(&(nth(2, sum_2))) { map_put(clr_m, bid, true) } else { clr_m });
+        let ft_bid = (if (al_truthy(&(ft_p)) && (al_wrap((bid + 1)) < nb)) { al_wrap((bid + 1)) } else { -1 });
+        let tb0 = (if slbl.is_none() { None } else { lbl_m.get(slbl) });
+        let tbid = (if tb0.is_none() { -1 } else { tb0 });
+        let s0 = (if (ft_bid >= 0) { vec![ft_bid] } else { None });
+        let s1 = (if ((tbid >= 0) && (!(tbid == ft_bid))) { cons(tbid, s0) } else { s0 });
+        xa_be_x64_mv_fwd_prep(tail(cur), rev_blks, nb, lbl_m, bad_m, sv_m, i64_vec_set(eff_v, bid, eff), i64_vec_set(in_v, bid, in0), i64_vec_set(
+            i64_vec_set(hp_v, (if (ft_bid >= 0) { ft_bid } else { nb }), 1),
+            (if (tbid >= 0) { tbid } else { nb }),
+            1
+        ), cons(s1, succs_acc), cm1)
+    }
+}
+
+/// Seed initial O(B+E) downward worklist with every block whose initial `out[bid] == 0`, forcing `in[bid] = 0`
+/// on predecessorless blocks, then run the worklist and emit.
+// local
+// !unique: in_v: !i64-vec
+fn xa_be_x64_mv_fwd_seed(i: Val, nb: Val, rev_blks: Val, eff_v: Val, in_v: Vec<i64>, hp_v: Val, succs_v: Val, clr_m: Val, sv_m: Val, wl: Val) -> Val {
+    if (i >= nb) {
+        let in_fin = xa_be_x64_mv_fwd_wl(wl, eff_v, in_v, succs_v);
+        xa_be_x64_mv_fwd_emit(rev_blks, in_fin, clr_m, sv_m, None, None)
+    } else {
+        let in0 = (if (al_vec_ref(hp_v, i) == 0) { 0 } else { al_vec_ref(in_v, i) });
+        let eff = al_vec_ref(eff_v, i);
+        let out0 = ((eff == 0) || ((eff == 1) && (in0 == 0)));
+        xa_be_x64_mv_fwd_seed(al_wrap((i + 1)), nb, rev_blks, eff_v, i64_vec_set(in_v, i, in0), hp_v, succs_v, clr_m, sv_m, (if al_truthy(&(out0)) { cons(i, wl) } else { wl }))
+    }
+}
+
+/// Strict O(B+E) monotone downward worklist computing exact GFP `in-v[bid] == 1` iff `gs:[224] == 0` on every path to `bid`.
+// local
+// !unique: in_v: !i64-vec
+fn xa_be_x64_mv_fwd_wl(wl: Val, eff_v: Val, in_v: Vec<i64>, succs_v: Val) -> Val {
+    if wl.is_none() {
+        in_v
+    } else {
+        xa_be_x64_mv_fwd_prop(al_vec_ref(succs_v, head(wl)), tail(wl), eff_v, in_v, succs_v)
+    }
+}
+
+/// Propagate `out[u] == 0` along edges `(u -> v)` in `succs`, tail-continuing into `xa-be-x64-mv-fwd-wl`.
+// local
+// !unique: in_v: !i64-vec
+fn xa_be_x64_mv_fwd_prop(succs: Val, wl: Val, eff_v: Val, in_v: Vec<i64>, succs_v: Val) -> Val {
+    if succs.is_none() {
+        xa_be_x64_mv_fwd_wl(wl, eff_v, in_v, succs_v)
+    } else {
+        let v = head(succs);
+        if (al_vec_ref(in_v, v) == 0) {
+            xa_be_x64_mv_fwd_prop(tail(succs), wl, eff_v, in_v, succs_v)
+        } else {
+            xa_be_x64_mv_fwd_prop(tail(succs), (if (al_vec_ref(eff_v, v) == 1) { cons(v, wl) } else { wl }), eff_v, i64_vec_set(in_v, v, 0), succs_v)
+        }
+    }
+}
+
+/// Forward rewrite of one block's forward instructions dropping redundant `(150 224 0)` when `mv` is already true;
+/// returns `(cons chg rev-insns)`.
+// local
+fn xa_be_x64_mv_fwd_rw_blk(insns: Val, mv: Val, sv_m: Val, chg: Val, acc: Val) -> Val {
+    if insns.is_none() {
+        cons(chg, acc)
+    } else {
+        let ins = head(insns);
+        let op = head(ins);
+        if ((op == 150) && (nth(1, ins) == 224)) {
+            if (nth(2, ins) == 0) {
+                if al_truthy(&(mv)) {
+                    xa_be_x64_mv_fwd_rw_blk(tail(insns), true, sv_m, true, acc)
+                } else {
+                    xa_be_x64_mv_fwd_rw_blk(tail(insns), true, sv_m, chg, cons(ins, acc))
+                }
+            } else {
+                xa_be_x64_mv_fwd_rw_blk(tail(insns), None, sv_m, chg, cons(ins, acc))
+            }
+        } else if ((op == 71) && (nth(1, ins) == 224)) {
+            xa_be_x64_mv_fwd_rw_blk(tail(insns), None, sv_m, chg, cons(ins, acc))
+        } else if (op == 9) {
+            xa_be_x64_mv_fwd_rw_blk(tail(insns), xa_be_x64_mv_fwd_sv_p(nth(1, ins), sv_m), sv_m, chg, cons(ins, acc))
+        } else if ((op == 59) || (op == 53) || (op == 54) || (op == 178)) {
+            xa_be_x64_mv_fwd_rw_blk(tail(insns), None, sv_m, chg, cons(ins, acc))
+        } else {
+            xa_be_x64_mv_fwd_rw_blk(tail(insns), mv, sv_m, chg, cons(ins, acc))
+        }
+    }
+}
+
+/// Rewrite all blocks in `rev-blks` directly onto forward accumulator `out`, returning `(cons chg out)`.
+// local
+fn xa_be_x64_mv_fwd_emit(rev_blks: Val, in_v: Val, clr_m: Val, sv_m: Val, chg: Val, out: Val) -> Val {
+    if rev_blks.is_none() {
+        cons(chg, out)
+    } else {
+        let blk = head(rev_blks);
+        let bid = nth(0, blk);
+        let rins = nth(1, blk);
+        if (!clr_m.contains_key(bid)) {
+            xa_be_x64_mv_fwd_emit(tail(rev_blks), in_v, clr_m, sv_m, chg, xa_rev_prepend(rins, out))
+        } else {
+            let rw = xa_be_x64_mv_fwd_rw_blk(reverse(rins), (!(al_vec_ref(in_v, bid) == 0)), sv_m, None, None);
+            xa_be_x64_mv_fwd_emit(tail(rev_blks), in_v, clr_m, sv_m, (if al_truthy(&(chg)) { chg } else { head(rw) }), xa_rev_prepend(tail(rw), out))
+        }
+    }
+}
+
+/// Core O(B+E) forward MV-known-zero elimination driver (returns `ir` eq if no clear was dropped).
+pub fn xa_be_x64_mv_fwd_run(ir: Val, ref0: Val, sv_m: Val) -> Val {
+    let sp = xa_be_x64_mv_fwd_split(ir, 0, None, None, HashMap::new(), ref0, None);
+    let rev_blks = nth(0, sp);
+    let lbl_m = nth(1, sp);
+    let bad_m = nth(2, sp);
+    if rev_blks.is_none() {
+        ir
+    } else {
+        let nb = al_wrap((nth(0, head(rev_blks)) + 1));
+        let em = xa_be_x64_mv_fwd_prep(rev_blks, rev_blks, nb, lbl_m, bad_m, sv_m, vec![1; (nb) as usize], vec![1; (nb) as usize], vec![0; (al_wrap((nb + 1))) as usize], None, HashMap::new());
+        if al_truthy(&(head(em))) {
+            tail(em)
+        } else {
+            ir
+        }
+    }
+}
+
+/// True when `ins` is a pure x86-64 frame-teardown/callee-saved-restore instruction safe to commute before `(150 224 0)`.
+// local
+fn xa_be_x64_mvclr_epi_ins_p(ins: Val, tc_r15_p: Val) -> Val {
+    let op = head(ins);
+    match op {
+        1 => {
+            ((nth(1, ins) == 4) && (nth(2, ins) == 5))
+        }
+        11 => {
+            (nth(1, ins) == 4)
+        }
+        19 => {
+            let r = nth(1, ins);
+            ((!(r == 4)) && (!(al_truthy(&(tc_r15_p)) && (r == 15))))
+        }
+        2 => {
+            let r = nth(1, ins);
+            (
+                (nth(2, ins) == 5) &&
+                (
+                    ((r == 3) || ((r == 5) || ((r == 12) || ((r == 13) || ((r == 14) || (r == 15)))))) &&
+                    (!(al_truthy(&(tc_r15_p)) && (r == 15)))
+                )
+            )
+        }
+        106 | 114 => {
+            (nth(2, ins) == 5)
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Match `[0..12 pure epilogue insns]; (21)` right after `(150 224 0)`, returning `(cons epi-rev rest-after-ret)` or nil.
+// local
+fn xa_be_x64_mvclr_match_tail(xs: Val, tc_r15_p: Val, k: Val, acc: Val) -> Val {
+    if (xs.is_none() || (k > 12)) {
+        None
+    } else if (head(xs) == vec![21]) {
+        cons(acc, tail(xs))
+    } else if al_truthy(&(xa_be_x64_mvclr_epi_ins_p(head(xs), tc_r15_p))) {
+        xa_be_x64_mvclr_match_tail(tail(xs), tc_r15_p, al_wrap((k + 1)), cons(head(xs), acc))
+    } else {
+        None
+    }
+}
+
+/// Fold `(150 224 0); [epilogue]; (21)` -> `[epilogue]; (7 "__xa_x64_mvclr_ret")` in one IR list; returns `(cons cnt ir2)`.
+// local
+fn xa_be_x64_mvclr_fold_ir(xs: Val, tc_r15_p: Val, cnt: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons(cnt, (if (cnt > 0) { reverse(acc) } else { None }))
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if (ins == vec![150, 224, 0]) {
+            let mt = xa_be_x64_mvclr_match_tail(r1, tc_r15_p, 0, None);
+            if mt.is_none() {
+                xa_be_x64_mvclr_fold_ir(r1, tc_r15_p, cnt, cons(ins, acc))
+            } else {
+                xa_be_x64_mvclr_fold_ir(tail(mt), tc_r15_p, al_wrap((cnt + 1)), cons(vec![7, "__xa_x64_mvclr_ret"], xa_append_fast(head(mt), acc)))
+            }
+        } else {
+            xa_be_x64_mvclr_fold_ir(r1, tc_r15_p, cnt, cons(ins, acc))
+        }
+    }
+}
+
+/// Fold `(150 224 0); [epilogue]; (21)` across non-ISR `irs`, returning `(cons total-cnt new-irs)`.
+// local
+fn xa_be_x64_mvclr_fold_irs(irs: Val, skip_m: Val, tc_r15_p: Val, tot: Val, acc: Val) -> Val {
+    if irs.is_none() {
+        cons(tot, reverse(acc))
+    } else {
+        let ir = head(irs);
+        let lbl = if (pairp(ir) && (head(head(ir)) == 0) && stringp(nth(1, head(ir)))) {
+            nth(1, head(ir))
+        } else {
+            ""
+        };
+        if ((!skip_m.is_none()) && skip_m.contains_key(lbl)) {
+            xa_be_x64_mvclr_fold_irs(tail(irs), skip_m, tc_r15_p, tot, cons(ir, acc))
+        } else {
+            let r = xa_be_x64_mvclr_fold_ir(ir, tc_r15_p, 0, None);
+            xa_be_x64_mvclr_fold_irs(tail(irs), skip_m, tc_r15_p, al_wrap((tot + head(r))), cons((if tail(r).is_none() { ir } else { tail(r) }), acc))
+        }
+    }
+}
+
+/// Under `-Os --lib` (non-`-g`), fold remaining `movq $0, %gs:0xe0; [epilogue]; ret` tails across `(rt-irs, u-irs)`
+/// into `jmp __xa_x64_mvclr_ret` when `>= 2` sites qualify; returns `(list rt-irs2 u-irs2 stub-ir)`.
+pub fn xa_be_x64_outline_mvclr_ret_skip(rt_irs: Val, u_irs: Val, skip_m: Val, tc_r15_p: Val) -> Val {
+    let r1 = xa_be_x64_mvclr_fold_irs(rt_irs, skip_m, tc_r15_p, 0, None);
+    let r2 = xa_be_x64_mvclr_fold_irs(u_irs, skip_m, tc_r15_p, head(r1), None);
+    if (head(r2) < 2) {
+        vec![rt_irs, u_irs, None]
+    } else {
+        vec![tail(r1), tail(r2), vec![vec![0, "__xa_x64_mvclr_ret"], vec![150, 224, 0], vec![21]]]
+    }
+}
+
+/// Collect label map of x86-64 `"isr"` functions so `-Os --lib` tail-outlining never rewrites ISR exits.
+pub fn xa_be_x64_isr_lbls(funcs: Val, fn_lbl_map: Val, m: Val) -> Val {
+    if funcs.is_none() {
+        m
+    } else {
+        let fn_ = head(funcs);
+        xa_be_x64_isr_lbls(tail(funcs), fn_lbl_map, if al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "isr"))) {
+            map_put(m, xa_be_x64_fn_lbl(xa_air_fn_name(fn_), fn_lbl_map), true)
+        } else {
+            m
+        })
+    }
 }
 

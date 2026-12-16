@@ -4380,7 +4380,21 @@ func xaireExecTerm(term XaaeAnyList, st XaaeState) any {
 				if (ok == nil) {
 					return alValues(nil, rvals)
 				} else if (rvals == nil) {
-					return alValues(nil, []any{alSym("trap"), kind, kind})
+					return alValues(nil, []any{
+						alSym("trap"),
+						kind,
+						func() any {
+							if alEqual(kind, "match_arity") {
+								return "Match error: corrupted ADT arity"
+							} else if alEqual(kind, "match_fail") {
+								return "Match failure"
+							} else if alEqual(kind, "type") {
+								return "Runtime type error\n"
+							} else {
+								return kind
+							}
+						}(),
+					})
 				} else {
 					okf, parts := xaireFmtTrapVals(rvals, dgen, mem, nil)
 					if (okf == nil) {

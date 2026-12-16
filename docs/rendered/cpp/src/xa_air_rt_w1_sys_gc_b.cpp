@@ -3162,6 +3162,13 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             int64_t{0},
             al_sym("live_t")
           )
+        ),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{73832})),
+          int64_t{0},
+          int64_t{0}
         )
       )
     ),
@@ -13403,13 +13410,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
-      sexp(
-        al_sym("let"),
-        sexp(sexp(al_sym("av"), al_sym("ptr"), sexp(al_sym("alloca"), int64_t{8}))),
-        sexp(al_sym("store"), al_sym("val"), al_sym("av"), int64_t{0}, al_sym("msg")),
-        sexp(al_sym("call-void"), "rt_b_error", int64_t{1}, al_sym("av")),
-        sexp(al_sym("ret"))
-      )
+      sexp(al_sym("tailcall"), "rt_b_error_str", al_sym("msg"))
     )
   );
 }

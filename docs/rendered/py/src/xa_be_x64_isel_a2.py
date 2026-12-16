@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 86 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -12,6 +12,7 @@ def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -713,31 +714,15 @@ def xa_be_x64_os_da_inst_p(ins):
         else None
     )
 
-# True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+# True when any block in `blocks[b..nb)` has a retreating CFG edge (scanning body `h.case`/`h.catch.enter` when `scan-p`).
 # local
-def xa_be_x64_os_da_irred_s(ss, b, rb, rn, idom):
-    if (ss is None):
+def xa_air_os_da_has_retreat_p(blocks, b: int, nb: int, blkidx, scan_p):
+    if (b >= nb):
         return None
-    elif al_truthy((
-        lambda rs:
-            (
-                al_bool((not (rs is None))) and
-                (al_bool((rs <= rb)) and al_bool((not al_truthy(xa_air_v_dom_p(head(ss), b, idom)))))
-            )
-    )(rn.get(head(ss)))):
+    elif al_truthy(xa_air_opt_licm_any_le_p(xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, scan_p), b)):
         return True
     else:
-        return xa_be_x64_os_da_irred_s(tail(ss), b, rb, rn, idom)
-
-# True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-# local
-def xa_be_x64_os_da_irred_p(rpo, blks, blkidx, rn, idom):
-    if (rpo is None):
-        return None
-    elif al_truthy(xa_be_x64_os_da_irred_s(xa_air_opt_blk_succs_opt(al_vec_ref(blks, head(rpo)), blkidx, None), head(rpo), rn.get(head(rpo)), rn, idom)):
-        return True
-    else:
-        return xa_be_x64_os_da_irred_p(tail(rpo), blks, blkidx, rn, idom)
+        return xa_air_os_da_has_retreat_p(blocks, al_wrap((b + 1)), nb, blkidx, scan_p)
 
 # Insert all block indices `ks` into loop-membership map `acc`.
 # local
@@ -747,14 +732,97 @@ def xa_be_x64_os_da_union(ks, acc):
     else:
         return xa_be_x64_os_da_union(tail(ks), map_put(acc, head(ks), True))
 
-# Compute the union of all natural loop bodies using a fresh visited map per header.
+# Clear `onstk[w] = 0` for all nodes `w` on Tarjan stack `tstk` down through `u`, returning updated `!i64-vec`.
 # local
-def xa_be_x64_os_da_loop_set(hdrs, hm, preds_m, rn, acc):
-    if (hdrs is None):
-        return acc
+# !unique: onstk: !i64-vec, -> !i64-vec
+def xa_air_os_da_scc_clr_onstk(u, tstk, onstk: list[int]) -> list[int]:
+    w = head(tstk)
+    os1: list[int] = i64_vec_set(onstk, w, 0)  # !unique
+    if al_num_eq(w, u):
+        return os1
     else:
-        body = xa_air_opt_licm_body_wl(hm.get(head(hdrs)), map_put({}, head(hdrs), True), preds_m, rn)
-        return xa_be_x64_os_da_loop_set(tail(hdrs), hm, preds_m, rn, xa_be_x64_os_da_union(map_keys(body), acc))
+        return xa_air_os_da_scc_clr_onstk(u, tail(tstk), os1)
+
+# Pop Tarjan stack `tstk` through `u`, returning `(cons rest-tstk cycle-members-or-nil)` (`sz >= 2`).
+# local
+def xa_air_os_da_scc_pop(u, tstk, comp, sz):
+    w = head(tstk)
+    ts1 = tail(tstk)
+    c1 = cons(w, comp)
+    s1 = al_wrap((sz + 1))
+    if al_num_eq(w, u):
+        return cons(ts1, (c1 if (s1 >= 2) else None))
+    else:
+        return xa_air_os_da_scc_pop(u, ts1, c1, s1)
+
+# Iterative Tarjan SCC DFS over `blocks[0..nb)` using complete `xa-air-opt-blk-succs-opt` edges (covering `switch`,
+# `h.case`, and `h.catch.enter`); marks every block on any cycle (SCC size >= 2 or self-loop) in `lset` in O(B+E).
+# local
+# !unique: disc: !i64-vec, low: !i64-vec, onstk: !i64-vec
+def xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, dfs, tstk, disc: list[int], low: list[int], onstk: list[int], timer, lset, next_r):
+    if (dfs is None):
+        if (next_r >= nb):
+            return lset
+        elif (al_vec_ref(disc, next_r) >= 0):
+            return xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, None, tstk, disc, low, onstk, timer, lset, al_wrap((next_r + 1)))
+        else:
+            d1: list[int] = i64_vec_set(disc, next_r, timer)  # !unique
+            l1: list[int] = i64_vec_set(low, next_r, timer)  # !unique
+            o1: list[int] = i64_vec_set(onstk, next_r, 1)  # !unique
+            ss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, next_r), blkidx, scan_p)
+            return xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, [cons(next_r, ss)], cons(next_r, tstk), d1, l1, o1, al_wrap((timer + 1)), lset, al_wrap((next_r + 1)))
+    else:
+        fr = head(dfs)
+        u = head(fr)
+        ss = tail(fr)
+        if (ss is None):
+            du = al_vec_ref(disc, u)
+            lu = al_vec_ref(low, u)
+            dfs1 = tail(dfs)
+            low1: list[int] = (
+                low
+                if (dfs1 is None)
+                else (
+                    lambda p:
+                        (lambda lp: (i64_vec_set(low, p, lu) if (lu < lp) else low))(al_vec_ref(low, p))
+                )(head(head(dfs1)))
+            )  # !unique
+            if al_num_eq(lu, du):
+                o1: list[int] = xa_air_os_da_scc_clr_onstk(u, tstk, onstk)  # !unique
+                pr = xa_air_os_da_scc_pop(u, tstk, None, 0)
+                ls1 = (lset if (tail(pr) is None) else xa_be_x64_os_da_union(tail(pr), lset))
+                return xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, dfs1, head(pr), disc, low1, o1, timer, ls1, next_r)
+            else:
+                return xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, dfs1, tstk, disc, low1, onstk, timer, lset, next_r)
+        else:
+            v = head(ss)
+            ss1 = tail(ss)
+            ls1 = (map_put(lset, u, True) if al_num_eq(v, u) else lset)
+            dv = al_vec_ref(disc, v)
+            if (dv < 0):
+                d1: list[int] = i64_vec_set(disc, v, timer)  # !unique
+                l1: list[int] = i64_vec_set(low, v, timer)  # !unique
+                o1: list[int] = i64_vec_set(onstk, v, 1)  # !unique
+                vss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, v), blkidx, scan_p)
+                return xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, cons(cons(v, vss), cons(cons(u, ss1), tail(dfs))), cons(v, tstk), d1, l1, o1, al_wrap((timer + 1)), ls1, next_r)
+            elif al_num_eq(al_vec_ref(onstk, v), 1):
+                lu = al_vec_ref(low, u)
+                l1: list[int] = (i64_vec_set(low, u, dv) if (dv < lu) else low)  # !unique
+                return xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, cons(cons(u, ss1), tail(dfs)), tstk, disc, l1, onstk, timer, ls1, next_r)
+            else:
+                return xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, cons(cons(u, ss1), tail(dfs)), tstk, disc, low, onstk, timer, ls1, next_r)
+
+# Shared `-Os` loop-block set for `alloc-direct` (AArch64 and x86-64): walks `switch`, `h.case`, and `h.catch.enter`
+# edges via O(B+E) iterative Tarjan SCC so nested, `h.case`, and irreducible cycles are all classified accurately.
+def xa_air_os_da_loop_set_ex(blocks, nb, blkidx):
+    scan_p = al_or(
+        xa_air_opt_has_handler_p(blocks, 0, nb),
+        lambda: xa_air_opt_l_ic_has_hcase_p(blocks, 0, nb)
+    )
+    if (not al_truthy(xa_air_os_da_has_retreat_p(blocks, 0, nb, blkidx, scan_p))):
+        return {}
+    else:
+        return xa_air_os_da_scc_dfs(blocks, nb, blkidx, scan_p, None, None, ([-1] * nb), ([0] * nb), ([0] * nb), 0, {}, 0)
 
 # Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
 # local
@@ -806,7 +874,7 @@ def xa_be_x64_os_da_rw_blks(blks, i: int, nb: int, lset, acc, chg):
         return xa_be_x64_os_da_rw_blks(blks, al_wrap((i + 1)), nb, lset, cons(nblk, acc), (chg if al_truthy(chg) else al_bool((not (niv is None)))))
 
 # Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
-# (bails on handlers, `h.case`, or irreducible cycles).
+# (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 def xa_be_x64_mark_os_direct_allocs(fn):
     at = xa_air_fn_attrs(fn)
     blocks = xa_air_fn_blocks(fn)
@@ -818,35 +886,7 @@ def xa_be_x64_mark_os_direct_allocs(fn):
         al_truthy(xa_air_v_has_attr_p(at, "isr"))):
         return fn
     else:
-        lset = (
-            {}
-            if (not al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx)))
-            else (
-                None
-                if (al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb)) or
-                    al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))
-                else (
-                    lambda pri:
-                        (
-                            lambda rpo:
-                                (
-                                    lambda idom:
-                                        (
-                                            lambda rn:
-                                                (
-                                                    lambda hm:
-                                                        (
-                                                            None
-                                                            if al_truthy(xa_be_x64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))
-                                                            else xa_be_x64_os_da_loop_set(map_keys(hm), hm, nth(0, pri), rn, {})
-                                                        )
-                                                )(xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, {}))
-                                        )(xa_air_opt_build_rpo_num(rpo, 0, {}))
-                                )(nth(2, pri))
-                        )(nth(1, pri))
-                )(xa_air_opt_blks_pri(blocks, blkidx))
-            )
-        )
+        lset = xa_air_os_da_loop_set_ex(blocks, nb, blkidx)
         if (lset is None):
             return fn
         else:

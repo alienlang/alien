@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 165 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 167 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_t2_a64_air_maps/2, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_fs_priv_op_p/1, xav_a64_chk_d4a_op/5, xav_a64_check_unpriv_d4a_fns/1, xav_a64_staged_window_err/6, xav_a64_clo_disp_ok_p/2, xav_a64_sink_err/6, xav_a64_cd_own_spill_p/2, xav_a64_check_ptr_escape/6, xav_a64_cd_stp_pre_p/1, xav_a64_check_store/7, xav_a64_step_cd/4, xav_a64_inst_policy_err/9, xav_a64_exit_ptr_err/3, xav_a64_build_mv_pub_set/2, xav_a64_fn_reads_mv_p/3, xav_a64_flags_merge/3, xav_a64_build_mv_sets/2, xav_a64_step_mv_flags/6, xav_a64_mir_fail_msg/5, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_off_ok_p/1, xav_a64_off_add/2, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_movw_k48/3, xav_a64_movk_k48/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_unwind_len/3, xav_a64_catch_tail_err/4, xav_a64_rmv_tail_err/5, xav_a64_gc_lsel_fix_p/3, xav_a64_gc_entry_fix_guards/2, xav_a64_sa_spoff_ub_store/4, xav_a64_sa_step_u8idx/4, xav_a64_sa_top_sum/1, xav_a64_sa_sum_or/2, xav_a64_sa_alu1_sp_p/1, xav_a64_sa_fail_closed/2, xav_a64_sa_ldp_tcm/7, xav_a64_sa_find_x1_spill/3, xav_a64_sa_tsink_mask/1, xav_a64_sa_generic_spoff/10, xav_a64_sa_str_base_mark_p/1, xav_a64_sa_vec_base_mark_p/1, xav_a64_sa_reg_shifted_p/2, xav_a64_sa_sh_set/3, xav_a64_sa_sh_alu1/6, xav_a64_sa_sh_alu2/7, xav_a64_sa_sh_movk/8, xav_a64_sa_sh_store/7, xav_a64_sa_blk_gen_post/14, xav_a64_sa_sh_generic/8, xav_a64_sa_alu1_x0k/7, xav_a64_sa_ret_errk/2, xav_a64_sa_sh_load_mem/9, xav_a64_sa_ret_sh_bits/5, xav_a64_sa_acc_sh/2, xav_a64_sa_call_ret_sh/6, xav_a64_sa_sh_apply_call/2, xav_a64_sa_str_len_ld_k/10, xav_a64_sa_oc_record/3, xav_a64_sa_sum_p10_union/2, xav_a64_sa_finalize_oc/2, xav_a64_sa_call_oc/15, xav_a64_sa_oc_bad_mask/5, xav_a64_sa_oc_hit/6, xav_a64_sa_oc_pack/6, xav_a64_sa_oc_ataken_stin/1, xav_a64_merge_oc_consts/5, xav_a64_sa_oc_ataken_gen/1]).
+-export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_t2_a64_air_maps/2, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_fs_priv_op_p/1, xav_a64_chk_d4a_op/5, xav_a64_check_unpriv_d4a_fns/1, xav_a64_staged_window_err/6, xav_a64_gc_err_val_bad_p/2, xav_a64_clo_disp_ok_p/2, xav_a64_sink_err/6, xav_a64_cd_own_spill_p/2, xav_a64_check_ptr_escape/6, xav_a64_cd_stp_pre_p/1, xav_a64_check_store/7, xav_a64_step_cd/4, xav_a64_inst_policy_err/9, xav_a64_exit_ptr_err/3, xav_a64_build_mv_pub_set/2, xav_a64_fn_reads_mv_p/3, xav_a64_flags_merge/3, xav_a64_build_mv_sets/2, xav_a64_step_mv_flags/6, xav_a64_mir_fail_msg/5, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_off_ok_p/1, xav_a64_off_add/2, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_movw_k48/3, xav_a64_movk_k48/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_unwind_len/3, xav_a64_catch_tail_err/4, xav_a64_rmv_tail_err/5, xav_a64_gc_lsel_fix_p/3, xav_a64_gc_entry_fix_guards/2, xav_a64_sa_spoff_ub_store/4, xav_a64_sa_step_u8idx/4, xav_a64_sa_top_sum/1, xav_a64_sa_sum_or/2, xav_a64_sa_alu1_sp_p/1, xav_a64_sa_fail_closed/2, xav_a64_sa_ldp_tcm/7, xav_a64_sa_find_x1_spill/3, xav_a64_sa_tsink_mask/1, xav_a64_sa_generic_spoff/10, xav_a64_sa_str_base_mark_p/1, xav_a64_sa_vec_base_mark_p/1, xav_a64_sa_reg_shifted_p/2, xav_a64_sa_sh_set/3, xav_a64_sa_sh_alu1/6, xav_a64_sa_sh_alu2/7, xav_a64_sa_sh_movk/8, xav_a64_sa_sh_store/7, xav_a64_sa_blk_gen_post/14, xav_a64_sa_sh_generic/8, xav_a64_sa_alu1_x0k/7, xav_a64_sa_ret_errk/2, xav_a64_sa_sh_load_mem/9, xav_a64_sa_ret_sh_bits/5, xav_a64_sa_acc_sh/2, xav_a64_sa_call_ret_sh/6, xav_a64_sa_sh_apply_call/2, xav_a64_sa_str_len_ld_k/10, xav_a64_sa_oc_record/3, xav_a64_sa_sum_p10_union/2, xav_a64_sa_finalize_oc/2, xav_a64_sa_call_oc/15, xav_a64_sa_oc_bad_mask/5, xav_a64_sa_oc_hit/6, xav_a64_sa_oc_pack/6, xav_a64_sa_oc_ataken_stin/1, xav_a64_merge_oc_consts/5, xav_a64_sa_oc_ataken_gen/1]).
 
 %% True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
 %% `crec-m`).
@@ -725,6 +725,31 @@ xav_a64_arg_bad_msg(Bad, PmPtr, Tgt, FnName, Idx) ->
     false -> "call-clobbered dead register passed in x"
 end ++ al_str(R) ++ " to " ++ Tgt).
 
+%% True when `tgt` is `rt_err_val`/`rt_err_i64_val` and `x0` holds a raw/unboxed/forged-tag value (`rr` bit 0).
+% -spec xav_a64_gc_err_val_bad_p(any(), list()) -> boolean().
+xav_a64_gc_err_val_bad_p(Tgt, St) ->
+    (is_list(Tgt) andalso
+        ((Tgt =:= "rt_err_val") orelse (Tgt =:= "rt_err_i64_val")) andalso
+        (not ((al_at(St, 4) band 1) =:= 0))).
+
+%% True when `st` proves `x0` holds an exact integer constant (`k48`) with a forged heap-pointer tag (`1..6`, excl. `nil`=7; `t` is `rt_val_t`).
+% local
+% -spec xav_a64_forged_val_p(list()) -> boolean().
+xav_a64_forged_val_p(St) ->
+    case maps:is_key(0, al_at(St, 13)) of
+        true ->
+            begin
+                V = maps:get(0, al_at(St, 13), nil),
+                Tg = (V band 7),
+                case al_truthy(xav_a64_k48_p(V)) of
+                    true ->
+                        ((not (Tg =:= 0)) andalso (not (V =:= 7)));
+                    false -> nil
+                end
+            end;
+        false -> nil
+    end.
+
 %% Check argument pointer and call-clobbered-dead provenance for direct `rt_*` and user calls/tail branches on AArch64:
 %% enforces staged-array windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and
 %% rejects frame/stack/TC/catch pointers or call-clobbered dead values in active argument GPRs of fixed-arity `rt_*`
@@ -807,13 +832,16 @@ xav_a64_rt_arg_err(Tgt, St, Ctx, FnName, Idx) ->
                                 true -> "";
                                 false -> xav_a64_arg_bad_msg(Bad_2, PmPtr, Tgt, FnName, Idx)
                             end;
-                            false -> case (Pm8 =:= 0) of
-                                true -> "";
-                                false -> case (Tgt =:= "rt_err_i64_val") of
-                                    true -> case ((Pm8 band 1) =:= 0) of
-                                        true -> "";
-                                        false -> xav_a64_arg_bad_msg(1, PmPtr, Tgt, FnName, Idx)
-                                    end;
+                            false -> case ((Tgt =:= "rt_err_i64_val") orelse (Tgt =:= "rt_err_val")) of
+                                true -> case (not ((Pm8 band 1) =:= 0)) of
+                                    true -> xav_a64_arg_bad_msg(1, PmPtr, Tgt, FnName, Idx);
+                                    false -> case al_truthy(xav_a64_forged_val_p(St)) of
+                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forged tagged constant in x0 passed to " ++ Tgt);
+                                        false -> ""
+                                    end
+                                end;
+                                false -> case (Pm8 =:= 0) of
+                                    true -> "";
                                     false -> case ((Tgt =:= "rt_tail_guard") orelse
                                         (Tgt =:= "rt_unwind_return") orelse
                                         al_truthy(xav_a64_trap_lbl_p(Tgt))) of

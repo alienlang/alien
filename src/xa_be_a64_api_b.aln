@@ -1919,6 +1919,7 @@
        (or (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val")
            (equal tgt "rt_div_zero") (equal tgt "rt_fx_ovf")
            (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_err_type")
+           (equal tgt "rt_err_match_arity") (equal tgt "rt_err_match_fail")
            (equal tgt "rt_err_pair") (equal tgt "rt_err_not_num")
            (equal tgt "rt_err_i64_val") (equal tgt "rt_err_arity")
            (equal tgt "rt_sb_stack_err") (equal tgt "rt_sb_cap_err")
@@ -2308,7 +2309,8 @@
              (ir-thr (xa-be-a64-peep-thread-jmps-late ir-scm bp-lbls))
              (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
              (ir-post (if isr-p ir-thr (xa-be-a64-peep-post ir-thr)))
-             (ir-pair (if leaf-cabi-p ir-post (xa-be-a64-peep-pair-ldst-bp ir-post (or has-vol isr-p) bp-lbls)))
+             (ir-sprel (if (or isr-p leaf-cabi-p ev-p) ir-post (xa-be-a64-sp-rel-deep-slots ir-post fr)))
+             (ir-pair (if leaf-cabi-p ir-sprel (xa-be-a64-peep-pair-ldst-bp ir-sprel (or has-vol isr-p) bp-lbls)))
              (ir-relo (if isr-p ir-pair (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil)))
              (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc"))
              (single-ret-p (and no-tc-p (not raw-mv-p) (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
@@ -2320,7 +2322,10 @@
              (tot-bytes (xa-be-a64-fr-tot-below fr))
              (ir-list0 (if (or isr-p leaf-cabi-p) ir-pp
                          (xa-be-a64-compact-raw-frame ir-pp no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m)))
-             (ir-list (if isr-p ir-list0 (xa-be-a64-peep-strip-ft-b ir-list0)))
+             (ir-dts (if (or isr-p leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks))
+                       ir-list0
+                       (xa-be-a64-dedup-trap-stubs ir-list0)))
+             (ir-list (if isr-p ir-dts (xa-be-a64-peep-strip-ft-b ir-dts)))
              (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
              (chk (if check-p
                     (xa-be-a64-check-ir-full ir-list (xa-be-a64-fr-counted-p fr) n-gc-slots noguard-p min-guard)

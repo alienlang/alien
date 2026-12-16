@@ -964,10 +964,12 @@
       (xa-be-a64-sv-nomv-drop ir nil)
       ir)))
 
-;; True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`), so it must not enter `sv-m`.
+;; True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `no-tc`, `sv-nomv`, `sv-nomv-a64`, or `sv-clean-x64`),
+;; so callers must not assume `gs:[224] == 0` on return.
 (def xa-air-fn-no-sv-clear-p (fn)
   (let ((attrs (xa-air-fn-attrs fn)))
     (or (xa-air-int-fn-raw-mv-p fn)
+        (xa-air-v-has-attr-p attrs "no-tc")
         (xa-air-v-has-attr-p attrs "sv-nomv")
         (xa-air-v-has-attr-p attrs "sv-nomv-a64")
         (xa-air-v-has-attr-p attrs "sv-clean-x64"))))
@@ -2806,3 +2808,87 @@
              (preds-m (if (null pri) (map) (nth 0 pri)))
              (bmap (xa-be-a64-fq-apply bids blocks preds-m vqm (xa-air-fn-valtbl fn) (map) (map) (map))))
         (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec (xa-be-a64-w256-out-blks blocks bmap 0 nb nil)))))))
+
+;; True when `tgt` is a zero-argument noreturn AArch64 runtime trap symbol safe for per-function cold stub dedup.
+(def xa-be-a64-zero-arg-trap-p (tgt)
+  (and (stringp tgt)
+       (or (equal tgt "rt_err_type") (equal tgt "rt_err_pair") (equal tgt "rt_err_not_num")
+           (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_vec") (equal tgt "rt_err_notfn")
+           (equal tgt "rt_prim_oob") (equal tgt "rt_div_zero") (equal tgt "rt_err_arity")
+           (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_sb_cap_err") (equal tgt "rt_sb_stack_err")
+           (equal tgt "rt_err_match_arity") (equal tgt "rt_err_match_fail")
+           (equal tgt "rt_sandbox_fuel_err") (equal tgt "rt_gc_oom"))))
+
+;; True when `ins` is a dead pure caller-saved scratch move into `x0..x17` before a 0-arg noreturn trap.
+(def- xa-be-a64-dts-dead-arg-p (ins)
+  (let ((op (car ins)))
+    (and (or (eq op 'mov-rr) (eq op 'movz) (eq op 'movn) (eq op 'movk))
+         (numberp (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 17))))
+
+;; Match `[0..6 dead x0..x17 moves] + [(stp-pre 29 30 31 -2) (mov-rr 29 31)] + (bl zero-arg-trap) + (brk 0)` at `xs`;
+;; returns `(list key clean-body rest-after-brk had-dead-p)` or nil.
+(def- xa-be-a64-dts-match (xs n)
+  (cond
+    ((or (null xs) (fx> n 6)) nil)
+    ((and (eq (car (car xs)) 'bl) (xa-be-a64-zero-arg-trap-p (nth 1 (car xs)))
+          (pairp (cdr xs)) (equal (cadr xs) '(brk 0)))
+     (list (cat "t:" (nth 1 (car xs))) (list (car xs) '(brk 0)) (cddr xs) (fx> n 0)))
+    ((and (equal (car xs) '(stp-pre 29 30 31 -2)) (pairp (cdr xs)) (equal (cadr xs) '(mov-rr 29 31))
+          (pairp (cddr xs)) (eq (car (nth 2 xs)) 'bl) (xa-be-a64-zero-arg-trap-p (nth 1 (nth 2 xs)))
+          (pairp (cdr (cddr xs))) (equal (nth 3 xs) '(brk 0)))
+     (list (cat "ft:" (nth 1 (nth 2 xs)))
+           (list '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (nth 2 xs) '(brk 0))
+           (cddr (cddr xs)) (fx> n 0)))
+    ((xa-be-a64-dts-dead-arg-p (car xs)) (xa-be-a64-dts-match (cdr xs) (fx+ n 1)))
+    (t nil)))
+
+;; Scan `xs` for duplicate or dead-arg-prefixed unreachable-by-fallthrough local-labeled 0-arg cold trap stubs;
+;; returns `(cons dup-m clean-m)` where `dup-m` maps `L_dup -> L_canon` and `clean-m` marks canonical stubs to strip.
+(def- xa-be-a64-dts-scan (xs prev-nf nonbr-m seen dup-m clean-m)
+  (if (null xs)
+    (cons dup-m clean-m)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (if (and prev-nf (eq op 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has nonbr-m (nth 1 ins))))
+        (let ((mt (xa-be-a64-dts-match r1 0)))
+          (if (null mt)
+            (xa-be-a64-dts-scan r1 nil nonbr-m seen dup-m clean-m)
+            (let* ((lbl (nth 1 ins)) (c (get seen (nth 0 mt))))
+              (if (null c)
+                (xa-be-a64-dts-scan (nth 2 mt) t nonbr-m (put seen (nth 0 mt) lbl) dup-m
+                  (if (nth 3 mt) (put clean-m lbl (nth 1 mt)) clean-m))
+                (xa-be-a64-dts-scan (nth 2 mt) t nonbr-m seen (put dup-m lbl c) clean-m)))))
+        (xa-be-a64-dts-scan r1 (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk))
+          nonbr-m seen dup-m clean-m)))))
+
+;; Rewrite branch targets via `dup-m`, drop duplicate 0-arg trap stubs, and strip dead arg moves on canonical stubs.
+(def- xa-be-a64-dts-rw (xs dup-m clean-m acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (eq op 'lbl) (has dup-m (nth 1 ins)))
+         (let ((mt (xa-be-a64-dts-match r1 0)))
+           (if (null mt) (xa-be-a64-dts-rw r1 dup-m clean-m (cons ins acc))
+             (xa-be-a64-dts-rw (nth 2 mt) dup-m clean-m acc))))
+        ((and (eq op 'lbl) (has clean-m (nth 1 ins)))
+         (let ((mt (xa-be-a64-dts-match r1 0)))
+           (if (null mt) (xa-be-a64-dts-rw r1 dup-m clean-m (cons ins acc))
+             (xa-be-a64-dts-rw (nth 2 mt) dup-m clean-m (xa-rev-prepend (nth 1 mt) (cons ins acc))))))
+        ((or (eq op 'b) (eq op 'b-far))
+         (let ((h (get dup-m (nth 1 ins)))) (xa-be-a64-dts-rw r1 dup-m clean-m (cons (if (null h) ins (list op h)) acc))))
+        ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far) (eq op 'cbnz) (eq op 'cbnz-far))
+         (let ((h (get dup-m (nth 2 ins)))) (xa-be-a64-dts-rw r1 dup-m clean-m (cons (if (null h) ins (list op (nth 1 ins) h)) acc))))
+        ((or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far))
+         (let ((h (get dup-m (nth 3 ins)))) (xa-be-a64-dts-rw r1 dup-m clean-m (cons (if (null h) ins (list op (nth 1 ins) (nth 2 ins) h)) acc))))
+        (t (xa-be-a64-dts-rw r1 dup-m clean-m (cons ins acc)))))))
+
+;; Late AArch64 MIR trap-stub deduplication (after shrink-wrap / post-peep): strips dead caller-saved arg setup moves
+;; before 0-arg noreturn traps and folds duplicate cold stubs per handler-free function.
+(def xa-be-a64-dedup-trap-stubs (ir)
+  (if (or (null ir) (fx< (xa-be-a64-ir-count-op-loop ir 'brk 0) 2) (xa-be-a64-peep-has-catch-top-p ir))
+    ir
+    (let* ((nonbr-m (xa-be-a64-peep-trap-nonbr-refs ir (map)))
+           (sc (xa-be-a64-dts-scan ir nil nonbr-m (map) (map) (map))))
+      (if (and (fx= (map-len (car sc)) 0) (fx= (map-len (cdr sc)) 0))
+        ir
+        (xa-be-a64-dts-rw ir (car sc) (cdr sc) nil)))))

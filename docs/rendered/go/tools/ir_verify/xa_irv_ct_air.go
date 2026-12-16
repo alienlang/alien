@@ -1853,6 +1853,9 @@ func xctRtErrAbortP(name string) bool {
 			alEqual(name, "rt_err_user") ||
 			alEqual(name, "rt_err_type") ||
 			alEqual(name, "rt_err_type_val") ||
+			alEqual(name, "rt_err_match_arity") ||
+			alEqual(name, "rt_err_match_fail") ||
+			alEqual(name, "rt_err_val") ||
 			alEqual(name, "rt_err_i64raw_ovf") ||
 			alEqual(name, "rt_err_i64_val") ||
 			alEqual(name, "rt_err_catch_depth") ||

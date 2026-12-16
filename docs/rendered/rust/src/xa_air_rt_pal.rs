@@ -7308,6 +7308,11 @@ fn xa_air_rt_pal_lib_exit_trim_routines() -> Val {
                 ]
             ],
             vec![
+                sym("if"),
+                vec![sym("or"), vec![sym("!="), vec![sym("and"), sym("hdr"), 4], 0], sym("in_old")],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73832]], 0, 1]
+            ],
+            vec![
                 sym("$x11"),
                 vec![
                     sym("or"),
@@ -7412,7 +7417,7 @@ fn xa_air_rt_pal_lib_exit_trim_routines() -> Val {
                     0
                 ],
                 sym("u_los"),
-                vec![sym("call"), "rt_lib_tc_los_bytes", sym("tc")],
+                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69992]], 0],
                 sym("u_ten"),
                 vec![
                     sym("if"),
@@ -7500,7 +7505,7 @@ fn xa_air_rt_pal_lib_exit_trim_routines() -> Val {
                     ]
                 ]
             ],
-            vec![sym("$x2"), sym("pool_b"), 0, sym("nf"), 8388608, sym("nf_loc"), 8388608]
+            vec![sym("$x2"), sym("pool_b"), 0, sym("nf"), 4194304, sym("nf_loc"), 4194304]
         ],
         vec![
             sym("if"),
@@ -7601,7 +7606,7 @@ fn xa_air_rt_pal_lib_exit_trim_routines() -> Val {
                     sym("l1"),
                     vec![sym("tc-load"), sym("gc-bytes-live")],
                     sym("l2"),
-                    vec![sym("call"), "rt_lib_tc_los_bytes", sym("tc")]
+                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 69992]], 0]
                 ],
                 vec![
                     sym("store"),
@@ -7614,7 +7619,8 @@ fn xa_air_rt_pal_lib_exit_trim_routines() -> Val {
                         9223372036854775807,
                         vec![sym("+"), sym("l1"), sym("l2")]
                     ]
-                ]
+                ],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73832]], 0, 0]
             ]
         ],
         vec![
@@ -7716,7 +7722,7 @@ fn xa_air_rt_pal_lib_exit_trim_routines() -> Val {
                         sym("u_old"),
                         vec![sym("-"), vec![sym("tc-load"), sym("old-bump")], vec![sym("tc-load"), sym("old-start")]],
                         sym("nf_loc"),
-                        8388608
+                        4194304
                     ],
                     vec![
                         sym("impl"),

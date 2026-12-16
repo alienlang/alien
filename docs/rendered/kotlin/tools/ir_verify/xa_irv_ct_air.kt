@@ -1745,6 +1745,9 @@ private fun xctRtErrAbortP(name: String): Boolean {
             name == "rt_err_user" ||
             name == "rt_err_type" ||
             name == "rt_err_type_val" ||
+            name == "rt_err_match_arity" ||
+            name == "rt_err_match_fail" ||
+            name == "rt_err_val" ||
             name == "rt_err_i64raw_ovf" ||
             name == "rt_err_i64_val" ||
             name == "rt_err_catch_depth" ||

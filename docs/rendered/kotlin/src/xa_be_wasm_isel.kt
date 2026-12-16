@@ -217,7 +217,20 @@ fun xaBeWasmDataConst(lbl: Any?, boxed: Any?, fx: Any?, mc: Any?, acc: Any?): An
     val dm = fx["dm"]
     val entry = if (dm == null) null else dm[lbl]
     if (entry == null) {
-        error("unsupported on wasm32: unresolved AIR data label " + lbl.toString())
+        when {
+            lbl == "rt_d_msg_match_arity" -> {
+                return xaBeWasmStrConst("Match error: corrupted ADT arity", mc, acc)
+            }
+            lbl == "rt_d_msg_match_fail" -> {
+                return xaBeWasmStrConst("Match failure", mc, acc)
+            }
+            lbl == "rt_d_msg_type" -> {
+                return xaBeWasmStrConst("Runtime type error\n", mc, acc)
+            }
+            else -> {
+                error("unsupported on wasm32: unresolved AIR data label " + lbl.toString())
+            }
+        }
     } else {
         val kind = nth(0L, entry)
         val payload = nth(1L, entry)
@@ -4153,7 +4166,7 @@ private fun xaBeWasmPcpSinkSet(pRev: Any?, after: Any?, np: Any?, gcnt: Any?, st
 }
 
 // Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
-private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, cstk: Any?, acc: Any?, chg: Any?): Any? {
+private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, compactP: Any?, cstk: Any?, acc: Any?, chg: Any?): Any? {
     if (xs == null) {
         return Pair(acc, chg)
     } else {
@@ -4182,12 +4195,12 @@ private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, cstk
                         }
                     }
                     if (m != null) {
-                        return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, cstk, m.second, true)
+                        return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, compactP, cstk, m.second, true)
                     } else {
-                        return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, cstk, Pair(x, acc), chg)
+                        return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, compactP, cstk, Pair(x, acc), chg)
                     }
                 } else {
-                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, cstk, Pair(x, acc), chg)
+                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, compactP, cstk, Pair(x, acc), chg)
                 }
             }
             (x == 65L || x == 66L) -> {
@@ -4197,25 +4210,54 @@ private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, cstk
                     (xaBeWasmPcpSinkSet(cp0.second, cp0.first, np, gcnt, stubM, acc)) != null ||
                     (xaBeWasmPcpSink2(cp0.second, cp0.first, np, gcnt, stubM, acc)) != null)
                 if (m != null) {
-                    return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, cstk, m.second, true)
+                    return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, compactP, cstk, m.second, true)
                 } else {
-                    return xaBeWasmPcpExtPass(cp0.first, np, gcnt, stubM, cstk, xaObjWasmBs(reverse(cp0.second), acc), chg)
+                    return xaBeWasmPcpExtPass(
+                        cp0.first,
+                        np,
+                        gcnt,
+                        stubM,
+                        compactP,
+                        cstk,
+                        xaObjWasmBs(reverse(cp0.second), acc),
+                        chg
+                    )
                 }
             }
             x == 69L -> {
                 val m = xaBeWasmPcpEqz(xs.second, cstk, acc)
                 if (m != null) {
-                    return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, cstk, m.second, true)
+                    return xaBeWasmPcpExtPass(m.first, np, gcnt, stubM, compactP, cstk, m.second, true)
                 } else {
-                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, cstk, Pair(69L, acc), chg)
+                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, compactP, cstk, Pair(69L, acc), chg)
                 }
             }
             x == 167L -> {
                 val m = xaBeWasmPeepWrapExt(xs.second, acc)
                 if (m != null) {
-                    return xaBeWasmPcpExtPass(nth(0L, m), np, gcnt, stubM, cstk, nth(2L, m), true)
+                    return xaBeWasmPcpExtPass(nth(0L, m), np, gcnt, stubM, compactP, cstk, nth(2L, m), true)
                 } else {
-                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, cstk, Pair(167L, acc), chg)
+                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, compactP, cstk, Pair(167L, acc), chg)
+                }
+            }
+            (compactP != null && x == 15L && cstk == null && (xaBeWasmPcpNext(xs.second, null)) == null) -> {
+                return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, compactP, cstk, acc, true)
+            }
+            x == 5L -> {
+                val nx = if (pairp(cstk) && cstk.first == 3L) xaBeWasmPcpNext(xs.second, null) else null
+                if (nx != null && !pairp(nx.first.first) && nx.first.first == 11L) {
+                    return xaBeWasmPcpExtPass(
+                        nx.first,
+                        np,
+                        gcnt,
+                        stubM,
+                        compactP,
+                        cstk,
+                        xaObjWasmBs(reverse(nx.second), acc),
+                        true
+                    )
+                } else {
+                    return xaBeWasmPcpExtPass(xs.second, np, gcnt, stubM, compactP, cstk, Pair(5L, acc), chg)
                 }
             }
             else -> {
@@ -4228,7 +4270,10 @@ private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, cstk
                         x == 3L -> {
                             Pair(if (pairp(xs.second) && !pairp(cadr(xs)) && cadr(xs) == 64L) 1L else 2L, cstk)
                         }
-                        (x == 4L || x == 6L) -> {
+                        x == 4L -> {
+                            Pair(if (pairp(xs.second) && !pairp(cadr(xs)) && cadr(xs) == 64L) 3L else 2L, cstk)
+                        }
+                        x == 6L -> {
                             Pair(2L, cstk)
                         }
                         (x == 11L || x == 24L) -> {
@@ -4243,30 +4288,30 @@ private fun xaBeWasmPcpExtPass(xs: Any?, np: Any?, gcnt: Any?, stubM: Any?, cstk
                         }
                     }
                 }
-                return xaBeWasmPcpExtPass(cp.first, np, gcnt, stubM, cstk2, cp.second, chg)
+                return xaBeWasmPcpExtPass(cp.first, np, gcnt, stubM, compactP, cstk2, cp.second, chg)
             }
         }
     }
 }
 
 // Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
-private fun xaBeWasmPcpExtFix(crev: Any?, np: Any?, stubM: Any?, fuel: Any?): Any? {
+private fun xaBeWasmPcpExtFix(crev: Any?, np: Any?, stubM: Any?, compactP: Any?, fuel: Any?): Any? {
     if (fuel <= 0L) {
         return crev
     } else {
         val fwd = reverse(crev)
         val gcnt = xaBeWasmPcpGcnt(fwd, emptyMap())
-        val r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, null, null, null)
+        val r = xaBeWasmPcpExtPass(fwd, np, gcnt, stubM, compactP, null, null, null)
         if (!(r.second != null)) {
             return r.first
         } else {
-            return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(r.first), np, stubM, fuel - 1L)
+            return xaBeWasmPcpExtFix(xaBeWasmPostColorPeep(r.first), np, stubM, compactP, fuel - 1L)
         }
     }
 }
 
-// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0) on `crev`.
-fun xaBeWasmPcpExt(crev: Any?, np: Any?, stubM: Any?): Any? {
-    return xaBeWasmPcpExtFix(crev, np, stubM, 4L)
+// Run extended post-coloring peepholes (tee-set-get, duplicate const/get stores, generalized spg, i64ne0, tail-ret) on `crev`.
+fun xaBeWasmPcpExt(crev: Any?, np: Any?, stubM: Any?, compactP: Any?): Any? {
+    return xaBeWasmPcpExtFix(crev, np, stubM, compactP, 4L)
 }
 

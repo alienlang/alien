@@ -1087,13 +1087,7 @@
       (if (!= (and (val->i64 msg) 7) 2) (set! msg (data "rt_d_msg_error")))
       (if (or (!= (tc-load sandbox) 0) (!= (load i64 (i64->ptr (+ (tc-load base) 63392)) 0) 0))
         (tailcall "rt_fatal_str" msg))
-      (call-void "rt_restore_heap_regs")
-      (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
-      (call-void "rt_write_cstr" 2 msg)
-      (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
-      (call-void "rt_print_backtrace")
-      (sys-void exit_group 1)
-      (ret))
+      (tailcall "rt_fatal_str_ex" msg 1))
     (routine "rt_b_error" ((argc i64) (argv ptr))
       ->
       ()
@@ -1114,9 +1108,16 @@
         (call-void "rt_print_backtrace")
         (sys-void exit_group 1)
         (ret)))
-    (routine "rt_b_sys_time_ns" ()
-      ->
-      (val)
+    ;; Single-argument user error trap (`(error v)`) taking `v` directly in a register without argv staging.
+    (routine "rt_err_val" ((arg val)) -> ()
+      (attrs noguard noreturn)
+      (if (== (and (val->i64 arg) 7) 2)
+        (tailcall "rt_fatal_str_ex" arg 1))
+      (call-void "rt_restore_heap_regs")
+      (let ((s val (call "rt_b_format_sexp" arg)))
+        (tailcall "rt_fatal_str_ex" s 1)))
+
+    (routine "rt_b_sys_time_ns" () -> (val)
       (let ((ts ptr (alloca 16)))
         ($x3 ts 0 0 8 0)
         ($x8

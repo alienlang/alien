@@ -6330,6 +6330,11 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                 )
             ),
             listOf(
+                "if",
+                listOf("or", listOf("!=", listOf("and", "hdr", 4L), 0L), "in_old"),
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73832L)), 0L, 1L)
+            ),
+            listOf(
                 "\$x11",
                 listOf(
                     "or",
@@ -6419,7 +6424,7 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                     0L
                 ),
                 "u_los",
-                listOf("call", "rt_lib_tc_los_bytes", "tc"),
+                listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L),
                 "u_ten",
                 listOf(
                     "if",
@@ -6488,7 +6493,7 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                     listOf("or", listOf("u>", "u_nur", "thr"), listOf("u>", "delta_ten", "thr"))
                 )
             ),
-            listOf("\$x2", "pool_b", 0L, "nf", 8388608L, "nf_loc", 8388608L)
+            listOf("\$x2", "pool_b", 0L, "nf", 4194304L, "nf_loc", 4194304L)
         ),
         listOf(
             "if",
@@ -6574,7 +6579,7 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                     "l1",
                     listOf("tc-load", "gc-bytes-live"),
                     "l2",
-                    listOf("call", "rt_lib_tc_los_bytes", "tc")
+                    listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 69992L)), 0L)
                 ),
                 listOf(
                     "store",
@@ -6587,7 +6592,8 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                         9223372036854775807L,
                         listOf("+", "l1", "l2")
                     )
-                )
+                ),
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73832L)), 0L, 0L)
             )
         ),
         listOf(
@@ -6677,7 +6683,7 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                         "u_old",
                         listOf("-", listOf("tc-load", "old-bump"), listOf("tc-load", "old-start")),
                         "nf_loc",
-                        8388608L
+                        4194304L
                     ),
                     listOf(
                         "impl",

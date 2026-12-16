@@ -86,10 +86,19 @@
             (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" roots) link-mode index)
             r1))))))
 
+;; True when every `rt_err_*` symbol in `xs` is present in template map `recs` or alias map `als`.
+(def- xa-air-m4b-tmpl-has-errs-p (xs recs als)
+  (cond
+    ((null xs) t)
+    ((and (stringp (car xs)) (string-eq-at (car xs) 0 "rt_err_")
+          (not (xa-sb-has-p (car xs) recs)) (not (xa-sb-has-p (car xs) als)))
+     nil)
+    (t (xa-air-m4b-tmpl-has-errs-p (cdr xs) recs als))))
+
 ;; Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
 (def- xa-air-m4b-select-rt-tmpl-alts (index u-refs roots bclo-tbl prep compact-p alts par-p)
   (let ((li (xa-air-m4b-tmpl-standalone-link-info-alts index alts)))
-    (if (null li)
+    (if (or (null li) (not (xa-air-m4b-tmpl-has-errs-p u-refs (nth 2 li) (cadr li))))
       nil
       (let* ((rnames (car li))
              (recs (nth 2 li))

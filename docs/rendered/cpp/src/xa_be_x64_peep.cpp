@@ -2070,72 +2070,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                   return al_and(
                     (al_at_c<2>(lbl) == int64_t{95}),
                     [&]() -> AlVal {
-                      return [&]() -> AlVal {
-                        const auto xar_case_k = al_at_c<3>(lbl);
-                        if (al_is_int(xar_case_k)) {
-                          switch (al_int(xar_case_k)) {
-                            case int64_t{97}:
-                            {
-                              return (al_equal(lbl, "rt_add2") || al_equal(lbl, "rt_add2_fold"));
-                            }
-                            case int64_t{98}:
-                            {
-                              return (al_equal(lbl, "rt_b_vec_ref") ||
-                                al_equal(lbl, "rt_b_at") ||
-                                al_equal(lbl, "rt_b_cons") ||
-                                al_equal(lbl, "rt_b_vec2") ||
-                                al_equal(lbl, "rt_b_equal") ||
-                                al_equal(lbl, "rt_b_str_eq") ||
-                                al_equal(lbl, "rt_b_bytes_skip_ws") ||
-                                al_equal(lbl, "rt_b_bytes_find_html_special") ||
-                                al_equal(lbl, "rt_b_bytes_scan_atom") ||
-                                al_equal(lbl, "rt_b_bytes_find_byte") ||
-                                al_equal(lbl, "rt_b_map_get") ||
-                                al_equal(lbl, "rt_b_map_put") ||
-                                al_equal(lbl, "rt_b_map_get_id_sub") ||
-                                al_equal(lbl, "rt_b_map_get_sym_raw") ||
-                                al_equal(lbl, "rt_b_map_has_sym_raw") ||
-                                al_equal(lbl, "rt_b_map_get_str_sub") ||
-                                al_equal(lbl, "rt_b_reverse") ||
-                                al_equal(lbl, "rt_b_substring"));
-                            }
-                            case int64_t{99}:
-                            {
-                              return al_equal(lbl, "rt_cmp");
-                            }
-                            case int64_t{100}:
-                            {
-                              return al_equal(lbl, "rt_div2");
-                            }
-                            case int64_t{101}:
-                            {
-                              return al_equal(lbl, "rt_equal_bool");
-                            }
-                            case int64_t{102}:
-                            {
-                              return al_equal(lbl, "rt_fbip_reverse");
-                            }
-                            case int64_t{109}:
-                            {
-                              return (al_equal(lbl, "rt_mul2") || al_equal(lbl, "rt_mod2") || al_equal(lbl, "rt_mul2_fold"));
-                            }
-                            case int64_t{110}:
-                            {
-                              return al_equal(lbl, "rt_neg");
-                            }
-                            case int64_t{115}:
-                            {
-                              return (al_equal(lbl, "rt_sub2") ||
-                                al_equal(lbl, "rt_str_append2") ||
-                                al_equal(lbl, "rt_sub2_fold") ||
-                                al_equal(lbl, "rt_str_range_to_sym") ||
-                                al_equal(lbl, "rt_str_range_to_str"));
-                            }
-                            default: break;
-                          }
-                        }
-                        return nullptr;
-                      }();
+                      return xa_set_has(
+                        lbl,
+                        " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_str "
+                      );
                     }
                   );
                 }
@@ -7272,6 +7210,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(nm, "rt_err_i64raw_ovf") ||
       al_equal(nm, "rt_err_type") ||
       al_equal(nm, "rt_err_type_val") ||
+      al_equal(nm, "rt_err_match_arity") ||
+      al_equal(nm, "rt_err_match_fail") ||
       al_equal(nm, "rt_err_not_num") ||
       al_equal(nm, "rt_err_not_num_val") ||
       al_equal(nm, "rt_err_pair") ||

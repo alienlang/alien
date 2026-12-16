@@ -6515,6 +6515,71 @@ private func xavA64NegSaOcBcsFtCases(_ cStr: [Any]) -> [Any] {
                 nil
             ),
             "forbidden store through static code/data label address x0"
+        ],
+        [
+            "a64-neg-s7-err-val-fp",
+            true,
+            xavA64Dump(
+                "xfn_s7_a64_errv",
+                [
+                    ["lbl", "xfn_s7_a64_errv"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["mov-rr", 0, 29],
+                    ["bl", "rt_err_val"],
+                    ["brk", 0]
+                ]
+            ),
+            "frame/stack/TC pointer"
+        ],
+        [
+            "a64-neg-s7-err-val-forged-imm",
+            true,
+            xavA64Dump(
+                "xfn_s7_a64_errv_imm",
+                [
+                    ["lbl", "xfn_s7_a64_errv_imm"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["movz", 0, 4098, 0],
+                    ["bl", "rt_err_val"],
+                    ["brk", 0]
+                ]
+            ),
+            "forged"
+        ],
+        [
+            "a64-neg-s7-err-val-tail-raw",
+            true,
+            xavA64Dump(
+                "xfn_s7_a64_errv_tail",
+                [
+                    ["lbl", "xfn_s7_a64_errv_tail"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["add-i", 0, 0, 2],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["b", "rt_err_val"]
+                ]
+            ),
+            "raw/forged"
+        ],
+        [
+            "a64-neg-s7-err-val-imm-3",
+            true,
+            xavA64Dump(
+                "xfn_s7_a64_errv_imm3",
+                [
+                    ["lbl", "xfn_s7_a64_errv_imm3"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["movz", 0, 3, 0],
+                    ["bl", "rt_err_val"],
+                    ["brk", 0]
+                ]
+            ),
+            "forged"
         ]
     ]
 }

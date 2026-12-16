@@ -1065,6 +1065,8 @@ func xaAirTrapValidP(_ name: String) -> Bool {
         name == "stack" ||
         name == "fuel" ||
         name == "oom" ||
+        name == "match_arity" ||
+        name == "match_fail" ||
         name == "user")
 }
 

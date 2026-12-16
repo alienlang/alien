@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 24 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 25 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -515,12 +515,7 @@ def xa_air_rt_w2s_guard_g_2():
                     ]
                 ]
             ],
-            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_err_pfx"]],
-            [sym("call-void"), "rt_write_cstr", 2, sym("msg")],
-            [sym("call-void"), "rt_fatal_nl", sym("msg")],
-            [sym("call-void"), "rt_print_backtrace"],
-            [sym("sys-void"), sym("exit_group"), 1],
-            [sym("ret")]
+            [sym("tailcall"), "rt_fatal_str_ex", sym("msg"), 0]
         ],
         [
             sym("routine"),
@@ -4733,12 +4728,113 @@ def xa_air_rt_w2s_sb_g_6():
         [sym("tailcall"), "rt_w2s_sb_common", sym("argc"), sym("argv"), 1]
     ]]
 
+# Single-argument user error trap preserving sandbox `sb == 2` scrubbing, actor catch, and exact newline parity.
+# local
+def xa_air_rt_w2s_guard_g_2b():
+    return [
+        [
+            sym("routine"),
+            "rt_err_val",
+            [[sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
+            [
+                sym("let"),
+                [[sym("sb"), sym("i64"), [sym("tc-load"), sym("sandbox")]]],
+                [
+                    sym("if"),
+                    [sym("=="), sym("sb"), 0],
+                    [
+                        sym("progn"),
+                        [
+                            sym("$x9"),
+                            [sym("act_catch"), [sym("$x6"), [sym("tc-load"), sym("base")], 63392]],
+                            [sym("call-void"), "rt_w2s_jev_memo_end"],
+                            [
+                                sym("$x12"),
+                                sym("act_catch"),
+                                [
+                                    sym("let"),
+                                    [
+                                        [sym("emsg"), sym("val"), [sym("call"), "rt_w2s_error_part", sym("msg")]],
+                                        [sym("av"), sym("ptr"), [sym("alloca"), 8]]
+                                    ],
+                                    [sym("store"), sym("val"), sym("av"), 0, sym("emsg")],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [
+                                                sym("_ign"),
+                                                sym("val"),
+                                                [
+                                                    sym("call-rt"),
+                                                    "rt_jit_invoke_tramp",
+                                                    sym("act_catch"),
+                                                    1,
+                                                    [sym("ptr->i64"), sym("av")],
+                                                    0,
+                                                    0,
+                                                    0,
+                                                    0
+                                                ]
+                                            ]
+                                        ],
+                                        [sym("sys-void"), sym("exit_group"), 1],
+                                        [sym("ret")]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_err_pfx"]],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("and"), [sym("val->i64"), sym("msg")], 7], 2],
+                            [sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+                            [
+                                sym("let"),
+                                [[sym("s"), sym("val"), [sym("call"), "rt_b_format_sexp", sym("msg")]]],
+                                [sym("call-void"), "rt_write_cstr", 2, sym("s")]
+                            ]
+                        ],
+                        [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_nl"]],
+                        [sym("call-void"), "rt_print_backtrace"],
+                        [sym("sys-void"), sym("exit_group"), 1],
+                        [sym("ret")]
+                    ]
+                ],
+                [
+                    sym("let"),
+                    [[sym("tg"), sym("i64"), [sym("and"), [sym("val->i64"), sym("msg")], 7]]],
+                    [sym("if"), [sym("=="), sym("tg"), 2], [sym("tailcall"), "rt_fatal_str", sym("msg")]],
+                    [
+                        sym("$x16"),
+                        [
+                            sym("and"),
+                            [sym("=="), sym("sb"), 2],
+                            [sym("!="), sym("tg"), 0],
+                            [sym("!="), sym("tg"), 3],
+                            [sym("!="), sym("tg"), 7]
+                        ],
+                        "rt_fatal_str",
+                        [sym("data"), "rt_d_w2s_msg_sb_err"]
+                    ],
+                    [sym("tailcall"), "rt_w2s_error_format", sym("msg")]
+                ]
+            ]
+        ]
+    ]
+
 # Raw compact guard routine group for w2_sb_iso.
 # local
 def xa_air_rt_w2s_guard_raw():
     return append(
         xa_air_rt_w2s_guard_g_1(),
-        append(xa_air_rt_w2s_guard_g_2(), append(xa_air_rt_w2s_guard_g_3(), xa_air_rt_w2s_guard_g_4()))
+        append(
+            xa_air_rt_w2s_guard_g_2(),
+            append(xa_air_rt_w2s_guard_g_2b(), append(xa_air_rt_w2s_guard_g_3(), xa_air_rt_w2s_guard_g_4()))
+        )
     )
 
 # Raw compact JEV routine group for w2_sb_iso.

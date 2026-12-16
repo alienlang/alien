@@ -705,7 +705,19 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 			plan := alTail(pr)
 			tag := nth(0, plan)
 			data := nth(1, plan)
-			if alEq(tag, alSym("call-clo-sym")) {
+			if (alEq(tag, alSym("prim-error")) &&
+				(argc == 1) &&
+				stringp(alHead(args)) &&
+				(!(xaAirLConstTrapKind(alHead(args)) == nil))) {
+				return xaAirLCont(
+					[]any{alSym("term")},
+					kstk,
+					xaAirLCloseBlk(
+						xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), xaAirLConstTrapKind(alHead(args))}}, nil, nil),
+						st,
+					),
+				)
+			} else if alEq(tag, alSym("call-clo-sym")) {
 				return xaAirLEvalArgs(alCons(hd, args), env, alSym("call-clo"), data, kstk, st)
 			} else if (alEq(tag, alSym("prim-call-rt")) &&
 				alEqual(nth(0, data), "rt_b_funcall") &&

@@ -84,7 +84,9 @@ def xa_be_x64_lv_call_use_mask(tgt, call_arity_m):
             al_equal(tgt, "rt_gc_oom") or
             al_equal(tgt, "rt_sandbox_fuel_err") or
             al_equal(tgt, "rt_sb_stack_err") or
-            al_equal(tgt, "rt_err_catch_depth")):
+            al_equal(tgt, "rt_err_catch_depth") or
+            al_equal(tgt, "rt_err_match_arity") or
+            al_equal(tgt, "rt_err_match_fail")):
             return 12336
         elif al_equal(tgt, "rt_fatal_str"):
             return 13488
@@ -93,6 +95,7 @@ def xa_be_x64_lv_call_use_mask(tgt, call_arity_m):
         elif (al_equal(tgt, "rt_err_type") or
             al_equal(tgt, "rt_err_pair") or
             al_equal(tgt, "rt_err_not_num") or
+            al_equal(tgt, "rt_err_val") or
             al_equal(tgt, "rt_err_i64_val") or
             al_equal(tgt, "rt_err_arity") or
             al_equal(tgt, "rt_err_i64raw_ovf") or

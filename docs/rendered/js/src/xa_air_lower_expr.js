@@ -469,7 +469,15 @@ function xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, 
       const plan = tail(pr);
       const tag = nth(0n, plan);
       const data = nth(1n, plan);
-      if (al_eq(tag, sym("call-clo-sym"))) {
+      if ((al_eq(tag, sym("prim-error")) &&
+        (argc === 1n) &&
+        stringp(head(args)) &&
+        (!(xaAirLConstTrapKind(head(args)) === null)))) {
+        return xaAirLCont([sym("term")], kstk, xaAirLCloseBlk(
+          xaAirMkTerm("trap", [[sym("imm-sym"), xaAirLConstTrapKind(head(args))]], null, null),
+          st
+        ));
+      } else if (al_eq(tag, sym("call-clo-sym"))) {
         return xaAirLEvalArgs(cons(hd, args), env, sym("call-clo"), data, kstk, st);
       } else if ((al_eq(tag, sym("prim-call-rt")) &&
         al_equal(nth(0n, data), "rt_b_funcall") &&

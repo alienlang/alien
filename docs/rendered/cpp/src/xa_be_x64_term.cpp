@@ -3111,6 +3111,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return "rt_sandbox_fuel_err";
   } else if (al_equal(xar_case_k, "oom")) {
     return "rt_gc_oom";
+  } else if (al_equal(xar_case_k, "match_arity")) {
+    return "rt_err_match_arity";
+  } else if (al_equal(xar_case_k, "match_fail")) {
+    return "rt_err_match_fail";
   } else {
     return "rt_err_type";
   }
@@ -3423,34 +3427,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       st
     );
   } else if (al_equal(kind, "user")) {
-    const auto targs = al_tail(args);
-    const auto argc = xa_list_len(targs);
-    const auto st1 = xa_be_x64_stage_argv_loop(targs, int64_t{0}, argc, fr, loc_map, vmap, data_map, st);
-    const auto st2 = [&]() -> AlVal {
-      if ((argc > int64_t{0}) &&
-        al_truthy(xa_be_x64_fr_counted_p(fr)) &&
-        al_truthy(xa_cmod_o2_p(al_nth(int64_t{2}, st1))) &&
-        (xa_be_x64_fr_n_tot(fr) <= int64_t{50}) &&
-        al_truthy([&]() -> AlVal {
-          const auto fblks = xa_air_fn_blocks(air_fn);
-          return (!(al_truthy(xa_air_ra_blocks_have_handler_p(fblks, int64_t{0}, xa_air_v_nblks(fblks)))));
-        }())) {
-        return xa_be_x64_emit_nil_gc_range(
-          xa_list_len(xa_be_x64_fr_saved_roots(fr)),
-          xa_be_x64_fr_stage_start(fr),
-          st1
-        );
-      } else {
-        return st1;
-      }
-    }();
-    [[maybe_unused]] const auto _x_th_1 = st2;
-    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{4}, int64_t{7}, argc), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(
-      al_if((argc == int64_t{0}), [&]() { return al_list(int64_t{4}, int64_t{6}, int64_t{0}); }, [&]() { return al_list(int64_t{14}, int64_t{6}, int64_t{5}, xa_be_x64_stage_argv_off(fr, argc)); }),
-      _x_th_2
-    );
-    return xa_be_x64_emit_trap_call("rt_b_error", fr, _x_th_3);
+    return xa_be_x64_lower_term_trap_user(al_tail(args), air_fn, loc_map, vmap, fr, data_map, st);
   } else if (al_equal(kind, "i64") && al_is_pair(al_tail(args))) {
     [[maybe_unused]] const auto _x_th_1 = st;
     [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_gpr(

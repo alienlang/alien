@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 197 fns, 0 structs | 27 effectful]
+# [Alien pure view (python) | 198 fns, 0 structs | 27 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -185,11 +185,25 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
             else:
                 return r1
 
+# True when every `rt_err_*` symbol in `xs` is present in template map `recs` or alias map `als`.
+# local
+def xa_air_m4b_tmpl_has_errs_p(xs, recs, als):
+    if (xs is None):
+        return True
+    elif (stringp(head(xs)) and
+        al_truthy(string_eq_at(head(xs), 0, "rt_err_")) and
+        (not al_truthy(xa_sb_has_p(head(xs), recs))) and
+        (not al_truthy(xa_sb_has_p(head(xs), als)))):
+        return None
+    else:
+        return xa_air_m4b_tmpl_has_errs_p(tail(xs), recs, als)
+
 # Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
 # local
 def xa_air_m4b_select_rt_tmpl_alts(index, u_refs, roots, bclo_tbl, prep, compact_p, alts, par_p):
     li = xa_air_m4b_tmpl_standalone_link_info_alts(index, alts)
-    if (li is None):
+    if ((li is None) or
+        (not al_truthy(xa_air_m4b_tmpl_has_errs_p(u_refs, nth(2, li), head(tail(li)))))):
         return None
     else:
         rnames = head(li)

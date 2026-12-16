@@ -6224,18 +6224,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
         ),
         sexp(al_sym("tailcall"), "rt_fatal_str", al_sym("msg"))
       ),
-      sexp(al_sym("call-void"), "rt_restore_heap_regs"),
-      sexp(
-        al_sym("call-void"),
-        "rt_write_cstr",
-        int64_t{2},
-        sexp(al_sym("data"), "rt_d_err_pfx")
-      ),
-      sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, al_sym("msg")),
-      sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, sexp(al_sym("data"), "rt_d_nl")),
-      sexp(al_sym("call-void"), "rt_print_backtrace"),
-      sexp(al_sym("sys-void"), al_sym("exit_group"), int64_t{1}),
-      sexp(al_sym("ret"))
+      sexp(al_sym("tailcall"), "rt_fatal_str_ex", al_sym("msg"), int64_t{1})
     ),
     sexp(
       al_sym("routine"),
@@ -6315,6 +6304,35 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
         sexp(al_sym("call-void"), "rt_print_backtrace"),
         sexp(al_sym("sys-void"), al_sym("exit_group"), int64_t{1}),
         sexp(al_sym("ret"))
+      )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_err_val",
+      sexp(sexp(al_sym("arg"), al_sym("val"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("=="),
+          sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("arg")), int64_t{7}),
+          int64_t{2}
+        ),
+        sexp(al_sym("tailcall"), "rt_fatal_str_ex", al_sym("arg"), int64_t{1})
+      ),
+      sexp(al_sym("call-void"), "rt_restore_heap_regs"),
+      sexp(
+        al_sym("let"),
+        sexp(
+          sexp(
+            al_sym("s"),
+            al_sym("val"),
+            sexp(al_sym("call"), "rt_b_format_sexp", al_sym("arg"))
+          )
+        ),
+        sexp(al_sym("tailcall"), "rt_fatal_str_ex", al_sym("s"), int64_t{1})
       )
     ),
     sexp(

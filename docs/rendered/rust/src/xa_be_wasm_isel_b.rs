@@ -100,7 +100,13 @@ fn xa_be_wasm_nf_fatal_rt_p(nm: Val) -> Val {
             (nm == "rt_err_not_num") ||
             (
                 (nm == "rt_err_type") ||
-                ((nm == "rt_err_pair") || ((nm == "rt_wasm_error_str") || (nm == "rt_b_error_str")))
+                (
+                    (nm == "rt_err_match_arity") ||
+                    (
+                        (nm == "rt_err_match_fail") ||
+                        ((nm == "rt_err_pair") || ((nm == "rt_wasm_error_str") || (nm == "rt_b_error_str")))
+                    )
+                )
             )
         )
     )
@@ -942,18 +948,26 @@ pub fn xa_be_wasm_lower_term(tm: Val, bi: Val, fx: Val, mc: Val, acc: Val) -> Va
         let kind = xa_air_v_op_arg1(head(args)).to_string();
         if (kind == "user") {
             let targs = tail(args);
-            let r = xa_be_wasm_stage(targs, 0, fx, mc, acc);
-            cons(
-                {
-                    let __th_1 = head(r);
-                    let __th_2 = xa_obj_wasm_i64_const(xa_list_len(targs), __th_1);
-                    let __th_3 = xa_be_wasm_argv32(fx, __th_2);
-                    let __th_4 = xa_obj_wasm_op(173, __th_3);
-                    let __th_5 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_b_error", tail(r))), __th_4);
-                    xa_obj_wasm_unreachable(__th_5)
-                },
-                tail(r)
-            )
+            if (xa_list_len(targs) == 1) {
+                let r = xa_be_wasm_ops(targs, vec![126], fx, mc, acc);
+                cons(
+                    xa_obj_wasm_unreachable(xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_err_val", tail(r))), head(r))),
+                    tail(r)
+                )
+            } else {
+                let r = xa_be_wasm_stage(targs, 0, fx, mc, acc);
+                cons(
+                    {
+                        let __th_1 = head(r);
+                        let __th_2 = xa_obj_wasm_i64_const(xa_list_len(targs), __th_1);
+                        let __th_3 = xa_be_wasm_argv32(fx, __th_2);
+                        let __th_4 = xa_obj_wasm_op(173, __th_3);
+                        let __th_5 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_b_error", tail(r))), __th_4);
+                        xa_obj_wasm_unreachable(__th_5)
+                    },
+                    tail(r)
+                )
+            }
         } else {
             let fnm = xa_be_wasm_trap_fn(kind);
             let info = xa_be_wasm_fn_info(fnm, mc);
@@ -1364,7 +1378,12 @@ pub fn xa_be_wasm_term_stage(tm: Val, mc: Val) -> Val {
                 0
             }
         } else if ((op == "trap") && (xa_air_v_op_arg1(head(args)).to_string() == "user")) {
-            al_wrap((xa_list_len(args) - 1))
+            let na = al_wrap((xa_list_len(args) - 1));
+            if (na == 1) {
+                0
+            } else {
+                na
+            }
         } else {
             0
         }

@@ -865,20 +865,31 @@
         (list (xa-air-v-op-arg1 (car a0)) bv av cv (xa-air-v-op-arg1 (nth 1 a2)))
         nil))))
 
-;; Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
+;; Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+;; or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
 (def xa-be-wasm-gd-err-str (eb)
   (if (or (null eb) (pairp (xa-air-blk-params eb)) (xa-air-v-has-attr-p (xa-air-blk-attrs eb) "handler"))
     nil
-    (let* ((is (xa-air-blk-insts eb)) (tm (xa-air-blk-term eb)))
-      (if (and (fx= (xa-air-v-ninsts is) 1) (not (null tm)) (equal (str (xa-air-term-op tm)) "trap"))
-        (let* ((i0 (xa-air-v-inst-at is 0)) (dn (xa-air-sroa-dst1 i0))
-               (a0 (xa-air-inst-args i0)) (ta (xa-air-term-args tm)))
-          (if (and dn (equal (str (xa-air-inst-op i0)) "h.const") (pairp a0) (eq (xa-air-v-op-tag (car a0)) 'imm-data)
-                   (fx= (xa-list-len ta) 2) (equal (str (xa-air-v-op-arg1 (nth 0 ta))) "user_str")
-                   (eq (xa-air-v-op-tag (nth 1 ta)) 'var) (equal (xa-air-v-op-arg1 (nth 1 ta)) dn))
-            (xa-air-v-op-arg1 (car a0))
-            nil))
-        nil))))
+    (let* ((is (xa-air-blk-insts eb)) (ni (xa-air-v-ninsts is)) (tm (xa-air-blk-term eb)))
+      (cond
+        ((and (fx= ni 0) (not (null tm)) (equal (str (xa-air-term-op tm)) "trap"))
+         (let ((ta (xa-air-term-args tm)))
+           (if (fx= (xa-list-len ta) 1)
+             (let ((k (str (xa-air-v-op-arg1 (car ta)))))
+               (cond
+                 ((equal k "match_arity") "rt_d_msg_match_arity")
+                 ((equal k "match_fail") "rt_d_msg_match_fail")
+                 (t nil)))
+             nil)))
+        ((and (fx= ni 1) (not (null tm)) (equal (str (xa-air-term-op tm)) "trap"))
+         (let* ((i0 (xa-air-v-inst-at is 0)) (dn (xa-air-sroa-dst1 i0))
+                (a0 (xa-air-inst-args i0)) (ta (xa-air-term-args tm)))
+           (if (and dn (equal (str (xa-air-inst-op i0)) "h.const") (pairp a0) (eq (xa-air-v-op-tag (car a0)) 'imm-data)
+                    (fx= (xa-list-len ta) 2) (equal (str (xa-air-v-op-arg1 (nth 0 ta))) "user_str")
+                    (eq (xa-air-v-op-tag (nth 1 ta)) 'var) (equal (xa-air-v-op-arg1 (nth 1 ta)) dn))
+             (xa-air-v-op-arg1 (car a0))
+             nil)))
+        (t nil)))))
 
 ;; True when `blk` is a 0-param non-handler block with 0 instructions whose terminator is `(jump (blk-ref tgt nil))`.
 (def- xa-be-wasm-gd-jump-only-p (blk tgt)
@@ -1273,7 +1284,7 @@
                 (ok (nth 1 (nth 1 ta))) (err (nth 1 (nth 2 ta)))
                 (eb (get bmap err))
                 (estr (xa-be-wasm-gd-err-str eb))
-                (rtype-p (and (not (null estr)) (xa-be-wasm-gd-is-rtype-err-p estr dm)))
+                (rtype-p (and (not (null estr)) (or (equal estr "rt_d_msg_type") (xa-be-wasm-gd-is-rtype-err-p estr dm))))
                 (sub-len (if (and (fx= k 5) rtype-p)
                            (xa-be-wasm-gd-match-sub104 (get bmap ok) v err bmap uc) nil))
                 (st-m (if (null sub-len) nil (xa-be-wasm-gd-match-struct (get bmap sub-len) v err bmap uc)))

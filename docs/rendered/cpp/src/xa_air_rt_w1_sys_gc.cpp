@@ -8218,66 +8218,67 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       al_sym("if"),
                       sexp(al_sym("!="), al_sym("m"), int64_t{0}),
                       sexp(
-                        al_sym("if"),
+                        al_sym("let"),
+                        sexp(sexp(al_sym("mp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("m")))),
+                        sexp(al_sym("store"), al_sym("i64"), al_sym("mp"), int64_t{0}, al_sym("bytes")),
                         sexp(
-                          al_sym("=="),
+                          al_sym("if"),
                           sexp(
-                            al_sym("call"),
-                            "rt_w1s_los_reg",
-                            al_sym("tc"),
-                            al_sym("m"),
-                            al_sym("totb"),
-                            int64_t{1}
-                          ),
-                          int64_t{0}
-                        ),
-                        sexp(
-                          al_sym("impl"),
-                          sexp(
-                            al_sym("apple"),
-                            sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("m"), al_sym("bytes"))
-                          ),
-                          sexp(
-                            al_sym("portable"),
-                            sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("m"), al_sym("bytes"))
-                          )
-                        ),
-                        sexp(
-                          al_sym("let"),
-                          sexp(
-                            sexp(al_sym("mp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("m"))),
-                            sexp(al_sym("nobj"), al_sym("i64"), sexp(al_sym("+"), al_sym("m"), int64_t{16}))
-                          ),
-                          sexp(al_sym("store"), al_sym("i64"), al_sym("mp"), int64_t{0}, al_sym("bytes")),
-                          sexp(al_sym("store"), al_sym("i64"), al_sym("mp"), int64_t{8}, int64_t{1}),
-                          sexp(
-                            al_sym("store"),
-                            al_sym("i64"),
-                            al_sym("mp"),
-                            int64_t{16},
-                            sexp(al_sym("or"), al_sym("chdr"), int64_t{4})
-                          ),
-                          sexp(
-                            al_sym("memcpy"),
-                            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("m"), int64_t{24})),
-                            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("op_i"), int64_t{8})),
-                            sexp(al_sym("-"), al_sym("totb"), int64_t{8})
-                          ),
-                          sexp(
-                            al_sym("store"),
-                            al_sym("i64"),
-                            al_sym("mp"),
-                            sexp(al_sym("+"), al_sym("totb"), int64_t{16}),
+                            al_sym("=="),
+                            sexp(
+                              al_sym("call"),
+                              "rt_w1s_los_reg",
+                              al_sym("tc"),
+                              al_sym("m"),
+                              al_sym("totb"),
+                              int64_t{1}
+                            ),
                             int64_t{0}
                           ),
                           sexp(
-                            al_sym("store"),
-                            al_sym("i64"),
-                            sexp(al_sym("i64->ptr"), al_sym("op_i")),
-                            int64_t{0},
-                            sexp(al_sym("or"), al_sym("nobj"), int64_t{1})
+                            al_sym("impl"),
+                            sexp(
+                              al_sym("apple"),
+                              sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("m"), al_sym("bytes"))
+                            ),
+                            sexp(
+                              al_sym("portable"),
+                              sexp(al_sym("sys-void"), al_sym("munmap"), al_sym("m"), al_sym("bytes"))
+                            )
                           ),
-                          sexp(al_sym("set!"), al_sym("out"), sexp(al_sym("or"), al_sym("nobj"), al_sym("tg")))
+                          sexp(
+                            al_sym("let"),
+                            sexp(sexp(al_sym("nobj"), al_sym("i64"), sexp(al_sym("+"), al_sym("m"), int64_t{16}))),
+                            sexp(al_sym("store"), al_sym("i64"), al_sym("mp"), int64_t{8}, int64_t{1}),
+                            sexp(
+                              al_sym("store"),
+                              al_sym("i64"),
+                              al_sym("mp"),
+                              int64_t{16},
+                              sexp(al_sym("or"), al_sym("chdr"), int64_t{4})
+                            ),
+                            sexp(
+                              al_sym("memcpy"),
+                              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("m"), int64_t{24})),
+                              sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("op_i"), int64_t{8})),
+                              sexp(al_sym("-"), al_sym("totb"), int64_t{8})
+                            ),
+                            sexp(
+                              al_sym("store"),
+                              al_sym("i64"),
+                              al_sym("mp"),
+                              sexp(al_sym("+"), al_sym("totb"), int64_t{16}),
+                              int64_t{0}
+                            ),
+                            sexp(
+                              al_sym("store"),
+                              al_sym("i64"),
+                              sexp(al_sym("i64->ptr"), al_sym("op_i")),
+                              int64_t{0},
+                              sexp(al_sym("or"), al_sym("nobj"), int64_t{1})
+                            ),
+                            sexp(al_sym("set!"), al_sym("out"), sexp(al_sym("or"), al_sym("nobj"), al_sym("tg")))
+                          )
                         )
                       )
                     )
@@ -8352,6 +8353,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_sym("store"),
         al_sym("i64"),
         sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69712})),
+        int64_t{0},
+        int64_t{0}
+      ),
+      sexp(
+        al_sym("store"),
+        al_sym("i64"),
+        sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("tc"), int64_t{69992})),
         int64_t{0},
         int64_t{0}
       ),

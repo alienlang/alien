@@ -5006,6 +5006,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(tgt, "rt_fx_ovf") ||
       al_equal(tgt, "rt_err_i64raw_ovf") ||
       al_equal(tgt, "rt_err_type") ||
+      al_equal(tgt, "rt_err_match_arity") ||
+      al_equal(tgt, "rt_err_match_fail") ||
       al_equal(tgt, "rt_err_pair") ||
       al_equal(tgt, "rt_err_not_num") ||
       al_equal(tgt, "rt_err_i64_val") ||
@@ -6043,12 +6045,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm, bp_lbls);
     const auto has_vol = xa_be_a64_fn_has_vol_p(blks, int64_t{0}, nblks);
     const auto ir_post = al_if(al_truthy(isr_p), [&]() { return ir_thr; }, [&]() { return xa_be_a64_peep_post(ir_thr); });
+    const auto ir_sprel = al_if((al_truthy(isr_p) || al_truthy(leaf_cabi_p) || al_truthy(ev_p)), [&]() { return ir_post; }, [&]() { return xa_be_a64_sp_rel_deep_slots(ir_post, fr); });
     const auto ir_pair = [&]() -> AlVal {
       if (al_truthy(leaf_cabi_p)) {
-        return ir_post;
+        return ir_sprel;
       } else {
         return xa_be_a64_peep_pair_ldst_bp(
-          ir_post,
+          ir_sprel,
           al_or(has_vol, [&]() -> AlVal { return isr_p; }),
           bp_lbls
         );
@@ -6106,7 +6109,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }();
-    const auto ir_list = al_if(al_truthy(isr_p), [&]() { return ir_list0; }, [&]() { return xa_be_a64_peep_strip_ft_b(ir_list0); });
+    const auto ir_dts = [&]() -> AlVal {
+      if (al_truthy(isr_p) ||
+        al_truthy(leaf_cabi_p) ||
+        al_truthy(ev_p) ||
+        al_truthy(xa_air_dt_unsafe_p(blks, int64_t{0}, nblks))) {
+        return ir_list0;
+      } else {
+        return xa_be_a64_dedup_trap_stubs(ir_list0);
+      }
+    }();
+    const auto ir_list = al_if(al_truthy(isr_p), [&]() { return ir_dts; }, [&]() { return xa_be_a64_peep_strip_ft_b(ir_dts); });
     const auto min_guard = al_if(al_truthy(xa_be_a64_fr_frameless_p(fr)), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(tot_bytes, int64_t{16}); });
     const auto chk = [&]() -> AlVal {
       if (al_truthy(check_p)) {

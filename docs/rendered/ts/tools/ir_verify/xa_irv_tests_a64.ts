@@ -5890,6 +5890,59 @@ function xavA64NegSaOcBcsFtCases(cStr: readonly unknown[]): readonly unknown[] {
         [sym("ret")]
       ], null),
       "forbidden store through static code/data label address x0"
+    ],
+    [
+      "a64-neg-s7-err-val-fp",
+      true,
+      xavA64Dump("xfn_s7_a64_errv", [
+        [sym("lbl"), "xfn_s7_a64_errv"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("mov-rr"), 0n, 29n],
+        [sym("bl"), "rt_err_val"],
+        [sym("brk"), 0n]
+      ]),
+      "frame/stack/TC pointer"
+    ],
+    [
+      "a64-neg-s7-err-val-forged-imm",
+      true,
+      xavA64Dump("xfn_s7_a64_errv_imm", [
+        [sym("lbl"), "xfn_s7_a64_errv_imm"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("movz"), 0n, 4098n, 0n],
+        [sym("bl"), "rt_err_val"],
+        [sym("brk"), 0n]
+      ]),
+      "forged"
+    ],
+    [
+      "a64-neg-s7-err-val-tail-raw",
+      true,
+      xavA64Dump("xfn_s7_a64_errv_tail", [
+        [sym("lbl"), "xfn_s7_a64_errv_tail"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("add-i"), 0n, 0n, 2n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("b"), "rt_err_val"]
+      ]),
+      "raw/forged"
+    ],
+    [
+      "a64-neg-s7-err-val-imm-3",
+      true,
+      xavA64Dump("xfn_s7_a64_errv_imm3", [
+        [sym("lbl"), "xfn_s7_a64_errv_imm3"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("movz"), 0n, 3n, 0n],
+        [sym("bl"), "rt_err_val"],
+        [sym("brk"), 0n]
+      ]),
+      "forged"
     ]
   ];
 }

@@ -1527,7 +1527,8 @@ def xa_be_wasm_gd_tag_tail(insts, ni):
         else:
             return None
 
-# Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
+# Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+# or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
 def xa_be_wasm_gd_err_str(eb):
     if ((eb is None) or
         pairp(xa_air_blk_params(eb)) or
@@ -1535,10 +1536,21 @@ def xa_be_wasm_gd_err_str(eb):
         return None
     else:
         is_ = xa_air_blk_insts(eb)
+        ni = xa_air_v_ninsts(is_)
         tm = xa_air_blk_term(eb)
-        if (al_num_eq(xa_air_v_ninsts(is_), 1) and
-            (not (tm is None)) and
-            al_equal(str(xa_air_term_op(tm)), "trap")):
+        if (al_num_eq(ni, 0) and (not (tm is None)) and al_equal(str(xa_air_term_op(tm)), "trap")):
+            ta = xa_air_term_args(tm)
+            if al_num_eq(xa_list_len(ta), 1):
+                k = str(xa_air_v_op_arg1(head(ta)))
+                if al_equal(k, "match_arity"):
+                    return "rt_d_msg_match_arity"
+                elif al_equal(k, "match_fail"):
+                    return "rt_d_msg_match_fail"
+                else:
+                    return None
+            else:
+                return None
+        elif (al_num_eq(ni, 1) and (not (tm is None)) and al_equal(str(xa_air_term_op(tm)), "trap")):
             i0 = xa_air_v_inst_at(is_, 0)
             dn = xa_air_sroa_dst1(i0)
             a0 = xa_air_inst_args(i0)
@@ -2415,7 +2427,11 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
             err = nth(1, nth(2, ta))
             eb = bmap.get(err)
             estr = xa_be_wasm_gd_err_str(eb)
-            rtype_p = (xa_be_wasm_gd_is_rtype_err_p(estr, dm) if (not (estr is None)) else None)
+            rtype_p = (
+                (True if al_equal(estr, "rt_d_msg_type") else xa_be_wasm_gd_is_rtype_err_p(estr, dm))
+                if (not (estr is None))
+                else None
+            )
             sub_len = (
                 xa_be_wasm_gd_match_sub104(bmap.get(ok), v, err, bmap, uc)
                 if (al_num_eq(k, 5) and al_truthy(rtype_p))

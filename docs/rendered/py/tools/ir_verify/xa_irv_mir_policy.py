@@ -2600,6 +2600,7 @@ def xav_amir_vec_scratch_err(st: XaiAmirSt, sz: int, tgt: str, fn_name: str, idx
 # local
 def xav_amir_rt_val_arg_n(tgt: str) -> int:
     if (al_equal(tgt, "rt_err_i64_val") or
+        al_equal(tgt, "rt_err_val") or
         al_equal(tgt, "rt_w1d_val_to_low_u64") or
         al_equal(tgt, "rt_neg") or
         al_equal(tgt, "rt_f64_unbox") or
@@ -2889,7 +2890,7 @@ def xav_amir_call_prov_err(op: int, tgt, st: XaiAmirSt, rt_tbls: Any, fn_name: s
             return xav_amir_check_sysv_n(2, fpm, dm, tgt, (6 if al_truthy(xav_amir_staged_cnt_pos_p(st, 7)) else -1), -1, -1, fn_name, idx)
     elif (xav_amir_vec_scratch_size(tgt) > 0):
         return xav_amir_vec_scratch_err(st, xav_amir_vec_scratch_size(tgt), tgt, fn_name, idx)
-    elif al_equal(tgt, "rt_err_i64_val"):
+    elif (al_equal(tgt, "rt_err_i64_val") or al_equal(tgt, "rt_err_val")):
         pe = ("" if al_truthy(clean) else xav_amir_check_sysv_n(1, fpm, dm, tgt, -1, -1, -1, fn_name, idx))
         if (not al_equal(pe, "")):
             return pe

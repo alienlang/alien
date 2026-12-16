@@ -718,8 +718,12 @@ pub fn xa_air_m4b_tmpl_err_roots(names: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
     } else {
-        xa_air_m4b_tmpl_err_roots(tail(names), if al_truthy(&(string_eq_at(head(names), 0, "rt_err_"))) {
-            cons(head(names), acc)
+        let nm = head(names);
+        xa_air_m4b_tmpl_err_roots(tail(names), if (al_truthy(&(string_eq_at(nm, 0, "rt_err_"))) &&
+                (!(nm == "rt_err_val")) &&
+                (!(nm == "rt_err_match_arity")) &&
+                (!(nm == "rt_err_match_fail"))) {
+            cons(nm, acc)
         } else {
             acc
         })

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 86 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_try_fpx_alloca_call/7, xa_be_x64_try_fpx_scratch_call/7, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_mark_os_direct_allocs/1, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
+-export([xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_try_fpx_alloca_call/7, xa_be_x64_try_fpx_scratch_call/7, xa_be_x64_emit_alloc_hdr/3, xa_air_os_da_loop_set_ex/3, xa_be_x64_mark_os_direct_allocs/1, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
 
 %% Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 xa_be_x64_emit_loadx(DstXloc, Args, Dty, LocMap, Vmap, Fr, DataMap, St) ->
@@ -734,36 +734,15 @@ xa_be_x64_os_da_inst_p(Ins) ->
         false -> nil
     end.
 
-%% True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
+%% True when any block in `blocks[b..nb)` has a retreating CFG edge (scanning body `h.case`/`h.catch.enter` when `scan-p`).
 % local
-xa_be_x64_os_da_irred_s(Ss, B, Rb, Rn, Idom) ->
-    case (Ss =:= nil orelse Ss =:= []) of
+% -spec xa_air_os_da_has_retreat_p(any(), integer(), integer(), any(), any()) -> any().
+xa_air_os_da_has_retreat_p(Blocks, B, Nb, Blkidx, ScanP) ->
+    case (B >= Nb) of
         true -> nil;
-        false -> case al_truthy(begin
-            Rs = maps:get(al_car(Ss), Rn, nil),
-            ((not (Rs =:= nil orelse Rs =:= [])) andalso
-                (Rs =< Rb) andalso
-                (not al_truthy(xa_air_v_dom_p(al_car(Ss), B, Idom))))
-        end) of
+        false -> case al_truthy(xa_air_opt_licm_any_le_p(xa_air_opt_blk_succs_opt(al_at(Blocks, B), Blkidx, ScanP), B)) of
             true -> true;
-            false -> xa_be_x64_os_da_irred_s(al_cdr(Ss), B, Rb, Rn, Idom)
-        end
-    end.
-
-%% True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-% local
-xa_be_x64_os_da_irred_p(Rpo, Blks, Blkidx, Rn, Idom) ->
-    case (Rpo =:= nil orelse Rpo =:= []) of
-        true -> nil;
-        false -> case al_truthy(xa_be_x64_os_da_irred_s(
-            xa_air_opt_blk_succs_opt(al_at(Blks, al_car(Rpo)), Blkidx, nil),
-            al_car(Rpo),
-            maps:get(al_car(Rpo), Rn, nil),
-            Rn,
-            Idom
-        )) of
-            true -> true;
-            false -> xa_be_x64_os_da_irred_p(al_cdr(Rpo), Blks, Blkidx, Rn, Idom)
+            false -> xa_air_os_da_has_retreat_p(Blocks, al_wrap((B + 1)), Nb, Blkidx, ScanP)
         end
     end.
 
@@ -775,19 +754,216 @@ xa_be_x64_os_da_union(Ks, Acc) ->
         false -> xa_be_x64_os_da_union(al_cdr(Ks), al_put(Acc, al_car(Ks), true))
     end.
 
-%% Compute the union of all natural loop bodies using a fresh visited map per header.
+%% Clear `onstk[w] = 0` for all nodes `w` on Tarjan stack `tstk` down through `u`, returning updated `!i64-vec`.
 % local
-xa_be_x64_os_da_loop_set(Hdrs, Hm, PredsM, Rn, Acc) ->
-    case (Hdrs =:= nil orelse Hdrs =:= []) of
-        true -> Acc;
+% !unique: Onstk: !i64-vec, -> !i64-vec
+% -spec xa_air_os_da_scc_clr_onstk(any(), any(), list(integer())) -> list(integer()).
+xa_air_os_da_scc_clr_onstk(U, Tstk, Onstk) ->
+    W = al_car(Tstk),
+    Os1 = i64_vec_set(Onstk, W, 0),
+    case (W =:= U) of
+        true -> Os1;
+        false -> xa_air_os_da_scc_clr_onstk(U, al_cdr(Tstk), Os1)
+    end.
+
+%% Pop Tarjan stack `tstk` through `u`, returning `(cons rest-tstk cycle-members-or-nil)` (`sz >= 2`).
+% local
+xa_air_os_da_scc_pop(U, Tstk, Comp, Sz) ->
+    W = al_car(Tstk),
+    Ts1 = al_cdr(Tstk),
+    C1 = al_cons(W, Comp),
+    S1 = al_wrap((Sz + 1)),
+    case (W =:= U) of
+        true ->
+            al_cons(Ts1, case (S1 >= 2) of
+    true -> C1;
+    false -> nil
+end);
+        false -> xa_air_os_da_scc_pop(U, Ts1, C1, S1)
+    end.
+
+%% Iterative Tarjan SCC DFS over `blocks[0..nb)` using complete `xa-air-opt-blk-succs-opt` edges (covering `switch`,
+%% `h.case`, and `h.catch.enter`); marks every block on any cycle (SCC size >= 2 or self-loop) in `lset` in O(B+E).
+% local
+% !unique: Disc: !i64-vec, Low: !i64-vec, Onstk: !i64-vec
+% -spec xa_air_os_da_scc_dfs(any(), any(), any(), any(), any(), any(), list(integer()), list(integer()), list(integer()), any(), any(), any()) -> any().
+xa_air_os_da_scc_dfs(Blocks, Nb, Blkidx, ScanP, Dfs, Tstk, Disc, Low, Onstk, Timer, Lset, NextR) ->
+    case (Dfs =:= nil orelse Dfs =:= []) of
+        true ->
+            case (NextR >= Nb) of
+                true -> Lset;
+                false ->
+                    case (al_at(Disc, NextR) >= 0) of
+                        true ->
+                            xa_air_os_da_scc_dfs(
+                                Blocks,
+                                Nb,
+                                Blkidx,
+                                ScanP,
+                                nil,
+                                Tstk,
+                                Disc,
+                                Low,
+                                Onstk,
+                                Timer,
+                                Lset,
+                                al_wrap((NextR + 1))
+                            );
+                        false ->
+                            D1 = i64_vec_set(Disc, NextR, Timer),
+                            L1 = i64_vec_set(Low, NextR, Timer),
+                            O1 = i64_vec_set(Onstk, NextR, 1),
+                            Ss = xa_air_opt_blk_succs_opt(al_at(Blocks, NextR), Blkidx, ScanP),
+                            xa_air_os_da_scc_dfs(
+                                Blocks,
+                                Nb,
+                                Blkidx,
+                                ScanP,
+                                [al_cons(NextR, Ss)],
+                                al_cons(NextR, Tstk),
+                                D1,
+                                L1,
+                                O1,
+                                al_wrap((Timer + 1)),
+                                Lset,
+                                al_wrap((NextR + 1))
+                            )
+                    end
+            end;
         false ->
-            Body = xa_air_opt_licm_body_wl(
-                maps:get(al_car(Hdrs), Hm, nil),
-                al_put(#{}, al_car(Hdrs), true),
-                PredsM,
-                Rn
-            ),
-            xa_be_x64_os_da_loop_set(al_cdr(Hdrs), Hm, PredsM, Rn, xa_be_x64_os_da_union(maps:keys(Body), Acc))
+            Fr = al_car(Dfs),
+            U = al_car(Fr),
+            Ss_1 = al_cdr(Fr),
+            case (Ss_1 =:= nil orelse Ss_1 =:= []) of
+                true ->
+                    Du = al_at(Disc, U),
+                    Lu = al_at(Low, U),
+                    Dfs1 = al_cdr(Dfs),
+                    Low1 = case (Dfs1 =:= nil orelse Dfs1 =:= []) of
+                        true -> Low;
+                        false ->
+                            P = al_car(al_car(Dfs1)),
+                            Lp = al_at(Low, P),
+                            case (Lu < Lp) of
+                                true -> i64_vec_set(Low, P, Lu);
+                                false -> Low
+                            end
+                    end,
+                    case (Lu =:= Du) of
+                        true ->
+                            O1_1 = xa_air_os_da_scc_clr_onstk(U, Tstk, Onstk),
+                            Pr = xa_air_os_da_scc_pop(U, Tstk, nil, 0),
+                            Ls1 = case al_null(al_cdr(Pr)) of
+                                true -> Lset;
+                                false -> xa_be_x64_os_da_union(al_cdr(Pr), Lset)
+                            end,
+                            xa_air_os_da_scc_dfs(
+                                Blocks,
+                                Nb,
+                                Blkidx,
+                                ScanP,
+                                Dfs1,
+                                al_car(Pr),
+                                Disc,
+                                Low1,
+                                O1_1,
+                                Timer,
+                                Ls1,
+                                NextR
+                            );
+                        false -> xa_air_os_da_scc_dfs(Blocks, Nb, Blkidx, ScanP, Dfs1, Tstk, Disc, Low1, Onstk, Timer, Lset, NextR)
+                    end;
+                false ->
+                    V = al_car(Ss_1),
+                    Ss1 = al_cdr(Ss_1),
+                    Ls1_1 = case (V =:= U) of
+                        true -> al_put(Lset, U, true);
+                        false -> Lset
+                    end,
+                    Dv = al_at(Disc, V),
+                    case (Dv < 0) of
+                        true -> D1_1 = i64_vec_set(Disc, V, Timer),
+                        L1_1 = i64_vec_set(Low, V, Timer),
+                        O1_2 = i64_vec_set(Onstk, V, 1),
+                        Vss = xa_air_opt_blk_succs_opt(al_at(Blocks, V), Blkidx, ScanP),
+                        xa_air_os_da_scc_dfs(
+                            Blocks,
+                            Nb,
+                            Blkidx,
+                            ScanP,
+                            [al_cons(V, Vss) | al_cons(al_cons(U, Ss1), al_cdr(Dfs))],
+                            al_cons(V, Tstk),
+                            D1_1,
+                            L1_1,
+                            O1_2,
+                            al_wrap((Timer + 1)),
+                            Ls1_1,
+                            NextR
+                        );
+                        false -> case (al_at(Onstk, V) =:= 1) of
+                            true -> Lu_1 = al_at(Low, U),
+                            L1_2 = case (Dv < Lu_1) of
+                                true -> i64_vec_set(Low, U, Dv);
+                                false -> Low
+                            end,
+                            xa_air_os_da_scc_dfs(
+                                Blocks,
+                                Nb,
+                                Blkidx,
+                                ScanP,
+                                al_cons(al_cons(U, Ss1), al_cdr(Dfs)),
+                                Tstk,
+                                Disc,
+                                L1_2,
+                                Onstk,
+                                Timer,
+                                Ls1_1,
+                                NextR
+                            );
+                            false -> xa_air_os_da_scc_dfs(
+                                Blocks,
+                                Nb,
+                                Blkidx,
+                                ScanP,
+                                al_cons(al_cons(U, Ss1), al_cdr(Dfs)),
+                                Tstk,
+                                Disc,
+                                Low,
+                                Onstk,
+                                Timer,
+                                Ls1_1,
+                                NextR
+                            )
+                        end
+                    end
+            end
+    end.
+
+%% Shared `-Os` loop-block set for `alloc-direct` (AArch64 and x86-64): walks `switch`, `h.case`, and `h.catch.enter`
+%% edges via O(B+E) iterative Tarjan SCC so nested, `h.case`, and irreducible cycles are all classified accurately.
+xa_air_os_da_loop_set_ex(Blocks, Nb, Blkidx) ->
+    ScanP = case xa_air_opt_has_handler_p(Blocks, 0, Nb) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_opt_l_ic_has_hcase_p(Blocks, 0, Nb)
+    end,
+    case (not al_truthy(xa_air_os_da_has_retreat_p(Blocks, 0, Nb, Blkidx, ScanP))) of
+        true -> #{};
+        false ->
+            xa_air_os_da_scc_dfs(
+                Blocks,
+                Nb,
+                Blkidx,
+                ScanP,
+                nil,
+                nil,
+                al_vec(lists:duplicate(Nb, -1)),
+                al_vec(lists:duplicate(Nb, 0)),
+                al_vec(lists:duplicate(Nb, 0)),
+                0,
+                #{},
+                0
+            )
     end.
 
 %% Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
@@ -861,7 +1037,7 @@ xa_be_x64_os_da_rw_blks(Blks, I, Nb, Lset, Acc, Chg) ->
     end.
 
 %% Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
-%% (bails on handlers, `h.case`, or irreducible cycles).
+%% (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 xa_be_x64_mark_os_direct_allocs(Fn) ->
     At = xa_air_fn_attrs(Fn),
     Blocks = xa_air_fn_blocks(Fn),
@@ -876,24 +1052,7 @@ xa_be_x64_mark_os_direct_allocs(Fn) ->
         al_truthy(xa_air_v_has_attr_p(At, "isr"))) of
         true -> Fn;
         false ->
-            Lset = case (not al_truthy(xa_air_opt_licm_has_retreat_p(Blocks, 0, Nb, Blkidx))) of
-                true -> #{};
-                false ->
-                    case (al_truthy(xa_air_opt_has_handler_p(Blocks, 0, Nb)) orelse
-                        al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, Nb, nil), Blocks))) of
-                        true -> nil;
-                        false ->
-                            Pri = xa_air_opt_blks_pri(Blocks, Blkidx),
-                            Rpo = al_nth(1, Pri),
-                            Idom = al_nth(2, Pri),
-                            Rn = xa_air_opt_build_rpo_num(Rpo, 0, #{}),
-                            Hm = xa_air_opt_licm_backedges(Rpo, Blocks, Blkidx, Idom, #{}),
-                            case al_truthy(xa_be_x64_os_da_irred_p(Rpo, Blocks, Blkidx, Rn, Idom)) of
-                                true -> nil;
-                                false -> xa_be_x64_os_da_loop_set(maps:keys(Hm), Hm, al_nth(0, Pri), Rn, #{})
-                            end
-                    end
-            end,
+            Lset = xa_air_os_da_loop_set_ex(Blocks, Nb, Blkidx),
             case (Lset =:= nil orelse Lset =:= []) of
                 true -> Fn;
                 false ->
@@ -2921,6 +3080,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

@@ -509,7 +509,14 @@
 (def xa-air-m4b-tmpl-err-roots (names acc)
   (if (null names)
     acc
-    (xa-air-m4b-tmpl-err-roots (cdr names) (if (string-eq-at (car names) 0 "rt_err_") (cons (car names) acc) acc))))
+    (let ((nm (car names)))
+      (xa-air-m4b-tmpl-err-roots (cdr names)
+        (if (and (string-eq-at nm 0 "rt_err_")
+                 (not (equal nm "rt_err_val"))
+                 (not (equal nm "rt_err_match_arity"))
+                 (not (equal nm "rt_err_match_fail")))
+          (cons nm acc)
+          acc)))))
 
 ;; Raw runtime reachability from template dependency prefixes alone, reaching the same set as
 ;; xa-air-rt-raw-worklist-indexed: a name is a routine when the -O1 record map recs holds it, an alias in als stands for

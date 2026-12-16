@@ -3854,10 +3854,18 @@ def xa_be_wasm_clr_compose_lmap(ks, cmap, lmap, np):
 
 # Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal.
 # local
-def xa_be_wasm_finish_one(r, tidx, amap, thunks, trap_fn, stub_m):
+def xa_be_wasm_finish_one(r, tidx, amap, thunks, trap_fn, stub_m, promo_m, compact_p):
     np = xa_obj_wasm_len(nth(1, r))
-    res0 = xa_be_wasm_peep_opt(xa_be_wasm_resolve_body(nth(4, r), amap, thunks, None), np)
     fnm = nth(0, r)
+    pm = (
+        None
+        if ((promo_m is None) or
+            al_equal(fnm, "__wasm_rt_init") or
+            al_equal(fnm, "xa_init_program") or
+            al_equal(fnm, "rt_init_main_tc"))
+        else promo_m
+    )
+    res0 = xa_be_wasm_peep_opt(xa_be_wasm_resolve_body_promo(nth(4, r), amap, thunks, pm, None), np)
     res1 = (
         res0
         if (stringp(fnm) and al_truthy(string_eq_at(fnm, 0, "__wasm_")))
@@ -3869,7 +3877,7 @@ def xa_be_wasm_finish_one(r, tidx, amap, thunks, trap_fn, stub_m):
     )
     rw = xa_obj_wasm_pp_body_rw(res1, np, nth(3, r), nth(2, r), trap_fn)
     cp = xa_be_wasm_color_locals_map(head(rw), np, nth(1, r), nth(3, r))
-    crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(head(cp)), np, stub_m)
+    crev = xa_be_wasm_pcp_ext(xa_be_wasm_post_color_peep(head(cp)), np, stub_m, compact_p)
     cmap = tail(cp)
     lr = xa_be_wasm_relocal_freq(crev, np, nth(3, r))
     nspec = (nth(5, r) if pairp(tail(tail(tail(tail(tail(r)))))) else None)
@@ -3893,20 +3901,23 @@ def xa_be_wasm_finish_prep(recs, idx, thunk_base, live_seen, mc, pos, witems, li
 
 # Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
 # local
-def xa_be_wasm_finish_loop(items, amap, thunks, trap_fn, stub_m, acc):
+def xa_be_wasm_finish_loop(items, amap, thunks, trap_fn, stub_m, promo_m, compact_p, acc):
     if (items is None):
         return reverse(acc)
     else:
         it = head(items)
-        return xa_be_wasm_finish_loop(tail(items), amap, thunks, trap_fn, stub_m, cons(
-            cons(nth(0, it), xa_be_wasm_finish_one(nth(2, it), nth(1, it), amap, thunks, trap_fn, stub_m)),
+        return xa_be_wasm_finish_loop(tail(items), amap, thunks, trap_fn, stub_m, promo_m, compact_p, cons(
+            cons(
+                nth(0, it),
+                xa_be_wasm_finish_one(nth(2, it), nth(1, it), amap, thunks, trap_fn, stub_m, promo_m, compact_p)
+            ),
             acc
         ))
 
 # `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
 def xa_be_wasm_finish_chunk(task):
     sh = tail(task)
-    return xa_be_wasm_finish_loop(head(task), nth(0, sh), nth(1, sh), nth(2, sh), nth(3, sh), None)
+    return xa_be_wasm_finish_loop(head(task), nth(0, sh), nth(1, sh), nth(2, sh), nth(3, sh), nth(4, sh), nth(5, sh), None)
 
 # Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
 # local
@@ -3930,9 +3941,11 @@ def xa_be_wasm_finish_funcs_live_par(recs, idx, thunk_base, live_seen, amap, mc)
     total = nth(4, prep)
     thunks = mc2.get("thunks")
     trap_fn = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2)
+    promo_m = mc2.get("promo-m")
+    compact_p = xa_be_wasm_o(mc2, "compact")
     nw = xa_be_wasm_choose_workers(live_cnt, mc2)
     live_pairs = (
-        xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(witems, None), amap, thunks, trap_fn, stub_m, None)
+        xa_be_wasm_finish_loop(xa_air_opt_par_strip_idx(witems, None), amap, thunks, trap_fn, stub_m, promo_m, compact_p, None)
         if ((live_cnt < 16) or (nw <= 1))
         else (
             lambda buckets:
@@ -3942,7 +3955,7 @@ def xa_be_wasm_finish_funcs_live_par(recs, idx, thunk_base, live_seen, amap, mc)
                             lambda res_vec:
                                 xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(res_vec, 0, al_len(res_vec), None))
                         )(pmap_vec(xa_be_wasm_finish_chunk, tasks))
-                )(xa_air_opt_par_mk_tasks(buckets, [amap, thunks, trap_fn, stub_m], None))
+                )(xa_air_opt_par_mk_tasks(buckets, [amap, thunks, trap_fn, stub_m, promo_m, compact_p], None))
         )(xa_air_opt_par_lpt_buckets(witems, nw))
     )
     return [xa_be_wasm_finish_assemble(0, total, live_pairs, None), mc2, names]

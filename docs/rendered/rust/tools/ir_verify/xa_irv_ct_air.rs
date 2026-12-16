@@ -1615,73 +1615,85 @@ fn xct_rt_err_abort_p(name: String) -> bool {
                                                                     if (name == "rt_err_type_val") {
                                                                         true
                                                                     } else {
-                                                                        if (name == "rt_err_i64raw_ovf") {
+                                                                        if (name == "rt_err_match_arity") {
                                                                             true
                                                                         } else {
-                                                                            if (name == "rt_err_i64_val") {
+                                                                            if (name == "rt_err_match_fail") {
                                                                                 true
                                                                             } else {
-                                                                                if (name == "rt_err_catch_depth") {
+                                                                                if (name == "rt_err_val") {
                                                                                     true
                                                                                 } else {
-                                                                                    if (name == "rt_err_expects") {
+                                                                                    if (name == "rt_err_i64raw_ovf") {
                                                                                         true
                                                                                     } else {
-                                                                                        if (name == "rt_err_len_type") {
+                                                                                        if (name == "rt_err_i64_val") {
                                                                                             true
                                                                                         } else {
-                                                                                            if (name == "rt_err_not_map") {
+                                                                                            if (name == "rt_err_catch_depth") {
                                                                                                 true
                                                                                             } else {
-                                                                                                if (name == "rt_err_not_slice") {
+                                                                                                if (name == "rt_err_expects") {
                                                                                                     true
                                                                                                 } else {
-                                                                                                    if (name == "rt_err_depth") {
+                                                                                                    if (name == "rt_err_len_type") {
                                                                                                         true
                                                                                                     } else {
-                                                                                                        if (name == "rt_err_i32_rng") {
+                                                                                                        if (name == "rt_err_not_map") {
                                                                                                             true
                                                                                                         } else {
-                                                                                                            if (name == "rt_err_u8_rng") {
+                                                                                                            if (name == "rt_err_not_slice") {
                                                                                                                 true
                                                                                                             } else {
-                                                                                                                if (name == "rt_err_vsz") {
+                                                                                                                if (name == "rt_err_depth") {
                                                                                                                     true
                                                                                                                 } else {
-                                                                                                                    if (name == "rt_err_not_f64") {
+                                                                                                                    if (name == "rt_err_i32_rng") {
                                                                                                                         true
                                                                                                                     } else {
-                                                                                                                        if (name == "rt_err_not_i64v") {
+                                                                                                                        if (name == "rt_err_u8_rng") {
                                                                                                                             true
                                                                                                                         } else {
-                                                                                                                            if (name == "rt_err_not_f64v") {
+                                                                                                                            if (name == "rt_err_vsz") {
                                                                                                                                 true
                                                                                                                             } else {
-                                                                                                                                if (name == "rt_err_not_f32v") {
+                                                                                                                                if (name == "rt_err_not_f64") {
                                                                                                                                     true
                                                                                                                                 } else {
-                                                                                                                                    if (name == "rt_err_not_i32v") {
+                                                                                                                                    if (name == "rt_err_not_i64v") {
                                                                                                                                         true
                                                                                                                                     } else {
-                                                                                                                                        if (name == "rt_err_not_u8v") {
+                                                                                                                                        if (name == "rt_err_not_f64v") {
                                                                                                                                             true
                                                                                                                                         } else {
-                                                                                                                                            if (name == "rt_err_f32add_len") {
+                                                                                                                                            if (name == "rt_err_not_f32v") {
                                                                                                                                                 true
                                                                                                                                             } else {
-                                                                                                                                                if (name == "rt_err_i32add_len") {
+                                                                                                                                                if (name == "rt_err_not_i32v") {
                                                                                                                                                     true
                                                                                                                                                 } else {
-                                                                                                                                                    if (name == "rt_err_nul") {
+                                                                                                                                                    if (name == "rt_err_not_u8v") {
                                                                                                                                                         true
                                                                                                                                                     } else {
-                                                                                                                                                        if (name == "rt_err_io") {
+                                                                                                                                                        if (name == "rt_err_f32add_len") {
                                                                                                                                                             true
                                                                                                                                                         } else {
-                                                                                                                                                            if (name == "rt_err_f64_int") {
+                                                                                                                                                            if (name == "rt_err_i32add_len") {
                                                                                                                                                                 true
                                                                                                                                                             } else {
-                                                                                                                                                                (if (name == "rt_err_arena_depth") { true } else { xct_rt_err_r_alias_p(name) })
+                                                                                                                                                                if (name == "rt_err_nul") {
+                                                                                                                                                                    true
+                                                                                                                                                                } else {
+                                                                                                                                                                    if (name == "rt_err_io") {
+                                                                                                                                                                        true
+                                                                                                                                                                    } else {
+                                                                                                                                                                        if (name == "rt_err_f64_int") {
+                                                                                                                                                                            true
+                                                                                                                                                                        } else {
+                                                                                                                                                                            (if (name == "rt_err_arena_depth") { true } else { xct_rt_err_r_alias_p(name) })
+                                                                                                                                                                        }
+                                                                                                                                                                    }
+                                                                                                                                                                }
                                                                                                                                                             }
                                                                                                                                                         }
                                                                                                                                                     }

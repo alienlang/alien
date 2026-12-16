@@ -1728,7 +1728,8 @@ private fun xaAirRtW1sRtGcRunPathCInner(acrPoolP: Any?): Any? {
                     "if",
                     listOf("u<", "live_t", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L)),
                     listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73800L)), 0L, "live_t")
-                )
+                ),
+                listOf("store", "i64", listOf("i64->ptr", listOf("+", "tc", 73832L)), 0L, 0L)
             )
         ),
         listOf("tc-store", "remset-count", 0L),
@@ -7808,13 +7809,7 @@ private fun xaAirRtW1sLispIoRoutinesPart01(): Any? {
             "->",
             null,
             listOf("attrs", "noguard", "noreturn"),
-            listOf(
-                "let",
-                listOf(listOf("av", "ptr", listOf("alloca", 8L))),
-                listOf("store", "val", "av", 0L, "msg"),
-                listOf("call-void", "rt_b_error", 1L, "av"),
-                listOf("ret")
-            )
+            listOf("tailcall", "rt_b_error_str", "msg")
         )
     )
 }

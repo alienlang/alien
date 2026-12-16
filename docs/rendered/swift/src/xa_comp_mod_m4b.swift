@@ -1037,6 +1037,7 @@ func xaAirM4bTrampMaskFromKept(_ cliMainP: Any?, _ rtKept: Any?, _ uRefs: Any?, 
     let sbljP = (tryP != nil ||
         (xaSbHasP("rt_fatal_str", rtKept)) != nil ||
         (xaSbHasP("rt_b_error", rtKept)) != nil ||
+        (xaSbHasP("rt_err_val", rtKept)) != nil ||
         (xaSbHasP("rt_w2s_error_uncaught", rtKept)) != nil ||
         (xaSbHasP("rt_sb_longjmp", rtKept)) != nil ||
         (xaSbHasP("rt_jit_invoke_tramp", rtKept)) != nil ||

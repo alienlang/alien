@@ -44,33 +44,14 @@
           (if (null (cdr sr)) deps (cons (cons flbl (cdr sr)) deps)))
         (xa-be-x64-sv-init-loop (cdr funcs) fn-lbl-map sv-m deps)))))
 
-;; One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`.
-(def xa-be-x64-sv-prune-pass (deps sv-m keep chg)
-  (if (null deps)
-    (list sv-m keep chg)
-    (let* ((ent (car deps))
-           (flbl (car ent)))
-      (cond
-        ((not (has sv-m flbl))
-         (xa-be-x64-sv-prune-pass (cdr deps) sv-m keep chg))
-        ((xa-air-pwf-ro-cs-in-p (cdr ent) sv-m)
-         (xa-be-x64-sv-prune-pass (cdr deps) sv-m (cons ent keep) chg))
-        (t
-         (xa-be-x64-sv-prune-pass (cdr deps) (del sv-m flbl) keep t))))))
-
-;; Iterate single-value tailcall pruning to a fixed point.
+;; Propagate single-value tailcall disqualifications to a fixed point in strict O(V+E) via reverse-edge worklist.
 (def xa-be-x64-sv-fixpoint (deps sv-m)
-  (let ((pr (xa-be-x64-sv-prune-pass deps sv-m nil nil)))
-    (if (nth 2 pr)
-      (xa-be-x64-sv-fixpoint (nth 1 pr) (nth 0 pr))
-      (nth 0 pr))))
+  (if (null deps) sv-m (xa-be-x64-sv-worklist deps sv-m)))
 
-;; Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0`.
+;; Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0` in O(V+E).
 (def xa-be-x64-compute-sv-lbls (funcs fn-lbl-map)
   (let ((ir (xa-be-x64-sv-init-loop funcs fn-lbl-map (map) nil)))
-    (if (null (cdr ir))
-      (car ir)
-      (xa-be-x64-sv-fixpoint (cdr ir) (car ir)))))
+    (xa-be-x64-sv-fixpoint (cdr ir) (car ir))))
 
 ;; Classify a call for transitive GC analysis. Only explicit, audited runtime
 ;; entries qualify; an instruction-level `nogc` hint is not a transitive proof.
@@ -2183,7 +2164,9 @@
                  (xa-be-x64-jit-need-lbls init-n local-lbls)
                  (xa-be-x64-jit-need-irs top-n local-lbls)
                  (xa-be-x64-jit-need-lbls udata-n local-lbls)))
-         (ext-tbl (if (fx= (map-len need) 0) (map) (xa-be-x64-jit-ext-need symalist need (map))))
+         (ext-tbl0 (if (fx= (map-len need) 0) (map) (xa-be-x64-jit-ext-need symalist need (map))))
+         (bp (xa-be-x64-jit-boot-trap-patch top-n udata-n local-lbls need ext-tbl0 symalist))
+         (top-n (nth 0 bp)) (udata-n (nth 1 bp)) (local-lbls (nth 2 bp)) (ext-tbl (nth 3 bp))
          (jc (list local-lbls ext-tbl jitvbase))
          (sst0 (xa-stream-new 0 ext-tbl))
          (r1 (xa-be-x64-jit-stream-irs u-n jc 0 (map) nil sst0))

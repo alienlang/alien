@@ -115,7 +115,9 @@ export function xaBeX64LvCallUseMask(tgt: unknown, callArityM: unknown): unknown
       al_equal(tgt, "rt_gc_oom") ||
       al_equal(tgt, "rt_sandbox_fuel_err") ||
       al_equal(tgt, "rt_sb_stack_err") ||
-      al_equal(tgt, "rt_err_catch_depth"))) {
+      al_equal(tgt, "rt_err_catch_depth") ||
+      al_equal(tgt, "rt_err_match_arity") ||
+      al_equal(tgt, "rt_err_match_fail"))) {
       return 12336n;
     } else if (al_equal(tgt, "rt_fatal_str")) {
       return 13488n;
@@ -124,6 +126,7 @@ export function xaBeX64LvCallUseMask(tgt: unknown, callArityM: unknown): unknown
     } else if ((al_equal(tgt, "rt_err_type") ||
       al_equal(tgt, "rt_err_pair") ||
       al_equal(tgt, "rt_err_not_num") ||
+      al_equal(tgt, "rt_err_val") ||
       al_equal(tgt, "rt_err_i64_val") ||
       al_equal(tgt, "rt_err_arity") ||
       al_equal(tgt, "rt_err_i64raw_ovf") ||

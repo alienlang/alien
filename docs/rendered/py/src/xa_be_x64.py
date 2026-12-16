@@ -912,7 +912,11 @@ def xa_be_x64_term_stage_need(term):
                 return 0
         elif al_equal(op, "trap"):
             if (pairp(args) and al_equal(str(xa_air_v_op_arg1(head(args))), "user")):
-                return xa_be_x64_max2(0, al_wrap((xa_list_len(args) - 1)))
+                na = al_wrap((xa_list_len(args) - 1))
+                if al_num_eq(na, 1):
+                    return 0
+                else:
+                    return xa_be_x64_max2(0, na)
             else:
                 return 0
         else:

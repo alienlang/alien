@@ -5304,6 +5304,30 @@ def xav_air_neg_group_31() -> list[Any]:
             [1, 4, 5],
             [19, 5],
             [7, "rt_tail_guard"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s7-err-val-raw",
+            "xfn_s7_506",
+            0,
+            True,
+            [0, "xfn_s7_506"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [4, 7, 4194309],
+            [9, "rt_err_val"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s7-err-val-tc",
+            "xfn_s7_507",
+            0,
+            True,
+            [0, "xfn_s7_507"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [70, 7, 0],
+            [9, "rt_err_val"]
         )
     ]
 

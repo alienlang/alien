@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -851,6 +851,24 @@ func xavA64ArgBadMsg(bad int64, pmPtr int64, tgt string, fnName string, idx int6
 	return alCat(fnName, "@", alStr(idx), ": ", func() any { if (!((pmPtr & xavBit(r)) == 0)) { return "frame/stack/TC pointer passed in x" }; return "call-clobbered dead register passed in x" }(), alStr(r), " to ", tgt)
 }
 
+// True when `tgt` is `rt_err_val`/`rt_err_i64_val` and `x0` holds a raw/unboxed/forged-tag value (`rr` bit 0).
+func xavA64GcErrValBadP(tgt any, st []any) bool {
+	return (stringp(tgt) &&
+		(alEqual(tgt, "rt_err_val") || alEqual(tgt, "rt_err_i64_val")) &&
+		(!((alAt(st, 4) & 1) == 0)))
+}
+
+// True when `st` proves `x0` holds an exact integer constant (`k48`) with a forged heap-pointer tag (`1..6`, excl. `nil`=7; `t` is `rt_val_t`).
+// local
+func xavA64ForgedValP(st []any) bool {
+	return (alHas(alAt(st, 13), 0) &&
+		alTruthy(func() any {
+			v := alGet(alAt(st, 13), 0)
+			tg := (v & 7)
+			return alAnd(xavA64K48P(v), func() any { return ((!(tg == 0)) && (!(v == 7))) })
+		}()))
+}
+
 // Check argument pointer and call-clobbered-dead provenance for direct `rt_*` and user calls/tail branches on AArch64:
 // enforces staged-array windows on variadic `rt_b_*` and `rt_call_clo`, verified catch-top on `rt_arena_unwind_to`, and
 // rejects frame/stack/TC/catch pointers or call-clobbered dead values in active argument GPRs of fixed-arity `rt_*`
@@ -935,14 +953,16 @@ func xavA64RtArgErr(tgt string, st []any, ctx []any, fnName string, idx int64) s
 		} else {
 			return xavA64ArgBadMsg(bad, pmPtr, tgt, fnName, idx)
 		}
+	} else if (alEqual(tgt, "rt_err_i64_val") || alEqual(tgt, "rt_err_val")) {
+		if (!((pm8 & 1) == 0)) {
+			return xavA64ArgBadMsg(1, pmPtr, tgt, fnName, idx)
+		} else if alTruthy(xavA64ForgedValP(st)) {
+			return alCat(fnName, "@", alStr(idx), ": forged tagged constant in x0 passed to ", tgt)
+		} else {
+			return ""
+		}
 	} else if (pm8 == 0) {
 		return ""
-	} else if alEqual(tgt, "rt_err_i64_val") {
-		if ((pm8 & 1) == 0) {
-			return ""
-		} else {
-			return xavA64ArgBadMsg(1, pmPtr, tgt, fnName, idx)
-		}
 	} else if (alEqual(tgt, "rt_tail_guard") ||
 		alEqual(tgt, "rt_unwind_return") ||
 		alTruthy(xavA64TrapLblP(tgt))) {

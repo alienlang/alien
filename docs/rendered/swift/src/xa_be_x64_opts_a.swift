@@ -42,7 +42,9 @@ func xaBeX64LvCallUseMask(_ tgt: Any?, _ callArityM: Any?) -> Any? {
             tgt == "rt_gc_oom" ||
             tgt == "rt_sandbox_fuel_err" ||
             tgt == "rt_sb_stack_err" ||
-            tgt == "rt_err_catch_depth") {
+            tgt == "rt_err_catch_depth" ||
+            tgt == "rt_err_match_arity" ||
+            tgt == "rt_err_match_fail") {
             return 12336
         } else if tgt == "rt_fatal_str" {
             return 13488
@@ -51,6 +53,7 @@ func xaBeX64LvCallUseMask(_ tgt: Any?, _ callArityM: Any?) -> Any? {
         } else if (tgt == "rt_err_type" ||
             tgt == "rt_err_pair" ||
             tgt == "rt_err_not_num" ||
+            tgt == "rt_err_val" ||
             tgt == "rt_err_i64_val" ||
             tgt == "rt_err_arity" ||
             tgt == "rt_err_i64raw_ovf" ||

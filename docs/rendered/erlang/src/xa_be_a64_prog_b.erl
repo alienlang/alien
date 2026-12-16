@@ -1981,10 +1981,11 @@ xa_be_a64_compile_jit_from_cmod(Cmod0, Symalist, Jitvbase) ->
     Ipr = xa_be_a64_init_program_ir_as("xa_init_program", nil, Cmod0c, TopFn, FnLblMap),
     Modf = al_car(Ipr),
     InitIr = al_cdr(Ipr),
-    CodeForms = lists:reverse(xa_air_rt_pal_concat_rev(TopIrs, xa_rev_prepend(InitIr, xa_air_rt_pal_concat_rev(UIrs, nil)))),
-    Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
+    CodeForms0 = lists:reverse(xa_air_rt_pal_concat_rev(TopIrs, xa_rev_prepend(InitIr, xa_air_rt_pal_concat_rev(UIrs, nil)))),
+    Udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
     ExtTbl = xa_o2_fwd_alist_to_map(Symalist, #{}),
-    xa_be_a64_emit_jit(CodeForms, Udata, ExtTbl, Jitvbase).
+    Bp = xa_be_a64_jit_boot_trap_patch(CodeForms0, Udata0, ExtTbl),
+    xa_be_a64_emit_jit(al_car(Bp), al_cdr(Bp), ExtTbl, Jitvbase).
 
 %% Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.
 %% The scan takes the already expanded forms as is, like the x86-64 JIT (no second macro expansion).

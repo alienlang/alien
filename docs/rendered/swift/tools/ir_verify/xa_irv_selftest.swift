@@ -4011,6 +4011,8 @@ private func xavAirNegExpectedGroup05() -> XaiStrPairList {
         ("air-mir-neg-r30-h3-tcb360-callr", "xfn_r30_503@6: forbidden indirect call-r to local code label"),
         ("air-mir-neg-r30-h3-gs63392-callr", "xfn_r30_504@5: forbidden indirect call-r to local code label"),
         ("air-mir-neg-r30-h3-tcb360-tailguard", "xfn_r30_505@8: forbidden indirect transfer through rt_tail_guard to local code label in r11"),
+        ("air-mir-neg-s7-err-val-raw", "raw/unboxed value passed in rdi to rt_err_val"),
+        ("air-mir-neg-s7-err-val-tc", "thread-context pointer passed in rdi to rt_err_val"),
         ("air-mir-neg-r30-h4-jtbl-call-clobber", "xfn_r30_506@8: R3 violation: indirect tail jmp-r with rsp=-16"),
         ("air-mir-neg-r30-h4-jtbl-callr-clobber", "xfn_r30_507@9: R3 violation: indirect tail jmp-r with rsp=-16"),
         ("air-mir-neg-r30-h4-jtbl-disp32", "xfn_r30_508@7: forbidden indirect jmp-r to local code label"),

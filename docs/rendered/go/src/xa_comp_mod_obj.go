@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 218 fns, 0 structs | 22 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -382,6 +382,7 @@ func xaObjRtExtraRootsOpts(libP any, hasFfiP any, exactFfiP any, bcloFlbls any) 
 				"rt_lib_attach_tc",
 				"rt_lib_thread_detach",
 				"rt_lib_thread_trim",
+				"rt_lib_trim_gc_body",
 				"rt_lib_exit_maybe_trim",
 				"rt_lib_shutdown",
 				"rt_lib_last_error",
@@ -605,7 +606,7 @@ func xaObjPickEntryLbl(fnLblMap any) any {
 // Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 // builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 // local
-func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, nogc any, nhrCtx any, fpre any, qsP any, acc any) any {
+func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, svM any, nogc any, nhrCtx any, fpre any, qsP any, acc any) any {
 	if (funcs == nil) {
 		return alCons(cmod, reverse(acc))
 	} else {
@@ -619,14 +620,14 @@ func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, ra
 					nil,
 					checkP,
 					raTgt,
-					nil,
+					svM,
 					td,
 					nogc,
 					nhrCtx,
 					nil,
 				)
 			} else {
-				return xaBeX64CompileFnTdNhr(
+				return xaBeX64CompileFnRaSvTdNhr(
 					alHead(funcs),
 					fnLblMap,
 					dataMap,
@@ -634,6 +635,7 @@ func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, ra
 					nil,
 					checkP,
 					raTgt,
+					svM,
 					td,
 					nogc,
 					nhrCtx,
@@ -660,6 +662,7 @@ func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, ra
 					raTgt,
 					td,
 					checkP,
+					svM,
 					nogc,
 					nhrCtx,
 					fpre,
@@ -678,6 +681,7 @@ func xaObjX64CompileFnsTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt 
 
 // Compile x86-64 user functions with optional backend IR checks.
 func xaObjX64CompileFnsTdIr(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, acc any) any {
+	flm := xaBeX64FpxLabelMap(fnLblMap)
 	qsP := alAnd(
 		(!(td == nil)),
 		func() any {
@@ -686,12 +690,13 @@ func xaObjX64CompileFnsTdIr(funcs any, fnLblMap any, dataMap any, cmod any, raTg
 	)
 	return xaObjX64CompileFnsTdLoop(
 		funcs,
-		xaBeX64FpxLabelMap(fnLblMap),
+		flm,
 		dataMap,
 		cmod,
 		raTgt,
 		td,
 		checkP,
+		xaBeX64ComputeSvLbls(funcs, flm),
 		xaBeX64ComputeNogcFns(funcs),
 		xaBeX64MkNhrCtx(funcs, raTgt),
 		nil,
@@ -710,6 +715,7 @@ func xaObjX64CompileRtTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt a
 		raTgt,
 		td,
 		nil,
+		xaBeX64ComputeSvLbls(funcs, fnLblMap),
 		xaBeX64ComputeNogcFns(funcs),
 		xaBeX64MkNhrCtx(funcs, raTgt),
 		xaBeX64FpxUserTable(),
@@ -894,8 +900,9 @@ func xaObjA64CompileFns(funcs any, fnLblMap any, dataMap any, cmod any, raTgt an
 	return xaObjA64CompileFnsNhr(funcs, fnLblMap, dataMap, cmod, raTgt, nil, nil, acc)
 }
 
-// `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
-func xaObjA64CompileFnsNhr(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, nhr any, checkP any, acc any) any {
+// Compile AArch64 functions with precomputed single-value map `sv-m` and no-heap-regs facts `nhr`.
+// local
+func xaObjA64CompileFnsSvLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, svM any, nhr any, checkP any, acc any) any {
 	if (funcs == nil) {
 		return alCons(cmod, reverse(acc))
 	} else {
@@ -907,7 +914,7 @@ func xaObjA64CompileFnsNhr(funcs any, fnLblMap any, dataMap any, cmod any, raTgt
 			nil,
 			checkP,
 			raTgt,
-			nil,
+			svM,
 			nhr,
 		)
 		if alTruthy(xaAirErrP(res)) {
@@ -916,18 +923,34 @@ func xaObjA64CompileFnsNhr(funcs any, fnLblMap any, dataMap any, cmod any, raTgt
 			pl := alTail(res)
 			ir := nth(0, pl)
 			ncmod := xaBeA64CmodResetCode(nth(1, pl))
-			return xaObjA64CompileFnsNhr(
+			return xaObjA64CompileFnsSvLoop(
 				alTail(funcs),
 				fnLblMap,
 				dataMap,
 				ncmod,
 				raTgt,
+				svM,
 				nhr,
 				checkP,
 				alCons(ir, acc),
 			)
 		}
 	}
+}
+
+// `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
+func xaObjA64CompileFnsNhr(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, nhr any, checkP any, acc any) any {
+	return xaObjA64CompileFnsSvLoop(
+		funcs,
+		fnLblMap,
+		dataMap,
+		cmod,
+		raTgt,
+		xaBeA64ComputeSvLbls(funcs, fnLblMap),
+		nhr,
+		checkP,
+		acc,
+	)
 }
 
 // True when flattened AArch64 MIR list `ir` contains a direct `(bl sym)` call.
@@ -2302,7 +2325,7 @@ func xaObjX64ShakeLits(cmod any, keptFlbls any, entryIr any, cbEnterIr any, expI
 // Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
 // !caps: (!fs-ro !try)
-func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, exts any, tgtDesc any, raTgt any, bcloTbl any, bcloRefs0 any, hasFfi any, cmod2 any, uIrs any, expIr any, cbIr any, saP any, cbEnterIr any, entryIr any, extraRoots any, uRefs0 any, objAlts any, linkMode any, keptFns any, keptFlbls any, ebP any, btblP any) any {
+func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, exts any, tgtDesc any, raTgt any, bcloTbl any, bcloRefs0 any, hasFfi any, cmod2 any, uIrs any, expIr any, cbIr any, saP any, cbEnterIr any, entryIr any, extraRoots any, uRefs0 any, objAlts any, linkMode any, keptFns any, keptFlbls any, ebP any, btblP any, mvSkip any) any {
 	_chkChain := func() any { if alEqual(xaAirRtTargetChain("x86-64"), alCons("static", xaAirRtTargetChain("x86-64-linux"))) { return nil }; return func() any { panic("xa-obj-finish-x64-tmpl: x86-64 impl chain diverged") }() }()
 	hyb := xaObjX64CompileRtHybrid(
 		tgtDesc,
@@ -2372,6 +2395,7 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 	pthrIr := func() any { if (!(alTruthy(xaSbHasP("rt_thr_pthread_start", preRefs)))) { return nil }; return xaBeX64EmitPthreadStartTramp(saP) }()
 	stubRefs := xaObjX64CollectRefLbls(pthrIr, xaObjX64CollectRefLbls(trampBase, preRefs))
 	cstubs := xaObjX64CompactStubsLiveM(objAlts, keptM, stubRefs, map[any]any{}, nil)
+	mvRes := func() any { if alEq(mvSkip, alSym("off")) { return []any{rtIrs, uIrs, nil} }; return xaBeX64OutlineMvclrRetSkip(rtIrs, uIrs, mvSkip, nil) }()
 	codeAll := xaObjFlattenIrsRev(
 		[]any{
 			entryIr_2,
@@ -2380,8 +2404,9 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 			cbIr,
 			xaAppendFast(trampBase, cstubs),
 			pthrIr,
-			xaObjFlattenIrsRev(rtIrs, nil),
-			xaObjFlattenIrsRev(uIrs, nil),
+			xaObjFlattenIrsRev(nth(0, mvRes), nil),
+			xaObjFlattenIrsRev(nth(1, mvRes), nil),
+			nth(2, mvRes),
 			initIr,
 		},
 		nil,
@@ -2474,6 +2499,16 @@ func xaObjX64ExpTrampsRo(exps any, libPfx any, tgtDesc any, fnLblMap any, libP a
 		alignP,
 	)
 	return alCons(expIr, func() any { if alTruthy(expMd) { return xaBeLeafCmodAddRo(expIr, expMd, cmod, "x86-64") }; return cmod }())
+}
+
+// Return ISR skip map for `-Os --lib` non-`-g` `mvclr_ret` outlining, or `'off` when disabled.
+// local
+func xaObjX64MvSkip(libP any, lmod1 any, cmod0 any, fnLblMap any) any {
+	if (alTruthy(libP) && alTruthy(xaObjLmodOptSizeP(lmod1)) && (xaCmodXcmdbg(cmod0) == nil)) {
+		return xaBeX64IsrLbls(xaAirModFuncs(lmod1), fnLblMap, map[any]any{})
+	} else {
+		return alSym("off")
+	}
 }
 
 // Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
@@ -2613,12 +2648,13 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				)
 			}
 		}()
+		mvSkip := xaObjX64MvSkip(libP, lmod1, cmod0, fnLblMap)
 		linkMode := func() any { if alTruthy(usesJitP) { return nil }; return alCons(func() any { if alTruthy(libP) { return alSym("compact-lib") }; return alSym("compact") }(), objAlts) }()
 		if ((!alTruthy(tcR15P)) &&
 			(!alTruthy(win64P)) &&
 			(!alTruthy(usesJitP)) &&
-			((tgtDesc == nil) || alEqual(xaTgtName(tgtDesc), "x86-64-linux")) &&
-			alTruthy(xaAirM4bTmplHaveP())) {
+			alTruthy(xaAirM4bTmplHaveP()) &&
+			((tgtDesc == nil) || alEqual(xaTgtName(tgtDesc), "x86-64-linux"))) {
 			return xaObjFinishX64Tmpl(
 				cmod0,
 				topFn,
@@ -2646,6 +2682,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				keptFlbls,
 				ebP,
 				btblP,
+				mvSkip,
 			)
 		} else {
 			rtPr := xaAirRtShakenModAndLblMapMode(tgtDesc, lmod1, extraRoots, nil, linkMode)
@@ -2751,6 +2788,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			pthrIr := xaObjX64PthrIr(win64P, tcR15P, usesJitP, preRefs, saP)
 			stubRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjX64CollectRefLbls(pthrIr, xaObjX64CollectRefLbls(trampBase, preRefs)) }()
 			cstubs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjX64CompactStubsLive(objAlts, rtFns, stubRefs, map[any]any{}, nil) }()
+			mvRes := func() any { if alEq(mvSkip, alSym("off")) { return []any{rtIrs, uIrs_2, nil} }; return xaBeX64OutlineMvclrRetSkip(rtIrs, uIrs_2, mvSkip, tcR15P) }()
 			codeAll := xaObjFlattenIrsRev(
 				[]any{
 					entryIr_2,
@@ -2759,8 +2797,9 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 					cbIr,
 					xaAppendFast(trampBase, cstubs),
 					pthrIr,
-					xaObjFlattenIrsRev(rtIrs, nil),
-					xaObjFlattenIrsRev(uIrs_2, nil),
+					xaObjFlattenIrsRev(nth(0, mvRes), nil),
+					xaObjFlattenIrsRev(nth(1, mvRes), nil),
+					nth(2, mvRes),
 					initIr,
 				},
 				nil,
@@ -3270,6 +3309,18 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 		stubRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64CollectRefLbls(pthrIr, xaObjA64CollectRefLbls(trampBase, preRefs)) }()
 		cstubs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64CompactStubsLiveM(objAlts, rtNamesM, stubRefs, map[any]any{}, nil) }()
 		trampIr := xaAppendFast(trampBase, cstubs)
+		epiRes := func() any {
+			if (alTruthy(xaObjLmodOptSizeP(lmod1)) && (xaCmodXcmdbg(cmod0) == nil)) {
+				return xaBeA64OutlineEpiloguesPair(
+					rtIrs,
+					uIrs_2,
+					xaBeA64EpiIsrLbls(xaAirModFuncs(lmod1), fnLblMap, map[any]any{}),
+					"__xa_a64_epi_",
+				)
+			} else {
+				return []any{rtIrs, uIrs_2, nil}
+			}
+		}()
 		codeAll := xaObjFlattenIrsRev(
 			[]any{
 				entryIr_2,
@@ -3277,8 +3328,9 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 				cbIr,
 				trampIr,
 				pthrIr,
-				xaObjFlattenIrsRev(rtIrs, nil),
-				xaObjFlattenIrsRev(uIrs_2, nil),
+				xaObjFlattenIrsRev(nth(0, epiRes), nil),
+				xaObjFlattenIrsRev(nth(1, epiRes), nil),
+				nth(2, epiRes),
 				initIr,
 			},
 			nil,

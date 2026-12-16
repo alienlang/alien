@@ -4143,8 +4143,24 @@ template <typename V = AlVal>
     ),
     sexp(
       "trap",
+      al_sym("match_arity"),
+      sexp(al_sym("add"), sexp(al_sym("call"), "rt_err_match_arity")),
+      sexp(al_sym("remove"))
+    ),
+    sexp(
+      "trap",
+      al_sym("match_fail"),
+      sexp(al_sym("add"), sexp(al_sym("call"), "rt_err_match_fail")),
+      sexp(al_sym("remove"))
+    ),
+    sexp(
+      "trap",
       al_sym("user"),
-      sexp(al_sym("add"), sexp(al_sym("call"), "rt_b_error")),
+      sexp(
+        al_sym("add"),
+        sexp(al_sym("call"), "rt_b_error"),
+        sexp(al_sym("call"), "rt_err_val")
+      ),
       sexp(al_sym("remove"))
     ),
     sexp(

@@ -1563,6 +1563,10 @@ def xa_be_a64_trap_label(kind):
         return "rt_sandbox_fuel_err"
     elif al_equal(kind, "oom"):
         return "rt_gc_oom"
+    elif al_equal(kind, "match_arity"):
+        return "rt_err_match_arity"
+    elif al_equal(kind, "match_fail"):
+        return "rt_err_match_fail"
     else:
         return "rt_err_type"
 
@@ -1753,11 +1757,16 @@ def xa_be_a64_lower_term_g2(st, bid, air_fn, opstr, args, data_map, loc_map, vma
         elif al_equal(kind, "user"):
             targs = tail(args)
             argc = xa_list_len(targs)
-            __th_1 = st
-            __th_2 = xa_be_a64_stage_argv_loop(targs, 0, argc, fr, loc_map, vmap, data_map, __th_1)
-            __th_3 = xa_be_a64_emit_imm64(0, argc, __th_2)
-            __th_4 = xa_be_a64_emit_argv_ptr(1, argc, fr, __th_3)
-            return xa_be_a64_emit_trap_call("rt_b_error", fr, __th_4)
+            if al_num_eq(argc, 1):
+                __th_1 = st
+                __th_2 = xa_be_a64_load_op_gpr(head(targs), 0, loc_map, vmap, fr, True, data_map, __th_1)
+                return xa_be_a64_emit_trap_call("rt_err_val", fr, __th_2)
+            else:
+                __th_1 = st
+                __th_2 = xa_be_a64_stage_argv_loop(targs, 0, argc, fr, loc_map, vmap, data_map, __th_1)
+                __th_3 = xa_be_a64_emit_imm64(0, argc, __th_2)
+                __th_4 = xa_be_a64_emit_argv_ptr(1, argc, fr, __th_3)
+                return xa_be_a64_emit_trap_call("rt_b_error", fr, __th_4)
         elif (al_equal(kind, "i64") and pairp(tail(args))):
             __th_1 = st
             __th_2 = xa_be_a64_load_op_gpr(nth(1, args), 0, loc_map, vmap, fr, None, data_map, __th_1)
