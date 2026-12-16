@@ -190,13 +190,9 @@ pub fn xct_ln_join(a: Val, b: Val) -> Val {
     if (a.is_none() || b.is_none()) {
         None
     } else {
-        let u = xav_list_fold(
-            (|acc, k| {
-                map_put(acc, k, true)
-            }),
-            a,
-            map_keys(b)
-        );
+        let u = al_map_fold((|acc, k, _v| {
+            map_put(acc, k, true)
+        }), a, b);
         if (u.len() > 8) {
             None
         } else {
@@ -495,11 +491,6 @@ pub fn xct_ser(v: Val) -> String {
     } else {
         concat((if al_truthy(&(xct_s(v))) { "S" } else { "P" }), xct_kz(v).to_string(), "/", xct_ko(v).to_string(), (if al_truthy(&(xct_hz(v))) { "h" } else { "" }), (if al_truthy(&(xct_fx(v))) { "f" } else { "" }), xct_rs_ser(xct_rs(v)), (if xct_so(v).is_none() { "" } else { concat("@", xct_so(v).to_string()) }), (if al_truthy(&(xct_nn(v))) { "n" } else { "" }), (if xct_po(v).is_none() { "" } else { concat("p", xct_po(v).to_string()) }), (if xct_ln(v).is_none() { "" } else { concat("l", map_keys(xct_ln(v)).to_string()) }), (if al_truthy(&(xct_sm(v))) { "q" } else { "" }), (if xct_lb(v).is_none() { "" } else { concat("b", xct_lb(v).to_string()) }), (if xct_uub(v).is_none() { "" } else { concat("u", xct_uub(v).to_string()) }), (if xct_zct(v).is_none() { "" } else { concat("z", xct_zct(v).to_string()) }))
     }
-}
-
-/// True when two abstract values are identical.
-pub fn xct_same_p(a: Val, b: Val) -> bool {
-    (xct_ser(a) == xct_ser(b))
 }
 
 /// Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
@@ -1036,13 +1027,16 @@ pub fn xct_meta_load_p(c: XaiCfgMap, base: Val, objrel: Val, w: i64) -> bool {
             if (objrel >= 0) {
                 if ((objrel & 7) == 0) {
                     if (!xct_rs(base).is_none()) {
-                        xav_list_all_p(
-                            (|id: String| -> bool {
-                                let k = al_at(xct_rg_get(c, id), 3);
-                                (if al_truthy(&(xct_meta_kind_p(k))) { (objrel < xct_meta_end(k)) } else { None })
-                            }),
-                            map_keys(xct_rs(base))
-                        )
+                        al_map_fold((|ok: bool, id: String, _v| -> bool {
+                            if al_truthy(&(ok)) {
+                                {
+                                    let k = al_at(xct_rg_get(c, id), 3);
+                                    (if al_truthy(&(xct_meta_kind_p(k))) { (objrel < xct_meta_end(k)) } else { None })
+                                }
+                            } else {
+                                None
+                            }
+                        }), true, xct_rs(base))
                     } else {
                         None
                     }
@@ -1069,13 +1063,9 @@ pub fn xct_meta_av(v: Val, objrel: Val) -> Val {
     }
 }
 
-/// Region ids of a base value; a non-pointer base is unattributed.
+/// Region ids of a base value; a non-pointer base is unattributed (no `map-keys` sort).
 pub fn xct_base_ids(base: Val) -> XaiStrList {
-    if xct_rs(base).is_none() {
-        vec!["unk"]
-    } else {
-        map_keys(xct_rs(base))
-    }
+    xct_add_base_ids(base, None)
 }
 
 /// Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
@@ -1184,7 +1174,10 @@ pub fn xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel: Val, s: Val, fx: 
         let k = xct_cls(al_at(r, 3), objrel);
         let c1 = (if al_truthy(&(xav_str_starts_with_p(id, "hp@"))) { xct_rg_put(c, "hp", s, s, fx, "obj") } else { (if (id == "hp") { xct_hp_join_all(c, s, fx) } else { c }) });
         let c2 = (if (id == "unk") { {
-            let cu0 = xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx);
+            let cu0 = al_map_fold((|acc: XaiCfgMap, sid: String, _r| -> XaiCfgMap {
+                let sr = xct_rg_get(acc, sid);
+                xct_rg_put(xct_fld_kill(acc, sid), sid, s, s, fx, al_at(sr, 3))
+            }), c1, c1.get("store"));
             let cu = if al_truthy(&(cu0.get("unkdhdr"))) {
                 cu0
             } else {
@@ -1207,17 +1200,13 @@ pub fn xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel: Val, s: Val, fx: 
 
 /// Join a store through the heap pointer into every inline bump object region, dropping their field slots.
 pub fn xct_hp_join_all(c: XaiCfgMap, s: Val, fx: Val) -> XaiCfgMap {
-    xav_list_fold(
-        (|acc: XaiCfgMap, id: String| -> XaiCfgMap {
-            if al_truthy(&(xav_str_starts_with_p(id, "hp@"))) {
-                xct_rg_put(xct_fld_kill(acc, id), id, s, s, fx, "obj")
-            } else {
-                acc
-            }
-        }),
-        c,
-        map_keys(c.get("store"))
-    )
+    al_map_fold((|acc: XaiCfgMap, id: String, _r| -> XaiCfgMap {
+        if al_truthy(&(xav_str_starts_with_p(id, "hp@"))) {
+            xct_rg_put(xct_fld_kill(acc, id), id, s, s, fx, "obj")
+        } else {
+            acc
+        }
+    }), c, c.get("store"))
 }
 
 /// A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
@@ -1431,13 +1420,16 @@ pub fn xct_reach_secret_p(c: XaiCfgMap, v: Val) -> bool {
     } else if xct_rs(v).is_none() {
         None
     } else {
-        xav_list_any_p(
-            (|id: String| -> bool {
-                let r = xct_rg_get(c, id);
-                ((!((al_at(r, 0)).is_none())) || (!((al_at(r, 1)).is_none())))
-            }),
-            map_keys(xct_rs(v))
-        )
+        al_map_fold((|hit: bool, id: String, _v| -> bool {
+            if al_truthy(&(hit)) {
+                hit
+            } else {
+                {
+                    let r = xct_rg_get(c, id);
+                    ((!((al_at(r, 0)).is_none())) || (!((al_at(r, 1)).is_none())))
+                }
+            }
+        }), None, xct_rs(v))
     }
 }
 
@@ -1483,7 +1475,7 @@ pub fn xct_hp_init(c: XaiCfgMap) -> XaiCfgMap {
 pub fn xct_hp_reg_p(v: Val) -> bool {
     (
         (!al_truthy(&(xct_s(v)))) &&
-        ((!xct_rs(v).is_none()) && (xct_rs(v).contains_key("hp") && (map_keys(xct_rs(v)).len() == 1)))
+        ((!xct_rs(v).is_none()) && (xct_rs(v).contains_key("hp") && (xct_rs(v).len() == 1)))
     )
 }
 
@@ -2001,12 +1993,9 @@ pub fn xct_need_fixnum(c: XaiCfgMap, v: Val, name: String, where_: String) -> Xa
 /// True when every region v may point into has a proven O(1) raw-buffer layout (str, i64vec or sbuf).
 pub fn xct_base_meta_p(c: XaiCfgMap, v: Val) -> bool {
     if (!xct_rs(v).is_none()) {
-        xav_list_all_p(
-            (|id: String| -> bool {
-                xct_meta_kind_p(al_at(xct_rg_get(c, id), 3))
-            }),
-            map_keys(xct_rs(v))
-        )
+        al_map_fold((|ok: bool, id: String, _v| -> bool {
+            (if al_truthy(&(ok)) { xct_meta_kind_p(al_at(xct_rg_get(c, id), 3)) } else { None })
+        }), true, xct_rs(v))
     } else {
         None
     }
@@ -2015,12 +2004,9 @@ pub fn xct_base_meta_p(c: XaiCfgMap, v: Val) -> bool {
 /// True when every region v may point into is proven to be an i64-vec.
 pub fn xct_base_i64vec_p(c: XaiCfgMap, v: Val) -> bool {
     if (!xct_rs(v).is_none()) {
-        xav_list_all_p(
-            (|id: String| -> bool {
-                (al_at(xct_rg_get(c, id), 3) == "i64vec")
-            }),
-            map_keys(xct_rs(v))
-        )
+        al_map_fold((|ok: bool, id: String, _v| -> bool {
+            (if al_truthy(&(ok)) { (al_at(xct_rg_get(c, id), 3) == "i64vec") } else { None })
+        }), true, xct_rs(v))
     } else {
         None
     }
@@ -2306,7 +2292,7 @@ pub fn xct_rt_strcopy(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, 
     };
     let ids = xav_list_fold(
         (|acc: Vec<Val>, v| -> Vec<Val> {
-            append(xct_base_ids(v), acc)
+            xct_add_base_ids(v, acc)
         }),
         None,
         srcs
@@ -2345,19 +2331,11 @@ pub fn xct_ln_sums(a: Val, b: Val) -> Val {
     if (a.is_none() || b.is_none()) {
         None
     } else {
-        xav_list_fold(
-            (|acc, x| {
-                xct_ln_join(acc, xav_list_fold(
-                    (|m, y| {
-                        map_put(m, al_wrap((x + y)), true)
-                    }),
-                    HashMap::new(),
-                    map_keys(b)
-                ))
-            }),
-            HashMap::new(),
-            map_keys(a)
-        )
+        al_map_fold((|acc, x: i64, _vx| {
+            xct_ln_join(acc, al_map_fold((|m, y: i64, _vy| {
+                map_put(m, al_wrap((x + y)), true)
+            }), HashMap::new(), b))
+        }), HashMap::new(), a)
     }
 }
 
@@ -2373,14 +2351,10 @@ pub fn xct_sub_lens(ln: Val, a1: Val, a2: Val) -> Val {
     } else {
         let s = (xct_ko(a1) >> 3);
         let e = (xct_ko(a2) >> 3);
-        xav_list_fold(
-            (|m, n: i64| {
-                let d = al_wrap(((if (e < n) { e } else { n }) - (if (s < n) { s } else { n })));
-                map_put(m, (if (d > 0) { d } else { 0 }), true)
-            }),
-            HashMap::new(),
-            map_keys(ln)
-        )
+        al_map_fold((|m, n: i64, _v| {
+            let d = al_wrap(((if (e < n) { e } else { n }) - (if (s < n) { s } else { n })));
+            map_put(m, (if (d > 0) { d } else { 0 }), true)
+        }), HashMap::new(), ln)
     }
 }
 
@@ -2417,8 +2391,9 @@ pub fn xct_rt_pqmul(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wh
     let c1 = xct_need_pub(xct_need_pub(c, a0, concat("object pointer passed to ", name), where_), a1, concat("operand pointer passed to ", name), where_);
     let c2 = xct_need_pub(xct_need_pub(c1, a2, concat("operand pointer passed to ", name), where_), xct_arg(args, 3), concat("spec passed to ", name), where_);
     let (s, fx) = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, true);
-    let (so, ofx) = xct_rg_read_loop(c2, append(xct_base_ids(a1), xct_base_ids(a2)), 16, None, true);
-    let ms = xct_rg_meta_sec_p(c2, append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2))), None);
+    let o_ids = xct_add_base_ids(a1, xct_base_ids(a2));
+    let (so, ofx) = xct_rg_read_loop(c2, o_ids, 16, None, true);
+    let ms = xct_rg_meta_sec_p(c2, xct_add_base_ids(a0, o_ids), None);
     let c3 = if al_truthy(&(ms)) {
         xct_viol(c2, concat(where_, ": secret vector length or metadata passed to ", name))
     } else {
@@ -2444,7 +2419,7 @@ pub fn xct_rt_ecc(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wher
     let san = (if al_truthy(&(xct_known_p(a3))) { (!((xct_ko(a3) & 32768) == 0)) } else { None });
     let c1 = xct_need_pub(xct_need_pub(c, a0, concat("object pointer passed to ", name), where_), a1, concat("program pointer passed to ", name), where_);
     let c2 = xct_need_pub(xct_need_pub(c1, xct_arg(args, 2), concat("range passed to ", name), where_), a3, concat("range passed to ", name), where_);
-    let (ms, mfx) = xct_rg_read_loop(c2, append(xct_base_ids(a0), xct_base_ids(a1)), 8, None, true);
+    let (ms, mfx) = xct_rg_read_loop(c2, xct_add_base_ids(a0, xct_base_ids(a1)), 8, None, true);
     let (ps, pfx) = xct_rg_read_loop(c2, xct_base_ids(a1), 16, None, true);
     let (s, fx) = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, true);
     let c3 = if al_truthy(&(ms)) {
@@ -2578,13 +2553,8 @@ pub fn xct_rt_blake2b(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, 
     } else {
         xct_need_pub(xct_need_pub(c1, a3, concat("salt pointer passed to ", name), where_), a4, concat("personal pointer passed to ", name), where_)
     };
-    let ids0 = xct_base_ids(a0);
-    let ids2 = xct_base_ids(a2);
-    let ids = if al_truthy(&(p5)) {
-        append(ids0, append(ids2, append(xct_base_ids(a3), xct_base_ids(a4))))
-    } else {
-        append(ids0, ids2)
-    };
+    let ids0 = xct_add_base_ids(a0, xct_base_ids(a2));
+    let ids = (if al_truthy(&(p5)) { xct_add_base_ids(a3, xct_add_base_ids(a4, ids0)) } else { ids0 });
     let ln = if (al_truthy(&(xct_known_p(a1))) &&
             ((xct_ko(a1) & 7) == 0) &&
             ((xct_ko(a1) >> 3) >= 1) &&
@@ -2622,15 +2592,11 @@ pub fn xct_rt_aead(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, sit
     };
     let c1 = xct_need_pub(xct_need_pub(c, a0, concat("key pointer passed to ", name), where_), a1, concat((if al_truthy(&(ecb)) { "block" } else { "nonce/iv" }), " pointer passed to ", name), where_);
     let c2 = (if al_truthy(&(ecb)) { c1 } else { (if (al_truthy(&(cbc)) || al_truthy(&(ctr))) { xct_need_pub(c1, a2, concat("data pointer passed to ", name), where_) } else { xct_need_pub(xct_need_pub(c1, a2, concat("aad pointer passed to ", name), where_), a3, concat((if al_truthy(&(opn)) { "ciphertext" } else { "plaintext" }), " pointer passed to ", name), where_) }) });
-    let ids0 = append(xct_base_ids(a0), xct_base_ids(a1));
-    let ids = (if al_truthy(&(ecb)) { ids0 } else { (if (al_truthy(&(cbc)) || al_truthy(&(ctr))) { append(ids0, xct_base_ids(a2)) } else { append(ids0, append(xct_base_ids(a2), xct_base_ids(a3))) }) });
-    let ln = (if (al_truthy(&(ecb)) || al_truthy(&(cbc))) { map_put(HashMap::new(), 16, true) } else { (if al_truthy(&(ctr)) { xct_ln(a2) } else { (if ((!al_truthy(&(opn))) && (!xct_ln(a3).is_none())) { xav_list_fold(
-        (|m, n: i64| {
-            map_put(m, al_wrap((n + 16)), true)
-        }),
-        HashMap::new(),
-        map_keys(xct_ln(a3))
-    ) } else { None }) }) });
+    let ids0 = xct_add_base_ids(a0, xct_base_ids(a1));
+    let ids = (if al_truthy(&(ecb)) { ids0 } else { (if (al_truthy(&(cbc)) || al_truthy(&(ctr))) { xct_add_base_ids(a2, ids0) } else { xct_add_base_ids(a2, xct_add_base_ids(a3, ids0)) }) });
+    let ln = (if (al_truthy(&(ecb)) || al_truthy(&(cbc))) { map_put(HashMap::new(), 16, true) } else { (if al_truthy(&(ctr)) { xct_ln(a2) } else { (if ((!al_truthy(&(opn))) && (!xct_ln(a3).is_none())) { al_map_fold((|m, n: i64, _v| {
+        map_put(m, al_wrap((n + 16)), true)
+    }), HashMap::new(), xct_ln(a3)) } else { None }) }) });
     let (ms, mfx) = xct_rg_read_meta(c2, ids);
     let (cs, cfx) = xct_rg_read_loop(c2, ids, 16, None, true);
     let c3 = xct_rg_put(if al_truthy(&(ms)) {
@@ -2664,9 +2630,8 @@ pub fn xct_rt_argon2_fill(c: XaiCfgMap, name: String, args: Vec<Val>, site: Stri
     let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("dst pointer passed to ", name), where_), a1, concat("dst offset passed to ", name), where_), a2, concat("prev pointer passed to ", name), where_);
     let c2 = xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, concat("prev offset passed to ", name), where_), a4, concat("ref pointer passed to ", name), where_), a5, concat("ref offset passed to ", name), where_), a6, concat("xor flag passed to ", name), where_);
     let dids = xct_base_ids(a0);
-    let pids = (if al_truthy(&(xct_exact_nil_p(a2))) { None } else { xct_base_ids(a2) });
-    let rids = (if al_truthy(&(xct_exact_nil_p(a4))) { None } else { xct_base_ids(a4) });
-    let ids = append(dids, append(pids, rids));
+    let ids1 = (if al_truthy(&(xct_exact_nil_p(a2))) { dids } else { xct_add_base_ids(a2, dids) });
+    let ids = (if al_truthy(&(xct_exact_nil_p(a4))) { ids1 } else { xct_add_base_ids(a4, ids1) });
     let fb = xav_str_starts_with_p(name, "rt_fbip_");
     let (s, fx) = xct_rg_read_loop(c2, ids, 16, None, true);
     let ms = xct_rg_meta_sec_p(c2, ids, None);
@@ -2699,7 +2664,7 @@ pub fn xct_rt_sslot_aead_into(c: XaiCfgMap, opn: bool, name: String, args: Vec<V
     let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("dst pointer passed to ", name), where_), a1, concat("alg passed to ", name), where_), a2, concat("secret-slot handle passed to ", name), where_);
     let c2 = xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, concat("nonce pointer passed to ", name), where_), a4, concat("aad pointer passed to ", name), where_), a5, concat("src pointer passed to ", name), where_), a6, concat("src-len passed to ", name), where_);
     let dids = xct_base_ids(a0);
-    let ids = append(dids, append(xct_base_ids(a3), append(xct_base_ids(a4), xct_base_ids(a5))));
+    let ids = xct_add_base_ids(a3, xct_add_base_ids(a4, xct_add_base_ids(a5, dids)));
     let fb = xav_str_starts_with_p(name, "rt_fbip_");
     let ms = xct_rg_meta_sec_p(c2, ids, None);
     let c3 = if al_truthy(&(ms)) {
@@ -2741,8 +2706,7 @@ pub fn xct_rt_sslot_quic(c: XaiCfgMap, opn: bool, name: String, args: Vec<Val>, 
         xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, concat("pn passed to ", name), where_), a4, concat("pn-off passed to ", name), where_), a5, concat("pn-len passed to ", name), where_), a6, concat("pt pointer passed to ", name), where_), a7, concat("pt-len passed to ", name), where_)
     };
     let dids = xct_base_ids(a0);
-    let sids = xct_base_ids((if al_truthy(&(opn)) { a5 } else { a6 }));
-    let ids = append(dids, sids);
+    let ids = xct_add_base_ids((if al_truthy(&(opn)) { a5 } else { a6 }), dids);
     let fb = xav_str_starts_with_p(name, "rt_fbip_");
     let ms = xct_rg_meta_sec_p(c2, ids, None);
     let c3 = if al_truthy(&(ms)) {
@@ -2814,7 +2778,7 @@ pub fn xct_rt_modexp(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
     let a1 = xct_arg(args, 1);
     let a2 = xct_arg(args, 2);
     let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("base pointer passed to ", name), where_), a1, concat("exponent pointer passed to ", name), where_), a2, concat("modulus pointer passed to ", name), where_);
-    let ids = append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2)));
+    let ids = xct_add_base_ids(a0, xct_add_base_ids(a1, xct_base_ids(a2)));
     let (ms, mfx) = xct_rg_read_meta(c1, ids);
     let (cs, cfx) = xct_rg_read_loop(c1, ids, 16, None, true);
     (xct_rg_put(if al_truthy(&(ms)) {
@@ -2887,7 +2851,7 @@ pub fn xct_parse_spec(spec: String) -> Val {
     if (k < 1) {
         (None, None, None, None, concat("invalid --ct-check spec (expected <fn>:<i,j,...>): ", spec))
     } else {
-        let r = xct_parse_idx_list((&spec[al_wrap((k + 1))..spec.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 0, None, None, HashMap::new());
+        let r = xct_parse_idx_list((&spec[al_wrap((k + 1))..spec.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, 0, None, None, HashMap::new(), HashMap::new());
         if (al_eq(r, sym("bad")) || (!(al_truthy(&(xct_span_ovr_ok_p(head(r), tail(r))))))) {
             (None, None, None, None, concat("invalid secret parameter index list in --ct-check spec: ", spec))
         } else {
@@ -2926,21 +2890,11 @@ pub fn xct_suffix_kind(b: i64) -> Val {
     }
 }
 
-/// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-/// (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
-pub fn xct_parse_idx_list(s: String, i: i64, acc: i64, have: bool, out: Vec<Val>, ovr: XctAmap) -> Val {
-    let in_out = (|k: i64| -> bool {
-        xav_list_any_p(
-            (|j: i64| -> bool {
-                (j == k)
-            }),
-            out
-        )
-    });
+/// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed) in O(|s|): returns
+/// (indices . overrides) or 'bad. Rejects any duplicate parameter index (O(1) `seen` map), unknown suffix, or malformed span/struct.
+pub fn xct_parse_idx_list(s: String, i: i64, acc: i64, have: bool, out: Vec<Val>, seen: XctAmap, ovr: XctAmap) -> Val {
     if (i >= s.len()) {
-        if (al_truthy(&(have)) &&
-            al_truthy(&(xct_span_entry_p(ovr.get(acc)))) &&
-            al_truthy(&(in_out(acc)))) {
+        if (al_truthy(&(have)) && seen.contains_key(acc)) {
             sym("bad")
         } else if al_truthy(&(have)) {
             cons(reverse(cons(acc, out)), ovr)
@@ -2950,38 +2904,38 @@ pub fn xct_parse_idx_list(s: String, i: i64, acc: i64, have: bool, out: Vec<Val>
             sym("bad")
         }
     } else if (al_at(s, i) == 44) {
-        if (al_truthy(&(have)) &&
-            (!(al_truthy(&(xct_span_entry_p(ovr.get(acc)))) && al_truthy(&(in_out(acc)))))) {
-            xct_parse_idx_list(s, al_wrap((i + 1)), 0, None, cons(acc, out), ovr)
+        if (al_truthy(&(have)) && (!seen.contains_key(acc))) {
+            xct_parse_idx_list(s, al_wrap((i + 1)), 0, None, cons(acc, out), map_put(seen, acc, true), ovr)
         } else {
             sym("bad")
         }
     } else if ((al_at(s, i) >= 48) && (al_at(s, i) <= 57) && (acc < 100000)) {
-        xct_parse_idx_list(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))), true, out, ovr)
+        xct_parse_idx_list(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48)))), true, out, seen, ovr)
     } else if (al_truthy(&(have)) &&
         (!((xct_suffix_kind(al_at(s, i))).is_none())) &&
         ((al_wrap((i + 1)) == s.len()) || (al_at(s, al_wrap((i + 1))) == 44))) {
-        if al_truthy(&(xct_span_entry_p(ovr.get(acc)))) {
+        if (ovr.contains_key(acc) || seen.contains_key(acc)) {
             sym("bad")
         } else {
-            xct_parse_idx_list(s, al_wrap((i + 1)), acc, have, out, map_put(ovr, acc, xct_suffix_kind(al_at(s, i))))
+            xct_parse_idx_list(s, al_wrap((i + 1)), acc, have, out, seen, map_put(ovr, acc, xct_suffix_kind(al_at(s, i))))
         }
     } else if (al_truthy(&(have)) &&
         ((al_at(s, i) == 112) || (al_at(s, i) == 80)) &&
         (al_wrap((i + 1)) < s.len()) &&
         ((al_at(s, al_wrap((i + 1))) == 61) || (al_at(s, al_wrap((i + 1))) == 64))) {
         let r = xct_parse_span_cap(s, i, acc);
-        if (pairp(r) && (!ovr.contains_key(acc)) && (!al_truthy(&(in_out(acc))))) {
-            xct_parse_idx_list(s, tail(r), acc, have, out, map_put(ovr, acc, head(r)))
+        if (pairp(r) && (!ovr.contains_key(acc)) && (!seen.contains_key(acc))) {
+            xct_parse_idx_list(s, tail(r), acc, have, out, seen, map_put(ovr, acc, head(r)))
         } else {
             sym("bad")
         }
     } else if (al_truthy(&(have)) && al_truthy(&(xct_struct_open_p(s, i)))) {
         let r = xct_parse_struct(s, i);
         if (pairp(r) &&
-            (!al_truthy(&(xct_span_entry_p(ovr.get(acc))))) &&
+            (!ovr.contains_key(acc)) &&
+            (!seen.contains_key(acc)) &&
             ((tail(r) == s.len()) || (al_at(s, tail(r)) == 44))) {
-            xct_parse_idx_list(s, tail(r), acc, have, out, map_put(ovr, acc, head(r)))
+            xct_parse_idx_list(s, tail(r), acc, have, out, seen, map_put(ovr, acc, head(r)))
         } else {
             sym("bad")
         }
@@ -3353,18 +3307,26 @@ pub fn xct_parse_blocks_loop(bs: Vec<Val>, acc: Vec<Val>, bm: XaiCfgMap, name: S
 /// once, and no name contains "@" or ":" (reserved for synthesized "root@+k" identities and map key prefixes).
 /// Returns the first error string, or nil.
 pub fn xct_ssa_err(blocks: Vec<Val>) -> Val {
-    xct_ssa_names_err(xav_list_fold(
-        (|acc: Vec<Val>, b| -> Vec<Val> {
-            xav_list_fold(
-                (|l: Vec<Val>, ins| -> Vec<Val> {
-                    append(xct_cars(nth(0, ins), None), l)
-                }),
-                append(al_at(b, 1), acc),
-                al_at(b, 2)
-            )
-        }),
-        None,
-        blocks
+    xct_ssa_names_err(reverse(
+        xav_list_fold(
+            (|acc: Vec<Val>, b| -> Vec<Val> {
+                xav_list_fold(
+                    (|l: Vec<Val>, ins| -> Vec<Val> {
+                        xct_cars_push(nth(0, ins), l)
+                    }),
+                    xav_list_fold(
+                        (|l: Vec<Val>, p| -> Vec<Val> {
+                            cons(p, l)
+                        }),
+                        acc,
+                        al_at(b, 1)
+                    ),
+                    al_at(b, 2)
+                )
+            }),
+            None,
+            blocks
+        )
     ), HashMap::new())
 }
 
@@ -3546,7 +3508,12 @@ pub fn xct_vn_local_p(c: XaiCfgMap, x: Val) -> bool {
 /// Join av into SSA value name, flagging a change.
 pub fn xct_def(c: XaiCfgMap, name: String, av: Val) -> XaiCfgMap {
     let old = c.get("vals").get(name);
-    let nv = xct_join(old, av);
+    let nv0 = xct_join(old, av);
+    let nv = if ((!old.is_none()) && (al_map_get_or(c, "pass", 0) >= 6)) {
+        xct_av_widen_po(old, nv0)
+    } else {
+        nv0
+    };
     if ((!old.is_none()) && al_truthy(&(xct_same_p(old, nv)))) {
         c
     } else {
@@ -3603,13 +3570,18 @@ pub fn xct_opnds(c: XaiCfgMap, xs: Vec<Val>) -> Vec<Val> {
     )
 }
 
-/// The cars of a list of pairs, in order.
-pub fn xct_cars(xs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+/// Push the first element of each pair in `xs` onto `acc` without reversing `acc` (O(|xs|), avoids Theta(I^2) in folds).
+pub fn xct_cars_push(xs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
     if xs.is_none() {
-        reverse(acc)
+        acc
     } else {
-        xct_cars(tail(xs), cons(head(head(xs)), acc))
+        xct_cars_push(tail(xs), cons(head(head(xs)), acc))
     }
+}
+
+/// The cars of a list of pairs, in order (O(|xs|)).
+pub fn xct_cars(xs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    reverse(xct_cars_push(xs, acc))
 }
 
 /// Last element of a list (nil when empty).
@@ -4668,13 +4640,9 @@ pub fn xct_do_call(c: XaiCfgMap, op: String, args: Vec<Val>, dst: String) -> Val
         ))) {
             (xct_viol(c2, concat(where_, ": call to non-CT-summarized function ", name, " with secret input")), r)
         } else {
-            (xav_list_fold(
-                (|acc: XaiCfgMap, id: String| -> XaiCfgMap {
-                    xct_fld_kill(acc, id)
-                }),
-                c2,
-                map_keys(c2.get("fld"))
-            ), r)
+            (al_map_fold((|acc: XaiCfgMap, id: String, _v| -> XaiCfgMap {
+                xct_fld_kill(acc, id)
+            }), c2, c2.get("fld")), r)
         }
     }
 }
@@ -4742,17 +4710,13 @@ pub fn xct_param_nn(c: XaiCfgMap, ps: Vec<Val>, args: Vec<Val>, avs: Vec<Val>, a
 /// the edge's extra facts into target bname: the target's entry facts are the intersection over all incoming edges
 /// (absent = not yet reached).
 pub fn xct_edge_facts(c: XaiCfgMap, bname: String, extra: Vec<Val>, ps: XctAmap) -> XaiCfgMap {
-    let kept = xav_list_fold(
-        (|acc: XctAmap, k: String| -> XctAmap {
-            if al_truthy(&(xct_fact_redef_p(ps, k))) {
-                acc
-            } else {
-                map_put(acc, k, true)
-            }
-        }),
-        HashMap::new(),
-        map_keys(c.get("facts"))
-    );
+    let kept = al_map_fold((|acc: XctAmap, k: String, _v| -> XctAmap {
+        if al_truthy(&(xct_fact_redef_p(ps, k))) {
+            acc
+        } else {
+            map_put(acc, k, true)
+        }
+    }), HashMap::new(), c.get("facts"));
     let out = xav_list_fold(
         (|acc: XctAmap, n| -> XctAmap {
             map_put(acc, n, true)
@@ -4764,19 +4728,15 @@ pub fn xct_edge_facts(c: XaiCfgMap, bname: String, extra: Vec<Val>, ps: XctAmap)
     let nf = if old.is_none() {
         out
     } else {
-        xav_list_fold(
-            (|acc: XctAmap, k| -> XctAmap {
-                if out.contains_key(k) {
-                    map_put(acc, k, true)
-                } else {
-                    acc
-                }
-            }),
-            HashMap::new(),
-            map_keys(old)
-        )
+        al_map_fold((|acc: XctAmap, k, _v| -> XctAmap {
+            if out.contains_key(k) {
+                map_put(acc, k, true)
+            } else {
+                acc
+            }
+        }), HashMap::new(), old)
     };
-    if ((!old.is_none()) && (xav_list_len(map_keys(old)) == xav_list_len(map_keys(nf)))) {
+    if ((!old.is_none()) && (old.len() == nf.len())) {
         c
     } else {
         map_put(map_put(c, "bfacts", map_put(c.get("bfacts"), bname, nf)), "chg", true)
@@ -5044,7 +5004,7 @@ pub fn xct_add_ret(c: XaiCfgMap, r: Val) -> XaiCfgMap {
             old.is_none() ||
             (
                 (!(al_truthy(&(xct_same_p(old, nv))))) ||
-                ((!(xct_di_ser(old_di) == xct_di_ser(ndi))) || (!(xct_di_ser(old_dz) == xct_di_ser(ndz))))
+                ((!(al_truthy(&(xct_set_eq_p(old_di, ndi))))) || (!(al_truthy(&(xct_set_eq_p(old_dz, ndz))))))
             )
         );
         if (!al_truthy(&(chg))) {
@@ -5149,17 +5109,13 @@ pub fn xct_run_block(c: XaiCfgMap, b: Val) -> XaiCfgMap {
         al_at(b, 2)
     );
     let inf = al_map_get_or(c.get("bfacts"), al_at(b, 0), HashMap::new());
-    let facts = xav_list_fold(
-        (|acc: XctAmap, k: String| -> XctAmap {
-            if al_truthy(&(xct_fact_redef_p(defs, k))) {
-                acc
-            } else {
-                map_put(acc, k, true)
-            }
-        }),
-        HashMap::new(),
-        map_keys(inf)
-    );
+    let facts = al_map_fold((|acc: XctAmap, k: String, _v| -> XctAmap {
+        if al_truthy(&(xct_fact_redef_p(defs, k))) {
+            acc
+        } else {
+            map_put(acc, k, true)
+        }
+    }), HashMap::new(), inf);
     let c1 = map_put(map_put(map_put(map_put(c, "blk", al_at(b, 0)), "bdefs", defs), "facts", facts), "cdefs", HashMap::new());
     xct_eval_term(xav_list_fold(
         (|acc: XaiCfgMap, ins| -> XaiCfgMap {
@@ -5193,7 +5149,7 @@ pub fn xct_pass(c: XaiCfgMap) -> XaiCfgMap {
 
 /// Iterate passes to the monotone fixpoint (bounded; failing to converge is a violation).
 pub fn xct_fix_loop(c: XaiCfgMap, n: i64) -> XaiCfgMap {
-    let c1 = xct_pass(c);
+    let c1 = xct_pass(map_put(c, "pass", n));
     if (!al_truthy(&(c1.get("chg")))) {
         c1
     } else if (n > 400) {
@@ -5221,7 +5177,8 @@ pub fn xct_frame_keys() -> XaiStrList {
         "bfacts",
         "facts",
         "bdefs",
-        "cdefs"
+        "cdefs",
+        "pass"
     ]
 }
 
@@ -5277,17 +5234,6 @@ pub fn xct_widen(v: Val) -> Val {
     xct_with_po((if al_truthy(&(xct_nn(v))) { xct_with_nn(r) } else { r }), (if (numberp(p) && (p >= 0) && (p < 8)) { p } else { None }))
 }
 
-/// Serialize an argument list into a context key suffix.
-pub fn xct_ser_list(avs: Vec<Val>) -> String {
-    xav_list_fold(
-        (|acc: String, v| -> String {
-            concat(acc, ",", xct_ser(v))
-        }),
-        "",
-        avs
-    )
-}
-
 /// Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
 pub fn xct_call_fn(c: XaiCfgMap, name: String, avs0: Vec<Val>, dst: String) -> Val {
     let c0 = xct_rec_mark(c, name);
@@ -5322,13 +5268,15 @@ pub fn xct_call_fn(c: XaiCfgMap, name: String, avs0: Vec<Val>, dst: String) -> V
                 if (old.is_none() || sum_2.is_none()) {
                     (old.is_none() && sum_2.is_none())
                 } else {
-                    (
-                        (xct_ser(nth(0, old)) == xct_ser(nth(0, sum_2))) &&
-                        (
-                            (xct_di_ser(nth(1, old)) == xct_di_ser(nth(1, sum_2))) &&
-                            (xct_di_ser(nth(2, old)) == xct_di_ser(nth(2, sum_2)))
-                        )
-                    )
+                    if al_truthy(&(xct_same_p(nth(0, old), nth(0, sum_2)))) {
+                        if al_truthy(&(xct_set_eq_p(nth(1, old), nth(1, sum_2)))) {
+                            xct_set_eq_p(nth(2, old), nth(2, sum_2))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
             } else {
                 None
@@ -5357,12 +5305,17 @@ pub fn xct_rounds(c: XaiCfgMap, name: String, avs: Vec<Val>, n: i64) -> XaiCfgMa
     }
 }
 
-/// A struct parameter spec whose field list does not match the struct layout makes the struct's own shape checks
-/// trap on every path, so an entry that never returns under such a spec fails closed instead of passing vacuously.
+/// A parameter kind/struct spec that disagrees with the function's entry guards makes every path trap, so an entry
+/// that never returns under any explicit spec fails closed instead of passing vacuously.
 pub fn xct_noret_check(c: XaiCfgMap, who: String, r: Val) -> XaiCfgMap {
     if (al_truthy(&(c.get("sspec"))) && r.is_none()) {
         map_put(c, "viol", cons(
             concat(who, ": never returns under the struct parameter spec (field list does not match the struct layout?) (fail closed)"),
+            c.get("viol")
+        ))
+    } else if (al_truthy(&(c.get("kspec"))) && r.is_none()) {
+        map_put(c, "viol", cons(
+            concat(who, ": never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)"),
             c.get("viol")
         ))
     } else {
@@ -5370,46 +5323,59 @@ pub fn xct_noret_check(c: XaiCfgMap, who: String, r: Val) -> XaiCfgMap {
     }
 }
 
+/// Level A entry point using pre-indexed `(fns, names, aidx, rec-fns)` from `xcb-prep-dump` (O(1) name lookup).
+pub fn xct_check_air_pre(fns: XaiCfgMap, names: Vec<Val>, aidx: Val, rec_fns: XctAmap, want0: Val, idxs: Vec<Val>, ovr: XctAmap, declass: Vec<Val>, rt_mode: bool) -> Val {
+    let exact_p = pairp(want0);
+    let want = (if pairp(want0) { tail(want0) } else { want0 });
+    let (name, rerr) = xct_resolve_name_idx(fns, names, aidx, want, exact_p);
+    if name.is_none() {
+        (None, rerr, None, None)
+    } else {
+        let f = fns.get(name);
+        let kinds = reverse(
+            xav_list_fold(
+                (|acc: Vec<Val>, p| -> Vec<Val> {
+                    cons(xct_param_kind(p), acc)
+                }),
+                None,
+                nth(2, f)
+            )
+        );
+        let arity = xav_list_len(kinds);
+        let bad = xav_list_any_p(
+            (|i| -> bool {
+                ((i < 0) || (i >= arity))
+            }),
+            idxs
+        );
+        let serr = xct_span_bind_err(name, kinds, idxs, ovr);
+        let kerr = if (al_truthy(&(bad)) || (!serr.is_none())) {
+            None
+        } else {
+            xct_spec_compat_err(name, f, ovr)
+        };
+        if al_truthy(&(bad)) {
+            (None, concat(name, ": secret parameter index out of range (arity ", arity.to_string(), ")"), None, name)
+        } else if (!serr.is_none()) {
+            (None, serr, None, name)
+        } else if (!kerr.is_none()) {
+            (None, kerr, None, name)
+        } else {
+            let (c0, avs) = xct_entry_args_loop(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "rt-mode", rt_mode), "fns", fns), "pfs", HashMap::new()), "rec-fns", rec_fns), kinds, 0, idxs, ovr, None);
+            let viols = reverse((xct_rounds(c0, name, avs, 0)).get("viol"));
+            (viols.is_none(), (if viols.is_none() { "OK" } else { head(viols) }), viols, name)
+        }
+    }
+}
+
 /// Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
 /// `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
 pub fn xct_check_air_opts(lmod: Val, want0: Val, idxs: Vec<Val>, ovr: XctAmap, declass: Vec<Val>, rt_mode: bool) -> Val {
-    let exact_p = pairp(want0);
-    let want = (if pairp(want0) { tail(want0) } else { want0 });
     let (ok, fns, names, err) = xct_index_funcs((if pairp(lmod) { tail(lmod) } else { None }), HashMap::new(), None);
     if ok.is_none() {
         (None, err, None, None)
     } else {
-        let (name, rerr) = xct_resolve_name_ex(names, want, exact_p);
-        if name.is_none() {
-            (None, rerr, None, None)
-        } else {
-            let f = fns.get(name);
-            let kinds = reverse(
-                xav_list_fold(
-                    (|acc: Vec<Val>, p| -> Vec<Val> {
-                        cons(xct_param_kind(p), acc)
-                    }),
-                    None,
-                    nth(2, f)
-                )
-            );
-            let bad = xav_list_any_p(
-                (|i| -> bool {
-                    (i >= xav_list_len(kinds))
-                }),
-                idxs
-            );
-            let serr = xct_span_bind_err(name, kinds, idxs, ovr);
-            if al_truthy(&(bad)) {
-                (None, concat(name, ": secret parameter index out of range (arity ", xav_list_len(kinds).to_string(), ")"), None, name)
-            } else if (!serr.is_none()) {
-                (None, serr, None, name)
-            } else {
-                let (c0, avs) = xct_entry_args_loop(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "rt-mode", rt_mode), "fns", fns), "pfs", HashMap::new()), "rec-fns", xct_precompute_rec_fns(fns, rt_mode)), kinds, 0, idxs, ovr, None);
-                let viols = reverse((xct_rounds(c0, name, avs, 0)).get("viol"));
-                (viols.is_none(), (if viols.is_none() { "OK" } else { head(viols) }), viols, name)
-            }
-        }
+        xct_check_air_pre(fns, names, xct_build_air_idx(names), xct_precompute_rec_fns(fns, rt_mode), want0, idxs, ovr, declass, rt_mode)
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 110 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -47,6 +47,13 @@ function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn: any, init: any, m: any): any { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -2491,17 +2498,6 @@ export function xavAmirCatchRetTailP(imap: XaiInstVec, idx: bigint, end: bigint)
   );
 }
 
-/** Delete the `'fx` entries among keys `ks` of overflow map `ov`. */
-export function xavRslotsDropFxLoop(ks: XaiIntList, ov: XaiRslotsOv): XaiRslotsOv {
-  if ((ks === null)) {
-    return ov;
-  } else if (al_eq((ov.get(head(ks)) ?? null), sym("fx"))) {
-    return xavRslotsDropFxLoop(tail(ks), mapDel(ov, head(ks)));
-  } else {
-    return xavRslotsDropFxLoop(tail(ks), ov);
-  }
-}
-
 /** Raw-slot map without its `'fx` proofs (they become clean, i.e. tagged), for the registration edge of a handler. */
 export function xavRslotsDropFx(rslots: XaiRslotsMap): XaiRslotsMap {
   if (al_eq(rslots, 0n)) {
@@ -2514,7 +2510,17 @@ export function xavRslotsDropFx(rslots: XaiRslotsMap): XaiRslotsMap {
     const ov = tail(tail(rslots));
     const nw0 = xavRsWordDropFx(w0, w0, 0n);
     const nw1 = xavRsWordDropFx(w1, w1, 0n);
-    const nov = ((al_len(ov) === 0n) ? ov : xavRslotsDropFxLoop(mapKeys(ov), ov));
+    const nov = (
+      (al_len(ov) === 0n)
+        ? ov
+        : al_map_fold(((acc: XaiRslotsOv, k: bigint, v: any): XaiRslotsOv => {
+          if (al_eq(v, sym("fx"))) {
+            return mapDel(acc, k);
+          } else {
+            return acc;
+          }
+        }), ov, ov)
+    );
     if (((nw1 === 0n) && (al_len(nov) === 0n))) {
       return nw0;
     } else {

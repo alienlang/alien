@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 225 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -671,16 +671,18 @@ func xavA64CspXbDrop(r int64, xb any, wm int64) any {
 	if ((wm & xavBit(r)) == 0) {
 		return xb
 	} else {
-		return xavListFold(
-			func(acc any, e any) any {
-				if alEqual(alHead(e), r) {
-					return acc
-				} else {
-					return append(acc, []any{e})
-				}
-			},
-			nil,
-			xb,
+		return reverse(
+			xavListFold(
+				func(acc []any, e any) []any {
+					if alEqual(alHead(e), r) {
+						return acc
+					} else {
+						return alCons(e, acc)
+					}
+				},
+				nil,
+				xb,
+			),
 		)
 	}
 }
@@ -782,16 +784,18 @@ func xavA64CspAnyFbP(m int64, xb any) bool {
 // `xb` without the registers of write mask `wm`.
 // local
 func xavA64CspXbDropMask(xb any, wm int64) any {
-	return xavListFold(
-		func(acc any, e any) any {
-			if ((wm & xavBit(alHead(e))) == 0) {
-				return append(acc, []any{e})
-			} else {
-				return acc
-			}
-		},
-		nil,
-		xb,
+	return reverse(
+		xavListFold(
+			func(acc []any, e any) []any {
+				if ((wm & xavBit(alHead(e))) == 0) {
+					return alCons(e, acc)
+				} else {
+					return acc
+				}
+			},
+			nil,
+			xb,
+		),
 	)
 }
 
@@ -2113,9 +2117,10 @@ func xavA64CspFixVecsGc(lmod any, mirFns []any) map[any]any {
 	}
 }
 
-// Prepared module of a dump for the csp shard: `(vec 'csp-prep lmod fns nhr legacy-p labels nogc air-fix fix-vecs)` with
-// `fns` the parsed AIR function models by name, `nhr` the no-heap-regs function set, `labels` AIR name -> entry label,
-// and `fix-vecs` the verified-immutable all-fixnum static `(data NAME vec #(...))` map. A nil `lmod` prepares an AIR-free dump.
+// Prepared module of a dump for the csp shard: `(vec 'csp-prep lmod fns nhr legacy-p labels nogc rpfix fix-vecs apfix clofix)`
+// with `fns` the parsed AIR function models by name, `nhr` the no-heap-regs function set, `labels` AIR name -> entry
+// label, `fix-vecs` the verified-immutable all-fixnum static `(data NAME vec #(...))` map, and MIR-verified `(rpfix, apfix, clofix)`
+// maps (empty by default, fail-closed). A nil `lmod` prepares an AIR-free dump.
 func xavA64CspPrep(lmod any, mirFns any, rtTbls []any) []any {
 	nogc := xavListFold(
 		func(m map[any]any, s any) map[any]any {
@@ -2158,8 +2163,10 @@ func xavA64CspPrep(lmod any, mirFns any, rtTbls []any) []any {
 		xavA64CspLegacyP(rtTbls),
 		labels,
 		nogc,
-		xavA64GcAirGfpFixret(lmod),
+		map[any]any{},
 		xavA64CspFixVecsSafe(items, fns, labels, mirFns, true),
+		map[any]any{},
+		map[any]any{},
 	}
 }
 
@@ -2167,6 +2174,11 @@ func xavA64CspPrep(lmod any, mirFns any, rtTbls []any) []any {
 func xavA64CspPrepForm(form any, lmod any, mirFns any, rtTbls []any) []any {
 	p := xavA64CspPrep(lmod, mirFns, rtTbls)
 	return alNarrow[[]any](alPut(p, 4, alAnd(alAt(p, 4), func() any { return alEqual(nth(1, xavMirDumpRootOf(form, "a64")), 1) })))
+}
+
+// Like xav-a64-csp-prep-form, attaching MIR-verified inter-procedural `(rpfix, apfix, clofix)` maps to slots 7, 9, 10.
+func xavA64CspPrepFormFix(form any, lmod any, mirFns any, rtTbls []any, rpfix XaiStrIntMap, apfix map[any]any, clofix XaiStrIntMap) []any {
+	return alNarrow[[]any](alPut(alPut(alPut(xavA64CspPrepForm(form, lmod, mirFns, rtTbls), 7, rpfix), 9, apfix), 10, clofix))
 }
 
 // `rt-tbls` for `--strict-binding`, kept for command-line compatibility: every binding inconsistency is fatal by default.
@@ -2247,65 +2259,52 @@ func xavA64CspAirFn(form any) any {
 			b2i,
 			fparams,
 			func() any { if alTruthy(hasA) { return alTail(alHead(body0)) }; return nil }(),
-			xavA64CspFixNames(form, map[any]any{}),
+			xavA64CspBparamFix(
+				func() any { if pairp(bforms) { return alTail(bforms) }; return nil }(),
+				map[any]any{},
+			),
 		)
 	}
 }
 
-// Set of the value names form `x` (a raw AIR-L function) declares fixnums: a parameter `(NAME val (... fix ...))` and the
-// single destination of an instruction carrying `(facts ... fix ...)` (the facts the register allocator keeps a value
-// out of the roots by: a fixnum is no heap pointer).
+// Collect block-parameter names carrying a `(fix)` annotation in `bforms` (used strictly fail-closed to downgrade
+// non-`tag0` incoming edges to `gcok` on rename, never to grant `tag0` provenance).
 // local
-func xavA64CspFixNames(x any, m map[any]any) map[any]any {
-	if (!pairp(x)) {
+func xavA64CspBparamFix(bforms []any, m map[any]any) map[any]any {
+	if (!pairp(bforms)) {
 		return m
-	} else if ((xavListLen(x) == 3) &&
-		(symbolp(nth(0, x)) || stringp(nth(0, x))) &&
-		alEqual(xavA64CspAtom(nth(1, x)), "val") &&
-		pairp(nth(2, x)) &&
-		alTruthy(xavListFold(
-			func(a bool, f any) bool {
-				return (alTruthy(a) || alEqual(xavA64CspAtom(f), "fix"))
-			},
-			nil,
-			nth(2, x),
-		))) {
-		return alNarrow[map[any]any](alPut(m, xavA64CspAtom(nth(0, x)), true))
-	} else if (alEqual(xavA64CspHead(x), "=") &&
-		pairp(alTail(x)) &&
-		pairp(nth(1, x)) &&
-		(xavListLen(nth(1, x)) == 2) &&
-		alTruthy(xavListFold(
-			func(acc bool, c any) bool {
-				return (alTruthy(acc) ||
-					(pairp(c) &&
-						alEqual(xavA64CspHead(c), "facts") &&
-						alTruthy(xavListFold(
-							func(a bool, f any) bool {
-								return (alTruthy(a) || alEqual(xavA64CspAtom(f), "fix"))
-							},
-							nil,
-							alTail(c),
-						))))
-			},
-			nil,
-			xavA64CspDrop(x, 3),
-		))) {
-		return alNarrow[map[any]any](alPut(m, xavA64CspAtom(nth(0, nth(1, x))), true))
 	} else {
-		return xavListFold(
-			func(acc map[any]any, y any) map[any]any {
-				return xavA64CspFixNames(y, acc)
+		b := alHead(bforms)
+		__th_1 := func() any { if (pairp(b) && (xavListLen(b) >= 3) && pairp(nth(2, b))) { return nth(2, b) }; return nil }()
+		__th_2 := xavListFold(
+			func(acc map[any]any, p any) map[any]any {
+				if (pairp(p) &&
+					(xavListLen(p) == 3) &&
+					(symbolp(nth(0, p)) || stringp(nth(0, p))) &&
+					alEqual(xavA64CspAtom(nth(1, p)), "val") &&
+					pairp(nth(2, p)) &&
+					alTruthy(xavListFold(
+						func(a bool, f any) bool {
+							return (alTruthy(a) || alEqual(xavA64CspAtom(f), "fix"))
+						},
+						nil,
+						nth(2, p),
+					))) {
+					return alNarrow[map[any]any](alPut(acc, xavA64CspAtom(nth(0, p)), true))
+				} else {
+					return acc
+				}
 			},
 			m,
-			x,
+			__th_1,
 		)
+		return xavA64CspBparamFix(alTail(bforms), __th_2)
 	}
 }
 
 // Assemble the model of xav-a64-csp-air-fn from its parsed blocks.
 // local
-func xavA64CspAirFnMk(name string, blks []any, bforms []any, b2i map[any]any, fparams []any, fattrs any, fixm map[any]any) []any {
+func xavA64CspAirFnMk(name string, blks []any, bforms []any, b2i map[any]any, fparams []any, fattrs []any, fixp map[any]any) []any {
 	bl := xavA64CspBlkModels(blks, bforms, nil)
 	vt := xavListFold(
 		func(m map[any]any, b any) map[any]any {
@@ -2358,7 +2357,7 @@ func xavA64CspAirFnMk(name string, blks []any, bforms []any, b2i map[any]any, fp
 		ok,
 		hp,
 		alApply(vec, bl),
-		fixm,
+		fixp,
 	}
 }
 
@@ -2418,16 +2417,22 @@ func xavA64CspSuccs(bl []any, b2i map[any]any) []any {
 	return alApply(vec, xavA64CspRevFold(
 		func(acc []any, b any) []any {
 			ok, tg, _, _ := xavAirTermInfo(alAt(b, 4))
-			edges := append(
-				func() any { if alTruthy(ok) { return tg }; return nil }(),
+			opEdges := reverse(
 				xavListFold(
 					func(a []any, pi any) []any {
-						return append(a, xavAirCollectBlkOpndsLoop(nth(2, pi), nil))
+						return xavListFold(
+							func(r []any, e any) []any {
+								return alCons(e, r)
+							},
+							a,
+							xavAirCollectBlkOpndsLoop(nth(2, pi), nil),
+						)
 					},
 					nil,
 					alAt(b, 3),
 				),
 			)
+			edges := func() any { if alTruthy(ok) { return xavAppendFast(tg, opEdges) }; return opEdges }()
 			return alCons(reverse(
 				xavListFold(
 					func(a []any, e any) []any {
@@ -3078,7 +3083,7 @@ func xavA64CspTokHasP(x any, nm any) bool {
 func xavA64CspStEntry() []any {
 	return xavA64CspStFill(
 		0,
-		[]any{map[any]any{}, alSym("undef"), map[any]any{}},
+		[]any{map[any]any{}, alSym("undef"), map[any]any{}, xavA64CspTmapEntry(0, map[any]any{})},
 		func(r int64) any {
 			if (r == 29) {
 				return alCons(alSym("f"), 0)
@@ -3098,7 +3103,7 @@ func xavA64CspStEntry() []any {
 func xavA64CspStUnknown() []any {
 	return xavA64CspStFill(
 		0,
-		[]any{map[any]any{}, alSym("unk"), map[any]any{}},
+		[]any{map[any]any{}, alSym("unk"), map[any]any{}, map[any]any{}},
 		func(r int64) any {
 			if (r == 29) {
 				return alCons(alSym("f"), 0)
@@ -3111,15 +3116,15 @@ func xavA64CspStUnknown() []any {
 	)
 }
 
-// 67-slot state with register `r < 64` set by `f` and the three trailing slots `tail`, built from index `r`.
+// 68-slot state with register `r < 64` set by `f` and the four trailing slots `tail`, built from index `r`.
 // local
-func xavA64CspStFill(r int64, tail []any, f func(int64) any) []any {
+func xavA64CspStFill(r int64, tail []any, f any) []any {
 	return alApply(vec, append(xavA64CspStRegs(63, f, nil), tail))
 }
 
 // Register tokens `f(0) .. f(r)` as a list.
 // local
-func xavA64CspStRegs(r int64, f func(int64) any, acc []any) []any {
+func xavA64CspStRegs(r int64, f any, acc []any) []any {
 	if (r < 0) {
 		return acc
 	} else {
@@ -3127,7 +3132,7 @@ func xavA64CspStRegs(r int64, f func(int64) any, acc []any) []any {
 	}
 }
 
-// Join of two states (slot by slot; frame words absent on one side read as its absent-word token; `kmap` intersected).
+// Join of two states (slot by slot; frame words absent on one side read as its absent-word token; `kmap`/`tmap` intersected).
 // local
 func xavA64CspStJoin(a []any, b []any, gcs map[any]any) []any {
 	da := alAt(a, 65)
@@ -3136,6 +3141,7 @@ func xavA64CspStJoin(a []any, b []any, gcs map[any]any) []any {
 	fb := alAt(b, 64)
 	ka := alAt(a, 66)
 	kb := alAt(b, 66)
+	tm := xavA64CspTmapJoin(alAt(a, 67), alAt(b, 67))
 	tda := alMapGetOr(fa, 1000000, alSym("unk"))
 	tdb := alMapGetOr(fb, 1000000, alSym("unk"))
 	fm := func() any {
@@ -3179,7 +3185,7 @@ func xavA64CspStJoin(a []any, b []any, gcs map[any]any) []any {
 			}, map[any]any{}, ka)
 		}
 	}()
-	return alNarrow[[]any](alPut(alPut(alPut(xavA64CspRegJoin(a, b, 0, a, gcs), 64, fm), 65, xavA64CspTjoin(da, db, gcs)), 66, km))
+	return alNarrow[[]any](alPut(alPut(alPut(alPut(xavA64CspRegJoin(a, b, 0, a, gcs), 64, fm), 65, xavA64CspTjoin(da, db, gcs)), 66, km), 67, tm))
 }
 
 // `acc` with registers [r, 64) joined from `a` and `b`.
@@ -3207,12 +3213,16 @@ func xavA64CspStEqP(a []any, b []any) bool {
 		alEqual(alAt(a, 65), alAt(b, 65)) &&
 		(alLen(alAt(a, 64)) == alLen(alAt(b, 64))) &&
 		(alLen(alAt(a, 66)) == alLen(alAt(b, 66))) &&
+		(alLen(alAt(a, 67)) == alLen(alAt(b, 67))) &&
 		alTruthy(alMapFold(func(ok bool, k int64, t1 any) bool {
 			return (alTruthy(ok) && alEqual(t1, alMapGetOr(alAt(b, 64), k, alSym("none"))))
 		}, true, alAt(a, 64))) &&
 		alTruthy(alMapFold(func(ok bool, r int64, c1 any) bool {
 			return (alTruthy(ok) && alHas(alAt(b, 66), r) && (c1 == alGet(alAt(b, 66), r)))
-		}, true, alAt(a, 66))))
+		}, true, alAt(a, 66))) &&
+		alTruthy(alMapFold(func(ok bool, k int64, v1 int64) bool {
+			return (alTruthy(ok) && alHas(alAt(b, 67), k) && (v1 == alGet(alAt(b, 67), k)))
+		}, true, alAt(a, 67))))
 }
 
 // True when the register slots [r, 64) of `a` and `b` are equal.
@@ -3340,7 +3350,15 @@ func xavA64CspRename(st []any, pairs []any, gcs map[any]any) []any {
 func xavA64CspRenTok(x any, gm map[any]any, tm map[any]any, tos map[any]any, gcs map[any]any) any {
 	ns := xavA64CspTnames(x)
 	if (pairp(x) && alHas(tm, x)) {
-		return alGet(tm, x)
+		r := alGet(tm, x)
+		if (pairp(r) &&
+			alTruthy(member(alHead(r), []any{alSym("v"), alSym("w")})) &&
+			alTruthy(xavA64CspTag0P(x, gcs)) &&
+			(!(alTruthy(xavA64CspTag0P(r, gcs))))) {
+			return alCons(alSym("f0"), alTail(r))
+		} else {
+			return r
+		}
 	} else if (ns == nil) {
 		return x
 	} else {
@@ -3373,11 +3391,13 @@ func xavA64CspRenTok(x any, gm map[any]any, tm map[any]any, tos map[any]any, gcs
 	}
 }
 
-// Token `x` with the name `nm` added (a weak token of `nm` when `x` names no value).
+// Token `x` with the name `nm` added (preserving `f0` for unnamed proven `tag0` / fixnum-constant words, else weak `w`).
 // local
 func xavA64CspTokAdd(x any, nm any) any {
 	if pairp(xavA64CspTnames(x)) {
 		return xavA64CspTmk(alHead(x), alCons(nm, xavA64CspTnames(x)))
+	} else if (alEq(x, alSym("tag0")) || (pairp(x) && alEq(alHead(x), alSym("k")) && ((alTail(x) & 7) == 0))) {
+		return alCons(alSym("f0"), nm)
 	} else {
 		return alCons(alSym("w"), nm)
 	}
@@ -3493,7 +3513,7 @@ func xavA64CspTadd(a any, k int64, fresh any) any {
 		return alSym("tcu")
 	} else if (pairp(a) && alEq(alHead(a), alSym("k"))) {
 		return xavA64CspKaddTok(alTail(a), k, nil, fresh)
-	} else if (alEq(a, alSym("tag0")) && ((k & 7) == 0)) {
+	} else if ((alEq(a, alSym("tag0")) || (pairp(a) && alEq(alHead(a), alSym("f0")))) && ((k & 7) == 0)) {
 		return alSym("tag0")
 	} else {
 		return fresh
@@ -3516,6 +3536,8 @@ func xavA64CspTaddR(a any, b any, subP bool, fresh any, gcs map[any]any) any {
 					return alSym("fpu")
 				} else if alTruthy(xavA64CspTcTokP(a)) {
 					return alSym("tcu")
+				} else if (((alTail(b) & 7) == 0) && alTruthy(xavA64CspTag0P(a, gcs))) {
+					return alSym("tag0")
 				} else {
 					return fresh
 				}
@@ -3529,6 +3551,11 @@ func xavA64CspTaddR(a any, b any, subP bool, fresh any, gcs map[any]any) any {
 			alTail(a),
 			func() any { if alTruthy(xavA64CspFrameTokP(b)) { return alSym("fpu") }; return alSym("tcu") }(),
 		)
+	} else if (alTruthy(kc(a)) &&
+		(!alTruthy(kc(b))) &&
+		((alTail(a) & 7) == 0) &&
+		alTruthy(xavA64CspTag0P(b, gcs))) {
+		return alSym("tag0")
 	} else if (alTruthy(kc(a)) && alTruthy(kc(b))) {
 		return xavA64CspKaddTok(alTail(a), alTail(b), subP, fresh)
 	} else if (alTruthy(xavA64CspFrameTokP(a)) || alTruthy(xavA64CspFrameTokP(b))) {
@@ -3983,24 +4010,16 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 			(!(alTruthy(xavA64CspPtrSrcP(c, alAt(cx, 2), alAt(cx, 6))))) &&
 			alTruthy(fixnump(xavI3(ins))) &&
 			alTruthy(fixnump(xavI4(ins))) &&
-			(xavI3(ins) >= 1) &&
-			(xavI3(ins) <= 61) &&
 			(xavI4(ins) >= 0) &&
-			(xavI4(ins) < xavI3(ins))) {
+			(xavI4(ins) < xavI3(ins)) &&
+			(((xavI3(ins) >= 1) && (xavI3(ins) <= 61)) ||
+				((xavI3(ins) >= 1) && (xavI3(ins) <= 63) && alTruthy(xavA64CspTag0P(c, alAt(cx, 6)))))) {
 			return xavA64CspGset(st, d, alSym("tag0"))
 		} else {
 			return xavA64CspStepMem(st, ins, j, cx)
 		}
 	case alSym("csel"):
-		return xavA64CspGset(
-			st,
-			d,
-			xavA64CspCselTok(
-				xavA64CspGtok(st, xavI2(ins), nil),
-				xavA64CspGtok(st, xavI3(ins), nil),
-				alAt(cx, 6),
-			),
-		)
+		return xavA64CspStepCsel(st, ins, d, cx)
 	case alSym("csneg"):
 		a := xavA64CspGtok(st, xavI2(ins), nil)
 		b := xavA64CspGtok(st, xavI3(ins), nil)
@@ -4022,8 +4041,6 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 			(!alTruthy(xavA64CspFrameTokP(b))) &&
 			(!alTruthy(xavA64CspTcTokP(a))) &&
 			(!alTruthy(xavA64CspTcTokP(b))) &&
-			(!(alTruthy(xavA64CspPtrSrcP(a, alAt(cx, 2), alAt(cx, 6))))) &&
-			(!(alTruthy(xavA64CspPtrSrcP(b, alAt(cx, 2), alAt(cx, 6))))) &&
 			alTruthy(fixnump(sh)) &&
 			(sh >= 0) &&
 			(sh < 64)) {
@@ -4038,8 +4055,17 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 					d,
 					alCons(alSym("k"), xavA64CspLslK48(alTail(a), alTail(b), sh, alEq(op, alSym("sub-r-lsl")))),
 				)
-			} else if (((sh >= 3) || alTruthy(xavA64CspTag0P(b, alAt(cx, 6)))) &&
-				(alEq(op, alSym("and-r-lsl")) || alTruthy(xavA64CspTag0P(a, alAt(cx, 6))))) {
+			} else if ((!(alTruthy(xavA64CspPtrSrcP(a, alAt(cx, 2), alAt(cx, 6))))) &&
+				(!(alTruthy(xavA64CspPtrSrcP(b, alAt(cx, 2), alAt(cx, 6))))) &&
+				alTruthy(func() any {
+					aT0 := xavA64CspTag0P(a, alAt(cx, 6))
+					bT0 := alOr((sh >= 3), func() any { return xavA64CspTag0P(b, alAt(cx, 6)) })
+					if alEq(op, alSym("and-r-lsl")) {
+						return alOr(aT0, func() any { return bT0 })
+					} else {
+						return alAnd(aT0, func() any { return bT0 })
+					}
+				}())) {
 				return xavA64CspGset(st, d, alSym("tag0"))
 			} else {
 				return xavA64CspStepMem(st, ins, j, cx)
@@ -4153,8 +4179,22 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 			alAt(cx, 3),
 			alMapGetOr(alAt(cx, 5), j, map[any]any{}),
 		)
-		if (alEq(op, alSym("bl")) && stringp(xavI1(ins)) && alTruthy(xavA64GcRtFixRetP(xavI1(ins)))) {
-			return alNarrow[[]any](alPut(s3, 0, alSym("tag0")))
+		rfm := func() any {
+			if (alEq(op, alSym("bl")) && stringp(xavI1(ins))) {
+				return (func() any {
+					if (alTruthy(xavA64GcRtFixRetP(xavI1(ins))) ||
+						(alEqual(xavI1(ins), "rt_arena_exit") && alTruthy(xavA64CspTag0P(alAt(st, 0), alAt(cx, 6))))) {
+						return 1
+					} else {
+						return 0
+					}
+				}() | func() any { if (alLen(cx) > 8) { return (alMapGetOr(alAt(cx, 8), xavI1(ins), 0) & 255) }; return 0 }())
+			} else {
+				return 0
+			}
+		}()
+		if (rfm > 0) {
+			return xavA64CspMarkTag0Lanes(s3, 0, rfm)
 		} else if (alEq(op, alSym("bl")) && alTruthy(xavA64CspRtValRetP(xavI1(ins)))) {
 			return alNarrow[[]any](alPut(s3, 0, alSym("gcok")))
 		} else {
@@ -4271,7 +4311,17 @@ func xavA64CspStepKmap(st []any, s0 []any, ins []any) map[any]any {
 
 // local
 func xavA64CspStep(st []any, ins []any, j int64, cx []any) []any {
-	s0 := xavA64CspStepRaw(st, ins, j, cx)
+	s0a := xavA64CspStepRaw(st, ins, j, cx)
+	spP := func() any { if alTruthy(member(alHead(ins), []any{alSym("bl"), alSym("blr")})) { return nth(2, alMapGetOr(alAt(cx, 1), j, []any{8, 8, true})) }; return nil }()
+	tm := xavA64CspStepTmap(
+		st,
+		ins,
+		j,
+		spP,
+		alAt(cx, 6),
+		func() any { if (alLen(cx) > 8) { return alAt(cx, 8) }; return map[any]any{} }(),
+	)
+	s0 := func() any { if alEq(tm, alAt(s0a, 67)) { return s0a }; return alPut(s0a, 67, tm) }()
 	nm := alMapGetOr(alAt(cx, 4), j, nil)
 	s1 := func() any {
 		if (nm == nil) {
@@ -4482,10 +4532,13 @@ func xavA64GcRtFixRetP(tgt string) bool {
 		alEqual(tgt, "rt_b_bytes_find_byte_in") ||
 		alEqual(tgt, "rt_b_bytes_find_json_special") ||
 		alEqual(tgt, "rt_b_bytes_find_html_special") ||
+		alEqual(tgt, "rt_b_bytes_find_non_ascii") ||
 		alEqual(tgt, "rt_b_bytes_skip_ws") ||
 		alEqual(tgt, "rt_b_bytes_skip_json_ws") ||
 		alEqual(tgt, "rt_b_bytes_scan_atom") ||
 		alEqual(tgt, "rt_b_bytes_crc32c") ||
+		alEqual(tgt, "rt_b_bytes_xxh32") ||
+		alEqual(tgt, "rt_b_bytes_xxh64_low") ||
 		alEqual(tgt, "rt_b_string_find") ||
 		alEqual(tgt, "rt_ext_bytes_len") ||
 		alEqual(tgt, "rt_ext_bytes_u8_at") ||
@@ -4879,33 +4932,39 @@ func xavA64BcsSlotWrittenP(imap []any, k int64, lim int64, off int64, fm int64) 
 	}
 }
 
-// Delete all stack-slot keys `>= 1000` from `m` (conservative invalidation on non-x29 stores).
+// Delete all stack-slot keys (`k >= 1000`) from `m` (zero `map-keys` sort).
 // local
-func xavA64BcsDelSlots(ks []any, m XaiIntIntMap) XaiIntIntMap {
-	if (ks == nil) {
+func xavA64BcsDelSlots(m XaiIntIntMap) XaiIntIntMap {
+	if (alLen(m) == 0) {
 		return m
 	} else {
-		k := alHead(ks)
-		return xavA64BcsDelSlots(alTail(ks), func() any { if (k >= 1000) { return alDel(m, k) }; return m }())
+		return alMapFold(func(acc XaiIntIntMap, k int64, _v any) XaiIntIntMap {
+			if (k >= 1000) {
+				return alNarrow[XaiIntIntMap](alDel(acc, k))
+			} else {
+				return acc
+			}
+		}, m, m)
 	}
 }
 
 // Delete stack-slot keys in `m` overlapping `[lo, hi)` (where key `1000 - off` tracks `[x29 + off .. off + 8)`).
 // local
-func xavA64BcsDelSlotOv(ks []any, m XaiIntIntMap, lo int64, hi int64) XaiIntIntMap {
-	if (ks == nil) {
+func xavA64BcsDelSlotOv(m XaiIntIntMap, lo int64, hi int64) XaiIntIntMap {
+	if (alLen(m) == 0) {
 		return m
 	} else {
-		k := alHead(ks)
-		if ((k >= 1000) &&
-			alTruthy(func() any {
-				off := alWrap((1000 - k))
-				return ((off < hi) && (alWrap((off + 8)) > lo))
-			}())) {
-			return xavA64BcsDelSlotOv(alTail(ks), alDel(m, k), lo, hi)
-		} else {
-			return xavA64BcsDelSlotOv(alTail(ks), m, lo, hi)
-		}
+		return alMapFold(func(acc XaiIntIntMap, k int64, _v any) XaiIntIntMap {
+			if ((k >= 1000) &&
+				alTruthy(func() any {
+					off := alWrap((1000 - k))
+					return ((off < hi) && (alWrap((off + 8)) > lo))
+				}())) {
+				return alNarrow[XaiIntIntMap](alDel(acc, k))
+			} else {
+				return acc
+			}
+		}, m, m)
 	}
 }
 
@@ -4914,37 +4973,32 @@ func xavA64BcsDelSlotOv(ks []any, m XaiIntIntMap, lo int64, hi int64) XaiIntIntM
 func xavA64BcsKillStore(ins []any, fm int64, m XaiIntIntMap) XaiIntIntMap {
 	sp := xavA64CspStoreSpan(ins)
 	if (pairp(sp) && alEqual(alHead(sp), 29)) {
-		return xavA64BcsDelSlotOv(mapKeys(m), m, alHead(alTail(sp)), alTail(alTail(sp)))
+		return xavA64BcsDelSlotOv(m, alHead(alTail(sp)), alTail(alTail(sp)))
 	} else if (pairp(sp) &&
 		alTruthy(fixnump(alHead(sp))) &&
 		(alHead(sp) >= 0) &&
 		(alHead(sp) <= 31) &&
 		(!((fm & xavBit(alHead(sp))) == 0))) {
-		return xavA64BcsDelSlots(mapKeys(m), m)
+		return xavA64BcsDelSlots(m)
 	} else {
 		return m
 	}
 }
 
-// Intersect two `sp` or `lm` maps (keeping keys present in both with `min` slack).
+// Intersect two `sp` or `lm` maps (keeping keys present in both with `min` slack, zero `map-keys` sort).
 // local
-func xavA64BcsMapInter(ks []any, a XaiIntIntMap, b XaiIntIntMap, acc XaiIntIntMap) XaiIntIntMap {
-	if (ks == nil) {
-		return acc
+func xavA64BcsMapInter(a XaiIntIntMap, b XaiIntIntMap) XaiIntIntMap {
+	if ((alLen(a) == 0) || (alLen(b) == 0)) {
+		return map[any]any{}
 	} else {
-		k := alHead(ks)
-		if (!(alHas(b, k))) {
-			return xavA64BcsMapInter(alTail(ks), a, b, acc)
-		} else {
-			va := alGet(a, k)
-			vb := alGet(b, k)
-			return xavA64BcsMapInter(
-				alTail(ks),
-				a,
-				b,
-				alPut(acc, k, func() any { if (va < vb) { return va }; return vb }()),
-			)
-		}
+		return alMapFold(func(acc XaiIntIntMap, k int64, va int64) XaiIntIntMap {
+			if (!(alHas(b, k))) {
+				return acc
+			} else {
+				vb := alGet(b, k)
+				return alNarrow[XaiIntIntMap](alPut(acc, k, func() any { if (va < vb) { return va }; return vb }()))
+			}
+		}, map[any]any{}, a)
 	}
 }
 
@@ -5143,8 +5197,8 @@ func xavA64BcsScanLen(imap []any, k int64, lim int64, sp XaiIntIntMap, lm XaiInt
 			s := xavI1(ins)
 			o := xavI3(ins)
 			sk := alWrap((1000 - o))
-			sp0 := xavA64BcsDelSlotOv(mapKeys(sp), sp, o, alWrap((o + 8)))
-			lm0 := xavA64BcsDelSlotOv(mapKeys(lm), lm, o, alWrap((o + 8)))
+			sp0 := xavA64BcsDelSlotOv(sp, o, alWrap((o + 8)))
+			lm0 := xavA64BcsDelSlotOv(lm, o, alWrap((o + 8)))
 			sp1 := func() any { if (alTruthy(keepSlots) && alHas(sp0, s)) { return alPut(sp0, sk, 1) }; return sp0 }()
 			lm1 := func() any { if (alTruthy(keepSlots) && alHas(lm0, s)) { return alPut(lm0, sk, alGet(lm0, s)) }; return lm0 }()
 			return xavA64BcsScanLen(imap, alWrap((k + 1)), lim, sp1, lm1, keepSlots, fm)
@@ -5171,8 +5225,8 @@ func xavA64BcsScanLen(imap []any, k int64, lim int64, sp XaiIntIntMap, lm XaiInt
 			o0 := alWrap((8 * xavI4(ins)))
 			k0 := alWrap((1000 - o0))
 			k1 := alWrap((1000 - alWrap((o0 + 8))))
-			sp0a := xavA64BcsDelSlotOv(mapKeys(sp), sp, o0, alWrap((o0 + 16)))
-			lm0a := xavA64BcsDelSlotOv(mapKeys(lm), lm, o0, alWrap((o0 + 16)))
+			sp0a := xavA64BcsDelSlotOv(sp, o0, alWrap((o0 + 16)))
+			lm0a := xavA64BcsDelSlotOv(lm, o0, alWrap((o0 + 16)))
 			sp0 := func() any { if (alTruthy(keepSlots) && alHas(sp0a, r0)) { return alPut(sp0a, k0, 1) }; return sp0a }()
 			sp1 := func() any { if (alTruthy(keepSlots) && alHas(sp0a, r1)) { return alPut(sp0, k1, 1) }; return sp0 }()
 			lm0 := func() any { if (alTruthy(keepSlots) && alHas(lm0a, r0)) { return alPut(lm0a, k0, alGet(lm0a, r0)) }; return lm0a }()
@@ -6160,10 +6214,10 @@ func xavA64SaVecLenGuardP(imap []any, k int64, lo int64, rb int64, subOk bool) b
 	}
 }
 
-// Compute tag-7 fixnum-proven mask for `(and-bm rd rn 0 2)`: for in-place `rd == rn`, expand live copies of `rn`
-// before `rd` is overwritten and clear `rd`'s own bit.
+// Compute tag-7 fixnum-proven mask for `(and-bm rd rn 0 2)`: expand live copies of `rn` before `rd` is overwritten and
+// clear `rd`'s own bit.
 func xavA64GcAndbmT7Mask(rd int64, rn int64, om XaiIntIntMap, expM int64) int64 {
-	b := (func() any { if (rd == rn) { return expM }; return xavBit(rn) }() | alMapGetOr(om, rn, 0))
+	b := (expM | alMapGetOr(om, rn, 0))
 	if ((rd >= 0) && (rd < 31)) {
 		return (b & (xavBit(rd) ^ -1))
 	} else {
@@ -6172,107 +6226,203 @@ func xavA64GcAndbmT7Mask(rd int64, rn int64, om XaiIntIntMap, expM int64) int64 
 }
 
 // Drop or narrow `orr-m` entries affected by GPR write mask `wm` (narrowing `700..780` tag-test bitmasks when only
-// a subset of tested registers is overwritten, and deleting when the tag/boolean register itself is written).
-func xavA64GcOrrmKill(ks []any, om XaiIntIntMap, wm int64) XaiIntIntMap {
-	if (ks == nil) {
+// a subset of tested registers is overwritten, re-anchoring `256..286` copy peers via `om0`, and deleting killed entries).
+func xavA64GcOrrmKill(om0 XaiIntIntMap, wm int64) XaiIntIntMap {
+	if ((alLen(om0) == 0) || (wm == 0)) {
+		return om0
+	} else {
+		return alMapFold(func(om XaiIntIntMap, k int64, v int64) XaiIntIntMap {
+			if ((k >= 256) && (k < 287)) {
+				r := alWrap((k - 256))
+				if (!((wm & xavBit(r)) == 0)) {
+					return alNarrow[XaiIntIntMap](alDel(om, k))
+				} else if (!((wm & xavBit(v)) == 0)) {
+					p := alMapFold(func(b int64, k2 int64, v2 int64) int64 {
+						if ((k2 >= 256) && (k2 < 287) && (v2 == v)) {
+							q := alWrap((k2 - 256))
+							if (((wm & xavBit(q)) == 0) && (q > b)) {
+								return q
+							} else {
+								return b
+							}
+						} else {
+							return b
+						}
+					}, -1, om0)
+					if ((p >= 0) && (!(p == r))) {
+						return alNarrow[XaiIntIntMap](alPut(om, k, p))
+					} else {
+						return alNarrow[XaiIntIntMap](alDel(om, k))
+					}
+				} else {
+					return om
+				}
+			} else if (((k >= 700) && (k < 731)) || ((k >= 750) && (k < 781))) {
+				r := func() any { if (k >= 750) { return alWrap((k - 750)) }; return alWrap((k - 700)) }()
+				if (!((wm & xavBit(r)) == 0)) {
+					return alNarrow[XaiIntIntMap](alDel(om, k))
+				} else if (!((wm & v) == 0)) {
+					nv := (v & (wm ^ -1))
+					if (nv == 0) {
+						return alNarrow[XaiIntIntMap](alDel(om, k))
+					} else {
+						return alNarrow[XaiIntIntMap](alPut(om, k, nv))
+					}
+				} else {
+					return om
+				}
+			} else if ((k == 134) || (k == 135) || (k == 139)) {
+				nv := (v & (wm ^ -1))
+				if (nv == 0) {
+					return alNarrow[XaiIntIntMap](alDel(om, k))
+				} else {
+					return alNarrow[XaiIntIntMap](alPut(om, k, nv))
+				}
+			} else if (k == 862) {
+				if (!((wm & 1) == 0)) {
+					return alNarrow[XaiIntIntMap](alDel(om, k))
+				} else if (!((wm & v) == 0)) {
+					nv := (v & (wm ^ -1))
+					if (nv == 0) {
+						return alNarrow[XaiIntIntMap](alDel(om, k))
+					} else {
+						return alNarrow[XaiIntIntMap](alPut(om, k, nv))
+					}
+				} else {
+					return om
+				}
+			} else {
+				hit := func() any {
+					if ((k >= 600) && (k < 631)) {
+						return ((!((wm & xavBit(alWrap((k - 600)))) == 0)) ||
+							((v >= 10) && (v <= 40) && (!((wm & xavBit(alWrap((v - 10)))) == 0))) ||
+							((v >= 50) && (v <= 80) && (!((wm & xavBit(alWrap((v - 50)))) == 0))))
+					} else if (k == 640) {
+						return ((!((wm & xavBit(alShr(v, 5))) == 0)) || (!((wm & xavBit((v & 31))) == 0)))
+					} else if ((k >= 512) && (k < 543)) {
+						return (!((wm & xavBit(alWrap((k - 512)))) == 0))
+					} else if ((k >= 800) && (k < 831)) {
+						return (!((wm & xavBit(alWrap((k - 800)))) == 0))
+					} else if ((k >= 900) && (k < 931)) {
+						return (!((wm & xavBit(alWrap((k - 900)))) == 0))
+					} else if ((k >= 950) && (k < 981)) {
+						return (!((wm & xavBit(alWrap((k - 950)))) == 0))
+					} else if ((k >= 64) && (k < 95)) {
+						return (!((wm & xavBit(alWrap((k - 64)))) == 0))
+					} else if ((k == 129) || (k == 131)) {
+						return (!((wm & xavBit(29)) == 0))
+					} else if ((k == 130) || (k == 132)) {
+						return (!((wm & xavBit(v)) == 0))
+					} else if ((k == 861) || (k == 137) || (k == 138)) {
+						return (!((wm & 1) == 0))
+					} else if ((k == 141) || (k == 142) || (k == 143) || (k == 147) || (k == 148) || (k == 152)) {
+						return ((v >= 0) && (v < 31) && (!((wm & xavBit(v)) == 0)))
+					} else if ((k >= 0) && (k < 31)) {
+						return ((!((wm & xavBit(k)) == 0)) || (!((wm & v) == 0)))
+					} else {
+						return nil
+					}
+				}()
+				if alTruthy(hit) {
+					return alNarrow[XaiIntIntMap](alDel(om, k))
+				} else {
+					return om
+				}
+			}
+		}, om0, om0)
+	}
+}
+
+// Intersect two `orr-m` maps at a CFG join: bitmask-intersect `128`/`133`/`134`/`135`/`139`/`700..780`/`862`/`950..980` proof sets, exact-match all other keys.
+func xavA64GcOmInter(a XaiIntIntMap, b XaiIntIntMap) XaiIntIntMap {
+	if ((alLen(a) == 0) || (alLen(b) == 0)) {
+		return map[any]any{}
+	} else {
+		return alMapFold(func(acc XaiIntIntMap, k int64, va int64) XaiIntIntMap {
+			if (!(alHas(b, k))) {
+				return acc
+			} else {
+				vb := alGet(b, k)
+				if ((k == 128) ||
+					(k == 133) ||
+					(k == 134) ||
+					(k == 135) ||
+					(k == 139) ||
+					(k == 862) ||
+					((k >= 700) && (k < 731)) ||
+					((k >= 750) && (k < 781)) ||
+					((k >= 950) && (k < 981))) {
+					nv := (va & vb)
+					if (nv == 0) {
+						return acc
+					} else {
+						return alNarrow[XaiIntIntMap](alPut(acc, k, nv))
+					}
+				} else if (k == 150) {
+					return alNarrow[XaiIntIntMap](alPut(acc, k, func() any { if (va < vb) { return va }; return vb }()))
+				} else if (va == vb) {
+					return alNarrow[XaiIntIntMap](alPut(acc, k, va))
+				} else if ((k >= 256) &&
+					(k < 287) &&
+					(vb >= 0) &&
+					(vb < 31) &&
+					(alMapGetOr(a, alWrap((256 + vb)), -1) == va)) {
+					return alNarrow[XaiIntIntMap](alPut(acc, k, vb))
+				} else if ((k >= 256) &&
+					(k < 287) &&
+					(va >= 0) &&
+					(va < 31) &&
+					(alMapGetOr(b, alWrap((256 + va)), -1) == vb)) {
+					return alNarrow[XaiIntIntMap](alPut(acc, k, va))
+				} else {
+					return acc
+				}
+			}
+		}, map[any]any{}, a)
+	}
+}
+
+// Preserve callee-saved (`x19..x25`, mask `66584576`) `700..780`/`950..980` and entry-`x0` (`135`/`136`/`139`) proof entries across a call.
+func xavA64GcOmCallKeep(om XaiIntIntMap) XaiIntIntMap {
+	if (alLen(om) == 0) {
 		return om
 	} else {
-		k := alHead(ks)
-		v := alGet(om, k)
-		if (((k >= 700) && (k < 731)) || ((k >= 750) && (k < 781))) {
-			r := func() any { if (k >= 750) { return alWrap((k - 750)) }; return alWrap((k - 700)) }()
-			if (!((wm & xavBit(r)) == 0)) {
-				return xavA64GcOrrmKill(alTail(ks), alDel(om, k), wm)
-			} else if (!((wm & v) == 0)) {
-				nv := (v & (wm ^ -1))
-				return xavA64GcOrrmKill(
-					alTail(ks),
-					func() any { if (nv == 0) { return alDel(om, k) }; return alPut(om, k, nv) }(),
-					wm,
-				)
-			} else {
-				return xavA64GcOrrmKill(alTail(ks), om, wm)
-			}
-		} else {
-			hit := func() any {
-				if ((k >= 600) && (k < 631)) {
-					return ((!((wm & xavBit(alWrap((k - 600)))) == 0)) ||
-						((v >= 10) && (v <= 40) && (!((wm & xavBit(alWrap((v - 10)))) == 0))) ||
-						((v >= 50) && (v <= 80) && (!((wm & xavBit(alWrap((v - 50)))) == 0))))
-				} else if (k == 640) {
-					return ((!((wm & xavBit(alShr(v, 5))) == 0)) || (!((wm & xavBit((v & 31))) == 0)))
-				} else if ((k >= 512) && (k < 543)) {
-					return (!((wm & xavBit(alWrap((k - 512)))) == 0))
-				} else if ((k >= 800) && (k < 831)) {
-					return (!((wm & xavBit(alWrap((k - 800)))) == 0))
-				} else if ((k >= 900) && (k < 931)) {
-					return (!((wm & xavBit(alWrap((k - 900)))) == 0))
-				} else if ((k >= 256) && (k < 287)) {
-					return ((!((wm & xavBit(alWrap((k - 256)))) == 0)) || (!((wm & xavBit(v)) == 0)))
-				} else if ((k >= 64) && (k < 95)) {
-					return (!((wm & xavBit(alWrap((k - 64)))) == 0))
-				} else if ((k == 130) || (k == 132)) {
-					return (!((wm & xavBit(v)) == 0))
-				} else if ((k >= 0) && (k < 31)) {
-					return ((!((wm & xavBit(k)) == 0)) || (!((wm & v) == 0)))
+		return alMapFold(func(acc XaiIntIntMap, k int64, v int64) XaiIntIntMap {
+			if (k == 134) {
+				nv := (v & 58720256)
+				if (nv == 0) {
+					return acc
 				} else {
-					return nil
+					return alNarrow[XaiIntIntMap](alPut(acc, k, nv))
 				}
-			}()
-			return xavA64GcOrrmKill(
-				alTail(ks),
-				func() any { if alTruthy(hit) { return alDel(om, k) }; return om }(),
-				wm,
-			)
-		}
-	}
-}
-
-// Intersect two `orr-m` maps at a CFG join: bitmask-intersect `700..780` tag-proof sets, exact-match all other keys.
-func xavA64GcOmInter(ks []any, a XaiIntIntMap, b XaiIntIntMap, acc XaiIntIntMap) XaiIntIntMap {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
-		if (!(alHas(b, k))) {
-			return xavA64GcOmInter(alTail(ks), a, b, acc)
-		} else {
-			va := alGet(a, k)
-			vb := alGet(b, k)
-			if (((k >= 700) && (k < 731)) || ((k >= 750) && (k < 781))) {
-				nv := (va & vb)
-				return xavA64GcOmInter(
-					alTail(ks),
-					a,
-					b,
-					func() any { if (nv == 0) { return acc }; return alPut(acc, k, nv) }(),
-				)
-			} else if (va == vb) {
-				return xavA64GcOmInter(alTail(ks), a, b, alPut(acc, k, va))
+			} else if (((k >= 719) && (k <= 725)) || ((k >= 769) && (k <= 775)) || (k == 135) || (k == 139)) {
+				nv := (v & 66584576)
+				if (nv == 0) {
+					return acc
+				} else {
+					return alNarrow[XaiIntIntMap](alPut(acc, k, nv))
+				}
+			} else if ((k == 136) || ((k >= 969) && (k <= 975))) {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, v))
+			} else if (((k == 144) || (k == 145) || (k == 146)) &&
+				(alMapGetOr(om, 144, 0) == 1) &&
+				(alHas(om, 145) ||
+					alTruthy(func() any {
+						v3 := alMapGetOr(om, 143, -1)
+						return ((v3 >= 19) && (v3 <= 25))
+					}())) &&
+				(alHas(om, 146) ||
+					alTruthy(func() any {
+						v2 := alMapGetOr(om, 142, -1)
+						return ((v2 >= 19) && (v2 <= 25))
+					}()))) {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, v))
+			} else if (((k == 142) || (k == 143)) && (alMapGetOr(om, 144, 0) == 1) && (v >= 19) && (v <= 25)) {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, v))
 			} else {
-				return xavA64GcOmInter(alTail(ks), a, b, acc)
+				return acc
 			}
-		}
-	}
-}
-
-// Preserve callee-saved (`x19..x25`, mask `66584576`) `700..780` tag-proof entries across a call (ABI preserves
-// `x19..x25`, and GC relocation preserves low 3 tag bits of `x19..x22`).
-func xavA64GcOmCallKeep(ks []any, om XaiIntIntMap, acc XaiIntIntMap) XaiIntIntMap {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
-		if (((k >= 719) && (k <= 725)) || ((k >= 769) && (k <= 775))) {
-			nv := (alGet(om, k) & 66584576)
-			return xavA64GcOmCallKeep(
-				alTail(ks),
-				om,
-				func() any { if (nv == 0) { return acc }; return alPut(acc, k, nv) }(),
-			)
-		} else {
-			return xavA64GcOmCallKeep(alTail(ks), om, acc)
-		}
+		}, map[any]any{}, om)
 	}
 }
 
@@ -6421,7 +6571,7 @@ func xavA64SaStrPayLdK(op AlSym, ins []any, imap []any, i int64, spOff any, xlen
 func xavA64BcsSwMerge(imap []any, ecut int64, swTi int64, swTe int64, swFe int64, fm int64, sp0 XaiIntIntMap, lm0 XaiIntIntMap) (XaiIntIntMap, XaiIntIntMap) {
 	spA, lmA := xavA64BcsScanLen(imap, swTi, swTe, sp0, lm0, true, fm)
 	spB, lmB := xavA64BcsScanLen(imap, alWrap((ecut + 1)), swFe, sp0, lm0, true, fm)
-	return xavA64BcsMapInter(mapKeys(spA), spA, spB, map[any]any{}), xavA64BcsMapInter(mapKeys(lmA), lmA, lmB, map[any]any{})
+	return xavA64BcsMapInter(spA, spB), xavA64BcsMapInter(lmA, lmB)
 }
 
 // True when function entry label `ek` (`imap[0]`) can be re-entered by any local branch or indirect jump in `imap[k..n)`.

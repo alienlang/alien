@@ -1376,25 +1376,25 @@
     (let* ((al2-air "(func rt_adv_f ((s i64) (off i64)) -> (i64) (attrs (effects read write)) (block entry ((s i64) (off i64)) (= (a ptr) (l.alloca (i 16))) (= (b ptr) (l.alloca (i 16))) (ret (i 0))))")
            (g1 (zc-run-synth ivf dir "adv-al-neg-oob" al2-air
                  "(\"rt_adv_f\" 0 112 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 104) (14 8 5 -112) (14 9 5 -96) (142 8 0 0) (3 9 -16 7) (2 0 8 0) (10 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "out-of-bounds access"))
+                 "rt_adv_f:0" t nil "out-of-bounds access"))
            (g2 (zc-run-synth ivf dir "adv-al-straddle-oob" al2-air
                  "(\"rt_adv_f\" 0 112 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 104) (14 8 5 -112) (14 9 5 -96) (142 9 0 0) (3 8 12 7) (2 0 9 0) (10 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "out-of-bounds access"))
+                 "rt_adv_f:0" t nil "out-of-bounds access"))
            (g3 (zc-run-synth ivf dir "adv-al-idx-oob" al2-air
                  "(\"rt_adv_f\" 0 112 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 104) (14 8 5 -112) (14 9 5 -96) (142 9 0 0) (4 1 16) (188 8 1 7) (2 0 9 0) (10 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "out-of-bounds access"))
+                 "rt_adv_f:0" t nil "out-of-bounds access"))
            (g4 (zc-run-synth ivf dir "adv-al-dyn-oob" al2-air
                  "(\"rt_adv_f\" 0 112 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 104) (14 8 5 -112) (14 9 5 -96) (142 9 0 0) (23 8 6) (3 8 0 7) (2 0 9 0) (10 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "secret RFLAGS"))
+                 "rt_adv_f:0" t nil "secret RFLAGS"))
            (g5 (zc-run-synth ivf dir "adv-al-repmovs-oob" al2-air
                  "(\"rt_adv_f\" 0 112 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 104) (14 8 5 -112) (14 9 5 -96) (142 9 0 0) (1 6 7) (1 7 8) (4 1 32) (54) (2 0 9 0) (10 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
                  "rt_adv_f:0p" t nil "not proven in-bounds in rep movs"))
            (g6 (zc-run-synth ivf dir "adv-al-push-overlap" al2-air
                  "(\"rt_adv_f\" 0 112 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 104) (14 8 5 -112) (142 8 0 0) (11 4 8) (18 7) (2 0 8 0) (10 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "overlaps l.alloca area"))
+                 "rt_adv_f:0" t nil "overlaps l.alloca area"))
            (g7 (zc-run-synth ivf dir "adv-al-fake-tot" al2-air
                  "(\"rt_adv_f\" 0 10000 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 104) (3 5 -112 7) (2 0 5 -112) (10 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "secret RFLAGS"))
+                 "rt_adv_f:0" t nil "secret RFLAGS"))
            (g8 (zc-run-synth ivf dir "adv-repmovs-stale-kb"
                  "(func rt_adv_f ((d ptr) (s ptr) (sec i64)) -> (i64) (attrs (effects read write)) (block entry ((d ptr) (s ptr) (sec i64)) (ret (i 0))))"
                  "(\"rt_adv_f\" 0 0 t ((0 \"rt_adv_f\") (31 7 -8) (4 1 1) (54) (31 7 7) (10 7 0) (5 \"e\" 1) (28 2 2) (5 \"ne\" 1) (4 0 1) (21) (0 1) (4 0 0) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
@@ -1411,11 +1411,11 @@
     (let* ((g1 (zc-run-synth ivf dir "adv-shani-x64-rax"
                  "(func rt_adv_f ((st i64) (blk i64) (sec i64)) -> (i64) (attrs (effects read write)) (block entry ((st i64) (blk i64) (sec i64)) (call.rt (sym rt_sha256_blocks_shani) st blk (i 0)) (ret (i 0))))"
                  "(\"rt_adv_f\" 0 0 t ((0 \"rt_adv_f\") (1 0 2) (4 2 0) (9 \"rt_sha256_blocks_shani\") (28 0 0) (5 \"ne\" 1) (4 0 1) (21) (0 1) (4 0 0) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0P,1P,2x" t nil "secret RFLAGS"))
+                 "rt_adv_f:0P,1P,2" t nil "secret RFLAGS"))
            (g2 (zc-run-synth ivf dir "adv-shani-a64-deadbr"
                  "(func rt_adv_f ((st i64) (blk i64) (sec i64)) -> (i64) (attrs (effects read write)) (block entry ((st i64) (blk i64) (sec i64)) (call.rt (sym rt_sha256_blocks_shani) st blk (i 0)) (ret (i 0))))"
                  "(\"rt_adv_f\" 0 0 t ((lbl \"rt_adv_f\") (mov-rr 19 2) (movz 2 0 0) (bl \"rt_sha256_blocks_shani\") (cbz 0 1) (cbz 19 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 0 0) (ret)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0P,1P,2x" t nil "cbz on secret register"))
+                 "rt_adv_f:0P,1P,2" t nil "cbz on secret register"))
            (g3 (zc-run-synth ivf dir "adv-getenv-unattr"
                  "(func rt_adv_f ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (= (p i64) (call.ext.raw (sym getenv) (i 0) (i 4096))) (ret p)))"
                  "(\"rt_adv_f\" 0 0 t ((0 \"rt_adv_f\") (4 7 4096) (9 \"getenv\") (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
@@ -1423,7 +1423,7 @@
            (g4 (zc-run-synth ivf dir "adv-getenv-stack"
                  "(func rt_adv_f ((s i64)) -> (i64) (attrs (effects read)) (block entry ((s i64)) (ret (i 0))))"
                  "(\"rt_adv_f\" 0 32 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 24) (3 5 -16 7) (14 7 5 -16) (9 \"getenv\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "stack pointer passed to getenv"))
+                 "rt_adv_f:0" t nil "stack pointer passed to getenv"))
            (g5 (zc-run-synth ivf dir "adv-ext-unpriv"
                  "(func xfn_adv ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (= (r i64) (call.ext.raw (sym getauxval) (i 0) (i 16))) (ret r)))"
                  "(\"xfn_adv\" 0 0 t ((0 \"xfn_adv\") (4 7 16) (9 \"getauxval\") (21)) nil (ev 1 (air-fn \"xfn_adv\")))"
@@ -1470,17 +1470,17 @@
            (g1 (zc-run-synth-lv ivf dir "seal-air-alsz-oob"
                  "(func rt_adv_f ((s i64)) -> (i64) (attrs (effects read write)) (block entry ((s i64)) (= (a ptr) (l.alloca (i 16))) (= (b ptr) (l.alloca (i 16))) (l.store (type i64) b (i 0) (i 0)) (l.store (type i64) a (i 16) s) (= (v i64) (l.load (type i64) b (i 0))) (= (c b1) (l.ne v (i 0))) (br c t0 f0)) (block t0 () (ret (i 1))) (block f0 () (ret (i 0))))"
                  "(\"rt_adv_f\" 0 32 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (12 4 32) (1 4 5) (19 5) (4 0 0) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "out-of-bounds access [16..24) on l.alloca region" "A"))
+                 "rt_adv_f:0" t nil "out-of-bounds access [16..24) on l.alloca region" "A"))
            ;; 2. Level B exact 8-byte `l.alloca` size vs 16B stride: byte access at offset 8 rejected
            (g2 (zc-run-synth-lv ivf dir "seal-mir-stride-exact"
                  "(func rt_adv_f ((s i64)) -> (i64) (attrs (effects read write)) (block entry ((s i64)) (= (a ptr) (l.alloca (i 8))) (ret (i 0))))"
                  "(\"rt_adv_f\" 0 32 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 24) (14 8 5 -32) (39 8 8 7) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "out-of-bounds access [8..9) on l.alloca region" "B"))
+                 "rt_adv_f:0" t nil "out-of-bounds access [8..9) on l.alloca region" "B"))
            ;; 3. Level B fail-closed prologue reservation mismatch (frame metadata 64 != prologue 32)
            (g3 (zc-run-synth-lv ivf dir "seal-mir-prol-mismatch"
                  "(func rt_adv_f ((s i64)) -> (i64) (attrs (effects read write)) (block entry ((s i64)) (= (a ptr) (l.alloca (i 16))) (ret (i 0))))"
                  "(\"rt_adv_f\" 0 64 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 24) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0x" t nil "MIR prologue reservation (32) mismatches frame metadata (64)" "B"))
+                 "rt_adv_f:0" t nil "MIR prologue reservation (32) mismatches frame metadata (64)" "B"))
            ;; 4. One-arm definite-init leak on `l.alloca` caught by BOTH Level A and Level B (with exact per-level needles)
            (g4a (zc-run-synth-lv ivf dir "seal-di-one-arm-a"
                   "(func rt_adv_f ((p i64)) -> (i64) (attrs (effects read write)) (block entry ((p i64)) (= (a ptr) (l.alloca (i 16))) (= (c b1) (l.ne p (i 0))) (br c t0 m0)) (block t0 () (l.store (type i64) a (i 0) (i 0)) (jump m0)) (block m0 () (= (v i64) (l.load (type i64) a (i 0))) (= (c2 b1) (l.ne v (i 0))) (br c2 r1 r0)) (block r1 () (ret (i 1))) (block r0 () (ret (i 0))))"
@@ -1516,7 +1516,7 @@
            (g9 (zc-run-synth-lv ivf dir "seal-tag0-intersect"
                  "(func rt_adv_f ((x i64) (s i64)) -> (i64) (attrs (effects read write)) (block entry ((x i64) (s i64)) (= (a ptr) (l.alloca (i 56))) (= (b ptr) (l.alloca (i 8))) (l.store (type i64) b (i 0) (i 0)) (= (m i64) (l.and x (i 5))) (= (sh i64) (l.shl m (i 3))) (= (j i64) (l.add sh (i 8))) (= (t7 i64) (l.and j (i 7))) (= (eq0 b1) (l.eq t7 (i 0))) (br eq0 (t0 j) f0)) (block t0 ((jp i64)) (l.store (type i64) a jp s) (= (v i64) (l.load (type i64) b (i 0))) (= (c b1) (l.ne v (i 0))) (br c r1 f0)) (block r1 () (ret (i 1))) (block f0 () (ret (i 0))))"
                  "(\"rt_adv_f\" 0 96 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 88) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:1x" t t "" "")))
+                 "rt_adv_f:1" t t "" "")))
       (sum-groups (list g1 g2 g3 g4a g4b g5 g6 g7 g8 g9) nil 0)))
 
   ;; Round-2 Level A & Level B CT verifier hardening regressions (Opus M2 two-call `di` leak, Neon M4 Level A
@@ -1531,12 +1531,12 @@
                  (cat "(\"rt_f\" 0 32 t ((0 \"rt_f\") (18 5) (1 5 4) (20 0) (12 4 24) (14 8 5 -32) (28 7 7) (5 \"ne\" 1) (142 8 0 0) (4 0 0) (1 4 5) (19 5) (21) (0 1) (2 0 8 0) (28 0 0) (5 \"e\" 2) (142 8 0 0) (4 0 1) (1 4 5) (19 5) (21) (0 2) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_f\")))\n"
                       "(\"rt_g\" 0 32 t ((0 \"rt_g\") (18 5) (1 5 4) (20 0) (12 4 24) (3 5 -32 7) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_g\")))\n"
                       "(\"rt_caller\" 0 16 t ((0 \"rt_caller\") (18 5) (1 5 4) (20 0) (12 4 8) (3 5 -16 7) (4 7 0) (9 \"rt_f\") (2 7 5 -16) (9 \"rt_g\") (4 7 1) (9 \"rt_f\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_caller\")))")
-                 "rt_caller:0x" t nil "jcc e on secret RFLAGS" "B"))
+                 "rt_caller:0" t nil "jcc e on secret RFLAGS" "B"))
            ;; 2. Neon M4: Level A dynamic `l.store` on `l.alloca 16` widens to `"unk"` (tainting public borrowed buffer `0P`)
            (g2 (zc-run-synth-lv ivf dir "r2-air-store-unk"
                  "(func rt_adv_f ((b i64) (idx i64) (s i64)) -> (i64) (attrs (effects read write)) (block entry ((b i64) (idx i64) (s i64)) (= (a ptr) (l.alloca (i 16))) (= (bp ptr) (l.i64.to.ptr b)) (l.store (type i64) a idx s) (= (v i64) (l.load (type i64) bp (i 0))) (= (c b1) (l.ne v (i 0))) (br c t0 f0)) (block t0 () (ret (i 1))) (block f0 () (ret (i 0))))"
                  "(\"rt_adv_f\" 0 32 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (12 4 32) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                 "rt_adv_f:0P,2x" t nil "secret branch condition" "A"))
+                 "rt_adv_f:0P,2" t nil "secret branch condition" "A"))
            ;; 3. Neon M4: Level A dynamic `v.store` on `l.alloca 16` widens to `"unk"` (tainting public borrowed buffer `0P`)
            (g3 (zc-run-synth-lv ivf dir "r2-air-vstore-unk"
                  "(func rt_adv_f ((b i64) (idx i64) (sp i64)) -> (i64) (attrs (effects read write)) (block entry ((b i64) (idx i64) (sp i64)) (= (a ptr) (l.alloca (i 16))) (= (bp ptr) (l.i64.to.ptr b)) (= (spp ptr) (l.i64.to.ptr sp)) (= (sv (v i8 16)) (v.load (type (v i8 16)) spp (i 0))) (v.store (type (v i8 16)) a idx sv) (= (v i64) (l.load (type i64) bp (i 0))) (= (c b1) (l.ne v (i 0))) (br c t0 f0)) (block t0 () (ret (i 1))) (block f0 () (ret (i 0))))"
@@ -1683,31 +1683,31 @@
            (g9 (zc-run-synth-lv ivf dir "r6-x64-tailjmp-mut-rec-b" memo-air tail-mir "rt_memo_top:1c[]" t nil "jcc e on secret RFLAGS" "B"))
            (alias-air "(func air_fp_fn ((x f64)) -> (i64) (attrs (effects read)) (block entry ((x f64)) (ret (i 0))))")
            (alias-mir "(\"xfn_alias\" 0 16 t ((0 \"xfn_alias\") (18 5) (1 5 4) (20 0) (12 4 8) (91 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"air_fp_fn\")))")
-           (g10 (zc-run-synth-lv ivf dir "r7-mir-alias-tagged-f64" alias-air alias-mir "xfn_alias:0x" nil nil "jcc e on secret RFLAGS" "B"))
+           (g10 (zc-run-synth-lv ivf dir "r7-mir-alias-tagged-f64" alias-air alias-mir "xfn_alias:0" nil nil "jcc e on secret RFLAGS" "B"))
            (reord-air (cat "(func rt_big ((x i64)) -> (i64) (attrs (effects read write)) (block entry ((x i64)) (= (a ptr) (l.alloca (i 64))) (l.store (type i64) a (i 0) x) (ret (i 0))))\n"
                            "(func rt_small ((x i64)) -> (i64) (attrs (effects read write)) (block entry ((x i64)) (= (a ptr) (l.alloca (i 16))) (l.store (type i64) a (i 0) x) (ret (i 0))))"))
            (reord-mir (cat "(\"rt_small\" 0 32 t ((0 \"rt_small\") (18 5) (1 5 4) (20 0) (12 4 24) (14 8 5 -32) (3 8 24 7) (4 0 0) (1 4 5) (19 5) (21)) nil)\n"
                            "(\"rt_big\" 0 80 t ((0 \"rt_big\") (18 5) (1 5 4) (20 0) (12 4 72) (14 8 5 -80) (3 8 0 7) (4 0 0) (1 4 5) (19 5) (21)) nil)"))
-           (g11 (zc-run-synth-lv ivf dir "r7-untagged-reordered-rt-alloca" reord-air reord-mir "rt_small:0x" t nil "out-of-bounds" "B"))
+           (g11 (zc-run-synth-lv ivf dir "r7-untagged-reordered-rt-alloca" reord-air reord-mir "rt_small:0" t nil "out-of-bounds" "B"))
            (badtag-air "(func xfn_bad ((x f64)) -> (i64) (attrs (effects read)) (block entry ((x f64)) (ret (i 0))))")
            (badtag-mir "(\"xfn_bad\" 0 16 t ((0 \"xfn_bad\") (18 5) (1 5 4) (20 0) (12 4 8) (91 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"missing_air_fn\")))")
-           (g12 (zc-run-synth-lv ivf dir "r8-unresolved-air-tag" badtag-air badtag-mir "xfn_bad:0x" nil nil "names absent AIR-L function" "B"))
+           (g12 (zc-run-synth-lv ivf dir "r8-unresolved-air-tag" badtag-air badtag-mir "xfn_bad:0" nil nil "names absent AIR-L function" "B"))
            (duptag-air "(func target_fn ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))")
            (duptag-mir (cat "(\"xfn_1\" 0 16 t ((0 \"xfn_1\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"target_fn\")))\n"
                             "(\"xfn_2\" 0 16 t ((0 \"xfn_2\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"target_fn\")))"))
-           (g13 (zc-run-synth-lv ivf dir "r8-dup-air-tag" duptag-air duptag-mir "target_fn:0x" nil nil "ambiguous MIR binding" "B"))
+           (g13 (zc-run-synth-lv ivf dir "r8-dup-air-tag" duptag-air duptag-mir "target_fn:0" nil nil "ambiguous MIR binding" "B"))
            (prio-air (cat "(func xfn_target ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))\n"
                           "(func xfn_other ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))"))
            (prio-mir (cat "(\"xfn_target\" 0 16 t ((0 \"xfn_target\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil)\n"
                           "(\"xfn_tagged\" 0 16 t ((0 \"xfn_tagged\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"xfn_target\")))"))
-           (g14 (zc-run-synth-lv ivf dir "r9-alias-prio-over-untagged" prio-air prio-mir "xfn_target:0x" nil nil "jcc e on secret RFLAGS" "B"))
+           (g14 (zc-run-synth-lv ivf dir "r9-alias-prio-over-untagged" prio-air prio-mir "xfn_target:0" nil nil "jcc e on secret RFLAGS" "B"))
            (cnt-air "(func xfn_t ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))")
            (cnt-mir (cat "(\"xfn_t\" 0 16 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil)\n"
                          "(\"xfn_helper\" 0 16 t ((0 \"xfn_helper\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil)"))
-           (g15 (zc-run-synth-lv ivf dir "r10-count-mismatch-exact-pass" cnt-air cnt-mir "xfn_t:0x" nil t "" ""))
+           (g15 (zc-run-synth-lv ivf dir "r10-count-mismatch-exact-pass" cnt-air cnt-mir "xfn_t:0" nil t "" ""))
            (mironly-p (cat dir "/r10_mironly.airdump"))
            (_wm (write-file mironly-p "(xa-air-mir-dump \"air-o2\"\nnil\nnil\n(\n(\"xfn_t\" 0 16 t ((0 \"xfn_t\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"xfn_t\")))\n))\n"))
-           (rm (run-verify ivf (list "--ct-level" "b" "--air-file" mironly-p "--ct-check" "xfn_t:0x")))
+           (rm (run-verify ivf (list "--ct-level" "b" "--air-file" mironly-p "--ct-check" "xfn_t:0")))
            (g16 (cons (cli-chk (and (fx= (cdr rm) 0) (str-has (car rm) "CT-CHECK PASS") (str-has (car rm) "levelB=pass")) (cat "r10-mir-only-tagged-pass: " (car rm)) nil) 1))
            (ucal-p (cat dir "/r11_unequal_callee.airdump"))
            (_wu (write-file ucal-p (cat "(xa-air-mir-dump \"air-o2\"\nnil\n(air-module xa_test\n"
@@ -1716,13 +1716,13 @@
                                         "(\"xfn_helper\" 0 16 t ((0 \"xfn_helper\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil)\n"
                                         "(\"xfn_entry\" 0 16 t ((0 \"xfn_entry\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"xfn_helper\") (1 4 5) (19 5) (21)) nil)\n"
                                         "(\"xfn_extra\" 0 16 t ((0 \"xfn_extra\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil)\n))\n")))
-           (ru (run-verify ivf (list "--ct-level" "b" "--ct-declassify" "dec_fn" "--air-file" ucal-p "--ct-check" "xfn_entry:0x")))
+           (ru (run-verify ivf (list "--ct-level" "b" "--ct-declassify" "dec_fn" "--air-file" ucal-p "--ct-check" "xfn_entry:0")))
            (g17 (cons (cli-chk (and (fx= (cdr ru) 1) (str-has (car ru) "CT-CHECK FAIL") (str-has (car ru) "jcc e on secret RFLAGS")) (cat "r11-unequal-count-callee-no-pos: " (car ru)) nil) 1))
            (xal-air (cat "(func xfn_1 ((x f64)) -> (i64) (attrs (effects read)) (block entry ((x f64)) (ret (i 0))))\n"
                          "(func g ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))"))
            (xal-mir (cat "(\"xfn_0\" 0 16 t ((0 \"xfn_0\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil)\n"
                          "(\"xfn_1\" 0 16 t ((0 \"xfn_1\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil)"))
-           (g18 (zc-run-synth-lv ivf dir "r11-untagged-num-no-cross-alias" xal-air xal-mir "g:0x" nil nil "MIR function not found" "B"))
+           (g18 (zc-run-synth-lv ivf dir "r11-untagged-num-no-cross-alias" xal-air xal-mir "g:0" nil nil "MIR function not found" "B"))
            (tco-p (cat dir "/r12_tag_order.airdump"))
            (_wt (write-file tco-p (cat "(xa-air-mir-dump \"air-o2\"\nnil\n(air-module xa_test\n"
                                        "(func xfn_helper ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))\n"
@@ -1733,7 +1733,7 @@
                                        "(\"xfn_helper\" 0 16 t ((0 \"xfn_helper\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil)\n"
                                        "(\"xfn_entry\" 0 16 t ((0 \"xfn_entry\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"xfn_helper\") (1 4 5) (19 5) (21)) nil)\n"
                                        "(\"xfn_alias\" 0 16 t ((0 \"xfn_alias\") (18 5) (1 5 4) (20 0) (12 4 8) (4 0 0) (1 4 5) (19 5) (21)) nil)\n))\n")))
-           (rt12 (run-verify ivf (list "--ct-level" "b" "--ct-declassify" "dec_fn" "--air-file" tco-p "--ct-check" "xfn_entry:0x")))
+           (rt12 (run-verify ivf (list "--ct-level" "b" "--ct-declassify" "dec_fn" "--air-file" tco-p "--ct-check" "xfn_entry:0")))
            (g19 (cons (cli-chk (and (fx= (cdr rt12) 1) (str-has (car rt12) "CT-CHECK FAIL") (str-has (car rt12) "jcc e on secret RFLAGS")) (cat "r12-tag-contradicts-pos-order: " (car rt12)) nil) 1))
            (g13-air (cat "(func xfn_1 ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))\n"
                          "(func dec_fn ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))\n"
@@ -1822,7 +1822,7 @@
            (g16 (zc-run-synth-ab ivf dir "cc-blk-kp-xor-alloca"
                   "(func rt_adv_f ((ctx val) (sc i64) (sec i64)) -> (i64) (attrs (effects read write)) (block entry ((ctx val) (sc i64) (sec i64)) (= (al ptr) (l.alloca (i 32))) (l.store (type i64) al (i 0) sec) (= (c ptr) (l.addr ctx)) (= (kp0 i64) (l.load (type i64) c (i 0))) (= (op i64) (l.load (type i64) c (i 24))) (= (kp i64) (l.xor kp0 sc)) (l.store (type i64) c (i 0) kp) (= (ci i64) (l.val.bits ctx)) (= (ok i64) (call.rt (sym rt_aead_chacha20_block_hw) ci) (attr nogc t) (eff read write)) (= (opp ptr) (l.i64.to.ptr op)) (= (w i64) (l.load (type i64) opp (i 0))) (= (z b1) (l.eq w (i 0))) (br z b1 b0)) (block b1 () (ret (i 1))) (block b0 () (ret (i 0))))"
                   "(\"rt_adv_f\" 0 48 t ((0 \"rt_adv_f\") (18 5) (1 5 4) (20 0) (12 4 40) (14 8 5 -48) (3 8 0 2) (2 9 7 0) (27 9 6) (3 7 0 9) (3 5 -16 7) (9 \"rt_aead_chacha20_block_hw\") (2 7 5 -16) (2 8 7 24) (2 0 8 0) (28 0 0) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_adv_f\")))"
-                  "rt_adv_f:0c[BBpBp],2x" t "secret branch condition" "jcc e on secret RFLAGS"))
+                  "rt_adv_f:0c[BBpBp],2" t "secret branch condition" "jcc e on secret RFLAGS"))
            ;; Codex-B M1 companion: OR-mangled and negative-offset borrowed pointers rejected by `xct-zc-proven-ptr-p`.
            (g17 (zc-run-synth-lv ivf dir "cc-blk-kp-or-mangle"
                   "(func rt_adv_f ((ctx val) (sc i64)) -> (i64) (attrs (effects read write)) (block entry ((ctx val) (sc i64)) (= (c ptr) (l.addr ctx)) (= (kp0 i64) (l.load (type i64) c (i 0))) (= (kp i64) (l.or kp0 sc)) (l.store (type i64) c (i 0) kp) (= (ci i64) (l.val.bits ctx)) (= (ok i64) (call.rt (sym rt_aead_chacha20_block_hw) ci) (attr nogc t) (eff read write)) (ret ok)))"
@@ -2017,14 +2017,14 @@
            (h2-air "(func worker ((a f64) (b i64)) -> (i64) (attrs (effects read)) (block entry ((a f64) (b i64)) (ret (i 0))))")
            (h2-rdi "(\"xfn_0\" 0 16 t ((0 \"xfn_0\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil)")
            (h2-rsi "(\"xfn_0\" 0 16 t ((0 \"xfn_0\") (18 5) (1 5 4) (20 0) (12 4 8) (28 6 6) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil)")
-           (g5a (zc-run-synth-b ivf dir "r6-h2-raw-mir-taints-rdi" h2-air h2-rdi "xfn_0:1x" nil nil "secret branch"))
-           (g5b (zc-run-synth-b ivf dir "r6-h2-raw-mir-rsi-public" h2-air h2-rsi "xfn_0:1x" nil t ""))
+           (g5a (zc-run-synth-b ivf dir "r6-h2-raw-mir-taints-rdi" h2-air h2-rdi "xfn_0:1" nil nil "secret branch"))
+           (g5b (zc-run-synth-b ivf dir "r6-h2-raw-mir-rsi-public" h2-air h2-rsi "xfn_0:1" nil t ""))
            ;; Item 5: Codex-B M1 unbound xfn_0 never inherits l.alloca from unrelated AIR function named xfn_0
            (m1-air (cat "(func xfn_0 ((x i64)) -> (i64) (attrs (effects read write)) (block entry ((x i64)) (= (b ptr) (l.alloca (i 32))) (ret (i 0))))\n"
                         "(func rt_caller ((x i64)) -> (i64) (attrs (effects read write)) (block entry ((x i64)) (ret (i 0))))"))
            (m1-mir (cat "(\"rt_caller\" 0 16 t ((0 \"rt_caller\") (18 5) (1 5 4) (20 0) (12 4 8) (9 \"xfn_0\") (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rt_caller\")))\n"
                         "(\"xfn_0\" 0 0 nil ((0 \"xfn_0\") (4 0 0) (21)) nil)"))
-           (g6 (zc-run-synth-lv ivf dir "r6-m1-unbound-alloca-no-fallback" m1-air m1-mir "rt_caller:0x" t t "" "B"))
+           (g6 (zc-run-synth-lv ivf dir "r6-m1-unbound-alloca-no-fallback" m1-air m1-mir "rt_caller:0" t t "" "B"))
            ;; R7 (Codex-B R6): H1 require validated AIR binding when AIR is present; H2 discard AArch64 x16/x17 bound sources;
            ;; M1 allow register-only mixed FP+GPR signatures with secret index >= nreg (e.g. f64 + 6*i64, secret #6 in r9).
            (r7-h1-air (cat "(func helper ((x i64)) -> (i64) (attrs (effects read)) (block entry ((x i64)) (ret (i 0))))\n"
@@ -2040,8 +2040,8 @@
            (m1-mix-air "(func xfn_mix7 ((f f64) (a i64) (b i64) (c i64) (d i64) (e i64) (g i64)) -> (i64) (attrs (effects read)) (block entry ((f f64) (a i64) (b i64) (c i64) (d i64) (e i64) (g i64)) (ret (i 0))))")
            (m1-mix-r9 "(\"xfn_mix7\" 0 16 t ((0 \"xfn_mix7\") (18 5) (1 5 4) (20 0) (12 4 8) (28 9 9) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"xfn_mix7\")))")
            (m1-mix-rdi "(\"xfn_mix7\" 0 16 t ((0 \"xfn_mix7\") (18 5) (1 5 4) (20 0) (12 4 8) (28 7 7) (5 \"e\" 1) (4 0 1) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"xfn_mix7\")))")
-           (g9a (zc-run-synth-b ivf dir "r7-m1-mixed-f64-six-i64-r9-fail" m1-mix-air m1-mix-r9 "xfn_mix7:6x" nil nil "secret branch"))
-           (g9b (zc-run-synth-b ivf dir "r7-m1-mixed-f64-six-i64-rdi-ok" m1-mix-air m1-mix-rdi "xfn_mix7:6x" nil t "")))
+           (g9a (zc-run-synth-b ivf dir "r7-m1-mixed-f64-six-i64-r9-fail" m1-mix-air m1-mix-r9 "xfn_mix7:6" nil nil "secret branch"))
+           (g9b (zc-run-synth-b ivf dir "r7-m1-mixed-f64-six-i64-rdi-ok" m1-mix-air m1-mix-rdi "xfn_mix7:6" nil t "")))
       (sum-groups (list g1a g1b g2a g2b g3a g3b g4a g4b g4c g4d g5a g5b g6 g7 g8 g9a g9b) nil 0)))
 
   ;; Review-1 hardening fixtures (Part C): `rt_ffi_zc_*` side effects (`fld` kill + secret buffer laundering + `open`
@@ -2141,7 +2141,7 @@
            (g5 (zc-run-synth-lv ivf dir "l2-ctx-manual-secret-store-fail"
                  "(func xfn_adv ((ctx val (fix)) (k val (fix)) (kl val (fix)) (ip val (fix)) (il val (fix)) (op val (fix)) (oc val (fix)) (sec i64)) -> (val) (attrs (effects read write)) (block entry ((ctx val (fix)) (k val (fix)) (kl val (fix)) (ip val (fix)) (il val (fix)) (op val (fix)) (oc val (fix)) (sec i64)) (= (r0 val) (call.rt (sym rt_ffi_zc_aes128_ecb_ctx_init) ctx k kl)) (= (cp ptr) (l.addr ctx)) (l.store (type i64) cp (i 0) sec) (= (r1 val) (call.rt (sym rt_ffi_zc_aes128_ecb_ctx_encrypt_block) ctx ip il op oc)) (ret r1)))"
                  "(\"xfn_adv\" 0 64 t ((0 \"xfn_adv\") (18 5) (1 5 4) (20 0) (12 4 56) (3 5 -16 7) (3 5 -24 1) (3 5 -32 8) (3 5 -40 9) (70 10 512) (3 5 -48 10) (70 11 520) (3 5 -56 11) (9 \"rt_ffi_zc_aes128_ecb_ctx_init\") (2 7 5 -16) (2 10 5 -56) (3 7 0 10) (2 6 5 -24) (2 2 5 -32) (2 1 5 -40) (2 8 5 -48) (9 \"rt_ffi_zc_aes128_ecb_ctx_encrypt_block\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"xfn_adv\")))"
-                 "xfn_adv:0P@256,1p,3p,5p=6,7x" nil nil "secret context header argument #0" "AB")))
+                 "xfn_adv:0P@256,1p,3p,5p=6,7" nil nil "secret context header argument #0" "AB")))
       (sum-groups (list g1 g2 g3 g4 g5) nil 0)))
 
   ;; Lane-2 3-LLM seal regressions: B-H2 (`unkglb`), B-M1 (ECB mode join), H4 (non-disjoint `tcself` invalidation),

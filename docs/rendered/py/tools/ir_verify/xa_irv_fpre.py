@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 140 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -40,6 +40,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Read signed 8-bit integer at offset `p` in `s`.
@@ -2708,32 +2714,26 @@ def xav_fp_check_item_insts(insts: list[Any], o2i: dict[Any, Any], i: int, n: in
 # local
 def xav_fp_meet_state(a: list[Any], b: list[Any]) -> list[Any]:
     gm = (al_at(a, 0) & al_at(b, 0))
-    rm = xav_fpx_sm_meet(al_at(a, 1), al_at(b, 1), map_keys(al_at(a, 1)), {})
-    sm = xav_fpx_sm_meet(al_at(a, 2), al_at(b, 2), map_keys(al_at(a, 2)), {})
+    rm = xav_fpx_sm_meet(al_at(a, 1), al_at(b, 1))
+    sm = xav_fpx_sm_meet(al_at(a, 2), al_at(b, 2))
     cc = (al_at(a, 3) if al_equal(al_at(a, 3), al_at(b, 3)) else 0)
     return [gm, rm, sm, cc]
 
 # Remove every 8-byte spill slot `[d, d+8)` in `sm` that overlaps byte range `[wdisp, wdisp + wsz)`.
 # local
-def xav_fp_kill_overlap_slots(sm: dict[Any, Any], ks: list[Any], wdisp: int, wsz: int, acc: dict[Any, Any]) -> dict[Any, Any]:
-    if (ks is None):
-        return acc
+def xav_fp_kill_overlap_slots(sm: dict[Any, Any], wdisp: int, wsz: int) -> dict[Any, Any]:
+    if al_num_eq(al_len(sm), 0):
+        return sm
     else:
-        d = head(ks)
-        return xav_fp_kill_overlap_slots(sm, tail(ks), wdisp, wsz, (
-            acc
-            if ((d < al_wrap((wdisp + wsz))) and (al_wrap((d + 8)) > wdisp))
-            else map_put(acc, d, sm.get(d))
-        ))
+        return al_map_fold((lambda acc, d, _v: (map_del(acc, d) if ((d < al_wrap((wdisp + wsz))) and (al_wrap((d + 8)) > wdisp)) else acc)), sm, sm)
 
 # Retain only strictly caller-frame 8-byte `rbp`-negative spill slots (`disp <= -8`) from `sm`.
 # local
-def xav_fp_keep_neg_slots(sm: dict[Any, Any], ks: list[Any], acc: dict[Any, Any]) -> dict[Any, Any]:
-    if (ks is None):
-        return acc
+def xav_fp_keep_neg_slots(sm: dict[Any, Any]) -> dict[Any, Any]:
+    if al_num_eq(al_len(sm), 0):
+        return sm
     else:
-        d = head(ks)
-        return xav_fp_keep_neg_slots(sm, tail(ks), (map_put(acc, d, sm.get(d)) if (d <= -8) else acc))
+        return al_map_fold((lambda acc, d, v: (map_put(acc, d, v) if (d <= -8) else acc)), {}, sm)
 
 # Build `start-va -> t` map for every verified/pinned/re-encoded item in `iv`.
 # local
@@ -2775,7 +2775,7 @@ def xav_fp_step_state(st: list[Any], ins: list[Any], g_fma: int, g_f16: int, g_s
             disp = nth(1, rop)
             src = nth(2, rop)
             v = rm.get(src)
-            sm1 = xav_fp_kill_overlap_slots(sm, map_keys(sm), disp, 8, {})
+            sm1 = xav_fp_kill_overlap_slots(sm, disp, 8)
             return [gm, rm, (sm1 if (v is None) else map_put(sm1, disp, v)), cc]
         elif al_eq(tag, sym("reload")):
             dst = nth(1, rop)
@@ -2802,7 +2802,7 @@ def xav_fp_step_state(st: list[Any], ins: list[Any], g_fma: int, g_f16: int, g_s
             sm1 = ({} if (al_num_eq(r, 5) or al_num_eq(r, 4)) else sm)
             return [gm, map_del(rm, r), sm1, cc]
         elif al_eq(tag, sym("kill-slot")):
-            sm1 = xav_fp_kill_overlap_slots(sm, map_keys(sm), nth(1, rop), nth(2, rop), {})
+            sm1 = xav_fp_kill_overlap_slots(sm, nth(1, rop), nth(2, rop))
             return [gm, rm, sm1, (cc if al_truthy(nth(3, rop)) else 0)]
         elif al_eq(tag, sym("pop-r")):
             return [gm, map_del(rm, nth(1, rop)), {}, cc]
@@ -2814,7 +2814,7 @@ def xav_fp_step_state(st: list[Any], ins: list[Any], g_fma: int, g_f16: int, g_s
             return [gm, rm, sm, 0]
         elif al_eq(tag, sym("direct-call")):
             if (nth(1, rop) in call_ok_m):
-                return [gm, {}, xav_fp_keep_neg_slots(sm, map_keys(sm), {}), 0]
+                return [gm, {}, xav_fp_keep_neg_slots(sm), 0]
             else:
                 return [gm, {}, {}, 0]
         else:
@@ -3314,18 +3314,6 @@ def xav_fp_imms_have_code_p(imms: list[Any], vbase: int, text_end: int) -> bool:
     else:
         return xav_fp_imms_have_code_p(tail(imms), vbase, text_end)
 
-# Merge (union) code-pointer register set `m1` into `m0`, returning `(changed . union-map)`.
-# local
-def xav_fp_cptr_union(ks: list[Any], m0: dict[Any, Any], changed: bool) -> tuple[bool, dict[Any, Any]]:
-    if (ks is None):
-        return cons(changed, m0)
-    else:
-        k = head(ks)
-        if (k in m0):
-            return xav_fp_cptr_union(tail(ks), m0, changed)
-        else:
-            return xav_fp_cptr_union(tail(ks), map_put(m0, k, True), True)
-
 # Propagate code-pointer register set `cm` to successor instruction index `dst`.
 # local
 def xav_fp_cptr_prop(dst: int, cm: dict[Any, Any], csts: list[Any], wl: list[Any]) -> tuple[list[Any], list[Any]]:
@@ -3336,7 +3324,7 @@ def xav_fp_cptr_prop(dst: int, cm: dict[Any, Any], csts: list[Any], wl: list[Any
         if (cur is None):
             return cons(vec_set(csts, dst, cm), cons(dst, wl))
         else:
-            u = xav_fp_cptr_union(map_keys(cm), cur, None)
+            u = al_map_fold((lambda st, k, _v: (st if (k in tail(st)) else cons(True, map_put(tail(st), k, True)))), cons(None, cur), cm)
             if al_truthy(head(u)):
                 return cons(vec_set(csts, dst, tail(u)), cons(dst, wl))
             else:
@@ -3379,12 +3367,11 @@ def xav_fp_rt_icall_ok_p(nm: str) -> bool:
 
 # Keep only negative memory/stack-slot taint keys (`< 0`) from `cm` across `kill-all`.
 # local
-def xav_fp_cptr_keep_mem(ks: list[Any], cm: dict[Any, Any], acc: dict[Any, Any]) -> dict[Any, Any]:
-    if (ks is None):
-        return acc
+def xav_fp_cptr_keep_mem(cm: dict[Any, Any]) -> dict[Any, Any]:
+    if al_num_eq(al_len(cm), 0):
+        return cm
     else:
-        k = head(ks)
-        return xav_fp_cptr_keep_mem(tail(ks), cm, (map_put(acc, k, True) if (k < 0) else acc))
+        return al_map_fold((lambda acc, k, _v: (map_put(acc, k, True) if (k < 0) else acc)), {}, cm)
 
 # Step code-pointer register map `cm` across instruction `ins`, returning `(err . next-cm)`.
 # Rejects indirect calls (`ff /2`), forbidden indirect jumps (`ff /4`), stack-laundered code pointers, and arithmetic on any code-pointer register.
@@ -3458,7 +3445,7 @@ def xav_fp_cptr_step(nm: str, kd_item: Any, ins: list[Any], cm: dict[Any, Any], 
     elif (al_eq(tag, sym("xchg")) and (al_len(cm) > 0)):
         return cons((nm + "@" + str(pc) + ": code-pointer laundered via xchg"), cm)
     elif (al_eq(tag, sym("kill-all")) or al_eq(tag, sym("direct-call"))):
-        return cons("", xav_fp_cptr_keep_mem(map_keys(cm), cm, {}))
+        return cons("", xav_fp_cptr_keep_mem(cm))
     else:
         return cons("", cm)
 

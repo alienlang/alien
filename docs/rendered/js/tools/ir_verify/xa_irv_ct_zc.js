@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 191 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -48,6 +48,13 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -185,13 +192,28 @@ function xctSpanOvrOkP(idxs, ovr) {
   ));
 }
 
+/** Build O(1) lookup set of secret parameter indices from `idxs`. */
+// local
+/** @param {readonly unknown[]} idxs @returns {XctAmap} */
+function xctIdxSet(idxs) {
+  return xavListFold(
+    ((m, j) => {
+      return mapPut(m, j, true);
+    }),
+    new Map(),
+    idxs
+  );
+}
+
 /**
  * Validate every explicit `('span kind cap)` and `('fspan kind sz)` declaration against parameter `kinds`, `idxs`, and `ovr`.
  * Returns an explicit spec error string on any out-of-range, duplicate, secret, or non-boxed/non-fixnum binding, or nil.
  */
 /** @param {string} name @param {XaiStrList} kinds @param {readonly unknown[]} idxs @param {XctAmap} ovr @returns {(string | null)} */
 function xctSpanBindErr(name, kinds, idxs, ovr) {
-  const n = xavListLen(kinds);
+  const kv = (pairp(kinds) ? vec(...kinds) : []);
+  const n = al_len(kv);
+  const iset = xctIdxSet(idxs);
   return head(xavListFold(
     ((st, i) => {
       if ((!(head(st) === null))) {
@@ -200,7 +222,7 @@ function xctSpanBindErr(name, kinds, idxs, ovr) {
         const oi = (ovr.get(i) ?? null);
         if ((pairp(oi) && al_eq(head(oi), sym("fspan")))) {
           const sz = nth(2n, oi);
-          const ki = (((i >= 0n) && (i < n)) ? nth(i, kinds) : "");
+          const ki = (((i >= 0n) && (i < n)) ? al_at(kv, i) : "");
           const err = (((i < 0n) || (i >= n)) ? (name + ": invalid borrowed-span pointer index " + al_str(i) + " out of range (arity " + al_str(n) + ")") : (((!al_truthy(fixnump(sz))) || (sz <= 0n) || (sz > 1073741824n)) ? (name + ": invalid fixed context capacity " + al_str(sz) + " on parameter " + al_str(i)) : ((!(al_equal(ki, "fix") || al_equal(ki, "val"))) ? (name + ": invalid borrowed-span pointer parameter " + al_str(i) + " (expected boxed fix/val, got " + ki + ")") : null)));
           if ((err === null)) {
             return st;
@@ -209,15 +231,9 @@ function xctSpanBindErr(name, kinds, idxs, ovr) {
           }
         } else if ((pairp(oi) && al_eq(head(oi), sym("span")))) {
           const cap = nth(2n, oi);
-          const ki = (((i >= 0n) && (i < n)) ? nth(i, kinds) : "");
-          const kc = (((cap >= 0n) && (cap < n)) ? nth(cap, kinds) : "");
-          const err = (((i < 0n) || (i >= n)) ? (name + ": invalid borrowed-span pointer index " + al_str(i) + " out of range (arity " + al_str(n) + ")") : (((cap < 0n) || (cap >= n)) ? (name + ": invalid borrowed-span capacity index " + al_str(cap) + " out of range (arity " + al_str(n) + ")") : ((cap === i) ? (name + ": invalid borrowed-span self-capacity on parameter " + al_str(i)) : (tail(st).has(cap) ? (name + ": duplicate borrowed-span capacity parameter " + al_str(cap)) : ((ovr.has(cap) ||
-            al_truthy(xavListAnyP(
-              ((j) => {
-                return al_bool((j === cap));
-              }),
-              idxs
-            ))) ? (name + ": invalid borrowed-span capacity parameter " + al_str(cap) + " is secret or overridden") : ((!(al_equal(ki, "fix") || al_equal(ki, "val"))) ? (name + ": invalid borrowed-span pointer parameter " + al_str(i) + " (expected boxed fix/val, got " + ki + ")") : ((!(al_equal(kc, "fix"))) ? (name + ": invalid borrowed-span capacity parameter " + al_str(cap) + " (expected boxed fixnum, got " + kc + ")") : null)))))));
+          const ki = (((i >= 0n) && (i < n)) ? al_at(kv, i) : "");
+          const kc = (((cap >= 0n) && (cap < n)) ? al_at(kv, cap) : "");
+          const err = (((i < 0n) || (i >= n)) ? (name + ": invalid borrowed-span pointer index " + al_str(i) + " out of range (arity " + al_str(n) + ")") : (((cap < 0n) || (cap >= n)) ? (name + ": invalid borrowed-span capacity index " + al_str(cap) + " out of range (arity " + al_str(n) + ")") : ((cap === i) ? (name + ": invalid borrowed-span self-capacity on parameter " + al_str(i)) : (tail(st).has(cap) ? (name + ": duplicate borrowed-span capacity parameter " + al_str(cap)) : ((ovr.has(cap) || iset.has(cap)) ? (name + ": invalid borrowed-span capacity parameter " + al_str(cap) + " is secret or overridden") : ((!(al_equal(ki, "fix") || al_equal(ki, "val"))) ? (name + ": invalid borrowed-span pointer parameter " + al_str(i) + " (expected boxed fix/val, got " + ki + ")") : ((!(al_equal(kc, "fix"))) ? (name + ": invalid borrowed-span capacity parameter " + al_str(cap) + " (expected boxed fixnum, got " + kc + ")") : null)))))));
           if ((err === null)) {
             return cons(null, mapPut(tail(st), cap, true));
           } else {
@@ -326,70 +342,534 @@ function xctHconstStrP(x, cls) {
 
 /** Build `(vec ptr-ok cap->pid fspan-ok)` maps from explicit `('span kind cap)` and `('fspan kind sz)` preconditions. */
 // local
-/** @param {XaiStrList} kinds @param {readonly unknown[]} idxs @param {XctAmap} ovr */
-function xctSpanBindMaps(kinds, idxs, ovr) {
-  const n = xavListLen(kinds);
-  return xavListFold(
-    ((st, i) => {
-      const oi = (ovr.get(i) ?? null);
-      if ((pairp(oi) && al_eq(head(oi), sym("span")))) {
-        const cap = nth(2n, oi);
-        const ki = (((i >= 0n) && (i < n)) ? nth(i, kinds) : "");
-        const kc = (((cap >= 0n) && (cap < n)) ? nth(cap, kinds) : "");
-        const ok = (
-          (al_equal(ki, "fix") || al_equal(ki, "val")) &&
-          (
-            al_equal(kc, "fix") &&
-            (
-              al_bool((!ovr.has(cap))) &&
-              al_bool((!(al_truthy(xavListAnyP(
-                ((j) => {
-                  return al_bool((j === cap));
-                }),
-                idxs
-              )))))
-            )
-          )
-        );
-        if (al_truthy(ok)) {
-          return [mapPut(al_at(st, 0n), i, true), mapPut(al_at(st, 1n), cap, ("arg" + al_str(i))), al_at(st, 2n)];
-        } else {
-          return st;
-        }
-      } else if ((pairp(oi) && al_eq(head(oi), sym("fspan")))) {
-        const sz = nth(2n, oi);
-        const ki = (((i >= 0n) && (i < n)) ? nth(i, kinds) : "");
-        if (((al_equal(ki, "fix") || al_equal(ki, "val")) &&
-          al_truthy(fixnump(sz)) &&
-          (sz > 0n) &&
-          (sz <= 1073741824n))) {
-          return [al_at(st, 0n), al_at(st, 1n), mapPut(al_at(st, 2n), i, sz)];
-        } else {
-          return st;
-        }
+/** @param {XaiStrList} kinds @param {XctAmap} iset @param {XctAmap} ovr */
+function xctSpanBindMaps(kinds, iset, ovr) {
+  const kv = (pairp(kinds) ? vec(...kinds) : []);
+  const n = al_len(kv);
+  return al_map_fold(((st, i, oi) => {
+    if ((pairp(oi) && al_eq(head(oi), sym("span")))) {
+      const cap = nth(2n, oi);
+      const ki = (((i >= 0n) && (i < n)) ? al_at(kv, i) : "");
+      const kc = (((cap >= 0n) && (cap < n)) ? al_at(kv, cap) : "");
+      const ok = (
+        (al_equal(ki, "fix") || al_equal(ki, "val")) &&
+        (al_equal(kc, "fix") && (al_bool((!ovr.has(cap))) && al_bool((!iset.has(cap)))))
+      );
+      if (al_truthy(ok)) {
+        return [mapPut(al_at(st, 0n), i, true), mapPut(al_at(st, 1n), cap, ("arg" + al_str(i))), al_at(st, 2n)];
       } else {
         return st;
       }
-    }),
-    [new Map(), new Map(), new Map()],
-    mapKeys(ovr)
+    } else if ((pairp(oi) && al_eq(head(oi), sym("fspan")))) {
+      const sz = nth(2n, oi);
+      const ki = (((i >= 0n) && (i < n)) ? al_at(kv, i) : "");
+      if (((al_equal(ki, "fix") || al_equal(ki, "val")) &&
+        al_truthy(fixnump(sz)) &&
+        (sz > 0n) &&
+        (sz <= 1073741824n))) {
+        return [al_at(st, 0n), al_at(st, 1n), mapPut(al_at(st, 2n), i, sz)];
+      } else {
+        return st;
+      }
+    } else {
+      return st;
+    }
+  }), [new Map(), new Map(), new Map()], ovr);
+}
+
+/** Extract concrete AIR parameter fact kind ("fix", or K from `(kind K)`), or "" when absent. */
+// local
+/** @returns {string} */
+function xctParamFactKind(fs) {
+  if ((!pairp(fs))) {
+    return "";
+  } else if (al_truthy(xctFactsHasP(fs, "fix"))) {
+    return "fix";
+  } else {
+    return xavListFold(
+      ((acc, f) => {
+        if (((al_len(acc) === 0n) && pairp(f) && al_equal(xavAirId(head(f)), "kind") && pairp(tail(f)))) {
+          const k = xavAirId(nth(1n, f));
+          if (stringp(k)) {
+            return k;
+          } else {
+            return "";
+          }
+        } else {
+          return acc;
+        }
+      }),
+      "",
+      fs
+    );
+  }
+}
+
+/** Extract integer immediate `K` from AIR operand `(i K)`, or -1 when absent. */
+// local
+/** @returns {bigint} */
+function xctImmIVal(op) {
+  if ((pairp(op) &&
+    al_equal(xavAirId(head(op)), "i") &&
+    pairp(tail(op)) &&
+    al_truthy(fixnump(nth(1n, op))))) {
+    return nth(1n, op);
+  } else {
+    return -1n;
+  }
+}
+
+/** Extract `(var-name . imm-K)` from binary `(op a (i K))` or `(op (i K) a)` operand list, or nil. */
+// local
+function xctBinVarImm(args) {
+  if ((!(pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null)))) {
+    return null;
+  } else {
+    const a = nth(0n, args);
+    const b = nth(1n, args);
+    if ((symbolp(a) && (xctImmIVal(b) >= 0n))) {
+      return cons(al_str(a), xctImmIVal(b));
+    } else if ((symbolp(b) && (xctImmIVal(a) >= 0n))) {
+      return cons(al_str(b), xctImmIVal(a));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Match an entry-dominator tag/header trap condition `cond-nm` against SSA `defs` and param aliases `pals`:
+ * returns `(list param-name tag-or--1 hdr-or--1)` or nil.
+ */
+// local
+/** @param {string} condNm @param {string} wantOp @param {XctAmap} defs @param {XctAmap} pals */
+function xctMatchGuardCond(condNm, wantOp, defs, pals) {
+  const ci = (defs.get(condNm) ?? null);
+  if ((!(pairp(ci) && al_equal(nth(1n, ci), wantOp)))) {
+    return null;
+  } else {
+    const vi = xctBinVarImm(nth(2n, ci));
+    if ((vi === null)) {
+      return null;
+    } else {
+      const ai = (defs.get(head(vi)) ?? null);
+      const k = tail(vi);
+      if ((!(pairp(ai) && al_equal(nth(1n, ai), "l.and")))) {
+        return null;
+      } else {
+        const mi = xctBinVarImm(nth(2n, ai));
+        if ((mi === null)) {
+          return null;
+        } else if (((tail(mi) === 7n) && (k >= 0n) && (k <= 7n))) {
+          const bi = (defs.get(head(mi)) ?? null);
+          if ((pairp(bi) &&
+            al_equal(nth(1n, bi), "l.val.bits") &&
+            pairp(nth(2n, bi)) &&
+            symbolp(head(nth(2n, bi))))) {
+            const pn = (pals.get(al_str(head(nth(2n, bi)))) ?? null);
+            if (stringp(pn)) {
+              return [pn, k, -1n];
+            } else {
+              return null;
+            }
+          } else {
+            return null;
+          }
+        } else if (((tail(mi) === 248n) && (k >= 0n) && (k <= 255n))) {
+          const li = (defs.get(head(mi)) ?? null);
+          if ((pairp(li) &&
+            al_equal(nth(1n, li), "l.load") &&
+            (xavListLen(nth(2n, li)) >= 3n) &&
+            symbolp(nth(1n, nth(2n, li))) &&
+            al_equal(nth(2n, nth(2n, li)), [sym("i"), -5n]))) {
+            const pn = (pals.get(al_str(nth(1n, nth(2n, li)))) ?? null);
+            if (stringp(pn)) {
+              return [pn, 5n, k];
+            } else {
+              return null;
+            }
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** True when block `bname` in `bmap` terminates unconditionally in `(trap ...)` or `(unreachable)` (noreturn error block). */
+// local
+/** @param {XaiCfgMap} bmap @param {string} bname @returns {boolean} */
+function xctGuardTrapBlkP(bmap, bname) {
+  const b = (bmap.get(bname) ?? null);
+  return (
+    al_bool((!(b === null))) &&
+    (
+      pairp(al_at(b, 3n)) &&
+      (al_equal(nth(1n, al_at(b, 3n)), "trap") || al_equal(nth(1n, al_at(b, 3n)), "unreachable"))
+    )
   );
+}
+
+/** Block target name of a `br`/`jump` arm operand (`blk` or `(blk args...)`). */
+// local
+/** @returns {string} */
+function xctGuardArmName(x) {
+  const s = xavAirId((pairp(x) ? head(x) : x));
+  if (stringp(s)) {
+    return s;
+  } else {
+    return "";
+  }
+}
+
+/** Block argument list carried by a `br`/`jump` arm operand (`(blk args...)` -> `args`, bare `blk` -> `nil`). */
+// local
+/** @returns {readonly unknown[]} */
+function xctGuardArmArgs(x) {
+  if (pairp(x)) {
+    return tail(x);
+  } else {
+    return null;
+  }
+}
+
+/** Bind parallel target block arguments `jargs` onto block `tnm` parameters in `pals` (clearing overwritten non-aliases). */
+// local
+/** @param {XaiCfgMap} bmap @param {string} tnm @param {readonly unknown[]} jargs @param {XctAmap} pals @returns {XctAmap} */
+function xctGuardEdgePals(bmap, tnm, jargs, pals) {
+  const tb = (bmap.get(tnm) ?? null);
+  if (((!(tb === null)) && (xavListLen(al_at(tb, 1n)) === xavListLen(jargs)))) {
+    return xctGuardBindJargs(al_at(tb, 1n), jargs, pals, pals);
+  } else {
+    return pals;
+  }
+}
+
+/** Walk straight-line entry-dominator trap guards in parsed AIR-L function `pf` (O(|blocks|) bounded by `vis`, no arbitrary cap). */
+// local
+/** @param {XaiCfgMap} bmap @param {string} bnm @param {XctAmap} defs @param {XctAmap} pals @param {XctAmap} vis @param {XctAmap} eg @returns {XctAmap} */
+function xctEntryGuardsWalk(bmap, bnm, defs, pals, vis, eg) {
+  const b = (vis.has(bnm) ? null : (bmap.get(bnm) ?? null));
+  if ((b === null)) {
+    return eg;
+  } else {
+    const vis1 = mapPut(vis, bnm, true);
+    const dp = xavListFold(
+      ((st, ins) => {
+        const ds = nth(0n, ins);
+        const op = nth(1n, ins);
+        const as = nth(2n, ins);
+        const dn = ((pairp(ds) && pairp(head(ds))) ? head(head(ds)) : null);
+        const d1 = (stringp(dn) ? mapPut(head(st), dn, ins) : head(st));
+        const p1 = (
+          (stringp(dn) &&
+            pairp(as) &&
+            symbolp(head(as)) &&
+            (al_equal(op, "h.refine") ||
+              al_equal(op, "l.copy") ||
+              al_equal(op, "h.copy") ||
+              al_equal(op, "l.mov")))
+            ? (() => {
+              const pn = (tail(st).get(al_str(head(as))) ?? null);
+              if (stringp(pn)) {
+                return mapPut(tail(st), dn, pn);
+              } else {
+                return tail(st);
+              }
+            })()
+            : tail(st)
+        );
+        return cons(d1, p1);
+      }),
+      cons(defs, pals),
+      al_at(b, 2n)
+    );
+    const d1 = head(dp);
+    const p1 = tail(dp);
+    const tm = al_at(b, 3n);
+    const top = nth(1n, tm);
+    const tas = nth(2n, tm);
+    if ((al_equal(top, "jump") && pairp(tas))) {
+      const tnm = xctGuardArmName(head(tas));
+      const jargs = (pairp(head(tas)) ? tail(head(tas)) : tail(tas));
+      return xctEntryGuardsWalk(bmap, tnm, d1, xctGuardEdgePals(bmap, tnm, jargs, p1), vis1, eg);
+    } else if ((al_equal(top, "br") && (xavListLen(tas) >= 3n) && symbolp(nth(0n, tas)))) {
+      const cn = al_str(nth(0n, tas));
+      const tArm = nth(1n, tas);
+      const fArm = nth(2n, tas);
+      const tNm = xctGuardArmName(tArm);
+      const fNm = xctGuardArmName(fArm);
+      const tTr = xctGuardTrapBlkP(bmap, tNm);
+      const fTr = xctGuardTrapBlkP(bmap, fNm);
+      if ((al_truthy(fTr) && (!al_truthy(tTr)))) {
+        const g = xctMatchGuardCond(cn, "l.eq", d1, p1);
+        return xctEntryGuardsWalk(bmap, tNm, d1, xctGuardEdgePals(bmap, tNm, xctGuardArmArgs(tArm), p1), vis1, xctGuardRec(eg, g));
+      } else if ((al_truthy(tTr) && (!al_truthy(fTr)))) {
+        const g = xctMatchGuardCond(cn, "l.ne", d1, p1);
+        return xctEntryGuardsWalk(bmap, fNm, d1, xctGuardEdgePals(bmap, fNm, xctGuardArmArgs(fArm), p1), vis1, xctGuardRec(eg, g));
+      } else {
+        return eg;
+      }
+    } else {
+      return eg;
+    }
+  }
+}
+
+/** Parallel bind of edge arguments `jargs` onto target block parameter aliases in `acc`, reading original aliases from `p0`. */
+/** @param {readonly unknown[]} bps @param {readonly unknown[]} jargs @param {XctAmap} p0 @param {XctAmap} acc @returns {XctAmap} */
+function xctGuardBindJargs(bps, jargs, p0, acc) {
+  if (((bps === null) || (jargs === null))) {
+    return acc;
+  } else {
+    const bp = head(bps);
+    const a = head(jargs);
+    const anm = (symbolp(a) ? al_str(a) : null);
+    return xctGuardBindJargs(tail(bps), tail(jargs), p0, ((stringp(anm) && p0.has(anm)) ? mapPut(acc, bp, (p0.get(anm) ?? null)) : mapDel(acc, bp)));
+  }
+}
+
+/** Record matched guard `(param-name tag hdr)` into `eg` map `param-name -> (tag . hdr)`. */
+// local
+/** @param {XctAmap} eg @returns {XctAmap} */
+function xctGuardRec(eg, g) {
+  if ((g === null)) {
+    return eg;
+  } else {
+    const pn = nth(0n, g);
+    const tg = nth(1n, g);
+    const hd = nth(2n, g);
+    const old = al_map_get_or(eg, pn, cons(-1n, -1n));
+    return mapPut(eg, pn, cons(((tg >= 0n) ? tg : head(old)), ((hd >= 0n) ? hd : tail(old))));
+  }
+}
+
+/** Extract parameter identifier from either a typed formal `(name ty ...)` or bare symbol `name`. */
+// local
+/** @returns {(string | null)} */
+function xctFormalName(fp) {
+  const nm = (pairp(fp) ? xavAirId(head(fp)) : xavAirId(fp));
+  if (stringp(nm)) {
+    return nm;
+  } else {
+    return null;
+  }
+}
+
+/** Pass 1 of entry parameter seeding: map every function formal `fn-p[i] -> fn-p[i]` (handling bare-symbol formals). */
+// local
+/** @param {readonly unknown[]} fps @param {XctAmap} acc @returns {XctAmap} */
+function xctGuardSeedFps(fps, acc) {
+  if ((fps === null)) {
+    return acc;
+  } else {
+    const fnm = xctFormalName(head(fps));
+    return xctGuardSeedFps(tail(fps), (stringp(fnm) ? mapPut(acc, fnm, fnm) : acc));
+  }
+}
+
+/** Pass 2 of entry parameter seeding: overlay positional entry-block aliases `blk-p[i] -> fn-p[i]` without swapped-name clobber. */
+// local
+/** @param {readonly unknown[]} fps @param {readonly unknown[]} eps @param {XctAmap} acc @returns {XctAmap} */
+function xctGuardSeedEps(fps, eps, acc) {
+  if (((fps === null) || (eps === null))) {
+    return acc;
+  } else {
+    const fnm = xctFormalName(head(fps));
+    const ep = head(eps);
+    const enm = (stringp(ep) ? ep : xctFormalName(ep));
+    return xctGuardSeedEps(tail(fps), tail(eps), ((stringp(fnm) && stringp(enm)) ? mapPut(acc, enm, fnm) : acc));
+  }
+}
+
+/** Collect straight-line entry-dominator type guards (`param-name -> (tag . hdr)`) of AIR-L function form `f`. */
+/** @returns {XctAmap} */
+function xctEntryGuards(f) {
+  const pf = xctParseFunc(f);
+  if ((stringp(pf) || (al_at(pf, 2n) === null))) {
+    return new Map();
+  } else {
+    const eb = head(al_at(pf, 2n));
+    const fps = nth(2n, f);
+    const pals = xctGuardSeedEps(fps, al_at(eb, 1n), xctGuardSeedFps(fps, new Map()));
+    return xctEntryGuardsWalk(al_at(pf, 3n), al_at(eb, 0n), new Map(), pals, new Map(), new Map());
+  }
+}
+
+/** Human-readable label of an override spec entry `oi`. */
+// local
+/** @returns {string} */
+function xctSpecLabel(oi) {
+  if (al_equal(oi, "str")) {
+    return "s (str)";
+  } else if (al_equal(oi, "i64vec")) {
+    return "v (i64-vec)";
+  } else if (al_equal(oi, "i64fix")) {
+    return "n (i64-vec fixnum)";
+  } else if (al_equal(oi, "fix")) {
+    return "x (fixnum)";
+  } else if (al_equal(oi, "rawbuf-s")) {
+    return "p (rawbuf)";
+  } else if (al_equal(oi, "rawbuf-p")) {
+    return "P (rawbuf)";
+  } else if ((pairp(oi) && al_eq(head(oi), sym("span")))) {
+    return ((al_equal(nth(1n, oi), "rawbuf-s") ? "p=" : "P=") + al_str(nth(2n, oi)));
+  } else if ((pairp(oi) && al_eq(head(oi), sym("fspan")))) {
+    return ((al_equal(nth(1n, oi), "rawbuf-s") ? "p@" : "P@") + al_str(nth(2n, oi)));
+  } else if ((pairp(oi) && al_eq(head(oi), sym("c")))) {
+    return "c[...] (C struct)";
+  } else if ((pairp(oi) && al_eq(head(oi), true))) {
+    return "r[...] (raw struct)";
+  } else if (pairp(oi)) {
+    return "[...] (boxed struct)";
+  } else {
+    return al_str(oi);
+  }
+}
+
+/** Validate one override entry `oi` on parameter `#i` (`pnm`, AIR type `pty`, fact `fkind`, entry guard `(gtag . ghdr)`). */
+// local
+/** @param {string} name @param {bigint} i @param {string} pnm @param {string} pty @param {string} fkind @param {bigint} gtag @param {bigint} ghdr @returns {(string | null)} */
+function xctSpecOneErr(name, i, pnm, pty, fkind, gtag, ghdr, oi) {
+  const pfx = (name + ": incompatible --ct-check spec '" + xctSpecLabel(oi) + "' on parameter #" + al_str(i) + " (" + pnm + "): ");
+  const rawPtrP = (al_equal(pty, "ptr") || al_equal(pty, "i64"));
+  const valP = al_equal(pty, "val");
+  const tvecFactP = (al_equal(fkind, "i64-vec") || (al_equal(fkind, "i32-vec") || al_equal(fkind, "u8-vec")));
+  const tvecHdrP = (al_bool((ghdr === 136n)) || (al_bool((ghdr === 184n)) || al_bool((ghdr === 248n))));
+  if (al_equal(oi, "str")) {
+    if ((!al_truthy(valP))) {
+      return (pfx + "unboxed " + pty + " parameter cannot hold a tagged string");
+    } else if (((al_len(fkind) > 0n) && (!(al_equal(fkind, "string"))))) {
+      return (pfx + "AIR parameter fact is " + fkind + ", not string");
+    } else if (((gtag >= 0n) && (!(gtag === 2n)))) {
+      return (pfx + "entry guard requires tag " + al_str(gtag) + ", not string (tag 2)");
+    } else {
+      return null;
+    }
+  } else if ((al_equal(oi, "i64vec") || al_equal(oi, "i64fix"))) {
+    if ((!al_truthy(valP))) {
+      return (pfx + "unboxed " + pty + " parameter cannot hold a tagged typed vector");
+    } else if (((al_len(fkind) > 0n) && (!al_truthy(tvecFactP)))) {
+      return (pfx + "AIR parameter fact is " + fkind + ", not i64-vec/i32-vec/u8-vec");
+    } else if (((gtag >= 0n) && (!(gtag === 5n)))) {
+      return (pfx + "entry guard requires tag " + al_str(gtag) + ", not typed vector (tag 5)");
+    } else if (((ghdr >= 0n) && (!al_truthy(tvecHdrP)))) {
+      return (pfx + "entry guard requires header " + al_str(ghdr) + ", not i64-vec/i32-vec/u8-vec");
+    } else {
+      return null;
+    }
+  } else if (al_equal(oi, "fix")) {
+    if ((!al_truthy(valP))) {
+      return (pfx + "unboxed " + pty + " parameter cannot use tagged fixnum suffix x (omit suffix for raw scalar)");
+    } else if (((al_len(fkind) > 0n) && (!(al_equal(fkind, "fix"))))) {
+      return (pfx + "AIR parameter fact is " + fkind + ", not fix");
+    } else if (((gtag >= 0n) && (!(gtag === 0n)))) {
+      return (pfx + "entry guard requires tag " + al_str(gtag) + ", not fixnum (tag 0)");
+    } else {
+      return null;
+    }
+  } else if ((al_equal(oi, "rawbuf-s") ||
+    al_equal(oi, "rawbuf-p") ||
+    (pairp(oi) &&
+      (al_eq(head(oi), sym("c")) || al_eq(head(oi), sym("span")) || al_eq(head(oi), sym("fspan")))))) {
+    if (((!al_truthy(valP)) && (!al_truthy(rawPtrP)))) {
+      return (pfx + "unboxed " + pty + " parameter cannot hold a raw buffer/C-struct pointer");
+    } else if ((al_truthy(valP) && (al_len(fkind) > 0n) && (!(al_equal(fkind, "fix"))))) {
+      return (pfx + "AIR parameter fact is " + fkind + ", not fix");
+    } else if ((al_truthy(valP) && (gtag >= 0n) && (!(gtag === 0n)))) {
+      return (pfx + "entry guard requires tag " + al_str(gtag) + ", not fixnum (tag 0)");
+    } else {
+      return null;
+    }
+  } else if ((pairp(oi) && al_eq(head(oi), true))) {
+    if ((!al_truthy(valP))) {
+      return (pfx + "unboxed " + pty + " parameter cannot hold a raw Alien struct");
+    } else if (((al_len(fkind) > 0n) && (!(al_equal(fkind, "raw-i64-struct") || al_equal(fkind, "vec"))))) {
+      return (pfx + "AIR parameter fact is " + fkind + ", not raw-i64-struct/vec");
+    } else if (((gtag >= 0n) && (!(gtag === 5n)))) {
+      return (pfx + "entry guard requires tag " + al_str(gtag) + ", not raw struct (tag 5)");
+    } else if (((ghdr >= 0n) && (!(ghdr === 152n)))) {
+      return (pfx + "entry guard requires header " + al_str(ghdr) + ", not raw-i64-struct (152)");
+    } else {
+      return null;
+    }
+  } else if (pairp(oi)) {
+    if ((!al_truthy(valP))) {
+      return (pfx + "unboxed " + pty + " parameter cannot hold a boxed Alien struct");
+    } else if (((al_len(fkind) > 0n) && (!(al_equal(fkind, "vec"))))) {
+      return (pfx + "AIR parameter fact is " + fkind + ", not vec (boxed struct)");
+    } else if (((gtag >= 0n) && (!(gtag === 5n)))) {
+      return (pfx + "entry guard requires tag " + al_str(gtag) + ", not boxed struct (tag 5)");
+    } else if (((ghdr >= 0n) && (!(ghdr === 104n)))) {
+      return (pfx + "entry guard requires header " + al_str(ghdr) + ", not boxed struct (104)");
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Fail-closed validation of all explicit parameter kind overrides `ovr` against AIR-L function form `f`
+ * (checking unboxed AIR parameter types, AIR `(fix)`/`(kind K)` facts, and straight-line entry-dominator trap guards).
+ * Iterates `ovr` in sorted parameter-index order so diagnostics are independent of HAMT hash layout.
+ */
+/** @param {string} name @param {XctAmap} ovr @returns {(string | null)} */
+function xctSpecCompatErr(name, f, ovr) {
+  if (((f === null) || (al_len(ovr) === 0n))) {
+    return null;
+  } else {
+    const ps = nth(2n, f);
+    const pv = (pairp(ps) ? vec(...ps) : []);
+    const n = al_len(pv);
+    const eg = xctEntryGuards(f);
+    return xavListFold(
+      ((err, i) => {
+        if ((!(err === null))) {
+          return err;
+        } else if (((i < 0n) || (i >= n))) {
+          return (name + ": secret parameter index " + al_str(i) + " out of range (arity " + al_str(n) + ")");
+        } else {
+          const p = al_at(pv, i);
+          const pnm0 = xctFormalName(p);
+          const pnm = (stringp(pnm0) ? pnm0 : ("#" + al_str(i)));
+          const pty = ((pairp(p) && pairp(tail(p))) ? xavAirTypeStr(nth(1n, p)) : "val");
+          const fs = ((pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) ? nth(2n, p) : null);
+          const fkind = xctParamFactKind(fs);
+          const g = al_map_get_or(eg, pnm, cons(-1n, -1n));
+          return xctSpecOneErr(name, i, pnm, pty, fkind, head(g), tail(g), (ovr.get(i) ?? null));
+        }
+      }),
+      null,
+      mapKeys(ovr)
+    );
+  }
 }
 
 /**
  * Build entry argument values, stamping `"p:arg<i>"`/`"c:arg<i>"` ONLY for explicit `p=<cap>`/`P=<cap>` preconditions
  * and `"ctx:arg<i>:<sz>"` ONLY for validated boxed `p@<sz>`/`P@<sz>` fixed-capacity context preconditions.
+ * Records `"kspec" t` whenever any explicit kind override is active so trap-only non-returning runs fail closed.
  */
 /** @param {XaiCfgMap} c @param {XaiStrList} kinds @param {bigint} i @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {readonly unknown[]} acc */
 function xctEntryArgsZc(c, kinds, i, idxs, ovr, prevId, acc) {
-  const bm = ((prevId === null) ? xctSpanBindMaps(kinds, idxs, ovr) : prevId);
-  return xctEntryArgsZcLoop(c, kinds, i, idxs, ovr, al_at(bm, 0n), al_at(bm, 1n), al_at(bm, 2n), acc);
+  const iset = xctIdxSet(idxs);
+  const bm = ((prevId === null) ? xctSpanBindMaps(kinds, iset, ovr) : prevId);
+  const c0 = ((al_len(ovr) > 0n) ? mapPut(c, "kspec", true) : c);
+  return xctEntryArgsZcLoop(c0, kinds, i, iset, ovr, al_at(bm, 0n), al_at(bm, 1n), al_at(bm, 2n), acc);
 }
 
-/** Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p, fpok)` borrowed-span bindings. */
+/**
+ * Tail loop of `xct-entry-args-zc` applying validated explicit `(pok, c2p, fpok)` borrowed-span bindings in O(P).
+ * Guards tagged `"fix"` override against unboxed `"raw"` parameters (defense in depth: never stamp `kz=7` on raw scalars).
+ */
 // local
-/** @param {XaiCfgMap} c @param {XaiStrList} kinds @param {bigint} i @param {readonly unknown[]} idxs @param {XctAmap} ovr @param {XctAmap} pok @param {XctAmap} c2p @param {XctAmap} fpok @param {readonly unknown[]} acc */
-function xctEntryArgsZcLoop(c, kinds, i, idxs, ovr, pok, c2p, fpok, acc) {
+/** @param {XaiCfgMap} c @param {XaiStrList} kinds @param {bigint} i @param {XctAmap} iset @param {XctAmap} ovr @param {XctAmap} pok @param {XctAmap} c2p @param {XctAmap} fpok @param {readonly unknown[]} acc */
+function xctEntryArgsZcLoop(c, kinds, i, iset, ovr, pok, c2p, fpok, acc) {
   if ((kinds === null)) {
     return [c, reverse(acc)];
   } else {
@@ -397,66 +877,155 @@ function xctEntryArgsZcLoop(c, kinds, i, idxs, ovr, pok, c2p, fpok, acc) {
     const oi = (ovr.get(i) ?? null);
     const spanP = (pairp(oi) && al_eq(head(oi), sym("span")));
     const fspanP = (pairp(oi) && al_eq(head(oi), sym("fspan")));
-    const k = ((al_truthy(spanP) || al_truthy(fspanP)) ? nth(1n, oi) : ((oi === null) ? ki : oi));
-    const sec = xavListAnyP(
-      ((j) => {
-        return al_bool((j === i));
-      }),
-      idxs
-    );
+    const k = ((al_truthy(spanP) || al_truthy(fspanP)) ? nth(1n, oi) : ((oi === null) ? ki : ((al_equal(oi, "fix") && al_equal(ki, "raw")) ? "raw" : oi)));
+    const sec = al_bool(iset.has(i));
     const [c2, av0] = xctEntryArg(c, k, i, sec);
     const av = ((al_truthy(spanP) && pok.has(i)) ? mapPut(av0, 13n, ("p:arg" + al_str(i))) : ((al_truthy(fspanP) && fpok.has(i)) ? mapPut(av0, 13n, ("ctx:arg" + al_str(i) + ":" + al_str((fpok.get(i) ?? null)))) : (c2p.has(i) ? mapPut(av0, 13n, ("c:" + (c2p.get(i) ?? null))) : av0)));
-    return xctEntryArgsZcLoop(c2, tail(kinds), al_wrap((i + 1n)), idxs, ovr, pok, c2p, fpok, cons(av, acc));
+    return xctEntryArgsZcLoop(c2, tail(kinds), al_wrap((i + 1n)), iset, ovr, pok, c2p, fpok, cons(av, acc));
   }
 }
 
-/** Return the set of functions in call graph `adj` (`fn -> (list callee)`) lying on any directed cycle (`u ->+ u`). */
+/** Pop one SCC rooted at `u` from Tarjan stack `tstk`, clearing `onstk` (`arr[2*n + x]`) in place, then tail-resuming `xct-tarjan-run`. */
 // local
-/** @param {XctAmap} adj @returns {XctAmap} */
-function xctCgRecFns(adj) {
-  return xavListFold(
-    ((acc, u) => {
-      if (al_truthy(xctCgReachesP(adj, u, (adj.get(u) ?? null), new Map()))) {
-        return mapPut(acc, u, true);
-      } else {
-        return acc;
-      }
-    }),
-    new Map(),
-    mapKeys(adj)
-  );
+/** @param {bigint} u @param {bigint} i @param {bigint} n @param {readonly unknown[]} nbrs @param {readonly unknown[]} nmv @param {bigint[]} self @param {readonly unknown[]} rest @param {bigint[]} arr @param {bigint} tmr @param {readonly unknown[]} tstk @param {XctAmap} rec @param {readonly unknown[]} comp @param {bigint} cnt @unique arr: !i64-vec @returns {XctAmap} */
+function xctTarjanPop(u, i, n, nbrs, nmv, self, rest, arr, tmr, tstk, rec, comp, cnt) {
+  const x = head(tstk);
+  const ts1 = tail(tstk);
+  const a1 = i64VecSet(arr, al_wrap((al_wrap((2n * n)) + x)), 0n); // !unique
+  const c1 = cons(x, comp);
+  const n1 = al_wrap((cnt + 1n));
+  if ((x === u)) {
+    const rec1 = (
+      ((n1 > 1n) || (al_at(self, u) === 1n))
+        ? xavListFold(
+          ((m, id) => {
+            return mapPut(m, al_at(nmv, id), true);
+          }),
+          rec,
+          c1
+        )
+        : rec
+    );
+    return xctTarjanRun(i, n, nbrs, nmv, self, rest, a1, tmr, ts1, rec1);
+  } else {
+    return xctTarjanPop(u, i, n, nbrs, nmv, self, rest, a1, tmr, ts1, rec, c1, n1);
+  }
 }
 
-/** True when `want` is reachable from worklist `wl` in call graph `adj` (BFS/DFS with visited map `vis`). */
+/** Iterative Tarjan SCC over explicit DFS stack `cstk` using one affine `!i64-vec` (`[0..n)=disc`, `[n..2n)=low`, `[2n..3n)=onstk`), strict O(F + E). */
 // local
-/** @param {XctAmap} adj @param {string} want @param {readonly unknown[]} wl @param {XctAmap} vis @returns {boolean} */
-function xctCgReachesP(adj, want, wl, vis) {
-  if ((wl === null)) {
-    return null;
-  } else {
-    const v = head(wl);
-    if (al_equal(v, want)) {
-      return true;
-    } else if (vis.has(v)) {
-      return xctCgReachesP(adj, want, tail(wl), vis);
+/** @param {bigint} i @param {bigint} n @param {readonly unknown[]} nbrs @param {readonly unknown[]} nmv @param {bigint[]} self @param {readonly unknown[]} cstk @param {bigint[]} arr @param {bigint} tmr @param {readonly unknown[]} tstk @param {XctAmap} rec @unique arr: !i64-vec @returns {XctAmap} */
+function xctTarjanRun(i, n, nbrs, nmv, self, cstk, arr, tmr, tstk, rec) {
+  if ((cstk === null)) {
+    if ((i >= n)) {
+      return rec;
+    } else if ((al_at(arr, i) >= 0n)) {
+      return xctTarjanRun(al_wrap((i + 1n)), n, nbrs, nmv, self, null, arr, tmr, tstk, rec);
     } else {
-      return xctCgReachesP(adj, want, xavAppendFast(al_map_get_or(adj, v, null), tail(wl)), mapPut(vis, v, true));
+      const a1 = i64VecSet(arr, i, tmr); // !unique
+      const a2 = i64VecSet(a1, al_wrap((n + i)), tmr); // !unique
+      const a3 = i64VecSet(a2, al_wrap((al_wrap((2n * n)) + i)), 1n); // !unique
+      return xctTarjanRun(al_wrap((i + 1n)), n, nbrs, nmv, self, [cons(i, al_at(nbrs, i))], a3, al_wrap((tmr + 1n)), cons(i, tstk), rec);
+    }
+  } else {
+    const top = head(cstk);
+    const u = head(top);
+    const rem = tail(top);
+    const rest = tail(cstk);
+    if (pairp(rem)) {
+      const w = head(rem);
+      const cstk1 = cons(cons(u, tail(rem)), rest);
+      const dw = al_at(arr, w);
+      if ((dw < 0n)) {
+        const a1 = i64VecSet(arr, w, tmr); // !unique
+        const a2 = i64VecSet(a1, al_wrap((n + w)), tmr); // !unique
+        const a3 = i64VecSet(a2, al_wrap((al_wrap((2n * n)) + w)), 1n); // !unique
+        return xctTarjanRun(i, n, nbrs, nmv, self, cons(cons(w, al_at(nbrs, w)), cstk1), a3, al_wrap((tmr + 1n)), cons(w, tstk), rec);
+      } else if ((al_at(arr, al_wrap((al_wrap((2n * n)) + w))) === 1n)) {
+        const lu = al_at(arr, al_wrap((n + u)));
+        return xctTarjanRun(i, n, nbrs, nmv, self, cstk1, ((dw < lu) ? i64VecSet(arr, al_wrap((n + u)), dw) : arr), tmr, tstk, rec);
+      } else {
+        return xctTarjanRun(i, n, nbrs, nmv, self, cstk1, arr, tmr, tstk, rec);
+      }
+    } else {
+      const lu = al_at(arr, al_wrap((n + u)));
+      const du = al_at(arr, u);
+      const a1 = (
+        pairp(rest)
+          ? (() => {
+            const p = head(head(rest));
+            const lp = al_at(arr, al_wrap((n + p)));
+            if ((lu < lp)) {
+              return i64VecSet(arr, al_wrap((n + p)), lu);
+            } else {
+              return arr;
+            }
+          })()
+          : arr
+      ); // !unique
+      if ((lu === du)) {
+        return xctTarjanPop(u, i, n, nbrs, nmv, self, rest, a1, tmr, tstk, rec, null, 0n);
+      } else {
+        return xctTarjanRun(i, n, nbrs, nmv, self, rest, a1, tmr, tstk, rec);
+      }
     }
   }
 }
 
-/** Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` before memoized rounds. */
+/** Build dense integer adjacency vector and self-loop flags from call graph `adj` (`fn -> callee-set-map`) in O(F + E). */
+// local
+/** @param {bigint} i @param {bigint} n @param {readonly unknown[]} nmv @param {XctAmap} idM @param {XctAmap} adj @param {readonly unknown[]} nbrs @param {bigint[]} self @unique nbrs: (!vec any), self: !i64-vec @returns {[readonly unknown[], bigint[]]} */
+function xctCgBuildDense(i, n, nmv, idM, adj, nbrs, self) {
+  if ((i >= n)) {
+    return [nbrs, self];
+  } else {
+    const cs = (adj.get(al_at(nmv, i)) ?? null);
+    const st = (
+      mapp(cs)
+        ? al_map_fold(((acc, c, _v) => {
+          if (idM.has(c)) {
+            const ci = (idM.get(c) ?? null);
+            if ((ci === i)) {
+              return cons(head(acc), true);
+            } else {
+              return cons(cons(ci, head(acc)), tail(acc));
+            }
+          } else {
+            return acc;
+          }
+        }), cons(null, null), cs)
+        : cons(null, null)
+    );
+    return xctCgBuildDense(al_wrap((i + 1n)), n, nmv, idM, adj, vecSet(nbrs, i, head(st)), (al_truthy(tail(st)) ? i64VecSet(self, i, 1n) : self));
+  }
+}
+
+/** Return the set of functions in call graph `adj` (`fn -> callee-set-map`) lying on any directed cycle (`u ->+ u`) in O(F + E). */
+// local
+/** @param {XctAmap} adj @returns {XctAmap} */
+function xctCgRecFns(adj) {
+  const n = al_len(adj);
+  if ((n === 0n)) {
+    return new Map();
+  } else {
+    const st = al_map_fold(((acc, u, _cs) => {
+      const k = al_at(acc, 0n);
+      return [al_wrap((k + 1n)), mapPut(al_at(acc, 1n), u, k), cons(u, al_at(acc, 2n))];
+    }), [0n, new Map(), null], adj);
+    const idM = al_at(st, 1n);
+    const nmv = vec(...(reverse(al_at(st, 2n))));
+    const [nbrs, self] = xctCgBuildDense(0n, n, nmv, idM, adj, new Array(al_idx(n)).fill(null), new Array(al_idx(n)).fill(0n));
+    return xctTarjanRun(0n, n, nbrs, nmv, self, null, new Array(al_idx(al_wrap((3n * n)))).fill(-1n), 0n, null, new Map());
+  }
+}
+
+/** Precompute all statically recursive AIR-L functions (direct or mutual cycles) in `fns` in O(F + E). */
 /** @param {XaiCfgMap} fns @param {boolean} rtMode @returns {XctAmap} */
 function xctPrecomputeRecFns(fns, rtMode) {
-  const adj = xavListFold(
-    ((acc, fn) => {
-      const f = (fns.get(fn) ?? null);
-      const bs = ((pairp(f) && (xavListLen(f) >= 4n)) ? tail(tail(tail(f))) : null);
-      return mapPut(acc, fn, mapKeys(xctAirCgBlks(bs, fns, rtMode, new Map())));
-    }),
-    new Map(),
-    mapKeys(fns)
-  );
+  const adj = al_map_fold(((acc, fn, f) => {
+    const bs = ((pairp(f) && (xavListLen(f) >= 4n)) ? tail(tail(tail(f))) : null);
+    return mapPut(acc, fn, xctAirCgBlks(bs, fns, rtMode, new Map()));
+  }), new Map(), fns);
   return xctCgRecFns(adj);
 }
 
@@ -518,18 +1087,13 @@ function xctAirCgForms(forms, fns, rtMode, seen) {
   }
 }
 
-/** Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns`. */
+/** Precompute all statically recursive MIR functions (direct or mutual call/tail-branch cycles) in `mfns` in O(F + E). */
 /** @param {XaiCfgMap} mfns @param {boolean} a64P @returns {XctAmap} */
 function xcbPrecomputeRecFns(mfns, a64P) {
-  const adj = xavListFold(
-    ((acc, lbl) => {
-      const ent = (mfns.get(lbl) ?? null);
-      const insts = ((pairp(ent) && (xavListLen(ent) >= 5n)) ? nth(4n, ent) : null);
-      return mapPut(acc, lbl, mapKeys(xcbMirCgInsts(insts, mfns, a64P, new Map())));
-    }),
-    new Map(),
-    mapKeys(mfns)
-  );
+  const adj = al_map_fold(((acc, lbl, ent) => {
+    const insts = ((pairp(ent) && (xavListLen(ent) >= 5n)) ? nth(4n, ent) : null);
+    return mapPut(acc, lbl, xcbMirCgInsts(insts, mfns, a64P, new Map()));
+  }), new Map(), mfns);
   return xctCgRecFns(adj);
 }
 
@@ -640,21 +1204,115 @@ function xcbMirBindPrio(mfns, mnames, l, byAir, allInFns) {
   }
 }
 
-/** Resolve the unique highest-priority MIR label matching AIR name `by-air`: `(values lbl err)`, rejecting ties. */
-/** @param {XaiCfgMap} mfns @param {XaiCfgMap} mnames @param {readonly unknown[]} labels @param {string} byAir @param {boolean} allInFns */
-function xcbResolveMirLbl(mfns, mnames, labels, byAir, allInFns) {
-  return xcbResolveMirLblLoop(mfns, mnames, labels, byAir, allInFns, 0n, null, null);
+/** Return the byte index of the last `/` in `fn` in `O(L)` time, or `-1` when `fn` contains no `/`. */
+// local
+/** @param {string} fn @param {bigint} pos @param {bigint} last @returns {bigint} */
+function xctAirLastSlash(fn, pos, last) {
+  const k = stringFind(fn, "/", pos);
+  if ((k < 0n)) {
+    return last;
+  } else {
+    return xctAirLastSlash(fn, al_wrap((k + 1n)), k);
+  }
+}
+
+/** Index the bare leaf name after the last `/` of `fn` into `smap` (`leaf -> list of matching full names`) in `O(L)`. */
+// local
+/** @param {string} fn @param {XctAmap} smap @returns {XctAmap} */
+function xctAirIdxOne(fn, smap) {
+  const k = xctAirLastSlash(fn, 0n, -1n);
+  if ((k < 0n)) {
+    return smap;
+  } else {
+    const leaf = al_sub(fn, al_wrap((k + 1n)), al_len(fn));
+    return mapPut(smap, leaf, cons(fn, al_map_get_or(smap, leaf, null)));
+  }
+}
+
+/** Build O(1) bare-leaf lookup index `leaf -> list of matching full names` across AIR-L function list `names` in `O(sum L)`. */
+/** @param {readonly unknown[]} names @returns {XctAmap} */
+function xctBuildAirIdx(names) {
+  return xavListFold(
+    ((m, fn) => {
+      return xctAirIdxOne(fn, m);
+    }),
+    new Map(),
+    names
+  );
 }
 
 /**
- * Pick the unique MIR label for `want`/`by-air`: an AIR request (`by-air` non-nil) requires a priority >= 1 match
- * from `xcb-resolve-mir-lbl` (never falling back to a priority-0 raw MIR label under an AIR signature; if `want`
- * carries an explicit conflicting/unresolved `(air-fn ...)` tag, surface its exact tag error with `lbl = nil`).
+ * Resolve requested AIR-L function `want` in O(1) for exact and bare-leaf names via `fns` + `aidx`, falling back to
+ * `xct-resolve-name-ex` only when `want` itself contains `/` (or `aidx` is nil).
  */
+/** @param {XaiCfgMap} fns @param {readonly unknown[]} names @param {string} want @param {boolean} exactP */
+function xctResolveNameIdx(fns, names, aidx, want, exactP) {
+  if (fns.has(want)) {
+    return [want, null];
+  } else if (al_truthy(exactP)) {
+    return [null, ("function not found: " + want)];
+  } else if ((mapp(aidx) && (stringFind(want, "/", 0n) < 0n))) {
+    const hits = al_map_get_or(aidx, want, null);
+    if ((hits === null)) {
+      return [null, ("function not found: " + want)];
+    } else if ((tail(hits) === null)) {
+      return [head(hits), null];
+    } else {
+      return [null, ("ambiguous function name " + want + ": " + al_str(hits))];
+    }
+  } else {
+    return xctResolveNameEx(names, want, null);
+  }
+}
+
+/** Build O(1) MIR label resolution index `by-air -> (vec prio lbl tied)` once per dump in O(F). */
+/** @param {XaiCfgMap} mfns @param {XaiCfgMap} mnames @param {readonly unknown[]} labels @param {boolean} allInFns @returns {XctAmap} */
+function xcbBuildMirIdx(mfns, mnames, labels, allInFns) {
+  return xavListFold(
+    ((acc, l) => {
+      const tag = xcbMirAirTag((mfns.get(l) ?? null));
+      const mn = (stringp(tag) ? tag : (mnames.get(l) ?? null));
+      const p = (stringp(tag) ? 3n : ((stringp(mn) && al_truthy(xcbExactLblOkP(l, allInFns)) && al_equal(l, mn)) ? 2n : (stringp(mn) ? 1n : 0n)));
+      if (((p === 0n) || (!stringp(mn)))) {
+        return acc;
+      } else {
+        const old = (acc.get(mn) ?? null);
+        if (((old === null) || (p > al_at(old, 0n)))) {
+          return mapPut(acc, mn, [p, l, null]);
+        } else if ((p === al_at(old, 0n))) {
+          return mapPut(acc, mn, [p, al_at(old, 1n), true]);
+        } else {
+          return acc;
+        }
+      }
+    }),
+    new Map(),
+    labels
+  );
+}
+
+/** Resolve the unique highest-priority MIR label matching AIR name `by-air` using precomputed `midx` (O(1)) or fallback scan. */
+/** @param {XaiCfgMap} mfns @param {XaiCfgMap} mnames @param {readonly unknown[]} labels @param {string} byAir @param {boolean} allInFns */
+function xcbResolveMirLbl(mfns, mnames, labels, midx, byAir, allInFns) {
+  if (mapp(midx)) {
+    const e = (midx.get(byAir) ?? null);
+    if ((e === null)) {
+      return [null, null];
+    } else if (al_truthy(al_at(e, 2n))) {
+      return [null, ("ambiguous MIR binding for AIR function " + byAir)];
+    } else {
+      return [al_at(e, 1n), null];
+    }
+  } else {
+    return xcbResolveMirLblLoop(mfns, mnames, labels, byAir, allInFns, 0n, null, null);
+  }
+}
+
+/** Pick the unique MIR label for `want`/`by-air` in O(1) via precomputed `midx` (`nil` falls back to scan). */
 /** @param {XaiCfgMap} fns @param {XaiCfgMap} mfns @param {XaiCfgMap} mnames @param {readonly unknown[]} labels @param {string} want @param {boolean} exactP @param {boolean} allInFns */
-function xcbPickMirLbl(fns, mfns, mnames, labels, byAir, want, exactP, allInFns) {
+function xcbPickMirLbl(fns, mfns, mnames, labels, midx, byAir, want, exactP, allInFns) {
   if ((!(byAir === null))) {
-    const [rl, re] = xcbResolveMirLbl(mfns, mnames, labels, byAir, allInFns);
+    const [rl, re] = xcbResolveMirLbl(mfns, mnames, labels, midx, byAir, allInFns);
     if ((!(re === null))) {
       return [null, re];
     } else if ((!(rl === null))) {
@@ -959,24 +1617,343 @@ function xctAllocaAccessCheck(c, ids, base, indexed, idx, sc, disp, rawOrel, w) 
   }
 }
 
+/** Exact set equality for `rs`, `ln`, or definite-init maps (`nil`, `'bot`, or `map -> t`) without `map-keys`. */
+/** @returns {boolean} */
+function xctSetEqP(a, b) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if (((a === null) || (b === null) || al_eq(a, sym("bot")) || al_eq(b, sym("bot")))) {
+    return null;
+  } else if ((!(al_len(a) === al_len(b)))) {
+    return null;
+  } else {
+    return al_map_fold(((ok, k, _v) => {
+      return (al_truthy(ok) ? al_bool(b.has(k)) : null);
+    }), true, a);
+  }
+}
+
+/** Exact structural equality of two abstract values (direct O(1)/O(|rs|+|ln|) zero-alloc check). */
+/** @returns {boolean} */
+function xctSameP(a, b) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if (((a === null) || (b === null))) {
+    return null;
+  } else {
+    return (
+      al_eq(al_bool((!(xctS(a) === null))), al_bool((!(xctS(b) === null))))
+        ? (
+          (xctKz(a) === xctKz(b))
+            ? (
+              (xctKo(a) === xctKo(b))
+                ? (
+                  al_eq(al_bool((!(xctHz(a) === null))), al_bool((!(xctHz(b) === null))))
+                    ? (
+                      al_eq(al_bool((!(xctFx(a) === null))), al_bool((!(xctFx(b) === null))))
+                        ? (
+                          al_eq(al_bool((!(xctNn(a) === null))), al_bool((!(xctNn(b) === null))))
+                            ? (
+                              al_eq(al_bool((!(xctSm(a) === null))), al_bool((!(xctSm(b) === null))))
+                                ? (
+                                  al_equal(xctSo(a), xctSo(b))
+                                    ? (
+                                      al_equal(xctPo(a), xctPo(b))
+                                        ? (
+                                          al_equal(xctLb(a), xctLb(b))
+                                            ? (
+                                              al_equal(xctUub(a), xctUub(b))
+                                                ? (
+                                                  al_equal(xctZct(a), xctZct(b))
+                                                    ? (al_truthy(xctSetEqP(xctRs(a), xctRs(b))) ? xctSetEqP(xctLn(a), xctLn(b)) : null)
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Push `,xct-ser(v)` for each abstract argument `v` in `avs` into `!strbuf` `sb` in O(N). */
+// local
+/** @param {readonly unknown[]} avs @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function xctSerListPush(avs, sb) {
+  if ((avs === null)) {
+    return strbufToStr(sb);
+  } else {
+    return xctSerListPush(tail(avs), strbufPushStrBang(strbufPushByteBang(sb, 44n), xctSer(head(avs))));
+  }
+}
+
+/** Serialize an argument list into a context key suffix in O(N) via affine `!strbuf`. */
+/** @param {readonly unknown[]} avs @returns {string} */
+function xctSerList(avs) {
+  if ((avs === null)) {
+    return "";
+  } else {
+    return xctSerListPush(avs, strbufNew(128n));
+  }
+}
+
+/** Exact structural equality of two Level B register/slot maps (zero serialization, zero `map-keys` sort). */
+/** @param {XctAmap} a @param {XctAmap} b @returns {boolean} */
+function xcbMapEqP(a, b) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if ((!(al_len(a) === al_len(b)))) {
+    return null;
+  } else {
+    return al_map_fold(((ok, k, va) => {
+      return (
+        al_truthy(ok)
+          ? (
+            b.has(k)
+              ? (
+                (al_equal(k, "di") || al_equal(k, "diz"))
+                  ? xctSetEqP(va, (b.get(k) ?? null))
+                  : xctSameP(va, (b.get(k) ?? null))
+              )
+              : null
+          )
+          : null
+      );
+    }), true, a);
+  }
+}
+
+/** Exact structural equality of two Level B machine states (matching `xcb-ser` semantics with zero allocation). */
+/** @returns {boolean} */
+function xcbStEqP(a, b) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if (((a === null) || (b === null))) {
+    return null;
+  } else {
+    const fa = al_at(a, 1n);
+    const fb = al_at(b, 1n);
+    return (
+      al_equal(al_at(fa, 0n), al_at(fb, 0n))
+        ? (
+          al_equal(al_at(fa, 1n), al_at(fb, 1n))
+            ? (
+              al_truthy(xcbMapEqP(al_at(a, 0n), al_at(b, 0n)))
+                ? xcbMapEqP(al_at(a, 2n), al_at(b, 2n))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Exact structural equality of two GPR equality maps (zero serialization, zero `map-keys` sort). */
+/** @param {XctAmap} a @param {XctAmap} b @returns {boolean} */
+function xcbEqMapEqP(a, b) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if ((!(al_len(a) === al_len(b)))) {
+    return null;
+  } else {
+    return al_map_fold(((ok, k, va) => {
+      return (al_truthy(ok) ? (al_bool(b.has(k)) && al_equal(va, (b.get(k) ?? null))) : null);
+    }), true, a);
+  }
+}
+
+/** Prepend region IDs of `v` onto `acc` via `map-fold` (no `map-keys` sort, no `append`). */
+/** @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xctAddBaseIds(v, acc) {
+  const rs = xctRs(v);
+  if ((rs === null)) {
+    return cons("unk", acc);
+  } else {
+    return al_map_fold(((a, id, _v) => {
+      return cons(id, a);
+    }), acc, rs);
+  }
+}
+
+/**
+ * Pre-index one parsed dump once across all specs in `xcb-run-dump-opts` (O(M + S) instead of O(S * M)).
+ * Returns `#(okd lmod mir derr arch okv verr okf fns lnames errf rec-a okl lerr mlbls mfns mnames labels exact-ok rec-b aidx midx n-lnames n-labels)`.
+ */
+/** @param {string} level @param {boolean} rtMode @returns {readonly unknown[]} */
+function xcbPrepDump(form, level, rtMode) {
+  const [okd, lmod, mir, derr, arch] = xcbSplitDump(form);
+  const [okv, verr, _nfv] = (
+  (al_truthy(okd) && (!(lmod === null)))
+    ? xavAirVerifyModEx(lmod, null, rtMode)
+    : [true, "OK", 0n]
+);
+  if (((!al_truthy(okd)) || (!al_truthy(okv)))) {
+    return [
+      okd,
+      lmod,
+      mir,
+      derr,
+      arch,
+      okv,
+      verr,
+      null,
+      new Map(),
+      null,
+      null,
+      new Map(),
+      null,
+      null,
+      new Map(),
+      new Map(),
+      new Map(),
+      null,
+      null,
+      new Map(),
+      null,
+      null,
+      0n,
+      0n
+    ];
+  } else {
+    const [okf, fns, lnames, errf] = (
+  (lmod === null)
+    ? [null, new Map(), null, null]
+    : xctIndexFuncs((pairp(lmod) ? tail(lmod) : null), new Map(), null)
+);
+    const recA = ((al_truthy(okf) && (!(al_equal(level, "b")))) ? xctPrecomputeRecFns(fns, rtMode) : new Map());
+    const aidx = (al_truthy(okf) ? xctBuildAirIdx(lnames) : null);
+    const nLn = (al_truthy(okf) ? xavListLen(lnames) : 0n);
+    if (((mir === null) || al_equal(level, "a"))) {
+      return [
+        okd,
+        lmod,
+        mir,
+        derr,
+        arch,
+        okv,
+        verr,
+        okf,
+        fns,
+        lnames,
+        errf,
+        recA,
+        true,
+        null,
+        new Map(),
+        new Map(),
+        new Map(),
+        null,
+        null,
+        new Map(),
+        aidx,
+        null,
+        nLn,
+        0n
+      ];
+    } else {
+      const [okl, lerr, mlbls] = xcbAdmitMirLabelsOpts(mir, arch, rtMode);
+      if ((okl === null)) {
+        return [
+          okd,
+          lmod,
+          mir,
+          derr,
+          arch,
+          okv,
+          verr,
+          okf,
+          fns,
+          lnames,
+          errf,
+          recA,
+          null,
+          lerr,
+          mlbls,
+          new Map(),
+          new Map(),
+          null,
+          null,
+          new Map(),
+          aidx,
+          null,
+          nLn,
+          0n
+        ];
+      } else {
+        const posLn = ((al_truthy(okf) && al_truthy(xcbMirPosOrderOkP(mir, lnames, fns))) ? lnames : null);
+        const exactOk = (
+          (!(posLn === null))
+            ? xcbMirAllUntaggedInFnsP(mir, fns)
+            : al_bool((!al_truthy(xcbMirHasUntaggedGenP(mir))))
+        );
+        const [mfns, mnames, labels] = xcbIndexMir(mir, (al_truthy(okf) ? fns : new Map()), posLn, exactOk, new Map(), new Map(), null);
+        return [
+          okd,
+          lmod,
+          mir,
+          derr,
+          arch,
+          okv,
+          verr,
+          okf,
+          fns,
+          lnames,
+          errf,
+          recA,
+          true,
+          null,
+          mlbls,
+          mfns,
+          mnames,
+          labels,
+          exactOk,
+          xcbPrecomputeRecFns(mfns, al_equal(arch, "a64")),
+          aidx,
+          xcbBuildMirIdx(mfns, mnames, labels, exactOk),
+          nLn,
+          xavListLen(labels)
+        ];
+      }
+    }
+  }
+}
+
 /** Intersect two definite-init key maps (nil = unreached bottom; empty map = no definitely initialized slots). */
 function xctDiInter(a, b) {
   if ((a === null)) {
     return b;
   } else if ((b === null)) {
     return a;
+  } else if (al_eq(a, b)) {
+    return a;
+  } else if (((al_len(a) === 0n) || (al_len(b) === 0n))) {
+    return new Map();
   } else {
-    return xavListFold(
-      ((acc, k) => {
-        if (b.has(k)) {
-          return mapPut(acc, k, true);
-        } else {
-          return acc;
-        }
-      }),
-      new Map(),
-      mapKeys(a)
-    );
+    return al_map_fold(((acc, k, _v) => {
+      if (b.has(k)) {
+        return mapPut(acc, k, true);
+      } else {
+        return acc;
+      }
+    }), new Map(), a);
   }
 }
 
@@ -987,13 +1964,9 @@ function xctDiUnion(dst, src) {
   if ((!mapp(src))) {
     return d;
   } else {
-    return xavListFold(
-      ((acc, k) => {
-        return mapPut(acc, k, true);
-      }),
-      d,
-      mapKeys(src)
-    );
+    return al_map_fold(((acc, k, _v) => {
+      return mapPut(acc, k, true);
+    }), d, src);
   }
 }
 
@@ -1003,17 +1976,13 @@ function xctDiOnly(fm) {
   if ((!mapp(fm))) {
     return new Map();
   } else {
-    return xavListFold(
-      ((acc, k) => {
-        if (al_truthy(xavStrStartsWithP(k, "di:"))) {
-          return mapPut(acc, k, true);
-        } else {
-          return acc;
-        }
-      }),
-      new Map(),
-      mapKeys(fm)
-    );
+    return al_map_fold(((acc, k, _v) => {
+      if (al_truthy(xavStrStartsWithP(k, "di:"))) {
+        return mapPut(acc, k, true);
+      } else {
+        return acc;
+      }
+    }), new Map(), fm);
   }
 }
 
@@ -1266,9 +2235,69 @@ function xctFldLoadDi(c, ids, objrel, w, diM) {
   }
 }
 
+/** Largest ladder boundary `<= n` from `{0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}` for non-negative `n`. */
+// local
+/** @param {bigint} n @returns {bigint} */
+function xctPoFloorLad(n) {
+  if ((n >= 4096n)) {
+    return 4096n;
+  } else if ((n >= 2048n)) {
+    return 2048n;
+  } else if ((n >= 1024n)) {
+    return 1024n;
+  } else if ((n >= 512n)) {
+    return 512n;
+  } else if ((n >= 256n)) {
+    return 256n;
+  } else if ((n >= 128n)) {
+    return 128n;
+  } else if ((n >= 64n)) {
+    return 64n;
+  } else if ((n >= 32n)) {
+    return 32n;
+  } else if ((n >= 16n)) {
+    return 16n;
+  } else if ((n >= 8n)) {
+    return 8n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Smallest ladder boundary `>= n` from `{0, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096}`, or `-1` when `n > 4096`. */
+// local
+/** @param {bigint} n @returns {bigint} */
+function xctPoCeilLad(n) {
+  if ((n <= 0n)) {
+    return 0n;
+  } else if ((n <= 8n)) {
+    return 8n;
+  } else if ((n <= 16n)) {
+    return 16n;
+  } else if ((n <= 32n)) {
+    return 32n;
+  } else if ((n <= 64n)) {
+    return 64n;
+  } else if ((n <= 128n)) {
+    return 128n;
+  } else if ((n <= 256n)) {
+    return 256n;
+  } else if ((n <= 512n)) {
+    return 512n;
+  } else if ((n <= 1024n)) {
+    return 1024n;
+  } else if ((n <= 2048n)) {
+    return 2048n;
+  } else if ((n <= 4096n)) {
+    return 4096n;
+  } else {
+    return -1n;
+  }
+}
+
 /**
- * Join two object positions: equal values stay unchanged, negative lowers widen to nil, distinct exact integers widen
- * to `(lo)`, and non-negative finite intervals `<= 4096` merge to `(lo . hi)` so streaming loops converge in 1 step.
+ * Join two object positions as a commutative, associative, idempotent semilattice over intervals `[lo, hi]`
+ * (`lo < 0` widens to `nil`, non-negative finite intervals with `hi <= 4096` merge to `(lo . hi)`, else `(list lo)`).
  */
 function xctPoJoin(a, b) {
   if (((a === null) || (b === null))) {
@@ -1281,8 +2310,6 @@ function xctPoJoin(a, b) {
     const ub = xctPoUb(b);
     if ((lo < 0n)) {
       return null;
-    } else if ((numberp(a) && numberp(b))) {
-      return [lo];
     } else if ((numberp(ua) && numberp(ub))) {
       const hi = ((ua > ub) ? ua : ub);
       if ((hi <= 4096n)) {
@@ -1293,6 +2320,88 @@ function xctPoJoin(a, b) {
     } else {
       return [lo];
     }
+  }
+}
+
+/**
+ * Cousot-Cousot widening of object position `old` -> `nw` along `{0, 8, 16, ..., 4096}`: untouched when an endpoint
+ * did not expand, snapping strictly-shrinking `lo` down and strictly-growing `hi` up so loops converge in `<= 12` steps.
+ */
+function xctPoWiden(old, nw) {
+  if (((old === null) || (nw === null) || al_equal(old, nw))) {
+    return nw;
+  } else {
+    const lo0 = xctPoLb(old);
+    const lo1 = xctPoLb(nw);
+    const hi0 = xctPoUb(old);
+    const hi1 = xctPoUb(nw);
+    if ((lo1 < 0n)) {
+      return null;
+    } else {
+      const lo = ((lo1 < lo0) ? xctPoFloorLad(lo1) : lo1);
+      if ((numberp(hi0) && numberp(hi1))) {
+        if ((hi1 > hi0)) {
+          const ch = xctPoCeilLad(hi1);
+          if ((ch >= 0n)) {
+            return cons(lo, ch);
+          } else {
+            return [lo];
+          }
+        } else if (((!pairp(nw)) && (lo === lo1))) {
+          return nw;
+        } else {
+          return cons(lo, hi1);
+        }
+      } else {
+        return [lo];
+      }
+    }
+  }
+}
+
+/** Widen only the object-position slot of joined abstract value `nv` against prior `old` (no-op when `po` is unchanged). */
+function xctAvWidenPo(old, nv) {
+  if (((old === null) || (nv === null))) {
+    return nv;
+  } else {
+    const p0 = xctPo(old);
+    const p1 = xctPo(nv);
+    if (al_equal(p0, p1)) {
+      return nv;
+    } else {
+      return xctWithPo(nv, xctPoWiden(p0, p1));
+    }
+  }
+}
+
+/** Pointwise widen object positions across Level B register/slot map `nm` against prior `om`. */
+/** @param {XctAmap} om @param {XctAmap} nm @returns {XctAmap} */
+function xcbWidenPoMap(om, nm) {
+  return al_map_fold(((acc, k, nv) => {
+    if ((al_equal(k, "di") || al_equal(k, "diz") || (!om.has(k)))) {
+      return acc;
+    } else {
+      const ov = (om.get(k) ?? null);
+      if (((ov === null) || (nv === null) || al_equal(xctPo(ov), xctPo(nv)))) {
+        return acc;
+      } else {
+        return mapPut(acc, k, xctAvWidenPo(ov, nv));
+      }
+    }
+  }), nm, nm);
+}
+
+/** Pointwise widen object positions on a Level B machine state `nst` against prior `old` on repeated loop-header merges. */
+function xcbWidenPoSt(old, nst) {
+  if (((old === null) || (nst === null))) {
+    return nst;
+  } else {
+    return [
+      xcbWidenPoMap(al_at(old, 0n), al_at(nst, 0n)),
+      al_at(nst, 1n),
+      xcbWidenPoMap(al_at(old, 2n), al_at(nst, 2n)),
+      al_at(nst, 3n)
+    ];
   }
 }
 
@@ -1399,6 +2508,17 @@ function xctPoAddsub(a, b, subP) {
   }
 }
 
+/** Push `;k` for each sorted key `k` of `ks` into `!strbuf` `sb` in O(N). */
+// local
+/** @param {readonly unknown[]} ks @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function xctDiSerPush(ks, sb) {
+  if ((ks === null)) {
+    return strbufToStr(sb);
+  } else {
+    return xctDiSerPush(tail(ks), strbufPushStrBang(strbufPushByteBang(sb, 59n), head(ks)));
+  }
+}
+
 /** Canonical string serialization of a definite-init key map (`nil` = unreached, `'bot` = r0!=0 bottom). */
 /** @returns {string} */
 function xctDiSer(m) {
@@ -1406,14 +2526,10 @@ function xctDiSer(m) {
     return "_";
   } else if (al_eq(m, sym("bot"))) {
     return "!";
+  } else if ((al_len(m) === 0n)) {
+    return "";
   } else {
-    return xavListFold(
-      ((acc, k) => {
-        return (acc + ";" + k);
-      }),
-      "",
-      mapKeys(m)
-    );
+    return xctDiSerPush(mapKeys(m), strbufNew(al_wrap((16n * al_len(m)))));
   }
 }
 
@@ -1944,21 +3060,22 @@ function xctZcRawbufPtrP(c, v) {
                 (!(rs === null))
                   ? (
                     al_equal(xctPo(v), 0n)
-                      ? xavListAllP(
-                        ((id) => {
-                          return (
-                            al_bool((!(al_equal(id, "unk")))) &&
-                            (
-                              al_bool((!(al_equal(id, "tcb")))) &&
+                      ? al_map_fold(((ok, id, _v) => {
+                        return (
+                          al_truthy(ok)
+                            ? (
+                              al_bool((!(al_equal(id, "unk")))) &&
                               (
-                                (al_bool((alsz === null)) || al_bool((!alsz.has(id)))) &&
-                                al_equal(al_at(xctRgGet(c, id), 3n), "rawbuf")
+                                al_bool((!(al_equal(id, "tcb")))) &&
+                                (
+                                  (al_bool((alsz === null)) || al_bool((!alsz.has(id)))) &&
+                                  al_equal(al_at(xctRgGet(c, id), 3n), "rawbuf")
+                                )
                               )
                             )
-                          );
-                        }),
-                        mapKeys(rs)
-                      )
+                            : null
+                        );
+                      }), true, rs)
                       : null
                   )
                   : null
@@ -2005,7 +3122,7 @@ function xcbZcFfiSpanOkP(c, pv, cv) {
                                             const id = al_sub(pz, 2n, al_len(pz));
                                             return (
                                               al_equal(al_sub(cz, 2n, al_len(cz)), id) &&
-                                              (al_bool((xavListLen(mapKeys(rs)) === 1n)) && al_bool(rs.has(id)))
+                                              (al_bool((al_len(rs) === 1n)) && al_bool(rs.has(id)))
                                             );
                                           })()
                                           : null
@@ -2085,7 +3202,7 @@ function xcbZcFfiCtxOkP(c, pv, need) {
                                     al_bool((nd <= 10n)) &&
                                     (
                                       al_bool((xctDigitsVal(pz, al_wrap((k + 1n)), e, 0n) >= need)) &&
-                                      (al_bool((xavListLen(mapKeys(rs)) === 1n)) && al_bool(rs.has(id)))
+                                      (al_bool((al_len(rs) === 1n)) && al_bool(rs.has(id)))
                                     )
                                   )
                                 )
@@ -3917,15 +5034,23 @@ function xcbRtExtraArgN(name, arch) {
   }
 }
 
-/** Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc`: `(values c args)`. */
-/** @param {XaiCfgMap} c @param {bigint} i @param {bigint} k @param {string} where @param {readonly unknown[]} acc */
-function xcbRtLoadExtra(c, st, i, k, where, acc) {
+/** Accumulate `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`) in reverse, then append onto `base`. */
+// local
+/** @param {XaiCfgMap} c @param {bigint} i @param {bigint} k @param {string} where @param {readonly unknown[]} rev */
+function xcbRtLoadExtraRev(c, st, i, k, where, rev) {
   if ((i >= k)) {
-    return [c, xavAppendFast(acc, null)];
+    return [c, reverse(rev)];
   } else {
     const [c1, v] = xcbTcPathLoad(c, st, al_wrap((512n + al_wrap((8n * i)))), where);
-    return xcbRtLoadExtra(c1, st, al_wrap((i + 1n)), k, where, xavAppendFast(acc, [v]));
+    return xcbRtLoadExtraRev(c1, st, al_wrap((i + 1n)), k, where, cons(v, rev));
   }
+}
+
+/** Load `k` extra arguments from TCB `[512 + 8*i]` (`i = 0..k-1`), appending them onto `acc` in O(k): `(values c args)`. */
+/** @param {XaiCfgMap} c @param {bigint} i @param {bigint} k @param {string} where @param {readonly unknown[]} acc */
+function xcbRtLoadExtra(c, st, i, k, where, acc) {
+  const [c1, ex] = xcbRtLoadExtraRev(c, st, i, k, where, null);
+  return [c1, xavAppendFast(acc, ex)];
 }
 
 /** Scan AIR-L function form `f` for all `(l.alloca (i N))` sizes (16-byte aligned), in block/instruction order. */

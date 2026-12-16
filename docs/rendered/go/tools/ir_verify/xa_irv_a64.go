@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 134 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1303,19 +1303,16 @@ func xavA64HstkMerge(a any, b any) any {
 	}
 }
 
-// Intersect two `int -> int` maps keeping only keys mapped to the exact same value on both sides.
+// Intersect two `int -> int` maps keeping keys present in both with identical values (zero `map-keys` sort).
 // local
-func xavA64MapEqInterLoop(ks XaiIntList, a XaiIntIntMap, b XaiIntIntMap, acc XaiIntIntMap) XaiIntIntMap {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
-		if (alHas(b, k) && (alGet(a, k) == alGet(b, k))) {
-			return xavA64MapEqInterLoop(alTail(ks), a, b, alPut(acc, k, alGet(a, k)))
+func xavA64MapEqInter(a XaiIntIntMap, b XaiIntIntMap) XaiIntIntMap {
+	return alMapFold(func(acc XaiIntIntMap, k int64, va int64) XaiIntIntMap {
+		if (alHas(b, k) && (va == alGet(b, k))) {
+			return alNarrow[XaiIntIntMap](alPut(acc, k, va))
 		} else {
-			return xavA64MapEqInterLoop(alTail(ks), a, b, acc)
+			return acc
 		}
-	}
+	}, map[any]any{}, a)
 }
 
 // Compare two `int -> int` maps by pointer identity, length, then entries (every entry of `a` in `b` with the same
@@ -1337,29 +1334,20 @@ func xavA64ImapEqP(a XaiIntIntMap, b XaiIntIntMap) bool {
 
 // Merge two AArch64 unsigned upper-bound maps (`r in 0..30`, bitmask `um`), keeping `max` on common regs.
 // local
-func xavA64UbndMergeLoop(ks XaiIntList, u1 XaiIntIntMap, u2 XaiIntIntMap, acc XaiIntIntMap, am int64) (XaiIntIntMap, int64) {
-	if (ks == nil) {
-		return acc, am
-	} else {
-		r := alHead(ks)
-		if alHas(u2, r) {
-			v1 := alGet(u1, r)
-			v2 := alGet(u2, r)
+func xavA64UbndMerge(u1 XaiIntIntMap, u2 XaiIntIntMap) (XaiIntIntMap, int64) {
+	r := alMapFold(func(st struct{ Head XaiIntIntMap; Tail int64 }, k int64, v1 int64) struct{ Head XaiIntIntMap; Tail int64 } {
+		if alHas(u2, k) {
+			v2 := alGet(u2, k)
 			if ((!(v1 == v2)) && ((v1 >= 2147483648) || (v2 >= 2147483648))) {
-				return xavA64UbndMergeLoop(alTail(ks), u1, u2, acc, am)
+				return st
 			} else {
-				return xavA64UbndMergeLoop(
-					alTail(ks),
-					u1,
-					u2,
-					alPut(acc, r, func() any { if (v2 > v1) { return v2 }; return v1 }()),
-					(am | xavBit(r)),
-				)
+				return struct{ Head XaiIntIntMap; Tail int64 }{Head: alPut(alHead(st), k, func() any { if (v2 > v1) { return v2 }; return v1 }()), Tail: (alTail(st) | xavBit(k))}
 			}
 		} else {
-			return xavA64UbndMergeLoop(alTail(ks), u1, u2, acc, am)
+			return st
 		}
-	}
+	}, alCons(map[any]any{}, 0), u1)
+	return alHead(r), alTail(r)
 }
 
 // Delete every GPR in 31-bit mask `kill` from an `int -> int` map.
@@ -1444,52 +1432,38 @@ func xavA64StEqP(a []any, b []any) bool {
 			(alEq(alAt(a, 15), alAt(b, 15)) || alTruthy(xavA64ImapEqP(alAt(a, 15), alAt(b, 15))))))
 }
 
-// Collect bitmask of keys in `ks` that are missing from `other`, for union tainting at CFG merge.
+// Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION without `map-keys` sorting.
 // local
-func xavA64PtrOnlyBLoop(ks XaiIntList, other XaiIntIntMap, unk int64) int64 {
-	if (ks == nil) {
-		return unk
-	} else {
-		k := alHead(ks)
-		return xavA64PtrOnlyBLoop(
-			alTail(ks),
-			other,
-			func() any { if alHas(other, k) { return unk }; return (unk | xavBit(k)) }(),
-		)
-	}
-}
-
-// Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION: identical offsets stay exact; one-sided or
-// disagreeing keys are tainted into `unk` (with `crec-keep` masking registers proven valid catch records on both edges).
-// local
-func xavA64PtrMergeA(ks XaiIntList, a XaiIntIntMap, b XaiIntIntMap, crecKeep int64, acc XaiIntIntMap, unk int64) (XaiIntIntMap, int64) {
-	if (ks == nil) {
-		return acc, unk
-	} else {
-		k := alHead(ks)
-		if (alHas(b, k) && (alGet(a, k) == alGet(b, k))) {
-			return xavA64PtrMergeA(alTail(ks), a, b, crecKeep, alPut(acc, k, alGet(a, k)), unk)
+func xavA64PtrMerge(a XaiIntIntMap, b XaiIntIntMap, crecKeep int64, unk0 int64) (XaiIntIntMap, int64) {
+	r1 := alMapFold(func(st struct{ Head XaiIntIntMap; Tail int64 }, k int64, va int64) struct{ Head XaiIntIntMap; Tail int64 } {
+		if (alHas(b, k) && (va == alGet(b, k))) {
+			return struct{ Head XaiIntIntMap; Tail int64 }{Head: alPut(alHead(st), k, va), Tail: alTail(st)}
 		} else if (!((crecKeep & xavBit(k)) == 0)) {
-			return xavA64PtrMergeA(alTail(ks), a, b, crecKeep, acc, unk)
+			return st
 		} else {
-			return xavA64PtrMergeA(alTail(ks), a, b, crecKeep, acc, (unk | xavBit(k)))
+			return struct{ Head XaiIntIntMap; Tail int64 }{Head: alHead(st), Tail: (alTail(st) | xavBit(k))}
 		}
-	}
+	}, alCons(map[any]any{}, unk0), a)
+	unk2 := alMapFold(func(u int64, k int64, _vb any) int64 {
+		if alHas(a, k) {
+			return u
+		} else {
+			return (u | xavBit(k))
+		}
+	}, alTail(r1), b)
+	return alHead(r1), unk2
 }
 
 // Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
 // local
-func xavA64TcCrecMask(ks XaiIntList, tc XaiIntIntMap, acc int64) int64 {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
-		return xavA64TcCrecMask(
-			alTail(ks),
-			tc,
-			func() any { if (alGet(tc, k) == 8704) { return (acc | xavBit(k)) }; return acc }(),
-		)
-	}
+func xavA64TcCrecMask(tc XaiIntIntMap) int64 {
+	return alMapFold(func(acc int64, k int64, v int64) int64 {
+		if (v == 8704) {
+			return (acc | xavBit(k))
+		} else {
+			return acc
+		}
+	}, 0, tc)
 }
 
 // Merge two AArch64 abstract states at a CFG join; fails closed when stack depth or frame status disagrees.
@@ -1511,11 +1485,11 @@ func xavA64StMerge(a []any, b []any, fnName string, blk int64) (bool, []any, str
 	} else if ((alAt(a, 7) & alAt(b, 7)) == 0) {
 		return alValues(map[any]any{}, 0)
 	} else {
-		return xavA64UbndMergeLoop(mapKeys(alAt(a, 6)), alAt(a, 6), alAt(b, 6), map[any]any{}, 0)
+		return xavA64UbndMerge(alAt(a, 6), alAt(b, 6))
 	}
 }()
-		crecA := (alAt(a, 19) | func() any { if ((alAt(a, 20) & 8) == 0) { return 0 }; return xavA64TcCrecMask(mapKeys(alAt(a, 14)), alAt(a, 14), 0) }())
-		crecB := (alAt(b, 19) | func() any { if ((alAt(b, 20) & 8) == 0) { return 0 }; return xavA64TcCrecMask(mapKeys(alAt(b, 14)), alAt(b, 14), 0) }())
+		crecA := (alAt(a, 19) | func() any { if ((alAt(a, 20) & 8) == 0) { return 0 }; return xavA64TcCrecMask(alAt(a, 14)) }())
+		crecB := (alAt(b, 19) | func() any { if ((alAt(b, 20) & 8) == 0) { return 0 }; return xavA64TcCrecMask(alAt(b, 14)) }())
 		ncrec := (crecA & crecB)
 		notCrec := (ncrec ^ 2147483647)
 		diffBm := (((alAt(a, 17) ^ alAt(b, 17)) | ((alAt(a, 18) ^ alAt(b, 18)) | (crecA ^ crecB))) & notCrec)
@@ -1524,25 +1498,18 @@ func xavA64StMerge(a []any, b []any, fnName string, blk int64) (bool, []any, str
 	if alEq(alAt(a, 14), alAt(b, 14)) {
 		return alValues(alAt(a, 14), (unk0 & notCrec))
 	} else {
-		ntc0, unk1 := xavA64PtrMergeA(mapKeys(alAt(a, 14)), alAt(a, 14), alAt(b, 14), ncrec, map[any]any{}, unk0)
-		return alValues(ntc0, (xavA64PtrOnlyBLoop(mapKeys(alAt(b, 14)), alAt(a, 14), unk1) & notCrec))
+		ntc0, unk1 := xavA64PtrMerge(alAt(a, 14), alAt(b, 14), ncrec, unk0)
+		return alValues(ntc0, (unk1 & notCrec))
 	}
 }()
-		nstk, unk3 := func() any {
-	if alEq(alAt(a, 15), alAt(b, 15)) {
-		return alValues(alAt(a, 15), unk1b)
-	} else {
-		nstk0, unk2 := xavA64PtrMergeA(mapKeys(alAt(a, 15)), alAt(a, 15), alAt(b, 15), 0, map[any]any{}, unk1b)
-		return alValues(nstk0, xavA64PtrOnlyBLoop(mapKeys(alAt(b, 15)), alAt(a, 15), unk2))
-	}
-}()
+		nstk, unk3 := func() any { if alEq(alAt(a, 15), alAt(b, 15)) { return alValues(alAt(a, 15), unk1b) }; return xavA64PtrMerge(alAt(a, 15), alAt(b, 15), 0, unk1b) }()
 		csSaves := func() any {
 			if alEq(alAt(a, 5), alAt(b, 5)) {
 				return alAt(a, 5)
 			} else if ((alLen(alAt(a, 5)) == 0) || (alLen(alAt(b, 5)) == 0)) {
 				return map[any]any{}
 			} else {
-				return xavA64MapEqInterLoop(mapKeys(alAt(a, 5)), alAt(a, 5), alAt(b, 5), map[any]any{})
+				return xavA64MapEqInter(alAt(a, 5), alAt(b, 5))
 			}
 		}()
 		hpPre := xavA64HpPreMerge(alAt(a, 8), alAt(b, 8))
@@ -1552,7 +1519,7 @@ func xavA64StMerge(a []any, b []any, fnName string, blk int64) (bool, []any, str
 			} else if ((alLen(alAt(a, 13)) == 0) || (alLen(alAt(b, 13)) == 0)) {
 				return map[any]any{}
 			} else {
-				return xavA64MapEqInterLoop(mapKeys(alAt(a, 13)), alAt(a, 13), alAt(b, 13), map[any]any{})
+				return xavA64MapEqInter(alAt(a, 13), alAt(b, 13))
 			}
 		}()
 		consts := xavA64MergeOcConsts(
@@ -1879,19 +1846,19 @@ func xavA64StepFuel(ins []any, st []any, wmask int64) int64 {
 	}
 }
 
-// Invalidate any callee-saved slot entry in `cs-saves` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
+// Drop callee-saved slot records in `cs` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
 // local
-func xavA64InvalCsSlots(ks XaiIntList, cs XaiIntIntMap, lo int64, hi int64, keep1 int64, keep2 int64) XaiIntIntMap {
-	if (ks == nil) {
+func xavA64InvalCsSlots(cs XaiIntIntMap, lo int64, hi int64, keep1 int64, keep2 int64) XaiIntIntMap {
+	if (alLen(cs) == 0) {
 		return cs
 	} else {
-		r := alHead(ks)
-		off := alGet(cs, r)
-		if ((!(r == keep1)) && (!(r == keep2)) && (off < hi) && (alWrap((off + 8)) > lo)) {
-			return xavA64InvalCsSlots(alTail(ks), alDel(cs, r), lo, hi, keep1, keep2)
-		} else {
-			return xavA64InvalCsSlots(alTail(ks), cs, lo, hi, keep1, keep2)
-		}
+		return alMapFold(func(acc XaiIntIntMap, r int64, off int64) XaiIntIntMap {
+			if ((!(r == keep1)) && (!(r == keep2)) && (off < hi) && (alWrap((off + 8)) > lo)) {
+				return alNarrow[XaiIntIntMap](alDel(acc, r))
+			} else {
+				return acc
+			}
+		}, cs, cs)
 	}
 }
 
@@ -1911,7 +1878,6 @@ func xavA64StepCs(ins []any, st []any, wmask int64) (int64, XaiIntIntMap) {
 			off := alWrap((boff + xavI3(ins)))
 			isSave := ((rt >= 19) && (rt <= 25) && ((dirty & xavBit(alWrap((rt - 19)))) == 0))
 			s1 := xavA64InvalCsSlots(
-				mapKeys(saves),
 				saves,
 				off,
 				alWrap((off + 8)),
@@ -1931,7 +1897,6 @@ func xavA64StepCs(ins []any, st []any, wmask int64) (int64, XaiIntIntMap) {
 			s1Ok := ((r1 >= 19) && (r1 <= 25) && ((dirty & xavBit(alWrap((r1 - 19)))) == 0))
 			s2Ok := ((r2 >= 19) && (r2 <= 25) && ((dirty & xavBit(alWrap((r2 - 19)))) == 0))
 			s0 := xavA64InvalCsSlots(
-				mapKeys(saves),
 				saves,
 				off,
 				alWrap((off + 16)),
@@ -2009,7 +1974,7 @@ func xavA64StepCs(ins []any, st []any, wmask int64) (int64, XaiIntIntMap) {
 	} else {
 		isSt, base, lo, hi := xavA64StoreSpan(ins)
 		isStk, boff := func() any { if alTruthy(isSt) { return xavA64StkBaseOff(base, st) }; return alValues(nil, 0) }()
-		s1 := func() any { if alTruthy(isStk) { return xavA64InvalCsSlots(mapKeys(saves), saves, alWrap((boff + lo)), alWrap((boff + hi)), -1, -1) }; return saves }()
+		s1 := func() any { if alTruthy(isStk) { return xavA64InvalCsSlots(saves, alWrap((boff + lo)), alWrap((boff + hi)), -1, -1) }; return saves }()
 		csW := (alShr(wmask, 19) & 127)
 		return (dirty | csW), s1
 	}
@@ -4332,7 +4297,7 @@ func xavA64UnwindEdges(st []any, h any, fnName string, idx int64, trapP bool) (b
 					true,
 					hfp,
 					32767,
-					xavA64InvalCsSlots(mapKeys(alAt(st, 5)), alAt(st, 5), -1099511627776, hsp, -1, -1),
+					xavA64InvalCsSlots(alAt(st, 5), -1099511627776, hsp, -1, -1),
 					map[any]any{},
 					0,
 					map[any]any{},
@@ -5204,6 +5169,7 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 						xavT2RawMvSet(mirFns, lmod),
 						allowPriv,
 					}
+					apfix, rpfix, clofix := xavA64GcMirFixMod(mirFns, lmod, cfgm, xavRtStrictNoallocSet())
 					okM, msgM, mf, mi := xavA64VerifyFnsLoop(
 	mirFns,
 	entries,
@@ -5213,7 +5179,7 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 	ctx,
 	0,
 	0,
-	xavA64CspPrepForm(form, lmod, mirFns, rtTbls),
+	xavA64CspPrepFormFix(form, lmod, mirFns, rtTbls, rpfix, apfix, clofix),
 )
 					if (!alTruthy(okM)) {
 						return nil, xavA64MirFailMsg(mirFns, lmod, v2P, mode, msgM), alWrap((nfH + nfL)), mf, mi
@@ -5222,7 +5188,7 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 						if (!alTruthy(okT2)) {
 							return nil, alCat("[", mode, " A64-MIR-T2] ", msgT2), alWrap((nfH + nfL)), mf, mi
 						} else {
-							okGc, msgGc := xavA64GcR14VerifyMod(mirFns, lmod, cfgm, xavRtStrictNoallocSet())
+							okGc, msgGc := xavA64GcR14VerifyModFix(mirFns, lmod, cfgm, xavRtStrictNoallocSet(), apfix, rpfix, clofix)
 							if (!alTruthy(okGc)) {
 								return nil, alCat("[", mode, " A64-MIR-GC] ", msgGc), alWrap((nfH + nfL)), mf, mi
 							} else {

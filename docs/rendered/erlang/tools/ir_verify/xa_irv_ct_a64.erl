@@ -47,7 +47,7 @@ xca_tc_off(B, Disp) ->
     Rs = xct_rs(B),
     case ((not (Rs =:= nil orelse Rs =:= [])) andalso
         maps:is_key("tcb", Rs) andalso
-        (xav_list_len(maps:keys(Rs)) =:= 1) andalso
+        (al_len(Rs) =:= 1) andalso
         is_number(xct_po(B)) andalso
         al_null(xct_so(B))) of
         true -> xcb_fx_add(xct_po(B), Disp);

@@ -219,7 +219,7 @@ func xcaTcOff(b any, disp int64) any {
 	rs := xctRs(b)
 	if ((!(rs == nil)) &&
 		alHas(rs, "tcb") &&
-		(xavListLen(mapKeys(rs)) == 1) &&
+		(alLen(rs) == 1) &&
 		numberp(xctPo(b)) &&
 		(xctSo(b) == nil)) {
 		return xcbFxAdd(xctPo(b), disp)

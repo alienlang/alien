@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 196 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 194 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1213,106 +1213,103 @@ fn xav_t2_callee_saved_key_p(arch: String, k: String) -> bool {
 /// Clear volatile register keys and all `"tc:*"` keys across a call, keeping frame spill slots (`"m:*"`),
 /// call counters (`"cc:*"`/`"rcc:*"`), `"sp"`, `"f64clean"`, and ABI callee-saved registers.
 // local
-fn xav_t2_keep_call_tokens(arch: String, ks: Val, tmap: Val, acc: Val) -> Val {
-    if (!pairp(ks)) {
-        acc
-    } else {
-        let k = head(ks);
-        xav_t2_keep_call_tokens(arch, tail(ks), tmap, if (stringp(k) &&
-                (((k.len() >= 2) && al_truthy(&(string_eq_at(k, 0, "m:")))) ||
-                    al_truthy(&(xav_t2_cc_key_p(k))) ||
-                    al_truthy(&(xav_t2_us_key_p(k))) ||
-                    (k == "sp") ||
-                    (k == "f64clean") ||
-                    al_truthy(&(xav_t2_callee_saved_key_p(arch, k))))) {
-            map_put(acc, k, tmap.get(k))
+fn xav_t2_keep_call_tokens(arch: String, tmap: Val) -> Val {
+    al_map_fold((|acc, k, v| {
+        if (stringp(k) &&
+            (((k.len() >= 2) && al_truthy(&(string_eq_at(k, 0, "m:")))) ||
+                al_truthy(&(xav_t2_cc_key_p(k))) ||
+                al_truthy(&(xav_t2_us_key_p(k))) ||
+                (k == "sp") ||
+                (k == "f64clean") ||
+                al_truthy(&(xav_t2_callee_saved_key_p(arch, k))))) {
+            map_put(acc, k, v)
         } else {
             acc
-        })
-    }
+        }
+    }), HashMap::new(), tmap)
 }
 
 /// Remove every `<pfx><DISP>` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`.
 // local
-fn xav_t2_drop_pfx_overlap(ks: Val, pfx: String, plen: i64, lo: i64, hi: i64, tmap: Val) -> Val {
-    if (!pairp(ks)) {
+fn xav_t2_drop_pfx_overlap(pfx: String, plen: i64, lo: i64, hi: i64, tmap: Val) -> Val {
+    if (tmap.len() == 0) {
         tmap
     } else {
-        let k = head(ks);
-        if (stringp(k) && (k.len() > plen) && al_truthy(&(string_eq_at(k, 0, pfx)))) {
-            let d = ((&k[plen..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) as i64);
-            if ((d < hi) && (lo < al_wrap((d + 8)))) {
-                xav_t2_drop_pfx_overlap(tail(ks), pfx, plen, lo, hi, map_del(tmap, k))
+        al_map_fold((|acc, k, _v| {
+            if (stringp(k) && (k.len() > plen) && al_truthy(&(string_eq_at(k, 0, pfx)))) {
+                let d = ((&k[plen..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) as i64);
+                if ((d < hi) && (lo < al_wrap((d + 8)))) {
+                    map_del(acc, k)
+                } else {
+                    acc
+                }
             } else {
-                xav_t2_drop_pfx_overlap(tail(ks), pfx, plen, lo, hi, tmap)
+                acc
             }
-        } else {
-            xav_t2_drop_pfx_overlap(tail(ks), pfx, plen, lo, hi, tmap)
-        }
+        }), tmap, tmap)
     }
 }
 
 /// Remove every `"m:DISP"` key in `tmap` whose 8-byte interval `[DISP, DISP+8)` overlaps `[lo, hi)`.
 // local
-fn xav_t2_drop_mem_overlap(ks: Val, lo: i64, hi: i64, tmap: Val) -> Val {
-    xav_t2_drop_pfx_overlap(ks, "m:", 2, lo, hi, tmap)
+fn xav_t2_drop_mem_overlap(lo: i64, hi: i64, tmap: Val) -> Val {
+    xav_t2_drop_pfx_overlap("m:", 2, lo, hi, tmap)
 }
 
 /// Remove every `"tc:OFF"` key in `tmap` whose 8-byte interval `[OFF, OFF+8)` overlaps `[lo, hi)`.
 // local
-fn xav_t2_drop_tc_overlap(ks: Val, lo: i64, hi: i64, tmap: Val) -> Val {
-    xav_t2_drop_pfx_overlap(ks, "tc:", 3, lo, hi, tmap)
+fn xav_t2_drop_tc_overlap(lo: i64, hi: i64, tmap: Val) -> Val {
+    xav_t2_drop_pfx_overlap("tc:", 3, lo, hi, tmap)
 }
 
 /// Remove all `"m:*"` keys from `tmap` when an aliased or unknown-base store may clobber frame spill slots.
 // local
-fn xav_t2_drop_all_mem(ks: Val, tmap: Val) -> Val {
-    if (!pairp(ks)) {
+fn xav_t2_drop_all_mem(tmap: Val) -> Val {
+    if (tmap.len() == 0) {
         tmap
     } else {
-        let k = head(ks);
-        if (stringp(k) && (k.len() > 2) && al_truthy(&(string_eq_at(k, 0, "m:")))) {
-            xav_t2_drop_all_mem(tail(ks), map_del(tmap, k))
-        } else {
-            xav_t2_drop_all_mem(tail(ks), tmap)
-        }
+        al_map_fold((|acc, k, _v| {
+            if (stringp(k) && (k.len() > 2) && al_truthy(&(string_eq_at(k, 0, "m:")))) {
+                map_del(acc, k)
+            } else {
+                acc
+            }
+        }), tmap, tmap)
     }
 }
 
 /// Remove all `"tc:*"` keys from `tmap` when a TC-derived store may clobber TC extra-arg slots.
 // local
-fn xav_t2_drop_all_tc(ks: Val, tmap: Val) -> Val {
-    if (!pairp(ks)) {
+fn xav_t2_drop_all_tc(tmap: Val) -> Val {
+    if (tmap.len() == 0) {
         tmap
     } else {
-        let k = head(ks);
-        if (stringp(k) && (k.len() > 3) && al_truthy(&(string_eq_at(k, 0, "tc:")))) {
-            xav_t2_drop_all_tc(tail(ks), map_del(tmap, k))
-        } else {
-            xav_t2_drop_all_tc(tail(ks), tmap)
-        }
+        al_map_fold((|acc, k, _v| {
+            if (stringp(k) && (k.len() > 3) && al_truthy(&(string_eq_at(k, 0, "tc:")))) {
+                map_del(acc, k)
+            } else {
+                acc
+            }
+        }), tmap, tmap)
     }
 }
 
 /// Filter `tmap` across a catch-unwind edge: keep only frame spills (`"m:*"`), `"sp"`, `"f64clean"`, and call counters
 /// (`"cc:*"`/`"rcc:*"`); drop all registers, `"tc:*"`, and `"hclean"` (callee may have mutated the heap before unwinding).
 // local
-fn xav_t2_catch_keep_tokens(ks: Val, tmap: Val, acc: Val) -> Val {
-    if (!pairp(ks)) {
-        acc
-    } else {
-        let k = head(ks);
-        xav_t2_catch_keep_tokens(tail(ks), tmap, if (stringp(k) &&
-                (((k.len() >= 2) && al_truthy(&(string_eq_at(k, 0, "m:")))) ||
-                    al_truthy(&(xav_t2_cc_key_p(k))) ||
-                    al_truthy(&(xav_t2_us_key_p(k))) ||
-                    (k == "sp") ||
-                    (k == "f64clean"))) {
-            map_put(acc, k, tmap.get(k))
+fn xav_t2_catch_keep_tokens(tmap: Val) -> Val {
+    al_map_fold((|acc, k, v| {
+        if (stringp(k) &&
+            (((k.len() >= 2) && al_truthy(&(string_eq_at(k, 0, "m:")))) ||
+                al_truthy(&(xav_t2_cc_key_p(k))) ||
+                al_truthy(&(xav_t2_us_key_p(k))) ||
+                (k == "sp") ||
+                (k == "f64clean"))) {
+            map_put(acc, k, v)
         } else {
             acc
-        })
-    }
+        }
+    }), HashMap::new(), tmap)
 }
 
 /// Stringify a label operand safely (handles symbols, strings, and numeric local labels without crashing `cat`).
@@ -1519,7 +1516,7 @@ fn xav_t2_step_call_tok(arch: String, tgt: Val, lbl_to_air: Val, idx: i64, tmap:
         (tgt == "rt_x64_wr_slow")) {
         map_put(map_del(tmap, "g:11"), "g:10", concat("inst:", idx.to_string()))
     } else {
-        let t1 = xav_t2_keep_call_tokens(arch, map_keys(tmap), tmap, HashMap::new());
+        let t1 = xav_t2_keep_call_tokens(arch, tmap);
         if (!stringp(tgt)) {
             t1
         } else if ((!lbl_to_air.contains_key(tgt)) && (tgt == "rt_f64_unbox")) {
@@ -1560,7 +1557,7 @@ fn xav_t2_step_call_tok(arch: String, tgt: Val, lbl_to_air: Val, idx: i64, tmap:
                 map_put(map_put(map_put(t1u, ck, al_wrap((k + 1))), "f:0", ctok), "g:0", ctok)
             } else if (al_truthy(&(is_air)) && (nu == me)) {
                 let ctok = concat("call:", cname, "#0");
-                let t1b = xav_t2_drop_tok_sub(map_keys(t1u), ctok, t1u);
+                let t1b = xav_t2_drop_tok_sub(ctok, t1u);
                 map_put(map_put(map_put(t1b, ck, "?"), "f:0", ctok), "g:0", ctok)
             } else {
                 let itok = concat("inst:", idx.to_string());
@@ -1773,18 +1770,15 @@ fn xav_t2_air_bind_bparams(pnames: Val, k: i64, jlists: Val, air_toks: Val) -> V
 
 /// Propagate unanimous incoming `(jump ...)` tokens into all AIR-L block parameters.
 // local
-fn xav_t2_air_prop_bparams(bks: Val, bparams: Val, jmap: Val, air_toks: Val) -> Val {
-    if (!pairp(bks)) {
-        air_toks
-    } else {
-        let b = head(bks);
+fn xav_t2_air_prop_bparams(bparams: Val, jmap: Val, air_toks: Val) -> Val {
+    al_map_fold((|acc, b, pns| {
         let jlists = al_map_get_or(jmap, b, None);
-        xav_t2_air_prop_bparams(tail(bks), bparams, jmap, if pairp(jlists) {
-            xav_t2_air_bind_bparams(bparams.get(b), 0, jlists, air_toks)
+        if pairp(jlists) {
+            xav_t2_air_bind_bparams(pns, 0, jlists, acc)
         } else {
-            air_toks
-        })
-    }
+            acc
+        }
+    }), air_toks, bparams)
 }
 
 /// Extract successor block names from an AIR-L block terminator (`jump`, `br`, `switch`).
@@ -1926,29 +1920,22 @@ fn xav_t2_air_f64_params(ps: Val, f64v: Val) -> Val {
     }
 }
 
-/// Poison any callee key in `m2` that is absent from `m1`.
-// local
-fn xav_t2_air_ccnt_meet2(ks: Val, m1: Val, acc: Val) -> Val {
-    if (!pairp(ks)) {
-        acc
-    } else {
-        let k = head(ks);
-        xav_t2_air_ccnt_meet2(tail(ks), m1, (if m1.contains_key(k) { acc } else { map_put(acc, k, "?") }))
-    }
-}
-
 /// Meet two AIR per-callee call-ordinal maps: keep equal counters, poison any disagreeing or one-sided callee to `"?"`.
 // local
-fn xav_t2_air_ccnt_meet(ks: Val, m1: Val, m2: Val, acc: Val) -> Val {
-    if (!pairp(ks)) {
-        xav_t2_air_ccnt_meet2(map_keys(m2), m1, acc)
+fn xav_t2_air_ccnt_meet(m1: Val, m2: Val) -> Val {
+    if al_eq(m1, m2) {
+        m1
     } else {
-        let k = head(ks);
-        xav_t2_air_ccnt_meet(tail(ks), m1, m2, if (m2.contains_key(k) && (m1.get(k) == m2.get(k))) {
-            map_put(acc, k, m1.get(k))
-        } else {
-            map_put(acc, k, "?")
-        })
+        let a1 = al_map_fold((|acc, k, v1| {
+            map_put(acc, k, (if (m2.contains_key(k) && (v1 == m2.get(k))) { v1 } else { "?" }))
+        }), HashMap::new(), m1);
+        al_map_fold((|acc, k, _v2| {
+            if m1.contains_key(k) {
+                acc
+            } else {
+                map_put(acc, k, "?")
+            }
+        }), a1, m2)
     }
 }
 
@@ -2005,7 +1992,7 @@ fn xav_t2_air_ccnt_step_body(forms: Val, cc: Val, act: Val, cedges: Val) -> Val 
             (op == "call.clo") ||
             (op == "call.ind") ||
             (op == "call.rt")) {
-            let ce1 = (if (act.len() > 0) { xav_t2_push_catch_edges(map_keys(act), cc, act, cedges) } else { cedges });
+            let ce1 = (if (act.len() > 0) { xav_t2_push_catch_edges(cc, act, cedges) } else { cedges });
             let cname = if (((op == "call") || (op == "call.dir") || (op == "l.call.dir")) && (n >= 2)) {
                 xav_t2_air_call_name(nth(1, rhs))
             } else {
@@ -2034,19 +2021,15 @@ fn xav_t2_air_ccnt_meet_succs(succs: Val, out_cc: Val, out_act: Val, in_m: Val, 
     } else {
         let s = head(succs);
         let old_a = al_map_get_or(act_m, s, HashMap::new());
-        let new_a = (if (out_act.len() == 0) { old_a } else { xav_t2_set_union(map_keys(out_act), out_act, old_a) });
+        let new_a = (if (out_act.len() == 0) { old_a } else { xav_t2_set_union(out_act, old_a) });
         let a_chg = (!(new_a.len() == old_a.len()));
         let act_m1 = (if al_truthy(&(a_chg)) { map_put(act_m, s, new_a) } else { act_m });
         if (!in_m.contains_key(s)) {
             xav_t2_air_ccnt_meet_succs(tail(succs), out_cc, out_act, map_put(in_m, s, out_cc), act_m1, cons(s, wl))
         } else {
             let old = in_m.get(s);
-            let m = xav_t2_air_ccnt_meet(map_keys(old), old, out_cc, HashMap::new());
-            let chg = if al_truthy(&(a_chg)) {
-                a_chg
-            } else {
-                ((!(m.len() == old.len())) || (!(al_truthy(&(xav_t2_tmap_eq_p(map_keys(m), m, old))))))
-            };
+            let m = xav_t2_air_ccnt_meet(old, out_cc);
+            let chg = (if al_truthy(&(a_chg)) { a_chg } else { (!(al_truthy(&(xav_t2_tmap_eq_p(m, old))))) });
             xav_t2_air_ccnt_meet_succs(tail(succs), out_cc, out_act, (if al_truthy(&(chg)) { map_put(in_m, s, m) } else { in_m }), act_m1, (if al_truthy(&(chg)) { cons(s, wl) } else { wl }))
         }
     }
@@ -2106,7 +2089,7 @@ fn xav_t2_air_tok_fix(blks: Val, entry: Val, bmap: Val, bparams: Val, jmap: Val,
     let r = xav_t2_air_tok_blks(blks, hdirty, in_ccnt, in_pc, in_us, acc, f64v);
     let acc1 = nth(0, r);
     let f64v1 = nth(1, r);
-    let acc2 = xav_t2_air_prop_bparams(map_keys(bparams), bparams, jmap, acc1);
+    let acc2 = xav_t2_air_prop_bparams(bparams, jmap, acc1);
     if ((steps <= 1) || ((acc2.len() == acc.len()) && (f64v1.len() == f64v.len()))) {
         acc2
     } else {
@@ -2588,7 +2571,7 @@ fn xav_t2_x64_step_addsub(op: i64, dst: i64, imm: i64, idx: i64, tmap: Val) -> V
             tmap
         }
     } else if (dst == 5) {
-        xav_t2_drop_all_mem(map_keys(tmap), map_del(map_put(tmap, "g:5", concat("inst:", idx.to_string())), "sp"))
+        xav_t2_drop_all_mem(map_del(map_put(tmap, "g:5", concat("inst:", idx.to_string())), "sp"))
     } else {
         let dk = concat("g:", dst.to_string());
         let cur = al_map_get_or(tmap, dk, None);
@@ -2612,10 +2595,10 @@ fn xav_t2_step_store_x64(ins: Val, idx: i64, mkind: i64, base: i64, disp: i64, w
     let op = head(ins);
     let boff = (if (mkind == 7) { None } else { xav_t2_x64_base_fp_off(base, tmap) });
     let bt = (if (mkind == 7) { None } else { al_map_get_or(tmap, concat("g:", base.to_string()), None) });
-    let t1 = (if (bt == "tc:catch") { xav_t2_drop_all_tc(map_keys(tmap), tmap) } else { (if al_truthy(&(fixnump(boff))) { {
+    let t1 = (if (bt == "tc:catch") { xav_t2_drop_all_tc(tmap) } else { (if al_truthy(&(fixnump(boff))) { {
         let lo = al_wrap((boff + disp));
         let hi = al_wrap((lo + (if (width > 0) { width } else { 8 })));
-        let td = xav_t2_drop_mem_overlap(map_keys(tmap), lo, hi, tmap);
+        let td = xav_t2_drop_mem_overlap(lo, hi, tmap);
         if ((op == 3) && (width == 8) && (xav_list_len(ins) >= 4) && al_truthy(&(fixnump(nth(3, ins))))) {
             let sk = concat("g:", (nth(3, ins)).to_string());
             map_put(td, concat("m:", lo.to_string()), (if tmap.contains_key(sk) { tmap.get(sk) } else { concat("inst:", idx.to_string()) }))
@@ -2632,7 +2615,7 @@ fn xav_t2_step_store_x64(ins: Val, idx: i64, mkind: i64, base: i64, disp: i64, w
         } else {
             td
         }
-    } } else { (if ((!(mkind == 7)) && ((base == 4) || (base == 5))) { xav_t2_drop_all_mem(map_keys(tmap), tmap) } else { (if ((!(mkind == 7)) && al_truthy(&(xav_t2_heap_base_tok_p(bt)))) { {
+    } } else { (if ((!(mkind == 7)) && ((base == 4) || (base == 5))) { xav_t2_drop_all_mem(tmap) } else { (if ((!(mkind == 7)) && al_truthy(&(xav_t2_heap_base_tok_p(bt)))) { {
         let t0 = xav_t2_drop_hclean(tmap);
         let ov = ((width <= 0) || ((disp < 11) && (3 < al_wrap((disp + width)))));
         if (al_truthy(&(ov)) && (!al_truthy(&(xav_t2_fresh_alloc_tok_p(bt))))) {
@@ -2640,7 +2623,7 @@ fn xav_t2_step_store_x64(ins: Val, idx: i64, mkind: i64, base: i64, disp: i64, w
         } else {
             t0
         }
-    } } else { xav_t2_drop_all_mem(map_keys(tmap), map_del(xav_t2_drop_hclean(tmap), "f64clean")) }) }) }) });
+    } } else { xav_t2_drop_all_mem(map_del(xav_t2_drop_hclean(tmap), "f64clean")) }) }) }) });
     if (mkind == 4) {
         xav_t2_step_tok_x64_default(ins, idx, t1)
     } else {
@@ -2662,7 +2645,7 @@ fn xav_t2_step_tok_x64(ins: Val, idx: i64, rmap: Val, pro_sp: Val, lbl_to_air: V
             let tgt = (if ((op == 9) && pairp(tail(ins)) && stringp(nth(1, ins))) { nth(1, ins) } else { None });
             xav_t2_step_call_tok("x64", tgt, lbl_to_air, idx, tmap)
         } else if (((op == 71) || (op == 150)) && (xav_list_len(ins) >= 3) && al_truthy(&(fixnump(nth(1, ins))))) {
-            xav_t2_drop_tc_overlap(map_keys(tmap), nth(1, ins), al_wrap((nth(1, ins) + 8)), tmap)
+            xav_t2_drop_tc_overlap(nth(1, ins), al_wrap((nth(1, ins) + 8)), tmap)
         } else if (ins == vec![1, 5, 4]) {
             map_put(map_put(tmap, "sp", "fp:0"), "g:5", "fp:0")
         } else if ((op == 1) &&
@@ -2676,7 +2659,7 @@ fn xav_t2_step_tok_x64(ins: Val, idx: i64, rmap: Val, pro_sp: Val, lbl_to_air: V
                 map_del(tmap, "sp")
             }
         } else if ((op == 1) && (xav_list_len(ins) >= 3) && (nth(1, ins) == 5)) {
-            xav_t2_drop_all_mem(map_keys(tmap), map_del(map_put(tmap, "g:5", concat("inst:", idx.to_string())), "sp"))
+            xav_t2_drop_all_mem(map_del(map_put(tmap, "g:5", concat("inst:", idx.to_string())), "sp"))
         } else if (((op == 12) || (op == 11)) &&
             (xav_list_len(ins) >= 3) &&
             al_truthy(&(fixnump(nth(1, ins)))) &&
@@ -2686,17 +2669,17 @@ fn xav_t2_step_tok_x64(ins: Val, idx: i64, rmap: Val, pro_sp: Val, lbl_to_air: V
             let so = (if tmap.contains_key("sp") { xav_t2_parse_fp_off(tmap.get("sp")) } else { None });
             if al_truthy(&(fixnump(so))) {
                 let ns = al_wrap((so - 8));
-                map_put(xav_t2_drop_mem_overlap(map_keys(tmap), ns, so, tmap), "sp", concat("fp:", ns.to_string()))
+                map_put(xav_t2_drop_mem_overlap(ns, so, tmap), "sp", concat("fp:", ns.to_string()))
             } else {
-                xav_t2_drop_all_mem(map_keys(tmap), tmap)
+                xav_t2_drop_all_mem(tmap)
             }
         } else if ((op == 19) && (xav_list_len(ins) >= 2) && al_truthy(&(fixnump(nth(1, ins))))) {
             let dst = nth(1, ins);
             let so = (if tmap.contains_key("sp") { xav_t2_parse_fp_off(tmap.get("sp")) } else { None });
-            let t1 = (if (dst == 5) { xav_t2_drop_all_mem(map_keys(tmap), map_del(tmap, "sp")) } else { (if al_truthy(&(fixnump(so))) { map_put(tmap, "sp", concat("fp:", (al_wrap((so + 8))).to_string())) } else { tmap }) });
+            let t1 = (if (dst == 5) { xav_t2_drop_all_mem(map_del(tmap, "sp")) } else { (if al_truthy(&(fixnump(so))) { map_put(tmap, "sp", concat("fp:", (al_wrap((so + 8))).to_string())) } else { tmap }) });
             map_put(t1, concat("g:", dst.to_string()), concat("inst:", idx.to_string()))
         } else if ((op == 54) || (op == 55) || (op == 243) || (op == 244)) {
-            xav_t2_step_tok_x64_default(ins, idx, xav_t2_drop_all_mem(map_keys(tmap), map_del(xav_t2_drop_hclean(tmap), "f64clean")))
+            xav_t2_step_tok_x64_default(ins, idx, xav_t2_drop_all_mem(map_del(xav_t2_drop_hclean(tmap), "f64clean")))
         } else if ((op == 4) &&
             (xav_list_len(ins) >= 3) &&
             al_truthy(&(fixnump(nth(1, ins)))) &&
@@ -2998,13 +2981,13 @@ fn xav_t2_step_store_a64(ins: Val, idx: i64, base: i64, lo: i64, hi: i64, tmap: 
     let boff = xav_t2_a64_base_fp_off(base, tmap);
     let bt = al_map_get_or(tmap, concat("g:", base.to_string()), None);
     if al_eq(boff, sym("tc")) {
-        xav_t2_drop_tc_overlap(map_keys(tmap), lo, hi, tmap)
+        xav_t2_drop_tc_overlap(lo, hi, tmap)
     } else if (bt == "tc:catch") {
-        xav_t2_drop_all_tc(map_keys(tmap), tmap)
+        xav_t2_drop_all_tc(tmap)
     } else if al_truthy(&(fixnump(boff))) {
         let elo = al_wrap((boff + lo));
         let ehi = al_wrap((boff + hi));
-        let td = xav_t2_drop_mem_overlap(map_keys(tmap), elo, ehi, tmap);
+        let td = xav_t2_drop_mem_overlap(elo, ehi, tmap);
         if ((al_eq(op, sym("str-x")) ||
                 al_eq(op, sym("str-d")) ||
                 al_eq(op, sym("stur-x")) ||
@@ -3025,7 +3008,7 @@ fn xav_t2_step_store_a64(ins: Val, idx: i64, base: i64, lo: i64, hi: i64, tmap: 
             td
         }
     } else if ((base == 29) || (base == 31)) {
-        xav_t2_drop_all_mem(map_keys(tmap), tmap)
+        xav_t2_drop_all_mem(tmap)
     } else if ((!(base == 28)) && al_truthy(&(xav_t2_heap_base_tok_p(bt)))) {
         let t0 = xav_t2_drop_hclean(tmap);
         if ((lo < 11) && (3 < hi) && (!al_truthy(&(xav_t2_fresh_alloc_tok_p(bt))))) {
@@ -3034,7 +3017,7 @@ fn xav_t2_step_store_a64(ins: Val, idx: i64, base: i64, lo: i64, hi: i64, tmap: 
             t0
         }
     } else {
-        xav_t2_drop_all_mem(map_keys(tmap), map_del(xav_t2_drop_hclean(tmap), "f64clean"))
+        xav_t2_drop_all_mem(map_del(xav_t2_drop_hclean(tmap), "f64clean"))
     }
 }
 
@@ -3045,7 +3028,7 @@ fn xav_t2_a64_step_addsub_i(op: Val, dst: i64, src: i64, imm: i64, idx: i64, tma
     let delta = (if al_eq(op, sym("sub-i")) { al_wrap((0 - imm)) } else { imm });
     let boff = xav_t2_a64_base_fp_off(src, tmap);
     if (dst == 29) {
-        xav_t2_drop_all_mem(map_keys(tmap), map_del(map_put(tmap, "g:29", concat("inst:", idx.to_string())), "sp"))
+        xav_t2_drop_all_mem(map_del(map_put(tmap, "g:29", concat("inst:", idx.to_string())), "sp"))
     } else if al_truthy(&(fixnump(boff))) {
         let tok = concat("fp:", (al_wrap((boff + delta))).to_string());
         if (dst == 31) {
@@ -3066,7 +3049,7 @@ fn xav_t2_a64_step_addsub_i(op: Val, dst: i64, src: i64, imm: i64, idx: i64, tma
 // local
 fn xav_t2_a64_step_addsub_r(op: Val, dst: i64, s1: i64, s2: i64, idx: i64, tmap: Val) -> Val {
     if (dst == 29) {
-        xav_t2_drop_all_mem(map_keys(tmap), map_del(map_put(tmap, "g:29", concat("inst:", idx.to_string())), "sp"))
+        xav_t2_drop_all_mem(map_del(map_put(tmap, "g:29", concat("inst:", idx.to_string())), "sp"))
     } else if (dst == 31) {
         tmap
     } else {
@@ -3312,7 +3295,7 @@ fn xav_t2_step_tok_a64(ins: Val, idx: i64, rmap: Val, pro_sp: Val, lbl_to_air: V
                     al_truthy(&(xav_t2_heap_base_tok_p(bt)))) {
                 map_del(xav_t2_drop_hclean(tmap), "f64clean")
             } else {
-                xav_t2_drop_all_mem(map_keys(tmap), map_del(xav_t2_drop_hclean(tmap), "f64clean"))
+                xav_t2_drop_all_mem(map_del(xav_t2_drop_hclean(tmap), "f64clean"))
             };
             xav_t2_step_tok_a64_default(ins, idx, t1)
         } else {
@@ -3339,55 +3322,62 @@ fn xav_t2_cc_key_p(k: Val) -> bool {
     }
 }
 
-/// Poison any `"cc:C"` key present in `m2` that is absent from `m1`.
-// local
-fn xav_t2_tmap_meet_cc2(ks: Val, m1: Val, acc: Val) -> Val {
-    if (!pairp(ks)) {
-        acc
-    } else {
-        let k = head(ks);
-        xav_t2_tmap_meet_cc2(tail(ks), m1, if (al_truthy(&(xav_t2_cc_key_p(k))) && (!m1.contains_key(k))) {
-            map_put(acc, k, "?")
-        } else {
-            acc
-        })
-    }
-}
-
 /// Meet two token maps `m1` and `m2`: keep equal `(k . v)`, join 2-way `(phi A B)` base tokens on value keys (minting
 /// `"pc:<phi>"` when neither side carried `phi` dirty), join `"us:*"` single-site call maps, and poison `"cc:C"` to `"?"`.
 // local
-fn xav_t2_tmap_meet(ks: Val, m1: Val, m2: Val, acc: Val) -> Val {
-    if (!pairp(ks)) {
-        xav_t2_tmap_meet_us2(map_keys(m2), m1, m2, xav_t2_tmap_meet_cc2(map_keys(m2), m1, acc))
+fn xav_t2_tmap_meet(m1: Val, m2: Val) -> Val {
+    if al_eq(m1, m2) {
+        m1
     } else {
-        let k = head(ks);
-        xav_t2_tmap_meet(tail(ks), m1, m2, (if (m2.contains_key(k) && (m1.get(k) == m2.get(k))) { map_put(acc, k, m1.get(k)) } else { (if al_truthy(&(xav_t2_us_key_p(k))) { map_put(acc, k, (if m2.contains_key(k) { "!" } else { m1.get(k) })) } else { (if (m2.contains_key(k) && al_truthy(&(xav_t2_val_key_p(k)))) { {
-            let j = xav_t2_phi_meet(m1.get(k), m2.get(k));
-            if stringp(j) {
-                let a1 = map_put(acc, k, j);
-                if (al_truthy(&(xav_str_starts_with_p(j, "(phi "))) &&
-                    al_truthy(&(xav_t2_phi_can_mint_p(m1, m2, j)))) {
-                    map_put(a1, concat("pc:", j), "1")
+        let a1 = al_map_fold((|acc, k, v1| {
+            if (m2.contains_key(k) && (v1 == m2.get(k))) {
+                map_put(acc, k, v1)
+            } else if al_truthy(&(xav_t2_us_key_p(k))) {
+                map_put(acc, k, (if m2.contains_key(k) { "!" } else { v1 }))
+            } else if (m2.contains_key(k) && al_truthy(&(xav_t2_val_key_p(k)))) {
+                let j = xav_t2_phi_meet(v1, m2.get(k));
+                if stringp(j) {
+                    let b1 = map_put(acc, k, j);
+                    if (al_truthy(&(xav_str_starts_with_p(j, "(phi "))) &&
+                        al_truthy(&(xav_t2_phi_can_mint_p(m1, m2, j)))) {
+                        map_put(b1, concat("pc:", j), "1")
+                    } else {
+                        b1
+                    }
                 } else {
-                    a1
+                    acc
                 }
+            } else if al_truthy(&(xav_t2_cc_key_p(k))) {
+                map_put(acc, k, "?")
             } else {
                 acc
             }
-        } } else { (if al_truthy(&(xav_t2_cc_key_p(k))) { map_put(acc, k, "?") } else { acc }) }) }) }))
+        }), HashMap::new(), m1);
+        al_map_fold((|acc, k, v2| {
+            if m1.contains_key(k) {
+                acc
+            } else if al_truthy(&(xav_t2_cc_key_p(k))) {
+                map_put(acc, k, "?")
+            } else if al_truthy(&(xav_t2_us_key_p(k))) {
+                map_put(acc, k, v2)
+            } else {
+                acc
+            }
+        }), a1, m2)
     }
 }
 
 /// True when token maps `m1` and `m2` have identical keys and equal values.
 // local
-fn xav_t2_tmap_eq_p(ks: Val, m1: Val, m2: Val) -> bool {
-    if (!pairp(ks)) {
+fn xav_t2_tmap_eq_p(m1: Val, m2: Val) -> bool {
+    if al_eq(m1, m2) {
         true
-    } else if (m2.contains_key(head(ks)) && (m1.get(head(ks)) == m2.get(head(ks)))) {
-        xav_t2_tmap_eq_p(tail(ks), m1, m2)
-    } else {
+    } else if (!(m1.len() == m2.len())) {
         None
+    } else {
+        al_map_fold((|ok: bool, k, v1| -> bool {
+            (if al_truthy(&(ok)) { (m2.contains_key(k) && (v1 == m2.get(k))) } else { None })
+        }), true, m1)
     }
 }
 
@@ -3550,26 +3540,24 @@ fn xav_t2_inst_call_p(arch: String, ins: Val) -> bool {
     }
 }
 
-/// Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `hks`.
+/// Append `(hb ct outer-act)` catch-unwind edges for every active handler block `hb` in `act1`.
 // local
-fn xav_t2_push_catch_edges(hks: Val, ct: Val, act1: Val, acc: Val) -> Val {
-    if (!pairp(hks)) {
-        acc
-    } else {
-        let hb = head(hks);
-        xav_t2_push_catch_edges(tail(hks), ct, act1, cons(vec![hb, ct, map_del(act1, hb)], acc))
-    }
+fn xav_t2_push_catch_edges(ct: Val, act1: Val, acc: Val) -> Val {
+    al_map_fold((|a, hb, _v| {
+        cons(vec![hb, ct, map_del(act1, hb)], a)
+    }), acc, act1)
 }
 
 /// Union keys of `m1` into `m2`.
 // local
-fn xav_t2_set_union(ks: Val, m1: Val, m2: Val) -> Val {
-    if (!pairp(ks)) {
-        m2
-    } else {
-        let k = head(ks);
-        xav_t2_set_union(tail(ks), m1, (if m2.contains_key(k) { m2 } else { map_put(m2, k, true) }))
-    }
+fn xav_t2_set_union(m1: Val, m2: Val) -> Val {
+    al_map_fold((|acc, k, _v| {
+        if acc.contains_key(k) {
+            acc
+        } else {
+            map_put(acc, k, true)
+        }
+    }), m2, m1)
 }
 
 /// Step value tokens through one basic block `[i, end)`, tracking active catch handlers `act`, collecting catch-unwind
@@ -3587,10 +3575,7 @@ fn xav_t2_step_blk(arch: String, imap: Val, i: i64, end: i64, l2b: Val, cdefs: V
         let ins = al_vec_ref(imap, i);
         let hb = (if al_truthy(&(snap_p)) { -1 } else { xav_t2_inst_addr_blk(arch, ins, l2b) });
         let act1 = (if (hb >= 0) { map_put(act, hb, true) } else { act });
-        let cedges1 = (if al_truthy(&(snap_p)) { cedges } else { (if (hb >= 0) { cons(
-            vec![hb, xav_t2_catch_keep_tokens(map_keys(tmap), tmap, HashMap::new()), map_del(act1, hb)],
-            cedges
-        ) } else { (if ((act1.len() > 0) && al_truthy(&(xav_t2_inst_call_p(arch, ins)))) { xav_t2_push_catch_edges(map_keys(act1), xav_t2_catch_keep_tokens(map_keys(tmap), tmap, HashMap::new()), act1, cedges) } else { cedges }) }) });
+        let cedges1 = (if al_truthy(&(snap_p)) { cedges } else { (if (hb >= 0) { cons(vec![hb, xav_t2_catch_keep_tokens(tmap), map_del(act1, hb)], cedges) } else { (if ((act1.len() > 0) && al_truthy(&(xav_t2_inst_call_p(arch, ins)))) { xav_t2_push_catch_edges(xav_t2_catch_keep_tokens(tmap), act1, cedges) } else { cedges }) }) });
         let t1 = (if cdefs.contains_key(i) { xav_t2_apply_cdefs(arch, ins, cdefs.get(i), tmap) } else { (if (arch == "a64") { xav_t2_step_tok_a64(ins, i, rmap, pro_sp, lbl_to_air, tmap) } else { xav_t2_step_tok_x64(ins, i, rmap, pro_sp, lbl_to_air, tmap) }) });
         xav_t2_step_blk(arch, imap, al_wrap((i + 1)), end, l2b, cdefs, rmap, pro_sp, lbl_to_air, want_idxs, snap_p, t1, snaps1, act1, cedges1)
     }
@@ -3605,15 +3590,15 @@ fn xav_t2_tok_meet_succs(succs: Val, out_t: Val, out_act: Val, in_m: Val, act_m:
     } else {
         let s = head(succs);
         let old_a = al_map_get_or(act_m, s, HashMap::new());
-        let new_a = (if (out_act.len() == 0) { old_a } else { xav_t2_set_union(map_keys(out_act), out_act, old_a) });
+        let new_a = (if (out_act.len() == 0) { old_a } else { xav_t2_set_union(out_act, old_a) });
         let a_chg = (!(new_a.len() == old_a.len()));
         let act_m1 = (if al_truthy(&(a_chg)) { map_put(act_m, s, new_a) } else { act_m });
         if (!in_m.contains_key(s)) {
             xav_t2_tok_meet_succs(tail(succs), out_t, out_act, map_put(in_m, s, out_t), act_m1, cons(s, wl))
         } else {
             let old = in_m.get(s);
-            let j = xav_t2_tmap_meet(map_keys(old), old, out_t, HashMap::new());
-            let t_chg = (!((j.len() == old.len()) && al_truthy(&(xav_t2_tmap_eq_p(map_keys(j), j, old)))));
+            let j = xav_t2_tmap_meet(old, out_t);
+            let t_chg = (!(al_truthy(&(xav_t2_tmap_eq_p(j, old)))));
             if (al_truthy(&(t_chg)) || al_truthy(&(a_chg))) {
                 xav_t2_tok_meet_succs(tail(succs), out_t, out_act, (if al_truthy(&(t_chg)) { map_put(in_m, s, j) } else { in_m }), act_m1, cons(s, wl))
             } else {
@@ -4261,12 +4246,17 @@ fn xav_t2_x64_entry_gpr_mask(preps: Val, gi: i64, acc: i64) -> i64 {
 
 /// Intersect two frame-slot sets (`disp -> t`).
 // local
-fn xav_t2_set_inter(ks: Val, a: Val, b: Val, acc: Val) -> Val {
-    if (!pairp(ks)) {
-        acc
+fn xav_t2_set_inter(a: Val, b: Val) -> Val {
+    if ((a.len() == 0) || (b.len() == 0)) {
+        HashMap::new()
     } else {
-        let k = head(ks);
-        xav_t2_set_inter(tail(ks), a, b, (if b.contains_key(k) { map_put(acc, k, true) } else { acc }))
+        al_map_fold((|acc, k, _v| {
+            if b.contains_key(k) {
+                map_put(acc, k, true)
+            } else {
+                acc
+            }
+        }), HashMap::new(), a)
     }
 }
 
@@ -4392,7 +4382,7 @@ fn xav_t2_cfg_meet_succs(succs: Val, out_defs: i64, out_slots: Val, in_m: Val, w
             let od = head(old);
             let os = tail(old);
             let nd = (od & out_defs);
-            let ns = xav_t2_set_inter(map_keys(os), os, out_slots, HashMap::new());
+            let ns = xav_t2_set_inter(os, out_slots);
             if ((nd == od) && (ns.len() == os.len())) {
                 xav_t2_cfg_meet_succs(tail(succs), out_defs, out_slots, in_m, wl)
             } else {
@@ -4542,15 +4532,14 @@ fn xav_t2_mvmin_cfg_fix(meta: Val, cand: Val, mvmin: Val, icache: Val, rt_p: Val
 
 /// Merge verified `raw-mv` counts from `cand` into `mvmin` (taking max per function).
 // local
-fn xav_t2_merge_mvmin(ks: Val, cand: Val, mvmin: Val) -> Val {
-    if (!pairp(ks)) {
-        mvmin
-    } else {
-        let k = head(ks);
-        let nv = cand.get(k);
-        let cur = al_map_get_or(mvmin, k, 0);
-        xav_t2_merge_mvmin(tail(ks), cand, (if (nv > cur) { map_put(mvmin, k, nv) } else { mvmin }))
-    }
+fn xav_t2_merge_mvmin(cand: Val, mvmin: Val) -> Val {
+    al_map_fold((|acc, k, nv| {
+        if (nv > al_map_get_or(acc, k, 0)) {
+            map_put(acc, k, nv)
+        } else {
+            acc
+        }
+    }), mvmin, cand)
 }
 
 /// Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
@@ -4677,7 +4666,7 @@ pub fn xav_t2_seed_raw_mv_mvmin(fents: Val, lmod: Val, mvmin: Val, icache: Val) 
         } else {
             let rt_p = cons(xav_rt_rax_only_set(), xav_rt_cca_preserve_set());
             let cand1 = xav_t2_mvmin_cfg_fix(meta, cand0, mvmin, icache, rt_p, al_wrap((2 + cand0.len())));
-            let m1 = xav_t2_merge_mvmin(map_keys(cand1), cand1, mvmin);
+            let m1 = xav_t2_merge_mvmin(cand1, mvmin);
             let fset = xav_t2_fn_name_set(fents, HashMap::new());
             let edges = xav_t2_collect_tail_edges(fents, fset, icache, None);
             if edges.is_none() {

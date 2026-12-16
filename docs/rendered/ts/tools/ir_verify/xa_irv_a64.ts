@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 135 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 134 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2343,19 +2343,16 @@ function xavA64HstkMerge(a: unknown, b: unknown): unknown {
   }
 }
 
-/** Intersect two `int -> int` maps keeping only keys mapped to the exact same value on both sides. */
+/** Intersect two `int -> int` maps keeping keys present in both with identical values (zero `map-keys` sort). */
 // local
-function xavA64MapEqInterLoop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, acc: XaiIntIntMap): XaiIntIntMap {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const k = head(ks);
-    if ((b.has(k) && ((a.get(k) ?? null) === (b.get(k) ?? null)))) {
-      return xavA64MapEqInterLoop(tail(ks), a, b, mapPut(acc, k, (a.get(k) ?? null)));
+function xavA64MapEqInter(a: XaiIntIntMap, b: XaiIntIntMap): XaiIntIntMap {
+  return al_map_fold(((acc: XaiIntIntMap, k: bigint, va: bigint): XaiIntIntMap => {
+    if ((b.has(k) && (va === (b.get(k) ?? null)))) {
+      return mapPut(acc, k, va);
     } else {
-      return xavA64MapEqInterLoop(tail(ks), a, b, acc);
+      return acc;
     }
-  }
+  }), new Map(), a);
 }
 
 /**
@@ -2379,23 +2376,20 @@ function xavA64ImapEqP(a: XaiIntIntMap, b: XaiIntIntMap): boolean {
 
 /** Merge two AArch64 unsigned upper-bound maps (`r in 0..30`, bitmask `um`), keeping `max` on common regs. */
 // local
-function xavA64UbndMergeLoop(ks: XaiIntList, u1: XaiIntIntMap, u2: XaiIntIntMap, acc: XaiIntIntMap, am: bigint): [XaiIntIntMap, bigint] {
-  if ((ks === null)) {
-    return [acc, am];
-  } else {
-    const r = head(ks);
-    if (u2.has(r)) {
-      const v1 = (u1.get(r) ?? null);
-      const v2 = (u2.get(r) ?? null);
+function xavA64UbndMerge(u1: XaiIntIntMap, u2: XaiIntIntMap): [XaiIntIntMap, bigint] {
+  const r = al_map_fold(((st: [XaiIntIntMap, bigint], k: bigint, v1: bigint): [XaiIntIntMap, bigint] => {
+    if (u2.has(k)) {
+      const v2 = (u2.get(k) ?? null);
       if (((!(v1 === v2)) && ((v1 >= 2147483648n) || (v2 >= 2147483648n)))) {
-        return xavA64UbndMergeLoop(tail(ks), u1, u2, acc, am);
+        return st;
       } else {
-        return xavA64UbndMergeLoop(tail(ks), u1, u2, mapPut(acc, r, ((v2 > v1) ? v2 : v1)), (am | xavBit(r)));
+        return cons(mapPut(st[0], k, ((v2 > v1) ? v2 : v1)), (st[1] | xavBit(k)));
       }
     } else {
-      return xavA64UbndMergeLoop(tail(ks), u1, u2, acc, am);
+      return st;
     }
-  }
+  }), cons(new Map(), 0n), u1);
+  return [head(r), tail(r)];
 }
 
 /** Delete every GPR in 31-bit mask `kill` from an `int -> int` map. */
@@ -2582,46 +2576,38 @@ function xavA64StEqP(a: readonly unknown[], b: readonly unknown[]): boolean {
   );
 }
 
-/** Collect bitmask of keys in `ks` that are missing from `other`, for union tainting at CFG merge. */
+/** Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION without `map-keys` sorting. */
 // local
-function xavA64PtrOnlyBLoop(ks: XaiIntList, other: XaiIntIntMap, unk: bigint): bigint {
-  if ((ks === null)) {
-    return unk;
-  } else {
-    const k = head(ks);
-    return xavA64PtrOnlyBLoop(tail(ks), other, (other.has(k) ? unk : (unk | xavBit(k))));
-  }
-}
-
-/**
- * Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION: identical offsets stay exact; one-sided or
- * disagreeing keys are tainted into `unk` (with `crec-keep` masking registers proven valid catch records on both edges).
- */
-// local
-function xavA64PtrMergeA(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, crecKeep: bigint, acc: XaiIntIntMap, unk: bigint): [XaiIntIntMap, bigint] {
-  if ((ks === null)) {
-    return [acc, unk];
-  } else {
-    const k = head(ks);
-    if ((b.has(k) && ((a.get(k) ?? null) === (b.get(k) ?? null)))) {
-      return xavA64PtrMergeA(tail(ks), a, b, crecKeep, mapPut(acc, k, (a.get(k) ?? null)), unk);
+function xavA64PtrMerge(a: XaiIntIntMap, b: XaiIntIntMap, crecKeep: bigint, unk0: bigint): [XaiIntIntMap, bigint] {
+  const r1 = al_map_fold(((st: [XaiIntIntMap, bigint], k: bigint, va: bigint): [XaiIntIntMap, bigint] => {
+    if ((b.has(k) && (va === (b.get(k) ?? null)))) {
+      return cons(mapPut(st[0], k, va), st[1]);
     } else if ((!((crecKeep & xavBit(k)) === 0n))) {
-      return xavA64PtrMergeA(tail(ks), a, b, crecKeep, acc, unk);
+      return st;
     } else {
-      return xavA64PtrMergeA(tail(ks), a, b, crecKeep, acc, (unk | xavBit(k)));
+      return cons(st[0], (st[1] | xavBit(k)));
     }
-  }
+  }), cons(new Map(), unk0), a);
+  const unk2 = al_map_fold(((u: bigint, k: bigint, _vb: any): bigint => {
+    if (a.has(k)) {
+      return u;
+    } else {
+      return (u | xavBit(k));
+    }
+  }), tail(r1), b);
+  return [head(r1), unk2];
 }
 
 /** Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`. */
 // local
-function xavA64TcCrecMask(ks: XaiIntList, tc: XaiIntIntMap, acc: bigint): bigint {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const k = head(ks);
-    return xavA64TcCrecMask(tail(ks), tc, (((tc.get(k) ?? null) === 8704n) ? (acc | xavBit(k)) : acc));
-  }
+function xavA64TcCrecMask(tc: XaiIntIntMap): bigint {
+  return al_map_fold(((acc: bigint, k: bigint, v: bigint): bigint => {
+    if ((v === 8704n)) {
+      return (acc | xavBit(k));
+    } else {
+      return acc;
+    }
+  }), 0n, tc);
 }
 
 /** Merge two AArch64 abstract states at a CFG join; fails closed when stack depth or frame status disagrees. */
@@ -2637,17 +2623,9 @@ function xavA64StMerge(a: readonly unknown[], b: readonly unknown[], fnName: str
   } else if (al_eq(xavA64HstkMerge(al_at(a, 26n), al_at(b, 26n)), sym("unk"))) {
     return [null, a, (fnName + "@B" + al_str(blk) + ": catch handler stack mismatch at CFG merge")];
   } else {
-    const [nu, num] = (al_eq(al_at(a, 6n), al_at(b, 6n)) ? [al_at(a, 6n), al_at(a, 7n)] : (((al_at(a, 7n) & al_at(b, 7n)) === 0n) ? [new Map(), 0n] : xavA64UbndMergeLoop(mapKeys(al_at(a, 6n)), al_at(a, 6n), al_at(b, 6n), new Map(), 0n)));
-    const crecA = (al_at(a, 19n) | (
-      ((al_at(a, 20n) & 8n) === 0n)
-        ? 0n
-        : xavA64TcCrecMask(mapKeys(al_at(a, 14n)), al_at(a, 14n), 0n)
-    ));
-    const crecB = (al_at(b, 19n) | (
-      ((al_at(b, 20n) & 8n) === 0n)
-        ? 0n
-        : xavA64TcCrecMask(mapKeys(al_at(b, 14n)), al_at(b, 14n), 0n)
-    ));
+    const [nu, num] = (al_eq(al_at(a, 6n), al_at(b, 6n)) ? [al_at(a, 6n), al_at(a, 7n)] : (((al_at(a, 7n) & al_at(b, 7n)) === 0n) ? [new Map(), 0n] : xavA64UbndMerge(al_at(a, 6n), al_at(b, 6n))));
+    const crecA = (al_at(a, 19n) | (((al_at(a, 20n) & 8n) === 0n) ? 0n : xavA64TcCrecMask(al_at(a, 14n))));
+    const crecB = (al_at(b, 19n) | (((al_at(b, 20n) & 8n) === 0n) ? 0n : xavA64TcCrecMask(al_at(b, 14n))));
     const ncrec = (crecA & crecB);
     const notCrec = (ncrec ^ 2147483647n);
     const diffBm = (((al_at(a, 17n) ^ al_at(b, 17n)) | ((al_at(a, 18n) ^ al_at(b, 18n)) | (crecA ^ crecB))) & notCrec);
@@ -2656,21 +2634,18 @@ function xavA64StMerge(a: readonly unknown[], b: readonly unknown[], fnName: str
   al_eq(al_at(a, 14n), al_at(b, 14n))
     ? [al_at(a, 14n), (unk0 & notCrec)]
     : (() => {
-      const [ntc0, unk1] = xavA64PtrMergeA(mapKeys(al_at(a, 14n)), al_at(a, 14n), al_at(b, 14n), ncrec, new Map(), unk0);
-      return [ntc0, (xavA64PtrOnlyBLoop(mapKeys(al_at(b, 14n)), al_at(a, 14n), unk1) & notCrec)];
+      const [ntc0, unk1] = xavA64PtrMerge(al_at(a, 14n), al_at(b, 14n), ncrec, unk0);
+      return [ntc0, (unk1 & notCrec)];
     })()
 );
     const [nstk, unk3] = (
   al_eq(al_at(a, 15n), al_at(b, 15n))
     ? [al_at(a, 15n), unk1b]
-    : (() => {
-      const [nstk0, unk2] = xavA64PtrMergeA(mapKeys(al_at(a, 15n)), al_at(a, 15n), al_at(b, 15n), 0n, new Map(), unk1b);
-      return [nstk0, xavA64PtrOnlyBLoop(mapKeys(al_at(b, 15n)), al_at(a, 15n), unk2)];
-    })()
+    : xavA64PtrMerge(al_at(a, 15n), al_at(b, 15n), 0n, unk1b)
 );
-    const csSaves = (al_eq(al_at(a, 5n), al_at(b, 5n)) ? al_at(a, 5n) : (((al_len(al_at(a, 5n)) === 0n) || (al_len(al_at(b, 5n)) === 0n)) ? new Map() : xavA64MapEqInterLoop(mapKeys(al_at(a, 5n)), al_at(a, 5n), al_at(b, 5n), new Map())));
+    const csSaves = (al_eq(al_at(a, 5n), al_at(b, 5n)) ? al_at(a, 5n) : (((al_len(al_at(a, 5n)) === 0n) || (al_len(al_at(b, 5n)) === 0n)) ? new Map() : xavA64MapEqInter(al_at(a, 5n), al_at(b, 5n))));
     const hpPre = xavA64HpPreMerge(al_at(a, 8n), al_at(b, 8n));
-    const consts0 = (al_eq(al_at(a, 13n), al_at(b, 13n)) ? al_at(a, 13n) : (((al_len(al_at(a, 13n)) === 0n) || (al_len(al_at(b, 13n)) === 0n)) ? new Map() : xavA64MapEqInterLoop(mapKeys(al_at(a, 13n)), al_at(a, 13n), al_at(b, 13n), new Map())));
+    const consts0 = (al_eq(al_at(a, 13n), al_at(b, 13n)) ? al_at(a, 13n) : (((al_len(al_at(a, 13n)) === 0n) || (al_len(al_at(b, 13n)) === 0n)) ? new Map() : xavA64MapEqInter(al_at(a, 13n), al_at(b, 13n))));
     const consts = xavA64MergeOcConsts(
       xavA64MergeDiscConsts(
         consts0,
@@ -3135,19 +3110,19 @@ function xavA64StepFuel(ins: readonly unknown[], st: readonly unknown[], wmask: 
   }
 }
 
-/** Invalidate any callee-saved slot entry in `cs-saves` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`). */
+/** Drop callee-saved slot records in `cs` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`). */
 // local
-function xavA64InvalCsSlots(ks: XaiIntList, cs: XaiIntIntMap, lo: bigint, hi: bigint, keep1: bigint, keep2: bigint): XaiIntIntMap {
-  if ((ks === null)) {
+function xavA64InvalCsSlots(cs: XaiIntIntMap, lo: bigint, hi: bigint, keep1: bigint, keep2: bigint): XaiIntIntMap {
+  if ((al_len(cs) === 0n)) {
     return cs;
   } else {
-    const r = head(ks);
-    const off = (cs.get(r) ?? null);
-    if (((!(r === keep1)) && (!(r === keep2)) && (off < hi) && (al_wrap((off + 8n)) > lo))) {
-      return xavA64InvalCsSlots(tail(ks), mapDel(cs, r), lo, hi, keep1, keep2);
-    } else {
-      return xavA64InvalCsSlots(tail(ks), cs, lo, hi, keep1, keep2);
-    }
+    return al_map_fold(((acc: XaiIntIntMap, r: bigint, off: bigint): XaiIntIntMap => {
+      if (((!(r === keep1)) && (!(r === keep2)) && (off < hi) && (al_wrap((off + 8n)) > lo))) {
+        return mapDel(acc, r);
+      } else {
+        return acc;
+      }
+    }), cs, cs);
   }
 }
 
@@ -3171,7 +3146,7 @@ function xavA64StepCs(ins: readonly unknown[], st: readonly unknown[], wmask: bi
         al_bool((rt >= 19n)) &&
         (al_bool((rt <= 25n)) && al_bool(((dirty & xavBit(al_wrap((rt - 19n)))) === 0n)))
       );
-      const s1 = xavA64InvalCsSlots(mapKeys(saves), saves, off, al_wrap((off + 8n)), (al_truthy(isSave) ? rt : -1n), -1n);
+      const s1 = xavA64InvalCsSlots(saves, off, al_wrap((off + 8n)), (al_truthy(isSave) ? rt : -1n), -1n);
       return [dirty, (al_truthy(isSave) ? mapPut(s1, rt, off) : s1)];
     }
   } else if (al_eq(op, sym("stp-off"))) {
@@ -3190,7 +3165,7 @@ function xavA64StepCs(ins: readonly unknown[], st: readonly unknown[], wmask: bi
         al_bool((r2 >= 19n)) &&
         (al_bool((r2 <= 25n)) && al_bool(((dirty & xavBit(al_wrap((r2 - 19n)))) === 0n)))
       );
-      const s0 = xavA64InvalCsSlots(mapKeys(saves), saves, off, al_wrap((off + 16n)), (al_truthy(s1Ok) ? r1 : -1n), (al_truthy(s2Ok) ? r2 : -1n));
+      const s0 = xavA64InvalCsSlots(saves, off, al_wrap((off + 16n)), (al_truthy(s1Ok) ? r1 : -1n), (al_truthy(s2Ok) ? r2 : -1n));
       const s1 = (al_truthy(s1Ok) ? mapPut(s0, r1, off) : s0);
       const s2 = (al_truthy(s2Ok) ? mapPut(s1, r2, al_wrap((off + 8n))) : s1);
       return [dirty, s2];
@@ -3264,7 +3239,7 @@ function xavA64StepCs(ins: readonly unknown[], st: readonly unknown[], wmask: bi
     const [isStk, boff] = (al_truthy(isSt) ? xavA64StkBaseOff(base, st) : [null, 0n]);
     const s1 = (
       al_truthy(isStk)
-        ? xavA64InvalCsSlots(mapKeys(saves), saves, al_wrap((boff + lo)), al_wrap((boff + hi)), -1n, -1n)
+        ? xavA64InvalCsSlots(saves, al_wrap((boff + lo)), al_wrap((boff + hi)), -1n, -1n)
         : saves
     );
     const csW = ((wmask >> 19n) & 127n);
@@ -6184,7 +6159,7 @@ function xavA64UnwindEdges(st: readonly unknown[], h: unknown, fnName: string, i
       return [true, [
         cons(
           head(e),
-          xavA64MkSt(hsp, true, true, hfp, 32767n, xavA64InvalCsSlots(mapKeys(al_at(st, 5n)), al_at(st, 5n), -1099511627776n, hsp, -1n, -1n), new Map(), 0n, new Map(), 0n, 0n, 0n, 0n, new Map(), mapPut(new Map(), 28n, 0n), new Map(), xavA64HdlUnkM(st, trapP), 0n, 0n, 0n, 31744n, 0n, xavA64HdlEligM(st, trapP), ((al_len(al_at(st, 23n)) === 0n) ? al_at(st, 23n) : xavA64DelBelow(al_at(st, 23n), hsp)), al_at(st, 24n), xavA64HdlSaM(st, trapP), cons(sym("h"), tail(tail(h))), 0n, al_at(st, 28n), 0n, 0n, xavA64HdlHdlv(st), xavUsDropBelow(al_at(st, 32n), hsp), (al_at(st, 33n) & (al_truthy(trapP) ? 2415918849n : 2415918848n)))
+          xavA64MkSt(hsp, true, true, hfp, 32767n, xavA64InvalCsSlots(al_at(st, 5n), -1099511627776n, hsp, -1n, -1n), new Map(), 0n, new Map(), 0n, 0n, 0n, 0n, new Map(), mapPut(new Map(), 28n, 0n), new Map(), xavA64HdlUnkM(st, trapP), 0n, 0n, 0n, 31744n, 0n, xavA64HdlEligM(st, trapP), ((al_len(al_at(st, 23n)) === 0n) ? al_at(st, 23n) : xavA64DelBelow(al_at(st, 23n), hsp)), al_at(st, 24n), xavA64HdlSaM(st, trapP), cons(sym("h"), tail(tail(h))), 0n, al_at(st, 28n), 0n, 0n, xavA64HdlHdlv(st), xavUsDropBelow(al_at(st, 32n), hsp), (al_at(st, 33n) & (al_truthy(trapP) ? 2415918849n : 2415918848n)))
         )
       ], ""];
     }
@@ -7003,7 +6978,8 @@ export function xavA64VerifyFormRt(form: unknown, rtTbls: readonly unknown[]): [
             xavT2RawMvSet(mirFns, lmod),
             allowPriv
           ];
-          const [okM, msgM, mf, mi] = xavA64VerifyFnsLoop(mirFns, entries, strictP, roots, cfgm, ctx, 0n, 0n, xavA64CspPrepForm(form, lmod, mirFns, rtTbls));
+          const [apfix, rpfix, clofix] = xavA64GcMirFixMod(mirFns, lmod, cfgm, xavRtStrictNoallocSet());
+          const [okM, msgM, mf, mi] = xavA64VerifyFnsLoop(mirFns, entries, strictP, roots, cfgm, ctx, 0n, 0n, xavA64CspPrepFormFix(form, lmod, mirFns, rtTbls, rpfix, apfix, clofix));
           if ((!al_truthy(okM))) {
             return [null, xavA64MirFailMsg(mirFns, lmod, v2P, mode, msgM), al_wrap((nfH + nfL)), mf, mi];
           } else {
@@ -7011,7 +6987,7 @@ export function xavA64VerifyFormRt(form: unknown, rtTbls: readonly unknown[]): [
             if ((!al_truthy(okT2))) {
               return [null, ("[" + mode + " A64-MIR-T2] " + msgT2), al_wrap((nfH + nfL)), mf, mi];
             } else {
-              const [okGc, msgGc] = xavA64GcR14VerifyMod(mirFns, lmod, cfgm, xavRtStrictNoallocSet());
+              const [okGc, msgGc] = xavA64GcR14VerifyModFix(mirFns, lmod, cfgm, xavRtStrictNoallocSet(), apfix, rpfix, clofix);
               if ((!al_truthy(okGc))) {
                 return [null, ("[" + mode + " A64-MIR-GC] " + msgGc), al_wrap((nfH + nfL)), mf, mi];
               } else {

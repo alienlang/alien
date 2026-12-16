@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 98 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 99 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -733,17 +733,31 @@ def xav_a64_r703_fxv_gc_esc_dump(fname: str) -> list[Any]:
 # local
 def xav_a64_r703_rawmv_dump(fname: str, nonfix_p: bool) -> list[Any]:
     cnm = (fname + "_cal")
-    cins = [
-        [sym("lbl"), cnm],
-        [sym("cbnz"), 1, ".Lb1"],
-        [sym("movz"), 0, 8, 0],
-        [sym("movz"), 1, 16, 0],
-        [sym("ret")],
-        [sym("lbl"), ".Lb1"],
-        [sym("movz"), 0, 8, 0],
-        ([sym("mov-rr"), 1, 0] if al_truthy(nonfix_p) else [sym("movz"), 1, 24, 0]),
-        [sym("ret")]
-    ]
+    cins = (
+        [
+            [sym("lbl"), cnm],
+            [sym("cbnz"), 1, ".Lb1"],
+            [sym("movz"), 0, 8, 0],
+            [sym("movz"), 1, 16, 0],
+            [sym("ret")],
+            [sym("lbl"), ".Lb1"],
+            [sym("mov-rr"), 1, 0],
+            [sym("movz"), 0, 8, 0],
+            [sym("ret")]
+        ]
+        if al_truthy(nonfix_p)
+        else [
+            [sym("lbl"), cnm],
+            [sym("cbnz"), 1, ".Lb1"],
+            [sym("movz"), 0, 8, 0],
+            [sym("movz"), 1, 16, 0],
+            [sym("ret")],
+            [sym("lbl"), ".Lb1"],
+            [sym("movz"), 0, 8, 0],
+            [sym("movz"), 1, 24, 0],
+            [sym("ret")]
+        ]
+    )
     minss = [
         [sym("lbl"), fname],
         [sym("stp-pre"), 29, 30, 31, -2],
@@ -879,13 +893,12 @@ def xav_a64_r703_rawmv_dump(fname: str, nonfix_p: bool) -> list[Any]:
                                 [0, 0, sym("main"), 1, 2],
                                 [1, 0, sym("main"), 2, 3],
                                 [1, 1, sym("main"), 3, 4],
-                                [1, 2, sym("main"), 4, 5],
-                                [2, 0, sym("main"), 5, 7]
+                                [1, 2, sym("main"), 4, 5]
                             ],
                             (
-                                [[2, 1, sym("main"), 7, 9]]
+                                [[2, 0, sym("main"), 5, 8], [2, 1, sym("main"), 8, 9]]
                                 if al_truthy(nonfix_p)
-                                else [[2, 1, sym("main"), 7, 8], [2, 2, sym("main"), 8, 9]]
+                                else [[2, 0, sym("main"), 5, 7], [2, 1, sym("main"), 7, 8], [2, 2, sym("main"), 8, 9]]
                             )
                         ),
                         (
@@ -895,7 +908,7 @@ def xav_a64_r703_rawmv_dump(fname: str, nonfix_p: bool) -> list[Any]:
                                 ["c", [[sym("main"), -2, 0]], "x1"],
                                 ["a", [[sym("main"), 2, 0]], "x0"],
                                 ["b", [[sym("main"), 3, 0]], "x1"],
-                                ["a2", [[sym("main"), 6, 0]], "x0"]
+                                ["a2", [[sym("main"), 7, 0]], "x0"]
                             ]
                             if al_truthy(nonfix_p)
                             else [
@@ -1875,36 +1888,62 @@ def xav_a64_r14_phi_dump(prefix: str, mode: str) -> list[Any]:
             [sym("ret"), sym("r")]
         ]
     ]))
+    h_ins = ([
+        [sym("lbl"), hnm],
+        [sym("cbnz"), 1, ".L1"],
+        [sym("movz"), 0, 0, 0],
+        [sym("b"), hnm],
+        [sym("lbl"), ".L1"],
+        [sym("ret")]
+    ] if al_eq(mode, sym("entry")) else ([
+        [sym("lbl"), hnm],
+        [sym("cbnz"), 2, ".L1"],
+        [sym("movz"), 0, 16, 0],
+        [sym("lbl"), ".L1"],
+        [sym("ret")]
+    ] if al_eq(mode, sym("ok")) else [
+        [sym("lbl"), hnm],
+        [sym("cbnz"), 2, ".L1"],
+        [sym("mov-rr"), 0, 1],
+        [sym("lbl"), ".L1"],
+        [sym("ret")]
+    ]))
+    c_pre = ([[sym("movz"), 0, 8, 0], [sym("movz"), 1, 16, 0]] if al_eq(mode, sym("ok")) else None)
     return [
         sym("xa-air-a64-mir-dump"),
         "a64-r14-phi",
         None,
         [sym("air-module"), sym("m"), h_air, c_air],
         [
-            [hnm, 0, 16, True, [[sym("lbl"), hnm], [sym("ret")]], None],
+            [hnm, 0, 16, True, h_ins, None],
             [
                 cnm,
                 2,
                 32,
                 True,
-                [
-                    [sym("lbl"), cnm],
-                    [sym("stp-pre"), 29, 30, 31, -2],
-                    [sym("mov-rr"), 29, 31],
-                    [sym("sub-i"), 31, 31, 32],
-                    [sym("movz"), 16, 2, 0],
-                    [sym("stp-off"), 19, 16, 29, -2],
-                    [sym("movz"), 16, 7, 0],
-                    [sym("stur-x"), 16, 29, -24],
-                    [sym("bl"), hnm],
-                    [sym("add-i"), 1, 0, 8],
-                    [sym("stur-x"), 1, 29, -24],
-                    [sym("bl"), "rt_b_cons"],
-                    [sym("ldur-x"), 19, 29, -16],
-                    [sym("mov-rr"), 31, 29],
-                    [sym("ldp-post"), 29, 30, 31, 2],
-                    [sym("ret")]
-                ],
+                append(
+                    [
+                        [sym("lbl"), cnm],
+                        [sym("stp-pre"), 29, 30, 31, -2],
+                        [sym("mov-rr"), 29, 31],
+                        [sym("sub-i"), 31, 31, 32],
+                        [sym("movz"), 16, 2, 0],
+                        [sym("stp-off"), 19, 16, 29, -2],
+                        [sym("movz"), 16, 7, 0],
+                        [sym("stur-x"), 16, 29, -24]
+                    ],
+                    c_pre,
+                    [
+                        [sym("bl"), hnm],
+                        [sym("add-i"), 1, 0, 8],
+                        [sym("stur-x"), 1, 29, -24],
+                        [sym("bl"), "rt_b_cons"],
+                        [sym("ldur-x"), 19, 29, -16],
+                        [sym("mov-rr"), 31, 29],
+                        [sym("ldp-post"), 29, 30, 31, 2],
+                        [sym("ret")]
+                    ]
+                ),
                 None
             ]
         ]
@@ -4435,7 +4474,7 @@ def xav_a64_neg_r703_cases() -> list[Any]:
             "a64-csp-neg-c0-gcok-tag0-param",
             None,
             xav_a64_csp_c0_gcok_dump("xfn_r5ub_n3"),
-            "x24 read after a safepoint left it stale"
+            "val tp live across a cold safepoint is in no root register or GC slot"
         ],
         [
             "a64-csp-neg-andbm-gap-src-clob",
@@ -8521,6 +8560,41 @@ def xav_a64_csp_neg_tstbm_slot_cases() -> list[Any]:
         ]
     ]
 
+# Negative A-CSP fixture pinning `xav-a64-csp-tmap-join` against cross-join copy-ID collision (double-diamond):
+# Diamond 1 links `x23 == x24` under canonical id `cid = 201000323`; Diamond 2 keeps `x24 = cid` while merging
+# `(x23, x25)` from `(cid, x2)` (`min_k = 323` -> same `cid`). Guarding `x24` must never mark `x23` as `tag0`.
+# local
+def xav_a64_csp_neg_tmap_cid_cases() -> list[Any]:
+    return [
+        [
+            "a64-csp-neg-tmap-join-cid-collision",
+            None,
+            xav_a64_csp_r1574_dump(
+                "xfn_tmcol_n1",
+                [
+                    [sym("cbnz"), 3, ".Ld1b"],
+                    [sym("mov-rr"), 23, 0],
+                    [sym("mov-rr"), 24, 0],
+                    [sym("b"), ".Lj1"],
+                    [sym("lbl"), ".Ld1b"],
+                    [sym("mov-rr"), 23, 1],
+                    [sym("mov-rr"), 24, 1],
+                    [sym("lbl"), ".Lj1"],
+                    [sym("cbnz"), 4, ".Ld2b"],
+                    [sym("mov-rr"), 25, 23],
+                    [sym("b"), ".Lj2"],
+                    [sym("lbl"), ".Ld2b"],
+                    [sym("mov-rr"), 23, 2],
+                    [sym("mov-rr"), 25, 2],
+                    [sym("lbl"), ".Lj2"],
+                    [sym("and-bm"), 11, 24, 0, 2],
+                    [sym("cbnz"), 11, ".Ldone"]
+                ]
+            ),
+            "x23 read after a safepoint left it stale"
+        ]
+    ]
+
 # All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 # local
 def xav_a64_neg_csp_cases() -> list[Any]:
@@ -8558,7 +8632,10 @@ def xav_a64_neg_csp_cases() -> list[Any]:
                                                                     xav_a64_csp_neg_fx_cmp_cases(),
                                                                     append(
                                                                         xav_a64_csp_neg_tstbm_slot_cases(),
-                                                                        append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                                        append(
+                                                                            xav_a64_csp_neg_tmap_cid_cases(),
+                                                                            append(xav_a64_neg_wrap_cases(), xav_a64_neg_x27_pin_cases())
+                                                                        )
                                                                     )
                                                                 )
                                                             )

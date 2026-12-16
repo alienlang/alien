@@ -103,7 +103,7 @@ function xcaTcOff(b, disp) {
   const rs = xctRs(b);
   if (((!(rs === null)) &&
     rs.has("tcb") &&
-    (xavListLen(mapKeys(rs)) === 1n) &&
+    (al_len(rs) === 1n) &&
     numberp(xctPo(b)) &&
     (xctSo(b) === null))) {
     return xcbFxAdd(xctPo(b), disp);
