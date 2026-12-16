@@ -223,7 +223,7 @@
   ;; Counts distinct ids in xs, tracking which ids have already been seen.
   (def- distinct-count-loop ((xs (list i64)) (seen (map i64 bool))) -> i64
     (if (null xs)
-      (length (map-keys seen))
+      (len seen)
       (distinct-count-loop (cdr xs) (put seen (car xs) t))))
 
   ;; Returns t iff every id in xs lies in [0, rows).

@@ -141,51 +141,6 @@
     (data-bytes str))
 
   ;; ---------------------------------------------------------------------------
-  ;; Fast O(log N) Sorting Helpers for i64 PK Lists (100% Tail-Recursive)
-  ;; ---------------------------------------------------------------------------
-
-  ;; True iff xs is already non-decreasing (100% tail-recursive).
-  (def- i64-sorted-p ((xs (list i64))) -> bool
-    (cond
-      ((or (null xs) (null (cdr xs))) t)
-      ((fx> (car xs) (car (cdr xs))) nil)
-      (t (i64-sorted-p (cdr xs)))))
-
-  ;; Prepend rev in reverse onto tail (100% tail-recursive).
-  (def- rev-onto-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
-    (if (null rev) tail (rev-onto-i64 (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two ascending i64 lists (100% tail-recursive).
-  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (rev-onto-i64 acc b))
-      ((null b) (rev-onto-i64 acc a))
-      ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
-      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
-
-  ;; Wrap each key into a singleton run (100% tail-recursive).
-  (def- to-i64-runs ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
-    (if (null xs) (reverse acc) (to-i64-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Pairwise merge adjacent i64 runs (100% tail-recursive).
-  (def- merge-i64-pairs ((rs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-    (cond
-      ((null rs) (reverse acc))
-      ((null (cdr rs)) (reverse (cons (car rs) acc)))
-      (t (merge-i64-pairs (cdr (cdr rs)) (cons (merge-i64 (car rs) (car (cdr rs)) nil) acc)))))
-
-  ;; Bottom-up O(n log n) merge sort for i64 lists (100% tail-recursive).
-  (def- sort-i64-runs ((rs (list (list i64)))) -> (list i64)
-    (cond
-      ((null rs) nil)
-      ((null (cdr rs)) (car rs))
-      (t (sort-i64-runs (merge-i64-pairs rs nil)))))
-
-  ;; Sort an i64 list ascending in O(n log n) time (O(n) fast path when already sorted).
-  (def- sort-i64-fast ((xs (list i64))) -> (list i64)
-    (if (i64-sorted-p xs) xs (sort-i64-runs (to-i64-runs xs nil))))
-
-  ;; ---------------------------------------------------------------------------
   ;; Canonical Row-Value Payload Sizing & ADRS v2 Sniff
   ;; ---------------------------------------------------------------------------
 
@@ -879,14 +834,15 @@
                                     (tombs (map i64 bool))) -> (res/Result (map i64 dbt/DbRow) cd/CodecErr)
     (vv/vblkresult-val (row-seg-materialize-overlay-vcache view tid delta tombs (empty-eager-vc))))
 
-  ;; Collect keys in [lo-pk, hi-pk] from ks (100% tail-recursive).
+  ;; Collect ascending keys in [lo-pk, hi-pk] from ascending ks, preserving ascending order in O(n) (100% tail-recursive).
   (def- filter-keys-in-range ((ks (list i64)) (lo-pk i64) (hi-pk i64) (acc (list i64))) -> (list i64)
     (if (null ks)
-      acc
+      (reverse acc)
       (let ((k (car ks)))
-        (if (and (fx>= k lo-pk) (fx<= k hi-pk))
-          (filter-keys-in-range (cdr ks) lo-pk hi-pk (cons k acc))
-          (filter-keys-in-range (cdr ks) lo-pk hi-pk acc)))))
+        (cond
+          ((fx> k hi-pk) (reverse acc))
+          ((fx>= k lo-pk) (filter-keys-in-range (cdr ks) lo-pk hi-pk (cons k acc)))
+          (t (filter-keys-in-range (cdr ks) lo-pk hi-pk acc))))))
 
   ;; Take up to limit rows from sorted delta keys dks (100% tail-recursive).
   (def- take-delta-rows ((dks (list i64)) (delta (map i64 dbt/DbRow)) (limit i64) (cnt i64)
@@ -948,7 +904,7 @@
       -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) i64) cd/CodecErr))
     (if (or (fx> lo-pk hi-pk) (fx<= limit 0))
       (vv/make-vblkresult vcache nil nil (res/Ok (cons nil 0)))
-      (let ((dks (sort-i64-fast (filter-keys-in-range (map-keys delta) lo-pk hi-pk nil))))
+      (let ((dks (filter-keys-in-range (map-keys delta) lo-pk hi-pk nil)))
         (if (null view)
           (vv/make-vblkresult vcache nil nil (res/Ok (cons (take-delta-rows dks delta limit 0 nil) 0)))
           (let ((td (row-seg-find-table view tid)))
@@ -990,49 +946,13 @@
           (values 0 0 nil)
           (check-rows-v2 (cdr rs) t pk (fx+ cnt 1) (fx+ dbytes (row-vals-enc-size r)))))))
 
-  ;; In-place sift-down on affine !i64-vec max-heap v[0..end) starting at root (100% tail-recursive, 0 alloc).
-  (def- heap-sift-i64 ((v !i64-vec) (root i64) (end i64)) -> !i64-vec
-    (let ((left (fx+ (fxshl root 1) 1)))
-      (if (fx>= left end)
-        v
-        (let* ((right (fx+ left 1))
-               (rv (i64-vec-ref v root))
-               (lv (i64-vec-ref v left))
-               (swap0 (if (fx> lv rv) left root))
-               (sv0 (if (fx> lv rv) lv rv))
-               (swap (if (and (fx< right end) (fx> (i64-vec-ref v right) sv0)) right swap0)))
-          (if (fx= swap root)
-            v
-            (let* ((swv (i64-vec-ref v swap))
-                   ((v1 !i64-vec) (i64-vec-set v root swv))
-                   ((v2 !i64-vec) (i64-vec-set v1 swap rv)))
-              (heap-sift-i64 v2 swap end)))))))
+  ;; Copy already-sorted i64 list into affine !i64-vec in O(n) without re-sorting.
+  (def- fill-sorted-i64-vec ((xs (list i64)) (i i64) (v !i64-vec)) -> i64-vec
+    (if (null xs) v (fill-sorted-i64-vec (cdr xs) (fx+ i 1) (i64-vec-set v i (car xs)))))
 
-  ;; Build max-heap bottom-up on v[0..n) from i down to 0 (100% tail-recursive).
-  (def- heap-build-i64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx< i 0) v (heap-build-i64 (heap-sift-i64 v i n) (fx- i 1) n)))
-
-  ;; Extract max elements from v[0..end) into ascending sorted order (100% tail-recursive).
-  (def- heap-extract-i64 ((v !i64-vec) (end i64)) -> !i64-vec
-    (if (fx<= end 1)
-      v
-      (let* ((e1 (fx- end 1))
-             (top (i64-vec-ref v 0))
-             (last (i64-vec-ref v e1))
-             ((v1 !i64-vec) (i64-vec-set v 0 last))
-             ((v2 !i64-vec) (i64-vec-set v1 e1 top)))
-        (heap-extract-i64 (heap-sift-i64 v2 0 e1) e1))))
-
-  ;; Copy i64 list into affine !i64-vec while checking if already strictly ascending (returns (values vec sorted?)).
-  (def- fill-i64-vec ((xs (list i64)) (i i64) (has-prev bool) (prev i64) (sorted bool) (v !i64-vec)) -> i64-vec
-    (if (null xs)
-      (if sorted v (heap-extract-i64 (heap-build-i64 v (fx- (fxshr i 1) 1) i) i))
-      (let ((x (car xs)))
-        (fill-i64-vec (cdr xs) (fx+ i 1) t x (and sorted (or (not has-prev) (fx> x prev))) (i64-vec-set v i x)))))
-
-  ;; Collect and sort an i64 list into an unboxed ascending i64-vec in O(n log n) with 0 cons cells (O(n) if sorted).
-  (def- sort-i64-to-vec ((xs (list i64)) (n i64)) -> i64-vec
-    (if (fx<= n 0) (i64-vec-make 0 0) (fill-i64-vec xs 0 nil 0 t (i64-vec-make n 0))))
+  ;; Convert an already-sorted i64 list of length n into an unboxed i64-vec in O(n) (0 sort).
+  (def- list-to-i64-vec ((xs (list i64)) (n i64)) -> i64-vec
+    (if (fx<= n 0) (i64-vec-make 0 0) (fill-sorted-i64-vec xs 0 (i64-vec-make n 0))))
 
   ;; Encode sorted rows of one table into PK buffer, unboxed i32-vec rel-offs, and row-data buffer (tail-rec).
   (def- enc-table-rows-loop ((rs (list dbt/DbRow)) (i i64) (pk-sb !strbuf)
@@ -1491,13 +1411,12 @@
                  ((dat1 !strbuf) (cd/push-row-vals! dat-sb vs)))
             (enc-delta-vec-loop pks (fx+ i 1) nr delta pk1 (i32-vec-set offs i rel) dat1))))))
 
-  ;; Pre-encode one delta-only RowSegSrc table in 1 pass over in-place sorted i64-vec PKs (0 cons sort, 1 row pass!).
+  ;; Pre-encode one delta-only RowSegSrc table in 1 pass over canonical ascending map-keys (0 sort, 1 row pass!).
   (def- enc-one-src-delta ((tid i64) (delta (map i64 dbt/DbRow))) -> (res/Result EncTableBlk cd/CodecErr)
-    (let* ((ks (map-keys delta))
-           (nr (len ks)))
+    (let ((nr (len delta)))
       (if (fx> nr (val/MAX-TABLE-ROWS))
         (res/Err (cd/CodecBadArg))
-        (let ((pks (sort-i64-to-vec ks nr)))
+        (let ((pks (list-to-i64-vec (map-keys delta) nr)))
           (match (enc-delta-vec-loop pks 0 nr delta (strbuf-new (fx* nr 8))
                                      (i32-vec-make (fx+ nr 1) 0) (strbuf-new (fx* nr 96)))
             ((res/Err e) (res/Err e))
@@ -1525,7 +1444,7 @@
                 ((res/Ok _)
                  (if (and (fx= (map-len delta) 0) (fx= (map-len tombs) 0))
                    (enc-unchanged-base-vc vw td vc1 d1)
-                   (let* ((dks (sort-i64-fast (map-keys delta)))
+                   (let* ((dks (map-keys delta))
                           (rc (count-merged-table-vc vw td 0 dks delta tombs nil 0 0 0 vc1 d1))
                           (vc2 (vv/vblkresult-vcache rc))
                           (d2 (vv/vblkresult-dirty rc)))
@@ -1669,7 +1588,7 @@
              ((fx> nr (val/MAX-TABLE-ROWS)) (res/Err (cd/CodecBadArg)))
              ((fx= nr 0) (enc-one-src-delta tid delta))
              (t
-              (let* ((cids (sort-i64-to-vec (map-keys chunks) nc))
+              (let* ((cids (list-to-i64-vec (map-keys chunks) nc))
                      (fast (enc-delta-chunks-loop cids 0 nc chunks 0 (vec-make 0 nil) 64 0 nr (strbuf-new (fx* nr 8))
                                                   (i32-vec-make (fx+ nr 1) 0) (strbuf-new (fx* nr 96)))))
                 (if (null fast)

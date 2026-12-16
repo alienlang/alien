@@ -42,13 +42,15 @@
     (SegParam (name str) (kind ParamKind))
     (SegWild (name str)))
 
-  ;; One immutable trie node: exact static children (both map + flat list + 128-entry ASCII first-byte fast table
-  ;; for O(1) unique-first-byte static lookup), optional single param child, and optional terminal wildcard.
+  ;; One immutable trie node: exact static children (map + flat list + 128-entry ASCII first-byte fast table
+  ;; for O(1) unique-first-byte static lookup, plus build-time static-keys cleared on freeze),
+  ;; optional single param child, and optional terminal wildcard.
   (struct TrieNode
     (handler-id (? i64))
     (statics (map str TrieNode))
     (static-list (list (pair str TrieNode)))
     (static-b0 (? (vec (? (pair str TrieNode)))))
+    (static-keys (list str))
     (param-name str)
     (param-kind ParamKind)
     (param-child (? TrieNode))
@@ -84,7 +86,7 @@
 
   ;; Empty leaf TrieNode.
   (def- empty-node () -> TrieNode
-    (make-trienode nil (map) nil nil "" (ParamStr) nil "" nil))
+    (make-trienode nil (map) nil nil nil "" (ParamStr) nil "" nil))
 
   ;; True iff s consists purely of [A-Za-z0-9_-] and is non-empty.
   (def- ident-ok-loop ((s str) (i i64) (n i64)) -> bool
@@ -161,17 +163,10 @@
       ((ParamStr) (match b ((ParamStr) t) (_ nil)))
       ((ParamI64) (match b ((ParamI64) t) (_ nil)))))
 
-  ;; Rebuild flat static child list from static map entries (enabling zero-alloc slice match at dispatch).
-  (def- statics-to-list ((m (map str TrieNode)) (ks (list str)) (acc (list (pair str TrieNode)))) -> (list (pair str TrieNode))
-    (if (null ks)
-      acc
-      (let* ((k (car ks))
-             (v (get m k)))
-        (statics-to-list m (cdr ks) (if (null v) acc (cons (cons k v) acc))))))
-
-  ;; Build a 128-entry ASCII first-byte direct-dispatch table when every static child has a unique ASCII first byte;
-  ;; returns nil on any collision or non-ASCII first byte (falling back to static-list-find).
-  (def- fill-static-b0 ((sl (list (pair str TrieNode))) (tbl (vec (? (pair str TrieNode))))) -> (? (vec (? (pair str TrieNode))))
+  ;; Build a 128-entry ASCII first-byte direct-dispatch table in place when every static child has a unique ASCII
+  ;; first byte; returns nil on any collision or non-ASCII first byte (falling back to static-list-find / statics map).
+  (def- fill-static-b0 ((sl (list (pair str TrieNode)))
+                        (tbl (!vec (? (pair str TrieNode))))) -> (? (vec (? (pair str TrieNode))))
     (if (null sl)
       tbl
       (let* ((kv (car sl))
@@ -181,7 +176,8 @@
           (let ((b0 (byte lit 0)))
             (if (or (fx>= b0 128) (not (null (at tbl b0))))
               nil
-              (fill-static-b0 (cdr sl) (vec-set tbl b0 kv))))))))
+              (let (((tbl1 (!vec (? (pair str TrieNode)))) (vec-set tbl b0 kv)))
+                (fill-static-b0 (cdr sl) tbl1))))))))
 
   ;; Build static-b0 lookup table only when a node has >= 2 static children with unique ASCII first bytes.
   (def- build-static-b0 ((sl (list (pair str TrieNode)))) -> (? (vec (? (pair str TrieNode))))
@@ -192,21 +188,23 @@
     (InsLit (parent TrieNode) (lit str))
     (InsParam (parent TrieNode) (nm str) (pk ParamKind)))
 
-  ;; Rebuild updated TrieNode chain from leaf back to root in O(1) stack.
+  ;; Rebuild updated TrieNode chain from leaf back to root in O(1) stack without rebuilding derived static tables.
   (def- trie-insert-up ((child TrieNode) (frames (list InsertStep))) -> TrieNode
     (if (null frames)
       child
       (match (car frames)
         ((InsLit node lit)
-         (let* ((st1 (put (trienode-statics node) lit child))
-                (sl1 (statics-to-list st1 (map-keys st1) nil))
-                (up (make-trienode (trienode-handler-id node) st1 sl1 (build-static-b0 sl1)
+         (let* ((st0 (trienode-statics node))
+                (ks0 (trienode-static-keys node))
+                (ks1 (if (has st0 lit) ks0 (cons lit ks0)))
+                (st1 (put st0 lit child))
+                (up (make-trienode (trienode-handler-id node) st1 nil nil ks1
                       (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                       (trienode-wild-name node) (trienode-wild-id node))))
            (trie-insert-up up (cdr frames))))
         ((InsParam node nm pk)
          (let ((up (make-trienode (trienode-handler-id node) (trienode-statics node)
-                     (trienode-static-list node) (trienode-static-b0 node)
+                     nil nil (trienode-static-keys node)
                      nm pk child (trienode-wild-name node) (trienode-wild-id node))))
            (trie-insert-up up (cdr frames)))))))
 
@@ -217,7 +215,7 @@
       (if (not (null (trienode-handler-id node)))
         (res/Err (wt/WebErrRouteConflict "duplicate route registered"))
         (res/Ok (trie-insert-up
-                  (make-trienode rid (trienode-statics node) (trienode-static-list node) (trienode-static-b0 node)
+                  (make-trienode rid (trienode-statics node) nil nil (trienode-static-keys node)
                     (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                     (trienode-wild-name node) (trienode-wild-id node))
                   frames)))
@@ -237,10 +235,65 @@
            (res/Err (wt/WebErrRouteConflict (cat "duplicate wildcard route: *" nm)))
            (res/Ok (trie-insert-up
                      (make-trienode (trienode-handler-id node) (trienode-statics node)
-                       (trienode-static-list node) (trienode-static-b0 node)
+                       nil nil (trienode-static-keys node)
                        (trienode-param-name node) (trienode-param-kind node) (trienode-param-child node)
                        nm rid)
                      frames)))))))
+
+  ;; Continuation frame for O(1)-stack iterative TrieNode freeze pass.
+  (data FreezeFrame
+    (FrParam (node TrieNode))
+    (FrStatic (node TrieNode) (pchild (? TrieNode)) (lit str)
+              (rem (list str))
+              (done-list (list (pair str TrieNode)))
+              (done-map (map str TrieNode))))
+
+  ;; Finalize one TrieNode after all its children are frozen, building static-list and static-b0 once.
+  (def- freeze-node-finish ((node TrieNode) (pchild (? TrieNode))
+                            (sl (list (pair str TrieNode))) (st (map str TrieNode))) -> TrieNode
+    (make-trienode (trienode-handler-id node) st sl (build-static-b0 sl) nil
+      (trienode-param-name node) (trienode-param-kind node) pchild
+      (trienode-wild-name node) (trienode-wild-id node)))
+
+  ;; Direct self-tail-recursive post-order freeze pass computing static-list and static-b0 once per node in O(1) stack.
+  (def- freeze-step ((entering bool) (cur TrieNode) (frames (list FreezeFrame))) -> TrieNode
+    (cond
+      (entering
+       (let ((pc (trienode-param-child cur)))
+         (if (not (null pc))
+           (freeze-step t pc (cons (FrParam cur) frames))
+           (let ((ks (trienode-static-keys cur)))
+             (if (null ks)
+               (freeze-step nil (freeze-node-finish cur nil nil (map)) frames)
+               (let ((k0 (car ks)))
+                 (freeze-step t (get-or (trienode-statics cur) k0 (empty-node))
+                   (cons (FrStatic cur nil k0 (cdr ks) nil (map)) frames))))))))
+      ((null frames) cur)
+      (t
+       (match (car frames)
+         ((FrParam parent)
+          (let ((ks (trienode-static-keys parent)))
+            (if (null ks)
+              (freeze-step nil (freeze-node-finish parent cur nil (map)) (cdr frames))
+              (let ((k0 (car ks)))
+                (freeze-step t (get-or (trienode-statics parent) k0 (empty-node))
+                  (cons (FrStatic parent cur k0 (cdr ks) nil (map)) (cdr frames)))))))
+         ((FrStatic parent pc lit rem done-list done-map)
+          (let ((dl1 (cons (cons lit cur) done-list))
+                (dm1 (put done-map lit cur)))
+            (if (null rem)
+              (freeze-step nil (freeze-node-finish parent pc dl1 dm1) (cdr frames))
+              (let ((k1 (car rem)))
+                (freeze-step t (get-or (trienode-statics parent) k1 (empty-node))
+                  (cons (FrStatic parent pc k1 (cdr rem) dl1 dm1) (cdr frames)))))))))))
+
+  ;; Freeze every method's trie once after all routes have been inserted.
+  (def- freeze-method-tries ((ms (list str)) (tries (map str TrieNode))) -> (map str TrieNode)
+    (if (null ms)
+      tries
+      (let* ((m (car ms))
+             (root (get tries m)))
+        (freeze-method-tries (cdr ms) (if (null root) tries (put tries m (freeze-step t root nil)))))))
 
   ;; Insert a parsed segment list into TrieNode, failing closed on duplicate or ambiguous sibling params (O(1) stack).
   (def- trie-insert ((node TrieNode) (segs (list PatSeg)) (rid i64)) -> (res/Result TrieNode wt/WebErr)
@@ -287,7 +340,7 @@
   ;; True iff node is a strict terminal leaf holding a handler and no child edges.
   (def- leaf-handler-id ((node TrieNode)) -> (? i64)
     (match node
-      ((TrieNode hid _ sl _ _ _ pc _ wid)
+      ((TrieNode hid _ sl _ _ _ _ pc _ wid)
        (if (and (not (null hid)) (null sl) (null pc) (null wid)) hid nil))))
 
   ;; True iff s is a non-canonical dot segment ("." or "..").
@@ -301,14 +354,14 @@
     (if (dot-lit-p lit0)
       nil
       (match node
-        ((TrieNode hid _ sl _ p0-nm p0-pk pc _ wid)
+        ((TrieNode hid _ sl _ _ p0-nm p0-pk pc _ wid)
          (if (or (not (null hid)) (not (null sl)) (null pc) (not (null wid)))
            nil
            (let ((lhid (leaf-handler-id pc)))
              (if (not (null lhid))
                (make-fastrootroute lit0 (len lit0) 1 lhid p0-nm (param-i64-p p0-pk) "" 0 "" nil)
                (match pc
-                 ((TrieNode phid _ psl _ _ _ ppc _ pwid)
+                 ((TrieNode phid _ psl _ _ _ _ ppc _ pwid)
                   (if (and (null phid) (null ppc) (null pwid) (pairp psl) (null (cdr psl)))
                     (let* ((kv1 (car psl))
                            (lit1 (car kv1))
@@ -316,7 +369,7 @@
                       (if (dot-lit-p lit1)
                         nil
                         (match n1
-                          ((TrieNode n1hid _ n1sl _ p1-nm p1-pk n1pc _ n1wid)
+                          ((TrieNode n1hid _ n1sl _ _ p1-nm p1-pk n1pc _ n1wid)
                            (if (and (null n1hid) (null n1sl) (not (null n1pc)) (null n1wid))
                              (let ((lhid2 (leaf-handler-id n1pc)))
                                (if (null lhid2)
@@ -326,9 +379,9 @@
                              nil)))))
                     nil))))))))))
 
-  ;; Populate the 128-entry GET first-byte fast table across all root static children, checking unique ASCII first
-  ;; bytes independently of whether a child compiles to a FastRootRoute (order-independent collision handling).
-  (def- fill-fast-root ((sl (list (pair str TrieNode))) (seen (vec bool)) (tbl (vec (? FastRootRoute))) (cnt i64))
+  ;; Populate the 128-entry GET first-byte fast table in place across all root static children, checking unique ASCII
+  ;; first bytes independently of whether a child compiles to a FastRootRoute (order-independent collision handling).
+  (def- fill-fast-root ((sl (list (pair str TrieNode))) (seen (!vec bool)) (tbl (!vec (? FastRootRoute))) (cnt i64))
     -> (? (vec (? FastRootRoute)))
     (if (null sl)
       (if (fx> cnt 0) tbl nil)
@@ -339,28 +392,30 @@
           (let ((b0 (byte lit 0)))
             (if (at seen b0)
               nil
-              (let ((fc (compile-fast-child lit (cdr kv)))
-                    (seen1 (vec-set seen b0 t)))
+              (let* ((fc (compile-fast-child lit (cdr kv)))
+                     ((seen1 (!vec bool)) (vec-set seen b0 t)))
                 (if (null fc)
                   (fill-fast-root (cdr sl) seen1 tbl cnt)
-                  (fill-fast-root (cdr sl) seen1 (vec-set tbl b0 fc) (fx+ cnt 1))))))))))
+                  (let (((tbl1 (!vec (? FastRootRoute))) (vec-set tbl b0 fc)))
+                    (fill-fast-root (cdr sl) seen1 tbl1 (fx+ cnt 1)))))))))))
 
   ;; Build get-fast dispatch table for a compiled GET root TrieNode (only when no root param/wildcard shadows statics).
   (def- build-get-fast ((gt (? TrieNode))) -> (? (vec (? FastRootRoute)))
     (if (null gt)
       nil
       (match gt
-        ((TrieNode _ _ sl _ _ _ pc _ wid)
+        ((TrieNode _ _ sl _ _ _ _ pc _ wid)
          (if (or (null sl) (not (null pc)) (not (null wid)))
            nil
            (fill-fast-root sl (vec-make 128 nil) (vec-make 128 nil) 0))))))
 
-  ;; Fold all RouteSpecs into a compiled immutable Router.
+  ;; Fold all RouteSpecs into a compiled immutable Router, freezing all tries in a single O(R) pass at the end.
   (def- router-build-loop ((specs (list RouteSpec)) (r Router)) -> (res/Result Router wt/WebErr)
     (if (null specs)
-      (let* ((ge (get (router-exact r) "GET"))
-             (gt (get (router-tries r) "GET")))
-        (res/Ok (make-router (router-exact r) (router-tries r) (router-methods r)
+      (let* ((tries (freeze-method-tries (router-methods r) (router-tries r)))
+             (ge (get (router-exact r) "GET"))
+             (gt (get tries "GET")))
+        (res/Ok (make-router (router-exact r) tries (router-methods r)
                   ge gt (build-get-fast gt) (router-empty-params r))))
       (match (router-add-one r (car specs))
         ((res/Err e) (res/Err e))
@@ -396,22 +451,27 @@
           (cdr kv)
           (static-list-find (cdr sl) path pos slen b0)))))
 
-  ;; O(1) ASCII first-byte lookup when static-b0 is populated, else 1-entry inline check or static-list-find.
-  (def- find-static-child ((sl (list (pair str TrieNode))) (sb0 (? (vec (? (pair str TrieNode)))))
+  ;; O(1) ASCII first-byte lookup when static-b0 is populated, 1-entry inline check, O(1) map lookup on large
+  ;; colliding fanout (> 8 children), or zero-alloc static-list-find on small colliding fanout.
+  (def- find-static-child ((st (map str TrieNode)) (sl (list (pair str TrieNode)))
+                           (sb0 (? (vec (? (pair str TrieNode)))))
                            (path str) (pos i64) (slen i64) (b0 i64)) -> (? TrieNode)
     (cond
       ((null sl) nil)
-      ((and (not (null sb0)) (fx< b0 128))
-       (let ((kv (at sb0 b0)))
-         (if (and (not (null kv)) (fx= (len (car kv)) slen) (string-eq-at path pos (car kv)))
-           (cdr kv)
-           nil)))
+      ((not (null sb0))
+       (if (fx>= b0 128)
+         nil
+         (let ((kv (at sb0 b0)))
+           (if (and (not (null kv)) (fx= (len (car kv)) slen) (string-eq-at path pos (car kv)))
+             (cdr kv)
+             nil))))
       ((null (cdr sl))
        (let* ((kv (car sl))
               (lit (car kv)))
          (if (and (fx= (byte lit 0) b0) (fx= (len lit) slen) (string-eq-at path pos lit))
            (cdr kv)
            nil)))
+      ((fx> (len st) 8) (get st (sub path pos (fx+ pos slen))))
       (t (static-list-find sl path pos slen b0))))
 
   ;; Convert reversed captured parameter list into a compact vector (fast path for 0, 1, 2 captures avoids apply).
@@ -452,7 +512,7 @@
   (def- try-static-leaf-param ((st-child TrieNode) (path str) (next i64) (n i64)
                                 (caps (list (pair str str)))) -> (pair bool (? RouteMatch))
     (match st-child
-      ((TrieNode _ _ csl _ cpname cpkind cpc _ cwid)
+      ((TrieNode _ _ csl _ _ cpname cpkind cpc _ cwid)
        (if (and (null csl) (not (null cpc)) (null cwid) (fx< (bytes-find-byte path next 47) 0))
          (let ((rlen (fx- n next)) (rb0 (byte path next)) (chid (trienode-handler-id cpc)))
            (if (or (null chid) (fx= rlen 0)
@@ -475,7 +535,7 @@
              (make-routematch wid (rev-params-vec-push c2 (cons wname (sub path p2 n))))
              (trie-match-loop nil path p2 n c2 (cdr alts))))))
       (match node
-        ((TrieNode hid _ sl sb0 pname pkind pc wname wid)
+        ((TrieNode hid st sl sb0 _ pname pkind pc wname wid)
          (if (fx>= pos n)
            (if (null hid) (trie-match-loop nil path pos n caps alts) (make-routematch hid (rev-params-vec caps)))
            (let* ((sep (bytes-find-byte path pos 47))
@@ -487,7 +547,7 @@
                      (and (fx= b0 46) (fx<= slen 2) (or (fx= slen 1) (fx= (byte path (fx+ pos 1)) 46)))
                      (and (fx>= sep 0) (fx= next n)))
                (trie-match-loop nil path pos n caps alts)
-               (let* ((st-child (find-static-child sl sb0 path pos slen b0))
+               (let* ((st-child (find-static-child st sl sb0 path pos slen b0))
                       (shid (if (and (not (null st-child)) (fx< sep 0)) (trienode-handler-id st-child) nil))
                       (st-fast (if (and (not (null st-child)) (fx>= sep 0))
                                  (try-static-leaf-param st-child path next n caps)

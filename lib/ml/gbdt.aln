@@ -664,8 +664,9 @@
           (apply-leaf-preds src (f64-vec-set dst i nxt) leaf-id leaves (fx+ i 1) n)
           (error "gbdt-fit: prediction overflowed finite f64 range")))))
 
+  ;; Computes acc * 2^k in O(1) via bit shift (returns acc when k <= 0).
   (def- pow2 ((k i64) (acc i64)) -> i64
-    (if (fx<= k 0) acc (pow2 (fx- k 1) (fx* acc 2))))
+    (if (fx<= k 0) acc (fxshl acc k)))
 
   ;; Normalize extreme gradient magnitudes (>1e50 or <1e-50) into [-1, 1] using precomputed max mg
   ;; so g^2 / (h + l2) stays finite even beside very small normalized Hessians.
@@ -674,8 +675,9 @@
       (vec (scale-f64-div gv (f64-vec-make n 0.0) mg 0 n) mg)
       (vec gv 1.0)))
 
+  ;; Fits n-trees oblivious trees in sequence into an affine !vec buffer without O(T^2) COW copies.
   (def- boost-loop ((qmat i64-vec) (y f64-vec) (w f64-vec) (preds f64-vec)
-                    (trees (vec ObliviousTree)) (t-idx i64) (n-trees i64) (depth i64) (n-final-leaves i64)
+                    (trees (!vec ObliviousTree)) (t-idx i64) (n-trees i64) (depth i64) (n-final-leaves i64)
                     (n i64) (d i64) (nb i64) (cfg GbdtCfg) (l2 f64) (min-h f64) (rng i64)) -> (vec ObliviousTree)
     (if (fx>= t-idx n-trees)
       trees
@@ -701,23 +703,41 @@
                        (gbdtcfg-lr cfg) l2 min-h g-scale (at gh 3) 0 n-final-leaves))
              (tree (make-oblivioustree depth feats-fin bins-fin leaves))
              ((pbuf2 !f64-vec) (f64-vec-make n 0.0))
-             (preds2 (apply-leaf-preds preds pbuf2 lid-fin leaves 0 n)))
-        (boost-loop qmat y w preds2 (vec-set trees t-idx tree) (fx+ t-idx 1) n-trees
+             (preds2 (apply-leaf-preds preds pbuf2 lid-fin leaves 0 n))
+             ((trees1 (!vec ObliviousTree)) (vec-set trees t-idx tree)))
+        (boost-loop qmat y w preds2 trees1 (fx+ t-idx 1) n-trees
           depth n-final-leaves n d nb cfg l2 min-h rng2))))
 
-  ;; Smallest power of two s >= x (x >= 1), capped at 2^1023 so s stays finite.
-  (def- pow2-ceil ((x f64) (s f64)) -> f64
-    (if (or (not (f64< s x)) (not (f64< s 8.98846567431158e307))) s (pow2-ceil x (f64* s 2.0))))
+  ;; Smallest power of two >= x (x > 1), capped at 2^1023 so s stays finite, in O(1) via IEEE-754 bits.
+  (def- pow2-ceil ((x f64)) -> f64
+    (cond
+      ((not (f64> x 1.0)) 1.0)
+      ((not (f64< x 8.98846567431158e307)) 8.98846567431158e307)
+      (t
+       (let* ((b (f64->bits x))
+              (exp (u64-and (u64-shr b 52) 2047))
+              (mant (u64-and b 4503599627370495)))
+         (bits->f64 (u64-shl (if (u64= mant 0) exp (u64+ exp 1)) 52))))))
 
-  ;; Largest power of two s <= x (0 < x < 1), floored at 2^-1074 so s stays positive.
-  (def- pow2-floor ((x f64) (s f64)) -> f64
-    (if (or (not (f64> s x)) (not (f64> s 5e-324))) s (pow2-floor x (f64* s 0.5))))
+  ;; Largest power of two <= x (0 < x < 1), floored at 2^-1074 so s stays positive, in O(1) via IEEE-754 bits + i64-clz.
+  (def- pow2-floor ((x f64)) -> f64
+    (cond
+      ((not (f64< x 1.0)) 1.0)
+      ((not (f64> x 5e-324)) 5e-324)
+      (t
+       (let* ((b (f64->bits x))
+              (exp (u64-and (u64-shr b 52) 2047)))
+         (if (u64> exp 0)
+           (bits->f64 (u64-shl exp 52))
+           (let* ((m0 (u64-and b 4503599627370495))
+                  (mant (if (fixnump m0) m0 1)))
+             (bits->f64 (fxshl 1 (fx- 63 (i64-clz mant))))))))))
 
   ;; Scale weights by exact power-of-two (max-w > 1 via pow2-ceil, 0 < max-w < 0.5 via pow2-floor)
   ;; so max-w stays in [0.5, 2], keeping in-range Newton steps bit-identical, and floor min-h at 5e-324.
   (def- normalize-weights ((w f64-vec) (n i64) (max-w f64) (l2 f64) (min-h f64)) -> vec
-    (let* ((s (cond ((f64> max-w 1.0) (pow2-ceil max-w 1.0))
-                    ((and (f64> max-w 0.0) (f64< max-w 0.5)) (pow2-floor max-w 1.0))
+    (let* ((s (cond ((f64> max-w 1.0) (pow2-ceil max-w))
+                    ((and (f64> max-w 0.0) (f64< max-w 0.5)) (pow2-floor max-w))
                     (t 1.0)))
            (sc (not (f64= s 1.0)))
            (ws (if sc (scale-f64-div w (f64-vec-make n 0.0) s 0 n) w))
@@ -726,6 +746,7 @@
            (mhs (if (f64> mhs0 0.0) mhs0 5e-324)))
       (vec ws l2s mhs)))
 
+  ;; Quantizes inputs, normalizes weights, and fits an oblivious GbdtModel from init-preds.
   (def- gbdt-fit-core ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64)
                        (init-preds f64-vec) (base-score f64) (max-w f64) (cfg GbdtCfg)) -> GbdtModel
     (let* ((nt (gbdtcfg-n-trees cfg))
@@ -734,7 +755,8 @@
            (qmat (gbdt-quantize-matrix x n spec))
            (wn (normalize-weights w n max-w (gbdtcfg-l2-reg cfg) (gbdtcfg-min-child-hess cfg)))
            (dummy (make-oblivioustree 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
-           (trees (boost-loop qmat y (at wn 0) init-preds (vec-make nt dummy) 0 nt depth (pow2 depth 1)
+           ((trees0 (!vec ObliviousTree)) (vec-make nt dummy))
+           (trees (boost-loop qmat y (at wn 0) init-preds trees0 0 nt depth (pow2 depth 1)
                     n d (quantspec-n-bins spec) cfg (at wn 1) (at wn 2) (gbdtcfg-seed cfg))))
       (make-gbdtmodel d base-score (gbdtcfg-loss cfg) spec trees)))
 
@@ -1068,8 +1090,9 @@
       dst
       (copy-i64-prefix src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) n)))
 
+  ;; Fits n-trees leaf-wise trees in sequence into an affine !vec buffer without O(T^2) COW copies.
   (def- lw-boost-loop ((qmat i64-vec) (y f64-vec) (w f64-vec) (preds f64-vec)
-                       (trees (vec LeafTree)) (t-idx i64) (n-trees i64) (max-leaves i64) (max-nodes i64)
+                       (trees (!vec LeafTree)) (t-idx i64) (n-trees i64) (max-leaves i64) (max-nodes i64)
                        (n i64) (d i64) (nb i64) (cfg GbdtCfg) (l2 f64) (min-h f64) (rng i64)) -> (vec LeafTree)
     (if (fx>= t-idx n-trees)
       trees
@@ -1100,10 +1123,12 @@
                      (gbdtcfg-lr cfg) l2 min-h g-scale (at gh 3) 0 nn))
              (tree (make-leaftree nn f-fin b-fin l-fin r-fin vals))
              ((pbuf !f64-vec) (f64-vec-make n 0.0))
-             (preds2 (apply-leaf-preds preds pbuf nid-fin vals 0 n)))
-        (lw-boost-loop qmat y w preds2 (vec-set trees t-idx tree) (fx+ t-idx 1) n-trees
+             (preds2 (apply-leaf-preds preds pbuf nid-fin vals 0 n))
+             ((trees1 (!vec LeafTree)) (vec-set trees t-idx tree)))
+        (lw-boost-loop qmat y w preds2 trees1 (fx+ t-idx 1) n-trees
           max-leaves max-nodes n d nb cfg l2 min-h rng2))))
 
+  ;; Quantizes inputs, normalizes weights, and fits a leaf-wise LeafGbdtModel from init-preds.
   (def- gbdt-fit-lw-core ((x f64-vec) (y f64-vec) (w f64-vec) (n i64) (d i64)
                           (init-preds f64-vec) (base-score f64) (max-leaves i64) (max-w f64)
                           (cfg GbdtCfg)) -> LeafGbdtModel
@@ -1120,7 +1145,8 @@
            (wn (normalize-weights w n max-w (gbdtcfg-l2-reg cfg) (gbdtcfg-min-child-hess cfg)))
            (dummy (make-leaftree 0 (i64-vec-make 0 0) (i64-vec-make 0 0)
                     (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
-           (trees (lw-boost-loop qmat y (at wn 0) init-preds (vec-make nt dummy) 0 nt ml max-nodes
+           ((trees0 (!vec LeafTree)) (vec-make nt dummy))
+           (trees (lw-boost-loop qmat y (at wn 0) init-preds trees0 0 nt ml max-nodes
                     n d (quantspec-n-bins spec) cfg (at wn 1) (at wn 2) (gbdtcfg-seed cfg))))
       (make-leafgbdtmodel d base-score (gbdtcfg-loss cfg) spec trees)))
 

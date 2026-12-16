@@ -143,23 +143,23 @@
         (push-chunks-u32! (strbuf-push-str! (strbuf-push-u32! sb (len c)) c) (cdr cs)))))
 
   ;; Decode nchunks length-prefixed ADMC chunks from raw[off..end) into accumulated (tid . SyncRow) pairs.
-  (def- decode-chunks-u32 ((raw str) (off i64) (end i64) (rem i64) (acc (list (pair i64 sy/SyncRow))))
-      -> (res/Result (list (pair i64 sy/SyncRow)) SyncPersistErr)
-    (if (fx<= rem 0)
-      (if (fx= off end) (res/Ok (reverse acc)) (res/Err (SpBadPayload)))
-      (if (fx> (fx+ off 4) end)
-        (res/Err (SpBadPayload))
-        (let* ((cl (bytes-u32-at raw off))
-               (nxt (fx+ (fx+ off 4) cl)))
-          (if (or (fx<= cl 0) (fx> nxt end))
-            (res/Err (SpBadPayload))
-            (match (syc/admc-decode-req (sub raw (fx+ off 4) nxt))
-              ((res/Err _) (res/Err (SpBadPayload)))
-              ((res/Ok req)
-               (match (items-to-pairs (sy/syncreq-items req) nil)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok ps)
-                  (decode-chunks-u32 raw nxt end (fx- rem 1) (append (reverse ps) acc)))))))))))
+  (def- decode-chunks-u32 ((raw str) (off i64) (end i64) (rem i64) (acc (list (pair i64 sy/SyncRow)))) -> (res/Result (list (pair i64 sy/SyncRow)) SyncPersistErr)
+    (cond
+      ((fx<= rem 0)
+       (if (fx= off end) (res/Ok (reverse acc)) (res/Err (SpBadPayload))))
+      ((fx> (fx+ off 4) end) (res/Err (SpBadPayload)))
+      (t
+       (let* ((cl (bytes-u32-at raw off))
+              (nxt (fx+ (fx+ off 4) cl)))
+         (if (or (fx<= cl 0) (fx> nxt end))
+           (res/Err (SpBadPayload))
+           (match (syc/admc-decode-req (sub raw (fx+ off 4) nxt))
+             ((res/Err _) (res/Err (SpBadPayload)))
+             ((res/Ok req)
+              (match (items-to-pairs (sy/syncreq-items req) nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok ps)
+                 (decode-chunks-u32 raw nxt end (fx- rem 1) (append (reverse ps) acc)))))))))))
 
   ;; Encode ADSM payload for ADML-OP-SYNC-MERGE:
   ;; v1 (single ADMC <= 2.5 MiB / 4k rows): "ADSM"(4) 1:u32 pt-ms:u64 admw-len:u32 admc-len:u32 admw admc.
@@ -246,9 +246,9 @@
       (reverse acc)
       (let* ((tid (car tids))
              (st (get tbls tid))
-             (a1 (all-cell-rows tid (cd/sort-i64 (map-keys (sy/synctable-cell-rows st)) nil)
+             (a1 (all-cell-rows tid (map-keys (sy/synctable-cell-rows st))
                                 (sy/synctable-cell-rows st) acc))
-             (a2 (all-gran-rows tid (cd/sort-i64 (map-keys (sy/synctable-row-rows st)) nil)
+             (a2 (all-gran-rows tid (map-keys (sy/synctable-row-rows st))
                                 (sy/synctable-row-rows st) a1)))
         (collect-all-sync-rows (cdr tids) tbls a2))))
 
@@ -390,6 +390,14 @@
            (diff-table-keys rep tid (cdr pks) snap-rows (cons (cd/OpPut tid vis) acc)))
           (t (diff-table-keys rep tid (cdr pks) snap-rows acc))))))
 
+  ;; Merge two already-ascending i64 key lists in O(n) (100% tail-recursive).
+  (def- merge-sorted-i64 ((xs (list i64)) (ys (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((fx<= (car xs) (car ys)) (merge-sorted-i64 (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-sorted-i64 xs (cdr ys) (cons (car ys) acc)))))
+
   ;; Diff all synced tables of rep against DbSnap using fail-closed tablesnap-rows-checked-vcache,
   ;; preserving partial VerifiedCache progress, dirty flag, and exact corrupt-id on failure.
   (def- diff-tables-loop ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap))
@@ -399,8 +407,9 @@
       (vv/make-vblkresult vc dirty nil (res/Ok (reverse acc)))
       (let* ((tid (car tids))
              (st (get (sy/syncreplica-tables rep) tid))
-             (pks (cd/sort-i64 (append (map-keys (sy/synctable-cell-rows st))
-                                       (map-keys (sy/synctable-row-rows st))) nil)))
+             (cks (map-keys (sy/synctable-cell-rows st)))
+             (rks (map-keys (sy/synctable-row-rows st)))
+             (pks (cond ((null cks) rks) ((null rks) cks) (t (merge-sorted-i64 cks rks nil)))))
         (if (not (has dtbls tid))
           (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks (map) acc) vc dirty)
           (let* ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc))
@@ -448,8 +457,8 @@
              (nst (get new-tbls tid))
              (oc (sy/synctable-cell-rows ost)) (nc (sy/synctable-cell-rows nst))
              (orw (sy/synctable-row-rows ost)) (nrw (sy/synctable-row-rows nst))
-             (a1 (if (eq oc nc) acc (diff-cell-rows tid (cd/sort-i64 (map-keys nc) nil) oc nc acc)))
-             (a2 (if (eq orw nrw) a1 (diff-gran-rows tid (cd/sort-i64 (map-keys nrw) nil) orw nrw a1))))
+             (a1 (if (eq oc nc) acc (diff-cell-rows tid (map-keys nc) oc nc acc)))
+             (a2 (if (eq orw nrw) a1 (diff-gran-rows tid (map-keys nrw) orw nrw a1))))
         (diff-rep-loop (cdr tids) old-tbls new-tbls a2))))
 
   ;; Extract every SyncRow that changed or was inserted between old-rep and new-rep.
@@ -560,7 +569,7 @@
             (match (vv/vblkresult-val rm)
               ((res/Err ee) (res/Err (sc/status-from-eng ee)))
               ((res/Ok rows)
-               (let ((pks (cd/sort-i64 (map-keys rows) nil)))
+               (let ((pks (map-keys rows)))
                  (match (seed-sync-from-snap-rows rep tid pks rows)
                    ((res/Err code) (res/Err code))
                    ((res/Ok rep1) (seed-sync-tables rep1 (cdr tids) dtbls (vv/vblkresult-vcache rm))))))))))))

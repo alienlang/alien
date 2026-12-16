@@ -69,8 +69,18 @@
   ;; x wrapped to w bits, signed.
   (def- wrapw ((w i64) (x int)) -> int (cond ((fx= w 64) (wrap64 x)) ((fx= w 16) (wrap16 x)) (t (wrap32 x))))
 
-  ;; 2^k as an exact integer.
-  (def- pow2 ((k i64)) -> int (if (fx<= k 0) 1 (* 2 (pow2 (fx- k 1)))))
+  ;; Tail-recursive fallback for 2^k when k > 64.
+  (def- pow2-big ((k i64) (acc int)) -> int
+    (if (fx<= k 0) acc (pow2-big (fx- k 1) (* 2 acc))))
+
+  ;; 2^k as an exact integer in O(1) for shift widths 0..64.
+  (def- pow2 ((k i64)) -> int
+    (cond
+      ((fx<= k 0) 1)
+      ((fx<= k 59) (fxshl 1 k))
+      ((fx<= k 63) (u64-shl 1 k))
+      ((fx= k 64) 18446744073709551616)
+      (t (pow2-big (fx- k 64) 18446744073709551616))))
 
   ;; The unsigned view of a w-bit signed value.
   (def- unsigned ((w i64) (x int)) -> int (mod x (pow2 w)))
@@ -89,8 +99,18 @@
                   (match op ((ir/IAnd) (fxand xi yi)) ((ir/IOr) (fxor xi yi)) (_ (fxxor xi yi)))))))
       (wrapw w (+ (* (funcall f ahi bhi) 4294967296) (funcall f alo blo)))))
 
-  ;; The number of significant bits of u (u >= 0).
-  (def- bit-length ((u int)) -> i64 (if (= u 0) 0 (fx+ 1 (bit-length (/ u 2)))))
+  ;; Tail-recursive bit-length fallback for u >= 2^64.
+  (def- bit-length-big ((u int) (acc i64)) -> i64
+    (if (< u 18446744073709551616)
+      (fx+ acc (fx- 64 (i64-clz u)))
+      (bit-length-big (/ u 18446744073709551616) (fx+ acc 64))))
+
+  ;; The number of significant bits of u (u >= 0) in O(1) via hardware i64-clz for 64-bit values.
+  (def- bit-length ((u int)) -> i64
+    (cond
+      ((<= u 0) 0)
+      ((< u 18446744073709551616) (fx- 64 (i64-clz u)))
+      (t (bit-length-big u 0))))
 
   ;; Clamp x to [lo, hi].
   (def- clamp ((x int) (lo int) (hi int)) -> int (cond ((< x lo) lo) ((> x hi) hi) (t x)))

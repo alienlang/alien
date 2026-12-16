@@ -8,7 +8,8 @@
   (export V14-MAX-CREATED-NODES V14-MAX-TREE-DEPTH V14-MAX-STYLE-PROPS V14-MAX-TEXT-BYTES
           V14-MAX-PROMISES V14-MAX-COLL-ENTRIES
           v14-dom-mut-guard? v14-promise-coll-guard? v14-style-prop-allowed?
-          core-dom-insert-before core-dom-remove-attr
+          v14-dom-build-parents v14-dom-build-parents-p
+          core-dom-insert-before core-dom-insert-before-pm-p core-dom-remove-attr
           v14-obj-values-p v14-obj-entries-p v14-obj-assign-p
           v14-map-op-p v14-set-op-p v14-promise-make-p v14-coll-key-ok?
           v14-val-bytes-deep-p v14-object-keys-p v14-object-method-p v14-coll-init-p)
@@ -88,18 +89,52 @@
       (let ((cd (dom-depth-go dom (car ks) nd vis)))
         (dom-depth-kids dom (cdr ks) nd (if (fx> cd best) cd best) vis))))
 
-  ;; Find parent id of `target` in `dom` (or `""` if root/detached).
-  (def- find-parent-go ((dom (map str d11/JsDomNode)) (ks (list str)) (target str)) -> str
-    (if (null ks) ""
-      (let ((k (car ks)))
-        (if (_cu/str-in-p (d11/jsdomnode-children (get dom k)) target) k (find-parent-go dom (cdr ks) target)))))
+  ;; Record parent `pval` for every child ID in `kids`, writing `empty-v` if a child already has a different parent in `prev`.
+  (def- (add-kids-par-p v) ((kids (list str)) (pval v) (empty-v v) (prev (map str v)) (acc (map str v))) -> (map str v)
+    (if (null kids)
+      acc
+      (let ((k (car kids)))
+        (add-kids-par-p (cdr kids) pval empty-v prev (put acc k (if (has prev k) empty-v pval))))))
 
-  ;; Compute ancestor depth of `cur` upward to the root (bounded at V14-MAX-TREE-DEPTH + 1).
-  (def- dom-anc-depth ((dom (map str d11/JsDomNode)) (ks (list str)) (cur str) (d i64) (vis (map str bool))) -> i64
+  ;; Build a polymorphic `child -> parent` map over `dom` in one O(N) map-fold pass (zero map-keys sort).
+  ;; Multi-parent children in malformed initial DOMs receive `mk-str ""` as a fallback sentinel.
+  (def (v14-dom-build-parents-p v) ((dom (map str d11/JsDomNode)) (mk-str (fn (str) v))) -> (map str v)
+    (let ((empty-v (funcall mk-str "")))
+      (map-fold (lambda ((acc (map str v)) (pid str) (nd d11/JsDomNode)) -> (map str v)
+                  (let ((ks (d11/jsdomnode-children nd)))
+                    (if (null ks) acc (add-kids-par-p ks (funcall mk-str pid) empty-v acc acc))))
+                (map) dom)))
+
+  ;; Build a string `child -> parent` map over `dom` in one O(N) map-fold pass (zero map-keys sort).
+  (def v14-dom-build-parents ((dom (map str d11/JsDomNode))) -> (map str str)
+    (v14-dom-build-parents-p dom (lambda ((s str)) -> str s)))
+
+  ;; Walk parent pointers upward from `cur`, returning -1 on cycle (`cur == cid`), -2 on multi-parent sentinel, or ancestor depth.
+  (def- (anc-walk-pm-p v) ((parents (map str v)) (cur str) (cid str) (d i64) (vis (map str bool))
+                           (to-str (fn (v) str))) -> i64
+    (cond
+      ((equal cur cid) -1)
+      ((or (fx> d (V14-MAX-TREE-DEPTH)) (has vis cur) (not (has parents cur))) d)
+      (t (let ((par (funcall to-str (get parents cur))))
+           (if (fx= (len par) 0) -2 (anc-walk-pm-p parents par cid (fx+ d 1) (put vis cur t) to-str))))))
+
+  ;; Find parent ID of `target` in `dom` in canonical key order (fallback for malformed multi-parent DOMs).
+  (def- find-parent-fallback ((dom (map str d11/JsDomNode)) (ks (list str)) (target str)) -> str
+    (if (null ks)
+      ""
+      (let ((k (car ks)))
+        (if (_cu/str-in-p (d11/jsdomnode-children (get dom k)) target) k (find-parent-fallback dom (cdr ks) target)))))
+
+  ;; Compute ancestor depth of `cur` in malformed multi-parent DOMs (bounded at V14-MAX-TREE-DEPTH + 1).
+  (def- anc-depth-fallback ((dom (map str d11/JsDomNode)) (ks (list str)) (cur str) (d i64) (vis (map str bool))) -> i64
     (if (or (fx> d (V14-MAX-TREE-DEPTH)) (has vis cur))
       d
-      (let ((par (find-parent-go dom ks cur)))
-        (if (fx= (len par) 0) d (dom-anc-depth dom ks par (fx+ d 1) (put vis cur t))))))
+      (let ((par (find-parent-fallback dom ks cur)))
+        (if (fx= (len par) 0) d (anc-depth-fallback dom ks par (fx+ d 1) (put vis cur t))))))
+
+  ;; Reverse-append `rev-pref` onto `tail` (tail-recursive).
+  (def- rev-app-str ((rev-pref (list str)) (tail (list str))) -> (list str)
+    (if (null rev-pref) tail (rev-app-str (cdr rev-pref) (cons (car rev-pref) tail))))
 
   ;; Remove all occurrences of `cid` from list `xs`.
   (def- remove-id ((xs (list str)) (cid str) (acc (list str))) -> (list str)
@@ -107,30 +142,112 @@
       (reverse acc)
       (remove-id (cdr xs) cid (if (equal (car xs) cid) acc (cons (car xs) acc)))))
 
-  ;; Detach `cid` from every parent node in `dom` (excluding `skip-pid`) to preserve strict single-parent tree invariant.
-  (def- detach-from-all-parents ((dom (map str d11/JsDomNode)) (ks (list str)) (cid str) (skip-pid str)) -> (map str d11/JsDomNode)
-    (if (null ks)
+  ;; Detach `cid` from every parent node in `dom` excluding `skip-pid` (fallback for malformed multi-parent DOMs).
+  (def- detach-all-except ((dom (map str d11/JsDomNode)) (cid str) (skip-pid str)) -> (map str d11/JsDomNode)
+    (map-fold (lambda ((d0 (map str d11/JsDomNode)) (k str) (nd d11/JsDomNode)) -> (map str d11/JsDomNode)
+                (let ((ch (d11/jsdomnode-children nd)))
+                  (if (and (not (equal k skip-pid)) (_cu/str-in-p ch cid))
+                    (put d0 k (d11/make-jsdomnode k (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
+                                                  (d11/jsdomnode-attrs nd) (remove-id ch cid nil)))
+                    d0)))
+              dom dom))
+
+  ;; Detach `cid` from its prior parent (if any, excluding `pid`) in O(C) via the maintained `parents` map.
+  ;; Falls back to full detach when `parents[cid]` carries the `""` multi-parent sentinel.
+  (def- (detach-from-parent-pm-p v) ((dom (map str d11/JsDomNode)) (parents (map str v)) (cid str)
+                                     (skip-pid str) (to-str (fn (v) str))) -> (map str d11/JsDomNode)
+    (if (not (has parents cid))
       dom
-      (let* ((k (car ks))
-             (nd (get dom k))
-             (ch (d11/jsdomnode-children nd)))
-        (if (and (not (equal k skip-pid)) (_cu/str-in-p ch cid))
-          (let ((nd1 (d11/make-jsdomnode k (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
-                                         (d11/jsdomnode-attrs nd) (remove-id ch cid nil))))
-            (detach-from-all-parents (put dom k nd1) (cdr ks) cid skip-pid))
-          (detach-from-all-parents dom (cdr ks) cid skip-pid)))))
+      (let ((opid (funcall to-str (get parents cid))))
+        (cond
+          ((fx= (len opid) 0) (detach-all-except dom cid skip-pid))
+          ((or (equal opid skip-pid) (not (has dom opid))) dom)
+          (t
+           (let* ((ond (get dom opid))
+                  (ch (d11/jsdomnode-children ond)))
+             (if (not (_cu/str-in-p ch cid))
+               dom
+               (put dom opid (d11/make-jsdomnode opid (d11/jsdomnode-tag ond) (d11/jsdomnode-text ond)
+                                                 (d11/jsdomnode-attrs ond) (remove-id ch cid nil))))))))))
+
+  ;; Single-pass O(N) detach + parent-map builder for standalone callers without a cached `parents` map.
+  (def- detach-and-parents ((dom (map str d11/JsDomNode)) (cid str) (skip-pid str))
+      -> (pair (map str d11/JsDomNode) (map str str))
+    (map-fold (lambda ((acc (pair (map str d11/JsDomNode) (map str str))) (k str) (nd d11/JsDomNode))
+                  -> (pair (map str d11/JsDomNode) (map str str))
+                (let* ((ch (d11/jsdomnode-children nd))
+                       (d0 (car acc))
+                       (pm0 (cdr acc)))
+                  (if (null ch)
+                    acc
+                    (let* ((drop? (and (not (equal k skip-pid)) (_cu/str-in-p ch cid)))
+                           (ch1 (if drop? (remove-id ch cid nil) ch))
+                           (d1 (if drop?
+                                 (put d0 k (d11/make-jsdomnode k (d11/jsdomnode-tag nd) (d11/jsdomnode-text nd)
+                                                               (d11/jsdomnode-attrs nd) ch1))
+                                 d0)))
+                      (cons d1 (add-kids-par-p ch1 k "" pm0 pm0))))))
+              (cons dom (map)) dom))
 
   ;; Insert `cid` immediately before `ref-id` in `xs` (or append to end of `xs` when `ref-id == ""`).
   (def- insert-before-list ((xs (list str)) (cid str) (ref-id str) (acc (list str))) -> (pair bool (list str))
     (cond
-      ((equal ref-id "") (cons t (append (reverse acc) (append xs (list cid)))))
+      ((equal ref-id "") (cons t (rev-app-str acc (append xs (list cid)))))
       ((null xs) (cons nil (reverse acc)))
-      ((equal (car xs) ref-id) (cons t (append (reverse (cons cid acc)) xs)))
+      ((equal (car xs) ref-id) (cons t (rev-app-str (cons cid acc) xs)))
       (t (insert-before-list (cdr xs) cid ref-id (cons (car xs) acc)))))
 
+  ;; Execute `parent.insertBefore(newChild, refChild)` in O(D + C) using a maintained polymorphic `parents` map.
+  ;; Preserves single-parent tree invariant (including malformed multi-parent fallback), exact error precedence,
+  ;; `insertBefore(c, c)` no-op, cycle-freedom, and root-to-leaf depth <= 32 via `v14-dom-mut-guard?`.
+  (def (core-dom-insert-before-pm-p v) ((c d11/RealmCore) (parents (map str v)) (pid str) (cid str) (ref-id str)
+                                        (lims lim/BrowserLimits) (to-str (fn (v) str)) (mk-str (fn (str) v)))
+      -> (res/Result (pair d11/RealmCore (map str v)) (pair bool str))
+    (let ((dom (d11/realmcore-dom c)))
+      (if (or (not (has dom pid)) (not (has dom cid)))
+        (res/Err (cons nil "NotFoundError: insertBefore requires existing DOM nodes"))
+        (let* ((anc0 (anc-walk-pm-p parents pid cid 0 (map) to-str))
+               (sub0 (if (fx= anc0 -1) 0 (dom-depth-go dom cid 1 (map))))
+               (cycle? (or (fx= anc0 -1)
+                           (fx> sub0 (V14-MAX-TREE-DEPTH))
+                           (and (fx= anc0 -2) (dom-contains-go dom cid pid (V14-MAX-TREE-DEPTH) (map))))))
+          (cond
+            (cycle? (res/Err (cons nil "HierarchyRequestError: insertBefore would create a DOM cycle")))
+            ((and (fx> (len ref-id) 0) (not (has dom ref-id)))
+             (res/Err (cons nil "NotFoundError: insertBefore reference node does not exist")))
+            (t
+             (let* ((pnd (get dom pid))
+                    (orig-kids (d11/jsdomnode-children pnd))
+                    (self-noop? (and (equal cid ref-id) (_cu/str-in-p orig-kids cid))))
+               (if self-noop?
+                 (match (d11/core-charge c 2 0 lims)
+                   ((res/Err e) (res/Err (cons t e)))
+                   ((res/Ok c1) (res/Ok (cons c1 parents))))
+                 (let* ((kids0 (remove-id orig-kids cid nil))
+                        (ins (insert-before-list kids0 cid ref-id nil)))
+                   (if (not (car ins))
+                     (res/Err (cons nil "NotFoundError: insertBefore reference node is not a child of parent"))
+                     (let* ((dom0 (detach-from-parent-pm-p dom parents cid pid to-str))
+                            (pnd1 (d11/make-jsdomnode pid (d11/jsdomnode-tag pnd) (d11/jsdomnode-text pnd)
+                                                      (d11/jsdomnode-attrs pnd) (cdr ins)))
+                            (dom1 (put dom0 pid pnd1))
+                            (anc-d (if (fx>= anc0 0) anc0 (anc-depth-fallback dom1 (map-keys dom1) pid 0 (map))))
+                            (abs-d (fx+ anc-d sub0)))
+                       (if (not (v14-dom-mut-guard? 0 abs-d 0 0))
+                         (res/Err (cons t "ERR_LIMIT: insertBefore exceeded DOM depth cap (32)"))
+                         (match (d11/core-charge c 4 32 lims)
+                           ((res/Err e) (res/Err (cons t e)))
+                           ((res/Ok c1)
+                            (let ((muts (fx+ (d11/realmcore-muts c1) 1)))
+                              (if (fx> muts (lim/browserlimits-max-dom-mutations lims))
+                                (res/Err (cons t "ERR_LIMIT: DOM mutation budget exceeded"))
+                                (res/Ok (cons (d11/make-realmcore dom1 (d11/realmcore-logs c1) (d11/realmcore-effects c1)
+                                                                  (d11/realmcore-fuel c1) (d11/realmcore-heap c1) muts
+                                                                  (d11/realmcore-listeners c1))
+                                              (put parents cid (funcall mk-str pid))))))))))))))))))))
+
   ;; Execute `parent.insertBefore(newChild, refChild)` on RealmCore (`ref-id == ""` appends).
-  ;; Preserves single-parent tree invariant (detaches from any prior parent), handles `insertBefore(c, c)` no-op,
-  ;; enforces cycle-freedom, and checks absolute root-to-leaf tree depth <= 32 via `v14-dom-mut-guard?`.
+  ;; Uses a single O(N) map-fold pass (zero map-keys sort, O(D) ancestor walk) for standalone callers.
   (def core-dom-insert-before ((c d11/RealmCore) (pid str) (cid str) (ref-id str) (lims lim/BrowserLimits))
       -> (res/Result d11/RealmCore (pair bool str))
     (let ((dom (d11/realmcore-dom c)))
@@ -153,14 +270,16 @@
                     (ins (insert-before-list kids0 cid ref-id nil)))
                (if (not (car ins))
                  (res/Err (cons nil "NotFoundError: insertBefore reference node is not a child of parent"))
-                 (let* ((dks (map-keys dom))
-                        (dom0 (detach-from-all-parents dom dks cid pid))
+                 (let* ((dp (detach-and-parents dom cid pid))
+                        (dom0 (car dp))
+                        (pm0 (cdr dp))
                         (pnd1 (d11/make-jsdomnode pid (d11/jsdomnode-tag pnd) (d11/jsdomnode-text pnd)
                                                   (d11/jsdomnode-attrs pnd) (cdr ins)))
                         (dom1 (put dom0 pid pnd1))
-                        (anc-d (dom-anc-depth dom1 dks pid 0 (map)))
+                        (anc0 (anc-walk-pm-p pm0 pid cid 0 (map) (lambda ((s str)) -> str s)))
+                        (anc-d (if (fx>= anc0 0) anc0 (anc-depth-fallback dom1 (map-keys dom1) pid 0 (map))))
                         (sub-d (dom-depth-go dom1 cid 1 (map)))
-                        (abs-d (fx+ anc-d sub-d)))
+                        (abs-d (fx+ (if (fx< anc-d 0) (fx+ (V14-MAX-TREE-DEPTH) 1) anc-d) sub-d)))
                    (if (not (v14-dom-mut-guard? 0 abs-d 0 0))
                      (res/Err (cons t "ERR_LIMIT: insertBefore exceeded DOM depth cap (32)"))
                      (match (d11/core-charge c 4 32 lims)

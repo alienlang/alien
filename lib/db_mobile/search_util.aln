@@ -287,7 +287,7 @@
   ;; Verify strictly ascending list `ords` equals exact ordinal set `oset` (both unique; 100% tail-recursive).
   (def ords-list-eq-set ((ords (list i64)) (oset (map i64 bool)) (cnt i64)) -> bool
     (if (null ords)
-      (fx= cnt (len (map-keys oset)))
+      (fx= cnt (len oset))
       (and (has oset (car ords)) (ords-list-eq-set (cdr ords) oset (fx+ cnt 1)))))
 
   ;; Validate posting TFs vector length, exact-int bounds, and agreement with fmask (100% tail-recursive).
@@ -304,7 +304,7 @@
   ;; Verify `dt` contains every distinct term in `exp` with exact cardinality (no missing/extra/duplicate terms).
   (def doc-terms-match-p ((dt (list str)) (exp (map str bool)) (seen (map str bool)) (cnt i64)) -> bool
     (if (null dt)
-      (fx= cnt (len (map-keys exp)))
+      (fx= cnt (len exp))
       (let ((tm (car dt)))
         (if (or (not (has exp tm)) (has seen tm))
           nil

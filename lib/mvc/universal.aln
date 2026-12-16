@@ -21,6 +21,7 @@
     universalroute-auth-mode universalroute-format universalroute-screen-id universalroute-pres-kind
     universalroute-title universalroute-target-mask
     UniversalMatch make-universalmatch universalmatch-p universalmatch-route universalmatch-params
+    UniversalRouteTable universalroutetable-p universal-routes-compile universal-route-table-match
     universal-parse-id universal-web-preflight-path universal-normalize-target-path
     universal-routes->web-docs universal-routes->bearer-scopes universal-route->touch-pattern
     universal-route-match universal-match-str universal-match-i64 universal-build-path-for
@@ -556,7 +557,242 @@
               (make-universalmatch rt cap)))
           (match-routes-loop (cdr rs) target method segs)))))
 
+  ;; Sentinel registration index strictly greater than any valid route index.
+  (def- UNIV-IDX-INF () -> i64 1152921504606846975)
+
+  ;; Terminal leaf recording the first-registered UniversalRoute for a structural trie path.
+  (struct UnivTrieLeaf
+    (idx i64)
+    (route UniversalRoute)
+    (param-names (list str)))
+
+  ;; Prefix trie node carrying subtree min-idx for O(S) branch-and-bound first-match lookup.
+  (struct UnivTrieNode
+    (min-idx i64)
+    (leaf (? UnivTrieLeaf))
+    (statics (map str UnivTrieNode))
+    (param-i64 (? UnivTrieNode))
+    (param-str (? UnivTrieNode)))
+
+  ;; Precompiled per-target, per-method prefix trie table for O(S) UniversalRoute matching.
+  ;; Raw constructor make-universalroutetable is unexported so trie invariants stay sealed.
+  (struct UniversalRouteTable
+    (web (map str UnivTrieNode))
+    (touch (map str UnivTrieNode))
+    (desktop (map str UnivTrieNode))
+    (alienos (map str UnivTrieNode)))
+
+  ;; Zipper step for O(1)-stack tail-recursive UnivTrieNode insertion.
+  (data UnivInsStep
+    (UiLit (parent UnivTrieNode) (lit str))
+    (UiI64 (parent UnivTrieNode))
+    (UiStr (parent UnivTrieNode)))
+
+  ;; Worklist frame for O(1)-stack tail-recursive branch-and-bound UnivTrieNode search.
+  (struct UnivSearchFrame
+    (node UnivTrieNode)
+    (segs (list str))
+    (caps (list str)))
+
+  ;; Empty UnivTrieNode.
+  (def- univ-trie-empty () -> UnivTrieNode
+    (make-univtrienode (UNIV-IDX-INF) nil (map) nil nil))
+
+  ;; Minimum of two fixnums.
+  (def- univ-min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Extract parameter names from a RouteSeg list in left-to-right order.
+  (def- segs-param-names ((segs (list RouteSeg)) (acc (list str))) -> (list str)
+    (if (null segs)
+      (reverse acc)
+      (match (car segs)
+        ((LitSeg _) (segs-param-names (cdr segs) acc))
+        ((ParamStr nm) (segs-param-names (cdr segs) (cons nm acc)))
+        ((ParamI64 nm) (segs-param-names (cdr segs) (cons nm acc))))))
+
+  ;; Rebuild UnivTrieNode zipper frames bottom-up updating subtree min-idx in O(1) stack.
+  (def- univ-trie-up ((child UnivTrieNode) (idx i64) (frames (list UnivInsStep))) -> UnivTrieNode
+    (if (null frames)
+      child
+      (match (car frames)
+        ((UiLit p lit)
+         (let ((up (make-univtrienode (univ-min2 (univtrienode-min-idx p) idx) (univtrienode-leaf p)
+                     (put (univtrienode-statics p) lit child) (univtrienode-param-i64 p)
+                     (univtrienode-param-str p))))
+           (univ-trie-up up idx (cdr frames))))
+        ((UiI64 p)
+         (let ((up (make-univtrienode (univ-min2 (univtrienode-min-idx p) idx) (univtrienode-leaf p)
+                     (univtrienode-statics p) child (univtrienode-param-str p))))
+           (univ-trie-up up idx (cdr frames))))
+        ((UiStr p)
+         (let ((up (make-univtrienode (univ-min2 (univtrienode-min-idx p) idx) (univtrienode-leaf p)
+                     (univtrienode-statics p) (univtrienode-param-i64 p) child)))
+           (univ-trie-up up idx (cdr frames)))))))
+
+  ;; Descend UnivTrieNode along RouteSeg list recording zipper frames, keeping only smallest idx per leaf.
+  (def- univ-trie-down ((node UnivTrieNode) (segs (list RouteSeg)) (idx i64) (rt UniversalRoute)
+                        (pnames (list str)) (frames (list UnivInsStep))) -> UnivTrieNode
+    (if (null segs)
+      (let* ((old (univtrienode-leaf node))
+             (lf (if (and (not (null old)) (fx<= (univtrieleaf-idx old) idx))
+                   old
+                   (make-univtrieleaf idx rt pnames)))
+             (up (make-univtrienode (univ-min2 (univtrienode-min-idx node) idx) lf
+                   (univtrienode-statics node) (univtrienode-param-i64 node) (univtrienode-param-str node))))
+        (univ-trie-up up idx frames))
+      (match (car segs)
+        ((LitSeg lit)
+         (let ((sub0 (get-or (univtrienode-statics node) lit (univ-trie-empty))))
+           (univ-trie-down sub0 (cdr segs) idx rt pnames (cons (UiLit node lit) frames))))
+        ((ParamI64 _)
+         (let ((sub0 (let ((c (univtrienode-param-i64 node))) (if (null c) (univ-trie-empty) c))))
+           (univ-trie-down sub0 (cdr segs) idx rt pnames (cons (UiI64 node) frames))))
+        ((ParamStr _)
+         (let ((sub0 (let ((c (univtrienode-param-str node))) (if (null c) (univ-trie-empty) c))))
+           (univ-trie-down sub0 (cdr segs) idx rt pnames (cons (UiStr node) frames)))))))
+
+  ;; Insert route rt at index idx into method m's trie inside method-map mm.
+  (def- insert-method-trie ((mm (map str UnivTrieNode)) (m str) (segs (list RouteSeg))
+                            (idx i64) (rt UniversalRoute) (pnames (list str))) -> (map str UnivTrieNode)
+    (let ((root0 (get-or mm m (univ-trie-empty))))
+      (put mm m (univ-trie-down root0 segs idx rt pnames nil))))
+
+  ;; Insert route rt into a Web target's method-trie map (aliasing GET onto HEAD to match method-matches-target-p).
+  (def- insert-web-route ((mm (map str UnivTrieNode)) (rt UniversalRoute) (idx i64)
+                          (pnames (list str))) -> (map str UnivTrieNode)
+    (let* ((m (universalroute-method rt))
+           (segs (universalroute-segs rt))
+           (mm1 (insert-method-trie mm m segs idx rt pnames)))
+      (if (equal m "GET") (insert-method-trie mm1 "HEAD" segs idx rt pnames) mm1)))
+
+  ;; Insert route rt into a non-Web target's method-trie map (aliasing GET <-> NAV to match method-matches-target-p).
+  (def- insert-nonweb-route ((mm (map str UnivTrieNode)) (rt UniversalRoute) (idx i64)
+                             (pnames (list str))) -> (map str UnivTrieNode)
+    (let* ((m (universalroute-method rt))
+           (segs (universalroute-segs rt))
+           (mm1 (insert-method-trie mm m segs idx rt pnames)))
+      (cond
+        ((equal m "NAV") (insert-method-trie mm1 "GET" segs idx rt pnames))
+        ((equal m "GET") (insert-method-trie mm1 "NAV" segs idx rt pnames))
+        (t mm1))))
+
+  ;; Fold all UniversalRoutes into per-target method-trie maps preserving declaration order 0, 1, 2, ...
+  (def- compile-univ-loop ((rs (list UniversalRoute)) (idx i64)
+                           (w (map str UnivTrieNode)) (tc (map str UnivTrieNode))
+                           (dk (map str UnivTrieNode)) (ao (map str UnivTrieNode))) -> UniversalRouteTable
+    (if (null rs)
+      (make-universalroutetable w tc dk ao)
+      (let* ((rt (car rs))
+             (mask (universalroute-target-mask rt))
+             (pnames (segs-param-names (universalroute-segs rt) nil))
+             (w1 (if (fx= (fxand mask (TARGET-WEB)) 0) w (insert-web-route w rt idx pnames)))
+             (tc1 (if (fx= (fxand mask (TARGET-TOUCH)) 0) tc (insert-nonweb-route tc rt idx pnames)))
+             (dk1 (if (fx= (fxand mask (TARGET-DESKTOP)) 0) dk (insert-nonweb-route dk rt idx pnames)))
+             (ao1 (if (fx= (fxand mask (TARGET-ALIENOS)) 0) ao (insert-nonweb-route ao rt idx pnames))))
+        (compile-univ-loop (cdr rs) (fx+ idx 1) w1 tc1 dk1 ao1))))
+
+  ;; Compile a UniversalRoute list once into an O(S) prefix trie table preserving exact declaration-order precedence.
+  (def universal-routes-compile ((rs (list UniversalRoute))) -> UniversalRouteTable
+    (compile-univ-loop rs 0 (map) (map) (map) (map)))
+
+  ;; Build captured parameter map from left-to-right param names and captured values (last wins on duplicate name).
+  (def- zip-univ-params ((names (list str)) (vals (list str)) (acc (map str str))) -> (map str str)
+    (if (or (null names) (null vals))
+      acc
+      (zip-univ-params (cdr names) (cdr vals) (put acc (car names) (car vals)))))
+
+  ;; Push two candidate frames onto worklist so the smaller min-idx sits on top (zero recursion).
+  (def- univ-push-2 ((a UnivSearchFrame) (b UnivSearchFrame) (work (list UnivSearchFrame)))
+      -> (list UnivSearchFrame)
+    (if (fx<= (univtrienode-min-idx (univsearchframe-node a))
+              (univtrienode-min-idx (univsearchframe-node b)))
+      (cons a (cons b work))
+      (cons b (cons a work))))
+
+  ;; Push up to 3 optional candidate frames onto worklist in ascending min-idx order (smallest pops first, zero recursion).
+  (def- univ-push-3 ((f1 (? UnivSearchFrame)) (f2 (? UnivSearchFrame)) (f3 (? UnivSearchFrame))
+                     (work (list UnivSearchFrame))) -> (list UnivSearchFrame)
+    (cond
+      ((null f1)
+       (cond
+         ((null f2) (if (null f3) work (cons f3 work)))
+         ((null f3) (cons f2 work))
+         (t (univ-push-2 f2 f3 work))))
+      ((null f2) (if (null f3) (cons f1 work) (univ-push-2 f1 f3 work)))
+      ((null f3) (univ-push-2 f1 f2 work))
+      (t
+       (let ((m1 (univtrienode-min-idx (univsearchframe-node f1)))
+             (m2 (univtrienode-min-idx (univsearchframe-node f2)))
+             (m3 (univtrienode-min-idx (univsearchframe-node f3))))
+         (cond
+           ((and (fx<= m1 m2) (fx<= m1 m3)) (cons f1 (univ-push-2 f2 f3 work)))
+           ((fx<= m2 m3) (cons f2 (univ-push-2 f1 f3 work)))
+           (t (cons f3 (univ-push-2 f1 f2 work))))))))
+
+  ;; Direct self-tail-recursive branch-and-bound trie search guaranteeing exact minimum-idx first-match precedence.
+  (def- univ-trie-search ((work (list UnivSearchFrame)) (is-touch bool) (best-idx i64)
+                          (best-leaf (? UnivTrieLeaf)) (best-caps (list str))) -> (? UniversalMatch)
+    (if (null work)
+      (if (null best-leaf)
+        nil
+        (make-universalmatch (univtrieleaf-route best-leaf)
+          (zip-univ-params (univtrieleaf-param-names best-leaf) (reverse best-caps) (map))))
+      (let* ((fr (car work))
+             (wrest (cdr work))
+             (node (univsearchframe-node fr)))
+        (if (fx>= (univtrienode-min-idx node) best-idx)
+          (univ-trie-search wrest is-touch best-idx best-leaf best-caps)
+          (let ((segs (univsearchframe-segs fr))
+                (caps (univsearchframe-caps fr)))
+            (if (null segs)
+              (let ((lf (univtrienode-leaf node)))
+                (if (and (not (null lf)) (fx< (univtrieleaf-idx lf) best-idx))
+                  (univ-trie-search wrest is-touch (univtrieleaf-idx lf) lf caps)
+                  (univ-trie-search wrest is-touch best-idx best-leaf best-caps)))
+              (let* ((seg (car segs))
+                     (rest (cdr segs))
+                     (st (get (univtrienode-statics node) seg))
+                     (pi (univtrienode-param-i64 node))
+                     (ps (univtrienode-param-str node))
+                     (f-st (if (and (not (null st)) (fx< (univtrienode-min-idx st) best-idx))
+                             (make-univsearchframe st rest caps) nil))
+                     (f-pi (if (and (not (null pi)) (fx< (univtrienode-min-idx pi) best-idx)
+                                    (not (null (universal-parse-id seg))))
+                             (make-univsearchframe pi rest (cons seg caps)) nil))
+                     (f-ps (if (and (not (null ps)) (fx< (univtrienode-min-idx ps) best-idx)
+                                    (or (not is-touch) (mob-seg-ok-p seg 0 (len seg))))
+                             (make-univsearchframe ps rest (cons seg caps)) nil))
+                     (w1 (univ-push-3 f-st f-pi f-ps wrest)))
+                (univ-trie-search w1 is-touch best-idx best-leaf best-caps))))))))
+
+  ;; Match normalized segments against a precompiled UniversalRouteTable for target and method in O(S).
+  (def- match-table-segs ((tbl UniversalRouteTable) (target MvcTarget) (method str)
+                          (segs (list str))) -> (? UniversalMatch)
+    (let* ((mm (match target
+                 ((TargetWeb) (universalroutetable-web tbl))
+                 ((TargetTouch) (universalroutetable-touch tbl))
+                 ((TargetDesktop) (universalroutetable-desktop tbl))
+                 ((TargetAlienOs) (universalroutetable-alienos tbl))))
+           (root (get mm method)))
+      (if (null root)
+        nil
+        (univ-trie-search (list (make-univsearchframe root segs nil))
+          (match target ((TargetTouch) t) (_ nil)) (UNIV-IDX-INF) nil nil))))
+
+  ;; Match a path for target against a precompiled UniversalRouteTable in O(S) with canonical path validation.
+  (def universal-route-table-match ((tbl UniversalRouteTable) (target MvcTarget) (expected-app str)
+                                    (method str) (raw-path str)) -> (res/Result (? UniversalMatch) str)
+    (match (universal-normalize-target-path target expected-app raw-path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok norm)
+       (if (equal norm "/")
+         (res/Ok (match-table-segs tbl target method nil))
+         (match (split-slash-strict norm 1 (len norm) 1 nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok segs) (res/Ok (match-table-segs tbl target method segs))))))))
+
   ;; Match a path for target against routes with canonical path validation.
+  ;; For repeated matching against a fixed route table, compile once with universal-routes-compile and call universal-route-table-match.
   (def universal-route-match ((rs (list UniversalRoute)) (target MvcTarget) (expected-app str)
                               (method str) (raw-path str)) -> (res/Result (? UniversalMatch) str)
     (match (universal-normalize-target-path target expected-app raw-path)

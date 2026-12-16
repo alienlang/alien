@@ -332,16 +332,16 @@
         (vx/hnsw-search-filtered-adaptive (memview-dense v) emb pool ef
           (lambda ((i i64)) -> bool (eligible q (at (memview-items v) i)))))))
 
-  ;; Rerank by exact cosine + BM25 + entity proximity + exponential recency + importance.
+  ;; Compute exact hybrid score without allocating a MemHit so rejected candidates avoid heap traffic.
   ;; Future memories have zero age; temporal age is in milliseconds.
-  (def- score ((v MemView) (q MemQuery) (qn f64) (slot i64) (lex f64) (hops i64)) -> MemHit
-    (let* ((m (at (memview-items v) slot)) (emb (memquery-embedding q))
+  (def- score-val ((v MemView) (q MemQuery) (qn f64) (slot i64) (m MemItem) (lex f64) (hops i64)) -> f64
+    (let* ((emb (memquery-embedding q))
            (cosine (if (null emb) 0.0
                      (f64/ (f32-vec-dot emb (memitem-embedding m)) (f64* qn (at (memview-norms v) slot)))))
            (age (imax 0 (fx- (memquery-now-ms q) (memitem-timestamp-ms m))))
            (recency (math/exp (f64- 0.0 (f64* (memquery-lambda-per-ms q) (f64 age)))))
            (graph (cond ((fx= hops 1) 0.5) ((fx= hops 2) 0.25) (t 0.0))))
-      (make-memhit m (f64+ (f64+ cosine lex) (f64+ graph (f64+ recency (memitem-importance m)))) hops)))
+      (f64+ (f64+ cosine lex) (f64+ graph (f64+ recency (memitem-importance m))))))
 
   ;; Break exact score ties by ascending primary key, independent of candidate traversal order.
   (def- better ((a MemHit) (b MemHit)) -> bool
@@ -349,33 +349,83 @@
         (and (f64= (memhit-score a) (memhit-score b))
              (fx< (memitem-id (memhit-item a)) (memitem-id (memhit-item b))))))
 
-  ;; Maintain a capped rank list; large corpus scans retain only k hits.
-  (def- rank-insert ((hit MemHit) (xs (list MemHit)) (left i64) (before (list MemHit))) -> (list MemHit)
-    (cond
-      ((fx= left 0) xs)
-      ((or (null xs) (better hit (car xs)))
-       (append (reverse before) (cons hit (rank-trim xs (fx- left 1) nil))))
-      ((fx= left 1) (append (reverse before) xs))
-      (t (rank-insert hit (cdr xs) (fx- left 1) (cons (car xs) before)))))
+  ;; Return true when a is strictly worse than b (sits closer to the Top-K min-heap root).
+  (def- heap-worse ((a MemHit) (b MemHit)) -> bool
+    (better b a))
 
-  ;; Copy only a rank-list prefix when a new hit evicts the tail.
-  (def- rank-trim ((xs (list MemHit)) (left i64) (out (list MemHit))) -> (list MemHit)
-    (if (or (fx= left 0) (null xs)) (reverse out)
-      (rank-trim (cdr xs) (fx- left 1) (cons (car xs) out))))
+  ;; Restore min-heap invariant upward from index i in-place.
+  (def- heap-sift-up ((hv (!vec MemHit)) (i i64)) -> (!vec MemHit)
+    (if (fx<= i 0)
+      hv
+      (let* ((p (fxshr (fx- i 1) 1))
+             (cur (at hv i))
+             (par (at hv p)))
+        (if (heap-worse cur par)
+          (let* (((h1 (!vec MemHit)) (put hv i par))
+                 ((h2 (!vec MemHit)) (put h1 p cur)))
+            (heap-sift-up h2 p))
+          hv))))
 
-  ;; Final filtering applies to graph hits too, even when they arose via other memories.
-  (def- rank-one ((v MemView) (q MemQuery) (qn f64) (slot i64) (lex (map i64 f64)) (hops (map i64 i64))
-      (out (list MemHit))) -> (list MemHit)
-    (if (not (eligible q (at (memview-items v) slot))) out
-      (rank-insert (score v q qn slot (get-or lex slot 0.0) (get-or hops slot 0)) out (memquery-k q) nil)))
+  ;; Restore min-heap invariant downward from index i within [0, sz) in-place.
+  (def- heap-sift-down ((hv (!vec MemHit)) (i i64) (sz i64)) -> (!vec MemHit)
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l sz)
+        hv
+        (let* ((r (fx+ l 1))
+               (vl (at hv l))
+               (best (if (and (fx< r sz) (heap-worse (at hv r) vl)) r l))
+               (cur (at hv i))
+               (vb (at hv best)))
+          (if (heap-worse vb cur)
+            (let* (((h1 (!vec MemHit)) (put hv i vb))
+                   ((h2 (!vec MemHit)) (put h1 best cur)))
+              (heap-sift-down h2 best sz))
+            hv)))))
 
-  ;; Score either a sparse candidate union or the complete corpus without a slot list.
+  ;; Extract all sz hits from the min-heap in descending quality order (worst popped first, consed onto acc).
+  (def- heap-extract-desc ((hv (!vec MemHit)) (sz i64) (acc (list MemHit))) -> (list MemHit)
+    (if (fx<= sz 0)
+      acc
+      (let* ((worst (at hv 0))
+             (sz1 (fx- sz 1)))
+        (if (fx= sz1 0)
+          (cons worst acc)
+          (let* ((last (at hv sz1))
+                 ((h1 (!vec MemHit)) (put hv 0 last))
+                 ((h2 (!vec MemHit)) (heap-sift-down h1 0 sz1)))
+            (heap-extract-desc h2 sz1 (cons worst acc)))))))
+
+  ;; Score either a sparse candidate union or the complete corpus into an O(K) affine min-heap
+  ;; with O(1) root-threshold rejection (O(N + K log K) overall).
   (def- rank ((v MemView) (q MemQuery) (qn f64) (slots (list i64)) (i i64) (n i64)
-      (lex (map i64 f64)) (hops (map i64 i64)) (out (list MemHit))) -> (list MemHit)
-    (cond
-      ((not (null slots)) (rank v q qn (cdr slots) i n lex hops (rank-one v q qn (car slots) lex hops out)))
-      ((fx< i n) (rank v q qn nil (fx+ i 1) n lex hops (rank-one v q qn i lex hops out)))
-      (t out)))
+      (lex (map i64 f64)) (hops (map i64 i64)) (hv (!vec MemHit)) (sz i64) (cap i64)
+      (root-sc f64) (root-id i64)) -> (list MemHit)
+    (let ((use-slot (not (null slots))))
+      (if (and (not use-slot) (fx>= i n))
+        (heap-extract-desc hv sz nil)
+        (let* ((slot (if use-slot (car slots) i))
+               (nslots (if use-slot (cdr slots) nil))
+               (ni (if use-slot i (fx+ i 1)))
+               (m (at (memview-items v) slot)))
+          (if (not (eligible q m))
+            (rank v q qn nslots ni n lex hops hv sz cap root-sc root-id)
+            (let* ((hv-hops (get-or hops slot 0))
+                   (sc (score-val v q qn slot m (get-or lex slot 0.0) hv-hops))
+                   (id (memitem-id m)))
+              (cond
+                ((fx< sz cap)
+                 (let* (((h1 (!vec MemHit)) (put hv sz (make-memhit m sc hv-hops)))
+                        ((h2 (!vec MemHit)) (heap-sift-up h1 sz))
+                        (rt (at h2 0)))
+                   (rank v q qn nslots ni n lex hops h2 (fx+ sz 1) cap
+                     (memhit-score rt) (memitem-id (memhit-item rt)))))
+                ((or (f64> sc root-sc) (and (f64= sc root-sc) (fx< id root-id)))
+                 (let* (((h1 (!vec MemHit)) (put hv 0 (make-memhit m sc hv-hops)))
+                        ((h2 (!vec MemHit)) (heap-sift-down h1 0 sz))
+                        (rt (at h2 0)))
+                   (rank v q qn nslots ni n lex hops h2 sz cap
+                     (memhit-score rt) (memitem-id (memhit-item rt)))))
+                (t (rank v q qn nslots ni n lex hops hv sz cap root-sc root-id)))))))))
 
   ;; Compose all modalities in one pure query. Positive pool is approximate; zero is exhaustive.
   (def mem-recall ((v MemView) (q MemQuery)) -> (r/Result (list MemHit) dt/DbErr)
@@ -397,5 +447,8 @@
                 (slots (if (fx= pool 0) nil
                          (map-keys (graph-pool items q (map-keys hops) (dense-pool
                            (if (null emb) nil (dense-search v q (dense-input emb qn) budget)) (cdr lex))))))
-                (exhaustive (or (fx= pool 0) (fx< (len slots) k))))
-           (r/Ok (rank v q qn (if exhaustive nil slots) 0 (if exhaustive n 0) (car lex) hops nil))))))))
+                (exhaustive (or (fx= pool 0) (fx< (len slots) k)))
+                (cap (imin k n))
+                ((hv (!vec MemHit)) (vec-make cap (make-memhit (at items 0) 0.0 0))))
+           (r/Ok (rank v q qn (if exhaustive nil slots) 0 (if exhaustive n 0)
+                   (car lex) hops hv 0 cap 0.0 0))))))))

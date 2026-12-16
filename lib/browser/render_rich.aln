@@ -402,28 +402,56 @@
   (def- clamp-z ((z i64)) -> i64
     (cond ((fx< z -1000) -1000) ((fx> z 1000) 1000) (t z)))
 
-  ;; Tail-recursive bounded z-layer insertion (Neon R1 H4 fix: <= 256 layers, <= 16384 cmds, 100% tail-recursive!).
+  ;; Tail-recursive reverse-append for stable O(N log N) z-layer merge sort.
   (def- zlayer-rev-append ((rev-pref (list ZLayer)) (tail (list ZLayer))) -> (list ZLayer)
     (if (null rev-pref) tail (zlayer-rev-append (cdr rev-pref) (cons (car rev-pref) tail))))
 
-  (def- zlayer-insert-tr ((x ZLayer) (rem (list ZLayer)) (pref (list ZLayer))) -> (list ZLayer)
+  ;; Stably merge two ascending-z ZLayer lists, keeping left elements ahead of equal-z right elements.
+  (def- zlayer-merge ((a (list ZLayer)) (b (list ZLayer)) (acc (list ZLayer))) -> (list ZLayer)
     (cond
-      ((null rem) (reverse (cons x pref)))
-      ((fx< (clamp-z (zlayer-z-index x)) (clamp-z (zlayer-z-index (car rem))))
-       (zlayer-rev-append pref (cons x rem)))
-      (t (zlayer-insert-tr x (cdr rem) (cons (car rem) pref)))))
+      ((null a) (zlayer-rev-append acc b))
+      ((null b) (zlayer-rev-append acc a))
+      ((fx<= (clamp-z (zlayer-z-index (car a))) (clamp-z (zlayer-z-index (car b))))
+       (zlayer-merge (cdr a) b (cons (car a) acc)))
+      (t (zlayer-merge a (cdr b) (cons (car b) acc)))))
 
-  (def- zlayer-sort ((xs (list ZLayer)) (rem i64) (acc (list ZLayer))) -> (list ZLayer)
+  ;; Merge adjacent run pairs left-to-right in one tail-recursive pass while preserving run order.
+  (def- zlayer-merge-pass ((runs (list (list ZLayer))) (acc (list (list ZLayer)))) -> (list (list ZLayer))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (zlayer-merge-pass (cdr (cdr runs)) (cons (zlayer-merge (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Repeatedly merge adjacent sorted runs until one sorted list remains (O(N log N), O(1) stack).
+  (def- zlayer-merge-all ((runs (list (list ZLayer)))) -> (list ZLayer)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (zlayer-merge-all (zlayer-merge-pass runs nil)))))
+
+  ;; Split up to `rem` layers into maximal non-decreasing natural runs (O(N) fast path for sorted layers).
+  (def- zlayer-runs ((xs (list ZLayer)) (rem i64) (cur-rev (list ZLayer)) (last-z i64)
+                     (runs (list (list ZLayer)))) -> (list (list ZLayer))
     (if (or (null xs) (fx<= rem 0))
-      acc
-      (zlayer-sort (cdr xs) (fx- rem 1) (zlayer-insert-tr (car xs) acc nil))))
+      (reverse (if (null cur-rev) runs (cons (reverse cur-rev) runs)))
+      (let* ((x (car xs))
+             (xz (clamp-z (zlayer-z-index x))))
+        (if (or (null cur-rev) (fx>= xz last-z))
+          (zlayer-runs (cdr xs) (fx- rem 1) (cons x cur-rev) xz runs)
+          (zlayer-runs (cdr xs) (fx- rem 1) (list x) xz (cons (reverse cur-rev) runs))))))
 
+  ;; Stably sort up to `rem` layers by clamped z-index (-1000..1000) in O(N log N) time and O(1) stack.
+  (def- zlayer-sort ((xs (list ZLayer)) (rem i64)) -> (list ZLayer)
+    (zlayer-merge-all (zlayer-runs xs rem nil -1001 nil)))
+
+  ;; Collect at most `rem` DisplayCmds from `cs` onto reversed accumulator `acc`.
   (def- push-cmds-capped ((cs (list pt/DisplayCmd)) (rem i64) (acc (list pt/DisplayCmd)))
       -> (pair (list pt/DisplayCmd) i64)
     (if (or (null cs) (fx<= rem 0))
       (cons acc rem)
       (push-cmds-capped (cdr cs) (fx- rem 1) (cons (car cs) acc))))
 
+  ;; Flatten sorted ZLayers into a single display command list capped at `rem` commands.
   (def- zlayer-flatten-tr ((xs (list ZLayer)) (rem i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
     (if (or (null xs) (fx<= rem 0))
       (reverse acc)
@@ -432,4 +460,4 @@
 
   ;; Stably sort positioned layers by clamped z-index (-1000..1000), capped at <= 256 layers and <= 16384 cmds.
   (def compose-z-layers ((layers (list ZLayer))) -> (list pt/DisplayCmd)
-    (zlayer-flatten-tr (zlayer-sort layers 256 nil) 16384 nil)))
+    (zlayer-flatten-tr (zlayer-sort layers 256) 16384 nil)))

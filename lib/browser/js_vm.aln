@@ -461,22 +461,29 @@
               ((equal (bi/tok-sym toks (+ p 2)) "=") (dom-assign toks id-s (+ p 3) "=" nil ak nil r lims depth))
               (t (let ((attrs (jsdomnode-attrs nd)))
                    (eval-postfix toks (if (has attrs ak) (JStr (get attrs ak)) (JUndef)) (+ p 2) r lims depth)))))))
-  ;; `parent.appendChild(c)`, `parent.removeChild(c)`, and `parent.insertBefore(c, ref)` via `js_dom_v11`/`js_dom_v14`.
+  ;; Update lazy `" __dpar"` child->parent map on `vs0` after appendChild/removeChild (`upd-pid=nil` deletes; removing `""` multi-parent sentinel drops cache).
+  (def- upd-dpar ((vs0 (map str JsVal)) (cid str) (upd-pid (? str))) -> (map str JsVal)
+    (if (not (has vs0 " __dpar")) vs0 (match (get vs0 " __dpar") ((JObj pm) (cond ((not (null upd-pid)) (put vs0 " __dpar" (JObj (put pm cid (JStr upd-pid))))) ((match (get-or pm cid (JNull)) ((JStr s) (fx= (len s) 0)) (_ nil)) (del vs0 " __dpar")) (t (put vs0 " __dpar" (JObj (del pm cid)))))) (_ vs0))))
+  ;; Finalize `appendChild`/`removeChild`/`insertBefore` result onto `r1` with updated vars `vs1`.
   (def- finish-child-op ((toks (vec bi/JTok)) (cid str) (p1 i64) (r1 JsRealm) (lims lim/BrowserLimits) (depth i64)
-                         (rc (res/Result d11/RealmCore (pair bool str)))) -> JsStep
+                         (rc (res/Result d11/RealmCore (pair bool str))) (vs1 (map str JsVal))) -> JsStep
     (match rc ((res/Err ep) (if (car ep) (StepFatal (cdr ep) r1) (StepThrow (cdr ep) r1)))
-              ((res/Ok c1) (eval-postfix toks (JEl cid) p1 (from-core (jsrealm-vars r1) c1) lims depth))))
+              ((res/Ok c1) (eval-postfix toks (JEl cid) p1 (from-core vs1 c1) lims depth))))
+  ;; Execute `insertBefore` in O(D + C) via lazy `" __dpar"` child->parent map in `js_dom_v14`.
+  (def- run-insert-before ((toks (vec bi/JTok)) (id-s str) (cid str) (rid str) (p1 i64) (r1 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (let* ((vs0 (jsrealm-vars r1)) (mk (lambda ((s str)) -> JsVal (JStr s)))
+           (pm0 (match (get-or vs0 " __dpar" (JNull)) ((JObj m) m) (_ (d14/v14-dom-build-parents-p (jsrealm-dom r1) mk)))))
+      (match (d14/core-dom-insert-before-pm-p (to-core r1) pm0 id-s cid rid lims js-val-to-str mk)
+        ((res/Err ep) (if (car ep) (StepFatal (cdr ep) r1) (StepThrow (cdr ep) r1)))
+        ((res/Ok pr) (eval-postfix toks (JEl cid) p1 (from-core (put vs0 " __dpar" (JObj (cdr pr))) (car pr)) lims depth)))))
+  ;; Dispatch `appendChild`, `removeChild`, and `insertBefore` keeping `" __dpar"` consistent.
   (def- eval-child-op ((toks (vec bi/JTok)) (id-s str) (prop str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (with-step (eval-args toks pos r lims depth nil) av p1 r1
       (match (arg av 0)
         ((JEl cid)
          (if (equal prop "insertBefore")
-           (match (arg av 1)
-             ((JEl rid) (finish-child-op toks cid p1 r1 lims depth (d14/core-dom-insert-before (to-core r1) id-s cid rid lims)))
-             ((JNull) (finish-child-op toks cid p1 r1 lims depth (d14/core-dom-insert-before (to-core r1) id-s cid "" lims)))
-             ((JUndef) (finish-child-op toks cid p1 r1 lims depth (d14/core-dom-insert-before (to-core r1) id-s cid "" lims)))
-             (_ (StepThrow "TypeError: insertBefore refChild must be an element or null" r1)))
-           (finish-child-op toks cid p1 r1 lims depth (d11/core-dom-child (to-core r1) id-s cid (equal prop "appendChild") lims))))
+           (match (arg av 1) ((JEl rid) (run-insert-before toks id-s cid rid p1 r1 lims depth)) ((JNull) (run-insert-before toks id-s cid "" p1 r1 lims depth)) ((JUndef) (run-insert-before toks id-s cid "" p1 r1 lims depth)) (_ (StepThrow "TypeError: insertBefore refChild must be an element or null" r1)))
+           (let ((app? (equal prop "appendChild"))) (finish-child-op toks cid p1 r1 lims depth (d11/core-dom-child (to-core r1) id-s cid app? lims) (upd-dpar (jsrealm-vars r1) cid (if app? id-s nil))))))
         (_ (StepThrow (cat "TypeError: " prop " expects an element") r1)))))
   ;; addEventListener(ev, handler) registration via `js_dom_v11`.
   (def- listen ((r JsRealm) (id-s str) (av JsVal) (p1 i64) (lims lim/BrowserLimits)) -> JsStep
@@ -934,32 +941,35 @@
            (with-step (call-fn (arg av 1) (JArr (vec event)) r lims depth) _v _p r1 (StepOk (JUndef) 0 r1))))
         ((and (>= (argc av) 2) (d12/dom-event-type-v12? ev)) (listen r "__document" av 0 lims))
         (t (StepOk (JUndef) 0 r)))))
-  ;; Enqueue a bounded `setTimeout(fn, delayMs)` timer via `d11/timer-enqueue-ok?`.
+  ;; Length of an O(1) linked `JsVal` queue chain (`(JArr (vec))` empty, `(JArr (vec cnt item prev))` non-empty).
+  (def- jq-len ((q JsVal)) -> i64 (match q ((JArr xs) (if (fx< (len xs) 3) (len xs) (f64->int (js-to-num (at xs 0))))) (_ 0)))
+  ;; Push `item` onto reversed `JsVal` queue chain in O(1).
+  (def- jq-push ((q JsVal) (item JsVal)) -> JsVal (JArr (vec (JNum (f64 (fx+ (jq-len q) 1))) item q)))
+  ;; Unwind reversed `JsVal` queue chain into forward FIFO `(list JsVal)` in one O(N) pass.
+  (def- jq-unwind ((q JsVal) (acc (list JsVal))) -> (list JsVal) (match q ((JArr xs) (if (fx< (len xs) 3) acc (jq-unwind (at xs 2) (cons (at xs 1) acc)))) (_ acc)))
+  ;; Rebuild a `JsVal` timer queue chain omitting timer `tid`.
+  (def- jq-filter-timer ((xs (list JsVal)) (tid i64) (acc JsVal)) -> JsVal
+    (if (null xs) acc (let* ((e (car xs)) (eid (match e ((JArr es) (if (fx> (len es) 0) (f64->int (js-to-num (at es 0))) -1)) (_ -1)))) (jq-filter-timer (cdr xs) tid (if (fx= eid tid) acc (jq-push acc e))))))
+  ;; Enqueue a bounded `setTimeout(fn, delayMs)` timer in O(1) via `d11/timer-enqueue-ok?`.
   (def- enqueue-timer ((av JsVal) (r JsRealm) (lims lim/BrowserLimits)) -> JsStep
-    (let* ((fnv (arg av 0))
-           (tcnt (match (get-or (jsrealm-vars r) " tcnt" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0)))
-           (q0 (match (get-or (jsrealm-vars r) " timers" (JArr (vec))) ((JArr xs) xs) (_ (vec))))
-           (d0 (if (>= (argc av) 2) (js-to-num (arg av 1)) 0.0))
+    (let* ((fnv (arg av 0)) (tcnt (match (get-or (jsrealm-vars r) " tcnt" (JNum 0.0)) ((JNum x) (f64->int x)) (_ 0)))
+           (q0 (get-or (jsrealm-vars r) " timers" (JArr (vec)))) (d0 (if (>= (argc av) 2) (js-to-num (arg av 1)) 0.0))
            (fl (fx- (lim/browserlimits-max-vm-fuel lims) (jsrealm-fuel-used r))))
-      (match (d11/timer-enqueue-ok? (len q0) (lim/browserlimits-max-pending-timers lims) d0 fl)
+      (match (d11/timer-enqueue-ok? (jq-len q0) (lim/browserlimits-max-pending-timers lims) d0 fl)
         ((res/Err e) (StepFatal e r))
-        ((res/Ok delay)
-         (if (not (callable? fnv)) (StepOk (JNum 0.0) 0 r)
-           (let* ((tid (+ tcnt 1)) (entry (JArr (vec (JNum (f64 tid)) (JNum (f64 delay)) (JNum (f64 tcnt)) fnv)))
-                  (q1 (apply vec (append (d11/vec-to-list-p q0 0 (len q0) nil) (list entry)))))
-             (with-fuel r 2 64 lims r1
-               (StepOk (JNum (f64 tid)) 0 (realm-put (realm-put r1 " tcnt" (JNum (f64 tid))) " timers" (JArr q1))))))))))
+        ((res/Ok delay) (if (not (callable? fnv)) (StepOk (JNum 0.0) 0 r)
+          (let* ((tid (+ tcnt 1)) (entry (JArr (vec (JNum (f64 tid)) (JNum (f64 delay)) (JNum (f64 tcnt)) fnv))))
+            (with-fuel r 2 64 lims r1 (StepOk (JNum (f64 tid)) 0 (realm-put (realm-put r1 " tcnt" (JNum (f64 tid))) " timers" (jq-push q0 entry))))))))))
+  ;; Remove timer `tid` from `" timers"` queue chain.
   (def- clear-timer ((av JsVal) (r JsRealm)) -> JsStep
-    (let* ((x (if (fx>= (argc av) 1) (js-to-num (arg av 0)) 0.0)) (tid (if (bi/js-small? x) (f64->int x) -1))
-           (q0 (match (get-or (jsrealm-vars r) " timers" (JArr (vec))) ((JArr xs) xs) (_ (vec)))))
-      (StepOk (JUndef) 0 (if (or (fx<= tid 0) (fx= (len q0) 0)) r
-        (realm-put r " timers" (JArr (d13/v13-filter-vec q0 (lambda ((e JsVal)) -> bool
-          (not (fx= (match e ((JArr xs) (if (fx> (len xs) 0) (f64->int (js-to-num (at xs 0))) -1)) (_ -1)) tid))))))))))
+    (let* ((x (if (fx>= (argc av) 1) (js-to-num (arg av 0)) 0.0)) (tid (if (bi/js-small? x) (f64->int x) -1)) (q0 (get-or (jsrealm-vars r) " timers" (JArr (vec)))))
+      (StepOk (JUndef) 0 (if (or (fx<= tid 0) (fx= (jq-len q0) 0)) r (realm-put r " timers" (jq-filter-timer (jq-unwind q0 nil) tid (JArr (vec))))))))
+  ;; Enqueue a bounded `queueMicrotask(fn)` callback in O(1).
   (def- enqueue-microtask ((av JsVal) (r JsRealm) (lims lim/BrowserLimits)) -> JsStep
-    (let* ((fnv (arg av 0)) (q0 (match (get-or (jsrealm-vars r) " microtasks" (JArr (vec))) ((JArr xs) xs) (_ (vec)))))
-      (cond ((fx>= (len q0) (d13/V13-MAX-MICROTASKS)) (StepFatal "ERR_LIMIT: queueMicrotask cap (64) exceeded" r))
+    (let* ((fnv (arg av 0)) (q0 (get-or (jsrealm-vars r) " microtasks" (JArr (vec)))))
+      (cond ((fx>= (jq-len q0) (d13/V13-MAX-MICROTASKS)) (StepFatal "ERR_LIMIT: queueMicrotask cap (64) exceeded" r))
             ((not (callable? fnv)) (StepOk (JUndef) 0 r))
-            (t (with-fuel r 1 32 lims r1 (StepOk (JUndef) 0 (realm-put r1 " microtasks" (JArr (apply vec (append (d11/vec-to-list-p q0 0 (len q0) nil) (list fnv)))))))))))
+            (t (with-fuel r 1 32 lims r1 (StepOk (JUndef) 0 (realm-put r1 " microtasks" (jq-push q0 fnv))))))))
   (def- eval-vm-global ((toks (vec bi/JTok)) (nm str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (let ((lp (if (tok-punc? toks (+ pos 1) ".") (+ pos 3) (+ pos 1))))
       (if (not (tok-punc? toks lp "(")) (eval-postfix toks (JUndef) lp r lims depth)
@@ -1357,34 +1367,35 @@
           ((StepOk _ _ r1) (run-timer-batch qs (cdr ts) r1 lims (- rem 1) (+ ran 1)))
           ((StepThrow msg r1) (let ((r2 (match (console-push r1 (cat "Uncaught (timer): " msg) lims) ((StepOk _ _ rx) rx) (_ r1)))) (run-timer-batch qs (cdr ts) r2 lims (- rem 1) (+ ran 1))))
           ((StepCtl _ r1) (run-timer-batch qs (cdr ts) r1 lims (- rem 1) (+ ran 1))) ((StepFatal err _) (res/Err err))))))
-  (def- run-microtask-batch ((qs (vec JsVal)) (i i64) (n i64) (r JsRealm) (lims lim/BrowserLimits) (rem i64) (ran i64)) -> (res/Result (pair JsRealm i64) str)
-    (if (or (fx>= i n) (fx<= rem 0)) (res/Ok (cons r ran))
-      (match (call-fn (at qs i) (JArr (vec)) r lims 2)
-        ((StepOk _ _ r1) (run-microtask-batch qs (fx+ i 1) n r1 lims (fx- rem 1) (fx+ ran 1)))
-        ((StepThrow msg r1) (let ((r2 (match (console-push r1 (cat "Uncaught (microtask): " msg) lims) ((StepOk _ _ rx) rx) (_ r1)))) (run-microtask-batch qs (fx+ i 1) n r2 lims (fx- rem 1) (fx+ ran 1))))
-        ((StepCtl _ r1) (run-microtask-batch qs (fx+ i 1) n r1 lims (fx- rem 1) (fx+ ran 1))) ((StepFatal err _) (res/Err err)))))
+  ;; Drain up to `rem` queued microtasks in FIFO order, logging uncaught throws to console.
+  (def- run-microtask-batch ((qs (list JsVal)) (r JsRealm) (lims lim/BrowserLimits) (rem i64) (ran i64)) -> (res/Result (pair JsRealm i64) str)
+    (if (or (null qs) (fx<= rem 0)) (res/Ok (cons r ran))
+      (match (call-fn (car qs) (JArr (vec)) r lims 2)
+        ((StepOk _ _ r1) (run-microtask-batch (cdr qs) r1 lims (fx- rem 1) (fx+ ran 1)))
+        ((StepThrow msg r1) (let ((r2 (match (console-push r1 (cat "Uncaught (microtask): " msg) lims) ((StepOk _ _ rx) rx) (_ r1)))) (run-microtask-batch (cdr qs) r2 lims (fx- rem 1) (fx+ ran 1))))
+        ((StepCtl _ r1) (run-microtask-batch (cdr qs) r1 lims (fx- rem 1) (fx+ ran 1))) ((StepFatal err _) (res/Err err)))))
   (def- drain-async-loop ((r JsRealm) (lims lim/BrowserLimits) (ticks i64) (fired i64)) -> (res/Result JsRealm str)
-    (let* ((rem (fx- 64 fired)) (mq (match (get-or (jsrealm-vars r) " microtasks" (JNull)) ((JArr xs) xs) (_ (vec))))
-           (tq (match (get-or (jsrealm-vars r) " timers" (JNull)) ((JArr xs) xs) (_ (vec)))))
+    (let* ((rem (fx- 64 fired)) (mq (get-or (jsrealm-vars r) " microtasks" (JArr (vec)))) (tq (get-or (jsrealm-vars r) " timers" (JArr (vec)))))
       (cond ((or (fx>= ticks (d13/V13-MAX-TICKS)) (fx<= rem 0)) (res/Ok (realm-put (realm-put r " timers" (JArr (vec))) " microtasks" (JArr (vec)))))
-            ((fx> (len mq) 0) (match (run-microtask-batch mq 0 (len mq) (realm-put r " microtasks" (JArr (vec))) lims rem 0) ((res/Err e) (res/Err e)) ((res/Ok pr) (drain-async-loop (car pr) lims (fx+ ticks 1) (fx+ fired (cdr pr))))))
-            ((fx> (len tq) 0) (match (run-timer-batch tq (extract-timers tq 0 (len tq) nil) (realm-put r " timers" (JArr (vec))) lims rem 0) ((res/Err e) (res/Err e)) ((res/Ok pr) (drain-async-loop (car pr) lims (fx+ ticks 1) (fx+ fired (cdr pr))))))
+            ((fx> (jq-len mq) 0) (match (run-microtask-batch (jq-unwind mq nil) (realm-put r " microtasks" (JArr (vec))) lims rem 0) ((res/Err e) (res/Err e)) ((res/Ok pr) (drain-async-loop (car pr) lims (fx+ ticks 1) (fx+ fired (cdr pr))))))
+            ((fx> (jq-len tq) 0) (let ((tv (apply vec (jq-unwind tq nil)))) (match (run-timer-batch tv (extract-timers tv 0 (len tv) nil) (realm-put r " timers" (JArr (vec))) lims rem 0) ((res/Err e) (res/Err e)) ((res/Ok pr) (drain-async-loop (car pr) lims (fx+ ticks 1) (fx+ fired (cdr pr)))))))
             (t (res/Ok r)))))
   (def js-penalize-err ((r JsRealm) (limits lim/BrowserLimits) (exhaust bool)) -> JsRealm
     (let* ((lims (lim/browser-clamp-limits limits)) (r0 (realm-put (realm-put r " timers" (JArr (vec))) " microtasks" (JArr (vec))))
            (nf (d12/penalize-fuel (jsrealm-fuel-used r0) (lim/browserlimits-max-vm-fuel lims) exhaust)))
       (make-jsrealm (jsrealm-vars r0) (jsrealm-dom r0) (jsrealm-logs r0) (jsrealm-effects r0) nf (jsrealm-heap-bytes r0) (jsrealm-dom-mutations r0) (jsrealm-listeners r0))))
   (def js-drain-async ((realm JsRealm) (limits lim/BrowserLimits)) -> (res/Result JsRealm str) (drain-async-loop realm (lim/browser-clamp-limits limits) 0 0))
-  (def- split-due-timers ((qs (vec JsVal)) (i i64) (n i64) (now-ms i64) (due (list JsVal)) (keep (list JsVal))) -> (pair (vec JsVal) (vec JsVal))
-    (if (fx>= i n) (cons (apply vec (reverse due)) (apply vec (reverse keep)))
-      (let* ((it (at qs i)) (dl (match it ((JArr e) (f64->int (js-to-num (at e 1)))) (_ 0))))
-        (split-due-timers qs (fx+ i 1) n now-ms (if (fx<= dl now-ms) (cons it due) due) (if (fx<= dl now-ms) keep (cons it keep))))))
+  ;; Partition queued timers into due entries (`dl <= now-ms`) and remaining future timers.
+  (def- split-due-timers ((qs (list JsVal)) (now-ms i64) (due (list JsVal)) (keep JsVal)) -> (pair (vec JsVal) JsVal)
+    (if (null qs) (cons (apply vec (reverse due)) keep)
+      (let* ((it (car qs)) (dl (match it ((JArr e) (f64->int (js-to-num (at e 1)))) (_ 0))))
+        (split-due-timers (cdr qs) now-ms (if (fx<= dl now-ms) (cons it due) due) (if (fx<= dl now-ms) keep (jq-push keep it))))))
   (def js-drain-due-timers-v15 ((realm JsRealm) (now-ms i64) (limits lim/BrowserLimits)) -> (res/Result (pair JsRealm i64) str)
-    (let* ((lims (lim/browser-clamp-limits limits)) (tq (match (get-or (jsrealm-vars realm) " timers" (JNull)) ((JArr xs) xs) (_ (vec)))))
-      (if (fx= (len tq) 0) (res/Ok (cons realm 0))
-        (let* ((sp (split-due-timers tq 0 (len tq) now-ms nil nil)) (due (car sp)) (keep (cdr sp)))
+    (let* ((lims (lim/browser-clamp-limits limits)) (tq (get-or (jsrealm-vars realm) " timers" (JArr (vec)))))
+      (if (fx= (jq-len tq) 0) (res/Ok (cons realm 0))
+        (let* ((sp (split-due-timers (jq-unwind tq nil) now-ms nil (JArr (vec)))) (due (car sp)) (keep (cdr sp)))
           (if (fx= (len due) 0) (res/Ok (cons realm 0))
-            (run-timer-batch due (extract-timers due 0 (len due) nil) (realm-put realm " timers" (JArr keep)) lims 64 0))))))
+            (run-timer-batch due (extract-timers due 0 (len due) nil) (realm-put realm " timers" keep) lims 64 0))))))
   (def js-flush-timers ((realm JsRealm) (limits lim/BrowserLimits)) -> (res/Result JsRealm str) (js-drain-async realm limits))
   (def- exec-top-go ((toks (vec bi/JTok)) (pos i64) (r JsRealm) (last JsVal) (lims lim/BrowserLimits) (flush? bool)) -> (res/Result (pair JsVal JsRealm) str)
     (if (equal (bi/jtok-kind (bi/tok-at toks pos)) "eof")
@@ -1440,8 +1451,7 @@
   (def js-event-default-prevented? ((realm JsRealm)) -> bool (match (get-or (jsrealm-vars realm) " __ev_prevented" (JBool nil)) ((JBool b) b) (_ nil)))
   (def js-dispatch-event-v12 ((realm JsRealm) (node-id str) (evt-name str) (key str) (target-val str) (limits lim/BrowserLimits)) -> (res/Result JsRealm str)
     (let* ((lims (lim/browser-clamp-limits limits)) (r0 (js-bind-event-v12 realm node-id evt-name key target-val))
-           (pm (d11/dom-parent-map (jsrealm-dom realm) (map-keys (jsrealm-dom realm)) (map)))
-           (path (d15/v15-build-bubble-path pm node-id)))
+           (path (d15/v15-build-bubble-path (d14/v14-dom-build-parents (jsrealm-dom realm)) node-id)))
       (match (dispatch-path-go path evt-name r0 lims) ((res/Err e) (res/Err e)) ((res/Ok r1) (drain-async-loop (js-unbind-event-v12 r1) lims 0 0)))))
   (def js-dispatch-event ((realm JsRealm) (node-id str) (evt-name str) (limits lim/BrowserLimits)) -> (res/Result JsRealm str) (js-dispatch-event-v12 realm node-id evt-name "" "" limits))
   (def js-apply-storage-effects ((realm JsRealm) (st bstor/BrowserStorage) (top-site u/Origin) (frame-origin u/Origin) (cap-mask i64) (quota i64)) -> (res/Result bstor/BrowserStorage str) (d11/apply-storage-effects-go (jsrealm-effects realm) st top-site frame-origin cap-mask quota))

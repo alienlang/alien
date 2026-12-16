@@ -14,7 +14,6 @@
           browser-wal-to-json)
 
   (import db_mobile.log :as log)
-  (import common_util :as _cu)
   (import result :as res)
   (import browser.limits :as lim)
   (import browser.verify_sec :as vs)
@@ -35,17 +34,93 @@
   (def- REC-KV-CLEAR () -> i64 4)
   (def- REC-PERM-SET () -> i64 5)
 
-  ;; Persistent browser state replayed from or encoded to an ADML v1 WAL.
-  (struct BrowserWalState
-    (bookmarks (list (pair str str)))
-    (history (list (pair str str)))
-    (kv (list (pair str (pair str str))))
-    (perms (list (pair str str)))
-    (last-lsn i64))
+  ;; Persistent browser state with O(1) indexed maps preserving exact write/append order.
+  (data BrowserWalState
+    (WalState
+      (bm-idx (map str i64))
+      (bm-ord (map i64 (pair str str)))
+      (hist-rev (list (pair str str)))
+      (hist-len i64)
+      (kv-by-orig (map str (map str i64)))
+      (kv-ord (map i64 (pair str (pair str str))))
+      (perm-idx (map str i64))
+      (perm-ord (map i64 (pair str str)))
+      (next-seq i64)
+      (last-lsn i64)
+      (has-dups bool)))
+
+  ;; Tail-recursively populate a (key -> seq) index and ascending (seq -> pair) map from a pair list.
+  (def- build-pair-idx ((ps (list (pair str str))) (seq i64) (idx (map str i64))
+                        (ord (map i64 (pair str str))) (dups bool))
+      -> (tuple (map str i64) (map i64 (pair str str)) i64 bool)
+    (if (null ps)
+      (vec idx ord seq dups)
+      (let* ((p (car ps))
+             (k (car p)))
+        (build-pair-idx (cdr ps) (fx+ seq 1) (put idx k seq) (put ord seq p) (or dups (has idx k))))))
+
+  ;; Tail-recursively populate origin-partitioned KV indexes and ascending (seq -> kv) map from a KV list.
+  (def- build-kv-idx ((kvs (list (pair str (pair str str)))) (seq i64) (byo (map str (map str i64)))
+                      (ord (map i64 (pair str (pair str str)))) (dups bool))
+      -> (tuple (map str (map str i64)) (map i64 (pair str (pair str str))) i64 bool)
+    (if (null kvs)
+      (vec byo ord seq dups)
+      (let* ((e (car kvs))
+             (o (car e))
+             (k (car (cdr e)))
+             (om (get-or byo o (map))))
+        (build-kv-idx (cdr kvs) (fx+ seq 1) (put byo o (put om k seq)) (put ord seq e) (or dups (has om k))))))
+
+  ;; Collect ordered (str . str) entries in ascending sequence-key order.
+  (def- collect-pair-ord ((ord (map i64 (pair str str))) (ks (list i64))
+                          (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ks)
+      (reverse acc)
+      (collect-pair-ord ord (cdr ks) (cons (get ord (car ks)) acc))))
+
+  ;; Collect ordered (origin . (key . val)) entries in ascending sequence-key order.
+  (def- collect-kv-ord ((ord (map i64 (pair str (pair str str)))) (ks (list i64))
+                        (acc (list (pair str (pair str str))))) -> (list (pair str (pair str str)))
+    (if (null ks)
+      (reverse acc)
+      (collect-kv-ord ord (cdr ks) (cons (get ord (car ks)) acc))))
+
+  ;; Construct a BrowserWalState from explicit bookmark, history, KV, permission lists and last LSN.
+  (def make-browserwalstate ((bms (list (pair str str))) (hs (list (pair str str)))
+                             (kvs (list (pair str (pair str str)))) (perms (list (pair str str)))
+                             (last-lsn i64)) -> BrowserWalState
+    (let* ((rb (build-pair-idx bms 0 (map) (map) nil))
+           (rk (build-kv-idx kvs (at rb 2) (map) (map) (at rb 3)))
+           (rp (build-pair-idx perms (at rk 2) (map) (map) (at rk 3))))
+      (WalState (at rb 0) (at rb 1) (reverse hs) (len hs) (at rk 0) (at rk 1)
+                (at rp 0) (at rp 1) (at rp 2) last-lsn (at rp 3))))
+
+  ;; Polymorphic predicate returning true iff `x` is a BrowserWalState value.
+  (def (browserwalstate-p a) ((x a)) -> bool (walstate-p x))
+
+  ;; Return bookmarks in exact last-write order as (url . title) pairs.
+  (def browserwalstate-bookmarks ((st BrowserWalState)) -> (list (pair str str))
+    (match st ((WalState _ bm-ord _ _ _ _ _ _ _ _ _) (collect-pair-ord bm-ord (map-keys bm-ord) nil))))
+
+  ;; Return history entries in exact append order as (url . title) pairs.
+  (def browserwalstate-history ((st BrowserWalState)) -> (list (pair str str))
+    (match st ((WalState _ _ hist-rev _ _ _ _ _ _ _ _) (reverse hist-rev))))
+
+  ;; Return origin-partitioned KV entries in exact last-write order as (origin . (key . val)).
+  (def browserwalstate-kv ((st BrowserWalState)) -> (list (pair str (pair str str)))
+    (match st ((WalState _ _ _ _ _ kv-ord _ _ _ _ _) (collect-kv-ord kv-ord (map-keys kv-ord) nil))))
+
+  ;; Return site permissions in exact last-write order as (origin . perm) pairs.
+  (def browserwalstate-perms ((st BrowserWalState)) -> (list (pair str str))
+    (match st ((WalState _ _ _ _ _ _ _ perm-ord _ _ _) (collect-pair-ord perm-ord (map-keys perm-ord) nil))))
+
+  ;; Return the last applied WAL sequence number (LSN).
+  (def browserwalstate-last-lsn ((st BrowserWalState)) -> i64
+    (match st ((WalState _ _ _ _ _ _ _ _ _ last-lsn _) last-lsn)))
 
   ;; Construct an empty browser WAL state with zero entries and LSN 0.
   (def browser-wal-empty () -> BrowserWalState
-    (make-browserwalstate nil nil nil nil 0))
+    (WalState (map) (map) nil 0 (map) (map) (map) (map) 0 0 nil))
 
   ;; Check whether a string fits within the 4096 B WAL string ceiling (and non-empty when req-nonempty).
   (def- wal-str-ok? ((s str) (req-nonempty bool)) -> bool
@@ -53,95 +128,114 @@
       (and (if req-nonempty (fx> n 0) t)
            (fx<= n (WAL-MAX-STR-BYTES)))))
 
-  ;; Append or update a bookmark (url . title) while enforcing the 256-entry and 4096 B caps.
+  ;; Fallback removal of every entry matching `key` in a pair-order map containing manual duplicates.
+  (def- drop-dup-pair-ord ((ord (map i64 (pair str str))) (key str)) -> (map i64 (pair str str))
+    (map-fold (lambda ((acc (map i64 (pair str str))) (s i64) (p (pair str str))) -> (map i64 (pair str str))
+                (if (equal (car p) key) (del acc s) acc))
+              ord ord))
+
+  ;; Fallback removal of every entry matching `(origin, key)` in a KV-order map containing manual duplicates.
+  (def- drop-dup-kv-ord ((ord (map i64 (pair str (pair str str)))) (origin str) (key str))
+      -> (map i64 (pair str (pair str str)))
+    (map-fold (lambda ((acc (map i64 (pair str (pair str str)))) (s i64) (e (pair str (pair str str))))
+                  -> (map i64 (pair str (pair str str)))
+                (if (and (equal (car e) origin) (equal (car (cdr e)) key)) (del acc s) acc))
+              ord ord))
+
+  ;; Fallback removal of every KV entry belonging to `origin` in a map containing manual duplicates.
+  (def- drop-dup-kv-origin ((ord (map i64 (pair str (pair str str)))) (origin str))
+      -> (map i64 (pair str (pair str str)))
+    (map-fold (lambda ((acc (map i64 (pair str (pair str str)))) (s i64) (e (pair str (pair str str))))
+                  -> (map i64 (pair str (pair str str)))
+                (if (equal (car e) origin) (del acc s) acc))
+              ord ord))
+
+  ;; Append or update a bookmark (url . title) in O(1) while enforcing the 256-entry and 4096 B caps.
   (def browser-wal-append-bookmark ((st BrowserWalState) (url str) (title str)) -> (res/Result BrowserWalState str)
     (cond
       ((not (wal-str-ok? url t)) (res/Err "ERR_WAL_LIMIT: bookmark URL must be 1..4096 bytes"))
       ((not (wal-str-ok? title nil)) (res/Err "ERR_WAL_LIMIT: bookmark title exceeds 4096 bytes"))
       (t
-       (let ((cleaned (_cu/info-del (browserwalstate-bookmarks st) url nil)))
-         (if (fx>= (len cleaned) (WAL-MAX-BOOKMARKS))
-           (res/Err "ERR_WAL_LIMIT: bookmark count exceeds 256")
-           (res/Ok (make-browserwalstate
-                     (append cleaned (list (cons url title)))
-                     (browserwalstate-history st)
-                     (browserwalstate-kv st)
-                     (browserwalstate-perms st)
-                     (fx+ (browserwalstate-last-lsn st) 1))))))))
+       (match st
+         ((WalState bm-idx bm-ord hist-rev hist-len kv-byo kv-ord perm-idx perm-ord seq last-lsn dups)
+          (let ((ord0 (cond
+                        ((and dups (has bm-idx url)) (drop-dup-pair-ord bm-ord url))
+                        ((has bm-idx url) (del bm-ord (get bm-idx url)))
+                        (t bm-ord))))
+            (if (fx>= (len ord0) (WAL-MAX-BOOKMARKS))
+              (res/Err "ERR_WAL_LIMIT: bookmark count exceeds 256")
+              (res/Ok (WalState (put bm-idx url seq) (put ord0 seq (cons url title))
+                                hist-rev hist-len kv-byo kv-ord perm-idx perm-ord
+                                (fx+ seq 1) (fx+ last-lsn 1) dups)))))))))
 
-  ;; Append a history entry (url . title) while enforcing the 512-entry and 4096 B caps.
+  ;; Append a history entry (url . title) in O(1) while enforcing the 512-entry and 4096 B caps.
   (def browser-wal-append-history ((st BrowserWalState) (url str) (title str)) -> (res/Result BrowserWalState str)
     (cond
       ((not (wal-str-ok? url t)) (res/Err "ERR_WAL_LIMIT: history URL must be 1..4096 bytes"))
       ((not (wal-str-ok? title nil)) (res/Err "ERR_WAL_LIMIT: history title exceeds 4096 bytes"))
-      ((fx>= (len (browserwalstate-history st)) (WAL-MAX-HISTORY))
-       (res/Err "ERR_WAL_LIMIT: history count exceeds 512"))
       (t
-       (res/Ok (make-browserwalstate
-                 (browserwalstate-bookmarks st)
-                 (append (browserwalstate-history st) (list (cons url title)))
-                 (browserwalstate-kv st)
-                 (browserwalstate-perms st)
-                 (fx+ (browserwalstate-last-lsn st) 1))))))
+       (match st
+         ((WalState bm-idx bm-ord hist-rev hist-len kv-byo kv-ord perm-idx perm-ord seq last-lsn dups)
+          (if (fx>= hist-len (WAL-MAX-HISTORY))
+            (res/Err "ERR_WAL_LIMIT: history count exceeds 512")
+            (res/Ok (WalState bm-idx bm-ord (cons (cons url title) hist-rev) (fx+ hist-len 1)
+                              kv-byo kv-ord perm-idx perm-ord seq (fx+ last-lsn 1) dups))))))))
 
-  ;; Drop an existing (origin . (key . val)) entry matching both origin and key, preserving order.
-  (def- drop-kv-entry ((kvs (list (pair str (pair str str)))) (origin str) (key str)
-                       (acc (list (pair str (pair str str))))) -> (list (pair str (pair str str)))
-    (cond
-      ((null kvs) (reverse acc))
-      ((and (equal (car (car kvs)) origin) (equal (car (cdr (car kvs))) key))
-       (drop-kv-entry (cdr kvs) origin key acc))
-      (t (drop-kv-entry (cdr kvs) origin key (cons (car kvs) acc)))))
-
-  ;; Set an origin-partitioned KV entry while enforcing the 1024-entry and 4096 B caps.
+  ;; Set an origin-partitioned KV entry in O(1) while enforcing the 1024-entry and 4096 B caps.
   (def browser-wal-set-kv ((st BrowserWalState) (origin str) (key str) (val str)) -> (res/Result BrowserWalState str)
     (cond
       ((not (wal-str-ok? origin t)) (res/Err "ERR_WAL_LIMIT: KV origin must be 1..4096 bytes"))
       ((not (wal-str-ok? key t)) (res/Err "ERR_WAL_LIMIT: KV key must be 1..4096 bytes"))
       ((not (wal-str-ok? val nil)) (res/Err "ERR_WAL_LIMIT: KV value exceeds 4096 bytes"))
       (t
-       (let ((cleaned (drop-kv-entry (browserwalstate-kv st) origin key nil)))
-         (if (fx>= (len cleaned) (WAL-MAX-KV))
-           (res/Err "ERR_WAL_LIMIT: KV entry count exceeds 1024")
-           (res/Ok (make-browserwalstate
-                     (browserwalstate-bookmarks st)
-                     (browserwalstate-history st)
-                     (append cleaned (list (cons origin (cons key val))))
-                     (browserwalstate-perms st)
-                     (fx+ (browserwalstate-last-lsn st) 1))))))))
-
-  ;; Filter out all KV entries belonging to a specific origin, preserving remaining order.
-  (def- drop-origin-kv ((kvs (list (pair str (pair str str)))) (origin str)
-                        (acc (list (pair str (pair str str))))) -> (list (pair str (pair str str)))
-    (cond
-      ((null kvs) (reverse acc))
-      ((equal (car (car kvs)) origin) (drop-origin-kv (cdr kvs) origin acc))
-      (t (drop-origin-kv (cdr kvs) origin (cons (car kvs) acc)))))
+       (match st
+         ((WalState bm-idx bm-ord hist-rev hist-len kv-byo kv-ord perm-idx perm-ord seq last-lsn dups)
+          (let* ((om (get-or kv-byo origin (map)))
+                 (had? (has om key))
+                 (ord0 (cond
+                         ((and dups had?) (drop-dup-kv-ord kv-ord origin key))
+                         (had? (del kv-ord (get om key)))
+                         (t kv-ord))))
+            (if (fx>= (len ord0) (WAL-MAX-KV))
+              (res/Err "ERR_WAL_LIMIT: KV entry count exceeds 1024")
+              (res/Ok (WalState bm-idx bm-ord hist-rev hist-len
+                                (put kv-byo origin (put om key seq))
+                                (put ord0 seq (cons origin (cons key val)))
+                                perm-idx perm-ord (fx+ seq 1) (fx+ last-lsn 1) dups)))))))))
 
   ;; Clear all KV entries for one origin without affecting any other origin partition.
   (def browser-wal-clear-origin-kv ((st BrowserWalState) (origin str)) -> BrowserWalState
-    (make-browserwalstate
-      (browserwalstate-bookmarks st)
-      (browserwalstate-history st)
-      (drop-origin-kv (browserwalstate-kv st) origin nil)
-      (browserwalstate-perms st)
-      (fx+ (browserwalstate-last-lsn st) 1)))
+    (match st
+      ((WalState bm-idx bm-ord hist-rev hist-len kv-byo kv-ord perm-idx perm-ord seq last-lsn dups)
+       (if (not (has kv-byo origin))
+         (WalState bm-idx bm-ord hist-rev hist-len kv-byo kv-ord perm-idx perm-ord seq (fx+ last-lsn 1) dups)
+         (let* ((om (get kv-byo origin))
+                (ord1 (if dups
+                        (drop-dup-kv-origin kv-ord origin)
+                        (map-fold (lambda ((acc (map i64 (pair str (pair str str)))) (_k str) (s i64))
+                                      -> (map i64 (pair str (pair str str)))
+                                    (del acc s))
+                                  kv-ord om))))
+           (WalState bm-idx bm-ord hist-rev hist-len (del kv-byo origin) ord1
+                     perm-idx perm-ord seq (fx+ last-lsn 1) dups))))))
 
-  ;; Set or update a site permission entry (origin . perm) while enforcing the 256-entry and 4096 B caps.
+  ;; Set or update a site permission entry (origin . perm) in O(1) while enforcing the 256-entry and 4096 B caps.
   (def- set-perm ((st BrowserWalState) (origin str) (perm str)) -> (res/Result BrowserWalState str)
     (cond
       ((not (wal-str-ok? origin t)) (res/Err "ERR_WAL_LIMIT: perm origin must be 1..4096 bytes"))
       ((not (wal-str-ok? perm nil)) (res/Err "ERR_WAL_LIMIT: perm value exceeds 4096 bytes"))
       (t
-       (let ((cleaned (_cu/info-del (browserwalstate-perms st) origin nil)))
-         (if (fx>= (len cleaned) (WAL-MAX-PERMS))
-           (res/Err "ERR_WAL_LIMIT: permission count exceeds 256")
-           (res/Ok (make-browserwalstate
-                     (browserwalstate-bookmarks st)
-                     (browserwalstate-history st)
-                     (browserwalstate-kv st)
-                     (append cleaned (list (cons origin perm)))
-                     (fx+ (browserwalstate-last-lsn st) 1))))))))
+       (match st
+         ((WalState bm-idx bm-ord hist-rev hist-len kv-byo kv-ord perm-idx perm-ord seq last-lsn dups)
+          (let ((ord0 (cond
+                        ((and dups (has perm-idx origin)) (drop-dup-pair-ord perm-ord origin))
+                        ((has perm-idx origin) (del perm-ord (get perm-idx origin)))
+                        (t perm-ord))))
+            (if (fx>= (len ord0) (WAL-MAX-PERMS))
+              (res/Err "ERR_WAL_LIMIT: permission count exceeds 256")
+              (res/Ok (WalState bm-idx bm-ord hist-rev hist-len kv-byo kv-ord
+                                (put perm-idx origin seq) (put ord0 seq (cons origin perm))
+                                (fx+ seq 1) (fx+ last-lsn 1) dups)))))))))
 
   ;; Encode a length-prefixed string as u32-le || bytes.
   (def- enc-lstr ((s str)) -> str
