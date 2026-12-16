@@ -550,11 +550,16 @@
            (with-ok-fields (rr (parse-reg-decl line rslot rmap rtys-rev)) (rslot1 rmap1 rtys1)
              (body-pass1-loop rest smem-rev smem-map smem-off rslot1 rmap1 rtys1 lmap pc raw-rev)))
           ((ends-with-p line ":")
-           (let ((lname (trim-str (sub line 0 (fx- (len line) 1)))))
-             (if (has lmap lname)
-               (err (cat "duplicate PTX label: " lname))
-               (body-pass1-loop rest smem-rev smem-map smem-off
-                                rslot rmap rtys-rev (put lmap lname pc) pc raw-rev))))
+           (let* ((lname (trim-str (sub line 0 (fx- (len line) 1))))
+                  (ln (len lname)))
+             (cond
+               ((or (fx= ln 0) (not (fx= (scan-non-ws lname 0 ln) ln)))
+                (err (cat "invalid PTX label: " line)))
+               ((has lmap lname)
+                (err (cat "duplicate PTX label: " lname)))
+               (t
+                (body-pass1-loop rest smem-rev smem-map smem-off
+                                 rslot rmap rtys-rev (put lmap lname pc) pc raw-rev)))))
           (t
             (body-pass1-loop rest smem-rev smem-map smem-off
                              rslot rmap rtys-rev lmap (fx+ pc 1) (cons line raw-rev)))))))
@@ -679,9 +684,17 @@
           (err (cat "duplicate .param name: " pname))
           (build-pmap (cdr ps) (put acc pname t))))))
 
-  ;; Converts a proper list to a flat vector cleanly, handling the empty list.
+  ;; Copies elements of xs into affine vector v starting at index i in O(N).
+  (def- list-to-vec-loop ((xs (list any)) (i i64) (v !vec)) -> vec
+    (if (null xs)
+      v
+      (list-to-vec-loop (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Converts a proper list to a flat vector in O(N) without variadic apply arity limits.
   (def- list-to-vec ((xs (list any))) -> vec
-    (if (null xs) (vec) (apply vec xs)))
+    (let* ((n (length xs))
+           ((v !vec) (vec-make n nil)))
+      (list-to-vec-loop xs 0 v)))
 
   ;; Parses PTX source text into a structured PtxProg or returns (err . msg).
   (def ptx-parse ((ptx-str str)) -> (pair sym any)

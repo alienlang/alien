@@ -413,23 +413,33 @@
       ((fx> acc (uvar-max-combos)) acc)
       (t (uvar-combos st (cdr ids) (fx* acc (length (get (bankstate-uvals st) (car ids))))))))
 
+  ;; Accumulates every joint assignment of ids into acc in O(1) cons per leaf (no append copying).
+  (def- uvar-assignments-acc ((st BankState) (ids (list any)) (env any) (acc (list any))) -> (list any)
+    (if (null ids)
+      (cons env acc)
+      (uvar-assign-vals st (cdr ids) env (car ids) (get (bankstate-uvals st) (car ids)) acc)))
+
   ;; Every joint assignment of ids as a list of id-to-value maps, starting from the partial assignment env.
   (def- uvar-assignments ((st BankState) (ids (list any)) (env any)) -> (list any)
-    (if (null ids)
-      (list env)
-      (uvar-assign-vals st (cdr ids) env (car ids) (get (bankstate-uvals st) (car ids)) nil)))
+    (uvar-assignments-acc st ids env nil))
 
-  ;; Extends env with id bound to each of vals in turn, appending the completed assignments to acc.
+  ;; Extends env with id bound to each of vals in turn, consing completed assignments directly onto acc.
   (def- uvar-assign-vals ((st BankState) (ids (list any)) (env any) (id any) (vals (list any))
                           (acc (list any))) -> (list any)
     (if (null vals)
       acc
       (uvar-assign-vals st ids env id (cdr vals)
-                        (append (uvar-assignments st ids (put env id (car vals))) acc))))
+                        (uvar-assignments-acc st ids (put env id (car vals)) acc))))
+
+  ;; Accumulates decimal string pieces for uvar-key in O(|ids|).
+  (def- uvar-key-loop ((ids (list any)) (env any) (acc (list str))) -> str
+    (if (null ids)
+      (string-join (reverse acc) ",")
+      (uvar-key-loop (cdr ids) env (cons (str (get-or env (car ids) 0)) acc))))
 
   ;; Canonical table key of the values that env gives to ids.
   (def- uvar-key ((ids (list any)) (env any)) -> str
-    (if (null ids) "" (cat (str (get-or env (car ids) 0)) "," (uvar-key (cdr ids) env))))
+    (uvar-key-loop ids env nil))
 
   ;; Lanes map with every uniform marker replaced by its concrete vector under assignment env (markers whose
   ;; table lacks this assignment are dropped, so they read as unknown).
@@ -554,9 +564,8 @@
              (bank (byte-addr-bank byte-addr))
              (raw-next (fx+ (i64-vec-ref raw-hist bank) 1))
              ((raw1 (!i64-vec 32)) (put raw-hist bank raw-next))
-             (wkey (str word-addr))
-             (is-new (not (has seen-words wkey)))
-             (seen1 (if is-new (put seen-words wkey t) seen-words))
+             (is-new (not (has seen-words word-addr)))
+             (seen1 (if is-new (put seen-words word-addr t) seen-words))
              (dist-next (if is-new (fx+ (i64-vec-ref distinct-hist bank) 1) (i64-vec-ref distinct-hist bank)))
              ((dist1 (!i64-vec 32)) (put distinct-hist bank dist-next))
              (same1 (and all-same (fx= word-addr first-word))))
@@ -619,11 +628,11 @@
       ((fx>= l l1) (union-words-loop lvs (cdr rest) l0 l0 l1 eb seen hist))
       (t
        (let* ((byte-addr (fx* (i64-vec-ref (car rest) l) eb))
-              (wkey (str (signed-word-addr byte-addr)))
+              (waddr (signed-word-addr byte-addr))
               (bank (byte-addr-bank byte-addr)))
-         (if (has seen wkey)
+         (if (has seen waddr)
            (union-words-loop lvs rest (fx+ l 1) l0 l1 eb seen hist)
-           (union-words-loop lvs rest (fx+ l 1) l0 l1 eb (put seen wkey t)
+           (union-words-loop lvs rest (fx+ l 1) l0 l1 eb (put seen waddr t)
                              (put hist bank (fx+ (i64-vec-ref hist bank) 1))))))))
 
   ;; Folds every warp of the union of the word sets of lvs: (max-degree all-broadcast); a warp's degree is
@@ -850,6 +859,10 @@
                        (t (put saved k j)))))
         (join-branch-ivs saved1 t-ivs e-ivs (cdr ks) decl))))
 
+  ;; Returns the last element of a non-empty list without allocating a reversed copy.
+  (def- list-last-elem ((xs (list any))) -> any
+    (if (null (cdr xs)) (car xs) (list-last-elem (cdr xs))))
+
   ;; Keep an induction variable's entry lower bound only for a single nonwrapping positive tail step.
   (def- refine-loop-body ((st BankState) (entry BankState) (cond-e any) (body (list any)) (muts any)) -> BankState
     (if (lt-guard-p cond-e)
@@ -858,10 +871,10 @@
              (writes (get-or muts name 0)))
         (cond
           ((fx= writes 0) (refine-lt-guard st cond-e))
-          ((fx= writes 1)
+          ((and (fx= writes 1) (not (null body)))
            (let* ((init (get-or (bankstate-intervals entry) name nil))
                   (end (eval-interval st (nth 4 cond-e)))
-                  (last-s (car (reverse body)))
+                  (last-s (list-last-elem body))
                   (ty (ir/expr-ty v))
                   (ty-range (int-ty-range ty)))
              (if (and init end ty-range (eq (ir/stmt-tag last-s) 's-set) (equal (nth 1 last-s) name))
@@ -907,9 +920,9 @@
              (n (bankstate-active-lanes entry))
              (lv (map-get-or (bankstate-lanes entry) name nil))
              (end (eval-interval st (nth 4 cond-e)))
-             (last-s (car (reverse body)))
+             (last-s (if (null body) nil (list-last-elem body)))
              (ty-range (int-ty-range (ir/expr-ty v))))
-        (if (and (fx= (get-or muts name 0) 1) (fx> n 0) (not (null lv)) (not (pairp lv))
+        (if (and (fx= (get-or muts name 0) 1) (not (null last-s)) (fx> n 0) (not (null lv)) (not (pairp lv))
                  (not (null end)) (not (null ty-range))
                  (eq (ir/stmt-tag last-s) 's-set) (equal (nth 1 last-s) name))
           (let ((e (nth 3 last-s))
