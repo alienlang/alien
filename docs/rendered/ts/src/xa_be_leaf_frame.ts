@@ -2180,8 +2180,10 @@ export function xaBeLeafProvIdxOkP(pt: unknown, tb: unknown, ti: unknown, disp: 
     return null;
   } else if ((al_truthy(xaBeLeafProvTrackedP(tb)) && al_truthy(xaBeLeafProvTrackedP(ti)))) {
     return null;
-  } else if ((al_eq(tb, sym("ro")) || al_eq(ti, sym("ro")))) {
+  } else if (al_eq(tb, sym("ro"))) {
     return al_bool((!al_truthy(storeP)));
+  } else if (al_eq(ti, sym("ro"))) {
+    return (al_bool((!al_truthy(storeP))) && al_bool((sc === 1n)));
   } else if ((pairp(tb) && al_eq(head(tb), sym("al")))) {
     const d = nth(1n, tb);
     const rem = nth(2n, tb);
@@ -2289,8 +2291,14 @@ export function xaBeLeafProvComb(t1: unknown, t2: unknown, disp: unknown, sc: un
     return sym("bad-al");
   } else if ((al_truthy(xaBeLeafProvTrackedP(t1)) && al_truthy(xaBeLeafProvTrackedP(t2)))) {
     return sym("bad-al");
-  } else if ((al_eq(t1, sym("ro")) || al_eq(t2, sym("ro")))) {
+  } else if (al_eq(t1, sym("ro"))) {
     return sym("ro");
+  } else if (al_eq(t2, sym("ro"))) {
+    if ((sc === 1n)) {
+      return sym("ro");
+    } else {
+      return sym("bad-al");
+    }
   } else if ((pairp(t1) && al_eq(head(t1), sym("al")))) {
     if ((pairp(t2) && al_eq(head(t2), sym("k")))) {
       return xaBeLeafProvOff(t1, (disp + (tail(t2) * sc)));
@@ -2588,6 +2596,12 @@ export function xaBeLeafProvStepX64(ins: unknown, pt: unknown, ffiP: unknown, al
   const op = (pairp(ins) ? head(ins) : null);
   if ((!numberp(op))) {
     return pt;
+  } else if ((op === 21n)) {
+    if (al_truthy(xaBeLeafProvTrackedP((pt.get(0n) ?? null)))) {
+      return sym("fail");
+    } else {
+      return pt;
+    }
   } else if ((((op === 2n) || (op === 95n)) &&
     al_equal(nth(2n, ins), 5n) &&
     numberp(nth(3n, ins)) &&
@@ -2616,7 +2630,7 @@ export function xaBeLeafProvStepX64(ins: unknown, pt: unknown, ffiP: unknown, al
     }
   } else if ((op === 4n)) {
     return xaBeLeafProvSet(pt, nth(1n, ins), ((numberp(nth(2n, ins)) && (!(f64p(nth(2n, ins))))) ? cons(sym("k"), nth(2n, ins)) : null));
-  } else if ((((op === 27n) || (op === 24n)) && al_equal(nth(1n, ins), nth(2n, ins)))) {
+  } else if ((((op === 27n) || (op === 24n) || (op === 163n)) && al_equal(nth(1n, ins), nth(2n, ins)))) {
     return xaBeLeafProvSet(pt, nth(1n, ins), cons(sym("k"), 0n));
   } else if (((op === 79n) || (op === 92n))) {
     if (al_truthy(xaBeLeafProvTrackedP((pt.get(nth(2n, ins)) ?? null)))) {
@@ -2628,7 +2642,7 @@ export function xaBeLeafProvStepX64(ins: unknown, pt: unknown, ffiP: unknown, al
     return xaBeLeafProvSet(pt, nth(1n, ins), sym("ro"));
   } else if (((op === 14n) && al_equal(nth(2n, ins), 5n))) {
     const d = nth(3n, ins);
-    const r0 = al_wrap((hi - d));
+    const r0 = ((numberp(d) && (d < 0n)) ? al_wrap((hi - d)) : 0n);
     const rem = ((alSz < r0) ? alSz : r0);
     if ((rem < 1n)) {
       return sym("fail");
@@ -2732,7 +2746,13 @@ export function xaBeLeafProvStepX64(ins: unknown, pt: unknown, ffiP: unknown, al
 /** Single-instruction provenance transfer for AArch64 MIR. */
 export function xaBeLeafProvStepA64(ins: unknown, pt: unknown, ffiP: unknown, alSz: unknown, hi: unknown, raS: unknown): unknown {
   const op = (pairp(ins) ? head(ins) : null);
-  if (((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldur-d"))) &&
+  if (al_eq(op, sym("ret"))) {
+    if (al_truthy(xaBeLeafProvTrackedP((pt.get(0n) ?? null)))) {
+      return sym("fail");
+    } else {
+      return pt;
+    }
+  } else if (((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldur-d"))) &&
     al_equal(nth(2n, ins), 29n) &&
     (nth(3n, ins) < 0n))) {
     const sv = (pt.get(nth(3n, ins)) ?? null);
@@ -2748,16 +2768,26 @@ export function xaBeLeafProvStepA64(ins: unknown, pt: unknown, ffiP: unknown, al
     (nth(3n, ins) < 0n))) {
     return xaBeLeafProvSet(pt, nth(3n, ins), (al_eq(op, sym("stur-x")) ? (pt.get(nth(1n, ins)) ?? null) : null));
   } else if (((al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldr-d"))) && al_equal(nth(2n, ins), 31n))) {
-    const sv = (pt.get(al_wrap((nth(3n, ins) - raS))) ?? null);
-    if (al_eq(op, sym("ldr-x"))) {
-      return xaBeLeafProvSet(pt, nth(1n, ins), sv);
-    } else if (al_truthy(xaBeLeafProvTrackedP(sv))) {
+    const off = (((raS > 256n) && numberp(nth(3n, ins))) ? al_wrap((nth(3n, ins) - raS)) : 0n);
+    if ((off >= 0n)) {
       return sym("fail");
     } else {
-      return pt;
+      const sv = (pt.get(off) ?? null);
+      if (al_eq(op, sym("ldr-x"))) {
+        return xaBeLeafProvSet(pt, nth(1n, ins), sv);
+      } else if (al_truthy(xaBeLeafProvTrackedP(sv))) {
+        return sym("fail");
+      } else {
+        return pt;
+      }
     }
   } else if (((al_eq(op, sym("str-x")) || al_eq(op, sym("str-d"))) && al_equal(nth(2n, ins), 31n))) {
-    return xaBeLeafProvSet(pt, al_wrap((nth(3n, ins) - raS)), (al_eq(op, sym("str-x")) ? (pt.get(nth(1n, ins)) ?? null) : null));
+    const off = (((raS > 256n) && numberp(nth(3n, ins))) ? al_wrap((nth(3n, ins) - raS)) : 0n);
+    if ((off >= 0n)) {
+      return sym("fail");
+    } else {
+      return xaBeLeafProvSet(pt, off, (al_eq(op, sym("str-x")) ? (pt.get(nth(1n, ins)) ?? null) : null));
+    }
   } else if (((al_eq(op, sym("ldr-x")) ||
       al_eq(op, sym("ldr-w")) ||
       al_eq(op, sym("ldrsw-x")) ||
@@ -2777,8 +2807,8 @@ export function xaBeLeafProvStepA64(ins: unknown, pt: unknown, ffiP: unknown, al
   } else if (al_eq(op, sym("adr-lbl-add"))) {
     return xaBeLeafProvSet(pt, nth(1n, ins), sym("ro"));
   } else if ((al_eq(op, sym("sub-i")) && al_equal(nth(2n, ins), 29n))) {
-    const d = al_wrap((0n - nth(3n, ins)));
-    const r0 = al_wrap((hi - d));
+    const d = ((numberp(nth(3n, ins)) && (nth(3n, ins) > 0n)) ? al_wrap((0n - nth(3n, ins))) : 0n);
+    const r0 = ((d < 0n) ? al_wrap((hi - d)) : 0n);
     const rem = ((alSz < r0) ? alSz : r0);
     if ((rem < 1n)) {
       return sym("fail");

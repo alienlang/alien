@@ -918,7 +918,8 @@
   (cond
     ((or (eq tb 'bad-al) (eq ti 'bad-al)) nil)
     ((and (xa-be-leaf-prov-tracked-p tb) (xa-be-leaf-prov-tracked-p ti)) nil)
-    ((or (eq tb 'ro) (eq ti 'ro)) (not store-p))
+    ((eq tb 'ro) (not store-p))
+    ((eq ti 'ro) (and (not store-p) (fx= sc 1)))
     ((and (pairp tb) (eq (car tb) 'al))
      (let ((d (nth 1 tb)) (rem (nth 2 tb)))
        (if (and (pairp ti) (eq (car ti) 'k))
@@ -957,7 +958,8 @@
   (cond
     ((or (eq t1 'bad-al) (eq t2 'bad-al)) 'bad-al)
     ((and (xa-be-leaf-prov-tracked-p t1) (xa-be-leaf-prov-tracked-p t2)) 'bad-al)
-    ((or (eq t1 'ro) (eq t2 'ro)) 'ro)
+    ((eq t1 'ro) 'ro)
+    ((eq t2 'ro) (if (fx= sc 1) 'ro 'bad-al))
     ((and (pairp t1) (eq (car t1) 'al))
      (if (and (pairp t2) (eq (car t2) 'k)) (xa-be-leaf-prov-off t1 (+ disp (* (cdr t2) sc))) 'bad-al))
     ((and (pairp t2) (eq (car t2) 'al))
@@ -1050,6 +1052,7 @@
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
       ((not (numberp op)) pt)
+      ((fx= op 21) (if (xa-be-leaf-prov-tracked-p (get pt 0)) 'fail pt))
       ((and (or (fx= op 2) (fx= op 95)) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0))
        (let ((sv (get pt (nth 3 ins))))
          (cond
@@ -1061,12 +1064,12 @@
       ((and (or (fx= op 2) (fx= op 38) (fx= op 95) (fx= op 135)) (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx>= (nth 3 ins) 16))
        (if (fx= op 95) pt (xa-be-leaf-prov-set pt (nth 1 ins) nil)))
       ((fx= op 4) (xa-be-leaf-prov-set pt (nth 1 ins) (if (and (numberp (nth 2 ins)) (not (f64p (nth 2 ins)))) (cons 'k (nth 2 ins)) nil)))
-      ((and (or (fx= op 27) (fx= op 24)) (equal (nth 1 ins) (nth 2 ins))) (xa-be-leaf-prov-set pt (nth 1 ins) (cons 'k 0)))
+      ((and (or (fx= op 27) (fx= op 24) (fx= op 163)) (equal (nth 1 ins) (nth 2 ins))) (xa-be-leaf-prov-set pt (nth 1 ins) (cons 'k 0)))
       ((or (fx= op 79) (fx= op 92))
        (if (xa-be-leaf-prov-tracked-p (get pt (nth 2 ins))) 'fail pt))
       ((fx= op 15) (xa-be-leaf-prov-set pt (nth 1 ins) 'ro))
       ((and (fx= op 14) (equal (nth 2 ins) 5))
-       (let* ((d (nth 3 ins)) (r0 (fx- hi d)) (rem (if (fx< al-sz r0) al-sz r0)))
+       (let* ((d (nth 3 ins)) (r0 (if (and (numberp d) (fx< d 0)) (fx- hi d) 0)) (rem (if (fx< al-sz r0) al-sz r0)))
          (if (fx< rem 1) 'fail (xa-be-leaf-prov-set pt (nth 1 ins) (list 'al d rem)))))
       ((fx= op 1) (xa-be-leaf-prov-set pt (nth 1 ins) (get pt (nth 2 ins))))
       ((fx= op 11) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-off (get pt (nth 1 ins)) (nth 2 ins))))
@@ -1104,6 +1107,7 @@
 (def xa-be-leaf-prov-step-a64 (ins pt ffi-p al-sz hi ra-s)
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
+      ((eq op 'ret) (if (xa-be-leaf-prov-tracked-p (get pt 0)) 'fail pt))
       ((and (or (eq op 'ldur-x) (eq op 'ldur-d)) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
        (let ((sv (get pt (nth 3 ins))))
          (cond
@@ -1113,13 +1117,17 @@
       ((and (or (eq op 'stur-x) (eq op 'stur-d)) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
        (xa-be-leaf-prov-set pt (nth 3 ins) (if (eq op 'stur-x) (get pt (nth 1 ins)) nil)))
       ((and (or (eq op 'ldr-x) (eq op 'ldr-d)) (equal (nth 2 ins) 31))
-       (let ((sv (get pt (fx- (nth 3 ins) ra-s))))
-         (cond
-           ((eq op 'ldr-x) (xa-be-leaf-prov-set pt (nth 1 ins) sv))
-           ((xa-be-leaf-prov-tracked-p sv) 'fail)
-           (t pt))))
+       (let ((off (if (and (fx> ra-s 256) (numberp (nth 3 ins))) (fx- (nth 3 ins) ra-s) 0)))
+         (if (fx>= off 0) 'fail
+           (let ((sv (get pt off)))
+             (cond
+               ((eq op 'ldr-x) (xa-be-leaf-prov-set pt (nth 1 ins) sv))
+               ((xa-be-leaf-prov-tracked-p sv) 'fail)
+               (t pt))))))
       ((and (or (eq op 'str-x) (eq op 'str-d)) (equal (nth 2 ins) 31))
-       (xa-be-leaf-prov-set pt (fx- (nth 3 ins) ra-s) (if (eq op 'str-x) (get pt (nth 1 ins)) nil)))
+       (let ((off (if (and (fx> ra-s 256) (numberp (nth 3 ins))) (fx- (nth 3 ins) ra-s) 0)))
+         (if (fx>= off 0) 'fail
+           (xa-be-leaf-prov-set pt off (if (eq op 'str-x) (get pt (nth 1 ins)) nil)))))
       ((and (or (eq op 'ldr-x) (eq op 'ldr-w) (eq op 'ldrsw-x) (eq op 'ldr-b) (eq op 'ldr-d)) (equal (nth 2 ins) 29) (fx>= (nth 3 ins) 16))
        (xa-be-leaf-prov-kill-ws pt (xa-be-a64-leaf-gw ins) nil))
       ((eq op 'movz)
@@ -1129,7 +1137,8 @@
        (if (xa-be-leaf-prov-tracked-p (get pt (nth 2 ins))) 'fail pt))
       ((eq op 'adr-lbl-add) (xa-be-leaf-prov-set pt (nth 1 ins) 'ro))
       ((and (eq op 'sub-i) (equal (nth 2 ins) 29))
-       (let* ((d (fx- 0 (nth 3 ins))) (r0 (fx- hi d)) (rem (if (fx< al-sz r0) al-sz r0)))
+       (let* ((d (if (and (numberp (nth 3 ins)) (fx> (nth 3 ins) 0)) (fx- 0 (nth 3 ins)) 0))
+              (r0 (if (fx< d 0) (fx- hi d) 0)) (rem (if (fx< al-sz r0) al-sz r0)))
          (if (fx< rem 1) 'fail (xa-be-leaf-prov-set pt (nth 1 ins) (list 'al d rem)))))
       ((eq op 'mov-rr) (xa-be-leaf-prov-set pt (nth 1 ins) (get pt (nth 2 ins))))
       ((eq op 'add-i) (xa-be-leaf-prov-set pt (nth 1 ins) (xa-be-leaf-prov-off (get pt (nth 2 ins)) (nth 3 ins))))

@@ -805,6 +805,7 @@ function xaBeX64LeafReadsRegP(ins, r) {
     6n,
     7n,
     8n,
+    15n,
     16n,
     51n,
     80n,

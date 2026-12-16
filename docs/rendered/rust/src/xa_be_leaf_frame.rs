@@ -1742,8 +1742,10 @@ pub fn xa_be_leaf_prov_idx_ok_p(pt: Val, tb: Val, ti: Val, disp: Val, sc: Val, s
         None
     } else if (al_truthy(&(xa_be_leaf_prov_tracked_p(tb))) && al_truthy(&(xa_be_leaf_prov_tracked_p(ti)))) {
         None
-    } else if (al_eq(tb, sym("ro")) || al_eq(ti, sym("ro"))) {
+    } else if al_eq(tb, sym("ro")) {
         (!al_truthy(&(store_p)))
+    } else if al_eq(ti, sym("ro")) {
+        ((!al_truthy(&(store_p))) && (sc == 1))
     } else if (pairp(tb) && al_eq(head(tb), sym("al"))) {
         let d = nth(1, tb);
         let rem = nth(2, tb);
@@ -1849,8 +1851,14 @@ pub fn xa_be_leaf_prov_comb(t1: Val, t2: Val, disp: Val, sc: Val) -> Val {
         sym("bad-al")
     } else if (al_truthy(&(xa_be_leaf_prov_tracked_p(t1))) && al_truthy(&(xa_be_leaf_prov_tracked_p(t2)))) {
         sym("bad-al")
-    } else if (al_eq(t1, sym("ro")) || al_eq(t2, sym("ro"))) {
+    } else if al_eq(t1, sym("ro")) {
         sym("ro")
+    } else if al_eq(t2, sym("ro")) {
+        if (sc == 1) {
+            sym("ro")
+        } else {
+            sym("bad-al")
+        }
     } else if (pairp(t1) && al_eq(head(t1), sym("al"))) {
         if (pairp(t2) && al_eq(head(t2), sym("k"))) {
             xa_be_leaf_prov_off(t1, (disp + (tail(t2) * sc)))
@@ -2053,6 +2061,12 @@ pub fn xa_be_leaf_prov_step_x64(ins: Val, pt: Val, ffi_p: Val, al_sz: Val, hi: V
     let op = (if pairp(ins) { head(ins) } else { None });
     if (!numberp(op)) {
         pt
+    } else if (op == 21) {
+        if al_truthy(&(xa_be_leaf_prov_tracked_p(pt.get(0)))) {
+            sym("fail")
+        } else {
+            pt
+        }
     } else if (((op == 2) || (op == 95)) && (nth(2, ins) == 5) && numberp(nth(3, ins)) && (nth(3, ins) < 0)) {
         let sv = pt.get(nth(3, ins));
         if (op == 2) {
@@ -2082,7 +2096,7 @@ pub fn xa_be_leaf_prov_step_x64(ins: Val, pt: Val, ffi_p: Val, al_sz: Val, hi: V
         } else {
             None
         })
-    } else if (((op == 27) || (op == 24)) && (nth(1, ins) == nth(2, ins))) {
+    } else if (((op == 27) || (op == 24) || (op == 163)) && (nth(1, ins) == nth(2, ins))) {
         xa_be_leaf_prov_set(pt, nth(1, ins), cons(sym("k"), 0))
     } else if ((op == 79) || (op == 92)) {
         if al_truthy(&(xa_be_leaf_prov_tracked_p(pt.get(nth(2, ins))))) {
@@ -2094,7 +2108,7 @@ pub fn xa_be_leaf_prov_step_x64(ins: Val, pt: Val, ffi_p: Val, al_sz: Val, hi: V
         xa_be_leaf_prov_set(pt, nth(1, ins), sym("ro"))
     } else if ((op == 14) && (nth(2, ins) == 5)) {
         let d = nth(3, ins);
-        let r0 = al_wrap((hi - d));
+        let r0 = (if (numberp(d) && (d < 0)) { al_wrap((hi - d)) } else { 0 });
         let rem = (if (al_sz < r0) { al_sz } else { r0 });
         if (rem < 1) {
             sym("fail")
@@ -2169,7 +2183,13 @@ pub fn xa_be_leaf_prov_step_x64(ins: Val, pt: Val, ffi_p: Val, al_sz: Val, hi: V
 /// Single-instruction provenance transfer for AArch64 MIR.
 pub fn xa_be_leaf_prov_step_a64(ins: Val, pt: Val, ffi_p: Val, al_sz: Val, hi: Val, ra_s: Val) -> Val {
     let op = (if pairp(ins) { head(ins) } else { None });
-    if ((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldur-d"))) &&
+    if al_eq(op, sym("ret")) {
+        if al_truthy(&(xa_be_leaf_prov_tracked_p(pt.get(0)))) {
+            sym("fail")
+        } else {
+            pt
+        }
+    } else if ((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldur-d"))) &&
         (nth(2, ins) == 29) &&
         (nth(3, ins) < 0)) {
         let sv = pt.get(nth(3, ins));
@@ -2185,16 +2205,26 @@ pub fn xa_be_leaf_prov_step_a64(ins: Val, pt: Val, ffi_p: Val, al_sz: Val, hi: V
         (nth(3, ins) < 0)) {
         xa_be_leaf_prov_set(pt, nth(3, ins), (if al_eq(op, sym("stur-x")) { pt.get(nth(1, ins)) } else { None }))
     } else if ((al_eq(op, sym("ldr-x")) || al_eq(op, sym("ldr-d"))) && (nth(2, ins) == 31)) {
-        let sv = pt.get(al_wrap((nth(3, ins) - ra_s)));
-        if al_eq(op, sym("ldr-x")) {
-            xa_be_leaf_prov_set(pt, nth(1, ins), sv)
-        } else if al_truthy(&(xa_be_leaf_prov_tracked_p(sv))) {
+        let off = (if ((ra_s > 256) && numberp(nth(3, ins))) { al_wrap((nth(3, ins) - ra_s)) } else { 0 });
+        if (off >= 0) {
             sym("fail")
         } else {
-            pt
+            let sv = pt.get(off);
+            if al_eq(op, sym("ldr-x")) {
+                xa_be_leaf_prov_set(pt, nth(1, ins), sv)
+            } else if al_truthy(&(xa_be_leaf_prov_tracked_p(sv))) {
+                sym("fail")
+            } else {
+                pt
+            }
         }
     } else if ((al_eq(op, sym("str-x")) || al_eq(op, sym("str-d"))) && (nth(2, ins) == 31)) {
-        xa_be_leaf_prov_set(pt, al_wrap((nth(3, ins) - ra_s)), (if al_eq(op, sym("str-x")) { pt.get(nth(1, ins)) } else { None }))
+        let off = (if ((ra_s > 256) && numberp(nth(3, ins))) { al_wrap((nth(3, ins) - ra_s)) } else { 0 });
+        if (off >= 0) {
+            sym("fail")
+        } else {
+            xa_be_leaf_prov_set(pt, off, (if al_eq(op, sym("str-x")) { pt.get(nth(1, ins)) } else { None }))
+        }
     } else if ((al_eq(op, sym("ldr-x")) ||
             al_eq(op, sym("ldr-w")) ||
             al_eq(op, sym("ldrsw-x")) ||
@@ -2214,8 +2244,8 @@ pub fn xa_be_leaf_prov_step_a64(ins: Val, pt: Val, ffi_p: Val, al_sz: Val, hi: V
     } else if al_eq(op, sym("adr-lbl-add")) {
         xa_be_leaf_prov_set(pt, nth(1, ins), sym("ro"))
     } else if (al_eq(op, sym("sub-i")) && (nth(2, ins) == 29)) {
-        let d = al_wrap((0 - nth(3, ins)));
-        let r0 = al_wrap((hi - d));
+        let d = (if (numberp(nth(3, ins)) && (nth(3, ins) > 0)) { al_wrap((0 - nth(3, ins))) } else { 0 });
+        let r0 = (if (d < 0) { al_wrap((hi - d)) } else { 0 });
         let rem = (if (al_sz < r0) { al_sz } else { r0 });
         if (rem < 1) {
             sym("fail")

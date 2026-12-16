@@ -2901,8 +2901,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else if (al_truthy(xa_be_leaf_prov_tracked_p(tb)) && al_truthy(xa_be_leaf_prov_tracked_p(ti))) {
     return nullptr;
-  } else if (al_eq(tb, al_sym("ro")) || al_eq(ti, al_sym("ro"))) {
+  } else if (al_eq(tb, al_sym("ro"))) {
     return (!al_truthy(store_p));
+  } else if (al_eq(ti, al_sym("ro"))) {
+    return ((!al_truthy(store_p)) && (sc == int64_t{1}));
   } else if (al_is_pair(tb) && al_eq(al_head(tb), al_sym("al"))) {
     const auto d = al_nth(int64_t{1}, tb);
     const auto rem = al_nth(int64_t{2}, tb);
@@ -3025,8 +3027,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_sym("bad-al");
   } else if (al_truthy(xa_be_leaf_prov_tracked_p(t1)) && al_truthy(xa_be_leaf_prov_tracked_p(t2))) {
     return al_sym("bad-al");
-  } else if (al_eq(t1, al_sym("ro")) || al_eq(t2, al_sym("ro"))) {
+  } else if (al_eq(t1, al_sym("ro"))) {
     return al_sym("ro");
+  } else if (al_eq(t2, al_sym("ro"))) {
+    if (sc == int64_t{1}) {
+      return al_sym("ro");
+    } else {
+      return al_sym("bad-al");
+    }
   } else if (al_is_pair(t1) && al_eq(al_head(t1), al_sym("al"))) {
     if (al_is_pair(t2) && al_eq(al_head(t2), al_sym("k"))) {
       return xa_be_leaf_prov_off(t1, (disp + (al_tail(t2) * sc)));
@@ -3362,6 +3370,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto op = al_if(al_is_pair(ins), [&]() { return al_head(ins); }, [&]() { return nullptr; });
   if (!al_is_int(op)) {
     return pt;
+  } else if (op == int64_t{21}) {
+    if (al_truthy(xa_be_leaf_prov_tracked_p(al_get(pt, int64_t{0})))) {
+      return al_sym("fail");
+    } else {
+      return pt;
+    }
   } else if (((op == int64_t{2}) || (op == int64_t{95})) &&
     al_equal(al_nth(int64_t{2}, ins), int64_t{5}) &&
     al_is_int(al_nth(int64_t{3}, ins)) &&
@@ -3398,7 +3412,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{1}, ins),
       al_if((al_is_int(al_nth(int64_t{2}, ins)) && (!(al_is_f64(al_nth(int64_t{2}, ins))))), [&]() { return al_cons(al_sym("k"), al_nth(int64_t{2}, ins)); }, [&]() { return nullptr; })
     );
-  } else if (((op == int64_t{27}) || (op == int64_t{24})) &&
+  } else if (((op == int64_t{27}) || (op == int64_t{24}) || (op == int64_t{163})) &&
     al_equal(al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins))) {
     return xa_be_leaf_prov_set(pt, al_nth(int64_t{1}, ins), al_cons(al_sym("k"), int64_t{0}));
   } else if ((op == int64_t{79}) || (op == int64_t{92})) {
@@ -3411,7 +3425,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_be_leaf_prov_set(pt, al_nth(int64_t{1}, ins), al_sym("ro"));
   } else if ((op == int64_t{14}) && al_equal(al_nth(int64_t{2}, ins), int64_t{5})) {
     const auto d = al_nth(int64_t{3}, ins);
-    const auto r0 = al_fx_sub(hi, d);
+    const auto r0 = al_if((al_is_int(d) && (d < int64_t{0})), [&]() { return al_fx_sub(hi, d); }, [&]() { return int64_t{0}; });
     const auto rem = al_if((al_sz < r0), [&]() { return al_sz; }, [&]() { return r0; });
     if (rem < int64_t{1}) {
       return al_sym("fail");
@@ -3576,7 +3590,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Single-instruction provenance transfer for AArch64 MIR.
 [[nodiscard]] AlVal xa_be_leaf_prov_step_a64(auto ins, auto pt, auto ffi_p, auto al_sz, auto hi, auto ra_s) {
   const auto op = al_if(al_is_pair(ins), [&]() { return al_head(ins); }, [&]() { return nullptr; });
-  if ((al_eq(op, al_sym("ldur-x")) || al_eq(op, al_sym("ldur-d"))) &&
+  if (al_eq(op, al_sym("ret"))) {
+    if (al_truthy(xa_be_leaf_prov_tracked_p(al_get(pt, int64_t{0})))) {
+      return al_sym("fail");
+    } else {
+      return pt;
+    }
+  } else if ((al_eq(op, al_sym("ldur-x")) || al_eq(op, al_sym("ldur-d"))) &&
     al_equal(al_nth(int64_t{2}, ins), int64_t{29}) &&
     (al_nth(int64_t{3}, ins) < int64_t{0})) {
     const auto sv = al_get(pt, al_nth(int64_t{3}, ins));
@@ -3597,21 +3617,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     );
   } else if ((al_eq(op, al_sym("ldr-x")) || al_eq(op, al_sym("ldr-d"))) &&
     al_equal(al_nth(int64_t{2}, ins), int64_t{31})) {
-    const auto sv = al_get(pt, al_fx_sub(al_nth(int64_t{3}, ins), ra_s));
-    if (al_eq(op, al_sym("ldr-x"))) {
-      return xa_be_leaf_prov_set(pt, al_nth(int64_t{1}, ins), sv);
-    } else if (al_truthy(xa_be_leaf_prov_tracked_p(sv))) {
+    const auto off = al_if(((ra_s > int64_t{256}) && al_is_int(al_nth(int64_t{3}, ins))), [&]() { return al_fx_sub(al_nth(int64_t{3}, ins), ra_s); }, [&]() { return int64_t{0}; });
+    if (off >= int64_t{0}) {
       return al_sym("fail");
     } else {
-      return pt;
+      const auto sv = al_get(pt, off);
+      if (al_eq(op, al_sym("ldr-x"))) {
+        return xa_be_leaf_prov_set(pt, al_nth(int64_t{1}, ins), sv);
+      } else if (al_truthy(xa_be_leaf_prov_tracked_p(sv))) {
+        return al_sym("fail");
+      } else {
+        return pt;
+      }
     }
   } else if ((al_eq(op, al_sym("str-x")) || al_eq(op, al_sym("str-d"))) &&
     al_equal(al_nth(int64_t{2}, ins), int64_t{31})) {
-    return xa_be_leaf_prov_set(
-      pt,
-      al_fx_sub(al_nth(int64_t{3}, ins), ra_s),
-      al_if(al_eq(op, al_sym("str-x")), [&]() { return al_get(pt, al_nth(int64_t{1}, ins)); }, [&]() { return nullptr; })
-    );
+    const auto off = al_if(((ra_s > int64_t{256}) && al_is_int(al_nth(int64_t{3}, ins))), [&]() { return al_fx_sub(al_nth(int64_t{3}, ins), ra_s); }, [&]() { return int64_t{0}; });
+    if (off >= int64_t{0}) {
+      return al_sym("fail");
+    } else {
+      return xa_be_leaf_prov_set(
+        pt,
+        off,
+        al_if(al_eq(op, al_sym("str-x")), [&]() { return al_get(pt, al_nth(int64_t{1}, ins)); }, [&]() { return nullptr; })
+      );
+    }
   } else if ((al_eq(op, al_sym("ldr-x")) ||
       al_eq(op, al_sym("ldr-w")) ||
       al_eq(op, al_sym("ldrsw-x")) ||
@@ -3635,8 +3665,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_eq(op, al_sym("adr-lbl-add"))) {
     return xa_be_leaf_prov_set(pt, al_nth(int64_t{1}, ins), al_sym("ro"));
   } else if (al_eq(op, al_sym("sub-i")) && al_equal(al_nth(int64_t{2}, ins), int64_t{29})) {
-    const auto d = al_fx_sub(int64_t{0}, al_nth(int64_t{3}, ins));
-    const auto r0 = al_fx_sub(hi, d);
+    const auto d = al_if((al_is_int(al_nth(int64_t{3}, ins)) && (al_nth(int64_t{3}, ins) > int64_t{0})), [&]() { return al_fx_sub(int64_t{0}, al_nth(int64_t{3}, ins)); }, [&]() { return int64_t{0}; });
+    const auto r0 = al_if((d < int64_t{0}), [&]() { return al_fx_sub(hi, d); }, [&]() { return int64_t{0}; });
     const auto rem = al_if((al_sz < r0), [&]() { return al_sz; }, [&]() { return r0; });
     if (rem < int64_t{1}) {
       return al_sym("fail");
