@@ -1986,7 +1986,8 @@ object AcrH3Qpack {
     }
 
     // Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
-    private fun decFieldDyn(tbl: QpackTable, base: Long, ric: Long, s: String, off: Long, rem: Long): Pair<Pair<String, String>, Long>? {
+    // Returns ((name . value) . (next-off . ref-abs)), with ref-abs = -1 when no dynamic entry is referenced.
+    private fun decFieldDyn(tbl: QpackTable, base: Long, ric: Long, s: String, off: Long, rem: Long): Pair<Pair<String, String>, Pair<Long, Long>>? {
         if (rem < 0L) {
             return null
         } else {
@@ -2004,15 +2005,16 @@ object AcrH3Qpack {
                             if (r.first < 0L || r.first >= 99L) {
                                 return null
                             } else {
-                                return Pair(Pair(qpackStaticName(r.first), qpackStaticVal(r.first)), r.second)
+                                return Pair(Pair(qpackStaticName(r.first), qpackStaticVal(r.first)), Pair(r.second, -1L))
                             }
                         }
                         else -> {
-                            val e = dynChecked(tbl, (base - 1L) - r.first, ric)
+                            val abs = (base - 1L) - r.first
+                            val e = dynChecked(tbl, abs, ric)
                             if (e == null) {
                                 return null
                             } else {
-                                return Pair(Pair(e.name, e.value), r.second)
+                                return Pair(Pair(e.name, e.value), Pair(r.second, abs))
                             }
                         }
                     }
@@ -2022,11 +2024,12 @@ object AcrH3Qpack {
                     if (r == null) {
                         return null
                     } else {
-                        val e = dynChecked(tbl, base + r.first, ric)
+                        val abs = base + r.first
+                        val e = dynChecked(tbl, abs, ric)
                         if (e == null) {
                             return null
                         } else {
-                            return Pair(Pair(e.name, e.value), r.second)
+                            return Pair(Pair(e.name, e.value), Pair(r.second, abs))
                         }
                     }
                 }
@@ -2036,6 +2039,7 @@ object AcrH3Qpack {
                     if (r == null) {
                         return null
                     } else {
+                        val abs = if (isSt != null) -1L else (base - 1L) - r.first
                         val nm = run {
                             if (isSt != null) {
                                 if (r.first < 0L || r.first >= 99L) {
@@ -2044,7 +2048,7 @@ object AcrH3Qpack {
                                     qpackStaticName(r.first)
                                 }
                             } else {
-                                val e = dynChecked(tbl, (base - 1L) - r.first, ric)
+                                val e = dynChecked(tbl, abs, ric)
                                 if (e == null) {
                                     null
                                 } else {
@@ -2063,7 +2067,7 @@ object AcrH3Qpack {
                                 if (v == null) {
                                     return null
                                 } else {
-                                    return Pair(Pair(nm, v.first), v.second)
+                                    return Pair(Pair(nm, v.first), Pair(v.second, abs))
                                 }
                             }
                         }
@@ -2082,7 +2086,7 @@ object AcrH3Qpack {
                             if (v == null) {
                                 return null
                             } else {
-                                return Pair(Pair(nm.first, v.first), v.second)
+                                return Pair(Pair(nm.first, v.first), Pair(v.second, -1L))
                             }
                         }
                     }
@@ -2092,7 +2096,8 @@ object AcrH3Qpack {
                     if (r == null) {
                         return null
                     } else {
-                        val e = dynChecked(tbl, base + r.first, ric)
+                        val abs = base + r.first
+                        val e = dynChecked(tbl, abs, ric)
                         if (e == null) {
                             return null
                         } else {
@@ -2104,7 +2109,7 @@ object AcrH3Qpack {
                                 if (v == null) {
                                     return null
                                 } else {
-                                    return Pair(Pair(e.name, v.first), v.second)
+                                    return Pair(Pair(e.name, v.first), Pair(v.second, abs))
                                 }
                             }
                         }
@@ -2117,11 +2122,15 @@ object AcrH3Qpack {
         }
     }
 
-    // Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
-    private fun decFieldsDynLoop(tbl: QpackTable, base: Long, ric: Long, s: String, off: Long, size: Long, n: Long, acc: List<Pair<String, String>>): QpackDecRes {
+    // Decode dynamic field lines until end of section, enforcing size, line-count, and exact RFC 9204 Section 4.5.1.1 RIC.
+    private fun decFieldsDynLoop(tbl: QpackTable, base: Long, ric: Long, s: String, off: Long, size: Long, n: Long, maxRef: Long, acc: List<Pair<String, String>>): QpackDecRes {
         when {
             off >= s.length -> {
-                return QpackDecRes(0L, reverse(acc), ric, 0L)
+                if ((maxRef + 1L) == ric) {
+                    return QpackDecRes(0L, reverse(acc), ric, 0L)
+                } else {
+                    return QpackDecRes(2L, null, 0L, 512L)
+                }
             }
             n >= maxFieldLines() -> {
                 return QpackDecRes(2L, null, 0L, 512L)
@@ -2131,11 +2140,15 @@ object AcrH3Qpack {
                 if (r == null) {
                     return QpackDecRes(2L, null, 0L, 512L)
                 } else {
-                    val sz = size + (32L + (r.first.first.size + r.first.second.size))
+                    val fld = r.first
+                    val nxt = r.second.first
+                    val ref = r.second.second
+                    val m2 = if (ref > maxRef) ref else maxRef
+                    val sz = size + (32L + (fld.first.size + fld.second.size))
                     if (sz > maxFieldSectionSize()) {
                         return QpackDecRes(2L, null, 0L, 512L)
                     } else {
-                        return decFieldsDynLoop(tbl, base, ric, s, r.second, sz, n + 1L, Pair(r.first, acc))
+                        return decFieldsDynLoop(tbl, base, ric, s, nxt, sz, n + 1L, m2, Pair(fld, acc))
                     }
                 }
             }
@@ -2168,7 +2181,7 @@ object AcrH3Qpack {
                         if (base < 0L) {
                             return QpackDecRes(2L, null, 0L, 512L)
                         } else {
-                            return decFieldsDynLoop(tbl, base, ric, s, db.second, 0L, 0L, null)
+                            return decFieldsDynLoop(tbl, base, ric, s, db.second, 0L, 0L, -1L, null)
                         }
                     }
                 }

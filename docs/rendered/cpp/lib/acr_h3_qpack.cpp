@@ -2772,8 +2772,9 @@ struct QpackDecRes {
 }
 
 /// Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
+/// Returns ((name . value) . (next-off . ref-abs)), with ref-abs = -1 when no dynamic entry is referenced.
 // local
-[[nodiscard]] std::optional<std::pair<std::pair<std::string, std::string>, int64_t>> dec_field_dyn(QpackTable tbl, int64_t base, int64_t ric, std::string s, int64_t off, int64_t rem) {
+[[nodiscard]] std::optional<std::pair<std::pair<std::string, std::string>, std::pair<int64_t, int64_t>>> dec_field_dyn(QpackTable tbl, int64_t base, int64_t ric, std::string s, int64_t off, int64_t rem) {
   if (rem < int64_t{0}) {
     return std::nullopt;
   } else {
@@ -2788,14 +2789,15 @@ struct QpackDecRes {
         if ((al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
           return std::nullopt;
         } else {
-          return al_cons(al_cons(qpack_static_name(al_head(r)), qpack_static_val(al_head(r))), al_tail(r));
+          return al_cons(al_cons(qpack_static_name(al_head(r)), qpack_static_val(al_head(r))), al_cons(al_tail(r), int64_t{-1}));
         }
       } else {
-        const auto e = dyn_checked(tbl, al_fx_sub(al_fx_sub(base, int64_t{1}), al_head(r)), ric);
+        const auto abs = al_fx_sub(al_fx_sub(base, int64_t{1}), al_head(r));
+        const auto e = dyn_checked(tbl, abs, ric);
         if (al_is_null(e)) {
           return std::nullopt;
         } else {
-          return al_cons(al_cons(e.name, e.value), al_tail(r));
+          return al_cons(al_cons(e.name, e.value), al_cons(al_tail(r), abs));
         }
       }
     } else if ((b & int64_t{240}) == int64_t{16}) {
@@ -2803,11 +2805,12 @@ struct QpackDecRes {
       if (al_is_null(r)) {
         return std::nullopt;
       } else {
-        const auto e = dyn_checked(tbl, al_fx_add(base, al_head(r)), ric);
+        const auto abs = al_fx_add(base, al_head(r));
+        const auto e = dyn_checked(tbl, abs, ric);
         if (al_is_null(e)) {
           return std::nullopt;
         } else {
-          return al_cons(al_cons(e.name, e.value), al_tail(r));
+          return al_cons(al_cons(e.name, e.value), al_cons(al_tail(r), abs));
         }
       }
     } else if ((b & int64_t{192}) == int64_t{64}) {
@@ -2816,6 +2819,7 @@ struct QpackDecRes {
       if (al_is_null(r)) {
         return std::nullopt;
       } else {
+        const auto abs = al_if(al_truthy(is_st), [&]() { return int64_t{-1}; }, [&]() { return al_fx_sub(al_fx_sub(base, int64_t{1}), al_head(r)); });
         const auto nm = [&]() -> AlVal {
           if (al_truthy(is_st)) {
             if ((al_head(r) < int64_t{0}) || (al_head(r) >= int64_t{99})) {
@@ -2824,7 +2828,7 @@ struct QpackDecRes {
               return qpack_static_name(al_head(r));
             }
           } else {
-            const auto e = dyn_checked(tbl, al_fx_sub(al_fx_sub(base, int64_t{1}), al_head(r)), ric);
+            const auto e = dyn_checked(tbl, abs, ric);
             if (al_is_null(e)) {
               return nullptr;
             } else {
@@ -2843,7 +2847,7 @@ struct QpackDecRes {
             if (al_is_null(v)) {
               return std::nullopt;
             } else {
-              return al_cons(al_cons(nm, al_head(v)), al_tail(v));
+              return al_cons(al_cons(nm, al_head(v)), al_cons(al_tail(v), abs));
             }
           }
         }
@@ -2861,7 +2865,7 @@ struct QpackDecRes {
           if (al_is_null(v)) {
             return std::nullopt;
           } else {
-            return al_cons(al_cons(al_head(nm), al_head(v)), al_tail(v));
+            return al_cons(al_cons(al_head(nm), al_head(v)), al_cons(al_tail(v), int64_t{-1}));
           }
         }
       }
@@ -2870,7 +2874,8 @@ struct QpackDecRes {
       if (al_is_null(r)) {
         return std::nullopt;
       } else {
-        const auto e = dyn_checked(tbl, al_fx_add(base, al_head(r)), ric);
+        const auto abs = al_fx_add(base, al_head(r));
+        const auto e = dyn_checked(tbl, abs, ric);
         if (al_is_null(e)) {
           return std::nullopt;
         } else {
@@ -2882,7 +2887,7 @@ struct QpackDecRes {
             if (al_is_null(v)) {
               return std::nullopt;
             } else {
-              return al_cons(al_cons(e.name, al_head(v)), al_tail(v));
+              return al_cons(al_cons(e.name, al_head(v)), al_cons(al_tail(v), abs));
             }
           }
         }
@@ -2893,11 +2898,15 @@ struct QpackDecRes {
   }
 }
 
-/// Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
+/// Decode dynamic field lines until end of section, enforcing size, line-count, and exact RFC 9204 Section 4.5.1.1 RIC.
 // local
-[[nodiscard]] QpackDecRes dec_fields_dyn_loop(QpackTable tbl, int64_t base, int64_t ric, std::string s, int64_t off, int64_t size, int64_t n, std::vector<std::pair<std::string, std::string>> acc) {
+[[nodiscard]] QpackDecRes dec_fields_dyn_loop(QpackTable tbl, int64_t base, int64_t ric, std::string s, int64_t off, int64_t size, int64_t n, int64_t max_ref, std::vector<std::pair<std::string, std::string>> acc) {
   if (off >= al_len(s)) {
-    return make_qpackdecres(int64_t{0}, al_reverse(acc), ric, int64_t{0});
+    if (al_fx_add(max_ref, int64_t{1}) == ric) {
+      return make_qpackdecres(int64_t{0}, al_reverse(acc), ric, int64_t{0});
+    } else {
+      return make_qpackdecres(int64_t{2}, nullptr, int64_t{0}, int64_t{512});
+    }
   } else if (n >= max_field_lines()) {
     return make_qpackdecres(int64_t{2}, nullptr, int64_t{0}, int64_t{512});
   } else {
@@ -2912,7 +2921,11 @@ struct QpackDecRes {
     if (al_is_null(r)) {
       return make_qpackdecres(int64_t{2}, nullptr, int64_t{0}, int64_t{512});
     } else {
-      const auto sz = al_fx_add(size, al_fx_add(int64_t{32}, al_fx_add(al_len(al_head(al_head(r))), al_len(al_tail(al_head(r))))));
+      const auto fld = al_head(r);
+      const auto nxt = al_head(al_tail(r));
+      const auto ref = al_tail(al_tail(r));
+      const auto m2 = al_if((ref > max_ref), [&]() { return ref; }, [&]() { return max_ref; });
+      const auto sz = al_fx_add(size, al_fx_add(int64_t{32}, al_fx_add(al_len(al_head(fld)), al_len(al_tail(fld)))));
       if (sz > max_field_section_size()) {
         return make_qpackdecres(int64_t{2}, nullptr, int64_t{0}, int64_t{512});
       } else {
@@ -2921,10 +2934,11 @@ struct QpackDecRes {
           base,
           ric,
           s,
-          al_tail(r),
+          nxt,
           sz,
           al_fx_add(n, int64_t{1}),
-          al_cons(al_head(r), acc)
+          m2,
+          al_cons(fld, acc)
         );
       }
     }
@@ -2954,7 +2968,17 @@ struct QpackDecRes {
         if (base < int64_t{0}) {
           return make_qpackdecres(int64_t{2}, nullptr, int64_t{0}, int64_t{512});
         } else {
-          return dec_fields_dyn_loop(tbl, base, ric, s, al_tail(db), int64_t{0}, int64_t{0}, {});
+          return dec_fields_dyn_loop(
+            tbl,
+            base,
+            ric,
+            s,
+            al_tail(db),
+            int64_t{0},
+            int64_t{0},
+            int64_t{-1},
+            {}
+          );
         }
       }
     }
