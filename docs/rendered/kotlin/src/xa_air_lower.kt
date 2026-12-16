@@ -1630,67 +1630,18 @@ fun xaAirLPadValsLoop(vns: Any?, targetN: Any?, st: Any?, acc: Any?): Any? {
 // Map a canonical lowercase type annotation name (e.g. `i64`, `str`, `fn`) to its AIR runtime guard kind.
 fun xaAirLGuardKindSym(s: Any?): Any? {
     val low = stringDowncase(s)
-    when {
-        (low == "i64" || low == "fixnum" || low == "fix") -> {
-            return "fix"
-        }
-        (low == "int" || low == "integer") -> {
-            return "int"
-        }
-        (low == "num" || low == "number") -> {
-            return "number"
-        }
-        (low == "str" || low == "string") -> {
-            return "string"
-        }
-        (low == "sym" || low == "symbol") -> {
-            return "symbol"
-        }
-        (low == "vec" || low == "vector") -> {
-            return "vec"
-        }
-        low == "map" -> {
-            return "map"
-        }
-        low == "pair" -> {
-            return "pair"
-        }
-        low == "list" -> {
-            return "list"
-        }
-        (low == "f64" || low == "float") -> {
-            return "f64"
-        }
-        low == "pid" -> {
-            return "pid"
-        }
-        low == "slice" -> {
-            return "slice"
-        }
-        low == "strbuf" -> {
-            return "strbuf"
-        }
-        (low == "ext-bytes" || low == "mut-bytes") -> {
-            return low
-        }
-        (low == "closure" || low == "fn" || low == "function") -> {
-            return "closure"
-        }
-        (low == "f64-vec" ||
-            low == "i64-vec" ||
-            low == "f32-vec" ||
-            low == "i32-vec" ||
-            low == "u8-vec" ||
-            low == "bigint" ||
-            low == "future" ||
-            low == "cell" ||
-            low == "hnode" ||
-            low == "raw-f64-struct" ||
-            low == "raw-i64-struct") -> {
-            return low
-        }
-        else -> {
+    if ((xaSetHas(
+        low,
+        " map pair list pid slice strbuf ext-bytes mut-bytes f64-vec i64-vec f32-vec i32-vec u8-vec bigint future cell hnode raw-f64-struct raw-i64-struct int number string symbol vec f64 closure fix "
+    )) != null) {
+        return low
+    } else {
+        val tbl = " i64:fix fixnum:fix integer:int num:number str:string sym:symbol vector:vec float:f64 fn:closure function:closure "
+        val p0 = xaKvPos(low, tbl)
+        if (p0 < 0L) {
             return null
+        } else {
+            return sub(tbl, p0, stringFind(tbl, " ", p0))
         }
     }
 }
