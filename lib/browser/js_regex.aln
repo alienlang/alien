@@ -160,6 +160,7 @@
         (t (res/Err "SyntaxError: unterminated RegExp quantifier")))))
 
   ;; Parse character class [...] starting after '[' at i; returns Ok (spec, next-i), preserving full UTF-8 scalars after `\`.
+  ;; Rejects unsupported legacy octal escapes `\0[0-7]` and `\[1-7]` while keeping `\0` + non-octal lookahead.
   (def- parse-class-go ((s str) (i i64) (n i64) (sb !strbuf) (first bool)) -> (res/Result (pair str i64) str)
     (if (fx>= i n) (res/Err "SyntaxError: unterminated character class")
       (let ((b (byte s i)))
@@ -167,11 +168,16 @@
           ((and (fx= b 93) (not first)) (res/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
           ((fx= b 92)
            (if (fx>= (fx+ i 1) n) (res/Err "SyntaxError: dangling escape in class")
-             (let ((w (rx-utf8-cp-len s (fx+ i 1) n)))
-               (if (fx< w 1) (res/Err "SyntaxError: invalid UTF-8 in class")
-                 (let* (((s1 !strbuf) (strbuf-push-byte! sb 92))
-                        ((s2 !strbuf) (strbuf-push-slice! s1 s (fx+ i 1) (fx+ (fx+ i 1) w))))
-                   (parse-class-go s (fx+ (fx+ i 1) w) n s2 nil))))))
+             (let ((b1 (byte s (fx+ i 1))))
+               (if (or (and (fx>= b1 49) (fx<= b1 55))
+                       (and (fx= b1 48) (fx< (fx+ i 2) n)
+                            (let ((b2 (byte s (fx+ i 2)))) (and (fx>= b2 48) (fx<= b2 55)))))
+                 (res/Err "SyntaxError: octal escapes not supported in character class")
+                 (let ((w (rx-utf8-cp-len s (fx+ i 1) n)))
+                   (if (fx< w 1) (res/Err "SyntaxError: invalid UTF-8 in class")
+                     (let* (((s1 !strbuf) (strbuf-push-byte! sb 92))
+                            ((s2 !strbuf) (strbuf-push-slice! s1 s (fx+ i 1) (fx+ (fx+ i 1) w))))
+                       (parse-class-go s (fx+ (fx+ i 1) w) n s2 nil))))))))
           (t (parse-class-go s (fx+ i 1) n (strbuf-push-byte! sb b) nil))))))
 
   ;; Parse a single regex atom at pat[i, n) with group nesting depth `d`. Returns Ok (st, atom-start, next-i).
@@ -233,6 +239,9 @@
                (cond
                  ((and (fx>= b1 49) (fx<= b1 57))
                   (res/Err "SyntaxError: backreferences not supported in linear RegExp"))
+                 ((and (fx= b1 48) (fx< (fx+ i 2) n)
+                       (let ((b2 (byte s (fx+ i 2)))) (and (fx>= b2 48) (fx<= b2 55))))
+                  (res/Err "SyntaxError: octal escapes not supported in linear RegExp"))
                  ((or (fx= b1 98) (fx= b1 66))
                   (res/Err "SyntaxError: word boundary assertions not supported"))
                  ((fx= b1 100)
@@ -248,19 +257,13 @@
                   (match (cst-emit st (make-rxinst 4 0 0 "a-zA-Z0-9_" t))
                     ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
                  ((fx= b1 115)
-                  (match (cst-emit st (make-rxinst 4 0 0 " \t\n\r\f" nil))
+                  (match (cst-emit st (make-rxinst 4 0 0 "\\s" nil))
                     ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
                  ((fx= b1 83)
-                  (match (cst-emit st (make-rxinst 4 0 0 " \t\n\r\f" t))
+                  (match (cst-emit st (make-rxinst 4 0 0 "\\s" t))
                     ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
-                 ((fx= b1 110)
-                  (match (cst-emit st (make-rxinst 1 10 0 "" nil))
-                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
-                 ((fx= b1 116)
-                  (match (cst-emit st (make-rxinst 1 9 0 "" nil))
-                    ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
-                 ((fx= b1 114)
-                  (match (cst-emit st (make-rxinst 1 13 0 "" nil))
+                 ((fx>= (ctl-esc b1) 0)
+                  (match (cst-emit st (make-rxinst 1 (ctl-esc b1) 0 "" nil))
                     ((res/Err e) (res/Err e)) ((res/Ok st1) (res/Ok (cons st1 (cons a0 (fx+ i 2)))))))
                  (t
                   (let* ((w (rx-utf8-cp-len s (fx+ i 1) n))
@@ -509,6 +512,32 @@
           ((and (fx>= cp 97) (fx<= cp 122)) (fx- cp 32))
           (t cp)))
 
+  ;; Decode standard RegExp control escape (`\n`, `\t`, `\r`, `\f`, `\v`, `\0`), or -1 otherwise.
+  (def- ctl-esc ((b1 i64)) -> i64
+    (cond
+      ((fx= b1 110) 10)
+      ((fx= b1 116) 9)
+      ((fx= b1 114) 13)
+      ((fx= b1 102) 12)
+      ((fx= b1 118) 11)
+      ((fx= b1 48) 0)
+      (t -1)))
+
+  ;; True when code point `cp` is an ECMAScript WhiteSpace or LineTerminator (`\s`).
+  (def- js-ws? ((cp i64)) -> bool
+    (or (fx= cp 32)
+        (and (fx>= cp 9) (fx<= cp 13))
+        (and (fx>= cp 160)
+             (or (fx= cp 160)
+                 (fx= cp 5760)
+                 (and (fx>= cp 8192) (fx<= cp 8202))
+                 (fx= cp 8232)
+                 (fx= cp 8233)
+                 (fx= cp 8239)
+                 (fx= cp 8287)
+                 (fx= cp 12288)
+                 (fx= cp 65279)))))
+
   ;; True when `cp` matches shorthand character class `\d`/`\D`/`\w`/`\W`/`\s`/`\S`.
   (def- match-shorthand? ((b1 i64) (cp i64)) -> bool
     (cond
@@ -518,8 +547,8 @@
                         (and (fx>= cp 48) (fx<= cp 57)) (fx= cp 95)))
       ((fx= b1 87) (not (or (and (fx>= cp 97) (fx<= cp 122)) (and (fx>= cp 65) (fx<= cp 90))
                             (and (fx>= cp 48) (fx<= cp 57)) (fx= cp 95))))
-      ((fx= b1 115) (or (fx= cp 32) (fx= cp 9) (fx= cp 10) (fx= cp 13) (fx= cp 12)))
-      ((fx= b1 83) (not (or (fx= cp 32) (fx= cp 9) (fx= cp 10) (fx= cp 13) (fx= cp 12))))
+      ((fx= b1 115) (js-ws? cp))
+      ((fx= b1 83) (not (js-ws? cp)))
       (t nil)))
 
   ;; Decode one character-class atom at `cs[i, n)`: returns `(values code-or-neg-shorthand next-i)`.
@@ -531,9 +560,7 @@
           (cond
             ((or (fx= b1 100) (fx= b1 68) (fx= b1 119) (fx= b1 87) (fx= b1 115) (fx= b1 83))
              (values (fx- 0 b1) (fx+ i 2)))
-            ((fx= b1 110) (values 10 (fx+ i 2)))
-            ((fx= b1 116) (values 9 (fx+ i 2)))
-            ((fx= b1 114) (values 13 (fx+ i 2)))
+            ((fx>= (ctl-esc b1) 0) (values (ctl-esc b1) (fx+ i 2)))
             (t
              (let ((w (rx-utf8-cp-len cs (fx+ i 1) n)))
                (if (fx>= w 1)
