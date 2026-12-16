@@ -3620,8 +3620,8 @@ fun xaAirRaEcwBlks(ord: Any?, blks: Any?, dv: Any?, m: Any?): Any? {
 // Extends linear-scan context `cx` with slot 14 (edge-copy weights), slot 15 (partner-before-tie flag on non-x86-64),
 // slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
 // active-range spill density).
-fun xaAirRaLxLoopCx(cx: Any?, target: Any?, ord: Any?, blks: Any?, blkSpans: Any?, nv: Any?, ivs: Any?): Any? {
-    if (nv >= 16777216L || !((xaAirRaHasAnyEcsP(ord, blks)) != null)) {
+fun xaAirRaLxLoopCx(cx: Any?, target: Any?, ord: Any?, blks: Any?, blkSpans: Any?, hasEcs: Any?, ivs: Any?, dv: Any?): Any? {
+    if (!(hasEcs != null)) {
         return cx
     } else {
         val ch = xaAirRaChainMaps(ivs, emptyMap(), emptyMap())
@@ -3640,7 +3640,7 @@ fun xaAirRaLxLoopCx(cx: Any?, target: Any?, ord: Any?, blks: Any?, blkSpans: Any
             cx[11],
             cx[12],
             cx[13],
-            xaAirRaEcwBlks(ord, blks, xaAirRaLoopDepths(ord, blks), emptyMap()),
+            xaAirRaEcwBlks(ord, blks, dv, emptyMap()),
             !(xaAirRaTgtName(target) == "x86-64"),
             ch.first,
             ch.second,

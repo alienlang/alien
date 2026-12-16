@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 129 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 136 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xal_ta_expand_type_budget/6, xal_ta_expand_type/5, xal_ta_expand_params/5, xal_ta_expand_let_binds/5, xal_ta_expand_mv_binders/5, xal_ta_expand_cond_cls/5, xal_ta_expand_case_cls/5, xal_ta_expand_match_cls/5, xal_ta_expand_expr_list/5, xal_ta_expand_expr/4, xal_ta_expand_struct_fields/5, xal_ta_expand_data_vars/5, xal_ta_collect_loop/6, xal_ta_validate_all/4, xal_ta_rw_forms_loop/5, xal_has_sym_loop/2, xal_has_norm_type_sym_loop/1, xal_expand_type_aliases/1, xal_verify_purity_with_parsed/6, xal_modeled_name_conflict/1, xal_verify_purity_and_parse/1, xal_verify_purity_loop/1, xal_reg_variants_loop/4, xal_reg_struct_ops_fields/5, xal_reg_struct_ops/2, xal_collect_parsed_loop/10, xal_add_uniq/2, xal_collect_calls_loop/3, xal_build_callgraph_loop/3, xal_build_noself_cg_loop/3, xal_scc_trim/2, xal_scc_close/4, xal_scc_scan/7, xal_scc_nonterminal_edge_p/2, xal_find_cycles_loop/4, xal_find_cycles/2, xal_deps_ready_p/3, xal_topo_pick/5, xal_topo_sort_loop/5, xal_build_allowed_map/2, xal_topo_sort/2, xal_check_dup_variants_in_vs/3, xal_check_dup_tdecls_loop/3, xal_tdecl_name/1, xal_build_tdecl_name_map/2, xal_collect_ty_deps/4, xal_collect_tylist_deps/4, xal_collect_variants_deps/4, xal_build_tdecl_deps/3, xal_tdecl_topo_pick/5, xal_tdecl_topo_sort_loop/5, xal_topo_sort_tdecls/1, xal_fx_mod_const/0, xal_fx_half_const/0, xal_div_op_p/1, xal_fx_div_op_p/1, xal_zero_lit_p/2, xal_nonzero_lit_p/2, xal_int_bin_only_op_p/1, xal_int_arith_op_p/1, xal_int_cmp_op_p/1, xal_pure_int_cond_p/2, xal_pure_int_args_p/2, xal_pure_int_binds_p/3, xal_bind_names/2, xal_pure_int_expr_p/2, xal_defun_pure_int_p/1, xal_lean_keyword_p/1, xal_is_ident_char/1, xal_san_char/1, xal_san_loop/5, xal_lean_ident/1, xal_var_encode_loop/5, xal_lean_var/1, xal_esc_loop/5, xal_lean_str/1, xal_data_tag/2, xal_lean_int/1, xal_aval_ctor_pats/0, xal_decaval_fragments/2, xal_decaval_offdiag_inner/3, xal_decaval_offdiag_loop/3, xal_emit_decaval_offdiag/0, xal_emit_prelude_body/0, xal_emit_prelude/1, xal_emit_prelude_standalone/0, xal_emit_prelude_open/1, xal_emit_prelude_exports/0, xal_emit_prelude_import/1, xal_tenv_smap/1, xal_tenv_dmap/1, xal_tenv_vmap/1, xal_tenv_sop/1, xal_tenv_rmap/1, xal_tenv_with_rmap/2, xal_emit_datum_list/2, xal_emit_datum/1, xal_emit_expr_list/6, xal_fold_left/3, xal_fold_right_rev/3, xal_emit_progn/5, xal_emit_and/5, xal_emit_or/5, xal_emit_cond_default_p/4, xal_emit_cond/5]).
 
@@ -3690,18 +3690,94 @@ xal_emit_expr_list(Xs, Nf, IntVars, Tenv, Bvars, Acc) ->
             )
     end.
 
+%% Appends `n` copies of string `s` onto `sb`.
+% local
+% !unique: Sb: !strbuf, -> !strbuf
+% -spec xal_sb_push_repeat(strbuf(), string(), integer()) -> strbuf().
+xal_sb_push_repeat(Sb, S, N) ->
+    case (N =< 0) of
+        true -> Sb;
+        false -> xal_sb_push_repeat(strbuf_push_str_bang(Sb, S), S, al_wrap((N - 1)))
+    end.
+
+%% Appends `n` copies of byte `b` onto `sb`.
+% local
+% !unique: Sb: !strbuf, -> !strbuf
+% -spec xal_sb_push_byte_rep(strbuf(), integer(), integer()) -> strbuf().
+xal_sb_push_byte_rep(Sb, B, N) ->
+    case (N =< 0) of
+        true -> Sb;
+        false -> xal_sb_push_byte_rep(strbuf_push_byte_bang(Sb, B), B, al_wrap((N - 1)))
+    end.
+
+%% Tail-recursively appends ` <item>)` for each item in `items` onto `sb`.
+% local
+% !unique: Sb: !strbuf
+% -spec xal_fold_left_tail(list(string()), strbuf()) -> string().
+xal_fold_left_tail(Items, Sb) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> strbuf_to_str(Sb);
+        false ->
+            Sb1 = strbuf_push_byte_bang(Sb, 32),
+            Sb2 = strbuf_push_str_bang(Sb1, al_car(Items)),
+            Sb3 = strbuf_push_byte_bang(Sb2, 41),
+            xal_fold_left_tail(al_cdr(Items), Sb3)
+    end.
+
 %% Left-folds a binary Lean function name over emitted argument strings for variadic operators.
 xal_fold_left(Op, Items, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
         true -> Acc;
-        false -> xal_fold_left(Op, al_cdr(Items), ("(" ++ Op ++ " " ++ Acc ++ " " ++ al_car(Items) ++ ")"))
+        false ->
+            K = al_len(Items),
+            Pfx = ("(" ++ Op ++ " "),
+            Sb0 = strbuf_new(al_wrap((al_len(Acc) + al_wrap((K * al_wrap((al_len(Pfx) + 16))))))),
+            Sb1 = xal_sb_push_repeat(Sb0, Pfx, K),
+            Sb2 = strbuf_push_str_bang(Sb1, Acc),
+            xal_fold_left_tail(Items, Sb2)
+    end.
+
+%% Tail-recursively emits `(<op> <item> ` prefixes onto `sb`, then finishes with `<acc>` and `k` closing parens.
+% local
+% !unique: Sb: !strbuf
+% -spec xal_fold_right_emit(string(), list(string()), string(), integer(), strbuf()) -> string().
+xal_fold_right_emit(Pfx, Items, Acc, K, Sb) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true ->
+            Sb1 = strbuf_push_str_bang(Sb, Acc),
+            Sb2 = xal_sb_push_byte_rep(Sb1, 41, K),
+            strbuf_to_str(Sb2);
+        false ->
+            Sb1_1 = strbuf_push_str_bang(Sb, Pfx),
+            Sb2_1 = strbuf_push_str_bang(Sb1_1, al_car(Items)),
+            Sb3 = strbuf_push_byte_bang(Sb2_1, 32),
+            xal_fold_right_emit(Pfx, al_cdr(Items), Acc, al_wrap((K + 1)), Sb3)
     end.
 
 %% Right-folds a binary Lean function name (such as `aAppend`) over a reversed argument list.
 xal_fold_right_rev(Op, Ritems, Acc) ->
     case (Ritems =:= nil orelse Ritems =:= []) of
         true -> Acc;
-        false -> xal_fold_right_rev(Op, al_cdr(Ritems), ("(" ++ Op ++ " " ++ al_car(Ritems) ++ " " ++ Acc ++ ")"))
+        false ->
+            Pfx = ("(" ++ Op ++ " "),
+            xal_fold_right_emit(Pfx, lists:reverse(Ritems), Acc, 0, strbuf_new(al_wrap((al_len(Acc) + 128))))
+    end.
+
+%% Tail-recursively emits sequential `progn` expressions into `sb` with `k` pending closing parens.
+% local
+% !unique: Sb: !strbuf
+% -spec xal_emit_progn_sb(any(), any(), any(), any(), any(), integer(), strbuf()) -> string().
+xal_emit_progn_sb(Exprs, Nf, IntVars, Tenv, Bvars, K, Sb) ->
+    case al_null(al_cdr(Exprs)) of
+        true ->
+            Sb1 = strbuf_push_str_bang(Sb, xal_emit_expr(al_car(Exprs), Nf, IntVars, Tenv, Bvars)),
+            Sb2 = xal_sb_push_byte_rep(Sb1, 41, K),
+            strbuf_to_str(Sb2);
+        false ->
+            Sb1_1 = strbuf_push_str_bang(Sb, "(let _ := "),
+            Sb2_1 = strbuf_push_str_bang(Sb1_1, xal_emit_expr(al_car(Exprs), Nf, IntVars, Tenv, Bvars)),
+            Sb3 = strbuf_push_str_bang(Sb2_1, "; "),
+            xal_emit_progn_sb(al_cdr(Exprs), Nf, IntVars, Tenv, Bvars, al_wrap((K + 1)), Sb3)
     end.
 
 %% Emits sequential `progn`/`with-arena` expressions via chained Lean `let _ := ...;` bindings.
@@ -3710,8 +3786,25 @@ xal_emit_progn(Exprs, Nf, IntVars, Tenv, Bvars) ->
         true -> "AVal.nil";
         false -> case al_null(al_cdr(Exprs)) of
             true -> xal_emit_expr(al_car(Exprs), Nf, IntVars, Tenv, Bvars);
-            false -> ("(let _ := " ++ xal_emit_expr(al_car(Exprs), Nf, IntVars, Tenv, Bvars) ++ "; " ++ xal_emit_progn(al_cdr(Exprs), Nf, IntVars, Tenv, Bvars) ++ ")")
+            false -> xal_emit_progn_sb(Exprs, Nf, IntVars, Tenv, Bvars, 0, strbuf_new(128))
         end
+    end.
+
+%% Tail-recursively emits short-circuiting `and` clauses into `sb` with `k` pending ` else AVal.nil)` trailers.
+% local
+% !unique: Sb: !strbuf
+% -spec xal_emit_and_sb(any(), any(), any(), any(), any(), integer(), strbuf()) -> string().
+xal_emit_and_sb(Args, Nf, IntVars, Tenv, Bvars, K, Sb) ->
+    case al_null(al_cdr(Args)) of
+        true ->
+            Sb1 = strbuf_push_str_bang(Sb, xal_emit_expr(al_car(Args), Nf, IntVars, Tenv, Bvars)),
+            Sb2 = xal_sb_push_repeat(Sb1, " else AVal.nil)", K),
+            strbuf_to_str(Sb2);
+        false ->
+            Sb1_1 = strbuf_push_str_bang(Sb, "(if aTruth "),
+            Sb2_1 = strbuf_push_str_bang(Sb1_1, xal_emit_expr(al_car(Args), Nf, IntVars, Tenv, Bvars)),
+            Sb3 = strbuf_push_str_bang(Sb2_1, " then "),
+            xal_emit_and_sb(al_cdr(Args), Nf, IntVars, Tenv, Bvars, al_wrap((K + 1)), Sb3)
     end.
 
 %% Emits short-circuiting `and` using `aTruth`, returning the final value or `AVal.nil`.
@@ -3720,8 +3813,25 @@ xal_emit_and(Args, Nf, IntVars, Tenv, Bvars) ->
         true -> "aTrue";
         false -> case al_null(al_cdr(Args)) of
             true -> xal_emit_expr(al_car(Args), Nf, IntVars, Tenv, Bvars);
-            false -> ("(if aTruth " ++ xal_emit_expr(al_car(Args), Nf, IntVars, Tenv, Bvars) ++ " then " ++ xal_emit_and(al_cdr(Args), Nf, IntVars, Tenv, Bvars) ++ " else AVal.nil)")
+            false -> xal_emit_and_sb(Args, Nf, IntVars, Tenv, Bvars, 0, strbuf_new(128))
         end
+    end.
+
+%% Tail-recursively emits short-circuiting `or` clauses into `sb` with `k` pending closing parens.
+% local
+% !unique: Sb: !strbuf
+% -spec xal_emit_or_sb(any(), any(), any(), any(), any(), integer(), strbuf()) -> string().
+xal_emit_or_sb(Args, Nf, IntVars, Tenv, Bvars, K, Sb) ->
+    case al_null(al_cdr(Args)) of
+        true ->
+            Sb1 = strbuf_push_str_bang(Sb, xal_emit_expr(al_car(Args), Nf, IntVars, Tenv, Bvars)),
+            Sb2 = xal_sb_push_byte_rep(Sb1, 41, K),
+            strbuf_to_str(Sb2);
+        false ->
+            Sb1_1 = strbuf_push_str_bang(Sb, "(let __xal_or := "),
+            Sb2_1 = strbuf_push_str_bang(Sb1_1, xal_emit_expr(al_car(Args), Nf, IntVars, Tenv, Bvars)),
+            Sb3 = strbuf_push_str_bang(Sb2_1, "; if aTruth __xal_or then __xal_or else "),
+            xal_emit_or_sb(al_cdr(Args), Nf, IntVars, Tenv, Bvars, al_wrap((K + 1)), Sb3)
     end.
 
 %% Emits short-circuiting `or`, binding each test to `__xal_or` so truthy operands evaluate once.
@@ -3730,7 +3840,7 @@ xal_emit_or(Args, Nf, IntVars, Tenv, Bvars) ->
         true -> "AVal.nil";
         false -> case al_null(al_cdr(Args)) of
             true -> xal_emit_expr(al_car(Args), Nf, IntVars, Tenv, Bvars);
-            false -> ("(let __xal_or := " ++ xal_emit_expr(al_car(Args), Nf, IntVars, Tenv, Bvars) ++ "; if aTruth __xal_or then __xal_or else " ++ xal_emit_or(al_cdr(Args), Nf, IntVars, Tenv, Bvars) ++ ")")
+            false -> xal_emit_or_sb(Args, Nf, IntVars, Tenv, Bvars, 0, strbuf_new(128))
         end
     end.
 

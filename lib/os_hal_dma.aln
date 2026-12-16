@@ -141,21 +141,23 @@
   (def- enc-u64 ((x i64)) -> str
     (cat (bytes-u32 (fxand x 4294967295)) (bytes-u32 (fxand (fxshr x 32) 4294967295))))
 
-  ;; Encode a list of DmaRange entries into exact little-endian bytes.
-  (def- enc-ranges ((rs (list DmaRange)) (acc str)) -> str
+  ;; Encode a list of DmaRange entries into exact little-endian bytes via an affine strbuf.
+  (def- enc-ranges ((rs (list DmaRange)) (sb !strbuf)) -> str
     (if (null rs)
-      acc
+      (strbuf-to-str sb)
       (let ((r (car rs)))
-        (enc-ranges (cdr rs) (cat acc (enc-u64 (dmarange-base r)) (enc-u64 (dmarange-size r)))))))
+        (enc-ranges (cdr rs) (strbuf-push-u64! (strbuf-push-u64! sb (dmarange-base r)) (dmarange-size r))))))
 
-  ;; Encode a list of DmaFifo entries into exact little-endian bytes.
-  (def- enc-fifos ((fs (list DmaFifo)) (acc str)) -> str
+  ;; Encode a list of DmaFifo entries into exact little-endian bytes via an affine strbuf.
+  (def- enc-fifos ((fs (list DmaFifo)) (sb !strbuf)) -> str
     (if (null fs)
-      acc
+      (strbuf-to-str sb)
       (let ((f (car fs)))
         (enc-fifos (cdr fs)
-                   (cat acc (bytes-u32 (dmafifo-addr f)) (bytes-u32 (dmafifo-width f))
-                        (bytes-u32 (dmafifo-req-line f)) (bytes-u32 (dmafifo-dir-mask f)))))))
+                   (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb (dmafifo-addr f))
+                                                                          (dmafifo-width f))
+                                                        (dmafifo-req-line f))
+                                     (dmafifo-dir-mask f))))))
 
   ;; Serialize full DmaCfg identity, policy and 64-bit epoch gen with PL080 magic into exact uncolliding bytes.
   (def- encode-cfg-exact ((cfg DmaCfg) (gen i64)) -> str
@@ -164,9 +166,9 @@
          (bytes-u32 (dmacfg-cache-line cfg)) (bytes-u32 (dmacfg-max-xfer cfg))
          (bytes-u32 (dmacfg-poll-us cfg)) (bytes-u32 (dmacfg-max-polls cfg))
          (enc-u64 (dmacfg-dma-offset cfg)) (enc-u64 gen)
-         (bytes-u32 (length (dmacfg-bounces cfg))) (enc-ranges (dmacfg-bounces cfg) "")
-         (bytes-u32 (length (dmacfg-fifos cfg))) (enc-fifos (dmacfg-fifos cfg) "")
-         (bytes-u32 (length (dmacfg-forbidden cfg))) (enc-ranges (dmacfg-forbidden cfg) "")))
+         (bytes-u32 (length (dmacfg-bounces cfg))) (enc-ranges (dmacfg-bounces cfg) (strbuf-new (fx* (length (dmacfg-bounces cfg)) 16)))
+         (bytes-u32 (length (dmacfg-fifos cfg))) (enc-fifos (dmacfg-fifos cfg) (strbuf-new (fx* (length (dmacfg-fifos cfg)) 16)))
+         (bytes-u32 (length (dmacfg-forbidden cfg))) (enc-ranges (dmacfg-forbidden cfg) (strbuf-new (fx* (length (dmacfg-forbidden cfg)) 16)))))
 
   ;; Frozen PL080 register table for channel ch (0..7).
   (def dma-reg-table ((ch i64)) -> (list DmaRegSpec)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2826,7 +2826,7 @@ pub fn xar_cpp_render_module_p1(form: Val, env: Val, stbl: Val, annotate: Val, d
     let (mp1, mp2, msplit) = xar_cpp_partition_scope(body, 0, raw_vals, None, None, HashMap::new());
     let need_fwd = xar_cpp_find_fwd_types(body, 0, last_ty, all_tys, HashMap::new(), menv, stbl, HashMap::new());
     let type_fwds = xar_cpp_emit_fwd_types_loop(body, 0, last_ty, need_fwd, menv, stbl, None);
-    let (menv1, mp1_str, msplit_st) = xar_cpp_render_pass1(mp1, last_ty, all_tys, need_fwd, HashMap::new(), msplit, HashMap::new(), stbl, annotate, menv, docmap, doc_pfx, None);
+    let (menv1, mp1_str, msplit_st) = xar_cpp_render_pass1(mp1, last_ty, need_fwd, all_tys, msplit, HashMap::new(), stbl, annotate, menv, docmap, doc_pfx, None);
     let p1_inner = concat(type_fwds, mp1_str);
     let p1_code = if (p1_inner.len() == 0) {
         ""
@@ -2837,8 +2837,8 @@ pub fn xar_cpp_render_module_p1(form: Val, env: Val, stbl: Val, annotate: Val, d
     (p1_code, state)
 }
 
-/// Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls.
-pub fn xar_cpp_render_pass1(items: Val, last_ty: Val, all_tys: Val, fwd_types: Val, defined: Val, split_mods: Val, split_states: Val, stbl: Val, annotate: Val, env: Val, docmap: Val, doc_pfx: Val, acc: Val) -> Val {
+/// Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls, threading `undef-set` linearly.
+pub fn xar_cpp_render_pass1(items: Val, last_ty: Val, fwd_types: Val, undef_set: Val, split_mods: Val, split_states: Val, stbl: Val, annotate: Val, env: Val, docmap: Val, doc_pfx: Val, acc: Val) -> Val {
     if items.is_none() {
         (env, bytes_concat(reverse(acc)), split_states)
     } else {
@@ -2861,24 +2861,24 @@ pub fn xar_cpp_render_pass1(items: Val, last_ty: Val, all_tys: Val, fwd_types: V
             );
             let code2 = (if ((!al_truthy(&(next_is_imp))) && (code.len() > 0)) { concat(code, "\n") } else { code });
             let ann = (if al_truthy(&(annotate)) { xar_cpp_annotate_line(f) } else { "" });
-            xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env2, docmap, doc_pfx, cons(code2, cons(ann, acc)))
+            xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env2, docmap, doc_pfx, cons(code2, cons(ann, acc)))
         } else if (hn == "export") {
             let code = concat("// export: ", xar_cpp_sanitize_comment(string_join(xar_export_names(tail(f), None), ", "), None), "\n\n");
             let ann = (if al_truthy(&(annotate)) { xar_cpp_annotate_line(f) } else { "" });
-            xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
+            xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
         } else if (hn == "extern-c") {
             let code = xar_render_extern_c(f, env, "cpp");
             let ann = (if al_truthy(&(annotate)) { xar_cpp_annotate_line(f) } else { "" });
-            xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
+            xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
         } else if (hn == "export-c") {
             let code = xar_render_export_c(f, env, "cpp");
             let ann = (if al_truthy(&(annotate)) { xar_cpp_annotate_line(f) } else { "" });
-            xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
+            xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(ann, acc)))
         } else if al_truthy(&(xar_trait_form_p(f))) {
             let code = xar_cpp_render_trait_env(f, env, stbl);
             let ann = (if al_truthy(&(annotate)) { xar_cpp_annotate_line(f) } else { "" });
             let doc = xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx);
-            xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
+            xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
         } else if (hn == "module") {
             let cpfx = (if (doc_pfx == "t:") { concat("m:", idx.to_string(), ":") } else { "" });
             if split_mods.contains_key(idx) {
@@ -2886,25 +2886,24 @@ pub fn xar_cpp_render_pass1(items: Val, last_ty: Val, all_tys: Val, fwd_types: V
                 let ann = (if (al_truthy(&(annotate)) && (p1_code.len() > 0)) { xar_cpp_annotate_line(f) } else { "" });
                 let doc = (if (p1_code.len() > 0) { xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx) } else { "" });
                 let acc2 = (if (p1_code.len() > 0) { cons(p1_code, cons(doc, cons(ann, acc))) } else { acc });
-                xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, map_put(split_states, idx, mstate), stbl, annotate, env, docmap, doc_pfx, acc2)
+                xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, map_put(split_states, idx, mstate), stbl, annotate, env, docmap, doc_pfx, acc2)
             } else {
                 let code = xar_cpp_render_module_env(f, env, stbl, annotate, docmap, cpfx);
                 let ann = (if al_truthy(&(annotate)) { xar_cpp_annotate_line(f) } else { "" });
                 let doc = xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx);
-                xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
+                xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
             }
         } else {
             let (_ts, traw, _tps) = xar_split_type_hdr(head(tail(f)));
             let cn = xar_cpp_decl_pascal(traw, cm, stbl, kw);
             let tlow = string_downcase(traw);
             if (!(last_ty.get(cn) == idx)) {
-                xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, defined, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, acc)
+                xar_cpp_render_pass1(rem, last_ty, fwd_types, undef_set, split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, acc)
             } else {
-                let undef_set = xar_cpp_diff_sets(map_keys(all_tys), defined, HashMap::new());
                 let code = (if al_truthy(&(xar_str_eq2(hn, "struct", "defstruct"))) { xar_cpp_render_defstruct_env(f, env, stbl, fwd_types, undef_set) } else { (if al_truthy(&(xar_str_eq2(hn, "data", "deftype"))) { xar_cpp_render_data_env(f, env, stbl, fwd_types, undef_set) } else { (if (hn == "newtype") { xar_t21a_render_cpp_decl(f, env, stbl) } else { xar_cpp_render_type_alias_env(f, env, stbl) }) }) });
                 let ann = (if al_truthy(&(annotate)) { xar_cpp_annotate_line(f) } else { "" });
                 let doc = xar_cpp_render_docblock_for(f, docmap, doc_pfx, idx);
-                xar_cpp_render_pass1(rem, last_ty, all_tys, fwd_types, map_put(defined, tlow, true), split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
+                xar_cpp_render_pass1(rem, last_ty, fwd_types, map_del(undef_set, tlow), split_mods, split_states, stbl, annotate, env, docmap, doc_pfx, cons(code, cons(doc, cons(ann, acc))))
             }
         }
     }
@@ -2924,6 +2923,76 @@ pub fn xar_cpp_add_member_refs(ks: Val, acc: Val) -> Val {
             a1
         };
         xar_cpp_add_member_refs(tail(ks), a2)
+    }
+}
+
+/// Insert symbol `s` and its trailing `/member` suffix (if any) into `acc` when `s` is not yet recorded.
+// local
+fn xar_cpp_put_member_ref(s: Val, acc: Val) -> Val {
+    if acc.contains_key(s) {
+        acc
+    } else {
+        let sl = xar_last_slash_loop(s, 0, s.len(), -1);
+        let a1 = map_put(acc, s, true);
+        if ((sl > 0) && (al_wrap((sl + 1)) < s.len())) {
+            map_put(a1, (&s[al_wrap((sl + 1))..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), true)
+        } else {
+            a1
+        }
+    }
+}
+
+/// Walk unquoted subexpressions inside quasiquote, inserting referenced symbols and `/member` suffixes into `acc`.
+// local
+fn xar_cpp_collect_qq_member_refs(expr: Val, depth: Val, acc: Val) -> Val {
+    if (!pairp(expr)) {
+        acc
+    } else {
+        let a = head(expr);
+        if (symbolp(a) &&
+            (al_eq(a, sym("unquote")) || al_eq(a, sym("unquote-splicing"))) &&
+            pairp(tail(expr))) {
+            if (depth == 1) {
+                xar_cpp_collect_member_refs(head(tail(expr)), acc)
+            } else {
+                xar_cpp_collect_qq_member_refs(head(tail(expr)), al_wrap((depth - 1)), acc)
+            }
+        } else if (symbolp(a) && al_eq(a, sym("quasiquote")) && pairp(tail(expr))) {
+            xar_cpp_collect_qq_member_refs(head(tail(expr)), al_wrap((depth + 1)), acc)
+        } else if pairp(a) {
+            xar_cpp_collect_qq_member_refs(tail(expr), depth, xar_cpp_collect_qq_member_refs(a, depth, acc))
+        } else {
+            xar_cpp_collect_qq_member_refs(tail(expr), depth, acc)
+        }
+    }
+}
+
+/// Incrementally collect every referenced symbol and its trailing `/member` suffix in `expr` into `acc` (O(|expr|)).
+// local
+fn xar_cpp_collect_member_refs(expr: Val, acc: Val) -> Val {
+    if pairp(expr) {
+        let a = head(expr);
+        if symbolp(a) {
+            if al_eq(a, sym("quote")) {
+                acc
+            } else if al_eq(a, sym("quasiquote")) {
+                if pairp(tail(expr)) {
+                    xar_cpp_collect_qq_member_refs(head(tail(expr)), 1, acc)
+                } else {
+                    acc
+                }
+            } else {
+                xar_cpp_collect_member_refs(tail(expr), xar_cpp_put_member_ref(a.to_string(), acc))
+            }
+        } else if pairp(a) {
+            xar_cpp_collect_member_refs(tail(expr), xar_cpp_collect_member_refs(a, acc))
+        } else {
+            xar_cpp_collect_member_refs(tail(expr), acc)
+        }
+    } else if symbolp(expr) {
+        xar_cpp_put_member_ref(expr.to_string(), acc)
+    } else {
+        acc
     }
 }
 
@@ -2948,7 +3017,7 @@ pub fn xar_cpp_collect_mod_needed_protos(body: Val, idx: Val, last_val: Val, wan
 }
 
 /// Emit `namespace M { protos... }` forward decls for split modules whose functions are referenced by earlier enclosing forms.
-pub fn xar_cpp_emit_split_mod_fwds(forms: Val, idx: Val, split_mods: Val, split_states: Val, seen_refs: Val, stbl: Val, acc: Val) -> Val {
+pub fn xar_cpp_emit_split_mod_fwds(forms: Val, idx: Val, split_mods: Val, split_states: Val, want_refs: Val, stbl: Val, acc: Val) -> Val {
     if forms.is_none() {
         bytes_concat(reverse(acc))
     } else {
@@ -2960,22 +3029,21 @@ pub fn xar_cpp_emit_split_mod_fwds(forms: Val, idx: Val, split_mods: Val, split_
             let body = al_at(st, 1);
             let menv1 = al_at(st, 2);
             let mlast_val = al_at(st, 3);
-            let want = xar_cpp_add_member_refs(map_keys(seen_refs), HashMap::new());
-            let protos = xar_cpp_collect_mod_needed_protos(body, 0, mlast_val, want, menv1, stbl, None);
+            let protos = xar_cpp_collect_mod_needed_protos(body, 0, mlast_val, want_refs, menv1, stbl, None);
             let blk = if (protos.len() == 0) {
                 ""
             } else {
                 concat("namespace ", ns, " {\n", protos, "}  // namespace ", ns, "\n\n")
             };
-            let seen2 = xar_cpp_collect_form_refs(f, seen_refs);
-            xar_cpp_emit_split_mod_fwds(rem, al_wrap((idx + 1)), split_mods, split_states, seen2, stbl, (if (blk.len() > 0) { cons(blk, acc) } else { acc }))
+            let want2 = xar_cpp_collect_member_refs(f, want_refs);
+            xar_cpp_emit_split_mod_fwds(rem, al_wrap((idx + 1)), split_mods, split_states, want2, stbl, (if (blk.len() > 0) { cons(blk, acc) } else { acc }))
         } else {
             let skip = (
                 pairp(f) &&
                 (symbolp(head(f)) && (al_eq(head(f), sym("export")) || al_eq(head(f), sym("import"))))
             );
-            let seen2 = (if al_truthy(&(skip)) { seen_refs } else { xar_cpp_collect_form_refs(f, seen_refs) });
-            xar_cpp_emit_split_mod_fwds(rem, al_wrap((idx + 1)), split_mods, split_states, seen2, stbl, acc)
+            let want2 = (if al_truthy(&(skip)) { want_refs } else { xar_cpp_collect_member_refs(f, want_refs) });
+            xar_cpp_emit_split_mod_fwds(rem, al_wrap((idx + 1)), split_mods, split_states, want2, stbl, acc)
         }
     }
 }
@@ -3095,7 +3163,7 @@ pub fn xar_cpp_render_scope(forms: Val, env: Val, stbl: Val, annotate: Val, docm
     let (p1, p2, split_mods) = xar_cpp_partition_scope(forms, 0, raw_vals, None, None, HashMap::new());
     let need_fwd = xar_cpp_find_fwd_types(forms, 0, last_ty, all_tys, HashMap::new(), env, stbl, HashMap::new());
     let type_fwds = xar_cpp_emit_fwd_types_loop(forms, 0, last_ty, need_fwd, env, stbl, None);
-    let (env1, p1_str, split_states) = xar_cpp_render_pass1(p1, last_ty, all_tys, need_fwd, HashMap::new(), split_mods, HashMap::new(), stbl, annotate, env, docmap, doc_pfx, None);
+    let (env1, p1_str, split_states) = xar_cpp_render_pass1(p1, last_ty, need_fwd, all_tys, split_mods, HashMap::new(), stbl, annotate, env, docmap, doc_pfx, None);
     let t15_specs = xar_t15_cpp_collect_impl_decls(forms, env1, stbl, None);
     let (fn_fwds0, fwd_set) = xar_cpp_collect_fwd_decls_loop(forms, 0, last_val, raw_vals, HashMap::new(), env1, stbl, None, HashMap::new());
     let fn_fwds = if (fn_fwds0.len() == 0) {

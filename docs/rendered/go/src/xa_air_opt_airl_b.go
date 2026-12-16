@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 194 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4169,6 +4169,27 @@ func xaAirOptLScCompactLoop(blocks any, b any, nb any, rpoNum any, blksM any, me
 	}
 }
 
+// Fast O(|rpo| + attrs) pre-check: true iff `rpo` contains at least one non-entry, non-handler, non-abnormal block with
+// block parameters and incoming edges (necessary for `xa-air-opt-l-sc-find-elim` to inspect `mut-m` or eliminate any param).
+// local
+func xaAirOptLScHasElimBlkP(rpo any, blocks any, inEdgesM any, abnormalM any) bool {
+	if (rpo == nil) {
+		return nil
+	} else {
+		b := alHead(rpo)
+		blk := alVecRef(blocks, b)
+		if ((!(b == 0)) &&
+			pairp(xaAirBlkParams(blk)) &&
+			(!(alHas(abnormalM, b))) &&
+			(!(alTruthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")))) &&
+			pairp(alGet(inEdgesM, b))) {
+			return true
+		} else {
+			return xaAirOptLScHasElimBlkP(alTail(rpo), blocks, inEdgesM, abnormalM)
+		}
+	}
+}
+
 // Runs AIR-L trivial/loop-invariant block-parameter elimination, single-predecessor jump block merging,
 // and unreachable-block compaction; returns (blocks blkidx changed rpo-pair).
 func xaAirOptLSimpCfgCore(blocks any, origBlocks any, blkidx any, valtbl any, rrOpt any, hasHnd any, hasHcase any) any {
@@ -4203,20 +4224,27 @@ func xaAirOptLSimpCfgCore(blocks any, origBlocks any, blkidx any, valtbl any, rr
 		rr1 := func() any { if (rw == nil) { return rr }; return xaAirOptBlksRpoOpt(bs, blkidx, nil) }()
 		rpo1 := alHead(rr1)
 		rn1 := alTail(rr1)
-		mutM := xaAirOptLScBuildMutSet(origBlocks, inEdgesM, valtbl)
-		el := xaAirOptLScFindElim(
-			rpo1,
-			bs,
-			origBlocks,
-			inEdgesM,
-			abnormalM,
-			rn1,
-			valtbl,
-			mutM,
-			map[any]any{},
-			map[any]any{},
-			map[any]any{},
-		)
+		hasEl := xaAirOptLScHasElimBlkP(rpo1, bs, inEdgesM, abnormalM)
+		el := func() any {
+			if (!alTruthy(hasEl)) {
+				return []any{map[any]any{}, map[any]any{}, map[any]any{}}
+			} else {
+				mutM := xaAirOptLScBuildMutSet(origBlocks, inEdgesM, valtbl)
+				return xaAirOptLScFindElim(
+					rpo1,
+					bs,
+					origBlocks,
+					inEdgesM,
+					abnormalM,
+					rn1,
+					valtbl,
+					mutM,
+					map[any]any{},
+					map[any]any{},
+					map[any]any{},
+				)
+			}
+		}()
 		dropM := nth(0, el)
 		newBpM := nth(1, el)
 		subst := nth(2, el)

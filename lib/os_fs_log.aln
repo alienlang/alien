@@ -105,20 +105,25 @@
                     (cat (read-blk-for-witness be st 1 eb)
                          (cat (read-blk-for-witness be st 2 eb) (read-blk-for-witness be st 3 eb)))))))))
 
-  (def- ranges-sig ((rs (list (pair i64 i64))) (acc str)) -> str
-    (if (null rs) acc (ranges-sig (cdr rs) (cat acc (cat (str (car (car rs))) (cat "-" (cat (str (cdr (car rs))) ";")))))))
+  ;; Serialize (start . end) byte ranges as "start-end;" into an affine strbuf.
+  (def- ranges-sig ((rs (list (pair i64 i64))) (sb !strbuf)) -> str
+    (if (null rs) (strbuf-to-str sb)
+      (ranges-sig (cdr rs)
+        (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! sb (car (car rs))) 45) (cdr (car rs))) 59))))
 
-  (def- i64s-sig ((xs (list i64)) (acc str)) -> str
-    (if (null xs) acc (i64s-sig (cdr xs) (cat acc (cat (str (car xs)) ",")))))
+  ;; Serialize i64 list as comma-terminated decimal digits into an affine strbuf.
+  (def- i64s-sig ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (i64s-sig (cdr xs) (strbuf-push-byte! (strbuf-push-i64! sb (car xs)) 44))))
 
+  ;; Compute SHA-256 evidence signature across SimMedia pages and fault/erase/program maps.
   (def- sim-evidence-sig ((sm SimMedia)) -> str
     (sha256
       (cat (sim/os-fs-sim-pages-hash sm)
-           (cat "|E:" (ranges-sig (simmedia-ecc-ranges sm) "")
-                (cat "|M:" (ranges-sig (simmedia-maybe-torn sm) "")
-                     (cat "|T:" (ranges-sig (simmedia-torn-faults sm) "")
-                          (cat "|P:" (i64s-sig (os-fs-sort-i64 (map-keys (simmedia-pending-erase sm))) "")
-                               (cat "|U:" (i64s-sig (os-fs-sort-i64 (map-keys (simmedia-programmed sm))) "")))))))))
+           (cat "|E:" (ranges-sig (simmedia-ecc-ranges sm) (strbuf-new 64))
+                (cat "|M:" (ranges-sig (simmedia-maybe-torn sm) (strbuf-new 64))
+                     (cat "|T:" (ranges-sig (simmedia-torn-faults sm) (strbuf-new 64))
+                          (cat "|P:" (i64s-sig (map-keys (simmedia-pending-erase sm)) (strbuf-new 64))
+                               (cat "|U:" (i64s-sig (map-keys (simmedia-programmed sm)) (strbuf-new 64))))))))))
 
   (def- sim-write-slice ((eb i64) (pu i64) (usable i64) (nor-mode bool) (sm SimMedia) (off i64) (data str) (b4k str))
       -> (pair any (res/Result bool str))
@@ -1902,12 +1907,12 @@
          (map-fold (lambda ((ok bool) (k i64) (sp SpaceState)) -> bool (space-ctr-ok-with ok k sp prev)) t new-spaces)))
   (def os-fs-pub-counters-ok-p ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64) (new-spaces (map i64 SpaceState))) -> bool (os-fs-pub-counters-ok-p-fast sb-seq next-seq n-recs new-nsid new-spaces nil))
 
-  ;; Read and verify all child Merkle subtrees in order.
-  (def- read-merkle-children ((raw str) (off i64) (cnt i64) (get-node (fn (str) (res/Result str str))) (acc str)) -> (res/Result str str)
+  ;; Read and verify all child Merkle subtrees in order into an affine strbuf.
+  (def- read-merkle-children ((raw str) (off i64) (cnt i64) (get-node (fn (str) (res/Result str str))) (sb !strbuf)) -> (res/Result str str)
     (if (fx<= cnt 0)
-      (res/Ok acc)
+      (res/Ok (strbuf-to-str sb))
       (let ((r (os-fs-read-blob-bytes-with (sub raw off (fx+ off 32)) get-node)))
-        (if (res/err-p r) r (read-merkle-children raw (fx+ off 32) (fx- cnt 1) get-node (cat acc (res/ok-val r)))))))
+        (if (res/err-p r) r (read-merkle-children raw (fx+ off 32) (fx- cnt 1) get-node (strbuf-push-str! sb (res/ok-val r)))))))
 
   ;; Reconstruct and SHA-256-verify full payload bytes for `cid` through node getter `get-node`.
   (def os-fs-read-blob-bytes-with ((cid str) (get-node (fn (str) (res/Result str str)))) -> (res/Result str str)
@@ -1924,7 +1929,7 @@
                               (fxor (fxshl (at bb 2) 16) (fxshl (at bb 3) 24)))))
                  (if (or (fx< k 2) (fx> k 64) (not (fx= (fx+ 4 (fx* k 32)) (len bb))))
                    (res/Err "ERR_CORRUPT: malformed Merkle internal node")
-                   (read-merkle-children bb 4 k get-node ""))))
+                   (read-merkle-children bb 4 k get-node (strbuf-new 256)))))
               (t (res/Err "ERR_CORRUPT: invalid"))))))))
 
   ;; Reconstruct and verify full payload bytes for `cid` from an in-memory blob map.

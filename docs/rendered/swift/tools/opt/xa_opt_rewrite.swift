@@ -141,19 +141,19 @@ func xaoKeepVecTag(_ hd: Any?, _ args: Any?, _ oargs: Any?) -> Any? {
 
 /// Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
 /// The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
-private func xaoCost10Member(_ nids: XaoIntList, _ raw: XaoRawTable, _ red: XaoIntSet, _ best: Int64) -> Int64 {
+private func xaoCost10Member(_ nids: XaoIntList, _ rawPv: [[Any]], _ redPv: [Bool], _ best: Int64) -> Int64 {
     if nids == nil {
         return best
     } else {
         let nid = nids.0
-        if ((best >= 0 && nid >= best) || (red.index(forKey: nid) != nil)) {
-            return xaoCost10Member(nids.1, raw, red, best)
+        if ((best >= 0 && nid >= best) || (pvecRef(redPv, nid)) != nil) {
+            return xaoCost10Member(nids.1, rawPv, redPv, best)
         } else {
-            let enode = xaoNdEnode(raw[nid])
+            let enode = xaoNdEnode(pvecRef(rawPv, nid))
             return xaoCost10Member(
                 nids.1,
-                raw,
-                red,
+                rawPv,
+                redPv,
                 ({
                     if (enode.0 == "leaf" ||
                         (cddr(enode).0 == nil && (cadr(enode) == "fxshl" || cadr(enode) == "fxshr"))) {
@@ -170,7 +170,8 @@ private func xaoCost10Member(_ nids: XaoIntList, _ raw: XaoRawTable, _ red: XaoI
 /// Resolve the known lower bound without a whole-graph table; otherwise use normal cycle-safe extraction.
 private func xaoExtractRoot(_ rootNid: Int64, _ eg: [Any], _ impureFns: Any?, _ shadow: XaoShadowSet) -> (Int64, [Any]) {
     let cid = xaoFind(rootNid, xaoEgUf(eg))
-    let best = xaoCost10Member(xaoEgClasses(eg)[cid], xaoEgRaw(eg), xaoEgReduced(eg), -1)
+    let nids = (cid < 0 ? nil : pvecGetOr(xaoEgClsPv(eg), cid, nil))
+    let best = xaoCost10Member(nids, xaoEgRawPv(eg), xaoEgRedPv(eg), -1)
     if best >= 0 {
         return (best, eg)
     } else {
@@ -215,7 +216,7 @@ func xaoEgraphOptimizeSingleKCtx(_ expr: Any?, _ laws: Any?, _ maxIters: Any?, _
                     return nil
                 } else {
                     let (bestNid, eg3) = xaoExtractRoot(rootNid, eg2, impureFns, shadow)
-                    let nd = xaoEgRaw(eg3)[bestNid]
+                    let nd = (bestNid < 0 ? nil : pvecGetOr(xaoEgRawPv(eg3), bestNid, nil))
                     if nd == nil {
                         return nil
                     } else {

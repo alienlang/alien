@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 113 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 116 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2716,7 +2716,7 @@ export function xarCppRenderModuleP1(form: unknown, env: unknown, stbl: unknown,
   const [mp1, mp2, msplit] = xarCppPartitionScope(body, 0n, rawVals, null, null, new Map());
   const needFwd = xarCppFindFwdTypes(body, 0n, lastTy, allTys, new Map(), menv, stbl, new Map());
   const typeFwds = xarCppEmitFwdTypesLoop(body, 0n, lastTy, needFwd, menv, stbl, null);
-  const [menv1, mp1Str, msplitSt] = xarCppRenderPass1(mp1, lastTy, allTys, needFwd, new Map(), msplit, new Map(), stbl, annotate, menv, docmap, docPfx, null);
+  const [menv1, mp1Str, msplitSt] = xarCppRenderPass1(mp1, lastTy, needFwd, allTys, msplit, new Map(), stbl, annotate, menv, docmap, docPfx, null);
   const p1Inner = (typeFwds + mp1Str);
   const p1Code = (
     (al_len(p1Inner) === 0n)
@@ -2727,8 +2727,8 @@ export function xarCppRenderModuleP1(form: unknown, env: unknown, stbl: unknown,
   return [p1Code, state];
 }
 
-/** Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls. */
-export function xarCppRenderPass1(items: unknown, lastTy: unknown, allTys: unknown, fwdTypes: unknown, defined: unknown, splitMods: unknown, splitStates: unknown, stbl: unknown, annotate: unknown, env: unknown, docmap: unknown, docPfx: unknown, acc: unknown): unknown {
+/** Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls, threading `undef-set` linearly. */
+export function xarCppRenderPass1(items: unknown, lastTy: unknown, fwdTypes: unknown, undefSet: unknown, splitMods: unknown, splitStates: unknown, stbl: unknown, annotate: unknown, env: unknown, docmap: unknown, docPfx: unknown, acc: unknown): unknown {
   if ((items === null)) {
     return [env, bytesConcat(reverse(acc)), splitStates];
   } else {
@@ -2751,24 +2751,24 @@ export function xarCppRenderPass1(items: unknown, lastTy: unknown, allTys: unkno
       );
       const code2 = (((!al_truthy(nextIsImp)) && (al_len(code) > 0n)) ? (code + "\n") : code);
       const ann = (al_truthy(annotate) ? xarCppAnnotateLine(f) : "");
-      return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env2, docmap, docPfx, cons(code2, cons(ann, acc)));
+      return xarCppRenderPass1(rem, lastTy, fwdTypes, undefSet, splitMods, splitStates, stbl, annotate, env2, docmap, docPfx, cons(code2, cons(ann, acc)));
     } else if (al_equal(hn, "export")) {
       const code = ("// export: " + xarCppSanitizeComment(stringJoin(xarExportNames(tail(f), null), ", "), null) + "\n\n");
       const ann = (al_truthy(annotate) ? xarCppAnnotateLine(f) : "");
-      return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(ann, acc)));
+      return xarCppRenderPass1(rem, lastTy, fwdTypes, undefSet, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(ann, acc)));
     } else if (al_equal(hn, "extern-c")) {
       const code = xarRenderExternC(f, env, "cpp");
       const ann = (al_truthy(annotate) ? xarCppAnnotateLine(f) : "");
-      return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(ann, acc)));
+      return xarCppRenderPass1(rem, lastTy, fwdTypes, undefSet, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(ann, acc)));
     } else if (al_equal(hn, "export-c")) {
       const code = xarRenderExportC(f, env, "cpp");
       const ann = (al_truthy(annotate) ? xarCppAnnotateLine(f) : "");
-      return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(ann, acc)));
+      return xarCppRenderPass1(rem, lastTy, fwdTypes, undefSet, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(ann, acc)));
     } else if (al_truthy(xarTraitFormP(f))) {
       const code = xarCppRenderTraitEnv(f, env, stbl);
       const ann = (al_truthy(annotate) ? xarCppAnnotateLine(f) : "");
       const doc = xarCppRenderDocblockFor(f, docmap, docPfx, idx);
-      return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(doc, cons(ann, acc))));
+      return xarCppRenderPass1(rem, lastTy, fwdTypes, undefSet, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(doc, cons(ann, acc))));
     } else if (al_equal(hn, "module")) {
       const cpfx = (al_equal(docPfx, "t:") ? ("m:" + al_str(idx) + ":") : "");
       if (splitMods.has(idx)) {
@@ -2776,25 +2776,24 @@ export function xarCppRenderPass1(items: unknown, lastTy: unknown, allTys: unkno
         const ann = ((al_truthy(annotate) && (al_len(p1Code) > 0n)) ? xarCppAnnotateLine(f) : "");
         const doc = ((al_len(p1Code) > 0n) ? xarCppRenderDocblockFor(f, docmap, docPfx, idx) : "");
         const acc2 = ((al_len(p1Code) > 0n) ? cons(p1Code, cons(doc, cons(ann, acc))) : acc);
-        return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, mapPut(splitStates, idx, mstate), stbl, annotate, env, docmap, docPfx, acc2);
+        return xarCppRenderPass1(rem, lastTy, fwdTypes, undefSet, splitMods, mapPut(splitStates, idx, mstate), stbl, annotate, env, docmap, docPfx, acc2);
       } else {
         const code = xarCppRenderModuleEnv(f, env, stbl, annotate, docmap, cpfx);
         const ann = (al_truthy(annotate) ? xarCppAnnotateLine(f) : "");
         const doc = xarCppRenderDocblockFor(f, docmap, docPfx, idx);
-        return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(doc, cons(ann, acc))));
+        return xarCppRenderPass1(rem, lastTy, fwdTypes, undefSet, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(doc, cons(ann, acc))));
       }
     } else {
       const [_ts, traw, _tps] = xarSplitTypeHdr(head(tail(f)));
       const cn = xarCppDeclPascal(traw, cm, stbl, kw);
       const tlow = stringDowncase(traw);
       if ((!(al_equal((lastTy.get(cn) ?? null), idx)))) {
-        return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, defined, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, acc);
+        return xarCppRenderPass1(rem, lastTy, fwdTypes, undefSet, splitMods, splitStates, stbl, annotate, env, docmap, docPfx, acc);
       } else {
-        const undefSet = xarCppDiffSets(mapKeys(allTys), defined, new Map());
         const code = (al_truthy(xarStrEq2(hn, "struct", "defstruct")) ? xarCppRenderDefstructEnv(f, env, stbl, fwdTypes, undefSet) : (al_truthy(xarStrEq2(hn, "data", "deftype")) ? xarCppRenderDataEnv(f, env, stbl, fwdTypes, undefSet) : (al_equal(hn, "newtype") ? xarT21aRenderCppDecl(f, env, stbl) : xarCppRenderTypeAliasEnv(f, env, stbl))));
         const ann = (al_truthy(annotate) ? xarCppAnnotateLine(f) : "");
         const doc = xarCppRenderDocblockFor(f, docmap, docPfx, idx);
-        return xarCppRenderPass1(rem, lastTy, allTys, fwdTypes, mapPut(defined, tlow, true), splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(doc, cons(ann, acc))));
+        return xarCppRenderPass1(rem, lastTy, fwdTypes, mapDel(undefSet, tlow), splitMods, splitStates, stbl, annotate, env, docmap, docPfx, cons(code, cons(doc, cons(ann, acc))));
       }
     }
   }
@@ -2814,6 +2813,76 @@ export function xarCppAddMemberRefs(ks: unknown, acc: unknown): unknown {
         : a1
     );
     return xarCppAddMemberRefs(tail(ks), a2);
+  }
+}
+
+/** Insert symbol `s` and its trailing `/member` suffix (if any) into `acc` when `s` is not yet recorded. */
+// local
+function xarCppPutMemberRef(s: unknown, acc: unknown): unknown {
+  if (acc.has(s)) {
+    return acc;
+  } else {
+    const sl = xarLastSlashLoop(s, 0n, al_len(s), -1n);
+    const a1 = mapPut(acc, s, true);
+    if (((sl > 0n) && (al_wrap((sl + 1n)) < al_len(s)))) {
+      return mapPut(a1, al_sub(s, al_wrap((sl + 1n)), al_len(s)), true);
+    } else {
+      return a1;
+    }
+  }
+}
+
+/** Walk unquoted subexpressions inside quasiquote, inserting referenced symbols and `/member` suffixes into `acc`. */
+// local
+function xarCppCollectQqMemberRefs(expr: unknown, depth: unknown, acc: unknown): unknown {
+  if ((!pairp(expr))) {
+    return acc;
+  } else {
+    const a = head(expr);
+    if ((symbolp(a) &&
+      (al_eq(a, sym("unquote")) || al_eq(a, sym("unquote-splicing"))) &&
+      pairp(tail(expr)))) {
+      if ((depth === 1n)) {
+        return xarCppCollectMemberRefs(head(tail(expr)), acc);
+      } else {
+        return xarCppCollectQqMemberRefs(head(tail(expr)), al_wrap((depth - 1n)), acc);
+      }
+    } else if ((symbolp(a) && al_eq(a, sym("quasiquote")) && pairp(tail(expr)))) {
+      return xarCppCollectQqMemberRefs(head(tail(expr)), al_wrap((depth + 1n)), acc);
+    } else if (pairp(a)) {
+      return xarCppCollectQqMemberRefs(tail(expr), depth, xarCppCollectQqMemberRefs(a, depth, acc));
+    } else {
+      return xarCppCollectQqMemberRefs(tail(expr), depth, acc);
+    }
+  }
+}
+
+/** Incrementally collect every referenced symbol and its trailing `/member` suffix in `expr` into `acc` (O(|expr|)). */
+// local
+function xarCppCollectMemberRefs(expr: unknown, acc: unknown): unknown {
+  if (pairp(expr)) {
+    const a = head(expr);
+    if (symbolp(a)) {
+      if (al_eq(a, sym("quote"))) {
+        return acc;
+      } else if (al_eq(a, sym("quasiquote"))) {
+        if (pairp(tail(expr))) {
+          return xarCppCollectQqMemberRefs(head(tail(expr)), 1n, acc);
+        } else {
+          return acc;
+        }
+      } else {
+        return xarCppCollectMemberRefs(tail(expr), xarCppPutMemberRef(al_str(a), acc));
+      }
+    } else if (pairp(a)) {
+      return xarCppCollectMemberRefs(tail(expr), xarCppCollectMemberRefs(a, acc));
+    } else {
+      return xarCppCollectMemberRefs(tail(expr), acc);
+    }
+  } else if (symbolp(expr)) {
+    return xarCppPutMemberRef(al_str(expr), acc);
+  } else {
+    return acc;
   }
 }
 
@@ -2837,7 +2906,7 @@ export function xarCppCollectModNeededProtos(body: unknown, idx: unknown, lastVa
 }
 
 /** Emit `namespace M { protos... }` forward decls for split modules whose functions are referenced by earlier enclosing forms. */
-export function xarCppEmitSplitModFwds(forms: unknown, idx: unknown, splitMods: unknown, splitStates: unknown, seenRefs: unknown, stbl: unknown, acc: unknown): unknown {
+export function xarCppEmitSplitModFwds(forms: unknown, idx: unknown, splitMods: unknown, splitStates: unknown, wantRefs: unknown, stbl: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     return bytesConcat(reverse(acc));
   } else {
@@ -2849,22 +2918,21 @@ export function xarCppEmitSplitModFwds(forms: unknown, idx: unknown, splitMods: 
       const body = al_at(st, 1n);
       const menv1 = al_at(st, 2n);
       const mlastVal = al_at(st, 3n);
-      const want = xarCppAddMemberRefs(mapKeys(seenRefs), new Map());
-      const protos = xarCppCollectModNeededProtos(body, 0n, mlastVal, want, menv1, stbl, null);
+      const protos = xarCppCollectModNeededProtos(body, 0n, mlastVal, wantRefs, menv1, stbl, null);
       const blk = (
         (al_len(protos) === 0n)
           ? ""
           : ("namespace " + ns + " {\n" + protos + "}  // namespace " + ns + "\n\n")
       );
-      const seen2 = xarCppCollectFormRefs(f, seenRefs);
-      return xarCppEmitSplitModFwds(rem, al_wrap((idx + 1n)), splitMods, splitStates, seen2, stbl, ((al_len(blk) > 0n) ? cons(blk, acc) : acc));
+      const want2 = xarCppCollectMemberRefs(f, wantRefs);
+      return xarCppEmitSplitModFwds(rem, al_wrap((idx + 1n)), splitMods, splitStates, want2, stbl, ((al_len(blk) > 0n) ? cons(blk, acc) : acc));
     } else {
       const skip = (
         pairp(f) &&
         (symbolp(head(f)) && (al_eq(head(f), sym("export")) || al_eq(head(f), sym("import"))))
       );
-      const seen2 = (al_truthy(skip) ? seenRefs : xarCppCollectFormRefs(f, seenRefs));
-      return xarCppEmitSplitModFwds(rem, al_wrap((idx + 1n)), splitMods, splitStates, seen2, stbl, acc);
+      const want2 = (al_truthy(skip) ? wantRefs : xarCppCollectMemberRefs(f, wantRefs));
+      return xarCppEmitSplitModFwds(rem, al_wrap((idx + 1n)), splitMods, splitStates, want2, stbl, acc);
     }
   }
 }
@@ -2980,7 +3048,7 @@ export function xarCppRenderScope(forms: unknown, env: unknown, stbl: unknown, a
   const [p1, p2, splitMods] = xarCppPartitionScope(forms, 0n, rawVals, null, null, new Map());
   const needFwd = xarCppFindFwdTypes(forms, 0n, lastTy, allTys, new Map(), env, stbl, new Map());
   const typeFwds = xarCppEmitFwdTypesLoop(forms, 0n, lastTy, needFwd, env, stbl, null);
-  const [env1, p1Str, splitStates] = xarCppRenderPass1(p1, lastTy, allTys, needFwd, new Map(), splitMods, new Map(), stbl, annotate, env, docmap, docPfx, null);
+  const [env1, p1Str, splitStates] = xarCppRenderPass1(p1, lastTy, needFwd, allTys, splitMods, new Map(), stbl, annotate, env, docmap, docPfx, null);
   const t15Specs = xarT15CppCollectImplDecls(forms, env1, stbl, null);
   const [fnFwds0, fwdSet] = xarCppCollectFwdDeclsLoop(forms, 0n, lastVal, rawVals, new Map(), env1, stbl, null, new Map());
   const fnFwds = (

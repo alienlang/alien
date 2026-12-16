@@ -1,5 +1,6 @@
-# [Alien pure view (python) | 113 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
 from __future__ import annotations
+from collections.abc import Sequence
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -34,46 +35,101 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Construct an empty 8-slot HAMT-backed e-graph state vector.
+# Construct an empty 9-slot e-graph state vector backed by dense 32-way persistent vectors.
 def xao_eg_empty():
-    return [0, {}, {}, {}, {}, None, {}, {}]
+    return [0, pvec_empty(), pvec_empty(), {}, pvec_empty(), None, pvec_empty(), {}, pvec_empty()]
 
 # Return the next fresh e-node ID counter from an e-graph.
 def xao_eg_next(eg: list[Any]) -> int:
     return al_at(eg, 0)
 
-# Return the union-find parent HAMT from an e-graph.
-def xao_eg_uf(eg: list[Any]) -> XaoIntMap:
+# Return the union-find parent persistent vector from an e-graph.
+def xao_eg_uf(eg: list[Any]) -> list[int]:
     return al_at(eg, 1)
 
-# Return the node-ID to node-data HAMT from an e-graph.
-def xao_eg_raw(eg: list[Any]) -> XaoRawTable:
+# Return the internal node-ID to node-data persistent vector from an e-graph.
+# local
+def xao_eg_raw_pv(eg: list[Any]) -> list[list[Any]]:
     return al_at(eg, 2)
 
 # Return the canonical e-node hash-consing HAMT from an e-graph.
 def xao_eg_hcons(eg: list[Any]) -> XaoHconsMap:
     return al_at(eg, 3)
 
-# Return the root class-ID to member node-ID list HAMT from an e-graph.
-def xao_eg_classes(eg: list[Any]) -> XaoClassMap:
+# Return the internal root class-ID to member node-ID list persistent vector from an e-graph.
+# local
+def xao_eg_cls_pv(eg: list[Any]) -> list[XaoIntList]:
     return al_at(eg, 4)
 
 # Return the accumulated proof-edge list recording every union and congruence merge.
 def xao_eg_pedges(eg: list[Any]) -> list[list[Any]]:
     return al_at(eg, 5)
 
-# Return the HAMT of node IDs marked reduced by directional rewrites (for extraction tie-breaking).
-def xao_eg_reduced(eg: list[Any]) -> XaoIntSet:
+# Return the internal reduced-flag persistent vector from an e-graph.
+# local
+def xao_eg_red_pv(eg: list[Any]) -> list[bool]:
     return al_at(eg, 6)
 
 # Return the operator-indexed HAMT mapping op symbols to canonical node IDs for fast e-matching.
 def xao_eg_opnids(eg: list[Any]) -> XaoOpnidsMap:
     return al_at(eg, 7)
+
+# Return the internal union-find rank persistent vector from an e-graph.
+# local
+def xao_eg_rank_pv(eg: list[Any]) -> list[int]:
+    return al_at(eg, 8)
+
+# Materialize a HAMT raw node table from `raw-pv` on demand for external callers.
+# local
+# !unique: acc: (!map i64 vec)
+def xao_pv_to_raw_map(pv: list[list[Any]], i: int, n: int, acc: dict[int, list[Any]]) -> XaoRawTable:
+    if (i >= n):
+        return acc
+    else:
+        return xao_pv_to_raw_map(pv, al_wrap((i + 1)), n, map_put(acc, i, pvec_ref(pv, i)))
+
+# Materialize a HAMT class-membership table from `cls-pv` on demand for external callers.
+# local
+def xao_pv_to_cls_map(pv: list[XaoIntList], i: int, n: int, acc: XaoUniqClassMap) -> XaoClassMap:
+    if (i >= n):
+        return acc
+    else:
+        xs = pvec_ref(pv, i)
+        return xao_pv_to_cls_map(pv, al_wrap((i + 1)), n, (acc if (xs is None) else map_put(acc, i, xs)))
+
+# Materialize a HAMT reduced-node set from `red-pv` on demand for external callers.
+# local
+def xao_pv_to_red_map(pv: list[bool], i: int, n: int, acc: XaoUniqIntSet) -> XaoIntSet:
+    if (i >= n):
+        return acc
+    else:
+        return xao_pv_to_red_map(pv, al_wrap((i + 1)), n, (map_put(acc, i, True) if al_truthy(pvec_ref(pv, i)) else acc))
+
+# Return the node-ID to node-data HAMT from an e-graph (materialized on demand from dense `raw-pv`).
+def xao_eg_raw(eg: list[Any]) -> XaoRawTable:
+    pv = al_at(eg, 2)
+    return xao_pv_to_raw_map(pv, 0, pvec_len(pv), {})
+
+# Return the root class-ID to member node-ID list HAMT from an e-graph (materialized on demand from dense `cls-pv`).
+def xao_eg_classes(eg: list[Any]) -> XaoClassMap:
+    pv = al_at(eg, 4)
+    return xao_pv_to_cls_map(pv, 0, pvec_len(pv), {})
+
+# Return the HAMT of node IDs marked reduced by directional rewrites (materialized on demand from dense `red-pv`).
+def xao_eg_reduced(eg: list[Any]) -> XaoIntSet:
+    pv = al_at(eg, 6)
+    return xao_pv_to_red_map(pv, 0, pvec_len(pv), {})
 
 # Return the (leaf ...) or (app op args) e-node shape from a node-data record.
 def xao_nd_enode(nd: list[Any]):
@@ -91,13 +147,90 @@ def xao_nd_size(nd: list[Any]) -> int:
 def xao_nd_pure(nd: list[Any]):
     return al_at(nd, 3)
 
-# Follow union-find parent links in the HAMT to find an e-class's canonical root ID.
-def xao_find(cid: int, uf: XaoIntMap) -> int:
+# Follow union-find parent links in persistent vector `par` of length `n` to find the canonical root of `cid`.
+# local
+def xao_uf_find_pv(cid: int, par: list[int], n: int) -> int:
+    if ((cid < 0) or (cid >= n)):
+        return cid
+    else:
+        p = pvec_ref(par, cid)
+        if al_num_eq(p, cid):
+            return cid
+        else:
+            return xao_uf_find_pv(p, par, n)
+
+# Follow union-find parent links in borrowed flat `&i64-vec` `par` of length `n` to find the canonical root of `cid`.
+# local
+def xao_uf_find_i64v(cid: int, par: Sequence[int], n: int) -> int:
+    if ((cid < 0) or (cid >= n)):
+        return cid
+    else:
+        p = al_vec_ref(par, cid)
+        if al_num_eq(p, cid):
+            return cid
+        else:
+            return xao_uf_find_i64v(p, par, n)
+
+# Follow union-find parent links in a legacy HAMT parent map (used by unit-test fallbacks).
+# local
+def xao_uf_find_map(cid: int, uf: XaoIntMap) -> int:
     par = uf.get(cid)
     if (par is None):
         return cid
     else:
-        return xao_find(par, uf)
+        return xao_uf_find_map(par, uf)
+
+# Follow union-find parent links in `uf` (`pvec`, `i64-vec`, or legacy HAMT) to find an e-class's canonical root ID.
+def xao_find(cid: int, uf) -> int:
+    if al_truthy(pvecp(uf)):
+        return xao_uf_find_pv(cid, uf, pvec_len(uf))
+    elif isinstance(uf, list):
+        return xao_uf_find_i64v(cid, uf, al_len(uf))
+    else:
+        return xao_uf_find_map(cid, uf)
+
+# Extend persistent parent vector `par` with self-parent roots so index `need` is valid.
+# local
+def xao_uf_ensure_par(par: list[int], need: int) -> list[int]:
+    n = pvec_len(par)
+    if (need < n):
+        return par
+    else:
+        return xao_uf_ensure_par(pvec_push(par, n), need)
+
+# Extend persistent rank vector `rk` with zero ranks so index `need` is valid.
+# local
+def xao_uf_ensure_rank(rk: list[int], need: int) -> list[int]:
+    n = pvec_len(rk)
+    if (need < n):
+        return rk
+    else:
+        return xao_uf_ensure_rank(pvec_push(rk, 0), need)
+
+# Path-compress every node along `x -> ... -> root` directly to `root` in persistent vector `par`.
+# local
+def xao_uf_compress_pv(x: int, root: int, par: list[int]) -> list[int]:
+    if al_num_eq(x, root):
+        return par
+    else:
+        p = pvec_ref(par, x)
+        if al_num_eq(p, root):
+            return par
+        else:
+            return xao_uf_compress_pv(p, root, pvec_set(par, x, root))
+
+# Path-compress every node along `x -> ... -> root` directly to `root` in place on `!i64-vec` `par`.
+# local
+# !unique: par: !i64-vec, -> !i64-vec
+def xao_uf_compress_i64v(x: int, root: int, par: list[int]) -> list[int]:
+    if al_num_eq(x, root):
+        return par
+    else:
+        p = al_vec_ref(par, x)
+        if al_num_eq(p, root):
+            return par
+        else:
+            return xao_uf_compress_i64v(p, root, i64_vec_set(par, x, root))
 
 # Inline fast-path exact list-length check for arities 0..3 (falling back to `xao-list-len-eq`) used heavily during e-matching.
 def xao_list_len_eq_fast(xs, n: int) -> bool:
@@ -115,25 +248,30 @@ def xao_list_len_eq_fast(xs, n: int) -> bool:
     else:
         return xao_list_len_eq(xs, n)
 
-# Return true when every e-class ID in `args` is already a union-find root, letting e-node canonicalization skip list allocation.
-def xao_canon_args_same_p(args: XaoIntList, uf: XaoIntMap) -> bool:
+# Return true when every e-class ID in `args` is already a union-find root in `par`.
+# local
+def xao_canon_args_same_pv_p(args: XaoIntList, par: list[int], n: int) -> bool:
     if (args is None):
         return True
-    elif (not (head(args) in uf)):
-        return xao_canon_args_same_p(tail(args), uf)
     else:
-        return None
+        a = head(args)
+        if ((a >= n) or al_num_eq(pvec_ref(par, a), a)):
+            return xao_canon_args_same_pv_p(tail(args), par, n)
+        else:
+            return None
 
-# Canonicalize a list of child e-node IDs via union-find lookup.
-def xao_canon_args_loop(args: XaoIntList, uf: XaoIntMap, acc: XaoIntList) -> XaoIntList:
+# Canonicalize a list of child e-node IDs via persistent union-find lookup.
+# local
+def xao_canon_args_pv_loop(args: XaoIntList, par: list[int], n: int, acc: XaoIntList) -> XaoIntList:
     if (args is None):
         return reverse(acc)
     else:
-        return xao_canon_args_loop(tail(args), uf, cons(xao_find(head(args), uf), acc))
+        return xao_canon_args_pv_loop(tail(args), par, n, cons(xao_uf_find_pv(head(args), par, n), acc))
 
-# Canonicalize common unary and binary nodes in one root pass; retain the original key if nothing changes.
-def xao_canon_enode(enode, uf: XaoIntMap):
-    if (al_eq(head(enode), sym("leaf")) or al_num_eq(al_len(uf), 0)):
+# Canonicalize common unary and binary nodes in one root pass over persistent `uf`; retain original key if unchanged.
+def xao_canon_enode(enode, uf: list[int]):
+    n = pvec_len(uf)
+    if (al_eq(head(enode), sym("leaf")) or al_num_eq(n, 0)):
         return enode
     else:
         args = head(tail(tail(enode)))
@@ -141,7 +279,7 @@ def xao_canon_enode(enode, uf: XaoIntMap):
             return enode
         elif (tail(args) is None):
             a = head(args)
-            r = xao_find(a, uf)
+            r = xao_uf_find_pv(a, uf, n)
             if al_num_eq(a, r):
                 return enode
             else:
@@ -149,31 +287,81 @@ def xao_canon_enode(enode, uf: XaoIntMap):
         elif (tail(tail(args)) is None):
             a = head(args)
             b = head(tail(args))
-            ra = xao_find(a, uf)
-            rb = xao_find(b, uf)
+            ra = xao_uf_find_pv(a, uf, n)
+            rb = xao_uf_find_pv(b, uf, n)
             if (al_num_eq(a, ra) and al_num_eq(b, rb)):
                 return enode
             else:
                 return [sym("app"), head(tail(enode)), [ra, rb]]
-        elif al_truthy(xao_canon_args_same_p(args, uf)):
+        elif al_truthy(xao_canon_args_same_pv_p(args, uf, n)):
             return enode
         else:
-            return [sym("app"), head(tail(enode)), xao_canon_args_loop(args, uf, None)]
+            return [sym("app"), head(tail(enode)), xao_canon_args_pv_loop(args, uf, n, None)]
 
-# Reconstruct argument expressions, total AST size, and combined purity from child node IDs.
-def xao_build_expr_args(cids: XaoIntList, rawtbl: XaoRawTable, acc_exprs: list[Any], acc_sz: int, all_pure) -> tuple[list[Any], int, Any]:
+# Return true when every e-class ID in `args` is already a root in borrowed flat `&i64-vec` `par`.
+# local
+def xao_canon_args_same_i64v_p(args: XaoIntList, par: Sequence[int], n: int) -> bool:
+    if (args is None):
+        return True
+    else:
+        a = head(args)
+        if ((a >= n) or al_num_eq(al_vec_ref(par, a), a)):
+            return xao_canon_args_same_i64v_p(tail(args), par, n)
+        else:
+            return None
+
+# Canonicalize a list of child e-node IDs via flat `&i64-vec` union-find lookup.
+# local
+def xao_canon_args_i64v_loop(args: XaoIntList, par: Sequence[int], n: int, acc: XaoIntList) -> XaoIntList:
+    if (args is None):
+        return reverse(acc)
+    else:
+        return xao_canon_args_i64v_loop(tail(args), par, n, cons(xao_uf_find_i64v(head(args), par, n), acc))
+
+# Canonicalize an e-node against flat `&i64-vec` union-find `par` during congruence-closure rebuild.
+# local
+def xao_canon_enode_i64v(enode, par: Sequence[int], n: int):
+    if (al_eq(head(enode), sym("leaf")) or al_num_eq(n, 0)):
+        return enode
+    else:
+        args = head(tail(tail(enode)))
+        if (args is None):
+            return enode
+        elif (tail(args) is None):
+            a = head(args)
+            r = xao_uf_find_i64v(a, par, n)
+            if al_num_eq(a, r):
+                return enode
+            else:
+                return [sym("app"), head(tail(enode)), [r]]
+        elif (tail(tail(args)) is None):
+            a = head(args)
+            b = head(tail(args))
+            ra = xao_uf_find_i64v(a, par, n)
+            rb = xao_uf_find_i64v(b, par, n)
+            if (al_num_eq(a, ra) and al_num_eq(b, rb)):
+                return enode
+            else:
+                return [sym("app"), head(tail(enode)), [ra, rb]]
+        elif al_truthy(xao_canon_args_same_i64v_p(args, par, n)):
+            return enode
+        else:
+            return [sym("app"), head(tail(enode)), xao_canon_args_i64v_loop(args, par, n, None)]
+
+# Reconstruct argument expressions, total AST size, and combined purity from child node IDs in `raw-pv`.
+def xao_build_expr_args(cids: XaoIntList, raw_pv: list[list[Any]], acc_exprs: list[Any], acc_sz: int, all_pure) -> tuple[list[Any], int, Any]:
     if (cids is None):
         return (reverse(acc_exprs), acc_sz, all_pure)
     else:
-        nd = rawtbl.get(head(cids))
+        nd = pvec_ref(raw_pv, head(cids))
         nsz = xao_nd_size(nd)
         np = xao_nd_pure(nd)
         next_sz = (-1 if ((acc_sz < 0) or (nsz < 0)) else al_wrap((acc_sz + nsz)))
         next_p = (None if ((all_pure is None) or (np is None)) else (sym("lazy") if (al_eq(all_pure, sym("lazy")) or al_eq(np, sym("lazy"))) else True))
-        return xao_build_expr_args(tail(cids), rawtbl, cons(xao_nd_expr(nd), acc_exprs), next_sz, next_p)
+        return xao_build_expr_args(tail(cids), raw_pv, cons(xao_nd_expr(nd), acc_exprs), next_sz, next_p)
 
 # Build a node-data vector (enode, concrete expr, AST size, purity) for a newly interned e-node.
-def xao_enode_to_ndata(enode, rawtbl: XaoRawTable, impure_fns, shadow: XaoShadowSet) -> list[Any]:
+def xao_enode_to_ndata(enode, raw_pv: list[list[Any]], impure_fns, shadow: XaoShadowSet) -> list[Any]:
     if al_eq(head(enode), sym("leaf")):
         v = tail(enode)
         if (not pairp(v)):
@@ -183,7 +371,7 @@ def xao_enode_to_ndata(enode, rawtbl: XaoRawTable, impure_fns, shadow: XaoShadow
     else:
         op = nth(1, enode)
         cids = nth(2, enode)
-        aexprs, asz, apure = xao_build_expr_args(cids, rawtbl, None, 1, True)
+        aexprs, asz, apure = xao_build_expr_args(cids, raw_pv, None, 1, True)
         expr = cons(op, aexprs)
         op_pure = (
             (
@@ -224,17 +412,23 @@ def xao_add_opnid_lin(op: str, nid: int, op_nids: XaoUniqOpnidsMap) -> XaoUniqOp
 
 # Allocate a new e-node ID and singleton e-class when hash-consing finds no canonical match.
 def xao_intern_fresh(enode, cn, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
-    nid = xao_eg_next(eg)
-    nd = xao_enode_to_ndata(enode, xao_eg_raw(eg), impure_fns, shadow)
-    nraw = map_put(xao_eg_raw(eg), nid, nd)
-    nhc = map_put(xao_eg_hcons(eg), cn, nid)
-    ncls = map_put(xao_eg_classes(eg), nid, [nid])
+    nid = al_at(eg, 0)
+    par0 = al_at(eg, 1)
+    rk0 = al_at(eg, 8)
+    npar = (pvec_push(par0, nid) if al_num_eq(pvec_len(par0), nid) else par0)
+    nrk = (pvec_push(rk0, 0) if al_num_eq(pvec_len(rk0), nid) else rk0)
+    raw0 = al_at(eg, 2)
+    nd = xao_enode_to_ndata(enode, raw0, impure_fns, shadow)
+    nraw = pvec_push(raw0, nd)
+    nhc = map_put(al_at(eg, 3), cn, nid)
+    ncls = pvec_push(al_at(eg, 4), [nid])
+    nred = pvec_push(al_at(eg, 6), None)
     nop = (
-        xao_add_opnid(nth(1, enode), nid, xao_eg_opnids(eg))
+        xao_add_opnid(nth(1, enode), nid, al_at(eg, 7))
         if al_eq(head(enode), sym("app"))
-        else xao_eg_opnids(eg)
+        else al_at(eg, 7)
     )
-    neg = [al_wrap((nid + 1)), xao_eg_uf(eg), nraw, nhc, ncls, xao_eg_pedges(eg), xao_eg_reduced(eg), nop]
+    neg = [al_wrap((nid + 1)), npar, nraw, nhc, ncls, al_at(eg, 5), nred, nop, nrk]
     return (nid, neg)
 
 # Reuse an existing hash-consed node ID, or link a congruent concrete term with a 'cong proof edge.
@@ -242,38 +436,42 @@ def xao_intern_existing(enode, oldnid: int, eg: list[Any], impure_fns, shadow: X
     if al_eq(head(enode), sym("leaf")):
         return (oldnid, eg)
     else:
-        rawtbl = xao_eg_raw(eg)
-        oldnd = rawtbl.get(oldnid)
+        raw_pv = al_at(eg, 2)
+        oldnd = pvec_ref(raw_pv, oldnid)
         if al_equal(xao_nd_enode(oldnd), enode):
             return (oldnid, eg)
         else:
-            nd = xao_enode_to_ndata(enode, rawtbl, impure_fns, shadow)
+            nd = xao_enode_to_ndata(enode, raw_pv, impure_fns, shadow)
             if al_equal(xao_nd_expr(oldnd), xao_nd_expr(nd)):
                 return (oldnid, eg)
             else:
-                nid = xao_eg_next(eg)
-                uf = xao_eg_uf(eg)
-                root = xao_find(oldnid, uf)
-                nuf = map_put(uf, nid, root)
-                nraw = map_put(rawtbl, nid, nd)
+                nid = al_at(eg, 0)
+                par0 = al_at(eg, 1)
+                rk0 = al_at(eg, 8)
+                root = xao_uf_find_pv(oldnid, par0, pvec_len(par0))
+                npar = (
+                    pvec_push(par0, root)
+                    if al_num_eq(pvec_len(par0), nid)
+                    else pvec_set(xao_uf_ensure_par(par0, nid), nid, root)
+                )
+                rk1 = (pvec_push(rk0, 0) if al_num_eq(pvec_len(rk0), nid) else xao_uf_ensure_rank(rk0, nid))
+                nrk = (pvec_set(rk1, root, 1) if al_num_eq(pvec_ref(rk1, root), 0) else rk1)
+                nraw = pvec_push(raw_pv, nd)
+                ncls = pvec_push(al_at(eg, 4), None)
+                nred = pvec_push(al_at(eg, 6), None)
                 edge = [nid, oldnid, sym("cong"), None, None]
-                npf = cons(edge, xao_eg_pedges(eg))
-                neg = [
-                    al_wrap((nid + 1)),
-                    nuf,
-                    nraw,
-                    xao_eg_hcons(eg),
-                    xao_eg_classes(eg),
-                    npf,
-                    xao_eg_reduced(eg),
-                    xao_eg_opnids(eg)
-                ]
+                npf = cons(edge, al_at(eg, 5))
+                neg = [al_wrap((nid + 1)), npar, nraw, al_at(eg, 3), ncls, npf, nred, al_at(eg, 7), nrk]
                 return (nid, neg)
 
 # Hash-cons an e-node into the e-graph, recording a congruence proof edge when shapes differ.
 def xao_intern_raw(enode, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[int, list[Any]]:
-    cn = xao_canon_enode(enode, xao_eg_uf(eg))
-    hit = al_map_get_or(xao_eg_hcons(eg), cn, -1)
+    cn = (
+        enode
+        if (al_eq(head(enode), sym("leaf")) or (al_at(eg, 5) is None))
+        else xao_canon_enode(enode, al_at(eg, 1))
+    )
+    hit = al_map_get_or(al_at(eg, 3), cn, -1)
     if (hit >= 0):
         return xao_intern_existing(enode, hit, eg, impure_fns, shadow)
     else:
@@ -383,114 +581,218 @@ def xao_add_expr_work(ret_p: bool, val, stk: list[list[Any]], eg: list[Any], imp
 def xao_add_expr(expr, eg, impure_fns, shadow):
     return xao_add_expr_work(None, expr, None, eg, impure_fns, shadow)
 
-# Link distinct, already resolved roots without repeating union-find lookups. Keep the lowest root ID.
+# Link distinct, already resolved roots using lowest-ID root (breaking rank ties by lowest root ID).
 def xao_union_roots(r1: int, r2: int, edge, eg: list[Any]) -> list[Any]:
-    uf = xao_eg_uf(eg)
-    nuf = (map_put(uf, r2, r1) if (r1 < r2) else map_put(uf, r1, r2))
-    npf = cons(edge, xao_eg_pedges(eg))
-    return [
-        xao_eg_next(eg),
-        nuf,
-        xao_eg_raw(eg),
-        xao_eg_hcons(eg),
-        xao_eg_classes(eg),
-        npf,
-        xao_eg_reduced(eg),
-        xao_eg_opnids(eg)
-    ]
-
-# Merge congruent nodes unless an earlier merge in the same batch already linked their roots.
-def xao_union(u: int, v: int, edge, eg: list[Any]) -> list[Any]:
-    uf = xao_eg_uf(eg)
-    r1 = xao_find(u, uf)
-    r2 = xao_find(v, uf)
     if al_num_eq(r1, r2):
         return eg
     else:
-        return xao_union_roots(r1, r2, edge, eg)
+        mx = (r1 if (r1 > r2) else r2)
+        par = xao_uf_ensure_par(al_at(eg, 1), mx)
+        rk = xao_uf_ensure_rank(al_at(eg, 8), mx)
+        k1 = pvec_ref(rk, r1)
+        k2 = pvec_ref(rk, r2)
+        nr = (r1 if (r1 < r2) else r2)
+        ch = (r2 if al_num_eq(nr, r1) else r1)
+        npar = pvec_set(par, ch, nr)
+        nrk = (pvec_set(rk, nr, al_wrap((k1 + 1))) if al_num_eq(k1, k2) else rk)
+        return [
+            al_at(eg, 0),
+            npar,
+            al_at(eg, 2),
+            al_at(eg, 3),
+            al_at(eg, 4),
+            cons(edge, al_at(eg, 5)),
+            al_at(eg, 6),
+            al_at(eg, 7),
+            nrk
+        ]
 
-# Congruence closure rebuild (HAMT-accelerated, 100% tail-recursive)
-# Compress all union-find parent pointers directly to their canonical roots after congruence closure.
-def xao_flatten_uf_loop(keys: XaoIntList, uf: XaoIntMap, acc: XaoUniqIntMap) -> XaoUniqIntMap:
-    if (keys is None):
+# Merge congruent nodes with path compression unless already in the same class.
+def xao_union(u: int, v: int, edge, eg: list[Any]) -> list[Any]:
+    par0 = al_at(eg, 1)
+    n = pvec_len(par0)
+    r1 = xao_uf_find_pv(u, par0, n)
+    r2 = xao_uf_find_pv(v, par0, n)
+    if al_num_eq(r1, r2):
+        return eg
+    else:
+        m1 = (u if (u > v) else v)
+        m2 = (r1 if (r1 > r2) else r2)
+        mx = (m1 if (m1 > m2) else m2)
+        par = xao_uf_ensure_par(par0, mx)
+        rk = xao_uf_ensure_rank(al_at(eg, 8), mx)
+        k1 = pvec_ref(rk, r1)
+        k2 = pvec_ref(rk, r2)
+        nr = (r1 if (r1 < r2) else r2)
+        ch = (r2 if al_num_eq(nr, r1) else r1)
+        par1 = pvec_set(par, ch, nr)
+        par2 = xao_uf_compress_pv(u, nr, par1)
+        par3 = xao_uf_compress_pv(v, nr, par2)
+        nrk = (pvec_set(rk, nr, al_wrap((k1 + 1))) if al_num_eq(k1, k2) else rk)
+        return [
+            al_at(eg, 0),
+            par3,
+            al_at(eg, 2),
+            al_at(eg, 3),
+            al_at(eg, 4),
+            cons(edge, al_at(eg, 5)),
+            al_at(eg, 6),
+            al_at(eg, 7),
+            nrk
+        ]
+
+# Copy persistent `i64` vector `pv` into a mutable flat `!i64-vec` of length `n`.
+# local
+# !unique: dst: !i64-vec, -> !i64-vec
+def xao_pv_to_i64v(pv: list[int], i: int, n: int, dst: list[int]) -> list[int]:
+    if (i >= n):
+        return dst
+    else:
+        return xao_pv_to_i64v(pv, al_wrap((i + 1)), n, i64_vec_set(dst, i, pvec_ref(pv, i)))
+
+# Copy borrowed flat `&i64-vec` `src` of length `n` into a persistent `(pvec i64)`.
+# local
+def xao_i64v_to_pv(src: Sequence[int], i: int, n: int, acc: list[int]) -> list[int]:
+    if (i >= n):
         return acc
     else:
-        k = head(keys)
-        r = xao_find(k, uf)
-        if al_num_eq(k, r):
-            return xao_flatten_uf_loop(tail(keys), uf, acc)
-        else:
-            return xao_flatten_uf_loop(tail(keys), uf, map_put(acc, k, r))
+        return xao_i64v_to_pv(src, al_wrap((i + 1)), n, pvec_push(acc, al_vec_ref(src, i)))
 
-# Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes.
-def xao_maybe_queue_merge(kept: int, dup: int, uf: XaoIntMap, merges: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    r1 = xao_find(kept, uf)
-    r2 = xao_find(dup, uf)
+# Copy persistent `vec` table `pv` into a flat `!vec` of length `n`.
+# local
+# !unique: dst: !vec
+def xao_pv_to_vec(pv: list[Any], i: int, n: int, dst: list[Any]) -> list[Any]:
+    if (i >= n):
+        return dst
+    else:
+        return xao_pv_to_vec(pv, al_wrap((i + 1)), n, vec_set(dst, i, pvec_ref(pv, i)))
+
+# Copy borrowed flat `&vec` `src` of length `n` into a persistent `pvec`.
+# local
+def xao_vec_to_pv(src: Sequence[Any], i: int, n: int, acc: list[Any]) -> list[Any]:
+    if (i >= n):
+        return acc
+    else:
+        return xao_vec_to_pv(src, al_wrap((i + 1)), n, pvec_push(acc, al_at(src, i)))
+
+# Copy persistent `bool` vector `pv` into a flat `u8-vec` bitmap (`1` for true, `0` for nil).
+# local
+# !unique: dst: !u8-vec
+def xao_pv_to_u8v(pv: list[bool], i: int, n: int, dst: list[int]) -> list[int]:
+    if (i >= n):
+        return dst
+    else:
+        return xao_pv_to_u8v(pv, al_wrap((i + 1)), n, (u8_vec_set(dst, i, 1) if al_truthy(pvec_ref(pv, i)) else dst))
+
+# Compress all union-find parent pointers directly to canonical roots in place on `!i64-vec`.
+# local
+# !unique: par: !i64-vec, -> !i64-vec
+def xao_flatten_uf_i64v(i: int, n: int, par: list[int]) -> list[int]:
+    if (i >= n):
+        return par
+    else:
+        r = xao_uf_find_i64v(i, par, n)
+        return xao_flatten_uf_i64v(al_wrap((i + 1)), n, (par if al_num_eq(al_vec_ref(par, i), r) else i64_vec_set(par, i, r)))
+
+# Reset union-find ranks after full flattening (`1` for roots, `0` for non-roots) in place on `!i64-vec`.
+# local
+# !unique: rk: !i64-vec, -> !i64-vec
+def xao_reset_rank_i64v(i: int, n: int, par: Sequence[int], rk: list[int]) -> list[int]:
+    if (i >= n):
+        return rk
+    else:
+        return xao_reset_rank_i64v(al_wrap((i + 1)), n, par, i64_vec_set(rk, i, (1 if al_num_eq(al_vec_ref(par, i), i) else 0)))
+
+# Enqueue a congruence merge pair when two colliding canonical e-nodes belong to different classes in `par`.
+# local
+def xao_maybe_queue_merge_i64v(kept: int, dup: int, par: Sequence[int], n: int, merges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    r1 = xao_uf_find_i64v(kept, par, n)
+    r2 = xao_uf_find_i64v(dup, par, n)
     if al_num_eq(r1, r2):
         return merges
     else:
         return cons(cons(kept, dup), merges)
 
-# Re-canonicalize old keys, propagating reduced flags and collecting collisions in the same order.
-# Resolving a previously resolved child is equivalent because unions only link roots.
-def xao_rebuild_scan_loop(keys: list[Any], oldhc: XaoHconsMap, uf: XaoIntMap, newhc: XaoUniqHconsMap, merges: list[tuple[int, int]], red: XaoIntSet) -> tuple[XaoHconsMap, list[tuple[int, int]], XaoIntSet]:
+# Re-canonicalize old hash-cons keys against flat `&i64-vec` `par`, propagating reduced flags and collecting collisions.
+# local
+def xao_rebuild_scan_flat(keys: list[Any], oldhc: XaoHconsMap, par: Sequence[int], n: int, newhc: XaoUniqHconsMap, merges: list[tuple[int, int]], red: list[bool]) -> tuple[XaoHconsMap, list[tuple[int, int]], list[bool]]:
     if (keys is None):
         return (newhc, merges, red)
     else:
         k = head(keys)
         nid = oldhc.get(k)
-        cn = xao_canon_enode(k, uf)
+        cn = xao_canon_enode_i64v(k, par, n)
         hit = newhc.get(cn)
         if (hit is None):
-            return xao_rebuild_scan_loop(tail(keys), oldhc, uf, map_put(newhc, cn, nid), merges, red)
+            return xao_rebuild_scan_flat(tail(keys), oldhc, par, n, map_put(newhc, cn, nid), merges, red)
         elif (nid < hit):
             newhc2: XaoUniqHconsMap = map_put(newhc, cn, nid)
-            nred = (map_put(red, nid, True) if (hit in red) else red)
-            nmerges = xao_maybe_queue_merge(nid, hit, uf, merges)
-            return xao_rebuild_scan_loop(tail(keys), oldhc, uf, newhc2, nmerges, nred)
+            nred = (pvec_set(red, nid, True) if al_truthy(al_vec_get_or(red, hit, None)) else red)
+            nmerges = xao_maybe_queue_merge_i64v(nid, hit, par, n, merges)
+            return xao_rebuild_scan_flat(tail(keys), oldhc, par, n, newhc2, nmerges, nred)
         else:
-            nred = (map_put(red, hit, True) if (nid in red) else red)
-            nmerges = xao_maybe_queue_merge(hit, nid, uf, merges)
-            return xao_rebuild_scan_loop(tail(keys), oldhc, uf, newhc, nmerges, nred)
+            nred = (pvec_set(red, hit, True) if al_truthy(al_vec_get_or(red, nid, None)) else red)
+            nmerges = xao_maybe_queue_merge_i64v(hit, nid, par, n, merges)
+            return xao_rebuild_scan_flat(tail(keys), oldhc, par, n, newhc, nmerges, nred)
 
-# Union every colliding node pair discovered during rebuild with an explicit 'cong proof edge.
-def xao_apply_cong_merges(merges: list[tuple[int, int]], eg: list[Any]) -> list[Any]:
-    if (merges is None):
-        return eg
-    else:
-        mp = head(merges)
-        u = head(mp)
-        v = tail(mp)
-        edge = [u, v, sym("cong"), None, None]
-        eg1 = xao_union(u, v, edge, eg)
-        return xao_apply_cong_merges(tail(merges), eg1)
-
-# Rebuild class and operator buckets directly from canonical keys, keeping their member order.
-def xao_build_classes_loop(keys: list[Any], hc: XaoHconsMap, uf: XaoIntMap, cls: XaoUniqClassMap, opnids: XaoUniqOpnidsMap) -> tuple[XaoClassMap, XaoOpnidsMap]:
+# Rebuild dense class buckets in place on `!vec` and operator buckets in `!map` from canonical keys.
+# local
+# !unique: cls_v: !vec
+def xao_build_classes_flat(keys: list[Any], hc: XaoHconsMap, par: Sequence[int], cls_v: list[Any], opnids: XaoUniqOpnidsMap, n: int) -> tuple[list[XaoIntList], XaoOpnidsMap]:
     if (keys is None):
-        return (cls, opnids)
+        return (xao_vec_to_pv(cls_v, 0, n, pvec_empty()), opnids)
     else:
         k = head(keys)
         nid = hc.get(k)
-        cid = xao_find(nid, uf)
-        old_c = cls.get(cid)
-        ncls: XaoUniqClassMap = map_put(cls, cid, cons(nid, old_c))
+        cid = al_vec_ref(par, nid)
+        old_c = al_at(cls_v, cid)
+        ncls: list[Any] = vec_set(cls_v, cid, cons(nid, old_c))  # !unique
         nop: XaoUniqOpnidsMap = (xao_add_opnid_lin(head(tail(k)), nid, opnids) if al_eq(head(k), sym("app")) else opnids)
-        return xao_build_classes_loop(tail(keys), hc, uf, ncls, nop)
+        return xao_build_classes_flat(tail(keys), hc, par, ncls, nop, n)
+
+# Run the full congruence-closure rebuild fixed point in place on flat `!i64-vec` parent and rank arrays.
+# local
+# !unique: upar: !i64-vec, urk: !i64-vec
+def xao_rebuild_iter(merges: list[tuple[int, int]], hc: XaoHconsMap, pedges: list[list[Any]], red: list[bool], upar: list[int], urk: list[int], n: int, raw: list[list[Any]], next: int) -> list[Any]:
+    if (not (merges is None)):
+        mp = head(merges)
+        u = head(mp)
+        v = tail(mp)
+        r1 = xao_uf_find_i64v(u, upar, n)
+        r2 = xao_uf_find_i64v(v, upar, n)
+        if al_num_eq(r1, r2):
+            return xao_rebuild_iter(tail(merges), hc, pedges, red, upar, urk, n, raw, next)
+        else:
+            k1 = al_vec_ref(urk, r1)
+            k2 = al_vec_ref(urk, r2)
+            nr = (r1 if (r1 < r2) else r2)
+            ch = (r2 if al_num_eq(nr, r1) else r1)
+            upar1: list[int] = i64_vec_set(upar, ch, nr)  # !unique
+            upar2: list[int] = xao_uf_compress_i64v(u, nr, upar1)  # !unique
+            upar3: list[int] = xao_uf_compress_i64v(v, nr, upar2)  # !unique
+            urk1: list[int] = (i64_vec_set(urk, nr, al_wrap((k1 + 1))) if al_num_eq(k1, k2) else urk)  # !unique
+            return xao_rebuild_iter(tail(merges), hc, cons([u, v, sym("cong"), None, None], pedges), red, upar3, urk1, n, raw, next)
+    else:
+        newhc, nmerges, nred = xao_rebuild_scan_flat(map_keys(hc), hc, upar, n, {}, None, red)
+        if (not (nmerges is None)):
+            return xao_rebuild_iter(nmerges, newhc, pedges, nred, upar, urk, n, raw, next)
+        else:
+            fpar: list[int] = xao_flatten_uf_i64v(0, n, upar)  # !unique
+            frk: list[int] = xao_reset_rank_i64v(0, n, fpar, urk)  # !unique
+            pv_par = xao_i64v_to_pv(fpar, 0, n, pvec_empty())
+            pv_rk = xao_i64v_to_pv(frk, 0, n, pvec_empty())
+            ncls, nop = xao_build_classes_flat(map_keys(newhc), newhc, fpar, ([None] * n), {}, n)
+            return [next, pv_par, raw, newhc, ncls, pedges, nred, nop, pv_rk]
 
 # Restore e-graph hash-cons and congruence invariants iteratively until no new merges occur.
 def xao_rebuild(eg: list[Any]) -> list[Any]:
-    uf = xao_eg_uf(eg)
-    hc = xao_eg_hcons(eg)
-    rawtbl = xao_eg_raw(eg)
-    newhc, merges, nred = xao_rebuild_scan_loop(map_keys(hc), hc, uf, {}, None, xao_eg_reduced(eg))
-    eg1 = [xao_eg_next(eg), uf, rawtbl, newhc, xao_eg_classes(eg), xao_eg_pedges(eg), nred, xao_eg_opnids(eg)]
-    if (not (merges is None)):
-        return xao_rebuild(xao_apply_cong_merges(merges, eg1))
-    else:
-        flatuf = xao_flatten_uf_loop(map_keys(uf), uf, {})
-        ncls, nop = xao_build_classes_loop(map_keys(newhc), newhc, flatuf, {}, {})
-        return [xao_eg_next(eg1), flatuf, rawtbl, newhc, ncls, xao_eg_pedges(eg1), nred, nop]
+    next = al_at(eg, 0)
+    par_pv = al_at(eg, 1)
+    rk_pv = al_at(eg, 8)
+    n = pvec_len(par_pv)
+    upar: list[int] = xao_pv_to_i64v(par_pv, 0, n, ([0] * n))  # !unique
+    urk: list[int] = xao_pv_to_i64v(rk_pv, 0, n, ([0] * n))  # !unique
+    return xao_rebuild_iter(None, al_at(eg, 3), al_at(eg, 5), al_at(eg, 6), upar, urk, n, al_at(eg, 2), next)
 
 # E-matching (op-indexed via HAMT op-nids!)
 # Bind or unify a pattern variable against an e-class ID during e-matching.
@@ -562,7 +864,7 @@ def xao_ematch_app_nids(op: str, pargs: list[Any], parglen: int, nids: XaoIntLis
         return acc
     else:
         nid = head(nids)
-        enode = xao_nd_enode(xao_eg_raw(eg).get(nid))
+        enode = xao_nd_enode(pvec_ref(xao_eg_raw_pv(eg), nid))
         if (al_eq(head(enode), sym("app")) and
             al_eq(nth(1, enode), op) and
             al_truthy(xao_list_len_eq_fast(nth(2, enode), parglen))):
@@ -581,7 +883,7 @@ def xao_ematch_pat(pat, cid: int, env: XaoSymIntMap, eg: list[Any]) -> list[XaoS
     elif al_eq(tag, sym("papp")):
         op = head(tail(pat))
         pargs = head(tail(tail(pat)))
-        nids = al_map_get_or(xao_eg_classes(eg), cid, None)
+        nids = al_vec_get_or(xao_eg_cls_pv(eg), cid, None)
         if (nids is None):
             return None
         else:
@@ -647,7 +949,7 @@ def xao_ematch_root_nids(nids, pargs, parglen, pat, repl, rname, dir, is_bidi, p
         return acc
     else:
         nid = head(nids)
-        enode = xao_nd_enode(xao_eg_raw(eg).get(nid))
+        enode = xao_nd_enode(pvec_ref(xao_eg_raw_pv(eg), nid))
         args = head(tail(tail(enode)))
         if al_truthy(xao_list_len_eq_fast(args, parglen)):
             cid = xao_find(nid, xao_eg_uf(eg))
@@ -925,29 +1227,29 @@ def xao_nd_size_eval(nd):
         return xao_ast_size(xao_nd_expr(nd))
 
 # Select the smallest AST-size concrete node ID in an e-class (breaking ties by lower ID).
-def xao_scan_min_nid(nids: XaoIntList, bnid: int, bsz: int, rawtbl: XaoRawTable) -> int:
+def xao_scan_min_nid(nids: XaoIntList, bnid: int, bsz: int, raw_pv: list[list[Any]]) -> int:
     if (nids is None):
         return bnid
     else:
         n = head(nids)
-        sz = xao_nd_size_eval(rawtbl.get(n))
+        sz = xao_nd_size_eval(pvec_ref(raw_pv, n))
         if ((sz < bsz) or (al_num_eq(sz, bsz) and (n < bnid))):
-            return xao_scan_min_nid(tail(nids), n, sz, rawtbl)
+            return xao_scan_min_nid(tail(nids), n, sz, raw_pv)
         else:
-            return xao_scan_min_nid(tail(nids), bnid, bsz, rawtbl)
+            return xao_scan_min_nid(tail(nids), bnid, bsz, raw_pv)
 
 # Pick the minimal-AST concrete representative node ID from an e-class for proof-safe instantiation.
 def xao_pick_min_nid(cid: int, eg: list[Any]) -> int:
     rcid = xao_find(cid, xao_eg_uf(eg))
-    nids = al_map_get_or(xao_eg_classes(eg), rcid, None)
+    nids = (None if (rcid < 0) else al_vec_get_or(xao_eg_cls_pv(eg), rcid, None))
     if (nids is None):
         return rcid
     elif (tail(nids) is None):
         return head(nids)
     else:
-        rawtbl = xao_eg_raw(eg)
+        raw_pv = xao_eg_raw_pv(eg)
         n0 = head(nids)
-        return xao_scan_min_nid(tail(nids), n0, xao_nd_size_eval(rawtbl.get(n0)), rawtbl)
+        return xao_scan_min_nid(tail(nids), n0, xao_nd_size_eval(pvec_ref(raw_pv, n0)), raw_pv)
 
 # Map every matched pattern variable from its e-class ID to a minimal concrete node ID.
 def xao_concretize_env_loop(keys: XaoSymList, env: XaoSymIntMap, eg: list[Any], acc: XaoUniqSymIntMap) -> XaoUniqSymIntMap:
@@ -960,7 +1262,7 @@ def xao_concretize_env_loop(keys: XaoSymList, env: XaoSymIntMap, eg: list[Any], 
         return xao_concretize_env_loop(tail(keys), env, eg, map_put(acc, v, nid))
 
 # Verify cached purity of all concretized pattern variables required pure by a rewrite rule under `tctx`.
-def xao_check_cenv_pure_ctx(pvars: XaoSymList, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, impure_fns, tctx) -> bool:
+def xao_check_cenv_pure_ctx(pvars: XaoSymList, cenv: XaoSymIntMap, raw_pv: list[list[Any]], shadow: XaoShadowSet, impure_fns, tctx) -> bool:
     if (pvars is None):
         return True
     else:
@@ -969,19 +1271,19 @@ def xao_check_cenv_pure_ctx(pvars: XaoSymList, cenv: XaoSymIntMap, rawtbl: XaoRa
         if (nid < 0):
             return None
         else:
-            nd = rawtbl.get(nid)
+            nd = pvec_ref(raw_pv, nid)
             p = xao_nd_pure(nd)
             if al_eq(p, True):
-                return xao_check_cenv_pure_ctx(tail(pvars), cenv, rawtbl, shadow, impure_fns, tctx)
+                return xao_check_cenv_pure_ctx(tail(pvars), cenv, raw_pv, shadow, impure_fns, tctx)
             elif ((p is None) and (tctx is None)):
                 return None
             elif al_truthy(xao_pure_expr_sh_ctx_p(xao_nd_expr(nd), shadow, impure_fns, tctx)):
-                return xao_check_cenv_pure_ctx(tail(pvars), cenv, rawtbl, shadow, impure_fns, tctx)
+                return xao_check_cenv_pure_ctx(tail(pvars), cenv, raw_pv, shadow, impure_fns, tctx)
             else:
                 return None
 
 # Verify type and totality guards on the concrete expressions chosen for a matched rewrite under `tctx`.
-def xao_check_cenv_reqs_ctx(reqs: XaoReqList, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx) -> bool:
+def xao_check_cenv_reqs_ctx(reqs: XaoReqList, cenv: XaoSymIntMap, raw_pv: list[list[Any]], shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx) -> bool:
     if (reqs is None):
         return True
     else:
@@ -992,61 +1294,61 @@ def xao_check_cenv_reqs_ctx(reqs: XaoReqList, cenv: XaoSymIntMap, rawtbl: XaoRaw
         if (nid < 0):
             return None
         else:
-            nd = rawtbl.get(nid)
+            nd = al_vec_get_or(raw_pv, nid, None)
             if (nd is None):
                 return None
             elif al_truthy(xao_expr_satisfies_req_ctx_p(xao_nd_expr(nd), kind, shadow, int_vars, tctx)):
-                return xao_check_cenv_reqs_ctx(tail(reqs), cenv, rawtbl, shadow, int_vars, tctx)
+                return xao_check_cenv_reqs_ctx(tail(reqs), cenv, raw_pv, shadow, int_vars, tctx)
             else:
                 return None
 
 # Concrete expression of every bound law variable of a concretized e-match.
-def xao_cenv_exprs(ks, cenv: XaoSymIntMap, rawtbl: XaoRawTable, acc):
+def xao_cenv_exprs(ks, cenv: XaoSymIntMap, raw_pv: list[list[Any]], acc):
     if (ks is None):
         return acc
     else:
-        nd = rawtbl.get(cenv.get(head(ks)))
-        return xao_cenv_exprs(tail(ks), cenv, rawtbl, (acc if (nd is None) else map_put(acc, head(ks), xao_nd_expr(nd))))
+        nd = al_vec_get_or(raw_pv, cenv.get(head(ks)), None)
+        return xao_cenv_exprs(tail(ks), cenv, raw_pv, (acc if (nd is None) else map_put(acc, head(ks), xao_nd_expr(nd))))
 
 # Return true if any concretized e-match variable maps to a potentially non-i64 expression under `shadow`, `int-vars`, and `tctx`.
-def xao_cenv_has_non_int_ctx_p(ks, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx) -> bool:
+def xao_cenv_has_non_int_ctx_p(ks, cenv: XaoSymIntMap, raw_pv: list[list[Any]], shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx) -> bool:
     if (ks is None):
         return None
     else:
-        nd = rawtbl.get(cenv.get(head(ks)))
+        nd = al_vec_get_or(raw_pv, cenv.get(head(ks)), None)
         if ((not (nd is None)) and
             al_truthy(xao_expr_may_be_non_int_ctx_p(xao_nd_expr(nd), shadow, int_vars, tctx))):
             return True
         else:
-            return xao_cenv_has_non_int_ctx_p(tail(ks), cenv, rawtbl, shadow, int_vars, tctx)
+            return xao_cenv_has_non_int_ctx_p(tail(ks), cenv, raw_pv, shadow, int_vars, tctx)
 
 # Return true if any concretized e-match variable mentions an `int`- or `num`-typed value under `shadow` and `tctx`.
-def xao_cenv_has_nonfix_typed_ctx_p(ks, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx) -> bool:
+def xao_cenv_has_nonfix_typed_ctx_p(ks, cenv: XaoSymIntMap, raw_pv: list[list[Any]], shadow: XaoShadowSet, int_vars: XaoSymAnyMap, tctx) -> bool:
     if (ks is None):
         return None
     else:
-        nd = rawtbl.get(cenv.get(head(ks)))
+        nd = al_vec_get_or(raw_pv, cenv.get(head(ks)), None)
         if ((not (nd is None)) and
             al_truthy(xao_expr_has_nonfix_typed_ctx_p(xao_nd_expr(nd), shadow, int_vars, tctx))):
             return True
         else:
-            return xao_cenv_has_nonfix_typed_ctx_p(tail(ks), cenv, rawtbl, shadow, int_vars, tctx)
+            return xao_cenv_has_nonfix_typed_ctx_p(tail(ks), cenv, raw_pv, shadow, int_vars, tctx)
 
 # E-graph form of xao-law-type-ok-k-ctx-p on the match's concrete expressions under `tctx`, with the same
 # fail-closed T11 exact-int gate in front of the i64 guard.
-def xao_match_type_ok_ctx_p(rname, repl, cenv: XaoSymIntMap, rawtbl: XaoRawTable, shadow: XaoShadowSet, int_vars: XaoSymAnyMap, k, tctx) -> bool:
+def xao_match_type_ok_ctx_p(rname, repl, cenv: XaoSymIntMap, raw_pv: list[list[Any]], shadow: XaoShadowSet, int_vars: XaoSymAnyMap, k, tctx) -> bool:
     if ((not al_truthy(xao_exact_int_safe_law_p(rname))) and
-        al_truthy(xao_cenv_has_nonfix_typed_ctx_p(map_keys(cenv), cenv, rawtbl, shadow, int_vars, tctx))):
+        al_truthy(xao_cenv_has_nonfix_typed_ctx_p(map_keys(cenv), cenv, raw_pv, shadow, int_vars, tctx))):
         return None
     elif (al_truthy(xao_i64_law_p(rname)) and
-        al_truthy(xao_cenv_has_non_int_ctx_p(map_keys(cenv), cenv, rawtbl, shadow, int_vars, tctx))):
+        al_truthy(xao_cenv_has_non_int_ctx_p(map_keys(cenv), cenv, raw_pv, shadow, int_vars, tctx))):
         return None
     elif (al_truthy(xao_type_narrowing_law_p(rname)) and (k is None)):
         return None
     elif (al_truthy(xao_type_narrowing_law_p(rname)) or
         al_eq(rname, sym("if-true")) or
         al_eq(rname, sym("if-false"))):
-        xenv = xao_cenv_exprs(map_keys(cenv), cenv, rawtbl, {})
+        xenv = xao_cenv_exprs(map_keys(cenv), cenv, raw_pv, {})
         res = xao_subst_sexp(repl, xenv)
         return (
             xao_law_type_ok_k_ctx_p(rname, xenv, tail(res), shadow, int_vars, k, tctx)
@@ -1079,18 +1381,19 @@ def xao_intern_subst(pat, cenv: XaoSymIntMap, eg: list[Any], impure_fns, shadow:
 
 # Tag a node's canonical hash-cons entry as reduced so extraction prefers the simplified result on cost ties.
 def xao_mark_reduced(nid: int, eg: list[Any]) -> list[Any]:
-    nd = xao_eg_raw(eg).get(nid)
-    cn = xao_canon_enode(xao_nd_enode(nd), xao_eg_uf(eg))
-    target = al_map_get_or(xao_eg_hcons(eg), cn, nid)
+    nd = pvec_ref(al_at(eg, 2), nid)
+    cn = xao_canon_enode(xao_nd_enode(nd), al_at(eg, 1))
+    target = al_map_get_or(al_at(eg, 3), cn, nid)
     return [
-        xao_eg_next(eg),
-        xao_eg_uf(eg),
-        xao_eg_raw(eg),
-        xao_eg_hcons(eg),
-        xao_eg_classes(eg),
-        xao_eg_pedges(eg),
-        map_put(xao_eg_reduced(eg), target, True),
-        xao_eg_opnids(eg)
+        al_at(eg, 0),
+        al_at(eg, 1),
+        al_at(eg, 2),
+        al_at(eg, 3),
+        al_at(eg, 4),
+        al_at(eg, 5),
+        pvec_set(al_at(eg, 6), target, True),
+        al_at(eg, 7),
+        al_at(eg, 8)
     ]
 
 # Guard-check, concretize, intern, and union one e-match under the node cap and effect/alias context `tctx`.
@@ -1115,9 +1418,10 @@ def xao_apply_one_match_ctx(m, node_cap, eg, impure_fns, shadow, int_vars, rctx,
             return (None, eg)
         else:
             cenv = xao_concretize_env_loop(map_keys(env), env, eg, {})
-            if (not (al_truthy(xao_check_cenv_pure_ctx(pvars, cenv, xao_eg_raw(eg), shadow, impure_fns, tctx)) and
-                al_truthy(xao_check_cenv_reqs_ctx(reqs, cenv, xao_eg_raw(eg), shadow, int_vars, tctx)) and
-                al_truthy(xao_match_type_ok_ctx_p(rname, repl, cenv, xao_eg_raw(eg), shadow, int_vars, (
+            raw_pv = xao_eg_raw_pv(eg)
+            if (not (al_truthy(xao_check_cenv_pure_ctx(pvars, cenv, raw_pv, shadow, impure_fns, tctx)) and
+                al_truthy(xao_check_cenv_reqs_ctx(reqs, cenv, raw_pv, shadow, int_vars, tctx)) and
+                al_truthy(xao_match_type_ok_ctx_p(rname, repl, cenv, raw_pv, shadow, int_vars, (
                     tail(rctx)
                     if ((not (rctx is None)) and al_num_eq(cid, xao_find(head(rctx), xao_eg_uf(eg))))
                     else None
@@ -1145,16 +1449,16 @@ def xao_apply_matches_loop_ctx(matches, node_cap, eg, impure_fns, shadow, int_va
 
 # Safe constant folding pass inside e-graph saturation
 # Find an exact integer literal leaf node inside an e-class for constant folding.
-def xao_find_num_nid(nids: XaoIntList, rawtbl: XaoRawTable):
+def xao_find_num_nid(nids: XaoIntList, raw_pv: list[list[Any]]):
     if (nids is None):
         return None
     else:
         nid = head(nids)
-        enode = xao_nd_enode(rawtbl.get(nid))
+        enode = xao_nd_enode(pvec_ref(raw_pv, nid))
         if (al_eq(head(enode), sym("leaf")) and al_truthy(xao_int_lit_p(tail(enode)))):
             return nid
         else:
-            return xao_find_num_nid(tail(nids), rawtbl)
+            return xao_find_num_nid(tail(nids), raw_pv)
 
 # Constant-fold a binary arithmetic e-node when both child classes contain exact integer literals.
 def xao_try_fold_nid(op: str, nid: int, node_cap: int, eg: list[Any], impure_fns, shadow: XaoShadowSet) -> tuple[bool, list[Any]]:
@@ -1165,23 +1469,23 @@ def xao_try_fold_nid_g(op: str, nid: int, node_cap: int, eg: list[Any], impure_f
     if ((node_cap <= 0) or (op in shadow) or (xao_eg_next(eg) >= al_wrap((node_cap * 4)))):
         return (None, eg)
     else:
-        enode = xao_nd_enode(xao_eg_raw(eg).get(nid))
+        raw_pv = xao_eg_raw_pv(eg)
+        enode = xao_nd_enode(pvec_ref(raw_pv, nid))
         args = nth(2, enode)
         if (not al_truthy(xao_list_len_eq(args, 2))):
             return (None, eg)
         else:
             uf = xao_eg_uf(eg)
-            cls = xao_eg_classes(eg)
-            rawtbl = xao_eg_raw(eg)
+            cls = xao_eg_cls_pv(eg)
             c1 = xao_find(nth(0, args), uf)
             c2 = xao_find(nth(1, args), uf)
-            n1 = xao_find_num_nid(al_map_get_or(cls, c1, None), rawtbl)
-            n2 = xao_find_num_nid(al_map_get_or(cls, c2, None), rawtbl)
+            n1 = xao_find_num_nid(al_vec_get_or(cls, c1, None), raw_pv)
+            n2 = xao_find_num_nid(al_vec_get_or(cls, c2, None), raw_pv)
             if ((n1 is None) or (n2 is None)):
                 return (None, eg)
             else:
-                v1 = xao_nd_expr(rawtbl.get(n1))
-                v2 = xao_nd_expr(rawtbl.get(n2))
+                v1 = xao_nd_expr(pvec_ref(raw_pv, n1))
+                v2 = xao_nd_expr(pvec_ref(raw_pv, n2))
                 ev = (xao_eval_generic_fold(op, v1, v2) if al_truthy(gen) else xao_eval_const_fold(op, v1, v2))
                 if (head(ev) is None):
                     return (None, eg)
@@ -1257,22 +1561,22 @@ def xao_root_fold_nids(op: str, nids: XaoIntList, root_nid: int, node_cap: int, 
         return xao_root_fold_nids(op, tail(nids), root_nid, node_cap, eg, impure_fns, shadow, chg)
 
 # Check if an e-class already contains an unreduced leaf node (minimum possible cost).
-def xao_root_const_opt_loop(nids: XaoIntList, rawtbl: XaoRawTable, red: XaoIntSet) -> bool:
+def xao_root_const_opt_loop(nids: XaoIntList, raw_pv: list[list[Any]], red_pv: list[bool]) -> bool:
     if (nids is None):
         return None
     else:
         nid = head(nids)
-        enode = xao_nd_enode(rawtbl.get(nid))
-        if (al_eq(head(enode), sym("leaf")) and (not (nid in red))):
+        enode = xao_nd_enode(pvec_ref(raw_pv, nid))
+        if (al_eq(head(enode), sym("leaf")) and (not al_truthy(al_vec_get_or(red_pv, nid, None)))):
             return True
         else:
-            return xao_root_const_opt_loop(tail(nids), rawtbl, red)
+            return xao_root_const_opt_loop(tail(nids), raw_pv, red_pv)
 
 # Short-circuit saturation early once the root e-class contains an irreducible leaf.
 def xao_root_optimal_p(root_nid: int, eg: list[Any]) -> bool:
     rcid = xao_find(root_nid, xao_eg_uf(eg))
-    nids = al_map_get_or(xao_eg_classes(eg), rcid, None)
-    return xao_root_const_opt_loop(nids, xao_eg_raw(eg), xao_eg_reduced(eg))
+    nids = al_vec_get_or(xao_eg_cls_pv(eg), rcid, None)
+    return xao_root_const_opt_loop(nids, xao_eg_raw_pv(eg), xao_eg_red_pv(eg))
 
 # Drive equality saturation under effect/alias context `tctx` until fixed point, leaf optimality, or cap.
 def xao_sat_loop_ctx(eg, root_nid, law_idx, iter, max_iters, node_cap, impure_fns, shadow, int_vars, rctx, tctx):
@@ -1377,20 +1681,85 @@ xao_define_cost_relax(xao_cost_relax_all, _bangi64_vec, True)
 
 xao_define_cost_relax(xao_cost_relax_sparse, xao_uniq_sparse_costs, None)
 
-# Use two packed slots per node ID for ordinary graphs; keep a sparse fallback for large inputs.
-def xao_compute_costs(eg: list[Any]) -> Any:
-    cls = xao_eg_classes(eg)
-    ckeys = map_keys(cls)
-    lim = al_wrap((al_len(cls) + 2))
-    n = xao_eg_next(eg)
-    uf = xao_eg_uf(eg)
-    raw = xao_eg_raw(eg)
-    red = xao_eg_reduced(eg)
-    if (n > 65536):
-        return xao_cost_relax_sparse(ckeys, ckeys, None, 0, 0, None, -1, cls, {}, uf, raw, red, None, lim)
+# Collect all active root class IDs from dense class-member vector `cls-v[i..n)` in descending-push (ascending) order.
+# local
+def xao_collect_active_cids(cls_v: list[Any], i: int, acc: XaoIntList) -> XaoIntList:
+    if (i < 0):
+        return acc
     else:
+        return xao_collect_active_cids(cls_v, al_wrap((i - 1)), (acc if (al_at(cls_v, i) is None) else cons(i, acc)))
+
+# Flat-array Bellman-Ford cost relaxation over dense `cls-v`, `uf-v`, `raw-v`, `red-v`, and `!i64-vec` `costs`.
+# local
+# !unique: costs: !i64-vec, -> !i64-vec
+def xao_cost_relax_flat(all_ckeys: XaoIntList, ckeys: XaoIntList, nids: XaoIntList, cid: int, cur_nid: int, cur_args: XaoIntList, cur_acc: int, cls_v: list[Any], costs: list[int], uf_v: list[int], n: int, raw_v: list[Any], red_v: list[int], chg: bool, lim: int) -> list[int]:
+    if (not (cur_args is None)):
+        rc = xao_uf_find_i64v(head(cur_args), uf_v, n)
+        cost = al_at(costs, al_wrap((rc * 2)))
+        sum_2 = al_wrap((cur_acc + cost))
+        if ((cost < 0) or (sum_2 < 0)):
+            return xao_cost_relax_flat(all_ckeys, ckeys, nids, cid, 0, None, -1, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+        else:
+            return xao_cost_relax_flat(all_ckeys, ckeys, nids, cid, cur_nid, tail(cur_args), sum_2, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+    elif (cur_acc >= 0):
+        slot = al_wrap((cid * 2))
+        cur = al_at(costs, slot)
+        best_slot = al_wrap((slot + 1))
+        if ((cur < 0) or
+            (cur_acc < cur) or
+            (al_num_eq(cur_acc, cur) and (cur_nid < al_at(costs, best_slot)))):
+            c1: list[int] = map_put(costs, slot, cur_acc)  # !unique
+            return xao_cost_relax_flat(all_ckeys, ckeys, nids, cid, 0, None, -1, cls_v, map_put(c1, best_slot, cur_nid), uf_v, n, raw_v, red_v, True, lim)
+        else:
+            return xao_cost_relax_flat(all_ckeys, ckeys, nids, cid, 0, None, -1, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+    elif (not (nids is None)):
+        nid = head(nids)
+        enode = xao_nd_enode(al_at(raw_v, nid))
+        pen = (1 if al_num_eq(al_vec_ref(red_v, nid), 1) else 0)
+        if al_eq(head(enode), sym("leaf")):
+            return xao_cost_relax_flat(all_ckeys, ckeys, tail(nids), cid, nid, None, al_wrap((10 + pen)), cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+        else:
+            base = al_wrap((xao_op_cost(head(tail(enode))) + pen))
+            return xao_cost_relax_flat(all_ckeys, ckeys, tail(nids), cid, nid, head(tail(tail(enode))), base, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+    elif (not (ckeys is None)):
+        ncid = head(ckeys)
+        return xao_cost_relax_flat(all_ckeys, tail(ckeys), al_at(cls_v, ncid), ncid, 0, None, -1, cls_v, costs, uf_v, n, raw_v, red_v, chg, lim)
+    elif ((chg is None) or (lim <= 1)):
+        return costs
+    else:
+        return xao_cost_relax_flat(all_ckeys, all_ckeys, None, 0, 0, None, -1, cls_v, costs, uf_v, n, raw_v, red_v, None, al_wrap((lim - 1)))
+
+# Use flat packed arrays for ordinary graphs (`<= 65536` nodes); keep the sparse fallback for huge graphs.
+def xao_compute_costs(eg: list[Any]) -> Any:
+    n = xao_eg_next(eg)
+    if (n > 65536):
+        cls = xao_eg_classes(eg)
+        ckeys = map_keys(cls)
+        lim = al_wrap((al_len(cls) + 2))
+        uf_m = xao_pv_to_uf_map(al_at(eg, 1), 0, pvec_len(al_at(eg, 1)), {})
+        raw = xao_eg_raw(eg)
+        red = xao_eg_reduced(eg)
+        return xao_cost_relax_sparse(ckeys, ckeys, None, 0, 0, None, -1, cls, {}, uf_m, raw, red, None, lim)
+    else:
+        par_pv = al_at(eg, 1)
+        np = pvec_len(par_pv)
+        uf_v = xao_pv_to_i64v(par_pv, 0, np, ([0] * np))
+        raw_v = xao_pv_to_vec(al_at(eg, 2), 0, n, ([None] * n))
+        cls_v = xao_pv_to_vec(al_at(eg, 4), 0, n, ([None] * n))
+        red_v = xao_pv_to_u8v(al_at(eg, 6), 0, n, ([0] * n))
+        ckeys = xao_collect_active_cids(cls_v, al_wrap((n - 1)), None)
+        lim = al_wrap((xao_proper_list_len(ckeys) + 2))
         costs: list[int] = ([-1] * (al_wrap((n * 2))))  # !unique
-        return xao_cost_relax_all(ckeys, ckeys, None, 0, 0, None, -1, cls, costs, uf, raw, red, None, lim)
+        return xao_cost_relax_flat(ckeys, ckeys, None, 0, 0, None, -1, cls_v, costs, uf_v, np, raw_v, red_v, None, lim)
+
+# Materialize a legacy HAMT parent map from `par-pv` solely for the `> 65536` sparse cost fallback.
+# local
+def xao_pv_to_uf_map(pv: list[int], i: int, n: int, acc: XaoUniqIntMap) -> XaoIntMap:
+    if (i >= n):
+        return acc
+    else:
+        p = pvec_ref(pv, i)
+        return xao_pv_to_uf_map(pv, al_wrap((i + 1)), n, (acc if al_num_eq(p, i) else map_put(acc, i, p)))
 
 # Read the chosen node from either representation, or -1 when no candidate resolved.
 def xao_cost_best_nid(costs, cid: int) -> int:
@@ -1423,7 +1792,7 @@ def xao_extract_best(cid: int, costs: Any, eg: list[Any], vis: XaoIntSet, impure
     if ((bnid < 0) or (rcid in vis)):
         return (xao_pick_min_nid(rcid, eg), eg)
     else:
-        nd = xao_eg_raw(eg).get(bnid)
+        nd = al_vec_get_or(xao_eg_raw_pv(eg), bnid, None)
         if (nd is None):
             return (xao_pick_min_nid(rcid, eg), eg)
         else:
@@ -1435,7 +1804,7 @@ def xao_extract_best(cid: int, costs: Any, eg: list[Any], vis: XaoIntSet, impure
                 bcids, eg1 = xao_extract_args_loop(nth(2, enode), costs, eg, vis2, impure_fns, shadow, None)
                 return xao_intern_raw([sym("app"), nth(1, enode), bcids], eg1, impure_fns, shadow)
 
-# Spanning-forest proof explanation (HAMT adjacency + BFS + general N-ary congruence lifting)
+# Spanning-forest proof explanation (flat vec adjacency + !u8-vec/!vec BFS + general N-ary congruence lifting)
 # Invert a rule direction ('fwd <-> 'bwd) when traversing a proof edge in reverse.
 def xao_flip_dir(dir: str) -> str:
     if al_eq(dir, sym("fwd")):
@@ -1443,69 +1812,70 @@ def xao_flip_dir(dir: str) -> str:
     else:
         return sym("fwd")
 
-# Linear-map variant adding a directed edge entry while constructing the proof-graph adjacency table.
-def xao_add_adj_lin(u: int, v: int, fwd_p: bool, edge: list[Any], adj: XaoUniqAdjMap) -> XaoUniqAdjMap:
-    old = al_map_get_or(adj, u, None)
-    return map_put(adj, u, cons([v, fwd_p, edge], old))
-
-# Build an undirected adjacency HAMT from all recorded rule, const-fold, and congruence proof edges.
-def xao_build_adj_loop(pf: list[list[Any]], adj: XaoUniqAdjMap) -> XaoUniqAdjMap:
+# Build an undirected flat `vec` adjacency table from all recorded rule, const-fold, and congruence proof edges.
+# local
+# !unique: adj: !vec
+def xao_build_adj_flat(pf: list[list[Any]], adj: list[Any]) -> list[Any]:
     if (pf is None):
         return adj
     else:
         edge = head(pf)
         u = al_at(edge, 0)
         v = al_at(edge, 1)
-        adj1: XaoUniqAdjMap = xao_add_adj_lin(u, v, True, edge, adj)
-        adj2: XaoUniqAdjMap = xao_add_adj_lin(v, u, None, edge, adj1)
-        return xao_build_adj_loop(tail(pf), adj2)
+        adj1: list[Any] = vec_set(adj, u, cons([v, True, edge], al_at(adj, u)))  # !unique
+        adj2: list[Any] = vec_set(adj1, v, cons([u, None, edge], al_at(adj1, v)))  # !unique
+        return xao_build_adj_flat(tail(pf), adj2)
 
-# Reconstruct the shortest proof-edge path from BFS parent pointers.
-def xao_trace_bfs(node: int, par: XaoBfsParMap, acc: list[tuple[bool, list[Any]]]) -> list[tuple[bool, list[Any]]]:
-    hit = par.get(node)
+# Reconstruct the shortest proof-edge path from flat BFS parent vector `par`.
+# local
+def xao_trace_bfs_flat(node: int, par: Sequence[Any], acc: list[tuple[bool, list[Any]]]) -> list[tuple[bool, list[Any]]]:
+    hit = al_at(par, node)
     if (hit is None):
         return acc
     else:
-        return xao_trace_bfs(head(hit), par, cons(tail(hit), acc))
+        return xao_trace_bfs_flat(head(hit), par, cons(tail(hit), acc))
 
-# Two-stack BFS loop over the e-graph proof adjacency graph to find a shortest rewrite witness path from source to extracted e-node.
-def xao_bfs_step(nbrs: list[list[Any]], cur: int, qfront: XaoIntList, qback: XaoIntList, dst: int, adj: XaoAdjMap, vis: XaoUniqIntSet, par: XaoUniqBfsParMap) -> list[tuple[bool, list[Any]]]:
+# Two-stack BFS loop over flat adjacency `adj` using `!u8-vec` `vis` and `!vec` `par`.
+# local
+# !unique: vis: !u8-vec, par: !vec
+def xao_bfs_step_flat(nbrs: list[list[Any]], cur: int, qfront: XaoIntList, qback: XaoIntList, dst: int, adj: list[Any], vis: list[int], par: list[Any]) -> list[tuple[bool, list[Any]]]:
     if (not (nbrs is None)):
         rec = head(nbrs)
         nb = al_at(rec, 0)
-        if (nb in vis):
-            return xao_bfs_step(tail(nbrs), cur, qfront, qback, dst, adj, vis, par)
+        if al_num_eq(al_vec_ref(vis, nb), 1):
+            return xao_bfs_step_flat(tail(nbrs), cur, qfront, qback, dst, adj, vis, par)
         else:
-            nvis: XaoUniqIntSet = map_put(vis, nb, True)
+            nvis: list[int] = u8_vec_set(vis, nb, 1)  # !unique
             steprec = cons(cur, cons(al_at(rec, 1), al_at(rec, 2)))
-            npar: XaoUniqBfsParMap = map_put(par, nb, steprec)
+            npar: list[Any] = vec_set(par, nb, steprec)  # !unique
             if al_num_eq(nb, dst):
-                return xao_trace_bfs(dst, npar, None)
+                return xao_trace_bfs_flat(dst, npar, None)
             else:
-                return xao_bfs_step(tail(nbrs), cur, qfront, cons(nb, qback), dst, adj, nvis, npar)
+                return xao_bfs_step_flat(tail(nbrs), cur, qfront, cons(nb, qback), dst, adj, nvis, npar)
     elif (not (qfront is None)):
         ncur = head(qfront)
-        return xao_bfs_step(al_map_get_or(adj, ncur, None), ncur, tail(qfront), qback, dst, adj, vis, par)
+        return xao_bfs_step_flat(al_at(adj, ncur), ncur, tail(qfront), qback, dst, adj, vis, par)
     elif (not (qback is None)):
         nf = reverse(qback)
-        return xao_bfs_step(al_map_get_or(adj, head(nf), None), head(nf), tail(nf), None, dst, adj, vis, par)
+        return xao_bfs_step_flat(al_at(adj, head(nf)), head(nf), tail(nf), None, dst, adj, vis, par)
     else:
         return None
 
-# Find a shortest sequence of proof edges connecting two node IDs in the proof forest.
-def xao_bfs_path(src: int, dst: int, adj: XaoAdjMap) -> list[tuple[bool, list[Any]]]:
+# Find a shortest sequence of proof edges connecting two node IDs in the flat proof forest.
+# local
+def xao_bfs_path_flat(src: int, dst: int, adj: list[Any], n: int) -> list[tuple[bool, list[Any]]]:
     if al_num_eq(src, dst):
         return None
     else:
-        v0: XaoUniqIntSet = map_put({}, src, True)
-        return xao_bfs_step(al_map_get_or(adj, src, None), src, None, None, dst, adj, v0, {})
+        v0: list[int] = u8_vec_set(([0] * n), src, 1)  # !unique
+        return xao_bfs_step_flat(al_at(adj, src), src, None, None, dst, adj, v0, ([None] * n))
 
 # Resolve a list of e-node IDs to their concrete S-expressions for congruence step lifting.
-def xao_exprs_of_nids(nids, rawtbl, acc):
+def xao_exprs_of_nids(nids, raw_v: list[Any], acc):
     if (nids is None):
         return reverse(acc)
     else:
-        return xao_exprs_of_nids(tail(nids), rawtbl, cons(xao_nd_expr(rawtbl.get(head(nids))), acc))
+        return xao_exprs_of_nids(tail(nids), raw_v, cons(xao_nd_expr(al_at(raw_v, head(nids))), acc))
 
 # Lift sub-expression rewrite steps into an enclosing N-ary operator application context.
 def xao_lift_arg_steps(op, rev_prefix, suffix, steps, acc):
@@ -1522,7 +1892,7 @@ def xao_lift_arg_steps(op, rev_prefix, suffix, steps, acc):
         return xao_lift_arg_steps(op, rev_prefix, suffix, tail(steps), cons([nfrom, nto, srule, sdir], acc))
 
 # Lift only changed arguments, carrying a reversed output list so each lifted step is appended once.
-def xao_expand_cong_args(op, a_rem, b_rem, rev_prefix, adj, rawtbl, depth, rev_steps):
+def xao_expand_cong_args(op, a_rem, b_rem, rev_prefix, adj: list[Any], raw_v: list[Any], n: int, depth, rev_steps):
     if ((a_rem is None) or (b_rem is None)):
         return reverse(rev_steps)
     else:
@@ -1530,20 +1900,20 @@ def xao_expand_cong_args(op, a_rem, b_rem, rev_prefix, adj, rawtbl, depth, rev_s
         bi = head(b_rem)
         tail_a = tail(a_rem)
         tail_b = tail(b_rem)
-        sub = xao_explain_nodes(ai, bi, adj, rawtbl, al_wrap((depth - 1)))
+        sub = xao_explain_nodes(ai, bi, adj, raw_v, n, al_wrap((depth - 1)))
         next = (
             rev_steps
             if (sub is None)
             else xao_rev_append(
-                xao_lift_arg_steps(op, rev_prefix, xao_exprs_of_nids(tail_a, rawtbl, None), sub, None),
+                xao_lift_arg_steps(op, rev_prefix, xao_exprs_of_nids(tail_a, raw_v, None), sub, None),
                 rev_steps
             )
         )
-        bexpr = xao_nd_expr(rawtbl.get(bi))
-        return xao_expand_cong_args(op, tail_a, tail_b, cons(bexpr, rev_prefix), adj, rawtbl, depth, next)
+        bexpr = xao_nd_expr(al_at(raw_v, bi))
+        return xao_expand_cong_args(op, tail_a, tail_b, cons(bexpr, rev_prefix), adj, raw_v, n, depth, next)
 
 # Expand one proof-forest edge into concrete rewrite steps (direct rule/fold or congruence expansion).
-def xao_expand_one_edge(fwd_p, edge, adj, rawtbl, depth):
+def xao_expand_one_edge(fwd_p, edge, adj: list[Any], raw_v: list[Any], n: int, depth):
     kind = al_at(edge, 2)
     u = al_at(edge, 0)
     v = al_at(edge, 1)
@@ -1552,8 +1922,8 @@ def xao_expand_one_edge(fwd_p, edge, adj, rawtbl, depth):
         dst = (v if al_truthy(fwd_p) else u)
         rname = al_at(edge, 3)
         dir = (al_at(edge, 4) if al_truthy(fwd_p) else xao_flip_dir(al_at(edge, 4)))
-        tu = xao_nd_expr(rawtbl.get(src))
-        tv = xao_nd_expr(rawtbl.get(dst))
+        tu = xao_nd_expr(al_at(raw_v, src))
+        tv = xao_nd_expr(al_at(raw_v, dst))
         if al_equal(tu, tv):
             return None
         else:
@@ -1561,34 +1931,34 @@ def xao_expand_one_edge(fwd_p, edge, adj, rawtbl, depth):
     else:
         n1 = (u if al_truthy(fwd_p) else v)
         n2 = (v if al_truthy(fwd_p) else u)
-        e1 = xao_nd_enode(rawtbl.get(n1))
-        e2 = xao_nd_enode(rawtbl.get(n2))
+        e1 = xao_nd_enode(al_at(raw_v, n1))
+        e2 = xao_nd_enode(al_at(raw_v, n2))
         if (al_eq(head(e1), sym("app")) and al_eq(head(e2), sym("app"))):
-            return xao_expand_cong_args(nth(1, e1), nth(2, e1), nth(2, e2), None, adj, rawtbl, depth, None)
+            return xao_expand_cong_args(nth(1, e1), nth(2, e1), nth(2, e2), None, adj, raw_v, n, depth, None)
         else:
             return None
 
 # Flatten proof edges in order without re-copying the accumulated prefix on each edge.
-def xao_expand_path(path, adj, rawtbl, depth, rev_steps):
+def xao_expand_path(path, adj: list[Any], raw_v: list[Any], n: int, depth, rev_steps):
     if (path is None):
         return reverse(rev_steps)
     else:
         rec = head(path)
-        sub = xao_expand_one_edge(head(rec), tail(rec), adj, rawtbl, depth)
-        return xao_expand_path(tail(path), adj, rawtbl, depth, xao_rev_append(sub, rev_steps))
+        sub = xao_expand_one_edge(head(rec), tail(rec), adj, raw_v, n, depth)
+        return xao_expand_path(tail(path), adj, raw_v, n, depth, xao_rev_append(sub, rev_steps))
 
 # Generate an equational rewrite step sequence between two e-node IDs up to a recursion depth cap.
-def xao_explain_nodes(u, v, adj, rawtbl, depth):
+def xao_explain_nodes(u, v, adj: list[Any], raw_v: list[Any], n: int, depth):
     if (al_num_eq(u, v) or (depth <= 0)):
         return None
     else:
-        tu = xao_nd_expr(rawtbl.get(u))
-        tv = xao_nd_expr(rawtbl.get(v))
+        tu = xao_nd_expr(al_at(raw_v, u))
+        tv = xao_nd_expr(al_at(raw_v, v))
         if al_equal(tu, tv):
             return None
         else:
-            path = xao_bfs_path(u, v, adj)
-            return xao_expand_path(path, adj, rawtbl, depth, None)
+            path = xao_bfs_path_flat(u, v, adj, n)
+            return xao_expand_path(path, adj, raw_v, n, depth, None)
 
 # Record each step's destination expression mapped to its latest `(index . tail)` for O(K) cycle pruning.
 # local
@@ -1621,7 +1991,9 @@ def xao_prune_steps(steps, acc):
 
 # Extract a pruned, shortest-path equational proof certificate between original and extracted e-nodes.
 def xao_explain(src, dst, eg):
-    adj = xao_build_adj_loop(xao_eg_pedges(eg), {})
-    rawsteps = xao_explain_nodes(src, dst, adj, xao_eg_raw(eg), 64)
+    n = xao_eg_next(eg)
+    adj = xao_build_adj_flat(xao_eg_pedges(eg), ([None] * n))
+    raw_v = xao_pv_to_vec(al_at(eg, 2), 0, n, ([None] * n))
+    rawsteps = xao_explain_nodes(src, dst, adj, raw_v, n, 64)
     return xao_prune_steps(rawsteps, None)
 

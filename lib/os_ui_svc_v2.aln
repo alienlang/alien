@@ -207,25 +207,33 @@
                       (not (and (fx= c 240) (fx< c1 144))) (not (and (fx= c 244) (fx>= c1 144))))
                (utf8-ok b (fx+ i 4) n) nil)))
           (t nil)))))
+  ;; Fill a pre-sized affine vector backwards from a reversed list in O(n) and O(1) stack.
+  (def- rev-list-to-vec-fill ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (rev-list-to-vec-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))
+  ;; Materialize a reversed list into a forward-ordered flat vector in one allocation.
+  (def- rev-list-to-vec ((xs (list any))) -> (vec any)
+    (if (null xs) (vec)
+      (let ((n (len xs)))
+        (rev-list-to-vec-fill xs (fx- n 1) (vec-make n (car xs))))))
   ;; Serialize UiWmHeldSeq list into vector of [btn, press_seq].
-  (def- held-v ((hs (list wm/UiWmHeldSeq)) (acc (vec any))) -> (vec any)
-    (if (null hs) acc (held-v (cdr hs) (vec-push acc (vec (wm/uiwmheldseq-btn (car hs)) (wm/uiwmheldseq-press-seq (car hs)))))))
+  (def- held-v ((hs (list wm/UiWmHeldSeq)) (acc (list any))) -> (vec any)
+    (if (null hs) (rev-list-to-vec acc)
+      (held-v (cdr hs) (cons (vec (wm/uiwmheldseq-btn (car hs)) (wm/uiwmheldseq-press-seq (car hs))) acc))))
   ;; Find press_seq for button btn in held-seqs list (0 when not held).
   (def- held-seq-for ((hs (list wm/UiWmHeldSeq)) (btn i64)) -> i64
     (cond ((null hs) 0) ((fx= (wm/uiwmheldseq-btn (car hs)) btn) (wm/uiwmheldseq-press-seq (car hs))) (t (held-seq-for (cdr hs) btn))))
   ;; Enqueue stamped events into kernel-owned pointer queue (bounded to 128) and return (new-pq . serialized-vec).
-  (def- ptrq-push ((evs (list wm/UiWmStampedEv)) (nseq i64) (q (list any)) (acc (vec any))) -> (pair (map str any) (vec any))
-    (cond
-      ((null evs) (cons (map "nseq" nseq "q" q) acc))
-      ((fx>= (len q) 128) (cons (map "nseq" nseq "q" q) acc))
-      (t
-       (let* ((e (car evs)) (qs nseq)
-              (item (map "q_seq" qs "kind" (wm/uiwmstampedev-kind e) "pointer_id" (wm/uiwmstampedev-pointer-id e)
-                         "ptr_type" (wm/uiwmstampedev-ptr-type e) "contact_btn" (wm/uiwmstampedev-contact-btn e)
-                         "press_seq" (wm/uiwmstampedev-press-seq e) "held_seqs" (held-v (wm/uiwmstampedev-held-seqs e) (vec))
-                         "retired_all" (wm/uiwmstampedev-retired-all e) "x" (wm/uiwmstampedev-x e)
-                         "y" (wm/uiwmstampedev-y e) "ev_us" (wm/uiwmstampedev-ev-us e))))
-         (ptrq-push (cdr evs) (fx+ nseq 1) (append q (list (cons qs e))) (vec-push acc item))))))
+  (def- ptrq-push ((evs (list wm/UiWmStampedEv)) (nseq i64) (q (list any)) (q-len i64) (q-add (list any)) (acc (list any)))
+      -> (pair (map str any) (vec any))
+    (if (or (null evs) (fx>= q-len 128))
+      (cons (map "nseq" nseq "q" (if (null q-add) q (append q (reverse q-add)))) (rev-list-to-vec acc))
+      (let* ((e (car evs)) (qs nseq)
+             (item (map "q_seq" qs "kind" (wm/uiwmstampedev-kind e) "pointer_id" (wm/uiwmstampedev-pointer-id e)
+                        "ptr_type" (wm/uiwmstampedev-ptr-type e) "contact_btn" (wm/uiwmstampedev-contact-btn e)
+                        "press_seq" (wm/uiwmstampedev-press-seq e) "held_seqs" (held-v (wm/uiwmstampedev-held-seqs e) nil)
+                        "retired_all" (wm/uiwmstampedev-retired-all e) "x" (wm/uiwmstampedev-x e)
+                        "y" (wm/uiwmstampedev-y e) "ev_us" (wm/uiwmstampedev-ev-us e))))
+        (ptrq-push (cdr evs) (fx+ nseq 1) q (fx+ q-len 1) (cons (cons qs e) q-add) (cons item acc)))))
   ;; Compute minimum live press_seq frontier across remaining kernel-queued pointer events.
   (def- ptrq-min-seq ((q (list any)) (best i64)) -> i64
     (if (null q) best
@@ -240,7 +248,7 @@
       (if (not (null sn)) (cons (disp/uisnapshot-scene sn) (disp/uisnapshot-exposure sn))
         (let ((sc (disp/os-display-scene d0))) (cons sc (disp/os-display-expose sc sc (map) 0 nil))))))
   ;; Handle ui_wm_snap (always checked via os-wm-snap-tile-checked + v2sm geometry/snap guards; requires explicit
-  ;; presented hit coordinates and ev_us — never synthesizes hits) and ui_wm_work_area.
+  ;; presented hit coordinates and ev_us (never synthesizes hits) and ui_wm_work_area.
   (def- op-wm-geom ((st s/UiKernelState) (op str) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
     (let* ((w0 (s/uikernelstate-wm st))
            (d0 (s/uikernelstate-display st))
@@ -325,7 +333,7 @@
                   (evs (wm/uiwmingressout-events io)) (q0 (get pq "q")))
              (if (fx> (fx+ (len q0) (len evs)) 128)
                (s/comm-err st "ERR_LIMIT")
-               (let* ((pp (ptrq-push evs (ri pq "nseq") q0 (vec)))
+               (let* ((pp (ptrq-push evs (ri pq "nseq") q0 (len q0) nil nil))
                       (st1 (put-fs (s/st-set-wm st (wm/uiwmingressout-wm io)) "v2_ptr_q" (car pp))))
                  (s/ok-out st1 (map "dropped" (wm/uiwmingressout-dropped io) "overflow_drops" (wm/uiwm-overflow-drops (wm/uiwmingressout-wm io))
                                     "events" (cdr pp))))))))

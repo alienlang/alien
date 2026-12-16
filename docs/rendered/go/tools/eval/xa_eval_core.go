@@ -2172,16 +2172,23 @@ func xaeWirePack(val any) any {
 }
 
 // Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
-func xaeDagResolve(sl any, tbl map[any]any) any {
+// &borrow: tbl: &vec
+func xaeDagResolve(sl any, tbl []any) any {
 	if (alHead(sl) == 0) {
 		return alTail(sl)
 	} else {
-		return alGet(tbl, alTail(sl))
+		id := alTail(sl)
+		if (alTruthy(fixnump(id)) && (id >= 0) && (id < alLen(tbl))) {
+			return alAt(tbl, id)
+		} else {
+			return nil
+		}
 	}
 }
 
 // Resolves a list of DAG wire slots into a proper list of unpacked element values.
-func xaeDagResolveList(sls []any, tbl map[any]any, acc []any) []any {
+// &borrow: tbl: &vec
+func xaeDagResolveList(sls []any, tbl []any, acc []any) []any {
 	if (sls == nil) {
 		return reverse(acc)
 	} else {
@@ -2190,7 +2197,8 @@ func xaeDagResolveList(sls []any, tbl map[any]any, acc []any) []any {
 }
 
 // Resolves a list of (k-slot . v-slot) pairs into a native host map.
-func xaeDagResolveMap(kvs []any, tbl map[any]any, acc map[any]any) map[any]any {
+// &borrow: tbl: &vec
+func xaeDagResolveMap(kvs []any, tbl []any, acc map[any]any) map[any]any {
 	if (kvs == nil) {
 		return acc
 	} else {
@@ -2204,7 +2212,8 @@ func xaeDagResolveMap(kvs []any, tbl map[any]any, acc map[any]any) map[any]any {
 }
 
 // Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
-func xaeDagResolveEntries(kvs []any, tbl map[any]any, acc []any) []any {
+// &borrow: tbl: &vec
+func xaeDagResolveEntries(kvs []any, tbl []any, acc []any) []any {
 	if (kvs == nil) {
 		return reverse(acc)
 	} else {
@@ -2218,7 +2227,8 @@ func xaeDagResolveEntries(kvs []any, tbl map[any]any, acc []any) []any {
 }
 
 // Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
-func xaeWireUnpackDagLoop(nodes []any, i int64, n int64, tbl map[any]any) map[any]any {
+// !unique: tbl: !vec
+func xaeWireUnpackDagLoop(nodes []any, i int64, n int64, tbl []any) []any {
 	if (i >= n) {
 		return tbl
 	} else {
@@ -2240,7 +2250,7 @@ func xaeWireUnpackDagLoop(nodes []any, i int64, n int64, tbl map[any]any) map[an
 				)
 			}
 		}()
-		return xaeWireUnpackDagLoop(nodes, alWrap((i + 1)), n, alPut(tbl, i, v))
+		return xaeWireUnpackDagLoop(nodes, alWrap((i + 1)), n, vecSet(tbl, i, v))
 	}
 }
 
@@ -2251,7 +2261,8 @@ func xaeWireUnpack(val any) any {
 		alEq(alAt(val, 0), alSym("__xae_wire_dag")) &&
 		vecp(alAt(val, 2))) {
 		nodes := alAt(val, 2)
-		tbl := xaeWireUnpackDagLoop(nodes, 0, alLen(nodes), map[any]any{})
+		n := alLen(nodes)
+		tbl := xaeWireUnpackDagLoop(nodes, 0, n, vecMake(n, nil))
 		return xaeDagResolve(alAt(val, 1), tbl)
 	} else {
 		return val

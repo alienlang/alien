@@ -620,32 +620,60 @@
         nil
         (write-all-tcp fd data (fx+ off w) n timeout-ms)))))
 
-;; Read HTTP/1.1 headers until "\r\n\r\n" within dl-ns up to max-bytes.
+;; Tail-recursive chunk reader for HTTP/1.1 headers scanning only the 3-byte overlap plus new chunk for "\r\n\r\n".
+(def- read-h1-head-loop ((fd i64) (chunks (list str)) (tot i64) (tail3 str)
+                         (max-bytes i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (res/Err 408)
+      (let ((chunk (net/acr-tcp-read-opt fd 4096 rem)))
+        (if (or (null chunk) (fx= (len chunk) 0))
+          (res/Err 0)
+          (let* ((probe (if (fx= (len tail3) 0) chunk (cat tail3 chunk)))
+                 (hit (string-find probe "\r\n\r\n" 0))
+                 (ntot (fx+ tot (len chunk))))
+            (cond
+              ((fx>= hit 0)
+               (let ((abs-hit (fx+ (fx- tot (len tail3)) hit)))
+                 (if (fx> abs-hit max-bytes)
+                   (res/Err 431)
+                   (res/Ok (cons (bytes-concat (reverse (cons chunk chunks))) abs-hit)))))
+              ((fx>= ntot max-bytes) (res/Err 431))
+              (t
+               (let* ((pl (len probe))
+                      (ntail (if (fx> pl 3) (sub probe (fx- pl 3) pl) probe)))
+                 (read-h1-head-loop fd (cons chunk chunks) ntot ntail max-bytes dl-ns))))))))))
+
+;; Read HTTP/1.1 headers until "\r\n\r\n" within dl-ns up to max-bytes in O(N) time.
 (def- read-h1-head ((fd i64) (buf str) (max-bytes i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
-  (let ((hit (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
+  (let* ((bl (len buf))
+         (hit (if (fx> bl 0) (string-find buf "\r\n\r\n" 0) -1)))
     (cond
       ((fx>= hit 0) (if (fx> hit max-bytes) (res/Err 431) (res/Ok (cons buf hit))))
-      ((fx>= (len buf) max-bytes) (res/Err 431))
+      ((fx>= bl max-bytes) (res/Err 431))
       (t
-       (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
-         (if (fx<= rem 0)
-           (res/Err 408)
-           (let ((chunk (net/acr-tcp-read-opt fd 4096 rem)))
-             (if (or (null chunk) (fx= (len chunk) 0))
-               (res/Err 0)
-               (read-h1-head fd (cat buf chunk) max-bytes dl-ns)))))))))
+       (let ((tail3 (if (fx> bl 3) (sub buf (fx- bl 3) bl) buf)))
+         (read-h1-head-loop fd (if (fx> bl 0) (list buf) nil) bl tail3 max-bytes dl-ns))))))
 
-;; Read remaining HTTP/1.1 request body bytes until len(buf) >= need within dl-ns.
-(def- read-h1-body ((fd i64) (buf str) (need i64) (dl-ns i64)) -> (res/Result str i64) !io
-  (if (fx>= (len buf) need)
-    (res/Ok buf)
+;; Tail-recursive chunk reader accumulating HTTP/1.1 body chunks until got >= need in O(N) time.
+(def- read-h1-body-loop ((fd i64) (chunks (list str)) (got i64) (need i64) (dl-ns i64))
+  -> (res/Result str i64) !io
+  (if (fx>= got need)
+    (res/Ok (bytes-concat (reverse chunks)))
     (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
       (if (fx<= rem 0)
         (res/Err 408)
         (let ((chunk (net/acr-tcp-read-opt fd 8192 rem)))
           (if (or (null chunk) (fx= (len chunk) 0))
             (res/Err 400)
-            (read-h1-body fd (cat buf chunk) need dl-ns)))))))
+            (read-h1-body-loop fd (cons chunk chunks) (fx+ got (len chunk)) need dl-ns)))))))
+
+;; Read remaining HTTP/1.1 request body bytes until len(buf) >= need within dl-ns in O(N) time.
+(def- read-h1-body ((fd i64) (buf str) (need i64) (dl-ns i64)) -> (res/Result str i64) !io
+  (let ((bl (len buf)))
+    (if (fx>= bl need)
+      (res/Ok buf)
+      (read-h1-body-loop fd (if (fx> bl 0) (list buf) nil) bl need dl-ns))))
 
 ;; Drain pending LiveHub delta pushes onto an upgraded WebSocket fd.
 (def- drain-ws-pushes ((fd i64) (idle-ns i64)) -> bool (!io !actors)
@@ -666,33 +694,94 @@
   (let ((f (ws/ws-encode-frame t op pl)))
     (write-all-tcp fd f 0 (len f) 500)))
 
-;; Service an upgraded RFC 6455 WebSocket connection until close, error, or idle timeout.
-(def- ws-conn-loop ((fd i64) (buf str) (frag ws/WsFragment) (idle-ns i64)) -> bool (!io !actors)
+;; Peek exact slice length at buf[pos..blen) needed for one WS frame (or header slice on error/incomplete).
+(def- ws-peek-slice-len ((buf str) (pos i64) (blen i64) (max-frame i64)) -> i64
+  (let ((avail (fx- blen pos)))
+    (if (fx< avail 2)
+      avail
+      (let* ((b1 (byte buf (fx+ pos 1)))
+             (mask-sz (if (not (fx= (fxand b1 128) 0)) 4 0))
+             (len7 (fxand b1 127))
+             (hdr-cap (if (fx< avail 14) avail 14)))
+        (cond
+          ((fx<= len7 125)
+           (let ((flen (fx+ (fx+ 2 mask-sz) len7)))
+             (if (fx>= avail flen) flen hdr-cap)))
+          ((fx= len7 126)
+           (let ((hdr (fx+ 4 mask-sz)))
+             (if (fx< avail hdr)
+               hdr-cap
+               (let* ((plen (fxor (fxshl (byte buf (fx+ pos 2)) 8) (byte buf (fx+ pos 3))))
+                      (flen (fx+ hdr plen)))
+                 (if (and (fx>= plen 126) (fx<= plen max-frame) (fx>= avail flen)) flen hdr)))))
+          (t
+           (let ((hdr (fx+ 10 mask-sz)))
+             (if (fx< avail hdr)
+               hdr-cap
+               (let* ((b2 (byte buf (fx+ pos 2)))
+                      (hi (fxor (fxor (fxshl b2 24) (fxshl (byte buf (fx+ pos 3)) 16))
+                                (fxor (fxshl (byte buf (fx+ pos 4)) 8) (byte buf (fx+ pos 5)))))
+                      (lo (fxor (fxor (fxshl (byte buf (fx+ pos 6)) 24) (fxshl (byte buf (fx+ pos 7)) 16))
+                                (fxor (fxshl (byte buf (fx+ pos 8)) 8) (byte buf (fx+ pos 9))))))
+                 (if (and (fx< b2 128) (fx= hi 0) (fx> lo 65535) (fx<= lo max-frame)
+                          (fx>= avail (fx+ hdr lo)))
+                   (fx+ hdr lo)
+                   hdr))))))))))
+
+;; Read TCP chunks into a reversed list until got >= need while draining pushes and checking idle-ns.
+(def- ws-read-until ((fd i64) (chunks (list str)) (got i64) (need i64) (idle-ns i64))
+  -> (res/Result str bool) (!io !actors)
+  (cond
+    ((fx>= got need) (res/Ok (bytes-concat (reverse chunks))))
+    ((not (drain-ws-pushes fd idle-ns)) (res/Err nil))
+    ((fx>= (net/acr-monotonic-ns) idle-ns)
+     (res/Err (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1001 "idle"))))
+    (t
+     (let ((chunk (net/acr-tcp-read-opt fd 4096 20)))
+       (cond
+         ((null chunk) (ws-read-until fd chunks got need idle-ns))
+         ((fx= (len chunk) 0) (res/Err t))
+         (t (ws-read-until fd (cons chunk chunks) (fx+ got (len chunk)) need idle-ns)))))))
+
+;; Service an upgraded RFC 6455 WebSocket connection with O(N) chunked reads and half-buffer compaction.
+(def- ws-conn-loop ((fd i64) (buf str) (pos i64) (frag ws/WsFragment) (idle-ns i64)) -> bool (!io !actors)
   (cond
     ((not (drain-ws-pushes fd idle-ns)) nil)
     ((fx>= (net/acr-monotonic-ns) idle-ns)
      (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1001 "idle")))
     (t
-     (match (ws/ws-decode-message-frame buf t 65536 frag)
-       ((ws/WsNeedMore _)
-        (let ((chunk (net/acr-tcp-read-opt fd 4096 20)))
-          (cond
-            ((null chunk) (ws-conn-loop fd buf frag idle-ns))
-            ((fx= (len chunk) 0) t)
-            (t (ws-conn-loop fd (cat buf chunk) frag idle-ns)))))
-       ((ws/WsErr code msg)
-        (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code msg)))
-       ((ws/WsFrame f consumed)
-        (match (ws/ws-fragment-step frag f 65536)
-          ((res/Err code) (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code "invalid")))
-          ((res/Ok next)
-           (let ((op (ws/wsframedata-opcode f))
-                 (pl (ws/wsframedata-payload f)))
-             (cond
-               ((fx= op (ws/WS-OP-CLOSE)) (ws-send-ctl fd op pl))
-               ((and (fx= op (ws/WS-OP-PING)) (not (ws-send-ctl fd (ws/WS-OP-PONG) pl))) nil)
-               (t (ws-conn-loop fd (sub buf consumed (len buf)) next
-                    (fx+ (net/acr-monotonic-ns) 60000000000))))))))))))
+     (let* ((blen (len buf))
+            (avail (fx- blen pos))
+            (slen (ws-peek-slice-len buf pos blen 65536))
+            (frame-in
+              (cond
+                ((fx<= slen 0) "")
+                ((and (fx= pos 0) (fx= slen blen)) buf)
+                (t (sub buf pos (fx+ pos slen))))))
+       (match (ws/ws-decode-message-frame frame-in t 65536 frag)
+         ((ws/WsNeedMore need)
+          (let ((init-chunks (if (fx> avail 0) (list (if (fx= pos 0) buf (sub buf pos blen))) nil)))
+            (match (ws-read-until fd init-chunks avail need idle-ns)
+              ((res/Err done-ok) done-ok)
+              ((res/Ok nbuf) (ws-conn-loop fd nbuf 0 frag idle-ns)))))
+         ((ws/WsErr code msg)
+          (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code msg)))
+         ((ws/WsFrame f consumed)
+          (match (ws/ws-fragment-step frag f 65536)
+            ((res/Err code) (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code "invalid")))
+            ((res/Ok next)
+             (let ((op (ws/wsframedata-opcode f))
+                   (pl (ws/wsframedata-payload f)))
+               (cond
+                 ((fx= op (ws/WS-OP-CLOSE)) (ws-send-ctl fd op pl))
+                 ((and (fx= op (ws/WS-OP-PING)) (not (ws-send-ctl fd (ws/WS-OP-PONG) pl))) nil)
+                 (t
+                  (let* ((npos (fx+ pos consumed))
+                         (nidle (fx+ (net/acr-monotonic-ns) 60000000000)))
+                    (cond
+                      ((fx>= npos blen) (ws-conn-loop fd "" 0 next nidle))
+                      ((fx>= (fxshl npos 1) blen) (ws-conn-loop fd (sub buf npos blen) 0 next nidle))
+                      (t (ws-conn-loop fd buf npos next nidle)))))))))))))))
 
 ;; Handle RFC 6455 /ws upgrade with fail-closed loopback Host and Origin checks.
 (def- handle-ws-upgrade ((ctx AppCtx) (fd i64) (req wt/WebReq) (extra str)) -> bool (!io !actors)
@@ -713,7 +802,7 @@
              (let ((r101 (ws/ws-upgrade-response-bytes accept-key)))
                (if (write-all-tcp fd r101 0 (len r101) 2000)
                  (progn
-                   (ws-conn-loop fd extra (ws/ws-fragment-new) (fx+ (net/acr-monotonic-ns) 60000000000))
+                   (ws-conn-loop fd extra 0 (ws/ws-fragment-new) (fx+ (net/acr-monotonic-ns) 60000000000))
                    (send (appctx-hub ctx) (HubLeave me))
                    t)
                  (progn (send (appctx-hub ctx) (HubLeave me)) nil))))))))))

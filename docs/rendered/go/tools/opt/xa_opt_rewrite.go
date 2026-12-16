@@ -87,6 +87,28 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
+}
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -359,19 +381,19 @@ func xaoKeepVecTag(hd any, args any, oargs any) any {
 // Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
 // The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
 // local
-func xaoCost10Member(nids XaoIntList, raw XaoRawTable, red XaoIntSet, best int64) int64 {
+func xaoCost10Member(nids XaoIntList, rawPv [][]any, redPv []bool, best int64) int64 {
 	if (nids == nil) {
 		return best
 	} else {
 		nid := alHead(nids)
-		if (((best >= 0) && (nid >= best)) || alHas(red, nid)) {
-			return xaoCost10Member(alTail(nids), raw, red, best)
+		if (((best >= 0) && (nid >= best)) || alTruthy(pvecRef(redPv, nid))) {
+			return xaoCost10Member(alTail(nids), rawPv, redPv, best)
 		} else {
-			enode := xaoNdEnode(alGet(raw, nid))
+			enode := xaoNdEnode(pvecRef(rawPv, nid))
 			return xaoCost10Member(
 				alTail(nids),
-				raw,
-				red,
+				rawPv,
+				redPv,
 				func() any {
 					if (alEq(alHead(enode), alSym("leaf")) ||
 						((alHead(alTail(alTail(enode))) == nil) &&
@@ -390,7 +412,8 @@ func xaoCost10Member(nids XaoIntList, raw XaoRawTable, red XaoIntSet, best int64
 // local
 func xaoExtractRoot(rootNid int64, eg []any, impureFns any, shadow XaoShadowSet) (int64, []any) {
 	cid := xaoFind(rootNid, xaoEgUf(eg))
-	best := xaoCost10Member(alGet(xaoEgClasses(eg), cid), xaoEgRaw(eg), xaoEgReduced(eg), -1)
+	nids := func() any { if (cid < 0) { return nil }; return alVecGetOr(xaoEgClsPv(eg), cid, nil) }()
+	best := xaoCost10Member(nids, xaoEgRawPv(eg), xaoEgRedPv(eg), -1)
 	if (best >= 0) {
 		return best, eg
 	} else {
@@ -435,7 +458,7 @@ func xaoEgraphOptimizeSingleKCtx(expr any, laws any, maxIters any, nodeCap any, 
 					return nil
 				} else {
 					bestNid, eg3 := xaoExtractRoot(rootNid, eg2, impureFns, shadow)
-					nd := alGet(xaoEgRaw(eg3), bestNid)
+					nd := func() any { if (bestNid < 0) { return nil }; return alVecGetOr(xaoEgRawPv(eg3), bestNid, nil) }()
 					if (nd == nil) {
 						return nil
 					} else {

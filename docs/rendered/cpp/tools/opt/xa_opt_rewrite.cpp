@@ -405,6 +405,15 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I, typename D> inline auto al_vec_get_or(const C& c, const I& idx, const D& d) {
+  using DC = std::decay_t<C>;
+  if constexpr (requires { c.size(); c[std::size_t{0}]; } && !std::is_same_v<DC, std::string>) {
+    using E = typename DC::value_type;
+    const int64_t n = static_cast<int64_t>(c.size()), raw = al_int(idx), k = raw < 0 ? raw + n : raw;
+    return (k >= 0 && k < n) ? c[static_cast<std::size_t>(k)] : static_cast<E>(d);
+  } else { (void)c; (void)idx; return AlVal(d); }
+}
 template <typename X, typename C> inline bool al_member(const X& x, const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
     for (const auto& e : xs) { if (al_equal(x, e)) return true; }
@@ -687,19 +696,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
 /// The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
 // local
-[[nodiscard]] int64_t xao_cost10_member(XaoIntList nids, XaoRawTable raw, XaoIntSet red, int64_t best) {
+[[nodiscard]] int64_t xao_cost10_member(XaoIntList nids, std::vector<std::vector<AlVal>> raw_pv, std::vector<bool> red_pv, int64_t best) {
   if (al_is_null(nids)) {
     return best;
   } else {
     const auto nid = al_head(nids);
-    if (((best >= int64_t{0}) && (nid >= best)) || al_has(red, nid)) {
-      return xao_cost10_member(al_tail(nids), raw, red, best);
+    if (((best >= int64_t{0}) && (nid >= best)) || al_truthy(al_vec_ref(red_pv, nid))) {
+      return xao_cost10_member(al_tail(nids), raw_pv, red_pv, best);
     } else {
-      const auto enode = xao_nd_enode(al_get(raw, nid));
+      const auto enode = xao_nd_enode(al_vec_ref(raw_pv, nid));
       return xao_cost10_member(
         al_tail(nids),
-        raw,
-        red,
+        raw_pv,
+        red_pv,
         [&]() -> AlVal {
           if (al_eq(al_head(enode), al_sym("leaf")) ||
             (al_is_null(al_head(al_tail(al_tail(enode)))) &&
@@ -719,12 +728,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 // local
 [[nodiscard]] std::tuple<int64_t, std::vector<AlVal>> xao_extract_root(int64_t root_nid, std::vector<AlVal> eg, auto impure_fns, XaoShadowSet shadow) {
   const auto cid = xao_find(root_nid, xao_eg_uf(eg));
-  const auto best = xao_cost10_member(
-    al_narrow<XaoIntList>(al_get(xao_eg_classes(eg), cid)),
-    xao_eg_raw(eg),
-    xao_eg_reduced(eg),
-    int64_t{-1}
-  );
+  const auto nids = al_if((cid < int64_t{0}), [&]() { return nullptr; }, [&]() { return al_vec_get_or(xao_eg_cls_pv(eg), cid, nullptr); });
+  const auto best = xao_cost10_member(nids, xao_eg_raw_pv(eg), xao_eg_red_pv(eg), int64_t{-1});
   if (best >= int64_t{0}) {
     return std::make_tuple(best, eg);
   } else {
@@ -770,7 +775,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           return nullptr;
         } else {
           const auto [best_nid, eg3] = xao_extract_root(root_nid, eg2, impure_fns, al_narrow<XaoShadowSet>(shadow));
-          const auto nd = al_get(xao_eg_raw(eg3), best_nid);
+          const auto nd = al_if((best_nid < int64_t{0}), [&]() { return nullptr; }, [&]() { return al_vec_get_or(xao_eg_raw_pv(eg3), best_nid, nullptr); });
           if (al_is_null(nd)) {
             return nullptr;
           } else {

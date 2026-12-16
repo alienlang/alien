@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 173 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 
 #include <any>
@@ -381,6 +381,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -418,12 +425,60 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline auto al_vec_from_list(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
   else { (void)xs; return std::vector<AlVal>{}; }
 }
 inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+inline std::vector<uint8_t> al_u8_vec_make(int64_t n, int64_t v) { return std::vector<uint8_t>(static_cast<std::size_t>(n > 0 ? n : 0), static_cast<uint8_t>(v)); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
+template <typename C, typename V> inline C al_vec_push(C c, const V& v) {
+  using DC = std::decay_t<C>;
+  if constexpr (requires { typename DC::value_type; c.size(); c.push_back(std::declval<typename DC::value_type>()); } && !std::is_same_v<DC, std::string>) {
+    using E = typename DC::value_type;
+    using DV = std::decay_t<V>;
+    constexpr std::size_t max_len = std::is_same_v<E, uint8_t> ? 268435456u : ((std::is_same_v<E, int32_t> || std::is_same_v<E, float>) ? 134217724u : 33554432u);
+    if constexpr (std::is_same_v<E, uint8_t>) {
+      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error("u8-vec: expected integer");
+      const int64_t iv = static_cast<int64_t>(v);
+      if (iv < 0 || iv > 255) throw std::runtime_error("u8 out of range");
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<uint8_t>(iv));
+    } else if constexpr (std::is_same_v<E, int32_t>) {
+      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error("i32-vec: expected integer");
+      const int64_t iv = static_cast<int64_t>(v);
+      if (iv < -2147483648LL || iv > 2147483647LL) throw std::runtime_error("i32 out of range");
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<int32_t>(iv));
+    } else if constexpr (std::is_same_v<E, int64_t>) {
+      if constexpr (!std::is_integral_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error("i64-vec: expected integer");
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<int64_t>(v));
+    } else if constexpr (std::is_same_v<E, float> || std::is_same_v<E, double>) {
+      if constexpr (!std::is_arithmetic_v<DV> || std::is_same_v<DV, bool>) throw std::runtime_error("float-vec: expected number");
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<E>(v));
+    } else {
+      if (c.size() >= max_len) throw std::out_of_range("vector size limit exceeded");
+      c.push_back(static_cast<E>(v));
+    }
+    return c;
+  } else { (void)v; throw std::runtime_error("vec-push: expected vector"); }
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -516,7 +571,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xan_s_poly_def_pass_eqs(auto eqs, auto pmap, auto dsteps_rev, auto changed);
 [[nodiscard]] AlVal xan_s_poly_def_pass_muls(auto tids, auto terms, auto pmap, auto dsteps_rev, auto changed);
 [[nodiscard]] AlVal xan_s_scan_poly_strict(auto act, auto pmap, auto dsteps, auto st);
-[[nodiscard]] AlVal xan_s_pick_unit_var(auto cs, auto nl_vars, auto best);
+[[nodiscard]] AlVal xan_s_pick_unit_var(auto cs, std::vector<uint8_t> nl_vars, auto best);
 [[nodiscard]] AlVal xan_s_pick_best_var(XanIntlist vlist, std::vector<int64_t> cnt, std::unordered_map<int64_t, int64_t> big, auto best_v, auto best_score);
 [[nodiscard]] AlVal xan_s_lin_comb2(auto l1, auto w1, auto l2, auto w2);
 
@@ -1137,7 +1192,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Zero-trust kernel replayer verifying acyclic lin-def and mul-def polynomial substitutions against the CG bank.
-[[nodiscard]] AlVal xan_k_poly_replay_defs(auto steps, auto bank, auto bank_n, auto terms, auto pmap) {
+[[nodiscard]] AlVal xan_k_poly_replay_defs(auto steps, const std::vector<AlVal>& bank, auto bank_n, auto terms, auto pmap) {
   if (al_is_null(steps)) {
     return al_cons(true, pmap);
   } else {
@@ -1158,8 +1213,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         (i2 >= bank_n)) {
         return al_cons(nullptr, nullptr);
       } else {
-        const auto l1 = al_get(bank, i1);
-        const auto l2 = al_get(bank, i2);
+        const auto l1 = al_at(bank, i1);
+        const auto l2 = al_at(bank, i2);
         const auto s = xan_lin_add(l1, l2);
         if ((al_head(s) == int64_t{0}) &&
           al_is_null(al_tail(s)) &&
@@ -1201,7 +1256,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Zero-trust kernel check proving v1 = v2 via replayed linear and multiplicative polynomial definitions.
-[[nodiscard]] AlVal xan_k_check_poly_def_eq(auto bank, auto bank_n, auto terms, auto v1, auto v2, auto def_steps) {
+[[nodiscard]] AlVal xan_k_check_poly_def_eq(const std::vector<AlVal>& bank, auto bank_n, auto terms, auto v1, auto v2, auto def_steps) {
   if ((!(al_truthy(xan_term_is_int_p(v1, terms)))) ||
     (!(al_truthy(xan_term_is_int_p(v2, terms)))) ||
     (!al_truthy(xan_proper_list_p(def_steps)))) {
@@ -1674,21 +1729,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Kernel CG Bank Loader & Step Replayer
-/// Load initial linear inequality hypotheses into the kernel's 0-indexed CG proof bank.
-[[nodiscard]] AlVal xan_k_load_bank(auto hyps, auto idx, auto bank) {
+/// Load initial linear inequality hypotheses into the kernel's 0-indexed flat `!vec` CG proof bank.
+// !unique: bank: !vec, -> !vec
+[[nodiscard]] std::vector<AlVal> xan_k_load_bank(auto hyps, int64_t idx, std::vector<AlVal> bank) {
   if (al_is_null(hyps)) {
-    return al_cons(idx, bank);
+    return bank;
   } else {
     return xan_k_load_bank(
       al_tail(hyps),
       al_fx_add(idx, int64_t{1}),
-      al_put(bank, idx, al_head(hyps))
+      al_vec_set(bank, idx, al_head(hyps))
     );
   }
 }
 
 /// Kernel check computing a strictly positive-weight Farkas linear combination of existing bank inequalities.
-[[nodiscard]] AlVal xan_k_eval_comb(auto wlist, auto bank, auto bank_n, auto acc) {
+[[nodiscard]] AlVal xan_k_eval_comb(auto wlist, const std::vector<AlVal>& bank, auto bank_n, auto acc) {
   if (al_is_null(wlist)) {
     return al_cons(true, acc);
   } else if (!al_is_pair(wlist)) {
@@ -1703,7 +1759,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (al_tail(p) > int64_t{0}))) {
       return al_cons(nullptr, nullptr);
     } else {
-      const auto scaled = xan_lin_scale(al_get(bank, al_head(p)), al_tail(p));
+      const auto scaled = xan_lin_scale(al_at(bank, al_head(p)), al_tail(p));
       return xan_k_eval_comb(al_tail(wlist), bank, bank_n, xan_lin_add(acc, scaled));
     }
   }
@@ -1725,7 +1781,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Kernel McCormick step: re-derive the bilinear envelope for mv = va*vb from two unit bounds in the bank (nil rejects).
-[[nodiscard]] AlVal xan_k_cg_mccormick(auto st, auto bank, auto bank_n, auto terms) {
+[[nodiscard]] AlVal xan_k_cg_mccormick(auto st, const std::vector<AlVal>& bank, auto bank_n, auto terms) {
   const auto mv = al_nth(int64_t{1}, st);
   const auto i1 = al_nth(int64_t{2}, st);
   const auto i2 = al_nth(int64_t{3}, st);
@@ -1748,8 +1804,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       if (!(al_truthy(xan_term_is_int_p(va, terms)) && al_truthy(xan_term_is_int_p(vb, terms)))) {
         return nullptr;
       } else {
-        const auto b1 = xan_k_extract_unit_bound(al_get(bank, i1), va);
-        const auto b2 = xan_k_extract_unit_bound(al_get(bank, i2), vb);
+        const auto b1 = xan_k_extract_unit_bound(al_at(bank, i1), va);
+        const auto b2 = xan_k_extract_unit_bound(al_at(bank, i2), vb);
         if (al_is_null(b1) || al_is_null(b2)) {
           return nullptr;
         } else {
@@ -1768,7 +1824,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Kernel mul-const step: (mul-const mvar which-arg idx-le idx-ge side) pins one factor to c by two opposite unit bounds.
-[[nodiscard]] AlVal xan_k_cg_mul_const(auto st, auto bank, auto bank_n, auto terms) {
+[[nodiscard]] AlVal xan_k_cg_mul_const(auto st, const std::vector<AlVal>& bank, auto bank_n, auto terms) {
   const auto mv = al_nth(int64_t{1}, st);
   const auto wa = al_nth(int64_t{2}, st);
   const auto i1 = al_nth(int64_t{3}, st);
@@ -1799,8 +1855,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       } else {
         const auto vc = al_if((wa == int64_t{0}), [&]() { return va; }, [&]() { return vb; });
         const auto vo = al_if((wa == int64_t{0}), [&]() { return vb; }, [&]() { return va; });
-        const auto b1 = xan_k_extract_unit_bound(al_get(bank, i1), vc);
-        const auto b2 = xan_k_extract_unit_bound(al_get(bank, i2), vc);
+        const auto b1 = xan_k_extract_unit_bound(al_at(bank, i1), vc);
+        const auto b2 = xan_k_extract_unit_bound(al_at(bank, i2), vc);
         if ((!al_is_null(b1)) &&
           (!al_is_null(b2)) &&
           (al_head(b1) == int64_t{1}) &&
@@ -1927,7 +1983,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Kernel fdiv-var step: (fdiv-var qv rv pv idx-sign which) floor division by a sign-bounded variable divisor.
-[[nodiscard]] AlVal xan_k_cg_fdiv_var(auto st, auto bank, auto bank_n, auto terms) {
+[[nodiscard]] AlVal xan_k_cg_fdiv_var(auto st, const std::vector<AlVal>& bank, auto bank_n, auto terms) {
   const auto qv = al_nth(int64_t{1}, st);
   const auto rv = al_nth(int64_t{2}, st);
   const auto pv = al_nth(int64_t{3}, st);
@@ -1963,7 +2019,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       const auto va = al_at_c<1>(tq);
       const auto vd = al_at_c<2>(tq);
-      const auto sb = xan_k_extract_unit_bound(al_get(bank, isign), vd);
+      const auto sb = xan_k_extract_unit_bound(al_at(bank, isign), vd);
       const auto is_pos = ((!al_is_null(sb)) && (al_head(sb) == int64_t{-1}) && (al_tail(sb) >= int64_t{1}));
       const auto is_neg = ((!al_is_null(sb)) && (al_head(sb) == int64_t{1}) && (al_tail(sb) >= int64_t{1}));
       if (!(al_truthy(is_pos) || al_truthy(is_neg))) {
@@ -1990,7 +2046,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Kernel poly-eq / teq-le steps: an equality v1 = v2 justified by polynomial definitions or a term-equality proof.
-[[nodiscard]] AlVal xan_k_cg_eq_step(auto st, auto tag, auto bank, auto bank_n, auto hyps_le, auto hyps_teq, auto terms, auto depth) {
+[[nodiscard]] AlVal xan_k_cg_eq_step(auto st, auto tag, const std::vector<AlVal>& bank, auto bank_n, auto hyps_le, auto hyps_teq, auto terms, auto depth) {
   const auto v1 = al_nth(int64_t{1}, st);
   const auto v2 = al_nth(int64_t{2}, st);
   const auto pf = al_nth(int64_t{3}, st);
@@ -2030,7 +2086,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Derive the linear fact of one certificate step against the current bank, or nil when the kernel rejects it.
-[[nodiscard]] AlVal xan_k_cg_step(auto st, auto bank, auto bank_n, auto hyps_le, auto hyps_teq, auto terms, auto depth) {
+[[nodiscard]] AlVal xan_k_cg_step(auto st, const std::vector<AlVal>& bank, auto bank_n, auto hyps_le, auto hyps_teq, auto terms, auto depth) {
   const auto tag = al_if((al_is_pair(st) && al_truthy(xan_proper_list_p(st))), [&]() { return al_head(st); }, [&]() { return nullptr; });
   const auto n = al_if((al_is_pair(st) && al_truthy(xan_proper_list_p(st))), [&]() { return xan_proper_list_len(st); }, [&]() { return int64_t{0}; });
   if (al_eq(tag, al_sym("comb")) &&
@@ -2053,7 +2109,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (d > int64_t{0}))) {
       return nullptr;
     } else {
-      return xan_lin_cg_div(al_get(bank, idx), d);
+      return xan_lin_cg_div(al_at(bank, idx), d);
     }
   } else if (al_eq(tag, al_sym("mccormick")) && (n == int64_t{4})) {
     return xan_k_cg_mccormick(st, bank, bank_n, terms);
@@ -2074,25 +2130,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Zero-trust kernel step replayer verifying comb, div, mccormick, mul-const, mul-sq, fdiv/fmod, poly-eq, and teq-le deductions.
-[[nodiscard]] AlVal xan_k_replay_cg(auto steps, auto bank, auto bank_n, auto hyps_le, auto hyps_teq, auto terms, auto depth) {
+/// Zero-trust kernel step replayer verifying CG deductions in place on a flat `!vec` bank and checking `cidx`.
+// !unique: bank: !vec
+[[nodiscard]] bool xan_k_replay_cg(auto steps, std::vector<AlVal> bank, int64_t bank_n, auto hyps_le, auto hyps_teq, auto terms, auto depth, auto cidx) {
   if (al_is_null(steps)) {
-    return al_cons(true, al_cons(bank_n, bank));
+    return ((cidx >= int64_t{0}) &&
+      (cidx < bank_n) &&
+      al_truthy(xan_lin_is_contra_p(al_at(bank, cidx))));
   } else if (!al_is_pair(steps)) {
-    return al_cons(nullptr, nullptr);
+    return false;
   } else {
     const auto res = xan_k_cg_step(al_head(steps), bank, bank_n, hyps_le, hyps_teq, terms, depth);
     if (al_is_null(res)) {
-      return al_cons(nullptr, nullptr);
+      return false;
     } else {
       return xan_k_replay_cg(
         al_tail(steps),
-        al_put(bank, bank_n, res),
+        al_vec_set(bank, bank_n, res),
         al_fx_add(bank_n, int64_t{1}),
         hyps_le,
         hyps_teq,
         terms,
-        depth
+        depth,
+        cidx
       );
     }
   }
@@ -2175,27 +2235,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
           }
         );
       } else {
-        const auto loaded = xan_k_load_bank(hyps_le, int64_t{0}, AlMap{});
-        const auto rr = xan_k_replay_cg(
-          steps,
-          al_tail(loaded),
-          al_head(loaded),
-          hyps_le,
-          hyps_teq,
-          terms,
-          depth
-        );
-        return al_and(
-          al_head(rr),
-          [&]() -> AlVal {
-            return al_and(
-              (cidx < al_head(al_tail(rr))),
-              [&]() -> AlVal {
-                return xan_lin_is_contra_p(al_get(al_tail(al_tail(rr)), cidx));
-              }
-            );
-          }
-        );
+        const auto nh = xan_proper_list_len(hyps_le);
+        const auto ns = xan_proper_list_len(steps);
+        const auto tot = al_fx_add(nh, ns);
+        if (cidx >= tot) {
+          return nullptr;
+        } else {
+          const std::vector<AlVal> b0 = xan_k_load_bank(hyps_le, int64_t{0}, al_vec_make(tot, nullptr)); // !unique
+          return xan_k_replay_cg(steps, b0, nh, hyps_le, hyps_teq, terms, depth, cidx);
+        }
       }
     } else if (al_eq(tag, al_sym("split")) && (xan_proper_list_len(cert) == int64_t{5})) {
       const auto lexpr = al_nth(int64_t{1}, cert);
@@ -2274,13 +2322,54 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Append a directed equality-proof edge to one node's adjacency list in the CC proof graph.
-[[nodiscard]] AlVal xan_s_adj_add_one(auto adj, auto a, auto b, auto pf) {
-  return al_put(adj, a, al_cons(al_cons(b, pf), al_get(adj, a)));
+/// Push `n` `nil` slots onto persistent vector `pv` for dense adjacency initialization or growth.
+// local
+[[nodiscard]] std::vector<AlVal> xan_s_pvec_fill_nil(int64_t n, std::vector<AlVal> pv) {
+  if (n <= int64_t{0}) {
+    return pv;
+  } else {
+    return xan_s_pvec_fill_nil(al_fx_sub(n, int64_t{1}), al_vec_push(pv, nullptr));
+  }
+}
+
+/// Construct an empty dense CC proof graph with capacity `cap` (materializing its `pvec` on first edge).
+// local
+[[nodiscard]] std::vector<AlVal> xan_s_adj_empty(int64_t cap) {
+  return std::vector<AlVal>{cap, nullptr, nullptr};
+}
+
+/// Read the incident equality-proof edge list of node `u` in `adj` (nil when absent or empty).
+// local
+[[nodiscard]] std::vector<AlVal> xan_s_adj_edges(std::vector<AlVal> adj, int64_t u) {
+  const auto pv = al_at_c<2>(adj);
+  if (al_is_null(pv) || (u < int64_t{0}) || (u >= al_at_c<0>(adj))) {
+    return {};
+  } else {
+    return al_vec_ref(pv, u);
+  }
+}
+
+/// Append a directed equality-proof edge to one node's adjacency list in the dense CC proof graph.
+[[nodiscard]] std::vector<AlVal> xan_s_adj_add_one(std::vector<AlVal> adj, int64_t a, int64_t b, auto pf) {
+  const auto cap0 = al_at_c<0>(adj);
+  const auto cap = al_if((a >= cap0), [&]() { return al_fx_add(a, int64_t{1}); }, [&]() { return cap0; });
+  const auto pv0 = al_at_c<2>(adj);
+  const auto pv1 = [&]() -> AlVal {
+    if (al_is_null(pv0)) {
+      return xan_s_pvec_fill_nil(cap, pvec_empty());
+    } else if (cap > cap0) {
+      return xan_s_pvec_fill_nil(al_fx_sub(cap, cap0), pv0);
+    } else {
+      return pv0;
+    }
+  }();
+  const auto old = al_vec_ref(pv1, a);
+  const auto act = al_if(al_is_null(old), [&]() { return al_cons(a, al_at_c<1>(adj)); }, [&]() { return al_at_c<1>(adj); });
+  return std::vector<AlVal>{cap, act, al_vec_set(pv1, a, al_cons(al_cons(b, pf), old))};
 }
 
 /// Insert a bidirectional equality proof edge (forward and sym) into the CC proof graph.
-[[nodiscard]] AlVal xan_s_adj_add(auto adj, auto a, auto b, auto pf) {
+[[nodiscard]] std::vector<AlVal> xan_s_adj_add(std::vector<AlVal> adj, int64_t a, int64_t b, auto pf) {
   if (a == b) {
     return adj;
   } else {
@@ -2289,7 +2378,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Seed the congruence-closure proof graph with all path term-equality hypotheses.
-[[nodiscard]] AlVal xan_s_cc_init_hyps(auto hyps_teq, auto adj) {
+[[nodiscard]] std::vector<AlVal> xan_s_cc_init_hyps(auto hyps_teq, std::vector<AlVal> adj) {
   if (al_is_null(hyps_teq)) {
     return adj;
   } else {
@@ -2301,14 +2390,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// O(1) amortized two-stack BFS shortest path from src to dst in adj -> proof or nil
-[[nodiscard]] AlVal xan_s_cc_bfs_step(auto edges, int64_t cur, auto pf, auto qfront, auto qback, int64_t dst, auto adj, XanIntuset visited) {
+/// O(1) amortized two-stack BFS shortest path from src to dst in dense `pv` with flat `!u8-vec` visited -> proof or nil.
+// !unique: visited: !u8-vec
+[[nodiscard]] AlVal xan_s_cc_bfs_step(auto edges, int64_t cur, auto pf, auto qfront, auto qback, int64_t dst, auto pv, std::vector<uint8_t> visited) {
   if (!al_is_null(edges)) {
     const auto e = al_head(edges);
     const auto nxt = al_head(e);
     const auto epf = al_tail(e);
-    if (al_has(visited, nxt)) {
-      return xan_s_cc_bfs_step(al_tail(edges), cur, pf, qfront, qback, dst, adj, visited);
+    if (al_vec_ref(visited, nxt) == int64_t{1}) {
+      return xan_s_cc_bfs_step(al_tail(edges), cur, pf, qfront, qback, dst, pv, visited);
     } else {
       const auto npf = al_if(al_eq(al_head(pf), al_sym("refl")), [&]() { return epf; }, [&]() { return al_list(al_sym("trans"), cur, pf, epf); });
       if (nxt == dst) {
@@ -2321,8 +2411,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           qfront,
           al_cons(al_cons(nxt, npf), qback),
           dst,
-          adj,
-          al_put(visited, nxt, true)
+          pv,
+          al_vec_set(visited, nxt, int64_t{1})
         );
       }
     }
@@ -2334,13 +2424,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return npf;
     } else {
       return xan_s_cc_bfs_step(
-        al_get(adj, ncur),
+        al_vec_ref(pv, ncur),
         ncur,
         npf,
         al_tail(qfront),
         qback,
         dst,
-        adj,
+        pv,
         visited
       );
     }
@@ -2352,7 +2442,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (ncur == dst) {
       return npf;
     } else {
-      return xan_s_cc_bfs_step(al_get(adj, ncur), ncur, npf, al_tail(nf), nullptr, dst, adj, visited);
+      return xan_s_cc_bfs_step(
+        al_vec_ref(pv, ncur),
+        ncur,
+        npf,
+        al_tail(nf),
+        nullptr,
+        dst,
+        pv,
+        visited
+      );
     }
   } else {
     return nullptr;
@@ -2360,23 +2459,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Query the CC proof graph for a shortest certified term-equality proof between two term IDs.
-[[nodiscard]] AlVal xan_s_cc_find_proof(auto adj, auto src, auto dst) {
+[[nodiscard]] AlVal xan_s_cc_find_proof(std::vector<AlVal> adj, int64_t src, int64_t dst) {
   if (src == dst) {
     return al_list(al_sym("refl"), src);
-  } else if ((al_len(adj) == int64_t{0}) ||
-    al_is_null(al_get(adj, src)) ||
-    al_is_null(al_get(adj, dst))) {
+  } else if (al_is_null(al_at_c<1>(adj)) ||
+    al_list_empty(xan_s_adj_edges(adj, src)) ||
+    al_list_empty(xan_s_adj_edges(adj, dst))) {
     return nullptr;
   } else {
-    const XanIntuset v0 = al_put(AlMap{}, src, true);
+    const auto pv = al_at_c<2>(adj);
+    const std::vector<uint8_t> v0 = al_vec_set(al_u8_vec_make(al_at_c<0>(adj), int64_t{0}), src, int64_t{1}); // !unique
     return xan_s_cc_bfs_step(
-      al_get(adj, src),
-      al_narrow<int64_t>(src),
+      al_vec_ref(pv, src),
+      src,
       al_list(al_sym("refl"), src),
       nullptr,
       nullptr,
-      al_narrow<int64_t>(dst),
-      adj,
+      dst,
+      pv,
       v0
     );
   }
@@ -2407,7 +2507,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return xan_s_cc_add_struct_projs(
             al_tail(tids),
             terms,
-            xan_s_adj_add(adj, tid, al_nth(fi, al_at_c<2>(da)), al_list(al_sym("struct-proj"), fi))
+            xan_s_adj_add(
+              al_narrow<std::vector<AlVal>>(adj),
+              tid,
+              al_nth(fi, al_at_c<2>(da)),
+              al_list(al_sym("struct-proj"), fi)
+            )
           );
         } else {
           return xan_s_cc_add_struct_projs(al_tail(tids), terms, adj);
@@ -2472,7 +2577,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (al_is_null(a1) || al_is_null(a2)) {
     return al_cons(nullptr, nullptr);
   } else {
-    const auto p = xan_s_cc_find_proof(adj, al_head(a1), al_head(a2));
+    const auto p = xan_s_cc_find_proof(al_narrow<std::vector<AlVal>>(adj), al_head(a1), al_head(a2));
     if (al_is_null(p)) {
       return al_cons(nullptr, nullptr);
     } else {
@@ -2488,7 +2593,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto u1 = al_head(a1);
     const auto u2 = al_head(a2);
-    if (al_is_null(xan_s_cc_find_proof(adj, u1, u2))) {
+    if (al_is_null(xan_s_cc_find_proof(al_narrow<std::vector<AlVal>>(adj), u1, u2))) {
       return xan_s_cc_inj_fields(
         c1,
         c2,
@@ -2496,7 +2601,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_tail(a2),
         al_fx_add(idx, int64_t{1}),
         eq_c,
-        xan_s_adj_add(adj, u1, u2, al_list(al_sym("ctor-inj"), c1, c2, idx, eq_c)),
+        xan_s_adj_add(
+          al_narrow<std::vector<AlVal>>(adj),
+          u1,
+          u2,
+          al_list(al_sym("ctor-inj"), c1, c2, idx, eq_c)
+        ),
         true
       );
     } else {
@@ -2521,7 +2631,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto id2 = al_head(rest);
     const auto d2 = al_get(terms, id2);
-    const auto existing = xan_s_cc_find_proof(adj, id1, id2);
+    const auto existing = xan_s_cc_find_proof(al_narrow<std::vector<AlVal>>(adj), al_narrow<int64_t>(id1), id2);
     if (!al_is_null(existing)) {
       if (al_is_pair(al_at_c<1>(d1)) && al_eq(al_head(al_at_c<1>(d1)), al_sym("ctor"))) {
         const auto ir = xan_s_cc_inj_fields(
@@ -2546,7 +2656,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           d1,
           al_tail(rest),
           terms,
-          xan_s_adj_add(adj, id1, id2, al_list(al_sym("congr"), al_tail(ar))),
+          xan_s_adj_add(
+            al_narrow<std::vector<AlVal>>(adj),
+            al_narrow<int64_t>(id1),
+            id2,
+            al_list(al_sym("congr"), al_tail(ar))
+          ),
           true
         );
       } else {
@@ -2598,7 +2713,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return nullptr;
   } else {
     const auto p = al_head(hyps_tne);
-    const auto pf = xan_s_cc_find_proof(adj, al_head(p), al_tail(p));
+    const auto pf = xan_s_cc_find_proof(al_narrow<std::vector<AlVal>>(adj), al_head(p), al_tail(p));
     if (!al_is_null(pf)) {
       return al_list(al_sym("teq-contra"), al_head(p), al_tail(p), pf);
     } else {
@@ -2607,98 +2722,313 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Search for a CC equality proof between one term and any later semantically disjoint term.
-[[nodiscard]] AlVal xan_s_cc_check_disjoint_inner(auto id1, auto rest, auto terms, auto adj) {
-  if (al_is_null(rest)) {
+/// Classify a term ID into its exact disjointness bucket (`0`=ctor, `1`=bool-lit, `2`=str lit, `3`=sym lit) or nil.
+// local
+[[nodiscard]] AlVal xan_s_disjoint_tag(auto id, auto terms) {
+  if (!(al_has(terms, id))) {
     return nullptr;
   } else {
-    const auto id2 = al_head(rest);
-    if (al_truthy(xan_terms_disjoint_p(id1, id2, terms))) {
-      const auto pf = xan_s_cc_find_proof(adj, id1, id2);
-      if (!al_is_null(pf)) {
-        return al_list(al_sym("ctor-disjoint"), id1, id2, pf);
+    const auto d = al_get(terms, id);
+    if (!(al_eq(al_at_c<0>(d), al_sym("app")))) {
+      return nullptr;
+    } else {
+      const auto op = al_at_c<1>(d);
+      if (!al_is_pair(op)) {
+        return nullptr;
       } else {
-        return xan_s_cc_check_disjoint_inner(id1, al_tail(rest), terms, adj);
+        const auto hd = al_head(op);
+        if (al_eq(hd, al_sym("ctor"))) {
+          return al_cons(int64_t{0}, al_tail(op));
+        } else if (al_eq(hd, al_sym("bool-lit"))) {
+          return al_cons(int64_t{1}, al_tail(op));
+        } else if (al_eq(hd, al_sym("lit"))) {
+          const auto k = al_at_c<3>(d);
+          if (al_eq(k, al_sym("str"))) {
+            return al_cons(int64_t{2}, al_tail(op));
+          } else if (al_eq(k, al_sym("sym"))) {
+            return al_cons(int64_t{3}, al_tail(op));
+          } else {
+            return nullptr;
+          }
+        } else {
+          return nullptr;
+        }
       }
-    } else {
-      return xan_s_cc_check_disjoint_inner(id1, al_tail(rest), terms, adj);
     }
   }
 }
 
-/// Check all pairs in a term list for disjoint-constructor/constant conflicts connected in the congruence graph.
-[[nodiscard]] AlVal xan_s_cc_check_disjoint_list(auto tids, auto terms, auto adj) {
-  if (al_is_null(tids) || al_is_null(al_tail(tids))) {
-    return nullptr;
+/// Record node `u` into the 4-bucket component summary `seen`; returns `(conflict-id . seen2)` (`-1` if no conflict).
+// local
+[[nodiscard]] std::pair<int64_t, std::vector<AlVal>> xan_s_disjoint_record(int64_t u, auto terms, std::vector<AlVal> seen) {
+  const auto tg = xan_s_disjoint_tag(u, terms);
+  if (al_is_null(tg)) {
+    return std::pair<int64_t, std::vector<AlVal>>{int64_t{-1}, seen};
   } else {
-    const auto r = xan_s_cc_check_disjoint_inner(al_head(tids), al_tail(tids), terms, adj);
-    if (!al_is_null(r)) {
-      return r;
+    const auto k = al_head(tg);
+    const auto val = al_tail(tg);
+    const auto hit = al_at(seen, k);
+    if (al_is_null(hit)) {
+      return std::pair<int64_t, std::vector<AlVal>>{int64_t{-1}, al_vec_set(seen, k, al_cons(u, val))};
+    } else if (al_truthy(((k <= int64_t{1}) ? (!(al_eq(al_tail(hit), val))) : (!(al_equal(al_tail(hit), val)))))) {
+      return std::pair<int64_t, std::vector<AlVal>>{al_head(hit), seen};
     } else {
-      return xan_s_cc_check_disjoint_list(al_tail(tids), terms, adj);
+      return std::pair<int64_t, std::vector<AlVal>>{int64_t{-1}, seen};
     }
   }
 }
 
-/// Scan all term pairs for a CC equality between distinct constructors/literals, emitting 'ctor-disjoint.
-[[nodiscard]] AlVal xan_s_cc_check_disjoint([[maybe_unused]] auto tids, auto terms, auto adj) {
-  if (al_len(adj) == int64_t{0}) {
-    return nullptr;
-  } else {
-    return xan_s_cc_check_disjoint_list(al_map_keys(adj), terms, adj);
-  }
-}
-
-/// Collect connected int pairs from CC to bridge into LIA
-[[nodiscard]] AlVal xan_s_cc_collect_int_eqs_inner(auto id1, auto rest, auto terms, auto adj, auto acc) {
-  if (al_is_null(rest)) {
-    return acc;
-  } else {
-    const auto id2 = al_head(rest);
-    if (al_truthy(xan_term_is_int_p(id2, terms))) {
-      const auto pf = xan_s_cc_find_proof(adj, id1, id2);
-      if (!al_is_null(pf)) {
-        return xan_s_cc_collect_int_eqs_inner(
-          id1,
-          al_tail(rest),
+/// Single-pass O(V+E) spanning-forest BFS detecting any semantically disjoint pair within a connected CC component.
+// local
+// !unique: visited: !u8-vec
+[[nodiscard]] AlVal xan_s_cc_disjoint_forest(auto nodes, auto edges, auto qf, auto qb, auto seen, auto terms, auto pv, std::vector<uint8_t> visited) {
+  if (!al_is_null(edges)) {
+    const auto nxt = al_head(al_head(edges));
+    if (al_vec_ref(visited, nxt) == int64_t{1}) {
+      return xan_s_cc_disjoint_forest(nodes, al_tail(edges), qf, qb, seen, terms, pv, visited);
+    } else {
+      const auto rec = xan_s_disjoint_record(nxt, terms, al_narrow<std::vector<AlVal>>(seen));
+      if (al_head(rec) >= int64_t{0}) {
+        return al_cons(al_head(rec), nxt);
+      } else {
+        return xan_s_cc_disjoint_forest(
+          nodes,
+          al_tail(edges),
+          qf,
+          al_cons(nxt, qb),
+          al_tail(rec),
           terms,
-          adj,
-          al_cons(std::vector<AlVal>{id1, id2, pf}, acc)
+          pv,
+          al_vec_set(visited, nxt, int64_t{1})
         );
-      } else {
-        return xan_s_cc_collect_int_eqs_inner(id1, al_tail(rest), terms, adj, acc);
       }
-    } else {
-      return xan_s_cc_collect_int_eqs_inner(id1, al_tail(rest), terms, adj, acc);
     }
-  }
-}
-
-/// Collect integer-typed term pairs made equal by congruence closure for Nelson-Oppen propagation into the LIA solver.
-[[nodiscard]] AlVal xan_s_cc_collect_int_eqs_list(auto tids, auto terms, auto adj, auto acc) {
-  if (al_is_null(tids) || al_is_null(al_tail(tids))) {
-    return acc;
-  } else {
-    const auto id1 = al_head(tids);
-    if (al_truthy(xan_term_is_int_p(id1, terms))) {
-      return xan_s_cc_collect_int_eqs_list(
-        al_tail(tids),
+  } else if (!al_is_null(qf)) {
+    return xan_s_cc_disjoint_forest(
+      nodes,
+      al_vec_ref(pv, al_head(qf)),
+      al_tail(qf),
+      qb,
+      seen,
+      terms,
+      pv,
+      visited
+    );
+  } else if (!al_is_null(qb)) {
+    const auto nf = al_reverse(qb);
+    return xan_s_cc_disjoint_forest(
+      nodes,
+      al_vec_ref(pv, al_head(nf)),
+      al_tail(nf),
+      nullptr,
+      seen,
+      terms,
+      pv,
+      visited
+    );
+  } else if (!al_is_null(nodes)) {
+    const auto r = al_head(nodes);
+    if (al_vec_ref(visited, r) == int64_t{1}) {
+      return xan_s_cc_disjoint_forest(
+        al_tail(nodes),
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
         terms,
-        adj,
-        xan_s_cc_collect_int_eqs_inner(id1, al_tail(tids), terms, adj, acc)
+        pv,
+        visited
       );
     } else {
-      return xan_s_cc_collect_int_eqs_list(al_tail(tids), terms, adj, acc);
+      const auto tg = xan_s_disjoint_tag(r, terms);
+      if (al_is_null(tg)) {
+        return xan_s_cc_disjoint_forest(
+          al_tail(nodes),
+          nullptr,
+          nullptr,
+          nullptr,
+          nullptr,
+          terms,
+          pv,
+          visited
+        );
+      } else {
+        const auto s0 = al_vec_set(al_vec_make(int64_t{4}, nullptr), al_head(tg), al_cons(r, al_tail(tg)));
+        return xan_s_cc_disjoint_forest(
+          al_tail(nodes),
+          al_vec_ref(pv, r),
+          nullptr,
+          nullptr,
+          s0,
+          terms,
+          pv,
+          al_vec_set(visited, r, int64_t{1})
+        );
+      }
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Scan all connected CC components in O(V+E) for distinct constructors/literals, emitting 'ctor-disjoint on first conflict.
+[[nodiscard]] AlVal xan_s_cc_check_disjoint([[maybe_unused]] auto tids, auto terms, std::vector<AlVal> adj) {
+  const auto act = al_at_c<1>(adj);
+  if (al_is_null(act)) {
+    return nullptr;
+  } else {
+    const auto hit = xan_s_cc_disjoint_forest(
+      act,
+      nullptr,
+      nullptr,
+      nullptr,
+      nullptr,
+      terms,
+      al_at_c<2>(adj),
+      al_u8_vec_make(al_at_c<0>(adj), int64_t{0})
+    );
+    if (al_is_null(hit)) {
+      return nullptr;
+    } else {
+      const auto pf = xan_s_cc_find_proof(adj, al_head(hit), al_tail(hit));
+      if (al_is_null(pf)) {
+        return nullptr;
+      } else {
+        return al_list(al_sym("ctor-disjoint"), al_head(hit), al_tail(hit), pf);
+      }
     }
   }
 }
 
-/// Harvest all CC-proved equalities between integer-typed terms to bridge into the LIA solver.
-[[nodiscard]] AlVal xan_s_cc_collect_int_eqs([[maybe_unused]] auto tids, auto terms, auto adj, auto acc) {
-  if (al_len(adj) == int64_t{0}) {
+/// Single-pass O(V+E) spanning-forest BFS emitting spanning-star CC equalities between integer terms per component.
+// local
+// !unique: visited: !u8-vec
+[[nodiscard]] AlVal xan_s_cc_int_eqs_forest(auto nodes, int64_t root, auto edges, int64_t cur, auto pf, auto qf, auto qb, auto terms, auto pv, std::vector<uint8_t> visited, auto acc) {
+  if (!al_is_null(edges)) {
+    const auto e = al_head(edges);
+    const auto nxt = al_head(e);
+    const auto epf = al_tail(e);
+    if (al_vec_ref(visited, nxt) == int64_t{1}) {
+      return xan_s_cc_int_eqs_forest(
+        nodes,
+        root,
+        al_tail(edges),
+        cur,
+        pf,
+        qf,
+        qb,
+        terms,
+        pv,
+        visited,
+        acc
+      );
+    } else {
+      const auto npf = al_if(al_eq(al_head(pf), al_sym("refl")), [&]() { return epf; }, [&]() { return al_list(al_sym("trans"), cur, pf, epf); });
+      const auto nacc = al_if(al_truthy(xan_term_is_int_p(nxt, terms)), [&]() { return al_cons(std::vector<AlVal>{root, nxt, npf}, acc); }, [&]() { return acc; });
+      return xan_s_cc_int_eqs_forest(
+        nodes,
+        root,
+        al_tail(edges),
+        cur,
+        pf,
+        qf,
+        al_cons(al_cons(nxt, npf), qb),
+        terms,
+        pv,
+        al_vec_set(visited, nxt, int64_t{1}),
+        nacc
+      );
+    }
+  } else if (!al_is_null(qf)) {
+    const auto it = al_head(qf);
+    const auto ncur = al_head(it);
+    const auto npf = al_tail(it);
+    return xan_s_cc_int_eqs_forest(
+      nodes,
+      root,
+      al_vec_ref(pv, ncur),
+      ncur,
+      npf,
+      al_tail(qf),
+      qb,
+      terms,
+      pv,
+      visited,
+      acc
+    );
+  } else if (!al_is_null(qb)) {
+    const auto nf = al_reverse(qb);
+    const auto it = al_head(nf);
+    const auto ncur = al_head(it);
+    const auto npf = al_tail(it);
+    return xan_s_cc_int_eqs_forest(
+      nodes,
+      root,
+      al_vec_ref(pv, ncur),
+      ncur,
+      npf,
+      al_tail(nf),
+      nullptr,
+      terms,
+      pv,
+      visited,
+      acc
+    );
+  } else if (!al_is_null(nodes)) {
+    const auto r = al_head(nodes);
+    if ((al_vec_ref(visited, r) == int64_t{1}) || (!(al_truthy(xan_term_is_int_p(r, terms))))) {
+      return xan_s_cc_int_eqs_forest(
+        al_tail(nodes),
+        root,
+        nullptr,
+        cur,
+        pf,
+        nullptr,
+        nullptr,
+        terms,
+        pv,
+        visited,
+        acc
+      );
+    } else {
+      return xan_s_cc_int_eqs_forest(
+        al_tail(nodes),
+        r,
+        al_vec_ref(pv, r),
+        r,
+        al_list(al_sym("refl"), r),
+        nullptr,
+        nullptr,
+        terms,
+        pv,
+        al_vec_set(visited, r, int64_t{1}),
+        acc
+      );
+    }
+  } else {
+    return acc;
+  }
+}
+
+/// Harvest CC-proved spanning-star equalities between integer-typed terms in O(V+E) to bridge into the LIA solver.
+[[nodiscard]] AlVal xan_s_cc_collect_int_eqs([[maybe_unused]] auto tids, auto terms, std::vector<AlVal> adj, auto acc) {
+  const auto act = al_at_c<1>(adj);
+  if (al_is_null(act)) {
     return acc;
   } else {
-    return xan_s_cc_collect_int_eqs_list(al_map_keys(adj), terms, adj, acc);
+    return xan_s_cc_int_eqs_forest(
+      act,
+      int64_t{0},
+      nullptr,
+      int64_t{0},
+      nullptr,
+      nullptr,
+      nullptr,
+      terms,
+      al_at_c<2>(adj),
+      al_u8_vec_make(al_at_c<0>(adj), int64_t{0}),
+      acc
+    );
   }
 }
 
@@ -3888,7 +4218,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto it1 = al_head(ep);
     const auto it2 = al_tail(ep);
     const auto l1 = al_tail(it1);
-    const auto uv = xan_s_pick_unit_var(al_tail(l1), nl_vars, nullptr);
+    const auto uv = xan_s_pick_unit_var(al_tail(l1), al_narrow<std::vector<uint8_t>>(nl_vars), nullptr);
     if (!al_is_null(uv)) {
       return std::vector<AlVal>{al_head(uv), al_tail(uv), it1, it2};
     } else {
@@ -3897,14 +4227,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Return true when dense term ID `v` is flagged as participating in a nonlinear term inside `nlv`.
+// local
+[[nodiscard]] bool xan_s_nl_var_p(int64_t v, std::vector<uint8_t> nlv) {
+  return ((v >= int64_t{0}) && (v < al_len(nlv)) && (al_vec_ref(nlv, v) == int64_t{1}));
+}
+
 /// Select the largest-ID non-NL variable with coefficient +/-1 for Gaussian unit-equality elimination.
-[[nodiscard]] AlVal xan_s_pick_unit_var(auto cs, auto nl_vars, auto best) {
+[[nodiscard]] AlVal xan_s_pick_unit_var(auto cs, std::vector<uint8_t> nl_vars, auto best) {
   if (al_is_null(cs)) {
     return best;
   } else {
     const auto p = al_head(cs);
     if (((al_tail(p) == int64_t{1}) || (al_tail(p) == int64_t{-1})) &&
-      (!(al_has(nl_vars, al_head(p))))) {
+      (!(xan_s_nl_var_p(al_head(p), nl_vars)))) {
       if (al_is_null(best) || (al_head(p) > al_head(best))) {
         return xan_s_pick_unit_var(al_tail(cs), nl_vars, p);
       } else {
@@ -4478,9 +4814,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Single-pass classification of nonlinear terms:
+/// Mark term ID `i` in a dense `!u8-vec` membership bitmap if `i` lies in bounds.
+// local
+// !unique: v: !u8-vec, -> !u8-vec
+[[nodiscard]] std::vector<uint8_t> xan_s_u8_mark(std::vector<uint8_t> v, int64_t i) {
+  if ((i >= int64_t{0}) && (i < al_len(v))) {
+    return al_vec_set(v, i, int64_t{1});
+  } else {
+    return v;
+  }
+}
+
+/// Single-pass classification of nonlinear terms using a dense `!u8-vec` bitmap for `nl-vars`:
 /// (vec static-nl-tids dyn-nl-tids has-mul nl-vars)
-[[nodiscard]] std::vector<AlVal> xan_s_classify_nl_loop(XanIntlist tids, std::unordered_map<int64_t, AlVal> terms, XanIntlist snl, XanIntlist dnl, bool has_mul, XanIntuset nlv) {
+// !unique: nlv: !u8-vec
+[[nodiscard]] std::vector<AlVal> xan_s_classify_nl_loop(XanIntlist tids, std::unordered_map<int64_t, AlVal> terms, XanIntlist snl, XanIntlist dnl, bool has_mul, std::vector<uint8_t> nlv) {
   if (al_is_null(tids)) {
     return std::vector<AlVal>{al_reverse(snl), al_reverse(dnl), has_mul, nlv};
   } else {
@@ -4491,19 +4839,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto a = al_at_c<1>(td);
       const auto b = al_at_c<2>(td);
       const auto snl1 = al_if((a == b), [&]() { return al_cons(tid, snl); }, [&]() { return snl; });
-      const XanIntuset m1 = al_put(nlv, tid, true);
-      const XanIntuset m2 = al_put(m1, a, true);
-      const XanIntuset m3 = al_put(m2, b, true);
+      const std::vector<uint8_t> m1 = xan_s_u8_mark(nlv, tid); // !unique
+      const std::vector<uint8_t> m2 = xan_s_u8_mark(m1, a); // !unique
+      const std::vector<uint8_t> m3 = xan_s_u8_mark(m2, b); // !unique
       return xan_s_classify_nl_loop(al_tail(tids), terms, snl1, al_cons(tid, dnl), true, m3);
     } else if (al_eq(tag, al_sym("fdiv"))) {
-      const XanIntuset m1 = al_put(nlv, tid, true);
-      const XanIntuset m2 = al_put(m1, al_at_c<1>(td), true);
-      const XanIntuset m3 = al_put(m2, al_at_c<2>(td), true);
+      const std::vector<uint8_t> m1 = xan_s_u8_mark(nlv, tid); // !unique
+      const std::vector<uint8_t> m2 = xan_s_u8_mark(m1, al_at_c<1>(td)); // !unique
+      const std::vector<uint8_t> m3 = xan_s_u8_mark(m2, al_at_c<2>(td)); // !unique
       return xan_s_classify_nl_loop(al_tail(tids), terms, snl, al_cons(tid, dnl), has_mul, m3);
     } else if (al_eq(tag, al_sym("fmod"))) {
-      const XanIntuset m1 = al_put(nlv, tid, true);
-      const XanIntuset m2 = al_put(m1, al_at_c<1>(td), true);
-      const XanIntuset m3 = al_put(m2, al_at_c<2>(td), true);
+      const std::vector<uint8_t> m1 = xan_s_u8_mark(nlv, tid); // !unique
+      const std::vector<uint8_t> m2 = xan_s_u8_mark(m1, al_at_c<1>(td)); // !unique
+      const std::vector<uint8_t> m3 = xan_s_u8_mark(m2, al_at_c<2>(td)); // !unique
       return xan_s_classify_nl_loop(al_tail(tids), terms, snl, dnl, has_mul, m3);
     } else if (al_eq(tag, al_sym("fdiv-c")) || al_eq(tag, al_sym("fmod-c"))) {
       return xan_s_classify_nl_loop(al_tail(tids), terms, al_cons(tid, snl), dnl, has_mul, nlv);
@@ -4514,14 +4862,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Scan all term IDs to classify nonlinear subterms (squares, products, divisions) for nonlinear bound-tightening lemmas.
-[[nodiscard]] AlVal xan_s_classify_nl(auto all_tids, auto terms) {
+[[nodiscard]] AlVal xan_s_classify_nl(auto all_tids, auto terms, int64_t next_id) {
   return xan_s_classify_nl_loop(
     al_narrow<XanIntlist>(all_tids),
     al_narrow<std::unordered_map<int64_t, AlVal>>(terms),
     nullptr,
     nullptr,
     false,
-    AlMap{}
+    al_u8_vec_make(((next_id > int64_t{0}) ? next_id : int64_t{1}), int64_t{0})
   );
 }
 
@@ -4969,7 +5317,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               terms,
               nl_info,
               xan_s_adj_add(
-                adj,
+                al_narrow<std::vector<AlVal>>(adj),
                 tid,
                 x,
                 al_list(al_sym("vec-ref-set-same"), eq_ij, vlen_id, c_ge0, c_lt)
@@ -5010,7 +5358,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
             hyps_teq,
             terms,
             nl_info,
-            xan_s_adj_add(adj, tid, x, al_list(al_sym("vec-ref-make"), c_ge0, c_lt))
+            xan_s_adj_add(
+              al_narrow<std::vector<AlVal>>(adj),
+              tid,
+              x,
+              al_list(al_sym("vec-ref-make"), c_ge0, c_lt)
+            )
           );
         } else {
           return xan_s_cc_add_vec_axioms(al_tail(tids), all_tids, hyps_le, hyps_teq, terms, nl_info, adj);
@@ -5096,10 +5449,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Collect the minimal set of integer term IDs shared across congruence buckets, disequalities, and EUF edges to avoid wasteful Nelson-Oppen probing.
-[[nodiscard]] XanIntlist xan_s_cc_relevant_ints(std::vector<XanIntlist> buckets, std::vector<std::pair<int64_t, int64_t>> hyps_tne, std::unordered_map<int64_t, AlVal> adj, std::unordered_map<int64_t, AlVal> terms) {
+[[nodiscard]] XanIntlist xan_s_cc_relevant_ints(std::vector<XanIntlist> buckets, std::vector<std::pair<int64_t, int64_t>> hyps_tne, std::vector<AlVal> adj, std::unordered_map<int64_t, AlVal> terms) {
   const XanIntuset m0 = xan_s_add_buckets_int_args(buckets, terms, AlMap{});
   const XanIntuset m1 = xan_s_add_tne_ints(hyps_tne, terms, m0);
-  const XanIntuset m2 = al_if((al_len(adj) == int64_t{0}), [&]() { return m1; }, [&]() { return xan_s_add_adj_ints(al_map_keys(adj), terms, m1); });
+  const XanIntuset m2 = al_if(al_is_null(al_at_c<1>(adj)), [&]() { return m1; }, [&]() { return xan_s_add_adj_ints(al_at_c<1>(adj), terms, m1); });
   return al_map_keys(m2);
 }
 
@@ -5110,7 +5463,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return al_cons(chg, adj);
   } else {
     const auto id2 = al_head(rest);
-    if (al_is_null(xan_s_cc_find_proof(adj, id1, id2))) {
+    if (al_is_null(xan_s_cc_find_proof(al_narrow<std::vector<AlVal>>(adj), al_narrow<int64_t>(id1), id2))) {
       const auto clt = xan_s_prove_lia_only_ex(
         al_cons(xan_lin_lt(id1, id2), hyps_le),
         hyps_teq,
@@ -5159,7 +5512,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
             all_tids,
             terms,
             nl_info,
-            xan_s_adj_add(adj, id1, id2, al_list(al_sym("lia-eq"), clt, cgt)),
+            xan_s_adj_add(
+              al_narrow<std::vector<AlVal>>(adj),
+              al_narrow<int64_t>(id1),
+              id2,
+              al_list(al_sym("lia-eq"), clt, cgt)
+            ),
             true
           );
         }
@@ -5213,9 +5571,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Returns (cons 'ok cert) | (cons 'kernel-err msg) | (cons 'unproved nil)
 [[nodiscard]] AlVal xan_prove_refutation_core(auto hyps_le, auto hyps_teq, auto hyps_tne, auto next_id, auto terms) {
   const auto all_tids = xan_s_collect_tids_loop(al_narrow<int64_t>(next_id), nullptr);
-  const auto nl_info = xan_s_classify_nl(all_tids, terms);
+  const auto nl_info = xan_s_classify_nl(all_tids, terms, al_narrow<int64_t>(next_id));
   const auto buckets = xan_s_cc_build_buckets(all_tids, terms);
-  const auto adj0 = xan_s_cc_init_hyps(hyps_teq, AlMap{});
+  const auto adj0 = xan_s_cc_init_hyps(hyps_teq, xan_s_adj_empty(al_narrow<int64_t>(next_id)));
   const auto adj1 = xan_s_cc_add_struct_projs(all_tids, terms, adj0);
   const auto adj2 = xan_s_cc_add_vec_axioms(all_tids, all_tids, hyps_le, hyps_teq, terms, nl_info, adj1);
   const auto adj3 = xan_s_cc_saturate_buckets(buckets, terms, adj2, int64_t{5});

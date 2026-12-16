@@ -108,14 +108,14 @@
 
 ;; Return the cheapest possible root member directly: only a leaf or zero-argument shift can cost 10.
 ;; The smallest node ID still wins ties, exactly as in extraction. All other candidates need relaxation.
-(def- xao-cost10-member ((nids xao-int-list) (raw xao-raw-table) (red xao-int-set) (best i64)) -> i64
+(def- xao-cost10-member ((nids xao-int-list) (raw-pv (pvec vec)) (red-pv (pvec bool)) (best i64)) -> i64
   (if (null nids)
     best
     (let ((nid (car nids)))
-      (if (or (and (fx>= best 0) (fx>= nid best)) (has red nid))
-        (xao-cost10-member (cdr nids) raw red best)
-        (let ((enode (xao-nd-enode (get raw nid))))
-          (xao-cost10-member (cdr nids) raw red
+      (if (or (and (fx>= best 0) (fx>= nid best)) (pvec-ref red-pv nid))
+        (xao-cost10-member (cdr nids) raw-pv red-pv best)
+        (let ((enode (xao-nd-enode (pvec-ref raw-pv nid))))
+          (xao-cost10-member (cdr nids) raw-pv red-pv
             (if (or (eq (car enode) 'leaf)
                     (and (null (car (cddr enode)))
                          (or (eq (cadr enode) 'fxshl) (eq (cadr enode) 'fxshr))))
@@ -125,7 +125,8 @@
 ;; Resolve the known lower bound without a whole-graph table; otherwise use normal cycle-safe extraction.
 (def- xao-extract-root ((root-nid i64) (eg vec) impure-fns (shadow xao-shadow-set)) -> (values i64 vec)
   (let* ((cid (xao-find root-nid (xao-eg-uf eg)))
-         (best (xao-cost10-member (get (xao-eg-classes eg) cid) (xao-eg-raw eg) (xao-eg-reduced eg) -1)))
+         (nids (if (fx< cid 0) nil (pvec-get-or (xao-eg-cls-pv eg) cid nil)))
+         (best (xao-cost10-member nids (xao-eg-raw-pv eg) (xao-eg-red-pv eg) -1)))
     (if (fx>= best 0)
       (values best eg)
       (xao-extract-best cid (xao-compute-costs eg) eg (map) impure-fns shadow))))
@@ -154,7 +155,7 @@
                       (if (null (xao-eg-pedges eg2))
                         nil
                         (bind (best-nid eg3) (xao-extract-root root-nid eg2 impure-fns shadow)
-                          (let ((nd (get (xao-eg-raw eg3) best-nid)))
+                          (let ((nd (if (fx< best-nid 0) nil (pvec-get-or (xao-eg-raw-pv eg3) best-nid nil))))
                             (if (null nd)
                               nil
                               (let ((cand (xao-nd-expr nd)))

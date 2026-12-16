@@ -3302,8 +3302,8 @@ export function xaAirRaEcwBlks(ord: unknown, blks: unknown, dv: unknown, m: unkn
  * slots 16 and 17 (tie-children and edge-copy maps), and slot 18 (hot-end position excluding cold tail blocks for
  * active-range spill density).
  */
-export function xaAirRaLxLoopCx(cx: unknown, target: unknown, ord: unknown, blks: unknown, blkSpans: unknown, nv: unknown, ivs: unknown): unknown {
-  if (((nv >= 16777216n) || (!(al_truthy(xaAirRaHasAnyEcsP(ord, blks)))))) {
+export function xaAirRaLxLoopCx(cx: unknown, target: unknown, ord: unknown, blks: unknown, blkSpans: unknown, hasEcs: unknown, ivs: unknown, dv: unknown): unknown {
+  if ((!al_truthy(hasEcs))) {
     return cx;
   } else {
     const ch = xaAirRaChainMaps(ivs, new Map(), new Map());
@@ -3322,7 +3322,7 @@ export function xaAirRaLxLoopCx(cx: unknown, target: unknown, ord: unknown, blks
       al_vec_ref(cx, 11n),
       al_vec_ref(cx, 12n),
       al_vec_ref(cx, 13n),
-      xaAirRaEcwBlks(ord, blks, xaAirRaLoopDepths(ord, blks), new Map()),
+      xaAirRaEcwBlks(ord, blks, dv, new Map()),
       al_bool((!(al_equal(xaAirRaTgtName(target), "x86-64")))),
       head(ch),
       tail(ch),

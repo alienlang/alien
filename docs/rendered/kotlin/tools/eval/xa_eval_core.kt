@@ -2036,16 +2036,21 @@ fun xaeWirePack(`val`: Any?): Any? {
 }
 
 // Resolves a DAG wire slot (0 . literal) or (1 . node-id) against the unpacked node table.
-fun xaeDagResolve(sl: Any?, tbl: Map<Any?, Any?>): Any? {
+fun xaeDagResolve(sl: Any?, tbl: List<Any?>): Any? {
     if (sl.first == 0L) {
         return sl.second
     } else {
-        return tbl[sl.second]
+        val id = sl.second
+        if (fixnump(id) != null && id >= 0L && id < tbl.size) {
+            return tbl[id.toInt()]
+        } else {
+            return null
+        }
     }
 }
 
 // Resolves a list of DAG wire slots into a proper list of unpacked element values.
-fun xaeDagResolveList(sls: List<Any?>, tbl: Map<Any?, Any?>, acc: List<Any?>): List<Any?> {
+fun xaeDagResolveList(sls: List<Any?>, tbl: List<Any?>, acc: List<Any?>): List<Any?> {
     if (sls == null) {
         return reverse(acc)
     } else {
@@ -2054,7 +2059,7 @@ fun xaeDagResolveList(sls: List<Any?>, tbl: Map<Any?, Any?>, acc: List<Any?>): L
 }
 
 // Resolves a list of (k-slot . v-slot) pairs into a native host map.
-fun xaeDagResolveMap(kvs: List<Any?>, tbl: Map<Any?, Any?>, acc: Map<Any?, Any?>): Map<Any?, Any?> {
+fun xaeDagResolveMap(kvs: List<Any?>, tbl: List<Any?>, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (kvs == null) {
         return acc
     } else {
@@ -2068,7 +2073,7 @@ fun xaeDagResolveMap(kvs: List<Any?>, tbl: Map<Any?, Any?>, acc: Map<Any?, Any?>
 }
 
 // Resolves a list of (k-slot . v-slot) pairs into a (key . val) entry list for a nan-map.
-fun xaeDagResolveEntries(kvs: List<Any?>, tbl: Map<Any?, Any?>, acc: List<Any?>): List<Any?> {
+fun xaeDagResolveEntries(kvs: List<Any?>, tbl: List<Any?>, acc: List<Any?>): List<Any?> {
     if (kvs == null) {
         return reverse(acc)
     } else {
@@ -2082,7 +2087,8 @@ fun xaeDagResolveEntries(kvs: List<Any?>, tbl: Map<Any?, Any?>, acc: List<Any?>)
 }
 
 // Iteratively reconstructs a shared DAG from its bottom-up wire node table in O(N) steps without recursion.
-fun xaeWireUnpackDagLoop(nodes: List<Any?>, i: Long, n: Long, tbl: Map<Any?, Any?>): Map<Any?, Any?> {
+// !unique: tbl: !vec
+fun xaeWireUnpackDagLoop(nodes: List<Any?>, i: Long, n: Long, tbl: List<Any?>): List<Any?> {
     if (i >= n) {
         return tbl
     } else {
@@ -2107,7 +2113,7 @@ fun xaeWireUnpackDagLoop(nodes: List<Any?>, i: Long, n: Long, tbl: Map<Any?, Any
                 }
             }
         }
-        return xaeWireUnpackDagLoop(nodes, i + 1L, n, (tbl + (i to v)))
+        return xaeWireUnpackDagLoop(nodes, i + 1L, n, vecSet(tbl, i, v))
     }
 }
 
@@ -2115,7 +2121,8 @@ fun xaeWireUnpackDagLoop(nodes: List<Any?>, i: Long, n: Long, tbl: Map<Any?, Any
 fun xaeWireUnpack(`val`: Any?): Any? {
     if (vecp(`val`) && `val`.size == 3L && `val`[0] == "__xae_wire_dag" && vecp(`val`[2])) {
         val nodes = `val`[2]
-        val tbl = xaeWireUnpackDagLoop(nodes, 0L, nodes.size, emptyMap())
+        val n = nodes.size
+        val tbl = xaeWireUnpackDagLoop(nodes, 0L, n, List(n.toInt()) { null })
         return xaeDagResolve(`val`[1], tbl)
     } else {
         return `val`
