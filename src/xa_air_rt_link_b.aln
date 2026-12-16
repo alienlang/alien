@@ -164,6 +164,75 @@
     ((xa-air-rt-ref-uses-big-p (car refs)) t)
     (t (xa-air-rt-refs-use-big-p (cdr refs)))))
 
+;; True when every compile-time BigInt literal in `bigord` has fewer than `lim` decimal digits.
+(def- xa-air-rt-bigs-all-small-p (bigord lim)
+  (cond ((null bigord) t) ((fx>= (len (cdr (car bigord))) lim) nil) (t (xa-air-rt-bigs-all-small-p (cdr bigord) lim))))
+
+;; True when any string symbol in `refs` appears in space-delimited `set`.
+(def- xa-air-rt-refs-in-p (refs set)
+  (cond ((null refs) nil) ((and (stringp (car refs)) (xa-set-has (car refs) set)) t) (t (xa-air-rt-refs-in-p (cdr refs) set))))
+
+;; True when compiler-module type code `rt` may hold an arbitrary-precision BigInt (not strictly scalar/SIMD).
+(def- xa-air-rt-rt-may-big-p (rt)
+  (cond
+    ((or (null rt) (equal rt 0)) t)
+    ((or (equal rt 1) (not (stringp rt))
+         (xa-set-has rt " f64 str sym bool nil u8-vec i32-vec i64-vec f32-vec f64-vec ")) nil)
+    (t (or (xa-air-rt-diet-has-sub-p rt "int") (xa-air-rt-diet-has-sub-p rt "num")
+           (xa-air-rt-diet-has-sub-p rt "i64b") (xa-air-rt-diet-has-sub-p rt "any")
+           (xa-air-rt-diet-has-sub-p rt "list") (xa-air-rt-diet-has-sub-p rt "pair")
+           (xa-air-rt-diet-has-sub-p rt "map") (xa-air-rt-diet-has-sub-p rt "struct:")
+           (xa-air-rt-diet-has-sub-p rt "adt:") (xa-air-rt-diet-has-sub-p rt "pvec")
+           (xa-air-rt-diet-has-sub-p rt "rec:")))))
+
+;; Push every `(var init)` binding init expression from `bs` onto `stk` for `xa-air-rt-trivial-work-p`.
+(def- xa-air-rt-push-let-inits (bs stk)
+  (if (null bs) stk
+    (let ((b (car bs)))
+      (xa-air-rt-push-let-inits (cdr bs) (if (and (pairp b) (pairp (cdr b))) (cons (car (cdr b)) stk) stk)))))
+
+;; True when every S-expression in `stk` is a pure constructor/accessor/predicate that cannot synthesize a BigInt.
+(def- xa-air-rt-trivial-work-p (stk)
+  (if (null stk) t
+    (let ((e (car stk)))
+      (cond
+        ((or (null e) (symbolp e) (numberp e) (stringp e)) (xa-air-rt-trivial-work-p (cdr stk)))
+        ((and (pairp e) (symbolp (car e)))
+         (let* ((s0 (str (car e))) (s (if (and (fx>= (len s0) 7) (equal (sub s0 0 7) "__xa_b_")) (sub s0 7 (len s0)) s0)))
+           (cond
+             ((equal s "quote") (xa-air-rt-trivial-work-p (cdr stk)))
+             ((and (or (equal s "let") (equal s "let*")) (pairp (cdr e)))
+              (xa-air-rt-trivial-work-p (xa-air-rt-push-let-inits (car (cdr e)) (xa-append-fast (cdr (cdr e)) (cdr stk)))))
+             ((xa-set-has s " vec vec-ref vec-set vec-len vecp eq fx= fx>= fx< fx<= fx> and or not if progn error null pairp __xa_vec_lit __xa_plain_vec_p __xa_raw_f64_struct_p __xa_raw_i64_struct_p __xa_raw_f64_struct __xa_raw_i64_struct __xa_raw_f64_ref __xa_raw_i64_ref ")
+              (xa-air-rt-trivial-work-p (xa-append-fast (cdr e) (cdr stk))))
+             (t nil))))
+        (t nil)))))
+
+;; True when any exported function in `cmod` has a BigInt-capable return type and a non-trivial body.
+(def- xa-air-rt-exports-compute-big-loop (names cmod funs ftypes)
+  (if (null names) nil
+    (let ((nm (car names)))
+      (if (or (not (xa-air-m4b-export-p cmod nm))
+              (xa-set-has nm " vec-get-or pvec-get-or map-get-or get-or list-head-or "))
+        (xa-air-rt-exports-compute-big-loop (cdr names) cmod funs ftypes)
+        (let* ((rec (xa-sb-get-val nm funs)) (thit (xa-sb-get nm ftypes))
+               (rt (if (and (pairp thit) (pairp (cdr thit))) (cdr (cdr thit)) 0)))
+          (if (and (xa-air-rt-rt-may-big-p rt) (not (xa-air-rt-trivial-work-p (if (pairp rec) (nth 3 rec) nil))))
+            t (xa-air-rt-exports-compute-big-loop (cdr names) cmod funs ftypes)))))))
+
+;; Append sub-quadratic BigInt s2n/fmt dead-shaking aliases onto `acc` when unreachable by module literals, refs, or exports.
+(def- xa-air-rt-append-dc-alts (par-p cmod r1 r2 req-no-quos lib-p acc)
+  (if (or par-p (null cmod) (and req-no-quos (not (null (xa-cmod-xcmquos cmod))))) acc
+    (let* ((bigs (xa-cmod-xcmbigord cmod))
+           (s2n-set " rt_b_string_to_number rt_clo_string_to_number rt_b_int rt_clo_int rt_b_parse_lisp rt_clo_parse_lisp rt_b_try_parse_lisp rt_clo_try_parse_lisp ")
+           (fmt-set " rt_b_number_to_string rt_clo_number_to_string rt_b_str rt_clo_str rt_b_format_sexp rt_clo_format_sexp rt_b_format_program rt_clo_format_program rt_b_print rt_clo_print rt_b_print_err rt_clo_print_err ")
+           (a1 (if (and (xa-air-rt-bigs-all-small-p bigs 4000) (not (xa-air-rt-refs-in-p r1 s2n-set)) (not (xa-air-rt-refs-in-p r2 s2n-set)))
+                 (cons '("rt_w1n_s2n_dc" . "rt_w1n_s2n_big_loop") acc) acc))
+           (tt (xa-cmod-typtbl cmod)) (ft (if (pairp tt) (car tt) nil))
+           (no-exp (or lib-p (and (not (null ft)) (not (xa-air-rt-exports-compute-big-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) ft))))))
+      (if (and no-exp (xa-air-rt-bigs-all-small-p bigs 2300) (not (xa-air-rt-refs-in-p r1 fmt-set)) (not (xa-air-rt-refs-in-p r2 fmt-set)))
+        (cons '("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad") a1) a1))))
+
 ;; Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
 (def- xa-air-rt-append-cli-zero-alts (u-all cmod cli-main-p all-zero-p has-repl-p scalar-p cli-args-p ubits acc)
   (let* ((a0 (if (or cli-main-p has-repl-p) acc (cons '("rt_cli_run_repl" . "rt_err_arity") acc)))
@@ -307,7 +376,8 @@
                       (cons '("rt_w1d_hash_d_pack" . "rt_lib_stop_threads_nopar")
                         (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a5)))
                     a5))
-             (a6 (xa-air-rt-append-sub-elf-alts bits a5b)))
+             (a5d (xa-air-rt-append-dc-alts par-p cmod u-both nil nil nil a5b))
+             (a6 (xa-air-rt-append-sub-elf-alts bits a5d)))
         (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-eff))
           (xa-append-fast (xa-air-rt-cli-min-elf-alts) a6)
           a6)))))
@@ -466,11 +536,12 @@
                                 (not (xa-air-rt-refs-use-big-p u-refs))
                                 (not (xa-air-rt-refs-use-big-p extra-roots))))
                  (a4a (if no-big-p (cons '("rt_w1n_fmt_big" . "rt_err_type") a4) a4))
+                 (a4a3 (xa-air-rt-append-dc-alts par-p cmod u-refs extra-roots t lib-p a4a))
                  (a4b (if (fx= (fxand bits 508) 0)
                         (cons '("rt_w1d_eq_rec_pack" . "rt_lib_stop_threads_nopar")
                           (cons '("rt_w1d_hash_d_pack" . "rt_lib_stop_threads_nopar")
-                            (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a4a)))
-                        a4a)))
+                            (cons '("rt_w1d_key_cmp_pack" . "rt_lib_stop_threads_nopar") a4a3)))
+                        a4a3)))
             (xa-air-rt-append-sub-obj-alts bits a4b)))))))
 
 ;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (keeping backtraces live).

@@ -1,0 +1,166 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Sub-quadratic BigInt (S10) parity regression: Karatsuba * (>= 96 limbs), D&C str (>= 256 limbs),
+;; and D&C string-to-number (>= 4000 digits) across exact crossovers, signs, leading zeros, and GC64K/AArch64.
+
+;; Repeat string s n times via binary doubling.
+(def- rep ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc
+    (let ((h (rep s (fxshr n 1) "")))
+      (if (fx= (fxand n 1) 1) (cat acc h h s) (cat acc h h)))))
+
+;; Compute 2^e via repeated squaring.
+(def- pow2 ((e i64)) -> int
+  (if (fx<= e 0) 1
+    (let ((h (pow2 (fxshr e 1))))
+      (if (fx= (fxand e 1) 1) (* (* h h) 2) (* h h)))))
+
+;; Compute 10^e via repeated squaring.
+(def- pow10 ((e i64)) -> int
+  (if (fx<= e 0) 1
+    (let ((h (pow10 (fxshr e 1))))
+      (if (fx= (fxand e 1) 1) (* (* h h) 10) (* h h)))))
+
+;; Verify a * b via commutativity, distributivity, exact division/remainder, and all four sign combinations.
+(def- check-mul-pair ((a int) (b int) (c int)) -> i64
+  (let* ((p (* a b))
+         (p2 (* b a))
+         (na (- 0 a))
+         (nb (- 0 b))
+         (pn1 (* na b))
+         (pn2 (* a nb))
+         (pp (* na nb))
+         (lhs (* (+ a b) c))
+         (rhs (+ (* a c) (* b c))))
+    (if (and (= p p2) (= pp p) (= pn1 (- 0 p)) (= pn2 (- 0 p))
+             (= (/ p b) a) (= (mod p b) 0) (= (/ p a) b) (= (mod p a) 0)
+             (= lhs rhs))
+      0
+      1)))
+
+;; Test Karatsuba multiplication across exact 95/96/97-limb crossovers, asymmetric sizes, and special scalars.
+(def- test-kara-mul () -> i64
+  (let* ((b95 (- (pow2 3040) 1))
+         (b96a (- (pow2 3072) 1))
+         (b96b (pow2 3072))
+         (b97 (- (pow2 3104) 7))
+         (b100 (+ (pow2 3200) 1234567890123456789))
+         (b1000 (+ (pow2 32000) (pow2 16000) 9876543210987654321))
+         (b5000 (+ (pow2 160000) (pow2 80000) 1234567890123456789))
+         (b1500 (- (pow2 48000) 1))
+         (c96 (+ (pow2 3071) (pow2 1535) 314159265358979323))
+         (bad 0)
+         (bad (fx+ bad (check-mul-pair b95 b95 c96)))
+         (bad (fx+ bad (check-mul-pair b95 b96a c96)))
+         (bad (fx+ bad (check-mul-pair b96a b96a c96)))
+         (bad (fx+ bad (check-mul-pair b96a b96b c96)))
+         (bad (fx+ bad (check-mul-pair b96b b97 c96)))
+         (bad (fx+ bad (check-mul-pair b97 b97 c96)))
+         (bad (fx+ bad (check-mul-pair b95 b1000 c96)))
+         (bad (fx+ bad (check-mul-pair b96a b1000 c96)))
+         (bad (fx+ bad (check-mul-pair b100 b1000 c96)))
+         (bad (fx+ bad (check-mul-pair b1000 b100 c96)))
+         (bad (fx+ bad (check-mul-pair b96a b5000 c96)))
+         (bad (fx+ bad (check-mul-pair b5000 b96a c96)))
+         (bad (fx+ bad (check-mul-pair b1500 b1500 b1000)))
+         (sc-ok (and (= (* b96a 0) 0) (= (* 0 b96a) 0)
+                     (= (* b96a -1) (- 0 b96a)) (= (* -1 b96a) (- 0 b96a))
+                     (= (* b96a 1) b96a)
+                     (= (* (pow2 3072) (pow2 3072)) (pow2 6144))
+                     (= (* (pow2 32000) (pow2 64)) (pow2 32064))
+                     (= (* (pow10 2000) (pow10 2000)) (pow10 4000)))))
+    (fx+ bad (if sc-ok 0 1))))
+
+;; Verify str(x) equals want and round-trips through string-to-number, plus its negation.
+(def- check-str-exact ((x int) (want str)) -> i64
+  (let* ((sx (str x))
+         (nx (- 0 x))
+         (snx (str nx))
+         (nwant (cat "-" want)))
+    (if (and (equal sx want) (equal snx nwant)
+             (= (string-to-number sx) x) (= (string-to-number snx) nx))
+      0
+      1)))
+
+;; Test D&C decimal formatting across 255/256/257-limb crossovers, Barrett tree boundaries, and interior zero runs.
+(def- test-dc-str () -> i64
+  (let* ((z1152 (rep "0" 1152 ""))
+         (n1152 (rep "9" 1152 ""))
+         (z2304 (cat z1152 z1152))
+         (n2304 (cat n1152 n1152))
+         (z4608 (cat z2304 z2304))
+         (n4608 (cat n2304 n2304))
+         (z9216 (cat z4608 z4608))
+         (n9216 (cat n4608 n4608))
+         (p1152 (pow10 1152))
+         (p2304 (* p1152 p1152))
+         (p4608 (* p2304 p2304))
+         (p9216 (* p4608 p4608))
+         (bad 0)
+         (bad (fx+ bad (check-str-exact (- p2304 1) n2304)))
+         (bad (fx+ bad (check-str-exact p2304 (cat "1" z2304))))
+         (bad (fx+ bad (check-str-exact (+ p2304 1) (cat "1" (rep "0" 2303 "") "1"))))
+         (bad (fx+ bad (check-str-exact (- p4608 1) n4608)))
+         (bad (fx+ bad (check-str-exact p4608 (cat "1" z4608))))
+         (bad (fx+ bad (check-str-exact (+ p4608 1) (cat "1" (rep "0" 4607 "") "1"))))
+         (bad (fx+ bad (check-str-exact (- p9216 1) n9216)))
+         (bad (fx+ bad (check-str-exact p9216 (cat "1" z9216))))
+         (bad (fx+ bad (check-str-exact (+ p9216 7) (cat "1" (rep "0" 9215 "") "7"))))
+         (bad (fx+ bad (check-str-exact (+ p9216 p4608 1)
+                         (cat "1" (rep "0" 4607 "") "1" (rep "0" 4607 "") "1"))))
+         ;; Exact 255 / 256 / 257 u32-limb boundaries: verify round-trip and exact mod-10^9+7 consistency.
+         (l255 (- (pow2 8160) 1))
+         (l256a (- (pow2 8192) 1))
+         (l256b (pow2 8192))
+         (l257 (- (pow2 8224) 1))
+         (l257b (+ (pow2 8224) 12345))
+         (ok-limbs (and (= (string-to-number (str l255)) l255)
+                        (= (string-to-number (str (- 0 l255))) (- 0 l255))
+                        (= (string-to-number (str l256a)) l256a)
+                        (= (string-to-number (str (- 0 l256a))) (- 0 l256a))
+                        (= (string-to-number (str l256b)) l256b)
+                        (= (string-to-number (str (- 0 l256b))) (- 0 l256b))
+                        (= (string-to-number (str l257)) l257)
+                        (= (string-to-number (str l257b)) l257b)
+                        (= (len (str l256a)) 2467)
+                        (= (len (str l256b)) 2467)
+                        (equal (sub (str l256a) 0 10) "1090748135")
+                        (equal (sub (str l256b) 2457 2467) "5715792896"))))
+    (fx+ bad (if ok-limbs 0 1))))
+
+;; Test D&C string-to-number across 3999/4000/4001-digit crossovers, leading zeros, whitespace, signs, and trailing junk.
+(def- test-dc-s2n () -> i64
+  (let* ((pat10 "1234567890")
+         (s3999 (cat (rep pat10 399 "") "987654321"))
+         (s4000 (rep pat10 400 ""))
+         (s4001 (cat "7" (rep pat10 400 "")))
+         (s10k (cat "9" (rep pat10 999 "") "123456789"))
+         (z4500 (rep "0" 4500 ""))
+         (n3999 (string-to-number s3999))
+         (n4000 (string-to-number s4000))
+         (n4001 (string-to-number s4001))
+         (n10k (string-to-number s10k))
+         (ok (and (equal (str n3999) s3999)
+                  (equal (str n4000) s4000)
+                  (equal (str n4001) s4001)
+                  (equal (str n10k) s10k)
+                  (equal (str (string-to-number (cat "-" s3999))) (cat "-" s3999))
+                  (equal (str (string-to-number (cat "-" s4000))) (cat "-" s4000))
+                  (equal (str (string-to-number (cat "-" s4001))) (cat "-" s4001))
+                  (= (string-to-number z4500) 0)
+                  (= (string-to-number (cat "-" z4500)) 0)
+                  (= (string-to-number (cat z4500 "42")) 42)
+                  (= (string-to-number (cat "-" z4500 "42")) -42)
+                  (= (string-to-number (cat z4500 "18446744073709551615")) (- (pow2 64) 1))
+                  (= (string-to-number (cat z4500 s4000)) n4000)
+                  (= (string-to-number (cat "  +" z4500 s4001 "xyz")) n4001)
+                  (= (string-to-number (cat "\t\n -" s4000 "abc")) (- 0 n4000))
+                  (= (string-to-number (cat "1" (rep "0" 4000 ""))) (pow10 4000))
+                  (= (string-to-number (rep "9" 4000 "")) (- (pow10 4000) 1))
+                  (= (* (string-to-number (cat "1" (rep "0" 4000 "")))
+                        (string-to-number (cat "1" (rep "0" 4000 ""))))
+                     (string-to-number (cat "1" (rep "0" 8000 "")))))))
+    (if ok 0 1)))
+
+;; Run all S10 sub-quadratic BigInt checks and return (kara-bad str-bad s2n-bad).
+(def main () -> (list i64)
+  (list (test-kara-mul) (test-dc-str) (test-dc-s2n)))

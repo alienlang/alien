@@ -1173,6 +1173,84 @@ def xa_be_wasm_rt_override_routines():
             [sym("attrs"), sym("noguard"), sym("noreturn")],
             [sym("call-void"), "rt_wasm_stack_trap"],
             [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_sb_charge",
+            [[sym("cost"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_s2n_ws_fuel",
+            [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_fatal_sb_mem",
+            None,
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_err_type"],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_s2n_sb",
+            [
+                [sym("s"), sym("val")],
+                [sym("i0"), sym("i64")],
+                [sym("slen"), sym("i64")],
+                [sym("neg"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [None]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_mul_gen",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [None]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_sub_sb",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [None]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_cmp_sb",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")], [sym("sa"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_w1n_fmt_big_sb",
+            [[sym("n"), sym("val")], [sym("nl"), sym("i64")], [sym("sign"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [None]]
         ]
     ]
 
