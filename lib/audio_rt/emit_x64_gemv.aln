@@ -699,12 +699,18 @@
 
   ;; ---- 256-bit AVX2 YMM (`TF32x8`) Widening for Even-Trip `TF32x4` `SFor` Loops in `SKBlock` ----
 
-  ;; Rewrite strictly linear `4 * vn + c` (`c >= 0`) into `(8 * vn + c . c)` for 256-bit YMM widening, else `nil`.
-  (def- rewrite-v8-ix ((ix ir/IExpr) (vn str)) -> (? (pair ir/IExpr i64))
+  ;; Memory access descriptor `(rn, inv, c)` for `v8` loop-carried dependence checking (`c = -1` marks non-linear).
+  (struct V8Acc (rn str) (inv ir/IExpr) (c i64))
+
+  ;; Rewrite linear `inv + 4 * vn + c` (`c >= 0`) into `(inv + 8 * vn + c . (inv . c))` for 256-bit YMM widening, else `nil`.
+  (def- rewrite-v8-ix ((ix ir/IExpr) (vn str)) -> (? (pair ir/IExpr (pair ir/IExpr i64)))
     (if-some (sp (split-lin-ix ix vn))
       (let ((inv (car sp)) (st (car (cdr sp))) (c (cdr (cdr sp))))
-        (if (and (fx= st 4) (fx>= c 0) (match inv ((ir/IConst v) (fx= v 0)) (_ nil)))
-          (cons (if (fx= c 0) (ir/IMulc 8 (ir/IVar vn)) (ir/IAdd (ir/IMulc 8 (ir/IVar vn)) (ir/IConst c))) c)
+        (if (and (fx= st 4) (fx>= c 0))
+          (let* ((v8 (ir/IMulc 8 (ir/IVar vn)))
+                 (base (match inv ((ir/IConst v) (if (fx= v 0) v8 (ir/IAdd inv v8))) (_ (ir/IAdd inv v8))))
+                 (ix1 (if (fx= c 0) base (ir/IAdd base (ir/IConst c)))))
+            (cons ix1 (cons inv c)))
           nil))
       nil))
 
@@ -756,15 +762,15 @@
            (if-some (a1 (rewrite-v8-expr a vn)) (ir/XSplat ty a1) nil)))
         (_ nil))))
 
-  ;; Collect `(region . offset)` pairs for all `XLoad`s in `e` (`offset = -1` marks non-linear load).
-  (def- v8-collect-loads ((e ir/Expr) (vn str) (acc (list (pair str i64)))) -> (list (pair str i64))
+  ;; Collect `V8Acc` descriptors for all `XLoad`s in `e` (`c = -1` marks non-linear/scalar load).
+  (def- v8-collect-loads ((e ir/Expr) (vn str) (acc (list V8Acc))) -> (list V8Acc)
     (match e
       ((ir/XLoad ty rn ix)
         (if (equal ty (ir/TF32))
-          (cons (cons rn -1) acc)
+          (cons (make-V8Acc rn (ir/IConst 0) -1) acc)
           (if-some (pr (rewrite-v8-ix ix vn))
-            (cons (cons rn (cdr pr)) acc)
-            (cons (cons rn -1) acc))))
+            (cons (make-V8Acc rn (car (cdr pr)) (cdr (cdr pr))) acc)
+            (cons (make-V8Acc rn (ir/IConst 0) -1) acc))))
       ((ir/XFBin _ _ a b) (v8-collect-loads b vn (v8-collect-loads a vn acc)))
       ((ir/XFUn _ _ a) (v8-collect-loads a vn acc))
       ((ir/XFma _ a b c) (v8-collect-loads c vn (v8-collect-loads b vn (v8-collect-loads a vn acc))))
@@ -774,27 +780,28 @@
       ((ir/XSplat _ a) (v8-collect-loads a vn acc))
       (_ acc)))
 
-  ;; True when write `(rn . cw)` has zero loop-carried overlap with any access in `all` across `span = 4*n`.
-  (def- v8-write-indep-p ((rn str) (cw i64) (span i64) (all (list (pair str i64)))) -> bool
+  ;; True when write `(rn, invw, cw)` has zero loop-carried overlap with any access in `all` across `span = 4*n`.
+  (def- v8-write-indep-p ((rn str) (invw ir/IExpr) (cw i64) (span i64) (all (list V8Acc))) -> bool
     (cond
       ((null all) t)
-      ((not (equal rn (car (car all)))) (v8-write-indep-p rn cw span (cdr all)))
-      (t (let ((ca (cdr (car all))))
-           (if (or (fx< cw 0) (fx< ca 0)) nil
+      ((not (equal rn (V8Acc-rn (car all)))) (v8-write-indep-p rn invw cw span (cdr all)))
+      (t (let* ((a (car all)) (ca (V8Acc-c a)))
+           (if (or (fx< cw 0) (fx< ca 0) (not (equal invw (V8Acc-inv a)))) nil
              (let ((diff (if (fx>= cw ca) (fx- cw ca) (fx- ca cw))))
                (and (or (fx= diff 0) (fx>= diff span))
-                    (v8-write-indep-p rn cw span (cdr all)))))))))
+                    (v8-write-indep-p rn invw cw span (cdr all)))))))))
 
   ;; True when every write in `wrs` is loop-carried-dependence-free against `all` across `span`.
-  (def- v8-dep-free-p ((wrs (list (pair str i64))) (all (list (pair str i64))) (span i64)) -> bool
+  (def- v8-dep-free-p ((wrs (list V8Acc)) (all (list V8Acc)) (span i64)) -> bool
     (if (null wrs) t
-      (and (v8-write-indep-p (car (car wrs)) (cdr (car wrs)) span all)
-           (v8-dep-free-p (cdr wrs) all span))))
+      (let ((w (car wrs)))
+        (and (v8-write-indep-p (V8Acc-rn w) (V8Acc-inv w) (V8Acc-c w) span all)
+             (v8-dep-free-p (cdr wrs) all span)))))
 
   ;; Rewrite flat `SLet`/`SStore` statements for 256-bit YMM widening, tracking memory accesses `(wrs . all)`.
-  (def- rewrite-v8-stmts ((ss (list ir/Stmt)) (vn str) (wrs (list (pair str i64))) (all (list (pair str i64)))
+  (def- rewrite-v8-stmts ((ss (list ir/Stmt)) (vn str) (wrs (list V8Acc)) (all (list V8Acc))
                           (acc (list ir/Stmt)))
-      -> (? (pair (list ir/Stmt) (pair (list (pair str i64)) (list (pair str i64)))))
+      -> (? (pair (list ir/Stmt) (pair (list V8Acc) (list V8Acc))))
     (if (null ss)
       (if (null wrs) nil (cons (reverse acc) (cons wrs all)))
       (match (car ss)
@@ -807,9 +814,9 @@
          (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))) nil
            (if-some (pr (rewrite-v8-ix ix vn))
              (if-some (v1 (rewrite-v8-expr v vn))
-               (let ((c (cdr pr)))
-                 (rewrite-v8-stmts (cdr ss) vn (cons (cons rn c) wrs)
-                                   (v8-collect-loads v vn (cons (cons rn c) all))
+               (let ((wa (make-V8Acc rn (car (cdr pr)) (cdr (cdr pr)))))
+                 (rewrite-v8-stmts (cdr ss) vn (cons wa wrs)
+                                   (v8-collect-loads v vn (cons wa all))
                                    (cons (ir/SStore ty rn (car pr) v1) acc)))
                nil)
              nil)))
@@ -1032,6 +1039,7 @@
                          (and (equal srn drn) (not (fx= s0 d0)) (fx< (fx- s0 d0) 8)))
                    nil
                    (let* ((s-off (fx+ soff0 (fx* s0 4))) (d-off (fx+ doff0 (fx* d0 4)))
+                          (n16 (fxand n -16)) (has8 (not (fx= (fxand n 8) 0)))
                           (n8 (fxand n -8)) (rem (fx- n n8))
                           (rax (ops/SCR-G0))
                           (b0 (enc/x-alu-rr b 6 0 rax rax))
@@ -1041,22 +1049,540 @@
                                     ((fx= kind 2) (ops/emit-safe-f32-w b2 (ir/TF32x4) 0 0 nil t))
                                     (t b2)))
                           (b4 (enc/x-vmov256-sibr b3 16 (enc/RBX) rax 4 d-off 0))
-                          (b5 (enc/x-alu-ri b4 0 0 rax 8))
-                          (b6 (enc/x-jcc (enc/x-alu-ri b5 7 0 rax n8) (enc/CC-L) l-top)))
-                     (emit-copy-tail b6 s-off d-off kind n8 rem))))
+                          (b4a (enc/x-vmov256-rsib b4 16 1 (enc/RBX) rax 4 (fx+ s-off 32)))
+                          (b4b (cond ((fx= kind 1) (ops/emit-guard-zero-w b4a (ir/TF32x4) 1 1 t))
+                                     ((fx= kind 2) (ops/emit-safe-f32-w b4a (ir/TF32x4) 1 1 nil t))
+                                     (t b4a)))
+                          (b4c (enc/x-vmov256-sibr b4b 16 (enc/RBX) rax 4 (fx+ d-off 32) 1))
+                          (b5 (enc/x-alu-ri b4c 0 0 rax 16))
+                          (b6 (enc/x-jcc (enc/x-alu-ri b5 7 0 rax n16) (enc/CC-L) l-top))
+                          (b7 (if has8
+                                (let* ((ba (enc/x-vmov256-rsib b6 16 0 (enc/RBX) rax 4 s-off))
+                                       (bb (cond ((fx= kind 1) (ops/emit-guard-zero-w ba (ir/TF32x4) 0 0 t))
+                                                 ((fx= kind 2) (ops/emit-safe-f32-w ba (ir/TF32x4) 0 0 nil t))
+                                                 (t ba))))
+                                  (enc/x-vmov256-sibr bb 16 (enc/RBX) rax 4 d-off 0))
+                                b6)))
+                     (emit-copy-tail b7 s-off d-off kind n8 rem))))
                nil))))
         (_ nil))))
+
+  ;; ---- Phase-Outer Unaligned 256-bit YMM Cross-Correlation Fast Path (`8+` YMM Accumulators, 0-ULP Exact) ----
+
+  ;; Parsed accumulator update for phase-outer xcorr (supports both reg-resident and stack-resident `TF32x4` slots).
+  (struct XAccStep (name str) (slot ra/LocSlot) (wrn str) (inv ir/IExpr) (stride i64) (coff i64) (fused bool))
+
+  ;; Paired 256-bit YMM accumulator `(dst, lo-slot, hi-slot, base-coff)` packed into `ymm(dst)`.
+  (struct XCorrPair (dst i64) (lo ra/LocSlot) (hi ra/LocSlot) (coff i64))
+
+  ;; Match `(SLet snm TF32x4 (XSplat TF32x4 (XLoad TF32 srn ix)))` with `ix == m*vn + p` (`2 <= m <= 4`).
+  (def- match-phase-splat ((vn str) (p i64) (want-m i64) (st ir/Stmt)) -> (? (pair str (pair str i64)))
+    (match st
+      ((ir/SLet snm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) srn six)))
+       (if-some (sp (split-lin-ix six vn))
+         (let ((inv (car sp)) (m (car (cdr sp))) (c (cdr (cdr sp))))
+           (if (and (equal inv (ir/IConst 0)) (fx= c p) (fx>= m 2) (fx<= m 4)
+                    (or (fx<= want-m 0) (fx= m want-m)))
+             (cons snm (cons srn m))
+             nil))
+         nil))
+      (_ nil)))
+
+  ;; Match one `(SSet anm (XFma TF32x4 ...))` phase-outer xcorr update on any reg- or stack-resident `TF32x4` local.
+  (def- match-xacc-stmt ((env (map str ra/LocSlot)) (vn str) (snm str) (st ir/Stmt)) -> (? XAccStep)
+    (match st
+      ((ir/SSet anm (ir/XFma (ir/TF32x4) u v (ir/XVar a2)))
+       (if (or (equal anm snm) (equal anm vn) (not (equal a2 anm))) nil
+         (if-some (sl (map-get env anm))
+           (if (and (equal (ra/LocSlot-ty sl) (ir/TF32x4))
+                    (or (ra/LocSlot-is-reg sl) (fx>= (ra/LocSlot-idx sl) 0)))
+             (if-some (mp (match-mul-pair snm u v))
+               (if-some (sp (split-lin-ix (cdr mp) vn))
+                 (let ((inv (car sp)) (stride (car (cdr sp))) (coff (cdr (cdr sp))))
+                   (if (and (fx>= stride 0) (fx<= (fx* stride 4) 1073741824)
+                            (fx>= coff 0) (fx<= (fx* coff 4) 1073741824))
+                     (make-XAccStep anm sl (car mp) inv stride coff t)
+                     nil))
+                 nil)
+               nil)
+             nil)
+           nil)))
+      (_ nil)))
+
+  ;; Parse consecutive `SSet` accumulator updates belonging to phase `p` (`stride == m`, `coff >= p`).
+  (def- parse-phase-accs ((env (map str ra/LocSlot)) (vn str) (snm str) (ss (list ir/Stmt))
+                          (wrn str) (inv (? ir/IExpr)) (m i64) (p i64) (acc (list XAccStep)))
+      -> (? (pair (list XAccStep) (list ir/Stmt)))
+    (if (null ss)
+      (if (and (fx>= (len acc) 2) (fx= (fxand (len acc) 1) 0)) (cons (reverse acc) nil) nil)
+      (match (car ss)
+        ((ir/SSet _ _)
+         (if-some (xs (match-xacc-stmt env vn snm (car ss)))
+           (let ((w1 (XAccStep-wrn xs)) (iv1 (XAccStep-inv xs)))
+             (if (or (not (fx= (XAccStep-stride xs) m)) (fx< (XAccStep-coff xs) p)
+                     (and (not (equal wrn "")) (not (equal w1 wrn)))
+                     (and (not (null inv)) (not (equal iv1 inv))))
+               nil
+               (parse-phase-accs env vn snm (cdr ss) w1 iv1 m p (cons xs acc))))
+           nil))
+        (_ (if (and (fx>= (len acc) 2) (fx= (fxand (len acc) 1) 0)) (cons (reverse acc) ss) nil)))))
+
+  ;; Verify all accumulator names in `xs` are distinct.
+  (def- xacc-names-uniq-p ((xs (list XAccStep)) (seen (list str))) -> bool
+    (cond
+      ((null xs) t)
+      ((not (null (member (XAccStep-name (car xs)) seen))) nil)
+      (t (xacc-names-uniq-p (cdr xs) (cons (XAccStep-name (car xs)) seen)))))
+
+  ;; Verify phase `p` accumulator list `xs` matches phase 0 `ref` in exact name and `coff == ref.coff + p`.
+  (def- same-phase-accs-p ((xs (list XAccStep)) (ref (list XAccStep)) (p i64)) -> bool
+    (cond
+      ((and (null xs) (null ref)) t)
+      ((or (null xs) (null ref)) nil)
+      (t (let ((a (car xs)) (r (car ref)))
+           (and (equal (XAccStep-name a) (XAccStep-name r))
+                (fx= (XAccStep-coff a) (fx+ (XAccStep-coff r) p))
+                (same-phase-accs-p (cdr xs) (cdr ref) p))))))
+
+  ;; Parse all `m` phases (`0 .. m-1`) of a phase-outer unaligned YMM xcorr loop body.
+  (def- parse-all-xcorr-phases ((env (map str ra/LocSlot)) (vn str) (m i64) (p i64) (ss (list ir/Stmt))
+                                (src-rn str) (wrn str) (inv (? ir/IExpr)) (ref (list XAccStep))) -> (? (pair i64 (pair str (pair str (pair ir/IExpr (list XAccStep))))))
+    (cond
+      ((and (fx> m 0) (fx>= p m))
+       (if (and (null ss) (not (null inv)) (not (null ref)))
+         (cons m (cons src-rn (cons wrn (cons inv ref))))
+         nil))
+      ((null ss) nil)
+      (t
+       (if-some (sp (match-phase-splat vn p m (car ss)))
+         (let ((snm (car sp))
+               (srn (car (cdr sp)))
+               (m1 (cdr (cdr sp))))
+           (if (and (not (equal src-rn "")) (not (equal srn src-rn)))
+             nil
+             (if-some
+               (pr (parse-phase-accs env vn snm (cdr ss) wrn inv m1 p nil))
+               (let* ((xs (car pr))
+                      (rest (cdr pr))
+                      (x0 (car xs))
+                      (w1 (XAccStep-wrn x0))
+                      (iv1 (XAccStep-inv x0)))
+                 (cond
+                   ((fx= p 0)
+                    (if (xacc-names-uniq-p xs nil)
+                      (parse-all-xcorr-phases env vn m1 1 rest srn w1 iv1 xs)
+                      nil))
+                   ((same-phase-accs-p xs ref p)
+                    (parse-all-xcorr-phases env vn m1 (fx+ p 1) rest srn w1 iv1 ref))
+                   (t nil)))
+               nil)))
+         nil))))
+
+  ;; Collect names from `xs`.
+  (def- xacc-names ((xs (list XAccStep)) (acc (list str))) -> (list str)
+    (if (null xs) acc (xacc-names (cdr xs) (cons (XAccStep-name (car xs)) acc))))
+
+  ;; True when `env` holds any register-resident float/vector local outside `acc-nms`.
+  (def- other-vreg-in-env-p ((ks (list str)) (env (map str ra/LocSlot)) (acc-nms (list str))) -> bool
+    (if (null ks) nil
+      (let* ((k (car ks)) (sl (map-get env k)))
+        (if (and (not (null sl)) (ra/LocSlot-is-reg sl) (null (member k acc-nms))
+                 (let ((ty (ra/LocSlot-ty sl))) (or (ir/ty-float-p ty) (ir/ty-vector-p ty))))
+          t
+          (other-vreg-in-env-p (cdr ks) env acc-nms)))))
+
+  ;; Pair consecutive `(a_{2i}, a_{2i+1})` accumulators into `ymm(4+i)` (`<= ymm13`), verifying cycle-free pack/unpack order.
+  (def- build-xcorr-pairs ((xs (list XAccStep)) (dst i64) (acc (list XCorrPair))) -> (? (list XCorrPair))
+    (cond
+      ((null xs) (if (null acc) nil (reverse acc)))
+      ((or (null (cdr xs)) (fx> dst 13)) nil)
+      (t (let* ((a0 (car xs)) (a1 (car (cdr xs)))
+                (s0 (XAccStep-slot a0)) (s1 (XAccStep-slot a1))
+                (c0 (XAccStep-coff a0)) (c1 (XAccStep-coff a1))
+                (ok0 (or (not (ra/LocSlot-is-reg s0)) (fx>= (ra/LocSlot-idx s0) dst)))
+                (ok1 (or (not (ra/LocSlot-is-reg s1)) (fx> (ra/LocSlot-idx s1) dst))))
+           (if (and (fx= c1 (fx+ c0 4)) ok0 ok1)
+             (build-xcorr-pairs (cdr (cdr xs)) (fx+ dst 1) (cons (make-XCorrPair dst s0 s1 c0) acc))
+             nil)))))
+
+  ;; Forward-pack `XCorrPair`s into `ymm4 .. ymm{4+P-1}` (reading from XMM regs or 16B stack slots).
+  (def- emit-pack-xpairs ((b enc/X64Buf) (ps (list XCorrPair)) (loc-base i64) (stride i64)) -> enc/X64Buf
+    (if (null ps) b
+      (let* ((pr (car ps)) (d (XCorrPair-dst pr))
+             (lo (XCorrPair-lo pr)) (hi (XCorrPair-hi pr))
+             (b1 (if (ra/LocSlot-is-reg lo)
+                   (if (fx= (ra/LocSlot-idx lo) d) b (enc/x-vmov-rr b d (ra/LocSlot-idx lo)))
+                   (enc/x-vmov-rm b 16 d (enc/RSP) (fx+ loc-base (fx* (ra/LocSlot-idx lo) stride)))))
+             (b2 (if (ra/LocSlot-is-reg hi)
+                   (enc/x-vinsertf128-rr b1 d d (ra/LocSlot-idx hi) 1)
+                   (enc/x-vinsertf128-rr
+                     (enc/x-vmov-rm b1 16 0 (enc/RSP) (fx+ loc-base (fx* (ra/LocSlot-idx hi) stride)))
+                     d d 0 1))))
+        (emit-pack-xpairs b2 (cdr ps) loc-base stride))))
+
+  ;; Reverse-unpack `XCorrPair`s from `ymm{4+P-1} .. ymm4` back into XMM regs or 16B stack slots.
+  (def- emit-unpack-xpairs ((b enc/X64Buf) (rev-ps (list XCorrPair)) (loc-base i64) (stride i64)) -> enc/X64Buf
+    (if (null rev-ps) b
+      (let* ((pr (car rev-ps)) (d (XCorrPair-dst pr))
+             (lo (XCorrPair-lo pr)) (hi (XCorrPair-hi pr))
+             (b1 (if (ra/LocSlot-is-reg hi)
+                   (enc/x-vextractf128-rr b (ra/LocSlot-idx hi) d 1)
+                   (enc/x-vmov-mr (enc/x-vextractf128-rr b 0 d 1)
+                                  16 (enc/RSP) (fx+ loc-base (fx* (ra/LocSlot-idx hi) stride)) 0)))
+             (b2 (if (ra/LocSlot-is-reg lo)
+                   (if (fx= (ra/LocSlot-idx lo) d) b1 (enc/x-vmov-rr b1 (ra/LocSlot-idx lo) d))
+                   (enc/x-vmov-mr b1 16 (enc/RSP) (fx+ loc-base (fx* (ra/LocSlot-idx lo) stride)) d))))
+        (emit-unpack-xpairs b2 (cdr rev-ps) loc-base stride))))
+
+  ;; Compute maximum byte displacement `(coff + m - 1) * 4` across `XCorrPair`s.
+  (def- xpairs-max-disp ((ps (list XCorrPair)) (m i64) (acc i64)) -> i64
+    (if (null ps) acc
+      (let ((d (fx* (fx+ (XCorrPair-coff (car ps)) (fx- m 1)) 4)))
+        (xpairs-max-disp (cdr ps) m (if (fx> d acc) d acc)))))
+
+  ;; Emit all `P` memory-operand 256-bit FMAs for one phase `p` (`vfmadd231ps ymm_dst, ymm0, [rcx + (coff+p)*4 - bias]`).
+  (def- emit-xpair-phase-fmas ((b enc/X64Buf) (ps (list XCorrPair)) (p i64) (bias i64)) -> enc/X64Buf
+    (if (null ps) b
+      (let* ((pr (car ps))
+             (disp (fx- (fx* (fx+ (XCorrPair-coff pr) p) 4) bias))
+             (b1 (enc/x-vfma256-rm b 184 (XCorrPair-dst pr) 0 (ops/SCR-G1) disp)))
+        (emit-xpair-phase-fmas b1 (cdr ps) p bias))))
+
+  ;; Emit phases `p .. m-1`: `vbroadcastss ymm0, [rax + p*4]` followed by `P` independent 256-bit FMAs.
+  (def- emit-xpair-phases ((b enc/X64Buf) (ps (list XCorrPair)) (p i64) (m i64) (bias i64)) -> enc/X64Buf
+    (if (fx>= p m) b
+      (let* ((b1 (enc/x-vbroadcastss256-rm b 0 (ops/SCR-G0) (fx* p 4)))
+             (b2 (emit-xpair-phase-fmas b1 ps p bias)))
+        (emit-xpair-phases b2 ps (fx+ p 1) m bias))))
+
+  ;; Compute bitmask of XMM local registers (`bit k` = `xmm[4 + k]`) owned by `accs`.
+  (def- xacc-vreg-mask ((xs (list XAccStep)) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((sl (XAccStep-slot (car xs))))
+        (xacc-vreg-mask (cdr xs)
+          (if (and (ra/LocSlot-is-reg sl) (fx>= (ra/LocSlot-idx sl) 4))
+            (fxor acc (fxshl 1 (fx- (ra/LocSlot-idx sl) 4)))
+            acc)))))
+
+  ;; Try emitting phase-outer unaligned 256-bit YMM cross-correlation loop (up to 10 YMM accumulators, 0-ULP exact).
+  ;; Requires every live `LocPool` XMM register (`used-vmask`) to belong strictly to the matched accumulators.
+  (def- try-emit-xcorr-phase-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
+                                  (loc-base i64) (stride i64) (used-vmask i64) (vn str) (n i64) (body (list ir/Stmt))
+                                  (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
+    (if (or (fx< n 2) (fx> n 2147483647) (null body))
+      nil
+      (if-some (ph (parse-all-xcorr-phases env vn 0 0 body "" "" nil nil))
+        (let* ((m (car ph)) (src-rn (car (cdr ph)))
+               (wrn (car (cdr (cdr ph)))) (inv (car (cdr (cdr (cdr ph)))))
+               (accs (cdr (cdr (cdr (cdr ph)))))
+               (acc-mask (xacc-vreg-mask accs 0))
+               (src-off (slab-f32-off p src-rn)) (w-off (slab-f32-off p wrn)))
+          (if (or (fx< src-off 0) (fx< w-off 0)
+                  (not (fx= (fxand used-vmask (fxxor acc-mask -1)) 0))
+                  (other-vreg-in-env-p (map-keys env) env (xacc-names accs nil)))
+            nil
+            (if-some (ps (build-xcorr-pairs accs 4 nil))
+              (let* ((rax (ops/SCR-G0)) (rcx (ops/SCR-G1)) (rdi (enc/RDI))
+                     (step-b (fx* m 4))
+                     (max-d (xpairs-max-disp ps m 0))
+                     (bias (if (and (fx> max-d 127) (fx<= max-d 255)) 128 0))
+                     (b0 (emit-inv-ptr b rcx (fx+ w-off bias) inv eval-ix-fn))
+                     (b1 (enc/x-alu-rr (enc/x-lea-rm b0 rax (enc/RBX) src-off) 6 0 rdi rdi))
+                     (b2 (emit-pack-xpairs b1 ps loc-base stride))
+                     (lt-p (enc/buf-new-lbl b2)) (l-top (car lt-p)) (b3 (cdr lt-p))
+                     (b4 (emit-xpair-phases (enc/buf-def-lbl b3 l-top) ps 0 m bias))
+                     (b5 (enc/x-alu-ri (enc/x-alu-ri b4 0 1 rax step-b) 0 1 rcx step-b))
+                     (b6 (enc/x-alu-ri b5 0 0 rdi 1))
+                     (b7 (enc/x-jcc (enc/x-alu-ri b6 7 0 rdi n) (enc/CC-L) l-top)))
+                (emit-unpack-xpairs b7 (reverse ps) loc-base stride))
+              nil)))
+        nil)))
+
+  ;; ---- 4x-`y`-Reuse Sliding-`x` Dot-Product Block Matcher & 256-bit YMM Emitter (0-ULP Exact) ----
+
+  ;; Build expected `(lo, hi)` `TF32x4` `FMul` init or `XFma` update statements for `verify-slide4-body`.
+  (def- want-s4-acc ((anm str) (xl str) (xh str) (yl str) (yh str) (init-p bool)) -> (list ir/Stmt)
+    (let ((v4 (ir/TF32x4)) (al (cat anm "l")) (ah (cat anm "h")))
+      (if init-p
+        (list (ir/SLet al v4 (ir/XFBin (ir/FMul) v4 (ir/XVar xl) (ir/XVar yl)))
+              (ir/SLet ah v4 (ir/XFBin (ir/FMul) v4 (ir/XVar xh) (ir/XVar yh))))
+        (list (ir/SSet al (ir/XFma v4 (ir/XVar xl) (ir/XVar yl) (ir/XVar al)))
+              (ir/SSet ah (ir/XFma v4 (ir/XVar xh) (ir/XVar yh) (ir/XVar ah)))))))
+
+  ;; Build expected lag-0 + lag-1 updates for group `grp` (`"a"`..`"d"`).
+  (def- want-s4-grp ((grp str) (xl str) (xh str) (init-p bool)) -> (list ir/Stmt)
+    (append (want-s4-acc (cat grp "0") xl xh "y0l" "y0h" init-p)
+            (want-s4-acc (cat grp "1") xl xh "y1l" "y1h" init-p)))
+
+  ;; Build expected `y0l/y0h/y1l/y1h` loads from `y-rn` at `base + off`.
+  (def- want-s4-load-y ((y-rn str) (base ir/IExpr) (off i64) (first-p bool)) -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4))
+           (mk (lambda ((nm str) (d i64)) -> ir/Stmt
+                 (let ((ld (ir/XLoad v4 y-rn (if (fx= d 0) base (ir/IAdd base (ir/IConst d))))))
+                   (if first-p (ir/SLet nm v4 ld) (ir/SSet nm ld))))))
+      (list (funcall mk "y0l" off) (funcall mk "y0h" (fx+ off 4))
+            (funcall mk "y1l" (fx+ off 1)) (funcall mk "y1h" (fx+ off 5)))))
+
+  ;; Build expected guarded+flushed horizontal-sum store into `out-rn[base + off]`.
+  (def- want-s4-store ((out-rn str) (base ir/IExpr) (off i64) (anm str)) -> ir/Stmt
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+          (ix (if (fx= off 0) base (ir/IAdd base (ir/IConst off)))))
+      (ir/SStore f32 out-rn ix
+                 (ir/XFUn (ir/FFlush) f32
+                          (ir/XGuard f32
+                                     (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar (cat anm "l")) (ir/XVar (cat anm "h"))))
+                                     (ir/XF32 0))))))
+
+  ;; Build exact canonical `dot_slide4` body for structural verification (zero false positives).
+  (def- build-want-slide4 ((x-rn str) (y-rn str) (out-rn str) (base ir/IExpr) (jvn str) (n-st i64)) -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4))
+           (j8 (ir/IMulc 8 (ir/IVar jvn)))
+           (yj (ir/IAdd base j8))
+           (t-base (fx* (fx+ n-st 4) 8))
+           (ramp
+             (append
+               (list (ir/SLet "x0l" v4 (ir/XLoad v4 x-rn (ir/IConst 0)))
+                     (ir/SLet "x0h" v4 (ir/XLoad v4 x-rn (ir/IConst 4))))
+               (append
+                 (want-s4-load-y y-rn base 0 t)
+                 (append
+                   (want-s4-grp "a" "x0l" "x0h" t)
+                   (append
+                     (list (ir/SLet "x1l" v4 (ir/XLoad v4 x-rn (ir/IConst 8)))
+                           (ir/SLet "x1h" v4 (ir/XLoad v4 x-rn (ir/IConst 12))))
+                     (append
+                       (want-s4-load-y y-rn base 8 nil)
+                       (append
+                         (want-s4-grp "a" "x1l" "x1h" nil)
+                         (append
+                           (want-s4-grp "b" "x0l" "x0h" t)
+                           (append
+                             (list (ir/SLet "x2l" v4 (ir/XLoad v4 x-rn (ir/IConst 16)))
+                                   (ir/SLet "x2h" v4 (ir/XLoad v4 x-rn (ir/IConst 20))))
+                             (append
+                               (want-s4-load-y y-rn base 16 nil)
+                               (append
+                                 (want-s4-grp "a" "x2l" "x2h" nil)
+                                 (append
+                                   (want-s4-grp "b" "x1l" "x1h" nil)
+                                   (append
+                                     (want-s4-grp "c" "x0l" "x0h" t)
+                                     (append
+                                       (list (ir/SLet "x3l" v4 (ir/XLoad v4 x-rn (ir/IConst 24)))
+                                             (ir/SLet "x3h" v4 (ir/XLoad v4 x-rn (ir/IConst 28))))
+                                       (append
+                                         (want-s4-load-y y-rn base 24 nil)
+                                         (append
+                                           (want-s4-grp "a" "x3l" "x3h" nil)
+                                           (append
+                                             (want-s4-grp "b" "x2l" "x2h" nil)
+                                             (append
+                                               (want-s4-grp "c" "x1l" "x1h" nil)
+                                               (want-s4-grp "d" "x0l" "x0h" t)))))))))))))))))))
+           (steady
+             (ir/SFor jvn n-st
+               (append
+                 (list (ir/SLet "xal" v4 (ir/XLoad v4 x-rn (ir/IAdd j8 (ir/IConst 32))))
+                       (ir/SLet "xah" v4 (ir/XLoad v4 x-rn (ir/IAdd j8 (ir/IConst 36))))
+                       (ir/SLet "xbl" v4 (ir/XLoad v4 x-rn (ir/IAdd j8 (ir/IConst 24))))
+                       (ir/SLet "xbh" v4 (ir/XLoad v4 x-rn (ir/IAdd j8 (ir/IConst 28))))
+                       (ir/SLet "xcl" v4 (ir/XLoad v4 x-rn (ir/IAdd j8 (ir/IConst 16))))
+                       (ir/SLet "xch" v4 (ir/XLoad v4 x-rn (ir/IAdd j8 (ir/IConst 20))))
+                       (ir/SLet "xdl" v4 (ir/XLoad v4 x-rn (ir/IAdd j8 (ir/IConst 8))))
+                       (ir/SLet "xdh" v4 (ir/XLoad v4 x-rn (ir/IAdd j8 (ir/IConst 12)))))
+                 (append
+                   (want-s4-load-y y-rn yj 32 nil)
+                   (append
+                     (want-s4-grp "a" "xal" "xah" nil)
+                     (append
+                       (want-s4-grp "b" "xbl" "xbh" nil)
+                       (append
+                         (want-s4-grp "c" "xcl" "xch" nil)
+                         (want-s4-grp "d" "xdl" "xdh" nil))))))))
+           (tail
+             (append
+               (list (ir/SLet "t3l" v4 (ir/XLoad v4 x-rn (ir/IConst (fx- t-base 8))))
+                     (ir/SLet "t3h" v4 (ir/XLoad v4 x-rn (ir/IConst (fx- t-base 4))))
+                     (ir/SLet "t2l" v4 (ir/XLoad v4 x-rn (ir/IConst (fx- t-base 16))))
+                     (ir/SLet "t2h" v4 (ir/XLoad v4 x-rn (ir/IConst (fx- t-base 12))))
+                     (ir/SLet "t1l" v4 (ir/XLoad v4 x-rn (ir/IConst (fx- t-base 24))))
+                     (ir/SLet "t1h" v4 (ir/XLoad v4 x-rn (ir/IConst (fx- t-base 20)))))
+               (append
+                 (want-s4-load-y y-rn base t-base nil)
+                 (append
+                   (want-s4-grp "b" "t3l" "t3h" nil)
+                   (append
+                     (want-s4-grp "c" "t2l" "t2h" nil)
+                     (append
+                       (want-s4-grp "d" "t1l" "t1h" nil)
+                       (append
+                         (want-s4-load-y y-rn base (fx+ t-base 8) nil)
+                         (append
+                           (want-s4-grp "c" "t3l" "t3h" nil)
+                           (append
+                             (want-s4-grp "d" "t2l" "t2h" nil)
+                             (append
+                               (want-s4-load-y y-rn base (fx+ t-base 16) nil)
+                               (want-s4-grp "d" "t3l" "t3h" nil)))))))))))
+           (stores
+             (list (want-s4-store out-rn base 0 "a0") (want-s4-store out-rn base 1 "a1")
+                   (want-s4-store out-rn base 8 "b0") (want-s4-store out-rn base 9 "b1")
+                   (want-s4-store out-rn base 16 "c0") (want-s4-store out-rn base 17 "c1")
+                   (want-s4-store out-rn base 24 "d0") (want-s4-store out-rn base 25 "d1"))))
+      (append ramp (cons steady (append tail stores)))))
+
+  ;; Find first `(SFor jvn n-st _)` in `ss`, returning `(jvn . n-st)` or `nil`.
+  (def- find-inner-sfor ((ss (list ir/Stmt))) -> (? (pair str i64))
+    (cond
+      ((null ss) nil)
+      (t (match (car ss)
+           ((ir/SFor jvn n-st _) (cons jvn n-st))
+           (_ (find-inner-sfor (cdr ss)))))))
+
+  ;; Return last statement of non-empty `ss`.
+  (def- last-stmt ((ss (list ir/Stmt))) -> ir/Stmt
+    (if (null (cdr ss)) (car ss) (last-stmt (cdr ss))))
+
+  ;; Emit one steady-state `dot_slide4` step at byte offset `off` with rotated `x` registers `(xa, xb, xc, xd)`.
+  (def- emit-s4-step ((b enc/X64Buf) (off i64) (xa i64) (xb i64) (xc i64) (xd i64)) -> enc/X64Buf
+    (let* ((rax (ops/SCR-G0)) (rcx (ops/SCR-G1))
+           (b1 (enc/x-vmov256-rm b 16 xa rax off))
+           (b2 (enc/x-vmov256-rm b1 16 0 rcx off))
+           (b3 (enc/x-vfma256-rr b2 184 4 xa 0))
+           (b4 (enc/x-vfma256-rr b3 184 6 xb 0))
+           (b5 (enc/x-vfma256-rr b4 184 8 xc 0))
+           (b6 (enc/x-vfma256-rr b5 184 10 xd 0))
+           (b7 (enc/x-vmov256-rm b6 16 1 rcx (fx+ off 4)))
+           (b8 (enc/x-vfma256-rr b7 184 5 xa 1))
+           (b9 (enc/x-vfma256-rr b8 184 7 xb 1))
+           (b10 (enc/x-vfma256-rr b9 184 9 xc 1)))
+      (enc/x-vfma256-rr b10 184 11 xd 1)))
+
+  ;; Emit exact 256-bit `(lo+hi)` then `(v0+v1)+(v2+v3)` 8-accumulator reduction (`ymm4..ymm11`) -> `ymm4 = [a0..b1 | c0..d1]`.
+  (def- emit-s4-hsum8-ymm ((b enc/X64Buf)) -> enc/X64Buf
+    (let* ((b1 (enc/x-vfp256-rr (enc/x-vperm2f128 (enc/x-vperm2f128 b 0 4 8 32) 1 4 8 49) 0 88 4 0 1))
+           (b2 (enc/x-vfp256-rr (enc/x-vperm2f128 (enc/x-vperm2f128 b1 0 5 9 32) 1 5 9 49) 0 88 5 0 1))
+           (b3 (enc/x-vfp256-rr (enc/x-vperm2f128 (enc/x-vperm2f128 b2 0 6 10 32) 1 6 10 49) 0 88 6 0 1))
+           (b4 (enc/x-vfp256-rr (enc/x-vperm2f128 (enc/x-vperm2f128 b3 0 7 11 32) 1 7 11 49) 0 88 7 0 1))
+           ;; `ymm0 = [a0.01, a0.23, a1.01, a1.23 | c0.01, c0.23, c1.01, c1.23]`
+           (b5 (enc/x-vfp256-rr (enc/x-vshufps256 (enc/x-vshufps256 b4 0 4 5 136) 1 4 5 221) 0 88 0 0 1))
+           ;; `ymm2 = [b0.01, b0.23, b1.01, b1.23 | d0.01, d0.23, d1.01, d1.23]`
+           (b6 (enc/x-vfp256-rr (enc/x-vshufps256 (enc/x-vshufps256 b5 2 6 7 136) 3 6 7 221) 0 88 2 2 3))
+           ;; `ymm4 = [a0, a1, b0, b1 | c0, c1, d0, d1]`
+           (b7 (enc/x-vshufps256 (enc/x-vshufps256 b6 4 0 2 136) 1 0 2 221)))
+      (enc/x-vfp256-rr b7 0 88 4 4 1)))
+
+  ;; Emit ramp-up `j = 0..3` for `dot_slide4` (`rax = x_b`, `rcx = y_b[base]`).
+  (def- emit-s4-ramp ((b enc/X64Buf)) -> enc/X64Buf
+    (let* ((rax (ops/SCR-G0)) (rcx (ops/SCR-G1))
+           ;; j = 0: x0 -> ymm12; a0, a1 = x0 * y0, x0 * y1
+           (b1 (enc/x-vmov256-rm (enc/x-vmov256-rm (enc/x-vmov256-rm b 16 12 rax 0) 16 0 rcx 0) 16 1 rcx 4))
+           (b2 (enc/x-vfp256-rr (enc/x-vfp256-rr b1 0 89 4 12 0) 0 89 5 12 1))
+           ;; j = 1: x1 -> ymm13; a += x1*y; b = x0*y
+           (b3 (enc/x-vmov256-rm (enc/x-vmov256-rm (enc/x-vmov256-rm b2 16 13 rax 32) 16 0 rcx 32) 16 1 rcx 36))
+           (b4 (enc/x-vfma256-rr (enc/x-vfma256-rr b3 184 4 13 0) 184 5 13 1))
+           (b5 (enc/x-vfp256-rr (enc/x-vfp256-rr b4 0 89 6 12 0) 0 89 7 12 1))
+           ;; j = 2: x2 -> ymm14; a += x2*y; b += x1*y; c = x0*y
+           (b6 (enc/x-vmov256-rm (enc/x-vmov256-rm (enc/x-vmov256-rm b5 16 14 rax 64) 16 0 rcx 64) 16 1 rcx 68))
+           (b7 (enc/x-vfma256-rr (enc/x-vfma256-rr b6 184 4 14 0) 184 5 14 1))
+           (b8 (enc/x-vfma256-rr (enc/x-vfma256-rr b7 184 6 13 0) 184 7 13 1))
+           (b9 (enc/x-vfp256-rr (enc/x-vfp256-rr b8 0 89 8 12 0) 0 89 9 12 1))
+           ;; j = 3: x3 -> ymm15; a += x3*y; b += x2*y; c += x1*y; d = x0*y
+           (b10 (enc/x-vmov256-rm (enc/x-vmov256-rm (enc/x-vmov256-rm b9 16 15 rax 96) 16 0 rcx 96) 16 1 rcx 100))
+           (b11 (enc/x-vfma256-rr (enc/x-vfma256-rr b10 184 4 15 0) 184 5 15 1))
+           (b12 (enc/x-vfma256-rr (enc/x-vfma256-rr b11 184 6 14 0) 184 7 14 1))
+           (b13 (enc/x-vfma256-rr (enc/x-vfma256-rr b12 184 8 13 0) 184 9 13 1)))
+      (enc/x-vfp256-rr (enc/x-vfp256-rr b13 0 89 10 12 0) 0 89 11 12 1)))
+
+  ;; Emit tail `j = n-total..n-total+2` + 0-ULP 256-bit hsum + 8-wide `safe32` + 4x `vmovsd` stores into `out_b[base + ...]`.
+  (def- emit-s4-tail-and-store ((b enc/X64Buf) (out-off i64)) -> enc/X64Buf
+    (let* ((rcx (ops/SCR-G1)) (rbx (enc/RBX)) (rdx (ops/SCR-G2))
+           ;; Tail +0: b += x3*y; c += x2*y; d += x1*y
+           (b1 (enc/x-vmov256-rm (enc/x-vmov256-rm b 16 0 rcx 0) 16 1 rcx 4))
+           (b2 (enc/x-vfma256-rr (enc/x-vfma256-rr b1 184 6 15 0) 184 7 15 1))
+           (b3 (enc/x-vfma256-rr (enc/x-vfma256-rr b2 184 8 14 0) 184 9 14 1))
+           (b4 (enc/x-vfma256-rr (enc/x-vfma256-rr b3 184 10 13 0) 184 11 13 1))
+           ;; Tail +32: c += x3*y; d += x2*y
+           (b5 (enc/x-vmov256-rm (enc/x-vmov256-rm b4 16 0 rcx 32) 16 1 rcx 36))
+           (b6 (enc/x-vfma256-rr (enc/x-vfma256-rr b5 184 8 15 0) 184 9 15 1))
+           (b7 (enc/x-vfma256-rr (enc/x-vfma256-rr b6 184 10 14 0) 184 11 14 1))
+           ;; Tail +64: d += x3*y
+           (b8 (enc/x-vmov256-rm (enc/x-vmov256-rm b7 16 0 rcx 64) 16 1 rcx 68))
+           (b9 (enc/x-vfma256-rr (enc/x-vfma256-rr b8 184 10 15 0) 184 11 15 1))
+           ;; Exact 256-bit pairwise horizontal sum + 256-bit `safe32` + 4x 64-bit stores
+           (b10 (emit-s4-hsum8-ymm b9))
+           (b11 (ops/emit-safe-f32-w b10 (ir/TF32x4) 4 4 nil t))
+           (b12 (enc/x-vmov-sibr b11 8 rbx rdx 4 out-off 4))
+           (b13 (enc/x-vmov-sibr (enc/x-vpermilps b12 0 4 238) 8 rbx rdx 4 (fx+ out-off 32) 0))
+           (b14 (enc/x-vextractf128-rr b13 8 4 1))
+           (b15 (enc/x-vmov-sibr b14 8 rbx rdx 4 (fx+ out-off 64) 8)))
+      (enc/x-vmov-sibr (enc/x-vpermilps b15 0 8 238) 8 rbx rdx 4 (fx+ out-off 96) 0)))
+
+  ;; True when region `rn` is a writable `EF32` slab region (`KState` or `KScratch`).
+  (def- writable-f32-reg-p ((p sc/Program) (rn str)) -> bool
+    (if-some (r (find-reg p rn))
+      (let ((kd (ir/region-kind r)))
+        (and (equal (ir/region-elem r) (ir/EF32))
+             (or (equal kd (ir/KState)) (equal kd (ir/KScratch)))))
+      nil))
+
+  ;; Try emitting `SFor vn n body` as a 4x-`y`-reuse sliding-`x` 256-bit YMM dot-product block (0-ULP exact).
+  ;; Requires zero live XMM registers in `LocPool` (`used-vmask == 0`) and unlocked `xmm14/15` (`not pin-p`).
+  (def- try-emit-dot-slide4-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
+                                 (pin-p bool) (used-vmask i64) (vn str) (n i64) (body (list ir/Stmt))
+                                 (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
+    (if (or pin-p (not (fx= used-vmask 0)) (fx< n 1) (fx> n 2147483647) (fx< (len body) 60)
+            (other-vreg-in-env-p (map-keys env) env nil))
+      nil
+      (let ((x-rn (match (nth 0 body) ((ir/SLet "x0l" (ir/TF32x4) (ir/XLoad (ir/TF32x4) rn (ir/IConst 0))) rn) (_ "")))
+            (yp (match (nth 2 body) ((ir/SLet "y0l" (ir/TF32x4) (ir/XLoad (ir/TF32x4) rn bx)) (cons rn bx)) (_ nil)))
+            (out-rn (match (last-stmt body) ((ir/SStore (ir/TF32) rn _ _) rn) (_ "")))
+            (sf (find-inner-sfor body)))
+        (if (or (equal x-rn "") (null yp) (equal out-rn "") (null sf)
+                (equal out-rn x-rn) (equal out-rn (car yp)) (not (writable-f32-reg-p p out-rn)))
+          nil
+          (let* ((y-rn (car yp)) (base (cdr yp)) (jvn (car sf)) (n-st (cdr sf))
+                 (sp (split-lin-ix base vn))
+                 (x-off (slab-f32-off p x-rn)) (y-off (slab-f32-off p y-rn)) (out-off (slab-f32-off p out-rn)))
+            (if (or (null sp) (fx< x-off 0) (fx< y-off 0) (fx< out-off 0)
+                    (not (fx= (car (cdr sp)) 2)) (not (fx= (cdr (cdr sp)) 0))
+                    (fx< n-st 4) (not (fx= (fxand n-st 3) 0))
+                    (not (equal body (build-want-slide4 x-rn y-rn out-rn base jvn n-st))))
+              nil
+              (let* ((inv (car sp)) (st-trips (fxshr n-st 2))
+                     (rbx (enc/RBX)) (rax (ops/SCR-G0)) (rcx (ops/SCR-G1))
+                     (rdx (ops/SCR-G2)) (rsi (enc/RSI)) (rdi (enc/RDI))
+                     (b0 (match inv
+                           ((ir/IConst c) (enc/x-mov-ri32 b 0 rdx c))
+                           (_ (enc/x-movsxd (eval-ix-fn b inv rdi) rdx rdi))))
+                     (b1 (enc/x-alu-rr b0 6 0 rdi rdi))
+                     (lsub-p (enc/buf-new-lbl b1)) (l-sub (car lsub-p)) (b2 (cdr lsub-p))
+                     (lst-p (enc/buf-new-lbl b2)) (l-st (car lst-p)) (b3 (cdr lst-p))
+                     (b4 (enc/x-lea-rsib (enc/x-lea-rm (enc/buf-def-lbl b3 l-sub) rax rbx x-off) rcx rbx rdx 4 y-off))
+                     (b5 (emit-s4-ramp b4))
+                     (b6 (enc/x-alu-rr (enc/x-alu-ri (enc/x-alu-ri b5 0 1 rax 128) 0 1 rcx 128) 6 0 rsi rsi))
+                     (b7 (emit-s4-step (enc/buf-def-lbl b6 l-st) 0 12 15 14 13))
+                     (b8 (emit-s4-step b7 32 13 12 15 14))
+                     (b9 (emit-s4-step b8 64 14 13 12 15))
+                     (b10 (emit-s4-step b9 96 15 14 13 12))
+                     (b11 (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri b10 0 1 rax 128) 0 1 rcx 128) 0 0 rsi 1))
+                     (b12 (enc/x-jcc (enc/x-alu-ri b11 7 0 rsi st-trips) (enc/CC-L) l-st))
+                     (b13 (emit-s4-tail-and-store b12 out-off))
+                     (b14 (enc/x-alu-ri (enc/x-alu-ri b13 0 1 rdx 2) 0 0 rdi 1)))
+                (enc/x-jcc (enc/x-alu-ri b14 7 0 rdi n) (enc/CC-L) l-sub))))))))
 
   ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV/xcorr, bulk copy, or hoisted-pointer dot loop;
   ;; returns `nil` if not matched. `eval-ix-fn` evaluates a loop-invariant `IExpr` into GPR `EV-G1` (`RDI`).
   (def try-emit-gemv-for ((b enc/X64Buf) (p sc/Program) (blk-rns (list str)) (env (map str ra/LocSlot))
-                          (vn str) (n i64) (body (list ir/Stmt))
+                          (loc-base i64) (stride i64) (pin-p bool) (used-vmask i64) (vn str) (n i64) (body (list ir/Stmt))
                           (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
     (if-some (bc (try-emit-copy-zero-for b p vn n body eval-ix-fn))
       bc
       (if-some (bk (try-emit-bulk-copy-for b p blk-rns vn n body))
         bk
-        (if-some (bd (try-emit-dot4-for b p env vn n body eval-ix-fn))
+        (if-some (bs4 (try-emit-dot-slide4-for b p env pin-p used-vmask vn n body eval-ix-fn))
+          bs4
+          (if-some (bd (try-emit-dot4-for b p env vn n body eval-ix-fn))
           bd
           (if-some (by (try-emit-xcorr4-ymm-for b p env vn n body eval-ix-fn))
             by
@@ -1064,8 +1590,10 @@
               bx
               (if-some (b4 (try-emit-xcorr4x4-for b p env vn n body eval-ix-fn))
               b4
-              (if-some (bm (try-emit-xcorr-multi-for b p env vn n body eval-ix-fn))
-                bm
+              (if-some (bp (try-emit-xcorr-phase-for b p env loc-base stride used-vmask vn n body eval-ix-fn))
+                bp
+                (if-some (bm (try-emit-xcorr-multi-for b p env vn n body eval-ix-fn))
+                  bm
                 (if (or (fx< n 2) (fx> n 2147483647) (null body) (null (cdr body)))
                   nil
       (match (car body)
@@ -1117,4 +1645,4 @@
                             (b10 (enc/x-jcc (enc/x-alu-ri b9 7 0 rdi n) (enc/CC-L) l-top)))
                        (emit-unpack-pairs b10 its))))
                  nil)))))
-        (_ nil))))))))))))
+        (_ nil))))))))))))))

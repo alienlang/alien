@@ -577,23 +577,36 @@
     (let ((v (fe/f32-round (f64* 0.5 (mp/sin (f64+ phase (f64* 0.073 (f64 i))))))))
       (dsp-in-list (fx+ i 1) n phase (cons v acc)))))
 
-;; Run 0-ULP check on one DSP kernel `(pf, pu)` across C11 (`fused`), direct x86-64 ELF (`fused`), and `sched`.
-(def- check-dsp-0ulp ((work str) (pf sc/Program) (n-in-ch i64) (blk i64)) -> i64 (!io !fs !fs-ro !exec)
+;; Generate hostile special-value input list (`-0.0`, `NaN`, `+Inf`, `-Inf`, subnormal `1e-40`, large values, sinusoid).
+(def- dsp-special-in-list ((i i64) (n i64) (phase f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (cond
+               ((fx= i 0) (fe/f32-of-bits 2147483648))
+               ((fx= i 3) (f64/ 0.0 0.0))
+               ((fx= i 7) (f64/ 1.0 0.0))
+               ((fx= i 11) (f64/ -1.0 0.0))
+               ((fx= i 15) (fe/f32-round 1e-40))
+               ((fx= i 19) (fe/f32-round 1e10))
+               (t (fe/f32-round (f64* 0.5 (mp/sin (f64+ phase (f64* 0.073 (f64 i))))))))))
+      (dsp-special-in-list (fx+ i 1) n phase (cons v acc)))))
+
+;; Run 0-ULP check on one DSP kernel `pf` with explicit inputs `(in0, in1)` across C11, x86-64 AVX2 ELF, and `sched`.
+(def- check-dsp-0ulp-in ((work str) (tag str) (pf sc/Program) (n-in-ch i64) (blk i64)
+                         (in0 (list f64)) (in1 (list f64))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((nm (ir/kernel-name (sc/program-kernel pf)))
          (s0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
-         (in0 (dsp-in-list 0 blk 0.1 nil))
-         (in1 (dsp-in-list 0 blk 0.7 nil))
          (ins (if (fx= n-in-ch 2) (list in0 in1) (list in0)))
          (o1 (sc/sched-process pf s0 ins blk))
          (o2 (sc/sched-process pf (sc/schedout-state o1) ins blk))
          (ref-out (car (sc/schedout-outs o2)))
-         (c-src-p (sh/path-join work (cat nm ".c")))
-         (elf-p (sh/path-join work (cat nm "_x64.o")))
-         (drv-p (sh/path-join work (cat nm "_drv.c")))
-         (in-p (sh/path-join work (cat nm "_in.bin")))
-         (ref-p (sh/path-join work (cat nm "_ref.bin")))
-         (bin-c11 (sh/path-join work (cat nm "_c11")))
-         (bin-x64 (sh/path-join work (cat nm "_x64"))))
+         (c-src-p (sh/path-join work (cat nm "_" tag ".c")))
+         (elf-p (sh/path-join work (cat nm "_" tag "_x64.o")))
+         (drv-p (sh/path-join work (cat nm "_" tag "_drv.c")))
+         (in-p (sh/path-join work (cat nm "_" tag "_in.bin")))
+         (ref-p (sh/path-join work (cat nm "_" tag "_ref.bin")))
+         (bin-c11 (sh/path-join work (cat nm "_" tag "_c11")))
+         (bin-x64 (sh/path-join work (cat nm "_" tag "_x64"))))
     (match (ec/emit-c11 pf)
       ((res/Err e) (progn (print-err e) 1))
       ((res/Ok c11-src)
@@ -632,8 +645,51 @@
                    (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list bin-c11 in-p ref-p) "") (list 1 "" (at c1 2))))
                    (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list bin-x64 in-p ref-p) "") (list 1 "" (at c2 2)))))
               (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
-                (progn (print (cat "  [0-ULP PASS] " nm " (sched == C11 fused == direct x86-64 AVX2 ELF)")) 0)
-                (progn (print-err (cat "  [0-ULP FAIL] " nm " c11=" (str (at r1 0)) " x64=" (str (at r2 0)) " " (at c1 2) (at c2 2))) 1))))))))))
+                (progn (print (cat "  [0-ULP PASS] " nm " (" tag ": sched == C11 fused == direct x86-64 AVX2 ELF)")) 0)
+                (progn (print-err (cat "  [0-ULP FAIL] " nm " (" tag ") c11=" (str (at r1 0)) " x64=" (str (at r2 0)) " " (at c1 2) (at c2 2))) 1))))))))))
+
+;; Run 0-ULP check on one DSP kernel `pf` using sinusoidal inputs across C11 (`fused`), direct x86-64 ELF, and `sched`.
+(def- check-dsp-0ulp ((work str) (pf sc/Program) (n-in-ch i64) (blk i64)) -> i64 (!io !fs !fs-ro !exec)
+  (check-dsp-0ulp-in work "sin" pf n-in-ch blk (dsp-in-list 0 blk 0.1 nil) (dsp-in-list 0 blk 0.7 nil)))
+
+;; Build two-`SKFrame`-step kernel testing that a phase-outer xcorr `SFor` in step 0 preserves sibling step 1's promoted `KState` reg.
+(def- build-sibling-locpool-prog () -> sc/Program
+  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+         (kf0 (ir/XF32 0)) (kv0 (ir/XSplat v4 kf0))
+         (k4 (ir/IMulc 4 (ir/IVar "k")))
+         (regs (list (ir/make-region "sx" (ir/EF32) 16 16 (ir/KScratch) "s0")
+                     (ir/make-region "sy" (ir/EF32) 32 16 (ir/KScratch) "s0")
+                     (ir/make-region "st" (ir/EF32) 4 16 (ir/KState) "s1")))
+         (st0 (ir/make-step "s0" (ir/SKFrame) 1 1
+                (list
+                  (ir/SFor "i" 16 (list (ir/SStore f32 "sx" (ir/IVar "i") (ir/XGuard f32 (ir/XIn 0) kf0))))
+                  (ir/SFor "i" 32 (list (ir/SStore f32 "sy" (ir/IVar "i") (ir/XGuard f32 (ir/XIn 0) kf0))))
+                  (ir/SLet "a0" v4 kv0)
+                  (ir/SLet "a1" v4 kv0)
+                  (ir/SFor "k" 2
+                    (list
+                      (ir/SLet "s0" v4 (ir/XSplat v4 (ir/XLoad f32 "sx" k4)))
+                      (ir/SSet "a0" (ir/XFma v4 (ir/XVar "s0") (ir/XLoad v4 "sy" k4) (ir/XVar "a0")))
+                      (ir/SSet "a1" (ir/XFma v4 (ir/XVar "s0") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 4))) (ir/XVar "a1")))
+                      (ir/SLet "s1" v4 (ir/XSplat v4 (ir/XLoad f32 "sx" (ir/IAdd k4 (ir/IConst 1)))))
+                      (ir/SSet "a0" (ir/XFma v4 (ir/XVar "s1") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 1))) (ir/XVar "a0")))
+                      (ir/SSet "a1" (ir/XFma v4 (ir/XVar "s1") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 5))) (ir/XVar "a1")))
+                      (ir/SLet "s2" v4 (ir/XSplat v4 (ir/XLoad f32 "sx" (ir/IAdd k4 (ir/IConst 2)))))
+                      (ir/SSet "a0" (ir/XFma v4 (ir/XVar "s2") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 2))) (ir/XVar "a0")))
+                      (ir/SSet "a1" (ir/XFma v4 (ir/XVar "s2") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 6))) (ir/XVar "a1")))
+                      (ir/SLet "s3" v4 (ir/XSplat v4 (ir/XLoad f32 "sx" (ir/IAdd k4 (ir/IConst 3)))))
+                      (ir/SSet "a0" (ir/XFma v4 (ir/XVar "s3") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 3))) (ir/XVar "a0")))
+                      (ir/SSet "a1" (ir/XFma v4 (ir/XVar "s3") (ir/XLoad v4 "sy" (ir/IAdd k4 (ir/IConst 7))) (ir/XVar "a1")))))
+                  (ir/SOut 0 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0") (ir/XVar "a1"))) kf0))))))
+         (st1 (ir/make-step "s1" (ir/SKFrame) 1 1
+                (list
+                  (ir/SLet "prev" f32 (ir/XLoad f32 "st" (ir/IConst 0)))
+                  (ir/SLet "nxt" f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "prev") (ir/XIn 0)) kf0)))
+                  (ir/SStore f32 "st" (ir/IConst 0) (ir/XVar "nxt"))
+                  (ir/SOut 0 (ir/XVar "nxt")))))
+         (kern (ir/make-kernel "adsp_sib_lp_reg" 64 1 1 (list 48000) 6 8 4 t 16777216 regs (list st0 st1))))
+    (sc/program-build kern 64 nil nil nil nil (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)))
+                      (list (sc/WireOut 1 0)) nil nil nil)))
 
 ;; Run Wasm32 SIMD128 (`unfused`) 0-ULP check under `node` (`[SKIP]` if `node` not found).
 (def- check-wasm-0ulp ((work str) (pu sc/Program) (n-in-ch i64) (blk i64)) -> i64 (!io !fs !fs-ro !exec)
@@ -685,16 +741,37 @@
                  (progn (print (cat "  [0-ULP PASS] " nm " (sched unfused == direct Wasm32 SIMD128)")) 0)
                  (progn (print-err (cat "  [0-ULP FAIL] " nm " wasm rc=" (str (at r 0)) " " (at r 2))) 1))))))))))
 
-;; Execute Suite 5 across representative Opus DSP kernels (native fused + Wasm32 unfused).
+;; Execute Suite 5 across all 8 CELT MDCT/IMDCT sizes, `pitch_xcorr`, `silk_resamp`, special-value inputs,
+;; Wasm32 unfused parity, and the sibling-`SKFrame` `LocPool` preservation regression.
 (def- run-suite-5-dsp-0ulp ((work str)) -> i64 (!io !fs !fs-ro !exec)
-  (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-120 t) 1 120)
-            (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-120 t) 1 120))
-       (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-960 t) 1 960)
-                 (check-dsp-0ulp work (dk/adsp-opus-pitch-xcorr t) 2 256))
-            (fx+ (check-dsp-0ulp work (dk/adsp-opus-silk-resamp-16-to-48k t) 1 480)
-                 (fx+ (check-wasm-0ulp work (dk/adsp-opus-celt-imdct-120 nil) 1 120)
-                      (fx+ (check-wasm-0ulp work (dk/adsp-opus-pitch-xcorr nil) 2 256)
-                           (check-wasm-0ulp work (dk/adsp-opus-silk-resamp-16-to-48k nil) 1 480)))))))
+  (let* ((f-nat
+           (fx+ (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-120 t) 1 120)
+                          (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-120 t) 1 120))
+                     (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-240 t) 1 240)
+                          (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-240 t) 1 240)))
+                (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-480 t) 1 480)
+                          (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-480 t) 1 480))
+                     (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-960 t) 1 960)
+                          (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-960 t) 1 960)))))
+         (f-sp
+           (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-pitch-xcorr t) 2 256)
+                     (check-dsp-0ulp work (dk/adsp-opus-silk-resamp-16-to-48k t) 1 480))
+                (fx+ (check-dsp-0ulp-in work "spec" (dk/adsp-opus-celt-imdct-960 t) 1 960
+                                        (dsp-special-in-list 0 960 0.1 nil) nil)
+                     (fx+ (check-dsp-0ulp-in work "spec" (dk/adsp-opus-celt-mdct-960 t) 1 960
+                                             (dsp-special-in-list 0 960 0.1 nil) nil)
+                          (fx+ (check-dsp-0ulp-in work "spec" (dk/adsp-opus-pitch-xcorr t) 2 256
+                                                  (dsp-special-in-list 0 256 0.1 nil)
+                                                  (dsp-special-in-list 0 256 0.7 nil))
+                               (check-dsp-0ulp work (build-sibling-locpool-prog) 1 64))))))
+         (f-wasm
+           (fx+ (fx+ (check-wasm-0ulp work (dk/adsp-opus-celt-imdct-120 nil) 1 120)
+                     (check-wasm-0ulp work (dk/adsp-opus-celt-imdct-480 nil) 1 480))
+                (fx+ (fx+ (check-wasm-0ulp work (dk/adsp-opus-celt-mdct-240 nil) 1 240)
+                          (check-wasm-0ulp work (dk/adsp-opus-celt-mdct-960 nil) 1 960))
+                     (fx+ (check-wasm-0ulp work (dk/adsp-opus-pitch-xcorr nil) 2 256)
+                          (check-wasm-0ulp work (dk/adsp-opus-silk-resamp-16-to-48k nil) 1 480))))))
+    (fx+ f-nat (fx+ f-sp f-wasm))))
 
 ;; Run all 5 Opus parity suites using isolated temporary workspace `work`.
 (def- run-opus-parity ((opus-src str) (vec-dir str) (work str)) -> i64 (!io !fs !fs-ro !exec)

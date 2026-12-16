@@ -285,6 +285,7 @@
                 (fx= opc 81) (fx= opc 84) (fx= opc 87)))
        (list (OP-VFP) 32 0 0 1))
       ((and (fx= opc 194) (or (fx= pp 0) (fx= pp 1))) (list (OP-VCMP) 32 1 0 1)) ;; vcmpps/pd ymm
+      ((and (fx= opc 198) (or (fx= pp 0) (fx= pp 1))) (list (OP-VSHUF) 32 1 0 1)) ;; vshufps/pd ymm
       ;; Packed 256-bit AVX2 integer ALU
       ((and (fx= pp 1)
             (or (fx= opc 219) (fx= opc 223) (fx= opc 235) (fx= opc 239)
