@@ -2801,29 +2801,14 @@ xa_air_opt_l_dp_srng_edge_shl(Cinfo, Pol, Valtbl, PtrM, Srng) ->
 %% True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
 %% Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 xa_air_opt_dp_len_pres_rt_p(Rtn) ->
-    (is_list(Rtn) andalso
-        ((Rtn =:= "rt_fbip_u8_vec_set") orelse
-            (Rtn =:= "rt_b_u8_vec_set") orelse
-            (Rtn =:= "rt_fbip_u8_vec_set_u16") orelse
-            (Rtn =:= "rt_b_u8_vec_set_u16") orelse
-            (Rtn =:= "rt_fbip_u8_vec_set_u32") orelse
-            (Rtn =:= "rt_b_u8_vec_set_u32") orelse
-            (Rtn =:= "rt_fbip_u8_vec_set_u56") orelse
-            (Rtn =:= "rt_b_u8_vec_set_u56") orelse
-            (Rtn =:= "rt_fbip_u8_vec_copy") orelse
-            (Rtn =:= "rt_b_u8_vec_copy") orelse
-            (Rtn =:= "rt_fbip_u8_vec_fill") orelse
-            (Rtn =:= "rt_b_u8_vec_fill") orelse
-            (Rtn =:= "rt_fbip_u8_vec_copy_str") orelse
-            (Rtn =:= "rt_b_u8_vec_copy_str") orelse
-            (Rtn =:= "rt_fbip_i64_vec_set") orelse
-            (Rtn =:= "rt_b_i64_vec_set") orelse
-            (Rtn =:= "rt_fbip_f64_vec_set") orelse
-            (Rtn =:= "rt_b_f64_vec_set") orelse
-            (Rtn =:= "rt_fbip_i32_vec_set") orelse
-            (Rtn =:= "rt_b_i32_vec_set") orelse
-            (Rtn =:= "rt_fbip_f32_vec_set") orelse
-            (Rtn =:= "rt_b_f32_vec_set"))).
+    case is_list(Rtn) of
+        true ->
+            xa_set_has(
+                Rtn,
+                " rt_fbip_u8_vec_set rt_b_u8_vec_set rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_copy rt_b_u8_vec_copy rt_fbip_u8_vec_fill rt_b_u8_vec_fill rt_fbip_u8_vec_copy_str rt_b_u8_vec_copy_str rt_fbip_i64_vec_set rt_b_i64_vec_set rt_fbip_f64_vec_set rt_b_f64_vec_set rt_fbip_i32_vec_set rt_b_i32_vec_set rt_fbip_f32_vec_set rt_b_f32_vec_set "
+            );
+        false -> nil
+    end.
 
 %% Resolve `v` through `ref:` in `pm` (returns `v` when absent).
 xa_air_opt_dp_ref_get(V, Pm) ->
@@ -4012,22 +3997,10 @@ xa_air_sbb_pure_slice_p(Insts, I, N, Forbid, Valtbl) ->
             Ins = al_at(Insts, I),
             Op = al_str(xa_air_inst_op(Ins)),
             As = xa_air_inst_args(Ins),
-            OkOp = case ((Op =:= "l.add") orelse
-                (Op =:= "l.sub") orelse
-                (Op =:= "l.mul") orelse
-                (Op =:= "l.and") orelse
-                (Op =:= "l.or") orelse
-                (Op =:= "l.xor") orelse
-                (Op =:= "l.shl") orelse
-                (Op =:= "l.shr") orelse
-                (Op =:= "l.sar") orelse
-                (Op =:= "l.zext") orelse
-                (Op =:= "l.sext") orelse
-                (Op =:= "l.trunc") orelse
-                (Op =:= "l.bswap") orelse
-                (Op =:= "l.val.bits") orelse
-                (Op =:= "l.fix.word") orelse
-                (Op =:= "h.const")) of
+            OkOp = case al_truthy(xa_set_has(
+                Op,
+                " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.zext l.sext l.trunc l.bswap l.val.bits l.fix.word h.const "
+            )) of
                 true -> true;
                 false -> case ((Op =:= "l.loadx") andalso
                     (is_list(As) andalso As =/= []) andalso

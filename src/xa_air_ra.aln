@@ -937,37 +937,15 @@
 
 ;; Classifies high-level AIR heap/runtime ops that may trigger GC and therefore act as safepoints.
 (def xa-air-ra-bridge-is-h-gc-op-p (opstr)
-  (or (equal opstr "h.cons") (equal opstr "h.vec.new") (equal opstr "h.vec.set")
-      (equal opstr "h.vec.set.reuse") (equal opstr "h.map.put") (equal opstr "h.map.put.reuse")
-      (equal opstr "h.rev.reuse") (equal opstr "h.str.cat") (equal opstr "h.struct.new")
-      (equal opstr "h.clo.new") (equal opstr "h.f64.box") (equal opstr "h.add")
-      (equal opstr "h.sub") (equal opstr "h.mul") (equal opstr "h.div")
-      (equal opstr "h.mod") (equal opstr "h.equal") (equal opstr "l.alloc")
-      (equal opstr "l.alloc.fill") (equal opstr "h.car") (equal opstr "h.cdr")
-      (equal opstr "h.vec.ref") (equal opstr "h.map.get") (equal opstr "h.catch.exit")))
+  (xa-set-has opstr " h.cons h.vec.new h.vec.set h.vec.set.reuse h.map.put h.map.put.reuse h.rev.reuse h.str.cat h.struct.new h.clo.new h.f64.box h.add h.sub h.mul h.div h.mod h.equal l.alloc l.alloc.fill h.car h.cdr h.vec.ref h.map.get h.catch.exit "))
 
 ;; Classifies AIR comparison and overflow-arithmetic ops that define hardware condition flags.
 (def xa-air-ra-bridge-is-flag-def-op-p (opstr)
-  (or (equal opstr "l.add.ovf") (equal opstr "l.sub.ovf") (equal opstr "l.mul.ovf")
-      (equal opstr "l.add.c") (equal opstr "l.sub.c")
-      (equal opstr "l.eq") (equal opstr "l.ne") (equal opstr "l.lt")
-      (equal opstr "l.le") (equal opstr "l.gt") (equal opstr "l.ge")
-      (equal opstr "l.ult") (equal opstr "l.ule") (equal opstr "l.ugt")
-      (equal opstr "l.uge") (equal opstr "l.fcmp")
-      (equal opstr "h.is") (equal opstr "h.null?")
-      (equal opstr "h.lt") (equal opstr "h.le") (equal opstr "h.gt")
-      (equal opstr "h.ge") (equal opstr "h.eq") (equal opstr "h.ne")))
+  (xa-set-has opstr " l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.fcmp h.is h.null? h.lt h.le h.gt h.ge h.eq h.ne "))
 
 ;; Classifies AIR binary ops lowered to destructive two-address x86-64 instructions needing a tied def.
 (def xa-air-ra-bridge-is-x64-2addr-p (opstr)
-  (or (equal opstr "l.add") (equal opstr "l.sub") (equal opstr "l.and")
-      (equal opstr "l.or") (equal opstr "l.xor") (equal opstr "l.shl")
-      (equal opstr "l.shr") (equal opstr "l.sar") (equal opstr "l.add.ovf")
-      (equal opstr "l.sub.ovf") (equal opstr "l.add.c") (equal opstr "l.sub.c")
-      (equal opstr "h.fx.add") (equal opstr "h.fx.sub")
-      (equal opstr "h.fx.and") (equal opstr "h.fx.or") (equal opstr "h.fx.xor")
-      (equal opstr "l.fadd") (equal opstr "l.fsub") (equal opstr "l.fmul")
-      (equal opstr "l.fdiv") (equal opstr "l.fmin") (equal opstr "l.fmax")))
+  (xa-set-has opstr " l.add l.sub l.and l.or l.xor l.shl l.shr l.sar l.add.ovf l.sub.ovf l.add.c l.sub.c h.fx.add h.fx.sub h.fx.and h.fx.or h.fx.xor l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax "))
 
 ;; Resolves an AIR instruction's destination names to their MIR vreg IDs.
 (def xa-air-ra-bridge-dst-vids (dsts vmap acc)

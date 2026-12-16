@@ -1592,205 +1592,25 @@ export function xaAirRaBridgeBlkParamVidsLoop(blocks: unknown, i: unknown, n: un
 
 /** Classifies high-level AIR heap/runtime ops that may trigger GC and therefore act as safepoints. */
 export function xaAirRaBridgeIsHGcOpP(opstr: unknown): unknown {
-  return (
-    al_equal(opstr, "h.cons") ||
-    (
-      al_equal(opstr, "h.vec.new") ||
-      (
-        al_equal(opstr, "h.vec.set") ||
-        (
-          al_equal(opstr, "h.vec.set.reuse") ||
-          (
-            al_equal(opstr, "h.map.put") ||
-            (
-              al_equal(opstr, "h.map.put.reuse") ||
-              (
-                al_equal(opstr, "h.rev.reuse") ||
-                (
-                  al_equal(opstr, "h.str.cat") ||
-                  (
-                    al_equal(opstr, "h.struct.new") ||
-                    (
-                      al_equal(opstr, "h.clo.new") ||
-                      (
-                        al_equal(opstr, "h.f64.box") ||
-                        (
-                          al_equal(opstr, "h.add") ||
-                          (
-                            al_equal(opstr, "h.sub") ||
-                            (
-                              al_equal(opstr, "h.mul") ||
-                              (
-                                al_equal(opstr, "h.div") ||
-                                (
-                                  al_equal(opstr, "h.mod") ||
-                                  (
-                                    al_equal(opstr, "h.equal") ||
-                                    (
-                                      al_equal(opstr, "l.alloc") ||
-                                      (
-                                        al_equal(opstr, "l.alloc.fill") ||
-                                        (
-                                          al_equal(opstr, "h.car") ||
-                                          (
-                                            al_equal(opstr, "h.cdr") ||
-                                            (
-                                              al_equal(opstr, "h.vec.ref") ||
-                                              (al_equal(opstr, "h.map.get") || al_equal(opstr, "h.catch.exit"))
-                                            )
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    opstr,
+    " h.cons h.vec.new h.vec.set h.vec.set.reuse h.map.put h.map.put.reuse h.rev.reuse h.str.cat h.struct.new h.clo.new h.f64.box h.add h.sub h.mul h.div h.mod h.equal l.alloc l.alloc.fill h.car h.cdr h.vec.ref h.map.get h.catch.exit "
   );
 }
 
 /** Classifies AIR comparison and overflow-arithmetic ops that define hardware condition flags. */
 export function xaAirRaBridgeIsFlagDefOpP(opstr: unknown): unknown {
-  return (
-    al_equal(opstr, "l.add.ovf") ||
-    (
-      al_equal(opstr, "l.sub.ovf") ||
-      (
-        al_equal(opstr, "l.mul.ovf") ||
-        (
-          al_equal(opstr, "l.add.c") ||
-          (
-            al_equal(opstr, "l.sub.c") ||
-            (
-              al_equal(opstr, "l.eq") ||
-              (
-                al_equal(opstr, "l.ne") ||
-                (
-                  al_equal(opstr, "l.lt") ||
-                  (
-                    al_equal(opstr, "l.le") ||
-                    (
-                      al_equal(opstr, "l.gt") ||
-                      (
-                        al_equal(opstr, "l.ge") ||
-                        (
-                          al_equal(opstr, "l.ult") ||
-                          (
-                            al_equal(opstr, "l.ule") ||
-                            (
-                              al_equal(opstr, "l.ugt") ||
-                              (
-                                al_equal(opstr, "l.uge") ||
-                                (
-                                  al_equal(opstr, "l.fcmp") ||
-                                  (
-                                    al_equal(opstr, "h.is") ||
-                                    (
-                                      al_equal(opstr, "h.null?") ||
-                                      (
-                                        al_equal(opstr, "h.lt") ||
-                                        (
-                                          al_equal(opstr, "h.le") ||
-                                          (
-                                            al_equal(opstr, "h.gt") ||
-                                            (al_equal(opstr, "h.ge") || (al_equal(opstr, "h.eq") || al_equal(opstr, "h.ne")))
-                                          )
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    opstr,
+    " l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.fcmp h.is h.null? h.lt h.le h.gt h.ge h.eq h.ne "
   );
 }
 
 /** Classifies AIR binary ops lowered to destructive two-address x86-64 instructions needing a tied def. */
 export function xaAirRaBridgeIsX642addrP(opstr: unknown): unknown {
-  return (
-    al_equal(opstr, "l.add") ||
-    (
-      al_equal(opstr, "l.sub") ||
-      (
-        al_equal(opstr, "l.and") ||
-        (
-          al_equal(opstr, "l.or") ||
-          (
-            al_equal(opstr, "l.xor") ||
-            (
-              al_equal(opstr, "l.shl") ||
-              (
-                al_equal(opstr, "l.shr") ||
-                (
-                  al_equal(opstr, "l.sar") ||
-                  (
-                    al_equal(opstr, "l.add.ovf") ||
-                    (
-                      al_equal(opstr, "l.sub.ovf") ||
-                      (
-                        al_equal(opstr, "l.add.c") ||
-                        (
-                          al_equal(opstr, "l.sub.c") ||
-                          (
-                            al_equal(opstr, "h.fx.add") ||
-                            (
-                              al_equal(opstr, "h.fx.sub") ||
-                              (
-                                al_equal(opstr, "h.fx.and") ||
-                                (
-                                  al_equal(opstr, "h.fx.or") ||
-                                  (
-                                    al_equal(opstr, "h.fx.xor") ||
-                                    (
-                                      al_equal(opstr, "l.fadd") ||
-                                      (
-                                        al_equal(opstr, "l.fsub") ||
-                                        (
-                                          al_equal(opstr, "l.fmul") ||
-                                          (al_equal(opstr, "l.fdiv") || (al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax")))
-                                        )
-                                      )
-                                    )
-                                  )
-                                )
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+  return xaSetHas(
+    opstr,
+    " l.add l.sub l.and l.or l.xor l.shl l.shr l.sar l.add.ovf l.sub.ovf l.add.c l.sub.c h.fx.add h.fx.sub h.fx.and h.fx.or h.fx.xor l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax "
   );
 }
 

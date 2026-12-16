@@ -1558,83 +1558,24 @@ xa_air_ra_bridge_blk_param_vids_loop(Blocks, I, N, Vmap, Acc) ->
 
 %% Classifies high-level AIR heap/runtime ops that may trigger GC and therefore act as safepoints.
 xa_air_ra_bridge_is_h_gc_op_p(Opstr) ->
-    ((Opstr =:= "h.cons") orelse
-        (Opstr =:= "h.vec.new") orelse
-        (Opstr =:= "h.vec.set") orelse
-        (Opstr =:= "h.vec.set.reuse") orelse
-        (Opstr =:= "h.map.put") orelse
-        (Opstr =:= "h.map.put.reuse") orelse
-        (Opstr =:= "h.rev.reuse") orelse
-        (Opstr =:= "h.str.cat") orelse
-        (Opstr =:= "h.struct.new") orelse
-        (Opstr =:= "h.clo.new") orelse
-        (Opstr =:= "h.f64.box") orelse
-        (Opstr =:= "h.add") orelse
-        (Opstr =:= "h.sub") orelse
-        (Opstr =:= "h.mul") orelse
-        (Opstr =:= "h.div") orelse
-        (Opstr =:= "h.mod") orelse
-        (Opstr =:= "h.equal") orelse
-        (Opstr =:= "l.alloc") orelse
-        (Opstr =:= "l.alloc.fill") orelse
-        (Opstr =:= "h.car") orelse
-        (Opstr =:= "h.cdr") orelse
-        (Opstr =:= "h.vec.ref") orelse
-        (Opstr =:= "h.map.get") orelse
-        (Opstr =:= "h.catch.exit")).
+    xa_set_has(
+        Opstr,
+        " h.cons h.vec.new h.vec.set h.vec.set.reuse h.map.put h.map.put.reuse h.rev.reuse h.str.cat h.struct.new h.clo.new h.f64.box h.add h.sub h.mul h.div h.mod h.equal l.alloc l.alloc.fill h.car h.cdr h.vec.ref h.map.get h.catch.exit "
+    ).
 
 %% Classifies AIR comparison and overflow-arithmetic ops that define hardware condition flags.
 xa_air_ra_bridge_is_flag_def_op_p(Opstr) ->
-    ((Opstr =:= "l.add.ovf") orelse
-        (Opstr =:= "l.sub.ovf") orelse
-        (Opstr =:= "l.mul.ovf") orelse
-        (Opstr =:= "l.add.c") orelse
-        (Opstr =:= "l.sub.c") orelse
-        (Opstr =:= "l.eq") orelse
-        (Opstr =:= "l.ne") orelse
-        (Opstr =:= "l.lt") orelse
-        (Opstr =:= "l.le") orelse
-        (Opstr =:= "l.gt") orelse
-        (Opstr =:= "l.ge") orelse
-        (Opstr =:= "l.ult") orelse
-        (Opstr =:= "l.ule") orelse
-        (Opstr =:= "l.ugt") orelse
-        (Opstr =:= "l.uge") orelse
-        (Opstr =:= "l.fcmp") orelse
-        (Opstr =:= "h.is") orelse
-        (Opstr =:= "h.null?") orelse
-        (Opstr =:= "h.lt") orelse
-        (Opstr =:= "h.le") orelse
-        (Opstr =:= "h.gt") orelse
-        (Opstr =:= "h.ge") orelse
-        (Opstr =:= "h.eq") orelse
-        (Opstr =:= "h.ne")).
+    xa_set_has(
+        Opstr,
+        " l.add.ovf l.sub.ovf l.mul.ovf l.add.c l.sub.c l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.fcmp h.is h.null? h.lt h.le h.gt h.ge h.eq h.ne "
+    ).
 
 %% Classifies AIR binary ops lowered to destructive two-address x86-64 instructions needing a tied def.
 xa_air_ra_bridge_is_x64_2addr_p(Opstr) ->
-    ((Opstr =:= "l.add") orelse
-        (Opstr =:= "l.sub") orelse
-        (Opstr =:= "l.and") orelse
-        (Opstr =:= "l.or") orelse
-        (Opstr =:= "l.xor") orelse
-        (Opstr =:= "l.shl") orelse
-        (Opstr =:= "l.shr") orelse
-        (Opstr =:= "l.sar") orelse
-        (Opstr =:= "l.add.ovf") orelse
-        (Opstr =:= "l.sub.ovf") orelse
-        (Opstr =:= "l.add.c") orelse
-        (Opstr =:= "l.sub.c") orelse
-        (Opstr =:= "h.fx.add") orelse
-        (Opstr =:= "h.fx.sub") orelse
-        (Opstr =:= "h.fx.and") orelse
-        (Opstr =:= "h.fx.or") orelse
-        (Opstr =:= "h.fx.xor") orelse
-        (Opstr =:= "l.fadd") orelse
-        (Opstr =:= "l.fsub") orelse
-        (Opstr =:= "l.fmul") orelse
-        (Opstr =:= "l.fdiv") orelse
-        (Opstr =:= "l.fmin") orelse
-        (Opstr =:= "l.fmax")).
+    xa_set_has(
+        Opstr,
+        " l.add l.sub l.and l.or l.xor l.shl l.shr l.sar l.add.ovf l.sub.ovf l.add.c l.sub.c h.fx.add h.fx.sub h.fx.and h.fx.or h.fx.xor l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax "
+    ).
 
 %% Resolves an AIR instruction's destination names to their MIR vreg IDs.
 xa_air_ra_bridge_dst_vids(Dsts, Vmap, Acc) ->

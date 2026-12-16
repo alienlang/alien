@@ -2125,42 +2125,10 @@ private func xaAirR3lpElemSz(_ fs: Any?, _ tyS: Any?) -> Int64 {
 /// proves zero headers are ever mutated, establishing `len(v) == L` for all `v in l1` at every step `t`!
 private func xaAirR3lpHdrSafeOpP(_ op: Any?, _ `as`: Any?, _ vt: Any?, _ nnM: Any?, _ l1: Any?, _ m8: Any?) -> Any? {
     if (xaAirR3dsPureOpP(op) != nil ||
-        op == "l.fadd" ||
-        op == "l.fsub" ||
-        op == "l.fmul" ||
-        op == "l.fdiv" ||
-        op == "l.fsqrt" ||
-        op == "l.ffloor" ||
-        op == "l.fceil" ||
-        op == "l.ftrunc" ||
-        op == "l.bitcast" ||
-        op == "l.tag" ||
-        op == "l.sdiv" ||
-        op == "l.srem" ||
-        op == "l.udiv" ||
-        op == "l.urem" ||
-        op == "l.umulh" ||
-        op == "l.shr" ||
-        op == "l.lshr" ||
-        op == "l.fneg" ||
-        op == "l.fabs" ||
-        op == "l.i2f" ||
-        op == "l.f2i" ||
-        op == "l.feq" ||
-        op == "l.flt" ||
-        op == "l.fle" ||
-        op == "l.fgt" ||
-        op == "l.fge" ||
-        op == "v.load" ||
-        op == "v.add" ||
-        op == "v.sub" ||
-        op == "v.mul" ||
-        op == "v.div" ||
-        op == "v.sqrt" ||
-        op == "v.broadcast" ||
-        op == "v.pack" ||
-        op == "v.packh" ||
-        op == "v.extract") {
+        (xaSetHas(
+            op,
+            " l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc l.bitcast l.tag l.sdiv l.srem l.udiv l.urem l.umulh l.shr l.lshr l.fneg l.fabs l.i2f l.f2i l.feq l.flt l.fle l.fgt l.fge v.load v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract "
+        )) != nil) {
         return true
     } else if (op == "l.store" &&
         xaListLen(`as`) >= 3 &&
@@ -3059,33 +3027,10 @@ private func xaAirR3dsKillK(_ ks: Any?, _ lm: Any?, _ base: Any?, _ idx: Any?, _
 }
 
 private func xaAirR3dsPureOpP(_ op: Any?) -> Any? {
-    return (op == "l.load" ||
-        op == "l.loadx" ||
-        op == "l.val.bits" ||
-        op == "l.fix.word" ||
-        op == "l.add" ||
-        op == "l.sub" ||
-        op == "l.mul" ||
-        op == "l.sar" ||
-        op == "l.shl" ||
-        op == "l.sext" ||
-        op == "l.zext" ||
-        op == "l.trunc" ||
-        op == "l.and" ||
-        op == "l.or" ||
-        op == "l.xor" ||
-        op == "l.eq" ||
-        op == "l.ne" ||
-        op == "l.lt" ||
-        op == "l.le" ||
-        op == "l.gt" ||
-        op == "l.ge" ||
-        op == "l.ult" ||
-        op == "l.ule" ||
-        op == "l.ugt" ||
-        op == "l.uge" ||
-        op == "l.select" ||
-        op == "h.const")
+    return xaSetHas(
+        op,
+        " l.load l.loadx l.val.bits l.fix.word l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select h.const "
+    )
 }
 
 private func xaAirR3dsScanIs(_ iv: [Any], _ i: Int64, _ n: Int64, _ lm: Any?, _ sxM: Any?, _ trM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {

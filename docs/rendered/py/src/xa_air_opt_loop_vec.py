@@ -4731,29 +4731,33 @@ def xa_air_opt_lv_try_loop(fn, fx, lp, iv):
                         else:
                             return xa_air_opt_lv_s_try(fn, fx, lp, iv)
                     else:
-                        s5 = (xa_air_opt_lv_match_int_mm(lp, iv, fx) if al_truthy(closed_trap) else None)
-                        if (not (s5 is None)):
-                            return xa_air_opt_lv_emit_int_mm(fn, fx, lp, iv, s5)
+                        s4b = (xa_air_opt_lv_try_u8_mred(fn, fx, lp, iv) if al_truthy(closed) else None)
+                        if (not (s4b is None)):
+                            return s4b
                         else:
-                            s6 = (xa_air_opt_lv_match_flt_mm(lp, iv, fx) if al_truthy(closed) else None)
-                            if (not (s6 is None)):
-                                return xa_air_opt_lv_emit_flt_mm(fn, fx, lp, iv, s6)
+                            s5 = (xa_air_opt_lv_match_int_mm(lp, iv, fx) if al_truthy(closed_trap) else None)
+                            if (not (s5 is None)):
+                                return xa_air_opt_lv_emit_int_mm(fn, fx, lp, iv, s5)
                             else:
-                                s6b = (xa_air_opt_lv_try_f64_red(fn, fx, lp, iv) if al_truthy(closed) else None)
-                                if (not (s6b is None)):
-                                    return s6b
+                                s6 = (xa_air_opt_lv_match_flt_mm(lp, iv, fx) if al_truthy(closed) else None)
+                                if (not (s6 is None)):
+                                    return xa_air_opt_lv_emit_flt_mm(fn, fx, lp, iv, s6)
                                 else:
-                                    s7 = (
-                                        xa_air_opt_lv_match_map(lp, iv, fx)
-                                        if (al_truthy(closed) and (not al_truthy(no_map)))
-                                        else None
-                                    )
-                                    if (not (s7 is None)):
-                                        return xa_air_opt_lv_emit_map(fn, fx, lp, iv, s7)
-                                    elif al_truthy(no_map):
-                                        return None
+                                    s6b = (xa_air_opt_lv_try_f64_red(fn, fx, lp, iv) if al_truthy(closed) else None)
+                                    if (not (s6b is None)):
+                                        return s6b
                                     else:
-                                        return xa_air_opt_lv_s_try(fn, fx, lp, iv)
+                                        s7 = (
+                                            xa_air_opt_lv_match_map(lp, iv, fx)
+                                            if (al_truthy(closed) and (not al_truthy(no_map)))
+                                            else None
+                                        )
+                                        if (not (s7 is None)):
+                                            return xa_air_opt_lv_emit_map(fn, fx, lp, iv, s7)
+                                        elif al_truthy(no_map):
+                                            return None
+                                        else:
+                                            return xa_air_opt_lv_s_try(fn, fx, lp, iv)
 
 # Tries vectorization on the headers `hdrs` (inner loops first): returns `(fn done real-p)` or nil.
 def xa_air_opt_lv_try_hdrs(hdrs, fn, fx, done):

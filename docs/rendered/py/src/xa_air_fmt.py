@@ -627,80 +627,17 @@ def xa_air_parse_op_list_loop(xs, acc):
 
 # Identifies memory and atomic ops whose first argument is a type token rather than a regular operand.
 def xa_air_op_takes_type0_p(op):
-    return (
-        al_equal(op, "l.load") or
-        (
-            al_equal(op, "l.load.imm") or
-            (
-                al_equal(op, "l.load.vol") or
-                (
-                    al_equal(op, "l.store") or
-                    (
-                        al_equal(op, "l.store.vol") or
-                        (
-                            al_equal(op, "l.loadx") or
-                            (
-                                al_equal(op, "l.storex") or
-                                (
-                                    al_equal(op, "l.load.acq") or
-                                    (
-                                        al_equal(op, "l.load.sc") or
-                                        (
-                                            al_equal(op, "l.store.rel") or
-                                            (
-                                                al_equal(op, "l.store.sc") or
-                                                (
-                                                    al_equal(op, "l.cas") or
-                                                    (
-                                                        al_equal(op, "l.xchg") or
-                                                        (al_equal(op, "l.xadd") or (al_equal(op, "v.load") or al_equal(op, "v.store")))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        op,
+        " l.load l.load.imm l.load.vol l.store l.store.vol l.loadx l.storex l.load.acq l.load.sc l.store.rel l.store.sc l.cas l.xchg l.xadd v.load v.store "
     )
 
 # Identifies call, trap, syscall, and symbol ops whose first argument is a bare symbol name.
 # local
 def xa_air_op_takes_sym0_p(op):
-    return (
-        al_equal(op, "call") or
-        (
-            al_equal(op, "call.u") or
-            (
-                al_equal(op, "call.rt") or
-                (
-                    al_equal(op, "call.ext") or
-                    (
-                        al_equal(op, "call.ext.raw") or
-                        (
-                            al_equal(op, "tailcall") or
-                            (
-                                al_equal(op, "tailcall.u") or
-                                (
-                                    al_equal(op, "tailcall.rt") or
-                                    (
-                                        al_equal(op, "h.clo.new") or
-                                        (
-                                            al_equal(op, "l.cpu.has") or
-                                            (al_equal(op, "l.sys") or (al_equal(op, "l.sym.addr") or al_equal(op, "trap")))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        op,
+        " call call.u call.rt call.ext call.ext.raw tailcall tailcall.u tailcall.rt h.clo.new l.cpu.has l.sys l.sym.addr trap "
     )
 
 # Identifies guard ops (h.is, h.check) whose first argument is a runtime kind tag.
@@ -2820,72 +2757,9 @@ def xa_air_wproof_fmt_entry(es, acc):
 # local
 def xa_air_v_fcmp_pred_ok_p(pred) -> bool:
     p = string_downcase(str(pred))
-    return (
-        al_equal(p, "eq") or
-        (
-            al_equal(p, "ne") or
-            (
-                al_equal(p, "lt") or
-                (
-                    al_equal(p, "le") or
-                    (
-                        al_equal(p, "gt") or
-                        (
-                            al_equal(p, "ge") or
-                            (
-                                al_equal(p, "oeq") or
-                                (
-                                    al_equal(p, "one") or
-                                    (
-                                        al_equal(p, "olt") or
-                                        (
-                                            al_equal(p, "ole") or
-                                            (
-                                                al_equal(p, "ogt") or
-                                                (
-                                                    al_equal(p, "oge") or
-                                                    (
-                                                        al_equal(p, "ueq") or
-                                                        (
-                                                            al_equal(p, "une") or
-                                                            (
-                                                                al_equal(p, "ult") or
-                                                                (
-                                                                    al_equal(p, "ule") or
-                                                                    (
-                                                                        al_equal(p, "ugt") or
-                                                                        (
-                                                                            al_equal(p, "uge") or
-                                                                            (
-                                                                                al_equal(p, "ord") or
-                                                                                (
-                                                                                    al_equal(p, "uno") or
-                                                                                    (
-                                                                                        al_equal(p, "==") or
-                                                                                        (
-                                                                                            al_equal(p, "!=") or
-                                                                                            (al_equal(p, "<") or (al_equal(p, "<=") or (al_equal(p, ">") or al_equal(p, ">="))))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    return xa_set_has(
+        p,
+        " eq ne lt le gt ge oeq one olt ole ogt oge ueq une ult ule ugt uge ord uno == != < <= > >= "
     )
 
 # Validate optional `scale` and `off` operands of `l.loadx` (`has-val-p` nil) / `l.storex` (`has-val-p` t) are i64.
@@ -3543,48 +3417,10 @@ def xa_air_r2m_fwd_insts(insts: list[Any], i: int, n: int, vt, ents, sub_m, acc,
                     else xa_air_r2m_kill(ents, base, d, sz, None)
                 )
                 return xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, e1, sub_m, cons(ins, acc), chg)
-        elif (al_equal(op, "l.loadx") or
-            al_equal(op, "l.val.bits") or
-            al_equal(op, "l.fix.word") or
-            al_equal(op, "l.bitcast") or
-            al_equal(op, "l.fadd") or
-            al_equal(op, "l.fsub") or
-            al_equal(op, "l.fmul") or
-            al_equal(op, "l.fdiv") or
-            al_equal(op, "l.fsqrt") or
-            al_equal(op, "l.ffloor") or
-            al_equal(op, "l.fceil") or
-            al_equal(op, "l.ftrunc") or
-            al_equal(op, "v.add") or
-            al_equal(op, "v.sub") or
-            al_equal(op, "v.mul") or
-            al_equal(op, "v.div") or
-            al_equal(op, "v.sqrt") or
-            al_equal(op, "v.broadcast") or
-            al_equal(op, "v.pack") or
-            al_equal(op, "v.packh") or
-            al_equal(op, "v.extract") or
-            al_equal(op, "l.add") or
-            al_equal(op, "l.sub") or
-            al_equal(op, "l.mul") or
-            al_equal(op, "l.sar") or
-            al_equal(op, "l.shl") or
-            al_equal(op, "l.sext") or
-            al_equal(op, "l.zext") or
-            al_equal(op, "l.trunc") or
-            al_equal(op, "l.and") or
-            al_equal(op, "l.or") or
-            al_equal(op, "l.xor") or
-            al_equal(op, "l.eq") or
-            al_equal(op, "l.ne") or
-            al_equal(op, "l.lt") or
-            al_equal(op, "l.le") or
-            al_equal(op, "l.gt") or
-            al_equal(op, "l.ge") or
-            al_equal(op, "l.ult") or
-            al_equal(op, "l.ule") or
-            al_equal(op, "l.select") or
-            al_equal(op, "h.const")):
+        elif al_truthy(xa_set_has(
+            op,
+            " l.loadx l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+        )):
             return xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, ents, sub_m, cons(ins, acc), chg)
         else:
             return xa_air_r2m_fwd_insts(insts, al_wrap((i + 1)), n, vt, None, sub_m, cons(ins, acc), chg)
@@ -3629,47 +3465,10 @@ def xa_air_r2m_dse_insts(insts: list[Any], i: int, live_st, acc, chg):
             base = xa_air_v_op_arg1(nth(1, as_))
             d = xa_air_v_op_arg1(nth(2, as_))
             return xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), (xa_air_r2m_kill(live_st, base, d, sz, None) if (sz > 0) else None), cons(ins, acc), chg)
-        elif (al_equal(op, "l.val.bits") or
-            al_equal(op, "l.fix.word") or
-            al_equal(op, "l.bitcast") or
-            al_equal(op, "l.fadd") or
-            al_equal(op, "l.fsub") or
-            al_equal(op, "l.fmul") or
-            al_equal(op, "l.fdiv") or
-            al_equal(op, "l.fsqrt") or
-            al_equal(op, "l.ffloor") or
-            al_equal(op, "l.fceil") or
-            al_equal(op, "l.ftrunc") or
-            al_equal(op, "v.add") or
-            al_equal(op, "v.sub") or
-            al_equal(op, "v.mul") or
-            al_equal(op, "v.div") or
-            al_equal(op, "v.sqrt") or
-            al_equal(op, "v.broadcast") or
-            al_equal(op, "v.pack") or
-            al_equal(op, "v.packh") or
-            al_equal(op, "v.extract") or
-            al_equal(op, "l.add") or
-            al_equal(op, "l.sub") or
-            al_equal(op, "l.mul") or
-            al_equal(op, "l.sar") or
-            al_equal(op, "l.shl") or
-            al_equal(op, "l.sext") or
-            al_equal(op, "l.zext") or
-            al_equal(op, "l.trunc") or
-            al_equal(op, "l.and") or
-            al_equal(op, "l.or") or
-            al_equal(op, "l.xor") or
-            al_equal(op, "l.eq") or
-            al_equal(op, "l.ne") or
-            al_equal(op, "l.lt") or
-            al_equal(op, "l.le") or
-            al_equal(op, "l.gt") or
-            al_equal(op, "l.ge") or
-            al_equal(op, "l.ult") or
-            al_equal(op, "l.ule") or
-            al_equal(op, "l.select") or
-            al_equal(op, "h.const")):
+        elif al_truthy(xa_set_has(
+            op,
+            " l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const "
+        )):
             return xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), live_st, cons(ins, acc), chg)
         else:
             return xa_air_r2m_dse_insts(insts, al_wrap((i - 1)), None, cons(ins, acc), chg)

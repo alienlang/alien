@@ -2335,67 +2335,14 @@ pub fn xa_air_opt_l_dp_srng_edge_shl(cinfo: Val, pol: Val, valtbl: Val, ptr_m: V
 /// True when runtime routine `rtn` returns a packed fixed-length vector with identical subtag and element count as arg 0.
 /// Plain `rt_{fbip,b}_vec_set` are excluded because `rt_vec_set_raw` converts raw structs (subtags 120/152) to subtag 104.
 pub fn xa_air_opt_dp_len_pres_rt_p(rtn: Val) -> Val {
-    (
-        stringp(rtn) &&
-        (
-            (rtn == "rt_fbip_u8_vec_set") ||
-            (
-                (rtn == "rt_b_u8_vec_set") ||
-                (
-                    (rtn == "rt_fbip_u8_vec_set_u16") ||
-                    (
-                        (rtn == "rt_b_u8_vec_set_u16") ||
-                        (
-                            (rtn == "rt_fbip_u8_vec_set_u32") ||
-                            (
-                                (rtn == "rt_b_u8_vec_set_u32") ||
-                                (
-                                    (rtn == "rt_fbip_u8_vec_set_u56") ||
-                                    (
-                                        (rtn == "rt_b_u8_vec_set_u56") ||
-                                        (
-                                            (rtn == "rt_fbip_u8_vec_copy") ||
-                                            (
-                                                (rtn == "rt_b_u8_vec_copy") ||
-                                                (
-                                                    (rtn == "rt_fbip_u8_vec_fill") ||
-                                                    (
-                                                        (rtn == "rt_b_u8_vec_fill") ||
-                                                        (
-                                                            (rtn == "rt_fbip_u8_vec_copy_str") ||
-                                                            (
-                                                                (rtn == "rt_b_u8_vec_copy_str") ||
-                                                                (
-                                                                    (rtn == "rt_fbip_i64_vec_set") ||
-                                                                    (
-                                                                        (rtn == "rt_b_i64_vec_set") ||
-                                                                        (
-                                                                            (rtn == "rt_fbip_f64_vec_set") ||
-                                                                            (
-                                                                                (rtn == "rt_b_f64_vec_set") ||
-                                                                                (
-                                                                                    (rtn == "rt_fbip_i32_vec_set") ||
-                                                                                    ((rtn == "rt_b_i32_vec_set") || ((rtn == "rt_fbip_f32_vec_set") || (rtn == "rt_b_f32_vec_set")))
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+    if stringp(rtn) {
+        xa_set_has(
+            rtn,
+            " rt_fbip_u8_vec_set rt_b_u8_vec_set rt_fbip_u8_vec_set_u16 rt_b_u8_vec_set_u16 rt_fbip_u8_vec_set_u32 rt_b_u8_vec_set_u32 rt_fbip_u8_vec_set_u56 rt_b_u8_vec_set_u56 rt_fbip_u8_vec_copy rt_b_u8_vec_copy rt_fbip_u8_vec_fill rt_b_u8_vec_fill rt_fbip_u8_vec_copy_str rt_b_u8_vec_copy_str rt_fbip_i64_vec_set rt_b_i64_vec_set rt_fbip_f64_vec_set rt_b_f64_vec_set rt_fbip_i32_vec_set rt_b_i32_vec_set rt_fbip_f32_vec_set rt_b_f32_vec_set "
         )
-    )
+    } else {
+        None
+    }
 }
 
 /// Resolve `v` through `ref:` in `pm` (returns `v` when absent).
@@ -3408,22 +3355,10 @@ fn xa_air_sbb_pure_slice_p(insts: Vec<Val>, i: i64, n: i64, forbid: Val, valtbl:
         let ins = al_vec_ref(insts, i);
         let op = xa_air_inst_op(ins).to_string();
         let as_ = xa_air_inst_args(ins);
-        let ok_op = (if ((op == "l.add") ||
-            (op == "l.sub") ||
-            (op == "l.mul") ||
-            (op == "l.and") ||
-            (op == "l.or") ||
-            (op == "l.xor") ||
-            (op == "l.shl") ||
-            (op == "l.shr") ||
-            (op == "l.sar") ||
-            (op == "l.zext") ||
-            (op == "l.sext") ||
-            (op == "l.trunc") ||
-            (op == "l.bswap") ||
-            (op == "l.val.bits") ||
-            (op == "l.fix.word") ||
-            (op == "h.const")) { true } else { (if ((op == "l.loadx") &&
+        let ok_op = (if al_truthy(&(xa_set_has(
+            op,
+            " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.zext l.sext l.trunc l.bswap l.val.bits l.fix.word h.const "
+        ))) { true } else { (if ((op == "l.loadx") &&
             pairp(as_) &&
             pairp(tail(as_)) &&
             al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var")) &&

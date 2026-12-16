@@ -108,30 +108,10 @@ xa_air_r9bm_emit(X, MAll, Lut, Vt) ->
 
 % local
 xa_air_r9td_pure_op_p(Op) ->
-    ((Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "l.val.bits") orelse
-        (Op =:= "l.fix.word") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.select")).
+    xa_set_has(
+        Op,
+        " l.add l.sub l.shl l.shr l.sar l.and l.or l.xor l.sext l.zext l.trunc l.val.bits l.fix.word l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "
+    ).
 
 % local
 % -spec xa_air_r9td_insts_ok_p(list(), integer(), integer()) -> any().
@@ -6974,9 +6954,10 @@ xa_air_opt_r6_post_fn(Fn) ->
                 false -> F2a
             end
     end,
+    F2b = xa_air_opt_u8_tree_unbox_fn(F2),
     F3 = case al_truthy(WasmP) of
-        true -> F2;
-        false -> xa_air_opt_r9_tail_dup_fn(F2)
+        true -> F2b;
+        false -> xa_air_opt_r9_tail_dup_fn(F2b)
     end,
     F3b = case (al_truthy(WasmP) orelse al_truthy(A64P)) of
         true -> F3;

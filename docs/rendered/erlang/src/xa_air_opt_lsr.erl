@@ -2332,19 +2332,10 @@ xa_air_opt_r19_sentinel_bce_fn(Fn) ->
 % local
 % -spec xa_air_r19ve_seed_op_p(string()) -> boolean().
 xa_air_r19ve_seed_op_p(Op) ->
-    ((Op =:= "l.sar") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.cvt.f64.i64") orelse
-        (Op =:= "l.fadd") orelse
-        (Op =:= "l.fsub") orelse
-        (Op =:= "l.fmul") orelse
-        (Op =:= "l.fdiv") orelse
-        (Op =:= "l.bitcast") orelse
-        (Op =:= "h.const") orelse
-        (Op =:= "l.val.bits")).
+    xa_set_has(
+        Op,
+        " l.sar l.shl l.add l.sub l.mul l.cvt.f64.i64 l.fadd l.fsub l.fmul l.fdiv l.bitcast h.const l.val.bits "
+    ).
 
 % local
 % -spec xa_air_r19ve_in_op_p(string()) -> boolean().
@@ -2357,25 +2348,10 @@ xa_air_r19ve_in_op_p(Op) ->
 % local
 % -spec xa_air_r19ve_post_op_p(string()) -> boolean().
 xa_air_r19ve_post_op_p(Op) ->
-    ((Op =:= "l.val.bits") orelse
-        (Op =:= "l.fix.word") orelse
-        (Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.select") orelse
-        (Op =:= "h.const")).
+    xa_set_has(
+        Op,
+        " l.val.bits l.fix.word l.add l.sub l.mul l.shl l.sar l.shr l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.select h.const "
+    ).
 
 % local
 % -spec xa_air_r19ve_iv_ok_p(list(), integer(), integer(), any()) -> boolean().
@@ -4337,34 +4313,10 @@ xa_air_r20_add_nn_inbounds_p(Idx, Xo, B, EndB, NnM, AddNnM, Idom, Nb) ->
 % local
 % -spec xa_air_r20dd_pure_ld_p(string()) -> boolean().
 xa_air_r20dd_pure_ld_p(Op) ->
-    ((Op =:= "l.load") orelse
-        (Op =:= "l.loadx") orelse
-        (Op =:= "l.val.bits") orelse
-        (Op =:= "l.fix.word") orelse
-        (Op =:= "l.add") orelse
-        (Op =:= "l.sub") orelse
-        (Op =:= "l.mul") orelse
-        (Op =:= "l.sar") orelse
-        (Op =:= "l.shl") orelse
-        (Op =:= "l.shr") orelse
-        (Op =:= "l.lshr") orelse
-        (Op =:= "l.sext") orelse
-        (Op =:= "l.zext") orelse
-        (Op =:= "l.trunc") orelse
-        (Op =:= "l.and") orelse
-        (Op =:= "l.or") orelse
-        (Op =:= "l.xor") orelse
-        (Op =:= "l.eq") orelse
-        (Op =:= "l.ne") orelse
-        (Op =:= "l.lt") orelse
-        (Op =:= "l.le") orelse
-        (Op =:= "l.gt") orelse
-        (Op =:= "l.ge") orelse
-        (Op =:= "l.ult") orelse
-        (Op =:= "l.ule") orelse
-        (Op =:= "l.ugt") orelse
-        (Op =:= "l.uge") orelse
-        (Op =:= "l.select")).
+    xa_set_has(
+        Op,
+        " l.load l.loadx l.val.bits l.fix.word l.add l.sub l.mul l.sar l.shl l.shr l.lshr l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select "
+    ).
 
 % local
 % -spec xa_air_r20dd_iv_info(list(), integer(), integer(), any(), any()) -> any().

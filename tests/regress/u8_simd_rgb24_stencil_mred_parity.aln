@@ -1,0 +1,356 @@
+;; regress: modes=o1,o2,gc64k
+;; Regression coverage for:
+;; (1) `u8-vec-macc-u8` stride=3 (RGB24/BGR24) and stride=4 (RGBA/BGRA) SIMD paths across lengths 0..257,
+;;     unaligned dst/src offsets, negative/wide coeffs (|c|>32767), rounding, saturation, nl=1..4, and dst==src alias.
+;; (2) Wide `u8-vec-ref` pure fixnum arithmetic trees (3x3 Sobel, 5x5 Gaussian, 25-load wide stencil, escaping tagged uses).
+;; (3) Multi-accumulator `u8-vec` SIMD reductions (`sum_x`, `sum_x2`, `sum_xy`, 2/3/5-acc, unit-stride + offset-indexed).
+
+;; Assert condition or raise diagnostic error.
+(def- chk ((cond bool) (msg str)) -> i64
+  (if cond 0 (error (cat "FAIL: " msg))))
+
+;; Clamp signed integer `v` to unsigned byte `[0, 255]`.
+(def- clamp-u8 ((v i64)) -> i64
+  (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
+
+;; Fill a `u8-vec` of length `n` with deterministic non-periodic byte pattern exercising 0x00, 0x7f, 0x80, 0xff.
+(def- fill-pat ((v !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (let ((b (cond ((fx= (fxand i 31) 0) 0)
+                   ((fx= (fxand i 31) 1) 255)
+                   ((fx= (fxand i 31) 2) 128)
+                   ((fx= (fxand i 31) 3) 127)
+                   (t (fxand (fx+ (fx* i 73) (fx+ (fx* seed 41) (fxshr i 3))) 255)))))
+      (fill-pat (u8-vec-set v i b) (fx+ i 1) n seed))))
+
+;; Exact scalar oracle verifying `u8-vec-macc-u8` output over `[0, dlen)` with guard byte `g` outside `[doff, doff+cnt)`.
+(def- verify-macc3 ((got u8-vec) (src u8-vec) (doff i64) (cnt i64) (dlen i64) (g i64)
+                    (o0 i64) (o1 i64) (o2 i64) (c0 i64) (c1 i64) (c2 i64)
+                    (st i64) (bias i64) (sh i64) (i i64)) -> i64
+  (if (fx>= i dlen)
+    0
+    (let* ((exp (if (and (fx>= i doff) (fx< i (fx+ doff cnt)))
+                  (let* ((k (fx- i doff))
+                         (p0 (u8-vec-ref src (fx+ o0 (fx* k st))))
+                         (p1 (u8-vec-ref src (fx+ o1 (fx* k st))))
+                         (p2 (u8-vec-ref src (fx+ o2 (fx* k st))))
+                         (acc (fx+ (fx+ (fx* p0 c0) (fx* p1 c1)) (fx+ (fx* p2 c2) bias))))
+                    (clamp-u8 (fxshr acc sh)))
+                  g))
+           (_0 (chk (fx= (u8-vec-ref got i) exp) (cat "macc3 i=" (str i) " cnt=" (str cnt) " st=" (str st)))))
+      (verify-macc3 got src doff cnt dlen g o0 o1 o2 c0 c1 c2 st bias sh (fx+ i 1)))))
+
+;; Check one `u8-vec-macc-u8` 3-lane configuration (RGB or BGR, stride 3 or 4) with unaligned offsets and guard bytes.
+(def- check-macc3-case ((src u8-vec) (cnt i64) (doff i64) (soff i64) (st i64) (bgr bool)
+                        (c0 i64) (c1 i64) (c2 i64) (bias i64) (sh i64)) -> i64
+  (let* ((dlen (fx+ (fx+ doff cnt) 9))
+         (o0 (if bgr (fx+ soff 2) soff))
+         (o1 (fx+ soff 1))
+         (o2 (if bgr soff (fx+ soff 2)))
+         (offs (i64-vec-from-list (list o0 o1 o2 0)))
+         (spec (i64-vec-from-list (list 3 cnt c0 c1 c2 0 st st st 1 bias sh)))
+         ((dst0 !u8-vec) (u8-vec-make dlen 173))
+         (got (u8-vec-macc-u8 dst0 doff src src src src offs spec)))
+    (verify-macc3 got src doff cnt dlen 173 o0 o1 o2 c0 c1 c2 st bias sh 0)))
+
+;; Sweep ALL lengths `0..257` for stride=3 RGB24 & BGR24 with varying unaligned offsets, plus stride=4 RGBA/BGRA.
+(def- sweep-macc-rgb24 ((src u8-vec) (cnt i64) (max-cnt i64)) -> i64
+  (if (fx> cnt max-cnt) 0
+    (let* ((doff (fxand (fx* cnt 5) 31))
+           (soff (fxand (fx* cnt 7) 19))
+           (_0 (check-macc3-case src cnt doff soff 3 nil 77 150 29 128 8))
+           (_1 (if (or (fx<= cnt 40) (fx= (fxand cnt 7) 0) (fx= cnt max-cnt))
+                 (check-macc3-case src cnt (fxand (fx+ cnt 3) 15) (fxand (fx+ cnt 1) 17) 3 t -43 -85 128 32768 8)
+                 0))
+           (_2 (if (or (fx<= cnt 35) (fx= (fxand cnt 15) 1) (fx= cnt max-cnt))
+                 (check-macc3-case src cnt (fxand (fx+ cnt 11) 15) (fxand (fx+ cnt 2) 15) 4 nil 77 150 29 128 8)
+                 0))
+           (_3 (if (or (fx<= cnt 20) (fx= (fxand cnt 31) 3))
+                 (check-macc3-case src cnt (fxand (fx+ cnt 1) 7) (fxand (fx+ cnt 5) 11) 4 t 112 -94 -18 32896 8)
+                 0)))
+      (sweep-macc-rgb24 src (fx+ cnt 1) max-cnt))))
+
+;; Verify `nl=2` and `nl=4` stride=3/4 general macc results against exact scalar oracle.
+(def- verify-macc-gen ((got u8-vec) (src u8-vec) (cnt i64) (nl i64) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+                       (c0 i64) (c1 i64) (c2 i64) (c3 i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                       (bias i64) (sh i64) (i i64)) -> i64
+  (if (fx>= i cnt) 0
+    (let* ((a0 (fx* c0 (u8-vec-ref src (fx+ o0 (fx* i s0)))))
+           (a1 (if (fx>= nl 2) (fx+ a0 (fx* c1 (u8-vec-ref src (fx+ o1 (fx* i s1))))) a0))
+           (a2 (if (fx>= nl 3) (fx+ a1 (fx* c2 (u8-vec-ref src (fx+ o2 (fx* i s2))))) a1))
+           (a3 (if (fx>= nl 4) (fx+ a2 (fx* c3 (u8-vec-ref src (fx+ o3 (fx* i s3))))) a2))
+           (ex (clamp-u8 (fxshr (fx+ a3 bias) sh))))
+      (chk (fx= (u8-vec-ref got i) ex) (cat "macc-gen nl=" (str nl) " i=" (str i)))
+      (verify-macc-gen got src cnt nl o0 o1 o2 o3 c0 c1 c2 c3 s0 s1 s2 s3 bias sh (fx+ i 1)))))
+
+;; Test stride=3 wide/boundary coeffs (+/-32767, -32768), negative bias, sh=0/31, nl=1/2/3/4, tight buffer, and dst==src alias.
+(def- test-macc-edges ((src u8-vec)) -> i64
+  (let* ((_0 (check-macc3-case src 53 3 5 3 nil 40000 -50000 60000 32768 16))
+         (_1 (check-macc3-case src 49 7 2 3 t -65535 65535 32768 0 16))
+         (_2 (check-macc3-case src 37 1 1 3 nil 300 300 300 0 0))
+         (_3 (check-macc3-case src 37 2 3 3 nil -300 -300 -300 0 0))
+         ;; Exact narrow-coeff boundaries (+/-32767 accepted, -32768 fallback), negative bias, sh=31, and tight exact buffer.
+         (tight (fill-pat (u8-vec-make 159 0) 0 159 19))
+         (_3a (check-macc3-case tight 53 0 0 3 nil 32767 -32767 32767 -100000 15))
+         (_3b (check-macc3-case tight 53 0 0 3 t -32768 32767 -100 -50000 15))
+         (_3c (check-macc3-case tight 53 0 0 3 nil 32767 32767 32767 536870912 31))
+         ;; `nl=2` (st=3), `nl=4` (st=3,3,3,3), and `nl=3` with mismatched strides (3,3,4).
+         (g2 (u8-vec-macc-u8 (u8-vec-make 45 0) 0 src src src src (i64-vec-from-list (list 1 2 0 0))
+                             (i64-vec-from-list (list 2 45 111 -73 0 0 3 3 1 1 8192 8))))
+         (_3d (verify-macc-gen g2 src 45 2 1 2 0 0 111 -73 0 0 3 3 1 1 8192 8 0))
+         (g4 (u8-vec-macc-u8 (u8-vec-make 45 0) 0 src src src src (i64-vec-from-list (list 0 1 2 3))
+                             (i64-vec-from-list (list 4 45 77 150 29 -17 3 3 3 3 128 8))))
+         (_3e (verify-macc-gen g4 src 45 4 0 1 2 3 77 150 29 -17 3 3 3 3 128 8 0))
+         (gm (u8-vec-macc-u8 (u8-vec-make 45 0) 0 src src src src (i64-vec-from-list (list 0 1 2 0))
+                             (i64-vec-from-list (list 3 45 77 150 29 0 3 3 4 1 128 8))))
+         (_3f (verify-macc-gen gm src 45 3 0 1 2 0 77 150 29 0 3 3 4 1 128 8 0))
+         ;; Single-lane stride=3 (`nl=1`) and overlapping `dst == src` alias check.
+         (offs1 (i64-vec-from-list (list 2 0 0 0)))
+         (spec1 (i64-vec-from-list (list 1 41 256 0 0 0 3 1 1 1 128 8)))
+         ((dst1 !u8-vec) (u8-vec-make 60 99))
+         (got1 (u8-vec-macc-u8 dst1 5 src src src src offs1 spec1))
+         (_4 (chk (and (fx= (u8-vec-ref got1 4) 99)
+                       (fx= (u8-vec-ref got1 5) (u8-vec-ref src 2))
+                       (fx= (u8-vec-ref got1 45) (u8-vec-ref src (fx+ 2 (fx* 40 3))))
+                       (fx= (u8-vec-ref got1 46) 99))
+                  "macc-nl1-st3"))
+         ;; In-place alias `dst == src` (non-affine copy path).
+         (alias-src (fill-pat (u8-vec-make 200 0) 0 200 13))
+         (offs-a (i64-vec-from-list (list 0 1 2 0)))
+         (spec-a (i64-vec-from-list (list 3 48 77 150 29 0 3 3 3 1 128 8)))
+         (got-a (u8-vec-macc-u8 alias-src 4 alias-src alias-src alias-src alias-src offs-a spec-a))
+         (_5 (chk (and (fx= (u8-vec-ref got-a 3) (u8-vec-ref alias-src 3))
+                       (fx= (u8-vec-ref got-a 52) (u8-vec-ref alias-src 52))) "macc-alias-guards")))
+    (verify-macc3 got-a alias-src 4 48 52 0 0 1 2 77 150 29 3 128 8 4)))
+
+;; 3x3 Sobel row inner loop (8 simultaneous `u8-vec-ref` loads + `fx+`/`fx-`/`fx*`/`fxshr`/abs/clamp).
+(def- sobel-row-loop! ((src u8-vec) (d !u8-vec) (rm1 i64) (r0 i64) (rp1 i64) (x i64) (lim i64)) -> !u8-vec
+  (if (fx>= x lim) d
+    (let* ((p00 (u8-vec-ref src (fx+ rm1 (fx- x 1))))
+           (p01 (u8-vec-ref src (fx+ rm1 x)))
+           (p02 (u8-vec-ref src (fx+ rm1 (fx+ x 1))))
+           (p10 (u8-vec-ref src (fx+ r0 (fx- x 1))))
+           (p12 (u8-vec-ref src (fx+ r0 (fx+ x 1))))
+           (p20 (u8-vec-ref src (fx+ rp1 (fx- x 1))))
+           (p21 (u8-vec-ref src (fx+ rp1 x)))
+           (p22 (u8-vec-ref src (fx+ rp1 (fx+ x 1))))
+           (gx (fx- (fx+ (fx+ p02 (fx* 2 p12)) p22) (fx+ (fx+ p00 (fx* 2 p10)) p20)))
+           (gy (fx- (fx+ (fx+ p20 (fx* 2 p21)) p22) (fx+ (fx+ p00 (fx* 2 p01)) p02)))
+           (ax (if (fx< gx 0) (fx- 0 gx) gx))
+           (ay (if (fx< gy 0) (fx- 0 gy) gy))
+           (mag (fxshr (fx+ ax ay) 2))
+           (cl (if (fx> mag 255) 255 mag)))
+      (sobel-row-loop! src (u8-vec-set d (fx+ r0 x) cl) rm1 r0 rp1 (fx+ x 1) lim))))
+
+;; 3x3 Sobel row kernel wrapper.
+(def- sobel-row! ((src u8-vec) (dst !u8-vec) (rm1 i64) (r0 i64) (rp1 i64) (w i64)) -> !u8-vec
+  (sobel-row-loop! src dst rm1 r0 rp1 1 (fx- w 1)))
+
+;; 5x5 wide-load Gaussian row inner loop (all 25 `u8-vec-ref` loads before combining).
+(def- gauss5-wide-loop! ((src u8-vec) (d !u8-vec)
+                         (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64) (x i64) (lim i64)) -> !u8-vec
+  (if (fx>= x lim) d
+    (let* ((xm2 (fx- x 2)) (xm1 (fx- x 1)) (xp1 (fx+ x 1)) (xp2 (fx+ x 2))
+           (a0 (u8-vec-ref src (fx+ r0 xm2))) (a1 (u8-vec-ref src (fx+ r0 xm1))) (a2 (u8-vec-ref src (fx+ r0 x))) (a3 (u8-vec-ref src (fx+ r0 xp1))) (a4 (u8-vec-ref src (fx+ r0 xp2)))
+           (b0 (u8-vec-ref src (fx+ r1 xm2))) (b1 (u8-vec-ref src (fx+ r1 xm1))) (b2 (u8-vec-ref src (fx+ r1 x))) (b3 (u8-vec-ref src (fx+ r1 xp1))) (b4 (u8-vec-ref src (fx+ r1 xp2)))
+           (c0 (u8-vec-ref src (fx+ r2 xm2))) (c1 (u8-vec-ref src (fx+ r2 xm1))) (c2 (u8-vec-ref src (fx+ r2 x))) (c3 (u8-vec-ref src (fx+ r2 xp1))) (c4 (u8-vec-ref src (fx+ r2 xp2)))
+           (d0 (u8-vec-ref src (fx+ r3 xm2))) (d1 (u8-vec-ref src (fx+ r3 xm1))) (d2 (u8-vec-ref src (fx+ r3 x))) (d3 (u8-vec-ref src (fx+ r3 xp1))) (d4 (u8-vec-ref src (fx+ r3 xp2)))
+           (e0 (u8-vec-ref src (fx+ r4 xm2))) (e1 (u8-vec-ref src (fx+ r4 xm1))) (e2 (u8-vec-ref src (fx+ r4 x))) (e3 (u8-vec-ref src (fx+ r4 xp1))) (e4 (u8-vec-ref src (fx+ r4 xp2)))
+           (s0 (fx+ (fx+ a0 a4) (fx+ (fx* 4 (fx+ a1 a3)) (fx* 6 a2))))
+           (s1 (fx+ (fx+ b0 b4) (fx+ (fx* 4 (fx+ b1 b3)) (fx* 6 b2))))
+           (s2 (fx+ (fx+ c0 c4) (fx+ (fx* 4 (fx+ c1 c3)) (fx* 6 c2))))
+           (s3 (fx+ (fx+ d0 d4) (fx+ (fx* 4 (fx+ d1 d3)) (fx* 6 d2))))
+           (s4 (fx+ (fx+ e0 e4) (fx+ (fx* 4 (fx+ e1 e3)) (fx* 6 e2))))
+           (tot (fx+ (fx+ s0 s4) (fx+ (fx* 4 (fx+ s1 s3)) (fx+ (fx* 6 s2) 128)))))
+      (gauss5-wide-loop! src (u8-vec-set d (fx+ r2 x) (fxshr tot 8)) r0 r1 r2 r3 r4 (fx+ x 1) lim))))
+
+;; 5x5 wide-load Gaussian row kernel wrapper.
+(def- gauss5-wide-row! ((src u8-vec) (dst !u8-vec)
+                        (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64) (w i64)) -> !u8-vec
+  (gauss5-wide-loop! src dst r0 r1 r2 r3 r4 2 (fx- w 2)))
+
+;; Scalar helper computing one 5x5 Gaussian pixel without loop BCE (oracle for `gauss5-wide-row!`).
+(def- gauss5-px ((src u8-vec) (w i64) (y i64) (x i64)) -> i64
+  (let* ((row5 (lambda ((ry i64))
+                 (let ((r (fx* ry w)))
+                   (fx+ (fx+ (u8-vec-ref src (fx+ r (fx- x 2))) (u8-vec-ref src (fx+ r (fx+ x 2))))
+                        (fx+ (fx* 4 (fx+ (u8-vec-ref src (fx+ r (fx- x 1))) (u8-vec-ref src (fx+ r (fx+ x 1)))))
+                             (fx* 6 (u8-vec-ref src (fx+ r x))))))))
+         (s0 (row5 (fx- y 2))) (s1 (row5 (fx- y 1))) (s2 (row5 y)) (s3 (row5 (fx+ y 1))) (s4 (row5 (fx+ y 2))))
+    (fxshr (fx+ (fx+ s0 s4) (fx+ (fx* 4 (fx+ s1 s3)) (fx+ (fx* 6 s2) 128))) 8)))
+
+;; Pure narrow-load arithmetic tree with escaping tagged fixnum return (verifies single final `shl 3`).
+(def- stencil-escape-fn ((src u8-vec) (off i64)) -> i64
+  (let* ((a (u8-vec-ref src off))
+         (b (u8-vec-ref src (fx+ off 1)))
+         (c (u8-vec-ref src (fx+ off 2)))
+         (d (u8-vec-ref src (fx+ off 3)))
+         (t1 (fx- (fx+ (fx* 3 a) (fx* 5 b)) (fx+ (fx* 2 c) d)))
+         (t2 (fxor (fxand t1 511) (fxxor a d))))
+    (if (fx< t1 0) (fx- (fxshr t2 1) t1) (fx+ t1 (fxshr t2 2)))))
+
+;; Run `sobel-row!` over rows `[y, lim)`.
+(def- run-sobel-rows ((src u8-vec) (d !u8-vec) (w i64) (y i64) (lim i64)) -> !u8-vec
+  (if (fx>= y lim) d
+    (run-sobel-rows src (sobel-row! src d (fx* (fx- y 1) w) (fx* y w) (fx* (fx+ y 1) w) w) w (fx+ y 1) lim)))
+
+;; Run `gauss5-wide-row!` over rows `[y, lim)`.
+(def- run-gauss5-rows ((src u8-vec) (d !u8-vec) (w i64) (y i64) (lim i64)) -> !u8-vec
+  (if (fx>= y lim) d
+    (run-gauss5-rows src
+      (gauss5-wide-row! src d (fx* (fx- y 2) w) (fx* (fx- y 1) w) (fx* y w) (fx* (fx+ y 1) w) (fx* (fx+ y 2) w) w)
+      w (fx+ y 1) lim)))
+
+;; Verify Sobel and 5x5 Gaussian outputs against scalar oracle across interior pixels `[2, h-2) x [2, w-2)`.
+(def- verify-stencil-grid ((src u8-vec) (sd u8-vec) (gd u8-vec) (w i64) (h i64) (y i64) (x i64)) -> i64
+  (cond
+    ((fx>= y (fx- h 2)) 0)
+    ((fx>= x (fx- w 2)) (verify-stencil-grid src sd gd w h (fx+ y 1) 2))
+    (t (let* ((idx (fx+ (fx* y w) x))
+              (exp-g (gauss5-px src w y x))
+              (_a (chk (fx= (u8-vec-ref gd idx) exp-g) (cat "gauss5 y=" (str y) " x=" (str x))))
+              (rm1 (fx* (fx- y 1) w)) (r0 (fx* y w)) (rp1 (fx* (fx+ y 1) w))
+              (gx (fx- (fx+ (fx+ (u8-vec-ref src (fx+ rm1 (fx+ x 1))) (fx* 2 (u8-vec-ref src (fx+ r0 (fx+ x 1)))))
+                            (u8-vec-ref src (fx+ rp1 (fx+ x 1))))
+                       (fx+ (fx+ (u8-vec-ref src (fx+ rm1 (fx- x 1))) (fx* 2 (u8-vec-ref src (fx+ r0 (fx- x 1)))))
+                            (u8-vec-ref src (fx+ rp1 (fx- x 1))))))
+              (gy (fx- (fx+ (fx+ (u8-vec-ref src (fx+ rp1 (fx- x 1))) (fx* 2 (u8-vec-ref src (fx+ rp1 x))))
+                            (u8-vec-ref src (fx+ rp1 (fx+ x 1))))
+                       (fx+ (fx+ (u8-vec-ref src (fx+ rm1 (fx- x 1))) (fx* 2 (u8-vec-ref src (fx+ rm1 x))))
+                            (u8-vec-ref src (fx+ rm1 (fx+ x 1))))))
+              (ax (if (fx< gx 0) (fx- 0 gx) gx))
+              (ay (if (fx< gy 0) (fx- 0 gy) gy))
+              (exp-s (clamp-u8 (fxshr (fx+ ax ay) 2)))
+              (_b (chk (fx= (u8-vec-ref sd idx) exp-s) (cat "sobel y=" (str y) " x=" (str x)))))
+         (verify-stencil-grid src sd gd w h y (fx+ x 1))))))
+
+;; Regression for `(fxshl (fx* a 5) 3)`, `(fxshl (fx- (fx* a 3) (fx* b 7)) 3)`, and `(fxshr x 1)` raw-operand SSA preservation.
+(def- stencil-shl3-regress ((s u8-vec) (o i64)) -> i64
+  (let* ((a (u8-vec-ref s o)) (b (u8-vec-ref s (fx+ o 1))) (c (u8-vec-ref s (fx+ o 2)))
+         (x (fx* a 5)) (y (fxshl x 3)) (z (fx+ x b)) (w (fx+ y c))
+         (r1 (if (fx< w z) (fxshr z 1) (fxshr w 2)))
+         (d (fx- (fx* a 3) (fx* b 7))) (e (fxshl d 3)) (f (fx+ e c))
+         (r2 (if (fx< f z) (fxshr f 1) (fxshr (fx+ d c) 1)))
+         (q (fx* (fxshr x 1) 8)) (r3 (if (fx< (fx+ q c) w) q (fx+ q b))))
+    (fx+ (fx+ r1 r2) r3)))
+
+;; Verify 3x3 Sobel, 5x5 wide Gaussian, and escaping/shl3 narrow-load arithmetic trees against exact scalar oracles.
+(def- test-stencils () -> i64
+  (let* ((w 36) (h 36) (n (fx* w h))
+         (src (fill-pat (u8-vec-make n 0) 0 n 29))
+         ((sd0 !u8-vec) (u8-vec-make n 0))
+         (sd (run-sobel-rows src sd0 w 1 (fx- h 1)))
+         ((gd0 !u8-vec) (u8-vec-make n 0))
+         (gd (run-gauss5-rows src gd0 w 2 (fx- h 2)))
+         (_0 (verify-stencil-grid src sd gd w h 2 2))
+         (esc-got (stencil-escape-fn src 7))
+         (a (u8-vec-ref src 7)) (b (u8-vec-ref src 8)) (c (u8-vec-ref src 9)) (d (u8-vec-ref src 10))
+         (t1 (fx- (fx+ (fx* 3 a) (fx* 5 b)) (fx+ (fx* 2 c) d)))
+         (t2 (fxor (fxand t1 511) (fxxor a d)))
+         (esc-exp (if (fx< t1 0) (fx- (fxshr t2 1) t1) (fx+ t1 (fxshr t2 2))))
+         (_1 (chk (fx= esc-got esc-exp) "stencil-escape"))
+         (s3-got (stencil-shl3-regress src 7))
+         (x (fx* a 5)) (y (fxshl x 3)) (z (fx+ x b)) (w1 (fx+ y c))
+         (r1 (if (fx< w1 z) (fxshr z 1) (fxshr w1 2)))
+         (dd (fx- (fx* a 3) (fx* b 7))) (ee (fxshl dd 3)) (ff (fx+ ee c))
+         (r2 (if (fx< ff z) (fxshr ff 1) (fxshr (fx+ dd c) 1)))
+         (qq (fx* (fxshr x 1) 8)) (r3 (if (fx< (fx+ qq c) w1) qq (fx+ qq b))))
+    (chk (fx= s3-got (fx+ (fx+ r1 r2) r3)) "stencil-shl3-regress")))
+
+;; 5-accumulator SSIM unit-stride reduction (`sx, sy, sx2, sy2, sxy`) over `[0, end)`.
+(def- mred-5acc ((a u8-vec) (b u8-vec) (end i64) (i i64) (sx i64) (sy i64) (sx2 i64) (sy2 i64) (sxy i64)) -> i64
+  (if (fx>= i end)
+    (fx+ (fx+ sx (fx* 3 sy)) (fx+ (fx* 5 sx2) (fx+ (fx* 7 sy2) (fx* 11 sxy))))
+    (let ((x (u8-vec-ref a i)) (y (u8-vec-ref b i)))
+      (mred-5acc a b end (fx+ i 1)
+                 (fx+ sx x) (fx+ sy y)
+                 (fx+ sx2 (fx* x x)) (fx+ sy2 (fx* y y)) (fx+ sxy (fx* x y))))))
+
+;; 3-accumulator (`sx, sx2, sxy`), 2-accumulator (`sx, sx2`), and 1-accumulator (`sxy`, `sx`) reductions.
+(def- mred-3acc ((a u8-vec) (b u8-vec) (end i64) (i i64) (sx i64) (sx2 i64) (sxy i64)) -> i64
+  (if (fx>= i end) (fx+ sx (fx+ (fx* 5 sx2) (fx* 11 sxy)))
+    (let ((x (u8-vec-ref a i)) (y (u8-vec-ref b i)))
+      (mred-3acc a b end (fx+ i 1) (fx+ sx x) (fx+ sx2 (fx* x x)) (fx+ sxy (fx* x y))))))
+
+;; 2-accumulator energy reduction (`sx, sx2`) over a single `u8-vec`.
+(def- mred-energy ((a u8-vec) (end i64) (i i64) (sx i64) (sx2 i64)) -> i64
+  (if (fx>= i end) (fx+ sx (fx* 5 sx2))
+    (let ((x (u8-vec-ref a i)))
+      (mred-energy a end (fx+ i 1) (fx+ sx x) (fx+ sx2 (fx* x x))))))
+
+;; 1-accumulator unsigned byte dot product (`sxy`) with non-zero initial accumulator.
+(def- mred-udot ((a u8-vec) (b u8-vec) (end i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i end) acc
+    (mred-udot a b end (fx+ i 1) (fx+ acc (fx* (u8-vec-ref a i) (u8-vec-ref b i))))))
+
+;; Offset-indexed 5-accumulator reduction (`a[offA + j]`, `b[offB + j]`) supporting distinct offsets & autocorrelation.
+(def- mred-off-5acc ((a u8-vec) (b u8-vec) (oa i64) (ob i64) (n i64) (j i64)
+                     (sx i64) (sy i64) (sx2 i64) (sy2 i64) (sxy i64)) -> i64
+  (if (fx>= j n)
+    (fx+ (fx+ sx (fx* 3 sy)) (fx+ (fx* 5 sx2) (fx+ (fx* 7 sy2) (fx* 11 sxy))))
+    (let ((x (u8-vec-ref a (fx+ oa j))) (y (u8-vec-ref b (fx+ ob j))))
+      (mred-off-5acc a b oa ob n (fx+ j 1)
+                     (fx+ sx x) (fx+ sy y)
+                     (fx+ sx2 (fx* x x)) (fx+ sy2 (fx* y y)) (fx+ sxy (fx* x y))))))
+
+;; Non-vectorizable scalar oracle (carries extra checksum term) for exact multi-acc reduction verification.
+(def- mred-oracle ((a u8-vec) (b u8-vec) (oa i64) (ob i64) (n i64) (j i64)
+                   (sx i64) (sy i64) (sx2 i64) (sy2 i64) (sxy i64)) -> (list i64)
+  (if (fx>= j n)
+    (list (fx+ (fx+ sx (fx* 3 sy)) (fx+ (fx* 5 sx2) (fx+ (fx* 7 sy2) (fx* 11 sxy))))
+          (fx+ sx (fx+ (fx* 5 sx2) (fx* 11 sxy)))
+          (fx+ sx (fx* 5 sx2))
+          sxy)
+    (let* ((x (u8-vec-ref a (fx+ oa j))) (y (u8-vec-ref b (fx+ ob j)))
+           (x2 (if (fx= x 0) 0 (fx* x x))))
+      (mred-oracle a b oa ob n (fx+ j 1)
+                   (fx+ sx x) (fx+ sy y) (fx+ sx2 x2) (fx+ sy2 (fx* y y)) (fx+ sxy (fx* x y))))))
+
+;; Sweep multi-accumulator `u8-vec` reductions for lengths `[n, max-n]`.
+(def- sweep-mred-lens ((a u8-vec) (b u8-vec) (n i64) (max-n i64)) -> i64
+  (if (fx> n max-n) 0
+    (let* ((ex (mred-oracle a b 0 0 n 0 0 0 0 0 0))
+           (_a (chk (fx= (mred-5acc a b n 0 0 0 0 0 0) (nth 0 ex)) (cat "m5 n=" (str n))))
+           (_b (chk (fx= (mred-3acc a b n 0 0 0 0) (nth 1 ex)) (cat "m3 n=" (str n))))
+           (_c (chk (fx= (mred-energy a n 0 0 0) (nth 2 ex)) (cat "me n=" (str n))))
+           (_d (chk (fx= (mred-udot a b n 0 12345) (fx+ 12345 (nth 3 ex))) (cat "md n=" (str n))))
+           (oa (fxand (fx* n 3) 15)) (ob (fxand (fx* n 5) 19))
+           (exo (mred-oracle a b oa ob n 0 11 22 33 44 55))
+           (_e (chk (fx= (mred-off-5acc a b oa ob n 0 11 22 33 44 55) (nth 0 exo)) (cat "mo n=" (str n)))))
+      (sweep-mred-lens a b (fx+ n 1) max-n))))
+
+;; Sweep multi-accumulator `u8-vec` reductions across lengths `0..67`, `257`, `512`, distinct offsets, and non-zero seeds.
+(def- test-mred () -> i64
+  (let* ((a (fill-pat (u8-vec-make 600 0) 0 600 3))
+         (b (fill-pat (u8-vec-make 600 0) 0 600 17))
+         (_0 (sweep-mred-lens a b 0 67))
+         ;; Autocorrelation (same `u8-vec` at two distinct offsets) and longer lengths 257 & 512.
+         (ex-ac (mred-oracle a a 7 23 257 0 0 0 0 0 0))
+         (_1 (chk (fx= (mred-off-5acc a a 7 23 257 0 0 0 0 0 0) (nth 0 ex-ac)) "mred-autocorr-257"))
+         (ex-512 (mred-oracle a b 0 0 512 0 0 0 0 0 0))
+         (_2 (chk (fx= (mred-5acc a b 512 0 0 0 0 0 0) (nth 0 ex-512)) "mred-512"))
+         ;; Extreme all-0x00 and all-0xff vectors (pins exact +/-128 centering & 16384*N bias).
+         (z (u8-vec-make 193 0))
+         (ff (u8-vec-make 193 255))
+         (ex-zf (mred-oracle z ff 0 0 193 0 0 0 0 0 0))
+         (ex-ff (mred-oracle ff ff 0 0 193 0 0 0 0 0 0))
+         (_3 (chk (fx= (mred-5acc z ff 193 0 0 0 0 0 0) (nth 0 ex-zf)) "mred-0x00-0xff"))
+         (_4 (chk (fx= (mred-5acc ff ff 193 0 0 0 0 0 0) (nth 0 ex-ff)) "mred-0xff-0xff"))
+         ;; Multi-chunk strip-mine test (> 524,256 chunk boundary: crosses `vch -> vh -> ve -> vch` back-edge twice over all-0xff with non-zero seeds).
+         (big-n 524305)
+         (big-ff (u8-vec-make big-n 255))
+         (s-exp (fx+ -77 (fx* big-n 255)))
+         (sq-exp (fx+ 101 (fx* big-n 65025)))
+         (big-exp (fx+ (fx+ s-exp (fx* 3 (fx+ 19 (fx* big-n 255))))
+                       (fx+ (fx* 5 sq-exp) (fx+ (fx* 7 (fx+ -33 (fx* big-n 65025))) (fx* 11 (fx+ 41 (fx* big-n 65025)))))))
+         (_5 (chk (fx= (mred-5acc big-ff big-ff big-n 0 -77 19 101 -33 41) big-exp) "mred-multichunk-524305")))
+    0))
+
+;; Run all three parity suites (RGB24/RGBA macc, 3x3/5x5 stencils, multi-acc u8 reductions).
+(def main () -> str
+  (let* ((src (fill-pat (u8-vec-make 1200 0) 0 1200 7))
+         (_0 (sweep-macc-rgb24 src 0 257))
+         (_1 (test-macc-edges src))
+         (_2 (test-stencils))
+         (_3 (test-mred)))
+    "U8_SIMD_RGB24_STENCIL_MRED_OK"))
