@@ -8,7 +8,7 @@
   (struct LinearModel (intercept f64) (coefficients f64-vec))
 
   ;; Updates the running column mean via overflow-free weighted averaging (handles mixed-sign +/-1e308 columns).
-  (def- center-welford ((xs f64-vec) (col i64) (width i64) (i i64) (rows i64) (mu f64)) -> f64
+  (def- center-welford ((xs &f64-vec) (col i64) (width i64) (i i64) (rows i64) (mu f64)) -> f64
     (if (fx= i rows) mu
       (let* ((d (f64 (fx+ i 1)))
              (x (f64-vec-ref xs (fx+ (fx* i width) col))))
@@ -18,6 +18,22 @@
   (def- extract-col ((x f64-vec) (src i64) (stride i64) (i i64) (rows i64) (col !f64-vec)) -> !f64-vec
     (if (fx>= i rows) col
       (extract-col x (fx+ src stride) stride (fx+ i 1) rows (f64-vec-set col i (f64-vec-ref x src)))))
+
+  ;; Returns t when every lane in col[0..rows) equals v0 (exits on lane 1 for normal non-constant columns).
+  (def- col-const? ((col &f64-vec) (v0 f64) (i i64) (rows i64)) -> bool
+    (or (fx>= i rows)
+        (and (f64= (f64-vec-ref col i) v0) (col-const? col v0 (fx+ i 1) rows))))
+
+  ;; Accumulates the second-pass mean residual sum (col[k] - m0) over [i..rows) for compensated centering.
+  (def- mean-corr ((col &f64-vec) (m0 f64) (i i64) (rows i64) (acc f64)) -> f64
+    (if (fx>= i rows) acc
+      (mean-corr col m0 (fx+ i 1) rows (f64+ acc (f64- (f64-vec-ref col i) m0)))))
+
+  ;; Computes a two-pass compensated mean on a prescaled column to reduce centering drift.
+  (def- compensated-mean ((col &f64-vec) (rows i64)) -> f64
+    (let* ((s0 (f64-vec-sum col))
+           (m0 (if (f64= (f64- s0 s0) 0.0) (f64/ s0 (f64 rows)) (center-welford col 0 1 0 rows 0.0))))
+      (f64+ m0 (f64/ (mean-corr col m0 0 rows 0.0) (f64 rows)))))
 
   ;; Subtracts scalar mean m from lanes [0..rows) in place (single-latch 256-bit AVX2).
   (def- center-col ((col !f64-vec) (m f64) (i i64) (rows i64)) -> !f64-vec
@@ -29,23 +45,132 @@
     (if (fx>= i rows) col
       (build-y-col y m (fx+ i 1) rows (f64-vec-set col i (f64- (f64-vec-ref y i) m)))))
 
-  ;; Builds centered column vectors [X_0 .. X_{p-1}, y] and their means in one pass, then launches QR.
-  (def- build-cols ((x f64-vec) (y f64-vec) (rows i64) (p i64) (end i64) (penalty f64)
-                    (j i64) (cols (!vec f64-vec)) (mu !f64-vec)) -> (res/Result LinearModel str)
+  ;; Scales lanes [i..rows) in place by exact power-of-two factor s (zero rounding error).
+  (def- scale-col ((col !f64-vec) (s f64) (i i64) (rows i64)) -> !f64-vec
+    (if (fx>= i rows) col
+      (scale-col (f64-vec-set col i (f64* (f64-vec-ref col i) s)) s (fx+ i 1) rows)))
+
+  ;; Scales lanes [i..rows) in place by 2^d for arbitrary exponent delta d (handles |d| > 1022 via n/scale2).
+  (def- scale-col-wide ((col !f64-vec) (d i64) (i i64) (rows i64)) -> !f64-vec
+    (if (fx>= i rows) col
+      (scale-col-wide (f64-vec-set col i (n/scale2 (f64-vec-ref col i) d)) d (fx+ i 1) rows)))
+
+  ;; Applies power-of-two shift 2^d to col[0..rows), using fast scalar multiply when d fits in normal exponents.
+  (def- shift-col ((col !f64-vec) (d i64) (rows i64)) -> !f64-vec
+    (cond
+      ((fx= d 0) col)
+      ((and (fx>= d -1022) (fx<= d 1023)) (scale-col col (n/scale2 1.0 d) 0 rows))
+      (t (scale-col-wide col d 0 rows))))
+
+  ;; Restores original-unit coefficients coef[j] = coef_s[j] * 2^(exps[j] - ey) without intermediate overflow.
+  (def- unscale-coef ((cs f64-vec) (exps i64-vec) (ey i64) (j i64) (p i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j p) out
+      (let* ((v (f64-vec-ref cs j)) (d (fx- (i64-vec-ref exps j) ey)))
+        (unscale-coef cs exps ey (fx+ j 1) p (f64-vec-set out j (if (fx= d 0) v (n/scale2 v d)))))))
+
+  ;; Returns t when every coefficient is finite and outside the deep subnormal-risk band (0, 1e-250).
+  (def- coef-fast-ok? ((c &f64-vec) (j i64) (p i64)) -> bool
+    (or (fx>= j p)
+        (let ((v (f64-vec-ref c j)))
+          (and (f64= (f64- v v) 0.0)
+               (or (f64= v 0.0) (f64> v 1e-250) (f64< v -1e-250))
+               (coef-fast-ok? c (fx+ j 1) p)))))
+
+  ;; Inline lane-1 early-out wrapper around col-const? so non-constant columns incur zero helper call overhead.
+  (defmacro col-const-fast? (col v0 rows)
+    `(let ((v0# ,v0) (r# ,rows))
+       (if (fx<= r# 1) t (and (f64= (f64-vec-ref ,col 1) v0#) (col-const? ,col v0# 2 r#)))))
+
+  ;; Computes the floor(log2) exponent of positive finite v, or -1050 when subnormal/zero.
+  (def- norm-exp ((v f64)) -> i64
+    (if (not (f64< v 2.2250738585072014e-308)) (n/pow2-exp v) -1050))
+
+  ;; Chooses a power-of-two scaling exponent ej so max(|X_c|, penalty) * 2^ej lies near [1, 2) without underflowing penalty.
+  (def- joint-col-exp ((ccm f64) (er i64) (penalty f64) (ridge? bool)) -> i64
+    (let* ((ex (if (f64= ccm 0.0) -2000 (fx- (norm-exp ccm) er)))
+           (ep (if (and ridge? (f64> penalty 0.0)) (norm-exp penalty) -2000))
+           (emax (if (fx> ep ex) ep ex)))
+      (cond
+        ((fx<= emax -2000) 0)
+        ((or (fx> emax 300) (fx< emax -300)) (fx- 0 emax))
+        (t 0))))
+
+  ;; Builds power-of-two prescaled, compensated-centered columns [X_0 .. X_{p-1}, y] for extreme-scale inputs.
+  (def- build-cols-scaled ((x f64-vec) (y f64-vec) (rows i64) (p i64) (end i64) (penalty f64)
+                           (j i64) (cols (!vec f64-vec)) (mu !f64-vec) (exps !i64-vec) (emux !i64-vec))
+    -> (res/Result LinearModel str)
     (if (fx= j p)
-      (let* ((sy (f64-vec-sum y))
-             (my (if (f64= (f64- sy sy) 0.0) (f64/ sy (f64 rows)) (center-welford y 0 1 0 rows 0.0)))
-             (yc (build-y-col y my 0 rows (n/fresh-f64 end))))
-        (qr (put cols p yc) end p 0 (f64* 2.220446049250313e-16 (f64 end)) (f64-vec-set mu p my)))
+      (let* ((ym (col-max-range y 0 rows 0.0)) (sy (n/unit-scale ym)) (ey (n/pow2-exp sy))
+             (ys (if (fx= ey 0) y (scale-col (extract-col y 0 1 0 rows (n/fresh-f64 rows)) sy 0 rows)))
+             (y0 (f64-vec-ref ys 0))
+             (yconst (col-const? ys y0 1 rows))
+             (my (if yconst y0 (compensated-mean ys rows)))
+             (yc (if yconst (n/fresh-f64 end) (build-y-col ys my 0 rows (n/fresh-f64 end)))))
+        (qr-scaled (put cols p yc) end p 0 (f64* 2.220446049250313e-16 (f64 end))
+          (f64-vec-set mu p my) (i64-vec-set exps p ey) emux))
       (let* (((c0 !f64-vec) (extract-col x j p 0 rows (n/fresh-f64 end)))
-             (sx (f64-vec-sum c0))
-             (mx (if (f64= (f64- sx sx) 0.0) (f64/ sx (f64 rows)) (center-welford x j p 0 rows 0.0)))
-             ((c1 !f64-vec) (center-col c0 mx 0 rows))
-             (col (if (fx> end rows) (f64-vec-set c1 (fx+ rows j) penalty) c1)))
-        (build-cols x y rows p end penalty (fx+ j 1) (put cols j col) (f64-vec-set mu j mx)))))
+             (v0 (f64-vec-ref c0 0))
+             (ridge? (fx> end rows)))
+        (if (col-const? c0 v0 1 rows)
+          (let* ((sr (n/unit-scale (n/abs v0))) (er (n/pow2-exp sr))
+                 (ms (if (fx= er 0) v0 (f64* v0 sr)))
+                 (ej (joint-col-exp 0.0 0 penalty ridge?))
+                 (ps (if (fx= ej 0) penalty (n/scale2 penalty ej)))
+                 ((cz !f64-vec) (n/fresh-f64 end))
+                 (col (if ridge? (f64-vec-set cz (fx+ rows j) ps) cz)))
+            (build-cols-scaled x y rows p end penalty (fx+ j 1) (put cols j col)
+              (f64-vec-set mu j ms) (i64-vec-set exps j ej) (i64-vec-set emux j er)))
+          (let* ((rm (col-max-range c0 0 rows 0.0)) (sr (n/unit-scale rm)) (er (n/pow2-exp sr))
+                 ((cr !f64-vec) (if (fx= er 0) c0 (scale-col c0 sr 0 rows)))
+                 (ms (compensated-mean cr rows))
+                 ((cc !f64-vec) (center-col cr ms 0 rows))
+                 (ccm (col-max-range cc 0 rows 0.0))
+                 (ej (joint-col-exp ccm er penalty ridge?))
+                 ((cs !f64-vec) (shift-col cc (fx- ej er) rows))
+                 (ps (if (fx= ej 0) penalty (n/scale2 penalty ej)))
+                 (col (if ridge? (f64-vec-set cs (fx+ rows j) ps) cs)))
+            (build-cols-scaled x y rows p end penalty (fx+ j 1) (put cols j col)
+              (f64-vec-set mu j ms) (i64-vec-set exps j ej) (i64-vec-set emux j er)))))))
+
+  ;; Entry point for the overflow/underflow-safe prescaled QR path.
+  (def- ridge-scaled ((x f64-vec) (y f64-vec) (rows i64) (p i64) (end i64) (penalty f64))
+    -> (res/Result LinearModel str)
+    (build-cols-scaled x y rows p end penalty 0
+      (vec-make (fx+ p 1) (f64-vec-make 0 0.0)) (n/fresh-f64 (fx+ p 1))
+      (i64-vec-make (fx+ p 1) 0) (i64-vec-make (fx+ p 1) 0)))
+
+  ;; Normal-scale fast path: builds centered columns, returning empty-message Err to trigger ridge-scaled on extreme scales.
+  (def- build-cols-fast ((x f64-vec) (y f64-vec) (rows i64) (p i64) (end i64) (penalty f64)
+                         (j i64) (cols (!vec f64-vec)) (mu !f64-vec)) -> (res/Result LinearModel str)
+    (if (fx= j p)
+      (let* ((sy (f64-vec-sum y)) (y0 (f64-vec-ref y 0)))
+        (if (and (f64< sy 1e100) (f64> sy -1e100)
+                 (f64< y0 1e100) (f64> y0 -1e100)
+                 (or (f64= y0 0.0) (f64> y0 1e-100) (f64< y0 -1e-100)))
+          (let* ((yconst (col-const-fast? y y0 rows))
+                 (my (if yconst y0 (f64/ sy (f64 rows))))
+                 (yc (if yconst (n/fresh-f64 end) (build-y-col y my 0 rows (n/fresh-f64 end)))))
+            (qr-fast (put cols p yc) end p 0 (f64* 2.220446049250313e-16 (f64 end))
+              (f64-vec-set mu p my)))
+          (res/Err "")))
+      (let* (((c0 !f64-vec) (extract-col x j p 0 rows (n/fresh-f64 end)))
+             (v0 (f64-vec-ref c0 0)))
+        (if (col-const-fast? c0 v0 rows)
+          (if (and (f64< v0 1e100) (f64> v0 -1e100))
+            (let* (((cz !f64-vec) (n/fresh-f64 end))
+                   (col (if (fx> end rows) (f64-vec-set cz (fx+ rows j) penalty) cz)))
+              (build-cols-fast x y rows p end penalty (fx+ j 1) (put cols j col) (f64-vec-set mu j v0)))
+            (res/Err ""))
+          (let ((sx (f64-vec-sum c0)))
+            (if (and (f64< sx 1e100) (f64> sx -1e100))
+              (let* ((mx (f64/ sx (f64 rows)))
+                     ((c1 !f64-vec) (center-col c0 mx 0 rows))
+                     (col (if (fx> end rows) (f64-vec-set c1 (fx+ rows j) penalty) c1)))
+                (build-cols-fast x y rows p end penalty (fx+ j 1) (put cols j col) (f64-vec-set mu j mx)))
+              (res/Err "")))))))
 
   ;; Scans col[i..end) returning max |col[k]|, or -1.0 if any lane is non-finite (scalar f64 -> zero boxing, zero divsd).
-  (def- col-max-range ((col f64-vec) (i i64) (end i64) (best f64)) -> f64
+  (def- col-max-range ((col &f64-vec) (i i64) (end i64) (best f64)) -> f64
     (if (fx>= i end) best
       (let* ((v (f64-vec-ref col i)) (x (if (f64< v 0.0) (f64- 0.0 v) v)))
         (if (not (f64= (f64- x x) 0.0)) -1.0
@@ -62,16 +187,16 @@
       (let ((r (f64/ (f64-vec-ref col i) scale))) (col-ss-scaled col (fx+ i 1) rows scale (f64+ ss (f64* r r))))))
 
   ;; Computes overflow/underflow-safe subdiagonal Euclidean norm and full-column max with zero per-lane divisions.
-  (def- col-norm-info ((col f64-vec) (j i64) (rows i64)) -> (tuple f64 f64 bool)
+  (def- col-norm-info ((col f64-vec) (j i64) (rows i64)) -> (values f64 f64 bool)
     (let ((sub (col-max-range col j rows 0.0)))
-      (if (f64< sub 0.0) (vec 0.0 0.0 nil)
+      (if (f64< sub 0.0) (values 0.0 0.0 nil)
         (let ((full (col-max-range col 0 j sub)))
           (cond
-            ((f64< full 0.0) (vec 0.0 0.0 nil))
-            ((f64= sub 0.0) (vec 0.0 full t))
+            ((f64< full 0.0) (values 0.0 0.0 nil))
+            ((f64= sub 0.0) (values 0.0 full t))
             ((and (f64> sub 1.0e-130) (f64< sub 1.0e130))
-             (vec (f64sqrt (col-ss-raw col j rows 0.0)) full t))
-            (t (vec (f64* sub (f64sqrt (col-ss-scaled col j rows sub 0.0))) full t)))))))
+             (values (f64sqrt (col-ss-raw col j rows 0.0)) full t))
+            (t (values (f64* sub (f64sqrt (col-ss-scaled col j rows sub 0.0))) full t)))))))
 
   ;; Builds reflector vector v[j+1..rows) = (col[i] / scale) / dnorm when |head - diag| overflows DBL_MAX.
   (def- build-reflector-scaled ((col f64-vec) (i i64) (rows i64) (scale f64) (dnorm f64) (v !f64-vec)) -> f64-vec
@@ -91,10 +216,18 @@
              (nk (f64-vec-axpy (f64- 0.0 diff) v ck)))
         (reflect-cols (put cols k nk) v tau (fx+ k 1) width))))
 
-  ;; Computes the known part of a dot product for the intercept back-out.
+  ;; Computes the known part of a dot product for the unscaled intercept back-out.
   (def- upper-dot ((mu f64-vec) (coef f64-vec) (j i64) (p i64) (sum f64)) -> f64
     (if (fx= j p) sum
       (upper-dot mu coef (fx+ j 1) p (f64+ sum (f64* (f64-vec-ref mu j) (f64-vec-ref coef j))))))
+
+  ;; Computes sum_j (mu_s[j] * coef_s[j]) * 2^(exps[j] - emux[j]) in y-scaled units without overflow/underflow.
+  (def- upper-dot-scaled ((mu f64-vec) (coef f64-vec) (exps i64-vec) (emux i64-vec) (j i64) (p i64) (sum f64)) -> f64
+    (if (fx= j p) sum
+      (let* ((prod (f64* (f64-vec-ref mu j) (f64-vec-ref coef j)))
+             (d (fx- (i64-vec-ref exps j) (i64-vec-ref emux j)))
+             (term (if (or (fx= d 0) (f64= prod 0.0)) prod (n/scale2 prod d))))
+        (upper-dot-scaled mu coef exps emux (fx+ j 1) p (f64+ sum term)))))
 
   ;; Computes the dot product of row i of upper-triangular R[i, j..p) with borrowed coef[j..p) (O(1) stack).
   (def- backsolve-dot ((cols (vec f64-vec)) (coef &f64-vec) (p i64) (i i64) (j i64) (sum f64)) -> f64
@@ -108,31 +241,66 @@
              (v (f64/ (f64- (f64-vec-ref yc i) sum) (f64-vec-ref (at cols i) i))))
         (backsolve cols yc p (fx- i 1) (f64-vec-set coef i v)))))
 
-  ;; Factors column j via AVX2 Householder QR, or solves R b = Q^T y once all columns are factored.
-  (def- qr ((cols (!vec f64-vec)) (rows i64) (p i64) (j i64) (rtol f64) (mu f64-vec)) -> (res/Result LinearModel str)
+  ;; Normal-scale Householder QR matching unscaled speed, returning empty-message Err to trigger ridge-scaled on extreme scales.
+  (def- qr-fast ((cols (!vec f64-vec)) (rows i64) (p i64) (j i64) (rtol f64) (mu f64-vec)) -> (res/Result LinearModel str)
     (if (fx= j p)
       (let* ((yc (at cols p))
              ((v !f64-vec) (n/fresh-f64 p))
              (coef (backsolve cols yc p (fx- p 1) v))
              (b (f64- (f64-vec-ref mu p) (upper-dot mu coef 0 p 0.0))))
+        (if (and (f64= (f64- b b) 0.0) (coef-fast-ok? coef 0 p))
+          (res/Ok (make-linearmodel b coef))
+          (res/Err "")))
+      (let ((cj (at cols j)))
+        (bind ((norm f64) (full f64) (ok bool)) (col-norm-info cj j rows)
+          (cond
+            ((or (not ok) (f64> full 1e100) (and (f64> full 0.0) (f64< full 1e-100)))
+             (res/Err ""))
+            ((not (f64> norm (f64* full rtol))) (res/Err "least squares: singular design"))
+            (t (let* ((head (f64-vec-ref cj j))
+                      (diag (if (f64< head 0.0) norm (f64- 0.0 norm)))
+                      (den (f64- head diag)) (tau (f64- 1.0 (f64/ head diag))))
+                 (if (not (f64= (f64- norm norm) 0.0))
+                   (res/Err "")
+                   (let* (((v0 !f64-vec) (f64-vec-set (n/fresh-f64 rows) j 1.0))
+                          (v (if (f64= (f64- den den) 0.0)
+                               (build-reflector cj (fx+ j 1) rows den v0)
+                               (let ((dnorm (f64- (f64/ head norm) (if (f64< head 0.0) 1.0 -1.0))))
+                                 (build-reflector-scaled cj (fx+ j 1) rows norm dnorm v0))))
+                          ((cols1 (!vec f64-vec)) (put cols j (f64-vec-set cj j diag))))
+                     (qr-fast (reflect-cols cols1 v tau (fx+ j 1) (fx+ p 1))
+                       rows p (fx+ j 1) rtol mu))))))))))
+
+  ;; Prescaled Householder QR solving R b = Q^T y and restoring original column and response scales.
+  (def- qr-scaled ((cols (!vec f64-vec)) (rows i64) (p i64) (j i64) (rtol f64)
+                   (mu f64-vec) (exps i64-vec) (emux i64-vec)) -> (res/Result LinearModel str)
+    (if (fx= j p)
+      (let* ((yc (at cols p))
+             ((v !f64-vec) (n/fresh-f64 p))
+             (coef-s (backsolve cols yc p (fx- p 1) v))
+             (ey (i64-vec-ref exps p))
+             (bs (f64- (f64-vec-ref mu p) (upper-dot-scaled mu coef-s exps emux 0 p 0.0)))
+             (b (if (fx= ey 0) bs (n/scale2 bs (fx- 0 ey))))
+             (coef (unscale-coef coef-s exps ey 0 p (n/fresh-f64 p))))
         (if (and (n/finite? b) (n/finite-vector? coef)) (res/Ok (make-linearmodel b coef))
           (res/Err "least squares: non-finite solution")))
-      (let* ((cj (at cols j)) (info (col-norm-info cj j rows))
-             (norm (at info 0)) (full (at info 1)) (ok (at info 2)))
-        (cond
-          ((not ok) (res/Err "least squares: numerical overflow"))
-          ((not (f64> norm (f64* full rtol))) (res/Err "least squares: singular design"))
-          (t (let* ((head (f64-vec-ref cj j))
-                    (diag (if (f64< head 0.0) norm (f64- 0.0 norm)))
-                    (den (f64- head diag)) (tau (f64- 1.0 (f64/ head diag))))
-               (if (not (n/finite? norm)) (res/Err "least squares: numerical overflow")
-                 (let* (((v0 !f64-vec) (f64-vec-set (n/fresh-f64 rows) j 1.0))
-                        (v (if (n/finite? den)
-                             (build-reflector cj (fx+ j 1) rows den v0)
-                             (let ((dnorm (f64- (f64/ head norm) (if (f64< head 0.0) 1.0 -1.0))))
-                               (build-reflector-scaled cj (fx+ j 1) rows norm dnorm v0))))
-                        ((cols1 (!vec f64-vec)) (put cols j (f64-vec-set cj j diag))))
-                   (qr (reflect-cols cols1 v tau (fx+ j 1) (fx+ p 1)) rows p (fx+ j 1) rtol mu)))))))))
+      (let ((cj (at cols j)))
+        (bind ((norm f64) (full f64) (ok bool)) (col-norm-info cj j rows)
+          (cond
+            ((not ok) (res/Err "least squares: numerical overflow"))
+            ((not (f64> norm (f64* full rtol))) (res/Err "least squares: singular design"))
+            (t (let* ((head (f64-vec-ref cj j))
+                      (diag (if (f64< head 0.0) norm (f64- 0.0 norm)))
+                      (den (f64- head diag)) (tau (f64- 1.0 (f64/ head diag))))
+                 (if (not (n/finite? norm)) (res/Err "least squares: numerical overflow")
+                   (let* (((v0 !f64-vec) (f64-vec-set (n/fresh-f64 rows) j 1.0))
+                          (v (if (n/finite? den)
+                               (build-reflector cj (fx+ j 1) rows den v0)
+                               (let ((dnorm (f64- (f64/ head norm) (if (f64< head 0.0) 1.0 -1.0))))
+                                 (build-reflector-scaled cj (fx+ j 1) rows norm dnorm v0))))
+                          ((cols1 (!vec f64-vec)) (put cols j (f64-vec-set cj j diag))))
+                     (qr-scaled (reflect-cols cols1 v tau (fx+ j 1) (fx+ p 1))
+                       rows p (fx+ j 1) rtol mu exps emux))))))))))
 
   ;; Fits ridge with an unpenalized intercept; lambda=0 selects ordinary least squares.
   (def ridge ((x f64-vec) (y f64-vec) (rows i64) (p i64) (lambda2 f64)) -> (res/Result LinearModel str)
@@ -141,9 +309,14 @@
                  (n/finite? lambda2) (not (f64< lambda2 0.0)))) (res/Err "least squares: invalid shape, data or penalty"))
       ((and (f64= lambda2 0.0) (fx<= rows p)) (res/Err "OLS: not enough rows for coefficients and intercept"))
       ((or (fx> p 1024) (fx> (f64-vec-len x) 16000000)) (res/Err "least squares: dense design exceeds workspace limit"))
-      (t (let ((end (if (f64= lambda2 0.0) rows (fx+ rows p))))
-           (build-cols x y rows p end (f64sqrt lambda2) 0
-             (vec-make (fx+ p 1) (f64-vec-make 0 0.0)) (n/fresh-f64 (fx+ p 1)))))))
+      (t (let ((end (if (f64= lambda2 0.0) rows (fx+ rows p)))
+               (pen (f64sqrt lambda2)))
+           (if (and (f64> pen 0.0) (or (f64< pen 1e-100) (f64> pen 1e100)))
+             (ridge-scaled x y rows p end pen)
+             (match (build-cols-fast x y rows p end pen 0
+                      (vec-make (fx+ p 1) (f64-vec-make 0 0.0)) (n/fresh-f64 (fx+ p 1)))
+               ((res/Err e) (if (fx= (len e) 0) (ridge-scaled x y rows p end pen) (res/Err e)))
+               (ok ok)))))))
 
   ;; Fits ordinary least squares with an intercept, rejecting a rank-deficient design.
   (def ols ((x f64-vec) (y f64-vec) (rows i64) (p i64)) -> (res/Result LinearModel str)
