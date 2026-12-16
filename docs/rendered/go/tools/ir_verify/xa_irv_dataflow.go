@@ -3367,7 +3367,6 @@ func xavAmirCopyEq(n int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []a
 
 // Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
 // scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
-// local
 func xavFxSlotSkipP(ins []any, tr int64) bool {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
@@ -3480,11 +3479,11 @@ func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) XaiIntList {
 			if ((tr < 0) || (tr == 5) || (!((killM & xavBitm(tr)) == 0))) {
 				return nil
 			} else {
-				prev := alAt(imap, alWrap((k - 1)))
-				if ((alHead(prev) == 25) && (nth(1, prev) == tr) && (alWrap((k - 2)) >= s)) {
-					r2 := nth(2, prev)
-					s1 := xavFxGuardSlotScan(imap, s, alWrap((k - 2)), tr, nil)
-					s2 := func() any { if (numberp(r2) && (!(r2 == 5)) && (!(r2 == tr))) { return xavFxGuardSlotScan(imap, s, alWrap((k - 2)), r2, nil) }; return nil }()
+				oi, _, killed := xavFxGuardFindOr(imap, s, alWrap((k - 1)), tr, 0, nil)
+				if ((oi >= s) && (alWrap((oi - 1)) >= s)) {
+					r2 := nth(2, alAt(imap, oi))
+					s1 := xavFxGuardSlotScan(imap, s, alWrap((oi - 1)), tr, killed)
+					s2 := func() any { if (numberp(r2) && (!(r2 == 5)) && (!(r2 == tr))) { return xavFxGuardSlotScan(imap, s, alWrap((oi - 1)), r2, killed) }; return nil }()
 					if ((!(s1 == nil)) && (!(s2 == nil)) && (!(s1 == s2))) {
 						return []any{s1, s2}
 					} else if (!(s1 == nil)) {
@@ -3610,23 +3609,19 @@ func xavFxFlagSlotEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fall
 // `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
 // local
 func xavFxGuardMask(imap XaiInstVec, s int64, k int64, reg int64, killM int64, eq0 any) int64 {
-	km := ((65535 ^ killM) & 65535)
-	if ((alWrap((k - 1)) >= s) &&
-		alTruthy(func() any {
-			p := alAt(imap, alWrap((k - 1)))
-			return ((alHead(p) == 25) && (nth(1, p) == reg))
-		}())) {
-		p := alAt(imap, alWrap((k - 1)))
-		r2 := nth(2, p)
-		vids := xavVidSimLoop(imap, s, alWrap((k - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
-		v1 := alMapGetOr(vids, reg, reg)
-		v2 := alMapGetOr(vids, r2, r2)
-		return (xavVidMatchMaskLoop(vids, v1, v2, 0, 0) & km)
-	} else {
-		vids := xavVidSimLoop(imap, s, k, xavEqToVids(eq0, 0, map[any]any{}), 16)
-		v1 := alMapGetOr(vids, reg, reg)
-		return (xavVidMatchMaskLoop(vids, v1, v1, 0, 0) & km)
-	}
+	vk := xavVidSimLoop(imap, s, k, xavEqToVids(eq0, 0, map[any]any{}), 16)
+	m0 := xavVidMatchMaskLoop(vk, alMapGetOr(vk, reg, reg), alMapGetOr(vk, reg, reg), 0, 0)
+	oi, ekm, _ := xavFxGuardFindOr(imap, s, alWrap((k - 1)), reg, 0, nil)
+	m1 := func() any {
+		if (oi < s) {
+			return 0
+		} else {
+			vids := xavVidSimLoop(imap, s, oi, xavEqToVids(eq0, 0, map[any]any{}), 16)
+			r2 := nth(2, alAt(imap, oi))
+			return (xavVidMatchMaskLoop(vids, alMapGetOr(vids, reg, reg), alMapGetOr(vids, r2, r2), 0, 0) & ((65535 ^ ekm) & 65535))
+		}
+	}()
+	return ((m0 | m1) & ((65535 ^ killM) & 65535))
 }
 
 // Scan backward in `[s, j]` from `(28 tmp tmp)` / `(10 tmp 0)` for `(31 tmp 7)` defining `tmp`, accumulating every
