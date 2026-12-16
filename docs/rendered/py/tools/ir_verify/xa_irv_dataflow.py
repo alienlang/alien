@@ -3027,14 +3027,26 @@ def xav_a64_xstr_pay_rem(c: int) -> int:
     else:
         return -1
 
-# True when `v` is a spillable closure, `xba_dfk_*`, or bounded `xstr_*` marker for `4000+off` frame slots.
+# True when `v` is a spillable closure, `xba_dfk_*`, or bounded/unshifted `xstr_*` marker for `4000+off` frame slots.
 def xav_a64_ro_mark_p(v: int) -> bool:
     return (
         True
         if al_num_eq(v, -281474976710667)
-        else al_or(
-            xav_a64_sclo_mark_p(v),
-            lambda: (al_bool((xav_a64_xstr_base_len(v) > 0)) or al_bool((xav_a64_xstr_pay_rem(v) > 0)))
+        else (
+            True
+            if al_num_eq(v, -281474976710668)
+            else (
+                True
+                if al_num_eq(v, -281474976710669)
+                else (
+                    True
+                    if al_num_eq(v, -281474976720000)
+                    else al_or(
+                        xav_a64_sclo_mark_p(v),
+                        lambda: (al_bool((xav_a64_xstr_base_len(v) > 0)) or al_bool((xav_a64_xstr_pay_rem(v) > 0)))
+                    )
+                )
+            )
         )
     )
 
@@ -3954,7 +3966,7 @@ def xav_a64_sa_sum_used8(sv: list[Any]) -> int:
     u3 = (u2 | ((f0 & 255) | (((f0 >> 10) & 255) | (((f0 >> 20) & 255) | ((f0 >> 30) & 255)))))
     return (u3 | ((f1 & 255) | (((f1 >> 10) & 255) | (((f1 >> 20) & 255) | ((f1 >> 30) & 255)))))
 
-# Exact equality of two 8-element function summaries.
+# Exact equality of two 10-element function summaries.
 def xav_a64_sa_sum_eq_p(a: list[Any], b: list[Any]) -> bool:
     return (
         al_bool(al_num_eq(al_at(a, 0), al_at(b, 0))) and
@@ -3968,7 +3980,13 @@ def xav_a64_sa_sum_eq_p(a: list[Any], b: list[Any]) -> bool:
                         al_bool(al_num_eq(al_at(a, 4), al_at(b, 4))) and
                         (
                             al_bool(al_num_eq(al_at(a, 5), al_at(b, 5))) and
-                            (al_bool(al_num_eq(al_at(a, 6), al_at(b, 6))) and al_bool(al_num_eq(al_at(a, 7), al_at(b, 7))))
+                            (
+                                al_bool(al_num_eq(al_at(a, 6), al_at(b, 6))) and
+                                (
+                                    al_bool(al_num_eq(al_at(a, 7), al_at(b, 7))) and
+                                    (al_bool(al_num_eq(al_at(a, 8), al_at(b, 8))) and al_bool(al_num_eq(al_at(a, 9), al_at(b, 9))))
+                                )
+                            )
                         )
                     )
                 )
@@ -3976,7 +3994,7 @@ def xav_a64_sa_sum_eq_p(a: list[Any], b: list[Any]) -> bool:
         )
     )
 
-# True when an 8-element function summary is completely empty (all provenance & TC-read words zero).
+# True when a 10-element function summary is completely empty (all provenance, TC-read, oc & cs words zero).
 def xav_a64_sa_sum_zero_p(s: list[Any]) -> bool:
     return (
         al_bool(al_num_eq(al_at(s, 0), 0)) and
@@ -3988,7 +4006,13 @@ def xav_a64_sa_sum_zero_p(s: list[Any]) -> bool:
                     al_bool(al_num_eq(al_at(s, 3), 0)) and
                     (
                         al_bool(al_num_eq(al_at(s, 4), 0)) and
-                        (al_bool(al_num_eq(al_at(s, 5), 0)) and al_bool(al_num_eq(al_at(s, 7), 0)))
+                        (
+                            al_bool(al_num_eq(al_at(s, 5), 0)) and
+                            (
+                                al_bool(al_num_eq(al_at(s, 7), 0)) and
+                                (al_bool(al_num_eq(al_at(s, 8), 0)) and al_bool(al_num_eq(al_at(s, 9), 0)))
+                            )
+                        )
                     )
                 )
             )

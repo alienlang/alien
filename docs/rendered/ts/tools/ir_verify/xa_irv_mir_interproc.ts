@@ -5388,9 +5388,9 @@ export function xavA64TcfHasSaP(tcf: XaiIntIntMap): boolean {
   );
 }
 
-/** Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`. */
+/** Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, 8 FP, 9 TC, 19..27 CS GPR) enters `who`. */
 export function xavA64SaSinkMsg(hit: bigint, who: string, fnName: string, idx: bigint): string {
-  return (fnName + "@" + al_str(idx) + ": forbidden static code/data label address passed in " + ((!((hit & 255n) === 0n)) ? ("x" + al_str(xavA64FirstBit((hit & 255n), 0n))) : ((!((hit & 256n) === 0n)) ? "fp" : "tc")) + " to " + who + " (stores through parameter)");
+  return (fnName + "@" + al_str(idx) + ": forbidden static code/data label address passed in " + ((!((hit & 255n) === 0n)) ? ("x" + al_str(xavA64FirstBit((hit & 255n), 0n))) : ((!((hit & 267911168n) === 0n)) ? ("x" + al_str(xavA64FirstBit((hit & 267911168n), 0n))) : ((!((hit & 256n) === 0n)) ? "fp" : "tc"))) + " to " + who + " (stores through parameter)");
 }
 
 /** Clear clean-overwrite bit 16 on every key in `tcf` when a callee sets sentinel `-16` (`tc-out`). */
@@ -5561,7 +5561,7 @@ export function xavA64PSetMask(wm: bigint, v: bigint, p0: bigint, p1: bigint, p2
   }
 }
 
-/** Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`. */
+/** Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)` (fph[32..47] tracks `d8..d15`). */
 export function xavA64FpGet(d: bigint, fp0: bigint, fp1: bigint, fph: bigint): bigint {
   if (((d < 0n) || (d >= 32n))) {
     return 0n;
@@ -5570,7 +5570,7 @@ export function xavA64FpGet(d: bigint, fp0: bigint, fp1: bigint, fph: bigint): b
   } else if ((d < 8n)) {
     return ((fp1 >> (al_wrap((al_wrap((d - 5n)) * 12n)) & 63n)) & 4095n);
   } else if ((d < 16n)) {
-    return ((fp1 >> 48n) & 4095n);
+    return ((((fph & xavBit(al_wrap((d + 24n)))) === 0n) ? 0n : ((fp1 >> 48n) & 4095n)) | (((fph & xavBit(al_wrap((d + 32n)))) === 0n) ? 0n : 256n));
   } else {
     return ((((fph & xavBit(al_wrap((d - 16n)))) === 0n) ? 0n : ((fp1 >> 36n) & 4095n)) | (((fph & xavBit(d)) === 0n) ? 0n : 256n));
   }
@@ -5595,13 +5595,18 @@ export function xavA64FpSet(d: bigint, v: bigint, fp0: bigint, fp1: bigint, fph:
   } else if ((d < 8n)) {
     return [fp0, xavA64PPutW(fp1, al_wrap((d - 5n)), v), fph];
   } else if ((d < 16n)) {
-    return [fp0, (fp1 | al_wrap(((v & 4095n) << 48n))), fph];
+    const gb = xavBit(al_wrap((d + 24n)));
+    const h0 = (fph & (xavBit(al_wrap((d + 32n))) ^ 281474976710655n));
+    if ((v === 0n)) {
+      return [fp0, fp1, (h0 & (gb ^ 281474976710655n))];
+    } else {
+      return [fp0, (fp1 | al_wrap(((v & 4095n) << 48n))), (h0 | gb)];
+    }
   } else {
     const gb = xavBit(al_wrap((d - 16n)));
-    const ib = xavBit(d);
-    const h0 = (fph & (ib ^ 4294967295n));
+    const h0 = (fph & (xavBit(d) ^ 281474976710655n));
     if ((v === 0n)) {
-      return [fp0, fp1, (h0 & (gb ^ 4294967295n))];
+      return [fp0, fp1, (h0 & (gb ^ 281474976710655n))];
     } else {
       return [fp0, (fp1 | al_wrap(((v & 4095n) << 36n))), (h0 | gb)];
     }
@@ -5619,9 +5624,9 @@ export function xavA64FpSetMask(dm: bigint, v: bigint, fp0: bigint, fp1: bigint,
   }
 }
 
-/** Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee. */
+/** Union of all FP provenances (`d0..d7`, `d8..d15`, and `d16..d31`) for passing `fp-in` into a callee. */
 export function xavA64FpCallerUnion(fp0: bigint, fp1: bigint, fph: bigint): bigint {
-  return ((fp0 & 4095n) | (((fp0 >> 12n) & 4095n) | (((fp0 >> 24n) & 4095n) | (((fp0 >> 36n) & 4095n) | (((fp0 >> 48n) & 4095n) | ((fp1 & 4095n) | (((fp1 >> 12n) & 4095n) | (((fp1 >> 24n) & 4095n) | ((((fph & 65535n) === 0n) ? 0n : ((fp1 >> 36n) & 4095n)) | (((fph >> 16n) === 0n) ? 0n : 256n))))))))));
+  return ((fp0 & 4095n) | (((fp0 >> 12n) & 4095n) | (((fp0 >> 24n) & 4095n) | (((fp0 >> 36n) & 4095n) | (((fp0 >> 48n) & 4095n) | ((fp1 & 4095n) | (((fp1 >> 12n) & 4095n) | (((fp1 >> 24n) & 4095n) | ((((fph & 65535n) === 0n) ? 0n : ((fp1 >> 36n) & 4095n)) | (((((fph >> 32n) & 255n) === 0n) ? 0n : ((fp1 >> 48n) & 4095n)) | (((((fph >> 16n) & 65535n) | ((fph >> 40n) & 255n)) === 0n) ? 0n : 256n)))))))))));
 }
 
 /** Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance. */

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 151 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -735,28 +735,33 @@ function xavA64SaScanFn(imap, i, n, m, nm, cfgm, ataken, extClo) {
 }
 
 /**
- * Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` in
- * either `sa-m` half, FP, or TC word read by `tgt`) enters a parameter lane that `tgt` (or a transitive callee) stores through.
+ * Reject a direct call or tail transfer to user callee `tgt` when a static-label-tainted argument (GPR `x0..x7` or
+ * `x19..x27` in either `sa-m` half, FP `d0..d31`, or TC word read by `tgt`) enters a sink lane of `tgt`.
  */
 // local
 /** @param {string} tgt @param {readonly unknown[]} st @param {readonly unknown[]} ctx @param {string} fnName @param {bigint} idx @returns {string} */
 function xavA64SaParamStoreErr(tgt, st, ctx, fnName, idx) {
   const saRaw = al_at(st, 25n);
-  const sa8 = (((saRaw & 1073741823n) | (saRaw >> 30n)) & 255n);
-  const fsa = (al_at(st, 28n) & 4294902015n);
+  const saAll = ((saRaw & 1073741823n) | (saRaw >> 30n));
+  const sa8 = (saAll & 255n);
+  const saCs = ((saAll >> 19n) & 511n);
+  const fsa = al_at(st, 28n);
   const tcf = al_at(st, 24n);
-  if (((sa8 === 0n) && (fsa === 0n) && (al_len(tcf) === 0n))) {
+  if (((sa8 === 0n) && (saCs === 0n) && (fsa === 0n) && (al_len(tcf) === 0n))) {
     return "";
   } else {
     const sv = al_map_get_or(al_at(al_at(ctx, 9n), 0n), tgt, null);
     const stin = ((sv === null) ? 0n : (al_at(sv, 5n) & 1023n));
-    if ((stin === 0n)) {
+    const ocW = ((vecp(sv) && (al_len(sv) >= 9n)) ? ((al_at(sv, 8n) >> 20n) & 1023n) : 0n);
+    const csH = xavA64SaCsBadStore(sv, st);
+    if (((stin === 0n) && (ocW === 0n) && (csH === 0n))) {
       return "";
     } else {
       const tr = ((al_len(sv) >= 8n) ? al_at(sv, 7n) : 8589934591n);
       const tsink = xavA64SaTsinkMask(tr);
       const tcin = (((!((stin & 512n) === 0n)) && al_truthy(xavA64TcfHitsRdP(tcf, tsink))) ? 512n : 0n);
-      const hit = ((sa8 | (((fsa === 0n) ? 0n : 256n) | tcin)) & stin);
+      const tcinOc = (((!((ocW & 512n) === 0n)) && al_truthy(xavA64TcfHitsRdP(tcf, 8589934591n))) ? 512n : 0n);
+      const hit = (csH | xavA64SaOcHit(sv, st, sa8, fsa, tcinOc, ((sa8 | (((fsa === 0n) ? 0n : 256n) | tcin)) & stin)));
       if ((hit === 0n)) {
         return "";
       } else {
@@ -768,14 +773,17 @@ function xavA64SaParamStoreErr(tgt, st, ctx, fnName, idx) {
 
 /**
  * Reject an indirect closure call (`blr`, closure tail `br`, or closure `rt_tail_guard`) when any active static-tainted
- * argument (`arg-mask` of `x0..x7`, FP, or TC) hits the closure store-through-parameter mask (exact target mask when `x9`
- * carries a local static closure `consts` marker `<= -281474976711000`, else arity-scoped `clo-astin` / `clo-stin`).
+ * argument (`arg-mask` of `x0..x7`, `x19..x27`, FP `d0..d31`, or TC) hits the closure store-through-parameter mask.
  */
 /** @param {readonly unknown[]} st @param {readonly unknown[]} ctx @param {bigint} argMask @param {string} fnName @param {bigint} idx @param {string} who @returns {string} */
 function xavA64SaIndStoreErr(st, ctx, argMask, fnName, idx, who) {
   const saInfo = al_at(ctx, 9n);
   const cstin0 = al_at(saInfo, 4n);
-  if ((cstin0 === 0n)) {
+  const cloCs = ((al_len(saInfo) >= 11n) ? al_at(saInfo, 10n) : 0n);
+  const csH = xavA64SaCsBadStoreWord(cloCs, st);
+  if ((!(csH === 0n))) {
+    return xavA64SaSinkMsg(csH, who, fnName, idx);
+  } else if ((cstin0 === 0n)) {
     return "";
   } else {
     const imap = al_at(ctx, 3n);
@@ -800,7 +808,7 @@ function xavA64SaIndStoreErr(st, ctx, argMask, fnName, idx, who) {
     } else {
       const saRaw = al_at(st, 25n);
       const sa8 = ((((saRaw & 1073741823n) | (saRaw >> 30n)) & 255n) & argMask);
-      const fsa = (((al_at(st, 28n) & 4294902015n) === 0n) ? 0n : 256n);
+      const fsa = ((al_at(st, 28n) === 0n) ? 0n : 256n);
       const tcin = (al_truthy(xavA64TcfHasSaP(al_at(st, 24n))) ? 512n : 0n);
       const hit = ((sa8 | (fsa | tcin)) & cstin);
       if ((hit === 0n)) {
@@ -843,7 +851,11 @@ function xavA64SaStagedHitP(es, boff, skip, j, narg, cstin) {
 function xavA64SaIndDispErr(tgt, st, ctx, creg, areg, skip, fnName, idx) {
   const saInfo = al_at(ctx, 9n);
   const cstin0 = al_at(saInfo, 4n);
-  if ((cstin0 === 0n)) {
+  const cloCs = ((al_len(saInfo) >= 11n) ? al_at(saInfo, 10n) : 0n);
+  const csH = xavA64SaCsBadStoreWord(cloCs, st);
+  if ((!(csH === 0n))) {
+    return xavA64SaSinkMsg(csH, tgt, fnName, idx);
+  } else if ((cstin0 === 0n)) {
     return "";
   } else {
     const hasK = (al_bool((al_at(st, 13n)).has(creg)) && al_bool((((al_at(st, 13n)).get(creg) ?? null) >= 0n)));
@@ -871,7 +883,7 @@ function xavA64SaIndDispErr(tgt, st, ctx, creg, areg, skip, fnName, idx) {
     if ((cstin === 0n)) {
       return "";
     } else {
-      const fsa = (((al_at(st, 28n) & 4294902015n) === 0n) ? 0n : 256n);
+      const fsa = ((al_at(st, 28n) === 0n) ? 0n : 256n);
       const tcin = (al_truthy(xavA64TcfHasSaP(al_at(st, 24n))) ? 512n : 0n);
       const hit0 = ((fsa | tcin) & cstin);
       if ((!(hit0 === 0n))) {
@@ -1098,7 +1110,7 @@ function xavA64SaStepGeneric(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tc
       ? spm
       : (() => {
         const s0 = ((spm & (w30 ^ 2147483647n)) | 536870912n);
-        const s1 = ((!((vrm & (spm & 2147483647n)) === 0n)) ? (s0 | w30) : s0);
+        const s1 = ((!((vrm & ((spm & 2147483647n) | 2147483648n)) === 0n)) ? (s0 | w30) : s0);
         const z0 = ((((w30 & 1n) === 0n) && (!((spm & 2147483648n) === 0n))) ? 1n : 0n);
         const wr0 = ((spm >> 32n) & 31n);
         const wr = (((wr0 >= 31n) || (!((w30 & (1n | xavBit(wr0))) === 0n))) ? 31n : wr0);
@@ -1502,18 +1514,38 @@ function xavA64SaBlWrReg(tgt, imap, s, i) {
 
 /** Step a non-tail `bl` or `blr` call in `xav-a64-sa-blk-step`, returning `(values call-vec acc1)`. */
 // local
-/** @param {readonly unknown[]} fctx @param {string} op @param {readonly unknown[]} ins @param {bigint} s @param {bigint} i @param {bigint} p0 @param {bigint} p1 @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @param {bigint} spm @param {bigint} tcm @param {bigint} spUnk @param {readonly unknown[]} acc @returns {[readonly unknown[], readonly unknown[]]} */
-function xavA64SaStepCall(fctx, op, ins, s, i, p0, p1, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spOff, acc) {
+/** @param {readonly unknown[]} fctx @param {string} op @param {readonly unknown[]} ins @param {bigint} s @param {bigint} i @param {bigint} p0 @param {bigint} p1 @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @param {bigint} spm @param {bigint} tcm @param {bigint} spUnk @param {readonly unknown[]} acc @returns {[readonly unknown[], readonly unknown[]]} */
+function xavA64SaStepCall(fctx, op, ins, s, i, p0, p1, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spOff, acc) {
   const imap = al_at(fctx, 0n);
   const isBl = al_eq(op, sym("bl"));
   const tgt = (al_truthy(isBl) ? xavI1(ins) : null);
   const [_u, sv, rtPm] = (
   al_truthy(isBl)
-    ? xavA64SaResolveTgt(tgt, al_at(fctx, 2n), al_at(fctx, 3n), al_at(fctx, 5n), al_at(fctx, 7n), imap, i)
+    ? xavA64SaResolveTgt(
+      tgt,
+      al_at(fctx, 2n),
+      al_at(fctx, 3n),
+      al_at(fctx, 5n),
+      al_at(fctx, 7n),
+      al_at(fctx, 10n),
+      imap,
+      i
+    )
     : (() => {
       const ar = xavA64SaIndCallArity(imap, al_wrap((i - 1n)), ((al_wrap((i - 16n)) > s) ? al_wrap((i - 16n)) : s));
       const cs = xavA64SaCstinFor(al_at(fctx, 5n), al_at(fctx, 7n), ar);
-      return [null, [al_at(fctx, 3n), 0n, 0n, 0n, 0n, cs, -281474976710657n, (((cs & 512n) === 0n) ? 0n : 8589934591n)], 0n];
+      return [null, [
+        al_at(fctx, 3n),
+        0n,
+        0n,
+        0n,
+        0n,
+        cs,
+        -281474976710657n,
+        (((cs & 512n) === 0n) ? 0n : 8589934591n),
+        561850441793536n,
+        al_at(fctx, 10n)
+      ], 0n];
     })()
 );
   const stP = (
@@ -1521,7 +1553,8 @@ function xavA64SaStepCall(fctx, op, ins, s, i, p0, p1, fp0, fp1, fph, spm, tcm, 
       ? (al_equal(tgt, "rt_call_clo") || (al_equal(tgt, "rt_b_funcall") || al_equal(tgt, "rt_b_apply")))
       : null
   );
-  const [np0a, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr] = xavA64SaCallEffect(
+  const noOc = al_bool((!((al_at(fctx, 9n) & 4n) === 0n)));
+  const [np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr] = xavA64SaCallEffect(
   sv,
   rtPm,
   p0,
@@ -1538,16 +1571,18 @@ function xavA64SaStepCall(fctx, op, ins, s, i, p0, p1, fp0, fp1, fph, spm, tcm, 
   ),
   al_at(fctx, 6n)
 );
+  const [np0b, np1b, nfp0b, nfp1b, ntcb, accOc] = xavA64SaCallOc(sv, p0, p1, fp0, fp1, fph, tc, spOff, np0a, np1a, nfp0a, nfp1a, ntca, noOc, acc);
+  const [np0c, np1, nfp0, nfp1, ntc, accCs, oshCs] = xavA64SaCallCs(sv, p3, p4, p5, spOff, np0b, np1b, nfp0b, nfp1b, ntcb, noOc, accOc);
   const np0 = (
     (al_truthy(isBl) &&
       (al_equal(tgt, "rt_b_at") || al_equal(tgt, "rt_b_vec_ref")) &&
       ((p0 & 1023n) === 0n) &&
       ((!((spm & 8796093022208n) === 0n)) || al_truthy(xavA64TcmNt5P(tcm, 0n))))
       ? 0n
-      : np0a
+      : np0c
   );
   const [wr, wsl] = (al_truthy(isBl) ? xavA64SaBlWrInfo(tgt, imap, s, i, spOff) : [31n, 0n]);
-  const acc0 = ((nstin === 0n) ? acc : mapPut(acc, 5n, (al_at(acc, 5n) | nstin)));
+  const acc0 = ((nstin === 0n) ? accCs : mapPut(accCs, 5n, (al_at(accCs, 5n) | nstin)));
   const acc1 = ((ptcr === 0n) ? acc0 : mapPut(acc0, 7n, xavA64SaTrOr(al_at(acc0, 7n), ptcr)));
   const nt5 = (
     (vecp(sv) &&
@@ -1567,7 +1602,8 @@ function xavA64SaStepCall(fctx, op, ins, s, i, p0, p1, fp0, fp1, fph, spm, tcm, 
   const nhi = (((tcm >> 30n) & 536346624n) | ((((!(nt5 === 0n)) || ((np0 & 2047n) === 0n)) ? 1n : 0n) | (((!(nt51 === 0n)) || (((np0 >> 12n) & 2047n) === 0n)) ? 2n : 0n)));
   const tcm1 = ((((tcm & 1073741823n) & 1073217536n) | 268435456n) | al_wrap((nhi << 30n)));
   const so0 = ((spOff === null) ? null : xavA64SpoffDelMask(spOff, 524287n));
-  const so1 = ((wsl < 0n) ? mapPut(((so0 === null) ? new Map() : so0), 200n, wsl) : so0);
+  const so1a = ((wsl < 0n) ? mapPut(((so0 === null) ? new Map() : so0), 200n, wsl) : so0);
+  const so1 = xavA64SaShApplyCall(so1a, (oshCs | xavA64SaCallRetSh(sv, rtPm, spOff, np0, np1, ntc)));
   return [[np0, np1, nfp0, nfp1, nfph, spm1, tcm1, ntc, so1], acc1];
 }
 
@@ -1587,21 +1623,25 @@ function xavA64SaStepBranch(fctx, op, ins, s, i, p0, p1, p2, p3, p4, p5, fp0, fp
     } else {
       const ar = xavA64SaIndCallArity(imap, al_wrap((i - 1n)), ((al_wrap((i - 16n)) > s) ? al_wrap((i - 16n)) : s));
       const cs = xavA64SaCstinFor(al_at(fctx, 5n), al_at(fctx, 7n), ar);
-      const [np0, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr] = xavA64SaCallEffect(
-  [al_at(fctx, 3n), 0n, 0n, 0n, 0n, cs, -281474976710657n, (((cs & 512n) === 0n) ? 0n : 8589934591n)],
-  0n,
-  p0,
-  p1,
-  fp0,
-  fp1,
-  fph,
-  tc,
-  null,
-  0n,
-  al_at(fctx, 6n)
-);
-      const acc0 = ((nstin === 0n) ? acc : mapPut(acc, 5n, (al_at(acc, 5n) | nstin)));
+      const isv = [
+        al_at(fctx, 3n),
+        0n,
+        0n,
+        0n,
+        0n,
+        cs,
+        -281474976710657n,
+        (((cs & 512n) === 0n) ? 0n : 8589934591n),
+        561850441793536n,
+        al_at(fctx, 10n)
+      ];
+      const noOc = al_bool((!((al_at(fctx, 9n) & 4n) === 0n)));
+      const [np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr] = xavA64SaCallEffect(isv, 0n, p0, p1, fp0, fp1, fph, tc, null, 0n, al_at(fctx, 6n));
+      const [np0, np1, nfp0, nfp1, ntc, accCs, oshCs] = xavA64SaCallCs(isv, p3, p4, p5, spOff, np0a, np1a, nfp0a, nfp1a, ntca, noOc, acc);
+      const acc0 = ((nstin === 0n) ? accCs : mapPut(accCs, 5n, (al_at(accCs, 5n) | nstin)));
       const acc0b = ((ptcr === 0n) ? acc0 : mapPut(acc0, 7n, xavA64SaTrOr(al_at(acc0, 7n), ptcr)));
+      const osh = ((oshCs | xavA64SaCallRetSh(isv, 0n, spOff, np0, np1, ntc)) & ((al_at(fctx, 4n) & 255n) | 256n));
+      const acc0c = xavA64SaAccSh(acc0b, al_wrap((osh << 40n)));
       const nt5 = (al_bool(((al_at(fctx, 3n) & 2199023255552n) === 0n)) && al_bool(((np0 & 1023n) === 0n)));
       const nt51 = (
         al_bool(((al_at(fctx, 3n) & 4398046511104n) === 0n)) &&
@@ -1618,7 +1658,7 @@ function xavA64SaStepBranch(fctx, op, ins, s, i, p0, p1, p2, p3, p4, p5, fp0, fp
         nt5,
         nt51,
         al_at(fctx, 4n),
-        acc0b
+        acc0c
       );
       return [stOut, acc1, true];
     }
@@ -1643,9 +1683,19 @@ function xavA64SaStepBranch(fctx, op, ins, s, i, p0, p1, p2, p3, p4, p5, fp0, fp
     if ((stringp(tgt) &&
       (!((al_at(fctx, 1n)).has(xavLblKey(tgt)))) &&
       (!al_truthy(xavA64TrapLblP(tgt))))) {
-      const [_u, sv, rtPm] = xavA64SaResolveTgt(tgt, al_at(fctx, 2n), al_at(fctx, 3n), al_at(fctx, 5n), al_at(fctx, 7n), imap, i);
+      const [_u, sv, rtPm] = xavA64SaResolveTgt(
+  tgt,
+  al_at(fctx, 2n),
+  al_at(fctx, 3n),
+  al_at(fctx, 5n),
+  al_at(fctx, 7n),
+  al_at(fctx, 10n),
+  imap,
+  i
+);
       const stP = (al_equal(tgt, "rt_call_clo") || (al_equal(tgt, "rt_b_funcall") || al_equal(tgt, "rt_b_apply")));
-      const [np0, np1, nfp0, nfp1, nfph, ntc, nstin, ptcr] = xavA64SaCallEffect(
+      const noOc = al_bool((!((al_at(fctx, 9n) & 4n) === 0n)));
+      const [np0a, np1a, nfp0a, nfp1a, nfph, ntca, nstin, ptcr] = xavA64SaCallEffect(
   sv,
   rtPm,
   p0,
@@ -1662,8 +1712,12 @@ function xavA64SaStepBranch(fctx, op, ins, s, i, p0, p1, p2, p3, p4, p5, fp0, fp
   ),
   al_at(fctx, 6n)
 );
-      const acc0 = ((nstin === 0n) ? acc : mapPut(acc, 5n, (al_at(acc, 5n) | nstin)));
+      const [np0b, np1b, nfp0b, nfp1b, ntcb, accOc] = xavA64SaCallOc(sv, p0, p1, fp0, fp1, fph, tc, spOff, np0a, np1a, nfp0a, nfp1a, ntca, noOc, acc);
+      const [np0, np1, nfp0, nfp1, ntc, accCs, oshCs] = xavA64SaCallCs(sv, p3, p4, p5, spOff, np0b, np1b, nfp0b, nfp1b, ntcb, noOc, accOc);
+      const acc0 = ((nstin === 0n) ? accCs : mapPut(accCs, 5n, (al_at(accCs, 5n) | nstin)));
       const acc0b = ((ptcr === 0n) ? acc0 : mapPut(acc0, 7n, xavA64SaTrOr(al_at(acc0, 7n), ptcr)));
+      const osh = ((oshCs | xavA64SaCallRetSh(sv, rtPm, spOff, np0, np1, ntc)) & ((al_at(fctx, 4n) & 255n) | 256n));
+      const acc0c = xavA64SaAccSh(acc0b, al_wrap((osh << 40n)));
       const tk = ((vecp(sv) && (al_len(sv) >= 7n)) ? al_at(sv, 6n) : -281474976710657n);
       const nt5 = (
         vecp(sv)
@@ -1683,7 +1737,7 @@ function xavA64SaStepBranch(fctx, op, ins, s, i, p0, p1, p2, p3, p4, p5, fp0, fp
           )
           : null
       );
-      const acc1 = xavA64SaAccRet(np0, np1, nfp0, nfp1, nfph, ntc, tk, nt5, nt51, al_at(fctx, 4n), acc0b);
+      const acc1 = xavA64SaAccRet(np0, np1, nfp0, nfp1, nfph, ntc, tk, nt5, nt51, al_at(fctx, 4n), acc0c);
       return [stOut, acc1, al_eq(op, sym("b"))];
     } else {
       return [stOut, acc, (al_eq(op, sym("b")) ? (stringp(tgt) ? xavA64TrapLblP(tgt) : null) : null)];
@@ -1715,11 +1769,7 @@ function xavA64SaStepAdr(op, ins, imap, s, i, spm, spOff, tcm, xlens, fnFl) {
     stringp(xavI2(ins)) &&
     al_truthy(xavAmirUserNsP(xavI2(ins), "xstr_"))) ? (() => {
     const bl = al_map_get_or(xlens, xavI2(ins), -1n);
-    if (((bl > 0n) && (bl <= 16777215n))) {
-      return mapPut(((so0 === null) ? new Map() : so0), al_wrap((300n + d)), al_wrap((-281474976720000n - bl)));
-    } else {
-      return so0;
-    }
+    return mapPut(((so0 === null) ? new Map() : so0), al_wrap((300n + d)), (((bl >= 0n) && (bl <= 16777215n)) ? al_wrap((-281474976720000n - bl)) : -281474976710668n));
   })() : ((al_eq(op, sym("adr-lbl")) &&
     al_truthy(fixnump(d)) &&
     (d >= 0n) &&
@@ -1936,7 +1986,8 @@ function xavA64SaStepAlu2(op, ins, imap, s, i, d, p0, p1, p2, p3, p4, p5, spm, t
   const bm = (((al_truthy(fixnump(s1)) && (s1 >= 0n) && (s1 < 31n)) ? xavBit(s1) : 0n) | ((al_truthy(fixnump(s2)) && (s2 >= 0n) && (s2 < 31n)) ? xavBit(s2) : 0n));
   const v = (xavA64PGet(s1, p0, p1, p2, p3, p4, p5) | xavA64PGet(s2, p0, p1, p2, p3, p4, p5));
   const ns0 = ((spm & (k | 35182224605184n)) | 536870912n);
-  const ns1 = (((!((spm & bm) === 0n)) || al_equal(s1, 31n) || al_equal(s2, 31n)) ? (ns0 | db) : ns0);
+  const s1Sp = (al_equal(s1, 31n) && (al_eq(op, sym("add-ext")) || al_eq(op, sym("sub-ext"))));
+  const ns1 = (((!((spm & bm) === 0n)) || al_truthy(s1Sp)) ? (ns0 | db) : ns0);
   const ns = (
     (al_truthy(hasWr) || (d === 0n) || (d === 1n) || (d === 11n))
       ? xavA64SpmMetaStep(op, ins, imap, s, i, ns1, d)
@@ -1957,44 +2008,13 @@ function xavA64SaStepAlu2(op, ins, imap, s, i, d, p0, p1, p2, p3, p4, p5, spm, t
     ((!(((tcm & 1073741823n) & bm) === 0n)) ? (nt0 | db) : nt0)
   );
   const so0 = ((spOff === null) ? null : xavA64SpoffDel(spOff, d));
-  const so1 = (
+  const so1a = (
     al_eq(op, sym("csel"))
       ? xavA64SaCselPairSo(imap, s, i, d, s1, s2, xavI4(ins), p0, p1, p2, p3, p4, p5, so0)
       : so0
   );
+  const so1 = xavA64SaShAlu2(op, d, s1, s2, v, spOff, so1a);
   return [v, ns, tcm1, so1, ((d === 0n) ? -281474976710657n : x0k)];
-}
-
-/** Compute `x0k` after a 1-source ALU op writing `d` from `sr` (propagating `sp-off[390]` on `mov-rr 0 1` across blocks). */
-// local
-/** @param {string} op @param {bigint} d @param {readonly unknown[]} imap @param {bigint} i @param {bigint} x0k @returns {bigint} */
-function xavA64SaAlu1X0k(op, d, sr, imap, i, spOff, x0k) {
-  if ((!(d === 0n))) {
-    return x0k;
-  } else if ((al_eq(op, sym("mov-rr")) && al_equal(sr, 1n) && (!(spOff === null)) && spOff.has(390n))) {
-    return (spOff.get(390n) ?? null);
-  } else if ((al_eq(op, sym("mov-rr")) && al_truthy(fixnump(sr)) && (sr >= 0n) && (sr < 30n))) {
-    return xavA64SaFindK48(imap, al_wrap((i - 1n)), ((al_wrap((i - 12n)) > 0n) ? al_wrap((i - 12n)) : 0n), sr);
-  } else {
-    return -281474976710657n;
-  }
-}
-
-/** Resolve `x1` error-discriminant `x0` constant at `ret`: direct `x0k`, else `sp-off[391]` when `(391, 392, 393=0)` covers `x1`. */
-// local
-/** @param {bigint} x0k @returns {bigint} */
-function xavA64SaRetErrk(x0k, spOff) {
-  if (al_truthy(xavA64K48P(x0k))) {
-    return x0k;
-  } else if (((!(spOff === null)) &&
-    spOff.has(391n) &&
-    spOff.has(392n) &&
-    (al_map_get_or(spOff, 393n, 1n) === 0n) &&
-    (!(((spOff.get(392n) ?? null) & 2n) === 0n)))) {
-    return (spOff.get(391n) ?? null);
-  } else {
-    return x0k;
-  }
 }
 
 /**
@@ -2087,7 +2107,11 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
           );
           const isBm = (al_eq(op, sym("and-bm")) || (al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))));
           const ns0 = ((spm & (k | 35182224605184n)) | 536870912n);
-          const ns1 = (((!((spm & sb) === 0n)) || (al_equal(sr, 31n) && (!al_truthy(isBm)))) ? (ns0 | db) : ns0);
+          const ns1 = (
+            ((!((spm & sb) === 0n)) || (al_equal(sr, 31n) && al_truthy(xavA64SaAlu1SpP(op))))
+              ? (ns0 | db)
+              : ns0
+          );
           const ns = (
             (al_truthy(hasWr) || (d === 0n) || (d === 1n) || (d === 11n))
               ? xavA64SpmMetaStep(op, ins, imap, s, i, ns1, d)
@@ -2101,11 +2125,12 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
               : xavA64SaAlu1Tcm(op, ins, d, sr, v, isBm, tcm)
           );
           const xk1 = xavA64SaAlu1X0k(op, d, sr, imap, i, spOff, x0k);
+          const so2 = xavA64SaShAlu1(op, d, sr, v, spOff, so1);
           if ((v === xavA64PGet(d, p0, p1, p2, p3, p4, p5))) {
-            return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, ns, nt, tc, spSa, spUnk, sr1, so1, xk1, acc);
+            return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, ns, nt, tc, spSa, spUnk, sr1, so2, xk1, acc);
           } else {
             const [q0, q1, q2, q3, q4, q5] = xavA64PSet(d, v, p0, p1, p2, p3, p4, p5);
-            return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, ns, nt, tc, spSa, spUnk, sr1, so1, xk1, acc);
+            return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, ns, nt, tc, spSa, spUnk, sr1, so2, xk1, acc);
           }
         } else {
           return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, sr1, so1, x0k, acc);
@@ -2143,17 +2168,20 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
             (al_truthy(isRo) ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, so1a) : so1a)
           );
           const [v0, tr] = xavA64SaLoadw(xavI2(ins), off, w, p0, p1, p2, p3, p4, p5, spm, tcm, tc, spSa, spUnk, spRel, spOff, al_at(fctx, 6n));
-          const v = (
-            al_truthy(xavA64SaStrLenLdP(op, off, xavI2(ins), al_at(fctx, 8n), spm, tcm, spOff, imap, i))
+          const ock = (
+            (!((fnFl & 4n) === 0n))
               ? 0n
-              : v0
+              : xavA64SaStrLenLdK(op, off, xavI2(ins), v0, al_at(fctx, 8n), spm, tcm, spOff, imap, i)
           );
-          const acc1 = ((tr === 0n) ? acc : mapPut(acc, 7n, xavA64SaTrOr(al_at(acc, 7n), tr)));
+          const v = ((ock > 0n) ? 0n : v0);
+          const so2 = xavA64SaShLoadMem(d, xavI2(ins), off, v, spRel, spm, tcm, spOff, so1);
+          const acc0 = ((ock === 0n) ? acc : xavA64SaOcRecord(acc, ock, v0));
+          const acc1 = ((tr === 0n) ? acc0 : mapPut(acc0, 7n, xavA64SaTrOr(al_at(acc0, 7n), tr)));
           if ((v === xavA64PGet(d, p0, p1, p2, p3, p4, p5))) {
-            return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm1, tcm1, tc, spSa, spUnk, spRel, so1, xk1, acc1);
+            return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm1, tcm1, tc, spSa, spUnk, spRel, so2, xk1, acc1);
           } else {
             const [q0, q1, q2, q3, q4, q5] = xavA64PSet(d, v, p0, p1, p2, p3, p4, p5);
-            return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, spSa, spUnk, spRel, so1, xk1, acc1);
+            return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, spSa, spUnk, spRel, so2, xk1, acc1);
           }
         } else {
           return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spRel, spOff, x0k, acc);
@@ -2186,11 +2214,19 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
         const stM = ((st1 & 1023n) | (((st1 & 2048n) === 0n) ? 0n : 512n));
         const acc0 = ((stM === 0n) ? acc : mapPut(acc, 5n, (al_at(acc, 5n) | stM)));
         const acc1 = (((st1 & 2048n) === 0n) ? acc0 : mapPut(acc0, 7n, (al_at(acc0, 7n) | 4294967296n)));
-        const so1 = xavA64SaSpoffUbStore(
+        const so1 = xavA64SaShStore(
           op,
           ins,
+          spRel,
+          spm,
+          tcm,
           spOff,
-          xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5)
+          xavA64SaSpoffUbStore(
+            op,
+            ins,
+            spOff,
+            xavA64SaSpoffStore(op, ins, spRel, spOff, spm, tcm, p0, p1, p2, p3, p4, p5)
+          )
         );
         return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc1, sp1, su1, spRel, so1, x0k, acc1);
       }
@@ -2247,7 +2283,7 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
         if ((al_eq(op, sym("bl")) && stringp(xavI1(ins)) && al_truthy(xavA64TrapLblP(xavI1(ins))))) {
           return [[p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spRel, spOff, x0k], acc, true];
         } else {
-          const [cv, acc1] = xavA64SaStepCall(fctx, op, ins, s, i, p0, p1, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spOff, acc);
+          const [cv, acc1] = xavA64SaStepCall(fctx, op, ins, s, i, p0, p1, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spOff, acc);
           return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, al_at(cv, 0n), al_at(cv, 1n), 0n, (p3 & 1152640029630136320n), p4, p5, al_at(cv, 2n), al_at(cv, 3n), al_at(cv, 4n), al_at(cv, 5n), al_at(cv, 6n), al_at(cv, 7n), spSa, spUnk, spRel, al_at(cv, 8n), -281474976710657n, acc1);
         }
       }
@@ -2301,7 +2337,17 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
         );
         const [a0, a1, a2, a3, a4, a5] = xavA64PSet(r1, v1, p0, p1, p2, p3, p4, p5);
         const [q0, q1, q2, q3, q4, q5] = xavA64PSet(r2, v2, a0, a1, a2, a3, a4, a5);
-        return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, spSa, spUnk, sr1, so1, xk1, acc1);
+        return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, q0, q1, q2, q3, q4, q5, fp0, fp1, fph, spm1, tcm1, tc, spSa, spUnk, sr1, xavA64SaShLoadMem(
+          r2,
+          b,
+          al_wrap((off + 8n)),
+          v2,
+          spRel,
+          spm,
+          tcm,
+          spOff,
+          xavA64SaShLoadMem(r1, b, off, v1, spRel, spm, tcm, spOff, so1)
+        ), xk1, acc1);
       }
       case sym("add-r"):
       case sym("sub-r"):
@@ -2352,7 +2398,7 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
           ((!((spm & 8796093022208n) === 0n)) ? true : xavA64TcmNt5P(tcm, 0n)),
           ((!((spm & 17592186044416n) === 0n)) ? true : xavA64TcmNt5P(tcm, 1n)),
           al_at(fctx, 4n),
-          acc
+          xavA64SaAccSh(acc, xavA64SaRetShBits(p0, p1, tc, spOff, al_at(fctx, 4n)))
         ), true];
       }
       case sym("brk"):
@@ -2374,22 +2420,32 @@ function xavA64SaBlkStep(fctx, s, i, e, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, s
           (al_truthy(fixnump(d)) && (al_truthy(hasWr) || (d === 0n) || (d === 1n) || (d === 11n)))
             ? xavA64SpmMetaStep(op, ins, imap, s, i, spm, d)
             : spm
-        ), ((al_truthy(fixnump(d)) && al_equal(xavI3(ins), 0n)) ? xavA64TcmSetNt5(tcm, d, null) : tcm), tc, spSa, spUnk, spRel, xavA64SaMovkSpoff(ins, d, spOff), xavA64SaStepX0k(op, ins, x0k), acc);
+        ), ((al_truthy(fixnump(d)) && al_equal(xavI3(ins), 0n)) ? xavA64TcmSetNt5(tcm, d, null) : tcm), tc, spSa, spUnk, spRel, xavA64SaShMovk(d, xavA64SaMovkSpoff(ins, d, spOff), p0, p1, p2, p3, p4, p5), xavA64SaStepX0k(op, ins, x0k), acc);
       }
       default:
       {
-        const [nv, st1, tr1] = xavA64SaStepGeneric(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spRel, spOff, al_at(fctx, 6n), xavA64SaStrPayLdP(op, ins, imap, i, spOff, al_at(fctx, 8n), al_at(fctx, 1n), al_at(fctx, 10n)));
-        const stM = ((st1 & 1023n) | (((st1 & 2048n) === 0n) ? 0n : 512n));
-        const trM = (((st1 & 2048n) === 0n) ? tr1 : (tr1 | 4294967296n));
-        const acc0 = ((stM === 0n) ? acc : mapPut(acc, 5n, (al_at(acc, 5n) | stM)));
-        const acc1 = ((trM === 0n) ? acc0 : mapPut(acc0, 7n, xavA64SaTrOr(al_at(acc0, 7n), trM)));
-        const so1 = xavA64SaStepU8idx(
+        const vb0 = (
+          (al_eq(op, sym("ldr-rb")) ||
+            al_eq(op, sym("ldr-rx")) ||
+            al_eq(op, sym("ldr-rw")) ||
+            al_eq(op, sym("ldr-rh")))
+            ? xavA64PGet(xavI2(ins), p0, p1, p2, p3, p4, p5)
+            : 0n
+        );
+        const pk = xavA64SaStrPayLdK(
           op,
           ins,
+          imap,
+          i,
           spOff,
-          (al_truthy(isRo) ? xavA64SaStepRoUbnd(op, ins, imap, i, spOff, al_at(nv, 15n)) : al_at(nv, 15n))
+          al_at(fctx, 8n),
+          vb0,
+          al_bool((!((fnFl & 4n) === 0n))),
+          al_at(fctx, 1n),
+          al_at(fctx, 11n)
         );
-        const xk1 = (((xavA64GprWriteMask(ins) & 1n) === 0n) ? x0k : -281474976710657n);
+        const [nv, st1, tr1] = xavA64SaStepGeneric(ins, p0, p1, p2, p3, p4, p5, fp0, fp1, fph, spm, tcm, tc, spSa, spUnk, spRel, spOff, al_at(fctx, 6n), al_bool((pk > 0n)));
+        const [so1, acc1, xk1] = xavA64SaBlkGenPost(op, ins, imap, i, isRo, spOff, spRel, nv, st1, tr1, pk, vb0, x0k, acc);
         return xavA64SaBlkStep(fctx, s, al_wrap((i + 1n)), e, al_at(nv, 0n), al_at(nv, 1n), al_at(nv, 2n), al_at(nv, 3n), al_at(nv, 4n), al_at(nv, 5n), al_at(nv, 6n), al_at(nv, 7n), al_at(nv, 8n), al_at(nv, 9n), al_at(nv, 10n), al_at(nv, 11n), al_at(nv, 12n), al_at(nv, 13n), al_at(nv, 14n), so1, xk1, acc1);
       }
     }
@@ -2705,22 +2761,6 @@ function xavA64SaEdgeNt5P(imap, s, i0, eqEdge) {
   );
 }
 
-/** Full fail-closed 8-element top summary for GPR return mask `rm` (taints every return lane, FP, TC, may-t5, sinks & TC reads). */
-// local
-/** @param {bigint} rm @returns {readonly unknown[]} */
-function xavA64SaTopSum(rm) {
-  return [
-    (rm | (al_wrap((4294902015n << 8n)) | (1099511627776n | 6597069766656n))),
-    1099511627775n,
-    1099511627775n,
-    1099511627775n,
-    1099511627775n,
-    (1048575n | (al_wrap((1023n << 20n)) | al_wrap((65535n << 30n)))),
-    -281474976710657n,
-    8589934591n
-  ];
-}
-
 /**
  * Min-block-id worklist solver for `xav-a64-sa-eval-fn`: visits sequential diamond CFGs in 1 pass (never O(D^2) waves)
  * and cold-path loops without sweep exhaustion, failing closed to full return + store-sink summary on fuel exhaustion.
@@ -2922,49 +2962,38 @@ function xavA64SaSolve(inq, inM, cfg, fctx, acc, fuel) {
   }
 }
 
-/**
- * Evaluate 8-element summary `(vec gen gout0 gout1 fout0 fout1 meta err-k tc-rd)` of `cfg` in linear time; when multiple
- * exact TC slots `512..568` are read without wildcard bit 32, prune slots proven never to reach any return/store/TC-out.
- */
+/** Run one CFG summary pass over `cfg` under `fctx` from entry state `(p0, p1, p3, p4, p5, fp0, fp1, fph, spm0, tcm0)`. */
 // local
-/** @param {readonly unknown[]} cfg @param {ReadonlyMap<unknown, unknown>} sums @param {bigint} cloGen @param {bigint} cloStin @param {XaiIntIntMap} cloAstin @param {bigint} retM @param {boolean} hasFp @param {XaiStrIntMap} xlens @param {bigint} fnFl @returns {readonly unknown[]} */
-function xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, retM, hasFp, xlens, fnFl) {
+/** @param {readonly unknown[]} cfg @param {readonly unknown[]} fctx @param {bigint} p0 @param {bigint} p1 @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @param {bigint} spm0 @param {bigint} tcm0 @returns {readonly unknown[]} */
+function xavA64SaRunPass(cfg, fctx, p0, p1, p3, p4, p5, fp0, fp1, fph, spm0, tcm0) {
+  const acc0 = [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n, 0n, 0n];
+  if ((nth(2n, cfg) === 1n)) {
+    const br = al_at(nth(1n, cfg), 0n);
+    const [_st, acc1, _d] = xavA64SaBlkStep(fctx, head(br), head(br), tail(br), p0, p1, 0n, p3, p4, p5, fp0, fp1, fph, spm0, tcm0, null, null, 0n, 1n, null, -281474976710657n, acc0);
+    return acc1;
+  } else {
+    const st0 = [p0, p1, 0n, p3, p4, p5, fp0, fp1, fph, spm0, tcm0, null, null, 0n, 1n, null, -281474976710657n];
+    return xavA64SaSolve([0n], mapPut(new Map(), 0n, st0), cfg, fctx, acc0, al_wrap((256n + al_wrap((nth(2n, cfg) * 48n)))));
+  }
+}
+
+/** Evaluate 10-element summary `(vec gen gout0 gout1 fout0 fout1 meta err-k tc-rd oc cs)` of `cfg` in linear time. */
+// local
+/** @param {readonly unknown[]} cfg @param {ReadonlyMap<unknown, unknown>} sums @param {bigint} cloGen @param {bigint} cloStin @param {XaiIntIntMap} cloAstin @param {bigint} cloCs @param {bigint} retM @param {boolean} hasFp @param {XaiStrIntMap} xlens @param {bigint} fnFl @returns {readonly unknown[]} */
+function xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, cloCs, retM, hasFp, xlens, fnFl) {
   if (((!pairp(cfg)) || (nth(2n, cfg) <= 0n))) {
-    return [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n];
+    return [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n, 0n, 0n];
   } else {
     const p0 = 4504149450301441n;
     const p1 = 2147745824n;
     const fp0 = (al_truthy(hasFp) ? 72075190519988480n : 0n);
     const fp1 = (al_truthy(hasFp) ? 17596482060544n : 0n);
-    const fph = (al_truthy(hasFp) ? 4294901760n : 0n);
+    const fph = (al_truthy(hasFp) ? 280379759984640n : 0n);
     const spm0 = xavA64SpmPack(536870912n, 0n, 31n, 0n, 31n);
-    const fctx = [
-      nth(0n, cfg),
-      nth(3n, cfg),
-      sums,
-      cloGen,
-      retM,
-      cloStin,
-      0n,
-      cloAstin,
-      xlens,
-      fnFl,
-      cons(nth(4n, cfg), al_at(nth(5n, cfg), 0n))
-    ];
-    const acc0 = [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n];
     const tcm0 = 576460751498117120n;
-    const res = (
-      (nth(2n, cfg) === 1n)
-        ? (() => {
-          const br = al_at(nth(1n, cfg), 0n);
-          const [_st, acc1, _d] = xavA64SaBlkStep(fctx, head(br), head(br), tail(br), p0, p1, 0n, 0n, 0n, 0n, fp0, fp1, fph, spm0, tcm0, null, null, 0n, 1n, null, -281474976710657n, acc0);
-          return acc1;
-        })()
-        : (() => {
-          const st0 = [p0, p1, 0n, 0n, 0n, 0n, fp0, fp1, fph, spm0, tcm0, null, null, 0n, 1n, null, -281474976710657n];
-          return xavA64SaSolve([0n], mapPut(new Map(), 0n, st0), cfg, fctx, acc0, al_wrap((256n + al_wrap((nth(2n, cfg) * 48n)))));
-        })()
-    );
+    const indBlks = cons(nth(4n, cfg), al_at(nth(5n, cfg), 0n));
+    const fctx = [nth(0n, cfg), nth(3n, cfg), sums, cloGen, retM, cloStin, 0n, cloAstin, xlens, fnFl, cloCs, indBlks];
+    const res = xavA64SaRunPass(cfg, fctx, p0, p1, 0n, 0n, 0n, fp0, fp1, fph, spm0, tcm0);
     const tr0 = al_at(res, 7n);
     const tr8 = (tr0 & 255n);
     const thi = al_wrap((((tr0 >> 51n) & 255n) << 51n));
@@ -2975,32 +3004,8 @@ function xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, retM, hasFp, xlens
             (((al_at(res, 1n) | (al_at(res, 2n) | (al_at(res, 3n) | al_at(res, 4n)))) & 550293209600n) === 0n))
             ? (thi | ((tr0 & 8589934336n) | 2199023255552n))
             : (() => {
-              const fctx2 = [
-                nth(0n, cfg),
-                nth(3n, cfg),
-                sums,
-                cloGen,
-                retM,
-                cloStin,
-                1n,
-                cloAstin,
-                xlens,
-                fnFl,
-                cons(nth(4n, cfg), al_at(nth(5n, cfg), 0n))
-              ];
-              const acc2 = [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n];
-              const pr = (
-                (nth(2n, cfg) === 1n)
-                  ? (() => {
-                    const br = al_at(nth(1n, cfg), 0n);
-                    const [_st, a1, _d] = xavA64SaBlkStep(fctx2, head(br), head(br), tail(br), 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, spm0, 268435456n, null, null, 0n, 1n, null, -281474976710657n, acc2);
-                    return a1;
-                  })()
-                  : (() => {
-                    const st2 = [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, spm0, 268435456n, null, null, 0n, 1n, null, -281474976710657n];
-                    return xavA64SaSolve([0n], mapPut(new Map(), 0n, st2), cfg, fctx2, acc2, al_wrap((256n + al_wrap((nth(2n, cfg) * 48n)))));
-                  })()
-              );
+              const fctx2 = [nth(0n, cfg), nth(3n, cfg), sums, cloGen, retM, cloStin, 1n, cloAstin, xlens, fnFl, cloCs, indBlks];
+              const pr = xavA64SaRunPass(cfg, fctx2, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, spm0, 268435456n);
               const u8 = xavA64SaSumUsed8(pr);
               const s8 = (al_at(pr, 5n) & 255n);
               return (thi | (((tr0 & 8589934336n) | (tr8 & u8)) | (2199023255552n | al_wrap(((tr8 & s8) << 33n)))));
@@ -3015,93 +3020,54 @@ function xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, retM, hasFp, xlens
           ((al_at(res, 5n) & 512n) === 0n)
             ? (tr1 | 1125899906842624n)
             : (() => {
-              const fctx3 = [
-                nth(0n, cfg),
-                nth(3n, cfg),
-                sums,
-                cloGen,
-                retM,
-                cloStin,
-                2n,
-                cloAstin,
-                xlens,
-                fnFl,
-                cons(nth(4n, cfg), al_at(nth(5n, cfg), 0n))
-              ];
-              const acc3 = [0n, 0n, 0n, 0n, 0n, 0n, -281474976710658n, 0n];
-              const prh = (
-                (nth(2n, cfg) === 1n)
-                  ? (() => {
-                    const br = al_at(nth(1n, cfg), 0n);
-                    const [_st, a1, _d] = xavA64SaBlkStep(fctx3, head(br), head(br), tail(br), 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, spm0, 268435456n, null, null, 0n, 1n, null, -281474976710657n, acc3);
-                    return a1;
-                  })()
-                  : (() => {
-                    const st3 = [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, spm0, 268435456n, null, null, 0n, 1n, null, -281474976710657n];
-                    return xavA64SaSolve([0n], mapPut(new Map(), 0n, st3), cfg, fctx3, acc3, al_wrap((256n + al_wrap((nth(2n, cfg) * 48n)))));
-                  })()
-              );
+              const fctx3 = [nth(0n, cfg), nth(3n, cfg), sums, cloGen, retM, cloStin, 2n, cloAstin, xlens, fnFl, cloCs, indBlks];
+              const prh = xavA64SaRunPass(cfg, fctx3, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, spm0, 268435456n);
               const sh = (al_at(prh, 5n) & 255n);
               return (tr1 | (1125899906842624n | al_wrap(((trh & sh) << 42n))));
             })()
         )
         : tr1
     );
-    if ((tr2 === tr0)) {
-      return res;
+    const res1 = ((tr2 === tr0) ? res : mapPut(res, 7n, tr2));
+    const fctxOc = [
+      nth(0n, cfg),
+      nth(3n, cfg),
+      sums,
+      cloGen,
+      retM,
+      cloStin,
+      0n,
+      cloAstin,
+      xlens,
+      (fnFl | 4n),
+      cloCs,
+      indBlks
+    ];
+    const res2 = (
+      ((al_at(res1, 8n) & 1048575n) === 0n)
+        ? res1
+        : xavA64SaFinalizeOc(
+          res1,
+          xavA64SaRunPass(cfg, fctxOc, p0, p1, 0n, 0n, 0n, fp0, fp1, fph, spm0, tcm0)
+        )
+    );
+    if ((!(al_truthy(xavA64SaMayUseCsP(nth(0n, cfg), 0n, al_len(nth(0n, cfg)), sums, cloCs))))) {
+      return res2;
     } else {
-      return mapPut(res, 7n, tr2);
+      const rc = xavA64SaRunPass(cfg, fctx, 0n, 0n, 281474976710656n, 9008298900602882n, 4295491648n, 0n, 0n, 0n, spm0, tcm0);
+      const rnoC = (
+        ((al_at(rc, 8n) & 1048575n) === 0n)
+          ? rc
+          : xavA64SaRunPass(cfg, fctxOc, 0n, 0n, 281474976710656n, 9008298900602882n, 4295491648n, 0n, 0n, 0n, spm0, tcm0)
+      );
+      const cs9 = xavA64SaPackCs(rc, rnoC);
+      if ((cs9 === 0n)) {
+        return res2;
+      } else {
+        return mapPut(res2, 9n, cs9);
+      }
     }
   }
-}
-
-/** Pointwise union of two 8-element function summaries (preserves exact TC-sink bits 33..50 only when both sides agree). */
-// local
-/** @param {readonly unknown[]} a @param {readonly unknown[]} b @returns {readonly unknown[]} */
-function xavA64SaSumOr(a, b) {
-  const ta = al_at(a, 7n);
-  const tb = al_at(b, 7n);
-  const ha = ((ta >> 51n) & 255n);
-  const hb = ((tb >> 51n) & 255n);
-  const tlo = (((ta & 8589934591n) | (tb & 8589934591n)) | al_wrap((((ha > hb) ? ha : hb) << 51n)));
-  const pa = al_bool((!((ta & 2199023255552n) === 0n)));
-  const pb = al_bool((!((tb & 2199023255552n) === 0n)));
-  const qa = al_bool((!((ta & 1125899906842624n) === 0n)));
-  const qb = al_bool((!((tb & 1125899906842624n) === 0n)));
-  const t7a = (
-    (al_truthy(pa) && al_truthy(pb) && ((tlo & 4294967296n) === 0n))
-      ? (tlo | (2199023255552n | al_wrap(((((ta >> 33n) & 255n) | ((tb >> 33n) & 255n)) << 33n))))
-      : tlo
-  );
-  const t7 = (
-    (al_truthy(qa) && al_truthy(qb) && ((tlo & 4294967296n) === 0n))
-      ? (t7a | (1125899906842624n | al_wrap(((((ta >> 42n) & 255n) | ((tb >> 42n) & 255n)) << 42n))))
-      : t7a
-  );
-  return [
-    (al_at(a, 0n) | al_at(b, 0n)),
-    (al_at(a, 1n) | al_at(b, 1n)),
-    (al_at(a, 2n) | al_at(b, 2n)),
-    (al_at(a, 3n) | al_at(b, 3n)),
-    (al_at(a, 4n) | al_at(b, 4n)),
-    (al_at(a, 5n) | al_at(b, 5n)),
-    xavA64SaErrkJoin(al_at(a, 6n), al_at(b, 6n)),
-    t7
-  ];
-}
-
-/** Fail-closed top-summary fill for every function in `order` when the module fixpoint exhausts its step fuel. */
-// local
-/** @param {readonly unknown[]} order @param {ReadonlyMap<unknown, unknown>} sums @returns {[ReadonlyMap<unknown, unknown>, bigint, bigint, XaiIntIntMap]} */
-function xavA64SaFailClosed(order, sums) {
-  const top = xavA64SaTopSum(255n);
-  return [xavListFold(
-    ((acc, nm) => {
-      return mapPut(acc, nm, top);
-    }),
-    sums,
-    order
-  ), al_at(top, 0n), 1023n, mapPut(new Map(), -1n, 1023n)];
 }
 
 /**
@@ -3109,33 +3075,37 @@ function xavA64SaFailClosed(order, sums) {
  * chains (e.g. 2,000+ deep), converges cyclic and self-recursive call graphs, and fails closed on fuel exhaustion.
  */
 // local
-/** @param {readonly unknown[]} qf @param {readonly unknown[]} qb @param {XaiStrSet} inq @param {ReadonlyMap<unknown, unknown>} cfgm @param {ReadonlyMap<unknown, unknown>} callers @param {ReadonlyMap<unknown, unknown>} sums @param {bigint} cloGen @param {bigint} cloStin @param {XaiIntIntMap} cloAstin @param {readonly unknown[]} mvSets @param {XaiStrIntMap} rmvM @param {readonly unknown[]} icallLs @param {XaiStrSet} fpfns @param {ReadonlyMap<unknown, unknown>} ataken @param {readonly unknown[]} order @param {readonly unknown[]} wmeta @param {bigint} fuel @returns {[ReadonlyMap<unknown, unknown>, bigint, bigint, XaiIntIntMap]} */
-function xavA64SaWl(qf, qb, inq, cfgm, callers, sums, cloGen, cloStin, cloAstin, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, fuel) {
+/** @param {readonly unknown[]} qf @param {readonly unknown[]} qb @param {XaiStrSet} inq @param {ReadonlyMap<unknown, unknown>} cfgm @param {ReadonlyMap<unknown, unknown>} callers @param {ReadonlyMap<unknown, unknown>} sums @param {bigint} cloGen @param {bigint} cloStin @param {XaiIntIntMap} cloAstin @param {bigint} cloCs @param {readonly unknown[]} mvSets @param {XaiStrIntMap} rmvM @param {readonly unknown[]} icallLs @param {XaiStrSet} fpfns @param {ReadonlyMap<unknown, unknown>} ataken @param {readonly unknown[]} order @param {readonly unknown[]} wmeta @param {bigint} fuel @returns {[ReadonlyMap<unknown, unknown>, bigint, bigint, XaiIntIntMap, bigint]} */
+function xavA64SaWl(qf, qb, inq, cfgm, callers, sums, cloGen, cloStin, cloAstin, cloCs, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, fuel) {
   if (((qf === null) && (qb === null))) {
-    return [sums, cloGen, cloStin, cloAstin];
+    return [sums, cloGen, cloStin, cloAstin, cloCs];
   } else if ((fuel <= 0n)) {
     return xavA64SaFailClosed(order, sums);
   } else if ((qf === null)) {
-    return xavA64SaWl(reverse(qb), null, inq, cfgm, callers, sums, cloGen, cloStin, cloAstin, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, fuel);
+    return xavA64SaWl(reverse(qb), null, inq, cfgm, callers, sums, cloGen, cloStin, cloAstin, cloCs, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, fuel);
   } else {
     const nm = head(qf);
     const qf1 = tail(qf);
     const inq1 = mapDel(inq, nm);
     const cfg = al_map_get_or(cfgm, nm, null);
     if (((!pairp(cfg)) || (nth(2n, cfg) <= 0n))) {
-      return xavA64SaWl(qf1, qb, inq1, cfgm, callers, sums, cloGen, cloStin, cloAstin, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, al_wrap((fuel - 1n)));
+      return xavA64SaWl(qf1, qb, inq1, cfgm, callers, sums, cloGen, cloStin, cloAstin, cloCs, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, al_wrap((fuel - 1n)));
     } else {
       const old = al_map_get_or(sums, nm, null);
       const fnFl = (((al_at(wmeta, 1n)).has(nm) ? 1n : 0n) | ((al_at(wmeta, 2n)).has(nm) ? 2n : 0n));
-      const raw = xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, xavA64SaFnRetM(nm, mvSets, rmvM), al_bool(fpfns.has(nm)), al_at(wmeta, 0n), fnFl);
+      const raw = xavA64SaEvalFn(cfg, sums, cloGen, cloStin, cloAstin, cloCs, xavA64SaFnRetM(nm, mvSets, rmvM), al_bool(fpfns.has(nm)), al_at(wmeta, 0n), fnFl);
       const nv = ((old === null) ? raw : xavA64SaSumOr(old, raw));
       if ((((old === null) && al_truthy(xavA64SaSumZeroP(nv))) ||
         ((!(old === null)) && al_truthy(xavA64SaSumEqP(nv, old))))) {
-        return xavA64SaWl(qf1, qb, inq1, cfgm, callers, sums, cloGen, cloStin, cloAstin, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, al_wrap((fuel - 1n)));
+        return xavA64SaWl(qf1, qb, inq1, cfgm, callers, sums, cloGen, cloStin, cloAstin, cloCs, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, al_wrap((fuel - 1n)));
       } else {
         const hasAt = al_bool((al_len(ataken) > 0n));
-        const cg1 = (((!al_truthy(hasAt)) || ataken.has(nm)) ? (cloGen | al_at(nv, 0n)) : cloGen);
-        const stM = (al_at(nv, 5n) & 1023n);
+        const cg1 = (
+          ((!al_truthy(hasAt)) || ataken.has(nm))
+            ? (cloGen | (al_at(nv, 0n) | xavA64SaOcAtakenGen(nv)))
+            : cloGen
+        );
+        const stM = ((al_at(nv, 5n) & 1023n) | xavA64SaOcAtakenStin(nv));
         const cs1 = (ataken.has(nm) ? (cloStin | stM) : cloStin);
         const ca1 = (
           (ataken.has(nm) && (!(stM === 0n)))
@@ -3151,6 +3121,7 @@ function xavA64SaWl(qf, qb, inq, cfgm, callers, sums, cloGen, cloStin, cloAstin,
             })()
             : cloAstin
         );
+        const ccs1 = (((!al_truthy(hasAt)) || ataken.has(nm)) ? (cloCs | al_at(nv, 9n)) : cloCs);
         const csWl = (
           (al_at(wmeta, 3n)).has(nm)
             ? cons(nm, al_map_get_or(callers, nm, null))
@@ -3158,11 +3129,15 @@ function xavA64SaWl(qf, qb, inq, cfgm, callers, sums, cloGen, cloStin, cloAstin,
         );
         const [qb1, inq2] = xavA64SaWlEnq(csWl, al_at(wmeta, 4n), qb, inq1);
         const [qb2, inq3] = (
-  (((!(cg1 === cloGen)) || (!(cs1 === cloStin)) || (!(al_eq(ca1, cloAstin)))) && pairp(icallLs))
+  (((!(cg1 === cloGen)) ||
+      (!(cs1 === cloStin)) ||
+      (!(al_eq(ca1, cloAstin))) ||
+      (!(ccs1 === cloCs))) &&
+    pairp(icallLs))
     ? xavA64SaWlEnq(icallLs, al_at(wmeta, 4n), qb1, inq2)
     : [qb1, inq2]
 );
-        return xavA64SaWl(qf1, qb2, inq3, cfgm, callers, mapPut(sums, nm, nv), cg1, cs1, ca1, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, al_wrap((fuel - 1n)));
+        return xavA64SaWl(qf1, qb2, inq3, cfgm, callers, mapPut(sums, nm, nv), cg1, cs1, ca1, ccs1, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, al_wrap((fuel - 1n)));
       }
     }
   }
@@ -3199,7 +3174,7 @@ function xavA64BuildSaRet(cfgs, cfgm, mvSets, rmvM, mirFns, lmod) {
   const selfrec = al_at(sets3, 1n);
   const wrSet = al_at(sets3, 2n);
   if (((adrFns === null) && (!al_truthy(extClo)))) {
-    return [new Map(), 0n, icalls, fpfns0, 0n, new Map(), t5p, roSet, null, new Map()];
+    return [new Map(), 0n, icalls, fpfns0, 0n, new Map(), t5p, roSet, null, new Map(), 0n];
   } else {
     const [order0, callers] = xavA64CgOrderCallers(cfgs, cfgm);
     const xlens = xavA64BuildXstrLens(mirFns, lmod, roSet);
@@ -3225,7 +3200,8 @@ function xavA64BuildSaRet(cfgs, cfgm, mvSets, rmvM, mirFns, lmod) {
     const cg0 = (al_truthy(extClo) ? al_at(xavA64SaTopSum(255n), 0n) : 0n);
     const cs0 = (al_truthy(extClo) ? 1023n : 0n);
     const ca0 = (al_truthy(extClo) ? mapPut(new Map(), -1n, 1023n) : new Map());
-    const [sums, cloGen, cloStin, cloAstin] = xavA64SaWl(order, null, inq0, cfgm, callers, new Map(), cg0, cs0, ca0, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, al_wrap((256n + al_wrap((32n * xavListLen(order))))));
+    const ccs0 = (al_truthy(extClo) ? 126100789566636031n : 0n);
+    const [sums, cloGen, cloStin, cloAstin, cloCs] = xavA64SaWl(order, null, inq0, cfgm, callers, new Map(), cg0, cs0, ca0, ccs0, mvSets, rmvM, icallLs, fpfns, ataken, order, wmeta, al_wrap((256n + al_wrap((32n * xavListLen(order))))));
     const hasTco = (
       (!((cloGen & 1099511627776n) === 0n))
         ? true
@@ -3233,14 +3209,14 @@ function xavA64BuildSaRet(cfgs, cfgm, mvSets, rmvM, mirFns, lmod) {
           return (al_truthy(b) ? b : al_bool((!((al_at(v, 0n) & 1099511627776n) === 0n))));
         }), null, sums)
     );
-    return [sums, cloGen, icalls, fpfns, cloStin, cloAstin, t5p, roSet, hasTco, xlens];
+    return [sums, cloGen, icalls, fpfns, cloStin, cloAstin, t5p, roSet, hasTco, xlens, cloCs];
   }
 }
 
 /**
  * Packed 41-bit static-label taint returned by call `ins` (`bl` or `blr`) from state `st` and `ctx` in O(1): applies
  * the precomputed module summary (`sums`/`clo-gen`) and runtime field-reader pass-through (`xav-a64-rt-sa-pass-mask`)
- * to caller's tainted GPR, FP, and TC extra-argument inputs with zero per-call callee re-walks.
+ * to caller's tainted GPR (`x0..x7`, `x19..x27`), FP (`d0..d31`), and TC extra-argument inputs.
  */
 /** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {readonly unknown[]} ctx @returns {bigint} */
 function xavA64CallSaPack(ins, st, ctx) {
@@ -3248,14 +3224,15 @@ function xavA64CallSaPack(ins, st, ctx) {
   const saInfo = al_at(ctx, 9n);
   const sums = al_at(saInfo, 0n);
   const cloGen = al_at(saInfo, 1n);
+  const cloCs = ((al_len(saInfo) >= 11n) ? al_at(saInfo, 10n) : 0n);
   if (al_eq(op, sym("blr"))) {
-    return cloGen;
+    return xavA64SaCsPackWord(cloCs, st, cloGen);
   } else {
     const tgt = xavI1(ins);
     if ((!stringp(tgt))) {
-      return cloGen;
+      return xavA64SaCsPackWord(cloCs, st, cloGen);
     } else if ((al_equal(tgt, "rt_call_clo") || al_equal(tgt, "rt_b_funcall") || al_equal(tgt, "rt_b_apply"))) {
-      return cloGen;
+      return xavA64SaCsPackWord(cloCs, st, cloGen);
     } else if (al_truthy(xavStrStartsWithP(tgt, "rt_"))) {
       const pm = xavA64RtSaPassMask(tgt);
       const saAll = ((al_at(st, 25n) & 1073741823n) | (al_at(st, 25n) >> 30n));
@@ -3266,7 +3243,8 @@ function xavA64CallSaPack(ins, st, ctx) {
       }
     } else {
       const sv = al_map_get_or(sums, tgt, null);
-      const fsaCs = (al_at(st, 28n) & 4294902015n);
+      const fsaAll = al_at(st, 28n);
+      const fsaCs = (fsaAll & 4294902015n);
       const fpKeep = (((!(fsaCs === 0n)) && (!((al_at(saInfo, 3n)).has(tgt)))) ? al_wrap((fsaCs << 8n)) : 0n);
       if ((sv === null)) {
         return fpKeep;
@@ -3275,7 +3253,7 @@ function xavA64CallSaPack(ins, st, ctx) {
         const t5Trap = al_bool((al_map_get_or(al_at(saInfo, 6n), tgt, 0n) === 2n));
         const saHi = (al_truthy(t5Trap) ? ((saRaw >> 30n) & 1073741822n) : (saRaw >> 30n));
         const sa8 = (((saRaw & 1073741823n) | saHi) & 255n);
-        const fin = ((fsaCs === 0n) ? 0n : 256n);
+        const fin = ((fsaAll === 0n) ? 0n : 256n);
         const trSv = (
           (al_len(sv) >= 8n)
             ? (() => {
@@ -3299,7 +3277,18 @@ function xavA64CallSaPack(ins, st, ctx) {
             : 0n
         );
         const x1Hi = (((!(x1GenOnly === 0n)) && ((al_at(sv, 0n) & 4398046511104n) === 0n)) ? 4398046511104n : 0n);
-        return (x0Hi | (x1Hi | (x1GenOnly | (fpKeep | (xavA64SaEvalSum(sv, in10) & 1152914907537080319n)))));
+        return xavA64SaCsPack(
+          sv,
+          st,
+          xavA64SaOcPack(
+            sv,
+            st,
+            sa8,
+            fsaAll,
+            tcin,
+            (x0Hi | (x1Hi | (x1GenOnly | (fpKeep | (xavA64SaEvalSum(sv, in10) & 1152914907537080319n)))))
+          )
+        );
       }
     }
   }

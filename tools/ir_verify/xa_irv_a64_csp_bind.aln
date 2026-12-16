@@ -2046,7 +2046,7 @@
                     (if (and (fx= fp0 0) (fx= fp1 0) (fx= fph 0))
                       (let ((gn18 (if (fx= (fxand tco 1024) 0) gn8 (fxor gn8 1099511627776)))
                             (meta1 (if (fx= (fxand tco 1023) 0) meta0 (fxor meta0 (fxshl (fxand tco 1023) 10)))))
-                        (vec gn18 g08 g18 f00 f10 meta1 ek1 tcr0))
+                        (vec gn18 g08 g18 f00 f10 meta1 ek1 tcr0 (at acc 8) (at acc 9)))
                       (bind (gn9 f01 f11) (xav-a64-sa-acc-fp 0 (fxand fp0 4095) gn8 f00 f10)
                         (bind (gn10 f02 f12) (xav-a64-sa-acc-fp 1 (fxand (fxshr fp0 12) 4095) gn9 f01 f11)
                           (bind (gn11 f03 f13) (xav-a64-sa-acc-fp 2 (fxand (fxshr fp0 24) 4095) gn10 f02 f12)
@@ -2056,7 +2056,7 @@
                                   (bind (gn15 f07 f17) (xav-a64-sa-acc-fp 6 (fxand (fxshr fp1 12) 4095) gn14 f06 f16)
                                     (bind (gn16 f08 f18) (xav-a64-sa-acc-fp 7 (fxand (fxshr fp1 24) 4095) gn15 f07 f17)
                                       (let* ((fg (fxand fph 65535))
-                                             (fi (fxshr fph 16))
+                                             (fi (fxand (fxshr fph 16) 65535))
                                              (up (fxand (fxshr fp1 36) 4095))
                                              (gn17 (if (and (not (fx= fg 0)) (not (fx= (fxand up 1024) 0)))
                                                      (fxor gn16 (fxshl fg 24)) gn16))
@@ -2066,12 +2066,13 @@
                                              (meta1 (fxor meta0
                                                       (fxor (fxshl (fxand tco 1023) 10)
                                                         (fxor (fxshl fhi-pt 20) (fxshl fhi-m 30))))))
-                                        (vec gn18 g08 g18 f08 f18 meta1 ek1 tcr0)))))))))))))))))))))
+                                        (vec gn18 g08 g18 f08 f18 meta1 ek1 tcr0 (at acc 8) (at acc 9))))))))))))))))))))))
 
 ;; Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
-;; `clo-gen`/`clo-stin`).
-(def xav-a64-sa-resolve-tgt (tgt (sums map) (clo-gen i64) (clo-stin i64) (clo-astin xai-int-int-map) imap (idx i64))
-  -> (values bool any i64)
+;; `clo-gen`/`clo-stin`/`clo-cs`).
+(def xav-a64-sa-resolve-tgt (tgt (sums map) (clo-gen i64) (clo-stin i64) (clo-astin xai-int-int-map)
+                             (clo-cs i64) imap (idx i64))
+  -> (values bool (? vec) i64)
   (let* ((ar (cond
                ((and (vecp imap) (equal tgt "rt_call_clo"))
                 (let ((k (xav-a64-sa-find-movz imap (fx- idx 1) (if (fx> (fx- idx 8) 0) (fx- idx 8) 0) 1)))
@@ -2083,7 +2084,7 @@
                 (xav-a64-sa-ind-call-arity imap (fx- idx 1) (if (fx> (fx- idx 16) 0) (fx- idx 16) 0)))
                (t -1)))
          (cs (xav-a64-sa-cstin-for clo-stin clo-astin ar))
-         (ind-sv (vec clo-gen 0 0 0 0 cs -281474976710657 (if (fx= (fxand cs 512) 0) 0 8589934591))))
+         (ind-sv (vec clo-gen 0 0 0 0 cs -281474976710657 (if (fx= (fxand cs 512) 0) 0 8589934591) 561850441793536 clo-cs)))
     (cond
       ((not (stringp tgt)) (values nil ind-sv 0))
       ((or (equal tgt "rt_call_clo") (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply"))
@@ -2593,39 +2594,16 @@
                  (t spm1a))))
     (values so1 spm1 tcm1)))
 
-;; Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
-(def xav-a64-sa-ldp-tcm ((op sym) (r1 i64) (r2 i64) (b i64) (off i64) sp-off (tcm0 i64)) -> i64
-  (let* ((t1 (xav-a64-tcm-set-nt5 (xav-a64-tcm-set-nt5 tcm0 r1 nil) r2 nil)))
-    (if (and (eq op 'ldp-off) (equal b 29) (not (null sp-off)) (has sp-off 380))
-      (cond
-        ((fx= (get sp-off 380) off) (xav-a64-tcm-set-nt5 t1 r1 t))
-        ((fx= (get sp-off 380) (fx+ off 8)) (xav-a64-tcm-set-nt5 t1 r2 t))
-        (t t1))
-      t1)))
-
-;; Scan backward from `j` down to `s` (stopping at any label, call, or write to `x1`) to find a spill `(stur-x 1 29 off)`
-;; matching `off < 0` so a `:ok`/`:err` MV-discriminant clearing `x1` also clears its spilled frame copy.
-(def xav-a64-sa-find-x1-spill ((imap vec) (s i64) (j i64)) -> i64
-  (if (fx< j s)
-    0
-    (let* ((ins (at imap j)) (op (car ins)))
-      (cond
-        ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (xav-i1 ins) 1) (equal (xav-i2 ins) 29)
-              (fixnump (xav-i3 ins)) (fx< (xav-i3 ins) 0))
-         (xav-i3 ins))
-        ((or (eq op 'lbl) (eq op 'bl) (eq op 'blr) (eq op 'b) (eq op 'br) (eq op 'ret)) 0)
-        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) 2) 0)) 0)
-        (t (xav-a64-sa-find-x1-spill imap s (fx- j 1)))))))
-
 ;; Apply callee summary `sv` (returns, FP, TC-out, store sinks) to caller's provenance state, or runtime field-reader mask
 ;; `rt-pm`; when `staged-p` holds (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`), GPR args come from `sp-staged`.
 (def xav-a64-sa-call-effect (sv (rt-pm i64) (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64) tc (staged-p bool) (sp-staged i64) (tc-probe i64))
   -> (values i64 i64 i64 i64 i64 any i64 i64)
-  (let ((d815 (fxand fp1 1152640029630136320)))
+  (let ((d815 (fxand fp1 1152640029630136320))
+        (fph815 (fxand fph 281470681743360)))
     (cond
       ((not (fx= rt-pm 0))
-       (values (xav-a64-sa-apply-dep rt-pm p0 p1 0 0) 0 0 d815 0 tc 0 0))
-      ((null sv) (values 0 0 0 d815 0 tc 0 0))
+       (values (xav-a64-sa-apply-dep rt-pm p0 p1 0 0) 0 0 d815 fph815 tc 0 0))
+      ((null sv) (values 0 0 0 d815 fph815 tc 0 0))
       (t
        (let* ((afp (xav-a64-fp-caller-union fp0 fp1 fph))
               (tr-raw (if (fx>= (vec-len sv) 8) (at sv 7) 8589934591))
@@ -2658,7 +2636,7 @@
                     (fhi-m (fxand (fxshr meta 30) 65535))
                     (fhi-p (xav-a64-sa-apply-dep (fxand (fxshr meta 20) 1023) p0 p1 afp atc))
                     (fhi-v (fxor (if (fx= fhi-g 0) 0 1024) fhi-p))
-                    (nfph (fxor fhi-g (if (fx= fhi-p 0) 0 fhi-m)))
+                    (nfph (fxor fph815 (fxor fhi-g (if (fx= fhi-p 0) 0 fhi-m))))
                     (nfp1 (fxor d5 (fxor (fxshl d6 12) (fxor (fxshl d7 24) (fxor (fxshl fhi-v 36) d815)))))
                     (tcv (fxor (if (fx= (fxand gen 1099511627776) 0) 0 1024)
                            (xav-a64-sa-apply-dep (fxand (fxshr meta 10) 1023) p0 p1 afp atc)))
@@ -2706,11 +2684,15 @@
                  (map-fold (lambda ((m map) (k i64) (v i64)) -> map
                              (if (and (fx>= k 100) (fx< k 119) (fx= v r)) (del m k) m))
                    s3 s3)
-                 s3)))
-      (if (fx= (map-len s4) 0) nil s4))))
+                 s3))
+           (s5 (if (has s4 395)
+                 (let ((sh (fxand (get s4 395) (fxxor (xav-bit r) 8589934591))))
+                   (if (fx= sh 0) (del s4 395) (put s4 395 sh)))
+                 s4)))
+      (if (fx= (map-len s5) 0) nil s5))))
 
-;; Drop `sp-off` alias keys (`100..200`) and spilled-marker keys (`3000..3999`, encoding `4000+off`) whose `x29` word
-;; overlaps `[lo, hi)` (or every such key when `drop-all` is set for an unknown-offset frame alias).
+;; Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
+;; and fully overwritten shifted-slot keys (`7000..7999`, never cleared on `drop-all` or partial overlap).
 (def xav-a64-spoff-inval-slot (so (lo i64) (hi i64) (drop-all bool))
   (if (null so)
     nil
@@ -2721,6 +2703,9 @@
                              (del m k))
                             ((and (fx>= k 6000) (fx< k 7000)
                                   (or drop-all (and (fx< (fx- k 7000) hi) (fx> (fx- k 6992) lo))))
+                             (del m k))
+                            ((and (not drop-all) (fx>= k 7000) (fx< k 8000)
+                                  (fx<= lo (fx- k 8000)) (fx>= hi (fx- k 7992)))
                              (del m k))
                             ((and (fx>= k 100) (fx< k 210) (fx< v 0)
                                   (or drop-all (and (fx< v hi) (fx> (fx+ v 8) lo))))
@@ -2736,49 +2721,34 @@
     (let ((r (xav-a64-first-bit wm 0)))
       (xav-a64-spoff-del-mask (xav-a64-spoff-del so r) (fxand wm (fx- wm 1))))))
 
-;; Join two `sp-off` maps: exact agreement on offsets/markers and `max` on `500..529` unsigned upper bounds.
+;; Join two `sp-off` maps: exact agreement on offsets/markers, `max` on `500..529`/`6000..6999` bounds,
+;; bit-OR on `395`, and union on `7000..7999` shifted frame slots.
 (def xav-a64-spoff-join (a b)
-  (cond
-    ((eq a b) a)
-    ((or (null a) (null b)) nil)
-    (t (let ((m (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
-                            (if (not (has b k))
-                              acc
-                              (let ((vb (get b k)))
-                                (cond
-                                  ((fx= vb v) (put acc k v))
-                                  ((and (fx>= k 500) (fx< k 530) (fx< v 2147483648) (fx< vb 2147483648))
-                                   (put acc k (if (fx> v vb) v vb)))
-                                  ((and (fx>= k 6000) (fx< k 7000) (fx< v 2147483648) (fx< vb 2147483648))
-                                   (put acc k (if (fx> v vb) v vb)))
-                                  (t acc)))))
-                  (map) a)))
-         (if (fx= (map-len m) 0) nil m)))))
-
-;; Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
-;; probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
-(def xav-a64-sa-tsink-mask ((tr i64)) -> i64
-  (let ((lo (if (not (fx= (fxand tr 2199023255552) 0)) (fxand (fxshr tr 33) 255) (fxand tr 255)))
-        (hi (if (not (fx= (fxand tr 1125899906842624) 0)) (fxshl (fxand (fxshr tr 42) 255) 8) (fxand tr 65280)))
-        (hn (fxshl (fxand (fxshr tr 51) 255) 51)))
-    (fxor lo (fxor hi (fxor hn (fxand tr 8589869056))))))
-
-;; Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
-;; the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
-(def xav-a64-sa-generic-spoff ((op sym) (ins list) sp-off (tcm i64)
-                               (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64))
-  (if (and (eq op 'stp-off) (equal (xav-i3 ins) 29) (fixnump (xav-i4 ins)) (fx< (xav-i4 ins) 0))
-    (let* ((o1 (fx* 8 (xav-i4 ins))) (o2 (fx+ o1 8)) (r1 (xav-i1 ins)) (r2 (xav-i2 ins))
-           (k2 (and (fixnump r2) (xav-a64-tcm-nt5-p tcm r2)
-                    (not (fx= (fxand (xav-a64-p-get r2 p0 p1 p2 p3 p4 p5) 1024) 0))))
-           (k1 (and (fixnump r1) (xav-a64-tcm-nt5-p tcm r1)
-                    (not (fx= (fxand (xav-a64-p-get r1 p0 p1 p2 p3 p4 p5) 1024) 0)))))
-      (cond
-        (k2 (put (if (null sp-off) (map) sp-off) 380 o2))
-        (k1 (put (if (null sp-off) (map) sp-off) 380 o1))
-        ((and (not (null sp-off)) (has sp-off 380) (or (fx= (get sp-off 380) o1) (fx= (get sp-off 380) o2))) (del sp-off 380))
-        (t sp-off)))
-    sp-off))
+  (if (eq a b)
+    a
+    (let* ((sh (fxor (if (null a) 0 (get-or a 395 0)) (if (null b) 0 (get-or b 395 0))))
+           (m0 (if (or (null a) (null b))
+                 (map)
+                 (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
+                             (if (or (fx= k 395) (and (fx>= k 7000) (fx< k 8000)) (not (has b k)))
+                               acc
+                               (let ((vb (get b k)))
+                                 (cond
+                                   ((fx= vb v) (put acc k v))
+                                   ((and (fx>= k 500) (fx< k 530) (fx< v 2147483648) (fx< vb 2147483648))
+                                    (put acc k (if (fx> v vb) v vb)))
+                                   ((and (fx>= k 6000) (fx< k 7000) (fx< v 2147483648) (fx< vb 2147483648))
+                                    (put acc k (if (fx> v vb) v vb)))
+                                   (t acc)))))
+                   (map) a)))
+           (m1 (if (or (null a) (fx= (fxand sh 4294967296) 0)) m0
+                 (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
+                             (if (and (fx>= k 7000) (fx< k 8000)) (put acc k v) acc)) m0 a)))
+           (m2 (if (or (null b) (fx= (fxand sh 4294967296) 0)) m1
+                 (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
+                             (if (and (fx>= k 7000) (fx< k 8000)) (put acc k v) acc)) m1 b)))
+           (m (if (fx= sh 0) m2 (put m2 395 sh))))
+      (if (fx= (map-len m) 0) nil m))))
 
 ;; Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
 ;; (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.

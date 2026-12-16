@@ -11077,7 +11077,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       ),
       "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"
     )
-  ), al_append(xav_a64_neg_r536_cases(ltm_sink), xav_a64_neg_r672_sip_cases()));
+  ), al_append(xav_a64_neg_r536_cases(ltm_sink), al_append(xav_a64_neg_r672_sip_cases(), al_append(xav_a64_neg_sa_oc_cases(), al_append(xav_a64_neg_sa_oc_bcs_cases(), al_append(xav_a64_neg_sa_oc_xzr_cs_cases(), xav_a64_neg_sa_oc_mut_cases()))))));
 }
 
 /// Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
@@ -13223,7 +13223,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
   ), xav_a64_bce_neg_cases());
 }
 
-/// Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE & `7000+off`.
+/// Positive AArch64 fixtures: add-i bound tightening, `movk hw=1` controls, `-O2` `.Ltm` MV epilogue, BCE, `7000+off`, and `sa-oc`.
 [[nodiscard]] std::vector<AlVal> xav_a64_r191h_pos_cases() {
   return al_append(al_list(
     al_list(
@@ -13950,6 +13950,6 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
         )
       )
     )
-  ), xav_a64_bce_pos_cases());
+  ), al_append(xav_a64_bce_pos_cases(), xav_a64_pos_sa_oc_cases()));
 }
 

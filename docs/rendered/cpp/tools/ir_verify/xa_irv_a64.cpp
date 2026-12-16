@@ -1912,12 +1912,18 @@ inline std::string al_read_file(const std::string&) { return {}; }
         );
       }
     }();
-    const auto consts = xav_a64_merge_disc_consts(
-      consts0,
+    const auto consts = xav_a64_merge_oc_consts(
+      xav_a64_merge_disc_consts(
+        consts0,
+        al_at_c<13>(a),
+        al_at_c<13>(b),
+        al_at_c<23>(a),
+        al_at_c<23>(b),
+        al_at_c<25>(a),
+        al_at_c<25>(b)
+      ),
       al_at_c<13>(a),
       al_at_c<13>(b),
-      al_at_c<23>(a),
-      al_at_c<23>(b),
       al_at_c<25>(a),
       al_at_c<25>(b)
     );
@@ -2712,18 +2718,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_is_str(xav_i2(ins)) &&
     al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xba_dfk_"))) {
     return al_put(c0, xav_i1(ins), int64_t{-281474976710667LL});
-  } else if (ro_p &&
-    al_eq(op, al_sym("adr-lbl-add")) &&
+  } else if (al_eq(op, al_sym("adr-lbl-add")) &&
     (xav_i1(ins) < int64_t{31}) &&
     al_equal(xav_i3(ins), int64_t{2}) &&
     al_is_str(xav_i2(ins)) &&
     al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xstr_"))) {
     const auto bl = al_map_get_or(xlens, xav_i2(ins), int64_t{-1});
-    if ((bl > int64_t{0}) && (bl <= int64_t{16777215})) {
-      return al_put(c0, xav_i1(ins), al_fx_sub(int64_t{-281474976720000LL}, bl));
-    } else {
-      return xav_a64_del_mask_loop(c0, wmask, int64_t{0});
-    }
+    return al_put(c0, xav_i1(ins), al_if(((bl >= int64_t{0}) && (bl <= int64_t{16777215})), [&]() { return al_fx_sub(int64_t{-281474976720000LL}, bl); }, [&]() { return int64_t{-281474976710668LL}; }));
   } else if ((al_eq(op, al_sym("add-i")) || al_eq(op, al_sym("add-i12"))) &&
     (xav_i1(ins) < int64_t{31}) &&
     (xav_i2(ins) < int64_t{31}) &&

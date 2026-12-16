@@ -4779,15 +4779,27 @@ function xavA64XstrPayRem(c) {
   }
 }
 
-/** True when `v` is a spillable closure, `xba_dfk_*`, or bounded `xstr_*` marker for `4000+off` frame slots. */
+/** True when `v` is a spillable closure, `xba_dfk_*`, or bounded/unshifted `xstr_*` marker for `4000+off` frame slots. */
 /** @param {bigint} v @returns {boolean} */
 function xavA64RoMarkP(v) {
   return (
     (v === -281474976710667n)
       ? true
-      : al_or(
-        xavA64ScloMarkP(v),
-        () => (al_bool((xavA64XstrBaseLen(v) > 0n)) || al_bool((xavA64XstrPayRem(v) > 0n)))
+      : (
+        (v === -281474976710668n)
+          ? true
+          : (
+            (v === -281474976710669n)
+              ? true
+              : (
+                (v === -281474976720000n)
+                  ? true
+                  : al_or(
+                    xavA64ScloMarkP(v),
+                    () => (al_bool((xavA64XstrBaseLen(v) > 0n)) || al_bool((xavA64XstrPayRem(v) > 0n)))
+                  )
+              )
+          )
       )
   );
 }
@@ -5972,7 +5984,7 @@ function xavA64SaSumUsed8(sv) {
   return (u3 | ((f1 & 255n) | (((f1 >> 10n) & 255n) | (((f1 >> 20n) & 255n) | ((f1 >> 30n) & 255n)))));
 }
 
-/** Exact equality of two 8-element function summaries. */
+/** Exact equality of two 10-element function summaries. */
 /** @param {readonly unknown[]} a @param {readonly unknown[]} b @returns {boolean} */
 function xavA64SaSumEqP(a, b) {
   return (
@@ -5987,7 +5999,13 @@ function xavA64SaSumEqP(a, b) {
             al_bool((al_at(a, 4n) === al_at(b, 4n))) &&
             (
               al_bool((al_at(a, 5n) === al_at(b, 5n))) &&
-              (al_bool((al_at(a, 6n) === al_at(b, 6n))) && al_bool((al_at(a, 7n) === al_at(b, 7n))))
+              (
+                al_bool((al_at(a, 6n) === al_at(b, 6n))) &&
+                (
+                  al_bool((al_at(a, 7n) === al_at(b, 7n))) &&
+                  (al_bool((al_at(a, 8n) === al_at(b, 8n))) && al_bool((al_at(a, 9n) === al_at(b, 9n))))
+                )
+              )
             )
           )
         )
@@ -5996,7 +6014,7 @@ function xavA64SaSumEqP(a, b) {
   );
 }
 
-/** True when an 8-element function summary is completely empty (all provenance & TC-read words zero). */
+/** True when a 10-element function summary is completely empty (all provenance, TC-read, oc & cs words zero). */
 /** @param {readonly unknown[]} s @returns {boolean} */
 function xavA64SaSumZeroP(s) {
   return (
@@ -6009,7 +6027,13 @@ function xavA64SaSumZeroP(s) {
           al_bool((al_at(s, 3n) === 0n)) &&
           (
             al_bool((al_at(s, 4n) === 0n)) &&
-            (al_bool((al_at(s, 5n) === 0n)) && al_bool((al_at(s, 7n) === 0n)))
+            (
+              al_bool((al_at(s, 5n) === 0n)) &&
+              (
+                al_bool((al_at(s, 7n) === 0n)) &&
+                (al_bool((al_at(s, 8n) === 0n)) && al_bool((al_at(s, 9n) === 0n)))
+              )
+            )
           )
         )
       )

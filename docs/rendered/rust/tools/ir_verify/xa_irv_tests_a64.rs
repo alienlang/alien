@@ -1,4 +1,19 @@
-// [Alien pure view (rust) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 38 fns, 0 structs | 0 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Build a 5-element AArch64 MIR dump fixture (no jump-table metadata).
 // local
@@ -4162,6 +4177,1487 @@ pub fn xav_a64_neg_r1074_cases() -> Vec<Val> {
                 ]
             ],
             "forbidden static code/data label address passed in x0 to xfn_r1074sn (stores through parameter)"
+        ]
+    ]
+}
+
+/// Find index of the first `bl` instruction in `insts` (or `0` if absent).
+// local
+fn xav_a64_find_bl_idx(insts: Vec<Val>, i: i64) -> i64 {
+    if (!pairp(insts)) {
+        0
+    } else if (pairp(head(insts)) && al_eq(head(head(insts)), sym("bl"))) {
+        i
+    } else {
+        xav_a64_find_bl_idx(tail(insts), al_wrap((i + 1)))
+    }
+}
+
+/// Build a 2- or 3-function `-v2` AIR-backed AArch64 dump for `sa` object-cleansing & `bcs` CFG soundness pins
+/// with caller counted GC slot count `c-ngc`.
+pub fn xav_a64_v2_sa_oc_dump_ngc(sval: String, c_ngc: i64, c_insts: Vec<Val>, c_bl: i64, g_insts: Vec<Val>, w_insts: Vec<Val>) -> Vec<Val> {
+    let cn = xav_list_len(c_insts);
+    let gn = xav_list_len(g_insts);
+    let has_w = pairp(w_insts);
+    let wn = (if al_truthy(&(has_w)) { xav_list_len(w_insts) } else { 0 });
+    let g_bl = (if al_truthy(&(has_w)) { xav_a64_find_bl_idx(g_insts, 0) } else { 0 });
+    let afns = append(
+        vec![
+            vec![sym("data"), sym("str_0"), sym("string")],
+            vec![
+                sym("func"),
+                sym("xfn_oc_c"),
+                vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                vec![
+                    sym("block"),
+                    sym("b0"),
+                    vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                    vec![sym("="), vec![sym("v0"), sym("val")], vec![sym("h.const"), vec![sym("data"), sym("str_0")]]],
+                    vec![
+                        sym("="),
+                        vec![sym("v1"), sym("val")],
+                        vec![sym("call"), vec![sym("sym"), sym("xfn_oc_g")], sym("v0"), sym("b")]
+                    ],
+                    vec![sym("ret"), sym("v1")]
+                ]
+            ],
+            vec![
+                sym("func"),
+                sym("xfn_oc_g"),
+                vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                sym("->"),
+                vec![sym("val")],
+                vec![sym("attrs")],
+                if al_truthy(&(has_w)) {
+                    vec![
+                        sym("block"),
+                        sym("b0"),
+                        vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                        vec![
+                            sym("="),
+                            vec![sym("v1"), sym("val")],
+                            vec![sym("call"), vec![sym("sym"), sym("xfn_oc_w")], sym("a"), sym("b")]
+                        ],
+                        vec![sym("ret"), sym("v1")]
+                    ]
+                } else {
+                    vec![
+                        sym("block"),
+                        sym("b0"),
+                        vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                        vec![sym("ret"), sym("a")]
+                    ]
+                }
+            ]
+        ],
+        if al_truthy(&(has_w)) {
+            vec![
+                vec![
+                    sym("func"),
+                    sym("xfn_oc_w"),
+                    vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                    sym("->"),
+                    vec![sym("val")],
+                    vec![sym("attrs")],
+                    vec![
+                        sym("block"),
+                        sym("b0"),
+                        vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")]],
+                        vec![sym("ret"), sym("a")]
+                    ]
+                ]
+            ]
+        } else {
+            None
+        }
+    );
+    let lmod = cons(
+        sym("air-module"),
+        cons(sym("m"), cons(vec![sym("data"), sym("str_0"), sym("string"), sval], tail(afns)))
+    );
+    let t2 = vec![
+        sym("tier2-v1"),
+        vec![
+            sym("sig"),
+            vec![sym("params"), sym("val"), sym("val")],
+            vec![sym("rets"), sym("val")],
+            sym("legacy")
+        ],
+        vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
+        0,
+        0,
+        vec![sym("entry-copy"), 0, 0],
+        vec![sym("calls")]
+    ];
+    let fe_c = vec![
+        "xfn_oc_c",
+        c_ngc,
+        32,
+        true,
+        c_insts,
+        None,
+        vec![
+            sym("ev"),
+            1,
+            vec![
+                sym("csp-v1"),
+                c_ngc,
+                (if (c_ngc > 0) { 5 } else { -1 }),
+                vec![
+                    sym("imap"),
+                    vec![sym("fn"), sym("xfn_oc_c")],
+                    vec![0, 0, sym("main"), 0, c_bl],
+                    vec![0, 1, sym("main"), c_bl, al_wrap((cn - 1))],
+                    vec![0, 2, sym("main"), al_wrap((cn - 1)), cn]
+                ],
+                vec![sym("def")],
+                vec![sym("use")],
+                vec![sym("calls"), vec![c_bl, vec![sym("air"), 0, 1, sym("main")], 0]]
+            ],
+            t2
+        ]
+    ];
+    let fe_g = vec![
+        "xfn_oc_g",
+        0,
+        32,
+        true,
+        g_insts,
+        None,
+        vec![
+            sym("ev"),
+            1,
+            vec![
+                sym("csp-v1"),
+                0,
+                -1,
+                if al_truthy(&(has_w)) {
+                    vec![
+                        sym("imap"),
+                        vec![sym("fn"), sym("xfn_oc_g")],
+                        vec![0, 0, sym("main"), 0, al_wrap((gn - 1))],
+                        vec![0, 1, sym("main"), al_wrap((gn - 1)), gn]
+                    ]
+                } else {
+                    vec![sym("imap"), vec![sym("fn"), sym("xfn_oc_g")], vec![0, 0, sym("main"), 0, gn]]
+                },
+                vec![sym("def")],
+                vec![sym("use")],
+                if al_truthy(&(has_w)) {
+                    vec![sym("calls"), vec![g_bl, vec![sym("air"), 0, 0, sym("main")], 0]]
+                } else {
+                    vec![sym("calls")]
+                }
+            ],
+            t2
+        ]
+    ];
+    let fe_w = if al_truthy(&(has_w)) {
+        vec![
+            vec![
+                "xfn_oc_w",
+                0,
+                32,
+                true,
+                w_insts,
+                None,
+                vec![
+                    sym("ev"),
+                    1,
+                    vec![
+                        sym("csp-v1"),
+                        0,
+                        -1,
+                        vec![sym("imap"), vec![sym("fn"), sym("xfn_oc_w")], vec![0, 0, sym("main"), 0, wn]],
+                        vec![sym("def")],
+                        vec![sym("use")],
+                        vec![sym("calls")]
+                    ],
+                    t2
+                ]
+            ]
+        ]
+    } else {
+        None
+    };
+    vec![sym("xa-air-a64-mir-dump-v2"), "a64-test", None, lmod, cons(fe_c, cons(fe_g, fe_w))]
+}
+
+/// Build a 2- or 3-function `-v2` AIR-backed AArch64 dump (`c-ngc = 0`) for `sa` object-cleansing & `bcs` pins.
+pub fn xav_a64_v2_sa_oc_dump(sval: String, c_insts: Vec<Val>, c_bl: i64, g_insts: Vec<Val>, w_insts: Vec<Val>) -> Vec<Val> {
+    xav_a64_v2_sa_oc_dump_ngc(sval, 0, c_insts, c_bl, g_insts, w_insts)
+}
+
+/// Negative AArch64 fixtures sealing `XZR` (reg 31) vs `SP` misclassification in `sa-step-alu2` and callee-saved
+/// `x19`/`d8` static-pointer smuggling across `bl` (direct, `off == 6` cleansing, shifted string, and transitive).
+pub fn xav_a64_neg_sa_oc_xzr_cs_cases() -> Vec<Val> {
+    let c_str = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("movz"), 5, 7, 0],
+        vec![sym("str-x"), 5, 0, 0],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let c_x19_clo_st = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 16],
+        vec![sym("movz"), 16, 1, 0],
+        vec![sym("stp-off"), 19, 16, 29, -2],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("adr-lbl-add"), 19, "xclo_oc_g", 4],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("ldur-x"), 19, 29, -16],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let c_x19_clo_rt = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 16],
+        vec![sym("movz"), 16, 1, 0],
+        vec![sym("stp-off"), 19, 16, 29, -2],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("adr-lbl-add"), 19, "xclo_oc_g", 4],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("ldur-x"), 19, 29, -16],
+        vec![sym("movz"), 5, 7, 0],
+        vec![sym("str-x"), 5, 0, 0],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let c_x19_sh_rt = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 16],
+        vec![sym("movz"), 16, 1, 0],
+        vec![sym("stp-off"), 19, 16, 29, -2],
+        vec![sym("adr-lbl-add"), 19, "xstr_0", 2],
+        vec![sym("add-i"), 19, 19, 16],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("ldur-x"), 19, 29, -16],
+        vec![sym("movz"), 5, 7, 0],
+        vec![sym("str-x"), 5, 0, 0],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let c_d8_clo_st = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 16],
+        vec![sym("stur-d"), 8, 29, -16],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("adr-lbl-add"), 2, "xclo_oc_g", 4],
+        vec![sym("fmov-dx"), 8, 2],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("ldur-d"), 8, 29, -16],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let c_d8_clo_rt = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("sub-i"), 31, 31, 16],
+        vec![sym("stur-d"), 8, 29, -16],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("adr-lbl-add"), 2, "xclo_oc_g", 4],
+        vec![sym("fmov-dx"), 8, 2],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("ldur-d"), 8, 29, -16],
+        vec![sym("movz"), 5, 7, 0],
+        vec![sym("str-x"), 5, 0, 0],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    vec![
+        vec![
+            "a64-neg-sa-oc-xzr-orr-shift",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("add-i"), 1, 0, 16],
+                vec![sym("orr-r"), 0, 31, 1],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-xzr-csel-shift",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("add-i"), 1, 0, 16],
+                vec![sym("cmp-i"), 1, 0],
+                vec![sym("csel"), 0, 1, 31, "eq"],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-xzr-orr-clo-off6",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("adr-lbl-add"), 0, "xclo_oc_g", 4],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 5, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("orr-r"), 1, 31, 0],
+                vec![sym("ldur-x"), 2, 1, 6],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 2, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-xzr-orr-load14",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("orr-r"), 1, 31, 0],
+                vec![sym("ldur-x"), 0, 1, 14],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-x19-clo-off6-store",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc("hello", 1, c_x19_clo_st, 8, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 1, 19, 6],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 1, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in x19 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-x19-clo-off6-ret",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc("hello", 1, c_x19_clo_rt, 8, vec![vec![sym("lbl"), "xfn_oc_g"], vec![sym("ldur-x"), 0, 19, 6], vec![sym("ret")]], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-x19-shift-str-off6",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc("hello", 1, c_x19_sh_rt, 8, vec![vec![sym("lbl"), "xfn_oc_g"], vec![sym("ldur-x"), 0, 19, 6], vec![sym("ret")]], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-x19-plain-store",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc("hello", 1, vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("movz"), 16, 1, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("adr-lbl-add"), 19, "xstr_0", 2],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 7, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 19, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in x19 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-x19-transitive-ret",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc("hello", 1, c_x19_sh_rt, 8, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("bl"), "xfn_oc_w"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![vec![sym("lbl"), "xfn_oc_w"], vec![sym("ldur-x"), 0, 19, 6], vec![sym("ret")]]),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-d8-clo-off6-store",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_d8_clo_st, 8, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("fmov-xd"), 1, 8],
+                vec![sym("ldur-x"), 2, 1, 6],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 2, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in fp to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-d8-clo-off6-ret",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_d8_clo_rt, 8, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("fmov-xd"), 1, 8],
+                vec![sym("ldur-x"), 0, 1, 6],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-d8-shift-str-off6",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("stur-d"), 8, 29, -16],
+                vec![sym("adr-lbl-add"), 2, "xstr_0", 2],
+                vec![sym("add-i"), 2, 2, 16],
+                vec![sym("fmov-dx"), 8, 2],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("ldur-d"), 8, 29, -16],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 8, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("fmov-xd"), 1, 8],
+                vec![sym("ldur-x"), 0, 1, 6],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ]
+    ]
+}
+
+/// Negative AArch64 mutant-kill fixtures pinning per-slot shift spills, FP-store spills, TC shift roundtrips,
+/// `bcs` frame-alias and post-`cmp` slot overwrites, `alu1-sp-p` XZR handling, and FP/TC `oc-ret` return lanes.
+pub fn xav_a64_neg_sa_oc_mut_cases() -> Vec<Val> {
+    let c_str = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("movz"), 5, 7, 0],
+        vec![sym("str-x"), 5, 0, 0],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let c_str_wr = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    vec![
+        vec![
+            "a64-neg-sa-oc-shift-spill-reload",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("cbz"), 1, ".Lm"],
+                vec![sym("add-i"), 2, 0, 16],
+                vec![sym("stur-x"), 2, 29, -16],
+                vec![sym("b"), ".Lm2"],
+                vec![sym("lbl"), ".Lm"],
+                vec![sym("stur-x"), 0, 29, -16],
+                vec![sym("lbl"), ".Lm2"],
+                vec![sym("ldur-x"), 1, 29, -16],
+                vec![sym("ldur-x"), 0, 1, 6],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-fp-stur-d-shift",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str_wr, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("add-i"), 1, 0, 16],
+                vec![sym("fmov-dx"), 3, 1],
+                vec![sym("stur-d"), 3, 29, -16],
+                vec![sym("ldur-x"), 4, 29, -16],
+                vec![sym("ldur-x"), 2, 4, 6],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 2, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-fp-stp-d-off-shift",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str_wr, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 64],
+                vec![sym("add-i"), 1, 0, 16],
+                vec![sym("fmov-dx"), 3, 1],
+                vec![sym("movz"), 1, 0, 0],
+                vec![sym("stp-d-off"), 6, 3, 29, -4],
+                vec![sym("ldur-x"), 4, 29, -24],
+                vec![sym("ldur-x"), 2, 4, 6],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 2, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-fp-str-d-tc-shift",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("add-i"), 1, 0, 16],
+                vec![sym("fmov-dx"), 3, 1],
+                vec![sym("movz"), 1, 0, 0],
+                vec![sym("str-d"), 3, 28, 512],
+                vec![sym("ldr-x"), 4, 28, 512],
+                vec![sym("ldur-x"), 0, 4, 6],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-fp-stp-q-off-shift",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 64],
+                vec![sym("add-i"), 1, 0, 16],
+                vec![sym("fmov-dx"), 3, 1],
+                vec![sym("movz"), 1, 0, 0],
+                vec![sym("stp-q-off"), 6, 3, 29, -3],
+                vec![sym("ldur-x"), 4, 29, -32],
+                vec![sym("ldur-x"), 0, 4, 6],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-alu1-xzr-orr-bm",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str_wr, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("orr-bm"), 2, 31, 0, 0],
+                vec![sym("add-r"), 1, 0, 2],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 1, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-shift-tc-roundtrip",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("bl"), "xfn_oc_w"],
+                vec![sym("ldr-x"), 1, 28, 232],
+                vec![sym("ldur-x"), 0, 1, 6],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![
+                vec![sym("lbl"), "xfn_oc_w"],
+                vec![sym("add-i"), 1, 0, 16],
+                vec![sym("str-x"), 1, 28, 232],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-frame-alias-clob-len",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("stur-x"), 2, 29, -16],
+                vec![sym("sub-i"), 5, 29, 16],
+                vec![sym("movz"), 6, 65535, 0],
+                vec![sym("str-x"), 6, 5, 0],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("ldur-x"), 2, 29, -16],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rb"), 0, 3, 1, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-rlen-slot-written-after-cmp",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("movz"), 6, 65535, 0],
+                vec![sym("stur-x"), 6, 29, -16],
+                vec![sym("ldur-x"), 2, 29, -16],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldur-x"), 5, 0, 6],
+                vec![sym("stur-x"), 5, 29, -16],
+                vec![sym("ldr-rb"), 0, 3, 1, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-off6-fp-ret",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("adr-lbl-add"), 0, "xclo_oc_g", 4],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("fmov-xd"), 1, 0],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 1, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 5, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 1, 0, 6],
+                vec![sym("fmov-dx"), 0, 1],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x1"
+        ],
+        vec![
+            "a64-neg-sa-oc-off6-tc-ret",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("adr-lbl-add"), 0, "xclo_oc_g", 4],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("ldr-x"), 1, 28, 232],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 1, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 5, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 1, 0, 6],
+                vec![sym("str-x"), 1, 28, 232],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x1"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-rstr-clob-before-base",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("add-i"), 4, 1, 0],
+                vec![sym("ldur-x"), 2, 1, 6],
+                vec![sym("add-i"), 1, 0, 0],
+                vec![sym("add-i"), 1, 1, 14],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rb"), 0, 1, 4, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ]
+    ]
+}
+
+/// Positive AArch64 fixtures for `sa` object-cleansing (`xstr_* + 2`, CFG merges, and `cbor`/`os_wm` local-check controls).
+pub fn xav_a64_pos_sa_oc_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-sa-oc-off6-verified-xstr",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 4, vec![vec![sym("lbl"), "xfn_oc_g"], vec![sym("ldur-x"), 0, 0, 6], vec![sym("ret")]], None)
+        ],
+        vec![
+            "a64-pos-sa-oc-bcs-valid-inbounds",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rb"), 0, 3, 1, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None)
+        ],
+        vec![
+            "a64-pos-sa-oc-empty-xstr",
+            true,
+            xav_a64_v2_sa_oc_dump("", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 4, vec![vec![sym("lbl"), "xfn_oc_g"], vec![sym("ldur-x"), 0, 0, 6], vec![sym("ret")]], None)
+        ],
+        vec![
+            "a64-pos-sa-oc-merge-xstr-clean",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("cbz"), 1, ".Lm"],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("lbl"), ".Lm"],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 6, vec![vec![sym("lbl"), "xfn_oc_g"], vec![sym("ldur-x"), 0, 0, 6], vec![sym("ret")]], None)
+        ],
+        vec![
+            "a64-pos-sa-oc-local-len-unrelated-wr",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xclo_oc_g", 4],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("cmp-i"), 2, 0],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 1, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("bl"), "xfn_oc_w"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![vec![sym("lbl"), "xfn_oc_w"], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]])
+        ],
+        vec![
+            "a64-pos-sa-oc-x19-d8-save-restore",
+            true,
+            xav_a64_v2_sa_oc_dump_ngc("hello", 1, vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 16],
+                vec![sym("movz"), 16, 1, 0],
+                vec![sym("stp-off"), 19, 16, 29, -2],
+                vec![sym("adr-lbl-add"), 19, "xstr_0", 2],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 7, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("stur-x"), 19, 29, -16],
+                vec![sym("stur-d"), 8, 29, -24],
+                vec![sym("movz"), 19, 7, 0],
+                vec![sym("fmov-dd"), 8, 0],
+                vec![sym("fadd-d"), 0, 8, 0],
+                vec![sym("ldur-x"), 19, 29, -16],
+                vec![sym("ldur-d"), 8, 29, -24],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], None)
+        ]
+    ]
+}
+
+/// Negative AArch64 fixtures sealing `off == 6`/`off == 3` object-cleansing bypasses and `bcs` CFG spoofing.
+pub fn xav_a64_neg_sa_oc_cases() -> Vec<Val> {
+    let c_clo = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("adr-lbl-add"), 0, "xclo_oc_g", 4],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("movz"), 5, 7, 0],
+        vec![sym("str-x"), 5, 0, 0],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    let c_str = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("movz"), 5, 7, 0],
+        vec![sym("str-x"), 5, 0, 0],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    vec![
+        vec![
+            "a64-neg-sa-oc-off6-clo-arg",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_clo, 5, vec![vec![sym("lbl"), "xfn_oc_g"], vec![sym("ldur-x"), 0, 0, 6], vec![sym("ret")]], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-off6-callee-store",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("adr-lbl-add"), 0, "xclo_oc_g", 4],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 5, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 1, 0, 6],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 1, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-off6-callee-call-store",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("adr-lbl-add"), 0, "xclo_oc_g", 4],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 5, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("bl"), "xfn_oc_w"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![
+                vec![sym("lbl"), "xfn_oc_w"],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-clo-arg",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_clo, 5, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("add-i"), 4, 1, 7],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rx"), 0, 3, 1, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-dead-len",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("and-bm"), 6, 0, 0, 2],
+                vec![sym("cmp-i"), 6, 2],
+                vec![sym("bcond"), "ne", ".Le"],
+                vec![sym("movz"), 2, 65535, 0],
+                vec![sym("b"), ".Lgo"],
+                vec![sym("lbl"), ".Ldead"],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("lbl"), ".Lgo"],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("add-i"), 4, 1, 7],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rx"), 0, 3, 1, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-dead-base",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("and-bm"), 6, 0, 0, 2],
+                vec![sym("cmp-i"), 6, 2],
+                vec![sym("bcond"), "ne", ".Le"],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("adr-lbl-add"), 3, "xclo_oc_g", 4],
+                vec![sym("b"), ".Lgo"],
+                vec![sym("lbl"), ".Ldead"],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("lbl"), ".Lgo"],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("add-i"), 4, 1, 7],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rx"), 0, 3, 1, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-br-to-load",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("and-bm"), 6, 0, 0, 2],
+                vec![sym("cmp-i"), 6, 2],
+                vec![sym("bcond"), "ne", ".Le"],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Lld"],
+                vec![sym("lbl"), ".Lld"],
+                vec![sym("ldr-rb"), 0, 3, 1, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-rstr-overwrite",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 2, 1, 6],
+                vec![sym("mov-rr"), 1, 0],
+                vec![sym("add-i"), 3, 1, 14],
+                vec![sym("movz"), 4, 100, 0],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rb"), 0, 3, 4, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-loop-clob-len",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("lbl"), ".Llp"],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rb"), 5, 3, 1, 0],
+                vec![sym("movz"), 2, 65535, 0],
+                vec![sym("cbnz"), 5, ".Llp"],
+                vec![sym("mov-rr"), 0, 5],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-shifted-tag2-arg",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("add-i"), 0, 0, 16],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 5, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("and-bm"), 1, 0, 0, 2],
+                vec![sym("cmp-i"), 1, 2],
+                vec![sym("bcond"), "ne", ".Le"],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-shifted-tag5-arg",
+            true,
+            xav_a64_v2_sa_oc_dump("8hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("add-i"), 0, 0, 19],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 5, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("and-bm"), 1, 0, 0, 2],
+                vec![sym("cmp-i"), 1, 5],
+                vec![sym("bcond"), "ne", ".Le"],
+                vec![sym("ldur-x"), 1, 0, -5],
+                vec![sym("and-bm"), 1, 1, 61, 4],
+                vec![sym("cmp-i"), 1, 56],
+                vec![sym("bcond"), "ne", ".Le"],
+                vec![sym("ldur-x"), 2, 0, 3],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("stur-x"), 5, 2, 3],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-callee-shift-madd",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("movz"), 2, 1, 0],
+                vec![sym("movz"), 3, 16, 0],
+                vec![sym("madd"), 0, 0, 2, 3],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-local-gen-clo",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("adr-lbl-add"), 1, "xclo_oc_g", 4],
+                vec![sym("ldur-x"), 0, 1, 6],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ]
+    ]
+}
+
+/// Negative AArch64 fixtures sealing transitive callee shift laundering, `bcs` rlen/rstr/cond-branch bypasses,
+/// `xclo` clean-merge promotion, 1-src ALU shift, and sole-predecessor late-length spoofing.
+pub fn xav_a64_neg_sa_oc_bcs_cases() -> Vec<Val> {
+    let c_str = vec![
+        vec![sym("lbl"), "xfn_oc_c"],
+        vec![sym("stp-pre"), 29, 30, 31, -2],
+        vec![sym("mov-rr"), 29, 31],
+        vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+        vec![sym("bl"), "xfn_oc_g"],
+        vec![sym("movz"), 5, 7, 0],
+        vec![sym("str-x"), 5, 0, 0],
+        vec![sym("movz"), 0, 7, 0],
+        vec![sym("mov-rr"), 31, 29],
+        vec![sym("ldp-post"), 29, 30, 31, 2],
+        vec![sym("ret")]
+    ];
+    vec![
+        vec![
+            "a64-neg-sa-oc-callee-ret-shift-addi",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("bl"), "xfn_oc_w"],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![vec![sym("lbl"), "xfn_oc_w"], vec![sym("add-i"), 0, 0, 16], vec![sym("ret")]]),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-callee-ret-shift-ubfm-store",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "xstr_0", 2],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("bl"), "xfn_oc_w"],
+                vec![sym("ldur-x"), 1, 0, 6],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 1, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![vec![sym("lbl"), "xfn_oc_w"], vec![sym("ubfm"), 0, 0, 1, 63], vec![sym("ret")]]),
+            "forbidden static code/data label address passed in x0 to xfn_oc_g (stores through parameter)"
+        ],
+        vec![
+            "a64-neg-sa-oc-shift-through-id-callee",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("add-i"), 0, 0, 16],
+                vec![sym("bl"), "xfn_oc_w"],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![vec![sym("lbl"), "xfn_oc_w"], vec![sym("ret")]]),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-callee-ret-heap-load",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("bl"), "xfn_oc_w"],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], vec![vec![sym("lbl"), "xfn_oc_w"], vec![sym("ldur-x"), 0, 0, 16], vec![sym("ret")]]),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-rlen-reloaded-after-cmp",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("movz"), 2, 65535, 0],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("add-i"), 4, 1, 7],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("ldr-rx"), 0, 3, 1, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-rstr-swap-after-base",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("add-i"), 4, 1, 0],
+                vec![sym("add-i"), 3, 0, 14],
+                vec![sym("mov-rr"), 0, 1],
+                vec![sym("ldur-x"), 2, 0, 6],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("add-i"), 5, 4, 7],
+                vec![sym("cmp-r"), 5, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rx"), 0, 3, 4, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-cbz-skip-entry",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("add-i"), 4, 1, 0],
+                vec![sym("mov-rr"), 6, 0],
+                vec![sym("mov-rr"), 3, 0],
+                vec![sym("movz"), 2, 65535, 0],
+                vec![sym("cbz"), 1, ".Lx"],
+                vec![sym("ldur-x"), 2, 6, 6],
+                vec![sym("add-i"), 3, 6, 14],
+                vec![sym("b"), ".Le"],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("add-i"), 5, 4, 7],
+                vec![sym("cmp-r"), 5, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rx"), 0, 3, 4, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-merge-clo-clean-off6",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", vec![
+                vec![sym("lbl"), "xfn_oc_c"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 2, "xstr_0", 2],
+                vec![sym("cbz"), 1, ".Lm"],
+                vec![sym("adr-lbl-add"), 0, "xclo_oc_g", 4],
+                vec![sym("lbl"), ".Lm"],
+                vec![sym("bl"), "xfn_oc_g"],
+                vec![sym("movz"), 5, 7, 0],
+                vec![sym("str-x"), 5, 0, 0],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ], 7, vec![vec![sym("lbl"), "xfn_oc_g"], vec![sym("ldur-x"), 0, 0, 6], vec![sym("ret")]], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-callee-shift-addi",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("add-i"), 0, 0, 16],
+                vec![sym("ldur-x"), 0, 0, 6],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-sa-oc-bcs-sole-br-late-len",
+            true,
+            xav_a64_v2_sa_oc_dump("hello", c_str, 4, vec![
+                vec![sym("lbl"), "xfn_oc_g"],
+                vec![sym("mov-rr"), 6, 0],
+                vec![sym("movz"), 2, 65535, 0],
+                vec![sym("add-i"), 3, 6, 14],
+                vec![sym("cmp-r"), 1, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("b"), ".Lld"],
+                vec![sym("lbl"), ".Lld"],
+                vec![sym("ldur-x"), 2, 6, 6],
+                vec![sym("add-i"), 4, 1, 3],
+                vec![sym("cmp-r"), 4, 2],
+                vec![sym("bcond"), "cs", ".Le"],
+                vec![sym("ldr-rw"), 0, 3, 1, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Le"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ], None),
+            "forbidden store through static code/data label address x0"
         ]
     ]
 }

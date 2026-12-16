@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 187 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3697,7 +3697,7 @@ def xav_a64_sa_acc_ret(p0: int, p1: int, fp0: int, fp1: int, fph: int, tc, x0k: 
     if (al_num_eq(fp0, 0) and al_num_eq(fp1, 0) and al_num_eq(fph, 0)):
         gn18 = (gn8 if al_num_eq((tco & 1024), 0) else (gn8 | 1099511627776))
         meta1 = (meta0 if al_num_eq((tco & 1023), 0) else (meta0 | al_wrap(((tco & 1023) << 10))))
-        return [gn18, g08, g18, f00, f10, meta1, ek1, tcr0]
+        return [gn18, g08, g18, f00, f10, meta1, ek1, tcr0, al_at(acc, 8), al_at(acc, 9)]
     else:
         gn9, f01, f11 = xav_a64_sa_acc_fp(0, (fp0 & 4095), gn8, f00, f10)
         gn10, f02, f12 = xav_a64_sa_acc_fp(1, ((fp0 >> 12) & 4095), gn9, f01, f11)
@@ -3708,7 +3708,7 @@ def xav_a64_sa_acc_ret(p0: int, p1: int, fp0: int, fp1: int, fph: int, tc, x0k: 
         gn15, f07, f17 = xav_a64_sa_acc_fp(6, ((fp1 >> 12) & 4095), gn14, f06, f16)
         gn16, f08, f18 = xav_a64_sa_acc_fp(7, ((fp1 >> 24) & 4095), gn15, f07, f17)
         fg = (fph & 65535)
-        fi = (fph >> 16)
+        fi = ((fph >> 16) & 65535)
         up = ((fp1 >> 36) & 4095)
         gn17 = (
             (gn16 | al_wrap((fg << 24)))
@@ -3719,11 +3719,11 @@ def xav_a64_sa_acc_ret(p0: int, p1: int, fp0: int, fp1: int, fph: int, tc, x0k: 
         fhi_pt = ((0 if al_num_eq(fg, 0) else (up & 1023)) | (0 if al_num_eq(fi, 0) else 256))
         fhi_m = ((0 if al_num_eq((up & 1023), 0) else fg) | fi)
         meta1 = (meta0 | (al_wrap(((tco & 1023) << 10)) | (al_wrap((fhi_pt << 20)) | al_wrap((fhi_m << 30)))))
-        return [gn18, g08, g18, f08, f18, meta1, ek1, tcr0]
+        return [gn18, g08, g18, f08, f18, meta1, ek1, tcr0, al_at(acc, 8), al_at(acc, 9)]
 
 # Resolve summary `(values is-user sv rt-pm)` for direct target `tgt` (handling `rt_tail_guard`, `rt_*`, and arity-scoped
-# `clo-gen`/`clo-stin`).
-def xav_a64_sa_resolve_tgt(tgt, sums: dict[Any, Any], clo_gen: int, clo_stin: int, clo_astin: XaiIntIntMap, imap, idx: int) -> tuple[bool, Any, int]:
+# `clo-gen`/`clo-stin`/`clo-cs`).
+def xav_a64_sa_resolve_tgt(tgt, sums: dict[Any, Any], clo_gen: int, clo_stin: int, clo_astin: XaiIntIntMap, clo_cs: int, imap, idx: int) -> tuple[bool, list[Any] | None, int]:
     ar = ((
         lambda k:
             (k if (k >= 0) else -1)
@@ -3742,7 +3742,18 @@ def xav_a64_sa_resolve_tgt(tgt, sums: dict[Any, Any], clo_gen: int, clo_stin: in
             0
         )) if (vecp(imap) and al_equal(tgt, "rt_b_funcall")) else (xav_a64_sa_ind_call_arity(imap, al_wrap((idx - 1)), (al_wrap((idx - 16)) if (al_wrap((idx - 16)) > 0) else 0)) if (vecp(imap) and al_equal(tgt, "rt_tail_guard")) else -1)))
     cs = xav_a64_sa_cstin_for(clo_stin, clo_astin, ar)
-    ind_sv = [clo_gen, 0, 0, 0, 0, cs, -281474976710657, (0 if al_num_eq((cs & 512), 0) else 8589934591)]
+    ind_sv = [
+        clo_gen,
+        0,
+        0,
+        0,
+        0,
+        cs,
+        -281474976710657,
+        (0 if al_num_eq((cs & 512), 0) else 8589934591),
+        561850441793536,
+        clo_cs
+    ]
     if (not stringp(tgt)):
         return (None, ind_sv, 0)
     elif (al_equal(tgt, "rt_call_clo") or al_equal(tgt, "rt_b_funcall") or al_equal(tgt, "rt_b_apply")):
@@ -4610,53 +4621,15 @@ def xav_a64_sa_ld_spoff(op: str, ins: list[Any], d: int, off: int, sp_off, spm1a
     spm1 = ((spm1a | 8796093022208) if (al_truthy(hit380) and al_num_eq(d, 0)) else ((spm1a | 17592186044416) if (al_truthy(hit380) and al_num_eq(d, 1)) else spm1a))
     return (so1, spm1, tcm1)
 
-# Update `tcm[30..58]` across `(ldp-off/ldp-post r1 r2 b imm)`, clearing overwritten `r1`/`r2` bits and restoring `380`.
-def xav_a64_sa_ldp_tcm(op: str, r1: int, r2: int, b: int, off: int, sp_off, tcm0: int) -> int:
-    t1 = xav_a64_tcm_set_nt5(xav_a64_tcm_set_nt5(tcm0, r1, None), r2, None)
-    if (al_eq(op, sym("ldp-off")) and al_equal(b, 29) and (not (sp_off is None)) and (380 in sp_off)):
-        if al_num_eq(sp_off.get(380), off):
-            return xav_a64_tcm_set_nt5(t1, r1, True)
-        elif al_num_eq(sp_off.get(380), al_wrap((off + 8))):
-            return xav_a64_tcm_set_nt5(t1, r2, True)
-        else:
-            return t1
-    else:
-        return t1
-
-# Scan backward from `j` down to `s` (stopping at any label, call, or write to `x1`) to find a spill `(stur-x 1 29 off)`
-# matching `off < 0` so a `:ok`/`:err` MV-discriminant clearing `x1` also clears its spilled frame copy.
-def xav_a64_sa_find_x1_spill(imap: list[Any], s: int, j: int) -> int:
-    if (j < s):
-        return 0
-    else:
-        ins = al_at(imap, j)
-        op = head(ins)
-        if ((al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))) and
-            al_equal(xav_i1(ins), 1) and
-            al_equal(xav_i2(ins), 29) and
-            al_truthy(fixnump(xav_i3(ins))) and
-            (xav_i3(ins) < 0)):
-            return xav_i3(ins)
-        elif (al_eq(op, sym("lbl")) or
-            al_eq(op, sym("bl")) or
-            al_eq(op, sym("blr")) or
-            al_eq(op, sym("b")) or
-            al_eq(op, sym("br")) or
-            al_eq(op, sym("ret"))):
-            return 0
-        elif (not al_num_eq((xav_a64_gpr_write_mask(ins) & 2), 0)):
-            return 0
-        else:
-            return xav_a64_sa_find_x1_spill(imap, s, al_wrap((j - 1)))
-
 # Apply callee summary `sv` (returns, FP, TC-out, store sinks) to caller's provenance state, or runtime field-reader mask
 # `rt-pm`; when `staged-p` holds (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`), GPR args come from `sp-staged`.
 def xav_a64_sa_call_effect(sv, rt_pm: int, p0: int, p1: int, fp0: int, fp1: int, fph: int, tc, staged_p: bool, sp_staged: int, tc_probe: int) -> tuple[int, int, int, int, int, Any, int, int]:
     d815 = (fp1 & 1152640029630136320)
+    fph815 = (fph & 281470681743360)
     if (not al_num_eq(rt_pm, 0)):
-        return (xav_a64_sa_apply_dep(rt_pm, p0, p1, 0, 0), 0, 0, d815, 0, tc, 0, 0)
+        return (xav_a64_sa_apply_dep(rt_pm, p0, p1, 0, 0), 0, 0, d815, fph815, tc, 0, 0)
     elif (sv is None):
-        return (0, 0, 0, d815, 0, tc, 0, 0)
+        return (0, 0, 0, d815, fph815, tc, 0, 0)
     else:
         afp = xav_a64_fp_caller_union(fp0, fp1, fph)
         tr_raw = (al_at(sv, 7) if (al_len(sv) >= 8) else 8589934591)
@@ -4693,7 +4666,7 @@ def xav_a64_sa_call_effect(sv, rt_pm: int, p0: int, p1: int, fp0: int, fp1: int,
         fhi_m = ((meta >> 30) & 65535)
         fhi_p = xav_a64_sa_apply_dep(((meta >> 20) & 1023), p0, p1, afp, atc)
         fhi_v = ((0 if al_num_eq(fhi_g, 0) else 1024) | fhi_p)
-        nfph = (fhi_g | (0 if al_num_eq(fhi_p, 0) else fhi_m))
+        nfph = (fph815 | (fhi_g | (0 if al_num_eq(fhi_p, 0) else fhi_m)))
         nfp1 = (d5 | (al_wrap((d6 << 12)) | (al_wrap((d7 << 24)) | (al_wrap((fhi_v << 36)) | d815))))
         tcv = ((0 if al_num_eq((gen & 1099511627776), 0) else 1024) | xav_a64_sa_apply_dep(((meta >> 10) & 1023), p0, p1, afp, atc))
         ntc = xav_a64_sa_tc_or_unk(tc, tcv)
@@ -4751,13 +4724,21 @@ def xav_a64_spoff_del(so, r: int):
             if ((r >= 19) and (r <= 25))
             else s3
         )
-        if al_num_eq(al_len(s4), 0):
+        s5 = (
+            (
+                lambda sh:
+                    (map_del(s4, 395) if al_num_eq(sh, 0) else map_put(s4, 395, sh))
+            )((s4.get(395) & (xav_bit(r) ^ 8589934591)))
+            if (395 in s4)
+            else s4
+        )
+        if al_num_eq(al_len(s5), 0):
             return None
         else:
-            return s4
+            return s5
 
-# Drop `sp-off` alias keys (`100..200`) and spilled-marker keys (`3000..3999`, encoding `4000+off`) whose `x29` word
-# overlaps `[lo, hi)` (or every such key when `drop-all` is set for an unknown-offset frame alias).
+# Drop `sp-off` alias keys (`100..209`), spilled-marker keys (`3000..3999`), spilled-bound keys (`6000..6999`),
+# and fully overwritten shifted-slot keys (`7000..7999`, never cleared on `drop-all` or partial overlap).
 def xav_a64_spoff_inval_slot(so, lo: int, hi: int, drop_all: bool):
     if (so is None):
         return None
@@ -4766,10 +4747,14 @@ def xav_a64_spoff_inval_slot(so, lo: int, hi: int, drop_all: bool):
             (k < 4000) and
             (al_truthy(drop_all) or ((al_wrap((k - 4000)) < hi) and (al_wrap((k - 3992)) > lo)))) else (map_del(m, k) if ((k >= 6000) and
             (k < 7000) and
-            (al_truthy(drop_all) or ((al_wrap((k - 7000)) < hi) and (al_wrap((k - 6992)) > lo)))) else (map_del(m, k) if ((k >= 100) and
+            (al_truthy(drop_all) or ((al_wrap((k - 7000)) < hi) and (al_wrap((k - 6992)) > lo)))) else (map_del(m, k) if ((not al_truthy(drop_all)) and
+            (k >= 7000) and
+            (k < 8000) and
+            (lo <= al_wrap((k - 8000))) and
+            (hi >= al_wrap((k - 7992)))) else (map_del(m, k) if ((k >= 100) and
             (k < 210) and
             (v < 0) and
-            (al_truthy(drop_all) or ((v < hi) and (al_wrap((v + 8)) > lo)))) else m)))), so, so)
+            (al_truthy(drop_all) or ((v < hi) and (al_wrap((v + 8)) > lo)))) else m))))), so, so)
         if al_num_eq(al_len(s1), 0):
             return None
         else:
@@ -4783,79 +4768,40 @@ def xav_a64_spoff_del_mask(so, wm: int):
         r = xav_a64_first_bit(wm, 0)
         return xav_a64_spoff_del_mask(xav_a64_spoff_del(so, r), (wm & al_wrap((wm - 1))))
 
-# Join two `sp-off` maps: exact agreement on offsets/markers and `max` on `500..529` unsigned upper bounds.
+# Join two `sp-off` maps: exact agreement on offsets/markers, `max` on `500..529`/`6000..6999` bounds,
+# bit-OR on `395`, and union on `7000..7999` shifted frame slots.
 def xav_a64_spoff_join(a, b):
     if al_eq(a, b):
         return a
-    elif ((a is None) or (b is None)):
-        return None
     else:
-        m = al_map_fold((lambda acc, k, v: (
-            acc
-            if (not (k in b))
-            else (
-                lambda vb:
-                    (map_put(acc, k, v) if al_num_eq(vb, v) else (map_put(acc, k, (v if (v > vb) else vb)) if ((k >= 500) and (k < 530) and (v < 2147483648) and (vb < 2147483648)) else (map_put(acc, k, (v if (v > vb) else vb)) if ((k >= 6000) and (k < 7000) and (v < 2147483648) and (vb < 2147483648)) else acc)))
-            )(b.get(k))
-        )), {}, a)
+        sh = ((0 if (a is None) else al_map_get_or(a, 395, 0)) | (0 if (b is None) else al_map_get_or(b, 395, 0)))
+        m0 = (
+            {}
+            if ((a is None) or (b is None))
+            else al_map_fold((lambda acc, k, v: (
+                acc
+                if (al_num_eq(k, 395) or ((k >= 7000) and (k < 8000)) or (not (k in b)))
+                else (
+                    lambda vb:
+                        (map_put(acc, k, v) if al_num_eq(vb, v) else (map_put(acc, k, (v if (v > vb) else vb)) if ((k >= 500) and (k < 530) and (v < 2147483648) and (vb < 2147483648)) else (map_put(acc, k, (v if (v > vb) else vb)) if ((k >= 6000) and (k < 7000) and (v < 2147483648) and (vb < 2147483648)) else acc)))
+                )(b.get(k))
+            )), {}, a)
+        )
+        m1 = (
+            m0
+            if ((a is None) or al_num_eq((sh & 4294967296), 0))
+            else al_map_fold((lambda acc, k, v: (map_put(acc, k, v) if ((k >= 7000) and (k < 8000)) else acc)), m0, a)
+        )
+        m2 = (
+            m1
+            if ((b is None) or al_num_eq((sh & 4294967296), 0))
+            else al_map_fold((lambda acc, k, v: (map_put(acc, k, v) if ((k >= 7000) and (k < 8000)) else acc)), m1, b)
+        )
+        m = (m2 if al_num_eq(sh, 0) else map_put(m2, 395, sh))
         if al_num_eq(al_len(m), 0):
             return None
         else:
             return m
-
-# Extract the effective TC store-sink mask from summary slot `tr` (using probed `tsink[0..7]` when bit 41 is set,
-# probed `tsink[8..15]` when bit 50 is set, preserving high slot count `hi-n` in bits 51..58, and falling back otherwise).
-def xav_a64_sa_tsink_mask(tr: int) -> int:
-    lo = (((tr >> 33) & 255) if (not al_num_eq((tr & 2199023255552), 0)) else (tr & 255))
-    hi = (
-        al_wrap((((tr >> 42) & 255) << 8))
-        if (not al_num_eq((tr & 1125899906842624), 0))
-        else (tr & 65280)
-    )
-    hn = al_wrap((((tr >> 51) & 255) << 51))
-    return (lo | (hi | (hn | (tr & 8589869056))))
-
-# Update `sp-off` across generic `stp-off` frame-slot spills for `380` (`may-t5 == 0` slot), only recording `380` when
-# the spilled register actually carries `gen` (bit 10) AND `nt5` in `tcm`.
-def xav_a64_sa_generic_spoff(op: str, ins: list[Any], sp_off, tcm: int, p0: int, p1: int, p2: int, p3: int, p4: int, p5: int):
-    if (al_eq(op, sym("stp-off")) and
-        al_equal(xav_i3(ins), 29) and
-        al_truthy(fixnump(xav_i4(ins))) and
-        (xav_i4(ins) < 0)):
-        o1 = al_wrap((8 * xav_i4(ins)))
-        o2 = al_wrap((o1 + 8))
-        r1 = xav_i1(ins)
-        r2 = xav_i2(ins)
-        k2 = (
-            (
-                al_bool((not al_num_eq((xav_a64_p_get(r2, p0, p1, p2, p3, p4, p5) & 1024), 0)))
-                if al_truthy(xav_a64_tcm_nt5_p(tcm, r2))
-                else None
-            )
-            if al_truthy(fixnump(r2))
-            else None
-        )
-        k1 = (
-            (
-                al_bool((not al_num_eq((xav_a64_p_get(r1, p0, p1, p2, p3, p4, p5) & 1024), 0)))
-                if al_truthy(xav_a64_tcm_nt5_p(tcm, r1))
-                else None
-            )
-            if al_truthy(fixnump(r1))
-            else None
-        )
-        if al_truthy(k2):
-            return map_put(({} if (sp_off is None) else sp_off), 380, o2)
-        elif al_truthy(k1):
-            return map_put(({} if (sp_off is None) else sp_off), 380, o1)
-        elif ((not (sp_off is None)) and
-            (380 in sp_off) and
-            (al_num_eq(sp_off.get(380), o1) or al_num_eq(sp_off.get(380), o2))):
-            return map_del(sp_off, 380)
-        else:
-            return sp_off
-    else:
-        return sp_off
 
 # Clear caller-parameter provenance (preserving `gen` bit 10) of `r` on a constant unsigned-bounded `(cmp-i r k)` edge
 # (`0 <= r <= k < 4096`), since a value in `[0, 4095]` cannot hold a static code/data label address.
