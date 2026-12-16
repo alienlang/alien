@@ -641,7 +641,7 @@ def ioapic_mask (io : Slice) (pin : W) (masked : W) : Option (Prod W Slice) :=
 
 /-- Extracted from Typed Alien-S `(def vgpu_submit_cmd ...)`. -/
 def vgpu_submit_cmd (q : Slice) (cmd_pa : W) (cmd_len : W) (resp_pa : W) (resp_len : W) : Option (Prod W Slice) :=
-  if ((BitVec.slt q.len (1024 : W)) || ((BitVec.slt cmd_pa (0 : W)) || (BitVec.slt resp_pa (0 : W)))) then
+  if ((BitVec.slt q.len (1024 : W)) || ((BitVec.sle cmd_pa (0 : W)) || (BitVec.sle resp_pa (0 : W)))) then
   some ((-1 : W), q)
   else
   if ((BitVec.slt cmd_len (24 : W)) || ((BitVec.slt (512 : W) cmd_len) || ((BitVec.slt resp_len (24 : W)) || (BitVec.slt (512 : W) resp_len)))) then
@@ -687,7 +687,7 @@ def vgpu_rect_safe (xy : W) (wh : W) (lim : W) : Option (W) :=
 
 /-- Extracted from Typed Alien-S `(def vinp_post_event ...)`. -/
 def vinp_post_event (q : Slice) (evt_pa : W) : Option (Prod W Slice) :=
-  if ((BitVec.slt q.len (1024 : W)) || (BitVec.slt evt_pa (0 : W))) then
+  if ((BitVec.slt q.len (1024 : W)) || (BitVec.sle evt_pa (0 : W))) then
   some ((-1 : W), q)
   else
   Option.bind (vq_desc q (0 : W) evt_pa (8 : W) (2 : W)) (fun (cl_1, q_2) =>
