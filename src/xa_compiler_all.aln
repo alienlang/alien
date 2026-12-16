@@ -138053,10 +138053,47 @@ gI U2 ^ !gI0 xA8w
   (and (stringp rtn)
        (or (string-eq-at rtn 0 "rt_err_") (string-eq-at rtn 0 "rt_prim_oob")
            (string-eq-at rtn 0 "rt_w1d_err_") (equal rtn "rt_sb_stack_err")
-           (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_i32_vec_ref")
-           (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
-           (equal rtn "rt_b_u8_vec_len") (equal rtn "rt_b_i32_vec_len")
-           (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_f64_vec_len") (equal rtn "rt_b_f32_vec_len"))))
+           (xa-set-has rtn " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))))
+
+;; True when `insts[i..n)` contains an `l.mul` (high-latency multiply or multi-LEA chain).
+(def- xa-air-opt-l-ic-has-mul-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((let ((o (xa-air-inst-op (vec-ref insts i)))) (equal (if (stringp o) o (str o)) "l.mul")) t)
+    (t (xa-air-opt-l-ic-has-mul-p insts (fx+ i 1) n))))
+
+;; True when `op` is an ordered comparison (threshold/monotonic guard rather than equality).
+(def- xa-air-opt-l-ic-ord-cmp-p (op)
+  (xa-set-has op " l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge "))
+
+;; Find the single-destination instruction in `insts[i..n)` defining SSA name `nm`, else nil.
+(def- xa-air-opt-l-ic-find-def (insts i n nm)
+  (if (fx>= i n) nil
+    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
+      (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) nm))
+        ins
+        (xa-air-opt-l-ic-find-def insts (fx+ i 1) n nm)))))
+
+;; True when any `(var v)` in `bypass-args` is tested by `cmp-args` and consumed inside `arm-insts`.
+(def- xa-air-opt-l-ic-self-guard-p (bypass-args cmp-args arm-insts na)
+  (cond
+    ((null bypass-args) nil)
+    ((and (eq (xa-air-v-op-tag (car bypass-args)) 'var)
+          (let ((vn (xa-air-v-op-arg1 (car bypass-args))))
+            (and (xa-air-w13b-flat-ops-has-var-p cmp-args vn)
+                 (xa-air-opt-l-ic-vec-uses-p arm-insts 0 na vn)))) t)
+    (t (xa-air-opt-l-ic-self-guard-p (cdr bypass-args) cmp-args arm-insts na))))
+
+;; Refuse triangle if-conversion on a threshold-guarded multiplicative recurrence (`if (v <= MAX) v = f_mul(v, ...)`)
+;; where `cmov` adds a cycle to the serial loop-carried critical path and speculatively runs the multiply.
+(def xa-air-opt-l-ic-mul-guard-p (blk arm-insts c-name bypass-args)
+  (let ((na (vec-len arm-insts)))
+    (and (fx> na 0) (xa-air-opt-l-ic-has-mul-p arm-insts 0 na)
+         (let* ((pi (xa-air-blk-insts blk))
+                (ci (xa-air-opt-l-ic-find-def pi 0 (vec-len pi) c-name))
+                (co (if (null ci) "" (let ((o (xa-air-inst-op ci))) (if (stringp o) o (str o))))))
+           (and (xa-air-opt-l-ic-ord-cmp-p co)
+                (xa-air-opt-l-ic-self-guard-p bypass-args (xa-air-inst-args ci) arm-insts na))))))
 
 ;; Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
 (def xa-air-pwf-ro-scan-insts (insts i n cs)
@@ -153986,20 +154023,22 @@ gI U2 ^ !gI0 xA8w
          (not (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf")))
          (xa-air-pwf-ptw-val-param-p (xa-air-blk-params (vec-ref bs 0))))))
 
-;; Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+;; Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+;; Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 (def- xa-air-pwf-ptw-scan-insts (insts i n fb cs)
   (if (fx>= i n) (cons fb cs)
     (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
       (cond
         ((equal op "call.rt")
-         (let ((k (xa-air-pwf-rt-kind (xa-air-v-callee-name args))))
-           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n (or fb (and (not (null k)) (not (eq k 'strbuf)))) cs)))
+         (let* ((k (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
+                (fb1 (cond ((fx< fb 0) fb) ((null k) fb) ((eq k 'strbuf) (fx+ fb 1)) (t -1))))
+           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb1 cs)))
         ((or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
          (let ((cn (xa-air-v-callee-name args)))
            (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb (if (stringp cn) (cons cn cs) cs))))
         (t (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb cs))))))
 
-;; Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+;; Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 (def- xa-air-pwf-ptw-scan-blks (blks b nb fb cs)
   (if (fx>= b nb) (cons fb cs)
     (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk)) (ir (xa-air-pwf-ptw-scan-insts ins 0 (xa-air-v-ninsts ins) fb cs))
@@ -154019,8 +154058,10 @@ gI U2 ^ !gI0 xA8w
   (if (null fns) (list all-m rev seeds)
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (am (put all-m nm t)))
       (if (not (xa-air-pwf-ptw-elig-p fn)) (xa-air-pwf-ptw-scan-all (cdr fns) am rev seeds)
-        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) nil nil)))
-          (xa-air-pwf-ptw-scan-all (cdr fns) am (xa-air-pwf-ptw-add-rev (cdr sr) nm rev) (if (car sr) (cons nm seeds) seeds)))))))
+        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) 0 nil))
+               (fb (car sr))
+               (is-seed (or (fx< fb 0) (fx>= fb 6) (and (fx>= fb 3) (xa-air-ptw-has-loop-p bs 0 (vec-len bs))))))
+          (xa-air-pwf-ptw-scan-all (cdr fns) am (xa-air-pwf-ptw-add-rev (cdr sr) nm rev) (if is-seed (cons nm seeds) seeds)))))))
 
 ;; Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
 (def- xa-air-pwf-ptw-bfs (wl rev all-m flm0 sel)
@@ -154041,8 +154082,7 @@ gI U2 ^ !gI0 xA8w
   (if (not (pairp pu)) nil
     (let ((x (car pu)))
       (if (and (stringp x)
-               (or (equal x "i64-vec") (equal x "f64-vec") (equal x "i32-vec")
-                   (equal x "f32-vec") (equal x "u8-vec") (equal x "!any")))
+               (xa-set-has x " i64-vec f64-vec i32-vec f32-vec u8-vec !any "))
         t (xa-air-pwf-pu-pvec-p (cdr pu))))))
 
 ;; True when any function in `ks` declares a packed-vector `!`-parameter in `utbl`.
@@ -154072,7 +154112,7 @@ gI U2 ^ !gI0 xA8w
                (keep-st (and (has twm twn) (xa-air-ptw-has-loop-p bs 0 nb)
                              (or (has (xa-air-fn-blkidx fn) "ptw_tg_1") (fx>= nb 60)))))
           (xa-air-pwf-ptw-chained (cdr fns) twm (if keep-st (put acc twn t) acc)))
-        (let ((sr (xa-air-pwf-ptw-scan-blks bs 0 nb nil nil)))
+        (let ((sr (xa-air-pwf-ptw-scan-blks bs 0 nb 0 nil)))
           (xa-air-pwf-ptw-chained (cdr fns) twm (xa-air-pwf-ptw-mark-cs (cdr sr) nm twm acc)))))))
 
 ;; Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag
@@ -179751,7 +179791,7 @@ gI U2 ^ !gI0 xA8w
       (xa-air-mk-inst (xa-air-inst-dsts ins) op0 (xa-air-inst-args ins) nil (xa-air-inst-src ins) nil))))
 
 ;; True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-(def- xa-air-opt-l-ic-vec-uses-p (insts i n nm)
+(def xa-air-opt-l-ic-vec-uses-p (insts i n nm)
   (cond
     ((fx>= i n) nil)
     ((xa-air-w13b-flat-ops-has-var-p (xa-air-inst-args (vec-ref insts i)) nm) t)
@@ -180004,7 +180044,7 @@ gI U2 ^ !gI0 xA8w
                (let* ((bj be)
                       (jps (xa-air-blk-params bj))
                       (ti (xa-air-blk-insts bt)))
-                 (if (and (pairp jps) (fx<= (xa-list-len jps) 2))
+                 (if (and (pairp jps) (fx<= (xa-list-len jps) 2) (not (xa-air-opt-l-ic-mul-guard-p blk ti c-name e-ea)))
                    (let* ((tm1 (xa-air-opt-l-ic-arm-types ti 0 (vec-len ti) (map)))
                           (fm1 (xa-air-opt-l-ic-arm-fix ti 0 (vec-len ti) valtbl (map)))
                           (sr (xa-air-opt-l-ic-build-sels c-op jps (cdr tj) e-ea src valtbl blkidx tm1 fm1 n used nil nil)))
@@ -180021,7 +180061,7 @@ gI U2 ^ !gI0 xA8w
                (let* ((bj bt)
                       (jps (xa-air-blk-params bj))
                       (ei (xa-air-blk-insts be)))
-                 (if (and (pairp jps) (fx<= (xa-list-len jps) 2))
+                 (if (and (pairp jps) (fx<= (xa-list-len jps) 2) (not (xa-air-opt-l-ic-mul-guard-p blk ei c-name t-ea)))
                    (let* ((tm1 (xa-air-opt-l-ic-arm-types ei 0 (vec-len ei) (map)))
                           (fm1 (xa-air-opt-l-ic-arm-fix ei 0 (vec-len ei) valtbl (map)))
                           (sr (xa-air-opt-l-ic-build-sels c-op jps t-ea (cdr ej) src valtbl blkidx tm1 fm1 n used nil nil)))
@@ -184057,15 +184097,17 @@ gI U2 ^ !gI0 xA8w
 (def xa-air-pwf-safe-op-p (op)
   (or (xa-air-pwf-ro-op-p op) (equal op "l.store") (equal op "l.storex") (equal op "v.store")))
 
-;; True when instruction `ins` keeps every proof: an allowlisted op, or one of the inline TC-window probes.
+;; True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a strictly
+;; zero-alloc, zero-GC, zero-fuel read-only runtime helper (`rt_b_i64_vec_ref` can box a BigInt via `rt_w1d_i64_to_val`
+;; when `|v| >= 2^60` and `rt_b_f64_vec_ref`/`rt_b_f32_vec_ref` box via `rt_f64_box`, so all three may trigger GC and stay excluded).
 (def xa-air-pwf-safe-inst-p (ins)
   (let ((op (xa-air-pwf-op ins))) (if (equal op "call.rt")
       (let ((rtn (xa-air-v-callee-name (xa-air-inst-args ins))) (na (xa-list-len (xa-air-inst-args ins))))
-        (or (and (fx= na 1) (equal rtn "rt_w1d_hash_seed")) (and (fx= na 2)
-                 (or (equal rtn "rt_w1d_vec_writable") (equal rtn "rt_w1d_in_nursery")
-                     (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_i32_vec_len")
-                     (equal rtn "rt_b_f64_vec_len") (equal rtn "rt_b_f32_vec_len") (equal rtn "rt_b_u8_vec_len")))
-            (and (fx= na 3) (or (equal rtn "rt_b_i32_vec_ref") (equal rtn "rt_b_u8_vec_ref")))))
+        (or (and (fx= na 1) (equal rtn "rt_w1d_hash_seed"))
+            (and (fx= na 2)
+                 (xa-set-has rtn " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))
+            (and (fx= na 3)
+                 (xa-set-has rtn " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "))))
       (xa-air-pwf-safe-op-p op))))
 
 ;; Count every `var` use in an operand worklist `stk` into map `m` (nested block-reference arguments, switch arms
@@ -412409,6 +412451,14 @@ gI U2 ^ !gI0 xA8w
     ((mapp sk) (xa-air-ptw-kmap-uniform (map-keys sk) sk nil))
     (t nil)))
 
+;; True when any entry of `kmap` over keys `ks` has kind `'strbuf`.
+(def- xa-air-ptw-kmap-has-sb-p (ks kmap)
+  (cond ((null ks) nil) ((eq (get kmap (car ks)) 'strbuf) t) (t (xa-air-ptw-kmap-has-sb-p (cdr ks) kmap))))
+
+;; True when PTW kind descriptor `sk` includes `'strbuf` (whose cold push slow path may reallocate and trigger GC).
+(def xa-air-ptw-sk-has-sb-p (sk)
+  (cond ((eq sk 'strbuf) t) ((mapp sk) (xa-air-ptw-kmap-has-sb-p (map-keys sk) sk)) (t nil)))
+
 ;; True when at least two entries of `plist` require the same container kind `want-k` (requiring disjoint provenance roots).
 (def xa-air-ptw-kind-dup-p (plist sk want-k seen)
   (cond
@@ -413177,7 +413227,9 @@ gI U2 ^ !gI0 xA8w
          (xa-air-opt-loop-wbce-ptw-insts-p insts (fx+ i 1) n cold-p uses))
         ((and (equal op "call.rt")
               (let ((rtn (xa-air-v-callee-name args)))
-                (or (xa-air-ptw-trap-rt-p rtn) (xa-air-ptw-fbip-rt-p rtn) (xa-air-ptw-ro-rt-p rtn))))
+                (or (xa-air-ptw-trap-rt-p rtn)
+                    (and (xa-air-ptw-fbip-rt-p rtn) (not (eq (xa-air-pwf-rt-kind rtn) 'strbuf)))
+                    (xa-air-ptw-ro-rt-p rtn))))
          (xa-air-opt-loop-wbce-ptw-insts-p insts (fx+ i 1) n cold-p uses))
         ((and cold-p (not (null (xa-air-ptw-match-fbox-at insts i n uses))))
          (xa-air-opt-loop-wbce-ptw-insts-p insts (fx+ i 4) n cold-p uses))
@@ -413290,11 +413342,13 @@ gI U2 ^ !gI0 xA8w
            (xa-air-ptw-root-prov-insts insts (fx+ i 1) n cold-ok
              (if (null mv) (xa-air-pwf-kill st dst) (put st dst mv)) env uses valtbl)))
         ((and (equal op "call.rt") (xa-air-ptw-fbip-rt-p (xa-air-v-callee-name args)))
-         (let* ((v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
+         (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
+                (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
                 (ve (if (null v) nil (get st v)))
-                (exp-ok (and cold-ok (not (null (xa-air-ptw-match-fbip1-at insts i valtbl))))))
+                (exp-ok (and cold-ok (not (null (xa-air-ptw-match-fbip1-at insts i valtbl)))))
+                (base-st (if (eq fk 'strbuf) (map) st)))
            (if (null ve) (map)
-             (xa-air-ptw-root-prov-insts insts (fx+ i 1) n exp-ok (if (null dst) st (put st dst ve))
+             (xa-air-ptw-root-prov-insts insts (fx+ i 1) n exp-ok (if (null dst) base-st (put base-st dst ve))
                env uses valtbl))))
         ((or (xa-air-pwf-safe-inst-p ins) (xa-air-ptw-ovf-alu-p op)
              (and (equal op "call.rt") (or (xa-air-ptw-trap-rt-p (xa-air-v-callee-name args))
@@ -413310,7 +413364,8 @@ gI U2 ^ !gI0 xA8w
               (let* ((rk (get retp cn)) (cpl (vec-ref cr 1))
                      (c0 (if (and (not (null rk)) (pairp cpl) (null (cdr cpl))) (nth (car (car cpl)) (cdr args)) nil))
                      (cv (if (null c0) nil (xa-air-pwf-var c0))) (ve (if (null cv) nil (get st cv)))
-                     (st1 (cond ((null dst) st) ((not (null ve)) (put st dst ve)) (t (xa-air-pwf-kill st dst)))))
+                     (base-st (if (xa-air-ptw-sk-has-sb-p (vec-ref cr 3)) (map) st))
+                     (st1 (cond ((null dst) base-st) ((not (null ve)) (put base-st dst ve)) (t (xa-air-pwf-kill base-st dst)))))
                 (xa-air-ptw-root-prov-insts insts (fx+ i 1) n nil st1 env uses valtbl)))
              ((has ro-fns cn)
               (xa-air-ptw-root-prov-insts insts (fx+ i 1) n nil (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)
@@ -413389,7 +413444,8 @@ gI U2 ^ !gI0 xA8w
                 (ve (if (null v) nil (get st v)))
                 (ok (and (not (null v)) (eq (xa-air-ptw-vk ve) fk)))
                 (exp-ok (and cold-ok ok (not (null (xa-air-ptw-match-fbip1-at insts i valtbl)))))
-                (st1 (if ok (if (null dst) st (put st dst ve)) (map))))
+                (base-st (if (eq fk 'strbuf) (map) st))
+                (st1 (if ok (if (null dst) base-st (put base-st dst ve)) (map))))
            (xa-air-ptw-root-xfer insts (fx+ i 1) n exp-ok st1 env uses valtbl rw-p nrt (if rw-p (cons ins acc) acc))))
         ((or (xa-air-pwf-safe-inst-p ins) (xa-air-ptw-ovf-alu-p op)
              (and (equal op "call.rt") (or (xa-air-ptw-trap-rt-p (xa-air-v-callee-name args))
@@ -413403,10 +413459,11 @@ gI U2 ^ !gI0 xA8w
            (cond
              (ok
               (let* ((rk (get retp cn))
+                     (base-st (if (xa-air-ptw-sk-has-sb-p (vec-ref cr 3)) (map) st))
                      (st1 (cond ((has ext-tc cn) (map))
-                                ((null dst) st)
-                                ((null rk) (xa-air-pwf-kill st dst))
-                                (t (put st dst (cons rk nil)))))
+                                ((null dst) base-st)
+                                ((null rk) (xa-air-pwf-kill base-st dst))
+                                (t (put base-st dst (cons rk nil)))))
                      (nins (if rw-p (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
                                       (cons (list 'imm-sym (cat cn "__pwf")) (cdr args))
                                       (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins)))
@@ -413487,6 +413544,10 @@ gI U2 ^ !gI0 xA8w
       (if (and (not (null hit)) (eq (nth 0 (nth 1 hit)) 'fbox)) t
         (xa-air-ptw-root-unexp-fbox-p blocks (fx+ b 1) nb nent uses valtbl)))))
 
+;; True when any site in `sites` has kind `'strbuf`.
+(def- xa-air-ptw-sites-has-sb-p (sites)
+  (cond ((null sites) nil) ((eq (nth 5 (car sites)) 'strbuf) t) (t (xa-air-ptw-sites-has-sb-p (cdr sites)))))
+
 ;; Analyze one non-`twins` function as a root (exit-allocating) PTW candidate; returns `(rec psites exits nent)` or nil.
 (def- xa-air-ptw-root-analyze (fn all-names env)
   (let* ((twins (nth 0 env)) (nm (xa-air-fn-name fn)) (nl (len nm)) (at (xa-air-fn-attrs fn))
@@ -413511,6 +413572,7 @@ gI U2 ^ !gI0 xA8w
                  (defs (xa-air-pwf-defs blocks 0 nb nil 0 (map))) (uses (xa-air-pwf-uses blocks 0 nb (map)))
                  (sites (xa-air-pwf-sites blocks 0 nb preds defs uses blkidx nil)))
             (if (or (not (xa-air-ptw-sites-kind-ok-p sites))
+                    (and (xa-air-ptw-sites-has-sb-p sites) (fx< (xa-list-len sites) 4))
                     (and (fx< (xa-list-len sites) 2) (not (xa-air-ptw-root-has-twin-call-p blocks 0 nb twins))))
               nil
               (let* ((rr (xa-air-opt-blks-rpo blocks blkidx)) (rpo (car rr))
@@ -413526,7 +413588,8 @@ gI U2 ^ !gI0 xA8w
                          (vp (if (null est) nil (xa-air-ptw-root-vfp rpo blocks preds est (map) nil env uses vt 16))))
                     (if (null vp) nil
                       (let ((psites (xa-air-ptw-root-proven-sites sites (car vp) nil)))
-                        (if (and (fx< (xa-list-len psites) 2) (fx< (cdr vp) 1)) nil
+                        (if (or (and (fx< (xa-list-len psites) 2) (fx< (cdr vp) 1))
+                                (and (xa-air-ptw-sk-has-sb-p km0) (fx< (xa-list-len psites) 4))) nil
                           (let ((nent (xa-air-ptw-name-entries blocks 0 nb preds (car vp) est (map) (map)))
                                 (rec (vec fn pl vps km0 psites nil blkidx rr preds (map) pm)))
                             (list rec psites (car vp) nent)))))))))))))))
@@ -413561,12 +413624,12 @@ gI U2 ^ !gI0 xA8w
       (let ((tfn2 (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn tfn1 b2))))
         (xa-air-opt-l-cfg-dce (xa-air-opt-bw-fn (xa-air-opt-licm-fn (xa-air-opt-l-fn-core (xa-air-opt-l-cfg-dce tfn2)))))))))
 
-;; Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` (`env = (twins ro-fns retp ext-tc)`).
-(def xa-air-ptw-root-collect (fns all-names env acc)
+;; Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` or `skip-m` (`env = (twins ro-fns retp ext-tc)`).
+(def xa-air-ptw-root-collect (fns all-names env skip-m acc)
   (if (null fns) acc
     (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
-           (ri (if (has (nth 0 env) nm) nil (xa-air-ptw-root-analyze fn all-names env))))
-      (xa-air-ptw-root-collect (cdr fns) all-names env (if (null ri) acc (put acc nm ri))))))
+           (ri (if (or (has (nth 0 env) nm) (has skip-m nm)) nil (xa-air-ptw-root-analyze fn all-names env))))
+      (xa-air-ptw-root-collect (cdr fns) all-names env skip-m (if (null ri) acc (put acc nm ri))))))
 
 ;; Apply root PTW wrappers + twins across `fns`, appending newly built root twins onto `extra` (fail-closed if twin returns nil).
 (def xa-air-ptw-root-apply (fns roots env acc extra)
@@ -413608,6 +413671,7 @@ gI U2 ^ !gI0 xA8w
          (equal nm "rt_b_i32_vec_set") (equal nm "rt_fbip_i32_vec_set") (equal nm "rt_w1d_i32v_copy")) 184)
     ((or (equal nm "rt_b_u8_vec_make") (equal nm "rt_b_u8_vec_from_list")
          (equal nm "rt_b_u8_vec_set") (equal nm "rt_fbip_u8_vec_set") (equal nm "rt_w1d_u8v_copy")) 248)
+    ((xa-set-has nm " rt_b_strbuf_new rt_b_strbuf_clear rt_b_strbuf_push_byte rt_b_strbuf_push_u16 rt_b_strbuf_push_u32 rt_b_strbuf_push_u56 rt_b_strbuf_push_u64 rt_b_strbuf_push_f32 rt_b_strbuf_push_f64 rt_b_strbuf_push_i64 ") 208)
     (t 0)))
 
 ;; Subtag preserved by an identity-on-noop or copy runtime helper `nm` when arg 0 is already proven writable (`-1` = any subtag).
@@ -413616,6 +413680,7 @@ gI U2 ^ !gI0 xA8w
     ((equal nm "rt_tvec_copy_wasm") -1)
     ((or (equal nm "rt_b_u8_vec_copy") (equal nm "rt_fbip_u8_vec_copy")
          (equal nm "rt_b_u8_vec_fill") (equal nm "rt_fbip_u8_vec_fill")) 248)
+    ((xa-set-has nm " rt_fbip_strbuf_clear rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_u16 rt_fbip_strbuf_push_u32 rt_fbip_strbuf_push_u56 rt_fbip_strbuf_push_u64 rt_fbip_strbuf_push_f32 rt_fbip_strbuf_push_f64 rt_fbip_strbuf_push_i64 rt_fbip_strbuf_push_str rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_backref rt_b_strbuf_push_str rt_b_strbuf_push_slice rt_b_strbuf_push_backref ") 208)
     (t 0)))
 
 ;; True when `nm` can enter an arena, sandbox, multicore/actor/future pool, freeze/LOS-share, or JIT/eval context.
@@ -413744,7 +413809,7 @@ gI U2 ^ !gI0 xA8w
                    (t4a (xa-air-term-args t4))
                    (pwf-pidx (if (and pnm (pairp t4a)) (xa-air-ptw-cw-arg-var-idx (cdr t4a) pnm 0) -1)))
               (if (and (fx>= pidx 0) (fx>= pwf-pidx 0)
-                       (or (fx= sub 56) (fx= sub 88) (fx= sub 136) (fx= sub 184) (fx= sub 248))
+                       (or (fx= sub 56) (fx= sub 88) (fx= sub 136) (fx= sub 184) (fx= sub 248) (fx= sub 208))
                        (fx>= (xa-list-len t3a) 2) (eq (car (nth 1 t3a)) 'blk-ref)
                        (equal (str (nth 1 (nth 1 t3a))) "ptw_go")
                        (pairp t4a) (eq (xa-air-v-op-tag (car t4a)) 'imm-sym)
@@ -424031,7 +424096,7 @@ gI U2 ^ !gI0 xA8w
 ;;; `<callee>__pwf`, and running full AIR-L GVN/KB/LICM cleanup.
 
 (def- xa-air-ptw-kind-ok-p (k)
-  (or (eq k 'i64) (eq k 'f64) (eq k 'i32) (eq k 'f32) (eq k 'u8)))
+  (or (eq k 'i64) (eq k 'f64) (eq k 'i32) (eq k 'f32) (eq k 'u8) (eq k 'strbuf)))
 
 (def- xa-air-ptw-kind-str (k)
   (cond
@@ -424040,6 +424105,7 @@ gI U2 ^ !gI0 xA8w
     ((eq k 'i32) "i32-vec")
     ((eq k 'f32) "f32-vec")
     ((eq k 'u8) "u8-vec")
+    ((eq k 'strbuf) "strbuf")
     (t nil)))
 
 (def- xa-air-ptw-trap-rt-p (rtn)
@@ -424051,11 +424117,7 @@ gI U2 ^ !gI0 xA8w
 ;; any returning path, so the entry `rt_w1d_vec_writable` proof holds; `rt_b_vec_ref` is excluded because raw-f64
 ;; structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
 (def- xa-air-ptw-ro-rt-p (rtn)
-  (and (stringp rtn)
-       (or (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_i32_vec_ref")
-           (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
-           (equal rtn "rt_b_char_code_at") (equal rtn "rt_b_u8_vec_eq_range")
-           (equal rtn "rt_b_car") (equal rtn "rt_b_cdr"))))
+  (xa-set-has rtn " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))
 
 (def- xa-air-ptw-fbip-rt-p (rtn)
   (let ((k (xa-air-pwf-rt-kind rtn)))
@@ -424339,7 +424401,8 @@ gI U2 ^ !gI0 xA8w
               (if (not (xa-air-ptw-call-args-ok-p (vec-ref cr 1) (cdr args) st (vec-ref cr 3)))
                 (cons nil st)
                 (let* ((rk (get retp cn))
-                       (st1 (cond ((null dst) st) ((null rk) (xa-air-pwf-kill st dst)) (t (put st dst (cons rk nil))))))
+                       (base-st (if (xa-air-ptw-sk-has-sb-p (vec-ref cr 3)) (map) st))
+                       (st1 (cond ((null dst) base-st) ((null rk) (xa-air-pwf-kill base-st dst)) (t (put base-st dst (cons rk nil))))))
                   (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp))))
              ((has ro-fns cn)
               (xa-air-ptw-xfer-insts insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st) cands ro-fns retp))
@@ -424350,7 +424413,8 @@ gI U2 ^ !gI0 xA8w
                 (ve (if (null v) nil (get st v)))
                 (ok (and (not (null v)) (eq (xa-air-ptw-vk ve) fk))))
            (if (not ok) (cons nil st)
-             (let ((st1 (if (null dst) st (put st dst ve))))
+             (let* ((base-st (if (eq fk 'strbuf) (map) st))
+                    (st1 (if (null dst) base-st (put base-st dst ve))))
                (xa-air-ptw-xfer-insts insts (fx+ i 1) n st1 cands ro-fns retp)))))
         (t (xa-air-ptw-xfer-insts insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st) cands ro-fns retp))))))
 
@@ -424516,7 +424580,11 @@ gI U2 ^ !gI0 xA8w
            (r (get cands nm))
            (fn (vec-ref r 0))
            (blks (xa-air-fn-blocks fn))
-           (worth (or (has called nm) (pairp (vec-ref r 5)) (xa-air-ptw-has-loop-p blks 0 (vec-len blks)))))
+           (has-lp (xa-air-ptw-has-loop-p blks 0 (vec-len blks)))
+           (nsites (xa-list-len (vec-ref r 4)))
+           (worth (if (xa-air-ptw-sk-has-sb-p (vec-ref r 3))
+                    (or (and has-lp (fx>= nsites 3)) (fx>= nsites 6))
+                    (or (has called nm) (pairp (vec-ref r 5)) has-lp))))
       (xa-air-ptw-select-twins (cdr ks) cands called (if worth (put acc nm r) acc)))))
 
 ;; Inline a cold 1-inst `rt_fbip_{i32,u8}_vec_set` fallback block inside `<fn>__pwf` into zero-alloc `nogc` AIR-L
@@ -425228,7 +425296,7 @@ gI U2 ^ !gI0 xA8w
                   (xa-air-ptw-select-twins (map-keys conv) conv (xa-air-ptw-called-set (map-keys conv) conv (map)) (map))))
          (ext-tc (if (fx= (map-len conv) 0) (map) (xa-air-ptw-ext-tc-set conv ro-fns (map) 16)))
          (renv (list twins ro-fns retp ext-tc))
-         (roots (xa-air-ptw-root-collect fns all-names renv (map)))
+         (roots (xa-air-ptw-root-collect fns all-names renv conv (map)))
          (f1 (if (fx= (map-len twins) 0) fns (xa-air-ptw-apply-fns fns twins conv ro-fns retp nil nil))))
     (if (fx= (map-len roots) 0) f1 (xa-air-ptw-root-apply f1 roots renv nil nil))))
 
@@ -426569,8 +426637,8 @@ gI U2 ^ !gI0 xA8w
          (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
                 (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
                 (ve (if (null v) nil (get st v)))
-                (st1 (if (and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst))) (put st dst ve)
-                       (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st))))
+                (st1 (if (and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst))) (put (if (eq fk 'strbuf) (map) st) dst ve)
+                       (if (eq fk 'strbuf) (map) (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))
            (xa-air-ptw-local-xfer insts (fx+ i 1) n st1)))
         (t (xa-air-ptw-local-xfer insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))))
 
@@ -454246,9 +454314,9 @@ gI U2 ^ !gI0 xA8w
                                (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk ts))))
                           (xa-air-opt-par-strip-idx (cdr m) nil))))
                  (mid (xa-air-ptw-mod-pass-safe pre mod-data)))
-            (if (eq mid pre) (list hfuncs nil nil)
+            (if (eq mid pre) (list (cdr pt) (xa-air-ipa-svnm-promote-x64 pre) nil)
               (let ((keep (xa-air-pwf-ptw-chained mid (xa-air-pwf-ptw-twin-set mid all-m (map)) (map))))
-                (if (fx= (map-len keep) 0) (list hfuncs nil nil)
+                (if (fx= (map-len keep) 0) (list (cdr pt) (xa-air-ipa-svnm-promote-x64 pre) nil)
                   (let* ((mk (xa-air-pwf-ptw-filter-mark mid all-m keep (xa-air-wproof-fn-map-add pre (map)) nil nil))
                          (lfns1 (xa-air-ipa-svnm-promote-x64 (car mk))))
                     (list (cdr pt) lfns1 (cdr mk))))))))))))

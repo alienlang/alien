@@ -2716,7 +2716,8 @@ func xaAirPtwKindOkP(k any) any {
 		alEq(k, alSym("f64")) ||
 		alEq(k, alSym("i32")) ||
 		alEq(k, alSym("f32")) ||
-		alEq(k, alSym("u8")))
+		alEq(k, alSym("u8")) ||
+		alEq(k, alSym("strbuf")))
 }
 
 // local
@@ -2731,6 +2732,8 @@ func xaAirPtwKindStr(k any) any {
 		return "f32-vec"
 	} else if alEq(k, alSym("u8")) {
 		return "u8-vec"
+	} else if alEq(k, alSym("strbuf")) {
+		return "strbuf"
 	} else {
 		return nil
 	}
@@ -2766,16 +2769,10 @@ func xaAirPtwTrapRtP(rtn any) any {
 // structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
 // local
 func xaAirPtwRoRtP(rtn any) any {
-	return (stringp(rtn) &&
-		(alEqual(rtn, "rt_b_u8_vec_ref") ||
-			alEqual(rtn, "rt_b_i32_vec_ref") ||
-			alEqual(rtn, "rt_b_u8_vec_u16_at") ||
-			alEqual(rtn, "rt_b_u8_vec_u32_at") ||
-			alEqual(rtn, "rt_b_u8_vec_u56_at") ||
-			alEqual(rtn, "rt_b_char_code_at") ||
-			alEqual(rtn, "rt_b_u8_vec_eq_range") ||
-			alEqual(rtn, "rt_b_car") ||
-			alEqual(rtn, "rt_b_cdr")))
+	return xaSetHas(
+		rtn,
+		" rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr ",
+	)
 }
 
 // local
@@ -3311,13 +3308,14 @@ func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, roFns any, re
 					return alCons(nil, st)
 				} else {
 					rk := alGet(retp, cn)
+					baseSt := func() any { if alTruthy(xaAirPtwSkHasSbP(alVecRef(cr, 3))) { return map[any]any{} }; return st }()
 					st1 := func() any {
 						if (dst == nil) {
-							return st
+							return baseSt
 						} else if (rk == nil) {
-							return xaAirPwfKill(st, dst)
+							return xaAirPwfKill(baseSt, dst)
 						} else {
-							return alPut(st, dst, alCons(rk, nil))
+							return alPut(baseSt, dst, alCons(rk, nil))
 						}
 					}()
 					return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
@@ -3343,7 +3341,8 @@ func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, roFns any, re
 			if (!alTruthy(ok)) {
 				return alCons(nil, st)
 			} else {
-				st1 := func() any { if (dst == nil) { return st }; return alPut(st, dst, ve) }()
+				baseSt := func() any { if alEq(fk, alSym("strbuf")) { return map[any]any{} }; return st }()
+				st1 := func() any { if (dst == nil) { return baseSt }; return alPut(baseSt, dst, ve) }()
 				return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
 			}
 		} else {
@@ -3745,12 +3744,20 @@ func xaAirPtwSelectTwins(ks any, cands any, called any, acc any) any {
 		r := alGet(cands, nm)
 		fn := alVecRef(r, 0)
 		blks := xaAirFnBlocks(fn)
-		worth := alOr(
-			alHas(called, nm),
-			func() any {
-				return alOr(pairp(alVecRef(r, 5)), func() any { return xaAirPtwHasLoopP(blks, 0, alLen(blks)) })
-			},
-		)
+		hasLp := xaAirPtwHasLoopP(blks, 0, alLen(blks))
+		nsites := xaListLen(alVecRef(r, 4))
+		worth := func() any {
+			if alTruthy(xaAirPtwSkHasSbP(alVecRef(r, 3))) {
+				return alOr(alAnd(hasLp, func() any { return (nsites >= 3) }), func() any { return (nsites >= 6) })
+			} else {
+				return alOr(
+					alHas(called, nm),
+					func() any {
+						return alOr(pairp(alVecRef(r, 5)), func() any { return hasLp })
+					},
+				)
+			}
+		}()
 		return xaAirPtwSelectTwins(
 			alTail(ks),
 			cands,
@@ -5935,7 +5942,7 @@ func xaAirPtwModPass(fns any, modData any) any {
 	}()
 	extTc := func() any { if (alLen(conv) == 0) { return map[any]any{} }; return xaAirPtwExtTcSet(conv, roFns, map[any]any{}, 16) }()
 	renv := []any{twins, roFns, retp, extTc}
-	roots := xaAirPtwRootCollect(fns, allNames, renv, map[any]any{})
+	roots := xaAirPtwRootCollect(fns, allNames, renv, conv, map[any]any{})
 	f1 := func() any { if (alLen(twins) == 0) { return fns }; return xaAirPtwApplyFns(fns, twins, conv, roFns, retp, nil, nil) }()
 	if (alLen(roots) == 0) {
 		return f1

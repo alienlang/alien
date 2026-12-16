@@ -3993,11 +3993,11 @@ fun xaAirPwfPtwParPrep(hfuncs: Any?, dataKinds: Any?, modData: Any?, flm0: Any?)
             }
             val mid = xaAirPtwModPassSafe(pre, modData)
             if (mid == pre) {
-                return listOf(hfuncs, null, null)
+                return listOf(pt.second, xaAirIpaSvnmPromoteX64(pre), null)
             } else {
                 val keep = xaAirPwfPtwChained(mid, xaAirPwfPtwTwinSet(mid, allM, emptyMap()), emptyMap())
                 if (keep.size == 0L) {
-                    return listOf(hfuncs, null, null)
+                    return listOf(pt.second, xaAirIpaSvnmPromoteX64(pre), null)
                 } else {
                     val mk = xaAirPwfPtwFilterMark(mid, allM, keep, xaAirWproofFnMapAdd(pre, emptyMap()), null, null)
                     val lfns1 = xaAirIpaSvnmPromoteX64(mk.first)

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 203 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5379,20 +5379,126 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
   return al_and(
     al_is_str(rtn),
     [&]() -> AlVal {
-      return (al_string_eq_at(rtn, int64_t{0}, "rt_err_") ||
-        al_string_eq_at(rtn, int64_t{0}, "rt_prim_oob") ||
-        al_string_eq_at(rtn, int64_t{0}, "rt_w1d_err_") ||
-        al_equal(rtn, "rt_sb_stack_err") ||
-        al_equal(rtn, "rt_b_u8_vec_ref") ||
-        al_equal(rtn, "rt_b_i32_vec_ref") ||
-        al_equal(rtn, "rt_b_u8_vec_u16_at") ||
-        al_equal(rtn, "rt_b_u8_vec_u32_at") ||
-        al_equal(rtn, "rt_b_u8_vec_u56_at") ||
-        al_equal(rtn, "rt_b_u8_vec_len") ||
-        al_equal(rtn, "rt_b_i32_vec_len") ||
-        al_equal(rtn, "rt_b_i64_vec_len") ||
-        al_equal(rtn, "rt_b_f64_vec_len") ||
-        al_equal(rtn, "rt_b_f32_vec_len"));
+      return al_or(
+        al_string_eq_at(rtn, int64_t{0}, "rt_err_"),
+        [&]() -> AlVal {
+          return al_or(
+            al_string_eq_at(rtn, int64_t{0}, "rt_prim_oob"),
+            [&]() -> AlVal {
+              return al_or(
+                al_string_eq_at(rtn, int64_t{0}, "rt_w1d_err_"),
+                [&]() -> AlVal {
+                  return al_or(
+                    al_equal(rtn, "rt_sb_stack_err"),
+                    [&]() -> AlVal {
+                      return xa_set_has(
+                        rtn,
+                        " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True when `insts[i..n)` contains an `l.mul` (high-latency multiply or multi-LEA chain).
+// local
+[[nodiscard]] AlVal xa_air_opt_l_ic_has_mul_p(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto o = xa_air_inst_op(al_vec_ref(insts, i));
+    return al_equal(al_if(al_is_str(o), [&]() { return o; }, [&]() { return al_str(o); }), "l.mul");
+  }())) {
+    return true;
+  } else {
+    return xa_air_opt_l_ic_has_mul_p(insts, al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// True when `op` is an ordered comparison (threshold/monotonic guard rather than equality).
+// local
+[[nodiscard]] AlVal xa_air_opt_l_ic_ord_cmp_p(auto op) {
+  return xa_set_has(op, " l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ");
+}
+
+/// Find the single-destination instruction in `insts[i..n)` defining SSA name `nm`, else nil.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_ic_find_def(auto insts, auto i, auto n, auto nm) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto ds = xa_air_inst_dsts(ins);
+    if (al_is_pair(ds) && al_is_null(al_tail(ds)) && al_equal(xa_air_v_dst_name(al_head(ds)), nm)) {
+      return ins;
+    } else {
+      return xa_air_opt_l_ic_find_def(insts, al_fx_add(i, int64_t{1}), n, nm);
+    }
+  }
+}
+
+/// True when any `(var v)` in `bypass-args` is tested by `cmp-args` and consumed inside `arm-insts`.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_ic_self_guard_p(auto bypass_args, auto cmp_args, auto arm_insts, auto na) {
+  if (al_is_null(bypass_args)) {
+    return nullptr;
+  } else if (al_eq(xa_air_v_op_tag(al_head(bypass_args)), al_sym("var")) &&
+    al_truthy([&]() -> AlVal {
+      const auto vn = xa_air_v_op_arg1(al_head(bypass_args));
+      return al_and(
+        xa_air_w13b_flat_ops_has_var_p(cmp_args, vn),
+        [&]() -> AlVal {
+          return xa_air_opt_l_ic_vec_uses_p(arm_insts, int64_t{0}, na, vn);
+        }
+      );
+    }())) {
+    return true;
+  } else {
+    return xa_air_opt_l_ic_self_guard_p(al_tail(bypass_args), cmp_args, arm_insts, na);
+  }
+}
+
+/// Refuse triangle if-conversion on a threshold-guarded multiplicative recurrence (`if (v <= MAX) v = f_mul(v, ...)`)
+/// where `cmov` adds a cycle to the serial loop-carried critical path and speculatively runs the multiply.
+[[nodiscard]] AlVal xa_air_opt_l_ic_mul_guard_p(auto blk, auto arm_insts, auto c_name, auto bypass_args) {
+  const auto na = al_len(arm_insts);
+  return al_and(
+    (na > int64_t{0}),
+    [&]() -> AlVal {
+      return al_and(
+        xa_air_opt_l_ic_has_mul_p(arm_insts, int64_t{0}, na),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto pi = xa_air_blk_insts(blk);
+            const auto ci = xa_air_opt_l_ic_find_def(pi, int64_t{0}, al_len(pi), c_name);
+            const auto co = [&]() -> AlVal {
+              if (al_is_null(ci)) {
+                return "";
+              } else {
+                const auto o = xa_air_inst_op(ci);
+                if (al_is_str(o)) {
+                  return o;
+                } else {
+                  return al_str(o);
+                }
+              }
+            }();
+            return al_and(
+              xa_air_opt_l_ic_ord_cmp_p(co),
+              [&]() -> AlVal {
+                return xa_air_opt_l_ic_self_guard_p(bypass_args, xa_air_inst_args(ci), arm_insts, na);
+              }
+            );
+          }();
+        }
+      );
     }
   );
 }

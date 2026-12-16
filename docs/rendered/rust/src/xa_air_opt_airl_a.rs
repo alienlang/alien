@@ -2475,7 +2475,8 @@ fn xa_air_pwf_ptw_elig_p(fn_: Val) -> Val {
     }
 }
 
-/// Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+/// Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+/// Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 // local
 fn xa_air_pwf_ptw_scan_insts(insts: Val, i: Val, n: Val, fb: Val, cs: Val) -> Val {
     if (i >= n) {
@@ -2486,7 +2487,8 @@ fn xa_air_pwf_ptw_scan_insts(insts: Val, i: Val, n: Val, fb: Val, cs: Val) -> Va
         let args = xa_air_inst_args(ins);
         if (op == "call.rt") {
             let k = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
-            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, (if al_truthy(&(fb)) { fb } else { ((!k.is_none()) && (!(al_eq(k, sym("strbuf"))))) }), cs)
+            let fb1 = (if (fb < 0) { fb } else { (if k.is_none() { fb } else { (if al_eq(k, sym("strbuf")) { al_wrap((fb + 1)) } else { -1 }) }) });
+            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb1, cs)
         } else if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "h.clo.new")) {
             let cn = xa_air_v_callee_name(args);
             xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, (if stringp(cn) { cons(cn, cs) } else { cs }))
@@ -2496,7 +2498,7 @@ fn xa_air_pwf_ptw_scan_insts(insts: Val, i: Val, n: Val, fb: Val, cs: Val) -> Va
     }
 }
 
-/// Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+/// Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 // local
 fn xa_air_pwf_ptw_scan_blks(blks: Val, b: Val, nb: Val, fb: Val, cs: Val) -> Val {
     if (b >= nb) {
@@ -2540,8 +2542,18 @@ fn xa_air_pwf_ptw_scan_all(fns: Val, all_m: Val, rev: Val, seeds: Val) -> Val {
             xa_air_pwf_ptw_scan_all(tail(fns), am, rev, seeds)
         } else {
             let bs = xa_air_fn_blocks(fn_);
-            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, bs.len(), None, None);
-            xa_air_pwf_ptw_scan_all(tail(fns), am, xa_air_pwf_ptw_add_rev(tail(sr), nm, rev), (if al_truthy(&(head(sr))) { cons(nm, seeds) } else { seeds }))
+            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, bs.len(), 0, None);
+            let fb = head(sr);
+            let is_seed = if (fb < 0) {
+                true
+            } else {
+                if (fb >= 6) {
+                    true
+                } else {
+                    (if (fb >= 3) { xa_air_ptw_has_loop_p(bs, 0, bs.len()) } else { None })
+                }
+            };
+            xa_air_pwf_ptw_scan_all(tail(fns), am, xa_air_pwf_ptw_add_rev(tail(sr), nm, rev), (if al_truthy(&(is_seed)) { cons(nm, seeds) } else { seeds }))
         }
     }
 }
@@ -2584,13 +2596,7 @@ fn xa_air_pwf_pu_pvec_p(pu: Val) -> Val {
         None
     } else {
         let x = head(pu);
-        if (stringp(x) &&
-            ((x == "i64-vec") ||
-                (x == "f64-vec") ||
-                (x == "i32-vec") ||
-                (x == "f32-vec") ||
-                (x == "u8-vec") ||
-                (x == "!any"))) {
+        if (stringp(x) && al_truthy(&(xa_set_has(x, " i64-vec f64-vec i32-vec f32-vec u8-vec !any ")))) {
             true
         } else {
             xa_air_pwf_pu_pvec_p(tail(pu))
@@ -2661,7 +2667,7 @@ fn xa_air_pwf_ptw_chained(fns: Val, twm: Val, acc: Val) -> Val {
             };
             xa_air_pwf_ptw_chained(tail(fns), twm, (if al_truthy(&(keep_st)) { map_put(acc, twn, true) } else { acc }))
         } else {
-            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, nb, None, None);
+            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, nb, 0, None);
             xa_air_pwf_ptw_chained(tail(fns), twm, xa_air_pwf_ptw_mark_cs(tail(sr), nm, twm, acc))
         }
     }

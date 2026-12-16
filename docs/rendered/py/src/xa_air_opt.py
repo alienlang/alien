@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 198 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 203 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3398,37 +3398,93 @@ def xa_air_pwf_ro_rt_ok_p(rtn):
                 lambda: al_or(
                     string_eq_at(rtn, 0, "rt_w1d_err_"),
                     lambda: (
-                        al_equal(rtn, "rt_sb_stack_err") or
-                        (
-                            al_equal(rtn, "rt_b_u8_vec_ref") or
-                            (
-                                al_equal(rtn, "rt_b_i32_vec_ref") or
-                                (
-                                    al_equal(rtn, "rt_b_u8_vec_u16_at") or
-                                    (
-                                        al_equal(rtn, "rt_b_u8_vec_u32_at") or
-                                        (
-                                            al_equal(rtn, "rt_b_u8_vec_u56_at") or
-                                            (
-                                                al_equal(rtn, "rt_b_u8_vec_len") or
-                                                (
-                                                    al_equal(rtn, "rt_b_i32_vec_len") or
-                                                    (
-                                                        al_equal(rtn, "rt_b_i64_vec_len") or
-                                                        (al_equal(rtn, "rt_b_f64_vec_len") or al_equal(rtn, "rt_b_f32_vec_len"))
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                        True
+                        if al_equal(rtn, "rt_sb_stack_err")
+                        else xa_set_has(
+                            rtn,
+                            " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
                         )
                     )
                 )
             )
         )
         if stringp(rtn)
+        else None
+    )
+
+# True when `insts[i..n)` contains an `l.mul` (high-latency multiply or multi-LEA chain).
+# local
+def xa_air_opt_l_ic_has_mul_p(insts, i, n):
+    if (i >= n):
+        return None
+    elif al_truthy((
+        lambda o:
+            al_equal((o if stringp(o) else str(o)), "l.mul")
+    )(xa_air_inst_op(al_vec_ref(insts, i)))):
+        return True
+    else:
+        return xa_air_opt_l_ic_has_mul_p(insts, al_wrap((i + 1)), n)
+
+# True when `op` is an ordered comparison (threshold/monotonic guard rather than equality).
+# local
+def xa_air_opt_l_ic_ord_cmp_p(op):
+    return xa_set_has(op, " l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+
+# Find the single-destination instruction in `insts[i..n)` defining SSA name `nm`, else nil.
+# local
+def xa_air_opt_l_ic_find_def(insts, i, n, nm):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if (pairp(ds) and (tail(ds) is None) and al_equal(xa_air_v_dst_name(head(ds)), nm)):
+            return ins
+        else:
+            return xa_air_opt_l_ic_find_def(insts, al_wrap((i + 1)), n, nm)
+
+# True when any `(var v)` in `bypass-args` is tested by `cmp-args` and consumed inside `arm-insts`.
+# local
+def xa_air_opt_l_ic_self_guard_p(bypass_args, cmp_args, arm_insts, na):
+    if (bypass_args is None):
+        return None
+    elif (al_eq(xa_air_v_op_tag(head(bypass_args)), sym("var")) and
+        al_truthy((
+            lambda vn:
+                (
+                    xa_air_opt_l_ic_vec_uses_p(arm_insts, 0, na, vn)
+                    if al_truthy(xa_air_w13b_flat_ops_has_var_p(cmp_args, vn))
+                    else None
+                )
+        )(xa_air_v_op_arg1(head(bypass_args))))):
+        return True
+    else:
+        return xa_air_opt_l_ic_self_guard_p(tail(bypass_args), cmp_args, arm_insts, na)
+
+# Refuse triangle if-conversion on a threshold-guarded multiplicative recurrence (`if (v <= MAX) v = f_mul(v, ...)`)
+# where `cmov` adds a cycle to the serial loop-carried critical path and speculatively runs the multiply.
+def xa_air_opt_l_ic_mul_guard_p(blk, arm_insts, c_name, bypass_args):
+    na = al_len(arm_insts)
+    return (
+        (
+            (
+                lambda pi:
+                    (
+                        lambda ci:
+                            (
+                                lambda co:
+                                    (
+                                        xa_air_opt_l_ic_self_guard_p(bypass_args, xa_air_inst_args(ci), arm_insts, na)
+                                        if al_truthy(xa_air_opt_l_ic_ord_cmp_p(co))
+                                        else None
+                                    )
+                            )(("" if (ci is None) else (lambda o: (o if stringp(o) else str(o)))(xa_air_inst_op(ci))))
+                    )(xa_air_opt_l_ic_find_def(pi, 0, al_len(pi), c_name))
+            )(xa_air_blk_insts(blk))
+            if al_truthy(xa_air_opt_l_ic_has_mul_p(arm_insts, 0, na))
+            else None
+        )
+        if (na > 0)
         else None
     )
 

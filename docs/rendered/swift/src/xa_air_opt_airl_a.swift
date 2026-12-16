@@ -3472,7 +3472,8 @@ private func xaAirPwfPtwEligP(_ fn: Any?) -> Any? {
         xaAirPwfPtwValParamP(xaAirBlkParams(bs[0])) != nil)
 }
 
-/// Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+/// Scan AIR-H instructions `i..n-1` for packed-vector/strbuf FBIP writes and direct call or closure-capture targets.
+/// Encodes `fb` as `-1` once any packed-vector FBIP op is seen, else the count of `strbuf` FBIP ops (seeded at `>= 3`).
 private func xaAirPwfPtwScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fb: Any?, _ cs: Any?) -> Any? {
     if i >= n {
         return (fb, cs)
@@ -3482,7 +3483,18 @@ private func xaAirPwfPtwScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fb: Any
         let args = xaAirInstArgs(ins)
         if op == "call.rt" {
             let k = xaAirPwfRtKind(xaAirVCalleeName(args))
-            return xaAirPwfPtwScanInsts(insts, i + 1, n, (fb != nil || (k != nil && !(k == "strbuf"))), cs)
+            let fb1 = ({
+                if fb < 0 {
+                    return fb
+                } else if k == nil {
+                    return fb
+                } else if k == "strbuf" {
+                    return fb + 1
+                } else {
+                    return -1
+                }
+            }())
+            return xaAirPwfPtwScanInsts(insts, i + 1, n, fb1, cs)
         } else if (xaAirVCallOpP(op) != nil || op == "h.clo.new") {
             let cn = xaAirVCalleeName(args)
             return xaAirPwfPtwScanInsts(insts, i + 1, n, fb, (stringp(cn) ? (cn, cs) : cs))
@@ -3492,7 +3504,7 @@ private func xaAirPwfPtwScanInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ fb: Any
     }
 }
 
-/// Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+/// Scan AIR-H blocks `b..nb-1` for packed-vector/strbuf FBIP writes and direct/tailcall/closure targets.
 private func xaAirPwfPtwScanBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ fb: Any?, _ cs: Any?) -> Any? {
     if b >= nb {
         return (fb, cs)
@@ -3533,12 +3545,14 @@ private func xaAirPwfPtwScanAll(_ fns: Any?, _ allM: Any?, _ rev: Any?, _ seeds:
             return xaAirPwfPtwScanAll(fns.1, am, rev, seeds)
         } else {
             let bs = xaAirFnBlocks(fn)
-            let sr = xaAirPwfPtwScanBlks(bs, 0, Int64(bs.count), nil, nil)
+            let sr = xaAirPwfPtwScanBlks(bs, 0, Int64(bs.count), 0, nil)
+            let fb = sr.0
+            let isSeed = (fb < 0 || fb >= 6 || (fb >= 3 && (xaAirPtwHasLoopP(bs, 0, Int64(bs.count))) != nil))
             return xaAirPwfPtwScanAll(
                 fns.1,
                 am,
                 xaAirPwfPtwAddRev(sr.1, nm, rev),
-                (sr.0 != nil ? (nm, seeds) : seeds)
+                (isSeed != nil ? (nm, seeds) : seeds)
             )
         }
     }
@@ -3585,13 +3599,7 @@ private func xaAirPwfPuPvecP(_ pu: Any?) -> Any? {
         return nil
     } else {
         let x = pu.0
-        if (stringp(x) &&
-            (x == "i64-vec" ||
-                x == "f64-vec" ||
-                x == "i32-vec" ||
-                x == "f32-vec" ||
-                x == "u8-vec" ||
-                x == "!any")) {
+        if (stringp(x) && (xaSetHas(x, " i64-vec f64-vec i32-vec f32-vec u8-vec !any ")) != nil) {
             return true
         } else {
             return xaAirPwfPuPvecP(pu.1)
@@ -3661,7 +3669,7 @@ private func xaAirPwfPtwChained(_ fns: Any?, _ twm: Any?, _ acc: Any?) -> Any? {
                 (keepSt != nil ? acc.merging([twn: true]) { _, new in new } : acc)
             )
         } else {
-            let sr = xaAirPwfPtwScanBlks(bs, 0, nb, nil, nil)
+            let sr = xaAirPwfPtwScanBlks(bs, 0, nb, 0, nil)
             return xaAirPwfPtwChained(fns.1, twm, xaAirPwfPtwMarkCs(sr.1, nm, twm, acc))
         }
     }

@@ -2505,7 +2505,6 @@ def xa_air_opt_l_ic_strip_inst(ins):
         return xa_air_mk_inst(xa_air_inst_dsts(ins), op0, xa_air_inst_args(ins), None, xa_air_inst_src(ins), None)
 
 # True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-# local
 def xa_air_opt_l_ic_vec_uses_p(insts, i, n, nm):
     if (i >= n):
         return None
@@ -2948,7 +2947,9 @@ def xa_air_opt_l_ic_try_blk(blk, b, blocks, blkidx, valtbl, ic, dead, mod_m, n, 
                 bj = be
                 jps = xa_air_blk_params(bj)
                 ti = xa_air_blk_insts(bt)
-                if (pairp(jps) and (xa_list_len(jps) <= 2)):
+                if (pairp(jps) and
+                    (xa_list_len(jps) <= 2) and
+                    (not al_truthy(xa_air_opt_l_ic_mul_guard_p(blk, ti, c_name, e_ea)))):
                     tm1 = xa_air_opt_l_ic_arm_types(ti, 0, al_len(ti), {})
                     fm1 = xa_air_opt_l_ic_arm_fix(ti, 0, al_len(ti), valtbl, {})
                     sr = xa_air_opt_l_ic_build_sels(c_op, jps, tail(tj), e_ea, src, valtbl, blkidx, tm1, fm1, n, used, None, None)
@@ -2979,7 +2980,9 @@ def xa_air_opt_l_ic_try_blk(blk, b, blocks, blkidx, valtbl, ic, dead, mod_m, n, 
                 bj = bt
                 jps = xa_air_blk_params(bj)
                 ei = xa_air_blk_insts(be)
-                if (pairp(jps) and (xa_list_len(jps) <= 2)):
+                if (pairp(jps) and
+                    (xa_list_len(jps) <= 2) and
+                    (not al_truthy(xa_air_opt_l_ic_mul_guard_p(blk, ei, c_name, t_ea)))):
                     tm1 = xa_air_opt_l_ic_arm_types(ei, 0, al_len(ei), {})
                     fm1 = xa_air_opt_l_ic_arm_fix(ei, 0, al_len(ei), valtbl, {})
                     sr = xa_air_opt_l_ic_build_sels(c_op, jps, t_ea, tail(ej), src, valtbl, blkidx, tm1, fm1, n, used, None, None)

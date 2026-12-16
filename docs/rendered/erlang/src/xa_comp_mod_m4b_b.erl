@@ -4583,11 +4583,11 @@ xa_air_pwf_ptw_par_prep(Hfuncs, DataKinds, ModData, Flm0) ->
                     end,
                     Mid = xa_air_ptw_mod_pass_safe(Pre, ModData),
                     case (Mid =:= Pre) of
-                        true -> [Hfuncs, nil, nil];
+                        true -> [al_cdr(Pt), xa_air_ipa_svnm_promote_x64(Pre), nil];
                         false ->
                             Keep = xa_air_pwf_ptw_chained(Mid, xa_air_pwf_ptw_twin_set(Mid, AllM, #{}), #{}),
                             case (al_len(Keep) =:= 0) of
-                                true -> [Hfuncs, nil, nil];
+                                true -> [al_cdr(Pt), xa_air_ipa_svnm_promote_x64(Pre), nil];
                                 false ->
                                     Mk = xa_air_pwf_ptw_filter_mark(Mid, AllM, Keep, xa_air_wproof_fn_map_add(Pre, #{}), nil, nil),
                                     Lfns1 = xa_air_ipa_svnm_promote_x64(al_car(Mk)),

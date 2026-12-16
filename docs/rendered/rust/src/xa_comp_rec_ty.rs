@@ -1717,9 +1717,13 @@ fn xa_air_ptw_local_xfer(insts: Val, i: Val, n: Val, st: Val) -> Val {
             let v = (if (pairp(args) && pairp(tail(args))) { xa_air_pwf_var(nth(1, args)) } else { None });
             let ve = (if v.is_none() { None } else { st.get(v) });
             let st1 = if ((!v.is_none()) && al_eq(xa_air_ptw_vk(ve), fk) && (!dst.is_none())) {
-                map_put(st, dst, ve)
+                map_put((if al_eq(fk, sym("strbuf")) { HashMap::new() } else { st }), dst, ve)
             } else {
-                xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st)
+                if al_eq(fk, sym("strbuf")) {
+                    HashMap::new()
+                } else {
+                    xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st)
+                }
             };
             xa_air_ptw_local_xfer(insts, al_wrap((i + 1)), n, st1)
         } else {

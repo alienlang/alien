@@ -2396,7 +2396,10 @@ fn xa_air_ptw_kind_ok_p(k: Val) -> Val {
         al_eq(k, sym("i64")) ||
         (
             al_eq(k, sym("f64")) ||
-            (al_eq(k, sym("i32")) || (al_eq(k, sym("f32")) || al_eq(k, sym("u8"))))
+            (
+                al_eq(k, sym("i32")) ||
+                (al_eq(k, sym("f32")) || (al_eq(k, sym("u8")) || al_eq(k, sym("strbuf"))))
+            )
         )
     )
 }
@@ -2413,6 +2416,8 @@ fn xa_air_ptw_kind_str(k: Val) -> Val {
         "f32-vec"
     } else if al_eq(k, sym("u8")) {
         "u8-vec"
+    } else if al_eq(k, sym("strbuf")) {
+        "strbuf"
     } else {
         None
     }
@@ -2442,27 +2447,9 @@ fn xa_air_ptw_trap_rt_p(rtn: Val) -> Val {
 /// structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
 // local
 fn xa_air_ptw_ro_rt_p(rtn: Val) -> Val {
-    (
-        stringp(rtn) &&
-        (
-            (rtn == "rt_b_u8_vec_ref") ||
-            (
-                (rtn == "rt_b_i32_vec_ref") ||
-                (
-                    (rtn == "rt_b_u8_vec_u16_at") ||
-                    (
-                        (rtn == "rt_b_u8_vec_u32_at") ||
-                        (
-                            (rtn == "rt_b_u8_vec_u56_at") ||
-                            (
-                                (rtn == "rt_b_char_code_at") ||
-                                ((rtn == "rt_b_u8_vec_eq_range") || ((rtn == "rt_b_car") || (rtn == "rt_b_cdr")))
-                            )
-                        )
-                    )
-                )
-            )
-        )
+    xa_set_has(
+        rtn,
+        " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
     )
 }
 
@@ -2956,7 +2943,8 @@ fn xa_air_ptw_xfer_insts(insts: Val, i: Val, n: Val, st: Val, cands: Val, ro_fns
                     cons(None, st)
                 } else {
                     let rk = retp.get(cn);
-                    let st1 = (if dst.is_none() { st } else { (if rk.is_none() { xa_air_pwf_kill(st, dst) } else { map_put(st, dst, cons(rk, None)) }) });
+                    let base_st = (if al_truthy(&(xa_air_ptw_sk_has_sb_p(cr[3]))) { HashMap::new() } else { st });
+                    let st1 = (if dst.is_none() { base_st } else { (if rk.is_none() { xa_air_pwf_kill(base_st, dst) } else { map_put(base_st, dst, cons(rk, None)) }) });
                     xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
                 }
             } else if ro_fns.contains_key(cn) {
@@ -2972,7 +2960,8 @@ fn xa_air_ptw_xfer_insts(insts: Val, i: Val, n: Val, st: Val, cands: Val, ro_fns
             if (!al_truthy(&(ok))) {
                 cons(None, st)
             } else {
-                let st1 = (if dst.is_none() { st } else { map_put(st, dst, ve) });
+                let base_st = (if al_eq(fk, sym("strbuf")) { HashMap::new() } else { st });
+                let st1 = (if dst.is_none() { base_st } else { map_put(base_st, dst, ve) });
                 xa_air_ptw_xfer_insts(insts, al_wrap((i + 1)), n, st1, cands, ro_fns, retp)
             }
         } else {
@@ -3231,10 +3220,12 @@ fn xa_air_ptw_select_twins(ks: Val, cands: Val, called: Val, acc: Val) -> Val {
         let r = cands.get(nm);
         let fn_ = r[0];
         let blks = xa_air_fn_blocks(fn_);
-        let worth = if called.contains_key(nm) {
-            true
+        let has_lp = xa_air_ptw_has_loop_p(blks, 0, blks.len());
+        let nsites = xa_list_len(r[4]);
+        let worth = if al_truthy(&(xa_air_ptw_sk_has_sb_p(r[3]))) {
+            al_or((if al_truthy(&(has_lp)) { (nsites >= 3) } else { None }), || (nsites >= 6))
         } else {
-            (if pairp(r[5]) { true } else { xa_air_ptw_has_loop_p(blks, 0, blks.len()) })
+            (if called.contains_key(nm) { true } else { (if pairp(r[5]) { true } else { has_lp }) })
         };
         xa_air_ptw_select_twins(tail(ks), cands, called, (if al_truthy(&(worth)) { map_put(acc, nm, r) } else { acc }))
     }
@@ -5228,7 +5219,7 @@ pub fn xa_air_ptw_mod_pass(fns: Val, mod_data: Val) -> Val {
         xa_air_ptw_ext_tc_set(conv, ro_fns, HashMap::new(), 16)
     };
     let renv = vec![twins, ro_fns, retp, ext_tc];
-    let roots = xa_air_ptw_root_collect(fns, all_names, renv, HashMap::new());
+    let roots = xa_air_ptw_root_collect(fns, all_names, renv, conv, HashMap::new());
     let f1 = if (twins.len() == 0) {
         fns
     } else {

@@ -2875,8 +2875,7 @@ function xaAirOptLIcStripInst(ins: unknown): unknown {
 }
 
 /** True when any instruction in `insts[i..n-1]` uses `(var nm)`. */
-// local
-function xaAirOptLIcVecUsesP(insts: unknown, i: unknown, n: unknown, nm: unknown): unknown {
+export function xaAirOptLIcVecUsesP(insts: unknown, i: unknown, n: unknown, nm: unknown): unknown {
   if ((i >= n)) {
     return null;
   } else if (al_truthy(xaAirW13bFlatOpsHasVarP(xaAirInstArgs(al_vec_ref(insts, i)), nm))) {
@@ -3386,7 +3385,9 @@ function xaAirOptLIcTryBlk(blk: unknown, b: unknown, blocks: unknown, blkidx: un
         const bj = be;
         const jps = xaAirBlkParams(bj);
         const ti = xaAirBlkInsts(bt);
-        if ((pairp(jps) && (xaListLen(jps) <= 2n))) {
+        if ((pairp(jps) &&
+          (xaListLen(jps) <= 2n) &&
+          (!(al_truthy(xaAirOptLIcMulGuardP(blk, ti, cName, eEa)))))) {
           const tm1 = xaAirOptLIcArmTypes(ti, 0n, al_len(ti), new Map());
           const fm1 = xaAirOptLIcArmFix(ti, 0n, al_len(ti), valtbl, new Map());
           const sr = xaAirOptLIcBuildSels(cOp, jps, tail(tj), eEa, src, valtbl, blkidx, tm1, fm1, n, used, null, null);
@@ -3416,7 +3417,9 @@ function xaAirOptLIcTryBlk(blk: unknown, b: unknown, blocks: unknown, blkidx: un
         const bj = bt;
         const jps = xaAirBlkParams(bj);
         const ei = xaAirBlkInsts(be);
-        if ((pairp(jps) && (xaListLen(jps) <= 2n))) {
+        if ((pairp(jps) &&
+          (xaListLen(jps) <= 2n) &&
+          (!(al_truthy(xaAirOptLIcMulGuardP(blk, ei, cName, tEa)))))) {
           const tm1 = xaAirOptLIcArmTypes(ei, 0n, al_len(ei), new Map());
           const fm1 = xaAirOptLIcArmFix(ei, 0n, al_len(ei), valtbl, new Map());
           const sr = xaAirOptLIcBuildSels(cOp, jps, tEa, tail(ej), src, valtbl, blkidx, tm1, fm1, n, used, null, null);
