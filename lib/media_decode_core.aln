@@ -354,7 +354,7 @@
                 (res/Err berr)
                 (decode-png-to-frame data flim))))))))
 
-  ;; Builds WebP or generic CodecLimits (16 MP / 64 MiB for checked WebP APIs; 8 MP / 32 MiB otherwise).
+  ;; Builds WebP or generic CodecLimits (32 Mi pixels / 128 MiB for checked WebP APIs; 8 Mi pixels / 32 MiB otherwise).
   (def- media-webp-limits ((mlim MediaLimits) (mw i64) (mh i64) (webp-16mp? bool)) -> ic/CodecLimits
     (let ((flim (medialimits-flim mlim))
           (defc (ic/codec-default-limits)))
