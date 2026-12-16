@@ -556,31 +556,8 @@
 ;; gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
 ;; diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 (def xa-air-l-ro-upd-idx (bn argc)
-  (cond
-    ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
-    ((and (fx= argc 9) (equal bn "ext-bytes-f32-dot-batch")) 8)
-    ((and (fx= argc 4) (equal bn "ext-bytes-f32-beam-search")) 3)
-    ((and (fx= argc 9) (equal bn "u8-vec-png-unfilter-row")) 2)
-    ((or (and (fx= argc 8) (equal bn "u8-vec-byte-op")) (and (fx= argc 6) (or (equal bn "i32-vec-vp8l-xform") (equal bn "u8-vec-vp8-lpf"))) (and (fx= argc 5) (equal bn "i32-vec-simd-batch"))) 1)
-    ((or (and (fx= argc 8) (or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-macc-u8") (equal bn "u8-vec-resample-h") (equal bn "u8-vec-resample-v16") (equal bn "secret-slot-quic-1rtt-seal-into")))
-         (and (fx= argc 7) (or (equal bn "u8-vec-deinterleave") (equal bn "u8-vec-interleave") (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into") (equal bn "secret-slot-quic-1rtt-open-into") (equal bn "i32-vec-argon2-fill-block") (equal bn "i64-vec-jpeg-fdct8x8")))
-         (and (fx= argc 6) (or (equal bn "u8-vec-lut256") (equal bn "u8-vec-swizzle4")))
-         (and (fx= argc 5) (or (equal bn "u8-vec-copy") (equal bn "i32-vec-jpeg-idct8x8") (equal bn "i32-vec-cms3-add")))) 0)
-    ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
-    ((and (fx= argc 6) (or (equal bn "u8-vec-hamming-rows") (equal bn "u8-vec-adc-rows"))) 5)
-    ((or (and (fx= argc 4) (equal bn "f64-beam-reset"))
-       (and (fx= argc 7) (equal bn "f64-beam-merge"))
-       (and (fx= argc 2) (equal bn "f64-beam-pop"))
-       (and (fx= argc 3) (equal bn "f64-beam-sort"))
-       (and (fx= argc 10) (equal bn "f32-vec-rng-select"))
-       (and (fx= argc 10) (equal bn "f32-beam-step"))
-       (and (fx= argc 10) (equal bn "f32-beam-search"))
-       (and (fx= argc 4)
-         (or (equal bn "i64-vec-ntt")
-           (equal bn "i64-vec-pqmul")
-           (equal bn "i64-vec-ecc"))))
-     0)
-    (t -1)))
+  (let ((code (xa-kv-uint bn " f32-vec-dot-batch:135 ext-bytes-f32-dot-batch:152 ext-bytes-f32-beam-search:67 u8-vec-png-unfilter-row:146 u8-vec-byte-op:129 i32-vec-vp8l-xform:97 u8-vec-vp8-lpf:97 i32-vec-simd-batch:81 u8-vec-blit-2d:128 u8-vec-macc-u8:128 u8-vec-resample-h:128 u8-vec-resample-v16:128 secret-slot-quic-1rtt-seal-into:128 u8-vec-deinterleave:112 u8-vec-interleave:112 secret-slot-aead-seal-into:112 secret-slot-aead-open-into:112 secret-slot-quic-1rtt-open-into:112 i32-vec-argon2-fill-block:112 i64-vec-jpeg-fdct8x8:112 u8-vec-lut256:96 u8-vec-swizzle4:96 u8-vec-copy:80 i32-vec-jpeg-idct8x8:80 i32-vec-cms3-add:80 f32-vec-dot-rows:118 u8-vec-hamming-rows:101 u8-vec-adc-rows:101 f64-beam-reset:64 f64-beam-merge:112 f64-beam-pop:32 f64-beam-sort:48 f32-vec-rng-select:160 f32-beam-step:160 f32-beam-search:160 i64-vec-ntt:64 i64-vec-pqmul:64 i64-vec-ecc:64 ")))
+    (if (and (fx>= code 0) (fx= argc (fxshr code 4))) (fxand code 15) -1)))
 
 ;; Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 ;; `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
