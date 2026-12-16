@@ -740,10 +740,11 @@
      t)
     (t (xa-air-ipa-any-hot-loop-opt-p (cdr fns)))))
 
-;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
+;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`, `"opt-size"`, and `"wasm-compact"`.
 (def xa-air-ipa-hof-caller (fn st)
   (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn)
           (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")
+          (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact")
           (not (xa-air-ipa-blks-clo-new-p (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)))))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))

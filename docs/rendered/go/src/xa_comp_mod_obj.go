@@ -3921,7 +3921,9 @@ func xaObjWcRtHofP(cn any) any {
 			alEqual(cn, "rt_b_xa_try") ||
 			alEqual(cn, "rt_b_pmap") ||
 			alEqual(cn, "rt_b_pmap_vec") ||
-			alEqual(cn, "rt_b_pfold")))
+			alEqual(cn, "rt_b_pfold") ||
+			alEqual(cn, "rt_b_par_run") ||
+			alEqual(cn, "rt_b_force")))
 }
 
 // Scan AIR-H instructions `i..n-1` of `fnm`, returning `(list lr-p clo-call-p cmap cs clo-m)`.
@@ -3957,6 +3959,7 @@ func xaObjWcScanInsts(insts any, i any, n any, fnm any, fnSet any, lrP any, ccP 
 			return xaObjWcScanInsts(insts, alWrap((i + 1)), n, fnm, fnSet, lrP, ccP, alHead(e), alTail(e), cm2)
 		} else if (alEqual(op, "call.clo") ||
 			alEqual(op, "h.call.clo") ||
+			alEqual(op, "h.mv.call") ||
 			(alEqual(op, "call.rt") && alTruthy(xaObjWcRtHofP(xaAirVCalleeName(args))))) {
 			return xaObjWcScanInsts(insts, alWrap((i + 1)), n, fnm, fnSet, lrP, true, cmap, cs, cloM)
 		} else {

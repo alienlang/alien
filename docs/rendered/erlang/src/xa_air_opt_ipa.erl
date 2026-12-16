@@ -1414,11 +1414,12 @@ xa_air_ipa_any_hot_loop_opt_p(Fns) ->
         end
     end.
 
-%% Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init` and `"opt-size"`.
+%% Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`, `"opt-size"`, and `"wasm-compact"`.
 xa_air_ipa_hof_caller(Fn, St) ->
     case ((not al_truthy(xa_air_ipa_loop_opt_p(Fn))) orelse
         al_truthy(xa_air_ipa_top_init_p(Fn)) orelse
         al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "opt-size")) orelse
+        al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "wasm-compact")) orelse
         (not al_truthy(xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn)))))) of
         true -> al_cons(Fn, St);
         false ->

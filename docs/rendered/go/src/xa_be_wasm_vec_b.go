@@ -5436,16 +5436,23 @@ func xaBeWasmVShadowOne(f any, maxSlots any, availBytes any, mc any) any {
 	if ((nv <= maxSlots) && ((availBytes <= 0) || (worstTot <= availBytes))) {
 		return nil
 	} else {
-		cfg := xaBeWasmCfgInfo(blks, vt)
+		kcs := xaBeWasmKconstMap(
+			blks,
+			nb,
+			func() any { if (al == nil) { return map[any]any{} }; return nth(1, al) }(),
+			func() any { if (mc == nil) { return nil }; return alGet(mc, "dm") }(),
+		)
+		kc := alHead(kcs)
+		lvtbl := func() any { if (alLen(alTail(kcs)) == 0) { return vt }; return xaBeWasmKconstValtbl(mapKeys(alTail(kcs)), vt) }()
+		cfg := xaBeWasmCfgInfo(blks, lvtbl)
 		livein := xaBeWasmLiveFix(nth(2, cfg), map[any]any{}, nb)
-		across := xaBeWasmAcrossAll(blks, nth(2, cfg), livein, 0, nb, vt, nogc, map[any]any{})
+		across := xaBeWasmAcrossAll(blks, nth(2, cfg), livein, 0, nb, lvtbl, nogc, map[any]any{})
 		sl := xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0)
 		k := alTail(sl)
 		natEst := func() any {
 			if (!alTruthy(hasCall)) {
 				return 0
 			} else {
-				kc := alHead(xaBeWasmKconstMap(blks, nb, nth(1, al), nil))
 				__th_1 := xaBeWasmBuildTrees(blks, nb, kc, map[any]any{}, alHead(sl))
 				__th_2 := xaBeWasmEstNlocals(nlocRaw, kc, map[any]any{}, __th_1)
 				__th_3 := alWrap((ntemp + __th_2))

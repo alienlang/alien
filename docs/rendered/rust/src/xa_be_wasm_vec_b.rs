@@ -5078,16 +5078,23 @@ pub fn xa_be_wasm_v_shadow_one(f: Val, max_slots: Val, avail_bytes: Val, mc: Val
     if ((nv <= max_slots) && ((avail_bytes <= 0) || (worst_tot <= avail_bytes))) {
         None
     } else {
-        let cfg = xa_be_wasm_cfg_info(blks, vt);
+        let kcs = xa_be_wasm_kconst_map(
+            blks,
+            nb,
+            (if al.is_none() { HashMap::new() } else { nth(1, al) }),
+            (if mc.is_none() { None } else { mc.get("dm") })
+        );
+        let kc = head(kcs);
+        let lvtbl = (if (tail(kcs).len() == 0) { vt } else { xa_be_wasm_kconst_valtbl(map_keys(tail(kcs)), vt) });
+        let cfg = xa_be_wasm_cfg_info(blks, lvtbl);
         let livein = xa_be_wasm_live_fix(nth(2, cfg), HashMap::new(), nb);
-        let across = xa_be_wasm_across_all(blks, nth(2, cfg), livein, 0, nb, vt, nogc, HashMap::new());
+        let across = xa_be_wasm_across_all(blks, nth(2, cfg), livein, 0, nb, lvtbl, nogc, HashMap::new());
         let sl = xa_be_wasm_assign_slots(map_keys(across), across, HashMap::new(), 0);
         let k = tail(sl);
         let nat_est = if (!al_truthy(&(has_call))) {
             0
         } else {
             {
-                let kc = head(xa_be_wasm_kconst_map(blks, nb, nth(1, al), None));
                 let __th_1 = xa_be_wasm_build_trees(blks, nb, kc, HashMap::new(), head(sl));
                 let __th_2 = xa_be_wasm_est_nlocals(nloc_raw, kc, HashMap::new(), __th_1);
                 let __th_3 = al_wrap((ntemp + __th_2));

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 255 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 256 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2511,18 +2511,30 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Known functions outside the collecting set.
+/// Register `(entry ...)` aliases `aliases` with value `v` in map `m`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_reg_entry_aliases(auto aliases, auto v, auto m) {
+  if (al_is_null(aliases)) {
+    return m;
+  } else {
+    return xa_be_wasm_reg_entry_aliases(al_tail(aliases), v, al_put(m, al_head(aliases), v));
+  }
+}
+
+/// Known functions outside the collecting set (including `(entry ...)` aliases).
 [[nodiscard]] AlVal xa_be_wasm_gc_complement(auto fns, auto gcs, auto m) {
   if (al_is_null(fns)) {
     return m;
   } else if (!(al_is_null(al_get(gcs, xa_air_fn_name(al_head(fns)))))) {
     return xa_be_wasm_gc_complement(al_tail(fns), gcs, m);
   } else {
-    return xa_be_wasm_gc_complement(
-      al_tail(fns),
-      gcs,
-      al_put(m, xa_air_fn_name(al_head(fns)), true)
+    const auto f = al_head(fns);
+    const auto m1 = xa_be_wasm_reg_entry_aliases(
+      xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), nullptr),
+      true,
+      al_put(m, xa_air_fn_name(f), true)
     );
+    return xa_be_wasm_gc_complement(al_tail(fns), gcs, m1);
   }
 }
 
@@ -6734,12 +6746,13 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Register AIR callables, enabling native fixed multi-results only for user code.
+/// Register AIR callables (and `(entry ...)` label aliases), enabling native fixed multi-results only for user code.
 [[nodiscard]] AlVal xa_be_wasm_reg_air(auto fns, auto idx, auto mc, auto user_p) {
   if (al_is_null(fns)) {
     return al_cons(mc, idx);
   } else {
     const auto f = al_head(fns);
+    const auto nm = xa_air_fn_name(f);
     const auto rets = xa_air_fn_rets(f);
     const auto var_p = xa_air_v_has_attr_p(xa_air_fn_attrs(f), "var-results");
     const auto rec = al_list(
@@ -6769,12 +6782,21 @@ inline std::string al_string_downcase(std::string s) {
         }
       )
     );
-    return xa_be_wasm_reg_air(
-      al_tail(fns),
-      al_fx_add(idx, int64_t{1}),
-      al_put(mc, "fns", al_put(al_get(mc, "fns"), xa_air_fn_name(f), rec)),
-      user_p
-    );
+    const auto aliases = xa_be_x64_fn_entry_aliases(xa_air_fn_attrs(f), nullptr);
+    const auto fm = xa_be_wasm_reg_entry_aliases(aliases, rec, al_put(al_get(mc, "fns"), nm, rec));
+    const auto mc1 = [&]() -> AlVal {
+      if (al_is_null(aliases)) {
+        return al_put(mc, "fns", fm);
+      } else {
+        const auto ea0 = al_get(mc, "entry-alias");
+        return al_put(al_put(mc, "fns", fm), "entry-alias", xa_be_wasm_reg_entry_aliases(
+          aliases,
+          nm,
+          al_if(al_is_null(ea0), [&]() { return AlMap{}; }, [&]() { return ea0; })
+        ));
+      }
+    }();
+    return xa_be_wasm_reg_air(al_tail(fns), al_fx_add(idx, int64_t{1}), mc1, user_p);
   }
 }
 
@@ -7321,33 +7343,34 @@ inline std::string al_string_downcase(std::string s) {
     [[maybe_unused]] const auto _x_th_7 = xa_be_wasm_mput("raw-lbls", AlMap{}, _x_th_6);
     [[maybe_unused]] const auto _x_th_8 = xa_be_wasm_mput("f64-lbls", AlMap{}, _x_th_7);
     [[maybe_unused]] const auto _x_th_9 = xa_be_wasm_mput("caps", caps, _x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = xa_be_wasm_mput("wasi", wasi, _x_th_9);
-    [[maybe_unused]] const auto _x_th_11 = xa_be_wasm_mput("lib-p", lib_p, _x_th_10);
-    [[maybe_unused]] const auto _x_th_12 = xa_be_wasm_mput("imports", al_nth(int64_t{1}, ei), _x_th_11);
-    [[maybe_unused]] const auto _x_th_13 = xa_be_wasm_mput(
+    [[maybe_unused]] const auto _x_th_10 = xa_be_wasm_mput("dm", data_map, _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = xa_be_wasm_mput("wasi", wasi, _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = xa_be_wasm_mput("lib-p", lib_p, _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = xa_be_wasm_mput("imports", al_nth(int64_t{1}, ei), _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = xa_be_wasm_mput(
       "types",
       al_put(al_put(AlMap{}, al_format_sexp(al_cons(al_list(int64_t{126}, int64_t{127}, int64_t{127}), al_list(int64_t{126}))), int64_t{0}), al_format_sexp(al_cons(nullptr, nullptr)), int64_t{1}),
-      _x_th_12
+      _x_th_13
     );
-    [[maybe_unused]] const auto _x_th_14 = xa_be_wasm_mput("ntypes", int64_t{2}, _x_th_13);
-    [[maybe_unused]] const auto _x_th_15 = xa_be_wasm_mput(
+    [[maybe_unused]] const auto _x_th_15 = xa_be_wasm_mput("ntypes", int64_t{2}, _x_th_14);
+    [[maybe_unused]] const auto _x_th_16 = xa_be_wasm_mput(
       "typelist",
       al_list(
         al_list(nullptr, nullptr),
         al_list(al_list(int64_t{126}, int64_t{127}, int64_t{127}), al_list(int64_t{126}))
       ),
-      _x_th_14
+      _x_th_15
     );
-    [[maybe_unused]] const auto _x_th_16 = xa_be_wasm_mput("flm-any", fn_lbl_map, _x_th_15);
-    [[maybe_unused]] const auto _x_th_17 = xa_be_wasm_mput("wo", al_nth(int64_t{8}, td), _x_th_16);
-    [[maybe_unused]] const auto _x_th_18 = xa_be_wasm_mput("mcu-nogc", mcu_ok, _x_th_17);
-    [[maybe_unused]] const auto _x_th_19 = xa_be_wasm_mput("compact-tc", ctc_ok, _x_th_18);
-    [[maybe_unused]] const auto _x_th_20 = xa_be_wasm_mput("wleaf-map", al_tail(wl_pr), _x_th_19);
-    [[maybe_unused]] const auto _x_th_21 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), _x_th_20);
+    [[maybe_unused]] const auto _x_th_17 = xa_be_wasm_mput("flm-any", fn_lbl_map, _x_th_16);
+    [[maybe_unused]] const auto _x_th_18 = xa_be_wasm_mput("wo", al_nth(int64_t{8}, td), _x_th_17);
+    [[maybe_unused]] const auto _x_th_19 = xa_be_wasm_mput("mcu-nogc", mcu_ok, _x_th_18);
+    [[maybe_unused]] const auto _x_th_20 = xa_be_wasm_mput("compact-tc", ctc_ok, _x_th_19);
+    [[maybe_unused]] const auto _x_th_21 = xa_be_wasm_mput("wleaf-map", al_tail(wl_pr), _x_th_20);
+    [[maybe_unused]] const auto _x_th_22 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), _x_th_21);
     return xa_be_wasm_mput(
       "nursery",
       al_if(al_is_int(nursery_bytes), [&]() { return nursery_bytes; }, [&]() { return int64_t{4194304}; }),
-      _x_th_21
+      _x_th_22
     );
   }();
   const auto mc0b = [&]() -> AlVal {

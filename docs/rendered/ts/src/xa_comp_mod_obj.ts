@@ -3257,7 +3257,13 @@ function xaObjWcRtHofP(cn: unknown): unknown {
                 al_equal(cn, "rt_b_pvec_fold") ||
                 (
                   al_equal(cn, "rt_b_xa_try") ||
-                  (al_equal(cn, "rt_b_pmap") || (al_equal(cn, "rt_b_pmap_vec") || al_equal(cn, "rt_b_pfold")))
+                  (
+                    al_equal(cn, "rt_b_pmap") ||
+                    (
+                      al_equal(cn, "rt_b_pmap_vec") ||
+                      (al_equal(cn, "rt_b_pfold") || (al_equal(cn, "rt_b_par_run") || al_equal(cn, "rt_b_force")))
+                    )
+                  )
                 )
               )
             )
@@ -3290,6 +3296,7 @@ function xaObjWcScanInsts(insts: unknown, i: unknown, n: unknown, fnm: unknown, 
       return xaObjWcScanInsts(insts, al_wrap((i + 1n)), n, fnm, fnSet, lrP, ccP, head(e), tail(e), cm2);
     } else if ((al_equal(op, "call.clo") ||
       al_equal(op, "h.call.clo") ||
+      al_equal(op, "h.mv.call") ||
       (al_equal(op, "call.rt") && al_truthy(xaObjWcRtHofP(xaAirVCalleeName(args)))))) {
       return xaObjWcScanInsts(insts, al_wrap((i + 1n)), n, fnm, fnSet, lrP, true, cmap, cs, cloM);
     } else {

@@ -1,0 +1,162 @@
+;; regress: modes=o2
+;; Pins live Wasm32 fixes across -O1, -O2, --wasm-compact, and --wasm-embedded --verify-ir on Node:
+;; (1) First-class `not` (an `(entry "rt_b_not")` alias of `rt_b_null`) works via closure call, `apply`,
+;;     higher-order list mapping, and alongside `null` and `parse-lisp` without unresolved data labels.
+;; (2) `--wasm-embedded --verify-ir` accepts 520 distinct static string `h.const` (`imm-data` in `mc["dm"]`)
+;;     bindings genuinely live across a collecting call (retyped to `i64` by `xa-be-wasm-kconst-valtbl` in both
+;;     `mk-fx` and `xa-be-wasm-v-shadow-one`, and verified live under `alien_wasm_gc_stress(1)`).
+
+;; Trim trailing CR/LF characters from a string.
+(def- wfn-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+      (wfn-trim (sub s 0 (fx- n 1)))
+      s)))
+
+;; Run a subprocess and require exit code 0, returning stdout.
+(def- wfn-exec-ok ((lbl str) (cmd (list str))) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (fx= rc 0)
+      out
+      (error (cat "wasm32_first_class_not_and_verify_ir: " lbl " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover an optional host executable via PATH.
+(def- wfn-find-bin ((name str)) -> str !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+    (wfn-trim (at r 1))))
+
+;; Source fixture exercising first-class `not` alone and paired with `null` and `parse-lisp`.
+(def- wfn-not-src () -> str
+  (cat
+    "(def- map-list (f xs acc)\n"
+    "  (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (f (car xs)) acc))))\n"
+    "(def main () !io\n"
+    "  (let* ((a (map-list not '(t nil t 0 \"\" nil) nil))\n"
+    "         (b (let ((f not)) (list (f nil) (f t) (f 0))))\n"
+    "         (c (list (apply not '(t)) (apply not '(nil))))\n"
+    "         (d (map-list null '(nil t nil) nil))\n"
+    "         (e (let ((p parse-lisp)) (p \"(1 2)\"))))\n"
+    "    (if (and (equal a '(nil t nil nil nil t))\n"
+    "             (equal b '(t nil nil))\n"
+    "             (equal c '(nil t))\n"
+    "             (equal d '(t nil t))\n"
+    "             (equal e '((1 2))))\n"
+    "      (progn (print \"FC_NOT_OK\") 0)\n"
+    "      (progn (print \"FC_NOT_FAIL\") 1))))\n"))
+
+;; Append `n` non-empty static string `let*` bindings `s0..s{n-1}` into `sb` in O(n) time.
+(def- wfn-kconst-binds ((i i64) (n i64) sb)
+  (if (fx>= i n)
+    sb
+    (wfn-kconst-binds (fx+ i 1) n
+      (strbuf-push-str! sb (cat "    (s" (str i) " \"k" (str (fx+ 1000 i)) "\")\n")))))
+
+;; Append `n` `(i s{i})` case arms into `sb` in O(n) time.
+(def- wfn-kconst-arms ((i i64) (n i64) sb)
+  (if (fx>= i n)
+    sb
+    (wfn-kconst-arms (fx+ i 1) n (strbuf-push-str! sb (cat " (" (str i) " s" (str i) ")")))))
+
+;; Source fixture with 520 distinct static string `h.const` (`imm-data`) values used both before and after a
+;; collecting call so they stay genuinely live across the safepoint under `--wasm-embedded --verify-ir`.
+(def- wfn-kconst-src () -> str
+  (let* ((sb (strbuf-new 65536))
+         (sb1 (strbuf-push-str! sb
+                (cat
+                  "(def- alloc-churn ((n i64) acc)\n"
+                  "  (if (fx<= n 0) acc (alloc-churn (fx- n 1) (cons n acc))))\n"
+                  "(def- many-kconst ((k1 i64) (k2 i64))\n"
+                  "  (let* (\n")))
+         (sb2 (wfn-kconst-binds 0 520 sb1))
+         (sb3 (strbuf-push-str! sb2 "    (pre (case k1"))
+         (sb4 (wfn-kconst-arms 0 520 sb3))
+         (sb5 (strbuf-push-str! sb4 " (else \"\")))\n    (g (alloc-churn 24 (list pre)))\n    (post (case k2"))
+         (sb6 (wfn-kconst-arms 0 520 sb5))
+         (sb7 (strbuf-push-str! sb6
+                (cat
+                  " (else \"\"))))\n"
+                  "    (if (and (fx= (len g) 25) (equal pre \"k1123\") (equal post \"k1456\")) 1 0)))\n"
+                  "(def main () !io\n"
+                  "  (let* ((z (fx- (len (list 1)) 1))\n"
+                  "         (ok (many-kconst (fx+ z 123) (fx+ z 456))))\n"
+                  "    (if (fx= ok 1)\n"
+                  "      (progn (print \"KCONST_OK\") 0)\n"
+                  "      (progn (print \"KCONST_FAIL\") 1))))\n"))))
+    (strbuf-to-str sb7)))
+
+;; Node `node:wasi` driver executing each compiled module under `alien_wasm_gc_stress(1)` (when exported) and
+;; asserting its exact stdout line (and nonzero GC stress count on the kconst stress fixture).
+(def- wfn-wasi-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import { WASI } from 'node:wasi';\n"
+    "const args = process.argv.slice(2);\n"
+    "const dec = new TextDecoder();\n"
+    "function runWasi(path, want, needGc) {\n"
+    "  const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
+    "  let inst, out = '';\n"
+    "  const imp = { ...wasi.wasiImport };\n"
+    "  imp.fd_write = (fd, iovs, len, nw) => {\n"
+    "    const dv = new DataView(inst.exports.memory.buffer), u8 = new Uint8Array(inst.exports.memory.buffer);\n"
+    "    let tot = 0;\n"
+    "    for (let i = 0; i < len; i++) {\n"
+    "      const p = dv.getUint32(iovs + i * 8, true), n = dv.getUint32(iovs + i * 8 + 4, true);\n"
+    "      if (fd === 1) out += dec.decode(u8.subarray(p, p + n));\n"
+    "      tot += n;\n"
+    "    }\n"
+    "    dv.setUint32(nw, tot, true); return 0;\n"
+    "  };\n"
+    "  inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path)), { wasi_snapshot_preview1: imp });\n"
+    "  if (typeof inst.exports.alien_wasm_gc_stress === 'function') inst.exports.alien_wasm_gc_stress(1);\n"
+    "  const code = wasi.start(inst);\n"
+    "  if (code !== 0 || out.trim() !== want) throw new Error(path + ': code=' + code + ' out=' + JSON.stringify(out));\n"
+    "  if (needGc === '1') {\n"
+    "    const gcn = typeof inst.exports.alien_wasm_gc_stress_count === 'function' ? inst.exports.alien_wasm_gc_stress_count() : 0n;\n"
+    "    if (gcn <= 0n) throw new Error(path + ': expected gc_stress_count > 0, got ' + gcn);\n"
+    "  }\n"
+    "}\n"
+    "for (let i = 0; i < args.length; i += 3) runWasi(args[i], args[i + 1], args[i + 2]);\n"
+    "console.log('WASM32_FC_VERIFY_OK');\n"))
+
+;; Compile and run all Wasm32 first-class `not` and `--verify-ir` fixtures in scratch dir `dir`.
+(def- wfn-run-all ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((nsrc (cat dir "/fc_not.aln"))
+         (ksrc (cat dir "/kconst.aln"))
+         (wjs (cat dir "/wasi.mjs"))
+         (w1 (cat dir "/not_o1.wasm"))
+         (w2 (cat dir "/not_o2.wasm"))
+         (w3 (cat dir "/not_cmp.wasm"))
+         (w4 (cat dir "/not_emb.wasm"))
+         (w5 (cat dir "/kconst_emb.wasm"))
+         (_w1 (write-file nsrc (wfn-not-src)))
+         (_w2 (write-file ksrc (wfn-kconst-src)))
+         (_w3 (write-file wjs (wfn-wasi-js)))
+         (_c1 (wfn-exec-ok "not -O1"
+                (list "./build/alien" "-O1" "--target" "wasm32-wasi" "--verify-ir" "--file" nsrc "--out-obj" w1)))
+         (_c2 (wfn-exec-ok "not -O2"
+                (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--verify-ir" "--file" nsrc "--out-obj" w2)))
+         (_c3 (wfn-exec-ok "not --wasm-compact"
+                (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip" "--verify-ir" "--file" nsrc "--out-obj" w3)))
+         (_c4 (wfn-exec-ok "not --wasm-embedded"
+                (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--wasm-embedded" "--verify-ir" "--file" nsrc "--out-obj" w4)))
+         (_c5 (wfn-exec-ok "kconst --wasm-embedded"
+                (list "./build/alien" "-O1" "--target" "wasm32-wasi" "--wasm-embedded" "--verify-ir" "--file" ksrc "--out-obj" w5)))
+         (node-bin (wfn-find-bin "node")))
+    (if (fx= (len node-bin) 0)
+      (progn (print-err "[SKIP] wasm32_first_class_not_and_verify_ir: node not found") 42)
+      (let ((out (wfn-trim (wfn-exec-ok "node run"
+                             (list node-bin wjs w1 "FC_NOT_OK" "0" w2 "FC_NOT_OK" "0"
+                               w3 "FC_NOT_OK" "0" w4 "FC_NOT_OK" "0" w5 "KCONST_OK" "1")))))
+        (if (equal out "WASM32_FC_VERIFY_OK")
+          42
+          (error (cat "wasm32_first_class_not_and_verify_ir: unexpected output: " out)))))))
+
+;; Entry point managing a private scratch directory around all Wasm32 first-class `not` and `--verify-ir` checks.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((dir (wfn-trim (wfn-exec-ok "mktemp" (list "/usr/bin/mktemp" "-d" "/tmp/wasm32-fc-not.XXXXXXXX"))))
+         (r (xa-try (lambda () (wfn-run-all dir)))))
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    (if (eq (at r 0) 'ok) (at r 1) (error (at r 1)))))

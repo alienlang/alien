@@ -4734,16 +4734,18 @@ func xaBeWasmVShadowOne(_ f: Any?, _ maxSlots: Any?, _ availBytes: Any?, _ mc: A
     if (nv <= maxSlots && (availBytes <= 0 || worstTot <= availBytes)) {
         return nil
     } else {
-        let cfg = xaBeWasmCfgInfo(blks, vt)
+        let kcs = xaBeWasmKconstMap(blks, nb, (al == nil ? [:] : nth(1, al)), (mc == nil ? nil : mc["dm"]))
+        let kc = kcs.0
+        let lvtbl = (Int64(kcs.1.count) == 0 ? vt : xaBeWasmKconstValtbl(mapKeys(kcs.1), vt))
+        let cfg = xaBeWasmCfgInfo(blks, lvtbl)
         let livein = xaBeWasmLiveFix(nth(2, cfg), [:], nb)
-        let across = xaBeWasmAcrossAll(blks, nth(2, cfg), livein, 0, nb, vt, nogc, [:])
+        let across = xaBeWasmAcrossAll(blks, nth(2, cfg), livein, 0, nb, lvtbl, nogc, [:])
         let sl = xaBeWasmAssignSlots(mapKeys(across), across, [:], 0)
         let k = sl.1
         let natEst = ({
             if !(hasCall != nil) {
                 return 0
             } else {
-                let kc = (xaBeWasmKconstMap(blks, nb, nth(1, al), nil)).0
                 let __th_1 = xaBeWasmBuildTrees(blks, nb, kc, [:], sl.0)
                 let __th_2 = xaBeWasmEstNlocals(nlocRaw, kc, [:], __th_1)
                 let __th_3 = ntemp + __th_2
