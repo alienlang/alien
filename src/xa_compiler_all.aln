@@ -183376,6 +183376,61 @@ gI U2 ^ !gI0 xA8w
       ((equal p6 "l.ugt:") (cat "l.ule:" (substring key 6 n)))
       (t nil))))
 
+;; Fast O(1) zero-allocation check: if `bref` (`(blk-ref tgt args)`) can be bypassed through a 0-param non-handler
+;; 0-inst or 1-const `(jump J ...)` block in `blocks`/`blkidx`, return `J`; otherwise return `nil`.
+(def- xa-air-brs-arm-hop (bref bnm blocks blkidx)
+  (let* ((tgt (nth 1 bref))
+         (args (nth 2 bref))
+         (bid (if (and (null args) (not (equal tgt bnm))) (get blkidx tgt) nil)))
+    (if (null bid)
+      nil
+      (let* ((b (vec-ref blocks bid))
+             (tm (xa-air-blk-term b))
+             (tas (if (null tm) nil (xa-air-term-args tm))))
+        (if (and (null (xa-air-blk-params b))
+                 (not (xa-air-opt-tags-has-p (xa-air-blk-attrs b) "handler"))
+                 (not (null tm))
+                 (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "jump")
+                 (pairp tas) (null (cdr tas))
+                 (pairp (car tas)) (eq (car (car tas)) 'blk-ref)
+                 (not (equal (nth 1 (car tas)) tgt))
+                 (not (equal (nth 1 (car tas)) bnm)))
+          (let* ((ni (xa-air-v-ninsts (xa-air-blk-insts b))))
+            (if (or (fx= ni 0)
+                    (and (fx= ni 1)
+                         (equal (xa-air-opt-licm-opstr (xa-air-inst-op (xa-air-v-inst-at (xa-air-blk-insts b) 0))) "h.const")))
+              (nth 1 (car tas))
+              nil))
+          nil)))))
+
+;; Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` whose two arms can
+;; possibly resolve to the same join block (same-target `br` or 0/1-inst-const diamond). Sound superset of
+;; `xa-air-brs-rewrite-blks`.
+(def xa-air-brs-has-cand-p (blocks blkidx (i i64) (nb i64)) -> bool
+  (if (fx>= i nb) nil
+    (let* ((blk (vec-ref blocks i))
+           (tm (xa-air-blk-term blk))
+           (targs (if (null tm) nil (xa-air-term-args tm)))
+           (hit
+             (if (and (not (null tm))
+                      (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br")
+                      (fx= (xa-list-len targs) 3)
+                      (xa-air-opt-licm-var-p (nth 0 targs))
+                      (pairp (nth 1 targs)) (eq (car (nth 1 targs)) 'blk-ref)
+                      (pairp (nth 2 targs)) (eq (car (nth 2 targs)) 'blk-ref))
+               (let* ((bnm (xa-air-blk-name blk))
+                      (t1 (nth 1 (nth 1 targs)))
+                      (t2 (nth 1 (nth 2 targs))))
+                 (if (and (equal t1 t2) (not (equal t1 bnm)))
+                   t
+                   (let* ((j1 (xa-air-brs-arm-hop (nth 1 targs) bnm blocks blkidx))
+                          (j2 (xa-air-brs-arm-hop (nth 2 targs) bnm blocks blkidx)))
+                     (or (and (not (null j1)) (equal j1 t2) (not (equal j1 bnm)))
+                         (and (not (null j2)) (equal t1 j2) (not (equal j2 bnm)))
+                         (and (not (null j1)) (not (null j2)) (equal j1 j2) (not (equal j1 bnm)))))))
+               nil)))
+      (if hit t (xa-air-brs-has-cand-p blocks blkidx (fx+ i 1) nb)))))
+
 ;;; xa_air_opt_pwf.aln -- AIR-L writable-flag threading for chained in-place FBIP updates
 ;;; Every inline certified-affine packed-vector setter (`xa-air-h2l-emit-packed-set`) and string-builder append
 ;;; first proves `sandbox != 2`, the container's header subtag and in-place ownership (`rt_w1d_vec_writable` on the
@@ -202110,6 +202165,36 @@ gI U2 ^ !gI0 xA8w
                      (if (null slocs) acc (put acc dst-bid slocs))))))
       (xa-be-x64-scrub-lh-fill (cdr lhs) ivs loc-map vmap nonimm-m k-roots n-gc acc1))))
 
+;; True iff any interval in `ivs` written inside `(lo, hi]` targets a physical `(gc-slot k)` with `k in [k-roots, n-gc)`
+;; that is NOT in `live-m`. Used to skip `xa-be-x64-imm-vid-map` when no loop header can possibly have a dead written GC slot.
+(def- xa-be-x64-any-dead-gc-wr-p (ivs (lo i64) (hi i64) loc-map live-m (k-roots i64) (n-gc i64)) -> bool
+  (if (null ivs)
+    nil
+    (let* ((iv (car ivs))
+           (s (vec-ref iv 2)))
+      (if (and (fx> s lo) (fx<= s hi))
+        (let ((loc (get loc-map (vec-ref iv 0))))
+          (if (and (xa-air-ra-gc-slot-p loc)
+                   (let ((k (nth 1 loc)))
+                     (and (fx>= k k-roots) (fx< k n-gc) (not (has live-m k)))))
+            t
+            (xa-be-x64-any-dead-gc-wr-p (cdr ivs) lo hi loc-map live-m k-roots n-gc)))
+        (xa-be-x64-any-dead-gc-wr-p (cdr ivs) lo hi loc-map live-m k-roots n-gc)))))
+
+;; True iff at least one qualifying loop header in `lhs` has a dead written GC slot candidate before immediate filtering.
+(def- xa-be-x64-scrub-lhs-need-imm-p (lhs ivs loc-map vmap (k-roots i64) (n-gc i64)) -> bool
+  (if (null lhs)
+    nil
+    (let* ((ent (car lhs))
+           (t-pos (nth 1 ent))
+           (loop-end (nth 2 ent))
+           (dblk (nth 3 ent))
+           (live0 (xa-be-x64-live-gc-at-ivs ivs t-pos loc-map (map)))
+           (live1 (xa-be-x64-live-gc-bparams (xa-air-blk-params dblk) vmap loc-map live0)))
+      (if (xa-be-x64-any-dead-gc-wr-p ivs t-pos loop-end loc-map live1 k-roots n-gc)
+        t
+        (xa-be-x64-scrub-lhs-need-imm-p (cdr lhs) ivs loc-map vmap k-roots n-gc)))))
+
 ;; Precompute `dst-bid -> slocs` once per function (computing `imm-m` & `nonimm-m` at most once instead of per edge).
 (def xa-be-x64-backedge-scrub-map (air-fn ctx)
   (let* ((fr (at ctx 4))
@@ -202131,10 +202216,12 @@ gI U2 ^ !gI0 xA8w
               (map)
               (let* ((ivs (xa-air-ra-ivinfo-ivs ivinfo))
                      (loc-map (at ctx 2))
-                     (vmap (at ctx 3))
-                     (imm-m (xa-be-x64-imm-vid-map air-fn vmap))
-                     (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map))))
-                (xa-be-x64-scrub-lh-fill lhs ivs loc-map vmap nonimm-m k-roots n-gc (map))))))))))
+                     (vmap (at ctx 3)))
+                (if (not (xa-be-x64-scrub-lhs-need-imm-p lhs ivs loc-map vmap k-roots n-gc))
+                  (map)
+                  (let* ((imm-m (xa-be-x64-imm-vid-map air-fn vmap))
+                         (nonimm-m (xa-be-x64-nonimm-gc-slots ivs loc-map imm-m (map))))
+                    (xa-be-x64-scrub-lh-fill lhs ivs loc-map vmap nonimm-m k-roots n-gc (map))))))))))))
 
 ;; Return dead `(gc-slot k)` locations (excluding callee-saved root slots) to scrub on an edge into a `"loop-header"` block,
 ;; ONLY when full RA ran (`mode != 'fast`) and `[t-pos, loop-end)` has a GC safepoint and writes to a GC slot that may hold a heap pointer.
@@ -426532,7 +426619,8 @@ gI U2 ^ !gI0 xA8w
         (if (null pk) acc (put acc (cdr p) (cons pk (cdr p))))))))
 
 (def- xa-air-ptw-local-xfer (insts i n st)
-  (if (fx>= i n) st
+  (if (fx>= i n)
+    st
     (let* ((ins (xa-air-v-inst-at insts i))
            (op (xa-air-pwf-op ins))
            (args (xa-air-inst-args ins))
@@ -426552,8 +426640,12 @@ gI U2 ^ !gI0 xA8w
          (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
                 (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
                 (ve (if (null v) nil (get st v)))
-                (st1 (if (and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst))) (put (if (eq fk 'strbuf) (map) st) dst ve)
-                       (if (eq fk 'strbuf) (map) (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))
+                (st1
+                  (cond
+                    ((and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst)))
+                     (put (if (eq fk 'strbuf) (map) st) dst ve))
+                    ((eq fk 'strbuf) (map))
+                    (t (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))
            (xa-air-ptw-local-xfer insts (fx+ i 1) n st1)))
         (t (xa-air-ptw-local-xfer insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))))
 
@@ -426886,19 +426978,11 @@ gI U2 ^ !gI0 xA8w
                        ninsts nterm (xa-air-blk-attrs blk))))
           (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m (nth 2 m) (nth 3 m) (cons nblk acc) t))))))
 
-;; Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
-(def- xa-air-brs-has-br-p (blocks (i i64) (nb i64)) -> bool
-  (if (fx>= i nb) nil
-    (let ((tm (xa-air-blk-term (vec-ref blocks i))))
-      (if (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br"))
-        t
-        (xa-air-brs-has-br-p blocks (fx+ i 1) nb)))))
-
 ;; Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 (def- xa-air-opt-br-select-loop (fn (rem i64) any-chg)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
-    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-br-p blocks 0 nb)))
+    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks (xa-air-fn-blkidx fn) 0 nb)))
       (cons any-chg fn)
       (let* ((bmap (xa-air-brs-blk-map blocks 0 nb (map)))
              (uses-m (xa-air-brs-count-uses-blks blocks 0 nb (map)))

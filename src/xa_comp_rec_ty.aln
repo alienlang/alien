@@ -1069,7 +1069,8 @@
         (if (null pk) acc (put acc (cdr p) (cons pk (cdr p))))))))
 
 (def- xa-air-ptw-local-xfer (insts i n st)
-  (if (fx>= i n) st
+  (if (fx>= i n)
+    st
     (let* ((ins (xa-air-v-inst-at insts i))
            (op (xa-air-pwf-op ins))
            (args (xa-air-inst-args ins))
@@ -1089,8 +1090,12 @@
          (let* ((fk (xa-air-pwf-rt-kind (xa-air-v-callee-name args)))
                 (v (if (and (pairp args) (pairp (cdr args))) (xa-air-pwf-var (nth 1 args)) nil))
                 (ve (if (null v) nil (get st v)))
-                (st1 (if (and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst))) (put (if (eq fk 'strbuf) (map) st) dst ve)
-                       (if (eq fk 'strbuf) (map) (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))
+                (st1
+                  (cond
+                    ((and (not (null v)) (eq (xa-air-ptw-vk ve) fk) (not (null dst)))
+                     (put (if (eq fk 'strbuf) (map) st) dst ve))
+                    ((eq fk 'strbuf) (map))
+                    (t (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))
            (xa-air-ptw-local-xfer insts (fx+ i 1) n st1)))
         (t (xa-air-ptw-local-xfer insts (fx+ i 1) n (xa-air-ptw-kill-dsts (xa-air-inst-dsts ins) st)))))))
 
@@ -1423,19 +1428,11 @@
                        ninsts nterm (xa-air-blk-attrs blk))))
           (xa-air-brs-rewrite-blks blocks (fx+ i 1) nb bmap uses-m (nth 2 m) (nth 3 m) (cons nblk acc) t))))))
 
-;; Fast O(nb) zero-allocation pre-check: true iff `blocks[i..nb-1]` contains at least one `br` terminator.
-(def- xa-air-brs-has-br-p (blocks (i i64) (nb i64)) -> bool
-  (if (fx>= i nb) nil
-    (let ((tm (xa-air-blk-term (vec-ref blocks i))))
-      (if (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br"))
-        t
-        (xa-air-brs-has-br-p blocks (fx+ i 1) nb)))))
-
 ;; Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 (def- xa-air-opt-br-select-loop (fn (rem i64) any-chg)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
-    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-br-p blocks 0 nb)))
+    (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks (xa-air-fn-blkidx fn) 0 nb)))
       (cons any-chg fn)
       (let* ((bmap (xa-air-brs-blk-map blocks 0 nb (map)))
              (uses-m (xa-air-brs-count-uses-blks blocks 0 nb (map)))
