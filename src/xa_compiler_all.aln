@@ -6217,14 +6217,7 @@
 
 ;; True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 (def- xa-obj-rt-bss-prunable-p (nm)
-  (and (stringp nm)
-       (or (equal nm "rt_actor_buckets") (equal nm "rt_pool_l0_inline_job")
-           (equal nm "rt_pool_l1_inline_job") (equal nm "rt_peer_buckets")
-           (equal nm "rt_conn_pend") (equal nm "rt_hs_slots")
-           (equal nm "rt_unix_fd_tab") (equal nm "rt_shm_tab") (equal nm "rt_proc_tab")
-           (equal nm "rt_mmap_tab") (equal nm "rt_uring_tab") (equal nm "rt_pal_futex_table")
-           (equal nm "rt_lib_init_errbuf") (equal nm "rt_lib_pool_thr") (equal nm "rt_slab_pool")
-           (equal nm "xa_qs_cells"))))
+  (xa-set-has nm " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_pool_thr rt_slab_pool xa_qs_cells "))
 
 ;; Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
 (def- xa-obj-bss-treloc-refs (trelocs m)
@@ -6335,12 +6328,14 @@
 (def xa-obj-mark-ro-ok (b) (xa-obj-set-field b 18 'ro-split-ok 0 nil))
 ;; Sum exact x86-64 `.data` payload bytes up to an explicit label/align terminator (op 0/50/51); unknown opcodes fail closed to 0.
 (def- xa-obj-x64-data-payload-sz (insts acc)
-  (if (null insts) acc
-    (if (not (pairp (car insts))) 0
-      (let ((ins (car insts)))
-        (case (car ins) ((0 50 51) acc) ((46 47) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 8)))
-          (48 (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc (len (nth 1 ins)))))
-          (49 (let ((n (nth 1 ins))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc n)) 0))) (else 0))))))
+  (cond
+    ((null insts) acc)
+    ((not (pairp (car insts))) 0)
+    (t
+     (let ((ins (car insts)))
+       (case (car ins) ((0 50 51) acc) ((46 47) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 8)))
+         (48 (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc (len (nth 1 ins)))))
+         (49 (let ((n (nth 1 ins))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc n)) 0))) (else 0))))))
 ;; Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
 (def- xa-obj-x64-flush-dgrp (grp psz acc)
   (if (null grp) acc
@@ -6348,26 +6343,29 @@
       (xa-obj-x64-flush-dgrp (cdr grp) psz (cons (list nm 'data off (if (xa-obj-dot-lbl-p nm) 0 psz) 'obj) acc)))))
 ;; Derive exact x86-64 `.data` symbol definitions and producer-emitted payload extents directly from normalized `ndata`.
 (def xa-obj-x64-data-defs (insts data-m grp acc)
-  (if (null insts) (reverse (if (null grp) acc (xa-obj-x64-flush-dgrp (reverse grp) 0 acc)))
+  (if (null insts)
+    (reverse (if (null grp) acc (xa-obj-x64-flush-dgrp (reverse grp) 0 acc)))
     (let ((ins (car insts)))
-      (if (and (pairp ins) (fx= (car ins) 0))
-        (let ((nm (nth 1 ins)))
-          (if (not (stringp nm)) (xa-obj-x64-data-defs (cdr insts) data-m grp acc)
-            (let ((off (get data-m nm)))
-              (if (not (numberp off)) (error (cat "undef " nm))
-                (xa-obj-x64-data-defs (cdr insts) data-m (cons (cons nm off) grp) acc)))))
-        (if (null grp) (xa-obj-x64-data-defs (cdr insts) data-m nil acc)
-          (xa-obj-x64-data-defs (cdr insts) data-m nil (xa-obj-x64-flush-dgrp (reverse grp) (xa-obj-x64-data-payload-sz insts 0) acc)))))))
+      (cond
+        ((and (pairp ins) (fx= (car ins) 0))
+         (let ((nm (nth 1 ins)))
+           (if (not (stringp nm)) (xa-obj-x64-data-defs (cdr insts) data-m grp acc)
+             (let ((off (get data-m nm)))
+               (if (not (numberp off)) (error (cat "undef " nm))
+                 (xa-obj-x64-data-defs (cdr insts) data-m (cons (cons nm off) grp) acc))))))
+        ((null grp) (xa-obj-x64-data-defs (cdr insts) data-m nil acc))
+        (t
+         (xa-obj-x64-data-defs (cdr insts) data-m nil (xa-obj-x64-flush-dgrp (reverse grp) (xa-obj-x64-data-payload-sz insts 0) acc)))))))
 ;; Strict allowlist of proven-immutable AIR-RT `(data name "raw" byte-list)` constant tables (mutable/unlisted fail closed to `.data`).
 (def xa-air-raw-data-ro-p (nm)
-  (and (stringp nm)
-       (or (equal nm "rt_d_aes_rcon") (equal nm "rt_d_bit32") (equal nm "rt_d_blake2b_iv") (equal nm "rt_d_byte_strs") (equal nm "rt_d_crc32c_s8") (equal nm "rt_d_empty_map_raw") (equal nm "rt_d_f64_pow10") (equal nm "rt_d_hmac_consts") (equal nm "rt_d_keccak_rc") (equal nm "rt_d_lut_delim") (equal nm "rt_d_lut_ws") (equal nm "rt_d_mask8_idx") (equal nm "rt_d_mldsa_zeta") (equal nm "rt_d_mlkem_zeta") (equal nm "rt_d_pow10_16") (equal nm "rt_d_pq_mul_zeta") (equal nm "rt_d_pq_ntt_aux") (equal nm "rt_d_ryu_binv") (equal nm "rt_d_ryu_bsp") (equal nm "rt_d_ryu_cinv") (equal nm "rt_d_ryu_csp") (equal nm "rt_d_ryu_p5") (equal nm "rt_d_ryu_pow10_u64") (equal nm "rt_d_sha1_iv") (equal nm "rt_d_sha384_iv") (equal nm "rt_d_sha512_iv") (equal nm "rt_d_sha512_k") (equal nm "rt_d_sha_h0") (equal nm "rt_d_sha_k") (equal nm "rt_d_sha_k64") (equal nm "rt_d_simd_atom_k") (equal nm "rt_d_simd_delim") (equal nm "rt_d_simd_hmask") (equal nm "rt_d_simd_html") (equal nm "rt_d_simd_ws") (equal nm "rt_d_w1f_crc32_ieee_s8") (equal nm "rt_d_w1f_crc32_ieee_t0") (equal nm "rt_d_w1f_crc32c_tab") (equal nm "rt_d_w1n_i100_strs") (equal nm "rt_d_w1n_p5div") (equal nm "rt_d_w1n_ryu_hot_inv") (equal nm "rt_d_w1n_ryu_hot_pos") (equal nm "rt_d_w1r5_qrecip") (equal nm "rt_d_w1s_pl_delim") (equal nm "rt_d_w2p_lc256") (equal nm "rt_d_w2p_mask8") (equal nm "rt_d_w2p_nsec_lbl_c") (equal nm "rt_d_w2p_nsec_lbl_s") (equal nm "rt_d_w2p_nsec_magic") (equal nm "acr_d_down_error") (equal nm "acr_d_down_normal") (equal nm "acr_d_node_lbl_c") (equal nm "acr_d_node_lbl_s") (equal nm "acr_d_node_magic") (equal nm "acr_d_probe_bytes"))))
+  (xa-set-has nm " rt_d_aes_rcon rt_d_bit32 rt_d_blake2b_iv rt_d_byte_strs rt_d_crc32c_s8 rt_d_empty_map_raw rt_d_f64_pow10 rt_d_hmac_consts rt_d_keccak_rc rt_d_lut_delim rt_d_lut_ws rt_d_mask8_idx rt_d_mldsa_zeta rt_d_mlkem_zeta rt_d_pow10_16 rt_d_pq_mul_zeta rt_d_pq_ntt_aux rt_d_ryu_binv rt_d_ryu_bsp rt_d_ryu_cinv rt_d_ryu_csp rt_d_ryu_p5 rt_d_ryu_pow10_u64 rt_d_sha1_iv rt_d_sha384_iv rt_d_sha512_iv rt_d_sha512_k rt_d_sha_h0 rt_d_sha_k rt_d_sha_k64 rt_d_simd_atom_k rt_d_simd_delim rt_d_simd_hmask rt_d_simd_html rt_d_simd_ws rt_d_w1f_crc32_ieee_s8 rt_d_w1f_crc32_ieee_t0 rt_d_w1f_crc32c_tab rt_d_w1n_i100_strs rt_d_w1n_p5div rt_d_w1n_ryu_hot_inv rt_d_w1n_ryu_hot_pos rt_d_w1r5_qrecip rt_d_w1s_pl_delim rt_d_w2p_lc256 rt_d_w2p_mask8 rt_d_w2p_nsec_lbl_c rt_d_w2p_nsec_lbl_s rt_d_w2p_nsec_magic acr_d_down_error acr_d_down_normal acr_d_node_lbl_c acr_d_node_lbl_s acr_d_node_magic acr_d_probe_bytes "))
 
 ;; True when a symbol/reloc section tag denotes `.rodata`.
 (def xa-obj-rodata-sec-p (sec) (or (eq sec 'rodata) (equal sec "rodata")))
 ;; Strict read-only symbol classifier: 0 (mutable/unlisted), 1 (1B), 2 (preserve align), 8 (8B), or 16 (16B).
 (def- xa-obj-ro-sym-cls (nm)
-  (if (not (stringp nm)) 0
+  (if (not (stringp nm))
+    0
     (let ((n (len nm)))
       (cond
         ((or (and (fx>= n 6) (or (string-eq-at nm 0 "xsymp_") (string-eq-at nm 0 "xsymn_") (string-eq-at nm 0 "xbign_") (string-eq-at nm 0 "rt_js_")))
@@ -6376,7 +6374,12 @@
              (and (fx>= n 8) (or (string-eq-at nm 0 "m4b_str_") (string-eq-at nm 0 "m4b_env_") (string-eq-at nm 0 "a64_str_")))
              (and (fx>= n 9) (string-eq-at nm 0 "m4b_cstr_"))) 1)
         ((or (and (fx>= n 10) (string-eq-at nm 0 "m4b_shani_"))
-             (or (equal nm "a64_sha256_k64") (equal nm "Lr5pf_shuf") (equal nm "Lr5v_lpf_consts") (equal nm "Lr5vf_fl16") (equal nm "Lr5v_ntu_tab"))) 16)
+           (equal nm "a64_sha256_k64")
+           (equal nm "Lr5pf_shuf")
+           (equal nm "Lr5v_lpf_consts")
+           (equal nm "Lr5vf_fl16")
+           (equal nm "Lr5v_ntu_tab"))
+         16)
         ((or (and (fx>= n 5) (string-eq-at nm 0 "xstr_"))
              (and (fx>= n 8) (or (string-eq-at nm 0 "xbx_dfk_") (string-eq-at nm 0 "xba_dfk_") (string-eq-at nm 0 "m4b_msg_")))
              (and (fx>= n 9) (or (string-eq-at nm 0 "xbx_df64_") (string-eq-at nm 0 "xba_df64_") (string-eq-at nm 0 "xbx_vb16_")))
@@ -6446,15 +6449,28 @@
           (xa-obj-ro-pin-syms (cdr defs) end-m data-sz (if (and (fx> sz 0) (fx> (fx+ off sz) nxt)) (cons (cons off (fx+ off sz)) pins) pins)))))))
 ;; Pin `[start, end)` for one strict `(s1 s2 e1 e2)` boundary marker pair in `rng-m`; fails closed on unmatched side.
 (def- xa-obj-ro-pin-one (s1 s2 e1 e2 rng-m pins)
-  (if (eq pins 'bad) 'bad
-    (let* ((hs1 (has rng-m s1)) (hs2 (and (stringp s2) (has rng-m s2))) (hs (or hs1 hs2))
-           (he1 (has rng-m e1)) (he2 (and (stringp e2) (has rng-m e2))) (he (or he1 he2)))
-      (cond ((and (not hs) (not he)) pins) ((or (not hs) (not he)) 'bad)
-            (t (let* ((os1 (if hs1 (get rng-m s1) nil)) (os2 (if hs2 (get rng-m s2) nil))
-                      (so (cond ((and hs1 hs2) (if (fx< os1 os2) os1 os2)) (hs1 os1) (t os2)))
-                      (oe1 (if he1 (get rng-m e1) nil)) (oe2 (if he2 (get rng-m e2) nil))
-                      (eo (cond ((and he1 he2) (if (fx> oe1 oe2) oe1 oe2)) (he1 oe1) (t oe2))))
-                 (if (fx> so eo) 'bad (if (fx< so eo) (cons (cons so eo) pins) pins))))))))
+  (if (eq pins 'bad)
+    'bad
+    (let* ((hs1 (has rng-m s1))
+           (hs2 (and (stringp s2) (has rng-m s2)))
+           (hs (or hs1 hs2))
+           (he1 (has rng-m e1))
+           (he2 (and (stringp e2) (has rng-m e2)))
+           (he (or he1 he2)))
+      (cond
+        ((and (not hs) (not he)) pins)
+        ((or (not hs) (not he)) 'bad)
+        (t
+         (let* ((os1 (if hs1 (get rng-m s1) nil))
+                (os2 (if hs2 (get rng-m s2) nil))
+                (so (cond ((and hs1 hs2) (if (fx< os1 os2) os1 os2)) (hs1 os1) (t os2)))
+                (oe1 (if he1 (get rng-m e1) nil))
+                (oe2 (if he2 (get rng-m e2) nil))
+                (eo (cond ((and he1 he2) (if (fx> oe1 oe2) oe1 oe2)) (he1 oe1) (t oe2))))
+           (cond
+             ((fx> so eo) 'bad)
+             ((fx< so eo) (cons (cons so eo) pins))
+             (t pins))))))))
 ;; Byte access width for a `.text` reloc (`+w` load, `-w` store, `1` addr-only, `0` unknown/fail-closed).
 (def- xa-obj-ro-trel-w (r ts)
   (let* ((rk (xa-obj-tr-kind r)) (off (xa-obj-tr-off r))
@@ -275516,20 +275532,10 @@ gI U2 ^ !gI0 xA8w
 
 ;; Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 (def xa-be-a64-fcmp-single-cc (pred)
-  (cond
-    ((or (equal pred "oeq") (equal pred "eq")) "eq")
-    ((or (equal pred "une") (equal pred "ne")) "ne")
-    ((or (equal pred "olt") (equal pred "lt")) "mi")
-    ((or (equal pred "ole") (equal pred "le")) "ls")
-    ((or (equal pred "ogt") (equal pred "gt")) "gt")
-    ((or (equal pred "oge") (equal pred "ge")) "ge")
-    ((equal pred "ult") "lt")
-    ((equal pred "ule") "le")
-    ((equal pred "ugt") "hi")
-    ((equal pred "uge") "pl")
-    ((equal pred "ord") "vc")
-    ((equal pred "uno") "vs")
-    (t nil)))
+  (case (xa-kv-uint pred " oeq:0 eq:0 une:1 ne:1 olt:2 lt:2 ole:3 le:3 ogt:4 gt:4 oge:5 ge:5 ult:6 ule:7 ugt:8 uge:9 ord:10 uno:11 ")
+    (0 "eq") (1 "ne") (2 "mi") (3 "ls") (4 "gt") (5 "ge")
+    (6 "lt") (7 "le") (8 "hi") (9 "pl") (10 "vc") (11 "vs")
+    (else nil)))
 
 ;; Materialize an IEEE-754 floating-point comparison to 0/1 via `cset` (combining two `cset`s for `ueq`/`one`).
 (def xa-be-a64-emit-fcmp (dst-xloc args valtbl loc-map vmap fr data-map st)
@@ -283963,17 +283969,8 @@ gI U2 ^ !gI0 xA8w
 
 ;; Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
 (def xa-be-a64-ccsw-rt-arg-mask (lbl)
-  (cond
-    ((equal lbl "rt_neg") 1)
-    ((or (equal lbl "rt_b_char_code_at") (equal lbl "rt_b_vec_ref") (equal lbl "rt_b_string_ref")
-         (equal lbl "rt_add2") (equal lbl "rt_sub2") (equal lbl "rt_mul2") (equal lbl "rt_div2") (equal lbl "rt_mod2")
-         (equal lbl "rt_add2_fold") (equal lbl "rt_sub2_fold") (equal lbl "rt_mul2_fold")
-         (equal lbl "rt_cmp") (equal lbl "rt_b_lt") (equal lbl "rt_b_gt") (equal lbl "rt_b_le") (equal lbl "rt_b_ge")
-         (equal lbl "rt_b_num_eq") (equal lbl "rt_b_at"))
-     3)
-    ((or (equal lbl "rt_b_bytes_skip_ws") (equal lbl "rt_b_bytes_scan_atom")) 7)
-    ((equal lbl "rt_b_bytes_find_byte") 15)
-    (t 255)))
+  (let ((v (xa-kv-uint lbl " rt_neg:1 rt_b_char_code_at:3 rt_b_vec_ref:3 rt_b_string_ref:3 rt_add2:3 rt_sub2:3 rt_mul2:3 rt_div2:3 rt_mod2:3 rt_add2_fold:3 rt_sub2_fold:3 rt_mul2_fold:3 rt_cmp:3 rt_b_lt:3 rt_b_gt:3 rt_b_le:3 rt_b_ge:3 rt_b_num_eq:3 rt_b_at:3 rt_b_bytes_skip_ws:7 rt_b_bytes_scan_atom:7 rt_b_bytes_find_byte:15 ")))
+    (if (fx>= v 0) v 255)))
 
 ;; Collect the 29-bit mask of all GPRs touched across partitioned items (including call argument masks for cold `bl`s).
 (def xa-be-a64-ccsw-items-mask (items call-use-m mask)
@@ -305532,14 +305529,11 @@ gI U2 ^ !gI0 xA8w
 
 ;; Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 (def xa-be-wasm-op-supported-p (op)
-  (or (equal op "h.const") (equal op "h.refine") (equal op "h.clo.new") (equal op "h.arena.enter")
-      (equal op "h.arena.exit") (equal op "h.mv.call")
-      (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo")
-      (equal op "call.ext") (equal op "call.ext.raw")
-      (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper") (xa-be-wasm-simd-op-p op)
+  (or (xa-set-has op " h.const h.refine h.clo.new h.arena.enter h.arena.exit h.mv.call call call.u call.rt call.clo call.ext call.ext.raw v.load v.store v.zeroupper ")
+      (xa-be-wasm-simd-op-p op)
       (and (fx>= (len op) 2) (equal (sub op 0 2) "l.")
-           (not (null (xa-air-op-info op))) (not (equal op "l.alloca.dyn"))
-           (not (equal op "l.load.vol")) (not (equal op "l.store.vol")) (not (equal op "l.isa")))))
+           (not (null (xa-air-op-info op)))
+           (not (xa-set-has op " l.alloca.dyn l.load.vol l.store.vol l.isa ")))))
 
 ;; Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
 (def xa-be-wasm-fn-unsup (fn mc)
@@ -459534,12 +459528,8 @@ gI U2 ^ !gI0 xA8w
 
 ;; Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`.
 (def- xa-fs-hl-op-p (op is-x64)
-  (or (equal op "l.mul") (equal op "l.mulh") (equal op "l.umulh")
-      (equal op "l.add") (equal op "l.sub")
-      (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
-      (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
-      (equal op "l.ugt") (equal op "l.uge")
-      (and is-x64 (or (equal op "l.and") (equal op "l.or") (equal op "l.xor")))))
+  (or (xa-set-has op " l.mul l.mulh l.umulh l.add l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+      (and is-x64 (xa-set-has op " l.and l.or l.xor "))))
 
 ;; Return `c` when operand `arg` is a non-imm32 `i64` immediate (excluding `l.add` with `0`), else `nil`.
 (def- xa-fs-hl-big-imm (op arg)
