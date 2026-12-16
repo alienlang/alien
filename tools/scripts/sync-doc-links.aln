@@ -1130,6 +1130,11 @@
                 (if (and (fx> qend 0) (fx<= qend end))
                   (index-flat-rt-lbls-loop buf (fx+ lp 30) qend ln idx)
                   idx)))
+             ((and (fx>= rem 29) (string-eq-at buf lp "(xa-be-wasm-parse-stubs-str \""))
+              (let ((qend (string-find buf "\"" (fx+ lp 29))))
+                (if (and (fx> qend 0) (fx<= qend end))
+                  (index-flat-rt-lbls-loop buf (fx+ lp 29) qend ln idx)
+                  idx)))
              (t idx)))
           (t idx))))))
 
