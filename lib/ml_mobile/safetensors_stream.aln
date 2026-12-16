@@ -592,9 +592,9 @@
           (t (q8-scales-loop q (fx+ i 34) n))))
 
   ;; Quantize a whole [k, rows] F32 matrix (k a multiple of 32) to layout-0 Q8_0 blocks, row by row.
-  ;; Returns "" when k/rows are invalid or exceed s byte length.
+  ;; Returns "" when k/rows are invalid or exceed s byte length (guarding against 4*k 61-bit wraparound).
   (def q8-0-quantize ((s str) (k i64) (rows i64)) -> str
-    (if (or (fx<= k 0) (not (fx= (fxand k 31) 0)) (fx<= rows 0) (fx> rows (fx/ (len s) (fx* 4 k))))
+    (if (or (fx<= k 0) (not (fx= (fxand k 31) 0)) (fx<= rows 0) (fx> rows (fx/ (fxshr (len s) 2) k)))
       ""
       (q8-rows s k 0 rows nil)))
 

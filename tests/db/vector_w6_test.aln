@@ -360,6 +360,142 @@
          (chk "pq8 rerank=0 large batch len & top-1" (and (= (i64-vec-len p0) 2000) (= (i64-vec-ref p0 1999) 10)))
          (chk "pq8 rerank=2 large batch len & top-1" (and (= (i64-vec-len p2) 2000) (= (i64-vec-ref p2 1999) 10))))))
 
+;; Extract external ids from a list of (id . dist) search results.
+(def- pair-ids ((xs (list (pair i64 f64)))) -> (list i64)
+  (if (null xs) nil (cons (car (car xs)) (pair-ids (cdr xs)))))
+
+;; Finite f32 queries above FLT_MAX/2 must not overflow BQ1/PQ8 query forms to -Inf/NaN (L2 and IP coarse probing).
+(def- test-l2-large-query-quant () -> bool
+  (let* ((v0 (f32-vec-from-list (list 0.0 0.0 0.0 0.0)))
+         (v1 (f32-vec-from-list (list 1.0 0.0 0.0 0.0)))
+         (v2 (f32-vec-from-list (list -1.0 0.0 0.0 0.0)))
+         (data (vec v0 v1 v2))
+         (ids (i64-vec-from-list (list 10 20 30)))
+         (q (f32-vec-from-list (list 3.0e38 0.0 0.0 0.0)))
+         (qs (vec q))
+         (bq (vq/bq1-build (vec/VecDistL2) 4 ids data 2 2 8))
+         (br (vq/bq1-search bq q 3))
+         (br-sm (vq/bq1-search bq (f32-vec-from-list (list 2.0 0.0 0.0 0.0)) 3))
+         (bb (vq/bq1-search-batch bq qs 3))
+         (pq0 (vq/pq8-build (vec/VecDistL2) 4 2 ids data 2 0))
+         (p0 (vq/pq8-search pq0 q 3))
+         (p0b (vq/pq8-search-batch pq0 qs 3))
+         (pq2 (vq/pq8-build (vec/VecDistL2) 4 2 ids data 2 2))
+         (p2 (vq/pq8-search pq2 q 3))
+         (p2b (vq/pq8-search-batch pq2 qs 3))
+         (bqip (vq/bq1-build (vec/VecDistIP) 4 ids data 2 2 8))
+         (bip (vq/bq1-search bqip q 3))
+         (bipb (vq/bq1-search-batch bqip qs 3)))
+    (and (chk "bq1 L2 large query returns all 3 in order" (equal (pair-ids br) (list 20 10 30)))
+         (chk "bq1 L2 large query dists finite > 1e76"
+              (and (f64> (cdr (at br 0)) 1.0e76) (f64> (cdr (at br 1)) 1.0e76) (f64> (cdr (at br 2)) 1.0e76)))
+         (chk "bq1 L2 exact dists == (1 4 9)"
+              (and (f64< (f64- (cdr (at br-sm 0)) 1.0) 1.0e-5) (f64> (cdr (at br-sm 0)) 0.99999)
+                   (f64< (f64- (cdr (at br-sm 1)) 4.0) 1.0e-5) (f64> (cdr (at br-sm 1)) 3.99999)
+                   (f64< (f64- (cdr (at br-sm 2)) 9.0) 1.0e-5) (f64> (cdr (at br-sm 2)) 8.99999)))
+         (chk "bq1 L2 large batch returns all 3 in order" (equal (i64-vec->list bb) (list 20 10 30)))
+         (chk "pq8 L2 rerank=0 large query returns all 3 in order" (equal (pair-ids p0) (list 20 10 30)))
+         (chk "pq8 L2 rerank=0 large query dists finite > 1e76"
+              (and (f64> (cdr (at p0 0)) 1.0e76) (f64> (cdr (at p0 1)) 1.0e76) (f64> (cdr (at p0 2)) 1.0e76)))
+         (chk "pq8 L2 rerank=0 large batch returns all 3 in order" (equal (i64-vec->list p0b) (list 20 10 30)))
+         (chk "pq8 L2 rerank=2 large query returns all 3 in order" (equal (pair-ids p2) (list 20 10 30)))
+         (chk "pq8 L2 rerank=2 large query dists finite > 1e76"
+              (and (f64> (cdr (at p2 0)) 1.0e76) (f64> (cdr (at p2 1)) 1.0e76) (f64> (cdr (at p2 2)) 1.0e76)))
+         (chk "pq8 L2 rerank=2 large batch returns all 3 in order" (equal (i64-vec->list p2b) (list 20 10 30)))
+         (chk "bq1 IP nlist=2 large query returns all 3 in order" (equal (pair-ids bip) (list 20 10 30)))
+         (chk "bq1 IP nlist=2 large batch returns all 3 in order" (equal (i64-vec->list bipb) (list 20 10 30))))))
+
+;; Relative error check for finite f64 distances: |got - want| <= tol * max(1.0, |want|).
+(def- qrel-close ((got f64) (want f64) (tol f64)) -> bool
+  (let* ((d (f64- got want))
+         (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+         (aw (if (f64< want 0.0) (f64- 0.0 want) want)))
+    (and (f64= (f64- got got) 0.0) (not (f64> ad (f64* tol (if (f64> aw 1.0) aw 1.0)))))))
+
+;; Verify every (id . dist) pair matches exact f64 L2 squared distance within relative tolerance tol.
+(def- qres-match-l2 ((res (list (pair i64 f64))) (data (vec f32-vec)) (q f32-vec) (qn f64) (tol f64)) -> bool
+  (if (null res)
+    t
+    (let* ((p (car res))
+           (slot
+             (cond
+               ((= (car p) 10) 0)
+               ((= (car p) 20) 1)
+               (t 2)))
+           (x (vec-ref data slot))
+           (want (vec/vec-dist-l2sq x q (f32-vec-dot x x) qn)))
+      (and (qrel-close (cdr p) want tol) (qres-match-l2 (cdr res) data q qn tol)))))
+
+;; Large-product L2 overflow guard (|x_i * q_i| > FLT_MAX), 2^43 unscale check, and dim-12 SIMD parity on BQ1/PQ8.
+(def- test-l2-large-product-quant () -> bool
+  (let* ((v0 (f32-vec-from-list (list 0.0 0.0 0.0 0.0)))
+         (v1 (f32-vec-from-list (list 2.0 0.0 0.0 0.0)))
+         (v2 (f32-vec-from-list (list -2.0 0.0 0.0 0.0)))
+         (data (vec v0 v1 v2))
+         (ids (i64-vec-from-list (list 10 20 30)))
+         (q38 (f32-vec-from-list (list 3.0e38 0.0 0.0 0.0)))
+         (q43 (f32-vec-from-list (list 8796093022208.0 0.0 0.0 0.0)))
+         (qn38 (f32-vec-dot q38 q38))
+         (qn43 (f32-vec-dot q43 q43))
+         (bq (vq/bq1-build (vec/VecDistL2) 4 ids data 2 2 8))
+         (br38 (vq/bq1-search bq q38 3))
+         (br43 (vq/bq1-search bq q43 3))
+         (bb38 (vq/bq1-search-batch bq (vec q38) 3))
+         (pq0 (vq/pq8-build (vec/VecDistL2) 4 2 ids data 2 0))
+         (p0-38 (vq/pq8-search pq0 q38 3))
+         (p0-43 (vq/pq8-search pq0 q43 3))
+         (p0b38 (vq/pq8-search-batch pq0 (vec q38) 3))
+         (pq2 (vq/pq8-build (vec/VecDistL2) 4 2 ids data 2 2))
+         (p2-38 (vq/pq8-search pq2 q38 3))
+         (p2-43 (vq/pq8-search pq2 q43 3))
+         (p2b38 (vq/pq8-search-batch pq2 (vec q38) 3))
+         (d0 (f32-vec-from-list (list 0.8 -0.6 0.5 -0.7 0.9 -0.4 0.6 -0.8 0.3 -0.5 0.7 -0.2)))
+         (d1 (f32-vec-from-list (list -0.7 0.5 -0.8 0.6 -0.4 0.9 -0.5 0.7 -0.6 0.4 -0.3 0.8)))
+         (d2 (f32-vec-from-list (list 0.2 0.3 -0.1 0.4 -0.2 0.1 0.3 -0.2 0.5 -0.1 0.2 0.1)))
+         (d12 (vec d0 d1 d2))
+         (q12 (f32-vec-from-list (list 3.0e38 -2.5e38 2.8e38 -2.9e38 3.0e38 -2.2e38 2.7e38 -3.0e38 2.1e38 -2.4e38 2.6e38 -1.9e38)))
+         (qn12 (f32-vec-dot q12 q12))
+         (bq12 (vq/bq1-build (vec/VecDistL2) 12 ids d12 2 2 8))
+         (bq12r (vq/bq1-search bq12 q12 3))
+         (pq12 (vq/pq8-build (vec/VecDistL2) 12 3 ids d12 2 0))
+         (pq12r (vq/pq8-search pq12 q12 3))
+         (pq12rr (vq/pq8-build (vec/VecDistL2) 12 3 ids d12 2 2))
+         (pq12rrr (vq/pq8-search pq12rr q12 3)))
+    (and (chk "bq1 x=+-2 q=3e38 order" (equal (pair-ids br38) (list 20 10 30)))
+         (chk "bq1 x=+-2 q=3e38 dists == 9e76" (qres-match-l2 br38 data q38 qn38 1.0e-15))
+         (chk "bq1 q=2^43 exact unscaled dists" (qres-match-l2 br43 data q43 qn43 1.0e-14))
+         (chk "bq1 x=+-2 q=3e38 batch order" (equal (i64-vec->list bb38) (list 20 10 30)))
+         (chk "pq8 rerank=0 x=+-2 q=3e38 order" (equal (pair-ids p0-38) (list 20 10 30)))
+         (chk "pq8 rerank=0 x=+-2 q=3e38 dists == 9e76" (qres-match-l2 p0-38 data q38 qn38 1.0e-15))
+         (chk "pq8 rerank=0 q=2^43 exact unscaled dists" (qres-match-l2 p0-43 data q43 qn43 1.0e-14))
+         (chk "pq8 rerank=0 x=+-2 q=3e38 batch order" (equal (i64-vec->list p0b38) (list 20 10 30)))
+         (chk "pq8 rerank=2 x=+-2 q=3e38 order" (equal (pair-ids p2-38) (list 20 10 30)))
+         (chk "pq8 rerank=2 x=+-2 q=3e38 dists == 9e76" (qres-match-l2 p2-38 data q38 qn38 1.0e-15))
+         (chk "pq8 rerank=2 q=2^43 exact unscaled dists" (qres-match-l2 p2-43 data q43 qn43 1.0e-14))
+         (chk "pq8 rerank=2 x=+-2 q=3e38 batch order" (equal (i64-vec->list p2b38) (list 20 10 30)))
+         (chk "bq1 dim-12 q=3e38 exact f64 parity" (qres-match-l2 bq12r d12 q12 qn12 1.0e-15))
+         (chk "pq8 rerank=0 dim-12 q=3e38 exact f64 parity" (qres-match-l2 pq12r d12 q12 qn12 1.0e-15))
+         (chk "pq8 rerank=2 dim-12 q=3e38 exact f64 parity" (qres-match-l2 pq12rrr d12 q12 qn12 1.0e-15)))))
+
+;; Prescaled L2 norm-weight check: q = (2^41, 0) (sc = 0.5), x = (0, 2^30) has ||x||^2 / ||q||^2 = 2^-22,
+;; verifying BQ1 and PQ8 (rerank=0 and rerank=2) match exact f64 vec-dist-l2sq (kills sc*0.5 -> 0.5 in qform-ns).
+(def- test-l2-prescale-norm-weight-quant () -> bool
+  (let* ((z (f32-vec-from-list (list 0.0 0.0)))
+         (x (f32-vec-from-list (list 0.0 1073741824.0)))
+         (q (f32-vec-from-list (list 2199023255552.0 0.0)))
+         (qn (f32-vec-dot q q))
+         (data (vec z x))
+         (ids (i64-vec-from-list (list 10 20)))
+         (bq (vq/bq1-build (vec/VecDistL2) 2 ids data 2 2 8))
+         (br (vq/bq1-search bq q 2))
+         (pq0 (vq/pq8-build (vec/VecDistL2) 2 2 ids data 2 0))
+         (p0 (vq/pq8-search pq0 q 2))
+         (pq2 (vq/pq8-build (vec/VecDistL2) 2 2 ids data 2 2))
+         (p2 (vq/pq8-search pq2 q 2)))
+    (and (chk "bq1 q=(2^41,0) x=(0,2^30) exact f64 L2" (and (= (len br) 2) (qres-match-l2 br data q qn 1.0e-12)))
+         (chk "pq8 rerank=0 q=(2^41,0) x=(0,2^30) exact f64 L2" (and (= (len p0) 2) (qres-match-l2 p0 data q qn 1.0e-12)))
+         (chk "pq8 rerank=2 q=(2^41,0) x=(0,2^30) exact f64 L2" (and (= (len p2) 2) (qres-match-l2 p2 data q qn 1.0e-12))))))
+
 ;; Index (1-based) of the first failing group, or 0.
 (def- first-fail ((oks (list bool)) (i i64)) -> i64
   (cond ((null oks) 0) ((car oks) (first-fail (cdr oks) (+ i 1))) (t i)))
@@ -368,7 +504,8 @@
 (def main () -> i64 (!io !actors !try)
   (let* ((r (first-fail (list (test-bq1) (test-bq1-codec) (test-pq8) (test-builtins)
                               (test-acr) (test-traps) (test-codec-adv) (test-acr-ties)
-                              (test-large-batch-o1-stack))
+                              (test-large-batch-o1-stack) (test-l2-large-query-quant)
+                              (test-l2-large-product-quant) (test-l2-prescale-norm-weight-quant))
               1)))
     (print (if (= r 0) "All vector W6 tests PASSED\n" (cat "vector W6 test group failed: " (str r) "\n")))
     r))
