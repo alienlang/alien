@@ -3,7 +3,7 @@
 Bare-metal x86-64 `1280 x 800` graphical desktop executing live on Linux `/dev/kvm` via a dedicated zero-external-runtime-dependency C11 VMM ([`desktop_hw_vmm.c`](desktop_hw_vmm.c)) and freestanding 64-bit guest kernel ([`desktop_hw_guest.c`](desktop_hw_guest.c)), paired with the Appendix B.5 `T3-HW` profile vector ([`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln)) and pure hardware-adapter stack ([`lib/os_ui_hw.aln`](../../../lib/os_ui_hw.aln), [`lib/os_ui_access.aln`](../../../lib/os_ui_access.aln), [`lib/os_display_paint.aln`](../../../lib/os_display_paint.aln)).
 
 
-![AlienOS Bare-Metal /dev/kvm Boot & Hardware Desktop Capture](../../../docs/assets/alien-os-metal-boot-showcase.gif)
+![AlienOS vs. Linux: 1:1 Real-Time Bare-Metal /dev/kvm Boot Comparison](../../../docs/assets/alien-os-metal-boot-showcase.gif)
 
 *Reproduce or verify with `./build/alien-run --lib-dir lib examples/alien_os/desktop_hw/render_metal_boot_gif.aln --check` (metadata pinned in [`bench/alien_os/metal_boot_gif_meta.json`](../../../bench/alien_os/metal_boot_gif_meta.json)).*
 ## Architecture & Live `/dev/kvm` Scope

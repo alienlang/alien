@@ -1,13 +1,16 @@
 {
-  "bytes": 88222,
-  "cold_boot_ms": 2.54,
-  "frames": 9,
+  "alienos_cold_shell_ms": 2.54,
+  "alienos_desktop_1280x800_ms": 174.0,
+  "alienos_warm_reset_ms": 0.28,
+  "bytes": 118130,
+  "frames": 17,
   "gif_path": "docs/assets/alien-os-metal-boot-showcase.gif",
-  "height": 400,
+  "height": 440,
+  "linux_minimal_cold_init_ms": 1257.3,
+  "linux_post_decomp_kernel_init_ms": 330.0,
   "scenarios_passed": 8,
-  "schema": 1,
-  "sha256": "34cb04543195e6e50bd0aa8582d0d041367b301125274797a22d1664c4a25b74",
-  "source": "live /dev/kvm boot_x64 (alienos-x64.elf) + desktop_hw (desktop_hw_guest.elf 1280x800 VirtIO-GPU PPMs)",
-  "warm_dirty_reset_ms": 0.28,
-  "width": 640
+  "schema": 2,
+  "sha256": "a05e71e023c0a02cf7b07e670c9564a6f6b997edf5f99735c400b160dc186b2f",
+  "source": "live /dev/kvm 1:1 real-time race on AMD EPYC Genoa: AlienOS (alienos-x64.elf + desktop_hw_guest.elf 1280x800 PPMs) vs minimal 3.9 MB Linux 7.1 bzImage (quiet, pci=off, acpi=off, CMOS RTC emulated, 9.5 KB /init)",
+  "width": 800
 }
