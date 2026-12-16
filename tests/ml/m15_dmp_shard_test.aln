@@ -568,9 +568,32 @@
                   (fx>= (string-find (str (cdr ov-err)) "overflow" 0) 0))))
     t))
 
+;; Rank of the first shard of table tidx in shards, or -1 when absent.
+(def- rank-of-table ((shards (vec dmp/EmbShard)) (i i64) (n i64) (tidx i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (dmp/embshard-table-idx (at shards i)) tidx) (dmp/embshard-rank (at shards i)))
+    (t (rank-of-table shards (fx+ i 1) n tidx))))
+
+;; Pins the unconstrained table-wise heap path to the linear scan: post-placement costs that tie only after
+;; rounding (3.0000000000000004 + 1.0 == 3.0 + 1.0) must keep the lowest rank, as pick-best-rank-loop does.
+(def- test-heap-near-tie-parity! () -> bool
+  (let* ((tabs (vec (dmp/emb-table-spec "A" 1000 4 1 3.0000000000000004 1 nil 0)
+                    (dmp/emb-table-spec "B" 1000 4 1 2.0 1 nil 0)
+                    (dmp/emb-table-spec "C" 1000 4 1 1.0 1 nil 0)
+                    (dmp/emb-table-spec "D" 1000 4 1 1.0 1 nil 0)))
+         (cfg (dmp/dmp-plan-cfg 2 0 1.25 0.0 1.0 1.0 16 8))
+         (p (must-ok "near-tie plan" (dmp/plan-dmp-sharding tabs cfg)))
+         (_ (must-ok "near-tie verified" (dmp/verify-dmp-plan tabs cfg p)))
+         (sh (dmp/dmpplan-shards p)))
+    (chk! (cat "near-tie: table D on rank 0, got " (str (rank-of-table sh 0 (len sh) 3)))
+          (fx= (rank-of-table sh 0 (len sh) 3) 0))))
+
+
 ;; Pure --caps none entrypoint returning M15_DMP_SHARD_OK when all checks pass.
 (def main () -> str
   (test-cost-helpers!)
+  (test-heap-near-tie-parity!)
   (test-balanced-table-wise!)
   (test-column-wise-sharding!)
   (test-single-rank-and-zero-compute!)

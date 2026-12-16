@@ -415,15 +415,15 @@
       cent
       (mean-dim-loop sums (f32-vec-set cent (fx+ base j) (f64/ (f64-vec-ref sums (fx+ base j)) cntf)) base (fx+ j 1) d cntf)))
 
-  ;; Updates every non-empty centroid to its mean.
-  (def- mean-loop ((sums f64-vec) (cnt i64-vec) (cent !f32-vec) (c i64) (k i64) (d i64)) -> !f32-vec
+  ;; Updates every non-empty centroid to its mean, borrowing cluster counts cnt.
+  (def- mean-loop ((sums f64-vec) (cnt &i64-vec) (cent !f32-vec) (c i64) (k i64) (d i64)) -> !f32-vec
     (if (fx>= c k)
       cent
       (let ((nc (i64-vec-ref cnt c)))
         (mean-loop sums cnt (if (fx= nc 0) cent (mean-dim-loop sums cent (fx* c d) 0 d (f64 nc))) (fx+ c 1) k d))))
 
-  ;; Index of the first maximum count.
-  (def- argmax-loop ((cnt i64-vec) (b i64) (k i64) (best i64)) -> i64
+  ;; Index of the first maximum count, borrowing cluster counts cnt.
+  (def- argmax-loop ((cnt &i64-vec) (b i64) (k i64) (best i64)) -> i64
     (if (fx>= b k)
       best
       (argmax-loop cnt (fx+ b 1) k (if (fx> (i64-vec-ref cnt b) (i64-vec-ref cnt best)) b best))))
@@ -449,8 +449,8 @@
              ((c2 !f32-vec) (f32-vec-set c1 (fx+ cb j) (if even dn up))))
         (split-dim-loop c2 cb cc (fx+ j 1) d))))
 
-  ;; Repairs empty clusters in index order by splitting the largest cluster.
-  (def- split-loop ((cent !f32-vec) (cnt i64-vec) (c i64) (k i64) (d i64)) -> !f32-vec
+  ;; Repairs empty clusters in index order by splitting the largest cluster in place (zero COW on cnt).
+  (def- split-loop ((cent !f32-vec) (cnt !i64-vec) (c i64) (k i64) (d i64)) -> !f32-vec
     (cond
       ((fx>= c k) cent)
       ((not (fx= (i64-vec-ref cnt c) 0)) (split-loop cent cnt (fx+ c 1) k d))
@@ -459,7 +459,8 @@
               (cb (i64-vec-ref cnt big))
               (half (fx/ cb 2))
               ((cent2 !f32-vec) (split-dim-loop cent (fx* big d) (fx* c d) 0 d))
-              (cnt2 (i64-vec-set (i64-vec-set cnt c half) big (fx- cb half))))
+              ((cnt1 !i64-vec) (i64-vec-set cnt c half))
+              ((cnt2 !i64-vec) (i64-vec-set cnt1 big (fx- cb half))))
          (split-loop cent2 cnt2 (fx+ c 1) k d)))))
 
   ;; Runs the remaining k-means iterations.
@@ -468,7 +469,7 @@
       cent
       (let* ((asg (ann-assign x n d cent k metric))
              ((cnt0 !i64-vec) (i64-vec-make k 0))
-             (cnt (count-loop asg 0 n cnt0))
+             ((cnt !i64-vec) (count-loop asg 0 n cnt0))
              ((sums0 !f64-vec) (f64-zeros (fx* k d)))
              (sums (sum-loop x asg 0 n d sums0))
              ((c0 !f32-vec) (f32-vec-scale cent 1.0))
