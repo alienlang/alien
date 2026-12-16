@@ -858,7 +858,7 @@ static void spec_qdecode_hardening_cases(RtState *st) {
                 CHECK(ftruncate(tfd, 0) == 0);
                 uint8_t wtmp[32 * 32];
                 uint16_t stmp[32];
-                rt_sigbus_init();
+                CHECK(rt_sigbus_init());
                 RtQdPackTask pt;
                 pt.f = RT_QD_Q8_0; pt.raw = (const uint8_t *)mm; pt.n = 32; pt.nb = 1; pt.heads = 0; pt.np = 2;
                 pt.w = wtmp; pt.s = stmp; pt.use_sigbus = true;
