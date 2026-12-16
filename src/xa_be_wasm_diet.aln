@@ -1660,7 +1660,7 @@
       (if (or (null (get vis nm)) (not (null (get seen nm))))
         (xa-be-wasm-pick-own (cdr names) vis form-m seen acc)
         (let ((f (get form-m nm)))
-          (xa-be-wasm-pick-own (cdr names) vis form-m (put seen nm t) (if (null f) acc (cons f acc))))))))
+          (xa-be-wasm-pick-own (cdr names) vis form-m (put seen nm t) (if (null f) acc (cons (xa-air-rt-w1n-expand-if-lazy f) acc))))))))
 
 ;; True when maps `m1` and `m2` contain the exact same key set (used for monotonic fixpoint convergence).
 (def- xa-be-wasm-map-eq-p (m1 m2)

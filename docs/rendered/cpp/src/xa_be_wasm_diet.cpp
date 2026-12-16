@@ -12322,7 +12322,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         vis,
         form_m,
         al_put(seen, nm, true),
-        al_if(al_is_null(f), [&]() { return acc; }, [&]() { return al_cons(f, acc); })
+        al_if(al_is_null(f), [&]() { return acc; }, [&]() { return al_cons(xa_air_rt_w1n_expand_if_lazy(f), acc); })
       );
     }
   }

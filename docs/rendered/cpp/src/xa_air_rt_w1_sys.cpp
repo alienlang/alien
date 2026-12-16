@@ -8533,8 +8533,8 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   return al_append(al_append(al_append(al_append(al_append(al_append(al_append(al_append(xa_air_rt_w1s_hof_routines(), xa_air_rt_w1s_gc_arena_routines()), xa_air_rt_w1s_os_io_routines()), xa_air_rt_w1s_entropy_routines()), xa_air_rt_w1s_unix_routines()), xa_air_rt_w1s_proc_routines()), xa_air_rt_w1s_lisp_io_routines()), xa_air_rt_w1s_cli_routines()), xa_air_rt_w1s_nursery_routines());
 }
 
-/// Lazy Wave 1 System routines keeping compacted HOF, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
+/// Lazy Wave 1 System routines keeping compacted HOF, GC arena, OS I/O, Unix, proc, and CLI bodies unexpanded until reachable.
 [[nodiscard]] AlVal xa_air_rt_w1s_routines_lazy() {
-  return al_append(al_append(al_append(al_append(al_append(al_append(al_append(al_append(xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_hof_raw(), al_sym("w2p"), nullptr, nullptr), xa_air_rt_w1s_gc_arena_routines()), xa_air_rt_w1s_os_io_routines_lazy()), xa_air_rt_w1s_entropy_routines()), xa_air_rt_w1s_unix_routines_lazy()), xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_proc_raw(), al_sym("w2p"), nullptr, nullptr)), xa_air_rt_w1s_lisp_io_routines()), xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_cli_raw(), al_sym("w2p"), nullptr, nullptr)), xa_air_rt_w1s_nursery_routines());
+  return al_append(al_append(al_append(al_append(al_append(al_append(al_append(al_append(xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_hof_raw(), al_sym("w2p"), nullptr, nullptr), xa_air_rt_w1s_gc_arena_routines_lazy()), xa_air_rt_w1s_os_io_routines_lazy()), xa_air_rt_w1s_entropy_routines()), xa_air_rt_w1s_unix_routines_lazy()), xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_proc_raw(), al_sym("w2p"), nullptr, nullptr)), xa_air_rt_w1s_lisp_io_routines()), xa_air_rt_w1n_lazy_list(xa_air_rt_w1s_cli_raw(), al_sym("w2p"), nullptr, nullptr)), xa_air_rt_w1s_nursery_routines());
 }
 

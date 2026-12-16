@@ -85,20 +85,10 @@ func xaAirRtFullDataFormsPal(_ pal: Any?) -> Any? {
     )
 }
 
-/// Internal helper assembling merged runtime forms with caller-supplied w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
-private func xaAirRtFullMergedFormsWith(_ w1nRs: Any?, _ w1dRs: Any?, _ w1sRs: Any?, _ w2sRs: Any?, _ w2pRs: Any?, _ palRs: Any?) -> Any? {
+/// Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w2s/w2p/pal routine lists (eager or lazy).
+private func xaAirRtFullMergedFormsWith(_ coreRs: Any?, _ w1nRs: Any?, _ w1dRs: Any?, _ w1sRs: Any?, _ w2sRs: Any?, _ w2pRs: Any?, _ palRs: Any?) -> Any? {
     let dlist = xaAirRtFullDataForms()
-    let routineLists = [
-        xaAirRtCoreRoutines(),
-        w1nRs,
-        w1dRs,
-        w1sRs,
-        xaAirRtW1fRoutines(),
-        xaAirRtW1uRoutines(),
-        w2sRs,
-        w2pRs,
-        palRs
-    ]
+    let routineLists = [coreRs, w1nRs, w1dRs, w1sRs, xaAirRtW1fRoutines(), xaAirRtW1uRoutines(), w2sRs, w2pRs, palRs]
     let routines = xaAirRtMergeRoutineGroups(routineLists, nil)
     return xaAppendFast(dlist, routines)
 }
@@ -106,6 +96,7 @@ private func xaAirRtFullMergedFormsWith(_ w1nRs: Any?, _ w1dRs: Any?, _ w1sRs: A
 /// Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
 func xaAirRtFullMergedForms() -> Any? {
     return xaAirRtFullMergedFormsWith(
+        xaAirRtCoreRoutines(),
         xaAirRtW1nRoutines(),
         xaAirRtW1dRoutines(),
         xaAirRtW1sRoutines(),
@@ -115,9 +106,10 @@ func xaAirRtFullMergedForms() -> Any? {
     )
 }
 
-/// Lazy variant keeping w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
+/// Lazy variant keeping core, w1_num, w1_data, w1_sys, w2_sb, w2_par, and pal compact routine bodies unexpanded until reachable.
 func xaAirRtFullMergedFormsLazy() -> Any? {
     return xaAirRtFullMergedFormsWith(
+        xaAirRtCoreRoutinesLazy(),
         xaAirRtW1nRoutinesLazy(),
         xaAirRtW1dRoutinesLazy(),
         xaAirRtW1sRoutinesLazy(),
@@ -183,7 +175,7 @@ private func xaAirRtFullMergedFormsForOpt(_ target: Any?, _ lazyP: Any?) -> Any?
             xaAirRtPalWinData()
         ]
         let routineLists = [
-            xaAirRtCoreRoutines(),
+            (lazyP != nil ? xaAirRtCoreRoutinesLazy() : xaAirRtCoreRoutines()),
             (lazyP != nil ? xaAirRtW1nRoutinesLazy() : xaAirRtW1nRoutines()),
             (lazyP != nil ? xaAirRtW1dRoutinesLazy() : xaAirRtW1dRoutines()),
             xaAirRtW1dAeadNonx64Stubs(),
