@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 173 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 174 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2943,12 +2943,10 @@ function xaM4bFilterOrd(ord, pfx, cmod, liveM, qM, acc) {
 }
 
 /**
- * Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
- * compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+ * Shake unreferenced pre-interned `xq_*` quotes and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced in
+ * `live-m` (or by surviving quotes) from `cmod` before compiling `xa_init_program` and user data.
  */
-function xaAirM4bShakeCmodLits(cmod, sst, topCres) {
-  const m0 = xaAirM4bCollectUdataLbls(xaCmodXcmdata(cmod), xaAirM4bCollectCodeaccLbls(nth(2n, sst), new Map()));
-  const liveM = ((topCres === null) ? m0 : xaM4bLitRels(nth(3n, topCres), m0));
+function xaObjShakeCmodLitsFromRefs(cmod, liveM) {
   const quos0 = xaCmodXcmquos(cmod);
   const quos1 = xaM4bFilterQuos(quos0, cmod, liveM, null);
   const qs = xaM4bScanQvals(xaM4bQuosVals(quos1, null), new Map(), new Map(), new Map());
@@ -2964,5 +2962,15 @@ function xaAirM4bShakeCmodLits(cmod, sst, topCres) {
     const bigs1 = xaM4bFilterOrd(xaCmodXcmbigord(cmod), "xbig_", cmod, liveM, nth(2n, qs), null);
     return xaCmodUpd(cmod, _quos, quos1, _symord, syms1, _strord, strs1, _bigord, bigs1);
   }
+}
+
+/**
+ * Shake unreferenced pre-interned `xq_*` quotes (and dead `xsym_*`/`xstr_*`/`xbig_*` literals not referenced by
+ * compiled code, data tables, or surviving quotes) from `cmod` before compiling `xa_init_program`.
+ */
+function xaAirM4bShakeCmodLits(cmod, sst, topCres) {
+  const m0 = xaAirM4bCollectUdataLbls(xaCmodXcmdata(cmod), xaAirM4bCollectCodeaccLbls(nth(2n, sst), new Map()));
+  const liveM = ((topCres === null) ? m0 : xaM4bLitRels(nth(3n, topCres), m0));
+  return xaObjShakeCmodLitsFromRefs(cmod, liveM);
 }
 

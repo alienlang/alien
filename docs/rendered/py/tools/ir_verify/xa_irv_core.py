@@ -1110,8 +1110,11 @@ def xav_trap_label_p(lbl) -> bool:
             return (
                 al_equal(lbl, "rt_b_error") or
                 (
-                    al_equal(lbl, "rt_b_error_sb") or
-                    (al_equal(lbl, "rt_bytes_notstr") or al_equal(lbl, "rt_bad_ret"))
+                    al_equal(lbl, "rt_b_error_str") or
+                    (
+                        al_equal(lbl, "rt_b_error_sb") or
+                        (al_equal(lbl, "rt_bytes_notstr") or al_equal(lbl, "rt_bad_ret"))
+                    )
                 )
             )
         elif al_equal(__xar_case_k, 99):
@@ -1780,6 +1783,7 @@ def xav_rt_xmm_preserve_set() -> XaiStrSet:
         "rt_b_write_stdout",
         "rt_b_print_str",
         "rt_b_print_err_str",
+        "rt_b_error_str",
         "rt_b_append_file",
         "rt_b_write_elf_raw",
         "rt_b_cli_args",

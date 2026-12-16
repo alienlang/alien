@@ -2761,7 +2761,8 @@ fun xaBeX64GcdNoreturnLblP(lbl: Any?): Any? {
             lbl == "rt_sandbox_fuel_err" ||
             lbl == "rt_gc_oom" ||
             lbl == "rt_fatal_str" ||
-            lbl == "rt_b_error"))
+            lbl == "rt_b_error" ||
+            lbl == "rt_b_error_str"))
 }
 
 // Produce a 1-to-1 same-index shadow instruction list for `xa-gcd-run` where any `(75)` (`pause`) immediately after

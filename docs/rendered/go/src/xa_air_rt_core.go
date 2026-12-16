@@ -910,6 +910,15 @@ func xaAirRtCoreIoErrPart1b() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_ret_neg1",
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{alSym("ret"), -1},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_cli_noop_id",
 			[]any{[]any{alSym("x"), alSym("val")}},
 			alSym("val"),

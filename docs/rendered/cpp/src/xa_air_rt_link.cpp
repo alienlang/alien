@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 125 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1286,8 +1286,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
-[[nodiscard]] AlVal xa_air_rt_shake_fn_refs_inst(auto ins, auto acc) {
+/// Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction (`fpx-soft-p` = nil on AArch64).
+// local
+[[nodiscard]] AlVal xa_air_rt_shake_fn_refs_inst_opts(auto ins, auto fpx_soft_p, auto acc) {
   const auto op0 = xa_air_inst_op(ins);
   const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
   const auto args = xa_air_inst_args(ins);
@@ -1376,22 +1377,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(op, "l.ffloor") ||
     al_equal(op, "l.fceil") ||
     al_equal(op, "l.ftrunc")) {
-    const auto ty = al_nth(int64_t{1}, al_head(xa_air_inst_dsts(ins)));
-    const auto lane = al_if(al_is_pair(ty), [&]() { return al_str(al_nth(int64_t{1}, ty)); }, [&]() { return ty; });
-    const auto lanes = al_if(al_is_pair(ty), [&]() { return al_nth(int64_t{2}, ty); }, [&]() { return int64_t{1}; });
-    const auto rt = xa_air_fpx_soft_helper(op, lane, lanes);
-    if (al_equal(op, "v.f16.widen")) {
-      return al_cons(rt, al_cons("rt_f16_to_f32", acc));
-    } else if (al_equal(op, "v.f16.narrow")) {
-      return al_cons(rt, al_cons("rt_f32_to_f16", acc));
-    } else if (al_truthy(rt)) {
-      return al_cons(rt, acc);
-    } else {
+    if (!al_truthy(fpx_soft_p)) {
       return acc;
+    } else {
+      const auto ty = al_nth(int64_t{1}, al_head(xa_air_inst_dsts(ins)));
+      const auto lane = al_if(al_is_pair(ty), [&]() { return al_str(al_nth(int64_t{1}, ty)); }, [&]() { return ty; });
+      const auto lanes = al_if(al_is_pair(ty), [&]() { return al_nth(int64_t{2}, ty); }, [&]() { return int64_t{1}; });
+      const auto rt = xa_air_fpx_soft_helper(op, lane, lanes);
+      if (al_equal(op, "v.f16.widen")) {
+        return al_cons(rt, al_cons("rt_f16_to_f32", acc));
+      } else if (al_equal(op, "v.f16.narrow")) {
+        return al_cons(rt, al_cons("rt_f32_to_f16", acc));
+      } else if (al_truthy(rt)) {
+        return al_cons(rt, acc);
+      } else {
+        return acc;
+      }
     }
   } else {
     return acc;
   }
+}
+
+/// Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
+[[nodiscard]] AlVal xa_air_rt_shake_fn_refs_inst(auto ins, auto acc) {
+  return xa_air_rt_shake_fn_refs_inst_opts(ins, true, acc);
 }
 
 /// Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
@@ -1434,45 +1444,76 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Collects runtime routine references across all instructions in a basic block.
-[[nodiscard]] AlVal xa_air_rt_shake_scan_insts(auto insts, auto i, auto n, auto acc) {
+/// Collects runtime routine references across all instructions in a basic block (`fpx-soft-p` = nil on AArch64).
+// local
+[[nodiscard]] AlVal xa_air_rt_shake_scan_insts_opts(auto insts, auto i, auto n, auto fpx_soft_p, auto acc) {
   if (i >= n) {
     return acc;
   } else {
-    return xa_air_rt_shake_scan_insts(
+    return xa_air_rt_shake_scan_insts_opts(
       insts,
       al_fx_add(i, int64_t{1}),
       n,
-      xa_air_rt_shake_fn_refs_inst(xa_air_v_inst_at(insts, i), acc)
+      fpx_soft_p,
+      xa_air_rt_shake_fn_refs_inst_opts(xa_air_v_inst_at(insts, i), fpx_soft_p, acc)
     );
   }
 }
 
-/// Collects runtime routine references across all blocks and terminators of an AIR function.
-[[nodiscard]] AlVal xa_air_rt_shake_scan_blks(auto blks, auto i, auto n, auto acc) {
+/// Collects runtime routine references across all instructions in a basic block.
+[[nodiscard]] AlVal xa_air_rt_shake_scan_insts(auto insts, auto i, auto n, auto acc) {
+  return xa_air_rt_shake_scan_insts_opts(insts, i, n, true, acc);
+}
+
+/// Collects runtime routine references across all blocks and terminators of an AIR function with explicit `fpx-soft-p`.
+// local
+[[nodiscard]] AlVal xa_air_rt_shake_scan_blks_opts(auto blks, auto i, auto n, auto fpx_soft_p, auto acc) {
   if (i >= n) {
     return acc;
   } else {
     const auto blk = xa_air_v_blk_at(blks, i);
     const auto insts = xa_air_blk_insts(blk);
     [[maybe_unused]] const auto _x_th_1 = acc;
-    [[maybe_unused]] const auto _x_th_2 = xa_air_rt_shake_scan_insts(insts, int64_t{0}, xa_air_v_ninsts(insts), _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = xa_air_rt_shake_scan_insts_opts(
+      insts,
+      int64_t{0},
+      xa_air_v_ninsts(insts),
+      fpx_soft_p,
+      _x_th_1
+    );
     [[maybe_unused]] const auto _x_th_3 = xa_air_rt_shake_fn_refs_term(xa_air_blk_term(blk), _x_th_2);
-    return xa_air_rt_shake_scan_blks(blks, al_fx_add(i, int64_t{1}), n, _x_th_3);
+    return xa_air_rt_shake_scan_blks_opts(blks, al_fx_add(i, int64_t{1}), n, fpx_soft_p, _x_th_3);
+  }
+}
+
+/// Collects runtime routine references across all blocks and terminators of an AIR function.
+[[nodiscard]] AlVal xa_air_rt_shake_scan_blks(auto blks, auto i, auto n, auto acc) {
+  return xa_air_rt_shake_scan_blks_opts(blks, i, n, true, acc);
+}
+
+/// Scans every function in a user AIR module to seed the runtime tree-shaker root set (`fpx-soft-p` = nil on AArch64).
+// local
+[[nodiscard]] AlVal xa_air_rt_shake_scan_mod_fns_opts(auto fns, auto fpx_soft_p, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto blks = xa_air_fn_blocks(al_head(fns));
+    return xa_air_rt_shake_scan_mod_fns_opts(
+      al_tail(fns),
+      fpx_soft_p,
+      xa_air_rt_shake_scan_blks_opts(blks, int64_t{0}, xa_air_v_nblks(blks), fpx_soft_p, acc)
+    );
   }
 }
 
 /// Scans every function in a user AIR module to seed the runtime tree-shaker root set.
 [[nodiscard]] AlVal xa_air_rt_shake_scan_mod_fns(auto fns, auto acc) {
-  if (al_is_null(fns)) {
-    return acc;
-  } else {
-    const auto blks = xa_air_fn_blocks(al_head(fns));
-    return xa_air_rt_shake_scan_mod_fns(
-      al_tail(fns),
-      xa_air_rt_shake_scan_blks(blks, int64_t{0}, xa_air_v_nblks(blks), acc)
-    );
-  }
+  return xa_air_rt_shake_scan_mod_fns_opts(fns, true, acc);
+}
+
+/// Scans every function in a user AIR module for AArch64 (omitting x86-64/Wasm32 soft-FMA/floor/f16 fallback roots).
+[[nodiscard]] AlVal xa_air_rt_shake_scan_mod_fns_nofpx(auto fns, auto acc) {
+  return xa_air_rt_shake_scan_mod_fns_opts(fns, nullptr, acc);
 }
 
 /// True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot.
@@ -2487,7 +2528,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "f16")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "ryu")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "parse_lisp")) ||
-      al_truthy(xa_air_rt_diet_has_sub_p(nm, "ffi_")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "json")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "raws")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "adc_")) ||

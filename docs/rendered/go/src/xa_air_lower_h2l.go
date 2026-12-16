@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 245 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -424,7 +424,14 @@ func xaAirH2lStSetElideu64(st any, m any) any {
 
 // Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
 func xaAirH2lStO2P(st any) any {
-	return alEq(alVecRef(alVecRef(st, 5), 14), true)
+	v := alVecRef(alVecRef(st, 5), 14)
+	return (alEq(v, true) || alEq(v, alSym("o2-wasm")))
+}
+
+// Read whether H->L lowering targets Wasm32 in size or `-O2` mode (`'size-wasm` or `'o2-wasm`).
+func xaAirH2lStWasmP(st any) any {
+	v := alVecRef(alVecRef(st, 5), 14)
+	return (alEq(v, alSym("size-wasm")) || alEq(v, alSym("o2-wasm")))
 }
 
 // Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.

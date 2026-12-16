@@ -326,7 +326,8 @@ fun xavA64CspNoreturnP(lbl: Any?): Boolean {
             lbl == "rt_sandbox_fuel_err" ||
             lbl == "rt_sb_cap_err" ||
             lbl == "rt_gc_oom" ||
-            lbl == "rt_fatal_str"))
+            lbl == "rt_fatal_str" ||
+            lbl == "rt_b_error_str"))
 }
 
 // GPR read mask of `ins`: value sources plus the base (and index) register of every memory access.
@@ -1283,6 +1284,7 @@ private fun xavA64CspRtNhrExclP(c: String): Boolean {
                 "rt_b_print",
                 "rt_b_apply",
                 "rt_b_error",
+                "rt_b_error_str",
                 "rt_b_append",
                 "rt_b_funcall",
                 "rt_b_map_new",

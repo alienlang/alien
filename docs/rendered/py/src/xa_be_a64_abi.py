@@ -587,6 +587,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             elif (al_equal(rt_name, "rt_b_bytes_u32") or
                 al_equal(rt_name, "rt_b_bytes_u64") or
                 al_equal(rt_name, "rt_b_char_code") or
+                al_equal(rt_name, "rt_b_error_str") or
                 al_equal(rt_name, "rt_b_functionp") or
                 al_equal(rt_name, "rt_b_mmap_file") or
                 al_equal(rt_name, "rt_b_print_str") or

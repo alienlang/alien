@@ -619,6 +619,15 @@ private fun xaAirRtCoreIoErrPart1b(): Any? {
             listOf("ret")
         ),
         listOf("routine", "rt_freeze_noop", null, "->", null, listOf("attrs", "noguard"), listOf("ret")),
+        listOf(
+            "routine",
+            "rt_ret_neg1",
+            null,
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard", "no-tc"),
+            listOf("ret", -1L)
+        ),
         listOf("routine", "rt_cli_noop_id", listOf(listOf("x", "val")), "val", listOf("ret", "x")),
         listOf(
             "routine",

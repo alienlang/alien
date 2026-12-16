@@ -1290,6 +1290,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     sexp(al_sym("ret"))
   ), sexp(
     al_sym("routine"),
+    "rt_ret_neg1",
+    nullptr,
+    al_sym("->"),
+    sexp(al_sym("i64")),
+    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("no-tc")),
+    sexp(al_sym("ret"), int64_t{-1})
+  ), sexp(
+    al_sym("routine"),
     "rt_cli_noop_id",
     sexp(sexp(al_sym("x"), al_sym("val"))),
     al_sym("val"),

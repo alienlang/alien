@@ -5059,6 +5059,7 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
 [[nodiscard]] bool xav_air_rt_tagged_val_name_p(std::optional<std::string> cn) {
   return (al_is_str(cn) &&
     (!(al_equal(cn, "rt_b_error"))) &&
+    (!(al_equal(cn, "rt_b_error_str"))) &&
     (al_equal(cn, "rt_call_clo") ||
       al_equal(cn, "rt_call_clo_vec") ||
       ((al_len(cn) >= int64_t{5}) && al_equal(al_sub(cn, int64_t{0}, int64_t{5}), "rt_b_"))));

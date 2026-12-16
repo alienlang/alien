@@ -1263,7 +1263,10 @@ pub fn xav_trap_label_p(lbl: Val) -> bool {
             98 => {
                 (
                     (lbl == "rt_b_error") ||
-                    ((lbl == "rt_b_error_sb") || ((lbl == "rt_bytes_notstr") || (lbl == "rt_bad_ret")))
+                    (
+                        (lbl == "rt_b_error_str") ||
+                        ((lbl == "rt_b_error_sb") || ((lbl == "rt_bytes_notstr") || (lbl == "rt_bad_ret")))
+                    )
                 )
             }
             99 => {
@@ -1980,6 +1983,7 @@ pub fn xav_rt_xmm_preserve_set() -> XaiStrSet {
         "rt_b_write_stdout",
         "rt_b_print_str",
         "rt_b_print_err_str",
+        "rt_b_error_str",
         "rt_b_append_file",
         "rt_b_write_elf_raw",
         "rt_b_cli_args",

@@ -2160,7 +2160,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }
     case int64_t{101}:
     {
-      if (al_equal(nm, "rt_b_eq") || al_equal(nm, "rt_b_equal") || al_equal(nm, "rt_b_elt")) {
+      if (al_equal(nm, "rt_b_error_str")) {
+        return int64_t{1};
+      } else if (al_equal(nm, "rt_b_eq") || al_equal(nm, "rt_b_equal") || al_equal(nm, "rt_b_elt")) {
         return int64_t{2};
       } else if (al_equal(nm, "rt_b_ext_bytes_f32_beam_search")) {
         return int64_t{4};

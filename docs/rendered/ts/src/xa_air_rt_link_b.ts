@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 67 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 70 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -113,7 +113,7 @@ function xaAirRtCliMinURefOkP(nm: unknown): unknown {
       ? true
       : xaSetHas(
         nm,
-        " rt_b_print_str rt_b_print_err_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
+        " rt_b_print_str rt_b_print_err_str rt_b_error_str rt_b_write_stdout rt_b_null rt_b_not rt_b_eq rt_div_zero rt_prim_oob rt_sb_stack_err rt_err_type rt_err_i64_val rt_err_not_num rt_err_pair rt_err_arity rt_err_notfn rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_string_length rt_b_char_code_at rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_write_all rt_write_cstr "
       )
   );
 }
@@ -281,7 +281,16 @@ export function xaAirRtRefsUseSymP(refs: unknown): unknown {
                           al_equal(nm, "rt_b_parse_lisp") ||
                           (
                             al_equal(nm, "rt_clo_parse_lisp") ||
-                            (al_equal(nm, "rt_cli_aln_file_arg") || al_equal(nm, "rt_cli_aln_manifest"))
+                            (
+                              al_equal(nm, "rt_parse_lisp") ||
+                              (
+                                al_equal(nm, "rt_b_format_program") ||
+                                (
+                                  al_equal(nm, "rt_clo_format_program") ||
+                                  (al_equal(nm, "rt_cli_aln_file_arg") || al_equal(nm, "rt_cli_aln_manifest"))
+                                )
+                              )
+                            )
                           )
                         )
                       )
@@ -301,7 +310,7 @@ export function xaAirRtRefsUseSymP(refs: unknown): unknown {
   }
 }
 
-/** True when any symbol in `refs` interns symbols on user hot paths (so the L1/L2/L3-cached interner stays live). */
+/** True when any symbol in `refs` interns symbols on user hot paths or runtime helpers after init. */
 // local
 function xaAirRtRefsUseHotSymP(refs: unknown): unknown {
   if ((refs === null)) {
@@ -324,7 +333,22 @@ function xaAirRtRefsUseHotSymP(refs: unknown): unknown {
                   al_equal(nm, "rt_clo_slice_to_symbol") ||
                   (
                     al_equal(nm, "rt_str_range_to_sym") ||
-                    (al_equal(nm, "rt_b_parse_lisp") || al_equal(nm, "rt_clo_parse_lisp"))
+                    (
+                      al_equal(nm, "rt_b_parse_lisp") ||
+                      (
+                        al_equal(nm, "rt_clo_parse_lisp") ||
+                        (
+                          al_equal(nm, "rt_parse_lisp") ||
+                          (
+                            al_equal(nm, "rt_b_format_program") ||
+                            (
+                              al_equal(nm, "rt_clo_format_program") ||
+                              (al_equal(nm, "rt_cli_aln_file_arg") || al_equal(nm, "rt_cli_aln_manifest"))
+                            )
+                          )
+                        )
+                      )
+                    )
                   )
                 )
               )
@@ -340,7 +364,7 @@ function xaAirRtRefsUseHotSymP(refs: unknown): unknown {
   }
 }
 
-/** True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle. */
+/** True when any symbol in `refs` can create an `ext-bytes` or `mut-bytes` handle (including host-registered `--lib` views). */
 // local
 function xaAirRtRefsUseEbP(refs: unknown): unknown {
   if ((refs === null)) {
@@ -357,7 +381,10 @@ function xaAirRtRefsUseEbP(refs: unknown): unknown {
             al_equal(nm, "rt_ffi_ext_bytes_wrap") ||
             (
               al_equal(nm, "rt_clo_ffi_ext_bytes_wrap") ||
-              (al_equal(nm, "rt_ffi_cmutbytes_to_val") || al_equal(nm, "rt_b_ext_bytes_from_str"))
+              (
+                al_equal(nm, "rt_ffi_cmutbytes_to_val") ||
+                (al_equal(nm, "rt_b_ext_bytes_from_str") || al_equal(nm, "rt_lib_ext_bytes_register"))
+              )
             )
           )
         )
@@ -367,6 +394,109 @@ function xaAirRtRefsUseEbP(refs: unknown): unknown {
     return true;
   } else {
     return xaAirRtRefsUseEbP(tail(refs));
+  }
+}
+
+/** Conservative predicate: true when runtime symbol `nm` can produce a tag-6 BigInt value. */
+// local
+function xaAirRtRefUsesBigP(nm: unknown): unknown {
+  return (
+    stringp(nm)
+      ? al_or(
+        xaAirRtDietHasSubP(nm, "big"),
+        () => al_or(
+          xaAirRtDietHasSubP(nm, "i64_to_val"),
+          () => al_or(
+            xaAirRtDietHasSubP(nm, "u64_to_val"),
+            () => al_or(
+              xaAirRtDietHasSubP(nm, "u64"),
+              () => al_or(
+                xaAirRtDietHasSubP(nm, "i64_at"),
+                () => al_or(
+                  xaAirRtDietHasSubP(nm, "cstr_to_num"),
+                  () => al_or(
+                    xaAirRtDietHasSubP(nm, "string_to_number"),
+                    () => al_or(
+                      xaAirRtDietHasSubP(nm, "parse_lisp"),
+                      () => al_or(
+                        xaAirRtDietHasSubP(nm, "f64_to_int"),
+                        () => al_or(
+                          xaAirRtDietHasSubP(nm, "f64_to_bits"),
+                          () => al_or(
+                            xaAirRtDietHasSubP(nm, "read_i64"),
+                            () => al_or(
+                              xaAirRtDietHasSubP(nm, "ptr_add"),
+                              () => al_or(
+                                xaAirRtDietHasSubP(nm, "alloc_buf"),
+                                () => al_or(
+                                  xaAirRtDietHasSubP(nm, "secret_alloc"),
+                                  () => al_or(
+                                    xaAirRtDietHasSubP(nm, "sys_time"),
+                                    () => al_or(
+                                      xaAirRtDietHasSubP(nm, "sys_wall"),
+                                      () => al_or(
+                                        xaAirRtDietHasSubP(nm, "sys_stat"),
+                                        () => al_or(
+                                          xaAirRtDietHasSubP(nm, "sys_lstat"),
+                                          () => al_or(
+                                            xaAirRtDietHasSubP(nm, "fd_size"),
+                                            () => al_or(
+                                              xaAirRtDietHasSubP(nm, "fd_mmap"),
+                                              () => al_or(
+                                                xaAirRtDietHasSubP(nm, "fd_write"),
+                                                () => al_or(
+                                                  xaAirRtDietHasSubP(nm, "uring"),
+                                                  () => al_or(
+                                                    xaAirRtDietHasSubP(nm, "proc_spawn"),
+                                                    () => al_or(
+                                                      xaAirRtDietHasSubP(nm, "shm_ring"),
+                                                      () => al_or(
+                                                        xaAirRtDietHasSubP(nm, "xxh64"),
+                                                        () => al_or(
+                                                          xaAirRtDietHasSubP(nm, "i128"),
+                                                          () => xaSetHas(
+                                                            nm,
+                                                            " rt_add2 rt_sub2 rt_mul2 rt_div2 rt_mod2 rt_neg rt_add2_fold rt_sub2_fold rt_mul2_fold rt_variadic_add rt_variadic_mul rt_b_add rt_b_sub rt_b_mul rt_b_int rt_clo_add rt_clo_sub rt_clo_mul rt_clo_div rt_clo_mod rt_clo_int rt_b_i32_vec_dot rt_clo_i32_vec_dot rt_b_i32_vec_sum rt_clo_i32_vec_sum rt_vref_i64s rt_b_pfold rt_clo_pfold "
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+      : null
+  );
+}
+
+/** True when any symbol in `refs` can construct a tag-6 BigInt value. */
+// local
+function xaAirRtRefsUseBigP(refs: unknown): unknown {
+  if ((refs === null)) {
+    return null;
+  } else if (al_truthy(xaAirRtRefUsesBigP(head(refs)))) {
+    return true;
+  } else {
+    return xaAirRtRefsUseBigP(tail(refs));
   }
 }
 
@@ -760,8 +890,8 @@ function xaAirRtRefsUseArenaP(refs: unknown): unknown {
   }
 }
 
-/** Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module context. */
-export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, libP: unknown, hasFfi: unknown, allValP: unknown, ffiFltP: unknown, cmod: unknown): unknown {
+/** Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context. */
+export function xaAirRtCompactObjAltsExtBtbl(uRefs: unknown, extraRoots: unknown, libP: unknown, hasFfi: unknown, allValP: unknown, ffiFltP: unknown, cmod: unknown, btblP: unknown): unknown {
   const parP = al_or(xaAirRtRefsUseParP(uRefs), () => xaAirRtRefsUseParP(extraRoots));
   const tryP = (
     al_truthy(parP)
@@ -843,16 +973,23 @@ export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, li
         cons(cons("rt_ffi_slab_free", "rt_ffi_slab_free_none"), a1b0)
       )
   );
-  const a1 = (
+  const a1c = (
     (!al_truthy(libP))
       ? a1b
       : xaAppendFast(
         [
           cons("rt_w1s_env_flag1", "rt_lib_stop_threads_nopar"),
-          cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar")
+          cons("rt_w1s_env_old_va_cap", "rt_lib_stop_threads_nopar"),
+          cons("rt_w1s_env_max_heap", "rt_ret_neg1"),
+          cons("rt_w1s_promote_init_prefix", "rt_lib_stop_threads_nopar")
         ],
         a1b
       )
+  );
+  const a1 = (
+    (al_truthy(libP) && (!al_truthy(btblP)))
+      ? cons(cons("rt_print_backtrace", "rt_lib_stop_threads_nopar"), a1c)
+      : a1c
   );
   const i64ErrP = al_or(
     xaAirRtInListP("rt_err_i64_val", uRefs),
@@ -878,6 +1015,8 @@ export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, li
       ? a2b
       : cons(cons("rt_fatal_str", "rt_fatal_str_plain"), a2b)
   );
+  const bits0 = xaAirRtDietScanBits(extraRoots, xaAirRtDietScanBits(uRefs, 0n));
+  const bits = (al_truthy(ffiFltP) ? (bits0 | 1n) : bits0);
   const noConsts = (
     al_bool((!(cmod === null))) &&
     (
@@ -904,16 +1043,32 @@ export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, li
       )
     )
   );
-  const a2d = (
-    al_truthy(noSymP)
-      ? cons(
-        cons("rt_intern_buf", "rt_intern_t_only"),
-        cons(cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a2c)
+  const stSymP = (
+    al_bool((!al_truthy(noSymP))) &&
+    (
+      al_bool((!al_truthy(parP))) &&
+      (
+        al_bool(((bits & 16384n) === 0n)) &&
+        (
+          al_bool((!(al_truthy(libP) && (al_truthy(tryP) || al_truthy(allValP))))) &&
+          (
+            al_bool((!al_truthy(xaAirRtRefsUseHotSymP(uRefs)))) &&
+            al_bool((!al_truthy(xaAirRtRefsUseHotSymP(extraRoots))))
+          )
+        )
       )
-      : a2c
+    )
   );
-  const bits0 = xaAirRtDietScanBits(extraRoots, xaAirRtDietScanBits(uRefs, 0n));
-  const bits = (al_truthy(ffiFltP) ? (bits0 | 1n) : bits0);
+  const a2d = (al_truthy(noSymP) ? cons(
+    cons("rt_intern_buf", "rt_intern_t_only"),
+    cons(cons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"), a2c)
+  ) : (al_truthy(stSymP) ? cons(
+    cons("rt_intern_buf", "rt_st_intern_buf_ptr"),
+    cons(
+      cons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"),
+      cons(cons("rt_b_string_to_symbol", "rt_st_string_to_symbol"), a2c)
+    )
+  ) : a2c));
   const noAllocP = (
     al_truthy(noConsts)
       ? (
@@ -959,15 +1114,20 @@ export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, li
   const a2e = ((!al_truthy(noFrzP)) ? a2d : (al_truthy(noAllocP) ? cons(
     cons("rt_freeze_const_globals", "rt_freeze_noop"),
     cons(cons("rt_lib_exit_maybe_trim", "rt_freeze_noop"), a2d)
-  ) : cons(cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a2d)));
+  ) : (al_truthy(libP) ? cons(cons("rt_freeze_const_globals", "rt_freeze_noop"), a2d) : cons(cons("rt_freeze_const_globals", "rt_freeze_soft_init"), a2d))));
+  const ebP = al_or(xaAirRtRefsUseEbP(uRefs), () => xaAirRtRefsUseEbP(extraRoots));
+  const a2f = (
+    (al_truthy(libP) && (!al_truthy(ebP)))
+      ? cons(cons("rt_lib_eb_revoke_slot", "rt_lib_stop_threads_nopar"), a2e)
+      : a2e
+  );
   if ((!((bits & 16384n) === 0n))) {
-    return a2e;
+    return a2f;
   } else {
-    const a3 = (((bits & 2n) === 0n) ? xaAppendFast(xaAirRtNoFutElfAlts(), a2e) : a2e);
+    const a3 = (((bits & 2n) === 0n) ? xaAppendFast(xaAirRtNoFutElfAlts(), a2f) : a2f);
     if (al_truthy(allValP)) {
       return a3;
     } else {
-      const ebP = al_or(xaAirRtRefsUseEbP(uRefs), () => xaAirRtRefsUseEbP(extraRoots));
       const a3b = (
         al_truthy(ebP)
           ? a3
@@ -982,20 +1142,42 @@ export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, li
           : a3b
       );
       const a4 = (((bits & 1n) === 0n) ? xaAppendFast(xaAirRtNoFltElfAlts(), a3c) : a3c);
+      const noBigP = (
+        al_bool((!al_truthy(parP))) &&
+        (
+          al_bool(((bits & 16656n) === 0n)) &&
+          (
+            al_bool((!(cmod === null))) &&
+            (
+              al_bool((xaCmodXcmbigord(cmod) === null)) &&
+              (
+                al_bool((!al_truthy(xaAirRtRefsUseBigP(uRefs)))) &&
+                al_bool((!al_truthy(xaAirRtRefsUseBigP(extraRoots))))
+              )
+            )
+          )
+        )
+      );
+      const a4a = (al_truthy(noBigP) ? cons(cons("rt_w1n_fmt_big", "rt_err_type"), a4) : a4);
       const a4b = (
         ((bits & 508n) === 0n)
           ? cons(
             cons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
             cons(
               cons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
-              cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4)
+              cons(cons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"), a4a)
             )
           )
-          : a4
+          : a4a
       );
       return xaAirRtAppendSubObjAlts(bits, a4b);
     }
   }
+}
+
+/** Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (keeping backtraces live). */
+export function xaAirRtCompactObjAltsExt(uRefs: unknown, extraRoots: unknown, libP: unknown, hasFfi: unknown, allValP: unknown, ffiFltP: unknown, cmod: unknown): unknown {
+  return xaAirRtCompactObjAltsExtBtbl(uRefs, extraRoots, libP, hasFfi, allValP, ffiFltP, cmod, true);
 }
 
 /** True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`. */

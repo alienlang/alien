@@ -4242,12 +4242,15 @@ fn xav_air_rt_tagged_val_name_p(cn: Option<String>) -> bool {
         (
             (!(cn == "rt_b_error")) &&
             (
-                (cn == "rt_call_clo") ||
+                (!(cn == "rt_b_error_str")) &&
                 (
-                    (cn == "rt_call_clo_vec") ||
+                    (cn == "rt_call_clo") ||
                     (
-                        (cn.len() >= 5) &&
-                        ((&cn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_b_")
+                        (cn == "rt_call_clo_vec") ||
+                        (
+                            (cn.len() >= 5) &&
+                            ((&cn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_b_")
+                        )
                     )
                 )
             )

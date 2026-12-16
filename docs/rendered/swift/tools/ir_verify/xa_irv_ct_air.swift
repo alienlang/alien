@@ -1552,6 +1552,7 @@ func xctRtAbortP(_ name: String) -> Bool {
             name == "rt_prim_oob_val" ||
             name == "rt_div_zero" ||
             name == "rt_b_error" ||
+            name == "rt_b_error_str" ||
             name == "rt_sb_stack_err" ||
             name == "rt_sb_cap_err" ||
             name == "rt_sandbox_fuel_err" ||

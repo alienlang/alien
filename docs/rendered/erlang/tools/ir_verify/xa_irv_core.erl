@@ -1278,6 +1278,7 @@ xav_trap_label_p(Lbl) ->
         false ->
             case al_at(Lbl, 3) of
                 98 -> ((Lbl =:= "rt_b_error") orelse
+                    (Lbl =:= "rt_b_error_str") orelse
                     (Lbl =:= "rt_b_error_sb") orelse
                     (Lbl =:= "rt_bytes_notstr") orelse
                     (Lbl =:= "rt_bad_ret"));
@@ -1927,6 +1928,7 @@ xav_rt_xmm_preserve_set() ->
             "rt_b_write_stdout",
             "rt_b_print_str",
             "rt_b_print_err_str",
+            "rt_b_error_str",
             "rt_b_append_file",
             "rt_b_write_elf_raw",
             "rt_b_cli_args",

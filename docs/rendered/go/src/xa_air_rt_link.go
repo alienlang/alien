@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 125 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -877,8 +877,9 @@ func xaAirRtShakeAllocRefs(args any, acc any) any {
 	}
 }
 
-// Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
-func xaAirRtShakeFnRefsInst(ins any, acc any) any {
+// Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction (`fpx-soft-p` = nil on AArch64).
+// local
+func xaAirRtShakeFnRefsInstOpts(ins any, fpxSoftP any, acc any) any {
 	op0 := xaAirInstOp(ins)
 	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
 	args := xaAirInstArgs(ins)
@@ -967,22 +968,31 @@ func xaAirRtShakeFnRefsInst(ins any, acc any) any {
 		alEqual(op, "l.ffloor") ||
 		alEqual(op, "l.fceil") ||
 		alEqual(op, "l.ftrunc")) {
-		ty := nth(1, alHead(xaAirInstDsts(ins)))
-		lane := func() any { if pairp(ty) { return alStr(nth(1, ty)) }; return ty }()
-		lanes := func() any { if pairp(ty) { return nth(2, ty) }; return 1 }()
-		rt := xaAirFpxSoftHelper(op, lane, lanes)
-		if alEqual(op, "v.f16.widen") {
-			return alCons(rt, alCons("rt_f16_to_f32", acc))
-		} else if alEqual(op, "v.f16.narrow") {
-			return alCons(rt, alCons("rt_f32_to_f16", acc))
-		} else if alTruthy(rt) {
-			return alCons(rt, acc)
-		} else {
+		if (!alTruthy(fpxSoftP)) {
 			return acc
+		} else {
+			ty := nth(1, alHead(xaAirInstDsts(ins)))
+			lane := func() any { if pairp(ty) { return alStr(nth(1, ty)) }; return ty }()
+			lanes := func() any { if pairp(ty) { return nth(2, ty) }; return 1 }()
+			rt := xaAirFpxSoftHelper(op, lane, lanes)
+			if alEqual(op, "v.f16.widen") {
+				return alCons(rt, alCons("rt_f16_to_f32", acc))
+			} else if alEqual(op, "v.f16.narrow") {
+				return alCons(rt, alCons("rt_f32_to_f16", acc))
+			} else if alTruthy(rt) {
+				return alCons(rt, acc)
+			} else {
+				return acc
+			}
 		}
 	} else {
 		return acc
 	}
+}
+
+// Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
+func xaAirRtShakeFnRefsInst(ins any, acc any) any {
+	return xaAirRtShakeFnRefsInstOpts(ins, true, acc)
 }
 
 // Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
@@ -1025,42 +1035,70 @@ func xaAirRtShakeFnRefsTerm(tm any, acc any) any {
 	}
 }
 
-// Collects runtime routine references across all instructions in a basic block.
-func xaAirRtShakeScanInsts(insts any, i any, n any, acc any) any {
+// Collects runtime routine references across all instructions in a basic block (`fpx-soft-p` = nil on AArch64).
+// local
+func xaAirRtShakeScanInstsOpts(insts any, i any, n any, fpxSoftP any, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
-		return xaAirRtShakeScanInsts(
+		return xaAirRtShakeScanInstsOpts(
 			insts,
 			alWrap((i + 1)),
 			n,
-			xaAirRtShakeFnRefsInst(xaAirVInstAt(insts, i), acc),
+			fpxSoftP,
+			xaAirRtShakeFnRefsInstOpts(xaAirVInstAt(insts, i), fpxSoftP, acc),
 		)
 	}
 }
 
-// Collects runtime routine references across all blocks and terminators of an AIR function.
-func xaAirRtShakeScanBlks(blks any, i any, n any, acc any) any {
+// Collects runtime routine references across all instructions in a basic block.
+func xaAirRtShakeScanInsts(insts any, i any, n any, acc any) any {
+	return xaAirRtShakeScanInstsOpts(insts, i, n, true, acc)
+}
+
+// Collects runtime routine references across all blocks and terminators of an AIR function with explicit `fpx-soft-p`.
+// local
+func xaAirRtShakeScanBlksOpts(blks any, i any, n any, fpxSoftP any, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
 		blk := xaAirVBlkAt(blks, i)
 		insts := xaAirBlkInsts(blk)
 		__th_1 := acc
-		__th_2 := xaAirRtShakeScanInsts(insts, 0, xaAirVNinsts(insts), __th_1)
+		__th_2 := xaAirRtShakeScanInstsOpts(insts, 0, xaAirVNinsts(insts), fpxSoftP, __th_1)
 		__th_3 := xaAirRtShakeFnRefsTerm(xaAirBlkTerm(blk), __th_2)
-		return xaAirRtShakeScanBlks(blks, alWrap((i + 1)), n, __th_3)
+		return xaAirRtShakeScanBlksOpts(blks, alWrap((i + 1)), n, fpxSoftP, __th_3)
+	}
+}
+
+// Collects runtime routine references across all blocks and terminators of an AIR function.
+func xaAirRtShakeScanBlks(blks any, i any, n any, acc any) any {
+	return xaAirRtShakeScanBlksOpts(blks, i, n, true, acc)
+}
+
+// Scans every function in a user AIR module to seed the runtime tree-shaker root set (`fpx-soft-p` = nil on AArch64).
+// local
+func xaAirRtShakeScanModFnsOpts(fns any, fpxSoftP any, acc any) any {
+	if (fns == nil) {
+		return acc
+	} else {
+		blks := xaAirFnBlocks(alHead(fns))
+		return xaAirRtShakeScanModFnsOpts(
+			alTail(fns),
+			fpxSoftP,
+			xaAirRtShakeScanBlksOpts(blks, 0, xaAirVNblks(blks), fpxSoftP, acc),
+		)
 	}
 }
 
 // Scans every function in a user AIR module to seed the runtime tree-shaker root set.
 func xaAirRtShakeScanModFns(fns any, acc any) any {
-	if (fns == nil) {
-		return acc
-	} else {
-		blks := xaAirFnBlocks(alHead(fns))
-		return xaAirRtShakeScanModFns(alTail(fns), xaAirRtShakeScanBlks(blks, 0, xaAirVNblks(blks), acc))
-	}
+	return xaAirRtShakeScanModFnsOpts(fns, true, acc)
+}
+
+// Scans every function in a user AIR module for AArch64 (omitting x86-64/Wasm32 soft-FMA/floor/f16 fallback roots).
+func xaAirRtShakeScanModFnsNofpx(fns any, acc any) any {
+	return xaAirRtShakeScanModFnsOpts(fns, nil, acc)
 }
 
 // True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot.
@@ -1983,7 +2021,6 @@ func xaAirRtDietRefBitsLo(nm any, bits any) any {
 			alTruthy(xaAirRtDietHasSubP(nm, "f16")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "ryu")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "parse_lisp")) ||
-			alTruthy(xaAirRtDietHasSubP(nm, "ffi_")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "json")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "raws")) ||
 			alTruthy(xaAirRtDietHasSubP(nm, "adc_")) ||

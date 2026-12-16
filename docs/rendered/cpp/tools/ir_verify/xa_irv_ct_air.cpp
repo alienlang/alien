@@ -2433,6 +2433,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       al_equal(name, "rt_prim_oob_val") ||
       al_equal(name, "rt_div_zero") ||
       al_equal(name, "rt_b_error") ||
+      al_equal(name, "rt_b_error_str") ||
       al_equal(name, "rt_sb_stack_err") ||
       al_equal(name, "rt_sb_cap_err") ||
       al_equal(name, "rt_sandbox_fuel_err") ||

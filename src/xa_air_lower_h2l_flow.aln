@@ -1339,17 +1339,18 @@
 (def xa-air-h2l-blks-loop-term (blocks b nb valtbl bvt fp up seed insts term st1 st)
   (let* ((st2 (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (vec-len insts) bvt blocks st1)))
          (sub2 (xa-air-h2l-st-subst st2))
-         (nterm (cond
-                  ((null term) nil)
-                  ((fx= (map-len sub2) 0) term)
-                  (t
-                   (let* ((targs (xa-air-term-args term))
-                          (ntargs (xa-air-h2l-subst-ops targs sub2)))
-                     (if (eq ntargs targs)
-                       term
-                       (xa-air-mk-term (xa-air-term-op term) ntargs (xa-air-term-src term) (xa-air-term-attrs term))))))))
+         (nterm0 (cond
+                   ((null term) nil)
+                   ((fx= (map-len sub2) 0) term)
+                   (t
+                    (let* ((targs (xa-air-term-args term))
+                           (ntargs (xa-air-h2l-subst-ops targs sub2)))
+                      (if (eq ntargs targs)
+                        term
+                        (xa-air-mk-term (xa-air-term-op term) ntargs (xa-air-term-src term) (xa-air-term-attrs term)))))))
+         (err-pr (xa-air-h2l-maybe-error-str-term term nterm0 bvt blocks st2)))
     (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp up seed
-      (xa-air-h2l-st-set-subst (xa-word-u64-close-both nterm fp up valtbl blocks st2) (xa-air-h2l-st-subst st)))))
+      (xa-air-h2l-st-set-subst (xa-word-u64-close-both (car err-pr) fp up valtbl blocks (cdr err-pr)) (xa-air-h2l-st-subst st)))))
 
 ;; Append all deferred per-function shared cold trap blocks at the end of the lowered function.
 (def xa-air-h2l-emit-shared-trap-blks (ents st)
@@ -2874,8 +2875,10 @@
          (elide-m (if (null (nth 1 finfo)) em0 (xa-air-h2l-f64-elide-set blocks nb valtbl subst0 kmap1 conv0 bpm finfo (nth 4 fsel))))
          (fattrs (xa-air-fn-attrs fn))
          (sz-p (or (xa-air-v-has-attr-p fattrs "opt-size") (xa-air-v-has-attr-p fattrs "wasm-compact")))
-         (o2-p (cond ((and sz-p (xa-air-v-has-attr-p fattrs "tgt-wasm")) 'size-wasm)
+         (wasm-p (xa-air-v-has-attr-p fattrs "tgt-wasm"))
+         (o2-p (cond ((and sz-p wasm-p) 'size-wasm)
                      (sz-p 'size)
+                     ((and wasm-p (xa-air-v-has-attr-p fattrs "loop-opt")) 'o2-wasm)
                      ((xa-air-v-has-attr-p fattrs "loop-opt") t)
                      (t nil)))
          (uvals0 (if (nth 6 sr) (xa-air-h2l-reserve-params fparams valtbl) nil))
