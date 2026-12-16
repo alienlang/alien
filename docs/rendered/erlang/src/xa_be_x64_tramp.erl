@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 125 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_eb_lifecycle_wrappers/1, xa_be_x64_emit_lib_lifecycle_wrappers_opt/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_emit_pthread_start_tramp_r15/1, xa_be_x64_emit_tc_r15_run_init/0, xa_be_x64_emit_posix_r15_lib_helpers/0, xa_be_x64_emit_win64_lib_helpers/0, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_tramp_err_ret_onto/3, xa_be_x64_emit_export_c_tramp_win64_err/5, xa_be_x64_tramp_shared_helpers/1, xa_be_x64_tramp_sysv_entry_onto_opt/6, xa_be_x64_tramp_sysv_exit_onto_opt/8, xa_be_x64_tramp_sysv_catch_onto_opt/7, xa_be_x64_emit_export_c_tramp_sysv_v2_opt/7, xa_be_x64_emit_export_c_tramp_sysv_v2_err/6, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td_opt/5, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_pp_sld_lv_ctx/3, xa_be_x64_pp_sld_trap_call_p/1, xa_be_x64_pp_sld_dead_p/5, xa_be_x64_pp_sld_dead_lbl_p/6, xa_be_x64_pp_sink_ld32_cmp_ex/3, xa_be_x64_lc_rw_def/1, xa_be_x64_pp_lc_fma/3, xa_be_x64_pp_lc_stlf/3]).
 
@@ -4180,7 +4180,10 @@ xa_be_x64_lc_rw_body(Xs, Hdr, K1, K2, Lm, Sm, Pfx, HdrTail, PfxExits, Lp, MissL,
         false ->
             ExL = al_nth(1, al_car(AfterBe)),
             xa_append_fast(
-                [[0, L2], [4, K1, 4611686018427387904]],
+                case (K2 =:= 10) of
+                    true -> [[0, L2], [4, 10, 0], [4, K1, 4611686018427387904]];
+                    false -> [[0, L2], [4, K1, 4611686018427387904]]
+                end,
                 xa_append_fast(
                     case (Shk > 0) of
                         true -> [[34, Rw, Shk]];
@@ -4235,6 +4238,15 @@ xa_be_x64_lc_rw_body(Xs, Hdr, K1, K2, Lm, Sm, Pfx, HdrTail, PfxExits, Lp, MissL,
             )
     end,
     [AfterBe, xa_rev_prepend(HotSeq, Acc), xa_rev_prepend(ZcStubs, xa_rev_prepend(MissBlk, Stubs1))].
+
+%% Push sentinel init for `k1` (plus zero-init for `k2` when `k2 == 10`, preventing MIR closure-env false-read on `r10`).
+% local
+% -spec xa_be_x64_lc_push_init(integer(), integer(), any(), any()) -> any().
+xa_be_x64_lc_push_init(K1, K2, Sent, Acc) ->
+    case (K2 =:= 10) of
+        true -> [[4, K1, Sent] | al_cons([4, 10, 0], Acc)];
+        false -> al_cons([4, K1, Sent], Acc)
+    end.
 
 %% Rewrite function IR with sentinel initialization on every entry/back-edge to `hdr` and forwarded loop body.
 % local
@@ -4310,8 +4322,8 @@ xa_be_x64_lc_rw_fn(Xs, Hdr, K1, K2, Lm, Sm, Pfx, HdrTail, PfxExits, Lp, InHdr, D
                     Acc1 = case (not al_truthy(FallP)) of
                         true -> al_cons(Ins, Acc);
                         false -> case al_truthy(HasAln) of
-                            true -> [Ins | [al_car(Acc) | al_cons([4, K1, Sent], al_cdr(Acc))]];
-                            false -> [Ins | al_cons([4, K1, Sent], Acc)]
+                            true -> [Ins | al_cons(al_car(Acc), xa_be_x64_lc_push_init(K1, K2, Sent, al_cdr(Acc)))];
+                            false -> al_cons(Ins, xa_be_x64_lc_push_init(K1, K2, Sent, Acc))
                         end
                     end,
                     xa_be_x64_lc_rw_fn(
@@ -4354,11 +4366,12 @@ xa_be_x64_lc_rw_fn(Xs, Hdr, K1, K2, Lm, Sm, Pfx, HdrTail, PfxExits, Lp, InHdr, D
                             LtM,
                             NoMvRetP,
                             LvCtx,
-                            [[7, Hdr] | al_cons([4, K1, Sent], Acc)],
+                            al_cons([7, Hdr], xa_be_x64_lc_push_init(K1, K2, Sent, Acc)),
                             Stubs
                         );
                         false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso (al_nth(2, Ins) =:= Hdr)) of
-                            true -> case al_truthy(xa_be_x64_pp_sld_dead_p(K1, R1, LtM, NoMvRetP, LvCtx)) of
+                            true -> case (al_truthy(xa_be_x64_pp_sld_dead_p(K1, R1, LtM, NoMvRetP, LvCtx)) andalso
+                                ((not (K2 =:= 10)) orelse al_truthy(xa_be_x64_pp_sld_dead_p(10, R1, LtM, NoMvRetP, LvCtx)))) of
                                 true ->
                                     P0 = case (is_list(Acc) andalso Acc =/= []) of
                                         true -> al_car(Acc);
@@ -4370,11 +4383,14 @@ xa_be_x64_lc_rw_fn(Xs, Hdr, K1, K2, Lm, Sm, Pfx, HdrTail, PfxExits, Lp, InHdr, D
                                     end,
                                     FuseP = ((((Po =:= 22) orelse (Po =:= 28)) andalso
                                             (not (al_nth(1, P0) =:= K1)) andalso
-                                            (not (al_nth(2, P0) =:= K1))) orelse
-                                        ((Po =:= 10) andalso (not (al_nth(1, P0) =:= K1)))),
+                                            (not (al_nth(2, P0) =:= K1)) andalso
+                                            ((not (K2 =:= 10)) orelse ((not (al_nth(1, P0) =:= 10)) andalso (not (al_nth(2, P0) =:= 10))))) orelse
+                                        ((Po =:= 10) andalso
+                                            (not (al_nth(1, P0) =:= K1)) andalso
+                                            ((not (K2 =:= 10)) orelse (not (al_nth(1, P0) =:= 10))))),
                                     Acc1_1 = case al_truthy(FuseP) of
-                                        true -> [[5, al_nth(1, Ins), Hdr] | [P0 | al_cons([4, K1, Sent], al_cdr(Acc))]];
-                                        false -> [[5, al_nth(1, Ins), Hdr] | al_cons([4, K1, Sent], Acc)]
+                                        true -> [[5, al_nth(1, Ins), Hdr] | al_cons(P0, xa_be_x64_lc_push_init(K1, K2, Sent, al_cdr(Acc)))];
+                                        false -> al_cons([5, al_nth(1, Ins), Hdr], xa_be_x64_lc_push_init(K1, K2, Sent, Acc))
                                     end,
                                     xa_be_x64_lc_rw_fn(
                                         R1,
@@ -4418,7 +4434,7 @@ xa_be_x64_lc_rw_fn(Xs, Hdr, K1, K2, Lm, Sm, Pfx, HdrTail, PfxExits, Lp, InHdr, D
                                         NoMvRetP,
                                         LvCtx,
                                         al_cons([5, al_nth(1, Ins), Rl], Acc),
-                                        [[7, Hdr] | [[4, K1, Sent] | al_cons([0, Rl], Stubs)]]
+                                        al_cons([7, Hdr], xa_be_x64_lc_push_init(K1, K2, Sent, al_cons([0, Rl], Stubs)))
                                     )
                             end;
                             false -> case (Op =:= 6) of
@@ -5343,7 +5359,7 @@ xa_be_x64_pp_lc_stlf(Ir, NoMvRetP, LvCtx) ->
                             case (Ctx =:= nil orelse Ctx =:= []) of
                                 true -> Ir;
                                 false ->
-                                    Cands = xa_append_fast([11, 10, 9, 8, 6, 2, 1, 0], xa_be_x64_lc_pro_saved(Ir, 20, nil)),
+                                    Cands = xa_append_fast([11, 9, 8, 6, 2, 1, 0, 10], xa_be_x64_lc_pro_saved(Ir, 20, nil)),
                                     Hit = xa_be_x64_lc_find(Ir, Bm, Cands, LtM, RefM, NoMvRetP, Ctx),
                                     case (Hit =:= nil orelse Hit =:= []) of
                                         true -> Ir;

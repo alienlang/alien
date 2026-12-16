@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 105 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -360,9 +360,10 @@ def xa_be_x64_imm_seed_vt(ks, valtbl, nm_m):
         nm = head(ks)
         return xa_be_x64_imm_seed_vt(tail(ks), valtbl, (map_put(nm_m, nm, True) if al_truthy(xa_be_x64_val_imm_p(nm, valtbl)) else nm_m))
 
-# Mark any `vid` that has at least one coalesced SSA name in `ks` NOT proven immediate (`nm-m`) into `bad-v`.
+# Mark any `vid` in `loc-map` with a `(gc-slot k)` location that has at least one coalesced SSA name in `ks`
+# NOT proven immediate (`nm-m`) into `bad-v`.
 # local
-def xa_be_x64_imm_bad_vids(ks, nm_m, vmap, bad_v):
+def xa_be_x64_imm_bad_vids(ks, nm_m, vmap, loc_map, bad_v):
     if (ks is None):
         return bad_v
     else:
@@ -372,23 +373,32 @@ def xa_be_x64_imm_bad_vids(ks, nm_m, vmap, bad_v):
             if (nm in nm_m)
             else (
                 lambda vid:
-                    (bad_v if (vid is None) else map_put(bad_v, vid, True))
+                    (
+                        bad_v
+                        if ((vid is None) or (not al_truthy(xa_air_ra_gc_slot_p(loc_map.get(vid)))))
+                        else map_put(bad_v, vid, True)
+                    )
             )(xa_air_ra_vmap_get(vmap, nm))
         )
-        return xa_be_x64_imm_bad_vids(tail(ks), nm_m, vmap, b1)
+        return xa_be_x64_imm_bad_vids(tail(ks), nm_m, vmap, loc_map, b1)
 
-# Convert `name -> t` map `nm-m` into `vid -> t` via `vmap`, excluding any `vid` in `bad-v` (coalesced with a non-imm name).
+# Convert `name -> t` map `nm-m` into `vid -> t` via `vmap` for `(gc-slot k)` vids, excluding any `vid` in `bad-v`.
 # local
-def xa_be_x64_imm_to_vids(ks, vmap, bad_v, m):
+def xa_be_x64_imm_to_vids(ks, vmap, loc_map, bad_v, m):
     if (ks is None):
         return m
     else:
         vid = xa_air_ra_vmap_get(vmap, head(ks))
-        return xa_be_x64_imm_to_vids(tail(ks), vmap, bad_v, (m if ((vid is None) or (vid in bad_v)) else map_put(m, vid, True)))
+        return xa_be_x64_imm_to_vids(tail(ks), vmap, loc_map, bad_v, (
+            m
+            if ((vid is None) or (vid in bad_v) or (not al_truthy(xa_air_ra_gc_slot_p(loc_map.get(vid)))))
+            else map_put(m, vid, True)
+        ))
 
-# Build `vid -> t` for all `val` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate (`fix`/`bool`/`nil`).
+# Build `vid -> t` for all `(gc-slot k)` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate.
+# Iterating `(map-keys vmap)` once covers every name with a non-nil `xa-air-ra-vmap-get` entry.
 # local
-def xa_be_x64_imm_vid_map(air_fn, vmap):
+def xa_be_x64_imm_vid_map(air_fn, vmap, loc_map):
     valtbl = xa_air_fn_valtbl(air_fn)
     valord = xa_air_fn_valord(air_fn)
     blks = xa_air_fn_blocks(air_fn)
@@ -396,10 +406,40 @@ def xa_be_x64_imm_vid_map(air_fn, vmap):
     m0 = xa_be_x64_imm_seed_vt(valord, valtbl, {})
     m1 = xa_be_x64_imm_seed_blks(blks, 0, nb, m0)
     m2 = xa_be_x64_imm_prop_loop(blks, nb, xa_air_fn_blkidx(air_fn), m1, 4)
-    bad0 = xa_be_x64_imm_bad_vids(valord, m2, vmap, {})
-    bad1 = xa_be_x64_imm_bad_vids(map_keys(valtbl), m2, vmap, bad0)
-    bad2 = xa_be_x64_imm_bad_vids(map_keys(vmap), m2, vmap, bad1)
-    return xa_be_x64_imm_to_vids(map_keys(m2), vmap, bad2, {})
+    if al_num_eq(al_len(m2), 0):
+        return {}
+    else:
+        bad = xa_be_x64_imm_bad_vids(map_keys(vmap), m2, vmap, loc_map, {})
+        return xa_be_x64_imm_to_vids(map_keys(m2), vmap, loc_map, bad, {})
+
+# O(1)-space single-pass pre-check for `xa-be-x64-avx2-vec-wrap`: return true iff `xs` contains at least one
+# single-block backward-jcc loop matching `xa-be-x64-avx-rewrite-ir` + `xa-be-x64-avx-collect-loop` (`n <= 160`).
+# Runs only after `xa-be-x64-avx-fn-ok-p` passes, strictly before CFG/liveness construction.
+def xa_be_x64_avx_has_sblk_loop_p(xs, cur_lbl, n: int, prev_lbl_p) -> bool:
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 59) or al_num_eq(op, 60) or al_num_eq(op, 47)):
+            return None
+        elif al_num_eq(op, 0):
+            return xa_be_x64_avx_has_sblk_loop_p(tail(xs), (
+                nth(1, ins)
+                if ((not al_truthy(prev_lbl_p)) and al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins))))
+                else None
+            ), 0, True)
+        elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
+            if ((not (cur_lbl is None)) and (n <= 160) and al_equal(nth(2, ins), cur_lbl)):
+                return True
+            else:
+                return xa_be_x64_avx_has_sblk_loop_p(tail(xs), None, 0, None)
+        elif (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9) or al_num_eq(op, 21)):
+            return xa_be_x64_avx_has_sblk_loop_p(tail(xs), None, 0, None)
+        elif (not al_num_eq(xa_be_x64_xs_class(op), 0)):
+            return None
+        else:
+            return xa_be_x64_avx_has_sblk_loop_p(tail(xs), cur_lbl, (0 if (cur_lbl is None) else al_wrap((n + 1))), None)
 
 # Mark every physical `(gc-slot k)` that is assigned ANY interval across the entire function not proven immediate in `imm-m`.
 # A slot absent from `nonimm-slot-m` is initialized to `nil` at entry and can only ever receive immediate values anywhere in the function.
@@ -567,7 +607,7 @@ def xa_be_x64_backedge_scrub_map(air_fn, ctx):
                 if (not al_truthy(xa_be_x64_scrub_lhs_need_imm_p(lhs, ivs, loc_map, vmap, k_roots, n_gc))):
                     return {}
                 else:
-                    imm_m = xa_be_x64_imm_vid_map(air_fn, vmap)
+                    imm_m = xa_be_x64_imm_vid_map(air_fn, vmap, loc_map)
                     nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, {})
                     return xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, {})
 
@@ -616,7 +656,7 @@ def xa_be_x64_backedge_scrub_locs(bref, air_fn, ctx):
                         else:
                             ivs = xa_air_ra_ivinfo_ivs(ivinfo)
                             loc_map = al_at(ctx, 2)
-                            imm_m = xa_be_x64_imm_vid_map(air_fn, al_at(ctx, 3))
+                            imm_m = xa_be_x64_imm_vid_map(air_fn, al_at(ctx, 3), loc_map)
                             nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, {})
                             wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, {})
                             if al_num_eq(al_len(wr_m), 0):

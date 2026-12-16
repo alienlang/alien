@@ -1,0 +1,80 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression pin for seeded-KD affine compare folding (`xa-air-opt-kd-aff-cmp`, `src/xa_air_opt_loop_bw.aln`):
+;; with a negative root `r`, `r + k0` vs `r + k1` preserves offset order for signed compares only; unsigned
+;; `u64<`/`u64<=`/`u64>`/`u64>=` flip when `r + k0 < 0 <= r + k1`, so unsigned ops may fold only for equal offsets
+;; or a proven non-negative root. Covers: (1) out-of-line 40-arm `probe` on [-3, 7], (2) `-O1` division-block
+;; carry variant plus `u64<=`/`u64>`/`u64>=` kernels, and (3) `loop-u` across [-5, 5].
+
+;; Out-of-line 40-arm unsigned-affine probe seeded with `a in [-3, 7]`.
+(def- probe ((a i64) (k i64)) -> i64
+  (let* ((t1 (if (u64< (u64 a) (u64+ (u64 a) 5)) 1 0))
+         (t2 (if (u64< (u64+ (u64 a) 5) (u64 a)) 2 0))
+         (t3 (if (u64>= (u64+ (u64 a) 5) (u64+ (u64 a) 1)) 4 0))
+         (t4 (if (fx< a (fx+ a 5)) 8 0))
+         (tv (+ t1 (+ t2 (+ t3 t4)))))
+    (cond
+      ((= k 0) (+ (* tv 3) (fxxor k 1))) ((= k 1) (+ (* tv 4) (fxxor k 8)))
+      ((= k 2) (+ (* tv 5) (fxxor k 15))) ((= k 3) (+ (* tv 6) (fxxor k 22)))
+      ((= k 4) (+ (* tv 7) (fxxor k 29))) ((= k 5) (+ (* tv 8) (fxxor k 36)))
+      ((= k 6) (+ (* tv 9) (fxxor k 43))) ((= k 7) (+ (* tv 10) (fxxor k 50)))
+      ((= k 8) (+ (* tv 11) (fxxor k 57))) ((= k 9) (+ (* tv 12) (fxxor k 64)))
+      ((= k 10) (+ (* tv 13) (fxxor k 71))) ((= k 11) (+ (* tv 14) (fxxor k 78)))
+      ((= k 12) (+ (* tv 15) (fxxor k 85))) ((= k 13) (+ (* tv 16) (fxxor k 92)))
+      ((= k 14) (+ (* tv 17) (fxxor k 99))) ((= k 15) (+ (* tv 18) (fxxor k 106)))
+      ((= k 16) (+ (* tv 19) (fxxor k 113))) ((= k 17) (+ (* tv 20) (fxxor k 120)))
+      ((= k 18) (+ (* tv 21) (fxxor k 127))) ((= k 19) (+ (* tv 22) (fxxor k 134)))
+      ((= k 20) (+ (* tv 23) (fxxor k 141))) ((= k 21) (+ (* tv 24) (fxxor k 148)))
+      ((= k 22) (+ (* tv 25) (fxxor k 155))) ((= k 23) (+ (* tv 26) (fxxor k 162)))
+      ((= k 24) (+ (* tv 27) (fxxor k 169))) ((= k 25) (+ (* tv 28) (fxxor k 176)))
+      ((= k 26) (+ (* tv 29) (fxxor k 183))) ((= k 27) (+ (* tv 30) (fxxor k 190)))
+      ((= k 28) (+ (* tv 31) (fxxor k 197))) ((= k 29) (+ (* tv 32) (fxxor k 204)))
+      ((= k 30) (+ (* tv 33) (fxxor k 211))) ((= k 31) (+ (* tv 34) (fxxor k 218)))
+      ((= k 32) (+ (* tv 35) (fxxor k 225))) ((= k 33) (+ (* tv 36) (fxxor k 232)))
+      ((= k 34) (+ (* tv 37) (fxxor k 239))) ((= k 35) (+ (* tv 38) (fxxor k 246)))
+      ((= k 36) (+ (* tv 39) (fxxor k 253))) ((= k 37) (+ (* tv 40) (fxxor k 260)))
+      ((= k 38) (+ (* tv 41) (fxxor k 267))) ((= k 39) (+ (* tv 42) (fxxor k 274)))
+      (t (+ tv 1000)))))
+
+;; Division-block carry-out kernel: seeded KD also runs on division blocks at -O1.
+(def- s219u-carry-div ((x i64) (y i64)) -> i64 !io
+  (let ((u (u64 (fx+ x 1))) (q (fx/ y 3)))
+    (if (fx= x 123456789) (progn (print "big") 7)
+      (fx+ (fx* q 10) (if (u64< (u64+ u 1) u) 1 0)))))
+
+;; `u + 3 <=u u` is true iff `u + 3` wraps past 2^64.
+(def- s219u-le ((x i64)) -> i64 !io
+  (let ((u (u64 (fx+ x 1))))
+    (cond
+      ((fx= x 123456789) (progn (print "big") 7))
+      ((u64<= (u64+ u 3) u) 1)
+      (t 0))))
+
+;; `u >u u + 2` and `u >=u u + 4` hold iff the right-hand side wraps.
+(def- s219u-gt ((x i64)) -> i64 !io
+  (let ((u (u64 (fx+ x 1))))
+    (if (fx= x 123456789) (progn (print "big") 7)
+      (+ (if (u64> u (u64+ u 2)) 1 0) (if (u64>= u (u64+ u 4)) 10 0)))))
+
+;; Tail-recursive loop exercising all 4 unsigned comparisons across zero (`x in [-5, 5]`).
+(def- loop-u ((x i64) (hi i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> i64
+  (if (fx> x hi)
+    (fx+ a0 (fx+ (fx* a1 100) (fx+ (fx* a2 10000) (fx* a3 1000000))))
+    (let* ((ux (u64 x))
+           (uy (u64+ ux 2))
+           (c0 (if (u64< ux uy) 1 0))
+           (c1 (if (u64<= ux uy) 1 0))
+           (c2 (if (u64> uy ux) 1 0))
+           (c3 (if (u64>= uy ux) 1 0)))
+      (loop-u (fx+ x 1) hi (fx+ a0 c0) (fx+ a1 c1) (fx+ a2 c2) (fx+ a3 c3)))))
+
+;; Closed-world wrapper seeding `loop-u` with `[-5, 5]`.
+(def- wrap-u ((lo i64) (hi i64)) -> i64 (loop-u lo hi 0 0 0 0))
+
+;; Run all three unsigned-affine regression checks and return their combined result list.
+(def main () !io
+  (let ((k (len (cli-args))))
+    (list (probe -3 k) (probe 7 k)
+          (s219u-carry-div -2 9) (s219u-carry-div 5 9) (s219u-carry-div -4 12)
+          (s219u-le -3) (s219u-le 5) (s219u-le -2)
+          (s219u-gt -2) (s219u-gt 5) (s219u-gt -4)
+          (wrap-u -5 5))))

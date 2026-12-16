@@ -1278,7 +1278,8 @@ func xaAirOptR2PostFn(_ fn: Any?) -> Any? {
         let f4s = (f4 == f3u ? f4 : xaAirOptR1Sar3FnEx(f4, true))
         let f5 = (szP != nil ? f4s : xaAirOptR3MlLoopFn(f4s))
         let f5b = xaAirOptR4PostFn(f5)
-        let f6 = xaAirOptR3OrderLatchFn(f5b)
+        let f6a = xaAirOptR3OrderLatchFn(f5b)
+        let f6 = xaAirR8SinkCallAddkFn(f6a)
         if f6 == fn {
             return fn
         } else {
@@ -4949,7 +4950,7 @@ private func xaAirR3wgDomDfs(_ blocks: [Any], _ wl: Any?, _ dchM: Any?, _ instTg
 }
 
 /// Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil.
-private func xaAirR3wgDomSet(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ b0: Int64, _ idom: Any?, _ instTgts: Any?, _ acc: Any?, _ n: Int64) -> Any? {
+func xaAirR3wgDomSet(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ b0: Int64, _ idom: Any?, _ instTgts: Any?, _ acc: Any?, _ n: Int64) -> Any? {
     let r = xaAirR3wgDomDfs(blocks, [b0], xaAirR5DomChildren(nb - 1, idom, [:]), instTgts, acc, nil, n)
     if r == nil {
         return nil
@@ -4959,7 +4960,7 @@ private func xaAirR3wgDomSet(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ b0: Int
 }
 
 /// Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params.
-private func xaAirR3wgDset(_ bids: Any?, _ b0: Int64, _ sp: Int64, _ blocks: Any?, _ dset: Any?, _ bsetN: Any?) -> Any? {
+func xaAirR3wgDset(_ bids: Any?, _ b0: Int64, _ sp: Int64, _ blocks: Any?, _ dset: Any?, _ bsetN: Any?) -> Any? {
     if bids == nil {
         return (dset, bsetN)
     } else {
@@ -6488,7 +6489,7 @@ func xaAirOptR3MlUnboxIvFn(_ fn: Any?) -> Any? {
 }
 
 /// Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`.
-private func xaAirR3mlMarkCold(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ h: Int64, _ flag: Any?, _ pre: Int64, _ npre: Any?, _ dset: Any?, _ acc: Any?) -> Any? {
+func xaAirR3mlMarkCold(_ blocks: [Any], _ b: Int64, _ nb: Int64, _ h: Int64, _ flag: Any?, _ pre: Int64, _ npre: Any?, _ dset: Any?, _ acc: Any?) -> Any? {
     if b >= nb {
         return xaAirListToVec(reverse(acc))
     } else {

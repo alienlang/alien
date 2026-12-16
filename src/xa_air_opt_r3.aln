@@ -602,7 +602,8 @@
            (f4s (if (eq f4 f3u) f4 (xa-air-opt-r1-sar3-fn-ex f4 t)))
            (f5 (if sz-p f4s (xa-air-opt-r3-ml-loop-fn f4s)))
            (f5b (xa-air-opt-r4-post-fn f5))
-           (f6 (xa-air-opt-r3-order-latch-fn f5b)))
+           (f6a (xa-air-opt-r3-order-latch-fn f5b))
+           (f6 (xa-air-r8-sink-call-addk-fn f6a)))
       (if (eq f6 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f6))))))
 ;; True when any block in `blks[i..n)` carries the `loop-header` attribute.
 (def- xa-air-r2-has-lh-p ((blks vec) (i i64) (n i64)) -> bool
@@ -634,10 +635,11 @@
   (cond
     ((not (xa-air-opt-par-any-loop-opt-p fns)) fns)
     ((not (xa-air-any-o2-non-size-p fns))
-     (if (not (xa-air-r2-any-os-elig-p fns)) fns
-       (if (fx< (xa-list-len fns) 8)
-         (xa-air-r2-os-loop fns nil)
-         (xa-be-x64-vec-to-list (pmap-vec xa-air-r2-par-map-os-one (xa-air-list-to-vec fns))))))
+     (cond
+       ((not (xa-air-r2-any-os-elig-p fns)) fns)
+       ((fx< (xa-list-len fns) 8) (xa-air-r2-os-loop fns nil))
+       (t
+        (xa-be-x64-vec-to-list (pmap-vec xa-air-r2-par-map-os-one (xa-air-list-to-vec fns))))))
     (t
      (let* ((f1 (xa-air-opt-r3-inl-pwf-fns fns))
             (f2 (xa-air-opt-r3-prop-len-ret-fns-data (xa-air-opt-r3-ipa-i32-pwf-fns-data f1 mod-data) mod-data)))
@@ -2192,11 +2194,11 @@
              (xa-air-r3wg-dom-dfs blocks (if (null cs) (cdr wl) (xa-append-fast cs (cdr wl)))
                dch-m inst-tgts (put acc b t) (cons b bids) (fx+ n 1))))))))
 ;; Collect `dset` (all blocks dominated by `b0`) for multi-latch callers; returns `(cons dset-map n)` or nil.
-(def- xa-air-r3wg-dom-set ((blocks vec) (b i64) (nb i64) (b0 i64) idom inst-tgts acc (n i64))
+(def xa-air-r3wg-dom-set ((blocks vec) (b i64) (nb i64) (b0 i64) idom inst-tgts acc (n i64))
   (let ((r (xa-air-r3wg-dom-dfs blocks (list b0) (xa-air-r5-dom-children (fx- nb 1) idom (map)) inst-tgts acc nil n)))
     (if (null r) nil (cons (nth 0 r) (nth 2 r)))))
 ;; Collect all SSA defs & block names in `bids`, excluding `b0`'s prefix `0..split-idx-1` and `b0`'s params.
-(def- xa-air-r3wg-dset (bids (b0 i64) (sp i64) blocks dset bset-n)
+(def xa-air-r3wg-dset (bids (b0 i64) (sp i64) blocks dset bset-n)
   (if (null bids) (cons dset bset-n)
     (let* ((b (car bids)) (blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk))
            (d1 (if (fx= b b0)
@@ -2565,7 +2567,7 @@
 ;; Public Pass 1 entry: safepoint-free `l.val.bits` hoist, multi-latch `uiv2` (skipping `call.rt` rebox `uiv2xv_`), and `shl3` unwrap.
 (def xa-air-opt-r3-ml-unbox-iv-fn (fn) (if (not (xa-air-opt-loop-enabled-p fn)) fn (let* ((f1 (xa-air-r3us-hoist-vb-fn fn)) (f2a (car (xa-air-opt-uiv2-fn-ex f1))) (f2 (if (or (eq f2a f1) (fx> (xa-air-r3ml-scan-blks (xa-air-fn-blocks f2a) 0 (vec-len (xa-air-fn-blocks f2a)) 'uivx 0) 0)) f1 f2a))) (xa-air-r3us-rounds (if (eq f2 f1) f1 (xa-air-opt-l-fn-core f2)) 3))))
 ;; Shared cold-marker + preheader replacement for `r3ss-peel-entry` and `r3mb-ver`.
-(def- xa-air-r3ml-mark-cold ((blocks vec) (b i64) (nb i64) (h i64) flag (pre i64) npre dset acc)
+(def xa-air-r3ml-mark-cold ((blocks vec) (b i64) (nb i64) (h i64) flag (pre i64) npre dset acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
     (let* ((blk (vec-ref blocks b)) (at (xa-air-blk-attrs blk)) (cat1 (if (xa-air-v-has-attr-p at "cold") at (cons "cold" at)))
            (nbk (cond ((fx= b pre) npre) ((fx= b h) (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) (xa-air-blk-term blk) (cons flag cat1)))

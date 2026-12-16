@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 210 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2822,16 +2822,36 @@ export function xaAirWproofPeerDrop(fn: unknown): unknown {
 
 /** True for a parameter fact the peer drop removes. */
 export function xaAirWproofPdFactP(f: unknown, vt: unknown): unknown {
-  return al_or(
-    xaAirWproofClaimP(f),
-    () => (
-      pairp(f) &&
-      (
-        al_equal(al_str(head(f)), "len-of") &&
-        (pairp(tail(f)) && al_bool((xaAirVValEntry(al_str(nth(1n, f)), vt) === null)))
-      )
-    )
-  );
+  if ((!pairp(f))) {
+    return null;
+  } else {
+    const c0 = head(f);
+    const h = (stringp(c0) ? c0 : al_str(c0));
+    return (
+      al_equal(h, "len-lin")
+        ? true
+        : (
+          al_equal(h, "shape")
+            ? true
+            : (
+              al_equal(h, "cert")
+                ? true
+                : (
+                  al_equal(h, "len-of")
+                    ? (
+                      pairp(tail(f))
+                        ? (() => {
+                          const x = nth(1n, f);
+                          return al_bool((xaAirVValEntry((stringp(x) ? x : al_str(x)), vt) === null));
+                        })()
+                        : null
+                    )
+                    : null
+                )
+            )
+        )
+    );
+  }
 }
 
 /** True when a parameter of `ps` carries a fact the peer drop removes. */
@@ -3626,7 +3646,96 @@ function xaAirR2uKeepBlks(blocks: readonly unknown[], b: bigint, nb: bigint, pre
 /**
  * Constant-offset `v.load`/`v.store` & `l.load`/`l.store` forwarding + self-store DSE.
  * Caps store->load forwarding distance at `<= 160` insts on large blocks (`> 64` insts) to avoid extending live ranges across hundreds of FP ops and causing XMM stack spills.
+ * Mixed-width forwarding helper for `xa-air-r2m-fwd-insts`:
+ * - `v.load (v f64 2)` from two adjacent `f64` entries at `d` and `d+8` -> `v.pack`
+ * - `l.load f64` from an enclosing `(v f64 2)` entry at `d` (lane 0) or `d-8` (lane 1) -> `v.extract`
  */
+// local
+function xaAirR2mDistOkP(ent: unknown, i: bigint, n: bigint): unknown {
+  return (
+    (!(ent === null))
+      ? (
+        (n <= 64n)
+          ? true
+          : (() => {
+            const hp = nth(6n, ent);
+            return (numberp(hp) && al_bool((al_wrap((i - hp)) <= 160n)));
+          })()
+      )
+      : null
+  );
+}
+
+/** Forward a mixed-width f64/(v f64 2) load from a dominating store when byte ranges align. */
+// local
+function xaAirR2mTryMixFwd(op: unknown, ds: unknown, ty0: unknown, tk: unknown, base: unknown, d: bigint, i: bigint, n: bigint, vt: unknown, ents: unknown, subM: unknown): unknown {
+  if ((al_equal(op, "v.load") && al_equal(tk, "v:f64:2"))) {
+    const h0 = xaAirR2mFind(ents, base, "f64", d);
+    const h1 = xaAirR2mFind(ents, base, "f64", al_wrap((d + 8n)));
+    if ((al_truthy(xaAirR2mDistOkP(h0, i, n)) &&
+      al_truthy(xaAirR2mDistOkP(h1, i, n)) &&
+      al_truthy(xaAirTypeEqP(xaAirVOpType(nth(4n, h0), vt), "f64")) &&
+      al_truthy(xaAirTypeEqP(xaAirVOpType(nth(4n, h1), vt), "f64")))) {
+      const ops = (
+        (al_len(subM) === 0n)
+          ? [nth(4n, h0), nth(4n, h1)]
+          : xaAirOptSubstOps([nth(4n, h0), nth(4n, h1)], subM, null)
+      );
+      return xaAirMkInst(ds, "v.pack", cons([sym("imm-type"), ty0], ops), null, null, null);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(op, "l.load") && al_equal(tk, "f64"))) {
+    const h0 = xaAirR2mFind(ents, base, "v:f64:2", d);
+    const h1 = (((h0 === null) && (d >= 8n)) ? xaAirR2mFind(ents, base, "v:f64:2", al_wrap((d - 8n))) : null);
+    const hv = ((!(h0 === null)) ? h0 : h1);
+    const lane = ((!(h0 === null)) ? 0n : 1n);
+    if ((al_truthy(xaAirR2mDistOkP(hv, i, n)) &&
+      al_equal(xaAirR2mTyKey(xaAirVOpType(nth(4n, hv), vt)), "v:f64:2"))) {
+      const vop = ((al_len(subM) === 0n) ? nth(4n, hv) : head(xaAirOptSubstOps([nth(4n, hv)], subM, null)));
+      return xaAirMkInst(
+        ds,
+        "v.extract",
+        [[sym("imm-type"), "f64"], vop, [sym("imm-i"), lane]],
+        null,
+        null,
+        null
+      );
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when a store `(base, tk, d)` is completely overwritten by a later store in `live-st` (exact or mixed f64/(v f64 2)). */
+// local
+function xaAirR2mDseDeadP(liveSt: unknown, base: unknown, tk: unknown, d: bigint): unknown {
+  return (
+    al_bool((!(xaAirR2mFind(liveSt, base, tk, d) === null))) ||
+    (
+      (
+        al_equal(tk, "f64") &&
+        (
+          al_bool((!(xaAirR2mFind(liveSt, base, "v:f64:2", d) === null))) ||
+          (
+            al_bool((d >= 8n)) &&
+            al_bool((!(xaAirR2mFind(liveSt, base, "v:f64:2", al_wrap((d - 8n))) === null)))
+          )
+        )
+      ) ||
+      (
+        al_equal(tk, "v:f64:2") &&
+        (
+          al_bool((!(xaAirR2mFind(liveSt, base, "f64", d) === null))) &&
+          al_bool((!(xaAirR2mFind(liveSt, base, "f64", al_wrap((d + 8n))) === null)))
+        )
+      )
+    )
+  );
+}
+
 // local
 function xaAirR2mFwdInsts(insts: readonly unknown[], i: bigint, n: bigint, vt: unknown, ents: unknown, subM: unknown, acc: unknown, chg: unknown): unknown {
   if ((i >= n)) {
@@ -3665,18 +3774,7 @@ function xaAirR2mFwdInsts(insts: readonly unknown[], i: bigint, n: bigint, vt: u
       const base = xaAirVOpArg1(nth(1n, as));
       const d = xaAirVOpArg1(nth(2n, as));
       const hit = ((sz > 0n) ? xaAirR2mFind(ents, base, tk, d) : null);
-      const distOk = (
-        (!(hit === null))
-          ? (
-            (n <= 64n)
-              ? true
-              : (() => {
-                const hp = nth(6n, hit);
-                return (numberp(hp) && al_bool((al_wrap((i - hp)) <= 160n)));
-              })()
-          )
-          : null
-      );
+      const distOk = xaAirR2mDistOkP(hit, i, n);
       const hitOk = (
         al_truthy(distOk)
           ? (
@@ -3690,8 +3788,16 @@ function xaAirR2mFwdInsts(insts: readonly unknown[], i: bigint, n: bigint, vt: u
           )
           : null
       );
+      const mix = (
+        (al_truthy(hitOk) || (sz <= 0n))
+          ? null
+          : xaAirR2mTryMixFwd(op, ds, ty0, tk, base, d, i, n, vt, ents, subM)
+      );
       if (al_truthy(hitOk)) {
         return xaAirR2mFwdInsts(insts, al_wrap((i + 1n)), n, vt, ents, mapPut(subM, xaAirVDstName(head(ds)), nth(4n, hit)), acc, true);
+      } else if ((!(mix === null))) {
+        const e1 = cons([base, tk, d, sz, [sym("var"), xaAirVDstName(head(ds))], sym("ld"), i], ents);
+        return xaAirR2mFwdInsts(insts, al_wrap((i + 1n)), n, vt, e1, subM, cons(mix, acc), true);
       } else {
         const e1 = (
           ((n <= 40n) && (sz > 0n))
@@ -3801,7 +3907,7 @@ function xaAirR2mDseInsts(insts: readonly unknown[], i: bigint, liveSt: unknown,
       const d = xaAirVOpArg1(nth(2n, as));
       if ((sz <= 0n)) {
         return xaAirR2mDseInsts(insts, al_wrap((i - 1n)), null, cons(ins, acc), chg);
-      } else if ((!(xaAirR2mFind(liveSt, base, tk, d) === null))) {
+      } else if (al_truthy(xaAirR2mDseDeadP(liveSt, base, tk, d))) {
         return xaAirR2mDseInsts(insts, al_wrap((i - 1n)), liveSt, acc, true);
       } else {
         return xaAirR2mDseInsts(insts, al_wrap((i - 1n)), cons([base, tk, d, sz, true], xaAirR2mKill(liveSt, base, d, sz, null)), cons(ins, acc), chg);

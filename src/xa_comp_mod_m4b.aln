@@ -813,6 +813,14 @@
 ;; Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 ;; collecting runtime-shaker refs, builtin-closure refs (or raw `"rt_clo_*"` candidates when `bclo-tbl` is `'raw`),
 ;; optional `hrel` param metadata (`meta`), and JIT usage. Returns `(list lfuncs jit bseen bacc rt-acc meta)`.
+;; Run AIR-L optimization (plus `-O2` `lpres` length-root CSE and fused `r2` mixed-f64 pass) in a separate frame so
+;; intermediate `afn2`/`afn3a` trees never stay pinned in the streaming worker loop's GC spill slots during x64 codegen.
+(def- xa-air-m4b-opt-l-fn-fused (ptw-p afn2 kd-ctx)
+  (let* ((loop-p (xa-air-opt-loop-enabled-p afn2))
+         (lp (if (or (null kd-ctx) (not loop-p)) nil (get (car kd-ctx) '__lpres__)))
+         (afn3a (if ptw-p (xa-air-m4b-opt-l-fn-post-ro-lp afn2 nil lp) (xa-air-m4b-opt-l-fn-lp afn2 lp))))
+    (if loop-p (xa-air-m4b-fused-r2-f64-fn afn3a nil) afn3a)))
+
 (def- xa-air-m4b-par-fused-lower-loop (hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx meta acc)
   (if (null hfuncs)
     (list (reverse acc) jit-p bclo-seen bclo-acc rt-acc meta)
@@ -821,9 +829,7 @@
                    (xa-air-opt-kd-apply-one (cdr it) kd-ctx)
                    (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx)))
            (meta1 (if (null meta) nil (xa-air-m4b-hrel-meta-push afn2 kd-ctx meta)))
-           (afn3 (if (eq (car it) 'ptw-l)
-                   (xa-air-m4b-opt-l-fn-post-ro afn2 nil)
-                   (xa-air-m4b-opt-l-fn afn2)))
+           (afn3 (xa-air-m4b-opt-l-fn-fused (eq (car it) 'ptw-l) afn2 kd-ctx))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (blks (xa-air-fn-blocks afn3))
            (nb (xa-air-v-nblks blks))
@@ -863,20 +869,23 @@
           (xa-air-m4b-par-fused-be-loop (cdr lfuncs) fn-lbl-map data-map
             (xa-par-reset-code new-mod) nsst nsdefs target nogc-fns nhr-ctx))))))
 
+;; Lower + KD-apply + AIR-L optimize one function for `xa-air-m4b-par-fused-stream-jit-loop` in its own stack frame so
+;; intermediate `l0`/`afn2`/`afn3a` IR trees are never pinned in the streaming loop's GC spill slots during x64 codegen.
+(def- xa-air-m4b-lower-opt-jit-one (it data-kinds kd-ctx)
+  (let* ((ptw-p (eq (car it) 'ptw-l))
+         (afn2 (if ptw-p
+                 (if (null kd-ctx) (cdr it) (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
+                 (let ((l0 (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds)))
+                   (if (null kd-ctx) l0 (xa-air-opt-kd-apply-one l0 kd-ctx))))))
+    (xa-air-m4b-opt-l-fn-fused ptw-p afn2 kd-ctx)))
+
 ;; Fast 1-pass streaming fused M4b worker loop for known full-JIT builds (`jit-p` already true, `meta` nil), skipping dead
 ;; runtime-shaker and builtin-closure scans per function while preserving exact output code and quote rewrites.
 (def- xa-air-m4b-par-fused-stream-jit-loop (hfuncs data-kinds fn-lbl-map data-map mod sst sdefs target ptw-nogc nhr-ctx
                                             bclo-seen bclo-acc rt-acc pctx kd-ctx)
   (if (null hfuncs)
     (list mod sst sdefs t bclo-seen bclo-acc rt-acc nil)
-    (let* ((it (car hfuncs))
-           (afn2 (if (eq (car it) 'ptw-l)
-                   (if (null kd-ctx) (cdr it) (xa-air-opt-kd-apply-one (cdr it) kd-ctx))
-                   (let ((l0 (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds)))
-                     (if (null kd-ctx) l0 (xa-air-opt-kd-apply-one l0 kd-ctx)))))
-           (afn3 (if (eq (car it) 'ptw-l)
-                   (xa-air-m4b-opt-l-fn-post-ro afn2 nil)
-                   (xa-air-m4b-opt-l-fn afn2)))
+    (let* ((afn3 (xa-air-m4b-lower-opt-jit-one (car hfuncs) data-kinds kd-ctx))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (res (xa-be-x64-compile-fn-with-facts-nhr afn4 fn-lbl-map data-map mod nil nil target nil ptw-nogc nhr-ctx)))
       (if (xa-air-err-p res)
@@ -908,9 +917,7 @@
                     (xa-air-opt-kd-apply-one (cdr it) kd-ctx)
                     (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk it data-kinds) data-kinds) kd-ctx)))
             (meta1 (if (null meta) nil (xa-air-m4b-hrel-meta-push afn2 kd-ctx meta)))
-            (afn3 (if (eq (car it) 'ptw-l)
-                    (xa-air-m4b-opt-l-fn-post-ro afn2 nil)
-                    (xa-air-m4b-opt-l-fn afn2)))
+            (afn3 (xa-air-m4b-opt-l-fn-fused (eq (car it) 'ptw-l) afn2 kd-ctx))
             (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
             (blks (xa-air-fn-blocks afn3))
             (nb (xa-air-v-nblks blks))
@@ -2802,9 +2809,9 @@
 (def- xa-air-m4b-insts-abn-p ((insts vec) (i i64) (n i64))
   (if (fx>= i n)
     nil
-    (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins))))
-      (if (or (equal op "h.case") (equal op "h.catch.enter"))
+    (let* ((op0 (xa-air-inst-op (vec-ref insts i)))
+           (op (if (stringp op0) op0 (str op0))))
+      (if (and (fx>= (len op) 6) (fx= (byte op 0) 104) (or (equal op "h.case") (equal op "h.catch.enter")))
         t
         (xa-air-m4b-insts-abn-p insts (fx+ i 1) n)))))
 
@@ -2845,22 +2852,31 @@
 (def- xa-air-m4b-l-op-mask-insts ((insts vec) (i i64) (n i64) (m i64)) -> i64
   (if (or (fx>= i n) (fx= (fxand m 508) 508))
     m
-    (let* ((op (str (xa-air-inst-op (vec-ref insts i))))
-           (c0 (if (fx>= (len op) 4) (char-code-at op 0) 0))
-           (c2 (if (fx>= (len op) 4) (char-code-at op 2) 0))
-           (bit (cond
-                  ((fx= c0 104) (if (and (fx= c2 102) (or (equal op "h.f64.box") (equal op "h.f64.unbox"))) 32 0))
-                  ((not (fx= c0 108)) 0)
-                  ((fx= c2 115) (cond ((equal op "l.sar") 4) ((equal op "l.sdiv") 64) (t 0)))
-                  ((fx= c2 117) (cond ((equal op "l.ult") 8) ((equal op "l.udiv") 64) (t 0)))
-                  ((fx= c2 108) (cond ((equal op "l.load") 128) ((equal op "l.loadx") 16) (t 0)))
-                  ((fx= c2 102)
-                   (if (or (equal op "l.fcmp") (equal op "l.fmin") (equal op "l.fmax") (equal op "l.fsub")
-                           (equal op "l.fneg") (equal op "l.fabs") (equal op "l.fadd") (equal op "l.fmul")
-                           (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")) 32 0))
-                  ((or (and (fx= c2 111) (equal op "l.or")) (and (fx= c2 120) (equal op "l.xor"))
-                       (and (fx= c2 116) (equal op "l.trunc")) (and (fx= c2 98) (equal op "l.bswap"))) 256)
-                  (t 0))))
+    (let* ((op0 (xa-air-inst-op (vec-ref insts i)))
+           (op (if (stringp op0) op0 (str op0)))
+           (ln (len op))
+           (c0 (if (fx>= ln 4) (byte op 0) 0))
+           (bit
+             (cond
+               ((and (fx= c0 108) (fx= (byte op 1) 46))
+                (let ((c2 (byte op 2)))
+                  (cond
+                    ((fx= c2 108) (cond ((equal op "l.load") 128) ((equal op "l.loadx") 16) (t 0)))
+                    ((fx= c2 115) (cond ((equal op "l.sar") 4) ((equal op "l.sdiv") 64) (t 0)))
+                    ((fx= c2 117) (cond ((equal op "l.ult") 8) ((equal op "l.udiv") 64) (t 0)))
+                    ((fx= c2 111) (if (equal op "l.or") 256 0))
+                    ((fx= c2 120) (if (equal op "l.xor") 256 0))
+                    ((fx= c2 116) (if (equal op "l.trunc") 256 0))
+                    ((fx= c2 98) (if (equal op "l.bswap") 256 0))
+                    ((fx= c2 102)
+                     (if (or (equal op "l.fcmp") (equal op "l.fmin") (equal op "l.fmax") (equal op "l.fsub")
+                             (equal op "l.fneg") (equal op "l.fabs") (equal op "l.fadd") (equal op "l.fmul")
+                             (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc"))
+                       32 0))
+                    (t 0))))
+               ((and (fx= c0 104) (fx>= ln 9) (fx= (byte op 2) 102)
+                     (or (equal op "h.f64.box") (equal op "h.f64.unbox"))) 32)
+               (t 0))))
       (xa-air-m4b-l-op-mask-insts insts (fx+ i 1) n (fxor m bit)))))
 
 ;; Single-pass O(insts) feature bitmask across `blocks[b..nb)` (bit 1=cold/pwf-cold, 2=loop-header, 4..256=opcodes).
@@ -2919,12 +2935,12 @@
                   (f2b (if (and (eq f2p f00) (fx= (fxand pm 8) 0)) f2p (xa-air-opt-bw-fn f2p))))
              (xa-air-opt-l-cse-imm64-fn (xa-air-opt-kb-lo32-fn (xa-air-opt-l-o2-post-pre f2b))))))))))
 
-;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`: skips provably no-op DAG `uiv2` rollback loops
-;; (`c-base == 0`), `-O1`-only skips, and idempotent `r1-sar3` / `r1-sink-br` re-runs.
-(def xa-air-m4b-opt-l-fn-post-ro (fn ro-fns)
-  (let* ((nm (str (xa-air-fn-name fn)))
+;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro` with optional `lpres` map for length-root CSE.
+(def xa-air-m4b-opt-l-fn-post-ro-lp (fn ro-fns lpres)
+  (let* ((nm0 (xa-air-fn-name fn))
+         (nm (if (stringp nm0) nm0 (str nm0)))
          (bnm (xa-air-m4b-base-nm nm)))
-    (if (not (equal nm bnm))
+    (if (not (eq nm bnm))
       (xa-air-opt-l-fn-post-ro fn ro-fns)
       (let* ((loop-p (xa-air-opt-loop-enabled-p fn))
              (blks (xa-air-fn-blocks fn))
@@ -2961,7 +2977,7 @@
                  (q11 (if (and (eq q10 q6) (fx= (fxand qm 8) 0)) q10 (xa-air-opt-r1-bce-win-fn q10)))
                  (q12 (if (and (eq q11 q6) (fx= (fxand qm 4) 0)) q11 (xa-air-opt-r1-untag-use-fn q11)))
                  (q13 (if (and s3f2 (eq q11 q10) (eq q12 q11)) q12 (xa-air-opt-r1-sar3-fn q12)))
-                 (q14 (xa-air-opt-r2-post-dom-fn q13))
+                 (q14 (xa-air-kd-post-seed-fn-lp (xa-air-opt-r2-post-dom-fn q13) lpres))
                  (q15 (xa-air-opt-r1-sink-br-fn q14))
                  (q16 (if (and (eq q15 q6) (fx= (fxand qm 16) 0)) q15 (xa-air-opt-r1-load2-win-fn q15)))
                  (q17 (xa-air-opt-kb-lo32-fn (if (and (eq q15 q14) (eq q16 q15)) q16 (xa-air-opt-r1-sink-br-fn q16))))
@@ -2974,6 +2990,9 @@
             (if (or (xa-air-v-has-attr-p fa19 "opt-size") (xa-air-v-has-attr-p fa19 "tgt-wasm"))
               (xa-air-opt-dedup-traps-fn q19) q19)))))))
 
+;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn-post-ro`.
+(def xa-air-m4b-opt-l-fn-post-ro (fn ro-fns) (xa-air-m4b-opt-l-fn-post-ro-lp fn ro-fns nil))
+;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn` with optional `lpres`.
+(def xa-air-m4b-opt-l-fn-lp (fn0 lpres) (xa-air-m4b-opt-l-fn-post-ro-lp (xa-air-m4b-opt-l-fn-pre fn0) nil lpres))
 ;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
-(def xa-air-m4b-opt-l-fn (fn0)
-  (xa-air-m4b-opt-l-fn-post-ro (xa-air-m4b-opt-l-fn-pre fn0) nil))
+(def xa-air-m4b-opt-l-fn (fn0) (xa-air-m4b-opt-l-fn-post-ro-lp (xa-air-m4b-opt-l-fn-pre fn0) nil nil))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 105 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -395,9 +395,10 @@ fn xa_be_x64_imm_seed_vt(ks: Val, valtbl: Val, nm_m: Val) -> Val {
     }
 }
 
-/// Mark any `vid` that has at least one coalesced SSA name in `ks` NOT proven immediate (`nm-m`) into `bad-v`.
+/// Mark any `vid` in `loc-map` with a `(gc-slot k)` location that has at least one coalesced SSA name in `ks`
+/// NOT proven immediate (`nm-m`) into `bad-v`.
 // local
-fn xa_be_x64_imm_bad_vids(ks: Val, nm_m: Val, vmap: Val, bad_v: Val) -> Val {
+fn xa_be_x64_imm_bad_vids(ks: Val, nm_m: Val, vmap: Val, loc_map: Val, bad_v: Val) -> Val {
     if ks.is_none() {
         bad_v
     } else {
@@ -407,31 +408,38 @@ fn xa_be_x64_imm_bad_vids(ks: Val, nm_m: Val, vmap: Val, bad_v: Val) -> Val {
         } else {
             {
                 let vid = xa_air_ra_vmap_get(vmap, nm);
-                if vid.is_none() {
+                if (vid.is_none() || (!al_truthy(&(xa_air_ra_gc_slot_p(loc_map.get(vid)))))) {
                     bad_v
                 } else {
                     map_put(bad_v, vid, true)
                 }
             }
         };
-        xa_be_x64_imm_bad_vids(tail(ks), nm_m, vmap, b1)
+        xa_be_x64_imm_bad_vids(tail(ks), nm_m, vmap, loc_map, b1)
     }
 }
 
-/// Convert `name -> t` map `nm-m` into `vid -> t` via `vmap`, excluding any `vid` in `bad-v` (coalesced with a non-imm name).
+/// Convert `name -> t` map `nm-m` into `vid -> t` via `vmap` for `(gc-slot k)` vids, excluding any `vid` in `bad-v`.
 // local
-fn xa_be_x64_imm_to_vids(ks: Val, vmap: Val, bad_v: Val, m: Val) -> Val {
+fn xa_be_x64_imm_to_vids(ks: Val, vmap: Val, loc_map: Val, bad_v: Val, m: Val) -> Val {
     if ks.is_none() {
         m
     } else {
         let vid = xa_air_ra_vmap_get(vmap, head(ks));
-        xa_be_x64_imm_to_vids(tail(ks), vmap, bad_v, (if (vid.is_none() || bad_v.contains_key(vid)) { m } else { map_put(m, vid, true) }))
+        xa_be_x64_imm_to_vids(tail(ks), vmap, loc_map, bad_v, if (vid.is_none() ||
+                bad_v.contains_key(vid) ||
+                (!al_truthy(&(xa_air_ra_gc_slot_p(loc_map.get(vid)))))) {
+            m
+        } else {
+            map_put(m, vid, true)
+        })
     }
 }
 
-/// Build `vid -> t` for all `val` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate (`fix`/`bool`/`nil`).
+/// Build `vid -> t` for all `(gc-slot k)` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate.
+/// Iterating `(map-keys vmap)` once covers every name with a non-nil `xa-air-ra-vmap-get` entry.
 // local
-fn xa_be_x64_imm_vid_map(air_fn: Val, vmap: Val) -> Val {
+fn xa_be_x64_imm_vid_map(air_fn: Val, vmap: Val, loc_map: Val) -> Val {
     let valtbl = xa_air_fn_valtbl(air_fn);
     let valord = xa_air_fn_valord(air_fn);
     let blks = xa_air_fn_blocks(air_fn);
@@ -439,10 +447,45 @@ fn xa_be_x64_imm_vid_map(air_fn: Val, vmap: Val) -> Val {
     let m0 = xa_be_x64_imm_seed_vt(valord, valtbl, HashMap::new());
     let m1 = xa_be_x64_imm_seed_blks(blks, 0, nb, m0);
     let m2 = xa_be_x64_imm_prop_loop(blks, nb, xa_air_fn_blkidx(air_fn), m1, 4);
-    let bad0 = xa_be_x64_imm_bad_vids(valord, m2, vmap, HashMap::new());
-    let bad1 = xa_be_x64_imm_bad_vids(map_keys(valtbl), m2, vmap, bad0);
-    let bad2 = xa_be_x64_imm_bad_vids(map_keys(vmap), m2, vmap, bad1);
-    xa_be_x64_imm_to_vids(map_keys(m2), vmap, bad2, HashMap::new())
+    if (m2.len() == 0) {
+        HashMap::new()
+    } else {
+        let bad = xa_be_x64_imm_bad_vids(map_keys(vmap), m2, vmap, loc_map, HashMap::new());
+        xa_be_x64_imm_to_vids(map_keys(m2), vmap, loc_map, bad, HashMap::new())
+    }
+}
+
+/// O(1)-space single-pass pre-check for `xa-be-x64-avx2-vec-wrap`: return true iff `xs` contains at least one
+/// single-block backward-jcc loop matching `xa-be-x64-avx-rewrite-ir` + `xa-be-x64-avx-collect-loop` (`n <= 160`).
+/// Runs only after `xa-be-x64-avx-fn-ok-p` passes, strictly before CFG/liveness construction.
+pub fn xa_be_x64_avx_has_sblk_loop_p(xs: Val, cur_lbl: Val, n: i64, prev_lbl_p: Val) -> bool {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 59) || (op == 60) || (op == 47)) {
+            None
+        } else if (op == 0) {
+            xa_be_x64_avx_has_sblk_loop_p(tail(xs), if ((!al_truthy(&(prev_lbl_p))) && al_truthy(&(xa_be_x64_peep_local_lbl_p(nth(1, ins))))) {
+                nth(1, ins)
+            } else {
+                None
+            }, 0, true)
+        } else if ((op == 5) || (op == 6)) {
+            if ((!cur_lbl.is_none()) && (n <= 160) && (nth(2, ins) == cur_lbl)) {
+                true
+            } else {
+                xa_be_x64_avx_has_sblk_loop_p(tail(xs), None, 0, None)
+            }
+        } else if ((op == 7) || (op == 8) || (op == 9) || (op == 21)) {
+            xa_be_x64_avx_has_sblk_loop_p(tail(xs), None, 0, None)
+        } else if (!(xa_be_x64_xs_class(op) == 0)) {
+            None
+        } else {
+            xa_be_x64_avx_has_sblk_loop_p(tail(xs), cur_lbl, (if cur_lbl.is_none() { 0 } else { al_wrap((n + 1)) }), None)
+        }
+    }
 }
 
 /// Mark every physical `(gc-slot k)` that is assigned ANY interval across the entire function not proven immediate in `imm-m`.
@@ -622,7 +665,7 @@ pub fn xa_be_x64_backedge_scrub_map(air_fn: Val, ctx: Val) -> Val {
                 if (!(al_truthy(&(xa_be_x64_scrub_lhs_need_imm_p(lhs, ivs, loc_map, vmap, k_roots, n_gc))))) {
                     HashMap::new()
                 } else {
-                    let imm_m = xa_be_x64_imm_vid_map(air_fn, vmap);
+                    let imm_m = xa_be_x64_imm_vid_map(air_fn, vmap, loc_map);
                     let nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, HashMap::new());
                     xa_be_x64_scrub_lh_fill(lhs, ivs, loc_map, vmap, nonimm_m, k_roots, n_gc, HashMap::new())
                 }
@@ -677,7 +720,7 @@ pub fn xa_be_x64_backedge_scrub_locs(bref: Val, air_fn: Val, ctx: Val) -> Val {
                         } else {
                             let ivs = xa_air_ra_ivinfo_ivs(ivinfo);
                             let loc_map = al_at(ctx, 2);
-                            let imm_m = xa_be_x64_imm_vid_map(air_fn, al_at(ctx, 3));
+                            let imm_m = xa_be_x64_imm_vid_map(air_fn, al_at(ctx, 3), loc_map);
                             let nonimm_m = xa_be_x64_nonimm_gc_slots(ivs, loc_map, imm_m, HashMap::new());
                             let wr_m = xa_be_x64_written_gc_in_loop(ivs, t_pos, loop_end, loc_map, nonimm_m, HashMap::new());
                             if (wr_m.len() == 0) {

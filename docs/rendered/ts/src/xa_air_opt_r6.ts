@@ -5878,7 +5878,8 @@ function xaAirOptR10PostModOne(fn: unknown): unknown {
     const __th_2 = xaAirOptR11UntagCmpFn(__th_1);
     const __th_3 = xaAirOptR13ScaleGuardFn(__th_2);
     const __th_4 = xaAirOptR13NonnegNeNegFn(__th_3);
-    return xaAirOptR17PostModFn(__th_4);
+    const __th_5 = xaAirOptR17PostModFn(__th_4);
+    return xaAirR8CdStridedBceFn(__th_5);
   }
 }
 
@@ -5892,13 +5893,14 @@ export function xaAirOptR10PostModFns(fns: unknown, acc: unknown): unknown {
   }
 }
 
-/** Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` on unboxed functions! */
+/** Post-`r4-unbox-fix-param` cleanup: re-run `untag-affine` + `i32-sar3` + `win-guard` + `sink-call-addk`! */
 export function xaAirOptR6PostR4ufFn(fn: unknown): unknown {
   const u = xaAirOptR5UntagAffineFn(fn);
-  if (al_eq(u, fn)) {
-    return fn;
-  } else {
-    return xaAirOptLCfgDce(xaAirOptR3WinGuardFn(xaAirOptR4I32Sar3Fn(xaAirR2jLoop(u, 16n))));
-  }
+  const f1 = (
+    al_eq(u, fn)
+      ? fn
+      : xaAirOptLCfgDce(xaAirOptR3WinGuardFn(xaAirOptR4I32Sar3Fn(xaAirR2jLoop(u, 16n))))
+  );
+  return xaAirR8SinkCallAddkFn(f1);
 }
 

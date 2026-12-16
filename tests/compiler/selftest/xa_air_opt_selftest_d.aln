@@ -1587,3 +1587,33 @@
 (def- xa-air-r17-map-fns (fns acc)
   (if (null fns) (reverse acc)
     (xa-air-r17-map-fns (cdr fns) (cons (xa-air-opt-r17-post-mod-fn (car fns)) acc))))
+
+;; Apply `xa-air-opt-r2-memfwd-fn` to each function in `fns`.
+(def- xa-air-s219-memfwd-map (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-s219-memfwd-map (cdr fns) (cons (xa-air-opt-r2-memfwd-fn (car fns)) acc))))
+
+;; Direct verified AIR-L text wrapper for `xa-air-opt-r2-memfwd-fn` (mixed-width f64/(v f64 2) memfwd + DSE tests).
+(def xa-air-opt-s219-mix-memfwd-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-s219-memfwd-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (vr (xa-air-verify-mod m1)))
+        (if (null (car vr)) (error (str (cdr vr))) (xa-air-print-mod m1))))))
+
+;; Apply `xa-air-r8-cd-strided-bce-fn` to each function in `fns`.
+(def- xa-air-s219-cd-map (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-s219-cd-map (cdr fns) (cons (xa-air-r8-cd-strided-bce-fn (car fns)) acc))))
+
+;; Direct verified AIR-L text wrapper for `xa-air-r8-cd-strided-bce-fn` (single-edge vs multi-edge preheader tests).
+(def xa-air-r8-cd-strided-bce-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m (cdr pr))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+                   (xa-air-s219-cd-map (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
+             (vr (xa-air-verify-mod m1)))
+        (if (null (car vr)) (error (str (cdr vr))) (xa-air-print-mod m1))))))

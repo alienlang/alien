@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 105 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -578,9 +578,10 @@ func xaBeX64ImmSeedVt(ks any, valtbl any, nmM any) any {
 	}
 }
 
-// Mark any `vid` that has at least one coalesced SSA name in `ks` NOT proven immediate (`nm-m`) into `bad-v`.
+// Mark any `vid` in `loc-map` with a `(gc-slot k)` location that has at least one coalesced SSA name in `ks`
+// NOT proven immediate (`nm-m`) into `bad-v`.
 // local
-func xaBeX64ImmBadVids(ks any, nmM any, vmap any, badV any) any {
+func xaBeX64ImmBadVids(ks any, nmM any, vmap any, locMap any, badV any) any {
 	if (ks == nil) {
 		return badV
 	} else {
@@ -590,20 +591,20 @@ func xaBeX64ImmBadVids(ks any, nmM any, vmap any, badV any) any {
 				return badV
 			} else {
 				vid := xaAirRaVmapGet(vmap, nm)
-				if (vid == nil) {
+				if ((vid == nil) || (!(alTruthy(xaAirRaGcSlotP(alGet(locMap, vid)))))) {
 					return badV
 				} else {
 					return alPut(badV, vid, true)
 				}
 			}
 		}()
-		return xaBeX64ImmBadVids(alTail(ks), nmM, vmap, b1)
+		return xaBeX64ImmBadVids(alTail(ks), nmM, vmap, locMap, b1)
 	}
 }
 
-// Convert `name -> t` map `nm-m` into `vid -> t` via `vmap`, excluding any `vid` in `bad-v` (coalesced with a non-imm name).
+// Convert `name -> t` map `nm-m` into `vid -> t` via `vmap` for `(gc-slot k)` vids, excluding any `vid` in `bad-v`.
 // local
-func xaBeX64ImmToVids(ks any, vmap any, badV any, m any) any {
+func xaBeX64ImmToVids(ks any, vmap any, locMap any, badV any, m any) any {
 	if (ks == nil) {
 		return m
 	} else {
@@ -611,15 +612,17 @@ func xaBeX64ImmToVids(ks any, vmap any, badV any, m any) any {
 		return xaBeX64ImmToVids(
 			alTail(ks),
 			vmap,
+			locMap,
 			badV,
-			func() any { if ((vid == nil) || alHas(badV, vid)) { return m }; return alPut(m, vid, true) }(),
+			func() any { if ((vid == nil) || alHas(badV, vid) || (!(alTruthy(xaAirRaGcSlotP(alGet(locMap, vid)))))) { return m }; return alPut(m, vid, true) }(),
 		)
 	}
 }
 
-// Build `vid -> t` for all `val` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate (`fix`/`bool`/`nil`).
+// Build `vid -> t` for all `(gc-slot k)` vregs in `air-fn` where EVERY SSA name mapped to `vid` is a proven immediate.
+// Iterating `(map-keys vmap)` once covers every name with a non-nil `xa-air-ra-vmap-get` entry.
 // local
-func xaBeX64ImmVidMap(airFn any, vmap any) any {
+func xaBeX64ImmVidMap(airFn any, vmap any, locMap any) any {
 	valtbl := xaAirFnValtbl(airFn)
 	valord := xaAirFnValord(airFn)
 	blks := xaAirFnBlocks(airFn)
@@ -627,10 +630,51 @@ func xaBeX64ImmVidMap(airFn any, vmap any) any {
 	m0 := xaBeX64ImmSeedVt(valord, valtbl, map[any]any{})
 	m1 := xaBeX64ImmSeedBlks(blks, 0, nb, m0)
 	m2 := xaBeX64ImmPropLoop(blks, nb, xaAirFnBlkidx(airFn), m1, 4)
-	bad0 := xaBeX64ImmBadVids(valord, m2, vmap, map[any]any{})
-	bad1 := xaBeX64ImmBadVids(mapKeys(valtbl), m2, vmap, bad0)
-	bad2 := xaBeX64ImmBadVids(mapKeys(vmap), m2, vmap, bad1)
-	return xaBeX64ImmToVids(mapKeys(m2), vmap, bad2, map[any]any{})
+	if (alLen(m2) == 0) {
+		return map[any]any{}
+	} else {
+		bad := xaBeX64ImmBadVids(mapKeys(vmap), m2, vmap, locMap, map[any]any{})
+		return xaBeX64ImmToVids(mapKeys(m2), vmap, locMap, bad, map[any]any{})
+	}
+}
+
+// O(1)-space single-pass pre-check for `xa-be-x64-avx2-vec-wrap`: return true iff `xs` contains at least one
+// single-block backward-jcc loop matching `xa-be-x64-avx-rewrite-ir` + `xa-be-x64-avx-collect-loop` (`n <= 160`).
+// Runs only after `xa-be-x64-avx-fn-ok-p` passes, strictly before CFG/liveness construction.
+func xaBeX64AvxHasSblkLoopP(xs any, curLbl any, n int64, prevLblP any) bool {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 59) || (op == 60) || (op == 47)) {
+			return nil
+		} else if (op == 0) {
+			return xaBeX64AvxHasSblkLoopP(
+				alTail(xs),
+				func() any { if ((!alTruthy(prevLblP)) && alTruthy(xaBeX64PeepLocalLblP(nth(1, ins)))) { return nth(1, ins) }; return nil }(),
+				0,
+				true,
+			)
+		} else if ((op == 5) || (op == 6)) {
+			if ((!(curLbl == nil)) && (n <= 160) && alEqual(nth(2, ins), curLbl)) {
+				return true
+			} else {
+				return xaBeX64AvxHasSblkLoopP(alTail(xs), nil, 0, nil)
+			}
+		} else if ((op == 7) || (op == 8) || (op == 9) || (op == 21)) {
+			return xaBeX64AvxHasSblkLoopP(alTail(xs), nil, 0, nil)
+		} else if (!(xaBeX64XsClass(op) == 0)) {
+			return nil
+		} else {
+			return xaBeX64AvxHasSblkLoopP(
+				alTail(xs),
+				curLbl,
+				func() any { if (curLbl == nil) { return 0 }; return alWrap((n + 1)) }(),
+				nil,
+			)
+		}
+	}
 }
 
 // Mark every physical `(gc-slot k)` that is assigned ANY interval across the entire function not proven immediate in `imm-m`.
@@ -815,7 +859,7 @@ func xaBeX64BackedgeScrubMap(airFn any, ctx any) any {
 				if (!(alTruthy(xaBeX64ScrubLhsNeedImmP(lhs, ivs, locMap, vmap, kRoots, nGc)))) {
 					return map[any]any{}
 				} else {
-					immM := xaBeX64ImmVidMap(airFn, vmap)
+					immM := xaBeX64ImmVidMap(airFn, vmap, locMap)
 					nonimmM := xaBeX64NonimmGcSlots(ivs, locMap, immM, map[any]any{})
 					return xaBeX64ScrubLhFill(lhs, ivs, locMap, vmap, nonimmM, kRoots, nGc, map[any]any{})
 				}
@@ -870,7 +914,7 @@ func xaBeX64BackedgeScrubLocs(bref any, airFn any, ctx any) any {
 						} else {
 							ivs := xaAirRaIvinfoIvs(ivinfo)
 							locMap := alAt(ctx, 2)
-							immM := xaBeX64ImmVidMap(airFn, alAt(ctx, 3))
+							immM := xaBeX64ImmVidMap(airFn, alAt(ctx, 3), locMap)
 							nonimmM := xaBeX64NonimmGcSlots(ivs, locMap, immM, map[any]any{})
 							wrM := xaBeX64WrittenGcInLoop(ivs, tPos, loopEnd, locMap, nonimmM, map[any]any{})
 							if (alLen(wrM) == 0) {

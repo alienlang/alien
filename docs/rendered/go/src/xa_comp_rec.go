@@ -5793,7 +5793,7 @@ func xaAirOptLFnPostRo(fn any, roFns any) any {
 				f2b := func() any { if alEq(f2, f1) { return f2 }; return xaAirOptR1Sar3Fn(f2) }()
 				f3 := xaAirOptR1UntagUseFn(xaAirOptR1BceWinFn(f2b))
 				f3b := func() any { if alEq(f3, f2b) { return f3 }; return xaAirOptR1Sar3Fn(f3) }()
-				f4 := xaAirOptR1SinkBrFn(xaAirOptR2PostDomFn(f3b))
+				f4 := xaAirOptR1SinkBrFn(xaAirKdPostSeedFn(xaAirOptR2PostDomFn(f3b)))
 				f5 := xaAirOptR1Load2WinFn(f4)
 				f6 := xaAirOptKbLo32Fn(func() any { if alEq(f5, f4) { return f5 }; return xaAirOptR1SinkBrFn(f5) }())
 				f7 := func() any {
