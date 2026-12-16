@@ -300,7 +300,8 @@
       (list 'lbl "rt_lib_orphan_msgs") (list 'u64 0)
       (list 'lbl "rt_has_fsgsbase") (list 'u64 0)
       (list 'lbl "rt_lib_pool_thr") (list 'zeros 128)
-      (list 'lbl "rt_lib_init_errbuf") (list 'zeros 256))
+      (list 'lbl "rt_lib_init_errbuf") (list 'zeros 256)
+      (list 'lbl "rt_lib_leaf_gate") (list 'zeros 16))
     (if apple-p
       (list (list 'align16) (list 'lbl "rt_pal_futex_table") (list 'zeros 8192))
       nil)))

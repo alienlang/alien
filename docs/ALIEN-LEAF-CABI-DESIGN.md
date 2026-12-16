@@ -107,7 +107,7 @@ All `--lib` `export-c` candidates (x86-64 SysV, Android `tc-r15`, Win64 COFF, an
    - Parameters: `i64`, `int`, `u64`, `c-ptr`, `i32`, `u32`, `bool`, `f64`.
    - The gate assigns every parameter exactly ONE verified representation tag (Section 3.4: `tagged-61-signed`, `tagged-60-unsigned`, `tagged-56-ptr`, `raw-u64-mod`, `raw-f64`, `raw-i32`, `raw-u32`, `raw-bool`). Entry range checks, register packing, stack loads, interval seeds, and slow-path equivalence all derive from that one tag.
    - Wave 4A-1 admits register-passed parameters (`<= 6` GPR and `<= 8` XMM on SysV; `<= 4` total positional slots on Win64; `<= 8` GPR and `<= 8` FPR on AArch64). Wave 4A-3 extends framed leaves up to `10` total parameters via `xa-ffi-classify-args` (Section 3.8).
-   - Return types: `i64`, `int`, `u64`, `i32`, `u32`, `bool`, `void`, `f64` (exact conversion matrix in Section 3.4).
+   - Return types: `i64`, `int`, `u64`, `c-ptr`, `i32`, `u32`, `bool`, `void`, `f64` (exact conversion matrix in Section 3.4; `c-ptr` shares `u64` conversion rules, including rejection of negative signed returns).
 2. **Optional local helper splicing (Wave 4A-2, `xa-be-leaf-splice-helpers`):**
    - Runs before sort/interval/effect proofs when a candidate calls or tailcalls private module-local `def-` helpers (Section 3.7).
    - Its result (or the unchanged export when nothing is spliced) is `fn-pre`, the pre-collapse spliced AIR-L. `fn-pre` is verified unprivileged (`allow-leaf-bail-p = nil`) and kept unmodified as the reference input of the Step 4 translation validator.
@@ -471,7 +471,7 @@ Each tag fixes the `c-sym` entry check, the register packing, the Wave 4A-3 stac
 `xa-be-leaf-unbox-air` lowers the C-ABI return conversion of EVERY reachable `ret` directly in AIR-L, in that `ret`'s own block (Opus R3-1, Sol R3-2).
 After Step 3d, `(xa-air-fn-rets lfn)` is ONE type and every `ret` operand has exactly that type, as `xa-air-v-check-ret-types` (`src/xa_air_verify.aln:1958-1975`) and `xa-be-leaf-ub-verify-blks` (`src/xa_obj_coff.aln:1379-1404`) both require:
 
-- **Uniform return type:** `"i64"` for C `i64`, `int`, `u64`, `i32`, `u32`, `bool`, and `void`; `"f64"` for C `f64`.
+- **Uniform return type:** `"i64"` for C `i64`, `int`, `u64`, `c-ptr`, `i32`, `u32`, `bool`, and `void`; `"f64"` for C `f64`.
   - `void` returns `(imm-i 0)`; `xa-be-leaf-ub-verify-blks` is extended to accept an `imm-i` `ret` operand for the `"i64"` return type.
   - Today `xa-be-leaf-unbox-air` chooses only `"f64"` or `"val"` (`src/xa_obj_coff.aln:1492-1494`); the `"val"` arm disappears for unified clones.
 - **Failable conversions:** every conversion is a short `PRE_OPS` sequence. A conversion whose range is not statically proven inserts a range check whose failure edge enters a fresh cold `(trap "leaf_bail")` block. Step 3e keeps it only in `PRE` (`touched-effect == false`); post-effect, the export is disqualified (Step 3f).
@@ -481,7 +481,7 @@ After Step 3d, `(xa-air-fn-rets lfn)` is ONE type and every `ret` operand has ex
     - `val-fx`: `(l.sar (l.val.bits v) 3)` (always inside `[-2^60, 2^60 - 1]`).
     - `i64-raw`, `rp = signed` (collapsed `ffi-read-i64` with no narrow `-> i64` guard): the raw word.
     - `i64-raw`, `rp = unsigned`: the raw word iff `uhi <= 2^63 - 1` (or bridged `lo >= 0 && hi <= 2^63 - 1`); else a `PRE` check `(l.ult w (imm-i 2^63))` bails to the slow path, whose `rt_err_i64raw_ovf` (`src/xa_air_rt_core.aln:67,465-467`) traps; post-effect it disqualifies. NEVER silently wrap `[2^63, 2^64 - 1]` to negative.
-  - **`-> u64`:**
+  - **`-> u64` / `-> c-ptr`:** (`c-ptr` shares the `u64` conversion rules, including rejection of negative signed returns)
     - `i64-raw`, `rp = unsigned` (collapsed `rt_w1d_u64_to_val` or `rt_ffi_read_u64_be`): the raw word; every word is legal.
     - `i64-raw`, `rp = signed`: legal iff `lo >= 0` (else `PRE` bail -> `FFI: integer out of range\n`, or disqualify post-effect).
     - `val-fx`: legal iff `d >= 0` (tagged `lo >= 0`); `(l.sar (l.val.bits v) 3)`.
@@ -844,7 +844,8 @@ This template bypasses BOTH `xa-be-x64-nhr-hdr-tag` (`src/xa_be_x64.aln:844`, av
 #### Unified Three-Symbol Layout Across All 4 Targets
 Every leaf export emits three non-overlapping symbols (retaining the `xa_` internal prefix already reserved by `xa-ffi-internal-prefix` at `src/xa_ffi_abi.aln:520-555`):
 1. **`c-sym` (`STB_GLOBAL`, frameless entry guard):**
-   - Checks `rt_lib_init_state == 1`, `rt_lib_err_active == 0`, `rt_lib_init_errbuf[0] == 0`, and the per-parameter entry check of each representation tag (Section 3.4; `raw-u64-mod` has none, for C `u64` and C `i64`/`int` alike), reading stack args from entry `rsp`/`sp`.
+   - Checks the single atomic lifecycle word `rt_lib_leaf_gate == 1` (`bit 0` = initialized [`rt_lib_init_state == 1`], `bit 1` = init error present [`rt_lib_init_errbuf[0] != 0`], `bits 2..63` = active error count `rt_lib_err_active << 2`).
+   - Runs the per-parameter entry check of each representation tag (Section 3.4; `raw-u64-mod` has none, for C `u64` and C `i64`/`int` alike), reading stack args from entry `rsp`/`sp`.
    - Branches `jne xa_lf_slow_<c-sym>` before modifying any C arg register or `rsp`/`sp`.
    - Tier-1 packs/tags args per tag and enters `xa_lf_fast_<c-sym>`; Tier-2 enters `xa_lf_fast_<c-sym>` with RAW C args intact. A clone recorded Tier 1 only because no bailout jump survived the unreachable-MIR sweep keeps the raw-argument convention (Section 3.4).
 2. **`xa_lf_fast_<c-sym>` (local non-dot `STT_FUNC` symbol on ALL 4 targets):** Unifies naming across all targets (replacing SysV `.Ltramp_slow_` at `src/xa_obj_coff.aln:1643` and AArch64 `.Ltramp_slow_a64_` at `src/xa_be_a64_prog_b.aln:2315`).
@@ -1414,7 +1415,7 @@ Dereferencing arms use only platform-valid addresses (Section 6.3).
           - **x86-64, over all of `G` and all of `F`:** both non-empty; `G`'s first instruction references `(%rip)` (the lifecycle load, `tests/multi_target/p7_leaf_export_parity_test.aln:170`); at least one `ret`/`retq` in `F` and none in `G`;
             zero `call`, `push`, and `pop`, and no forbidden canonical register (below; it replaces the spelling list of `tests/multi_target/p7_leaf_export_parity_test.aln:161-164,172-175`), in `G` and in `F` separately.
             The Win64 positional checks (`tests/multi_target/p7_leaf_export_parity_test.aln:329-334`) run on `G` followed by `F`, since each register may first appear in `G` (the `%rdx`/`%rcx` integer entry check, the guard's positional FP move) or in `F`.
-          - **AArch64, over all of `G` and all of `F`:** `G`'s first instruction is `adrp`; `G` holds exactly two `ldar` and one `ldarb` (the three lifecycle loads, `src/xa_be_a64_prog_b.aln:2314-2326`) and `F` none; at least one `ret` in `F` and none in `G`;
+          - **AArch64, over all of `G` and all of `F`:** `G`'s first instruction is `adrp`; `G` holds exactly one `ldar` and zero `ldarb` (the folded single-word `rt_lib_leaf_gate == 1` lifecycle load, `xa-be-a64-leaf-entry-guards` in `src/xa_be_leaf_a64.aln`) and `F` none; at least one `ret` in `F` and none in `G`;
             `p7-a64-clean` (`tests/multi_target/p7_leaf_export_parity_test.aln:196-199`) with today's mnemonic list (`:225-226`) passes on `G` and on `F`, and neither range uses a forbidden canonical register (below; it replaces the spelling list at `:214-215`), so any `sp` use anywhere fails.
           - **Canonical register identities, explicit and implicit (Sol R5-1):** the register audit never matches spellings or substrings. It decodes every instruction of `G` and `F` into its explicit register operands (memory base and index included)
             and its implicit register effects from a fixed per-mnemonic table, maps each to its canonical architectural register, and fails on any mnemonic missing from the table.
@@ -1623,7 +1624,7 @@ Ratios below compare against the Section 1.1 spike baselines and are hypotheses 
       - **Low-12 `ADD` form (Sol R8-2):** a Mach-O `PAGEOFF12` or twin `277` on an `add` requires the 64-bit unshifted `ADD` immediate (`sf = 1`, `sh = 0`: the word masked by `0xFFC00000` is `0x91000000`), the `add-i` form that `adr-lbl` emits (`src/xa_be_a64.aln:657-658,1926-1937`).
         A shifted (`sh = 1`, `add-i12`) or 32-bit `ADD` fails closed, even when both twins carry the same bits.
       - ELF AArch64 (the twin): `R_AARCH64_CALL26` only on a `bl`, `JUMP26` only on a `b`, `275` only on an `adrp`, `277` only on that 64-bit unshifted `add` immediate, and `278`/`284`-`286` only on an unsigned-offset load/store of the matching access size (`1`, `2`, `4`, or `8`).
-    - The guard's three lifecycle loads are such page pairs: `adr-lbl` (`xa-be-a64-leaf-entry`, `src/xa_be_a64_prog_b.aln:2314-2326`) encodes `ADRP` plus `ADD` with one `a64-adrp` and one `a64-add-lo12` relocation (`src/xa_be_a64.aln:1926-1937`).
+    - The guard's single lifecycle load (`rt_lib_leaf_gate`) is such a page pair: `adr-lbl` (`xa-be-a64-leaf-entry-guards`, `src/xa_be_leaf_a64.aln`) encodes `ADRP` plus `ADD` with one `a64-adrp` and one `a64-add-lo12` relocation (`src/xa_be_a64.aln:1926-1937`).
       Both relocations of a pair must yield the same canonical target, and the `ADD`'s base register must be the `ADRP`'s destination.
     - **Use classes:** a **control edge** is a branch, call, or tail jump (x86-64 `jmp`/`jcc`/`call`, AArch64 `b`/`bl`/`b.cond`/`cbz`/`cbnz`/`tbz`/`tbnz`). Every other PC-relative or relocated field (x86-64 RIP-relative operands, AArch64 `adr`, page pairs) is a **data/address reference**.
       - A control edge's target must be an undefined symbol, or `(text, o)` with `o` a decoded instruction start: inside a recorded range per the gate's own decode, or the start of a text symbol outside the export's ranges. Any other control target fails.

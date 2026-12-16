@@ -121,7 +121,14 @@
 (def xa-air-h2l-st-wasm-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size-wasm) (eq v 'o2-wasm))))
 
 ;; Read whether size-compact H->L lowering (`-Os` or `--wasm-compact`) is enabled for the current function.
-(def xa-air-h2l-st-sz-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size) (eq v 'size-wasm))))
+(def xa-air-h2l-st-sz-p (st) (let ((v (vec-ref (vec-ref st 5) 14))) (or (eq v 'size) (eq v 'size-wasm) (eq v 'size-exp) (eq v 'size-loop))))
+
+;; True when H->L lowering is in native `-Os` mode for a compact `export-c` target (`'size-exp`: `nb <= 3`, `insts <= 12`),
+;; keeping inline fixnum arithmetic/compare fast paths so `-Os` `--lib` leaf exports retain `-O2` promotion parity.
+(def xa-air-h2l-st-sz-exp-p (st) (eq (vec-ref (vec-ref st 5) 14) 'size-exp))
+
+;; True when H->L lowering is in native `-Os` mode for a compact looping function (`'size-loop`: `nb <= 14`, `insts <= 80`).
+(def xa-air-h2l-st-sz-loop-p (st) (eq (vec-ref (vec-ref st 5) 14) 'size-loop))
 
 ;; Set the H->L optimization mode (`'size`, `t`, or `nil`) for the current function.
 (def xa-air-h2l-st-set-o2 (st o2-p)
@@ -717,9 +724,11 @@
       (t (xa-air-h2l-emit-dst dst "val" "call.rt" args nil st)))))
 
 ;; True when a typed-vector read can stay a direct `call.rt` under `sz-p`: unknown `rt_b_at`, or non-`fxuse` integer
-;; typed-vec reads with unproven kind/bounds or i64 (float and `fxuse` reads stay inline to preserve zero-alloc paths).
+;; typed-vec reads with unproven kind/bounds or i64 (float, `fxuse`, and `'size-loop` known-`i64` reads stay inline
+;; to preserve zero-alloc hot loops).
 (def xa-air-h2l-tvec-ref-sz-p (ek rtn known inb attrs dst st)
   (and (xa-air-h2l-st-sz-p st)
+       (not (and known (eq ek 'i64) (xa-air-h2l-st-sz-loop-p st)))
        (or (and (not known) (equal rtn "rt_b_at"))
            (and (not (xa-air-h2l-tvec-float-p ek))
                 (null (xa-air-v-get-attr attrs "fxuse"))
@@ -1639,7 +1648,7 @@
 ;; runtime fallback (`rt_add2`/`sub2`/`mul2`). A product of two variables passes its operands swapped when only the
 ;; first has a visible tag witness (xa-air-h2l-mul-untag-b-p), so the body untags the other one.
 (def xa-air-h2l-emit-gen-arith (info a-op b-op dst a-fix b-fix a-const b-const st)
-  (if (and (xa-air-h2l-st-sz-p st) (not (and a-fix b-fix)))
+  (if (and (xa-air-h2l-st-sz-p st) (not (xa-air-h2l-st-sz-exp-p st)) (not (and a-fix b-fix)))
     (xa-air-h2l-emit-dst dst "val" "call.rt" (list (list 'imm-sym (nth 1 info)) a-op b-op) nil st)
     (let* ((ovf-op (nth 0 info)) (rt-lbl (nth 1 info)) (is-mul (nth 2 info)) (src (xa-air-h2l-st-src st))
            (ar (xa-air-h2l-fx-unbox a-op a-const st)) (wa-op (car ar))

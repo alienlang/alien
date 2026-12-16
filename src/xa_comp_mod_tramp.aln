@@ -1966,9 +1966,7 @@
          (l-lens (cat ".Lcz_ls_" c-sym))
          (l-dn (cat ".Lcz_ld_" c-sym))
          (g0 (xa-rev-prepend
-               (list (list 0 c-sym) (list 16 11 "rt_lib_init_state") (list 33 11 1)
-                     (list 16 10 "rt_lib_err_active") (list 25 11 10)
-                     (list 16 10 "rt_lib_init_errbuf") (list 25 11 10))
+               (list (list 0 c-sym) (list 16 11 "rt_lib_leaf_gate") (list 10 11 1))
                nil))
          (g1 (xa-ffi-cstr-arg-chks params 0 l-slow c-sym (cons (list 5 "ne" l-slow) g0)))
          (g1b (xa-ffi-cstr-save-args ng one-cstr 0 (cons (list 12 4 w) g1)))

@@ -408,7 +408,7 @@
                  s1b))
          (s2 (xa-be-leaf-ub-try-each s1bt r 'R3 (xa-be-leaf-ub-r3-cands (nth 0 s1bt))))
          (s2w (xa-be-leaf-ub-try-each s2 r 'R3w (xa-be-leaf-ub-r3w-cands (nth 0 s2))))
-         (s3 (if (equal (get (nth 0 s2w) "cret") "u64")
+         (s3 (if (or (equal (get (nth 0 s2w) "cret") "u64") (equal (get (nth 0 s2w) "cret") "c-ptr"))
                (xa-be-leaf-ub-try-each s2w r 'R5 (xa-be-leaf-ub-blks-by-top (nth 0 s2w) (get (nth 0 s2w) "order") "ret"))
                s2w))
          (s3u (xa-be-leaf-ub-try-each s3 r 'R5u (xa-be-leaf-ub-r5u-cands (nth 0 s3) (get (nth 0 s3) "order") nil)))
@@ -1426,7 +1426,7 @@
 
 ;; True when every C parameter type and the C return type are in the unified leaf signature gate (Section 3.1).
 (def xa-be-leaf-ub-sig-p (cps cret)
-  (and (or (equal cret "i64") (equal cret "int") (equal cret "u64") (equal cret "i32") (equal cret "u32") (equal cret "bool") (equal cret "void") (equal cret "f64"))
+  (and (or (equal cret "i64") (equal cret "int") (equal cret "u64") (equal cret "c-ptr") (equal cret "i32") (equal cret "u32") (equal cret "bool") (equal cret "void") (equal cret "f64"))
        (xa-be-leaf-ub-cps-ok-p cps)))
 (def xa-be-leaf-ub-cps-ok-p (cps)
   (cond ((null cps) t)
