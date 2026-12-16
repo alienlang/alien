@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 113 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1778,29 +1778,26 @@ func xaAirRtStandaloneJitAlts() any {
 
 // Unconditional non-JIT sandbox-mode-2 aliases: in any non-JIT binary TC[320] can never enter sandbox mode 1 or 2,
 // so sandbox-only fuel charges, cap checks, JIT-eval memo cleanup and `*_sb` slow paths are provably unreachable.
-func xaAirRtNonjitSbAlts() any {
-	return []any{
-		alCons("rt_w2s_jev_memo_end", "rt_aot_jit_unwind"),
-		alCons("rt_w1d_sb_charge", "rt_aot_jit_unwind"),
-		alCons("rt_w1n_sb_charge", "rt_aot_jit_unwind"),
-		alCons("rt_sb_charge", "rt_aot_jit_unwind"),
-		alCons("rt_w1d_sb_fuel_chk", "rt_aot_jit_unwind"),
-		alCons("rt_w1s_chk_cap", "rt_aot_jit_unwind"),
-		alCons("rt_w1d_key_cmp_charge", "rt_aot_jit_unwind"),
-		alCons("rt_w1d_hnode_eq_sb", "rt_err_type"),
-		alCons("rt_w1d_hnode_no_nan_sb", "rt_err_type"),
-		alCons("rt_w1d_string_join_sb", "rt_err_type"),
-		alCons("rt_w1d_substring_sb", "rt_err_type"),
-		alCons("rt_w1d_str_append2_sb", "rt_err_type"),
-		alCons("rt_w1d_nth_sb", "rt_err_type"),
-		alCons("rt_w1d_length_sb", "rt_err_type"),
-		alCons("rt_w1d_hash_bytes_sb", "rt_err_type"),
-		alCons("rt_w2p_sb_sym_cap", "rt_err_type"),
-		alCons("rt_w1s_fatal_sb_mem", "rt_err_type"),
-		alCons("rt_w1n_fatal_sb_mem", "rt_err_type"),
-		alCons("rt_sandbox_mem_err", "rt_err_type"),
-		alCons("rt_sandbox_fuel_err", "rt_err_type"),
+// local
+func xaAirRtParsePairs(s any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		sp := stringFind(s, " ", i)
+		end := func() any { if (sp < 0) { return n }; return sp }()
+		co := stringFind(s, ":", i)
+		return xaAirRtParsePairs(
+			s,
+			alWrap((end + 1)),
+			n,
+			alCons(alCons(alSub(s, i, co), alSub(s, alWrap((co + 1)), end)), acc),
+		)
 	}
+}
+
+func xaAirRtNonjitSbAlts() any {
+	s := "rt_w2s_jev_memo_end:rt_aot_jit_unwind rt_w1d_sb_charge:rt_aot_jit_unwind rt_w1n_sb_charge:rt_aot_jit_unwind rt_sb_charge:rt_aot_jit_unwind rt_w1d_sb_fuel_chk:rt_aot_jit_unwind rt_w1s_chk_cap:rt_aot_jit_unwind rt_w1d_key_cmp_charge:rt_aot_jit_unwind rt_w1d_hnode_eq_sb:rt_err_type rt_w1d_hnode_no_nan_sb:rt_err_type rt_w1d_string_join_sb:rt_err_type rt_w1d_substring_sb:rt_err_type rt_w1d_str_append2_sb:rt_err_type rt_w1d_nth_sb:rt_err_type rt_w1d_length_sb:rt_err_type rt_w1d_hash_bytes_sb:rt_err_type rt_w2p_sb_sym_cap:rt_err_type rt_w1s_fatal_sb_mem:rt_err_type rt_w1n_fatal_sb_mem:rt_err_type rt_sandbox_mem_err:rt_err_type rt_sandbox_fuel_err:rt_err_type "
+	return xaAirRtParsePairs(s, 0, alLen(s), nil)
 }
 
 // Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs.
@@ -1815,24 +1812,8 @@ func xaAirRtCompactNoparAlts() any {
 // Closed-world static-ELF aliases when user code has zero floats and no export can accept a float (`--args` may still
 // parse a float literal via `rt_f64_parse_str_diet`, so `rt_f64_parse_str` and `rt_f64_box` stay live).
 func xaAirRtNoFltExceptParseAlts() any {
-	return []any{
-		alCons("rt_w1d_has_nan", "rt_lib_stop_threads_nopar"),
-		alCons("rt_w1d_eq_self_kind", "rt_lib_stop_threads_nopar"),
-		alCons("rt_b_f64_to_str", "rt_lib_stop_threads_nopar"),
-		alCons("rt_f64_to_str_raw", "rt_lib_stop_threads_nopar"),
-		alCons("rt_ryu_format", "rt_lib_stop_threads_nopar"),
-		alCons("rt_b_f64_add", "rt_lib_stop_threads_nopar"),
-		alCons("rt_b_f64_sub", "rt_lib_stop_threads_nopar"),
-		alCons("rt_b_f64_mul", "rt_lib_stop_threads_nopar"),
-		alCons("rt_b_f64_div", "rt_lib_stop_threads_nopar"),
-		alCons("rt_b_f64_to_int", "rt_lib_stop_threads_nopar"),
-		alCons("rt_b_f64_i64", "rt_lib_stop_threads_nopar"),
-		alCons("rt_f64_from_i64_u", "rt_lib_stop_threads_nopar"),
-		alCons("rt_w1d_cmp_f64", "rt_lib_stop_threads_nopar"),
-		alCons("rt_w1d_has_nan_eq", "rt_lib_abi_version"),
-		alCons("rt_w1d_eq_self_fast", "rt_lib_abi_version"),
-		alCons("rt_w1d_hnode_no_nan", "rt_lib_abi_version"),
-	}
+	s := "rt_w1d_has_nan:rt_lib_stop_threads_nopar rt_w1d_eq_self_kind:rt_lib_stop_threads_nopar rt_b_f64_to_str:rt_lib_stop_threads_nopar rt_f64_to_str_raw:rt_lib_stop_threads_nopar rt_ryu_format:rt_lib_stop_threads_nopar rt_b_f64_add:rt_lib_stop_threads_nopar rt_b_f64_sub:rt_lib_stop_threads_nopar rt_b_f64_mul:rt_lib_stop_threads_nopar rt_b_f64_div:rt_lib_stop_threads_nopar rt_b_f64_to_int:rt_lib_stop_threads_nopar rt_b_f64_i64:rt_lib_stop_threads_nopar rt_f64_from_i64_u:rt_lib_stop_threads_nopar rt_w1d_cmp_f64:rt_lib_stop_threads_nopar rt_w1d_has_nan_eq:rt_lib_abi_version rt_w1d_eq_self_fast:rt_lib_abi_version rt_w1d_hnode_no_nan:rt_lib_abi_version "
+	return xaAirRtParsePairs(s, 0, alLen(s), nil)
 }
 
 // Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
@@ -1873,91 +1854,16 @@ func xaAirRtCliMinElfAlts() any {
 // Closed-world static-ELF subtype and pool-kind aliases, each family bound to its own exclusive 3-6 B target.
 // local
 func xaAirRtSubElfAlts() any {
-	return []any{
-		alCons("rt_b_f64_vec_set", "rt_lib_free_perm_slabs"),
-		alCons("rt_b_f64_vec_ref", "rt_lib_free_perm_slabs"),
-		alCons("rt_b_f64_vec_len", "rt_lib_free_perm_slabs"),
-		alCons("rt_b_f32_vec_set", "rt_lib_release_msgs"),
-		alCons("rt_b_f32_vec_ref", "rt_lib_release_msgs"),
-		alCons("rt_b_f32_vec_len", "rt_lib_release_msgs"),
-		alCons("rt_b_i64_vec_set", "rt_lib_free_orphans_raw"),
-		alCons("rt_b_i64_vec_ref", "rt_lib_free_orphans_raw"),
-		alCons("rt_b_i64_vec_len", "rt_lib_free_orphans_raw"),
-		alCons("rt_b_i32_vec_set", "rt_lib_wake_actors"),
-		alCons("rt_b_i32_vec_ref", "rt_lib_wake_actors"),
-		alCons("rt_b_i32_vec_len", "rt_lib_wake_actors"),
-		alCons("rt_b_u8_vec_set", "rt_lib_evict_handshakes"),
-		alCons("rt_b_u8_vec_ref", "rt_lib_evict_handshakes"),
-		alCons("rt_b_u8_vec_len", "rt_lib_evict_handshakes"),
-		alCons("rt_b_slice_ref", "rt_lib_reap_all"),
-		alCons("rt_b_slice_to_string", "rt_lib_reap_all"),
-		alCons("rt_b_slice_to_symbol", "rt_lib_reap_all"),
-		alCons("rt_w1d_raws_at", "rt_lib_stop_pool"),
-		alCons("rt_w1d_eq_cross_struct", "rt_lib_stop_pool"),
-		alCons("rt_b_pvec_get", "rt_lib_thr_key_set"),
-		alCons("rt_b_pvec_set", "rt_lib_thr_key_set"),
-		alCons("rt_b_pvec_len", "rt_lib_thr_key_set"),
-		alCons("rt_w1d_map_put_unchecked", "rt_lib_thr_key_clear"),
-		alCons("rt_w1d_hnode_eq", "rt_lib_thr_key_clear"),
-		alCons("rt_w1d_hash_hnode", "rt_lib_thr_key_clear"),
-		alCons("rt_w2p_pfold_chunk_entry", "rt_lib_attach_tc"),
-		alCons("rt_w2p_pmap_chunk_entry", "rt_lib_thread_detach"),
-	}
+	s := "rt_b_f64_vec_set:rt_lib_free_perm_slabs rt_b_f64_vec_ref:rt_lib_free_perm_slabs rt_b_f64_vec_len:rt_lib_free_perm_slabs rt_b_f32_vec_set:rt_lib_release_msgs rt_b_f32_vec_ref:rt_lib_release_msgs rt_b_f32_vec_len:rt_lib_release_msgs rt_b_i64_vec_set:rt_lib_free_orphans_raw rt_b_i64_vec_ref:rt_lib_free_orphans_raw rt_b_i64_vec_len:rt_lib_free_orphans_raw rt_b_i32_vec_set:rt_lib_wake_actors rt_b_i32_vec_ref:rt_lib_wake_actors rt_b_i32_vec_len:rt_lib_wake_actors rt_b_u8_vec_set:rt_lib_evict_handshakes rt_b_u8_vec_ref:rt_lib_evict_handshakes rt_b_u8_vec_len:rt_lib_evict_handshakes rt_b_slice_ref:rt_lib_reap_all rt_b_slice_to_string:rt_lib_reap_all rt_b_slice_to_symbol:rt_lib_reap_all rt_w1d_raws_at:rt_lib_stop_pool rt_w1d_eq_cross_struct:rt_lib_stop_pool rt_b_pvec_get:rt_lib_thr_key_set rt_b_pvec_set:rt_lib_thr_key_set rt_b_pvec_len:rt_lib_thr_key_set rt_w1d_map_put_unchecked:rt_lib_thr_key_clear rt_w1d_hnode_eq:rt_lib_thr_key_clear rt_w1d_hash_hnode:rt_lib_thr_key_clear rt_w2p_pfold_chunk_entry:rt_lib_attach_tc rt_w2p_pmap_chunk_entry:rt_lib_thread_detach "
+	return xaAirRtParsePairs(s, 0, alLen(s), nil)
 }
 
 // Zero-stub standalone ELF aliases resolved directly to their alternative routine addresses on x86-64 (or via
 // branch stubs on AArch64) when parallelism, compile-daemon hooks, `apply`, sandbox paths, or unused subtypes are absent.
 func xaAirRtZeroStubAlts() any {
+	s := "rt_sb_unlock_locks:rt_sb_unlock_locks_nopar rt_cli_run_comp_daemon:rt_cli_no_comp_daemon rt_apply_list:rt_apply_list_zero rt_apply_list:rt_apply_list_plain rt_fatal_str:rt_fatal_str_plain rt_intern_buf:rt_intern_t_only rt_intern_buf:rt_st_intern_buf_ptr rt_intern_buf_ptr:rt_st_intern_buf_ptr rt_b_string_to_symbol:rt_st_string_to_symbol rt_w1s_gc_sweep_syms_2gen:rt_freeze_noop rt_w1s_gc_scan_major_loop_sbin:rt_w1s_gc_scan_major_loop_sbin_diet rt_w1n_fmt_u64_long:rt_w1n_fmt_u64_long_diet rt_f64_parse_str:rt_f64_parse_str_diet rt_ryu_format:rt_w1n_ryu_diet rt_w2p_poa_drop:rt_lib_stop_threads_nopar rt_w2p_sbin_drop:rt_w1s_los_drop rt_w2p_sbin_release_all_tc:rt_w1s_los_release_all_tc rt_ext_bytes_prescan_no_host:rt_pal_futex_table_destroy rt_ext_bytes_prescan_no_host_chk:rt_lib_stop_threads_nopar rt_w1d_eq_rec_pack:rt_lib_stop_threads_nopar rt_w1d_hash_d_pack:rt_lib_stop_threads_nopar rt_w1d_key_cmp_pack:rt_lib_stop_threads_nopar rt_w1d_fmt_cold:rt_w1d_fmt_obj_str rt_w1s_helper_spawn:rt_lib_stop_threads_nopar rt_w1s_compile_run_p:rt_lib_stop_threads_nopar rt_w1s_helper_reap:rt_pal_futex_table_destroy rt_err_i64_msg:rt_err_type rt_freeze_const_globals:rt_freeze_soft_init rt_freeze_const_globals:rt_freeze_noop rt_print_profile:rt_print_profile_empty rt_cli_emit_result:rt_cli_emit_result_scalar rt_cli_emit_result:rt_cli_emit_result_nopair rt_b_parse_lisp:rt_cli_parse_zero_args rt_b_parse_lisp:rt_cli_parse_zero_args_cstr rt_cli_args_list:rt_cli_noop_id rt_b_reverse:rt_cli_noop_id rt_w1s_str_from_cstr:rt_cli_noop_id rt_cli_run_repl:rt_err_arity rt_cli_file_arg:rt_err_arity rt_cli_aln_file_arg:rt_err_arity rt_cli_aln_manifest:rt_err_arity rt_cstr_to_num:rt_err_arity rt_b_string_to_number:rt_err_arity rt_b_cons:rt_err_arity rt_b_car:rt_err_arity rt_b_cdr:rt_err_arity rt_err_arity_clo:rt_err_arity "
 	return xaAppendFast(
-		[]any{
-			alCons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
-			alCons("rt_cli_run_comp_daemon", "rt_cli_no_comp_daemon"),
-			alCons("rt_apply_list", "rt_apply_list_zero"),
-			alCons("rt_apply_list", "rt_apply_list_plain"),
-			alCons("rt_fatal_str", "rt_fatal_str_plain"),
-			alCons("rt_intern_buf", "rt_intern_t_only"),
-			alCons("rt_intern_buf", "rt_st_intern_buf_ptr"),
-			alCons("rt_intern_buf_ptr", "rt_st_intern_buf_ptr"),
-			alCons("rt_b_string_to_symbol", "rt_st_string_to_symbol"),
-			alCons("rt_w1s_gc_sweep_syms_2gen", "rt_freeze_noop"),
-			alCons("rt_w1s_gc_scan_major_loop_sbin", "rt_w1s_gc_scan_major_loop_sbin_diet"),
-			alCons("rt_w1n_fmt_u64_long", "rt_w1n_fmt_u64_long_diet"),
-			alCons("rt_f64_parse_str", "rt_f64_parse_str_diet"),
-			alCons("rt_ryu_format", "rt_w1n_ryu_diet"),
-			alCons("rt_w2p_poa_drop", "rt_lib_stop_threads_nopar"),
-			alCons("rt_w2p_sbin_drop", "rt_w1s_los_drop"),
-			alCons("rt_w2p_sbin_release_all_tc", "rt_w1s_los_release_all_tc"),
-			alCons("rt_ext_bytes_prescan_no_host", "rt_pal_futex_table_destroy"),
-			alCons("rt_ext_bytes_prescan_no_host_chk", "rt_lib_stop_threads_nopar"),
-			alCons("rt_w1d_eq_rec_pack", "rt_lib_stop_threads_nopar"),
-			alCons("rt_w1d_hash_d_pack", "rt_lib_stop_threads_nopar"),
-			alCons("rt_w1d_key_cmp_pack", "rt_lib_stop_threads_nopar"),
-			alCons("rt_w1d_fmt_cold", "rt_w1d_fmt_obj_str"),
-			alCons("rt_w1s_helper_spawn", "rt_lib_stop_threads_nopar"),
-			alCons("rt_w1s_compile_run_p", "rt_lib_stop_threads_nopar"),
-			alCons("rt_w1s_helper_reap", "rt_pal_futex_table_destroy"),
-			alCons("rt_err_i64_msg", "rt_err_type"),
-			alCons("rt_freeze_const_globals", "rt_freeze_soft_init"),
-			alCons("rt_freeze_const_globals", "rt_freeze_noop"),
-			alCons("rt_print_profile", "rt_print_profile_empty"),
-			alCons("rt_cli_emit_result", "rt_cli_emit_result_scalar"),
-			alCons("rt_cli_emit_result", "rt_cli_emit_result_nopair"),
-			alCons("rt_b_parse_lisp", "rt_cli_parse_zero_args"),
-			alCons("rt_b_parse_lisp", "rt_cli_parse_zero_args_cstr"),
-			alCons("rt_cli_args_list", "rt_cli_noop_id"),
-			alCons("rt_b_reverse", "rt_cli_noop_id"),
-			alCons("rt_w1s_str_from_cstr", "rt_cli_noop_id"),
-			alCons("rt_cli_run_repl", "rt_err_arity"),
-			alCons("rt_cli_file_arg", "rt_err_arity"),
-			alCons("rt_cli_aln_file_arg", "rt_err_arity"),
-			alCons("rt_cli_aln_manifest", "rt_err_arity"),
-			alCons("rt_cstr_to_num", "rt_err_arity"),
-			alCons("rt_b_string_to_number", "rt_err_arity"),
-			alCons("rt_b_cons", "rt_err_arity"),
-			alCons("rt_b_car", "rt_err_arity"),
-			alCons("rt_b_cdr", "rt_err_arity"),
-			alCons("rt_err_arity_clo", "rt_err_arity"),
-		},
+		xaAirRtParsePairs(s, 0, alLen(s), nil),
 		xaAppendFast(
 			xaAirRtNonjitSbAlts(),
 			xaAppendFast(

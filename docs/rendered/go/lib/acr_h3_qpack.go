@@ -2076,8 +2076,9 @@ func dynChecked(tbl QpackTable, abs int64, ric int64) *QpackEntry {
 }
 
 // Decode one dynamic-capable RFC 9204 Section 4.5 field line at off, validating indices and enforcing rem budget first.
+// Returns ((name . value) . (next-off . ref-abs)), with ref-abs = -1 when no dynamic entry is referenced.
 // local
-func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem int64) *struct{ Head struct{ Head string; Tail string }; Tail int64 } {
+func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem int64) *struct{ Head struct{ Head string; Tail string }; Tail struct{ Head int64; Tail int64 } } {
 	if (rem < 0) {
 		return nil
 	} else {
@@ -2092,14 +2093,15 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 				if ((alHead(r) < 0) || (alHead(r) >= 99)) {
 					return nil
 				} else {
-					return alCons(alCons(qpackStaticName(alHead(r)), qpackStaticVal(alHead(r))), alTail(r))
+					return alCons(alCons(qpackStaticName(alHead(r)), qpackStaticVal(alHead(r))), alCons(alTail(r), -1))
 				}
 			} else {
-				e := dynChecked(tbl, alWrap((alWrap((base - 1)) - alHead(r))), ric)
+				abs := alWrap((alWrap((base - 1)) - alHead(r)))
+				e := dynChecked(tbl, abs, ric)
 				if (e == nil) {
 					return nil
 				} else {
-					return alCons(alCons(qpackentryName(e), qpackentryValue(e)), alTail(r))
+					return alCons(alCons(qpackentryName(e), qpackentryValue(e)), alCons(alTail(r), abs))
 				}
 			}
 		} else if ((b & 240) == 16) {
@@ -2107,11 +2109,12 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 			if (r == nil) {
 				return nil
 			} else {
-				e := dynChecked(tbl, alWrap((base + alHead(r))), ric)
+				abs := alWrap((base + alHead(r)))
+				e := dynChecked(tbl, abs, ric)
 				if (e == nil) {
 					return nil
 				} else {
-					return alCons(alCons(qpackentryName(e), qpackentryValue(e)), alTail(r))
+					return alCons(alCons(qpackentryName(e), qpackentryValue(e)), alCons(alTail(r), abs))
 				}
 			}
 		} else if ((b & 192) == 64) {
@@ -2120,6 +2123,7 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 			if (r == nil) {
 				return nil
 			} else {
+				abs := func() any { if alTruthy(isSt) { return -1 }; return alWrap((alWrap((base - 1)) - alHead(r))) }()
 				nm := func() any {
 					if alTruthy(isSt) {
 						if ((alHead(r) < 0) || (alHead(r) >= 99)) {
@@ -2128,7 +2132,7 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 							return qpackStaticName(alHead(r))
 						}
 					} else {
-						e := dynChecked(tbl, alWrap((alWrap((base - 1)) - alHead(r))), ric)
+						e := dynChecked(tbl, abs, ric)
 						if (e == nil) {
 							return nil
 						} else {
@@ -2147,7 +2151,7 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 						if (v == nil) {
 							return nil
 						} else {
-							return alCons(alCons(nm, alHead(v)), alTail(v))
+							return alCons(alCons(nm, alHead(v)), alCons(alTail(v), abs))
 						}
 					}
 				}
@@ -2165,7 +2169,7 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 					if (v == nil) {
 						return nil
 					} else {
-						return alCons(alCons(alHead(nm), alHead(v)), alTail(v))
+						return alCons(alCons(alHead(nm), alHead(v)), alCons(alTail(v), -1))
 					}
 				}
 			}
@@ -2174,7 +2178,8 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 			if (r == nil) {
 				return nil
 			} else {
-				e := dynChecked(tbl, alWrap((base + alHead(r))), ric)
+				abs := alWrap((base + alHead(r)))
+				e := dynChecked(tbl, abs, ric)
 				if (e == nil) {
 					return nil
 				} else {
@@ -2186,7 +2191,7 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 						if (v == nil) {
 							return nil
 						} else {
-							return alCons(alCons(qpackentryName(e), alHead(v)), alTail(v))
+							return alCons(alCons(qpackentryName(e), alHead(v)), alCons(alTail(v), abs))
 						}
 					}
 				}
@@ -2197,11 +2202,15 @@ func decFieldDyn(tbl QpackTable, base int64, ric int64, s string, off int64, rem
 	}
 }
 
-// Decode dynamic field lines until end of section, enforcing size and line-count limits before decoding literals.
+// Decode dynamic field lines until end of section, enforcing size, line-count, and exact RFC 9204 Section 4.5.1.1 RIC.
 // local
-func decFieldsDynLoop(tbl QpackTable, base int64, ric int64, s string, off int64, size int64, n int64, acc []struct{ Head string; Tail string }) QpackDecRes {
+func decFieldsDynLoop(tbl QpackTable, base int64, ric int64, s string, off int64, size int64, n int64, maxRef int64, acc []struct{ Head string; Tail string }) QpackDecRes {
 	if (off >= alLen(s)) {
-		return makeQpackdecres(0, reverse(acc), ric, 0)
+		if (alWrap((maxRef + 1)) == ric) {
+			return makeQpackdecres(0, reverse(acc), ric, 0)
+		} else {
+			return makeQpackdecres(2, nil, 0, 512)
+		}
 	} else if (n >= maxFieldLines()) {
 		return makeQpackdecres(2, nil, 0, 512)
 	} else {
@@ -2209,11 +2218,15 @@ func decFieldsDynLoop(tbl QpackTable, base int64, ric int64, s string, off int64
 		if (r == nil) {
 			return makeQpackdecres(2, nil, 0, 512)
 		} else {
-			sz := alWrap((size + alWrap((32 + alWrap((alLen(alHead(alHead(r))) + alLen(alTail(alHead(r)))))))))
+			fld := alHead(r)
+			nxt := alHead(alTail(r))
+			ref := alTail(alTail(r))
+			m2 := func() any { if (ref > maxRef) { return ref }; return maxRef }()
+			sz := alWrap((size + alWrap((32 + alWrap((alLen(alHead(fld)) + alLen(alTail(fld))))))))
 			if (sz > maxFieldSectionSize()) {
 				return makeQpackdecres(2, nil, 0, 512)
 			} else {
-				return decFieldsDynLoop(tbl, base, ric, s, alTail(r), sz, alWrap((n + 1)), alCons(alHead(r), acc))
+				return decFieldsDynLoop(tbl, base, ric, s, nxt, sz, alWrap((n + 1)), m2, alCons(fld, acc))
 			}
 		}
 	}
@@ -2242,7 +2255,7 @@ func qpackDecodeSectionDyn(tbl QpackTable, s string) QpackDecRes {
 				if (base < 0) {
 					return makeQpackdecres(2, nil, 0, 512)
 				} else {
-					return decFieldsDynLoop(tbl, base, ric, s, alTail(db), 0, 0, nil)
+					return decFieldsDynLoop(tbl, base, ric, s, alTail(db), 0, 0, -1, nil)
 				}
 			}
 		}
