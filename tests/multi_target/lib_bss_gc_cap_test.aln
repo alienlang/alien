@@ -40,13 +40,19 @@
          (shnum (rd-u16 b 60)))
     (elf-bss-size-loop b shoff shent 0 shnum)))
 
-;; Extract `__bss` section byte size from an arm64 Mach-O MH_OBJECT file at `path` (section 2 in LC_SEGMENT_64).
+;; Scan LC_SEGMENT_64 section headers in an arm64 Mach-O MH_OBJECT for `__bss` and return its byte size, or -1.
+(def- macho-bss-size-loop ((b str) (idx i64) (nsecs i64)) -> i64
+  (if (fx>= idx nsecs)
+    -1
+    (let ((so (fx+ 104 (fx* idx 80))))
+      (if (equal (sub b so (fx+ so 5)) "__bss")
+        (rd-u64 b (fx+ so 40))
+        (macho-bss-size-loop b (fx+ idx 1) nsecs)))))
+
+;; Extract `__bss` section byte size from an arm64 Mach-O MH_OBJECT file at `path`.
 (def- macho-bss-size ((path str)) -> i64 !fs-ro
-  (let* ((b (read-file path))
-         (so (fx+ 104 (fx* 2 80))))
-    (if (equal (sub b so (fx+ so 5)) "__bss")
-      (rd-u64 b (fx+ so 40))
-      -1)))
+  (let ((b (read-file path)))
+    (macho-bss-size-loop b 0 (rd-u32 b 96))))
 
 ;; Extract `.bss` section byte size from a PE/COFF `.obj` file at `path`.
 (def- coff-bss-size-loop ((b str) (idx i64) (nsecs i64)) -> i64

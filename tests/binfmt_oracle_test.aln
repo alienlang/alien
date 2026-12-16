@@ -492,8 +492,9 @@
                  (f0 (->> fails
                        (chk (equal (macho/macho-cputype-name (macho/machoheader-cputype (macho/machofile-header mf))) "arm64")
                          (cat label ": expected arm64 cputype"))
-                       (chk (fx= (len secs) 3) (cat label ": expected 3 Mach-O sections"))
+                       (chk (fx= (len secs) 4) (cat label ": expected 4 Mach-O sections"))
                        (chk (r/some-p (macho/macho-section-by-name mf "__TEXT" "__text")) (cat label ": missing __text"))
+                       (chk (r/some-p (macho/macho-section-by-name mf "__TEXT" "__const")) (cat label ": missing __const"))
                        (chk (r/some-p (macho/macho-section-by-name mf "__DATA" "__data")) (cat label ": missing __data"))
                        (chk (r/some-p (macho/macho-section-by-name mf "__DATA" "__bss")) (cat label ": missing __bss"))
                        (chk (r/some-p (macho/machofile-build-version mf)) (cat label ": missing LC_BUILD_VERSION"))
