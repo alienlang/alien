@@ -61,9 +61,9 @@
 (def- s12 ((x (r/Result gd/GeoInverse str))) -> f64
   (match x ((r/Ok g) (gd/geoinverse-s12 g)) ((r/Err _) -1.0)))
 
-;; |a - b| <= tol.
+;; True when a and b are finite and |a - b| <= tol (rejects NaN and infinities).
 (def- near? ((a f64) (b f64) (tol f64)) -> bool
-  (and (not (f64> (f64- a b) tol)) (not (f64> (f64- b a) tol))))
+  (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0) (not (f64> (f64- a b) tol)) (not (f64> (f64- b a) tol))))
 
 ;; C2 regression: 1e30 mod 360 = 16, 1e20 mod 360 = 280 (-80), 2 * (1e308 mod 360) = 592 (-128 after wrapping).
 (def- check-c2 () -> str
@@ -671,6 +671,108 @@
     (all-of (list (want (r/ok-p (gx/geojson-parse-opts pt lim-max)) "large GeoLimits wrapped value-budget negative")
                   (want (err? (gx/geojson-parse-opts pt lim-neg)) "negative max-coords must still reject")))))
 
+;; Regression helper: extreme-range overflow, negative-only scaling, subnormal moments, and hole-scaling pins.
+(def- check-centroid-extremes () -> str
+  (let* ((dmax 1.7976931348623157e308)
+         (c-308 (gg/polygon-centroid (vec (fv (list -1.0e308 -1.0e308 1.0e308 -1.0e308 1.0e308 1.0e308 -1.0e308 1.0e308)))))
+         (c-max (gg/polygon-centroid (vec (fv (list (f64- 0.0 dmax) (f64- 0.0 dmax) dmax (f64- 0.0 dmax) dmax dmax (f64- 0.0 dmax) dmax)))))
+         (c-tmx (gg/polygon-centroid (vec (fv (list -1.5e308 -1.5e308 1.5e308 -1.5e308 1.5e308 1.5e308)))))
+         (c-tmy (gg/polygon-centroid (vec (fv (list -1.5e308 -1.5e308 1.5e308 1.5e308 -1.5e308 1.5e308)))))
+         (c-neg (gg/polygon-centroid (vec (fv (list -1.0e-110 -1.0e-110 0.0 -1.0e-110 0.0 0.0 -1.0e-110 0.0)))))
+         (c-suby (gg/polygon-centroid (vec (fv (list 0.0 0.0 1.123456789e150 0.0 1.123456789e150 1.123456789e-235 0.0 1.123456789e-235)))))
+         (c-subx (gg/polygon-centroid (vec (fv (list 0.0 0.0 1.123456789e-235 0.0 1.123456789e-235 1.123456789e150 0.0 1.123456789e150)))))
+         (h-sh (fv (list 0.0 0.0 1.0e-110 0.0 1.0e-110 1.0e-110 0.0 1.0e-110)))
+         (h-in (fv (list 0.0 0.0 5.0e-111 0.0 5.0e-111 5.0e-111 0.0 5.0e-111)))
+         (c-hl (gg/polygon-centroid (vec h-sh h-in)))
+         (cl-uf2 (gg/line-centroid (fv (list 0.0 0.0 0.0 0.0 1.0e-250 0.0 1.0e-250 1.0e-139))))
+         (cl-ufx (gg/line-centroid (fv (list 1.123456789e-240 0.0 1.123456789e-240 1.0e-80))))
+         (cl-ufy (gg/line-centroid (fv (list 0.0 1.123456789e-240 1.0e-80 1.123456789e-240))))
+         (c-mixy (gg/polygon-centroid (vec (fv (list 0.0 0.0 1.0e100 0.0 1.0e100 2.5123456789e-160 1.0e-240 2.5123456789e-160 0.0 1.0)))))
+         (c-mixx (gg/polygon-centroid (vec (fv (list 0.0 0.0 0.0 1.0e100 2.5123456789e-160 1.0e100 2.5123456789e-160 1.0e-240 1.0 0.0)))))
+         (c-mixs (gg/polygon-centroid (vec (fv (list 0.0 0.0 1.0e-73 0.0 1.0e-73 1.23456789e-73 0.0 1.23456789e-73 0.0 1.0e88 0.0 1.23456789e-73))))))
+    (all-of
+      (list (want (and (fx= (len c-308) 2) (near? (f64-vec-ref c-308 0) 0.0 1.0e295) (near? (f64-vec-ref c-308 1) 0.0 1.0e295))
+                  "[-1e308, 1e308]^2 polygon centroid")
+            (want (and (fx= (len c-max) 2) (near? (f64-vec-ref c-max 0) 0.0 1.0e294) (near? (f64-vec-ref c-max 1) 0.0 1.0e294))
+                  "[-DBL_MAX, DBL_MAX]^2 polygon centroid overflow")
+            (want (and (fx= (len c-tmx) 2) (near? (f64-vec-ref c-tmx 0) 5.0e307 1.0e295) (near? (f64-vec-ref c-tmx 1) -5.0e307 1.0e295))
+                  "[-1.5e308, 1.5e308] x-overflow triangle centroid")
+            (want (and (fx= (len c-tmy) 2) (near? (f64-vec-ref c-tmy 0) -5.0e307 1.0e295) (near? (f64-vec-ref c-tmy 1) 5.0e307 1.0e295))
+                  "[-1.5e308, 1.5e308] y-overflow triangle centroid")
+            (want (and (fx= (len c-neg) 2) (near? (f64-vec-ref c-neg 0) -5.0e-111 1.0e-124) (near? (f64-vec-ref c-neg 1) -5.0e-111 1.0e-124))
+                  "negative-only 1e-110 polygon centroid")
+            (want (and (fx= (len c-suby) 2) (near? (f64-vec-ref c-suby 1) 5.617283945e-236 1.0e-248))
+                  "subnormal sy moment precision loss")
+            (want (and (fx= (len c-subx) 2) (near? (f64-vec-ref c-subx 0) 5.617283945e-236 1.0e-248))
+                  "subnormal sx moment precision loss")
+            (want (and (fx= (len c-hl) 2) (near? (f64-vec-ref c-hl 0) 5.833333333333333e-111 1.0e-124)
+                       (near? (f64-vec-ref c-hl 1) 5.833333333333333e-111 1.0e-124))
+                  "1e-110 polygon with hole centroid")
+            (want (and (fx= (len cl-uf2) 2) (near? (f64-vec-ref cl-uf2 0) 1.0e-250 1.0e-263))
+                  "line-centroid second-half underflow pin")
+            (want (and (fx= (len cl-ufx) 2) (near? (f64-vec-ref cl-ufx 0) 1.123456789e-240 1.0e-252))
+                  "line-centroid subnormal sx moment precision loss")
+            (want (and (fx= (len cl-ufy) 2) (near? (f64-vec-ref cl-ufy 1) 1.123456789e-240 1.0e-252))
+                  "line-centroid subnormal sy moment precision loss")
+            (want (and (fx= (len c-mixy) 2) (near? (f64-vec-ref c-mixy 0) 5.0e99 1.0e85)
+                       (near? (f64-vec-ref c-mixy 1) 1.25617283945e-160 1.0e-174))
+                  "mixed-scale sy~1.9e-219 fast-path precision")
+            (want (and (fx= (len c-mixx) 2) (near? (f64-vec-ref c-mixx 0) 1.25617283945e-160 1.0e-174)
+                       (near? (f64-vec-ref c-mixx 1) 5.0e99 1.0e85))
+                  "mixed-scale sx~1.9e-219 fast-path precision")
+            (want (and (fx= (len c-mixs) 2) (near? (f64-vec-ref c-mixs 0) 5.0e-74 1.0e-88)
+                       (near? (f64-vec-ref c-mixs 1) 6.17283945e-74 1.0e-88))
+                  "mixed-scale sx~3.7e-219 small-y fast-path precision")))))
+
+;; Regression: polygon-centroid and line-centroid must not underflow in the 1e-110..1e-160 zone or extreme aspect ratios,
+;; and WKT multi members inside GEOMETRYCOLLECTION must not reset the cumulative max-rings budget.
+(def- check-centroid-and-wkt-rings () -> str
+  (let* ((sq-110 (fv (list 0.0 0.0 1.0e-110 0.0 1.0e-110 1.0e-110 0.0 1.0e-110)))
+         (c-110 (gg/polygon-centroid (vec sq-110)))
+         (sq-150 (fv (list 0.0 0.0 1.0e-150 0.0 1.0e-150 1.0e-150 0.0 1.0e-150)))
+         (c-150 (gg/polygon-centroid (vec sq-150)))
+         (sliv-xy (fv (list 0.0 0.0 1.0e250 0.0 1.0e250 1.0e-305 0.0 1.0e-305)))
+         (c-sxy (gg/polygon-centroid (vec sliv-xy)))
+         (sliv-yx (fv (list 0.0 0.0 1.0e-305 0.0 1.0e-305 1.0e250 0.0 1.0e250)))
+         (c-syx (gg/polygon-centroid (vec sliv-yx)))
+         (vert (fv (list 0.0 0.0 0.0 2.0 0.0 4.0)))
+         (c-vert (gg/polygon-centroid (vec vert)))
+         (inf-x (fv (list 0.0 0.0 (f64/ 1.0 0.0) 0.0 1.0 1.0)))
+         (c-infx (gg/polygon-centroid (vec inf-x)))
+         (inf-y (fv (list 0.0 0.0 1.0 0.0 1.0 (f64/ 1.0 0.0))))
+         (c-infy (gg/polygon-centroid (vec inf-y)))
+         (ln-uf (fv (list 1.0e-250 0.0 1.0e-250 1.0e-139)))
+         (cl-uf (gg/line-centroid ln-uf))
+         (lim1 (gio/geolimits-with-max-rings (gio/geo-default-limits) 1))
+         (w-ok "GEOMETRYCOLLECTION (POLYGON ((0 0, 1 0, 1 1, 0 0)), MULTIPOINT ((0 0)))")
+         (w-mp1 "GEOMETRYCOLLECTION (POLYGON ((0 0, 1 0, 1 1, 0 0)), MULTIPOINT ((0 0)), POLYGON ((0 0, 1 0, 1 1, 0 0)))")
+         (w-mp2 "GEOMETRYCOLLECTION (POLYGON ((0 0, 1 0, 1 1, 0 0)), MULTIPOINT (0 0), POLYGON ((0 0, 1 0, 1 1, 0 0)))")
+         (w-mp3 "GEOMETRYCOLLECTION (POLYGON ((0 0, 1 0, 1 1, 0 0)), MULTIPOINT (EMPTY), POLYGON ((0 0, 1 0, 1 1, 0 0)))")
+         (w-ml "GEOMETRYCOLLECTION (POLYGON ((0 0, 1 0, 1 1, 0 0)), MULTILINESTRING ((0 0, 1 1)), POLYGON ((0 0, 1 0, 1 1, 0 0)))")
+         (w-mpe "GEOMETRYCOLLECTION (POLYGON ((0 0, 1 0, 1 1, 0 0)), MULTIPOLYGON (EMPTY), POLYGON ((0 0, 1 0, 1 1, 0 0)))"))
+    (all-of
+      (list (check-centroid-extremes)
+            (want (and (fx= (len c-110) 2) (near? (f64-vec-ref c-110 0) 5.0e-111 1.0e-124) (near? (f64-vec-ref c-110 1) 5.0e-111 1.0e-124))
+                  "1e-110 polygon centroid underflow")
+            (want (and (fx= (len c-150) 2) (near? (f64-vec-ref c-150 0) 5.0e-151 1.0e-164) (near? (f64-vec-ref c-150 1) 5.0e-151 1.0e-164))
+                  "1e-150 polygon centroid underflow")
+            (want (and (fx= (len c-sxy) 2) (near? (f64-vec-ref c-sxy 0) 5.0e249 1.0e236) (near? (f64-vec-ref c-sxy 1) 5.0e-306 1.0e-318))
+                  "anisotropic 1e250x1e-305 polygon centroid")
+            (want (and (fx= (len c-syx) 2) (near? (f64-vec-ref c-syx 0) 5.0e-306 1.0e-318) (near? (f64-vec-ref c-syx 1) 5.0e249 1.0e236))
+                  "anisotropic 1e-305x1e250 polygon centroid")
+            (want (and (fx= (len c-vert) 2) (f64= (f64-vec-ref c-vert 0) 0.0) (near? (f64-vec-ref c-vert 1) 2.0 1.0e-12))
+                  "degenerate zero-x polygon centroid fallback")
+            (want (fx= (len c-infx) 2) "infinite-x polygon centroid must terminate")
+            (want (fx= (len c-infy) 2) "infinite-y polygon centroid must terminate")
+            (want (and (fx= (len cl-uf) 2) (near? (f64-vec-ref cl-uf 0) 1.0e-250 1.0e-263) (near? (f64-vec-ref cl-uf 1) 5.0e-140 1.0e-153))
+                  "line-centroid fast-path moment underflow")
+            (want (r/ok-p (gx/wkt-parse-opts w-ok lim1)) "single polygon plus multipoint under max-rings=1")
+            (want (err? (gx/wkt-parse-opts w-mp1 lim1)) "WKT MULTIPOINT ((x y)) bypassed max-rings")
+            (want (err? (gx/wkt-parse-opts w-mp2 lim1)) "WKT MULTIPOINT (x y) bypassed max-rings")
+            (want (err? (gx/wkt-parse-opts w-mp3 lim1)) "WKT MULTIPOINT (EMPTY) bypassed max-rings")
+            (want (err? (gx/wkt-parse-opts w-ml lim1)) "WKT MULTILINESTRING bypassed max-rings")
+            (want (err? (gx/wkt-parse-opts w-mpe lim1)) "WKT MULTIPOLYGON (EMPTY) bypassed max-rings")))))
+
 ;; Runs one named check under xa-try ("" on success).
 (def- run-check ((name str)) -> str (!io !fs-ro !try)
   (let ((res (xa-try (lambda () (cond ((equal name "c1") (check-c1)) ((equal name "c2") (check-c2)) ((equal name "c3") (check-c3))
@@ -688,6 +790,7 @@
                                       ((equal name "rtree-degenerate-ysort") (check-rtree-degenerate-ysort))
                                       ((equal name "rtree-outlier-cluster") (check-rtree-outlier-cluster))
                                       ((equal name "geojson-budget-wrap") (check-geojson-budget-wrap))
+                                      ((equal name "centroid-and-wkt-rings") (check-centroid-and-wkt-rings))
                                       (t "unknown check"))))))
     (if (eq (at res 0) 'ok) (at res 1) (cat "raised: " (str (at res 1))))))
 
@@ -695,7 +798,7 @@
 (def- names () -> (list str)
   (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "h6" "m1" "m2" "m3" "l2" "l3" "rtree-hard" "rtree-str-stack" "wasm-stack"
         "extreme-scale" "codec-depth-stack" "cross-and-centroid" "rtree-delaunay-opt" "rtree-degenerate-ysort"
-        "rtree-outlier-cluster" "geojson-budget-wrap"))
+        "rtree-outlier-cluster" "geojson-budget-wrap" "centroid-and-wkt-rings"))
 
 ;; Runs the checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !fs-ro !try)
