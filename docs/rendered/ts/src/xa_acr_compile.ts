@@ -1935,6 +1935,8 @@ function xaAcrLibGateRoutines(): unknown {
       [sym("$x48"), [sym("sym-addr"), "acr_lib_map_tab"], 0n, 0n],
       [sym("$x48"), [sym("sym-addr"), "acr_workers_ptr"], 0n, 0n],
       [sym("$x48"), [sym("sym-addr"), "acr_nworkers"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_allowed_cpus"], 0n, 0n],
+      [sym("$x48"), [sym("sym-addr"), "acr_w_asleep"], 0n, 0n],
       [sym("$x48"), [sym("sym-addr"), "acr_tbl_ptr"], 0n, 0n],
       [sym("$x48"), [sym("sym-addr"), "acr_desc_ptr"], 0n, 0n],
       [sym("$x48"), [sym("sym-addr"), "acr_desc_end"], 0n, 0n],

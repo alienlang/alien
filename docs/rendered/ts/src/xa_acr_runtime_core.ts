@@ -4905,7 +4905,13 @@ function xaAcrRtCoreIoWake(): unknown {
             sym("let-mv"),
             [[sym("_old"), sym("i64")], [sym("claimed"), sym("b1")]],
             [sym("cas"), sym("i64"), sym("wp"), 176n, 1n, 0n],
-            [sym("$x11"), sym("claimed"), [sym("xadd"), sym("i64"), sym("wp"), 32n, 1n], [sym("ret"), 1n]]
+            [
+              sym("$x11"),
+              sym("claimed"),
+              [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_w_asleep"]], 0n, -1n],
+              [sym("xadd"), sym("i64"), sym("wp"), 32n, 1n],
+              [sym("ret"), 1n]
+            ]
           ]
         ],
         [
@@ -4920,7 +4926,13 @@ function xaAcrRtCoreIoWake(): unknown {
                 sym("let-mv"),
                 [[sym("_old2"), sym("i64")], [sym("claimed2"), sym("b1")]],
                 [sym("cas"), sym("i64"), sym("wp"), 176n, 2n, 0n],
-                [sym("$x11"), sym("claimed2"), [sym("xadd"), sym("i64"), sym("wp"), 32n, 1n], [sym("ret"), 2n]]
+                [
+                  sym("$x11"),
+                  sym("claimed2"),
+                  [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_w_asleep"]], 0n, -1n],
+                  [sym("xadd"), sym("i64"), sym("wp"), 32n, 1n],
+                  [sym("ret"), 2n]
+                ]
               ]
             ]
           ]
@@ -6281,7 +6293,7 @@ function xaAcrRtCoreOldPool(): unknown {
                 sym("mslot"),
                 [sym("call"), "rt_acr_mag_slot", [sym("+"), 127792n, [sym("shl"), sym("b"), 4n]]],
                 sym("wcap"),
-                [sym("if"), [sym(">"), sym("b"), 3n], 1n, [sym("shr"), 8n, sym("b")]]
+                [sym("if"), [sym("=="), sym("b"), 0n], 2n, 1n]
               ],
               [
                 sym("$x12"),

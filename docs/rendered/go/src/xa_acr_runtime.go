@@ -82,6 +82,8 @@ func xaAcrRtDataConfigIr(acc any) any {
 		quadData(0),
 		label("acr_nworkers"),
 		quadData(0),
+		label("acr_allowed_cpus"),
+		quadData(0),
 		label("acr_slice_budget"),
 		quadData(2000),
 		label("acr_stack_bytes"),
@@ -340,6 +342,15 @@ func xaAcrRtDataSharedIr(acc any) any {
 		quadData(0),
 		quadData(0),
 		quadData(0),
+		label("acr_w_asleep"),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
 		label("acr_slab_cold_pages"),
 		quadData(0),
 		label("acr_slab_warm_count"),
@@ -590,6 +601,8 @@ func xaAcrRtDataLabels() any {
 			"acr_inited",
 			"acr_sched_lock",
 			"acr_nworkers",
+			"acr_allowed_cpus",
+			"acr_w_asleep",
 			"acr_slice_budget",
 			"acr_stack_bytes",
 			"acr_max_frame",
@@ -1244,7 +1257,11 @@ func xaAcrRtNurseryRoutines() any {
 			},
 			[]any{
 				alSym("if"),
-				[]any{alSym("u<"), []any{alSym("shl"), alSym("surv"), 4}, alSym("size")},
+				[]any{
+					alSym("u<"),
+					[]any{alSym("+"), []any{alSym("shl"), alSym("surv"), 2}, []any{alSym("shl"), alSym("surv"), 1}},
+					alSym("size"),
+				},
 				[]any{alSym("ret"), 65536},
 			},
 			[]any{
@@ -1817,12 +1834,12 @@ func xaAcrRtOldPoolMaint() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("<"), alSym("nw"), 4},
-					33554432,
+					1048576,
 					[]any{
 						alSym("if"),
-						[]any{alSym(">"), alSym("nw"), 64},
-						536870912,
-						[]any{alSym("shl"), alSym("nw"), 23},
+						[]any{alSym(">"), alSym("nw"), 128},
+						33554432,
+						[]any{alSym("shl"), alSym("nw"), 18},
 					},
 				},
 			},
@@ -3384,13 +3401,72 @@ func xaAcrRtAbiMailboxEmpty() any {
 				alSym("progn"),
 				[]any{alSym("call-void"), "rt_acr_sim_release"},
 				[]any{
-					alSym("let"),
-					[]any{[]any{alSym("sp"), alSym("i64"), 0}},
+					alSym("let*"),
+					[]any{
+						[]any{alSym("sp"), alSym("i64"), 0},
+						[]any{
+							alSym("acpu"),
+							alSym("i64"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_allowed_cpus"}},
+								0,
+							},
+						},
+						[]any{
+							alSym("nw_m"),
+							alSym("i64"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nworkers"}},
+								0,
+							},
+						},
+						[]any{
+							alSym("awk"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym(">"), alSym("acpu"), 0},
+									[]any{alSym(">="), alSym("nw_m"), alSym("acpu")},
+								},
+								[]any{
+									alSym("-"),
+									alSym("nw_m"),
+									[]any{
+										alSym("load-acq"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_w_asleep"}},
+										0,
+									},
+								},
+								0,
+							},
+						},
+						[]any{
+							alSym("spin_lim"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("or"),
+									[]any{alSym("<="), alSym("acpu"), 0},
+									[]any{alSym("<"), alSym("nw_m"), alSym("acpu")},
+								},
+								4096,
+								[]any{alSym("if"), []any{alSym(">="), alSym("awk"), alSym("acpu")}, 0, 128},
+							},
+						},
+					},
 					[]any{
 						alSym("while"),
 						[]any{
 							alSym("and"),
-							[]any{alSym("<"), alSym("sp"), 4096},
+							[]any{alSym("<"), alSym("sp"), alSym("spin_lim")},
 							[]any{
 								alSym("=="),
 								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 168},
@@ -3422,7 +3498,7 @@ func xaAcrRtAbiMailboxEmpty() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym(">="), alSym("sp"), 4096},
+						[]any{alSym(">="), alSym("sp"), alSym("spin_lim")},
 						[]any{
 							alSym("progn"),
 							[]any{
@@ -5173,7 +5249,12 @@ func xaAcrRtAbiSend() any {
 							[]any{
 								alSym("set!"),
 								alSym("dres"),
-								[]any{alSym("call"), "rt_acr_deliver_msg", alSym("act"), alSym("enc"), alSym("imm")},
+								[]any{
+									alSym("if"),
+									[]any{alSym("and"), []any{alSym("=="), alSym("imm"), 1}, []any{alSym("!="), alSym("cur_w"), 0}},
+									[]any{alSym("call"), "rt_acr_deliver_imm_fast", alSym("act"), alSym("enc"), alSym("cur_w")},
+									[]any{alSym("call"), "rt_acr_deliver_msg", alSym("act"), alSym("enc"), alSym("imm")},
+								},
 							},
 						},
 						[]any{

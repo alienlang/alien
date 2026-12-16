@@ -1431,13 +1431,20 @@
     (let ((r1 (if (eq (get req ':keep-alive) ka) req (put req ':keep-alive ka))))
       (put (put (put r1 ':tls-owner owner) ':tls-gate gate) ':tls-epoch epoch)))
 
-  ;; Serves sequential keep-alive requests over one TLS 1.3 connection, closing each request's epoch at the
-  ;; connection's TLS gate (spawned with the first request) before writing: its own state only on 'free, the
-  ;; gate's final state on 'done, nothing otherwise. Returns the TLSConnection for close_notify, or nil.
+  ;; Close the current request's gate epoch when a handler streamed or failed a plain TLS write (e.g. spent c1).
+  (def- https-close-gate ((me (pid TlsGateAns)) (gate (pid TlsGateCmd)) (epoch i64)
+                          (cfg HttpCfg) (c1 tls/TLSConnection)) -> GateRes (!io !actors)
+    (let ((tmo (get cfg ':write-timeout-ms))
+          (nonce (sys-time-ns)))
+      (tls-gate-request gate (TlsGateClose me epoch nonce) epoch nonce
+        (if (fx> tmo 0) tmo 15000) (tls-conn-fd c1))))
+
+  ;; Serves sequential keep-alive requests over one TLS 1.3 connection. Streamed replies close their gate epoch to
+  ;; recover the final TLSConnection; plain replies write directly on c1 (whose single-owner runtime epoch fails closed
+  ;; if a stream claimed it, settling the gate on failure). Returns the TLSConnection for close_notify, or nil.
   (def- (https-conn-serve-loop v !e) ((conn tls/TLSConnection) (buf str)
                                       (handler (fn (HttpReq) (map sym v) !e))
-                                      (cfg HttpCfg) (rem-reqs i64) (gate0 (? (pid TlsGateCmd))) (epoch i64))
-                                     -> (? tls/TLSConnection) (!io !actors !e)
+                                      (cfg HttpCfg) (rem-reqs i64) (gate0 (? (pid TlsGateCmd))) (epoch i64)) -> (? tls/TLSConnection) (!io !actors !e)
     (if (fx<= rem-reqs 0)
       conn
       (let* ((rr (tls-read-http-request conn buf cfg))
@@ -1455,46 +1462,54 @@
               (t c1)))
           (match req0
             ((record (:keep-alive req-ka) (:method method) &open)
-             (let* (((me (pid TlsGateAns)) (self))
-                    (gate (if-some (g gate0) g (tls-gate-spawn me)))
-                    (next-buf (at rr 3))
-                    (ka (and req-ka (fx> rem-reqs 1)))
-                    (req (https-bind-req req0 ka me gate epoch))
-                    (head-p (equal method "HEAD"))
-                    (resp (handler req))
-                    (tmo (get cfg ':write-timeout-ms))
-                    (nonce (sys-time-ns))
-                    ;; Asked of the gate after every handler outcome, never of this actor's own mailbox.
-                    (closed (tls-gate-request gate (TlsGateClose me epoch nonce) epoch nonce
-                              (if (fx> tmo 0) tmo 15000) (tls-conn-fd c1)))
-                    (outcome (at closed 0)))
-               (cond
-                 ((eq outcome 'done)
-                  (when-some (cf (at closed 1))
-                    (if (and ka (at closed 2) (mapp resp)
-                             (has resp ':streamed) (not (null (get resp ':streamed)))
-                             (has resp ':keep-alive) (not (null (get resp ':keep-alive))))
-                      (https-conn-serve-loop cf next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1))
-                      ;; A finished stream already answered the request: close, ignoring any further response.
-                      cf)))
-                 ;; The stream is still open or failed, or the gate did not answer: c1 may be stale, so write nothing.
-                 ((not (eq outcome 'free)) nil)
-                 ((not (mapp resp))
-                  (tls-write-http-response c1 (acr-http-text 500 "Invalid Handler Response") nil nil))
-                 ;; A streamed marker without a granted stream wrote no response: close rather than desync.
-                 ((and (has resp ':streamed) (not (null (get resp ':streamed)))) nil)
-                 (t
-                  (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
-                         (status (if (and (fixnump s0) (fx>= s0 100) (fx<= s0 999)) s0 200))
-                         (h0 (if (has resp ':headers) (get resp ':headers) nil))
-                         (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
-                         (b0 (if (has resp ':body) (get resp ':body) ""))
-                         (body (if (stringp b0) b0 ""))
-                         (ka2 (and ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs)))))
-                    (when-some (c2 (tls-write-http-response-parts c1 status hdrs body ka2 head-p))
+              (let* (((me (pid TlsGateAns)) (self))
+                     (gate (if-some (g gate0) g (tls-gate-spawn me)))
+                     (next-buf (at rr 3))
+                     (ka (and req-ka (fx> rem-reqs 1)))
+                     (req (https-bind-req req0 ka me gate epoch))
+                     (head-p (equal method "HEAD"))
+                     (resp (handler req))
+                     (streamed (and (mapp resp) (has resp ':streamed) (not (null (get resp ':streamed))))))
+                (if streamed
+                  ;; Streamed response marker: ask gate for final TLSConnection and advance its epoch.
+                  (let ((closed (https-close-gate me gate epoch cfg c1)))
+                    (if (eq (at closed 0) 'done)
+                      (when-some (cf (at closed 1))
+                        (if (and ka (at closed 2) (has resp ':keep-alive) (not (null (get resp ':keep-alive))))
+                          (https-conn-serve-loop cf next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1))
+                          cf))
+                      nil))
+                  ;; Plain or invalid response: c1's single-owner runtime epoch fails closed if handler claimed a stream.
+                  (let* ((valid (mapp resp))
+                         (s0 (if (and valid (has resp ':status)) (get resp ':status) 200))
+                         (status
+                           (cond
+                             ((not valid) 500)
+                             ((and (fixnump s0) (fx>= s0 100) (fx<= s0 999))
+                              s0)
+                             (t 200)))
+                         (h0 (if (and valid (has resp ':headers)) (get resp ':headers) nil))
+                         (hdrs
+                           (cond
+                             ((not valid)
+                              (map "content-type" "text/plain; charset=utf-8"))
+                             ((mapp h0) (coerce-resp-hdrs h0))
+                             (t (map))))
+                         (b0 (if (and valid (has resp ':body)) (get resp ':body) ""))
+                         (body
+                           (cond
+                             ((not valid) "Invalid Handler Response")
+                             ((stringp b0) b0)
+                             (t "")))
+                         (ka2 (and valid ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs))))
+                         (c2 (tls-write-http-response-parts c1 status hdrs body ka2 (and valid head-p))))
+                    (if-some (cf c2)
                       (if ka2
-                        (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1))
-                        c2))))))))))))
+                        (https-conn-serve-loop cf next-buf handler cfg (fx- rem-reqs 1) gate epoch)
+                        cf)
+                      ;; Plain write failed (spent by a stream or transport error): settle gate; close with cf only if 'done.
+                      (let ((closed (https-close-gate me gate epoch cfg c1)))
+                        (if (eq (at closed 0) 'done) (at closed 1) nil))))))))))))
 
   ;; Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
   ;; already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
