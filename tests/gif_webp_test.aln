@@ -2496,15 +2496,37 @@
                  (fx= (u8-vec-ref b (fx+ (fxshl 83 2) 1)) 9)
                  (fx= (u8-vec-u32-at b (fxshl 4095 2)) (u8-vec-u32-at b (fxshl 4031 2)))))))))))
 
+;; Verifies R5 flt=17 Lr5w_tile_sel initializes tile_start_ptr before the i>=n exit so x/y stay exact (no uninit stack read).
+(def- m2h-check-r5-empty-tile-xy () -> bool
+  (let* ((hw (wp/vp8l-r5-hw-ok?))
+         ((vt0 !u8-vec) (u8-vec-make 20616 0))
+         ((vt1 u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 vt0 120 1) 124 136))
+         ;; Case 1: i=n=0, w=1, x=0, y=0 (exact vp8l-r5-hw-ok? shape).
+         ((a0 !u8-vec) (u8-vec-set-u32 (u8-vec-make 80 0) 48 1))
+         ((af !u8-vec) (u8-vec-png-unfilter-row 17 0 a0 0 "0123456789abcdef" 16 vt1 136 0))
+         ;; Case 2: i=n=10, w=4, x=2, y=2 (consistent with i = y*w + x on both x86-64 and AArch64).
+         ((b0 !u8-vec) (u8-vec-make 120 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b0 48 10) 56 2) 64 2))
+         ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b1 72 10) 88 4))
+         ((bf !u8-vec) (u8-vec-png-unfilter-row 17 0 b2 40 "0123456789abcdef" 16 vt1 136 0))
+         (want-st (if hw 1 0)))
+    (and (fx= (u8-vec-u32-at af 16) 0) (fx= (u8-vec-u32-at af 20) 0)
+         (fx= (u8-vec-u32-at af 24) 0) (fx= (u8-vec-u32-at af 28) 0)
+         (fx= (u8-vec-u32-at af 72) want-st) (fx= (u8-vec-u32-at af 76) 0)
+         (fx= (u8-vec-u32-at bf 56) 2) (fx= (u8-vec-u32-at bf 60) 0)
+         (fx= (u8-vec-u32-at bf 64) 2) (fx= (u8-vec-u32-at bf 68) 0)
+         (fx= (u8-vec-u32-at bf 112) want-st) (fx= (u8-vec-u32-at bf 116) 0))))
+
 ;; Verifies Wave M2H animated blend parity (narrow/wide/partial), partial 64x64 palette/subtract-green unpack,
-;; partial key dispose=1 hand-over + clear, and non-overlapping cb==0 copy-match-u8!.
+;; partial key dispose=1 hand-over + clear, non-overlapping cb==0 copy-match-u8!, and R5 flt=17 i==n x/y preservation.
 (def- vp8l-m2h-anim-and-fast-regressions () -> bool
   (and (m2h-check-anim-blend 132 35 0 0 132 35)
        (m2h-check-anim-blend 140 80 4 4 128 64)
        (m2h-check-anim-blend 260 20 0 0 260 20)
        (m2h-check-partial-pal-and-sg)
        (m2h-check-partial-key-dispose1)
-       (m2h-check-sec-copy-match-cb0)))
+       (m2h-check-sec-copy-match-cb0)
+       (m2h-check-r5-empty-tile-xy)))
 
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
 (def main () -> str
