@@ -149,7 +149,7 @@
                                 (tbl/vp8-cat5-probs) (tbl/vp8-cat6-probs))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Packed single-owner strip buffer layout (418 * mb_w + 848 bytes):
+  ;; Packed single-owner strip buffer layout (418 * mb_w + 904 bytes):
   ;;   0 .. 256*mb_w              src-y (16 rows x 16*mb_w)
   ;;   256*mb_w .. 320*mb_w       src-u (8 rows x 8*mb_w)
   ;;   320*mb_w .. 384*mb_w       src-v (8 rows x 8*mb_w)
@@ -162,6 +162,7 @@
   ;;   418*mb_w + 688..831        rec-v (9 x 16, off = +17)
   ;;   418*mb_w + 832             best-ym
   ;;   418*mb_w + 833             best-uvm
+  ;;   418*mb_w + 836..899        idct-tmp (64 B IDCT scratch; +900..903 pad)
   ;; ---------------------------------------------------------------------------
 
   ;; Loads 3 RGB bytes from b[p..p+2] packed as r | (g<<8) | (b<<16).
@@ -463,7 +464,7 @@
   ;; Emits or counts one token branch bit: when is-cnt != 0, increments u32 counter at w[idx*8 + bit*4], else bool-encodes at probs[idx].
   (def- tok-bit! ((w !u8-vec) (probs u8-vec) (idx i64) (bit i64) (is-cnt i64)) -> !u8-vec
     (if (fx= is-cnt 0)
-      (be/vp8-bool-enc-bit-fast! w (u8-vec-ref probs idx) bit)
+      (be/vp8-bool-enc-bit! w (u8-vec-ref probs idx) bit)
       (let ((o (fx+ (fxshl idx 3) (fxshl bit 2))))
         (u8-vec-set-u32 w o (fx+ (u8-vec-u32-at w o) 1)))))
 
@@ -496,7 +497,7 @@
               (tok-bit! w probs (fx+ pbase 2) 0 is-cnt)
               (let (((wt !u8-vec) (walk-tree-seq! w probs pbase (nz-mag-seq mag) is-cnt)))
                 (if (or (not (fx= is-cnt 0)) (fx<= mag 4)) wt (emit-cat-extra! wt cfg mag))))))
-      (if (fx= is-cnt 0) (be/vp8-bool-enc-bit-fast! w1 128 sgn) w1)))
+      (if (fx= is-cnt 0) (be/vp8-bool-enc-bit! w1 128 sgn) w1)))
 
   ;; Emits (is-cnt=0) or counts (is-cnt=1) zigzag residual tokens k..15 of one 4x4 block using exact RFC 6386 skip_eob state.
   ;; bt = blk-off | (tbase << 16) | (is-cnt << 32); st = k | ((last-nz+1) << 8) | (ctx << 16) | (skip-eob << 24).
