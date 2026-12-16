@@ -1165,7 +1165,7 @@
                    ev-p))
          (st0 (list nil nil (xa-dws-x64-reset (cdr epi-r))))
          (st1 (xa-be-a64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
-         (st2 (xa-be-a64-emit-entry-params-dm air-l-fn ra-res loc-map vmap fr target clo-self-vids data-map st1))
+         (st2 (xa-be-a64-emit-entry-params-dm air-l-fn ra-res loc-map vmap fr target clo-self-vids data-map use-cnt-m st1))
          (st3 (xa-be-a64-lower-blks-loop emit-ord air-l-fn ctx st2))
          (cold (reverse (nth 1 st3)))
          (ir-list (xa-rev-prepend (nth 0 st3) (if ev-p (cons (list 'air-mark 'cold) cold) cold))))
@@ -2425,7 +2425,7 @@
           (xa-air-ok
             (xa-be-a64-ev-payload ev-p (car dfin) (cdr dfin)
               (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
-                (if leaf-cabi-p (xa-be-a64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr) nil))
+                (if leaf-cabi-p (xa-be-a64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil))
               (vec air-l-fn mfn ra-res emit-ord fn-lbl-map (car emr) (car em) vmap loc-map blk-lbl-map
                 (xa-be-a64-own-chain ev-p (if ev-p (cdr (xa-be-a64-ev-split (car emr) -1 -1 nil nil nil nil)) nil)
                   (list (car em) ir-pre ir-peep ir-tco ir-rcs ir-dss ir-trim ir-ccsw (car sw-res) ir-scm ir-thr ir-post
