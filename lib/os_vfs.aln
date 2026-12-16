@@ -42,10 +42,10 @@
         (if (os-vfs-canon-p p) p ""))
       ""))
 
-  ;; Segment-exact containment: `path` equals `scope` or lies below `scope + "/"` (`/` contains all).
+  ;; Segment-exact containment over canonical paths: `path` equals `scope` or lies below `scope + "/"`.
+  ;; Rejects empty, relative, trailing-slash, or traversal paths and scopes fail-closed.
   (def os-vfs-under-p ((path str) (scope str)) -> bool
-    (or (equal scope "/") (equal path scope)
-        (and (fx> (len path) (len scope)) (fx= (byte path (len scope)) 47) (string-eq-at path 0 scope))))
+    (and (os-vfs-canon-p path) (os-vfs-canon-p scope) (under-canon-p path scope)))
 
   ;; Validate and copy the manifest via affine `!map` FBIP; ancestors are checked against the whole
   ;; input when `max-dir >= min-len`, so rejection and byte accounting are order-independent.
@@ -75,9 +75,9 @@
   (def os-vfs-immutable-p ((v (map str any)) (path str)) -> bool
     (immut-loop (get v "immutable") path))
 
-  ;; Search the immutable prefix list.
+  ;; Search the already-validated canonical immutable prefix list (path is canonical).
   (def- immut-loop ((xs (list any)) (path str)) -> bool
-    (and (not (null xs)) (or (os-vfs-under-p path (car xs)) (immut-loop (cdr xs) path))))
+    (and (not (null xs)) (or (under-canon-p path (car xs)) (immut-loop (cdr xs) path))))
 
   ;; Return the file table (path -> {data, rev}).
   (def os-vfs-files ((v (map str any))) -> (map str any)
@@ -271,6 +271,11 @@
   ;; A manifest quota is a non-negative fixnum; reject malformed runtime values before arithmetic.
   (def- quota-p ((x any)) -> bool
     (and (fixnump x) (fx>= x 0)))
+
+  ;; Segment-exact containment on already-validated canonical paths: `path` equals `scope` or lies below `scope + "/"`.
+  (def- under-canon-p ((path str) (scope str)) -> bool
+    (or (equal scope "/") (equal path scope)
+        (and (fx> (len path) (len scope)) (fx= (byte path (len scope)) 47) (string-eq-at path 0 scope))))
 
   ;; Reject non-strings and oversize paths before hashing. Hits are canonical by construction.
   (def- file-at ((files (map str any)) (path any)) -> any
