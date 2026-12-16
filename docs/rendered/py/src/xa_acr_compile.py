@@ -894,86 +894,78 @@ def xa_acr_lib_thread_routines():
         [
             sym("routine"),
             "rt_acr_lib_spawn_tc",
-            [
-                [sym("entry"), sym("i64")],
-                [sym("arg"), sym("i64")],
-                [sym("tc"), sym("i64")],
-                [sym("out_tid"), sym("i64")]
-            ],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [[sym("$x7"), sym("entry"), sym("arg"), sym("tc"), sym("out_tid")]],
+            sym("i64"),
             [
                 sym("impl"),
                 [
                     sym("acr-lib"),
                     [
-                        sym("let"),
+                        sym("$x9"),
                         [
-                            [sym("lk"), sym("i64"), [sym("sym-addr"), "acr_lib_thr_lock"]],
-                            [sym("tp"), sym("i64"), [sym("sym-addr"), "acr_lib_thr_tab"]],
-                            [sym("np"), sym("i64"), [sym("sym-addr"), "acr_lib_thr_n"]]
+                            sym("lk"),
+                            [sym("sym-addr"), "acr_lib_thr_lock"],
+                            sym("tp"),
+                            [sym("sym-addr"), "acr_lib_thr_tab"],
+                            sym("np"),
+                            [sym("sym-addr"), "acr_lib_thr_n"]
                         ],
                         [sym("call-void"), "rt_spin_lock", sym("lk")],
                         [
-                            sym("let"),
+                            sym("$x9"),
                             [
-                                [sym("tab"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0]],
-                                [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("np")], 0]]
+                                sym("tab"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0],
+                                sym("n"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("np")], 0]
                             ],
                             [
-                                sym("if"),
-                                [sym("=="), sym("tab"), 0],
+                                sym("$x13"),
+                                sym("tab"),
                                 [
                                     sym("progn"),
                                     [sym("set!"), sym("tab"), [sym("call"), "rt_pal_mmap_anon_raw", 8192]],
                                     [
-                                        sym("if"),
+                                        sym("$x11"),
                                         [sym("or"), [sym("<="), sym("tab"), 0], [sym("u>"), sym("tab"), -4096]],
-                                        [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret"), -12]]
+                                        [sym("call-void"), "rt_spin_unlock", sym("lk")],
+                                        [sym("ret"), -12]
                                     ],
                                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("tp")], 0, sym("tab")]
                                 ]
                             ],
                             [
-                                sym("if"),
+                                sym("$x11"),
                                 [sym(">="), sym("n"), 512],
-                                [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret"), -11]]
+                                [sym("call-void"), "rt_spin_unlock", sym("lk")],
+                                [sym("ret"), -11]
                             ],
                             [
-                                sym("let"),
+                                sym("$x9"),
                                 [
+                                    sym("rc"),
                                     [
-                                        sym("rc"),
-                                        sym("i64"),
-                                        [
-                                            sym("call"),
-                                            "rt_pal_thread_spawn_tc_opts",
-                                            sym("entry"),
-                                            sym("arg"),
-                                            sym("tc"),
-                                            sym("out_tid"),
-                                            1,
-                                            0
-                                        ]
+                                        sym("call"),
+                                        "rt_pal_thread_spawn_tc_opts",
+                                        sym("entry"),
+                                        sym("arg"),
+                                        sym("tc"),
+                                        sym("out_tid"),
+                                        1,
+                                        0
                                     ]
                                 ],
                                 [
-                                    sym("if"),
+                                    sym("$x11"),
                                     [sym("<"), sym("rc"), 0],
-                                    [sym("progn"), [sym("call-void"), "rt_spin_unlock", sym("lk")], [sym("ret"), sym("rc")]]
+                                    [sym("call-void"), "rt_spin_unlock", sym("lk")],
+                                    [sym("ret"), sym("rc")]
                                 ],
                                 [
-                                    sym("store"),
-                                    sym("i64"),
+                                    sym("$x3"),
                                     [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), sym("n"), 4]]],
                                     0,
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("out_tid")], 0]
-                                ],
-                                [
-                                    sym("store"),
-                                    sym("i64"),
-                                    [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), sym("n"), 4]]],
+                                    [sym("$x6"), sym("out_tid"), 0],
                                     8,
                                     sym("tc")
                                 ],
@@ -1002,61 +994,39 @@ def xa_acr_lib_thread_routines():
                 [
                     sym("acr-lib"),
                     [
-                        sym("let"),
+                        sym("$x9"),
                         [
-                            [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
-                            [sym("lk"), sym("i64"), [sym("sym-addr"), "acr_lib_thr_lock"]],
-                            [
-                                sym("tab"),
-                                sym("i64"),
-                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_tab"]], 0]
-                            ],
-                            [sym("np"), sym("i64"), [sym("sym-addr"), "acr_lib_thr_n"]],
-                            [sym("i"), sym("i64"), 0]
+                            sym("tc"),
+                            [sym("tc-load"), sym("base")],
+                            sym("lk"),
+                            [sym("sym-addr"), "acr_lib_thr_lock"],
+                            sym("tab"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_tab"]], 0],
+                            sym("np"),
+                            [sym("sym-addr"), "acr_lib_thr_n"],
+                            sym("i"),
+                            0
                         ],
                         [sym("call-void"), "rt_spin_lock", sym("lk")],
                         [
-                            sym("let"),
-                            [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("np")], 0]]],
+                            sym("$x9"),
+                            [sym("n"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("np")], 0]],
                             [
                                 sym("while"),
                                 [sym("<"), sym("i"), sym("n")],
                                 [
-                                    sym("if"),
+                                    sym("$x11"),
+                                    [sym("=="), [sym("$x6"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]], 8], sym("tc")],
                                     [
-                                        sym("=="),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]]], 8],
-                                        sym("tc")
+                                        sym("$x3"),
+                                        [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]]],
+                                        0,
+                                        [sym("$x6"), [sym("+"), sym("tab"), [sym("shl"), [sym("-"), sym("n"), 1], 4]], 0],
+                                        8,
+                                        [sym("$x6"), [sym("+"), sym("tab"), [sym("shl"), [sym("-"), sym("n"), 1], 4]], 8]
                                     ],
-                                    [
-                                        sym("progn"),
-                                        [
-                                            sym("store"),
-                                            sym("i64"),
-                                            [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]]],
-                                            0,
-                                            [
-                                                sym("load"),
-                                                sym("i64"),
-                                                [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), [sym("-"), sym("n"), 1], 4]]],
-                                                0
-                                            ]
-                                        ],
-                                        [
-                                            sym("store"),
-                                            sym("i64"),
-                                            [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]]],
-                                            8,
-                                            [
-                                                sym("load"),
-                                                sym("i64"),
-                                                [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), [sym("-"), sym("n"), 1], 4]]],
-                                                8
-                                            ]
-                                        ],
-                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("np")], 0, [sym("-"), sym("n"), 1]],
-                                        [sym("break")]
-                                    ]
+                                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("np")], 0, [sym("-"), sym("n"), 1]],
+                                    [sym("break")]
                                 ],
                                 [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                             ]
@@ -1072,7 +1042,7 @@ def xa_acr_lib_thread_routines():
         [
             sym("routine"),
             "rt_acr_lib_track",
-            [[sym("addr"), sym("i64")], [sym("len"), sym("i64")]],
+            [[sym("$x7"), sym("addr"), sym("len")]],
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
@@ -1081,22 +1051,15 @@ def xa_acr_lib_thread_routines():
                 [
                     sym("acr-lib"),
                     [
-                        sym("let"),
-                        [
-                            [sym("lk"), sym("i64"), [sym("sym-addr"), "acr_lib_thr_lock"]],
-                            [sym("hp"), sym("i64"), [sym("sym-addr"), "acr_lib_map_tab"]]
-                        ],
+                        sym("$x9"),
+                        [sym("lk"), [sym("sym-addr"), "acr_lib_thr_lock"], sym("hp"), [sym("sym-addr"), "acr_lib_map_tab"]],
                         [sym("call-void"), "rt_spin_lock", sym("lk")],
                         [
-                            sym("let"),
-                            [[sym("pg"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0]]],
+                            sym("$x9"),
+                            [sym("pg"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hp")], 0]],
                             [
                                 sym("if"),
-                                [
-                                    sym("or"),
-                                    [sym("=="), sym("pg"), 0],
-                                    [sym(">="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pg")], 8], 255]
-                                ],
+                                [sym("or"), [sym("=="), sym("pg"), 0], [sym(">="), [sym("$x6"), sym("pg"), 8], 255]],
                                 [
                                     sym("let"),
                                     [[sym("nb"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 4096]]],
@@ -1111,19 +1074,13 @@ def xa_acr_lib_thread_routines():
                                 ]
                             ],
                             [
-                                sym("let"),
-                                [[sym("c"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pg")], 8]]],
+                                sym("$x9"),
+                                [sym("c"), [sym("$x6"), sym("pg"), 8]],
                                 [
-                                    sym("store"),
-                                    sym("i64"),
+                                    sym("$x3"),
                                     [sym("i64->ptr"), [sym("+"), sym("pg"), [sym("shl"), sym("c"), 4]]],
                                     16,
-                                    sym("addr")
-                                ],
-                                [
-                                    sym("store"),
-                                    sym("i64"),
-                                    [sym("i64->ptr"), [sym("+"), sym("pg"), [sym("shl"), sym("c"), 4]]],
+                                    sym("addr"),
                                     24,
                                     sym("len")
                                 ],
@@ -1156,16 +1113,13 @@ def xa_acr_lib_stop_routines():
                 [
                     sym("apple"),
                     [
-                        sym("let"),
+                        sym("$x9"),
                         [
+                            sym("b"),
                             [
-                                sym("b"),
-                                sym("i64"),
-                                [
-                                    sym("+"),
-                                    [sym("sym-addr"), "rt_pal_futex_table"],
-                                    [sym("shl"), [sym("and"), [sym("shr"), sym("addr"), 3], 63], 7]
-                                ]
+                                sym("+"),
+                                [sym("sym-addr"), "rt_pal_futex_table"],
+                                [sym("shl"), [sym("and"), [sym("shr"), sym("addr"), 3], 63], 7]
                             ]
                         ],
                         [sym("call-ext-raw-void"), "pthread_mutex_lock", 0, sym("b")],
@@ -1185,40 +1139,24 @@ def xa_acr_lib_stop_routines():
             None,
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
-                sym("let"),
+                sym("$x9"),
                 [
-                    [
-                        sym("warr"),
-                        sym("i64"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_workers_ptr"]], 0]
-                    ],
-                    [
-                        sym("nw"),
-                        sym("i64"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0]
-                    ],
-                    [
-                        sym("shs"),
-                        sym("i64"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_wshards"]], 0]
-                    ],
-                    [
-                        sym("nsh"),
-                        sym("i64"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0]
-                    ],
-                    [
-                        sym("sbase"),
-                        sym("i64"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_shard_base"]], 0]
-                    ],
-                    [
-                        sym("ns"),
-                        sym("i64"),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nshards"]], 0]
-                    ],
-                    [sym("one"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 32]]],
-                    [sym("i"), sym("i64"), 0]
+                    sym("warr"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_workers_ptr"]], 0],
+                    sym("nw"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0],
+                    sym("shs"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_wshards"]], 0],
+                    sym("nsh"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0],
+                    sym("sbase"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_shard_base"]], 0],
+                    sym("ns"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nshards"]], 0],
+                    sym("one"),
+                    [sym("ptr->i64"), [sym("alloca"), 32]],
+                    sym("i"),
+                    0
                 ],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("one")], 0, 1],
                 [
@@ -1237,20 +1175,14 @@ def xa_acr_lib_stop_routines():
                 ],
                 [sym("set!"), sym("i"), 0],
                 [
-                    sym("if"),
-                    [sym("!="), sym("shs"), 0],
+                    sym("$x12"),
+                    sym("shs"),
                     [
                         sym("while"),
                         [sym("<"), sym("i"), sym("nsh")],
                         [
-                            sym("let"),
-                            [
-                                [
-                                    sym("ev"),
-                                    sym("i64"),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("shs"), [sym("shl"), sym("i"), 7]]], 16]
-                                ]
-                            ],
+                            sym("$x9"),
+                            [sym("ev"), [sym("$x6"), [sym("+"), sym("shs"), [sym("shl"), sym("i"), 7]], 16]],
                             [sym("if"), [sym(">="), sym("ev"), 0], [sym("sys-void"), sym("write"), sym("ev"), sym("one"), 8]]
                         ],
                         [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
@@ -1258,14 +1190,14 @@ def xa_acr_lib_stop_routines():
                 ],
                 [sym("set!"), sym("i"), 0],
                 [
-                    sym("if"),
-                    [sym("!="), sym("sbase"), 0],
+                    sym("$x12"),
+                    sym("sbase"),
                     [
                         sym("while"),
                         [sym("<"), sym("i"), sym("ns")],
                         [
-                            sym("let"),
-                            [[sym("sb"), sym("i64"), [sym("+"), sym("sbase"), [sym("shl"), sym("i"), 7]]]],
+                            sym("$x9"),
+                            [sym("sb"), [sym("+"), sym("sbase"), [sym("shl"), sym("i"), 7]]],
                             [
                                 sym("impl"),
                                 [
@@ -1277,8 +1209,7 @@ def xa_acr_lib_stop_routines():
                                         [sym("store"), sym("i16"), sym("kp"), 8, [sym("trunc"), sym("i16"), -10]],
                                         [sym("store"), sym("i16"), sym("kp"), 10, [sym("trunc"), sym("i16"), 0]],
                                         [sym("store"), sym("i32"), sym("kp"), 12, [sym("trunc"), sym("i32"), 16777216]],
-                                        [sym("store"), sym("i64"), sym("kp"), 16, 0],
-                                        [sym("store"), sym("i64"), sym("kp"), 24, 0],
+                                        [sym("$x3"), sym("kp"), 16, 0, 24, 0],
                                         [
                                             sym("call-ext-raw-void"),
                                             "kevent",
@@ -1296,8 +1227,8 @@ def xa_acr_lib_stop_routines():
                                 [
                                     sym("portable"),
                                     [
-                                        sym("let"),
-                                        [[sym("ev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 16]]],
+                                        sym("$x9"),
+                                        [sym("ev"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 16]],
                                         [sym("if"), [sym(">="), sym("ev"), 0], [sym("sys-void"), sym("write"), sym("ev"), sym("one"), 8]]
                                     ]
                                 ]
@@ -1324,67 +1255,51 @@ def xa_acr_lib_stop_routines():
                 [
                     sym("acr-lib"),
                     [
-                        sym("let"),
+                        sym("$x9"),
                         [
-                            [
-                                sym("tab"),
-                                sym("i64"),
-                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_tab"]], 0]
-                            ],
-                            [
-                                sym("n"),
-                                sym("i64"),
-                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_n"]], 0]
-                            ],
-                            [sym("ts"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]],
-                            [sym("waited"), sym("i64"), 0],
-                            [sym("i"), sym("i64"), 0]
+                            sym("tab"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_tab"]], 0],
+                            sym("n"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_n"]], 0],
+                            sym("ts"),
+                            [sym("ptr->i64"), [sym("alloca"), 16]],
+                            sym("waited"),
+                            0,
+                            sym("i"),
+                            0
                         ],
                         [sym("if"), [sym("or"), [sym("=="), sym("tab"), 0], [sym("=="), sym("n"), 0]], [sym("ret"), 0]],
                         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_stopping"]], 0, 1],
                         [sym("fence")],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 0, 0],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 8, 1000000],
+                        [sym("$x3"), [sym("i64->ptr"), sym("ts")], 0, 0, 8, 1000000],
                         [
                             sym("while"),
                             [sym("=="), 1, 1],
                             [
-                                sym("let"),
-                                [[sym("live"), sym("i64"), 0]],
+                                sym("$x9"),
+                                [sym("live"), 0],
                                 [sym("set!"), sym("i"), 0],
                                 [
                                     sym("while"),
                                     [sym("<"), sym("i"), sym("n")],
                                     [
-                                        sym("if"),
+                                        sym("$x13"),
                                         [
-                                            sym("=="),
+                                            sym("load-acq"),
+                                            sym("i64"),
                                             [
-                                                sym("load-acq"),
-                                                sym("i64"),
-                                                [
-                                                    sym("i64->ptr"),
-                                                    [
-                                                        sym("+"),
-                                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]]], 8],
-                                                        192
-                                                    ]
-                                                ],
-                                                0
+                                                sym("i64->ptr"),
+                                                [sym("+"), [sym("$x6"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]], 8], 192]
                                             ],
                                             0
                                         ],
-                                        [sym("set!"), sym("live"), [sym("+"), sym("live"), 1]]
+                                        [sym("$x23"), sym("live"), 1]
                                     ],
                                     [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
                                 ],
-                                [sym("if"), [sym("=="), sym("live"), 0], [sym("break")]],
+                                [sym("$x13"), sym("live"), [sym("break")]],
                                 [sym("if"), [sym(">="), sym("waited"), 5000], [sym("ret"), -1]],
-                                [
-                                    sym("if"),
-                                    [sym("=="), [sym("and"), sym("waited"), 15], 0],
-                                    [sym("call-void"), "rt_acr_lib_wake_all"]
-                                ],
+                                [sym("$x13"), [sym("and"), sym("waited"), 15], [sym("call-void"), "rt_acr_lib_wake_all"]],
                                 [sym("sys-void"), sym("nanosleep"), sym("ts"), 0],
                                 [sym("set!"), sym("waited"), [sym("+"), sym("waited"), 1]]
                             ]
@@ -1394,10 +1309,12 @@ def xa_acr_lib_stop_routines():
                             sym("while"),
                             [sym("<"), sym("i"), sym("n")],
                             [
-                                sym("let*"),
+                                sym("$x8"),
                                 [
-                                    [sym("ep"), sym("i64"), [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]]],
-                                    [sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8]]
+                                    sym("ep"),
+                                    [sym("+"), sym("tab"), [sym("shl"), sym("i"), 4]],
+                                    sym("tc"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8]
                                 ],
                                 [
                                     sym("call-ext-raw-void"),
@@ -1407,33 +1324,17 @@ def xa_acr_lib_stop_routines():
                                     0
                                 ],
                                 [
-                                    sym("let"),
-                                    [
-                                        [
-                                            sym("etc"),
-                                            sym("i64"),
-                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 124104]], 0]
-                                        ]
-                                    ],
-                                    [
-                                        sym("call-void"),
-                                        "rt_acr_lib_drain_cap_list",
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520]], 0]
-                                    ],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520]], 0, 0],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520]], 8, 0],
-                                    [
-                                        sym("call-void"),
-                                        "rt_acr_lib_drain_cap_list",
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 0]
-                                    ],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 0, 0],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 8, 0],
+                                    sym("$x9"),
+                                    [sym("etc"), [sym("$x6"), [sym("+"), sym("tc"), 124104], 0]],
+                                    [sym("call-void"), "rt_acr_lib_drain_cap_list", [sym("$x6"), [sym("+"), sym("tc"), 127520], 0]],
+                                    [sym("$x3"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127520]], 0, 0, 8, 0],
+                                    [sym("call-void"), "rt_acr_lib_drain_cap_list", [sym("$x6"), [sym("+"), sym("tc"), 127600], 0]],
+                                    [sym("$x3"), [sym("i64->ptr"), [sym("+"), sym("tc"), 127600]], 0, 0, 8, 0],
                                     [sym("call-void"), "rt_acr_lib_drain_old_mags", sym("tc")],
                                     [sym("call-void"), "rt_acr_lib_drain_nur_mags", sym("tc")],
                                     [sym("call-void"), "rt_acr_lib_zero_words", [sym("+"), sym("tc"), 127616], 22],
                                     [sym("call-void"), "rt_lib_tc_free", sym("tc")],
-                                    [sym("if"), [sym("!="), sym("etc"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("etc"), 131072]]
+                                    [sym("$x12"), sym("etc"), [sym("call-void"), "rt_pal_munmap_raw", sym("etc"), 131072]]
                                 ]
                             ],
                             [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
@@ -1454,7 +1355,7 @@ def xa_acr_lib_free_reactor_routines():
         [
             sym("routine"),
             "rt_acr_lib_free_shards",
-            [[sym("base"), sym("i64")], [sym("n"), sym("i64")]],
+            [[sym("$x7"), sym("base"), sym("n")]],
             sym("->"),
             None,
             [sym("attrs"), sym("noguard"), sym("no-tc")],
@@ -1466,13 +1367,18 @@ def xa_acr_lib_free_reactor_routines():
                     sym("while"),
                     [sym("<"), sym("i"), sym("n")],
                     [
-                        sym("let*"),
+                        sym("$x8"),
                         [
-                            [sym("sb"), sym("i64"), [sym("+"), sym("base"), [sym("shl"), sym("i"), 7]]],
-                            [sym("ep"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8]],
-                            [sym("ev"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 16]],
-                            [sym("hp"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 96]],
-                            [sym("cap"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 112]]
+                            sym("sb"),
+                            [sym("+"), sym("base"), [sym("shl"), sym("i"), 7]],
+                            sym("ep"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 8],
+                            sym("ev"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 16],
+                            sym("hp"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 96],
+                            sym("cap"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 112]
                         ],
                         [sym("if"), [sym(">="), sym("ep"), 0], [sym("sys-void"), sym("close"), sym("ep")]],
                         [sym("if"), [sym(">="), sym("ev"), 0], [sym("sys-void"), sym("close"), sym("ev")]],
@@ -1495,44 +1401,24 @@ def xa_acr_lib_free_reactor_routines():
             None,
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
-                sym("let"),
+                sym("$x9"),
                 [
-                    [
-                        sym("sbase"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_shard_base"]], 0]
-                    ],
-                    [
-                        sym("shs"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_wshards"]], 0]
-                    ],
-                    [
-                        sym("nsh"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0]
-                    ],
-                    [
-                        sym("fst"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0]
-                    ],
-                    [
-                        sym("tbl"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
-                    ],
-                    [
-                        sym("rbufs"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0]
-                    ],
-                    [
-                        sym("pins"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0]
-                    ],
-                    [sym("i"), sym("i64"), 0]
+                    sym("sbase"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_shard_base"]], 0],
+                    sym("shs"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_wshards"]], 0],
+                    sym("nsh"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nwshards"]], 0],
+                    sym("fst"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_fdst"]], 0],
+                    sym("tbl"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
+                    sym("rbufs"),
+                    [sym("$x6"), [sym("sym-addr"), "acr_tcp_rbufs"], 0],
+                    sym("pins"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins_raw"]], 0],
+                    sym("i"),
+                    0
                 ],
                 [
                     sym("call-void"),
@@ -1540,11 +1426,7 @@ def xa_acr_lib_free_reactor_routines():
                     sym("sbase"),
                     [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_nshards"]], 0]
                 ],
-                [
-                    sym("if"),
-                    [sym("!="), sym("sbase"), 0],
-                    [sym("call-void"), "rt_pal_munmap_raw", sym("sbase"), 4096]
-                ],
+                [sym("$x12"), sym("sbase"), [sym("call-void"), "rt_pal_munmap_raw", sym("sbase"), 4096]],
                 [sym("call-void"), "rt_acr_lib_free_shards", sym("shs"), sym("nsh")],
                 [
                     sym("if"),
@@ -1556,72 +1438,53 @@ def xa_acr_lib_free_reactor_routines():
                         [sym("and"), [sym("+"), [sym("shl"), sym("nsh"), 7], 4095], -4096]
                     ]
                 ],
+                [sym("$x12"), sym("fst"), [sym("call-void"), "rt_pal_munmap_raw", sym("fst"), 67108864]],
+                [sym("$x12"), sym("rbufs"), [sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 50200576]],
+                [sym("$x12"), sym("pins"), [sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 16384]],
                 [
-                    sym("if"),
-                    [sym("!="), sym("fst"), 0],
-                    [sym("call-void"), "rt_pal_munmap_raw", sym("fst"), 67108864]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), sym("rbufs"), 0],
-                    [sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 50200576]
-                ],
-                [
-                    sym("if"),
-                    [sym("!="), sym("pins"), 0],
-                    [sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 16384]
-                ],
-                [
-                    sym("let"),
-                    [[sym("ub"), sym("i64"), [sym("sym-addr"), "acr_udp_batch_cache"]], [sym("us"), sym("i64"), 0]],
+                    sym("$x9"),
+                    [sym("ub"), [sym("sym-addr"), "acr_udp_batch_cache"], sym("us"), 0],
                     [
                         sym("while"),
                         [sym("<"), sym("us"), 4],
                         [
-                            sym("let"),
+                            sym("$x9"),
                             [
+                                sym("up"),
                                 [
-                                    sym("up"),
+                                    sym("xchg"),
                                     sym("i64"),
-                                    [
-                                        sym("xchg"),
-                                        sym("i64"),
-                                        [sym("i64->ptr"), [sym("+"), sym("ub"), [sym("shl"), sym("us"), 3]]],
-                                        0,
-                                        0
-                                    ]
+                                    [sym("i64->ptr"), [sym("+"), sym("ub"), [sym("shl"), sym("us"), 3]]],
+                                    0,
+                                    0
                                 ]
                             ],
-                            [sym("if"), [sym("!="), sym("up"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("up"), 69632]]
+                            [sym("$x12"), sym("up"), [sym("call-void"), "rt_pal_munmap_raw", sym("up"), 69632]]
                         ],
-                        [sym("set!"), sym("us"), [sym("+"), sym("us"), 1]]
+                        [sym("$x23"), sym("us"), 1]
                     ]
                 ],
                 [
-                    sym("if"),
-                    [sym("!="), sym("tbl"), 0],
+                    sym("$x12"),
+                    sym("tbl"),
                     [
-                        sym("let*"),
+                        sym("$x8"),
                         [
-                            [
-                                sym("hi0"),
-                                sym("i64"),
-                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_hi"]], 0]
-                            ],
-                            [sym("hi"), sym("i64"), [sym("if"), [sym("u>"), sym("hi0"), 1048576], 1048576, sym("hi0")]]
+                            sym("hi0"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_hi"]], 0],
+                            sym("hi"),
+                            [sym("if"), [sym("u>"), sym("hi0"), 1048576], 1048576, sym("hi0")]
                         ],
                         [
                             sym("while"),
                             [sym("<"), sym("i"), sym("hi")],
                             [
-                                sym("let*"),
+                                sym("$x8"),
                                 [
-                                    [sym("slot"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), sym("i"), 6]]],
-                                    [
-                                        sym("fd1"),
-                                        sym("i64"),
-                                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8], 2097151]
-                                    ]
+                                    sym("slot"),
+                                    [sym("+"), sym("tbl"), [sym("shl"), sym("i"), 6]],
+                                    sym("fd1"),
+                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("slot")], 8], 2097151]
                                 ],
                                 [sym("call-void"), "rt_acr_upb_spill_drop", sym("slot")],
                                 [sym("if"), [sym(">"), sym("fd1"), 0], [sym("sys-void"), sym("close"), [sym("-"), sym("fd1"), 1]]]
@@ -1662,7 +1525,7 @@ def xa_acr_lib_free_sched_routines():
         [
             sym("routine"),
             "rt_acr_lib_zero_words",
-            [[sym("addr"), sym("i64")], [sym("n"), sym("i64")]],
+            [[sym("$x7"), sym("addr"), sym("n")]],
             sym("->"),
             None,
             [sym("attrs"), sym("noguard"), sym("no-tc")],
@@ -1692,8 +1555,8 @@ def xa_acr_lib_free_sched_routines():
             None,
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
-                sym("let"),
-                [[sym("pgz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]]],
+                sym("$x9"),
+                [sym("pgz"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]],
                 [
                     sym("while"),
                     [sym("!="), sym("hd"), 0],
@@ -1721,14 +1584,16 @@ def xa_acr_lib_free_sched_routines():
                     sym("while"),
                     [sym("<"), sym("b"), 6],
                     [
-                        sym("let*"),
+                        sym("$x8"),
                         [
-                            [sym("mslot"), sym("i64"), [sym("+"), sym("tc"), [sym("+"), 127792, [sym("shl"), sym("b"), 4]]]],
-                            [sym("hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0]],
-                            [sym("sz"), sym("i64"), [sym("shl"), 65536, sym("b")]]
+                            sym("mslot"),
+                            [sym("+"), sym("tc"), [sym("+"), 127792, [sym("shl"), sym("b"), 4]]],
+                            sym("hd"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0],
+                            sym("sz"),
+                            [sym("shl"), 65536, sym("b")]
                         ],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0, 0],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8, 0],
+                        [sym("$x3"), [sym("i64->ptr"), sym("mslot")], 0, 0, 8, 0],
                         [
                             sym("while"),
                             [sym("!="), sym("hd"), 0],
@@ -1759,14 +1624,16 @@ def xa_acr_lib_free_sched_routines():
                     sym("while"),
                     [sym("<"), sym("b"), 4],
                     [
-                        sym("let*"),
+                        sym("$x8"),
                         [
-                            [sym("mslot"), sym("i64"), [sym("+"), sym("tc"), [sym("+"), 130176, [sym("shl"), sym("b"), 4]]]],
-                            [sym("hd"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0]],
-                            [sym("sz"), sym("i64"), [sym("shl"), 32768, sym("b")]]
+                            sym("mslot"),
+                            [sym("+"), sym("tc"), [sym("+"), 130176, [sym("shl"), sym("b"), 4]]],
+                            sym("hd"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0],
+                            sym("sz"),
+                            [sym("shl"), 32768, sym("b")]
                         ],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 0, 0],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mslot")], 8, 0],
+                        [sym("$x3"), [sym("i64->ptr"), sym("mslot")], 0, 0, 8, 0],
                         [
                             sym("while"),
                             [sym("!="), sym("hd"), 0],
@@ -1791,57 +1658,34 @@ def xa_acr_lib_free_sched_routines():
             None,
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
-                sym("let"),
+                sym("$x9"),
                 [
-                    [
-                        sym("warr"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_workers_ptr"]], 0]
-                    ],
-                    [
-                        sym("nw"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0]
-                    ],
-                    [
-                        sym("tbl"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tbl_ptr"]], 0]
-                    ],
-                    [
-                        sym("cold"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_cold_pages"]], 0]
-                    ],
-                    [
-                        sym("pg"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_map_tab"]], 0]
-                    ],
-                    [
-                        sym("slab"),
-                        sym("i64"),
-                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_enabled"]], 0]
-                    ],
-                    [sym("i"), sym("i64"), 0]
+                    sym("warr"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_workers_ptr"]], 0],
+                    sym("nw"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nworkers"]], 0],
+                    sym("tbl"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tbl_ptr"]], 0],
+                    sym("cold"),
+                    [sym("$x6"), [sym("sym-addr"), "acr_slab_cold_pages"], 0],
+                    sym("pg"),
+                    [sym("$x6"), [sym("sym-addr"), "acr_lib_map_tab"], 0],
+                    sym("slab"),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_slab_enabled"]], 0],
+                    sym("i"),
+                    0
                 ],
                 [
-                    sym("if"),
-                    [sym("!="), sym("warr"), 0],
+                    sym("$x12"),
+                    sym("warr"),
                     [
                         sym("progn"),
                         [
                             sym("while"),
                             [sym("<"), sym("i"), sym("nw")],
                             [
-                                sym("let"),
-                                [
-                                    [
-                                        sym("h"),
-                                        sym("i64"),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("warr"), [sym("*"), sym("i"), 192]]], 24]
-                                    ]
-                                ],
+                                sym("$x9"),
+                                [sym("h"), [sym("$x6"), [sym("+"), sym("warr"), [sym("*"), sym("i"), 192]], 24]],
                                 [
                                     sym("if"),
                                     [sym("!="), sym("h"), 0],
@@ -1872,8 +1716,8 @@ def xa_acr_lib_free_sched_routines():
                     sym("while"),
                     [sym("!="), sym("cold"), 0],
                     [
-                        sym("let"),
-                        [[sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cold")], 0]]],
+                        sym("$x9"),
+                        [sym("nx"), [sym("$x6"), sym("cold"), 0]],
                         [sym("call-void"), "rt_pal_munmap_raw", sym("cold"), 4096],
                         [sym("set!"), sym("cold"), sym("nx")]
                     ]
@@ -1882,24 +1726,15 @@ def xa_acr_lib_free_sched_routines():
                     sym("while"),
                     [sym("!="), sym("pg"), 0],
                     [
-                        sym("let"),
-                        [
-                            [sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pg")], 0]],
-                            [sym("c"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pg")], 8]]
-                        ],
+                        sym("$x9"),
+                        [sym("nx"), [sym("$x6"), sym("pg"), 0], sym("c"), [sym("$x6"), sym("pg"), 8]],
                         [sym("set!"), sym("i"), 0],
                         [
                             sym("while"),
                             [sym("<"), sym("i"), sym("c")],
                             [
-                                sym("let"),
-                                [
-                                    [
-                                        sym("len"),
-                                        sym("i64"),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pg"), [sym("shl"), sym("i"), 4]]], 24]
-                                    ]
-                                ],
+                                sym("$x9"),
+                                [sym("len"), [sym("$x6"), [sym("+"), sym("pg"), [sym("shl"), sym("i"), 4]], 24]],
                                 [
                                     sym("if"),
                                     [
@@ -1910,7 +1745,7 @@ def xa_acr_lib_free_sched_routines():
                                     [
                                         sym("call-void"),
                                         "rt_pal_munmap_raw",
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pg"), [sym("shl"), sym("i"), 4]]], 16],
+                                        [sym("$x6"), [sym("+"), sym("pg"), [sym("shl"), sym("i"), 4]], 16],
                                         [sym("and"), sym("len"), 4294967295]
                                     ]
                                 ]
@@ -1921,20 +1756,10 @@ def xa_acr_lib_free_sched_routines():
                         [sym("set!"), sym("pg"), sym("nx")]
                     ]
                 ],
+                [sym("call-void"), "rt_acr_lib_drain_cap_list", [sym("$x6"), [sym("sym-addr"), "acr_cap_free"], 0]],
                 [
-                    sym("call-void"),
-                    "rt_acr_lib_drain_cap_list",
-                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_cap_free"]], 0]
-                ],
-                [
-                    sym("let"),
-                    [
-                        [
-                            sym("tab"),
-                            sym("i64"),
-                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_tab"]], 0]
-                        ]
-                    ],
+                    sym("$x9"),
+                    [sym("tab"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_tab"]], 0]],
                     [sym("if"), [sym("!="), sym("tab"), 0], [sym("call-void"), "rt_pal_munmap_raw", sym("tab"), 8192]]
                 ],
                 [sym("call-void"), "rt_acr_msg_pool_drain"],
@@ -2019,42 +1844,36 @@ def xa_acr_lib_gate_routines():
             [sym("i64")],
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
-                sym("if"),
-                [
-                    sym("!="),
-                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]], 0],
-                    0
-                ],
+                sym("$x12"),
+                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]], 0],
                 [sym("ret"), -1]
             ],
             [
-                sym("let"),
+                sym("$x9"),
                 [
-                    [sym("bk"), sym("i64"), [sym("sym-addr"), "rt_peer_buckets"]],
-                    [sym("ts"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 16]]],
-                    [sym("b"), sym("i64"), 0]
+                    sym("bk"),
+                    [sym("sym-addr"), "rt_peer_buckets"],
+                    sym("ts"),
+                    [sym("ptr->i64"), [sym("alloca"), 16]],
+                    sym("b"),
+                    0
                 ],
                 [
                     sym("while"),
                     [sym("<"), sym("b"), 256],
                     [
-                        sym("if"),
+                        sym("$x12"),
                         [
-                            sym("!="),
-                            [
-                                sym("load-acq"),
-                                sym("i64"),
-                                [sym("i64->ptr"), [sym("+"), sym("bk"), [sym("shl"), sym("b"), 3]]],
-                                0
-                            ],
+                            sym("load-acq"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("+"), sym("bk"), [sym("shl"), sym("b"), 3]]],
                             0
                         ],
                         [sym("ret"), -1]
                     ],
                     [sym("set!"), sym("b"), [sym("+"), sym("b"), 1]]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 0, 0],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("ts")], 8, 1000000],
+                [sym("$x3"), [sym("i64->ptr"), sym("ts")], 0, 0, 8, 1000000],
                 [sym("set!"), sym("b"), 0],
                 [
                     sym("while"),
@@ -2083,9 +1902,9 @@ def xa_acr_lib_shutdown_routines():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard"), sym("no-tc")],
-            [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_precheck"], 0], [sym("ret"), -1]],
-            [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_stop_threads"], 0], [sym("ret"), -1]],
-            [sym("if"), [sym("!="), [sym("call"), "rt_lib_stop_threads"], 0], [sym("ret"), -1]],
+            [sym("$x12"), [sym("call"), "rt_acr_lib_precheck"], [sym("ret"), -1]],
+            [sym("$x12"), [sym("call"), "rt_acr_lib_stop_threads"], [sym("ret"), -1]],
+            [sym("$x12"), [sym("call"), "rt_lib_stop_threads"], [sym("ret"), -1]],
             [sym("call-void"), "rt_acr_lib_free_reactor"],
             [sym("call-void"), "rt_acr_lib_free_sched"],
             [sym("ret"), 0]
@@ -2098,20 +1917,16 @@ def xa_acr_lib_shutdown_routines():
             [sym("i64")],
             [sym("attrs"), sym("noguard"), sym("no-tc")],
             [
-                sym("let"),
-                [[sym("bk"), sym("i64"), [sym("sym-addr"), "rt_peer_buckets"]], [sym("b"), sym("i64"), 0]],
+                sym("$x9"),
+                [sym("bk"), [sym("sym-addr"), "rt_peer_buckets"], sym("b"), 0],
                 [
-                    sym("if"),
-                    [
-                        sym("!="),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_n"]], 0],
-                        0
-                    ],
+                    sym("$x12"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_lib_thr_n"]], 0],
                     [sym("ret"), 1]
                 ],
                 [
-                    sym("if"),
-                    [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_inited"]], 0], 0],
+                    sym("$x12"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_inited"]], 0],
                     [sym("ret"), 1]
                 ],
                 [
@@ -2133,45 +1948,29 @@ def xa_acr_lib_shutdown_routines():
                     [sym("ret"), 1]
                 ],
                 [
-                    sym("if"),
-                    [
-                        sym("!="),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0],
-                        0
-                    ],
+                    sym("$x12"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_inited"]], 0],
                     [sym("ret"), 1]
                 ],
                 [
-                    sym("if"),
-                    [
-                        sym("!="),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_fast_inited"]], 0],
-                        0
-                    ],
+                    sym("$x12"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_dio_fast_inited"]], 0],
                     [sym("ret"), 1]
                 ],
                 [
-                    sym("if"),
-                    [
-                        sym("!="),
-                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]], 0],
-                        0
-                    ],
+                    sym("$x12"),
+                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_node_listen_claimed"]], 0],
                     [sym("ret"), 1]
                 ],
                 [
                     sym("while"),
                     [sym("<"), sym("b"), 256],
                     [
-                        sym("if"),
+                        sym("$x12"),
                         [
-                            sym("!="),
-                            [
-                                sym("load-acq"),
-                                sym("i64"),
-                                [sym("i64->ptr"), [sym("+"), sym("bk"), [sym("shl"), sym("b"), 3]]],
-                                0
-                            ],
+                            sym("load-acq"),
+                            sym("i64"),
+                            [sym("i64->ptr"), [sym("+"), sym("bk"), [sym("shl"), sym("b"), 3]]],
                             0
                         ],
                         [sym("ret"), 1]
@@ -2192,7 +1991,7 @@ def xa_acr_lib_shutdown_routines():
                 sym("impl"),
                 [
                     sym("acr-lib"),
-                    [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_teardown"], 0], [sym("ret"), -3]],
+                    [sym("$x12"), [sym("call"), "rt_acr_lib_teardown"], [sym("ret"), -3]],
                     [sym("if"), [sym("!="), sym("itc"), 0], [sym("call-void"), "rt_lib_tc_free", sym("itc")]],
                     [sym("call-void"), "rt_lib_release_globals"],
                     [sym("ret"), -1]
@@ -2210,8 +2009,8 @@ def xa_acr_lib_shutdown_routines():
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0, 4],
             [sym("call-void"), "rt_lib_lock_release"],
             [
-                sym("let"),
-                [[sym("rc"), sym("i64"), [sym("call"), "rt_acr_lib_teardown"]]],
+                sym("$x9"),
+                [sym("rc"), [sym("call"), "rt_acr_lib_teardown"]],
                 [sym("call-void"), "rt_lib_lock_acquire"],
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0, -3],
                 [sym("call-void"), "rt_lib_lock_release"],
@@ -2240,13 +2039,13 @@ def xa_acr_lib_shutdown_routines():
                                 [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0]
                             ]
                         ],
-                        [sym("if"), [sym("=="), sym("st"), -3], [sym("tailcall"), "rt_acr_lib_shutdown_poisoned"]],
+                        [sym("$x16"), [sym("=="), sym("st"), -3], "rt_acr_lib_shutdown_poisoned"],
                         [
                             sym("if"),
                             [sym("!="), sym("st"), 1],
                             [
-                                sym("let"),
-                                [[sym("live"), sym("i64"), [sym("call"), "rt_acr_lib_live_p"]]],
+                                sym("$x9"),
+                                [sym("live"), [sym("call"), "rt_acr_lib_live_p"]],
                                 [sym("call-void"), "rt_lib_lock_release"],
                                 [sym("if"), [sym("!="), sym("live"), 0], [sym("ret"), -1]],
                                 [sym("tailcall"), "rt_lib_shutdown"]
@@ -2265,8 +2064,8 @@ def xa_acr_lib_shutdown_routines():
                         [sym("call-void"), "rt_lib_lock_release"]
                     ],
                     [
-                        sym("if"),
-                        [sym("!="), [sym("call"), "rt_acr_lib_precheck"], 0],
+                        sym("$x12"),
+                        [sym("call"), "rt_acr_lib_precheck"],
                         [
                             sym("progn"),
                             [sym("call-void"), "rt_lib_lock_acquire"],
@@ -2275,7 +2074,7 @@ def xa_acr_lib_shutdown_routines():
                             [sym("ret"), -1]
                         ]
                     ],
-                    [sym("if"), [sym("!="), [sym("call"), "rt_acr_lib_teardown"], 0], [sym("ret"), -1]],
+                    [sym("$x12"), [sym("call"), "rt_acr_lib_teardown"], [sym("ret"), -1]],
                     [sym("call-void"), "rt_lib_lock_acquire"],
                     [
                         sym("if"),
@@ -2304,18 +2103,23 @@ def xa_acr_lib_shutdown_routines():
 
 # Return every --acr --lib teardown routine (shaken out of non-library builds, which never reference them).
 def xa_acr_lib_forms():
-    return xa_append_fast(
-        xa_acr_lib_thread_routines(),
+    return xa_air_rt_w1n_expand_list(
         xa_append_fast(
-            xa_acr_lib_stop_routines(),
+            xa_acr_lib_thread_routines(),
             xa_append_fast(
-                xa_acr_lib_free_reactor_routines(),
+                xa_acr_lib_stop_routines(),
                 xa_append_fast(
-                    xa_acr_lib_free_sched_routines(),
-                    xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                    xa_acr_lib_free_reactor_routines(),
+                    xa_append_fast(
+                        xa_acr_lib_free_sched_routines(),
+                        xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                    )
                 )
             )
-        )
+        ),
+        None,
+        xa_air_rt_w1n_stmpl(),
+        None
     )
 
 # Return the exact signature allowlist matching xa-acr-lib-forms.
