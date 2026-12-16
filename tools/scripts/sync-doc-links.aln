@@ -1077,6 +1077,17 @@
                       idx1))
                   idx1)))))))))
 
+(def- index-flat-rt-lbls-loop ((buf str) (i i64) (qend i64) (ln i64) (idx SymIndex)) -> SymIndex
+  (if (fx>= i qend)
+    idx
+    (let* ((sp (string-find buf " " i))
+           (end (if (or (fx< sp 0) (fx> sp qend)) qend sp))
+           (co (string-find buf ":" i))
+           (idx1 (if (and (fx> co i) (fx< co end))
+                   (idx-add idx (sub buf i co) ln)
+                   idx)))
+      (index-flat-rt-lbls-loop buf (fx+ end 1) qend ln idx1))))
+
 ;; Dispatches a non-string '(' at buf[lp..end) against all 10 runtime/special-form/data patterns in O(1).
 (def- index-lp-quoted-form ((buf str) (lp i64) (end i64) (ln i64) (idx SymIndex)) -> SymIndex
   (let ((rem (fx- end lp)))
@@ -1111,9 +1122,15 @@
               (index-quoted-at buf (fx+ lp 7) end "" ln idx))
              (t idx)))
           ((fx= b1 120)
-           (if (and (fx>= rem 12) (string-eq-at buf lp "(xa-rt-data-"))
-             (index-rt-data-at buf lp end ln idx)
-             idx))
+           (cond
+             ((and (fx>= rem 12) (string-eq-at buf lp "(xa-rt-data-"))
+              (index-rt-data-at buf lp end ln idx))
+             ((and (fx>= rem 30) (string-eq-at buf lp "(xa-be-a64-parse-rt-data-str \""))
+              (let ((qend (string-find buf "\"" (fx+ lp 30))))
+                (if (and (fx> qend 0) (fx<= qend end))
+                  (index-flat-rt-lbls-loop buf (fx+ lp 30) qend ln idx)
+                  idx)))
+             (t idx)))
           (t idx))))))
 
 ;; Single-pass scanner over buf[pos..end) for all quoted forms outside strings and token-start bar-quoted symbols.
