@@ -2930,7 +2930,7 @@ private fun xaAirOptLIcStripInst(ins: Any?): Any? {
 }
 
 // True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-private fun xaAirOptLIcVecUsesP(insts: Any?, i: Any?, n: Any?, nm: Any?): Any? {
+fun xaAirOptLIcVecUsesP(insts: Any?, i: Any?, n: Any?, nm: Any?): Any? {
     when {
         i >= n -> {
             return null
@@ -3419,7 +3419,7 @@ private fun xaAirOptLIcTryBlk(blk: Any?, b: Any?, blocks: Any?, blkidx: Any?, va
                     val bj = be
                     val jps = xaAirBlkParams(bj)
                     val ti = xaAirBlkInsts(bt)
-                    if (pairp(jps) && xaListLen(jps) <= 2L) {
+                    if (pairp(jps) && xaListLen(jps) <= 2L && !((xaAirOptLIcMulGuardP(blk, ti, cName, eEa)) != null)) {
                         val tm1 = xaAirOptLIcArmTypes(ti, 0L, ti.size, emptyMap())
                         val fm1 = xaAirOptLIcArmFix(ti, 0L, ti.size, valtbl, emptyMap())
                         val sr = xaAirOptLIcBuildSels(
@@ -3452,7 +3452,7 @@ private fun xaAirOptLIcTryBlk(blk: Any?, b: Any?, blocks: Any?, blkidx: Any?, va
                     val bj = bt
                     val jps = xaAirBlkParams(bj)
                     val ei = xaAirBlkInsts(be)
-                    if (pairp(jps) && xaListLen(jps) <= 2L) {
+                    if (pairp(jps) && xaListLen(jps) <= 2L && !((xaAirOptLIcMulGuardP(blk, ei, cName, tEa)) != null)) {
                         val tm1 = xaAirOptLIcArmTypes(ei, 0L, ei.size, emptyMap())
                         val fm1 = xaAirOptLIcArmFix(ei, 0L, ei.size, valtbl, emptyMap())
                         val sr = xaAirOptLIcBuildSels(

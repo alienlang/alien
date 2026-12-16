@@ -3813,11 +3813,11 @@ export function xaAirPwfPtwParPrep(hfuncs: unknown, dataKinds: unknown, modData:
       );
       const mid = xaAirPtwModPassSafe(pre, modData);
       if (al_eq(mid, pre)) {
-        return [hfuncs, null, null];
+        return [tail(pt), xaAirIpaSvnmPromoteX64(pre), null];
       } else {
         const keep = xaAirPwfPtwChained(mid, xaAirPwfPtwTwinSet(mid, allM, new Map()), new Map());
         if ((al_len(keep) === 0n)) {
-          return [hfuncs, null, null];
+          return [tail(pt), xaAirIpaSvnmPromoteX64(pre), null];
         } else {
           const mk = xaAirPwfPtwFilterMark(mid, allM, keep, xaAirWproofFnMapAdd(pre, new Map()), null, null);
           const lfns1 = xaAirIpaSvnmPromoteX64(head(mk));

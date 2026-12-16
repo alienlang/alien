@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3918,34 +3920,109 @@ pub fn xa_air_pwf_ro_rt_ok_p(rtn: Val) -> Val {
                 string_eq_at(rtn, 0, "rt_prim_oob"),
                 || al_or(
                     string_eq_at(rtn, 0, "rt_w1d_err_"),
-                    || (
-                        (rtn == "rt_sb_stack_err") ||
-                        (
-                            (rtn == "rt_b_u8_vec_ref") ||
-                            (
-                                (rtn == "rt_b_i32_vec_ref") ||
-                                (
-                                    (rtn == "rt_b_u8_vec_u16_at") ||
-                                    (
-                                        (rtn == "rt_b_u8_vec_u32_at") ||
-                                        (
-                                            (rtn == "rt_b_u8_vec_u56_at") ||
-                                            (
-                                                (rtn == "rt_b_u8_vec_len") ||
-                                                (
-                                                    (rtn == "rt_b_i32_vec_len") ||
-                                                    ((rtn == "rt_b_i64_vec_len") || ((rtn == "rt_b_f64_vec_len") || (rtn == "rt_b_f32_vec_len")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
+                    || if (rtn == "rt_sb_stack_err") {
+                        true
+                    } else {
+                        xa_set_has(
+                            rtn,
+                            " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
                         )
-                    )
+                    }
                 )
             )
         )
+    } else {
+        None
+    }
+}
+
+/// True when `insts[i..n)` contains an `l.mul` (high-latency multiply or multi-LEA chain).
+// local
+fn xa_air_opt_l_ic_has_mul_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else if al_truthy(&({
+        let o = xa_air_inst_op(al_vec_ref(insts, i));
+        ((if stringp(o) { o } else { o.to_string() }) == "l.mul")
+    })) {
+        true
+    } else {
+        xa_air_opt_l_ic_has_mul_p(insts, al_wrap((i + 1)), n)
+    }
+}
+
+/// True when `op` is an ordered comparison (threshold/monotonic guard rather than equality).
+// local
+fn xa_air_opt_l_ic_ord_cmp_p(op: Val) -> Val {
+    xa_set_has(op, " l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge ")
+}
+
+/// Find the single-destination instruction in `insts[i..n)` defining SSA name `nm`, else nil.
+// local
+fn xa_air_opt_l_ic_find_def(insts: Val, i: Val, n: Val, nm: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        if (pairp(ds) && tail(ds).is_none() && (xa_air_v_dst_name(head(ds)) == nm)) {
+            ins
+        } else {
+            xa_air_opt_l_ic_find_def(insts, al_wrap((i + 1)), n, nm)
+        }
+    }
+}
+
+/// True when any `(var v)` in `bypass-args` is tested by `cmp-args` and consumed inside `arm-insts`.
+// local
+fn xa_air_opt_l_ic_self_guard_p(bypass_args: Val, cmp_args: Val, arm_insts: Val, na: Val) -> Val {
+    if bypass_args.is_none() {
+        None
+    } else if (al_eq(xa_air_v_op_tag(head(bypass_args)), sym("var")) &&
+        al_truthy(&({
+            let vn = xa_air_v_op_arg1(head(bypass_args));
+            if al_truthy(&(xa_air_w13b_flat_ops_has_var_p(cmp_args, vn))) {
+                xa_air_opt_l_ic_vec_uses_p(arm_insts, 0, na, vn)
+            } else {
+                None
+            }
+        }))) {
+        true
+    } else {
+        xa_air_opt_l_ic_self_guard_p(tail(bypass_args), cmp_args, arm_insts, na)
+    }
+}
+
+/// Refuse triangle if-conversion on a threshold-guarded multiplicative recurrence (`if (v <= MAX) v = f_mul(v, ...)`)
+/// where `cmov` adds a cycle to the serial loop-carried critical path and speculatively runs the multiply.
+pub fn xa_air_opt_l_ic_mul_guard_p(blk: Val, arm_insts: Val, c_name: Val, bypass_args: Val) -> Val {
+    let na = arm_insts.len();
+    if (na > 0) {
+        if al_truthy(&(xa_air_opt_l_ic_has_mul_p(arm_insts, 0, na))) {
+            {
+                let pi = xa_air_blk_insts(blk);
+                let ci = xa_air_opt_l_ic_find_def(pi, 0, pi.len(), c_name);
+                let co = if ci.is_none() {
+                    ""
+                } else {
+                    {
+                        let o = xa_air_inst_op(ci);
+                        if stringp(o) {
+                            o
+                        } else {
+                            o.to_string()
+                        }
+                    }
+                };
+                if al_truthy(&(xa_air_opt_l_ic_ord_cmp_p(co))) {
+                    xa_air_opt_l_ic_self_guard_p(bypass_args, xa_air_inst_args(ci), arm_insts, na)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
     } else {
         None
     }

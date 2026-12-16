@@ -2743,7 +2743,7 @@ private func xaAirOptLIcStripInst(_ ins: Any?) -> Any? {
 }
 
 /// True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-private func xaAirOptLIcVecUsesP(_ insts: Any?, _ i: Any?, _ n: Any?, _ nm: Any?) -> Any? {
+func xaAirOptLIcVecUsesP(_ insts: Any?, _ i: Any?, _ n: Any?, _ nm: Any?) -> Any? {
     if i >= n {
         return nil
     } else if (xaAirW13bFlatOpsHasVarP(xaAirInstArgs(insts[Int(i)]), nm)) != nil {
@@ -3210,7 +3210,7 @@ private func xaAirOptLIcTryBlk(_ blk: Any?, _ b: Any?, _ blocks: Any?, _ blkidx:
                 let bj = be
                 let jps = xaAirBlkParams(bj)
                 let ti = xaAirBlkInsts(bt)
-                if (pairp(jps) && xaListLen(jps) <= 2) {
+                if (pairp(jps) && xaListLen(jps) <= 2 && !((xaAirOptLIcMulGuardP(blk, ti, cName, eEa)) != nil)) {
                     let tm1 = xaAirOptLIcArmTypes(ti, 0, Int64(ti.count), [:])
                     let fm1 = xaAirOptLIcArmFix(ti, 0, Int64(ti.count), valtbl, [:])
                     let sr = xaAirOptLIcBuildSels(cOp, jps, tj.1, eEa, src, valtbl, blkidx, tm1, fm1, n, used, nil, nil)
@@ -3240,7 +3240,7 @@ private func xaAirOptLIcTryBlk(_ blk: Any?, _ b: Any?, _ blocks: Any?, _ blkidx:
                 let bj = bt
                 let jps = xaAirBlkParams(bj)
                 let ei = xaAirBlkInsts(be)
-                if (pairp(jps) && xaListLen(jps) <= 2) {
+                if (pairp(jps) && xaListLen(jps) <= 2 && !((xaAirOptLIcMulGuardP(blk, ei, cName, tEa)) != nil)) {
                     let tm1 = xaAirOptLIcArmTypes(ei, 0, Int64(ei.count), [:])
                     let fm1 = xaAirOptLIcArmFix(ei, 0, Int64(ei.count), valtbl, [:])
                     let sr = xaAirOptLIcBuildSels(cOp, jps, tEa, ej.1, src, valtbl, blkidx, tm1, fm1, n, used, nil, nil)

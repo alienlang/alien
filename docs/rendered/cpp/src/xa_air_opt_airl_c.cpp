@@ -3879,7 +3879,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when any instruction in `insts[i..n-1]` uses `(var nm)`.
-// local
 [[nodiscard]] AlVal xa_air_opt_l_ic_vec_uses_p(auto insts, auto i, auto n, auto nm) {
   if (i >= n) {
     return nullptr;
@@ -4570,7 +4569,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto bj = be;
         const auto jps = xa_air_blk_params(bj);
         const auto ti = xa_air_blk_insts(bt);
-        if (al_is_pair(jps) && (xa_list_len(jps) <= int64_t{2})) {
+        if (al_is_pair(jps) &&
+          (xa_list_len(jps) <= int64_t{2}) &&
+          (!(al_truthy(xa_air_opt_l_ic_mul_guard_p(blk, ti, c_name, e_ea))))) {
           const auto tm1 = xa_air_opt_l_ic_arm_types(ti, int64_t{0}, al_len(ti), AlMap{});
           const auto fm1 = xa_air_opt_l_ic_arm_fix(ti, int64_t{0}, al_len(ti), valtbl, AlMap{});
           const auto sr = xa_air_opt_l_ic_build_sels(
@@ -4625,7 +4626,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto bj = bt;
         const auto jps = xa_air_blk_params(bj);
         const auto ei = xa_air_blk_insts(be);
-        if (al_is_pair(jps) && (xa_list_len(jps) <= int64_t{2})) {
+        if (al_is_pair(jps) &&
+          (xa_list_len(jps) <= int64_t{2}) &&
+          (!(al_truthy(xa_air_opt_l_ic_mul_guard_p(blk, ei, c_name, t_ea))))) {
           const auto tm1 = xa_air_opt_l_ic_arm_types(ei, int64_t{0}, al_len(ei), AlMap{});
           const auto fm1 = xa_air_opt_l_ic_arm_fix(ei, int64_t{0}, al_len(ei), valtbl, AlMap{});
           const auto sr = xa_air_opt_l_ic_build_sels(

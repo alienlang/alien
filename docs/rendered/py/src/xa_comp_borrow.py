@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 181 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -674,6 +674,25 @@ def xa_air_ptw_sk_uniform(sk):
             return None
     elif mapp(sk):
         return xa_air_ptw_kmap_uniform(map_keys(sk), sk, None)
+    else:
+        return None
+
+# True when any entry of `kmap` over keys `ks` has kind `'strbuf`.
+# local
+def xa_air_ptw_kmap_has_sb_p(ks, kmap):
+    if (ks is None):
+        return None
+    elif al_eq(kmap.get(head(ks)), sym("strbuf")):
+        return True
+    else:
+        return xa_air_ptw_kmap_has_sb_p(tail(ks), kmap)
+
+# True when PTW kind descriptor `sk` includes `'strbuf` (whose cold push slow path may reallocate and trigger GC).
+def xa_air_ptw_sk_has_sb_p(sk):
+    if al_eq(sk, sym("strbuf")):
+        return True
+    elif mapp(sk):
+        return xa_air_ptw_kmap_has_sb_p(map_keys(sk), sk)
     else:
         return None
 
@@ -2347,7 +2366,14 @@ def xa_air_opt_loop_wbce_ptw_insts_p(insts, i: int, n: int, cold_p, uses):
                 lambda rtn:
                     al_or(
                         xa_air_ptw_trap_rt_p(rtn),
-                        lambda: al_or(xa_air_ptw_fbip_rt_p(rtn), lambda: xa_air_ptw_ro_rt_p(rtn))
+                        lambda: al_or(
+                            (
+                                al_bool((not al_eq(xa_air_pwf_rt_kind(rtn), sym("strbuf"))))
+                                if al_truthy(xa_air_ptw_fbip_rt_p(rtn))
+                                else None
+                            ),
+                            lambda: xa_air_ptw_ro_rt_p(rtn)
+                        )
                     )
             )(xa_air_v_callee_name(args)))):
             return xa_air_opt_loop_wbce_ptw_insts_p(insts, al_wrap((i + 1)), n, cold_p, uses)
@@ -2569,6 +2595,7 @@ def xa_air_ptw_root_prov_insts(insts, i: int, n: int, cold_ok, st, env, uses, va
             mv = (None if ((va is None) or (vb is None)) else xa_air_ptw_meet_val(st.get(va), st.get(vb)))
             return xa_air_ptw_root_prov_insts(insts, al_wrap((i + 1)), n, cold_ok, (xa_air_pwf_kill(st, dst) if (mv is None) else map_put(st, dst, mv)), env, uses, valtbl)
         elif (al_equal(op, "call.rt") and al_truthy(xa_air_ptw_fbip_rt_p(xa_air_v_callee_name(args)))):
+            fk = xa_air_pwf_rt_kind(xa_air_v_callee_name(args))
             v = (xa_air_pwf_var(nth(1, args)) if (pairp(args) and pairp(tail(args))) else None)
             ve = (None if (v is None) else st.get(v))
             exp_ok = (
@@ -2576,10 +2603,11 @@ def xa_air_ptw_root_prov_insts(insts, i: int, n: int, cold_ok, st, env, uses, va
                 if al_truthy(cold_ok)
                 else None
             )
+            base_st = ({} if al_eq(fk, sym("strbuf")) else st)
             if (ve is None):
                 return {}
             else:
-                return xa_air_ptw_root_prov_insts(insts, al_wrap((i + 1)), n, exp_ok, (st if (dst is None) else map_put(st, dst, ve)), env, uses, valtbl)
+                return xa_air_ptw_root_prov_insts(insts, al_wrap((i + 1)), n, exp_ok, (base_st if (dst is None) else map_put(base_st, dst, ve)), env, uses, valtbl)
         elif (al_truthy(xa_air_pwf_safe_inst_p(ins)) or
             al_truthy(xa_air_ptw_ovf_alu_p(op)) or
             (al_equal(op, "call.rt") and
@@ -2604,7 +2632,8 @@ def xa_air_ptw_root_prov_insts(insts, i: int, n: int, cold_ok, st, env, uses, va
                 )
                 cv = (None if (c0 is None) else xa_air_pwf_var(c0))
                 ve = (None if (cv is None) else st.get(cv))
-                st1 = (st if (dst is None) else (map_put(st, dst, ve) if (not (ve is None)) else xa_air_pwf_kill(st, dst)))
+                base_st = ({} if al_truthy(xa_air_ptw_sk_has_sb_p(cr[3])) else st)
+                st1 = (base_st if (dst is None) else (map_put(base_st, dst, ve) if (not (ve is None)) else xa_air_pwf_kill(base_st, dst)))
                 return xa_air_ptw_root_prov_insts(insts, al_wrap((i + 1)), n, None, st1, env, uses, valtbl)
             elif (cn in ro_fns):
                 return xa_air_ptw_root_prov_insts(insts, al_wrap((i + 1)), n, None, xa_air_ptw_kill_dsts(xa_air_inst_dsts(ins), st), env, uses, valtbl)
@@ -2746,7 +2775,8 @@ def xa_air_ptw_root_xfer(insts, i: int, n: int, cold_ok, st, env, uses, valtbl, 
                 if al_truthy(cold_ok)
                 else None
             )
-            st1 = ((st if (dst is None) else map_put(st, dst, ve)) if al_truthy(ok) else {})
+            base_st = ({} if al_eq(fk, sym("strbuf")) else st)
+            st1 = ((base_st if (dst is None) else map_put(base_st, dst, ve)) if al_truthy(ok) else {})
             return xa_air_ptw_root_xfer(insts, al_wrap((i + 1)), n, exp_ok, st1, env, uses, valtbl, rw_p, nrt, (cons(ins, acc) if al_truthy(rw_p) else acc))
         elif (al_truthy(xa_air_pwf_safe_inst_p(ins)) or
             al_truthy(xa_air_ptw_ovf_alu_p(op)) or
@@ -2763,7 +2793,8 @@ def xa_air_ptw_root_xfer(insts, i: int, n: int, cold_ok, st, env, uses, valtbl, 
             ok = (xa_air_ptw_call_args_ok_p(cr[1], tail(args), st, cr[3]) if (not (cr is None)) else None)
             if al_truthy(ok):
                 rk = retp.get(cn)
-                st1 = ({} if (cn in ext_tc) else (st if (dst is None) else (xa_air_pwf_kill(st, dst) if (rk is None) else map_put(st, dst, cons(rk, None)))))
+                base_st = ({} if al_truthy(xa_air_ptw_sk_has_sb_p(cr[3])) else st)
+                st1 = ({} if (cn in ext_tc) else (base_st if (dst is None) else (xa_air_pwf_kill(base_st, dst) if (rk is None) else map_put(base_st, dst, cons(rk, None)))))
                 nins = (
                     xa_air_mk_inst(
                         xa_air_inst_dsts(ins),
@@ -2938,6 +2969,16 @@ def xa_air_ptw_root_unexp_fbox_p(blocks, b: int, nb: int, nent, uses, valtbl):
         else:
             return xa_air_ptw_root_unexp_fbox_p(blocks, al_wrap((b + 1)), nb, nent, uses, valtbl)
 
+# True when any site in `sites` has kind `'strbuf`.
+# local
+def xa_air_ptw_sites_has_sb_p(sites):
+    if (sites is None):
+        return None
+    elif al_eq(nth(5, head(sites)), sym("strbuf")):
+        return True
+    else:
+        return xa_air_ptw_sites_has_sb_p(tail(sites))
+
 # Analyze one non-`twins` function as a root (exit-allocating) PTW candidate; returns `(rec psites exits nent)` or nil.
 # local
 def xa_air_ptw_root_analyze(fn, all_names, env):
@@ -3024,6 +3065,7 @@ def xa_air_ptw_root_analyze(fn, all_names, env):
             uses = xa_air_pwf_uses(blocks, 0, nb, {})
             sites = xa_air_pwf_sites(blocks, 0, nb, preds, defs, uses, blkidx, None)
             if ((not al_truthy(xa_air_ptw_sites_kind_ok_p(sites))) or
+                (al_truthy(xa_air_ptw_sites_has_sb_p(sites)) and (xa_list_len(sites) < 4)) or
                 ((xa_list_len(sites) < 2) and
                     (not al_truthy(xa_air_ptw_root_has_twin_call_p(blocks, 0, nb, twins))))):
                 return None
@@ -3054,7 +3096,8 @@ def xa_air_ptw_root_analyze(fn, all_names, env):
                         return None
                     else:
                         psites = xa_air_ptw_root_proven_sites(sites, head(vp), None)
-                        if ((xa_list_len(psites) < 2) and (tail(vp) < 1)):
+                        if (((xa_list_len(psites) < 2) and (tail(vp) < 1)) or
+                            (al_truthy(xa_air_ptw_sk_has_sb_p(km0)) and (xa_list_len(psites) < 4))):
                             return None
                         else:
                             nent = xa_air_ptw_name_entries(blocks, 0, nb, preds, head(vp), est, {}, {})
@@ -3123,15 +3166,19 @@ def xa_air_ptw_build_root_twin(rinfo, env):
         tfn2 = xa_air_opt_l_fn_core(xa_air_opt_rebuild_fn(tfn1, b2))
         return xa_air_opt_l_cfg_dce(xa_air_opt_bw_fn(xa_air_opt_licm_fn(xa_air_opt_l_fn_core(xa_air_opt_l_cfg_dce(tfn2)))))
 
-# Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` (`env = (twins ro-fns retp ext-tc)`).
-def xa_air_ptw_root_collect(fns, all_names, env, acc):
+# Collect root (exit-allocating) PTW candidates across `fns` not already in `twins` or `skip-m` (`env = (twins ro-fns retp ext-tc)`).
+def xa_air_ptw_root_collect(fns, all_names, env, skip_m, acc):
     if (fns is None):
         return acc
     else:
         fn = head(fns)
         nm = xa_air_fn_name(fn)
-        ri = (None if (nm in nth(0, env)) else xa_air_ptw_root_analyze(fn, all_names, env))
-        return xa_air_ptw_root_collect(tail(fns), all_names, env, (acc if (ri is None) else map_put(acc, nm, ri)))
+        ri = (
+            None
+            if ((nm in nth(0, env)) or (nm in skip_m))
+            else xa_air_ptw_root_analyze(fn, all_names, env)
+        )
+        return xa_air_ptw_root_collect(tail(fns), all_names, env, skip_m, (acc if (ri is None) else map_put(acc, nm, ri)))
 
 # Apply root PTW wrappers + twins across `fns`, appending newly built root twins onto `extra` (fail-closed if twin returns nil).
 def xa_air_ptw_root_apply(fns, roots, env, acc, extra):
@@ -3186,6 +3233,11 @@ def xa_air_ptw_cw_rt_sub(nm):
         al_equal(nm, "rt_fbip_u8_vec_set") or
         al_equal(nm, "rt_w1d_u8v_copy")):
         return 248
+    elif al_truthy(xa_set_has(
+        nm,
+        " rt_b_strbuf_new rt_b_strbuf_clear rt_b_strbuf_push_byte rt_b_strbuf_push_u16 rt_b_strbuf_push_u32 rt_b_strbuf_push_u56 rt_b_strbuf_push_u64 rt_b_strbuf_push_f32 rt_b_strbuf_push_f64 rt_b_strbuf_push_i64 "
+    )):
+        return 208
     else:
         return 0
 
@@ -3199,6 +3251,11 @@ def xa_air_ptw_cw_pass0_sub(nm):
         al_equal(nm, "rt_b_u8_vec_fill") or
         al_equal(nm, "rt_fbip_u8_vec_fill")):
         return 248
+    elif al_truthy(xa_set_has(
+        nm,
+        " rt_fbip_strbuf_clear rt_fbip_strbuf_push_byte rt_fbip_strbuf_push_u16 rt_fbip_strbuf_push_u32 rt_fbip_strbuf_push_u56 rt_fbip_strbuf_push_u64 rt_fbip_strbuf_push_f32 rt_fbip_strbuf_push_f64 rt_fbip_strbuf_push_i64 rt_fbip_strbuf_push_str rt_fbip_strbuf_push_slice rt_fbip_strbuf_push_backref rt_b_strbuf_push_str rt_b_strbuf_push_slice rt_b_strbuf_push_backref "
+    )):
+        return 208
     else:
         return 0
 
@@ -3503,7 +3560,8 @@ def xa_air_ptw_cw_match_cand(fn, fn_m, exp_m, top_fn):
                         al_num_eq(sub, 88) or
                         al_num_eq(sub, 136) or
                         al_num_eq(sub, 184) or
-                        al_num_eq(sub, 248)) and
+                        al_num_eq(sub, 248) or
+                        al_num_eq(sub, 208)) and
                     (xa_list_len(t3a) >= 2) and
                     al_eq(head(nth(1, t3a)), sym("blk-ref")) and
                     al_equal(str(nth(1, nth(1, t3a))), "ptw_go") and

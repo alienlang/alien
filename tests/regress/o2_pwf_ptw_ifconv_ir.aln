@@ -1,0 +1,106 @@
+;; regress: modes=o1,noa64
+;; Compiler IR and codegen assertions (with negative controls) for:
+;; (1) PWF read-only safe helpers vs GC-allocating i64-vec-ref exclusion,
+;; (2) strbuf PTW cloning (zero rt_w1d_vec_writable inside multi-site strbuf twin; multi-container GC-kill negative control),
+;; (3) threshold-guarded multiplicative recurrence keeping a branch instead of cmov in freestanding x86-64-none.
+
+;; Compile `src` with `-O2 --emit-air-l` and return the emitted AIR-L text.
+(def- emit-airl ((tag str) (src str)) -> str (!io !fs !exec)
+  (let* ((f (cat "/tmp/alien_sw250_" tag "_" (str (sys-time-ns)) ".aln"))
+         (o (cat f ".airl"))
+         (_w (write-file f src))
+         (r (sys-exec (list "./build/alien" "--file" f "-O2" "--emit-air-l" "--out" o) ""))
+         (txt (if (fx= (car r) 0) (read-file o) ""))
+         (_u1 (sys-unlink f))
+         (_u2 (if (fx= (car r) 0) (sys-unlink o) nil)))
+    txt))
+
+;; Slice the AIR-L text for function `fn-name` from `(func <fn-name> ` to the next `(func ` or EOF.
+(def- slice-fn ((txt str) (fn-name str)) -> str
+  (let* ((pat (cat "(func " fn-name " "))
+         (p0 (string-find txt pat 0)))
+    (if (fx< p0 0)
+      ""
+      (let ((p1 (string-find txt "\n  (func " (fx+ p0 (len pat)))))
+        (if (fx< p1 0) (sub txt p0 (len txt)) (sub txt p0 p1))))))
+
+;; Check Task 1 positive (u8-vec-u32-at keeps PWF proof) and negative (i64-vec-ref breaks PWF proof due to BigInt GC).
+(def- check-pwf-safe () -> list (!io !fs !exec)
+  (let* ((src (cat "(def- pos-u8 ((dst !u8-vec) (src &u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+                   "  (if (fx>= i n) dst\n"
+                   "    (let* (((d1 !u8-vec) (u8-vec-set dst i (fxand (u8-vec-u32-at src i) 255)))\n"
+                   "           ((d2 !u8-vec) (u8-vec-set d1 (fx+ i 1) (fxand (u8-vec-u16-at src i) 255))))\n"
+                   "      (pos-u8 d2 src (fx+ i 2) n))))\n"
+                   "(def- neg-i64 ((dst !u8-vec) src (i i64) (n i64)) -> !u8-vec\n"
+                   "  (if (fx>= i n) dst\n"
+                   "    (let* (((d1 !u8-vec) (u8-vec-set dst i 1))\n"
+                   "           (b (i64-vec-ref src i))\n"
+                   "           ((d2 !u8-vec) (u8-vec-set d1 (fx+ i 1) (if (null b) 2 3))))\n"
+                   "      (neg-i64 d2 src (fx+ i 2) n))))\n"
+                   "(def main ()\n"
+                   "  (let* (((u !u8-vec) (pos-u8 (u8-vec-make 64 0) (u8-vec-make 64 3) 0 60))\n"
+                   "         ((w !u8-vec) (neg-i64 (u8-vec-make 64 0) (i64-vec-make 64 0) 0 60)))\n"
+                   "    (fx+ (u8-vec-ref u 0) (u8-vec-ref w 0))))\n"))
+         (txt (emit-airl "pwfsafe" src))
+         (pos-tw (slice-fn txt "pos-u8__pwf"))
+         (neg-tw (slice-fn txt "neg-i64__pwf")))
+    (list (and (fx> (len pos-tw) 0) (fx< (string-find pos-tw "rt_w1d_vec_writable" 0) 0))
+          (fx= (len neg-tw) 0))))
+
+;; Check Task 2 positive (multi-site strbuf twin elides rt_w1d_vec_writable) and negative (multi-container GC kill).
+(def- check-strbuf-ptw () -> list (!io !fs !exec)
+  (let* ((src (cat "(def- sb-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf\n"
+                   "  (if (fx>= i n) sb\n"
+                   "    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand i 255)))\n"
+                   "           ((s2 !strbuf) (strbuf-push-byte! s1 65))\n"
+                   "           ((s3 !strbuf) (strbuf-push-byte! s2 66))\n"
+                   "           ((s4 !strbuf) (strbuf-push-byte! s3 67)))\n"
+                   "      (sb-loop s4 (fx+ i 1) n))))\n"
+                   "(def- sb-u8-bad ((sb !strbuf) (v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+                   "  (if (fx>= i n) v\n"
+                   "    (let* (((s1 !strbuf) (strbuf-push-byte! sb 65))\n"
+                   "           ((s2 !strbuf) (strbuf-push-byte! s1 66))\n"
+                   "           ((s3 !strbuf) (strbuf-push-byte! s2 67))\n"
+                   "           ((v1 !u8-vec) (u8-vec-set v (fxand i 15) 9)))\n"
+                   "      (sb-u8-bad s3 v1 (fx+ i 1) n))))\n"
+                   "(def- mixk ((v !u8-vec) (sb !strbuf) (i i64) (n i64)) -> !u8-vec\n"
+                   "  (if (fx>= i n) v\n"
+                   "    (let* (((s2 !strbuf) (sb-loop sb 0 3))\n"
+                   "           ((v1 !u8-vec) (u8-vec-set v (fxmod i 64) (fxand i 255)))\n"
+                   "           ((v2 !u8-vec) (u8-vec-set v1 (fxmod (fx+ i 7) 64) 9))\n"
+                   "           ((v3 !u8-vec) (u8-vec-set v2 (fxmod (fx+ i 9) 64) 7)))\n"
+                   "      (mixk v3 s2 (fx+ i 1) n))))\n"
+                   "(def main ()\n"
+                   "  (let* ((s (strbuf-to-str (sb-loop (strbuf-new 8) 0 100)))\n"
+                   "         (v (sb-u8-bad (strbuf-new 8) (u8-vec-make 16 0) 0 100))\n"
+                   "         (m (mixk (u8-vec-make 64 0) (strbuf-new 8) 0 10)))\n"
+                   "    (fx+ (len s) (fx+ (u8-vec-ref v 0) (u8-vec-ref m 0)))))\n"))
+         (txt (emit-airl "sbptw" src))
+         (sb-tw (slice-fn txt "sb-loop__pwf"))
+         (bad-tw (slice-fn txt "sb-u8-bad__pwf"))
+         (mix-tw (slice-fn txt "mixk__pwf")))
+    (list (and (fx> (len sb-tw) 0) (fx< (string-find sb-tw "rt_w1d_vec_writable" 0) 0))
+          (fx= (len bad-tw) 0)
+          (fx= (len mix-tw) 0))))
+
+;; Check Task 3 in freestanding x86-64-none: scan_dec_exp loop keeps jg branch (no cmovle on mul recurrence)
+;; while non-mul triangle (cmove on '+' sign skip) remains branchless.
+(def- check-ifconv-mul-guard () -> list (!io !fs !exec)
+  (let* ((o (cat "/tmp/alien_sw250_exp_" (str (sys-time-ns)) ".o"))
+         (c (sys-exec (list "./build/alien" "--target" "x86-64-none" "-O2" "--file" "bench/alien_s/leaves.aln"
+                            "--out-obj" o "--sym-prefix" "as_" "--leaf-align" "16" "--verify-ir"
+                            "--ir-verify-bin" "./build/alien-ir-verify") ""))
+         (d (if (fx= (car c) 0)
+              (sys-exec (list "/usr/bin/objdump" "-d" "--disassemble=as_scan_dec_exp" o) "")
+              (list 1 "" "")))
+         (_u (if (fx= (car c) 0) (sys-unlink o) nil))
+         (asm (cadr d)))
+    (list (fx= (car c) 0)
+          (fx< (string-find asm "cmovle" 0) 0)
+          (fx>= (string-find asm "cmove" 0) 0)
+          (fx>= (string-find asm "\tjg" 0) 0))))
+
+(def main () -> list (!io !fs !exec)
+  (list (check-pwf-safe)
+        (check-strbuf-ptw)
+        (check-ifconv-mul-guard)))

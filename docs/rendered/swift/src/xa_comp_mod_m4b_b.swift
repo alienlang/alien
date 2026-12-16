@@ -3611,11 +3611,11 @@ func xaAirPwfPtwParPrep(_ hfuncs: Any?, _ dataKinds: Any?, _ modData: Any?, _ fl
             }())
             let mid = xaAirPtwModPassSafe(pre, modData)
             if mid == pre {
-                return [hfuncs, nil, nil]
+                return [pt.1, xaAirIpaSvnmPromoteX64(pre), nil]
             } else {
                 let keep = xaAirPwfPtwChained(mid, xaAirPwfPtwTwinSet(mid, allM, [:]), [:])
                 if Int64(keep.count) == 0 {
-                    return [hfuncs, nil, nil]
+                    return [pt.1, xaAirIpaSvnmPromoteX64(pre), nil]
                 } else {
                     let mk = xaAirPwfPtwFilterMark(mid, allM, keep, xaAirWproofFnMapAdd(pre, [:]), nil, nil)
                     let lfns1 = xaAirIpaSvnmPromoteX64(mk.0)

@@ -2641,7 +2641,7 @@ fun xaAirOptGvnFilterStore(av: Any?, op: Any?, args: Any?, valtbl: Any?): Any? {
 }
 
 private fun xaAirPtwKindOkP(k: Any?): Any? {
-    return (k == "i64" || k == "f64" || k == "i32" || k == "f32" || k == "u8")
+    return (k == "i64" || k == "f64" || k == "i32" || k == "f32" || k == "u8" || k == "strbuf")
 }
 
 private fun xaAirPtwKindStr(k: Any?): Any? {
@@ -2660,6 +2660,9 @@ private fun xaAirPtwKindStr(k: Any?): Any? {
         }
         k == "u8" -> {
             return "u8-vec"
+        }
+        k == "strbuf" -> {
+            return "strbuf"
         }
         else -> {
             return null
@@ -2680,16 +2683,10 @@ private fun xaAirPtwTrapRtP(rtn: Any?): Any? {
 // any returning path, so the entry `rt_w1d_vec_writable` proof holds; `rt_b_vec_ref` is excluded because raw-f64
 // structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
 private fun xaAirPtwRoRtP(rtn: Any?): Any? {
-    return (stringp(rtn) &&
-        (rtn == "rt_b_u8_vec_ref" ||
-            rtn == "rt_b_i32_vec_ref" ||
-            rtn == "rt_b_u8_vec_u16_at" ||
-            rtn == "rt_b_u8_vec_u32_at" ||
-            rtn == "rt_b_u8_vec_u56_at" ||
-            rtn == "rt_b_char_code_at" ||
-            rtn == "rt_b_u8_vec_eq_range" ||
-            rtn == "rt_b_car" ||
-            rtn == "rt_b_cdr"))
+    return xaSetHas(
+        rtn,
+        " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "
+    )
 }
 
 private fun xaAirPtwFbipRtP(rtn: Any?): Any? {
@@ -3229,16 +3226,17 @@ private fun xaAirPtwXferInsts(insts: Any?, i: Any?, n: Any?, st: Any?, cands: An
                             return Pair(null, st)
                         } else {
                             val rk = retp[cn]
+                            val baseSt = if (xaAirPtwSkHasSbP(cr[3]) != null) emptyMap() else st
                             val st1 = run {
                                 when {
                                     dst == null -> {
-                                        st
+                                        baseSt
                                     }
                                     rk == null -> {
-                                        xaAirPwfKill(st, dst)
+                                        xaAirPwfKill(baseSt, dst)
                                     }
                                     else -> {
-                                        (st + (dst to Pair(rk, null)))
+                                        (baseSt + (dst to Pair(rk, null)))
                                     }
                                 }
                             }
@@ -3269,7 +3267,8 @@ private fun xaAirPtwXferInsts(insts: Any?, i: Any?, n: Any?, st: Any?, cands: An
                 if (!(ok != null)) {
                     return Pair(null, st)
                 } else {
-                    val st1 = if (dst == null) st else (st + (dst to ve))
+                    val baseSt = if (fk == "strbuf") emptyMap() else st
+                    val st1 = if (dst == null) baseSt else (baseSt + (dst to ve))
                     return xaAirPtwXferInsts(insts, i + 1L, n, st1, cands, roFns, retp)
                 }
             }
@@ -3646,7 +3645,9 @@ private fun xaAirPtwSelectTwins(ks: Any?, cands: Any?, called: Any?, acc: Any?):
         val r = cands[nm]
         val fn = r[0]
         val blks = xaAirFnBlocks(fn)
-        val worth = (called.containsKey(nm) || pairp(r[5]) || (xaAirPtwHasLoopP(blks, 0L, blks.size)) != null)
+        val hasLp = xaAirPtwHasLoopP(blks, 0L, blks.size)
+        val nsites = xaListLen(r[4])
+        val worth = if (xaAirPtwSkHasSbP(r[3]) != null) ((hasLp != null && nsites >= 3L) || nsites >= 6L) else (called.containsKey(nm) || pairp(r[5]) || hasLp != null)
         return xaAirPtwSelectTwins(ks.second, cands, called, if (worth != null) (acc + (nm to r)) else acc)
     }
 }
@@ -5703,7 +5704,7 @@ fun xaAirPtwModPass(fns: Any?, modData: Any?): Any? {
     }
     val extTc = if (conv.size == 0L) emptyMap() else xaAirPtwExtTcSet(conv, roFns, emptyMap(), 16L)
     val renv = listOf(twins, roFns, retp, extTc)
-    val roots = xaAirPtwRootCollect(fns, allNames, renv, emptyMap())
+    val roots = xaAirPtwRootCollect(fns, allNames, renv, conv, emptyMap())
     val f1 = if (twins.size == 0L) fns else xaAirPtwApplyFns(fns, twins, conv, roFns, retp, null, null)
     if (roots.size == 0L) {
         return f1
