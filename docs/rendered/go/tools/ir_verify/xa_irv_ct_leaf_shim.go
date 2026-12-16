@@ -1673,7 +1673,7 @@ func xclShimCallKind(arch string, pol any, tnm any) any {
 		} else if (alEqual(tnm, "__xa_a64_tramp_tc_rest") &&
 			(alEq(sub, alSym("exit")) || alEq(sub, alSym("catch-r")))) {
 			return alSym("tc-rest")
-		} else if (alEqual(tnm, "rt_ffi_set_last_err_val") &&
+		} else if ((alEqual(tnm, "rt_ffi_set_last_err_val") || alEqual(tnm, "rt_ffi_set_last_err_val_h")) &&
 			(alEq(sub, alSym("catch-f")) || alEq(sub, alSym("catch-r")))) {
 			return alSym("cleanup-err")
 		} else if (alEqual(tnm, "rt_arena_unwind_to_depth") &&
@@ -1712,7 +1712,7 @@ func xclShimCallKind(arch string, pol any, tnm any) any {
 		} else {
 			return alSym("export")
 		}
-	} else if alEqual(tnm, "rt_ffi_set_last_err_val") {
+	} else if (alEqual(tnm, "rt_ffi_set_last_err_val") || alEqual(tnm, "rt_ffi_set_last_err_val_h")) {
 		return alSym("cleanup-err")
 	} else if alEqual(tnm, "rt_arena_unwind_to_depth") {
 		return alSym("cleanup-arena")

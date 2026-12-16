@@ -8480,8 +8480,7 @@ pub fn xa_be_wasm_build_rt_mode(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flb
     } else {
         r3a
     };
-    let r3 = if (al_truthy(&(xa_tgt_impl_has_p(r0, "rt_ffi_handle_take"))) ||
-            al_truthy(&(xa_tgt_impl_has_p(r0, "rt_ffi_handle_new")))) {
+    let r3 = if al_truthy(&(xa_tgt_impl_has_p(r0, "rt_ffi_handle_take"))) {
         cons("rt_ffi_handle_poison_busy", r3b)
     } else {
         r3b

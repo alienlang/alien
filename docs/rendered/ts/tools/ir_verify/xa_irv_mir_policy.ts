@@ -1127,10 +1127,13 @@ function xavAmirRtFfiAllowP(lbl: string): boolean {
               (
                 al_equal(lbl, "rt_ffi_set_last_err_val") ||
                 (
-                  al_equal(lbl, "rt_ffi_skip_json_ws") ||
+                  al_equal(lbl, "rt_ffi_set_last_err_val_h") ||
                   (
-                    al_equal(lbl, "rt_ffi_span_eq") ||
-                    (al_equal(lbl, "rt_ffi_state_get") || al_equal(lbl, "rt_ffi_state_set"))
+                    al_equal(lbl, "rt_ffi_skip_json_ws") ||
+                    (
+                      al_equal(lbl, "rt_ffi_span_eq") ||
+                      (al_equal(lbl, "rt_ffi_state_get") || al_equal(lbl, "rt_ffi_state_set"))
+                    )
                   )
                 )
               )
@@ -2545,6 +2548,7 @@ function xavAmirRtArityFfi(nm: string): bigint {
           return 0n;
         } else if ((al_equal(nm, "rt_ffi_secret_alloc") ||
           al_equal(nm, "rt_ffi_set_last_err_val") ||
+          al_equal(nm, "rt_ffi_set_last_err_val_h") ||
           al_equal(nm, "rt_ffi_state_set"))) {
           return 1n;
         } else if (al_equal(nm, "rt_ffi_set_last_err")) {

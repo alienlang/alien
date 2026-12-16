@@ -1508,7 +1508,8 @@ fun xclShimCallKind(arch: String, pol: Any?, tnm: Any?): Any? {
                 (tnm == "__xa_a64_tramp_tc_rest" && (sub == "exit" || sub == "catch-r")) -> {
                     return "tc-rest"
                 }
-                (tnm == "rt_ffi_set_last_err_val" && (sub == "catch-f" || sub == "catch-r")) -> {
+                ((tnm == "rt_ffi_set_last_err_val" || tnm == "rt_ffi_set_last_err_val_h") &&
+                    (sub == "catch-f" || sub == "catch-r")) -> {
                     return "cleanup-err"
                 }
                 (tnm == "rt_arena_unwind_to_depth" && (sub == "catch-f" || sub == "catch-r")) -> {
@@ -1562,7 +1563,7 @@ fun xclShimCallKind(arch: String, pol: Any?, tnm: Any?): Any? {
                 return "export"
             }
         }
-        tnm == "rt_ffi_set_last_err_val" -> {
+        (tnm == "rt_ffi_set_last_err_val" || tnm == "rt_ffi_set_last_err_val_h") -> {
             return "cleanup-err"
         }
         tnm == "rt_arena_unwind_to_depth" -> {

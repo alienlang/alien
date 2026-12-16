@@ -254,7 +254,7 @@ func xaBeA64EmitExportCTramp(exportDecl any, libPfx any, tgtDesc any) any {
 	return xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, alStr(xaFfiExpAlienFn(exportDecl)))
 }
 
-// Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+// Emit the 6 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
 func xaBeA64EmitLibLifecycleWrappersOpt(libPfx any, ebP any) any {
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	savedRegs := xaAppendFast([]any{alCons(29, 32), alCons(30, 40)}, xaBeA64TrampRegPairs(19, 28, 48, nil))
@@ -430,7 +430,7 @@ func xaBeA64EmitRunTrimGc() any {
 	return reverse(a)
 }
 
-// Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+// Compatibility wrapper emitting all 19 AArch64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 func xaBeA64EmitLibLifecycleWrappers(libPfx any) any {
 	return xaBeA64EmitLibLifecycleWrappersOpt(libPfx, true)
 }

@@ -1382,6 +1382,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(lbl, "rt_ffi_secret_alloc") ||
             al_equal(lbl, "rt_ffi_set_last_err") ||
             al_equal(lbl, "rt_ffi_set_last_err_val") ||
+            al_equal(lbl, "rt_ffi_set_last_err_val_h") ||
             al_equal(lbl, "rt_ffi_skip_json_ws") ||
             al_equal(lbl, "rt_ffi_span_eq") ||
             al_equal(lbl, "rt_ffi_state_get") ||
@@ -2825,6 +2826,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return int64_t{0};
           } else if (al_equal(nm, "rt_ffi_secret_alloc") ||
             al_equal(nm, "rt_ffi_set_last_err_val") ||
+            al_equal(nm, "rt_ffi_set_last_err_val_h") ||
             al_equal(nm, "rt_ffi_state_set")) {
             return int64_t{1};
           } else if (al_equal(nm, "rt_ffi_set_last_err")) {

@@ -571,7 +571,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+/// Emit the 6 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
 [[nodiscard]] AlVal xa_be_a64_emit_lib_lifecycle_wrappers_opt(auto lib_pfx, auto eb_p) {
   const auto pfx = al_if(al_is_str(lib_pfx), [&]() { return lib_pfx; }, [&]() { return ""; });
   const auto saved_regs = xa_append_fast(
@@ -875,7 +875,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_reverse(a);
 }
 
-/// Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+/// Compatibility wrapper emitting all 19 AArch64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 [[nodiscard]] AlVal xa_be_a64_emit_lib_lifecycle_wrappers(auto lib_pfx) {
   return xa_be_a64_emit_lib_lifecycle_wrappers_opt(lib_pfx, true);
 }

@@ -9929,14 +9929,7 @@ func xaBeWasmBuildRtMode(td any, lmod any, cmod any, dm any, bcloFlbls any, bclo
 	r2 := func() any { if pairp(exps) { return xaBeWasmExpRoots(exps, r1) }; return r1 }()
 	r3a := func() any { if alTruthy(alGet(capsIn, "uses-ffi-cleanup")) { return alCons("rt_ffi_cleanup_unwind", r2) }; return r2 }()
 	r3b := func() any { if alTruthy(xaTgtImplHasP(r0, "rt_fbip_f64_vec_set")) { return alCons("rt_wasm_fbip_f64_vec_set_slow", r3a) }; return r3a }()
-	r3 := func() any {
-		if (alTruthy(xaTgtImplHasP(r0, "rt_ffi_handle_take")) ||
-			alTruthy(xaTgtImplHasP(r0, "rt_ffi_handle_new"))) {
-			return alCons("rt_ffi_handle_poison_busy", r3b)
-		} else {
-			return r3b
-		}
-	}()
+	r3 := func() any { if alTruthy(xaTgtImplHasP(r0, "rt_ffi_handle_take")) { return alCons("rt_ffi_handle_poison_busy", r3b) }; return r3b }()
 	r4 := func() any {
 		if alTruthy(alGet(capsIn, "uses-arena")) {
 			return xaAppendFast(

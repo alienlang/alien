@@ -1378,11 +1378,15 @@ func xaAcrCompileA64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let exps = (pairp(ffi) ? ffi.1 : nil)
             let cbs = xaFfiCollectCallbacks(cmod0b)
             let hasFfi = (exps != nil || exts != nil || cbs != nil)
+            let htakeP = xaObjRefsUseHtakeP(uRefs, bcloFlbls)
             let ebRoots = (libP1 != nil ? xaFfiEbRtRoots() : nil)
             let extraRoots = xaObjA64DarwinMainRoots(
                 appleP,
                 libP1,
-                xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
+                xaAppendFast(
+                    (htakeP != nil ? ["rt_ffi_set_last_err_val_h"] : nil),
+                    xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
+                )
             )
             let rtPr = xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
             let rtMod = rtPr.0
@@ -1409,8 +1413,14 @@ func xaAcrCompileA64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
                 xaAcrA64GcRunGate(xaObjA64RtTramps(pthreadP, (libP1 != nil || hasFfi != nil)), nil, nil),
                 pswap.1
             )
-            let expIr = xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, nil, xaBeA64UseLseP(cmod0b), nil)
-            let cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b))
+            let expIr = xaObjA64UseErrH(
+                htakeP,
+                xaObjA64EmitTrampsIndexed(exps, pfx, td1, fnLblMap, libP1, nil, xaBeA64UseLseP(cmod0b), nil)
+            )
+            let cbIr = xaObjA64UseErrH(
+                htakeP,
+                xaBeA64EmitCallbackTrampsLse(cbs, libP1, td1, fnLblMap, xaBeA64UseLseP(cmod0b))
+            )
             let saP = xaObjSaAnchorP(libP1, exps, cbs)
             let mainIr0 = ({
                 if libP1 != nil {
@@ -1421,15 +1431,18 @@ func xaAcrCompileA64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
                     return xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)
                 }
             }())
-            let entryIr = ({
-                if libP1 != nil {
-                    return xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), nil)
-                } else if saP != nil {
-                    return xaObjA64SaAnchorMain(mainIr0)
-                } else {
-                    return mainIr0
-                }
-            }())
+            let entryIr = xaObjA64UseErrH(
+                htakeP,
+                ({
+                    if libP1 != nil {
+                        return xaAcrLibShutdownGateA64(true, xaBeA64EmitLibLifecycleWrappers(pfx), nil)
+                    } else if saP != nil {
+                        return xaObjA64SaAnchorMain(mainIr0)
+                    } else {
+                        return mainIr0
+                    }
+                }())
+            )
             let codeAll = xaObjFlattenIrsRev(
                 [
                     entryIr,

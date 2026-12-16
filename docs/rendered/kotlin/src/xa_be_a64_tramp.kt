@@ -94,7 +94,7 @@ fun xaBeA64EmitExportCTramp(exportDecl: Any?, libPfx: Any?, tgtDesc: Any?): Any?
     return xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, xaFfiExpAlienFn(exportDecl).toString())
 }
 
-// Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
+// Emit the 6 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc.
 fun xaBeA64EmitLibLifecycleWrappersOpt(libPfx: Any?, ebP: Any?): Any? {
     val pfx = if (stringp(libPfx)) libPfx else ""
     val savedRegs = xaAppendFast(listOf(Pair(29L, 32L), Pair(30L, 40L)), xaBeA64TrampRegPairs(19L, 28L, 48L, null))
@@ -269,7 +269,7 @@ private fun xaBeA64EmitRunTrimGc(): Any? {
     return reverse(a)
 }
 
-// Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
+// Compatibility wrapper emitting all 19 AArch64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 fun xaBeA64EmitLibLifecycleWrappers(libPfx: Any?): Any? {
     return xaBeA64EmitLibLifecycleWrappersOpt(libPfx, true)
 }

@@ -760,7 +760,6 @@ private fun xaAirRtPalFfiErrorsAndPointers(): Any? {
             "->",
             null,
             listOf("attrs", "noguard"),
-            listOf("call-void", "rt_ffi_handle_poison_busy"),
             listOf(
                 "\$x8",
                 listOf("w", listOf("val->i64", "v"), "tg", listOf("and", "w", 7L)),
@@ -790,6 +789,16 @@ private fun xaAirRtPalFfiErrorsAndPointers(): Any? {
                     listOf("call-void", "rt_ffi_set_last_err", listOf("+", "fb", 16L), "fblen")
                 )
             )
+        ),
+        listOf(
+            "routine",
+            "rt_ffi_set_last_err_val_h",
+            listOf(listOf("v", "val")),
+            "->",
+            null,
+            listOf("attrs", "noguard"),
+            listOf("call-void", "rt_ffi_handle_poison_busy"),
+            listOf("call-void", "rt_ffi_set_last_err_val", "v")
         ),
         listOf(
             "routine",
@@ -4634,15 +4643,25 @@ private fun xaAirRtPalFfiState(): Any? {
                 )
             ),
             listOf(
-                "\$x9",
-                listOf("prev", listOf("\$x6", listOf("sym-addr", "rt_ffi_state_root"), 0L)),
-                listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_ffi_state_root")), 0L, "v"),
+                "impl",
                 listOf(
-                    "call-void",
-                    "rt_lib_drop_idle_if_ten",
-                    listOf("tc-load", "base"),
-                    "prev",
-                    listOf("val->i64", "v")
+                    "wasm32",
+                    listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_ffi_state_root")), 0L, "v")
+                ),
+                listOf(
+                    "portable",
+                    listOf(
+                        "\$x9",
+                        listOf("prev", listOf("\$x6", listOf("sym-addr", "rt_ffi_state_root"), 0L)),
+                        listOf("store", "val", listOf("i64->ptr", listOf("sym-addr", "rt_ffi_state_root")), 0L, "v"),
+                        listOf(
+                            "call-void",
+                            "rt_lib_drop_idle_if_ten",
+                            listOf("tc-load", "base"),
+                            "prev",
+                            listOf("val->i64", "v")
+                        )
+                    )
                 )
             ),
             listOf("ret", "v")

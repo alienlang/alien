@@ -72,12 +72,12 @@ def xa_macho_platform_id(os):
     else:
         raise RuntimeError(("xa-obj-macho-emit: unsupported Apple OS: " + str(os)))
 
-# Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 17.0.0 iOS/iOS-sim).
+# Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim).
 def xa_macho_default_minos(os):
     if al_equal(os, "darwin"):
         return xa_macho_pack_ver(14, 0, 0)
     else:
-        return xa_macho_pack_ver(17, 0, 0)
+        return xa_macho_pack_ver(16, 0, 0)
 
 # Map an ObjBundle section symbol (text, rodata, data, bss) to its 1-based Mach-O section ordinal.
 def xa_macho_sec_ord(sec, has_ro):

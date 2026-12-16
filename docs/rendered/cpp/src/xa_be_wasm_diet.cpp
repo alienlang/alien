@@ -13957,14 +13957,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto r2 = al_if(al_is_pair(exps), [&]() { return xa_be_wasm_exp_roots(exps, r1); }, [&]() { return r1; });
   const auto r3a = al_if(al_truthy(al_get(caps_in, "uses-ffi-cleanup")), [&]() { return al_cons("rt_ffi_cleanup_unwind", r2); }, [&]() { return r2; });
   const auto r3b = al_if(al_truthy(xa_tgt_impl_has_p(r0, "rt_fbip_f64_vec_set")), [&]() { return al_cons("rt_wasm_fbip_f64_vec_set_slow", r3a); }, [&]() { return r3a; });
-  const auto r3 = [&]() -> AlVal {
-    if (al_truthy(xa_tgt_impl_has_p(r0, "rt_ffi_handle_take")) ||
-      al_truthy(xa_tgt_impl_has_p(r0, "rt_ffi_handle_new"))) {
-      return al_cons("rt_ffi_handle_poison_busy", r3b);
-    } else {
-      return r3b;
-    }
-  }();
+  const auto r3 = al_if(al_truthy(xa_tgt_impl_has_p(r0, "rt_ffi_handle_take")), [&]() { return al_cons("rt_ffi_handle_poison_busy", r3b); }, [&]() { return r3b; });
   const auto r4 = [&]() -> AlVal {
     if (al_truthy(al_get(caps_in, "uses-arena"))) {
       return xa_append_fast(

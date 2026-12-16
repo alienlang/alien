@@ -2531,7 +2531,7 @@ def xal_ext_ensure_obj(target: str, topo_idxs: list[int], fvec: list[Any], ord_h
 # Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
 # local
 def xal_ext_link_plan_json(target: str, out_path: str, obj_path: str, parse_hits: int, parse_misses: int, obj_hit: bool, dbg_p: bool) -> str:
-    cmd = (["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", out_path] if al_equal(target, "aarch64-apple-ios") else (["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", out_path] if al_equal(target, "aarch64-apple-ios-sim") else ([
+    cmd = (["clang", "-arch", "arm64", "-mios-version-min=16.0", "-Wl,-dead_strip", out_path] if al_equal(target, "aarch64-apple-ios") else (["clang", "-arch", "arm64", "-mios-simulator-version-min=16.0", "-Wl,-dead_strip", out_path] if al_equal(target, "aarch64-apple-ios-sim") else ([
         "lld-link",
         "/nologo",
         "/debug:dwarf",

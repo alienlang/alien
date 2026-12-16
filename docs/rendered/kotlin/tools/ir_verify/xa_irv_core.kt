@@ -1591,6 +1591,7 @@ fun xavRtI64UnboxP(tgt: Any?): Any? {
         tgt == "rt_ffi_set_last_err" ||
         tgt == "rt_ffi_clear_last_err" ||
         tgt == "rt_ffi_set_last_err_val" ||
+        tgt == "rt_ffi_set_last_err_val_h" ||
         (stringp(tgt) && (stringEqAt(tgt, 0L, "rt_ffi_val_to_")) != null) ||
         xavAmirVecScratchSize(tgt) > 0L)
 }

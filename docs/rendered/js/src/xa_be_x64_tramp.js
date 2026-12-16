@@ -374,7 +374,7 @@ function xaBeX64EmitEbLifecycleWrappers(pfx) {
   ];
 }
 
-/** Emit the 5 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`. */
+/** Emit the 6 core C-ABI library lifecycle wrappers (plus 13 R2 ext-bytes wrappers when `eb-p`), `rt_lib_enter`, and `rt_lib_run_init_on_tc`. */
 function xaBeX64EmitLibLifecycleWrappersOpt(libPfx, ebP) {
   const pfx = (stringp(libPfx) ? libPfx : "");
   return xaAppendFast(
@@ -640,7 +640,7 @@ function xaBeX64EmitGsRunTrimGc() {
   ];
 }
 
-/** Compatibility wrapper emitting all 18 x86-64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes). */
+/** Compatibility wrapper emitting all 19 x86-64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes). */
 function xaBeX64EmitLibLifecycleWrappers(libPfx) {
   return xaBeX64EmitLibLifecycleWrappersOpt(libPfx, true);
 }

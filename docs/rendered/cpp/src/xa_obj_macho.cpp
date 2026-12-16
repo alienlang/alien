@@ -538,12 +538,12 @@ inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
   }
 }
 
-/// Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 17.0.0 iOS/iOS-sim).
+/// Return the default LC_BUILD_VERSION minos value for an Apple OS (14.0.0 macOS, 16.0.0 iOS/iOS-sim).
 [[nodiscard]] AlVal xa_macho_default_minos(auto os) {
   if (al_equal(os, "darwin")) {
     return xa_macho_pack_ver(int64_t{14}, int64_t{0}, int64_t{0});
   } else {
-    return xa_macho_pack_ver(int64_t{17}, int64_t{0}, int64_t{0});
+    return xa_macho_pack_ver(int64_t{16}, int64_t{0}, int64_t{0});
   }
 }
 

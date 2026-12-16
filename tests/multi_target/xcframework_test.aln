@@ -58,7 +58,7 @@
                          (xcf-slice-p (at p1 0) "macos-arm64" "aarch64-apple-darwin" "67108864")
                          (xcf-slice-p (at p1 1) "ios-arm64" "aarch64-apple-ios" "67108864")
                          (xcf-slice-p (at p1 2) "ios-arm64-simulator" "aarch64-apple-ios-sim" "67108864")
-                         (s/contains all-manifest "platforms: [.macOS(\"14.0\"), .iOS(\"17.0\")]"))
+                         (s/contains all-manifest "platforms: [.macOS(\"14.0\"), .iOS(\"16.0\")]"))
            "--plan-only records exact ACR/GC argv and Swift platforms for all Apple slices" r1)
          (fx+ (xcf-check (and (fx= (at r2 0) 0) (fx= (len p2) 1)
                               (xcf-slice-p (at p2 0) "macos-arm64" "aarch64-apple-darwin" "16777216"))
@@ -74,7 +74,7 @@
          (r (sh/exec-cmd (append argv (list "--plan-only" "--out" (cat tmp "/sim") "--slices" "ios-arm64-simulator"
                                       "--emit-swift-pkg" pkg)) ""))
          (manifest (xcf-read (cat pkg "/Package.swift"))))
-    (xcf-check (and (fx= (at r 0) 0) (s/contains manifest "platforms: [.iOS(\"17.0\")]")
+    (xcf-check (and (fx= (at r 0) 0) (s/contains manifest "platforms: [.iOS(\"16.0\")]")
                     (not (s/contains manifest ".macOS(")))
       "simulator-only Package.swift declares iOS and omits macOS" r)))
 
@@ -136,6 +136,7 @@
                       (not (sh/exists-p (cat out "/slices/ios-arm64")))
                       (if xc (sh/file-p (cat pkg "/Kit.xcframework/Info.plist"))
                         (and (s/contains preview "macos-arm64") (not (s/contains preview "ios-arm64"))))
+                      (s/contains runtime "func threadTrim() -> Int64 { kit_alien_lib_thread_trim() }")
                       (s/contains runtime "func threadDetach() -> Int32 { kit_alien_lib_thread_detach() }")
                       (s/contains runtime "func shutdown() -> Int32 { kit_alien_lib_shutdown() }")
                       (s/contains runtime "func lastError() -> String?")
