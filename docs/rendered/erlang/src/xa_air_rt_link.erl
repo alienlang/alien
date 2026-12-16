@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 113 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_apple_a64_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_fpx_soft_helper/3, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_qval_push_elems/3, xa_air_rt_qflags_to_roots/3, xa_air_rt_scan_quos_roots/3, xa_air_rt_scan_mod_data_roots/3, xa_air_rt_scan_fns_immf_p/1, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_compact_core_roots/0, xa_air_rt_compact_lib_core_roots/0, xa_air_rt_tramp_deps/2, xa_air_rt_standalone_jit_alts/0, xa_air_rt_nonjit_sb_alts/0, xa_air_rt_compact_nopar_alts/0, xa_air_rt_no_flt_except_parse_alts/0, xa_air_rt_zero_stub_alts/0, xa_air_rt_refs_use_apply_p/1, xa_air_rt_r5_split_fns/1]).
 
@@ -1753,29 +1753,29 @@ xa_air_rt_standalone_jit_alts() ->
 
 %% Unconditional non-JIT sandbox-mode-2 aliases: in any non-JIT binary TC[320] can never enter sandbox mode 1 or 2,
 %% so sandbox-only fuel charges, cap checks, JIT-eval memo cleanup and `*_sb` slow paths are provably unreachable.
+% local
+% -spec xa_air_rt_parse_pairs(any(), integer(), integer(), any()) -> any().
+xa_air_rt_parse_pairs(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            Sp = string_find(S, " ", I),
+            End = case (Sp < 0) of
+                true -> N;
+                false -> Sp
+            end,
+            Co = string_find(S, ":", I),
+            xa_air_rt_parse_pairs(
+                S,
+                al_wrap((End + 1)),
+                N,
+                al_cons(al_cons(al_sub(S, I, Co), al_sub(S, al_wrap((Co + 1)), End)), Acc)
+            )
+    end.
+
 xa_air_rt_nonjit_sb_alts() ->
-    [
-        ["rt_w2s_jev_memo_end" | "rt_aot_jit_unwind"],
-        ["rt_w1d_sb_charge" | "rt_aot_jit_unwind"],
-        ["rt_w1n_sb_charge" | "rt_aot_jit_unwind"],
-        ["rt_sb_charge" | "rt_aot_jit_unwind"],
-        ["rt_w1d_sb_fuel_chk" | "rt_aot_jit_unwind"],
-        ["rt_w1s_chk_cap" | "rt_aot_jit_unwind"],
-        ["rt_w1d_key_cmp_charge" | "rt_aot_jit_unwind"],
-        ["rt_w1d_hnode_eq_sb" | "rt_err_type"],
-        ["rt_w1d_hnode_no_nan_sb" | "rt_err_type"],
-        ["rt_w1d_string_join_sb" | "rt_err_type"],
-        ["rt_w1d_substring_sb" | "rt_err_type"],
-        ["rt_w1d_str_append2_sb" | "rt_err_type"],
-        ["rt_w1d_nth_sb" | "rt_err_type"],
-        ["rt_w1d_length_sb" | "rt_err_type"],
-        ["rt_w1d_hash_bytes_sb" | "rt_err_type"],
-        ["rt_w2p_sb_sym_cap" | "rt_err_type"],
-        ["rt_w1s_fatal_sb_mem" | "rt_err_type"],
-        ["rt_w1n_fatal_sb_mem" | "rt_err_type"],
-        ["rt_sandbox_mem_err" | "rt_err_type"],
-        ["rt_sandbox_fuel_err" | "rt_err_type"]
-    ].
+    S = "rt_w2s_jev_memo_end:rt_aot_jit_unwind rt_w1d_sb_charge:rt_aot_jit_unwind rt_w1n_sb_charge:rt_aot_jit_unwind rt_sb_charge:rt_aot_jit_unwind rt_w1d_sb_fuel_chk:rt_aot_jit_unwind rt_w1s_chk_cap:rt_aot_jit_unwind rt_w1d_key_cmp_charge:rt_aot_jit_unwind rt_w1d_hnode_eq_sb:rt_err_type rt_w1d_hnode_no_nan_sb:rt_err_type rt_w1d_string_join_sb:rt_err_type rt_w1d_substring_sb:rt_err_type rt_w1d_str_append2_sb:rt_err_type rt_w1d_nth_sb:rt_err_type rt_w1d_length_sb:rt_err_type rt_w1d_hash_bytes_sb:rt_err_type rt_w2p_sb_sym_cap:rt_err_type rt_w1s_fatal_sb_mem:rt_err_type rt_w1n_fatal_sb_mem:rt_err_type rt_sandbox_mem_err:rt_err_type rt_sandbox_fuel_err:rt_err_type ",
+    xa_air_rt_parse_pairs(S, 0, al_len(S), nil).
 
 %% Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs.
 xa_air_rt_compact_nopar_alts() ->
@@ -1788,24 +1788,8 @@ xa_air_rt_compact_nopar_alts() ->
 %% Closed-world static-ELF aliases when user code has zero floats and no export can accept a float (`--args` may still
 %% parse a float literal via `rt_f64_parse_str_diet`, so `rt_f64_parse_str` and `rt_f64_box` stay live).
 xa_air_rt_no_flt_except_parse_alts() ->
-    [
-        ["rt_w1d_has_nan" | "rt_lib_stop_threads_nopar"],
-        ["rt_w1d_eq_self_kind" | "rt_lib_stop_threads_nopar"],
-        ["rt_b_f64_to_str" | "rt_lib_stop_threads_nopar"],
-        ["rt_f64_to_str_raw" | "rt_lib_stop_threads_nopar"],
-        ["rt_ryu_format" | "rt_lib_stop_threads_nopar"],
-        ["rt_b_f64_add" | "rt_lib_stop_threads_nopar"],
-        ["rt_b_f64_sub" | "rt_lib_stop_threads_nopar"],
-        ["rt_b_f64_mul" | "rt_lib_stop_threads_nopar"],
-        ["rt_b_f64_div" | "rt_lib_stop_threads_nopar"],
-        ["rt_b_f64_to_int" | "rt_lib_stop_threads_nopar"],
-        ["rt_b_f64_i64" | "rt_lib_stop_threads_nopar"],
-        ["rt_f64_from_i64_u" | "rt_lib_stop_threads_nopar"],
-        ["rt_w1d_cmp_f64" | "rt_lib_stop_threads_nopar"],
-        ["rt_w1d_has_nan_eq" | "rt_lib_abi_version"],
-        ["rt_w1d_eq_self_fast" | "rt_lib_abi_version"],
-        ["rt_w1d_hnode_no_nan" | "rt_lib_abi_version"]
-    ].
+    S = "rt_w1d_has_nan:rt_lib_stop_threads_nopar rt_w1d_eq_self_kind:rt_lib_stop_threads_nopar rt_b_f64_to_str:rt_lib_stop_threads_nopar rt_f64_to_str_raw:rt_lib_stop_threads_nopar rt_ryu_format:rt_lib_stop_threads_nopar rt_b_f64_add:rt_lib_stop_threads_nopar rt_b_f64_sub:rt_lib_stop_threads_nopar rt_b_f64_mul:rt_lib_stop_threads_nopar rt_b_f64_div:rt_lib_stop_threads_nopar rt_b_f64_to_int:rt_lib_stop_threads_nopar rt_b_f64_i64:rt_lib_stop_threads_nopar rt_f64_from_i64_u:rt_lib_stop_threads_nopar rt_w1d_cmp_f64:rt_lib_stop_threads_nopar rt_w1d_has_nan_eq:rt_lib_abi_version rt_w1d_eq_self_fast:rt_lib_abi_version rt_w1d_hnode_no_nan:rt_lib_abi_version ",
+    xa_air_rt_parse_pairs(S, 0, al_len(S), nil).
 
 %% Closed-world static-ELF aliases for programs with no reachable floats (`!flt-p`), bound to exclusive static-only
 %% 3-6 B targets (`rt_lib_stop_threads_nopar` returning 0, `rt_lib_abi_version` returning 1) for AArch64 stub safety.
@@ -1842,90 +1826,15 @@ xa_air_rt_cli_min_elf_alts() ->
 %% Closed-world static-ELF subtype and pool-kind aliases, each family bound to its own exclusive 3-6 B target.
 % local
 xa_air_rt_sub_elf_alts() ->
-    [
-        ["rt_b_f64_vec_set" | "rt_lib_free_perm_slabs"],
-        ["rt_b_f64_vec_ref" | "rt_lib_free_perm_slabs"],
-        ["rt_b_f64_vec_len" | "rt_lib_free_perm_slabs"],
-        ["rt_b_f32_vec_set" | "rt_lib_release_msgs"],
-        ["rt_b_f32_vec_ref" | "rt_lib_release_msgs"],
-        ["rt_b_f32_vec_len" | "rt_lib_release_msgs"],
-        ["rt_b_i64_vec_set" | "rt_lib_free_orphans_raw"],
-        ["rt_b_i64_vec_ref" | "rt_lib_free_orphans_raw"],
-        ["rt_b_i64_vec_len" | "rt_lib_free_orphans_raw"],
-        ["rt_b_i32_vec_set" | "rt_lib_wake_actors"],
-        ["rt_b_i32_vec_ref" | "rt_lib_wake_actors"],
-        ["rt_b_i32_vec_len" | "rt_lib_wake_actors"],
-        ["rt_b_u8_vec_set" | "rt_lib_evict_handshakes"],
-        ["rt_b_u8_vec_ref" | "rt_lib_evict_handshakes"],
-        ["rt_b_u8_vec_len" | "rt_lib_evict_handshakes"],
-        ["rt_b_slice_ref" | "rt_lib_reap_all"],
-        ["rt_b_slice_to_string" | "rt_lib_reap_all"],
-        ["rt_b_slice_to_symbol" | "rt_lib_reap_all"],
-        ["rt_w1d_raws_at" | "rt_lib_stop_pool"],
-        ["rt_w1d_eq_cross_struct" | "rt_lib_stop_pool"],
-        ["rt_b_pvec_get" | "rt_lib_thr_key_set"],
-        ["rt_b_pvec_set" | "rt_lib_thr_key_set"],
-        ["rt_b_pvec_len" | "rt_lib_thr_key_set"],
-        ["rt_w1d_map_put_unchecked" | "rt_lib_thr_key_clear"],
-        ["rt_w1d_hnode_eq" | "rt_lib_thr_key_clear"],
-        ["rt_w1d_hash_hnode" | "rt_lib_thr_key_clear"],
-        ["rt_w2p_pfold_chunk_entry" | "rt_lib_attach_tc"],
-        ["rt_w2p_pmap_chunk_entry" | "rt_lib_thread_detach"]
-    ].
+    S = "rt_b_f64_vec_set:rt_lib_free_perm_slabs rt_b_f64_vec_ref:rt_lib_free_perm_slabs rt_b_f64_vec_len:rt_lib_free_perm_slabs rt_b_f32_vec_set:rt_lib_release_msgs rt_b_f32_vec_ref:rt_lib_release_msgs rt_b_f32_vec_len:rt_lib_release_msgs rt_b_i64_vec_set:rt_lib_free_orphans_raw rt_b_i64_vec_ref:rt_lib_free_orphans_raw rt_b_i64_vec_len:rt_lib_free_orphans_raw rt_b_i32_vec_set:rt_lib_wake_actors rt_b_i32_vec_ref:rt_lib_wake_actors rt_b_i32_vec_len:rt_lib_wake_actors rt_b_u8_vec_set:rt_lib_evict_handshakes rt_b_u8_vec_ref:rt_lib_evict_handshakes rt_b_u8_vec_len:rt_lib_evict_handshakes rt_b_slice_ref:rt_lib_reap_all rt_b_slice_to_string:rt_lib_reap_all rt_b_slice_to_symbol:rt_lib_reap_all rt_w1d_raws_at:rt_lib_stop_pool rt_w1d_eq_cross_struct:rt_lib_stop_pool rt_b_pvec_get:rt_lib_thr_key_set rt_b_pvec_set:rt_lib_thr_key_set rt_b_pvec_len:rt_lib_thr_key_set rt_w1d_map_put_unchecked:rt_lib_thr_key_clear rt_w1d_hnode_eq:rt_lib_thr_key_clear rt_w1d_hash_hnode:rt_lib_thr_key_clear rt_w2p_pfold_chunk_entry:rt_lib_attach_tc rt_w2p_pmap_chunk_entry:rt_lib_thread_detach ",
+    xa_air_rt_parse_pairs(S, 0, al_len(S), nil).
 
 %% Zero-stub standalone ELF aliases resolved directly to their alternative routine addresses on x86-64 (or via
 %% branch stubs on AArch64) when parallelism, compile-daemon hooks, `apply`, sandbox paths, or unused subtypes are absent.
 xa_air_rt_zero_stub_alts() ->
+    S = "rt_sb_unlock_locks:rt_sb_unlock_locks_nopar rt_cli_run_comp_daemon:rt_cli_no_comp_daemon rt_apply_list:rt_apply_list_zero rt_apply_list:rt_apply_list_plain rt_fatal_str:rt_fatal_str_plain rt_intern_buf:rt_intern_t_only rt_intern_buf:rt_st_intern_buf_ptr rt_intern_buf_ptr:rt_st_intern_buf_ptr rt_b_string_to_symbol:rt_st_string_to_symbol rt_w1s_gc_sweep_syms_2gen:rt_freeze_noop rt_w1s_gc_scan_major_loop_sbin:rt_w1s_gc_scan_major_loop_sbin_diet rt_w1n_fmt_u64_long:rt_w1n_fmt_u64_long_diet rt_f64_parse_str:rt_f64_parse_str_diet rt_ryu_format:rt_w1n_ryu_diet rt_w2p_poa_drop:rt_lib_stop_threads_nopar rt_w2p_sbin_drop:rt_w1s_los_drop rt_w2p_sbin_release_all_tc:rt_w1s_los_release_all_tc rt_ext_bytes_prescan_no_host:rt_pal_futex_table_destroy rt_ext_bytes_prescan_no_host_chk:rt_lib_stop_threads_nopar rt_w1d_eq_rec_pack:rt_lib_stop_threads_nopar rt_w1d_hash_d_pack:rt_lib_stop_threads_nopar rt_w1d_key_cmp_pack:rt_lib_stop_threads_nopar rt_w1d_fmt_cold:rt_w1d_fmt_obj_str rt_w1s_helper_spawn:rt_lib_stop_threads_nopar rt_w1s_compile_run_p:rt_lib_stop_threads_nopar rt_w1s_helper_reap:rt_pal_futex_table_destroy rt_err_i64_msg:rt_err_type rt_freeze_const_globals:rt_freeze_soft_init rt_freeze_const_globals:rt_freeze_noop rt_print_profile:rt_print_profile_empty rt_cli_emit_result:rt_cli_emit_result_scalar rt_cli_emit_result:rt_cli_emit_result_nopair rt_b_parse_lisp:rt_cli_parse_zero_args rt_b_parse_lisp:rt_cli_parse_zero_args_cstr rt_cli_args_list:rt_cli_noop_id rt_b_reverse:rt_cli_noop_id rt_w1s_str_from_cstr:rt_cli_noop_id rt_cli_run_repl:rt_err_arity rt_cli_file_arg:rt_err_arity rt_cli_aln_file_arg:rt_err_arity rt_cli_aln_manifest:rt_err_arity rt_cstr_to_num:rt_err_arity rt_b_string_to_number:rt_err_arity rt_b_cons:rt_err_arity rt_b_car:rt_err_arity rt_b_cdr:rt_err_arity rt_err_arity_clo:rt_err_arity ",
     xa_append_fast(
-        [
-            ["rt_sb_unlock_locks" | "rt_sb_unlock_locks_nopar"],
-            ["rt_cli_run_comp_daemon" | "rt_cli_no_comp_daemon"],
-            ["rt_apply_list" | "rt_apply_list_zero"],
-            ["rt_apply_list" | "rt_apply_list_plain"],
-            ["rt_fatal_str" | "rt_fatal_str_plain"],
-            ["rt_intern_buf" | "rt_intern_t_only"],
-            ["rt_intern_buf" | "rt_st_intern_buf_ptr"],
-            ["rt_intern_buf_ptr" | "rt_st_intern_buf_ptr"],
-            ["rt_b_string_to_symbol" | "rt_st_string_to_symbol"],
-            ["rt_w1s_gc_sweep_syms_2gen" | "rt_freeze_noop"],
-            ["rt_w1s_gc_scan_major_loop_sbin" | "rt_w1s_gc_scan_major_loop_sbin_diet"],
-            ["rt_w1n_fmt_u64_long" | "rt_w1n_fmt_u64_long_diet"],
-            ["rt_f64_parse_str" | "rt_f64_parse_str_diet"],
-            ["rt_ryu_format" | "rt_w1n_ryu_diet"],
-            ["rt_w2p_poa_drop" | "rt_lib_stop_threads_nopar"],
-            ["rt_w2p_sbin_drop" | "rt_w1s_los_drop"],
-            ["rt_w2p_sbin_release_all_tc" | "rt_w1s_los_release_all_tc"],
-            ["rt_ext_bytes_prescan_no_host" | "rt_pal_futex_table_destroy"],
-            ["rt_ext_bytes_prescan_no_host_chk" | "rt_lib_stop_threads_nopar"],
-            ["rt_w1d_eq_rec_pack" | "rt_lib_stop_threads_nopar"],
-            ["rt_w1d_hash_d_pack" | "rt_lib_stop_threads_nopar"],
-            ["rt_w1d_key_cmp_pack" | "rt_lib_stop_threads_nopar"],
-            ["rt_w1d_fmt_cold" | "rt_w1d_fmt_obj_str"],
-            ["rt_w1s_helper_spawn" | "rt_lib_stop_threads_nopar"],
-            ["rt_w1s_compile_run_p" | "rt_lib_stop_threads_nopar"],
-            ["rt_w1s_helper_reap" | "rt_pal_futex_table_destroy"],
-            ["rt_err_i64_msg" | "rt_err_type"],
-            ["rt_freeze_const_globals" | "rt_freeze_soft_init"],
-            ["rt_freeze_const_globals" | "rt_freeze_noop"],
-            ["rt_print_profile" | "rt_print_profile_empty"],
-            ["rt_cli_emit_result" | "rt_cli_emit_result_scalar"],
-            ["rt_cli_emit_result" | "rt_cli_emit_result_nopair"],
-            ["rt_b_parse_lisp" | "rt_cli_parse_zero_args"],
-            ["rt_b_parse_lisp" | "rt_cli_parse_zero_args_cstr"],
-            ["rt_cli_args_list" | "rt_cli_noop_id"],
-            ["rt_b_reverse" | "rt_cli_noop_id"],
-            ["rt_w1s_str_from_cstr" | "rt_cli_noop_id"],
-            ["rt_cli_run_repl" | "rt_err_arity"],
-            ["rt_cli_file_arg" | "rt_err_arity"],
-            ["rt_cli_aln_file_arg" | "rt_err_arity"],
-            ["rt_cli_aln_manifest" | "rt_err_arity"],
-            ["rt_cstr_to_num" | "rt_err_arity"],
-            ["rt_b_string_to_number" | "rt_err_arity"],
-            ["rt_b_cons" | "rt_err_arity"],
-            ["rt_b_car" | "rt_err_arity"],
-            ["rt_b_cdr" | "rt_err_arity"],
-            ["rt_err_arity_clo" | "rt_err_arity"]
-        ],
+        xa_air_rt_parse_pairs(S, 0, al_len(S), nil),
         xa_append_fast(
             xa_air_rt_nonjit_sb_alts(),
             xa_append_fast(
