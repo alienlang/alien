@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 141 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 144 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -226,10 +226,89 @@ def xa_be_x64_peep_note_pred(m, lbl, fact):
     else:
         return map_put(m, lbl, sym("bad"))
 
+# True when `ins` is a positive caller-stack load `[rbp + >=16]` into scratch register `r11`.
+# local
+def xa_be_x64_peep_stk_r11_load_p(ins):
+    op = head(ins)
+    return (
+        (al_bool(al_num_eq(op, 2)) or (al_bool(al_num_eq(op, 38)) or al_bool(al_num_eq(op, 135)))) and
+        (
+            al_equal(nth(1, ins), 11) and
+            (al_equal(nth(2, ins), 5) and (numberp(nth(3, ins)) and al_bool((nth(3, ins) >= 16))))
+        )
+    )
+
+# True when `ins` is a straight-line in-place `r11` tag-conversion op emitted between a caller-stack load
+# `[rbp + >=16]` and its private spill store `(3 5 off 11)`.
+# local
+def xa_be_x64_peep_stk_r11_conv_p(ins):
+    return (
+        al_equal(ins, [34, 11, 3]) or
+        (
+            al_equal(ins, [145, 32, 11, 11]) or
+            (
+                al_equal(ins, [28, 11, 11]) or
+                (
+                    al_equal(ins, [10, 11, 0]) or
+                    (al_equal(ins, [140, "ne", 11]) or (al_equal(ins, [141, 11]) or al_equal(ins, [56, 11, 11])))
+                )
+            )
+        )
+    )
+
+# Step caller-stack `r11` tracker across `ins`: 1..5 holds remaining conversion fuel after a caller-stack load,
+# -1 marks a caller-stack `(3 5 off 11)` store immediately preceding a jump, and 0 resets on any other op.
+# local
+def xa_be_x64_peep_stk_r11_step(ins, st):
+    op = head(ins)
+    if (al_num_eq(op, 50) or al_num_eq(op, 51) or al_num_eq(op, 191) or al_num_eq(op, 267)):
+        return st
+    elif al_truthy(xa_be_x64_peep_stk_r11_load_p(ins)):
+        return 5
+    elif ((st > 0) and
+        al_num_eq(op, 3) and
+        al_num_eq(head(tail(ins)), 5) and
+        (nth(2, ins) < 0) and
+        al_num_eq(nth(3, ins), 11)):
+        return -1
+    elif ((st > 1) and al_truthy(xa_be_x64_peep_stk_r11_conv_p(ins))):
+        return al_wrap((st - 1))
+    else:
+        return 0
+
+# Track the unique negative `[rbp + off]` caller-stack `r11` spill slot with zero subsequent private stack stores
+# or negative-rbp address-takes (`0` when none or blocked); used by `xa-be-x64-peep-run-ex-tail` to allow `r11`
+# promotion only when no later private store would force `xa-be-leaf-promo-walk` to reject it.
+# local
+def xa_be_x64_peep_stk11_upd(ins, st1, allow):
+    if al_num_eq(st1, -1):
+        off = nth(2, ins)
+        if al_num_eq(allow, off):
+            return 0
+        else:
+            return off
+    elif al_num_eq(allow, 0):
+        return 0
+    else:
+        op = head(ins)
+        if (((al_num_eq(op, 3) or
+                    al_num_eq(op, 39) or
+                    al_num_eq(op, 96) or
+                    al_num_eq(op, 136) or
+                    al_num_eq(op, 142) or
+                    al_num_eq(op, 144)) and
+                al_equal(nth(1, ins), 5) and
+                numberp(nth(2, ins)) and
+                (nth(2, ins) < 0)) or
+            (al_num_eq(op, 14) and al_equal(nth(2, ins), 5) and numberp(nth(3, ins)) and (nth(3, ins) < 0))):
+            return 0
+        else:
+            return allow
+
 # A single predecessor can supply either a slot store or a register copy, never both.
 # local
-def xa_be_x64_peep_pred_fact(ins):
-    if (ins is None):
+def xa_be_x64_peep_pred_fact(ins, stk11):
+    if ((ins is None) or al_num_eq(stk11, -1)):
         return sym("bad")
     elif (al_num_eq(head(ins), 3) and
         al_num_eq(head(tail(ins)), 5) and
@@ -257,11 +336,17 @@ def xa_be_x64_peep_pred_fact(ins):
 def xa_be_x64_peep_label_info_r2(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins):
     rg = (xa_be_x64_peep_def_lbl_span(xs, 0, 0, None) if al_num_eq(al_len(seen), 0) else None)
     res = (
-        xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins)
+        xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins, 0, 0)
         if ((rg is None) or (al_wrap((tail(rg) - head(rg))) > 65535))
-        else xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, ([0] * (al_wrap((al_wrap((tail(rg) - head(rg))) + 1)))), head(rg), tail(rg), seen, back_m, pred_m, prev_ins)
+        else xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, ([0] * (al_wrap((al_wrap((tail(rg) - head(rg))) + 1)))), head(rg), tail(rg), seen, back_m, pred_m, prev_ins, 0, 0)
     )
-    return [nth(0, res), nth(1, res), nth(2, res), xa_be_x64_peep_cold_clobs(xs, ref_m, nth(3, res))]
+    return [
+        nth(0, res),
+        nth(1, res),
+        nth(2, res),
+        xa_be_x64_peep_cold_clobs(xs, ref_m, nth(3, res)),
+        nth(4, res)
+    ]
 
 # `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
 def xa_be_x64_peep_def_lbl_span(xs, lo, hi, found):
@@ -285,9 +370,9 @@ def xa_be_x64_peep_def_lbl_span(xs, lo, hi, found):
 # (other labels go to the `seen` map).
 # local
 # !unique: sb: !i64-vec
-def xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, sb: list[int], lo: int, hi: int, seen, back_m, pred_m, prev_ins):
+def xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, sb: list[int], lo: int, hi: int, seen, back_m, pred_m, prev_ins, stk11, stk_allow):
     if (xs is None):
-        return [ref_m, flag_m, back_m, pred_m]
+        return [ref_m, flag_m, back_m, pred_m, stk_allow]
     else:
         ins = head(xs)
         rest = tail(xs)
@@ -300,14 +385,14 @@ def xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, sb: list[int], lo: int, hi: 
                 map_put(flag_m, l, True)
                 if al_truthy(xa_be_x64_peep_flags_dead_next_p(rest, None, 8))
                 else flag_m
-            ), (i64_vec_set(sb, al_wrap((l - lo)), 1) if al_truthy(in_p) else sb), lo, hi, (seen if al_truthy(in_p) else map_put(seen, l, True)), back_m, pred_m, None)
+            ), (i64_vec_set(sb, al_wrap((l - lo)), 1) if al_truthy(in_p) else sb), lo, hi, (seen if al_truthy(in_p) else map_put(seen, l, True)), back_m, pred_m, None, 0, stk_allow)
         elif al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267):
-            return xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, prev_ins)
+            return xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, prev_ins, stk11, stk_allow)
         elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
             jcc = al_bool((op <= 6))
             l = (nth(2, ins) if al_truthy(jcc) else head(tail(ins)))
             pred1 = (
-                xa_be_x64_peep_note_pred(pred_m, l, (sym("bad") if al_truthy(jcc) else xa_be_x64_peep_pred_fact(prev_ins)))
+                xa_be_x64_peep_note_pred(pred_m, l, (sym("bad") if al_truthy(jcc) else xa_be_x64_peep_pred_fact(prev_ins, stk11)))
                 if al_truthy(xa_be_x64_peep_local_lbl_p(l))
                 else pred_m
             )
@@ -316,7 +401,7 @@ def xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, sb: list[int], lo: int, hi: 
                 if (numberp(l) and (l >= lo) and (l <= hi))
                 else al_bool((l in seen))
             )
-            return xa_be_x64_peep_label_info_bs(rest, (ref_m if (l in ref_m) else map_put(ref_m, l, True)), flag_m, sb, lo, hi, seen, (map_put(back_m, l, True) if al_truthy(seen_p) else back_m), pred1, None)
+            return xa_be_x64_peep_label_info_bs(rest, (ref_m if (l in ref_m) else map_put(ref_m, l, True)), flag_m, sb, lo, hi, seen, (map_put(back_m, l, True) if al_truthy(seen_p) else back_m), pred1, None, 0, stk_allow)
         elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47):
             l = (nth(2, ins) if (op <= 16) else head(tail(ins)))
             pred1 = (
@@ -324,15 +409,16 @@ def xa_be_x64_peep_label_info_bs(xs, ref_m, flag_m, sb: list[int], lo: int, hi: 
                 if al_truthy(xa_be_x64_peep_local_lbl_p(l))
                 else pred_m
             )
-            return xa_be_x64_peep_label_info_bs(rest, (ref_m if (l in ref_m) else map_put(ref_m, l, True)), flag_m, sb, lo, hi, seen, map_put(back_m, l, True), pred1, None)
+            return xa_be_x64_peep_label_info_bs(rest, (ref_m if (l in ref_m) else map_put(ref_m, l, True)), flag_m, sb, lo, hi, seen, map_put(back_m, l, True), pred1, None, 0, 0)
         else:
-            return xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, ins)
+            st1 = xa_be_x64_peep_stk_r11_step(ins, stk11)
+            return xa_be_x64_peep_label_info_bs(rest, ref_m, flag_m, sb, lo, hi, seen, back_m, pred_m, ins, st1, xa_be_x64_peep_stk11_upd(ins, st1, stk_allow))
 
 # xa-be-x64-peep-label-info-r2 with every passed label in the `seen` map.
 # local
-def xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins):
+def xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_ins, stk11, stk_allow):
     if (xs is None):
-        return [ref_m, flag_m, back_m, pred_m]
+        return [ref_m, flag_m, back_m, pred_m, stk_allow]
     else:
         ins = head(xs)
         rest = tail(xs)
@@ -344,18 +430,18 @@ def xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_in
                 map_put(flag_m, l, True)
                 if al_truthy(xa_be_x64_peep_flags_dead_next_p(rest, None, 8))
                 else flag_m
-            ), map_put(seen, l, True), back_m, pred_m, None)
+            ), map_put(seen, l, True), back_m, pred_m, None, 0, stk_allow)
         elif al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 267):
-            return xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, prev_ins)
+            return xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, prev_ins, stk11, stk_allow)
         elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
             jcc = al_bool((op <= 6))
             l = (nth(2, ins) if al_truthy(jcc) else head(tail(ins)))
             pred1 = (
-                xa_be_x64_peep_note_pred(pred_m, l, (sym("bad") if al_truthy(jcc) else xa_be_x64_peep_pred_fact(prev_ins)))
+                xa_be_x64_peep_note_pred(pred_m, l, (sym("bad") if al_truthy(jcc) else xa_be_x64_peep_pred_fact(prev_ins, stk11)))
                 if al_truthy(xa_be_x64_peep_local_lbl_p(l))
                 else pred_m
             )
-            return xa_be_x64_peep_label_info_m(rest, (ref_m if (l in ref_m) else map_put(ref_m, l, True)), flag_m, seen, (map_put(back_m, l, True) if (l in seen) else back_m), pred1, None)
+            return xa_be_x64_peep_label_info_m(rest, (ref_m if (l in ref_m) else map_put(ref_m, l, True)), flag_m, seen, (map_put(back_m, l, True) if (l in seen) else back_m), pred1, None, 0, stk_allow)
         elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47):
             l = (nth(2, ins) if (op <= 16) else head(tail(ins)))
             pred1 = (
@@ -363,9 +449,10 @@ def xa_be_x64_peep_label_info_m(xs, ref_m, flag_m, seen, back_m, pred_m, prev_in
                 if al_truthy(xa_be_x64_peep_local_lbl_p(l))
                 else pred_m
             )
-            return xa_be_x64_peep_label_info_m(rest, (ref_m if (l in ref_m) else map_put(ref_m, l, True)), flag_m, seen, map_put(back_m, l, True), pred1, None)
+            return xa_be_x64_peep_label_info_m(rest, (ref_m if (l in ref_m) else map_put(ref_m, l, True)), flag_m, seen, map_put(back_m, l, True), pred1, None, 0, 0)
         else:
-            return xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, ins)
+            st1 = xa_be_x64_peep_stk_r11_step(ins, stk11)
+            return xa_be_x64_peep_label_info_m(rest, ref_m, flag_m, seen, back_m, pred_m, ins, st1, xa_be_x64_peep_stk11_upd(ins, st1, stk_allow))
 
 # Follow copy-m chains (max 4 hops) to find the canonical GPR holding the same value as r.
 def xa_be_x64_peep_copy_root(r, copy_m, fuel):
@@ -1122,46 +1209,25 @@ def xa_be_x64_peep_feeds_fx_guard_p(d: int, xs, fuel: int):
 # Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 # exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 # elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
-# True when `r11` was just loaded from a positive caller-stack slot `[rbp + >=16]` within the last `steps` emitted ops
-# AND the private spill slot `[rbp + off]` has >= 2 loads in `rem` (so the store stays alive and `r11` must stay dead
-# after the store for Wave 4A-3 spilled-home verification, while single-use slots still promote cleanly to `r11`).
+# True when `r11` holds a positive caller-stack load `[rbp + >=16]` (possibly followed by straight-line `r11`
+# tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`. Suppressing `(off . 11)`
+# from `slot-m` keeps `r11` dead after the spill store for Wave 4A-3 verification and prevents deleting
+# `(3 5 off 11)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects scratch promotion.
 # local
-def xa_be_x64_peep_slot_multi_load_p(xs, off, cnt):
-    if (cnt >= 2):
-        return True
-    elif (xs is None):
-        return None
-    else:
-        x = head(xs)
-        op = head(x)
-        if (al_num_eq(op, 2) and al_equal(nth(2, x), 5) and al_equal(nth(3, x), off)):
-            return xa_be_x64_peep_slot_multi_load_p(tail(xs), off, al_wrap((cnt + 1)))
-        else:
-            return xa_be_x64_peep_slot_multi_load_p(tail(xs), off, cnt)
-
-# local
-def xa_be_x64_peep_stk_r11_p(xs, steps, rem, off):
+def xa_be_x64_peep_stk_r11_p(xs, steps):
     if ((xs is None) or (steps <= 0)):
         return None
     else:
         x = head(xs)
         op = head(x)
-        if al_num_eq(op, 50):
-            return xa_be_x64_peep_stk_r11_p(tail(xs), steps, rem, off)
-        elif ((al_num_eq(op, 2) or al_num_eq(op, 38) or al_num_eq(op, 135)) and
-            al_equal(nth(1, x), 11) and
-            al_equal(nth(2, x), 5) and
-            numberp(nth(3, x)) and
-            (nth(3, x) >= 16)):
-            return xa_be_x64_peep_slot_multi_load_p(rem, off, 0)
-        elif (al_num_eq(op, 0) or
-            al_num_eq(op, 5) or
-            al_num_eq(op, 6) or
-            al_num_eq(op, 7) or
-            al_num_eq(op, 8)):
-            return None
+        if (al_num_eq(op, 50) or al_num_eq(op, 51) or al_num_eq(op, 191) or al_num_eq(op, 267)):
+            return xa_be_x64_peep_stk_r11_p(tail(xs), steps)
+        elif al_truthy(xa_be_x64_peep_stk_r11_load_p(x)):
+            return True
+        elif al_truthy(xa_be_x64_peep_stk_r11_conv_p(x)):
+            return xa_be_x64_peep_stk_r11_p(tail(xs), al_wrap((steps - 1)))
         else:
-            return xa_be_x64_peep_stk_r11_p(tail(xs), al_wrap((steps - 1)), rem, off)
+            return None
 
 def xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc):
     if (xs is None):
@@ -1242,11 +1308,16 @@ def xa_be_x64_peep_run_ex_tail(ins, op, r1, ref_m, safe_slot_min, has_jtbl_p, co
                 return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
             else:
                 sm0 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_overlap(off, 8, slot_m, None))
-                sm1 = (
-                    sm0
-                    if (al_num_eq(r, 5) or (al_num_eq(r, 11) and al_truthy(xa_be_x64_peep_stk_r11_p(acc, 6, r1, off))))
-                    else cons(cons(off, r), sm0)
+                stk11_block = (
+                    (
+                        al_bool((not (vecp(back_m) and (al_len(back_m) > 5) and al_num_eq(off, back_m[5]))))
+                        if al_truthy(xa_be_x64_peep_stk_r11_p(acc, 5))
+                        else None
+                    )
+                    if al_num_eq(r, 11)
+                    else None
                 )
+                sm1 = (sm0 if (al_num_eq(r, 5) or al_truthy(stk11_block)) else cons(cons(off, r), sm0))
                 return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, sm1, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
         else:
             return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, None, const_m, last_flags, back_m, edge_cm, cons(ins, acc))

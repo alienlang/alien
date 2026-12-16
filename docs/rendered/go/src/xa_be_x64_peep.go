@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 141 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 144 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -402,10 +402,84 @@ func xaBeX64PeepNotePred(m any, lbl any, fact any) any {
 	}
 }
 
+// True when `ins` is a positive caller-stack load `[rbp + >=16]` into scratch register `r11`.
+// local
+func xaBeX64PeepStkR11LoadP(ins any) any {
+	op := alHead(ins)
+	return (((op == 2) || (op == 38) || (op == 135)) &&
+		alEqual(nth(1, ins), 11) &&
+		alEqual(nth(2, ins), 5) &&
+		numberp(nth(3, ins)) &&
+		(nth(3, ins) >= 16))
+}
+
+// True when `ins` is a straight-line in-place `r11` tag-conversion op emitted between a caller-stack load
+// `[rbp + >=16]` and its private spill store `(3 5 off 11)`.
+// local
+func xaBeX64PeepStkR11ConvP(ins any) any {
+	return (alEqual(ins, []any{34, 11, 3}) ||
+		alEqual(ins, []any{145, 32, 11, 11}) ||
+		alEqual(ins, []any{28, 11, 11}) ||
+		alEqual(ins, []any{10, 11, 0}) ||
+		alEqual(ins, []any{140, "ne", 11}) ||
+		alEqual(ins, []any{141, 11}) ||
+		alEqual(ins, []any{56, 11, 11}))
+}
+
+// Step caller-stack `r11` tracker across `ins`: 1..5 holds remaining conversion fuel after a caller-stack load,
+// -1 marks a caller-stack `(3 5 off 11)` store immediately preceding a jump, and 0 resets on any other op.
+// local
+func xaBeX64PeepStkR11Step(ins any, st any) any {
+	op := alHead(ins)
+	if ((op == 50) || (op == 51) || (op == 191) || (op == 267)) {
+		return st
+	} else if alTruthy(xaBeX64PeepStkR11LoadP(ins)) {
+		return 5
+	} else if ((st > 0) &&
+		(op == 3) &&
+		(alHead(alTail(ins)) == 5) &&
+		(nth(2, ins) < 0) &&
+		(nth(3, ins) == 11)) {
+		return -1
+	} else if ((st > 1) && alTruthy(xaBeX64PeepStkR11ConvP(ins))) {
+		return alWrap((st - 1))
+	} else {
+		return 0
+	}
+}
+
+// Track the unique negative `[rbp + off]` caller-stack `r11` spill slot with zero subsequent private stack stores
+// or negative-rbp address-takes (`0` when none or blocked); used by `xa-be-x64-peep-run-ex-tail` to allow `r11`
+// promotion only when no later private store would force `xa-be-leaf-promo-walk` to reject it.
+// local
+func xaBeX64PeepStk11Upd(ins any, st1 any, allow any) any {
+	if (st1 == -1) {
+		off := nth(2, ins)
+		if (allow == off) {
+			return 0
+		} else {
+			return off
+		}
+	} else if (allow == 0) {
+		return 0
+	} else {
+		op := alHead(ins)
+		if ((((op == 3) || (op == 39) || (op == 96) || (op == 136) || (op == 142) || (op == 144)) &&
+				alEqual(nth(1, ins), 5) &&
+				numberp(nth(2, ins)) &&
+				(nth(2, ins) < 0)) ||
+			((op == 14) && alEqual(nth(2, ins), 5) && numberp(nth(3, ins)) && (nth(3, ins) < 0))) {
+			return 0
+		} else {
+			return allow
+		}
+	}
+}
+
 // A single predecessor can supply either a slot store or a register copy, never both.
 // local
-func xaBeX64PeepPredFact(ins any) any {
-	if (ins == nil) {
+func xaBeX64PeepPredFact(ins any, stk11 any) any {
+	if ((ins == nil) || (stk11 == -1)) {
 		return alSym("bad")
 	} else if ((alHead(ins) == 3) && (alHead(alTail(ins)) == 5) && (nth(2, ins) < 0) && (!(nth(3, ins) == 5))) {
 		return alCons(alSym("slot"), alCons(nth(2, ins), nth(3, ins)))
@@ -430,7 +504,7 @@ func xaBeX64PeepLabelInfoR2(xs any, refM any, flagM any, seen any, backM any, pr
 	rg := func() any { if (alLen(seen) == 0) { return xaBeX64PeepDefLblSpan(xs, 0, 0, nil) }; return nil }()
 	res := func() any {
 		if ((rg == nil) || (alWrap((alTail(rg) - alHead(rg))) > 65535)) {
-			return xaBeX64PeepLabelInfoM(xs, refM, flagM, seen, backM, predM, prevIns)
+			return xaBeX64PeepLabelInfoM(xs, refM, flagM, seen, backM, predM, prevIns, 0, 0)
 		} else {
 			return xaBeX64PeepLabelInfoBs(
 				xs,
@@ -443,10 +517,18 @@ func xaBeX64PeepLabelInfoR2(xs any, refM any, flagM any, seen any, backM any, pr
 				backM,
 				predM,
 				prevIns,
+				0,
+				0,
 			)
 		}
 	}()
-	return []any{nth(0, res), nth(1, res), nth(2, res), xaBeX64PeepColdClobs(xs, refM, nth(3, res))}
+	return []any{
+		nth(0, res),
+		nth(1, res),
+		nth(2, res),
+		xaBeX64PeepColdClobs(xs, refM, nth(3, res)),
+		nth(4, res),
+	}
 }
 
 // `(lo . hi)` of the fixnum labels that label instructions of `xs` define, or nil when there are none.
@@ -481,9 +563,9 @@ func xaBeX64PeepDefLblSpan(xs any, lo any, hi any, found any) any {
 // (other labels go to the `seen` map).
 // local
 // !unique: sb: !i64-vec
-func xaBeX64PeepLabelInfoBs(xs any, refM any, flagM any, sb []int64, lo int64, hi int64, seen any, backM any, predM any, prevIns any) any {
+func xaBeX64PeepLabelInfoBs(xs any, refM any, flagM any, sb []int64, lo int64, hi int64, seen any, backM any, predM any, prevIns any, stk11 any, stkAllow any) any {
 	if (xs == nil) {
-		return []any{refM, flagM, backM, predM}
+		return []any{refM, flagM, backM, predM, stkAllow}
 	} else {
 		ins := alHead(xs)
 		rest := alTail(xs)
@@ -504,9 +586,24 @@ func xaBeX64PeepLabelInfoBs(xs any, refM any, flagM any, sb []int64, lo int64, h
 				backM,
 				predM,
 				nil,
+				0,
+				stkAllow,
 			)
 		case 51, 191, 267:
-			return xaBeX64PeepLabelInfoBs(rest, refM, flagM, sb, lo, hi, seen, backM, predM, prevIns)
+			return xaBeX64PeepLabelInfoBs(
+				rest,
+				refM,
+				flagM,
+				sb,
+				lo,
+				hi,
+				seen,
+				backM,
+				predM,
+				prevIns,
+				stk11,
+				stkAllow,
+			)
 		case 5, 6, 7, 8:
 			jcc := (op <= 6)
 			l := func() any { if alTruthy(jcc) { return nth(2, ins) }; return alHead(alTail(ins)) }()
@@ -515,7 +612,7 @@ func xaBeX64PeepLabelInfoBs(xs any, refM any, flagM any, sb []int64, lo int64, h
 					return xaBeX64PeepNotePred(
 						predM,
 						l,
-						func() any { if alTruthy(jcc) { return alSym("bad") }; return xaBeX64PeepPredFact(prevIns) }(),
+						func() any { if alTruthy(jcc) { return alSym("bad") }; return xaBeX64PeepPredFact(prevIns, stk11) }(),
 					)
 				} else {
 					return predM
@@ -533,6 +630,8 @@ func xaBeX64PeepLabelInfoBs(xs any, refM any, flagM any, sb []int64, lo int64, h
 				func() any { if alTruthy(seenP) { return alPut(backM, l, true) }; return backM }(),
 				pred1,
 				nil,
+				0,
+				stkAllow,
 			)
 		case 15, 16, 17, 47:
 			l := func() any { if (op <= 16) { return nth(2, ins) }; return alHead(alTail(ins)) }()
@@ -548,18 +647,34 @@ func xaBeX64PeepLabelInfoBs(xs any, refM any, flagM any, sb []int64, lo int64, h
 				alPut(backM, l, true),
 				pred1,
 				nil,
+				0,
+				0,
 			)
 		default:
-			return xaBeX64PeepLabelInfoBs(rest, refM, flagM, sb, lo, hi, seen, backM, predM, ins)
+			st1 := xaBeX64PeepStkR11Step(ins, stk11)
+			return xaBeX64PeepLabelInfoBs(
+				rest,
+				refM,
+				flagM,
+				sb,
+				lo,
+				hi,
+				seen,
+				backM,
+				predM,
+				ins,
+				st1,
+				xaBeX64PeepStk11Upd(ins, st1, stkAllow),
+			)
 		}
 	}
 }
 
 // xa-be-x64-peep-label-info-r2 with every passed label in the `seen` map.
 // local
-func xaBeX64PeepLabelInfoM(xs any, refM any, flagM any, seen any, backM any, predM any, prevIns any) any {
+func xaBeX64PeepLabelInfoM(xs any, refM any, flagM any, seen any, backM any, predM any, prevIns any, stk11 any, stkAllow any) any {
 	if (xs == nil) {
-		return []any{refM, flagM, backM, predM}
+		return []any{refM, flagM, backM, predM, stkAllow}
 	} else {
 		ins := alHead(xs)
 		rest := alTail(xs)
@@ -576,9 +691,11 @@ func xaBeX64PeepLabelInfoM(xs any, refM any, flagM any, seen any, backM any, pre
 				backM,
 				predM,
 				nil,
+				0,
+				stkAllow,
 			)
 		case 51, 191, 267:
-			return xaBeX64PeepLabelInfoM(rest, refM, flagM, seen, backM, predM, prevIns)
+			return xaBeX64PeepLabelInfoM(rest, refM, flagM, seen, backM, predM, prevIns, stk11, stkAllow)
 		case 5, 6, 7, 8:
 			jcc := (op <= 6)
 			l := func() any { if alTruthy(jcc) { return nth(2, ins) }; return alHead(alTail(ins)) }()
@@ -587,7 +704,7 @@ func xaBeX64PeepLabelInfoM(xs any, refM any, flagM any, seen any, backM any, pre
 					return xaBeX64PeepNotePred(
 						predM,
 						l,
-						func() any { if alTruthy(jcc) { return alSym("bad") }; return xaBeX64PeepPredFact(prevIns) }(),
+						func() any { if alTruthy(jcc) { return alSym("bad") }; return xaBeX64PeepPredFact(prevIns, stk11) }(),
 					)
 				} else {
 					return predM
@@ -601,6 +718,8 @@ func xaBeX64PeepLabelInfoM(xs any, refM any, flagM any, seen any, backM any, pre
 				func() any { if alHas(seen, l) { return alPut(backM, l, true) }; return backM }(),
 				pred1,
 				nil,
+				0,
+				stkAllow,
 			)
 		case 15, 16, 17, 47:
 			l := func() any { if (op <= 16) { return nth(2, ins) }; return alHead(alTail(ins)) }()
@@ -613,9 +732,22 @@ func xaBeX64PeepLabelInfoM(xs any, refM any, flagM any, seen any, backM any, pre
 				alPut(backM, l, true),
 				pred1,
 				nil,
+				0,
+				0,
 			)
 		default:
-			return xaBeX64PeepLabelInfoM(rest, refM, flagM, seen, backM, predM, ins)
+			st1 := xaBeX64PeepStkR11Step(ins, stk11)
+			return xaBeX64PeepLabelInfoM(
+				rest,
+				refM,
+				flagM,
+				seen,
+				backM,
+				predM,
+				ins,
+				st1,
+				xaBeX64PeepStk11Upd(ins, st1, stkAllow),
+			)
 		}
 	}
 }
@@ -1505,45 +1637,25 @@ func xaBeX64PeepFeedsFxGuardP(d int64, xs any, fuel int64) any {
 // Forward streaming x86-64 peephole with constant-reg propagation (`const-m`), copy propagation (including
 // exact intersection across forward-only local CFG edges via `back-m`/`edge-cm`), redundant cmp/test/mov/reload/store
 // elimination, 3-op mov+add/lea+add -> lea/lea-sib, lea-sib+load -> SIB load, lea-rip+mov-rm -> mov-rrip, and branch cleanup.
-// True when `r11` was just loaded from a positive caller-stack slot `[rbp + >=16]` within the last `steps` emitted ops
-// AND the private spill slot `[rbp + off]` has >= 2 loads in `rem` (so the store stays alive and `r11` must stay dead
-// after the store for Wave 4A-3 spilled-home verification, while single-use slots still promote cleanly to `r11`).
+// True when `r11` holds a positive caller-stack load `[rbp + >=16]` (possibly followed by straight-line `r11`
+// tag-conversion ops and debug/alignment markers) immediately before `(3 5 off 11)`. Suppressing `(off . 11)`
+// from `slot-m` keeps `r11` dead after the spill store for Wave 4A-3 verification and prevents deleting
+// `(3 5 off 11)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects scratch promotion.
 // local
-func xaBeX64PeepSlotMultiLoadP(xs any, off any, cnt any) any {
-	if (cnt >= 2) {
-		return true
-	} else if (xs == nil) {
-		return nil
-	} else {
-		x := alHead(xs)
-		op := alHead(x)
-		if ((op == 2) && alEqual(nth(2, x), 5) && alEqual(nth(3, x), off)) {
-			return xaBeX64PeepSlotMultiLoadP(alTail(xs), off, alWrap((cnt + 1)))
-		} else {
-			return xaBeX64PeepSlotMultiLoadP(alTail(xs), off, cnt)
-		}
-	}
-}
-
-// local
-func xaBeX64PeepStkR11P(xs any, steps any, rem any, off any) any {
+func xaBeX64PeepStkR11P(xs any, steps any) any {
 	if ((xs == nil) || (steps <= 0)) {
 		return nil
 	} else {
 		x := alHead(xs)
 		op := alHead(x)
-		if (op == 50) {
-			return xaBeX64PeepStkR11P(alTail(xs), steps, rem, off)
-		} else if (((op == 2) || (op == 38) || (op == 135)) &&
-			alEqual(nth(1, x), 11) &&
-			alEqual(nth(2, x), 5) &&
-			numberp(nth(3, x)) &&
-			(nth(3, x) >= 16)) {
-			return xaBeX64PeepSlotMultiLoadP(rem, off, 0)
-		} else if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8)) {
-			return nil
+		if ((op == 50) || (op == 51) || (op == 191) || (op == 267)) {
+			return xaBeX64PeepStkR11P(alTail(xs), steps)
+		} else if alTruthy(xaBeX64PeepStkR11LoadP(x)) {
+			return true
+		} else if alTruthy(xaBeX64PeepStkR11ConvP(x)) {
+			return xaBeX64PeepStkR11P(alTail(xs), alWrap((steps - 1)))
 		} else {
-			return xaBeX64PeepStkR11P(alTail(xs), alWrap((steps - 1)), rem, off)
+			return nil
 		}
 	}
 }
@@ -1767,7 +1879,18 @@ func xaBeX64PeepRunExTail(ins any, op any, r1 any, refM any, safeSlotMin any, ha
 				)
 			} else {
 				sm0 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotOverlap(off, 8, slotM, nil) }()
-				sm1 := func() any { if ((r == 5) || ((r == 11) && alTruthy(xaBeX64PeepStkR11P(acc, 6, r1, off)))) { return sm0 }; return alCons(alCons(off, r), sm0) }()
+				stk11Block := alAnd(
+					(r == 11),
+					func() any {
+						return alAnd(
+							xaBeX64PeepStkR11P(acc, 5),
+							func() any {
+								return (!(vecp(backM) && (alLen(backM) > 5) && (off == alVecRef(backM, 5))))
+							},
+						)
+					},
+				)
+				sm1 := func() any { if ((r == 5) || alTruthy(stk11Block)) { return sm0 }; return alCons(alCons(off, r), sm0) }()
 				return xaBeX64PeepRunEx(
 					r1,
 					refM,

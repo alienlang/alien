@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 188 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2650,6 +2650,11 @@ def xa_be_x64_leaf_ra_tgt_cs(win64_p):
 # Compile lfn under the explicit clone context of c-sym with optional `"leaf-c-abi"` plan and verified `.rodata` map:
 # returns `(cons ir homes)` or nil (when `plan` is `(list 'plan-ro plan0 ro-names ro)`, enriches data-map with `.rodata`).
 def xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, ra_tgt, td, plan):
+    return xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, None)
+
+# Extended entry of `xa-be-x64-leaf-u-compile-plan` supporting `no-stk11-p` to suppress caller-stack `r11` spill
+# forwarding when `xa-be-x64-leaf-u-assemble` rejects scratch promotion.
+def xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, no_stk11_p):
     rp = (pairp(plan) and al_eq(head(plan), sym("plan-ro")))
     p0 = (nth(1, plan) if al_truthy(rp) else plan)
     rns = (nth(2, plan) if al_truthy(rp) else None)
@@ -2661,7 +2666,8 @@ def xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, ra_tgt, td, plan):
         if (mapp(rbl) and (al_len(rbl) > 0))
         else xa_be_leaf_ctx_data_map(c_sym, p0)
     )
-    dm = xa_be_leaf_ro_add_dm(dm0, rns, ro)
+    dm1 = xa_be_leaf_ro_add_dm(dm0, rns, ro)
+    dm = (map_put(dm1, sym("xa-leaf-no-stk11-fwd"), True) if al_truthy(no_stk11_p) else dm1)
     cr = xa_be_x64_compile_fn_ra_sv_td_nhr(
         xa_be_leaf_nojt_fn(lfn, None),
         fm,
@@ -2939,23 +2945,23 @@ def xa_be_x64_leaf_u_try_opt_u(d, flbl, idx, td, untag_p, pu):
                                                                                                             (
                                                                                                                 lambda vtgt:
                                                                                                                     (
-                                                                                                                        lambda r0:
+                                                                                                                        lambda stk_cls:
                                                                                                                             (
-                                                                                                                                lambda r1:
+                                                                                                                                lambda a0:
                                                                                                                                     (
-                                                                                                                                        lambda r2:
-                                                                                                                                            (None if (r2 is None) else (sym("t2-refused") if (al_truthy(win64_p) and al_num_eq(r2[1], 2) and (not al_truthy(xa_be_leaf_win64_t2_p(td0)))) else xa_be_x64_leaf_u_assemble(c_sym, params, r2, td0, tags, (cls_list if al_truthy(has_stk_p) else None))))
+                                                                                                                                        lambda a1:
+                                                                                                                                            (
+                                                                                                                                                xa_be_x64_leaf_u_try_stage(lfn, flbl, c_sym, vtgt, td, plan, fixr, win64_p, None, mem_p, True, wits, params, td0, tags, stk_cls)
+                                                                                                                                                if (a1 is None)
+                                                                                                                                                else a1
+                                                                                                                                            )
                                                                                                                                     )((
-                                                                                                                                            xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, vtgt, td, plan), flbl, c_sym, fixr, win64_p, None, mem_p, True, wits)
-                                                                                                                                            if (r1 is None)
-                                                                                                                                            else r1
+                                                                                                                                            xa_be_x64_leaf_u_try_stage(lfn, flbl, c_sym, xa_be_x64_leaf_ra_tgt_cs(win64_p), td, plan, fixr, win64_p, True, mem_p, True, wits, params, td0, tags, stk_cls)
+                                                                                                                                            if (a0 is None)
+                                                                                                                                            else a0
                                                                                                                                         ))
-                                                                                                                            )((
-                                                                                                                                    xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, xa_be_x64_leaf_ra_tgt_cs(win64_p), td, plan), flbl, c_sym, fixr, win64_p, True, mem_p, True, wits)
-                                                                                                                                    if (r0 is None)
-                                                                                                                                    else r0
-                                                                                                                                ))
-                                                                                                                    )(xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan(lfn, flbl, c_sym, vtgt, td, plan), flbl, c_sym, fixr, win64_p, None, mem_p, None, wits))
+                                                                                                                            )(xa_be_x64_leaf_u_try_stage(lfn, flbl, c_sym, vtgt, td, plan, fixr, win64_p, None, mem_p, None, wits, params, td0, tags, stk_cls))
+                                                                                                                    )((cls_list if al_truthy(has_stk_p) else None))
                                                                                                             )((xa_be_x64_leaf_ra_tgt_win64() if al_truthy(win64_p) else xa_be_x64_leaf_ra_tgt_sysv()))
                                                                                                     )(xa_be_leaf_mem_mode(lfn, tags, ro_names))
                                                                                             )((
@@ -2985,6 +2991,30 @@ def xa_be_x64_leaf_u_try_opt_u(d, flbl, idx, td, untag_p, pu):
         ),
         xa_be_leaf_u_retry(u)
     )
+
+# Finish a checked x86-64 leaf clone `r` through Win64 Tier-2 opt-in and exact `xa-be-x64-leaf-u-assemble` acceptance.
+# local
+def xa_be_x64_leaf_u_fin_r(r, c_sym, params, td0, tags, stk_cls, win64_p):
+    if (r is None):
+        return None
+    elif (al_truthy(win64_p) and al_num_eq(r[1], 2) and (not al_truthy(xa_be_leaf_win64_t2_p(td0)))):
+        return sym("t2-refused")
+    else:
+        return xa_be_x64_leaf_u_assemble(c_sym, params, r, td0, tags, stk_cls)
+
+# Run one x86-64 leaf RA stage (`r0`/`r1`/`r2`) through exact `xa-be-x64-leaf-u-assemble` acceptance; on a spilling
+# caller-stack stage whose first attempt fails assembly (e.g. `xa-be-leaf-promo-walk` rejected `r11` promotion),
+# retry that stage with caller-stack `r11` spill forwarding suppressed (`no-stk11-p = t`).
+# local
+def xa_be_x64_leaf_u_try_stage(lfn, flbl, c_sym, ra_tgt, td, plan, fixr, win64_p, cs_p, mem_p, spill_p, wits, params, td0, tags, stk_cls):
+    r0 = xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, None), flbl, c_sym, fixr, win64_p, cs_p, mem_p, spill_p, wits)
+    a0 = xa_be_x64_leaf_u_fin_r(r0, c_sym, params, td0, tags, stk_cls, win64_p)
+    if (not (a0 is None)):
+        return a0
+    elif ((not (stk_cls is None)) and al_truthy(spill_p)):
+        return xa_be_x64_leaf_u_fin_r(xa_be_x64_leaf_u_clone_checked_ex(xa_be_x64_leaf_u_compile_plan_ex(lfn, flbl, c_sym, ra_tgt, td, plan, True), flbl, c_sym, fixr, win64_p, cs_p, mem_p, spill_p, wits), c_sym, params, td0, tags, stk_cls, win64_p)
+    else:
+        return None
 
 # Win64 Tier-2 bailout leaves are opt-in (Section 7.7): true when the target descriptor's implementation chain carries
 # `"win64-leaf-tier2"`, which the object CLI adds for `--win64-leaf-tier2` (`xa-tgt-with-win64-leaf-tier2`).

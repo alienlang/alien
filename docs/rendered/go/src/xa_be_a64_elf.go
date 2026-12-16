@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 136 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3643,6 +3643,12 @@ func xaBeA64PeepThreadJmpsBp(irList any, bpLbls any) any {
 // unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 // When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
 func xaBeA64PeepholeCoreSvBp(irList any, safeSlotMin any, hasJtblP any, callUseM any, svM any, rawMvP any, bpLbls any) any {
+	return xaBeA64PeepholeCoreSvBp2(irList, safeSlotMin, hasJtblP, callUseM, svM, rawMvP, bpLbls, nil)
+}
+
+// Extended entry of `xa-be-a64-peephole-core-sv-bp`: when `no-stk16-p` is true, suppresses all caller-stack `x16`
+// spill forwarding unconditionally (used by leaf C-ABI retry when `xa-be-leaf-remap-stk-desc-body-ex` rejects promotion).
+func xaBeA64PeepholeCoreSvBp2(irList any, safeSlotMin any, hasJtblP any, callUseM any, svM any, rawMvP any, bpLbls any, noStk16P any) any {
 	if (irList == nil) {
 		return irList
 	} else {
@@ -3658,6 +3664,7 @@ func xaBeA64PeepholeCoreSvBp(irList any, safeSlotMin any, hasJtblP any, callUseM
 		)
 		ir1s := xaBeA64PeepStripUnrefLbls(ir1, nth(0, info))
 		x16Ok := (!(alTruthy(xaBeA64PeepX16UeP(ir1s, nil))))
+		stk16Allow := func() any { if alTruthy(noStk16P) { return 0 }; return xaBeA64PeepStk16AllowOff(ir1s, 0, 0) }()
 		cfg := []any{
 			nth(0, info),
 			nth(1, info),
@@ -3665,6 +3672,7 @@ func xaBeA64PeepholeCoreSvBp(irList any, safeSlotMin any, hasJtblP any, callUseM
 			nth(3, info),
 			svM,
 			x16Ok,
+			stk16Allow,
 		}
 		ir2 := xaBeA64PeepRunR6(
 			ir1s,

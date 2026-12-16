@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 111 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -897,7 +897,8 @@ fn xa_be_a64_peep_build_cmpbr(xs: Val, back_m: Val, m: Val) -> Val {
     }
 }
 
-/// Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+/// Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+/// and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
 /// Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
 // local
 fn xa_be_a64_peep_cfg_upgrade(xs: Val, cfg: Val) -> Val {
@@ -914,6 +915,7 @@ fn xa_be_a64_peep_cfg_upgrade(xs: Val, cfg: Val) -> Val {
     } else {
         None
     };
+    let stk16_allow = (if (cfg.len() > 6) { cfg[6] } else { 0 });
     vec![
         cfg[0],
         cfg[1],
@@ -922,7 +924,8 @@ fn xa_be_a64_peep_cfg_upgrade(xs: Val, cfg: Val) -> Val {
         cfg[4],
         cfg[5],
         xa_be_a64_peep_build_cmpbr(xs, cfg[3], HashMap::new()),
-        user_fn_p
+        user_fn_p,
+        stk16_allow
     ]
 }
 
@@ -978,7 +981,7 @@ fn xa_be_a64_peep_cfg_retarget(cfg: Val, old_tgt: Val, new_tgt: Val) -> Val {
         } else {
             rm1
         };
-        vec![rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
+        vec![rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8]]
     }
 }
 
@@ -1751,7 +1754,7 @@ fn xa_be_a64_peep_kt_and_bm(op: Val, d: Val, rn: Val, immr: Val, imms: Val, kt: 
 pub fn xa_be_a64_peep_run_r6(xs: Val, cfg: Val, safe_slot_min: Val, fpd_env: Val, fpd: Val, copy_m: Val, and_m: Val, slot_m0: Val, qslot_m0: Val, ext_m: Val, kt: Val, cmp_sig: Val, mvclr_p: Val, edge_m: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
-    } else if (acc.is_none() && (cfg.len() == 6)) {
+    } else if (acc.is_none() && (cfg.len() <= 7)) {
         xa_be_a64_peep_run_r6(xs, xa_be_a64_peep_cfg_upgrade(xs, cfg), safe_slot_min, fpd_env, fpd, copy_m, and_m, slot_m0, qslot_m0, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
     } else {
         let ins0 = head(xs);
@@ -2513,6 +2516,109 @@ fn xa_be_a64_peep_run_r6_g4(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
     }
 }
 
+/// True when `ins` is a straight-line in-place `x16` tag-conversion op emitted between a caller-stack load
+/// `[x29, #>=16]` and its private spill store `(stur-x 16 29 off)`.
+// local
+fn xa_be_a64_peep_stk_x16_conv_p(ins: Val) -> Val {
+    let op = head(ins);
+    (
+        (
+            (al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm"))) &&
+            ((nth(1, ins) == 16) && (nth(2, ins) == 16))
+        ) ||
+        (
+            (ins == vec![sym("tst-bm"), 16, 0, 7]) ||
+            ((ins == vec![sym("cmp-i"), 16, 0]) || (ins == vec![sym("cset"), 16, "ne"]))
+        )
+    )
+}
+
+/// True when `x16` holds a positive caller-stack load `[x29, #>=16]` (possibly followed by straight-line `x16`
+/// tag-conversion ops and `nop` markers) immediately before `(stur-x 16 29 off)`. Suppressing `(off . 16)`
+/// from `slot-m` keeps `x16` dead after the spill store for Wave 4A-3 verification and prevents deleting
+/// `(stur-x 16 29 off)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects promotion.
+// local
+fn xa_be_a64_peep_stk_x16_p(xs: Val, steps: Val) -> Val {
+    if (xs.is_none() || (steps <= 0)) {
+        None
+    } else {
+        let x = head(xs);
+        let op = head(x);
+        if al_eq(op, sym("nop")) {
+            xa_be_a64_peep_stk_x16_p(tail(xs), steps)
+        } else if ((al_eq(op, sym("ldr-x")) ||
+                al_eq(op, sym("ldrsw-x")) ||
+                al_eq(op, sym("ldr-w")) ||
+                al_eq(op, sym("ldr-b"))) &&
+            (nth(1, x) == 16) &&
+            (nth(2, x) == 29) &&
+            numberp(nth(3, x)) &&
+            (nth(3, x) >= 16)) {
+            true
+        } else if al_truthy(&(xa_be_a64_peep_stk_x16_conv_p(x))) {
+            xa_be_a64_peep_stk_x16_p(tail(xs), al_wrap((steps - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Single-pass O(n) scan returning the unique negative `[x29, #off]` caller-stack `x16` spill slot with zero
+/// subsequent private stack stores, negative-x29 address-takes, or calls (`0` when none or blocked).
+pub fn xa_be_a64_peep_stk16_allow_off(xs: Val, st: Val, allow: Val) -> Val {
+    if xs.is_none() {
+        allow
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let st1 = (if al_eq(op, sym("nop")) { st } else { (if ((al_eq(op, sym("ldr-x")) ||
+                al_eq(op, sym("ldrsw-x")) ||
+                al_eq(op, sym("ldr-w")) ||
+                al_eq(op, sym("ldr-b"))) &&
+            (nth(1, ins) == 16) &&
+            (nth(2, ins) == 29) &&
+            numberp(nth(3, ins)) &&
+            (nth(3, ins) >= 16)) { 4 } else { (if ((st > 0) &&
+            al_eq(op, sym("stur-x")) &&
+            (nth(1, ins) == 16) &&
+            (nth(2, ins) == 29) &&
+            numberp(nth(3, ins)) &&
+            (nth(3, ins) < 0)) { -1 } else { (if ((st > 1) && al_truthy(&(xa_be_a64_peep_stk_x16_conv_p(ins)))) { al_wrap((st - 1)) } else { 0 }) }) }) });
+        let allow1 = (if (st1 == -1) { {
+            let off = nth(3, ins);
+            if (allow == off) {
+                0
+            } else {
+                off
+            }
+        } } else { (if (allow == 0) { 0 } else { (if (al_eq(op, sym("bl")) ||
+            al_eq(op, sym("blr")) ||
+            al_eq(op, sym("br")) ||
+            ((al_eq(op, sym("stur-x")) ||
+                    al_eq(op, sym("stur-w")) ||
+                    al_eq(op, sym("stur-h")) ||
+                    al_eq(op, sym("stur-b")) ||
+                    al_eq(op, sym("stur-d")) ||
+                    al_eq(op, sym("stur-s")) ||
+                    al_eq(op, sym("stur-q"))) &&
+                (nth(2, ins) == 29) &&
+                numberp(nth(3, ins)) &&
+                (nth(3, ins) < 0)) ||
+            ((al_eq(op, sym("str-x")) ||
+                    al_eq(op, sym("str-w")) ||
+                    al_eq(op, sym("str-h")) ||
+                    al_eq(op, sym("str-b")) ||
+                    al_eq(op, sym("str-d")) ||
+                    al_eq(op, sym("str-s")) ||
+                    al_eq(op, sym("str-q"))) &&
+                ((nth(2, ins) == 29) || (nth(2, ins) == 31))) ||
+            ((al_eq(op, sym("stp-off")) || al_eq(op, sym("stp-pre")) || al_eq(op, sym("stp-d"))) &&
+                ((nth(3, ins) == 29) || (nth(3, ins) == 31))) ||
+            (al_eq(op, sym("sub-i")) && (nth(2, ins) == 29) && numberp(nth(3, ins)) && (nth(3, ins) > 0))) { 0 } else { allow }) }) });
+        xa_be_a64_peep_stk16_allow_off(tail(xs), st1, allow1)
+    }
+}
+
 /// Dispatch group 5 of `xa-be-a64-peep-run-r6` covering the `and-bm and-bm0` through `cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s` arms, split out to
 /// respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g6`.
 // local
@@ -2687,7 +2793,20 @@ fn xa_be_a64_peep_run_r6_g5(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
                 xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
             } else {
                 let sm0 = (if slot_m.is_none() { None } else { xa_be_a64_peep_al_del_slot_overlap(off, 8, slot_m, None) });
-                let sm1 = (if ((rt < 31) && (!(rt == 29))) { cons(cons(off, rt), sm0) } else { sm0 });
+                let stk16_block = if (rt == 16) {
+                    if al_truthy(&(xa_be_a64_peep_stk_x16_p(acc, 4))) {
+                        (!((cfg.len() > 8) && (off == cfg[8])))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let sm1 = if ((rt < 31) && (!(rt == 29)) && (!al_truthy(&(stk16_block)))) {
+                    cons(cons(off, rt), sm0)
+                } else {
+                    sm0
+                };
                 xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, sm1, None, ext_m, kt, cmp_sig, mvclr_p, edge_m, cons(ins, acc))
             }
         } else {

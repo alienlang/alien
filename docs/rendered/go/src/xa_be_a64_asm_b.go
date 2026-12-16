@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 111 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1093,7 +1093,8 @@ func xaBeA64PeepBuildCmpbr(xs any, backM any, m any) any {
 	}
 }
 
-// Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+// Upgrade a 6- or 7-element `cfg` vector to a 9-element vector carrying `cmpbr-m`, `user-fn-p` (`xfn_*` entry),
+// and `stk16-allow` (`0` when absent or blocked) once at `peep-run-r6` entry.
 // Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
 // local
 func xaBeA64PeepCfgUpgrade(xs any, cfg any) any {
@@ -1113,6 +1114,7 @@ func xaBeA64PeepCfgUpgrade(xs any, cfg any) any {
 			)
 		},
 	)
+	stk16Allow := func() any { if (alLen(cfg) > 6) { return alVecRef(cfg, 6) }; return 0 }()
 	return []any{
 		alVecRef(cfg, 0),
 		alVecRef(cfg, 1),
@@ -1122,6 +1124,7 @@ func xaBeA64PeepCfgUpgrade(xs any, cfg any) any {
 		alVecRef(cfg, 5),
 		xaBeA64PeepBuildCmpbr(xs, alVecRef(cfg, 3), map[any]any{}),
 		userFnP,
+		stk16Allow,
 	}
 }
 
@@ -1210,6 +1213,7 @@ func xaBeA64PeepCfgRetarget(cfg any, oldTgt any, newTgt any) any {
 			alVecRef(cfg, 5),
 			alVecRef(cfg, 6),
 			alVecRef(cfg, 7),
+			alVecRef(cfg, 8),
 		}
 	}
 }
@@ -2000,7 +2004,7 @@ func xaBeA64PeepKtAndBm(op any, d any, rn any, immr any, imms any, kt any) any {
 func xaBeA64PeepRunR6(xs any, cfg any, safeSlotMin any, fpdEnv any, fpd any, copyM any, andM any, slotM0 any, qslotM0 any, extM any, kt any, cmpSig any, mvclrP any, edgeM any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
-	} else if ((acc == nil) && (alLen(cfg) == 6)) {
+	} else if ((acc == nil) && (alLen(cfg) <= 7)) {
 		return xaBeA64PeepRunR6(
 			xs,
 			xaBeA64PeepCfgUpgrade(xs, cfg),
@@ -3808,6 +3812,128 @@ func xaBeA64PeepRunR6G4(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 	}
 }
 
+// True when `ins` is a straight-line in-place `x16` tag-conversion op emitted between a caller-stack load
+// `[x29, #>=16]` and its private spill store `(stur-x 16 29 off)`.
+// local
+func xaBeA64PeepStkX16ConvP(ins any) any {
+	op := alHead(ins)
+	return (((alEq(op, alSym("ubfm")) || alEq(op, alSym("sbfm"))) &&
+			alEqual(nth(1, ins), 16) &&
+			alEqual(nth(2, ins), 16)) ||
+		alEqual(ins, []any{alSym("tst-bm"), 16, 0, 7}) ||
+		alEqual(ins, []any{alSym("cmp-i"), 16, 0}) ||
+		alEqual(ins, []any{alSym("cset"), 16, "ne"}))
+}
+
+// True when `x16` holds a positive caller-stack load `[x29, #>=16]` (possibly followed by straight-line `x16`
+// tag-conversion ops and `nop` markers) immediately before `(stur-x 16 29 off)`. Suppressing `(off . 16)`
+// from `slot-m` keeps `x16` dead after the spill store for Wave 4A-3 verification and prevents deleting
+// `(stur-x 16 29 off)` when `xa-be-leaf-remap-stk-desc-body-ex` (`xa-be-leaf-promo-walk`) rejects promotion.
+// local
+func xaBeA64PeepStkX16P(xs any, steps any) any {
+	if ((xs == nil) || (steps <= 0)) {
+		return nil
+	} else {
+		x := alHead(xs)
+		op := alHead(x)
+		if alEq(op, alSym("nop")) {
+			return xaBeA64PeepStkX16P(alTail(xs), steps)
+		} else if ((alEq(op, alSym("ldr-x")) ||
+				alEq(op, alSym("ldrsw-x")) ||
+				alEq(op, alSym("ldr-w")) ||
+				alEq(op, alSym("ldr-b"))) &&
+			alEqual(nth(1, x), 16) &&
+			alEqual(nth(2, x), 29) &&
+			numberp(nth(3, x)) &&
+			(nth(3, x) >= 16)) {
+			return true
+		} else if alTruthy(xaBeA64PeepStkX16ConvP(x)) {
+			return xaBeA64PeepStkX16P(alTail(xs), alWrap((steps - 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Single-pass O(n) scan returning the unique negative `[x29, #off]` caller-stack `x16` spill slot with zero
+// subsequent private stack stores, negative-x29 address-takes, or calls (`0` when none or blocked).
+func xaBeA64PeepStk16AllowOff(xs any, st any, allow any) any {
+	if (xs == nil) {
+		return allow
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		st1 := func() any {
+			if alEq(op, alSym("nop")) {
+				return st
+			} else if ((alEq(op, alSym("ldr-x")) ||
+					alEq(op, alSym("ldrsw-x")) ||
+					alEq(op, alSym("ldr-w")) ||
+					alEq(op, alSym("ldr-b"))) &&
+				alEqual(nth(1, ins), 16) &&
+				alEqual(nth(2, ins), 29) &&
+				numberp(nth(3, ins)) &&
+				(nth(3, ins) >= 16)) {
+				return 4
+			} else if ((st > 0) &&
+				alEq(op, alSym("stur-x")) &&
+				alEqual(nth(1, ins), 16) &&
+				alEqual(nth(2, ins), 29) &&
+				numberp(nth(3, ins)) &&
+				(nth(3, ins) < 0)) {
+				return -1
+			} else if ((st > 1) && alTruthy(xaBeA64PeepStkX16ConvP(ins))) {
+				return alWrap((st - 1))
+			} else {
+				return 0
+			}
+		}()
+		allow1 := func() any {
+			if (st1 == -1) {
+				off := nth(3, ins)
+				if (allow == off) {
+					return 0
+				} else {
+					return off
+				}
+			} else if (allow == 0) {
+				return 0
+			} else if (alEq(op, alSym("bl")) ||
+				alEq(op, alSym("blr")) ||
+				alEq(op, alSym("br")) ||
+				((alEq(op, alSym("stur-x")) ||
+						alEq(op, alSym("stur-w")) ||
+						alEq(op, alSym("stur-h")) ||
+						alEq(op, alSym("stur-b")) ||
+						alEq(op, alSym("stur-d")) ||
+						alEq(op, alSym("stur-s")) ||
+						alEq(op, alSym("stur-q"))) &&
+					alEqual(nth(2, ins), 29) &&
+					numberp(nth(3, ins)) &&
+					(nth(3, ins) < 0)) ||
+				((alEq(op, alSym("str-x")) ||
+						alEq(op, alSym("str-w")) ||
+						alEq(op, alSym("str-h")) ||
+						alEq(op, alSym("str-b")) ||
+						alEq(op, alSym("str-d")) ||
+						alEq(op, alSym("str-s")) ||
+						alEq(op, alSym("str-q"))) &&
+					(alEqual(nth(2, ins), 29) || alEqual(nth(2, ins), 31))) ||
+				((alEq(op, alSym("stp-off")) || alEq(op, alSym("stp-pre")) || alEq(op, alSym("stp-d"))) &&
+					(alEqual(nth(3, ins), 29) || alEqual(nth(3, ins), 31))) ||
+				(alEq(op, alSym("sub-i")) &&
+					alEqual(nth(2, ins), 29) &&
+					numberp(nth(3, ins)) &&
+					(nth(3, ins) > 0))) {
+				return 0
+			} else {
+				return allow
+			}
+		}()
+		return xaBeA64PeepStk16AllowOff(alTail(xs), st1, allow1)
+	}
+}
+
 // Dispatch group 5 of `xa-be-a64-peep-run-r6` covering the `and-bm and-bm0` through `cmp-sp cmp-r-asr63 ccmp-i fcmp-d fcmp-s` arms, split out to
 // respect the function size cap; unmatched keys fall through to `xa-be-a64-peep-run-r6-g6`.
 // local
@@ -4239,7 +4365,18 @@ func xaBeA64PeepRunR6G5(cfg any, safeSlotMin any, fpdEnv any, copyM any, andM an
 				)
 			} else {
 				sm0 := func() any { if (slotM == nil) { return nil }; return xaBeA64PeepAlDelSlotOverlap(off, 8, slotM, nil) }()
-				sm1 := func() any { if ((rt < 31) && (!(rt == 29))) { return alCons(alCons(off, rt), sm0) }; return sm0 }()
+				stk16Block := alAnd(
+					(rt == 16),
+					func() any {
+						return alAnd(
+							xaBeA64PeepStkX16P(acc, 4),
+							func() any {
+								return (!((alLen(cfg) > 8) && (off == alVecRef(cfg, 8))))
+							},
+						)
+					},
+				)
+				sm1 := func() any { if ((rt < 31) && (!(rt == 29)) && (!alTruthy(stk16Block))) { return alCons(alCons(off, rt), sm0) }; return sm0 }()
 				return xaBeA64PeepRunR6(
 					r1,
 					cfg,
