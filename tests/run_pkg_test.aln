@@ -1561,7 +1561,10 @@
     (run-crypto-strict-apply-rejects repo-dir alien tmp-dir)
     (run-linked-crypto repo-dir alien tmp-dir "pqc_simd_parity_test"
       "PASS PQC SIMD parity: Keccak-4x, NTT and pqmul transcripts, expanded ML-KEM / ML-DSA / Ed25519 keys")
-    (run-linked-crypto repo-dir alien tmp-dir "ct_dudect_linked" "PASS linked smoke (no timing claim)")))
+    (run-linked-crypto repo-dir alien tmp-dir "ct_dudect_linked" "PASS linked smoke (no timing claim)")
+    (run-line-check repo-dir "crypto large-alloca TC[504] stack-headroom guards (16 KiB pthread + canary + parity)"
+      (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/crypto/crypto_stack_guard_test.aln")
+      nil "CRYPTO_STACK_GUARD_PASSED")))
 
 ;; Compile webauth & webauth_jwks with no capabilities, then run the RFC, JWKS, and rejection vectors.
 (def run-webauth (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)

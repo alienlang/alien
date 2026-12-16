@@ -680,11 +680,37 @@ private func xaAirRtW1dModexpEntryRoutines() -> Any? {
     return [
         [
             "routine",
+            "rt_w1d_crypto_stk_chk",
+            [["need", "i64"]],
+            "->",
+            nil,
+            ["attrs", "noguard"],
+            [
+                "impl",
+                [
+                    "wasm32",
+                    ["if", ["u<=", ["call", "rt_wasm_shadow_avail"], "need"], ["call-void", "rt_sb_stack_err"]]
+                ],
+                [
+                    "portable",
+                    [
+                        "let",
+                        [["slim", "i64", ["tc-load", "stack-limit"]], ["fp", "i64", ["fp-get"]]],
+                        [
+                            "if",
+                            ["and", ["!=", "slim", 0], ["or", ["u<=", "fp", "slim"], ["u<=", ["-", "fp", "slim"], "need"]]],
+                            ["call-void", "rt_sb_stack_err"]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            "routine",
             "rt_w1d_modexp_raw",
             [["ob", "i64"], ["oe", "i64"], ["om", "i64"], ["oo", "i64"]],
             "->",
             nil,
-            ["attrs", "noguard"],
             [
                 "let*",
                 [
@@ -785,7 +811,7 @@ private func xaAirRtW1dModexpEntryRoutines() -> Any? {
             nil,
             "->",
             nil,
-            ["attrs", "noguard", "noinline"],
+            ["attrs", "noinline"],
             [
                 "let",
                 [["buf", "ptr", ["alloca", 14336]]],
@@ -856,6 +882,7 @@ private func xaAirRtW1dModexpEntryRoutines() -> Any? {
                             ]
                         ]
                     ],
+                    ["call-void", "rt_w1d_crypto_stk_chk", 18432],
                     [
                         "if",
                         ["==", ["tc-load", "sandbox"], 2],
@@ -1789,7 +1816,7 @@ private func xaAirRtW1dP384MulpOps() -> Any? {
             nil,
             "->",
             nil,
-            ["attrs", "noguard", "noinline"],
+            ["attrs", "noinline"],
             ["let", [["buf", "ptr", ["alloca", 7168]]], ["call-void", "rt_w1d_aead_zero_buf", "buf", 7168]]
         ]
     ]
@@ -2381,7 +2408,8 @@ private func xaAirRtW1dEccVmRun() -> Any? {
                             ["u>", "r_hi", ["shr", ["load", "i64", ["i64->ptr", ["-", "wc", 2]], 8], 3]]
                         ],
                         ["progn", ["call-void", "rt_fatal_str", ["data", "rt_d_ecc_bad"]], ["ret", 0]]
-                    ]
+                    ],
+                    ["if", ["<", "u_lo", "r_hi"], ["call-void", "rt_w1d_crypto_stk_chk", 9216]]
                 ],
                 ["ret", 1]
             ]

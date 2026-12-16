@@ -9899,7 +9899,7 @@ fn xa_air_rt_w1d_ecc_straus() -> Val {
             vec![sym("i64->ptr"), vec![sym("+"), sym("sb"), 672]],
             32
         ]
-    ], vec![sym("routine"), "rt_w1d_ecc_p256_straus", vec![vec![sym("$x7"), sym("sb"), sym("gp"), sym("u2p"), sym("u1p"), sym("hw")]], sym("->"), None, vec![sym("attrs"), sym("noguard")], vec![sym("let*"), vec![
+    ], vec![sym("routine"), "rt_w1d_ecc_p256_straus", vec![vec![sym("$x7"), sym("sb"), sym("gp"), sym("u2p"), sym("u1p"), sym("hw")]], sym("->"), None, vec![sym("let*"), vec![
         vec![sym("wq"), sym("ptr"), vec![sym("alloca"), 2064]],
         vec![sym("wg"), sym("ptr"), vec![sym("alloca"), 2064]],
         vec![sym("z0"), sym("ptr"), vec![sym("alloca"), 32]],
