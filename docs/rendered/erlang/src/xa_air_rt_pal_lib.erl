@@ -89,8 +89,8 @@ xa_air_rt_pal_lib_lifecycle_state() ->
                 [
                     portable,
                     [
-                        '$x9',
-                        [cur, ['$x6', ['sym-addr', "rt_perm_chunk_head"], 0]],
+                        '$x8',
+                        [hp, ['sym-addr', "rt_perm_chunk_head"], cur, ['$x6', hp, 0]],
                         [
                             while,
                             ['!=', cur, 0],
@@ -101,7 +101,7 @@ xa_air_rt_pal_lib_lifecycle_state() ->
                                 ['set!', cur, nxt]
                             ]
                         ],
-                        ['$x45', ['sym-addr', "rt_perm_chunk_head"], 0, 0],
+                        ['$x45', hp, 0, 0],
                         ['$x45', ['sym-addr', "rt_perm_ptr"], 0, 0],
                         ['$x45', ['sym-addr', "rt_perm_end"], 0, 0],
                         ['$x45', ['sym-addr', "rt_bss_str_cache"], 0, 0]
@@ -648,17 +648,9 @@ xa_air_rt_pal_lib_init_and_rollback() ->
                 [
                     portable,
                     [
-                        'let',
-                        [[sb, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0]]],
-                        [
-                            'if',
-                            ['!=', sb, 0],
-                            [
-                                progn,
-                                ['$x45', ['sym-addr', "rt_sym_buckets"], 0, 0],
-                                ['call-void', "rt_pal_munmap_raw", sb, 135168]
-                            ]
-                        ]
+                        'let*',
+                        [[sbp, i64, ['sym-addr', "rt_sym_buckets"]], [sb, i64, [load, i64, ['i64->ptr', sbp], 0]]],
+                        ['if', ['!=', sb, 0], [progn, ['$x45', sbp, 0, 0], ['call-void', "rt_pal_munmap_raw", sb, 135168]]]
                     ],
                     ['$x45', ['sym-addr', "rt_ffi_state_root"], 0, 7],
                     ['$x48', ['sym-addr', "rt_const_frozen"], 0, 0],
@@ -835,28 +827,32 @@ xa_air_rt_pal_lib_init_and_attach() ->
                     portable,
                     [
                         'let',
-                        [[spins, i64, 0]],
+                        [
+                            [spins, i64, 0],
+                            [ist, i64, ['sym-addr', "rt_lib_init_state"]],
+                            [iow, i64, ['sym-addr', "rt_lib_init_owner"]]
+                        ],
                         [
                             while,
                             ['==', 1, 1],
                             ['call-void', "rt_lib_lock_acquire"],
                             [
                                 'let',
-                                [[st, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0]]],
+                                [[st, i64, ['load-acq', i64, ['i64->ptr', ist], 0]]],
                                 ['if', ['==', st, 1], [progn, ['call-void', "rt_lib_lock_release"], [ret, 0]]],
                                 [
                                     '$x13',
                                     st,
                                     [
                                         progn,
-                                        ['$x45', ['sym-addr', "rt_lib_init_owner"], 0, ['call-ext-raw', "pthread_self", 0]],
-                                        ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 2],
+                                        ['$x45', iow, 0, ['call-ext-raw', "pthread_self", 0]],
+                                        ['$x48', ist, 0, 2],
                                         ['call-void', "rt_lib_lock_release"],
                                         [
                                             '$x9',
                                             [rc, [call, "rt_lib_do_init"]],
                                             ['call-void', "rt_lib_lock_acquire"],
-                                            ['$x45', ['sym-addr', "rt_lib_init_owner"], 0, 0],
+                                            ['$x45', iow, 0, 0],
                                             [
                                                 'if',
                                                 ['==', rc, 0],
@@ -865,9 +861,9 @@ xa_air_rt_pal_lib_init_and_attach() ->
                                                     ['$x48', ['sym-addr', "rt_const_frozen"], 0, 1],
                                                     ['$x48', ['sym-addr', "rt_multicore_active"], 0, 1],
                                                     [store, i8, ['i64->ptr', ['sym-addr', "rt_lib_init_errbuf"]], 0, [trunc, i8, 0]],
-                                                    ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 1]
+                                                    ['$x48', ist, 0, 1]
                                                 ],
-                                                ['$x48', ['sym-addr', "rt_lib_init_state"], 0, ['if', ['==', rc, -4], 0, rc]]
+                                                ['$x48', ist, 0, ['if', ['==', rc, -4], 0, rc]]
                                             ],
                                             ['call-void', "rt_lib_lock_release"],
                                             [ret, ['if', ['==', rc, 0], 0, -1]]
@@ -879,7 +875,7 @@ xa_air_rt_pal_lib_init_and_attach() ->
                                     ['==', st, 2],
                                     [
                                         '$x11',
-                                        ['==', ['$x6', ['sym-addr', "rt_lib_init_owner"], 0], ['call-ext-raw', "pthread_self", 0]],
+                                        ['==', ['$x6', iow, 0], ['call-ext-raw', "pthread_self", 0]],
                                         [
                                             'call-void',
                                             "rt_lib_set_init_err",
@@ -1971,19 +1967,14 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                     portable,
                     ['call-void', "rt_lib_lock_acquire"],
                     [
-                        'let',
-                        [[st, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0]]],
-                        ['if', ['==', st, -2], [progn, ['call-void', "rt_lib_lock_release"], [ret, 0]]],
+                        'let*',
                         [
-                            'if',
-                            ['==', st, 0],
-                            [
-                                progn,
-                                ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -2],
-                                ['call-void', "rt_lib_lock_release"],
-                                [ret, 0]
-                            ]
+                            [ist, i64, ['sym-addr', "rt_lib_init_state"]],
+                            [tcc, i64, ['sym-addr', "rt_lib_tc_count"]],
+                            [st, i64, ['load-acq', i64, ['i64->ptr', ist], 0]]
                         ],
+                        ['if', ['==', st, -2], [progn, ['call-void', "rt_lib_lock_release"], [ret, 0]]],
+                        ['if', ['==', st, 0], [progn, ['$x48', ist, 0, -2], ['call-void', "rt_lib_lock_release"], [ret, 0]]],
                         [
                             '$x11',
                             ['==', st, -1],
@@ -1996,27 +1987,21 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                                 ],
                                 [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
                             ],
-                            ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -2],
+                            ['$x48', ist, 0, -2],
                             ['call-void', "rt_lib_lock_release"],
                             [ret, 0]
                         ],
                         [
                             '$x11',
                             ['==', st, -3],
-                            ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 4],
+                            ['$x48', ist, 0, 4],
                             ['call-void', "rt_lib_lock_release"],
                             [
                                 '$x9',
                                 [frc, [call, "rt_lib_stop_threads"]],
                                 ['call-void', "rt_lib_lock_acquire"],
-                                [
-                                    '$x11',
-                                    ['!=', frc, 0],
-                                    ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -3],
-                                    ['call-void', "rt_lib_lock_release"],
-                                    [ret, -1]
-                                ],
-                                ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -2],
+                                ['$x11', ['!=', frc, 0], ['$x48', ist, 0, -3], ['call-void', "rt_lib_lock_release"], [ret, -1]],
+                                ['$x48', ist, 0, -2],
                                 ['call-void', "rt_lib_release_globals"],
                                 ['call-void', "rt_lib_lock_release"],
                                 [ret, 0]
@@ -2025,25 +2010,25 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                         ['if', ['!=', st, 1], [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]],
                         [
                             'if',
-                            ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0],
+                            ['!=', [load, i64, ['i64->ptr', tcc], 0], 0],
                             [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
                         ],
-                        ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 3],
-                        ['call-void', "rt_lib_lock_release"]
-                    ],
-                    [
-                        '$x9',
-                        [src, [call, "rt_lib_stop_threads"]],
-                        ['call-void', "rt_lib_lock_acquire"],
+                        ['$x48', ist, 0, 3],
+                        ['call-void', "rt_lib_lock_release"],
                         [
-                            '$x11',
-                            ['or', ['!=', src, 0], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0]],
-                            ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 1],
-                            ['call-void', "rt_lib_lock_release"],
-                            [ret, -1]
-                        ]
+                            '$x9',
+                            [src, [call, "rt_lib_stop_threads"]],
+                            ['call-void', "rt_lib_lock_acquire"],
+                            [
+                                '$x11',
+                                ['or', ['!=', src, 0], ['!=', [load, i64, ['i64->ptr', tcc], 0], 0]],
+                                ['$x48', ist, 0, 1],
+                                ['call-void', "rt_lib_lock_release"],
+                                [ret, -1]
+                            ]
+                        ],
+                        ['$x48', ist, 0, -2]
                     ],
-                    ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -2],
                     [
                         'let',
                         [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
@@ -2069,66 +2054,54 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                 [
                     portable,
                     [
-                        'if',
-                        ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1],
+                        'let',
+                        [[ist, i64, ['sym-addr', "rt_lib_init_state"]], [tkp, i64, ['sym-addr', "rt_lib_tc_key"]]],
                         [
-                            '$x8',
+                            'if',
+                            ['==', ['load-acq', i64, ['i64->ptr', ist], 0], 1],
                             [
-                                key,
-                                [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0],
-                                tc,
-                                ['call-ext-raw', "pthread_getspecific", 0, key]
-                            ],
-                            [
-                                'if',
-                                ['!=', tc, 0],
-                                [ret, ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 70048]], 0], 0], ['+', tc, 65536], 0]]
+                                '$x8',
+                                [key, [load, i64, ['i64->ptr', tkp], 0], tc, ['call-ext-raw', "pthread_getspecific", 0, key]],
+                                [
+                                    'if',
+                                    ['!=', tc, 0],
+                                    [ret, ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 70048]], 0], 0], ['+', tc, 65536], 0]]
+                                ]
                             ]
-                        ]
-                    ],
-                    ['call-void', "rt_lib_lock_acquire"],
-                    [
-                        '$x9',
-                        [st, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], res, 0],
+                        ],
+                        ['call-void', "rt_lib_lock_acquire"],
                         [
-                            '$x13',
-                            st,
+                            '$x9',
+                            [st, ['load-acq', i64, ['i64->ptr', ist], 0], res, 0, chk_eb, 1],
                             [
-                                '$x9',
-                                [eb0, ['sym-addr', "rt_lib_init_errbuf"]],
-                                ['$x12', ['$x5', ['i64->ptr', eb0], 0], ['set!', res, eb0]]
+                                'if',
+                                ['==', st, 1],
+                                [
+                                    '$x8',
+                                    [key, [load, i64, ['i64->ptr', tkp], 0], tc, ['call-ext-raw', "pthread_getspecific", 0, key]],
+                                    [
+                                        'if',
+                                        ['!=', tc, 0],
+                                        [
+                                            progn,
+                                            ['set!', chk_eb, 0],
+                                            ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 70048]], 0], 0], ['set!', res, ['+', tc, 65536]]]
+                                        ]
+                                    ]
+                                ]
                             ],
                             [
                                 'if',
-                                ['!=', st, 1],
+                                ['!=', chk_eb, 0],
                                 [
                                     'let',
                                     [[eb, i64, ['sym-addr', "rt_lib_init_errbuf"]]],
                                     ['if', ['!=', [zext, i64, [load, i8, ['i64->ptr', eb], 0]], 0], ['set!', res, eb]]
-                                ],
-                                [
-                                    '$x8',
-                                    [
-                                        key,
-                                        [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0],
-                                        tc,
-                                        ['call-ext-raw', "pthread_getspecific", 0, key]
-                                    ],
-                                    [
-                                        'if',
-                                        ['==', tc, 0],
-                                        [
-                                            'let',
-                                            [[eb, i64, ['sym-addr', "rt_lib_init_errbuf"]]],
-                                            ['if', ['!=', [zext, i64, [load, i8, ['i64->ptr', eb], 0]], 0], ['set!', res, eb]]
-                                        ],
-                                        ['if', ['!=', [load, i64, ['i64->ptr', ['+', tc, 70048]], 0], 0], ['set!', res, ['+', tc, 65536]]]
-                                    ]
                                 ]
-                            ]
-                        ],
-                        ['call-void', "rt_lib_lock_release"],
-                        [ret, res]
+                            ],
+                            ['call-void', "rt_lib_lock_release"],
+                            [ret, res]
+                        ]
                     ]
                 ]
             ]

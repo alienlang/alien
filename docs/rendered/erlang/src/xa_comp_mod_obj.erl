@@ -1502,9 +1502,7 @@ xa_obj_x64_compact_stubs_live(Alts, RtFns, RefM, Seen, Acc) ->
 xa_obj_x64_impl_static_arm_p(Arms) ->
     case (Arms =:= nil orelse Arms =:= []) of
         true -> nil;
-        false -> case (al_pairp(al_car(Arms)) andalso
-            is_atom(al_car(al_car(Arms))) andalso
-            (string:lowercase(al_str(al_car(al_car(Arms)))) =:= "static")) of
+        false -> case (al_pairp(al_car(Arms)) andalso (al_car(al_car(Arms)) =:= static)) of
             true -> true;
             false -> xa_obj_x64_impl_static_arm_p(al_cdr(Arms))
         end
@@ -1520,9 +1518,7 @@ xa_obj_x64_has_static_impl_p(Stk) ->
             Rem = al_cdr(Stk),
             case (not (is_list(X) andalso X =/= [])) of
                 true -> xa_obj_x64_has_static_impl_p(Rem);
-                false -> case (is_atom(al_car(X)) andalso
-                    (string:lowercase(al_str(al_car(X))) =:= "impl") andalso
-                    al_truthy(xa_obj_x64_impl_static_arm_p(al_cdr(X)))) of
+                false -> case ((al_car(X) =:= impl) andalso al_truthy(xa_obj_x64_impl_static_arm_p(al_cdr(X)))) of
                     true -> true;
                     false -> xa_obj_x64_has_static_impl_p([al_car(X) | al_cons(al_cdr(X), Rem)])
                 end

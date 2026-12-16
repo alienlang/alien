@@ -6386,7 +6386,7 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
                 )
             )
         )
-    ), listOf("routine", "rt_lib_exit_maybe_trim_slow", null, "->", null, listOf("attrs", "noguard"), listOf("impl", listOf("static", listOf("ret")), listOf("windows", listOf("ret")), listOf("wasm32", listOf("ret")), listOf("portable", listOf(
+    ), listOf("routine", "rt_lib_exit_maybe_trim_slow", null, "->", null, listOf("attrs", "noguard"), listOf("impl", listOf("windows", listOf("ret")), listOf("wasm32", listOf("ret")), listOf("portable", listOf(
         "let*",
         listOf(
             listOf(
@@ -6660,7 +6660,6 @@ private fun xaAirRtPalLibExitTrimRoutines(): Any? {
         listOf("attrs", "noguard"),
         listOf(
             "impl",
-            listOf("static", listOf("ret")),
             listOf("windows", listOf("ret")),
             listOf("wasm32", listOf("ret")),
             listOf(

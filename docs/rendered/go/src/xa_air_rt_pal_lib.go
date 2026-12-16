@@ -136,8 +136,13 @@ func xaAirRtPalLibLifecycleState() any {
 				[]any{
 					alSym("portable"),
 					[]any{
-						alSym("$x9"),
-						[]any{alSym("cur"), []any{alSym("$x6"), []any{alSym("sym-addr"), "rt_perm_chunk_head"}, 0}},
+						alSym("$x8"),
+						[]any{
+							alSym("hp"),
+							[]any{alSym("sym-addr"), "rt_perm_chunk_head"},
+							alSym("cur"),
+							[]any{alSym("$x6"), alSym("hp"), 0},
+						},
 						[]any{
 							alSym("while"),
 							[]any{alSym("!="), alSym("cur"), 0},
@@ -153,7 +158,7 @@ func xaAirRtPalLibLifecycleState() any {
 								[]any{alSym("set!"), alSym("cur"), alSym("nxt")},
 							},
 						},
-						[]any{alSym("$x45"), []any{alSym("sym-addr"), "rt_perm_chunk_head"}, 0, 0},
+						[]any{alSym("$x45"), alSym("hp"), 0, 0},
 						[]any{alSym("$x45"), []any{alSym("sym-addr"), "rt_perm_ptr"}, 0, 0},
 						[]any{alSym("$x45"), []any{alSym("sym-addr"), "rt_perm_end"}, 0, 0},
 						[]any{alSym("$x45"), []any{alSym("sym-addr"), "rt_bss_str_cache"}, 0, 0},
@@ -1118,17 +1123,13 @@ func xaAirRtPalLibInitAndRollback() any {
 				[]any{
 					alSym("portable"),
 					[]any{
-						alSym("let"),
+						alSym("let*"),
 						[]any{
+							[]any{alSym("sbp"), alSym("i64"), []any{alSym("sym-addr"), "rt_sym_buckets"}},
 							[]any{
 								alSym("sb"),
 								alSym("i64"),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_sym_buckets"}},
-									0,
-								},
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sbp")}, 0},
 							},
 						},
 						[]any{
@@ -1136,7 +1137,7 @@ func xaAirRtPalLibInitAndRollback() any {
 							[]any{alSym("!="), alSym("sb"), 0},
 							[]any{
 								alSym("progn"),
-								[]any{alSym("$x45"), []any{alSym("sym-addr"), "rt_sym_buckets"}, 0, 0},
+								[]any{alSym("$x45"), alSym("sbp"), 0, 0},
 								[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("sb"), 135168},
 							},
 						},
@@ -1355,7 +1356,11 @@ func xaAirRtPalLibInitAndAttach() any {
 					alSym("portable"),
 					[]any{
 						alSym("let"),
-						[]any{[]any{alSym("spins"), alSym("i64"), 0}},
+						[]any{
+							[]any{alSym("spins"), alSym("i64"), 0},
+							[]any{alSym("ist"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
+							[]any{alSym("iow"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_init_owner"}},
+						},
 						[]any{
 							alSym("while"),
 							[]any{alSym("=="), 1, 1},
@@ -1366,12 +1371,7 @@ func xaAirRtPalLibInitAndAttach() any {
 									[]any{
 										alSym("st"),
 										alSym("i64"),
-										[]any{
-											alSym("load-acq"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
-											0,
-										},
+										[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ist")}, 0},
 									},
 								},
 								[]any{
@@ -1384,19 +1384,14 @@ func xaAirRtPalLibInitAndAttach() any {
 									alSym("st"),
 									[]any{
 										alSym("progn"),
-										[]any{
-											alSym("$x45"),
-											[]any{alSym("sym-addr"), "rt_lib_init_owner"},
-											0,
-											[]any{alSym("call-ext-raw"), "pthread_self", 0},
-										},
-										[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, 2},
+										[]any{alSym("$x45"), alSym("iow"), 0, []any{alSym("call-ext-raw"), "pthread_self", 0}},
+										[]any{alSym("$x48"), alSym("ist"), 0, 2},
 										[]any{alSym("call-void"), "rt_lib_lock_release"},
 										[]any{
 											alSym("$x9"),
 											[]any{alSym("rc"), []any{alSym("call"), "rt_lib_do_init"}},
 											[]any{alSym("call-void"), "rt_lib_lock_acquire"},
-											[]any{alSym("$x45"), []any{alSym("sym-addr"), "rt_lib_init_owner"}, 0, 0},
+											[]any{alSym("$x45"), alSym("iow"), 0, 0},
 											[]any{
 												alSym("if"),
 												[]any{alSym("=="), alSym("rc"), 0},
@@ -1411,11 +1406,11 @@ func xaAirRtPalLibInitAndAttach() any {
 														0,
 														[]any{alSym("trunc"), alSym("i8"), 0},
 													},
-													[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, 1},
+													[]any{alSym("$x48"), alSym("ist"), 0, 1},
 												},
 												[]any{
 													alSym("$x48"),
-													[]any{alSym("sym-addr"), "rt_lib_init_state"},
+													alSym("ist"),
 													0,
 													[]any{alSym("if"), []any{alSym("=="), alSym("rc"), -4}, 0, alSym("rc")},
 												},
@@ -1432,7 +1427,7 @@ func xaAirRtPalLibInitAndAttach() any {
 										alSym("$x11"),
 										[]any{
 											alSym("=="),
-											[]any{alSym("$x6"), []any{alSym("sym-addr"), "rt_lib_init_owner"}, 0},
+											[]any{alSym("$x6"), alSym("iow"), 0},
 											[]any{alSym("call-ext-raw"), "pthread_self", 0},
 										},
 										[]any{
@@ -3300,17 +3295,14 @@ func xaAirRtPalLibShutdownAndError() any {
 					alSym("portable"),
 					[]any{alSym("call-void"), "rt_lib_lock_acquire"},
 					[]any{
-						alSym("let"),
+						alSym("let*"),
 						[]any{
+							[]any{alSym("ist"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
+							[]any{alSym("tcc"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_tc_count"}},
 							[]any{
 								alSym("st"),
 								alSym("i64"),
-								[]any{
-									alSym("load-acq"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
-									0,
-								},
+								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ist")}, 0},
 							},
 						},
 						[]any{
@@ -3323,7 +3315,7 @@ func xaAirRtPalLibShutdownAndError() any {
 							[]any{alSym("=="), alSym("st"), 0},
 							[]any{
 								alSym("progn"),
-								[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, -2},
+								[]any{alSym("$x48"), alSym("ist"), 0, -2},
 								[]any{alSym("call-void"), "rt_lib_lock_release"},
 								[]any{alSym("ret"), 0},
 							},
@@ -3358,14 +3350,14 @@ func xaAirRtPalLibShutdownAndError() any {
 								},
 								[]any{alSym("progn"), []any{alSym("call-void"), "rt_lib_lock_release"}, []any{alSym("ret"), -1}},
 							},
-							[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, -2},
+							[]any{alSym("$x48"), alSym("ist"), 0, -2},
 							[]any{alSym("call-void"), "rt_lib_lock_release"},
 							[]any{alSym("ret"), 0},
 						},
 						[]any{
 							alSym("$x11"),
 							[]any{alSym("=="), alSym("st"), -3},
-							[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, 4},
+							[]any{alSym("$x48"), alSym("ist"), 0, 4},
 							[]any{alSym("call-void"), "rt_lib_lock_release"},
 							[]any{
 								alSym("$x9"),
@@ -3374,11 +3366,11 @@ func xaAirRtPalLibShutdownAndError() any {
 								[]any{
 									alSym("$x11"),
 									[]any{alSym("!="), alSym("frc"), 0},
-									[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, -3},
+									[]any{alSym("$x48"), alSym("ist"), 0, -3},
 									[]any{alSym("call-void"), "rt_lib_lock_release"},
 									[]any{alSym("ret"), -1},
 								},
-								[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, -2},
+								[]any{alSym("$x48"), alSym("ist"), 0, -2},
 								[]any{alSym("call-void"), "rt_lib_release_globals"},
 								[]any{alSym("call-void"), "rt_lib_lock_release"},
 								[]any{alSym("ret"), 0},
@@ -3393,45 +3385,35 @@ func xaAirRtPalLibShutdownAndError() any {
 							alSym("if"),
 							[]any{
 								alSym("!="),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_tc_count"}},
-									0,
-								},
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tcc")}, 0},
 								0,
 							},
 							[]any{alSym("progn"), []any{alSym("call-void"), "rt_lib_lock_release"}, []any{alSym("ret"), -1}},
 						},
-						[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, 3},
+						[]any{alSym("$x48"), alSym("ist"), 0, 3},
 						[]any{alSym("call-void"), "rt_lib_lock_release"},
-					},
-					[]any{
-						alSym("$x9"),
-						[]any{alSym("src"), []any{alSym("call"), "rt_lib_stop_threads"}},
-						[]any{alSym("call-void"), "rt_lib_lock_acquire"},
 						[]any{
-							alSym("$x11"),
+							alSym("$x9"),
+							[]any{alSym("src"), []any{alSym("call"), "rt_lib_stop_threads"}},
+							[]any{alSym("call-void"), "rt_lib_lock_acquire"},
 							[]any{
-								alSym("or"),
-								[]any{alSym("!="), alSym("src"), 0},
+								alSym("$x11"),
 								[]any{
-									alSym("!="),
+									alSym("or"),
+									[]any{alSym("!="), alSym("src"), 0},
 									[]any{
-										alSym("load"),
-										alSym("i64"),
-										[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_tc_count"}},
+										alSym("!="),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tcc")}, 0},
 										0,
 									},
-									0,
 								},
+								[]any{alSym("$x48"), alSym("ist"), 0, 1},
+								[]any{alSym("call-void"), "rt_lib_lock_release"},
+								[]any{alSym("ret"), -1},
 							},
-							[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, 1},
-							[]any{alSym("call-void"), "rt_lib_lock_release"},
-							[]any{alSym("ret"), -1},
 						},
+						[]any{alSym("$x48"), alSym("ist"), 0, -2},
 					},
-					[]any{alSym("$x48"), []any{alSym("sym-addr"), "rt_lib_init_state"}, 0, -2},
 					[]any{
 						alSym("let"),
 						[]any{
@@ -3468,83 +3450,99 @@ func xaAirRtPalLibShutdownAndError() any {
 				[]any{
 					alSym("portable"),
 					[]any{
-						alSym("if"),
+						alSym("let"),
 						[]any{
-							alSym("=="),
-							[]any{
-								alSym("load-acq"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
-								0,
-							},
-							1,
+							[]any{alSym("ist"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
+							[]any{alSym("tkp"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_tc_key"}},
 						},
 						[]any{
-							alSym("$x8"),
+							alSym("if"),
 							[]any{
-								alSym("key"),
-								[]any{
-									alSym("load"),
-									alSym("i64"),
-									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_tc_key"}},
-									0,
-								},
-								alSym("tc"),
-								[]any{alSym("call-ext-raw"), "pthread_getspecific", 0, alSym("key")},
+								alSym("=="),
+								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ist")}, 0},
+								1,
 							},
 							[]any{
-								alSym("if"),
-								[]any{alSym("!="), alSym("tc"), 0},
+								alSym("$x8"),
 								[]any{
-									alSym("ret"),
+									alSym("key"),
+									[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tkp")}, 0},
+									alSym("tc"),
+									[]any{alSym("call-ext-raw"), "pthread_getspecific", 0, alSym("key")},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("!="), alSym("tc"), 0},
 									[]any{
-										alSym("if"),
+										alSym("ret"),
 										[]any{
-											alSym("!="),
+											alSym("if"),
 											[]any{
-												alSym("load"),
-												alSym("i64"),
-												[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70048}},
+												alSym("!="),
+												[]any{
+													alSym("load"),
+													alSym("i64"),
+													[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70048}},
+													0,
+												},
 												0,
 											},
+											[]any{alSym("+"), alSym("tc"), 65536},
 											0,
 										},
-										[]any{alSym("+"), alSym("tc"), 65536},
-										0,
 									},
 								},
 							},
 						},
-					},
-					[]any{alSym("call-void"), "rt_lib_lock_acquire"},
-					[]any{
-						alSym("$x9"),
+						[]any{alSym("call-void"), "rt_lib_lock_acquire"},
 						[]any{
-							alSym("st"),
+							alSym("$x9"),
 							[]any{
-								alSym("load-acq"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_init_state"}},
+								alSym("st"),
+								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ist")}, 0},
+								alSym("res"),
 								0,
+								alSym("chk_eb"),
+								1,
 							},
-							alSym("res"),
-							0,
-						},
-						[]any{
-							alSym("$x13"),
-							alSym("st"),
 							[]any{
-								alSym("$x9"),
-								[]any{alSym("eb0"), []any{alSym("sym-addr"), "rt_lib_init_errbuf"}},
+								alSym("if"),
+								[]any{alSym("=="), alSym("st"), 1},
 								[]any{
-									alSym("$x12"),
-									[]any{alSym("$x5"), []any{alSym("i64->ptr"), alSym("eb0")}, 0},
-									[]any{alSym("set!"), alSym("res"), alSym("eb0")},
+									alSym("$x8"),
+									[]any{
+										alSym("key"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("tkp")}, 0},
+										alSym("tc"),
+										[]any{alSym("call-ext-raw"), "pthread_getspecific", 0, alSym("key")},
+									},
+									[]any{
+										alSym("if"),
+										[]any{alSym("!="), alSym("tc"), 0},
+										[]any{
+											alSym("progn"),
+											[]any{alSym("set!"), alSym("chk_eb"), 0},
+											[]any{
+												alSym("if"),
+												[]any{
+													alSym("!="),
+													[]any{
+														alSym("load"),
+														alSym("i64"),
+														[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70048}},
+														0,
+													},
+													0,
+												},
+												[]any{alSym("set!"), alSym("res"), []any{alSym("+"), alSym("tc"), 65536}},
+											},
+										},
+									},
 								},
 							},
 							[]any{
 								alSym("if"),
-								[]any{alSym("!="), alSym("st"), 1},
+								[]any{alSym("!="), alSym("chk_eb"), 0},
 								[]any{
 									alSym("let"),
 									[]any{[]any{alSym("eb"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_init_errbuf"}}},
@@ -3562,59 +3560,10 @@ func xaAirRtPalLibShutdownAndError() any {
 										[]any{alSym("set!"), alSym("res"), alSym("eb")},
 									},
 								},
-								[]any{
-									alSym("$x8"),
-									[]any{
-										alSym("key"),
-										[]any{
-											alSym("load"),
-											alSym("i64"),
-											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_lib_tc_key"}},
-											0,
-										},
-										alSym("tc"),
-										[]any{alSym("call-ext-raw"), "pthread_getspecific", 0, alSym("key")},
-									},
-									[]any{
-										alSym("if"),
-										[]any{alSym("=="), alSym("tc"), 0},
-										[]any{
-											alSym("let"),
-											[]any{[]any{alSym("eb"), alSym("i64"), []any{alSym("sym-addr"), "rt_lib_init_errbuf"}}},
-											[]any{
-												alSym("if"),
-												[]any{
-													alSym("!="),
-													[]any{
-														alSym("zext"),
-														alSym("i64"),
-														[]any{alSym("load"), alSym("i8"), []any{alSym("i64->ptr"), alSym("eb")}, 0},
-													},
-													0,
-												},
-												[]any{alSym("set!"), alSym("res"), alSym("eb")},
-											},
-										},
-										[]any{
-											alSym("if"),
-											[]any{
-												alSym("!="),
-												[]any{
-													alSym("load"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 70048}},
-													0,
-												},
-												0,
-											},
-											[]any{alSym("set!"), alSym("res"), []any{alSym("+"), alSym("tc"), 65536}},
-										},
-									},
-								},
 							},
+							[]any{alSym("call-void"), "rt_lib_lock_release"},
+							[]any{alSym("ret"), alSym("res")},
 						},
-						[]any{alSym("call-void"), "rt_lib_lock_release"},
-						[]any{alSym("ret"), alSym("res")},
 					},
 				},
 			},
