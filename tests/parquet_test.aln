@@ -436,6 +436,43 @@
          (_ nil)))
       (_ nil))))
 
+;; Verifies high-ratio (~245x) valid LZ4_RAW pages take the try-snappy-plain-chunk fast path and forged tiny LZ4_RAW
+;; bombs (raw > 255*size) are rejected in scan-sp-headers before allocating the chunk buffer.
+(def- lz4-raw-ratio-and-bomb-ok? () -> bool
+  (let* ((zeros (i64-vec-make 8192 0))
+         (bg (pp/make-budget 67108864 65536 33554431))
+         (hi-ok (match (pw/write (list (pw/int64-column "z" zeros nil)) 7 8192)
+                  ((r/Ok raw)
+                   (match (pq/open raw)
+                     ((r/Ok f)
+                      (let* ((c0 (pq/chunk-of f 0 0))
+                             (sp (if (null c0) nil (pp/try-snappy-plain-chunk raw c0 bg 8)))
+                             (fast-ok (and (not (null sp))
+                                           (fx= (pp/snappyplain-entries sp) 8192)
+                                           (fx= (pp/snappyplain-raw-tot sp) 65536))))
+                        (and fast-ok
+                             (match (pq/read f)
+                               ((r/Ok bs)
+                                (let ((c (at (pq/batch-columns (car bs)) 0)))
+                                  (and (= (pq/column-int c 0) 0) (= (pq/column-int c 8191) 0)
+                                       (match (pq/read-parallel f nil nil (pq/default-limits))
+                                         ((r/Ok pbs) (equal (pd/dump pbs) (pd/dump bs)))
+                                         (_ nil)))))
+                               (_ nil)))))
+                     (_ nil)))
+                  (_ nil)))
+         ;; Two-page LZ4_RAW chunk: page 0 is a valid 80-byte INT64 page (10 zeros, 11-byte LZ4 block),
+         ;; page 1 declares raw=16000000, size=1, n=2000000 (exceeds 255x LZ4 expansion bound).
+         (pg0 (cat (unhex "150015a00115162c15141500150615060000" 0 (strbuf-new 32))
+                   (unhex "1f00010037500000000000" 0 (strbuf-new 16))))
+         (pg1 (unhex "1500158090a10f15022c158092f4011500150615060000ff" 0 (strbuf-new 32)))
+         (chunk-bytes (cat pg0 pg1))
+         (leaf (m/make-leaf (list "z") 0 2 0 0 0 (m/NoLogical) -1 -1))
+         (stats (m/make-stats nil nil nil nil nil))
+         (chk (m/make-chunk leaf 7 2000010 0 (len chunk-bytes) 0 -1 16000080 stats (list 0) 0))
+         (bomb-ok (null (pp/try-snappy-plain-chunk chunk-bytes chk bg 8))))
+    (and hi-ok bomb-ok)))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (let* ((flat (read-file "tests/data/parquet/flat_plain_v1.parquet"))
@@ -466,4 +503,5 @@
       ((not (dict-bw32-ok?)) "FAIL: dictionary index pages with bit width 32")
       ((not (swing234-parquet-fast-ok?)) "FAIL: parallel writer, fast Snappy, and 12-bit u64 boundaries")
       ((not (lz4-raw-fast-ok?)) "FAIL: LZ4_RAW fast path and NaN/parallel parity")
+      ((not (lz4-raw-ratio-and-bomb-ok?)) "FAIL: LZ4_RAW high-ratio round trip and 255x bomb guard")
       (t "ALL_TESTS_PASSED"))))
