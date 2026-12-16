@@ -39,11 +39,7 @@ xa_air_rt_pal_lib_lifecycle_state() ->
             '->',
             nil,
             [attrs, noguard, 'no-tc'],
-            [
-                impl,
-                [static, [ret]],
-                [portable, ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_lifecycle_lock"]], 0, 0]]
-            ]
+            [impl, [static, [ret]], [portable, ['$x48', ['sym-addr', "rt_lib_lifecycle_lock"], 0, 0]]]
         ],
         [
             routine,
@@ -105,10 +101,10 @@ xa_air_rt_pal_lib_lifecycle_state() ->
                                 ['set!', cur, nxt]
                             ]
                         ],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]], 0, 0],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]], 0, 0],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_end"]], 0, 0],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_bss_str_cache"]], 0, 0]
+                        ['$x45', ['sym-addr', "rt_perm_chunk_head"], 0, 0],
+                        ['$x45', ['sym-addr', "rt_perm_ptr"], 0, 0],
+                        ['$x45', ['sym-addr', "rt_perm_end"], 0, 0],
+                        ['$x45', ['sym-addr', "rt_bss_str_cache"], 0, 0]
                     ]
                 ]
             ]
@@ -161,20 +157,15 @@ xa_air_rt_pal_lib_lifecycle_state() ->
                         [
                             '$x8',
                             [slot, ['+', ['+', sc, 2160], [shl, ci, 3]], ch, [load, i64, ['i64->ptr', slot], 0]],
-                            [
-                                '$x11',
-                                ['!=', ch, 0],
-                                [store, i64, ['i64->ptr', slot], 0, 0],
-                                ['call-void', "rt_pal_munmap_raw", ch, 16384]
-                            ]
+                            ['$x11', ['!=', ch, 0], ['$x45', slot, 0, 0], ['call-void', "rt_pal_munmap_raw", ch, 16384]]
                         ],
                         ['set!', ci, ['+', ci, 1]]
                     ]
                 ],
                 ['$x3', ['i64->ptr', sc], 0, 0, 8, 0, 24, 0, 32, 0, 48, 0, 56, 0],
-                [store, i64, ['i64->ptr', ['+', sc, 2136]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', sc, 2144]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', sc, 2152]], 0, 0]
+                ['$x45', ['+', sc, 2136], 0, 0],
+                ['$x45', ['+', sc, 2144], 0, 0],
+                ['$x45', ['+', sc, 2152], 0, 0]
             ]
         ]
     ].
@@ -223,7 +214,7 @@ xa_air_rt_pal_lib_messages_and_actors() ->
                                             [
                                                 '$x9',
                                                 [old, ['load-acq', i64, oh, 0]],
-                                                [store, i64, ['i64->ptr', cur], 0, old],
+                                                ['$x45', cur, 0, old],
                                                 ['let-mv', [[o2, i64], [ok, b1]], [cas, i64, oh, 0, old, cur], ['if', ok, ['set!', done, 1]]]
                                             ]
                                         ]
@@ -343,16 +334,7 @@ xa_air_rt_pal_lib_messages_and_actors() ->
                                     [
                                         'if',
                                         ['==', cur, act],
-                                        [
-                                            progn,
-                                            [
-                                                'if',
-                                                ['==', prev, 0],
-                                                ['store-rel', i64, slot, 0, nxt],
-                                                ['store-rel', i64, ['i64->ptr', prev], 8, nxt]
-                                            ],
-                                            [break]
-                                        ]
+                                        [progn, ['if', ['==', prev, 0], ['store-rel', i64, slot, 0, nxt], ['$x48', prev, 8, nxt]], [break]]
                                     ],
                                     ['set!', prev, cur],
                                     ['set!', cur, nxt]
@@ -419,10 +401,10 @@ xa_air_rt_pal_lib_thread_contexts() ->
                 [
                     '$x11',
                     ['or', ['!=', eb_tab, 0], ['!=', ['$x6', ['+', tc, 73728], 0], 0]],
-                    [store, i64, ['i64->ptr', ['+', tc, 73728]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 73736]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 73744]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', tc, 73752]], 0, 0]
+                    ['$x45', ['+', tc, 73728], 0, 0],
+                    ['$x45', ['+', tc, 73736], 0, 0],
+                    ['$x45', ['+', tc, 73744], 0, 0],
+                    ['$x45', ['+', tc, 73752], 0, 0]
                 ]
             ],
             [
@@ -432,8 +414,8 @@ xa_air_rt_pal_lib_thread_contexts() ->
                     ['!=', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], 0],
                     ['!=', ['$x6', ['+', tc, 73704], 0], 0]
                 ],
-                [store, i64, ['i64->ptr', ['+', tc, 73696]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 73704]], 0, 0],
+                ['$x45', ['+', tc, 73696], 0, 0],
+                ['$x45', ['+', tc, 73704], 0, 0],
                 [
                     'let',
                     [[hi, i64, 0]],
@@ -448,7 +430,7 @@ xa_air_rt_pal_lib_thread_contexts() ->
             [
                 '$x11',
                 ['!=', [load, i64, ['i64->ptr', ['+', tc, 70048]], 0], 0],
-                [store, i64, ['i64->ptr', ['+', tc, 70048]], 0, 0],
+                ['$x45', ['+', tc, 70048], 0, 0],
                 ['call-void', "rt_lib_err_active_add", -1]
             ],
             [
@@ -459,13 +441,13 @@ xa_air_rt_pal_lib_thread_contexts() ->
                     ['and', ['!=', act, 0], ['!=', ['load-acq', i64, ['i64->ptr', act], 40], 0]],
                     ['call-void', "rt_lib_actor_detach", act]
                 ],
-                [store, i64, ['i64->ptr', ['+', tc, 264]], 0, 0]
+                ['$x45', ['+', tc, 264], 0, 0]
             ],
             [
                 '$x9',
                 [cur, ['$x6', ['+', tc, 70064], 0]],
-                [store, i64, ['i64->ptr', ['+', tc, 70064]], 0, 0],
-                [store, i64, ['i64->ptr', ['+', tc, 74224]], 0, 0],
+                ['$x45', ['+', tc, 70064], 0, 0],
+                ['$x45', ['+', tc, 74224], 0, 0],
                 [
                     while,
                     ['!=', cur, 0],
@@ -571,18 +553,18 @@ xa_air_rt_pal_lib_thread_contexts() ->
                             ['call-void', "rt_pal_munmap_raw", tc, 131072],
                             [ret, 0]
                         ],
-                        [store, i64, ['i64->ptr', tc], 0, tc],
-                        [store, i64, ['i64->ptr', ['+', tc, 16]], 0, nur],
-                        [store, i64, ['i64->ptr', ['+', tc, 24]], 0, ['+', nur, 4194304]],
-                        [store, i64, ['i64->ptr', ['+', tc, 32]], 0, 4194304],
-                        [store, i64, ['i64->ptr', ['+', tc, 80]], 0, 4194304],
-                        [store, i64, ['i64->ptr', ['+', tc, 272]], 0, non_main],
-                        [store, i64, ['i64->ptr', ['+', tc, 320]], 0, 3],
-                        [store, i64, ['i64->ptr', ['+', tc, 504]], 0, slim],
-                        [store, i64, ['i64->ptr', ['+', tc, 73808]], 0, slim],
-                        [store, i64, ['i64->ptr', ['+', tc, 70136]], 0, 1],
-                        [store, i64, ['i64->ptr', ['+', tc, 70016]], 0, nur],
-                        [store, i64, ['i64->ptr', ['+', tc, 70024]], 0, ['+', nur, 4194304]],
+                        ['$x45', tc, 0, tc],
+                        ['$x45', ['+', tc, 16], 0, nur],
+                        ['$x45', ['+', tc, 24], 0, ['+', nur, 4194304]],
+                        ['$x45', ['+', tc, 32], 0, 4194304],
+                        ['$x45', ['+', tc, 80], 0, 4194304],
+                        ['$x45', ['+', tc, 272], 0, non_main],
+                        ['$x45', ['+', tc, 320], 0, 3],
+                        ['$x45', ['+', tc, 504], 0, slim],
+                        ['$x45', ['+', tc, 73808], 0, slim],
+                        ['$x45', ['+', tc, 70136], 0, 1],
+                        ['$x45', ['+', tc, 70016], 0, nur],
+                        ['$x45', ['+', tc, 70024], 0, ['+', nur, 4194304]],
                         [ret, tc]
                     ]
                 ]
@@ -599,7 +581,7 @@ xa_air_rt_pal_lib_thread_contexts() ->
                 'let',
                 [[nur, i64, [call, "rt_pal_mmap_anon_raw", nursery_bytes]]],
                 ['if', ['or', ['<=', nur, 0], ['u>', nur, -4096]], ['call-void', "rt_pal_exit", 1]],
-                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_semi_size"]], 0, nursery_bytes],
+                ['$x48', ['sym-addr', "rt_semi_size"], 0, nursery_bytes],
                 [
                     'let',
                     [['end', i64, ['+', nur, nursery_bytes]]],
@@ -612,26 +594,20 @@ xa_air_rt_pal_lib_thread_contexts() ->
                     ['hp-set', nur],
                     ['hl-set', 'end']
                 ],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_cli_argc"]], 0, argc],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_cli_argv"]], 0, argv],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0, -7046029254386353131],
+                ['$x45', ['sym-addr', "rt_cli_argc"], 0, argc],
+                ['$x45', ['sym-addr', "rt_cli_argv"], 0, argv],
+                ['$x45', ['sym-addr', "rt_hash_seed"], 0, -7046029254386353131],
                 [
                     'let',
                     [[tab, i64, [call, "rt_pal_mmap_anon_raw", 135168]]],
                     ['if', ['or', ['<=', tab, 0], ['u>', tab, -4096]], ['call-void', "rt_pal_exit", 1]],
-                    [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab]
+                    ['$x45', ['sym-addr', "rt_sym_buckets"], 0, tab]
                 ],
-                [
-                    store,
-                    i64,
-                    ['i64->ptr', ['sym-addr', "rt_val_empty_str"]],
-                    0,
-                    ['+', ['sym-addr', "rt_str_empty"], 2]
-                ],
+                ['$x45', ['sym-addr', "rt_val_empty_str"], 0, ['+', ['sym-addr', "rt_str_empty"], 2]],
                 [
                     'let',
                     [[tv, val, [call, "rt_intern_buf", ['+', ['-', ['val->i64', [data, "rt_d_sym_t"]], 2], 16], 1]]],
-                    [store, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0, tv]
+                    ['$x50', ['sym-addr', "rt_val_t"], 0, tv]
                 ],
                 ['tc-store', 'ffi-saved-hp', ['hp-get']],
                 ['tc-store', 'ffi-saved-hl', ['hl-get']],
@@ -651,24 +627,18 @@ xa_air_rt_pal_lib_init_and_rollback() ->
             '->',
             nil,
             [attrs, noguard],
-            [store, i64, ['i64->ptr', ['sym-addr', "rt_hash_seed"]], 0, -7046029254386353131],
+            ['$x45', ['sym-addr', "rt_hash_seed"], 0, -7046029254386353131],
             [
                 'let',
                 [[tab, i64, [call, "rt_pal_mmap_anon_raw", 135168]]],
                 ['if', ['or', ['<=', tab, 0], ['u>', tab, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, tab]
+                ['$x45', ['sym-addr', "rt_sym_buckets"], 0, tab]
             ],
-            [
-                store,
-                i64,
-                ['i64->ptr', ['sym-addr', "rt_val_empty_str"]],
-                0,
-                ['+', ['sym-addr', "rt_str_empty"], 2]
-            ],
+            ['$x45', ['sym-addr', "rt_val_empty_str"], 0, ['+', ['sym-addr', "rt_str_empty"], 2]],
             [
                 'let',
                 [[tv, val, [call, "rt_intern_buf", ['+', ['-', ['val->i64', [data, "rt_d_sym_t"]], 2], 16], 1]]],
-                [store, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0, tv]
+                ['$x50', ['sym-addr', "rt_val_t"], 0, tv]
             ],
             ['call-void', "xa_init_program"],
             ['call-void', "rt_freeze_const_globals"]
@@ -693,13 +663,13 @@ xa_air_rt_pal_lib_init_and_rollback() ->
                             ['!=', sb, 0],
                             [
                                 progn,
-                                [store, i64, ['i64->ptr', ['sym-addr', "rt_sym_buckets"]], 0, 0],
+                                ['$x45', ['sym-addr', "rt_sym_buckets"], 0, 0],
                                 ['call-void', "rt_pal_munmap_raw", sb, 135168]
                             ]
                         ]
                     ],
-                    [store, i64, ['i64->ptr', ['sym-addr', "rt_ffi_state_root"]], 0, 7],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0, 0],
+                    ['$x45', ['sym-addr', "rt_ffi_state_root"], 0, 7],
+                    ['$x48', ['sym-addr', "rt_const_frozen"], 0, 0],
                     ['call-void', "rt_lib_free_orphans_raw"],
                     ['call-void', "rt_lib_free_perm_slabs"],
                     [
@@ -886,37 +856,25 @@ xa_air_rt_pal_lib_init_and_attach() ->
                                     st,
                                     [
                                         progn,
-                                        [
-                                            store,
-                                            i64,
-                                            ['i64->ptr', ['sym-addr', "rt_lib_init_owner"]],
-                                            0,
-                                            ['call-ext-raw', "pthread_self", 0]
-                                        ],
-                                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 2],
+                                        ['$x45', ['sym-addr', "rt_lib_init_owner"], 0, ['call-ext-raw', "pthread_self", 0]],
+                                        ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 2],
                                         ['call-void', "rt_lib_lock_release"],
                                         [
                                             '$x9',
                                             [rc, [call, "rt_lib_do_init"]],
                                             ['call-void', "rt_lib_lock_acquire"],
-                                            [store, i64, ['i64->ptr', ['sym-addr', "rt_lib_init_owner"]], 0, 0],
+                                            ['$x45', ['sym-addr', "rt_lib_init_owner"], 0, 0],
                                             [
                                                 'if',
                                                 ['==', rc, 0],
                                                 [
                                                     progn,
-                                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0, 1],
-                                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_multicore_active"]], 0, 1],
+                                                    ['$x48', ['sym-addr', "rt_const_frozen"], 0, 1],
+                                                    ['$x48', ['sym-addr', "rt_multicore_active"], 0, 1],
                                                     [store, i8, ['i64->ptr', ['sym-addr', "rt_lib_init_errbuf"]], 0, [trunc, i8, 0]],
-                                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 1]
+                                                    ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 1]
                                                 ],
-                                                [
-                                                    'store-rel',
-                                                    i64,
-                                                    ['i64->ptr', ['sym-addr', "rt_lib_init_state"]],
-                                                    0,
-                                                    ['if', ['==', rc, -4], 0, rc]
-                                                ]
+                                                ['$x48', ['sym-addr', "rt_lib_init_state"], 0, ['if', ['==', rc, -4], 0, rc]]
                                             ],
                                             ['call-void', "rt_lib_lock_release"],
                                             [ret, ['if', ['==', rc, 0], 0, -1]]
@@ -1167,7 +1125,7 @@ xa_air_rt_pal_lib_detach_and_stop_check() ->
                 [static, [ret]],
                 [
                     linux,
-                    [store, i64, ['i64->ptr', ['+', tc, 70072]], 0, 1],
+                    ['$x45', ['+', tc, 70072], 0, 1],
                     [
                         'if',
                         ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0], 1],
@@ -1296,7 +1254,7 @@ xa_air_rt_pal_lib_wake_and_evict() ->
                             ],
                             ['set!', b, ['+', b, 1]]
                         ],
-                        ['store-rel', i64, ['i64->ptr', alp], 0, 0]
+                        ['$x48', alp, 0, 0]
                     ],
                     [ret]
                 ],
@@ -1322,7 +1280,7 @@ xa_air_rt_pal_lib_wake_and_evict() ->
                             ],
                             ['set!', b, ['+', b, 1]]
                         ],
-                        ['store-rel', i64, ['i64->ptr', alp], 0, 0]
+                        ['$x48', alp, 0, 0]
                     ],
                     [ret]
                 ],
@@ -1348,7 +1306,7 @@ xa_air_rt_pal_lib_wake_and_evict() ->
                             ],
                             ['set!', b, ['+', b, 1]]
                         ],
-                        ['store-rel', i64, ['i64->ptr', alp], 0, 0]
+                        ['$x48', alp, 0, 0]
                     ],
                     [ret]
                 ],
@@ -1383,12 +1341,7 @@ xa_air_rt_pal_lib_wake_and_evict() ->
                                         'let-mv',
                                         [[old, i64], [ok, b1]],
                                         [cas, i64, ['i64->ptr', sp], 0, cur, ['or', cur, e_bit]],
-                                        [
-                                            '$x11',
-                                            ok,
-                                            ['sys-void', shutdown, ['-', cur, 1], 2],
-                                            ['store-rel', i64, ['i64->ptr', sp], 0, ['or', cur, [shl, 1, 41]]]
-                                        ]
+                                        ['$x11', ok, ['sys-void', shutdown, ['-', cur, 1], 2], ['$x48', sp, 0, ['or', cur, [shl, 1, 41]]]]
                                     ]
                                 ]
                             ],
@@ -1415,12 +1368,7 @@ xa_air_rt_pal_lib_wake_and_evict() ->
                                         'let-mv',
                                         [[old, i64], [ok, b1]],
                                         [cas, i64, ['i64->ptr', sp], 0, cur, ['or', cur, e_bit]],
-                                        [
-                                            '$x11',
-                                            ok,
-                                            ['sys-void', shutdown, ['-', cur, 1], 2],
-                                            ['store-rel', i64, ['i64->ptr', sp], 0, ['or', cur, [shl, 1, 41]]]
-                                        ]
+                                        ['$x11', ok, ['sys-void', shutdown, ['-', cur, 1], 2], ['$x48', sp, 0, ['or', cur, [shl, 1, 41]]]]
                                     ]
                                 ]
                             ],
@@ -1447,12 +1395,7 @@ xa_air_rt_pal_lib_wake_and_evict() ->
                                         'let-mv',
                                         [[old, i64], [ok, b1]],
                                         [cas, i64, ['i64->ptr', sp], 0, cur, ['or', cur, e_bit]],
-                                        [
-                                            '$x11',
-                                            ok,
-                                            ['sys-void', shutdown, ['-', cur, 1], 2],
-                                            ['store-rel', i64, ['i64->ptr', sp], 0, ['or', cur, [shl, 1, 41]]]
-                                        ]
+                                        ['$x11', ok, ['sys-void', shutdown, ['-', cur, 1], 2], ['$x48', sp, 0, ['or', cur, [shl, 1, 41]]]]
                                     ]
                                 ]
                             ],
@@ -1635,8 +1578,8 @@ xa_air_rt_pal_lib_reap_and_free() ->
                 '$x9',
                 [hd, ['sym-addr', "rt_msg_slab_head"], nsz, ['if', ['==', ['arch-id'], 1], 16384, 4096], cur, 0],
                 ['set!', cur, [load, i64, ['i64->ptr', hd], 0]],
-                [store, i64, ['i64->ptr', hd], 0, 0],
-                [store, i64, ['i64->ptr', ['sym-addr', "rt_msg_slab_cnt"]], 0, 0],
+                ['$x45', hd, 0, 0],
+                ['$x45', ['sym-addr', "rt_msg_slab_cnt"], 0, 0],
                 [
                     while,
                     ['!=', cur, 0],
@@ -1673,8 +1616,8 @@ xa_air_rt_pal_lib_reap_and_free() ->
                             cur,
                             [load, i64, ['i64->ptr', hd], 0]
                         ],
-                        [store, i64, ['i64->ptr', hd], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', ['sym-addr', "rt_xf_blk_cnt"], [shl, cls, 3]]], 0, 0],
+                        ['$x45', hd, 0, 0],
+                        ['$x45', ['+', ['sym-addr', "rt_xf_blk_cnt"], [shl, cls, 3]], 0, 0],
                         [
                             while,
                             ['!=', cur, 0],
@@ -1722,7 +1665,7 @@ xa_air_rt_pal_lib_stop_pool() ->
                                 i,
                                 0
                             ],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0, 1],
+                            ['$x48', ['sym-addr', "rt_pool_stop"], 0, 1],
                             [xadd, i64, ['i64->ptr', ['sym-addr', "rt_pool_wake_seq"]], 0, 1],
                             ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 129, 2147483647, 0, 0, 0],
                             ['$x15', ['>', nw, 8], nw, 8],
@@ -1750,16 +1693,16 @@ xa_air_rt_pal_lib_stop_pool() ->
                                 ],
                                 ['set!', i, ['+', i, 1]]
                             ],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0, 0]
+                            ['$x48', ['sym-addr', "rt_pool_nworkers"], 0, 0],
+                            ['$x48', ['sym-addr', "rt_pool_inited"], 0, 0],
+                            ['$x48', ['sym-addr', "rt_pool_stop"], 0, 0]
                         ]
                     ],
                     [
                         '$x9',
                         [sc, [load, i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0]],
                         ['call-void', "rt_lib_free_scratch", sc],
-                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0, 0]
+                        ['$x48', ['sym-addr', "rt_pool_l0_scratch"], 0, 0]
                     ],
                     ['call-void', "rt_lib_free_msg_slabs"],
                     ['call-void', "rt_lib_free_xf_blks"],
@@ -1780,7 +1723,7 @@ xa_air_rt_pal_lib_stop_pool() ->
                                 i,
                                 0
                             ],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0, 1],
+                            ['$x48', ['sym-addr', "rt_pool_stop"], 0, 1],
                             [xadd, i64, ['i64->ptr', ['sym-addr', "rt_pool_wake_seq"]], 0, 1],
                             ['call-void', "rt_pal_futex_wake", ['sym-addr', "rt_pool_wake_seq"], 2147483647],
                             ['$x15', ['>', nw, 8], nw, 8],
@@ -1808,16 +1751,16 @@ xa_air_rt_pal_lib_stop_pool() ->
                                 ],
                                 ['set!', i, ['+', i, 1]]
                             ],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0, 0]
+                            ['$x48', ['sym-addr', "rt_pool_nworkers"], 0, 0],
+                            ['$x48', ['sym-addr', "rt_pool_inited"], 0, 0],
+                            ['$x48', ['sym-addr', "rt_pool_stop"], 0, 0]
                         ]
                     ],
                     [
                         '$x9',
                         [sc, [load, i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0]],
                         ['call-void', "rt_lib_free_scratch", sc],
-                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0, 0]
+                        ['$x48', ['sym-addr', "rt_pool_l0_scratch"], 0, 0]
                     ],
                     ['call-void', "rt_lib_free_msg_slabs"],
                     ['call-void', "rt_lib_free_xf_blks"],
@@ -1838,7 +1781,7 @@ xa_air_rt_pal_lib_stop_pool() ->
                                 i,
                                 0
                             ],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0, 1],
+                            ['$x48', ['sym-addr', "rt_pool_stop"], 0, 1],
                             [xadd, i64, ['i64->ptr', ['sym-addr', "rt_pool_wake_seq"]], 0, 1],
                             ['sys-void', futex, ['sym-addr', "rt_pool_wake_seq"], 129, 2147483647, 0, 0, 0],
                             ['$x15', ['>', nw, 8], nw, 8],
@@ -1866,16 +1809,16 @@ xa_air_rt_pal_lib_stop_pool() ->
                                 ],
                                 ['set!', i, ['+', i, 1]]
                             ],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_nworkers"]], 0, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_inited"]], 0, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_stop"]], 0, 0]
+                            ['$x48', ['sym-addr', "rt_pool_nworkers"], 0, 0],
+                            ['$x48', ['sym-addr', "rt_pool_inited"], 0, 0],
+                            ['$x48', ['sym-addr', "rt_pool_stop"], 0, 0]
                         ]
                     ],
                     [
                         '$x9',
                         [sc, [load, i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0]],
                         ['call-void', "rt_lib_free_scratch", sc],
-                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_pool_l0_scratch"]], 0, 0]
+                        ['$x48', ['sym-addr', "rt_pool_l0_scratch"], 0, 0]
                     ],
                     ['call-void', "rt_lib_free_msg_slabs"],
                     ['call-void', "rt_lib_free_xf_blks"],
@@ -1902,7 +1845,7 @@ xa_air_rt_pal_lib_stop_threads() ->
                 [static, [ret, 0]],
                 [
                     linux,
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 1],
+                    ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 1],
                     ['call-void', "rt_lib_wake_actors"],
                     [
                         '$x9',
@@ -1917,12 +1860,7 @@ xa_air_rt_pal_lib_stop_threads() ->
                         [
                             while,
                             ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0], 0],
-                            [
-                                '$x11',
-                                ['>=', waited, 5000],
-                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0],
-                                [ret, -1]
-                            ],
+                            ['$x11', ['>=', waited, 5000], ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 0], [ret, -1]],
                             [
                                 '$x13',
                                 ['and', waited, 63],
@@ -1936,20 +1874,15 @@ xa_air_rt_pal_lib_stop_threads() ->
                     [
                         '$x9',
                         [lfd2, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0]],
-                        [
-                            '$x11',
-                            ['>=', lfd2, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0, -1],
-                            ['sys-void', close, lfd2]
-                        ]
+                        ['$x11', ['>=', lfd2, 0], ['$x48', ['sym-addr', "rt_listen_fd"], 0, -1], ['sys-void', close, lfd2]]
                     ],
                     ['call-void', "rt_lib_stop_pool"],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0],
+                    ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 0],
                     [ret, 0]
                 ],
                 [
                     apple,
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 1],
+                    ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 1],
                     ['call-void', "rt_lib_wake_actors"],
                     [
                         '$x9',
@@ -1964,12 +1897,7 @@ xa_air_rt_pal_lib_stop_threads() ->
                         [
                             while,
                             ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0], 0],
-                            [
-                                '$x11',
-                                ['>=', waited, 5000],
-                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0],
-                                [ret, -1]
-                            ],
+                            ['$x11', ['>=', waited, 5000], ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 0], [ret, -1]],
                             [
                                 '$x13',
                                 ['and', waited, 63],
@@ -1983,20 +1911,15 @@ xa_air_rt_pal_lib_stop_threads() ->
                     [
                         '$x9',
                         [lfd2, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0]],
-                        [
-                            '$x11',
-                            ['>=', lfd2, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0, -1],
-                            ['sys-void', close, lfd2]
-                        ]
+                        ['$x11', ['>=', lfd2, 0], ['$x48', ['sym-addr', "rt_listen_fd"], 0, -1], ['sys-void', close, lfd2]]
                     ],
                     ['call-void', "rt_lib_stop_pool"],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0],
+                    ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 0],
                     [ret, 0]
                 ],
                 [
                     android,
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 1],
+                    ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 1],
                     ['call-void', "rt_lib_wake_actors"],
                     [
                         '$x9',
@@ -2011,12 +1934,7 @@ xa_air_rt_pal_lib_stop_threads() ->
                         [
                             while,
                             ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_lib_thr_live"]], 0], 0],
-                            [
-                                '$x11',
-                                ['>=', waited, 5000],
-                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0],
-                                [ret, -1]
-                            ],
+                            ['$x11', ['>=', waited, 5000], ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 0], [ret, -1]],
                             [
                                 '$x13',
                                 ['and', waited, 63],
@@ -2030,15 +1948,10 @@ xa_air_rt_pal_lib_stop_threads() ->
                     [
                         '$x9',
                         [lfd2, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0]],
-                        [
-                            '$x11',
-                            ['>=', lfd2, 0],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_listen_fd"]], 0, -1],
-                            ['sys-void', close, lfd2]
-                        ]
+                        ['$x11', ['>=', lfd2, 0], ['$x48', ['sym-addr', "rt_listen_fd"], 0, -1], ['sys-void', close, lfd2]]
                     ],
                     ['call-void', "rt_lib_stop_pool"],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_stopping"]], 0, 0],
+                    ['$x48', ['sym-addr', "rt_lib_stopping"], 0, 0],
                     [ret, 0]
                 ],
                 [portable, [ret, 0]]
@@ -2073,7 +1986,7 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                             ['==', st, 0],
                             [
                                 progn,
-                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, -2],
+                                ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -2],
                                 ['call-void', "rt_lib_lock_release"],
                                 [ret, 0]
                             ]
@@ -2090,14 +2003,14 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                                 ],
                                 [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
                             ],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, -2],
+                            ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -2],
                             ['call-void', "rt_lib_lock_release"],
                             [ret, 0]
                         ],
                         [
                             '$x11',
                             ['==', st, -3],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 4],
+                            ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 4],
                             ['call-void', "rt_lib_lock_release"],
                             [
                                 '$x9',
@@ -2106,11 +2019,11 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                                 [
                                     '$x11',
                                     ['!=', frc, 0],
-                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, -3],
+                                    ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -3],
                                     ['call-void', "rt_lib_lock_release"],
                                     [ret, -1]
                                 ],
-                                ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, -2],
+                                ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -2],
                                 ['call-void', "rt_lib_release_globals"],
                                 ['call-void', "rt_lib_lock_release"],
                                 [ret, 0]
@@ -2122,7 +2035,7 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                             ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0],
                             [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
                         ],
-                        ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 3],
+                        ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 3],
                         ['call-void', "rt_lib_lock_release"]
                     ],
                     [
@@ -2132,12 +2045,12 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
                         [
                             '$x11',
                             ['or', ['!=', src, 0], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_count"]], 0], 0]],
-                            ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, 1],
+                            ['$x48', ['sym-addr', "rt_lib_init_state"], 0, 1],
                             ['call-void', "rt_lib_lock_release"],
                             [ret, -1]
                         ]
                     ],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_lib_init_state"]], 0, -2],
+                    ['$x48', ['sym-addr', "rt_lib_init_state"], 0, -2],
                     [
                         'let',
                         [[key, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_lib_tc_key"]], 0]]],
@@ -2236,7 +2149,7 @@ xa_air_rt_pal_ffi_handles_rw() ->
                 '$x8',
                 [tc, ['tc-load', base], bm, ['$x6', ['+', tc, 73704], 0]],
                 ['if', ['==', bm, 0], [ret]],
-                [store, i64, ['i64->ptr', ['+', tc, 73704]], 0, 0],
+                ['$x45', ['+', tc, 73704], 0, 0],
                 [
                     '$x9',
                     [lm, [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], i, 0],
@@ -2252,16 +2165,16 @@ xa_air_rt_pal_ffi_handles_rw() ->
                                 [
                                     '$x9',
                                     [prev, [load, i64, ['i64->ptr', sb], 0]],
-                                    [store, val, ['i64->ptr', sb], 0, [nil]],
+                                    ['$x50', sb, 0, [nil]],
                                     ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, 7]
                                 ],
-                                [store, i64, ['i64->ptr', sb], 8, ['or', ['and', meta, -5], 2]],
+                                ['$x45', sb, 8, ['or', ['and', meta, -5], 2]],
                                 ['set!', lm, ['and', lm, ['xor', [shl, 1, i], -1]]]
                             ]
                         ],
                         ['set!', i, ['+', i, 1]]
                     ],
-                    [store, i64, ['i64->ptr', ['+', tc, 73696]], 0, lm]
+                    ['$x45', ['+', tc, 73696], 0, lm]
                 ]
             ]
         ],
@@ -2319,21 +2232,15 @@ xa_air_rt_pal_ffi_handles_rw() ->
                                                 [
                                                     '$x9',
                                                     [ent, ['+', arr, [shl, ai, 5]]],
-                                                    [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                                                    ['$x45', ent, 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
                                                 ],
                                                 ['set!', ai, ['+', ai, 1]]
                                             ]
                                         ]
                                     ],
-                                    [store, val, ['i64->ptr', sb], 0, v],
-                                    [store, i64, ['i64->ptr', sb], 8, ['or', [shl, ng, 8], 1]],
-                                    [
-                                        store,
-                                        i64,
-                                        ['i64->ptr', ['+', tc, 73696]],
-                                        0,
-                                        ['$x20', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], 1, i]
-                                    ],
+                                    ['$x50', sb, 0, v],
+                                    ['$x45', sb, 8, ['or', [shl, ng, 8], 1]],
+                                    ['$x45', ['+', tc, 73696], 0, ['$x20', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], 1, i]],
                                     [ret, ['fix-word', [shl, ['or', [shl, ng, 8], ['+', i, 1]], 3]]]
                                 ]
                             ]
@@ -2437,7 +2344,7 @@ xa_air_rt_pal_ffi_handles_rw() ->
                                             [
                                                 '$x9',
                                                 [ent, ['+', arr, [shl, ai, 5]]],
-                                                [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                                                ['$x45', ent, 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
                                             ],
                                             ['set!', ai, ['+', ai, 1]]
                                         ]
@@ -2447,7 +2354,7 @@ xa_air_rt_pal_ffi_handles_rw() ->
                             [
                                 '$x9',
                                 [prev, [load, i64, ['i64->ptr', sb], 0]],
-                                [store, val, ['i64->ptr', sb], 0, v],
+                                ['$x50', sb, 0, v],
                                 ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, ['val->i64', v]]
                             ],
                             [ret, ['fix-word', 8]]
@@ -2496,8 +2403,8 @@ xa_air_rt_pal_ffi_handles_ctl() ->
                                 ['or', ['!=', ['and', meta, 7], 1], ['!=', ['$x21', meta, 8, 281474976710655], wgen]],
                                 [nil]
                             ],
-                            [store, i64, ['i64->ptr', sb], 8, ['or', meta, 4]],
-                            [store, i64, ['i64->ptr', ['+', tc, 73704]], 0, ['$x20', ['$x6', ['+', tc, 73704], 0], 1, slot]],
+                            ['$x45', sb, 8, ['or', meta, 4]],
+                            ['$x45', ['+', tc, 73704], 0, ['$x20', ['$x6', ['+', tc, 73704], 0], 1, slot]],
                             [ret, [load, val, ['i64->ptr', sb], 0]]
                         ]
                     ]
@@ -2557,7 +2464,7 @@ xa_air_rt_pal_ffi_handles_ctl() ->
                                             [
                                                 '$x9',
                                                 [ent, ['+', arr, [shl, ai, 5]]],
-                                                [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                                                ['$x45', ent, 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
                                             ],
                                             ['set!', ai, ['+', ai, 1]]
                                         ]
@@ -2567,17 +2474,11 @@ xa_air_rt_pal_ffi_handles_ctl() ->
                             [
                                 '$x9',
                                 [prev, [load, i64, ['i64->ptr', sb], 0]],
-                                [store, val, ['i64->ptr', sb], 0, v],
+                                ['$x50', sb, 0, v],
                                 ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, ['val->i64', v]]
                             ],
-                            [store, i64, ['i64->ptr', sb], 8, ['and', meta, -5]],
-                            [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', tc, 73704]],
-                                0,
-                                ['and', ['$x6', ['+', tc, 73704], 0], ['xor', [shl, 1, slot], -1]]
-                            ],
+                            ['$x45', sb, 8, ['and', meta, -5]],
+                            ['$x45', ['+', tc, 73704], 0, ['and', ['$x6', ['+', tc, 73704], 0], ['xor', [shl, 1, slot], -1]]],
                             [ret, ['fix-word', 8]]
                         ]
                     ]
@@ -2625,24 +2526,17 @@ xa_air_rt_pal_ffi_handles_ctl() ->
                             [
                                 '$x9',
                                 [prev, [load, i64, ['i64->ptr', sb], 0]],
-                                [store, val, ['i64->ptr', sb], 0, [nil]],
+                                ['$x50', sb, 0, [nil]],
                                 ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, 7]
                             ],
-                            [store, i64, ['i64->ptr', sb], 8, ['or', ['and', meta, -5], 2]],
+                            ['$x45', sb, 8, ['or', ['and', meta, -5], 2]],
                             [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', tc, 73696]],
+                                '$x45',
+                                ['+', tc, 73696],
                                 0,
                                 ['and', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], ['xor', [shl, 1, slot], -1]]
                             ],
-                            [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', tc, 73704]],
-                                0,
-                                ['and', ['$x6', ['+', tc, 73704], 0], ['xor', [shl, 1, slot], -1]]
-                            ],
+                            ['$x45', ['+', tc, 73704], 0, ['and', ['$x6', ['+', tc, 73704], 0], ['xor', [shl, 1, slot], -1]]],
                             [ret, ['fix-word', 8]]
                         ]
                     ]
@@ -2695,14 +2589,13 @@ xa_air_rt_pal_ffi_handles_ctl() ->
                             [
                                 '$x9',
                                 [prev, [load, i64, ['i64->ptr', sb], 0]],
-                                [store, val, ['i64->ptr', sb], 0, [nil]],
+                                ['$x50', sb, 0, [nil]],
                                 ['call-void', "rt_lib_drop_idle_if_ten", tc, prev, 7]
                             ],
-                            [store, i64, ['i64->ptr', sb], 8, ['and', meta, -8]],
+                            ['$x45', sb, 8, ['and', meta, -8]],
                             [
-                                store,
-                                i64,
-                                ['i64->ptr', ['+', tc, 73696]],
+                                '$x45',
+                                ['+', tc, 73696],
                                 0,
                                 ['and', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], ['xor', [shl, 1, slot], -1]]
                             ],
@@ -2805,7 +2698,7 @@ xa_air_rt_pal_ext_bytes_core() ->
             '->',
             nil,
             [attrs, noguard, 'no-tc'],
-            ['store-rel', i64, ['i64->ptr', ['+', reg, 16]], 0, 0],
+            ['$x48', ['+', reg, 16], 0, 0],
             [ret]
         ],
         [
@@ -3088,8 +2981,8 @@ xa_air_rt_pal_ext_bytes_va() ->
                                 [
                                     '$x11',
                                     ok,
-                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_reg_ptr"]], 0, reg],
-                                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "rt_ext_bytes_state"]], 0, 1],
+                                    ['$x48', ['sym-addr', "rt_ext_bytes_reg_ptr"], 0, reg],
+                                    ['$x48', ['sym-addr', "rt_ext_bytes_state"], 0, 1],
                                     [ret, 0]
                                 ]
                             ]
@@ -3143,7 +3036,7 @@ xa_air_rt_pal_ext_bytes_va() ->
                 '$x9',
                 [reg, [call, "rt_lib_eb_reg"]],
                 ['call-void', "rt_lib_eb_lock", reg],
-                [store, i64, ['i64->ptr', reg], 40, cap_bytes],
+                ['$x45', reg, 40, cap_bytes],
                 ['call-void', "rt_lib_eb_unlock", reg],
                 [ret, 0]
             ]
@@ -3191,7 +3084,7 @@ xa_air_rt_pal_ext_bytes_va() ->
                                 '$x9',
                                 [rid, ['$x6', reg, 80]],
                                 ['$x11', ['or', ['==', rid, 0], ['==', rid, -1]], ['call-void', "rt_lib_eb_unlock", reg], [ret, -5]],
-                                [store, i64, ['i64->ptr', reg], 80, ['+', rid, 1]],
+                                ['$x45', reg, 80, ['+', rid, 1]],
                                 [
                                     'let',
                                     [[re, ptr, ['i64->ptr', ['+', ['$x6', reg, 56], [shl, rlen, 4]]]]],
@@ -3199,7 +3092,7 @@ xa_air_rt_pal_ext_bytes_va() ->
                                 ],
                                 ['$x3', ['i64->ptr', reg], 64, ['+', rlen, 1], 48, ['+', vres, rounded]],
                                 ['call-void', "rt_lib_eb_unlock", reg],
-                                [store, i64, ['i64->ptr', out_res_id], 0, rid],
+                                ['$x45', out_res_id, 0, rid],
                                 [ret, 0]
                             ]
                         ]
@@ -3443,7 +3336,7 @@ xa_air_rt_pal_ext_bytes_reg() ->
                                 ]
                             ]
                         ],
-                        [store, i64, ['i64->ptr', ['+', tc, 73728]], 0, got]
+                        ['$x45', ['+', tc, 73728], 0, got]
                     ]
                 ]
             ],
@@ -3457,8 +3350,8 @@ xa_air_rt_pal_ext_bytes_reg() ->
                         'let',
                         [[nb, i64, [call, "rt_pal_mmap_anon_raw", 4096]]],
                         ['if', ['or', ['<=', nb, 0], ['u>', nb, -4096]], [ret, -3]],
-                        [store, i64, ['i64->ptr', ['+', tc, 73736]], 0, nb],
-                        [store, i64, ['i64->ptr', ['+', tc, 73744]], 0, 64],
+                        ['$x45', ['+', tc, 73736], 0, nb],
+                        ['$x45', ['+', tc, 73744], 0, 64],
                         [ret, 0]
                     ]
                 ],
@@ -3479,8 +3372,8 @@ xa_air_rt_pal_ext_bytes_reg() ->
                     ['if', ['or', ['<=', nb, 0], ['u>', nb, -4096]], [ret, -3]],
                     [memcpy, ['i64->ptr', nb], ['i64->ptr', tptr], [shl, tcap, 6]],
                     ['$x9', ['_u', [call, "rt_pal_munmap_raw", tptr, [shl, tcap, 6]]], [progn]],
-                    [store, i64, ['i64->ptr', ['+', tc, 73736]], 0, nb],
-                    [store, i64, ['i64->ptr', ['+', tc, 73744]], 0, ncap],
+                    ['$x45', ['+', tc, 73736], 0, nb],
+                    ['$x45', ['+', tc, 73744], 0, ncap],
                     [ret, tcap]
                 ]
             ]
@@ -3627,7 +3520,7 @@ xa_air_rt_pal_ext_bytes_reg() ->
                                         ['call-void', "rt_lib_eb_unlock", reg],
                                         [ret, -9]
                                     ],
-                                    [store, i64, ['i64->ptr', reg], 32, ['+', gen, 1]],
+                                    ['$x45', reg, 32, ['+', gen, 1]],
                                     [
                                         'if',
                                         ['==', umode, 1],
@@ -3646,14 +3539,14 @@ xa_air_rt_pal_ext_bytes_reg() ->
                                                     ['$x3', re, 0, [load, i64, le, 0], 8, [load, i64, le, 8]]
                                                 ]
                                             ],
-                                            [store, i64, ['i64->ptr', reg], 64, last]
+                                            ['$x45', reg, 64, last]
                                         ]
                                     ],
                                     [
                                         'let*',
                                         [[flen, i64, ['$x6', reg, 96]], [fe, ptr, ['i64->ptr', ['+', ['$x6', reg, 88], ['*', flen, 48]]]]],
                                         ['$x3', fe, 0, tc_oid, 8, sidx, 16, base, 24, foot_hi, 32, va_chg, 40, umode],
-                                        [store, i64, ['i64->ptr', reg], 96, ['+', flen, 1]]
+                                        ['$x45', reg, 96, ['+', flen, 1]]
                                     ],
                                     ['call-void', "rt_lib_eb_unlock", reg],
                                     [
@@ -3680,7 +3573,7 @@ xa_air_rt_pal_ext_bytes_reg() ->
                                             ['or', [shl, gen, 8], 1]
                                         ]
                                     ],
-                                    [store, i64, ['i64->ptr', ['+', tc, 73752]], 0, ['+', ['$x6', ['+', tc, 73752], 0], 1]],
+                                    ['$x45', ['+', tc, 73752], 0, ['+', ['$x6', ['+', tc, 73752], 0], 1]],
                                     [ret, ['or', [shl, gen, 12], sidx]]
                                 ]
                             ]
@@ -3772,7 +3665,7 @@ xa_air_rt_pal_ext_bytes_revoke() ->
                     [
                         progn,
                         ['$x14', ['and', ['==', force_p, 0], ['!=', ['$x6', sl_a, 24], 0]], -11],
-                        [store, i64, ['i64->ptr', sl_a], 0, ['or', [shl, gen, 8], 2]],
+                        ['$x45', sl_a, 0, ['or', [shl, gen, 8], 2]],
                         ['call-void', "rt_lib_eb_f_update", reg, tc_oid, sidx, 0, 1]
                     ],
                     ['if', ['!=', st, 3], [ret, -12]]
@@ -3800,7 +3693,7 @@ xa_air_rt_pal_ext_bytes_revoke() ->
                                 [[sl, ptr, ['i64->ptr', sl_a]]],
                                 ['$x3', sl, 0, [shl, gen, 8], 8, 0, 16, 0, 24, 0, 32, 0, 40, 0, 48, 0]
                             ],
-                            [store, i64, ['i64->ptr', ['+', tc, 73752]], 0, ['-', ['$x6', ['+', tc, 73752], 0], 1]],
+                            ['$x45', ['+', tc, 73752], 0, ['-', ['$x6', ['+', tc, 73752], 0], 1]],
                             [ret, 0]
                         ]
                     ],
@@ -3815,11 +3708,11 @@ xa_air_rt_pal_ext_bytes_revoke() ->
                                 [[sl, ptr, ['i64->ptr', sl_a]]],
                                 ['$x3', sl, 0, [shl, gen, 8], 8, 0, 16, 0, 24, 0, 32, 0, 40, 0, 48, 0]
                             ],
-                            [store, i64, ['i64->ptr', ['+', tc, 73752]], 0, ['-', ['$x6', ['+', tc, 73752], 0], 1]],
+                            ['$x45', ['+', tc, 73752], 0, ['-', ['$x6', ['+', tc, 73752], 0], 1]],
                             [ret, -13]
                         ]
                     ],
-                    [store, i64, ['i64->ptr', sl_a], 0, ['or', [shl, gen, 8], 3]],
+                    ['$x45', sl_a, 0, ['or', [shl, gen, 8], 3]],
                     ['call-void', "rt_lib_eb_f_update", reg, tc_oid, sidx, 0, 2],
                     [ret, -13]
                 ]
@@ -5397,7 +5290,7 @@ xa_air_rt_pal_fs_process_basics() ->
                     [
                         '$x9',
                         [sz_i, ['ptr->i64', [alloca, 8]]],
-                        [store, i32, ['i64->ptr', sz_i], 0, [trunc, i32, buflen]],
+                        ['$x51', sz_i, 0, [trunc, i32, buflen]],
                         [
                             '$x9',
                             [rc, [sext, i64, [trunc, i32, ['call-ext-raw', "_NSGetExecutablePath", 0, buf, sz_i]]]],
@@ -5511,8 +5404,8 @@ xa_air_rt_pal_fs_directory_list() ->
                             [
                                 'let',
                                 [[tc, i64, ['tc-load', base]], [acc, val, [nil]], [off, i64, 0]],
-                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, buf],
-                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, cap],
+                                ['$x45', ['+', tc, 88], 0, buf],
+                                ['$x45', ['+', tc, 312], 0, cap],
                                 [
                                     while,
                                     ['<', off, used],
@@ -5527,8 +5420,8 @@ xa_air_rt_pal_fs_directory_list() ->
                                         ['$x10', acc, [call, "rt_b_cons", s, acc], off, ['$x40', off, nl, 2]]
                                     ]
                                 ],
-                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
-                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                ['$x45', ['+', tc, 88], 0, 0],
+                                ['$x45', ['+', tc, 312], 0, 0],
                                 ['sys-void', munmap, buf, cap],
                                 [ret, acc]
                             ]
@@ -5597,7 +5490,7 @@ xa_air_rt_pal_fs_spawn() ->
                         ],
                         ['$x12', rc1, [ret, ['-', 0, [call, "rt_pal_map_os_errno", rc1]]]],
                         ['call-ext-raw-void', "posix_spawnattr_setflags", 0, attr_i, 16388],
-                        [store, i32, ['i64->ptr', sigset_i], 0, [trunc, i32, 16781312]],
+                        ['$x51', sigset_i, 0, [trunc, i32, 16781312]],
                         ['call-ext-raw-void', "posix_spawnattr_setsigdefault", 0, attr_i, sigset_i],
                         [
                             '$x9',
@@ -5629,7 +5522,7 @@ xa_air_rt_pal_fs_spawn() ->
                                 ['call-ext-raw-void', "posix_spawn_file_actions_adddup2", 0, fa_i, err_fd, 2],
                                 ['call-ext-raw-void', "posix_spawn_file_actions_addinherit_np", 0, fa_i, 2]
                             ],
-                            [store, i32, ['i64->ptr', pid_i], 0, [trunc, i32, 0]],
+                            ['$x51', pid_i, 0, [trunc, i32, 0]],
                             [
                                 '$x9',
                                 [

@@ -1588,13 +1588,7 @@ fn xa_acr_dio_pool_line_readiness() -> Val {
                         vec![sym("!="), vec![sym("call"), "rt_acr_dio_cancelled", sym("job")], 0],
                         vec![sym("progn"), vec![sym("set!"), sym("rc"), 0], vec![sym("break")]]
                     ],
-                    vec![
-                        sym("store"),
-                        sym("i32"),
-                        vec![sym("i64->ptr"), sym("pfd")],
-                        0,
-                        vec![sym("trunc"), sym("i32"), sym("fd")]
-                    ],
+                    vec![sym("$x51"), sym("pfd"), 0, vec![sym("trunc"), sym("i32"), sym("fd")]],
                     vec![
                         sym("store"),
                         sym("i16"),
@@ -1803,7 +1797,7 @@ fn xa_acr_dio_pool_line_readiness() -> Val {
                             sym("m"),
                             1
                         ],
-                        vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("cell")], 0, sym("m")]
+                        vec![sym("$x48"), sym("cell"), 0, sym("m")]
                     ]
                 ],
                 vec![sym("call-void"), "rt_spin_unlock", sym("lk")],
@@ -1881,13 +1875,7 @@ fn xa_acr_dio_pool_lines() -> Val {
             vec![
                 sym("if"),
                 vec![sym("=="), sym("ctx"), 0],
-                vec![
-                    sym("store"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_rl_stdin_poison"]],
-                    0,
-                    1
-                ],
+                vec![sym("$x45"), vec![sym("sym-addr"), "rt_rl_stdin_poison"], 0, 1],
                 vec![
                     sym("let"),
                     vec![
@@ -1931,7 +1919,7 @@ fn xa_acr_dio_pool_lines() -> Val {
             vec![
                 sym("$x11"),
                 vec![sym("and"), vec![sym(">="), sym("sb_rem"), 0], vec![sym("u>"), 65536, sym("sb_rem")]],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 2],
+                vec![sym("$x45"), sym("job"), 88, 2],
                 vec![sym("ret")]
             ],
             vec![
@@ -1940,7 +1928,7 @@ fn xa_acr_dio_pool_lines() -> Val {
                 vec![
                     sym("$x11"),
                     vec![sym("<="), sym("buf"), 0],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 1],
+                    vec![sym("$x45"), sym("job"), 88, 1],
                     vec![sym("ret")]
                 ],
                 vec![
@@ -1969,7 +1957,7 @@ fn xa_acr_dio_pool_lines() -> Val {
                                         vec![sym("u>"), vec![sym("+"), sym("cap"), sym("ncap")], sym("sb_rem")]
                                     ],
                                     vec![sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")],
-                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 2],
+                                    vec![sym("$x45"), sym("job"), 88, 2],
                                     vec![sym("ret")]
                                 ],
                                 vec![
@@ -1979,7 +1967,7 @@ fn xa_acr_dio_pool_lines() -> Val {
                                         sym("$x11"),
                                         vec![sym("<="), sym("nbuf"), 0],
                                         vec![sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")],
-                                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 1],
+                                        vec![sym("$x45"), sym("job"), 88, 1],
                                         vec![sym("ret")]
                                     ],
                                     vec![sym("call-void"), "rt_acr_dio_memcpy", sym("nbuf"), sym("buf"), sym("n")],
@@ -2052,7 +2040,7 @@ fn xa_acr_dio_pool_lines() -> Val {
                         vec![sym("=="), sym("lim"), 3],
                         vec![sym("sys-void"), sym("munmap"), sym("buf"), sym("cap")],
                         vec![sym("call-void"), "rt_acr_dio_rl_poison", sym("ctx")],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 3],
+                        vec![sym("$x45"), sym("job"), 88, 3],
                         vec![sym("ret")]
                     ],
                     vec![sym("if"), vec![sym("=="), sym("lim"), 4], vec![sym("set!"), sym("got"), 0]],
@@ -2475,7 +2463,7 @@ fn xa_acr_dio_pool_exec_failure() -> Val {
                         vec![sym(">"), sym("eb"), 0],
                         vec![sym("sys-void"), sym("munmap"), sym("eb"), 65536]
                     ],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 1],
+                    vec![sym("$x45"), sym("job"), 88, 1],
                     vec![sym("ret")]
                 ],
                 vec![
@@ -3085,7 +3073,7 @@ fn xa_acr_dio_pool_child_state() -> Val {
                     0
                 ],
                 vec![sym("call-void"), "rt_spin_lock", sym("mlk")],
-                vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 120, sym("pid")],
+                vec![sym("$x48"), sym("job"), 120, sym("pid")],
                 vec![
                     sym("$x15"),
                     vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 192], 2],
@@ -3128,7 +3116,7 @@ fn xa_acr_dio_pool_child_state() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 120, -1],
+            vec![sym("$x48"), sym("job"), 120, -1],
             vec![
                 sym("$x9"),
                 vec![sym("act"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 8]],
@@ -3156,20 +3144,8 @@ fn xa_acr_dio_pool_child_state() -> Val {
                     sym("impl"),
                     vec![
                         sym("apple"),
-                        vec![
-                            sym("store"),
-                            sym("i32"),
-                            vec![sym("i64->ptr"), sym("si")],
-                            0,
-                            vec![sym("trunc"), sym("i32"), 0]
-                        ],
-                        vec![
-                            sym("store"),
-                            sym("i32"),
-                            vec![sym("i64->ptr"), sym("si")],
-                            12,
-                            vec![sym("trunc"), sym("i32"), 0]
-                        ],
+                        vec![sym("$x51"), sym("si"), 0, vec![sym("trunc"), sym("i32"), 0]],
+                        vec![sym("$x51"), sym("si"), 12, vec![sym("trunc"), sym("i32"), 0]],
                         vec![
                             sym("$x9"),
                             vec![sym("nh"), vec![sym("call"), "rt_pal_waitid_exited_nowait_nohang", sym("pid"), sym("si")]],
@@ -3205,13 +3181,7 @@ fn xa_acr_dio_pool_child_state() -> Val {
                     ],
                     vec![
                         sym("portable"),
-                        vec![
-                            sym("store"),
-                            sym("i32"),
-                            vec![sym("i64->ptr"), sym("si")],
-                            0,
-                            vec![sym("trunc"), sym("i32"), 0]
-                        ],
+                        vec![sym("$x51"), sym("si"), 0, vec![sym("trunc"), sym("i32"), 0]],
                         vec![
                             sym("$x9"),
                             vec![sym("nh"), vec![sym("sys"), sym("waitid"), 1, sym("pid"), sym("si"), 16777221, 0]],
@@ -3612,20 +3582,20 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                         sym("$x11"),
                         vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp_i")], 0], sym("hi")],
                         vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 5],
+                        vec![sym("$x45"), sym("job"), 88, 5],
                         vec![sym("ret")]
                     ],
                     vec![
                         sym("$x9"),
                         vec![sym("old_fd"), vec![sym("$x6"), sym("sp_i"), 16]],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("sp_i")], 16, -1],
+                        vec![sym("$x45"), sym("sp_i"), 16, -1],
                         vec![sym("call-void"), "rt_w1s_proc_unlock"],
                         vec![
                             sym("if"),
                             vec![sym(">="), sym("old_fd"), 0],
                             vec![sym("sys-void"), sym("close"), sym("old_fd")]
                         ],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 0],
+                        vec![sym("$x45"), sym("job"), 88, 0],
                         vec![sym("ret")]
                     ]
                 ],
@@ -3634,7 +3604,7 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                     sym("$x11"),
                     vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp_i")], 0], sym("hi")],
                     vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 5],
+                    vec![sym("$x45"), sym("job"), 88, 5],
                     vec![sym("ret")]
                 ],
                 vec![
@@ -3644,7 +3614,7 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                         sym("$x11"),
                         vec![sym("<"), sym("fd"), 0],
                         vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 1],
+                        vec![sym("$x45"), sym("job"), 88, 1],
                         vec![sym("ret")]
                     ],
                     vec![
@@ -3654,7 +3624,7 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                             sym("$x11"),
                             vec![sym("<"), sym("dupfd"), 0],
                             vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 1],
+                            vec![sym("$x45"), sym("job"), 88, 1],
                             vec![sym("ret")]
                         ],
                         vec![
@@ -3687,13 +3657,7 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                                 0,
                                 -1
                             ],
-                            vec![
-                                sym("store"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), sym("job")],
-                                88,
-                                vec![sym("if"), vec![sym("<"), sym("rc"), 0], 1, 0]
-                            ],
+                            vec![sym("$x45"), sym("job"), 88, vec![sym("if"), vec![sym("<"), sym("rc"), 0], 1, 0]],
                             vec![
                                 sym("$x11"),
                                 vec![sym("!="), vec![sym("call"), "rt_acr_dio_cancelled", sym("job")], 0],
@@ -3729,7 +3693,7 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                     sym("$x11"),
                     vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp_i")], 0], sym("hi")],
                     vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 5],
+                    vec![sym("$x45"), sym("job"), 88, 5],
                     vec![sym("ret")]
                 ],
                 vec![
@@ -3739,14 +3703,14 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                         sym("$x11"),
                         vec![sym("<"), sym("fd"), 0],
                         vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 1],
+                        vec![sym("$x45"), sym("job"), 88, 1],
                         vec![sym("ret")]
                     ],
                     vec![
                         sym("$x11"),
                         vec![sym("!="), vec![sym("shr"), sym("fd"), 32], 0],
                         vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 3],
+                        vec![sym("$x45"), sym("job"), 88, 3],
                         vec![sym("ret")]
                     ],
                     vec![
@@ -3756,7 +3720,7 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                             sym("$x11"),
                             vec![sym("<"), sym("dupfd"), 0],
                             vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 1],
+                            vec![sym("$x45"), sym("job"), 88, 1],
                             vec![sym("ret")]
                         ],
                         vec![
@@ -3816,7 +3780,7 @@ fn xa_acr_dio_pool_proc_pipes() -> Val {
                                 ],
                                 vec![sym("$x3"), vec![sym("i64->ptr"), sym("job")], 56, 0, 64, 0, 72, 0, 80, 0],
                                 vec![sym("call-void"), "rt_acr_dio_cancel_proc", sym("job"), sym("hi")],
-                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 6]
+                                vec![sym("$x45"), sym("job"), 88, 6]
                             ]
                         ]
                     ]
@@ -3933,7 +3897,7 @@ fn xa_acr_dio_pool_proc_wait() -> Val {
                     sym("e0"),
                     vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88]
                 ],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 24, sym("hi")],
+                vec![sym("$x45"), sym("job"), 24, sym("hi")],
                 vec![sym("call-void"), "rt_acr_dio_exec_proc_wait", sym("job")],
                 vec![sym("$x3"), vec![sym("i64->ptr"), sym("job")], 24, sym("a0"), 56, sym("r0"), 88, sym("e0")]
             ]
@@ -3960,7 +3924,7 @@ fn xa_acr_dio_pool_proc_wait() -> Val {
                     sym("$x11"),
                     vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp_i")], 0], sym("hi")],
                     vec![sym("call-void"), "rt_w1s_proc_unlock"],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 5],
+                    vec![sym("$x45"), sym("job"), 88, 5],
                     vec![sym("ret")]
                 ],
                 vec![
@@ -4015,7 +3979,7 @@ fn xa_acr_dio_pool_proc_wait() -> Val {
                     vec![
                         sym("$x9"),
                         vec![sym("wst"), vec![sym("ptr->i64"), vec![sym("alloca"), 8]], sym("wrc"), 0],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("wst")], 0, 0],
+                        vec![sym("$x45"), sym("wst"), 0, 0],
                         vec![
                             sym("set!"),
                             sym("wrc"),
@@ -4023,12 +3987,12 @@ fn xa_acr_dio_pool_proc_wait() -> Val {
                         ],
                         vec![sym("if"), vec![sym(">="), sym("out_r"), 0], vec![sym("sys-void"), sym("close"), sym("out_r")]],
                         vec![sym("call-void"), "rt_w1s_proc_lock"],
-                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("sp_i")], 0, 0],
+                        vec![sym("$x45"), sym("sp_i"), 0, 0],
                         vec![sym("call-void"), "rt_w1s_proc_unlock"],
                         vec![
                             sym("$x11"),
                             vec![sym("<"), sym("wrc"), 0],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 88, 1],
+                            vec![sym("$x45"), sym("job"), 88, 1],
                             vec![sym("ret")]
                         ],
                         vec![
@@ -4928,7 +4892,7 @@ fn xa_acr_dio_pool_fd() -> Val {
                         vec![sym("set!"), sym("rc"), vec![sym("call"), "rt_acr_dio_sync_dir", sym("arg0")]]
                     ]
                 ],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56, sym("rc")]
+                vec![sym("$x45"), sym("job"), 56, sym("rc")]
             ]
         ]
     ]
@@ -5262,18 +5226,18 @@ fn xa_acr_dio_pool_queues() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
-            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 0, 0],
+            vec![sym("$x45"), sym("job"), 0, 0],
             vec![
                 sym("$x9"),
                 vec![sym("prev"), vec![sym("$x6"), sym("tail"), 0]],
                 vec![
                     sym("if"),
                     vec![sym("=="), sym("prev"), 0],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("head")], 0, sym("job")],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("prev")], 0, sym("job")]
+                    vec![sym("$x45"), sym("head"), 0, sym("job")],
+                    vec![sym("$x45"), sym("prev"), 0, sym("job")]
                 ]
             ],
-            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("tail")], 0, sym("job")]
+            vec![sym("$x45"), sym("tail"), 0, sym("job")]
         ],
         vec![
             sym("routine"),
@@ -5285,19 +5249,14 @@ fn xa_acr_dio_pool_queues() -> Val {
             vec![
                 sym("$x9"),
                 vec![sym("next"), vec![sym("$x6"), sym("job"), 0]],
-                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 0, 0],
+                vec![sym("$x45"), sym("job"), 0, 0],
                 vec![
-                    sym("store"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), vec![sym("if"), vec![sym("=="), sym("prev"), 0], sym("head"), sym("prev")]],
+                    sym("$x45"),
+                    vec![sym("if"), vec![sym("=="), sym("prev"), 0], sym("head"), sym("prev")],
                     0,
                     sym("next")
                 ],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("next"), 0],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("tail")], 0, sym("prev")]
-                ]
+                vec![sym("if"), vec![sym("=="), sym("next"), 0], vec![sym("$x45"), sym("tail"), 0, sym("prev")]]
             ]
         ],
         vec![
@@ -5366,26 +5325,14 @@ fn xa_acr_dio_pool_queues() -> Val {
                             vec![
                                 sym("if"),
                                 vec![sym("<"), sym("step"), 4],
-                                vec![
-                                    sym("store"),
-                                    sym("i64"),
-                                    vec![sym("i64->ptr"), sym("job")],
-                                    104,
-                                    vec![sym("+"), sym("step"), 1]
-                                ]
+                                vec![sym("$x45"), sym("job"), 104, vec![sym("+"), sym("step"), 1]]
                             ],
                             vec![
                                 sym("if"),
                                 vec![sym("or"), vec![sym("<"), sym("step"), 4], vec![sym("=="), sym("n"), 0]],
                                 vec![
                                     sym("progn"),
-                                    vec![
-                                        sym("store"),
-                                        sym("i64"),
-                                        vec![sym("i64->ptr"), sym("job")],
-                                        96,
-                                        vec![sym("+"), sym("now"), 5000000]
-                                    ],
+                                    vec![sym("$x45"), sym("job"), 96, vec![sym("+"), sym("now"), 5000000]],
                                     vec![
                                         sym("call-void"),
                                         "rt_acr_dio_append_locked",
@@ -5396,13 +5343,7 @@ fn xa_acr_dio_pool_queues() -> Val {
                                 ],
                                 vec![
                                     sym("progn"),
-                                    vec![
-                                        sym("store"),
-                                        sym("i64"),
-                                        vec![sym("i64->ptr"), sym("job")],
-                                        96,
-                                        vec![sym("+"), sym("now"), 25000000]
-                                    ],
+                                    vec![sym("$x45"), sym("job"), 96, vec![sym("+"), sym("now"), 25000000]],
                                     vec![
                                         sym("call-void"),
                                         "rt_acr_dio_append_locked",
@@ -5412,13 +5353,7 @@ fn xa_acr_dio_pool_queues() -> Val {
                                     ]
                                 ]
                             ],
-                            vec![
-                                sym("store-rel"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), sym("dcnt")],
-                                0,
-                                vec![sym("+"), sym("n"), 1]
-                            ]
+                            vec![sym("$x48"), sym("dcnt"), 0, vec![sym("+"), sym("n"), 1]]
                         ]
                     ],
                     vec![sym("call-void"), "rt_spin_unlock", sym("qlk")],
@@ -5542,11 +5477,7 @@ fn xa_acr_dio_pool_worker() -> Val {
                     vec![
                         sym("$x13"),
                         vec![sym("$x6"), sym("dcnt"), 0],
-                        vec![
-                            sym("$x12"),
-                            sym("who"),
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("owner")], 0, 0]
-                        ],
+                        vec![sym("$x12"), sym("who"), vec![sym("$x45"), sym("owner"), 0, 0]],
                         vec![
                             sym("let-mv"),
                             vec![
@@ -5621,7 +5552,7 @@ fn xa_acr_dio_pool_worker() -> Val {
                 vec![
                     sym("$x11"),
                     vec![sym("!="), sym("first"), 0],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("owner")], 0, 0],
+                    vec![sym("$x45"), sym("owner"), 0, 0],
                     vec![sym("set!"), sym("wake_retry"), 1],
                     vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("qft")], 0, 1]
                 ]
@@ -5659,19 +5590,13 @@ fn xa_acr_dio_pool_worker() -> Val {
                         vec![
                             sym("progn"),
                             vec![sym("$x10"), sym("job"), sym("first"), sym("blk"), 0, sym("last_ready"), 0],
-                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("owner")], 0, sym("token")],
+                            vec![sym("$x45"), sym("owner"), 0, sym("token")],
                             vec![sym("set!"), sym("picked_cnt"), sym("dcnt")],
                             vec![sym("call-void"), "rt_acr_dio_unlink_locked", sym("job"), 0, sym("dhead"), sym("dtail")]
                         ],
                         vec![
                             sym("progn"),
-                            vec![
-                                sym("store"),
-                                sym("i64"),
-                                vec![sym("i64->ptr"), sym("owner")],
-                                0,
-                                vec![sym("-"), 0, sym("token")]
-                            ],
+                            vec![sym("$x45"), sym("owner"), 0, vec![sym("-"), 0, sym("token")]],
                             vec![
                                 sym("set!"),
                                 sym("wait_ns"),
@@ -5687,13 +5612,7 @@ fn xa_acr_dio_pool_worker() -> Val {
             sym("job"),
             vec![
                 sym("progn"),
-                vec![
-                    sym("store-rel"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), sym("picked_cnt")],
-                    0,
-                    vec![sym("-"), vec![sym("$x6"), sym("picked_cnt"), 0], 1]
-                ],
+                vec![sym("$x48"), sym("picked_cnt"), 0, vec![sym("-"), vec![sym("$x6"), sym("picked_cnt"), 0], 1]],
                 vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("rcnt")], 0, 1],
                 vec![
                     sym("if"),
@@ -5730,7 +5649,7 @@ fn xa_acr_dio_pool_worker() -> Val {
         vec![
             sym("$x9"),
             vec![sym("act"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 8]],
-            vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 120, -1],
+            vec![sym("$x48"), sym("job"), 120, -1],
             vec![
                 sym("$x12"),
                 sym("can_cancel"),
@@ -5755,11 +5674,11 @@ fn xa_acr_dio_pool_worker() -> Val {
                     sym("$x9"),
                     vec![sym("rc"), vec![sym("call"), "rt_acr_dio_defer_flock", sym("job")]],
                     vec![sym("if"), vec![sym("=="), sym("rc"), 0], vec![sym("continue")]],
-                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56, sym("rc")]
+                    vec![sym("$x45"), sym("job"), 56, sym("rc")]
                 ]
             ],
             vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 208, 1],
-            vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 120, 1],
+            vec![sym("$x48"), sym("job"), 120, 1],
             vec![sym("call-void"), "rt_acr_wake_from_io", sym("act")],
             vec![sym("call-void"), "rt_acr_desc_release", sym("act")]
         ]
@@ -5852,13 +5771,7 @@ fn xa_acr_dio_pool_submit() -> Val {
                 ],
                 vec![sym("call-void"), "rt_spin_lock", sym("qlk")],
                 vec![sym("call-void"), "rt_acr_dio_append_locked", sym("job"), sym("qhd"), sym("qtl")],
-                vec![
-                    sym("store-rel"),
-                    sym("i64"),
-                    vec![sym("i64->ptr"), sym("qcnt")],
-                    0,
-                    vec![sym("+"), vec![sym("$x6"), sym("qcnt"), 0], 1]
-                ],
+                vec![sym("$x48"), sym("qcnt"), 0, vec![sym("+"), vec![sym("$x6"), sym("qcnt"), 0], 1]],
                 vec![sym("xadd"), sym("i64"), vec![sym("i64->ptr"), sym("qft")], 0, 1],
                 vec![sym("call-void"), "rt_spin_unlock", sym("qlk")],
                 vec![sym("sys-void"), sym("futex"), sym("qft"), 129, 1, 0, 0, 0]
@@ -5881,7 +5794,7 @@ fn xa_acr_dio_pool_submit() -> Val {
                     vec![sym("call-void"), "rt_acr_dio_ensure"]
                 ],
                 vec![sym("$x3"), vec![sym("i64->ptr"), sym("job")], 8, sym("act"), 120, 0],
-                vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 216, 0],
+                vec![sym("$x48"), sym("act"), 216, 0],
                 vec![
                     sym("$x9"),
                     vec![sym("mlk"), vec![sym("+"), sym("act"), 64], sym("tc"), 0],
@@ -5890,13 +5803,7 @@ fn xa_acr_dio_pool_submit() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("!="), sym("tc"), 0],
-                        vec![
-                            sym("store-rel"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122984]],
-                            0,
-                            sym("job")
-                        ]
+                        vec![sym("$x48"), vec![sym("+"), sym("tc"), 122984], 0, sym("job")]
                     ],
                     vec![sym("call-void"), "rt_spin_unlock", sym("mlk")]
                 ],
@@ -5927,7 +5834,7 @@ fn xa_acr_dio_pool_submit() -> Val {
                                 vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122984]], 0],
                                 sym("job")
                             ],
-                            vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122984]], 0, 0]
+                            vec![sym("$x48"), vec![sym("+"), sym("tc"), 122984], 0, 0]
                         ]
                     ],
                     vec![sym("call-void"), "rt_spin_unlock", sym("mlk")]

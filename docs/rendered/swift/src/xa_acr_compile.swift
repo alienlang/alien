@@ -1848,7 +1848,7 @@ private func xaAcrLibThreadRoutines() -> Any? {
                                         ["call-void", "rt_spin_unlock", "lk"],
                                         ["ret", -12]
                                     ],
-                                    ["store-rel", "i64", ["i64->ptr", "tp"], 0, "tab"]
+                                    ["$x48", "tp", 0, "tab"]
                                 ]
                             ],
                             ["$x11", [">=", "n", 512], ["call-void", "rt_spin_unlock", "lk"], ["ret", -11]],
@@ -1857,7 +1857,7 @@ private func xaAcrLibThreadRoutines() -> Any? {
                                 ["rc", ["call", "rt_pal_thread_spawn_tc_opts", "entry", "arg", "tc", "out_tid", 1, 0]],
                                 ["$x11", ["<", "rc", 0], ["call-void", "rt_spin_unlock", "lk"], ["ret", "rc"]],
                                 ["$x3", ["i64->ptr", ["+", "tab", ["shl", "n", 4]]], 0, ["$x6", "out_tid", 0], 8, "tc"],
-                                ["store-rel", "i64", ["i64->ptr", "np"], 0, ["+", "n", 1]],
+                                ["$x48", "np", 0, ["+", "n", 1]],
                                 ["call-void", "rt_spin_unlock", "lk"],
                                 ["ret", 0]
                             ]
@@ -1910,7 +1910,7 @@ private func xaAcrLibThreadRoutines() -> Any? {
                                         8,
                                         ["$x6", ["+", "tab", ["shl", ["-", "n", 1], 4]], 8]
                                     ],
-                                    ["store-rel", "i64", ["i64->ptr", "np"], 0, ["-", "n", 1]],
+                                    ["$x48", "np", 0, ["-", "n", 1]],
                                     ["break"]
                                 ],
                                 ["set!", "i", ["+", "i", 1]]
@@ -1953,8 +1953,8 @@ private func xaAcrLibThreadRoutines() -> Any? {
                                         ["or", ["<=", "nb", 0], ["u>", "nb", -4096]],
                                         ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret"]]
                                     ],
-                                    ["store", "i64", ["i64->ptr", "nb"], 0, "pg"],
-                                    ["store", "i64", ["i64->ptr", "hp"], 0, "nb"],
+                                    ["$x45", "nb", 0, "pg"],
+                                    ["$x45", "hp", 0, "nb"],
                                     ["set!", "pg", "nb"]
                                 ]
                             ],
@@ -1962,7 +1962,7 @@ private func xaAcrLibThreadRoutines() -> Any? {
                                 "$x9",
                                 ["c", ["$x6", "pg", 8]],
                                 ["$x3", ["i64->ptr", ["+", "pg", ["shl", "c", 4]]], 16, "addr", 24, "len"],
-                                ["store", "i64", ["i64->ptr", "pg"], 8, ["+", "c", 1]]
+                                ["$x45", "pg", 8, ["+", "c", 1]]
                             ]
                         ],
                         ["call-void", "rt_spin_unlock", "lk"],
@@ -2029,7 +2029,7 @@ private func xaAcrLibStopRoutines() -> Any? {
                     "i",
                     0
                 ],
-                ["store", "i64", ["i64->ptr", "one"], 0, 1],
+                ["$x45", "one", 0, 1],
                 [
                     "if",
                     ["!=", "warr", 0],
@@ -2126,7 +2126,7 @@ private func xaAcrLibStopRoutines() -> Any? {
                             0
                         ],
                         ["if", ["or", ["==", "tab", 0], ["==", "n", 0]], ["ret", 0]],
-                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_lib_stopping"]], 0, 1],
+                        ["$x48", ["sym-addr", "acr_lib_stopping"], 0, 1],
                         ["fence"],
                         ["$x3", ["i64->ptr", "ts"], 0, 0, 8, 1000000],
                         [
@@ -2177,7 +2177,7 @@ private func xaAcrLibStopRoutines() -> Any? {
                             ],
                             ["set!", "i", ["+", "i", 1]]
                         ],
-                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_n"]], 0, 0],
+                        ["$x48", ["sym-addr", "acr_lib_thr_n"], 0, 0],
                         ["ret", 0]
                     ]
                 ],
@@ -2319,24 +2319,24 @@ private func xaAcrLibFreeReactorRoutines() -> Any? {
                     ]
                 ],
                 ["call-void", "rt_acr_upb_stg_drain"],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_upb_stg_cap"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_upb_stg_miss"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_shard_base"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nshards"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_wshards"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_nwshards"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_hi"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_rbufs"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins_raw"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_inited"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_ctrl_inited"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_dio_inited"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_dio_nworkers"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_dio_fast_inited"]], 0, 0],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_dio_fast_nworkers"]], 0, 0],
+                ["$x48", ["sym-addr", "acr_upb_stg_cap"], 0, 0],
+                ["$x48", ["sym-addr", "acr_upb_stg_miss"], 0, 0],
+                ["$x48", ["sym-addr", "acr_reactor_shard_base"], 0, 0],
+                ["$x48", ["sym-addr", "acr_reactor_nshards"], 0, 0],
+                ["$x48", ["sym-addr", "acr_reactor_wshards"], 0, 0],
+                ["$x48", ["sym-addr", "acr_reactor_nwshards"], 0, 0],
+                ["$x48", ["sym-addr", "acr_reactor_fdst"], 0, 0],
+                ["$x48", ["sym-addr", "acr_tcp_fd_tbl"], 0, 0],
+                ["$x48", ["sym-addr", "acr_tcp_fd_hi"], 0, 0],
+                ["$x48", ["sym-addr", "acr_tcp_rbufs"], 0, 0],
+                ["$x48", ["sym-addr", "acr_tcp_fd_pins"], 0, 0],
+                ["$x48", ["sym-addr", "acr_tcp_fd_pins_raw"], 0, 0],
+                ["$x48", ["sym-addr", "acr_reactor_inited"], 0, 0],
+                ["$x48", ["sym-addr", "acr_ctrl_inited"], 0, 0],
+                ["$x48", ["sym-addr", "acr_dio_inited"], 0, 0],
+                ["$x48", ["sym-addr", "acr_dio_nworkers"], 0, 0],
+                ["$x48", ["sym-addr", "acr_dio_fast_inited"], 0, 0],
+                ["$x48", ["sym-addr", "acr_dio_fast_nworkers"], 0, 0],
                 ["ret"]
             ]
         ]
@@ -2359,7 +2359,7 @@ private func xaAcrLibFreeSchedRoutines() -> Any? {
                 [
                     "while",
                     ["<", "i", "n"],
-                    ["store-rel", "i64", ["i64->ptr", ["+", "addr", ["shl", "i", 3]]], 0, 0],
+                    ["$x48", ["+", "addr", ["shl", "i", 3]], 0, 0],
                     ["set!", "i", ["+", "i", 1]]
                 ],
                 ["ret"]
@@ -2590,55 +2590,55 @@ private func xaAcrLibGateRoutines() -> Any? {
             ["call-void", "rt_acr_lib_zero_words", ["sym-addr", "acr_cblk_batches"], 32],
             ["call-void", "rt_acr_lib_zero_words", ["sym-addr", "acr_dimg_hints"], 64],
             ["call-void", "rt_acr_lib_zero_words", ["sym-addr", "acr_sleep_bits"], 32],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_tab"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_lib_thr_n"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_lib_map_tab"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_workers_ptr"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tbl_ptr"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_desc_ptr"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_desc_end"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_desc_free"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_desc_batches"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_main_act"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_free"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cur"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_end"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_batches"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_cold_pages"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_warm_count"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_growing"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_growing"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_act"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_trim_seen"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_slab_trim_ns"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_act"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_trim_seen"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_trim_ns"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_free"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_ptr"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_end"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_sarg_batches"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_free"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_cur"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_batches"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_attached"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, 1024],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_glane_any"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_nur_grown"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cblk_ptr"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cblk_end"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_stpl_ptr"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_stpl_end"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_stpl_bytes"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_msg_cap"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_idle_nappers"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_idle_spinner"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_free"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_cap_cnt"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_lib_stopping"]], 0, 0],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_inited"]], 0, 0],
+            ["$x48", ["sym-addr", "acr_lib_thr_tab"], 0, 0],
+            ["$x48", ["sym-addr", "acr_lib_thr_n"], 0, 0],
+            ["$x48", ["sym-addr", "acr_lib_map_tab"], 0, 0],
+            ["$x48", ["sym-addr", "acr_workers_ptr"], 0, 0],
+            ["$x48", ["sym-addr", "acr_nworkers"], 0, 0],
+            ["$x48", ["sym-addr", "acr_tbl_ptr"], 0, 0],
+            ["$x48", ["sym-addr", "acr_desc_ptr"], 0, 0],
+            ["$x48", ["sym-addr", "acr_desc_end"], 0, 0],
+            ["$x48", ["sym-addr", "acr_desc_free"], 0, 0],
+            ["$x48", ["sym-addr", "acr_desc_batches"], 0, 0],
+            ["$x48", ["sym-addr", "acr_main_act"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_free"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_cur"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_end"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_batches"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_cold_pages"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_warm_count"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_growing"], 0, 0],
+            ["$x48", ["sym-addr", "acr_tcp_growing"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_act"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_trim_seen"], 0, 0],
+            ["$x48", ["sym-addr", "acr_slab_trim_ns"], 0, 0],
+            ["$x48", ["sym-addr", "acr_cap_act"], 0, 0],
+            ["$x48", ["sym-addr", "acr_cap_trim_seen"], 0, 0],
+            ["$x48", ["sym-addr", "acr_cap_trim_ns"], 0, 0],
+            ["$x48", ["sym-addr", "acr_sarg_free"], 0, 0],
+            ["$x48", ["sym-addr", "acr_sarg_ptr"], 0, 0],
+            ["$x48", ["sym-addr", "acr_sarg_end"], 0, 0],
+            ["$x48", ["sym-addr", "acr_sarg_batches"], 0, 0],
+            ["$x48", ["sym-addr", "acr_tcp_free"], 0, 0],
+            ["$x48", ["sym-addr", "acr_tcp_cur"], 0, 0],
+            ["$x48", ["sym-addr", "acr_tcp_batches"], 0, 0],
+            ["$x48", ["sym-addr", "acr_tc_attached"], 0, 0],
+            ["$x48", ["sym-addr", "acr_tc_eff_cap"], 0, 1024],
+            ["$x48", ["sym-addr", "acr_glane_any"], 0, 0],
+            ["$x48", ["sym-addr", "acr_nur_grown"], 0, 0],
+            ["$x48", ["sym-addr", "acr_cblk_ptr"], 0, 0],
+            ["$x48", ["sym-addr", "acr_cblk_end"], 0, 0],
+            ["$x48", ["sym-addr", "acr_stpl_ptr"], 0, 0],
+            ["$x48", ["sym-addr", "acr_stpl_end"], 0, 0],
+            ["$x48", ["sym-addr", "acr_stpl_bytes"], 0, 0],
+            ["$x48", ["sym-addr", "acr_msg_cap"], 0, 0],
+            ["$x48", ["sym-addr", "acr_idle_sleepers"], 0, 0],
+            ["$x48", ["sym-addr", "acr_idle_nappers"], 0, 0],
+            ["$x48", ["sym-addr", "acr_idle_spinner"], 0, 0],
+            ["$x48", ["sym-addr", "acr_cap_free"], 0, 0],
+            ["$x48", ["sym-addr", "acr_cap_cnt"], 0, 0],
+            ["$x48", ["sym-addr", "acr_lib_stopping"], 0, 0],
+            ["$x48", ["sym-addr", "acr_inited"], 0, 0],
             ["ret"]
         ],
         [
@@ -2758,13 +2758,13 @@ private func xaAcrLibShutdownRoutines() -> Any? {
             "->",
             ["i64"],
             ["attrs", "noguard", "no-tc"],
-            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0, 4],
+            ["$x48", ["sym-addr", "rt_lib_init_state"], 0, 4],
             ["call-void", "rt_lib_lock_release"],
             [
                 "$x9",
                 ["rc", ["call", "rt_acr_lib_teardown"]],
                 ["call-void", "rt_lib_lock_acquire"],
-                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0, -3],
+                ["$x48", ["sym-addr", "rt_lib_init_state"], 0, -3],
                 ["call-void", "rt_lib_lock_release"],
                 ["if", ["!=", "rc", 0], ["ret", -1]],
                 ["tailcall", "rt_lib_shutdown"]
@@ -2802,7 +2802,7 @@ private func xaAcrLibShutdownRoutines() -> Any? {
                             ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_lib_tc_count"]], 0], 0],
                             ["progn", ["call-void", "rt_lib_lock_release"], ["ret", -1]]
                         ],
-                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0, 3],
+                        ["$x48", ["sym-addr", "rt_lib_init_state"], 0, 3],
                         ["call-void", "rt_lib_lock_release"]
                     ],
                     [
@@ -2811,7 +2811,7 @@ private func xaAcrLibShutdownRoutines() -> Any? {
                         [
                             "progn",
                             ["call-void", "rt_lib_lock_acquire"],
-                            ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0, 1],
+                            ["$x48", ["sym-addr", "rt_lib_init_state"], 0, 1],
                             ["call-void", "rt_lib_lock_release"],
                             ["ret", -1]
                         ]
@@ -2823,7 +2823,7 @@ private func xaAcrLibShutdownRoutines() -> Any? {
                         ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_lib_tc_count"]], 0], 0],
                         ["progn", ["call-void", "rt_lib_lock_release"], ["ret", -1]]
                     ],
-                    ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_lib_init_state"]], 0, -2],
+                    ["$x48", ["sym-addr", "rt_lib_init_state"], 0, -2],
                     [
                         "call-ext-raw-void",
                         "pthread_key_delete",

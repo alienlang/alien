@@ -2383,6 +2383,50 @@ func xaAirRtW1nStmpl1() any {
 			[]any{alSym("__w__")},
 			[]any{alSym("and"), []any{alSym("$x6"), []any{alSym("-"), alSym("__w__"), 5}, 0}, 248},
 		},
+		[]any{
+			alSym("$x45"),
+			[]any{alSym("__p__"), alSym("__a__"), alSym("__v__")},
+			[]any{
+				alSym("store"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), alSym("__p__")},
+				alSym("__a__"),
+				alSym("__v__"),
+			},
+		},
+		[]any{
+			alSym("$x48"),
+			[]any{alSym("__p__"), alSym("__a__"), alSym("__v__")},
+			[]any{
+				alSym("store-rel"),
+				alSym("i64"),
+				[]any{alSym("i64->ptr"), alSym("__p__")},
+				alSym("__a__"),
+				alSym("__v__"),
+			},
+		},
+		[]any{
+			alSym("$x50"),
+			[]any{alSym("__p__"), alSym("__a__"), alSym("__v__")},
+			[]any{
+				alSym("store"),
+				alSym("val"),
+				[]any{alSym("i64->ptr"), alSym("__p__")},
+				alSym("__a__"),
+				alSym("__v__"),
+			},
+		},
+		[]any{
+			alSym("$x51"),
+			[]any{alSym("__p__"), alSym("__a__"), alSym("__v__")},
+			[]any{
+				alSym("store"),
+				alSym("i32"),
+				[]any{alSym("i64->ptr"), alSym("__p__")},
+				alSym("__a__"),
+				alSym("__v__"),
+			},
+		},
 	}
 }
 

@@ -1074,18 +1074,12 @@ def xa_acr_reactor_uring_setup_routines():
     ], [
         sym("while"),
         [sym("<"), sym("i"), 120],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], sym("i"), 0],
+        [sym("$x45"), sym("p"), sym("i"), 0],
         [sym("set!"), sym("i"), [sym("+"), sym("i"), 8]]
     ], [
         sym("if"),
         [sym("!="), sym("mode"), 0],
-        [
-            sym("store"),
-            sym("i32"),
-            [sym("i64->ptr"), sym("p")],
-            8,
-            [sym("trunc"), sym("i32"), [sym("or"), sym("mode"), 64]]
-        ]
+        [sym("$x51"), sym("p"), 8, [sym("trunc"), sym("i32"), [sym("or"), sym("mode"), 64]]]
     ], [
         sym("$x8"),
         [
@@ -1099,7 +1093,7 @@ def xa_acr_reactor_uring_setup_routines():
         [
             sym("while"),
             [sym("<"), sym("i"), [sym("+"), 16, [sym("shl"), sym("ops"), 3]]],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("probe")], sym("i"), 0],
+            [sym("$x45"), sym("probe"), sym("i"), 0],
             [sym("set!"), sym("i"), [sym("+"), sym("i"), 8]]
         ],
         [
@@ -1220,9 +1214,8 @@ def xa_acr_reactor_uring_setup_routines():
                 sym("$x12"),
                 [sym("and"), sym("mode"), 8192],
                 [
-                    sym("store"),
-                    sym("i64"),
-                    [sym("i64->ptr"), sym("r")],
+                    sym("$x45"),
+                    sym("r"),
                     4184,
                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_uring_batch_on"]], 0]
                 ]
@@ -1236,7 +1229,7 @@ def xa_acr_reactor_uring_setup_routines():
                     [sym("call-void"), "rt_acr_uring_dispose", sym("r")],
                     [sym("ret"), 0]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 8, sym("sq")],
+                [sym("$x45"), sym("r"), 8, sym("sq")],
                 [
                     sym("$x9"),
                     [
@@ -1254,7 +1247,7 @@ def xa_acr_reactor_uring_setup_routines():
                         [sym("call-void"), "rt_acr_uring_dispose", sym("r")],
                         [sym("ret"), 0]
                     ],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 16, sym("cq")],
+                    [sym("$x45"), sym("r"), 16, sym("cq")],
                     [
                         sym("$x9"),
                         [sym("es"), [sym("sys"), sym("mmap"), 0, sym("elen"), 3, 1, sym("fd"), 268435456]],
@@ -1264,7 +1257,7 @@ def xa_acr_reactor_uring_setup_routines():
                             [sym("call-void"), "rt_acr_uring_dispose", sym("r")],
                             [sym("ret"), 0]
                         ],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 24, sym("es")]
+                        [sym("$x45"), sym("r"), 24, sym("es")]
                     ]
                 ],
                 [
@@ -1373,19 +1366,13 @@ def xa_acr_reactor_uring_setup_routines():
                                     sym("$x9"),
                                     [sym("sb"), [sym("+"), sym("shards"), [sym("shl"), sym("i"), 7]]],
                                     [sym("call-void"), "rt_acr_uring_dispose", [sym("$x6"), sym("sb"), 40]],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 40, 0]
+                                    [sym("$x45"), sym("sb"), 40, 0]
                                 ]
                             ],
                             [sym("ret")]
                         ]
                     ],
-                    [
-                        sym("store"),
-                        sym("i64"),
-                        [sym("i64->ptr"), [sym("+"), sym("shards"), [sym("shl"), sym("i"), 7]]],
-                        40,
-                        sym("ring")
-                    ]
+                    [sym("$x45"), [sym("+"), sym("shards"), [sym("shl"), sym("i"), 7]], 40, sym("ring")]
                 ],
                 [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
             ]
@@ -1400,17 +1387,17 @@ def xa_acr_reactor_uring_setup_routines():
         [
             sym("$x9"),
             [sym("last"), [sym("$x6"), sym("sb"), 56]],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 96, 0],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 56, sym("w")],
+            [sym("$x45"), sym("w"), 96, 0],
+            [sym("$x45"), sym("sb"), 56, sym("w")],
             [
                 sym("$x13"),
                 sym("last"),
                 [
                     sym("progn"),
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 48, sym("w")],
+                    [sym("$x45"), sym("sb"), 48, sym("w")],
                     [sym("call-void"), "rt_acr_uring_kick", sym("sb")]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("last")], 96, sym("w")]
+                [sym("$x45"), sym("last"), 96, sym("w")]
             ]
         ]
     ], [
@@ -1422,14 +1409,9 @@ def xa_acr_reactor_uring_setup_routines():
         [
             sym("$x9"),
             [sym("rc"), [sym("call"), "rt_acr_sys_io_uring_register", [sym("$x6"), sym("r"), 0], 12, 0, 0]],
-            [
-                sym("$x11"),
-                [sym("<"), sym("rc"), 0],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1],
-                [sym("ret"), 0]
-            ]
+            [sym("$x11"), [sym("<"), sym("rc"), 0], [sym("$x48"), sym("r"), 216, 1], [sym("ret"), 0]]
         ],
-        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 232, 1],
+        [sym("$x48"), sym("r"), 232, 1],
         [sym("ret"), 1]
     ]]
 
@@ -1712,7 +1694,7 @@ def xa_acr_reactor_uring_queue_routines():
                         [
                             sym("$x11"),
                             [sym("and"), [sym("<"), sym("rc"), 0], [sym("!="), sym("rc"), -4]],
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1],
+                            [sym("$x48"), sym("r"), 216, 1],
                             [sym("ret"), 0]
                         ]
                     ],
@@ -1746,7 +1728,7 @@ def xa_acr_reactor_uring_queue_routines():
                 ],
                 [sym("store"), sym("i64"), sym("first"), 0, 0],
                 [sym("store-rel"), sym("i64"), sym("first"), 8, 0],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 224, [sym("+"), sym("r"), 384]]
+                [sym("$x45"), sym("r"), 224, [sym("+"), sym("r"), 384]]
             ]
         ],
         [
@@ -1773,14 +1755,9 @@ def xa_acr_reactor_uring_queue_routines():
                     [
                         sym("$x9"),
                         [sym("next"), [sym("sys"), sym("mmap"), 0, 4096, 3, 34, -1, 0]],
-                        [
-                            sym("$x11"),
-                            [sym("<="), sym("next"), 0],
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1],
-                            [sym("ret"), 0]
-                        ],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("b")], 0, sym("next")],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 224, sym("next")],
+                        [sym("$x11"), [sym("<="), sym("next"), 0], [sym("$x48"), sym("r"), 216, 1], [sym("ret"), 0]],
+                        [sym("$x45"), sym("b"), 0, sym("next")],
+                        [sym("$x45"), sym("r"), 224, sym("next")],
                         [sym("$x10"), sym("b"), sym("next"), sym("n"), 0]
                     ]
                 ],
@@ -1795,28 +1772,16 @@ def xa_acr_reactor_uring_queue_routines():
                     ],
                     [sym("$x3"), sym("entry"), 0, sym("id"), 8, sym("out")]
                 ],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("b")], 8, [sym("+"), sym("n"), 1]],
+                [sym("$x48"), sym("b"), 8, [sym("+"), sym("n"), 1]],
                 [
                     sym("if"),
                     [sym("<"), sym("id"), 0],
-                    [
-                        sym("store"),
-                        sym("i64"),
-                        [sym("i64->ptr"), sym("r")],
-                        256,
-                        [sym("+"), [sym("$x6"), sym("r"), 256], 1]
-                    ]
+                    [sym("$x45"), sym("r"), 256, [sym("+"), [sym("$x6"), sym("r"), 256], 1]]
                 ],
                 [
                     sym("if"),
                     [sym("<"), sym("id"), 0],
-                    [
-                        sym("store-rel"),
-                        sym("i64"),
-                        [sym("i64->ptr"), sym("r")],
-                        288,
-                        [sym("+"), [sym("$x6"), sym("r"), 288], 1]
-                    ]
+                    [sym("$x48"), sym("r"), 288, [sym("+"), [sym("$x6"), sym("r"), 288], 1]]
                 ],
                 [sym("ret"), 1]
             ]
@@ -1915,14 +1880,8 @@ def xa_acr_reactor_uring_submit_routines():
                                                         [sym("call"), "rt_acr_uring_put_locked", sym("r"), 6, sym("fd"), sym("arg"), sym("id")],
                                                         [sym("ret"), 0]
                                                     ],
-                                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sp")], 48, 1],
-                                                    [
-                                                        sym("store"),
-                                                        sym("i64"),
-                                                        [sym("i64->ptr"), sym("r")],
-                                                        264,
-                                                        [sym("+"), [sym("$x6"), sym("r"), 264], 1]
-                                                    ]
+                                                    [sym("$x45"), sym("sp"), 48, 1],
+                                                    [sym("$x45"), sym("r"), 264, [sym("+"), [sym("$x6"), sym("r"), 264], 1]]
                                                 ]
                                             ]
                                         ]
@@ -2117,14 +2076,10 @@ def xa_acr_reactor_uring_submit_routines():
                 [
                     sym("if"),
                     [sym("!="), sym("p"), 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 40, sym("n")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 184, sym("n")]
+                    [sym("$x45"), sym("p"), 40, sym("n")],
+                    [sym("$x45"), sym("r"), 184, sym("n")]
                 ],
-                [
-                    sym("if"),
-                    [sym("!="), sym("n"), 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("n")], 32, sym("p")]
-                ],
+                [sym("if"), [sym("!="), sym("n"), 0], [sym("$x45"), sym("n"), 32, sym("p")]],
                 [sym("$x3"), [sym("i64->ptr"), sym("sp")], 24, 0, 48, 0, 56, 0]
             ]
         ],
@@ -2190,13 +2145,7 @@ def xa_acr_reactor_uring_submit_routines():
                         [sym("ret"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216]]
                     ],
                     [sym("call-void"), "rt_acr_uring_unwatch_locked", sym("r"), sym("sp")],
-                    [
-                        sym("store"),
-                        sym("i64"),
-                        [sym("i64->ptr"), sym("r")],
-                        208,
-                        [sym("+"), [sym("$x6"), sym("r"), 208], 1]
-                    ],
+                    [sym("$x45"), sym("r"), 208, [sym("+"), [sym("$x6"), sym("r"), 208], 1]],
                     [
                         sym("$x12"),
                         sym("armed"),
@@ -2213,13 +2162,7 @@ def xa_acr_reactor_uring_submit_routines():
                                 [sym("$x13"), [sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")], [sym("ret"), 1]],
                                 [
                                     sym("progn"),
-                                    [
-                                        sym("store"),
-                                        sym("i64"),
-                                        [sym("i64->ptr"), sym("r")],
-                                        248,
-                                        [sym("+"), [sym("$x6"), sym("r"), 248], 1]
-                                    ],
+                                    [sym("$x45"), sym("r"), 248, [sym("+"), [sym("$x6"), sym("r"), 248], 1]],
                                     [sym("call-void"), "rt_acr_uring_kick", sym("sb")]
                                 ]
                             ]
@@ -2283,7 +2226,7 @@ def xa_acr_reactor_uring_watch_routines():
                 [
                     sym("$x11"),
                     [sym(">="), sym("gen"), 8796093022208],
-                    [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1],
+                    [sym("$x48"), sym("r"), 216, 1],
                     [sym("ret"), 0]
                 ],
                 [
@@ -2301,8 +2244,8 @@ def xa_acr_reactor_uring_watch_routines():
                             sym("$x9"),
                             [sym("old"), [sym("$x6"), sym("r"), 184]],
                             [sym("$x3"), [sym("i64->ptr"), sym("sp")], 32, 0, 40, sym("old")],
-                            [sym("$x12"), sym("old"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("old")], 32, sym("sp")]],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 184, sym("sp")]
+                            [sym("$x12"), sym("old"), [sym("$x45"), sym("old"), 32, sym("sp")]],
+                            [sym("$x45"), sym("r"), 184, sym("sp")]
                         ]
                     ],
                     [
@@ -2321,13 +2264,7 @@ def xa_acr_reactor_uring_watch_routines():
                                     [sym("and"), [sym("+"), [sym("$x29"), [sym("i64->ptr"), sym("sp")], 4], 1], 2147483647]
                                 ]
                             ],
-                            [
-                                sym("store"),
-                                sym("i32"),
-                                [sym("i64->ptr"), sym("sp")],
-                                0,
-                                [sym("trunc"), sym("i32"), [sym("or"), sym("st"), 64]]
-                            ]
+                            [sym("$x51"), sym("sp"), 0, [sym("trunc"), sym("i32"), [sym("or"), sym("st"), 64]]]
                         ]
                     ],
                     [sym("$x3"), [sym("i64->ptr"), sym("sp")], 24, sym("id"), 48, 0, 56, sym("out")]
@@ -2347,9 +2284,8 @@ def xa_acr_reactor_uring_watch_routines():
                         sym("if"),
                         [sym(">"), sym("inject"), 0],
                         [
-                            sym("store"),
-                            sym("i64"),
-                            [sym("i64->ptr"), sym("r")],
+                            sym("$x45"),
+                            sym("r"),
                             160,
                             [sym("if"), [sym("=="), sym("inject"), 1], -1, [sym("-"), sym("inject"), 1]]
                         ]
@@ -2470,11 +2406,10 @@ def xa_acr_reactor_uring_watch_routines():
                 [
                     sym("while"),
                     [sym("!="), sym("sp"), 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24, 0],
+                    [sym("$x45"), sym("sp"), 24, 0],
                     [
-                        sym("store"),
-                        sym("i32"),
-                        [sym("i64->ptr"), sym("sp")],
+                        sym("$x51"),
+                        sym("sp"),
                         0,
                         [
                             sym("trunc"),
@@ -2494,7 +2429,7 @@ def xa_acr_reactor_uring_watch_routines():
                     [sym("call"), "rt_acr_upb_retire_locked", sym("sb"), sym("r"), sym("wake")]
                 ],
                 [sym("call-void"), "rt_acr_uring_dispose", sym("r")],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sb")], 48, 0],
+                [sym("$x48"), sym("sb"), 48, 0],
                 [
                     sym("$x9"),
                     [sym("w"), [sym("$x6"), sym("whd"), 0]],
@@ -2508,7 +2443,7 @@ def xa_acr_reactor_uring_watch_routines():
                                 sym("$x11"),
                                 [sym("=="), [sym("$x6"), sym("w"), 112], 2],
                                 [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("w")],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 112, 0],
+                                [sym("$x45"), sym("w"), 112, 0],
                                 [
                                     sym("$x9"),
                                     [sym("rc"), [sym("call"), "rt_acr_reactor_epoll_link_locked", sym("sb"), sym("w"), 1]],
@@ -2533,9 +2468,8 @@ def xa_acr_reactor_uring_watch_routines():
                     ]
                 ],
                 [
-                    sym("store-rel"),
-                    sym("i64"),
-                    [sym("i64->ptr"), sym("sb")],
+                    sym("$x48"),
+                    sym("sb"),
                     40,
                     [
                         sym("$x13"),
@@ -2610,24 +2544,14 @@ def xa_acr_reactor_uring_harvest_routines():
                 [
                     sym("$x11"),
                     [sym("=="), sym("id"), 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 176, 2],
-                    [
-                        sym("if"),
-                        [sym("<"), sym("rev"), 0],
-                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1]
-                    ],
+                    [sym("$x45"), sym("r"), 176, 2],
+                    [sym("if"), [sym("<"), sym("rev"), 0], [sym("$x48"), sym("r"), 216, 1]],
                     [sym("continue")]
                 ],
                 [
                     sym("$x11"),
                     [sym("<"), sym("id"), 0],
-                    [
-                        sym("store"),
-                        sym("i64"),
-                        [sym("i64->ptr"), sym("r")],
-                        256,
-                        [sym("-"), [sym("$x6"), sym("r"), 256], 1]
-                    ],
+                    [sym("$x45"), sym("r"), 256, [sym("-"), [sym("$x6"), sym("r"), 256], 1]],
                     [
                         sym("if"),
                         [sym("=="), sym("rev"), -114],
@@ -2635,7 +2559,7 @@ def xa_acr_reactor_uring_harvest_routines():
                         [
                             sym("if"),
                             [sym("and"), [sym("<"), sym("rev"), 0], [sym("!="), sym("rev"), -2]],
-                            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1]
+                            [sym("$x48"), sym("r"), 216, 1]
                         ]
                     ],
                     [sym("continue")]
@@ -2662,17 +2586,7 @@ def xa_acr_reactor_uring_harvest_routines():
                         [sym("continue")]
                     ]
                 ],
-                [
-                    sym("$x13"),
-                    sym("more"),
-                    [
-                        sym("store"),
-                        sym("i64"),
-                        [sym("i64->ptr"), sym("r")],
-                        264,
-                        [sym("-"), [sym("$x6"), sym("r"), 264], 1]
-                    ]
-                ],
+                [sym("$x13"), sym("more"), [sym("$x45"), sym("r"), 264, [sym("-"), [sym("$x6"), sym("r"), 264], 1]]],
                 [
                     sym("$x8"),
                     [
@@ -2695,12 +2609,7 @@ def xa_acr_reactor_uring_harvest_routines():
                         ],
                         [sym("continue")]
                     ],
-                    [
-                        sym("$x11"),
-                        [sym("<"), sym("rev"), 0],
-                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1],
-                        [sym("break")]
-                    ],
+                    [sym("$x11"), [sym("<"), sym("rev"), 0], [sym("$x48"), sym("r"), 216, 1], [sym("break")]],
                     [sym("$x12"), sym("more"), [sym("$x23"), sym("more_count"), 1]],
                     [
                         sym("$x9"),
@@ -2827,7 +2736,7 @@ def xa_acr_reactor_uring_harvest_routines():
                 ]
             ],
             [sym("call-void"), "rt_spin_unlock", sym("sb")],
-            [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sb")], 88, 0],
+            [sym("$x48"), sym("sb"), 88, 0],
             [sym("call-void"), "rt_acr_upb_accept_release", sym("sb")],
             [sym("call-void"), "rt_acr_reactor_wake_list", sym("wake")]
         ]
@@ -2875,7 +2784,7 @@ def xa_acr_reactor_uring_harvest_routines():
                 [
                     sym("$x12"),
                     [sym("call"), "rt_acr_uring_put_locked", sym("r"), 6, sym("epfd"), [sym("shl"), 1, 32], 0],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 176, 1]
+                    [sym("$x45"), sym("r"), 176, 1]
                 ],
                 [sym("ret"), sym("wake")]
             ]
@@ -2994,7 +2903,7 @@ def xa_acr_reactor_uring_wait_routines():
                     [sym("!="), sym("rc"), -11],
                     [sym("!="), sym("rc"), -16]
                 ],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1]
+                [sym("$x48"), sym("r"), 216, 1]
             ]
         ]
     ], [
@@ -3061,7 +2970,7 @@ def xa_acr_reactor_uring_wait_routines():
             [sym("call"), "rt_acr_uring_pending", sym("r")],
             [
                 sym("progn"),
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216, 1],
+                [sym("$x48"), sym("r"), 216, 1],
                 [sym("call-void"), "rt_acr_p3_discard_sq", sym("r")],
                 [
                     sym("store-rel"),
@@ -3072,7 +2981,7 @@ def xa_acr_reactor_uring_wait_routines():
                 ]
             ]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 4112, 0]
+        [sym("$x45"), sym("r"), 4112, 0]
     ], [
         sym("routine"),
         "rt_acr_uring_spin",
@@ -3089,7 +2998,7 @@ def xa_acr_reactor_uring_wait_routines():
             ],
             [sym("ret")]
         ],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 272, 0],
+        [sym("$x45"), sym("r"), 272, 0],
         [
             sym("let"),
             [
@@ -3190,11 +3099,10 @@ def xa_acr_reactor_uring_wait_routines():
                                         1
                                     ]
                                 ],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("waiters")], sym("off"), sym("w")],
+                                [sym("$x45"), sym("waiters"), sym("off"), sym("w")],
                                 [
-                                    sym("store"),
-                                    sym("i64"),
-                                    [sym("i64->ptr"), sym("pfds")],
+                                    sym("$x45"),
+                                    sym("pfds"),
                                     sym("off"),
                                     [
                                         sym("$x20"),
@@ -3220,7 +3128,7 @@ def xa_acr_reactor_uring_wait_routines():
                     [sym("set!"), sym("w"), [sym("$x6"), sym("w"), 0]],
                     [sym("$x23"), sym("visited"), 1]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 280, sym("w")],
+                [sym("$x45"), sym("r"), 280, sym("w")],
                 [sym("$x3"), [sym("i64->ptr"), sym("ts")], 0, 0, 8, 0],
                 [
                     sym("if"),
@@ -3350,7 +3258,7 @@ def xa_acr_reactor_uring_repoll_routines():
                     [
                         sym("$x9"),
                         [sym("pc"), [sym("+"), [sym("$x6"), [sym("+"), sym("stc"), 128096], 0], 1]],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128096]], 0, sym("pc")],
+                        [sym("$x45"), [sym("+"), sym("stc"), 128096], 0, sym("pc")],
                         [sym("$x12"), [sym("and"), sym("pc"), 15], [sym("ret"), 0]],
                         [sym("set!"), sym("bud"), 2]
                     ]
@@ -3429,9 +3337,8 @@ def xa_acr_reactor_uring_repoll_routines():
                                         sym("$x11"),
                                         [sym("or"), [sym("!="), sym("cqr"), 0], [sym("!="), sym("ne"), 0]],
                                         [
-                                            sym("store"),
-                                            sym("i64"),
-                                            [sym("i64->ptr"), [sym("+"), sym("stc"), 128088]],
+                                            sym("$x45"),
+                                            [sym("+"), sym("stc"), 128088],
                                             0,
                                             [sym("if"), [sym("<"), sym("bud"), 3], [sym("+"), sym("bud"), 1], 3]
                                         ],
@@ -3449,7 +3356,7 @@ def xa_acr_reactor_uring_repoll_routines():
                         [sym("$x23"), sym("round"), 1]
                     ]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("stc"), 128088]], 0, 0],
+                [sym("$x45"), [sym("+"), sym("stc"), 128088], 0, 0],
                 [sym("ret"), 0]
             ]
         ]
@@ -3745,10 +3652,10 @@ def xa_acr_reactor_uring_token_routines():
                         [sym("xor"), sym("clear"), -1]
                     ]
                 ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 72, sym("state")],
+                [sym("$x45"), sym("w"), 72, sym("state")],
                 [sym("$x12"), sym("state"), [sym("ret"), sym("wake")]],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("slot")], 0, [sym("$x6"), sym("w"), 0]],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, sym("wake")],
+                [sym("$x45"), sym("slot"), 0, [sym("$x6"), sym("w"), 0]],
+                [sym("$x45"), sym("w"), 0, sym("wake")],
                 [sym("ret"), sym("w")]
             ]
         ],
@@ -3854,7 +3761,7 @@ def xa_acr_reactor_uring_token_routines():
                         sym("$x11"),
                         [sym(">"), sym("gen"), 2147483646],
                         [sym("set!"), sym("gen"), 1],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 152, 1]
+                        [sym("$x45"), sym("r"), 152, 1]
                     ],
                     [
                         sym("$x9"),
@@ -3870,7 +3777,7 @@ def xa_acr_reactor_uring_token_routines():
                                     [sym("=="), [sym("call"), "rt_acr_uring_cancel_slot", sym("r"), [sym("xor"), sym("token"), -1]], 0]
                                 ]
                             ],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 128, sym("gen")],
+                            [sym("$x45"), sym("r"), 128, sym("gen")],
                             [sym("ret"), sym("token")]
                         ]
                     ]
@@ -3890,9 +3797,8 @@ def xa_acr_reactor_expire_routines():
             [[sym("$x7"), sym("sb"), sym("now"), sym("wake0")]],
             sym("i64"),
             [
-                sym("store-rel"),
-                sym("i64"),
-                [sym("i64->ptr"), sym("sb")],
+                sym("$x48"),
+                sym("sb"),
                 80,
                 [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 80], -3]
             ],
@@ -3945,7 +3851,7 @@ def xa_acr_reactor_expire_routines():
                                 ],
                                 [
                                     sym("progn"),
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 144, 0],
+                                    [sym("$x45"), sym("cur"), 144, 0],
                                     [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
                                     [
                                         sym("if"),
@@ -4088,13 +3994,7 @@ def xa_acr_reactor_expire_routines():
                             0
                         ]
                     ],
-                    [
-                        sym("store-rel"),
-                        sym("i64"),
-                        [sym("i64->ptr"), [sym("+"), sym("sb"), sym("hint")]],
-                        0,
-                        sym("next")
-                    ],
+                    [sym("$x48"), [sym("+"), sym("sb"), sym("hint")], 0, sym("next")],
                     [sym("ret"), sym("next"), sym("wake")]
                 ]
             ]
@@ -4144,23 +4044,15 @@ def xa_acr_reactor_uring_stage_routines():
                         [
                             sym("$x8"),
                             [sym("n"), [sym("$x6"), sym("w"), 96], sym("id"), [sym("$x6"), sym("w"), 104]],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 48, sym("n")],
-                            [
-                                sym("if"),
-                                [sym("=="), sym("n"), 0],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sb")], 56, 0]
-                            ],
+                            [sym("$x45"), sym("sb"), 48, sym("n")],
+                            [sym("if"), [sym("=="), sym("n"), 0], [sym("$x45"), sym("sb"), 56, 0]],
                             [
                                 sym("if"),
                                 [sym("<"), sym("id"), 0],
                                 [
                                     sym("if"),
                                     [sym("=="), sym("id"), -1],
-                                    [
-                                        sym("progn"),
-                                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, sym("wake")],
-                                        [sym("set!"), sym("wake"), sym("w")]
-                                    ],
+                                    [sym("progn"), [sym("$x45"), sym("w"), 0, sym("wake")], [sym("set!"), sym("wake"), sym("w")]],
                                     [
                                         sym("$x9"),
                                         [sym("slot"), [sym("call"), "rt_acr_uring_cancel_slot", sym("r"), sym("id")]],
@@ -4197,7 +4089,7 @@ def xa_acr_reactor_uring_stage_routines():
                                         sym("inject"),
                                         [sym("$x6"), sym("r"), 160]
                                     ],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 104, sym("token")],
+                                    [sym("$x45"), sym("w"), 104, sym("token")],
                                     [
                                         sym("call-void"),
                                         "rt_acr_uring_sqe",
@@ -4212,9 +4104,8 @@ def xa_acr_reactor_uring_stage_routines():
                                         sym("if"),
                                         [sym(">"), sym("inject"), 0],
                                         [
-                                            sym("store"),
-                                            sym("i64"),
-                                            [sym("i64->ptr"), sym("r")],
+                                            sym("$x45"),
+                                            sym("r"),
                                             160,
                                             [sym("if"), [sym("=="), sym("inject"), 1], -1, [sym("-"), sym("inject"), 1]]
                                         ]
@@ -4264,7 +4155,7 @@ def xa_acr_reactor_uring_stage_routines():
                             [
                                 sym("$x11"),
                                 [sym("=="), [sym("$x6"), sym("w"), 104], -1],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, sym("wake")],
+                                [sym("$x45"), sym("w"), 0, sym("wake")],
                                 [sym("set!"), sym("wake"), sym("w")]
                             ],
                             [sym("set!"), sym("w"), sym("n")]
@@ -4280,7 +4171,7 @@ def xa_acr_reactor_uring_stage_routines():
                         [
                             sym("$x9"),
                             [sym("n"), [sym("$x6"), sym("w"), 0]],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 0, sym("wake")],
+                            [sym("$x45"), sym("w"), 0, sym("wake")],
                             [sym("$x10"), sym("wake"), sym("w"), sym("w"), sym("n")]
                         ]
                     ]
@@ -4302,7 +4193,7 @@ def xa_acr_reactor_uring_stage_routines():
                                 [
                                     sym("progn"),
                                     [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("w")],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 112, 0],
+                                    [sym("$x45"), sym("w"), 112, 0],
                                     [
                                         sym("$x9"),
                                         [sym("rc"), [sym("call"), "rt_acr_reactor_epoll_link_locked", sym("sb"), sym("w"), 1]],
@@ -4328,9 +4219,8 @@ def xa_acr_reactor_uring_stage_routines():
                     ]
                 ],
                 [
-                    sym("store-rel"),
-                    sym("i64"),
-                    [sym("i64->ptr"), sym("sb")],
+                    sym("$x48"),
+                    sym("sb"),
                     32,
                     [
                         sym("$x13"),
@@ -4339,7 +4229,7 @@ def xa_acr_reactor_uring_stage_routines():
                         [sym("$x6"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 96], 0]
                     ]
                 ],
-                [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sb")], 40, 0],
+                [sym("$x48"), sym("sb"), 40, 0],
                 [sym("call-void"), "rt_spin_unlock", sym("sb")],
                 [sym("call-void"), "rt_acr_reactor_wake_list", sym("wake")]
             ]

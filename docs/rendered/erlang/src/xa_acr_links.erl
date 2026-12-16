@@ -49,12 +49,7 @@ xa_acr_links_link_nodes() ->
                         [
                             '$x11',
                             ['==', [load, i64, ['i64->ptr', cur], 0], peer],
-                            [
-                                'if',
-                                ['==', prev, 0],
-                                [store, i64, ['i64->ptr', act], 176, nxt],
-                                [store, i64, ['i64->ptr', prev], 8, nxt]
-                            ],
+                            ['if', ['==', prev, 0], ['$x45', act, 176, nxt], ['$x45', prev, 8, nxt]],
                             ['call-void', "rt_w2p_mon_free", cur],
                             ['call-void', "rt_acr_desc_release", peer],
                             [ret, 1]
@@ -90,12 +85,7 @@ xa_acr_links_link_nodes() ->
                             '$x11',
                             ['and', ['!=', peer, 0], ['==', ['and', [load, i64, ['i64->ptr', peer], 0], 4294967295], lid]],
                             ['$x12', ['and', praw, 1], [ret, 2]],
-                            [
-                                'if',
-                                ['==', prev, 0],
-                                [store, i64, ['i64->ptr', act], 176, nxt],
-                                [store, i64, ['i64->ptr', prev], 8, nxt]
-                            ],
+                            ['if', ['==', prev, 0], ['$x45', act, 176, nxt], ['$x45', prev, 8, nxt]],
                             ['call-void', "rt_w2p_mon_free", cur],
                             ['call-void', "rt_acr_desc_release", peer],
                             [ret, 1]
@@ -120,7 +110,7 @@ xa_acr_links_link_nodes() ->
                     [
                         '$x11',
                         ['==', [load, i64, ['i64->ptr', cur], 0], peer],
-                        [store, i64, ['i64->ptr', cur], 0, ['or', peer, 1]],
+                        ['$x45', cur, 0, ['or', peer, 1]],
                         [ret, 1]
                     ],
                     ['set!', cur, [load, i64, ['i64->ptr', cur], 8]]
@@ -145,12 +135,7 @@ xa_acr_links_link_nodes() ->
                         [
                             '$x11',
                             ['==', [load, i64, ['i64->ptr', cur], 0], tag],
-                            [
-                                'if',
-                                ['==', prev, 0],
-                                [store, i64, ['i64->ptr', act], 176, nxt],
-                                [store, i64, ['i64->ptr', prev], 8, nxt]
-                            ],
+                            ['if', ['==', prev, 0], ['$x45', act, 176, nxt], ['$x45', prev, 8, nxt]],
                             ['call-void', "rt_w2p_mon_free", cur],
                             ['call-void', "rt_acr_desc_release", peer],
                             [ret, 1]
@@ -191,7 +176,7 @@ xa_acr_links_exit_delivery() ->
                             ['load-acq', i64, ['i64->ptr', target], 88],
                             [
                                 progn,
-                                ['store-rel', i64, ['i64->ptr', target], 192, 2],
+                                ['$x48', target, 192, 2],
                                 [
                                     '$x9',
                                     [tc, ['load-acq', i64, ['i64->ptr', target], 32]],
@@ -243,7 +228,7 @@ xa_acr_links_exit_delivery() ->
                                                                 [
                                                                     progn,
                                                                     ['call-void', "rt_acr_timer_remove_locked", w, target],
-                                                                    [store, i64, ['i64->ptr', target], 128, 0],
+                                                                    ['$x45', target, 128, 0],
                                                                     ['call-void', "rt_acr_runq_push_locked", w, target],
                                                                     ['$x10', pushed, 1, need_wake, [call, "rt_acr_claim_worker_wake_ex", w]]
                                                                 ]
@@ -341,7 +326,7 @@ xa_acr_links_exit_delivery() ->
                             ]
                         ]
                     ],
-                    [store, i64, ['i64->ptr', enc], 16, plen],
+                    ['$x45', enc, 16, plen],
                     [
                         'if',
                         ['<=', [call, "rt_acr_deliver_msg", dst_act, enc, 0], 0],
@@ -447,9 +432,9 @@ xa_acr_links_link_api() ->
                                                         [xadd, i64, ['i64->ptr', self_act], 208, 1],
                                                         [xadd, i64, ['i64->ptr', target], 208, 1],
                                                         ['$x3', ['i64->ptr', n1], 0, target, 8, ['$x6', self_act, 176]],
-                                                        [store, i64, ['i64->ptr', self_act], 176, n1],
+                                                        ['$x45', self_act, 176, n1],
                                                         ['$x3', ['i64->ptr', n2], 0, self_act, 8, ['$x6', target, 176]],
-                                                        [store, i64, ['i64->ptr', target], 176, n2],
+                                                        ['$x45', target, 176, n2],
                                                         ['$x10', n1, 0, n2, 0]
                                                     ]
                                                 ]
@@ -644,7 +629,7 @@ xa_acr_links_link_api() ->
                 ],
                 ['call-void', "rt_spin_lock", mlk],
                 ['set!', prev, ['$x6', self_act, 184]],
-                ['store-rel', i64, ['i64->ptr', self_act], 184, new_f],
+                ['$x48', self_act, 184, new_f],
                 ['call-void', "rt_spin_unlock", mlk],
                 [ret, ['if', ['!=', prev, 0], ['$alien:sym:true'], [nil]]]
             ]
@@ -820,7 +805,7 @@ xa_acr_links_exit_propagation() ->
                 [mlk, ['+', dying_act, 64], links, 0],
                 ['call-void', "rt_spin_lock", mlk],
                 ['set!', links, ['$x6', dying_act, 176]],
-                [store, i64, ['i64->ptr', dying_act], 176, 0],
+                ['$x45', dying_act, 176, 0],
                 ['call-void', "rt_spin_unlock", mlk],
                 ['$x13', links, [ret]],
                 [
@@ -907,7 +892,7 @@ xa_acr_links_remote_monitor_nodes() ->
                 [lk, ['sym-addr', "acr_conn_fl_lock"], fl, ['sym-addr', "acr_conn_fl_head"], n, 0],
                 ['call-void', "rt_spin_lock", lk],
                 ['set!', n, [load, i64, ['i64->ptr', fl], 0]],
-                ['if', ['!=', n, 0], [store, i64, ['i64->ptr', fl], 0, [load, i64, ['i64->ptr', n], 0]]],
+                ['if', ['!=', n, 0], ['$x45', fl, 0, [load, i64, ['i64->ptr', n], 0]]],
                 ['call-void', "rt_spin_unlock", lk],
                 ['$x15', ['==', n, 0], n, [call, "rt_perm_alloc_try", 48]],
                 [
@@ -943,8 +928,8 @@ xa_acr_links_remote_monitor_nodes() ->
                         '$x9',
                         [lk, ['sym-addr', "acr_conn_fl_lock"], fl, ['sym-addr', "acr_conn_fl_head"]],
                         ['call-void', "rt_spin_lock", lk],
-                        [store, i64, ['i64->ptr', conn], 0, [load, i64, ['i64->ptr', fl], 0]],
-                        [store, i64, ['i64->ptr', fl], 0, conn],
+                        ['$x45', conn, 0, [load, i64, ['i64->ptr', fl], 0]],
+                        ['$x45', fl, 0, conn],
                         ['call-void', "rt_spin_unlock", lk]
                     ]
                 ]
@@ -963,7 +948,7 @@ xa_acr_links_remote_monitor_nodes() ->
                 [old_fd, -1],
                 ['call-void', "rt_spin_lock", conn],
                 ['set!', old_fd, ['load-acq', i64, ['i64->ptr', conn], 8]],
-                ['store-rel', i64, ['i64->ptr', conn], 8, -1],
+                ['$x48', conn, 8, -1],
                 ['call-void', "rt_spin_unlock", conn],
                 ['if', ['>=', old_fd, 0], ['sys-void', close, old_fd]]
             ]
@@ -978,7 +963,7 @@ xa_acr_links_remote_monitor_nodes() ->
                 [lk, ['sym-addr', "acr_rmon_fl_lock"], fl, ['sym-addr', "acr_rmon_fl_head"], n, 0],
                 ['call-void', "rt_spin_lock", lk],
                 ['set!', n, [load, i64, ['i64->ptr', fl], 0]],
-                ['if', ['!=', n, 0], [store, i64, ['i64->ptr', fl], 0, [load, i64, ['i64->ptr', n], 0]]],
+                ['if', ['!=', n, 0], ['$x45', fl, 0, [load, i64, ['i64->ptr', n], 0]]],
                 ['call-void', "rt_spin_unlock", lk],
                 ['if', ['==', n, 0], ['set!', n, [call, "rt_perm_alloc_try", 64]]],
                 [ret, n]
@@ -996,8 +981,8 @@ xa_acr_links_remote_monitor_nodes() ->
                 '$x9',
                 [lk, ['sym-addr', "acr_rmon_fl_lock"], fl, ['sym-addr', "acr_rmon_fl_head"]],
                 ['call-void', "rt_spin_lock", lk],
-                [store, i64, ['i64->ptr', n], 0, [load, i64, ['i64->ptr', fl], 0]],
-                [store, i64, ['i64->ptr', fl], 0, n],
+                ['$x45', n, 0, [load, i64, ['i64->ptr', fl], 0]],
+                ['$x45', fl, 0, n],
                 ['call-void', "rt_spin_unlock", lk]
             ]
         ],
@@ -1032,8 +1017,8 @@ xa_acr_links_remote_monitor_nodes() ->
                         0
                     ],
                     ['call-void', "rt_spin_lock", lk],
-                    [store, i64, ['i64->ptr', n], 0, [load, i64, ['i64->ptr', hd], 0]],
-                    ['store-rel', i64, ['i64->ptr', hd], 0, n],
+                    ['$x45', n, 0, [load, i64, ['i64->ptr', hd], 0]],
+                    ['$x48', hd, 0, n],
                     ['call-void', "rt_spin_unlock", lk],
                     [ret, 1]
                 ]
@@ -1064,12 +1049,7 @@ xa_acr_links_remote_monitor_nodes() ->
                                     ['==', [load, i64, ['i64->ptr', cur], 8], ref],
                                     ['or', ['==', req_owner, 0], ['==', [load, i64, ['i64->ptr', cur], 16], req_owner]]
                                 ],
-                                [
-                                    'if',
-                                    ['==', prev, 0],
-                                    ['store-rel', i64, ['i64->ptr', hd], 0, nxt],
-                                    [store, i64, ['i64->ptr', prev], 0, nxt]
-                                ],
+                                ['if', ['==', prev, 0], ['$x48', hd, 0, nxt], ['$x45', prev, 0, nxt]],
                                 ['set!', node, cur],
                                 [break]
                             ],
@@ -1183,7 +1163,7 @@ xa_acr_links_remote_monitor_delivery() ->
                             ]
                         ]
                     ],
-                    [store, i64, ['i64->ptr', enc], 16, plen],
+                    ['$x45', enc, 16, plen],
                     [
                         'if',
                         ['<=', [call, "rt_acr_deliver_msg", dst_act, enc, 0], 0],
@@ -1226,12 +1206,7 @@ xa_acr_links_remote_monitor_delivery() ->
                                     ['==', [load, i64, cp, 32], peer_node],
                                     ['==', [load, i64, cp, 40], conn_gen]
                                 ],
-                                [
-                                    'if',
-                                    ['==', prev, 0],
-                                    ['store-rel', i64, ['i64->ptr', hd], 0, nxt],
-                                    [store, i64, ['i64->ptr', prev], 0, nxt]
-                                ],
+                                ['if', ['==', prev, 0], ['$x48', hd, 0, nxt], ['$x45', prev, 0, nxt]],
                                 ['$x10', wl, [load, i64, cp, 16], node, cur],
                                 [break]
                             ],
@@ -1296,13 +1271,8 @@ xa_acr_links_remote_monitor_cleanup() ->
                                 ],
                                 [
                                     progn,
-                                    [
-                                        'if',
-                                        ['==', prev, 0],
-                                        ['store-rel', i64, ['i64->ptr', hd], 0, nxt],
-                                        [store, i64, ['i64->ptr', prev], 0, nxt]
-                                    ],
-                                    [store, i64, ['i64->ptr', cur], 0, detached],
+                                    ['if', ['==', prev, 0], ['$x48', hd, 0, nxt], ['$x45', prev, 0, nxt]],
+                                    ['$x45', cur, 0, detached],
                                     ['set!', detached, cur]
                                 ],
                                 ['set!', prev, cur]
@@ -1372,13 +1342,8 @@ xa_acr_links_remote_monitor_cleanup() ->
                                 ['==', [load, i64, ['i64->ptr', cur], 16], watcher_lid],
                                 [
                                     progn,
-                                    [
-                                        'if',
-                                        ['==', prev, 0],
-                                        ['store-rel', i64, ['i64->ptr', hd], 0, nxt],
-                                        [store, i64, ['i64->ptr', prev], 0, nxt]
-                                    ],
-                                    [store, i64, ['i64->ptr', cur], 0, detached],
+                                    ['if', ['==', prev, 0], ['$x48', hd, 0, nxt], ['$x45', prev, 0, nxt]],
+                                    ['$x45', cur, 0, detached],
                                     ['set!', detached, cur]
                                 ],
                                 ['set!', prev, cur]
@@ -1432,7 +1397,7 @@ xa_acr_links_remote_monitor_cleanup() ->
                 [lk, ['sym-addr', "acr_rwatch_fl_lock"], fl, ['sym-addr', "acr_rwatch_fl_head"], n, 0],
                 ['call-void', "rt_spin_lock", lk],
                 ['set!', n, [load, i64, ['i64->ptr', fl], 0]],
-                ['if', ['!=', n, 0], [store, i64, ['i64->ptr', fl], 0, [load, i64, ['i64->ptr', n], 0]]],
+                ['if', ['!=', n, 0], ['$x45', fl, 0, [load, i64, ['i64->ptr', n], 0]]],
                 ['call-void', "rt_spin_unlock", lk],
                 ['if', ['==', n, 0], ['set!', n, [call, "rt_perm_alloc_try", 64]]],
                 [ret, n]
@@ -1450,8 +1415,8 @@ xa_acr_links_remote_monitor_cleanup() ->
                 '$x9',
                 [lk, ['sym-addr', "acr_rwatch_fl_lock"], fl, ['sym-addr', "acr_rwatch_fl_head"]],
                 ['call-void', "rt_spin_lock", lk],
-                [store, i64, ['i64->ptr', n], 0, [load, i64, ['i64->ptr', fl], 0]],
-                [store, i64, ['i64->ptr', fl], 0, n],
+                ['$x45', n, 0, [load, i64, ['i64->ptr', fl], 0]],
+                ['$x45', fl, 0, n],
                 ['call-void', "rt_spin_unlock", lk]
             ]
         ]
@@ -1542,9 +1507,9 @@ xa_acr_links_remote_watcher_registry() ->
                                             [
                                                 progn,
                                                 [xadd, i64, ['i64->ptr', conn], 16, 1],
-                                                [store, i64, ['i64->ptr', conn], 32, ['+', ccnt, 1]],
-                                                [store, i64, ['i64->ptr', rn], 0, ['$x6', rhd, 0]],
-                                                ['store-rel', i64, ['i64->ptr', rhd], 0, rn],
+                                                ['$x45', conn, 32, ['+', ccnt, 1]],
+                                                ['$x45', rn, 0, ['$x6', rhd, 0]],
+                                                ['$x48', rhd, 0, rn],
                                                 [xadd, i64, ['i64->ptr', ['sym-addr', "acr_rwatch_cnt"]], 0, 1],
                                                 ['set!', status, 1]
                                             ]
@@ -1601,13 +1566,8 @@ xa_acr_links_remote_watcher_registry() ->
                                     ['==', [load, i64, cp, 32], watcher_lid],
                                     ['==', [load, i64, cp, 40], ref]
                                 ],
-                                [
-                                    'if',
-                                    ['==', prev, 0],
-                                    ['store-rel', i64, ['i64->ptr', rhd], 0, nxt],
-                                    [store, i64, ['i64->ptr', prev], 0, nxt]
-                                ],
-                                [store, i64, ['i64->ptr', conn], 32, ['-', ['$x6', conn, 32], 1]],
+                                ['if', ['==', prev, 0], ['$x48', rhd, 0, nxt], ['$x45', prev, 0, nxt]],
+                                ['$x45', conn, 32, ['-', ['$x6', conn, 32], 1]],
                                 [xadd, i64, ['i64->ptr', ['sym-addr', "acr_rwatch_cnt"]], 0, -1],
                                 ['set!', found, cur],
                                 [break]
@@ -1667,13 +1627,8 @@ xa_acr_links_remote_watcher_registry() ->
                                 ['==', ['$x6', cur, 48], conn],
                                 [
                                     progn,
-                                    [
-                                        'if',
-                                        ['==', prev, 0],
-                                        ['store-rel', i64, ['i64->ptr', rhd], 0, nxt],
-                                        [store, i64, ['i64->ptr', prev], 0, nxt]
-                                    ],
-                                    [store, i64, ['i64->ptr', cur], 0, detached],
+                                    ['if', ['==', prev, 0], ['$x48', rhd, 0, nxt], ['$x45', prev, 0, nxt]],
+                                    ['$x45', cur, 0, detached],
                                     ['set!', detached, cur],
                                     ['set!', removed, ['+', removed, 1]]
                                 ],
@@ -1686,7 +1641,7 @@ xa_acr_links_remote_watcher_registry() ->
                 [
                     '$x11',
                     ['>', removed, 0],
-                    [store, i64, ['i64->ptr', conn], 32, ['-', ['$x6', conn, 32], removed]],
+                    ['$x45', conn, 32, ['-', ['$x6', conn, 32], removed]],
                     [xadd, i64, ['i64->ptr', ['sym-addr', "acr_rwatch_cnt"]], 0, ['-', 0, removed]]
                 ],
                 ['call-void', "rt_spin_unlock", rlk],
@@ -1748,14 +1703,9 @@ xa_acr_links_remote_watch_exit() ->
                                 [
                                     '$x9',
                                     [cn, ['$x6', cur, 48]],
-                                    [
-                                        'if',
-                                        ['==', prev, 0],
-                                        ['store-rel', i64, ['i64->ptr', rhd], 0, nxt],
-                                        [store, i64, ['i64->ptr', prev], 0, nxt]
-                                    ],
-                                    ['$x12', cn, [store, i64, ['i64->ptr', cn], 32, ['-', ['$x6', cn, 32], 1]]],
-                                    [store, i64, ['i64->ptr', cur], 0, detached],
+                                    ['if', ['==', prev, 0], ['$x48', rhd, 0, nxt], ['$x45', prev, 0, nxt]],
+                                    ['$x12', cn, ['$x45', cn, 32, ['-', ['$x6', cn, 32], 1]]],
+                                    ['$x45', cur, 0, detached],
                                     ['set!', detached, cur],
                                     ['set!', removed, ['+', removed, 1]]
                                 ],
@@ -2457,9 +2407,9 @@ xa_acr_links_glane_routines() ->
                 [
                     '$x9',
                     [hd, [load, i64, ['i64->ptr', slot], 8], cnt, ['+', ['$x6', slot, 24], 1]],
-                    [store, i64, ['i64->ptr', node], 0, hd],
-                    [store, i64, ['i64->ptr', slot], 8, node],
-                    ['if', ['==', hd, 0], [store, i64, ['i64->ptr', slot], 16, node]],
+                    ['$x45', node, 0, hd],
+                    ['$x45', slot, 8, node],
+                    ['if', ['==', hd, 0], ['$x45', slot, 16, node]],
                     [
                         'if',
                         ['>=', cnt, 256],
@@ -2469,7 +2419,7 @@ xa_acr_links_glane_routines() ->
                             ['$x3', ['i64->ptr', slot], 8, 0, 16, 0, 24, 0],
                             ['call-void', "rt_acr_mlane_free_chain", node, tl]
                         ],
-                        [store, i64, ['i64->ptr', slot], 24, cnt]
+                        ['$x45', slot, 24, cnt]
                     ]
                 ]
             ]
@@ -2546,7 +2496,7 @@ xa_acr_links_glane_routines() ->
                                         [
                                             '$x9',
                                             [ir, [call, "rt_acr_inbox_push", tw, act, 0]],
-                                            ['store-rel', i64, ['i64->ptr', mlk], 0, 0],
+                                            ['$x48', mlk, 0, 0],
                                             ['call-void', "rt_acr_inbox_wake", tw, ir],
                                             [ret]
                                         ]
@@ -2576,16 +2526,16 @@ xa_acr_links_glane_routines() ->
                                             ['set!', wake_peer, 1],
                                             ['if', ['!=', w, cur_w], ['set!', need_wake, [call, "rt_acr_claim_worker_wake_ex", w]]]
                                         ],
-                                        ['store-rel', i64, ['i64->ptr', w], 0, 0],
+                                        ['$x48', w, 0, 0],
                                         [break]
                                     ],
-                                    [progn, ['store-rel', i64, ['i64->ptr', w], 0, 0], ['set!', widx, widx2]]
+                                    [progn, ['$x48', w, 0, 0], ['set!', widx, widx2]]
                                 ]
                             ]
                         ]
                     ]
                 ],
-                ['store-rel', i64, ['i64->ptr', mlk], 0, 0],
+                ['$x48', mlk, 0, 0],
                 ['if', ['!=', need_wake, 0], ['call-void', "rt_acr_signal_worker", w, need_wake]],
                 [
                     'if',
@@ -2643,29 +2593,29 @@ xa_acr_links_glane_routines() ->
                     [
                         'if',
                         ['!=', n, 0],
-                        [store, i64, ['i64->ptr', slot], 0, [load, i64, ['i64->ptr', n], 0]],
+                        ['$x45', slot, 0, [load, i64, ['i64->ptr', n], 0]],
                         ['set!', n, [call, "rt_acr_mlane_node"]]
                     ],
                     ['if', ['==', n, 0], [ret, 0]],
-                    [store, i64, ['i64->ptr', n], 8, word],
+                    ['$x45', n, 8, word],
                     [
                         while,
                         ['==', done, 0],
                         [
                             '$x11',
                             ['!=', ['and', h, 3], 2],
-                            [store, i64, ['i64->ptr', n], 0, [load, i64, ['i64->ptr', slot], 0]],
-                            [store, i64, ['i64->ptr', slot], 0, n],
+                            ['$x45', n, 0, [load, i64, ['i64->ptr', slot], 0]],
+                            ['$x45', slot, 0, n],
                             [ret, ['$x12', ['and', h, 1], -3, 0]]
                         ],
                         [
                             '$x11',
                             ['>=', [shr, h, 48], 4096],
-                            [store, i64, ['i64->ptr', n], 0, [load, i64, ['i64->ptr', slot], 0]],
-                            [store, i64, ['i64->ptr', slot], 0, n],
+                            ['$x45', n, 0, [load, i64, ['i64->ptr', slot], 0]],
+                            ['$x45', slot, 0, n],
                             [ret, 0]
                         ],
-                        [store, i64, ['i64->ptr', n], 0, ['and', h, 281474976710652]],
+                        ['$x45', n, 0, ['and', h, 281474976710652]],
                         [
                             'let-mv',
                             [[seen, i64], [ok, b1]],
@@ -2740,7 +2690,7 @@ xa_acr_links_fast_helpers() ->
                         [
                             '$x9',
                             [cur, [load, i64, ['i64->ptr', slot], 0], 'end', [load, i64, ['i64->ptr', slot], 8]],
-                            ['$x11', ['<', cur, 'end'], [store, i64, ['i64->ptr', slot], 0, ['+', cur, 1]], [ret, cur]],
+                            ['$x11', ['<', cur, 'end'], ['$x45', slot, 0, ['+', cur, 1]], [ret, cur]],
                             [
                                 'let',
                                 [[ap, ptr, ['i64->ptr', ['sym-addr', "rt_next_local_id"]]]],
@@ -2777,8 +2727,8 @@ xa_acr_links_fast_helpers() ->
                 '$x8',
                 [stc, [load, i64, ['i64->ptr', w], 48], old, [load, i64, ['i64->ptr', ['+', stc, 127536]], 0]],
                 ['$x11', ['==', old, act], ['call-void', "rt_acr_desc_release", act], [ret]],
-                [store, i64, ['i64->ptr', ['+', stc, 127536]], 0, act],
-                [store, i64, ['i64->ptr', ['+', stc, 127544]], 0, lid],
+                ['$x45', ['+', stc, 127536], 0, act],
+                ['$x45', ['+', stc, 127544], 0, lid],
                 ['$x12', old, ['call-void', "rt_acr_desc_release", old]]
             ]
         ],
@@ -2797,8 +2747,8 @@ xa_acr_links_fast_helpers() ->
                     old,
                     [
                         progn,
-                        [store, i64, ['i64->ptr', ['+', stc, 127536]], 0, 0],
-                        [store, i64, ['i64->ptr', ['+', stc, 127544]], 0, 0],
+                        ['$x45', ['+', stc, 127536], 0, 0],
+                        ['$x45', ['+', stc, 127544], 0, 0],
                         ['call-void', "rt_acr_desc_release", old]
                     ]
                 ]
@@ -3026,7 +2976,7 @@ xa_acr_links_park_direct() ->
                                 ['call-void', "rt_acr_rebase_range", ['+', atc, 65480], ['+', atc, 65488], cns, hlen, delta],
                                 ['call-void', "rt_acr_rebase_range", ['+', atc, 69744], ['+', atc, 69800], cns, hlen, delta],
                                 ['call-void', "rt_acr_rebase_pairs", hb, ['+', hb, hlen], cns, hlen, delta],
-                                [store, i64, ['i64->ptr', ['+', srsp, hp_off]], 0, cns]
+                                ['$x45', ['+', srsp, hp_off], 0, cns]
                             ]
                         ],
                         [
@@ -3043,7 +2993,7 @@ xa_acr_links_park_direct() ->
                             56,
                             ['or', hkey, ['if', ['<', hc, 32], [shl, 1, 40], 0]]
                         ],
-                        [store, i64, ['i64->ptr', act], 248, blk],
+                        ['$x45', act, 248, blk],
                         [ret, blk]
                     ]
                 ]
@@ -3460,8 +3410,8 @@ xa_acr_links_nur_pool_core() ->
                                     ['!=', hd, 0],
                                     [
                                         progn,
-                                        [store, i64, ['i64->ptr', mslot], 0, [load, i64, ['i64->ptr', hd], 0]],
-                                        [store, i64, ['i64->ptr', mslot], 8, ['-', [load, i64, ['i64->ptr', mslot], 8], 1]],
+                                        ['$x45', mslot, 0, [load, i64, ['i64->ptr', hd], 0]],
+                                        ['$x45', mslot, 8, ['-', [load, i64, ['i64->ptr', mslot], 8], 1]],
                                         [ret, hd]
                                     ]
                                 ]
@@ -3490,15 +3440,15 @@ xa_acr_links_nur_pool_core() ->
                                     [
                                         '$x11',
                                         ['!=', hd, 0],
-                                        [store, i64, ['i64->ptr', fp], 0, [load, i64, ['i64->ptr', hd], 0]],
-                                        [store, i64, ['i64->ptr', cp], 0, ['-', [load, i64, ['i64->ptr', cp], 0], 1]],
-                                        ['store-rel', i64, ['i64->ptr', lk], 0, 0],
+                                        ['$x45', fp, 0, [load, i64, ['i64->ptr', hd], 0]],
+                                        ['$x45', cp, 0, ['-', [load, i64, ['i64->ptr', cp], 0], 1]],
+                                        ['$x48', lk, 0, 0],
                                         [xadd, i64, ['i64->ptr', ['sym-addr', "acr_nur_pool_bytes"]], 0, ['-', 0, sz]],
                                         [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], [shl, b, 3]]], 0, 1],
                                         [ret, hd]
                                     ]
                                 ],
-                                ['store-rel', i64, ['i64->ptr', lk], 0, 0]
+                                ['$x48', lk, 0, 0]
                             ]
                         ]
                     ],
@@ -3535,7 +3485,7 @@ xa_acr_links_nur_pool_core() ->
                                     ['<', cnt, wcap],
                                     [
                                         progn,
-                                        [store, i64, ['i64->ptr', p], 0, [load, i64, ['i64->ptr', mslot], 0]],
+                                        ['$x45', p, 0, [load, i64, ['i64->ptr', mslot], 0]],
                                         ['$x3', ['i64->ptr', mslot], 0, p, 8, ['+', cnt, 1]],
                                         [
                                             'if',
@@ -3561,10 +3511,10 @@ xa_acr_links_nur_pool_core() ->
                                     ['+', ['sym-addr', "acr_nur_pool_cnt"], [shl, b, 3]]
                                 ],
                                 ['if', ['!=', [xchg, i64, ['i64->ptr', lk], 0, 1], 0], ['call-void', "rt_spin_lock", lk]],
-                                [store, i64, ['i64->ptr', p], 0, [load, i64, ['i64->ptr', fp], 0]],
-                                [store, i64, ['i64->ptr', fp], 0, p],
-                                [store, i64, ['i64->ptr', cp], 0, ['+', [load, i64, ['i64->ptr', cp], 0], 1]],
-                                ['store-rel', i64, ['i64->ptr', lk], 0, 0],
+                                ['$x45', p, 0, [load, i64, ['i64->ptr', fp], 0]],
+                                ['$x45', fp, 0, p],
+                                ['$x45', cp, 0, ['+', [load, i64, ['i64->ptr', cp], 0], 1]],
+                                ['$x48', lk, 0, 0],
                                 [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], [shl, b, 3]]], 0, 1],
                                 [ret]
                             ]
@@ -3615,12 +3565,7 @@ xa_acr_links_nur_pool_maint() ->
                 [
                     'if',
                     ['or', ['==', ts, 0], ['!=', act, ['load-acq', i64, ['i64->ptr', sp], 0]]],
-                    [
-                        progn,
-                        ['store-rel', i64, ['i64->ptr', sp], 0, act],
-                        ['store-rel', i64, ['i64->ptr', tp], 0, now],
-                        [ret, 0]
-                    ]
+                    [progn, ['$x48', sp, 0, act], ['$x48', tp, 0, now], [ret, 0]]
                 ],
                 [ret, ['if', ['>=', ['-', now, ts], 250000000], 1, 0]]
             ]
@@ -3837,7 +3782,7 @@ xa_acr_links_nur_pool_maint() ->
                                                     [
                                                         'let',
                                                         [[nx, i64, [load, i64, ['i64->ptr', cur], 0]]],
-                                                        [store, i64, ['i64->ptr', cur], 0, batch],
+                                                        ['$x45', cur, 0, batch],
                                                         ['set!', batch, cur],
                                                         ['set!', cur, nx],
                                                         ['set!', cnt, ['-', cnt, 1]],
@@ -3846,10 +3791,10 @@ xa_acr_links_nur_pool_maint() ->
                                                     ]
                                                 ]
                                             ],
-                                            [store, i64, ['i64->ptr', fp], 0, cur],
-                                            [store, i64, ['i64->ptr', cp], 0, cnt]
+                                            ['$x45', fp, 0, cur],
+                                            ['$x45', cp, 0, cnt]
                                         ],
-                                        ['store-rel', i64, ['i64->ptr', lk], 0, 0],
+                                        ['$x48', lk, 0, 0],
                                         [
                                             '$x11',
                                             ['>', n, 0],
@@ -3908,20 +3853,19 @@ xa_acr_links_nur_pool_maint() ->
                     while,
                     ['<', b, 4],
                     [storex, i64, ['i64->ptr', hds], b, 8, 0, [load, i64, ['i64->ptr', ['+', fbase, [shl, b, 3]]], 0]],
-                    [store, i64, ['i64->ptr', ['+', fbase, [shl, b, 3]]], 0, 0],
-                    [store, i64, ['i64->ptr', ['+', cbase, [shl, b, 3]]], 0, 0],
+                    ['$x45', ['+', fbase, [shl, b, 3]], 0, 0],
+                    ['$x45', ['+', cbase, [shl, b, 3]], 0, 0],
                     [
-                        'store-rel',
-                        i64,
-                        ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_seen"], [shl, b, 3]]],
+                        '$x48',
+                        ['+', ['sym-addr', "acr_nur_bkt_seen"], [shl, b, 3]],
                         0,
                         ['load-acq', i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_act"], [shl, b, 3]]], 0]
                     ],
-                    ['store-rel', i64, ['i64->ptr', ['+', ['sym-addr', "acr_nur_bkt_ns"], [shl, b, 3]]], 0, 0],
+                    ['$x48', ['+', ['sym-addr', "acr_nur_bkt_ns"], [shl, b, 3]], 0, 0],
                     ['set!', b, ['+', b, 1]]
                 ],
-                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_nur_pool_bytes"]], 0, 0],
-                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_nur_pool_cap"]], 0, -1],
+                ['$x48', ['sym-addr', "acr_nur_pool_bytes"], 0, 0],
+                ['$x48', ['sym-addr', "acr_nur_pool_cap"], 0, -1],
                 ['store-rel', i64, lp, 0, 0],
                 ['set!', b, 0],
                 [
@@ -3976,8 +3920,8 @@ xa_acr_links_slab_hyst() ->
                         ['==', ts, 0],
                         ['!=', act, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_slab_trim_seen"]], 0]]
                     ],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_trim_seen"]], 0, act],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_slab_trim_ns"]], 0, now],
+                    ['$x48', ['sym-addr', "acr_slab_trim_seen"], 0, act],
+                    ['$x48', ['sym-addr', "acr_slab_trim_ns"], 0, now],
                     [ret, 0]
                 ],
                 [ret, ['if', ['>=', ['-', now, ts], 20000000], 1, 0]]
@@ -4042,8 +3986,8 @@ xa_acr_links_slab_hyst() ->
                         ['==', ts, 0],
                         ['!=', act, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_seen"]], 0]]
                     ],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_seen"]], 0, act],
-                    ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_cap_trim_ns"]], 0, now],
+                    ['$x48', ['sym-addr', "acr_cap_trim_seen"], 0, act],
+                    ['$x48', ['sym-addr', "acr_cap_trim_ns"], 0, now],
                     [ret, 0]
                 ],
                 [ret, ['if', ['>=', ['-', now, ts], 250000000], 1, 0]]
