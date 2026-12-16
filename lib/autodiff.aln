@@ -61,9 +61,9 @@
   ;; Normalized extended-exponent float m * 2^e (m = 0 => e = 0, else |m| in [1, 2)) for cold extreme-scale fallbacks.
   (struct EFloat (m f64) (e i64))
 
-  ;; Body-only inline finiteness check avoiding per-op function calls.
+  ;; Body-only inline finiteness check avoiding per-op function calls (f64< compiles to one x86-64 ja branch).
   (defmacro fin? (x)
-    `(f64= (f64- ,x ,x) 0.0))
+    `(f64< (f64- ,x ,x) 1.0))
 
   ;; Body-only inline product respecting zero-seed inactivity.
   (defmacro prod-i (c s)
@@ -71,20 +71,34 @@
 
   ;; Body-only check that an f64 has biased exponent in [873, 1172] (|z| in [2^-150, 2^150), finite and nonzero).
   (defmacro safe-nz? (z)
-    `(let ((sn-e# (u64-and (u64-shr (f64->bits ,z) 52) 2047)))
-       (and (u64< 872 sn-e#) (u64< sn-e# 1173))))
+    `(u64< (u64- (u64-and (u64-shr (f64->bits ,z) 52) 2047) 873) 300))
 
   ;; Body-only check that an f64 is zero or safely inside [2^-150, 2^150) (automatically finite).
   (defmacro safe-lane? (z)
     `(let ((sl-z# ,z)) (or (f64= sl-z# 0.0) (safe-nz? sl-z#))))
 
+  ;; Body-only check that an f64 is normal and finite (biased exponent in [1, 2046]).
+  (defmacro normal-f64? (z)
+    `(u64< (u64- (u64-and (u64-shr (f64->bits ,z) 52) 2047) 1) 2046))
+
   ;; Private unboxed zero-seed-safe product for cold generic rule paths.
   (def- prod-f ((c f64) (s f64)) -> f64
     (if (f64= s 0.0) 0.0 (f64* c s)))
 
-  ;; Private unboxed mixed second-order product avoiding NaN from zero partials or inactive directions.
+  ;; Cold extended-exponent three-way product p * a * b avoiding intermediate overflow or underflow.
+  (def- mixed-slow ((p f64) (a f64) (b f64)) -> f64
+    (cond
+      ((or (f64= p 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0)
+      ((and (fin? p) (fin? a) (fin? b))
+       (ef-to-f64 (ef-mul (ef-mul (ef-of p) (ef-of a)) (ef-of b))))
+      (t (f64* (f64* p a) b))))
+
+  ;; Private unboxed mixed second-order product avoiding NaN from zero seeds and intermediate scale overflow/underflow.
   (def- mixed-f ((p f64) (a f64) (b f64)) -> f64
-    (if (or (f64= p 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* p a) b)))
+    (cond
+      ((or (f64= p 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0)
+      ((and (safe-nz? p) (safe-nz? a) (safe-nz? b)) (f64* (f64* p a) b))
+      (t (mixed-slow p a b))))
 
   ;; Rejects a domain error sentinel or nonfinite coefficients before chaining (lanes bound once, unboxed).
   (def- dual-valid? ((x Dual)) -> bool
@@ -96,27 +110,6 @@
 
   ;; Invalid duals carry a quiet NaN without raising or silently repairing the value.
   (def- dual-invalid () -> Dual (make-dual (bits->f64 9221120237041090560) 0.0))
-
-  ;; Applies a unary rule with an inactive tangent skipped.
-  (def- dual-unary-i ((op sym) (x Dual)) -> Dual
-    (if (not (dual-valid? x)) (dual-invalid)
-      (let ((p (r/unary op (dual-val x))))
-        (make-dual (r/rule-v p) (prod-f (r/rule-x p) (dual-dot x))))))
-
-  ;; Applies a unary rule with an inactive tangent skipped.
-  (def dual-unary ((op sym) (x Dual)) -> Dual (dual-unary-i op x))
-
-  ;; Applies a binary rule, including a checked fixed-exponent operation.
-  (def- dual-binary-i ((op sym) (x Dual) (y Dual)) -> Dual
-    (if (not (and (dual-valid? x) (dual-valid? y))) (dual-invalid)
-      (let* ((a (dual-val x)) (seed (dual-dot y))
-             (kind (if (and (eq op 'pow) (not (f64> a 0.0)) (f64= seed 0.0)) 'pow-const op))
-             (p (r/binary kind a (dual-val y))))
-        (make-dual (r/rule-v p) (f64+ (prod-f (r/rule-x p) (dual-dot x))
-                                   (prod-f (r/rule-y p) seed))))))
-
-  ;; Applies a binary rule, including a checked fixed-exponent operation.
-  (def dual-binary ((op sym) (x Dual) (y Dual)) -> Dual (dual-binary-i op x y))
 
   ;; Hyper-dual validity protects unused branches from hiding a bad operand (lanes bound once, unboxed).
   (def- hyper-valid? ((x HyperDual)) -> bool
@@ -130,17 +123,6 @@
 
   ;; Produces the same domain-failure sentinel as first-order mode.
   (def- hyper-invalid () -> HyperDual (make-hyperdual (bits->f64 9221120237041090560) 0.0 0.0 0.0))
-
-  ;; Propagates the first-order components and the mixed second derivative.
-  (def- hyper-unary-i ((op sym) (x HyperDual)) -> HyperDual
-    (if (not (hyper-valid? x)) (hyper-invalid)
-      (let* ((p (r/unary op (hyperdual-v x))) (d (r/rule-x p))
-             (a (hyperdual-d1 x)) (b (hyperdual-d2 x)))
-        (make-hyperdual (r/rule-v p) (prod-f d a) (prod-f d b)
-          (f64+ (prod-f d (hyperdual-d12 x)) (mixed-f (r/rule-xx p) a b))))))
-
-  ;; Propagates the first-order components and the mixed second derivative.
-  (def hyper-unary ((op sym) (x HyperDual)) -> HyperDual (hyper-unary-i op x))
 
   ;; Decomposes any finite f64 into exact m * 2^e with |m| in [1, 2) or (0, 0).
   (def- ef-of ((x f64)) -> EFloat
@@ -193,6 +175,32 @@
   (def- ef-sub ((a EFloat) (b EFloat)) -> EFloat
     (ef-add a (make-efloat (f64- 0.0 (efloat-m b)) (efloat-e b))))
 
+  ;; Computes sqrt(x^2 + y^2) in extended-exponent form for nonzero (x, y) without overflow or underflow.
+  (def- ef-hypot ((ex EFloat) (ey EFloat)) -> EFloat
+    (let* ((s2 (ef-add (ef-mul ex ex) (ef-mul ey ey)))
+           (m (efloat-m s2))
+           (e (efloat-e s2))
+           (odd (not (fx= (fxand e 1) 0)))
+           (ms (if odd (f64* m 2.0) m))
+           (eh (fxshr (if odd (fx- e 1) e) 1)))
+      (make-efloat (f64sqrt ms) eh)))
+
+  ;; Computes exp(x) in extended-exponent form for finite x using Cody-Waite ln2 reduction.
+  (def- ef-exp ((x f64)) -> EFloat
+    (cond
+      ((f64> x 2300.0) (make-efloat 1.0 3400))
+      ((f64< x -2300.0) (make-efloat 0.0 0))
+      (t (let* ((kd (f64* x 1.4426950408889634))
+                (k (f64->int (if (f64< kd 0.0) (f64- kd 0.5) (f64+ kd 0.5))))
+                (fk (f64 k))
+                (r (f64- (f64- x (f64* fk 0.6931471803691238)) (f64* fk 1.9082149292705877e-10)))
+                (er (ef-of (math/exp r))))
+           (make-efloat (efloat-m er) (fx+ (efloat-e er) k))))))
+
+  ;; Scales a normalized extended-exponent float by 2 without rounding.
+  (def- ef-double ((a EFloat)) -> EFloat
+    (if (f64= (efloat-m a) 0.0) a (make-efloat (efloat-m a) (fx+ (efloat-e a) 1))))
+
   ;; Converts a normalized extended-exponent float back to IEEE-754 f64 with single-rounding subnormal scaling.
   (def- ef-to-f64 ((a EFloat)) -> f64
     (let ((m (efloat-m a)) (e (efloat-e a)))
@@ -205,11 +213,124 @@
         ((fx>= e -1022) (f64* m (bits->f64 (u64-shl (fx+ e 1023) 52))))
         (t (f64* (f64* m (bits->f64 (u64-shl (fx+ e 1077) 52))) 5.551115123125783e-17)))))
 
-  ;; Cold extended-exponent second-order quotient rule handling invalid inputs and all extreme scales without overflow/underflow.
-  (def- hyper-div-slow ((xv f64) (x1 f64) (x2 f64) (x12 f64) (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> HyperDual
+  ;; Cold extended-exponent first-order quotient rule handling invalid inputs and all extreme scales.
+  (def- dual-div-slow ((a f64) (u f64) (b f64) (v f64)) -> Dual
+    (if (or (not (and (fin? a) (fin? u) (fin? b) (fin? v))) (f64= b 0.0))
+      (dual-invalid)
+      (let* ((eb (ef-of b))
+             (q (ef-div (ef-of a) eb))
+             (s (ef-div (ef-of u) eb))
+             (r (ef-div (ef-of v) eb)))
+        (make-dual (f64/ a b) (ef-to-f64 (ef-sub s (ef-mul q r)))))))
+
+  ;; Cold extended-exponent first-order exponential for |a| >= 700 or nonfinite inputs.
+  (def- dual-exp-slow ((a f64) (d f64)) -> Dual
+    (if (not (and (fin? a) (fin? d))) (dual-invalid)
+      (let ((v (math/exp a)))
+        (if (f64= d 0.0) (make-dual v 0.0)
+          (make-dual v (ef-to-f64 (ef-mul (ef-exp a) (ef-of d))))))))
+
+  ;; Cold extended-exponent first-order arctangent returning unboxed (v, dot) avoiding 1/(1+x^2) underflow.
+  (def- dual-atan-slow ((a f64) (d f64)) -> (values f64 f64)
+    (if (not (and (fin? a) (fin? d))) (values (bits->f64 9221120237041090560) 0.0)
+      (let* ((ea (ef-of a))
+             (den (ef-add (make-efloat 1.0 0) (ef-mul ea ea))))
+        (values (r/atan-val a) (ef-to-f64 (ef-div (ef-of d) den))))))
+
+  ;; Cold extended-exponent first-order atan2 returning unboxed (v, dot) avoiding subnormal overflow and scale-gap underflow.
+  (def- dual-atan2-slow ((yv f64) (yd f64) (xv f64) (xd f64)) -> (values f64 f64)
+    (cond
+      ((not (and (fin? yv) (fin? yd) (fin? xv) (fin? xd))) (values (bits->f64 9221120237041090560) 0.0))
+      ((and (f64= xv 0.0) (f64= yv 0.0)) (values 0.0 0.0))
+      (t (let* ((ex (ef-of xv)) (ey (ef-of yv))
+                (r2 (ef-add (ef-mul ex ex) (ef-mul ey ey)))
+                (num (ef-sub (ef-mul ex (ef-of yd)) (ef-mul ey (ef-of xd)))))
+           (values (r/atan2-val yv xv) (ef-to-f64 (ef-div num r2)))))))
+
+  ;; Cold extended-exponent first-order hypot returning unboxed (v, dot) avoiding scale-gap underflow and subnormal rounding.
+  (def- dual-hypot-slow ((xv f64) (xd f64) (yv f64) (yd f64)) -> (values f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? xd) (fin? yv) (fin? yd))) (values (bits->f64 9221120237041090560) 0.0))
+      ((and (f64= xv 0.0) (f64= yv 0.0)) (values 0.0 0.0))
+      (t (let* ((ex (ef-of xv)) (ey (ef-of yv))
+                (er (ef-hypot ex ey))
+                (num (ef-add (ef-mul ex (ef-of xd)) (ef-mul ey (ef-of yd)))))
+           (values (ef-to-f64 er) (ef-to-f64 (ef-div num er)))))))
+
+  ;; Cold first-order fixed-exponent power returning unboxed (v, dot) for extreme scales or non-normal primal.
+  (def- dual-pow-const-slow ((xv f64) (xd f64) (y f64)) -> (values f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? xd) (fin? y))) (values (bits->f64 9221120237041090560) 0.0))
+      ((f64= y 0.0) (values 1.0 0.0))
+      ((f64= y 1.0) (values xv xd))
+      ((f64= y 2.0) (values (f64* xv xv) (mixed-f 2.0 xv xd)))
+      ((f64= xv 0.0)
+       (let ((p (r/binary 'pow-const xv y)))
+         (values (r/rule-v p) (prod-f (r/rule-x p) xd))))
+      (t (let ((v (math/pow xv y)))
+           (cond
+             ((not (f64= v v)) (values (bits->f64 9221120237041090560) 0.0))
+             ((f64= xd 0.0) (values v 0.0))
+             ((normal-f64? v)
+              (values v (ef-to-f64 (ef-mul (ef-mul (ef-of y) (ef-div (ef-of v) (ef-of xv))) (ef-of xd)))))
+             (t (let ((p (r/binary 'pow-const xv y)))
+                  (values (r/rule-v p) (prod-f (r/rule-x p) xd)))))))))
+
+  ;; Cold first-order variable-exponent power returning unboxed (v, dot) for extreme scales or non-normal primal.
+  (def- dual-pow-slow ((xv f64) (xd f64) (yv f64) (yd f64)) -> (values f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? xd) (fin? yv) (fin? yd))) (values (bits->f64 9221120237041090560) 0.0))
+      ((f64= yd 0.0) (dual-pow-const-slow xv xd yv))
+      ((not (f64> xv 0.0)) (values (bits->f64 9221120237041090560) 0.0))
+      (t (let ((v (math/pow xv yv)))
+           (if (normal-f64? v)
+             (let* ((lx (math/log xv))
+                    (t1 (ef-mul (ef-of yv) (ef-div (ef-of xd) (ef-of xv))))
+                    (t2 (ef-mul (ef-of yd) (ef-of lx))))
+               (values v (ef-to-f64 (ef-mul (ef-of v) (ef-add t1 t2)))))
+             (let ((p (r/binary 'pow xv yv)))
+               (values (r/rule-v p) (f64+ (prod-f (r/rule-x p) xd) (prod-f (r/rule-y p) yd)))))))))
+
+  ;; Applies a unary rule with an inactive tangent skipped.
+  (def- dual-unary-i ((op sym) (x Dual)) -> Dual
+    (case op
+      ((exp) (dual-exp x))
+      ((log) (dual-log x))
+      ((sqrt) (dual-sqrt x))
+      ((sin) (dual-trig-i x nil))
+      ((cos) (dual-trig-i x t))
+      ((atan) (dual-atan x))
+      (else
+       (if (not (dual-valid? x)) (dual-invalid)
+         (let ((p (r/unary op (dual-val x))))
+           (make-dual (r/rule-v p) (prod-f (r/rule-x p) (dual-dot x))))))))
+
+  ;; Applies a unary rule with an inactive tangent skipped.
+  (def dual-unary ((op sym) (x Dual)) -> Dual (dual-unary-i op x))
+
+  ;; Cold generic first-order binary chain rule for operators without a dedicated fast path.
+  (def- dual-binary-generic ((op sym) (x Dual) (y Dual)) -> Dual
+    (if (not (and (dual-valid? x) (dual-valid? y))) (dual-invalid)
+      (let ((p (r/binary op (dual-val x) (dual-val y))))
+        (make-dual (r/rule-v p) (f64+ (prod-f (r/rule-x p) (dual-dot x))
+                                      (prod-f (r/rule-y p) (dual-dot y)))))))
+
+  ;; Applies a binary rule, including a checked fixed-exponent operation.
+  (def dual-binary ((op sym) (x Dual) (y Dual)) -> Dual
+    (cond
+      ((eq op 'div) (dual-div x y))
+      ((eq op 'mul) (if (and (dual-valid? x) (dual-valid? y)) (dual-mul x y) (dual-invalid)))
+      ((eq op 'atan2) (dual-atan2 x y))
+      ((eq op 'hypot) (dual-hypot x y))
+      ((eq op 'pow) (dual-pow x y))
+      ((eq op 'pow-const) (if (and (dual-valid? x) (dual-valid? y)) (dual-pow-const x (dual-val y)) (dual-invalid)))
+      (t (dual-binary-generic op x y))))
+
+  ;; Cold extended-exponent second-order quotient rule returning unboxed (q, q1, q2, q12) across invalid and extreme scales.
+  (def- hyper-div-slow ((xv f64) (x1 f64) (x2 f64) (x12 f64) (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
     (if (or (not (and (fin? xv) (fin? x1) (fin? x2) (fin? x12) (fin? yv) (fin? y1) (fin? y2) (fin? y12)))
             (f64= yv 0.0))
-      (hyper-invalid)
+      (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
       (let* ((eyv (ef-of yv))
              (q (ef-div (ef-of xv) eyv))
              (s1 (ef-div (ef-of x1) eyv))
@@ -221,53 +342,206 @@
              (q1 (ef-sub s1 (ef-mul q r1)))
              (q2 (ef-sub s2 (ef-mul q r2)))
              (q12 (ef-sub (ef-sub s12 (ef-mul q r12)) (ef-add (ef-mul q1 r2) (ef-mul q2 r1)))))
-        (make-hyperdual (f64/ xv yv) (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 q12)))))
+        (values (f64/ xv yv) (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 q12)))))
 
-  ;; Direct second-order quotient rule: branchless fast path in [2^-150, 2^150), extended-exponent fallback outside.
-  (def- hyper-div-i ((x HyperDual) (y HyperDual)) -> HyperDual
-    (let ((xv (hyperdual-v x))
-          (x1 (hyperdual-d1 x))
-          (x2 (hyperdual-d2 x))
-          (x12 (hyperdual-d12 x))
-          (yv (hyperdual-v y))
-          (y1 (hyperdual-d1 y))
-          (y2 (hyperdual-d2 y))
-          (y12 (hyperdual-d12 y)))
-      (if (and (safe-nz? yv) (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
-               (safe-lane? y1) (safe-lane? y2) (safe-lane? y12))
-        (let* ((inv (f64/ 1.0 yv))
-               (q (f64/ xv yv))
-               (s1 (f64* x1 inv))
-               (s2 (f64* x2 inv))
-               (s12 (f64* x12 inv))
-               (r1 (f64* y1 inv))
-               (r2 (f64* y2 inv))
-               (r12 (f64* y12 inv))
-               (q1 (f64- s1 (f64* q r1)))
-               (q2 (f64- s2 (f64* q r2)))
-               (q12 (f64- (f64- s12 (f64* q r12)) (f64+ (f64* q1 r2) (f64* q2 r1)))))
-          (make-hyperdual q q1 q2 q12))
-        (hyper-div-slow xv x1 x2 x12 yv y1 y2 y12))))
+  ;; Cold extended-exponent second-order logarithm returning unboxed (v, q1, q2, q12) across all positive scales.
+  (def- hyper-log-slow ((v f64) (d1 f64) (d2 f64) (d12 f64)) -> (values f64 f64 f64 f64)
+    (if (and (fin? v) (fin? d1) (fin? d2) (fin? d12) (f64> v 0.0))
+      (let* ((ev (ef-of v))
+             (q1 (ef-div (ef-of d1) ev))
+             (q2 (ef-div (ef-of d2) ev))
+             (s12 (ef-div (ef-of d12) ev)))
+        (values (math/log v) (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 (ef-sub s12 (ef-mul q1 q2)))))
+      (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)))
 
-  ;; Applies the full two-argument second-order chain rule, without subtractive differencing.
-  (def- hyper-binary-i ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
+  ;; Cold extended-exponent second-order square root returning unboxed (v, q1, q2, q12).
+  (def- hyper-sqrt-slow ((xv f64) (d1 f64) (d2 f64) (d12 f64)) -> (values f64 f64 f64 f64)
     (cond
-      ((eq op 'div) (hyper-div-i x y))
-      ((not (and (hyper-valid? x) (hyper-valid? y))) (hyper-invalid))
-      (t (let* ((a0 (hyperdual-v x))
-                (fixed (and (eq op 'pow) (not (f64> a0 0.0)) (f64= (hyperdual-d1 y) 0.0)
-                            (f64= (hyperdual-d2 y) 0.0) (f64= (hyperdual-d12 y) 0.0)))
-                (p (r/binary (if fixed 'pow-const op) a0 (hyperdual-v y)))
-                (dx (r/rule-x p)) (dy (r/rule-y p)) (xy (r/rule-xy p))
-                (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d1 y)) (d (hyperdual-d2 y))
-                (linear (f64+ (prod-f dx (hyperdual-d12 x)) (prod-f dy (hyperdual-d12 y)))))
-           (make-hyperdual (r/rule-v p) (f64+ (prod-f dx a) (prod-f dy c))
-             (f64+ (prod-f dx b) (prod-f dy d))
-             (f64+ (f64+ linear (mixed-f (r/rule-xx p) a b))
-                   (f64+ (f64+ (mixed-f xy a d) (mixed-f xy c b)) (mixed-f (r/rule-yy p) c d))))))))
+      ((or (not (and (fin? xv) (fin? d1) (fin? d2) (fin? d12))) (f64< xv 0.0))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((f64= xv 0.0) (values 0.0 0.0 0.0 0.0))
+      (t (let* ((v (f64sqrt xv))
+                (ev (ef-of v))
+                (e2v (ef-double ev))
+                (q1 (ef-div (ef-of d1) e2v))
+                (q2 (ef-div (ef-of d2) e2v))
+                (s12 (ef-div (ef-of d12) e2v)))
+           (values v (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 (ef-sub s12 (ef-div (ef-mul q1 q2) ev))))))))
+
+  ;; Cold extended-exponent second-order exponential returning unboxed (v, r1, r2, r12).
+  (def- hyper-exp-slow ((xv f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
+    (if (not (and (fin? xv) (fin? a) (fin? b) (fin? ab))) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
+      (let* ((v (math/exp xv))
+             (ev (ef-exp xv))
+             (ea (ef-of a))
+             (eb (ef-of b))
+             (eab (ef-of ab)))
+        (values v (ef-to-f64 (ef-mul ev ea)) (ef-to-f64 (ef-mul ev eb))
+          (ef-to-f64 (ef-mul ev (ef-add eab (ef-mul ea eb))))))))
+
+  ;; Cold extended-exponent second-order arctangent returning unboxed (v, q1, q2, q12).
+  (def- hyper-atan-slow ((xv f64) (d1 f64) (d2 f64) (d12 f64)) -> (values f64 f64 f64 f64)
+    (if (not (and (fin? xv) (fin? d1) (fin? d2) (fin? d12))) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
+      (let* ((ex (ef-of xv))
+             (den (ef-add (make-efloat 1.0 0) (ef-mul ex ex)))
+             (q1 (ef-div (ef-of d1) den))
+             (q2 (ef-div (ef-of d2) den))
+             (s12 (ef-div (ef-of d12) den))
+             (q12 (ef-sub s12 (ef-mul (ef-double ex) (ef-mul q1 q2)))))
+        (values (r/atan-val xv) (ef-to-f64 q1) (ef-to-f64 q2) (ef-to-f64 q12)))))
+
+  ;; Cold extended-exponent second-order atan2 returning unboxed (v, z1, z2, z12).
+  (def- hyper-atan2-slow ((yv f64) (y1 f64) (y2 f64) (y12 f64)
+                          (xv f64) (x1 f64) (x2 f64) (x12 f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? yv) (fin? y1) (fin? y2) (fin? y12) (fin? xv) (fin? x1) (fin? x2) (fin? x12)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= xv 0.0) (f64= yv 0.0)) (values 0.0 0.0 0.0 0.0))
+      (t (let* ((ex (ef-of xv)) (ey (ef-of yv))
+                (ex1 (ef-of x1)) (ex2 (ef-of x2)) (ey1 (ef-of y1)) (ey2 (ef-of y2))
+                (r2 (ef-add (ef-mul ex ex) (ef-mul ey ey)))
+                (r4 (ef-mul r2 r2))
+                (z1 (ef-div (ef-sub (ef-mul ex ey1) (ef-mul ey ex1)) r2))
+                (z2 (ef-div (ef-sub (ef-mul ex ey2) (ef-mul ey ex2)) r2))
+                (s12 (ef-div (ef-sub (ef-mul ex (ef-of y12)) (ef-mul ey (ef-of x12))) r2))
+                (t-diag (ef-mul (ef-double (ef-mul ex ey)) (ef-sub (ef-mul ex1 ex2) (ef-mul ey1 ey2))))
+                (t-cross (ef-mul (ef-mul (ef-sub ey ex) (ef-add ey ex)) (ef-add (ef-mul ex1 ey2) (ef-mul ey1 ex2))))
+                (z12 (ef-add s12 (ef-div (ef-add t-diag t-cross) r4))))
+           (values (r/atan2-val yv xv) (ef-to-f64 z1) (ef-to-f64 z2) (ef-to-f64 z12))))))
+
+  ;; Cold extended-exponent second-order hypot returning unboxed (v, r1, r2, r12).
+  (def- hyper-hypot-slow ((xv f64) (x1 f64) (x2 f64) (x12 f64)
+                          (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? x1) (fin? x2) (fin? x12) (fin? yv) (fin? y1) (fin? y2) (fin? y12)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= xv 0.0) (f64= yv 0.0)) (values 0.0 0.0 0.0 0.0))
+      (t (let* ((ex (ef-of xv)) (ey (ef-of yv))
+                (ex1 (ef-of x1)) (ex2 (ef-of x2)) (ey1 (ef-of y1)) (ey2 (ef-of y2))
+                (er (ef-hypot ex ey))
+                (a (ef-div ex er)) (b (ef-div ey er))
+                (r1 (ef-add (ef-mul a ex1) (ef-mul b ey1)))
+                (r2 (ef-add (ef-mul a ex2) (ef-mul b ey2)))
+                (s12 (ef-add (ef-mul a (ef-of x12)) (ef-mul b (ef-of y12))))
+                (c1 (ef-sub (ef-mul a ey1) (ef-mul b ex1)))
+                (c2 (ef-sub (ef-mul a ey2) (ef-mul b ex2)))
+                (r12 (ef-add s12 (ef-div (ef-mul c1 c2) er))))
+           (values (ef-to-f64 er) (ef-to-f64 r1) (ef-to-f64 r2) (ef-to-f64 r12))))))
+
+  ;; Fallback second-order fixed-power rule returning unboxed (v, d1, d2, d12) when v is zero, subnormal, or infinite.
+  (def- hyper-pow-const-rule ((xv f64) (x1 f64) (x2 f64) (x12 f64) (y f64)) -> (values f64 f64 f64 f64)
+    (let* ((p (r/binary 'pow-const xv y)) (dx (r/rule-x p)))
+      (values (r/rule-v p) (prod-f dx x1) (prod-f dx x2)
+        (f64+ (prod-f dx x12) (mixed-f (r/rule-xx p) x1 x2)))))
+
+  ;; Cold extended-exponent second-order fixed-power fallback returning unboxed (v, d1, d2, d12).
+  (def- hyper-pow-const-slow ((xv f64) (x1 f64) (x2 f64) (x12 f64) (y f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? x1) (fin? x2) (fin? x12) (fin? y)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((f64= y 0.0) (values 1.0 0.0 0.0 0.0))
+      ((f64= y 1.0) (values xv x1 x2 x12))
+      ((f64= y 2.0)
+       (let ((ex (ef-of xv)) (e1 (ef-of x1)) (e2 (ef-of x2)))
+         (values (f64* xv xv)
+           (ef-to-f64 (ef-double (ef-mul ex e1)))
+           (ef-to-f64 (ef-double (ef-mul ex e2)))
+           (ef-to-f64 (ef-double (ef-add (ef-mul ex (ef-of x12)) (ef-mul e1 e2)))))))
+      ((f64= xv 0.0) (hyper-pow-const-rule xv x1 x2 x12 y))
+      (t (let ((v (math/pow xv y)))
+           (cond
+             ((not (f64= v v)) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+             ((and (f64= x1 0.0) (f64= x2 0.0) (f64= x12 0.0)) (values v 0.0 0.0 0.0))
+             ((normal-f64? v)
+              (let* ((ex (ef-of xv)) (ey (ef-of y)) (yv (ef-mul ey (ef-of v)))
+                     (r1 (ef-div (ef-of x1) ex)) (r2 (ef-div (ef-of x2) ex)) (r12 (ef-div (ef-of x12) ex))
+                     (ym1 (ef-sub ey (make-efloat 1.0 0))))
+                (values v (ef-to-f64 (ef-mul yv r1)) (ef-to-f64 (ef-mul yv r2))
+                  (ef-to-f64 (ef-mul yv (ef-add r12 (ef-mul ym1 (ef-mul r1 r2))))))))
+             (t (hyper-pow-const-rule xv x1 x2 x12 y)))))))
+
+  ;; Cold extended-exponent second-order variable-exponent power returning unboxed (v, d1, d2, d12).
+  (def- hyper-pow-slow ((v f64) (xv f64) (x1 f64) (x2 f64) (x12 f64)
+                        (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (let* ((ev (ef-of v)) (ex (ef-of xv)) (ey (ef-of yv)) (elx (ef-of (math/log xv)))
+           (ey1 (ef-of y1)) (ey2 (ef-of y2))
+           (r1 (ef-div (ef-of x1) ex)) (r2 (ef-div (ef-of x2) ex)) (r12 (ef-div (ef-of x12) ex))
+           (u1 (ef-add (ef-mul ey r1) (ef-mul ey1 elx)))
+           (u2 (ef-add (ef-mul ey r2) (ef-mul ey2 elx)))
+           (ym1 (ef-sub ey (make-efloat 1.0 0)))
+           (cxy (ef-add (make-efloat 1.0 0) (ef-mul ey elx)))
+           (t-xx (ef-mul (ef-mul ey ym1) (ef-mul r1 r2)))
+           (t-xy (ef-mul cxy (ef-add (ef-mul ey1 r2) (ef-mul ey2 r1))))
+           (t-yy (ef-mul (ef-mul ey1 ey2) (ef-mul elx elx)))
+           (u12 (ef-add (ef-add (ef-mul ey r12) (ef-mul (ef-of y12) elx))
+                  (ef-add t-xx (ef-add t-xy t-yy)))))
+      (values v (ef-to-f64 (ef-mul ev u1)) (ef-to-f64 (ef-mul ev u2)) (ef-to-f64 (ef-mul ev u12)))))
+
+  ;; Fallback second-order variable-exponent power returning unboxed (v, d1, d2, d12) when v is non-normal.
+  (def- hyper-pow-rule ((xv f64) (x1 f64) (x2 f64) (x12 f64)
+                        (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (let* ((p (r/binary 'pow xv yv))
+           (dx (r/rule-x p)) (dy (r/rule-y p)) (xy (r/rule-xy p))
+           (linear (f64+ (prod-f dx x12) (prod-f dy y12))))
+      (values (r/rule-v p) (f64+ (prod-f dx x1) (prod-f dy y1))
+        (f64+ (prod-f dx x2) (prod-f dy y2))
+        (f64+ (f64+ linear (mixed-f (r/rule-xx p) x1 x2))
+          (f64+ (f64+ (mixed-f xy x1 y2) (mixed-f xy y1 x2)) (mixed-f (r/rule-yy p) y1 y2))))))
+
+  ;; Cold second-order variable-exponent power dispatcher returning unboxed (v, d1, d2, d12).
+  (def- hyper-pow-cold ((xv f64) (x1 f64) (x2 f64) (x12 f64)
+                        (yv f64) (y1 f64) (y2 f64) (y12 f64)) -> (values f64 f64 f64 f64)
+    (cond
+      ((not (and (fin? xv) (fin? x1) (fin? x2) (fin? x12) (fin? yv) (fin? y1) (fin? y2) (fin? y12)))
+       (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      ((and (f64= y1 0.0) (f64= y2 0.0) (f64= y12 0.0)) (hyper-pow-const-slow xv x1 x2 x12 yv))
+      ((not (f64> xv 0.0)) (values (bits->f64 9221120237041090560) 0.0 0.0 0.0))
+      (t (let ((v (math/pow xv yv)))
+           (if (normal-f64? v)
+             (hyper-pow-slow v xv x1 x2 x12 yv y1 y2 y12)
+             (hyper-pow-rule xv x1 x2 x12 yv y1 y2 y12))))))
+
+  ;; Propagates the first-order components and the mixed second derivative.
+  (def- hyper-unary-i ((op sym) (x HyperDual)) -> HyperDual
+    (case op
+      ((exp) (hyper-exp x))
+      ((log) (hyper-log x))
+      ((sqrt) (hyper-sqrt x))
+      ((sin) (hyper-sin x))
+      ((cos) (hyper-cos x))
+      ((atan) (hyper-atan x))
+      (else
+       (if (not (hyper-valid? x)) (hyper-invalid)
+         (let* ((p (r/unary op (hyperdual-v x))) (d (r/rule-x p))
+                (a (hyperdual-d1 x)) (b (hyperdual-d2 x)))
+           (make-hyperdual (r/rule-v p) (prod-f d a) (prod-f d b)
+             (f64+ (prod-f d (hyperdual-d12 x)) (mixed-f (r/rule-xx p) a b))))))))
+
+  ;; Propagates the first-order components and the mixed second derivative.
+  (def hyper-unary ((op sym) (x HyperDual)) -> HyperDual (hyper-unary-i op x))
+
+  ;; Cold generic second-order binary chain rule for operators without a dedicated fast path.
+  (def- hyper-binary-generic ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
+    (if (not (and (hyper-valid? x) (hyper-valid? y))) (hyper-invalid)
+      (let* ((p (r/binary op (hyperdual-v x) (hyperdual-v y)))
+             (dx (r/rule-x p)) (dy (r/rule-y p)) (xy (r/rule-xy p))
+             (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d1 y)) (d (hyperdual-d2 y))
+             (linear (f64+ (prod-f dx (hyperdual-d12 x)) (prod-f dy (hyperdual-d12 y)))))
+        (make-hyperdual (r/rule-v p) (f64+ (prod-f dx a) (prod-f dy c))
+          (f64+ (prod-f dx b) (prod-f dy d))
+          (f64+ (f64+ linear (mixed-f (r/rule-xx p) a b))
+                (f64+ (f64+ (mixed-f xy a d) (mixed-f xy c b)) (mixed-f (r/rule-yy p) c d)))))))
 
   ;; Applies the full two-argument second-order chain rule, without subtractive differencing.
-  (def hyper-binary ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary-i op x y))
+  (def hyper-binary ((op sym) (x HyperDual) (y HyperDual)) -> HyperDual
+    (cond
+      ((eq op 'div) (hyper-div x y))
+      ((eq op 'mul) (if (and (hyper-valid? x) (hyper-valid? y)) (hyper-mul x y) (hyper-invalid)))
+      ((eq op 'atan2) (hyper-atan2 x y))
+      ((eq op 'hypot) (hyper-hypot x y))
+      ((eq op 'pow) (hyper-pow x y))
+      ((eq op 'pow-const) (if (and (hyper-valid? x) (hyper-valid? y)) (hyper-pow-const x (hyperdual-v y)) (hyper-invalid)))
+      (t (hyper-binary-generic op x y))))
 
   ;; Adds primal and tangent directly; IEEE arithmetic preserves nonfinite inputs.
   (def dual-add ((x Dual) (y Dual)) -> Dual
@@ -275,40 +549,64 @@
   ;; Subtracts coefficients without packing a generic derivative rule.
   (def dual-sub ((x Dual) (y Dual)) -> Dual
     (make-dual (f64- (dual-val x) (dual-val y)) (f64- (dual-dot x) (dual-dot y))))
-  ;; The hot product rule needs just the two values and tangent coefficients.
+  ;; The hot product rule needs just the two values and tangent coefficients; kept single-block for inlining and unrolling.
   (def dual-mul ((x Dual) (y Dual)) -> Dual
-    (let ((a (dual-val x)) (b (dual-val y)) (u (dual-dot x)) (v (dual-dot y)))
-      (make-dual (f64* a b) (f64+ (f64* u b) (f64* a v)))))
-  ;; Uses the quotient rule with a zero-denominator guard and subnormal-safe division.
+    (let ((a (dual-val x)) (b (dual-val y)))
+      (make-dual (f64* a b) (f64+ (f64* (dual-dot x) b) (f64* a (dual-dot y))))))
+  ;; Uses the quotient rule with a post-condition finiteness/normality guard and unpacked EFloat fallback.
   (def dual-div ((x Dual) (y Dual)) -> Dual
-    (let ((a (dual-val x)) (u (dual-dot x)) (b (dual-val y)) (v (dual-dot y)))
-      (if (or (not (and (fin? a) (fin? u) (fin? b) (fin? v))) (f64= b 0.0)) (dual-invalid)
-        (let* ((q (f64/ a b))
-               (ab (if (f64< b 0.0) (f64- 0.0 b) b))
-               (dot (cond
-                      ((and (f64= u 0.0) (f64= v 0.0)) 0.0)
-                      ((f64= v 0.0) (f64/ u b))
-                      ((f64> ab 1.0e-300) (f64+ (if (f64= u 0.0) 0.0 (f64/ u b)) (f64* (f64/ (f64- 0.0 q) b) v)))
-                      (t (f64/ (f64- u (f64* q v)) b)))))
-          (make-dual q dot)))))
+    (let* ((a (dual-val x)) (u (dual-dot x)) (b (dual-val y)) (v (dual-dot y))
+           (q (f64/ a b)) (qv (f64* q v)) (d (f64/ (f64- u qv) b))
+           (chk (f64+ (f64+ q d) b)))
+      (if (and (fin? chk)
+               (or (f64> (f64* (f64* q q) (f64* qv qv)) 0.0) (f64= a 0.0) (f64= v 0.0)))
+        (make-dual q d)
+        (dual-div-slow a u b v))))
   ;; Negates both components.
   (def dual-neg ((x Dual)) -> Dual
     (let ((v (dual-val x)) (d (dual-dot x)))
       (if (and (fin? v) (fin? d)) (make-dual (f64- 0.0 v) (f64- 0.0 d)) (dual-invalid))))
-  ;; Differentiates both operands for positive bases; a zero exponent tangent permits fixed-power rules.
-  (def dual-pow ((x Dual) (y Dual)) -> Dual (dual-binary-i 'pow x y))
-  ;; Differentiates a fixed power, also permitting negative bases for integer exponents.
-  (def dual-pow-const ((x Dual) (y f64)) -> Dual (dual-binary-i 'pow-const x (make-dual y 0.0)))
+  ;; Differentiates both operands for positive bases; routes zero-seed exponents directly to dual-pow-const.
+  (def dual-pow ((x Dual) (y Dual)) -> Dual
+    (let ((xv (dual-val x)) (xd (dual-dot x)) (yv (dual-val y)) (yd (dual-dot y)))
+      (if (f64= yd 0.0)
+        (dual-pow-const x yv)
+        (let* ((ok (and (f64> xv 0.0) (safe-nz? xv) (safe-lane? yv) (safe-lane? xd) (safe-nz? yd)))
+               (v (if ok (math/pow xv yv) 0.0)))
+          (if (and ok (safe-nz? v))
+            (make-dual v (f64* v (f64+ (f64* yv (f64/ xd xv)) (f64* yd (math/log xv)))))
+            (bind ((rv f64) (rd f64)) (dual-pow-slow xv xd yv yd) (make-dual rv rd)))))))
+  ;; Differentiates a fixed power, with call-free y == 2.0 fast path and single unpacked cold fallback.
+  (def dual-pow-const ((x Dual) (y f64)) -> Dual
+    (let ((xv (dual-val x)) (xd (dual-dot x)))
+      (if (and (f64= y 2.0) (safe-lane? xv) (safe-lane? xd))
+        (let ((au (f64* xv xd))) (make-dual (f64* xv xv) (f64+ au au)))
+        (let* ((ok (and (safe-nz? xv) (safe-nz? y) (not (f64= y 2.0)) (safe-lane? xd)))
+               (v (if ok (math/pow xv y) 0.0)))
+          (if (and ok (safe-nz? v))
+            (make-dual v (if (f64= xd 0.0) 0.0 (f64* (f64* y (f64/ v xv)) xd)))
+            (bind ((rv f64) (rd f64)) (dual-pow-const-slow xv xd y) (make-dual rv rd)))))))
   ;; Reuses the exponential value in the first derivative without a rule record.
   (def dual-exp ((x Dual)) -> Dual
     (let ((a (dual-val x)) (d (dual-dot x)))
-      (if (not (and (fin? a) (fin? d))) (dual-invalid)
+      (if (and (f64< (f64* a a) 490000.0) (fin? d))
         (let ((v (math/exp a)))
-          (if (f64= d 0.0) (make-dual v 0.0) (make-dual v (f64* v d)))))))
-  ;; Rejects nonpositive inputs before evaluating the logarithm.
-  (def dual-log ((x Dual)) -> Dual (dual-unary-i 'log x))
-  ;; Supplies zero at the chosen sqrt boundary.
-  (def dual-sqrt ((x Dual)) -> Dual (dual-unary-i 'sqrt x))
+          (if (f64= d 0.0) (make-dual v 0.0) (make-dual v (f64* v d))))
+        (dual-exp-slow a d))))
+  ;; Rejects nonpositive inputs before evaluating the logarithm, using direct d/v so subnormals never overflow.
+  (def dual-log ((x Dual)) -> Dual
+    (let ((v (dual-val x)) (d (dual-dot x)))
+      (if (and (fin? v) (fin? d) (f64> v 0.0))
+        (make-dual (math/log v) (if (f64= d 0.0) 0.0 (f64/ d v)))
+        (dual-invalid))))
+  ;; Supplies zero at the chosen sqrt boundary with direct 0.5/v differentiation.
+  (def dual-sqrt ((x Dual)) -> Dual
+    (let ((a (dual-val x)) (d (dual-dot x)))
+      (cond
+        ((or (not (and (fin? a) (fin? d))) (f64< a 0.0)) (dual-invalid))
+        ((f64= a 0.0) (make-dual 0.0 0.0))
+        (t (let ((v (f64sqrt a)))
+             (make-dual v (if (f64= d 0.0) 0.0 (f64* (f64/ 0.5 v) d))))))))
   ;; Scales a dual number by a scalar constant without allocating a dummy constant Dual.
   (def dual-scale ((s f64) (x Dual)) -> Dual
     (make-dual (f64* s (dual-val x)) (f64* s (dual-dot x))))
@@ -368,18 +666,34 @@
   (def dual-sigmoid ((x Dual)) -> Dual (dual-unary-i 'sigmoid x))
   ;; Uses sigmoid as the derivative of softplus.
   (def dual-softplus ((x Dual)) -> Dual (dual-unary-i 'softplus x))
-  ;; Differentiates the principal arctangent.
-  (def dual-atan ((x Dual)) -> Dual (dual-unary-i 'atan x))
-  ;; Uses the scaled two-argument angle partials in (y,x) order.
-  (def dual-atan2 ((y Dual) (x Dual)) -> Dual (dual-binary-i 'atan2 y x))
+  ;; Differentiates the principal arctangent: branchless fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def dual-atan ((x Dual)) -> Dual
+    (let ((a (dual-val x)) (d (dual-dot x)))
+      (if (and (safe-lane? a) (safe-lane? d))
+        (make-dual (r/atan-val a) (f64/ d (f64+ 1.0 (f64* a a))))
+        (bind ((rv f64) (rd f64)) (dual-atan-slow a d) (make-dual rv rd)))))
+  ;; Uses the scaled two-argument angle partials in (y,x) order: fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def dual-atan2 ((y Dual) (x Dual)) -> Dual
+    (let ((yv (dual-val y)) (yd (dual-dot y)) (xv (dual-val x)) (xd (dual-dot x)))
+      (if (and (safe-lane? yv) (safe-lane? yd) (safe-lane? xv) (safe-lane? xd)
+               (not (and (f64= xv 0.0) (f64= yv 0.0))))
+        (make-dual (r/atan2-val yv xv)
+          (f64/ (f64- (f64* xv yd) (f64* yv xd)) (f64+ (f64* xv xv) (f64* yv yv))))
+        (bind ((rv f64) (rd f64)) (dual-atan2-slow yv yd xv xd) (make-dual rv rd)))))
   ;; Selects a zero derivative at the cusp.
   (def dual-abs ((x Dual)) -> Dual (dual-unary-i 'abs x))
   ;; Uses the left operand at ties.
-  (def dual-max ((x Dual) (y Dual)) -> Dual (dual-binary-i 'max x y))
+  (def dual-max ((x Dual) (y Dual)) -> Dual (dual-binary 'max x y))
   ;; Uses the left operand at ties.
-  (def dual-min ((x Dual) (y Dual)) -> Dual (dual-binary-i 'min x y))
-  ;; Uses zero derivatives at the origin of the Euclidean norm.
-  (def dual-hypot ((x Dual) (y Dual)) -> Dual (dual-binary-i 'hypot x y))
+  (def dual-min ((x Dual) (y Dual)) -> Dual (dual-binary 'min x y))
+  ;; Uses zero derivatives at the origin of the Euclidean norm: fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def dual-hypot ((x Dual) (y Dual)) -> Dual
+    (let ((xv (dual-val x)) (xd (dual-dot x)) (yv (dual-val y)) (yd (dual-dot y)))
+      (if (and (safe-lane? xv) (safe-lane? xd) (safe-lane? yv) (safe-lane? yd)
+               (not (and (f64= xv 0.0) (f64= yv 0.0))))
+        (let ((v (f64sqrt (f64+ (f64* xv xv) (f64* yv yv)))))
+          (make-dual v (f64/ (f64+ (f64* xv xd) (f64* yv yd)) v)))
+        (bind ((rv f64) (rd f64)) (dual-hypot-slow xv xd yv yd) (make-dual rv rd)))))
 
   ;; Adds each lane directly, preserving nonfinite coefficients through IEEE arithmetic.
   (def hyper-add ((x HyperDual) (y HyperDual)) -> HyperDual
@@ -389,43 +703,122 @@
   (def hyper-sub ((x HyperDual) (y HyperDual)) -> HyperDual
     (make-hyperdual (f64- (hyperdual-v x) (hyperdual-v y)) (f64- (hyperdual-d1 x) (hyperdual-d1 y))
       (f64- (hyperdual-d2 x) (hyperdual-d2 y)) (f64- (hyperdual-d12 x) (hyperdual-d12 y))))
-  ;; Includes both mixed products but avoids the zero local diagonal curvature terms.
+  ;; Includes both mixed products; kept single-block for full caller inlining and loop unrolling.
   (def hyper-mul ((x HyperDual) (y HyperDual)) -> HyperDual
     (let ((a (hyperdual-v x)) (b (hyperdual-v y)) (u (hyperdual-d1 x)) (v (hyperdual-d2 x))
-          (s (hyperdual-d1 y)) (t0 (hyperdual-d2 y)) (w1 (hyperdual-d12 x)) (w2 (hyperdual-d12 y)))
+          (s (hyperdual-d1 y)) (t0 (hyperdual-d2 y)))
       (make-hyperdual (f64* a b) (f64+ (f64* u b) (f64* a s)) (f64+ (f64* v b) (f64* a t0))
-        (f64+ (f64+ (f64* w1 b) (f64* a w2)) (f64+ (f64* u t0) (f64* v s))))))
-  ;; Applies the second-order quotient rule after guarding the denominator.
-  (def hyper-div ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-div-i x y))
+        (f64+ (f64+ (f64* (hyperdual-d12 x) b) (f64* a (hyperdual-d12 y))) (f64+ (f64* u t0) (f64* v s))))))
+  ;; Applies the second-order quotient rule: fast path in [2^-150, 2^150), unpacked EFloat fallback outside.
+  (def hyper-div ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x))
+          (yv (hyperdual-v y)) (y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y)))
+      (if (and (safe-nz? yv) (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
+               (safe-lane? y1) (safe-lane? y2) (safe-lane? y12))
+        (let* ((inv (f64/ 1.0 yv)) (q (f64/ xv yv))
+               (s1 (f64* x1 inv)) (s2 (f64* x2 inv)) (s12 (f64* x12 inv))
+               (r1 (f64* y1 inv)) (r2 (f64* y2 inv)) (r12 (f64* y12 inv))
+               (q1 (f64- s1 (f64* q r1))) (q2 (f64- s2 (f64* q r2)))
+               (q12 (f64- (f64- s12 (f64* q r12)) (f64+ (f64* q1 r2) (f64* q2 r1)))))
+          (make-hyperdual q q1 q2 q12))
+        (bind ((rq f64) (rq1 f64) (rq2 f64) (rq12 f64)) (hyper-div-slow xv x1 x2 x12 yv y1 y2 y12)
+          (make-hyperdual rq rq1 rq2 rq12)))))
   ;; Negates all four coefficients.
   (def hyper-neg ((x HyperDual)) -> HyperDual
     (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (c (hyperdual-d12 x)))
       (if (and (fin? v) (fin? a) (fin? b) (fin? c))
         (make-hyperdual (f64- 0.0 v) (f64- 0.0 a) (f64- 0.0 b) (f64- 0.0 c))
         (hyper-invalid))))
-  ;; Includes exponent and mixed derivatives for positive bases, or uses fixed-power rules for zero seeds.
-  (def hyper-pow ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary-i 'pow x y))
-  ;; Differentiates a fixed power to second order.
-  (def hyper-pow-const ((x HyperDual) (y f64)) -> HyperDual (hyper-binary-i 'pow-const x (make-hyperdual y 0.0 0.0 0.0)))
-  ;; Reuses the exponential primal in both derivative orders.
+  ;; Variable-exponent second-order power for nonzero exponent seeds with single unpacked cold fallback.
+  (def- hyper-pow-var ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let* ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x))
+           (yv (hyperdual-v y)) (y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y))
+           (ok (and (f64> xv 0.0) (safe-nz? xv) (safe-lane? yv)
+                    (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
+                    (safe-lane? y1) (safe-lane? y2) (safe-lane? y12)))
+           (v (if ok (math/pow xv yv) 0.0)))
+      (if (and ok (safe-nz? v))
+        (let* ((lx (math/log xv))
+               (r1 (f64/ x1 xv)) (r2 (f64/ x2 xv)) (r12 (f64/ x12 xv))
+               (u1 (f64+ (f64* yv r1) (f64* y1 lx)))
+               (u2 (f64+ (f64* yv r2) (f64* y2 lx)))
+               (cxy (f64+ 1.0 (f64* yv lx)))
+               (u12 (f64+ (f64+ (f64* yv r12) (f64* y12 lx))
+                      (f64+ (f64* (f64* yv (f64- yv 1.0)) (f64* r1 r2))
+                        (f64+ (f64* cxy (f64+ (f64* y1 r2) (f64* y2 r1)))
+                          (f64* (f64* y1 y2) (f64* lx lx)))))))
+          (make-hyperdual v (f64* v u1) (f64* v u2) (f64* v u12)))
+        (bind ((rv f64) (rd1 f64) (rd2 f64) (rd12 f64)) (hyper-pow-cold xv x1 x2 x12 yv y1 y2 y12)
+          (make-hyperdual rv rd1 rd2 rd12)))))
+  ;; Includes exponent and mixed derivatives for positive bases, with zero-alloc fixed-power fast path for zero seeds.
+  (def hyper-pow ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let ((y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y)))
+      (if (and (f64= y1 0.0) (f64= y2 0.0) (f64= y12 0.0))
+        (let ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x))
+              (yv (hyperdual-v y)))
+          (if (and (f64= yv 2.0) (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12))
+            (let ((au (f64* xv x1)) (av (f64* xv x2)) (aw (f64* xv x12)) (uv (f64* x1 x2)))
+              (make-hyperdual (f64* xv xv) (f64+ au au) (f64+ av av) (f64+ (f64+ aw aw) (f64+ uv uv))))
+            (let* ((ok (and (safe-nz? xv) (safe-nz? yv) (not (f64= yv 2.0))
+                            (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)))
+                   (v (if ok (math/pow xv yv) 0.0)))
+              (if (and ok (safe-nz? v))
+                (let* ((yvv (f64* yv v)) (r1 (f64/ x1 xv)) (r2 (f64/ x2 xv)) (r12 (f64/ x12 xv)))
+                  (make-hyperdual v (f64* yvv r1) (f64* yvv r2)
+                    (f64* yvv (f64+ r12 (f64* (f64- yv 1.0) (f64* r1 r2))))))
+                (bind ((rv f64) (rd1 f64) (rd2 f64) (rd12 f64)) (hyper-pow-const-slow xv x1 x2 x12 yv)
+                  (make-hyperdual rv rd1 rd2 rd12))))))
+        (hyper-pow-var x y))))
+  ;; Differentiates a fixed power to second order with call-free y == 2.0 fast path and single unpacked cold fallback.
+  (def hyper-pow-const ((x HyperDual) (y f64)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x)))
+      (if (and (f64= y 2.0) (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12))
+        (let ((au (f64* xv x1)) (av (f64* xv x2)) (aw (f64* xv x12)) (uv (f64* x1 x2)))
+          (make-hyperdual (f64* xv xv) (f64+ au au) (f64+ av av) (f64+ (f64+ aw aw) (f64+ uv uv))))
+        (let* ((ok (and (safe-nz? xv) (safe-nz? y) (not (f64= y 2.0))
+                        (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)))
+               (v (if ok (math/pow xv y) 0.0)))
+          (if (and ok (safe-nz? v))
+            (let* ((yv (f64* y v)) (r1 (f64/ x1 xv)) (r2 (f64/ x2 xv)) (r12 (f64/ x12 xv)))
+              (make-hyperdual v (f64* yv r1) (f64* yv r2)
+                (f64* yv (f64+ r12 (f64* (f64- y 1.0) (f64* r1 r2))))))
+            (bind ((rv f64) (rd1 f64) (rd2 f64) (rd12 f64)) (hyper-pow-const-slow xv x1 x2 x12 y)
+              (make-hyperdual rv rd1 rd2 rd12)))))))
+  ;; Reuses the exponential primal in both derivative orders with unpacked EFloat extreme-scale recovery.
   (def hyper-exp ((x HyperDual)) -> HyperDual
-    (let ((xv (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (ab (hyperdual-d12 x)))
-      (if (not (and (fin? xv) (fin? a) (fin? b) (fin? ab))) (hyper-invalid)
-        (let ((v (math/exp xv)))
-          (make-hyperdual v (prod-i v a) (prod-i v b)
-            (f64+ (prod-i v ab) (if (or (f64= v 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* v a) b))))))))
-  ;; Applies both logarithm partials on the positive domain.
-  (def hyper-log ((x HyperDual)) -> HyperDual (hyper-unary-i 'log x))
-  ;; Supplies zero first and second derivatives at zero.
-  (def hyper-sqrt ((x HyperDual)) -> HyperDual (hyper-unary-i 'sqrt x))
+    (let* ((xv (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (ab (hyperdual-d12 x))
+           (v (math/exp xv)) (p (f64* a b))
+           (r1 (f64* v a)) (r2 (f64* v b)) (r12 (f64* v (f64+ ab p)))
+           (chk (f64+ (f64+ r1 r2) r12)))
+      (if (and (f64< (f64+ (f64* xv xv) (f64- chk chk)) 490000.0)
+               (or (f64> (f64* p p) 0.0) (f64= a 0.0) (f64= b 0.0)))
+        (make-hyperdual v r1 r2 r12)
+        (bind ((rv f64) (rd1 f64) (rd2 f64) (rd12 f64)) (hyper-exp-slow xv a b ab)
+          (make-hyperdual rv rd1 rd2 rd12)))))
+  ;; Applies both logarithm partials on the positive domain with unpacked EFloat extreme-scale recovery.
+  (def hyper-log ((x HyperDual)) -> HyperDual
+    (let ((v (hyperdual-v x)) (d1 (hyperdual-d1 x)) (d2 (hyperdual-d2 x)) (d12 (hyperdual-d12 x)))
+      (if (and (safe-nz? v) (f64> v 0.0) (safe-lane? d1) (safe-lane? d2) (safe-lane? d12))
+        (let ((y1 (f64/ d1 v)) (y2 (f64/ d2 v)) (s12 (f64/ d12 v)))
+          (make-hyperdual (math/log v) y1 y2 (f64- s12 (f64* y1 y2))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-log-slow v d1 d2 d12)
+          (make-hyperdual rv r1 r2 r12)))))
+  ;; Supplies zero first and second derivatives at zero with unpacked EFloat extreme-scale recovery.
+  (def hyper-sqrt ((x HyperDual)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (d1 (hyperdual-d1 x)) (d2 (hyperdual-d2 x)) (d12 (hyperdual-d12 x)))
+      (if (and (safe-nz? xv) (f64> xv 0.0) (safe-lane? d1) (safe-lane? d2) (safe-lane? d12))
+        (let* ((v (f64sqrt xv)) (h (f64/ 0.5 v)) (y1 (f64* h d1)) (y2 (f64* h d2)))
+          (make-hyperdual v y1 y2 (f64- (f64* h d12) (f64/ (f64* y1 y2) v))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-sqrt-slow xv d1 d2 d12)
+          (make-hyperdual rv r1 r2 r12)))))
   ;; Scales a hyper-dual number by a scalar constant without allocating a dummy constant HyperDual.
   (def hyper-scale ((s f64) (x HyperDual)) -> HyperDual
     (make-hyperdual (f64* s (hyperdual-v x)) (f64* s (hyperdual-d1 x))
       (f64* s (hyperdual-d2 x)) (f64* s (hyperdual-d12 x))))
-  ;; Squares a hyper-dual number with fewer multiplies than hyper-mul and exact overflow parity.
+  ;; Squares a hyper-dual number with fewer multiplies than hyper-mul; kept single-block for full caller inlining.
   (def hyper-sq ((x HyperDual)) -> HyperDual
-    (let* ((a (hyperdual-v x)) (u (hyperdual-d1 x)) (v (hyperdual-d2 x)) (w (hyperdual-d12 x))
-           (au (f64* a u)) (av (f64* a v)) (aw (f64* a w)) (uv (f64* u v)))
+    (let* ((a (hyperdual-v x)) (u (hyperdual-d1 x)) (v (hyperdual-d2 x))
+           (au (f64* a u)) (av (f64* a v)) (aw (f64* a (hyperdual-d12 x))) (uv (f64* u v)))
       (make-hyperdual (f64* a a) (f64+ au au) (f64+ av av) (f64+ (f64+ aw aw) (f64+ uv uv)))))
   ;; Computes c - x for scalar constant c and hyper-dual x without allocating a dummy constant HyperDual.
   (def hyper-rsub-const ((c f64) (x HyperDual)) -> HyperDual
@@ -437,14 +830,14 @@
       (if (not (and (fin? v) (fin? a) (fin? b) (fin? ab))) (hyper-invalid)
         (bind ((s f64) (c f64)) (sincos-u v)
           (make-hyperdual s (prod-i c a) (prod-i c b)
-            (f64+ (prod-i c ab) (if (or (f64= s 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* (f64- 0.0 s) a) b))))))))
+            (f64+ (prod-i c ab) (mixed-f (f64- 0.0 s) a b)))))))
   ;; Uses the sine and cosine partials of the cosine via fused unboxed sincos-u.
   (def hyper-cos ((x HyperDual)) -> HyperDual
     (let ((v (hyperdual-v x)) (a (hyperdual-d1 x)) (b (hyperdual-d2 x)) (ab (hyperdual-d12 x)))
       (if (not (and (fin? v) (fin? a) (fin? b) (fin? ab))) (hyper-invalid)
         (bind ((s f64) (c f64)) (sincos-u v)
           (make-hyperdual c (prod-i (f64- 0.0 s) a) (prod-i (f64- 0.0 s) b)
-            (f64+ (prod-i (f64- 0.0 s) ab) (if (or (f64= c 0.0) (f64= a 0.0) (f64= b 0.0)) 0.0 (f64* (f64* (f64- 0.0 c) a) b))))))))
+            (f64+ (prod-i (f64- 0.0 s) ab) (mixed-f (f64- 0.0 c) a b)))))))
   ;; Applies both tangent derivatives without differencing.
   (def hyper-tan ((x HyperDual)) -> HyperDual (hyper-unary-i 'tan x))
   ;; Computes tanh curvature from the stable first derivative.
@@ -453,18 +846,55 @@
   (def hyper-sigmoid ((x HyperDual)) -> HyperDual (hyper-unary-i 'sigmoid x))
   ;; Uses sigmoid and its derivative for softplus curvature.
   (def hyper-softplus ((x HyperDual)) -> HyperDual (hyper-unary-i 'softplus x))
-  ;; Uses scaled arctangent derivatives for large arguments.
-  (def hyper-atan ((x HyperDual)) -> HyperDual (hyper-unary-i 'atan x))
-  ;; Propagates angle curvature in (y,x) order.
-  (def hyper-atan2 ((y HyperDual) (x HyperDual)) -> HyperDual (hyper-binary-i 'atan2 y x))
+  ;; Uses scaled arctangent derivatives for large arguments: fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def hyper-atan ((x HyperDual)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (d1 (hyperdual-d1 x)) (d2 (hyperdual-d2 x)) (d12 (hyperdual-d12 x)))
+      (if (and (safe-lane? xv) (safe-lane? d1) (safe-lane? d2) (safe-lane? d12))
+        (let* ((inv (f64/ 1.0 (f64+ 1.0 (f64* xv xv))))
+               (y1 (f64* d1 inv)) (y2 (f64* d2 inv)))
+          (make-hyperdual (r/atan-val xv) y1 y2 (f64- (f64* d12 inv) (f64* (f64+ xv xv) (f64* y1 y2)))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-atan-slow xv d1 d2 d12)
+          (make-hyperdual rv r1 r2 r12)))))
+  ;; Propagates angle curvature in (y,x) order: fast path in [2^-150, 2^150), unpacked EFloat fallback outside.
+  (def hyper-atan2 ((y HyperDual) (x HyperDual)) -> HyperDual
+    (let ((yv (hyperdual-v y)) (y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y))
+          (xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x)))
+      (if (and (safe-lane? yv) (safe-lane? y1) (safe-lane? y2) (safe-lane? y12)
+               (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
+               (not (and (f64= xv 0.0) (f64= yv 0.0))))
+        (let* ((r2 (f64+ (f64* xv xv) (f64* yv yv)))
+               (inv (f64/ 1.0 r2))
+               (z1 (f64* (f64- (f64* xv y1) (f64* yv x1)) inv))
+               (z2 (f64* (f64- (f64* xv y2) (f64* yv x2)) inv))
+               (s12 (f64* (f64- (f64* xv y12) (f64* yv x12)) inv))
+               (t-diag (f64* (f64* 2.0 (f64* xv yv)) (f64- (f64* x1 x2) (f64* y1 y2))))
+               (t-cross (f64* (f64* (f64- yv xv) (f64+ yv xv)) (f64+ (f64* x1 y2) (f64* y1 x2)))))
+          (make-hyperdual (r/atan2-val yv xv) z1 z2 (f64+ s12 (f64* (f64+ t-diag t-cross) (f64* inv inv)))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-atan2-slow yv y1 y2 y12 xv x1 x2 x12)
+          (make-hyperdual rv r1 r2 r12)))))
   ;; Uses zero at the cusp and zero curvature on either branch.
   (def hyper-abs ((x HyperDual)) -> HyperDual (hyper-unary-i 'abs x))
   ;; Propagates the selected branch, deterministically using the left at ties.
-  (def hyper-max ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary-i 'max x y))
+  (def hyper-max ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'max x y))
   ;; Propagates the selected branch, deterministically using the left at ties.
-  (def hyper-min ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary-i 'min x y))
-  ;; Computes norm curvature away from the origin and supplies zero at the origin.
-  (def hyper-hypot ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary-i 'hypot x y))
+  (def hyper-min ((x HyperDual) (y HyperDual)) -> HyperDual (hyper-binary 'min x y))
+  ;; Computes norm curvature away from the origin: cancellation-free fast path in [2^-150, 2^150), EFloat fallback outside.
+  (def hyper-hypot ((x HyperDual) (y HyperDual)) -> HyperDual
+    (let ((xv (hyperdual-v x)) (x1 (hyperdual-d1 x)) (x2 (hyperdual-d2 x)) (x12 (hyperdual-d12 x))
+          (yv (hyperdual-v y)) (y1 (hyperdual-d1 y)) (y2 (hyperdual-d2 y)) (y12 (hyperdual-d12 y)))
+      (if (and (safe-lane? xv) (safe-lane? x1) (safe-lane? x2) (safe-lane? x12)
+               (safe-lane? yv) (safe-lane? y1) (safe-lane? y2) (safe-lane? y12)
+               (not (and (f64= xv 0.0) (f64= yv 0.0))))
+        (let* ((v (f64sqrt (f64+ (f64* xv xv) (f64* yv yv))))
+               (a (f64/ xv v)) (b (f64/ yv v))
+               (r1 (f64+ (f64* a x1) (f64* b y1)))
+               (r2 (f64+ (f64* a x2) (f64* b y2)))
+               (s12 (f64+ (f64* a x12) (f64* b y12)))
+               (c1 (f64- (f64* a y1) (f64* b x1)))
+               (c2 (f64- (f64* a y2) (f64* b x2))))
+          (make-hyperdual v r1 r2 (f64+ s12 (f64/ (f64* c1 c2) v))))
+        (bind ((rv f64) (r1 f64) (r2 f64) (r12 f64)) (hyper-hypot-slow xv x1 x2 x12 yv y1 y2 y12)
+          (make-hyperdual rv r1 r2 r12)))))
 
   ;; Seeds a basis column (or zero when basis < 0) without a dummy direction vector.
   (def- dual-seed-basis ((x f64-vec) (basis i64) (i i64) (n i64) (out (!vec Dual))) -> (vec Dual)
