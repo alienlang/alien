@@ -2086,7 +2086,10 @@ fn xa_acr_cfg_known_trap_p(lbl: Val) -> Val {
                                         (lbl == "rt_sb_stack_err") ||
                                         (
                                             (lbl == "rt_sb_cap_err") ||
-                                            ((lbl == "rt_sandbox_fuel_err") || ((lbl == "rt_b_error") || (lbl == "rt_unwind_return")))
+                                            (
+                                                (lbl == "rt_sandbox_fuel_err") ||
+                                                ((lbl == "rt_b_error") || ((lbl == "rt_b_error_str") || (lbl == "rt_unwind_return")))
+                                            )
                                         )
                                     )
                                 )

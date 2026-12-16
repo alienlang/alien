@@ -614,7 +614,7 @@ def xa_be_a64_ccsw_cold_callee_p(lbl):
                     (
                         xa_set_has(
                             lbl,
-                            " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error "
+                            " rt_b_char_code_at rt_b_vec_ref rt_b_string_ref rt_alloc rt_alloc_slow rt_alloc_big rt_add2 rt_sub2 rt_mul2 rt_div2 rt_add2_fold rt_sub2_fold rt_mul2_fold rt_mod2 rt_neg rt_cmp rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_at rt_rem_slot rt_b_bytes_skip_ws rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_error rt_b_error_str "
                         )
                         if al_num_eq(al_at(lbl, 2), 95)
                         else None

@@ -829,7 +829,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
         else:
             return -1
     elif al_equal(__xar_case_k, 25):
-        if al_equal(rt_name, "rt_b_bytes_find_non_ascii"):
+        if (al_equal(rt_name, "rt_b_bytes_find_non_ascii") or
+            al_equal(rt_name, "rt_ffi_cbytes_view_to_val")):
             return 2
         else:
             return -1

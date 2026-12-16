@@ -2706,7 +2706,7 @@ func xaAirH2lFpMatVt(ps any, subst any, valtbl any) any {
 func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, bvt any, fp any, up any, seed any, insts any, term any, st1 any, st any) any {
 	st2 := xaAirH2lVsLeave(b, xaAirH2lInstsLoop(insts, 0, alLen(insts), bvt, blocks, st1))
 	sub2 := xaAirH2lStSubst(st2)
-	nterm := func() any {
+	nterm0 := func() any {
 		if (term == nil) {
 			return nil
 		} else if (alLen(sub2) == 0) {
@@ -2721,6 +2721,7 @@ func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, bvt any, fp any
 			}
 		}
 	}()
+	errPr := xaAirH2lMaybeErrorStrTerm(term, nterm0, bvt, blocks, st2)
 	return xaAirH2lBlksLoop(
 		blocks,
 		alWrap((b + 1)),
@@ -2729,7 +2730,10 @@ func xaAirH2lBlksLoopTerm(blocks any, b any, nb any, valtbl any, bvt any, fp any
 		fp,
 		up,
 		seed,
-		xaAirH2lStSetSubst(xaWordU64CloseBoth(nterm, fp, up, valtbl, blocks, st2), xaAirH2lStSubst(st)),
+		xaAirH2lStSetSubst(
+			xaWordU64CloseBoth(alHead(errPr), fp, up, valtbl, blocks, alTail(errPr)),
+			xaAirH2lStSubst(st),
+		),
 	)
 }
 
@@ -5628,11 +5632,14 @@ func xaAirH2lFnCore(fn any, fnBase any, dataMap any) any {
 			return xaAirVHasAttrP(fattrs, "wasm-compact")
 		},
 	)
+	wasmP := xaAirVHasAttrP(fattrs, "tgt-wasm")
 	o2P := func() any {
-		if (alTruthy(szP) && alTruthy(xaAirVHasAttrP(fattrs, "tgt-wasm"))) {
+		if (alTruthy(szP) && alTruthy(wasmP)) {
 			return alSym("size-wasm")
 		} else if alTruthy(szP) {
 			return alSym("size")
+		} else if (alTruthy(wasmP) && alTruthy(xaAirVHasAttrP(fattrs, "loop-opt"))) {
+			return alSym("o2-wasm")
 		} else if alTruthy(xaAirVHasAttrP(fattrs, "loop-opt")) {
 			return true
 		} else {

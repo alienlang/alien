@@ -4005,9 +4005,13 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
         true -> al_cons("rt_ffi_cbytes_to_val", BcloFlbls0);
         false -> BcloFlbls0
     end,
-    BcloFlbls = case al_truthy(xa_be_wasm_exps_has_ty_p(Exps, "c-mut-bytes")) of
+    BcloFlbls2 = case al_truthy(xa_be_wasm_exps_has_ty_p(Exps, "c-mut-bytes")) of
         true -> al_cons("rt_ffi_cmutbytes_to_val", BcloFlbls1);
         false -> BcloFlbls1
+    end,
+    BcloFlbls = case al_truthy(xa_be_wasm_exps_has_ty_p(Exps, "c-bytes-view")) of
+        true -> al_cons("rt_ffi_cbytes_view_to_val", BcloFlbls2);
+        false -> BcloFlbls2
     end,
     Caps0 = xa_be_wasm_analyze_caps(Lmod2, DataMap, Exps, Exts, BcloFlbls),
     RtChk = xa_be_wasm_build_rt_checked(Td, Lmod2, Cmod, DataMap, BcloFlbls, BcloRefs0, Exps, Exts, Caps0, LibP),

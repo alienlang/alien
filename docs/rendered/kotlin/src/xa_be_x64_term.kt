@@ -2419,7 +2419,11 @@ fun xaBeX64LowerTerm(bid: Any?, term: Any?, nextBid: Any?, airFn: Any?, ctx: Any
                 return xaBeX64LowerTermTrap(bid, args, airFn, locMap, vmap, fr, dataMap, st)
             }
             opstr == "unreachable" -> {
-                return xaBeX64EmitTrapCall("rt_err_type", fr, st)
+                if (pairp(st.first) && st.first.first == listOf(9L, "rt_b_error_str")) {
+                    return xaBeX64Emit(listOf(75L), st)
+                } else {
+                    return xaBeX64EmitTrapCall("rt_err_type", fr, st)
+                }
             }
             else -> {
                 error("Unknown AIR terminator: " + opstr)

@@ -3571,6 +3571,7 @@ fun xaAirVCheckTailcallDirect(cname: Any?, callee: Any?, args: Any?, rgA: Any?, 
 fun xaAirVRtTaggedValNameP(cname: Any?): Any? {
     return (stringp(cname) &&
         !(cname == "rt_b_error") &&
+        !(cname == "rt_b_error_str") &&
         (cname == "rt_call_clo" ||
             cname == "rt_call_clo_vec" ||
             (cname.size >= 5L && sub(cname, 0L, 5L) == "rt_b_")))

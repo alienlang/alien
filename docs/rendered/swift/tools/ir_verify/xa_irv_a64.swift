@@ -678,6 +678,7 @@ func xavA64TrapLblP(_ lbl: Any?) -> Bool {
             lbl == "rt_bad_ret" ||
             lbl == "rt_error" ||
             lbl == "rt_b_error" ||
+            lbl == "rt_b_error_str" ||
             lbl == "rt_unwind_return"))
 }
 

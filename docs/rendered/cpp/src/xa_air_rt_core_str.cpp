@@ -6183,10 +6183,60 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
   );
 }
 
-/// Core vector, formatting and printing routines rt_b_error through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
+/// Core vector, formatting and printing routines rt_b_error_str through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
 // local
 [[nodiscard]] AlVal xa_air_rt_core_vec_io_part_4() {
   return sexp(
+    sexp(
+      al_sym("routine"),
+      "rt_b_error_str",
+      sexp(sexp(al_sym("msg"), al_sym("val"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("msg")), int64_t{7}),
+          int64_t{2}
+        ),
+        sexp(al_sym("set!"), al_sym("msg"), sexp(al_sym("data"), "rt_d_msg_error"))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("or"),
+          sexp(al_sym("!="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{0}),
+          sexp(
+            al_sym("!="),
+            sexp(
+              al_sym("load"),
+              al_sym("i64"),
+              sexp(
+                al_sym("i64->ptr"),
+                sexp(al_sym("+"), sexp(al_sym("tc-load"), al_sym("base")), int64_t{63392})
+              ),
+              int64_t{0}
+            ),
+            int64_t{0}
+          )
+        ),
+        sexp(al_sym("tailcall"), "rt_fatal_str", al_sym("msg"))
+      ),
+      sexp(al_sym("call-void"), "rt_restore_heap_regs"),
+      sexp(
+        al_sym("call-void"),
+        "rt_write_cstr",
+        int64_t{2},
+        sexp(al_sym("data"), "rt_d_err_pfx")
+      ),
+      sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, al_sym("msg")),
+      sexp(al_sym("call-void"), "rt_write_cstr", int64_t{2}, sexp(al_sym("data"), "rt_d_nl")),
+      sexp(al_sym("call-void"), "rt_print_backtrace"),
+      sexp(al_sym("sys-void"), al_sym("exit_group"), int64_t{1}),
+      sexp(al_sym("ret"))
+    ),
     sexp(
       al_sym("routine"),
       "rt_b_error",

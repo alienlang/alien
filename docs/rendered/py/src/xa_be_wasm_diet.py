@@ -1552,6 +1552,20 @@ def xa_be_wasm_diet_error_routines():
         ],
         [
             sym("routine"),
+            "rt_b_error_str",
+            [[sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [
+                sym("if"),
+                [sym("=="), [sym("and"), [sym("val->i64"), sym("msg")], 7], 2],
+                [sym("tailcall"), "rt_wasm_error_str", sym("msg")]
+            ],
+            [sym("tailcall"), "rt_wasm_error_str", [sym("data"), "rt_d_msg_error"]]
+        ],
+        [
+            sym("routine"),
             "rt_b_error",
             [[sym("argc"), sym("i64")], [sym("argv"), sym("ptr")]],
             sym("->"),
@@ -7583,6 +7597,7 @@ def xa_be_wasm_exp_proots(ps, acc):
             "c-str"(cons("rt_ffi_cstr_to_val", acc)),
             "c-bytes"(cons("rt_ffi_cbytes_to_val", acc)),
             "c-mut-bytes"(cons("rt_ffi_cmutbytes_to_val", acc)),
+            "c-bytes-view"(cons("rt_ffi_cbytes_view_to_val", acc)),
             else_(acc)
         ))
 

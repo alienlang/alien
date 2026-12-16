@@ -98,7 +98,10 @@ fn xa_be_wasm_nf_fatal_rt_p(nm: Val) -> Val {
         (nm == "rt_err_i64_val") ||
         (
             (nm == "rt_err_not_num") ||
-            ((nm == "rt_err_type") || ((nm == "rt_err_pair") || (nm == "rt_wasm_error_str")))
+            (
+                (nm == "rt_err_type") ||
+                ((nm == "rt_err_pair") || ((nm == "rt_wasm_error_str") || (nm == "rt_b_error_str")))
+            )
         )
     )
 }
@@ -5064,8 +5067,8 @@ pub fn xa_be_wasm_exp_params_at(ps: Val, si: Val, li: Val, fx: Val, mc: Val, acc
         acc
     } else {
         let ty = tail(head(ps)).to_string();
-        if ((ty == "c-bytes") || (ty == "c-mut-bytes")) {
-            let rfn = (if (ty == "c-mut-bytes") { "rt_ffi_cmutbytes_to_val" } else { "rt_ffi_cbytes_to_val" });
+        if ((ty == "c-bytes") || (ty == "c-bytes-view") || (ty == "c-mut-bytes")) {
+            let rfn = (if (ty == "c-mut-bytes") { "rt_ffi_cmutbytes_to_val" } else { (if (ty == "c-bytes-view") { "rt_ffi_cbytes_view_to_val" } else { "rt_ffi_cbytes_to_val" }) });
             let push = xa_be_wasm_asm(None, lget(li), op(173), lget(al_wrap((li + 1))), op(173), call_fn(rfn, mc));
             xa_be_wasm_exp_params_at(tail(ps), al_wrap((si + 1)), al_wrap((li + 2)), fx, mc, xa_be_wasm_slot_put(si, push, fx, acc))
         } else {
@@ -5085,7 +5088,7 @@ pub fn xa_be_wasm_ffi_pvts(ps: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let ty = tail(head(ps)).to_string();
-        if ((ty == "c-bytes") || (ty == "c-mut-bytes")) {
+        if ((ty == "c-bytes") || (ty == "c-bytes-view") || (ty == "c-mut-bytes")) {
             xa_be_wasm_ffi_pvts(tail(ps), cons(127, cons(127, acc)))
         } else {
             xa_be_wasm_ffi_pvts(tail(ps), cons(xa_be_wasm_ffi_vt(ty), acc))

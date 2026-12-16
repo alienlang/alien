@@ -369,7 +369,10 @@ def xa_air_rt_refs_use_eb_p(refs):
                                 al_equal(nm, "rt_clo_ffi_ext_bytes_wrap") or
                                 (
                                     al_equal(nm, "rt_ffi_cmutbytes_to_val") or
-                                    (al_equal(nm, "rt_b_ext_bytes_from_str") or al_equal(nm, "rt_lib_ext_bytes_register"))
+                                    (
+                                        al_equal(nm, "rt_ffi_cbytes_view_to_val") or
+                                        (al_equal(nm, "rt_b_ext_bytes_from_str") or al_equal(nm, "rt_lib_ext_bytes_register"))
+                                    )
                                 )
                             )
                         )

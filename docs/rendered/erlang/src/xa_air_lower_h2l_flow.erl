@@ -2655,7 +2655,7 @@ xa_air_h2l_fp_mat_vt(Ps, Subst, Valtbl) ->
 xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Bvt, Fp, Up, Seed, Insts, Term, St1, St) ->
     St2 = xa_air_h2l_vs_leave(B, xa_air_h2l_insts_loop(Insts, 0, al_len(Insts), Bvt, Blocks, St1)),
     Sub2 = xa_air_h2l_st_subst(St2),
-    Nterm = case (Term =:= nil orelse Term =:= []) of
+    Nterm0 = case (Term =:= nil orelse Term =:= []) of
         true -> nil;
         false -> case (al_len(Sub2) =:= 0) of
             true -> Term;
@@ -2667,6 +2667,7 @@ xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Bvt, Fp, Up, Seed, Insts, Term,
             end
         end
     end,
+    ErrPr = xa_air_h2l_maybe_error_str_term(Term, Nterm0, Bvt, Blocks, St2),
     xa_air_h2l_blks_loop(
         Blocks,
         al_wrap((B + 1)),
@@ -2676,7 +2677,7 @@ xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Bvt, Fp, Up, Seed, Insts, Term,
         Up,
         Seed,
         xa_air_h2l_st_set_subst(
-            xa_word_u64_close_both(Nterm, Fp, Up, Valtbl, Blocks, St2),
+            xa_word_u64_close_both(al_car(ErrPr), Fp, Up, Valtbl, Blocks, al_cdr(ErrPr)),
             xa_air_h2l_st_subst(St)
         )
     ).
@@ -5866,13 +5867,17 @@ xa_air_h2l_fn_core(Fn, FnBase, DataMap) ->
         _ ->
             xa_air_v_has_attr_p(Fattrs, "wasm-compact")
     end,
-    O2P = case (al_truthy(SzP) andalso al_truthy(xa_air_v_has_attr_p(Fattrs, "tgt-wasm"))) of
+    WasmP = xa_air_v_has_attr_p(Fattrs, "tgt-wasm"),
+    O2P = case (al_truthy(SzP) andalso al_truthy(WasmP)) of
         true -> 'size-wasm';
         false -> case al_truthy(SzP) of
             true -> size;
-            false -> case al_truthy(xa_air_v_has_attr_p(Fattrs, "loop-opt")) of
-                true -> true;
-                false -> nil
+            false -> case (al_truthy(WasmP) andalso al_truthy(xa_air_v_has_attr_p(Fattrs, "loop-opt"))) of
+                true -> 'o2-wasm';
+                false -> case al_truthy(xa_air_v_has_attr_p(Fattrs, "loop-opt")) of
+                    true -> true;
+                    false -> nil
+                end
             end
         end
     end,

@@ -807,7 +807,7 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
             }
         }
         25L -> {
-            if (rtName == "rt_b_bytes_find_non_ascii") {
+            if (rtName == "rt_b_bytes_find_non_ascii" || rtName == "rt_ffi_cbytes_view_to_val") {
                 return 2L
             } else {
                 return -1L

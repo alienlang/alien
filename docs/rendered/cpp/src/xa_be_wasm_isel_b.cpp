@@ -577,7 +577,8 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     al_equal(nm, "rt_err_not_num") ||
     al_equal(nm, "rt_err_type") ||
     al_equal(nm, "rt_err_pair") ||
-    al_equal(nm, "rt_wasm_error_str"));
+    al_equal(nm, "rt_wasm_error_str") ||
+    al_equal(nm, "rt_b_error_str"));
 }
 
 /// Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
@@ -6669,8 +6670,16 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return acc;
   } else {
     const auto ty = al_str(al_tail(al_head(ps)));
-    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-mut-bytes")) {
-      const auto rfn = (al_equal(ty, "c-mut-bytes") ? "rt_ffi_cmutbytes_to_val" : "rt_ffi_cbytes_to_val");
+    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view") || al_equal(ty, "c-mut-bytes")) {
+      const auto rfn = [&]() -> AlVal {
+        if (al_equal(ty, "c-mut-bytes")) {
+          return "rt_ffi_cmutbytes_to_val";
+        } else if (al_equal(ty, "c-bytes-view")) {
+          return "rt_ffi_cbytes_view_to_val";
+        } else {
+          return "rt_ffi_cbytes_to_val";
+        }
+      }();
       const auto push = xa_be_wasm_asm(
         nullptr,
         lget(li),
@@ -6716,7 +6725,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return al_reverse(acc);
   } else {
     const auto ty = al_str(al_tail(al_head(ps)));
-    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-mut-bytes")) {
+    if (al_equal(ty, "c-bytes") || al_equal(ty, "c-bytes-view") || al_equal(ty, "c-mut-bytes")) {
       return xa_be_wasm_ffi_pvts(al_tail(ps), al_cons(int64_t{127}, al_cons(int64_t{127}, acc)));
     } else {
       return xa_be_wasm_ffi_pvts(al_tail(ps), al_cons(xa_be_wasm_ffi_vt(ty), acc));

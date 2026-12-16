@@ -2046,6 +2046,20 @@ func xaBeWasmDietErrorRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_b_error_str",
+			[]any{[]any{alSym("msg"), alSym("val")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("=="), []any{alSym("and"), []any{alSym("val->i64"), alSym("msg")}, 7}, 2},
+				[]any{alSym("tailcall"), "rt_wasm_error_str", alSym("msg")},
+			},
+			[]any{alSym("tailcall"), "rt_wasm_error_str", []any{alSym("data"), "rt_d_msg_error"}},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_b_error",
 			[]any{[]any{alSym("argc"), alSym("i64")}, []any{alSym("argv"), alSym("ptr")}},
 			alSym("->"),
@@ -9986,6 +10000,7 @@ func xaBeWasmExpProots(ps any, acc any) any {
 				"c-str"(alCons("rt_ffi_cstr_to_val", acc)),
 				"c-bytes"(alCons("rt_ffi_cbytes_to_val", acc)),
 				"c-mut-bytes"(alCons("rt_ffi_cmutbytes_to_val", acc)),
+				"c-bytes-view"(alCons("rt_ffi_cbytes_view_to_val", acc)),
 				else_(acc),
 			),
 		)

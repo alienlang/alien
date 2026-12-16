@@ -1587,10 +1587,10 @@
              (cdr cls-list)
              base
              frame-sz)))
-        ((or (equal fty "c-bytes") (equal fty "c-mut-bytes"))
+        ((or (equal fty "c-bytes") (equal fty "c-bytes-view") (equal fty "c-mut-bytes"))
          (let ((p-off (xa-be-a64-tramp-sub-src-off (nth 2 e) base frame-sz))
                (l-off (xa-be-a64-tramp-sub-src-off (nth 3 e) base frame-sz))
-               (rt-fn (if (equal fty "c-mut-bytes") "rt_ffi_cmutbytes_to_val" "rt_ffi_cbytes_to_val")))
+               (rt-fn (cond ((equal fty "c-mut-bytes") "rt_ffi_cmutbytes_to_val") ((equal fty "c-bytes-view") "rt_ffi_cbytes_view_to_val") (t "rt_ffi_cbytes_to_val"))))
            (->> acc
              (xa-be-a64-emit-load-off-onto 'x 0 31 p-off 17)
              (xa-be-a64-emit-load-off-onto 'x 1 31 l-off 17)

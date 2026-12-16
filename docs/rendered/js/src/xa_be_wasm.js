@@ -4236,10 +4236,15 @@ function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, lib
       ? cons("rt_ffi_cbytes_to_val", bcloFlbls0)
       : bcloFlbls0
   );
-  const bcloFlbls = (
+  const bcloFlbls2 = (
     al_truthy(xaBeWasmExpsHasTyP(exps, "c-mut-bytes"))
       ? cons("rt_ffi_cmutbytes_to_val", bcloFlbls1)
       : bcloFlbls1
+  );
+  const bcloFlbls = (
+    al_truthy(xaBeWasmExpsHasTyP(exps, "c-bytes-view"))
+      ? cons("rt_ffi_cbytes_view_to_val", bcloFlbls2)
+      : bcloFlbls2
   );
   const caps0 = xaBeWasmAnalyzeCaps(lmod2, dataMap, exps, exts, bcloFlbls);
   const rtChk = xaBeWasmBuildRtChecked(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0, libP);

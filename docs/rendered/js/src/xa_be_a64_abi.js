@@ -974,7 +974,7 @@ function xaBeA64RtFixedArity1G2(rtName) {
     }
     case 25n:
     {
-      if (al_equal(rtName, "rt_b_bytes_find_non_ascii")) {
+      if ((al_equal(rtName, "rt_b_bytes_find_non_ascii") || al_equal(rtName, "rt_ffi_cbytes_view_to_val"))) {
         return 2n;
       } else {
         return -1n;

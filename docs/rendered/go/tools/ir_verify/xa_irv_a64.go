@@ -927,6 +927,7 @@ func xavA64TrapLblP(lbl any) bool {
 			alEqual(lbl, "rt_bad_ret") ||
 			alEqual(lbl, "rt_error") ||
 			alEqual(lbl, "rt_b_error") ||
+			alEqual(lbl, "rt_b_error_str") ||
 			alEqual(lbl, "rt_unwind_return")))
 }
 
