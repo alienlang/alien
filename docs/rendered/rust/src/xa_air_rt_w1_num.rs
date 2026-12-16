@@ -1078,7 +1078,7 @@ pub fn xa_air_rt_w1n_lazy_list(rs: Val, kind: Val, ntbl: Val, acc: Val) -> Val {
 pub fn xa_air_rt_w1n_expand_lazy_tag(ltag: Val) -> Val {
     let kind = head(tail(ltag));
     let it = head(tail(tail(ltag)));
-    let ntbl = (if al_eq(kind, sym("w1n")) { xa_air_rt_w1n_ntbl() } else { xa_air_rt_w1d_bytes_ntbl() });
+    let ntbl = (if al_eq(kind, sym("w1n")) { xa_air_rt_w1n_ntbl() } else { (if al_eq(kind, sym("w1d")) { xa_air_rt_w1d_bytes_ntbl() } else { (if al_eq(kind, sym("w2p")) { None } else { panic!("{}", "xa-air-rt-w1n: unknown lazy routine kind") }) }) });
     let nvec = xa_air_rt_w1n_fill_nmap(ntbl, HashMap::new());
     let smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
     xa_air_rt_w1n_expand_one(it, nvec, smap)

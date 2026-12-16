@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 50 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 51 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -10084,6 +10084,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xa_air_rt_w2p_actor_routines(),
       xa_air_rt_w2p_tcp_routines(),
       xa_air_rt_w2p_pool_grow_routines(),
+      xa_air_rt_w2p_sym_sweep_routines(),
+      xa_air_rt_w2p_st_sym_core()
+    )
+  );
+}
+
+/// Lazy Wave 2 Parallel routine aggregator keeping lock/xfer/pool/tcp/grow bodies unexpanded until reachable.
+[[nodiscard]] AlVal xa_air_rt_w2p_routines_lazy() {
+  return xa_air_rt_w2p_concat(
+    al_list(
+      xa_air_rt_w2p_lock_codec_routines_lazy(),
+      xa_air_rt_w2p_xfer_routines_lazy(),
+      xa_air_rt_w2p_sym_routines(),
+      xa_air_rt_w2p_pool_routines_lazy(),
+      xa_air_rt_w2p_actor_routines(),
+      xa_air_rt_w2p_tcp_routines_lazy(),
+      xa_air_rt_w2p_pool_grow_routines_lazy(),
       xa_air_rt_w2p_sym_sweep_routines(),
       xa_air_rt_w2p_st_sym_core()
     )

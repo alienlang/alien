@@ -1673,7 +1673,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_rt_w1n_expand_lazy_tag(auto ltag) {
   const auto kind = al_head(al_tail(ltag));
   const auto it = al_head(al_tail(al_tail(ltag)));
-  const auto ntbl = al_if(al_eq(kind, al_sym("w1n")), [&]() { return xa_air_rt_w1n_ntbl(); }, [&]() { return xa_air_rt_w1d_bytes_ntbl(); });
+  const auto ntbl = [&]() -> AlVal {
+    if (al_eq(kind, al_sym("w1n"))) {
+      return xa_air_rt_w1n_ntbl();
+    } else if (al_eq(kind, al_sym("w1d"))) {
+      return xa_air_rt_w1d_bytes_ntbl();
+    } else if (al_eq(kind, al_sym("w2p"))) {
+      return nullptr;
+    } else {
+      throw std::runtime_error(al_str("xa-air-rt-w1n: unknown lazy routine kind"));
+    }
+  }();
   const auto nvec = xa_air_rt_w1n_fill_nmap(ntbl, AlMap{});
   const auto smap = xa_air_rt_w1n_make_smap(xa_air_rt_w1n_stmpl());
   return xa_air_rt_w1n_expand_one(it, nvec, smap);
