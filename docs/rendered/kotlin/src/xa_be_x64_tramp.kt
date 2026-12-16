@@ -1168,12 +1168,24 @@ private fun xaBeX64TrampMarshalArgsSysvGo(params: Any?, idx: Any?, gi: Any?, fi:
                 val a2 = if (lastRegP != null) Pair(listOf(1L, dstReg, 0L), a1) else Pair(listOf(3L, 5L, gcOff, 0L), a1)
                 return xaBeX64TrampMarshalArgsSysvGo(rest, idx + 1L, ngi, nfi, nso, outerOff, cSym, null, a2)
             }
-            (fty == "c-bytes" || fty == "c-mut-bytes") -> {
+            (fty == "c-bytes" || fty == "c-bytes-view" || fty == "c-mut-bytes") -> {
                 val lenInStk = ngi >= 6L
                 val lenOff = if (lenInStk != null) 208L + nso else ngi * 8L
                 val ngi2 = if (lenInStk != null) ngi else ngi + 1L
                 val nso2 = if (lenInStk != null) nso + 8L else nso
-                val rtFn = if (fty == "c-mut-bytes") "rt_ffi_cmutbytes_to_val" else "rt_ffi_cbytes_to_val"
+                val rtFn = run {
+                    when {
+                        fty == "c-mut-bytes" -> {
+                            "rt_ffi_cmutbytes_to_val"
+                        }
+                        fty == "c-bytes-view" -> {
+                            "rt_ffi_cbytes_view_to_val"
+                        }
+                        else -> {
+                            "rt_ffi_cbytes_to_val"
+                        }
+                    }
+                }
                 val a1 = run {
                     val __th_1 = a0
                     val __th_2 = Pair(listOf(2L, 7L, 10L, srcOff), __th_1)
@@ -1279,9 +1291,21 @@ private fun xaBeX64TrampMarshalArgsWin64At(params: Any?, idx: Any?, slot: Any?, 
                 val __th_4 = Pair(listOf(3L, 5L, gcOff, 0L), __th_3)
                 return xaBeX64TrampMarshalArgsWin64At(params.second, idx + 1L, slot + 1L, outerOff, __th_4)
             }
-            (fty == "c-bytes" || fty == "c-mut-bytes") -> {
+            (fty == "c-bytes" || fty == "c-bytes-view" || fty == "c-mut-bytes") -> {
                 val lenOff = xaBeX64Win64SlotOff(slot + 1L, null)
-                val rtFn = if (fty == "c-mut-bytes") "rt_ffi_cmutbytes_to_val" else "rt_ffi_cbytes_to_val"
+                val rtFn = run {
+                    when {
+                        fty == "c-mut-bytes" -> {
+                            "rt_ffi_cmutbytes_to_val"
+                        }
+                        fty == "c-bytes-view" -> {
+                            "rt_ffi_cbytes_view_to_val"
+                        }
+                        else -> {
+                            "rt_ffi_cbytes_to_val"
+                        }
+                    }
+                }
                 val __th_1 = a0
                 val __th_2 = Pair(listOf(2L, 7L, 10L, srcOff), __th_1)
                 val __th_3 = Pair(listOf(2L, 6L, 10L, lenOff), __th_2)
@@ -2346,7 +2370,7 @@ fun xaBeX64CountParamTys(params: Any?, ng: Any?, nf: Any?): Any? {
             (fty == "f64" || fty == "f32") -> {
                 return xaBeX64CountParamTys(params.second, ng, nf + 1L)
             }
-            (fty == "c-bytes" || fty == "c-mut-bytes") -> {
+            (fty == "c-bytes" || fty == "c-bytes-view" || fty == "c-mut-bytes") -> {
                 return xaBeX64CountParamTys(params.second, ng + 2L, nf)
             }
             else -> {

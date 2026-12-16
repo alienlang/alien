@@ -2007,6 +2007,7 @@ func xavAmirIpraNoreturnP(_ tgt: String) -> Bool {
         tgt == "rt_gc_oom" ||
         tgt == "rt_fatal" ||
         tgt == "rt_fatal_str" ||
+        tgt == "rt_b_error_str" ||
         tgt == "rt_err_pair" ||
         tgt == "rt_err_pair_val" ||
         tgt == "rt_err_not_num" ||
@@ -2517,6 +2518,7 @@ private func xavAmirInstsNoTcP(_ insts: [Any]) -> Bool {
             (stringp(tgt) &&
                 (tgt == "rt_unwind_return" ||
                     tgt == "rt_b_error" ||
+                    tgt == "rt_b_error_str" ||
                     tgt == "rt_b_error_sb" ||
                     (stringEqAt(tgt, 0, "rt_sb_")) != nil ||
                     (stringEqAt(tgt, 0, "rt_sandbox_")) != nil ||

@@ -2514,7 +2514,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         return al_put(al_put(m, "has-big", true), "uses-heap", true);
       } else if (al_equal(ty, "c-str") || al_equal(ty, "c-bytes")) {
         return al_put(m, "uses-heap", true);
-      } else if (al_equal(ty, "c-mut-bytes")) {
+      } else if (al_equal(ty, "c-mut-bytes") || al_equal(ty, "c-bytes-view")) {
         return al_put(al_put(al_put(m, "uses-heap", true), "uses-ffi-cleanup", true), "has-mut-bytes", true);
       } else {
         return m;

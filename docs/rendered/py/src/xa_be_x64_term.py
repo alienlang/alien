@@ -2115,7 +2115,10 @@ def xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st):
         elif al_equal(opstr, "trap"):
             return xa_be_x64_lower_term_trap(bid, args, air_fn, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "unreachable"):
-            return xa_be_x64_emit_trap_call("rt_err_type", fr, st)
+            if (pairp(head(st)) and al_equal(head(head(st)), [9, "rt_b_error_str"])):
+                return xa_be_x64_emit([75], st)
+            else:
+                return xa_be_x64_emit_trap_call("rt_err_type", fr, st)
         else:
             raise RuntimeError(("Unknown AIR terminator: " + opstr))
 

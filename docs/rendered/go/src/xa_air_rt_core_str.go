@@ -5172,10 +5172,48 @@ func xaAirRtCoreVecIoPart3() any {
 	}
 }
 
-// Core vector, formatting and printing routines rt_b_error through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
+// Core vector, formatting and printing routines rt_b_error_str through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
 // local
 func xaAirRtCoreVecIoPart4() any {
 	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_b_error_str",
+			[]any{[]any{alSym("msg"), alSym("val")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("noreturn")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("msg")}, 7}, 2},
+				[]any{alSym("set!"), alSym("msg"), []any{alSym("data"), "rt_d_msg_error"}},
+			},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("or"),
+					[]any{alSym("!="), []any{alSym("tc-load"), alSym("sandbox")}, 0},
+					[]any{
+						alSym("!="),
+						[]any{
+							alSym("load"),
+							alSym("i64"),
+							[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 63392}},
+							0,
+						},
+						0,
+					},
+				},
+				[]any{alSym("tailcall"), "rt_fatal_str", alSym("msg")},
+			},
+			[]any{alSym("call-void"), "rt_restore_heap_regs"},
+			[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_err_pfx"}},
+			[]any{alSym("call-void"), "rt_write_cstr", 2, alSym("msg")},
+			[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_nl"}},
+			[]any{alSym("call-void"), "rt_print_backtrace"},
+			[]any{alSym("sys-void"), alSym("exit_group"), 1},
+			[]any{alSym("ret")},
+		},
 		[]any{
 			alSym("routine"),
 			"rt_b_error",

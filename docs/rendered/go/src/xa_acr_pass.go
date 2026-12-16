@@ -2298,6 +2298,7 @@ func xaAcrCfgKnownTrapP(lbl any) any {
 												alEqual(lbl, "rt_sb_cap_err") ||
 												alEqual(lbl, "rt_sandbox_fuel_err") ||
 												alEqual(lbl, "rt_b_error") ||
+												alEqual(lbl, "rt_b_error_str") ||
 												alEqual(lbl, "rt_unwind_return"))
 										},
 									)

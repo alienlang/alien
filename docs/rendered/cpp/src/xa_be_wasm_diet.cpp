@@ -3369,6 +3369,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ),
     sexp(
       al_sym("routine"),
+      "rt_b_error_str",
+      sexp(sexp(al_sym("msg"), al_sym("val"))),
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("=="),
+          sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("msg")), int64_t{7}),
+          int64_t{2}
+        ),
+        sexp(al_sym("tailcall"), "rt_wasm_error_str", al_sym("msg"))
+      ),
+      sexp(al_sym("tailcall"), "rt_wasm_error_str", sexp(al_sym("data"), "rt_d_msg_error"))
+    ),
+    sexp(
+      al_sym("routine"),
       "rt_b_error",
       sexp(sexp(al_sym("argc"), al_sym("i64")), sexp(al_sym("argv"), al_sym("ptr"))),
       al_sym("->"),
@@ -13263,6 +13281,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         "c-str"(al_cons("rt_ffi_cstr_to_val", acc)),
         "c-bytes"(al_cons("rt_ffi_cbytes_to_val", acc)),
         "c-mut-bytes"(al_cons("rt_ffi_cmutbytes_to_val", acc)),
+        "c-bytes-view"(al_cons("rt_ffi_cbytes_view_to_val", acc)),
         else_(acc)
       )
     );

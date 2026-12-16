@@ -763,7 +763,10 @@ def xav_a64_trap_lbl_p(lbl) -> bool:
                                                             al_equal(lbl, "rt_bad_ret") or
                                                             (
                                                                 al_equal(lbl, "rt_error") or
-                                                                (al_equal(lbl, "rt_b_error") or al_equal(lbl, "rt_unwind_return"))
+                                                                (
+                                                                    al_equal(lbl, "rt_b_error") or
+                                                                    (al_equal(lbl, "rt_b_error_str") or al_equal(lbl, "rt_unwind_return"))
+                                                                )
                                                             )
                                                         )
                                                     )

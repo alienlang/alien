@@ -1436,6 +1436,16 @@ private func xaBeWasmDietErrorRoutines() -> Any? {
         ],
         [
             "routine",
+            "rt_b_error_str",
+            [["msg", "val"]],
+            "->",
+            nil,
+            ["attrs", "noguard", "noreturn"],
+            ["if", ["==", ["and", ["val->i64", "msg"], 7], 2], ["tailcall", "rt_wasm_error_str", "msg"]],
+            ["tailcall", "rt_wasm_error_str", ["data", "rt_d_msg_error"]]
+        ],
+        [
+            "routine",
             "rt_b_error",
             [["argc", "i64"], ["argv", "ptr"]],
             "->",
@@ -6828,6 +6838,7 @@ private func xaBeWasmExpProots(_ ps: Any?, _ acc: Any?) -> Any? {
                 "c-str"(("rt_ffi_cstr_to_val", acc)),
                 "c-bytes"(("rt_ffi_cbytes_to_val", acc)),
                 "c-mut-bytes"(("rt_ffi_cmutbytes_to_val", acc)),
+                "c-bytes-view"(("rt_ffi_cbytes_view_to_val", acc)),
                 `else`(acc)
             )
         )

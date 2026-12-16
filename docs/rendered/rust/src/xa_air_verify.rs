@@ -3735,12 +3735,15 @@ pub fn xa_air_v_rt_tagged_val_name_p(cname: Val) -> Val {
         (
             (!(cname == "rt_b_error")) &&
             (
-                (cname == "rt_call_clo") ||
+                (!(cname == "rt_b_error_str")) &&
                 (
-                    (cname == "rt_call_clo_vec") ||
+                    (cname == "rt_call_clo") ||
                     (
-                        (cname.len() >= 5) &&
-                        ((&cname[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_b_")
+                        (cname == "rt_call_clo_vec") ||
+                        (
+                            (cname.len() >= 5) &&
+                            ((&cname[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_b_")
+                        )
                     )
                 )
             )

@@ -302,7 +302,7 @@
        (t -1)))
     (23 (cond ((equal rt-name "rt_b_unix_write_bounded") 3) ((equal rt-name "rt_ffi_cmutbytes_to_val") 2) (t -1)))
     (24 (cond ((equal rt-name "rt_arena_unwind_to_depth") 2) ((equal rt-name "rt_ffi_read_i32_vec_into") 3) (t -1)))
-    (25 (if (equal rt-name "rt_b_bytes_find_non_ascii") 2 -1))
+    (25 (if (or (equal rt-name "rt_b_bytes_find_non_ascii") (equal rt-name "rt_ffi_cbytes_view_to_val")) 2 -1))
     (27 (if (or (equal rt-name "rt_b_unix_read_line_bounded") (equal rt-name "rt_fbip_ffi_read_bytes_into")) 3 -1))
     (28 (if (equal rt-name "rt_b_bytes_find_html_special") 2 -1))
     (29 (if (equal rt-name "rt_fbip_ffi_read_i32_vec_into") 3 -1))

@@ -170,6 +170,7 @@ Static validation rules:
   - Win64: 4 positional register slots plus shadow space.
 - `export-c` targets must be monomorphic, non-variadic, single-return top-level `def`/`def-` functions with no affine `!T` parameters.
 - Optional fail-closed error sentinel: `(export-c "c_sym" fn ((p ty) ...) -> ret-ty :on-error <const-int>)` overrides the default error return sentinel (`0` normally; under `--strict-c-abi`, `-1` for `i32`/`i64`, `UINT32_MAX` for `u32`, `UINT64_MAX` for `u64`, and `0`/`NULL` for `c-ptr`) on caught Alien errors and library attach/init failures for integer and pointer return types (`i64`, `int`, `u64`, `i32`, `u32`, `c-ptr`), range-checked against the C return width (`u32` range for `wasm32` `c-ptr`) and documented in `--emit-header` output when non-zero. Explicit `:on-error 0` overrides the `--strict-c-abi` default.
+- Zero-copy borrowed byte slices on `export-c` parameters: `c-mut-bytes` (`uint8_t *p, size_t p_len`) and read-only `c-bytes-view` (`const uint8_t *p, size_t p_len`) pass bounded borrowed views (`mut-bytes`) with zero GC heap copy and automatic LIFO revocation on `export-c` return or caught trap (under `--wasm-no-eh`, post-trap cleanup runs on the next managed entry or `alien_wasm_reset()`; mutating a `c-bytes-view` traps fail-closed).
 
 **TC-free leaf entry equivalence scope (`--lib`):** an eligible export may enter a verified TC-free leaf clone instead of the general trampoline ([design](ALIEN-LEAF-CABI-DESIGN.md#2-design-principles-and-architectural-scope)).
 

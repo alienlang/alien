@@ -2075,6 +2075,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 xa_be_a64_str_pfx_p(lbl, "rt_err_"),
                 [&]() -> AlVal {
                   return (al_equal(lbl, "rt_b_error") ||
+                    al_equal(lbl, "rt_b_error_str") ||
                     al_equal(lbl, "rt_fatal_str") ||
                     al_equal(lbl, "rt_fx_ovf") ||
                     al_equal(lbl, "rt_type_err") ||

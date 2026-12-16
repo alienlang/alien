@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 212 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -8086,73 +8086,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return true;
     } else {
       return xa_air_dt_unsafe_p(blks, al_fx_add(bi, int64_t{1}), nb);
-    }
-  }
-}
-
-/// Canonical signature key for a pure cold trap block `b` (0-param trap/unreachable/const-user-err, or 1-val-param i64 trap).
-// local
-[[nodiscard]] AlVal xa_air_dt_blk_key(auto b) {
-  const auto ps = xa_air_blk_params(b);
-  const auto is = xa_air_blk_insts(b);
-  const auto ni = (al_is_vec(is) ? al_len(is) : int64_t{0});
-  const auto tm = xa_air_blk_term(b);
-  if (al_is_null(tm)) {
-    return nullptr;
-  } else {
-    const auto top = al_str(xa_air_term_op(tm));
-    const auto ta = xa_air_term_args(tm);
-    if (al_is_null(ps)) {
-      if ((ni == int64_t{0}) && al_equal(top, "unreachable")) {
-        return "unr";
-      } else if ((ni == int64_t{0}) &&
-        al_equal(top, "trap") &&
-        (xa_list_len(ta) == int64_t{1}) &&
-        al_eq(xa_air_v_op_tag(al_head(ta)), al_sym("imm-sym"))) {
-        return al_cat("t0:", al_str(xa_air_v_op_arg1(al_head(ta))));
-      } else if ((ni == int64_t{0}) &&
-        al_equal(top, "trap") &&
-        (xa_list_len(ta) == int64_t{2}) &&
-        al_eq(xa_air_v_op_tag(al_head(ta)), al_sym("imm-sym")) &&
-        al_equal(al_str(xa_air_v_op_arg1(al_head(ta))), "user") &&
-        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ta)), al_sym("imm-data"))) {
-        return al_cat("u1:", al_str(xa_air_v_op_arg1(al_nth(int64_t{1}, ta))));
-      } else if ((ni == int64_t{1}) &&
-        al_equal(top, "trap") &&
-        (xa_list_len(ta) == int64_t{2}) &&
-        al_eq(xa_air_v_op_tag(al_head(ta)), al_sym("imm-sym")) &&
-        al_equal(al_str(xa_air_v_op_arg1(al_head(ta))), "user") &&
-        al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ta)), al_sym("var"))) {
-        const auto i0 = al_at_c<0>(is);
-        const auto ds = xa_air_inst_dsts(i0);
-        const auto ia = xa_air_inst_args(i0);
-        if (al_equal(al_str(xa_air_inst_op(i0)), "h.const") &&
-          al_is_pair(ds) &&
-          al_is_null(al_tail(ds)) &&
-          al_equal(al_nth(int64_t{0}, al_head(ds)), xa_air_v_op_arg1(al_nth(int64_t{1}, ta))) &&
-          (xa_list_len(ia) == int64_t{1}) &&
-          al_eq(xa_air_v_op_tag(al_head(ia)), al_sym("imm-data"))) {
-          return al_cat("u1:", al_str(xa_air_v_op_arg1(al_head(ia))));
-        } else {
-          return nullptr;
-        }
-      } else {
-        return nullptr;
-      }
-    } else if (al_is_pair(ps) &&
-      al_is_null(al_tail(ps)) &&
-      al_equal(al_str(al_nth(int64_t{1}, al_head(ps))), "val") &&
-      al_is_null(xa_air_v_param_facts(al_head(ps))) &&
-      (ni == int64_t{0}) &&
-      al_equal(top, "trap") &&
-      (xa_list_len(ta) == int64_t{2}) &&
-      al_eq(xa_air_v_op_tag(al_head(ta)), al_sym("imm-sym")) &&
-      al_equal(al_str(xa_air_v_op_arg1(al_head(ta))), "i64") &&
-      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ta)), al_sym("var")) &&
-      al_equal(xa_air_v_op_arg1(al_nth(int64_t{1}, ta)), al_nth(int64_t{0}, al_head(ps)))) {
-      return "i64p";
-    } else {
-      return nullptr;
     }
   }
 }

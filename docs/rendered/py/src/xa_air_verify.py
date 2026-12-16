@@ -3336,10 +3336,13 @@ def xa_air_v_rt_tagged_val_name_p(cname):
         (
             al_bool((not al_equal(cname, "rt_b_error"))) and
             (
-                al_equal(cname, "rt_call_clo") or
+                al_bool((not al_equal(cname, "rt_b_error_str"))) and
                 (
-                    al_equal(cname, "rt_call_clo_vec") or
-                    (al_bool((al_len(cname) >= 5)) and al_equal(al_sub(cname, 0, 5), "rt_b_"))
+                    al_equal(cname, "rt_call_clo") or
+                    (
+                        al_equal(cname, "rt_call_clo_vec") or
+                        (al_bool((al_len(cname) >= 5)) and al_equal(al_sub(cname, 0, 5), "rt_b_"))
+                    )
                 )
             )
         )

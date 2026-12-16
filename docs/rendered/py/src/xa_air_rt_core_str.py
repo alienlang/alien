@@ -3890,10 +3890,43 @@ def xa_air_rt_core_vec_io_part_3():
         ]
     ]
 
-# Core vector, formatting and printing routines rt_b_error through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
+# Core vector, formatting and printing routines rt_b_error_str through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
 # local
 def xa_air_rt_core_vec_io_part_4():
     return [
+        [
+            sym("routine"),
+            "rt_b_error_str",
+            [[sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("val->i64"), sym("msg")], 7], 2],
+                [sym("set!"), sym("msg"), [sym("data"), "rt_d_msg_error"]]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("or"),
+                    [sym("!="), [sym("tc-load"), sym("sandbox")], 0],
+                    [
+                        sym("!="),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 63392]], 0],
+                        0
+                    ]
+                ],
+                [sym("tailcall"), "rt_fatal_str", sym("msg")]
+            ],
+            [sym("call-void"), "rt_restore_heap_regs"],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_err_pfx"]],
+            [sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_nl"]],
+            [sym("call-void"), "rt_print_backtrace"],
+            [sym("sys-void"), sym("exit_group"), 1],
+            [sym("ret")]
+        ],
         [
             sym("routine"),
             "rt_b_error",

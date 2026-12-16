@@ -1588,6 +1588,7 @@ xa_be_a64_peep_trap_bl_ok_p(Lbl) ->
                                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                 _ ->
                                     ((Lbl =:= "rt_b_error") orelse
+                                        (Lbl =:= "rt_b_error_str") orelse
                                         (Lbl =:= "rt_fatal_str") orelse
                                         (Lbl =:= "rt_fx_ovf") orelse
                                         (Lbl =:= "rt_type_err") orelse

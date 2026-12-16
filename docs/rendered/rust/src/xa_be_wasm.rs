@@ -4269,10 +4269,15 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
     } else {
         bclo_flbls0
     };
-    let bclo_flbls = if al_truthy(&(xa_be_wasm_exps_has_ty_p(exps, "c-mut-bytes"))) {
+    let bclo_flbls2 = if al_truthy(&(xa_be_wasm_exps_has_ty_p(exps, "c-mut-bytes"))) {
         cons("rt_ffi_cmutbytes_to_val", bclo_flbls1)
     } else {
         bclo_flbls1
+    };
+    let bclo_flbls = if al_truthy(&(xa_be_wasm_exps_has_ty_p(exps, "c-bytes-view"))) {
+        cons("rt_ffi_cbytes_view_to_val", bclo_flbls2)
+    } else {
+        bclo_flbls2
     };
     let caps0 = xa_be_wasm_analyze_caps(lmod2, data_map, exps, exts, bclo_flbls);
     let rt_chk = xa_be_wasm_build_rt_checked(

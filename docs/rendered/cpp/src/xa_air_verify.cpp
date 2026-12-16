@@ -5273,6 +5273,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_v_rt_tagged_val_name_p(auto cname) {
   return (al_is_str(cname) &&
     (!(al_equal(cname, "rt_b_error"))) &&
+    (!(al_equal(cname, "rt_b_error_str"))) &&
     (al_equal(cname, "rt_call_clo") ||
       al_equal(cname, "rt_call_clo_vec") ||
       ((al_len(cname) >= int64_t{5}) && al_equal(al_sub(cname, int64_t{0}, int64_t{5}), "rt_b_"))));

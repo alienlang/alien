@@ -859,7 +859,7 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
             }
         }
         25 => {
-            if (rt_name == "rt_b_bytes_find_non_ascii") {
+            if ((rt_name == "rt_b_bytes_find_non_ascii") || (rt_name == "rt_ffi_cbytes_view_to_val")) {
                 2
             } else {
                 -1

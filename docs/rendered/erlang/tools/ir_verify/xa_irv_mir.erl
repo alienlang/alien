@@ -2374,6 +2374,7 @@ xav_amir_ipra_noreturn_p(Tgt) ->
         (Tgt =:= "rt_gc_oom") orelse
         (Tgt =:= "rt_fatal") orelse
         (Tgt =:= "rt_fatal_str") orelse
+        (Tgt =:= "rt_b_error_str") orelse
         (Tgt =:= "rt_err_pair") orelse
         (Tgt =:= "rt_err_pair_val") orelse
         (Tgt =:= "rt_err_not_num") orelse
@@ -3026,6 +3027,7 @@ xav_amir_insts_no_tc_p(Insts) ->
                 (is_list(Tgt) andalso
                     ((Tgt =:= "rt_unwind_return") orelse
                         (Tgt =:= "rt_b_error") orelse
+                        (Tgt =:= "rt_b_error_str") orelse
                         (Tgt =:= "rt_b_error_sb") orelse
                         al_truthy(string_eq_at(Tgt, 0, "rt_sb_")) orelse
                         al_truthy(string_eq_at(Tgt, 0, "rt_sandbox_")) orelse

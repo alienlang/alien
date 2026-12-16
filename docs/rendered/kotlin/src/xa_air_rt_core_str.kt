@@ -3792,9 +3792,42 @@ private fun xaAirRtCoreVecIoPart3(): Any? {
     )
 }
 
-// Core vector, formatting and printing routines rt_b_error through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
+// Core vector, formatting and printing routines rt_b_error_str through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
 private fun xaAirRtCoreVecIoPart4(): Any? {
     return listOf(
+        listOf(
+            "routine",
+            "rt_b_error_str",
+            listOf(listOf("msg", "val")),
+            "->",
+            null,
+            listOf("attrs", "noguard", "noreturn"),
+            listOf(
+                "if",
+                listOf("!=", listOf("and", listOf("val->i64", "msg"), 7L), 2L),
+                listOf("set!", "msg", listOf("data", "rt_d_msg_error"))
+            ),
+            listOf(
+                "if",
+                listOf(
+                    "or",
+                    listOf("!=", listOf("tc-load", "sandbox"), 0L),
+                    listOf(
+                        "!=",
+                        listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 63392L)), 0L),
+                        0L
+                    )
+                ),
+                listOf("tailcall", "rt_fatal_str", "msg")
+            ),
+            listOf("call-void", "rt_restore_heap_regs"),
+            listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_err_pfx")),
+            listOf("call-void", "rt_write_cstr", 2L, "msg"),
+            listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_nl")),
+            listOf("call-void", "rt_print_backtrace"),
+            listOf("sys-void", "exit_group", 1L),
+            listOf("ret")
+        ),
         listOf(
             "routine",
             "rt_b_error",

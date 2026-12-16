@@ -4443,6 +4443,7 @@ xa_air_v_check_tailcall_direct(Cname, Callee, Args, RgA, Valtbl, FnRets, FnName,
 xa_air_v_rt_tagged_val_name_p(Cname) ->
     (is_list(Cname) andalso
         (not (Cname =:= "rt_b_error")) andalso
+        (not (Cname =:= "rt_b_error_str")) andalso
         ((Cname =:= "rt_call_clo") orelse
             (Cname =:= "rt_call_clo_vec") orelse
             ((al_len(Cname) >= 5) andalso (al_sub(Cname, 0, 5) =:= "rt_b_")))).
