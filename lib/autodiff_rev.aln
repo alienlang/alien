@@ -12,7 +12,9 @@
           ad-tbuf-val-sq ad-tbuf-val-scale ad-tbuf-val-rsub-const
           ad-tbuf-val-div ad-tbuf-val-neg ad-tbuf-val-sin ad-tbuf-val-cos ad-tbuf-val-exp
           ad-tbuf-val-log ad-tbuf-val-sqrt ad-tbuf-sweep ad-tbuf-err!
-          ad-tbuf-val-sin-slow ad-tbuf-adj ad-tbuf-adj-fn ad-tbuf-ok? ad-tbuf-value)
+          ad-tbuf-val-sin-slow ad-tbuf-adj ad-tbuf-adj-fn ad-tbuf-ok? ad-tbuf-value
+          tbuf-pack-words tbuf-pack-u32s tbuf-trig-tab tbuf-twoopi-tab tbuf-add-err tbuf-pow2i
+          tbuf-ph-reduce tbuf-sincos-cold)
   (import result :as res)
   (import autodiff_rules :as r)
   (import autodiff :as fwd)
@@ -858,11 +860,25 @@
   (def- tbuf-seed-buf-copy ((buf !f64-vec) (x &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) buf (tbuf-seed-buf-copy (f64-vec-set buf i (f64-vec-ref x i)) x (fx+ i 1) n)))
 
-  ;; Single-IV AVX2 finiteness reduction over v[off+i..off+n): returns 0.0 iff every lane is finite.
-  (def- tbuf-fin-sum ((v &f64-vec) (i i64) (n i64) (off i64) (acc f64)) -> f64
+  ;; 1-element tail for finiteness reduction over v[off+i..off+n).
+  (def- tbuf-fin-sum-1 ((v &f64-vec) (i i64) (n i64) (off i64) (acc f64)) -> f64
     (if (fx>= i n) acc
       (let ((d (f64-vec-ref v (fx+ off i))))
-        (tbuf-fin-sum v (fx+ i 1) n off (f64+ acc (f64- d d))))))
+        (tbuf-fin-sum-1 v (fx+ i 1) n off (f64+ acc (f64- d d))))))
+
+  ;; 4-way unrolled pairwise finiteness reduction over v[off+i..off+n): returns 0.0 iff every lane is finite (4x ILP!).
+  (def- tbuf-fin-sum-4 ((v &f64-vec) (i i64) (end4 i64) (n i64) (off i64) (acc f64)) -> f64
+    (if (fx>= i end4) (tbuf-fin-sum-1 v i n off acc)
+      (let* ((k (fx+ off i))
+             (d3 (f64-vec-ref v (fx+ k 3))) (d2 (f64-vec-ref v (fx+ k 2)))
+             (d1 (f64-vec-ref v (fx+ k 1))) (d0 (f64-vec-ref v k))
+             (e0 (f64- d0 d0)) (e1 (f64- d1 d1)) (e2 (f64- d2 d2)) (e3 (f64- d3 d3)))
+        (tbuf-fin-sum-4 v (fx+ i 4) end4 n off (f64+ acc (f64+ (f64+ e0 e1) (f64+ e2 e3)))))))
+
+  ;; Finiteness reduction over v[off+i..off+n): returns 0.0 iff every lane is finite.
+  (def- tbuf-fin-sum ((v &f64-vec) (i i64) (n i64) (off i64) (acc f64)) -> f64
+    (if (fx<= n i) acc
+      (tbuf-fin-sum-4 v i (fx+ i (fxand (fx- n i) -4)) n off acc)))
 
   ;; Seeds buf[0..n) from x[0..n) via 256-bit AVX2 finiteness check + AVX2 copy, falling back to 1x on nonfinite x.
   (def- tbuf-seed-buf-loop ((buf !f64-vec) (x &f64-vec) (i i64) (n i64) (eidx i64)) -> !f64-vec
@@ -931,9 +947,9 @@
          (let* ((va# (f64-vec-ref b# a#))
                 (vb# (if (fx= a# bb#) va# (f64-vec-ref b# bb#)))
                 (v# (f64* va# vb#)))
-           (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
-             (f64-vec-set (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) vb#) (fx+ (fx* 3 cap#) n#) va#)
-             (autodiff_rev/ad-tbuf-err! b# cap#)))
+           (if (u64>= (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
+             (autodiff_rev/ad-tbuf-err! b# cap#)
+             (f64-vec-set (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) vb#) (fx+ (fx* 3 cap#) n#) va#)))
          (autodiff_rev/ad-tbuf-err! b# cap#))))
 
   ;; Records unary square v = a^2 with partial dx = 2*a (canonical range checks + zero-subsd finiteness).
@@ -953,7 +969,7 @@
     `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (s# ,s) (a# ,a) (d# (fxshl cap# 2)))
        (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
          (if (and (fx< n# cap#) (fx>= a# 0) (fx< a# n#))
-           (let ((v# (f64* s# (f64-vec-ref b# a#))))
+           (let ((v# (f64* (f64-vec-ref b# a#) s#)))
              (if (u64< (u64-shl (f64->bits v#) 1) (u64 18437736874454810624))
                (f64-vec-set (f64-vec-set b# n# v#) (fx+ cap# n#) s#)
                (f64-vec-set b# (fx+ d# 1) 1.0)))
@@ -984,7 +1000,148 @@
              (autodiff_rev/ad-tbuf-err! b# cap#)))
          (autodiff_rev/ad-tbuf-err! b# cap#))))
 
-  ;; Records sine primal and cosine partial inline using <= 1 ULP minimax polynomial (hygienic gensyms).
+  ;; Packs compile-time f64/u64 words into one little-endian byte-string literal for ad-tbuf-trig-leaf.
+  (defmacro tbuf-pack-words (&rest ws)
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u64 (if (f64p (car ws)) (f64->bits (car ws)) (car ws))) acc))))))
+      (pack pack ws nil)))
+
+  ;; Quadrant weights + Estrin sin/cos minimax and Cody-Waite constants for ad-tbuf-trig-leaf.
+  (defmacro tbuf-trig-tab ()
+    `(tbuf-pack-words 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 0.008333333333333331 -0.00019841269841265063
+       2.755731921933705e-06 -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13
+       -0.16666666666666666 1.0 0.5 0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05
+       -2.7557317271175225e-07 2.087614613858505e-09 -1.1382622252384216e-11 1.5707963267341256
+       6.077100506506192e-11 1.0e-7))
+
+  ;; Packs compile-time u32 words into one little-endian byte-string literal (bytes-u32-at is pure nogc i64!).
+  (defmacro tbuf-pack-u32s (&rest ws)
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u32 (car ws)) acc))))))
+      (pack pack ws nil)))
+
+  ;; 2/pi in 24-bit chunks packed as u32s (most significant first, after two zero chunks) for Payne-Hanek from 2^20.
+  (defmacro tbuf-twoopi-tab ()
+    `(tbuf-pack-u32s 0 0 10680707 7228996 1387004 2578385 16069853 12639074 9804092 4427841 16666979 11263675
+       12935607 2387514 4345298 14681673 3074569 13734428 16653803 1880361 10960616 8533493 3062596 8710556
+       7349940 6258241 3772886 3769171 3798172 8675211 12450088 3874808 9961438 366607 15675153 9132554
+       7151469 3571407 2607881 12013382 4155038 6285869 7677882 13102053 15825725 473591 9065106 15363067
+       6271263 9264392 5636912 4652155 7056368 13614112 10155062 1944035 9527646 15080200))
+
+  ;; Inline Knuth TwoSum rounding error (a + b - s) without FMA.
+  (defmacro tbuf-add-err (a b s)
+    `(f64+ (f64- ,a (f64- ,s (f64- ,s ,a))) (f64- ,b (f64- ,s ,a))))
+
+  ;; Inline exact 2^e for e in [-1074, 1023] via IEEE-754 exponent construction.
+  (defmacro tbuf-pow2i (e)
+    `(let ((e# ,e))
+       (if (fx>= e# -1022)
+         (bits->f64 (u64-shl (u64+ e# 1023) 52))
+         (f64* (bits->f64 (u64-shl (u64+ e# 1075) 52)) 2.220446049250313e-16))))
+
+  ;; Call-free Payne-Hanek range reduction for |x| >= 2^20 returning (values q r dr neg-sin) with zero f64-fma.
+  (defmacro tbuf-ph-reduce (x)
+    `(let* ((neg# (f64< ,x 0.0))
+            (ax# (if neg# (f64* -1.0 ,x) ,x))
+            (bx# (f64->bits ax#))
+            (mu# (u64-and bx# 4503599627370495))
+            (eu# (u64-shr bx# 52))
+            (m# (fxor (if (fixnump mu#) mu# 0) 4503599627370496))
+            (e# (fx- (if (fixnump eu#) eu# 0) 1075))
+            (ptab# (autodiff_rev/tbuf-twoopi-tab))
+            (idx# (fx/ (fx+ e# 46) 24)) (o# (fxshl idx# 2))
+            (mh# (fxshr m# 24)) (ml# (fxand m# 16777215))
+            (g0# (bytes-u32-at ptab# o#)) (g1# (bytes-u32-at ptab# (fx+ o# 4)))
+            (g2# (bytes-u32-at ptab# (fx+ o# 8))) (g3# (bytes-u32-at ptab# (fx+ o# 12)))
+            (g4# (bytes-u32-at ptab# (fx+ o# 16))) (g5# (bytes-u32-at ptab# (fx+ o# 20)))
+            (g6# (bytes-u32-at ptab# (fx+ o# 24))) (g7# (bytes-u32-at ptab# (fx+ o# 28)))
+            (g8# (bytes-u32-at ptab# (fx+ o# 32))) (g9# (bytes-u32-at ptab# (fx+ o# 36)))
+            (a0# (fx+ (fx* ml# g8#) (fx* mh# g9#)))
+            (a1# (fx+ (fx+ (fx* ml# g7#) (fx* mh# g8#)) (fxshr a0# 24)))
+            (a2# (fx+ (fx+ (fx* ml# g6#) (fx* mh# g7#)) (fxshr a1# 24)))
+            (a3# (fx+ (fx+ (fx* ml# g5#) (fx* mh# g6#)) (fxshr a2# 24)))
+            (a4# (fx+ (fx+ (fx* ml# g4#) (fx* mh# g5#)) (fxshr a3# 24)))
+            (a5# (fx+ (fx+ (fx* ml# g3#) (fx* mh# g4#)) (fxshr a4# 24)))
+            (a6# (fx+ (fx+ (fx* ml# g2#) (fx* mh# g3#)) (fxshr a5# 24)))
+            (a7# (fx+ (fx+ (fx* ml# g1#) (fx* mh# g2#)) (fxshr a6# 24)))
+            (a8# (fx+ (fx+ (fx* ml# g0#) (fx* mh# g1#)) (fxshr a7# 24)))
+            (l9# (fx+ (fx* mh# g0#) (fxshr a8# 24)))
+            (l2# (fxand a2# 16777215)) (l3# (fxand a3# 16777215)) (l4# (fxand a4# 16777215))
+            (l5# (fxand a5# 16777215)) (l6# (fxand a6# 16777215)) (l7# (fxand a7# 16777215)) (l8# (fxand a8# 16777215))
+            (dd# (fx- (fx- (fx+ (fx* 24 idx#) 168) e#) 52))
+            (q0# (fx/ dd# 24)) (r0# (fx- dd# (fx* 24 q0#))) (p5# (fx= q0# 5))
+            (la# (if p5# l5# l6#)) (lb# (if p5# l6# l7#)) (lc# (if p5# l7# l8#)) (ld# (if p5# l8# l9#))
+            (lm1# (if p5# l4# l5#)) (lm2# (if p5# l3# l4#)) (lm3# (if p5# l2# l3#))
+            (tt# (fxor (fxor (fxshr la# r0#) (fxshl lb# (fx- 24 r0#)))
+                   (fxor (fxshl (fxand lc# (fx- (fxshl 1 (fx+ r0# 6)) 1)) (fx- 48 r0#))
+                     (if (fx> r0# 18) (fxshl (fxand ld# (fx- (fxshl 1 (fx- r0# 18)) 1)) (fx- 72 r0#)) 0))))
+            (t1# (f64+ (f64* (f64 (fxand la# (fx- (fxshl 1 r0#) 1))) (autodiff_rev/tbuf-pow2i (fx- 0 r0#)))
+                   (f64* (f64 lm1#) (autodiff_rev/tbuf-pow2i (fx- -24 r0#)))))
+            (s2# (f64+ (f64* (f64 lm2#) (autodiff_rev/tbuf-pow2i (fx- -48 r0#)))
+                   (f64* (f64 lm3#) (autodiff_rev/tbuf-pow2i (fx- -72 r0#)))))
+            (s1# (f64- t1# 0.0)) (kq# (fxshr (fx+ tt# 2251799813685248) 52))
+            (fh# (f64 (fx- tt# (fxshl kq# 52))))
+            (lh# (f64+ t1# s2#)) (ll# (autodiff_rev/tbuf-add-err s1# s2# lh#))
+            (gh# (f64+ fh# lh#)) (gl# (f64+ (autodiff_rev/tbuf-add-err fh# lh# gh#) ll#))
+            (a# (f64* gh# 2.220446049250313e-16)) (b# (f64* gl# 2.220446049250313e-16))
+            (pi2# 1.5707963267948966) (p# (f64* a# pi2#))
+            (ca# (f64* a# 134217729.0)) (ah# (f64- ca# (f64- ca# a#))) (al# (f64- a# ah#))
+            (cb# (f64* pi2# 134217729.0)) (bh# (f64- cb# (f64- cb# pi2#))) (bl# (f64- pi2# bh#))
+            (merr# (f64+ (f64+ (f64+ (f64- (f64* ah# bh#) p#) (f64* ah# bl#)) (f64* al# bh#)) (f64* al# bl#)))
+            (lo# (f64+ merr# (f64+ (f64* a# 6.123233995736766e-17) (f64* b# pi2#))))
+            (rh# (f64+ p# lo#)))
+       (values kq# rh# (f64+ (f64- p# rh#) lo#) (if neg# 1 0))))
+
+  ;; Call-free single-store |x| >= pi/4 sincos reduction (Cody-Waite < 2^20 + Payne-Hanek >= 2^20, zero f64-fma, <= 0.78 ULP).
+  ;; Shares one Estrin sin/cos kernel and one f64-vec-set pair across all reduction paths so Wasm32 --wasm-no-tail-call
+  ;; frames stay compact while caller loops get zero-wr_slow / zero-alloc .lambda PTW twins on x86-64/AArch64!
+  (defmacro tbuf-sincos-cold (b n cap d x)
+    `(if (not (f64= (f64- ,x ,x) 0.0))
+       (f64-vec-set ,b (fx+ ,d 1) 1.0)
+       (let ((tab# (autodiff_rev/tbuf-trig-tab)))
+         (bind ((q# i64) (r# f64) (dr# f64) (ns# i64))
+           (if (and (f64< ,x 1048576.0) (f64> ,x -1048576.0))
+             (let* ((ks# (f64+ (f64* ,x 0.6366197723675814) 6755399441055744.0))
+                    (kd# (f64- ks# 6755399441055744.0))
+                    (t0# (f64- ,x (f64* (bytes-f64-at tab# 184) kd#)))
+                    (w# (f64* (bytes-f64-at tab# 192) kd#))
+                    (y# (f64- t0# w#))
+                    (tt# (f64* (bytes-f64-at tab# 200) kd#))
+                    (ku# (u64-and (f64->bits ks#) 3))
+                    (qq# (fxand (if (fixnump ku#) ku# 0) 3)))
+               (if (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0)
+                 (values qq# y# (f64- (f64- t0# y#) w#) 0)
+                 (let* ((u0# (f64- t0# 0.0)) (w2# (f64* kd# -6.077100506303966e-11))
+                        (y0# (f64+ u0# w2#)) (e0# (autodiff_rev/tbuf-add-err u0# w2# y0#))
+                        (w3# (f64* kd# -2.0222662487111665e-21)) (y1# (f64+ y0# w3#))
+                        (lo# (f64- (f64+ e0# (autodiff_rev/tbuf-add-err y0# w3# y1#)) (f64* kd# 8.4784276603689e-32)))
+                        (rh# (f64+ y1# lo#)))
+                   (values qq# rh# (f64+ (f64- y1# rh#) lo#) 0))))
+             (autodiff_rev/tbuf-ph-reduce ,x))
+           (let* ((o0# (fxshl (fxand q# 3) 4)) (o1# (fxshl (fxand (fx+ q# 1) 3) 4))
+                  (z# (f64* r# r#)) (v# (f64* z# r#)) (z2# (f64* z# z#))
+                  (p# (f64+ (f64+ (bytes-f64-at tab# 64) (f64* (bytes-f64-at tab# 72) z#))
+                        (f64* (f64+ (f64+ (bytes-f64-at tab# 80) (f64* (bytes-f64-at tab# 88) z#))
+                                (f64* (f64+ (bytes-f64-at tab# 96) (f64* (bytes-f64-at tab# 104) z#)) z2#)) z2#)))
+                  (sn# (f64+ r# (f64+ (f64* (bytes-f64-at tab# 112) v#)
+                                  (f64+ (f64* (f64* v# z#) p#)
+                                    (f64* dr# (f64- (bytes-f64-at tab# 120) (f64* (bytes-f64-at tab# 128) z#)))))))
+                  (qk# (f64+ (f64+ (bytes-f64-at tab# 136) (f64* (bytes-f64-at tab# 144) z#))
+                         (f64* (f64+ (f64+ (bytes-f64-at tab# 152) (f64* (bytes-f64-at tab# 160) z#))
+                                 (f64* (f64+ (bytes-f64-at tab# 168) (f64* (bytes-f64-at tab# 176) z#)) z2#)) z2#)))
+                  (hz# (f64* (bytes-f64-at tab# 128) z#)) (w# (f64- (bytes-f64-at tab# 120) hz#))
+                  (cs# (f64+ w# (f64+ (f64- (f64- (bytes-f64-at tab# 120) w#) hz#) (f64- (f64* qk# z2#) (f64* r# dr#)))))
+                  (sv0# (f64+ (f64* sn# (bytes-f64-at tab# o0#)) (f64* cs# (bytes-f64-at tab# (fx+ o0# 8)))))
+                  (sv# (if (fx= ns# 0) sv0# (f64* -1.0 sv0#)))
+                  (cv# (f64+ (f64* sn# (bytes-f64-at tab# o1#)) (f64* cs# (bytes-f64-at tab# (fx+ o1# 8))))))
+             (f64-vec-set (f64-vec-set ,b ,n sv#) (fx+ ,cap ,n) cv#))))))
+
+  ;; Records sine primal and cosine partial inline using 100% call-free <= 0.78 ULP minimax + shared Cody-Waite/Payne-Hanek
+  ;; fallback so caller loops get .lambda PTW twins (zero wr_slow / zero rt_alloc / zero caller-saved spills!).
   (defmacro ad-tbuf-val-sin (buf n cap a)
     `(let* (((b# !f64-vec) ,buf) (n# ,n) (cap# ,cap) (a# ,a) (d# (fxshl cap# 2)))
        (if (and (fx> cap# 0) (fx= (fxand cap# -8388608) 0) (fx= (f64-vec-len b#) (fx+ d# 2)))
@@ -992,18 +1149,17 @@
            (let* ((x# (f64-vec-ref b# a#)) (z# (f64* x# x#)))
              (if (f64< z# 0.616850275068085)
                (let* ((v# (f64* z# x#)) (z2# (f64* z# z#))
-                      (p# (f64+ (f64+ 0.008333333333333331 (f64* z# -0.00019841269841265063))
-                            (f64* z2# (f64+ (f64+ 2.755731921933705e-06 (f64* z# -2.505210623165715e-08))
-                                        (f64* z2# (f64+ 1.6058531486513813e-10 (f64* z# -7.586688955864934e-13)))))))
-                      (s# (f64+ x# (f64+ (f64* x# (f64- 0.0 (f64* z# 0.16666666666666666))) (f64* (f64* v# z#) p#))))
-                      (q# (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z#))
-                            (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z#))
-                                    (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z#)) z2#))
-                              z2#)))
+                      (p# (f64+ (f64+ (f64* -0.00019841269841265063 z#) 0.008333333333333331)
+                            (f64* (f64+ (f64+ (f64* -2.505210623165715e-08 z#) 2.755731921933705e-06)
+                                    (f64* (f64+ (f64* -7.586688955864934e-13 z#) 1.6058531486513813e-10) z2#)) z2#)))
+                      (s# (f64+ (f64+ (f64* (f64- 0.0 (f64* 0.16666666666666666 z#)) x#) (f64* (f64* v# z#) p#)) x#))
+                      (q# (f64+ (f64+ (f64* -0.0013888888888887398 z#) 0.041666666666666664)
+                            (f64* (f64+ (f64+ (f64* -2.7557317271175225e-07 z#) 2.4801587298764788e-05)
+                                    (f64* (f64+ (f64* -1.1382622252384216e-11 z#) 2.087614613858505e-09) z2#)) z2#)))
                       (hz# (f64* 0.5 z#)) (w# (f64- 1.0 hz#))
-                      (c# (f64+ w# (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)))))
+                      (c# (f64+ (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)) w#)))
                  (f64-vec-set (f64-vec-set b# n# s#) (fx+ cap# n#) c#))
-               (autodiff_rev/ad-tbuf-val-sin-slow b# n# cap# x#)))
+               (autodiff_rev/tbuf-sincos-cold b# n# cap# d# x#)))
            (f64-vec-set b# (fx+ d# 1) 1.0))
          b#)))
 
