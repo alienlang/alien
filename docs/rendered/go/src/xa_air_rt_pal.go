@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 50 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11155,6 +11155,26 @@ func xaAirRtPalFfiBufVecs() any {
 			},
 		},
 	})})
+}
+
+// Return OS/PAL syscall-bridge, threading, and --lib lifecycle routines (eagerly expanded, excluding foreign-memory
+// FFI/mut-bytes helpers whose AIR references core/w1d data and routines).
+func xaAirRtPalSysRoutines() any {
+	return xaAirRtPalConcat(
+		[]any{
+			xaAirRtW1nExpandList(xaAirRtPalVdsoResolver(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtW1nExpandList(xaAirRtPalVdsoClock(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtPalCoreRoutines(),
+			xaAirRtPalFsRoutines(),
+			xaAirRtPalSyncNetRoutines(),
+			xaAirRtPalCompatRoutines(),
+			xaAirRtPalDarwinReuseRoutines(),
+			xaAirRtW1nExpandList(xaAirRtPalLibTrimRoutines(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtW1nExpandList(xaAirRtPalLibExitTrimRoutines(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtW1nExpandList(xaAirRtPalLibFastRoutines(), nil, xaAirRtW1nStmpl(), nil),
+			xaAirRtPalLibRoutines(),
+		},
+	)
 }
 
 // Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines (eagerly expanded).

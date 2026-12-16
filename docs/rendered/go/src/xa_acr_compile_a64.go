@@ -1565,11 +1565,11 @@ func xaAcrA64StExpectCfgErrJt(label any, fnName any, ir any, jm any, needle any)
 	}
 }
 
-// Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+// Lower optional ACR routines for target td and verify AIR together with PAL syscall-bridge routines when td uses PAL bridges.
 // local
 func xaAcrA64LowerAndVerifyOpt(man any, optData any, optRforms any, mergedSigs any, td any) any {
 	optFns0 := xaAirRtLowerRoutines(optRforms, td, mergedSigs)
-	palFns := func() any { if alTruthy(xaAirRtTargetPalSysP(td)) { return xaAirRtLowerRoutines(xaAirRtPalRoutines(), td, mergedSigs) }; return nil }()
+	palFns := func() any { if alTruthy(xaAirRtTargetPalSysP(td)) { return xaAirRtLowerRoutines(xaAirRtPalSysRoutines(), td, mergedSigs) }; return nil }()
 	allFns := xaAirLFixEffectsOpts(xaAppendFast(optFns0, palFns), true)
 	optFns := xaXaoTakeN(allFns, xaListLen(optFns0), nil)
 	_asmOk := xaAcrA64CheckAsmCalls(optFns, xaAcrManAsmRoots(man))
