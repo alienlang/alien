@@ -53,56 +53,65 @@ private func xaAirRtW2pLockG1() -> Any? {
             [["lp", "ptr", ["i64->ptr", ["+", ["tc-load", "base"], 432]]]],
             ["store", "i64", "lp", 0, ["and", ["load", "i64", "lp", 0], ["xor", -1, "bit"]]]
         ]
-    ], [
-        "routine",
-        "rt_perm_alloc_try",
-        [["nbytes", "i64"]],
-        "i64",
-        ["if", ["u>", "nbytes", 536870912], ["ret", 0]],
+    ], ["routine", "rt_perm_alloc_try", [["nbytes", "i64"]], "i64", ["if", ["u>", "nbytes", 536870912], ["ret", 0]], [
+        "$x8",
         [
-            "$x8",
+            "sz",
+            ["if", ["<=", "nbytes", 0], 8, ["and", ["+", "nbytes", 7], -8]],
+            "tc",
+            ["tc-load", "base"],
+            "sb",
+            ["load", "i64", ["i64->ptr", ["+", "tc", 320]], 0]
+        ],
+        [
+            "if",
+            ["and", ["!=", "sb", 2], ["u<=", "sz", 4096]],
             [
-                "sz",
-                ["if", ["<=", "nbytes", 0], 8, ["and", ["+", "nbytes", 7], -8]],
-                "tc",
-                ["tc-load", "base"],
-                "sb",
-                ["load", "i64", ["i64->ptr", ["+", "tc", 320]], 0]
-            ],
-            [
-                "if",
-                ["and", ["!=", "sb", 2], ["u<=", "sz", 4096]],
+                "$x9",
+                ["tp", ["$x6", ["+", "tc", 69936], 0], "te", ["$x6", ["+", "tc", 69944], 0]],
                 [
-                    "$x9",
-                    ["tp", ["$x6", ["+", "tc", 69936], 0], "te", ["$x6", ["+", "tc", 69944], 0]],
+                    "$x11",
+                    ["and", ["u<=", "tp", "te"], ["u<=", "sz", ["-", "te", "tp"]]],
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 69936]], 0, ["+", "tp", "sz"]],
+                    ["ret", "tp"]
+                ],
+                [
+                    "let*",
                     [
-                        "$x11",
-                        ["and", ["u<=", "tp", "te"], ["u<=", "sz", ["-", "te", "tp"]]],
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 69936]], 0, ["+", "tp", "sz"]],
-                        ["ret", "tp"]
+                        ["laddr", "i64", ["sym-addr", "rt_perm_lock"]],
+                        ["lp", "ptr", ["i64->ptr", "laddr"]],
+                        ["tlp", "ptr", ["i64->ptr", ["+", "tc", 432]]]
                     ],
+                    ["if", ["!=", ["xchg", "i64", "lp", 0, 1], 0], ["call-void", "rt_spin_lock", "laddr"]],
+                    ["store", "i64", "tlp", 0, ["or", ["load", "i64", "tlp", 0], 1]],
                     [
                         "let*",
                         [
-                            ["laddr", "i64", ["sym-addr", "rt_perm_lock"]],
-                            ["lp", "ptr", ["i64->ptr", "laddr"]],
-                            ["tlp", "ptr", ["i64->ptr", ["+", "tc", 432]]]
+                            ["pp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_ptr"]]],
+                            ["pe_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_end"]]],
+                            ["$x2", "p", ["load", "i64", "pp_addr", 0], "pend", ["load", "i64", "pe_addr", 0]]
                         ],
-                        ["if", ["!=", ["xchg", "i64", "lp", 0, 1], 0], ["call-void", "rt_spin_lock", "laddr"]],
-                        ["store", "i64", "tlp", 0, ["or", ["load", "i64", "tlp", 0], 1]],
                         [
-                            "let*",
+                            "if",
+                            ["u>", ["+", "p", 32768], "pend"],
                             [
-                                ["pp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_ptr"]]],
-                                ["pe_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_end"]]],
-                                ["$x2", "p", ["load", "i64", "pp_addr", 0], "pend", ["load", "i64", "pe_addr", 0]]
-                            ],
-                            [
-                                "if",
-                                ["u>", ["+", "p", 32768], "pend"],
+                                "let",
+                                [["slab_sz", "i64", 8388608]],
+                                [
+                                    "impl",
+                                    ["static", ["progn"]],
+                                    [
+                                        "portable",
+                                        [
+                                            "if",
+                                            ["==", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]], 0], 0],
+                                            ["set!", "slab_sz", 65536]
+                                        ]
+                                    ]
+                                ],
                                 [
                                     "$x9",
-                                    ["m", ["sys", "mmap", 0, 8388608, 3, 34, -1, 0]],
+                                    ["m", ["sys", "mmap", 0, "slab_sz", 3, 34, -1, 0]],
                                     [
                                         "$x11",
                                         ["or", ["<=", "m", 0], ["u>", "m", -4096]],
@@ -114,7 +123,7 @@ private func xaAirRtW2pLockG1() -> Any? {
                                         "impl",
                                         [
                                             "static",
-                                            ["$x10", "p", "m", "pend", ["+", "m", 8388608]],
+                                            ["$x10", "p", "m", "pend", ["+", "m", "slab_sz"]],
                                             ["store", "i64", "pe_addr", 0, "pend"]
                                         ],
                                         [
@@ -122,130 +131,130 @@ private func xaAirRtW2pLockG1() -> Any? {
                                             [
                                                 "let",
                                                 [["hp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]]]],
-                                                ["$x3", ["i64->ptr", "m"], 0, ["load", "i64", "hp_addr", 0], 8, 8388608],
+                                                ["$x3", ["i64->ptr", "m"], 0, ["load", "i64", "hp_addr", 0], 8, "slab_sz"],
                                                 ["store", "i64", "hp_addr", 0, "m"]
                                             ],
-                                            ["$x10", "p", ["+", "m", 16], "pend", ["+", "m", 8388608]],
+                                            ["$x10", "p", ["+", "m", 16], "pend", ["+", "m", "slab_sz"]],
                                             ["store", "i64", "pe_addr", 0, "pend"]
                                         ]
                                     ]
                                 ]
-                            ],
-                            ["store", "i64", "pp_addr", 0, ["+", "p", 32768]],
-                            ["store", "i64", "tlp", 0, ["and", ["load", "i64", "tlp", 0], -2]],
-                            ["store-rel", "i64", "lp", 0, 0],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 69936]], 0, ["+", "p", "sz"]],
-                            ["store", "i64", ["i64->ptr", ["+", "tc", 69944]], 0, ["+", "p", 32768]],
-                            ["ret", "p"]
-                        ]
+                            ]
+                        ],
+                        ["store", "i64", "pp_addr", 0, ["+", "p", 32768]],
+                        ["store", "i64", "tlp", 0, ["and", ["load", "i64", "tlp", 0], -2]],
+                        ["store-rel", "i64", "lp", 0, 0],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 69936]], 0, ["+", "p", "sz"]],
+                        ["store", "i64", ["i64->ptr", ["+", "tc", 69944]], 0, ["+", "p", 32768]],
+                        ["ret", "p"]
                     ]
                 ]
-            ],
+            ]
+        ],
+        [
+            "if",
+            ["==", "sb", 2],
             [
-                "if",
-                ["==", "sb", 2],
+                "$x8",
+                [
+                    "cur_hp",
+                    ["hp-get"],
+                    "sbhp",
+                    ["load", "i64", ["i64->ptr", ["+", "tc", 408]], 0],
+                    "used",
+                    ["if", ["u>", "cur_hp", "sbhp"], ["-", "cur_hp", "sbhp"], 0],
+                    "mlft",
+                    ["load", "i64", ["i64->ptr", ["+", "tc", 336]], 0]
+                ],
+                [
+                    "if",
+                    ["or", ["u>", "used", "mlft"], ["u>", "sz", ["-", "mlft", "used"]]],
+                    ["progn", ["call-void", "rt_sandbox_mem_err"], ["ret", 0]]
+                ],
                 [
                     "$x8",
                     [
-                        "cur_hp",
-                        ["hp-get"],
-                        "sbhp",
-                        ["load", "i64", ["i64->ptr", ["+", "tc", 408]], 0],
-                        "used",
-                        ["if", ["u>", "cur_hp", "sbhp"], ["-", "cur_hp", "sbhp"], 0],
-                        "mlft",
-                        ["load", "i64", ["i64->ptr", ["+", "tc", 336]], 0]
+                        "nrem",
+                        ["-", ["-", "mlft", "used"], "sz"],
+                        "orig_hl",
+                        ["load", "i64", ["i64->ptr", ["+", "tc", 368]], 0],
+                        "avail",
+                        ["if", ["u>=", "orig_hl", "cur_hp"], ["-", "orig_hl", "cur_hp"], 0]
                     ],
-                    [
-                        "if",
-                        ["or", ["u>", "used", "mlft"], ["u>", "sz", ["-", "mlft", "used"]]],
-                        ["progn", ["call-void", "rt_sandbox_mem_err"], ["ret", 0]]
-                    ],
-                    [
-                        "$x8",
-                        [
-                            "nrem",
-                            ["-", ["-", "mlft", "used"], "sz"],
-                            "orig_hl",
-                            ["load", "i64", ["i64->ptr", ["+", "tc", 368]], 0],
-                            "avail",
-                            ["if", ["u>=", "orig_hl", "cur_hp"], ["-", "orig_hl", "cur_hp"], 0]
-                        ],
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, "nrem"],
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "cur_hp"],
-                        ["store", "i64", ["i64->ptr", ["+", "tc", 416]], 0, "cur_hp"],
-                        ["hl-set", ["if", ["u<", "nrem", "avail"], ["+", "cur_hp", "nrem"], "orig_hl"]]
-                    ]
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 336]], 0, "nrem"],
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 408]], 0, "cur_hp"],
+                    ["store", "i64", ["i64->ptr", ["+", "tc", 416]], 0, "cur_hp"],
+                    ["hl-set", ["if", ["u<", "nrem", "avail"], ["+", "cur_hp", "nrem"], "orig_hl"]]
                 ]
+            ]
+        ],
+        [
+            "let*",
+            [
+                ["laddr", "i64", ["sym-addr", "rt_perm_lock"]],
+                ["lp", "ptr", ["i64->ptr", "laddr"]],
+                ["tlp", "ptr", ["i64->ptr", ["+", "tc", 432]]]
             ],
+            ["if", ["!=", ["xchg", "i64", "lp", 0, 1], 0], ["call-void", "rt_spin_lock", "laddr"]],
+            ["store", "i64", "tlp", 0, ["or", ["load", "i64", "tlp", 0], 1]],
             [
                 "let*",
                 [
-                    ["laddr", "i64", ["sym-addr", "rt_perm_lock"]],
-                    ["lp", "ptr", ["i64->ptr", "laddr"]],
-                    ["tlp", "ptr", ["i64->ptr", ["+", "tc", 432]]]
+                    ["pp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_ptr"]]],
+                    ["pe_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_end"]]],
+                    ["$x2", "p", ["load", "i64", "pp_addr", 0], "pend", ["load", "i64", "pe_addr", 0]]
                 ],
-                ["if", ["!=", ["xchg", "i64", "lp", 0, 1], 0], ["call-void", "rt_spin_lock", "laddr"]],
-                ["store", "i64", "tlp", 0, ["or", ["load", "i64", "tlp", 0], 1]],
                 [
-                    "let*",
+                    "if",
+                    ["u>", ["+", "p", "sz"], "pend"],
                     [
-                        ["pp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_ptr"]]],
-                        ["pe_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_end"]]],
-                        ["$x2", "p", ["load", "i64", "pp_addr", 0], "pend", ["load", "i64", "pe_addr", 0]]
-                    ],
-                    [
-                        "if",
-                        ["u>", ["+", "p", "sz"], "pend"],
+                        "$x8",
                         [
-                            "$x8",
+                            "need",
+                            ["+", "sz", 16],
+                            "chunk",
+                            ["if", ["u<", "need", 8388608], 8388608, ["and", ["+", "need", 4095], -4096]],
+                            "m",
+                            ["sys", "mmap", 0, "chunk", 3, 34, -1, 0]
+                        ],
+                        [
+                            "$x11",
+                            ["or", ["<=", "m", 0], ["u>", "m", -4096]],
+                            ["store", "i64", "tlp", 0, ["and", ["load", "i64", "tlp", 0], -2]],
+                            ["store-rel", "i64", "lp", 0, 0],
+                            ["ret", 0]
+                        ],
+                        [
+                            "impl",
                             [
-                                "need",
-                                ["+", "sz", 16],
-                                "chunk",
-                                ["if", ["u<", "need", 8388608], 8388608, ["and", ["+", "need", 4095], -4096]],
-                                "m",
-                                ["sys", "mmap", 0, "chunk", 3, 34, -1, 0]
+                                "static",
+                                ["set!", "p", "m"],
+                                ["set!", "pend", ["+", "m", "chunk"]],
+                                ["store", "i64", "pe_addr", 0, "pend"]
                             ],
                             [
-                                "$x11",
-                                ["or", ["<=", "m", 0], ["u>", "m", -4096]],
-                                ["store", "i64", "tlp", 0, ["and", ["load", "i64", "tlp", 0], -2]],
-                                ["store-rel", "i64", "lp", 0, 0],
-                                ["ret", 0]
-                            ],
-                            [
-                                "impl",
+                                "portable",
                                 [
-                                    "static",
-                                    ["set!", "p", "m"],
-                                    ["set!", "pend", ["+", "m", "chunk"]],
-                                    ["store", "i64", "pe_addr", 0, "pend"]
+                                    "let",
+                                    [["hp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]]]],
+                                    ["store", "i64", ["i64->ptr", "m"], 0, ["load", "i64", "hp_addr", 0]],
+                                    ["store", "i64", ["i64->ptr", "m"], 8, "chunk"],
+                                    ["store", "i64", "hp_addr", 0, "m"]
                                 ],
-                                [
-                                    "portable",
-                                    [
-                                        "let",
-                                        [["hp_addr", "ptr", ["i64->ptr", ["sym-addr", "rt_perm_chunk_head"]]]],
-                                        ["store", "i64", ["i64->ptr", "m"], 0, ["load", "i64", "hp_addr", 0]],
-                                        ["store", "i64", ["i64->ptr", "m"], 8, "chunk"],
-                                        ["store", "i64", "hp_addr", 0, "m"]
-                                    ],
-                                    ["set!", "p", ["+", "m", 16]],
-                                    ["set!", "pend", ["+", "m", "chunk"]],
-                                    ["store", "i64", "pe_addr", 0, "pend"]
-                                ]
+                                ["set!", "p", ["+", "m", 16]],
+                                ["set!", "pend", ["+", "m", "chunk"]],
+                                ["store", "i64", "pe_addr", 0, "pend"]
                             ]
                         ]
-                    ],
-                    ["store", "i64", "pp_addr", 0, ["+", "p", "sz"]],
-                    ["store", "i64", "tlp", 0, ["and", ["load", "i64", "tlp", 0], -2]],
-                    ["store-rel", "i64", "lp", 0, 0],
-                    ["ret", "p"]
-                ]
+                    ]
+                ],
+                ["store", "i64", "pp_addr", 0, ["+", "p", "sz"]],
+                ["store", "i64", "tlp", 0, ["and", ["load", "i64", "tlp", 0], -2]],
+                ["store-rel", "i64", "lp", 0, 0],
+                ["ret", "p"]
             ]
         ]
-    ], [
+    ]], [
         "routine",
         "rt_perm_alloc",
         [["nbytes", "i64"]],

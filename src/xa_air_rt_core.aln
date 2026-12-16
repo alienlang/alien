@@ -498,8 +498,10 @@
       ($x8
         (sz (if (== nbytes 0) 8 (and (+ nbytes 7) -8)) p (hp-get) np (+ p sz))
         ($x11 (not (and (u>= np p) (u<= np (hl-get))))
-          (call-void "rt_gc_entry")
-          ($x10 p (hp-get) np (+ p sz))
+          (if (!= (tc-load nursery-start) 0)
+            (progn
+              (call-void "rt_gc_entry")
+              ($x10 p (hp-get) np (+ p sz))))
           ($x11 (not (and (u>= np p) (u<= np (hl-get))))
             (call-void "rt_gc_grow_for" sz)
             ($x10 p (hp-get) np (+ p sz))
@@ -685,6 +687,7 @@
               (tc-store nursery-start m)
               (tc-store nursery-end (+ m new_sz))
               (tc-store nursery-size new_sz)
+              (if (== (tc-load semi-size) 0) (tc-store semi-size new_sz))
               (hp-set m)
               (hl-set (+ m new_sz)))
             (progn
