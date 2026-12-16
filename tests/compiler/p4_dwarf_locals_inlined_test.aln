@@ -3,7 +3,7 @@
 ;;; End-to-end verification of DWARF 4 local variables (`DW_TAG_variable` + `.debug_loc`) and
 ;;; nested inlined subroutines (`DW_TAG_inlined_subroutine` + abstract `DW_TAG_subprogram`)
 ;;; across x86-64 ELF, AArch64 ELF, and Apple Silicon Mach-O 64, including live gdb/lldb and
-;;; 0-byte `.text`/`.data` drift checks.
+;;; 0-byte `.text`/`.rodata`/`.data` drift checks.
 
 (import sh)
 
@@ -109,14 +109,40 @@
           (sub b off (fx+ off sz)))
         (elf-sec-loop b shoff (fx+ i 1) n stroff want)))))
 
-;; Extract `__TEXT,__text` and `__DATA,__data` bytes from an Alien Mach-O 64 `MH_OBJECT` byte string.
-(def- macho-text-data ((b str)) -> any
-  (let* ((text-sz (rd-le b 144 8))
-         (text-off (rd-le b 152 4))
-         (data-sz (rd-le b 224 8))
-         (data-off (rd-le b 232 4)))
-    (cons (sub b text-off (fx+ text-off text-sz))
-          (sub b data-off (fx+ data-off data-sz)))))
+;; Decode a 16-byte NUL-padded Mach-O section or segment name field at `off` in `b`.
+(def- macho-name16 ((b str) (off i64)) -> str
+  (let ((e (string-find b (bytes-byte 0) off)))
+    (sub b off (if (and (fx>= e off) (fx< e (fx+ off 16))) e (fx+ off 16)))))
+
+;; Scan `rem` 80-byte Mach-O `section_64` headers at `off` for `(seg, sect)` and return its bytes or nil.
+(def- macho-sec-loop ((b str) (off i64) (rem i64) (seg str) (sect str)) -> (? str)
+  (cond
+    ((fx<= rem 0) nil)
+    ((and (equal (macho-name16 b off) sect) (equal (macho-name16 b (fx+ off 16)) seg))
+     (let ((sz (rd-le b (fx+ off 40) 8))
+           (so (rd-le b (fx+ off 48) 4)))
+       (if (and (fx>= sz 0) (fx>= so 0) (fx<= (fx+ so sz) (len b)))
+         (sub b so (fx+ so sz))
+         nil)))
+    (t (macho-sec-loop b (fx+ off 80) (fx- rem 1) seg sect))))
+
+;; Extract named `(seg, sect)` bytes from an Alien Mach-O 64 `MH_OBJECT` byte string, or nil if absent/malformed.
+(def- macho-sec-bytes ((b str) (seg str) (sect str)) -> (? str)
+  (if (or (fx< (len b) 104) (not (fx= (rd-le b 0 4) 4277009103)) (not (fx= (rd-le b 32 4) 25)))
+    nil
+    (let ((nsects (rd-le b 96 4)))
+      (if (or (fx<= nsects 0) (fx> (fx+ 104 (fx* nsects 80)) (len b)))
+        nil
+        (macho-sec-loop b 104 nsects seg sect)))))
+
+;; Extract `#(__text __const __data)` bytes by section name from an Alien Mach-O 64 `MH_OBJECT`, or nil on missing sections.
+(def- macho-text-data ((b str)) -> (? (vec str))
+  (let ((tx (macho-sec-bytes b "__TEXT" "__text"))
+        (co (macho-sec-bytes b "__TEXT" "__const"))
+        (da (macho-sec-bytes b "__DATA" "__data")))
+    (if (or (null tx) (null da))
+      nil
+      (vec tx (if (null co) "" co) da))))
 
 ;; Sample program exercising named `let*` locals across a call and nested inlining (`compute -> mid-calc -> leaf-add`).
 (def- sample-program () -> str
@@ -249,7 +275,7 @@
            out))))
 
 ;; Test x86-64 static ELF and relocatable ELF64 `.o`.
-(def- test-x64 ((cli str) (src str) (work str) (dd any) (gdb any) (lldb any)) -> i64 (!io !fs !exec !try)
+(def- test-x64 ((cli str) (src str) (work str) (dd (? str)) (gdb (? str)) (lldb (? str))) -> i64 (!io !fs !exec !try)
   (let* ((bp (sh/path-join work "x64_plain"))
          (bd (sh/path-join work "x64_dbg"))
          (op (sh/path-join work "x64_plain.o"))
@@ -268,16 +294,18 @@
          (f3 (check-live-lldb lldb bd src))
          (opb (if (fx= (car r3) 0) (read-file op) ""))
          (odb (if (fx= (car r4) 0) (read-file od) ""))
-         (f4 (chk "x86-64 ELF .o -O2 -g keeps 0-byte .text and .data drift"
+         (f4 (chk "x86-64 ELF .o -O2 -g keeps 0-byte .text, .rodata, and .data drift"
                   (and (fx= (car r3) 0) (fx= (car r4) 0)
+                       (fx> (len (elf-sec-bytes opb ".rodata")) 0)
                        (equal (elf-sec-bytes opb ".text") (elf-sec-bytes odb ".text"))
+                       (equal (elf-sec-bytes opb ".rodata") (elf-sec-bytes odb ".rodata"))
                        (equal (elf-sec-bytes opb ".data") (elf-sec-bytes odb ".data")))
                   (cat (cdr r3) (cdr r4))))
          (f5 (check-dwarfdump dd "x86-64 ELF .o" od needles)))
     (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) (fx+ f4 f5)))))
 
 ;; Test AArch64 static ELF and relocatable ELF64 `.o`.
-(def- test-a64 ((cli str) (src str) (work str) (dd any)) -> i64 (!io !fs !exec !try)
+(def- test-a64 ((cli str) (src str) (work str) (dd (? str))) -> i64 (!io !fs !exec !try)
   (let* ((bp (sh/path-join work "a64_plain"))
          (bd (sh/path-join work "a64_dbg"))
          (op (sh/path-join work "a64_plain.o"))
@@ -294,29 +322,33 @@
          (f1 (check-dwarfdump dd "AArch64 static ELF" bd needles))
          (opb (if (fx= (car r3) 0) (read-file op) ""))
          (odb (if (fx= (car r4) 0) (read-file od) ""))
-         (f2 (chk "AArch64 ELF .o -O2 -g keeps 0-byte .text and .data drift"
+         (f2 (chk "AArch64 ELF .o -O2 -g keeps 0-byte .text, .rodata, and .data drift"
                   (and (fx= (car r3) 0) (fx= (car r4) 0)
+                       (fx> (len (elf-sec-bytes opb ".rodata")) 0)
                        (equal (elf-sec-bytes opb ".text") (elf-sec-bytes odb ".text"))
+                       (equal (elf-sec-bytes opb ".rodata") (elf-sec-bytes odb ".rodata"))
                        (equal (elf-sec-bytes opb ".data") (elf-sec-bytes odb ".data")))
                   (cat (cdr r3) (cdr r4))))
          (f3 (check-dwarfdump dd "AArch64 ELF .o" od needles)))
     (fx+ (fx+ f0 f1) (fx+ f2 f3))))
 
 ;; Test Apple Silicon Mach-O 64 `.o` including real-objAddr `dsymutil -y` shift verification.
-(def- test-macho ((cli str) (src str) (work str) (dd any) (dsym any) (nm any)) -> i64 (!io !fs !exec !try)
+(def- test-macho ((cli str) (src str) (work str) (dd (? str)) (dsym (? str)) (nm (? str))) -> i64 (!io !fs !exec !try)
   (let* ((op (sh/path-join work "mac_plain.o"))
          (od (sh/path-join work "mac_dbg.o"))
          (yml (sh/path-join work "mac.yml"))
          (dsym-out (sh/path-join work "mac.dSYM"))
          (r1 (run-cmd (list cli "--target" "aarch64-apple-darwin" "--file" src "--out-obj" op "-O2")))
          (r2 (run-cmd (list cli "--target" "aarch64-apple-darwin" "--file" src "--out-obj" od "-O2" "-g")))
-         (ptd (if (fx= (car r1) 0) (macho-text-data (read-file op)) (cons "" "")))
-         (dtd (if (fx= (car r2) 0) (macho-text-data (read-file od)) (cons "x" "y")))
+         (ptd (if (fx= (car r1) 0) (macho-text-data (read-file op)) nil))
+         (dtd (if (fx= (car r2) 0) (macho-text-data (read-file od)) nil))
          (needles (list "DW_TAG_variable" "\"sum\""
                         "DW_TAG_inlined_subroutine" "\"mid-calc\"" "\"leaf-add\"" "DW_INL_inlined"))
-         (f0 (chk "Apple Mach-O 64 .o -O2 -g keeps 0-byte __text and __data drift"
+         (f0 (chk "Apple Mach-O 64 .o -O2 -g keeps 0-byte __text, __const, and __data drift"
                   (and (fx= (car r1) 0) (fx= (car r2) 0)
-                       (equal (car ptd) (car dtd)) (equal (cdr ptd) (cdr dtd)))
+                       (not (null ptd)) (not (null dtd))
+                       (fx> (len (at ptd 0)) 0) (fx> (len (at ptd 1)) 0) (fx> (len (at ptd 2)) 0)
+                       (equal (at ptd 0) (at dtd 0)) (equal (at ptd 1) (at dtd 1)) (equal (at ptd 2) (at dtd 2)))
                   (cat (cdr r1) (cdr r2))))
          (f1 (check-dwarfdump dd "Apple Mach-O 64 .o" od needles))
          (f2 (if (or (null dsym) (null nm))
@@ -353,7 +385,7 @@
     (fx+ f0 (fx+ f1 f2))))
 
 ;; Test real lib-importing programs (`cidr_test.aln`, `newtypes_demo.aln`) at `-O2 -g` across x64, a64, .o, Mach-O.
-(def- test-real-o2 ((cli str) (root str) (work str) (dd any)) -> i64 (!io !fs !exec !try)
+(def- test-real-o2 ((cli str) (root str) (work str) (dd (? str))) -> i64 (!io !fs !exec !try)
   (let* ((lib (sh/path-join root "lib"))
          (f-cidr (sh/path-join root "tests/cidr_test.aln"))
          (f-nt (sh/path-join root "examples/newtypes_demo.aln"))
@@ -377,15 +409,22 @@
                   (and (fx= (car r0) 0) (fx= (car r1) 0) (elf-loaded-eq-p c0 c1)) (cat (cdr r0) (cdr r1))))
          (e1 (chk "cidr_test aarch64 -O2 -g 0-byte loaded drift"
                   (and (fx= (car ra0) 0) (fx= (car ra1) 0) (elf-loaded-eq-p ca0 ca1)) (cat (cdr ra0) (cdr ra1))))
-         (e2 (chk "newtypes_demo x86-64 .o -O2 -g 0-byte .text/.data drift"
+         (n0b (if (fx= (car ro0) 0) (read-file n0) ""))
+         (n1b (if (fx= (car ro1) 0) (read-file n1) ""))
+         (e2 (chk "newtypes_demo x86-64 .o -O2 -g 0-byte .text/.rodata/.data drift"
                   (and (fx= (car ro0) 0) (fx= (car ro1) 0)
-                       (equal (elf-sec-bytes (read-file n0) ".text") (elf-sec-bytes (read-file n1) ".text"))
-                       (equal (elf-sec-bytes (read-file n0) ".data") (elf-sec-bytes (read-file n1) ".data")))
+                       (fx> (len (elf-sec-bytes n0b ".rodata")) 0)
+                       (equal (elf-sec-bytes n0b ".text") (elf-sec-bytes n1b ".text"))
+                       (equal (elf-sec-bytes n0b ".rodata") (elf-sec-bytes n1b ".rodata"))
+                       (equal (elf-sec-bytes n0b ".data") (elf-sec-bytes n1b ".data")))
                   (cat (cdr ro0) (cdr ro1))))
-         (ptd (if (fx= (car rm0) 0) (macho-text-data (read-file nm0)) (cons "" "")))
-         (dtd (if (fx= (car rm1) 0) (macho-text-data (read-file nm1)) (cons "x" "y")))
-         (e3 (chk "newtypes_demo Mach-O 64 .o -O2 -g 0-byte __text/__data drift"
-                  (and (fx= (car rm0) 0) (fx= (car rm1) 0) (equal (car ptd) (car dtd)) (equal (cdr ptd) (cdr dtd)))
+         (ptd (if (fx= (car rm0) 0) (macho-text-data (read-file nm0)) nil))
+         (dtd (if (fx= (car rm1) 0) (macho-text-data (read-file nm1)) nil))
+         (e3 (chk "newtypes_demo Mach-O 64 .o -O2 -g 0-byte __text/__const/__data drift"
+                  (and (fx= (car rm0) 0) (fx= (car rm1) 0)
+                       (not (null ptd)) (not (null dtd))
+                       (fx> (len (at ptd 0)) 0) (fx> (len (at ptd 1)) 0) (fx> (len (at ptd 2)) 0)
+                       (equal (at ptd 0) (at dtd 0)) (equal (at ptd 1) (at dtd 1)) (equal (at ptd 2) (at dtd 2)))
                   (cat (cdr rm0) (cdr rm1))))
          (e4 (if (null dd)
                0
