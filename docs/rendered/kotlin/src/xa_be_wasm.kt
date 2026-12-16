@@ -2478,49 +2478,40 @@ fun xaBeWasmStubSpecs(): Any? {
 }
 
 // Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
+// Uses `lt` and `(+ lt 1)` as i32 scratch locals so `len-addr` is loaded once instead of four times.
 fun xaBeWasmBufAppend(buf: Any?, cap: Any?, lenAddr: Any?, lsrc: Any?, ln: Any?, lt: Any?, nulTermP: Any?, acc: Any?): Any? {
+    val ll = lt + 1L
     val base = xaBeWasmAsm(
         acc,
         i32(cap),
         i32(lenAddr),
         mem(40L, 2L, 0L),
+        ltee(ll),
         op(107L),
         lget(ln),
         op(167L),
         ltee(lt),
         i32(cap),
-        i32(lenAddr),
-        mem(40L, 2L, 0L),
+        lget(ll),
         op(107L),
         lget(lt),
         op(73L),
         select(),
         lset(lt),
         i32(buf),
-        i32(lenAddr),
-        mem(40L, 2L, 0L),
+        lget(ll),
         op(106L),
         lget(lsrc),
         op(167L),
         lget(lt),
         mcopy(),
         i32(lenAddr),
-        i32(lenAddr),
-        mem(40L, 2L, 0L),
+        lget(ll),
         lget(lt),
         op(106L)
     )
     if (nulTermP != null) {
-        return xaBeWasmAsm(
-            base,
-            ltee(lt),
-            mem(54L, 2L, 0L),
-            i32(buf),
-            lget(lt),
-            op(106L),
-            i32(0L),
-            mem(58L, 0L, 0L)
-        )
+        return xaBeWasmAsm(base, ltee(lt), mem(54L, 2L, 0L), lget(lt), i32(0L), mem(58L, 0L, buf))
     } else {
         return xaObjWasmMem(54L, 2L, 0L, base)
     }
@@ -2619,7 +2610,7 @@ fun xaBeWasmCallVectorBody(mc: Any?): Any? {
 // Emit a WASI preview1 fd_write/fd_read call using one ciovec at scratch+16 and nwritten/nread at scratch+32.
 fun xaBeWasmWasiFdIo(scr: Any?, wasiFn: Any?, mc: Any?, pre: Any?): Any? {
     return listOf(
-        listOf(127L),
+        listOf(127L, 127L),
         xaBeWasmAsm(
             pre,
             i32(scr + 16L),
@@ -2767,7 +2758,7 @@ fun xaBeWasmStubBody(nm: Any?, mc: Any?): Any? {
                     xaBeWasmWasiFdIo(scr, "wasi_fd_write", mc, pre)
                 } else {
                     listOf(
-                        listOf(127L),
+                        listOf(127L, 127L),
                         xaBeWasmAsm(
                             pre,
                             lget(0L),
