@@ -317,7 +317,47 @@
     (chk "h1-http10-no-ka" (match (parse-head "GET / HTTP/1.0\r\n\r\n")
                              ((res/Ok h) (not (srv/h1head-keep-alive h)))
                              ((res/Err _) nil)))
-    5))
+    (chk "h1-conn-substring-no-close"
+      (match (parse-head (cat pre "Connection: x-disclose, x-auto-close\r\n\r\n"))
+        ((res/Ok h) (srv/h1head-keep-alive h))
+        ((res/Err _) nil)))
+    (chk "h1-conn-multi-close-token"
+      (match (parse-head (cat pre "Connection: upgrade, CLOSE\r\n\r\n"))
+        ((res/Ok h) (not (srv/h1head-keep-alive h)))
+        ((res/Err _) nil)))
+    (chk "h1-http10-multi-ka-token"
+      (match (parse-head "GET / HTTP/1.0\r\nHost: a.example\r\nConnection: upgrade, Keep-Alive\r\n\r\n")
+        ((res/Ok h) (srv/h1head-keep-alive h))
+        ((res/Err _) nil)))
+    (chk "h1-http10-multi-ka-and-close"
+      (match (parse-head "GET / HTTP/1.0\r\nHost: a.example\r\nConnection: Keep-Alive, Close\r\n\r\n")
+        ((res/Ok h) (not (srv/h1head-keep-alive h)))
+        ((res/Err _) nil)))
+    (chk "h1-http10-substring-no-ka"
+      (match (parse-head "GET / HTTP/1.0\r\nHost: a.example\r\nConnection: x-keep-alive\r\n\r\n")
+        ((res/Ok h) (not (srv/h1head-keep-alive h)))
+        ((res/Err _) nil)))
+    (chk "h1-conn-close-carried-across-headers"
+      (match (parse-head (cat pre "Connection: close\r\nConnection: upgrade\r\n\r\n"))
+        ((res/Ok h) (not (srv/h1head-keep-alive h)))
+        ((res/Err _) nil)))
+    (chk "h1-conn-close-rtrim-before-comma"
+      (match (parse-head (cat pre "Connection: close\t , upgrade\r\n\r\n"))
+        ((res/Ok h) (not (srv/h1head-keep-alive h)))
+        ((res/Err _) nil)))
+    (chk "h1-http10-ka-not-last-with-empty-elem"
+      (match (parse-head "GET / HTTP/1.0\r\nHost: a.example\r\nConnection: keep-alive , , upgrade\r\n\r\n")
+        ((res/Ok h) (srv/h1head-keep-alive h))
+        ((res/Err _) nil)))
+    (chk "h1-http10-ka-carried-across-headers"
+      (match (parse-head "GET / HTTP/1.0\r\nHost: a.example\r\nConnection: keep-alive\r\nConnection: upgrade\r\n\r\n")
+        ((res/Ok h) (srv/h1head-keep-alive h))
+        ((res/Err _) nil)))
+    (chk "h1-conn-close-after-empty-elem"
+      (match (parse-head (cat pre "Connection: upgrade, , close\r\n\r\n"))
+        ((res/Ok h) (not (srv/h1head-keep-alive h)))
+        ((res/Err _) nil)))
+    15))
 
 ;; Seeded fuzz over header lines: a head either fails closed or yields only clean header names and values.
 (def- fuzz-h1-heads ((x i64) (n i64) (tv (vec str)) (acc i64)) -> i64
