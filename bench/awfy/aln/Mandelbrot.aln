@@ -1,5 +1,6 @@
 ;; Are We Fast Yet: Mandelbrot (faithful port of smarr/are-we-fast-yet)
 
+;; Escape-time Mandelbrot iteration at `(cr, ci)` up to 50 steps.
 (def- mandel-iter ((zrzr f64) (zi f64) (zizi f64) (cr f64) (ci f64) (z i64)) -> i64
   (if (fx>= z 50)
     0
@@ -11,6 +12,7 @@
         1
         (mandel-iter nzrzr nzi nzizi cr ci (fx+ z 1))))))
 
+;; Sweep one scanline of `size` pixels, packing escape bits into bytes and summing.
 (def- mandel-x ((x i64) (size i64) (szf f64) (ci f64) (sum i64) (byte-acc i64) (bit-num i64)) -> (values i64 i64 i64)
   (if (fx>= x size)
     (values sum byte-acc bit-num)
@@ -26,6 +28,7 @@
         (t
          (mandel-x (fx+ x 1) size szf ci sum ba bn))))))
 
+;; Sweep all `size` rows of the Mandelbrot set and return checksum.
 (def- mandel-y ((y i64) (size i64) (szf f64) (sum i64) (byte-acc i64) (bit-num i64)) -> i64
   (if (fx>= y size)
     sum
@@ -33,6 +36,7 @@
       (bind (s2 ba2 bn2) (mandel-x 0 size szf ci sum byte-acc bit-num)
         (mandel-y (fx+ y 1) size szf s2 ba2 bn2)))))
 
+;; Verify Mandelbrot checksum against canonical Stefan Marr AWFY expectations.
 (def- verify-mandel ((res i64) (size i64)) -> bool
   (cond
     ((fx= size 500) (fx= res 3233055))
@@ -41,22 +45,26 @@
     ((fx= size 1) (fx= res 128))
     (t t)))
 
+;; Run one full benchmark inner workload and verify canonical AWFY checksum.
 (def- run-inner ((size i64)) -> bool
   (let* ((szf (f64 size))
          (res (mandel-y 0 size szf 0 0 0)))
     (verify-mandel res size)))
 
+;; Insertion-sort inner shift for benchmark timing samples.
 (def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
   (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
     (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
     (values v j)))
 
+;; Insertion-sort timing samples ascending to extract min and median.
 (def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
   (if (fx>= i n) v
     (let ((key (i64-vec-ref v i)))
       (bind (v1 j) (sort-shift v (fx- i 1) key)
         (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
 
+;; Run `outer` timed rounds and record elapsed microseconds.
 (def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
   (if (fx>= i outer)
     (values ts ok)
@@ -65,14 +73,17 @@
            (t1 (sys-time-ns)))
       (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
 
+;; CLI entrypoint matching bench/awfy/aln conventions: args[1]=outer, args[2]=inner.
 (def xa-cli-main () -> i64 !io
   (let* ((args (sys-argv))
          (outer (if (fx> (len args) 1) (int (at args 1)) 7))
-         (inner (if (fx> (len args) 2) (int (at args 2)) 500)))
-    (let* ((_w1 (run-inner inner)) (_w2 (run-inner inner)) (_w3 (run-inner inner)))
-      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
-        (let* ((s (sort-vec ts 1 outer))
-               (med (i64-vec-ref s (fx/ outer 2)))
-               (mn (i64-vec-ref s 0)))
-          (print (cat "RESULT Mandelbrot median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
-          (if ok 0 1))))))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 500))
+         (_w1 (run-inner inner))
+         (_w2 (run-inner inner))
+         (_w3 (run-inner inner)))
+    (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+      (let* ((s (sort-vec ts 1 outer))
+             (med (i64-vec-ref s (fx/ outer 2)))
+             (mn (i64-vec-ref s 0)))
+        (print (cat "RESULT Mandelbrot median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))

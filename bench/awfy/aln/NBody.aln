@@ -1,3 +1,4 @@
+;; Write one body state `(x, y, z, vx, vy, vz, m)` into flat f64 arena at `off`.
 (def- set-body ((b !f64-vec) (off i64) (x f64) (y f64) (z f64) (vx f64) (vy f64) (vz f64) (m f64)) -> !f64-vec
   (let* (((b1 !f64-vec) (f64-vec-set b off x))
          ((b2 !f64-vec) (f64-vec-set b1 (fx+ off 1) y))
@@ -7,6 +8,7 @@
          ((b6 !f64-vec) (f64-vec-set b5 (fx+ off 5) vz)))
     (f64-vec-set b6 (fx+ off 6) m)))
 
+;; Offset Sun momentum so total initial linear momentum of the 5-body system is zero.
 (def- mom-loop ((b !f64-vec) (off i64) (px f64) (py f64) (pz f64) (sm f64)) -> !f64-vec
   (if (fx>= off 35)
     (let* (((s1 !f64-vec) (f64-vec-set b 3 (f64/ (f64- 0.0 px) sm)))
@@ -18,6 +20,7 @@
            (vz (f64-vec-ref b (fx+ off 5))))
       (mom-loop b (fx+ off 7) (f64+ px (f64* vx m)) (f64+ py (f64* vy m)) (f64+ pz (f64* vz m)) sm))))
 
+;; Construct the 5-body outer solar system initial state.
 (def- make-sys () -> !f64-vec
   (let* ((pi 3.141592653589793)
          (sm (f64* 4.0 (f64* pi pi)))
@@ -42,6 +45,7 @@
                (f64* -9.51592254519715870e-05 days) (f64* 5.15138902046611451e-05 sm))))
     (mom-loop b5 0 0.0 0.0 0.0 sm)))
 
+;; Apply pairwise gravitational impulse between body `ioff` and bodies `joff..34`.
 (def- advance-j ((b !f64-vec) (ioff i64) (joff i64)
                  (ix f64) (iy f64) (iz f64) (ivx f64) (ivy f64) (ivz f64) (im f64) (dt f64)) -> !f64-vec
   (if (fx>= joff 35)
@@ -64,6 +68,7 @@
       (advance-j b3 ioff (fx+ joff 7) ix iy iz
                  (f64- ivx (f64* dx f1)) (f64- ivy (f64* dy f1)) (f64- ivz (f64* dz f1)) im dt))))
 
+;; Outer pairwise velocity update loop over all body pairs.
 (def- advance-i ((b !f64-vec) (ioff i64) (dt f64)) -> !f64-vec
   (if (fx>= ioff 28)
     b
@@ -77,6 +82,7 @@
            ((b1 !f64-vec) (advance-j b ioff (fx+ ioff 7) ix iy iz ivx ivy ivz im dt)))
       (advance-i b1 (fx+ ioff 7) dt))))
 
+;; Advance positions of all 5 bodies by `dt * v`.
 (def- advance-pos ((b !f64-vec) (off i64) (dt f64)) -> !f64-vec
   (if (fx>= off 35)
     b
@@ -88,6 +94,7 @@
            ((b3 !f64-vec) (f64-vec-set b2 (fx+ off 2) nz)))
       (advance-pos b3 (fx+ off 7) dt))))
 
+;; Integrate the 5-body system forward by `n` steps of `dt = 0.01`.
 (def- advance-n ((b !f64-vec) (i i64) (n i64)) -> !f64-vec
   (if (fx>= i n)
     b
@@ -95,6 +102,7 @@
            ((b2 !f64-vec) (advance-pos b1 0 0.01)))
       (advance-n b2 (fx+ i 1) n))))
 
+;; Accumulate pairwise gravitational potential energy for body `ioff`.
 (def- energy-j ((b f64-vec) (ioff i64) (joff i64) (im f64) (e f64)) -> f64
   (if (fx>= joff 35)
     e
@@ -104,6 +112,7 @@
            (dist (f64sqrt (f64+ (f64* dx dx) (f64+ (f64* dy dy) (f64* dz dz))))))
       (energy-j b ioff (fx+ joff 7) im (f64- e (f64/ (f64* im (f64-vec-ref b (fx+ joff 6))) dist))))))
 
+;; Compute total kinetic plus potential energy of the 5-body system.
 (def- energy-i ((b f64-vec) (ioff i64) (e f64)) -> f64
   (if (fx>= ioff 35)
     e
@@ -114,23 +123,27 @@
            (e1 (f64+ e (f64* 0.5 (f64* im (f64+ (f64* vx vx) (f64+ (f64* vy vy) (f64* vz vz))))))))
       (energy-i b (fx+ ioff 7) (energy-j b ioff (fx+ ioff 7) im e1)))))
 
+;; Run one full benchmark inner workload and verify canonical AWFY checksum.
 (def- run-inner ((inner i64)) -> bool
   (let* (((b0 !f64-vec) (make-sys))
          (b (advance-n b0 0 inner))
          (e (energy-i b 0 0.0)))
     (and (f64> e -0.1690859889910) (f64< e -0.1690859889909))))
 
+;; Insertion-sort inner shift for benchmark timing samples.
 (def- sort-shift ((v i64-vec) (j i64) (key i64)) -> (values i64-vec i64)
   (if (and (fx>= j 0) (fx> (i64-vec-ref v j) key))
     (sort-shift (i64-vec-set v (fx+ j 1) (i64-vec-ref v j)) (fx- j 1) key)
     (values v j)))
 
+;; Insertion-sort timing samples ascending to extract min and median.
 (def- sort-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
   (if (fx>= i n) v
     (let ((key (i64-vec-ref v i)))
       (bind (v1 j) (sort-shift v (fx- i 1) key)
         (sort-vec (i64-vec-set v1 (fx+ j 1) key) (fx+ i 1) n)))))
 
+;; Run `outer` timed rounds and record elapsed microseconds.
 (def- do-measure ((i i64) (outer i64) (inner i64) (ts i64-vec) (ok bool)) -> (values i64-vec bool) !io
   (if (fx>= i outer)
     (values ts ok)
@@ -139,14 +152,17 @@
            (t1 (sys-time-ns)))
       (do-measure (fx+ i 1) outer inner (i64-vec-set ts i (fx/ (fx- t1 t0) 1000)) (and ok r)))))
 
+;; CLI entrypoint matching bench/awfy/aln conventions: args[1]=outer, args[2]=inner.
 (def xa-cli-main () -> i64 !io
   (let* ((args (sys-argv))
          (outer (if (fx> (len args) 1) (int (at args 1)) 7))
-         (inner (if (fx> (len args) 2) (int (at args 2)) 250000)))
-    (let* ((_w1 (run-inner inner)) (_w2 (run-inner inner)) (_w3 (run-inner inner)))
-      (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
-        (let* ((s (sort-vec ts 1 outer))
-               (med (i64-vec-ref s (fx/ outer 2)))
-               (mn (i64-vec-ref s 0)))
-          (print (cat "RESULT NBody median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
-          (if ok 0 1))))))
+         (inner (if (fx> (len args) 2) (int (at args 2)) 250000))
+         (_w1 (run-inner inner))
+         (_w2 (run-inner inner))
+         (_w3 (run-inner inner)))
+    (bind (ts ok) (do-measure 0 outer inner (i64-vec-make outer 0) t)
+      (let* ((s (sort-vec ts 1 outer))
+             (med (i64-vec-ref s (fx/ outer 2)))
+             (mn (i64-vec-ref s 0)))
+        (print (cat "RESULT NBody median_us=" (str med) " min_us=" (str mn) " verify=" (if ok "OK" "FAIL")))
+        (if ok 0 1)))))
