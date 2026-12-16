@@ -404,6 +404,7 @@ xa_air_rt_w1s_rt_gc_run_preamble_stmts(AcrPoolP) ->
     end,
     [
         ['tc-store', 'is-major', 0],
+        ['if', ['and', ['==', ns, 0], ['==', os, 0]], [ret]],
         [
             'if',
             [
@@ -3145,8 +3146,14 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
                             ['tc-store', 'nursery-start', m],
                             ['tc-store', 'nursery-end', ['+', m, new_sz]],
                             ['tc-store', 'nursery-size', new_sz],
+                            ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', new_sz]],
                             ['hp-set', m],
                             ['hl-set', ['+', m, new_sz]],
+                            [
+                                'if',
+                                ['>', ['tc-load', 'arena-depth'], 0],
+                                ['call-void', "rt_w1s_sync_arenas", ['tc-load', base], m]
+                            ],
                             [
                                 'if',
                                 ['==', ['tc-load', sandbox], 2],
@@ -3210,37 +3217,52 @@ xa_air_rt_w1s_gc_arena_routines_b_part_10() ->
                         ['u>', ['+', p, sz], pend],
                         [
                             'let*',
-                            [
-                                [need, i64, ['+', sz, 16]],
-                                [chunk, i64, ['if', ['u<', need, 8388608], 8388608, ['and', ['+', need, 4095], -4096]]],
-                                [m, i64, [sys, mmap, 0, chunk, 3, 34, -1, 0]]
-                            ],
-                            [
-                                'if',
-                                ['or', ['<=', m, 0], ['u>', m, -4096]],
-                                [
-                                    progn,
-                                    [store, i64, lkp, 0, ['and', [load, i64, lkp, 0], -2]],
-                                    ['store-rel', i64, lp, 0, 0],
-                                    ['call-void', "rt_gc_oom"],
-                                    [ret, 0]
-                                ]
-                            ],
+                            [[need, i64, ['+', sz, 16]], [min_slab, i64, 8388608]],
                             [
                                 impl,
-                                [static, ['set!', p, m], ['set!', pend, ['+', m, chunk]], [store, i64, pe_addr, 0, pend]],
+                                [static, [progn]],
                                 [
                                     portable,
                                     [
-                                        'let',
-                                        [[hp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
-                                        [store, i64, ['i64->ptr', m], 0, [load, i64, hp_addr, 0]],
-                                        [store, i64, ['i64->ptr', m], 8, chunk],
-                                        [store, i64, hp_addr, 0, m]
-                                    ],
-                                    ['set!', p, ['+', m, 16]],
-                                    ['set!', pend, ['+', m, chunk]],
-                                    [store, i64, pe_addr, 0, pend]
+                                        'if',
+                                        ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]], 0], 0],
+                                        ['set!', min_slab, 65536]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let*',
+                                [
+                                    [chunk, i64, ['if', ['u<', need, min_slab], min_slab, ['and', ['+', need, 4095], -4096]]],
+                                    [m, i64, [sys, mmap, 0, chunk, 3, 34, -1, 0]]
+                                ],
+                                [
+                                    'if',
+                                    ['or', ['<=', m, 0], ['u>', m, -4096]],
+                                    [
+                                        progn,
+                                        [store, i64, lkp, 0, ['and', [load, i64, lkp, 0], -2]],
+                                        ['store-rel', i64, lp, 0, 0],
+                                        ['call-void', "rt_gc_oom"],
+                                        [ret, 0]
+                                    ]
+                                ],
+                                [
+                                    impl,
+                                    [static, ['set!', p, m], ['set!', pend, ['+', m, chunk]], [store, i64, pe_addr, 0, pend]],
+                                    [
+                                        portable,
+                                        [
+                                            'let',
+                                            [[hp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
+                                            [store, i64, ['i64->ptr', m], 0, [load, i64, hp_addr, 0]],
+                                            [store, i64, ['i64->ptr', m], 8, chunk],
+                                            [store, i64, hp_addr, 0, m]
+                                        ],
+                                        ['set!', p, ['+', m, 16]],
+                                        ['set!', pend, ['+', m, chunk]],
+                                        [store, i64, pe_addr, 0, pend]
+                                    ]
                                 ]
                             ]
                         ]
@@ -3265,30 +3287,48 @@ xa_air_rt_w1s_gc_arena_routines_b_part_10() ->
                 [
                     [sz, i64, ['if', ['<=', nbytes, 0], 8, ['and', ['+', nbytes, 7], -8]]],
                     [need, i64, ['+', sz, 16]],
-                    [chunk, i64, ['if', ['u<', need, 8388608], 8388608, ['and', ['+', need, 4095], -4096]]],
-                    [m, i64, [sys, mmap, 0, chunk, 3, 34, -1, 0]]
+                    [min_slab, i64, 8388608]
                 ],
-                ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0, 2]],
                 [
                     impl,
-                    [
-                        static,
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_end"]], 0, ['+', m, chunk]],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]], 0, ['+', m, sz]],
-                        [ret, m, 0]
-                    ],
+                    [static, [progn]],
                     [
                         portable,
                         [
-                            'let',
-                            [[hp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
-                            [store, i64, ['i64->ptr', m], 0, [load, i64, hp_addr, 0]],
-                            [store, i64, ['i64->ptr', m], 8, chunk],
-                            [store, i64, hp_addr, 0, m]
+                            'if',
+                            ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]], 0], 0],
+                            ['set!', min_slab, 65536]
+                        ]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [chunk, i64, ['if', ['u<', need, min_slab], min_slab, ['and', ['+', need, 4095], -4096]]],
+                        [m, i64, [sys, mmap, 0, chunk, 3, 34, -1, 0]]
+                    ],
+                    ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0, 2]],
+                    [
+                        impl,
+                        [
+                            static,
+                            [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_end"]], 0, ['+', m, chunk]],
+                            [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]], 0, ['+', m, sz]],
+                            [ret, m, 0]
                         ],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_end"]], 0, ['+', m, chunk]],
-                        [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]], 0, ['+', ['+', m, 16], sz]],
-                        [ret, ['+', m, 16], 0]
+                        [
+                            portable,
+                            [
+                                'let',
+                                [[hp_addr, ptr, ['i64->ptr', ['sym-addr', "rt_perm_chunk_head"]]]],
+                                [store, i64, ['i64->ptr', m], 0, [load, i64, hp_addr, 0]],
+                                [store, i64, ['i64->ptr', m], 8, chunk],
+                                [store, i64, hp_addr, 0, m]
+                            ],
+                            [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_end"]], 0, ['+', m, chunk]],
+                            [store, i64, ['i64->ptr', ['sym-addr', "rt_perm_ptr"]], 0, ['+', ['+', m, 16], sz]],
+                            [ret, ['+', m, 16], 0]
+                        ]
                     ]
                 ]
             ]

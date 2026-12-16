@@ -650,12 +650,19 @@ function xaAirRtPalLibThreadContexts(): unknown {
           sym("ns"),
           [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 16n]], 0n],
           sym("ne"),
-          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 24n]], 0n]
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 24n]], 0n],
+          sym("nsz"),
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 32n]], 0n]
         ],
         [
-          sym("if"),
-          [sym("and"), [sym("!="), sym("ns"), 0n], [sym("u>"), sym("ne"), sym("ns")]],
-          [sym("call-void"), "rt_pal_munmap_raw", sym("ns"), [sym("-"), sym("ne"), sym("ns")]]
+          sym("$x9"),
+          [sym("span"), [sym("if"), [sym("u>"), sym("ne"), sym("ns")], [sym("-"), sym("ne"), sym("ns")], 0n]],
+          [sym("if"), [sym("u>"), sym("nsz"), sym("span")], [sym("set!"), sym("span"), sym("nsz")]],
+          [
+            sym("if"),
+            [sym("and"), [sym("!="), sym("ns"), 0n], [sym(">"), sym("span"), 0n]],
+            [sym("call-void"), "rt_pal_munmap_raw", sym("ns"), sym("span")]
+          ]
         ]
       ],
       [sym("call-void"), "rt_pal_munmap_raw", sym("tc"), 131072n]
@@ -710,29 +717,13 @@ function xaAirRtPalLibThreadContexts(): unknown {
             [sym("or"), [sym("<="), sym("tc"), 0n], [sym("u>"), sym("tc"), -4096n]],
             [sym("ret"), 0n]
           ],
-          [
-            sym("$x9"),
-            [sym("nur"), [sym("call"), "rt_pal_mmap_anon_raw", 4194304n]],
-            [
-              sym("$x11"),
-              [sym("or"), [sym("<="), sym("nur"), 0n], [sym("u>"), sym("nur"), -4096n]],
-              [sym("call-void"), "rt_pal_munmap_raw", sym("tc"), 131072n],
-              [sym("ret"), 0n]
-            ],
-            [sym("$x45"), sym("tc"), 0n, sym("tc")],
-            [sym("$x45"), [sym("+"), sym("tc"), 16n], 0n, sym("nur")],
-            [sym("$x45"), [sym("+"), sym("tc"), 24n], 0n, [sym("+"), sym("nur"), 4194304n]],
-            [sym("$x45"), [sym("+"), sym("tc"), 32n], 0n, 4194304n],
-            [sym("$x45"), [sym("+"), sym("tc"), 80n], 0n, 4194304n],
-            [sym("$x45"), [sym("+"), sym("tc"), 272n], 0n, sym("non_main")],
-            [sym("$x45"), [sym("+"), sym("tc"), 320n], 0n, 3n],
-            [sym("$x45"), [sym("+"), sym("tc"), 504n], 0n, sym("slim")],
-            [sym("$x45"), [sym("+"), sym("tc"), 73808n], 0n, sym("slim")],
-            [sym("$x45"), [sym("+"), sym("tc"), 70136n], 0n, 1n],
-            [sym("$x45"), [sym("+"), sym("tc"), 70016n], 0n, sym("nur")],
-            [sym("$x45"), [sym("+"), sym("tc"), 70024n], 0n, [sym("+"), sym("nur"), 4194304n]],
-            [sym("ret"), sym("tc")]
-          ]
+          [sym("$x45"), sym("tc"), 0n, sym("tc")],
+          [sym("$x45"), [sym("+"), sym("tc"), 272n], 0n, sym("non_main")],
+          [sym("$x45"), [sym("+"), sym("tc"), 320n], 0n, 3n],
+          [sym("$x45"), [sym("+"), sym("tc"), 504n], 0n, sym("slim")],
+          [sym("$x45"), [sym("+"), sym("tc"), 73808n], 0n, sym("slim")],
+          [sym("$x45"), [sym("+"), sym("tc"), 70136n], 0n, 1n],
+          [sym("ret"), sym("tc")]
         ]
       ]
     ],

@@ -139,45 +139,65 @@ def xa_air_rt_w2p_lock_g_1():
                             sym("if"),
                             [sym("u>"), [sym("+"), sym("p"), 32768], sym("pend")],
                             [
-                                sym("$x9"),
-                                [sym("m"), [sym("sys"), sym("mmap"), 0, 8388608, 3, 34, -1, 0]],
-                                [
-                                    sym("$x11"),
-                                    [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
-                                    [
-                                        sym("store"),
-                                        sym("i64"),
-                                        sym("tlp"),
-                                        0,
-                                        [sym("and"), [sym("load"), sym("i64"), sym("tlp"), 0], -2]
-                                    ],
-                                    [sym("store-rel"), sym("i64"), sym("lp"), 0, 0],
-                                    [sym("ret"), 0]
-                                ],
+                                sym("let"),
+                                [[sym("slab_sz"), sym("i64"), 8388608]],
                                 [
                                     sym("impl"),
-                                    [
-                                        sym("static"),
-                                        [sym("$x10"), sym("p"), sym("m"), sym("pend"), [sym("+"), sym("m"), 8388608]],
-                                        [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
-                                    ],
+                                    [sym("static"), [sym("progn")]],
                                     [
                                         sym("portable"),
                                         [
-                                            sym("let"),
-                                            [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                            sym("if"),
                                             [
-                                                sym("$x3"),
-                                                [sym("i64->ptr"), sym("m")],
-                                                0,
-                                                [sym("load"), sym("i64"), sym("hp_addr"), 0],
-                                                8,
-                                                8388608
+                                                sym("=="),
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]], 0],
+                                                0
                                             ],
-                                            [sym("store"), sym("i64"), sym("hp_addr"), 0, sym("m")]
+                                            [sym("set!"), sym("slab_sz"), 65536]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("$x9"),
+                                    [sym("m"), [sym("sys"), sym("mmap"), 0, sym("slab_sz"), 3, 34, -1, 0]],
+                                    [
+                                        sym("$x11"),
+                                        [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
+                                        [
+                                            sym("store"),
+                                            sym("i64"),
+                                            sym("tlp"),
+                                            0,
+                                            [sym("and"), [sym("load"), sym("i64"), sym("tlp"), 0], -2]
                                         ],
-                                        [sym("$x10"), sym("p"), [sym("+"), sym("m"), 16], sym("pend"), [sym("+"), sym("m"), 8388608]],
-                                        [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                        [sym("store-rel"), sym("i64"), sym("lp"), 0, 0],
+                                        [sym("ret"), 0]
+                                    ],
+                                    [
+                                        sym("impl"),
+                                        [
+                                            sym("static"),
+                                            [sym("$x10"), sym("p"), sym("m"), sym("pend"), [sym("+"), sym("m"), sym("slab_sz")]],
+                                            [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                        ],
+                                        [
+                                            sym("portable"),
+                                            [
+                                                sym("let"),
+                                                [[sym("hp_addr"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_perm_chunk_head"]]]],
+                                                [
+                                                    sym("$x3"),
+                                                    [sym("i64->ptr"), sym("m")],
+                                                    0,
+                                                    [sym("load"), sym("i64"), sym("hp_addr"), 0],
+                                                    8,
+                                                    sym("slab_sz")
+                                                ],
+                                                [sym("store"), sym("i64"), sym("hp_addr"), 0, sym("m")]
+                                            ],
+                                            [sym("$x10"), sym("p"), [sym("+"), sym("m"), 16], sym("pend"), [sym("+"), sym("m"), sym("slab_sz")]],
+                                            [sym("store"), sym("i64"), sym("pe_addr"), 0, sym("pend")]
+                                        ]
                                     ]
                                 ]
                             ]
