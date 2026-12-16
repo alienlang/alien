@@ -856,18 +856,26 @@
         (xat-p19-collect-names txt (fx+ q 1) lim
           (if (and (fx>= (len nm) 2) (equal (sub nm 0 2) "__")) acc (cons nm acc)))))))
 
-;; Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`).
+;; Advance index `i` to the end of an embedded `(defun <name>...)` symbol, stopping at whitespace, parens, or `;`.
+(def xat-p19-sym-end (txt i n)
+  (if (fx>= i n)
+    i
+    (let ((c (char-code-at txt i)))
+      (if (or (fx= c 32) (fx= c 40) (fx= c 41) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 59))
+        i (xat-p19-sym-end txt (fx+ i 1) n)))))
+
+;; Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`, spaced or minified).
 (def xat-p19-collect-std (txt pos acc)
-  (let ((p (string-find txt "`defun " pos)))
+  (let ((p (string-find txt "(defun " pos)))
     (if (fx< p 0)
       (reverse acc)
       (let* ((s (fx+ p 7))
-             (q (string-find txt " " s))
+             (q (xat-p19-sym-end txt s (len txt)))
              (nm (sub txt s q)))
         ;; the embed is chunked into string literals, so a chunk boundary can truncate a name ("xa\"", "x\""):
         ;; a candidate that contains the closing quote of its chunk is not a real name.
         (xat-p19-collect-std txt q
-          (if (or (fx>= (string-find nm "\"" 0) 0)
+          (if (or (fx= (len nm) 0) (fx>= (string-find nm "\"" 0) 0)
                   (and (fx>= (len nm) 3) (equal (sub nm 0 3) "xa-")))
             acc (cons nm acc)))))))
 
@@ -934,9 +942,10 @@
          (emb (read-file (xat-path-join dir "xa_stdlib_embed.aln")))
          (a (string-find anal "(def xa-builtin-info-a" 0))
          (z (string-find anal "(def xa-builtin-arity-range" 0))
+         (std-names (xat-p19-collect-std emb 0 nil))
          (names (xat-p19-drop-ffi
                   (append (xat-p19-collect-names anal a z nil)
-                    (append (xat-p19-collect-tbls anal a z nil) (xat-p19-collect-std emb 0 nil)))
+                    (append (xat-p19-collect-tbls anal a z nil) std-names))
                   nil))
          (n (len names))
          ;; the Tier-1 sandbox can never be granted the jit capability, so xa-jit-* is checked on AOT / --jit-aln only
@@ -949,8 +958,8 @@
          (bp (xat-path-join td "p19_builtins_elf"))
          (src (string-join (append (xat-p19-builtin-defs names caps-all 0 nil) (list (xat-p19-builtin-sum n caps-all 0 nil))) "\n"))
          (srcs (string-join (append (xat-p19-builtin-defs sbnames caps-sb 0 nil) (list (xat-p19-builtin-sum nsb caps-sb 0 nil))) "\n")))
-    (if (or (fx< a 0) (fx< z a) (fx< n 150))
-      (cat "Phase19 builtin-name scan failed (found " (str n) " names)")
+    (if (or (fx< a 0) (fx< z a) (fx< n 150) (fx< (len std-names) 10))
+      (cat "Phase19 builtin-name scan failed (found " (str n) " names, " (str (len std-names)) " stdlib)")
       (progn
         (write-file lp src)
         (write-file lps srcs)

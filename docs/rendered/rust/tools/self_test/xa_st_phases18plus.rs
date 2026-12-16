@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 68 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 68 effectful]
 // effects: sys-exec=29, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1628,16 +1628,31 @@ pub fn xat_p19_collect_names(txt: Val, pos: Val, lim: Val, acc: Val) -> Val {
     }
 }
 
-/// Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`).
+/// Advance index `i` to the end of an embedded `(defun <name>...)` symbol, stopping at whitespace, parens, or `;`.
+pub fn xat_p19_sym_end(txt: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        i
+    } else {
+        let c = al_at(txt, i);
+        if ((c == 32) || (c == 40) || (c == 41) || (c == 9) || (c == 10) || (c == 13) || (c == 59)) {
+            i
+        } else {
+            xat_p19_sym_end(txt, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`, spaced or minified).
 pub fn xat_p19_collect_std(txt: Val, pos: Val, acc: Val) -> Val {
-    let p = string_find(txt, "`defun ", pos);
+    let p = string_find(txt, "(defun ", pos);
     if (p < 0) {
         reverse(acc)
     } else {
         let s = al_wrap((p + 7));
-        let q = string_find(txt, " ", s);
+        let q = xat_p19_sym_end(txt, s, txt.len());
         let nm = (&txt[s..q] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        xat_p19_collect_std(txt, q, if ((string_find(nm, "\"", 0) >= 0) ||
+        xat_p19_collect_std(txt, q, if ((nm.len() == 0) ||
+                (string_find(nm, "\"", 0) >= 0) ||
                 ((nm.len() >= 3) &&
                     ((&nm[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-"))) {
             acc
@@ -1730,9 +1745,10 @@ pub fn xat_p19_builtin_parity(cfg: Val, cli_bin: Val, comp: Val, td: Val) -> Val
     let emb = read_file(xat_path_join(dir, "xa_stdlib_embed.aln"));
     let a = string_find(anal, "(def xa-builtin-info-a", 0);
     let z = string_find(anal, "(def xa-builtin-arity-range", 0);
+    let std_names = xat_p19_collect_std(emb, 0, None);
     let names = xat_p19_drop_ffi(append(
         xat_p19_collect_names(anal, a, z, None),
-        append(xat_p19_collect_tbls(anal, a, z, None), xat_p19_collect_std(emb, 0, None))
+        append(xat_p19_collect_tbls(anal, a, z, None), std_names)
     ), None);
     let n = names.len();
     let sbnames = xat_p19_drop_jit(names, None);
@@ -1756,8 +1772,8 @@ pub fn xat_p19_builtin_parity(cfg: Val, cli_bin: Val, comp: Val, td: Val) -> Val
         ),
         "\n"
     );
-    if ((a < 0) || (z < a) || (n < 150)) {
-        concat("Phase19 builtin-name scan failed (found ", n.to_string(), " names)")
+    if ((a < 0) || (z < a) || (n < 150) || (std_names.len() < 10)) {
+        concat("Phase19 builtin-name scan failed (found ", n.to_string(), " names, ", std_names.len().to_string(), " stdlib)")
     } else {
         write_file(lp, src);
         write_file(lps, srcs);

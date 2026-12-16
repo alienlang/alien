@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 68 effectful]
+% [Alien pure view (erlang) | 139 fns, 0 structs | 68 effectful]
 % effects: sys-exec=29, spawn=1
 -module(alien_mod).
--export([xat_check_p17a/3, xat_has_lean_p/0, xat_check_p17b/3, xat_p17c_src/0, xat_p17c_hygiene_src/0, xat_check_p17c/3, xat_p17d_single_src/0, xat_check_p17d_multifile/4, xat_check_p17d_rejects/3, xat_fe_src/0, xat_fe_parse_exp/0, xat_fe_sandbox_exp/0, xat_fe_reject_cases/0, xat_fe_jit_reject_src/1, xat_check_frontend_fixes/3, xat_check_frontend_evalfast/3, xat_check_unique_contract_types_loop/4, xat_check_unique_contract_types/2, xat_check_unique_contract_order/3, xat_run_phase18/2, xat_p19_nums/3, xat_p19_src/0, xat_p19_sb_src/0, xat_p19_calls/0, xat_p19_exp_sb/0, xat_p19_run_calls/5, xat_p19_collect_names/4, xat_p19_collect_std/3, xat_p19_builtin_defs/4, xat_p19_chunk_sum/4, xat_p19_builtin_sum/4, xat_p19_drop_jit/2, xat_p19_drop_ffi/2, xat_p19_builtin_parity/4, xat_p19_reject_cases/0, xat_p19_jit_reject_src/1, xat_p19_evalfast/3, xat_run_phase19/2, xat_p20_params/3, xat_p20_src/0, xat_p20_calls/0, xat_p20_fifo_src/1, xat_run_phase20/2, xat_p21_src/0, xat_p21_calls/0, xat_p21_shadow_src/0, xat_p21_shadow_calls/0, xat_p21_repeat/3, xat_p21_eval_calls/3, xat_p21_seed_of/1, xat_p21_seed_check/1, xat_p21_thread_src/0, xat_p21_thread_calls/0, xat_p21_thread_run/4, xat_p21_shadow_run/3, xat_p21_fmt_cli_run/2, xat_p21_defmacro_src/0, xat_p21_defmacro_calls/0, xat_p21_defmacro_run/3, xat_p21_xao_body_labels/2, xat_p21_xao_and_lib_macros_run/2, xat_p21_audit_regressions_run/3, xat_p21_audit2_regressions_run/3, xat_run_phase21_body/3, xat_run_phase21/2, xat_first_line/1, xat_rg_out_line/1, xat_rg_compile/4, xat_rg_expect_cerr/6, xat_rg_expect_eval_cerr/3, xat_rg_expect_line/3, xat_rg_run_compiled/8, xat_rg_note_line/3, xat_rg_collect_loop/3, xat_rg_drop_tok/3, xat_rg_effective_modes/1, xat_rg_timeout/2, xat_rg_a64_build/7, xat_rg_a64_exec/5, xat_rg_run_a64_tier/10, xat_rg_run_a64/9, xat_rg_print_lines/1, xat_sorted_strs_p/2, xat_str_lt/2, xat_sort_strs_split/3, xat_sort_strs_merge/3, xat_sort_strs/1, xat_rg_mode_valid/1, xat_rg_modes_loop/2, xat_rg_has/2, xat_rg_collect_files/2, xat_rg_heavy_src_p/1, xat_rg_push_bkt/3, xat_rg_flatten_bkts/3, xat_rg_prepare_loop/5, xat_rg_prepare/2, xat_rg_check_cerr_res/4, xat_rg_exec_eval/6, xat_rg_exec_o1/9, xat_rg_exec_o2/8, xat_rg_notc_tier/8, xat_rg_exec_notc/8, xat_rg_unit_needs_dm_p/1, xat_rg_exec_unit/6, xat_rg_store_pairs/3, xat_rg_unit_fail_pairs/2, xat_rg_serial_loop/7, xat_rg_worker/8, xat_rg_spawn_workers/7, xat_rg_dispatch_init/4, xat_rg_fail_queued_units/3, xat_rg_pool_loop/5, xat_rg_display_modes/2, xat_rg_collect_case_modes/5, xat_rg_finish_specs/5, xat_rg_any_notc_p/1, xat_rg_aggregate/4, xat_run_regress/2, xat_default_cfg/0]).
+-export([xat_check_p17a/3, xat_has_lean_p/0, xat_check_p17b/3, xat_p17c_src/0, xat_p17c_hygiene_src/0, xat_check_p17c/3, xat_p17d_single_src/0, xat_check_p17d_multifile/4, xat_check_p17d_rejects/3, xat_fe_src/0, xat_fe_parse_exp/0, xat_fe_sandbox_exp/0, xat_fe_reject_cases/0, xat_fe_jit_reject_src/1, xat_check_frontend_fixes/3, xat_check_frontend_evalfast/3, xat_check_unique_contract_types_loop/4, xat_check_unique_contract_types/2, xat_check_unique_contract_order/3, xat_run_phase18/2, xat_p19_nums/3, xat_p19_src/0, xat_p19_sb_src/0, xat_p19_calls/0, xat_p19_exp_sb/0, xat_p19_run_calls/5, xat_p19_collect_names/4, xat_p19_sym_end/3, xat_p19_collect_std/3, xat_p19_builtin_defs/4, xat_p19_chunk_sum/4, xat_p19_builtin_sum/4, xat_p19_drop_jit/2, xat_p19_drop_ffi/2, xat_p19_builtin_parity/4, xat_p19_reject_cases/0, xat_p19_jit_reject_src/1, xat_p19_evalfast/3, xat_run_phase19/2, xat_p20_params/3, xat_p20_src/0, xat_p20_calls/0, xat_p20_fifo_src/1, xat_run_phase20/2, xat_p21_src/0, xat_p21_calls/0, xat_p21_shadow_src/0, xat_p21_shadow_calls/0, xat_p21_repeat/3, xat_p21_eval_calls/3, xat_p21_seed_of/1, xat_p21_seed_check/1, xat_p21_thread_src/0, xat_p21_thread_calls/0, xat_p21_thread_run/4, xat_p21_shadow_run/3, xat_p21_fmt_cli_run/2, xat_p21_defmacro_src/0, xat_p21_defmacro_calls/0, xat_p21_defmacro_run/3, xat_p21_xao_body_labels/2, xat_p21_xao_and_lib_macros_run/2, xat_p21_audit_regressions_run/3, xat_p21_audit2_regressions_run/3, xat_run_phase21_body/3, xat_run_phase21/2, xat_first_line/1, xat_rg_out_line/1, xat_rg_compile/4, xat_rg_expect_cerr/6, xat_rg_expect_eval_cerr/3, xat_rg_expect_line/3, xat_rg_run_compiled/8, xat_rg_note_line/3, xat_rg_collect_loop/3, xat_rg_drop_tok/3, xat_rg_effective_modes/1, xat_rg_timeout/2, xat_rg_a64_build/7, xat_rg_a64_exec/5, xat_rg_run_a64_tier/10, xat_rg_run_a64/9, xat_rg_print_lines/1, xat_sorted_strs_p/2, xat_str_lt/2, xat_sort_strs_split/3, xat_sort_strs_merge/3, xat_sort_strs/1, xat_rg_mode_valid/1, xat_rg_modes_loop/2, xat_rg_has/2, xat_rg_collect_files/2, xat_rg_heavy_src_p/1, xat_rg_push_bkt/3, xat_rg_flatten_bkts/3, xat_rg_prepare_loop/5, xat_rg_prepare/2, xat_rg_check_cerr_res/4, xat_rg_exec_eval/6, xat_rg_exec_o1/9, xat_rg_exec_o2/8, xat_rg_notc_tier/8, xat_rg_exec_notc/8, xat_rg_unit_needs_dm_p/1, xat_rg_exec_unit/6, xat_rg_store_pairs/3, xat_rg_unit_fail_pairs/2, xat_rg_serial_loop/7, xat_rg_worker/8, xat_rg_spawn_workers/7, xat_rg_dispatch_init/4, xat_rg_fail_queued_units/3, xat_rg_pool_loop/5, xat_rg_display_modes/2, xat_rg_collect_case_modes/5, xat_rg_finish_specs/5, xat_rg_any_notc_p/1, xat_rg_aggregate/4, xat_run_regress/2, xat_default_cfg/0]).
 
 %% Phase 18A: verify generic `data`/`struct` parity and 5 static type-parameter/unification error rejections.
 % !caps: (!io !fs !exec)
@@ -1591,19 +1591,38 @@ xat_p19_collect_names(Txt, Pos, Lim, Acc) ->
             )
     end.
 
-%% Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`).
+%% Advance index `i` to the end of an embedded `(defun <name>...)` symbol, stopping at whitespace, parens, or `;`.
+xat_p19_sym_end(Txt, I, N) ->
+    case (I >= N) of
+        true -> I;
+        false ->
+            C = al_at(Txt, I),
+            case ((C =:= 32) orelse
+                (C =:= 40) orelse
+                (C =:= 41) orelse
+                (C =:= 9) orelse
+                (C =:= 10) orelse
+                (C =:= 13) orelse
+                (C =:= 59)) of
+                true -> I;
+                false -> xat_p19_sym_end(Txt, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Scan `xa_stdlib_embed.aln` for every public embedded stdlib function name (e.g., `pvec-*`, spaced or minified).
 xat_p19_collect_std(Txt, Pos, Acc) ->
-    P = string_find(Txt, "`defun ", Pos),
+    P = string_find(Txt, "(defun ", Pos),
     case (P < 0) of
         true -> lists:reverse(Acc);
         false ->
             S = al_wrap((P + 7)),
-            Q = string_find(Txt, " ", S),
+            Q = xat_p19_sym_end(Txt, S, al_len(Txt)),
             Nm = al_sub(Txt, S, Q),
             xat_p19_collect_std(
                 Txt,
                 Q,
-                case ((string_find(Nm, "\"", 0) >= 0) orelse
+                case ((al_len(Nm) =:= 0) orelse
+                    (string_find(Nm, "\"", 0) >= 0) orelse
                     ((al_len(Nm) >= 3) andalso (al_sub(Nm, 0, 3) =:= "xa-"))) of
                     true -> Acc;
                     false -> al_cons(Nm, Acc)
@@ -1704,8 +1723,9 @@ xat_p19_builtin_parity(Cfg, CliBin, Comp, Td) ->
     Emb = read_file(xat_path_join(Dir, "xa_stdlib_embed.aln")),
     A = string_find(Anal, "(def xa-builtin-info-a", 0),
     Z = string_find(Anal, "(def xa-builtin-arity-range", 0),
+    StdNames = xat_p19_collect_std(Emb, 0, nil),
     Names = xat_p19_drop_ffi(
-        (xat_p19_collect_names(Anal, A, Z, nil) ++ (xat_p19_collect_tbls(Anal, A, Z, nil) ++ xat_p19_collect_std(Emb, 0, nil))),
+        (xat_p19_collect_names(Anal, A, Z, nil) ++ (xat_p19_collect_tbls(Anal, A, Z, nil) ++ StdNames)),
         nil
     ),
     N = al_len(Names),
@@ -1724,8 +1744,8 @@ xat_p19_builtin_parity(Cfg, CliBin, Comp, Td) ->
         (xat_p19_builtin_defs(Sbnames, CapsSb, 0, nil) ++ [xat_p19_builtin_sum(Nsb, CapsSb, 0, nil)]),
         "\n"
     ),
-    case ((A < 0) orelse (Z < A) orelse (N < 150)) of
-        true -> ("Phase19 builtin-name scan failed (found " ++ al_str(N) ++ " names)");
+    case ((A < 0) orelse (Z < A) orelse (N < 150) orelse (al_len(StdNames) < 10)) of
+        true -> ("Phase19 builtin-name scan failed (found " ++ al_str(N) ++ " names, " ++ al_str(al_len(StdNames)) ++ " stdlib)");
         false ->
             write_file(Lp, Src),
             write_file(Lps, Srcs),
