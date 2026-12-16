@@ -837,11 +837,69 @@
                               (match r5 ((r/Err _) t) ((r/Ok _) nil)))
                        "OK" "FORGED_PREF"))) b))))
 
+;; Builds a PDF with an ObjStm whose header has fewer pairs than /N and body starts with integers.
+(def- objstm-short-hdr-doc ((first-off i64)) -> str
+  (let* ((hdr "%PDF-1.5\n")
+         (o1 "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Test 10 0 R >>\nendobj\n")
+         (o2 "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n")
+         (stm-body "10 0 50 1")
+         (o3 (cat "3 0 obj\n<< /Type /ObjStm /N 2 /First " (str first-off) " /Length " (str (len stm-body))
+                  " >>\nstream\n" stm-body "\nendstream\nendobj\n"))
+         (p1 (len hdr)) (p2 (fx+ p1 (len o1))) (p3 (fx+ p2 (len o2))) (p4 (fx+ p3 (len o3)))
+         (xdata (cat (be 0 1) (be 0 2) (be 255 1)
+                     (be 1 1) (be p1 2) (be 0 1)
+                     (be 1 1) (be p2 2) (be 0 1)
+                     (be 1 1) (be p3 2) (be 0 1)
+                     (be 1 1) (be p4 2) (be 0 1)
+                     (be 2 1) (be 3 2) (be 0 1)))
+         (o4 (cat "4 0 obj\n<< /Type /XRef /Size 11 /Root 1 0 R /W [1 2 1] /Index [0 5 10 1] /Length "
+                  (str (len xdata)) " >>\nstream\n" xdata "\nendstream\nendobj\n")))
+    (cat hdr o1 o2 o3 o4 "startxref\n" (str p4) "\n%%EOF\n")))
+
+;; Regressions for JPEG APP14/marker validation in pdf_write and ObjStm /First boundary in pdf_read.
+(def- codec-hardening-cases ((b i64)) -> (list bool) (!io !try)
+  (let* ((soi (cat (bytes-byte 255) (bytes-byte 216)))
+         (eoi (cat (bytes-byte 255) (bytes-byte 217)))
+         (sof-cmyk (cat (bytes-byte 255) (bytes-byte 192) (be 20 2) (bytes-byte 8) (be 2 2) (be 3 2) (bytes-byte 4) (be 0 12)))
+         (sof-gray (cat (bytes-byte 255) (bytes-byte 192) (be 11 2) (bytes-byte 8) (be 2 2) (be 3 2) (bytes-byte 1) (be 0 3)))
+         (app14 (cat (bytes-byte 255) (bytes-byte 238) (be 14 2) "Adobe" (be 100 2) (be 0 4) (bytes-byte 2)))
+         (sos (cat (bytes-byte 255) (bytes-byte 218) (be 6 2) (be 0 4)))
+         (post-sof-cmyk (cat soi sof-cmyk app14 sos eoi))
+         (ff00-hdr (cat soi (bytes-byte 255) (bytes-byte 0) (be 2 2) sof-gray eoi))
+         (ff00-sof (cat soi (bytes-byte 255) (bytes-byte 0) sof-gray eoi))
+         (dup-sof (cat soi sof-gray sof-gray sos eoi))
+         (trunc-post (cat soi sof-gray (bytes-byte 255) (bytes-byte 224) (be 20 2) "short"))
+         (clean-eof (cat soi sof-gray)))
+    (list (check "jpeg post-SOF Adobe APP14 sets CMYK /Decode" "OK"
+                 (lambda () -> str
+                   (bind ((nm str) (w1 pw/Writer)) (pw/image-jpeg post-sof-cmyk (pw/add-page 100.0 100.0 (pw/new-writer)))
+                     (match (pw/render (pw/draw-image nm 0.0 0.0 10.0 10.0 w1))
+                       ((r/Ok bs) (if (fx>= (string-find bs "/Decode [1 0 1 0 1 0 1 0]" 0) 0) "OK" "MISSING_DECODE"))
+                       ((r/Err e) e)))) b)
+          (check "jpeg-info rejects 0xFF 0x00, duplicate SOF, and truncated post-SOF segment" "OK"
+                 (lambda () -> str
+                   (if (and (match (pw/jpeg-info ff00-hdr) ((r/Err _) t) ((r/Ok _) nil))
+                            (match (pw/jpeg-info ff00-sof) ((r/Err _) t) ((r/Ok _) nil))
+                            (match (pw/jpeg-info dup-sof) ((r/Err _) t) ((r/Ok _) nil))
+                            (match (pw/jpeg-info trunc-post) ((r/Err _) t) ((r/Ok _) nil))
+                            (match (pw/jpeg-info clean-eof) ((r/Ok _) t) ((r/Err _) nil)))
+                     "OK" "BAD_JPEG_WALK")) b)
+          (check "ObjStm header scan stays within /First and preserves object body" "OK"
+                 (lambda () -> str
+                   (let ((r1 (match (rd/open (objstm-short-hdr-doc 5))
+                               ((r/Ok d) (match (rd/resolve d (po/PRef 10 0)) ((po/PInt 50) t) (_ nil)))
+                               ((r/Err _) nil)))
+                         (r2 (match (rd/open (objstm-short-hdr-doc 999))
+                               ((r/Ok d) (match (rd/resolve d (po/PRef 10 0)) ((po/PNull) t) (_ nil)))
+                               ((r/Err _) nil))))
+                     (if (and r1 r2) "OK" "BAD_OBJSTM"))) b))))
+
 ;; Entry point.
 ;; Runs every hostile case under a per-case budget in ns.
 (def- run-all ((budget i64)) -> str (!io !try)
   (let* ((a (crafted budget)) (b (writer-cap budget)) (c (truncations (sample-doc) 0 nil budget))
-         (d (content-ref-cases budget)) (all (append a (append b (append c d)))) (ok (count-true all 0)))
+         (d (content-ref-cases budget)) (e (codec-hardening-cases budget))
+         (all (append a (append b (append c (append d e))))) (ok (count-true all 0)))
     (if (fx= ok (length all)) (cat "ALL_TESTS_PASSED hostile=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " hostile cases"))))
 
 ;; Entry point: 5 ms per case.

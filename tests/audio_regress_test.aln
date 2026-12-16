@@ -542,6 +542,48 @@
             (cons (match rf64-b ((res/Ok wi) (and (fx= (wav/wavinfo-frames wi) 0) (member "JUNK" (wav/wavinfo-chunks wi)))) (_ nil))
                   "w6 RF64 0-byte data must not drop trailing JUNK chunk")))))
 
+;; Builds n synthetic cuesheet tracks for 8-bit count clamping tests.
+(def- mk-cue-tracks ((i i64) (n i64) (acc (list fm/CueTrack))) -> (list fm/CueTrack)
+  (if (fx>= i n) (reverse acc)
+    (mk-cue-tracks (fx+ i 1) n (cons (fm/make-cuetrack (fx* i 100) (fxand (fx+ i 1) 255) "" t nil nil) acc))))
+
+;; Builds n synthetic cuesheet index points for 8-bit count clamping tests.
+(def- mk-cue-indexes ((i i64) (n i64) (acc (list fm/CueIndex))) -> (list fm/CueIndex)
+  (if (fx>= i n) (reverse acc)
+    (mk-cue-indexes (fx+ i 1) n (cons (fm/make-cueindex (fx* i 10) (fxand i 255)) acc))))
+
+;; Verifies cuesheet-block clamps track and index counts to 255 (RFC 9639 8-bit max) without mod-256 wraparound.
+(def- check-cuesheet-clamp () -> str
+  (let* ((si (fm/make-streaminfo 4096 4096 0 0 44100 2 16 0 (bytes-from-tvec (u8-vec-make 16 0) 0 16)))
+         (cs256 (fm/make-cuesheet "CAT" 0 nil (mk-cue-tracks 0 256 nil)))
+         (blk256 (fm/cuesheet-block cs256 t))
+         (rt256 (fm/parse-meta (cat "fLaC" (fm/streaminfo-block si nil) blk256)))
+         (tr-idx256 (fm/make-cuetrack 0 1 "" t nil (mk-cue-indexes 0 256 nil)))
+         (tr-next (fm/make-cuetrack 1000 2 "" t nil nil))
+         (cs-idx (fm/make-cuesheet "CAT" 0 nil (list tr-idx256 tr-next)))
+         (blk-idx (fm/cuesheet-block cs-idx t))
+         (rt-idx (fm/parse-meta (cat "fLaC" (fm/streaminfo-block si nil) blk-idx))))
+    (fails (list (cons (fx= (byte blk256 (fx+ 4 395)) 255) "cuesheet >255 tracks wrapped count byte")
+                 (cons (fx= (len blk256) (fx+ 4 (fx+ 396 (fx* 255 36)))) "cuesheet >255 tracks length mismatch")
+                 (cons (match rt256
+                         ((res/Ok m)
+                          (let* ((ts (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m))))
+                                 (last-tr (car (reverse ts))))
+                            (and (fx= (len (fm/flacmeta-cuesheets m)) 1)
+                                 (fx= (len ts) 255)
+                                 (fx= (fm/cuetrack-number last-tr) 0)
+                                 (fx= (fm/cuetrack-offset last-tr) 25500))))
+                         ((res/Err _) nil))
+                       "cuesheet 256 tracks did not roundtrip to 255 preserving lead-out track")
+                 (cons (match rt-idx
+                         ((res/Ok m)
+                          (let ((ts (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m)))))
+                            (and (fx= (len ts) 2)
+                                 (fx= (len (fm/cuetrack-indexes (car ts))) 255)
+                                 (fx= (fm/cuetrack-number (car (cdr ts))) 2))))
+                         ((res/Err _) nil))
+                       "cuesheet >255 indexes wrapped or corrupted following track")))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -554,6 +596,7 @@
                                     ((equal name "l1") (check-l1)) ((equal name "w1") (check-w1)) ((equal name "w2") (check-w2))
                                     ((equal name "w3") (check-w3)) ((equal name "w4") (check-w4)) ((equal name "w5") (check-w5))
                                     ((equal name "w6") (check-w6))
+                                    ((equal name "cuesheet-clamp") (check-cuesheet-clamp))
                                     (t "unknown check"))))))
     (cond ((equal name "h3") (check-h3))
           ((eq (at r 0) 'ok) (at r 1))
@@ -561,7 +604,7 @@
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)
