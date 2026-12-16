@@ -900,7 +900,7 @@
              ((fx= (fx+ i 2) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
              ((_cu/utf8-cont-p (byte buf (fx+ i 2))) (utf8-scan buf (fx+ i 3) n run-start acc))
-             (t (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))))
+             (t (utf8-scan buf (fx+ i 2) n (fx+ i 2) (utf8-push-bad buf i run-start acc)))))
           ((and (fx>= b0 240) (fx<= b0 244))
            (cond
              ((fx= (fx+ i 1) n)
@@ -910,11 +910,11 @@
              ((fx= (fx+ i 2) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
              ((not (_cu/utf8-cont-p (byte buf (fx+ i 2))))
-              (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))
+              (utf8-scan buf (fx+ i 2) n (fx+ i 2) (utf8-push-bad buf i run-start acc)))
              ((fx= (fx+ i 3) n)
               (cons (bytes-concat (reverse (if (fx> i run-start) (cons (sub buf run-start i) acc) acc))) (sub buf i n)))
              ((_cu/utf8-cont-p (byte buf (fx+ i 3))) (utf8-scan buf (fx+ i 4) n run-start acc))
-             (t (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))))
+             (t (utf8-scan buf (fx+ i 3) n (fx+ i 3) (utf8-push-bad buf i run-start acc)))))
           (t (utf8-scan buf (fx+ i 1) n (fx+ i 1) (utf8-push-bad buf i run-start acc)))))))
 
   ;; Flushes any remaining incomplete trailing UTF-8 bytes at end-of-stream as U+FFFD.

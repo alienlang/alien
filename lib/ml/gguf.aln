@@ -361,9 +361,21 @@
           (error (cat "gguf-encode: invalid or duplicate metadata key " (str k)))
           (enc-kvs (cdr kvs) (put seen k t) (cons (enc-kv kv) acc))))))
 
-  ;; Encodes the tensor infos for (name type dims data) entries at 32-byte aligned relative offsets,
+  ;; Validates and extracts general.alignment from metadata pairs (default 32, power of 2 in 1..16777216).
+  (def- (kv-alignment a) ((kvs (list a))) -> i64
+    (if (null kvs)
+      32
+      (let ((kv (car kvs)))
+        (if (and (pairp kv) (equal (car kv) "general.alignment"))
+          (let ((al (cdr kv)))
+            (if (and (fixnump al) (fx> al 0) (fx<= al 16777216) (fx= (fxand al (fx- al 1)) 0))
+              al
+              (error "gguf-encode: bad general.alignment")))
+          (kv-alignment (cdr kvs))))))
+
+  ;; Encodes the tensor infos for (name type dims data) entries at align-byte aligned relative offsets,
   ;; validating rank, unique names, and exact payload byte length.
-  (def- enc-infos ((ts (list (list any))) (off i64) (seen (map str bool)) (acc (list str))) -> (list str)
+  (def- enc-infos ((ts (list (list any))) (off i64) (align i64) (seen (map str bool)) (acc (list str))) -> (list str)
     (if (null ts) (reverse acc)
       (let* ((te (car ts))
              (nm (nth 0 te))
@@ -383,26 +395,33 @@
            (let ((info (bytes-concat (append (list (enc-str nm) (bytes-u32 nd))
                                              (append (enc-dims dims nil)
                                                      (list (bytes-u32 ty) (bytes-u64 off)))))))
-             (enc-infos (cdr ts) (fx* 32 (fx/ (fx+ (fx+ off nb) 31) 32)) (put seen nm t) (cons info acc))))))))
+             (enc-infos (cdr ts) (fx* align (fx/ (fx+ (fx+ off nb) (fx- align 1)) align)) align (put seen nm t) (cons info acc))))))))
 
-  ;; Zero padding that brings n up to a multiple of 32.
-  (def- pad32 ((n i64)) -> str
-    (let ((r (fxmod n 32))
-          (z8 (bytes-u64 0)))
-      (if (fx= r 0) "" (sub (bytes-concat (list z8 z8 z8 z8)) 0 (fx- 32 r)))))
+  ;; Builds n zero bytes in O(log n) doubling steps.
+  (def- zero-bytes ((n i64) (unit str) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (bytes-concat acc)
+      (zero-bytes (fxshr n 1) (if (fx> n 1) (cat unit unit) unit)
+                  (if (fx= (fxand n 1) 1) (cons unit acc) acc))))
 
-  ;; Concatenates tensor data with 32-byte padding between tensors.
-  (def- enc-data ((ts (list (list any))) (acc (list str))) -> (list str)
+  ;; Zero padding that brings n up to a multiple of align.
+  (def- pad-align ((n i64) (align i64)) -> str
+    (let ((r (fxmod n align)))
+      (if (fx= r 0) "" (zero-bytes (fx- align r) (bytes-byte 0) nil))))
+
+  ;; Concatenates tensor data with align-byte padding between tensors.
+  (def- enc-data ((ts (list (list any))) (align i64) (acc (list str))) -> (list str)
     (if (null ts) (reverse acc)
-      (let ((d (nth 3 (car ts)))) (enc-data (cdr ts) (cons (pad32 (len d)) (cons d acc))))))
+      (let ((d (nth 3 (car ts)))) (enc-data (cdr ts) align (cons (pad-align (len d) align) (cons d acc))))))
 
   ;; Encodes a GGUF v3 image from metadata pairs and (name type dims data-bytes) tensor entries.
   (def gguf-encode ((kvs (list any)) (tensors (list (list any)))) -> str
     (let* ((head (bytes-concat (list "GGUF" (bytes-u32 3) (bytes-u64 (length tensors)) (bytes-u64 (length kvs)))))
            (meta (bytes-concat (enc-kvs kvs (map) nil)))
-           (infos (bytes-concat (enc-infos tensors 0 (map) nil)))
+           (align (kv-alignment kvs))
+           (infos (bytes-concat (enc-infos tensors 0 align (map) nil)))
            (pre (cat head (cat meta infos))))
-      (cat pre (cat (pad32 (len pre)) (bytes-concat (enc-data tensors nil))))))
+      (cat pre (cat (pad-align (len pre) align) (bytes-concat (enc-data tensors align nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Llama configuration and loading
