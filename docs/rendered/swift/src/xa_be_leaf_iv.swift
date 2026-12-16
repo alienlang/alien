@@ -1892,8 +1892,8 @@ func xaBeLeafIvRoLoad(_ st: Any?, _ env: Any?, _ cfg: Any?, _ op: Any?, _ dty: A
         } else if (k == "vec" &&
             dty == "val" &&
             off >= 11 &&
-            ((off - 11) & 7) == 0 &&
-            ((off - 11) >> 3) < nth(1, re)) {
+            off < (11 + (8 * nth(1, re))) &&
+            ((off - 11) & 7) == 0) {
             return xaBeLeafIvConst(8 * nth((off - 11) >> 3, nth(4, re)))
         } else {
             return nil

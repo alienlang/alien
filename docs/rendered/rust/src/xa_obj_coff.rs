@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 144 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1237,7 +1237,44 @@ pub fn xa_be_x64_leaf_cnt_i64(params: Val, n: Val) -> Val {
 }
 
 /// Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
+/// Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) register args
+/// into ONE `mov/or` chain in `rax` followed by ONE `shr rax, 56|60; or r11, rax` (works on both SysV and Win64
+/// using only `rax`, saving 10 B + 1 branch per additional pointer/u64 parameter).
+// local
+fn xa_be_x64_leaf_chk_or_grp(params: Val, pos: Val, gi: Val, win64_p: Val, ptr56_p: Val, seen: Val, acc: Val) -> Val {
+    if params.is_none() {
+        if al_truthy(&(seen)) {
+            cons(vec![25, 11, 0], cons(vec![35, 0, (if al_truthy(&(ptr56_p)) { 56 } else { 60 })], acc))
+        } else {
+            acc
+        }
+    } else {
+        let fty = xa_be_x64_param_fty(head(params));
+        if (fty == "f64") {
+            xa_be_x64_leaf_chk_or_grp(tail(params), al_wrap((pos + 1)), gi, win64_p, ptr56_p, seen, acc)
+        } else {
+            let reg = if al_truthy(&(win64_p)) {
+                nth(pos, vec![1, 2, 8, 9])
+            } else {
+                nth(gi, vec![7, 6, 2, 1, 8, 9])
+            };
+            let hit = if al_truthy(&(ptr56_p)) {
+                ((fty == "leaf-ptr56") || (fty == "leaf-rawptr56"))
+            } else {
+                ((fty == "u64") || (fty == "c-ptr"))
+            };
+            let a1 = if al_truthy(&(hit)) {
+                (if al_truthy(&(seen)) { cons(vec![25, 0, reg], acc) } else { cons(vec![1, 0, reg], acc) })
+            } else {
+                acc
+            };
+            xa_be_x64_leaf_chk_or_grp(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, ptr56_p, (if al_truthy(&(seen)) { seen } else { hit }), a1)
+        }
+    }
+}
+
 /// On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
+/// Checks only `i64`/`int` signed 61-bit args (`ptr56` and `u64`/`c-ptr` groups are coalesced upfront by `chk-or-grp`).
 pub fn xa_be_x64_leaf_chk_loop_td(params: Val, pos: Val, gi: Val, win64_p: Val, use_bias: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
@@ -1265,15 +1302,6 @@ pub fn xa_be_x64_leaf_chk_loop_td(params: Val, pos: Val, gi: Val, win64_p: Val, 
                 let __th_5 = cons(vec![27, 0, reg], __th_4);
                 let __th_6 = cons(vec![25, 11, 0], __th_5);
                 xa_be_x64_leaf_chk_loop_td(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, use_bias, __th_6)
-            } else if ((fty == "u64") || (fty == "c-ptr") || (fty == "leaf-ptr56") || (fty == "leaf-rawptr56")) {
-                let __th_1 = acc;
-                let __th_2 = cons(vec![1, 0, reg], __th_1);
-                let __th_3 = cons(
-                    vec![35, 0, (if ((fty == "leaf-ptr56") || (fty == "leaf-rawptr56")) { 56 } else { 60 })],
-                    __th_2
-                );
-                let __th_4 = cons(vec![25, 11, 0], __th_3);
-                xa_be_x64_leaf_chk_loop_td(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, use_bias, __th_4)
             } else {
                 xa_be_x64_leaf_chk_loop_td(tail(params), al_wrap((pos + 1)), al_wrap((gi + 1)), win64_p, use_bias, acc)
             }
@@ -1314,15 +1342,6 @@ fn xa_be_x64_leaf_chk_i64_or_loop(params: Val, gi: Val, seen_i64: Val, acc: Val)
                     cons(vec![148, 0, reg, 10, 0, 0], acc)
                 };
                 xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), true, a1)
-            } else if ((fty == "u64") || (fty == "c-ptr") || (fty == "leaf-ptr56") || (fty == "leaf-rawptr56")) {
-                let a1 = cons(
-                    vec![25, 11, 9],
-                    cons(
-                        vec![35, 9, (if ((fty == "leaf-ptr56") || (fty == "leaf-rawptr56")) { 56 } else { 60 })],
-                        cons(vec![1, 9, reg], acc)
-                    )
-                );
-                xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, a1)
             } else {
                 xa_be_x64_leaf_chk_i64_or_loop(tail(params), al_wrap((gi + 1)), seen_i64, acc)
             }
@@ -1376,11 +1395,14 @@ pub fn xa_be_x64_leaf_nn_test_rax(params: Val, gi: Val, seen: Val, acc: Val) -> 
     }
 }
 
-/// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
+/// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
+/// coalesces all `ptr56` args into 1 shift+branch and all `u64`/`c-ptr` args into 1 shift+branch before `i64`/`int`.
 pub fn xa_be_x64_leaf_chk_args_td(params: Val, win64_p: Val, acc: Val) -> Val {
+    let a_p = xa_be_x64_leaf_chk_or_grp(params, 0, 0, win64_p, true, None, acc);
+    let a_u = xa_be_x64_leaf_chk_or_grp(params, 0, 0, win64_p, None, None, a_p);
     let ni64 = xa_be_x64_leaf_cnt_i64(params, 0);
     let use_bias = (ni64 >= 2);
-    let a0 = (if al_truthy(&(use_bias)) { cons(vec![4, 10, 1152921504606846976], acc) } else { acc });
+    let a0 = (if al_truthy(&(use_bias)) { cons(vec![4, 10, 1152921504606846976], a_u) } else { a_u });
     if (al_truthy(&(use_bias)) && (!al_truthy(&(win64_p))) && (xa_be_x64_leaf_cnt_gpr(params, 0) <= 5)) {
         xa_be_x64_leaf_chk_i64_or_loop(params, 0, None, a0)
     } else {

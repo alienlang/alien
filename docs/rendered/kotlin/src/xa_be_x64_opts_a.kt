@@ -4127,7 +4127,13 @@ fun xaBeX64XsPeep(ir: Any?, fr: Any?, hasFpGetP: Any?, safeSlotMin: Any?): Any? 
                 xaBeX64XsBwd(reverse(f), 65535L, null, null)
             }
         }
-        return xaBeX64XsDepBreak(xaBeX64FcmpBrOpt(s1, null), null, null)
+        val pm = xaBeX64XsPostMask(s1, 0L)
+        val s2 = if ((pm and 1L) == 0L) s1 else xaBeX64FcmpBrOpt(s1, null)
+        if ((pm and 2L) == 0L) {
+            return s2
+        } else {
+            return xaBeX64XsDepBreak(s2, null, null)
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 292 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 297 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3217,38 +3217,124 @@ def xa_air_sroa_vg_name_in_p(ns):
 def xa_air_opt_sroa_fn(fn):
     return xa_air_opt_sroa_fn_dk(fn, None)
 
-# Data-kind table for a multi-block inline candidate. An `-O2` (`loop-opt`) user callee is marked `rt-ok`, admitting
-# the boxing and checked-read slow paths of its inlined struct reads (`xa-air-opt-sroa-inl-rt-p`). It is also marked
-# `trap-ok`, so the AIR-H inliner clones its `trap` exits as the x86-64 M4b inliner does, when those exits are all
-# `cold` (typed-parameter unboxing), the callee returns a record it allocates (a constructor or wrapper whose record
-# SROA can then replace in the caller), or it is tiny (at most 40 instructions: a guarded struct consumer such as a
-# point sum). Larger callees with error exits stay out of line, so hot callers keep their inline budget. Generated
-# struct accessors and updaters (`__xa_sv` first parameter) keep their out-of-line cold error path, and runtime
-# routines (no `loop-opt`) keep the stricter rule.
+# True when `rn` is one of the compact read-only `bytes-*-at` runtime helpers eligible for AIR-H inlining.
+# local
+def xa_air_sroa_bytes_rt_name_p(rn):
+    return al_or(
+        xa_word_rt_f64_p(rn),
+        lambda: (al_equal(rn, "rt_b_bytes_u64_at") or al_equal(rn, "rt_b_bytes_i64_at"))
+    )
+
+# True when `insts[i..n)` contains a `call.rt` to a compact read-only `bytes-*-at` helper.
+# local
+def xa_air_sroa_insts_bytes_rt_p(insts: list[Any], i: int, n: int):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        if (al_equal(op, "call.rt") and
+            al_truthy(xa_air_sroa_bytes_rt_name_p(xa_air_v_callee_name(xa_air_inst_args(ins))))):
+            return True
+        else:
+            return xa_air_sroa_insts_bytes_rt_p(insts, al_wrap((i + 1)), n)
+
+# True when any block in `blocks[b..nb)` calls a compact read-only `bytes-*-at` helper.
+# local
+def xa_air_sroa_has_bytes_rt_p(blocks: list[Any], b: int, nb: int):
+    if (b >= nb):
+        return None
+    else:
+        iv = xa_air_blk_insts(al_vec_ref(blocks, b))
+        if al_truthy(xa_air_sroa_insts_bytes_rt_p(iv, 0, al_len(iv))):
+            return True
+        else:
+            return xa_air_sroa_has_bytes_rt_p(blocks, al_wrap((b + 1)), nb)
+
+# Pre-computed 6-slot `(vec dk dk-rt dk-rt-trap dk-mv dk-rt-mv dk-rt-trap-mv)` pack avoiding per-fn HAMT copies.
+def xa_air_opt_sroa_inl_kinds_pack(data_kinds):
+    d1 = map_put(data_kinds, sym("rt-ok"), True)
+    d2 = map_put(d1, sym("trap-ok"), True)
+    d3 = map_put(data_kinds, sym("mv-rt"), True)
+    d4 = map_put(d1, sym("mv-rt"), True)
+    d5 = map_put(d2, sym("mv-rt"), True)
+    return [data_kinds, d1, d2, d3, d4, d5]
+
+# Data-kind table for a multi-block inline candidate using pre-built `dk-pack`: checks `nb <= 7` and `ni <= 75` in
+# O(nb) before scanning for `bytes-*-at` calls, so oversized callees reject in O(1) without touching their instructions.
+def xa_air_opt_sroa_inl_kinds_fast(fn, dk_pack, mv_p):
+    off = (3 if al_truthy(mv_p) else 0)
+    p0 = head(xa_air_fn_params(fn))
+    attrs = xa_air_fn_attrs(fn)
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    if ((not al_truthy(xa_air_opt_licm_tag_p(attrs, "loop-opt"))) or
+        (pairp(p0) and
+            al_equal((lambda pn: (pn if stringp(pn) else str(pn)))(xa_air_v_param_name(p0)), "__xa_sv"))):
+        return al_vec_ref(dk_pack, off)
+    else:
+        sz_ok = (
+            al_bool((nb <= 7)) and
+            (
+                al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "opt-size")))) and
+                al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "wasm-compact"))))
+            )
+        )
+        ni = (xa_air_opt_h_inline_count_insts_blks(blocks, 0, nb, 0) if al_truthy(sz_ok) else -1)
+        has_b = (
+            (xa_air_sroa_has_bytes_rt_p(blocks, 0, nb) if (ni <= 75) else None)
+            if al_truthy(sz_ok)
+            else None
+        )
+        trap_p = al_or(
+            xa_air_sroa_traps_cold_p(blocks, 0, nb),
+            lambda: al_or(
+                xa_air_sroa_returns_fresh_p(blocks, 0, nb),
+                lambda: al_bool(((ni if (ni >= 0) else xa_air_opt_h_inline_count_insts_blks(blocks, 0, nb, 0)) <= 40))
+            )
+        )
+        base = al_vec_ref(dk_pack, al_wrap((off + (2 if al_truthy(trap_p) else 1))))
+        if al_truthy(has_b):
+            return map_put(base, sym("bytes-rt-ok"), True)
+        else:
+            return base
+
+# Single-candidate data-kind table avoiding 6-slot pack allocation for non-batched callers (SROA closure screening).
 def xa_air_opt_sroa_inl_kinds(fn, data_kinds):
     p0 = head(xa_air_fn_params(fn))
     attrs = xa_air_fn_attrs(fn)
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
-    sz_p = al_or(
-        xa_air_v_has_attr_p(attrs, "opt-size"),
-        lambda: xa_air_v_has_attr_p(attrs, "wasm-compact")
-    )
     if ((not al_truthy(xa_air_opt_licm_tag_p(attrs, "loop-opt"))) or
-        (pairp(p0) and al_equal(str(xa_air_v_param_name(p0)), "__xa_sv"))):
+        (pairp(p0) and
+            al_equal((lambda pn: (pn if stringp(pn) else str(pn)))(xa_air_v_param_name(p0)), "__xa_sv"))):
         return data_kinds
     else:
-        ni = xa_air_opt_h_inline_count_insts_blks(blocks, 0, nb, 0)
-        d1 = map_put(data_kinds, sym("rt-ok"), True)
-        d2 = (
-            map_put(d1, sym("bytes-rt-ok"), True)
-            if ((not al_truthy(sz_p)) and (nb <= 7) and (ni <= 75))
-            else d1
+        sz_ok = (
+            al_bool((nb <= 7)) and
+            (
+                al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "opt-size")))) and
+                al_bool((not al_truthy(xa_air_v_has_attr_p(attrs, "wasm-compact"))))
+            )
         )
-        if (al_truthy(xa_air_sroa_traps_cold_p(blocks, 0, nb)) or
-            al_truthy(xa_air_sroa_returns_fresh_p(blocks, 0, nb)) or
-            (ni <= 40)):
-            return map_put(d2, sym("trap-ok"), True)
+        ni = (xa_air_opt_h_inline_count_insts_blks(blocks, 0, nb, 0) if al_truthy(sz_ok) else -1)
+        has_b = (
+            (xa_air_sroa_has_bytes_rt_p(blocks, 0, nb) if (ni <= 75) else None)
+            if al_truthy(sz_ok)
+            else None
+        )
+        trap_p = al_or(
+            xa_air_sroa_traps_cold_p(blocks, 0, nb),
+            lambda: al_or(
+                xa_air_sroa_returns_fresh_p(blocks, 0, nb),
+                lambda: al_bool(((ni if (ni >= 0) else xa_air_opt_h_inline_count_insts_blks(blocks, 0, nb, 0)) <= 40))
+            )
+        )
+        d1 = map_put(data_kinds, sym("rt-ok"), True)
+        d2 = (map_put(d1, sym("trap-ok"), True) if al_truthy(trap_p) else d1)
+        if al_truthy(has_b):
+            return map_put(d2, sym("bytes-rt-ok"), True)
         else:
             return d2
 
@@ -3301,10 +3387,7 @@ def xa_air_opt_sroa_inl_rt_p(rt_name, data_kinds):
         xa_air_opt_h_inline_leaf_rt_p(rt_name),
         lambda: al_or(
             (
-                al_or(
-                    xa_word_rt_f64_p(rt_name),
-                    lambda: (al_equal(rt_name, "rt_b_bytes_u64_at") or al_equal(rt_name, "rt_b_bytes_i64_at"))
-                )
+                xa_air_sroa_bytes_rt_name_p(rt_name)
                 if (not (data_kinds.get(sym("bytes-rt-ok")) is None))
                 else None
             ),

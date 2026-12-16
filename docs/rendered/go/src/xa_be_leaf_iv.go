@@ -2191,9 +2191,9 @@ func xaBeLeafIvRoLoad(st any, env any, cfg any, op any, dty any, as any) any {
 		} else if (alEq(k, alSym("vec")) &&
 			alEqual(dty, "val") &&
 			(off >= 11) &&
-			((alWrap((off - 11)) & 7) == 0) &&
-			(alShr(alWrap((off - 11)), 3) < nth(1, re))) {
-			return xaBeLeafIvConst((8 * nth(alShr(alWrap((off - 11)), 3), nth(4, re))))
+			(off < (11 + (8 * nth(1, re)))) &&
+			(((off - 11) & 7) == 0)) {
+			return xaBeLeafIvConst((8 * nth(alShr((off - 11), 3), nth(4, re))))
 		} else {
 			return nil
 		}

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 140 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 142 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3812,33 +3812,62 @@ def xa_be_a64_leaf_clone_fp(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty):
 def xa_be_a64_leaf_clone(ir, flbl, c_sym, fixr, nargs, ret_ty):
     return xa_be_a64_leaf_clone_fp(ir, flbl, c_sym, fixr, nargs, 0, ret_ty)
 
+# Coalesce all `56`-bit pointer (`leaf-ptr56`/`leaf-rawptr56`) or `60`-bit unsigned (`u64`/`c-ptr`) AArch64 GPR args
+# into ONE `orr-r` chain (`x9`) + ONE `ubfm` + ONE `cbnz` (`first` = nil | single reg idx | `'many`).
+# local
+def xa_be_a64_leaf_chk_or_grp(ps, i, ptr56_p, first, slow, acc):
+    if (ps is None):
+        if (first is None):
+            return acc
+        elif numberp(first):
+            return cons(
+                [sym("cbnz"), 9, slow],
+                cons([sym("ubfm"), 9, first, (56 if al_truthy(ptr56_p) else 60), 63], acc)
+            )
+        else:
+            return cons([sym("cbnz"), 9, slow], cons([sym("ubfm"), 9, 9, (56 if al_truthy(ptr56_p) else 60), 63], acc))
+    else:
+        fty = xa_be_x64_param_fty(head(ps))
+        if al_equal(fty, "f64"):
+            return xa_be_a64_leaf_chk_or_grp(tail(ps), i, ptr56_p, first, slow, acc)
+        else:
+            hit = (
+                (al_equal(fty, "leaf-ptr56") or al_equal(fty, "leaf-rawptr56"))
+                if al_truthy(ptr56_p)
+                else (al_equal(fty, "u64") or al_equal(fty, "c-ptr"))
+            )
+            if (not al_truthy(hit)):
+                return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, first, slow, acc)
+            else:
+                if (first is None):
+                    return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, i, slow, acc)
+                elif numberp(first):
+                    return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, sym("many"), slow, cons([sym("orr-r"), 9, first, i], acc))
+                else:
+                    return xa_be_a64_leaf_chk_or_grp(tail(ps), al_wrap((i + 1)), ptr56_p, sym("many"), slow, cons([sym("orr-r"), 9, 9, i], acc))
+
 # Reject out-of-range integer/pointer args before touching any incoming C
 # register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 def xa_be_a64_leaf_check_args(ps, i, slow, acc):
+    a0 = xa_be_a64_leaf_chk_or_grp(ps, i, True, None, slow, acc)
+    a1 = xa_be_a64_leaf_chk_or_grp(ps, i, None, None, slow, a0)
+    return xa_be_a64_leaf_check_i64(ps, i, slow, a1)
+
+# local
+def xa_be_a64_leaf_check_i64(ps, i, slow, acc):
     if (ps is None):
         return acc
     else:
         fty = xa_be_x64_param_fty(head(ps))
         if al_equal(fty, "f64"):
-            return xa_be_a64_leaf_check_args(tail(ps), i, slow, acc)
+            return xa_be_a64_leaf_check_i64(tail(ps), i, slow, acc)
         else:
-            a = (cons([sym("bcond"), "ne", slow], cons([sym("cmp-r"), i, 9], cons([sym("sbfm"), 9, i, 0, 60], acc))) if (al_equal(fty, "i64") or al_equal(fty, "int")) else (cons(
-                [sym("cbnz"), 9, slow],
-                cons(
-                    [
-                        sym("ubfm"),
-                        9,
-                        i,
-                        (56 if (al_equal(fty, "leaf-ptr56") or al_equal(fty, "leaf-rawptr56")) else 60),
-                        63
-                    ],
-                    acc
-                )
-            ) if (al_equal(fty, "u64") or
-                al_equal(fty, "c-ptr") or
-                al_equal(fty, "leaf-ptr56") or
-                al_equal(fty, "leaf-rawptr56")) else acc))
-            return xa_be_a64_leaf_check_args(tail(ps), al_wrap((i + 1)), slow, a)
+            a = (
+                cons([sym("bcond"), "ne", slow], cons([sym("cmp-r"), i, 9], cons([sym("sbfm"), 9, i, 0, 60], acc)))
+                if (al_equal(fty, "i64") or al_equal(fty, "int"))
+                else acc
+            )
+            return xa_be_a64_leaf_check_i64(tail(ps), al_wrap((i + 1)), slow, a)
 
 # Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`).
 def xa_be_a64_leaf_tag_args(ps, i, acc):

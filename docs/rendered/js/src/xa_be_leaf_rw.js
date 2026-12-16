@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 199 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2141,7 +2141,13 @@ function xaBeLeafRwR10m(ref, pn) {
       const tb1 = xaBeLeafRwBlk(r1, tgt);
       const mb = xaBeLeafRbMk(pn, xaBeLeafRbParams(pb1), xaAppendFast(xaBeLeafRbInsts(pb1), xaBeLeafRbInsts(tb1)), xaBeLeafRbTerm(tb1), xaBeLeafRbAttrs(pb1));
       const r2 = mapPut(xaBeLeafRwPutBlk(xaBeLeafRwDelBlk(r1, tgt), mb), "order", xaBeLeafRwListRm((r1.get("order") ?? null), tgt));
-      return xaBeLeafRwDirty(xaBeLeafRwLog(r2, [sym("r10m"), pn, tgt]));
+      const ex = (r1.get("r8ncro-excl") ?? null);
+      const r3 = (
+        (mapp(ex) && al_truthy((ex.get(tgt) ?? null)))
+          ? mapPut(r2, "r8ncro-excl", mapPut(mapPut(ex, tgt, null), pn, true))
+          : r2
+      );
+      return xaBeLeafRwDirty(xaBeLeafRwLog(r3, [sym("r10m"), pn, tgt]));
     }
   }
 }
@@ -2540,6 +2546,177 @@ function xaBeLeafRwR8e(ref, bn) {
         return sym("fail");
       } else {
         return xaBeLeafRwDirty(mapPut(r2, "ro-err-blks", mapPut((r2.get("ro-err-blks") ?? null), bn, true)));
+      }
+    }
+  }
+}
+
+/**
+ * True when runtime symbol `rs` is a scalar FFI read/write/ptr-add fallback (must be proved by R1/R3/R3w or
+ * remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
+ */
+function xaBeLeafRwScalarFfiFbP(rs) {
+  return (
+    al_bool((al_len(rs) > 11n)) &&
+    (
+      al_equal(rs, "rt_ffi_read_u8") ||
+      (
+        al_equal(rs, "rt_ffi_read_i32") ||
+        (
+          al_equal(rs, "rt_ffi_read_u32") ||
+          (
+            al_equal(rs, "rt_ffi_read_u32_be") ||
+            (
+              al_equal(rs, "rt_ffi_read_i64") ||
+              (
+                al_equal(rs, "rt_ffi_read_i64_fx") ||
+                (
+                  al_equal(rs, "rt_ffi_read_u64_be") ||
+                  (
+                    al_equal(rs, "rt_ffi_read_f32") ||
+                    (
+                      al_equal(rs, "rt_ffi_read_f64") ||
+                      (
+                        al_equal(rs, "rt_ffi_write_u8") ||
+                        (
+                          al_equal(rs, "rt_ffi_write_i32") ||
+                          (
+                            al_equal(rs, "rt_ffi_write_u32_be") ||
+                            (
+                              al_equal(rs, "rt_ffi_write_i64") ||
+                              (
+                                al_equal(rs, "rt_ffi_write_u64_be") ||
+                                (
+                                  al_equal(rs, "rt_ffi_write_f32") ||
+                                  (al_equal(rs, "rt_ffi_write_f64") || al_equal(rs, "rt_ffi_ptr_add"))
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback. */
+function xaBeLeafRwExclRtP(rs) {
+  return (stringp(rs) ? (al_equal(rs, "rt_div_zero") ? true : xaBeLeafRwScalarFfiFbP(rs)) : null);
+}
+
+/** True when instruction list `is` contains a scalar FFI fallback call or `rt_div_zero` (any `xa-air-v-callee-name` encoding). */
+function xaBeLeafRwHasExclCallP(is) {
+  if ((is === null)) {
+    return null;
+  } else if ((al_equal(xaBeLeafRwOp(head(is)), "call.rt") &&
+    al_truthy(xaBeLeafRwExclRtP(xaAirVCalleeName(xaAirInstArgs(head(is))))))) {
+    return true;
+  } else {
+    return xaBeLeafRwHasExclCallP(tail(is));
+  }
+}
+
+/** True when terminator `tm` is an `R8ncro`-excluded `"div0"` trap or `tailcall.rt` targeting `rt_div_zero`/scalar FFI. */
+function xaBeLeafRwExclTermP(tm) {
+  return (
+    al_equal(xaBeLeafRwTrapKind(tm), "div0")
+      ? true
+      : (
+        al_equal(al_str(xaAirTermOp(tm)), "tailcall.rt")
+          ? xaBeLeafRwExclRtP(xaAirVCalleeName(xaAirTermArgs(tm)))
+          : null
+      )
+  );
+}
+
+/** True when block `b` carries an `R8ncro`-excluded `div0` trap, `rt_div_zero`, or scalar FFI fallback call/tailcall. */
+function xaBeLeafRwR8ncroExclBlkP(b) {
+  return (
+    al_truthy(b)
+      ? al_or(xaBeLeafRwExclTermP(xaBeLeafRbTerm(b)), () => xaBeLeafRwHasExclCallP(xaBeLeafRbInsts(b)))
+      : null
+  );
+}
+
+/** Collect into `acc` (`bn -> t`) every block in `order` carrying an `R8ncro`-excluded `div0`/scalar-FFI site. */
+function xaBeLeafRwExclBlks(ref, order, acc) {
+  if ((order === null)) {
+    return acc;
+  } else {
+    const bn = head(order);
+    const b = xaBeLeafRwBlk(ref, bn);
+    return xaBeLeafRwExclBlks(ref, tail(order), (al_truthy(xaBeLeafRwR8ncroExclBlkP(b)) ? mapPut(acc, bn, true) : acc));
+  }
+}
+
+/** Propagate `"r8ncro-excl"` across a block split (`bn` -> prefix `bn` + continuation `cn` in `R9g`/`R5aloop`/`R17`). */
+function xaBeLeafRwExclSplit(ref, bn, cn) {
+  const ex = (ref.get("r8ncro-excl") ?? null);
+  if ((!(mapp(ex) && al_truthy((ex.get(bn) ?? null))))) {
+    return ref;
+  } else {
+    const bk = xaBeLeafRwR8ncroExclBlkP(xaBeLeafRwBlk(ref, bn));
+    const ck = xaBeLeafRwR8ncroExclBlkP(xaBeLeafRwBlk(ref, cn));
+    return mapPut(ref, "r8ncro-excl", mapPut(mapPut(ex, bn, (al_truthy(bk) ? true : null)), cn, ((al_truthy(ck) || (!al_truthy(bk))) ? true : null)));
+  }
+}
+
+/** True when any active block name in `ex` (`bn -> t`) has been deleted from `ref`. */
+function xaBeLeafRwExclMissingP(ref, ex) {
+  if ((!mapp(ex))) {
+    return null;
+  } else {
+    return xaBeLeafRwExclMissingKs(ref, ex, mapKeys(ex));
+  }
+}
+
+function xaBeLeafRwExclMissingKs(ref, ex, ks) {
+  if ((ks === null)) {
+    return null;
+  } else if ((al_truthy((ex.get(head(ks)) ?? null)) && (xaBeLeafRwBlk(ref, head(ks)) === null))) {
+    return true;
+  } else {
+    return xaBeLeafRwExclMissingKs(ref, ex, tail(ks));
+  }
+}
+
+/**
+ * (R8ncro) Read-only general cold-arm bailout: rewrites a non-entry block `bn` with `wr-touched[bn] == false`
+ * (only pure ALU, constant-offset private stack scratch, and read-only GPR integer loads may precede `bn`; zero
+ * foreign stores, `l.memcpy`, FP ops, `l.popcnt`, unwitnessed divisions, or calls) to `(trap "leaf_bail")` and
+ * records `bn` in `"ro-err-blks"` for per-exit AIR and dual-label MIR 3-state lattice verification. Unconditionally
+ * refuses any block (or pruned dominated subgraph) containing `"div0"`, `rt_div_zero`, or a scalar FFI fallback,
+ * and unions all live excluded block names into `"r8ncro-excl"` so downstream replay/shared-prefix steps reject
+ * any transitive pruning of excluded blocks across resumed rounds.
+ */
+function xaBeLeafRwR8ncRo(ref, bn) {
+  const ord = (ref.get("order") ?? null);
+  const b = ((pairp(ord) && (!(al_equal(bn, head(ord))))) ? xaBeLeafRwBlk(ref, bn) : null);
+  const tm = (al_truthy(b) ? xaBeLeafRbTerm(b) : null);
+  if (((b === null) || al_truthy(xaBeLeafRwBailTermP(tm)) || al_truthy(xaBeLeafRwR8ncroExclBlkP(b)))) {
+    return sym("fail");
+  } else {
+    const rt = xaBeLeafRwTouchedCore(ref, true);
+    const ref1 = head(rt);
+    const wt = tail(rt);
+    if (wt.has(bn)) {
+      return sym("fail");
+    } else {
+      const ex0 = (ref1.get("r8ncro-excl") ?? null);
+      const ex1 = xaBeLeafRwExclBlks(ref1, (ref1.get("order") ?? null), (mapp(ex0) ? ex0 : new Map()));
+      const r2 = xaBeLeafRwPrune(xaBeLeafRwLog(xaBeLeafRwPutBlk(ref1, xaBeLeafRbMk(bn, xaBeLeafRbParams(b), null, xaBeLeafRwBailTerm(), xaBeLeafRbAttrs(b))), [sym("r8"), bn]));
+      if (((!al_truthy(xaBeLeafRwHasRetP(r2))) || al_truthy(xaBeLeafRwExclMissingP(r2, ex1)))) {
+        return sym("fail");
+      } else {
+        return xaBeLeafRwDirty(mapPut(mapPut(r2, "ro-err-blks", mapPut((r2.get("ro-err-blks") ?? null), bn, true)), "r8ncro-excl", ex1));
       }
     }
   }
@@ -3000,7 +3177,7 @@ function xaBeLeafRwR17Commit(ref, bn, b, pre, post, dn, preIs, preTm, newBlks, j
   const r1 = xaBeLeafRwPutBlk(ref, xaBeLeafRbMk(bn, xaBeLeafRbParams(b), xaAppendFast(pre, preIs), preTm, xaBeLeafRbAttrs(b)));
   const pb = xaBeLeafRwR17PutBs(r1, newBlks, null, null);
   const r3 = xaBeLeafRwPutBlk(nth(0n, pb), xaBeLeafRbMk(jn, [[dn, jty, null]], post, xaBeLeafRbTerm(b), null));
-  const r4 = mapPut(r3, "order", xaBeLeafRwSplice((r3.get("order") ?? null), bn, xaAppendFast(cons(bn, nth(1n, pb)), [jn])));
+  const r4 = xaBeLeafRwExclSplit(mapPut(r3, "order", xaBeLeafRwSplice((r3.get("order") ?? null), bn, xaAppendFast(cons(bn, nth(1n, pb)), [jn]))), bn, jn);
   return xaBeLeafRwDirty(xaBeLeafRwLog(r4, [sym("r17"), bn, jn, dn, xaBeLeafRwR17IsEffs(preIs, null), nth(2n, pb), bail]));
 }
 

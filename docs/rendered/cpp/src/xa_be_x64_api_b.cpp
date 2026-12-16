@@ -2431,10 +2431,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Precompute `xa-be-x64-r1w-blk-guard` for every block `0..nb-1` into a vector.
 // local
-[[nodiscard]] AlVal xa_be_x64_r1w_all_guards(auto blocks, auto b, auto nb, auto blkidx, auto pm0, auto ucm, auto vmap, auto loc_map, auto acc) {
+[[nodiscard]] AlVal xa_be_x64_r1w_all_guards(auto blocks, auto b, auto nb, auto blkidx, auto pm0, auto ucm, auto vmap, auto loc_map, auto acc, auto has_g) {
   if (b >= nb) {
-    return xa_air_list_to_vec(al_reverse(acc));
+    if (al_truthy(has_g)) {
+      return xa_air_list_to_vec(al_reverse(acc));
+    } else {
+      return nullptr;
+    }
   } else {
+    const auto g = xa_be_x64_r1w_blk_guard(al_vec_ref(blocks, b), blocks, blkidx, pm0, ucm, vmap, loc_map);
     return xa_be_x64_r1w_all_guards(
       blocks,
       al_fx_add(b, int64_t{1}),
@@ -2444,7 +2449,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       ucm,
       vmap,
       loc_map,
-      al_cons(xa_be_x64_r1w_blk_guard(al_vec_ref(blocks, b), blocks, blkidx, pm0, ucm, vmap, loc_map), acc)
+      al_cons(g, acc),
+      al_or(has_g, [&]() -> AlVal { return (!al_is_null(g)); })
     );
   }
 }
@@ -2464,13 +2470,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Guard fact map holding along edge `src -> dst` given `g-in` (`bid -> guard-map`) and `guards`.
 // local
 [[nodiscard]] AlVal xa_be_x64_r1w_edge_guards(auto src, auto dst, auto g_in, auto guards) {
-  const auto gb0 = al_get(g_in, src);
-  const auto gb = al_if(al_is_null(gb0), [&]() { return AlMap{}; }, [&]() { return gb0; });
-  const auto gd = al_vec_ref(guards, src);
-  if ((!al_is_null(gd)) && (dst == al_head(gd))) {
-    return xa_obj_x64_str_set(al_tail(gd), gb);
+  if (al_is_null(guards)) {
+    return AlMap{};
   } else {
-    return gb;
+    const auto gb0 = al_get(g_in, src);
+    const auto gb = al_if(al_is_null(gb0), [&]() { return AlMap{}; }, [&]() { return gb0; });
+    const auto gd = al_vec_ref(guards, src);
+    if ((!al_is_null(gd)) && (dst == al_head(gd))) {
+      return xa_obj_x64_str_set(al_tail(gd), gb);
+    } else {
+      return gb;
+    }
   }
 }
 
@@ -2586,18 +2596,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Initialize `g-in` (block 0 and every handler -> `(map)`) and solve forward intersection guard flow.
 // local
 [[nodiscard]] AlVal xa_be_x64_r1w_guard_flow(auto blocks, auto nb, auto blkidx, auto guards) {
-  return xa_be_x64_r1w_guard_flow_loop(
-    blocks,
-    nb,
-    blkidx,
-    guards,
-    xa_be_x64_r1w_gf_seed_handlers(
+  if (al_is_null(guards)) {
+    return AlMap{};
+  } else {
+    return xa_be_x64_r1w_guard_flow_loop(
       blocks,
-      int64_t{0},
       nb,
-      al_put(AlMap{}, int64_t{0}, AlMap{})
-    )
-  );
+      blkidx,
+      guards,
+      xa_be_x64_r1w_gf_seed_handlers(
+        blocks,
+        int64_t{0},
+        nb,
+        al_put(AlMap{}, int64_t{0}, AlMap{})
+      )
+    );
+  }
 }
 
 /// True when `op` is `l.mul`/`l.mul.ovf` with an immediate multiple of 8 (proves `aux.fx = 1` in MIR `imul-rri`/`imul-rr`).
@@ -3700,12 +3714,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_be_x64_r1w_param_ra_fn(auto fn, auto mfn, auto vmap, auto ra, auto fn_lbl_map, auto ipra_m) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = xa_air_v_nblks(blocks);
-  if ((nb == int64_t{0}) ||
-    (!(al_truthy(xa_be_x64_r1w_pneed_p(blocks, int64_t{0}, nb, int64_t{0}))))) {
+  if (nb == int64_t{0}) {
     return nullptr;
   } else {
     const auto pm0 = xa_be_x64_r1w_fix_params(xa_air_fn_params(fn), AlMap{});
-    if (al_len(pm0) == int64_t{0}) {
+    if ((al_len(pm0) == int64_t{0}) ||
+      (!(al_truthy(xa_be_x64_r1w_pneed_p(blocks, int64_t{0}, nb, int64_t{0}))))) {
       return nullptr;
     } else {
       const auto tm0 = xa_be_x64_r1w_pt_fix(blocks, nb, fn, pm0, AlMap{});
@@ -3737,6 +3751,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           ucm,
           vmap,
           loc_map,
+          nullptr,
           nullptr
         );
         const auto g_in = xa_be_x64_r1w_guard_flow(blocks, nb, blkidx, guards);

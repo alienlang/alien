@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1392,7 +1392,8 @@ def xa_air_opt_l_sr_bitcast(insts: list[Any], i: int, n: int, valtbl, blocks, ta
         if (al_truthy(ok2) and al_eq(xa_air_v_op_tag(src_op), sym("var")))
         else None
     )
-    s_ty = ("" if (s_var is None) else str(xa_air_v_op_type(src_op, valtbl)))
+    s_ty0 = ("" if (s_var is None) else xa_air_v_op_type(src_op, valtbl))
+    s_ty = (s_ty0 if stringp(s_ty0) else str(s_ty0))
     sd = (None if (s_var is None) else def_m.get(s_var))
     ci = (
         xa_air_opt_l_op_const_i64(src_op, ci64_m)
@@ -2514,6 +2515,7 @@ def xa_qs_marker_p(hd):
 
 # Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
 # `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt`, closed-world `mod-local` IPA, and `xa-air-pwf-ptw-par-prep` all run.
+# !caps: (!fs-ro !try)
 def xa_air_m4b_wproof_route(cmod, top_fn, prof, chk):
     sr = xa_air_l_scan_cmod(cmod, top_fn, None)
     sigs = (raise_err(tail(sr)) if al_truthy(xa_air_err_p(sr)) else nth(0, tail(sr)))

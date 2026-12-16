@@ -406,10 +406,9 @@ def xa_air_opt_pmap_inter_delta(k1s: XaAirOptStrList, k2, seen: dict[Any, Any], 
         if ((not al_truthy(xa_air_opt_lca_has_p(k, k2))) or (k in seen)):
             return xa_air_opt_pmap_inter_delta(tail(k1s), k2, seen, m1, m2, acc)
         else:
-            h1 = xa_sb_get(k, m1)
-            h2 = xa_sb_get(k, m2)
-            if ((not (h1 is None)) and (not (h2 is None)) and al_equal(tail(h1), tail(h2))):
-                return xa_air_opt_pmap_inter_delta(tail(k1s), k2, map_put(seen, k, True), m1, m2, xa_air_opt_pmap_put(acc, k, tail(h1)))
+            v1 = m1.get(k)
+            if al_equal(v1, m2.get(k)):
+                return xa_air_opt_pmap_inter_delta(tail(k1s), k2, map_put(seen, k, True), m1, m2, xa_air_opt_pmap_put(acc, k, v1))
             else:
                 return xa_air_opt_pmap_inter_delta(tail(k1s), k2, map_put(seen, k, True), m1, m2, acc)
 
