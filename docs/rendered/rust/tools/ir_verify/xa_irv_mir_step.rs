@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 110 fns, 0 structs | 3 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -2575,17 +2575,6 @@ pub fn xav_amir_catch_ret_tail_p(imap: XaiInstVec, idx: i64, end: i64) -> bool {
     }
 }
 
-/// Delete the `'fx` entries among keys `ks` of overflow map `ov`.
-pub fn xav_rslots_drop_fx_loop(ks: XaiIntList, ov: XaiRslotsOv) -> XaiRslotsOv {
-    if ks.is_none() {
-        ov
-    } else if al_eq(ov.get(head(ks)), sym("fx")) {
-        xav_rslots_drop_fx_loop(tail(ks), map_del(ov, head(ks)))
-    } else {
-        xav_rslots_drop_fx_loop(tail(ks), ov)
-    }
-}
-
 /// Raw-slot map without its `'fx` proofs (they become clean, i.e. tagged), for the registration edge of a handler.
 pub fn xav_rslots_drop_fx(rslots: XaiRslotsMap) -> XaiRslotsMap {
     if al_eq(rslots, 0) {
@@ -2598,7 +2587,17 @@ pub fn xav_rslots_drop_fx(rslots: XaiRslotsMap) -> XaiRslotsMap {
         let ov = tail(tail(rslots));
         let nw0 = xav_rs_word_drop_fx(w0, w0, 0);
         let nw1 = xav_rs_word_drop_fx(w1, w1, 0);
-        let nov = (if (ov.len() == 0) { ov } else { xav_rslots_drop_fx_loop(map_keys(ov), ov) });
+        let nov = if (ov.len() == 0) {
+            ov
+        } else {
+            al_map_fold((|acc: XaiRslotsOv, k: i64, v| -> XaiRslotsOv {
+                if al_eq(v, sym("fx")) {
+                    map_del(acc, k)
+                } else {
+                    acc
+                }
+            }), ov, ov)
+        };
         if ((nw1 == 0) && (nov.len() == 0)) {
             nw0
         } else {

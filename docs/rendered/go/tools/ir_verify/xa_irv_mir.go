@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -161,6 +161,13 @@ func alMapGetOr(m any, k any, d any) any {
 		return v
 	}
 	return d
+}
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
 }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -1500,36 +1507,35 @@ func xavFpxRmMeet(ra int64, rb int64, r int64, acc int64) int64 {
 }
 
 // Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
-// local
-func xavFpxSmMeet(a map[any]any, b map[any]any, ks []any, acc map[any]any) map[any]any {
-	if (ks == nil) {
-		return acc
+func xavFpxSmMeet(a map[any]any, b map[any]any) map[any]any {
+	if alEq(a, b) {
+		return a
+	} else if ((alLen(a) == 0) || (alLen(b) == 0)) {
+		return map[any]any{}
 	} else {
-		k := alHead(ks)
-		va := alGet(a, k)
-		vb := alGet(b, k)
-		return xavFpxSmMeet(
-			a,
-			b,
-			alTail(ks),
-			func() any { if ((!(va == nil)) && alEqual(va, vb)) { return alPut(acc, k, va) }; return acc }(),
-		)
+		return alMapFold(func(acc map[any]any, k any, va any) map[any]any {
+			if ((!(va == nil)) && alHas(b, k) && alEqual(va, alGet(b, k))) {
+				return alNarrow[map[any]any](alPut(acc, k, va))
+			} else {
+				return acc
+			}
+		}, map[any]any{}, a)
 	}
 }
 
 // Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
 // local
-func xavFpxSmKill(sm map[any]any, ks []any, wdisp int64, acc map[any]any) map[any]any {
-	if (ks == nil) {
-		return acc
+func xavFpxSmKill(sm map[any]any, wdisp int64) map[any]any {
+	if (alLen(sm) == 0) {
+		return sm
 	} else {
-		d := alHead(ks)
-		return xavFpxSmKill(
-			sm,
-			alTail(ks),
-			wdisp,
-			func() any { if ((d < alWrap((wdisp + 8))) && (alWrap((d + 8)) > wdisp)) { return acc }; return alPut(acc, d, alGet(sm, d)) }(),
-		)
+		return alMapFold(func(acc map[any]any, d int64, _v any) map[any]any {
+			if ((d < alWrap((wdisp + 8))) && (alWrap((d + 8)) > wdisp)) {
+				return alNarrow[map[any]any](alDel(acc, d))
+			} else {
+				return acc
+			}
+		}, sm, sm)
 	}
 }
 
@@ -1598,7 +1604,7 @@ func xavAmirFpxStep(st []any, ins []any) []any {
 		s := xavI3(ins)
 		if ((b == 5) && alTruthy(fixnump(disp))) {
 			v := xavFpxRmGet(rm, s)
-			sm0 := func() any { if (alLen(sm) == 0) { return sm }; return xavFpxSmKill(sm, mapKeys(sm), disp, map[any]any{}) }()
+			sm0 := func() any { if (alLen(sm) == 0) { return sm }; return xavFpxSmKill(sm, disp) }()
 			return []any{gm, rm, func() any { if (v > 0) { return alPut(sm0, disp, v) }; return sm0 }(), cc}
 		} else {
 			return []any{gm, rm, map[any]any{}, cc}
@@ -1644,7 +1650,7 @@ func xavAmirFpxProp(dst int64, st []any, states []any, wl []any) struct{ Head []
 		} else {
 			gm := (alAt(cur, 0) & alAt(st, 0))
 			rm := xavFpxRmMeet(alAt(cur, 1), alAt(st, 1), 0, 0)
-			sm := func() any { if ((alLen(alAt(cur, 2)) == 0) || (alLen(alAt(st, 2)) == 0)) { return map[any]any{} }; return xavFpxSmMeet(alAt(cur, 2), alAt(st, 2), mapKeys(alAt(cur, 2)), map[any]any{}) }()
+			sm := xavFpxSmMeet(alAt(cur, 2), alAt(st, 2))
 			cc := func() any { if (alAt(cur, 3) == alAt(st, 3)) { return alAt(cur, 3) }; return 0 }()
 			jn := []any{gm, rm, sm, cc}
 			if alEqual(jn, cur) {
@@ -3003,35 +3009,6 @@ func xavAmirTaintStoreRange(lo int64, hi int64, rslots XaiRslotsMap) XaiRslotsMa
 	}
 }
 
-// Check whether any tainted stack offset in overflow map `ov` falls inside the active GC root-slot range.
-func xavAmirRslotsHasGcLoop(ks XaiIntList, ov XaiRslotsOv, framed bool, hasPushi bool, nslots int64) bool {
-	if (ks == nil) {
-		return nil
-	} else if alTruthy(func() any {
-		v := alGet(ov, alHead(ks))
-		return alAnd(
-			(!(alEq(v, alSym("nfx")))),
-			func() any {
-				return alAnd(
-					(!(alEq(v, alSym("nfx-nil")))),
-					func() any {
-						return alAnd(
-							(!(alEq(v, alSym("fx")))),
-							func() any {
-								return xavAmirIsGcSlotP(framed, hasPushi, nslots, alHead(ks))
-							},
-						)
-					},
-				)
-			},
-		)
-	}()) {
-		return true
-	} else {
-		return xavAmirRslotsHasGcLoop(alTail(ks), ov, framed, hasPushi, nslots)
-	}
-}
-
 // Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint.
 func xavAmirRslotsHasGcP(rslots XaiRslotsMap, framed bool, hasPushi bool, nslots int64) bool {
 	if ((!alTruthy(framed)) || (!alTruthy(hasPushi)) || (nslots <= 0) || alEq(rslots, 0)) {
@@ -3046,7 +3023,13 @@ func xavAmirRslotsHasGcP(rslots XaiRslotsMap, framed bool, hasPushi bool, nslots
 				return alAnd(
 					(alLen(ov) > 0),
 					func() any {
-						return xavAmirRslotsHasGcLoop(mapKeys(ov), ov, framed, hasPushi, nslots)
+						return alMapFold(func(hit bool, k int64, v any) bool {
+							return (alTruthy(hit) ||
+								((!(alEq(v, alSym("nfx")))) &&
+									(!(alEq(v, alSym("nfx-nil")))) &&
+									(!(alEq(v, alSym("fx")))) &&
+									alTruthy(xavAmirIsGcSlotP(framed, hasPushi, nslots, k))))
+						}, nil, ov)
 					},
 				)
 			}()))
@@ -3346,27 +3329,7 @@ func xavAmirUninitGcReadP(rslots any, lo any, w any, n any) any {
 	}
 }
 
-// AIR GC-root window check at a GC call on overflow map `ov`.
-func xavAmirRslotsBadLoop(ks any, ov XaiRslotsOv, framed any, hasPushi any, lo any, hi any) any {
-	if (ks == nil) {
-		return nil
-	} else if alTruthy(func() any {
-		v := alGet(ov, alHead(ks))
-		if (alEq(v, alSym("nfx")) || alEq(v, alSym("nfx-nil")) || alEq(v, alSym("fx"))) {
-			return nil
-		} else if alEq(v, alSym("uninit")) {
-			return xavAmirIsGcSlotP(framed, hasPushi, lo, alHead(ks))
-		} else {
-			return xavAmirIsGcSlotP(framed, hasPushi, hi, alHead(ks))
-		}
-	}()) {
-		return true
-	} else {
-		return xavAmirRslotsBadLoop(alTail(ks), ov, framed, hasPushi, lo, hi)
-	}
-}
-
-// True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO.
+// True when an AIR GC call would scan a bad slot; HI below LO counts as LO.
 func xavAmirRslotsBadP(rslots any, framed any, hasPushi any, lo any, hi any) any {
 	h := func() any { if (hi > lo) { return hi }; return lo }()
 	if ((!alTruthy(framed)) || (!alTruthy(hasPushi)) || (h <= 0) || alEq(rslots, 0)) {
@@ -3385,7 +3348,18 @@ func xavAmirRslotsBadP(rslots any, framed any, hasPushi any, lo any, hi any) any
 							return alAnd(
 								(alLen(ov) > 0),
 								func() any {
-									return xavAmirRslotsBadLoop(mapKeys(ov), ov, framed, hasPushi, lo, h)
+									return alMapFold(func(hit bool, k int64, v any) bool {
+										return (alTruthy(hit) ||
+											alTruthy(func() any {
+												if (alEq(v, alSym("nfx")) || alEq(v, alSym("nfx-nil")) || alEq(v, alSym("fx"))) {
+													return nil
+												} else if alEq(v, alSym("uninit")) {
+													return xavAmirIsGcSlotP(framed, hasPushi, lo, k)
+												} else {
+													return xavAmirIsGcSlotP(framed, hasPushi, h, k)
+												}
+											}()))
+									}, nil, ov)
 								},
 							)
 						}()

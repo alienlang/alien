@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -432,10 +432,10 @@ def xav_a64_csp_arg_ren(as_: Any, ps: list[Any], acc: list[Any], ax: list[Any], 
             pairp(tail(head(as_))) and
             al_truthy(fixnump(head(tail(head(as_)))))) else acc)), ax, uniq)
 
-# Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7`, `f64`/`f32` ones in
-# `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order (others stay unbound or on the caller stack).
+# Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7` (marked `f0` only when
+# MIR-verified in `epfix`), `f64`/`f32` ones in `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order.
 # local
-def xav_a64_csp_param_ren(ps: list[Any], g: int, f: int, acc: list[Any], eqv: dict[Any, Any]) -> list[Any]:
+def xav_a64_csp_param_ren(ps: list[Any], g: int, f: int, acc: list[Any], eqv: dict[Any, Any], epfix: int) -> list[Any]:
     if (ps is None):
         return acc
     else:
@@ -443,17 +443,21 @@ def xav_a64_csp_param_ren(ps: list[Any], g: int, f: int, acc: list[Any], eqv: di
         fp_p = member(ty, ["f64", "f32"])
         vec_p = al_equal(ty, "vec")
         slot = (-1 if al_truthy(vec_p) else ((al_wrap((32 + f)) if (f < 8) else (al_wrap((40 + f)) if (f < 16) else -1)) if al_truthy(fp_p) else (g if (g < 8) else -1)))
+        kind = (
+            sym("f0")
+            if ((slot >= 0) and (slot < 8) and (not al_num_eq((epfix & xav_bit(slot)), 0)))
+            else sym("v")
+        )
         return xav_a64_csp_param_ren(tail(ps), (g if (al_truthy(fp_p) or al_truthy(vec_p)) else al_wrap((g + 1))), (al_wrap((f + 1)) if (al_truthy(fp_p) or al_truthy(vec_p)) else f), (
-            cons(cons(cons(sym("e"), slot), cons(sym("v"), xav_a64_csp_root(eqv, head(head(ps)), 16))), acc)
+            cons(cons(cons(sym("e"), slot), cons(kind, xav_a64_csp_root(eqv, head(head(ps)), 16))), acc)
             if (slot >= 0)
             else acc
-        ), eqv)
+        ), eqv, epfix)
 
 # Thread-context and Tier-2 stack words `(key . token)` of the overflow parameters `ps`: GPR parameters past the eighth
-# travel in `[x28 + 512 + 8 eidx]` (xav-a64-csp-tc-key); `f64`/`f32` parameters past the sixteenth travel on the caller
-# stack at `[x29 + 16 + 8*(f - 16)]`.
+# travel in `[x28 + 512 + 8 eidx]` (marked `f0` only when MIR-verified in `expfix`); `f64`/`f32` past 16 on caller stack.
 # local
-def xav_a64_csp_param_tc(ps: list[Any], g: int, f: int, e: int, acc: list[Any], eqv: dict[Any, Any]) -> list[Any]:
+def xav_a64_csp_param_tc(ps: list[Any], g: int, f: int, e: int, acc: list[Any], eqv: dict[Any, Any], expfix: int) -> list[Any]:
     if (ps is None):
         return acc
     else:
@@ -462,9 +466,17 @@ def xav_a64_csp_param_tc(ps: list[Any], g: int, f: int, e: int, acc: list[Any], 
         vec_p = al_equal(ty, "vec")
         fpv = (fp_p if al_truthy(fp_p) else vec_p)
         over_tc = (None if al_truthy(fp_p) else (al_bool((f >= 8)) if al_truthy(vec_p) else al_bool((g >= 8))))
-        tk = cons(sym("v"), xav_a64_csp_root(eqv, head(head(ps)), 16))
+        kind = (
+            sym("f0")
+            if (al_truthy(over_tc) and
+                (not al_truthy(vec_p)) and
+                (e < 52) and
+                (not al_num_eq((expfix & xav_bit(e)), 0)))
+            else sym("v")
+        )
+        tk = cons(kind, xav_a64_csp_root(eqv, head(head(ps)), 16))
         acc1 = (cons(cons(al_wrap((16 + al_wrap((8 * al_wrap((f - 16)))))), tk), acc) if (al_truthy(fp_p) and (f >= 16)) else (cons(cons(xav_a64_csp_tc_key(al_wrap((512 + al_wrap((8 * e))))), tk), acc) if (al_truthy(over_tc) and (not al_truthy(vec_p))) else acc))
-        return xav_a64_csp_param_tc(tail(ps), (g if al_truthy(fpv) else al_wrap((g + 1))), (al_wrap((f + 1)) if al_truthy(fpv) else f), (al_wrap((e + (2 if al_truthy(vec_p) else 1))) if al_truthy(over_tc) else e), acc1, eqv)
+        return xav_a64_csp_param_tc(tail(ps), (g if al_truthy(fpv) else al_wrap((g + 1))), (al_wrap((f + 1)) if al_truthy(fpv) else f), (al_wrap((e + (2 if al_truthy(vec_p) else 1))) if al_truthy(over_tc) else e), acc1, eqv, expfix)
 
 # The thread-context and caller incoming stack-argument words of frame map `fm` (a frame push or pop starts a new frame,
 # while the thread context and caller Tier-2 stack-argument window `[x29 + 16 ..)` stay).
@@ -850,6 +862,29 @@ def xav_a64_csp_held_p(st: list[Any], name: str, regs: list[Any], ok_w: Callable
         lambda: al_map_fold((lambda acc, k, t1: (acc if al_truthy(acc) else (ok_w(k) if al_truthy(xav_a64_csp_tok_has_p(t1, name)) else None))), None, al_at(st, 64))
     )
 
+# True when a register of `regs` or a frame word of `st` holds a non-`f0` token naming `name` (potentially heap-bearing).
+# local
+def xav_a64_csp_held_nonf0_p(st: list[Any], name: str, regs: list[Any]) -> bool:
+    return al_or(
+        xav_list_fold(
+            (lambda acc, r: (
+                lambda t1:
+                    (
+                        acc
+                        if al_truthy(acc)
+                        else (xav_a64_csp_tok_has_p(t1, name) if (not (pairp(t1) and al_eq(head(t1), sym("f0")))) else None)
+                    )
+            )(al_at(st, r))),
+            None,
+            regs
+        ),
+        lambda: al_map_fold((lambda acc, k, t1: (
+            acc
+            if al_truthy(acc)
+            else (xav_a64_csp_tok_has_p(t1, name) if (not (pairp(t1) and al_eq(head(t1), sym("f0")))) else None)
+        )), None, al_at(st, 64))
+    )
+
 # Register slot lists of xav-a64-csp-held-p: every slot, the root registers, the raw callee-saved ones.
 # local
 def xav_a64_csp_all_slots(r: int, acc: list[Any]) -> list[Any]:
@@ -859,7 +894,7 @@ def xav_a64_csp_all_slots(r: int, acc: list[Any]) -> list[Any]:
         return xav_a64_csp_all_slots(al_wrap((r - 1)), (acc if al_num_eq(r, 31) else cons(r, acc)))
 
 # A-CSP-2/3: diagnostic for the values `L(c)` (`(name . type)`) at a safepoint call `j` (pre-state `st`), or nil: no
-# `ptr` or vector is live across it (P1); every `val` of `L(c)` that some location holds by name is held in a root
+# `ptr` or vector is live across it (P1); every `val` of `L(c)` held in any non-`f0` location must be held in a root
 # register `x19..x22` or a counted GC slot (never only in a raw callee-saved register, a raw slot or a caller-saved
 # register). The call's token semantics then make every other copy, and every GC-relevant word of unknown name outside
 # the roots (`gcok`), stale, so no later instruction may read them (xav-a64-csp-stale).
@@ -870,7 +905,7 @@ def xav_a64_csp_r1_err(st: list[Any], j: int, lc: list[Any], nn: int, pl: dict[A
             (lambda acc, nt: (
                 lambda sl:
                     (acc if (not (acc is None)) else (("@" + str(j) + ": " + tail(nt) + " value " + head(nt) + " is live across a cold safepoint") if al_truthy(member(tail(nt), ["ptr", "vec"])) else (("@" + str(j) + ": val " + head(nt) + " live across a cold safepoint is in no root register or GC slot") if (al_equal(tail(nt), "val") and
-                        (al_truthy(xav_a64_csp_held_p(st, head(nt), xav_a64_csp_all_slots(63, None), (lambda k: True))) or
+                        (al_truthy(xav_a64_csp_held_nonf0_p(st, head(nt), xav_a64_csp_all_slots(63, None))) or
                             ((head(nt) in fp) and
                                 (sl >= 19) and
                                 (sl <= 22) and
@@ -1786,7 +1821,7 @@ def xav_a64_csp_empty_between_p(hm: dict[Any, Any], bid: int, i: int, k: int) ->
 def xav_a64_csp_defs_check(af: list[Any], v: list[Any], ov: list[Any], bound: dict[Any, Any], sp: list[Any], ds0: list[Any], hm: dict[Any, Any], cm: dict[Any, Any]) -> tuple[str | None, dict[Any, Any], dict[Any, Any]]:
     dsites = xav_a64_csp_def_sites(af)
     prm_p = (lambda d: al_equal(nth(1, d), [[sym("main"), -2, 0]]))
-    ds = xav_list_fold((lambda a, d: (a if al_truthy(prm_p(d)) else append(a, [d]))), None, ds0)
+    ds = reverse(xav_list_fold((lambda a, d: (a if al_truthy(prm_p(d)) else cons(d, a))), None, ds0))
     pl = xav_a64_csp_param_locs(af, xav_list_fold((lambda a, d: (cons(d, a) if al_truthy(prm_p(d)) else a)), None, ds0))
     r = ([pl, {}] if stringp(pl) else xav_a64_csp_defs_fold(af, v, ov, bound, sp, ds, dsites, hm, cm))
     return (nth(0, r), (nth(1, r) if stringp(pl) else map_put(nth(1, r), -2, pl)), xav_list_fold(
@@ -2187,11 +2222,12 @@ def xav_a64_csp_check_full(prep: list[Any], af, v: list[Any], cm: dict[Any, Any]
 
 # Map `j -> raw roots` over the safepoint calls of `cm` with an AIR owner in `ov`: the identity-class roots (`eqv`)
 # whose members live across the owner's instruction are all raw (an `l.val.bits` copy of a `val`, no `val` member) or
-# whose class is pointer-free anywhere (a `b1` or a fixnum, mapped to `b1` in the GC names `gcs`): the call leaves
-# their words alone (xav-a64-csp-stale).
+# whose class is proven pointer-free (`b1` or `tag0` in `gcs`), excluding unverified `(fix)`-annotated block params
+# (`af[11]`, which must arrive proven `tag0`/`f0` to stay unstaled).
 # local
 def xav_a64_csp_raw_roots(af: list[Any], cm: dict[Any, Any], ov: list[Any], eqv: dict[Any, Any], gcs: dict[Any, Any]) -> dict[Any, Any]:
     li = xav_a64_csp_live_in(af)
+    bfx = al_at(af, 11)
     pf = al_map_fold((lambda a, nm, ty: (
         map_put(a, nm, True)
         if al_truthy(member(al_map_get_or(gcs, xav_a64_csp_root(eqv, nm, 16), None), [sym("b1"), sym("tag0")]))
@@ -2204,8 +2240,10 @@ def xav_a64_csp_raw_roots(af: list[Any], cm: dict[Any, Any], ov: list[Any], eqv:
                     lambda ty:
                         map_put(m, j, al_map_fold((lambda a, rt, t2: (
                             a
-                            if (al_equal(t2, "val") and
-                                (not al_truthy(member(al_map_get_or(gcs, rt, None), [sym("b1"), sym("tag0")]))))
+                            if ((al_equal(t2, "val") and
+                                    (not al_truthy(member(al_map_get_or(gcs, rt, None), [sym("b1"), sym("tag0")])))) or
+                                ((rt in bfx) and
+                                    (not al_truthy(member(al_map_get_or(gcs, rt, None), [sym("b1"), sym("tag0")])))))
                             else map_put(a, rt, True)
                         )), pf, ty))
                 )(xav_list_fold(
@@ -2415,11 +2453,19 @@ def xav_a64_csp_tokens(prep: list[Any], af, v: list[Any], cm: dict[Any, Any], sm
     nb = al_len(al_at(cfg, 0))
     facts = al_map_fold((lambda m, j, r: map_put(m, j, xav_a64_csp_call_fact(af, r))), {}, cm)
     eqv = xav_a64_csp_eqv(af, al)
-    gcs = xav_a64_csp_gc_names(eqv, af, al_at(prep, 7), (al_at(prep, 8) if (al_len(prep) >= 9) else {}))
+    fvs = (al_at(prep, 8) if (al_len(prep) >= 9) else {})
+    gcs = xav_a64_csp_gc_names(eqv, af, fvs)
     consts = (xav_a64_csp_consts(af) if vecp(af) else {})
     cdm0 = xav_a64_csp_canon_defs((map_del(dm, -2) if (-2 in dm) else dm), eqv)
     cdm = (xav_a64_csp_dup_val_defs(af, v, ov, eqv, cdm0, 0, n) if vecp(af) else cdm0)
     smap = (xav_a64_csp_lsel_map(af, eqv, gcs, consts) if vecp(af) else {})
+    rpfix = (al_at(prep, 7) if (al_len(prep) > 7) else {})
+    apfix = (al_at(prep, 9) if (al_len(prep) >= 10) else {})
+    clofix = (al_at(prep, 10) if (al_len(prep) >= 11) else {})
+    ape = (al_map_get_or(apfix, nth(0, fent), None) if stringp(nth(0, fent)) else None)
+    clom = (al_map_get_or(clofix, nth(0, fent), 0) if stringp(nth(0, fent)) else 0)
+    epg = (head(ape) if pairp(ape) else 0)
+    epe = (tail(ape) if pairp(ape) else 0)
     cx0 = [
         cdm,
         facts,
@@ -2428,18 +2474,20 @@ def xav_a64_csp_tokens(prep: list[Any], af, v: list[Any], cm: dict[Any, Any], sm
         {},
         (xav_a64_csp_raw_roots(af, cm, ov, eqv, gcs) if vecp(af) else {}),
         gcs,
-        smap
+        smap,
+        rpfix,
+        clom
     ]
     li = (xav_a64_csp_live_in(af) if vecp(af) else None)
     ax = [
         af,
-        (xav_a64_csp_param_ren(al_at(af, 4), 0, 0, None, eqv) if vecp(af) else None),
+        (xav_a64_csp_param_ren(al_at(af, 4), 0, 0, None, eqv, epg) if vecp(af) else None),
         ov,
         eqv,
         (al_at(b, 1) if vecp(b) else {}),
         v,
         al_map_get_or(dm, -2, {}),
-        (xav_a64_csp_param_tc(al_at(af, 4), 0, 0, 0, None, eqv) if vecp(af) else None),
+        (xav_a64_csp_param_tc(al_at(af, 4), 0, 0, 0, None, eqv, epe) if vecp(af) else None),
         gcs,
         consts,
         li
@@ -2551,21 +2599,114 @@ def xav_a64_csp_state_at(v: list[Any], cfg: list[Any], ins: list[Any], cx: list[
     else:
         return xav_a64_csp_run_blk(v, al_at(al_at(cfg, 0), b), j, s0, cx, ax, bstart, al_at(al_at(cfg, 0), b))
 
-# Mark `call`/`call.u`/`call.rt` destination lanes `dsts[i]` whose lane `i < 8` is proven fixnum in `air-fix` / `rt-fix` as `tag0`.
+# True when AIR operand `op` is proven 8-byte aligned (`(i K)` with `(K & 7) == 0`, or a symbol whose `eqv` root is in `a8`).
 # local
-def xav_a64_csp_call_tag0(eqv: dict[Any, Any], dsts: list[Any], i: int, cm: int, m: dict[Any, Any]) -> dict[Any, Any]:
-    if ((not pairp(dsts)) or (i >= 8) or al_num_eq(cm, 0)):
+def xav_a64_csp_fv_op_a8_p(op, eqv: dict[Any, Any], a8: dict[Any, Any]) -> bool:
+    if (pairp(op) and al_equal(xav_a64_csp_head(op), "i") and al_truthy(fixnump(nth(1, op)))):
+        return al_bool(al_num_eq((nth(1, op) & 7), 0))
+    elif symbolp(op):
+        return al_bool((xav_a64_csp_root(eqv, str(op), 16) in a8))
+    else:
+        return None
+
+# True when AIR instruction `pi` syntactically produces an 8-byte-aligned word (zero `(fix)` fact trust).
+# local
+def xav_a64_csp_fv_inst_a8_p(pi: list[Any], eqv: dict[Any, Any], a8: dict[Any, Any]) -> bool:
+    op = nth(1, pi)
+    args = nth(2, pi)
+    if (al_equal(op, "h.const") and
+        al_num_eq(xav_list_len(args), 1) and
+        pairp(head(args)) and
+        al_equal(xav_a64_csp_head(head(args)), "i") and
+        al_truthy(fixnump(nth(1, head(args))))):
+        return True
+    elif (al_equal(op, "l.shl") and al_num_eq(xav_list_len(args), 2)):
+        k = xav_a64_csp_fv_imm(nth(1, args))
+        return (True if (k >= 3) else (xav_a64_csp_fv_op_a8_p(nth(0, args), eqv, a8) if (k >= 0) else None))
+    elif (al_equal(op, "l.and") and al_num_eq(xav_list_len(args), 2)):
+        return al_or(
+            xav_a64_csp_fv_op_a8_p(nth(0, args), eqv, a8),
+            lambda: xav_a64_csp_fv_op_a8_p(nth(1, args), eqv, a8)
+        )
+    elif (al_truthy(member(op, ["l.add", "l.sub", "l.or", "l.xor"])) and
+        al_num_eq(xav_list_len(args), 2)):
+        return (
+            xav_a64_csp_fv_op_a8_p(nth(1, args), eqv, a8)
+            if al_truthy(xav_a64_csp_fv_op_a8_p(nth(0, args), eqv, a8))
+            else None
+        )
+    elif (al_truthy(member(op, ["l.mul", "l.mul.ovf"])) and al_num_eq(xav_list_len(args), 2)):
+        return al_or(
+            xav_a64_csp_fv_op_a8_p(nth(0, args), eqv, a8),
+            lambda: xav_a64_csp_fv_op_a8_p(nth(1, args), eqv, a8)
+        )
+    elif (al_truthy(member(op, ["l.fix.word", "l.val.bits", "l.copy", "h.copy"])) and
+        (xav_list_len(args) >= 1)):
+        return xav_a64_csp_fv_op_a8_p(nth(0, args), eqv, a8)
+    else:
+        return None
+
+# Bounded least-fixpoint set of syntactically 8-byte-aligned SSA roots in `af` (for `fix-vecs` `sc == 1` `l.loadx`).
+# local
+def xav_a64_csp_fv_align8_loop(af: list[Any], eqv: dict[Any, Any], inc: dict[Any, Any], a8: dict[Any, Any], rem: int) -> dict[Any, Any]:
+    if (rem <= 0):
+        return a8
+    else:
+        a1 = xav_list_fold(
+            (lambda m, b: xav_list_fold(
+                (lambda m2, pi: (
+                    lambda ds:
+                        (
+                            (
+                                lambda dr:
+                                    (
+                                        map_put(m2, dr, True)
+                                        if ((not (dr in m2)) and al_truthy(xav_a64_csp_fv_inst_a8_p(pi, eqv, m2)))
+                                        else m2
+                                    )
+                            )(xav_a64_csp_root(eqv, head(head(ds)), 16))
+                            if (pairp(ds) and pairp(head(ds)))
+                            else m2
+                        )
+                )(nth(0, pi))),
+                m,
+                al_at(b, 3)
+            )),
+            a8,
+            al_at(af, 1)
+        )
+        a2 = al_map_fold((lambda m, pr, es: (m if ((pr in m) or (es is None)) else (map_put(m, pr, True) if al_truthy(xav_list_fold(
+            (lambda ok, op: (xav_a64_csp_fv_op_a8_p(op, eqv, m) if al_truthy(ok) else None)),
+            True,
+            es
+        )) else m))), a1, inc)
+        if al_num_eq(al_len(a2), al_len(a8)):
+            return a2
+        else:
+            return xav_a64_csp_fv_align8_loop(af, eqv, inc, a2, al_wrap((rem - 1)))
+
+# Collect incoming jump argument lists per block-parameter SSA root (`param-root -> list of arg exprs`) for `af`.
+# local
+def xav_a64_csp_fv_bp_inc(af: list[Any], eqv: dict[Any, Any]) -> dict[Any, Any]:
+    bps = xav_list_fold((lambda m, b: map_put(m, al_at(b, 0), al_at(b, 2))), {}, al_at(af, 1))
+    return xav_list_fold(
+        (lambda acc, b: xav_list_fold(
+            (lambda m, e: xav_a64_csp_fv_zip_inc(al_map_get_or(bps, head(e), None), tail(e), eqv, m)),
+            acc,
+            al_at(al_at(af, 7), al_at(b, 0))
+        )),
+        {},
+        al_at(af, 1)
+    )
+
+# Zip block parameters `ps` with edge arguments `as`, appending each arg onto `m[root(p)]`.
+# local
+def xav_a64_csp_fv_zip_inc(ps: list[Any], as_: list[Any], eqv: dict[Any, Any], m: dict[Any, Any]) -> dict[Any, Any]:
+    if ((ps is None) or (as_ is None)):
         return m
     else:
-        d = head(dsts)
-        hit = (
-            pairp(d) and
-            (
-                stringp(head(d)) and
-                (al_equal(tail(d), "val") and al_bool((not al_num_eq((cm & xav_bit(i)), 0))))
-            )
-        )
-        return xav_a64_csp_call_tag0(eqv, tail(dsts), al_wrap((i + 1)), cm, (map_put(m, xav_a64_csp_root(eqv, head(d), 16), sym("tag0")) if al_truthy(hit) else m))
+        pr = xav_a64_csp_root(eqv, head(head(ps)), 16)
+        return xav_a64_csp_fv_zip_inc(tail(ps), tail(as_), eqv, map_put(m, pr, cons(head(as_), al_map_get_or(m, pr, None))))
 
 # Extract `(i K)` immediate integer from AIR operand `op`, or `-1` when not a non-negative `(i K)`.
 # local
@@ -2729,6 +2870,7 @@ def xav_a64_csp_fv_tag0(af: list[Any], eqv: dict[Any, Any], fix_vecs: dict[Any, 
                 {},
                 al_at(af, 1)
             )
+            a8 = xav_a64_csp_fv_align8_loop(af, eqv, xav_a64_csp_fv_bp_inc(af, eqv), {}, 12)
             tbr = xav_list_fold(
                 (lambda acc, b: (
                     lambda term, es:
@@ -2795,7 +2937,7 @@ def xav_a64_csp_fv_tag0(af: list[Any], eqv: dict[Any, Any], fix_vecs: dict[Any, 
                                                                                                         al_num_eq(sc, nth(2, gd)) and
                                                                                                         (off >= 11) and
                                                                                                         al_num_eq((al_wrap((off - 11)) & 7), 0) and
-                                                                                                        (al_num_eq(sc, 8) or al_eq(al_map_get_or(m2, ir, None), sym("tag0"))) and
+                                                                                                        (al_num_eq(sc, 8) or (ir in a8)) and
                                                                                                         al_truthy(xav_a64_csp_fv_idx_match_p(nth(1, gd), ir, dlt, eqv, defs)))
                                                                                                     else m2
                                                                                                 )
@@ -2826,48 +2968,14 @@ def xav_a64_csp_fv_tag0(af: list[Any], eqv: dict[Any, Any], fix_vecs: dict[Any, 
             )
 
 # GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots), every `b1`
-# value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`) and the root of every class holding an
-# `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), a proven fixnum-vector element, or a
-# declared fixnum (xav-a64-csp-fix-names).
+# value (mapped to `b1`), and proven elements of MIR-verified-immutable all-fixnum static vectors (`fix-vecs`).
+# General tag-000 provenance is never granted from unverified AIR syntax: only MIR instructions, MIR branch guards,
+# and MIR-GFP interprocedural fixnum facts produce `'tag0` / `(f0 . names)` tokens.
 # local
-def xav_a64_csp_gc_names(eqv: dict[Any, Any], af, air_fix: dict[Any, Any], fix_vecs: dict[Any, Any]) -> dict[Any, Any]:
+def xav_a64_csp_gc_names(eqv: dict[Any, Any], af, fix_vecs: dict[Any, Any]) -> dict[Any, Any]:
     if vecp(af):
-        m0 = xav_a64_csp_tag0_prop(
-            af,
-            eqv,
-            xav_a64_csp_entry_fix_names(
-                af,
-                eqv,
-                0,
-                16,
-                xav_list_fold(
-                    (lambda m, b: xav_list_fold(
-                        (lambda m2, pi: (
-                            lambda op, dsts:
-                                (map_put(m2, xav_a64_csp_root(eqv, head(head(dsts)), 16), sym("tag0")) if (pairp(dsts) and
-                                    pairp(head(dsts)) and
-                                    ((al_equal(op, "l.fix.word") and al_truthy(xav_air_clauses_has_attr_p(nth(3, pi), "tag0"))) or
-                                        al_truthy(xav_a64_csp_air_tag0_p(pi)))) else ((
-                                    lambda cm:
-                                        (xav_a64_csp_call_tag0(eqv, dsts, 0, cm, m2) if (cm > 0) else m2)
-                                )(al_map_get_or(air_fix, xav_a64_csp_callee(nth(2, pi)), 0)) if (pairp(dsts) and al_truthy(member(op, ["call", "call.u"]))) else (xav_a64_csp_call_tag0(eqv, dsts, 0, 1, m2) if (pairp(dsts) and
-                                    al_equal(op, "call.rt") and
-                                    al_truthy(xav_a64_gc_rt_fix_ret_p(xav_a64_csp_callee(nth(2, pi))))) else m2)))
-                        )(nth(1, pi), nth(0, pi))),
-                        m,
-                        al_at(b, 3)
-                    )),
-                    al_map_fold((lambda m, nm, x: map_put(m, xav_a64_csp_root(eqv, nm, 16), sym("tag0"))), al_map_fold((lambda m, nm, ty: (map_put(m, nm, sym("b1")) if al_equal(ty, "b1") else m)), xav_a64_csp_val_roots(eqv, al_at(af, 3)), al_at(af, 3)), al_at(af, 11)),
-                    al_at(af, 1)
-                )
-            ),
-            3
-        )
-        m1 = xav_a64_csp_fv_tag0(af, eqv, fix_vecs, m0)
-        if al_eq(m1, m0):
-            return m0
-        else:
-            return xav_a64_csp_tag0_prop(af, eqv, m1, 2)
+        m0 = al_map_fold((lambda m, nm, ty: (map_put(m, nm, sym("b1")) if al_equal(ty, "b1") else m)), xav_a64_csp_val_roots(eqv, al_at(af, 3)), al_at(af, 3))
+        return xav_a64_csp_fv_tag0(af, eqv, fix_vecs, m0)
     else:
         return {}
 
@@ -3021,10 +3129,16 @@ def xav_a64_xq_fp_st_p(op) -> bool:
 # Collect all jump-table target labels across every `(tbl-lbl tgt ...)` entry in `jtbls`.
 # local
 def xav_a64_jtbl_all_lbls(jtbls: list[Any]) -> list[Any]:
-    return xav_list_fold(
-        (lambda a, jt: (append(a, tail(jt)) if (pairp(jt) and pairp(tail(jt))) else a)),
-        None,
-        jtbls
+    return reverse(
+        xav_list_fold(
+            (lambda a, jt: (
+                xav_list_fold((lambda r, l: cons(l, r)), a, tail(jt))
+                if (pairp(jt) and pairp(tail(jt)))
+                else a
+            )),
+            None,
+            jtbls
+        )
     )
 
 # Decode any AArch64 load instruction into `(values is-ld is-fp r1 r2 base lo hi)` (`lo > hi` for indexed/atomic loads).
@@ -4213,47 +4327,35 @@ def xav_t2_val_key_p(k) -> bool:
 
 # True when any value slot in `m` holds token `tok`.
 # local
-def xav_t2_tmap_has_tok_p(ks, m, tok: str) -> bool:
-    if (not pairp(ks)):
-        return None
-    elif (al_truthy(xav_t2_val_key_p(head(ks))) and al_equal(m.get(head(ks)), tok)):
-        return True
-    else:
-        return xav_t2_tmap_has_tok_p(tail(ks), m, tok)
+def xav_t2_tmap_has_tok_p(m, tok: str) -> bool:
+    return al_map_fold((lambda found, k, v: (found if al_truthy(found) else (al_equal(v, tok) if al_truthy(xav_t2_val_key_p(k)) else None))), None, m)
 
 # True when neither `m1` nor `m2` already carries `phi` in a heap-dirty state (without `"pc:<phi>"`).
 def xav_t2_phi_can_mint_p(m1, m2, phi: str) -> bool:
     pk = ("pc:" + phi)
     return (
-        al_bool((not ((not (pk in m1)) and al_truthy(xav_t2_tmap_has_tok_p(map_keys(m1), m1, phi))))) and
-        al_bool((not ((not (pk in m2)) and al_truthy(xav_t2_tmap_has_tok_p(map_keys(m2), m2, phi)))))
+        al_bool((not ((not (pk in m1)) and al_truthy(xav_t2_tmap_has_tok_p(m1, phi))))) and
+        al_bool((not ((not (pk in m2)) and al_truthy(xav_t2_tmap_has_tok_p(m2, phi)))))
     )
 
 # Drop any value slot in `tmap` whose token contains `sub` (invalidating prior-iteration copies of a loop call result).
-def xav_t2_drop_tok_sub(ks, sub: str, tmap):
-    if (not pairp(ks)):
+def xav_t2_drop_tok_sub(sub: str, tmap):
+    if al_num_eq(al_len(tmap), 0):
         return tmap
     else:
-        k = head(ks)
-        if (al_truthy(xav_t2_val_key_p(k)) and
-            stringp(tmap.get(k)) and
-            (string_find(tmap.get(k), sub, 0) >= 0)):
-            return xav_t2_drop_tok_sub(tail(ks), sub, map_del(tmap, k))
-        else:
-            return xav_t2_drop_tok_sub(tail(ks), sub, tmap)
+        return al_map_fold((lambda acc, k, v: (
+            map_del(acc, k)
+            if (al_truthy(xav_t2_val_key_p(k)) and stringp(v) and (string_find(v, sub, 0) >= 0))
+            else acc
+        )), tmap, tmap)
 
 # Remove `"hclean"` and all `"pc:*"` per-phi heap-clean epoch markers from `tmap` on any heap write.
 def xav_t2_drop_hclean(tmap):
-    return xav_t2_drop_pc_loop(map_keys(tmap), map_del(tmap, "hclean"))
-
-# Tail loop dropping every `"pc:*"` key from `tmap`.
-# local
-def xav_t2_drop_pc_loop(ks, tmap):
-    if (not pairp(ks)):
-        return tmap
+    t1 = map_del(tmap, "hclean")
+    if al_num_eq(al_len(t1), 0):
+        return t1
     else:
-        k = head(ks)
-        return xav_t2_drop_pc_loop(tail(ks), (map_del(tmap, k) if (stringp(k) and al_truthy(xav_str_starts_with_p(k, "pc:"))) else tmap))
+        return al_map_fold((lambda acc, k, _v: (map_del(acc, k) if (stringp(k) and al_truthy(xav_str_starts_with_p(k, "pc:"))) else acc)), t1, t1)
 
 # Meet two per-callee single-site sets (`nil < site-id < "!"`), returning updated map `acc`.
 def xav_t2_us_meet(m1, m2):
@@ -4269,13 +4371,13 @@ def xav_t2_us_meet(m1, m2):
 
 # True when two `us` maps have identical keys and equal values.
 # local
-def xav_t2_us_eq_p(ks, m1, m2) -> bool:
-    if (not pairp(ks)):
+def xav_t2_us_eq_p(m1, m2) -> bool:
+    if al_eq(m1, m2):
         return True
-    elif ((head(ks) in m2) and al_equal(m1.get(head(ks)), m2.get(head(ks)))):
-        return xav_t2_us_eq_p(tail(ks), m1, m2)
-    else:
+    elif (not al_num_eq(al_len(m1), al_len(m2))):
         return None
+    else:
+        return al_map_fold((lambda ok, k, v1: ((al_bool((k in m2)) and al_equal(v1, m2.get(k))) if al_truthy(ok) else None)), True, m1)
 
 # Step single-site call map `us` across one AIR-L block body `forms` in block `bnm` from statement index `i`.
 # local
@@ -4339,7 +4441,7 @@ def xav_t2_air_us_succs(succs, out_us, in_m, wl):
         else:
             old = in_m.get(s)
             nv = xav_t2_us_meet(old, out_us)
-            if (not (al_num_eq(al_len(nv), al_len(old)) and al_truthy(xav_t2_us_eq_p(map_keys(nv), nv, old)))):
+            if (not al_truthy(xav_t2_us_eq_p(nv, old))):
                 return xav_t2_air_us_succs(tail(succs), out_us, map_put(in_m, s, nv), cons(s, wl))
             else:
                 return xav_t2_air_us_succs(tail(succs), out_us, in_m, wl)
@@ -4348,30 +4450,20 @@ def xav_t2_air_us_succs(succs, out_us, in_m, wl):
 def xav_t2_us_key_p(k) -> bool:
     return (xav_str_starts_with_p(k, "us:") if stringp(k) else None)
 
-# Copy one-sided `"us:*"` keys from `m2` into `acc` during `xav-t2-tmap-meet`.
-def xav_t2_tmap_meet_us2(ks, m1, m2, acc):
-    if (not pairp(ks)):
-        return acc
-    else:
-        k = head(ks)
-        return xav_t2_tmap_meet_us2(tail(ks), m1, m2, (map_put(acc, k, m2.get(k)) if (al_truthy(xav_t2_us_key_p(k)) and (not (k in m1))) else acc))
-
 # Build per-block seed map (`bnm -> (map phi-tok -> t)`) for blocks defining `(phi ...)` block parameters.
 # local
-def xav_t2_air_pc_seeds(bks, bparams, air_toks, acc):
-    if (not pairp(bks)):
-        return acc
-    else:
-        b = head(bks)
-        s = xav_list_fold(
+def xav_t2_air_pc_seeds(bparams, air_toks):
+    return al_map_fold((lambda acc, b, pns: (
+        lambda s:
+            (map_put(acc, b, s) if (al_len(s) > 0) else acc)
+    )(xav_list_fold(
             (lambda m, pn: (
                 lambda tk:
                     (map_put(m, tk, True) if (stringp(tk) and al_truthy(xav_str_starts_with_p(tk, "(phi "))) else m)
             )(al_map_get_or(air_toks, pn, None))),
             {},
-            bparams.get(b)
-        )
-        return xav_t2_air_pc_seeds(tail(bks), bparams, air_toks, (map_put(acc, b, s) if (al_len(s) > 0) else acc))
+            pns
+        ))), {}, bparams)
 
 # Intersect two `phi-tok -> t` sets and union with block seed `sd`.
 # local
@@ -4381,7 +4473,7 @@ def xav_t2_pc_meet_seed(m1, m2, sd):
 
 # Compute per-AIR-block entry clean phi-token set `bnm -> (map phi-tok -> t)` via fixed-point intersection.
 def xav_t2_air_pc_fix(entry, bmap, bparams, air_toks, writes_fn, succs_fn):
-    seeds = xav_t2_air_pc_seeds(map_keys(bparams), bparams, air_toks, {})
+    seeds = xav_t2_air_pc_seeds(bparams, air_toks)
     if ((entry is None) or al_num_eq(al_len(seeds), 0)):
         return {}
     else:
@@ -4421,146 +4513,6 @@ def xav_t2_air_pc_succs(succs, out_pc, seeds, in_m, wl):
                 return xav_t2_air_pc_succs(tail(succs), out_pc, seeds, map_put(in_m, s, nv), cons(s, wl))
             else:
                 return xav_t2_air_pc_succs(tail(succs), out_pc, seeds, in_m, wl)
-
-# True when block `b`'s non-terminator instructions contain no GC-capable or catch-enter ops, collecting used roots.
-# local
-def xav_a64_csp_ptw_blk_scan(insts: list[Any], eqv: dict[Any, Any], nogc: list[Any], used: dict[Any, Any]) -> tuple[bool, dict[Any, Any]]:
-    if (insts is None):
-        return (True, used)
-    else:
-        pi = head(insts)
-        op = nth(1, pi)
-        ok = (None if al_truthy(xav_air_clauses_has_attr_p(nth(3, pi), "safepoint")) else (None if al_truthy(member(
-            op,
-            [
-                "call",
-                "call.u",
-                "call.clo",
-                "h.mv.call",
-                "call.ext",
-                "l.alloc",
-                "l.alloc.fill",
-                "h.alloc",
-                "h.catch.enter",
-                "l.catch.enter",
-                "h.catch.exit",
-                "h.arena.exit"
-            ]
-        )) else (al_bool((not (member(xav_a64_csp_callee(nth(2, pi)), nogc) is None))) if al_equal(op, "call.rt") else (None if al_truthy(xav_air_op_always_sp_p(op)) else True))))
-        if (not al_truthy(ok)):
-            return (None, used)
-        else:
-            u1 = xav_list_fold(
-                (lambda acc, nm: map_put(acc, xav_a64_csp_root(eqv, nm, 16), True)),
-                used,
-                xav_a64_csp_uses(pi, None)
-            )
-            return xav_a64_csp_ptw_blk_scan(tail(insts), eqv, nogc, u1)
-
-# True when every AIR predecessor of `target` in `af[7]` lies in `allowed` (and at least one predecessor exists).
-# local
-def xav_a64_csp_preds_in_set_p(af: list[Any], target: int, allowed: dict[Any, Any]) -> bool:
-    ps = xav_a64_csp_air_preds(al_at(af, 7), target, 0, al_at(af, 6), None)
-    return (
-        xav_list_fold((lambda ok, p: (al_bool((p in allowed)) if al_truthy(ok) else None)), True, ps)
-        if pairp(ps)
-        else None
-    )
-
-# Walk a non-GC PWF/sandbox tailcall wrapper chain from `bid` to its shared fallback entry block, returning `(values fb used vis)`.
-# local
-def xav_a64_csp_ptw_walk(af: list[Any], eqv: dict[Any, Any], nogc: list[Any], bid: int, fb: int, vis: dict[Any, Any], used: dict[Any, Any], fuel: int) -> tuple[int, dict[Any, Any], dict[Any, Any]]:
-    if ((fuel <= 0) or (bid < 0) or (bid >= al_at(af, 6)) or (bid in vis)):
-        return (-1, used, vis)
-    else:
-        b = al_at(al_at(af, 10), bid)
-        term = al_at(b, 4)
-        top = (nth(1, term) if pairp(term) else "")
-        es = al_at(al_at(af, 7), bid)
-        vis1 = map_put(vis, bid, True)
-        ok, u1 = xav_a64_csp_ptw_blk_scan(al_at(b, 3), eqv, nogc, used)
-        if (not al_truthy(ok)):
-            return (-1, u1, vis1)
-        elif (al_truthy(member(top, ["tailcall", "tailcall.u"])) and (al_at(b, 3) is None) and (fb >= 0)):
-            if al_truthy(xav_a64_csp_preds_in_set_p(af, fb, vis1)):
-                return (fb, u1, vis1)
-            else:
-                return (-1, u1, vis1)
-        elif (al_equal(top, "br") and al_num_eq(xav_list_len(es), 2)):
-            t0 = head(nth(0, es))
-            t1 = head(nth(1, es))
-            if al_num_eq(t0, t1):
-                return (-1, u1, vis1)
-            elif (fb >= 0):
-                if (al_num_eq(t1, fb) and al_truthy(xav_a64_csp_preds_in_set_p(af, t0, map_put({}, bid, True)))):
-                    return xav_a64_csp_ptw_walk(af, eqv, nogc, t0, fb, vis1, u1, al_wrap((fuel - 1)))
-                elif (al_num_eq(t0, fb) and al_truthy(xav_a64_csp_preds_in_set_p(af, t1, map_put({}, bid, True)))):
-                    return xav_a64_csp_ptw_walk(af, eqv, nogc, t1, fb, vis1, u1, al_wrap((fuel - 1)))
-                else:
-                    return (-1, u1, vis1)
-            else:
-                r0, u0, v0 = (
-    xav_a64_csp_ptw_walk(af, eqv, nogc, t0, t1, vis1, u1, al_wrap((fuel - 1)))
-    if al_truthy(xav_a64_csp_preds_in_set_p(af, t0, map_put({}, bid, True)))
-    else (-1, u1, vis1)
-)
-                if (r0 >= 0):
-                    return (r0, u0, v0)
-                elif al_truthy(xav_a64_csp_preds_in_set_p(af, t1, map_put({}, bid, True))):
-                    return xav_a64_csp_ptw_walk(af, eqv, nogc, t1, t0, vis1, u1, al_wrap((fuel - 1)))
-                else:
-                    return (-1, u1, vis1)
-        else:
-            return (-1, u1, vis1)
-
-# Walk straight-line entry fixnum trap guards from `bid`, skipping any variable whose root appears in `skip`.
-def xav_a64_csp_entry_fix_ptw(af: list[Any], eqv: dict[Any, Any], m: dict[Any, Any]) -> dict[Any, Any]:
-    if (al_truthy(al_at(af, 9)) or (al_at(af, 6) <= 1)):
-        return m
-    else:
-        fb, used, _vis = xav_a64_csp_ptw_walk(af, eqv, xav_a64_csp_rt_nogc_names(), 0, -1, {}, {}, 12)
-        if (fb < 0):
-            return m
-        else:
-            return xav_a64_csp_entry_fix_filt(af, eqv, fb, 16, used, m)
-
-# Filtered straight-line dominator guard walk from `bid`, marking `(X & 7) == 0` trap-guarded vars not in `skip` as `tag0`.
-# local
-def xav_a64_csp_entry_fix_filt(af: list[Any], eqv: dict[Any, Any], bid: int, fuel: int, skip: dict[Any, Any], m: dict[Any, Any]) -> dict[Any, Any]:
-    if ((fuel <= 0) or (bid < 0) or (bid >= al_at(af, 6))):
-        return m
-    else:
-        b = al_at(al_at(af, 10), bid)
-        term = al_at(b, 4)
-        es = al_at(al_at(af, 7), bid)
-        if (pairp(term) and
-            al_equal(nth(1, term), "br") and
-            al_num_eq(xav_list_len(es), 2) and
-            pairp(nth(2, term)) and
-            symbolp(nth(0, nth(2, term))) and
-            al_truthy((
-                lambda ok, _u:
-                    ok
-            )(*(xav_a64_csp_ptw_blk_scan(al_at(b, 3), eqv, xav_a64_csp_rt_nogc_names(), {}))))):
-            t0 = head(nth(0, es))
-            t1 = head(nth(1, es))
-            cn = str(nth(0, nth(2, term)))
-            if (al_truthy(xav_a64_csp_trap_blk_p(af, t1)) and
-                (not al_truthy(xav_a64_csp_trap_blk_p(af, t0))) and
-                al_truthy(xav_a64_csp_preds_in_set_p(af, t0, map_put({}, bid, True)))):
-                v = xav_a64_csp_fix_guard_var(b, cn, "l.eq")
-                rt = (xav_a64_csp_root(eqv, v, 16) if stringp(v) else "")
-                return xav_a64_csp_entry_fix_filt(af, eqv, t0, al_wrap((fuel - 1)), skip, (map_put(m, rt, sym("tag0")) if (stringp(v) and (not (rt in skip))) else m))
-            elif (al_truthy(xav_a64_csp_trap_blk_p(af, t0)) and
-                (not al_truthy(xav_a64_csp_trap_blk_p(af, t1))) and
-                al_truthy(xav_a64_csp_preds_in_set_p(af, t1, map_put({}, bid, True)))):
-                v = xav_a64_csp_fix_guard_var(b, cn, "l.ne")
-                rt = (xav_a64_csp_root(eqv, v, 16) if stringp(v) else "")
-                return xav_a64_csp_entry_fix_filt(af, eqv, t1, al_wrap((fuel - 1)), skip, (map_put(m, rt, sym("tag0")) if (stringp(v) and (not (rt in skip))) else m))
-            else:
-                return m
-        else:
-            return m
 
 # True when `ins` names a callee-saved/high GPR in `19..27` or calls a target whose `sv[9]` (`cs`) summary is non-zero.
 # local

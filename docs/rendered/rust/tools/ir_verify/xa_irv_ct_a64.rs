@@ -67,7 +67,7 @@ pub fn xca_tc_off(b: Val, disp: i64) -> Val {
     let rs = xct_rs(b);
     if ((!rs.is_none()) &&
         rs.contains_key("tcb") &&
-        (xav_list_len(map_keys(rs)) == 1) &&
+        (rs.len() == 1) &&
         numberp(xct_po(b)) &&
         xct_so(b).is_none()) {
         xcb_fx_add(xct_po(b), disp)

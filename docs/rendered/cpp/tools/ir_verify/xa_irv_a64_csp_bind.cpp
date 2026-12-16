@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 187 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 176 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -562,12 +562,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] bool xav_a64_csp_ptr_src_p(auto x, auto vt, AlMap gcs);
 [[nodiscard]] bool xav_a64_csp_used_in_blk_p(std::vector<AlVal> iv, int64_t p, int64_t ni, AlMap al, std::string rt);
 [[nodiscard]] bool xav_a64_csp_pairs_wrong_sel_p(int64_t sl, auto tok, std::vector<AlVal> pairs, AlMap gcs);
-[[nodiscard]] AlMap xav_a64_csp_in_edges_map(std::vector<AlVal> succs, int64_t u, int64_t nb, AlMap pm);
-[[nodiscard]] AlMap xav_a64_csp_tag0_prop_loop(std::vector<AlVal> af, AlMap eqv, AlMap pm, AlMap m, int64_t rounds);
-[[nodiscard]] AlMap xav_a64_csp_tag0_phis(std::vector<AlVal> af, AlMap eqv, AlMap pm, AlMap m, int64_t bi, int64_t nb);
-[[nodiscard]] AlMap xav_a64_csp_tag0_blk_phis(AlMap eqv, std::vector<AlVal> ies, AlMap m, std::vector<AlVal> ps, int64_t pi);
-[[nodiscard]] bool xav_a64_csp_arg_tag0_p(auto a, AlMap eqv, AlMap m);
-[[nodiscard]] bool xav_a64_csp_air_tag0_op_p(std::vector<AlVal> pi, AlMap eqv, AlMap m);
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_air_preds(std::vector<AlVal> succs, int64_t target, int64_t i, int64_t nb, std::vector<AlVal> acc);
 [[nodiscard]] bool xav_a64_csp_tc_tok_p(auto x);
 [[nodiscard]] int64_t xav_a64_sa_find_k48_loop(std::vector<AlVal> imap, int64_t j, int64_t lim, int64_t sr, bool sc);
@@ -1808,44 +1802,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
-/// and stack slot holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+/// Refine GPR `r` (and ONLY its MIR-verified copies sharing `tmap[300+r]`) in `st` to a proven tag-000 word;
+/// never broadcasts to unrelated registers or stack slots by SSA name.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_refine_tag0(std::vector<AlVal> st, int64_t r, AlMap gcs) {
   if ((r < int64_t{0}) || (r >= int64_t{31})) {
     return st;
   } else {
-    const auto cur = al_at(st, r);
-    if (al_truthy(xav_a64_csp_frame_tok_p(cur)) ||
-      al_eq(cur, al_sym("clob")) ||
-      al_eq(cur, al_sym("stale"))) {
-      return st;
-    } else if (al_is_pair(xav_a64_csp_tnames(cur))) {
-      const auto nw = al_cons(al_sym("f0"), al_tail(cur));
-      const auto s1 = xav_a64_csp_st_map_regs(
-        st,
-        int64_t{0},
-        [=](auto x) -> AlVal {
-          if (al_equal(x, cur)) {
-            return nw;
-          } else {
-            return x;
-          }
-        }
-      );
-      const auto sm = al_at_c<64>(s1);
-      const auto sm1 = al_map_fold([=](AlMap m, int64_t k, auto v) -> AlMap {
-        if (al_equal(v, cur)) {
-          return al_put(m, k, nw);
-        } else {
-          return m;
-        }
-      }, sm, sm);
-      return al_put(s1, int64_t{64}, sm1);
-    } else if (xav_a64_csp_tag0_p(cur, gcs)) {
-      return st;
+    const auto s1 = xav_a64_csp_refine_reg_one(st, r, gcs);
+    const auto vid = al_map_get_or(al_at(st, int64_t{67}), al_fx_add(int64_t{300}, r), int64_t{-1});
+    if (vid >= int64_t{0}) {
+      return xav_a64_csp_refine_vid(s1, vid, gcs);
     } else {
-      return al_put(st, r, al_sym("tag0"));
+      return s1;
     }
   }
 }
@@ -2621,7 +2590,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_truthy(fixnump(xav_i1(li)))) {
     const auto r = xav_i1(li);
     const auto s1 = xav_a64_csp_refine_const(st, r, int64_t{0}, ax, bid2, xav_a64_csp_edge_blk_p(v, cfg, b));
-    return xav_a64_csp_refine_and_bm_zero(s1, v, ps, al_fx_sub(pe, int64_t{2}), r, int64_t{0}, gcs);
+    const auto s2 = xav_a64_csp_refine_tag0(s1, r, gcs);
+    return xav_a64_csp_refine_tmap_zero(
+      xav_a64_csp_refine_and_bm_zero(s2, v, ps, al_fx_sub(pe, int64_t{2}), r, int64_t{0}, gcs),
+      r,
+      gcs
+    );
   } else if (al_eq(op, al_sym("bcond")) && (al_fx_sub(pe, int64_t{1}) > ps)) {
     const auto prev = al_at(v, al_fx_sub(pe, int64_t{2}));
     const auto cc = xav_i1(li);
@@ -2633,7 +2607,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto k = xav_i2(prev);
       const auto s1 = xav_a64_csp_refine_const(st, r, k, ax, bid2, xav_a64_csp_edge_blk_p(v, cfg, b));
       if (k == int64_t{0}) {
-        return xav_a64_csp_refine_and_bm_zero(s1, v, ps, al_fx_sub(pe, int64_t{3}), r, int64_t{0}, gcs);
+        return xav_a64_csp_refine_tmap_zero(
+          xav_a64_csp_refine_and_bm_zero(
+            xav_a64_csp_refine_tag0(s1, r, gcs),
+            v,
+            ps,
+            al_fx_sub(pe, int64_t{3}),
+            r,
+            int64_t{0},
+            gcs
+          ),
+          r,
+          gcs
+        );
       } else {
         return s1;
       }
@@ -2642,112 +2628,69 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(xav_i2(prev), int64_t{0}) &&
       al_equal(xav_i3(prev), int64_t{2}) &&
       ((al_truthy(taken) && al_equal(cc, "eq")) || (al_truthy(fall) && al_equal(cc, "ne")))) {
-      return xav_a64_csp_refine_tag0_pair(st, v, ps, al_fx_sub(pe, int64_t{2}), xav_i1(prev), gcs);
+      return xav_a64_csp_refine_tmap_zero(
+        xav_a64_csp_refine_tag0_pair(st, v, ps, al_fx_sub(pe, int64_t{2}), xav_i1(prev), gcs),
+        xav_i1(prev),
+        gcs
+      );
+    } else if (al_eq(al_head(prev), al_sym("ccmp-i")) &&
+      al_truthy(fixnump(xav_i1(prev))) &&
+      al_equal(xav_i2(prev), int64_t{0}) &&
+      al_truthy(fixnump(xav_i3(prev))) &&
+      ((xav_i3(prev) & int64_t{4}) == int64_t{0}) &&
+      ((al_truthy(taken) && al_equal(cc, "eq")) || (al_truthy(fall) && al_equal(cc, "ne")))) {
+      return xav_a64_csp_refine_tmap_zero(
+        xav_a64_csp_refine_tag0(st, xav_i1(prev), gcs),
+        xav_i1(prev),
+        gcs
+      );
+    } else if (al_eq(al_head(prev), al_sym("ccmp-i")) &&
+      al_equal(xav_i4(prev), "eq") &&
+      al_truthy(fixnump(xav_i3(prev))) &&
+      (al_fx_sub(pe, int64_t{2}) > ps)) {
+      const auto p2 = al_at(v, al_fx_sub(pe, int64_t{3}));
+      const auto ev = xav_a64_nzcv_cc_eval(cc, xav_i3(prev));
+      const auto ok_e = al_or(
+        al_and(fall, [&]() -> AlVal { return (ev == int64_t{1}); }),
+        [&]() -> AlVal {
+          return al_and(taken, [&]() -> AlVal { return (ev == int64_t{0}); });
+        }
+      );
+      if (!al_truthy(ok_e)) {
+        return st;
+      } else if (al_eq(al_head(p2), al_sym("tst-bm")) &&
+        al_truthy(fixnump(xav_i1(p2))) &&
+        al_equal(xav_i2(p2), int64_t{0}) &&
+        al_equal(xav_i3(p2), int64_t{2})) {
+        return xav_a64_csp_refine_tmap_zero(
+          xav_a64_csp_refine_tag0_pair(st, v, ps, al_fx_sub(pe, int64_t{3}), xav_i1(p2), gcs),
+          xav_i1(p2),
+          gcs
+        );
+      } else if (al_eq(al_head(p2), al_sym("cmp-i")) &&
+        al_truthy(fixnump(xav_i1(p2))) &&
+        al_equal(xav_i2(p2), int64_t{0})) {
+        return xav_a64_csp_refine_tmap_zero(
+          xav_a64_csp_refine_and_bm_zero(
+            xav_a64_csp_refine_tag0(st, xav_i1(p2), gcs),
+            v,
+            ps,
+            al_fx_sub(pe, int64_t{4}),
+            xav_i1(p2),
+            int64_t{0},
+            gcs
+          ),
+          xav_i1(p2),
+          gcs
+        );
+      } else {
+        return st;
+      }
     } else {
       return st;
     }
   } else {
     return st;
-  }
-}
-
-/// True when AIR block `bid` is a pure trap block (terminator is `trap`).
-// local
-[[nodiscard]] bool xav_a64_csp_trap_blk_p(std::vector<AlVal> af, int64_t bid) {
-  const auto b = al_at(al_at_c<10>(af), bid);
-  const auto term = al_at_c<4>(b);
-  return (al_is_pair(term) && al_equal(al_nth(int64_t{1}, term), "trap"));
-}
-
-/// Find the single source variable of `(l.eq (l.and (l.val.bits X) (i 7)) (i 0))` defining `cond-nm` in block `b`, or nil.
-// local
-[[nodiscard]] AlVal xav_a64_csp_fix_guard_var(std::vector<AlVal> b, std::string cond_nm, std::string want_op) {
-  const auto defs = xav_list_fold(
-    [=](AlMap m, std::vector<AlVal> pi) -> AlMap {
-      if (al_is_pair(al_nth(int64_t{0}, pi)) && al_is_pair(al_head(al_nth(int64_t{0}, pi)))) {
-        return al_put(m, al_head(al_head(al_nth(int64_t{0}, pi))), pi);
-      } else {
-        return m;
-      }
-    },
-    AlMap{},
-    al_at_c<3>(b)
-  );
-  const auto p1 = al_map_get_or(defs, cond_nm, nullptr);
-  if (al_is_pair(p1) &&
-    al_equal(al_nth(int64_t{1}, p1), want_op) &&
-    (xav_list_len(al_nth(int64_t{2}, p1)) == int64_t{2}) &&
-    al_is_sym(al_nth(int64_t{0}, al_nth(int64_t{2}, p1))) &&
-    al_equal(al_nth(int64_t{1}, al_nth(int64_t{2}, p1)), sexp(al_sym("i"), int64_t{0}))) {
-    const auto p2 = al_map_get_or(defs, al_str(al_nth(int64_t{0}, al_nth(int64_t{2}, p1))), nullptr);
-    if (al_is_pair(p2) &&
-      al_equal(al_nth(int64_t{1}, p2), "l.and") &&
-      (xav_list_len(al_nth(int64_t{2}, p2)) == int64_t{2}) &&
-      al_is_sym(al_nth(int64_t{0}, al_nth(int64_t{2}, p2))) &&
-      al_equal(al_nth(int64_t{1}, al_nth(int64_t{2}, p2)), sexp(al_sym("i"), int64_t{7}))) {
-      const auto p3 = al_map_get_or(defs, al_str(al_nth(int64_t{0}, al_nth(int64_t{2}, p2))), nullptr);
-      if (al_is_pair(p3) &&
-        al_equal(al_nth(int64_t{1}, p3), "l.val.bits") &&
-        (xav_list_len(al_nth(int64_t{2}, p3)) == int64_t{1}) &&
-        al_is_sym(al_nth(int64_t{0}, al_nth(int64_t{2}, p3)))) {
-        return al_str(al_nth(int64_t{0}, al_nth(int64_t{2}, p3)));
-      } else {
-        return al_str(al_nth(int64_t{0}, al_nth(int64_t{2}, p2)));
-      }
-    } else {
-      return nullptr;
-    }
-  } else {
-    return nullptr;
-  }
-}
-
-/// Walk the straight-line dominator guard chain from block `bid` (at most `fuel` steps) and mark every value proven
-/// `(X & 7) == 0` by a trap guard as `b1` (pointer-free fixnum) in `m`.
-// local
-[[nodiscard]] AlMap xav_a64_csp_entry_fix_names(std::vector<AlVal> af, AlMap eqv, int64_t bid, int64_t fuel, AlMap m) {
-  if ((fuel <= int64_t{0}) || (bid < int64_t{0}) || (bid >= al_at_c<6>(af))) {
-    return m;
-  } else {
-    const auto b = al_at(al_at_c<10>(af), bid);
-    const auto term = al_at_c<4>(b);
-    const auto es = al_at(al_at_c<7>(af), bid);
-    if (al_is_pair(term) &&
-      al_equal(al_nth(int64_t{1}, term), "br") &&
-      (xav_list_len(es) == int64_t{2}) &&
-      al_is_pair(al_nth(int64_t{2}, term)) &&
-      al_is_sym(al_nth(int64_t{0}, al_nth(int64_t{2}, term)))) {
-      const auto t0 = al_head(al_nth(int64_t{0}, es));
-      const auto t1 = al_head(al_nth(int64_t{1}, es));
-      const auto cn = al_str(al_nth(int64_t{0}, al_nth(int64_t{2}, term)));
-      if (xav_a64_csp_trap_blk_p(af, t1) && (!(xav_a64_csp_trap_blk_p(af, t0)))) {
-        const auto v = xav_a64_csp_fix_guard_var(b, cn, "l.eq");
-        return xav_a64_csp_entry_fix_names(
-          af,
-          eqv,
-          t0,
-          al_fx_sub(fuel, int64_t{1}),
-          al_if(al_is_str(v), [&]() { return al_put(m, xav_a64_csp_root(eqv, v, int64_t{16}), al_sym("tag0")); }, [&]() { return m; })
-        );
-      } else if (xav_a64_csp_trap_blk_p(af, t0) && (!(xav_a64_csp_trap_blk_p(af, t1)))) {
-        const auto v = xav_a64_csp_fix_guard_var(b, cn, "l.ne");
-        return xav_a64_csp_entry_fix_names(
-          af,
-          eqv,
-          t1,
-          al_fx_sub(fuel, int64_t{1}),
-          al_if(al_is_str(v), [&]() { return al_put(m, xav_a64_csp_root(eqv, v, int64_t{16}), al_sym("tag0")); }, [&]() { return m; })
-        );
-      } else {
-        if (bid == int64_t{0}) {
-          return xav_a64_csp_entry_fix_ptw(af, eqv, m);
-        } else {
-          return m;
-        }
-      }
-    } else {
-      return m;
-    }
   }
 }
 
@@ -3687,182 +3630,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when AIR instruction `pi` produces a tag-000 word (`(l.shl _ (i k))` with `k >= 3`, or `(l.and _ (i -8))`).
-// local
-[[nodiscard]] bool xav_a64_csp_air_tag0_p(std::vector<AlVal> pi) {
-  const auto op = al_nth(int64_t{1}, pi);
-  const auto args = al_nth(int64_t{2}, pi);
-  return (al_is_pair(args) &&
-    (xav_list_len(args) == int64_t{2}) &&
-    al_is_pair(al_nth(int64_t{1}, args)) &&
-    al_equal(xav_a64_csp_head(al_nth(int64_t{1}, args)), "i") &&
-    al_truthy(fixnump(al_nth(int64_t{1}, al_nth(int64_t{1}, args)))) &&
-    ((al_equal(op, "l.shl") && (al_nth(int64_t{1}, al_nth(int64_t{1}, args)) >= int64_t{3})) ||
-      (al_equal(op, "l.and") &&
-        ((al_nth(int64_t{1}, al_nth(int64_t{1}, args)) & int64_t{7}) == int64_t{0}))));
-}
-
-/// Propagate tag-000 (`b1`) through pure integer arithmetic and block parameters (phis whose non-self incoming args are
-/// all tag-000) in `af`, `rounds` sweeps.
-// local
-[[nodiscard]] AlMap xav_a64_csp_tag0_prop(std::vector<AlVal> af, AlMap eqv, AlMap m, int64_t rounds) {
-  const auto pm = xav_a64_csp_in_edges_map(al_at_c<7>(af), int64_t{0}, al_at_c<6>(af), {});
-  return xav_a64_csp_tag0_prop_loop(af, eqv, pm, m, rounds);
-}
-
-/// Build map `target-bid -> list of incoming edge-arg lists` in O(nb + E).
-// local
-[[nodiscard]] AlMap xav_a64_csp_in_edges_map(std::vector<AlVal> succs, int64_t u, int64_t nb, AlMap pm) {
-  if (u >= nb) {
-    return pm;
-  } else {
-    return xav_a64_csp_in_edges_map(
-      succs,
-      al_fx_add(u, int64_t{1}),
-      nb,
-      xav_list_fold(
-        [=](AlMap m, auto e) -> AlMap {
-          return al_put(m, al_head(e), al_cons(al_tail(e), al_map_get_or(m, al_head(e), nullptr)));
-        },
-        pm,
-        al_at(succs, u)
-      )
-    );
-  }
-}
-
-/// Sweep loop of xav-a64-csp-tag0-prop with prebuilt incoming-edge map `pm`.
-// local
-[[nodiscard]] AlMap xav_a64_csp_tag0_prop_loop(std::vector<AlVal> af, AlMap eqv, AlMap pm, AlMap m, int64_t rounds) {
-  if (rounds <= int64_t{0}) {
-    return m;
-  } else {
-    const auto m1 = xav_list_fold(
-      [=](AlMap acc, auto b) -> AlMap {
-        return xav_list_fold(
-          [=](AlMap m2, std::vector<AlVal> pi) -> AlMap {
-            if (al_is_pair(al_nth(int64_t{0}, pi)) &&
-              al_is_pair(al_head(al_nth(int64_t{0}, pi))) &&
-              xav_a64_csp_air_tag0_op_p(pi, eqv, m2)) {
-              return al_put(m2, xav_a64_csp_root(eqv, al_head(al_head(al_nth(int64_t{0}, pi))), int64_t{16}), al_sym("tag0"));
-            } else {
-              return m2;
-            }
-          },
-          acc,
-          al_at_c<3>(b)
-        );
-      },
-      m,
-      al_at_c<1>(af)
-    );
-    const auto m2 = xav_a64_csp_tag0_phis(af, eqv, pm, m1, int64_t{1}, al_at_c<6>(af));
-    return xav_a64_csp_tag0_prop_loop(af, eqv, pm, m2, al_fx_sub(rounds, int64_t{1}));
-  }
-}
-
-/// Mark every non-entry block parameter of blocks `[bi, nb)` in `af` (`bi >= 1`: block 0 parameters arrive from the
-/// caller) whose incoming edge arguments include at least one non-self edge and are all proven tag-000 under `eqv` and
-/// `m` as `tag0`.
-// local
-[[nodiscard]] AlMap xav_a64_csp_tag0_phis(std::vector<AlVal> af, AlMap eqv, AlMap pm, AlMap m, int64_t bi, int64_t nb) {
-  if (bi >= nb) {
-    return m;
-  } else {
-    const auto ps = al_at_c<2>(al_at(al_at_c<10>(af), bi));
-    const auto ies = al_map_get_or(pm, bi, nullptr);
-    return xav_a64_csp_tag0_phis(
-      af,
-      eqv,
-      pm,
-      al_if((al_is_null(ps) || al_is_null(ies)), [&]() { return m; }, [&]() { return xav_a64_csp_tag0_blk_phis(eqv, ies, m, ps, int64_t{0}); }),
-      al_fx_add(bi, int64_t{1}),
-      nb
-    );
-  }
-}
-
-/// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `tag0`
-/// when at least one non-self incoming arg exists and all non-self incoming args are tag-000.
-// local
-[[nodiscard]] AlMap xav_a64_csp_tag0_blk_phis(AlMap eqv, std::vector<AlVal> ies, AlMap m, std::vector<AlVal> ps, int64_t pi) {
-  if (al_list_empty(ps)) {
-    return m;
-  } else {
-    const auto pnm = xav_a64_csp_root(eqv, al_head(al_head(ps)), int64_t{16});
-    const auto m1 = [&]() -> AlVal {
-      if (al_eq(al_map_get_or(m, pnm, nullptr), al_sym("tag0"))) {
-        return m;
-      } else {
-        const auto st = xav_list_fold(
-          [=](auto acc, auto as) -> AlVal {
-            if (!al_truthy(al_head(acc))) {
-              return acc;
-            } else {
-              const auto a = al_if((al_is_pair(as) && (pi < xav_list_len(as))), [&]() { return al_nth(pi, as); }, [&]() { return nullptr; });
-              const auto ar = al_if(al_is_sym(a), [&]() { return xav_a64_csp_root(eqv, al_str(a), int64_t{16}); }, [&]() { return ""; });
-              if (al_is_sym(a) && al_equal(ar, pnm)) {
-                return acc;
-              } else if (xav_a64_csp_arg_tag0_p(a, eqv, m)) {
-                return al_cons(true, true);
-              } else {
-                return al_cons(nullptr, nullptr);
-              }
-            }
-          },
-          al_cons(true, nullptr),
-          ies
-        );
-        if (al_truthy(al_head(st)) && al_truthy(al_tail(st))) {
-          return al_put(m, pnm, al_sym("tag0"));
-        } else {
-          return m;
-        }
-      }
-    }();
-    return xav_a64_csp_tag0_blk_phis(eqv, ies, m1, al_tail(ps), al_fx_add(pi, int64_t{1}));
-  }
-}
-
-/// True when AIR operand `a` is proven tag-000 under `eqv` and `m` (an `(i k)` multiple of 8, or a `tag0`-marked var).
-// local
-[[nodiscard]] bool xav_a64_csp_arg_tag0_p(auto a, AlMap eqv, AlMap m) {
-  if (al_is_pair(a) &&
-    al_equal(xav_a64_csp_head(a), "i") &&
-    al_truthy(fixnump(al_nth(int64_t{1}, a)))) {
-    return ((al_nth(int64_t{1}, a) & int64_t{7}) == int64_t{0});
-  } else if (al_is_sym(a)) {
-    return al_eq(al_map_get_or(m, xav_a64_csp_root(eqv, al_str(a), int64_t{16}), nullptr), al_sym("tag0"));
-  } else {
-    return false;
-  }
-}
-
-/// True when AIR instruction `pi` produces a tag-000 word given known tag-000 map `m`.
-// local
-[[nodiscard]] bool xav_a64_csp_air_tag0_op_p(std::vector<AlVal> pi, AlMap eqv, AlMap m) {
-  const auto op = al_nth(int64_t{1}, pi);
-  const auto args = al_nth(int64_t{2}, pi);
-  if (xav_a64_csp_air_tag0_p(pi)) {
-    return true;
-  } else if (al_equal(op, "l.select") && al_is_pair(args) && (xav_list_len(args) == int64_t{3})) {
-    return (xav_a64_csp_arg_tag0_p(al_nth(int64_t{1}, args), eqv, m) &&
-      xav_a64_csp_arg_tag0_p(al_nth(int64_t{2}, args), eqv, m));
-  } else if (!(al_is_pair(args) && (xav_list_len(args) == int64_t{2}))) {
-    return false;
-  } else if (al_truthy(al_member(op, sexp("l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor")))) {
-    return (xav_a64_csp_arg_tag0_p(al_nth(int64_t{0}, args), eqv, m) &&
-      xav_a64_csp_arg_tag0_p(al_nth(int64_t{1}, args), eqv, m));
-  } else if (al_truthy(al_member(op, sexp("l.mul", "l.and")))) {
-    return (xav_a64_csp_arg_tag0_p(al_nth(int64_t{0}, args), eqv, m) ||
-      xav_a64_csp_arg_tag0_p(al_nth(int64_t{1}, args), eqv, m));
-  } else if (al_equal(op, "l.shl")) {
-    return xav_a64_csp_arg_tag0_p(al_nth(int64_t{0}, args), eqv, m);
-  } else {
-    return false;
-  }
-}
-
 /// If block `b` has a single AIR predecessor `p` (from `af[7]`) that has a direct edge to `bid`, return `p -> bid`'s
 /// rename chain, else nil (handles a peephole hoisting an instruction from `b` ahead of `p`'s branch to `bid`).
 // local
@@ -4231,7 +3998,19 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else if (al_is_pair(ls) && al_eq(bt, al_sym("tcu"))) {
     return xav_a64_csp_step_tcu_load(st, ins, j);
   } else if (xav_a64_csp_clo_env_load_p(st, ins)) {
-    return xav_a64_csp_gset(st, xav_i1(ins), al_sym("gcok"));
+    const auto off = xav_a64_load_off(ins);
+    const auto cm = al_if((al_len(cx) > int64_t{9}), [&]() { return al_at_c<9>(cx); }, [&]() { return int64_t{0}; });
+    const auto ck = [&]() -> AlVal {
+      if (al_truthy(fixnump(off)) &&
+        (off >= int64_t{36}) &&
+        ((al_fx_sub(off, int64_t{36}) & int64_t{7}) == int64_t{0})) {
+        return al_shr(al_fx_sub(off, int64_t{36}), int64_t{3});
+      } else {
+        return int64_t{-1};
+      }
+    }();
+    const auto pf = ((ck >= int64_t{0}) && (ck < int64_t{52}) && (!((cm & xav_bit(ck)) == int64_t{0})));
+    return xav_a64_csp_gset(st, xav_i1(ins), (al_truthy(pf) ? al_sym("tag0") : al_sym("gcok")));
   } else {
     const auto src = xav_a64_gpr_val_read_mask(ins);
     const auto fsrc = xav_a64_fp_src_mask(ins);

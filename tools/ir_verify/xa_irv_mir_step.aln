@@ -1493,13 +1493,6 @@
        (equal (at imap (fx+ idx 9)) (list 1 0 7))
        (equal (at imap (fx+ idx 10)) (list 60 11))))
 
-;; Delete the `'fx` entries among keys `ks` of overflow map `ov`.
-(def xav-rslots-drop-fx-loop ((ks xai-int-list) (ov xai-rslots-ov)) -> xai-rslots-ov
-  (cond
-    ((null ks) ov)
-    ((eq (get ov (car ks)) 'fx) (xav-rslots-drop-fx-loop (cdr ks) (del ov (car ks))))
-    (t (xav-rslots-drop-fx-loop (cdr ks) ov))))
-
 ;; Raw-slot map without its `'fx` proofs (they become clean, i.e. tagged), for the registration edge of a handler.
 (def xav-rslots-drop-fx ((rslots xai-rslots-map)) -> xai-rslots-map
   (cond
@@ -1511,7 +1504,8 @@
             (ov (cdr (cdr rslots)))
             (nw0 (xav-rs-word-drop-fx w0 w0 0))
             (nw1 (xav-rs-word-drop-fx w1 w1 0))
-            (nov (if (fx= (map-len ov) 0) ov (xav-rslots-drop-fx-loop (map-keys ov) ov))))
+            (nov (if (fx= (map-len ov) 0) ov
+                   (map-fold (lambda ((acc xai-rslots-ov) (k i64) v) -> xai-rslots-ov (if (eq v 'fx) (del acc k) acc)) ov ov))))
        (if (and (fx= nw1 0) (fx= (map-len nov) 0)) nw0 (cons nw0 (cons nw1 nov)))))))
 
 ;; Lea-rip entry `(r L rsp)` of register `r` in `lrip`: `r` still holds label L's raw address from an earlier same-block

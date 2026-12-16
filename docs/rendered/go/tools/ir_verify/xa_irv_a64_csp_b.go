@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -675,10 +675,10 @@ func xavA64CspArgRen(as any, ps []any, acc []any, ax []any, uniq bool) []any {
 	}
 }
 
-// Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7`, `f64`/`f32` ones in
-// `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order (others stay unbound or on the caller stack).
+// Entry rename of the function parameters `fparams`: GPR-class parameters arrive in `x0..x7` (marked `f0` only when
+// MIR-verified in `epfix`), `f64`/`f32` ones in `d0..d7` (0..7) and `d16..d23` (8..15, raw-f64-v2 ABI), in order.
 // local
-func xavA64CspParamRen(ps []any, g int64, f int64, acc []any, eqv map[any]any) []any {
+func xavA64CspParamRen(ps []any, g int64, f int64, acc []any, eqv map[any]any, epfix int64) []any {
 	if (ps == nil) {
 		return acc
 	} else {
@@ -704,21 +704,22 @@ func xavA64CspParamRen(ps []any, g int64, f int64, acc []any, eqv map[any]any) [
 				}
 			}
 		}()
+		kind := func() any { if ((slot >= 0) && (slot < 8) && (!((epfix & xavBit(slot)) == 0))) { return alSym("f0") }; return alSym("v") }()
 		return xavA64CspParamRen(
 			alTail(ps),
 			func() any { if (alTruthy(fpP) || alTruthy(vecP)) { return g }; return alWrap((g + 1)) }(),
 			func() any { if (alTruthy(fpP) || alTruthy(vecP)) { return alWrap((f + 1)) }; return f }(),
-			func() any { if (slot >= 0) { return alCons(alCons(alCons(alSym("e"), slot), alCons(alSym("v"), xavA64CspRoot(eqv, alHead(alHead(ps)), 16))), acc) }; return acc }(),
+			func() any { if (slot >= 0) { return alCons(alCons(alCons(alSym("e"), slot), alCons(kind, xavA64CspRoot(eqv, alHead(alHead(ps)), 16))), acc) }; return acc }(),
 			eqv,
+			epfix,
 		)
 	}
 }
 
 // Thread-context and Tier-2 stack words `(key . token)` of the overflow parameters `ps`: GPR parameters past the eighth
-// travel in `[x28 + 512 + 8 eidx]` (xav-a64-csp-tc-key); `f64`/`f32` parameters past the sixteenth travel on the caller
-// stack at `[x29 + 16 + 8*(f - 16)]`.
+// travel in `[x28 + 512 + 8 eidx]` (marked `f0` only when MIR-verified in `expfix`); `f64`/`f32` past 16 on caller stack.
 // local
-func xavA64CspParamTc(ps []any, g int64, f int64, e int64, acc []any, eqv map[any]any) []any {
+func xavA64CspParamTc(ps []any, g int64, f int64, e int64, acc []any, eqv map[any]any, expfix int64) []any {
 	if (ps == nil) {
 		return acc
 	} else {
@@ -735,7 +736,8 @@ func xavA64CspParamTc(ps []any, g int64, f int64, e int64, acc []any, eqv map[an
 				return (g >= 8)
 			}
 		}()
-		tk := alCons(alSym("v"), xavA64CspRoot(eqv, alHead(alHead(ps)), 16))
+		kind := func() any { if (alTruthy(overTc) && (!alTruthy(vecP)) && (e < 52) && (!((expfix & xavBit(e)) == 0))) { return alSym("f0") }; return alSym("v") }()
+		tk := alCons(kind, xavA64CspRoot(eqv, alHead(alHead(ps)), 16))
 		acc1 := func() any {
 			if (alTruthy(fpP) && (f >= 16)) {
 				return alCons(alCons(alWrap((16 + alWrap((8 * alWrap((f - 16)))))), tk), acc)
@@ -752,6 +754,7 @@ func xavA64CspParamTc(ps []any, g int64, f int64, e int64, acc []any, eqv map[an
 			func() any { if alTruthy(overTc) { return alWrap((e + func() any { if alTruthy(vecP) { return 2 }; return 1 }())) }; return e }(),
 			acc1,
 			eqv,
+			expfix,
 		)
 	}
 }
@@ -1210,6 +1213,24 @@ func xavA64CspHeldP(st []any, name string, regs []any, okW func(int64) bool) boo
 		}, nil, alAt(st, 64))))
 }
 
+// True when a register of `regs` or a frame word of `st` holds a non-`f0` token naming `name` (potentially heap-bearing).
+// local
+func xavA64CspHeldNonf0P(st []any, name string, regs []any) bool {
+	return (alTruthy(xavListFold(
+			func(acc bool, r any) bool {
+				t1 := alAt(st, r)
+				return (alTruthy(acc) ||
+					((!(pairp(t1) && alEq(alHead(t1), alSym("f0")))) && alTruthy(xavA64CspTokHasP(t1, name))))
+			},
+			nil,
+			regs,
+		)) ||
+		alTruthy(alMapFold(func(acc bool, k int64, t1 any) bool {
+			return (alTruthy(acc) ||
+				((!(pairp(t1) && alEq(alHead(t1), alSym("f0")))) && alTruthy(xavA64CspTokHasP(t1, name))))
+		}, nil, alAt(st, 64))))
+}
+
 // Register slot lists of xav-a64-csp-held-p: every slot, the root registers, the raw callee-saved ones.
 // local
 func xavA64CspAllSlots(r int64, acc []any) []any {
@@ -1224,7 +1245,7 @@ func xavA64CspAllSlots(r int64, acc []any) []any {
 }
 
 // A-CSP-2/3: diagnostic for the values `L(c)` (`(name . type)`) at a safepoint call `j` (pre-state `st`), or nil: no
-// `ptr` or vector is live across it (P1); every `val` of `L(c)` that some location holds by name is held in a root
+// `ptr` or vector is live across it (P1); every `val` of `L(c)` held in any non-`f0` location must be held in a root
 // register `x19..x22` or a counted GC slot (never only in a raw callee-saved register, a raw slot or a caller-saved
 // register). The call's token semantics then make every other copy, and every GC-relevant word of unknown name outside
 // the roots (`gcok`), stale, so no later instruction may read them (xav-a64-csp-stale).
@@ -1239,14 +1260,7 @@ func xavA64CspR1Err(st []any, j int64, lc []any, nn int64, pl map[any]any, gcs m
 				} else if alTruthy(member(alTail(nt), []any{"ptr", "vec"})) {
 					return alCat("@", alStr(j), ": ", alTail(nt), " value ", alHead(nt), " is live across a cold safepoint")
 				} else if (alEqual(alTail(nt), "val") &&
-					(alTruthy(xavA64CspHeldP(
-							st,
-							alHead(nt),
-							xavA64CspAllSlots(63, nil),
-							func(k int64) bool {
-								return true
-							},
-						)) ||
+					(alTruthy(xavA64CspHeldNonf0P(st, alHead(nt), xavA64CspAllSlots(63, nil))) ||
 						(alHas(fp, alHead(nt)) &&
 							(sl >= 19) &&
 							(sl <= 22) &&
@@ -2328,16 +2342,18 @@ func xavA64CspDefsCheck(af []any, v []any, ov []any, bound map[any]any, sp []any
 	prmP := func(d any) bool {
 		return alEqual(nth(1, d), []any{[]any{alSym("main"), -2, 0}})
 	}
-	ds := xavListFold(
-		func(a []any, d any) []any {
-			if alTruthy(prmP(d)) {
-				return a
-			} else {
-				return append(a, []any{d})
-			}
-		},
-		nil,
-		ds0,
+	ds := reverse(
+		xavListFold(
+			func(a []any, d any) []any {
+				if alTruthy(prmP(d)) {
+					return a
+				} else {
+					return alCons(d, a)
+				}
+			},
+			nil,
+			ds0,
+		),
 	)
 	pl := xavA64CspParamLocs(
 		af,
@@ -2899,11 +2915,12 @@ func xavA64CspCheckFull(prep []any, af any, v []any, cm map[any]any, sm map[any]
 
 // Map `j -> raw roots` over the safepoint calls of `cm` with an AIR owner in `ov`: the identity-class roots (`eqv`)
 // whose members live across the owner's instruction are all raw (an `l.val.bits` copy of a `val`, no `val` member) or
-// whose class is pointer-free anywhere (a `b1` or a fixnum, mapped to `b1` in the GC names `gcs`): the call leaves
-// their words alone (xav-a64-csp-stale).
+// whose class is proven pointer-free (`b1` or `tag0` in `gcs`), excluding unverified `(fix)`-annotated block params
+// (`af[11]`, which must arrive proven `tag0`/`f0` to stay unstaled).
 // local
 func xavA64CspRawRoots(af []any, cm map[any]any, ov []any, eqv map[any]any, gcs map[any]any) map[any]any {
 	li := xavA64CspLiveIn(af)
+	bfx := alAt(af, 11)
 	pf := alMapFold(func(a map[any]any, nm any, ty any) map[any]any {
 		if alTruthy(member(alMapGetOr(gcs, xavA64CspRoot(eqv, nm, 16), nil), []any{alSym("b1"), alSym("tag0")})) {
 			return alNarrow[map[any]any](alPut(a, nm, true))
@@ -2927,8 +2944,10 @@ func xavA64CspRawRoots(af []any, cm map[any]any, ov []any, eqv map[any]any, gcs 
 				xavA64CspLiveAcross(af, li, alAt(ow, 0), alAt(ow, 1)),
 			)
 			return alNarrow[map[any]any](alPut(m, j, alMapFold(func(a map[any]any, rt any, t2 any) map[any]any {
-				if (alEqual(t2, "val") &&
-					(!(alTruthy(member(alMapGetOr(gcs, rt, nil), []any{alSym("b1"), alSym("tag0")}))))) {
+				if ((alEqual(t2, "val") &&
+						(!(alTruthy(member(alMapGetOr(gcs, rt, nil), []any{alSym("b1"), alSym("tag0")}))))) ||
+					(alHas(bfx, rt) &&
+						(!(alTruthy(member(alMapGetOr(gcs, rt, nil), []any{alSym("b1"), alSym("tag0")})))))) {
 					return a
 				} else {
 					return alNarrow[map[any]any](alPut(a, rt, true))
@@ -3156,16 +3175,19 @@ func xavA64CspTokens(prep []any, af any, v []any, cm map[any]any, sm map[any]any
 		return alNarrow[map[any]any](alPut(m, j, xavA64CspCallFact(af, r)))
 	}, map[any]any{}, cm)
 	eqv := xavA64CspEqv(af, al)
-	gcs := xavA64CspGcNames(
-		eqv,
-		af,
-		alAt(prep, 7),
-		func() any { if (alLen(prep) >= 9) { return alAt(prep, 8) }; return map[any]any{} }(),
-	)
+	fvs := func() any { if (alLen(prep) >= 9) { return alAt(prep, 8) }; return map[any]any{} }()
+	gcs := xavA64CspGcNames(eqv, af, fvs)
 	consts := func() any { if vecp(af) { return xavA64CspConsts(af) }; return map[any]any{} }()
 	cdm0 := xavA64CspCanonDefs(func() any { if alHas(dm, -2) { return alDel(dm, -2) }; return dm }(), eqv)
 	cdm := func() any { if vecp(af) { return xavA64CspDupValDefs(af, v, ov, eqv, cdm0, 0, n) }; return cdm0 }()
 	smap := func() any { if vecp(af) { return xavA64CspLselMap(af, eqv, gcs, consts) }; return map[any]any{} }()
+	rpfix := func() any { if (alLen(prep) > 7) { return alAt(prep, 7) }; return map[any]any{} }()
+	apfix := func() any { if (alLen(prep) >= 10) { return alAt(prep, 9) }; return map[any]any{} }()
+	clofix := func() any { if (alLen(prep) >= 11) { return alAt(prep, 10) }; return map[any]any{} }()
+	ape := func() any { if stringp(nth(0, fent)) { return alMapGetOr(apfix, nth(0, fent), nil) }; return nil }()
+	clom := func() any { if stringp(nth(0, fent)) { return alMapGetOr(clofix, nth(0, fent), 0) }; return 0 }()
+	epg := func() any { if pairp(ape) { return alHead(ape) }; return 0 }()
+	epe := func() any { if pairp(ape) { return alTail(ape) }; return 0 }()
 	cx0 := []any{
 		cdm,
 		facts,
@@ -3175,17 +3197,19 @@ func xavA64CspTokens(prep []any, af any, v []any, cm map[any]any, sm map[any]any
 		func() any { if vecp(af) { return xavA64CspRawRoots(af, cm, ov, eqv, gcs) }; return map[any]any{} }(),
 		gcs,
 		smap,
+		rpfix,
+		clom,
 	}
 	li := func() any { if vecp(af) { return xavA64CspLiveIn(af) }; return nil }()
 	ax := []any{
 		af,
-		func() any { if vecp(af) { return xavA64CspParamRen(alAt(af, 4), 0, 0, nil, eqv) }; return nil }(),
+		func() any { if vecp(af) { return xavA64CspParamRen(alAt(af, 4), 0, 0, nil, eqv, epg) }; return nil }(),
 		ov,
 		eqv,
 		func() any { if vecp(b) { return alAt(b, 1) }; return map[any]any{} }(),
 		v,
 		alMapGetOr(dm, -2, map[any]any{}),
-		func() any { if vecp(af) { return xavA64CspParamTc(alAt(af, 4), 0, 0, 0, nil, eqv) }; return nil }(),
+		func() any { if vecp(af) { return xavA64CspParamTc(alAt(af, 4), 0, 0, 0, nil, eqv, epe) }; return nil }(),
 		gcs,
 		consts,
 		li,
@@ -3339,20 +3363,138 @@ func xavA64CspStateAt(v []any, cfg []any, ins []any, cx []any, ax []any, bstart 
 	}
 }
 
-// Mark `call`/`call.u`/`call.rt` destination lanes `dsts[i]` whose lane `i < 8` is proven fixnum in `air-fix` / `rt-fix` as `tag0`.
+// True when AIR operand `op` is proven 8-byte aligned (`(i K)` with `(K & 7) == 0`, or a symbol whose `eqv` root is in `a8`).
 // local
-func xavA64CspCallTag0(eqv map[any]any, dsts []any, i int64, cm int64, m map[any]any) map[any]any {
-	if ((!pairp(dsts)) || (i >= 8) || (cm == 0)) {
+func xavA64CspFvOpA8P(op any, eqv map[any]any, a8 map[any]any) bool {
+	if (pairp(op) && alEqual(xavA64CspHead(op), "i") && alTruthy(fixnump(nth(1, op)))) {
+		return ((nth(1, op) & 7) == 0)
+	} else if symbolp(op) {
+		return alHas(a8, xavA64CspRoot(eqv, alStr(op), 16))
+	} else {
+		return nil
+	}
+}
+
+// True when AIR instruction `pi` syntactically produces an 8-byte-aligned word (zero `(fix)` fact trust).
+// local
+func xavA64CspFvInstA8P(pi []any, eqv map[any]any, a8 map[any]any) bool {
+	op := nth(1, pi)
+	args := nth(2, pi)
+	if (alEqual(op, "h.const") &&
+		(xavListLen(args) == 1) &&
+		pairp(alHead(args)) &&
+		alEqual(xavA64CspHead(alHead(args)), "i") &&
+		alTruthy(fixnump(nth(1, alHead(args))))) {
+		return true
+	} else if (alEqual(op, "l.shl") && (xavListLen(args) == 2)) {
+		k := xavA64CspFvImm(nth(1, args))
+		return ((k >= 3) || ((k >= 0) && alTruthy(xavA64CspFvOpA8P(nth(0, args), eqv, a8))))
+	} else if (alEqual(op, "l.and") && (xavListLen(args) == 2)) {
+		return (alTruthy(xavA64CspFvOpA8P(nth(0, args), eqv, a8)) ||
+			alTruthy(xavA64CspFvOpA8P(nth(1, args), eqv, a8)))
+	} else if (alTruthy(member(op, []any{"l.add", "l.sub", "l.or", "l.xor"})) && (xavListLen(args) == 2)) {
+		return (alTruthy(xavA64CspFvOpA8P(nth(0, args), eqv, a8)) &&
+			alTruthy(xavA64CspFvOpA8P(nth(1, args), eqv, a8)))
+	} else if (alTruthy(member(op, []any{"l.mul", "l.mul.ovf"})) && (xavListLen(args) == 2)) {
+		return (alTruthy(xavA64CspFvOpA8P(nth(0, args), eqv, a8)) ||
+			alTruthy(xavA64CspFvOpA8P(nth(1, args), eqv, a8)))
+	} else if (alTruthy(member(op, []any{"l.fix.word", "l.val.bits", "l.copy", "h.copy"})) &&
+		(xavListLen(args) >= 1)) {
+		return xavA64CspFvOpA8P(nth(0, args), eqv, a8)
+	} else {
+		return nil
+	}
+}
+
+// Bounded least-fixpoint set of syntactically 8-byte-aligned SSA roots in `af` (for `fix-vecs` `sc == 1` `l.loadx`).
+// local
+func xavA64CspFvAlign8Loop(af []any, eqv map[any]any, inc map[any]any, a8 map[any]any, rem int64) map[any]any {
+	if (rem <= 0) {
+		return a8
+	} else {
+		a1 := xavListFold(
+			func(m map[any]any, b any) map[any]any {
+				return xavListFold(
+					func(m2 map[any]any, pi []any) map[any]any {
+						ds := nth(0, pi)
+						if (pairp(ds) && pairp(alHead(ds))) {
+							dr := xavA64CspRoot(eqv, alHead(alHead(ds)), 16)
+							if ((!(alHas(m2, dr))) && alTruthy(xavA64CspFvInstA8P(pi, eqv, m2))) {
+								return alNarrow[map[any]any](alPut(m2, dr, true))
+							} else {
+								return m2
+							}
+						} else {
+							return m2
+						}
+					},
+					m,
+					alAt(b, 3),
+				)
+			},
+			a8,
+			alAt(af, 1),
+		)
+		a2 := alMapFold(func(m map[any]any, pr string, es []any) map[any]any {
+			if (alHas(m, pr) || (es == nil)) {
+				return m
+			} else if alTruthy(xavListFold(
+				func(ok bool, op any) bool {
+					return (alTruthy(ok) && alTruthy(xavA64CspFvOpA8P(op, eqv, m)))
+				},
+				true,
+				es,
+			)) {
+				return alNarrow[map[any]any](alPut(m, pr, true))
+			} else {
+				return m
+			}
+		}, a1, inc)
+		if (alLen(a2) == alLen(a8)) {
+			return a2
+		} else {
+			return xavA64CspFvAlign8Loop(af, eqv, inc, a2, alWrap((rem - 1)))
+		}
+	}
+}
+
+// Collect incoming jump argument lists per block-parameter SSA root (`param-root -> list of arg exprs`) for `af`.
+// local
+func xavA64CspFvBpInc(af []any, eqv map[any]any) map[any]any {
+	bps := xavListFold(
+		func(m map[any]any, b any) map[any]any {
+			return alNarrow[map[any]any](alPut(m, alAt(b, 0), alAt(b, 2)))
+		},
+		map[any]any{},
+		alAt(af, 1),
+	)
+	return xavListFold(
+		func(acc map[any]any, b any) map[any]any {
+			return xavListFold(
+				func(m map[any]any, e any) map[any]any {
+					return xavA64CspFvZipInc(alMapGetOr(bps, alHead(e), nil), alTail(e), eqv, m)
+				},
+				acc,
+				alAt(alAt(af, 7), alAt(b, 0)),
+			)
+		},
+		map[any]any{},
+		alAt(af, 1),
+	)
+}
+
+// Zip block parameters `ps` with edge arguments `as`, appending each arg onto `m[root(p)]`.
+// local
+func xavA64CspFvZipInc(ps []any, as []any, eqv map[any]any, m map[any]any) map[any]any {
+	if ((ps == nil) || (as == nil)) {
 		return m
 	} else {
-		d := alHead(dsts)
-		hit := (pairp(d) && stringp(alHead(d)) && alEqual(alTail(d), "val") && (!((cm & xavBit(i)) == 0)))
-		return xavA64CspCallTag0(
+		pr := xavA64CspRoot(eqv, alHead(alHead(ps)), 16)
+		return xavA64CspFvZipInc(
+			alTail(ps),
+			alTail(as),
 			eqv,
-			alTail(dsts),
-			alWrap((i + 1)),
-			cm,
-			func() any { if alTruthy(hit) { return alPut(m, xavA64CspRoot(eqv, alHead(d), 16), alSym("tag0")) }; return m }(),
+			alPut(m, pr, alCons(alHead(as), alMapGetOr(m, pr, nil))),
 		)
 	}
 }
@@ -3507,6 +3649,7 @@ func xavA64CspFvTag0(af []any, eqv map[any]any, fixVecs map[any]any, m map[any]a
 				map[any]any{},
 				alAt(af, 1),
 			)
+			a8 := xavA64CspFvAlign8Loop(af, eqv, xavA64CspFvBpInc(af, eqv), map[any]any{}, 12)
 			tbr := xavListFold(
 				func(acc map[any]any, b any) map[any]any {
 					term := alAt(b, 4)
@@ -3573,7 +3716,7 @@ func xavA64CspFvTag0(af []any, eqv map[any]any, fixVecs map[any]any, m map[any]a
 										(sc == nth(2, gd)) &&
 										(off >= 11) &&
 										((alWrap((off - 11)) & 7) == 0) &&
-										((sc == 8) || alEq(alMapGetOr(m2, ir, nil), alSym("tag0"))) &&
+										((sc == 8) || alHas(a8, ir)) &&
 										alTruthy(xavA64CspFvIdxMatchP(nth(1, gd), ir, dlt, eqv, defs))) {
 										return alNarrow[map[any]any](alPut(m2, dr, alSym("tag0")))
 									} else {
@@ -3596,70 +3739,20 @@ func xavA64CspFvTag0(af []any, eqv map[any]any, fixVecs map[any]any, m map[any]a
 }
 
 // GC-safe value names of xav-a64-csp-gc-safe-p: the `val` identity-class roots (xav-a64-csp-val-roots), every `b1`
-// value (0, or 1: a tag-1 word into page 0, outside every heap; mapped to `b1`) and the root of every class holding an
-// `l.fix.word` of a tag-0 word, a verified-GFP fixnum call result (`air-fix`), a proven fixnum-vector element, or a
-// declared fixnum (xav-a64-csp-fix-names).
+// value (mapped to `b1`), and proven elements of MIR-verified-immutable all-fixnum static vectors (`fix-vecs`).
+// General tag-000 provenance is never granted from unverified AIR syntax: only MIR instructions, MIR branch guards,
+// and MIR-GFP interprocedural fixnum facts produce `'tag0` / `(f0 . names)` tokens.
 // local
-func xavA64CspGcNames(eqv map[any]any, af any, airFix map[any]any, fixVecs map[any]any) map[any]any {
+func xavA64CspGcNames(eqv map[any]any, af any, fixVecs map[any]any) map[any]any {
 	if vecp(af) {
-		m0 := xavA64CspTag0Prop(
-			af,
-			eqv,
-			xavA64CspEntryFixNames(
-				af,
-				eqv,
-				0,
-				16,
-				xavListFold(
-					func(m map[any]any, b any) map[any]any {
-						return xavListFold(
-							func(m2 map[any]any, pi []any) map[any]any {
-								op := nth(1, pi)
-								dsts := nth(0, pi)
-								if (pairp(dsts) &&
-									pairp(alHead(dsts)) &&
-									((alEqual(op, "l.fix.word") && alTruthy(xavAirClausesHasAttrP(nth(3, pi), "tag0"))) ||
-										alTruthy(xavA64CspAirTag0P(pi)))) {
-									return alNarrow[map[any]any](alPut(m2, xavA64CspRoot(eqv, alHead(alHead(dsts)), 16), alSym("tag0")))
-								} else if (pairp(dsts) && alTruthy(member(op, []any{"call", "call.u"}))) {
-									cm := alMapGetOr(airFix, xavA64CspCallee(nth(2, pi)), 0)
-									if (cm > 0) {
-										return xavA64CspCallTag0(eqv, dsts, 0, cm, m2)
-									} else {
-										return m2
-									}
-								} else if (pairp(dsts) &&
-									alEqual(op, "call.rt") &&
-									alTruthy(xavA64GcRtFixRetP(xavA64CspCallee(nth(2, pi))))) {
-									return xavA64CspCallTag0(eqv, dsts, 0, 1, m2)
-								} else {
-									return m2
-								}
-							},
-							m,
-							alAt(b, 3),
-						)
-					},
-					alMapFold(func(m map[any]any, nm string, x any) map[any]any {
-						return alNarrow[map[any]any](alPut(m, xavA64CspRoot(eqv, nm, 16), alSym("tag0")))
-					}, alMapFold(func(m map[any]any, nm string, ty any) map[any]any {
-						if alEqual(ty, "b1") {
-							return alNarrow[map[any]any](alPut(m, nm, alSym("b1")))
-						} else {
-							return m
-						}
-					}, xavA64CspValRoots(eqv, alAt(af, 3)), alAt(af, 3)), alAt(af, 11)),
-					alAt(af, 1),
-				),
-			),
-			3,
-		)
-		m1 := xavA64CspFvTag0(af, eqv, fixVecs, m0)
-		if alEq(m1, m0) {
-			return m0
-		} else {
-			return xavA64CspTag0Prop(af, eqv, m1, 2)
-		}
+		m0 := alMapFold(func(m map[any]any, nm string, ty any) map[any]any {
+			if alEqual(ty, "b1") {
+				return alNarrow[map[any]any](alPut(m, nm, alSym("b1")))
+			} else {
+				return m
+			}
+		}, xavA64CspValRoots(eqv, alAt(af, 3)), alAt(af, 3))
+		return xavA64CspFvTag0(af, eqv, fixVecs, m0)
 	} else {
 		return map[any]any{}
 	}
@@ -3838,16 +3931,24 @@ func xavA64XqFpStP(op any) bool {
 // Collect all jump-table target labels across every `(tbl-lbl tgt ...)` entry in `jtbls`.
 // local
 func xavA64JtblAllLbls(jtbls []any) []any {
-	return xavListFold(
-		func(a []any, jt any) []any {
-			if (pairp(jt) && pairp(alTail(jt))) {
-				return append(a, alTail(jt))
-			} else {
-				return a
-			}
-		},
-		nil,
-		jtbls,
+	return reverse(
+		xavListFold(
+			func(a []any, jt any) []any {
+				if (pairp(jt) && pairp(alTail(jt))) {
+					return xavListFold(
+						func(r []any, l any) []any {
+							return alCons(l, r)
+						},
+						a,
+						alTail(jt),
+					)
+				} else {
+					return a
+				}
+			},
+			nil,
+			jtbls,
+		),
 	)
 }
 
@@ -5506,55 +5607,47 @@ func xavT2ValKeyP(k any) bool {
 
 // True when any value slot in `m` holds token `tok`.
 // local
-func xavT2TmapHasTokP(ks any, m any, tok string) bool {
-	if (!pairp(ks)) {
-		return nil
-	} else if (alTruthy(xavT2ValKeyP(alHead(ks))) && alEqual(alGet(m, alHead(ks)), tok)) {
-		return true
-	} else {
-		return xavT2TmapHasTokP(alTail(ks), m, tok)
-	}
+func xavT2TmapHasTokP(m any, tok string) bool {
+	return alMapFold(func(found bool, k any, v any) bool {
+		return (alTruthy(found) || (alTruthy(xavT2ValKeyP(k)) && alEqual(v, tok)))
+	}, nil, m)
 }
 
 // True when neither `m1` nor `m2` already carries `phi` in a heap-dirty state (without `"pc:<phi>"`).
 func xavT2PhiCanMintP(m1 any, m2 any, phi string) bool {
 	pk := alCat("pc:", phi)
-	return ((!((!(alHas(m1, pk))) && alTruthy(xavT2TmapHasTokP(mapKeys(m1), m1, phi)))) &&
-		(!((!(alHas(m2, pk))) && alTruthy(xavT2TmapHasTokP(mapKeys(m2), m2, phi)))))
+	return ((!((!(alHas(m1, pk))) && alTruthy(xavT2TmapHasTokP(m1, phi)))) &&
+		(!((!(alHas(m2, pk))) && alTruthy(xavT2TmapHasTokP(m2, phi)))))
 }
 
 // Drop any value slot in `tmap` whose token contains `sub` (invalidating prior-iteration copies of a loop call result).
-func xavT2DropTokSub(ks any, sub string, tmap any) any {
-	if (!pairp(ks)) {
+func xavT2DropTokSub(sub string, tmap any) any {
+	if (alLen(tmap) == 0) {
 		return tmap
 	} else {
-		k := alHead(ks)
-		if (alTruthy(xavT2ValKeyP(k)) &&
-			stringp(alGet(tmap, k)) &&
-			(stringFind(alGet(tmap, k), sub, 0) >= 0)) {
-			return xavT2DropTokSub(alTail(ks), sub, alDel(tmap, k))
-		} else {
-			return xavT2DropTokSub(alTail(ks), sub, tmap)
-		}
+		return alMapFold(func(acc any, k any, v any) any {
+			if (alTruthy(xavT2ValKeyP(k)) && stringp(v) && (stringFind(v, sub, 0) >= 0)) {
+				return alDel(acc, k)
+			} else {
+				return acc
+			}
+		}, tmap, tmap)
 	}
 }
 
 // Remove `"hclean"` and all `"pc:*"` per-phi heap-clean epoch markers from `tmap` on any heap write.
 func xavT2DropHclean(tmap any) any {
-	return xavT2DropPcLoop(mapKeys(tmap), alDel(tmap, "hclean"))
-}
-
-// Tail loop dropping every `"pc:*"` key from `tmap`.
-// local
-func xavT2DropPcLoop(ks any, tmap any) any {
-	if (!pairp(ks)) {
-		return tmap
+	t1 := alDel(tmap, "hclean")
+	if (alLen(t1) == 0) {
+		return t1
 	} else {
-		k := alHead(ks)
-		return xavT2DropPcLoop(
-			alTail(ks),
-			func() any { if (stringp(k) && alTruthy(xavStrStartsWithP(k, "pc:"))) { return alDel(tmap, k) }; return tmap }(),
-		)
+		return alMapFold(func(acc any, k any, _v any) any {
+			if (stringp(k) && alTruthy(xavStrStartsWithP(k, "pc:"))) {
+				return alDel(acc, k)
+			} else {
+				return acc
+			}
+		}, t1, t1)
 	}
 }
 
@@ -5579,13 +5672,15 @@ func xavT2UsMeet(m1 any, m2 any) any {
 
 // True when two `us` maps have identical keys and equal values.
 // local
-func xavT2UsEqP(ks any, m1 any, m2 any) bool {
-	if (!pairp(ks)) {
+func xavT2UsEqP(m1 any, m2 any) bool {
+	if alEq(m1, m2) {
 		return true
-	} else if (alHas(m2, alHead(ks)) && alEqual(alGet(m1, alHead(ks)), alGet(m2, alHead(ks)))) {
-		return xavT2UsEqP(alTail(ks), m1, m2)
-	} else {
+	} else if (!(alLen(m1) == alLen(m2))) {
 		return nil
+	} else {
+		return alMapFold(func(ok bool, k any, v1 any) bool {
+			return (alTruthy(ok) && alHas(m2, k) && alEqual(v1, alGet(m2, k)))
+		}, true, m1)
 	}
 }
 
@@ -5681,7 +5776,7 @@ func xavT2AirUsSuccs(succs any, outUs any, inM any, wl any) (any, any) {
 		} else {
 			old := alGet(inM, s)
 			nv := xavT2UsMeet(old, outUs)
-			if (!((alLen(nv) == alLen(old)) && alTruthy(xavT2UsEqP(mapKeys(nv), nv, old)))) {
+			if (!(alTruthy(xavT2UsEqP(nv, old)))) {
 				return xavT2AirUsSuccs(alTail(succs), outUs, alPut(inM, s, nv), alCons(s, wl))
 			} else {
 				return xavT2AirUsSuccs(alTail(succs), outUs, inM, wl)
@@ -5695,28 +5790,10 @@ func xavT2UsKeyP(k any) bool {
 	return (stringp(k) && alTruthy(xavStrStartsWithP(k, "us:")))
 }
 
-// Copy one-sided `"us:*"` keys from `m2` into `acc` during `xav-t2-tmap-meet`.
-func xavT2TmapMeetUs2(ks any, m1 any, m2 any, acc any) any {
-	if (!pairp(ks)) {
-		return acc
-	} else {
-		k := alHead(ks)
-		return xavT2TmapMeetUs2(
-			alTail(ks),
-			m1,
-			m2,
-			func() any { if (alTruthy(xavT2UsKeyP(k)) && (!(alHas(m1, k)))) { return alPut(acc, k, alGet(m2, k)) }; return acc }(),
-		)
-	}
-}
-
 // Build per-block seed map (`bnm -> (map phi-tok -> t)`) for blocks defining `(phi ...)` block parameters.
 // local
-func xavT2AirPcSeeds(bks any, bparams any, airToks any, acc any) any {
-	if (!pairp(bks)) {
-		return acc
-	} else {
-		b := alHead(bks)
+func xavT2AirPcSeeds(bparams any, airToks any) any {
+	return alMapFold(func(acc any, b any, pns any) any {
 		s := xavListFold(
 			func(m any, pn any) any {
 				tk := alMapGetOr(airToks, pn, nil)
@@ -5727,15 +5804,14 @@ func xavT2AirPcSeeds(bks any, bparams any, airToks any, acc any) any {
 				}
 			},
 			map[any]any{},
-			alGet(bparams, b),
+			pns,
 		)
-		return xavT2AirPcSeeds(
-			alTail(bks),
-			bparams,
-			airToks,
-			func() any { if (alLen(s) > 0) { return alPut(acc, b, s) }; return acc }(),
-		)
-	}
+		if (alLen(s) > 0) {
+			return alPut(acc, b, s)
+		} else {
+			return acc
+		}
+	}, map[any]any{}, bparams)
 }
 
 // Intersect two `phi-tok -> t` sets and union with block seed `sd`.
@@ -5755,7 +5831,7 @@ func xavT2PcMeetSeed(m1 any, m2 any, sd any) any {
 
 // Compute per-AIR-block entry clean phi-token set `bnm -> (map phi-tok -> t)` via fixed-point intersection.
 func xavT2AirPcFix(entry any, bmap any, bparams any, airToks any, writesFn any, succsFn any) any {
-	seeds := xavT2AirPcSeeds(mapKeys(bparams), bparams, airToks, map[any]any{})
+	seeds := xavT2AirPcSeeds(bparams, airToks)
 	if ((entry == nil) || (alLen(seeds) == 0)) {
 		return map[any]any{}
 	} else {
@@ -5811,191 +5887,6 @@ func xavT2AirPcSuccs(succs any, outPc any, seeds any, inM any, wl any) (any, any
 			} else {
 				return xavT2AirPcSuccs(alTail(succs), outPc, seeds, inM, wl)
 			}
-		}
-	}
-}
-
-// True when block `b`'s non-terminator instructions contain no GC-capable or catch-enter ops, collecting used roots.
-// local
-func xavA64CspPtwBlkScan(insts []any, eqv map[any]any, nogc []any, used map[any]any) (bool, map[any]any) {
-	if (insts == nil) {
-		return true, used
-	} else {
-		pi := alHead(insts)
-		op := nth(1, pi)
-		ok := func() any {
-			if alTruthy(xavAirClausesHasAttrP(nth(3, pi), "safepoint")) {
-				return nil
-			} else if alTruthy(member(
-				op,
-				[]any{
-					"call",
-					"call.u",
-					"call.clo",
-					"h.mv.call",
-					"call.ext",
-					"l.alloc",
-					"l.alloc.fill",
-					"h.alloc",
-					"h.catch.enter",
-					"l.catch.enter",
-					"h.catch.exit",
-					"h.arena.exit",
-				},
-			)) {
-				return nil
-			} else if alEqual(op, "call.rt") {
-				return (!(member(xavA64CspCallee(nth(2, pi)), nogc) == nil))
-			} else if alTruthy(xavAirOpAlwaysSpP(op)) {
-				return nil
-			} else {
-				return true
-			}
-		}()
-		if (!alTruthy(ok)) {
-			return nil, used
-		} else {
-			u1 := xavListFold(
-				func(acc map[any]any, nm any) map[any]any {
-					return alNarrow[map[any]any](alPut(acc, xavA64CspRoot(eqv, nm, 16), true))
-				},
-				used,
-				xavA64CspUses(pi, nil),
-			)
-			return xavA64CspPtwBlkScan(alTail(insts), eqv, nogc, u1)
-		}
-	}
-}
-
-// True when every AIR predecessor of `target` in `af[7]` lies in `allowed` (and at least one predecessor exists).
-// local
-func xavA64CspPredsInSetP(af []any, target int64, allowed map[any]any) bool {
-	ps := xavA64CspAirPreds(alAt(af, 7), target, 0, alAt(af, 6), nil)
-	return (pairp(ps) &&
-		alTruthy(xavListFold(
-			func(ok bool, p int64) bool {
-				return (alTruthy(ok) && alHas(allowed, p))
-			},
-			true,
-			ps,
-		)))
-}
-
-// Walk a non-GC PWF/sandbox tailcall wrapper chain from `bid` to its shared fallback entry block, returning `(values fb used vis)`.
-// local
-func xavA64CspPtwWalk(af []any, eqv map[any]any, nogc []any, bid int64, fb int64, vis map[any]any, used map[any]any, fuel int64) (int64, map[any]any, map[any]any) {
-	if ((fuel <= 0) || (bid < 0) || (bid >= alAt(af, 6)) || alHas(vis, bid)) {
-		return -1, used, vis
-	} else {
-		b := alAt(alAt(af, 10), bid)
-		term := alAt(b, 4)
-		top := func() any { if pairp(term) { return nth(1, term) }; return "" }()
-		es := alAt(alAt(af, 7), bid)
-		vis1 := alPut(vis, bid, true)
-		ok, u1 := xavA64CspPtwBlkScan(alAt(b, 3), eqv, nogc, used)
-		if (!alTruthy(ok)) {
-			return -1, u1, vis1
-		} else if (alTruthy(member(top, []any{"tailcall", "tailcall.u"})) && (alAt(b, 3) == nil) && (fb >= 0)) {
-			if alTruthy(xavA64CspPredsInSetP(af, fb, vis1)) {
-				return fb, u1, vis1
-			} else {
-				return -1, u1, vis1
-			}
-		} else if (alEqual(top, "br") && (xavListLen(es) == 2)) {
-			t0 := alHead(nth(0, es))
-			t1 := alHead(nth(1, es))
-			if (t0 == t1) {
-				return -1, u1, vis1
-			} else if (fb >= 0) {
-				if ((t1 == fb) && alTruthy(xavA64CspPredsInSetP(af, t0, alPut(map[any]any{}, bid, true)))) {
-					return xavA64CspPtwWalk(af, eqv, nogc, t0, fb, vis1, u1, alWrap((fuel - 1)))
-				} else if ((t0 == fb) && alTruthy(xavA64CspPredsInSetP(af, t1, alPut(map[any]any{}, bid, true)))) {
-					return xavA64CspPtwWalk(af, eqv, nogc, t1, fb, vis1, u1, alWrap((fuel - 1)))
-				} else {
-					return -1, u1, vis1
-				}
-			} else {
-				r0, u0, v0 := func() any { if alTruthy(xavA64CspPredsInSetP(af, t0, alPut(map[any]any{}, bid, true))) { return xavA64CspPtwWalk(af, eqv, nogc, t0, t1, vis1, u1, alWrap((fuel - 1))) }; return alValues(-1, u1, vis1) }()
-				if (r0 >= 0) {
-					return r0, u0, v0
-				} else if alTruthy(xavA64CspPredsInSetP(af, t1, alPut(map[any]any{}, bid, true))) {
-					return xavA64CspPtwWalk(af, eqv, nogc, t1, t0, vis1, u1, alWrap((fuel - 1)))
-				} else {
-					return -1, u1, vis1
-				}
-			}
-		} else {
-			return -1, u1, vis1
-		}
-	}
-}
-
-// Walk straight-line entry fixnum trap guards from `bid`, skipping any variable whose root appears in `skip`.
-func xavA64CspEntryFixPtw(af []any, eqv map[any]any, m map[any]any) map[any]any {
-	if (alTruthy(alAt(af, 9)) || (alAt(af, 6) <= 1)) {
-		return m
-	} else {
-		fb, used, _ := xavA64CspPtwWalk(af, eqv, xavA64CspRtNogcNames(), 0, -1, map[any]any{}, map[any]any{}, 12)
-		if (fb < 0) {
-			return m
-		} else {
-			return xavA64CspEntryFixFilt(af, eqv, fb, 16, used, m)
-		}
-	}
-}
-
-// Filtered straight-line dominator guard walk from `bid`, marking `(X & 7) == 0` trap-guarded vars not in `skip` as `tag0`.
-// local
-func xavA64CspEntryFixFilt(af []any, eqv map[any]any, bid int64, fuel int64, skip map[any]any, m map[any]any) map[any]any {
-	if ((fuel <= 0) || (bid < 0) || (bid >= alAt(af, 6))) {
-		return m
-	} else {
-		b := alAt(alAt(af, 10), bid)
-		term := alAt(b, 4)
-		es := alAt(alAt(af, 7), bid)
-		if (pairp(term) &&
-			alEqual(nth(1, term), "br") &&
-			(xavListLen(es) == 2) &&
-			pairp(nth(2, term)) &&
-			symbolp(nth(0, nth(2, term))) &&
-			alTruthy(func() any {
-				ok, _ := xavA64CspPtwBlkScan(alAt(b, 3), eqv, xavA64CspRtNogcNames(), map[any]any{})
-				return ok
-			}())) {
-			t0 := alHead(nth(0, es))
-			t1 := alHead(nth(1, es))
-			cn := alStr(nth(0, nth(2, term)))
-			if (alTruthy(xavA64CspTrapBlkP(af, t1)) &&
-				(!(alTruthy(xavA64CspTrapBlkP(af, t0)))) &&
-				alTruthy(xavA64CspPredsInSetP(af, t0, alPut(map[any]any{}, bid, true)))) {
-				v := xavA64CspFixGuardVar(b, cn, "l.eq")
-				rt := func() any { if stringp(v) { return xavA64CspRoot(eqv, v, 16) }; return "" }()
-				return xavA64CspEntryFixFilt(
-					af,
-					eqv,
-					t0,
-					alWrap((fuel - 1)),
-					skip,
-					func() any { if (stringp(v) && (!(alHas(skip, rt)))) { return alPut(m, rt, alSym("tag0")) }; return m }(),
-				)
-			} else if (alTruthy(xavA64CspTrapBlkP(af, t0)) &&
-				(!(alTruthy(xavA64CspTrapBlkP(af, t1)))) &&
-				alTruthy(xavA64CspPredsInSetP(af, t1, alPut(map[any]any{}, bid, true)))) {
-				v := xavA64CspFixGuardVar(b, cn, "l.ne")
-				rt := func() any { if stringp(v) { return xavA64CspRoot(eqv, v, 16) }; return "" }()
-				return xavA64CspEntryFixFilt(
-					af,
-					eqv,
-					t1,
-					alWrap((fuel - 1)),
-					skip,
-					func() any { if (stringp(v) && (!(alHas(skip, rt)))) { return alPut(m, rt, alSym("tag0")) }; return m }(),
-				)
-			} else {
-				return m
-			}
-		} else {
-			return m
 		}
 	}
 }

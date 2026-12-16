@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -41,6 +41,12 @@ def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of rang
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Public value with unsigned upper bound ub (-1 = unbounded; bounds past 2^32 widen to unbounded).
@@ -192,23 +198,18 @@ def xcl_set_args(st, args):
     else:
         return xcl_set_args(xcl_set(st, head(head(args)), tail(head(args))), tail(args))
 
-# Pointwise join (widening when w) of frame cells over keys ks.
+# Pointwise join (widening when w) of frame cell maps `a` and `b` without `map-keys` sorting.
 # Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
-def xcl_cjoin_keys(ks, acc, a, b, w: bool):
-    if (ks is None):
-        return acc
+# local
+def xcl_cjoin_maps(a, b, w: bool):
+    if al_eq(a, b):
+        return a
     else:
-        c = head(ks)
-        ha = al_bool((c in a))
-        hb = al_bool((c in b))
-        if (al_truthy(ha) and al_truthy(hb)):
-            x = a.get(c)
-            y = b.get(c)
-            return xcl_cjoin_keys(tail(ks), map_put(acc, c, (xcl_widen(x, y) if al_truthy(w) else xcl_join(x, y))), a, b, w)
-        elif ((al_truthy(ha) and al_num_eq(a.get(c), 2)) or (al_truthy(hb) and al_num_eq(b.get(c), 2))):
-            return xcl_cjoin_keys(tail(ks), map_put(acc, c, 2), a, b, w)
-        else:
-            return xcl_cjoin_keys(tail(ks), acc, a, b, w)
+        s1 = al_map_fold((lambda acc, c, x: ((
+            lambda y:
+                map_put(acc, c, (x if al_num_eq(x, y) else (xcl_widen(x, y) if al_truthy(w) else xcl_join(x, y))))
+        )(b.get(c)) if (c in b) else (map_put(acc, c, 2) if al_num_eq(x, 2) else acc))), {}, a)
+        return al_map_fold((lambda acc, c, y: (acc if ((c in a) or (not al_num_eq(y, 2))) else map_put(acc, c, 2))), s1, b)
 
 # Pointwise join of register keys i..80 into the i64-vec acc.
 def xcl_rjoin(acc, ra, rb, i: int, w: bool):
@@ -245,7 +246,7 @@ def xcl_sjoin(a, b, w: bool):
     la = ra[88]
     lb = rb[88]
     r6 = i64_vec_set(r5, 88, (la if al_num_eq(la, lb) else -1))
-    cs = xcl_cjoin_keys(map_keys(al_at(b, 1)), xcl_cjoin_keys(map_keys(al_at(a, 1)), {}, al_at(a, 1), al_at(b, 1), w), al_at(a, 1), al_at(b, 1), w)
+    cs = xcl_cjoin_maps(al_at(a, 1), al_at(b, 1), w)
     return [r6, cs]
 
 # True when register vectors agree on keys i..88.
@@ -257,22 +258,19 @@ def xcl_req(ra, rb, i: int) -> bool:
     else:
         return None
 
-# True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
-def xcl_ceq(ks, a, b) -> bool:
-    if (ks is None):
-        return True
-    elif al_num_eq(al_map_get_or(a, head(ks), -1), al_map_get_or(b, head(ks), -1)):
-        return xcl_ceq(tail(ks), a, b)
-    else:
-        return None
-
-# State equality.
+# State equality without `map-keys` allocation/sorting.
 def xcl_seq(a, b) -> bool:
+    ma = al_at(a, 1)
+    mb = al_at(b, 1)
     return (
         (
-            xcl_ceq(map_keys(al_at(b, 1)), al_at(b, 1), al_at(a, 1))
-            if al_truthy(xcl_ceq(map_keys(al_at(a, 1)), al_at(a, 1), al_at(b, 1)))
-            else None
+            True
+            if al_eq(ma, mb)
+            else (
+                al_map_fold((lambda ok, k, va: ((al_bool((k in mb)) and al_bool(al_num_eq(va, mb.get(k)))) if al_truthy(ok) else None)), True, ma)
+                if al_num_eq(al_len(ma), al_len(mb))
+                else None
+            )
         )
         if al_truthy(xcl_req(al_at(a, 0), al_at(b, 0), 0))
         else None
@@ -500,14 +498,8 @@ def xcl_cstore(st, c: int, ce: int, lo: int, end: int, v: int, strong: bool):
 def xcl_smear(st, sp: int, v: int):
     lo = (xcl_splo(sp) if al_num_eq(xcl_k(sp), 5) else 0)
     st1 = xcl_cstore(st, xcl_ckey(lo), al_wrap((xcl_ckey(0) - 1)), lo, 0, v, None)
-    return xcl_smear_keys(st1, map_keys(al_at(st1, 1)), v)
-
-# Join v into every cell of ks.
-def xcl_smear_keys(st, ks, v: int):
-    if (ks is None):
-        return st
-    else:
-        return xcl_smear_keys(xcl_cput(st, head(ks), xcl_join(xcl_cget(st, head(ks)), v)), tail(ks), v)
+    cm = al_at(st1, 1)
+    return [al_at(st1, 0), al_map_fold((lambda acc, c, cv: map_put(acc, c, xcl_join(cv, v))), cm, cm)]
 
 # Store v of width w at address class ea: (pair state error-or-nil).
 def xcl_store(st, ea, w: int, v: int, sp: int):
@@ -733,7 +725,7 @@ def xcl_cmp_slots(st, ins, fk: int):
     c = al_at(ins, 10)
     if (not (c is None)):
         return xcl_set(xcl_set(xcl_set(st, 81, al_at(c, 0)), 82, al_at(c, 1)), 83, al_at(c, 2))
-    elif al_truthy(member(fk, al_at(ins, 2))):
+    elif al_truthy(xcl_int_in_p(fk, al_at(ins, 2))):
         return xcl_set(st, 81, -1)
     else:
         return st
@@ -1258,13 +1250,20 @@ def xcl_cond_chk(cx, i: int, ins, st, prev):
         return cons(cx, None)
     elif ((not (prev is None)) and
         al_truthy(al_at(prev, 7)) and
-        al_truthy(member(key, al_at(prev, 2))) and
+        al_truthy(xcl_int_in_p(key, al_at(prev, 2))) and
         (al_at(cx.get("pol"), 1) > 0) and
         al_truthy((
-            (al_bool((not (i in cx.get("lead")))) if al_truthy(member(al_at(ins, 9), [10, 11])) else None)
-            if al_equal(cx.get("arch"), "aarch64")
-            else (al_bool((not (i in cx.get("lead")))) if al_truthy(member(al_at(ins, 9), [5, 6])) else None)
-        )) and
+            lambda cls:
+                (
+                    (
+                        (al_bool(al_num_eq(cls, 10)) or al_bool(al_num_eq(cls, 11)))
+                        if al_equal(cx.get("arch"), "aarch64")
+                        else (al_bool(al_num_eq(cls, 5)) or al_bool(al_num_eq(cls, 6)))
+                    )
+                    if (not (i in cx.get("lead")))
+                    else None
+                )
+        )(al_at(ins, 9))) and
         al_truthy(xcl_cc_verdict(cx, i, ins, st, key))):
         return cons(map_put(cx, "vd", map_put(cx.get("vd"), i, True)), True)
     else:
@@ -1423,7 +1422,7 @@ def xcl_ret_trap(cx, i: int, st):
     lim = (31 if al_equal(cx.get("arch"), "aarch64") else 16)
     gs = xcl_sec_keys(st, xcl_range(0, lim, [80]), None)
     vs = xcl_sec_keys(st, al_at(av, 2), None)
-    cs = xcl_sec_keys_c(st, map_keys(al_at(st, 1)), None)
+    cs = xcl_sec_cells(st)
     cx1 = (cx0 if (gs is None) else xcl_err_k(cx0, i, "trap-gpr", "secret left in GPR or flags at trap"))
     cx2 = (
         cx1
@@ -1460,13 +1459,13 @@ def xcl_ret_base(cx, i: int, st):
         else cx0
     )
     cx1_2 = xcl_shim_cs_check(xcl_ret_ecc(cx1, i, st), i, st)
-    vs = xcl_sec_keys(st, append(cx.get("wipe-gprs"), al_at(av, 2)), None)
+    vs = xcl_sec_keys(st, al_at(av, 2), xcl_sec_keys(st, cx.get("wipe-gprs"), None))
     cx2 = (
         cx1_2
         if (vs is None)
         else xcl_err_k(cx1_2, i, "vec", ("missing zeroization: secret left in " + string_join(xcl_mapl((lambda k: xcl_kname(cx, k)), vs), ",") + " at ret"))
     )
-    cs = xcl_sec_keys_c(st, map_keys(al_at(st, 1)), None)
+    cs = xcl_sec_cells(st)
     if (cs is None):
         return cx2
     else:
@@ -1523,12 +1522,9 @@ def xcl_ret(cx, i: int, st):
     else:
         return cx1
 
-# Secret frame cells among ks.
-def xcl_sec_keys_c(st, ks, acc):
-    if (ks is None):
-        return acc
-    else:
-        return xcl_sec_keys_c(st, tail(ks), (cons(head(ks), acc) if al_num_eq(xcl_cget(st, head(ks)), 2) else acc))
+# Secret frame cells in `st`'s cell map via `map-fold` (zero `map-keys` sort).
+def xcl_sec_cells(st):
+    return al_map_fold((lambda acc, c, v: (cons(c, acc) if al_num_eq(v, 2) else acc)), None, al_at(st, 1))
 
 # "entry_sp-0x..+0x.." span of cells cs.
 def xcl_cell_span(cs) -> str:
@@ -1709,10 +1705,20 @@ def xcl_x64_ecc_leaves():
         "rt_mont_rmodn_hw"
     ]
 
-# Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-# probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
-# pointer arguments with the ECC register and flag scrub.
-def xcl_policy(arch: str, name: str):
+# Build single-source-of-truth HAMT set directly from `xcl-x64-ecc-leaves` (O(1) membership, zero duplication).
+def xcl_x64_ecc_map() -> XaiStrSet:
+    return xav_list_fold((lambda m, s: map_put(m, s, True)), {}, xcl_x64_ecc_leaves())
+
+# True when `name` is in `xcl-x64-ecc-leaves` (O(1) via precomputed `emap` when non-nil, else single-source list scan).
+# local
+def xcl_x64_ecc_leaf_p(name: str, emap) -> bool:
+    if mapp(emap):
+        return al_bool((name in emap))
+    else:
+        return al_bool((not (member(name, xcl_x64_ecc_leaves()) is None)))
+
+# Policy of a known leaf using precomputed single-source maps `(emap, smap)` when non-nil, or nil for unknown symbols.
+def xcl_policy_with(arch: str, name: str, emap, smap):
     tbl = (
         [
             ["rt_aead_hw_probe", 0, 0],
@@ -1783,14 +1789,20 @@ def xcl_policy(arch: str, name: str):
     if (al_equal(arch, "x86-64") and
         (al_equal(name, "rt_ecc_hw_probe") or al_equal(name, "rt_modexp_hw_probe"))):
         return [0, 0]
-    elif (al_equal(arch, "x86-64") and al_truthy(member(name, xcl_x64_ecc_leaves()))):
+    elif (al_equal(arch, "x86-64") and al_truthy(xcl_x64_ecc_leaf_p(name, emap))):
         return [3, 0]
     else:
         p = xcl_policy_find(tbl, name)
         if (p is None):
-            return xcl_shim_policy(arch, name)
+            return xcl_shim_policy_with(arch, name, smap)
         else:
             return p
+
+# Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+# probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+# pointer arguments with the ECC register and flag scrub.
+def xcl_policy(arch: str, name: str):
+    return xcl_policy_with(arch, name, None, None)
 
 # Linear lookup in a policy table.
 def xcl_policy_find(tbl, name: str):
@@ -2053,7 +2065,7 @@ def xcl_audit_ex(code: str, p: int, size: int, addr: int, arch: str, sym_2: str,
         if (not al_num_eq((exm & 1), 0))
         else (sym_2 + ": no reachable valid return exit (infinite loop or trap-only leaf)")
     ))))
-    nv = xav_list_len(map_keys(cx_2.get("vd")))
+    nv = al_len(cx_2.get("vd"))
     errs0 = xcl_mapl((lambda e: (sym_2 + e)), xav_append_fast(
         reverse(r_errs),
         xcl_mapl((lambda k: cx_2.get("eset").get(k)), reverse(cx_2.get("errs")))
@@ -2762,12 +2774,12 @@ def xcl_x86_sse(code: str, p0: int, q: int, end: int, pf: int, rex: int, b: int)
     wq = (4 if al_num_eq((rex & 8), 0) else 8)
     rb = al_bool(al_num_eq((rex & 4), al_wrap(((rex & 1) << 2))))
     if (al_num_eq(pf, 1) and
-        al_truthy(member(b, [239])) and
+        al_num_eq(b, 239) and
         al_truthy(xcl_same_rr(code, q, end)) and
         al_truthy(rb)):
         return xcl_pub(al_wrap((al_wrap((q - p0)) + 2)), [al_wrap((16 + (((al_at(code, al_wrap((q + 1))) >> 3) & 7) | (0 if al_num_eq((rex & 4), 0) else 8))))], 0, "pxor")
     elif (al_num_eq(pf, 1) and
-        al_truthy(member(b, [212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102]))):
+        al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 212) or al_equal(__xar_k, 219) or al_equal(__xar_k, 223) or al_equal(__xar_k, 235) or al_equal(__xar_k, 239) or al_equal(__xar_k, 254) or al_equal(__xar_k, 250) or al_equal(__xar_k, 251) or al_equal(__xar_k, 108) or al_equal(__xar_k, 109) or al_equal(__xar_k, 98) or al_equal(__xar_k, 106) or al_equal(__xar_k, 97) or al_equal(__xar_k, 105) or al_equal(__xar_k, 244) or al_equal(__xar_k, 118) or al_equal(__xar_k, 102) else None))(b))):
         return xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sse", None, None, None)
     elif ((al_num_eq(pf, 1) or al_num_eq(pf, 4)) and al_num_eq(b, 111)):
         return xcl_xop(code, p0, q, end, rex, 1, 16, 0, "movdqu", None, None, None)
@@ -2811,7 +2823,8 @@ def xcl_x86_0f38(code: str, p0: int, q: int, end: int, pf: int, rex: int):
         b = al_at(code, q)
         if (al_num_eq(b, 246) and (al_num_eq(pf, 1) or al_num_eq(pf, 4))):
             return xcl_x86_adx(code, p0, q, end, pf, rex)
-        elif (al_num_eq(pf, 1) and al_truthy(member(b, [0, 220, 221, 222, 223, 4, 11, 28, 29, 30]))):
+        elif (al_num_eq(pf, 1) and
+            al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 0) or al_equal(__xar_k, 220) or al_equal(__xar_k, 221) or al_equal(__xar_k, 222) or al_equal(__xar_k, 223) or al_equal(__xar_k, 4) or al_equal(__xar_k, 11) or al_equal(__xar_k, 28) or al_equal(__xar_k, 29) or al_equal(__xar_k, 30) else None))(b))):
             return xcl_xop(code, p0, q, end, rex, 0, 16, 0, "sse38", None, None, None)
         elif (al_num_eq(pf, 1) and al_num_eq(b, 219)):
             return xcl_xop(code, p0, q, end, rex, 1, 16, 0, "aesimc", None, None, None)
@@ -2832,7 +2845,8 @@ def xcl_x86_0f3a(code: str, p0: int, q: int, end: int, pf: int, rex: int):
         return xcl_bad(0, "truncated")
     else:
         b = al_at(code, q)
-        if (al_num_eq(pf, 1) and al_truthy(member(b, [15, 68, 14]))):
+        if (al_num_eq(pf, 1) and
+            al_truthy((lambda __xar_k: (True if al_equal(__xar_k, 15) or al_equal(__xar_k, 68) or al_equal(__xar_k, 14) else None))(b))):
             return xcl_xop(code, p0, q, end, rex, 0, 16, 1, "sse3a", None, None, None)
         elif (al_num_eq(pf, 1) and al_num_eq(b, 223)):
             return xcl_xop(code, p0, q, end, rex, 1, 16, 1, "aeskeygenassist", None, None, None)
@@ -2870,23 +2884,18 @@ def xcl_vk(n: int, l: int):
 # 6 rorx, 7 andn, 8 mulx, 9 vmovd/q xmm <- gpr, 10 vmovd/q gpr <- xmm; 0 unmodeled.
 def xcl_vex_form(mm: int, pp: int, o: int) -> int:
     if (al_num_eq(mm, 1) and al_num_eq(pp, 1)):
-        if al_truthy(member(
-            o,
-            [212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102, 252, 213, 214]
-        )):
-            if al_num_eq(o, 214):
-                return 4
-            else:
-                return 1
-        elif (al_num_eq(o, 111) or al_num_eq(o, 112)):
-            return 2
-        elif al_truthy(member(o, [113, 114, 115])):
-            return 3
-        elif al_num_eq(o, 127):
+        __xar_case_k = o
+        if al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 239) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 244) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 252) or al_equal(__xar_case_k, 213):
+            return 1
+        elif al_equal(__xar_case_k, 214) or al_equal(__xar_case_k, 127):
             return 4
-        elif al_num_eq(o, 110):
+        elif al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112):
+            return 2
+        elif al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115):
+            return 3
+        elif al_equal(__xar_case_k, 110):
             return 9
-        elif al_num_eq(o, 126):
+        elif al_equal(__xar_case_k, 126):
             return 10
         else:
             return 0
@@ -2907,14 +2916,12 @@ def xcl_vex_form(mm: int, pp: int, o: int) -> int:
         else:
             return 0
     elif (al_num_eq(mm, 2) and al_num_eq(pp, 1)):
-        if al_truthy(member(
-            o,
-            [0, 220, 221, 222, 223, 40, 64, 54, 69, 70, 71, 11, 43, 57, 59, 61, 63, 62, 4, 28, 29, 30]
-        )):
+        __xar_case_k = o
+        if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30):
             return 1
-        elif al_truthy(member(o, [88, 89, 90, 37, 24, 25, 32, 33, 35, 36])):
+        elif al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36):
             return 2
-        elif al_num_eq(o, 23):
+        elif al_equal(__xar_case_k, 23):
             return 5
         else:
             return 0
@@ -2923,12 +2930,12 @@ def xcl_vex_form(mm: int, pp: int, o: int) -> int:
     elif (al_num_eq(mm, 2) and al_num_eq(pp, 3) and al_num_eq(o, 246)):
         return 8
     elif (al_num_eq(mm, 3) and al_num_eq(pp, 1)):
-        if al_truthy(member(o, [15, 68, 70, 56, 2, 14, 0, 1])):
-            if (o <= 1):
-                return 2
-            else:
-                return 1
-        elif al_num_eq(o, 57):
+        __xar_case_k = o
+        if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 1):
+            return 2
+        elif al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14):
+            return 1
+        elif al_equal(__xar_case_k, 57):
             return 4
         else:
             return 0
@@ -3052,20 +3059,30 @@ def xcl_evex_form(mm: int, pp: int, o: int, ll: int, w: int) -> tuple[int, int]:
     fv = al_wrap((16 << (ll & 63)))
     w1 = al_bool((not al_num_eq(w, 0)))
     if (al_num_eq(mm, 1) and al_num_eq(pp, 1)):
-        if al_truthy(member(o, [239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251])):
+        __xar_case_k = o
+        if al_equal(__xar_case_k, 239) or al_equal(__xar_case_k, 254) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 244) or al_equal(__xar_case_k, 250) or al_equal(__xar_case_k, 251):
             return cons(1, fv)
-        elif (al_num_eq(o, 111) or al_num_eq(o, 112)):
+        elif al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 112):
             return cons(2, fv)
-        elif al_truthy(member(o, [113, 114, 115])):
+        elif al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 115):
             return cons(3, fv)
-        elif al_num_eq(o, 127):
+        elif al_equal(__xar_case_k, 127):
             return cons(4, fv)
-        elif (al_num_eq(o, 214) and al_num_eq(ll, 0) and al_truthy(w1)):
-            return cons(4, 8)
-        elif (al_num_eq(o, 110) and al_num_eq(ll, 0)):
-            return cons(9, (8 if al_truthy(w1) else 4))
-        elif (al_num_eq(o, 126) and al_num_eq(ll, 0)):
-            return cons(10, (8 if al_truthy(w1) else 4))
+        elif al_equal(__xar_case_k, 214):
+            if (al_num_eq(ll, 0) and al_truthy(w1)):
+                return cons(4, 8)
+            else:
+                return cons(0, 0)
+        elif al_equal(__xar_case_k, 110):
+            if al_num_eq(ll, 0):
+                return cons(9, (8 if al_truthy(w1) else 4))
+            else:
+                return cons(0, 0)
+        elif al_equal(__xar_case_k, 126):
+            if al_num_eq(ll, 0):
+                return cons(10, (8 if al_truthy(w1) else 4))
+            else:
+                return cons(0, 0)
         else:
             return cons(0, 0)
     elif (al_num_eq(mm, 1) and al_num_eq(pp, 2)):
@@ -3078,28 +3095,42 @@ def xcl_evex_form(mm: int, pp: int, o: int, ll: int, w: int) -> tuple[int, int]:
         else:
             return cons(0, 0)
     elif (al_num_eq(mm, 2) and al_num_eq(pp, 1)):
-        if al_truthy(member(o, [0, 220, 221, 222, 223, 64, 180, 181])):
+        __xar_case_k = o
+        if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 181):
             return cons(1, fv)
-        elif (al_num_eq(o, 88) and (not al_truthy(w1))):
-            return cons(2, 4)
-        elif (al_num_eq(o, 89) and al_truthy(w1)):
-            return cons(2, 8)
-        elif (al_num_eq(o, 90) and (ll > 0)):
-            return cons(2, 16)
+        elif al_equal(__xar_case_k, 88):
+            if (not al_truthy(w1)):
+                return cons(2, 4)
+            else:
+                return cons(0, 0)
+        elif al_equal(__xar_case_k, 89):
+            if al_truthy(w1):
+                return cons(2, 8)
+            else:
+                return cons(0, 0)
+        elif al_equal(__xar_case_k, 90):
+            if (ll > 0):
+                return cons(2, 16)
+            else:
+                return cons(0, 0)
         else:
             return cons(0, 0)
     elif (al_num_eq(mm, 3) and al_num_eq(pp, 1)):
-        if al_truthy(member(o, [68, 37, 67, 3, 15])):
+        __xar_case_k = o
+        if al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 15):
             return cons(1, fv)
-        elif (al_num_eq(o, 0) and (ll > 0) and al_truthy(w1)):
-            return cons(2, fv)
-        elif al_num_eq(o, 56):
+        elif al_equal(__xar_case_k, 0):
+            if ((ll > 0) and al_truthy(w1)):
+                return cons(2, fv)
+            else:
+                return cons(0, 0)
+        elif al_equal(__xar_case_k, 56):
             return cons(1, 16)
-        elif al_num_eq(o, 58):
+        elif al_equal(__xar_case_k, 58):
             return cons(1, 32)
-        elif al_num_eq(o, 57):
+        elif al_equal(__xar_case_k, 57):
             return cons(4, 16)
-        elif al_num_eq(o, 59):
+        elif al_equal(__xar_case_k, 59):
             return cons(4, 32)
         else:
             return cons(0, 0)
@@ -3358,26 +3389,26 @@ def xcl_report(arch: str, sym_2: str, r, size: int) -> bool:
     return al_at(r, 0)
 
 # Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
-# transitively) before trusting its summary.
+# transitively) before trusting its summary. Reuses `asym-all` on non-`ET_REL` ELFs.
 # local
-def xcl_check_tc_helpers(s: str, arch: str, syms, relas, et_rel: bool, sym_2: str, hs, acc):
+def xcl_check_tc_helpers(s: str, arch: str, syms, relas, et_rel: bool, sym_2: str, hs, acc, emap, smap, asym_all):
     if (hs is None):
         return reverse(acc)
     else:
         hnm = head(hs)
         he = syms.get(hnm)
-        hpol = xcl_policy(arch, hnm)
+        hpol = xcl_policy_with(arch, hnm, emap, smap)
         if ((he is None) or (not vecp(he)) or (hpol is None)):
             return xcl_check_tc_helpers(s, arch, syms, relas, et_rel, sym_2, tail(hs), cons(
                 (sym_2 + ": required helper " + hnm + " missing or invalid in ELF (cannot trust summary)"),
                 acc
-            ))
+            ), emap, smap, asym_all)
         else:
             hsh = (al_at(he, 3) if (al_len(he) > 3) else -1)
-            hasym = xcl_addr_sym_map_sec(syms, (hsh if al_truthy(et_rel) else -1))
+            hasym = (xcl_addr_sym_map_sec(syms, hsh) if al_truthy(et_rel) else asym_all)
             hr = xcl_audit_ex(s, al_at(he, 0), al_at(he, 2), al_at(he, 1), arch, hnm, hpol, hasym, relas, hsh)
             sub = (
-                xcl_check_tc_helpers(s, arch, syms, relas, et_rel, hnm, al_at(hr, 4), None)
+                xcl_check_tc_helpers(s, arch, syms, relas, et_rel, hnm, al_at(hr, 4), None, emap, smap, asym_all)
                 if (al_truthy(al_at(hr, 0)) and (al_len(hr) > 4) and pairp(al_at(hr, 4)))
                 else None
             )
@@ -3390,11 +3421,11 @@ def xcl_check_tc_helpers(s: str, arch: str, syms, relas, et_rel: bool, sym_2: st
                 if al_truthy(al_at(hr, 0))
                 else cons((sym_2 + ": called helper " + hnm + " failed helper verification (fail closed)"), acc)
             )
-            return xcl_check_tc_helpers(s, arch, syms, relas, et_rel, sym_2, tail(hs), acc1)
+            return xcl_check_tc_helpers(s, arch, syms, relas, et_rel, sym_2, tail(hs), acc1, emap, smap, asym_all)
 
 # Audit each name of names found in syms; missing names fail when required.
 # !caps: !io
-def xcl_run_syms(s: str, arch: str, syms, relas, et_rel: bool, names, req: bool, ok: bool, cnt: int) -> tuple[bool, int]:
+def xcl_run_syms(s: str, arch: str, syms, relas, et_rel: bool, names, req: bool, ok: bool, cnt: int, emap, smap, asym_all) -> tuple[bool, int]:
     if (names is None):
         return cons(ok, cnt)
     else:
@@ -3403,22 +3434,22 @@ def xcl_run_syms(s: str, arch: str, syms, relas, et_rel: bool, names, req: bool,
         if (e is None):
             if al_truthy(req):
                 print(("CT-LEAF FAIL " + arch + " " + nm + ": symbol not found"))
-                return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, cnt)
+                return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, cnt, emap, smap, asym_all)
             else:
-                return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, ok, cnt)
+                return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, ok, cnt, emap, smap, asym_all)
         elif al_eq(e, sym("dup")):
             print(("CT-LEAF FAIL " + arch + " " + nm + ": duplicate executable symbol definitions"))
-            return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, al_wrap((cnt + 1)))
+            return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, al_wrap((cnt + 1)), emap, smap, asym_all)
         elif al_eq(e, sym("bad")):
             print(("CT-LEAF FAIL " + arch + " " + nm + ": symbol failed executable PT_LOAD/section validation"))
-            return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, al_wrap((cnt + 1)))
+            return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, None, al_wrap((cnt + 1)), emap, smap, asym_all)
         else:
-            pol = (lambda p: ([2, 0] if (p is None) else p))(xcl_policy(arch, nm))
+            pol = (lambda p: ([2, 0] if (p is None) else p))(xcl_policy_with(arch, nm, emap, smap))
             shndx = (al_at(e, 3) if (al_len(e) > 3) else -1)
-            asym = xcl_addr_sym_map_sec(syms, (shndx if al_truthy(et_rel) else -1))
+            asym = (xcl_addr_sym_map_sec(syms, shndx) if al_truthy(et_rel) else asym_all)
             r0 = xcl_audit_ex(s, al_at(e, 0), al_at(e, 2), al_at(e, 1), arch, nm, pol, asym, relas, shndx)
             herrs = (
-                xcl_check_tc_helpers(s, arch, syms, relas, et_rel, nm, al_at(r0, 4), None)
+                xcl_check_tc_helpers(s, arch, syms, relas, et_rel, nm, al_at(r0, 4), None, emap, smap, asym_all)
                 if ((al_len(r0) > 4) and pairp(al_at(r0, 4)))
                 else None
             )
@@ -3427,7 +3458,7 @@ def xcl_run_syms(s: str, arch: str, syms, relas, et_rel: bool, names, req: bool,
                 if (herrs is None)
                 else [None, xav_append_fast(al_at(r0, 1), herrs), al_at(r0, 2), al_at(r0, 3)]
             )
-            return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, (ok if al_truthy(xcl_report(arch, nm, r, al_at(e, 2))) else None), al_wrap((cnt + 1)))
+            return xcl_run_syms(s, arch, syms, relas, et_rel, tail(names), req, (ok if al_truthy(xcl_report(arch, nm, r, al_at(e, 2))) else None), al_wrap((cnt + 1)), emap, smap, asym_all)
 
 # --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
 # !caps: (!io !fs-ro !try)
@@ -3447,10 +3478,13 @@ def xcl_run_elf(path: str, want) -> bool:
             syms = al_at(pe, 1)
             relas = al_at(pe, 2)
             et_rel = (vecp(relas) and al_bool(al_num_eq(al_at(relas, 0), 1)))
+            emap = xcl_x64_ecc_map()
+            smap = xcl_shim_ops_map()
+            asym_all = (None if al_truthy(et_rel) else xcl_addr_sym_map_sec(syms, -1))
             r = (
-                xcl_run_syms(s, arch, syms, relas, et_rel, xcl_known_leaves(arch), None, True, 0)
+                xcl_run_syms(s, arch, syms, relas, et_rel, xcl_known_leaves(arch), None, True, 0, emap, smap, asym_all)
                 if (want is None)
-                else xcl_run_syms(s, arch, syms, relas, et_rel, want, True, True, 0)
+                else xcl_run_syms(s, arch, syms, relas, et_rel, want, True, True, 0, emap, smap, asym_all)
             )
             print(("CT-LEAF SUMMARY " + arch + " " + path + ": " + str(tail(r)) + " leaves audited, " + ("all pass" if al_truthy(head(r)) else "FAIL")))
             return (al_bool((tail(r) > 0)) if al_truthy(head(r)) else None)

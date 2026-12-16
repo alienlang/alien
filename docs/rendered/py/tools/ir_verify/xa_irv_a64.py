@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 134 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1102,17 +1102,10 @@ def xav_a64_hstk_merge(a, b):
     else:
         return sym("unk")
 
-# Intersect two `int -> int` maps keeping only keys mapped to the exact same value on both sides.
+# Intersect two `int -> int` maps keeping keys present in both with identical values (zero `map-keys` sort).
 # local
-def xav_a64_map_eq_inter_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, acc: XaiIntIntMap) -> XaiIntIntMap:
-    if (ks is None):
-        return acc
-    else:
-        k = head(ks)
-        if ((k in b) and al_num_eq(a.get(k), b.get(k))):
-            return xav_a64_map_eq_inter_loop(tail(ks), a, b, map_put(acc, k, a.get(k)))
-        else:
-            return xav_a64_map_eq_inter_loop(tail(ks), a, b, acc)
+def xav_a64_map_eq_inter(a: XaiIntIntMap, b: XaiIntIntMap) -> XaiIntIntMap:
+    return al_map_fold((lambda acc, k, va: (map_put(acc, k, va) if ((k in b) and al_num_eq(va, b.get(k))) else acc)), {}, a)
 
 # Compare two `int -> int` maps by pointer identity, length, then entries (every entry of `a` in `b` with the same
 # value: an unordered map-fold, so no sorted key list is built).
@@ -1129,20 +1122,20 @@ def xav_a64_imap_eq_p(a: XaiIntIntMap, b: XaiIntIntMap) -> bool:
 
 # Merge two AArch64 unsigned upper-bound maps (`r in 0..30`, bitmask `um`), keeping `max` on common regs.
 # local
-def xav_a64_ubnd_merge_loop(ks: XaiIntList, u1: XaiIntIntMap, u2: XaiIntIntMap, acc: XaiIntIntMap, am: int) -> tuple[XaiIntIntMap, int]:
-    if (ks is None):
-        return (acc, am)
-    else:
-        r = head(ks)
-        if (r in u2):
-            v1 = u1.get(r)
-            v2 = u2.get(r)
-            if ((not al_num_eq(v1, v2)) and ((v1 >= 2147483648) or (v2 >= 2147483648))):
-                return xav_a64_ubnd_merge_loop(tail(ks), u1, u2, acc, am)
-            else:
-                return xav_a64_ubnd_merge_loop(tail(ks), u1, u2, map_put(acc, r, (v2 if (v2 > v1) else v1)), (am | xav_bit(r)))
-        else:
-            return xav_a64_ubnd_merge_loop(tail(ks), u1, u2, acc, am)
+def xav_a64_ubnd_merge(u1: XaiIntIntMap, u2: XaiIntIntMap) -> tuple[XaiIntIntMap, int]:
+    r = al_map_fold((lambda st, k, v1: (
+        (
+            lambda v2:
+                (
+                    st
+                    if ((not al_num_eq(v1, v2)) and ((v1 >= 2147483648) or (v2 >= 2147483648)))
+                    else cons(map_put(head(st), k, (v2 if (v2 > v1) else v1)), (tail(st) | xav_bit(k)))
+                )
+        )(u2.get(k))
+        if (k in u2)
+        else st
+    )), cons({}, 0), u1)
+    return (head(r), tail(r))
 
 # Delete every GPR in 31-bit mask `kill` from an `int -> int` map.
 # local
@@ -1319,38 +1312,17 @@ def xav_a64_st_eq_p(a: list[Any], b: list[Any]) -> bool:
         )
     )
 
-# Collect bitmask of keys in `ks` that are missing from `other`, for union tainting at CFG merge.
+# Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION without `map-keys` sorting.
 # local
-def xav_a64_ptr_only_b_loop(ks: XaiIntList, other: XaiIntIntMap, unk: int) -> int:
-    if (ks is None):
-        return unk
-    else:
-        k = head(ks)
-        return xav_a64_ptr_only_b_loop(tail(ks), other, (unk if (k in other) else (unk | xav_bit(k))))
-
-# Merge two `tc-ptrs` or `stk-ptrs` maps over their key UNION: identical offsets stay exact; one-sided or
-# disagreeing keys are tainted into `unk` (with `crec-keep` masking registers proven valid catch records on both edges).
-# local
-def xav_a64_ptr_merge_a(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap, crec_keep: int, acc: XaiIntIntMap, unk: int) -> tuple[XaiIntIntMap, int]:
-    if (ks is None):
-        return (acc, unk)
-    else:
-        k = head(ks)
-        if ((k in b) and al_num_eq(a.get(k), b.get(k))):
-            return xav_a64_ptr_merge_a(tail(ks), a, b, crec_keep, map_put(acc, k, a.get(k)), unk)
-        elif (not al_num_eq((crec_keep & xav_bit(k)), 0)):
-            return xav_a64_ptr_merge_a(tail(ks), a, b, crec_keep, acc, unk)
-        else:
-            return xav_a64_ptr_merge_a(tail(ks), a, b, crec_keep, acc, (unk | xav_bit(k)))
+def xav_a64_ptr_merge(a: XaiIntIntMap, b: XaiIntIntMap, crec_keep: int, unk0: int) -> tuple[XaiIntIntMap, int]:
+    r1 = al_map_fold((lambda st, k, va: (cons(map_put(head(st), k, va), tail(st)) if ((k in b) and al_num_eq(va, b.get(k))) else (st if (not al_num_eq((crec_keep & xav_bit(k)), 0)) else cons(head(st), (tail(st) | xav_bit(k)))))), cons({}, unk0), a)
+    unk2 = al_map_fold((lambda u, k, _vb: (u if (k in a) else (u | xav_bit(k)))), tail(r1), b)
+    return (head(r1), unk2)
 
 # Collect bitmask of GPRs mapped to exact catch-record base offset `8704` in `tc-ptrs`.
 # local
-def xav_a64_tc_crec_mask(ks: XaiIntList, tc: XaiIntIntMap, acc: int) -> int:
-    if (ks is None):
-        return acc
-    else:
-        k = head(ks)
-        return xav_a64_tc_crec_mask(tail(ks), tc, ((acc | xav_bit(k)) if al_num_eq(tc.get(k), 8704) else acc))
+def xav_a64_tc_crec_mask(tc: XaiIntIntMap) -> int:
+    return al_map_fold((lambda acc, k, v: ((acc | xav_bit(k)) if al_num_eq(v, 8704) else acc)), 0, tc)
 
 # Merge two AArch64 abstract states at a CFG join; fails closed when stack depth or frame status disagrees.
 # local
@@ -1365,17 +1337,9 @@ def xav_a64_st_merge(a: list[Any], b: list[Any], fn_name: str, blk: int) -> tupl
     elif al_eq(xav_a64_hstk_merge(al_at(a, 26), al_at(b, 26)), sym("unk")):
         return (None, a, (fn_name + "@B" + str(blk) + ": catch handler stack mismatch at CFG merge"))
     else:
-        nu, num = ((al_at(a, 6), al_at(a, 7)) if al_eq(al_at(a, 6), al_at(b, 6)) else (({}, 0) if al_num_eq((al_at(a, 7) & al_at(b, 7)), 0) else xav_a64_ubnd_merge_loop(map_keys(al_at(a, 6)), al_at(a, 6), al_at(b, 6), {}, 0)))
-        crec_a = (al_at(a, 19) | (
-            0
-            if al_num_eq((al_at(a, 20) & 8), 0)
-            else xav_a64_tc_crec_mask(map_keys(al_at(a, 14)), al_at(a, 14), 0)
-        ))
-        crec_b = (al_at(b, 19) | (
-            0
-            if al_num_eq((al_at(b, 20) & 8), 0)
-            else xav_a64_tc_crec_mask(map_keys(al_at(b, 14)), al_at(b, 14), 0)
-        ))
+        nu, num = ((al_at(a, 6), al_at(a, 7)) if al_eq(al_at(a, 6), al_at(b, 6)) else (({}, 0) if al_num_eq((al_at(a, 7) & al_at(b, 7)), 0) else xav_a64_ubnd_merge(al_at(a, 6), al_at(b, 6))))
+        crec_a = (al_at(a, 19) | (0 if al_num_eq((al_at(a, 20) & 8), 0) else xav_a64_tc_crec_mask(al_at(a, 14))))
+        crec_b = (al_at(b, 19) | (0 if al_num_eq((al_at(b, 20) & 8), 0) else xav_a64_tc_crec_mask(al_at(b, 14))))
         ncrec = (crec_a & crec_b)
         not_crec = (ncrec ^ 2147483647)
         diff_bm = (((al_at(a, 17) ^ al_at(b, 17)) | ((al_at(a, 18) ^ al_at(b, 18)) | (crec_a ^ crec_b))) & not_crec)
@@ -1385,20 +1349,17 @@ def xav_a64_st_merge(a: list[Any], b: list[Any], fn_name: str, blk: int) -> tupl
     if al_eq(al_at(a, 14), al_at(b, 14))
     else (
         lambda ntc0, unk1:
-            (ntc0, (xav_a64_ptr_only_b_loop(map_keys(al_at(b, 14)), al_at(a, 14), unk1) & not_crec))
-    )(*(xav_a64_ptr_merge_a(map_keys(al_at(a, 14)), al_at(a, 14), al_at(b, 14), ncrec, {}, unk0)))
+            (ntc0, (unk1 & not_crec))
+    )(*(xav_a64_ptr_merge(al_at(a, 14), al_at(b, 14), ncrec, unk0)))
 )
         nstk, unk3 = (
     (al_at(a, 15), unk1b)
     if al_eq(al_at(a, 15), al_at(b, 15))
-    else (
-        lambda nstk0, unk2:
-            (nstk0, xav_a64_ptr_only_b_loop(map_keys(al_at(b, 15)), al_at(a, 15), unk2))
-    )(*(xav_a64_ptr_merge_a(map_keys(al_at(a, 15)), al_at(a, 15), al_at(b, 15), 0, {}, unk1b)))
+    else xav_a64_ptr_merge(al_at(a, 15), al_at(b, 15), 0, unk1b)
 )
-        cs_saves = (al_at(a, 5) if al_eq(al_at(a, 5), al_at(b, 5)) else ({} if (al_num_eq(al_len(al_at(a, 5)), 0) or al_num_eq(al_len(al_at(b, 5)), 0)) else xav_a64_map_eq_inter_loop(map_keys(al_at(a, 5)), al_at(a, 5), al_at(b, 5), {})))
+        cs_saves = (al_at(a, 5) if al_eq(al_at(a, 5), al_at(b, 5)) else ({} if (al_num_eq(al_len(al_at(a, 5)), 0) or al_num_eq(al_len(al_at(b, 5)), 0)) else xav_a64_map_eq_inter(al_at(a, 5), al_at(b, 5))))
         hp_pre = xav_a64_hp_pre_merge(al_at(a, 8), al_at(b, 8))
-        consts0 = (al_at(a, 13) if al_eq(al_at(a, 13), al_at(b, 13)) else ({} if (al_num_eq(al_len(al_at(a, 13)), 0) or al_num_eq(al_len(al_at(b, 13)), 0)) else xav_a64_map_eq_inter_loop(map_keys(al_at(a, 13)), al_at(a, 13), al_at(b, 13), {})))
+        consts0 = (al_at(a, 13) if al_eq(al_at(a, 13), al_at(b, 13)) else ({} if (al_num_eq(al_len(al_at(a, 13)), 0) or al_num_eq(al_len(al_at(b, 13)), 0)) else xav_a64_map_eq_inter(al_at(a, 13), al_at(b, 13))))
         consts = xav_a64_merge_oc_consts(
             xav_a64_merge_disc_consts(
                 consts0,
@@ -1716,21 +1677,20 @@ def xav_a64_step_fuel(ins: list[Any], st: list[Any], wmask: int) -> int:
     else:
         return f0
 
-# Invalidate any callee-saved slot entry in `cs-saves` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
+# Drop callee-saved slot records in `cs` whose 8-byte slot overlaps `[lo, hi)` (except `keep1`/`keep2`).
 # local
-def xav_a64_inval_cs_slots(ks: XaiIntList, cs: XaiIntIntMap, lo: int, hi: int, keep1: int, keep2: int) -> XaiIntIntMap:
-    if (ks is None):
+def xav_a64_inval_cs_slots(cs: XaiIntIntMap, lo: int, hi: int, keep1: int, keep2: int) -> XaiIntIntMap:
+    if al_num_eq(al_len(cs), 0):
         return cs
     else:
-        r = head(ks)
-        off = cs.get(r)
-        if ((not al_num_eq(r, keep1)) and
-            (not al_num_eq(r, keep2)) and
-            (off < hi) and
-            (al_wrap((off + 8)) > lo)):
-            return xav_a64_inval_cs_slots(tail(ks), map_del(cs, r), lo, hi, keep1, keep2)
-        else:
-            return xav_a64_inval_cs_slots(tail(ks), cs, lo, hi, keep1, keep2)
+        return al_map_fold((lambda acc, r, off: (
+            map_del(acc, r)
+            if ((not al_num_eq(r, keep1)) and
+                (not al_num_eq(r, keep2)) and
+                (off < hi) and
+                (al_wrap((off + 8)) > lo))
+            else acc
+        )), cs, cs)
 
 # Update callee-saved `(cs-dirty, cs-saves)` across one instruction in unified entry-SP-relative coordinates
 # (covering `x29`, `sp`, and derived `stk-ptrs` saves, reloads, and clobbering stores).
@@ -1750,7 +1710,7 @@ def xav_a64_step_cs(ins: list[Any], st: list[Any], wmask: int) -> tuple[int, Xai
                 al_bool((rt >= 19)) and
                 (al_bool((rt <= 25)) and al_bool(al_num_eq((dirty & xav_bit(al_wrap((rt - 19)))), 0)))
             )
-            s1 = xav_a64_inval_cs_slots(map_keys(saves), saves, off, al_wrap((off + 8)), (rt if al_truthy(is_save) else -1), -1)
+            s1 = xav_a64_inval_cs_slots(saves, off, al_wrap((off + 8)), (rt if al_truthy(is_save) else -1), -1)
             return (dirty, (map_put(s1, rt, off) if al_truthy(is_save) else s1))
     elif al_eq(op, sym("stp-off")):
         is_stk, boff = xav_a64_stk_base_off(xav_i3(ins), st)
@@ -1768,7 +1728,7 @@ def xav_a64_step_cs(ins: list[Any], st: list[Any], wmask: int) -> tuple[int, Xai
                 al_bool((r2 >= 19)) and
                 (al_bool((r2 <= 25)) and al_bool(al_num_eq((dirty & xav_bit(al_wrap((r2 - 19)))), 0)))
             )
-            s0 = xav_a64_inval_cs_slots(map_keys(saves), saves, off, al_wrap((off + 16)), (r1 if al_truthy(s1_ok) else -1), (r2 if al_truthy(s2_ok) else -1))
+            s0 = xav_a64_inval_cs_slots(saves, off, al_wrap((off + 16)), (r1 if al_truthy(s1_ok) else -1), (r2 if al_truthy(s2_ok) else -1))
             s1 = (map_put(s0, r1, off) if al_truthy(s1_ok) else s0)
             s2 = (map_put(s1, r2, al_wrap((off + 8))) if al_truthy(s2_ok) else s1)
             return (dirty, s2)
@@ -1833,7 +1793,7 @@ def xav_a64_step_cs(ins: list[Any], st: list[Any], wmask: int) -> tuple[int, Xai
         is_st, base, lo, hi = xav_a64_store_span(ins)
         is_stk, boff = (xav_a64_stk_base_off(base, st) if al_truthy(is_st) else (None, 0))
         s1 = (
-            xav_a64_inval_cs_slots(map_keys(saves), saves, al_wrap((boff + lo)), al_wrap((boff + hi)), -1, -1)
+            xav_a64_inval_cs_slots(saves, al_wrap((boff + lo)), al_wrap((boff + hi)), -1, -1)
             if al_truthy(is_stk)
             else saves
         )
@@ -3941,7 +3901,7 @@ def xav_a64_unwind_edges(st: list[Any], h, fn_name: str, idx: int, trap_p: bool)
             return (True, [
                 cons(
                     head(e),
-                    xav_a64_mk_st(hsp, True, True, hfp, 32767, xav_a64_inval_cs_slots(map_keys(al_at(st, 5)), al_at(st, 5), -1099511627776, hsp, -1, -1), {}, 0, {}, 0, 0, 0, 0, {}, map_put({}, 28, 0), {}, xav_a64_hdl_unk_m(st, trap_p), 0, 0, 0, 31744, 0, xav_a64_hdl_elig_m(st, trap_p), (
+                    xav_a64_mk_st(hsp, True, True, hfp, 32767, xav_a64_inval_cs_slots(al_at(st, 5), -1099511627776, hsp, -1, -1), {}, 0, {}, 0, 0, 0, 0, {}, map_put({}, 28, 0), {}, xav_a64_hdl_unk_m(st, trap_p), 0, 0, 0, 31744, 0, xav_a64_hdl_elig_m(st, trap_p), (
                         al_at(st, 23)
                         if al_num_eq(al_len(al_at(st, 23)), 0)
                         else xav_a64_del_below(al_at(st, 23), hsp)
@@ -4598,7 +4558,8 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                         xav_t2_raw_mv_set(mir_fns, lmod),
                         allow_priv
                     ]
-                    ok_m, msg_m, mf, mi = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, cfgm, ctx, 0, 0, xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls))
+                    apfix, rpfix, clofix = xav_a64_gc_mir_fix_mod(mir_fns, lmod, cfgm, xav_rt_strict_noalloc_set())
+                    ok_m, msg_m, mf, mi = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, cfgm, ctx, 0, 0, xav_a64_csp_prep_form_fix(form, lmod, mir_fns, rt_tbls, rpfix, apfix, clofix))
                     if (not al_truthy(ok_m)):
                         return (None, xav_a64_mir_fail_msg(mir_fns, lmod, v2_p, mode, msg_m), al_wrap((nf_h + nf_l)), mf, mi)
                     else:
@@ -4606,7 +4567,15 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                         if (not al_truthy(ok_t2)):
                             return (None, ("[" + mode + " A64-MIR-T2] " + msg_t2), al_wrap((nf_h + nf_l)), mf, mi)
                         else:
-                            ok_gc, msg_gc = xav_a64_gc_r14_verify_mod(mir_fns, lmod, cfgm, xav_rt_strict_noalloc_set())
+                            ok_gc, msg_gc = xav_a64_gc_r14_verify_mod_fix(
+    mir_fns,
+    lmod,
+    cfgm,
+    xav_rt_strict_noalloc_set(),
+    apfix,
+    rpfix,
+    clofix
+)
                             if (not al_truthy(ok_gc)):
                                 return (None, ("[" + mode + " A64-MIR-GC] " + msg_gc), al_wrap((nf_h + nf_l)), mf, mi)
                             else:

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 111 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 110 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -510,6 +510,16 @@ template <typename M> inline auto al_map_keys(const M& m) {
     for (const auto& kv : m) out.push_back(kv.first);
     return out;
   } else { (void)m; return std::vector<AlVal>{}; }
+}
+template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    for (const auto& kv : m) acc = fn(acc, kv.first, kv.second);
+    return acc;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_fold(std::forward<F>(fn), std::move(acc), *mp);
+    throw std::runtime_error("Expected map");
+  } else { (void)fn; (void)acc; (void)m; throw std::runtime_error("Expected map"); }
 }
 inline AlVal al_quasiquote(AlVal x) { return x; }
 inline AlVal al_unquote(AlVal x) { return x; }
@@ -3958,17 +3968,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_equal(al_at(imap, al_fx_add(idx, int64_t{10})), al_list(int64_t{60}, int64_t{11})));
 }
 
-/// Delete the `'fx` entries among keys `ks` of overflow map `ov`.
-[[nodiscard]] XaiRslotsOv xav_rslots_drop_fx_loop(XaiIntList ks, XaiRslotsOv ov) {
-  if (al_is_null(ks)) {
-    return ov;
-  } else if (al_eq(al_get(ov, al_head(ks)), al_sym("fx"))) {
-    return xav_rslots_drop_fx_loop(al_tail(ks), al_del(ov, al_head(ks)));
-  } else {
-    return xav_rslots_drop_fx_loop(al_tail(ks), ov);
-  }
-}
-
 /// Raw-slot map without its `'fx` proofs (they become clean, i.e. tagged), for the registration edge of a handler.
 [[nodiscard]] XaiRslotsMap xav_rslots_drop_fx(XaiRslotsMap rslots) {
   if (al_eq(rslots, int64_t{0})) {
@@ -3981,7 +3980,19 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto ov = al_tail(al_tail(rslots));
     const auto nw0 = xav_rs_word_drop_fx(w0, w0, int64_t{0});
     const auto nw1 = xav_rs_word_drop_fx(w1, w1, int64_t{0});
-    const auto nov = al_if((al_len(ov) == int64_t{0}), [&]() { return ov; }, [&]() { return xav_rslots_drop_fx_loop(al_map_keys(ov), ov); });
+    const auto nov = [&]() -> AlVal {
+      if (al_len(ov) == int64_t{0}) {
+        return ov;
+      } else {
+        return al_map_fold([=](XaiRslotsOv acc, int64_t k, auto v) -> XaiRslotsOv {
+          if (al_eq(v, al_sym("fx"))) {
+            return al_del(acc, k);
+          } else {
+            return acc;
+          }
+        }, ov, ov);
+      }
+    }();
     if ((nw1 == int64_t{0}) && (al_len(nov) == int64_t{0})) {
       return nw0;
     } else {

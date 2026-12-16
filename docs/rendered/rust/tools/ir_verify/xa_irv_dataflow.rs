@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1174,13 +1174,9 @@ fn xav_us_union_loop(u: Val, v: Val) -> Val {
 
 /// Update left-side keys of `a` against `b` for CFG `fpm` join, returning `a` pointer-identical when unchanged.
 // local
-fn xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
-    if ks.is_none() {
-        a
-    } else {
-        let k = head(ks);
-        let va = a.get(k);
-        let a1 = (if ((k == 36) || (k == 37) || (k == 39)) { {
+fn xav_fpm_merge_left(a0: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
+    al_map_fold((|a: XaiFpMap, k: i64, va| -> XaiFpMap {
+        if ((k == 36) || (k == 37) || (k == 39)) {
             let m = (va | al_map_get_or(b, k, 0));
             if (m == va) {
                 a
@@ -1189,14 +1185,14 @@ fn xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
             } else {
                 map_put(a, k, m)
             }
-        } } else { (if (k == 40) { {
+        } else if (k == 40) {
             let m = xav_us_union(va, al_map_get_or(b, k, None));
             if (m == va) {
                 a
             } else {
                 map_put(a, k, m)
             }
-        } } else { (if (k == 41) { {
+        } else if (k == 41) {
             let m = xav_hp_join(va, al_map_get_or(b, k, None));
             if m.is_none() {
                 map_del(a, k)
@@ -1205,7 +1201,7 @@ fn xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
             } else {
                 map_put(a, k, m)
             }
-        } } else { (if (k == 42) { {
+        } else if (k == 42) {
             let m = (va & al_map_get_or(b, 42, 0));
             if (m == va) {
                 a
@@ -1214,32 +1210,38 @@ fn xav_fpm_merge_left(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
             } else {
                 map_put(a, 42, m)
             }
-        } } else { (if (b.contains_key(k) && (va == b.get(k))) { a } else { (if (k >= 32) { map_del(a, k) } else { (if al_eq(va, sym("raw")) { a } else { map_put(a, k, sym("raw")) }) }) }) }) }) }) });
-        xav_fpm_merge_left(tail(ks), a1, b)
-    }
+        } else if (b.contains_key(k) && (va == b.get(k))) {
+            a
+        } else if (k >= 32) {
+            map_del(a, k)
+        } else if al_eq(va, sym("raw")) {
+            a
+        } else {
+            map_put(a, k, sym("raw"))
+        }
+    }), a0, a0)
 }
 
-/// Add right-only keys of `b` (absent from original `orig-a`) into `acc` for CFG `fpm` join.
+/// Add right-only keys of `b` (absent from original `orig-a`) into `acc0` for CFG `fpm` join.
 // local
-fn xav_fpm_merge_right(ks: XaiIntList, orig_a: XaiFpMap, b: XaiFpMap, acc: XaiFpMap) -> XaiFpMap {
-    if ks.is_none() {
-        acc
-    } else {
-        let k = head(ks);
+fn xav_fpm_merge_right(orig_a: XaiFpMap, b: XaiFpMap, acc0: XaiFpMap) -> XaiFpMap {
+    al_map_fold((|acc: XaiFpMap, k: i64, vb| -> XaiFpMap {
         if orig_a.contains_key(k) {
-            xav_fpm_merge_right(tail(ks), orig_a, b, acc)
+            acc
+        } else if ((k == 36) || (k == 37) || (k == 39)) {
+            if (vb == 0) {
+                acc
+            } else {
+                map_put(acc, k, vb)
+            }
+        } else if (k == 40) {
+            map_put(acc, k, vb)
+        } else if (k >= 32) {
+            acc
         } else {
-            let acc1 = (if ((k == 36) || (k == 37) || (k == 39)) { {
-                let vb = b.get(k);
-                if (vb == 0) {
-                    acc
-                } else {
-                    map_put(acc, k, vb)
-                }
-            } } else { (if (k == 40) { map_put(acc, k, b.get(k)) } else { (if (k >= 32) { acc } else { map_put(acc, k, sym("raw")) }) }) });
-            xav_fpm_merge_right(tail(ks), orig_a, b, acc1)
+            map_put(acc, k, sym("raw"))
         }
-    }
+    }), acc0, b)
 }
 
 /// Merge two `fp-map` instances monotonically across a CFG join, returning `a` pointer-identical when `a` subsumes `b`.
@@ -1249,38 +1251,15 @@ pub fn xav_fpm_merge(a: XaiFpMap, b: XaiFpMap) -> XaiFpMap {
     } else if ((a.len() == 0) && (b.len() == 0)) {
         a
     } else if (a.len() == 0) {
-        xav_fpm_merge_right(map_keys(b), a, b, a)
+        xav_fpm_merge_right(a, b, a)
     } else if (b.len() == 0) {
-        xav_fpm_merge_left(map_keys(a), a, b)
+        xav_fpm_merge_left(a, b)
     } else {
-        xav_fpm_merge_right(map_keys(b), a, b, xav_fpm_merge_left(map_keys(a), a, b))
+        xav_fpm_merge_right(a, b, xav_fpm_merge_left(a, b))
     }
 }
 
-/// Compare two `fp-map` instances entry-by-entry without generic HAMT NaN scans.
-// local
-fn xav_fpm_eq_loop(ks: XaiIntList, a: XaiFpMap, b: XaiFpMap) -> bool {
-    if ks.is_none() {
-        true
-    } else if al_truthy(&({
-        let k = head(ks);
-        if b.contains_key(k) {
-            {
-                let va = a.get(k);
-                let vb = b.get(k);
-                (al_eq(va, vb) || (va == vb))
-            }
-        } else {
-            None
-        }
-    })) {
-        xav_fpm_eq_loop(tail(ks), a, b)
-    } else {
-        None
-    }
-}
-
-/// Fast pointer-first equality for `fp-map` instances.
+/// Fast pointer-first equality for `fp-map` instances without `map-keys` allocation/sorting.
 pub fn xav_fpm_eq_p(a: XaiFpMap, b: XaiFpMap) -> bool {
     if al_eq(a, b) {
         true
@@ -1289,7 +1268,20 @@ pub fn xav_fpm_eq_p(a: XaiFpMap, b: XaiFpMap) -> bool {
     } else if (a.len() == 0) {
         true
     } else {
-        xav_fpm_eq_loop(map_keys(a), a, b)
+        al_map_fold((|ok: bool, k: i64, va| -> bool {
+            if al_truthy(&(ok)) {
+                if b.contains_key(k) {
+                    {
+                        let vb = b.get(k);
+                        (al_eq(va, vb) || (va == vb))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }), true, a)
     }
 }
 

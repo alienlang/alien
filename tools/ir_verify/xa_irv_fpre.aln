@@ -1291,25 +1291,24 @@
 ;; Meet two abstract states `#(gmask regs slots cc-flag)` at a CFG merge point.
 (def- xav-fp-meet-state ((a vec) (b vec)) -> vec
   (let* ((gm (fxand (at a 0) (at b 0)))
-         (rm (xav-fpx-sm-meet (at a 1) (at b 1) (map-keys (at a 1)) (map)))
-         (sm (xav-fpx-sm-meet (at a 2) (at b 2) (map-keys (at a 2)) (map)))
+         (rm (xav-fpx-sm-meet (at a 1) (at b 1)))
+         (sm (xav-fpx-sm-meet (at a 2) (at b 2)))
          (cc (if (equal (at a 3) (at b 3)) (at a 3) 0)))
     (vec gm rm sm cc)))
 
 ;; Remove every 8-byte spill slot `[d, d+8)` in `sm` that overlaps byte range `[wdisp, wdisp + wsz)`.
-(def- xav-fp-kill-overlap-slots ((sm map) (ks list) (wdisp i64) (wsz i64) (acc map)) -> map
-  (if (null ks)
-    acc
-    (let ((d (car ks)))
-      (xav-fp-kill-overlap-slots sm (cdr ks) wdisp wsz
-        (if (and (fx< d (fx+ wdisp wsz)) (fx> (fx+ d 8) wdisp)) acc (put acc d (get sm d)))))))
+(def- xav-fp-kill-overlap-slots ((sm map) (wdisp i64) (wsz i64)) -> map
+  (if (fx= (map-len sm) 0)
+    sm
+    (map-fold (lambda ((acc map) (d i64) _v) -> map
+                (if (and (fx< d (fx+ wdisp wsz)) (fx> (fx+ d 8) wdisp)) (del acc d) acc))
+      sm sm)))
 
 ;; Retain only strictly caller-frame 8-byte `rbp`-negative spill slots (`disp <= -8`) from `sm`.
-(def- xav-fp-keep-neg-slots ((sm map) (ks list) (acc map)) -> map
-  (if (null ks)
-    acc
-    (let ((d (car ks)))
-      (xav-fp-keep-neg-slots sm (cdr ks) (if (fx<= d -8) (put acc d (get sm d)) acc)))))
+(def- xav-fp-keep-neg-slots ((sm map)) -> map
+  (if (fx= (map-len sm) 0)
+    sm
+    (map-fold (lambda ((acc map) (d i64) v) -> map (if (fx<= d -8) (put acc d v) acc)) (map) sm)))
 
 ;; Build `start-va -> t` map for every verified/pinned/re-encoded item in `iv`.
 (def- xav-fp-call-ok-map ((iv vec) (i i64) (n i64) (m map)) -> map
@@ -1339,7 +1338,7 @@
              (vec gm (if (null v) (del rm dst) (put rm dst v)) sm1 cc)))
           ((eq tag 'spill)
            (let* ((disp (nth 1 rop)) (src (nth 2 rop)) (v (get rm src))
-                  (sm1 (xav-fp-kill-overlap-slots sm (map-keys sm) disp 8 (map))))
+                  (sm1 (xav-fp-kill-overlap-slots sm disp 8)))
              (vec gm rm (if (null v) sm1 (put sm1 disp v)) cc)))
           ((eq tag 'reload)
            (let* ((dst (nth 1 rop)) (disp (nth 2 rop)) (v (get sm disp))
@@ -1360,7 +1359,7 @@
                   (sm1 (if (or (fx= r 5) (fx= r 4)) (map) sm)))
              (vec gm (del rm r) sm1 cc)))
           ((eq tag 'kill-slot)
-           (let ((sm1 (xav-fp-kill-overlap-slots sm (map-keys sm) (nth 1 rop) (nth 2 rop) (map))))
+           (let ((sm1 (xav-fp-kill-overlap-slots sm (nth 1 rop) (nth 2 rop))))
              (vec gm rm sm1 (if (nth 3 rop) cc 0))))
           ((eq tag 'pop-r)
            (vec gm (del rm (nth 1 rop)) (map) cc))
@@ -1370,7 +1369,7 @@
           ((eq tag 'kill-flags) (vec gm rm sm 0))
           ((eq tag 'direct-call)
            (if (has call-ok-m (nth 1 rop))
-             (vec gm (map) (xav-fp-keep-neg-slots sm (map-keys sm) (map)) 0)
+             (vec gm (map) (xav-fp-keep-neg-slots sm) 0)
              (vec gm (map) (map) 0)))
           (t (vec gm (map) (map) 0)))))))
 
@@ -1675,15 +1674,6 @@
     ((and (>= (car imms) (fx+ vbase 192)) (< (car imms) (fx+ vbase text-end))) t)
     (t (xav-fp-imms-have-code-p (cdr imms) vbase text-end))))
 
-;; Merge (union) code-pointer register set `m1` into `m0`, returning `(changed . union-map)`.
-(def- xav-fp-cptr-union ((ks list) (m0 map) (changed bool)) -> (pair bool map)
-  (if (null ks)
-    (cons changed m0)
-    (let ((k (car ks)))
-      (if (has m0 k)
-        (xav-fp-cptr-union (cdr ks) m0 changed)
-        (xav-fp-cptr-union (cdr ks) (put m0 k t) t)))))
-
 ;; Propagate code-pointer register set `cm` to successor instruction index `dst`.
 (def- xav-fp-cptr-prop ((dst i64) (cm map) (csts vec) (wl list)) -> (pair vec list)
   (if (or (fx< dst 0) (fx>= dst (vec-len csts)))
@@ -1691,7 +1681,9 @@
     (let ((cur (at csts dst)))
       (if (null cur)
         (cons (vec-set csts dst cm) (cons dst wl))
-        (let ((u (xav-fp-cptr-union (map-keys cm) cur nil)))
+        (let ((u (map-fold (lambda ((st (pair bool map)) k _v) -> (pair bool map)
+                             (if (has (cdr st) k) st (cons t (put (cdr st) k t))))
+                   (cons nil cur) cm)))
           (if (car u) (cons (vec-set csts dst (cdr u)) (cons dst wl)) (cons csts wl)))))))
 
 ;; Trusted template-pinned `rt` items that legitimately invoke a vDSO or closure/worker function pointer via `call r/m`.
@@ -1703,11 +1695,10 @@
       (equal nm "rt_w2p_task_entry") (equal nm "rt_b_funcall") (equal nm "rt_b_apply")))
 
 ;; Keep only negative memory/stack-slot taint keys (`< 0`) from `cm` across `kill-all`.
-(def- xav-fp-cptr-keep-mem ((ks list) (cm map) (acc map)) -> map
-  (if (null ks)
-    acc
-    (let ((k (car ks)))
-      (xav-fp-cptr-keep-mem (cdr ks) cm (if (fx< k 0) (put acc k t) acc)))))
+(def- xav-fp-cptr-keep-mem ((cm map)) -> map
+  (if (fx= (map-len cm) 0)
+    cm
+    (map-fold (lambda ((acc map) (k i64) _v) -> map (if (fx< k 0) (put acc k t) acc)) (map) cm)))
 
 ;; Step code-pointer register map `cm` across instruction `ins`, returning `(err . next-cm)`.
 ;; Rejects indirect calls (`ff /2`), forbidden indirect jumps (`ff /4`), stack-laundered code pointers, and arithmetic on any code-pointer register.
@@ -1766,7 +1757,7 @@
       ((and (eq tag 'xchg) (fx> (map-len cm) 0))
        (cons (cat nm "@" (str pc) ": code-pointer laundered via xchg") cm))
       ((or (eq tag 'kill-all) (eq tag 'direct-call))
-       (cons "" (xav-fp-cptr-keep-mem (map-keys cm) cm (map))))
+       (cons "" (xav-fp-cptr-keep-mem cm)))
       (t (cons "" cm)))))
 
 ;; Worklist checking code-pointer arithmetic and indirect transfers over all decoded instructions of one item.

@@ -2651,6 +2651,234 @@
             (check-synth ivf dir (tag-fc-cases a64-fc "-nosec-fc") "xfn_t:" "raw" nil 0))
       nil 0)))
 
+;; Run all Swarm H specs against one pre-dumped AIR/MIR file `dp` (tagged `tag`), checking exact pass/fail: (pair fails count).
+(def- check-spec-dump ((ivf str) (dp str) (tag str) (specs (list (list str))) (fails (list str)) (n i64)) -> (pair (list str) i64) !exec
+  (if (null specs)
+    (cons fails n)
+    (let* ((c (car specs))
+           (sp (nth 0 c))
+           (want (nth 1 c))
+           (r (run-verify ivf (list "--air-file" dp "--ct-check" sp)))
+           (ok (if (equal want "")
+                 (and (fx= (cdr r) 0) (str-has (car r) "CT-CHECK SUMMARY PASS"))
+                 (and (not (fx= (cdr r) 0)) (str-has (car r) want))))
+           (lbl (cat "swarm-h[" tag "]:" sp)))
+      (check-spec-dump ivf dp tag (cdr specs) (if ok fails (cons lbl fails)) (fx+ n 1)))))
+
+;; Dump `src` to `dp` via `comp --call <dump-fn>` and check all `specs` against it, failing closed if dump fails.
+(def- check-spec-mode ((ivf str) (comp str) (src str) (dp str) (dump-fn str) (tag str) (specs (list (list str)))) -> (pair (list str) i64) !exec
+  (let ((dr (sys-exec (list comp "--call" dump-fn "--aln-file-arg" src "--arg" dp) "")))
+    (if (not (fx= (nth 0 dr) 0))
+      (cons (list (cat "swarm-h[" tag "]:dump-failed")) 1)
+      (check-spec-dump ivf dp tag specs nil 0))))
+
+;; Verify one Swarm-H Round-2/3 synthetic AIR-L or MIR spec case against dump file `p` (`want == ""` expects PASS).
+(def- check-r2-spec ((ivf str) (p str) (spec str) (want str) (rt-p bool) (lvl str)) -> (pair (list str) i64) (!exec)
+  (let* ((args (if rt-p
+                 (list "--air-file" p "--ct-rt" "--ct-level" lvl "--ct-check" spec)
+                 (list "--air-file" p "--ct-level" lvl "--ct-check" spec)))
+         (r (run-verify ivf args))
+         (ok (if (equal want "")
+               (and (fx= (cdr r) 0) (str-has (car r) "CT-CHECK PASS"))
+               (and (fx= (cdr r) 1) (str-has (car r) want)))))
+    (cons (if ok nil (list (cat "swarm-h-r2:" spec ": " (car r)))) 1)))
+
+;; Run synthetic Round-2 and Round-3 AIR-L/MIR regressions (unboxed 0x, parallel-swap/br-arg/>16-block entry guards,
+;; AIR kind facts on p/P vs r[...], and Level A + Level B stride-1/stride-8 pointer-bump loop widening + leak checks).
+(def- check-r2-r3-specs ((ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((r2-p (cat dir "/swarm_h_r2.airdump"))
+         (r3-p (cat dir "/swarm_h_r3lp.airdump"))
+         (r3b-p (cat dir "/swarm_h_r3lp_mir.airdump"))
+         (_w (write-file r2-p
+               (cat "(air-module m\n"
+                    "  (func f_i64 ((s i64)) -> (i64)\n"
+                    "    (block entry ((s i64)) (= (b i64) (l.and s (i 1))) (= (c b1) (l.ne b (i 0))) (br c (t1) (f1)))\n"
+                    "    (block t1 () (ret (i 1))) (block f1 () (ret (i 0))))\n"
+                    "  (func f_f64 ((s f64)) -> (i64) (block entry ((s f64)) (ret (i 0))))\n"
+                    "  (func g_br ((s val)) -> (val)\n"
+                    "    (block entry ((s val)) (= (b i64) (l.val.bits s)) (= (tg i64) (l.and b (i 7)))\n"
+                    "      (= (c b1) (l.eq tg (i 0))) (br c (bad) (mid s)))\n"
+                    "    (block bad () (trap (sym type)))\n"
+                    "    (block mid ((p val)) (= (b2 i64) (l.val.bits p)) (= (t2 i64) (l.and b2 (i 7)))\n"
+                    "      (= (c2 b1) (l.ne t2 (i 2))) (br c2 (bad) (ok)))\n"
+                    "    (block ok () (= (z val) (h.const (i 0))) (ret z)))\n"
+                    "  (func g_sw ((a val) (b val)) -> (val)\n"
+                    "    (block entry ((a val) (b val)) (jump m b a))\n"
+                    "    (block m ((a2 val) (b2 val)) (= (b0 i64) (l.val.bits b2)) (= (t0 i64) (l.and b0 (i 7)))\n"
+                    "      (= (c0 b1) (l.ne t0 (i 2))) (br c0 (bad) (ok)))\n"
+                    "    (block bad () (trap (sym type)))\n"
+                    "    (block ok () (= (z val) (h.const (i 0))) (ret z)))\n"
+                    "  (func g_chain ((s val)) -> (val)\n"
+                    "    (block entry ((s val)) (jump b1)) (block b1 () (jump b2)) (block b2 () (jump b3))\n"
+                    "    (block b3 () (jump b4)) (block b4 () (jump b5)) (block b5 () (jump b6))\n"
+                    "    (block b6 () (jump b7)) (block b7 () (jump b8)) (block b8 () (jump b9))\n"
+                    "    (block b9 () (jump b10)) (block b10 () (jump b11)) (block b11 () (jump b12))\n"
+                    "    (block b12 () (jump b13)) (block b13 () (jump b14)) (block b14 () (jump b15))\n"
+                    "    (block b15 () (jump b16)) (block b16 () (jump b17)) (block b17 () (jump b18))\n"
+                    "    (block b18 () (= (b0 i64) (l.val.bits s)) (= (t0 i64) (l.and b0 (i 7)))\n"
+                    "      (= (c0 b1) (l.ne t0 (i 2))) (br c0 (bad) (ok)))\n"
+                    "    (block bad () (trap (sym type)))\n"
+                    "    (block ok () (= (z val) (h.const (i 0))) (ret z)))\n"
+                    "  (func k_vec ((v val ((kind vec)))) -> (val) (block entry ((v val ((kind vec)))) (= (z val) (h.const (i 0))) (ret z)))\n"
+                    "  (func k_str ((s val ((kind string)))) -> (val) (block entry ((s val ((kind string)))) (= (z val) (h.const (i 0))) (ret z)))\n"
+                    "  (func k_fix ((x val (fix))) -> (val) (block entry ((x val (fix))) (= (z val) (h.const (i 0))) (ret z))))\n")))
+         (_w3 (write-file r3-p
+                (cat "(air-module m\n"
+                     "  (func rt_loop_s1 ((p i64) (n i64)) -> (i64)\n"
+                     "    (block entry ((p i64) (n i64)) (jump lp p (i 0) (i 0)))\n"
+                     "    (block lp ((cur i64) (i i64) (acc i64))\n"
+                     "      (= (cp ptr) (l.i64.to.ptr cur)) (= (b i8) (l.load (type i8) cp (i 0)))\n"
+                     "      (= (acc2 i64) (l.xor acc b)) (= (cur2 i64) (l.add cur (i 1)))\n"
+                     "      (= (i2 i64) (l.add i (i 1))) (= (c b1) (l.lt i2 n)) (br c (lp cur2 i2 acc2) (done acc2)))\n"
+                     "    (block done ((r i64)) (ret r)))\n"
+                     "  (func rt_loop_s8 ((p i64) (n i64)) -> (i64)\n"
+                     "    (block entry ((p i64) (n i64)) (jump lp p (i 0) (i 0)))\n"
+                     "    (block lp ((cur i64) (i i64) (acc i64))\n"
+                     "      (= (cp ptr) (l.i64.to.ptr cur)) (= (b i64) (l.load (type i64) cp (i 0)))\n"
+                     "      (= (acc2 i64) (l.xor acc b)) (= (cur2 i64) (l.add cur (i 8)))\n"
+                     "      (= (i2 i64) (l.add i (i 1))) (= (c b1) (l.lt i2 n)) (br c (lp cur2 i2 acc2) (done acc2)))\n"
+                     "    (block done ((r i64)) (ret r)))\n"
+                     "  (func rt_loop_s1_leak ((p i64) (n i64)) -> (i64)\n"
+                     "    (block entry ((p i64) (n i64)) (jump lp p (i 0) (i 0)))\n"
+                     "    (block lp ((cur i64) (i i64) (acc i64))\n"
+                     "      (= (cp ptr) (l.i64.to.ptr cur)) (= (b i8) (l.load (type i8) cp (i 0)))\n"
+                     "      (= (sb b1) (l.ne b (i 0))) (br sb (done acc) (nxt)))\n"
+                     "    (block nxt () (= (cur2 i64) (l.add cur (i 1))) (= (i2 i64) (l.add i (i 1)))\n"
+                     "      (= (c b1) (l.lt i2 n)) (br c (lp cur2 i2 acc) (done acc)))\n"
+                     "    (block done ((r i64)) (ret r)))\n"
+                     "  (func rt_loop_s8_leak ((p i64) (n i64)) -> (i64)\n"
+                     "    (block entry ((p i64) (n i64)) (jump lp p (i 0) (i 0)))\n"
+                     "    (block lp ((cur i64) (i i64) (acc i64))\n"
+                     "      (= (cp ptr) (l.i64.to.ptr cur)) (= (b i64) (l.load (type i64) cp (i 0)))\n"
+                     "      (= (sb b1) (l.ne b (i 0))) (br sb (done acc) (nxt)))\n"
+                     "    (block nxt () (= (cur2 i64) (l.add cur (i 8))) (= (i2 i64) (l.add i (i 1)))\n"
+                     "      (= (c b1) (l.lt i2 n)) (br c (lp cur2 i2 acc) (done acc)))\n"
+                     "    (block done ((r i64)) (ret r))))\n")))
+         (_w3b (write-file r3b-p
+                 (cat "(xa-air-mir-dump \"air\" nil nil (\n"
+                      "  (\"rt_mir_s1\" 0 0 nil ((0 \"rt_mir_s1\") (4 0 0) (4 1 0) (0 1) (38 2 7 0) (27 0 2) (11 7 1) (11 1 1) (22 1 6) (5 \"l\" 1) (21)) nil)\n"
+                      "  (\"rt_mir_s8\" 0 0 nil ((0 \"rt_mir_s8\") (4 0 0) (4 1 0) (0 2) (2 2 7 0) (27 0 2) (11 7 8) (11 1 1) (22 1 6) (5 \"l\" 2) (21)) nil)\n"
+                      "  (\"rt_mir_s1_leak\" 0 0 nil ((0 \"rt_mir_s1_leak\") (4 0 0) (4 1 0) (0 3) (38 2 7 0) (28 2 2) (5 \"ne\" 4) (11 7 1) (11 1 1) (22 1 6) (5 \"l\" 3) (0 4) (21)) nil)\n"
+                      "  (\"rt_mir_s8_leak\" 0 0 nil ((0 \"rt_mir_s8_leak\") (4 0 0) (4 1 0) (0 5) (2 2 7 0) (28 2 2) (5 \"ne\" 6) (11 7 8) (11 1 1) (22 1 6) (5 \"l\" 5) (0 6) (21)) nil)))\n"))))
+    (sum-groups
+      (list (check-r2-spec ivf r2-p "f_i64:0x" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "f_f64:0x" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "f_i64:0" "secret branch condition" nil "a")
+            (check-r2-spec ivf r2-p "g_br:0s" "" nil "a")
+            (check-r2-spec ivf r2-p "g_br:0v" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "g_sw:0v" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "g_sw:0s" "" nil "a")
+            (check-r2-spec ivf r2-p "g_chain:0v" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "g_chain:0s" "" nil "a")
+            (check-r2-spec ivf r3-p "rt_loop_s1:0p" "" t "a")
+            (check-r2-spec ivf r3-p "rt_loop_s8:0p" "" t "a")
+            (check-r2-spec ivf r3-p "rt_loop_s1_leak:0p" "secret branch condition" t "a")
+            (check-r2-spec ivf r3-p "rt_loop_s8_leak:0p" "secret branch condition" t "a")
+            (check-r2-spec ivf r3b-p "rt_mir_s1:0p" "" t "b")
+            (check-r2-spec ivf r3b-p "rt_mir_s8:0p" "" t "b")
+            (check-r2-spec ivf r3b-p "rt_mir_s1_leak:0p" "jcc ne on secret RFLAGS" t "b")
+            (check-r2-spec ivf r3b-p "rt_mir_s8_leak:0p" "jcc ne on secret RFLAGS" t "b")
+            (check-r2-spec ivf r2-p "k_vec:0p" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "k_vec:0P" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "k_vec:0p@16" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "k_str:0p@16" "invalid borrowed-span" nil "a")
+            (check-r2-spec ivf r2-p "k_vec:0r[x.x]" "" nil "a")
+            (check-r2-spec ivf r2-p "k_str:0r[x.x]" "incompatible --ct-check spec" nil "a")
+            (check-r2-spec ivf r2-p "k_fix:0r[x.x]" "incompatible --ct-check spec" nil "a"))
+      nil 0)))
+
+;; Swarm H fail-closed CT spec-letter validation regression suite (positive + negative across -O1/-O2 & x86-64/AArch64):
+;; covers unknown letters, malformed @<sz>/=<cap>, duplicate indices, out-of-range indices, AIR-fact/entry-guard mismatches
+;; (including private `(fix)`/`(kind ...)` params and boxed-struct header 104 vs `0v`), and non-returning `kspec` traps.
+(def- check-spec-validation ((ivf str) (comp str) (dir str)) -> (pair (list str) i64) (!fs !exec)
+  (let* ((src (cat dir "/swarm_h_spec.aln"))
+         (code (cat "(struct SwBox (a str) (b i64))\n"
+                    "(def ct-str ((s str)) -> i64 (fxxor (at s 0) (at s 1)))\n"
+                    "(def ct-vec ((v i64-vec)) -> i64 (fxxor (i64-vec-ref v 0) (i64-vec-ref v 1)))\n"
+                    "(def ct-u8 ((v u8-vec)) -> i64 (fxxor (u8-vec-ref v 0) (u8-vec-ref v 1)))\n"
+                    "(def ct-fix ((x i64)) -> i64 (fxxor x 42))\n"
+                    "(def ct-box ((m SwBox)) -> i64 (fxxor (SwBox-b m) 7))\n"
+                    "(def leaky-vec ((v i64-vec)) -> i64 (if (= (i64-vec-ref v 0) 0) 1 0))\n"
+                    "(def leaky-str ((s str)) -> i64 (if (= (at s 0) 0) 1 0))\n"
+                    "(def- priv-fix-leak ((x i64)) -> i64 (if (= x 0) 1 0))\n"
+                    "(def- priv-vec-ct ((v i64-vec)) -> i64 (fxxor (i64-vec-ref v 0) 3))\n"
+                    "(def- priv-u8-ct ((v u8-vec)) -> i64 (fxxor (u8-vec-ref v 0) 3))\n"
+                    "(def- priv-str-ct ((s str)) -> i64 (fxxor (at s 0) 5))\n"
+                    "(def main () -> i64\n"
+                    "  (+ (ct-str \"ab\") (+ (ct-vec (i64-vec-make 2 0)) (+ (ct-u8 (u8-vec-make 2 0))\n"
+                    "     (+ (ct-fix 3) (+ (ct-box (make-SwBox \"a\" 5)) (+ (leaky-vec (i64-vec-make 2 0))\n"
+                    "     (+ (leaky-str \"cd\") (+ (priv-fix-leak 9) (+ (priv-vec-ct (i64-vec-make 2 0))\n"
+                    "     (+ (priv-u8-ct (u8-vec-make 2 0)) (priv-str-ct \"ef\"))))))))))))\n"))
+         (_w (write-file src code))
+         (nr-p (cat dir "/swarm_h_noret.airdump"))
+         (_nw (write-file nr-p "(air-module m (func f ((s val)) -> (val) (block entry ((s val)) (trap (sym type)))))\n"))
+         (r-nr (run-verify ivf (list "--air-file" nr-p "--ct-level" "a" "--ct-check" "f:0s")))
+         (nr-ok (and (fx= (cdr r-nr) 1) (str-has (car r-nr) "never returns under the parameter kind spec")))
+         (ne-p (cat dir "/swarm_h_lne.airdump"))
+         (_new (write-file ne-p
+                 (cat "(air-module m\n"
+                      "  (func g ((s val)) -> (val)\n"
+                      "    (block entry ((s val)) (= (b i64) (l.val.bits s)) (= (tg i64) (l.and b (i 7)))\n"
+                      "      (= (c b1) (l.ne tg (i 2))) (br c (bad) (ok)))\n"
+                      "    (block bad () (trap (sym type)))\n"
+                      "    (block ok () (= (z val) (h.const (i 0))) (ret z)))\n"
+                      "  (func g2 ((s val)) -> (val)\n"
+                      "    (block entry () (= (b i64) (l.val.bits s)) (= (tg i64) (l.and b (i 7)))\n"
+                      "      (= (c b1) (l.ne tg (i 2))) (br c (bad) (ok)))\n"
+                      "    (block bad () (trap (sym type)))\n"
+                      "    (block ok () (= (z val) (h.const (i 0))) (ret z))))\n")))
+         (r-ne-ok (run-verify ivf (list "--air-file" ne-p "--ct-level" "a" "--ct-check" "g:0s")))
+         (ne-pos-ok (and (fx= (cdr r-ne-ok) 0) (str-has (car r-ne-ok) "CT-CHECK PASS")))
+         (r-ne-bad (run-verify ivf (list "--air-file" ne-p "--ct-level" "a" "--ct-check" "g:0v")))
+         (ne-neg-ok (and (fx= (cdr r-ne-bad) 1) (str-has (car r-ne-bad) "incompatible --ct-check spec")))
+         (r-ne-ren (run-verify ivf (list "--air-file" ne-p "--ct-level" "a" "--ct-check" "g2:0v")))
+         (ne-ren-ok (and (fx= (cdr r-ne-ren) 1) (str-has (car r-ne-ren) "incompatible --ct-check spec")))
+         (cases
+           (list
+             (list "ct-str:0s" "")
+             (list "ct-u8:0v" "")
+             (list "ct-vec:0n" "")
+             (list "ct-fix:0x" "")
+             (list "ct-box:0[sx]" "")
+             (list "priv-vec-ct:0n" "")
+             (list "priv-u8-ct:0v" "")
+             (list "priv-str-ct:0s" "")
+             (list "ct-str:0z" "invalid secret parameter index list")
+             (list "ct-str:0S" "invalid secret parameter index list")
+             (list "ct-fix:0p@0" "invalid secret parameter index list")
+             (list "ct-fix:0p@" "invalid secret parameter index list")
+             (list "ct-fix:0p@abc" "invalid secret parameter index list")
+             (list "ct-fix:0p=" "invalid secret parameter index list")
+             (list "ct-fix:0p=0" "invalid secret parameter index list")
+             (list "ct-str:0s@16" "invalid secret parameter index list")
+             (list "ct-vec:0v=1" "invalid secret parameter index list")
+             (list "ct-str:0s,0v" "invalid secret parameter index list")
+             (list "ct-str:0,0" "invalid secret parameter index list")
+             (list "ct-str:1s" "secret parameter index out of range")
+             (list "ct-vec:2v" "secret parameter index out of range")
+             (list "leaky-vec:0s" "incompatible --ct-check spec")
+             (list "leaky-vec:0x" "incompatible --ct-check spec")
+             (list "leaky-str:0v" "incompatible --ct-check spec")
+             (list "leaky-str:0x" "incompatible --ct-check spec")
+             (list "ct-fix:0s" "incompatible --ct-check spec")
+             (list "ct-fix:0v" "incompatible --ct-check spec")
+             (list "ct-box:0s" "incompatible --ct-check spec")
+             (list "ct-box:0v" "incompatible --ct-check spec")
+             (list "priv-fix-leak:0s" "incompatible --ct-check spec")
+             (list "priv-vec-ct:0s" "incompatible --ct-check spec")
+             (list "priv-str-ct:0v" "incompatible --ct-check spec"))))
+    (sum-groups
+      (list (cons (if nr-ok nil (list "swarm-h:noret-kspec")) 1)
+            (cons (if ne-pos-ok nil (list "swarm-h:lne-true-trap-pos")) 1)
+            (cons (if ne-neg-ok nil (list "swarm-h:lne-true-trap-neg")) 1)
+            (cons (if ne-ren-ok nil (list "swarm-h:lne-renamed-param-neg")) 1)
+            (check-r2-r3-specs ivf dir)
+            (check-spec-mode ivf comp src (cat dir "/sh_x64_o1.dump") "xa-dump-air-mir-to" "x64-O1" cases)
+            (check-spec-mode ivf comp src (cat dir "/sh_x64_o2.dump") "xa-dump-air-mir-o2-to" "x64-O2" cases)
+            (check-spec-mode ivf comp src (cat dir "/sh_a64_o1.dump") "xa-dump-air-a64-mir-to" "a64-O1" cases)
+            (check-spec-mode ivf comp src (cat dir "/sh_a64_o2.dump") "xa-dump-air-a64-mir-o2-to" "a64-O2" cases))
+      nil 0)))
+
 ;; Run every group inside a private temporary directory: (pair fails count).
 (def- run-all ((repo str) (ivf str) (comp str)) -> (pair (list str) i64) (!fs-ro !fs !exec !try)
   (in-temp-dir
@@ -2732,6 +2960,7 @@
               (check-synth ivf dir (no-sec-cases (range-a64-raw-cases)) "xfn_t:" "raw" nil 0)
               (check-audits ivf comp dir repo nil) (check-audits ivf comp dir repo t)
               (check-cli ivf) (check-levels ivf dir) (check-x64-align ivf dir)
+              (check-spec-validation ivf comp dir)
               (zc/check-ct-r1-soundness ivf dir)
               (zc/check-ct-r1-cert ivf comp dir)
               (zc/check-zc-cabi-ct ivf comp dir))

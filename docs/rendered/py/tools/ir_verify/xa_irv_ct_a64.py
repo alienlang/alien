@@ -75,7 +75,7 @@ def xca_tc_off(b, disp: int):
     rs = xct_rs(b)
     if ((not (rs is None)) and
         ("tcb" in rs) and
-        al_num_eq(xav_list_len(map_keys(rs)), 1) and
+        al_num_eq(al_len(rs), 1) and
         numberp(xct_po(b)) and
         (xct_so(b) is None)):
         return xcb_fx_add(xct_po(b), disp)

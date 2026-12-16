@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,12 @@ def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vector
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
@@ -1454,28 +1460,21 @@ def xav_fpx_rm_meet(ra: int, rb: int, r: int, acc: int) -> int:
         return xav_fpx_rm_meet(ra, rb, al_wrap((r + 1)), (xav_fpx_rm_set(acc, r, va) if ((va > 0) and al_num_eq(va, vb)) else acc))
 
 # Intersect two `[rbp+disp] -> flag-id` spill-slot maps at a CFG merge point.
-# local
-def xav_fpx_sm_meet(a: dict[Any, Any], b: dict[Any, Any], ks: list[Any], acc: dict[Any, Any]) -> dict[Any, Any]:
-    if (ks is None):
-        return acc
+def xav_fpx_sm_meet(a: dict[Any, Any], b: dict[Any, Any]) -> dict[Any, Any]:
+    if al_eq(a, b):
+        return a
+    elif (al_num_eq(al_len(a), 0) or al_num_eq(al_len(b), 0)):
+        return {}
     else:
-        k = head(ks)
-        va = a.get(k)
-        vb = b.get(k)
-        return xav_fpx_sm_meet(a, b, tail(ks), (map_put(acc, k, va) if ((not (va is None)) and al_equal(va, vb)) else acc))
+        return al_map_fold((lambda acc, k, va: (map_put(acc, k, va) if ((not (va is None)) and (k in b) and al_equal(va, b.get(k))) else acc)), {}, a)
 
 # Drop every 8-byte spill slot in `sm` overlapping `[wdisp, wdisp + 8)`.
 # local
-def xav_fpx_sm_kill(sm: dict[Any, Any], ks: list[Any], wdisp: int, acc: dict[Any, Any]) -> dict[Any, Any]:
-    if (ks is None):
-        return acc
+def xav_fpx_sm_kill(sm: dict[Any, Any], wdisp: int) -> dict[Any, Any]:
+    if al_num_eq(al_len(sm), 0):
+        return sm
     else:
-        d = head(ks)
-        return xav_fpx_sm_kill(sm, tail(ks), wdisp, (
-            acc
-            if ((d < al_wrap((wdisp + 8))) and (al_wrap((d + 8)) > wdisp))
-            else map_put(acc, d, sm.get(d))
-        ))
+        return al_map_fold((lambda acc, d, _v: (map_del(acc, d) if ((d < al_wrap((wdisp + 8))) and (al_wrap((d + 8)) > wdisp)) else acc)), sm, sm)
 
 # True when MIR opcode `op` never modifies EFLAGS on x86-64.
 # local
@@ -1523,7 +1522,7 @@ def xav_amir_fpx_step(st: list[Any], ins: list[Any]) -> list[Any]:
         s = xav_i3(ins)
         if (al_num_eq(b, 5) and al_truthy(fixnump(disp))):
             v = xav_fpx_rm_get(rm, s)
-            sm0 = (sm if al_num_eq(al_len(sm), 0) else xav_fpx_sm_kill(sm, map_keys(sm), disp, {}))
+            sm0 = (sm if al_num_eq(al_len(sm), 0) else xav_fpx_sm_kill(sm, disp))
             return [gm, rm, (map_put(sm0, disp, v) if (v > 0) else sm0), cc]
         else:
             return [gm, rm, {}, cc]
@@ -1561,11 +1560,7 @@ def xav_amir_fpx_prop(dst: int, st: list[Any], states: list[Any], wl: list[Any])
         else:
             gm = (al_at(cur, 0) & al_at(st, 0))
             rm = xav_fpx_rm_meet(al_at(cur, 1), al_at(st, 1), 0, 0)
-            sm = (
-                {}
-                if (al_num_eq(al_len(al_at(cur, 2)), 0) or al_num_eq(al_len(al_at(st, 2)), 0))
-                else xav_fpx_sm_meet(al_at(cur, 2), al_at(st, 2), map_keys(al_at(cur, 2)), {})
-            )
+            sm = xav_fpx_sm_meet(al_at(cur, 2), al_at(st, 2))
             cc = (al_at(cur, 3) if al_num_eq(al_at(cur, 3), al_at(st, 3)) else 0)
             jn = [gm, rm, sm, cc]
             if al_equal(jn, cur):
@@ -2840,30 +2835,6 @@ def xav_amir_taint_store_range(lo: int, hi: int, rslots: XaiRslotsMap) -> XaiRsl
     else:
         return xav_taint_store_loop(xav_align_down_8(lo), xav_align_down_8(al_wrap((ahi - 1))), lo, hi, rslots)
 
-# Check whether any tainted stack offset in overflow map `ov` falls inside the active GC root-slot range.
-def xav_amir_rslots_has_gc_loop(ks: XaiIntList, ov: XaiRslotsOv, framed: bool, has_pushi: bool, nslots: int) -> bool:
-    if (ks is None):
-        return None
-    elif al_truthy((
-        lambda v:
-            (
-                (
-                    (
-                        xav_amir_is_gc_slot_p(framed, has_pushi, nslots, head(ks))
-                        if (not al_eq(v, sym("fx")))
-                        else None
-                    )
-                    if (not al_eq(v, sym("nfx-nil")))
-                    else None
-                )
-                if (not al_eq(v, sym("nfx")))
-                else None
-            )
-    )(ov.get(head(ks)))):
-        return True
-    else:
-        return xav_amir_rslots_has_gc_loop(tail(ks), ov, framed, has_pushi, nslots)
-
 # Fast-path check for whether any active GC root slot is currently tainted with raw/uninitialized data at a safepoint.
 def xav_amir_rslots_has_gc_p(rslots: XaiRslotsMap, framed: bool, has_pushi: bool, nslots: int) -> bool:
     if ((not al_truthy(framed)) or (not al_truthy(has_pushi)) or (nslots <= 0) or al_eq(rslots, 0)):
@@ -2878,7 +2849,19 @@ def xav_amir_rslots_has_gc_p(rslots: XaiRslotsMap, framed: bool, has_pushi: bool
                 lambda: (
                     lambda ov:
                         (
-                            xav_amir_rslots_has_gc_loop(map_keys(ov), ov, framed, has_pushi, nslots)
+                            al_map_fold((lambda hit, k, v: (
+                                hit
+                                if al_truthy(hit)
+                                else (
+                                    (
+                                        (xav_amir_is_gc_slot_p(framed, has_pushi, nslots, k) if (not al_eq(v, sym("fx"))) else None)
+                                        if (not al_eq(v, sym("nfx-nil")))
+                                        else None
+                                    )
+                                    if (not al_eq(v, sym("nfx")))
+                                    else None
+                                )
+                            )), None, ov)
                             if (al_len(ov) > 0)
                             else None
                         )
@@ -3232,19 +3215,7 @@ def xav_amir_uninit_gc_read_p(rslots, lo, w, n):
         else:
             return xav_amir_uninit_gc_read_p(rslots, al_wrap((s + 8)), al_wrap((w - al_wrap((al_wrap((s + 8)) - lo)))), n)
 
-# AIR GC-root window check at a GC call on overflow map `ov`.
-def xav_amir_rslots_bad_loop(ks, ov: XaiRslotsOv, framed, has_pushi, lo, hi):
-    if (ks is None):
-        return None
-    elif al_truthy((
-        lambda v:
-            (None if (al_eq(v, sym("nfx")) or al_eq(v, sym("nfx-nil")) or al_eq(v, sym("fx"))) else (xav_amir_is_gc_slot_p(framed, has_pushi, lo, head(ks)) if al_eq(v, sym("uninit")) else xav_amir_is_gc_slot_p(framed, has_pushi, hi, head(ks))))
-    )(ov.get(head(ks)))):
-        return True
-    else:
-        return xav_amir_rslots_bad_loop(tail(ks), ov, framed, has_pushi, lo, hi)
-
-# True when an AIR GC call would scan a bad slot (see xav-amir-rslots-bad-loop); HI below LO counts as LO.
+# True when an AIR GC call would scan a bad slot; HI below LO counts as LO.
 def xav_amir_rslots_bad_p(rslots, framed, has_pushi, lo, hi):
     h = (hi if (hi > lo) else lo)
     if ((not al_truthy(framed)) or (not al_truthy(has_pushi)) or (h <= 0) or al_eq(rslots, 0)):
@@ -3259,7 +3230,11 @@ def xav_amir_rslots_bad_p(rslots, framed, has_pushi, lo, hi):
                 lambda: (
                     lambda ov:
                         (
-                            xav_amir_rslots_bad_loop(map_keys(ov), ov, framed, has_pushi, lo, h)
+                            al_map_fold((lambda hit, k, v: (
+                                hit
+                                if al_truthy(hit)
+                                else (None if (al_eq(v, sym("nfx")) or al_eq(v, sym("nfx-nil")) or al_eq(v, sym("fx"))) else (xav_amir_is_gc_slot_p(framed, has_pushi, lo, k) if al_eq(v, sym("uninit")) else xav_amir_is_gc_slot_p(framed, has_pushi, h, k)))
+                            )), None, ov)
                             if (al_len(ov) > 0)
                             else None
                         )

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 173 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 175 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_check_call_ext_args/2, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_step_bound/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_count_ptr_vals/1, xav_air_op_rows/0, xav_air_build_op_map/2, xav_air_tc_slot_rows/0, xav_air_tc_slot_row/2, xav_air_builtin_clo_names/0, xav_air_build_str_set/2, xav_air_bi_alias_p/1, xav_air_var_opnd_p/1, xav_air_valid_ty_p/1, xav_air_raw_int_ty_p/1, xav_air_bitcast_bytes/1, xav_air_ty_in_p/2, xav_air_ty_name/1, xav_air_opnd_ty/2, xav_air_nth_opnd/2, xav_air_opnd_in_err/4, xav_air_opnds_in_err/5, xav_air_dst1_err/3, xav_air_dsts_in_err/3, xav_air_no_dst_err/2, xav_air_dsts_valid_err/2, xav_air_has_ptr_dst_p/1, xav_air_lead_ty/1, xav_air_after_ty/1, xav_air_kind_opnd_p/1, xav_air_struct_kind/2, xav_air_sym_opnd_p/1, xav_air_int_imm_p/1, xav_air_op_family_p/2, xav_air_type0_op_p/1, xav_air_mem_load_op_p/1, xav_air_mem_base_op_p/1, xav_air_raw_int_op_p/1, xav_air_ovf_op_p/1, xav_air_int_cmp_op_p/1, xav_air_h_pred_op_p/1, xav_air_h_val_op_p/1, xav_air_has_ptr_type_arg_p/1, xav_air_mem_value_err/5, xav_air_mem_typing_err/4, xav_air_tc_slot_name/1, xav_air_tc_idx_err/5, xav_air_tc_store_val_err/5, xav_air_tc_typing_err/4, xav_air_conv_typing_err/4, xav_air_l_misc_typing_err/4, xav_air_l_typing_err/4, xav_air_h_typing_err/4, xav_air_v_typing_err/4, xav_air_opnds_match_err/6, xav_air_dsts_match_err/3, xav_air_callee_name/1, xav_air_direct_sig/3, xav_air_all_val_tys_p/1, xav_air_ext_args_err/5, xav_air_ext_call_typing_err/4, xav_air_call_typing_err/5, xav_air_clo_new_err/4, xav_air_op_typing_err/6, xav_air_ptr_opnd_pos_ok_p/3, xav_air_ptr_opnds_err/5, xav_air_ptr_dst_ok_p/3, xav_air_clauses_ffi_cap_p/1, xav_air_fn_has_ffi_cap_p/1, xav_air_check_inst_types/3, xav_air_edges_types_err/5, xav_air_has_ty_p/2, xav_air_ret_guard_kind_p/1, xav_air_clause_attr/2, xav_air_rt_returns_val_p/2, xav_air_tailcall_types_err/4, xav_air_trap_kind_norm/1, xav_air_leaf_bail_err/1, xav_air_fn_priv_attr_err/2, xav_air_check_term_types/3, xav_air_check_blks_types/3, xav_air_check_insts_types/3, xav_air_pair_tys/2, xav_air_blk_param_tys/2, xav_air_result_tys/2, xav_air_sig_tys_err_opts/3, xav_air_sig_tys_err/2, xav_air_blk_params_valid_err/2, xav_air_fn_sig_err_opts/5, xav_air_fn_sig_err/4, xav_air_collect_sigs/2, xav_air_mod_privileged_p/1, xav_air_items_privileged_p/1, xav_air_verify_fn_form/3, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/4, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_air_verify_mod_ex/3, xav_air_verify_mod_opts/2]).
+-export([xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_check_call_ext_args/2, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_rpo_loop/4, xav_air_dom_fixpt/5, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/11, xav_air_check_blk_dom_insts/11, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_step_bound/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_count_ptr_vals/1, xav_air_op_rows/0, xav_air_build_op_map/2, xav_air_tc_slot_rows/0, xav_air_tc_slot_row/2, xav_air_builtin_clo_names/0, xav_air_build_str_set/2, xav_air_bi_alias_p/1, xav_air_var_opnd_p/1, xav_air_valid_ty_p/1, xav_air_raw_int_ty_p/1, xav_air_bitcast_bytes/1, xav_air_ty_in_p/2, xav_air_ty_name/1, xav_air_opnd_ty/2, xav_air_nth_opnd/2, xav_air_opnd_in_err/4, xav_air_opnds_in_err/5, xav_air_dst1_err/3, xav_air_dsts_in_err/3, xav_air_no_dst_err/2, xav_air_dsts_valid_err/2, xav_air_has_ptr_dst_p/1, xav_air_lead_ty/1, xav_air_after_ty/1, xav_air_kind_opnd_p/1, xav_air_struct_kind/2, xav_air_sym_opnd_p/1, xav_air_int_imm_p/1, xav_air_op_family_p/2, xav_air_type0_op_p/1, xav_air_mem_load_op_p/1, xav_air_mem_base_op_p/1, xav_air_raw_int_op_p/1, xav_air_ovf_op_p/1, xav_air_int_cmp_op_p/1, xav_air_h_pred_op_p/1, xav_air_h_val_op_p/1, xav_air_has_ptr_type_arg_p/1, xav_air_mem_value_err/5, xav_air_mem_typing_err/4, xav_air_tc_slot_name/1, xav_air_tc_idx_err/5, xav_air_tc_store_val_err/5, xav_air_tc_typing_err/4, xav_air_conv_typing_err/4, xav_air_l_misc_typing_err/4, xav_air_l_typing_err/4, xav_air_h_typing_err/4, xav_air_v_typing_err/4, xav_air_opnds_match_err/6, xav_air_dsts_match_err/3, xav_air_callee_name/1, xav_air_direct_sig/3, xav_air_all_val_tys_p/1, xav_air_ext_args_err/5, xav_air_ext_call_typing_err/4, xav_air_call_typing_err/5, xav_air_clo_new_err/4, xav_air_op_typing_err/6, xav_air_ptr_opnd_pos_ok_p/3, xav_air_ptr_opnds_err/5, xav_air_ptr_dst_ok_p/3, xav_air_clauses_ffi_cap_p/1, xav_air_fn_has_ffi_cap_p/1, xav_air_check_inst_types/3, xav_air_edges_types_err/5, xav_air_has_ty_p/2, xav_air_ret_guard_kind_p/1, xav_air_clause_attr/2, xav_air_rt_returns_val_p/2, xav_air_tailcall_types_err/4, xav_air_trap_kind_norm/1, xav_air_leaf_bail_err/1, xav_air_fn_priv_attr_err/2, xav_air_check_term_types/3, xav_air_check_blks_types/3, xav_air_check_insts_types/3, xav_air_pair_tys/2, xav_air_blk_param_tys/2, xav_air_result_tys/2, xav_air_sig_tys_err_opts/3, xav_air_sig_tys_err/2, xav_air_blk_params_valid_err/2, xav_air_fn_sig_err_opts/5, xav_air_fn_sig_err/4, xav_air_collect_sigs/2, xav_air_mod_privileged_p/1, xav_air_items_privileged_p/1, xav_air_verify_fn_form/3, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/4, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_air_verify_mod_ex/3, xav_air_verify_mod_opts/2]).
 
 %% Normalize symbol/string identifier to lowercase string (nil for non-ident)
 xav_air_id(X) ->
@@ -737,96 +737,76 @@ xav_air_add_preds(Sids, FromB, PredsM) ->
             xav_air_add_preds(al_cdr(Sids), FromB, al_put(PredsM, Sb, al_cons(FromB, Cur)))
     end.
 
-%% `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
-%% zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+%% Populate `rnum[b] = idx` in place on `!i64-vec` for each reachable block in `rpo` (unreachable blocks stay `-1`).
 % local
-% -spec xav_air_inter_set(xai_int_set(), xai_int_set()) -> xai_int_set().
-xav_air_inter_set(Small, Big) ->
-    al_map_fold(fun(Acc, K, _V) -> case maps:is_key(K, Big) of
-        true -> Acc;
-        false -> maps:remove(K, Acc)
-    end end, Small, Small).
+% !unique: Rnum: !i64-vec
+% -spec xav_air_rpo_num_fill(xai_int_list(), integer(), list(integer())) -> list(integer()).
+xav_air_rpo_num_fill(Rpo, Idx, Rnum) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> Rnum;
+        false -> xav_air_rpo_num_fill(al_cdr(Rpo), al_wrap((Idx + 1)), i64_vec_set(Rnum, al_car(Rpo), Idx))
+    end.
 
-%% Intersect the smaller dominator set with the larger one without rebuilding it.
-% -spec xav_air_map_inter(xai_int_set(), xai_int_set()) -> xai_int_set().
-xav_air_map_inter(A, B) ->
-    case (A =:= B) of
-        true -> A;
-        false -> case (al_len(A) =< al_len(B)) of
-            true -> xav_air_inter_set(A, B);
-            false -> xav_air_inter_set(B, A)
+%% Cooper-Harvey-Kennedy immediate-dominator intersection of two processed reachable blocks `b1` and `b2`.
+%% Borrows `idom` read-only (`&i64-vec`); terminates because `rnum[idom[x]] < rnum[x]` for every non-entry block `x`.
+% local
+% &borrow: Idom: &i64-vec
+% -spec xav_air_chk_inter(integer(), integer(), list(integer()), list(integer())) -> integer().
+xav_air_chk_inter(B1, B2, Idom, Rnum) ->
+    case (B1 =:= B2) of
+        true -> B1;
+        false -> case (al_at(Rnum, B1) > al_at(Rnum, B2)) of
+            true -> xav_air_chk_inter(al_at(Idom, B1), B2, Idom, Rnum);
+            false -> xav_air_chk_inter(B1, al_at(Idom, B2), Idom, Rnum)
         end
     end.
 
-%% Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
-% -spec xav_air_init_dom_loop(xai_int_list(), xai_int_set(), xai_dom_map()) -> xai_dom_map().
-xav_air_init_dom_loop(Rblks, AllReach, DomM) ->
-    case (Rblks =:= nil orelse Rblks =:= []) of
-        true -> DomM;
-        false ->
-            B = al_car(Rblks),
-            xav_air_init_dom_loop(
-                al_cdr(Rblks),
-                AllReach,
-                al_put(DomM, B, case (B =:= 0) of
-                    true -> al_put(#{}, 0, true);
-                    false -> AllReach
-                end)
-            )
-    end.
-
-%% Intersect the current dominator sets of all reachable predecessors of a block during dominator analysis.
-% -spec xav_air_inter_preds(xai_int_list(), xai_int_set(), xai_dom_map(), any()) -> any().
-xav_air_inter_preds(Preds, Reach, DomM, Acc) ->
+%% Compute the new immediate dominator of a reachable non-entry block across its already-processed predecessors.
+% local
+% &borrow: Idom: &i64-vec
+% -spec xav_air_chk_preds(xai_int_list(), list(integer()), list(integer()), integer()) -> integer().
+xav_air_chk_preds(Preds, Idom, Rnum, Acc) ->
     case (Preds =:= nil orelse Preds =:= []) of
         true -> Acc;
         false ->
             P = al_car(Preds),
-            case (not maps:is_key(P, Reach)) of
-                true -> xav_air_inter_preds(al_cdr(Preds), Reach, DomM, Acc);
+            case (al_at(Idom, P) < 0) of
+                true -> xav_air_chk_preds(al_cdr(Preds), Idom, Rnum, Acc);
                 false ->
-                    Dp = maps:get(P, DomM, nil),
-                    xav_air_inter_preds(
+                    xav_air_chk_preds(
                         al_cdr(Preds),
-                        Reach,
-                        DomM,
-                        case (Acc =:= nil orelse Acc =:= []) of
-                            true -> Dp;
-                            false -> xav_air_map_inter(Acc, Dp)
+                        Idom,
+                        Rnum,
+                        case (Acc < 0) of
+                            true -> P;
+                            false -> xav_air_chk_inter(P, Acc, Idom, Rnum)
                         end
                     )
             end
     end.
 
-%% Run one iterative dominator update pass over reachable blocks in RPO order and report whether any block's dominator set shrank.
-% -spec xav_air_dom_pass(xai_int_list(), xai_int_set(), xai_int_list_map(), xai_dom_map(), boolean()) -> any().
-xav_air_dom_pass(Rblks, Reach, PredsM, DomM, Changed) ->
+%% Run one Cooper-Harvey-Kennedy pass in place on `!i64-vec` `idom` (slot `nb` stores the changed flag `0`/`1`).
+% local
+% !unique: Idom: !i64-vec, -> !i64-vec
+% -spec xav_air_chk_pass(xai_int_list(), xai_int_list_map(), list(integer()), list(integer()), integer()) -> list(integer()).
+xav_air_chk_pass(Rblks, PredsM, Idom, Rnum, Nb) ->
     case (Rblks =:= nil orelse Rblks =:= []) of
-        true -> {values, DomM, Changed};
+        true -> Idom;
         false ->
             B = al_car(Rblks),
-            case (B =:= 0) of
-                true -> xav_air_dom_pass(al_cdr(Rblks), Reach, PredsM, DomM, Changed);
-                false ->
-                    Inter = xav_air_inter_preds(al_map_get_or(PredsM, B, nil), Reach, DomM, nil),
-                    Nd = al_put(case (Inter =:= nil orelse Inter =:= []) of
-    true -> #{};
-    false -> Inter
-end, B, true),
-                    Od = maps:get(B, DomM, nil),
-                    case al_truthy(xav_set_eq_p(Od, Nd)) of
-                        true -> xav_air_dom_pass(al_cdr(Rblks), Reach, PredsM, DomM, Changed);
-                        false -> xav_air_dom_pass(al_cdr(Rblks), Reach, PredsM, al_put(DomM, B, Nd), true)
-                    end
+            Nid = xav_air_chk_preds(al_map_get_or(PredsM, B, nil), Idom, Rnum, -1),
+            Old = al_at(Idom, B),
+            case ((Nid < 0) orelse (Nid =:= Old)) of
+                true -> xav_air_chk_pass(al_cdr(Rblks), PredsM, Idom, Rnum, Nb);
+                false -> xav_air_chk_pass(al_cdr(Rblks), PredsM, i64_vec_set(i64_vec_set(Idom, B, Nid), Nb, 1), Rnum, Nb)
             end
     end.
 
 %% Iterative DFS to compute Reverse Postorder (RPO) over reachable blocks from entry 0.
-%% Stack frame: (cons bid succs-rem). Returns (values rpo-list reach-map).
-% -spec xav_air_rpo_loop(list(xai_rpo_frame()), xai_int_list_map(), xai_int_set(), xai_int_list()) -> any().
+% -spec xav_air_rpo_loop(list(xai_rpo_frame()), xai_int_list_map(), xai_int_set(), xai_int_list()) -> xai_int_list().
 xav_air_rpo_loop(Stk, SuccsM, Vis, Po) ->
     case (Stk =:= nil orelse Stk =:= []) of
-        true -> {values, Po, Vis};
+        true -> Po;
         false ->
             Top = al_car(Stk),
             B = al_car(Top),
@@ -849,16 +829,84 @@ xav_air_rpo_loop(Stk, SuccsM, Vis, Po) ->
             end
     end.
 
-%% Iterate `xav-air-dom-pass` until the AIR CFG dominator sets converge or fail closed if the iteration bound is exhausted.
-% -spec xav_air_dom_fixpt(xai_int_list(), xai_int_set(), xai_int_list_map(), xai_dom_map(), integer(), string()) -> any().
-xav_air_dom_fixpt(Rpo, Reach, PredsM, DomM, Iters, FnName) ->
-    case (Iters =< 0) of
-        true -> {values, nil, DomM, (FnName ++ ": AIR dominator fixed-point did not converge")};
+%% Build dominator-tree child lists `ch[idom[b]]` in place on `(!vec any)` for every non-entry reachable block `b`.
+% local
+% !unique: Ch: (!vec any)
+% &borrow: Idom: &i64-vec
+% -spec xav_air_dom_children(xai_int_list(), list(integer()), list(any())) -> list().
+xav_air_dom_children(Rblks, Idom, Ch) ->
+    case (Rblks =:= nil orelse Rblks =:= []) of
+        true -> Ch;
         false ->
-            {values, Dm2, Ch} = xav_air_dom_pass(Rpo, Reach, PredsM, DomM, nil),
-            case (Ch =:= nil orelse Ch =:= []) of
-                true -> {values, true, Dm2, nil};
-                false -> xav_air_dom_fixpt(Rpo, Reach, PredsM, Dm2, al_wrap((Iters - 1)), FnName)
+            B = al_car(Rblks),
+            P = al_at(Idom, B),
+            xav_air_dom_children(
+                al_cdr(Rblks),
+                Idom,
+                case (P >= 0) of
+                    true -> al_put(Ch, P, al_cons(B, al_at(Ch, P)));
+                    false -> Ch
+                end
+            )
+    end.
+
+%% Iterative Euler-tour DFS over the dominator tree rooted at 0, filling `!i64-vec` `(tin, tout)` in place for O(1) dominance queries.
+% local
+% !unique: Tin: !i64-vec, Tout: !i64-vec
+% -spec xav_air_dom_euler(list(), list(), list(integer()), list(integer()), integer()) -> {list(integer()), list(integer())}.
+xav_air_dom_euler(Ch, Stk, Tin, Tout, Timer) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> {values, Tin, Tout};
+        false ->
+            Top = al_car(Stk),
+            U = al_car(Top),
+            Rem = al_cdr(Top),
+            case (Rem =:= nil orelse Rem =:= []) of
+                true -> xav_air_dom_euler(Ch, al_cdr(Stk), Tin, i64_vec_set(Tout, U, Timer), al_wrap((Timer + 1)));
+                false ->
+                    C = al_car(Rem),
+                    xav_air_dom_euler(
+                        Ch,
+                        [al_cons(C, al_at(Ch, C)) | al_cons(al_cons(U, al_cdr(Rem)), al_cdr(Stk))],
+                        i64_vec_set(Tin, C, Timer),
+                        Tout,
+                        al_wrap((Timer + 1))
+                    )
+            end
+    end.
+
+%% Iterate Cooper-Harvey-Kennedy immediate-dominator passes to convergence and build Euler-tour `(tin, tout)` vectors.
+% -spec xav_air_dom_fixpt(xai_int_list(), integer(), xai_int_list_map(), integer(), string()) -> any().
+xav_air_dom_fixpt(Rpo, Nb, PredsM, Iters, FnName) ->
+    Rnum = xav_air_rpo_num_fill(Rpo, 0, al_vec(lists:duplicate(Nb, -1))),
+    Idom0 = i64_vec_set(al_vec(lists:duplicate(al_wrap((Nb + 1)), -1)), 0, 0),
+    Rest = case (is_list(Rpo) andalso Rpo =/= []) of
+        true -> al_cdr(Rpo);
+        false -> nil
+    end,
+    xav_air_chk_fixpt_loop(Rest, Nb, PredsM, Idom0, Rnum, Iters, FnName).
+
+%% Tail loop driving in-place Cooper-Harvey-Kennedy passes until `idom` stabilizes, then emitting `(values ok tin tout err)`.
+% local
+% !unique: Idom: !i64-vec
+% -spec xav_air_chk_fixpt_loop(xai_int_list(), integer(), xai_int_list_map(), list(integer()), list(integer()), integer(), string()) -> any().
+xav_air_chk_fixpt_loop(Rest, Nb, PredsM, Idom, Rnum, Iters, FnName) ->
+    case (Iters =< 0) of
+        true -> {values, nil, nil, nil, (FnName ++ ": AIR dominator fixed-point did not converge")};
+        false ->
+            Idom2 = xav_air_chk_pass(Rest, PredsM, i64_vec_set(Idom, Nb, 0), Rnum, Nb),
+            case (al_at(Idom2, Nb) =:= 0) of
+                true ->
+                    Ch = xav_air_dom_children(Rest, Idom2, al_vec(lists:duplicate(Nb, nil))),
+                    {values, Tin, Tout} = xav_air_dom_euler(
+                        Ch,
+                        [al_cons(0, al_at(Ch, 0))],
+                        i64_vec_set(al_vec(lists:duplicate(Nb, -1)), 0, 0),
+                        al_vec(lists:duplicate(Nb, -1)),
+                        1
+                    ),
+                    {values, true, Tin, Tout, nil};
+                false -> xav_air_chk_fixpt_loop(Rest, Nb, PredsM, Idom2, Rnum, al_wrap((Iters - 1)), FnName)
             end
     end.
 
@@ -929,9 +977,9 @@ xav_air_collect_all_defs(Blks, FnParamsM, DefBlk, DefPos, ValTy, FnName) ->
             end
     end.
 
-%% Check strict dominance of every SSA variable use in reachable blocks
-% -spec xav_air_check_uses_list(xai_str_list(), integer(), integer(), xai_int_set(), xai_str_int_map(), xai_str_int_map(), string(), string()) -> any().
-xav_air_check_uses_list(Vars, Bid, Pos, DomB, DefBlk, DefPos, FnName, Bname) ->
+%% Check strict dominance of every SSA variable use in reachable blocks via O(1) Euler-tour `(tin, tout)` intervals.
+% -spec xav_air_check_uses_list(xai_str_list(), integer(), integer(), integer(), integer(), list(integer()), list(integer()), xai_str_int_map(), xai_str_int_map(), string(), string()) -> any().
+xav_air_check_uses_list(Vars, Bid, Pos, Tb, Ob, Tin, Tout, DefBlk, DefPos, FnName, Bname) ->
     case (Vars =:= nil orelse Vars =:= []) of
         true -> nil;
         false ->
@@ -942,9 +990,13 @@ xav_air_check_uses_list(Vars, Bid, Pos, DomB, DefBlk, DefPos, FnName, Bname) ->
                     Db = maps:get(V, DefBlk, nil),
                     Dp = maps:get(V, DefPos, nil),
                     case ((Db =:= Bid) andalso (Dp < Pos)) of
-                        true -> xav_air_check_uses_list(al_cdr(Vars), Bid, Pos, DomB, DefBlk, DefPos, FnName, Bname);
-                        false -> case ((not (Db =:= Bid)) andalso maps:is_key(Db, DomB)) of
-                            true -> xav_air_check_uses_list(al_cdr(Vars), Bid, Pos, DomB, DefBlk, DefPos, FnName, Bname);
+                        true -> xav_air_check_uses_list(al_cdr(Vars), Bid, Pos, Tb, Ob, Tin, Tout, DefBlk, DefPos, FnName, Bname);
+                        false -> case ((not (Db =:= Bid)) andalso
+                            al_truthy(begin
+                                Td = al_at(Tin, Db),
+                                ((Td >= 0) andalso (Td =< Tb) andalso (Ob =< al_at(Tout, Db)))
+                            end)) of
+                            true -> xav_air_check_uses_list(al_cdr(Vars), Bid, Pos, Tb, Ob, Tin, Tout, DefBlk, DefPos, FnName, Bname);
                             false -> (FnName ++ "/" ++ Bname ++ ": non-dominating SSA use of '" ++ V ++ "' (defined in blk#" ++ al_str(Db) ++ ")")
                         end
                     end
@@ -952,8 +1004,8 @@ xav_air_check_uses_list(Vars, Bid, Pos, DomB, DefBlk, DefPos, FnName, Bname) ->
     end.
 
 %% Verify that every SSA variable used by each instruction in a block is strictly dominated by its definition.
-% -spec xav_air_check_blk_dom_insts(list(), integer(), integer(), xai_int_set(), xai_str_int_map(), xai_str_int_map(), string(), string()) -> any().
-xav_air_check_blk_dom_insts(Insts, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname) ->
+% -spec xav_air_check_blk_dom_insts(list(), integer(), integer(), integer(), integer(), list(integer()), list(integer()), xai_str_int_map(), xai_str_int_map(), string(), string()) -> any().
+xav_air_check_blk_dom_insts(Insts, Bid, Idx, Tb, Ob, Tin, Tout, DefBlk, DefPos, FnName, Bname) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
         false ->
@@ -962,7 +1014,7 @@ xav_air_check_blk_dom_insts(Insts, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname
                 true -> nil;
                 false -> xav_air_opnds_vars_loop(al_nth(2, Ins), nil)
             end,
-            E1 = xav_air_check_uses_list(Uvs, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname),
+            E1 = xav_air_check_uses_list(Uvs, Bid, Idx, Tb, Ob, Tin, Tout, DefBlk, DefPos, FnName, Bname),
             case (not (E1 =:= nil orelse E1 =:= [])) of
                 true -> E1;
                 false ->
@@ -970,7 +1022,10 @@ xav_air_check_blk_dom_insts(Insts, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname
                         al_cdr(Insts),
                         Bid,
                         al_wrap((Idx + 1)),
-                        DomB,
+                        Tb,
+                        Ob,
+                        Tin,
+                        Tout,
                         DefBlk,
                         DefPos,
                         FnName,
@@ -980,29 +1035,30 @@ xav_air_check_blk_dom_insts(Insts, Bid, Idx, DomB, DefBlk, DefPos, FnName, Bname
     end.
 
 %% Verify strict SSA dominance for all instruction and terminator uses across every reachable block in an AIR function.
-% -spec xav_air_check_all_dom(list(), xai_int_set(), xai_dom_map(), xai_str_int_map(), xai_str_int_map(), string()) -> any().
-xav_air_check_all_dom(Blks, Reach, DomM, DefBlk, DefPos, FnName) ->
+% -spec xav_air_check_all_dom(list(), list(integer()), list(integer()), xai_str_int_map(), xai_str_int_map(), string()) -> any().
+xav_air_check_all_dom(Blks, Tin, Tout, DefBlk, DefPos, FnName) ->
     case (Blks =:= nil orelse Blks =:= []) of
         true -> nil;
         false ->
             Blk = al_car(Blks),
             Bid = al_nth(0, Blk),
-            Bname = al_nth(1, Blk),
-            Insts = al_nth(3, Blk),
-            Term = al_nth(4, Blk),
-            case (not maps:is_key(Bid, Reach)) of
-                true -> xav_air_check_all_dom(al_cdr(Blks), Reach, DomM, DefBlk, DefPos, FnName);
+            Tb = al_at(Tin, Bid),
+            case (Tb < 0) of
+                true -> xav_air_check_all_dom(al_cdr(Blks), Tin, Tout, DefBlk, DefPos, FnName);
                 false ->
-                    DomB = maps:get(Bid, DomM, nil),
-                    E1 = xav_air_check_blk_dom_insts(Insts, Bid, 0, DomB, DefBlk, DefPos, FnName, Bname),
+                    Ob = al_at(Tout, Bid),
+                    Bname = al_nth(1, Blk),
+                    Insts = al_nth(3, Blk),
+                    Term = al_nth(4, Blk),
+                    E1 = xav_air_check_blk_dom_insts(Insts, Bid, 0, Tb, Ob, Tin, Tout, DefBlk, DefPos, FnName, Bname),
                     case (not (E1 =:= nil orelse E1 =:= [])) of
                         true -> E1;
                         false ->
                             {values, _Ok, _Tgts, Tvs, _Et} = xav_air_term_info(Term),
-                            E2 = xav_air_check_uses_list(Tvs, Bid, 1000000, DomB, DefBlk, DefPos, FnName, Bname),
+                            E2 = xav_air_check_uses_list(Tvs, Bid, 1000000, Tb, Ob, Tin, Tout, DefBlk, DefPos, FnName, Bname),
                             case (not (E2 =:= nil orelse E2 =:= [])) of
                                 true -> E2;
-                                false -> xav_air_check_all_dom(al_cdr(Blks), Reach, DomM, DefBlk, DefPos, FnName)
+                                false -> xav_air_check_all_dom(al_cdr(Blks), Tin, Tout, DefBlk, DefPos, FnName)
                             end
                     end
             end
@@ -4896,14 +4952,14 @@ xav_air_verify_fn_form(Fform, FnEffMap, Menv) ->
                                             case (OkD =:= nil orelse OkD =:= []) of
                                                 true -> {values, nil, ErrD};
                                                 false ->
-                                                    {values, Rpo, Reach} = xav_air_rpo_loop([al_cons(0, al_map_get_or(SuccsM, 0, nil))], SuccsM, al_put(#{}, 0, true), nil),
-                                                    Dom0 = xav_air_init_dom_loop(Rpo, Reach, #{}),
+                                                    Rpo = xav_air_rpo_loop([al_cons(0, al_map_get_or(SuccsM, 0, nil))], SuccsM, al_put(#{}, 0, true), nil),
+                                                    Nb = xav_list_len(Blks),
                                                     MaxIt = al_wrap((al_wrap((4 * xav_list_len(Rpo))) + 64)),
-                                                    {values, OkDom, DomM, DomConvErr} = xav_air_dom_fixpt(Rpo, Reach, PredsM, Dom0, MaxIt, FnName),
+                                                    {values, OkDom, Tin, Tout, DomConvErr} = xav_air_dom_fixpt(Rpo, Nb, PredsM, MaxIt, FnName),
                                                     case (OkDom =:= nil orelse OkDom =:= []) of
                                                         true -> {values, nil, DomConvErr};
                                                         false ->
-                                                            DomErr = xav_air_check_all_dom(Blks, Reach, DomM, DefBlk, DefPos, FnName),
+                                                            DomErr = xav_air_check_all_dom(Blks, Tin, Tout, DefBlk, DefPos, FnName),
                                                             Frets = xav_air_result_tys(al_nth(4, Fform), nil),
                                                             FnAttrs = case ((is_list(Body0) andalso Body0 =/= []) andalso
                                                                 al_pairp(al_car(Body0)) andalso

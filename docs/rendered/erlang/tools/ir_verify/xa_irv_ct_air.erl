@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 261 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_uub/1, xct_zct/1, xct_uub_of/1, xct_lb_of/1, xct_max_of/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_ub/1, xct_rs_ser/1, xct_ser/1, xct_same_p/2, xct_and/2, xct_or/2, xct_xor/2, xct_scalar_p/1, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/4, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_hdr/2, xct_rg_meta_sec_p/3, xct_rg_read_word/4, xct_rg_write_loop/5, xct_hdr_touch_p/1, xct_mark_dhdr/2, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_abort_p/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_base_meta_p/2, xct_base_i64vec_p/2, xct_rt_read/5, xct_rt_unbox/4, xct_rt_box/4, xct_rt_write/6, xct_rt_sbpush_span/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_rt_sha256_mid/5, xct_rt_blake2b/5, xct_rt_aead/6, xct_exact_nil_p/1, xct_rt_argon2_fill/5, xct_rt_sslot_aead_into/6, xct_rt_sslot_quic/6, xct_rt_sslot_tls13/6, xct_rt_modexp/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/6, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name_ex/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_idx_scale/2, xct_scaled_idx_nn_p/3, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/5, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/4, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_sh3_ub_facts/3, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn_di/4, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_ser_list/1, xct_call_fn/4, xct_rounds/4, xct_noret_check/3, xct_check_air_opts/6, xct_check_air/5]).
+-export([xct_fix_p/1, xct_mk/7, xct_s/1, xct_kz/1, xct_ko/1, xct_hz/1, xct_fx/1, xct_rs/1, xct_so/1, xct_nn/1, xct_po/1, xct_ln/1, xct_sm/1, xct_lb/1, xct_uub/1, xct_zct/1, xct_uub_of/1, xct_lb_of/1, xct_max_of/1, xct_with_ln/2, xct_ln_join/2, xct_with_nn/1, xct_with_po/2, xct_unk_rs/0, xct_pub/0, xct_top/0, xct_sec/0, xct_const/1, xct_with_s/2, xct_with_rs/3, xct_known_p/1, xct_low3/1, xct_fixnum_p/1, xct_tknown/2, xct_lomask/1, xct_rs_union/2, xct_rs_add_unk/1, xct_mem_rs/1, xct_span_rs/2, xct_rs_join/2, xct_join/2, xct_po_lb/1, xct_po_ub/1, xct_rs_ser/1, xct_ser/1, xct_and/2, xct_or/2, xct_xor/2, xct_scalar_p/1, xct_addsub/3, xct_lb_sub/4, xct_nfx_k_p/2, xct_mul/2, xct_tz/2, xct_shl_k/2, xct_shr_k/3, xct_not/1, xct_data/1, xct_zext/2, xct_ty_width/1, xct_cmp_decide/4, xct_bool_av/3, xct_b1_decide/1, xct_viol/2, xct_rg_get/2, xct_rg_put/6, xct_meta_kind_p/1, xct_meta_end/1, xct_cls/2, xct_objrel/4, xct_orel_w/2, xct_meta_load_p/4, xct_meta_av/2, xct_base_ids/1, xct_rg_read_loop/5, xct_rg_read_meta/2, xct_rg_read_hdr/2, xct_rg_meta_sec_p/3, xct_rg_read_word/4, xct_rg_write_loop/5, xct_hdr_touch_p/1, xct_mark_dhdr/2, xct_rg_join_loop/5, xct_hp_join_all/3, xct_rg_write_all/4, xct_fld_word_p/2, xct_fld_init/3, xct_fld_live_p/2, xct_fld_kill/2, xct_fld_put/4, xct_heap_store/7, xct_fld_load/4, xct_tc_fix_slot_p/2, xct_tc_val_slot_p/1, xct_tc_in_block_p/2, xct_tc_init_av/1, xct_tc_load/3, xct_tc_load_span_loop/5, xct_tc_load_span/4, xct_const_cell_p/1, xct_cell_load_av/2, xct_reach_secret_p/2, xct_kind_tag/1, xct_ptr_av/2, xct_hp_av/0, xct_hp_entry_av/0, xct_hp_init/1, xct_hp_reg_p/1, xct_hp_fresh_p/1, xct_hp_copy/2, xct_fixnum_av/1, xct_rt_abort_p/1, xct_rt_kind/1, xct_arg/2, xct_need_pub/4, xct_need_fixnum/4, xct_base_meta_p/2, xct_base_i64vec_p/2, xct_rt_read/5, xct_rt_unbox/4, xct_rt_box/4, xct_rt_write/6, xct_rt_sbpush_span/6, xct_rt_sbstr/5, xct_rt_strcopy/5, xct_ln_sums/2, xct_sub_lens/3, xct_rt_ntt/5, xct_rt_pqmul/5, xct_rt_ecc/5, xct_rt_keccak/5, xct_rt_hmac/5, xct_rt_sha256_mid/5, xct_rt_blake2b/5, xct_rt_aead/6, xct_exact_nil_p/1, xct_rt_argon2_fill/5, xct_rt_sslot_aead_into/6, xct_rt_sslot_quic/6, xct_rt_sslot_tls13/6, xct_rt_modexp/5, xct_hash_ln/2, xct_rt_apply/5, xct_parse_spec/1, xct_last_colon/2, xct_suffix_kind/1, xct_parse_idx_list/7, xct_struct_open_p/2, xct_parse_struct/2, xct_digits_end/2, xct_digits_val/4, xct_parse_fields/4, xct_name_match_p/2, xct_param_kind/1, xct_facts_has_p/2, xct_facts_kind_p/2, xct_entry_arg/4, xct_entry_av/4, xct_entry_struct/3, xct_entry_fields/7, xct_entry_field/4, xct_entry_args_loop/6, xct_new_ctx/1, xct_declass_p/2, xct_parse_body/2, xct_parse_block/1, xct_parse_func/1, xct_parse_blocks_loop/5, xct_ssa_err/1, xct_ssa_names_err/2, xct_index_funcs/3, xct_resolve_name_ex/3, xct_resolve_name/2, xct_opnd/2, xct_tag0_refine/3, xct_vn/2, xct_vn_local_p/2, xct_def/3, xct_def_dsts/3, xct_loc_alias/4, xct_where/1, xct_all_p/1, xct_opnds/2, xct_cars_push/2, xct_cars/2, xct_last/1, xct_imm/1, xct_type_of/1, xct_loaded/3, xct_mem_shape/2, xct_disp_of/1, xct_disp_av/2, xct_addr_check/5, xct_idx_scale/2, xct_scaled_idx_nn_p/3, xct_eval_load/4, xct_word_ty_p/1, xct_idx_nn_p/3, xct_eval_store/3, xct_reach_taint/2, xct_store_taint/2, xct_eval_shift/4, xct_add_nn/5, xct_off_alias/5, xct_off_nn_p/2, xct_eval_binop/4, xct_eval_cmp/4, xct_eval_unop/5, xct_eval_select/3, xct_eval_alloc/4, xct_eval_alloc_fill/4, xct_eval_float/4, xct_load_op_p/1, xct_store_op_p/1, xct_cmp_op_p/1, xct_float_op_p/1, xct_unop_p/1, xct_binop_p/1, xct_eval_hconst/4, xct_hconst_int/1, xct_eval_inst/2, xct_fix_mul_no_ovf_p/2, xct_eval_multi/4, xct_eval_tcstore/2, xct_eval_mem/3, xct_sym_name/1, xct_eval_call/4, xct_do_call/4, xct_edge/4, xct_param_nn/5, xct_edge_facts/4, xct_bind_params/3, xct_result_tail_p/3, xct_eval_br/2, xct_sh3_ub_facts/3, xct_br_facts/2, xct_eval_switch/2, xct_add_ret/2, xct_eval_term/2, xct_fact_redef_p/2, xct_run_block/2, xct_pass/1, xct_fix_loop/2, xct_frame_keys/0, xct_copy_keys/3, xct_run_fn_di/4, xct_run_fn/3, xct_get_parsed/2, xct_widen/1, xct_call_fn/4, xct_rounds/4, xct_noret_check/3, xct_check_air_pre/9, xct_check_air_opts/6, xct_check_air/5]).
 -export_type([xct_amap/0]).
 
 %% Maps keyed by registers, stack offsets, parameter indices or instruction indices.
@@ -173,7 +173,7 @@ xct_ln_join(A, B) ->
     case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
         true -> nil;
         false ->
-            U = xav_list_fold(fun(Acc, K) -> al_put(Acc, K, true) end, A, maps:keys(B)),
+            U = al_map_fold(fun(Acc, K, _V) -> al_put(Acc, K, true) end, A, B),
             case (al_len(U) > 8) of
                 true -> nil;
                 false -> U
@@ -545,11 +545,6 @@ end ++ case al_null(xct_zct(V)) of
     false -> ("z" ++ al_str(xct_zct(V)))
 end)
     end.
-
-%% True when two abstract values are identical.
-% -spec xct_same_p(any(), any()) -> boolean().
-xct_same_p(A, B) ->
-    (xct_ser(A) =:= xct_ser(B)).
 
 %% Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
 xct_and(A, B) ->
@@ -1278,11 +1273,14 @@ xct_meta_load_p(C, Base, Objrel, W) ->
                                 true ->
                                     case (not al_null(xct_rs(Base))) of
                                         true ->
-                                            xav_list_all_p(
-                                                fun(Id) -> K = al_at(xct_rg_get(C, Id), 3),
-                                                    case al_truthy(xct_meta_kind_p(K)) of true -> (Objrel < xct_meta_end(K)); false -> nil end end,
-                                                maps:keys(xct_rs(Base))
-                                            );
+                                            al_map_fold(fun(Ok, Id, _V) -> case al_truthy(Ok) of
+        true ->
+            begin
+                K = al_at(xct_rg_get(C, Id), 3),
+                case al_truthy(xct_meta_kind_p(K)) of true -> (Objrel < xct_meta_end(K)); false -> nil end
+            end;
+        false -> nil
+    end end, true, xct_rs(Base));
                                         false -> nil
                                     end;
                                 false -> nil
@@ -1307,13 +1305,10 @@ xct_meta_av(V, Objrel) ->
             )
     end.
 
-%% Region ids of a base value; a non-pointer base is unattributed.
+%% Region ids of a base value; a non-pointer base is unattributed (no `map-keys` sort).
 % -spec xct_base_ids(any()) -> xai_str_list().
 xct_base_ids(Base) ->
-    case al_null(xct_rs(Base)) of
-        true -> ["unk"];
-        false -> maps:keys(xct_rs(Base))
-    end.
+    xct_add_base_ids(Base, nil).
 
 %% Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
 %% bump object ("hp@...") also reads the shared "hp" region, which absorbs stores made through the heap pointer.
@@ -1450,7 +1445,8 @@ xct_rg_join_loop(C, Ids, Objrel, S, Fx) ->
                 end
             end,
             C2 = case (Id =:= "unk") of
-                true -> Cu0 = xct_rg_write_all(C1, maps:keys(maps:get("store", C1, nil)), S, Fx),
+                true -> Cu0 = al_map_fold(fun(Acc, Sid, _R) -> Sr = xct_rg_get(Acc, Sid),
+    xct_rg_put(xct_fld_kill(Acc, Sid), Sid, S, S, Fx, al_at(Sr, 3)) end, C1, maps:get("store", C1, nil)),
                 Cu = case al_truthy(maps:get("unkdhdr", Cu0, nil)) of
                     true -> Cu0;
                     false -> al_put(al_put(Cu0, "unkdhdr", true), "sver", al_wrap((al_map_get_or(Cu0, "sver", 0) + 1)))
@@ -1477,14 +1473,10 @@ xct_rg_join_loop(C, Ids, Objrel, S, Fx) ->
 %% Join a store through the heap pointer into every inline bump object region, dropping their field slots.
 % -spec xct_hp_join_all(xai_cfg_map(), any(), any()) -> xai_cfg_map().
 xct_hp_join_all(C, S, Fx) ->
-    xav_list_fold(
-        fun(Acc, Id) -> case al_truthy(xav_str_starts_with_p(Id, "hp@")) of
-                true -> xct_rg_put(xct_fld_kill(Acc, Id), Id, S, S, Fx, "obj");
-                false -> Acc
-            end end,
-        C,
-        maps:keys(maps:get("store", C, nil))
-    ).
+    al_map_fold(fun(Acc, Id, _R) -> case al_truthy(xav_str_starts_with_p(Id, "hp@")) of
+        true -> xct_rg_put(xct_fld_kill(Acc, Id), Id, S, S, Fx, "obj");
+        false -> Acc
+    end end, C, maps:get("store", C, nil)).
 
 %% A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
 % -spec xct_rg_write_all(xai_cfg_map(), xai_str_list(), any(), any()) -> xai_cfg_map().
@@ -1717,11 +1709,14 @@ xct_reach_secret_p(C, V) ->
             true -> true;
             false -> case al_null(xct_rs(V)) of
                 true -> nil;
-                false -> xav_list_any_p(
-                    fun(Id) -> R = xct_rg_get(C, Id),
-                        ((not al_null(al_at(R, 0))) orelse (not al_null(al_at(R, 1)))) end,
-                    maps:keys(xct_rs(V))
-                )
+                false -> al_map_fold(fun(Hit, Id, _V) -> case Hit of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                R = xct_rg_get(C, Id),
+                ((not al_null(al_at(R, 0))) orelse (not al_null(al_at(R, 1))))
+            end
+    end end, nil, xct_rs(V))
             end
         end
     end.
@@ -1774,7 +1769,7 @@ xct_hp_reg_p(V) ->
     ((not al_truthy(xct_s(V))) andalso
         (not al_null(xct_rs(V))) andalso
         maps:is_key("hp", xct_rs(V)) andalso
-        (al_len(maps:keys(xct_rs(V))) =:= 1)).
+        (al_len(xct_rs(V)) =:= 1)).
 
 %% True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
 % -spec xct_hp_fresh_p(any()) -> boolean().
@@ -2333,7 +2328,7 @@ xct_need_fixnum(C, V, Name, Where) ->
 xct_base_meta_p(C, V) ->
     case (not al_null(xct_rs(V))) of
         true ->
-            xav_list_all_p(fun(Id) -> xct_meta_kind_p(al_at(xct_rg_get(C, Id), 3)) end, maps:keys(xct_rs(V)));
+            al_map_fold(fun(Ok, Id, _V) -> case al_truthy(Ok) of true -> xct_meta_kind_p(al_at(xct_rg_get(C, Id), 3)); false -> nil end end, true, xct_rs(V));
         false -> nil
     end.
 
@@ -2342,7 +2337,7 @@ xct_base_meta_p(C, V) ->
 xct_base_i64vec_p(C, V) ->
     case (not al_null(xct_rs(V))) of
         true ->
-            xav_list_all_p(fun(Id) -> (al_at(xct_rg_get(C, Id), 3) =:= "i64vec") end, maps:keys(xct_rs(V)));
+            al_map_fold(fun(Ok, Id, _V) -> case al_truthy(Ok) of true -> (al_at(xct_rg_get(C, Id), 3) =:= "i64vec"); false -> nil end end, true, xct_rs(V));
         false -> nil
     end.
 
@@ -2722,7 +2717,7 @@ xct_rt_strcopy(C, Name, Args, Site, Where) ->
                 Where
             )
     end,
-    Ids = xav_list_fold(fun(Acc_1, V_1) -> (xct_base_ids(V_1) ++ Acc_1) end, nil, Srcs),
+    Ids = xav_list_fold(fun(Acc_1, V_1) -> xct_add_base_ids(V_1, Acc_1) end, nil, Srcs),
     Ln = case al_truthy(CatP) of
         true -> xct_ln_sums(xct_ln(xct_arg(Args, 0)), xct_ln(xct_arg(Args, 1)));
         false -> xct_sub_lens(xct_ln(xct_arg(Args, 0)), xct_arg(Args, 1), xct_arg(Args, 2))
@@ -2754,15 +2749,7 @@ xct_rt_strcopy(C, Name, Args, Site, Where) ->
 xct_ln_sums(A, B) ->
     case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
         true -> nil;
-        false ->
-            xav_list_fold(
-                fun(Acc, X) -> xct_ln_join(
-                        Acc,
-                        xav_list_fold(fun(M, Y) -> al_put(M, al_wrap((X + Y)), true) end, #{}, maps:keys(B))
-                    ) end,
-                #{},
-                maps:keys(A)
-            )
+        false -> al_map_fold(fun(Acc, X, _Vx) -> xct_ln_join(Acc, al_map_fold(fun(M, Y, _Vy) -> al_put(M, al_wrap((X + Y)), true) end, #{}, B)) end, #{}, A)
     end.
 
 %% Length set of (sub s start end) for the length set ln of s and known non-negative fixnum bounds: the runtime clamps
@@ -2777,21 +2764,17 @@ xct_sub_lens(Ln, A1, A2) ->
         false ->
             S = (xct_ko(A1) bsr 3),
             E = (xct_ko(A2) bsr 3),
-            xav_list_fold(
-                fun(M, N) -> D = al_wrap((case (E < N) of
-                    true -> E;
-                    false -> N
-                end - case (S < N) of
-                    true -> S;
-                    false -> N
-                end)),
-                    al_put(M, case (D > 0) of
-                    true -> D;
-                    false -> 0
-                end, true) end,
-                #{},
-                maps:keys(Ln)
-            )
+            al_map_fold(fun(M, N, _V) -> D = al_wrap((case (E < N) of
+    true -> E;
+    false -> N
+end - case (S < N) of
+    true -> S;
+    false -> N
+end)),
+    al_put(M, case (D > 0) of
+    true -> D;
+    false -> 0
+end, true) end, #{}, Ln)
     end.
 
 %% CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
@@ -2846,8 +2829,9 @@ xct_rt_pqmul(C, Name, Args, Site, Where) ->
         Where
     ),
     {values, S, Fx} = xct_rg_read_loop(C2, xct_base_ids(A0), 16, nil, true),
-    {values, So, Ofx} = xct_rg_read_loop(C2, (xct_base_ids(A1) ++ xct_base_ids(A2)), 16, nil, true),
-    Ms = xct_rg_meta_sec_p(C2, (xct_base_ids(A0) ++ (xct_base_ids(A1) ++ xct_base_ids(A2))), nil),
+    OIds = xct_add_base_ids(A1, xct_base_ids(A2)),
+    {values, So, Ofx} = xct_rg_read_loop(C2, OIds, 16, nil, true),
+    Ms = xct_rg_meta_sec_p(C2, xct_add_base_ids(A0, OIds), nil),
     C3 = case al_truthy(Ms) of
         true -> xct_viol(C2, (Where ++ ": secret vector length or metadata passed to " ++ Name));
         false -> C2
@@ -2885,7 +2869,7 @@ xct_rt_ecc(C, Name, Args, Site, Where) ->
         ("range passed to " ++ Name),
         Where
     ),
-    {values, Ms, Mfx} = xct_rg_read_loop(C2, (xct_base_ids(A0) ++ xct_base_ids(A1)), 8, nil, true),
+    {values, Ms, Mfx} = xct_rg_read_loop(C2, xct_add_base_ids(A0, xct_base_ids(A1)), 8, nil, true),
     {values, Ps, Pfx} = xct_rg_read_loop(C2, xct_base_ids(A1), 16, nil, true),
     {values, S, Fx} = xct_rg_read_loop(C2, xct_base_ids(A0), 16, nil, true),
     C3 = case al_truthy(Ms) of
@@ -3094,11 +3078,10 @@ xct_rt_blake2b(C, Name, Args, Site, Where) ->
                 Where
             )
     end,
-    Ids0 = xct_base_ids(A0),
-    Ids2 = xct_base_ids(A2),
+    Ids0 = xct_add_base_ids(A0, xct_base_ids(A2)),
     Ids = case al_truthy(P5) of
-        true -> (Ids0 ++ (Ids2 ++ (xct_base_ids(A3) ++ xct_base_ids(A4))));
-        false -> (Ids0 ++ Ids2)
+        true -> xct_add_base_ids(A3, xct_add_base_ids(A4, Ids0));
+        false -> Ids0
     end,
     Ln = case (al_truthy(xct_known_p(A1)) andalso
         ((xct_ko(A1) band 7) =:= 0) andalso
@@ -3166,12 +3149,12 @@ xct_rt_aead(C, Kind, Name, Args, Site, Where) ->
             )
         end
     end,
-    Ids0 = (xct_base_ids(A0) ++ xct_base_ids(A1)),
+    Ids0 = xct_add_base_ids(A0, xct_base_ids(A1)),
     Ids = case al_truthy(Ecb) of
         true -> Ids0;
         false -> case (al_truthy(Cbc) orelse al_truthy(Ctr)) of
-            true -> (Ids0 ++ xct_base_ids(A2));
-            false -> (Ids0 ++ (xct_base_ids(A2) ++ xct_base_ids(A3)))
+            true -> xct_add_base_ids(A2, Ids0);
+            false -> xct_add_base_ids(A2, xct_add_base_ids(A3, Ids0))
         end
     end,
     Ln = case (al_truthy(Ecb) orelse al_truthy(Cbc)) of
@@ -3179,7 +3162,7 @@ xct_rt_aead(C, Kind, Name, Args, Site, Where) ->
         false -> case al_truthy(Ctr) of
             true -> xct_ln(A2);
             false -> case ((not al_truthy(Opn)) andalso (not al_null(xct_ln(A3)))) of
-                true -> xav_list_fold(fun(M, N) -> al_put(M, al_wrap((N + 16)), true) end, #{}, maps:keys(xct_ln(A3)));
+                true -> al_map_fold(fun(M, N, _V) -> al_put(M, al_wrap((N + 16)), true) end, #{}, xct_ln(A3));
                 false -> nil
             end
         end
@@ -3254,15 +3237,14 @@ xct_rt_argon2_fill(C, Name, Args, Site, Where) ->
         Where
     ),
     Dids = xct_base_ids(A0),
-    Pids = case al_truthy(xct_exact_nil_p(A2)) of
-        true -> nil;
-        false -> xct_base_ids(A2)
+    Ids1 = case al_truthy(xct_exact_nil_p(A2)) of
+        true -> Dids;
+        false -> xct_add_base_ids(A2, Dids)
     end,
-    Rids = case al_truthy(xct_exact_nil_p(A4)) of
-        true -> nil;
-        false -> xct_base_ids(A4)
+    Ids = case al_truthy(xct_exact_nil_p(A4)) of
+        true -> Ids1;
+        false -> xct_add_base_ids(A4, Ids1)
     end,
-    Ids = (Dids ++ (Pids ++ Rids)),
     Fb = xav_str_starts_with_p(Name, "rt_fbip_"),
     {values, S, Fx} = xct_rg_read_loop(C2, Ids, 16, nil, true),
     Ms = xct_rg_meta_sec_p(C2, Ids, nil),
@@ -3324,7 +3306,7 @@ xct_rt_sslot_aead_into(C, Opn, Name, Args, Site, Where) ->
         Where
     ),
     Dids = xct_base_ids(A0),
-    Ids = (Dids ++ (xct_base_ids(A3) ++ (xct_base_ids(A4) ++ xct_base_ids(A5)))),
+    Ids = xct_add_base_ids(A3, xct_add_base_ids(A4, xct_add_base_ids(A5, Dids))),
     Fb = xav_str_starts_with_p(Name, "rt_fbip_"),
     Ms = xct_rg_meta_sec_p(C2, Ids, nil),
     C3 = case al_truthy(Ms) of
@@ -3421,13 +3403,13 @@ xct_rt_sslot_quic(C, Opn, Name, Args, Site, Where) ->
             )
     end,
     Dids = xct_base_ids(A0),
-    Sids = xct_base_ids(
+    Ids = xct_add_base_ids(
         case al_truthy(Opn) of
             true -> A5;
             false -> A6
-        end
+        end,
+        Dids
     ),
-    Ids = (Dids ++ Sids),
     Fb = xav_str_starts_with_p(Name, "rt_fbip_"),
     Ms = xct_rg_meta_sec_p(C2, Ids, nil),
     C3 = case al_truthy(Ms) of
@@ -3523,7 +3505,7 @@ xct_rt_modexp(C, Name, Args, Site, Where) ->
         ("modulus pointer passed to " ++ Name),
         Where
     ),
-    Ids = (xct_base_ids(A0) ++ (xct_base_ids(A1) ++ xct_base_ids(A2))),
+    Ids = xct_add_base_ids(A0, xct_add_base_ids(A1, xct_base_ids(A2))),
     {values, Ms, Mfx} = xct_rg_read_meta(C1, Ids),
     {values, Cs, Cfx} = xct_rg_read_loop(C1, Ids, 16, nil, true),
     {values, xct_rg_put(
@@ -3621,7 +3603,7 @@ xct_parse_spec(Spec) ->
     case (K < 1) of
         true -> {values, nil, nil, nil, nil, ("invalid --ct-check spec (expected <fn>:<i,j,...>): " ++ Spec)};
         false ->
-            R = xct_parse_idx_list(al_sub(Spec, al_wrap((K + 1)), al_len(Spec)), 0, 0, nil, nil, #{}),
+            R = xct_parse_idx_list(al_sub(Spec, al_wrap((K + 1)), al_len(Spec)), 0, 0, nil, nil, #{}, #{}),
             case ((R =:= bad) orelse (not al_truthy(xct_span_ovr_ok_p(al_car(R), al_cdr(R))))) of
                 true -> {values, nil, nil, nil, nil, ("invalid secret parameter index list in --ct-check spec: " ++ Spec)};
                 false -> {values, true, al_sub(Spec, 0, K), al_car(R), al_cdr(R), nil}
@@ -3662,15 +3644,12 @@ xct_suffix_kind(B) ->
         end
     end.
 
-%% Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-%% (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
-% -spec xct_parse_idx_list(string(), integer(), integer(), boolean(), list(), xct_amap()) -> any().
-xct_parse_idx_list(S, I, Acc, Have, Out, Ovr) ->
-    InOut = fun(K) -> xav_list_any_p(fun(J) -> (J =:= K) end, Out) end,
+%% Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed) in O(|s|): returns
+%% (indices . overrides) or 'bad. Rejects any duplicate parameter index (O(1) `seen` map), unknown suffix, or malformed span/struct.
+% -spec xct_parse_idx_list(string(), integer(), integer(), boolean(), list(), xct_amap(), xct_amap()) -> any().
+xct_parse_idx_list(S, I, Acc, Have, Out, Seen, Ovr) ->
     case (I >= al_len(S)) of
-        true -> case (al_truthy(Have) andalso
-            al_truthy(xct_span_entry_p(maps:get(Acc, Ovr, nil))) andalso
-            al_truthy(InOut(Acc))) of
+        true -> case (al_truthy(Have) andalso maps:is_key(Acc, Seen)) of
             true -> bad;
             false -> case al_truthy(Have) of
                 true -> al_cons(lists:reverse(al_cons(Acc, Out)), Ovr);
@@ -3681,9 +3660,8 @@ xct_parse_idx_list(S, I, Acc, Have, Out, Ovr) ->
             end
         end;
         false -> case (al_at(S, I) =:= 44) of
-            true -> case (al_truthy(Have) andalso
-                (not (al_truthy(xct_span_entry_p(maps:get(Acc, Ovr, nil))) andalso al_truthy(InOut(Acc))))) of
-                true -> xct_parse_idx_list(S, al_wrap((I + 1)), 0, nil, al_cons(Acc, Out), Ovr);
+            true -> case (al_truthy(Have) andalso (not maps:is_key(Acc, Seen))) of
+                true -> xct_parse_idx_list(S, al_wrap((I + 1)), 0, nil, al_cons(Acc, Out), al_put(Seen, Acc, true), Ovr);
                 false -> bad
             end;
             false -> case ((al_at(S, I) >= 48) andalso (al_at(S, I) =< 57) andalso (Acc < 100000)) of
@@ -3693,12 +3671,13 @@ xct_parse_idx_list(S, I, Acc, Have, Out, Ovr) ->
                     al_wrap((al_wrap((Acc * 10)) + al_wrap((al_at(S, I) - 48)))),
                     true,
                     Out,
+                    Seen,
                     Ovr
                 );
                 false -> case (al_truthy(Have) andalso
                     (not al_null(xct_suffix_kind(al_at(S, I)))) andalso
                     ((al_wrap((I + 1)) =:= al_len(S)) orelse (al_at(S, al_wrap((I + 1))) =:= 44))) of
-                    true -> case al_truthy(xct_span_entry_p(maps:get(Acc, Ovr, nil))) of
+                    true -> case (maps:is_key(Acc, Ovr) orelse maps:is_key(Acc, Seen)) of
                         true -> bad;
                         false ->
                             xct_parse_idx_list(
@@ -3707,6 +3686,7 @@ xct_parse_idx_list(S, I, Acc, Have, Out, Ovr) ->
                                 Acc,
                                 Have,
                                 Out,
+                                Seen,
                                 al_put(Ovr, Acc, xct_suffix_kind(al_at(S, I)))
                             )
                     end;
@@ -3717,16 +3697,17 @@ xct_parse_idx_list(S, I, Acc, Have, Out, Ovr) ->
                         true -> R = xct_parse_span_cap(S, I, Acc),
                         case ((is_list(R) andalso R =/= []) andalso
                             (not maps:is_key(Acc, Ovr)) andalso
-                            (not al_truthy(InOut(Acc)))) of
-                            true -> xct_parse_idx_list(S, al_cdr(R), Acc, Have, Out, al_put(Ovr, Acc, al_car(R)));
+                            (not maps:is_key(Acc, Seen))) of
+                            true -> xct_parse_idx_list(S, al_cdr(R), Acc, Have, Out, Seen, al_put(Ovr, Acc, al_car(R)));
                             false -> bad
                         end;
                         false -> case (al_truthy(Have) andalso al_truthy(xct_struct_open_p(S, I))) of
                             true -> R_1 = xct_parse_struct(S, I),
                             case ((is_list(R_1) andalso R_1 =/= []) andalso
-                                (not al_truthy(xct_span_entry_p(maps:get(Acc, Ovr, nil)))) andalso
+                                (not maps:is_key(Acc, Ovr)) andalso
+                                (not maps:is_key(Acc, Seen)) andalso
                                 ((al_cdr(R_1) =:= al_len(S)) orelse (al_at(S, al_cdr(R_1)) =:= 44))) of
-                                true -> xct_parse_idx_list(S, al_cdr(R_1), Acc, Have, Out, al_put(Ovr, Acc, al_car(R_1)));
+                                true -> xct_parse_idx_list(S, al_cdr(R_1), Acc, Have, Out, Seen, al_put(Ovr, Acc, al_car(R_1)));
                                 false -> bad
                             end;
                             false -> bad
@@ -4157,15 +4138,15 @@ xct_parse_blocks_loop(Bs, Acc, Bm, Name, Params) ->
 % -spec xct_ssa_err(list()) -> any().
 xct_ssa_err(Blocks) ->
     xct_ssa_names_err(
-        xav_list_fold(
+        lists:reverse(xav_list_fold(
             fun(Acc, B) -> xav_list_fold(
-                    fun(L, Ins) -> (xct_cars(al_nth(0, Ins), nil) ++ L) end,
-                    (al_at(B, 1) ++ Acc),
+                    fun(L, Ins) -> xct_cars_push(al_nth(0, Ins), L) end,
+                    xav_list_fold(fun(L_1, P) -> al_cons(P, L_1) end, Acc, al_at(B, 1)),
                     al_at(B, 2)
                 ) end,
             nil,
             Blocks
-        ),
+        )),
         #{}
     ).
 
@@ -4335,7 +4316,11 @@ xct_vn_local_p(C, X) ->
 % -spec xct_def(xai_cfg_map(), string(), any()) -> xai_cfg_map().
 xct_def(C, Name, Av) ->
     Old = maps:get(Name, maps:get("vals", C, nil), nil),
-    Nv = xct_join(Old, Av),
+    Nv0 = xct_join(Old, Av),
+    Nv = case ((not (Old =:= nil orelse Old =:= [])) andalso (al_map_get_or(C, "pass", 0) >= 6)) of
+        true -> xct_av_widen_po(Old, Nv0);
+        false -> Nv0
+    end,
     case ((not (Old =:= nil orelse Old =:= [])) andalso al_truthy(xct_same_p(Old, Nv))) of
         true -> C;
         false -> al_put(al_put(C, "vals", al_put(maps:get("vals", C, nil), Name, Nv)), "chg", true)
@@ -4376,13 +4361,18 @@ xct_all_p(Avs) ->
 xct_opnds(C, Xs) ->
     lists:reverse(xav_list_fold(fun(Acc, X) -> al_cons(xct_opnd(C, X), Acc) end, nil, Xs)).
 
-%% The cars of a list of pairs, in order.
+%% Push the first element of each pair in `xs` onto `acc` without reversing `acc` (O(|xs|), avoids Theta(I^2) in folds).
+% -spec xct_cars_push(list(), list()) -> list().
+xct_cars_push(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> xct_cars_push(al_cdr(Xs), al_cons(al_car(al_car(Xs)), Acc))
+    end.
+
+%% The cars of a list of pairs, in order (O(|xs|)).
 % -spec xct_cars(list(), list()) -> list().
 xct_cars(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> xct_cars(al_cdr(Xs), al_cons(al_car(al_car(Xs)), Acc))
-    end.
+    lists:reverse(xct_cars_push(Xs, Acc)).
 
 %% Last element of a list (nil when empty).
 xct_last(Xs) ->
@@ -5708,11 +5698,7 @@ xct_do_call(C, Op, Args, Dst) ->
                                 true -> {values, C2_1, R_1};
                                 false -> case al_truthy(xav_list_any_p(fun(V) -> xct_reach_secret_p(C2_1, V) end, Avs)) of
                                     true -> {values, xct_viol(C2_1, (Where ++ ": call to non-CT-summarized function " ++ Name ++ " with secret input")), R_1};
-                                    false -> {values, xav_list_fold(
-    fun(Acc, Id) -> xct_fld_kill(Acc, Id) end,
-    C2_1,
-    maps:keys(maps:get("fld", C2_1, nil))
-), R_1}
+                                    false -> {values, al_map_fold(fun(Acc, Id, _V) -> xct_fld_kill(Acc, Id) end, C2_1, maps:get("fld", C2_1, nil)), R_1}
                                 end
                             end
                         end
@@ -5780,30 +5766,21 @@ xct_param_nn(C, Ps, Args, Avs, Acc) ->
 %% (absent = not yet reached).
 % -spec xct_edge_facts(xai_cfg_map(), string(), list(), xct_amap()) -> xai_cfg_map().
 xct_edge_facts(C, Bname, Extra, Ps) ->
-    Kept = xav_list_fold(
-        fun(Acc, K) -> case al_truthy(xct_fact_redef_p(Ps, K)) of
-                true -> Acc;
-                false -> al_put(Acc, K, true)
-            end end,
-        #{},
-        maps:keys(maps:get("facts", C, nil))
-    ),
+    Kept = al_map_fold(fun(Acc, K, _V) -> case al_truthy(xct_fact_redef_p(Ps, K)) of
+        true -> Acc;
+        false -> al_put(Acc, K, true)
+    end end, #{}, maps:get("facts", C, nil)),
     Out = xav_list_fold(fun(Acc_1, N) -> al_put(Acc_1, N, true) end, Kept, Extra),
     Old = maps:get(Bname, maps:get("bfacts", C, nil), nil),
     Nf = case (Old =:= nil orelse Old =:= []) of
         true -> Out;
         false ->
-            xav_list_fold(
-                fun(Acc_2, K_1) -> case maps:is_key(K_1, Out) of
-                        true -> al_put(Acc_2, K_1, true);
-                        false -> Acc_2
-                    end end,
-                #{},
-                maps:keys(Old)
-            )
+            al_map_fold(fun(Acc_2, K_1, _V_1) -> case maps:is_key(K_1, Out) of
+        true -> al_put(Acc_2, K_1, true);
+        false -> Acc_2
+    end end, #{}, Old)
     end,
-    case ((not (Old =:= nil orelse Old =:= [])) andalso
-        (xav_list_len(maps:keys(Old)) =:= xav_list_len(maps:keys(Nf)))) of
+    case ((not (Old =:= nil orelse Old =:= [])) andalso (al_len(Old) =:= al_len(Nf))) of
         true -> C;
         false -> al_put(al_put(C, "bfacts", al_put(maps:get("bfacts", C, nil), Bname, Nf)), "chg", true)
     end.
@@ -6076,8 +6053,8 @@ xct_add_ret(C, R) ->
             end,
             Chg = ((Old =:= nil orelse Old =:= []) orelse
                 (not al_truthy(xct_same_p(Old, Nv))) orelse
-                (not (xct_di_ser(OldDi) =:= xct_di_ser(Ndi))) orelse
-                (not (xct_di_ser(OldDz) =:= xct_di_ser(Ndz)))),
+                (not al_truthy(xct_set_eq_p(OldDi, Ndi))) orelse
+                (not al_truthy(xct_set_eq_p(OldDz, Ndz)))),
             case (not al_truthy(Chg)) of
                 true -> C;
                 false -> al_put(al_put(al_put(al_put(C, "ret", Nv), "ret-di", Ndi), "ret-diz", Ndz), "chg", true)
@@ -6173,14 +6150,10 @@ xct_run_block(C, B) ->
         al_at(B, 2)
     ),
     Inf = al_map_get_or(maps:get("bfacts", C, nil), al_at(B, 0), #{}),
-    Facts = xav_list_fold(
-        fun(Acc_1, K) -> case al_truthy(xct_fact_redef_p(Defs, K)) of
-                true -> Acc_1;
-                false -> al_put(Acc_1, K, true)
-            end end,
-        #{},
-        maps:keys(Inf)
-    ),
+    Facts = al_map_fold(fun(Acc_1, K, _V) -> case al_truthy(xct_fact_redef_p(Defs, K)) of
+        true -> Acc_1;
+        false -> al_put(Acc_1, K, true)
+    end end, #{}, Inf),
     C1 = al_put(al_put(al_put(al_put(C, "blk", al_at(B, 0)), "bdefs", Defs), "facts", Facts), "cdefs", #{}),
     xct_eval_term(
         xav_list_fold(fun(Acc_2, Ins_1) -> xct_eval_inst(Acc_2, Ins_1) end, C1, al_at(B, 2)),
@@ -6207,7 +6180,7 @@ xct_pass(C) ->
 %% Iterate passes to the monotone fixpoint (bounded; failing to converge is a violation).
 % -spec xct_fix_loop(xai_cfg_map(), integer()) -> xai_cfg_map().
 xct_fix_loop(C, N) ->
-    C1 = xct_pass(C),
+    C1 = xct_pass(al_put(C, "pass", N)),
     case (not al_truthy(maps:get("chg", C1, nil))) of
         true -> C1;
         false -> case (N > 400) of
@@ -6238,7 +6211,8 @@ xct_frame_keys() ->
         "bfacts",
         "facts",
         "bdefs",
-        "cdefs"
+        "cdefs",
+        "pass"
     ].
 
 %% Copy the frame keys from src into dst.
@@ -6305,11 +6279,6 @@ xct_widen(V) ->
         end
     ).
 
-%% Serialize an argument list into a context key suffix.
-% -spec xct_ser_list(list()) -> string().
-xct_ser_list(Avs) ->
-    xav_list_fold(fun(Acc, V) -> (Acc ++ "," ++ xct_ser(V)) end, "", Avs).
-
 %% Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
 % -spec xct_call_fn(xai_cfg_map(), string(), list(), string()) -> any().
 xct_call_fn(C, Name, Avs0, Dst) ->
@@ -6343,9 +6312,15 @@ xct_call_fn(C, Name, Avs0, Dst) ->
                         case ((Old =:= nil orelse Old =:= []) orelse (Sum =:= nil orelse Sum =:= [])) of
                             true -> ((Old =:= nil orelse Old =:= []) andalso (Sum =:= nil orelse Sum =:= []));
                             false ->
-                                ((xct_ser(al_nth(0, Old)) =:= xct_ser(al_nth(0, Sum))) andalso
-                                    (xct_di_ser(al_nth(1, Old)) =:= xct_di_ser(al_nth(1, Sum))) andalso
-                                    (xct_di_ser(al_nth(2, Old)) =:= xct_di_ser(al_nth(2, Sum))))
+                                case al_truthy(xct_same_p(al_nth(0, Old), al_nth(0, Sum))) of
+                                    true ->
+                                        case al_truthy(xct_set_eq_p(al_nth(1, Old), al_nth(1, Sum))) of
+                                            true ->
+                                                xct_set_eq_p(al_nth(2, Old), al_nth(2, Sum));
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end
                         end;
                     false -> nil
                 end,
@@ -6372,24 +6347,67 @@ xct_rounds(C, Name, Avs, N) ->
         end
     end.
 
-%% A struct parameter spec whose field list does not match the struct layout makes the struct's own shape checks
-%% trap on every path, so an entry that never returns under such a spec fails closed instead of passing vacuously.
+%% A parameter kind/struct spec that disagrees with the function's entry guards makes every path trap, so an entry
+%% that never returns under any explicit spec fails closed instead of passing vacuously.
 % -spec xct_noret_check(xai_cfg_map(), string(), any()) -> xai_cfg_map().
 xct_noret_check(C, Who, R) ->
     case (al_truthy(maps:get("sspec", C, nil)) andalso (R =:= nil orelse R =:= [])) of
         true -> al_put(C, "viol", al_cons((Who ++ ": never returns under the struct parameter spec (field list does not match the struct layout?) (fail closed)"), maps:get("viol", C, nil)));
-        false -> C
+        false -> case (al_truthy(maps:get("kspec", C, nil)) andalso (R =:= nil orelse R =:= [])) of
+            true -> al_put(C, "viol", al_cons((Who ++ ": never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)"), maps:get("viol", C, nil)));
+            false -> C
+        end
+    end.
+
+%% Level A entry point using pre-indexed `(fns, names, aidx, rec-fns)` from `xcb-prep-dump` (O(1) name lookup).
+% -spec xct_check_air_pre(xai_cfg_map(), list(), any(), xct_amap(), any(), list(), xct_amap(), list(), boolean()) -> any().
+xct_check_air_pre(Fns, Names, Aidx, RecFns, Want0, Idxs, Ovr, Declass, RtMode) ->
+    ExactP = (is_list(Want0) andalso Want0 =/= []),
+    Want = case (is_list(Want0) andalso Want0 =/= []) of
+        true -> al_cdr(Want0);
+        false -> Want0
+    end,
+    {values, Name, Rerr} = xct_resolve_name_idx(Fns, Names, Aidx, Want, ExactP),
+    case (Name =:= nil orelse Name =:= []) of
+        true -> {values, nil, Rerr, nil, nil};
+        false ->
+            F = maps:get(Name, Fns, nil),
+            Kinds = lists:reverse(xav_list_fold(fun(Acc, P) -> al_cons(xct_param_kind(P), Acc) end, nil, al_nth(2, F))),
+            Arity = xav_list_len(Kinds),
+            Bad = xav_list_any_p(fun(I) -> ((I < 0) orelse (I >= Arity)) end, Idxs),
+            Serr = xct_span_bind_err(Name, Kinds, Idxs, Ovr),
+            Kerr = case (al_truthy(Bad) orelse (not (Serr =:= nil orelse Serr =:= []))) of
+                true -> nil;
+                false -> xct_spec_compat_err(Name, F, Ovr)
+            end,
+            case al_truthy(Bad) of
+                true -> {values, nil, (Name ++ ": secret parameter index out of range (arity " ++ al_str(Arity) ++ ")"), nil, Name};
+                false -> case (not (Serr =:= nil orelse Serr =:= [])) of
+                    true -> {values, nil, Serr, nil, Name};
+                    false -> case (not (Kerr =:= nil orelse Kerr =:= [])) of
+                        true -> {values, nil, Kerr, nil, Name};
+                        false -> {values, C0, Avs} = xct_entry_args_loop(
+                            al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "rt-mode", RtMode), "fns", Fns), "pfs", #{}), "rec-fns", RecFns),
+                            Kinds,
+                            0,
+                            Idxs,
+                            Ovr,
+                            nil
+                        ),
+                        Viols = lists:reverse(maps:get("viol", xct_rounds(C0, Name, Avs, 0), nil)),
+                        {values, (Viols =:= nil orelse Viols =:= []), case (Viols =:= nil orelse Viols =:= []) of
+    true -> "OK";
+    false -> al_car(Viols)
+end, Viols, Name}
+                    end
+                end
+            end
     end.
 
 %% Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
 %% `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
 % -spec xct_check_air_opts(any(), any(), list(), xct_amap(), list(), boolean()) -> any().
 xct_check_air_opts(Lmod, Want0, Idxs, Ovr, Declass, RtMode) ->
-    ExactP = (is_list(Want0) andalso Want0 =/= []),
-    Want = case (is_list(Want0) andalso Want0 =/= []) of
-        true -> al_cdr(Want0);
-        false -> Want0
-    end,
     {values, Ok, Fns, Names, Err} = xct_index_funcs(
         case (is_list(Lmod) andalso Lmod =/= []) of
             true -> al_cdr(Lmod);
@@ -6401,34 +6419,17 @@ xct_check_air_opts(Lmod, Want0, Idxs, Ovr, Declass, RtMode) ->
     case (Ok =:= nil orelse Ok =:= []) of
         true -> {values, nil, Err, nil, nil};
         false ->
-            {values, Name, Rerr} = xct_resolve_name_ex(Names, Want, ExactP),
-            case (Name =:= nil orelse Name =:= []) of
-                true -> {values, nil, Rerr, nil, nil};
-                false ->
-                    F = maps:get(Name, Fns, nil),
-                    Kinds = lists:reverse(xav_list_fold(fun(Acc, P) -> al_cons(xct_param_kind(P), Acc) end, nil, al_nth(2, F))),
-                    Bad = xav_list_any_p(fun(I) -> (I >= xav_list_len(Kinds)) end, Idxs),
-                    Serr = xct_span_bind_err(Name, Kinds, Idxs, Ovr),
-                    case al_truthy(Bad) of
-                        true -> {values, nil, (Name ++ ": secret parameter index out of range (arity " ++ al_str(xav_list_len(Kinds)) ++ ")"), nil, Name};
-                        false -> case (not (Serr =:= nil orelse Serr =:= [])) of
-                            true -> {values, nil, Serr, nil, Name};
-                            false -> {values, C0, Avs} = xct_entry_args_loop(
-                                al_put(al_put(al_put(al_put(xct_new_ctx(Declass), "rt-mode", RtMode), "fns", Fns), "pfs", #{}), "rec-fns", xct_precompute_rec_fns(Fns, RtMode)),
-                                Kinds,
-                                0,
-                                Idxs,
-                                Ovr,
-                                nil
-                            ),
-                            Viols = lists:reverse(maps:get("viol", xct_rounds(C0, Name, Avs, 0), nil)),
-                            {values, (Viols =:= nil orelse Viols =:= []), case (Viols =:= nil orelse Viols =:= []) of
-    true -> "OK";
-    false -> al_car(Viols)
-end, Viols, Name}
-                        end
-                    end
-            end
+            xct_check_air_pre(
+                Fns,
+                Names,
+                xct_build_air_idx(Names),
+                xct_precompute_rec_fns(Fns, RtMode),
+                Want0,
+                Idxs,
+                Ovr,
+                Declass,
+                RtMode
+            )
     end.
 
 %% Level A entry point: check function want0 (`str` or `(exact . str)`) of AIR-L module lmod with secret parameter indices idxs.

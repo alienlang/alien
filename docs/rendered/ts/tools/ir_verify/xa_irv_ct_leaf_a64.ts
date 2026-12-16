@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 22 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 23 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1007,14 +1007,14 @@ export function xclErrsHas(errs: unknown, needle: string): boolean {
   }
 }
 
-/** Run the units: (pair ok-p "<passed>/<total>" or the failing unit). */
-export function xclSelftestLoop(cases: unknown, n: bigint): unknown {
+/** Run the units using precomputed single-source `(emap, smap)`: (pair ok-p "<passed>/<total>" or the failing unit). */
+export function xclSelftestLoop(cases: unknown, n: bigint, emap: unknown, smap: unknown): unknown {
   if ((cases === null)) {
     return cons(true, (al_str(n) + "/" + al_str(n)));
   } else {
     const c = head(cases);
     const code = xclUnhex(nth(1n, c), 0n, null);
-    const pol = ((xavListLen(c) > 4n) ? xclPolicy(nth(0n, c), nth(4n, c)) : [2n, 0n]);
+    const pol = ((xavListLen(c) > 4n) ? xclPolicyWith(nth(0n, c), nth(4n, c), emap, smap) : [2n, 0n]);
     const r = xclAudit(code, 0n, al_len(code), 4194304n, nth(0n, c), "unit", pol);
     const ok = (
       al_truthy(nth(2n, c))
@@ -1022,11 +1022,221 @@ export function xclSelftestLoop(cases: unknown, n: bigint): unknown {
         : ((!(al_truthy(al_at(r, 0n)))) ? xclErrsHas(al_at(r, 1n), nth(3n, c)) : null)
     );
     if (al_truthy(ok)) {
-      return xclSelftestLoop(tail(cases), al_wrap((n + 1n)));
+      return xclSelftestLoop(tail(cases), al_wrap((n + 1n)), emap, smap);
     } else {
       return cons(null, (nth(0n, c) + " " + nth(1n, c)));
     }
   }
+}
+
+/**
+ * Unit regression checks for `xcl-find-ins-at-off` binary search (exact, interior, boundary, and out-of-range offsets)
+ * and single-source map coverage for `xcl-shim-ops` and `xcl-x64-ecc-leaves`.
+ */
+// local
+function xclBsearchAndMapsOkP(emap: unknown, smap: unknown): boolean {
+  const i0 = vecSet(xclIns(4n, 0n, null, null, null, 0n, "a"), 11n, 0n);
+  const i1 = vecSet(xclIns(6n, 0n, null, null, null, 0n, "b"), 11n, 4n);
+  const i2 = vecSet(xclIns(5n, 0n, null, null, null, 0n, "c"), 11n, 10n);
+  const im = mapPut(mapPut(mapPut(new Map(), 0n, i0), 1n, i1), 2n, i2);
+  const om = mapPut(mapPut(mapPut(new Map(), 0n, 0n), 4n, 1n), 10n, 2n);
+  const bsOk = (
+    al_bool((xclFindInsAtOff(im, om, 3n, 0n) === 0n)) &&
+    (
+      al_bool((xclFindInsAtOff(im, om, 3n, 3n) === 0n)) &&
+      (
+        al_bool((xclFindInsAtOff(im, om, 3n, 4n) === 1n)) &&
+        (
+          al_bool((xclFindInsAtOff(im, om, 3n, 7n) === 1n)) &&
+          (
+            al_bool((xclFindInsAtOff(im, om, 3n, 9n) === 1n)) &&
+            (
+              al_bool((xclFindInsAtOff(im, om, 3n, 10n) === 2n)) &&
+              (
+                al_bool((xclFindInsAtOff(im, om, 3n, 14n) === 2n)) &&
+                (
+                  al_bool((xclFindInsAtOff(im, om, 3n, -1n) === -1n)) &&
+                  (
+                    al_bool((xclFindInsAtOff(im, om, 3n, 15n) === -1n)) &&
+                    al_bool((xclFindInsAtOff(new Map(), new Map(), 0n, 0n) === -1n))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+  const eOk = (
+    (al_len(emap) === xavListLen(xclX64EccLeaves()))
+      ? xavListFold(
+        ((ok: boolean, s: string): boolean => {
+          return (al_truthy(ok) ? al_equal(xclPolicyWith("x86-64", s, emap, smap), [3n, 0n]) : null);
+        }),
+        true,
+        xclX64EccLeaves()
+      )
+      : null
+  );
+  const sOk = (
+    (al_len(smap) === xavListLen(xclShimOps()))
+      ? xavListFold(
+        ((ok: boolean, row: any): boolean => {
+          return (al_truthy(ok) ? al_equal(xclShimPolicyWith("x86-64", head(row), smap), [4n, 0n, row]) : null);
+        }),
+        true,
+        xclShimOps()
+      )
+      : null
+  );
+  const iv = cons(16n, 24n);
+  const poOk = (
+    al_equal(xctPoJoin(xctPoJoin(0n, 8n), iv), cons(0n, 24n)) &&
+    (
+      al_equal(xctPoJoin(0n, xctPoJoin(8n, iv)), cons(0n, 24n)) &&
+      (
+        al_equal(xctPoJoin(iv, xctPoJoin(0n, 8n)), cons(0n, 24n)) &&
+        (
+          al_equal(xctPoJoin(xctPoJoin(iv, 8n), 0n), cons(0n, 24n)) &&
+          (
+            al_equal(xctPoJoin(8n, xctPoJoin(iv, 0n)), cons(0n, 24n)) &&
+            (
+              al_equal(xctPoJoin(xctPoJoin(0n, iv), 8n), cons(0n, 24n)) &&
+              (
+                al_equal(xctPoJoin(xctPoJoin(9n, 10n), [12n]), [9n]) &&
+                (
+                  al_equal(xctPoJoin(9n, xctPoJoin(10n, [12n])), [9n]) &&
+                  (
+                    al_equal(xctPoJoin(xctPoJoin(0n, 5000n), 10n), [0n]) &&
+                    (
+                      al_equal(xctPoJoin(0n, xctPoJoin(5000n, 10n)), [0n]) &&
+                      (
+                        al_equal(xctPoWiden(cons(0n, 5n), cons(0n, 6n)), cons(0n, 8n)) &&
+                        (
+                          al_equal(xctPoWiden(cons(0n, 8n), cons(0n, 9n)), cons(0n, 16n)) &&
+                          (
+                            al_equal(xctPoWiden(cons(0n, 4096n), cons(0n, 4097n)), [0n]) &&
+                            al_equal(xctPoWiden(cons(16n, 4096n), cons(15n, 4096n)), cons(8n, 4096n))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+  const rs1 = mapPut(new Map(), "r1", true);
+  const av5 = xctWithPo(xctMk(null, 0n, 0n, null, null, rs1, null), cons(0n, 5n));
+  const av6 = xctWithPo(xctMk(null, 0n, 0n, null, null, rs1, null), 6n);
+  const ca5 = xctDef(mapPut(mapPut(new Map(), "vals", mapPut(new Map(), "p", av5)), "pass", 5n), "p", av6);
+  const ca6 = xctDef(mapPut(mapPut(new Map(), "vals", mapPut(new Map(), "p", av5)), "pass", 6n), "p", av6);
+  const va5 = ((ca5.get("vals") ?? null).get("p") ?? null);
+  const va6 = ((ca6.get("vals") ?? null).get("p") ?? null);
+  const sb5 = [mapPut(new Map(), 7n, av5), [null, null, null], new Map(), new Map()];
+  const sb6 = [mapPut(new Map(), 7n, av6), [null, null, null], new Map(), new Map()];
+  const cb0 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(new Map(), "arch", "x64"), "spreg", 4n), "states", mapPut(new Map(), 1n, sb5)), "leq", mapPut(new Map(), 1n, new Map())), "work", null), "lcnt", mapPut(new Map(), 1n, 5n));
+  const cb5 = xcbPropagate(cb0, 1n, sb6);
+  const cb6 = xcbPropagate(mapPut(cb0, "lcnt", mapPut(new Map(), 1n, 6n)), 1n, sb6);
+  const vb5 = ((al_at(((cb5.get("states") ?? null).get(1n) ?? null), 0n)).get(7n) ?? null);
+  const vb6 = ((al_at(((cb6.get("states") ?? null).get(1n) ?? null), 0n)).get(7n) ?? null);
+  const wdOk = (
+    al_equal(xctPo(va5), cons(0n, 6n)) &&
+    (
+      al_equal(xctRs(va5), rs1) &&
+      (
+        al_equal(xctPo(va6), cons(0n, 8n)) &&
+        (
+          al_equal(xctRs(va6), rs1) &&
+          (
+            al_equal(xctPo(vb5), cons(0n, 6n)) &&
+            (al_equal(xctRs(vb5), rs1) && (al_equal(xctPo(vb6), cons(0n, 8n)) && al_equal(xctRs(vb6), rs1)))
+          )
+        )
+      )
+    )
+  );
+  const egSw = xctEntryGuards(
+    [
+      sym("func"),
+      sym("g_sw_entry"),
+      [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("b"), sym("val")], [sym("a"), sym("val")]],
+        [sym("="), [sym("b0"), sym("i64")], [sym("l.val.bits"), sym("b")]],
+        [sym("="), [sym("t0"), sym("i64")], [sym("l.and"), sym("b0"), [sym("i"), 7n]]],
+        [sym("="), [sym("c0"), sym("b1")], [sym("l.ne"), sym("t0"), [sym("i"), 2n]]],
+        [sym("br"), sym("c0"), [sym("bad")], [sym("ok")]]
+      ],
+      [sym("block"), sym("bad"), null, [sym("trap"), [sym("sym"), sym("type")]]],
+      [
+        sym("block"),
+        sym("ok"),
+        null,
+        [sym("="), [sym("z"), sym("val")], [sym("h.const"), [sym("i"), 0n]]],
+        [sym("ret"), sym("z")]
+      ]
+    ]
+  );
+  const egBare = xctEntryGuards(
+    [
+      sym("func"),
+      sym("g_bare"),
+      [sym("a"), sym("b")],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("block"),
+        sym("entry"),
+        [sym("b"), sym("a")],
+        [sym("="), [sym("b0"), sym("i64")], [sym("l.val.bits"), sym("b")]],
+        [sym("="), [sym("t0"), sym("i64")], [sym("l.and"), sym("b0"), [sym("i"), 7n]]],
+        [sym("="), [sym("c0"), sym("b1")], [sym("l.ne"), sym("t0"), [sym("i"), 2n]]],
+        [sym("br"), sym("c0"), [sym("bad")], [sym("ok")]]
+      ],
+      [sym("block"), sym("bad"), null, [sym("trap"), [sym("sym"), sym("type")]]],
+      [
+        sym("block"),
+        sym("ok"),
+        null,
+        [sym("="), [sym("z"), sym("val")], [sym("h.const"), [sym("i"), 0n]]],
+        [sym("ret"), sym("z")]
+      ]
+    ]
+  );
+  const p0 = mapPut(mapPut(new Map(), "a", "pa"), "b", "pb");
+  const pPar = xctGuardBindJargs(["a", "b"], [sym("b"), sym("a")], p0, p0);
+  const egOk = (
+    al_equal((egSw.get("a") ?? null), cons(2n, -1n)) &&
+    (
+      al_bool((!egSw.has("b"))) &&
+      (
+        al_equal((egBare.get("a") ?? null), cons(2n, -1n)) &&
+        (
+          al_bool((!egBare.has("b"))) &&
+          (al_equal((pPar.get("a") ?? null), "pb") && al_equal((pPar.get("b") ?? null), "pa"))
+        )
+      )
+    )
+  );
+  return (
+    al_truthy(bsOk)
+      ? (
+        al_truthy(eOk)
+          ? (al_truthy(sOk) ? (al_truthy(poOk) ? (al_truthy(wdOk) ? egOk : null) : null) : null)
+          : null
+      )
+      : null
+  );
 }
 
 /** Pure regression checks for `'tc-save` token invalidation (LOW 1) and exact `CATCH_REC` offsets (LOW 2). */
@@ -1071,6 +1281,8 @@ function xclShimR3SelftestOkP(): boolean {
 
 /** Leaf auditor and CT jump-table overflow regression self-test entry used by `alien-ir-verify --self-test`. */
 export function xclSelftest(): unknown {
+  const emap = xclX64EccMap();
+  const smap = xclShimOpsMap();
   const jtblOk = (
     al_equal(xcbDigits("1152921504606846975", 0n, 0n), 1152921504606846975n) &&
     (
@@ -1087,8 +1299,10 @@ export function xclSelftest(): unknown {
     return cons(null, "xcb 61-bit checked stack-coordinate regression");
   } else if ((!al_truthy(xclShimR3SelftestOkP()))) {
     return cons(null, "xcl shim R3 tc-save token / CATCH_REC offset regression");
+  } else if ((!(al_truthy(xclBsearchAndMapsOkP(emap, smap))))) {
+    return cons(null, "xcl bsearch / single-source map coverage regression");
   } else {
-    return xclSelftestLoop(xclUnitCases(), 0n);
+    return xclSelftestLoop(xclUnitCases(), 0n, emap, smap);
   }
 }
 

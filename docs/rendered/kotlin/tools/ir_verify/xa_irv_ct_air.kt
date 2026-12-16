@@ -189,7 +189,7 @@ fun xctLnJoin(a: Any?, b: Any?): Any? {
     if (a == null || b == null) {
         return null
     } else {
-        val u = xavListFold({ acc, k -> (acc + (k to true)) }, a, mapKeys(b))
+        val u = run { val mf_fn = { acc, k, _v -> (acc + (k to true)) }; val mf_init = a; val mf_map = b; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
         if (u.size > 8L) {
             return null
         } else {
@@ -457,7 +457,7 @@ fun xctJoin(a: Any?, b: Any?): Any? {
         b == null -> {
             return a
         }
-        xctSameP(a, b) -> {
+        (xctSameP(a, b)) != null -> {
             return a
         }
         else -> {
@@ -538,11 +538,6 @@ fun xctSer(v: Any?): String {
     } else {
         return (if (xctS(v) != null) "S" else "P") + xctKz(v).toString() + "/" + xctKo(v).toString() + (if (xctHz(v) != null) "h" else "") + (if (xctFx(v) != null) "f" else "") + xctRsSer(xctRs(v)) + (if (xctSo(v) == null) "" else "@" + xctSo(v).toString()) + (if (xctNn(v) != null) "n" else "") + (if (xctPo(v) == null) "" else "p" + xctPo(v).toString()) + (if (xctLn(v) == null) "" else "l" + mapKeys(xctLn(v)).toString()) + (if (xctSm(v) != null) "q" else "") + (if (xctLb(v) == null) "" else "b" + xctLb(v).toString()) + (if (xctUub(v) == null) "" else "u" + xctUub(v).toString()) + (if (xctZct(v) == null) "" else "z" + xctZct(v).toString())
     }
-}
-
-// True when two abstract values are identical.
-fun xctSameP(a: Any?, b: Any?): Boolean {
-    return xctSer(a) == xctSer(b)
 }
 
 // Bitwise and: drops pointer provenance by adding "unk" whenever either operand carries a region set or stack offset.
@@ -1198,13 +1193,13 @@ fun xctMetaLoadP(c: XaiCfgMap, base: Any?, objrel: Any?, w: Long): Boolean {
         objrel >= 0L &&
         (objrel and 7L) == 0L &&
         xctRs(base) != null &&
-        (xavListAllP(
-            { id: String ->
-                val k = (xctRgGet(c, id))[3]
-                (xctMetaKindP(k) && objrel < xctMetaEnd(k))
-            },
-            mapKeys(xctRs(base))
-        )) != null)
+        (run { val mf_fn = { ok: Boolean, id: String, _v ->
+            (ok &&
+                (run {
+                    val k = (xctRgGet(c, id))[3]
+                    (xctMetaKindP(k) && objrel < xctMetaEnd(k))
+                }) != null)
+        }; val mf_init = true; val mf_map = xctRs(base); mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }) != null)
 }
 
 // Tag an untainted aligned metadata word load as non-negative, and as a fixnum length/capacity word when objrel >= 8.
@@ -1216,13 +1211,9 @@ fun xctMetaAv(v: Any?, objrel: Any?): Any? {
     }
 }
 
-// Region ids of a base value; a non-pointer base is unattributed.
+// Region ids of a base value; a non-pointer base is unattributed (no `map-keys` sort).
 fun xctBaseIds(base: Any?): XaiStrList {
-    if (xctRs(base) == null) {
-        return listOf("unk")
-    } else {
-        return mapKeys(xctRs(base))
-    }
+    return xctAddBaseIds(base, null)
 }
 
 // Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
@@ -1357,7 +1348,10 @@ fun xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: Any?, s: Any?, fx: Any?
         val c2 = run {
             when {
                 id == "unk" -> {
-                    val cu0 = xctRgWriteAll(c1, mapKeys(c1["store"]), s, fx)
+                    val cu0 = run { val mf_fn = { acc: XaiCfgMap, sid: String, _r ->
+                        val sr = xctRgGet(acc, sid)
+                        xctRgPut(xctFldKill(acc, sid), sid, s, s, fx, sr[3])
+                    }; val mf_init = c1; val mf_map = c1["store"]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
                     val cu = if (cu0["unkdhdr"] != null) cu0 else ((cu0 + ("unkdhdr" to true)) + ("sver" to cu0.getOrDefault("sver", 0L) + 1L))
                     if (s != null && !(cu["unkst"] != null)) {
                         ((cu + ("unkst" to true)) + ("sver" to cu.getOrDefault("sver", 0L) + 1L))
@@ -1383,17 +1377,13 @@ fun xctRgJoinLoop(c: XaiCfgMap, ids: XaiStrList, objrel: Any?, s: Any?, fx: Any?
 
 // Join a store through the heap pointer into every inline bump object region, dropping their field slots.
 fun xctHpJoinAll(c: XaiCfgMap, s: Any?, fx: Any?): XaiCfgMap {
-    return xavListFold(
-        { acc: XaiCfgMap, id: String ->
-            if ((xavStrStartsWithP(id, "hp@")) != null) {
-                xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj")
-            } else {
-                acc
-            }
-        },
-        c,
-        mapKeys(c["store"])
-    )
+    return run { val mf_fn = { acc: XaiCfgMap, id: String, _r ->
+        if ((xavStrStartsWithP(id, "hp@")) != null) {
+            xctRgPut(xctFldKill(acc, id), id, s, s, fx, "obj")
+        } else {
+            acc
+        }
+    }; val mf_init = c; val mf_map = c["store"]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
 }
 
 // A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
@@ -1449,7 +1439,7 @@ fun xctFldPut(c: XaiCfgMap, id: String, off: Long, v: Any?): XaiCfgMap {
             val m = c["fld"][id]
             val old = m[off]
             val nv = xctJoin(old, v)
-            if (old != null && xctSameP(old, nv)) {
+            if (old != null && (xctSameP(old, nv)) != null) {
                 return c
             } else {
                 return ((c + ("fld" to (c["fld"] + (id to (m + (off to nv)))))) + ("sver" to c.getOrDefault("sver", 0L) + 1L))
@@ -1618,13 +1608,13 @@ fun xctReachSecretP(c: XaiCfgMap, v: Any?): Boolean {
             return null
         }
         else -> {
-            return xavListAnyP(
-                { id: String ->
-                    val r = xctRgGet(c, id)
-                    (r[0] != null || r[1] != null)
-                },
-                mapKeys(xctRs(v))
-            )
+            return run { val mf_fn = { hit: Boolean, id: String, _v ->
+                (hit ||
+                    run {
+                        val r = xctRgGet(c, id)
+                        (r[0] != null || r[1] != null)
+                    })
+            }; val mf_init = null; val mf_map = xctRs(v); mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
         }
     }
 }
@@ -1676,10 +1666,7 @@ fun xctHpInit(c: XaiCfgMap): XaiCfgMap {
 
 // True when v is exactly the public pinned heap pointer (region set {"hp"}).
 fun xctHpRegP(v: Any?): Boolean {
-    return (!(xctS(v) != null) &&
-        xctRs(v) != null &&
-        xctRs(v).containsKey("hp") &&
-        mapKeys(xctRs(v)).size == 1L)
+    return (!(xctS(v) != null) && xctRs(v) != null && xctRs(v).containsKey("hp") && xctRs(v).size == 1L)
 }
 
 // True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
@@ -2047,13 +2034,13 @@ fun xctNeedFixnum(c: XaiCfgMap, v: Any?, name: String, where: String): XaiCfgMap
 // True when every region v may point into has a proven O(1) raw-buffer layout (str, i64vec or sbuf).
 fun xctBaseMetaP(c: XaiCfgMap, v: Any?): Boolean {
     return (xctRs(v) != null &&
-        (xavListAllP({ id: String -> xctMetaKindP((xctRgGet(c, id))[3]) }, mapKeys(xctRs(v)))) != null)
+        (run { val mf_fn = { ok: Boolean, id: String, _v -> (ok && xctMetaKindP((xctRgGet(c, id))[3])) }; val mf_init = true; val mf_map = xctRs(v); mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }) != null)
 }
 
 // True when every region v may point into is proven to be an i64-vec.
 fun xctBaseI64vecP(c: XaiCfgMap, v: Any?): Boolean {
     return (xctRs(v) != null &&
-        (xavListAllP({ id: String -> (xctRgGet(c, id))[3] == "i64vec" }, mapKeys(xctRs(v)))) != null)
+        (run { val mf_fn = { ok: Boolean, id: String, _v -> (ok && (xctRgGet(c, id))[3] == "i64vec") }; val mf_init = true; val mf_map = xctRs(v); mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }) != null)
 }
 
 // Apply the CT summary of a reading helper class (len, at, bytes) to args. The O(1) len/at summaries apply only
@@ -2404,7 +2391,7 @@ fun xctRtStrcopy(c: XaiCfgMap, name: String, args: List<Any?>, site: String, whe
             )
         }
     }
-    val ids = xavListFold({ acc: List<Any?>, v -> append(xctBaseIds(v), acc) }, null, srcs)
+    val ids = xavListFold({ acc: List<Any?>, v -> xctAddBaseIds(v, acc) }, null, srcs)
     val ln = if (catP != null) xctLnSums(xctLn(xctArg(args, 0L)), xctLn(xctArg(args, 1L))) else xctSubLens(xctLn(xctArg(args, 0L)), xctArg(args, 1L), xctArg(args, 2L))
     val (cs, cfx) = xctRgReadLoop(c2, ids, 16L, null, true)
     val ms = xctRgMetaSecP(c2, ids, null)
@@ -2432,13 +2419,12 @@ fun xctLnSums(a: Any?, b: Any?): Any? {
     if (a == null || b == null) {
         return null
     } else {
-        return xavListFold(
-            { acc, x ->
-                xctLnJoin(acc, xavListFold({ m, y -> (m + (x + y to true)) }, emptyMap(), mapKeys(b)))
-            },
-            emptyMap(),
-            mapKeys(a)
-        )
+        return run { val mf_fn = { acc, x: Long, _vx ->
+            xctLnJoin(
+                acc,
+                run { val mf_fn = { m, y: Long, _vy -> (m + (x + y to true)) }; val mf_init = emptyMap(); val mf_map = b; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
+            )
+        }; val mf_init = emptyMap(); val mf_map = a; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
     }
 }
 
@@ -2454,14 +2440,10 @@ fun xctSubLens(ln: Any?, a1: Any?, a2: Any?): Any? {
     } else {
         val s = xctKo(a1) shr 3L
         val e = xctKo(a2) shr 3L
-        return xavListFold(
-            { m, n: Long ->
-                val d = (if (e < n) e else n) - (if (s < n) s else n)
-                (m + (if (d > 0L) d else 0L to true))
-            },
-            emptyMap(),
-            mapKeys(ln)
-        )
+        return run { val mf_fn = { m, n: Long, _v ->
+            val d = (if (e < n) e else n) - (if (s < n) s else n)
+            (m + (if (d > 0L) d else 0L to true))
+        }; val mf_init = emptyMap(); val mf_map = ln; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
     }
 }
 
@@ -2514,8 +2496,9 @@ fun xctRtPqmul(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where
         where
     )
     val (s, fx) = xctRgReadLoop(c2, xctBaseIds(a0), 16L, null, true)
-    val (so, ofx) = xctRgReadLoop(c2, append(xctBaseIds(a1), xctBaseIds(a2)), 16L, null, true)
-    val ms = xctRgMetaSecP(c2, append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2))), null)
+    val oIds = xctAddBaseIds(a1, xctBaseIds(a2))
+    val (so, ofx) = xctRgReadLoop(c2, oIds, 16L, null, true)
+    val ms = xctRgMetaSecP(c2, xctAddBaseIds(a0, oIds), null)
     val c3 = if (ms != null) xctViol(c2, where + ": secret vector length or metadata passed to " + name) else c2
     val taint = (s != null || so != null)
     if (name == "rt_fbip_i64_vec_pqmul") {
@@ -2547,7 +2530,7 @@ fun xctRtEcc(c: XaiCfgMap, name: String, args: List<Any?>, site: String, where: 
         "range passed to " + name,
         where
     )
-    val (ms, mfx) = xctRgReadLoop(c2, append(xctBaseIds(a0), xctBaseIds(a1)), 8L, null, true)
+    val (ms, mfx) = xctRgReadLoop(c2, xctAddBaseIds(a0, xctBaseIds(a1)), 8L, null, true)
     val (ps, pfx) = xctRgReadLoop(c2, xctBaseIds(a1), 16L, null, true)
     val (s, fx) = xctRgReadLoop(c2, xctBaseIds(a0), 16L, null, true)
     val c3 = if (ms != null) xctViol(c2, where + ": secret vector or program length passed to " + name) else c2
@@ -2725,9 +2708,8 @@ fun xctRtBlake2b(c: XaiCfgMap, name: String, args: List<Any?>, site: String, whe
             )
         }
     }
-    val ids0 = xctBaseIds(a0)
-    val ids2 = xctBaseIds(a2)
-    val ids = if (p5 != null) append(ids0, append(ids2, append(xctBaseIds(a3), xctBaseIds(a4)))) else append(ids0, ids2)
+    val ids0 = xctAddBaseIds(a0, xctBaseIds(a2))
+    val ids = if (p5 != null) xctAddBaseIds(a3, xctAddBaseIds(a4, ids0)) else ids0
     val ln = run {
         if (xctKnownP(a1) &&
             (xctKo(a1) and 7L) == 0L &&
@@ -2788,17 +2770,17 @@ fun xctRtAead(c: XaiCfgMap, kind: String, name: String, args: List<Any?>, site: 
             }
         }
     }
-    val ids0 = append(xctBaseIds(a0), xctBaseIds(a1))
+    val ids0 = xctAddBaseIds(a0, xctBaseIds(a1))
     val ids = run {
         when {
             ecb != null -> {
                 ids0
             }
             (cbc != null || ctr != null) -> {
-                append(ids0, xctBaseIds(a2))
+                xctAddBaseIds(a2, ids0)
             }
             else -> {
-                append(ids0, append(xctBaseIds(a2), xctBaseIds(a3)))
+                xctAddBaseIds(a2, xctAddBaseIds(a3, ids0))
             }
         }
     }
@@ -2811,7 +2793,7 @@ fun xctRtAead(c: XaiCfgMap, kind: String, name: String, args: List<Any?>, site: 
                 xctLn(a2)
             }
             (!(opn != null) && xctLn(a3) != null) -> {
-                xavListFold({ m, n: Long -> (m + (n + 16L to true)) }, emptyMap(), mapKeys(xctLn(a3)))
+                run { val mf_fn = { m, n: Long, _v -> (m + (n + 16L to true)) }; val mf_init = emptyMap(); val mf_map = xctLn(a3); mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
             }
             else -> {
                 null
@@ -2875,9 +2857,8 @@ fun xctRtArgon2Fill(c: XaiCfgMap, name: String, args: List<Any?>, site: String, 
         where
     )
     val dids = xctBaseIds(a0)
-    val pids = if (xctExactNilP(a2)) null else xctBaseIds(a2)
-    val rids = if (xctExactNilP(a4)) null else xctBaseIds(a4)
-    val ids = append(dids, append(pids, rids))
+    val ids1 = if (xctExactNilP(a2)) dids else xctAddBaseIds(a2, dids)
+    val ids = if (xctExactNilP(a4)) ids1 else xctAddBaseIds(a4, ids1)
     val fb = xavStrStartsWithP(name, "rt_fbip_")
     val (s, fx) = xctRgReadLoop(c2, ids, 16L, null, true)
     val ms = xctRgMetaSecP(c2, ids, null)
@@ -2927,7 +2908,7 @@ fun xctRtSslotAeadInto(c: XaiCfgMap, opn: Boolean, name: String, args: List<Any?
         where
     )
     val dids = xctBaseIds(a0)
-    val ids = append(dids, append(xctBaseIds(a3), append(xctBaseIds(a4), xctBaseIds(a5))))
+    val ids = xctAddBaseIds(a3, xctAddBaseIds(a4, xctAddBaseIds(a5, dids)))
     val fb = xavStrStartsWithP(name, "rt_fbip_")
     val ms = xctRgMetaSecP(c2, ids, null)
     val c3 = if (ms != null) xctViol(c2, where + ": secret length or metadata passed to " + name) else c2
@@ -3016,8 +2997,7 @@ fun xctRtSslotQuic(c: XaiCfgMap, opn: Boolean, name: String, args: List<Any?>, s
         }
     }
     val dids = xctBaseIds(a0)
-    val sids = xctBaseIds(if (opn) a5 else a6)
-    val ids = append(dids, sids)
+    val ids = xctAddBaseIds(if (opn) a5 else a6, dids)
     val fb = xavStrStartsWithP(name, "rt_fbip_")
     val ms = xctRgMetaSecP(c2, ids, null)
     val c3 = if (ms != null) xctViol(c2, where + ": secret length or metadata passed to " + name) else c2
@@ -3096,7 +3076,7 @@ fun xctRtModexp(c: XaiCfgMap, name: String, args: List<Any?>, site: String, wher
         "modulus pointer passed to " + name,
         where
     )
-    val ids = append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2)))
+    val ids = xctAddBaseIds(a0, xctAddBaseIds(a1, xctBaseIds(a2)))
     val (ms, mfx) = xctRgReadMeta(c1, ids)
     val (cs, cfx) = xctRgReadLoop(c1, ids, 16L, null, true)
     return Pair(xctRgPut(
@@ -3193,7 +3173,7 @@ fun xctParseSpec(spec: String): Any? {
     if (k < 1L) {
         return listOf(null, null, null, null, "invalid --ct-check spec (expected <fn>:<i,j,...>): " + spec)
     } else {
-        val r = xctParseIdxList(sub(spec, k + 1L, spec.length), 0L, 0L, null, null, emptyMap())
+        val r = xctParseIdxList(sub(spec, k + 1L, spec.length), 0L, 0L, null, null, emptyMap(), emptyMap())
         if (r == "bad" || !((xctSpanOvrOkP(r.first, r.second)) != null)) {
             return listOf(
                 null,
@@ -3250,14 +3230,13 @@ fun xctSuffixKind(b: Long): Any? {
     }
 }
 
-// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed); returns
-// (indices . overrides) or 'bad. Rejects any repeated declaration involving an explicit borrowed span.
-fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?>, ovr: XctAmap): Any? {
-    val inOut = { k: Long -> xavListAnyP({ j: Long -> j == k }, out) }
+// Parse a comma-separated list of decimal indices with optional kind suffixes (empty allowed) in O(|s|): returns
+// (indices . overrides) or 'bad. Rejects any duplicate parameter index (O(1) `seen` map), unknown suffix, or malformed span/struct.
+fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?>, seen: XctAmap, ovr: XctAmap): Any? {
     when {
         i >= s.length -> {
             when {
-                (have && xctSpanEntryP(ovr[acc]) != null && inOut(acc) != null) -> {
+                (have && seen.containsKey(acc)) -> {
                     return "bad"
                 }
                 have -> {
@@ -3272,22 +3251,22 @@ fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?
             }
         }
         s[i.toInt()] == 44L -> {
-            if (have && !(xctSpanEntryP(ovr[acc]) != null && inOut(acc) != null)) {
-                return xctParseIdxList(s, i + 1L, 0L, null, Pair(acc, out), ovr)
+            if (have && !seen.containsKey(acc)) {
+                return xctParseIdxList(s, i + 1L, 0L, null, Pair(acc, out), (seen + (acc to true)), ovr)
             } else {
                 return "bad"
             }
         }
         (s[i.toInt()] >= 48L && s[i.toInt()] <= 57L && acc < 100000L) -> {
-            return xctParseIdxList(s, i + 1L, (acc * 10L) + (s[i.toInt()] - 48L), true, out, ovr)
+            return xctParseIdxList(s, i + 1L, (acc * 10L) + (s[i.toInt()] - 48L), true, out, seen, ovr)
         }
         (have &&
             xctSuffixKind(s[i.toInt()]) != null &&
             ((i + 1L) == s.length || s[(i + 1L).toInt()] == 44L)) -> {
-            if (xctSpanEntryP(ovr[acc]) != null) {
+            if (ovr.containsKey(acc) || seen.containsKey(acc)) {
                 return "bad"
             } else {
-                return xctParseIdxList(s, i + 1L, acc, have, out, (ovr + (acc to xctSuffixKind(s[i.toInt()]))))
+                return xctParseIdxList(s, i + 1L, acc, have, out, seen, (ovr + (acc to xctSuffixKind(s[i.toInt()]))))
             }
         }
         (have &&
@@ -3295,8 +3274,8 @@ fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?
             (i + 1L) < s.length &&
             (s[(i + 1L).toInt()] == 61L || s[(i + 1L).toInt()] == 64L)) -> {
             val r = xctParseSpanCap(s, i, acc)
-            if (pairp(r) && !ovr.containsKey(acc) && !(inOut(acc) != null)) {
-                return xctParseIdxList(s, r.second, acc, have, out, (ovr + (acc to r.first)))
+            if (pairp(r) && !ovr.containsKey(acc) && !seen.containsKey(acc)) {
+                return xctParseIdxList(s, r.second, acc, have, out, seen, (ovr + (acc to r.first)))
             } else {
                 return "bad"
             }
@@ -3304,9 +3283,10 @@ fun xctParseIdxList(s: String, i: Long, acc: Long, have: Boolean, out: List<Any?
         (have && xctStructOpenP(s, i)) -> {
             val r = xctParseStruct(s, i)
             if (pairp(r) &&
-                !(xctSpanEntryP(ovr[acc]) != null) &&
+                !ovr.containsKey(acc) &&
+                !seen.containsKey(acc) &&
                 (r.second == s.length || s[r.second.toInt()] == 44L)) {
-                return xctParseIdxList(s, r.second, acc, have, out, (ovr + (acc to r.first)))
+                return xctParseIdxList(s, r.second, acc, have, out, seen, (ovr + (acc to r.first)))
             } else {
                 return "bad"
             }
@@ -3707,16 +3687,18 @@ fun xctParseBlocksLoop(bs: List<Any?>, acc: List<Any?>, bm: XaiCfgMap, name: Str
 // Returns the first error string, or nil.
 fun xctSsaErr(blocks: List<Any?>): Any? {
     return xctSsaNamesErr(
-        xavListFold(
-            { acc: List<Any?>, b ->
-                xavListFold(
-                    { l: List<Any?>, ins -> append(xctCars(nth(0L, ins), null), l) },
-                    append(b[1], acc),
-                    b[2]
-                )
-            },
-            null,
-            blocks
+        reverse(
+            xavListFold(
+                { acc: List<Any?>, b ->
+                    xavListFold(
+                        { l: List<Any?>, ins -> xctCarsPush(nth(0L, ins), l) },
+                        xavListFold({ l: List<Any?>, p -> Pair(p, l) }, acc, b[1]),
+                        b[2]
+                    )
+                },
+                null,
+                blocks
+            )
         ),
         emptyMap()
     )
@@ -3904,8 +3886,9 @@ fun xctVnLocalP(c: XaiCfgMap, x: Any?): Boolean {
 // Join av into SSA value name, flagging a change.
 fun xctDef(c: XaiCfgMap, name: String, av: Any?): XaiCfgMap {
     val old = c["vals"][name]
-    val nv = xctJoin(old, av)
-    if (old != null && xctSameP(old, nv)) {
+    val nv0 = xctJoin(old, av)
+    val nv = if (old != null && c.getOrDefault("pass", 0L) >= 6L) xctAvWidenPo(old, nv0) else nv0
+    if (old != null && (xctSameP(old, nv)) != null) {
         return c
     } else {
         return ((c + ("vals" to (c["vals"] + (name to nv)))) + ("chg" to true))
@@ -3952,13 +3935,18 @@ fun xctOpnds(c: XaiCfgMap, xs: List<Any?>): List<Any?> {
     return reverse(xavListFold({ acc: List<Any?>, x -> Pair(xctOpnd(c, x), acc) }, null, xs))
 }
 
-// The cars of a list of pairs, in order.
-fun xctCars(xs: List<Any?>, acc: List<Any?>): List<Any?> {
+// Push the first element of each pair in `xs` onto `acc` without reversing `acc` (O(|xs|), avoids Theta(I^2) in folds).
+fun xctCarsPush(xs: List<Any?>, acc: List<Any?>): List<Any?> {
     if (xs == null) {
-        return reverse(acc)
+        return acc
     } else {
-        return xctCars(xs.second, Pair(xs.first.first, acc))
+        return xctCarsPush(xs.second, Pair(xs.first.first, acc))
     }
+}
+
+// The cars of a list of pairs, in order (O(|xs|)).
+fun xctCars(xs: List<Any?>, acc: List<Any?>): List<Any?> {
+    return reverse(xctCarsPush(xs, acc))
 }
 
 // Last element of a list (nil when empty).
@@ -5052,7 +5040,7 @@ fun xctDoCall(c: XaiCfgMap, op: String, args: List<Any?>, dst: String): Any? {
                     return Pair(xctViol(c2, where + ": call to non-CT-summarized function " + name + " with secret input"), r)
                 }
                 else -> {
-                    return Pair(xavListFold({ acc: XaiCfgMap, id: String -> xctFldKill(acc, id) }, c2, mapKeys(c2["fld"])), r)
+                    return Pair(run { val mf_fn = { acc: XaiCfgMap, id: String, _v -> xctFldKill(acc, id) }; val mf_init = c2; val mf_map = c2["fld"]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }, r)
                 }
             }
         }
@@ -5121,37 +5109,29 @@ fun xctParamNn(c: XaiCfgMap, ps: List<Any?>, args: List<Any?>, avs: List<Any?>, 
 // the edge's extra facts into target bname: the target's entry facts are the intersection over all incoming edges
 // (absent = not yet reached).
 fun xctEdgeFacts(c: XaiCfgMap, bname: String, extra: List<Any?>, ps: XctAmap): XaiCfgMap {
-    val kept = xavListFold(
-        { acc: XctAmap, k: String ->
-            if (xctFactRedefP(ps, k)) {
-                acc
-            } else {
-                (acc + (k to true))
-            }
-        },
-        emptyMap(),
-        mapKeys(c["facts"])
-    )
+    val kept = run { val mf_fn = { acc: XctAmap, k: String, _v ->
+        if (xctFactRedefP(ps, k)) {
+            acc
+        } else {
+            (acc + (k to true))
+        }
+    }; val mf_init = emptyMap(); val mf_map = c["facts"]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
     val out = xavListFold({ acc: XctAmap, n -> (acc + (n to true)) }, kept, extra)
     val old = c["bfacts"][bname]
     val nf = run {
         if (old == null) {
             out
         } else {
-            xavListFold(
-                { acc: XctAmap, k ->
-                    if (out.containsKey(k)) {
-                        (acc + (k to true))
-                    } else {
-                        acc
-                    }
-                },
-                emptyMap(),
-                mapKeys(old)
-            )
+            run { val mf_fn = { acc: XctAmap, k, _v ->
+                if (out.containsKey(k)) {
+                    (acc + (k to true))
+                } else {
+                    acc
+                }
+            }; val mf_init = emptyMap(); val mf_map = old; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
         }
     }
-    if (old != null && xavListLen(mapKeys(old)) == xavListLen(mapKeys(nf))) {
+    if (old != null && old.size == nf.size) {
         return c
     } else {
         return ((c + ("bfacts" to (c["bfacts"] + (bname to nf)))) + ("chg" to true))
@@ -5372,9 +5352,9 @@ fun xctAddRet(c: XaiCfgMap, r: Any?): XaiCfgMap {
         val oldDz = c["ret-diz"]
         val ndz = if (mayZ != null) xctDiInter(oldDz, xctRetDizFacts(c, di)) else oldDz
         val chg = (old == null ||
-            !(xctSameP(old, nv)) ||
-            !(xctDiSer(oldDi) == xctDiSer(ndi)) ||
-            !(xctDiSer(oldDz) == xctDiSer(ndz)))
+            !((xctSameP(old, nv)) != null) ||
+            !((xctSetEqP(oldDi, ndi)) != null) ||
+            !((xctSetEqP(oldDz, ndz)) != null))
         if (!(chg != null)) {
             return c
         } else {
@@ -5471,17 +5451,13 @@ fun xctRunBlock(c: XaiCfgMap, b: Any?): XaiCfgMap {
         b[2]
     )
     val inf = c["bfacts"].getOrDefault(b[0], emptyMap())
-    val facts = xavListFold(
-        { acc: XctAmap, k: String ->
-            if (xctFactRedefP(defs, k)) {
-                acc
-            } else {
-                (acc + (k to true))
-            }
-        },
-        emptyMap(),
-        mapKeys(inf)
-    )
+    val facts = run { val mf_fn = { acc: XctAmap, k: String, _v ->
+        if (xctFactRedefP(defs, k)) {
+            acc
+        } else {
+            (acc + (k to true))
+        }
+    }; val mf_init = emptyMap(); val mf_map = inf; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
     val c1 = ((((c + ("blk" to b[0])) + ("bdefs" to defs)) + ("facts" to facts)) + ("cdefs" to emptyMap()))
     return xctEvalTerm(xavListFold({ acc: XaiCfgMap, ins -> xctEvalInst(acc, ins) }, c1, b[2]), b[3])
 }
@@ -5509,7 +5485,7 @@ fun xctPass(c: XaiCfgMap): XaiCfgMap {
 
 // Iterate passes to the monotone fixpoint (bounded; failing to converge is a violation).
 fun xctFixLoop(c: XaiCfgMap, n: Long): XaiCfgMap {
-    val c1 = xctPass(c)
+    val c1 = xctPass((c + ("pass" to n)))
     when {
         !(c1["chg"] != null) -> {
             return c1
@@ -5530,7 +5506,7 @@ fun xctFixLoop(c: XaiCfgMap, n: Long): XaiCfgMap {
 fun xctFrameKeys(): XaiStrList {
     return listOf(
         "fn", "blk", "vals", "reach", "ret", "ret-di", "ret-diz", "chg", "loc",
-        "tys", "pf", "check", "bfacts", "facts", "bdefs", "cdefs"
+        "tys", "pf", "check", "bfacts", "facts", "bdefs", "cdefs", "pass"
     )
 }
 
@@ -5598,11 +5574,6 @@ fun xctWiden(v: Any?): Any? {
     )
 }
 
-// Serialize an argument list into a context key suffix.
-fun xctSerList(avs: List<Any?>): String {
-    return xavListFold({ acc: String, v -> acc + "," + xctSer(v) }, "", avs)
-}
-
 // Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
 fun xctCallFn(c: XaiCfgMap, name: String, avs0: List<Any?>, dst: String): Any? {
     val c0 = xctRecMark(c, name)
@@ -5627,15 +5598,15 @@ fun xctCallFn(c: XaiCfgMap, name: String, avs0: List<Any?>, dst: String): Any? {
                 val sum = if (r == null) null else listOf(r, rdi, rdz)
                 val old = c2["memo"][key]
                 val same = (c2["memo"].containsKey(key) &&
-                    run {
+                    (run {
                         if (old == null || sum == null) {
                             (old == null && sum == null)
                         } else {
-                            (xctSer(nth(0L, old)) == xctSer(nth(0L, sum)) &&
-                                xctDiSer(nth(1L, old)) == xctDiSer(nth(1L, sum)) &&
-                                xctDiSer(nth(2L, old)) == xctDiSer(nth(2L, sum)))
+                            ((xctSameP(nth(0L, old), nth(0L, sum))) != null &&
+                                (xctSetEqP(nth(1L, old), nth(1L, sum))) != null &&
+                                (xctSetEqP(nth(2L, old), nth(2L, sum))) != null)
                         }
-                    })
+                    }) != null)
                 val c3 = if (same != null) c2 else (c2 + ("mchg" to true))
                 val c4 = ((((c3 + ("memo" to (c3["memo"] + (key to sum)))) + ("rdone" to (c3["rdone"] + (key to true)))) + ("inprog" to (c3["inprog"] - key))) + ("act-stack" to ostk))
                 return xctApplyCallSum(c4, sum, dst)
@@ -5662,59 +5633,85 @@ fun xctRounds(c: XaiCfgMap, name: String, avs: List<Any?>, n: Long): XaiCfgMap {
     }
 }
 
-// A struct parameter spec whose field list does not match the struct layout makes the struct's own shape checks
-// trap on every path, so an entry that never returns under such a spec fails closed instead of passing vacuously.
+// A parameter kind/struct spec that disagrees with the function's entry guards makes every path trap, so an entry
+// that never returns under any explicit spec fails closed instead of passing vacuously.
 fun xctNoretCheck(c: XaiCfgMap, who: String, r: Any?): XaiCfgMap {
-    if (c["sspec"] != null && r == null) {
-        return (c + ("viol" to Pair(who + ": never returns under the struct parameter spec (field list does not match the struct layout?) (fail closed)", c["viol"])))
+    when {
+        (c["sspec"] != null && r == null) -> {
+            return (c + ("viol" to Pair(who + ": never returns under the struct parameter spec (field list does not match the struct layout?) (fail closed)", c["viol"])))
+        }
+        (c["kspec"] != null && r == null) -> {
+            return (c + ("viol" to Pair(who + ": never returns under the parameter kind spec (spec letter does not match the parameter's runtime type guard?) (fail closed)", c["viol"])))
+        }
+        else -> {
+            return c
+        }
+    }
+}
+
+// Level A entry point using pre-indexed `(fns, names, aidx, rec-fns)` from `xcb-prep-dump` (O(1) name lookup).
+fun xctCheckAirPre(fns: XaiCfgMap, names: List<Any?>, aidx: Any?, recFns: XctAmap, want0: Any?, idxs: List<Any?>, ovr: XctAmap, declass: List<Any?>, rtMode: Boolean): Any? {
+    val exactP = pairp(want0)
+    val want = if (pairp(want0)) want0.second else want0
+    val (name, rerr) = xctResolveNameIdx(fns, names, aidx, want, exactP)
+    if (name == null) {
+        return listOf(null, rerr, null, null)
     } else {
-        return c
+        val f = fns[name]
+        val kinds = reverse(xavListFold({ acc: List<Any?>, p -> Pair(xctParamKind(p), acc) }, null, nth(2L, f)))
+        val arity = xavListLen(kinds)
+        val bad = xavListAnyP({ i -> (i < 0L || i >= arity) }, idxs)
+        val serr = xctSpanBindErr(name, kinds, idxs, ovr)
+        val kerr = if (bad != null || serr != null) null else xctSpecCompatErr(name, f, ovr)
+        when {
+            bad != null -> {
+                return listOf(
+                    null,
+                    name + ": secret parameter index out of range (arity " + arity.toString() + ")",
+                    null,
+                    name
+                )
+            }
+            serr != null -> {
+                return listOf(null, serr, null, name)
+            }
+            kerr != null -> {
+                return listOf(null, kerr, null, name)
+            }
+            else -> {
+                val (c0, avs) = xctEntryArgsLoop(
+                    ((((xctNewCtx(declass) + ("rt-mode" to rtMode)) + ("fns" to fns)) + ("pfs" to emptyMap())) + ("rec-fns" to recFns)),
+                    kinds,
+                    0L,
+                    idxs,
+                    ovr,
+                    null
+                )
+                val viols = reverse((xctRounds(c0, name, avs, 0L))["viol"])
+                return listOf(viols == null, if (viols == null) "OK" else viols.first, viols, name)
+            }
+        }
     }
 }
 
 // Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
 // `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.
 fun xctCheckAirOpts(lmod: Any?, want0: Any?, idxs: List<Any?>, ovr: XctAmap, declass: List<Any?>, rtMode: Boolean): Any? {
-    val exactP = pairp(want0)
-    val want = if (pairp(want0)) want0.second else want0
     val (ok, fns, names, err) = xctIndexFuncs(if (pairp(lmod)) lmod.second else null, emptyMap(), null)
     if (ok == null) {
         return listOf(null, err, null, null)
     } else {
-        val (name, rerr) = xctResolveNameEx(names, want, exactP)
-        if (name == null) {
-            return listOf(null, rerr, null, null)
-        } else {
-            val f = fns[name]
-            val kinds = reverse(xavListFold({ acc: List<Any?>, p -> Pair(xctParamKind(p), acc) }, null, nth(2L, f)))
-            val bad = xavListAnyP({ i -> i >= xavListLen(kinds) }, idxs)
-            val serr = xctSpanBindErr(name, kinds, idxs, ovr)
-            when {
-                bad != null -> {
-                    return listOf(
-                        null,
-                        name + ": secret parameter index out of range (arity " + xavListLen(kinds).toString() + ")",
-                        null,
-                        name
-                    )
-                }
-                serr != null -> {
-                    return listOf(null, serr, null, name)
-                }
-                else -> {
-                    val (c0, avs) = xctEntryArgsLoop(
-                        ((((xctNewCtx(declass) + ("rt-mode" to rtMode)) + ("fns" to fns)) + ("pfs" to emptyMap())) + ("rec-fns" to xctPrecomputeRecFns(fns, rtMode))),
-                        kinds,
-                        0L,
-                        idxs,
-                        ovr,
-                        null
-                    )
-                    val viols = reverse((xctRounds(c0, name, avs, 0L))["viol"])
-                    return listOf(viols == null, if (viols == null) "OK" else viols.first, viols, name)
-                }
-            }
-        }
+        return xctCheckAirPre(
+            fns,
+            names,
+            xctBuildAirIdx(names),
+            xctPrecomputeRecFns(fns, rtMode),
+            want0,
+            idxs,
+            ovr,
+            declass,
+            rtMode
+        )
     }
 }
 

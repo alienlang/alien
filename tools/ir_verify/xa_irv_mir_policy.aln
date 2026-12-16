@@ -1943,49 +1943,39 @@
   (cond
     ((eq a b) a)
     ((or (eq a 'all) (eq b 'all)) 'all)
-    ((null b) (xav-cfm-drop-g a (map-keys a) a))
-    ((null a) (xav-cfm-drop-g b (map-keys b) b))
-    (t (let ((res (xav-cfm-merge-loop (map-keys a) a b (xav-cfm-merge-loop (map-keys b) b a a))))
+    ((null b) (xav-cfm-drop-g a))
+    ((null a) (xav-cfm-drop-g b))
+    (t (let ((res (xav-cfm-merge-fold a b (xav-cfm-merge-fold b a a))))
          (if (fx= (map-len res) 0) nil res)))))
 
-;; Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+;; Fold the words of map `b` into `acc0` (xav-cfm-merge against the other side `o`): F/S bits unite and
 ;; the guarded-closure bit 4 survives only where both sides carry it.
-(def- xav-cfm-merge-loop ((ks list) b o acc)
-  (if (null ks)
-    acc
-    (let* ((k (car ks))
-           (old (get-or acc k 0))
-           (vb (get b k))
-           (v (fxor (fxand (fxor old vb) 3) (fxand (fxand vb (get-or o k 0)) 4))))
-      (xav-cfm-merge-loop (cdr ks) b o (cond ((fx= v old) acc) ((fx= v 0) (del acc k)) (t (put acc k v)))))))
+(def- xav-cfm-merge-fold (b o acc0)
+  (map-fold
+    (lambda (acc (k i64) (vb i64))
+      (let* ((old (get-or acc k 0))
+             (v (fxor (fxand (fxor old vb) 3) (fxand (fxand vb (get-or o k 0)) 4))))
+        (cond ((fx= v old) acc) ((fx= v 0) (del acc k)) (t (put acc k v)))))
+    acc0 b))
 
-;; Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
-;; none carried it.
-(def- xav-cfm-drop-g (m0 (ks list) m)
-  (if (null ks)
-    (if (fx= (map-len m) 0) nil m)
-    (let ((v (get m (car ks))))
-      (xav-cfm-drop-g m0
-        (cdr ks)
-        (cond
-          ((fx= (fxand v 4) 0) m)
-          ((fx= v 4) (del m (car ks)))
-          (t (put m (car ks) (fxand v 3))))))))
+;; Map `m` without the guarded-closure bit 4 (a merge with a side that marks nothing), `m` itself when none carried it.
+(def- xav-cfm-drop-g (m)
+  (let ((res (map-fold
+               (lambda (acc (k i64) (v i64))
+                 (cond
+                   ((fx= (fxand v 4) 0) acc)
+                   ((fx= v 4) (del acc k))
+                   (t (put acc k (fxand v 3)))))
+               m m)))
+    (if (fx= (map-len res) 0) nil res)))
 
-;; True when the memory maps `a` and `b` mark the same words with the same bits.
+;; True when the memory maps `a` and `b` mark the same words with the same bits (zero `map-keys` sort).
 (def xav-cfm-eq-p (a b) -> bool
   (cond
     ((eq a b) t)
     ((or (null a) (null b) (eq a 'all) (eq b 'all)) nil)
     ((not (fx= (map-len a) (map-len b))) nil)
-    (t (xav-cfm-eq-loop (map-keys a) a b))))
-
-;; True when every key of `ks` maps to the same bits in `a` and `b`.
-(def- xav-cfm-eq-loop ((ks list) a b) -> bool
-  (cond
-    ((null ks) t)
-    ((not (fx= (get a (car ks)) (get-or b (car ks) -1))) nil)
-    (t (xav-cfm-eq-loop (cdr ks) a b))))
+    (t (map-fold (lambda ((ok bool) (k i64) (va i64)) -> bool (and ok (has b k) (fx= va (get b k)))) t a))))
 
 ;; State `st` with CFI words `a`, `b`, memory map `m` and environment word `e` (slots 14..17), `st` itself when they
 ;; are unchanged.
@@ -2243,7 +2233,7 @@
 (def- xav-cfm-call-drop-g (m (framed bool) (nslots i64))
   (cond
     ((or (null m) (eq m 'all)) m)
-    ((or (not framed) (fx<= nslots 0)) (xav-cfm-drop-g m (map-keys m) m))
+    ((or (not framed) (fx<= nslots 0)) (xav-cfm-drop-g m))
     (t
      (let* ((lo (fx* -8 (fx+ nslots 2)))
             (res

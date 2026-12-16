@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3741,43 +3741,38 @@ def xav_cfm_merge(a, b):
     elif (al_eq(a, sym("all")) or al_eq(b, sym("all"))):
         return sym("all")
     elif (b is None):
-        return xav_cfm_drop_g(a, map_keys(a), a)
+        return xav_cfm_drop_g(a)
     elif (a is None):
-        return xav_cfm_drop_g(b, map_keys(b), b)
+        return xav_cfm_drop_g(b)
     else:
-        res = xav_cfm_merge_loop(map_keys(a), a, b, xav_cfm_merge_loop(map_keys(b), b, a, a))
+        res = xav_cfm_merge_fold(a, b, xav_cfm_merge_fold(b, a, a))
         if al_num_eq(al_len(res), 0):
             return None
         else:
             return res
 
-# Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+# Fold the words of map `b` into `acc0` (xav-cfm-merge against the other side `o`): F/S bits unite and
 # the guarded-closure bit 4 survives only where both sides carry it.
 # local
-def xav_cfm_merge_loop(ks: list[Any], b, o, acc):
-    if (ks is None):
-        return acc
-    else:
-        k = head(ks)
-        old = al_map_get_or(acc, k, 0)
-        vb = b.get(k)
-        v = (((old | vb) & 3) | ((vb & al_map_get_or(o, k, 0)) & 4))
-        return xav_cfm_merge_loop(tail(ks), b, o, (acc if al_num_eq(v, old) else (map_del(acc, k) if al_num_eq(v, 0) else map_put(acc, k, v))))
+def xav_cfm_merge_fold(b, o, acc0):
+    return al_map_fold((lambda acc, k, vb: (
+        lambda old:
+            (
+                lambda v:
+                    (acc if al_num_eq(v, old) else (map_del(acc, k) if al_num_eq(v, 0) else map_put(acc, k, v)))
+            )((((old | vb) & 3) | ((vb & al_map_get_or(o, k, 0)) & 4)))
+    )(al_map_get_or(acc, k, 0))), acc0, b)
 
-# Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
-# none carried it.
+# Map `m` without the guarded-closure bit 4 (a merge with a side that marks nothing), `m` itself when none carried it.
 # local
-def xav_cfm_drop_g(m0, ks: list[Any], m):
-    if (ks is None):
-        if al_num_eq(al_len(m), 0):
-            return None
-        else:
-            return m
+def xav_cfm_drop_g(m):
+    res = al_map_fold((lambda acc, k, v: (acc if al_num_eq((v & 4), 0) else (map_del(acc, k) if al_num_eq(v, 4) else map_put(acc, k, (v & 3))))), m, m)
+    if al_num_eq(al_len(res), 0):
+        return None
     else:
-        v = m.get(head(ks))
-        return xav_cfm_drop_g(m0, tail(ks), (m if al_num_eq((v & 4), 0) else (map_del(m, head(ks)) if al_num_eq(v, 4) else map_put(m, head(ks), (v & 3)))))
+        return res
 
-# True when the memory maps `a` and `b` mark the same words with the same bits.
+# True when the memory maps `a` and `b` mark the same words with the same bits (zero `map-keys` sort).
 def xav_cfm_eq_p(a, b) -> bool:
     if al_eq(a, b):
         return True
@@ -3786,17 +3781,7 @@ def xav_cfm_eq_p(a, b) -> bool:
     elif (not al_num_eq(al_len(a), al_len(b))):
         return None
     else:
-        return xav_cfm_eq_loop(map_keys(a), a, b)
-
-# True when every key of `ks` maps to the same bits in `a` and `b`.
-# local
-def xav_cfm_eq_loop(ks: list[Any], a, b) -> bool:
-    if (ks is None):
-        return True
-    elif (not al_num_eq(a.get(head(ks)), al_map_get_or(b, head(ks), -1))):
-        return None
-    else:
-        return xav_cfm_eq_loop(tail(ks), a, b)
+        return al_map_fold((lambda ok, k, va: ((al_bool((k in b)) and al_bool(al_num_eq(va, b.get(k)))) if al_truthy(ok) else None)), True, a)
 
 # State `st` with CFI words `a`, `b`, memory map `m` and environment word `e` (slots 14..17), `st` itself when they
 # are unchanged.
@@ -4201,7 +4186,7 @@ def xav_cfm_call_drop_g(m, framed: bool, nslots: int):
     if ((m is None) or al_eq(m, sym("all"))):
         return m
     elif ((not al_truthy(framed)) or (nslots <= 0)):
-        return xav_cfm_drop_g(m, map_keys(m), m)
+        return xav_cfm_drop_g(m)
     else:
         lo = al_wrap((-8 * al_wrap((nslots + 2))))
         res = al_map_fold((lambda acc, k, v: (acc if (al_num_eq((v & 4), 0) or ((k >= lo) and (k <= -24))) else (map_del(acc, k) if al_num_eq(v, 4) else map_put(acc, k, (v & 3))))), m, m)

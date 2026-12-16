@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3919,11 +3919,11 @@ func xavCfmMerge(a any, b any) any {
 	} else if (alEq(a, alSym("all")) || alEq(b, alSym("all"))) {
 		return alSym("all")
 	} else if (b == nil) {
-		return xavCfmDropG(a, mapKeys(a), a)
+		return xavCfmDropG(a)
 	} else if (a == nil) {
-		return xavCfmDropG(b, mapKeys(b), b)
+		return xavCfmDropG(b)
 	} else {
-		res := xavCfmMergeLoop(mapKeys(a), a, b, xavCfmMergeLoop(mapKeys(b), b, a, a))
+		res := xavCfmMergeFold(a, b, xavCfmMergeFold(b, a, a))
 		if (alLen(res) == 0) {
 			return nil
 		} else {
@@ -3932,63 +3932,43 @@ func xavCfmMerge(a any, b any) any {
 	}
 }
 
-// Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+// Fold the words of map `b` into `acc0` (xav-cfm-merge against the other side `o`): F/S bits unite and
 // the guarded-closure bit 4 survives only where both sides carry it.
 // local
-func xavCfmMergeLoop(ks []any, b any, o any, acc any) any {
-	if (ks == nil) {
-		return acc
-	} else {
-		k := alHead(ks)
+func xavCfmMergeFold(b any, o any, acc0 any) any {
+	return alMapFold(func(acc any, k int64, vb int64) any {
 		old := alMapGetOr(acc, k, 0)
-		vb := alGet(b, k)
 		v := (((old | vb) & 3) | ((vb & alMapGetOr(o, k, 0)) & 4))
-		return xavCfmMergeLoop(
-			alTail(ks),
-			b,
-			o,
-			func() any {
-				if (v == old) {
-					return acc
-				} else if (v == 0) {
-					return alDel(acc, k)
-				} else {
-					return alPut(acc, k, v)
-				}
-			}(),
-		)
-	}
-}
-
-// Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
-// none carried it.
-// local
-func xavCfmDropG(m0 any, ks []any, m any) any {
-	if (ks == nil) {
-		if (alLen(m) == 0) {
-			return nil
+		if (v == old) {
+			return acc
+		} else if (v == 0) {
+			return alDel(acc, k)
 		} else {
-			return m
+			return alPut(acc, k, v)
 		}
+	}, acc0, b)
+}
+
+// Map `m` without the guarded-closure bit 4 (a merge with a side that marks nothing), `m` itself when none carried it.
+// local
+func xavCfmDropG(m any) any {
+	res := alMapFold(func(acc any, k int64, v int64) any {
+		if ((v & 4) == 0) {
+			return acc
+		} else if (v == 4) {
+			return alDel(acc, k)
+		} else {
+			return alPut(acc, k, (v & 3))
+		}
+	}, m, m)
+	if (alLen(res) == 0) {
+		return nil
 	} else {
-		v := alGet(m, alHead(ks))
-		return xavCfmDropG(
-			m0,
-			alTail(ks),
-			func() any {
-				if ((v & 4) == 0) {
-					return m
-				} else if (v == 4) {
-					return alDel(m, alHead(ks))
-				} else {
-					return alPut(m, alHead(ks), (v & 3))
-				}
-			}(),
-		)
+		return res
 	}
 }
 
-// True when the memory maps `a` and `b` mark the same words with the same bits.
+// True when the memory maps `a` and `b` mark the same words with the same bits (zero `map-keys` sort).
 func xavCfmEqP(a any, b any) bool {
 	if alEq(a, b) {
 		return true
@@ -3997,19 +3977,9 @@ func xavCfmEqP(a any, b any) bool {
 	} else if (!(alLen(a) == alLen(b))) {
 		return nil
 	} else {
-		return xavCfmEqLoop(mapKeys(a), a, b)
-	}
-}
-
-// True when every key of `ks` maps to the same bits in `a` and `b`.
-// local
-func xavCfmEqLoop(ks []any, a any, b any) bool {
-	if (ks == nil) {
-		return true
-	} else if (!(alGet(a, alHead(ks)) == alMapGetOr(b, alHead(ks), -1))) {
-		return nil
-	} else {
-		return xavCfmEqLoop(alTail(ks), a, b)
+		return alMapFold(func(ok bool, k int64, va int64) bool {
+			return (alTruthy(ok) && alHas(b, k) && (va == alGet(b, k)))
+		}, true, a)
 	}
 }
 
@@ -4472,7 +4442,7 @@ func xavCfmCallDropG(m any, framed bool, nslots int64) any {
 	if ((m == nil) || alEq(m, alSym("all"))) {
 		return m
 	} else if ((!alTruthy(framed)) || (nslots <= 0)) {
-		return xavCfmDropG(m, mapKeys(m), m)
+		return xavCfmDropG(m)
 	} else {
 		lo := alWrap((-8 * alWrap((nslots + 2))))
 		res := alMapFold(func(acc any, k int64, v int64) any {

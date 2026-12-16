@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 67 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 73 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xcl_shim_ops/0, xcl_cs_p/1, xcl_cs_id/1, xcl_verdict_p/1, xcl_tcb_hi_p/1, xcl_tcb_hi_with_off/1, xcl_tcb_hi_off/1, xcl_ea_tcb_off/1, xcl_a64_tc_slot_tcb/1, xcl_a64_tcb_to_slot/1, xcl_a64_fast_save_off_p/1, xcl_shim_cs_regs/2, xcl_shim_cs_init/2, xcl_shim_cs_check/3, xcl_shim_tc_helper_track/4, xcl_shim_p8_req_mask/1, xcl_shim_inval_sb_tok/3, xcl_shim_p8_buf_load_err/4, xcl_shim_p8_tcb360_store/4, xcl_shim_p8_buf_store/6, xcl_shim_p8_track/4, xcl_shim_has_call_kind_p/4, xcl_shim_policy/2, xcl_shim_known_names/1, xcl_global_p/1, xcl_global_ci/1, xcl_global_with_ci/1, xcl_addr_sym_map_sec/2, xcl_addr_sym_map/1, xcl_elf_text_relas/4, xcl_shim_check_relas/10, xcl_shim_nargs/1, xcl_shim_stack_arg_ok_p/4, xcl_shim_ext_branch_kind/3, xcl_shim_call_kind/3, xcl_shim_tc_reg_err/3, xcl_shim_tc_helper_err/2, xcl_shim_fallthrough_ok_p/1, xcl_shim_step_call/3, xcl_shim_prop_catch/4, xcl_shim_step_op/4, xcl_x86_gs_dec/7, xcl_x86_lock_dec/6]).
+-export([xcl_shim_ops/0, xcl_shim_ops_map/0, xcl_cs_p/1, xcl_cs_id/1, xcl_verdict_p/1, xcl_tcb_hi_p/1, xcl_tcb_hi_with_off/1, xcl_tcb_hi_off/1, xcl_ea_tcb_off/1, xcl_a64_tc_slot_tcb/1, xcl_a64_tcb_to_slot/1, xcl_a64_fast_save_off_p/1, xcl_shim_cs_regs/2, xcl_shim_cs_init/2, xcl_shim_cs_check/3, xcl_shim_tc_helper_track/4, xcl_shim_p8_req_mask/1, xcl_shim_inval_sb_tok/3, xcl_shim_p8_buf_load_err/4, xcl_shim_p8_tcb360_store/4, xcl_shim_p8_buf_store/6, xcl_shim_p8_track/4, xcl_shim_has_call_kind_p/4, xcl_shim_policy_with/3, xcl_shim_policy/2, xcl_shim_known_names/1, xcl_global_p/1, xcl_global_ci/1, xcl_global_with_ci/1, xcl_addr_sym_map_sec/2, xcl_addr_sym_map/1, xcl_elf_text_relas/4, xcl_shim_check_relas/10, xcl_shim_nargs/1, xcl_shim_stack_arg_ok_p/4, xcl_shim_ext_branch_kind/3, xcl_shim_call_kind/3, xcl_int_in_p/2, xcl_shim_tc_reg_err/3, xcl_shim_tc_helper_err/2, xcl_shim_fallthrough_ok_p/1, xcl_shim_step_call/3, xcl_shim_prop_catch/4, xcl_shim_step_op/4, xcl_x86_gs_dec/7, xcl_x86_lock_dec/6]).
 
 %% Table of all 38 zero-copy C-ABI crypto exports: (c-sym fast-rt alien-export nargs).
 xcl_shim_ops() ->
@@ -175,16 +175,30 @@ xcl_shim_ops() ->
         ]
     ].
 
-%% Look up an entry in `xcl-shim-ops` by base C symbol name, or nil.
+%% Build single-source-of-truth HAMT map `base-c-sym -> op-row` directly from `xcl-shim-ops` (O(1) per lookup, zero duplication).
+% -spec xcl_shim_ops_map() -> map().
+xcl_shim_ops_map() ->
+    xav_list_fold(fun(M, Row) -> al_put(M, al_car(Row), Row) end, #{}, xcl_shim_ops()).
+
+%% Linear fallback lookup for an entry in `xcl-shim-ops` by base C symbol name.
 % local
-% -spec xcl_shim_op_find(any(), string()) -> any().
-xcl_shim_op_find(Tbl, Base) ->
-    case (Tbl =:= nil orelse Tbl =:= []) of
+% -spec xcl_shim_op_find_in(any(), string()) -> any().
+xcl_shim_op_find_in(Rows, Base) ->
+    case (Rows =:= nil orelse Rows =:= []) of
         true -> nil;
-        false -> case (caar(Tbl) =:= Base) of
-            true -> al_car(Tbl);
-            false -> xcl_shim_op_find(al_cdr(Tbl), Base)
+        false -> case (caar(Rows) =:= Base) of
+            true -> al_car(Rows);
+            false -> xcl_shim_op_find_in(al_cdr(Rows), Base)
         end
+    end.
+
+%% Resolve `base` against precomputed `xcl-shim-ops-map` `smap` (O(1)) or directly from `xcl-shim-ops` (single source of truth).
+% local
+% -spec xcl_shim_op_lookup(string(), any()) -> any().
+xcl_shim_op_lookup(Base, Smap) ->
+    case is_map(Smap) of
+        true -> maps:get(Base, Smap, nil);
+        false -> xcl_shim_op_find_in(xcl_shim_ops(), Base)
     end.
 
 %% True when `v` is an incoming callee-saved register / link-register identity (`k == 7`, `v >= 23`).
@@ -422,7 +436,7 @@ xcl_shim_tc_helper_track(StPre, StPost, Ins, Sym) ->
                     false -> StPost
                 end
             end;
-            false -> case (al_truthy(member(16, Dsts)) orelse al_truthy(member(16, Zd))) of
+            false -> case (al_truthy(xcl_int_in_p(16, Dsts)) orelse al_truthy(xcl_int_in_p(16, Zd))) of
                 true -> xcl_set(StPost, 88, -1);
                 false -> StPost
             end
@@ -708,7 +722,7 @@ xcl_shim_p8_track(StPre, StPost, Ins, Sub) ->
                     false -> StPost
                 end
             end;
-            false -> case (al_truthy(member(16, Dsts)) orelse al_truthy(member(16, Zd))) of
+            false -> case (al_truthy(xcl_int_in_p(16, Dsts)) orelse al_truthy(xcl_int_in_p(16, Zd))) of
                 true -> xcl_set(StPost, 88, -1);
                 false -> StPost
             end
@@ -731,9 +745,9 @@ xcl_shim_has_call_kind_p(Im, I, N, WantCk) ->
         end
     end.
 
-%% Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil.
-% -spec xcl_shim_policy(string(), string()) -> any().
-xcl_shim_policy(Arch, Name) ->
+%% Resolve shim policy (vec pk 0 op-row) using optional precomputed `smap` (`xcl-shim-ops-map`), or nil.
+% -spec xcl_shim_policy_with(string(), string(), any()) -> any().
+xcl_shim_policy_with(Arch, Name, Smap) ->
     case ((Arch =:= "aarch64") andalso
         ((Name =:= "__xa_a64_tramp_tc_save") orelse (Name =:= "__xa_a64_tramp_tc_rest"))) of
         true -> al_vec([7, 0, nil]);
@@ -746,18 +760,18 @@ xcl_shim_policy(Arch, Name) ->
                     false -> case ((Arch =:= "aarch64") andalso (Name =:= "__xa_a64_tramp_catch_r")) of
                         true -> al_vec([8, 0, 'catch-r']);
                         false -> case ((al_len(Name) > 11) andalso (al_sub(Name, 0, 11) =:= "xa_lf_fast_")) of
-                            true -> Row = xcl_shim_op_find(xcl_shim_ops(), al_sub(Name, 11, al_len(Name))),
+                            true -> Row = xcl_shim_op_lookup(al_sub(Name, 11, al_len(Name)), Smap),
                             case (Row =:= nil orelse Row =:= []) of
                                 true -> nil;
                                 false -> al_vec([5, 0, Row])
                             end;
                             false -> case ((al_len(Name) > 11) andalso (al_sub(Name, 0, 11) =:= "xa_lf_slow_")) of
-                                true -> Row_1 = xcl_shim_op_find(xcl_shim_ops(), al_sub(Name, 11, al_len(Name))),
+                                true -> Row_1 = xcl_shim_op_lookup(al_sub(Name, 11, al_len(Name)), Smap),
                                 case (Row_1 =:= nil orelse Row_1 =:= []) of
                                     true -> nil;
                                     false -> al_vec([6, 0, Row_1])
                                 end;
-                                false -> Row_2 = xcl_shim_op_find(xcl_shim_ops(), Name),
+                                false -> Row_2 = xcl_shim_op_lookup(Name, Smap),
                                 case (Row_2 =:= nil orelse Row_2 =:= []) of
                                     true -> nil;
                                     false -> al_vec([4, 0, Row_2])
@@ -769,6 +783,11 @@ xcl_shim_policy(Arch, Name) ->
             end
         end
     end.
+
+%% Resolve shim policy (vec pk 0 op-row) for a C-ABI shim or AArch64 TC/outlined trampoline helper, or nil.
+% -spec xcl_shim_policy(string(), string()) -> any().
+xcl_shim_policy(Arch, Name) ->
+    xcl_shim_policy_with(Arch, Name, nil).
 
 %% List of all C-ABI shim symbol names (plus AArch64 TC and outlined trampoline helpers) for default `--ct-leaf` discovery.
 % -spec xcl_shim_known_names(string()) -> any().
@@ -821,38 +840,25 @@ xcl_global_with_ci(Ci) ->
 %% (or all executable sections when `want-shndx < 0` on linked ELFs). Collisions record `'dup` fail-closed.
 % -spec xcl_addr_sym_map_sec(any(), integer()) -> any().
 xcl_addr_sym_map_sec(Syms, WantShndx) ->
-    xcl_addr_sym_loop(maps:keys(Syms), Syms, WantShndx, #{}).
+    al_map_fold(fun(Acc, Nm, E) -> case ((is_tuple(E) andalso element(1, E) =:= al_vec) andalso
+        ((WantShndx < 0) orelse ((al_len(E) > 3) andalso (al_at(E, 3) =:= WantShndx)))) of
+        true ->
+            A = al_at(E, 1),
+            Prev = maps:get(A, Acc, nil),
+            Nv = case (Prev =:= nil orelse Prev =:= []) of
+                true -> Nm;
+                false -> case (Prev =:= Nm) of
+                    true -> Nm;
+                    false -> dup
+                end
+            end,
+            al_put(Acc, A, Nv);
+        false -> Acc
+    end end, #{}, Syms).
 
 %% Backwards-compatible wrapper over `xcl-addr-sym-map-sec` without section filtering.
 xcl_addr_sym_map(Syms) ->
     xcl_addr_sym_map_sec(Syms, -1).
-
-%% Fold helper for `xcl-addr-sym-map-sec`.
-% local
-% -spec xcl_addr_sym_loop(any(), any(), integer(), any()) -> any().
-xcl_addr_sym_loop(Ks, Syms, WantShndx, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            Nm = al_car(Ks),
-            E = maps:get(Nm, Syms, nil),
-            Ok = ((is_tuple(E) andalso element(1, E) =:= al_vec) andalso
-                ((WantShndx < 0) orelse ((al_len(E) > 3) andalso (al_at(E, 3) =:= WantShndx)))),
-            case (not al_truthy(Ok)) of
-                true -> xcl_addr_sym_loop(al_cdr(Ks), Syms, WantShndx, Acc);
-                false ->
-                    A = al_at(E, 1),
-                    Prev = maps:get(A, Acc, nil),
-                    Nv = case (Prev =:= nil orelse Prev =:= []) of
-                        true -> Nm;
-                        false -> case (Prev =:= Nm) of
-                            true -> Nm;
-                            false -> dup
-                        end
-                    end,
-                    xcl_addr_sym_loop(al_cdr(Ks), Syms, WantShndx, al_put(Acc, A, Nv))
-            end
-    end.
 
 %% Find section index matching `name` in ELF section header string table with strict bounds checking, or -1.
 % local
@@ -1020,20 +1026,34 @@ xcl_elf_rela_loop(S, Roff, Rn, Soff, Sn, I, Acc) ->
             end
     end.
 
-%% Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`), or -1.
+%% Binary search `im[lo..hi]` (strictly sorted by byte offset `ins[11]`) for instruction containing `rel-off`, or -1.
 % local
-% -spec xcl_find_ins_at_off(any(), integer(), integer(), integer()) -> integer().
-xcl_find_ins_at_off(Im, N, RelOff, I) ->
-    case (I >= N) of
+% -spec xcl_find_ins_bsearch(any(), integer(), integer(), integer()) -> integer().
+xcl_find_ins_bsearch(Im, Lo, Hi, RelOff) ->
+    case (Lo > Hi) of
         true -> -1;
         false ->
-            Ins = maps:get(I, Im, nil),
+            Mid = (al_wrap((Lo + Hi)) bsr 1),
+            Ins = maps:get(Mid, Im, nil),
             Ioff = al_at(Ins, 11),
             Ilen = al_at(Ins, 0),
-            case ((RelOff >= Ioff) andalso (RelOff < al_wrap((Ioff + Ilen)))) of
-                true -> I;
-                false -> xcl_find_ins_at_off(Im, N, RelOff, al_wrap((I + 1)))
+            case (RelOff < Ioff) of
+                true -> xcl_find_ins_bsearch(Im, Lo, al_wrap((Mid - 1)), RelOff);
+                false -> case (RelOff >= al_wrap((Ioff + Ilen))) of
+                    true -> xcl_find_ins_bsearch(Im, al_wrap((Mid + 1)), Hi, RelOff);
+                    false -> Mid
+                end
             end
+    end.
+
+%% Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`) in O(1) exact / O(log N) interior, or -1.
+% local
+% -spec xcl_find_ins_at_off(any(), any(), integer(), integer()) -> integer().
+xcl_find_ins_at_off(Im, Om, N, RelOff) ->
+    Exact = maps:get(RelOff, Om, nil),
+    case al_truthy(fixnump(Exact)) of
+        true -> Exact;
+        false -> xcl_find_ins_bsearch(Im, 0, al_wrap((N - 1)), RelOff)
     end.
 
 %% Validate EVERY `SHT_RELA` relocation targeting `sym-shndx` overlapping `[addr, addr + size)` in an `ET_REL` object
@@ -1069,6 +1089,7 @@ xcl_shim_check_relas(RelInfo, SymShndx, Im, Om, N, Addr, Size, Arch, Pk, Asym) -
                                     Arch,
                                     Pk,
                                     Asym,
+                                    #{},
                                     #{},
                                     nil,
                                     nil
@@ -1151,8 +1172,8 @@ xcl_shim_rela_field_ok_p(A64, Rt, StTy, StSh, TextIdx, RelOff, Pwid, Ins) ->
 
 %% Fold `SHT_RELA` records whose patch span `[roff, roff+pwid)` overlaps `[addr, end)`, validating each relocation.
 % local
-% -spec xcl_shim_rela_loop(any(), integer(), any(), any(), integer(), integer(), integer(), string(), integer(), any(), any(), any(), any()) -> any().
-xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Leaders, Errs) ->
+% -spec xcl_shim_rela_loop(any(), integer(), any(), any(), integer(), integer(), integer(), string(), integer(), any(), any(), any(), any(), any()) -> any().
+xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Lset, Leaders, Errs) ->
     case (Relas =:= nil orelse Relas =:= []) of
         true -> al_vec([Cm, Leaders, lists:reverse(Errs)]);
         false ->
@@ -1181,11 +1202,27 @@ xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Lea
                     Pk,
                     Asym,
                     Cm,
+                    Lset,
                     Leaders,
                     al_cons(": malformed SHT_RELA entry (out-of-range offset/sym/addend)", Errs)
                 );
                 false -> case ((Pwid =< 0) orelse (Roff >= End) orelse (Rend =< Addr)) of
-                    true -> xcl_shim_rela_loop(al_cdr(Relas), TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Leaders, Errs);
+                    true -> xcl_shim_rela_loop(
+                        al_cdr(Relas),
+                        TextIdx,
+                        Im,
+                        Om,
+                        N,
+                        Addr,
+                        End,
+                        Arch,
+                        Pk,
+                        Asym,
+                        Cm,
+                        Lset,
+                        Leaders,
+                        Errs
+                    );
                     false -> case ((Roff < Addr) orelse (Rend > End)) of
                         true -> xcl_shim_rela_loop(
                             al_cdr(Relas),
@@ -1199,11 +1236,12 @@ xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Lea
                             Pk,
                             Asym,
                             Cm,
+                            Lset,
                             Leaders,
                             al_cons((": SHT_RELA patch span [0x" ++ xcl_hex(Roff) ++ "..0x" ++ xcl_hex(Rend) ++ ") partially overlaps audited symbol boundary"), Errs)
                         );
                         false -> RelOff = al_wrap((Roff - Addr)),
-                        Ii = xcl_find_ins_at_off(Im, N, RelOff, 0),
+                        Ii = xcl_find_ins_at_off(Im, Om, N, RelOff),
                         Ins = case (Ii >= 0) of
                             true -> maps:get(Ii, Im, nil);
                             false -> nil
@@ -1227,6 +1265,7 @@ xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Lea
                                 Pk,
                                 Asym,
                                 Cm,
+                                Lset,
                                 Leaders,
                                 al_cons(("+0x" ++ xcl_hex(RelOff) ++ ": forbidden or unmodeled SHT_RELA relocation (type " ++ al_str(Rt) ++ ", sym-type " ++ al_str(StTy) ++ ") on op " ++ al_str(Op)), Errs)
                             );
@@ -1257,11 +1296,13 @@ xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Lea
                                         Pk,
                                         Asym,
                                         Cm,
+                                        Lset,
                                         Leaders,
                                         al_cons(("+0x" ++ xcl_hex(RelOff) ++ ": .text relocation forbidden outside slow shim"), Errs)
                                     );
                                     false -> case (al_truthy(InFn) andalso (not (Ti =:= nil orelse Ti =:= []))) of
-                                        true -> xcl_shim_rela_loop(
+                                        true -> SeenP = maps:is_key(Ti, Lset),
+                                        xcl_shim_rela_loop(
                                             al_cdr(Relas),
                                             TextIdx,
                                             Im,
@@ -1273,14 +1314,33 @@ xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Lea
                                             Pk,
                                             Asym,
                                             al_put(Cm, Ii, Ti),
-                                            case al_truthy(member(Ti, Leaders)) of
+                                            case al_truthy(SeenP) of
+                                                true -> Lset;
+                                                false -> al_put(Lset, Ti, true)
+                                            end,
+                                            case al_truthy(SeenP) of
                                                 true -> Leaders;
                                                 false -> al_cons(Ti, Leaders)
                                             end,
                                             Errs
                                         );
                                         false -> case (Tnm =:= "rt_bad_ret") of
-                                            true -> xcl_shim_rela_loop(al_cdr(Relas), TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Leaders, Errs);
+                                            true -> xcl_shim_rela_loop(
+                                                al_cdr(Relas),
+                                                TextIdx,
+                                                Im,
+                                                Om,
+                                                N,
+                                                Addr,
+                                                End,
+                                                Arch,
+                                                Pk,
+                                                Asym,
+                                                Cm,
+                                                Lset,
+                                                Leaders,
+                                                Errs
+                                            );
                                             false -> xcl_shim_rela_loop(
                                                 al_cdr(Relas),
                                                 TextIdx,
@@ -1293,13 +1353,29 @@ xcl_shim_rela_loop(Relas, TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Lea
                                                 Pk,
                                                 Asym,
                                                 Cm,
+                                                Lset,
                                                 Leaders,
                                                 al_cons(("+0x" ++ xcl_hex(RelOff) ++ ": unallowlisted .text relocation target 0x" ++ xcl_hex(Tgt)), Errs)
                                             )
                                         end
                                     end
                                 end;
-                                false -> xcl_shim_rela_loop(al_cdr(Relas), TextIdx, Im, Om, N, Addr, End, Arch, Pk, Asym, Cm, Leaders, Errs)
+                                false -> xcl_shim_rela_loop(
+                                    al_cdr(Relas),
+                                    TextIdx,
+                                    Im,
+                                    Om,
+                                    N,
+                                    Addr,
+                                    End,
+                                    Arch,
+                                    Pk,
+                                    Asym,
+                                    Cm,
+                                    Lset,
+                                    Leaders,
+                                    Errs
+                                )
                             end
                         end
                     end
@@ -1454,25 +1530,54 @@ xcl_shim_call_kind(Arch, Pol, Tnm) ->
         end
     end.
 
+%% Fast integer membership in short register-key list `xs` (zero generic `equal` dispatch).
+% -spec xcl_int_in_p(integer(), any()) -> boolean().
+xcl_int_in_p(X, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (al_car(Xs) =:= X) of
+            true -> true;
+            false -> xcl_int_in_p(X, al_cdr(Xs))
+        end
+    end.
+
+%% True when any element of `xs` equals `a` or `b`.
+% local
+% -spec xcl_int_in2_p(integer(), integer(), any()) -> boolean().
+xcl_int_in2_p(A, B, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case ((al_car(Xs) =:= A) orelse (al_car(Xs) =:= B)) of
+            true -> true;
+            false -> xcl_int_in2_p(A, B, al_cdr(Xs))
+        end
+    end.
+
 %% Check TC-free register discipline on `pk in {4, 5}`: forbid ALL reads, writes, or memory references of
-%% `r15` (x86-64) or `x28`/`x18` (AArch64). Invoked centrally in `xcl-walk` for every instruction.
+%% `r15` (x86-64) or `x28`/`x18` (AArch64) with zero temporary list allocation.
 % -spec xcl_shim_tc_reg_err(string(), integer(), any()) -> any().
 xcl_shim_tc_reg_err(Arch, Pk, Ins) ->
     case (not ((Pk =:= 4) orelse (Pk =:= 5))) of
         true -> nil;
         false ->
             Mem = al_at(Ins, 4),
-            Mregs = case (Mem =:= nil orelse Mem =:= []) of
-                true -> nil;
-                false -> xcl_mregs(Mem)
-            end,
-            All = xav_append_fast(al_at(Ins, 2), xav_append_fast(al_at(Ins, 3), Mregs)),
+            Ds = al_at(Ins, 2),
+            Ss = al_at(Ins, 3),
             case (Arch =:= "aarch64") of
-                true -> case (al_truthy(member(28, All)) orelse al_truthy(member(18, All))) of
+                true -> case (al_truthy(xcl_int_in2_p(28, 18, Ds)) orelse
+                    al_truthy(xcl_int_in2_p(28, 18, Ss)) orelse
+                    ((not (Mem =:= nil orelse Mem =:= [])) andalso
+                        ((al_at(Mem, 0) =:= 28) orelse
+                            (al_at(Mem, 0) =:= 18) orelse
+                            (al_at(Mem, 1) =:= 28) orelse
+                            (al_at(Mem, 1) =:= 18)))) of
                     true -> "TC-free shim must not read or write x28/x18";
                     false -> nil
                 end;
-                false -> case al_truthy(member(15, All)) of
+                false -> case (al_truthy(xcl_int_in_p(15, Ds)) orelse
+                    al_truthy(xcl_int_in_p(15, Ss)) orelse
+                    ((not (Mem =:= nil orelse Mem =:= [])) andalso
+                        ((al_at(Mem, 0) =:= 15) orelse (al_at(Mem, 1) =:= 15)))) of
                     true -> "TC-free shim must not read or write r15";
                     false -> nil
                 end
@@ -1480,41 +1585,59 @@ xcl_shim_tc_reg_err(Arch, Pk, Ins) ->
     end.
 
 %% Check register-preservation write-set contract on `pk == 7` (`x16/x17/flags`) and `pk == 8` `'entry`
-%% (`x9..x12/x16/x17/flags`, matching caller `'tramp-entry` clobber summary).
+%% (`x9..x12/x16/x17/flags`, matching caller `'tramp-entry` clobber summary) with zero list allocation.
 xcl_shim_tc_helper_err(Pol, Ins) ->
     Pk = al_at(Pol, 0),
     Sub = case (al_len(Pol) > 2) of
         true -> al_at(Pol, 2);
         false -> nil
     end,
-    Ds = xav_append_fast(
-        al_at(Ins, 2),
-        case al_null(al_at(Ins, 8)) of
-            true -> nil;
-            false -> al_at(Ins, 8)
-        end
-    ),
+    Ds = al_at(Ins, 2),
+    Zd = case al_null(al_at(Ins, 8)) of
+        true -> nil;
+        false -> al_at(Ins, 8)
+    end,
     case (Pk =:= 7) of
-        true -> xcl_shim_dsts_in(Ds, [16, 17, 80], "TC save/restore helper must only write x16/x17/flags");
+        true -> case (al_truthy(xcl_shim_dsts_p7_ok(Ds)) andalso al_truthy(xcl_shim_dsts_p7_ok(Zd))) of
+            true -> nil;
+            false -> "TC save/restore helper must only write x16/x17/flags"
+        end;
         false -> case ((Pk =:= 8) andalso (Sub =:= entry)) of
-            true -> xcl_shim_dsts_in(
-                Ds,
-                [9, 10, 11, 12, 16, 17, 80],
-                "outlined tramp entry helper must only write x9..x12/x16/x17/flags"
-            );
+            true -> case (al_truthy(xcl_shim_dsts_p8e_ok(Ds)) andalso al_truthy(xcl_shim_dsts_p8e_ok(Zd))) of
+                true -> nil;
+                false -> "outlined tramp entry helper must only write x9..x12/x16/x17/flags"
+            end;
             false -> nil
         end
     end.
 
-%% Check every destination key in `ds` lies in `allowed`, else return `msg`.
+%% True when every destination key in `ds` is in `{16, 17, 80}`.
 % local
-% -spec xcl_shim_dsts_in(any(), any(), string()) -> any().
-xcl_shim_dsts_in(Ds, Allowed, Msg) ->
+% -spec xcl_shim_dsts_p7_ok(any()) -> boolean().
+xcl_shim_dsts_p7_ok(Ds) ->
     case (Ds =:= nil orelse Ds =:= []) of
-        true -> nil;
-        false -> case al_truthy(member(al_car(Ds), Allowed)) of
-            true -> xcl_shim_dsts_in(al_cdr(Ds), Allowed, Msg);
-            false -> Msg
+        true -> true;
+        false -> case al_truthy(begin
+            K = al_car(Ds),
+            ((K =:= 16) orelse (K =:= 17) orelse (K =:= 80))
+        end) of
+            true -> xcl_shim_dsts_p7_ok(al_cdr(Ds));
+            false -> nil
+        end
+    end.
+
+%% True when every destination key in `ds` is in `{9, 10, 11, 12, 16, 17, 80}`.
+% local
+% -spec xcl_shim_dsts_p8e_ok(any()) -> boolean().
+xcl_shim_dsts_p8e_ok(Ds) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            K = al_car(Ds),
+            (((K >= 9) andalso (K =< 12)) orelse (K =:= 16) orelse (K =:= 17) orelse (K =:= 80))
+        end) of
+            true -> xcl_shim_dsts_p8e_ok(al_cdr(Ds));
+            false -> nil
         end
     end.
 
@@ -1583,21 +1706,18 @@ xcl_shim_call_clob(A64) ->
 % -spec xcl_shim_kill_below_sp(any(), boolean(), integer()) -> any().
 xcl_shim_kill_below_sp(St, SpOk, SpOff) ->
     Cm = al_at(St, 1),
-    Cm1 = xav_list_fold(
-        fun(Acc, C) -> case ((C >= 0) andalso ((not al_truthy(SpOk)) orelse (xcl_coff(C) < SpOff))) of
-                true -> maps:remove(C, Acc);
-                false -> case ((C =:= -3) andalso
-                    al_truthy(begin
-                        V = maps:get(-3, Acc, nil),
-                        ((not al_truthy(SpOk)) orelse ((xcl_k(V) =:= 5) andalso (xcl_splo(V) < SpOff)))
-                    end)) of
-                    true -> maps:remove(-3, Acc);
-                    false -> Acc
-                end
-            end end,
-        Cm,
-        maps:keys(Cm)
-    ),
+    Cm1 = case (al_len(Cm) =:= 0) of
+        true -> Cm;
+        false ->
+            al_map_fold(fun(Acc, C, V) -> case ((C >= 0) andalso ((not al_truthy(SpOk)) orelse (xcl_coff(C) < SpOff))) of
+        true -> maps:remove(C, Acc);
+        false -> case ((C =:= -3) andalso
+            ((not al_truthy(SpOk)) orelse ((xcl_k(V) =:= 5) andalso (xcl_splo(V) < SpOff)))) of
+            true -> maps:remove(-3, Acc);
+            false -> Acc
+        end
+    end end, Cm, Cm)
+    end,
     al_vec([al_at(St, 0), Cm1]).
 
 %% Exact argument register keys read by a C-ABI export (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}).
@@ -1673,16 +1793,15 @@ xcl_shim_tramp_exit_ok(St, Lo) ->
                 [16, 24, 80, 96, 128]
             )) of
                 true ->
-                    xav_list_all_p(
-                        fun(C) -> case (((C >= xcl_ckey(Lo)) andalso (C =< xcl_ckey(al_wrap((Lo + 119))))) orelse
-                                ((C >= xcl_ckey(al_wrap((Lo + 128)))) andalso (C =< xcl_ckey(al_wrap((Lo + 135)))))) of
-                                true ->
-                                    V = maps:get(C, al_at(St, 1), nil),
-                                    ((not (V =:= 2)) andalso (not (V =:= 15)) andalso (not al_truthy(xcl_verdict_p(V))));
-                                false -> true
-                            end end,
-                        maps:keys(al_at(St, 1))
-                    );
+                    al_map_fold(fun(Ok, C, V) -> case al_truthy(Ok) of
+        true ->
+            case (((C >= xcl_ckey(Lo)) andalso (C =< xcl_ckey(al_wrap((Lo + 119))))) orelse
+                ((C >= xcl_ckey(al_wrap((Lo + 128)))) andalso (C =< xcl_ckey(al_wrap((Lo + 135)))))) of
+                true -> ((not (V =:= 2)) andalso (not (V =:= 15)) andalso (not al_truthy(xcl_verdict_p(V))));
+                false -> true
+            end;
+        false -> nil
+    end end, true, al_at(St, 1));
                 false -> nil
             end;
         false -> nil
@@ -1714,7 +1833,7 @@ xcl_shim_step_call(St, Ins, Cx) ->
             true -> 0;
             false -> 8
         end)),
-    Cs = xcl_sec_keys_c(St, maps:keys(al_at(St, 1)), nil),
+    Cs = xcl_sec_cells(St),
     VecKs = xcl_sec_keys(St, al_at(maps:get("av", Cx, nil), 2), nil),
     GprKs = xcl_sec_keys(
         St,
@@ -2062,10 +2181,10 @@ xcl_shim_prop_catch(Cx, I, Ins, StPost) ->
     Ci = xcl_rv(StPost, 86),
     Ci2 = xcl_rv(StPost, 88),
     case (not ((Pk =:= 6) andalso
-        al_truthy(member(
-            Ck,
-            ['ffi-box', 'ffi-unbox', export, 'export-open', 'cleanup-err', 'cleanup-arena', 'cleanup-unw']
-        )) andalso
+        al_truthy(case Ck of
+            AlCase_1 when AlCase_1 =:= 'ffi-box'; AlCase_1 =:= 'ffi-unbox'; AlCase_1 =:= export; AlCase_1 =:= 'export-open'; AlCase_1 =:= 'cleanup-err'; AlCase_1 =:= 'cleanup-arena'; AlCase_1 =:= 'cleanup-unw' -> true;
+            _ -> nil
+        end) andalso
         (Ci >= 0))) of
         true -> Cx;
         false ->
@@ -2114,7 +2233,7 @@ xcl_shim_step_syscall(St, I, Cx) ->
         (al_at(I1, 2) =:= [7]) andalso
         (al_at(I1, 9) =:= 4097) andalso
         (xcl_rv(St, 6) =:= 43)),
-    Cs = xcl_sec_keys_c(St, maps:keys(al_at(St, 1)), nil),
+    Cs = xcl_sec_cells(St),
     Vs = xcl_sec_keys(St, al_at(maps:get("av", Cx, nil), 2), nil),
     Gs = xcl_sec_keys(St, xcl_range(0, 16, [80]), nil),
     St1 = xcl_set(
@@ -2516,6 +2635,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

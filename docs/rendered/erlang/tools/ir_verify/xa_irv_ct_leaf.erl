@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 153 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_load_ex/5, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_store_ex/6, xcl_store_pol/6, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_mload_ex/5, xcl_saddr_err/2, xcl_addi_v/2, xcl_addi_v_ex/3, xcl_add2_v/2, xcl_lea_v/2, xcl_lea_v_ex/3, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret_ecc/3, xcl_ret_trap/3, xcl_ret_ext/3, xcl_ret_base/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_resolve_ex/10, xcl_x64_ecc_leaves/0, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_audit_ex/10, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_adx/6, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/5, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_ptload_ok/9, xcl_syms/11, xcl_elf/1, xcl_report/4, xcl_run_syms/9, xcl_run_elf/2, xcl_run_hex/3]).
+-export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_load_ex/5, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_store/5, xcl_store_ex/6, xcl_store_pol/6, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_mload_ex/5, xcl_saddr_err/2, xcl_addi_v/2, xcl_addi_v_ex/3, xcl_add2_v/2, xcl_lea_v/2, xcl_lea_v_ex/3, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret_ecc/3, xcl_ret_trap/3, xcl_ret_ext/3, xcl_ret_base/3, xcl_ret/3, xcl_sec_cells/1, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_resolve_ex/10, xcl_x64_ecc_leaves/0, xcl_x64_ecc_map/0, xcl_policy_with/4, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_audit_ex/10, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_adx/6, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/5, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_ptload_ok/9, xcl_syms/11, xcl_elf/1, xcl_report/4, xcl_run_syms/12, xcl_run_elf/2, xcl_run_hex/3]).
 
 %% Public value with unsigned upper bound ub (-1 = unbounded; bounds past 2^32 widen to unbounded).
 % -spec xcl_pv(integer()) -> integer().
@@ -196,35 +196,32 @@ xcl_set_args(St, Args) ->
         false -> xcl_set_args(xcl_set(St, al_car(al_car(Args)), al_cdr(al_car(Args))), al_cdr(Args))
     end.
 
-%% Pointwise join (widening when w) of frame cells over keys ks.
+%% Pointwise join (widening when w) of frame cell maps `a` and `b` without `map-keys` sorting.
 %% Enforce lattice: public < absent (unwritten -> secret on read) < 2 (secret-written -> must wipe on ret).
-% -spec xcl_cjoin_keys(any(), any(), any(), any(), boolean()) -> any().
-xcl_cjoin_keys(Ks, Acc, A, B, W) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
+% local
+% -spec xcl_cjoin_maps(any(), any(), boolean()) -> any().
+xcl_cjoin_maps(A, B, W) ->
+    case (A =:= B) of
+        true -> A;
         false ->
-            C = al_car(Ks),
-            Ha = maps:is_key(C, A),
-            Hb = maps:is_key(C, B),
-            case (al_truthy(Ha) andalso al_truthy(Hb)) of
-                true -> X = maps:get(C, A, nil),
-                Y = maps:get(C, B, nil),
-                xcl_cjoin_keys(
-                    al_cdr(Ks),
-                    al_put(Acc, C, case al_truthy(W) of
-                        true -> xcl_widen(X, Y);
-                        false -> xcl_join(X, Y)
-                    end),
-                    A,
-                    B,
-                    W
-                );
-                false -> case ((al_truthy(Ha) andalso (maps:get(C, A, nil) =:= 2)) orelse
-                    (al_truthy(Hb) andalso (maps:get(C, B, nil) =:= 2))) of
-                    true -> xcl_cjoin_keys(al_cdr(Ks), al_put(Acc, C, 2), A, B, W);
-                    false -> xcl_cjoin_keys(al_cdr(Ks), Acc, A, B, W)
-                end
-            end
+            S1 = al_map_fold(fun(Acc, C, X) -> case maps:is_key(C, B) of
+        true -> Y = maps:get(C, B, nil),
+        al_put(Acc, C, case (X =:= Y) of
+    true -> X;
+    false -> case al_truthy(W) of
+        true -> xcl_widen(X, Y);
+        false -> xcl_join(X, Y)
+    end
+end);
+        false -> case (X =:= 2) of
+            true -> al_put(Acc, C, 2);
+            false -> Acc
+        end
+    end end, #{}, A),
+            al_map_fold(fun(Acc_1, C_1, Y_1) -> case (maps:is_key(C_1, A) orelse (not (Y_1 =:= 2))) of
+        true -> Acc_1;
+        false -> al_put(Acc_1, C_1, 2)
+    end end, S1, B)
     end.
 
 %% Pointwise join of register keys i..80 into the i64-vec acc.
@@ -306,13 +303,7 @@ xcl_sjoin(A, B, W) ->
             false -> -1
         end
     ),
-    Cs = xcl_cjoin_keys(
-        maps:keys(al_at(B, 1)),
-        xcl_cjoin_keys(maps:keys(al_at(A, 1)), #{}, al_at(A, 1), al_at(B, 1), W),
-        al_at(A, 1),
-        al_at(B, 1),
-        W
-    ),
+    Cs = xcl_cjoin_maps(al_at(A, 1), al_at(B, 1), W),
     al_vec([R6, Cs]).
 
 %% True when register vectors agree on keys i..88.
@@ -326,26 +317,25 @@ xcl_req(Ra, Rb, I) ->
         end
     end.
 
-%% True when every cell of map a has the same value in b (-1 sentinel keeps absent distinct from public 1).
-% -spec xcl_ceq(any(), any(), any()) -> boolean().
-xcl_ceq(Ks, A, B) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> true;
-        false -> case (al_map_get_or(A, al_car(Ks), -1) =:= al_map_get_or(B, al_car(Ks), -1)) of
-            true -> xcl_ceq(al_cdr(Ks), A, B);
-            false -> nil
-        end
-    end.
-
-%% State equality.
+%% State equality without `map-keys` allocation/sorting.
 % -spec xcl_seq(any(), any()) -> boolean().
 xcl_seq(A, B) ->
+    Ma = al_at(A, 1),
+    Mb = al_at(B, 1),
     case al_truthy(xcl_req(al_at(A, 0), al_at(B, 0), 0)) of
         true ->
-            case al_truthy(xcl_ceq(maps:keys(al_at(A, 1)), al_at(A, 1), al_at(B, 1))) of
-                true ->
-                    xcl_ceq(maps:keys(al_at(B, 1)), al_at(B, 1), al_at(A, 1));
-                false -> nil
+            case (Ma =:= Mb) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (al_len(Ma) =:= al_len(Mb)) of
+                        true ->
+                            al_map_fold(fun(Ok, K, Va) -> case al_truthy(Ok) of
+        true ->
+            (maps:is_key(K, Mb) andalso (Va =:= maps:get(K, Mb, nil)));
+        false -> nil
+    end end, true, Ma);
+                        false -> nil
+                    end
             end;
         false -> nil
     end.
@@ -642,15 +632,8 @@ xcl_smear(St, Sp, V) ->
         false -> 0
     end,
     St1 = xcl_cstore(St, xcl_ckey(Lo), al_wrap((xcl_ckey(0) - 1)), Lo, 0, V, nil),
-    xcl_smear_keys(St1, maps:keys(al_at(St1, 1)), V).
-
-%% Join v into every cell of ks.
-% -spec xcl_smear_keys(any(), any(), integer()) -> any().
-xcl_smear_keys(St, Ks, V) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> St;
-        false -> xcl_smear_keys(xcl_cput(St, al_car(Ks), xcl_join(xcl_cget(St, al_car(Ks)), V)), al_cdr(Ks), V)
-    end.
+    Cm = al_at(St1, 1),
+    al_vec([al_at(St1, 0), al_map_fold(fun(Acc, C, Cv) -> al_put(Acc, C, xcl_join(Cv, V)) end, Cm, Cm)]).
 
 %% Store v of width w at address class ea: (pair state error-or-nil).
 % -spec xcl_store(any(), any(), integer(), integer(), integer()) -> any().
@@ -966,7 +949,7 @@ xcl_cmp_slots(St, Ins, Fk) ->
     C = al_at(Ins, 10),
     case (not (C =:= nil orelse C =:= [])) of
         true -> xcl_set(xcl_set(xcl_set(St, 81, al_at(C, 0)), 82, al_at(C, 1)), 83, al_at(C, 2));
-        false -> case al_truthy(member(Fk, al_at(Ins, 2))) of
+        false -> case al_truthy(xcl_int_in_p(Fk, al_at(Ins, 2))) of
             true -> xcl_set(St, 81, -1);
             false -> St
         end
@@ -1837,21 +1820,18 @@ xcl_cond_chk(Cx, I, Ins, St, Prev) ->
                 true -> [Cx];
                 false -> case ((not (Prev =:= nil orelse Prev =:= [])) andalso
                     al_truthy(al_at(Prev, 7)) andalso
-                    al_truthy(member(Key, al_at(Prev, 2))) andalso
+                    al_truthy(xcl_int_in_p(Key, al_at(Prev, 2))) andalso
                     (al_at(maps:get("pol", Cx, nil), 1) > 0) andalso
-                    al_truthy(case (maps:get("arch", Cx, nil) =:= "aarch64") of
-                        true ->
-                            case al_truthy(member(al_at(Ins, 9), [10, 11])) of
-                                true ->
-                                    (not maps:is_key(I, maps:get("lead", Cx, nil)));
-                                false -> nil
-                            end;
-                        false ->
-                            case al_truthy(member(al_at(Ins, 9), [5, 6])) of
-                                true ->
-                                    (not maps:is_key(I, maps:get("lead", Cx, nil)));
-                                false -> nil
-                            end
+                    al_truthy(begin
+                        Cls = al_at(Ins, 9),
+                        case (not maps:is_key(I, maps:get("lead", Cx, nil))) of
+                            true ->
+                                case (maps:get("arch", Cx, nil) =:= "aarch64") of
+                                    true -> ((Cls =:= 10) orelse (Cls =:= 11));
+                                    false -> ((Cls =:= 5) orelse (Cls =:= 6))
+                                end;
+                            false -> nil
+                        end
                     end) andalso
                     al_truthy(xcl_cc_verdict(Cx, I, Ins, St, Key))) of
                     true -> al_cons(al_put(Cx, "vd", al_put(maps:get("vd", Cx, nil), I, true)), true);
@@ -2090,7 +2070,7 @@ xcl_ret_trap(Cx, I, St) ->
     end,
     Gs = xcl_sec_keys(St, xcl_range(0, Lim, [80]), nil),
     Vs = xcl_sec_keys(St, al_at(Av, 2), nil),
-    Cs = xcl_sec_keys_c(St, maps:keys(al_at(St, 1)), nil),
+    Cs = xcl_sec_cells(St),
     Cx1 = case (Gs =:= nil orelse Gs =:= []) of
         true -> Cx0;
         false -> xcl_err_k(Cx0, I, "trap-gpr", "secret left in GPR or flags at trap")
@@ -2141,7 +2121,7 @@ xcl_ret_base(Cx, I, St) ->
         false -> Cx0
     end,
     Cx1_1 = xcl_shim_cs_check(xcl_ret_ecc(Cx1, I, St), I, St),
-    Vs = xcl_sec_keys(St, (maps:get("wipe-gprs", Cx, nil) ++ al_at(Av, 2)), nil),
+    Vs = xcl_sec_keys(St, al_at(Av, 2), xcl_sec_keys(St, maps:get("wipe-gprs", Cx, nil), nil)),
     Cx2 = case (Vs =:= nil orelse Vs =:= []) of
         true -> Cx1_1;
         false ->
@@ -2152,7 +2132,7 @@ xcl_ret_base(Cx, I, St) ->
                 ("missing zeroization: secret left in " ++ string_join(xcl_mapl(fun(K) -> xcl_kname(Cx, K) end, Vs), ",") ++ " at ret")
             )
     end,
-    Cs = xcl_sec_keys_c(St, maps:keys(al_at(St, 1)), nil),
+    Cs = xcl_sec_cells(St),
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Cx2;
         false ->
@@ -2242,20 +2222,12 @@ xcl_ret(Cx, I, St) ->
         end
     end.
 
-%% Secret frame cells among ks.
-xcl_sec_keys_c(St, Ks, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            xcl_sec_keys_c(
-                St,
-                al_cdr(Ks),
-                case (xcl_cget(St, al_car(Ks)) =:= 2) of
-                    true -> al_cons(al_car(Ks), Acc);
-                    false -> Acc
-                end
-            )
-    end.
+%% Secret frame cells in `st`'s cell map via `map-fold` (zero `map-keys` sort).
+xcl_sec_cells(St) ->
+    al_map_fold(fun(Acc, C, V) -> case (V =:= 2) of
+        true -> al_cons(C, Acc);
+        false -> Acc
+    end end, nil, al_at(St, 1)).
 
 %% "entry_sp-0x..+0x.." span of cells cs.
 % -spec xcl_cell_span(any()) -> string().
@@ -2589,11 +2561,23 @@ xcl_x64_ecc_leaves() ->
         "rt_mont_rmodn_hw"
     ].
 
-%% Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-%% probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
-%% pointer arguments with the ECC register and flag scrub.
-% -spec xcl_policy(string(), string()) -> any().
-xcl_policy(Arch, Name) ->
+%% Build single-source-of-truth HAMT set directly from `xcl-x64-ecc-leaves` (O(1) membership, zero duplication).
+% -spec xcl_x64_ecc_map() -> xai_str_set().
+xcl_x64_ecc_map() ->
+    xav_list_fold(fun(M, S) -> al_put(M, S, true) end, #{}, xcl_x64_ecc_leaves()).
+
+%% True when `name` is in `xcl-x64-ecc-leaves` (O(1) via precomputed `emap` when non-nil, else single-source list scan).
+% local
+% -spec xcl_x64_ecc_leaf_p(string(), any()) -> boolean().
+xcl_x64_ecc_leaf_p(Name, Emap) ->
+    case is_map(Emap) of
+        true -> maps:is_key(Name, Emap);
+        false -> (not al_null(member(Name, xcl_x64_ecc_leaves())))
+    end.
+
+%% Policy of a known leaf using precomputed single-source maps `(emap, smap)` when non-nil, or nil for unknown symbols.
+% -spec xcl_policy_with(string(), string(), any(), any()) -> any().
+xcl_policy_with(Arch, Name, Emap, Smap) ->
     Tbl = case (Arch =:= "aarch64") of
         true ->
             [
@@ -2665,15 +2649,22 @@ xcl_policy(Arch, Name) ->
     case ((Arch =:= "x86-64") andalso
         ((Name =:= "rt_ecc_hw_probe") orelse (Name =:= "rt_modexp_hw_probe"))) of
         true -> al_vec([0, 0]);
-        false -> case ((Arch =:= "x86-64") andalso al_truthy(member(Name, xcl_x64_ecc_leaves()))) of
+        false -> case ((Arch =:= "x86-64") andalso al_truthy(xcl_x64_ecc_leaf_p(Name, Emap))) of
             true -> al_vec([3, 0]);
             false -> P = xcl_policy_find(Tbl, Name),
             case (P =:= nil orelse P =:= []) of
-                true -> xcl_shim_policy(Arch, Name);
+                true -> xcl_shim_policy_with(Arch, Name, Smap);
                 false -> P
             end
         end
     end.
+
+%% Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
+%% probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+%% pointer arguments with the ECC register and flag scrub.
+% -spec xcl_policy(string(), string()) -> any().
+xcl_policy(Arch, Name) ->
+    xcl_policy_with(Arch, Name, nil, nil).
 
 %% Linear lookup in a policy table.
 % -spec xcl_policy_find(any(), string()) -> any().
@@ -3015,7 +3006,7 @@ xcl_audit_ex(Code, P, Size, Addr, Arch, Sym, Pol, Asym, Relas, SymShndx) ->
             end
         end
     end,
-    Nv = xav_list_len(maps:keys(maps:get("vd", Cx_1, nil))),
+    Nv = al_len(maps:get("vd", Cx_1, nil)),
     Errs0 = xcl_mapl(
         fun(E) -> (Sym ++ E) end,
         xav_append_fast(
@@ -4218,7 +4209,7 @@ xcl_x86_sse(Code, P0, Q, End, Pf, Rex, B) ->
     end,
     Rb = ((Rex band 4) =:= al_wrap(((Rex band 1) bsl 2))),
     case ((Pf =:= 1) andalso
-        al_truthy(member(B, [239])) andalso
+        (B =:= 239) andalso
         al_truthy(xcl_same_rr(Code, Q, End)) andalso
         al_truthy(Rb)) of
         true -> xcl_pub(
@@ -4233,7 +4224,10 @@ xcl_x86_sse(Code, P0, Q, End, Pf, Rex, B) ->
             "pxor"
         );
         false -> case ((Pf =:= 1) andalso
-            al_truthy(member(B, [212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102]))) of
+            al_truthy(case B of
+                AlCase_1 when AlCase_1 =:= 212; AlCase_1 =:= 219; AlCase_1 =:= 223; AlCase_1 =:= 235; AlCase_1 =:= 239; AlCase_1 =:= 254; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 98; AlCase_1 =:= 106; AlCase_1 =:= 97; AlCase_1 =:= 105; AlCase_1 =:= 244; AlCase_1 =:= 118; AlCase_1 =:= 102 -> true;
+                _ -> nil
+            end)) of
             true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sse", nil, nil, nil);
             false -> case (((Pf =:= 1) orelse (Pf =:= 4)) andalso (B =:= 111)) of
                 true -> xcl_xop(Code, P0, Q, End, Rex, 1, 16, 0, "movdqu", nil, nil, nil);
@@ -4308,7 +4302,11 @@ xcl_x86_0f38(Code, P0, Q, End, Pf, Rex) ->
             B = al_at(Code, Q),
             case ((B =:= 246) andalso ((Pf =:= 1) orelse (Pf =:= 4))) of
                 true -> xcl_x86_adx(Code, P0, Q, End, Pf, Rex);
-                false -> case ((Pf =:= 1) andalso al_truthy(member(B, [0, 220, 221, 222, 223, 4, 11, 28, 29, 30]))) of
+                false -> case ((Pf =:= 1) andalso
+                    al_truthy(case B of
+                        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 220; AlCase_1 =:= 221; AlCase_1 =:= 222; AlCase_1 =:= 223; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 30 -> true;
+                        _ -> nil
+                    end)) of
                     true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 0, "sse38", nil, nil, nil);
                     false -> case ((Pf =:= 1) andalso (B =:= 219)) of
                         true -> xcl_xop(Code, P0, Q, End, Rex, 1, 16, 0, "aesimc", nil, nil, nil);
@@ -4337,7 +4335,11 @@ xcl_x86_0f3a(Code, P0, Q, End, Pf, Rex) ->
         true -> xcl_bad(0, "truncated");
         false ->
             B = al_at(Code, Q),
-            case ((Pf =:= 1) andalso al_truthy(member(B, [15, 68, 14]))) of
+            case ((Pf =:= 1) andalso
+                al_truthy(case B of
+                    AlCase_1 when AlCase_1 =:= 15; AlCase_1 =:= 68; AlCase_1 =:= 14 -> true;
+                    _ -> nil
+                end)) of
                 true -> xcl_xop(Code, P0, Q, End, Rex, 0, 16, 1, "sse3a", nil, nil, nil);
                 false -> case ((Pf =:= 1) andalso (B =:= 223)) of
                     true -> xcl_xop(Code, P0, Q, End, Rex, 1, 16, 1, "aeskeygenassist", nil, nil, nil);
@@ -4416,30 +4418,14 @@ xcl_vk(N, L) ->
 % -spec xcl_vex_form(integer(), integer(), integer()) -> integer().
 xcl_vex_form(Mm, Pp, O) ->
     case ((Mm =:= 1) andalso (Pp =:= 1)) of
-        true -> case al_truthy(member(
-            O,
-            [212, 219, 223, 235, 239, 254, 250, 251, 108, 109, 98, 106, 97, 105, 244, 118, 102, 252, 213, 214]
-        )) of
-            true -> case (O =:= 214) of
-                true -> 4;
-                false -> 1
-            end;
-            false -> case ((O =:= 111) orelse (O =:= 112)) of
-                true -> 2;
-                false -> case al_truthy(member(O, [113, 114, 115])) of
-                    true -> 3;
-                    false -> case (O =:= 127) of
-                        true -> 4;
-                        false -> case (O =:= 110) of
-                            true -> 9;
-                            false -> case (O =:= 126) of
-                                true -> 10;
-                                false -> 0
-                            end
-                        end
-                    end
-                end
-            end
+        true -> case O of
+            AlCase_1 when AlCase_1 =:= 212; AlCase_1 =:= 219; AlCase_1 =:= 223; AlCase_1 =:= 235; AlCase_1 =:= 239; AlCase_1 =:= 254; AlCase_1 =:= 250; AlCase_1 =:= 251; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 98; AlCase_1 =:= 106; AlCase_1 =:= 97; AlCase_1 =:= 105; AlCase_1 =:= 244; AlCase_1 =:= 118; AlCase_1 =:= 102; AlCase_1 =:= 252; AlCase_1 =:= 213 -> 1;
+            AlCase_2 when AlCase_2 =:= 214; AlCase_2 =:= 127 -> 4;
+            AlCase_3 when AlCase_3 =:= 111; AlCase_3 =:= 112 -> 2;
+            AlCase_4 when AlCase_4 =:= 113; AlCase_4 =:= 114; AlCase_4 =:= 115 -> 3;
+            110 -> 9;
+            126 -> 10;
+            _ -> 0
         end;
         false -> case ((Mm =:= 1) andalso (Pp =:= 2)) of
             true -> case ((O =:= 111) orelse (O =:= 126)) of
@@ -4461,33 +4447,22 @@ xcl_vex_form(Mm, Pp, O) ->
                     end
                 end;
                 false -> case ((Mm =:= 2) andalso (Pp =:= 1)) of
-                    true -> case al_truthy(member(
-                        O,
-                        [0, 220, 221, 222, 223, 40, 64, 54, 69, 70, 71, 11, 43, 57, 59, 61, 63, 62, 4, 28, 29, 30]
-                    )) of
-                        true -> 1;
-                        false -> case al_truthy(member(O, [88, 89, 90, 37, 24, 25, 32, 33, 35, 36])) of
-                            true -> 2;
-                            false -> case (O =:= 23) of
-                                true -> 5;
-                                false -> 0
-                            end
-                        end
+                    true -> case O of
+                        AlCase_5 when AlCase_5 =:= 0; AlCase_5 =:= 220; AlCase_5 =:= 221; AlCase_5 =:= 222; AlCase_5 =:= 223; AlCase_5 =:= 40; AlCase_5 =:= 64; AlCase_5 =:= 54; AlCase_5 =:= 69; AlCase_5 =:= 70; AlCase_5 =:= 71; AlCase_5 =:= 11; AlCase_5 =:= 43; AlCase_5 =:= 57; AlCase_5 =:= 59; AlCase_5 =:= 61; AlCase_5 =:= 63; AlCase_5 =:= 62; AlCase_5 =:= 4; AlCase_5 =:= 28; AlCase_5 =:= 29; AlCase_5 =:= 30 -> 1;
+                        AlCase_6 when AlCase_6 =:= 88; AlCase_6 =:= 89; AlCase_6 =:= 90; AlCase_6 =:= 37; AlCase_6 =:= 24; AlCase_6 =:= 25; AlCase_6 =:= 32; AlCase_6 =:= 33; AlCase_6 =:= 35; AlCase_6 =:= 36 -> 2;
+                        23 -> 5;
+                        _ -> 0
                     end;
                     false -> case ((Mm =:= 2) andalso (Pp =:= 0) andalso (O =:= 242)) of
                         true -> 7;
                         false -> case ((Mm =:= 2) andalso (Pp =:= 3) andalso (O =:= 246)) of
                             true -> 8;
                             false -> case ((Mm =:= 3) andalso (Pp =:= 1)) of
-                                true -> case al_truthy(member(O, [15, 68, 70, 56, 2, 14, 0, 1])) of
-                                    true -> case (O =< 1) of
-                                        true -> 2;
-                                        false -> 1
-                                    end;
-                                    false -> case (O =:= 57) of
-                                        true -> 4;
-                                        false -> 0
-                                    end
+                                true -> case O of
+                                    AlCase_7 when AlCase_7 =:= 0; AlCase_7 =:= 1 -> 2;
+                                    AlCase_8 when AlCase_8 =:= 15; AlCase_8 =:= 68; AlCase_8 =:= 70; AlCase_8 =:= 56; AlCase_8 =:= 2; AlCase_8 =:= 14 -> 1;
+                                    57 -> 4;
+                                    _ -> 0
                                 end;
                                 false -> case ((Mm =:= 3) andalso (Pp =:= 3) andalso (O =:= 240)) of
                                     true -> 6;
@@ -4732,33 +4707,32 @@ xcl_evex_form(Mm, Pp, O, Ll, W) ->
     Fv = al_wrap((16 bsl (Ll band 63))),
     W1 = (not (W =:= 0)),
     case ((Mm =:= 1) andalso (Pp =:= 1)) of
-        true -> case al_truthy(member(O, [239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251])) of
-            true -> al_cons(1, Fv);
-            false -> case ((O =:= 111) orelse (O =:= 112)) of
-                true -> al_cons(2, Fv);
-                false -> case al_truthy(member(O, [113, 114, 115])) of
-                    true -> al_cons(3, Fv);
-                    false -> case (O =:= 127) of
-                        true -> al_cons(4, Fv);
-                        false -> case ((O =:= 214) andalso (Ll =:= 0) andalso al_truthy(W1)) of
-                            true -> al_cons(4, 8);
-                            false -> case ((O =:= 110) andalso (Ll =:= 0)) of
-                                true -> al_cons(9, case al_truthy(W1) of
+        true -> case O of
+            AlCase_1 when AlCase_1 =:= 239; AlCase_1 =:= 254; AlCase_1 =:= 212; AlCase_1 =:= 219; AlCase_1 =:= 235; AlCase_1 =:= 223; AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 98; AlCase_1 =:= 106; AlCase_1 =:= 244; AlCase_1 =:= 250; AlCase_1 =:= 251 -> al_cons(1, Fv);
+            AlCase_2 when AlCase_2 =:= 111; AlCase_2 =:= 112 -> al_cons(2, Fv);
+            AlCase_3 when AlCase_3 =:= 113; AlCase_3 =:= 114; AlCase_3 =:= 115 -> al_cons(3, Fv);
+            127 -> al_cons(4, Fv);
+            214 -> case ((Ll =:= 0) andalso al_truthy(W1)) of
+                true -> al_cons(4, 8);
+                false -> al_cons(0, 0)
+            end;
+            110 -> case (Ll =:= 0) of
+                true ->
+                    al_cons(9, case al_truthy(W1) of
     true -> 8;
     false -> 4
 end);
-                                false -> case ((O =:= 126) andalso (Ll =:= 0)) of
-                                    true -> al_cons(10, case al_truthy(W1) of
+                false -> al_cons(0, 0)
+            end;
+            126 -> case (Ll =:= 0) of
+                true ->
+                    al_cons(10, case al_truthy(W1) of
     true -> 8;
     false -> 4
 end);
-                                    false -> al_cons(0, 0)
-                                end
-                            end
-                        end
-                    end
-                end
-            end
+                false -> al_cons(0, 0)
+            end;
+            _ -> al_cons(0, 0)
         end;
         false -> case ((Mm =:= 1) andalso (Pp =:= 2)) of
             true -> case (O =:= 111) of
@@ -4772,38 +4746,34 @@ end);
                 end
             end;
             false -> case ((Mm =:= 2) andalso (Pp =:= 1)) of
-                true -> case al_truthy(member(O, [0, 220, 221, 222, 223, 64, 180, 181])) of
-                    true -> al_cons(1, Fv);
-                    false -> case ((O =:= 88) andalso (not al_truthy(W1))) of
+                true -> case O of
+                    AlCase_4 when AlCase_4 =:= 0; AlCase_4 =:= 220; AlCase_4 =:= 221; AlCase_4 =:= 222; AlCase_4 =:= 223; AlCase_4 =:= 64; AlCase_4 =:= 180; AlCase_4 =:= 181 -> al_cons(1, Fv);
+                    88 -> case (not al_truthy(W1)) of
                         true -> al_cons(2, 4);
-                        false -> case ((O =:= 89) andalso al_truthy(W1)) of
-                            true -> al_cons(2, 8);
-                            false -> case ((O =:= 90) andalso (Ll > 0)) of
-                                true -> al_cons(2, 16);
-                                false -> al_cons(0, 0)
-                            end
-                        end
-                    end
+                        false -> al_cons(0, 0)
+                    end;
+                    89 -> case al_truthy(W1) of
+                        true -> al_cons(2, 8);
+                        false -> al_cons(0, 0)
+                    end;
+                    90 -> case (Ll > 0) of
+                        true -> al_cons(2, 16);
+                        false -> al_cons(0, 0)
+                    end;
+                    _ -> al_cons(0, 0)
                 end;
                 false -> case ((Mm =:= 3) andalso (Pp =:= 1)) of
-                    true -> case al_truthy(member(O, [68, 37, 67, 3, 15])) of
-                        true -> al_cons(1, Fv);
-                        false -> case ((O =:= 0) andalso (Ll > 0) andalso al_truthy(W1)) of
+                    true -> case O of
+                        AlCase_5 when AlCase_5 =:= 68; AlCase_5 =:= 37; AlCase_5 =:= 67; AlCase_5 =:= 3; AlCase_5 =:= 15 -> al_cons(1, Fv);
+                        0 -> case ((Ll > 0) andalso al_truthy(W1)) of
                             true -> al_cons(2, Fv);
-                            false -> case (O =:= 56) of
-                                true -> al_cons(1, 16);
-                                false -> case (O =:= 58) of
-                                    true -> al_cons(1, 32);
-                                    false -> case (O =:= 57) of
-                                        true -> al_cons(4, 16);
-                                        false -> case (O =:= 59) of
-                                            true -> al_cons(4, 32);
-                                            false -> al_cons(0, 0)
-                                        end
-                                    end
-                                end
-                            end
-                        end
+                            false -> al_cons(0, 0)
+                        end;
+                        56 -> al_cons(1, 16);
+                        58 -> al_cons(1, 32);
+                        57 -> al_cons(4, 16);
+                        59 -> al_cons(4, 32);
+                        _ -> al_cons(0, 0)
                     end;
                     false -> al_cons(0, 0)
                 end
@@ -5172,16 +5142,16 @@ xcl_report(Arch, Sym, R, Size) ->
     al_at(R, 0).
 
 %% Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
-%% transitively) before trusting its summary.
+%% transitively) before trusting its summary. Reuses `asym-all` on non-`ET_REL` ELFs.
 % local
-% -spec xcl_check_tc_helpers(string(), string(), any(), any(), boolean(), string(), any(), any()) -> any().
-xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Sym, Hs, Acc) ->
+% -spec xcl_check_tc_helpers(string(), string(), any(), any(), boolean(), string(), any(), any(), any(), any(), any()) -> any().
+xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Sym, Hs, Acc, Emap, Smap, AsymAll) ->
     case (Hs =:= nil orelse Hs =:= []) of
         true -> lists:reverse(Acc);
         false ->
             Hnm = al_car(Hs),
             He = maps:get(Hnm, Syms, nil),
-            Hpol = xcl_policy(Arch, Hnm),
+            Hpol = xcl_policy_with(Arch, Hnm, Emap, Smap),
             case ((He =:= nil orelse He =:= []) orelse
                 (not (is_tuple(He) andalso element(1, He) =:= al_vec)) orelse
                 (Hpol =:= nil orelse Hpol =:= [])) of
@@ -5193,22 +5163,22 @@ xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Sym, Hs, Acc) ->
                     EtRel,
                     Sym,
                     al_cdr(Hs),
-                    al_cons((Sym ++ ": required helper " ++ Hnm ++ " missing or invalid in ELF (cannot trust summary)"), Acc)
+                    al_cons((Sym ++ ": required helper " ++ Hnm ++ " missing or invalid in ELF (cannot trust summary)"), Acc),
+                    Emap,
+                    Smap,
+                    AsymAll
                 );
                 false -> Hsh = case (al_len(He) > 3) of
                     true -> al_at(He, 3);
                     false -> -1
                 end,
-                Hasym = xcl_addr_sym_map_sec(
-                    Syms,
-                    case al_truthy(EtRel) of
-                        true -> Hsh;
-                        false -> -1
-                    end
-                ),
+                Hasym = case al_truthy(EtRel) of
+                    true -> xcl_addr_sym_map_sec(Syms, Hsh);
+                    false -> AsymAll
+                end,
                 Hr = xcl_audit_ex(S, al_at(He, 0), al_at(He, 2), al_at(He, 1), Arch, Hnm, Hpol, Hasym, Relas, Hsh),
                 Sub = case (al_truthy(al_at(Hr, 0)) andalso (al_len(Hr) > 4) andalso al_pairp(al_at(Hr, 4))) of
-                    true -> xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Hnm, al_at(Hr, 4), nil);
+                    true -> xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Hnm, al_at(Hr, 4), nil, Emap, Smap, AsymAll);
                     false -> nil
                 end,
                 Acc1 = case al_truthy(al_at(Hr, 0)) of
@@ -5219,14 +5189,14 @@ xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Sym, Hs, Acc) ->
                         end;
                     false -> al_cons((Sym ++ ": called helper " ++ Hnm ++ " failed helper verification (fail closed)"), Acc)
                 end,
-                xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Sym, al_cdr(Hs), Acc1)
+                xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Sym, al_cdr(Hs), Acc1, Emap, Smap, AsymAll)
             end
     end.
 
 %% Audit each name of names found in syms; missing names fail when required.
 % !caps: !io
-% -spec xcl_run_syms(string(), string(), any(), any(), boolean(), any(), boolean(), boolean(), integer()) -> {boolean(), integer()}.
-xcl_run_syms(S, Arch, Syms, Relas, EtRel, Names, Req, Ok, Cnt) ->
+% -spec xcl_run_syms(string(), string(), any(), any(), boolean(), any(), boolean(), boolean(), integer(), any(), any(), any()) -> {boolean(), integer()}.
+xcl_run_syms(S, Arch, Syms, Relas, EtRel, Names, Req, Ok, Cnt, Emap, Smap, AsymAll) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> al_cons(Ok, Cnt);
         false ->
@@ -5236,17 +5206,43 @@ xcl_run_syms(S, Arch, Syms, Relas, EtRel, Names, Req, Ok, Cnt) ->
                 true -> case al_truthy(Req) of
                     true ->
                         print(("CT-LEAF FAIL " ++ Arch ++ " " ++ Nm ++ ": symbol not found")),
-                        xcl_run_syms(S, Arch, Syms, Relas, EtRel, al_cdr(Names), Req, nil, Cnt);
-                    false -> xcl_run_syms(S, Arch, Syms, Relas, EtRel, al_cdr(Names), Req, Ok, Cnt)
+                        xcl_run_syms(S, Arch, Syms, Relas, EtRel, al_cdr(Names), Req, nil, Cnt, Emap, Smap, AsymAll);
+                    false -> xcl_run_syms(S, Arch, Syms, Relas, EtRel, al_cdr(Names), Req, Ok, Cnt, Emap, Smap, AsymAll)
                 end;
                 false -> case (E =:= dup) of
                     true -> print(("CT-LEAF FAIL " ++ Arch ++ " " ++ Nm ++ ": duplicate executable symbol definitions")),
-                    xcl_run_syms(S, Arch, Syms, Relas, EtRel, al_cdr(Names), Req, nil, al_wrap((Cnt + 1)));
+                    xcl_run_syms(
+                        S,
+                        Arch,
+                        Syms,
+                        Relas,
+                        EtRel,
+                        al_cdr(Names),
+                        Req,
+                        nil,
+                        al_wrap((Cnt + 1)),
+                        Emap,
+                        Smap,
+                        AsymAll
+                    );
                     false -> case (E =:= bad) of
                         true -> print(("CT-LEAF FAIL " ++ Arch ++ " " ++ Nm ++ ": symbol failed executable PT_LOAD/section validation")),
-                        xcl_run_syms(S, Arch, Syms, Relas, EtRel, al_cdr(Names), Req, nil, al_wrap((Cnt + 1)));
+                        xcl_run_syms(
+                            S,
+                            Arch,
+                            Syms,
+                            Relas,
+                            EtRel,
+                            al_cdr(Names),
+                            Req,
+                            nil,
+                            al_wrap((Cnt + 1)),
+                            Emap,
+                            Smap,
+                            AsymAll
+                        );
                         false -> Pol = begin
-                            P = xcl_policy(Arch, Nm),
+                            P = xcl_policy_with(Arch, Nm, Emap, Smap),
                             case (P =:= nil orelse P =:= []) of
                                 true -> al_vec([2, 0]);
                                 false -> P
@@ -5256,16 +5252,13 @@ xcl_run_syms(S, Arch, Syms, Relas, EtRel, Names, Req, Ok, Cnt) ->
                             true -> al_at(E, 3);
                             false -> -1
                         end,
-                        Asym = xcl_addr_sym_map_sec(
-                            Syms,
-                            case al_truthy(EtRel) of
-                                true -> Shndx;
-                                false -> -1
-                            end
-                        ),
+                        Asym = case al_truthy(EtRel) of
+                            true -> xcl_addr_sym_map_sec(Syms, Shndx);
+                            false -> AsymAll
+                        end,
                         R0 = xcl_audit_ex(S, al_at(E, 0), al_at(E, 2), al_at(E, 1), Arch, Nm, Pol, Asym, Relas, Shndx),
                         Herrs = case ((al_len(R0) > 4) andalso al_pairp(al_at(R0, 4))) of
-                            true -> xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Nm, al_at(R0, 4), nil);
+                            true -> xcl_check_tc_helpers(S, Arch, Syms, Relas, EtRel, Nm, al_at(R0, 4), nil, Emap, Smap, AsymAll);
                             false -> nil
                         end,
                         R = case (Herrs =:= nil orelse Herrs =:= []) of
@@ -5281,7 +5274,10 @@ xcl_run_syms(S, Arch, Syms, Relas, EtRel, Names, Req, Ok, Cnt) ->
                             al_cdr(Names),
                             Req,
                             case al_truthy(xcl_report(Arch, Nm, R, al_at(E, 2))) of true -> Ok; false -> nil end,
-                            al_wrap((Cnt + 1))
+                            al_wrap((Cnt + 1)),
+                            Emap,
+                            Smap,
+                            AsymAll
                         )
                     end
                 end
@@ -5314,9 +5310,15 @@ xcl_run_elf(Path, Want) ->
                     Syms = al_at(Pe, 1),
                     Relas = al_at(Pe, 2),
                     EtRel = ((is_tuple(Relas) andalso element(1, Relas) =:= al_vec) andalso (al_at(Relas, 0) =:= 1)),
+                    Emap = xcl_x64_ecc_map(),
+                    Smap = xcl_shim_ops_map(),
+                    AsymAll = case al_truthy(EtRel) of
+                        true -> nil;
+                        false -> xcl_addr_sym_map_sec(Syms, -1)
+                    end,
                     R = case (Want =:= nil orelse Want =:= []) of
-                        true -> xcl_run_syms(S, Arch, Syms, Relas, EtRel, xcl_known_leaves(Arch), nil, true, 0);
-                        false -> xcl_run_syms(S, Arch, Syms, Relas, EtRel, Want, true, true, 0)
+                        true -> xcl_run_syms(S, Arch, Syms, Relas, EtRel, xcl_known_leaves(Arch), nil, true, 0, Emap, Smap, AsymAll);
+                        false -> xcl_run_syms(S, Arch, Syms, Relas, EtRel, Want, true, true, 0, Emap, Smap, AsymAll)
                     end,
                     print(
                         ("CT-LEAF SUMMARY " ++ Arch ++ " " ++ Path ++ ": " ++ al_str(al_cdr(R)) ++ " leaves audited, " ++ case al_truthy(al_car(R)) of
@@ -5399,6 +5401,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->
