@@ -1,15 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; bench/media/run.aln -- mobile media benchmark runner and oracle evidence job (design Sections 7.2, 7.4, 9, 10.2).
-;;; Usage (from the repository root):
-;;;   bench/media/run.aln <scratch-dir> [rounds] [cpu]            the oracle job first, then the timed benchmark
-;;;   bench/media/run.aln --oracles [--prebuilt-only] <scratch-dir> the oracle evidence job only
-;;;   bench/media/run.aln --golden <scratch-dir> <out-dir>        regenerate the tests/data/media golden vectors
-;;; Library sources are downloaded once at pinned tags, verified by SHA-256, and built in <scratch>/deps (or taken from
-;;; ALIEN_MEDIA_DEPS_DIR, laid out like it); they are never vendored. --prebuilt-only refuses to fetch or build.
-;;; Fixtures come from repository files at the pinned commit and must match bench/media/fixtures.manifest, which must
-;;; list exactly the inputs of the frozen 18-row W1 scored set. The timed run refuses to start without oracle evidence
-;;; from the same scratch directory, build stamp, and manifests; every scored decode and encode is compared (bytes and
-;;; geometry) by the plain and the sanitized C arms before any timing; each round rotates the arm order on a pinned CPU.
+;;; Usage: run.aln <scratch> [rounds] [cpu] | --oracles [--prebuilt-only] <scratch> | --golden <scratch> <out> | --self-test
+;;; Pinned C sources are fetched once, SHA-256 verified, and built in <scratch>/deps (or ALIEN_MEDIA_DEPS_DIR).
+;;; Timed runs require passing oracle evidence, plain + ASan/UBSan parity, and rotated rounds on a pinned CPU.
 
 (import sh :as sh)
 (import str :as s)
@@ -37,8 +30,7 @@
 ;; Per-arm configuration recorded with every result.
 (def- arm-settings () -> (map str any) (w10o/arm-settings))
 
-;; Build-time libwebp scratch cap (Section 9.1): >= largest valid Huffman/ARGB allocation (~1.31 GiB) and < ASan cap;
-;; no valid image is refused under this cap (the fault build's lower cap exercises scratch-limit refusals).
+;; Build-time libwebp scratch cap (Section 9.1): admits every valid in-limit image (~1.31 GiB) while staying under ASan.
 (def- webp-cap () -> str "1320000000")
 
 ;; Sanitizer settings of every sanitized arm.
@@ -50,12 +42,10 @@
 (def- san-flags () -> (list str)
   (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer" "-g" "-O1"))
 
-;; The resident-memory cap of every sanitized subprocess, in MiB (ASan's hard_rss_limit_mb; a sanitized process
-;; reserves shadow memory, so a virtual-memory cap cannot apply). It covers the bound of san-bound-mib.
+;; Resident-memory cap of every sanitized subprocess in MiB (ASan hard_rss_limit_mb covering san-bound-mib).
 (def- san-rss-mb () -> str "4096")
 
-;; Aggregate sanitized oracle RSS bound in MiB: inputs (128), largest sequential track (Wuffs 2049 / libpng 1536),
-;; zlib facts (65), decoder state (64), ASan shadow (288), and quarantine (256).
+;; Aggregate sanitized oracle RSS bound in MiB (inputs, largest track, zlib facts, decoder state, ASan shadow + quarantine).
 (def- san-bound-mib () -> (list (list str))
   (list (list "inputs" "128") (list "largest_track" "2049") (list "zlib_facts" "65") (list "decoder_state" "64")
         (list "asan_shadow" "288") (list "asan_quarantine" "256") (list "total" "2850")))
@@ -1236,22 +1226,19 @@
 
 ;; Finds the first whitespace-delimited token starting with pfx in xs, or nil.
 (def- gc-field-scan ((xs (list str)) (pfx str)) -> any
-  (cond ((null xs) nil)
-        ((s/starts-with (car xs) pfx) (car xs))
-        (t (gc-field-scan (cdr xs) pfx))))
+  (cond ((null xs) nil) ((s/starts-with (car xs) pfx) (car xs)) (t (gc-field-scan (cdr xs) pfx))))
 
 ;; The integer value of whitespace-delimited token NAME=<n> in text (start-of-line, space, or newline), or -1.
 (def- gc-field ((text str) (name str)) -> i64
-  (let* ((pfx (cat name "="))
-         (tok (gc-field-scan (s/split-ws text) pfx)))
+  (let* ((pfx (cat name "=")) (tok (gc-field-scan (s/split-ws text) pfx)))
     (if (null tok) -1 (let ((v (s/parse-uint (sub tok (len pfx) (len tok))))) (if (fixnump v) v -1)))))
 
 ;; ------------------------------------------------------------------------------------------------ timed rounds
+;; Maps a row group and arm name to the harness execution mode.
 (def- group-mode ((g str) (arm str)) -> str
   (cond ((equal g "png-decode") "dec-png") ((equal g "png-encode") "enc-png")
         ((equal g "vp8-decode") (if (equal arm "alien") "dec-vp8" "dec-webp"))
-        ((equal g "vp8l-decode") "dec-webp")
-        ((equal g "jpeg-decode") "dec-jpeg")
+        ((equal g "vp8l-decode") "dec-webp") ((equal g "jpeg-decode") "dec-jpeg")
         ((equal g "jpeg-encode") (if (equal arm "alien-fast") "enc-jpeg-fast" "enc-jpeg"))
         ((equal g "camera") "camera") (t "enc-webp")))
 
@@ -1261,8 +1248,7 @@
         ((or (equal g "vp8l-decode") (equal g "vp8-decode")) (list "alien" "libwebp"))
         ((equal g "jpeg-decode") (list "alien" "libjpeg-turbo" "libjpeg-turbo-c"))
         ((equal g "jpeg-encode") (list "alien" "alien-fast" "libjpeg-turbo-opt" "libjpeg-turbo-fast"))
-        ((equal g "report") (list "alien" "libpng"))
-        ((equal g "camera") (list "libyuv-reused" "libyuv-fresh"))
+        ((equal g "report") (list "alien" "libpng")) ((equal g "camera") (list "libyuv-reused" "libyuv-fresh"))
         (t (list "alien" "alien-p6" "libwebp-p0" "libwebp-p6"))))
 
 ;; Reference-only rows (design Sections 2 and 10.2): camera stages (VP8 lossy promoted to scored-rows in W8).
