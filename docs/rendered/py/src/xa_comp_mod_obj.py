@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 22 effectful]
+# [Alien pure view (python) | 218 fns, 0 structs | 22 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -232,6 +232,7 @@ def xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, exact_ffi_p, bclo_flbls):
             "rt_lib_attach_tc",
             "rt_lib_thread_detach",
             "rt_lib_thread_trim",
+            "rt_lib_trim_gc_body",
             "rt_lib_exit_maybe_trim",
             "rt_lib_shutdown",
             "rt_lib_last_error",
@@ -414,7 +415,7 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 # builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 # local
-def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, nogc, nhr_ctx, fpre, qs_p, acc):
+def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, sv_m, nogc, nhr_ctx, fpre, qs_p, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
@@ -427,14 +428,14 @@ def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td
                 None,
                 check_p,
                 ra_tgt,
-                None,
+                sv_m,
                 td,
                 nogc,
                 nhr_ctx,
                 None
             )
             if al_truthy(fpre)
-            else xa_be_x64_compile_fn_td_nhr(
+            else xa_be_x64_compile_fn_ra_sv_td_nhr(
                 head(funcs),
                 fn_lbl_map,
                 data_map,
@@ -442,6 +443,7 @@ def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td
                 None,
                 check_p,
                 ra_tgt,
+                sv_m,
                 td,
                 nogc,
                 nhr_ctx
@@ -467,7 +469,7 @@ def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td
             if al_truthy(e):
                 raise RuntimeError(e)
             else:
-                return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_mod, _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, fpre, qs_p, cons(ir, acc))
+                return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_mod, _code, None), ra_tgt, td, check_p, sv_m, nogc, nhr_ctx, fpre, qs_p, cons(ir, acc))
 
 # Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
@@ -475,16 +477,17 @@ def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc
 
 # Compile x86-64 user functions with optional backend IR checks.
 def xa_obj_x64_compile_fns_td_ir(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, acc):
+    flm = xa_be_x64_fpx_label_map(fn_lbl_map)
     qs_p = (
         (al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) if al_truthy(xa_tgt_coff_p(td)) else None)
         if (not (td is None))
         else None
     )
-    return xa_obj_x64_compile_fns_td_loop(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), None, qs_p, acc)
+    return xa_obj_x64_compile_fns_td_loop(funcs, flm, data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_sv_lbls(funcs, flm), xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), None, qs_p, acc)
 
 # Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
 def xa_obj_x64_compile_rt_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td):
-    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), xa_be_x64_fpx_user_table(), None, None)
+    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, xa_be_x64_compute_sv_lbls(funcs, fn_lbl_map), xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), xa_be_x64_fpx_user_table(), None, None)
 
 # Flatten a list of IR instruction lists into one forward IR list tail-recursively.
 def xa_obj_flatten_irs_rev(irs, acc):
@@ -629,8 +632,9 @@ def xa_obj_x64_collect_exts(insts, def_m, seen, acc):
 def xa_obj_a64_compile_fns(funcs, fn_lbl_map, data_map, cmod, ra_tgt, acc):
     return xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, None, None, acc)
 
-# `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
-def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, check_p, acc):
+# Compile AArch64 functions with precomputed single-value map `sv-m` and no-heap-regs facts `nhr`.
+# local
+def xa_obj_a64_compile_fns_sv_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, sv_m, nhr, check_p, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
@@ -642,7 +646,7 @@ def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, c
             None,
             check_p,
             ra_tgt,
-            None,
+            sv_m,
             nhr
         )
         if al_truthy(xa_air_err_p(res)):
@@ -651,7 +655,11 @@ def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, c
             pl = tail(res)
             ir = nth(0, pl)
             ncmod = xa_be_a64_cmod_reset_code(nth(1, pl))
-            return xa_obj_a64_compile_fns_nhr(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, nhr, check_p, cons(ir, acc))
+            return xa_obj_a64_compile_fns_sv_loop(tail(funcs), fn_lbl_map, data_map, ncmod, ra_tgt, sv_m, nhr, check_p, cons(ir, acc))
+
+# `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil).
+def xa_obj_a64_compile_fns_nhr(funcs, fn_lbl_map, data_map, cmod, ra_tgt, nhr, check_p, acc):
+    return xa_obj_a64_compile_fns_sv_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, xa_be_a64_compute_sv_lbls(funcs, fn_lbl_map), nhr, check_p, acc)
 
 # True when flattened AArch64 MIR list `ir` contains a direct `(bl sym)` call.
 def xa_obj_a64_ir_uses_bl_p(ir, sym_2):
@@ -1738,7 +1746,7 @@ def xa_obj_x64_shake_lits(cmod, kept_flbls, entry_ir, cb_enter_ir, exp_ir, cb_ir
 # Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 # local
 # !caps: (!fs-ro !try)
-def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, btbl_p):
+def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, btbl_p, mv_skip):
     _chk_chain = (
         None
         if al_equal(xa_air_rt_target_chain("x86-64"), cons("static", xa_air_rt_target_chain("x86-64-linux")))
@@ -1799,6 +1807,11 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
     )
     stub_refs = xa_obj_x64_collect_ref_lbls(pthr_ir, xa_obj_x64_collect_ref_lbls(tramp_base, pre_refs))
     cstubs = xa_obj_x64_compact_stubs_live_m(obj_alts, kept_m, stub_refs, {}, None)
+    mv_res = (
+        [rt_irs, u_irs, None]
+        if al_eq(mv_skip, sym("off"))
+        else xa_be_x64_outline_mvclr_ret_skip(rt_irs, u_irs, mv_skip, None)
+    )
     code_all = xa_obj_flatten_irs_rev([
         entry_ir_2,
         cb_enter_ir,
@@ -1806,8 +1819,9 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
         cb_ir,
         xa_append_fast(tramp_base, cstubs),
         pthr_ir,
-        xa_obj_flatten_irs_rev(rt_irs, None),
-        xa_obj_flatten_irs_rev(u_irs, None),
+        xa_obj_flatten_irs_rev(nth(0, mv_res), None),
+        xa_obj_flatten_irs_rev(nth(1, mv_res), None),
+        nth(2, mv_res),
         init_ir
     ], None)
     ncode = xa_norm_insts(code_all)
@@ -1895,6 +1909,16 @@ def xa_obj_x64_exp_tramps_ro(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, lmod1, 
         exp_ir,
         (xa_be_leaf_cmod_add_ro(exp_ir, exp_md, cmod, "x86-64") if al_truthy(exp_md) else cmod)
     )
+
+# Return ISR skip map for `-Os --lib` non-`-g` `mvclr_ret` outlining, or `'off` when disabled.
+# local
+def xa_obj_x64_mv_skip(lib_p, lmod1, cmod0, fn_lbl_map):
+    if (al_truthy(lib_p) and
+        al_truthy(xa_obj_lmod_opt_size_p(lmod1)) and
+        (xa_cmod_xcmdbg(cmod0) is None)):
+        return xa_be_x64_isr_lbls(xa_air_mod_funcs(lmod1), fn_lbl_map, {})
+    else:
+        return sym("off")
 
 # Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 # !caps: (!fs-ro !try)
@@ -2024,6 +2048,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 btbl_p
             )
         )
+        mv_skip = xa_obj_x64_mv_skip(lib_p, lmod1, cmod0, fn_lbl_map)
         link_mode = (
             None
             if al_truthy(uses_jit_p)
@@ -2032,9 +2057,9 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         if ((not al_truthy(tc_r15_p)) and
             (not al_truthy(win64_p)) and
             (not al_truthy(uses_jit_p)) and
-            ((tgt_desc is None) or al_equal(xa_tgt_name(tgt_desc), "x86-64-linux")) and
-            al_truthy(xa_air_m4b_tmpl_have_p())):
-            return xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs_2, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, btbl_p)
+            al_truthy(xa_air_m4b_tmpl_have_p()) and
+            ((tgt_desc is None) or al_equal(xa_tgt_name(tgt_desc), "x86-64-linux"))):
+            return xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2_2, u_irs_2, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode, kept_fns, kept_flbls, eb_p, btbl_p, mv_skip)
         else:
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod1, extra_roots, None, link_mode)
             rt_mod = head(rt_pr)
@@ -2090,6 +2115,11 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 if al_truthy(uses_jit_p)
                 else xa_obj_x64_compact_stubs_live(obj_alts, rt_fns, stub_refs, {}, None)
             )
+            mv_res = (
+                [rt_irs, u_irs_2, None]
+                if al_eq(mv_skip, sym("off"))
+                else xa_be_x64_outline_mvclr_ret_skip(rt_irs, u_irs_2, mv_skip, tc_r15_p)
+            )
             code_all = xa_obj_flatten_irs_rev([
                 entry_ir_2,
                 cb_enter_ir,
@@ -2097,8 +2127,9 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 cb_ir,
                 xa_append_fast(tramp_base, cstubs),
                 pthr_ir,
-                xa_obj_flatten_irs_rev(rt_irs, None),
-                xa_obj_flatten_irs_rev(u_irs_2, None),
+                xa_obj_flatten_irs_rev(nth(0, mv_res), None),
+                xa_obj_flatten_irs_rev(nth(1, mv_res), None),
+                nth(2, mv_res),
                 init_ir
             ], None)
             ncode = xa_norm_insts(code_all)
@@ -2557,14 +2588,25 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
             else xa_obj_a64_compact_stubs_live_m(obj_alts, rt_names_m, stub_refs, {}, None)
         )
         tramp_ir = xa_append_fast(tramp_base, cstubs)
+        epi_res = (
+            xa_be_a64_outline_epilogues_pair(
+                rt_irs,
+                u_irs_2,
+                xa_be_a64_epi_isr_lbls(xa_air_mod_funcs(lmod1), fn_lbl_map, {}),
+                "__xa_a64_epi_"
+            )
+            if (al_truthy(xa_obj_lmod_opt_size_p(lmod1)) and (xa_cmod_xcmdbg(cmod0) is None))
+            else [rt_irs, u_irs_2, None]
+        )
         code_all = xa_obj_flatten_irs_rev([
             entry_ir_2,
             exp_ir,
             cb_ir,
             tramp_ir,
             pthr_ir,
-            xa_obj_flatten_irs_rev(rt_irs, None),
-            xa_obj_flatten_irs_rev(u_irs_2, None),
+            xa_obj_flatten_irs_rev(nth(0, epi_res), None),
+            xa_obj_flatten_irs_rev(nth(1, epi_res), None),
+            nth(2, epi_res),
             init_ir
         ], None)
         rt_data_pal = xa_be_a64_rt_data_pal(apple_p)

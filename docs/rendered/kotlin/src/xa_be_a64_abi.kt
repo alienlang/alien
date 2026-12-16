@@ -1259,7 +1259,12 @@ fun xaBeA64TermStageNeed(term: Any?): Any? {
             }
             op == "trap" -> {
                 if (pairp(args) && xaAirVOpArg1(args.first).toString() == "user") {
-                    return xaBeA64Max2(0L, xaListLen(args) - 1L)
+                    val na = xaListLen(args) - 1L
+                    if (na == 1L) {
+                        return 0L
+                    } else {
+                        return xaBeA64Max2(0L, na)
+                    }
                 } else {
                     return 0L
                 }
@@ -3616,13 +3621,17 @@ private fun xaBeA64MirBlocksLoopScan(i: Any?, n: Any?, menv: Any?, blkAcc: Any?,
                     }
                 }
                 userTrapP != null -> {
-                    val tneed = xaBeA64Max2(0L, xaListLen(tmArgs) - 1L)
-                    listOf(
-                        xaBeA64Max2(nth(0L, sc1), tneed),
-                        true,
-                        nth(2L, sc1),
-                        xaBeA64CallUsePut(nth(3L, sc1), "rt_b_error", 3L)
-                    )
+                    val na = xaListLen(tmArgs) - 1L
+                    if (na == 1L) {
+                        listOf(nth(0L, sc1), true, nth(2L, sc1), xaBeA64CallUsePut(nth(3L, sc1), "rt_err_val", 1L))
+                    } else {
+                        listOf(
+                            xaBeA64Max2(nth(0L, sc1), xaBeA64Max2(0L, na)),
+                            true,
+                            nth(2L, sc1),
+                            xaBeA64CallUsePut(nth(3L, sc1), "rt_b_error", 3L)
+                        )
+                    }
                 }
                 cretP != null -> {
                     listOf(

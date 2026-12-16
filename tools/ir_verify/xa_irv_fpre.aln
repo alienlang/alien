@@ -1556,7 +1556,8 @@
 
 ;; Collect exact allowed machine callees `Targets(A(f))` for a user AIR-L function.
 (def- xav-fp-air-fn-targets ((air-fn any) (user-lbl-m map)) -> map
-  (let* ((base '("rt_sb_stack_err" "rt_sandbox_fuel_err" "rt_err_type" "rt_err_pair" "rt_err_not_num"
+  (let* ((base '("rt_sb_stack_err" "rt_sandbox_fuel_err" "rt_err_type" "rt_err_match_arity" "rt_err_match_fail"
+                 "rt_err_val" "rt_err_pair" "rt_err_not_num"
                  "rt_err_not_f64" "rt_err_arity" "rt_err_i64raw_ovf" "rt_gc_oom" "rt_err_i64_val"
                  "rt_b_error" "rt_b_error_str" "rt_prim_oob" "rt_prim_oob_val" "rt_err_user" "rt_sb_cap_err" "rt_err_expects"
                  "rt_tail_guard" "rt_tail_guard_chk" "rt_rem_slot"))

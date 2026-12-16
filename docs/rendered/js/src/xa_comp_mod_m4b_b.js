@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 197 fns, 0 structs | 27 effectful]
+// [Alien pure view (js) | 198 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -202,11 +202,26 @@ function xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, b
   }
 }
 
+/** True when every `rt_err_*` symbol in `xs` is present in template map `recs` or alias map `als`. */
+// local
+function xaAirM4bTmplHasErrsP(xs, recs, als) {
+  if ((xs === null)) {
+    return true;
+  } else if ((stringp(head(xs)) &&
+    al_truthy(stringEqAt(head(xs), 0n, "rt_err_")) &&
+    (!(al_truthy(xaSbHasP(head(xs), recs)))) &&
+    (!(al_truthy(xaSbHasP(head(xs), als)))))) {
+    return null;
+  } else {
+    return xaAirM4bTmplHasErrsP(tail(xs), recs, als);
+  }
+}
+
 /** Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`. */
 // local
 function xaAirM4bSelectRtTmplAlts(index, uRefs, roots, bcloTbl, prep, compactP, alts, parP) {
   const li = xaAirM4bTmplStandaloneLinkInfoAlts(index, alts);
-  if ((li === null)) {
+  if (((li === null) || (!(al_truthy(xaAirM4bTmplHasErrsP(uRefs, nth(2n, li), head(tail(li)))))))) {
     return null;
   } else {
     const rnames = head(li);

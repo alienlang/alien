@@ -731,9 +731,19 @@ func xaAirM4bTmplErrRoots(_ names: Any?, _ acc: Any?) -> Any? {
     if names == nil {
         return acc
     } else {
+        let nm = names.0
         return xaAirM4bTmplErrRoots(
             names.1,
-            ((stringEqAt(names.0, 0, "rt_err_")) != nil ? (names.0, acc) : acc)
+            ({
+                if ((stringEqAt(nm, 0, "rt_err_")) != nil &&
+                    !(nm == "rt_err_val") &&
+                    !(nm == "rt_err_match_arity") &&
+                    !(nm == "rt_err_match_fail")) {
+                    return (nm, acc)
+                } else {
+                    return acc
+                }
+            }())
         )
     }
 }

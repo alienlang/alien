@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 115 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 127 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_r5_media_leaf_rec/1, xa_be_wasm_fn_has_f64_loadx_p/3, xa_be_wasm_f64x2_match_dist/6, xa_be_wasm_emit_f64x2_dist_preloop/4, xa_be_wasm_fill64_rec/1, xa_be_wasm_bulk_rt_overrides/0, xa_be_wasm_r5_png_overrides/0, xa_be_wasm_relocal_freq/3, xa_be_wasm_hoist_blk_suf/1, xa_be_wasm_rslot2_body/2, xa_be_wasm_rslot3_body/3, xa_be_wasm_wslot2_body/2, xa_be_wasm_wslot3_body/3, xa_be_wasm_stub_peep_map_ext/2, xa_be_wasm_peep_rslot_pair/3, xa_be_wasm_peep_wslot_pair/3, xa_be_wasm_peep_wrap_ext/2, xa_be_wasm_pcp_eqz/3, xa_be_wasm_pcp_sink2/6, xa_be_wasm_br_prefer_inv_p/2, xa_be_wasm_emit_br_select/7, xa_be_wasm_scfg_inlif2_try/7, xa_be_wasm_scfg_emit_inlif2/6, xa_be_wasm_emit_ffi_inline/8, xa_be_wasm_fuse_f64v_set_mod/1, xa_be_wasm_emit_tvec_inline/8]).
+-export([xa_be_wasm_r5_media_leaf_rec/1, xa_be_wasm_fn_has_f64_loadx_p/3, xa_be_wasm_f64x2_match_dist/6, xa_be_wasm_emit_f64x2_dist_preloop/4, xa_be_wasm_fill64_rec/1, xa_be_wasm_bulk_rt_overrides/0, xa_be_wasm_r5_png_overrides/0, xa_be_wasm_relocal_freq/3, xa_be_wasm_hoist_blk_suf/1, xa_be_wasm_rslot2_body/2, xa_be_wasm_rslot3_body/3, xa_be_wasm_wslot2_body/2, xa_be_wasm_wslot3_body/3, xa_be_wasm_stub_peep_map_ext/2, xa_be_wasm_peep_rslot_pair/3, xa_be_wasm_peep_wslot_pair/3, xa_be_wasm_peep_wrap_ext/2, xa_be_wasm_pcp_eqz/3, xa_be_wasm_pcp_sink2/6, xa_be_wasm_br_prefer_inv_p/2, xa_be_wasm_emit_br_select/7, xa_be_wasm_scfg_inlif2_try/7, xa_be_wasm_scfg_emit_inlif2/6, xa_be_wasm_emit_ffi_inline/8, xa_be_wasm_fuse_f64v_set_mod/1, xa_be_wasm_emit_tvec_inline/8, xa_be_wasm_shake_compact_icf/5]).
 
 %% Emit a 0xFD-prefixed SIMD128 memory instruction with (align, offset) memarg.
 % local
@@ -5128,40 +5128,78 @@ xa_be_wasm_scfg_emit_inlif2(Blks, Bi, Il, Fx, Mc, Acc) ->
             R3 = xa_be_wasm_push_br_cond(C0, InvP, Fx, al_cdr(R2), al_car(R2)),
             al_cons(xa_be_wasm_set_pre(P, Sk_1, Vt, Fx, al_cons(27, al_car(R3))), al_cdr(R3));
         false ->
-            R1_1 = xa_be_wasm_push_br_cond(C0, InvP, Fx, al_cdr(R0), al_car(R0)),
-            Ra0 = xa_be_wasm_emit_insts(
-                Ia,
-                0,
-                xa_air_v_ninsts(Ia),
-                B1,
-                al_put(Fx, "cur-bi", B1),
-                al_cdr(R1_1),
-                xa_obj_wasm_if(64, al_car(R1_1))
-            ),
-            Ra1 = xa_be_wasm_edge_copy(
-                al_car(xa_air_term_args(xa_air_blk_term(Ba))),
-                Join,
-                al_put(Fx, "cur-bi", B1),
-                al_cdr(Ra0),
-                al_car(Ra0)
-            ),
-            Rb0 = xa_be_wasm_emit_insts(
-                Ib,
-                0,
-                xa_air_v_ninsts(Ib),
-                B2,
-                al_put(Fx, "cur-bi", B2),
-                al_cdr(Ra1),
-                xa_obj_wasm_else(al_car(Ra1))
-            ),
-            Rb1 = xa_be_wasm_edge_copy(
-                al_car(xa_air_term_args(xa_air_blk_term(Bb))),
-                Join,
-                al_put(Fx, "cur-bi", B2),
-                al_cdr(Rb0),
-                al_car(Rb0)
-            ),
-            al_cons(xa_obj_wasm_end(al_car(Rb1)), al_cdr(Rb1))
+            case ((is_list(Jp) andalso Jp =/= []) andalso
+                al_null(al_cdr(Jp)) andalso
+                (is_list(Ea) andalso Ea =/= []) andalso
+                al_null(al_cdr(Ea)) andalso
+                (is_list(Eb) andalso Eb =/= []) andalso
+                al_null(al_cdr(Eb))) of
+                true ->
+                    P_1 = al_car(Jp),
+                    Sk_2 = xa_be_wasm_slot_of(P_1, Fx),
+                    Vt_1 = case (Sk_2 =:= nil orelse Sk_2 =:= []) of
+                        true -> xa_be_wasm_lvt(P_1, Fx);
+                        false -> 126
+                    end,
+                    A0_1 = xa_be_wasm_slot_pre(Sk_2, Fx, al_car(R0)),
+                    R1_1 = xa_be_wasm_push_br_cond(C0, InvP, Fx, al_cdr(R0), A0_1),
+                    Ra0 = xa_be_wasm_emit_insts(
+                        Ia,
+                        0,
+                        xa_air_v_ninsts(Ia),
+                        B1,
+                        al_put(Fx, "cur-bi", B1),
+                        al_cdr(R1_1),
+                        xa_obj_wasm_if(Vt_1, al_car(R1_1))
+                    ),
+                    Ra1 = xa_be_wasm_op(al_car(Ea), Vt_1, nil, al_put(Fx, "cur-bi", B1), al_cdr(Ra0), al_car(Ra0)),
+                    Rb0 = xa_be_wasm_emit_insts(
+                        Ib,
+                        0,
+                        xa_air_v_ninsts(Ib),
+                        B2,
+                        al_put(Fx, "cur-bi", B2),
+                        al_cdr(Ra1),
+                        xa_obj_wasm_else(al_car(Ra1))
+                    ),
+                    Rb1 = xa_be_wasm_op(al_car(Eb), Vt_1, nil, al_put(Fx, "cur-bi", B2), al_cdr(Rb0), al_car(Rb0)),
+                    al_cons(xa_be_wasm_set_pre(P_1, Sk_2, Vt_1, Fx, xa_obj_wasm_end(al_car(Rb1))), al_cdr(Rb1));
+                false ->
+                    R1_2 = xa_be_wasm_push_br_cond(C0, InvP, Fx, al_cdr(R0), al_car(R0)),
+                    Ra0_1 = xa_be_wasm_emit_insts(
+                        Ia,
+                        0,
+                        xa_air_v_ninsts(Ia),
+                        B1,
+                        al_put(Fx, "cur-bi", B1),
+                        al_cdr(R1_2),
+                        xa_obj_wasm_if(64, al_car(R1_2))
+                    ),
+                    Ra1_1 = xa_be_wasm_edge_copy(
+                        al_car(xa_air_term_args(xa_air_blk_term(Ba))),
+                        Join,
+                        al_put(Fx, "cur-bi", B1),
+                        al_cdr(Ra0_1),
+                        al_car(Ra0_1)
+                    ),
+                    Rb0_1 = xa_be_wasm_emit_insts(
+                        Ib,
+                        0,
+                        xa_air_v_ninsts(Ib),
+                        B2,
+                        al_put(Fx, "cur-bi", B2),
+                        al_cdr(Ra1_1),
+                        xa_obj_wasm_else(al_car(Ra1_1))
+                    ),
+                    Rb1_1 = xa_be_wasm_edge_copy(
+                        al_car(xa_air_term_args(xa_air_blk_term(Bb))),
+                        Join,
+                        al_put(Fx, "cur-bi", B2),
+                        al_cdr(Rb0_1),
+                        al_car(Rb0_1)
+                    ),
+                    al_cons(xa_obj_wasm_end(al_car(Rb1_1)), al_cdr(Rb1_1))
+            end
     end.
 
 %% Inline fast path for non-allocating `rt_ffi_val_to_{i64,u64,i32,u32,bool,f64}` calls (falls back to exact runtime routine on slow/error paths).
@@ -6289,6 +6327,302 @@ xa_be_wasm_emit_tvec_inline(Nm, Args, Ds, Bi, Ii, Fx, Mc, Acc) ->
                     end
                 end
             end
+    end.
+
+%% Append raw byte `b` (escaping `255` as `255 255`) onto reversed byte-string chunk list `acc` for injective ICF keys.
+% local
+xa_be_wasm_icf_push_b(B, Acc) ->
+    case (B =:= 255) of
+        true -> [bytes_byte(255) | al_cons(bytes_byte(255), Acc)];
+        false -> al_cons(bytes_byte(B), Acc)
+    end.
+
+%% Append unescaped ULEB128 bytes of integer `n` onto reversed chunk list `acc`.
+% local
+xa_be_wasm_icf_push_uleb(Bs, Acc) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> Acc;
+        false -> xa_be_wasm_icf_push_uleb(al_cdr(Bs), al_cons(bytes_byte(al_car(Bs)), Acc))
+    end.
+
+%% Encode reversed body `rev` into an injective byte string (`(call op v)` mapped through `icf-m`; self-calls tagged).
+% local
+xa_be_wasm_icf_body_chunks(Rev, SelfIdx, Lmap, IcfM, Acc) ->
+    case (Rev =:= nil orelse Rev =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Rev),
+            case (is_list(X) andalso X =/= []) of
+                true -> Tg = al_car(X),
+                case (Tg =:= dbg) of
+                    true -> xa_be_wasm_icf_body_chunks(al_cdr(Rev), SelfIdx, Lmap, IcfM, Acc);
+                    false -> case (Tg =:= loc) of
+                        true -> V = al_nth(2, X),
+                        Lv = maps:get(V, Lmap, nil),
+                        Fv = case (Lv =:= nil orelse Lv =:= []) of
+                            true -> V;
+                            false -> Lv
+                        end,
+                        xa_be_wasm_icf_body_chunks(
+                            al_cdr(Rev),
+                            SelfIdx,
+                            Lmap,
+                            IcfM,
+                            xa_be_wasm_icf_push_uleb(
+                                lists:reverse(xa_obj_wasm_uleb(Fv, nil)),
+                                [bytes_byte(al_nth(1, X)) | al_cons(bytes_byte(255), Acc)]
+                            )
+                        );
+                        false -> V_1 = al_nth(2, X),
+                        Mv0 = maps:get(V_1, IcfM, nil),
+                        Mv = case (Mv0 =:= nil orelse Mv0 =:= []) of
+                            true -> V_1;
+                            false -> Mv0
+                        end,
+                        Op = al_nth(1, X),
+                        case (Mv =:= SelfIdx) of
+                            true ->
+                                xa_be_wasm_icf_body_chunks(
+                                    al_cdr(Rev),
+                                    SelfIdx,
+                                    Lmap,
+                                    IcfM,
+                                    [bytes_byte(Op) | [bytes_byte(0) | al_cons(bytes_byte(255), Acc)]]
+                                );
+                            false ->
+                                xa_be_wasm_icf_body_chunks(
+                                    al_cdr(Rev),
+                                    SelfIdx,
+                                    Lmap,
+                                    IcfM,
+                                    xa_be_wasm_icf_push_uleb(
+                                        lists:reverse(xa_obj_wasm_uleb(Mv, nil)),
+                                        [bytes_byte(Op) | al_cons(bytes_byte(255), Acc)]
+                                    )
+                                )
+                        end
+                    end
+                end;
+                false -> xa_be_wasm_icf_body_chunks(al_cdr(Rev), SelfIdx, Lmap, IcfM, xa_be_wasm_icf_push_b(X, Acc))
+            end
+    end.
+
+%% Build exact injective ICF key string for function `(tidx locals body-rev targets lmap)` at `self-idx`.
+% local
+xa_be_wasm_icf_fn_key(F, SelfIdx, IcfM) ->
+    Tidx = al_nth(0, F),
+    Locs = al_nth(1, F),
+    A0 = xa_be_wasm_icf_push_uleb(lists:reverse(xa_obj_wasm_uleb(Tidx, nil)), nil),
+    A1 = al_cons(bytes_byte(254), A0),
+    A2 = xa_be_wasm_icf_push_uleb(lists:reverse(xa_obj_wasm_uleb(xa_obj_wasm_len(Locs), nil)), A1),
+    A3 = al_cons(bytes_byte(254), xa_be_wasm_icf_push_uleb(Locs, A2)),
+    A4 = xa_be_wasm_icf_body_chunks(al_nth(2, F), SelfIdx, al_nth(4, F), IcfM, A3),
+    bytes_concat(lists:reverse(A4)).
+
+%% Seed `seen-k` with exported functions so non-exported functions can fold into exports while exports stay distinct.
+% local
+xa_be_wasm_icf_seed_exps(Fs, I, Seen, ExpM, IcfPrev, SeenK) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> SeenK;
+        false ->
+            Sk1 = case (maps:is_key(I, Seen) andalso maps:is_key(I, ExpM)) of
+                true ->
+                    K = xa_be_wasm_icf_fn_key(al_car(Fs), I, IcfPrev),
+                    case maps:is_key(K, SeenK) of
+                        true -> SeenK;
+                        false -> al_put(SeenK, K, I)
+                    end;
+                false -> SeenK
+            end,
+            xa_be_wasm_icf_seed_exps(al_cdr(Fs), al_wrap((I + 1)), Seen, ExpM, IcfPrev, Sk1)
+    end.
+
+%% Run one ICF pass over surviving canonical functions in ascending index order; returns `(cons new-icf-m nfolded)`.
+% local
+xa_be_wasm_icf_pass(Fs, I, Seen, ExpM, IcfPrev, SeenK, IcfOut, Nfold) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> al_cons(IcfOut, Nfold);
+        false ->
+            F = al_car(Fs),
+            case (not maps:is_key(I, Seen)) of
+                true -> xa_be_wasm_icf_pass(al_cdr(Fs), al_wrap((I + 1)), Seen, ExpM, IcfPrev, SeenK, IcfOut, Nfold);
+                false -> case maps:is_key(I, ExpM) of
+                    true -> xa_be_wasm_icf_pass(
+                        al_cdr(Fs),
+                        al_wrap((I + 1)),
+                        Seen,
+                        ExpM,
+                        IcfPrev,
+                        SeenK,
+                        al_put(IcfOut, I, I),
+                        Nfold
+                    );
+                    false -> case al_truthy(begin
+                        Pv = maps:get(I, IcfPrev, nil),
+                        ((not (Pv =:= nil orelse Pv =:= [])) andalso (not (Pv =:= I)))
+                    end) of
+                        true -> xa_be_wasm_icf_pass(al_cdr(Fs), al_wrap((I + 1)), Seen, ExpM, IcfPrev, SeenK, IcfOut, Nfold);
+                        false -> K = xa_be_wasm_icf_fn_key(F, I, IcfPrev),
+                        Hit = maps:get(K, SeenK, nil),
+                        case (Hit =:= nil orelse Hit =:= []) of
+                            true ->
+                                xa_be_wasm_icf_pass(
+                                    al_cdr(Fs),
+                                    al_wrap((I + 1)),
+                                    Seen,
+                                    ExpM,
+                                    IcfPrev,
+                                    al_put(SeenK, K, I),
+                                    al_put(IcfOut, I, I),
+                                    Nfold
+                                );
+                            false ->
+                                xa_be_wasm_icf_pass(
+                                    al_cdr(Fs),
+                                    al_wrap((I + 1)),
+                                    Seen,
+                                    ExpM,
+                                    IcfPrev,
+                                    SeenK,
+                                    al_put(IcfOut, I, Hit),
+                                    al_wrap((Nfold + 1))
+                                )
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Compose `icf1` and `icf2` over all keys `ks` of `icf1`.
+% local
+xa_be_wasm_icf_compose(Ks, Icf1, Icf2, Out) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Out;
+        false ->
+            K = al_car(Ks),
+            V1 = maps:get(K, Icf1, nil),
+            V2 = maps:get(V1, Icf2, nil),
+            xa_be_wasm_icf_compose(
+                al_cdr(Ks),
+                Icf1,
+                Icf2,
+                al_put(Out, K, case (V2 =:= nil orelse V2 =:= []) of
+                    true -> V1;
+                    false -> V2
+                end)
+            )
+    end.
+
+%% Filter `seen` to canonical surviving indices (`(get icf-m i) == i`).
+% local
+xa_be_wasm_icf_canon_seen(Ks, IcfM, Out) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Out;
+        false ->
+            K = al_car(Ks),
+            C = maps:get(K, IcfM, nil),
+            xa_be_wasm_icf_canon_seen(
+                al_cdr(Ks),
+                IcfM,
+                case ((C =:= nil orelse C =:= []) orelse (C =:= K)) of
+                    true -> al_put(Out, K, true);
+                    false -> Out
+                end
+            )
+    end.
+
+%% Compose `icf-m` into final index map `remap` so every original (and folded) index resolves to its final Wasm index.
+% local
+xa_be_wasm_icf_final_remap(Ks, IcfM, Remap, Out) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Out;
+        false ->
+            K = al_car(Ks),
+            C = maps:get(K, IcfM, nil),
+            R = maps:get(case (C =:= nil orelse C =:= []) of
+    true -> K;
+    false -> C
+end, Remap, nil),
+            xa_be_wasm_icf_final_remap(
+                al_cdr(Ks),
+                IcfM,
+                Remap,
+                case (R =:= nil orelse R =:= []) of
+                    true -> Out;
+                    false -> al_put(Out, K, R)
+                end
+            )
+    end.
+
+%% Accumulate call counts through `icf-m` so canonical folded functions inherit call frequency from all aliases.
+% local
+xa_be_wasm_icf_add_calls(Ts, IcfM, M) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> M;
+        false ->
+            T0 = al_car(Ts),
+            C0 = maps:get(T0, IcfM, nil),
+            C = case (C0 =:= nil orelse C0 =:= []) of
+                true -> T0;
+                false -> C0
+            end,
+            xa_be_wasm_icf_add_calls(al_cdr(Ts), IcfM, xa_obj_wasm_pp_inc(M, C))
+    end.
+
+%% Count total post-ICF call occurrences to each canonical function across canonical surviving bodies.
+% local
+xa_be_wasm_icf_call_counts(Fs, I, Seen2, IcfM, M) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> M;
+        false -> case al_null(maps:get(I, Seen2, nil)) of
+            true -> xa_be_wasm_icf_call_counts(al_cdr(Fs), al_wrap((I + 1)), Seen2, IcfM, M);
+            false -> xa_be_wasm_icf_call_counts(
+                al_cdr(Fs),
+                al_wrap((I + 1)),
+                Seen2,
+                IcfM,
+                xa_be_wasm_icf_add_calls(al_nth(3, al_car(Fs)), IcfM, M)
+            )
+        end
+    end.
+
+%% Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact --wasm-strip`).
+xa_be_wasm_shake_compact_icf(Fs, Nimp, Roots, ExpFidxs, AllNms) ->
+    Seen = xa_obj_wasm_pp_reach(Roots, xa_obj_wasm_pp_callmap(Fs, Nimp, #{}), #{}),
+    ImpM = xa_obj_wasm_pp_imp_map(0, Nimp, #{}),
+    ExpM = xa_obj_x64_str_set(ExpFidxs, #{}),
+    Sk1 = xa_be_wasm_icf_seed_exps(Fs, Nimp, Seen, ExpM, #{}, #{}),
+    P1 = xa_be_wasm_icf_pass(Fs, Nimp, Seen, ExpM, #{}, Sk1, #{}, 0),
+    Icf1 = al_car(P1),
+    IcfM = case (al_cdr(P1) =:= 0) of
+        true -> Icf1;
+        false ->
+            Sk2 = xa_be_wasm_icf_seed_exps(Fs, Nimp, Seen, ExpM, Icf1, #{}),
+            P2 = xa_be_wasm_icf_pass(Fs, Nimp, Seen, ExpM, Icf1, Sk2, #{}, 0),
+            case (al_cdr(P2) =:= 0) of
+                true -> Icf1;
+                false -> xa_be_wasm_icf_compose(maps:keys(Icf1), Icf1, al_car(P2), #{})
+            end
+    end,
+    Seen2 = xa_be_wasm_icf_canon_seen(maps:keys(Seen), IcfM, #{}),
+    case (al_wrap((Nimp + al_len(Seen2))) =< 128) of
+        true ->
+            Remap0 = xa_obj_wasm_pp_renum(Fs, Nimp, Nimp, Seen2, ImpM),
+            Remap = xa_be_wasm_icf_final_remap(maps:keys(IcfM), IcfM, Remap0, Remap0),
+            al_cons(xa_obj_wasm_pp_keep(Fs, Nimp, Seen2, Remap, nil), Remap);
+        false ->
+            Cnts = xa_be_wasm_icf_call_counts(Fs, Nimp, Seen2, IcfM, #{}),
+            Sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(Fs, Nimp, Seen2, Cnts, nil)),
+            NmM = xa_be_wasm_nm_map(AllNms, 0, #{}),
+            Part = xa_be_wasm_split_named(Sorted, NmM, nil, nil),
+            Sp = xa_obj_wasm_pp_split(al_car(Part), al_wrap((128 - Nimp)), nil),
+            Hot = al_car(Sp),
+            Cold = xa_be_wasm_nm_fold(xa_obj_elf_singletons(xa_be_wasm_rekey_nm(al_cdr(Sp), NmM, nil), nil)),
+            Thunks = xa_be_wasm_nm_fold(xa_obj_elf_singletons(al_cdr(Part), nil)),
+            Ordered = xa_append_fast(Hot, xa_append_fast(Cold, Thunks)),
+            Remap0_1 = xa_obj_wasm_pp_hot_renum(Ordered, Nimp, ImpM),
+            Remap_1 = xa_be_wasm_icf_final_remap(maps:keys(IcfM), IcfM, Remap0_1, Remap0_1),
+            al_cons(xa_obj_wasm_pp_hot_keep(Ordered, Remap_1, nil), Remap_1)
     end.
 
 %% Alien semantics helpers

@@ -4176,10 +4176,18 @@ function xaBeWasmClrComposeLmap(ks: unknown, cmap: unknown, lmap: unknown, np: u
 
 /** Finish one live function record through resolve, peepholes, stub-folding, `pp-body-rw`, coloring, and relocal. */
 // local
-function xaBeWasmFinishOne(r: unknown, tidx: unknown, amap: unknown, thunks: unknown, trapFn: unknown, stubM: unknown): unknown {
+function xaBeWasmFinishOne(r: unknown, tidx: unknown, amap: unknown, thunks: unknown, trapFn: unknown, stubM: unknown, promoM: unknown, compactP: unknown): unknown {
   const np = xaObjWasmLen(nth(1n, r));
-  const res0 = xaBeWasmPeepOpt(xaBeWasmResolveBody(nth(4n, r), amap, thunks, null), np);
   const fnm = nth(0n, r);
+  const pm = (
+    ((promoM === null) ||
+      al_equal(fnm, "__wasm_rt_init") ||
+      al_equal(fnm, "xa_init_program") ||
+      al_equal(fnm, "rt_init_main_tc"))
+      ? null
+      : promoM
+  );
+  const res0 = xaBeWasmPeepOpt(xaBeWasmResolveBodyPromo(nth(4n, r), amap, thunks, pm, null), np);
   const res1 = (
     (stringp(fnm) && al_truthy(stringEqAt(fnm, 0n, "__wasm_")))
       ? res0
@@ -4191,7 +4199,7 @@ function xaBeWasmFinishOne(r: unknown, tidx: unknown, amap: unknown, thunks: unk
   );
   const rw = xaObjWasmPpBodyRw(res1, np, nth(3n, r), nth(2n, r), trapFn);
   const cp = xaBeWasmColorLocalsMap(head(rw), np, nth(1n, r), nth(3n, r));
-  const crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(head(cp)), np, stubM);
+  const crev = xaBeWasmPcpExt(xaBeWasmPostColorPeep(head(cp)), np, stubM, compactP);
   const cmap = tail(cp);
   const lr = xaBeWasmRelocalFreq(crev, np, nth(3n, r));
   const nspec = (pairp(tail(tail(tail(tail(tail(r)))))) ? nth(5n, r) : null);
@@ -4219,13 +4227,16 @@ function xaBeWasmFinishPrep(recs: unknown, idx: unknown, thunkBase: unknown, liv
 
 /** Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items. */
 // local
-function xaBeWasmFinishLoop(items: unknown, amap: unknown, thunks: unknown, trapFn: unknown, stubM: unknown, acc: unknown): unknown {
+function xaBeWasmFinishLoop(items: unknown, amap: unknown, thunks: unknown, trapFn: unknown, stubM: unknown, promoM: unknown, compactP: unknown, acc: unknown): unknown {
   if ((items === null)) {
     return reverse(acc);
   } else {
     const it = head(items);
-    return xaBeWasmFinishLoop(tail(items), amap, thunks, trapFn, stubM, cons(
-      cons(nth(0n, it), xaBeWasmFinishOne(nth(2n, it), nth(1n, it), amap, thunks, trapFn, stubM)),
+    return xaBeWasmFinishLoop(tail(items), amap, thunks, trapFn, stubM, promoM, compactP, cons(
+      cons(
+        nth(0n, it),
+        xaBeWasmFinishOne(nth(2n, it), nth(1n, it), amap, thunks, trapFn, stubM, promoM, compactP)
+      ),
       acc
     ));
   }
@@ -4234,7 +4245,7 @@ function xaBeWasmFinishLoop(items: unknown, amap: unknown, thunks: unknown, trap
 /** `pmap-vec` worker finishing one LPT chunk of live Wasm functions. */
 export function xaBeWasmFinishChunk(task: unknown): unknown {
   const sh = tail(task);
-  return xaBeWasmFinishLoop(head(task), nth(0n, sh), nth(1n, sh), nth(2n, sh), nth(3n, sh), null);
+  return xaBeWasmFinishLoop(head(task), nth(0n, sh), nth(1n, sh), nth(2n, sh), nth(3n, sh), nth(4n, sh), nth(5n, sh), null);
 }
 
 /** Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order. */
@@ -4261,13 +4272,15 @@ export function xaBeWasmFinishFuncsLivePar(recs: unknown, idx: unknown, thunkBas
   const total = nth(4n, prep);
   const thunks = (mc2.get("thunks") ?? null);
   const trapFn = xaBeWasmFidx("rt_wasm_oob_trap", mc2);
+  const promoM = (mc2.get("promo-m") ?? null);
+  const compactP = xaBeWasmO(mc2, "compact");
   const nw = xaBeWasmChooseWorkers(liveCnt, mc2);
   const livePairs = (
     ((liveCnt < 16n) || (nw <= 1n))
-      ? xaBeWasmFinishLoop(xaAirOptParStripIdx(witems, null), amap, thunks, trapFn, stubM, null)
+      ? xaBeWasmFinishLoop(xaAirOptParStripIdx(witems, null), amap, thunks, trapFn, stubM, promoM, compactP, null)
       : (() => {
         const buckets = xaAirOptParLptBuckets(witems, nw);
-        const tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM], null);
+        const tasks = xaAirOptParMkTasks(buckets, [amap, thunks, trapFn, stubM, promoM, compactP], null);
         const resVec = pmapVec(xaBeWasmFinishChunk, tasks);
         return xaAirOptParMergeRunsIdx(xaBeWasmParCollectRuns(resVec, 0n, al_len(resVec), null));
       })()

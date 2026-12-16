@@ -136,7 +136,7 @@ xa_air_rt_add_tramp_flat(S, I, N, M) ->
     end.
 
 xa_air_rt_add_tramp_lbls(M) ->
-    S = "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 ",
+    S = "rt_gc_entry:0 rt_call_clo:3 rt_call_clo_vec:2 rt_b_xa_try:1 rt_unwind_return:1 rt_clone_thread:4 rt_jit_invoke_tramp:7 rt_sb_longjmp:1 rt_lib_run_init_on_tc:1 rt_lib_run_trim_gc_on_tc:1 xa_init_program:0 rt_sha256_blocks_shani:3 rt_crc32c_hw:3 rt_x64_detect_avx2_fma:0 rt_x64_detect_avx512vl_dq:0 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_sha512_hw_probe:1 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_pqc_hw_probe:1 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_keccak1x_absorb_avx512:5 rt_pqmul_avx2:6 rt_ntt_avx2:4 rt_ecc_hw_probe:1 rt_fe25519_mul_hw:3 rt_fe25519_sq_hw:3 rt_p256_mont_mul_hw:3 rt_p256_mont_sq_hw:3 rt_fe25519_add_hw:3 rt_fe25519_sub_hw:3 rt_p256_add_hw:3 rt_p256_sub_hw:3 rt_p256_dbl_hw:2 rt_p256_madd_hw:4 rt_fe25519_ed_dbl_hw:3 rt_fe25519_ed_add_hw:4 rt_ecc_lookup_hw:5 rt_p384_mont_mul_hw:3 rt_p384_mont_sq_hw:3 rt_p384_add_hw:3 rt_p384_sub_hw:3 rt_p384_lookup_hw:4 rt_modexp_hw_probe:1 rt_mont_mul_hw:6 rt_mont_sqr_hw:6 rt_mont_gather_hw:4 rt_mont_rmodn_hw:4 rt_ffi_bmi2_probe:1 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 ",
     xa_air_rt_add_tramp_flat(S, 0, al_len(S), M).
 
 %% True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
@@ -636,7 +636,13 @@ xa_air_rt_trap_label(Kind) ->
                                                 true -> "rt_sandbox_fuel_err";
                                                 false -> case (Kind =:= "oom") of
                                                     true -> "rt_gc_oom";
-                                                    false -> "rt_err_type"
+                                                    false -> case (Kind =:= "match_arity") of
+                                                        true -> "rt_err_match_arity";
+                                                        false -> case (Kind =:= "match_fail") of
+                                                            true -> "rt_err_match_fail";
+                                                            false -> "rt_err_type"
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -924,7 +930,11 @@ xa_air_rt_shake_fn_refs_term(Tm, Acc) ->
                                         false -> al_str(K0)
                                     end,
                                     al_cons(case (Kind =:= "user") of
-    true -> "rt_b_error";
+    true ->
+        case (xa_list_len(Args) =:= 2) of
+            true -> "rt_err_val";
+            false -> "rt_b_error"
+        end;
     false -> xa_air_rt_trap_label(Kind)
 end, Acc);
                                 false -> Acc
@@ -1604,7 +1614,11 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                                                                 Target,
                                                                                                 BcloTbl,
                                                                                                 al_cons(case (Kind =:= "user") of
-                                                                                                    true -> "rt_b_error";
+                                                                                                    true ->
+                                                                                                        case (xa_list_len(Form) =:= 3) of
+                                                                                                            true -> "rt_err_val";
+                                                                                                            false -> "rt_b_error"
+                                                                                                        end;
                                                                                                     false -> xa_air_rt_trap_label(Kind)
                                                                                                 end, Acc_1)
                                                                                             );
@@ -1652,7 +1666,11 @@ xa_air_rt_raw_build_maps_and_lbls(Forms, BodyM, AliasM, Sigs, ErrAcc, LblM) ->
                     BodyM1 = xa_sb_put(Nm, Body, BodyM),
                     AliasM1 = xa_air_rt_shake_reg_attr_aliases(Attrs, Nm, xa_sb_put(Nm, Nm, AliasM)),
                     Sigs1 = xa_sb_put(Nm, Rets, Sigs),
-                    Err1 = case ((al_len(Nm) >= 7) andalso (al_sub(Nm, 0, 7) =:= "rt_err_")) of
+                    Err1 = case ((al_len(Nm) >= 7) andalso
+                        (al_sub(Nm, 0, 7) =:= "rt_err_") andalso
+                        (not (Nm =:= "rt_err_val")) andalso
+                        (not (Nm =:= "rt_err_match_arity")) andalso
+                        (not (Nm =:= "rt_err_match_fail"))) of
                         true -> al_cons(Nm, ErrAcc);
                         false -> ErrAcc
                     end,

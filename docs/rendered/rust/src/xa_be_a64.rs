@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3237,5 +3237,514 @@ pub fn xa_be_a64_emit_obj_bundle(code_forms0: Val, data_forms0: Val, bss_size0: 
         all_exts
     );
     xa_obj_set_pad_ends(bundle, pad_ends)
+}
+
+/// Parse unconditional entry prologue `[lbls; optional stack-guard; (stp-pre 29 30 31 -2); (mov-rr 29 31); sub sp, sp, #N]`;
+/// returns `(cons frame-sz rest-after-pro)` when `256 < frame-sz <= 65520` and 16B-aligned, else nil.
+/// `max-fr` is `(xa-be-a64-fr-tot-below fr)`: since `xa-be-a64-trim-frame` never trims frames >= 4096, a `sub-i12`
+/// prologue must match `max-fr` exactly so a 4 KiB-aligned prologue never swallows a leading body `(sub-i 31 31 N)`.
+// local
+fn xa_be_a64_sprel_parse_pro(xs: Val, max_fr: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if al_eq(head(ins), sym("lbl")) {
+            xa_be_a64_sprel_parse_pro(r1, max_fr)
+        } else if ((ins == vec![sym("ldr-x"), 16, 28, 504]) &&
+            pairp(r1) &&
+            (head(r1) == vec![sym("cmp-sp"), 31, 16]) &&
+            pairp(tail(r1)) &&
+            (al_eq(head(head(tail(r1))), sym("bcond")) || al_eq(head(head(tail(r1))), sym("bcond-far"))) &&
+            (nth(2, head(tail(r1))) == "rt_sb_stack_err")) {
+            xa_be_a64_sprel_parse_pro(tail(tail(r1)), max_fr)
+        } else if ((al_eq(head(ins), sym("sub-i")) || al_eq(head(ins), sym("sub-i12"))) &&
+            (nth(1, ins) == 16) &&
+            (nth(2, ins) == 31) &&
+            pairp(r1) &&
+            (head(r1) == vec![sym("ldr-x"), 17, 28, 504]) &&
+            pairp(tail(r1)) &&
+            (head(tail(r1)) == vec![sym("cmp-r"), 16, 17]) &&
+            pairp(tail(tail(r1))) &&
+            (al_eq(head(nth(2, r1)), sym("bcond")) || al_eq(head(nth(2, r1)), sym("bcond-far"))) &&
+            (nth(2, nth(2, r1)) == "rt_sb_stack_err")) {
+            xa_be_a64_sprel_parse_pro(tail(tail(tail(r1))), max_fr)
+        } else if ((ins == vec![sym("stp-pre"), 29, 30, 31, -2]) &&
+            pairp(r1) &&
+            (head(r1) == vec![sym("mov-rr"), 29, 31]) &&
+            pairp(tail(r1))) {
+            let s0 = head(tail(r1));
+            let s1 = tail(tail(r1));
+            if (al_eq(head(s0), sym("sub-i")) && (nth(1, s0) == 31) && (nth(2, s0) == 31)) {
+                let n = nth(3, s0);
+                if ((n > 256) && (n <= max_fr) && (n <= 65520) && ((n & 15) == 0)) {
+                    cons(n, s1)
+                } else {
+                    None
+                }
+            } else if (al_eq(head(s0), sym("sub-i12")) && (nth(1, s0) == 31) && (nth(2, s0) == 31)) {
+                let hi = al_wrap((nth(3, s0) << 12));
+                let need_lo = (!((max_fr & 4095) == 0));
+                let has_lo = if al_truthy(&(need_lo)) {
+                    (
+                        pairp(s1) &&
+                        (al_eq(head(head(s1)), sym("sub-i")) && ((nth(1, head(s1)) == 31) && (nth(2, head(s1)) == 31)))
+                    )
+                } else {
+                    None
+                };
+                let n = (if al_truthy(&(has_lo)) { al_wrap((hi + nth(3, head(s1)))) } else { hi });
+                if ((n == max_fr) &&
+                    (n > 256) &&
+                    (n <= 65520) &&
+                    ((n & 15) == 0) &&
+                    ((!al_truthy(&(need_lo))) || al_truthy(&(has_lo)))) {
+                    cons(n, (if al_truthy(&(has_lo)) { tail(s1) } else { s1 }))
+                } else {
+                    None
+                }
+            } else if (al_eq(head(s0), sym("movz")) &&
+                (nth(1, s0) == 16) &&
+                (nth(3, s0) == 0) &&
+                pairp(s1) &&
+                (head(s1) == vec![sym("sub-ext"), 31, 31, 16])) {
+                let n = nth(2, s0);
+                if ((n > 256) && (n <= max_fr) && (n <= 65520) && ((n & 15) == 0)) {
+                    cons(n, tail(s1))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `ins` may write GPR `x29` or `sp` (audited against `xa-be-a64-rcs-known-op-p`; fails closed on unknown ops).
+// local
+fn xa_be_a64_sprel_writes_29_31_p(ins: Val) -> Val {
+    let op = head(ins);
+    if (!al_truthy(&(xa_be_a64_rcs_known_op_p(op)))) {
+        true
+    } else {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("bl") || __xar_case_k == sym("blr") || __xar_case_k == sym("br") || __xar_case_k == sym("ret") || __xar_case_k == sym("nop") || __xar_case_k == sym("brk") || __xar_case_k == sym("dmb-oshld") || __xar_case_k == sym("dmb-osh") || __xar_case_k == sym("dmb-ishld") || __xar_case_k == sym("dmb-ish") || __xar_case_k == sym("dsb-ish") || __xar_case_k == sym("dsb-ishst") || __xar_case_k == sym("dsb-sy") || __xar_case_k == sym("isb") || __xar_case_k == sym("wfi") || __xar_case_k == sym("yield") || __xar_case_k == sym("clrex") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("ccmp-i") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("cmp-sp") || __xar_case_k == sym("cmp-r-asr63") || __xar_case_k == sym("cmp-r-lsl") || __xar_case_k == sym("cmp-r-lsr") || __xar_case_k == sym("cmp-r-asr") || __xar_case_k == sym("tst-bm") || __xar_case_k == sym("tst-bm0") || __xar_case_k == sym("tst-r") || __xar_case_k == sym("tst-r-lsl") || __xar_case_k == sym("tst-r-lsr") || __xar_case_k == sym("tst-r-asr") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("fadd-d") || __xar_case_k == sym("fsub-d") || __xar_case_k == sym("fmul-d") || __xar_case_k == sym("fdiv-d") || __xar_case_k == sym("fsqrt-d") || __xar_case_k == sym("frintm-d") || __xar_case_k == sym("frintp-d") || __xar_case_k == sym("frintz-d") || __xar_case_k == sym("fmadd-d") || __xar_case_k == sym("fmsub-d") || __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcsel-d") || __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("scvtf-dx") || __xar_case_k == sym("fmov-di") || __xar_case_k == sym("fadd-s") || __xar_case_k == sym("fsub-s") || __xar_case_k == sym("fmul-s") || __xar_case_k == sym("fdiv-s") || __xar_case_k == sym("fsqrt-s") || __xar_case_k == sym("fmadd-s") || __xar_case_k == sym("fmsub-s") || __xar_case_k == sym("fcmp-s") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fcvt-ds") || __xar_case_k == sym("fcvt-sd") || __xar_case_k == sym("fcvt-sh") || __xar_case_k == sym("fcvt-hs") || __xar_case_k == sym("v-fcvtl-h") || __xar_case_k == sym("v-fcvtl2-h") || __xar_case_k == sym("v-fcvtn-h") || __xar_case_k == sym("v-fcvtn2-h") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-fcvtl") || __xar_case_k == sym("v-fcvtl2") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-faddp-d") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fdiv") || __xar_case_k == sym("v-fsqrt") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-fmls") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-eor") || __xar_case_k == sym("v-bsl") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha1c") || __xar_case_k == sym("v-sha1p") || __xar_case_k == sym("v-sha1m") || __xar_case_k == sym("v-sha1su0") || __xar_case_k == sym("v-sha1h") || __xar_case_k == sym("v-sha1su1") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") || __xar_case_k == sym("v-smull-h8") || __xar_case_k == sym("v-smull2-h8") || __xar_case_k == sym("v-smull-s4") || __xar_case_k == sym("v-smull2-s4") || __xar_case_k == sym("v-addp-s4") || __xar_case_k == sym("v-saddlp-s4") || __xar_case_k == sym("v-sdot-s4") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") {
+            None
+        } else if __xar_case_k == sym("ldp-off") {
+            let r1 = nth(1, ins);
+            let r2 = nth(2, ins);
+            ((r1 == 29) || ((r1 == 31) || ((r2 == 29) || (r2 == 31))))
+        } else if __xar_case_k == sym("ldp-post") {
+            let r1 = nth(1, ins);
+            let r2 = nth(2, ins);
+            let b = nth(3, ins);
+            ((r1 == 29) || ((r1 == 31) || ((r2 == 29) || ((r2 == 31) || ((b == 29) || (b == 31))))))
+        } else if __xar_case_k == sym("stp-pre") {
+            let b = nth(3, ins);
+            ((b == 29) || (b == 31))
+        } else {
+            let d = nth(1, ins);
+            ((d == 29) || (d == 31))
+        }
+    }
+}
+
+/// Verify `sp == x29 - frame_sz` holds at every label and branch outside balanced push/pop brackets and epilogues,
+/// and that at least one `(sub-i|sub-i12 areg 29 _)` candidate exists in `xs`.
+// local
+fn xa_be_a64_sprel_safe_p(xs: Val, sp_d: Val, has_cand: Val) -> Val {
+    if xs.is_none() {
+        (if al_truthy(&(has_cand)) { (al_eq(sp_d, sym("epi")) || (sp_d == 0)) } else { None })
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        let op = head(ins);
+        if al_eq(op, sym("lbl")) {
+            if (al_eq(sp_d, sym("epi")) || (sp_d == 0)) {
+                xa_be_a64_sprel_safe_p(r1, 0, has_cand)
+            } else {
+                None
+            }
+        } else if ((ins == vec![sym("mov-rr"), 31, 29]) &&
+            pairp(r1) &&
+            (head(r1) == vec![sym("ldp-post"), 29, 30, 31, 2]) &&
+            pairp(tail(r1)) &&
+            al_truthy(&({
+                let t0 = head(head(tail(r1)));
+                (al_eq(t0, sym("ret")) || (al_eq(t0, sym("b")) || al_eq(t0, sym("b-far"))))
+            }))) {
+            xa_be_a64_sprel_safe_p(tail(tail(tail(r1))), sym("epi"), has_cand)
+        } else if (al_eq(op, sym("sub-i")) && (nth(1, ins) == 31) && (nth(2, ins) == 31)) {
+            if numberp(sp_d) {
+                xa_be_a64_sprel_safe_p(r1, al_wrap((sp_d + nth(3, ins))), has_cand)
+            } else {
+                None
+            }
+        } else if (al_eq(op, sym("add-i")) && (nth(1, ins) == 31) && (nth(2, ins) == 31)) {
+            if (numberp(sp_d) && (sp_d >= nth(3, ins))) {
+                xa_be_a64_sprel_safe_p(r1, al_wrap((sp_d - nth(3, ins))), has_cand)
+            } else {
+                None
+            }
+        } else if ((al_eq(op, sym("stp-pre")) || al_eq(op, sym("stp-d-pre"))) &&
+            (nth(3, ins) == 31) &&
+            (nth(4, ins) < 0)) {
+            if numberp(sp_d) {
+                xa_be_a64_sprel_safe_p(r1, al_wrap((sp_d - al_wrap((nth(4, ins) * 8)))), has_cand)
+            } else {
+                None
+            }
+        } else if ((al_eq(op, sym("ldp-post")) || al_eq(op, sym("ldp-d-post"))) &&
+            (nth(3, ins) == 31) &&
+            (nth(4, ins) > 0)) {
+            if (numberp(sp_d) &&
+                (sp_d >= al_wrap((nth(4, ins) * 8))) &&
+                (al_eq(op, sym("ldp-d-post")) || ((!(nth(1, ins) == 29)) && (!(nth(2, ins) == 29))))) {
+                xa_be_a64_sprel_safe_p(r1, al_wrap((sp_d - al_wrap((nth(4, ins) * 8)))), has_cand)
+            } else {
+                None
+            }
+        } else if (al_eq(op, sym("stp-q-pre")) && (nth(3, ins) == 31) && (nth(4, ins) < 0)) {
+            if numberp(sp_d) {
+                xa_be_a64_sprel_safe_p(r1, al_wrap((sp_d - al_wrap((nth(4, ins) * 16)))), has_cand)
+            } else {
+                None
+            }
+        } else if (al_eq(op, sym("ldp-q-post")) && (nth(3, ins) == 31) && (nth(4, ins) > 0)) {
+            if (numberp(sp_d) && (sp_d >= al_wrap((nth(4, ins) * 16)))) {
+                xa_be_a64_sprel_safe_p(r1, al_wrap((sp_d - al_wrap((nth(4, ins) * 16)))), has_cand)
+            } else {
+                None
+            }
+        } else if al_truthy(&({
+            let __xar_case_k = op;
+            if __xar_case_k == sym("b") || __xar_case_k == sym("b-far") || __xar_case_k == sym("bcond") || __xar_case_k == sym("bcond-far") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbz-far") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("cbnz-far") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbz-far") || __xar_case_k == sym("tbnz") || __xar_case_k == sym("tbnz-far") || __xar_case_k == sym("br") {
+                true
+            } else {
+                None
+            }
+        })) {
+            if (sp_d == 0) {
+                xa_be_a64_sprel_safe_p(r1, 0, has_cand)
+            } else {
+                None
+            }
+        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("sub-i"))) &&
+            (nth(2, ins) == 31) &&
+            (!(nth(1, ins) == 31)) &&
+            (!(nth(1, ins) == 29))) {
+            if (sp_d == 0) {
+                xa_be_a64_sprel_safe_p(r1, 0, has_cand)
+            } else {
+                None
+            }
+        } else if (al_eq(op, sym("ret")) || al_eq(op, sym("brk"))) {
+            xa_be_a64_sprel_safe_p(r1, sym("epi"), has_cand)
+        } else if al_truthy(&(xa_be_a64_sprel_writes_29_31_p(ins))) {
+            None
+        } else {
+            let cand = if al_truthy(&(has_cand)) {
+                has_cand
+            } else {
+                ((al_eq(op, sym("sub-i")) || al_eq(op, sym("sub-i12"))) && (nth(2, ins) == 29))
+            };
+            xa_be_a64_sprel_safe_p(r1, sp_d, cand)
+        }
+    }
+}
+
+/// Map a load/store opcode to `(list scaled-op scale gpr-load-p)` for SP-relative rewrite, or nil.
+// local
+fn xa_be_a64_sprel_mem_info(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") {
+        vec![sym("ldr-x"), 8, true]
+    } else if __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") {
+        vec![sym("str-x"), 8, None]
+    } else if __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldur-d") {
+        vec![sym("ldr-d"), 8, None]
+    } else if __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-d") {
+        vec![sym("str-d"), 8, None]
+    } else if __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") {
+        vec![sym("ldr-w"), 4, true]
+    } else if __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") {
+        vec![sym("str-w"), 4, None]
+    } else if __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") {
+        vec![sym("ldrsw-x"), 4, true]
+    } else if __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldur-s") {
+        vec![sym("ldr-s"), 4, None]
+    } else if __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-s") {
+        vec![sym("str-s"), 4, None]
+    } else if __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") {
+        vec![sym("ldr-h"), 2, true]
+    } else if __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") {
+        vec![sym("str-h"), 2, None]
+    } else if __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") {
+        vec![sym("ldrsh-x"), 2, true]
+    } else if __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") {
+        vec![sym("ldr-b"), 1, true]
+    } else if __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") {
+        vec![sym("str-b"), 1, None]
+    } else if __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") {
+        vec![sym("ldrsb-x"), 1, true]
+    } else if __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-q") {
+        vec![sym("ldr-q"), 16, None]
+    } else if __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-q") {
+        vec![sym("str-q"), 16, None]
+    } else {
+        None
+    }
+}
+
+/// O(N) check returning `(cons reads16 reads17)`: bit is `t` if `x16` or `x17` can be read after any `(lbl ...)`
+/// before being overwritten in that block (so `(not reads17)` proves `x17` is dead at every branch/label).
+// local
+fn xa_be_a64_sprel_lbl_reads(xs: Val, after_lbl: Val, k16: Val, k17: Val, r16: Val, r17: Val) -> Val {
+    if (xs.is_none() || (al_truthy(&(r16)) && al_truthy(&(r17)))) {
+        cons(r16, r17)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if al_eq(op, sym("lbl")) {
+            xa_be_a64_sprel_lbl_reads(tail(xs), true, None, None, r16, r17)
+        } else if (!al_truthy(&(after_lbl))) {
+            xa_be_a64_sprel_lbl_reads(tail(xs), None, k16, k17, r16, r17)
+        } else {
+            let nr16 = if al_truthy(&(r16)) {
+                r16
+            } else {
+                ((!al_truthy(&(k16))) && (!(al_truthy(&(xa_be_a64_peep_not_reads_gpr_p(ins, 16))))))
+            };
+            let nr17 = if al_truthy(&(r17)) {
+                r17
+            } else {
+                ((!al_truthy(&(k17))) && (!(al_truthy(&(xa_be_a64_peep_not_reads_gpr_p(ins, 17))))))
+            };
+            let nk16 = (if al_truthy(&(k16)) { k16 } else { xa_be_a64_peep_kills_gpr_p(ins, 16) });
+            let nk17 = (if al_truthy(&(k17)) { k17 } else { xa_be_a64_peep_kills_gpr_p(ins, 17) });
+            xa_be_a64_sprel_lbl_reads(tail(xs), true, nk16, nk17, nr16, nr17)
+        }
+    }
+}
+
+/// True when scratch register `d` (`16` or `17`) is proven dead across `xs`, using `lbl-dead-p` (no label reads `d`)
+/// to treat branches and labels as dead exits.
+// local
+fn xa_be_a64_sprel_dead_p(xs: Val, d: Val, lbl_dead_p: Val, fuel: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (fuel <= 0) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if al_truthy(&(xa_be_a64_peep_kills_gpr_p(ins, d))) {
+            true
+        } else if (al_eq(op, sym("bl")) || al_eq(op, sym("ret")) || al_eq(op, sym("brk"))) {
+            true
+        } else if (al_eq(op, sym("lbl")) || al_eq(op, sym("b")) || al_eq(op, sym("b-far"))) {
+            lbl_dead_p
+        } else if al_eq(op, sym("br")) {
+            None
+        } else if (al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("bcond-far")) ||
+            al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbz-far")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("cbnz-far")) ||
+            al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbz-far")) ||
+            al_eq(op, sym("tbnz")) ||
+            al_eq(op, sym("tbnz-far"))) {
+            if (al_truthy(&(lbl_dead_p)) && al_truthy(&(xa_be_a64_peep_not_reads_gpr_p(ins, d)))) {
+                xa_be_a64_sprel_dead_p(tail(xs), d, lbl_dead_p, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if al_truthy(&(xa_be_a64_peep_not_reads_gpr_p(ins, d))) {
+            xa_be_a64_sprel_dead_p(tail(xs), d, lbl_dead_p, al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Try folding the 6-instruction emergency-push store bracket
+/// `(sub-i 31 31 16); (str-x s 31 0); (sub-i|sub-i12 s 29 imm); (str/stur rt s lo); (ldr-x s 31 0); (add-i 31 31 16)`
+/// into one single `(str-* rt 31 sp_off)` (saving 20 bytes; `s` is untouched); returns `(cons ins rest)` or nil.
+// local
+fn xa_be_a64_sprel_try_epush(xs: Val, frame_sz: Val) -> Val {
+    if (pairp(xs) &&
+        (head(xs) == vec![sym("sub-i"), 31, 31, 16]) &&
+        pairp(tail(xs)) &&
+        al_eq(head(head(tail(xs))), sym("str-x")) &&
+        (nth(2, head(tail(xs))) == 31) &&
+        (nth(3, head(tail(xs))) == 0) &&
+        pairp(tail(tail(xs))) &&
+        pairp(tail(tail(tail(xs)))) &&
+        pairp(tail(tail(tail(tail(xs))))) &&
+        pairp(tail(tail(tail(tail(tail(xs))))))) {
+        let sreg = nth(1, head(tail(xs)));
+        let i2 = nth(2, xs);
+        let i3 = nth(3, xs);
+        let i4 = nth(4, xs);
+        let i5 = nth(5, xs);
+        let op2 = head(i2);
+        let mi = xa_be_a64_sprel_mem_info(head(i3));
+        if ((al_eq(op2, sym("sub-i")) || al_eq(op2, sym("sub-i12"))) &&
+            (nth(1, i2) == sreg) &&
+            (nth(2, i2) == 29) &&
+            (!mi.is_none()) &&
+            al_truthy(&(string_eq_at((nth(0, mi)).to_string(), 0, "str-"))) &&
+            (nth(2, i3) == sreg) &&
+            (!(nth(1, i3) == sreg)) &&
+            (i4 == vec![sym("ldr-x"), sreg, 31, 0]) &&
+            (i5 == vec![sym("add-i"), 31, 31, 16])) {
+            let off0 = if al_eq(op2, sym("sub-i12")) {
+                al_wrap((0 - al_wrap((nth(3, i2) << 12))))
+            } else {
+                al_wrap((0 - nth(3, i2)))
+            };
+            let off = al_wrap((off0 + nth(3, i3)));
+            let sp_off = al_wrap((frame_sz + off));
+            let sc = nth(1, mi);
+            if ((off < 0) && (sp_off >= 0) && (sp_off <= al_wrap((4095 * sc))) && (al_mod(sp_off, sc) == 0)) {
+                cons(vec![nth(0, mi), nth(1, i3), 31, sp_off], tail(tail(tail(tail(tail(tail(xs)))))))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Try folding `(sub-i|sub-i12 areg 29 imm)` + `(ld/st rt areg lo)` into `(scaled-op rt 31 frame_sz+off)`.
+// local
+fn xa_be_a64_sprel_try_fold(ins1: Val, ins2: Val, rest: Val, frame_sz: Val, lr: Val) -> Val {
+    let op1 = head(ins1);
+    if ((al_eq(op1, sym("sub-i")) || al_eq(op1, sym("sub-i12"))) && (nth(2, ins1) == 29)) {
+        let areg = nth(1, ins1);
+        let mi = xa_be_a64_sprel_mem_info(head(ins2));
+        if ((!mi.is_none()) && (nth(2, ins2) == areg)) {
+            let rt = nth(1, ins2);
+            let off0 = if al_eq(op1, sym("sub-i12")) {
+                al_wrap((0 - al_wrap((nth(3, ins1) << 12))))
+            } else {
+                al_wrap((0 - nth(3, ins1)))
+            };
+            let off = al_wrap((off0 + nth(3, ins2)));
+            let sp_off = al_wrap((frame_sz + off));
+            let sc = nth(1, mi);
+            let dead_p = (if ((!(al_truthy(&(nth(2, mi))))) && (rt == areg)) { None } else { (if (al_truthy(&(nth(2, mi))) && (rt == areg)) { true } else { (if ((areg == 16) || (areg == 17)) { xa_be_a64_sprel_dead_p(rest, areg, (!(al_truthy(&((if (areg == 16) { head(lr) } else { tail(lr) }))))), 12) } else { None }) }) });
+            if (al_truthy(&(dead_p)) &&
+                (off < 0) &&
+                (sp_off >= 0) &&
+                (sp_off <= al_wrap((4095 * sc))) &&
+                (al_mod(sp_off, sc) == 0)) {
+                vec![nth(0, mi), rt, 31, sp_off]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Linear rewrite pass folding verified deep `[x29, #-imm]` accesses (2-insn and 6-insn emergency-push) to `[sp, #sp_off]`.
+// local
+fn xa_be_a64_sprel_rw(xs: Val, sp_d: Val, frame_sz: Val, lr: Val, acc: Val, chg: Val) -> Val {
+    if xs.is_none() {
+        if al_truthy(&(chg)) {
+            reverse(acc)
+        } else {
+            None
+        }
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        let ep = (if (sp_d == 0) { xa_be_a64_sprel_try_epush(xs, frame_sz) } else { None });
+        if (!ep.is_none()) {
+            xa_be_a64_sprel_rw(tail(ep), 0, frame_sz, lr, cons(head(ep), acc), true)
+        } else if ((sp_d == 0) && pairp(r1)) {
+            let fold = xa_be_a64_sprel_try_fold(ins, head(r1), tail(r1), frame_sz, lr);
+            if (!fold.is_none()) {
+                xa_be_a64_sprel_rw(tail(r1), 0, frame_sz, lr, cons(fold, acc), true)
+            } else {
+                xa_be_a64_sprel_rw_step(ins, r1, sp_d, frame_sz, lr, acc, chg)
+            }
+        } else {
+            xa_be_a64_sprel_rw_step(ins, r1, sp_d, frame_sz, lr, acc, chg)
+        }
+    }
+}
+
+/// Advance `sp-d` for one kept instruction in `xa-be-a64-sprel-rw`.
+// local
+fn xa_be_a64_sprel_rw_step(ins: Val, r1: Val, sp_d: Val, frame_sz: Val, lr: Val, acc: Val, chg: Val) -> Val {
+    let op = head(ins);
+    if al_eq(op, sym("lbl")) {
+        xa_be_a64_sprel_rw(r1, 0, frame_sz, lr, cons(ins, acc), chg)
+    } else if ((ins == vec![sym("mov-rr"), 31, 29]) &&
+        pairp(r1) &&
+        (head(r1) == vec![sym("ldp-post"), 29, 30, 31, 2])) {
+        xa_be_a64_sprel_rw(tail(r1), sym("epi"), frame_sz, lr, cons(head(r1), cons(ins, acc)), chg)
+    } else if (al_eq(op, sym("sub-i")) && (nth(1, ins) == 31) && (nth(2, ins) == 31)) {
+        xa_be_a64_sprel_rw(r1, al_wrap((sp_d + nth(3, ins))), frame_sz, lr, cons(ins, acc), chg)
+    } else if (al_eq(op, sym("add-i")) && (nth(1, ins) == 31) && (nth(2, ins) == 31)) {
+        xa_be_a64_sprel_rw(r1, al_wrap((sp_d - nth(3, ins))), frame_sz, lr, cons(ins, acc), chg)
+    } else if ((al_eq(op, sym("stp-pre")) || al_eq(op, sym("stp-d-pre"))) && (nth(3, ins) == 31)) {
+        xa_be_a64_sprel_rw(r1, al_wrap((sp_d - al_wrap((nth(4, ins) * 8)))), frame_sz, lr, cons(ins, acc), chg)
+    } else if ((al_eq(op, sym("ldp-post")) || al_eq(op, sym("ldp-d-post"))) && (nth(3, ins) == 31)) {
+        xa_be_a64_sprel_rw(r1, al_wrap((sp_d - al_wrap((nth(4, ins) * 8)))), frame_sz, lr, cons(ins, acc), chg)
+    } else if (al_eq(op, sym("stp-q-pre")) && (nth(3, ins) == 31)) {
+        xa_be_a64_sprel_rw(r1, al_wrap((sp_d - al_wrap((nth(4, ins) * 16)))), frame_sz, lr, cons(ins, acc), chg)
+    } else if (al_eq(op, sym("ldp-q-post")) && (nth(3, ins) == 31)) {
+        xa_be_a64_sprel_rw(r1, al_wrap((sp_d - al_wrap((nth(4, ins) * 16)))), frame_sz, lr, cons(ins, acc), chg)
+    } else {
+        xa_be_a64_sprel_rw(r1, sp_d, frame_sz, lr, cons(ins, acc), chg)
+    }
+}
+
+/// Replace 2-instruction deep-frame `sub r, x29, #imm; ldr/str` accesses (`off < -256`) with single-instruction
+/// unsigned scaled `[sp, #(frame_sz + off)]` whenever `frame_sz` is constant, `alloca` is absent, and `sp_delta == 0`.
+pub fn xa_be_a64_sp_rel_deep_slots(ir: Val, fr: Val) -> Val {
+    if (ir.is_none() ||
+        al_truthy(&(xa_be_a64_fr_frameless_p(fr))) ||
+        (xa_be_a64_fr_alloca_base(fr) < 0)) {
+        ir
+    } else {
+        let pro = xa_be_a64_sprel_parse_pro(ir, xa_be_a64_fr_tot_below(fr));
+        if (pro.is_none() || (!(al_truthy(&(xa_be_a64_sprel_safe_p(tail(pro), 0, None)))))) {
+            ir
+        } else {
+            let lr = xa_be_a64_sprel_lbl_reads(tail(pro), None, None, None, None, None);
+            let rw = xa_be_a64_sprel_rw(tail(pro), 0, head(pro), lr, None, None);
+            if rw.is_none() {
+                ir
+            } else {
+                xa_be_a64_sprel_splice(ir, tail(pro), rw, None)
+            }
+        }
+    }
+}
+
+/// Splice rewritten body `rw` onto the original prologue prefix before tail `body-tail` (pointer-eq match).
+// local
+fn xa_be_a64_sprel_splice(xs: Val, body_tail: Val, rw: Val, pfx_rev: Val) -> Val {
+    if (xs.is_none() || al_eq(xs, body_tail)) {
+        xa_rev_prepend(pfx_rev, rw)
+    } else {
+        xa_be_a64_sprel_splice(tail(xs), body_tail, rw, cons(head(xs), pfx_rev))
+    }
 }
 

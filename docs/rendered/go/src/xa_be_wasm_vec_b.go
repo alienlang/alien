@@ -1870,7 +1870,8 @@ func xaBeWasmGdTagTail(insts any, ni any) any {
 	}
 }
 
-// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
+// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+// or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
 func xaBeWasmGdErrStr(eb any) any {
 	if ((eb == nil) ||
 		pairp(xaAirBlkParams(eb)) ||
@@ -1878,8 +1879,23 @@ func xaBeWasmGdErrStr(eb any) any {
 		return nil
 	} else {
 		is := xaAirBlkInsts(eb)
+		ni := xaAirVNinsts(is)
 		tm := xaAirBlkTerm(eb)
-		if ((xaAirVNinsts(is) == 1) && (!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "trap")) {
+		if ((ni == 0) && (!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "trap")) {
+			ta := xaAirTermArgs(tm)
+			if (xaListLen(ta) == 1) {
+				k := alStr(xaAirVOpArg1(alHead(ta)))
+				if alEqual(k, "match_arity") {
+					return "rt_d_msg_match_arity"
+				} else if alEqual(k, "match_fail") {
+					return "rt_d_msg_match_fail"
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else if ((ni == 1) && (!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "trap")) {
 			i0 := xaAirVInstAt(is, 0)
 			dn := xaAirSroaDst1(i0)
 			a0 := xaAirInstArgs(i0)
@@ -2782,7 +2798,12 @@ func xaBeWasmGdOutlineBlks(blks any, bi any, nb any, bmap any, uc any, dm any, v
 			err := nth(1, nth(2, ta))
 			eb := alGet(bmap, err)
 			estr := xaBeWasmGdErrStr(eb)
-			rtypeP := alAnd((!(estr == nil)), func() any { return xaBeWasmGdIsRtypeErrP(estr, dm) })
+			rtypeP := alAnd(
+				(!(estr == nil)),
+				func() any {
+					return alOr(alEqual(estr, "rt_d_msg_type"), func() any { return xaBeWasmGdIsRtypeErrP(estr, dm) })
+				},
+			)
 			subLen := func() any { if ((k == 5) && alTruthy(rtypeP)) { return xaBeWasmGdMatchSub104(alGet(bmap, ok), v, err, bmap, uc) }; return nil }()
 			stM := func() any { if (subLen == nil) { return nil }; return xaBeWasmGdMatchStruct(alGet(bmap, subLen), v, err, bmap, uc) }()
 			adtM := func() any { if ((subLen == nil) || (!(stM == nil))) { return nil }; return xaBeWasmGdMatchAdt(alGet(bmap, subLen), v, err, bmap, uc) }()

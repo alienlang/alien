@@ -1545,6 +1545,10 @@ func xaBeA64TrapLabel(_ kind: Any?) -> Any? {
         return "rt_sandbox_fuel_err"
     } else if kind == "oom" {
         return "rt_gc_oom"
+    } else if kind == "match_arity" {
+        return "rt_err_match_arity"
+    } else if kind == "match_fail" {
+        return "rt_err_match_fail"
     } else {
         return "rt_err_type"
     }
@@ -1719,11 +1723,17 @@ private func xaBeA64LowerTermG2(_ st: Any?, _ bid: Any?, _ airFn: Any?, _ opstr:
         } else if kind == "user" {
             let targs = args.1
             let argc = xaListLen(targs)
-            let __th_1 = st
-            let __th_2 = xaBeA64StageArgvLoop(targs, 0, argc, fr, locMap, vmap, dataMap, __th_1)
-            let __th_3 = xaBeA64EmitImm64(0, argc, __th_2)
-            let __th_4 = xaBeA64EmitArgvPtr(1, argc, fr, __th_3)
-            return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4)
+            if argc == 1 {
+                let __th_1 = st
+                let __th_2 = xaBeA64LoadOpGpr(targs.0, 0, locMap, vmap, fr, true, dataMap, __th_1)
+                return xaBeA64EmitTrapCall("rt_err_val", fr, __th_2)
+            } else {
+                let __th_1 = st
+                let __th_2 = xaBeA64StageArgvLoop(targs, 0, argc, fr, locMap, vmap, dataMap, __th_1)
+                let __th_3 = xaBeA64EmitImm64(0, argc, __th_2)
+                let __th_4 = xaBeA64EmitArgvPtr(1, argc, fr, __th_3)
+                return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4)
+            }
         } else if (kind == "i64" && pairp(args.1)) {
             let __th_1 = st
             let __th_2 = xaBeA64LoadOpGpr(nth(1, args), 0, locMap, vmap, fr, nil, dataMap, __th_1)

@@ -3269,8 +3269,20 @@ func xavX64LowerEdges() []any {
 		},
 		[]any{
 			"trap",
+			alSym("match_arity"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_match_arity"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
+			alSym("match_fail"),
+			[]any{alSym("add"), []any{alSym("call"), "rt_err_match_fail"}},
+			[]any{alSym("remove")},
+		},
+		[]any{
+			"trap",
 			alSym("user"),
-			[]any{alSym("add"), []any{alSym("call"), "rt_b_error"}},
+			[]any{alSym("add"), []any{alSym("call"), "rt_b_error"}, []any{alSym("call"), "rt_err_val"}},
 			[]any{alSym("remove")},
 		},
 		[]any{

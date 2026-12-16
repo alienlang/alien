@@ -408,27 +408,93 @@
               (let ((sz (xa-air-v-op-arg1 (nth 0 args))))
                 (and (xa-be-x64-i32-fits sz) (fx> sz 0) (<= sz 536870912) (fx= (fxmod sz 8) 0)))))))
 
-;; True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
-(def- xa-be-x64-os-da-irred-s (ss b rb rn idom)
-  (cond ((null ss) nil)
-        ((let ((rs (get rn (car ss)))) (and (not (null rs)) (fx<= rs rb) (not (xa-air-v-dom-p (car ss) b idom)))) t)
-        (t (xa-be-x64-os-da-irred-s (cdr ss) b rb rn idom))))
-
-;; True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-(def- xa-be-x64-os-da-irred-p (rpo blks blkidx rn idom)
-  (cond ((null rpo) nil)
-        ((xa-be-x64-os-da-irred-s (xa-air-opt-blk-succs-opt (vec-ref blks (car rpo)) blkidx nil) (car rpo) (get rn (car rpo)) rn idom) t)
-        (t (xa-be-x64-os-da-irred-p (cdr rpo) blks blkidx rn idom))))
+;; True when any block in `blocks[b..nb)` has a retreating CFG edge (scanning body `h.case`/`h.catch.enter` when `scan-p`).
+(def- xa-air-os-da-has-retreat-p (blocks (b i64) (nb i64) blkidx scan-p)
+  (cond
+    ((fx>= b nb) nil)
+    ((xa-air-opt-licm-any-le-p (xa-air-opt-blk-succs-opt (vec-ref blocks b) blkidx scan-p) b) t)
+    (t (xa-air-os-da-has-retreat-p blocks (fx+ b 1) nb blkidx scan-p))))
 
 ;; Insert all block indices `ks` into loop-membership map `acc`.
 (def- xa-be-x64-os-da-union (ks acc)
   (if (null ks) acc (xa-be-x64-os-da-union (cdr ks) (put acc (car ks) t))))
 
-;; Compute the union of all natural loop bodies using a fresh visited map per header.
-(def- xa-be-x64-os-da-loop-set (hdrs hm preds-m rn acc)
-  (if (null hdrs) acc
-    (let ((body (xa-air-opt-licm-body-wl (get hm (car hdrs)) (put (map) (car hdrs) t) preds-m rn)))
-      (xa-be-x64-os-da-loop-set (cdr hdrs) hm preds-m rn (xa-be-x64-os-da-union (map-keys body) acc)))))
+;; Clear `onstk[w] = 0` for all nodes `w` on Tarjan stack `tstk` down through `u`, returning updated `!i64-vec`.
+(def- xa-air-os-da-scc-clr-onstk (u tstk (onstk !i64-vec)) -> !i64-vec
+  (let* ((w (car tstk))
+         ((os1 !i64-vec) (i64-vec-set onstk w 0)))
+    (if (fx= w u) os1 (xa-air-os-da-scc-clr-onstk u (cdr tstk) os1))))
+
+;; Pop Tarjan stack `tstk` through `u`, returning `(cons rest-tstk cycle-members-or-nil)` (`sz >= 2`).
+(def- xa-air-os-da-scc-pop (u tstk comp sz)
+  (let* ((w (car tstk))
+         (ts1 (cdr tstk))
+         (c1 (cons w comp))
+         (s1 (fx+ sz 1)))
+    (if (fx= w u)
+      (cons ts1 (if (fx>= s1 2) c1 nil))
+      (xa-air-os-da-scc-pop u ts1 c1 s1))))
+
+;; Iterative Tarjan SCC DFS over `blocks[0..nb)` using complete `xa-air-opt-blk-succs-opt` edges (covering `switch`,
+;; `h.case`, and `h.catch.enter`); marks every block on any cycle (SCC size >= 2 or self-loop) in `lset` in O(B+E).
+(def- xa-air-os-da-scc-dfs (blocks nb blkidx scan-p dfs tstk (disc !i64-vec) (low !i64-vec) (onstk !i64-vec) timer lset next-r)
+  (if (null dfs)
+    (if (fx>= next-r nb)
+      lset
+      (if (fx>= (i64-vec-ref disc next-r) 0)
+        (xa-air-os-da-scc-dfs blocks nb blkidx scan-p nil tstk disc low onstk timer lset (fx+ next-r 1))
+        (let* (((d1 !i64-vec) (i64-vec-set disc next-r timer))
+               ((l1 !i64-vec) (i64-vec-set low next-r timer))
+               ((o1 !i64-vec) (i64-vec-set onstk next-r 1))
+               (ss (xa-air-opt-blk-succs-opt (vec-ref blocks next-r) blkidx scan-p)))
+          (xa-air-os-da-scc-dfs blocks nb blkidx scan-p (list (cons next-r ss)) (cons next-r tstk)
+            d1 l1 o1 (fx+ timer 1) lset (fx+ next-r 1)))))
+    (let* ((fr (car dfs)) (u (car fr)) (ss (cdr fr)))
+      (if (null ss)
+        (let* ((du (i64-vec-ref disc u))
+               (lu (i64-vec-ref low u))
+               (dfs1 (cdr dfs))
+               ((low1 !i64-vec) (if (null dfs1)
+                                  low
+                                  (let* ((p (car (car dfs1))) (lp (i64-vec-ref low p)))
+                                    (if (fx< lu lp) (i64-vec-set low p lu) low)))))
+          (if (fx= lu du)
+            (let* (((o1 !i64-vec) (xa-air-os-da-scc-clr-onstk u tstk onstk))
+                   (pr (xa-air-os-da-scc-pop u tstk nil 0))
+                   (ls1 (if (null (cdr pr)) lset (xa-be-x64-os-da-union (cdr pr) lset))))
+              (xa-air-os-da-scc-dfs blocks nb blkidx scan-p dfs1 (car pr) disc low1 o1 timer ls1 next-r))
+            (xa-air-os-da-scc-dfs blocks nb blkidx scan-p dfs1 tstk disc low1 onstk timer lset next-r)))
+        (let* ((v (car ss))
+               (ss1 (cdr ss))
+               (ls1 (if (fx= v u) (put lset u t) lset))
+               (dv (i64-vec-ref disc v)))
+          (cond
+            ((fx< dv 0)
+             (let* (((d1 !i64-vec) (i64-vec-set disc v timer))
+                    ((l1 !i64-vec) (i64-vec-set low v timer))
+                    ((o1 !i64-vec) (i64-vec-set onstk v 1))
+                    (vss (xa-air-opt-blk-succs-opt (vec-ref blocks v) blkidx scan-p)))
+               (xa-air-os-da-scc-dfs blocks nb blkidx scan-p
+                 (cons (cons v vss) (cons (cons u ss1) (cdr dfs))) (cons v tstk)
+                 d1 l1 o1 (fx+ timer 1) ls1 next-r)))
+            ((fx= (i64-vec-ref onstk v) 1)
+             (let* ((lu (i64-vec-ref low u))
+                    ((l1 !i64-vec) (if (fx< dv lu) (i64-vec-set low u dv) low)))
+               (xa-air-os-da-scc-dfs blocks nb blkidx scan-p (cons (cons u ss1) (cdr dfs)) tstk
+                 disc l1 onstk timer ls1 next-r)))
+            (t
+             (xa-air-os-da-scc-dfs blocks nb blkidx scan-p (cons (cons u ss1) (cdr dfs)) tstk
+               disc low onstk timer ls1 next-r))))))))
+
+;; Shared `-Os` loop-block set for `alloc-direct` (AArch64 and x86-64): walks `switch`, `h.case`, and `h.catch.enter`
+;; edges via O(B+E) iterative Tarjan SCC so nested, `h.case`, and irreducible cycles are all classified accurately.
+(def xa-air-os-da-loop-set-ex (blocks nb blkidx)
+  (let ((scan-p (or (xa-air-opt-has-handler-p blocks 0 nb)
+                    (xa-air-opt-l-ic-has-hcase-p blocks 0 nb))))
+    (if (not (xa-air-os-da-has-retreat-p blocks 0 nb blkidx scan-p))
+      (map)
+      (xa-air-os-da-scc-dfs blocks nb blkidx scan-p nil nil
+        (i64-vec-make nb -1) (i64-vec-make nb 0) (i64-vec-make nb 0) 0 (map) 0))))
 
 ;; Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
 (def- xa-be-x64-os-da-rw-iv (iv (i i64) (n i64) acc chg)
@@ -456,7 +522,7 @@
       (xa-be-x64-os-da-rw-blks blks (fx+ i 1) nb lset (cons nblk acc) (or chg (not (null niv)))))))
 
 ;; Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
-;; (bails on handlers, `h.case`, or irreducible cycles).
+;; (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 (def xa-be-x64-mark-os-direct-allocs (fn)
   (let* ((at (xa-air-fn-attrs fn))
          (blocks (xa-air-fn-blocks fn))
@@ -464,19 +530,7 @@
          (blkidx (xa-air-fn-blkidx fn)))
     (if (or (fx<= nb 0) (null blkidx) (not (xa-air-v-has-attr-p at "opt-size")) (xa-air-v-has-attr-p at "isr"))
       fn
-      (let ((lset (if (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
-                    (map)
-                    (if (or (xa-air-opt-has-handler-p blocks 0 nb)
-                            (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks))
-                      nil
-                      (let* ((pri (xa-air-opt-blks-pri blocks blkidx))
-                             (rpo (nth 1 pri))
-                             (idom (nth 2 pri))
-                             (rn (xa-air-opt-build-rpo-num rpo 0 (map)))
-                             (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
-                        (if (xa-be-x64-os-da-irred-p rpo blocks blkidx rn idom)
-                          nil
-                          (xa-be-x64-os-da-loop-set (map-keys hm) hm (nth 0 pri) rn (map))))))))
+      (let ((lset (xa-air-os-da-loop-set-ex blocks nb blkidx)))
         (if (null lset)
           fn
           (let ((nblks (xa-be-x64-os-da-rw-blks blocks 0 nb lset nil nil)))

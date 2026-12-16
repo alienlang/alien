@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 127 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5334,6 +5334,38 @@ export function xaBeWasmScfgEmitInlif2(blks: unknown, bi: unknown, il: unknown, 
     const r2 = xaBeWasmOp(head(eb), vt, null, fx, tail(r1), head(r1));
     const r3 = xaBeWasmPushBrCond(c0, invP, fx, tail(r2), head(r2));
     return cons(xaBeWasmSetPre(p, sk, vt, fx, cons(27n, head(r3))), tail(r3));
+  } else if ((pairp(jp) &&
+    (tail(jp) === null) &&
+    pairp(ea) &&
+    (tail(ea) === null) &&
+    pairp(eb) &&
+    (tail(eb) === null))) {
+    const p = head(jp);
+    const sk = xaBeWasmSlotOf(p, fx);
+    const vt = ((sk === null) ? xaBeWasmLvt(p, fx) : 126n);
+    const a0 = xaBeWasmSlotPre(sk, fx, head(r0));
+    const r1 = xaBeWasmPushBrCond(c0, invP, fx, tail(r0), a0);
+    const ra0 = xaBeWasmEmitInsts(
+      ia,
+      0n,
+      xaAirVNinsts(ia),
+      b1,
+      mapPut(fx, "cur-bi", b1),
+      tail(r1),
+      xaObjWasmIf(vt, head(r1))
+    );
+    const ra1 = xaBeWasmOp(head(ea), vt, null, mapPut(fx, "cur-bi", b1), tail(ra0), head(ra0));
+    const rb0 = xaBeWasmEmitInsts(
+      ib,
+      0n,
+      xaAirVNinsts(ib),
+      b2,
+      mapPut(fx, "cur-bi", b2),
+      tail(ra1),
+      xaObjWasmElse(head(ra1))
+    );
+    const rb1 = xaBeWasmOp(head(eb), vt, null, mapPut(fx, "cur-bi", b2), tail(rb0), head(rb0));
+    return cons(xaBeWasmSetPre(p, sk, vt, fx, xaObjWasmEnd(head(rb1))), tail(rb1));
   } else {
     const r1 = xaBeWasmPushBrCond(c0, invP, fx, tail(r0), head(r0));
     const ra0 = xaBeWasmEmitInsts(
@@ -6412,6 +6444,227 @@ export function xaBeWasmEmitTvecInline(nm: unknown, args: unknown, ds: unknown, 
         }
       }
     }
+  }
+}
+
+/** Append raw byte `b` (escaping `255` as `255 255`) onto reversed byte-string chunk list `acc` for injective ICF keys. */
+// local
+function xaBeWasmIcfPushB(b: unknown, acc: unknown): unknown {
+  if ((b === 255n)) {
+    return cons(bytesByte(255n), cons(bytesByte(255n), acc));
+  } else {
+    return cons(bytesByte(b), acc);
+  }
+}
+
+/** Append unescaped ULEB128 bytes of integer `n` onto reversed chunk list `acc`. */
+// local
+function xaBeWasmIcfPushUleb(bs: unknown, acc: unknown): unknown {
+  if ((bs === null)) {
+    return acc;
+  } else {
+    return xaBeWasmIcfPushUleb(tail(bs), cons(bytesByte(head(bs)), acc));
+  }
+}
+
+/** Encode reversed body `rev` into an injective byte string (`(call op v)` mapped through `icf-m`; self-calls tagged). */
+// local
+function xaBeWasmIcfBodyChunks(rev: unknown, selfIdx: unknown, lmap: unknown, icfM: unknown, acc: unknown): unknown {
+  if ((rev === null)) {
+    return acc;
+  } else {
+    const x = head(rev);
+    if (pairp(x)) {
+      const tg = head(x);
+      if (al_eq(tg, sym("dbg"))) {
+        return xaBeWasmIcfBodyChunks(tail(rev), selfIdx, lmap, icfM, acc);
+      } else if (al_eq(tg, sym("loc"))) {
+        const v = nth(2n, x);
+        const lv = (lmap.get(v) ?? null);
+        const fv = ((lv === null) ? v : lv);
+        return xaBeWasmIcfBodyChunks(tail(rev), selfIdx, lmap, icfM, xaBeWasmIcfPushUleb(reverse(xaObjWasmUleb(fv, null)), cons(bytesByte(nth(1n, x)), cons(bytesByte(255n), acc))));
+      } else {
+        const v = nth(2n, x);
+        const mv0 = (icfM.get(v) ?? null);
+        const mv = ((mv0 === null) ? v : mv0);
+        const op = nth(1n, x);
+        if ((mv === selfIdx)) {
+          return xaBeWasmIcfBodyChunks(tail(rev), selfIdx, lmap, icfM, cons(bytesByte(op), cons(bytesByte(0n), cons(bytesByte(255n), acc))));
+        } else {
+          return xaBeWasmIcfBodyChunks(tail(rev), selfIdx, lmap, icfM, xaBeWasmIcfPushUleb(reverse(xaObjWasmUleb(mv, null)), cons(bytesByte(op), cons(bytesByte(255n), acc))));
+        }
+      }
+    } else {
+      return xaBeWasmIcfBodyChunks(tail(rev), selfIdx, lmap, icfM, xaBeWasmIcfPushB(x, acc));
+    }
+  }
+}
+
+/** Build exact injective ICF key string for function `(tidx locals body-rev targets lmap)` at `self-idx`. */
+// local
+function xaBeWasmIcfFnKey(f: unknown, selfIdx: unknown, icfM: unknown): unknown {
+  const tidx = nth(0n, f);
+  const locs = nth(1n, f);
+  const a0 = xaBeWasmIcfPushUleb(reverse(xaObjWasmUleb(tidx, null)), null);
+  const a1 = cons(bytesByte(254n), a0);
+  const a2 = xaBeWasmIcfPushUleb(reverse(xaObjWasmUleb(xaObjWasmLen(locs), null)), a1);
+  const a3 = cons(bytesByte(254n), xaBeWasmIcfPushUleb(locs, a2));
+  const a4 = xaBeWasmIcfBodyChunks(nth(2n, f), selfIdx, nth(4n, f), icfM, a3);
+  return bytesConcat(reverse(a4));
+}
+
+/** Seed `seen-k` with exported functions so non-exported functions can fold into exports while exports stay distinct. */
+// local
+function xaBeWasmIcfSeedExps(fs: unknown, i: unknown, seen: unknown, expM: unknown, icfPrev: unknown, seenK: unknown): unknown {
+  if ((fs === null)) {
+    return seenK;
+  } else {
+    const sk1 = (
+      (seen.has(i) && expM.has(i))
+        ? (() => {
+          const k = xaBeWasmIcfFnKey(head(fs), i, icfPrev);
+          if (seenK.has(k)) {
+            return seenK;
+          } else {
+            return mapPut(seenK, k, i);
+          }
+        })()
+        : seenK
+    );
+    return xaBeWasmIcfSeedExps(tail(fs), al_wrap((i + 1n)), seen, expM, icfPrev, sk1);
+  }
+}
+
+/** Run one ICF pass over surviving canonical functions in ascending index order; returns `(cons new-icf-m nfolded)`. */
+// local
+function xaBeWasmIcfPass(fs: unknown, i: unknown, seen: unknown, expM: unknown, icfPrev: unknown, seenK: unknown, icfOut: unknown, nfold: unknown): unknown {
+  if ((fs === null)) {
+    return cons(icfOut, nfold);
+  } else {
+    const f = head(fs);
+    if ((!seen.has(i))) {
+      return xaBeWasmIcfPass(tail(fs), al_wrap((i + 1n)), seen, expM, icfPrev, seenK, icfOut, nfold);
+    } else if (expM.has(i)) {
+      return xaBeWasmIcfPass(tail(fs), al_wrap((i + 1n)), seen, expM, icfPrev, seenK, mapPut(icfOut, i, i), nfold);
+    } else if (al_truthy((() => {
+      const pv = (icfPrev.get(i) ?? null);
+      return (al_bool((!(pv === null))) && al_bool((!(pv === i))));
+    })())) {
+      return xaBeWasmIcfPass(tail(fs), al_wrap((i + 1n)), seen, expM, icfPrev, seenK, icfOut, nfold);
+    } else {
+      const k = xaBeWasmIcfFnKey(f, i, icfPrev);
+      const hit = (seenK.get(k) ?? null);
+      if ((hit === null)) {
+        return xaBeWasmIcfPass(tail(fs), al_wrap((i + 1n)), seen, expM, icfPrev, mapPut(seenK, k, i), mapPut(icfOut, i, i), nfold);
+      } else {
+        return xaBeWasmIcfPass(tail(fs), al_wrap((i + 1n)), seen, expM, icfPrev, seenK, mapPut(icfOut, i, hit), al_wrap((nfold + 1n)));
+      }
+    }
+  }
+}
+
+/** Compose `icf1` and `icf2` over all keys `ks` of `icf1`. */
+// local
+function xaBeWasmIcfCompose(ks: unknown, icf1: unknown, icf2: unknown, out: unknown): unknown {
+  if ((ks === null)) {
+    return out;
+  } else {
+    const k = head(ks);
+    const v1 = (icf1.get(k) ?? null);
+    const v2 = (icf2.get(v1) ?? null);
+    return xaBeWasmIcfCompose(tail(ks), icf1, icf2, mapPut(out, k, ((v2 === null) ? v1 : v2)));
+  }
+}
+
+/** Filter `seen` to canonical surviving indices (`(get icf-m i) == i`). */
+// local
+function xaBeWasmIcfCanonSeen(ks: unknown, icfM: unknown, out: unknown): unknown {
+  if ((ks === null)) {
+    return out;
+  } else {
+    const k = head(ks);
+    const c = (icfM.get(k) ?? null);
+    return xaBeWasmIcfCanonSeen(tail(ks), icfM, (((c === null) || (c === k)) ? mapPut(out, k, true) : out));
+  }
+}
+
+/** Compose `icf-m` into final index map `remap` so every original (and folded) index resolves to its final Wasm index. */
+// local
+function xaBeWasmIcfFinalRemap(ks: unknown, icfM: unknown, remap: unknown, out: unknown): unknown {
+  if ((ks === null)) {
+    return out;
+  } else {
+    const k = head(ks);
+    const c = (icfM.get(k) ?? null);
+    const r = (remap.get(((c === null) ? k : c)) ?? null);
+    return xaBeWasmIcfFinalRemap(tail(ks), icfM, remap, ((r === null) ? out : mapPut(out, k, r)));
+  }
+}
+
+/** Accumulate call counts through `icf-m` so canonical folded functions inherit call frequency from all aliases. */
+// local
+function xaBeWasmIcfAddCalls(ts: unknown, icfM: unknown, m: unknown): unknown {
+  if ((ts === null)) {
+    return m;
+  } else {
+    const t0 = head(ts);
+    const c0 = (icfM.get(t0) ?? null);
+    const c = ((c0 === null) ? t0 : c0);
+    return xaBeWasmIcfAddCalls(tail(ts), icfM, xaObjWasmPpInc(m, c));
+  }
+}
+
+/** Count total post-ICF call occurrences to each canonical function across canonical surviving bodies. */
+// local
+function xaBeWasmIcfCallCounts(fs: unknown, i: unknown, seen2: unknown, icfM: unknown, m: unknown): unknown {
+  if ((fs === null)) {
+    return m;
+  } else if (((seen2.get(i) ?? null) === null)) {
+    return xaBeWasmIcfCallCounts(tail(fs), al_wrap((i + 1n)), seen2, icfM, m);
+  } else {
+    return xaBeWasmIcfCallCounts(tail(fs), al_wrap((i + 1n)), seen2, icfM, xaBeWasmIcfAddCalls(nth(3n, head(fs)), icfM, m));
+  }
+}
+
+/** Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact --wasm-strip`). */
+export function xaBeWasmShakeCompactIcf(fs: unknown, nimp: unknown, roots: unknown, expFidxs: unknown, allNms: unknown): unknown {
+  const seen = xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, new Map()), new Map());
+  const impM = xaObjWasmPpImpMap(0n, nimp, new Map());
+  const expM = xaObjX64StrSet(expFidxs, new Map());
+  const sk1 = xaBeWasmIcfSeedExps(fs, nimp, seen, expM, new Map(), new Map());
+  const p1 = xaBeWasmIcfPass(fs, nimp, seen, expM, new Map(), sk1, new Map(), 0n);
+  const icf1 = head(p1);
+  const icfM = (
+    (tail(p1) === 0n)
+      ? icf1
+      : (() => {
+        const sk2 = xaBeWasmIcfSeedExps(fs, nimp, seen, expM, icf1, new Map());
+        const p2 = xaBeWasmIcfPass(fs, nimp, seen, expM, icf1, sk2, new Map(), 0n);
+        if ((tail(p2) === 0n)) {
+          return icf1;
+        } else {
+          return xaBeWasmIcfCompose(mapKeys(icf1), icf1, head(p2), new Map());
+        }
+      })()
+  );
+  const seen2 = xaBeWasmIcfCanonSeen(mapKeys(seen), icfM, new Map());
+  if ((al_wrap((nimp + al_len(seen2))) <= 128n)) {
+    const remap0 = xaObjWasmPpRenum(fs, nimp, nimp, seen2, impM);
+    const remap = xaBeWasmIcfFinalRemap(mapKeys(icfM), icfM, remap0, remap0);
+    return cons(xaObjWasmPpKeep(fs, nimp, seen2, remap, null), remap);
+  } else {
+    const cnts = xaBeWasmIcfCallCounts(fs, nimp, seen2, icfM, new Map());
+    const sorted = xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen2, cnts, null));
+    const nmM = xaBeWasmNmMap(allNms, 0n, new Map());
+    const part = xaBeWasmSplitNamed(sorted, nmM, null, null);
+    const sp = xaObjWasmPpSplit(head(part), al_wrap((128n - nimp)), null);
+    const hot = head(sp);
+    const cold = xaBeWasmNmFold(xaObjElfSingletons(xaBeWasmRekeyNm(tail(sp), nmM, null), null));
+    const thunks = xaBeWasmNmFold(xaObjElfSingletons(tail(part), null));
+    const ordered = xaAppendFast(hot, xaAppendFast(cold, thunks));
+    const remap0 = xaObjWasmPpHotRenum(ordered, nimp, impM);
+    const remap = xaBeWasmIcfFinalRemap(mapKeys(icfM), icfM, remap0, remap0);
+    return cons(xaObjWasmPpHotKeep(ordered, remap, null), remap);
   }
 }
 

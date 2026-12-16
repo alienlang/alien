@@ -560,6 +560,19 @@ fun xaAirLEvalCallPlanned(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                 val tag = nth(0L, plan)
                 val data = nth(1L, plan)
                 when {
+                    (tag == "prim-error" &&
+                        argc == 1L &&
+                        stringp(args.first) &&
+                        xaAirLConstTrapKind(args.first) != null) -> {
+                        return xaAirLCont(
+                            listOf("term"),
+                            kstk,
+                            xaAirLCloseBlk(
+                                xaAirMkTerm("trap", listOf(listOf("imm-sym", xaAirLConstTrapKind(args.first))), null, null),
+                                st
+                            )
+                        )
+                    }
                     tag == "call-clo-sym" -> {
                         return xaAirLEvalArgs(Pair(hd, args), env, "call-clo", data, kstk, st)
                     }

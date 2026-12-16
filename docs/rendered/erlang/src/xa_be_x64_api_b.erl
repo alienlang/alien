@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 242 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 241 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_air_ipa_svnm_tag_one_x64/2, xa_air_ipa_svnm_tag_clean_x64/1, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat_ipra/7, xa_be_x64_r1w_fix_params/2, xa_be_x64_r1w_pneed_insts/4, xa_be_x64_r1w_pneed_p/4, xa_be_x64_r1w_pt_insts/5, xa_be_x64_r1w_pt_params/4, xa_be_x64_r1w_pt_edges/4, xa_be_x64_r1w_pt_blks/6, xa_be_x64_r1w_pt_fix/5, xa_be_x64_r1w_param_ra_fn/6, xa_be_x64_ra_remat_core/7, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_full_opts_ex/8, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_dedup_lea_r11/1, xa_be_x64_r11_dead_cfg_p/3, xa_be_x64_tc_ovf_lbl_tails/1, xa_be_x64_r3_drop_id/3, xa_be_x64_ir_has_op_p/2, xa_be_x64_pp_has_ind_or_60_p/1, xa_be_x64_pp_local_ctl_p/3, xa_be_x64_pp_elim_sext32/3, xa_be_x64_lcf_has_mul_p/1, xa_be_x64_lcf_inv_cc/1, xa_be_x64_lcf_pure_blds_mask/4, xa_be_x64_lcf_skip_lbls/1, xa_be_x64_lcf_match_cld/1, xa_be_x64_lcf_rw_pfx/5]).
+-export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_air_ipa_svnm_tag_one_x64/2, xa_air_ipa_svnm_tag_clean_x64/1, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat_ipra/7, xa_be_x64_r1w_fix_params/2, xa_be_x64_r1w_pneed_insts/4, xa_be_x64_r1w_pneed_p/4, xa_be_x64_r1w_pt_insts/5, xa_be_x64_r1w_pt_params/4, xa_be_x64_r1w_pt_edges/4, xa_be_x64_r1w_pt_blks/6, xa_be_x64_r1w_pt_fix/5, xa_be_x64_r1w_param_ra_fn/6, xa_be_x64_ra_remat_core/7, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_full_opts_ex/8, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_dedup_lea_r11/1, xa_be_x64_r11_dead_cfg_p/3, xa_be_x64_tc_ovf_lbl_tails/1, xa_be_x64_r3_drop_id/3, xa_be_x64_ir_has_op_p/2, xa_be_x64_pp_has_ind_or_60_p/1, xa_be_x64_pp_local_ctl_p/3, xa_be_x64_pp_elim_sext32/3, xa_be_x64_lcf_has_mul_p/1, xa_be_x64_lcf_inv_cc/1, xa_be_x64_lcf_pure_blds_mask/4, xa_be_x64_lcf_skip_lbls/1, xa_be_x64_lcf_match_cld/1, xa_be_x64_lcf_rw_pfx/5]).
 
 %% Scan one AIR-L function's block terminators for single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
 xa_be_x64_sv_scan_blks(Blks, I, N, FnLblMap, Deps) ->
@@ -72,37 +72,17 @@ xa_be_x64_sv_init_loop(Funcs, FnLblMap, SvM, Deps) ->
             end
     end.
 
-%% One pruning pass of greatest-fixpoint single-value analysis over `deps`, returning `(list sv-m1 next-deps changed-p)`.
-xa_be_x64_sv_prune_pass(Deps, SvM, Keep, Chg) ->
-    case (Deps =:= nil orelse Deps =:= []) of
-        true -> [SvM, Keep, Chg];
-        false ->
-            Ent = al_car(Deps),
-            Flbl = al_car(Ent),
-            case (not maps:is_key(Flbl, SvM)) of
-                true -> xa_be_x64_sv_prune_pass(al_cdr(Deps), SvM, Keep, Chg);
-                false -> case al_truthy(xa_air_pwf_ro_cs_in_p(al_cdr(Ent), SvM)) of
-                    true -> xa_be_x64_sv_prune_pass(al_cdr(Deps), SvM, al_cons(Ent, Keep), Chg);
-                    false -> xa_be_x64_sv_prune_pass(al_cdr(Deps), maps:remove(Flbl, SvM), Keep, true)
-                end
-            end
-    end.
-
-%% Iterate single-value tailcall pruning to a fixed point.
+%% Propagate single-value tailcall disqualifications to a fixed point in strict O(V+E) via reverse-edge worklist.
 xa_be_x64_sv_fixpoint(Deps, SvM) ->
-    Pr = xa_be_x64_sv_prune_pass(Deps, SvM, nil, nil),
-    case al_truthy(al_nth(2, Pr)) of
-        true -> xa_be_x64_sv_fixpoint(al_nth(1, Pr), al_nth(0, Pr));
-        false -> al_nth(0, Pr)
+    case (Deps =:= nil orelse Deps =:= []) of
+        true -> SvM;
+        false -> xa_be_x64_sv_worklist(Deps, SvM)
     end.
 
-%% Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0`.
+%% Compute the exact set of module function labels guaranteed to return with `gs:[224] == 0` in O(V+E).
 xa_be_x64_compute_sv_lbls(Funcs, FnLblMap) ->
     Ir = xa_be_x64_sv_init_loop(Funcs, FnLblMap, #{}, nil),
-    case al_null(al_cdr(Ir)) of
-        true -> al_car(Ir);
-        false -> xa_be_x64_sv_fixpoint(al_cdr(Ir), al_car(Ir))
-    end.
+    xa_be_x64_sv_fixpoint(al_cdr(Ir), al_car(Ir)).
 
 %% Classify a call for transitive GC analysis. Only explicit, audited runtime
 %% entries qualify; an instruction-level `nogc` hint is not a transitive proof.
@@ -4347,21 +4327,26 @@ xa_be_x64_emit_jit(UIrs, InitIr, TopIrs, Udata, Symalist, Jitvbase) ->
         _Th4_1 = xa_be_x64_jit_need_irs(TopN, LocalLbls, _Th3_1),
         xa_be_x64_jit_need_lbls(UdataN, LocalLbls, _Th4_1)
     end,
-    ExtTbl = case (al_len(Need) =:= 0) of
+    ExtTbl0 = case (al_len(Need) =:= 0) of
         true -> #{};
         false -> xa_be_x64_jit_ext_need(Symalist, Need, #{})
     end,
-    Jc = [LocalLbls, ExtTbl, Jitvbase],
+    Bp = xa_be_x64_jit_boot_trap_patch(TopN, UdataN, LocalLbls, Need, ExtTbl0, Symalist),
+    TopN_1 = al_nth(0, Bp),
+    UdataN_1 = al_nth(1, Bp),
+    LocalLbls_1 = al_nth(2, Bp),
+    ExtTbl = al_nth(3, Bp),
+    Jc = [LocalLbls_1, ExtTbl, Jitvbase],
     Sst0 = xa_stream_new(0, ExtTbl),
     R1 = xa_be_x64_jit_stream_irs(UN, Jc, 0, #{}, nil, Sst0),
     R2 = xa_be_x64_jit_stream_irs([InitN], Jc, al_nth(1, R1), al_nth(2, R1), al_nth(3, R1), al_nth(0, R1)),
-    R3 = xa_be_x64_jit_stream_irs(TopN, Jc, al_nth(1, R2), al_nth(2, R2), al_nth(3, R2), al_nth(0, R2)),
+    R3 = xa_be_x64_jit_stream_irs(TopN_1, Jc, al_nth(1, R2), al_nth(2, R2), al_nth(3, R2), al_nth(0, R2)),
     VenRev = al_nth(3, R3),
     Sst4 = case (VenRev =:= nil orelse VenRev =:= []) of
         true -> al_nth(0, R3);
         false -> xa_stream_add_ir(lists:reverse(VenRev), Jitvbase, al_nth(0, R3))
     end,
-    xa_stream_finish_jit(Sst4, xa_be_x64_jit_rewrite_data(UdataN, LocalLbls, ExtTbl, nil), Jitvbase).
+    xa_stream_finish_jit(Sst4, xa_be_x64_jit_rewrite_data(UdataN_1, LocalLbls_1, ExtTbl, nil), Jitvbase).
 
 %% Synthesize the JIT unit's `xa_init_program`: frame-sized gs:[504] stack check, sandbox fuel tick, counted frame,
 %% symbol/bigint/quote init, the rt_w2s_jit_init_freeze hook (non-sandbox units: a multicore CLI unit's constants go

@@ -1238,7 +1238,7 @@
 ;; `'raw`, such as a forged tag-2/tag-5 immediate) for runtime routine `tgt`, or 0 when arguments may be raw.
 (def- xav-amir-rt-val-arg-n ((tgt str)) -> i64
   (cond
-    ((or (equal tgt "rt_err_i64_val") (equal tgt "rt_w1d_val_to_low_u64")
+    ((or (equal tgt "rt_err_i64_val") (equal tgt "rt_err_val") (equal tgt "rt_w1d_val_to_low_u64")
          (equal tgt "rt_neg") (equal tgt "rt_f64_unbox") (equal tgt "rt_f64_from_i64_u") (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")
          (equal tgt "rt_fbip_reverse"))
      1)
@@ -1380,7 +1380,7 @@
            (t (xav-amir-check-sysv-n 2 fpm dm tgt (if (xav-amir-staged-cnt-pos-p st 7) 6 -1) -1 -1 fn-name idx)))))
       ((fx> (xav-amir-vec-scratch-size tgt) 0)
        (xav-amir-vec-scratch-err st (xav-amir-vec-scratch-size tgt) tgt fn-name idx))
-      ((equal tgt "rt_err_i64_val")
+      ((or (equal tgt "rt_err_i64_val") (equal tgt "rt_err_val"))
        (let ((pe (if clean "" (xav-amir-check-sysv-n 1 fpm dm tgt -1 -1 -1 fn-name idx))))
          (if (not (equal pe "")) pe (xav-amir-rt-val-arg-err tgt (at st 5) fn-name idx))))
       ((xav-trap-label-p tgt) "")

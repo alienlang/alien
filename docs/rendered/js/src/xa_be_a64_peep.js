@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 237 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2181,57 +2181,6 @@ function xaBeA64OsDaInstP(ins) {
   );
 }
 
-/** True if any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge. */
-// local
-function xaBeA64OsDaIrredS(ss, b, rb, rn, idom) {
-  if ((ss === null)) {
-    return null;
-  } else if (al_truthy((() => {
-    const rs = (rn.get(head(ss)) ?? null);
-    return (
-      al_bool((!(rs === null))) &&
-      (al_bool((rs <= rb)) && al_bool((!(al_truthy(xaAirVDomP(head(ss), b, idom))))))
-    );
-  })())) {
-    return true;
-  } else {
-    return xaBeA64OsDaIrredS(tail(ss), b, rb, rn, idom);
-  }
-}
-
-/** True if any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle). */
-// local
-function xaBeA64OsDaIrredP(rpo, blks, blkidx, rn, idom) {
-  if ((rpo === null)) {
-    return null;
-  } else if (al_truthy(xaBeA64OsDaIrredS(xaAirOptBlkSuccsOpt(al_vec_ref(blks, head(rpo)), blkidx, null), head(rpo), (rn.get(head(rpo)) ?? null), rn, idom))) {
-    return true;
-  } else {
-    return xaBeA64OsDaIrredP(tail(rpo), blks, blkidx, rn, idom);
-  }
-}
-
-/** Insert all keys `ks` into loop-membership map `acc`. */
-// local
-function xaBeA64OsDaUnion(ks, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    return xaBeA64OsDaUnion(tail(ks), mapPut(acc, head(ks), true));
-  }
-}
-
-/** Compute the union of all natural loop bodies using a fresh visited map per header so inner loops never truncate outer loops. */
-// local
-function xaBeA64OsDaLoopSet(hdrs, hm, predsM, rn, acc) {
-  if ((hdrs === null)) {
-    return acc;
-  } else {
-    const body = xaAirOptLicmBodyWl((hm.get(head(hdrs)) ?? null), mapPut(new Map(), head(hdrs), true), predsM, rn);
-    return xaBeA64OsDaLoopSet(tail(hdrs), hm, predsM, rn, xaBeA64OsDaUnion(mapKeys(body), acc));
-  }
-}
-
 /** Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged. */
 // local
 /** @param {bigint} i @param {bigint} n */
@@ -2294,7 +2243,10 @@ function xaBeA64OsDaRwBlks(blks, i, nb, lset, acc, chg) {
   }
 }
 
-/** Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops). */
+/**
+ * Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os`
+ * (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
+ */
 function xaBeA64MarkOsDirectAllocs(fn) {
   const at = xaAirFnAttrs(fn);
   const blocks = xaAirFnBlocks(fn);
@@ -2306,19 +2258,7 @@ function xaBeA64MarkOsDirectAllocs(fn) {
     al_truthy(xaAirVHasAttrP(at, "isr")))) {
     return fn;
   } else {
-    const lset = ((!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, nb, blkidx)))) ? new Map() : ((al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)) ||
-      al_truthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0n, nb, null), blocks))) ? null : (() => {
-      const pri = xaAirOptBlksPri(blocks, blkidx);
-      const rpo = nth(1n, pri);
-      const idom = nth(2n, pri);
-      const rn = xaAirOptBuildRpoNum(rpo, 0n, new Map());
-      const hm = xaAirOptLicmBackedges(rpo, blocks, blkidx, idom, new Map());
-      if (al_truthy(xaBeA64OsDaIrredP(rpo, blocks, blkidx, rn, idom))) {
-        return null;
-      } else {
-        return xaBeA64OsDaLoopSet(mapKeys(hm), hm, nth(0n, pri), rn, new Map());
-      }
-    })()));
+    const lset = xaAirOsDaLoopSetEx(blocks, nb, blkidx);
     if ((lset === null)) {
       return fn;
     } else {

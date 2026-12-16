@@ -3148,14 +3148,20 @@ function xavAmirIpraNoreturnP(tgt) {
                                     (
                                       al_equal(tgt, "rt_err_type_val") ||
                                       (
-                                        al_equal(tgt, "rt_err_i64raw_ovf") ||
+                                        al_equal(tgt, "rt_err_match_arity") ||
                                         (
-                                          al_equal(tgt, "rt_err_not_map") ||
+                                          al_equal(tgt, "rt_err_match_fail") ||
                                           (
-                                            al_equal(tgt, "rt_err_not_slice") ||
+                                            al_equal(tgt, "rt_err_i64raw_ovf") ||
                                             (
-                                              al_equal(tgt, "rt_err_i32_rng") ||
-                                              (al_equal(tgt, "rt_err_u8_rng") || al_equal(tgt, "rt_err_depth"))
+                                              al_equal(tgt, "rt_err_not_map") ||
+                                              (
+                                                al_equal(tgt, "rt_err_not_slice") ||
+                                                (
+                                                  al_equal(tgt, "rt_err_i32_rng") ||
+                                                  (al_equal(tgt, "rt_err_u8_rng") || al_equal(tgt, "rt_err_depth"))
+                                                )
+                                              )
                                             )
                                           )
                                         )

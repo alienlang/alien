@@ -1792,7 +1792,8 @@ xa_be_wasm_gd_tag_tail(Insts, Ni) ->
             end
     end.
 
-%% Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
+%% Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+%% or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
 xa_be_wasm_gd_err_str(Eb) ->
     case ((Eb =:= nil orelse Eb =:= []) orelse
         al_pairp(xa_air_blk_params(Eb)) orelse
@@ -1800,27 +1801,44 @@ xa_be_wasm_gd_err_str(Eb) ->
         true -> nil;
         false ->
             Is = xa_air_blk_insts(Eb),
+            Ni = xa_air_v_ninsts(Is),
             Tm = xa_air_blk_term(Eb),
-            case ((xa_air_v_ninsts(Is) =:= 1) andalso
+            case ((Ni =:= 0) andalso
                 (not (Tm =:= nil orelse Tm =:= [])) andalso
                 (al_str(xa_air_term_op(Tm)) =:= "trap")) of
-                true ->
-                    I0 = xa_air_v_inst_at(Is, 0),
+                true -> Ta = xa_air_term_args(Tm),
+                case (xa_list_len(Ta) =:= 1) of
+                    true ->
+                        K = al_str(xa_air_v_op_arg1(al_car(Ta))),
+                        case (K =:= "match_arity") of
+                            true -> "rt_d_msg_match_arity";
+                            false -> case (K =:= "match_fail") of
+                                true -> "rt_d_msg_match_fail";
+                                false -> nil
+                            end
+                        end;
+                    false -> nil
+                end;
+                false -> case ((Ni =:= 1) andalso
+                    (not (Tm =:= nil orelse Tm =:= [])) andalso
+                    (al_str(xa_air_term_op(Tm)) =:= "trap")) of
+                    true -> I0 = xa_air_v_inst_at(Is, 0),
                     Dn = xa_air_sroa_dst1(I0),
                     A0 = xa_air_inst_args(I0),
-                    Ta = xa_air_term_args(Tm),
+                    Ta_1 = xa_air_term_args(Tm),
                     case (al_truthy(Dn) andalso
                         (al_str(xa_air_inst_op(I0)) =:= "h.const") andalso
                         (is_list(A0) andalso A0 =/= []) andalso
                         (xa_air_v_op_tag(al_car(A0)) =:= 'imm-data') andalso
-                        (xa_list_len(Ta) =:= 2) andalso
-                        (al_str(xa_air_v_op_arg1(al_nth(0, Ta))) =:= "user_str") andalso
-                        (xa_air_v_op_tag(al_nth(1, Ta)) =:= var) andalso
-                        (xa_air_v_op_arg1(al_nth(1, Ta)) =:= Dn)) of
+                        (xa_list_len(Ta_1) =:= 2) andalso
+                        (al_str(xa_air_v_op_arg1(al_nth(0, Ta_1))) =:= "user_str") andalso
+                        (xa_air_v_op_tag(al_nth(1, Ta_1)) =:= var) andalso
+                        (xa_air_v_op_arg1(al_nth(1, Ta_1)) =:= Dn)) of
                         true -> xa_air_v_op_arg1(al_car(A0));
                         false -> nil
                     end;
-                false -> nil
+                    false -> nil
+                end
             end
     end.
 
@@ -2728,7 +2746,11 @@ xa_be_wasm_gd_outline_blks(Blks, Bi, Nb, Bmap, Uc, Dm, Vt, Nid, Acc) ->
                     Estr = xa_be_wasm_gd_err_str(Eb),
                     RtypeP = case (not (Estr =:= nil orelse Estr =:= [])) of
                         true ->
-                            xa_be_wasm_gd_is_rtype_err_p(Estr, Dm);
+                            case (Estr =:= "rt_d_msg_type") of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_be_wasm_gd_is_rtype_err_p(Estr, Dm)
+                            end;
                         false -> nil
                     end,
                     SubLen = case ((K =:= 5) andalso al_truthy(RtypeP)) of

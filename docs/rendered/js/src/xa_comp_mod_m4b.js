@@ -1110,10 +1110,13 @@ function xaAirM4bTrampMaskFromKept(cliMainP, rtKept, uRefs, bcloRefs0) {
         () => al_or(
           xaSbHasP("rt_b_error", rtKept),
           () => al_or(
-            xaSbHasP("rt_w2s_error_uncaught", rtKept),
+            xaSbHasP("rt_err_val", rtKept),
             () => al_or(
-              xaSbHasP("rt_sb_longjmp", rtKept),
-              () => al_or(xaSbHasP("rt_jit_invoke_tramp", rtKept), () => xaSbHasP("rt_w2p_actor_catch", rtKept))
+              xaSbHasP("rt_w2s_error_uncaught", rtKept),
+              () => al_or(
+                xaSbHasP("rt_sb_longjmp", rtKept),
+                () => al_or(xaSbHasP("rt_jit_invoke_tramp", rtKept), () => xaSbHasP("rt_w2p_actor_catch", rtKept))
+              )
             )
           )
         )

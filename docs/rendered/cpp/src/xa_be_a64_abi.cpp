@@ -1731,7 +1731,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     } else if (al_equal(op, "trap")) {
       if (al_is_pair(args) && al_equal(al_str(xa_air_v_op_arg1(al_head(args))), "user")) {
-        return xa_be_a64_max2(int64_t{0}, al_fx_sub(xa_list_len(args), int64_t{1}));
+        const auto na = al_fx_sub(xa_list_len(args), int64_t{1});
+        if (na == int64_t{1}) {
+          return int64_t{0};
+        } else {
+          return xa_be_a64_max2(int64_t{0}, na);
+        }
       } else {
         return int64_t{0};
       }
@@ -4608,13 +4613,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return sc1;
         }
       } else if (al_truthy(user_trap_p)) {
-        const auto tneed = xa_be_a64_max2(int64_t{0}, al_fx_sub(xa_list_len(tm_args), int64_t{1}));
-        return al_list(
-          xa_be_a64_max2(al_nth(int64_t{0}, sc1), tneed),
-          true,
-          al_nth(int64_t{2}, sc1),
-          xa_be_a64_call_use_put(al_nth(int64_t{3}, sc1), "rt_b_error", int64_t{3})
-        );
+        const auto na = al_fx_sub(xa_list_len(tm_args), int64_t{1});
+        if (na == int64_t{1}) {
+          return al_list(
+            al_nth(int64_t{0}, sc1),
+            true,
+            al_nth(int64_t{2}, sc1),
+            xa_be_a64_call_use_put(al_nth(int64_t{3}, sc1), "rt_err_val", int64_t{1})
+          );
+        } else {
+          return al_list(
+            xa_be_a64_max2(al_nth(int64_t{0}, sc1), xa_be_a64_max2(int64_t{0}, na)),
+            true,
+            al_nth(int64_t{2}, sc1),
+            xa_be_a64_call_use_put(al_nth(int64_t{3}, sc1), "rt_b_error", int64_t{3})
+          );
+        }
       } else if (al_truthy(cret_p)) {
         return al_list(
           al_nth(int64_t{0}, sc1),

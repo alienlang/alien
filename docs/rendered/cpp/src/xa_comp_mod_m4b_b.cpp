@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 197 fns, 0 structs | 27 effectful]
+// [Alien pure view (cpp) | 198 fns, 0 structs | 27 effectful]
 
 #include <any>
 #include <cstddef>
@@ -770,11 +770,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// True when every `rt_err_*` symbol in `xs` is present in template map `recs` or alias map `als`.
+// local
+[[nodiscard]] AlVal xa_air_m4b_tmpl_has_errs_p(auto xs, auto recs, auto als) {
+  if (al_is_null(xs)) {
+    return true;
+  } else if (al_is_str(al_head(xs)) &&
+    al_string_eq_at(al_head(xs), int64_t{0}, "rt_err_") &&
+    (!(al_truthy(xa_sb_has_p(al_head(xs), recs)))) &&
+    (!(al_truthy(xa_sb_has_p(al_head(xs), als))))) {
+    return nullptr;
+  } else {
+    return xa_air_m4b_tmpl_has_errs_p(al_tail(xs), recs, als);
+  }
+}
+
 /// Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
 // local
 [[nodiscard]] AlVal xa_air_m4b_select_rt_tmpl_alts(auto index, auto u_refs, auto roots, auto bclo_tbl, auto prep, auto compact_p, auto alts, auto par_p) {
   const auto li = xa_air_m4b_tmpl_standalone_link_info_alts(index, alts);
-  if (al_is_null(li)) {
+  if (al_is_null(li) ||
+    (!(al_truthy(xa_air_m4b_tmpl_has_errs_p(u_refs, al_nth(int64_t{2}, li), al_head(al_tail(li))))))) {
     return nullptr;
   } else {
     const auto rnames = al_head(li);

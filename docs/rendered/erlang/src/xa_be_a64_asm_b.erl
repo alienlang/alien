@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 105 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_peep_fold_select_ex/7, xa_be_a64_peep_branch_select/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_regs1617_ue_loop/4, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range_cm/7, xa_be_a64_peep_fold_tbnz63_range/5, xa_be_a64_peep_fold_swidth_range/5, xa_be_a64_peep_fold_ccmp/4, xa_be_a64_peep_trap_nonbr_refs/2, xa_be_a64_peep_dedup_traps/1, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks_ex/14, xa_be_a64_post_narrow_ld_p/1, xa_be_a64_post_x16_dead_blk_p/2, xa_be_a64_peep_has_post_live_p/1, xa_be_a64_peep_post_live_ex/3, xa_be_a64_tramp_save_tc_x9_body/2, xa_be_a64_tramp_rest_tc_x9/2, xa_be_a64_tramp_save_tc_opt/4, xa_be_a64_tramp_rest_tc_opt/4]).
+-export([xa_be_a64_peep_fold_select_ex/7, xa_be_a64_peep_branch_select/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_regs1617_ue_loop/4, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range_cm/7, xa_be_a64_peep_fold_tbnz63_range/5, xa_be_a64_peep_fold_swidth_range/5, xa_be_a64_peep_fold_ccmp/4, xa_be_a64_peep_trap_nonbr_refs/2, xa_be_a64_peep_has_catch_top_p/1, xa_be_a64_peep_dedup_traps/1, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks_ex/14, xa_be_a64_post_narrow_ld_p/1, xa_be_a64_post_x16_dead_blk_p/2, xa_be_a64_peep_has_post_live_p/1, xa_be_a64_peep_post_live_ex/3, xa_be_a64_tramp_save_tc_x9_body/2, xa_be_a64_tramp_rest_tc_x9/2, xa_be_a64_tramp_save_tc_opt/4, xa_be_a64_tramp_rest_tc_opt/4]).
 
 %% Test whether static data label `lbl` names an immutable startup-initialized `.data` constant safe to read speculatively.
 % local
@@ -1757,7 +1757,6 @@ xa_be_a64_peep_ctop_store_p(Ins) ->
         (al_wrap((O + W)) > 208)).
 
 %% True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
-% local
 xa_be_a64_peep_has_catch_top_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> nil;
@@ -5934,6 +5933,9 @@ xa_be_a64_peep_noreturn_trap_p(Lbl) ->
         ((Lbl =:= "rt_sb_stack_err") orelse
             (Lbl =:= "rt_sandbox_fuel_err") orelse
             (Lbl =:= "rt_err_type") orelse
+            (Lbl =:= "rt_err_match_arity") orelse
+            (Lbl =:= "rt_err_match_fail") orelse
+            (Lbl =:= "rt_err_val") orelse
             (Lbl =:= "rt_err_pair") orelse
             (Lbl =:= "rt_err_not_num") orelse
             (Lbl =:= "rt_err_i64_val") orelse

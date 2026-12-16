@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 68 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -149,6 +149,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -355,9 +356,82 @@ func xaBeA64EmitLibLifecycleWrappersOpt(libPfx any, ebP any) any {
 					return nil
 				}
 			}(),
-			reverse(a1),
+			xaAppendFast(reverse(a1), xaBeA64EmitRunTrimGc()),
 		),
 	)
+}
+
+// Emit AArch64 internal `rt_lib_run_trim_gc_on_tc(x0=tc) -> 0/-1`: safely runs a major GC on an idle `--lib` TC.
+// local
+func xaBeA64EmitRunTrimGc() any {
+	gprs := xaAppendFast([]any{alCons(29, 32), alCons(30, 40)}, xaBeA64TrampRegPairs(19, 28, 48, nil))
+	fprs := xaBeA64TrampRegPairs(8, 15, 128, nil)
+	frameSz := 192
+	a := func() any {
+		__th_1 := []any{[]any{alSym("lbl"), "rt_lib_run_trim_gc_on_tc"}}
+		__th_2 := xaBeA64EmitAddOffOnto(31, 31, alWrap((0 - frameSz)), 17, __th_1)
+		__th_3 := xaBeA64TrampSaveRegs(alSym("x"), gprs, __th_2)
+		__th_4 := xaBeA64TrampSaveRegs(alSym("d"), fprs, __th_3)
+		__th_5 := alCons([]any{alSym("mov-rr"), 28, 0}, __th_4)
+		__th_6 := xaBeA64EmitLoadOffOnto(alSym("x"), 27, 28, 70016, 17, __th_5)
+		__th_7 := xaBeA64EmitLoadOffOnto(alSym("x"), 26, 28, 70024, 17, __th_6)
+		__th_8 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_8)
+		__th_10 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_9)
+		__th_11 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_10)
+		__th_12 := xaBeA64EmitAddOffOnto(29, 31, 16, 17, __th_11)
+		__th_13 := alCons([]any{alSym("str-x"), 31, 29, 0}, __th_12)
+		__th_14 := alCons([]any{alSym("stur-x"), 31, 29, -8}, __th_13)
+		__th_15 := alCons([]any{alSym("str-x"), 31, 28, 200}, __th_14)
+		__th_16 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_15)
+		__th_17 := alCons([]any{alSym("str-x"), 31, 28, 208}, __th_16)
+		__th_18 := xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 63392, 17, __th_17)
+		__th_19 := xaBeA64EmitStoreOffOnto(alSym("x"), 29, 28, 344, 17, __th_18)
+		__th_20 := alCons([]any{alSym("add-i"), 16, 31, 0}, __th_19)
+		__th_21 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 352, 17, __th_20)
+		__th_22 := alCons([]any{alSym("adr-lbl"), 16, ".Lrt_a64_tgc_catch"}, __th_21)
+		__th_23 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 360, 17, __th_22)
+		__th_24 := alCons([]any{alSym("movz"), 16, 3, 0}, __th_23)
+		__th_25 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 320, 17, __th_24)
+		__th_26 := alCons([]any{alSym("movz"), 16, 1, 0}, __th_25)
+		__th_27 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 70040, 17, __th_26)
+		__th_28 := alCons([]any{alSym("bl"), "rt_lib_trim_gc_body"}, __th_27)
+		__th_29 := xaBeA64EmitStoreOffOnto(alSym("x"), 27, 28, 70016, 17, __th_28)
+		__th_30 := xaBeA64EmitStoreOffOnto(alSym("x"), 26, 28, 70024, 17, __th_29)
+		__th_31 := alCons([]any{alSym("str-x"), 31, 28, 200}, __th_30)
+		__th_32 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_31)
+		__th_33 := alCons([]any{alSym("str-x"), 31, 28, 208}, __th_32)
+		__th_34 := xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 70040, 17, __th_33)
+		__th_35 := alCons([]any{alSym("movz"), 0, 0, 0}, __th_34)
+		__th_36 := alCons([]any{alSym("b"), ".Lrt_a64_tgc_done"}, __th_35)
+		__th_37 := alCons([]any{alSym("lbl"), ".Lrt_a64_tgc_catch"}, __th_36)
+		__th_38 := alCons([]any{alSym("movz"), 19, 7, 0}, __th_37)
+		__th_39 := alCons([]any{alSym("movz"), 20, 7, 0}, __th_38)
+		__th_40 := alCons([]any{alSym("movz"), 21, 7, 0}, __th_39)
+		__th_41 := alCons([]any{alSym("movz"), 22, 7, 0}, __th_40)
+		__th_42 := xaBeA64EmitLoadOffOnto(alSym("x"), 29, 28, 344, 17, __th_41)
+		__th_43 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 352, 17, __th_42)
+		__th_44 := alCons([]any{alSym("add-i"), 31, 16, 0}, __th_43)
+		__th_45 := alCons([]any{alSym("bl"), "rt_ffi_set_last_err_val"}, __th_44)
+		__th_46 := xaBeA64EmitLoadOffOnto(alSym("x"), 16, 28, 73808, 17, __th_45)
+		__th_47 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 504, 17, __th_46)
+		__th_48 := alCons([]any{alSym("str-x"), 31, 28, 208}, __th_47)
+		__th_49 := xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 63392, 17, __th_48)
+		__th_50 := alCons([]any{alSym("str-x"), 31, 28, 200}, __th_49)
+		__th_51 := alCons([]any{alSym("str-x"), 31, 28, 224}, __th_50)
+		__th_52 := alCons([]any{alSym("movz"), 16, 3, 0}, __th_51)
+		__th_53 := xaBeA64EmitStoreOffOnto(alSym("x"), 16, 28, 320, 17, __th_52)
+		__th_54 := xaBeA64EmitStoreOffOnto(alSym("x"), 27, 28, 70016, 17, __th_53)
+		__th_55 := xaBeA64EmitStoreOffOnto(alSym("x"), 26, 28, 70024, 17, __th_54)
+		__th_56 := xaBeA64EmitStoreOffOnto(alSym("x"), 31, 28, 70040, 17, __th_55)
+		__th_57 := alCons([]any{alSym("movn"), 0, 0, 0}, __th_56)
+		__th_58 := alCons([]any{alSym("lbl"), ".Lrt_a64_tgc_done"}, __th_57)
+		__th_59 := xaBeA64TrampLoadRegs(alSym("d"), fprs, __th_58)
+		__th_60 := xaBeA64TrampLoadRegs(alSym("x"), gprs, __th_59)
+		__th_61 := xaBeA64EmitAddOffOnto(31, 31, frameSz, 17, __th_60)
+		return alCons([]any{alSym("ret")}, __th_61)
+	}()
+	return reverse(a)
 }
 
 // Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes).
@@ -659,6 +733,48 @@ func xaBeA64CompileFnsPackedLoopNhr(funcs any, fnLblMap any, dataMap any, cmod a
 	}
 }
 
+// Stream a list of AArch64 function IRs into packed stream `sst`.
+// local
+func xaBeA64StreamIrsLoop(irs any, sst any) any {
+	if (irs == nil) {
+		return sst
+	} else {
+		return xaBeA64StreamIrsLoop(alTail(irs), xaBeA64StreamAddFnIr(alHead(irs), 0, sst))
+	}
+}
+
+// Compile `funcs` to IRs under `-Os` (collecting ISR labels), outline repeated epilogues, and stream into `sst`.
+// local
+func xaBeA64CompileFnsOsIrLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastRaP any, checkP any, target any, svM any, nhr any, irsAcc any, isrM any) any {
+	if (funcs == nil) {
+		return xaAirOk([]any{reverse(irsAcc), cmod, isrM})
+	} else {
+		fn := alHead(funcs)
+		res := xaBeA64CompileFnWithTgtSvNhr(fn, fnLblMap, dataMap, cmod, fastRaP, checkP, target, svM, nhr)
+		if alTruthy(xaAirErrP(res)) {
+			return res
+		} else {
+			pl := alTail(res)
+			cmod1 := nth(1, pl)
+			fnIr := xaBeA64QsGuardFnIr(nth(0, pl), cmod1, cmod)
+			isr1 := func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "isr")) { return alPut(isrM, xaBeA64FnLbl(xaAirFnName(fn), fnLblMap), true) }; return isrM }()
+			return xaBeA64CompileFnsOsIrLoop(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				cmod1,
+				fastRaP,
+				checkP,
+				target,
+				svM,
+				nhr,
+				alCons(fnIr, irsAcc),
+				isr1,
+			)
+		}
+	}
+}
+
 // Worker entry point compiling and stream-assembling a chunk of functions into a packed code chunk.
 func xaBeA64ParCompilePackedChunk(task any) any {
 	baseId := nth(0, task)
@@ -671,18 +787,47 @@ func xaBeA64ParCompilePackedChunk(task any) any {
 	svM := func() any { if (xaListLen(task) > 7) { return nth(7, task) }; return nil }()
 	nhr := func() any { if (xaListLen(task) > 8) { return nth(8, task) }; return nil }()
 	m0 := xaBeA64CmodChunkInit(cmod, baseId)
-	return xaBeA64CompileFnsPackedLoopNhr(
-		chunkFuncs,
-		fnLblMap,
-		dataMap,
-		m0,
-		fastRaP,
-		checkP,
-		xaAirRaTargetA64(),
-		xaBeA64StreamNew(0, nil),
-		svM,
-		nhr,
-	)
+	if (alTruthy(xaCmodOptSizeP(m0)) &&
+		(xaCmodXcmdbg(m0) == nil) &&
+		pairp(chunkFuncs) &&
+		alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(chunkFuncs)), "opt-size"))) {
+		r := xaBeA64CompileFnsOsIrLoop(
+			chunkFuncs,
+			fnLblMap,
+			dataMap,
+			m0,
+			fastRaP,
+			checkP,
+			xaAirRaTargetA64(),
+			svM,
+			nhr,
+			nil,
+			map[any]any{},
+		)
+		if alTruthy(xaAirErrP(r)) {
+			return r
+		} else {
+			pl := alTail(r)
+			pfx := alCat("__xa_a64_epi_w", alCat(alStr(baseId), "_"))
+			ep := xaBeA64OutlineEpiloguesPair(nth(0, pl), nil, nth(2, pl), pfx)
+			sst1 := xaBeA64StreamIrsLoop(nth(0, ep), xaBeA64StreamNew(0, nil))
+			sst2 := func() any { if (nth(2, ep) == nil) { return sst1 }; return xaBeA64StreamAddFnIr(nth(2, ep), 0, sst1) }()
+			return xaAirOk([]any{xaBeA64StreamFinishChunk(sst2), nth(1, pl)})
+		}
+	} else {
+		return xaBeA64CompileFnsPackedLoopNhr(
+			chunkFuncs,
+			fnLblMap,
+			dataMap,
+			m0,
+			fastRaP,
+			checkP,
+			xaAirRaTargetA64(),
+			xaBeA64StreamNew(0, nil),
+			svM,
+			nhr,
+		)
+	}
 }
 
 // Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
@@ -737,18 +882,49 @@ func xaBeA64CompileModPackedParNhr(funcs any, fnLblMap any, dataMap any, cmod an
 	nfuncs := xaListLen(funcs)
 	svM := xaBeA64ComputeSvLbls(funcs, fnLblMap)
 	if ((nfuncs < 32) || (!(xaCmodSandboxP(cmod) == nil))) {
-		r := xaBeA64CompileFnsPackedLoopNhr(
-			funcs,
-			fnLblMap,
-			dataMap,
-			cmod,
-			fastRaP,
-			checkP,
-			xaAirRaTargetA64(),
-			xaBeA64StreamNew(0, nil),
-			svM,
-			nhr,
-		)
+		r := func() any {
+			if (alTruthy(xaCmodOptSizeP(cmod)) &&
+				(xaCmodXcmdbg(cmod) == nil) &&
+				pairp(funcs) &&
+				alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(funcs)), "opt-size"))) {
+				r0 := xaBeA64CompileFnsOsIrLoop(
+					funcs,
+					fnLblMap,
+					dataMap,
+					cmod,
+					fastRaP,
+					checkP,
+					xaAirRaTargetA64(),
+					svM,
+					nhr,
+					nil,
+					map[any]any{},
+				)
+				if alTruthy(xaAirErrP(r0)) {
+					return r0
+				} else {
+					pl := alTail(r0)
+					pfx := alCat("__xa_a64_epi_", alCat(xaBeA64FnLbl(xaAirFnName(alHead(funcs)), fnLblMap), "_"))
+					ep := xaBeA64OutlineEpiloguesPair(nth(0, pl), nil, nth(2, pl), pfx)
+					sst1 := xaBeA64StreamIrsLoop(nth(0, ep), xaBeA64StreamNew(0, nil))
+					sst2 := func() any { if (nth(2, ep) == nil) { return sst1 }; return xaBeA64StreamAddFnIr(nth(2, ep), 0, sst1) }()
+					return xaAirOk([]any{xaBeA64StreamFinishChunk(sst2), nth(1, pl)})
+				}
+			} else {
+				return xaBeA64CompileFnsPackedLoopNhr(
+					funcs,
+					fnLblMap,
+					dataMap,
+					cmod,
+					fastRaP,
+					checkP,
+					xaAirRaTargetA64(),
+					xaBeA64StreamNew(0, nil),
+					svM,
+					nhr,
+				)
+			}
+		}()
 		if alTruthy(xaAirErrP(r)) {
 			return r
 		} else {
@@ -1343,7 +1519,17 @@ func xaBeA64ParFusedChunkLoop(hfuncs any, dataKinds any, funs any, topFn any, pr
 			payload := alTail(res)
 			newMod := nth(1, payload)
 			fnIr := xaBeA64QsGuardFnIr(nth(0, payload), newMod, mod)
-			nsst := xaBeA64StreamAddFnIr(fnIr, 0, sst)
+			nsst := func() any {
+				if (pairp(sst) && alEq(alHead(sst), alSym("epi-buf"))) {
+					return []any{
+						alSym("epi-buf"),
+						alCons(fnIr, nth(1, sst)),
+						func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(afn4), "isr")) { return alPut(nth(2, sst), xaBeA64FnLbl(xaAirFnName(afn4), fnLblMap), true) }; return nth(2, sst) }(),
+					}
+				} else {
+					return xaBeA64StreamAddFnIr(fnIr, 0, sst)
+				}
+			}()
 			return xaBeA64ParFusedChunkLoop(
 				alTail(hfuncs),
 				dataKinds,
@@ -1399,6 +1585,7 @@ func xaBeA64ParFusedChunk(task any) any {
 		)
 		bcloTbl := xaAirRtBcloTable()
 		target := xaAirRaTargetA64()
+		osP := alAnd(xaCmodOptSizeP(m0), func() any { return (xaCmodXcmdbg(m0) == nil) })
 		res := xaBeA64ParFusedChunkLoop(
 			hfuncs,
 			dataKinds,
@@ -1410,7 +1597,7 @@ func xaBeA64ParFusedChunk(task any) any {
 			dataMap,
 			bcloTbl,
 			m0,
-			xaBeA64StreamNew(0, nil),
+			func() any { if alTruthy(osP) { return []any{alSym("epi-buf"), nil, map[any]any{}} }; return xaBeA64StreamNew(0, nil) }(),
 			target,
 			nil,
 			map[any]any{},
@@ -1419,7 +1606,24 @@ func xaBeA64ParFusedChunk(task any) any {
 			nil,
 		)
 		mf := nth(0, res)
-		csst := nth(1, res)
+		csst := func() any {
+			if alTruthy(osP) {
+				ep := xaBeA64OutlineEpiloguesPair(
+					reverse(nth(1, nth(1, res))),
+					nil,
+					nth(2, nth(1, res)),
+					alCat("__xa_a64_epi_c", alCat(alStr(k), "_")),
+				)
+				s1 := xaBeA64StreamIrsLoop(nth(0, ep), xaBeA64StreamNew(0, nil))
+				if (nth(2, ep) == nil) {
+					return s1
+				} else {
+					return xaBeA64StreamAddFnIr(nth(2, ep), 0, s1)
+				}
+			} else {
+				return nth(1, res)
+			}
+		}()
 		jit0 := nth(2, res)
 		bseen0 := nth(3, res)
 		bacc0 := nth(4, res)
@@ -1511,5 +1715,480 @@ func xaBeA64CompileModFullOpts(airLMod any, fnLblMap any, cmod any, fastRaP any,
 // Verify and compile an AIR-L module with checks enabled and configurable privileged-op permission.
 func xaBeA64CompileModOpts(airLMod any, fnLblMap any, cmod any, fastRaP any, allowPrivP any) any {
 	return xaBeA64CompileModFullOpts(airLMod, fnLblMap, cmod, fastRaP, allowPrivP, true, true)
+}
+
+// True when `ins` is a position-independent callee-saved restore, frame teardown, or MV-clear safe to outline before `ret`.
+// local
+func xaBeA64EpiIns1OkP(ins any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("str-x"):
+		return (alEqual(nth(1, ins), 31) && alEqual(nth(2, ins), 28) && alEqual(nth(3, ins), 224))
+	case alSym("mov-rr"):
+		return (alEqual(nth(1, ins), 31) && alEqual(nth(2, ins), 29))
+	case alSym("add-i"), alSym("add-i12"):
+		return (alEqual(nth(1, ins), 31) && alEqual(nth(2, ins), 31))
+	case alSym("ldp-post"):
+		r1 := nth(1, ins)
+		r2 := nth(2, ins)
+		return (alEqual(nth(3, ins), 31) && (r1 >= 19) && (r1 <= 30) && (r2 >= 19) && (r2 <= 30))
+	case alSym("ldp-off"):
+		r1 := nth(1, ins)
+		r2 := nth(2, ins)
+		b := nth(3, ins)
+		return (((b == 29) || (b == 31)) && (r1 >= 19) && (r1 <= 30) && (r2 >= 19) && (r2 <= 30))
+	case alSym("ldur-x"), alSym("ldr-x"):
+		r := nth(1, ins)
+		b := nth(2, ins)
+		return (((b == 29) || (b == 31)) && (r >= 19) && (r <= 30))
+	case alSym("ldp-d-off"):
+		d1 := nth(1, ins)
+		d2 := nth(2, ins)
+		b := nth(3, ins)
+		return (((b == 29) || (b == 31)) && (d1 >= 8) && (d1 <= 15) && (d2 >= 8) && (d2 <= 15))
+	case alSym("ldur-d"), alSym("ldr-d"):
+		d := nth(1, ins)
+		b := nth(2, ins)
+		return (((b == 29) || (b == 31)) && (d >= 8) && (d <= 15))
+	default:
+		return nil
+	}
+}
+
+// True when `(ins1, ins2)` is an atomic 2-instruction deep-frame callee-saved restore (`sub-i/sub-i12 + ldr/ldur`).
+// local
+func xaBeA64EpiPairOkP(ins1 any, ins2 any) any {
+	op1 := alHead(ins1)
+	op2 := alHead(ins2)
+	return alAnd(
+		(alEq(op1, alSym("sub-i")) || alEq(op1, alSym("sub-i12"))),
+		func() any {
+			return alAnd(
+				alEqual(nth(2, ins1), 29),
+				func() any {
+					return func() any {
+						r := nth(1, ins1)
+						return (((r >= 19) &&
+								(r <= 28) &&
+								(alEq(op2, alSym("ldr-x")) || alEq(op2, alSym("ldur-x"))) &&
+								alEqual(nth(1, ins2), r) &&
+								alEqual(nth(2, ins2), r)) ||
+							((r == 17) &&
+								(alEq(op2, alSym("ldr-d")) || alEq(op2, alSym("ldur-d"))) &&
+								(nth(1, ins2) >= 8) &&
+								(nth(1, ins2) <= 15) &&
+								alEqual(nth(2, ins2), 17)))
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Flatten a forward list of `(ins-len . ins-list)` epilogue units into a plain instruction list.
+// local
+func xaBeA64EpiFlatUnits(us any, acc any) any {
+	if (us == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeA64EpiFlatUnits(alTail(us), xaRevPrepend(alTail(alHead(us)), acc))
+	}
+}
+
+// Push reversed units `urev` verbatim onto reversed IR accumulator `acc`.
+// local
+func xaBeA64EpiFlushRev(urev any, acc any) any {
+	if (urev == nil) {
+		return acc
+	} else {
+		return xaBeA64EpiFlushRev(alTail(urev), xaRevPrepend(alTail(alHead(urev)), acc))
+	}
+}
+
+// First label string of function IR `ir`, or `""` if none.
+// local
+func xaBeA64EpiFnLbl(ir any) any {
+	if (pairp(ir) && alEq(alHead(alHead(ir)), alSym("lbl")) && stringp(nth(1, alHead(ir)))) {
+		return nth(1, alHead(ir))
+	} else {
+		return ""
+	}
+}
+
+// Trim reversed epilogue unit list `urev` (instruction count `ilen`) to keep at most `cap` (24) trailing instructions,
+// returning `(cons trimmed-urev trimmed-ilen)` so per-`ret` suffix hashing and lookup stay strictly O(1).
+// local
+func xaBeA64EpiTrimRev(urev any, cap_2 any, acc any, tot any) any {
+	if ((urev == nil) || (alWrap((tot + alHead(alHead(urev)))) > cap_2)) {
+		return alCons(reverse(acc), tot)
+	} else {
+		u := alHead(urev)
+		return xaBeA64EpiTrimRev(alTail(urev), cap_2, alCons(u, acc), alWrap((tot + alHead(u))))
+	}
+}
+
+// Split reversed epilogue unit list `urev` into `(cons keep-rev flush-fwd)` keeping at most `cap` trailing instructions
+// (flush-fwd contains any older overflow units in forward order so `rw-ir` preserves them verbatim).
+// local
+func xaBeA64EpiSplitRev(urev any, cap_2 any, keep any, tot any) any {
+	if ((urev == nil) || (alWrap((tot + alHead(alHead(urev)))) > cap_2)) {
+		return alCons(reverse(keep), reverse(urev))
+	} else {
+		u := alHead(urev)
+		return xaBeA64EpiSplitRev(alTail(urev), cap_2, alCons(u, keep), alWrap((tot + alHead(u))))
+	}
+}
+
+// Scan one function IR for epilogue sites (`3 <= len <= 24`), returning `(list full-cnt full-ord sites tot-ins)`.
+// local
+func xaBeA64EpiScanIr(xs any, urev any, ilen any, fcnt any, ford any, sites any, tot any) any {
+	if (xs == nil) {
+		return []any{fcnt, ford, sites, tot}
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		if (alEq(alHead(ins), alSym("ret")) && (ilen >= 2)) {
+			tr := func() any { if (ilen > 23) { return xaBeA64EpiTrimRev(urev, 23, nil, 0) }; return alCons(urev, ilen) }()
+			units := reverse(alCons(alCons(1, []any{ins}), alHead(tr)))
+			seq := xaBeA64EpiFlatUnits(units, nil)
+			c0 := alGet(fcnt, seq)
+			fc1 := alPut(fcnt, seq, func() any { if (c0 == nil) { return 1 }; return alWrap((c0 + 1)) }())
+			fo1 := func() any { if (c0 == nil) { return alCons(seq, ford) }; return ford }()
+			return xaBeA64EpiScanIr(
+				r1,
+				nil,
+				0,
+				fc1,
+				fo1,
+				alCons(alCons(alWrap((alTail(tr) + 1)), units), sites),
+				alWrap((tot + 1)),
+			)
+		} else if (pairp(r1) && alTruthy(xaBeA64EpiPairOkP(ins, alHead(r1)))) {
+			return xaBeA64EpiScanIr(
+				alTail(r1),
+				alCons(alCons(2, []any{ins, alHead(r1)}), urev),
+				alWrap((ilen + 2)),
+				fcnt,
+				ford,
+				sites,
+				alWrap((tot + 2)),
+			)
+		} else if alTruthy(xaBeA64EpiIns1OkP(ins)) {
+			return xaBeA64EpiScanIr(
+				r1,
+				alCons(alCons(1, []any{ins}), urev),
+				alWrap((ilen + 1)),
+				fcnt,
+				ford,
+				sites,
+				alWrap((tot + 1)),
+			)
+		} else {
+			return xaBeA64EpiScanIr(r1, nil, 0, fcnt, ford, sites, alWrap((tot + 1)))
+		}
+	}
+}
+
+// Scan all IR lists in `irs`, counting ALL functions' instructions in `tot-ins` (including skipped functions so
+// `+-128 MiB` branch reachability accounts for skipped text), and collecting sites only from non-skipped functions.
+// local
+func xaBeA64EpiScanIrs(irs any, skipM any, fcnt any, ford any, sites any, tot any) any {
+	if (irs == nil) {
+		return []any{fcnt, ford, sites, tot}
+	} else {
+		ir := alHead(irs)
+		if ((!(skipM == nil)) && alHas(skipM, xaBeA64EpiFnLbl(ir))) {
+			return xaBeA64EpiScanIrs(alTail(irs), skipM, fcnt, ford, sites, alWrap((tot + xaListLen(ir))))
+		} else {
+			r := xaBeA64EpiScanIr(ir, nil, 0, fcnt, ford, sites, tot)
+			return xaBeA64EpiScanIrs(alTail(irs), skipM, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
+		}
+	}
+}
+
+// Find the longest suffix of `units` (total instruction count `rem`) with length `>= 3` whose flat sequence is in `m`;
+// returns `(cons prefix-insns-rev value)` or nil.
+// local
+func xaBeA64EpiMatchLongest(units any, rem any, m any, pfxRev any) any {
+	if (rem < 3) {
+		return nil
+	} else {
+		seq := xaBeA64EpiFlatUnits(units, nil)
+		hit := alGet(m, seq)
+		if (!(hit == nil)) {
+			return alCons(pfxRev, hit)
+		} else {
+			u0 := alHead(units)
+			return xaBeA64EpiMatchLongest(
+				alTail(units),
+				alWrap((rem - alHead(u0))),
+				m,
+				xaRevPrepend(alTail(u0), pfxRev),
+			)
+		}
+	}
+}
+
+// Record proper suffixes (`len >= 3`) of `units` (total `rem`) into `(cons suf-cnt suf-ord)`.
+// local
+func xaBeA64EpiAddSufs(units any, rem any, scnt any, sord any) any {
+	if (rem < 3) {
+		return alCons(scnt, sord)
+	} else {
+		seq := xaBeA64EpiFlatUnits(units, nil)
+		c0 := alGet(scnt, seq)
+		sc1 := alPut(scnt, seq, func() any { if (c0 == nil) { return 1 }; return alWrap((c0 + 1)) }())
+		so1 := func() any { if (c0 == nil) { return alCons(seq, sord) }; return sord }()
+		return xaBeA64EpiAddSufs(alTail(units), alWrap((rem - alHead(alHead(units)))), sc1, so1)
+	}
+}
+
+// Collect proper-suffix counts across sites not already covered by `chosen-m`.
+// local
+func xaBeA64EpiCountRemSufs(sites any, chosenM any, scnt any, sord any, remAcc any) any {
+	if (sites == nil) {
+		return []any{scnt, sord, remAcc}
+	} else {
+		st := alHead(sites)
+		len_2 := alHead(st)
+		us := alTail(st)
+		if (!(xaBeA64EpiMatchLongest(us, len_2, chosenM, nil) == nil)) {
+			return xaBeA64EpiCountRemSufs(alTail(sites), chosenM, scnt, sord, remAcc)
+		} else {
+			u0 := alHead(us)
+			sr := xaBeA64EpiAddSufs(alTail(us), alWrap((len_2 - alHead(u0))), scnt, sord)
+			return xaBeA64EpiCountRemSufs(alTail(sites), chosenM, alHead(sr), alTail(sr), alCons(st, remAcc))
+		}
+	}
+}
+
+// Tally actual longest-match hits across `rem-sites` against `cand-m`.
+// local
+func xaBeA64EpiTallyHits(remSites any, candM any, hcnt any) any {
+	if (remSites == nil) {
+		return hcnt
+	} else {
+		st := alHead(remSites)
+		hit := xaBeA64EpiMatchLongest(alTail(st), alHead(st), candM, nil)
+		if (hit == nil) {
+			return xaBeA64EpiTallyHits(alTail(remSites), candM, hcnt)
+		} else {
+			k := alTail(hit)
+			c0 := alGet(hcnt, k)
+			return xaBeA64EpiTallyHits(
+				alTail(remSites),
+				candM,
+				alPut(hcnt, k, func() any { if (c0 == nil) { return 1 }; return alWrap((c0 + 1)) }()),
+			)
+		}
+	}
+}
+
+// Promote sequences in `ord` with count `>= 3` in `cnt-m` into `chosen-m` and `helpers-rev`.
+// local
+func xaBeA64EpiPromote(ord any, cntM any, pfx any, idx any, chosenM any, helpersRev any) any {
+	if (ord == nil) {
+		return []any{idx, chosenM, helpersRev}
+	} else {
+		seq := alHead(ord)
+		c := alGet(cntM, seq)
+		if ((!(c == nil)) && (c >= 3) && (!(alHas(chosenM, seq)))) {
+			lbl := alCat(pfx, alStr(idx))
+			return xaBeA64EpiPromote(
+				alTail(ord),
+				cntM,
+				pfx,
+				alWrap((idx + 1)),
+				alPut(chosenM, seq, lbl),
+				alCons(alCons(lbl, seq), helpersRev),
+			)
+		} else {
+			return xaBeA64EpiPromote(alTail(ord), cntM, pfx, idx, chosenM, helpersRev)
+		}
+	}
+}
+
+// Build candidate set mapping every sequence in `ord` with `(get scnt seq) >= 3` to itself.
+// local
+func xaBeA64EpiCandSet(ord any, scnt any, cm any) any {
+	if (ord == nil) {
+		return cm
+	} else {
+		seq := alHead(ord)
+		c := alGet(scnt, seq)
+		return xaBeA64EpiCandSet(
+			alTail(ord),
+			scnt,
+			func() any { if ((!(c == nil)) && (c >= 3)) { return alPut(cm, seq, seq) }; return cm }(),
+		)
+	}
+}
+
+// Rewrite one function IR replacing each matched return-epilogue suffix (`<= 24` insns) with `(b __xa_a64_epi_N)`.
+// local
+func xaBeA64EpiRwIr(xs any, urev any, ilen any, chosenM any, acc any) any {
+	if (xs == nil) {
+		return reverse(xaBeA64EpiFlushRev(reverse(urev), acc))
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		if (alEq(alHead(ins), alSym("ret")) && (ilen >= 2)) {
+			sp := func() any { if (ilen > 23) { return xaBeA64EpiSplitRev(urev, 23, nil, 0) }; return alCons(urev, nil) }()
+			acc0 := func() any { if (alTail(sp) == nil) { return acc }; return xaBeA64EpiFlushRev(alTail(sp), acc) }()
+			keepRev := alHead(sp)
+			keepLen := func() any { if (ilen > 23) { return alTail(xaBeA64EpiTrimRev(urev, 23, nil, 0)) }; return ilen }()
+			units := reverse(alCons(alCons(1, []any{ins}), keepRev))
+			hit := xaBeA64EpiMatchLongest(units, alWrap((keepLen + 1)), chosenM, nil)
+			if (hit == nil) {
+				return xaBeA64EpiRwIr(r1, nil, 0, chosenM, alCons(ins, xaBeA64EpiFlushRev(reverse(keepRev), acc0)))
+			} else {
+				return xaBeA64EpiRwIr(
+					r1,
+					nil,
+					0,
+					chosenM,
+					alCons([]any{alSym("b"), alTail(hit)}, xaAppendFast(alHead(hit), acc0)),
+				)
+			}
+		} else if (pairp(r1) && alTruthy(xaBeA64EpiPairOkP(ins, alHead(r1)))) {
+			return xaBeA64EpiRwIr(
+				alTail(r1),
+				alCons(alCons(2, []any{ins, alHead(r1)}), urev),
+				alWrap((ilen + 2)),
+				chosenM,
+				acc,
+			)
+		} else if alTruthy(xaBeA64EpiIns1OkP(ins)) {
+			return xaBeA64EpiRwIr(r1, alCons(alCons(1, []any{ins}), urev), alWrap((ilen + 1)), chosenM, acc)
+		} else {
+			return xaBeA64EpiRwIr(r1, nil, 0, chosenM, alCons(ins, xaBeA64EpiFlushRev(reverse(urev), acc)))
+		}
+	}
+}
+
+// Rewrite all non-skipped function IR lists in `irs` using `chosen-m`.
+// local
+func xaBeA64EpiRwIrs(irs any, skipM any, chosenM any, acc any) any {
+	if (irs == nil) {
+		return reverse(acc)
+	} else {
+		ir := alHead(irs)
+		return xaBeA64EpiRwIrs(
+			alTail(irs),
+			skipM,
+			chosenM,
+			alCons(func() any { if ((!(skipM == nil)) && alHas(skipM, xaBeA64EpiFnLbl(ir))) { return ir }; return xaBeA64EpiRwIr(ir, nil, 0, chosenM, nil) }(), acc),
+		)
+	}
+}
+
+// Emit flat shared helper IR list `(lbl __xa_a64_epi_N) ... (ret)` from `(reverse helpers-rev)`.
+// local
+func xaBeA64EpiEmitHelpers(hs any, acc any) any {
+	if (hs == nil) {
+		return reverse(acc)
+	} else {
+		h := alHead(hs)
+		return xaBeA64EpiEmitHelpers(
+			alTail(hs),
+			xaRevPrepend(alTail(h), alCons([]any{alSym("lbl"), alHead(h)}, acc)),
+		)
+	}
+}
+
+// Outline repeated AArch64 `-Os` return-epilogue sequences (`len >= 3`, `count >= 3`) across two IR list groups
+// `(irs-a, irs-b)`, skipping any function whose entry label is in `skip-m`; returns `(list irs-a2 irs-b2 helper-ir)`.
+func xaBeA64OutlineEpiloguesPair(irsA any, irsB any, skipM any, pfx any) any {
+	sa := xaBeA64EpiScanIrs(irsA, skipM, map[any]any{}, nil, nil, 0)
+	sb := xaBeA64EpiScanIrs(irsB, skipM, nth(0, sa), nth(1, sa), nth(2, sa), nth(3, sa))
+	if ((nth(3, sb) >= 8388608) || (nth(2, sb) == nil)) {
+		return []any{irsA, irsB, nil}
+	} else {
+		p1 := xaBeA64EpiPromote(reverse(nth(1, sb)), nth(0, sb), pfx, 0, map[any]any{}, nil)
+		rs := xaBeA64EpiCountRemSufs(nth(2, sb), nth(1, p1), map[any]any{}, nil, nil)
+		sord := reverse(nth(1, rs))
+		candM := xaBeA64EpiCandSet(sord, nth(0, rs), map[any]any{})
+		hcnt := func() any { if (alLen(candM) == 0) { return map[any]any{} }; return xaBeA64EpiTallyHits(nth(2, rs), candM, map[any]any{}) }()
+		p2 := xaBeA64EpiPromote(sord, hcnt, pfx, nth(0, p1), nth(1, p1), nth(2, p1))
+		chosenM := nth(1, p2)
+		helpers := reverse(nth(2, p2))
+		if (helpers == nil) {
+			return []any{irsA, irsB, nil}
+		} else {
+			return []any{
+				xaBeA64EpiRwIrs(irsA, skipM, chosenM, nil),
+				xaBeA64EpiRwIrs(irsB, skipM, chosenM, nil),
+				xaBeA64EpiEmitHelpers(helpers, nil),
+			}
+		}
+	}
+}
+
+// Collect label set of functions carrying `"isr"` attribute so epilogue outlining never alters ISR frames.
+func xaBeA64EpiIsrLbls(funcs any, fnLblMap any, m any) any {
+	if (funcs == nil) {
+		return m
+	} else {
+		fn := alHead(funcs)
+		return xaBeA64EpiIsrLbls(
+			alTail(funcs),
+			fnLblMap,
+			func() any { if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "isr")) { return alPut(m, xaBeA64FnLbl(xaAirFnName(fn), fnLblMap), true) }; return m }(),
+		)
+	}
+}
+
+// Provide local AArch64 JIT fallback stubs for Wave S7 traps missing from an older Stage-0 host's `rt_jit_symtab`.
+func xaBeA64JitBootTrapPatch(codeForms any, udata any, extTbl any) any {
+	mVal := (!(alHas(extTbl, "rt_err_val")))
+	mMa := (!(alHas(extTbl, "rt_err_match_arity")))
+	mMf := (!(alHas(extTbl, "rt_err_match_fail")))
+	if (!(alTruthy(mVal) || alTruthy(mMa) || alTruthy(mMf))) {
+		return alCons(codeForms, udata)
+	} else {
+		sVal := func() any {
+			if alTruthy(mVal) {
+				return []any{
+					[]any{alSym("lbl"), "rt_err_val"},
+					[]any{alSym("sub-i"), 31, 31, 16},
+					[]any{alSym("str-x"), 0, 31, 0},
+					[]any{alSym("movz"), 0, 1, 0},
+					[]any{alSym("add-i"), 1, 31, 0},
+					[]any{alSym("bl"), "rt_b_error"},
+					[]any{alSym("brk"), 0},
+				}
+			} else {
+				return nil
+			}
+		}()
+		sMa := func() any {
+			if alTruthy(mMa) {
+				return []any{
+					[]any{alSym("lbl"), "rt_err_match_arity"},
+					[]any{alSym("adr-lbl"), 0, ".Ljb_ma"},
+					[]any{alSym("add-i"), 0, 0, 2},
+					[]any{alSym("b"), "rt_fatal_str"},
+				}
+			} else {
+				return nil
+			}
+		}()
+		sMf := func() any {
+			if alTruthy(mMf) {
+				return []any{
+					[]any{alSym("lbl"), "rt_err_match_fail"},
+					[]any{alSym("adr-lbl"), 0, ".Ljb_mf"},
+					[]any{alSym("add-i"), 0, 0, 2},
+					[]any{alSym("b"), "rt_fatal_str"},
+				}
+			} else {
+				return nil
+			}
+		}()
+		dMa := func() any { if alTruthy(mMa) { return xaBeA64X86dataToA64Loop(xaBeX64JitBootStrIr(".Ljb_ma", "Match error: corrupted ADT arity"), nil) }; return nil }()
+		dMf := func() any { if alTruthy(mMf) { return xaBeA64X86dataToA64Loop(xaBeX64JitBootStrIr(".Ljb_mf", "Match failure"), nil) }; return nil }()
+		return alCons(xaAppendFast(codeForms, xaAppendFast(sVal, xaAppendFast(sMa, sMf))), xaAppendFast(udata, xaAppendFast(dMa, dMf)))
+	}
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 115 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 127 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -157,6 +157,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Emit a 0xFD-prefixed SIMD128 memory instruction with (align, offset) memarg.
 // local
@@ -5888,6 +5889,38 @@ func xaBeWasmScfgEmitInlif2(blks any, bi any, il any, fx any, mc any, acc any) a
 		r2 := xaBeWasmOp(alHead(eb), vt, nil, fx, alTail(r1), alHead(r1))
 		r3 := xaBeWasmPushBrCond(c0, invP, fx, alTail(r2), alHead(r2))
 		return alCons(xaBeWasmSetPre(p, sk, vt, fx, alCons(27, alHead(r3))), alTail(r3))
+	} else if (pairp(jp) &&
+		(alTail(jp) == nil) &&
+		pairp(ea) &&
+		(alTail(ea) == nil) &&
+		pairp(eb) &&
+		(alTail(eb) == nil)) {
+		p := alHead(jp)
+		sk := xaBeWasmSlotOf(p, fx)
+		vt := func() any { if (sk == nil) { return xaBeWasmLvt(p, fx) }; return 126 }()
+		a0 := xaBeWasmSlotPre(sk, fx, alHead(r0))
+		r1 := xaBeWasmPushBrCond(c0, invP, fx, alTail(r0), a0)
+		ra0 := xaBeWasmEmitInsts(
+			ia,
+			0,
+			xaAirVNinsts(ia),
+			b1,
+			alPut(fx, "cur-bi", b1),
+			alTail(r1),
+			xaObjWasmIf(vt, alHead(r1)),
+		)
+		ra1 := xaBeWasmOp(alHead(ea), vt, nil, alPut(fx, "cur-bi", b1), alTail(ra0), alHead(ra0))
+		rb0 := xaBeWasmEmitInsts(
+			ib,
+			0,
+			xaAirVNinsts(ib),
+			b2,
+			alPut(fx, "cur-bi", b2),
+			alTail(ra1),
+			xaObjWasmElse(alHead(ra1)),
+		)
+		rb1 := xaBeWasmOp(alHead(eb), vt, nil, alPut(fx, "cur-bi", b2), alTail(rb0), alHead(rb0))
+		return alCons(xaBeWasmSetPre(p, sk, vt, fx, xaObjWasmEnd(alHead(rb1))), alTail(rb1))
 	} else {
 		r1 := xaBeWasmPushBrCond(c0, invP, fx, alTail(r0), alHead(r0))
 		ra0 := xaBeWasmEmitInsts(
@@ -7036,6 +7069,298 @@ func xaBeWasmEmitTvecInline(nm any, args any, ds any, bi any, ii any, fx any, mc
 				}
 			}
 		}
+	}
+}
+
+// Append raw byte `b` (escaping `255` as `255 255`) onto reversed byte-string chunk list `acc` for injective ICF keys.
+// local
+func xaBeWasmIcfPushB(b any, acc any) any {
+	if (b == 255) {
+		return alCons(bytesByte(255), alCons(bytesByte(255), acc))
+	} else {
+		return alCons(bytesByte(b), acc)
+	}
+}
+
+// Append unescaped ULEB128 bytes of integer `n` onto reversed chunk list `acc`.
+// local
+func xaBeWasmIcfPushUleb(bs any, acc any) any {
+	if (bs == nil) {
+		return acc
+	} else {
+		return xaBeWasmIcfPushUleb(alTail(bs), alCons(bytesByte(alHead(bs)), acc))
+	}
+}
+
+// Encode reversed body `rev` into an injective byte string (`(call op v)` mapped through `icf-m`; self-calls tagged).
+// local
+func xaBeWasmIcfBodyChunks(rev any, selfIdx any, lmap any, icfM any, acc any) any {
+	if (rev == nil) {
+		return acc
+	} else {
+		x := alHead(rev)
+		if pairp(x) {
+			tg := alHead(x)
+			if alEq(tg, alSym("dbg")) {
+				return xaBeWasmIcfBodyChunks(alTail(rev), selfIdx, lmap, icfM, acc)
+			} else if alEq(tg, alSym("loc")) {
+				v := nth(2, x)
+				lv := alGet(lmap, v)
+				fv := func() any { if (lv == nil) { return v }; return lv }()
+				return xaBeWasmIcfBodyChunks(
+					alTail(rev),
+					selfIdx,
+					lmap,
+					icfM,
+					xaBeWasmIcfPushUleb(
+						reverse(xaObjWasmUleb(fv, nil)),
+						alCons(bytesByte(nth(1, x)), alCons(bytesByte(255), acc)),
+					),
+				)
+			} else {
+				v := nth(2, x)
+				mv0 := alGet(icfM, v)
+				mv := func() any { if (mv0 == nil) { return v }; return mv0 }()
+				op := nth(1, x)
+				if (mv == selfIdx) {
+					return xaBeWasmIcfBodyChunks(
+						alTail(rev),
+						selfIdx,
+						lmap,
+						icfM,
+						alCons(bytesByte(op), alCons(bytesByte(0), alCons(bytesByte(255), acc))),
+					)
+				} else {
+					return xaBeWasmIcfBodyChunks(
+						alTail(rev),
+						selfIdx,
+						lmap,
+						icfM,
+						xaBeWasmIcfPushUleb(
+							reverse(xaObjWasmUleb(mv, nil)),
+							alCons(bytesByte(op), alCons(bytesByte(255), acc)),
+						),
+					)
+				}
+			}
+		} else {
+			return xaBeWasmIcfBodyChunks(alTail(rev), selfIdx, lmap, icfM, xaBeWasmIcfPushB(x, acc))
+		}
+	}
+}
+
+// Build exact injective ICF key string for function `(tidx locals body-rev targets lmap)` at `self-idx`.
+// local
+func xaBeWasmIcfFnKey(f any, selfIdx any, icfM any) any {
+	tidx := nth(0, f)
+	locs := nth(1, f)
+	a0 := xaBeWasmIcfPushUleb(reverse(xaObjWasmUleb(tidx, nil)), nil)
+	a1 := alCons(bytesByte(254), a0)
+	a2 := xaBeWasmIcfPushUleb(reverse(xaObjWasmUleb(xaObjWasmLen(locs), nil)), a1)
+	a3 := alCons(bytesByte(254), xaBeWasmIcfPushUleb(locs, a2))
+	a4 := xaBeWasmIcfBodyChunks(nth(2, f), selfIdx, nth(4, f), icfM, a3)
+	return bytesConcat(reverse(a4))
+}
+
+// Seed `seen-k` with exported functions so non-exported functions can fold into exports while exports stay distinct.
+// local
+func xaBeWasmIcfSeedExps(fs any, i any, seen any, expM any, icfPrev any, seenK any) any {
+	if (fs == nil) {
+		return seenK
+	} else {
+		sk1 := func() any {
+			if (alHas(seen, i) && alHas(expM, i)) {
+				k := xaBeWasmIcfFnKey(alHead(fs), i, icfPrev)
+				if alHas(seenK, k) {
+					return seenK
+				} else {
+					return alPut(seenK, k, i)
+				}
+			} else {
+				return seenK
+			}
+		}()
+		return xaBeWasmIcfSeedExps(alTail(fs), alWrap((i + 1)), seen, expM, icfPrev, sk1)
+	}
+}
+
+// Run one ICF pass over surviving canonical functions in ascending index order; returns `(cons new-icf-m nfolded)`.
+// local
+func xaBeWasmIcfPass(fs any, i any, seen any, expM any, icfPrev any, seenK any, icfOut any, nfold any) any {
+	if (fs == nil) {
+		return alCons(icfOut, nfold)
+	} else {
+		f := alHead(fs)
+		if (!(alHas(seen, i))) {
+			return xaBeWasmIcfPass(alTail(fs), alWrap((i + 1)), seen, expM, icfPrev, seenK, icfOut, nfold)
+		} else if alHas(expM, i) {
+			return xaBeWasmIcfPass(
+				alTail(fs),
+				alWrap((i + 1)),
+				seen,
+				expM,
+				icfPrev,
+				seenK,
+				alPut(icfOut, i, i),
+				nfold,
+			)
+		} else if alTruthy(func() any {
+			pv := alGet(icfPrev, i)
+			return ((!(pv == nil)) && (!(pv == i)))
+		}()) {
+			return xaBeWasmIcfPass(alTail(fs), alWrap((i + 1)), seen, expM, icfPrev, seenK, icfOut, nfold)
+		} else {
+			k := xaBeWasmIcfFnKey(f, i, icfPrev)
+			hit := alGet(seenK, k)
+			if (hit == nil) {
+				return xaBeWasmIcfPass(
+					alTail(fs),
+					alWrap((i + 1)),
+					seen,
+					expM,
+					icfPrev,
+					alPut(seenK, k, i),
+					alPut(icfOut, i, i),
+					nfold,
+				)
+			} else {
+				return xaBeWasmIcfPass(
+					alTail(fs),
+					alWrap((i + 1)),
+					seen,
+					expM,
+					icfPrev,
+					seenK,
+					alPut(icfOut, i, hit),
+					alWrap((nfold + 1)),
+				)
+			}
+		}
+	}
+}
+
+// Compose `icf1` and `icf2` over all keys `ks` of `icf1`.
+// local
+func xaBeWasmIcfCompose(ks any, icf1 any, icf2 any, out any) any {
+	if (ks == nil) {
+		return out
+	} else {
+		k := alHead(ks)
+		v1 := alGet(icf1, k)
+		v2 := alGet(icf2, v1)
+		return xaBeWasmIcfCompose(
+			alTail(ks),
+			icf1,
+			icf2,
+			alPut(out, k, func() any { if (v2 == nil) { return v1 }; return v2 }()),
+		)
+	}
+}
+
+// Filter `seen` to canonical surviving indices (`(get icf-m i) == i`).
+// local
+func xaBeWasmIcfCanonSeen(ks any, icfM any, out any) any {
+	if (ks == nil) {
+		return out
+	} else {
+		k := alHead(ks)
+		c := alGet(icfM, k)
+		return xaBeWasmIcfCanonSeen(
+			alTail(ks),
+			icfM,
+			func() any { if ((c == nil) || (c == k)) { return alPut(out, k, true) }; return out }(),
+		)
+	}
+}
+
+// Compose `icf-m` into final index map `remap` so every original (and folded) index resolves to its final Wasm index.
+// local
+func xaBeWasmIcfFinalRemap(ks any, icfM any, remap any, out any) any {
+	if (ks == nil) {
+		return out
+	} else {
+		k := alHead(ks)
+		c := alGet(icfM, k)
+		r := alGet(remap, func() any { if (c == nil) { return k }; return c }())
+		return xaBeWasmIcfFinalRemap(
+			alTail(ks),
+			icfM,
+			remap,
+			func() any { if (r == nil) { return out }; return alPut(out, k, r) }(),
+		)
+	}
+}
+
+// Accumulate call counts through `icf-m` so canonical folded functions inherit call frequency from all aliases.
+// local
+func xaBeWasmIcfAddCalls(ts any, icfM any, m any) any {
+	if (ts == nil) {
+		return m
+	} else {
+		t0 := alHead(ts)
+		c0 := alGet(icfM, t0)
+		c := func() any { if (c0 == nil) { return t0 }; return c0 }()
+		return xaBeWasmIcfAddCalls(alTail(ts), icfM, xaObjWasmPpInc(m, c))
+	}
+}
+
+// Count total post-ICF call occurrences to each canonical function across canonical surviving bodies.
+// local
+func xaBeWasmIcfCallCounts(fs any, i any, seen2 any, icfM any, m any) any {
+	if (fs == nil) {
+		return m
+	} else if (alGet(seen2, i) == nil) {
+		return xaBeWasmIcfCallCounts(alTail(fs), alWrap((i + 1)), seen2, icfM, m)
+	} else {
+		return xaBeWasmIcfCallCounts(
+			alTail(fs),
+			alWrap((i + 1)),
+			seen2,
+			icfM,
+			xaBeWasmIcfAddCalls(nth(3, alHead(fs)), icfM, m),
+		)
+	}
+}
+
+// Compact Wasm32 shaker with safe 2-pass Identical Code Folding (ICF) on non-exported functions (`--wasm-compact --wasm-strip`).
+func xaBeWasmShakeCompactIcf(fs any, nimp any, roots any, expFidxs any, allNms any) any {
+	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
+	impM := xaObjWasmPpImpMap(0, nimp, map[any]any{})
+	expM := xaObjX64StrSet(expFidxs, map[any]any{})
+	sk1 := xaBeWasmIcfSeedExps(fs, nimp, seen, expM, map[any]any{}, map[any]any{})
+	p1 := xaBeWasmIcfPass(fs, nimp, seen, expM, map[any]any{}, sk1, map[any]any{}, 0)
+	icf1 := alHead(p1)
+	icfM := func() any {
+		if (alTail(p1) == 0) {
+			return icf1
+		} else {
+			sk2 := xaBeWasmIcfSeedExps(fs, nimp, seen, expM, icf1, map[any]any{})
+			p2 := xaBeWasmIcfPass(fs, nimp, seen, expM, icf1, sk2, map[any]any{}, 0)
+			if (alTail(p2) == 0) {
+				return icf1
+			} else {
+				return xaBeWasmIcfCompose(mapKeys(icf1), icf1, alHead(p2), map[any]any{})
+			}
+		}
+	}()
+	seen2 := xaBeWasmIcfCanonSeen(mapKeys(seen), icfM, map[any]any{})
+	if (alWrap((nimp + alLen(seen2))) <= 128) {
+		remap0 := xaObjWasmPpRenum(fs, nimp, nimp, seen2, impM)
+		remap := xaBeWasmIcfFinalRemap(mapKeys(icfM), icfM, remap0, remap0)
+		return alCons(xaObjWasmPpKeep(fs, nimp, seen2, remap, nil), remap)
+	} else {
+		cnts := xaBeWasmIcfCallCounts(fs, nimp, seen2, icfM, map[any]any{})
+		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen2, cnts, nil))
+		nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
+		part := xaBeWasmSplitNamed(sorted, nmM, nil, nil)
+		sp := xaObjWasmPpSplit(alHead(part), alWrap((128 - nimp)), nil)
+		hot := alHead(sp)
+		cold := xaBeWasmNmFold(xaObjElfSingletons(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
+		thunks := xaBeWasmNmFold(xaObjElfSingletons(alTail(part), nil))
+		ordered := xaAppendFast(hot, xaAppendFast(cold, thunks))
+		remap0 := xaObjWasmPpHotRenum(ordered, nimp, impM)
+		remap := xaBeWasmIcfFinalRemap(mapKeys(icfM), icfM, remap0, remap0)
+		return alCons(xaObjWasmPpHotKeep(ordered, remap, nil), remap)
 	}
 }
 

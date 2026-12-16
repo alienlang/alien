@@ -3203,16 +3203,22 @@ pub fn xa_be_a64_compact_exit_trap_p(tgt: Val) -> Val {
                             (
                                 (tgt == "rt_err_type") ||
                                 (
-                                    (tgt == "rt_err_pair") ||
+                                    (tgt == "rt_err_match_arity") ||
                                     (
-                                        (tgt == "rt_err_not_num") ||
+                                        (tgt == "rt_err_match_fail") ||
                                         (
-                                            (tgt == "rt_err_i64_val") ||
+                                            (tgt == "rt_err_pair") ||
                                             (
-                                                (tgt == "rt_err_arity") ||
+                                                (tgt == "rt_err_not_num") ||
                                                 (
-                                                    (tgt == "rt_sb_stack_err") ||
-                                                    ((tgt == "rt_sb_cap_err") || ((tgt == "rt_sandbox_fuel_err") || (tgt == "rt_gc_oom")))
+                                                    (tgt == "rt_err_i64_val") ||
+                                                    (
+                                                        (tgt == "rt_err_arity") ||
+                                                        (
+                                                            (tgt == "rt_sb_stack_err") ||
+                                                            ((tgt == "rt_sb_cap_err") || ((tgt == "rt_sandbox_fuel_err") || (tgt == "rt_gc_oom")))
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )
@@ -4014,10 +4020,19 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         let ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm, bp_lbls);
         let has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks);
         let ir_post = (if al_truthy(&(isr_p)) { ir_thr } else { xa_be_a64_peep_post(ir_thr) });
-        let ir_pair = if al_truthy(&(leaf_cabi_p)) {
+        let ir_sprel = if (al_truthy(&(isr_p)) || al_truthy(&(leaf_cabi_p)) || al_truthy(&(ev_p))) {
             ir_post
         } else {
-            xa_be_a64_peep_pair_ldst_bp(ir_post, (if al_truthy(&(has_vol)) { has_vol } else { isr_p }), bp_lbls)
+            xa_be_a64_sp_rel_deep_slots(ir_post, fr)
+        };
+        let ir_pair = if al_truthy(&(leaf_cabi_p)) {
+            ir_sprel
+        } else {
+            xa_be_a64_peep_pair_ldst_bp(
+                ir_sprel,
+                (if al_truthy(&(has_vol)) { has_vol } else { isr_p }),
+                bp_lbls
+            )
         };
         let ir_relo = if al_truthy(&(isr_p)) {
             ir_pair
@@ -4054,7 +4069,15 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         } else {
             xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
         };
-        let ir_list = (if al_truthy(&(isr_p)) { ir_list0 } else { xa_be_a64_peep_strip_ft_b(ir_list0) });
+        let ir_dts = if (al_truthy(&(isr_p)) ||
+                al_truthy(&(leaf_cabi_p)) ||
+                al_truthy(&(ev_p)) ||
+                al_truthy(&(xa_air_dt_unsafe_p(blks, 0, nblks)))) {
+            ir_list0
+        } else {
+            xa_be_a64_dedup_trap_stubs(ir_list0)
+        };
+        let ir_list = (if al_truthy(&(isr_p)) { ir_dts } else { xa_be_a64_peep_strip_ft_b(ir_dts) });
         let min_guard = (if al_truthy(&(xa_be_a64_fr_frameless_p(fr))) { 0 } else { al_wrap((tot_bytes + 16)) });
         let chk = if al_truthy(&(check_p)) {
             xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)

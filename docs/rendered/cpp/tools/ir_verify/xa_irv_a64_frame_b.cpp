@@ -6147,11 +6147,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
+/// True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0` or `nil` 7; native `t` is loaded from `rt_val_t`).
 // local
 [[nodiscard]] bool xav_a64_gc_const_tag_p(int64_t v) {
   const auto tg = (v & int64_t{7});
-  return ((tg == int64_t{0}) || (v == int64_t{3}) || (v == int64_t{7}));
+  return ((tg == int64_t{0}) || (v == int64_t{7}));
 }
 
 /// True when `(and-bm rd rn immr imms)` clears low 3 bits (`1 <= immr <= 61` and `imms < immr`, e.g. `-8` = 61/60).
@@ -6587,7 +6587,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto bad_rr = al_if(al_truthy(is_gc), [&]() { return xav_a64_gc_bad_rootreg(int64_t{19}, rr); }, [&]() { return int64_t{-1}; });
   const auto bad_cs = al_if(al_truthy(is_gc), [&]() { return xav_a64_gc_bad_csroot(int64_t{19}, cd, csl, gc_lo); }, [&]() { return int64_t{-1}; });
   const auto tname = al_if(al_is_str(tgt), [&]() { return tgt; }, [&]() { return "<indirect>"; });
-  if (al_truthy(is_gc) && al_truthy(need_hdr) && ((!al_truthy(fr)) || (hn < int64_t{0}))) {
+  if (al_truthy(xav_a64_gc_err_val_bad_p(tgt, st))) {
+    return std::make_tuple(false, st, al_cat(fn_name, "@", al_str(idx), ": R1 violation: raw/forged value in x0 at call ", tname));
+  } else if (al_truthy(is_gc) && al_truthy(need_hdr) && ((!al_truthy(fr)) || (hn < int64_t{0}))) {
     return std::make_tuple(false, st, al_cat(fn_name, "@", al_str(idx), ": R4 violation: GC-capable call ", tname, " without counted frame header [x29-8]"));
   } else if (al_truthy(is_gc) && (meta_ngc > int64_t{0}) && (hn < meta_ngc)) {
     return std::make_tuple(false, st, al_cat(fn_name, "@", al_str(idx), ": R4 violation: GC frame header count N=", al_str(hn), " < required ", al_str(meta_ngc)));
@@ -8726,7 +8728,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_is_str(xav_i1(ins)) &&
       al_truthy(xav_a64_trap_lbl_p(xav_i1(ins))) &&
       al_truthy(next_brk)) {
-      return std::make_tuple(true, st, "", true);
+      if (al_truthy(xav_a64_gc_err_val_bad_p(xav_i1(ins), st))) {
+        return std::make_tuple(false, st, al_cat(fn_name, "@", al_str(i), ": R1 violation: raw/forged value in x0 at call ", xav_i1(ins)), true);
+      } else {
+        return std::make_tuple(true, st, "", true);
+      }
     } else {
       const auto [ok, nst, msg] = xav_a64_gc_step_inst(ins, st, meta_ngc, sn, ln, lf, fn_name, i);
       if (!al_truthy(ok)) {
@@ -9065,7 +9071,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         lim
       );
     } else if (al_eq(top, al_sym("b"))) {
-      const auto ti = al_map_get_or(l2b, xav_lbl_key(xav_i1(last_ins)), int64_t{-1});
+      const auto btgt = xav_i1(last_ins);
+      const auto ti = al_map_get_or(l2b, xav_lbl_key(btgt), int64_t{-1});
       if (ti >= int64_t{0}) {
         const auto [w1, m1] = xav_a64_gc_push(ti, st1, rest, in_m);
         return xav_a64_gc_wl(
@@ -9083,6 +9090,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_fx_add(steps, int64_t{1}),
           lim
         );
+      } else if (al_truthy(xav_a64_gc_err_val_bad_p(btgt, st1))) {
+        return std::make_tuple(false, al_cat(fn_name, "@", al_str(last_i), ": R1 violation: raw/forged value in x0 at tail call ", btgt));
       } else {
         return xav_a64_gc_wl(
           rest,
@@ -9184,35 +9193,39 @@ template <typename C> inline auto al_reverse(const C& xs) {
         xav_i1(last_ins),
         nullptr
       );
-      const auto [w1, m1] = [&]() -> std::tuple<AlVal, AlVal> {
-        if (ti >= int64_t{0}) {
-          return xav_a64_gc_push(ti, st_t, rest, in_m);
-        } else {
-          return std::make_tuple(rest, in_m);
-        }
-      }();
-      const auto [w2, m2] = [&]() -> std::tuple<AlVal, AlVal> {
-        if (al_fx_add(bi, int64_t{1}) < al_len(bmap)) {
-          return xav_a64_gc_push(al_fx_add(bi, int64_t{1}), st_f, w1, m1);
-        } else {
-          return std::make_tuple(w1, m1);
-        }
-      }();
-      return xav_a64_gc_wl(
-        w2,
-        m2,
-        bmap,
-        imap,
-        l2b,
-        jtbls,
-        meta_ngc,
-        sn,
-        ln,
-        lf,
-        fn_name,
-        al_fx_add(steps, int64_t{1}),
-        lim
-      );
+      if ((ti < int64_t{0}) && al_truthy(xav_a64_gc_err_val_bad_p(tgt, st_t))) {
+        return std::make_tuple(false, al_cat(fn_name, "@", al_str(last_i), ": R1 violation: raw/forged value in x0 at branch ", tgt));
+      } else {
+        const auto [w1, m1] = [&]() -> std::tuple<AlVal, AlVal> {
+          if (ti >= int64_t{0}) {
+            return xav_a64_gc_push(ti, st_t, rest, in_m);
+          } else {
+            return std::make_tuple(rest, in_m);
+          }
+        }();
+        const auto [w2, m2] = [&]() -> std::tuple<AlVal, AlVal> {
+          if (al_fx_add(bi, int64_t{1}) < al_len(bmap)) {
+            return xav_a64_gc_push(al_fx_add(bi, int64_t{1}), st_f, w1, m1);
+          } else {
+            return std::make_tuple(w1, m1);
+          }
+        }();
+        return xav_a64_gc_wl(
+          w2,
+          m2,
+          bmap,
+          imap,
+          l2b,
+          jtbls,
+          meta_ngc,
+          sn,
+          ln,
+          lf,
+          fn_name,
+          al_fx_add(steps, int64_t{1}),
+          lim
+        );
+      }
     }
   }
 }

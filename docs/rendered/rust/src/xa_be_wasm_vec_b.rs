@@ -1614,7 +1614,8 @@ pub fn xa_be_wasm_gd_tag_tail(insts: Val, ni: Val) -> Val {
     }
 }
 
-/// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
+/// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`,
+/// or a 0-inst 0-arg `match_arity` / `match_fail` trap block, else nil (`type` keeps single-newline `rt_err_type`).
 pub fn xa_be_wasm_gd_err_str(eb: Val) -> Val {
     if (eb.is_none() ||
         pairp(xa_air_blk_params(eb)) ||
@@ -1622,8 +1623,23 @@ pub fn xa_be_wasm_gd_err_str(eb: Val) -> Val {
         None
     } else {
         let is = xa_air_blk_insts(eb);
+        let ni = xa_air_v_ninsts(is);
         let tm = xa_air_blk_term(eb);
-        if ((xa_air_v_ninsts(is) == 1) && (!tm.is_none()) && (xa_air_term_op(tm).to_string() == "trap")) {
+        if ((ni == 0) && (!tm.is_none()) && (xa_air_term_op(tm).to_string() == "trap")) {
+            let ta = xa_air_term_args(tm);
+            if (xa_list_len(ta) == 1) {
+                let k = xa_air_v_op_arg1(head(ta)).to_string();
+                if (k == "match_arity") {
+                    "rt_d_msg_match_arity"
+                } else if (k == "match_fail") {
+                    "rt_d_msg_match_fail"
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if ((ni == 1) && (!tm.is_none()) && (xa_air_term_op(tm).to_string() == "trap")) {
             let i0 = xa_air_v_inst_at(is, 0);
             let dn = xa_air_sroa_dst1(i0);
             let a0 = xa_air_inst_args(i0);
@@ -2531,7 +2547,11 @@ fn xa_be_wasm_gd_outline_blks(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, d
             let err = nth(1, nth(2, ta));
             let eb = bmap.get(err);
             let estr = xa_be_wasm_gd_err_str(eb);
-            let rtype_p = (if (!estr.is_none()) { xa_be_wasm_gd_is_rtype_err_p(estr, dm) } else { None });
+            let rtype_p = if (!estr.is_none()) {
+                (if (estr == "rt_d_msg_type") { true } else { xa_be_wasm_gd_is_rtype_err_p(estr, dm) })
+            } else {
+                None
+            };
             let sub_len = if ((k == 5) && al_truthy(&(rtype_p))) {
                 xa_be_wasm_gd_match_sub104(bmap.get(ok), v, err, bmap, uc)
             } else {

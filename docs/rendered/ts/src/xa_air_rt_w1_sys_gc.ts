@@ -5074,31 +5074,32 @@ function xaAirRtW1sLosRoutines(): unknown {
                       sym("if"),
                       [sym("!="), sym("m"), 0n],
                       [
-                        sym("if"),
-                        [sym("=="), [sym("call"), "rt_w1s_los_reg", sym("tc"), sym("m"), sym("totb"), 1n], 0n],
+                        sym("let"),
+                        [[sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("m")]]],
+                        [sym("store"), sym("i64"), sym("mp"), 0n, sym("bytes")],
                         [
-                          sym("impl"),
-                          [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("m"), sym("bytes")]],
-                          [sym("portable"), [sym("sys-void"), sym("munmap"), sym("m"), sym("bytes")]]
-                        ],
-                        [
-                          sym("let"),
+                          sym("if"),
+                          [sym("=="), [sym("call"), "rt_w1s_los_reg", sym("tc"), sym("m"), sym("totb"), 1n], 0n],
                           [
-                            [sym("mp"), sym("ptr"), [sym("i64->ptr"), sym("m")]],
-                            [sym("nobj"), sym("i64"), [sym("+"), sym("m"), 16n]]
+                            sym("impl"),
+                            [sym("apple"), [sym("call-void"), "rt_pal_munmap_raw", sym("m"), sym("bytes")]],
+                            [sym("portable"), [sym("sys-void"), sym("munmap"), sym("m"), sym("bytes")]]
                           ],
-                          [sym("store"), sym("i64"), sym("mp"), 0n, sym("bytes")],
-                          [sym("store"), sym("i64"), sym("mp"), 8n, 1n],
-                          [sym("store"), sym("i64"), sym("mp"), 16n, [sym("or"), sym("chdr"), 4n]],
                           [
-                            sym("memcpy"),
-                            [sym("i64->ptr"), [sym("+"), sym("m"), 24n]],
-                            [sym("i64->ptr"), [sym("+"), sym("op_i"), 8n]],
-                            [sym("-"), sym("totb"), 8n]
-                          ],
-                          [sym("store"), sym("i64"), sym("mp"), [sym("+"), sym("totb"), 16n], 0n],
-                          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 0n, [sym("or"), sym("nobj"), 1n]],
-                          [sym("set!"), sym("out"), [sym("or"), sym("nobj"), sym("tg")]]
+                            sym("let"),
+                            [[sym("nobj"), sym("i64"), [sym("+"), sym("m"), 16n]]],
+                            [sym("store"), sym("i64"), sym("mp"), 8n, 1n],
+                            [sym("store"), sym("i64"), sym("mp"), 16n, [sym("or"), sym("chdr"), 4n]],
+                            [
+                              sym("memcpy"),
+                              [sym("i64->ptr"), [sym("+"), sym("m"), 24n]],
+                              [sym("i64->ptr"), [sym("+"), sym("op_i"), 8n]],
+                              [sym("-"), sym("totb"), 8n]
+                            ],
+                            [sym("store"), sym("i64"), sym("mp"), [sym("+"), sym("totb"), 16n], 0n],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 0n, [sym("or"), sym("nobj"), 1n]],
+                            [sym("set!"), sym("out"), [sym("or"), sym("nobj"), sym("tg")]]
+                          ]
                         ]
                       ]
                     ]
@@ -5142,6 +5143,7 @@ function xaAirRtW1sLosRoutines(): unknown {
       [sym("attrs"), sym("noguard"), sym("no-tc")],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69704n]], 0n, 0n],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69712n]], 0n, 0n],
+      [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 69992n]], 0n, 0n],
       [
         sym("let"),
         [

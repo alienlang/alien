@@ -1770,72 +1770,84 @@ function xctRtErrAbortP(name) {
                                                                     al_equal(name, "rt_err_type_val")
                                                                       ? true
                                                                       : (
-                                                                        al_equal(name, "rt_err_i64raw_ovf")
+                                                                        al_equal(name, "rt_err_match_arity")
                                                                           ? true
                                                                           : (
-                                                                            al_equal(name, "rt_err_i64_val")
+                                                                            al_equal(name, "rt_err_match_fail")
                                                                               ? true
                                                                               : (
-                                                                                al_equal(name, "rt_err_catch_depth")
+                                                                                al_equal(name, "rt_err_val")
                                                                                   ? true
                                                                                   : (
-                                                                                    al_equal(name, "rt_err_expects")
+                                                                                    al_equal(name, "rt_err_i64raw_ovf")
                                                                                       ? true
                                                                                       : (
-                                                                                        al_equal(name, "rt_err_len_type")
+                                                                                        al_equal(name, "rt_err_i64_val")
                                                                                           ? true
                                                                                           : (
-                                                                                            al_equal(name, "rt_err_not_map")
+                                                                                            al_equal(name, "rt_err_catch_depth")
                                                                                               ? true
                                                                                               : (
-                                                                                                al_equal(name, "rt_err_not_slice")
+                                                                                                al_equal(name, "rt_err_expects")
                                                                                                   ? true
                                                                                                   : (
-                                                                                                    al_equal(name, "rt_err_depth")
+                                                                                                    al_equal(name, "rt_err_len_type")
                                                                                                       ? true
                                                                                                       : (
-                                                                                                        al_equal(name, "rt_err_i32_rng")
+                                                                                                        al_equal(name, "rt_err_not_map")
                                                                                                           ? true
                                                                                                           : (
-                                                                                                            al_equal(name, "rt_err_u8_rng")
+                                                                                                            al_equal(name, "rt_err_not_slice")
                                                                                                               ? true
                                                                                                               : (
-                                                                                                                al_equal(name, "rt_err_vsz")
+                                                                                                                al_equal(name, "rt_err_depth")
                                                                                                                   ? true
                                                                                                                   : (
-                                                                                                                    al_equal(name, "rt_err_not_f64")
+                                                                                                                    al_equal(name, "rt_err_i32_rng")
                                                                                                                       ? true
                                                                                                                       : (
-                                                                                                                        al_equal(name, "rt_err_not_i64v")
+                                                                                                                        al_equal(name, "rt_err_u8_rng")
                                                                                                                           ? true
                                                                                                                           : (
-                                                                                                                            al_equal(name, "rt_err_not_f64v")
+                                                                                                                            al_equal(name, "rt_err_vsz")
                                                                                                                               ? true
                                                                                                                               : (
-                                                                                                                                al_equal(name, "rt_err_not_f32v")
+                                                                                                                                al_equal(name, "rt_err_not_f64")
                                                                                                                                   ? true
                                                                                                                                   : (
-                                                                                                                                    al_equal(name, "rt_err_not_i32v")
+                                                                                                                                    al_equal(name, "rt_err_not_i64v")
                                                                                                                                       ? true
                                                                                                                                       : (
-                                                                                                                                        al_equal(name, "rt_err_not_u8v")
+                                                                                                                                        al_equal(name, "rt_err_not_f64v")
                                                                                                                                           ? true
                                                                                                                                           : (
-                                                                                                                                            al_equal(name, "rt_err_f32add_len")
+                                                                                                                                            al_equal(name, "rt_err_not_f32v")
                                                                                                                                               ? true
                                                                                                                                               : (
-                                                                                                                                                al_equal(name, "rt_err_i32add_len")
+                                                                                                                                                al_equal(name, "rt_err_not_i32v")
                                                                                                                                                   ? true
                                                                                                                                                   : (
-                                                                                                                                                    al_equal(name, "rt_err_nul")
+                                                                                                                                                    al_equal(name, "rt_err_not_u8v")
                                                                                                                                                       ? true
                                                                                                                                                       : (
-                                                                                                                                                        al_equal(name, "rt_err_io")
+                                                                                                                                                        al_equal(name, "rt_err_f32add_len")
                                                                                                                                                           ? true
                                                                                                                                                           : (
-                                                                                                                                                            al_equal(name, "rt_err_f64_int")
+                                                                                                                                                            al_equal(name, "rt_err_i32add_len")
                                                                                                                                                               ? true
-                                                                                                                                                              : (al_equal(name, "rt_err_arena_depth") ? true : xctRtErrRAliasP(name))
+                                                                                                                                                              : (
+                                                                                                                                                                al_equal(name, "rt_err_nul")
+                                                                                                                                                                  ? true
+                                                                                                                                                                  : (
+                                                                                                                                                                    al_equal(name, "rt_err_io")
+                                                                                                                                                                      ? true
+                                                                                                                                                                      : (
+                                                                                                                                                                        al_equal(name, "rt_err_f64_int")
+                                                                                                                                                                          ? true
+                                                                                                                                                                          : (al_equal(name, "rt_err_arena_depth") ? true : xctRtErrRAliasP(name))
+                                                                                                                                                                      )
+                                                                                                                                                                  )
+                                                                                                                                                              )
                                                                                                                                                           )
                                                                                                                                                       )
                                                                                                                                                   )

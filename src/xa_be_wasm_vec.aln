@@ -194,8 +194,18 @@
                    " pages")))
       (t (list init-pages max-pages imp-mem)))))
 
-;; Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
-;; nursery (when uses-heap) plus the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when uses-syms).
+;; Sum exact startup perm-slab bytes needed by `rt_init_syms_wasm` across `xsyms` (`32 + ((len + 24) & -8)` per symbol).
+(def- xa-be-wasm-init-sym-slab-bytes (xsyms acc)
+  (if (null xsyms)
+    acc
+    (let* ((e (car xsyms))
+           (nm (if (pairp e) (cdr e) ""))
+           (n (if (stringp nm) (len nm) 0)))
+      (xa-be-wasm-init-sym-slab-bytes (cdr xsyms) (fx+ acc (fx+ 32 (fxand (fx+ n 24) -8)))))))
+
+;; Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc + rt_init_syms_wasm):
+;; the --gc-size nursery (when uses-heap), the symbol table (4 KiB under --wasm-embedded, 135168 B otherwise, when
+;; uses-syms), and the page-rounded startup permanent symbol slab.
 (def xa-be-wasm-init-heap-pages (mc)
   (let* ((caps (get mc "caps"))
          (use-h (or (null caps) (not (null (get caps "uses-heap")))))
@@ -203,8 +213,13 @@
          (nb (xa-be-wasm-mg mc "nursery"))
          (h-b (if use-h (if (numberp nb) nb 4194304) 0))
          (s-b (if use-s (if (xa-be-wasm-o mc "embedded") 4096 135168) 0))
-         (tot (fx+ h-b s-b)))
-    (if (fx<= tot 0) 0 (/ (fx+ tot 65535) 65536))))
+         (cm (get mc "cmod"))
+         (syms (if (not use-s) nil (if (has mc "live-syms") (get mc "live-syms") (if (null cm) nil (xa-cmod-xcmsymord cm)))))
+         (slab-b (if use-s (xa-be-wasm-init-sym-slab-bytes syms 0) 0))
+         (nur-p (if (fx<= h-b 0) 0 (/ (fx+ h-b 65535) 65536)))
+         (sym-p (if (fx<= s-b 0) 0 (/ (fx+ s-b 65535) 65536)))
+         (slab-p (if (fx<= slab-b 0) 0 (/ (fx+ slab-b 65535) 65536))))
+    (fx+ nur-p (fx+ sym-p slab-p))))
 
 ;; True when an import entry of `imps` (`(module field ...)`) is `env.<field>`.
 (def xa-be-wasm-env-import-p (imps field)
@@ -1013,6 +1028,111 @@
 
 ;; Generate compact `xa_init_program`: loops over packed symbol/BigInt blobs and initializes only live quotes/tops.
 ;; Records `(live-syms live-bigs live-quos has-init)` in `mc3`; returns `(cons record mc3)`.
+;; Count `(0 3 41 (a32 lbl 0))` loads of `"rt_val_t"`, `"rt_val_empty_str"`, and `"xsym_*"` inside reversed body `rev`.
+(def- xa-be-wasm-promo-scan-body (rev m)
+  (if (or (null rev) (null (cdr rev)) (null (cddr rev)) (null (cdr (cddr rev))))
+    m
+    (let ((b0 (car rev)) (b1 (cadr rev)) (b2 (nth 2 rev)) (a3 (nth 3 rev)))
+      (if (and (equal b0 0) (equal b1 3) (equal b2 41)
+               (pairp a3) (eq (car a3) 'a32) (equal (nth 2 a3) 0)
+               (let ((lbl (nth 1 a3)))
+                 (and (stringp lbl)
+                      (or (equal lbl "rt_val_t") (equal lbl "rt_val_empty_str")
+                          (string-eq-at lbl 0 "xsym_")))))
+        (let* ((lbl (nth 1 a3)) (c0 (get m lbl)))
+          (xa-be-wasm-promo-scan-body (cddr (cddr rev)) (put m lbl (if (null c0) 1 (fx+ c0 1)))))
+        (xa-be-wasm-promo-scan-body (cdr rev) m)))))
+
+;; Scan a list of compiled Wasm function records `recs` counting promotable cell loads.
+(def- xa-be-wasm-promo-scan-recs (recs m)
+  (if (null recs)
+    m
+    (let* ((r (car recs)) (nm (nth 0 r)))
+      (if (or (equal nm "__wasm_rt_init") (equal nm "xa_init_program") (equal nm "rt_init_main_tc"))
+        (xa-be-wasm-promo-scan-recs (cdr recs) m)
+        (xa-be-wasm-promo-scan-recs (cdr recs) (xa-be-wasm-promo-scan-body (nth 4 r) m))))))
+
+;; Collect `((-cnt . lbl) . lbl)` entries for `xsym_*` labels occurring `>= 3` times.
+(def- xa-be-wasm-promo-sym-ents (ks cnt-m acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks)) (c (get cnt-m k)))
+      (xa-be-wasm-promo-sym-ents (cdr ks) cnt-m
+        (if (and (string-eq-at k 0 "xsym_") (not (null c)) (fx>= c 3))
+          (cons (cons (cons (fx- 0 c) k) k) acc)
+          acc)))))
+
+;; Deterministic comparator on `((-cnt . lbl) . lbl)`: highest frequency first, then label name ascending.
+(def- xa-be-wasm-promo-lt (a b)
+  (let ((ka (car a)) (kb (car b)))
+    (or (fx< (car ka) (car kb))
+        (and (fx= (car ka) (car kb))
+             (xa-be-wasm-str-lt (cdr ka) (cdr kb) 0 (len (cdr ka)) (len (cdr kb)))))))
+
+;; Insert `e` into a descending-priority list `top` capped at `lim` elements (strictly O(lim) = O(1) for lim=30).
+(def- xa-be-wasm-promo-ins-k (e top lim acc)
+  (cond
+    ((fx<= lim 0) (reverse acc))
+    ((null top) (reverse (cons e acc)))
+    ((xa-be-wasm-promo-lt e (car top))
+     (xa-be-wasm-promo-take-k top (fx- lim 1) (cons e acc)))
+    (t (xa-be-wasm-promo-ins-k e (cdr top) (fx- lim 1) (cons (car top) acc)))))
+
+;; Append at most `lim` elements from `xs` onto reversed accumulator `acc` and reverse.
+(def- xa-be-wasm-promo-take-k (xs lim acc)
+  (if (or (fx<= lim 0) (null xs))
+    (reverse acc)
+    (xa-be-wasm-promo-take-k (cdr xs) (fx- lim 1) (cons (car xs) acc))))
+
+;; Select the top `lim` (30) symbol candidates in one O(S * lim) = O(S) pass without sorting all S symbols.
+(def- xa-be-wasm-promo-top-k (es lim top)
+  (if (null es)
+    top
+    (xa-be-wasm-promo-top-k (cdr es) lim (xa-be-wasm-promo-ins-k (car es) top lim nil))))
+
+;; Assign consecutive Wasm global indices `gidx..` to at most `rem` sorted `xsym_*` entries.
+(def- xa-be-wasm-promo-assign-syms (es rem gidx pm ps-rev)
+  (if (or (null es) (fx<= rem 0))
+    (list gidx pm (reverse ps-rev))
+    (let ((lbl (cdr (car es))))
+      (xa-be-wasm-promo-assign-syms (cdr es) (fx- rem 1) (fx+ gidx 1)
+        (put pm lbl gidx) (cons (cons lbl gidx) ps-rev)))))
+
+;; Build `--wasm-compact` global promotion plan for `rt_val_t`, `rt_val_empty_str`, and top-30 frozen `xsym_*` slots;
+;; stores `"promo-m"`, `"promo-rt"`, `"promo-syms"`, and `"promo-n"` on `mc`.
+(def xa-be-wasm-build-promo-plan (recs mc)
+  (if (not (xa-be-wasm-o mc "compact"))
+    mc
+    (let* ((cnt-m (xa-be-wasm-promo-scan-recs recs (map)))
+           (gbase (fx+ (if (xa-be-wasm-has-tg-p mc) 30 28) (if (xa-be-wasm-has-imp-p mc) 6 0)))
+           (has-t (let ((c (get cnt-m "rt_val_t"))) (and (not (null c)) (fx>= c 2))))
+           (has-e (let ((c (get cnt-m "rt_val_empty_str"))) (and (not (null c)) (fx>= c 2))))
+           (g1 (if has-t (fx+ gbase 1) gbase))
+           (pm1 (if has-t (put (map) "rt_val_t" gbase) (map)))
+           (pr1 (if has-t (list (cons "rt_val_t" gbase)) nil))
+           (g2 (if has-e (fx+ g1 1) g1))
+           (pm2 (if has-e (put pm1 "rt_val_empty_str" g1) pm1))
+           (pr2 (if has-e (cons (cons "rt_val_empty_str" g1) pr1) pr1))
+           (syme (xa-be-wasm-promo-sym-ents (map-keys cnt-m) cnt-m nil))
+           (syms-s (if (null syme) nil (xa-be-wasm-promo-top-k syme 30 nil)))
+           (sr (xa-be-wasm-promo-assign-syms syms-s 30 g2 pm2 nil))
+           (tot (fx- (nth 0 sr) gbase)))
+      (if (fx= tot 0)
+        mc
+        (->> mc
+          (xa-be-wasm-mput "promo-m" (nth 1 sr))
+          (xa-be-wasm-mput "promo-rt" (reverse pr2))
+          (xa-be-wasm-mput "promo-syms" (nth 2 sr))
+          (xa-be-wasm-mput "promo-n" tot))))))
+
+;; Emit `global.set G (i64.load (addr32 lbl))` initialization sequence for each `(lbl . gidx)` pair in `ps`.
+(def xa-be-wasm-emit-promo-inits (ps acc)
+  (if (null ps)
+    acc
+    (let ((p (car ps)))
+      (xa-be-wasm-emit-promo-inits (cdr ps)
+        (xa-obj-wasm-global-set (cdr p) (xa-obj-wasm-mem 41 3 0 (xa-be-wasm-addr32 (car p) 0 acc)))))))
+
 (def xa-be-wasm-gen-init-program-diet (top-fn recs mc0)
   (let* ((ref0 (xa-be-wasm-recs-data-lbls recs (map)))
          (cm0 (get mc0 "cmod"))
@@ -1048,7 +1168,8 @@
                      (xa-be-wasm-addr64 "xa_wasm_sym_slots_start" 0)
                      (xa-obj-wasm-i64-const nsyms)
                      (xa-be-wasm-addr64 "xa_wasm_sym_blob" 0)
-                     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_syms_wasm" mc1)))))
+                     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_syms_wasm" mc1))
+                     (xa-be-wasm-emit-promo-inits (get mc1 "promo-syms")))))
              (a2 (if (fx= nbigs 0)
                    a1
                    (->> a1

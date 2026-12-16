@@ -1365,6 +1365,7 @@
     ("type" "rt_err_type") ("pair" "rt_err_pair") ("int" "rt_err_not_num") ("i64" "rt_err_i64_val")
     ("bounds" "rt_prim_oob") ("div0" "rt_div_zero") ("arity" "rt_err_arity") ("overflow" "rt_err_i64raw_ovf")
     ("cap" "rt_sb_cap_err") ("stack" "rt_sb_stack_err") ("fuel" "rt_sandbox_fuel_err") ("oom" "rt_gc_oom")
+    ("match_arity" "rt_err_match_arity") ("match_fail" "rt_err_match_fail")
     (else "rt_err_type")))
 
 ;; Lower all AIR block terminators (jump, br, switch, ret, tailcall/*, h.catch-ret with arena unwind, trap, unreachable).
@@ -1526,23 +1527,7 @@
       ((equal kind "leaf_bail")
        (xa-be-x64-leaf-bail-lower data-map (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks air-fn) bid)) st))
       ((equal kind "user")
-       (let* ((targs (cdr args))
-              (argc (xa-list-len targs))
-              (st1 (xa-be-x64-stage-argv-loop targs 0 argc fr loc-map vmap data-map st))
-              (st2 (if (and (fx> argc 0) (xa-be-x64-fr-counted-p fr)
-                            (xa-cmod-o2-p (nth 2 st1)) (fx<= (xa-be-x64-fr-n-tot fr) 50)
-                            (let ((fblks (xa-air-fn-blocks air-fn)))
-                              (not (xa-air-ra-blocks-have-handler-p fblks 0 (xa-air-v-nblks fblks)))))
-                     (xa-be-x64-emit-nil-gc-range (xa-list-len (xa-be-x64-fr-saved-roots fr))
-                       (xa-be-x64-fr-stage-start fr) st1)
-                     st1)))
-         (->> st2
-           (xa-be-x64-emit (list 4 7 argc))
-           (xa-be-x64-emit
-             (if (fx= argc 0)
-               (list 4 6 0)
-               (list 14 6 5 (xa-be-x64-stage-argv-off fr argc))))
-           (xa-be-x64-emit-trap-call "rt_b_error" fr))))
+       (xa-be-x64-lower-term-trap-user (cdr args) air-fn loc-map vmap fr data-map st))
       ((and (equal kind "i64") (pairp (cdr args)))
        ;; typed-i64 guard failure: the offending value goes in rdi (portable ABI) and rsi (rt_err_i64_val)
        (->> st

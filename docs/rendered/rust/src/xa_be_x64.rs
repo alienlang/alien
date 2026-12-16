@@ -1064,7 +1064,12 @@ pub fn xa_be_x64_term_stage_need(term: Val) -> Val {
             }
         } else if (op == "trap") {
             if (pairp(args) && (xa_air_v_op_arg1(head(args)).to_string() == "user")) {
-                xa_be_x64_max2(0, al_wrap((xa_list_len(args) - 1)))
+                let na = al_wrap((xa_list_len(args) - 1));
+                if (na == 1) {
+                    0
+                } else {
+                    xa_be_x64_max2(0, na)
+                }
             } else {
                 0
             }

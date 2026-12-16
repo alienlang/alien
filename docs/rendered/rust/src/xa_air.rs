@@ -1203,7 +1203,13 @@ pub fn xa_air_trap_valid_p(name: String) -> bool {
                                     (name == "overflow") ||
                                     (
                                         (name == "cap") ||
-                                        ((name == "stack") || ((name == "fuel") || ((name == "oom") || (name == "user"))))
+                                        (
+                                            (name == "stack") ||
+                                            (
+                                                (name == "fuel") ||
+                                                ((name == "oom") || ((name == "match_arity") || ((name == "match_fail") || (name == "user"))))
+                                            )
+                                        )
                                     )
                                 )
                             )

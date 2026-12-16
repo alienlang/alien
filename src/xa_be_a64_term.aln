@@ -1148,6 +1148,8 @@
     ((equal kind "stack") "rt_sb_stack_err")
     ((equal kind "fuel") "rt_sandbox_fuel_err")
     ((equal kind "oom") "rt_gc_oom")
+    ((equal kind "match_arity") "rt_err_match_arity")
+    ((equal kind "match_fail") "rt_err_match_fail")
     (t "rt_err_type")))
 
 ;; Lower all AIR block terminators (`jump`, `br` via `cbz`/`cbnz`, `switch`, `ret`, `tailcall/*`,
@@ -1311,11 +1313,15 @@
          ((equal kind "user")
           (let* ((targs (cdr args))
                  (argc (xa-list-len targs)))
-            (->> st
-              (xa-be-a64-stage-argv-loop targs 0 argc fr loc-map vmap data-map)
-              (xa-be-a64-emit-imm64 0 argc)
-              (xa-be-a64-emit-argv-ptr 1 argc fr)
-              (xa-be-a64-emit-trap-call "rt_b_error" fr))))
+            (if (fx= argc 1)
+              (->> st
+                (xa-be-a64-load-op-gpr (car targs) 0 loc-map vmap fr t data-map)
+                (xa-be-a64-emit-trap-call "rt_err_val" fr))
+              (->> st
+                (xa-be-a64-stage-argv-loop targs 0 argc fr loc-map vmap data-map)
+                (xa-be-a64-emit-imm64 0 argc)
+                (xa-be-a64-emit-argv-ptr 1 argc fr)
+                (xa-be-a64-emit-trap-call "rt_b_error" fr)))))
          ((and (equal kind "i64") (pairp (cdr args)))
           (->> st
             (xa-be-a64-load-op-gpr (nth 1 args) 0 loc-map vmap fr nil data-map)

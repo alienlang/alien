@@ -2273,4 +2273,21 @@
           (ldr-rb 5 3 1 0) (mov-rr 0 5) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
           (lbl ".Lout") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
         nil)
-      "forbidden store through static code/data label address x0")))
+      "forbidden store through static code/data label address x0")
+    ;; Wave S7 P1: AArch64 rt_err_val must reject frame/stack/TC pointers and forged/raw tagged immediates in x0.
+    (list "a64-neg-s7-err-val-fp" t
+      (xav-a64-dump "xfn_s7_a64_errv" '((lbl "xfn_s7_a64_errv") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                        (mov-rr 0 29) (bl "rt_err_val") (brk 0)))
+      "frame/stack/TC pointer")
+    (list "a64-neg-s7-err-val-forged-imm" t
+      (xav-a64-dump "xfn_s7_a64_errv_imm" '((lbl "xfn_s7_a64_errv_imm") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                            (movz 0 4098 0) (bl "rt_err_val") (brk 0)))
+      "forged")
+    (list "a64-neg-s7-err-val-tail-raw" t
+      (xav-a64-dump "xfn_s7_a64_errv_tail" '((lbl "xfn_s7_a64_errv_tail") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                             (add-i 0 0 2) (mov-rr 31 29) (ldp-post 29 30 31 2) (b "rt_err_val")))
+      "raw/forged")
+    (list "a64-neg-s7-err-val-imm-3" t
+      (xav-a64-dump "xfn_s7_a64_errv_imm3" '((lbl "xfn_s7_a64_errv_imm3") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                             (movz 0 3 0) (bl "rt_err_val") (brk 0)))
+      "forged")))

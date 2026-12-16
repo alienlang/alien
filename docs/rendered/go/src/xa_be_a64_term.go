@@ -1797,6 +1797,10 @@ func xaBeA64TrapLabel(kind any) any {
 		return "rt_sandbox_fuel_err"
 	} else if alEqual(kind, "oom") {
 		return "rt_gc_oom"
+	} else if alEqual(kind, "match_arity") {
+		return "rt_err_match_arity"
+	} else if alEqual(kind, "match_fail") {
+		return "rt_err_match_fail"
 	} else {
 		return "rt_err_type"
 	}
@@ -1972,11 +1976,17 @@ func xaBeA64LowerTermG2(st any, bid any, airFn any, opstr any, args any, dataMap
 		} else if alEqual(kind, "user") {
 			targs := alTail(args)
 			argc := xaListLen(targs)
-			__th_1 := st
-			__th_2 := xaBeA64StageArgvLoop(targs, 0, argc, fr, locMap, vmap, dataMap, __th_1)
-			__th_3 := xaBeA64EmitImm64(0, argc, __th_2)
-			__th_4 := xaBeA64EmitArgvPtr(1, argc, fr, __th_3)
-			return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4)
+			if (argc == 1) {
+				__th_1 := st
+				__th_2 := xaBeA64LoadOpGpr(alHead(targs), 0, locMap, vmap, fr, true, dataMap, __th_1)
+				return xaBeA64EmitTrapCall("rt_err_val", fr, __th_2)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeA64StageArgvLoop(targs, 0, argc, fr, locMap, vmap, dataMap, __th_1)
+				__th_3 := xaBeA64EmitImm64(0, argc, __th_2)
+				__th_4 := xaBeA64EmitArgvPtr(1, argc, fr, __th_3)
+				return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4)
+			}
 		} else if (alEqual(kind, "i64") && pairp(alTail(args))) {
 			__th_1 := st
 			__th_2 := xaBeA64LoadOpGpr(nth(1, args), 0, locMap, vmap, fr, nil, dataMap, __th_1)

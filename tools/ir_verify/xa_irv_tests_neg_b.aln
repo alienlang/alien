@@ -1519,4 +1519,10 @@
     ;; 505. ... (B4) handed to rt_tail_guard in r11
     (xav-amir-neg "air-mir-neg-r30-h3-tcb360-tailguard" "xfn_r30_505" 0 t
       (list 0 "xfn_r30_505") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 0) (list 2 11 1 360) (list 1 4 5)
-      (list 19 5) (list 7 "rt_tail_guard"))))
+      (list 19 5) (list 7 "rt_tail_guard"))
+    ;; 506. Wave S7 P1: forged raw tag-5 pointer passed in rdi to rt_err_val must be rejected
+    (xav-amir-neg "air-mir-neg-s7-err-val-raw" "xfn_s7_506" 0 t
+      (list 0 "xfn_s7_506") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194309) (list 9 "rt_err_val"))
+    ;; 507. Wave S7 P1: raw thread-context pointer passed in rdi to rt_err_val must be rejected
+    (xav-amir-neg "air-mir-neg-s7-err-val-tc" "xfn_s7_507" 0 t
+      (list 0 "xfn_s7_507") (list 18 5) (list 1 5 4) (list 20 0) (list 70 7 0) (list 9 "rt_err_val"))))

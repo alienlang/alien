@@ -1675,10 +1675,11 @@ func xaBeA64CompileJitFromCmod(_ cmod0: Any?, _ symalist: Any?, _ jitvbase: Any?
     let ipr = xaBeA64InitProgramIrAs("xa_init_program", nil, cmod0c, topFn, fnLblMap)
     let modf = ipr.0
     let initIr = ipr.1
-    let codeForms = reverse(xaAirRtPalConcatRev(topIrs, xaRevPrepend(initIr, xaAirRtPalConcatRev(uIrs, nil))))
-    let udata = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
+    let codeForms0 = reverse(xaAirRtPalConcatRev(topIrs, xaRevPrepend(initIr, xaAirRtPalConcatRev(uIrs, nil))))
+    let udata0 = xaBeA64X86dataToA64Loop(xaBuildUserData(modf), nil)
     let extTbl = xaO2FwdAlistToMap(symalist, [:])
-    return xaBeA64EmitJit(codeForms, udata, extTbl, jitvbase)
+    let bp = xaBeA64JitBootTrapPatch(codeForms0, udata0, extTbl)
+    return xaBeA64EmitJit(bp.0, bp.1, extTbl, jitvbase)
 }
 
 /// Compile raw Alien AST forms (with macro/std expansion and type inference) into an in-process AArch64 JIT image.

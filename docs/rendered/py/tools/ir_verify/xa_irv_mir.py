@@ -2238,14 +2238,20 @@ def xav_amir_ipra_noreturn_p(tgt: str) -> bool:
                                                                         (
                                                                             al_equal(tgt, "rt_err_type_val") or
                                                                             (
-                                                                                al_equal(tgt, "rt_err_i64raw_ovf") or
+                                                                                al_equal(tgt, "rt_err_match_arity") or
                                                                                 (
-                                                                                    al_equal(tgt, "rt_err_not_map") or
+                                                                                    al_equal(tgt, "rt_err_match_fail") or
                                                                                     (
-                                                                                        al_equal(tgt, "rt_err_not_slice") or
+                                                                                        al_equal(tgt, "rt_err_i64raw_ovf") or
                                                                                         (
-                                                                                            al_equal(tgt, "rt_err_i32_rng") or
-                                                                                            (al_equal(tgt, "rt_err_u8_rng") or al_equal(tgt, "rt_err_depth"))
+                                                                                            al_equal(tgt, "rt_err_not_map") or
+                                                                                            (
+                                                                                                al_equal(tgt, "rt_err_not_slice") or
+                                                                                                (
+                                                                                                    al_equal(tgt, "rt_err_i32_rng") or
+                                                                                                    (al_equal(tgt, "rt_err_u8_rng") or al_equal(tgt, "rt_err_depth"))
+                                                                                                )
+                                                                                            )
                                                                                         )
                                                                                     )
                                                                                 )

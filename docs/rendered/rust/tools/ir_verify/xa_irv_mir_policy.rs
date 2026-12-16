@@ -2919,6 +2919,7 @@ pub fn xav_amir_vec_scratch_err(st: XaiAmirSt, sz: i64, tgt: String, fn_name: St
 // local
 fn xav_amir_rt_val_arg_n(tgt: String) -> i64 {
     if ((tgt == "rt_err_i64_val") ||
+        (tgt == "rt_err_val") ||
         (tgt == "rt_w1d_val_to_low_u64") ||
         (tgt == "rt_neg") ||
         (tgt == "rt_f64_unbox") ||
@@ -3252,7 +3253,7 @@ pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Val, fn
         }
     } else if (xav_amir_vec_scratch_size(tgt) > 0) {
         xav_amir_vec_scratch_err(st, xav_amir_vec_scratch_size(tgt), tgt, fn_name, idx)
-    } else if (tgt == "rt_err_i64_val") {
+    } else if ((tgt == "rt_err_i64_val") || (tgt == "rt_err_val")) {
         let pe = if al_truthy(&(clean)) {
             ""
         } else {

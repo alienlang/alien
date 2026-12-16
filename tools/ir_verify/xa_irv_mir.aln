@@ -1237,6 +1237,7 @@
       (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_str_val")
       (equal tgt "rt_err_not_vec") (equal tgt "rt_err_arity") (equal tgt "rt_err_notfn")
       (equal tgt "rt_err_type") (equal tgt "rt_err_type_val")
+      (equal tgt "rt_err_match_arity") (equal tgt "rt_err_match_fail")
       (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_err_not_map") (equal tgt "rt_err_not_slice")
       (equal tgt "rt_err_i32_rng") (equal tgt "rt_err_u8_rng") (equal tgt "rt_err_depth")))
 

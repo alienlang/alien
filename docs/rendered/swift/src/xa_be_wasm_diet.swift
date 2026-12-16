@@ -640,6 +640,7 @@ private func xaBeWasmDietSymCore(_ embP: Any?) -> Any? {
 
 /// Compact single-threaded Wasm32 symbol string/range entrypoints and startup blob initializers.
 private func xaBeWasmDietSymRoutines(_ hasCstrNum: Any?, _ embP: Any?) -> Any? {
+    let bmask = (embP != nil ? 511 : 16383)
     let tail = [
         [
             "routine",
@@ -782,19 +783,119 @@ private func xaBeWasmDietSymRoutines(_ hasCstrNum: Any?, _ embP: Any?) -> Any? {
             nil,
             [
                 "let",
-                [["i", "i64", 0], ["p", "i64", "blob"]],
+                [["i", "i64", 0], ["p", "i64", "blob"], ["tot", "i64", 0]],
                 [
                     "while",
                     ["<", "i", "cnt"],
                     [
-                        "let*",
-                        [
-                            ["n", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "p"], 0]]],
-                            ["sv", "val", ["call", "rt_intern_buf_ptr", ["+", "p", 4], "n"]]
-                        ],
-                        ["store", "val", ["i64->ptr", ["+", "slots", ["shl", "i", 3]]], 0, "sv"],
+                        "let",
+                        [["n", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "p"], 0]]]],
+                        ["set!", "tot", ["+", "tot", ["+", 32, ["and", ["+", "n", 24], -8]]]],
                         ["set!", "p", ["+", ["+", "p", 4], "n"]],
                         ["set!", "i", ["+", "i", 1]]
+                    ]
+                ],
+                ["if", ["<=", "tot", 0], ["ret"]],
+                [
+                    "let",
+                    [["cur", "i64", ["sys", "mmap", 0, "tot", 3, 34, -1, 0]]],
+                    ["if", ["or", ["<=", "cur", 0], ["u>", "cur", -4096]], ["call-void", "rt_pal_exit", 1]],
+                    ["set!", "i", 0],
+                    ["set!", "p", "blob"],
+                    [
+                        "while",
+                        ["<", "i", "cnt"],
+                        [
+                            "let*",
+                            [
+                                ["n", "i64", ["zext", "i64", ["load", "i32", ["i64->ptr", "p"], 0]]],
+                                ["src", "i64", ["+", "p", 4]]
+                            ],
+                            [
+                                "if",
+                                [
+                                    "and",
+                                    ["==", "n", 1],
+                                    ["==", ["or", ["zext", "i64", ["load", "i8", ["i64->ptr", "src"], 0]], 32], 116]
+                                ],
+                                [
+                                    "store",
+                                    "val",
+                                    ["i64->ptr", ["+", "slots", ["shl", "i", 3]]],
+                                    0,
+                                    ["load", "val", ["i64->ptr", ["sym-addr", "rt_val_t"]], 0]
+                                ],
+                                [
+                                    "let",
+                                    [
+                                        ["h", "i64", ["call", "rt_wasm_sym_hash", "src", "n"]],
+                                        ["nm", "val", ["load", "val", ["i64->ptr", ["sym-addr", "rt_val_empty_str"]], 0]]
+                                    ],
+                                    [
+                                        "if",
+                                        [">", "n", 0],
+                                        [
+                                            "let",
+                                            [
+                                                ["st_sz", "i64", ["and", ["+", "n", 24], -8]],
+                                                ["sp", "ptr", ["i64->ptr", "cur"]],
+                                                ["k", "i64", 0]
+                                            ],
+                                            ["store", "i64", "sp", 0, ["or", ["shl", "st_sz", 8], 16]],
+                                            ["store", "i64", "sp", 8, "n"],
+                                            [
+                                                "while",
+                                                ["<", "k", "n"],
+                                                [
+                                                    "let*",
+                                                    [
+                                                        ["c0", "i64", ["zext", "i64", ["load", "i8", ["i64->ptr", "src"], "k"]]],
+                                                        ["c", "i64", ["if", ["and", [">=", "c0", 65], ["<=", "c0", 90]], ["+", "c0", 32], "c0"]]
+                                                    ],
+                                                    ["store", "i8", "sp", ["+", 16, "k"], ["trunc", "i8", "c"]],
+                                                    ["set!", "k", ["+", "k", 1]]
+                                                ]
+                                            ],
+                                            ["store", "i8", "sp", ["+", 16, "n"], ["trunc", "i8", 0]],
+                                            ["set!", "nm", ["i64->val", ["or", "cur", 2]]],
+                                            ["set!", "cur", ["+", "cur", "st_sz"]]
+                                        ]
+                                    ],
+                                    [
+                                        "let*",
+                                        [
+                                            ["sym_p", "i64", "cur"],
+                                            ["yp", "ptr", ["i64->ptr", "sym_p"]],
+                                            [
+                                                "slot_a",
+                                                "i64",
+                                                [
+                                                    "+",
+                                                    ["load", "i64", ["i64->ptr", ["sym-addr", "rt_sym_buckets"]], 0],
+                                                    ["shl", ["and", "h", bmask], 3]
+                                                ]
+                                            ],
+                                            ["head", "i64", ["load", "i64", ["i64->ptr", "slot_a"], 0]]
+                                        ],
+                                        ["set!", "cur", ["+", "cur", 32]],
+                                        ["store", "i64", "yp", 0, 8216],
+                                        ["store", "val", "yp", 8, "nm"],
+                                        ["store", "i64", "yp", 16, "h"],
+                                        ["store", "i64", "yp", 24, "head"],
+                                        ["store", "i64", ["i64->ptr", "slot_a"], 0, "sym_p"],
+                                        [
+                                            "store",
+                                            "val",
+                                            ["i64->ptr", ["+", "slots", ["shl", "i", 3]]],
+                                            0,
+                                            ["i64->val", ["or", "sym_p", 3]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            ["set!", "p", ["+", "src", "n"]],
+                            ["set!", "i", ["+", "i", 1]]
+                        ]
                     ]
                 ]
             ]
@@ -840,6 +941,7 @@ private func xaBeWasmDietSymRoutines(_ hasCstrNum: Any?, _ embP: Any?) -> Any? {
 /// skips unused nursery mmap when `uses-heap` is nil, and skips high-TC (>4 KiB) FFI slots in compact-TC / MCU mode.
 private func xaBeWasmDietInitTcRoutine(_ usesSyms: Any?, _ usesHeap: Any?, _ cmemP: Any?, _ embP: Any?) -> Any? {
     let sbSz = (embP != nil ? 4096 : 135168)
+    let bmask = (embP != nil ? 511 : 16383)
     return xaAppendFast(
         [
             "routine",
@@ -902,12 +1004,26 @@ private func xaBeWasmDietInitTcRoutine(_ usesSyms: Any?, _ usesHeap: Any?, _ cme
                             "let",
                             [["tab", "i64", ["call", "rt_pal_mmap_anon_raw", sbSz]]],
                             ["if", ["or", ["<=", "tab", 0], ["u>", "tab", -4096]], ["call-void", "rt_pal_exit", 1]],
-                            ["store", "i64", ["i64->ptr", ["sym-addr", "rt_sym_buckets"]], 0, "tab"]
-                        ],
-                        [
-                            "let",
-                            [["tv", "val", ["call", "rt_intern_buf_ptr", ["+", ["sym-addr", "rt_wasm_static_str_t"], 16], 1]]],
-                            ["store", "val", ["i64->ptr", ["sym-addr", "rt_val_t"]], 0, "tv"]
+                            ["store", "i64", ["i64->ptr", ["sym-addr", "rt_sym_buckets"]], 0, "tab"],
+                            [
+                                "let*",
+                                [
+                                    ["h", "i64", ["call", "rt_wasm_sym_hash", ["+", ["sym-addr", "rt_wasm_static_str_t"], 16], 1]],
+                                    ["st", "ptr", ["i64->ptr", ["sym-addr", "rt_wasm_static_sym_t"]]]
+                                ],
+                                ["store", "i64", "st", 0, 8216],
+                                ["store", "val", "st", 8, ["i64->val", ["+", ["sym-addr", "rt_wasm_static_str_t"], 2]]],
+                                ["store", "i64", "st", 16, "h"],
+                                ["store", "i64", "st", 24, 0],
+                                [
+                                    "store",
+                                    "i64",
+                                    ["i64->ptr", ["+", "tab", ["shl", ["and", "h", bmask], 3]]],
+                                    0,
+                                    ["ptr->i64", "st"]
+                                ],
+                                ["store", "i64", ["i64->ptr", ["sym-addr", "rt_val_t"]], 0, ["+", ["ptr->i64", "st"], 3]]
+                            ]
                         ]
                     ]
                 } else {
@@ -1205,6 +1321,30 @@ private func xaBeWasmDietErrorRoutines() -> Any? {
             ["call-void", "rt_restore_heap_regs"],
             ["call-void", "rt_write_cstr", 2, ["data", "rt_d_err_pfx"]],
             ["call-void", "rt_write_cstr", 2, "msg"],
+            ["call-void", "rt_write_cstr", 2, ["data", "rt_d_nl"]],
+            ["sys-void", "exit_group", 1],
+            ["ret"]
+        ],
+        [
+            "routine",
+            "rt_err_val",
+            [["a", "val"]],
+            "->",
+            nil,
+            ["attrs", "noguard", "noreturn"],
+            ["call-void", "rt_restore_heap_regs"],
+            ["call-void", "rt_write_cstr", 2, ["data", "rt_d_err_pfx"]],
+            [
+                "let",
+                [
+                    [
+                        "s",
+                        "val",
+                        ["if", ["==", ["and", ["val->i64", "a"], 7], 2], "a", ["call", "rt_b_format_sexp", "a"]]
+                    ]
+                ],
+                ["call-void", "rt_write_cstr", 2, "s"]
+            ],
             ["call-void", "rt_write_cstr", 2, ["data", "rt_d_nl"]],
             ["sys-void", "exit_group", 1],
             ["ret"]
@@ -6494,7 +6634,11 @@ private func xaBeWasmRootBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ dm: Any?, 
                 let k = String(xaAirVOpArg1(targs.0))
                 return (({
                     if k == "user" {
-                        return "rt_b_error"
+                        if xaListLen(targs) == 2 {
+                            return "rt_err_val"
+                        } else {
+                            return "rt_b_error"
+                        }
                     } else if k == "user_str" {
                         return "rt_wasm_error_str"
                     } else {

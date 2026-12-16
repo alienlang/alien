@@ -1073,7 +1073,13 @@ def xa_air_trap_valid_p(name: str) -> bool:
                                         al_equal(name, "cap") or
                                         (
                                             al_equal(name, "stack") or
-                                            (al_equal(name, "fuel") or (al_equal(name, "oom") or al_equal(name, "user")))
+                                            (
+                                                al_equal(name, "fuel") or
+                                                (
+                                                    al_equal(name, "oom") or
+                                                    (al_equal(name, "match_arity") or (al_equal(name, "match_fail") or al_equal(name, "user")))
+                                                )
+                                            )
                                         )
                                     )
                                 )

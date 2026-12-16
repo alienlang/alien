@@ -2146,8 +2146,9 @@ private fun xaAirLDualCountF64(ptys: Any?, acc: Any?): Any? {
 fun xaAirDualB3Sinks(): Any? {
     return listOf(
         "rt_err_expects", "rt_err_len_type", "rt_err_i64_val", "rt_err_type",
-        "rt_err_not_num", "rt_err_not_str", "rt_err_not_vec", "rt_err_pair",
-        "rt_err_arity", "rt_err_notfn", "rt_err_i64raw_ovf"
+        "rt_err_match_arity", "rt_err_match_fail", "rt_err_val", "rt_err_not_num",
+        "rt_err_not_str", "rt_err_not_vec", "rt_err_pair", "rt_err_arity",
+        "rt_err_notfn", "rt_err_i64raw_ovf"
     )
 }
 

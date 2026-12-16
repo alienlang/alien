@@ -6008,6 +6008,59 @@ fn xav_a64_neg_sa_oc_bcs_ft_cases(c_str: Vec<Val>) -> Vec<Val> {
                 vec![sym("ret")]
             ], None),
             "forbidden store through static code/data label address x0"
+        ],
+        vec![
+            "a64-neg-s7-err-val-fp",
+            true,
+            xav_a64_dump("xfn_s7_a64_errv", vec![
+                vec![sym("lbl"), "xfn_s7_a64_errv"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("mov-rr"), 0, 29],
+                vec![sym("bl"), "rt_err_val"],
+                vec![sym("brk"), 0]
+            ]),
+            "frame/stack/TC pointer"
+        ],
+        vec![
+            "a64-neg-s7-err-val-forged-imm",
+            true,
+            xav_a64_dump("xfn_s7_a64_errv_imm", vec![
+                vec![sym("lbl"), "xfn_s7_a64_errv_imm"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("movz"), 0, 4098, 0],
+                vec![sym("bl"), "rt_err_val"],
+                vec![sym("brk"), 0]
+            ]),
+            "forged"
+        ],
+        vec![
+            "a64-neg-s7-err-val-tail-raw",
+            true,
+            xav_a64_dump("xfn_s7_a64_errv_tail", vec![
+                vec![sym("lbl"), "xfn_s7_a64_errv_tail"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("add-i"), 0, 0, 2],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("b"), "rt_err_val"]
+            ]),
+            "raw/forged"
+        ],
+        vec![
+            "a64-neg-s7-err-val-imm-3",
+            true,
+            xav_a64_dump("xfn_s7_a64_errv_imm3", vec![
+                vec![sym("lbl"), "xfn_s7_a64_errv_imm3"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("movz"), 0, 3, 0],
+                vec![sym("bl"), "rt_err_val"],
+                vec![sym("brk"), 0]
+            ]),
+            "forged"
         ]
     ]
 }

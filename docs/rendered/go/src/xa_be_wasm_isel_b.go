@@ -238,6 +238,8 @@ func xaBeWasmNfFatalRtP(nm any) any {
 	return (alEqual(nm, "rt_err_i64_val") ||
 		alEqual(nm, "rt_err_not_num") ||
 		alEqual(nm, "rt_err_type") ||
+		alEqual(nm, "rt_err_match_arity") ||
+		alEqual(nm, "rt_err_match_fail") ||
 		alEqual(nm, "rt_err_pair") ||
 		alEqual(nm, "rt_wasm_error_str") ||
 		alEqual(nm, "rt_b_error_str"))
@@ -1131,15 +1133,20 @@ func xaBeWasmLowerTerm(tm any, bi any, fx any, mc any, acc any) any {
 		kind := alStr(xaAirVOpArg1(alHead(args)))
 		if alEqual(kind, "user") {
 			targs := alTail(args)
-			r := xaBeWasmStage(targs, 0, fx, mc, acc)
-			return alCons(func() any {
-				__th_1 := alHead(r)
-				__th_2 := xaObjWasmI64Const(xaListLen(targs), __th_1)
-				__th_3 := xaBeWasmArgv32(fx, __th_2)
-				__th_4 := xaObjWasmOp(173, __th_3)
-				__th_5 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_b_error", alTail(r))), __th_4)
-				return xaObjWasmUnreachable(__th_5)
-			}(), alTail(r))
+			if (xaListLen(targs) == 1) {
+				r := xaBeWasmOps(targs, []any{126}, fx, mc, acc)
+				return alCons(xaObjWasmUnreachable(xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_err_val", alTail(r))), alHead(r))), alTail(r))
+			} else {
+				r := xaBeWasmStage(targs, 0, fx, mc, acc)
+				return alCons(func() any {
+					__th_1 := alHead(r)
+					__th_2 := xaObjWasmI64Const(xaListLen(targs), __th_1)
+					__th_3 := xaBeWasmArgv32(fx, __th_2)
+					__th_4 := xaObjWasmOp(173, __th_3)
+					__th_5 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_b_error", alTail(r))), __th_4)
+					return xaObjWasmUnreachable(__th_5)
+				}(), alTail(r))
+			}
 		} else {
 			fnm := xaBeWasmTrapFn(kind)
 			info := xaBeWasmFnInfo(fnm, mc)
@@ -1605,7 +1612,12 @@ func xaBeWasmTermStage(tm any, mc any) any {
 				return 0
 			}
 		} else if (alEqual(op, "trap") && alEqual(alStr(xaAirVOpArg1(alHead(args))), "user")) {
-			return alWrap((xaListLen(args) - 1))
+			na := alWrap((xaListLen(args) - 1))
+			if (na == 1) {
+				return 0
+			} else {
+				return na
+			}
 		} else {
 			return 0
 		}

@@ -1316,6 +1316,8 @@ xa_air_trap_valid_p(Name) ->
         (Name =:= "stack") orelse
         (Name =:= "fuel") orelse
         (Name =:= "oom") orelse
+        (Name =:= "match_arity") orelse
+        (Name =:= "match_fail") orelse
         (Name =:= "user")).
 
 %% Recognizes explicit hardware I/O orderings, which are valid only on l.fence.

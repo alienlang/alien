@@ -906,6 +906,7 @@
            (equal name "rt_err_arity") (equal name "rt_err_arity_clo")
            (equal name "rt_err_notfn") (equal name "rt_err_user")
            (equal name "rt_err_type") (equal name "rt_err_type_val")
+           (equal name "rt_err_match_arity") (equal name "rt_err_match_fail") (equal name "rt_err_val")
            (equal name "rt_err_i64raw_ovf") (equal name "rt_err_i64_val") (equal name "rt_err_catch_depth")
            (equal name "rt_err_expects") (equal name "rt_err_len_type")
            (equal name "rt_err_not_map") (equal name "rt_err_not_slice") (equal name "rt_err_depth")

@@ -2212,6 +2212,9 @@
       (let*
         (($x2 obj (- prev (and prev 7)) hdr ($x12 obj (load i64 (i64->ptr obj) 0) 0) os (tc-load old-start) oe (tc-load old-end))
           (in_old b1 (and (!= os 0) (u< (- obj os) (- oe os)))))
+        ;; Any tenured/LOS root replacement marks explicit-trim dirty (`TC[73832]=1`) so explicit `alien_lib_thread_trim()`
+        ;; reclaims graphs reachable only through a replaced small old-gen wrapper regardless of `v`'s generation.
+        (if (or (!= (and hdr 4) 0) in_old) (store i64 (i64->ptr (+ tc 73832)) 0 1))
         ($x11
           (or (!= (and hdr 4) 0) (and in_old (u>= (shr hdr 8) 65536)))
           (store i64 (i64->ptr (+ tc 73800)) 0 0)
@@ -2236,10 +2239,10 @@
         (wasm32 (ret))
         (portable
           (let*
-            (($x2 tc (tc-load base) hp (hp-get) ns (tc-load nursery-start) ne (tc-load nursery-end) os (tc-load old-start) oe (tc-load old-end) ob (tc-load old-bump) as (and (tc-load old-alt-start) -2) ae (tc-load old-alt-end) u_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- hp ns) 0) u_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0) u_los (call "rt_lib_tc_los_bytes" tc) u_ten (if (u> u_old (- 9223372036854775807 u_los)) 9223372036854775807 (+ u_old u_los)) f_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- ne hp) 0) f_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- oe ob) 0) f_alt (if (and (!= as 0) (u> ae as)) (- ae as) 0) nsz_cur (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0) base_thr (if (u<= nsz_cur 4194304) 4194304 (if (u> nsz_cur 8388608) 8388608 nsz_cur)) idle0 (load i64 (i64->ptr (+ tc 73800)) 0) idle_live (if (u< u_ten idle0) u_ten idle0) thr0 (if (u> idle_live 4611686018427387903) 4611686018427387903 (shl idle_live 1)) thr (if (u> thr0 base_thr) thr0 base_thr) delta_ten (if (u> u_ten idle_live) (- u_ten idle_live) 0))
+            (($x2 tc (tc-load base) hp (hp-get) ns (tc-load nursery-start) ne (tc-load nursery-end) os (tc-load old-start) oe (tc-load old-end) ob (tc-load old-bump) as (and (tc-load old-alt-start) -2) ae (tc-load old-alt-end) u_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- hp ns) 0) u_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0) u_los (load i64 (i64->ptr (+ tc 69992)) 0) u_ten (if (u> u_old (- 9223372036854775807 u_los)) 9223372036854775807 (+ u_old u_los)) f_nur (if (and (!= ns 0) (u>= hp ns) (u<= hp ne)) (- ne hp) 0) f_old (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- oe ob) 0) f_alt (if (and (!= as 0) (u> ae as)) (- ae as) 0) nsz_cur (if (and (!= ns 0) (u> ne ns)) (- ne ns) 0) base_thr (if (u<= nsz_cur 4194304) 4194304 (if (u> nsz_cur 8388608) 8388608 nsz_cur)) idle0 (load i64 (i64->ptr (+ tc 73800)) 0) idle_live (if (u< u_ten idle0) u_ten idle0) thr0 (if (u> idle_live 4611686018427387903) 4611686018427387903 (shl idle_live 1)) thr (if (u> thr0 base_thr) thr0 base_thr) delta_ten (if (u> u_ten idle_live) (- u_ten idle_live) 0))
               (ad0 b1 (== (tc-load arena-depth) 0))
               (need_gc b1 (and ad0 (or (u> u_nur thr) (u> delta_ten thr))))
-              ($x2 pool_b 0 nf 8388608 nf_loc 8388608))
+              ($x2 pool_b 0 nf 4194304 nf_loc 4194304))
             (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc 73800)) 0 u_ten))
             (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
             (impl (apple (progn ($x10 nf 2097152 nf_loc 4194304))))
@@ -2254,10 +2257,11 @@
             ($x11 need_gc (tc-store is-major 1)
               (call-void "rt_gc_run")
               ($x8
-                (l1 (tc-load gc-bytes-live) l2 (call "rt_lib_tc_los_bytes" tc))
+                (l1 (tc-load gc-bytes-live) l2 (load i64 (i64->ptr (+ tc 69992)) 0))
                 (store i64 (i64->ptr (+ tc 73800))
                   0
-                  (if (u> l1 (- 9223372036854775807 l2)) 9223372036854775807 (+ l1 l2)))))
+                  (if (u> l1 (- 9223372036854775807 l2)) 9223372036854775807 (+ l1 l2)))
+                (store i64 (i64->ptr (+ tc 73832)) 0 0)))
             ($x8
               (_n
                 (call "rt_lib_trim_tc_unused" tc (hp-get) 2097152 nf)
@@ -2301,7 +2305,7 @@
               u_old
               (- (tc-load old-bump) (tc-load old-start))
               nf_loc
-              8388608)
+              4194304)
             (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr (sym-addr "rt_slab_pool")) 16))))
             (impl (apple (set! nf_loc 4194304)))
             (if

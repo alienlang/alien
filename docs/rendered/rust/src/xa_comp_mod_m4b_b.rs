@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 197 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 198 fns, 0 structs | 27 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -176,11 +176,27 @@ pub fn xa_air_m4b_select_rt_raw_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, 
     }
 }
 
+/// True when every `rt_err_*` symbol in `xs` is present in template map `recs` or alias map `als`.
+// local
+fn xa_air_m4b_tmpl_has_errs_p(xs: Val, recs: Val, als: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else if (stringp(head(xs)) &&
+        al_truthy(&(string_eq_at(head(xs), 0, "rt_err_"))) &&
+        (!(al_truthy(&(xa_sb_has_p(head(xs), recs))))) &&
+        (!(al_truthy(&(xa_sb_has_p(head(xs), als)))))) {
+        None
+    } else {
+        xa_air_m4b_tmpl_has_errs_p(tail(xs), recs, als)
+    }
+}
+
 /// Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
 // local
 fn xa_air_m4b_select_rt_tmpl_alts(index: Val, u_refs: Val, roots: Val, bclo_tbl: Val, prep: Val, compact_p: Val, alts: Val, par_p: Val) -> Val {
     let li = xa_air_m4b_tmpl_standalone_link_info_alts(index, alts);
-    if li.is_none() {
+    if (li.is_none() ||
+        (!(al_truthy(&(xa_air_m4b_tmpl_has_errs_p(u_refs, nth(2, li), head(tail(li)))))))) {
         None
     } else {
         let rnames = head(li);

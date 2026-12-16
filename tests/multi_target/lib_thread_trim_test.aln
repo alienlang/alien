@@ -732,6 +732,154 @@
            "dual --lib .o link with distinct --lib-prefix + -Wall -Wextra -Werror" (cat (at lcc 2) (at lr 2)) f2)))
       (t f2))))
 
+;; Wave S7 Pillar 6 live C harness proving below-4MiB explicit GC-before-trim reclamation, 500x O(1) idle zero-GC
+;; bypass, and 0 minor-GC MADV_DONTNEED thrash in a steady-state 4 MiB nursery loop (for both %gs and --lib-tc=r15).
+(def- s7-trim-gc-host-src () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <pthread.h>\n#include <time.h>\n"
+    "extern int32_t alien_lib_init(void);\nextern int64_t alien_lib_thread_trim(void);\n"
+    "extern int32_t alien_lib_thread_detach(void);\nextern int32_t alien_lib_shutdown(void);\n"
+    "extern int64_t c_nur_burst(int64_t k, int64_t acc);\nextern int64_t rt_lib_tc_key;\n"
+    "extern int64_t c_pin_glob(int64_t n);\nextern int64_t c_read_pin(int64_t h);\nextern int64_t c_unpin_glob(int64_t h);\n"
+    "extern int64_t c_pin_wrap_los(int64_t n);\nextern int64_t c_pin_set_cons(int64_t h);\nextern int64_t c_pin_los_list(int64_t k, int64_t n);\n"
+    "static long now_us(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec*1000000L + ts.tv_nsec/1000L; }\n"
+    "int64_t host_reent_cb(int64_t m) { return m; }\n"
+    "static void *s7_worker(void *arg) {\n"
+    "  (void)arg;\n"
+    "  if (c_nur_burst(185, 0) != 555) return (void *)1;\n"
+    "  uint8_t *tc = (uint8_t *)pthread_getspecific((pthread_key_t)rt_lib_tc_key);\n"
+    "  if (!tc) return (void *)2;\n"
+    "  uint64_t ns0 = *(uint64_t *)(tc + 16), ne0 = *(uint64_t *)(tc + 24), hp0 = *(uint64_t *)(tc + 70016);\n"
+    "  uint64_t unur0 = (hp0 >= ns0 && hp0 <= ne0) ? (hp0 - ns0) : 0;\n"
+    "  int64_t mj0 = *(int64_t *)(tc + 152);\n"
+    "  if (unur0 < 2500000ULL || (ne0 - ns0) > 4194304ULL) {\n"
+    "    fprintf(stderr, \"s7 prep unur0=%llu nsz=%llu\\n\", (unsigned long long)unur0, (unsigned long long)(ne0 - ns0));\n"
+    "    return (void *)3;\n"
+    "  }\n"
+    "  int64_t adv = alien_lib_thread_trim();\n"
+    "  uint64_t hp1 = *(uint64_t *)(tc + 70016), unur1 = (hp1 >= ns0 && hp1 <= ne0) ? (hp1 - ns0) : 99999999ULL;\n"
+    "  int64_t mj1 = *(int64_t *)(tc + 152);\n"
+    "  if (mj1 != mj0 + 1 || unur1 > 65536ULL || adv < 2097152LL) {\n"
+    "    fprintf(stderr, \"s7 trim gc fail mj=%ld->%ld unur=%llu->%llu adv=%ld\\n\", (long)mj0, (long)mj1, (unsigned long long)unur0, (unsigned long long)unur1, (long)adv);\n"
+    "    return (void *)4;\n"
+    "  }\n"
+    "  long t0 = now_us();\n"
+    "  for (int i = 0; i < 500; i++) { if (alien_lib_thread_trim() < 0) return (void *)5; }\n"
+    "  long dt_idle = now_us() - t0;\n"
+    "  int64_t mj2 = *(int64_t *)(tc + 152);\n"
+    "  if (mj2 != mj1 || dt_idle > 200000) {\n"
+    "    fprintf(stderr, \"s7 idle bypass fail mj=%ld->%ld dt=%ldus\\n\", (long)mj1, (long)mj2, dt_idle);\n"
+    "    return (void *)6;\n"
+    "  }\n"
+    "  int64_t mn_b = *(int64_t *)(tc + 144);\n"
+    "  for (int i = 0; i < 32; i++) { if (c_nur_burst(150, 0) != 450) return (void *)7; }\n"
+    "  int64_t mn_a = *(int64_t *)(tc + 144), mj_a = *(int64_t *)(tc + 152);\n"
+    "  uint64_t ep_a = *(uint64_t *)(tc + 70136);\n"
+    "  if (mn_a < mn_b + 10 || mj_a != mj2 || (ep_a & (1ULL << 62)) != 0) {\n"
+    "    fprintf(stderr, \"s7 steady 4m thrash mn=%ld->%ld mj=%ld->%ld ep=%llx\\n\", (long)mn_b, (long)mn_a, (long)mj2, (long)mj_a, (unsigned long long)ep_a);\n"
+    "    return (void *)8;\n"
+    "  }\n"
+    "  /* 4. Live >256 KiB old-gen + live 6 MiB LOS pinned in FFI handles: 1st trim settles TC[73800], then 500x idle trims do 0 GCs; unpinning reclaims. */\n"
+    "  int64_t h_los = c_pin_glob(6291456);\n"
+    "  int64_t hs[24];\n"
+    "  for (int i = 0; i < 24; i++) { hs[i] = c_pin_glob(16384); if (hs[i] <= 0) return (void *)12; }\n"
+    "  if (h_los <= 0) return (void *)13;\n"
+    "  if (alien_lib_thread_trim() < 0) return (void *)14;\n"
+    "  int64_t mj_pin1 = *(int64_t *)(tc + 152);\n"
+    "  uint64_t idle_pin = *(uint64_t *)(tc + 73800);\n"
+    "  if (idle_pin < 6291456ULL) { fprintf(stderr, \"s7 pin idle_live=%llu\\n\", (unsigned long long)idle_pin); return (void *)15; }\n"
+    "  long tp0 = now_us();\n"
+    "  for (int i = 0; i < 500; i++) { if (alien_lib_thread_trim() < 0) return (void *)16; }\n"
+    "  long dt_pin = now_us() - tp0;\n"
+    "  int64_t mj_pin2 = *(int64_t *)(tc + 152);\n"
+    "  if (mj_pin2 != mj_pin1 || dt_pin > 200000 || c_read_pin(h_los) != 77 || c_read_pin(hs[0]) != 77) {\n"
+    "    fprintf(stderr, \"s7 live-pin idle thrash mj=%ld->%ld dt=%ldus\\n\", (long)mj_pin1, (long)mj_pin2, dt_pin);\n"
+    "    return (void *)17;\n"
+    "  }\n"
+    "  if (c_unpin_glob(h_los) != 0) return (void *)18;\n"
+    "  for (int i = 0; i < 24; i++) { if (c_unpin_glob(hs[i]) != 0) return (void *)19; }\n"
+    "  if (alien_lib_thread_trim() < 0) return (void *)20;\n"
+    "  int64_t mj_pin3 = *(int64_t *)(tc + 152);\n"
+    "  uint64_t idle_after = *(uint64_t *)(tc + 73800);\n"
+    "  if (mj_pin3 != mj_pin2 + 1 || idle_after != 0) {\n"
+    "    fprintf(stderr, \"s7 unpin reclaim fail mj=%ld->%ld idle=%llu\\n\", (long)mj_pin2, (long)mj_pin3, (unsigned long long)idle_after);\n"
+    "    return (void *)21;\n"
+    "  }\n"
+    "  /* 5. Many held LOS slabs (48 x 300 KiB): TC+69992 O(1) idle bypass stays zero-GC and fast, then unpin reclaims. */\n"
+    "  int64_t h_many = c_pin_los_list(48, 307200);\n"
+    "  if (h_many <= 0 || alien_lib_thread_trim() < 0) return (void *)22;\n"
+    "  int64_t mj_m1 = *(int64_t *)(tc + 152);\n"
+    "  uint64_t los_m = *(uint64_t *)(tc + 69992);\n"
+    "  if (los_m < 48ULL * 307200ULL) { fprintf(stderr, \"s7 many-los tc69992=%llu\\n\", (unsigned long long)los_m); return (void *)23; }\n"
+    "  long tm0 = now_us();\n"
+    "  for (int i = 0; i < 500; i++) { if (alien_lib_thread_trim() < 0) return (void *)24; }\n"
+    "  long dt_many = now_us() - tm0;\n"
+    "  if (*(int64_t *)(tc + 152) != mj_m1 || dt_many > 25000) {\n"
+    "    fprintf(stderr, \"s7 many-los idle fail mj=%ld->%ld dt=%ldus\\n\", (long)mj_m1, (long)*(int64_t *)(tc + 152), dt_many);\n"
+    "    return (void *)25;\n"
+    "  }\n"
+    "  if (c_unpin_glob(h_many) != 0 || alien_lib_thread_trim() < 0) return (void *)26;\n"
+    "  if (*(uint64_t *)(tc + 69992) != 0) { fprintf(stderr, \"s7 many-los unreclaimed=%llu\\n\", (unsigned long long)*(uint64_t *)(tc + 69992)); return (void *)27; }\n"
+    "  /* 6. Small old-gen wrapper around 6 MiB LOS replaced by tiny nursery cons (<64 KiB): explicit trim must reclaim. */\n"
+    "  int64_t h_wrap = c_pin_wrap_los(6291456);\n"
+    "  if (h_wrap <= 0 || alien_lib_thread_trim() < 0) return (void *)28;\n"
+    "  int64_t mj_w1 = *(int64_t *)(tc + 152);\n"
+    "  if (*(uint64_t *)(tc + 69992) < 6291456ULL || *(uint64_t *)(tc + 73832) != 0) return (void *)29;\n"
+    "  if (c_pin_set_cons(h_wrap) != 1 || *(uint64_t *)(tc + 73832) != 1) return (void *)30;\n"
+    "  if (alien_lib_thread_trim() < 0) return (void *)31;\n"
+    "  if (*(int64_t *)(tc + 152) != mj_w1 + 1 || *(uint64_t *)(tc + 69992) != 0 || *(uint64_t *)(tc + 73832) != 0) {\n"
+    "    fprintf(stderr, \"s7 wrap replace reclaim fail mj=%ld->%ld los=%llu dirty=%llu\\n\", (long)mj_w1, (long)*(int64_t *)(tc + 152), (unsigned long long)*(uint64_t *)(tc + 69992), (unsigned long long)*(uint64_t *)(tc + 73832));\n"
+    "    return (void *)32;\n"
+    "  }\n"
+    "  if (c_unpin_glob(h_wrap) != 0 || alien_lib_thread_detach() != 0) return (void *)9;\n"
+    "  printf(\"S7_TRIM_GC_OK unur=%llu->%llu adv=%ld idle500=%ldus pin500=%ldus many500=%ldus mn=%ld\\n\", (unsigned long long)unur0, (unsigned long long)unur1, (long)adv, dt_idle, dt_pin, dt_many, (long)(mn_a - mn_b));\n"
+    "  return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 10;\n"
+    "  pthread_t th; void *ret = (void *)99;\n"
+    "  if (pthread_create(&th, NULL, s7_worker, NULL) != 0 || pthread_join(th, &ret) != 0 || ret != NULL) return (int)(intptr_t)ret;\n"
+    "  if (alien_lib_shutdown() != 0) return 11;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Verify Wave S7 Pillar 6 GC-before-trim live on x86-64 (%gs and --lib-tc=r15) and structurally on AArch64.
+(def- check-wave-s7-trim-gc ((alien str) (wd str) (lib-aln str) (lib-o str) (cc any) (objcp any) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((s7-c (sh/path-join wd "s7_trim_gc.c"))
+         (r15-o (sh/path-join wd "s7_r15.o"))
+         (gs-po (sh/path-join wd "s7_gs_probe.o")) (r15-po (sh/path-join wd "s7_r15_probe.o"))
+         (gs-bin (sh/path-join wd "s7_gs_bin")) (r15-bin (sh/path-join wd "s7_r15_bin"))
+         (a64-o (sh/path-join wd "s7_a64_trim.o"))
+         (_wc (write-file s7-c (s7-trim-gc-host-src)))
+         (cr15 (sh/exec-cmd (list alien "--lib" "--lib-tc=r15" "-O1" "--caps" "ffi" "--file" lib-aln "--out-obj" r15-o) ""))
+         (ca64 (sh/exec-cmd (list alien "--lib" "-Os" "--caps" "ffi" "--target" "aarch64-linux" "--file" lib-aln "--out-obj" a64-o) ""))
+         (od (or (sh/which "llvm-objdump")
+                 (if (sh/file-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" nil)
+                 (sh/which "objdump")))
+         (da64 (if (and (stringp od) (fx= (at ca64 0) 0)) (sh/exec-cmd (list od "-dr" a64-o) "") (vec 1 "" "skip")))
+         (a64-ok (and (fx= (at da64 0) 0)
+                      (s/contains (at da64 1) "<rt_lib_run_trim_gc_on_tc>:")
+                      (s/contains (at da64 1) "<rt_lib_trim_gc_body>:")))
+         (f0 (->> fail
+               (chk (fx= (at cr15 0) 0) "Wave S7 x86-64 --lib --lib-tc=r15 compiles with rt_lib_run_trim_gc_on_tc" (at cr15 2))
+               (chk (and (fx= (at ca64 0) 0) a64-ok)
+                 "Wave S7 AArch64 --lib -Os emits rt_lib_run_trim_gc_on_tc + rt_lib_trim_gc_body" (cat (at ca64 2) (at da64 2))))))
+    (if (not (and (stringp cc) (stringp objcp)))
+      (progn (print "  [SKIP] Wave S7 live %gs + --lib-tc=r15 GC-before-trim checks: cc/objcopy not found") f0)
+      (let* ((og (sh/exec-cmd (list objcp "--globalize-symbol=rt_lib_tc_key" lib-o gs-po) ""))
+             (or15 (if (fx= (at cr15 0) 0) (sh/exec-cmd (list objcp "--globalize-symbol=rt_lib_tc_key" r15-o r15-po) "") (vec 1 "" "skip")))
+             (cg (if (fx= (at og 0) 0) (sh/exec-cmd (list cc "-O2" s7-c gs-po "-lpthread" "-o" gs-bin) "") (vec 1 "" (at og 2))))
+             (cr (if (fx= (at or15 0) 0) (sh/exec-cmd (list cc "-O2" s7-c r15-po "-lpthread" "-o" r15-bin) "") (vec 1 "" (at or15 2))))
+             (rg (if (fx= (at cg 0) 0) (sh/exec-cmd (list gs-bin) "") (vec 1 "" (at cg 2))))
+             (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list r15-bin) "") (vec 1 "" (at cr 2)))))
+        (->> f0
+          (chk (and (fx= (at rg 0) 0) (s/contains (at rg 1) "S7_TRIM_GC_OK"))
+            (cat "Wave S7 live x86-64 %gs <4MiB GC-before-trim + 500x idle zero-GC + 4MiB zero-thrash: " (s/trim (at rg 1)))
+            (cat (at cg 2) (at rg 1) (at rg 2)))
+          (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "S7_TRIM_GC_OK"))
+            (cat "Wave S7 live x86-64 --lib-tc=r15 <4MiB GC-before-trim + 500x idle zero-GC + 4MiB zero-thrash: " (s/trim (at rr 1)))
+            (cat (at cr 2) (at rr 1) (at rr 2))))))))
+
 ;; Run all Wave S4 C-ABI trampoline, RSS trim, reentrant/error, no-alloc, tc-r15, AArch64/iOS, and LOS GC checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((repo (sh/cwd))
@@ -767,6 +915,9 @@
               "    (if (fx> (fx+ (u8-vec-ref t1 0) (fx+ (u8-vec-ref t2 0) (u8-vec-ref t3 0))) 0)\n"
               "      (error \"s4_pool_err\") 0)))\n"
               "(def pin-glob ((n i64)) -> i64 !ffi (ffi-handle-new (u8-vec-make n 77)))\n"
+              "(def pin-wrap-los ((n i64)) -> i64 !ffi (ffi-handle-new (cons 1 (u8-vec-make n 77))))\n"
+              "(def mk-los-list ((k i64) (n i64) (acc any)) -> any (if (fx<= k 0) acc (mk-los-list (fx- k 1) n (cons (u8-vec-make n 77) acc))))\n"
+              "(def pin-los-list ((k i64) (n i64)) -> i64 !ffi (ffi-handle-new (mk-los-list k n nil)))\n"
               "(def pin-imm ((x i64)) -> i64 !ffi (ffi-handle-new x))\n"
               "(def pin-true () -> i64 !ffi (ffi-handle-new t))\n"
               "(def pin-set-imm ((h i64) (x i64)) -> i64 !ffi (ffi-handle-set h x))\n"
@@ -785,6 +936,8 @@
               "(export-c \"c_midcall_gc\" midcall-gc ((n i64)) -> i64)\n"
               "(export-c \"c_midcall_boom\" midcall-boom ((n i64)) -> i64)\n"
               "(export-c \"c_pin_glob\" pin-glob ((n i64)) -> i64)\n"
+              "(export-c \"c_pin_wrap_los\" pin-wrap-los ((n i64)) -> i64)\n"
+              "(export-c \"c_pin_los_list\" pin-los-list ((k i64) (n i64)) -> i64)\n"
               "(export-c \"c_pin_imm\" pin-imm ((x i64)) -> i64)\n"
               "(export-c \"c_pin_true\" pin-true () -> i64)\n"
               "(export-c \"c_pin_set_imm\" pin-set-imm ((h i64) (x i64)) -> i64)\n"
@@ -1014,7 +1167,8 @@
                 (progn (print "  [SKIP] outlined trampolines + RSS trim C-host probe: objcopy/llvm-objcopy not found") f1)))
             (progn (print "  [SKIP] C-host live RSS/trampoline checks: cc/gcc/clang not found") f0)))
          (fail1 (check-a64-trim alien comp wd lib-aln noalloc-aln fail0))
-         (fail (check-cross-and-dual alien wd lib-o cc fail1))
+         (fail2 (check-cross-and-dual alien wd lib-o cc fail1))
+         (fail (check-wave-s7-trim-gc alien wd lib-aln lib-o cc objcp fail2))
          (_rm (sh/rm-rf wd)))
     (if (fx= fail 0)
       (progn (print "=== lib_thread_trim_test: ALL PASSED ===") 0)

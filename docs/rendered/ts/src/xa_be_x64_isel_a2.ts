@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 84 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 86 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -705,33 +706,15 @@ function xaBeX64OsDaInstP(ins: unknown): unknown {
   );
 }
 
-/** True when any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge. */
+/** True when any block in `blocks[b..nb)` has a retreating CFG edge (scanning body `h.case`/`h.catch.enter` when `scan-p`). */
 // local
-function xaBeX64OsDaIrredS(ss: unknown, b: unknown, rb: unknown, rn: unknown, idom: unknown): unknown {
-  if ((ss === null)) {
+function xaAirOsDaHasRetreatP(blocks: unknown, b: bigint, nb: bigint, blkidx: unknown, scanP: unknown): unknown {
+  if ((b >= nb)) {
     return null;
-  } else if (al_truthy((() => {
-    const rs = (rn.get(head(ss)) ?? null);
-    return (
-      al_bool((!(rs === null))) &&
-      (al_bool((rs <= rb)) && al_bool((!(al_truthy(xaAirVDomP(head(ss), b, idom))))))
-    );
-  })())) {
+  } else if (al_truthy(xaAirOptLicmAnyLeP(xaAirOptBlkSuccsOpt(al_vec_ref(blocks, b), blkidx, scanP), b))) {
     return true;
   } else {
-    return xaBeX64OsDaIrredS(tail(ss), b, rb, rn, idom);
-  }
-}
-
-/** True when any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle). */
-// local
-function xaBeX64OsDaIrredP(rpo: unknown, blks: unknown, blkidx: unknown, rn: unknown, idom: unknown): unknown {
-  if ((rpo === null)) {
-    return null;
-  } else if (al_truthy(xaBeX64OsDaIrredS(xaAirOptBlkSuccsOpt(al_vec_ref(blks, head(rpo)), blkidx, null), head(rpo), (rn.get(head(rpo)) ?? null), rn, idom))) {
-    return true;
-  } else {
-    return xaBeX64OsDaIrredP(tail(rpo), blks, blkidx, rn, idom);
+    return xaAirOsDaHasRetreatP(blocks, al_wrap((b + 1n)), nb, blkidx, scanP);
   }
 }
 
@@ -745,14 +728,113 @@ function xaBeX64OsDaUnion(ks: unknown, acc: unknown): unknown {
   }
 }
 
-/** Compute the union of all natural loop bodies using a fresh visited map per header. */
+/** Clear `onstk[w] = 0` for all nodes `w` on Tarjan stack `tstk` down through `u`, returning updated `!i64-vec`. */
 // local
-function xaBeX64OsDaLoopSet(hdrs: unknown, hm: unknown, predsM: unknown, rn: unknown, acc: unknown): unknown {
-  if ((hdrs === null)) {
-    return acc;
+/** @unique onstk: !i64-vec, -> !i64-vec */
+function xaAirOsDaSccClrOnstk(u: unknown, tstk: unknown, onstk: bigint[]): bigint[] {
+  const w = head(tstk);
+  const os1: bigint[] = i64VecSet(onstk, w, 0n); // !unique
+  if ((w === u)) {
+    return os1;
   } else {
-    const body = xaAirOptLicmBodyWl((hm.get(head(hdrs)) ?? null), mapPut(new Map(), head(hdrs), true), predsM, rn);
-    return xaBeX64OsDaLoopSet(tail(hdrs), hm, predsM, rn, xaBeX64OsDaUnion(mapKeys(body), acc));
+    return xaAirOsDaSccClrOnstk(u, tail(tstk), os1);
+  }
+}
+
+/** Pop Tarjan stack `tstk` through `u`, returning `(cons rest-tstk cycle-members-or-nil)` (`sz >= 2`). */
+// local
+function xaAirOsDaSccPop(u: unknown, tstk: unknown, comp: unknown, sz: unknown): unknown {
+  const w = head(tstk);
+  const ts1 = tail(tstk);
+  const c1 = cons(w, comp);
+  const s1 = al_wrap((sz + 1n));
+  if ((w === u)) {
+    return cons(ts1, ((s1 >= 2n) ? c1 : null));
+  } else {
+    return xaAirOsDaSccPop(u, ts1, c1, s1);
+  }
+}
+
+/**
+ * Iterative Tarjan SCC DFS over `blocks[0..nb)` using complete `xa-air-opt-blk-succs-opt` edges (covering `switch`,
+ * `h.case`, and `h.catch.enter`); marks every block on any cycle (SCC size >= 2 or self-loop) in `lset` in O(B+E).
+ */
+// local
+/** @unique disc: !i64-vec, low: !i64-vec, onstk: !i64-vec */
+function xaAirOsDaSccDfs(blocks: unknown, nb: unknown, blkidx: unknown, scanP: unknown, dfs: unknown, tstk: unknown, disc: bigint[], low: bigint[], onstk: bigint[], timer: unknown, lset: unknown, nextR: unknown): unknown {
+  if ((dfs === null)) {
+    if ((nextR >= nb)) {
+      return lset;
+    } else if ((al_vec_ref(disc, nextR) >= 0n)) {
+      return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, null, tstk, disc, low, onstk, timer, lset, al_wrap((nextR + 1n)));
+    } else {
+      const d1: bigint[] = i64VecSet(disc, nextR, timer); // !unique
+      const l1: bigint[] = i64VecSet(low, nextR, timer); // !unique
+      const o1: bigint[] = i64VecSet(onstk, nextR, 1n); // !unique
+      const ss = xaAirOptBlkSuccsOpt(al_vec_ref(blocks, nextR), blkidx, scanP);
+      return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, [cons(nextR, ss)], cons(nextR, tstk), d1, l1, o1, al_wrap((timer + 1n)), lset, al_wrap((nextR + 1n)));
+    }
+  } else {
+    const fr = head(dfs);
+    const u = head(fr);
+    const ss = tail(fr);
+    if ((ss === null)) {
+      const du = al_vec_ref(disc, u);
+      const lu = al_vec_ref(low, u);
+      const dfs1 = tail(dfs);
+      const low1: bigint[] = (
+        (dfs1 === null)
+          ? low
+          : (() => {
+            const p = head(head(dfs1));
+            const lp = al_vec_ref(low, p);
+            if ((lu < lp)) {
+              return i64VecSet(low, p, lu);
+            } else {
+              return low;
+            }
+          })()
+      ); // !unique
+      if ((lu === du)) {
+        const o1: bigint[] = xaAirOsDaSccClrOnstk(u, tstk, onstk); // !unique
+        const pr = xaAirOsDaSccPop(u, tstk, null, 0n);
+        const ls1 = ((tail(pr) === null) ? lset : xaBeX64OsDaUnion(tail(pr), lset));
+        return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, dfs1, head(pr), disc, low1, o1, timer, ls1, nextR);
+      } else {
+        return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, dfs1, tstk, disc, low1, onstk, timer, lset, nextR);
+      }
+    } else {
+      const v = head(ss);
+      const ss1 = tail(ss);
+      const ls1 = ((v === u) ? mapPut(lset, u, true) : lset);
+      const dv = al_vec_ref(disc, v);
+      if ((dv < 0n)) {
+        const d1: bigint[] = i64VecSet(disc, v, timer); // !unique
+        const l1: bigint[] = i64VecSet(low, v, timer); // !unique
+        const o1: bigint[] = i64VecSet(onstk, v, 1n); // !unique
+        const vss = xaAirOptBlkSuccsOpt(al_vec_ref(blocks, v), blkidx, scanP);
+        return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, cons(cons(v, vss), cons(cons(u, ss1), tail(dfs))), cons(v, tstk), d1, l1, o1, al_wrap((timer + 1n)), ls1, nextR);
+      } else if ((al_vec_ref(onstk, v) === 1n)) {
+        const lu = al_vec_ref(low, u);
+        const l1: bigint[] = ((dv < lu) ? i64VecSet(low, u, dv) : low); // !unique
+        return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, cons(cons(u, ss1), tail(dfs)), tstk, disc, l1, onstk, timer, ls1, nextR);
+      } else {
+        return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, cons(cons(u, ss1), tail(dfs)), tstk, disc, low, onstk, timer, ls1, nextR);
+      }
+    }
+  }
+}
+
+/**
+ * Shared `-Os` loop-block set for `alloc-direct` (AArch64 and x86-64): walks `switch`, `h.case`, and `h.catch.enter`
+ * edges via O(B+E) iterative Tarjan SCC so nested, `h.case`, and irreducible cycles are all classified accurately.
+ */
+export function xaAirOsDaLoopSetEx(blocks: unknown, nb: unknown, blkidx: unknown): unknown {
+  const scanP = al_or(xaAirOptHasHandlerP(blocks, 0n, nb), () => xaAirOptLIcHasHcaseP(blocks, 0n, nb));
+  if ((!(al_truthy(xaAirOsDaHasRetreatP(blocks, 0n, nb, blkidx, scanP))))) {
+    return new Map();
+  } else {
+    return xaAirOsDaSccDfs(blocks, nb, blkidx, scanP, null, null, new Array(al_idx(nb)).fill(-1n), new Array(al_idx(nb)).fill(0n), new Array(al_idx(nb)).fill(0n), 0n, new Map(), 0n);
   }
 }
 
@@ -814,7 +896,7 @@ function xaBeX64OsDaRwBlks(blks: unknown, i: bigint, nb: bigint, lset: unknown, 
 
 /**
  * Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under x86-64 `-Os`
- * (bails on handlers, `h.case`, or irreducible cycles).
+ * (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
  */
 export function xaBeX64MarkOsDirectAllocs(fn: unknown): unknown {
   const at = xaAirFnAttrs(fn);
@@ -827,27 +909,7 @@ export function xaBeX64MarkOsDirectAllocs(fn: unknown): unknown {
     al_truthy(xaAirVHasAttrP(at, "isr")))) {
     return fn;
   } else {
-    const lset = (
-      (!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, nb, blkidx))))
-        ? new Map()
-        : (
-          (al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)) ||
-            al_truthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0n, nb, null), blocks)))
-            ? null
-            : (() => {
-              const pri = xaAirOptBlksPri(blocks, blkidx);
-              const rpo = nth(1n, pri);
-              const idom = nth(2n, pri);
-              const rn = xaAirOptBuildRpoNum(rpo, 0n, new Map());
-              const hm = xaAirOptLicmBackedges(rpo, blocks, blkidx, idom, new Map());
-              if (al_truthy(xaBeX64OsDaIrredP(rpo, blocks, blkidx, rn, idom))) {
-                return null;
-              } else {
-                return xaBeX64OsDaLoopSet(mapKeys(hm), hm, nth(0n, pri), rn, new Map());
-              }
-            })()
-        )
-    );
+    const lset = xaAirOsDaLoopSetEx(blocks, nb, blkidx);
     if ((lset === null)) {
       return fn;
     } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 237 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -455,14 +455,6 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
     return false;
   } else { (void)m; (void)k; return false; }
-}
-template <typename M> inline auto al_map_keys(const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
 }
 template <typename F, typename A, typename M> inline auto al_map_fold(F&& fn, A acc, const M& m) {
   using DM = std::decay_t<M>;
@@ -2668,71 +2660,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// True if any successor in `ss` of block `b` (RPO number `rb`) forms an irreducible retreating edge.
-// local
-[[nodiscard]] AlVal xa_be_a64_os_da_irred_s(auto ss, auto b, auto rb, auto rn, auto idom) {
-  if (al_is_null(ss)) {
-    return nullptr;
-  } else if (al_truthy([&]() -> AlVal {
-    const auto rs = al_get(rn, al_head(ss));
-    return ((!al_is_null(rs)) && (rs <= rb) && (!(al_truthy(xa_air_v_dom_p(al_head(ss), b, idom)))));
-  }())) {
-    return true;
-  } else {
-    return xa_be_a64_os_da_irred_s(al_tail(ss), b, rb, rn, idom);
-  }
-}
-
-/// True if any reachable block in `rpo` has a non-dominating retreating edge (irreducible cycle).
-// local
-[[nodiscard]] AlVal xa_be_a64_os_da_irred_p(auto rpo, auto blks, auto blkidx, auto rn, auto idom) {
-  if (al_is_null(rpo)) {
-    return nullptr;
-  } else if (al_truthy(xa_be_a64_os_da_irred_s(
-    xa_air_opt_blk_succs_opt(al_vec_ref(blks, al_head(rpo)), blkidx, nullptr),
-    al_head(rpo),
-    al_get(rn, al_head(rpo)),
-    rn,
-    idom
-  ))) {
-    return true;
-  } else {
-    return xa_be_a64_os_da_irred_p(al_tail(rpo), blks, blkidx, rn, idom);
-  }
-}
-
-/// Insert all keys `ks` into loop-membership map `acc`.
-// local
-[[nodiscard]] AlVal xa_be_a64_os_da_union(auto ks, auto acc) {
-  if (al_is_null(ks)) {
-    return acc;
-  } else {
-    return xa_be_a64_os_da_union(al_tail(ks), al_put(acc, al_head(ks), true));
-  }
-}
-
-/// Compute the union of all natural loop bodies using a fresh visited map per header so inner loops never truncate outer loops.
-// local
-[[nodiscard]] AlVal xa_be_a64_os_da_loop_set(auto hdrs, auto hm, auto preds_m, auto rn, auto acc) {
-  if (al_is_null(hdrs)) {
-    return acc;
-  } else {
-    const auto body = xa_air_opt_licm_body_wl(
-      al_get(hm, al_head(hdrs)),
-      al_put(AlMap{}, al_head(hdrs), true),
-      preds_m,
-      rn
-    );
-    return xa_be_a64_os_da_loop_set(
-      al_tail(hdrs),
-      hm,
-      preds_m,
-      rn,
-      xa_be_a64_os_da_union(al_map_keys(body), acc)
-    );
-  }
-}
-
 /// Stamp `"alloc-direct"` onto eligible `l.alloc` instructions in block vector `iv`; return `nil` if unchanged.
 // local
 [[nodiscard]] AlVal xa_be_a64_os_da_rw_iv(auto iv, int64_t i, int64_t n, auto acc, auto chg) {
@@ -2802,7 +2729,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os` (bails on handlers/h.case/irreducible loops).
+/// Mark non-loop, non-batched constant `l.alloc` instructions with `"alloc-direct"` under `-Os`
+/// (walks `switch`, `h.case`, and `h.catch.enter` edges; bails only on irreducible cycles).
 [[nodiscard]] AlVal xa_be_a64_mark_os_direct_allocs(auto fn) {
   const auto at = xa_air_fn_attrs(fn);
   const auto blocks = xa_air_fn_blocks(fn);
@@ -2814,25 +2742,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_air_v_has_attr_p(at, "isr"))) {
     return fn;
   } else {
-    const auto lset = [&]() -> AlVal {
-      if (!(al_truthy(xa_air_opt_licm_has_retreat_p(blocks, int64_t{0}, nb, blkidx)))) {
-        return AlMap{};
-      } else if (al_truthy(xa_air_opt_has_handler_p(blocks, int64_t{0}, nb)) ||
-        al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(int64_t{0}, nb, nullptr), blocks))) {
-        return nullptr;
-      } else {
-        const auto pri = xa_air_opt_blks_pri(blocks, blkidx);
-        const auto rpo = al_nth(int64_t{1}, pri);
-        const auto idom = al_nth(int64_t{2}, pri);
-        const auto rn = xa_air_opt_build_rpo_num(rpo, int64_t{0}, AlMap{});
-        const auto hm = xa_air_opt_licm_backedges(rpo, blocks, blkidx, idom, AlMap{});
-        if (al_truthy(xa_be_a64_os_da_irred_p(rpo, blocks, blkidx, rn, idom))) {
-          return nullptr;
-        } else {
-          return xa_be_a64_os_da_loop_set(al_map_keys(hm), hm, al_nth(int64_t{0}, pri), rn, AlMap{});
-        }
-      }
-    }();
+    const auto lset = xa_air_os_da_loop_set_ex(blocks, nb, blkidx);
     if (al_is_null(lset)) {
       return fn;
     } else {

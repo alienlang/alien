@@ -5527,6 +5527,30 @@ fn xav_air_neg_group_31() -> Vec<Val> {
             vec![1, 4, 5],
             vec![19, 5],
             vec![7, "rt_tail_guard"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s7-err-val-raw",
+            "xfn_s7_506",
+            0,
+            true,
+            vec![0, "xfn_s7_506"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![4, 7, 4194309],
+            vec![9, "rt_err_val"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-s7-err-val-tc",
+            "xfn_s7_507",
+            0,
+            true,
+            vec![0, "xfn_s7_507"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![70, 7, 0],
+            vec![9, "rt_err_val"]
         )
     ]
 }

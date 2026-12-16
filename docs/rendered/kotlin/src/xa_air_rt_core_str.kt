@@ -3820,13 +3820,7 @@ private fun xaAirRtCoreVecIoPart4(): Any? {
                 ),
                 listOf("tailcall", "rt_fatal_str", "msg")
             ),
-            listOf("call-void", "rt_restore_heap_regs"),
-            listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_err_pfx")),
-            listOf("call-void", "rt_write_cstr", 2L, "msg"),
-            listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_nl")),
-            listOf("call-void", "rt_print_backtrace"),
-            listOf("sys-void", "exit_group", 1L),
-            listOf("ret")
+            listOf("tailcall", "rt_fatal_str_ex", "msg", 1L)
         ),
         listOf(
             "routine",
@@ -3873,6 +3867,25 @@ private fun xaAirRtCoreVecIoPart4(): Any? {
                 listOf("call-void", "rt_print_backtrace"),
                 listOf("sys-void", "exit_group", 1L),
                 listOf("ret")
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_err_val",
+            listOf(listOf("arg", "val")),
+            "->",
+            null,
+            listOf("attrs", "noguard", "noreturn"),
+            listOf(
+                "if",
+                listOf("==", listOf("and", listOf("val->i64", "arg"), 7L), 2L),
+                listOf("tailcall", "rt_fatal_str_ex", "arg", 1L)
+            ),
+            listOf("call-void", "rt_restore_heap_regs"),
+            listOf(
+                "let",
+                listOf(listOf("s", "val", listOf("call", "rt_b_format_sexp", "arg"))),
+                listOf("tailcall", "rt_fatal_str_ex", "s", 1L)
             )
         ),
         listOf(

@@ -3072,6 +3072,7 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
     ]),
     xrtMkJob(sym("temp-cmd"), "os-size-opt", "", [repo, needCd, "ossize", xrtAlnScript(repo, "tests/compiler/os_size_opt_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "wave-s6-size-opt", "", [repo, needCd, "waves6", xrtAlnScript(repo, "tests/compiler/wave_s6_size_opt_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "wave-s7-size-opt", "", [repo, needCd, "waves7", xrtAlnScript(repo, "tests/compiler/wave_s7_size_opt_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p3-a64-static-quote", "", [
       repo,
       needCd,

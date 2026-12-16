@@ -2019,6 +2019,8 @@ func xavAmirIpraNoreturnP(_ tgt: String) -> Bool {
         tgt == "rt_err_notfn" ||
         tgt == "rt_err_type" ||
         tgt == "rt_err_type_val" ||
+        tgt == "rt_err_match_arity" ||
+        tgt == "rt_err_match_fail" ||
         tgt == "rt_err_i64raw_ovf" ||
         tgt == "rt_err_not_map" ||
         tgt == "rt_err_not_slice" ||
