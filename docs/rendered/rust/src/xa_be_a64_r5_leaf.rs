@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 104 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 109 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2309,24 +2309,91 @@ fn xa_be_a64_pp_ref_lbls(xs: Val, m: Val) -> Val {
     }
 }
 
-/// Remove all `[x29, off] -> reg` entries whose mapped reg is in bitmask `def-m`.
+/// Delete every `[x29, off]` entry in `fm` whose current mapped register equals `r`.
 // local
-fn xa_be_a64_fp_kill_mask(ks: Val, def_m: Val, m: Val) -> Val {
-    if ks.is_none() {
-        m
-    } else if al_truthy(&({
-        let r = m.get(head(ks));
-        (numberp(r) && (!((def_m & al_wrap((1 << (r & 63)))) == 0)))
-    })) {
-        xa_be_a64_fp_kill_mask(tail(ks), def_m, map_del(m, head(ks)))
+fn xa_be_a64_fp_kill_offs(offs: Val, r: i64, fm: Val) -> Val {
+    if offs.is_none() {
+        fm
     } else {
-        xa_be_a64_fp_kill_mask(tail(ks), def_m, m)
+        let o = head(offs);
+        let cur = fm.get(o);
+        xa_be_a64_fp_kill_offs(tail(offs), r, (if (numberp(cur) && (cur == r)) { map_del(fm, o) } else { fm }))
+    }
+}
+
+/// Remove all `[x29, off] -> r` entries from state `st` (`st[0..28]` reverse lists, `st[29]` forward map) in O(k).
+// local
+// !unique: st: !vec, -> !vec
+fn xa_be_a64_fp_kill_reg(r: i64, st: Vec<Val>) -> Vec<Val> {
+    let offs = al_vec_ref(st, r);
+    if offs.is_none() {
+        st
+    } else {
+        let fm1 = xa_be_a64_fp_kill_offs(offs, r, st[29]);
+        vec_set(vec_set(st, r, None), 29, fm1)
+    }
+}
+
+/// Kill all `[x29, off] -> reg` entries whose reg bit is set in `mask`, clearing only matching reverse buckets.
+// local
+// !unique: st: !vec, -> !vec
+fn xa_be_a64_fp_kill_mask(mask: i64, r: i64, st: Vec<Val>) -> Vec<Val> {
+    if (mask == 0) {
+        st
+    } else if ((mask & 1) == 0) {
+        xa_be_a64_fp_kill_mask((mask >> 1), al_wrap((r + 1)), st)
+    } else {
+        xa_be_a64_fp_kill_mask((mask >> 1), al_wrap((r + 1)), xa_be_a64_fp_kill_reg(r, st))
+    }
+}
+
+/// Reset active reverse-index buckets indicated by `mask` and clear forward map `st[29]` in place.
+// local
+// !unique: st: !vec, -> !vec
+fn xa_be_a64_fp_clear_st(mask: i64, r: i64, st: Vec<Val>) -> Vec<Val> {
+    if (mask == 0) {
+        if (st[29].len() == 0) {
+            st
+        } else {
+            vec_set(st, 29, HashMap::new())
+        }
+    } else if ((mask & 1) == 0) {
+        xa_be_a64_fp_clear_st((mask >> 1), al_wrap((r + 1)), st)
+    } else {
+        xa_be_a64_fp_clear_st((mask >> 1), al_wrap((r + 1)), vec_set(st, r, None))
+    }
+}
+
+/// Record `[x29, off] -> r` in forward map `st[29]` and reverse bucket `st[r]` unless already mapped to `r`.
+// local
+// !unique: st: !vec, -> !vec
+fn xa_be_a64_fp_put(off: i64, r: i64, st: Vec<Val>) -> Vec<Val> {
+    let fm = st[29];
+    let cur = fm.get(off);
+    if (numberp(cur) && (cur == r)) {
+        st
+    } else {
+        let offs = al_vec_ref(st, r);
+        vec_set(vec_set(st, r, cons(off, offs)), 29, map_put(fm, off, r))
+    }
+}
+
+/// Delete `[x29, off]` from forward map `st[29]` (stale reverse entries self-clean on register kill).
+// local
+// !unique: st: !vec, -> !vec
+fn xa_be_a64_fp_del(off: i64, st: Vec<Val>) -> Vec<Val> {
+    let fm = st[29];
+    if fm.contains_key(off) {
+        vec_set(st, 29, map_del(fm, off))
+    } else {
+        st
     }
 }
 
 /// Intra-block `[x29, off]` spill/root slot reload forwarding across conditional branches and unreferenced labels (`safe-min <= off < -8`).
 // local
-fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, fm: Val, acc: Val, chg: Val) -> Val {
+// !unique: st: !vec
+fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, st: Vec<Val>, rm_mask: i64, acc: Val, chg: Val) -> Val {
     if xs.is_none() {
         if al_truthy(&(chg)) {
             reverse(acc)
@@ -2338,7 +2405,7 @@ fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, fm: Val, acc: Val
         let op = head(ins);
         let r1 = tail(xs);
         if (al_eq(op, sym("lbl")) && (!refl.is_none()) && (!refl.contains_key(head(tail(ins))))) {
-            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm, cons(ins, acc), chg)
+            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st, rm_mask, cons(ins, acc), chg)
         } else if (al_eq(op, sym("lbl")) ||
             al_eq(op, sym("bl")) ||
             al_eq(op, sym("blr")) ||
@@ -2348,7 +2415,7 @@ fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, fm: Val, acc: Val
             al_eq(op, sym("ret")) ||
             al_eq(op, sym("br")) ||
             al_eq(op, sym("brk"))) {
-            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, HashMap::new(), cons(ins, acc), chg)
+            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, xa_be_a64_fp_clear_st(rm_mask, 0, st), 0, cons(ins, acc), chg)
         } else if ((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) &&
             (nth(2, ins) == 29) &&
             (nth(3, ins) >= safe_min) &&
@@ -2356,70 +2423,60 @@ fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, fm: Val, acc: Val
             (nth(1, ins) < 29)) {
             let rd = nth(1, ins);
             let off = nth(3, ins);
+            let fm = st[29];
             let hit = (if fm.contains_key(off) { fm.get(off) } else { -1 });
             if (hit == rd) {
-                xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm, acc, true)
+                xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st, rm_mask, acc, true)
             } else if (hit >= 0) {
-                let fm1 = xa_be_a64_fp_kill_mask(map_keys(fm), al_wrap((1 << (rd & 63))), fm);
-                xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, map_put(fm1, off, hit), cons(vec![sym("mov-rr"), rd, hit], acc), true)
+                let bit = al_wrap((1 << (rd & 63)));
+                let st1: Vec<Val> = (if ((rm_mask & bit) == 0) { st } else { xa_be_a64_fp_kill_reg(rd, st) }); // !unique
+                let rm1 = (rm_mask & (-1 ^ bit));
+                xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st1, rm1, cons(vec![sym("mov-rr"), rd, hit], acc), true)
             } else {
-                let fm1 = xa_be_a64_fp_kill_mask(map_keys(fm), al_wrap((1 << (rd & 63))), fm);
-                xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (if ((rd == 16) || (rd == 17)) { fm1 } else { map_put(fm1, off, rd) }), cons(ins, acc), chg)
+                let bit = al_wrap((1 << (rd & 63)));
+                let st1: Vec<Val> = (if ((rm_mask & bit) == 0) { st } else { xa_be_a64_fp_kill_reg(rd, st) }); // !unique
+                let rm1 = (rm_mask & (-1 ^ bit));
+                let keep = ((!(rd == 16)) && (!(rd == 17)));
+                xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (if al_truthy(&(keep)) { xa_be_a64_fp_put(off, rd, st1) } else { st1 }), (if al_truthy(&(keep)) { (rm1 | bit) } else { rm1 }), cons(ins, acc), chg)
             }
         } else if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) && (nth(2, ins) == 29)) {
             let rv = nth(1, ins);
             let off = nth(3, ins);
-            let fm1 = (if (!((off & 7) == 0)) { HashMap::new() } else { map_del(fm, off) });
-            let fm2 = if (((off & 7) == 0) &&
-                    (off >= safe_min) &&
-                    (off < -8) &&
-                    (rv < 29) &&
-                    (!(rv == 16)) &&
-                    (!(rv == 17))) {
-                map_put(fm1, off, rv)
+            if (!((off & 7) == 0)) {
+                xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, xa_be_a64_fp_clear_st(rm_mask, 0, st), 0, cons(ins, acc), chg)
             } else {
-                fm1
-            };
-            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm2, cons(ins, acc), chg)
+                let st1: Vec<Val> = xa_be_a64_fp_del(off, st); // !unique
+                let ok = ((off >= safe_min) && ((off < -8) && ((rv < 29) && ((!(rv == 16)) && (!(rv == 17))))));
+                xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (if al_truthy(&(ok)) { xa_be_a64_fp_put(off, rv, st1) } else { st1 }), (if al_truthy(&(ok)) { (rm_mask | al_wrap((1 << (rv & 63)))) } else { rm_mask }), cons(ins, acc), chg)
+            }
         } else if (al_eq(op, sym("stp-off")) && (nth(3, ins) == 29)) {
             let rt1 = nth(1, ins);
             let rt2 = nth(2, ins);
             let o1 = al_wrap((nth(4, ins) * 8));
             let o2 = al_wrap((o1 + 8));
-            let fm1 = map_del(map_del(fm, o1), o2);
-            let fm2 = if ((o1 >= safe_min) && (o1 < -8) && (rt1 < 29) && (!(rt1 == 16)) && (!(rt1 == 17))) {
-                map_put(fm1, o1, rt1)
-            } else {
-                fm1
-            };
-            let fm3 = if ((o2 >= safe_min) && (o2 < -8) && (rt2 < 29) && (!(rt2 == 16)) && (!(rt2 == 17))) {
-                map_put(fm2, o2, rt2)
-            } else {
-                fm2
-            };
-            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm3, cons(ins, acc), chg)
+            let st1: Vec<Val> = xa_be_a64_fp_del(o2, xa_be_a64_fp_del(o1, st)); // !unique
+            let ok1 = ((o1 >= safe_min) && ((o1 < -8) && ((rt1 < 29) && ((!(rt1 == 16)) && (!(rt1 == 17))))));
+            let ok2 = ((o2 >= safe_min) && ((o2 < -8) && ((rt2 < 29) && ((!(rt2 == 16)) && (!(rt2 == 17))))));
+            let st2: Vec<Val> = (if al_truthy(&(ok1)) { xa_be_a64_fp_put(o1, rt1, st1) } else { st1 }); // !unique
+            let rm2 = (if al_truthy(&(ok1)) { (rm_mask | al_wrap((1 << (rt1 & 63)))) } else { rm_mask });
+            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (if al_truthy(&(ok2)) { xa_be_a64_fp_put(o2, rt2, st2) } else { st2 }), (if al_truthy(&(ok2)) { (rm2 | al_wrap((1 << (rt2 & 63)))) } else { rm2 }), cons(ins, acc), chg)
         } else if (al_eq(op, sym("ldp-off")) && (nth(3, ins) == 29)) {
             let rt1 = nth(1, ins);
             let rt2 = nth(2, ins);
             let o1 = al_wrap((nth(4, ins) * 8));
             let o2 = al_wrap((o1 + 8));
             let dm = ((if (rt1 < 29) { al_wrap((1 << (rt1 & 63))) } else { 0 }) | (if (rt2 < 29) { al_wrap((1 << (rt2 & 63))) } else { 0 }));
-            let fm1 = if ((rt1 == 29) || (rt2 == 29)) {
-                HashMap::new()
-            } else {
-                xa_be_a64_fp_kill_mask(map_keys(fm), dm, fm)
-            };
-            let fm2 = if ((o1 >= safe_min) && (o1 < -8) && (rt1 < 29) && (!(rt1 == 16)) && (!(rt1 == 17))) {
-                map_put(fm1, o1, rt1)
-            } else {
-                fm1
-            };
-            let fm3 = if ((o2 >= safe_min) && (o2 < -8) && (rt2 < 29) && (!(rt2 == 16)) && (!(rt2 == 17))) {
-                map_put(fm2, o2, rt2)
-            } else {
-                fm2
-            };
-            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm3, cons(ins, acc), chg)
+            let clr = ((rt1 == 29) || (rt2 == 29));
+            let hit = (if al_truthy(&(clr)) { 0 } else { (rm_mask & dm) });
+            let st1: Vec<Val> = (if al_truthy(&(clr)) { xa_be_a64_fp_clear_st(rm_mask, 0, st) } else { (if (hit == 0) { st } else { xa_be_a64_fp_kill_mask(hit, 0, st) }) }); // !unique
+            let rm1 = (if al_truthy(&(clr)) { 0 } else { (rm_mask & (-1 ^ hit)) });
+            let ok1 = ((o1 >= safe_min) && ((o1 < -8) && ((rt1 < 29) && ((!(rt1 == 16)) && (!(rt1 == 17))))));
+            let ok2 = ((o2 >= safe_min) && ((o2 < -8) && ((rt2 < 29) && ((!(rt2 == 16)) && (!(rt2 == 17))))));
+            let st2: Vec<Val> = (if al_truthy(&(ok1)) { xa_be_a64_fp_put(o1, rt1, st1) } else { st1 }); // !unique
+            let rm2 = (if al_truthy(&(ok1)) { (rm1 | al_wrap((1 << (rt1 & 63)))) } else { rm1 });
+            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, (if al_truthy(&(ok2)) { xa_be_a64_fp_put(o2, rt2, st2) } else { st2 }), (if al_truthy(&(ok2)) { (rm2 | al_wrap((1 << (rt2 & 63)))) } else { rm2 }), cons(ins, acc), chg)
+        } else if (rm_mask == 0) {
+            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st, 0, cons(ins, acc), chg)
         } else if ((al_truthy(&({
                     let __xar_case_k = op;
                     if __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-q") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") {
@@ -2446,7 +2503,7 @@ fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, fm: Val, acc: Val
                     None
                 }
             }))) {
-            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, HashMap::new(), cons(ins, acc), chg)
+            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, xa_be_a64_fp_clear_st(rm_mask, 0, st), 0, cons(ins, acc), chg)
         } else {
             let ud = xa_be_a64_peep_live_ud(ins, 0, 0, None);
             let dm0 = (ud >> 29);
@@ -2455,9 +2512,19 @@ fn xa_be_a64_pp_fwd_fp_loop(xs: Val, refl: Val, safe_min: Val, fm: Val, acc: Val
             } else {
                 dm0
             };
-            let fm1 = (if (ud == 536870911) { HashMap::new() } else { (if ((al_eq(op, sym("movk")) || al_truthy(&(xa_be_a64_peep_single_gpr_def_p(op)))) &&
-                (nth(1, ins) == 29)) { HashMap::new() } else { (if (dm == 0) { fm } else { xa_be_a64_fp_kill_mask(map_keys(fm), dm, fm) }) }) });
-            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, fm1, cons(ins, acc), chg)
+            let clr = if (ud == 536870911) {
+                true
+            } else {
+                if al_truthy(&((if al_eq(op, sym("movk")) { true } else { xa_be_a64_peep_single_gpr_def_p(op) }))) {
+                    (nth(1, ins) == 29)
+                } else {
+                    None
+                }
+            };
+            let hit = (if al_truthy(&(clr)) { 0 } else { (rm_mask & dm) });
+            let st1: Vec<Val> = (if al_truthy(&(clr)) { xa_be_a64_fp_clear_st(rm_mask, 0, st) } else { (if (hit == 0) { st } else { xa_be_a64_fp_kill_mask(hit, 0, st) }) }); // !unique
+            let rm1 = (if al_truthy(&(clr)) { 0 } else { (rm_mask & (-1 ^ hit)) });
+            xa_be_a64_pp_fwd_fp_loop(r1, refl, safe_min, st1, rm1, cons(ins, acc), chg)
         }
     }
 }
@@ -2467,7 +2534,7 @@ pub fn xa_be_a64_pp_fwd_fp_reloads(xs: Val, safe_min: Val) -> Val {
     if (safe_min >= -8) {
         xs
     } else {
-        let r = xa_be_a64_pp_fwd_fp_loop(xs, xa_be_a64_pp_ref_lbls(xs, HashMap::new()), safe_min, HashMap::new(), None, None);
+        let r = xa_be_a64_pp_fwd_fp_loop(xs, xa_be_a64_pp_ref_lbls(xs, HashMap::new()), safe_min, vec_set(xa_air_mk_vec_fill(30, None), 29, HashMap::new()), 0, None, None);
         if r.is_none() {
             xs
         } else {

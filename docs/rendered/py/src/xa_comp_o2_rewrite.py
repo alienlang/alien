@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -681,10 +681,117 @@ def xa_o2_simplify_letstar_loop(rbnds, renvs, curbody, kept, mset, globs, ctxinf
                     else:
                         return xa_o2_simplify_letstar_loop(tail(rbnds), tail(renvs), curbody, cons(b, kept), mset, globs, ctxinfo)
 
+# Bottom-up `-O2` loop for large `let*` blocks maintaining incremental `!map` free-var and flat-CSE sets
+# (O(1) free-var delta on fallback copy-prop; full index rebuild only on structural SRA, slice, or fallback CSE rewrites).
+# local
+# !unique: fvs: !map, cex: !map
+def xa_o2_simplify_letstar_fast_loop(rbnds, renvs, curbody, kept, fvs: dict[Any, Any], cex: dict[Any, Any], mset, globs, ctxinfo):
+    if (rbnds is None):
+        if (kept is None):
+            return xa_mac_mk_progn(curbody)
+        else:
+            return cons(sym("let*"), cons(kept, curbody))
+    else:
+        b = head(rbnds)
+        env = head(renvs)
+        vname = str(xa_mac_bnd_var(b))
+        rhs = nth(1, b)
+        typed = pairp(head(b))
+        shad = nth(0, env)
+        rhs_tenv = nth(1, env)
+        rhs_sfenv = nth(2, env)
+        used_p = al_bool((vname in fvs))
+        sc = (curbody if (kept is None) else [cons(sym("let*"), cons(kept, curbody))])
+        sra = (
+            None
+            if (al_truthy(typed) or (xa_o2_sra_rhs_spec(rhs, shad, rhs_tenv, mset, ctxinfo) is None))
+            else xa_o2_try_sra(vname, rhs, sc, rbnds, kept, mset, globs, shad, shad, rhs_tenv, ctxinfo)
+        )
+        rw = (
+            None
+            if ((not (sra is None)) or al_truthy(typed) or (xa_o2_slice_call_p(rhs) is None))
+            else xa_o2_try_sink_slice(vname, rhs, sc, mset, globs, shad, shad)
+        )
+        cp_ok = (
+            (
+                (
+                    (
+                        (
+                            xa_o2_copy_prop_rhs_p(rhs, vname, mset, globs, xa_sb_has_p("t", shad), shad)
+                            if (xa_sb_has_p(vname, mset) is None)
+                            else None
+                        )
+                        if (xa_o2_uniq_sym_p(rhs, ctxinfo) is None)
+                        else None
+                    )
+                    if (typed is None)
+                    else None
+                )
+                if (rw is None)
+                else None
+            )
+            if (sra is None)
+            else None
+        )
+        cp = (
+            xa_o2_try_copy_prop_letstar(vname, rhs, sc, mset, globs, xa_sb_has_p("t", shad), shad)
+            if (al_truthy(cp_ok) and al_truthy(used_p))
+            else None
+        )
+        ck = (
+            None
+            if ((not (sra is None)) or (not (rw is None)) or al_truthy(cp_ok) or al_truthy(typed))
+            else xa_o2_cse_flat_key(rhs)
+        )
+        cse = (
+            xa_o2_try_cse_in(vname, rhs, sc, rbnds, 0, True, shad, rhs_tenv, mset, globs, ctxinfo)
+            if ((not (ck is None)) and (ck in cex))
+            else None
+        )
+        if (not (cp is None)):
+            f1: dict[Any, Any] = (
+                fvs
+                if (al_truthy(xa_o2_special_head_p(vname)) or al_truthy(xa_o2_noncall_head_p(vname)))
+                else map_del(fvs, vname)
+            )  # !unique
+            yn = xa_o2_copy_prop_sym_name(rhs)
+            f2: dict[Any, Any] = (f1 if (yn is None) else map_put(f1, yn, True))  # !unique
+            return xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), tail(cp), None, f2, (cex if (tail(rbnds) is None) else xa_o2_cex_scan(tail(cp), cex, {}, None)), mset, globs, ctxinfo)
+        elif ((not (sra is None)) or (not (rw is None)) or (not (cse is None))):
+            nb = (tail(sra) if (not (sra is None)) else (rw if (not (rw is None)) else (cse if (kept is None) else tail(tail(head(cse))))))
+            nk = (reverse(head(sra)) if (not (sra is None)) else (None if (not (rw is None)) else ([b] if (kept is None) else cons(b, head(tail(head(cse)))))))
+            ns = (nb if (nk is None) else [cons(sym("let*"), cons(nk, nb))])
+            return xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), nb, nk, xa_o2_fv_add(xa_push_exprs_with(None, None, ns), {}), xa_o2_cex_scan(ns, {}, {}, None), mset, globs, ctxinfo)
+        elif (al_truthy(cp_ok) and (not al_truthy(used_p))):
+            return xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), curbody, kept, fvs, cex, mset, globs, ctxinfo)
+        elif ((typed is None) and
+            (not al_truthy(used_p)) and
+            (xa_sb_has_p(vname, mset) is None) and
+            al_truthy(xa_o2_tf_pure_in_p(rhs, shad, rhs_tenv, rhs_sfenv, mset, ctxinfo))):
+            return xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), curbody, kept, fvs, cex, mset, globs, ctxinfo)
+        else:
+            return xa_o2_simplify_letstar_fast_loop(tail(rbnds), tail(renvs), curbody, cons(b, kept), xa_o2_fv_add([cons(rhs, None)], map_del(fvs, vname)), (map_put(cex, ck, True) if (not (ck is None)) else xa_o2_cex_scan([rhs], cex, {}, None)), mset, globs, ctxinfo)
+
+# Fast `-O2` optimizer for large `let*` blocks (`>= 5` bindings): runs single-pass top-down versioned copy-prop/CSE
+# then incremental bottom-up SRA, slice-sinking, fallback copy-prop/CSE, and DCE.
+# local
+def xa_o2_simplify_letstar_fast(rbnds, renvs, curbody, mset, globs, ctxinfo):
+    td = xa_o2_letstar_td_cse(rbnds, renvs, curbody, mset, globs, ctxinfo)
+    rb1 = head(td)
+    cb1 = tail(td)
+    return xa_o2_simplify_letstar_fast_loop(rb1, renvs, cb1, None, xa_o2_fv_add(xa_push_exprs_with(None, None, cb1), {}), xa_o2_cex_scan(cb1, {}, {}, None), mset, globs, ctxinfo)
+
 # Dispatches `-O2` binding-level simplification for `let` vs `let*`, reusing precomputed reversed `let*` env snapshots.
 def xa_o2_simplify_let_with(hd, bnds, rbnds, renvs, body, mset, globs, shad, otenv, osf, ctxinfo):
     if al_equal(str(hd), "let*"):
-        return xa_o2_simplify_letstar_loop(rbnds, renvs, body, None, mset, globs, ctxinfo)
+        if (pairp(rbnds) and
+            pairp(tail(rbnds)) and
+            pairp(tail(tail(rbnds))) and
+            pairp(tail(tail(tail(rbnds)))) and
+            pairp(tail(tail(tail(tail(rbnds)))))):
+            return xa_o2_simplify_letstar_fast(rbnds, renvs, body, mset, globs, ctxinfo)
+        else:
+            return xa_o2_simplify_letstar_loop(rbnds, renvs, body, None, mset, globs, ctxinfo)
     else:
         bshad = xa_sym_set_add_list(xa_cap_let_names(bnds, None), shad)
         return xa_o2_simplify_let_loop(bnds, bnds, 0, body, mset, globs, shad, bshad, otenv, osf, ctxinfo, None)

@@ -3848,14 +3848,16 @@ func xaAirOptLPostDceCascade(_ blks: Any?, _ blkidx: Any?, _ chg: Any?, _ hasHnd
     }
 }
 
-/// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
-private func xaBeX64OvfDelOverlap(_ keys: Any?, _ off: Any?, _ m: Any?) -> Any? {
-    if keys == nil {
+/// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`.
+private func xaBeX64OvfDelOverlap(_ cur: Int64, _ end: Int64, _ m: Any?) -> Any? {
+    if cur > end {
         return m
     } else {
-        let k = keys.0
-        let d = k - off
-        return xaBeX64OvfDelOverlap(keys.1, off, ((d > -8 && d < 8) ? m.filter { $0.key != k } : m))
+        return xaBeX64OvfDelOverlap(
+            cur + 1,
+            end,
+            ((m.index(forKey: cur) != nil) ? m.filter { $0.key != cur } : m)
+        )
     }
 }
 
@@ -4013,7 +4015,7 @@ private func xaBeX64OvfSlotSafeP(_ op: Any?, _ ins: Any?) -> Any? {
 }
 
 /// Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
-private func xaBeX64FwdImmOvfLoop(_ xs: Any?, _ safeSlotMin: Any?, _ defs: Any?, _ regM: Any?, _ slotM: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+private func xaBeX64FwdImmOvfLoop(_ xs: Any?, _ safeSlotMin: Any?, _ defs: Any?, _ regM: Any?, _ slotM: Any?, _ unal: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if xs == nil {
         return ((chg != nil ? reverse(acc) : nil), chg)
     } else {
@@ -4032,6 +4034,7 @@ private func xaBeX64FwdImmOvfLoop(_ xs: Any?, _ safeSlotMin: Any?, _ defs: Any?,
                     defs,
                     regM.filter { $0.key != 11 },
                     slotM,
+                    unal,
                     xaBeX64OvfEmitImm150s(reverse(offs), imm, acc),
                     true
                 )
@@ -4042,6 +4045,7 @@ private func xaBeX64FwdImmOvfLoop(_ xs: Any?, _ safeSlotMin: Any?, _ defs: Any?,
                     defs,
                     regM.merging([11: imm]) { _, new in new },
                     slotM,
+                    unal,
                     (ins, acc),
                     chg
                 )
@@ -4049,20 +4053,66 @@ private func xaBeX64FwdImmOvfLoop(_ xs: Any?, _ safeSlotMin: Any?, _ defs: Any?,
         } else if (op == 142 && nth(1, ins) == 5 && nth(2, ins) < 0 && nth(2, ins) >= safeSlotMin) {
             let off = nth(2, ins)
             let imm = nth(3, ins)
-            let sm0 = xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM)
-            let sm1 = (xaAirRtSSmallP(imm) != nil ? sm0.merging([off: imm]) { _, new in new } : sm0)
-            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, (ins, acc), chg)
+            let offU = !((off & 7) == 0)
+            let small = xaAirRtSSmallP(imm)
+            let sm0 = ({
+                if Int64(slotM.count) == 0 {
+                    return slotM
+                } else if (!(unal != nil) && !(offU != nil)) {
+                    if small != nil {
+                        return slotM
+                    } else {
+                        return slotM.filter { $0.key != off }
+                    }
+                } else {
+                    return xaBeX64OvfDelOverlap(off - 7, off + 7, slotM)
+                }
+            }())
+            let sm1 = (small != nil ? sm0.merging([off: imm]) { _, new in new } : sm0)
+            return xaBeX64FwdImmOvfLoop(
+                r1,
+                safeSlotMin,
+                defs,
+                regM,
+                sm1,
+                (Int64(sm1.count) > 0 && (unal != nil || (offU != nil && small != nil))),
+                (ins, acc),
+                chg
+            )
         } else if (op == 3 && nth(1, ins) == 5 && nth(2, ins) < 0 && nth(2, ins) >= safeSlotMin) {
             let off = nth(2, ins)
             let src = nth(3, ins)
-            let sm0 = xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM)
-            let sm1 = ((regM.index(forKey: src) != nil) ? sm0.merging([off: regM[src]]) { _, new in new } : sm0)
-            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, (ins, acc), chg)
+            let offU = !((off & 7) == 0)
+            let hit = (regM.index(forKey: src) != nil)
+            let sm0 = ({
+                if Int64(slotM.count) == 0 {
+                    return slotM
+                } else if (!(unal != nil) && !(offU != nil)) {
+                    if hit != nil {
+                        return slotM
+                    } else {
+                        return slotM.filter { $0.key != off }
+                    }
+                } else {
+                    return xaBeX64OvfDelOverlap(off - 7, off + 7, slotM)
+                }
+            }())
+            let sm1 = (hit != nil ? sm0.merging([off: regM[src]]) { _, new in new } : sm0)
+            return xaBeX64FwdImmOvfLoop(
+                r1,
+                safeSlotMin,
+                defs,
+                regM,
+                sm1,
+                (Int64(sm1.count) > 0 && (unal != nil || (offU != nil && hit != nil))),
+                (ins, acc),
+                chg
+            )
         } else if (op == 4 && !(nth(1, ins) == 4) && !(nth(1, ins) == 5)) {
             let r = nth(1, ins)
             let imm = nth(2, ins)
             let rm1 = (xaAirRtSSmallP(imm) != nil ? regM.merging([r: imm]) { _, new in new } : regM.filter { $0.key != r })
-            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, rm1, slotM, (ins, acc), chg)
+            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, rm1, slotM, unal, (ins, acc), chg)
         } else if (op == 163 && nth(1, ins) == nth(2, ins) && !(nth(1, ins) == 4) && !(nth(1, ins) == 5)) {
             return xaBeX64FwdImmOvfLoop(
                 r1,
@@ -4070,15 +4120,16 @@ private func xaBeX64FwdImmOvfLoop(_ xs: Any?, _ safeSlotMin: Any?, _ defs: Any?,
                 defs,
                 regM.merging([nth(1, ins): 0]) { _, new in new },
                 slotM,
+                unal,
                 (ins, acc),
                 chg
             )
         } else if (op == 71 || op == 150 || ((op == 3 || op == 142) && !(nth(1, ins) == 5))) {
-            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, slotM, (ins, acc), chg)
+            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, slotM, unal, (ins, acc), chg)
         } else if (xaBeX64OvfSlotSafeP(op, ins)) != nil {
-            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, [:], slotM, (ins, acc), chg)
+            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, [:], slotM, unal, (ins, acc), chg)
         } else {
-            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, [:], [:], (ins, acc), chg)
+            return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, [:], [:], nil, (ins, acc), chg)
         }
     }
 }
@@ -4135,7 +4186,7 @@ func xaBeX64FwdImmOvfStores(_ ir: Any?, _ safeSlotMin: Any?) -> Any? {
         return ir
     } else {
         let defs = xaBeX64OvfCollectDefs(ir, [:])
-        let r = xaBeX64FwdImmOvfLoop(ir, safeSlotMin, defs, [:], [:], nil, nil)
+        let r = xaBeX64FwdImmOvfLoop(ir, safeSlotMin, defs, [:], [:], nil, nil, nil)
         if r.1 != nil {
             return r.0
         } else {

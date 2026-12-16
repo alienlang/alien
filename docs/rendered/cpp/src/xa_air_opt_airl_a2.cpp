@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 215 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -353,6 +353,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
   else if constexpr (requires { x.is_f64(); }) return x.is_f64();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -1747,12 +1752,68 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Empty delete-safe LCA persistent-log boolean set `(vec map log depth)`.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_set_empty() {
+  return std::vector<AlVal>{AlMap{}, nullptr, int64_t{0}};
+}
+
+/// Tests membership of `k` in either a plain map or a persistent-log set.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_set_has_p(auto ps, auto k) {
+  return al_has(al_if(al_is_map(ps), [&]() { return ps; }, [&]() { return al_at_c<0>(ps); }), k);
+}
+
+/// Adds `k -> t` to a plain map or persistent-log set, preserving identity when already present.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_set_put(auto ps, auto k) {
+  if (al_is_map(ps)) {
+    return al_put(ps, k, true);
+  } else {
+    const auto m = al_at_c<0>(ps);
+    if (al_has(m, k)) {
+      return ps;
+    } else {
+      const auto nm = al_put(m, k, true);
+      return std::vector<AlVal>{
+        nm,
+        std::vector<AlVal>{k, nm, al_at_c<1>(ps)},
+        al_fx_add(al_at_c<2>(ps), int64_t{1}),
+      };
+    }
+  }
+}
+
+/// Removes `k` from a persistent-log set (or plain map), recording a log step for delete-safe LCA meets.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_set_del(auto ps, auto k) {
+  if (al_is_map(ps)) {
+    if (al_has(ps, k)) {
+      return al_del(ps, k);
+    } else {
+      return ps;
+    }
+  } else {
+    const auto m = al_at_c<0>(ps);
+    if (!(al_has(m, k))) {
+      return ps;
+    } else {
+      const auto nm = al_del(m, k);
+      return std::vector<AlVal>{
+        nm,
+        std::vector<AlVal>{k, nm, al_at_c<1>(ps)},
+        al_fx_add(al_at_c<2>(ps), int64_t{1}),
+      };
+    }
+  }
+}
+
 /// Puts `v` into `m` when `v` is non-nil; returns `m` unchanged otherwise.
 [[nodiscard]] AlVal xa_air_opt_l_sbpos_maybe_put(auto m, auto v) {
   if (al_is_null(v)) {
     return m;
   } else {
-    return al_put(m, v, true);
+    return xa_air_opt_l_sbpos_set_put(m, v);
   }
 }
 
@@ -1766,41 +1827,37 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_equal(rtn, "rt_ffi_skip_json_ws") ||
     al_equal(rtn, "rt_ffi_span_eq") ||
     al_equal(rtn, "rt_ffi_memset")) {
-    return al_put(nz_m, p1, true);
+    return xa_air_opt_l_sbpos_set_put(nz_m, p1);
   } else if (al_equal(rtn, "rt_ffi_memcpy")) {
-    const auto m1 = al_put(nz_m, p1, true);
-    const auto a2 = al_if(al_is_pair(al_tail(al_tail(args))), [&]() { return al_nth(int64_t{2}, args); }, [&]() { return nullptr; });
-    if ((!al_is_null(a2)) && al_eq(xa_air_v_op_tag(a2), al_sym("var"))) {
-      return al_put(m1, xa_air_v_op_arg1(a2), true);
-    } else {
-      return m1;
-    }
+    return xa_air_opt_l_sbpos_maybe_put(
+      xa_air_opt_l_sbpos_set_put(nz_m, p1),
+      xa_air_opt_l_sbpos_nth_var_name(args, int64_t{2})
+    );
   } else if (al_equal(rtn, "rt_ffi_copy_at") ||
     al_equal(rtn, "rt_ffi_memeq") ||
     al_equal(rtn, "rt_ffi_write_zigzag_from") ||
     al_equal(rtn, "rt_ffi_write_zigzag_array")) {
-    const auto m1 = al_put(nz_m, p1, true);
-    const auto a3 = al_if((al_is_pair(al_tail(al_tail(args))) && al_is_pair(al_tail(al_tail(al_tail(args))))), [&]() { return al_nth(int64_t{3}, args); }, [&]() { return nullptr; });
-    if ((!al_is_null(a3)) && al_eq(xa_air_v_op_tag(a3), al_sym("var"))) {
-      return al_put(m1, xa_air_v_op_arg1(a3), true);
-    } else {
-      return m1;
-    }
+    return xa_air_opt_l_sbpos_maybe_put(
+      xa_air_opt_l_sbpos_set_put(nz_m, p1),
+      xa_air_opt_l_sbpos_nth_var_name(args, int64_t{3})
+    );
   } else if (al_equal(rtn, "rt_ffi_scan_copy_json_str") ||
     al_equal(rtn, "rt_ffi_parse_i64_to") ||
     al_equal(rtn, "rt_ffi_parse_f64_to") ||
     al_equal(rtn, "rt_ffi_read_leb128_to") ||
     al_equal(rtn, "rt_ffi_read_zigzag_to") ||
     al_equal(rtn, "rt_ffi_read_zigzag_array")) {
-    const auto m1 = al_put(nz_m, p1, true);
-    return xa_air_opt_l_sbpos_maybe_put(m1, xa_air_opt_l_sbpos_nth_var_name(args, int64_t{4}));
+    return xa_air_opt_l_sbpos_maybe_put(
+      xa_air_opt_l_sbpos_set_put(nz_m, p1),
+      xa_air_opt_l_sbpos_nth_var_name(args, int64_t{4})
+    );
   } else if (al_is_str(rtn) &&
     al_string_eq_at(rtn, int64_t{0}, "rt_ffi_") &&
     al_truthy(xa_set_has(
       rtn,
       " rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_f32 rt_ffi_write_f32 rt_ffi_write_leb128 rt_ffi_write_zigzag rt_ffi_write_bytes rt_ffi_write_i64_dec rt_ffi_crc32 rt_ffi_crc32c rt_ffi_xxh64 rt_ffi_find_byte rt_ffi_write_i32_vec rt_ffi_ptr_add "
     ))) {
-    return al_put(nz_m, p1, true);
+    return xa_air_opt_l_sbpos_set_put(nz_m, p1);
   } else {
     return nz_m;
   }
@@ -1827,7 +1884,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never
 /// treated as tagged `val` fixnums, preventing any unboxed-immediate confusion on `l.select` or block edges).
 [[nodiscard]] AlVal xa_air_opt_l_sbpos_op_is_fix_p(auto opnd, [[maybe_unused]] auto ptype, auto fix_v) {
-  return (al_eq(xa_air_v_op_tag(opnd), al_sym("var")) && al_has(fix_v, xa_air_v_op_arg1(opnd)));
+  return al_and(
+    al_eq(xa_air_v_op_tag(opnd), al_sym("var")),
+    [&]() -> AlVal {
+      return xa_air_opt_l_sbpos_set_has_p(fix_v, xa_air_v_op_arg1(opnd));
+    }
+  );
 }
 
 /// True for instruction forms that introduce a fresh provably-fix-tagged value: `l.fix.word`, any
@@ -1874,9 +1936,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     );
   } else if (al_equal(op, "h.refine") || al_equal(op, "h.copy") || al_equal(op, "l.copy")) {
     const auto args = xa_air_inst_args(ins);
-    return (al_is_pair(args) &&
-      al_eq(xa_air_v_op_tag(al_head(args)), al_sym("var")) &&
-      al_has(fix_v, xa_air_v_op_arg1(al_head(args))));
+    return al_and(
+      al_is_pair(args),
+      [&]() -> AlVal {
+        return al_and(
+          al_eq(xa_air_v_op_tag(al_head(args)), al_sym("var")),
+          [&]() -> AlVal {
+            return xa_air_opt_l_sbpos_set_has_p(fix_v, xa_air_v_op_arg1(al_head(args)));
+          }
+        );
+      }
+    );
   } else if (al_equal(op, "l.select")) {
     const auto dsts = xa_air_inst_dsts(ins);
     const auto args = xa_air_inst_args(ins);
@@ -1947,7 +2017,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto p = al_head(params);
     return xa_air_opt_l_sbpos_init_fix_v_params(
       al_tail(params),
-      al_if(al_truthy(xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix")), [&]() { return al_put(acc, xa_air_v_param_name(p), true); }, [&]() { return acc; })
+      al_if(al_truthy(xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix")), [&]() { return xa_air_opt_l_sbpos_set_put(acc, xa_air_v_param_name(p)); }, [&]() { return acc; })
     );
   }
 }
@@ -2091,47 +2161,151 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
-/// Unordered `map-fold` intersection of two boolean fact maps (order-independent, zero `map-keys` sort).
+/// Applies `k1s` delta keys since LCA onto `acc`, keeping `k` iff present in both `m1` and `m2`.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_inter_k1(auto ks, auto m1, auto m2, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    return xa_air_opt_l_sbpos_inter_k1(
+      al_tail(ks),
+      m1,
+      m2,
+      al_if((al_has(m1, k) && al_has(m2, k)), [&]() { return xa_air_opt_l_sbpos_set_put(acc, k); }, [&]() { return xa_air_opt_l_sbpos_set_del(acc, k); })
+    );
+  }
+}
+
+/// Applies `k2s` delta deletions since LCA onto `acc` for keys absent in `m2`.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_inter_k2(auto ks, auto m2, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    return xa_air_opt_l_sbpos_inter_k2(
+      al_tail(ks),
+      m2,
+      al_if(al_has(m2, al_head(ks)), [&]() { return acc; }, [&]() { return xa_air_opt_l_sbpos_set_del(acc, al_head(ks)); })
+    );
+  }
+}
+
+/// Unordered `map-fold` intersection fallback when LCA step cap is exceeded.
 // local
 [[nodiscard]] AlVal xa_air_opt_l_sbpos_map_inter_fold(auto m1, auto other) {
   return al_map_fold([=](auto acc, auto k, [[maybe_unused]] auto _v) -> AlVal {
     if (al_has(other, k)) {
-      return al_put(acc, k, true);
+      return xa_air_opt_l_sbpos_set_put(acc, k);
     } else {
       return acc;
     }
-  }, AlMap{}, m1);
+  }, xa_air_opt_l_sbpos_set_empty(), m1);
 }
 
-/// Computes the key intersection of two boolean fact maps (every value is `t`): an operand contained in the other is
-/// the result as is; otherwise the smaller map's keys are folded.
-[[nodiscard]] AlVal xa_air_opt_l_sbpos_map_inter(auto m1, auto m2) {
-  const auto n1 = al_len(m1);
-  const auto n2 = al_len(m2);
-  if (al_eq(m1, m2)) {
-    return m1;
-  } else if ((n1 == int64_t{0}) || (n2 == int64_t{0})) {
-    return AlMap{};
-  } else if (n1 <= n2) {
-    if (al_truthy(xa_air_v_set_keys_sub_p(m1, m2))) {
-      return m1;
-    } else {
-      return xa_air_opt_l_sbpos_map_inter_fold(m1, m2);
-    }
-  } else if (al_truthy(xa_air_v_set_keys_sub_p(m2, m1))) {
-    return m2;
+/// Computes the key intersection of two persistent-log boolean fact sets in O(delta) via LCA walk.
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_map_inter(auto ps1, auto ps2) {
+  if (al_eq(ps1, ps2)) {
+    return ps1;
   } else {
-    return xa_air_opt_l_sbpos_map_inter_fold(m2, m1);
+    const auto m1 = al_at_c<0>(ps1);
+    const auto m2 = al_at_c<0>(ps2);
+    const auto n1 = al_len(m1);
+    const auto n2 = al_len(m2);
+    if ((n1 == int64_t{0}) || (n2 == int64_t{0})) {
+      return xa_air_opt_l_sbpos_set_empty();
+    } else if (al_eq(m1, m2)) {
+      return ps1;
+    } else {
+      const auto lca = xa_air_opt_lca_walk(
+        al_at_c<1>(ps1),
+        al_at_c<2>(ps1),
+        al_at_c<1>(ps2),
+        al_at_c<2>(ps2),
+        nullptr,
+        nullptr,
+        int64_t{0}
+      );
+      if (al_truthy(al_nth(int64_t{0}, lca))) {
+        const auto blog = al_nth(int64_t{1}, lca);
+        const auto bd = al_nth(int64_t{2}, lca);
+        const auto k1s = al_nth(int64_t{3}, lca);
+        const auto k2s = al_nth(int64_t{4}, lca);
+        const auto base = [&]() -> AlVal {
+          if (al_is_null(k1s) && al_eq(blog, al_at_c<1>(ps1))) {
+            return ps1;
+          } else if (al_is_null(k2s) && al_eq(blog, al_at_c<1>(ps2))) {
+            return ps2;
+          } else if (al_is_null(blog)) {
+            return xa_air_opt_l_sbpos_set_empty();
+          } else {
+            return std::vector<AlVal>{al_at_c<1>(blog), blog, bd};
+          }
+        }();
+        return xa_air_opt_l_sbpos_inter_k2(k2s, m2, xa_air_opt_l_sbpos_inter_k1(k1s, m1, m2, base));
+      } else if (n1 <= n2) {
+        if (al_truthy(xa_air_v_set_keys_sub_p(m1, m2))) {
+          return ps1;
+        } else {
+          return xa_air_opt_l_sbpos_map_inter_fold(m1, m2);
+        }
+      } else if (al_truthy(xa_air_v_set_keys_sub_p(m2, m1))) {
+        return ps2;
+      } else {
+        return xa_air_opt_l_sbpos_map_inter_fold(m2, m1);
+      }
+    }
   }
 }
 
-/// True when two boolean fact maps contain the exact same key set.
-[[nodiscard]] AlVal xa_air_opt_l_sbpos_map_eq_p(auto m1, auto m2) {
-  return al_and(
-    (al_len(m1) == al_len(m2)),
+/// True when every key in `ks` has identical membership in maps `m1` and `m2`.
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_eq_ks_p(auto ks, auto m1, auto m2) {
+  if (al_is_null(ks)) {
+    return true;
+  } else if (!(al_eq(al_has(m1, al_head(ks)), al_has(m2, al_head(ks))))) {
+    return nullptr;
+  } else {
+    return xa_air_opt_l_sbpos_eq_ks_p(al_tail(ks), m1, m2);
+  }
+}
+
+/// True when two persistent-log boolean fact sets contain the exact same key set (O(delta) via LCA).
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_map_eq_p(auto ps1, auto ps2) {
+  return al_or(
+    al_eq(ps1, ps2),
     [&]() -> AlVal {
-      return xa_air_v_set_keys_sub_p(m1, m2);
+      return [&]() -> AlVal {
+        const auto m1 = al_at_c<0>(ps1);
+        const auto m2 = al_at_c<0>(ps2);
+        if (al_eq(m1, m2)) {
+          return true;
+        } else if (!(al_len(m1) == al_len(m2))) {
+          return nullptr;
+        } else if (al_len(m1) == int64_t{0}) {
+          return true;
+        } else {
+          const auto lca = xa_air_opt_lca_walk(
+            al_at_c<1>(ps1),
+            al_at_c<2>(ps1),
+            al_at_c<1>(ps2),
+            al_at_c<2>(ps2),
+            nullptr,
+            nullptr,
+            int64_t{0}
+          );
+          if (al_truthy(al_nth(int64_t{0}, lca))) {
+            return al_and(
+              xa_air_opt_l_sbpos_eq_ks_p(al_nth(int64_t{3}, lca), m1, m2),
+              [&]() -> AlVal {
+                return xa_air_opt_l_sbpos_eq_ks_p(al_nth(int64_t{4}, lca), m1, m2);
+              }
+            );
+          } else {
+            return xa_air_v_set_keys_sub_p(m1, m2);
+          }
+        }
+      }();
     }
   );
 }
@@ -2196,7 +2370,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto d0 = al_if((al_is_pair(dsts) && al_is_null(al_tail(dsts))), [&]() { return xa_air_v_dst_name(al_head(dsts)); }, [&]() { return nullptr; });
     const auto args = xa_air_inst_args(ins);
     const auto attrs = xa_air_inst_attrs(ins);
-    const auto fix_v_2 = al_if(((!al_is_null(d0)) && al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v))), [&]() { return al_put(fix_v, d0, true); }, [&]() { return fix_v; });
+    const auto fix_v_2 = al_if(((!al_is_null(d0)) && al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v))), [&]() { return xa_air_opt_l_sbpos_set_put(fix_v, d0); }, [&]() { return fix_v; });
     if ((!al_is_null(d0)) &&
       al_equal(op, "call.rt") &&
       al_is_pair(args) &&
@@ -2313,10 +2487,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   if (al_is_null(params)) {
     return fix_v;
   } else {
-    const auto pn = xa_air_v_param_name(al_head(params));
     return xa_air_opt_l_sbpos_del_params(
       al_tail(params),
-      al_if(al_has(fix_v, pn), [&]() { return al_del(fix_v, pn); }, [&]() { return fix_v; })
+      xa_air_opt_l_sbpos_set_del(fix_v, xa_air_v_param_name(al_head(params)))
     );
   }
 }
@@ -2336,15 +2509,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return xa_air_opt_l_sbpos_op_is_fix_p(al_head(eargs), pt, old_fix);
       }
     );
-    const auto nf = [&]() -> AlVal {
-      if (al_truthy(ok)) {
-        return al_put(cur_fix, pn, true);
-      } else if (al_has(cur_fix, pn)) {
-        return al_del(cur_fix, pn);
-      } else {
-        return cur_fix;
-      }
-    }();
+    const auto nf = al_if(al_truthy(ok), [&]() { return xa_air_opt_l_sbpos_set_put(cur_fix, pn); }, [&]() { return xa_air_opt_l_sbpos_set_del(cur_fix, pn); });
     return xa_air_opt_l_sbpos_bind_params_loop(al_tail(params), al_tail(eargs), old_fix, nf);
   }
 }
@@ -2409,11 +2574,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       const auto gv = al_get(gt0_m, cn);
       const auto gp = al_if(al_is_null(gv), [&]() { return nullptr; }, [&]() { return al_get(vb_m, gv); });
-      const auto pos1 = al_if(al_is_null(gv), [&]() { return pos_m; }, [&]() { return al_put(pos_m, gv, true); });
-      const auto pv1 = al_if(al_is_null(gp), [&]() { return pos_v; }, [&]() { return al_put(pos_v, gp, true); });
-      const auto nz1 = al_if(al_is_null(gp), [&]() { return nz_v; }, [&]() { return al_put(nz_v, gp, true); });
+      const auto pos1 = al_if(al_is_null(gv), [&]() { return pos_m; }, [&]() { return xa_air_opt_l_sbpos_set_put(pos_m, gv); });
+      const auto pv1 = al_if(al_is_null(gp), [&]() { return pos_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(pos_v, gp); });
+      const auto nz1 = al_if(al_is_null(gp), [&]() { return nz_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(nz_v, gp); });
       const auto fp = al_get(fix_m, cn);
-      const auto fx1 = al_if(al_is_null(fp), [&]() { return fix_v; }, [&]() { return al_put(fix_v, fp, true); });
+      const auto fx1 = al_if(al_is_null(fp), [&]() { return fix_v; }, [&]() { return xa_air_opt_l_sbpos_set_put(fix_v, fp); });
       return al_list(sb, pos1, pv1, nz1, fx1);
     }
   }
@@ -2578,7 +2743,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Entry/handler/unreachable fallback: carries the per-fn `init-fix-v` seeded from (facts fix) params so
 /// immutable parameter facts hold on every reachable block including handlers.
 [[nodiscard]] AlVal xa_air_opt_l_sbpos_bot_init(auto init_fix_v) {
-  return al_list(nullptr, AlMap{}, AlMap{}, AlMap{}, init_fix_v);
+  const auto e = xa_air_opt_l_sbpos_set_empty();
+  return al_list(nullptr, e, e, e, init_fix_v);
 }
 
 /// Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs).
@@ -2599,13 +2765,25 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         insts,
         al_fx_add(i, int64_t{1}),
         n,
-        al_if(al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v)), [&]() { return al_put(fix_v, d0, true); }, [&]() { return fix_v; })
+        al_if(al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v)), [&]() { return xa_air_opt_l_sbpos_set_put(fix_v, d0); }, [&]() { return fix_v; })
       );
     }
   }
 }
 
-/// Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps).
+/// True when any predecessor in `ps` has no computed exit state in `out-m` yet (backedge/cycle on first sweep).
+// local
+[[nodiscard]] AlVal xa_air_opt_l_sbpos_preds_miss_p(auto ps, auto out_m) {
+  if (al_is_null(ps)) {
+    return nullptr;
+  } else if (al_is_null(al_get(out_m, al_head(ps)))) {
+    return true;
+  } else {
+    return xa_air_opt_l_sbpos_preds_miss_p(al_tail(ps), out_m);
+  }
+}
+
+/// Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps; 1 sweep on acyclic CFGs).
 // local
 // !unique: in_m: !map
 [[nodiscard]] AlVal xa_air_opt_l_sbpos_fix_u(auto iter, auto max_iter, auto full_rpo, auto rpo, auto blocks, auto preds, auto blkidx, auto info, auto init_bot, AlMap in_m, auto out_m, auto chg) {
@@ -2634,8 +2812,25 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto b = al_head(rpo);
     const auto ps = al_get(preds, b);
     const auto bparams = al_if((b == int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_blk_params(al_vec_ref(blocks, b)); });
+    const auto is_root = ((b == int64_t{0}) || al_eq(ps, al_sym("handler")) || al_is_null(ps));
+    const auto miss0 = al_and(
+      (iter == int64_t{0}),
+      [&]() -> AlVal {
+        return al_and(
+          (!al_truthy(chg)),
+          [&]() -> AlVal {
+            return al_and(
+              (!al_truthy(is_root)),
+              [&]() -> AlVal {
+                return xa_air_opt_l_sbpos_preds_miss_p(ps, out_m);
+              }
+            );
+          }
+        );
+      }
+    );
     const auto st_in0 = [&]() -> AlVal {
-      if ((b == int64_t{0}) || al_eq(ps, al_sym("handler")) || al_is_null(ps)) {
+      if (al_truthy(is_root)) {
         return init_bot;
       } else {
         const auto m = xa_air_opt_l_sbpos_meet_preds(
@@ -2726,7 +2921,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       init_bot,
       al_if(al_truthy(bchg), [&]() { return al_put(in_m, b, st_in); }, [&]() { return in_m; }),
       al_if(al_truthy(bchg), [&]() { return al_put(out_m, b, out_pair); }, [&]() { return out_m; }),
-      al_or(chg, [&]() -> AlVal { return bchg; })
+      al_or(
+        chg,
+        [&]() -> AlVal {
+          return al_if((iter == int64_t{0}), [&]() { return miss0; }, [&]() { return bchg; });
+        }
+      )
     );
   }
 }
@@ -2980,10 +3180,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       int64_t{0},
       al_len(insts),
       al_nth(int64_t{0}, st),
-      al_nth(int64_t{1}, st),
-      al_nth(int64_t{2}, st),
-      al_nth(int64_t{3}, st),
-      al_nth(int64_t{4}, st),
+      al_at_c<0>(al_nth(int64_t{1}, st)),
+      al_at_c<0>(al_nth(int64_t{2}, st)),
+      al_at_c<0>(al_nth(int64_t{3}, st)),
+      al_at_c<0>(al_nth(int64_t{4}, st)),
       AlMap{},
       info,
       folded_b1,
@@ -3574,7 +3774,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (al_is_null(preds)) {
         return al_cons(blocks, nullptr);
       } else {
-        const auto init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(xa_air_blk_params(al_at_c<0>(blocks)), AlMap{});
+        const auto init_fix_v = xa_air_opt_l_sbpos_init_fix_v_params(
+          xa_air_blk_params(al_at_c<0>(blocks)),
+          xa_air_opt_l_sbpos_set_empty()
+        );
         const auto init_bot = xa_air_opt_l_sbpos_bot_init(init_fix_v);
         const auto fxp = xa_air_opt_l_sbpos_fixpoint(
           int64_t{0},

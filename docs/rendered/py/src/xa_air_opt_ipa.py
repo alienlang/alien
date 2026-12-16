@@ -3336,15 +3336,13 @@ def xa_air_opt_l_post_dce_cascade(blks, blkidx, chg, has_hnd, has_hcase, rem: in
             dr = xa_air_opt_dce_after_prune(pr, (has_hnd if al_truthy(has_hnd) else has_hcase))
             return xa_air_opt_l_post_dce_cascade(head(dr), nth(1, pr), True, has_hnd, has_hcase, al_wrap((rem - 1)))
 
-# Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+# Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`.
 # local
-def xa_be_x64_ovf_del_overlap(keys, off, m):
-    if (keys is None):
+def xa_be_x64_ovf_del_overlap(cur: int, end: int, m):
+    if (cur > end):
         return m
     else:
-        k = head(keys)
-        d = al_wrap((k - off))
-        return xa_be_x64_ovf_del_overlap(tail(keys), off, (map_del(m, k) if ((d > -8) and (d < 8)) else m))
+        return xa_be_x64_ovf_del_overlap(al_wrap((cur + 1)), end, (map_del(m, cur) if (cur in m) else m))
 
 # Collect all local label definitions `(0 lbl)` in `xs` into map `defs`.
 def xa_be_x64_ovf_collect_defs(xs, defs):
@@ -3507,7 +3505,7 @@ def xa_be_x64_ovf_slot_safe_p(op, ins):
 
 # Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
 # local
-def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, defs, reg_m, slot_m, acc, chg):
+def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, defs, reg_m, slot_m, unal, acc, chg):
     if (xs is None):
         return cons((reverse(acc) if al_truthy(chg) else None), chg)
     else:
@@ -3523,45 +3521,57 @@ def xa_be_x64_fwd_imm_ovf_loop(xs, safe_slot_min, defs, reg_m, slot_m, acc, chg)
             offs = head(tk)
             rest = tail(tk)
             if (pairp(offs) and al_truthy(xa_be_x64_r11_dead_at_p(rest, defs))):
-                return xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, defs, map_del(reg_m, 11), slot_m, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), True)
+                return xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, defs, map_del(reg_m, 11), slot_m, unal, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), True)
             else:
-                return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, 11, imm), slot_m, cons(ins, acc), chg)
+                return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, 11, imm), slot_m, unal, cons(ins, acc), chg)
         elif (al_num_eq(op, 142) and
             al_num_eq(nth(1, ins), 5) and
             (nth(2, ins) < 0) and
             (nth(2, ins) >= safe_slot_min)):
             off = nth(2, ins)
             imm = nth(3, ins)
-            sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m)
-            sm1 = (map_put(sm0, off, imm) if al_truthy(xa_air_rt_s_small_p(imm)) else sm0)
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, cons(ins, acc), chg)
+            off_u = al_bool((not al_num_eq((off & 7), 0)))
+            small = xa_air_rt_s_small_p(imm)
+            sm0 = (slot_m if al_num_eq(al_len(slot_m), 0) else ((slot_m if al_truthy(small) else map_del(slot_m, off)) if ((not al_truthy(unal)) and (not al_truthy(off_u))) else xa_be_x64_ovf_del_overlap(al_wrap((off - 7)), al_wrap((off + 7)), slot_m)))
+            sm1 = (map_put(sm0, off, imm) if al_truthy(small) else sm0)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, (
+                (unal if al_truthy(unal) else (small if al_truthy(off_u) else None))
+                if (al_len(sm1) > 0)
+                else None
+            ), cons(ins, acc), chg)
         elif (al_num_eq(op, 3) and
             al_num_eq(nth(1, ins), 5) and
             (nth(2, ins) < 0) and
             (nth(2, ins) >= safe_slot_min)):
             off = nth(2, ins)
             src = nth(3, ins)
-            sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m)
-            sm1 = (map_put(sm0, off, reg_m.get(src)) if (src in reg_m) else sm0)
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, cons(ins, acc), chg)
+            off_u = al_bool((not al_num_eq((off & 7), 0)))
+            hit = al_bool((src in reg_m))
+            sm0 = (slot_m if al_num_eq(al_len(slot_m), 0) else ((slot_m if al_truthy(hit) else map_del(slot_m, off)) if ((not al_truthy(unal)) and (not al_truthy(off_u))) else xa_be_x64_ovf_del_overlap(al_wrap((off - 7)), al_wrap((off + 7)), slot_m)))
+            sm1 = (map_put(sm0, off, reg_m.get(src)) if al_truthy(hit) else sm0)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, (
+                (unal if al_truthy(unal) else (hit if al_truthy(off_u) else None))
+                if (al_len(sm1) > 0)
+                else None
+            ), cons(ins, acc), chg)
         elif (al_num_eq(op, 4) and (not al_num_eq(nth(1, ins), 4)) and (not al_num_eq(nth(1, ins), 5))):
             r = nth(1, ins)
             imm = nth(2, ins)
             rm1 = (map_put(reg_m, r, imm) if al_truthy(xa_air_rt_s_small_p(imm)) else map_del(reg_m, r))
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, rm1, slot_m, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, rm1, slot_m, unal, cons(ins, acc), chg)
         elif (al_num_eq(op, 163) and
             al_num_eq(nth(1, ins), nth(2, ins)) and
             (not al_num_eq(nth(1, ins), 4)) and
             (not al_num_eq(nth(1, ins), 5))):
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, nth(1, ins), 0), slot_m, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, nth(1, ins), 0), slot_m, unal, cons(ins, acc), chg)
         elif (al_num_eq(op, 71) or
             al_num_eq(op, 150) or
             ((al_num_eq(op, 3) or al_num_eq(op, 142)) and (not al_num_eq(nth(1, ins), 5)))):
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, slot_m, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, slot_m, unal, cons(ins, acc), chg)
         elif al_truthy(xa_be_x64_ovf_slot_safe_p(op, ins)):
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, {}, slot_m, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, {}, slot_m, unal, cons(ins, acc), chg)
         else:
-            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, {}, {}, cons(ins, acc), chg)
+            return xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, {}, {}, None, cons(ins, acc), chg)
 
 # Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
 # Zero-alloc 2-bit pre-check for `xa-be-x64-fcmp-br-opt` (bit 0) and `xa-be-x64-xs-dep-break` (bit 1).
@@ -3617,7 +3627,7 @@ def xa_be_x64_fwd_imm_ovf_stores(ir, safe_slot_min):
         return ir
     else:
         defs = xa_be_x64_ovf_collect_defs(ir, {})
-        r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, defs, {}, {}, None, None)
+        r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, defs, {}, {}, None, None, None)
         if al_truthy(tail(r)):
             return head(r)
         else:

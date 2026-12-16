@@ -4256,14 +4256,12 @@ fun xaAirOptLPostDceCascade(blks: Any?, blkidx: Any?, chg: Any?, hasHnd: Any?, h
     }
 }
 
-// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
-private fun xaBeX64OvfDelOverlap(keys: Any?, off: Any?, m: Any?): Any? {
-    if (keys == null) {
+// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)` by probing `[cur..end]`.
+private fun xaBeX64OvfDelOverlap(cur: Long, end: Long, m: Any?): Any? {
+    if (cur > end) {
         return m
     } else {
-        val k = keys.first
-        val d = k - off
-        return xaBeX64OvfDelOverlap(keys.second, off, if (d > -8L && d < 8L) (m - k) else m)
+        return xaBeX64OvfDelOverlap(cur + 1L, end, if (m.containsKey(cur)) (m - cur) else m)
     }
 }
 
@@ -4433,7 +4431,7 @@ private fun xaBeX64OvfSlotSafeP(op: Any?, ins: Any?): Any? {
 }
 
 // Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
-private fun xaBeX64FwdImmOvfLoop(xs: Any?, safeSlotMin: Any?, defs: Any?, regM: Any?, slotM: Any?, acc: Any?, chg: Any?): Any? {
+private fun xaBeX64FwdImmOvfLoop(xs: Any?, safeSlotMin: Any?, defs: Any?, regM: Any?, slotM: Any?, unal: Any?, acc: Any?, chg: Any?): Any? {
     if (xs == null) {
         return Pair(if (chg != null) reverse(acc) else null, chg)
     } else {
@@ -4453,32 +4451,96 @@ private fun xaBeX64FwdImmOvfLoop(xs: Any?, safeSlotMin: Any?, defs: Any?, regM: 
                         defs,
                         (regM - 11L),
                         slotM,
+                        unal,
                         xaBeX64OvfEmitImm150s(reverse(offs), imm, acc),
                         true
                     )
                 } else {
-                    return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, (regM + (11L to imm)), slotM, Pair(ins, acc), chg)
+                    return xaBeX64FwdImmOvfLoop(
+                        r1,
+                        safeSlotMin,
+                        defs,
+                        (regM + (11L to imm)),
+                        slotM,
+                        unal,
+                        Pair(ins, acc),
+                        chg
+                    )
                 }
             }
             (op == 142L && nth(1L, ins) == 5L && nth(2L, ins) < 0L && nth(2L, ins) >= safeSlotMin) -> {
                 val off = nth(2L, ins)
                 val imm = nth(3L, ins)
-                val sm0 = xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM)
-                val sm1 = if (xaAirRtSSmallP(imm) != null) (sm0 + (off to imm)) else sm0
-                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, Pair(ins, acc), chg)
+                val offU = !((off and 7L) == 0L)
+                val small = xaAirRtSSmallP(imm)
+                val sm0 = run {
+                    when {
+                        slotM.size == 0L -> {
+                            slotM
+                        }
+                        (!(unal != null) && !(offU != null)) -> {
+                            if (small != null) {
+                                slotM
+                            } else {
+                                (slotM - off)
+                            }
+                        }
+                        else -> {
+                            xaBeX64OvfDelOverlap(off - 7L, off + 7L, slotM)
+                        }
+                    }
+                }
+                val sm1 = if (small != null) (sm0 + (off to imm)) else sm0
+                return xaBeX64FwdImmOvfLoop(
+                    r1,
+                    safeSlotMin,
+                    defs,
+                    regM,
+                    sm1,
+                    (sm1.size > 0L && (unal != null || (offU != null && small != null))),
+                    Pair(ins, acc),
+                    chg
+                )
             }
             (op == 3L && nth(1L, ins) == 5L && nth(2L, ins) < 0L && nth(2L, ins) >= safeSlotMin) -> {
                 val off = nth(2L, ins)
                 val src = nth(3L, ins)
-                val sm0 = xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM)
-                val sm1 = if (regM.containsKey(src)) (sm0 + (off to regM[src])) else sm0
-                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, sm1, Pair(ins, acc), chg)
+                val offU = !((off and 7L) == 0L)
+                val hit = regM.containsKey(src)
+                val sm0 = run {
+                    when {
+                        slotM.size == 0L -> {
+                            slotM
+                        }
+                        (!(unal != null) && !(offU != null)) -> {
+                            if (hit != null) {
+                                slotM
+                            } else {
+                                (slotM - off)
+                            }
+                        }
+                        else -> {
+                            xaBeX64OvfDelOverlap(off - 7L, off + 7L, slotM)
+                        }
+                    }
+                }
+                val sm1 = if (hit != null) (sm0 + (off to regM[src])) else sm0
+                return xaBeX64FwdImmOvfLoop(
+                    r1,
+                    safeSlotMin,
+                    defs,
+                    regM,
+                    sm1,
+                    (sm1.size > 0L && (unal != null || (offU != null && hit != null))),
+                    Pair(ins, acc),
+                    chg
+                )
             }
             (op == 4L && !(nth(1L, ins) == 4L) && !(nth(1L, ins) == 5L)) -> {
                 val r = nth(1L, ins)
                 val imm = nth(2L, ins)
                 val rm1 = if (xaAirRtSSmallP(imm) != null) (regM + (r to imm)) else (regM - r)
-                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, rm1, slotM, Pair(ins, acc), chg)
+                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, rm1, slotM, unal, Pair(ins, acc), chg)
             }
             (op == 163L && nth(1L, ins) == nth(2L, ins) && !(nth(1L, ins) == 4L) && !(nth(1L, ins) == 5L)) -> {
                 return xaBeX64FwdImmOvfLoop(
@@ -4487,18 +4549,19 @@ private fun xaBeX64FwdImmOvfLoop(xs: Any?, safeSlotMin: Any?, defs: Any?, regM: 
                     defs,
                     (regM + (nth(1L, ins) to 0L)),
                     slotM,
+                    unal,
                     Pair(ins, acc),
                     chg
                 )
             }
             (op == 71L || op == 150L || ((op == 3L || op == 142L) && !(nth(1L, ins) == 5L))) -> {
-                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, slotM, Pair(ins, acc), chg)
+                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, regM, slotM, unal, Pair(ins, acc), chg)
             }
             (xaBeX64OvfSlotSafeP(op, ins)) != null -> {
-                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, emptyMap(), slotM, Pair(ins, acc), chg)
+                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, emptyMap(), slotM, unal, Pair(ins, acc), chg)
             }
             else -> {
-                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, emptyMap(), emptyMap(), Pair(ins, acc), chg)
+                return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, defs, emptyMap(), emptyMap(), null, Pair(ins, acc), chg)
             }
         }
     }
@@ -4556,7 +4619,7 @@ fun xaBeX64FwdImmOvfStores(ir: Any?, safeSlotMin: Any?): Any? {
         return ir
     } else {
         val defs = xaBeX64OvfCollectDefs(ir, emptyMap())
-        val r = xaBeX64FwdImmOvfLoop(ir, safeSlotMin, defs, emptyMap(), emptyMap(), null, null)
+        val r = xaBeX64FwdImmOvfLoop(ir, safeSlotMin, defs, emptyMap(), emptyMap(), null, null, null)
         if (r.second != null) {
             return r.first
         } else {
