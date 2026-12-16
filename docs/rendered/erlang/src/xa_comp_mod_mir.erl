@@ -1476,7 +1476,7 @@ xa_comp_rt_full_fast_loop(Forms, DataRev, RformsRev, KeyM) ->
 
 %% Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 xa_comp_rt_full_fast() ->
-    R = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms(), nil, nil, #{}),
+    R = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms_lazy(), nil, nil, #{}),
     [al_nth(0, R), al_nth(1, R), nil, al_nth(2, R)].
 
 %% Resolve every routine (a raw form, or the name a template-selected runtime carries) to its template byte offset;
@@ -2377,7 +2377,7 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                         true -> nil;
                         false -> xa_comp_tmpl_materialize_all(Tmpl)
                     end,
-                    FullForms = xa_air_rt_full_merged_forms(),
+                    FullForms = xa_air_rt_full_merged_forms_lazy(),
                     Sigs1 = case (Sigs =:= nil orelse Sigs =:= []) of
                         true -> xa_air_rt_scan_mod_sigs(FullForms, xa_air_rt_default_sigs());
                         false -> Sigs
@@ -2391,7 +2391,7 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                         false -> DataMap
                     end,
                     Tasks = xa_air_split_chunks_rr(
-                        xa_air_rt_named_forms(Rforms),
+                        xa_air_rt_w1n_expand_lazy_forms(xa_air_rt_named_forms(Rforms), nil),
                         Nworkers,
                         Id0,
                         10000000,
@@ -2439,7 +2439,7 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
             end;
         false ->
             FullForms_1 = case (Sigs =:= nil orelse Sigs =:= []) of
-                true -> xa_air_rt_full_merged_forms();
+                true -> xa_air_rt_full_merged_forms_lazy();
                 false -> nil
             end,
             Sigs1_1 = case (Sigs =:= nil orelse Sigs =:= []) of
@@ -2455,7 +2455,7 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                 false -> DataMap
             end,
             Res = xa_air_par_rt_lower_compile_loop(
-                xa_air_rt_named_forms(Rforms),
+                xa_air_rt_w1n_expand_lazy_forms(xa_air_rt_named_forms(Rforms), nil),
                 TargetS,
                 Sigs1_1,
                 BcloTbl,

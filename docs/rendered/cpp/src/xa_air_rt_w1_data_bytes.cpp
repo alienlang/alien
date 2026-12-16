@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 33 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 35 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -16940,10 +16940,15 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   );
 }
 
-/// Combined numeric template table for w1_data_bytes routines.
-// local
+/// Combined numeric template table for w1_data_bytes routines (exported for lazy on-demand expansion).
 [[nodiscard]] AlVal xa_air_rt_w1d_bytes_ntbl() {
   return al_append(xa_air_rt_w1d_bntmpl_1(), al_append(xa_air_rt_w1d_bntmpl_2(), al_append(xa_air_rt_w1d_bntmpl_3(), al_append(xa_air_rt_w1d_bntmpl_4(), xa_air_rt_w1d_bntmpl_5()))));
+}
+
+/// Raw compact Group E bytes, typed-vector, and SIMD routine list.
+// local
+[[nodiscard]] AlVal xa_air_rt_w1d_bgrp_all() {
+  return al_append(xa_air_rt_w1d_bgrp_1(), al_append(xa_air_rt_w1d_bgrp_2(), al_append(xa_air_rt_w1d_bgrp_3(), al_append(xa_air_rt_w1d_bgrp_4(), al_append(xa_air_rt_w1d_bgrp_5(), al_append(xa_air_rt_w1d_bgrp_6(), al_append(xa_air_rt_w1d_bgrp_7(), al_append(xa_air_rt_w1d_bgrp_8(), al_append(xa_air_rt_w1d_bgrp_9(), al_append(xa_air_rt_w1d_bgrp_10(), al_append(xa_air_rt_w1d_bgrp_11(), al_append(xa_air_rt_w1d_bgrp_12(), al_append(xa_air_rt_w1d_bgrp_13(), al_append(xa_air_rt_w1d_bgrp_14(), al_append(xa_air_rt_w1d_bgrp_15(), al_append(xa_air_rt_w1d_bgrp_16(), al_append(xa_air_rt_w1d_bgrp_17(), al_append(xa_air_rt_w1d_bgrp_18(), al_append(xa_air_rt_w1d_bgrp_19(), al_append(xa_air_rt_w1d_bgrp_20(), al_append(xa_air_rt_w1d_bgrp_21(), al_append(xa_air_rt_w1d_bgrp_22(), xa_air_rt_w1d_bgrp_23()))))))))))))))))))))));
 }
 
 /// SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
@@ -16956,12 +16961,22 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   );
 }
 
-/// Public export returning the Group E bytes, typed-vector, and SIMD routine bundle.
+/// Public export returning the Group E bytes, typed-vector, and SIMD routine bundle (eagerly expanded).
 [[nodiscard]] AlVal xa_air_rt_w1d_bytes_routines() {
   return xa_air_rt_w1n_expand_list(
-    al_append(xa_air_rt_w1d_bgrp_1(), al_append(xa_air_rt_w1d_bgrp_2(), al_append(xa_air_rt_w1d_bgrp_3(), al_append(xa_air_rt_w1d_bgrp_4(), al_append(xa_air_rt_w1d_bgrp_5(), al_append(xa_air_rt_w1d_bgrp_6(), al_append(xa_air_rt_w1d_bgrp_7(), al_append(xa_air_rt_w1d_bgrp_8(), al_append(xa_air_rt_w1d_bgrp_9(), al_append(xa_air_rt_w1d_bgrp_10(), al_append(xa_air_rt_w1d_bgrp_11(), al_append(xa_air_rt_w1d_bgrp_12(), al_append(xa_air_rt_w1d_bgrp_13(), al_append(xa_air_rt_w1d_bgrp_14(), al_append(xa_air_rt_w1d_bgrp_15(), al_append(xa_air_rt_w1d_bgrp_16(), al_append(xa_air_rt_w1d_bgrp_17(), al_append(xa_air_rt_w1d_bgrp_18(), al_append(xa_air_rt_w1d_bgrp_19(), al_append(xa_air_rt_w1d_bgrp_20(), al_append(xa_air_rt_w1d_bgrp_21(), al_append(xa_air_rt_w1d_bgrp_22(), xa_air_rt_w1d_bgrp_23())))))))))))))))))))))),
+    xa_air_rt_w1d_bgrp_all(),
     xa_air_rt_w1d_bytes_ntbl(),
     xa_air_rt_w1n_stmpl(),
+    nullptr
+  );
+}
+
+/// Lazy Group E bytes, typed-vector, and SIMD routines expanded on demand only when reachable.
+[[nodiscard]] AlVal xa_air_rt_w1d_bytes_routines_lazy() {
+  return xa_air_rt_w1n_lazy_list(
+    xa_air_rt_w1d_bgrp_all(),
+    al_sym("w1d"),
+    xa_air_rt_w1d_bytes_ntbl(),
     nullptr
   );
 }

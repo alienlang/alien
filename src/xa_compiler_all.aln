@@ -62836,12 +62836,12 @@
           pal)
     nil))
 
-;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
-(def xa-air-rt-full-merged-forms ()
+;; Internal helper assembling merged runtime forms with caller-supplied w1n/w1d routine lists (eager or lazy).
+(def- xa-air-rt-full-merged-forms-with (w1n-rs w1d-rs)
   (let* ((dlist (xa-air-rt-full-data-forms))
          (routine-lists (list (xa-air-rt-core-routines)
-                              (xa-air-rt-w1n-routines)
-                              (xa-air-rt-w1d-routines)
+                              w1n-rs
+                              w1d-rs
                               (xa-air-rt-w1s-routines)
                               (xa-air-rt-w1f-routines)
                               (xa-air-rt-w1u-routines)
@@ -62850,6 +62850,14 @@
                               (xa-air-rt-pal-routines)))
          (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
     (xa-append-fast dlist routines)))
+
+;; Assembles and merges all static data and layered routines across core, W1 (num/data/sys), W2 (sb/par), and PAL.
+(def xa-air-rt-full-merged-forms ()
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines) (xa-air-rt-w1d-routines)))
+
+;; Lazy variant keeping w1_num and w1_data_bytes compact routine bodies unexpanded until actually reachable.
+(def xa-air-rt-full-merged-forms-lazy ()
+  (xa-air-rt-full-merged-forms-with (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1d-routines-lazy)))
 
 ;; Adds the arch-specific hand-assembled trampolines (GC, closure call, try/unwind, clone, JIT, longjmp) to a label map.
 (def- xa-air-rt-add-tramp-flat (s (i i64) (n i64) m)
@@ -62885,8 +62893,8 @@
   (let ((ch (xa-air-rt-target-chain target)))
     (and (not (null (xa-air-rt-in-list-p "aarch64" ch)))
          (xa-air-rt-target-apple-p target))))
-;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
-(def xa-air-rt-full-merged-forms-for (target)
+;; Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies).
+(def- xa-air-rt-full-merged-forms-for-opt (target lazy-p)
   (cond
     ((xa-air-rt-target-windows-p target)
      (let* ((data-list (list (xa-air-rt-core-data)
@@ -62900,8 +62908,8 @@
                              (xa-air-rt-pal-data)
                              (xa-air-rt-pal-win-data)))
             (routine-lists (list (xa-air-rt-core-routines)
-                                 (xa-air-rt-w1n-routines)
-                                 (xa-air-rt-w1d-routines)
+                                 (if lazy-p (xa-air-rt-w1n-routines-lazy) (xa-air-rt-w1n-routines))
+                                 (if lazy-p (xa-air-rt-w1d-routines-lazy) (xa-air-rt-w1d-routines))
                                  (xa-air-rt-w1d-aead-nonx64-stubs)
                                  (xa-air-rt-w1d-modexp-nonx64-stubs)
                                  (xa-air-rt-w1s-routines)
@@ -62916,7 +62924,7 @@
             (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
        (xa-append-fast dlist routines)))
     (t
-     (let* ((f0 (xa-air-rt-full-merged-forms))
+     (let* ((f0 (if lazy-p (xa-air-rt-full-merged-forms-lazy) (xa-air-rt-full-merged-forms)))
             (f1 (cond
                   ((xa-air-rt-target-x64-sysv-p target) f0)
                   ((xa-air-rt-target-a64-hw-aead-p target)
@@ -62925,6 +62933,14 @@
                    (xa-append-fast (xa-append-fast f0 (xa-air-rt-w1d-aead-apple-stubs)) (xa-air-rt-w1d-modexp-nonx64-stubs)))
                   (t (xa-append-fast (xa-append-fast f0 (xa-air-rt-w1d-aead-nonx64-stubs)) (xa-air-rt-w1d-modexp-nonx64-stubs))))))
        (if (xa-air-rt-target-x64-sysv-p target) f1 (xa-append-fast f1 (xa-air-rt-pal-ffi-bmi2-nonx64-stubs)))))))
+
+;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
+(def xa-air-rt-full-merged-forms-for (target)
+  (xa-air-rt-full-merged-forms-for-opt target nil))
+
+;; Lazy target-specific merged runtime forms keeping compact w1_num/w1_data_bytes bodies unexpanded until reachable.
+(def xa-air-rt-full-merged-forms-for-lazy (target)
+  (xa-air-rt-full-merged-forms-for-opt target t))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
@@ -62956,7 +62972,7 @@
 
 ;; Returns the complete runtime + trampoline function-label map parsed directly from merged routine headers.
 (def xa-air-rt-full-fn-lbl-map ()
-  (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop (xa-air-rt-full-merged-forms) (map))))
+  (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop (xa-air-rt-full-merged-forms-lazy) (map))))
 
 ;; Populates the builtin-closure table mapping rt_clo_* labels to (target-fn-label arity) descriptors.
 (def xa-air-rt-bclo-add-specs (specs m)
@@ -63595,6 +63611,8 @@
          (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
         ((not (pairp form))
          (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
+        ((eq (car form) 'xa-lazy-rt)
+         (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (xa-air-rt-w1n-expand-lazy-body (list form)) rem) target bclo-tbl acc))
         ((not (xa-air-proper-list-p form))
          (xa-air-rt-raw-scan-body (cons (car form) (cons (cdr form) rem)) target bclo-tbl acc))
         (t
@@ -63714,7 +63732,8 @@
             (xa-air-rt-raw-worklist rest visited alias-m body-m target bclo-tbl)
             (let* ((visited1 (xa-sb-put cname t visited))
                    (bh (xa-sb-get cname body-m))
-                   (refs (if (null bh) nil (xa-air-rt-raw-scan-body (cdr bh) target bclo-tbl nil))))
+                   (refs (if (null bh) nil
+                           (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (cdr bh)) target bclo-tbl nil))))
               (xa-air-rt-raw-worklist (xa-rev-prepend refs rest) visited1 alias-m body-m target bclo-tbl))))))))
 
 ;; Keeps all static data forms and only the reachable raw routine forms selected by pre-lowering tree shaking.
@@ -63725,7 +63744,7 @@
       (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine"))
         (let ((nm (xa-air-rt-routine-name f)))
           (xa-air-rt-raw-filter-forms (cdr forms) visited
-            (if (null (xa-sb-get nm visited)) acc (cons f acc))))
+            (if (null (xa-sb-get nm visited)) acc (cons (xa-air-rt-w1n-expand-if-lazy f) acc))))
         (xa-air-rt-raw-filter-forms (cdr forms) visited (cons f acc))))))
 
 ;; Reports whether target lowers runtime impl arms through the static zero-libc chain (legacy static ELF builds).
@@ -64754,7 +64773,7 @@
 ;; alternatives, and `compact-lib` (or `(compact-lib . alts)`) additionally drops unused error/arena/concurrency roots
 ;; for `--lib` objects. Always preserve complete signatures and the original ABI labels.
 (def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots link-mode index)
-  (let* ((forms (xa-air-rt-full-merged-forms-for target))
+  (let* ((forms (xa-air-rt-full-merged-forms-for-lazy target))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
          (body-m (nth 0 maps))
          (alias-m0 (nth 1 maps))
@@ -65249,7 +65268,7 @@
                                      (xa-sb-get-val key bclo-tbl) nil)))
                           (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
                        (deps (cdr deps))
-                       (t (xa-air-rt-raw-scan-body (xa-sb-get-val canon body-m) target bclo-tbl rest)))))
+                       (t (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (xa-sb-get-val canon body-m)) target bclo-tbl rest)))))
           (xa-air-rt-raw-worklist-indexed next visited1 alias-m body-m target bclo-tbl index))))))
 
 ;; Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
@@ -75849,19 +75868,33 @@
     ((or (null keys) (null vals)) (error "xa-air-rt-w1n-zip: arity mismatch"))
     (t (xa-air-rt-w1n-zip (cdr keys) (cdr vals) (cons (cons (car keys) (car vals)) acc)))))
 
-;; Look up an integer template id in the numeric template table (fail-closed on unknown id).
-(def- xa-air-rt-w1n-num-lookup (tid tbl)
-  (cond
-    ((null tbl) (error "xa-air-rt-w1n: unknown numeric template"))
-    ((fx= (car (car tbl)) tid) (cdr (car tbl)))
-    (t (xa-air-rt-w1n-num-lookup tid (cdr tbl)))))
+;; Populate an O(1) hash map from a numeric template alist.
+(def- xa-air-rt-w1n-fill-nmap (tbl m)
+  (if (null tbl)
+    m
+    (let ((e (car tbl)))
+      (xa-air-rt-w1n-fill-nmap (cdr tbl) (put m (car e) (cdr e))))))
 
-;; Look up a symbol shorthand in the symbol template table (returns nil if absent).
-(def- xa-air-rt-w1n-sym-lookup (sym tbl)
-  (cond
-    ((null tbl) nil)
-    ((eq (car (car tbl)) sym) (cdr (car tbl)))
-    (t (xa-air-rt-w1n-sym-lookup sym (cdr tbl)))))
+;; Look up an integer template id in the O(1) numeric template map (fail-closed on unknown id).
+(def- xa-air-rt-w1n-num-lookup (tid nmap)
+  (let ((e (get nmap tid)))
+    (if (null e)
+      (error "xa-air-rt-w1n: unknown numeric template")
+      e)))
+
+;; Populate a hash map from the symbol shorthand table plus built-in $x0..$x16 tags (O(1) lookup).
+(def- xa-air-rt-w1n-fill-smap (tbl m)
+  (if (null tbl)
+    m
+    (let ((e (car tbl)))
+      (xa-air-rt-w1n-fill-smap (cdr tbl) (put m (car e) (cdr e))))))
+
+;; Build the combined O(1) symbol dispatch map (built-in $x* -> fixnum tag, stbl -> (keys body)).
+(def- xa-air-rt-w1n-make-smap (stbl)
+  (xa-air-rt-w1n-fill-smap stbl
+    (put (put (put (put (put (put (put (put (put (put (put (put (map)
+      '$x0 0) '$x1 1) '$x2 2) '$x3 3) '$x7 7) '$x8 8)
+      '$x9 9) '$x10 10) '$x11 11) '$x12 12) '$x13 13) '$x16 16)))
 
 ;; Prepend reversed acc onto tail in tail position.
 (def- xa-air-rt-w1n-rev-prepend (acc tail)
@@ -75931,59 +75964,63 @@
 ;;   ($x12 x b...) -> (if (!= x 0) b...) | ($x13 x b...) -> (if (== x 0) b...) | ($x16 c a...) -> (if c (tailcall a...))
 ;;   (tid a...) [tid > 0] -> numeric template tid | (-tid a...) [tid > 0] -> chunk-splice tid
 ;;   (-101 x) -> w1n-dlen8 | (-102 dst x d) -> w1n-put-d8 | (-103 r out) -> w1n-swar8-binds
-;; Expand one macro-head form (hd . args) onto pend as (t . new-pend), or nil if not a shorthand head.
-(def- xa-air-rt-w1n-expand-hd (hd args pend ntbl stbl)
+;; Expand one numeric-headed form (hd . args) onto pend.
+(def- xa-air-rt-w1n-expand-num (hd args pend nvec)
   (cond
-    ((numberp hd)
-     (cond
-       ((fx= hd -101) (cons t (cons (xa-air-rt-w1n-dlen8 (car args)) pend)))
-       ((fx= hd -102) (cons t (cons (xa-air-rt-w1n-put-d8 (car args) (car (cdr args)) (car (cdr (cdr args)))) pend)))
-       ((fx= hd -103) (cons t (cons (xa-air-rt-w1n-swar8-binds (car args) (car (cdr args))) pend)))
-       ((fx> hd 0)
-        (let ((e (xa-air-rt-w1n-num-lookup hd ntbl)))
-          (cons t (cons (xa-air-rt-pal-ffi-sub (car (cdr e)) (xa-air-rt-w1n-zip (car e) args nil)) pend))))
-       ((fx< hd 0)
-        (let ((e (xa-air-rt-w1n-num-lookup (fx- 0 hd) ntbl)))
-          (cons t (xa-air-rt-w1n-exp-chunks (car e) (car (cdr e)) args nil pend))))
-       (t (error "xa-air-rt-w1n-expand-hd: template id 0 not allowed in body"))))
-    ((eq hd '$x0)
-     (let ((e (xa-air-rt-w1n-num-lookup (car args) ntbl)))
-       (cons t (cons (xa-air-rt-pal-ffi-sub (car (cdr e)) (xa-air-rt-w1n-zip (car e) (cdr args) nil)) pend))))
-    ((eq hd '$x1)
-     (let ((e (xa-air-rt-w1n-num-lookup (car args) ntbl)))
-       (cons t (xa-air-rt-w1n-exp-rows (car e) (car (cdr e)) (car (cdr args)) nil pend))))
-    ((eq hd '$x2) (cons t (xa-air-rt-w1n-exp-i64-binds args nil pend)))
-    ((eq hd '$x3) (cons t (xa-air-rt-w1n-exp-stores (car args) (cdr args) nil pend)))
-    ((eq hd '$x7) (cons t (xa-air-rt-w1n-exp-params args nil pend)))
-    ((eq hd '$x8) (cons t (cons (cons 'let* (cons (list (cons '$x2 (car args))) (cdr args))) pend)))
-    ((eq hd '$x9) (cons t (cons (cons 'let (cons (list (cons '$x2 (car args))) (cdr args))) pend)))
-    ((eq hd '$x10) (cons t (xa-air-rt-w1n-exp-sets args nil pend)))
-    ((eq hd '$x11) (cons t (cons (list 'if (car args) (cons 'progn (cdr args))) pend)))
-    ((eq hd '$x12) (cons t (cons (cons 'if (cons (list '!= (car args) 0) (cdr args))) pend)))
-    ((eq hd '$x13) (cons t (cons (cons 'if (cons (list '== (car args) 0) (cdr args))) pend)))
-    ((eq hd '$x16) (cons t (cons (list 'if (car args) (cons 'tailcall (cdr args))) pend)))
-    ((symbolp hd)
-     (let ((e (xa-air-rt-w1n-sym-lookup hd stbl)))
-       (if (null e)
-         nil
-         (cons t (cons (xa-air-rt-pal-ffi-sub (car (cdr e)) (xa-air-rt-w1n-zip (car e) args nil)) pend)))))
-    (t nil)))
+    ((fx= hd -101) (cons (xa-air-rt-w1n-dlen8 (car args)) pend))
+    ((fx= hd -102) (cons (xa-air-rt-w1n-put-d8 (car args) (car (cdr args)) (car (cdr (cdr args)))) pend))
+    ((fx= hd -103) (cons (xa-air-rt-w1n-swar8-binds (car args) (car (cdr args))) pend))
+    ((fx> hd 0)
+     (let ((e (xa-air-rt-w1n-num-lookup hd nvec)))
+       (cons (xa-air-rt-pal-ffi-sub (car (cdr e)) (xa-air-rt-w1n-zip (car e) args nil)) pend)))
+    ((fx< hd 0)
+     (let ((e (xa-air-rt-w1n-num-lookup (fx- 0 hd) nvec)))
+       (xa-air-rt-w1n-exp-chunks (car e) (car (cdr e)) args nil pend)))
+    (t (error "xa-air-rt-w1n-expand-hd: template id 0 not allowed in body"))))
 
-;; Iterative tail-recursive S-expression walker expanding w1n template shorthands.
-(def- xa-air-rt-w1n-walk (pend done stk ntbl stbl)
+;; Expand one symbol-shorthand hit (fixnum tag for built-in $x* or (keys body) pair from stbl) onto pend.
+(def- xa-air-rt-w1n-expand-sym (hit args pend nvec)
+  (if (pairp hit)
+    (cons (xa-air-rt-pal-ffi-sub (car (cdr hit)) (xa-air-rt-w1n-zip (car hit) args nil)) pend)
+    (cond
+      ((fx= hit 0)
+       (let ((e (xa-air-rt-w1n-num-lookup (car args) nvec)))
+         (cons (xa-air-rt-pal-ffi-sub (car (cdr e)) (xa-air-rt-w1n-zip (car e) (cdr args) nil)) pend)))
+      ((fx= hit 1)
+       (let ((e (xa-air-rt-w1n-num-lookup (car args) nvec)))
+         (xa-air-rt-w1n-exp-rows (car e) (car (cdr e)) (car (cdr args)) nil pend)))
+      ((fx= hit 2) (xa-air-rt-w1n-exp-i64-binds args nil pend))
+      ((fx= hit 3) (xa-air-rt-w1n-exp-stores (car args) (cdr args) nil pend))
+      ((fx= hit 7) (xa-air-rt-w1n-exp-params args nil pend))
+      ((fx= hit 8) (cons (cons 'let* (cons (list (cons '$x2 (car args))) (cdr args))) pend))
+      ((fx= hit 9) (cons (cons 'let (cons (list (cons '$x2 (car args))) (cdr args))) pend))
+      ((fx= hit 10) (xa-air-rt-w1n-exp-sets args nil pend))
+      ((fx= hit 11) (cons (list 'if (car args) (cons 'progn (cdr args))) pend))
+      ((fx= hit 12) (cons (cons 'if (cons (list '!= (car args) 0) (cdr args))) pend))
+      ((fx= hit 13) (cons (cons 'if (cons (list '== (car args) 0) (cdr args))) pend))
+      (t (cons (list 'if (car args) (cons 'tailcall (cdr args))) pend)))))
+
+;; Iterative tail-recursive S-expression walker expanding w1n template shorthands (O(1) dispatch).
+(def- xa-air-rt-w1n-walk (pend done stk nvec smap)
   (if (null pend)
     (let ((res (reverse done)))
       (if (null stk)
         res
         (let ((fr (car stk)))
-          (xa-air-rt-w1n-walk (car fr) (cons res (cdr fr)) (cdr stk) ntbl stbl))))
+          (xa-air-rt-w1n-walk (car fr) (cons res (cdr fr)) (cdr stk) nvec smap))))
     (let ((el (car pend)) (rest (cdr pend)))
       (if (pairp el)
-        (let ((exp (xa-air-rt-w1n-expand-hd (car el) (cdr el) rest ntbl stbl)))
-          (if (not (null exp))
-            (xa-air-rt-w1n-walk (cdr exp) done stk ntbl stbl)
-            (xa-air-rt-w1n-walk el nil (cons (cons rest done) stk) ntbl stbl)))
-        (xa-air-rt-w1n-walk rest (cons el done) stk ntbl stbl)))))
+        (let ((hd (car el)))
+          (cond
+            ((numberp hd)
+             (xa-air-rt-w1n-walk (xa-air-rt-w1n-expand-num hd (cdr el) rest nvec) done stk nvec smap))
+            ((symbolp hd)
+             (let ((hit (get smap hd)))
+               (if (null hit)
+                 (xa-air-rt-w1n-walk el nil (cons (cons rest done) stk) nvec smap)
+                 (xa-air-rt-w1n-walk (xa-air-rt-w1n-expand-sym hit (cdr el) rest nvec) done stk nvec smap))))
+            (t (xa-air-rt-w1n-walk el nil (cons (cons rest done) stk) nvec smap))))
+        (xa-air-rt-w1n-walk rest (cons el done) stk nvec smap)))))
 
 ;; Normalize a compact noguard routine header (routine name params ret body...) -> full AIR header.
 (def- xa-air-rt-w1n-norm-hdr (r)
@@ -75994,25 +76031,124 @@
         (cons '-> (cons (list (car r3)) (cons '(attrs noguard) (cdr r3))))))))))
 
 ;; Expand one compact routine entry (full, numeric-template, or compact noguard) into full AIR.
-(def- xa-air-rt-w1n-expand-one (it ntbl stbl)
+(def- xa-air-rt-w1n-expand-one (it nvec smap)
   (let* ((a2 (car (cdr (cdr it))))
          (a3 (cdr (cdr (cdr it))))
          (r (cond
               ((and (pairp a3) (eq (car a3) '->)) it)
               ((numberp a2)
-               (let ((e (xa-air-rt-w1n-num-lookup a2 ntbl)))
+               (let ((e (xa-air-rt-w1n-num-lookup a2 nvec)))
                  (xa-air-rt-w1n-norm-hdr
                    (xa-air-rt-pal-ffi-sub (car (cdr e))
                      (xa-air-rt-w1n-zip (car e) (cons (car (cdr it)) a3) nil)))))
               (t (xa-air-rt-w1n-norm-hdr it)))))
-    (xa-air-rt-w1n-walk r nil nil ntbl stbl)))
+    (xa-air-rt-w1n-walk r nil nil nvec smap)))
+
+;; Tail-recursive inner loop over compact routine entries using prebuilt O(1) nvec and smap.
+(def- xa-air-rt-w1n-expand-loop (rs nvec smap acc)
+  (if (null rs)
+    (reverse acc)
+    (xa-air-rt-w1n-expand-loop (cdr rs) nvec smap
+      (cons (xa-air-rt-w1n-expand-one (car rs) nvec smap) acc))))
 
 ;; Public helper expanding a list of compact routine entries onto acc (reversed) in tail position.
 (def xa-air-rt-w1n-expand-list (rs ntbl stbl acc)
+  (let ((nvec (xa-air-rt-w1n-fill-nmap ntbl (map)))
+        (smap (xa-air-rt-w1n-make-smap stbl)))
+    (xa-air-rt-w1n-expand-loop rs nvec smap acc)))
+
+;; Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
+(def- xa-air-rt-w1n-exp-param-list (ps acc)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (if (and (pairp p) (eq (car p) '$x7))
+        (xa-air-rt-w1n-exp-param-list (cdr ps)
+          (xa-air-rt-w1n-rev-prepend (xa-air-rt-w1n-exp-params (cdr p) nil nil) acc))
+        (xa-air-rt-w1n-exp-param-list (cdr ps) (cons p acc))))))
+
+;; Build a valid lazy AIR routine header form (routine name params -> rets [attrs] (xa-lazy-rt kind it)) with zero body walk.
+(def- xa-air-rt-w1n-lazy-one (it kind nvec)
+  (let* ((nm (car (cdr it)))
+         (a2 (car (cdr (cdr it))))
+         (a3 (cdr (cdr (cdr it))))
+         (hdr3 (cond
+                 ((and (pairp a3) (eq (car a3) '->))
+                  (let* ((rets (car (cdr a3)))
+                         (r5 (cdr (cdr a3)))
+                         (at (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (car r5) nil)))
+                    (list a2 rets at)))
+                 ((numberp a2)
+                  (let* ((e (xa-air-rt-w1n-num-lookup a2 nvec))
+                         (b (car (cdr e)))
+                         (b2 (car (cdr (cdr b))))
+                         (b3 (cdr (cdr (cdr b))))
+                         (raw3 (if (and (pairp b3) (eq (car b3) '->))
+                                 (let* ((r5 (cdr (cdr b3)))
+                                        (at (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (car r5) nil)))
+                                   (list b2 (car (cdr b3)) at))
+                                 (list b2 (list (car b3)) '(attrs noguard)))))
+                    (xa-air-rt-pal-ffi-sub raw3 (xa-air-rt-w1n-zip (car e) (cons nm a3) nil))))
+                 (t (list a2 (list (car a3)) '(attrs noguard)))))
+         (ps (xa-air-rt-w1n-exp-param-list (car hdr3) nil))
+         (rets (car (cdr hdr3)))
+         (at (car (cdr (cdr hdr3))))
+         (ltag (list 'xa-lazy-rt kind it)))
+    (if (null at)
+      (list 'routine nm ps '-> rets ltag)
+      (list 'routine nm ps '-> rets at ltag))))
+
+;; Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
+(def- xa-air-rt-w1n-lazy-loop (rs kind nvec acc)
   (if (null rs)
     (reverse acc)
-    (xa-air-rt-w1n-expand-list (cdr rs) ntbl stbl
-      (cons (xa-air-rt-w1n-expand-one (car rs) ntbl stbl) acc))))
+    (xa-air-rt-w1n-lazy-loop (cdr rs) kind nvec
+      (cons (xa-air-rt-w1n-lazy-one (car rs) kind nvec) acc))))
+
+;; Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
+(def xa-air-rt-w1n-lazy-list (rs kind ntbl acc)
+  (let ((nvec (xa-air-rt-w1n-fill-nmap ntbl (map))))
+    (xa-air-rt-w1n-lazy-loop rs kind nvec acc)))
+
+;; Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+(def xa-air-rt-w1n-expand-lazy-tag (ltag)
+  (let* ((kind (car (cdr ltag)))
+         (it (car (cdr (cdr ltag))))
+         (ntbl (if (eq kind 'w1n) (xa-air-rt-w1n-ntbl) (xa-air-rt-w1d-bytes-ntbl)))
+         (nvec (xa-air-rt-w1n-fill-nmap ntbl (map)))
+         (smap (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl))))
+    (xa-air-rt-w1n-expand-one it nvec smap)))
+
+;; Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
+(def- xa-air-rt-w1n-form-lazy-tag (f)
+  (if (and (pairp f) (eq (car f) 'routine))
+    (let ((r5 (cdr (cdr (cdr (cdr (cdr f)))))))
+      (if (null r5)
+        nil
+        (let ((b0 (if (and (pairp (car r5)) (eq (car (car r5)) 'attrs))
+                    (if (pairp (cdr r5)) (car (cdr r5)) nil)
+                    (car r5))))
+          (if (and (pairp b0) (eq (car b0) 'xa-lazy-rt)) b0 nil))))
+    nil))
+
+;; If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged.
+(def xa-air-rt-w1n-expand-if-lazy (f)
+  (let ((lt (xa-air-rt-w1n-form-lazy-tag f)))
+    (if (null lt) f (xa-air-rt-w1n-expand-lazy-tag lt))))
+
+;; If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
+(def xa-air-rt-w1n-expand-lazy-body (b)
+  (if (and (pairp b) (pairp (car b)) (eq (car (car b)) 'xa-lazy-rt))
+    (let* ((full (xa-air-rt-w1n-expand-lazy-tag (car b)))
+           (r5 (cdr (cdr (cdr (cdr (cdr full)))))))
+      (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (cdr r5) r5))
+    b))
+
+;; Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
+(def xa-air-rt-w1n-expand-lazy-forms (fs acc)
+  (if (null fs)
+    (reverse acc)
+    (xa-air-rt-w1n-expand-lazy-forms (cdr fs) (cons (xa-air-rt-w1n-expand-if-lazy (car fs)) acc))))
 
 ;; Numeric AIR routine/sub-form templates (part 1).
 (def- xa-air-rt-w1n-ntmpl-1 ()
@@ -78138,38 +78274,63 @@
             ($x15 (or (and (== vr vm) (or (== even 0) (== vm_tz 0))) (u>= last_rem 5)) vr (+ vr 1))
             (tailcall "rt_w1n_ryu_diet_emit" vr (+ e10 removed) sign buf)))))))
 
+;; Combined numeric template table for w1_num routines (shared with lazy on-demand expansion).
+(def xa-air-rt-w1n-ntbl ()
+  (append (xa-air-rt-w1n-ntmpl-1)
+    (xa-air-rt-w1n-ntmpl-2)))
+
 ;; Public shared symbol shorthand AIR template table reused across w1_num and w1_data_bytes.
 (def xa-air-rt-w1n-stmpl ()
   (xa-air-rt-w1n-stmpl-1))
 
-;; Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
-;; fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
+;; Raw compact f64 ops and u64 format routine group for w1_num.
+(def- xa-air-rt-w1n-grpa-all ()
+  (append (xa-air-rt-w1n-grpa-1)
+    (append (xa-air-rt-w1n-grpa-2)
+      (xa-air-rt-w1n-grpa-3))))
+
+;; Raw compact Ryu formatting routine group for w1_num.
+(def- xa-air-rt-w1n-grpb-all ()
+  (append (xa-air-rt-w1n-grpb-1)
+    (append (xa-air-rt-w1n-grpb-2)
+      (xa-air-rt-w1n-grpb-3))))
+
+;; Raw compact float, vector reduction, BLAS, and diet routine group for w1_num.
+(def- xa-air-rt-w1n-grpc-all ()
+  (append (xa-air-rt-w1n-grpc-1)
+    (append (xa-air-rt-w1n-grpc-2)
+      (append (xa-air-rt-w1n-grpc-3)
+        (append (xa-air-rt-w1n-grpc-4)
+          (append (xa-air-rt-w1n-grpc-5)
+            (append (xa-air-rt-w1n-grpc-6)
+              (append (xa-air-rt-w1n-grpc-7)
+                (append (xa-air-rt-w1n-grpc-8)
+                  (append (xa-air-rt-w1n-grpc-9)
+                    (append (xa-air-rt-w1n-grpc-10)
+                      (append (xa-air-rt-w1n-grpc-11)
+                        (append (xa-air-rt-w1n-grpc-12)
+                          (xa-air-rt-w1n-grpc-13))))))))))))))
+
+;; Public export returning Wave 1 Numerics Alien-S v2 routines (eagerly expanded).
 (def xa-air-rt-w1n-routines ()
-  (let ((ntbl (append (xa-air-rt-w1n-ntmpl-1)
-      (xa-air-rt-w1n-ntmpl-2)))
-        (stbl (xa-air-rt-w1n-stmpl)))
-    (append (xa-air-rt-w1n-expand-list (append (xa-air-rt-w1n-grpa-1)
-      (append (xa-air-rt-w1n-grpa-2)
-      (xa-air-rt-w1n-grpa-3))) ntbl stbl nil)
+  (let ((nvec (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1n-ntbl) (map)))
+        (smap (xa-air-rt-w1n-make-smap (xa-air-rt-w1n-stmpl))))
+    (append (xa-air-rt-w1n-expand-loop (xa-air-rt-w1n-grpa-all) nvec smap nil)
       (cons (xa-air-rt-w1n-parse-fixnum-fast-routine)
         (cons (xa-air-rt-w1n-scan-dec-exp-routine)
-          (append (xa-air-rt-w1n-expand-list (append (xa-air-rt-w1n-grpb-1)
-      (append (xa-air-rt-w1n-grpb-2)
-      (xa-air-rt-w1n-grpb-3))) ntbl stbl nil)
+          (append (xa-air-rt-w1n-expand-loop (xa-air-rt-w1n-grpb-all) nvec smap nil)
             (append (xa-air-rt-w1n-big-routines)
-              (xa-air-rt-w1n-expand-list (append (xa-air-rt-w1n-grpc-1)
-      (append (xa-air-rt-w1n-grpc-2)
-      (append (xa-air-rt-w1n-grpc-3)
-      (append (xa-air-rt-w1n-grpc-4)
-      (append (xa-air-rt-w1n-grpc-5)
-      (append (xa-air-rt-w1n-grpc-6)
-      (append (xa-air-rt-w1n-grpc-7)
-      (append (xa-air-rt-w1n-grpc-8)
-      (append (xa-air-rt-w1n-grpc-9)
-      (append (xa-air-rt-w1n-grpc-10)
-      (append (xa-air-rt-w1n-grpc-11)
-      (append (xa-air-rt-w1n-grpc-12)
-      (xa-air-rt-w1n-grpc-13))))))))))))) ntbl stbl nil))))))))
+              (xa-air-rt-w1n-expand-loop (xa-air-rt-w1n-grpc-all) nvec smap nil))))))))
+
+;; Lazy Wave 1 Numerics routines: valid AIR headers with (xa-lazy-rt w1n it) bodies expanded only when reachable.
+(def xa-air-rt-w1n-routines-lazy ()
+  (let ((nvec (xa-air-rt-w1n-fill-nmap (xa-air-rt-w1n-ntbl) (map))))
+    (append (xa-air-rt-w1n-lazy-loop (xa-air-rt-w1n-grpa-all) 'w1n nvec nil)
+      (cons (xa-air-rt-w1n-parse-fixnum-fast-routine)
+        (cons (xa-air-rt-w1n-scan-dec-exp-routine)
+          (append (xa-air-rt-w1n-lazy-loop (xa-air-rt-w1n-grpb-all) 'w1n nvec nil)
+            (append (xa-air-rt-w1n-big-routines)
+              (xa-air-rt-w1n-lazy-loop (xa-air-rt-w1n-grpc-all) 'w1n nvec nil))))))))
 
 ;;; xa_air_rt_w1_num_big.aln -- M4b Wave 1 Numerics, BigInt half (BigInt core, generic arithmetic, comparisons,
 ;;; unchecked fixnum primitives and number/string conversions). Pure vanilla Stage-0 ALIEN Lisp (xa-air-rt-w1n- namespace).
@@ -81981,8 +82142,8 @@
       (xa-air-rt-w1d-beam-search-routines)
       (xa-air-rt-w1d-code-scan-routines))))
 
-;; Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
-(def xa-air-rt-w1d-routines ()
+;; Internal helper assembling Wave 1 Data routines with caller-supplied bytes routine group (eager or lazy).
+(def- xa-air-rt-w1d-routines-with (bytes-rs)
   (->> (xa-air-rt-w1d-helper-routines)
     (xa-append-fast (xa-air-rt-w1d-map-routines))
     (xa-append-fast (xa-air-rt-w1d-slice-routines))
@@ -81991,7 +82152,7 @@
     (xa-append-fast (xa-air-rt-w1d-pvec-routines))
     (xa-append-fast (xa-air-rt-w1d-u8-2d-routines))
     (xa-append-fast (xa-air-rt-w1d-x64-simd-routines))
-    (xa-append-fast (xa-air-rt-w1d-bytes-routines))
+    (xa-append-fast bytes-rs)
     (xa-append-fast (xa-air-rt-w1d-html-scan-routines))
     (xa-append-fast (xa-air-rt-w1d-beam))
     (xa-append-fast (xa-air-rt-w1d-rng))
@@ -82004,6 +82165,14 @@
                         '($x0 $x1 $x2 $x3)
                         (xa-air-rt-w1d-hmac-routines) (xa-air-rt-w1d-sha1-routines) (xa-air-rt-w1d-modexp-routines) (xa-air-rt-w1d-siv-routines))
                       (xa-air-rt-w1d-zc-crypto-routines))))))
+
+;; Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
+(def xa-air-rt-w1d-routines ()
+  (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-bytes-routines)))
+
+;; Lazy Wave 1 Data routines keeping Group E bytes routines unexpanded until actually reachable.
+(def xa-air-rt-w1d-routines-lazy ()
+  (xa-air-rt-w1d-routines-with (xa-air-rt-w1d-bytes-routines-lazy)))
 
 ;;; ============================================================================
 ;;; xa_air_rt_w1_data_hamt_a.aln - M4b Wave 1 Data, Group B (part 1 of 2)
@@ -94025,22 +94194,17 @@
     (routine "rt_w1x_f64_mask_lt_avx" 11 (vgt vth x0) (vgt vth x1) (vgt vth x2) (vgt vth x3) f<)
     (routine "rt_w1x_f64_mask_gt_avx" 11 (vgt x0 vth) (vgt x1 vth) (vgt x2 vth) (vgt x3 vth) f>)))
 
-;; Combined numeric template table for w1_data_bytes routines.
-(def- xa-air-rt-w1d-bytes-ntbl ()
+;; Combined numeric template table for w1_data_bytes routines (exported for lazy on-demand expansion).
+(def xa-air-rt-w1d-bytes-ntbl ()
   (append (xa-air-rt-w1d-bntmpl-1)
       (append (xa-air-rt-w1d-bntmpl-2)
       (append (xa-air-rt-w1d-bntmpl-3)
       (append (xa-air-rt-w1d-bntmpl-4)
       (xa-air-rt-w1d-bntmpl-5))))))
 
-;; SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
-(def xa-air-rt-w1d-simd-mask-f64 ()
-  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-mgrp-1)
-    (xa-air-rt-w1d-bytes-ntbl) (xa-air-rt-w1n-stmpl) nil))
-
-;; Public export returning the Group E bytes, typed-vector, and SIMD routine bundle.
-(def xa-air-rt-w1d-bytes-routines ()
-  (xa-air-rt-w1n-expand-list (append (xa-air-rt-w1d-bgrp-1)
+;; Raw compact Group E bytes, typed-vector, and SIMD routine list.
+(def- xa-air-rt-w1d-bgrp-all ()
+  (append (xa-air-rt-w1d-bgrp-1)
       (append (xa-air-rt-w1d-bgrp-2)
       (append (xa-air-rt-w1d-bgrp-3)
       (append (xa-air-rt-w1d-bgrp-4)
@@ -94062,8 +94226,21 @@
       (append (xa-air-rt-w1d-bgrp-20)
       (append (xa-air-rt-w1d-bgrp-21)
       (append (xa-air-rt-w1d-bgrp-22)
-      (xa-air-rt-w1d-bgrp-23)))))))))))))))))))))))
+      (xa-air-rt-w1d-bgrp-23))))))))))))))))))))))))
+
+;; SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
+(def xa-air-rt-w1d-simd-mask-f64 ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-mgrp-1)
     (xa-air-rt-w1d-bytes-ntbl) (xa-air-rt-w1n-stmpl) nil))
+
+;; Public export returning the Group E bytes, typed-vector, and SIMD routine bundle (eagerly expanded).
+(def xa-air-rt-w1d-bytes-routines ()
+  (xa-air-rt-w1n-expand-list (xa-air-rt-w1d-bgrp-all)
+    (xa-air-rt-w1d-bytes-ntbl) (xa-air-rt-w1n-stmpl) nil))
+
+;; Lazy Group E bytes, typed-vector, and SIMD routines expanded on demand only when reachable.
+(def xa-air-rt-w1d-bytes-routines-lazy ()
+  (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-bgrp-all) 'w1d (xa-air-rt-w1d-bytes-ntbl) nil))
 
 ;;; ============================================================================
 ;;; xa_air_rt_w1_data_poly.aln - M4b Wave 1 Data, Group G
@@ -315624,7 +315801,7 @@ gI U2 ^ !gI0 xA8w
     nil
     (let* ((nm (car ks))
            (bh (if (xa-be-wasm-generic-f64-hub-p nm) nil (xa-sb-get nm body-m)))
-           (refs (if (null bh) nil (xa-air-rt-raw-scan-body (cdr bh) td bclo-tbl nil))))
+           (refs (if (null bh) nil (xa-air-rt-raw-scan-body (xa-air-rt-w1n-expand-lazy-body (cdr bh)) td bclo-tbl nil))))
       (if (or (xa-air-v-in-list-p "rt_f64_box" refs) (xa-air-v-in-list-p "rt_w1d_f64_box" refs))
         t
         (xa-be-wasm-raw-has-f64-prod-p (cdr ks) body-m td bclo-tbl)))))
@@ -315837,7 +316014,8 @@ gI U2 ^ !gI0 xA8w
       (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine"))
         (let* ((nm (xa-air-rt-routine-name f))
                (keep (and (not (null (get vis nm))) (eq (not (null (get ovr-set nm))) want-ovr))))
-          (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr (if keep (cons f acc) acc)))
+          (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr
+            (if keep (cons (xa-air-rt-w1n-expand-if-lazy f) acc) acc)))
         (xa-be-wasm-pick-forms (cdr forms) vis ovr-set want-ovr acc)))))
 
 ;; Collect visited own/override forms from `form-m` in deterministic order `names` (deduplicated via `seen`).
@@ -316117,7 +316295,7 @@ gI U2 ^ !gI0 xA8w
 (def- xa-be-wasm-build-rt-general (td cmod roots own-base bclo-refs0 bclo-tbl caps0 ffi-fix-p mcu-p)
   (let* ((wo (nth 8 td))
          (compact-p (and (not (null wo)) (not (null (get wo "compact")))))
-         (forms (xa-air-rt-full-merged-forms-for td))
+         (forms (xa-air-rt-full-merged-forms-for-lazy td))
          (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-be-wasm-intrinsic-sigs (xa-air-rt-default-sigs)) nil (map)))
          (st0 (list (nth 0 maps) (nth 1 maps) (nth 2 maps) (nth 4 maps) (map) (map)))
          (rt-full-set (nth 0 maps))
@@ -444620,7 +444798,7 @@ gI U2 ^ !gI0 xA8w
 
 ;; Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 (def xa-comp-rt-full-fast ()
-  (let ((r (xa-comp-rt-full-fast-loop (xa-air-rt-full-merged-forms) nil nil (map))))
+  (let ((r (xa-comp-rt-full-fast-loop (xa-air-rt-full-merged-forms-lazy) nil nil (map))))
     (list (nth 0 r) (nth 1 r) nil (nth 2 r))))
 
 ;; Resolve every routine (a raw form, or the name a template-selected runtime carries) to its template byte offset;
@@ -444911,11 +445089,11 @@ gI U2 ^ !gI0 xA8w
               (if collect-bc-p (xa-air-rr-unchunk-loop (nth 2 sr) 0 n nworkers nil) nil)))
           (let* ((cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
                  (tmpl-full (if (null tmpl) nil (xa-comp-tmpl-materialize-all tmpl)))
-                 (full-forms (xa-air-rt-full-merged-forms))
+                 (full-forms (xa-air-rt-full-merged-forms-lazy))
                  (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
                  (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
                  (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
-                 (tasks (xa-air-split-chunks-rr (xa-air-rt-named-forms rforms) nworkers id0 10000000 cmodw
+                 (tasks (xa-air-split-chunks-rr (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) nworkers id0 10000000 cmodw
                           flm1 dm1 sigs1 (list target-s bclo-tbl tmpl-full (xa-air-rt-fpre-table))))
                  (res-vec (if (fx= nworkers 1)
                             (vec (xa-air-par-rt-lower-compile-chunk (at tasks 0)))
@@ -444933,11 +445111,11 @@ gI U2 ^ !gI0 xA8w
               (if (null bclo-tbl)
                 nil
                 (xa-air-rr-unchunk-loop (xa-air-rr-chunk-vecs-loop res-vec 0 nil) 0 n nworkers nil))))))
-      (let* ((full-forms (if (null sigs) (xa-air-rt-full-merged-forms) nil))
+      (let* ((full-forms (if (null sigs) (xa-air-rt-full-merged-forms-lazy) nil))
              (sigs1 (if (null sigs) (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)) sigs))
              (flm1 (if (null sigs) (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))) fn-lbl-map))
              (dm1 (if (null data-map) (xa-be-x64-build-data-map-loop mod-data (map)) data-map))
-             (res (xa-air-par-rt-lower-compile-loop (xa-air-rt-named-forms rforms) target-s sigs1 bclo-tbl
+             (res (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms (xa-air-rt-named-forms rforms) nil) target-s sigs1 bclo-tbl
                     flm1 dm1 cmod sst0 nil (xa-air-ra-target-x64) nil nil)))
         (list (car res) (nth 1 res) (nth 3 res))))))
 
@@ -452063,12 +452241,12 @@ gI U2 ^ !gI0 xA8w
          (starts (xa-comp-rt-tmpl-starts rt-rforms tmpl m0 nil))
          (res (if (not (null starts))
                 (xa-comp-rt-tmpl-chunk-loop starts (xa-cmod-xcmid m0) m0 0 nil nil nil nil tmpl)
-                (let* ((full-forms (xa-air-rt-full-merged-forms))
+                (let* ((full-forms (xa-air-rt-full-merged-forms-lazy))
                        (sigs (xa-air-rt-scan-mod-sigs full-forms (xa-air-rt-default-sigs)))
                        (full-lbl-map (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop full-forms (map))))
                        (rt-dm (xa-be-x64-build-data-map-loop rt-data (map)))
                        (target (xa-air-ra-target-x64)))
-                  (xa-air-par-rt-lower-compile-loop rt-rforms "x86-64" sigs nil full-lbl-map rt-dm m0
+                  (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms rt-rforms nil) "x86-64" sigs nil full-lbl-map rt-dm m0
                     (xa-stream-new 0 nil) nil target nil tmpl))))
          (mf (nth 0 res))
          (csst (nth 1 res))

@@ -1159,7 +1159,7 @@ pub fn xa_comp_rt_full_fast_loop(forms: Val, data_rev: Val, rforms_rev: Val, key
 
 /// Fast replacement for `xa-air-rt-full-raw-and-lbl-map` returning `(data rforms nil key-map)` in one pass (sigs lazy).
 pub fn xa_comp_rt_full_fast() -> Val {
-    let r = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms(), None, None, HashMap::new());
+    let r = xa_comp_rt_full_fast_loop(xa_air_rt_full_merged_forms_lazy(), None, None, HashMap::new());
     vec![nth(0, r), nth(1, r), None, nth(2, r)]
 }
 
@@ -1869,7 +1869,7 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
         } else {
             let cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
             let tmpl_full = (if tmpl.is_none() { None } else { xa_comp_tmpl_materialize_all(tmpl) });
-            let full_forms = xa_air_rt_full_merged_forms();
+            let full_forms = xa_air_rt_full_merged_forms_lazy();
             let sigs1 = if sigs.is_none() {
                 xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs())
             } else {
@@ -1885,7 +1885,7 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
             } else {
                 data_map
             };
-            let tasks = xa_air_split_chunks_rr(xa_air_rt_named_forms(rforms), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, vec![target_s, bclo_tbl, tmpl_full, xa_air_rt_fpre_table()]);
+            let tasks = xa_air_split_chunks_rr(xa_air_rt_w1n_expand_lazy_forms(xa_air_rt_named_forms(rforms), None), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, vec![target_s, bclo_tbl, tmpl_full, xa_air_rt_fpre_table()]);
             let res_vec = if (nworkers == 1) {
                 vec![xa_air_par_rt_lower_compile_chunk(al_at(tasks, 0))]
             } else {
@@ -1925,7 +1925,7 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
             ]
         }
     } else {
-        let full_forms = (if sigs.is_none() { xa_air_rt_full_merged_forms() } else { None });
+        let full_forms = (if sigs.is_none() { xa_air_rt_full_merged_forms_lazy() } else { None });
         let sigs1 = if sigs.is_none() {
             xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs())
         } else {
@@ -1941,7 +1941,7 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
         } else {
             data_map
         };
-        let res = xa_air_par_rt_lower_compile_loop(xa_air_rt_named_forms(rforms), target_s, sigs1, bclo_tbl, flm1, dm1, cmod, sst0, None, xa_air_ra_target_x64(), None, None);
+        let res = xa_air_par_rt_lower_compile_loop(xa_air_rt_w1n_expand_lazy_forms(xa_air_rt_named_forms(rforms), None), target_s, sigs1, bclo_tbl, flm1, dm1, cmod, sst0, None, xa_air_ra_target_x64(), None, None);
         vec![head(res), nth(1, res), nth(3, res)]
     }
 }

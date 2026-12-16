@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 74 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -668,28 +668,43 @@ function xaAirRtW1nZip(keys, vals, acc) {
   }
 }
 
-/** Look up an integer template id in the numeric template table (fail-closed on unknown id). */
+/** Populate an O(1) hash map from a numeric template alist. */
 // local
-function xaAirRtW1nNumLookup(tid, tbl) {
+function xaAirRtW1nFillNmap(tbl, m) {
   if ((tbl === null)) {
-    throw new Error("xa-air-rt-w1n: unknown numeric template");
-  } else if ((head(head(tbl)) === tid)) {
-    return tail(head(tbl));
+    return m;
   } else {
-    return xaAirRtW1nNumLookup(tid, tail(tbl));
+    const e = head(tbl);
+    return xaAirRtW1nFillNmap(tail(tbl), mapPut(m, head(e), tail(e)));
   }
 }
 
-/** Look up a symbol shorthand in the symbol template table (returns nil if absent). */
+/** Look up an integer template id in the O(1) numeric template map (fail-closed on unknown id). */
 // local
-function xaAirRtW1nSymLookup(sym_2, tbl) {
-  if ((tbl === null)) {
-    return null;
-  } else if (al_eq(head(head(tbl)), sym_2)) {
-    return tail(head(tbl));
+function xaAirRtW1nNumLookup(tid, nmap) {
+  const e = (nmap.get(tid) ?? null);
+  if ((e === null)) {
+    throw new Error("xa-air-rt-w1n: unknown numeric template");
   } else {
-    return xaAirRtW1nSymLookup(sym_2, tail(tbl));
+    return e;
   }
+}
+
+/** Populate a hash map from the symbol shorthand table plus built-in $x0..$x16 tags (O(1) lookup). */
+// local
+function xaAirRtW1nFillSmap(tbl, m) {
+  if ((tbl === null)) {
+    return m;
+  } else {
+    const e = head(tbl);
+    return xaAirRtW1nFillSmap(tail(tbl), mapPut(m, head(e), tail(e)));
+  }
+}
+
+/** Build the combined O(1) symbol dispatch map (built-in $x* -> fixnum tag, stbl -> (keys body)). */
+// local
+function xaAirRtW1nMakeSmap(stbl) {
+  return xaAirRtW1nFillSmap(stbl, mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(new Map(), sym("$x0"), 0n), sym("$x1"), 1n), sym("$x2"), 2n), sym("$x3"), 3n), sym("$x7"), 7n), sym("$x8"), 8n), sym("$x9"), 9n), sym("$x10"), 10n), sym("$x11"), 11n), sym("$x12"), 12n), sym("$x13"), 13n), sym("$x16"), 16n));
 }
 
 /** Prepend reversed acc onto tail in tail position. */
@@ -797,87 +812,93 @@ function xaAirRtW1nExpChunks(keys, body, args, acc, rest) {
  *   ($x12 x b...) -> (if (!= x 0) b...) | ($x13 x b...) -> (if (== x 0) b...) | ($x16 c a...) -> (if c (tailcall a...))
  *   (tid a...) [tid > 0] -> numeric template tid | (-tid a...) [tid > 0] -> chunk-splice tid
  *   (-101 x) -> w1n-dlen8 | (-102 dst x d) -> w1n-put-d8 | (-103 r out) -> w1n-swar8-binds
- * Expand one macro-head form (hd . args) onto pend as (t . new-pend), or nil if not a shorthand head.
+ * Expand one numeric-headed form (hd . args) onto pend.
  */
 // local
-function xaAirRtW1nExpandHd(hd, args, pend, ntbl, stbl) {
-  if (numberp(hd)) {
-    if ((hd === -101n)) {
-      return cons(true, cons(xaAirRtW1nDlen8(head(args)), pend));
-    } else if ((hd === -102n)) {
-      return cons(true, cons(xaAirRtW1nPutD8(head(args), head(tail(args)), head(tail(tail(args)))), pend));
-    } else if ((hd === -103n)) {
-      return cons(true, cons(xaAirRtW1nSwar8Binds(head(args), head(tail(args))), pend));
-    } else if ((hd > 0n)) {
-      const e = xaAirRtW1nNumLookup(hd, ntbl);
-      return cons(true, cons(xaAirRtPalFfiSub(head(tail(e)), xaAirRtW1nZip(head(e), args, null)), pend));
-    } else if ((hd < 0n)) {
-      const e = xaAirRtW1nNumLookup(al_wrap((0n - hd)), ntbl);
-      return cons(true, xaAirRtW1nExpChunks(head(e), head(tail(e)), args, null, pend));
-    } else {
-      throw new Error("xa-air-rt-w1n-expand-hd: template id 0 not allowed in body");
-    }
-  } else if (al_eq(hd, sym("$x0"))) {
-    const e = xaAirRtW1nNumLookup(head(args), ntbl);
-    return cons(true, cons(xaAirRtPalFfiSub(head(tail(e)), xaAirRtW1nZip(head(e), tail(args), null)), pend));
-  } else if (al_eq(hd, sym("$x1"))) {
-    const e = xaAirRtW1nNumLookup(head(args), ntbl);
-    return cons(true, xaAirRtW1nExpRows(head(e), head(tail(e)), head(tail(args)), null, pend));
-  } else if (al_eq(hd, sym("$x2"))) {
-    return cons(true, xaAirRtW1nExpI64Binds(args, null, pend));
-  } else if (al_eq(hd, sym("$x3"))) {
-    return cons(true, xaAirRtW1nExpStores(head(args), tail(args), null, pend));
-  } else if (al_eq(hd, sym("$x7"))) {
-    return cons(true, xaAirRtW1nExpParams(args, null, pend));
-  } else if (al_eq(hd, sym("$x8"))) {
-    return cons(true, cons(cons(sym("let*"), cons([cons(sym("$x2"), head(args))], tail(args))), pend));
-  } else if (al_eq(hd, sym("$x9"))) {
-    return cons(true, cons(cons(sym("let"), cons([cons(sym("$x2"), head(args))], tail(args))), pend));
-  } else if (al_eq(hd, sym("$x10"))) {
-    return cons(true, xaAirRtW1nExpSets(args, null, pend));
-  } else if (al_eq(hd, sym("$x11"))) {
-    return cons(true, cons([sym("if"), head(args), cons(sym("progn"), tail(args))], pend));
-  } else if (al_eq(hd, sym("$x12"))) {
-    return cons(true, cons(cons(sym("if"), cons([sym("!="), head(args), 0n], tail(args))), pend));
-  } else if (al_eq(hd, sym("$x13"))) {
-    return cons(true, cons(cons(sym("if"), cons([sym("=="), head(args), 0n], tail(args))), pend));
-  } else if (al_eq(hd, sym("$x16"))) {
-    return cons(true, cons([sym("if"), head(args), cons(sym("tailcall"), tail(args))], pend));
-  } else if (symbolp(hd)) {
-    const e = xaAirRtW1nSymLookup(hd, stbl);
-    if ((e === null)) {
-      return null;
-    } else {
-      return cons(true, cons(xaAirRtPalFfiSub(head(tail(e)), xaAirRtW1nZip(head(e), args, null)), pend));
-    }
+function xaAirRtW1nExpandNum(hd, args, pend, nvec) {
+  if ((hd === -101n)) {
+    return cons(xaAirRtW1nDlen8(head(args)), pend);
+  } else if ((hd === -102n)) {
+    return cons(xaAirRtW1nPutD8(head(args), head(tail(args)), head(tail(tail(args)))), pend);
+  } else if ((hd === -103n)) {
+    return cons(xaAirRtW1nSwar8Binds(head(args), head(tail(args))), pend);
+  } else if ((hd > 0n)) {
+    const e = xaAirRtW1nNumLookup(hd, nvec);
+    return cons(xaAirRtPalFfiSub(head(tail(e)), xaAirRtW1nZip(head(e), args, null)), pend);
+  } else if ((hd < 0n)) {
+    const e = xaAirRtW1nNumLookup(al_wrap((0n - hd)), nvec);
+    return xaAirRtW1nExpChunks(head(e), head(tail(e)), args, null, pend);
   } else {
-    return null;
+    throw new Error("xa-air-rt-w1n-expand-hd: template id 0 not allowed in body");
   }
 }
 
-/** Iterative tail-recursive S-expression walker expanding w1n template shorthands. */
+/** Expand one symbol-shorthand hit (fixnum tag for built-in $x* or (keys body) pair from stbl) onto pend. */
 // local
-function xaAirRtW1nWalk(pend, done, stk, ntbl, stbl) {
+function xaAirRtW1nExpandSym(hit, args, pend, nvec) {
+  if (pairp(hit)) {
+    return cons(xaAirRtPalFfiSub(head(tail(hit)), xaAirRtW1nZip(head(hit), args, null)), pend);
+  } else {
+    if ((hit === 0n)) {
+      const e = xaAirRtW1nNumLookup(head(args), nvec);
+      return cons(xaAirRtPalFfiSub(head(tail(e)), xaAirRtW1nZip(head(e), tail(args), null)), pend);
+    } else if ((hit === 1n)) {
+      const e = xaAirRtW1nNumLookup(head(args), nvec);
+      return xaAirRtW1nExpRows(head(e), head(tail(e)), head(tail(args)), null, pend);
+    } else if ((hit === 2n)) {
+      return xaAirRtW1nExpI64Binds(args, null, pend);
+    } else if ((hit === 3n)) {
+      return xaAirRtW1nExpStores(head(args), tail(args), null, pend);
+    } else if ((hit === 7n)) {
+      return xaAirRtW1nExpParams(args, null, pend);
+    } else if ((hit === 8n)) {
+      return cons(cons(sym("let*"), cons([cons(sym("$x2"), head(args))], tail(args))), pend);
+    } else if ((hit === 9n)) {
+      return cons(cons(sym("let"), cons([cons(sym("$x2"), head(args))], tail(args))), pend);
+    } else if ((hit === 10n)) {
+      return xaAirRtW1nExpSets(args, null, pend);
+    } else if ((hit === 11n)) {
+      return cons([sym("if"), head(args), cons(sym("progn"), tail(args))], pend);
+    } else if ((hit === 12n)) {
+      return cons(cons(sym("if"), cons([sym("!="), head(args), 0n], tail(args))), pend);
+    } else if ((hit === 13n)) {
+      return cons(cons(sym("if"), cons([sym("=="), head(args), 0n], tail(args))), pend);
+    } else {
+      return cons([sym("if"), head(args), cons(sym("tailcall"), tail(args))], pend);
+    }
+  }
+}
+
+/** Iterative tail-recursive S-expression walker expanding w1n template shorthands (O(1) dispatch). */
+// local
+function xaAirRtW1nWalk(pend, done, stk, nvec, smap) {
   if ((pend === null)) {
     const res = reverse(done);
     if ((stk === null)) {
       return res;
     } else {
       const fr = head(stk);
-      return xaAirRtW1nWalk(head(fr), cons(res, tail(fr)), tail(stk), ntbl, stbl);
+      return xaAirRtW1nWalk(head(fr), cons(res, tail(fr)), tail(stk), nvec, smap);
     }
   } else {
     const el = head(pend);
     const rest = tail(pend);
     if (pairp(el)) {
-      const exp = xaAirRtW1nExpandHd(head(el), tail(el), rest, ntbl, stbl);
-      if ((!(exp === null))) {
-        return xaAirRtW1nWalk(tail(exp), done, stk, ntbl, stbl);
+      const hd = head(el);
+      if (numberp(hd)) {
+        return xaAirRtW1nWalk(xaAirRtW1nExpandNum(hd, tail(el), rest, nvec), done, stk, nvec, smap);
+      } else if (symbolp(hd)) {
+        const hit = (smap.get(hd) ?? null);
+        if ((hit === null)) {
+          return xaAirRtW1nWalk(el, null, cons(cons(rest, done), stk), nvec, smap);
+        } else {
+          return xaAirRtW1nWalk(xaAirRtW1nExpandSym(hit, tail(el), rest, nvec), done, stk, nvec, smap);
+        }
       } else {
-        return xaAirRtW1nWalk(el, null, cons(cons(rest, done), stk), ntbl, stbl);
+        return xaAirRtW1nWalk(el, null, cons(cons(rest, done), stk), nvec, smap);
       }
     } else {
-      return xaAirRtW1nWalk(rest, cons(el, done), stk, ntbl, stbl);
+      return xaAirRtW1nWalk(rest, cons(el, done), stk, nvec, smap);
     }
   }
 }
@@ -904,22 +925,167 @@ function xaAirRtW1nNormHdr(r) {
 
 /** Expand one compact routine entry (full, numeric-template, or compact noguard) into full AIR. */
 // local
-function xaAirRtW1nExpandOne(it, ntbl, stbl) {
+function xaAirRtW1nExpandOne(it, nvec, smap) {
   const a2 = head(tail(tail(it)));
   const a3 = tail(tail(tail(it)));
   const r = ((pairp(a3) && al_eq(head(a3), sym("->"))) ? it : (numberp(a2) ? (() => {
-    const e = xaAirRtW1nNumLookup(a2, ntbl);
+    const e = xaAirRtW1nNumLookup(a2, nvec);
     return xaAirRtW1nNormHdr(xaAirRtPalFfiSub(head(tail(e)), xaAirRtW1nZip(head(e), cons(head(tail(it)), a3), null)));
   })() : xaAirRtW1nNormHdr(it)));
-  return xaAirRtW1nWalk(r, null, null, ntbl, stbl);
+  return xaAirRtW1nWalk(r, null, null, nvec, smap);
+}
+
+/** Tail-recursive inner loop over compact routine entries using prebuilt O(1) nvec and smap. */
+// local
+function xaAirRtW1nExpandLoop(rs, nvec, smap, acc) {
+  if ((rs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1nExpandLoop(tail(rs), nvec, smap, cons(xaAirRtW1nExpandOne(head(rs), nvec, smap), acc));
+  }
 }
 
 /** Public helper expanding a list of compact routine entries onto acc (reversed) in tail position. */
 function xaAirRtW1nExpandList(rs, ntbl, stbl, acc) {
+  const nvec = xaAirRtW1nFillNmap(ntbl, new Map());
+  const smap = xaAirRtW1nMakeSmap(stbl);
+  return xaAirRtW1nExpandLoop(rs, nvec, smap, acc);
+}
+
+/** Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body. */
+// local
+function xaAirRtW1nExpParamList(ps, acc) {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && al_eq(head(p), sym("$x7")))) {
+      return xaAirRtW1nExpParamList(tail(ps), xaAirRtW1nRevPrepend(xaAirRtW1nExpParams(tail(p), null, null), acc));
+    } else {
+      return xaAirRtW1nExpParamList(tail(ps), cons(p, acc));
+    }
+  }
+}
+
+/** Build a valid lazy AIR routine header form (routine name params -> rets [attrs] (xa-lazy-rt kind it)) with zero body walk. */
+// local
+function xaAirRtW1nLazyOne(it, kind, nvec) {
+  const nm = head(tail(it));
+  const a2 = head(tail(tail(it)));
+  const a3 = tail(tail(tail(it)));
+  const hdr3 = ((pairp(a3) && al_eq(head(a3), sym("->"))) ? (() => {
+    const rets = head(tail(a3));
+    const r5 = tail(tail(a3));
+    const at = ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? head(r5) : null);
+    return [a2, rets, at];
+  })() : (numberp(a2) ? (() => {
+    const e = xaAirRtW1nNumLookup(a2, nvec);
+    const b = head(tail(e));
+    const b2 = head(tail(tail(b)));
+    const b3 = tail(tail(tail(b)));
+    const raw3 = (
+      (pairp(b3) && al_eq(head(b3), sym("->")))
+        ? (() => {
+          const r5 = tail(tail(b3));
+          const at = ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs"))) ? head(r5) : null);
+          return [b2, head(tail(b3)), at];
+        })()
+        : [b2, [head(b3)], [sym("attrs"), sym("noguard")]]
+    );
+    return xaAirRtPalFfiSub(raw3, xaAirRtW1nZip(head(e), cons(nm, a3), null));
+  })() : [a2, [head(a3)], [sym("attrs"), sym("noguard")]]));
+  const ps = xaAirRtW1nExpParamList(head(hdr3), null);
+  const rets = head(tail(hdr3));
+  const at = head(tail(tail(hdr3)));
+  const ltag = [sym("xa-lazy-rt"), kind, it];
+  if ((at === null)) {
+    return [sym("routine"), nm, ps, sym("->"), rets, ltag];
+  } else {
+    return [sym("routine"), nm, ps, sym("->"), rets, at, ltag];
+  }
+}
+
+/** Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive). */
+// local
+function xaAirRtW1nLazyLoop(rs, kind, nvec, acc) {
   if ((rs === null)) {
     return reverse(acc);
   } else {
-    return xaAirRtW1nExpandList(tail(rs), ntbl, stbl, cons(xaAirRtW1nExpandOne(head(rs), ntbl, stbl), acc));
+    return xaAirRtW1nLazyLoop(tail(rs), kind, nvec, cons(xaAirRtW1nLazyOne(head(rs), kind, nvec), acc));
+  }
+}
+
+/** Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup. */
+function xaAirRtW1nLazyList(rs, kind, ntbl, acc) {
+  const nvec = xaAirRtW1nFillNmap(ntbl, new Map());
+  return xaAirRtW1nLazyLoop(rs, kind, nvec, acc);
+}
+
+/** Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form. */
+function xaAirRtW1nExpandLazyTag(ltag) {
+  const kind = head(tail(ltag));
+  const it = head(tail(tail(ltag)));
+  const ntbl = (al_eq(kind, sym("w1n")) ? xaAirRtW1nNtbl() : xaAirRtW1dBytesNtbl());
+  const nvec = xaAirRtW1nFillNmap(ntbl, new Map());
+  const smap = xaAirRtW1nMakeSmap(xaAirRtW1nStmpl());
+  return xaAirRtW1nExpandOne(it, nvec, smap);
+}
+
+/** Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded. */
+// local
+function xaAirRtW1nFormLazyTag(f) {
+  if ((pairp(f) && al_eq(head(f), sym("routine")))) {
+    const r5 = tail(tail(tail(tail(tail(f)))));
+    if ((r5 === null)) {
+      return null;
+    } else {
+      const b0 = (
+        (pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs")))
+          ? (pairp(tail(r5)) ? head(tail(r5)) : null)
+          : head(r5)
+      );
+      if ((pairp(b0) && al_eq(head(b0), sym("xa-lazy-rt")))) {
+        return b0;
+      } else {
+        return null;
+      }
+    }
+  } else {
+    return null;
+  }
+}
+
+/** If `f` is a lazy compact routine form, expand it into full AIR; otherwise return `f` unchanged. */
+function xaAirRtW1nExpandIfLazy(f) {
+  const lt = xaAirRtW1nFormLazyTag(f);
+  if ((lt === null)) {
+    return f;
+  } else {
+    return xaAirRtW1nExpandLazyTag(lt);
+  }
+}
+
+/** If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list. */
+function xaAirRtW1nExpandLazyBody(b) {
+  if ((pairp(b) && pairp(head(b)) && al_eq(head(head(b)), sym("xa-lazy-rt")))) {
+    const full = xaAirRtW1nExpandLazyTag(head(b));
+    const r5 = tail(tail(tail(tail(tail(full)))));
+    if ((pairp(r5) && pairp(head(r5)) && al_eq(head(head(r5)), sym("attrs")))) {
+      return tail(r5);
+    } else {
+      return r5;
+    }
+  } else {
+    return b;
+  }
+}
+
+/** Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position. */
+function xaAirRtW1nExpandLazyForms(fs, acc) {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1nExpandLazyForms(tail(fs), cons(xaAirRtW1nExpandIfLazy(head(fs)), acc));
   }
 }
 
@@ -8306,60 +8472,95 @@ function xaAirRtW1nGrpc13() {
   ]];
 }
 
+/** Combined numeric template table for w1_num routines (shared with lazy on-demand expansion). */
+function xaAirRtW1nNtbl() {
+  return append(xaAirRtW1nNtmpl1(), xaAirRtW1nNtmpl2());
+}
+
 /** Public shared symbol shorthand AIR template table reused across w1_num and w1_data_bytes. */
 function xaAirRtW1nStmpl() {
   return xaAirRtW1nStmpl1();
 }
 
-/**
- * Public export returning Wave 1 Numerics Alien-S v2 routines: arbitrary-precision BigInt ops,
- * fixnum/f64 arithmetic, Ryu shortest-decimal f64->str, and Eisel-Lemire/exact str->f64 parsing.
- */
-function xaAirRtW1nRoutines() {
-  const ntbl = append(xaAirRtW1nNtmpl1(), xaAirRtW1nNtmpl2());
-  const stbl = xaAirRtW1nStmpl();
+/** Raw compact f64 ops and u64 format routine group for w1_num. */
+// local
+function xaAirRtW1nGrpaAll() {
+  return append(xaAirRtW1nGrpa1(), append(xaAirRtW1nGrpa2(), xaAirRtW1nGrpa3()));
+}
+
+/** Raw compact Ryu formatting routine group for w1_num. */
+// local
+function xaAirRtW1nGrpbAll() {
+  return append(xaAirRtW1nGrpb1(), append(xaAirRtW1nGrpb2(), xaAirRtW1nGrpb3()));
+}
+
+/** Raw compact float, vector reduction, BLAS, and diet routine group for w1_num. */
+// local
+function xaAirRtW1nGrpcAll() {
   return append(
-    xaAirRtW1nExpandList(append(xaAirRtW1nGrpa1(), append(xaAirRtW1nGrpa2(), xaAirRtW1nGrpa3())), ntbl, stbl, null),
+    xaAirRtW1nGrpc1(),
+    append(
+      xaAirRtW1nGrpc2(),
+      append(
+        xaAirRtW1nGrpc3(),
+        append(
+          xaAirRtW1nGrpc4(),
+          append(
+            xaAirRtW1nGrpc5(),
+            append(
+              xaAirRtW1nGrpc6(),
+              append(
+                xaAirRtW1nGrpc7(),
+                append(
+                  xaAirRtW1nGrpc8(),
+                  append(
+                    xaAirRtW1nGrpc9(),
+                    append(
+                      xaAirRtW1nGrpc10(),
+                      append(xaAirRtW1nGrpc11(), append(xaAirRtW1nGrpc12(), xaAirRtW1nGrpc13()))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Public export returning Wave 1 Numerics Alien-S v2 routines (eagerly expanded). */
+function xaAirRtW1nRoutines() {
+  const nvec = xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), new Map());
+  const smap = xaAirRtW1nMakeSmap(xaAirRtW1nStmpl());
+  return append(
+    xaAirRtW1nExpandLoop(xaAirRtW1nGrpaAll(), nvec, smap, null),
     cons(
       xaAirRtW1nParseFixnumFastRoutine(),
       cons(
         xaAirRtW1nScanDecExpRoutine(),
         append(
-          xaAirRtW1nExpandList(append(xaAirRtW1nGrpb1(), append(xaAirRtW1nGrpb2(), xaAirRtW1nGrpb3())), ntbl, stbl, null),
-          append(
-            xaAirRtW1nBigRoutines(),
-            xaAirRtW1nExpandList(append(
-              xaAirRtW1nGrpc1(),
-              append(
-                xaAirRtW1nGrpc2(),
-                append(
-                  xaAirRtW1nGrpc3(),
-                  append(
-                    xaAirRtW1nGrpc4(),
-                    append(
-                      xaAirRtW1nGrpc5(),
-                      append(
-                        xaAirRtW1nGrpc6(),
-                        append(
-                          xaAirRtW1nGrpc7(),
-                          append(
-                            xaAirRtW1nGrpc8(),
-                            append(
-                              xaAirRtW1nGrpc9(),
-                              append(
-                                xaAirRtW1nGrpc10(),
-                                append(xaAirRtW1nGrpc11(), append(xaAirRtW1nGrpc12(), xaAirRtW1nGrpc13()))
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            ), ntbl, stbl, null)
-          )
+          xaAirRtW1nExpandLoop(xaAirRtW1nGrpbAll(), nvec, smap, null),
+          append(xaAirRtW1nBigRoutines(), xaAirRtW1nExpandLoop(xaAirRtW1nGrpcAll(), nvec, smap, null))
+        )
+      )
+    )
+  );
+}
+
+/** Lazy Wave 1 Numerics routines: valid AIR headers with (xa-lazy-rt w1n it) bodies expanded only when reachable. */
+function xaAirRtW1nRoutinesLazy() {
+  const nvec = xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), new Map());
+  return append(
+    xaAirRtW1nLazyLoop(xaAirRtW1nGrpaAll(), sym("w1n"), nvec, null),
+    cons(
+      xaAirRtW1nParseFixnumFastRoutine(),
+      cons(
+        xaAirRtW1nScanDecExpRoutine(),
+        append(
+          xaAirRtW1nLazyLoop(xaAirRtW1nGrpbAll(), sym("w1n"), nvec, null),
+          append(xaAirRtW1nBigRoutines(), xaAirRtW1nLazyLoop(xaAirRtW1nGrpcAll(), sym("w1n"), nvec, null))
         )
       )
     )

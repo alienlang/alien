@@ -1216,13 +1216,13 @@ func xaCompRtParFullWorker(task any) any {
 		if (!(starts == nil)) {
 			return xaCompRtTmplChunkLoop(starts, xaCmodXcmid(m0), m0, 0, nil, nil, nil, nil, tmpl)
 		} else {
-			fullForms := xaAirRtFullMergedForms()
+			fullForms := xaAirRtFullMergedFormsLazy()
 			sigs := xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs())
 			fullLblMap := xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, map[any]any{}))
 			rtDm := xaBeX64BuildDataMapLoop(rtData, map[any]any{})
 			target := xaAirRaTargetX64()
 			return xaAirParRtLowerCompileLoop(
-				rtRforms,
+				xaAirRtW1nExpandLazyForms(rtRforms, nil),
 				"x86-64",
 				sigs,
 				nil,

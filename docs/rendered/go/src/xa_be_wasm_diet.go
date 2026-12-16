@@ -9987,7 +9987,7 @@ func xaBeWasmRawHasF64ProdP(ks any, bodyM any, td any, bcloTbl any) any {
 	} else {
 		nm := alHead(ks)
 		bh := func() any { if alTruthy(xaBeWasmGenericF64HubP(nm)) { return nil }; return xaSbGet(nm, bodyM) }()
-		refs := func() any { if (bh == nil) { return nil }; return xaAirRtRawScanBody(alTail(bh), td, bcloTbl, nil) }()
+		refs := func() any { if (bh == nil) { return nil }; return xaAirRtRawScanBody(xaAirRtW1nExpandLazyBody(alTail(bh)), td, bcloTbl, nil) }()
 		if (alTruthy(xaAirVInListP("rt_f64_box", refs)) || alTruthy(xaAirVInListP("rt_w1d_f64_box", refs))) {
 			return true
 		} else {
@@ -10424,7 +10424,7 @@ func xaBeWasmPickForms(forms any, vis any, ovrSet any, wantOvr any, acc any) any
 				vis,
 				ovrSet,
 				wantOvr,
-				func() any { if alTruthy(keep) { return alCons(f, acc) }; return acc }(),
+				func() any { if alTruthy(keep) { return alCons(xaAirRtW1nExpandIfLazy(f), acc) }; return acc }(),
 			)
 		} else {
 			return xaBeWasmPickForms(alTail(forms), vis, ovrSet, wantOvr, acc)
@@ -11044,7 +11044,7 @@ func xaBeWasmBuildRtMode(td any, lmod any, cmod any, dm any, bcloFlbls any, bclo
 func xaBeWasmBuildRtGeneral(td any, cmod any, roots any, ownBase any, bcloRefs0 any, bcloTbl any, caps0 any, ffiFixP any, mcuP any) any {
 	wo := nth(8, td)
 	compactP := ((!(wo == nil)) && (!(alGet(wo, "compact") == nil)))
-	forms := xaAirRtFullMergedFormsFor(td)
+	forms := xaAirRtFullMergedFormsForLazy(td)
 	maps := xaAirRtRawBuildMapsAndLbls(
 		forms,
 		map[any]any{},
