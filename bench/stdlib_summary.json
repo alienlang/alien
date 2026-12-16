@@ -87,8 +87,8 @@
       "workloads": 6
     },
     "media_c_codecs": {
-      "faster": 21,
-      "geomean": 1.283,
+      "faster": 23,
+      "geomean": 1.425,
       "label": "libjpeg-turbo / libpng / libwebp / Wuffs",
       "workloads": 23
     },
