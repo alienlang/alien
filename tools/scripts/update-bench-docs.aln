@@ -702,22 +702,43 @@
               nil)
             0))))))
 
-;; Sync the two Touch clean AOT size charts, skipping only when neither generator nor results exist under --root, and failing closed when one is missing.
-
-;; Sync the 6 aggregated stdlib & Lean verifiability Light/Dark charts, failing closed if absent.
+;; Sync the 6 aggregated stdlib & Lean verifiability Light/Dark charts, skipping only when neither generator nor stdlib summary exists under --root, and failing closed on partial state.
 (def- sync-stdlib-verif-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let ((script (sh/path-join root "bench/gen_stdlib_verif_charts.aln")))
-    (if (not (try-file-p script))
-      (progn (print-err (cat "ERROR: stdlib/verif chart generator missing: " script)) 1)
-      (let* ((local-ar (sh/path-join root "build/alien-run"))
-             (ar (if (try-file-p local-ar) local-ar "alien-run"))
-             (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
-             (cmd (if check-mode (append base (list "--check")) base))
-             (res (sh/exec-cmd cmd "")))
-        (if (fx= (at res 0) 0)
-          (progn (if (not quiet) (print "[OK] all 6 stdlib & verifiability SVG charts are up to date") nil) 0)
-          (progn (print-err (cat "ERROR: stdlib/verif SVG check/update failed: " (str (at res 2)))) 1))))))
+  (let* ((script (sh/path-join root "bench/gen_stdlib_verif_charts.aln"))
+         (st-p (sh/path-join root "bench/stdlib_summary.json"))
+         (vr-p (sh/path-join root "bench/verify/verif_results.json"))
+         (has-s (try-file-p script))
+         (has-st (try-file-p st-p))
+         (has-vr (try-file-p vr-p)))
+    (cond
+      ((and (not has-s) (not has-st))
+       (progn
+         (if (not quiet)
+           (print "[SKIP] stdlib/verif SVG sync: missing gen_stdlib_verif_charts.aln and stdlib_summary.json under --root")
+           nil)
+         0))
+      ((not has-s)
+       (progn (print-err (cat "ERROR: stdlib/verif chart generator missing: " script)) 1))
+      ((not has-st)
+       (progn (print-err (cat "ERROR: stdlib summary results missing: " st-p)) 1))
+      ((not has-vr)
+       (progn (print-err (cat "ERROR: verifiability results missing: " vr-p)) 1))
+      (t
+       (let* ((local-ar (sh/path-join root "build/alien-run"))
+              (ar (if (try-file-p local-ar) local-ar "alien-run"))
+              (base (list ar "--lib-dir" (sh/path-join root "lib") script "--root" root))
+              (cmd (if check-mode (append base (list "--check")) base))
+              (res (sh/exec-cmd cmd "")))
+         (if (fx= (at res 0) 0)
+           (progn
+             (if (not quiet)
+               (let ((out (s/trim (str (at res 1)))))
+                 (print (if (fx> (len out) 0) out "[OK] all 6 stdlib & verifiability SVG charts are up to date")))
+               nil)
+             0)
+           (progn (print-err (cat "ERROR: stdlib/verif SVG check/update failed: " (str (at res 2)))) 1)))))))
 
+;; Sync the two Touch clean AOT size charts, skipping only when neither generator nor results exist under --root, and failing closed when one is missing.
 (def- sync-touch-clean-aot-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let* ((script (sh/path-join root "bench/touch/gen_clean_aot_chart.aln"))
          (res-p (sh/path-join root "bench/touch/results_clean_aot_compile.json"))
@@ -792,9 +813,9 @@
                                (rc2 (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc))
                                (rc3 (if (fx= rc2 0) (sync-audio-rt-svgs root check-mode quiet) rc2))
                                (rc4 (if (fx= rc3 0) (sync-embedded-svgs root check-mode quiet) rc3))
-                               (rc5 (if (fx= rc4 0) (sync-awfy-svgs root check-mode quiet) rc4)))
-                          (let ((rc6 (if (fx= rc5 0) (sync-touch-clean-aot-svgs root check-mode quiet) rc5)))
-                            (if (fx= rc6 0) (sync-stdlib-verif-svgs root check-mode quiet) rc6)))))))))))))))
+                               (rc5 (if (fx= rc4 0) (sync-awfy-svgs root check-mode quiet) rc4))
+                               (rc6 (if (fx= rc5 0) (sync-touch-clean-aot-svgs root check-mode quiet) rc5)))
+                          (if (fx= rc6 0) (sync-stdlib-verif-svgs root check-mode quiet) rc6))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)
