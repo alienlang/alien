@@ -2087,11 +2087,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
+/// Lower optional ACR routines for target td and verify AIR together with PAL syscall-bridge routines when td uses PAL bridges.
 // local
 [[nodiscard]] AlVal xa_acr_a64_lower_and_verify_opt(auto man, auto opt_data, auto opt_rforms, auto merged_sigs, auto td) {
   const auto opt_fns0 = xa_air_rt_lower_routines(opt_rforms, td, merged_sigs);
-  const auto pal_fns = al_if(al_truthy(xa_air_rt_target_pal_sys_p(td)), [&]() { return xa_air_rt_lower_routines(xa_air_rt_pal_routines(), td, merged_sigs); }, [&]() { return nullptr; });
+  const auto pal_fns = al_if(al_truthy(xa_air_rt_target_pal_sys_p(td)), [&]() { return xa_air_rt_lower_routines(xa_air_rt_pal_sys_routines(), td, merged_sigs); }, [&]() { return nullptr; });
   const auto all_fns = xa_air_l_fix_effects_opts(xa_append_fast(opt_fns0, pal_fns), true);
   const auto opt_fns = xa_xao_take_n(all_fns, xa_list_len(opt_fns0), nullptr);
   [[maybe_unused]] const auto _asm_ok = xa_acr_a64_check_asm_calls(opt_fns, xa_acr_man_asm_roots(man));

@@ -2619,6 +2619,23 @@
                               (portable (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) nb))))))
                   (ret (fix-word (shl n 3))))))))))))
 
+;; Return OS/PAL syscall-bridge, threading, and --lib lifecycle routines (eagerly expanded, excluding foreign-memory
+;; FFI/mut-bytes helpers whose AIR references core/w1d data and routines).
+(def xa-air-rt-pal-sys-routines ()
+  (xa-air-rt-pal-concat
+    (list
+      (xa-air-rt-w1n-expand-list (xa-air-rt-pal-vdso-resolver) nil (xa-air-rt-w1n-stmpl) nil)
+      (xa-air-rt-w1n-expand-list (xa-air-rt-pal-vdso-clock) nil (xa-air-rt-w1n-stmpl) nil)
+      (xa-air-rt-pal-core-routines)
+      (xa-air-rt-pal-fs-routines)
+      (xa-air-rt-pal-sync-net-routines)
+      (xa-air-rt-pal-compat-routines)
+      (xa-air-rt-pal-darwin-reuse-routines)
+      (xa-air-rt-w1n-expand-list (xa-air-rt-pal-lib-trim-routines) nil (xa-air-rt-w1n-stmpl) nil)
+      (xa-air-rt-w1n-expand-list (xa-air-rt-pal-lib-exit-trim-routines) nil (xa-air-rt-w1n-stmpl) nil)
+      (xa-air-rt-w1n-expand-list (xa-air-rt-pal-lib-fast-routines) nil (xa-air-rt-w1n-stmpl) nil)
+      (xa-air-rt-pal-lib-routines))))
+
 ;; Return the complete list of Alien-S v2 PAL, FFI, and --lib lifecycle runtime routines (eagerly expanded).
 (def xa-air-rt-pal-routines ()
   (xa-air-rt-pal-concat

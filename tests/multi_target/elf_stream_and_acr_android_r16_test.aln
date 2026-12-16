@@ -322,8 +322,21 @@
          (rd (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin" "--out-obj" o-dar "--file" src) ""))
          (st5 (chk st4 (and (ok-p rd) (sh/file-p o-dar))
                    "xa-acr-compile-a64-obj-cli still succeeds on aarch64-apple-darwin"))
+         (ffi-src (sh/path-join tdir "acr_apple_ffi.aln"))
+         (_wf (write-file ffi-src
+                (cat "(export-c \"app_cb_len\" app-cb-len ((b c-bytes)) -> i64)\n"
+                     "(def app-cb-len ((b str)) -> i64 (len b))\n"
+                     "(def main ((p i64) (n i64)) -> int !ffi (+ (ffi-xxh64 p n 0) (ffi-find-byte p 0 n 65)))\n")))
+         (o-dar-ffi (sh/path-join tdir "ok_darwin_ffi.o"))
+         (o-ios-ffi (sh/path-join tdir "ok_ios_ffi.o"))
+         (rdf (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-darwin" "--out-obj" o-dar-ffi "--file" ffi-src) ""))
+         (st6 (chk st5 (and (ok-p rdf) (sh/file-p o-dar-ffi))
+                   "xa-acr-compile-a64-obj-cli succeeds on aarch64-apple-darwin with c-bytes/ffi-xxh64/ffi-find-byte"))
+         (rif (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-apple-ios" "--lib" "--out-obj" o-ios-ffi "--file" ffi-src) ""))
+         (st7 (chk st6 (and (ok-p rif) (sh/file-p o-ios-ffi))
+                   "xa-acr-compile-a64-obj-cli succeeds on aarch64-apple-ios --lib with c-bytes/ffi-xxh64/ffi-find-byte"))
          (rl (sh/exec-cmd (list comp "--call" "xa-acr-compile-a64-obj-cli" "--" "--target" "aarch64-linux" "--out-obj" o-lin "--file" src) "")))
-    (chk st5 (and (ok-p rl) (valid-elf-rel-p o-lin 183))
+    (chk st7 (and (ok-p rl) (valid-elf-rel-p o-lin 183))
          "xa-acr-compile-a64-obj-cli still succeeds on aarch64-linux")))
 
 ;; Entry point: run streaming ELF64 (unit + 40 MiB synthetic + real xa_cli) and AArch64 ACR Android fail-closed checks.
