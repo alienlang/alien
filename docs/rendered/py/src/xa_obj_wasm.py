@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 186 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1020,9 +1020,21 @@ def xa_obj_wasm_pp_rw_get(xs, v, lp, d, w, pend, lc, cs, acc):
     else:
         return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, xa_obj_wasm_pp_lop(34, v, acc))
 
+# True when the first non-dbg item in `xs` is raw opcode 11 (`end`), in O(1) extra space.
+# local
+def xa_obj_wasm_pp_next_end_p(xs):
+    if (xs is None):
+        return None
+    elif (pairp(head(xs)) and al_eq(head(head(xs)), sym("dbg"))):
+        return xa_obj_wasm_pp_next_end_p(tail(xs))
+    else:
+        return (al_bool((not pairp(head(xs)))) and al_bool(al_num_eq(head(xs), 11)))
+
 # Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
 def xa_obj_wasm_pp_rw_op(op, xs, lp, d, w, cs, acc):
-    if (al_num_eq(op, 12) or al_num_eq(op, 13)):
+    if (al_num_eq(op, 5) and al_truthy(xa_obj_wasm_pp_next_end_p(xs))):
+        return xa_obj_wasm_pp_rw(xs, lp, d, w, -1, 0, cs, acc)
+    elif (al_num_eq(op, 12) or al_num_eq(op, 13)):
         r = xa_obj_wasm_pp_uleb(xs, 0, 1)
         return xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, 0, cs, xa_obj_wasm_uleb(xa_obj_wasm_pp_lbl(head(r), d, w), cons(op, acc)))
     elif al_num_eq(op, 14):
