@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 31 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -26,6 +26,7 @@ func alEq(a, b any) (eq bool) {
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Builds the x86-64 (SSE2 + optional AVX2 dispatch) or AArch64 (NEON 16B) body for `rt_w1d_cmp_bytes`.
 // local
@@ -9381,6 +9382,142 @@ func xaAirRtW1dHamtAWith(p01 any, p16 any) any {
 	)
 }
 
+// Exact ABI header map `{tmpl-sym -> (params-or-arg0 rets attrs)}` for HAMT-A lazy shells.
+// local
+func xaAirRtW1dHamtAHdrMap() any {
+	return xaAirRtW1nIndexTmpls(
+		[]any{
+			[]any{
+				alSym("alloc-s"),
+				alSym("arg0"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("alloc-f"),
+				alSym("arg0"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("str-leaf"),
+				alSym("arg0"),
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("map-str"),
+				[]any{[]any{alSym("root"), alSym("val")}, []any{alSym("k"), alSym("val")}},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("map-str-sub"),
+				[]any{
+					[]any{alSym("node"), alSym("val")},
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("h0"), alSym("i64")},
+				},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("no-nan"),
+				[]any{[]any{alSym("hn"), alSym("val")}},
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("no-nan-sb"),
+				[]any{[]any{alSym("hn"), alSym("val")}},
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("hnode-eq"),
+				[]any{
+					[]any{alSym("hn1"), alSym("val")},
+					[]any{alSym("hn2"), alSym("val")},
+					[]any{alSym("rem"), alSym("i64")},
+					[]any{alSym("slim"), alSym("i64")},
+				},
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("hnode-eq-sb"),
+				[]any{
+					[]any{alSym("hn1"), alSym("val")},
+					[]any{alSym("hn2"), alSym("val")},
+					[]any{alSym("rem"), alSym("i64")},
+					[]any{alSym("slim"), alSym("i64")},
+				},
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("map-raw"),
+				[]any{[]any{alSym("m"), alSym("val")}, []any{alSym("k"), alSym("val")}},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("map-chk"),
+				[]any{[]any{alSym("m"), alSym("val")}, []any{alSym("k"), alSym("val")}},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("map-sym"),
+				[]any{[]any{alSym("m"), alSym("val")}, []any{alSym("k"), alSym("val")}},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+			[]any{
+				alSym("map-id-sub"),
+				[]any{
+					[]any{alSym("node"), alSym("val")},
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("h0"), alSym("i64")},
+				},
+				[]any{alSym("val")},
+				[]any{alSym("attrs"), alSym("noguard")},
+			},
+		},
+		map[any]any{},
+	)
+}
+
+// Public helper building the HAMT-A indexed template context `(list tmpls-map fk fv)` on demand.
+func xaAirRtW1dHamtATmplsCtx() any {
+	fg := xaAirRtW1dHamtAFrags()
+	fk := alHead(fg)
+	fv := []any{alTail(fg)}
+	t0 := xaAirRtW1dConcat([]any{xaAirRtW1dHamtATmpls1(), xaAirRtW1dHamtATmpls2()})
+	t1 := alHead(xaAirRtSubRows(t0, fk, fv, nil))
+	tmpls := alHead(xaAirRtSubRows(t1, fk, fv, nil))
+	return []any{xaAirRtW1nIndexTmpls(tmpls, map[any]any{}), fk, fv}
+}
+
+// Public helper expanding a single HAMT-A routine item (expected O(1) template map lookup).
+func xaAirRtW1dHamtAExpandOne(it any, ctx any, isP03 any) any {
+	it1 := func() any { if alTruthy(isP03) { return alHead(xaAirRtSubRows(it, nth(1, ctx), nth(2, ctx), nil)) }; return it }()
+	if alEq(nth(3, it1), alSym("->")) {
+		return it1
+	} else {
+		e := alGet(nth(0, ctx), nth(2, it1))
+		if (e == nil) {
+			panic("xa-air-rt-w1d-hamt-a-find: unknown template")
+		}
+		return alHead(xaAirRtSubRows(
+			nth(2, e),
+			nth(1, e),
+			[]any{alCons(nth(1, it1), alTail(alTail(alTail(it1))))},
+			nil,
+		))
+	}
+}
+
 // Returns the first half of the Group B persistent HAMT map routine bundle (eagerly expanded).
 func xaAirRtW1dHamtARoutines() any {
 	return xaAirRtW1dHamtAWith(
@@ -9389,11 +9526,30 @@ func xaAirRtW1dHamtARoutines() any {
 	)
 }
 
-// Lazy first half of the Group B persistent HAMT map routine bundle keeping part-01 and part-16 compact until reachable.
+// Lazy first half of the Group B persistent HAMT map routine bundle keeping all compacted and templated parts lazy.
 func xaAirRtW1dHamtARoutinesLazy() any {
-	return xaAirRtW1dHamtAWith(
-		xaAirRtW1nLazyList(xaAirRtW1dHamtPart01(), alSym("w2p"), nil, nil),
-		xaAirRtW1nLazyList(xaAirRtW1dHamtPart16(), alSym("w2p"), nil, nil),
+	hm := xaAirRtW1dHamtAHdrMap()
+	return xaAirRtW1dConcat(
+		[]any{
+			xaAirRtW1nLazyList(xaAirRtW1dHamtPart01(), alSym("w2p"), nil, nil),
+			[]any{xaAirRtW1dHashDForm(), xaAirRtW1dHashDPackForm()},
+			xaAirRtW1nLazyTmplParts([]any{xaAirRtW1dHamtPart02()}, nil, alSym("hamt-a"), hm, nil),
+			xaAirRtW1nLazyTmplParts([]any{xaAirRtW1dHamtPart03()}, nil, alSym("hamt-a3"), nil, nil),
+			xaAirRtW1nLazyTmplParts(
+				[]any{
+					xaAirRtW1dHamtPart05(),
+					xaAirRtW1dHamtPart06(),
+					xaAirRtW1dHamtPart08(),
+					xaAirRtW1dHamtPart11(),
+					xaAirRtW1dHamtPart12(),
+				},
+				nil,
+				alSym("hamt-a"),
+				hm,
+				nil,
+			),
+			xaAirRtW1nLazyList(xaAirRtW1dHamtPart16(), alSym("w2p"), nil, nil),
+		},
 	)
 }
 

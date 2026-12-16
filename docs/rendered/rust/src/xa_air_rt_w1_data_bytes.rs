@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 36 fns, 0 structs | 0 effectful]
 
 /// Statement setting dst to the f64 total of one row's two 8-lane f32 accumulators (lanes 0..7 and 8..15) in the
 /// canonical order (x86-64 form), emitting `vzeroupper` before 128-bit SSE `vadd`/`fadd` to avoid AVX-SSE stalls.
@@ -12274,6 +12274,11 @@ fn xa_air_rt_w1d_bgrp_all() -> Val {
             )
         )
     )
+}
+
+/// Raw compacted SIMD f64 mask routines exported to xa-air-rt-w1d-x64-simd-routines-lazy.
+pub fn xa_air_rt_w1d_simd_mask_f64_raw() -> Val {
+    xa_air_rt_w1d_mgrp_1()
 }
 
 /// SIMD f64 mask routines exported to xa-air-rt-w1d-routines.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 36 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -16949,6 +16949,11 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 // local
 [[nodiscard]] AlVal xa_air_rt_w1d_bgrp_all() {
   return al_append(xa_air_rt_w1d_bgrp_1(), al_append(xa_air_rt_w1d_bgrp_2(), al_append(xa_air_rt_w1d_bgrp_3(), al_append(xa_air_rt_w1d_bgrp_4(), al_append(xa_air_rt_w1d_bgrp_5(), al_append(xa_air_rt_w1d_bgrp_6(), al_append(xa_air_rt_w1d_bgrp_7(), al_append(xa_air_rt_w1d_bgrp_8(), al_append(xa_air_rt_w1d_bgrp_9(), al_append(xa_air_rt_w1d_bgrp_10(), al_append(xa_air_rt_w1d_bgrp_11(), al_append(xa_air_rt_w1d_bgrp_12(), al_append(xa_air_rt_w1d_bgrp_13(), al_append(xa_air_rt_w1d_bgrp_14(), al_append(xa_air_rt_w1d_bgrp_15(), al_append(xa_air_rt_w1d_bgrp_16(), al_append(xa_air_rt_w1d_bgrp_17(), al_append(xa_air_rt_w1d_bgrp_18(), al_append(xa_air_rt_w1d_bgrp_19(), al_append(xa_air_rt_w1d_bgrp_20(), al_append(xa_air_rt_w1d_bgrp_21(), al_append(xa_air_rt_w1d_bgrp_22(), xa_air_rt_w1d_bgrp_23()))))))))))))))))))))));
+}
+
+/// Raw compacted SIMD f64 mask routines exported to xa-air-rt-w1d-x64-simd-routines-lazy.
+[[nodiscard]] AlVal xa_air_rt_w1d_simd_mask_f64_raw() {
+  return xa_air_rt_w1d_mgrp_1();
 }
 
 /// SIMD f64 mask routines exported to xa-air-rt-w1d-routines.
