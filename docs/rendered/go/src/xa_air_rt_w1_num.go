@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 77 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1190,24 +1190,36 @@ func xaAirRtW1nLazyList(rs any, kind any, ntbl any, acc any) any {
 	return xaAirRtW1nLazyLoop(rs, kind, nvec, acc)
 }
 
-// Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
-func xaAirRtW1nExpandLazyTag(ltag any) any {
+// Expand a single (xa-lazy-rt kind it) marker with an immutable 4-tuple cache `(smap w1n-nv w1d-nv empty-nv)`.
+// Returns `(expanded-form . updated-cache)`, building each table at most once on demand.
+func xaAirRtW1nExpandLazyTagCached(ltag any, cache any) any {
 	kind := alHead(alTail(ltag))
 	it := alHead(alTail(alTail(ltag)))
-	ntbl := func() any {
+	smap0 := func() any { if (cache == nil) { return nil }; return alHead(cache) }()
+	w1n0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(cache)) }()
+	w1d0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(alTail(cache))) }()
+	emp0 := func() any { if (cache == nil) { return nil }; return alHead(alTail(alTail(alTail(cache)))) }()
+	smap1 := func() any { if (smap0 == nil) { return xaAirRtW1nMakeSmap(xaAirRtW1nStmpl()) }; return smap0 }()
+	w1n1 := func() any { if (alEq(kind, alSym("w1n")) && (w1n0 == nil)) { return xaAirRtW1nFillNmap(xaAirRtW1nNtbl(), map[any]any{}) }; return w1n0 }()
+	w1d1 := func() any { if (alEq(kind, alSym("w1d")) && (w1d0 == nil)) { return xaAirRtW1nFillNmap(xaAirRtW1dBytesNtbl(), map[any]any{}) }; return w1d0 }()
+	emp1 := func() any { if (alEq(kind, alSym("w2p")) && (emp0 == nil)) { return map[any]any{} }; return emp0 }()
+	nvec := func() any {
 		if alEq(kind, alSym("w1n")) {
-			return xaAirRtW1nNtbl()
+			return w1n1
 		} else if alEq(kind, alSym("w1d")) {
-			return xaAirRtW1dBytesNtbl()
+			return w1d1
 		} else if alEq(kind, alSym("w2p")) {
-			return nil
+			return emp1
 		} else {
 			panic("xa-air-rt-w1n: unknown lazy routine kind")
 		}
 	}()
-	nvec := xaAirRtW1nFillNmap(ntbl, map[any]any{})
-	smap := xaAirRtW1nMakeSmap(xaAirRtW1nStmpl())
-	return xaAirRtW1nExpandOne(it, nvec, smap)
+	return alCons(xaAirRtW1nExpandOne(it, nvec, smap1), []any{smap1, w1n1, w1d1, emp1})
+}
+
+// Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
+func xaAirRtW1nExpandLazyTag(ltag any) any {
+	return alHead(xaAirRtW1nExpandLazyTagCached(ltag, nil))
 }
 
 // Extract the lazy tag (xa-lazy-rt kind it) from a routine form, or return nil if already expanded.
@@ -1240,28 +1252,43 @@ func xaAirRtW1nExpandIfLazy(f any) any {
 	}
 }
 
+// Cached variant of `xa-air-rt-w1n-expand-lazy-body`: returns `(expanded-body . updated-cache)`.
+func xaAirRtW1nExpandLazyBodyCached(b any, cache any) any {
+	if (pairp(b) && pairp(alHead(b)) && alEq(alHead(alHead(b)), alSym("xa-lazy-rt"))) {
+		res := xaAirRtW1nExpandLazyTagCached(alHead(b), cache)
+		full := alHead(res)
+		r5 := alTail(alTail(alTail(alTail(alTail(full)))))
+		return alCons(func() any { if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) { return alTail(r5) }; return r5 }(), alTail(res))
+	} else {
+		return alCons(b, cache)
+	}
+}
+
 // If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
 func xaAirRtW1nExpandLazyBody(b any) any {
-	if (pairp(b) && pairp(alHead(b)) && alEq(alHead(alHead(b)), alSym("xa-lazy-rt"))) {
-		full := xaAirRtW1nExpandLazyTag(alHead(b))
-		r5 := alTail(alTail(alTail(alTail(alTail(full)))))
-		if (pairp(r5) && pairp(alHead(r5)) && alEq(alHead(alHead(r5)), alSym("attrs"))) {
-			return alTail(r5)
-		} else {
-			return r5
-		}
+	return alHead(xaAirRtW1nExpandLazyBodyCached(b, nil))
+}
+
+// Tail loop expanding lazy routine forms in `fs` while building smap and nvecs at most once on demand.
+// local
+func xaAirRtW1nExpandLazyFormsLoop(fs any, acc any, cache any) any {
+	if (fs == nil) {
+		return reverse(acc)
 	} else {
-		return b
+		f := alHead(fs)
+		lt := xaAirRtW1nFormLazyTag(f)
+		if (lt == nil) {
+			return xaAirRtW1nExpandLazyFormsLoop(alTail(fs), alCons(f, acc), cache)
+		} else {
+			res := xaAirRtW1nExpandLazyTagCached(lt, cache)
+			return xaAirRtW1nExpandLazyFormsLoop(alTail(fs), alCons(alHead(res), acc), alTail(res))
+		}
 	}
 }
 
 // Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
 func xaAirRtW1nExpandLazyForms(fs any, acc any) any {
-	if (fs == nil) {
-		return reverse(acc)
-	} else {
-		return xaAirRtW1nExpandLazyForms(alTail(fs), alCons(xaAirRtW1nExpandIfLazy(alHead(fs)), acc))
-	}
+	return xaAirRtW1nExpandLazyFormsLoop(fs, acc, nil)
 }
 
 // Numeric AIR routine/sub-form templates (part 1).
