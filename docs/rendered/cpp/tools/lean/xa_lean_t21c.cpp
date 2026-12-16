@@ -1662,7 +1662,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   }
 }
 
-/// Infer the vector kind of a simple expression during the standalone safety audit.
+/// Infer the packed-vector kind of an expression during the standalone safety audit.
 // local
 [[nodiscard]] AlVal xal_t21c_audit_vec_kind(AlVal e, AlVal vt) {
   if (al_is_sym(e)) {
@@ -1697,8 +1697,19 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
       al_eq(h, al_sym("f64-vec-from-list")) ||
       al_eq(h, al_sym("f64-vec-set"))) {
       return al_sym("f64vec");
-    } else if (xal_t21c_vecx_op_p(h) && al_is_pair(al_tail(e))) {
+    } else if ((al_eq(h, al_sym("put")) || xal_t21c_vecx_op_p(h)) && al_is_pair(al_tail(e))) {
       return xal_t21c_audit_vec_kind(al_head(al_tail(e)), vt);
+    } else if (al_eq(h, al_sym("progn")) && al_is_pair(al_tail(e))) {
+      return xal_t21c_audit_vec_kind(al_head(al_reverse(al_tail(e))), vt);
+    } else if (al_eq(h, al_sym("if")) && al_is_pair(al_tail(e)) && al_is_pair(al_tail(al_tail(e)))) {
+      const auto kt = xal_t21c_audit_vec_kind(al_nth(int64_t{2}, e), vt);
+      if (!al_is_null(kt)) {
+        return kt;
+      } else if (al_is_pair(al_tail(al_tail(al_tail(e))))) {
+        return xal_t21c_audit_vec_kind(al_nth(int64_t{3}, e), vt);
+      } else {
+        return nullptr;
+      }
     } else {
       return nullptr;
     }

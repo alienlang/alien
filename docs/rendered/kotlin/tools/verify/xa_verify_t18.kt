@@ -644,13 +644,32 @@ private fun xanT18EvalVecMakeBrs(brs: Any?, expK: Any?, genv: Any?, acc: Any?): 
                             }
                         )
                     } else {
-                        val ek = if (pairp(expK) && expK.first == "vec") expK.second else xanStripUtd(vk)
+                        val hasExp = (pairp(expK) && expK.first == "vec")
+                        val ek = if (hasExp != null) expK.second else xanStripUtd(vk)
                         val rk = Pair("vec", ek)
-                        val s2 = xanT18MarkUtdElem(s1, vid, vk)
-                        val ar = xanStApp(s2, "vec-make", "vec-make", listOf(nid, vid), rk)
-                        val lr = xanStVlen(ar.second, ar.first)
-                        val s3 = xanStAddEqInt(lr.second, xanLinSub(xanLinVar(lr.first), xanLinVar(nid)))
-                        xanT18EvalVecMakeBrs(brs.second, expK, genv, Pair(listOf(ar.first, rk, s3), acc))
+                        if (hasExp != null && !((xanKindGuardCompatP(vk, ek, true)) != null)) {
+                            Pair(null, "vec-make element type mismatch: expected " + ek.toString() + ", got " + vk.toString())
+                        } else {
+                            xanLetOk(
+                                (s1b(
+                                    run {
+                                        if ((vk == "int" && (!(hasExp != null) || ek == "int" || xanKindOptOrUnionHasIntP(ek) != null)) ||
+                                            (vk == "exint" && hasExp != null && (ek == "int" || xanKindOptOrUnionHasIntP(ek) != null))) {
+                                            xanVcProveRange(s1, vid, xanFxMin(), xanFxMax(), "vec-make i64 fix61")
+                                        } else {
+                                            Pair(true, s1)
+                                        }
+                                    }
+                                ))(),
+                                run {
+                                    val s2 = xanT18MarkUtdElem(s1b, vid, vk)
+                                    val ar = xanStApp(s2, "vec-make", "vec-make", listOf(nid, vid), rk)
+                                    val lr = xanStVlen(ar.second, ar.first)
+                                    val s3 = xanStAddEqInt(lr.second, xanLinSub(xanLinVar(lr.first), xanLinVar(nid)))
+                                    xanT18EvalVecMakeBrs(brs.second, expK, genv, Pair(listOf(ar.first, rk, s3), acc))
+                                }
+                            )
+                        }
                     }
                 }
             )
@@ -1535,7 +1554,19 @@ fun xanT18EvalOp(hd: Any?, args: Any?, alen: Any?, env: Any?, st: Any?, genv: An
                 return Pair(null, "vec-make requires 2 args")
             } else {
                 val refK = if (pairp(expK) && expK.first == "vec") xanT18RefContainerElemRef(expK) else null
-                val ek = if (refK == null) null else xanT12RefKBase(refK)
+                val ek = run {
+                    when {
+                        refK != null -> {
+                            xanT12RefKBase(refK)
+                        }
+                        (pairp(expK) && expK.first == "vec") -> {
+                            expK.second
+                        }
+                        else -> {
+                            null
+                        }
+                    }
+                }
                 return xanLetOk(
                     (ar(xanVcEvalArgsTyped(args, listOf("int", ek), env, st, genv)))(),
                     xanT18EvalVecMakeBrs(ar, expK, genv, null)

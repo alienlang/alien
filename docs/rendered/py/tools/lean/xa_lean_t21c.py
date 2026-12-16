@@ -1109,7 +1109,7 @@ def xal_t21c_typed_expr(hd: str, args: Any, alen: int, vt: Any, tsigs: Any, tenv
     else:
         return None
 
-# Infer the vector kind of a simple expression during the standalone safety audit.
+# Infer the packed-vector kind of an expression during the standalone safety audit.
 # local
 def xal_t21c_audit_vec_kind(e: Any, vt: Any) -> Any:
     if symbolp(e):
@@ -1144,8 +1144,18 @@ def xal_t21c_audit_vec_kind(e: Any, vt: Any) -> Any:
             al_eq(h, sym("f64-vec-from-list")) or
             al_eq(h, sym("f64-vec-set"))):
             return sym("f64vec")
-        elif (al_truthy(xal_t21c_vecx_op_p(h)) and pairp(tail(e))):
+        elif ((al_eq(h, sym("put")) or al_truthy(xal_t21c_vecx_op_p(h))) and pairp(tail(e))):
             return xal_t21c_audit_vec_kind(head(tail(e)), vt)
+        elif (al_eq(h, sym("progn")) and pairp(tail(e))):
+            return xal_t21c_audit_vec_kind(head(reverse(tail(e))), vt)
+        elif (al_eq(h, sym("if")) and pairp(tail(e)) and pairp(tail(tail(e)))):
+            kt = xal_t21c_audit_vec_kind(nth(2, e), vt)
+            if (not (kt is None)):
+                return kt
+            elif pairp(tail(tail(tail(e)))):
+                return xal_t21c_audit_vec_kind(nth(3, e), vt)
+            else:
+                return None
         else:
             return None
     else:

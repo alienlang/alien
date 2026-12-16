@@ -749,7 +749,7 @@ func xafCollectScopeDefs(_ items: Any?, _ topdefs: Any?, _ mcnts: Any?) -> Any? 
                 let sn = xafTypeHdrName(hdrNd)
                 let t2 = (sn == nil ? topdefs : xafAddStructFormDefs(sn, hdrNd, cddr(xs), topdefs))
                 return xafCollectScopeDefs(items.1, t2, mcnts)
-            } else if (hn == "newtype" && pairp(xs.1)) {
+            } else if ((hn == "newtype" || hn == "macros/newtype") && pairp(xs.1)) {
                 let sn = xafTypeHdrName(xafItemNode(cadr(xs)))
                 let t2 = (sn == nil ? topdefs : xafT21aAddNewtypeDefs(sn, cddr(xs), topdefs))
                 return xafCollectScopeDefs(items.1, t2, mcnts)

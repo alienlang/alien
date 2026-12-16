@@ -3562,7 +3562,11 @@ func xalVecKnownLenRange(_ vexpr: Any?, _ vt: Any?) -> Any? {
                 } else {
                     return (0, nil)
                 }
-            } else if (((hd == "i64-vec-set" || hd == "i32-vec-set" || hd == "u8-vec-set" || hd == "f32-vec-set") &&
+            } else if (((hd == "i64-vec-set" ||
+                        hd == "i32-vec-set" ||
+                        hd == "u8-vec-set" ||
+                        hd == "f32-vec-set" ||
+                        hd == "put") &&
                     alen == 4) ||
                 (hd == "f32-vec-scale" && alen == 3)) {
                 return xalVecKnownLenRange(nth(1, vexpr), vt)
@@ -3682,12 +3686,14 @@ func xalVecSameLenP(_ va: Any?, _ vb: Any?, _ vt: Any?) -> Any? {
 
 /// Transfers vector length ranges, aliases, length symbols, and integer intervals onto a newly bound `let`/`let*` variable.
 func xalVtBindI64vecInfoIn(_ vt: Any?, _ sym: Any?, _ valExpr: Any?, _ evVt: Any?, _ boundSet: Any?) -> Any? {
+    let vk = xalT21cAuditVecKind(valExpr, evVt)
+    let vt0 = ((vk == "i64vec" || vk == "i32vec" || vk == "u8vec" || vk == "f32vec" || vk == "f64vec") ? vt.merging([sym: vk]) { _, new in new } : vt)
     let rg = xalVecKnownLenRange(valExpr, evVt)
     let ml = rg.0
     let ex = rg.1
     let bs = xalVecBaseSym(valExpr, evVt)
     let lsym = xalVecExprLenSym(valExpr, evVt)
-    let vt1 = (ml > 0 ? xalVtMarkVlenMin(vt, sym, ml) : vt)
+    let vt1 = (ml > 0 ? xalVtMarkVlenMin(vt0, sym, ml) : vt0)
     let vt2 = (ex != nil ? xalVtMarkVlenExact(vt1, sym, ex) : vt1)
     let vt3 = ((bs != nil && !(bs == sym) && (boundSet == nil || !(boundSet.index(forKey: bs) != nil))) ? xalVtMarkVlenAlias(vt2, sym, bs) : vt2)
     let vt4 = ((lsym != nil && !(lsym == sym) && (boundSet == nil || !(boundSet.index(forKey: lsym) != nil))) ? xalVtMarkVlenSym(vt3, sym, lsym) : vt3)

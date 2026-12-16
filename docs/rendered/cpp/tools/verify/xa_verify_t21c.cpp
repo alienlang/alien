@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 55 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 56 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1230,10 +1230,11 @@ inline std::string al_string_downcase(std::string s) {
     al_eq(op, al_sym("vec-tail")));
 }
 
-/// Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k) or an error/C10 pair.
-/// Unvalidated (utd . ...) kinds fail closed rather than stripping the unvalidated tag.
+/// Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k st1) or an error/C10 pair.
+/// Unparameterized `'vec` may promote to `(vec T)` when `check-empty` proves `len(vid) == 0`, or when the caller proves
+/// the sliced result length is 0 (so zero unchecked elements can enter `(vec T)`).
 // local
-[[nodiscard]] AlVal xan_t21c_vec_fam(auto k, auto exp_k, auto op) {
+[[nodiscard]] AlVal xan_t21c_vec_fam(auto vid, auto k, auto st, auto exp_k, auto op, auto check_empty) {
   if (al_eq(k, al_sym("i64vec"))) {
     return al_cons(true, std::vector<AlVal>{
       al_sym("i64vec"),
@@ -1241,6 +1242,7 @@ inline std::string al_string_downcase(std::string s) {
       al_sym("i64vec"),
       al_sym("int"),
       nullptr,
+      st,
     });
   } else if (al_eq(k, al_sym("i32vec"))) {
     return al_cons(true, std::vector<AlVal>{
@@ -1249,6 +1251,7 @@ inline std::string al_string_downcase(std::string s) {
       al_sym("i32vec"),
       al_sym("int"),
       nullptr,
+      st,
     });
   } else if (al_eq(k, al_sym("u8vec"))) {
     return al_cons(true, std::vector<AlVal>{
@@ -1257,6 +1260,7 @@ inline std::string al_string_downcase(std::string s) {
       al_sym("u8vec"),
       al_sym("int"),
       nullptr,
+      st,
     });
   } else if (al_eq(k, al_sym("f32vec"))) {
     return al_cons(true, std::vector<AlVal>{
@@ -1265,6 +1269,7 @@ inline std::string al_string_downcase(std::string s) {
       al_sym("f32vec"),
       al_sym("float"),
       nullptr,
+      st,
     });
   } else if (al_eq(k, al_sym("f64vec"))) {
     return xan_t21c_c10(al_str(op), "f64-vec is an unmodelled float lane");
@@ -1275,8 +1280,11 @@ inline std::string al_string_downcase(std::string s) {
       k,
       al_tail(k),
       xan_t18_ref_container_elem_ref(k),
+      st,
     });
-  } else if (al_truthy(xan_tuple_kind_p(k)) && al_truthy(xan_all_kinds_equal_p(al_tail(k)))) {
+  } else if (al_truthy(xan_tuple_kind_p(k)) &&
+    al_is_pair(al_tail(k)) &&
+    al_truthy(xan_all_kinds_equal_p(al_tail(k)))) {
     const auto ek = al_head(al_tail(k));
     return al_cons(true, std::vector<AlVal>{
       al_sym("vec"),
@@ -1284,17 +1292,59 @@ inline std::string al_string_downcase(std::string s) {
       al_cons(al_sym("vec"), ek),
       ek,
       nullptr,
+      st,
     });
   } else if (al_eq(k, al_sym("vec")) && al_is_pair(exp_k) && al_eq(al_head(exp_k), al_sym("vec"))) {
-    return al_cons(true, std::vector<AlVal>{
-      al_sym("vec"),
-      int64_t{33554432},
-      exp_k,
-      al_tail(exp_k),
-      xan_t18_ref_container_elem_ref(exp_k),
-    });
+    if (al_truthy(check_empty)) {
+      const auto lr = xan_st_vlen(st, vid);
+      const auto pr = xan_vc_prove_le(
+        al_tail(lr),
+        xan_lin_var(al_head(lr)),
+        al_cat(al_str(op), " requires empty vec to promote unparameterized vec")
+      );
+      if (al_truthy(al_head(pr))) {
+        return al_cons(true, std::vector<AlVal>{
+          al_sym("vec"),
+          int64_t{33554432},
+          exp_k,
+          al_tail(exp_k),
+          xan_t18_ref_container_elem_ref(exp_k),
+          al_tail(pr),
+        });
+      } else {
+        return al_cons(nullptr, al_cat(al_str(op), " cannot promote non-empty unparameterized vec to ", al_str(exp_k)));
+      }
+    } else {
+      return al_cons(true, std::vector<AlVal>{
+        al_sym("vec"),
+        int64_t{33554432},
+        exp_k,
+        al_tail(exp_k),
+        xan_t18_ref_container_elem_ref(exp_k),
+        st,
+      });
+    }
   } else {
     return al_cons(nullptr, al_cat(al_str(op), " requires a modelled vector family, got ", al_str(k)));
+  }
+}
+
+/// Prove that a slice of an unparameterized `'vec` has result length 0 before promoting it to `(vec T)`.
+// local
+[[nodiscard]] AlVal xan_t21c_check_unparam_empty_res(auto op, auto vk, auto exp_k, auto st, auto res_len_lin) {
+  if (al_eq(vk, al_sym("vec"))) {
+    const auto pr = xan_vc_prove_le(
+      st,
+      res_len_lin,
+      al_cat(al_str(op), " requires empty result to promote unparameterized vec")
+    );
+    if (al_truthy(al_head(pr))) {
+      return pr;
+    } else {
+      return al_cons(nullptr, al_cat(al_str(op), " cannot promote non-empty unparameterized vec to ", al_str(exp_k)));
+    }
+  } else {
+    return al_cons(true, st);
   }
 }
 
@@ -1311,7 +1361,7 @@ inline std::string al_string_downcase(std::string s) {
 // local
 [[nodiscard]] AlVal xan_t21c_append_one(auto a_id, auto b_id, auto ka, auto kb, auto st, auto exp_k) {
   return xan_let_ok(
-    (fa(xan_t21c_vec_fam(ka, exp_k, al_sym("vec-append"))))(fb(xan_t21c_vec_fam(kb, exp_k, al_sym("vec-append")))),
+    (fa(xan_t21c_vec_fam(a_id, ka, st, exp_k, al_sym("vec-append"), true)))(fb(xan_t21c_vec_fam(b_id, kb, al_at_c<5>(fa), exp_k, al_sym("vec-append"), true))),
     [&]() -> AlVal {
       if (!(al_eq(al_at_c<0>(fa), al_at_c<0>(fb)))) {
         return al_cons(nullptr, al_cat("vec-append family mismatch: ", al_str(al_at_c<0>(fa)), " vs ", al_str(al_at_c<0>(fb))));
@@ -1320,7 +1370,7 @@ inline std::string al_string_downcase(std::string s) {
       } else {
         const auto cap = al_at_c<1>(fa);
         const auto rk = al_at_c<2>(fa);
-        const auto la = xan_t21c_vlen_of(st, a_id, ka);
+        const auto la = xan_t21c_vlen_of(al_at_c<5>(fb), a_id, ka);
         const auto lb = xan_t21c_vlen_of(al_tail(la), b_id, kb);
         const auto sum_le = xan_lin_add(
           xan_lin_add(xan_lin_var(al_head(la)), xan_lin_var(al_head(lb))),
@@ -1420,14 +1470,14 @@ inline std::string al_string_downcase(std::string s) {
 // local
 [[nodiscard]] AlVal xan_t21c_push_one(auto v_id, auto x_id, auto vk, auto xk, auto st, auto exp_k, auto genv) {
   return xan_let_ok(
-    (fv(xan_t21c_vec_fam(vk, exp_k, al_sym("vec-push"))))(),
+    (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, al_sym("vec-push"), true)))(),
     [&]() -> AlVal {
       const auto fam = al_at_c<0>(fv);
       const auto cap = al_at_c<1>(fv);
       const auto rk = al_at_c<2>(fv);
       const auto ek = al_at_c<3>(fv);
       const auto ref_k = al_at_c<4>(fv);
-      const auto lv = xan_t21c_vlen_of(st, v_id, vk);
+      const auto lv = xan_t21c_vlen_of(al_at_c<5>(fv), v_id, vk);
       const auto sz_le = xan_lin_add(xan_lin_var(al_head(lv)), xan_lin_const((int64_t{1} - cap)));
       return xan_let_ok(
         (r1(
@@ -1466,20 +1516,21 @@ inline std::string al_string_downcase(std::string s) {
 // local
 [[nodiscard]] AlVal xan_t21c_sub_one(auto v_id, auto lo_id, auto hi_id, auto vk, auto lok, auto hik, auto st, auto exp_k) {
   return xan_let_ok(
-    (fv(xan_t21c_vec_fam(vk, exp_k, al_sym("vec-sub"))))(),
+    (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, al_sym("vec-sub"), nullptr)))(),
     [&]() -> AlVal {
       if (!(al_truthy(xan_t21c_int_k_p(lok)) && al_truthy(xan_t21c_int_k_p(hik)))) {
         return al_cons(nullptr, al_cat("vec-sub requires int bounds, got ", al_str(lok), " and ", al_str(hik)));
       } else {
         const auto fam = al_at_c<0>(fv);
         const auto rk = al_at_c<2>(fv);
-        const auto lv = xan_t21c_vlen_of(st, v_id, vk);
+        const auto lv = xan_t21c_vlen_of(al_at_c<5>(fv), v_id, vk);
         const auto lid = al_head(lv);
+        const auto res_len = xan_lin_diff(hi_id, lo_id);
         return xan_let_ok(
-          (r1(xan_vc_prove_le(al_tail(lv), xan_lin_var_c(lo_id, int64_t{-1}), "vec-sub lo >= 0")))(r2(xan_vc_prove_le(r1, xan_lin_diff(lo_id, hi_id), "vec-sub lo <= hi")), r3(xan_vc_prove_le(r2, xan_lin_diff(hi_id, lid), "vec-sub hi <= len"))),
+          (r1(xan_vc_prove_le(al_tail(lv), xan_lin_var_c(lo_id, int64_t{-1}), "vec-sub lo >= 0")))(r2(xan_vc_prove_le(r1, xan_lin_diff(lo_id, hi_id), "vec-sub lo <= hi")), r3(xan_vc_prove_le(r2, xan_lin_diff(hi_id, lid), "vec-sub hi <= len")), r4(xan_t21c_check_unparam_empty_res(al_sym("vec-sub"), vk, exp_k, r3, res_len))),
           [&]() -> AlVal {
             const auto ar = xan_st_app(
-              r3,
+              r4,
               al_cat("vsub:", al_str(fam)),
               al_cons(al_sym("vsub"), fam),
               al_list(v_id, lo_id, hi_id),
@@ -1487,10 +1538,7 @@ inline std::string al_string_downcase(std::string s) {
             );
             const auto nid = al_head(ar);
             const auto nlr = xan_st_vlen(al_tail(ar), nid);
-            const auto s4 = xan_st_add_eq_int(
-              al_tail(nlr),
-              xan_lin_sub(xan_lin_var(al_head(nlr)), xan_lin_diff(hi_id, lo_id))
-            );
+            const auto s4 = xan_st_add_eq_int(al_tail(nlr), xan_lin_sub(xan_lin_var(al_head(nlr)), res_len));
             return al_cons(true, std::vector<AlVal>{nid, rk, s4});
           }()
         );
@@ -1503,15 +1551,16 @@ inline std::string al_string_downcase(std::string s) {
 // local
 [[nodiscard]] AlVal xan_t21c_takedrop_one(auto op, auto v_id, auto k_id, auto vk, auto kk, auto st, auto exp_k) {
   return xan_let_ok(
-    (fv(xan_t21c_vec_fam(vk, exp_k, op)))(),
+    (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, op, nullptr)))(),
     [&]() -> AlVal {
       if (!al_truthy(xan_t21c_int_k_p(kk))) {
         return al_cons(nullptr, al_cat(al_str(op), " requires int count, got ", al_str(kk)));
       } else {
         const auto fam = al_at_c<0>(fv);
         const auto rk = al_at_c<2>(fv);
-        const auto lv = xan_t21c_vlen_of(st, v_id, vk);
+        const auto lv = xan_t21c_vlen_of(al_at_c<5>(fv), v_id, vk);
         const auto lid = al_head(lv);
+        const auto len_rhs = al_if(al_eq(op, al_sym("vec-take")), [&]() { return xan_lin_var(k_id); }, [&]() { return xan_lin_diff(lid, k_id); });
         return xan_let_ok(
           (r1(
             xan_vc_prove_le(
@@ -1519,10 +1568,10 @@ inline std::string al_string_downcase(std::string s) {
               xan_lin_var_c(k_id, int64_t{-1}),
               al_cat(al_str(op), " k >= 0")
             )
-          ))(r2(xan_vc_prove_le(r1, xan_lin_diff(k_id, lid), al_cat(al_str(op), " k <= len")))),
+          ))(r2(xan_vc_prove_le(r1, xan_lin_diff(k_id, lid), al_cat(al_str(op), " k <= len"))), r3(xan_t21c_check_unparam_empty_res(op, vk, exp_k, r2, len_rhs))),
           [&]() -> AlVal {
             const auto ar = xan_st_app(
-              r2,
+              r3,
               al_cat(al_str(op), ":", al_str(fam)),
               al_cons(op, fam),
               al_list(v_id, k_id),
@@ -1530,7 +1579,6 @@ inline std::string al_string_downcase(std::string s) {
             );
             const auto nid = al_head(ar);
             const auto nlr = xan_st_vlen(al_tail(ar), nid);
-            const auto len_rhs = al_if(al_eq(op, al_sym("vec-take")), [&]() { return xan_lin_var(k_id); }, [&]() { return xan_lin_diff(lid, k_id); });
             const auto s3 = xan_st_add_eq_int(al_tail(nlr), xan_lin_sub(xan_lin_var(al_head(nlr)), len_rhs));
             return al_cons(true, std::vector<AlVal>{nid, rk, s3});
           }()
@@ -1544,12 +1592,13 @@ inline std::string al_string_downcase(std::string s) {
 // local
 [[nodiscard]] AlVal xan_t21c_tail_one(auto v_id, auto vk, auto st, auto exp_k) {
   return xan_let_ok(
-    (fv(xan_t21c_vec_fam(vk, exp_k, al_sym("vec-tail"))))(),
+    (fv(xan_t21c_vec_fam(v_id, vk, st, exp_k, al_sym("vec-tail"), nullptr)))(),
     [&]() -> AlVal {
       const auto fam = al_at_c<0>(fv);
       const auto rk = al_at_c<2>(fv);
-      const auto lv = xan_t21c_vlen_of(st, v_id, vk);
+      const auto lv = xan_t21c_vlen_of(al_at_c<5>(fv), v_id, vk);
       const auto lid = al_head(lv);
+      const auto res_len = xan_lin_add(xan_lin_var(lid), xan_lin_const(int64_t{-1}));
       return xan_let_ok(
         (r1(
           xan_vc_prove_le(
@@ -1557,10 +1606,10 @@ inline std::string al_string_downcase(std::string s) {
             xan_lin_add(xan_lin_var_c(lid, int64_t{-1}), xan_lin_const(int64_t{1})),
             "vec-tail len >= 1"
           )
-        ))(),
+        ))(r2(xan_t21c_check_unparam_empty_res(al_sym("vec-tail"), vk, exp_k, r1, res_len))),
         [&]() -> AlVal {
           const auto ar = xan_st_app(
-            r1,
+            r2,
             al_cat("vtail:", al_str(fam)),
             al_cons(al_sym("vtail"), fam),
             al_list(v_id),
@@ -1568,13 +1617,7 @@ inline std::string al_string_downcase(std::string s) {
           );
           const auto nid = al_head(ar);
           const auto nlr = xan_st_vlen(al_tail(ar), nid);
-          const auto s2 = xan_st_add_eq_int(
-            al_tail(nlr),
-            xan_lin_sub(
-              xan_lin_var(al_head(nlr)),
-              xan_lin_add(xan_lin_var(lid), xan_lin_const(int64_t{-1}))
-            )
-          );
+          const auto s2 = xan_st_add_eq_int(al_tail(nlr), xan_lin_sub(xan_lin_var(al_head(nlr)), res_len));
           return al_cons(true, std::vector<AlVal>{nid, rk, s2});
         }()
       );

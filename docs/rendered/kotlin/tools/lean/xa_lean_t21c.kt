@@ -1244,7 +1244,7 @@ fun xalT21cTypedExpr(hd: String, args: Any?, alen: Long, vt: Any?, tsigs: Any?, 
     }
 }
 
-// Infer the vector kind of a simple expression during the standalone safety audit.
+// Infer the packed-vector kind of an expression during the standalone safety audit.
 private fun xalT21cAuditVecKind(e: Any?, vt: Any?): Any? {
     when {
         symbolp(e) -> {
@@ -1279,8 +1279,25 @@ private fun xalT21cAuditVecKind(e: Any?, vt: Any?): Any? {
                 (h == "f64-vec-make" || h == "f64-vec-from-list" || h == "f64-vec-set") -> {
                     return "f64vec"
                 }
-                (xalT21cVecxOpP(h) && pairp(e.second)) -> {
+                ((h == "put" || xalT21cVecxOpP(h)) && pairp(e.second)) -> {
                     return xalT21cAuditVecKind(cadr(e), vt)
+                }
+                (h == "progn" && pairp(e.second)) -> {
+                    return xalT21cAuditVecKind(reverse(e.second).first, vt)
+                }
+                (h == "if" && pairp(e.second) && pairp(cddr(e))) -> {
+                    val kt = xalT21cAuditVecKind(nth(2L, e), vt)
+                    when {
+                        kt != null -> {
+                            return kt
+                        }
+                        pairp(cddr(e).second) -> {
+                            return xalT21cAuditVecKind(nth(3L, e), vt)
+                        }
+                        else -> {
+                            return null
+                        }
+                    }
                 }
                 else -> {
                     return null

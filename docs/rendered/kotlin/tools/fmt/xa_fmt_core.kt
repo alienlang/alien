@@ -1796,7 +1796,8 @@ fun xafCollectImportsPass2(items: Any?, mmods: Any?, bmap: Any?): Any? {
     return xafCollectImportsPass2In(items, mmods, bmap, null)
 }
 
-// Collect direct `(type ...)` alias definitions and nominal `struct`/`data` declarations in one scope.
+// Collect direct `(type ...)` alias definitions, `(newtype ...)` wrappers (with their base types for uniqueness
+// resolution), and nominal `struct`/`data` declarations in one scope.
 fun xafCollectScopeTypes(items: Any?, owner: Any?, acc: Any?): Any? {
     if (items == null) {
         return acc
@@ -1806,7 +1807,8 @@ fun xafCollectScopeTypes(items: Any?, owner: Any?, acc: Any?): Any? {
             val xs = nd[1]
             val hn = xafSymLow(xafItemNode(xs.first))
             when {
-                (hn == "type" && xafListLen(xs) == 3L) -> {
+                ((hn == "type" && xafListLen(xs) == 3L) ||
+                    ((hn == "newtype" || hn == "macros/newtype") && xafListLen(xs) >= 3L && xafListLen(xs) <= 4L)) -> {
                     val hdrNd = xafItemNode(cadr(xs))
                     val tname = xafTypeHdrName(hdrNd)
                     return xafCollectScopeTypes(
@@ -1815,7 +1817,7 @@ fun xafCollectScopeTypes(items: Any?, owner: Any?, acc: Any?): Any? {
                         if (tname == null) acc else (acc + (tname to listOf(xafTypeHdrTparams(hdrNd), xafItemNode(nth(2L, xs)), owner, tname)))
                     )
                 }
-                ((hn == "struct" || hn == "defstruct" || hn == "data" || hn == "newtype") && pairp(xs.second)) -> {
+                ((hn == "struct" || hn == "defstruct" || hn == "data") && pairp(xs.second)) -> {
                     val hdrNd = xafItemNode(cadr(xs))
                     val sname = xafTypeHdrName(hdrNd)
                     val tag = if (hdrNd[0] == "list" && pairp(hdrNd[1]) && pairp(hdrNd[1].second)) "nominal-param" else "nominal"
@@ -2012,6 +2014,7 @@ fun xafCollectEvarsItems(items: Any?, acc: Any?): Any? {
                         hn == "defstruct" ||
                         hn == "data" ||
                         hn == "newtype" ||
+                        hn == "macros/newtype" ||
                         hn == "def" ||
                         hn == "def-" ||
                         hn == "defun" ||
