@@ -1203,13 +1203,28 @@ def xat_sl_take(xs, k, acc):
     else:
         return xat_sl_take(tail(xs), al_wrap((k - 1)), cons(head(xs), acc))
 
-# Report whether a path names a generated compiler source exempt from the size policy.
+# Report whether a path names a generator-owned compiler source exempt from the size policy
+# (exact 7-shard manifest matching tests/run_air_m4b_gen_templates.aln and tools/scripts/perf_guard/formats.aln).
 # local
 def xat_sl_generated_p(p):
     return (
-        True
-        if al_equal(p, "src/xa_compiler_all.aln")
-        else xat_startswith(p, "src/xa_air_rt_x64_tmpl_")
+        al_equal(p, "src/xa_compiler_all.aln") or
+        (
+            al_equal(p, "src/xa_air_rt_x64_tmpl_core.aln") or
+            (
+                al_equal(p, "src/xa_air_rt_x64_tmpl_num.aln") or
+                (
+                    al_equal(p, "src/xa_air_rt_x64_tmpl_data.aln") or
+                    (
+                        al_equal(p, "src/xa_air_rt_x64_tmpl_sys.aln") or
+                        (
+                            al_equal(p, "src/xa_air_rt_x64_tmpl_sb.aln") or
+                            (al_equal(p, "src/xa_air_rt_x64_tmpl_par.aln") or al_equal(p, "src/xa_air_rt_x64_tmpl_pal.aln"))
+                        )
+                    )
+                )
+            )
+        )
     )
 
 # Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.
