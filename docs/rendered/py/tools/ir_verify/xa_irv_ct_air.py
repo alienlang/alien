@@ -1670,6 +1670,11 @@ def xct_rt_kind(name: str):
     elif (al_equal(name, "rt_b_bytes_hkdf_sha256_expand") or
         al_equal(name, "rt_b_bytes_hkdf_sha256_expand_label")):
         return "hkdf"
+    elif (al_equal(name, "rt_b_bytes_hmac_sha384_init") or
+        al_equal(name, "rt_b_bytes_hmac_sha384_mac") or
+        al_equal(name, "rt_b_bytes_aes128_ccm_star_seal") or
+        al_equal(name, "rt_b_bytes_aes128_ccm_star_open")):
+        return "wl-crypto"
     elif al_equal(name, "rt_b_bytes_sha256_from_midstate"):
         return "sha256-mid"
     elif (al_equal(name, "rt_b_bytes_blake2b") or al_equal(name, "rt_b_bytes_blake2b_param")):

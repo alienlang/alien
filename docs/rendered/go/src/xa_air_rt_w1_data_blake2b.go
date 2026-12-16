@@ -71,7 +71,7 @@ func xaAirRtW1dB2bSigmaRowBytes(row any, acc any) any {
 	}
 }
 
-// Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+// Flatten all 10 RFC 7693 SIGMA rows into a 160-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
 // local
 func xaAirRtW1dB2bSigmaBytes(rows any, acc any) any {
 	if (rows == nil) {
@@ -81,7 +81,7 @@ func xaAirRtW1dB2bSigmaBytes(rows any, acc any) any {
 	}
 }
 
-// Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
+// Static BLAKE2b and Argon2 data: 64-byte LE IV + 160-byte SIGMA byte-offset table at `iv+64`, and error messages.
 func xaAirRtW1dBlake2bData() any {
 	return []any{
 		[]any{
@@ -108,7 +108,7 @@ func xaAirRtW1dBlake2bData() any {
 	}
 }
 
-// RFC 7693 Section 2.7 message-word permutation rows for rounds 0..11 (rows 10 and 11 repeat 0 and 1).
+// RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop).
 // local
 func xaAirRtW1dB2bSigma() any {
 	return []any{
@@ -122,8 +122,6 @@ func xaAirRtW1dB2bSigma() any {
 		[]any{13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
 		[]any{6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
 		[]any{10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0},
-		[]any{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-		[]any{14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
 	}
 }
 
@@ -268,8 +266,29 @@ func xaAirRtW1dBlake2bCompressRoutine() any {
 				alSym("while"),
 				[]any{alSym("<"), alSym("r"), 12},
 				alCons(alSym("progn"), body),
-				[]any{alSym("set!"), alSym("sp"), []any{alSym("ptr+"), alSym("sp"), 16}},
 				[]any{alSym("set!"), alSym("r"), []any{alSym("+"), alSym("r"), 1}},
+				[]any{
+					alSym("set!"),
+					alSym("sp"),
+					[]any{
+						alSym("ptr+"),
+						alSym("iv"),
+						[]any{
+							alSym("+"),
+							64,
+							[]any{
+								alSym("shl"),
+								[]any{
+									alSym("select"),
+									[]any{alSym("<"), alSym("r"), 10},
+									alSym("r"),
+									[]any{alSym("-"), alSym("r"), 10},
+								},
+								4,
+							},
+						},
+					},
+				},
 			},
 			[]any{
 				alSym("store"),

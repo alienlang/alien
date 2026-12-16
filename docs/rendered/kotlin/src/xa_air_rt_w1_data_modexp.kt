@@ -2793,6 +2793,57 @@ private fun xaAirRtW1dEccDispatch(): Any? {
             )
         ),
         listOf(
+            "if",
+            listOf("==", "op", 26L),
+            listOf(
+                "if",
+                listOf(
+                    "and",
+                    listOf("==", "f", 1L),
+                    listOf("u<=", 220L, "n"),
+                    listOf("u<=", listOf("+", "d", 5L), "n")
+                ),
+                listOf(
+                    "progn",
+                    listOf(
+                        "call-void",
+                        "rt_w1d_ecc_p256_vmul5",
+                        "sb",
+                        listOf("+", "sb", listOf("shl", "d", 3L)),
+                        "hw"
+                    ),
+                    listOf("ret", 1L)
+                ),
+                listOf("ret", 0L)
+            )
+        ),
+        listOf(
+            "if",
+            listOf("==", "op", 27L),
+            listOf(
+                "if",
+                listOf(
+                    "and",
+                    listOf("==", "f", 1L),
+                    listOf("u<=", listOf("+", "d", 4L), "n"),
+                    listOf("u<=", listOf("+", "a", 4L), "n")
+                ),
+                listOf(
+                    "progn",
+                    listOf(
+                        "call-void",
+                        "rt_w1d_p256_inv",
+                        listOf("+", "sb", listOf("shl", "d", 3L)),
+                        listOf("+", "sb", listOf("shl", "a", 3L)),
+                        "hw",
+                        listOf("+", "cx", 32L)
+                    ),
+                    listOf("ret", 1L)
+                ),
+                listOf("ret", 0L)
+            )
+        ),
+        listOf(
             "let*",
             listOf(
                 listOf(
@@ -3196,6 +3247,8 @@ private fun xaAirRtW1dEccVmEntry(): Any? {
                                 listOf("+", "cost", listOf("call", "rt_w1d_ecc_p384_fuel", "w", "op", "c"))
                             )
                         ),
+                        listOf("if", listOf("==", "op", 26L), listOf("set!", "cost", listOf("+", "cost", 24576L))),
+                        listOf("if", listOf("==", "op", 27L), listOf("set!", "cost", listOf("+", "cost", 1120L))),
                         listOf(
                             "if",
                             listOf(

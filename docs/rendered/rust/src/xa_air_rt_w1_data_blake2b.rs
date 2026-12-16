@@ -39,7 +39,7 @@ fn xa_air_rt_w1d_b2b_sigma_row_bytes(row: Val, acc: Val) -> Val {
     }
 }
 
-/// Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+/// Flatten all 10 RFC 7693 SIGMA rows into a 160-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
 // local
 fn xa_air_rt_w1d_b2b_sigma_bytes(rows: Val, acc: Val) -> Val {
     if rows.is_none() {
@@ -49,7 +49,7 @@ fn xa_air_rt_w1d_b2b_sigma_bytes(rows: Val, acc: Val) -> Val {
     }
 }
 
-/// Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
+/// Static BLAKE2b and Argon2 data: 64-byte LE IV + 160-byte SIGMA byte-offset table at `iv+64`, and error messages.
 pub fn xa_air_rt_w1d_blake2b_data() -> Val {
     vec![
         vec![
@@ -76,7 +76,7 @@ pub fn xa_air_rt_w1d_blake2b_data() -> Val {
     ]
 }
 
-/// RFC 7693 Section 2.7 message-word permutation rows for rounds 0..11 (rows 10 and 11 repeat 0 and 1).
+/// RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop).
 // local
 fn xa_air_rt_w1d_b2b_sigma() -> Val {
     vec![
@@ -89,9 +89,7 @@ fn xa_air_rt_w1d_b2b_sigma() -> Val {
         vec![12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
         vec![13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
         vec![6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
-        vec![10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-        vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        vec![14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3]
+        vec![10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]
     ]
 }
 
@@ -214,8 +212,24 @@ fn xa_air_rt_w1d_blake2b_compress_routine() -> Val {
                 sym("while"),
                 vec![sym("<"), sym("r"), 12],
                 cons(sym("progn"), body),
-                vec![sym("set!"), sym("sp"), vec![sym("ptr+"), sym("sp"), 16]],
-                vec![sym("set!"), sym("r"), vec![sym("+"), sym("r"), 1]]
+                vec![sym("set!"), sym("r"), vec![sym("+"), sym("r"), 1]],
+                vec![
+                    sym("set!"),
+                    sym("sp"),
+                    vec![
+                        sym("ptr+"),
+                        sym("iv"),
+                        vec![
+                            sym("+"),
+                            64,
+                            vec![
+                                sym("shl"),
+                                vec![sym("select"), vec![sym("<"), sym("r"), 10], sym("r"), vec![sym("-"), sym("r"), 10]],
+                                4
+                            ]
+                        ]
+                    ]
+                ]
             ],
             vec![
                 sym("store"),

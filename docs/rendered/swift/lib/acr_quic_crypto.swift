@@ -403,8 +403,9 @@ enum AcrQuicCrypto {
                 cipher == cipherChacha20Poly1305()) ||
             !(Int64(hp.count) == klen) ||
             pnoff < 1 ||
-            (pnoff + 20) > end ||
             end > Int64(pkt.count) ||
+            end < 20 ||
+            pnoff > (end - 20) ||
             !((byte(pkt, 0) & 128) == 0)) {
             return nil
         } else {
@@ -447,8 +448,9 @@ enum AcrQuicCrypto {
                 cipher == cipherAes256Gcm() ||
                 cipher == cipherChacha20Poly1305()) ||
             pnoff < 1 ||
-            (pnoff + 20) > end ||
             end > Int64(pkt.count) ||
+            end < 20 ||
+            pnoff > (end - 20) ||
             !((byte(pkt, 0) & 128) == 0)) {
             return nil
         } else if (cipher == cipherAes128Gcm() && hpSlot > 0 && secretSlotLiveP(hpSlot) != nil) {
@@ -605,8 +607,9 @@ enum AcrQuicCrypto {
             Int64(hp.count) == klen &&
             Int64(iv.count) == 12 &&
             pnoff >= 1 &&
-            (pnoff + 20) <= end &&
             end <= Int64(pkt.count) &&
+            end >= 20 &&
+            pnoff <= (end - 20) &&
             long == !((byte(pkt, 0) & 128) == 0))
     }
 

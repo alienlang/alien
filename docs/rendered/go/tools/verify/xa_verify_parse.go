@@ -1367,6 +1367,10 @@ func xanImpureOpP(sym any) any {
 			alEqual(s, "ffi-hkdf-sha256-extract") ||
 			alEqual(s, "ffi-hkdf-sha256-expand") ||
 			alEqual(s, "ffi-hkdf-sha256-expand-label") ||
+			alEqual(s, "bytes-hmac-sha384-init") ||
+			alEqual(s, "bytes-hmac-sha384-mac") ||
+			alEqual(s, "bytes-aes128-ccm-star-seal") ||
+			alEqual(s, "bytes-aes128-ccm-star-open") ||
 			alEqual(s, "ffi-ext-bytes-wrap") ||
 			alEqual(s, "mut-bytes-set-u8!") ||
 			alEqual(s, "mut-bytes-set-u16!") ||

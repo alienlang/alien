@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 192 fns, 0 structs | 12 effectful]
+// [Alien pure view (ts) | 196 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1254,6 +1254,38 @@ export function xaeBBytesHkdfSha256ExpandLabel(args: unknown, genv: unknown): un
     xaeRaise("bytes-hkdf-sha256-expand-label expects 4 arguments");
   }
   return bytesHkdfSha256ExpandLabel(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args));
+}
+
+/** Builtin handler for RFC 2104 bytes-hmac-sha384-init(key) -> 128-byte midstate. */
+export function xaeBBytesHmacSha384Init(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 1n))) {
+    xaeRaise("bytes-hmac-sha384-init expects 1 argument");
+  }
+  return bytesHmacSha384Init(nth(0n, args));
+}
+
+/** Builtin handler for RFC 2104 bytes-hmac-sha384-mac(state128, msg) -> 48-byte MAC. */
+export function xaeBBytesHmacSha384Mac(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 2n))) {
+    xaeRaise("bytes-hmac-sha384-mac expects 2 arguments");
+  }
+  return bytesHmacSha384Mac(nth(0n, args), nth(1n, args));
+}
+
+/** Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-seal(key, nonce, aad, pt, tag-len). */
+export function xaeBBytesAes128CcmStarSeal(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 5n))) {
+    xaeRaise("bytes-aes128-ccm-star-seal expects 5 arguments");
+  }
+  return bytesAes128CcmStarSeal(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args), nth(4n, args));
+}
+
+/** Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-open(key, nonce, aad, ct, tag-len). */
+export function xaeBBytesAes128CcmStarOpen(args: unknown, genv: unknown): unknown {
+  if ((!(al_len(args) === 5n))) {
+    xaeRaise("bytes-aes128-ccm-star-open expects 5 arguments");
+  }
+  return bytesAes128CcmStarOpen(nth(0n, args), nth(1n, args), nth(2n, args), nth(3n, args), nth(4n, args));
 }
 
 /** Builtin handler for secret-slot-from-bytes(bytes). */

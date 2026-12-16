@@ -58,7 +58,7 @@ function xaAirRtW1dB2bSigmaRowBytes(row, acc) {
   }
 }
 
-/** Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`). */
+/** Flatten all 10 RFC 7693 SIGMA rows into a 160-byte byte-offset table for `.rodata` (appended after IV at `iv+64`). */
 // local
 function xaAirRtW1dB2bSigmaBytes(rows, acc) {
   if ((rows === null)) {
@@ -68,7 +68,7 @@ function xaAirRtW1dB2bSigmaBytes(rows, acc) {
   }
 }
 
-/** Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages. */
+/** Static BLAKE2b and Argon2 data: 64-byte LE IV + 160-byte SIGMA byte-offset table at `iv+64`, and error messages. */
 function xaAirRtW1dBlake2bData() {
   return [
     [
@@ -95,7 +95,7 @@ function xaAirRtW1dBlake2bData() {
   ];
 }
 
-/** RFC 7693 Section 2.7 message-word permutation rows for rounds 0..11 (rows 10 and 11 repeat 0 and 1). */
+/** RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop). */
 // local
 function xaAirRtW1dB2bSigma() {
   return [
@@ -108,9 +108,7 @@ function xaAirRtW1dB2bSigma() {
     [12n, 5n, 1n, 15n, 14n, 13n, 4n, 10n, 0n, 7n, 6n, 3n, 9n, 2n, 8n, 11n],
     [13n, 11n, 7n, 14n, 12n, 1n, 3n, 9n, 5n, 0n, 15n, 4n, 8n, 6n, 2n, 10n],
     [6n, 15n, 14n, 9n, 11n, 3n, 0n, 8n, 12n, 2n, 13n, 7n, 1n, 4n, 10n, 5n],
-    [10n, 2n, 8n, 4n, 7n, 6n, 1n, 5n, 15n, 11n, 9n, 14n, 3n, 12n, 13n, 0n],
-    [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n, 14n, 15n],
-    [14n, 10n, 4n, 8n, 9n, 15n, 13n, 6n, 1n, 12n, 0n, 2n, 11n, 7n, 5n, 3n]
+    [10n, 2n, 8n, 4n, 7n, 6n, 1n, 5n, 15n, 11n, 9n, 14n, 3n, 12n, 13n, 0n]
   ];
 }
 
@@ -217,8 +215,20 @@ function xaAirRtW1dBlake2bCompressRoutine() {
         sym("while"),
         [sym("<"), sym("r"), 12n],
         cons(sym("progn"), body),
-        [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 16n]],
-        [sym("set!"), sym("r"), [sym("+"), sym("r"), 1n]]
+        [sym("set!"), sym("r"), [sym("+"), sym("r"), 1n]],
+        [
+          sym("set!"),
+          sym("sp"),
+          [
+            sym("ptr+"),
+            sym("iv"),
+            [
+              sym("+"),
+              64n,
+              [sym("shl"), [sym("select"), [sym("<"), sym("r"), 10n], sym("r"), [sym("-"), sym("r"), 10n]], 4n]
+            ]
+          ]
+        ]
       ],
       [
         sym("store"),

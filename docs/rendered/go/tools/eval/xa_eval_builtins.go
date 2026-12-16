@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 192 fns, 0 structs | 12 effectful]
+// [Alien pure view (go) | 196 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 package alien
 
@@ -1443,6 +1443,38 @@ func xaeBBytesHkdfSha256ExpandLabel(args any, genv any) any {
 		xaeRaise("bytes-hkdf-sha256-expand-label expects 4 arguments")
 	}
 	return bytesHkdfSha256ExpandLabel(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+}
+
+// Builtin handler for RFC 2104 bytes-hmac-sha384-init(key) -> 128-byte midstate.
+func xaeBBytesHmacSha384Init(args any, genv any) any {
+	if (!(alLen(args) == 1)) {
+		xaeRaise("bytes-hmac-sha384-init expects 1 argument")
+	}
+	return bytesHmacSha384Init(nth(0, args))
+}
+
+// Builtin handler for RFC 2104 bytes-hmac-sha384-mac(state128, msg) -> 48-byte MAC.
+func xaeBBytesHmacSha384Mac(args any, genv any) any {
+	if (!(alLen(args) == 2)) {
+		xaeRaise("bytes-hmac-sha384-mac expects 2 arguments")
+	}
+	return bytesHmacSha384Mac(nth(0, args), nth(1, args))
+}
+
+// Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-seal(key, nonce, aad, pt, tag-len).
+func xaeBBytesAes128CcmStarSeal(args any, genv any) any {
+	if (!(alLen(args) == 5)) {
+		xaeRaise("bytes-aes128-ccm-star-seal expects 5 arguments")
+	}
+	return bytesAes128CcmStarSeal(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+}
+
+// Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-open(key, nonce, aad, ct, tag-len).
+func xaeBBytesAes128CcmStarOpen(args any, genv any) any {
+	if (!(alLen(args) == 5)) {
+		xaeRaise("bytes-aes128-ccm-star-open expects 5 arguments")
+	}
+	return bytesAes128CcmStarOpen(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
 }
 
 // Builtin handler for secret-slot-from-bytes(bytes).

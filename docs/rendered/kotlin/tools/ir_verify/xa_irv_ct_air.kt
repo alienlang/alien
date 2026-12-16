@@ -1844,6 +1844,12 @@ fun xctRtKind(name: String): Any? {
         (name == "rt_b_bytes_hkdf_sha256_expand" || name == "rt_b_bytes_hkdf_sha256_expand_label") -> {
             return "hkdf"
         }
+        (name == "rt_b_bytes_hmac_sha384_init" ||
+            name == "rt_b_bytes_hmac_sha384_mac" ||
+            name == "rt_b_bytes_aes128_ccm_star_seal" ||
+            name == "rt_b_bytes_aes128_ccm_star_open") -> {
+            return "wl-crypto"
+        }
         name == "rt_b_bytes_sha256_from_midstate" -> {
             return "sha256-mid"
         }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 192 fns, 0 structs | 12 effectful]
+# [Alien pure view (python) | 196 fns, 0 structs | 12 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -989,6 +989,30 @@ def xae_b_bytes_hkdf_sha256_expand_label(args, genv):
     if (not al_num_eq(al_len(args), 4)):
         xae_raise("bytes-hkdf-sha256-expand-label expects 4 arguments")
     return bytes_hkdf_sha256_expand_label(nth(0, args), nth(1, args), nth(2, args), nth(3, args))
+
+# Builtin handler for RFC 2104 bytes-hmac-sha384-init(key) -> 128-byte midstate.
+def xae_b_bytes_hmac_sha384_init(args, genv):
+    if (not al_num_eq(al_len(args), 1)):
+        xae_raise("bytes-hmac-sha384-init expects 1 argument")
+    return bytes_hmac_sha384_init(nth(0, args))
+
+# Builtin handler for RFC 2104 bytes-hmac-sha384-mac(state128, msg) -> 48-byte MAC.
+def xae_b_bytes_hmac_sha384_mac(args, genv):
+    if (not al_num_eq(al_len(args), 2)):
+        xae_raise("bytes-hmac-sha384-mac expects 2 arguments")
+    return bytes_hmac_sha384_mac(nth(0, args), nth(1, args))
+
+# Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-seal(key, nonce, aad, pt, tag-len).
+def xae_b_bytes_aes128_ccm_star_seal(args, genv):
+    if (not al_num_eq(al_len(args), 5)):
+        xae_raise("bytes-aes128-ccm-star-seal expects 5 arguments")
+    return bytes_aes128_ccm_star_seal(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
+
+# Builtin handler for RFC 3610 / IEEE 802.15.4 bytes-aes128-ccm-star-open(key, nonce, aad, ct, tag-len).
+def xae_b_bytes_aes128_ccm_star_open(args, genv):
+    if (not al_num_eq(al_len(args), 5)):
+        xae_raise("bytes-aes128-ccm-star-open expects 5 arguments")
+    return bytes_aes128_ccm_star_open(nth(0, args), nth(1, args), nth(2, args), nth(3, args), nth(4, args))
 
 # Builtin handler for secret-slot-from-bytes(bytes).
 def xae_b_secret_slot_from_bytes(args, genv):

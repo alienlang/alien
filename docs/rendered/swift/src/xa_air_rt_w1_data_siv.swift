@@ -1321,43 +1321,35 @@ private func xaAirRtW1dSslotBuiltins() -> Any? {
                             ],
                             [
                                 "$x9",
-                                ["ctbl", ["load-acq", "i64", "hdr", 32], "smask", ["load-acq", "i64", "hdr", 40]],
+                                ["ctbl", ["load-acq", "i64", "hdr", 32], "m", ["and", ["load-acq", "i64", "hdr", 40], 65535]],
                                 [
                                     "if",
-                                    ["and", ["!=", "ctbl", 0], ["!=", "smask", 0]],
+                                    ["and", ["!=", "ctbl", 0], ["!=", "m", 0]],
                                     [
-                                        "$x9",
-                                        ["sh", 0],
+                                        "while",
+                                        ["!=", "m", 0],
                                         [
-                                            "while",
-                                            ["<", "sh", 16],
+                                            "$x8",
+                                            ["sh", ["ctz", "m"], "sbase", ["+", "ctbl", ["shl", "sh", 15]], "k", 0],
                                             [
-                                                "$x12",
-                                                ["and", "smask", ["shl", 1, "sh"]],
+                                                "while",
+                                                ["<", "k", 16],
                                                 [
-                                                    "$x9",
-                                                    ["sbase", ["+", "ctbl", ["shl", "sh", 15]], "k", 0],
+                                                    "let",
+                                                    [["ep", "ptr", ["i64->ptr", ["+", "sbase", ["shl", "k", 11]]]]],
+                                                    ["call-void", "rt_w1d_sslot_ent_lock", "ep"],
                                                     [
-                                                        "while",
-                                                        ["<", "k", 16],
-                                                        [
-                                                            "let",
-                                                            [["ep", "ptr", ["i64->ptr", ["+", "sbase", ["shl", "k", 11]]]]],
-                                                            ["call-void", "rt_w1d_sslot_ent_lock", "ep"],
-                                                            [
-                                                                "$x11",
-                                                                ["==", ["load", "i64", "ep", 0], "h"],
-                                                                ["store-rel", "i64", "ep", 0, 0],
-                                                                ["store-rel", "i64", "ep", 16, 0],
-                                                                ["$x13", ["load", "i64", "ep", 32], ["call-void", "rt_w1d_sslot_ent_zero", "ep"]]
-                                                            ],
-                                                            ["call-void", "rt_w1d_sslot_ent_unlock", "ep"]
-                                                        ],
-                                                        ["$x23", "k", 1]
-                                                    ]
-                                                ]
+                                                        "$x11",
+                                                        ["==", ["load", "i64", "ep", 0], "h"],
+                                                        ["store-rel", "i64", "ep", 0, 0],
+                                                        ["store-rel", "i64", "ep", 16, 0],
+                                                        ["$x13", ["load", "i64", "ep", 32], ["call-void", "rt_w1d_sslot_ent_zero", "ep"]]
+                                                    ],
+                                                    ["call-void", "rt_w1d_sslot_ent_unlock", "ep"]
+                                                ],
+                                                ["$x23", "k", 1]
                                             ],
-                                            ["$x23", "sh", 1]
+                                            ["set!", "m", ["and", "m", ["-", "m", 1]]]
                                         ]
                                     ]
                                 ]

@@ -1123,9 +1123,12 @@ def xa_a64ae_cbcmac_ir(lbl):
                                                         lambda __th_7:
                                                             (
                                                                 lambda __th_8:
-                                                                    xa_a64_c4(sym("v-eor"), 0, 0, 1, __th_8)
-                                                            )(xa_a64_c4(sym("ldr-q"), 1, 12, 0, __th_7))
-                                                    )(xa_a64_c3(sym("cbz"), 13, ".La_cm_dn", __th_6))
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            xa_a64_c4(sym("v-eor"), 0, 0, 1, __th_9)
+                                                                    )(xa_a64_c4(sym("ldr-q"), 1, 12, 0, __th_8))
+                                                            )(xa_a64_c3(sym("bcond"), "le", ".La_cm_dn", __th_7))
+                                                    )(xa_a64_c3(sym("cmp-i"), 13, 0, __th_6))
                                             )(xa_a64_c2(sym("lbl"), ".La_cm_lp", __th_5))
                                     )(xa_a64_c4(sym("ldr-x"), 13, 15, 24, __th_4))
                             )(xa_a64_c4(sym("ldr-x"), 12, 15, 16, __th_3))

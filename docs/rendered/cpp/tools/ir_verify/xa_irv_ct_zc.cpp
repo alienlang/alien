@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -574,6 +574,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] XctAmap xct_ret_diz_au_loop(XaiCfgMap c, std::vector<AlVal> ps, int64_t j, XaiStrList fks, XctAmap acc);
 [[nodiscard]] bool xcb_zc_ffi_disjoint_p(XaiCfgMap c, std::string name, std::vector<AlVal> args);
 [[nodiscard]] bool xct_zc_attr_ptr_p(auto v);
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_wl_crypto(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_zc_ffi(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_hkdf(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_sslot_ecb(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
@@ -5584,12 +5585,13 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     al_equal(kind, "zc-shani") ||
     al_equal(kind, "zc-ffi") ||
     al_equal(kind, "hkdf") ||
+    al_equal(kind, "wl-crypto") ||
     al_equal(kind, "sslot-ecb") ||
     al_equal(kind, "sslot-ecb-word") ||
     al_equal(kind, "sslot-ecb-into"));
 }
 
-/// Dispatch ZC/HW/HKDF/SecretSlot-ECB runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
+/// Dispatch ZC/HW/HKDF/SecretSlot-ECB/wireless-crypto runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xct_rt_apply_zc(XaiCfgMap c, std::string kind, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
   if (al_equal(kind, "hw-probe")) {
     if (!(al_truthy(al_get(c, "rt-mode")))) {
@@ -5646,6 +5648,9 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   } else if (al_equal(kind, "hkdf")) {
     const auto [c2, r] = xct_rt_hkdf(c, name, args, site, where);
     return std::make_tuple(c2, r, true);
+  } else if (al_equal(kind, "wl-crypto")) {
+    const auto [c2, r] = xct_rt_wl_crypto(c, name, args, site, where);
+    return std::make_tuple(c2, r, true);
   } else if (al_equal(kind, "sslot-ecb")) {
     const auto [c2, r] = xct_rt_sslot_ecb(c, name, args, site, where);
     return std::make_tuple(c2, r, true);
@@ -5658,10 +5663,17 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Validate exact AIR-L operand count before Level A dispatches native HKDF, SecretSlot-ECB, or `rt_ffi_zc_*` summaries.
+/// Validate exact AIR-L operand count before Level A dispatches native HKDF, wireless crypto, SecretSlot-ECB, or `rt_ffi_zc_*`.
 [[nodiscard]] std::optional<std::string> xct_rt_air_arity_err(std::string name, int64_t got) {
   const auto want = [&]() -> AlVal {
-    if (al_equal(name, "rt_b_bytes_hkdf_sha256_expand")) {
+    if (al_equal(name, "rt_b_bytes_hmac_sha384_init")) {
+      return int64_t{1};
+    } else if (al_equal(name, "rt_b_bytes_hmac_sha384_mac")) {
+      return int64_t{2};
+    } else if (al_equal(name, "rt_b_bytes_aes128_ccm_star_seal") ||
+      al_equal(name, "rt_b_bytes_aes128_ccm_star_open")) {
+      return int64_t{5};
+    } else if (al_equal(name, "rt_b_bytes_hkdf_sha256_expand")) {
       return int64_t{3};
     } else if (al_equal(name, "rt_b_bytes_hkdf_sha256_expand_label")) {
       return int64_t{4};
@@ -5685,6 +5697,136 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return al_cat("arity mismatch for ", name, " (expected ", al_str(want), ", got ", al_str(got), ", fail closed)");
   } else {
     return std::nullopt;
+  }
+}
+
+/// CT summary for pure native `bytes-hmac-sha384-{init,mac}` (1/2 args) & `bytes-aes128-ccm-star-{seal,open}` (5 args).
+/// Requires all string pointers, string lengths, and tag-len public; joins content taints into the fresh output string.
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_wl_crypto(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
+  if (al_equal(name, "rt_b_bytes_hmac_sha384_init")) {
+    const auto a0 = xct_arg(args, int64_t{0});
+    const auto c1 = xct_need_pub(c, a0, al_cat("key pointer passed to ", name), where);
+    const auto [ms, _mfx] = xct_rg_read_meta(c1, xct_base_ids(a0));
+    const auto [cs, _cfx] = xct_rg_read_loop(c1, xct_base_ids(a0), int64_t{16}, nullptr, true);
+    return std::make_tuple(xct_rg_put(
+      al_if(al_truthy(ms), [&]() { return xct_viol(c1, al_cat(where, ": secret key length passed to ", name)); }, [&]() { return c1; }),
+      site,
+      nullptr,
+      cs,
+      nullptr,
+      "str"
+    ), xct_with_ln(xct_ptr_av(site, "str"), al_put(AlMap{}, int64_t{128}, true)));
+  } else if (al_equal(name, "rt_b_bytes_hmac_sha384_mac")) {
+    const auto a0 = xct_arg(args, int64_t{0});
+    const auto a1 = xct_arg(args, int64_t{1});
+    const auto c1 = xct_need_pub(
+      xct_need_pub(c, a0, al_cat("midstate pointer passed to ", name), where),
+      a1,
+      al_cat("message pointer passed to ", name),
+      where
+    );
+    const auto [ms0, _mf0] = xct_rg_read_meta(c1, xct_base_ids(a0));
+    const auto [ms1, _mf1] = xct_rg_read_meta(c1, xct_base_ids(a1));
+    const auto [cs0, _cf0] = xct_rg_read_loop(c1, xct_base_ids(a0), int64_t{16}, nullptr, true);
+    const auto [cs1, _cf1] = xct_rg_read_loop(c1, xct_base_ids(a1), int64_t{16}, nullptr, true);
+    const auto c2 = al_if(al_truthy(ms0), [&]() { return xct_viol(c1, al_cat(where, ": secret midstate length passed to ", name)); }, [&]() { return c1; });
+    const auto c3 = al_if(al_truthy(ms1), [&]() { return xct_viol(c2, al_cat(where, ": secret message length passed to ", name)); }, [&]() { return c2; });
+    return std::make_tuple(xct_rg_put(
+      c3,
+      site,
+      nullptr,
+      al_or(cs0, [&]() -> AlVal { return cs1; }),
+      nullptr,
+      "str"
+    ), xct_with_ln(xct_ptr_av(site, "str"), al_put(AlMap{}, int64_t{48}, true)));
+  } else {
+    const auto opn = al_equal(name, "rt_b_bytes_aes128_ccm_star_open");
+    const auto a0 = xct_arg(args, int64_t{0});
+    const auto a1 = xct_arg(args, int64_t{1});
+    const auto a2 = xct_arg(args, int64_t{2});
+    const auto a3 = xct_arg(args, int64_t{3});
+    const auto a4 = xct_arg(args, int64_t{4});
+    const auto c1 = xct_need_pub(
+      xct_need_pub(
+        xct_need_pub(
+          xct_need_pub(
+            xct_need_pub(c, a0, al_cat("key pointer passed to ", name), where),
+            a1,
+            al_cat("nonce pointer passed to ", name),
+            where
+          ),
+          a2,
+          al_cat("aad pointer passed to ", name),
+          where
+        ),
+        a3,
+        al_cat((al_truthy(opn) ? "ciphertext" : "plaintext"), " pointer passed to ", name),
+        where
+      ),
+      a4,
+      al_cat("tag-len passed to ", name),
+      where
+    );
+    const auto i0 = xct_base_ids(a0);
+    const auto i1 = xct_base_ids(a1);
+    const auto i2 = xct_base_ids(a2);
+    const auto i3 = xct_base_ids(a3);
+    const auto tknown = al_and(
+      xct_known_p(a4),
+      [&]() -> AlVal {
+        return (((xct_ko(a4) & int64_t{7}) == int64_t{0}) &&
+          (al_shr(xct_ko(a4), int64_t{3}) >= int64_t{0}) &&
+          (al_shr(xct_ko(a4), int64_t{3}) <= int64_t{16}));
+      }
+    );
+    const auto tv = al_if(al_truthy(tknown), [&]() { return al_shr(xct_ko(a4), int64_t{3}); }, [&]() { return int64_t{0}; });
+    const auto ln = [&]() -> AlVal {
+      if ((!al_truthy(opn)) && al_truthy(tknown) && (!al_is_null(xct_ln(a3)))) {
+        return al_map_fold([=](auto m, int64_t n, [[maybe_unused]] auto _v) -> AlVal {
+          return al_put(m, al_fx_add(n, tv), true);
+        }, AlMap{}, xct_ln(a3));
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto [ms0, _mf0] = xct_rg_read_meta(c1, i0);
+    const auto [ms1, _mf1] = xct_rg_read_meta(c1, i1);
+    const auto [ms2, _mf2] = xct_rg_read_meta(c1, i2);
+    const auto [ms3, _mf3] = xct_rg_read_meta(c1, i3);
+    const auto [cs0, _cf0] = xct_rg_read_loop(c1, i0, int64_t{16}, nullptr, true);
+    const auto [cs1, _cf1] = xct_rg_read_loop(c1, i1, int64_t{16}, nullptr, true);
+    const auto [cs2, _cf2] = xct_rg_read_loop(c1, i2, int64_t{16}, nullptr, true);
+    const auto [cs3, _cf3] = xct_rg_read_loop(c1, i3, int64_t{16}, nullptr, true);
+    const auto ms = al_or(
+      ms0,
+      [&]() -> AlVal {
+        return al_or(ms1, [&]() -> AlVal { return al_or(ms2, [&]() -> AlVal { return ms3; }); });
+      }
+    );
+    const auto cs = al_or(
+      cs0,
+      [&]() -> AlVal {
+        return al_or(cs1, [&]() -> AlVal { return al_or(cs2, [&]() -> AlVal { return cs3; }); });
+      }
+    );
+    const auto c2 = xct_rg_put(
+      al_if(al_truthy(ms), [&]() { return xct_viol(c1, al_cat(where, ": secret string length passed to ", name)); }, [&]() { return c1; }),
+      site,
+      nullptr,
+      cs,
+      nullptr,
+      "str"
+    );
+    const auto ret = [&]() -> AlVal {
+      if (!al_truthy(opn)) {
+        return xct_with_ln(xct_ptr_av(site, "str"), ln);
+      } else if (al_truthy(tknown) && (tv == int64_t{0})) {
+        return xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a3));
+      } else {
+        return xct_join(xct_ptr_av(site, "str"), al_put(xct_const(int64_t{7}), int64_t{0}, cs));
+      }
+    }();
+    return std::make_tuple(c2, ret);
   }
 }
 

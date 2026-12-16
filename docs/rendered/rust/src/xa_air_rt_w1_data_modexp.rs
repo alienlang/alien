@@ -3291,6 +3291,57 @@ fn xa_air_rt_w1d_ecc_dispatch() -> Val {
             ]
         ],
         vec![
+            sym("if"),
+            vec![sym("=="), sym("op"), 26],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), sym("f"), 1],
+                    vec![sym("u<="), 220, sym("n")],
+                    vec![sym("u<="), vec![sym("+"), sym("d"), 5], sym("n")]
+                ],
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("call-void"),
+                        "rt_w1d_ecc_p256_vmul5",
+                        sym("sb"),
+                        vec![sym("+"), sym("sb"), vec![sym("shl"), sym("d"), 3]],
+                        sym("hw")
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("op"), 27],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), sym("f"), 1],
+                    vec![sym("u<="), vec![sym("+"), sym("d"), 4], sym("n")],
+                    vec![sym("u<="), vec![sym("+"), sym("a"), 4], sym("n")]
+                ],
+                vec![
+                    sym("progn"),
+                    vec![
+                        sym("call-void"),
+                        "rt_w1d_p256_inv",
+                        vec![sym("+"), sym("sb"), vec![sym("shl"), sym("d"), 3]],
+                        vec![sym("+"), sym("sb"), vec![sym("shl"), sym("a"), 3]],
+                        sym("hw"),
+                        vec![sym("+"), sym("cx"), 32]
+                    ],
+                    vec![sym("ret"), 1]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
             sym("let*"),
             vec![
                 vec![
@@ -3777,6 +3828,16 @@ fn xa_air_rt_w1d_ecc_vm_entry() -> Val {
                                     vec![sym("call"), "rt_w1d_ecc_p384_fuel", sym("w"), sym("op"), sym("c")]
                                 ]
                             ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("op"), 26],
+                            vec![sym("set!"), sym("cost"), vec![sym("+"), sym("cost"), 24576]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("op"), 27],
+                            vec![sym("set!"), sym("cost"), vec![sym("+"), sym("cost"), 1120]]
                         ],
                         vec![
                             sym("if"),

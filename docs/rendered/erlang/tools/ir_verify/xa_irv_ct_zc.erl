@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 191 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 192 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xct_entry_c_struct/3, xct_span_entry_p/1, xct_parse_span_cap/3, xct_span_ovr_ok_p/2, xct_span_bind_err/4, xct_and_raw/3, xct_data_unattr/1, xcb_gptr_av/1, xct_hconst_str_p/2, xct_guard_bind_jargs/4, xct_entry_guards/1, xct_spec_compat_err/3, xct_entry_args_zc/7, xct_precompute_rec_fns/2, xcb_precompute_rec_fns/2, xcb_mir_air_tag/1, xcb_gen_mir_lbl_p/1, xcb_exact_lbl_ok_p/2, xcb_mir_air_fn/5, xcb_mir_bind_prio/5, xct_build_air_idx/1, xct_resolve_name_idx/5, xcb_build_mir_idx/4, xcb_resolve_mir_lbl/6, xcb_pick_mir_lbl/9, xcb_mir_pos_order_ok_p/3, xcb_mir_all_untagged_in_fns_p/2, xcb_mir_has_untagged_gen_p/1, xcb_mir_put_name/6, xct_fn_rec_p/2, xct_alloca_rec_p/2, xct_rec_mark/2, xct_eval_alloca/3, xct_rt_hw_leaf_kind_p/1, xct_alloca_access_check/9, xct_set_eq_p/2, xct_same_p/2, xct_ser_list/1, xcb_map_eq_p/2, xcb_st_eq_p/2, xcb_eq_map_eq_p/2, xct_add_base_ids/2, xcb_prep_dump/3, xct_di_inter/2, xct_di_union/2, xct_di_only/1, xct_refine_u_facts/4, xct_ret_diz_facts/2, xct_resolve_diz_au/3, xct_apply_call_sum/3, xct_fld_load_di/5, xct_po_join/2, xct_po_widen/2, xct_av_widen_po/2, xcb_widen_po_map/2, xcb_widen_po_st/2, xct_po_sum/2, xct_po_add/2, xct_po_addsub/3, xct_di_ser/1, xcb_di/1, xcb_diz/1, xcb_set_di/2, xcb_join_diz/2, xcb_mark_di/5, xcb_di_drop_pfx/2, xcb_regs_drop_di_pfx/2, xcb_record_au_di/5, xcb_call_loc0/7, xcb_a64_lr_reg_p/1, xcb_a64_mark_lr_slot/1, xcb_a64_lr_saved_p/3, xcb_restore_a64_lr/5, xct_zc_rawbuf_ptr_p/2, xcb_zc_ffi_out_has_tc_p/2, xcb_rt_write_av/2, xcb_rt_zc_ffi_unk_write/5, xcb_zc_ffi_disjoint_p/3, xcb_mnames_has_val_p/2, xcb_apply_diz/3, xct_eval_vload/3, xct_eval_vstore/2, xct_rt_ext_probe_apply/4, xct_eval_ext_raw/3, xct_zc_buf_alloca_err/5, xct_rt_zc_ecb_hw/4, xct_rt_zc_aead_hw/5, xct_rt_zc_shani/4, xct_rt_cc_stream/6, xct_rt_zc_cc_hw/5, xct_rt_zc_kind_p/1, xct_rt_apply_zc/6, xct_rt_air_arity_err/2, xct_rt_zc_ffi/4, xct_rt_hkdf/5, xct_rt_sslot_ecb/5, xct_rt_sslot_ecb_into/5, xct_rt_sslot_ecb_word/4, xcb_rt_extra_arg_n/2, xcb_rt_load_extra/6, xcb_build_alloca_map/4, xcb_try_alloca_mat/3, xcb_alloca_access_check/9, xcb_alloca_all_ids/2, xcb_any_stack_sec_p/1, xcb_alloca_spill_err/3, xcb_step_zc_ops/4, xcb_rt_ext_call/5]).
+-export([xct_entry_c_struct/3, xct_span_entry_p/1, xct_parse_span_cap/3, xct_span_ovr_ok_p/2, xct_span_bind_err/4, xct_and_raw/3, xct_data_unattr/1, xcb_gptr_av/1, xct_hconst_str_p/2, xct_guard_bind_jargs/4, xct_entry_guards/1, xct_spec_compat_err/3, xct_entry_args_zc/7, xct_precompute_rec_fns/2, xcb_precompute_rec_fns/2, xcb_mir_air_tag/1, xcb_gen_mir_lbl_p/1, xcb_exact_lbl_ok_p/2, xcb_mir_air_fn/5, xcb_mir_bind_prio/5, xct_build_air_idx/1, xct_resolve_name_idx/5, xcb_build_mir_idx/4, xcb_resolve_mir_lbl/6, xcb_pick_mir_lbl/9, xcb_mir_pos_order_ok_p/3, xcb_mir_all_untagged_in_fns_p/2, xcb_mir_has_untagged_gen_p/1, xcb_mir_put_name/6, xct_fn_rec_p/2, xct_alloca_rec_p/2, xct_rec_mark/2, xct_eval_alloca/3, xct_rt_hw_leaf_kind_p/1, xct_alloca_access_check/9, xct_set_eq_p/2, xct_same_p/2, xct_ser_list/1, xcb_map_eq_p/2, xcb_st_eq_p/2, xcb_eq_map_eq_p/2, xct_add_base_ids/2, xcb_prep_dump/3, xct_di_inter/2, xct_di_union/2, xct_di_only/1, xct_refine_u_facts/4, xct_ret_diz_facts/2, xct_resolve_diz_au/3, xct_apply_call_sum/3, xct_fld_load_di/5, xct_po_join/2, xct_po_widen/2, xct_av_widen_po/2, xcb_widen_po_map/2, xcb_widen_po_st/2, xct_po_sum/2, xct_po_add/2, xct_po_addsub/3, xct_di_ser/1, xcb_di/1, xcb_diz/1, xcb_set_di/2, xcb_join_diz/2, xcb_mark_di/5, xcb_di_drop_pfx/2, xcb_regs_drop_di_pfx/2, xcb_record_au_di/5, xcb_call_loc0/7, xcb_a64_lr_reg_p/1, xcb_a64_mark_lr_slot/1, xcb_a64_lr_saved_p/3, xcb_restore_a64_lr/5, xct_zc_rawbuf_ptr_p/2, xcb_zc_ffi_out_has_tc_p/2, xcb_rt_write_av/2, xcb_rt_zc_ffi_unk_write/5, xcb_zc_ffi_disjoint_p/3, xcb_mnames_has_val_p/2, xcb_apply_diz/3, xct_eval_vload/3, xct_eval_vstore/2, xct_rt_ext_probe_apply/4, xct_eval_ext_raw/3, xct_zc_buf_alloca_err/5, xct_rt_zc_ecb_hw/4, xct_rt_zc_aead_hw/5, xct_rt_zc_shani/4, xct_rt_cc_stream/6, xct_rt_zc_cc_hw/5, xct_rt_zc_kind_p/1, xct_rt_apply_zc/6, xct_rt_air_arity_err/2, xct_rt_wl_crypto/5, xct_rt_zc_ffi/4, xct_rt_hkdf/5, xct_rt_sslot_ecb/5, xct_rt_sslot_ecb_into/5, xct_rt_sslot_ecb_word/4, xcb_rt_extra_arg_n/2, xcb_rt_load_extra/6, xcb_build_alloca_map/4, xcb_try_alloca_mat/3, xcb_alloca_access_check/9, xcb_alloca_all_ids/2, xcb_any_stack_sec_p/1, xcb_alloca_spill_err/3, xcb_step_zc_ops/4, xcb_rt_ext_call/5]).
 
 %% Build a field-tracked raw C-ABI struct/array region at byte offsets 0, 8, 16, ... (untagged pointer, po = 0).
 %% Undeclared offsets read as secret fail-closed (`ms = t, cs = t`). Returns `(values c ptr-av)`.
@@ -5238,11 +5238,12 @@ xct_rt_zc_kind_p(Kind) ->
         (Kind =:= "zc-shani") orelse
         (Kind =:= "zc-ffi") orelse
         (Kind =:= "hkdf") orelse
+        (Kind =:= "wl-crypto") orelse
         (Kind =:= "sslot-ecb") orelse
         (Kind =:= "sslot-ecb-word") orelse
         (Kind =:= "sslot-ecb-into")).
 
-%% Dispatch ZC/HW/HKDF/SecretSlot-ECB runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
+%% Dispatch ZC/HW/HKDF/SecretSlot-ECB/wireless-crypto runtime helper kinds from `xct-rt-apply`: `(values c result handled-p)`.
 % -spec xct_rt_apply_zc(xai_cfg_map(), string(), string(), list(), string(), string()) -> any().
 xct_rt_apply_zc(C, Kind, Name, Args, Site, Where) ->
     case (Kind =:= "hw-probe") of
@@ -5304,14 +5305,18 @@ xct_rt_apply_zc(C, Kind, Name, Args, Site, Where) ->
                             false -> case (Kind =:= "hkdf") of
                                 true -> {values, C2_5, R_5} = xct_rt_hkdf(C, Name, Args, Site, Where),
                                 {values, C2_5, R_5, true};
-                                false -> case (Kind =:= "sslot-ecb") of
-                                    true -> {values, C2_6, R_6} = xct_rt_sslot_ecb(C, Name, Args, Site, Where),
+                                false -> case (Kind =:= "wl-crypto") of
+                                    true -> {values, C2_6, R_6} = xct_rt_wl_crypto(C, Name, Args, Site, Where),
                                     {values, C2_6, R_6, true};
-                                    false -> case (Kind =:= "sslot-ecb-word") of
-                                        true -> {values, C2_7, R_7} = xct_rt_sslot_ecb_word(C, Name, Args, Where),
+                                    false -> case (Kind =:= "sslot-ecb") of
+                                        true -> {values, C2_7, R_7} = xct_rt_sslot_ecb(C, Name, Args, Site, Where),
                                         {values, C2_7, R_7, true};
-                                        false -> {values, C2_8, R_8} = xct_rt_sslot_ecb_into(C, Name, Args, Site, Where),
-                                        {values, C2_8, R_8, true}
+                                        false -> case (Kind =:= "sslot-ecb-word") of
+                                            true -> {values, C2_8, R_8} = xct_rt_sslot_ecb_word(C, Name, Args, Where),
+                                            {values, C2_8, R_8, true};
+                                            false -> {values, C2_9, R_9} = xct_rt_sslot_ecb_into(C, Name, Args, Site, Where),
+                                            {values, C2_9, R_9, true}
+                                        end
                                     end
                                 end
                             end
@@ -5322,25 +5327,35 @@ xct_rt_apply_zc(C, Kind, Name, Args, Site, Where) ->
         end
     end.
 
-%% Validate exact AIR-L operand count before Level A dispatches native HKDF, SecretSlot-ECB, or `rt_ffi_zc_*` summaries.
+%% Validate exact AIR-L operand count before Level A dispatches native HKDF, wireless crypto, SecretSlot-ECB, or `rt_ffi_zc_*`.
 % -spec xct_rt_air_arity_err(string(), integer()) -> string() | nil.
 xct_rt_air_arity_err(Name, Got) ->
-    Want = case (Name =:= "rt_b_bytes_hkdf_sha256_expand") of
-        true -> 3;
-        false -> case (Name =:= "rt_b_bytes_hkdf_sha256_expand_label") of
-            true -> 4;
-            false -> case ((Name =:= "rt_b_secret_slot_aes128_ecb") orelse (Name =:= "rt_b_secret_slot_aes256_ecb")) of
-                true -> 2;
-                false -> case ((Name =:= "rt_b_secret_slot_aes128_ecb_into") orelse
-                    (Name =:= "rt_fbip_secret_slot_aes128_ecb_into") orelse
-                    (Name =:= "rt_b_secret_slot_aes256_ecb_into") orelse
-                    (Name =:= "rt_fbip_secret_slot_aes256_ecb_into")) of
-                    true -> 4;
-                    false -> case (Name =:= "rt_b_secret_slot_aes128_hp_mask5") of
-                        true -> 3;
-                        false -> case al_truthy(xav_rt_ffi_zc_public_p(Name)) of
-                            true -> xct_zc_ffi_arity(Name);
-                            false -> -1
+    Want = case (Name =:= "rt_b_bytes_hmac_sha384_init") of
+        true -> 1;
+        false -> case (Name =:= "rt_b_bytes_hmac_sha384_mac") of
+            true -> 2;
+            false -> case ((Name =:= "rt_b_bytes_aes128_ccm_star_seal") orelse
+                (Name =:= "rt_b_bytes_aes128_ccm_star_open")) of
+                true -> 5;
+                false -> case (Name =:= "rt_b_bytes_hkdf_sha256_expand") of
+                    true -> 3;
+                    false -> case (Name =:= "rt_b_bytes_hkdf_sha256_expand_label") of
+                        true -> 4;
+                        false -> case ((Name =:= "rt_b_secret_slot_aes128_ecb") orelse (Name =:= "rt_b_secret_slot_aes256_ecb")) of
+                            true -> 2;
+                            false -> case ((Name =:= "rt_b_secret_slot_aes128_ecb_into") orelse
+                                (Name =:= "rt_fbip_secret_slot_aes128_ecb_into") orelse
+                                (Name =:= "rt_b_secret_slot_aes256_ecb_into") orelse
+                                (Name =:= "rt_fbip_secret_slot_aes256_ecb_into")) of
+                                true -> 4;
+                                false -> case (Name =:= "rt_b_secret_slot_aes128_hp_mask5") of
+                                    true -> 3;
+                                    false -> case al_truthy(xav_rt_ffi_zc_public_p(Name)) of
+                                        true -> xct_zc_ffi_arity(Name);
+                                        false -> -1
+                                    end
+                                end
+                            end
                         end
                     end
                 end
@@ -5350,6 +5365,152 @@ xct_rt_air_arity_err(Name, Got) ->
     case ((Want >= 0) andalso (not (Got =:= Want))) of
         true -> ("arity mismatch for " ++ Name ++ " (expected " ++ al_str(Want) ++ ", got " ++ al_str(Got) ++ ", fail closed)");
         false -> nil
+    end.
+
+%% CT summary for pure native `bytes-hmac-sha384-{init,mac}` (1/2 args) & `bytes-aes128-ccm-star-{seal,open}` (5 args).
+%% Requires all string pointers, string lengths, and tag-len public; joins content taints into the fresh output string.
+% -spec xct_rt_wl_crypto(xai_cfg_map(), string(), list(), string(), string()) -> any().
+xct_rt_wl_crypto(C, Name, Args, Site, Where) ->
+    case (Name =:= "rt_b_bytes_hmac_sha384_init") of
+        true -> A0 = xct_arg(Args, 0),
+        C1 = xct_need_pub(C, A0, ("key pointer passed to " ++ Name), Where),
+        {values, Ms, _Mfx} = xct_rg_read_meta(C1, xct_base_ids(A0)),
+        {values, Cs, _Cfx} = xct_rg_read_loop(C1, xct_base_ids(A0), 16, nil, true),
+        {values, xct_rg_put(
+    case al_truthy(Ms) of
+        true -> xct_viol(C1, (Where ++ ": secret key length passed to " ++ Name));
+        false -> C1
+    end,
+    Site,
+    nil,
+    Cs,
+    nil,
+    "str"
+), xct_with_ln(xct_ptr_av(Site, "str"), al_put(#{}, 128, true))};
+        false -> case (Name =:= "rt_b_bytes_hmac_sha384_mac") of
+            true -> A0_1 = xct_arg(Args, 0),
+            A1 = xct_arg(Args, 1),
+            C1_1 = xct_need_pub(
+                xct_need_pub(C, A0_1, ("midstate pointer passed to " ++ Name), Where),
+                A1,
+                ("message pointer passed to " ++ Name),
+                Where
+            ),
+            {values, Ms0, _Mf0} = xct_rg_read_meta(C1_1, xct_base_ids(A0_1)),
+            {values, Ms1, _Mf1} = xct_rg_read_meta(C1_1, xct_base_ids(A1)),
+            {values, Cs0, _Cf0} = xct_rg_read_loop(C1_1, xct_base_ids(A0_1), 16, nil, true),
+            {values, Cs1, _Cf1} = xct_rg_read_loop(C1_1, xct_base_ids(A1), 16, nil, true),
+            C2 = case al_truthy(Ms0) of
+                true -> xct_viol(C1_1, (Where ++ ": secret midstate length passed to " ++ Name));
+                false -> C1_1
+            end,
+            C3 = case al_truthy(Ms1) of
+                true -> xct_viol(C2, (Where ++ ": secret message length passed to " ++ Name));
+                false -> C2
+            end,
+            {values, xct_rg_put(
+    C3,
+    Site,
+    nil,
+    case Cs0 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Cs1 end,
+    nil,
+    "str"
+), xct_with_ln(xct_ptr_av(Site, "str"), al_put(#{}, 48, true))};
+            false -> Opn = (Name =:= "rt_b_bytes_aes128_ccm_star_open"),
+            A0_2 = xct_arg(Args, 0),
+            A1_1 = xct_arg(Args, 1),
+            A2 = xct_arg(Args, 2),
+            A3 = xct_arg(Args, 3),
+            A4 = xct_arg(Args, 4),
+            C1_2 = xct_need_pub(
+                xct_need_pub(
+                    xct_need_pub(
+                        xct_need_pub(
+                            xct_need_pub(C, A0_2, ("key pointer passed to " ++ Name), Where),
+                            A1_1,
+                            ("nonce pointer passed to " ++ Name),
+                            Where
+                        ),
+                        A2,
+                        ("aad pointer passed to " ++ Name),
+                        Where
+                    ),
+                    A3,
+                    (case al_truthy(Opn) of
+                        true -> "ciphertext";
+                        false -> "plaintext"
+                    end ++ " pointer passed to " ++ Name),
+                    Where
+                ),
+                A4,
+                ("tag-len passed to " ++ Name),
+                Where
+            ),
+            I0 = xct_base_ids(A0_2),
+            I1 = xct_base_ids(A1_1),
+            I2 = xct_base_ids(A2),
+            I3 = xct_base_ids(A3),
+            Tknown = case al_truthy(xct_known_p(A4)) of
+                true ->
+                    (((xct_ko(A4) band 7) =:= 0) andalso
+                        ((xct_ko(A4) bsr 3) >= 0) andalso
+                        ((xct_ko(A4) bsr 3) =< 16));
+                false -> nil
+            end,
+            Tv = case al_truthy(Tknown) of
+                true -> (xct_ko(A4) bsr 3);
+                false -> 0
+            end,
+            Ln = case ((not al_truthy(Opn)) andalso al_truthy(Tknown) andalso (not al_null(xct_ln(A3)))) of
+                true -> al_map_fold(fun(M, N, _V) -> al_put(M, al_wrap((N + Tv)), true) end, #{}, xct_ln(A3));
+                false -> nil
+            end,
+            {values, Ms0_1, _Mf0_1} = xct_rg_read_meta(C1_2, I0),
+            {values, Ms1_1, _Mf1_1} = xct_rg_read_meta(C1_2, I1),
+            {values, Ms2, _Mf2} = xct_rg_read_meta(C1_2, I2),
+            {values, Ms3, _Mf3} = xct_rg_read_meta(C1_2, I3),
+            {values, Cs0_1, _Cf0_1} = xct_rg_read_loop(C1_2, I0, 16, nil, true),
+            {values, Cs1_1, _Cf1_1} = xct_rg_read_loop(C1_2, I1, 16, nil, true),
+            {values, Cs2, _Cf2} = xct_rg_read_loop(C1_2, I2, 16, nil, true),
+            {values, Cs3, _Cf3} = xct_rg_read_loop(C1_2, I3, 16, nil, true),
+            Ms_1 = case Ms0_1 of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case Ms1_1 of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case Ms2 of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> Ms3 end
+                    end
+            end,
+            Cs_1 = case Cs0_1 of
+                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                _ ->
+                    case Cs1_1 of
+                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                        _ ->
+                            case Cs2 of AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7; _ -> Cs3 end
+                    end
+            end,
+            C2_1 = xct_rg_put(
+                case al_truthy(Ms_1) of
+                    true -> xct_viol(C1_2, (Where ++ ": secret string length passed to " ++ Name));
+                    false -> C1_2
+                end,
+                Site,
+                nil,
+                Cs_1,
+                nil,
+                "str"
+            ),
+            Ret = case (not al_truthy(Opn)) of
+                true -> xct_with_ln(xct_ptr_av(Site, "str"), Ln);
+                false -> case (al_truthy(Tknown) andalso (Tv =:= 0)) of
+                    true -> xct_with_ln(xct_ptr_av(Site, "str"), xct_ln(A3));
+                    false -> xct_join(xct_ptr_av(Site, "str"), al_put(xct_const(7), 0, Cs_1))
+                end
+            end,
+            {values, C2_1, Ret}
+        end
     end.
 
 %% Exact CT summary for all 38 boxed `!ffi` zero-copy crypto builtins (`rt_ffi_zc_*`): requires all boxed arguments

@@ -485,8 +485,9 @@ export namespace acr_quic_crypto {
         (cipher === cipherChacha20Poly1305()))) ||
       (!(al_len(hp) === klen)) ||
       (pnoff < 1n) ||
-      (al_wrap((pnoff + 20n)) > end) ||
       (end > al_len(pkt)) ||
+      (end < 20n) ||
+      (pnoff > al_wrap((end - 20n))) ||
       (!((al_at(pkt, 0n) & 128n) === 0n)))) {
       return null;
     } else {
@@ -530,8 +531,9 @@ export namespace acr_quic_crypto {
         (cipher === cipherAes256Gcm()) ||
         (cipher === cipherChacha20Poly1305()))) ||
       (pnoff < 1n) ||
-      (al_wrap((pnoff + 20n)) > end) ||
       (end > al_len(pkt)) ||
+      (end < 20n) ||
+      (pnoff > al_wrap((end - 20n))) ||
       (!((al_at(pkt, 0n) & 128n) === 0n)))) {
       return null;
     } else if (((cipher === cipherAes128Gcm()) && (hpSlot > 0n) && al_truthy(secretSlotLiveP(hpSlot)))) {
@@ -660,8 +662,14 @@ export namespace acr_quic_crypto {
             (
               al_bool((pnoff >= 1n)) &&
               (
-                al_bool((al_wrap((pnoff + 20n)) <= end)) &&
-                (al_bool((end <= al_len(pkt))) && al_eq(long, al_bool((!((al_at(pkt, 0n) & 128n) === 0n)))))
+                al_bool((end <= al_len(pkt))) &&
+                (
+                  al_bool((end >= 20n)) &&
+                  (
+                    al_bool((pnoff <= al_wrap((end - 20n)))) &&
+                    al_eq(long, al_bool((!((al_at(pkt, 0n) & 128n) === 0n))))
+                  )
+                )
               )
             )
           )

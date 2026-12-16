@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 21 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 25 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -12,6 +12,12 @@ export function xaAirRtW1dHmacData(): unknown {
       "rt_d_hmac_sha256_bad_st",
       "string",
       "bytes-hmac-sha256-mac: state must be 64 bytes\n"
+    ],
+    [
+      sym("data"),
+      "rt_d_hmac_sha384_bad_st",
+      "string",
+      "bytes-hmac-sha384-mac: state must be 128 bytes\n"
     ],
     [
       sym("data"),
@@ -4826,6 +4832,127 @@ function xaAirRtW1dHkdfBuiltins(): unknown {
   ];
 }
 
+/** Eagerly parse a list of `(name params rets attrs src)` Alien-S v2 specs into AIR routine forms. */
+export function xaAirRtW1dParseOneLoop(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1dParseOneLoop(tail(xs), cons(head(xaStdParseLisp(nth(4n, head(xs)))), acc));
+  }
+}
+
+/** Wrap `(name params rets attrs src)` Alien-S v2 specs as lazy `'parse-one` routine shells preserving ABI headers. */
+export function xaAirRtW1dParseOneLazyLoop(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(xs);
+    const at = nth(3n, s);
+    const sh = (
+      (at === null)
+        ? [
+          sym("routine"),
+          nth(0n, s),
+          nth(1n, s),
+          sym("->"),
+          nth(2n, s),
+          [sym("xa-lazy-rt"), sym("parse-one"), nth(4n, s)]
+        ]
+        : [
+          sym("routine"),
+          nth(0n, s),
+          nth(1n, s),
+          sym("->"),
+          nth(2n, s),
+          at,
+          [sym("xa-lazy-rt"), sym("parse-one"), nth(4n, s)]
+        ]
+    );
+    return xaAirRtW1dParseOneLazyLoop(tail(xs), cons(sh, acc));
+  }
+}
+
+/**
+ * Readable lazy Alien-S v2 specs for keyed HMAC-SHA384 midstate builtins (`bytes-hmac-sha384-init`,
+ * `bytes-hmac-sha384-mac`). Dispatches short messages (< 112 B) to fused inner+outer AVX-512VL on x86-64
+ * (writing the 48-byte big-endian tag into the private stack `mblk` buffer) and otherwise uses AVX-512VL /
+ * BMI2 / ARMv8.2 SHA-512 leaves with constant-time SW fallback.
+ */
+// local
+function xaAirRtW1dHmac384Specs(): unknown {
+  return [
+    [
+      "rt_w1d_sha512_blks_fl",
+      [
+        [sym("st"), sym("ptr")],
+        [sym("blk"), sym("i64")],
+        [sym("n"), sym("i64")],
+        [sym("fl"), sym("i64")],
+        [sym("kp"), sym("i64")]
+      ],
+      null,
+      [sym("attrs"), sym("noguard")],
+      "(routine \"rt_w1d_sha512_blks_fl\" ((st ptr) (blk i64) (n i64) (fl i64) (kp i64)) -> () (attrs noguard)\n        (if (!= (and fl 4) 0) (if (== (call \"rt_sha512_blocks_avx512\" (ptr->i64 st) blk n kp) 1) (ret)))\n        (if (!= (and fl 2) 0) (if (== (call \"rt_sha512_blocks_hw\" (ptr->i64 st) blk n kp) 1) (ret)))\n        (call-void \"rt_w1d_sha512_blocks\" st blk n))"
+    ],
+    [
+      "rt_w1d_hmac_sha384_bad_st",
+      null,
+      [sym("val")],
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      "(routine \"rt_w1d_hmac_sha384_bad_st\" () -> (val) (attrs noguard noreturn)\n        (call-void \"rt_fatal_str\" (data \"rt_d_hmac_sha384_bad_st\")) (ret (nil)))"
+    ],
+    [
+      "rt_w1d_hmac_sha384_init_impl",
+      [[sym("key"), sym("val")]],
+      [sym("val")],
+      null,
+      "(routine \"rt_w1d_hmac_sha384_init_impl\" ((key val)) -> (val)\n        (let ((wk i64 (val->i64 key)))\n          (if (!= (and wk 7) 2) (tailcall \"rt_w1d_err_not_str_val\"))\n          (let* ((hp0 i64 (hp-get)) (lim i64 (hl-get)) (nxt i64 (+ hp0 152)))\n            (let ((out val (nil)))\n              (if (or (== (tc-load sandbox) 2) (!= (tc-load arena-depth) 0) (u< nxt hp0) (u> nxt lim))\n                (progn\n                  (if (== (tc-load sandbox) 2)\n                    (let* ((k0 i64 (load i64 (i64->ptr (- wk 2)) 8)))\n                      (call-void \"rt_w1d_sb_charge\" (+ 2 (shr (select (> k0 128) k0 0) 7)))))\n                  (set! out (call \"rt_str_alloc\" 128)))\n                (progn\n                  (hp-set nxt)\n                  (store i64 (i64->ptr hp0) 0 38928) (store i64 (i64->ptr hp0) 8 128) (store i64 (i64->ptr hp0) 144 0)\n                  (set! out (i64->val (or hp0 2)))))\n              (let* ((scr ptr (alloca 256))\n                     (iv ptr (i64->ptr (val->i64 (data \"rt_d_sha384_iv\"))))\n                     (hcp ptr (i64->ptr (val->i64 (data \"rt_d_hmac_consts\"))))\n                     (ok i64 (- (val->i64 key) 2)) (kp i64 (+ ok 16)) (klen i64 (load i64 (i64->ptr ok) 8))\n                     (oo i64 (- (val->i64 out) 2)) (ip_c i64 (load i64 hcp 0)) (op_c i64 (load i64 hcp 16)) (j i64 0)\n                     (outp ptr (i64->ptr (+ oo 16))))\n                (memset scr (trunc i8 0) 128)\n                (if (> klen 128)\n                  (call-void \"rt_w1d_sha512_raw\" kp klen (ptr->i64 scr) 48)\n                  (if (> klen 0) (memcpy scr (i64->ptr kp) klen)))\n                (while (< j 128)\n                  (let ((kw i64 (load i64 scr j)))\n                    (store i64 (ptr+ scr 128) j (xor kw op_c))\n                    (store i64 scr j (xor kw ip_c)))\n                  (set! j (+ j 8)))\n                (memcpy outp iv 64)\n                (memcpy (ptr+ outp 64) iv 64)\n                (call-void \"rt_w1d_sha512_blocks\" outp (ptr->i64 scr) 1)\n                (call-void \"rt_w1d_sha512_blocks\" (ptr+ outp 64) (+ (ptr->i64 scr) 128) 1)\n                (call-void \"rt_w1d_aead_zero_buf\" scr 256)\n                (ret out))))))"
+    ],
+    [
+      "rt_w1d_hmac_sha384_mac_raw",
+      [
+        [sym("stp"), sym("i64")],
+        [sym("mp"), sym("i64")],
+        [sym("mlen"), sym("i64")],
+        [sym("out_obj"), sym("i64")]
+      ],
+      [sym("val")],
+      null,
+      "(routine \"rt_w1d_hmac_sha384_mac_raw\" ((stp i64) (mp i64) (mlen i64) (out_obj i64)) -> (val)\n        (let* ((f0 i64 (load i64 (i64->ptr (val->i64 (data \"rt_d_sha512_hw_flags\"))) 0))\n               (fl i64 (if (!= f0 0) f0 (call \"rt_w1d_sha512_hw_flags\")))\n               (scr ptr (alloca 320)) (mblk ptr (ptr+ scr 64)) (sptr ptr (i64->ptr stp))\n               (kp i64 (val->i64 (data \"rt_d_sha512_k\"))) (pos i64 0) (wipe_n i64 192))\n          (impl\n            (x86-64\n              (if (and (< mlen 112) (!= (and fl 4) 0))\n                (let ((mptr ptr (i64->ptr mp)) (op ptr (i64->ptr (+ out_obj 16))))\n                  (if (== mlen 64)\n                    (progn\n                      (vstore (vec i8 16) mblk 0 (vload (vec i8 16) mptr 0))\n                      (vstore (vec i8 16) mblk 16 (vload (vec i8 16) mptr 16))\n                      (vstore (vec i8 16) mblk 32 (vload (vec i8 16) mptr 32))\n                      (vstore (vec i8 16) mblk 48 (vload (vec i8 16) mptr 48))\n                      (store i64 mblk 64 128) (store i64 mblk 72 0) (store i64 mblk 80 0) (store i64 mblk 88 0)\n                      (store i64 mblk 96 0) (store i64 mblk 104 0) (store i64 mblk 112 0) (store i64 mblk 120 (bswap64 1536)))\n                    (progn\n                      (if (> mlen 0) (memcpy mblk mptr mlen))\n                      (memset (ptr+ mblk mlen) (trunc i8 0) (- 112 mlen))\n                      (store i8 mblk mlen (trunc i8 128))\n                      (store i64 mblk 112 0)\n                      (store i64 mblk 120 (bswap64 (shl (+ mlen 128) 3)))))\n                  (call \"rt_sha512_blocks_avx512\" stp (ptr->i64 mblk) -1 kp)\n                  (store i64 op 0 (load i64 mblk 0)) (store i64 op 8 (load i64 mblk 8))\n                  (store i64 op 16 (load i64 mblk 16)) (store i64 op 24 (load i64 mblk 24))\n                  (store i64 op 32 (load i64 mblk 32)) (store i64 op 40 (load i64 mblk 40))\n                  (call-void \"rt_w1d_aead_zero_buf\" mblk 128)\n                  (ret (i64->val (or out_obj 2))))))\n            (portable (progn)))\n          (memcpy scr sptr 64)\n          (if (>= mlen 128)\n            (let ((nb i64 (shr mlen 7)))\n              (call-void \"rt_w1d_sha512_blks_fl\" scr mp nb fl kp)\n              (set! pos (shl nb 7))))\n          (let* ((rem i64 (- mlen pos)) (mptr ptr (i64->ptr (+ mp pos)))\n                 (tot i64 (+ mlen 128)) (hi_b i64 (bswap64 (shr tot 61))) (lo_b i64 (bswap64 (shl tot 3)))\n                 (nb i64 (if (< rem 112) 1 2)) (bo i64 (if (< rem 112) 112 240)))\n            (if (== nb 2) (set! wipe_n 320))\n            (memset mblk (trunc i8 0) (shl nb 7))\n            (if (> rem 0) (memcpy mblk mptr rem))\n            (store i8 mblk rem (trunc i8 128))\n            (store i64 mblk bo hi_b)\n            (store i64 mblk (+ bo 8) lo_b)\n            (call-void \"rt_w1d_sha512_blks_fl\" scr (ptr->i64 mblk) nb fl kp))\n          (memset mblk (trunc i8 0) 128)\n          (let ((i i64 0))\n            (while (< i 48)\n              (store i64 mblk i (bswap64 (load i64 scr i)))\n              (set! i (+ i 8))))\n          (store i8 mblk 48 (trunc i8 128))\n          (store i64 mblk 120 (bswap64 1408))\n          (memcpy scr (ptr+ sptr 64) 64)\n          (call-void \"rt_w1d_sha512_blks_fl\" scr (ptr->i64 mblk) 1 fl kp)\n          (let ((i i64 0))\n            (while (< i 48)\n              (store i64 (i64->ptr (+ out_obj 16)) i (bswap64 (load i64 scr i)))\n              (set! i (+ i 8))))\n          (call-void \"rt_w1d_aead_zero_buf\" scr wipe_n)\n          (ret (i64->val (or out_obj 2)))))"
+    ],
+    [
+      "rt_w1d_hmac_sha384_mac_impl",
+      [[sym("state128"), sym("val")], [sym("msg"), sym("val")]],
+      [sym("val")],
+      null,
+      "(routine \"rt_w1d_hmac_sha384_mac_impl\" ((state128 val) (msg val)) -> (val)\n        (let ((ws i64 (val->i64 state128)) (wm i64 (val->i64 msg)))\n          (if (or (!= (and ws 7) 2) (!= (and wm 7) 2)) (tailcall \"rt_w1d_err_not_str_val\"))\n          (if (!= (load i64 (i64->ptr (- ws 2)) 8) 128) (tailcall \"rt_w1d_hmac_sha384_bad_st\"))\n          (let* ((hp0 i64 (hp-get)) (lim i64 (hl-get)) (nxt i64 (+ hp0 72)))\n            (let ((out val (nil)))\n              (if (or (== (tc-load sandbox) 2) (!= (tc-load arena-depth) 0) (u< nxt hp0) (u> nxt lim))\n                (progn\n                  (if (== (tc-load sandbox) 2)\n                    (call-void \"rt_w1d_sb_charge\" (+ 2 (shr (load i64 (i64->ptr (- wm 2)) 8) 7))))\n                  (set! out (call \"rt_str_alloc\" 48)))\n                (progn\n                  (hp-set nxt)\n                  (store i64 (i64->ptr hp0) 0 18448) (store i64 (i64->ptr hp0) 8 48) (store i64 (i64->ptr hp0) 64 0)\n                  (set! out (i64->val (or hp0 2)))))\n              (let* ((os i64 (- (val->i64 state128) 2)) (om i64 (- (val->i64 msg) 2)) (oo i64 (- (val->i64 out) 2)))\n                (tailcall \"rt_w1d_hmac_sha384_mac_raw\" (+ os 16) (+ om 16) (load i64 (i64->ptr om) 8) oo))))))"
+    ]
+  ];
+}
+
+/** Thin builtin entry wrappers for `bytes-hmac-sha384-{init,mac}` forwarding to lazy `'parse-one` implementations. */
+// local
+function xaAirRtW1dHmac384Entries(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_b_bytes_hmac_sha384_init",
+      [[sym("key"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("tailcall"), "rt_w1d_hmac_sha384_init_impl", sym("key")]
+    ],
+    [
+      sym("routine"),
+      "rt_b_bytes_hmac_sha384_mac",
+      [[sym("state128"), sym("val")], [sym("msg"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("tailcall"), "rt_w1d_hmac_sha384_mac_impl", sym("state128"), sym("msg")]
+    ]
+  ];
+}
+
 /** Unexpanded compact keyed HMAC-SHA256, SHA-256 midstate, QUIC 1-RTT, SecretSlot ECB & HKDF routine list. */
 // local
 function xaAirRtW1dHmacRaw(): unknown {
@@ -4835,6 +4962,7 @@ function xaAirRtW1dHmacRaw(): unknown {
       xaAirRtW1dHmacInitBuiltin(),
       xaAirRtW1dHmacMacRawRoutine(),
       xaAirRtW1dHmacMacBuiltin(),
+      xaAirRtW1dHmac384Entries(),
       xaAirRtW1dSha256MidstateRoutines(),
       xaAirRtW1dSha256FromMidRawRoutine(),
       xaAirRtW1dSha256FromMidBuiltin(),
@@ -4852,13 +4980,19 @@ function xaAirRtW1dHmacRaw(): unknown {
   );
 }
 
-/** Complete keyed HMAC-SHA256, SHA-256 midstate, QUIC 1-RTT, SecretSlot ECB & HKDF routine list (eagerly expanded). */
+/** Complete keyed HMAC-SHA256, HMAC-SHA384, SHA-256 midstate, QUIC 1-RTT, SecretSlot ECB & HKDF routine list (eagerly expanded). */
 export function xaAirRtW1dHmacRoutines(): unknown {
-  return xaAirRtW1nExpandList(xaAirRtW1dHmacRaw(), null, xaAirRtW1nStmpl(), null);
+  return xaAppendFast(
+    xaAirRtW1nExpandList(xaAirRtW1dHmacRaw(), null, xaAirRtW1nStmpl(), null),
+    xaAirRtW1dParseOneLoop(xaAirRtW1dHmac384Specs(), null)
+  );
 }
 
-/** Lazy keyed HMAC-SHA256, SHA-256 midstate, QUIC 1-RTT, SecretSlot ECB & HKDF routine list (expanded on demand). */
+/** Lazy keyed HMAC-SHA256, HMAC-SHA384, SHA-256 midstate, QUIC 1-RTT, SecretSlot ECB & HKDF routine list (expanded on demand). */
 export function xaAirRtW1dHmacRoutinesLazy(): unknown {
-  return xaAirRtW1nLazyList(xaAirRtW1dHmacRaw(), sym("w2p"), null, null);
+  return xaAppendFast(
+    xaAirRtW1nLazyList(xaAirRtW1dHmacRaw(), sym("w2p"), null, null),
+    xaAirRtW1dParseOneLazyLoop(xaAirRtW1dHmac384Specs(), null)
+  );
 }
 

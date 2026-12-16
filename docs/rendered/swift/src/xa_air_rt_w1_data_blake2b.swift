@@ -25,7 +25,7 @@ private func xaAirRtW1dB2bSigmaRowBytes(_ row: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Flatten all 12 RFC 7693 SIGMA rows into a 192-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
+/// Flatten all 10 RFC 7693 SIGMA rows into a 160-byte byte-offset table for `.rodata` (appended after IV at `iv+64`).
 private func xaAirRtW1dB2bSigmaBytes(_ rows: Any?, _ acc: Any?) -> Any? {
     if rows == nil {
         return reverse(acc)
@@ -34,7 +34,7 @@ private func xaAirRtW1dB2bSigmaBytes(_ rows: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Static BLAKE2b and Argon2 data: 64-byte LE IV + 192-byte SIGMA byte-offset table at `iv+64`, and error messages.
+/// Static BLAKE2b and Argon2 data: 64-byte LE IV + 160-byte SIGMA byte-offset table at `iv+64`, and error messages.
 func xaAirRtW1dBlake2bData() -> Any? {
     return [
         [
@@ -61,7 +61,7 @@ func xaAirRtW1dBlake2bData() -> Any? {
     ]
 }
 
-/// RFC 7693 Section 2.7 message-word permutation rows for rounds 0..11 (rows 10 and 11 repeat 0 and 1).
+/// RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop).
 private func xaAirRtW1dB2bSigma() -> Any? {
     return [
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
@@ -73,9 +73,7 @@ private func xaAirRtW1dB2bSigma() -> Any? {
         [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
         [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
         [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
-        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
-        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3]
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0]
     ]
 }
 
@@ -155,8 +153,12 @@ private func xaAirRtW1dBlake2bCompressRoutine() -> Any? {
                 "while",
                 ["<", "r", 12],
                 ("progn", body),
-                ["set!", "sp", ["ptr+", "sp", 16]],
-                ["set!", "r", ["+", "r", 1]]
+                ["set!", "r", ["+", "r", 1]],
+                [
+                    "set!",
+                    "sp",
+                    ["ptr+", "iv", ["+", 64, ["shl", ["select", ["<", "r", 10], "r", ["-", "r", 10]], 4]]]
+                ]
             ],
             ["store", "i64", "st", 0, ["xor", ["load", "i64", "st", 0], ["xor", "v0", "v8"]]],
             ["store", "i64", "st", 8, ["xor", ["load", "i64", "st", 8], ["xor", "v1", "v9"]]],

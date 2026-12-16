@@ -1783,6 +1783,10 @@ template <typename A = AlVal>
       al_equal(s, "ffi-hkdf-sha256-extract") ||
       al_equal(s, "ffi-hkdf-sha256-expand") ||
       al_equal(s, "ffi-hkdf-sha256-expand-label") ||
+      al_equal(s, "bytes-hmac-sha384-init") ||
+      al_equal(s, "bytes-hmac-sha384-mac") ||
+      al_equal(s, "bytes-aes128-ccm-star-seal") ||
+      al_equal(s, "bytes-aes128-ccm-star-open") ||
       al_equal(s, "ffi-ext-bytes-wrap") ||
       al_equal(s, "mut-bytes-set-u8!") ||
       al_equal(s, "mut-bytes-set-u16!") ||
