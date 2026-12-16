@@ -237,7 +237,7 @@
 
   ;; Return the number of shards registered in the collector.
   (def dist-htap-shard-count ((col DistHtapCollector)) -> i64
-    (len (map-keys (disthtapcollector-ranges col))))
+    (len (disthtapcollector-ranges col)))
 
   ;; Return the latest committed OLTP DbSnap for shard-id.
   (def dist-htap-shard-snap ((col DistHtapCollector) (shard-id i64)) -> (r/Result st/DbSnap s/DwErr)
